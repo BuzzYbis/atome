@@ -8,6 +8,10 @@ Objective of this project is to create a software allowing people to simulate th
 
 You will be able to do simulations multiple types of nuclear reactor architectures. 
 
+## Roadmap 
+
+See [doc/ROADMAP.md](doc/ROADMAP.md)
+
 ## Reactor types 
 
 [TBD]
