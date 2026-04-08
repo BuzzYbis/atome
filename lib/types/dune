@@ -1,0 +1,6 @@
+(library
+ (name atome_types)
+ (public_name atome.types)
+ (modules atome_types si vector)
+ (libraries core_unix unboxed)
+ (flags (:standard -extension-universe beta)))
