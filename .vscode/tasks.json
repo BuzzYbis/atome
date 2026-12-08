@@ -49,7 +49,7 @@
     {
       "label": "Service A: Dune Build & Test (OxCaml)",
       "type": "shell",
-      "command": "cd service_a && opam exec -- dune build && opam exec -- dune runtest",
+      "command": "cd service_a && opam exec --switch=\"$PWD\" -- dune build && opam exec --switch=\"$PWD\" -- dune runtest && opam exec --switch=\"$PWD\" -- dune build @fmt",
       "group": "build",
       "problemMatcher": []
     },

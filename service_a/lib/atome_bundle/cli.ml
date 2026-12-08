@@ -1,0 +1,113 @@
+let emit_and_report out_dir label bundle =
+  match Writer.write_bundle ~out_dir bundle with
+  | Ok sha -> Printf.printf "wrote %s bundle to %s (bundle_sha256=%s)\n" label out_dir sha
+  | Error msg ->
+    Printf.eprintf "bundle error (%s): %s\n" label msg;
+    exit 1
+;;
+
+let parse_csv_strings s =
+  String.split_on_char ',' s |> List.map String.trim |> Array.of_list
+;;
+
+let parse_csv_floats s =
+  String.split_on_char ',' s
+  |> List.map (fun x -> float_of_string (String.trim x))
+  |> Array.of_list
+;;
+
+let run () =
+  match Array.to_list Sys.argv with
+  | [ _; "version" ] -> Printf.printf "atome_service_a %s\n" Atome_endf.version
+  | [ _; "emit-synthetic-2g"; out_dir ] ->
+    emit_and_report out_dir "synthetic-2g" (Synthetic.make_two_group_analytic ())
+  | [ _; "emit-synthetic-ecco33"; out_dir ] ->
+    emit_and_report out_dir "synthetic-ecco33" (Synthetic.make_ecco33_smoke ())
+  | [ _; "emit-synthetic-b10"; out_dir ] ->
+    emit_and_report out_dir "synthetic-b10" (Synthetic.make_b10_absorber_test ())
+  | [ _; "build-from-endf"; config_json; out_dir ] ->
+    (match Pipeline.load_build_config_json config_json with
+     | Error msg ->
+       Printf.eprintf "config error: %s\n" msg;
+       exit 1
+     | Ok cfg ->
+       (match Pipeline.build_bundle ~out_dir cfg with
+        | Ok sha ->
+          Printf.printf "built NuclearDataBundle at %s (bundle_sha256=%s)\n" out_dir sha
+        | Error msg ->
+          Printf.eprintf "pipeline error: %s\n" msg;
+          exit 1))
+  | [ _
+    ; "sph-from-openmc"
+    ; ref_h5
+    ; tally_id_s
+    ; hom_h5
+    ; regs_csv
+    ; vols_csv
+    ; n_groups_s
+    ; out_json
+    ] ->
+    (match int_of_string_opt tally_id_s, int_of_string_opt n_groups_s with
+     | Some tally_id, Some n_groups ->
+       let region_ids = parse_csv_strings regs_csv in
+       let region_vols = parse_csv_floats vols_csv in
+       (match
+          Sph.sph_from_openmc_statepoint
+            ~ref_h5_path:ref_h5
+            ~tally_id
+            ~score:(Sph.Score_name "flux")
+            ~hom_h5_path:hom_h5
+            ~region_ids
+            ~region_vols
+            ~n_groups
+            ()
+        with
+        | Error msg ->
+          Printf.eprintf "sph error: %s\n" msg;
+          exit 1
+        | Ok tbl ->
+          (match Sph.write_sph_json ~path:out_json tbl with
+           | Error msg ->
+             Printf.eprintf "sph write error: %s\n" msg;
+             exit 1
+           | Ok () -> Printf.printf "wrote SPH factors to %s\n" out_json))
+     | _ ->
+       Printf.eprintf
+         "usage: atome_service_a sph-from-openmc <ref.h5> <tally_id> <hom.h5> \
+          <reg1,reg2> <v1,v2> <G> <out.json>\n";
+       exit 2)
+  | [ _; "emit-njoy-deck"; za_s; mat_s; out_file ] ->
+    (match int_of_string_opt za_s, int_of_string_opt mat_s with
+     | Some za, Some mat ->
+       let deck =
+         External_decks.emit_njoy2016_deck
+           ~za
+           ~mat
+           ~library_name:"JEFF-3.3"
+           ~temp_grid_k:[| 293.6; 600.0; 900.0; 1200.0; 1500.0; 1800.0; 2500.0 |]
+           ~sigma0_grid_b:[| 1.0e10; 1.0e4; 1.0e3; 3.0e2; 1.0e2; 3.0e1; 1.0e1; 1.0 |]
+           ~energy_bounds_ev:Synthetic.ecco33_bounds_ev
+       in
+       Writer.write_file_string out_file deck;
+       Printf.printf "wrote NJOY2016 deck to %s\n" out_file
+     | _ ->
+       Printf.eprintf "usage: atome_service_a emit-njoy-deck <za> <mat> <out_file>\n";
+       exit 2)
+  | [ _; "emit-openmc-supercell"; out_dir ] ->
+    (match
+       External_decks.emit_openmc_supercell_xml
+         ~out_dir
+         ~energy_bounds_ev:Synthetic.ecco33_bounds_ev
+     with
+     | Ok () -> Printf.printf "wrote OpenMC supercell XMLs to %s\n" out_dir
+     | Error msg ->
+       Printf.eprintf "openmc xml error: %s\n" msg;
+       exit 1)
+  | _ ->
+    Printf.eprintf
+      "usage: atome_service_a <version | emit-synthetic-2g <dir> | emit-synthetic-ecco33 \
+       <dir> | emit-synthetic-b10 <dir> | build-from-endf <cfg.json> <dir> | \
+       sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> <out.json> | \
+       emit-njoy-deck <za> <mat> <file> | emit-openmc-supercell <dir>>\n";
+    exit 2
+;;

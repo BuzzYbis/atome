@@ -9,6 +9,7 @@ description = "Unified RZ, Hex2D, and HexZ mesh topology and thermal expansion f
 
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
+atome-data = { path = "../atome-data" }
 
 [lints]
 workspace = true

@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_wielandt_shift_raise_preserves_positivity": {
+        "prover": "z3",
+        "time": 0.004
+      }
+    }
+  }
+}

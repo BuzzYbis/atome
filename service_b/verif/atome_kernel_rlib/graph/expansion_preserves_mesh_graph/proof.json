@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_expansion_preserves_mesh_graph": {
+        "prover": "alt-ergo",
+        "time": 0.012
+      }
+    }
+  }
+}

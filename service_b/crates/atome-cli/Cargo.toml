@@ -9,10 +9,13 @@ description = "CLI driver, MMS runner, and SFR benchmark harness for Atome"
 
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
+atome-data = { path = "../atome-data" }
+atome-io = { path = "../atome-io" }
 atome-mesh = { path = "../atome-mesh" }
 atome-neutronics = { path = "../atome-neutronics" }
 atome-depletion = { path = "../atome-depletion" }
 atome-th = { path = "../atome-th" }
+atome-viz = { path = "../atome-viz" }
 
 [lints]
 workspace = true

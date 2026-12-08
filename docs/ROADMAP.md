@@ -8,7 +8,7 @@
 
 Every solver milestone is gated by a **three-layer verification strategy**:
 
-1. **Layer 0 — Formula & Closure Verification (Zero Python):** Regression unit tests in Rust against tabulated primary-source values (`ORNL/TM-2000/351` MOX $k$/$\mathrm{PuO}_2$ $c_p$, `IAEA-TECDOC-1496` $\mathrm{UO}_2$ $c_p$, `ANL/RE-95/2` sodium, `DASSH` Cheng–Todreas) plus pure `.smt2` Z3 CLI proofs checking positivity, monotonicity, and regime continuity over stated temperature/pitch domains.
+1. **Layer 0 — Formula & Closure Verification (Single Source of Truth in Rust + Creusot):** Regression and exact-rational (`i128`) differential tests in Rust against tabulated primary-source values (`ORNL/TM-2000/351` MOX $k$/$\mathrm{PuO}_2$ $c_p$, `IAEA-TECDOC-1496` $\mathrm{UO}_2$ $c_p$, `ANL/RE-95/2` sodium, `DASSH` Cheng–Todreas) paired with Creusot `Real` closure proofs (`atome-kernel::{closures, marshak}`) checking positivity, monotonicity, and regime ordering directly on the exact rational constants executed at runtime (zero detached `.smt2` drift).
 2. **Layer 1 — Specification & Analytical Proofs (`P1`–`P5`):** Core SPD (`P1a`), exact perturbation (`P1b`), Bateman positivity/atom-conservation (`P2`), Marshak boundary-invertibility (`P3`), discrete-adjoint (`P4`), and TDMA weak diagonal dominance / telescoping enthalpy-balance (`P5a`, `P5b`) guarantees are proven analytically inside [main_physics.typ](main_physics.typ) (`ATOME-SPEC-01`) and [main_numerics.typ](main_numerics.typ) (`ATOME-SPEC-02`).
 3. **Layer 2 — Code-Level Deductive Proofs (`C1`–`C14`) + Numerical/Physics V&V:**
    - **Service A (OxCaml `5.4.0+ox`):** Enforces physical units (`barn`, `cm_inv`, `atom_per_b_cm`, `kelvin`, `ev`, `s_inv`) via per-unit constructors, group-index directionality (`src` vs. `dst`), and exhaustive ENDF-6 `MF`/`MT` matching at **compile time**, backed by **QCheck** property tests.
@@ -49,27 +49,31 @@ atome/
 │   ├── references.yml            # Hayagriva bibliography (46 cited works)
 │   ├── sections_physics/         # Spec 01 chapters + analytical proofs P1-P2
 │   ├── sections_numerics/        # Spec 02 chapters + proofs P3-P5 + Creusot table
-│   ├── checks/                   # Pure SMT-LIB2 Z3 closure property proofs
 │   ├── OVERVIEW.md               # Repository architecture & source code overview
-│   ├── REVIEW.md                 # Full technical review ledger
+│   ├── REVIEW_SPEC.md            # Closed specification review ledger (REV-001..REV-055)
+│   ├── REVIEW.md                 # M0/M1 codebase review findings & gate tracker (CR-*)
 │   └── ROADMAP.md                # This milestone & verification plan
 ├── export/                       # Compiled ATOME-SPEC-01 & ATOME-SPEC-02 PDFs
 ├── service_a/                    # OxCaml 5.4.0+ox / Dune workspace (Nuclear Data Pipeline)
 │   ├── dune-project
+│   ├── bin/                      # 1-line main.ml -> Atome_bundle.Cli.run ()
 │   ├── lib/
 │   │   ├── atome_units/          # Phantom-typed units & Group_idx
 │   │   ├── atome_endf/           # GENDF (NJOY GROUPR) & raw ENDF-6 MF=1/8 parsers
-│   │   └── atome_bundle/         # Bondarenko sig0, group collapse, SPH, HDF5/JSON writer
+│   │   └── atome_bundle/         # Bondarenko sig0, group collapse, SPH, HDF5/JSON writer & CLI
 │   └── test/                     # Compile-fail tests & QCheck invariant suites
 └── service_b/                    # Rust Cargo workspace (Core Physics Solver)
     ├── Cargo.toml
     └── crates/
         ├── atome-kernel/         # Pure Creusot-verified kernels (C1-C14, Why3/Z3)
-        ├── atome-mesh/           # RZ, Hex2D, HexZ cell-face topology & thermal expansion
-        ├── atome-neutronics/     # SP3/P1 FVM & NEM, Wielandt/Krylov-Schur, Adjoint, PCQM
-        ├── atome-depletion/      # Substepped CRAM-14/16 (IPF/PFD) & CE/LI, LE/QI coupling
-        ├── atome-th/             # TDMA MOX pin, Cheng-Todreas/Fink Na channel, Picard AA
-        └── atome-cli/            # Driver, MMS runner & SFR benchmark validation suite
+        ├── atome-data/           # Pure GPU-ready flat FP64 SoA/CSR structs (zero IO)
+        ├── atome-io/             # Sole IO boundary (std::fs, libhdf5 shim, serde_json, sha2)
+        ├── atome-mesh/           # Pure RZ, Hex2D, HexZ cell-face topology & thermal expansion
+        ├── atome-neutronics/     # Pure SP3/P1 FVM & NEM, Wielandt/Krylov-Schur, Adjoint, PCQM
+        ├── atome-depletion/      # Pure substepped CRAM-14/16 (IPF/PFD) & CE/LI, LE/QI coupling
+        ├── atome-th/             # Pure TDMA MOX pin, Cheng-Todreas/Fink Na channel, Picard AA
+        ├── atome-viz/            # Hybrid Plotters (2D/SVG/PNG/GIF/live) + VTU/PVD (3D ParaView) + CSV
+        └── atome-cli/            # 1-line main.rs -> lib driver, MMS runner & SFR benchmarks
 ```
 
 ---
@@ -78,7 +82,7 @@ atome/
 
 | Milestone | Core Scope | Analytical Proofs | Creusot (`atome-kernel`) | Primary Test Gate |
 | :--- | :--- | :--- | :--- | :--- |
-| **M0** | Review closure, spec proofs, source-table/Z3 checks & scaffold | `P1`–`P5` | Smoke harness (`Why3`+`Z3`/`CVC5`) | Clean PDFs, `.smt2` Z3 proofs, source-table tests & workspace CI |
+| **M0** | Review closure, spec proofs, source-table/Creusot closures & scaffold | `P1`–`P5` | Closure & smoke proofs (`Why3`+`Z3`/`CVC5`) | Clean PDFs, `atome-kernel` closure/rational tests & Creusot replay |
 | **M1** | `JEFF-3.3` NJOY/OpenMC SPH data build, `Service A` & `Bundle` v1.0 | — | `C1`–`C3` | Compile-fail types, QCheck invariants, SHA-256 `GENDF`/SPH archive |
 | **M2** | Unified `GeometryEngine` (`RZ`/`Hex2D`/`HexZ`) & $\mathrm{SP}_3$/$\mathrm{P}_1$ FVM | `P3` | `C4`–`C6` | $O(h^2)$ MMS (`p_obs >= 1.95`), SPD check, $\mathrm{SP}_3 \to \mathrm{P}_1$ limit |
 | **M3** | Inner Krylov, Wielandt / Krylov–Schur & exact discrete adjoint | `P4` | `C7`–`C8` | Analytical $k_\infty$/buckling, $\|k_{\text{eff}}^\dagger - k_{\text{eff}}\| < 10^{-7}$ |
@@ -94,10 +98,10 @@ atome/
 
 ### Milestone 0 — Technical Review Closure, Formal Spec Proofs, Regression Baseline & Monorepo Scaffold
 - **Objectives:**
-  - Close all Critical and Major technical review findings (`REV-001`–`REV-055` in [REVIEW.md](REVIEW.md)) across the specifications, API contract, and roadmap prior to writing solver code.
+  - Close all Critical and Major technical review findings (`REV-001`–`REV-055` in [REVIEW_SPEC.md](REVIEW_SPEC.md), all Status: `Closed`) across the specifications, API contract, and roadmap prior to writing solver code; track M0/M1 implementation findings in [REVIEW.md](REVIEW.md).
   - Lock analytical proofs `P1`–`P5` (`P1a`, `P1b`, `P2`, `P3`, `P4`, `P5a`, `P5b`) inside [02_neutronics.typ](sections_physics/02_neutronics.typ), [04_depletion.typ](sections_physics/04_depletion.typ), [01_discretization.typ](sections_numerics/01_discretization.typ), [02_eigenvalue.typ](sections_numerics/02_eigenvalue.typ), and [05_th_coupling.typ](sections_numerics/05_th_coupling.typ), and lock Creusot obligations (`C1`–`C14`) in [07_verification.typ](sections_numerics/07_verification.typ).
-  - Build a **source-table regression & `.smt2` Z3 closure verification baseline**: tabulated property tests against `IAEA-TECDOC-1496` ($\mathrm{UO}_2$ $c_p$), `ORNL/TM-2000/351` (MOX $k$, $\mathrm{PuO}_2$ $c_p$), `ANL/RE-95/2` (sodium EOS), and `DASSH` (Cheng–Todreas), paired with pure `.smt2` Z3 CLI positivity/monotonicity/switching checks (zero Python).
-  - Initialize the polyglot monorepo (`service_a/` Dune workspace on OxCaml `5.4.0+ox`; `service_b/` Cargo workspace with `atome-kernel` on `creusot-std` / `nightly-2026-08-03`) and vendored/cached `@preview/lovelace:0.3.1` Typst CI check.
+  - Build a **single-source-of-truth closure & source-table regression baseline**: exact-rational (`i128`) differential tests and tabulated property tests against `IAEA-TECDOC-1496` ($\mathrm{UO}_2$ $c_p$), `ORNL/TM-2000/351` (MOX $k$, $\mathrm{PuO}_2$ $c_p$), `ANL/RE-95/2` (sodium EOS), and `DASSH` (Cheng–Todreas), paired directly with Creusot `Real` positivity/monotonicity/SPD proofs in `atome-kernel::{closures, marshak}` sharing the same rational constants as runtime `f64` code.
+  - Initialize the polyglot monorepo (`service_a/` Dune workspace on OxCaml `5.4.0+ox` — currently standard OCaml 5.4+ compatible `private float` until `float#` hot loops are enabled; `service_b/` Cargo workspace with [rust-toolchain.toml](../service_b/rust-toolchain.toml) `nightly-2026-08-03` and direct git pin for `creusot-std` in [atome-kernel/Cargo.toml](../service_b/crates/atome-kernel/Cargo.toml)), native `hdf5` system dependency, cached `@preview/lovelace:0.3.1` Typst package, and CI pipeline ([scripts/ci.sh](../scripts/ci.sh), [.github/workflows/ci.yml](../.github/workflows/ci.yml)).
 - **Formal Proof Obligations:**
   - `P1a`/`P1b`: Sylvester SPD proof of $\mathsf{V}_g^{-1}$ and $\Sigma_{R,g}$ (extended to $\Sigma_{r,g}$) + exact perturbation proof (Spec 01 Eqs. 2.8, 2.18).
   - `P2`: Bateman Metzler positivity and closed-chain **atom** conservation proof (Spec 01 Eqs. 4.1–4.2).
@@ -107,7 +111,7 @@ atome/
   - **Creusot Smoke:** Verify `cargo creusot` and `cargo creusot --replay` (`Why3 1.8.2+git` + `Z3 4.15.3` / `Alt-Ergo 2.6.2` / `CVC5 1.3.1`, excluding `cvc4`) execute a trivial contract cleanly in CI.
 - **Associated Tests:**
   - `typst compile` builds both PDFs with exit code `0`, zero warnings, verified font/margin/dash/equation-number audits.
-  - Pure `.smt2` `z3` proofs return `unsat` across stated validity intervals; tabulated source-regression unit tests pass; empty `dune build && cargo test && cargo creusot --replay` pipeline passes.
+  - `cargo creusot --replay -p atome-kernel` proves all M0 closure lemmas (`atome-kernel::{closures, marshak}`) and smoke contracts via Why3/Z3/Alt-Ergo/CVC5; tabulated source-regression & exact-rational differential tests pass; `dune build && dune runtest` and `cargo test --workspace` pass.
 
 ---
 
@@ -135,6 +139,7 @@ atome/
   - Implement polyhedral `Cell` / `FaceDescriptor` (`enum FaceKind { Interior, Boundary }`) graph and `GeometryEngine` for `RZ`, `Hex2D` ($B_z^2$ leakage, 6/24-triangle subdivision), and `HexZ` ([01_discretization.typ](sections_numerics/01_discretization.typ)).
   - Implement block-$2 \times 2$ BSR ($\mathrm{SP}_3$) and scalar CSR ($\mathrm{P}_1$) operator assembly with harmonic face transmissibilities $\tau_{m,g,f}$ and closed-form Marshak elimination $\mathsf{H}_{g,i,b}$.
   - Implement `NeutronicsOperator` runtime switching (`TransportSP3` $\leftrightarrow$ `DiffusionP1`) ([02_neutronics.typ](sections_physics/02_neutronics.typ)).
+  - Wire `atome-viz` (`.vtu`/`.pvd` 3D ParaView export + `plotters` 2D maps) to `GeometryEngine` for immediate `RZ`/`Hex2D`/`HexZ` mesh and flux visual inspection.
 - **Creusot Proof Obligations (`atome-kernel`):**
   - `C4` (`graph`): Prove every `FaceKind::Interior` face has `owner < n_cells`, `neighbor < n_cells`, and `owner != neighbor`, every cell face reference is in bounds, and `apply_expansion` leaves topology invariant.
   - `C5` (`bsr`): Prove off-diagonal `(i, j)` / `(j, i)` assembly writes strictly in-bounds BSR/CSR entries and preserves matrix symmetry structure.
@@ -198,6 +203,7 @@ atome/
 - **Objectives:**
   - Implement `TransientSolver` driver trait ([06_api_software.typ](sections_numerics/06_api_software.typ)) supporting both **PCQM** (`alg:pcqm`) and **`DirectImplicit`** (BDF-1 / variable-step BDF-2).
   - Implement exponential precursor weights, Radau IIA (3-stage, 5th-order) PRK micro-steps, 23-group ANSI/ANS-5.1 decay heat initialized by irradiation time $T_{\text{irr}}$ (fresh core $T_{\text{irr}} = 0 \implies H_j(0) = 0$), inner implicit TH + prompt $(\varepsilon_z, +H_0\varepsilon_z)$ Picard loop, and explicit thermal-lag $( \varepsilon_r, \Delta z_{\text{CR,struct}} )$ structural strains ([03_transients.typ](sections_numerics/03_transients.typ)).
+  - Export synchronized `timeseries.csv`, 2D `plotters` PNG→MP4 dashboards, and 3D `.vtu`/`.pvd` ParaView animation sequences (with optional HDF5+XDMF for large 3D runs in M7).
 - **Creusot Proof Obligations (`atome-kernel`):**
   - `C14` (`pcqm_ctrl`): Prove adaptive macro-step controller keeps $\Delta t_{\text{shape}} \in [\Delta t_{\min}, \Delta t_{\max}]$, halving rejection loop terminates cleanly or raises an explicit min-step error, and $\max(\eta_\Psi, 10^{-8}) > 0$ guards division.
 - **Associated Tests:**
@@ -216,7 +222,7 @@ atome/
 - **Formal Proof Obligations:**
   - 100% of `C1`–`C14` obligations re-verified automatically by `cargo creusot --replay` in release CI with zero `#[trusted]`/`admit` holes inside executable integer/structural contracts (real-number algebraic invariants `C6`/`C11` proved over ghost `Real` and bridged to `f64` via runtime guards and rational regression tests).
 - **Associated Tests:**
-  - End-to-end automated benchmark scorecard locked to `NuclearDataBundle` SHA-256 digests, NJOY/OpenMC/HDF5 provenance metadata, and `git` commit SHA.
+  - End-to-end automated benchmark scorecard locked to `NuclearDataBundle` SHA-256 digests, NJOY/OpenMC/HDF5 provenance metadata, and `git` commit SHA, plus full-core 2D (`plotters`) & 3D (`.vtu`/`.pvd` or HDF5+XDMF) visual verification exports.
 
 ---
 
@@ -234,11 +240,11 @@ atome/
 
 | Execution Tier | Workloads | Milestones | Persisted Artifacts |
 | :--- | :--- | :--- | :--- |
-| **Local Mac (Primary Dev & Proof Host)** | OxCaml (`service_a`) & Rust (`service_b`) development, `cargo creusot --replay` (`Why3` + `Z3`/`Alt-Ergo`/`CVC5`), `.smt2` Z3 checks, `dune runtest`, source-table tests, 1D/2D (`RZ`, `Hex2D`) MMS sweeps, and lightweight 3D smoke tests | `M0`–`M7b` | Source code, Creusot proof sessions, Typst PDFs, local V&V reports |
+| **Local Mac (Primary Dev & Proof Host)** | OxCaml (`service_a`) & Rust (`service_b`) development, `cargo creusot --replay` (`Why3` + `Z3`/`Alt-Ergo`/`CVC5`), `dune runtest`, source-table/rational tests, 1D/2D (`RZ`, `Hex2D`) MMS sweeps, and lightweight 3D smoke tests | `M0`–`M7b` | Source code, Creusot proof sessions, Typst PDFs, local V&V reports |
 | **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | `NJOY2016` (`RECONR`/`BROADR`/`UNRESR`/`GROUPR`) processing of **`JEFF-3.3`** (primary) and `ENDF/B-VIII.1` (cross-check) into `GENDF`, followed by `service_a` emitting `NuclearDataBundle` | `M1` | Immutable `GENDF` cache, `bundle.h5` + `manifest.json` (SHA-256 + tool versions) on Google Drive |
 | **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | Headless `OpenMC` CLI using official pre-built `JEFF-3.3` `.tar.xz` (`OPENMC_CROSS_SECTIONS`, XML generated + `statepoint.*.h5` parsed in OxCaml/Rust, zero Python) for Superphénix `Conf1`/`Conf2` reference tallies and SPH factors ($\mu_{m,g}$) | `M1`, `M7a`, `M7b` | Reference HDF5 statepoints and SPH factor tables on Google Drive |
 | **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | Multi-core batch runs of the compiled Linux `x86_64` release `atome-cli` binary (`RAYON_NUM_THREADS`) for full-core 3D `HexZ` burnup, reactivity-coefficient sweeps, and transient benchmark campaigns | `M4`–`M7b` (as needed) | HDF5/JSON simulation checkpoints and benchmark scorecards on Google Drive |
-| **Colab GPU Runtimes (CUs) — *Excluded in v1*** | Explicitly avoided: v1 kernels (`IC(0)` PCG, sparse complex LU for CRAM-14/16, 1D radial TDMA) are irregular/sequential CPU-memory-bound workloads with poor GPU CU efficiency | *Deferred to v2* | Reserved only if future GPU-native solvers are introduced |
+| **GPU Runtimes (Large-GPU Simulation Backends)** | Flat FP64 SoA/CSR (`Vec<f64>`, `Vec<u32>`) buffers in `atome-data` are kept device-uploadable from v1; GPU-accelerated SpMV/GMRES, batched zone CRAM, and batched TH sweeps plug behind pure solver traits when scaling to massive 3D/burnup campaigns | *Data layout ready in v1; GPU kernels v1+/v2* | Device-ready SoA/CSR buffers & backend parity checks |
 
 ### Artifact Exchange & Reproducibility Rules
 - **Generate once, reuse via SHA-256:** Archive `GENDF` intermediates, OpenMC reference/SPH tallies, and `bundle.h5` + `manifest.json` on Google Drive (recording `NJOY`, `OpenMC`, and `HDF5` versions in `manifest.json`) so CUs are never spent regenerating nuclear data.
@@ -249,24 +255,27 @@ atome/
 
 ## 6. CI Verification Commands
 
-> **Pinned Toolchain:** OxCaml `5.4.0+ox`; Rust `nightly-2026-08-03` with `cargo-creusot 0.14.0-dev` (`creusot-std`), `Why3 1.8.2+git`, `why3find v1.3.0+dev`, `Z3 4.15.3`, `Alt-Ergo 2.6.2`, `CVC5 1.3.1` (exclude `cvc4` on Apple Silicon); Typst `0.15.1` with vendored/cached `@preview/lovelace:0.3.1`.
+> **Pinned Toolchain & System Dependencies:**
+> - **OxCaml (`service_a/`):** Pinned local switch `5.4.0+ox` (`service_a/_opam`). Current units use boxed `private float` without `float#` syntax extensions yet, so standard OCaml $\geqslant 5.4$ or OxCaml `5.4.0+ox` compiles cleanly until `float#` hot loops are enabled.
+> - **Rust & Creusot (`service_b/`):** Pinned via [rust-toolchain.toml](../service_b/rust-toolchain.toml) (`nightly-2026-08-03`, with `rustfmt` & `clippy`) and `cargo-creusot 0.14.0-dev` (`creusot-std` pinned via git rev in [atome-kernel/Cargo.toml](../service_b/crates/atome-kernel/Cargo.toml)), `Why3 1.8.2+git`, `why3find v1.3.0+dev`, `Z3 4.15.3`, `Alt-Ergo 2.6.2`, `CVC5 1.3.1` (exclude `cvc4` on Apple Silicon), and `cargo-kani` (`CBMC`).
+> - **Current Implementation Progress:** Milestones `M0`–`M3` are implemented and verified (`17` Service A tests, `54` Service B tests, `82` Creusot proofs, `23` Kani harnesses); `M4`–`M7b` await implementation.
+> - **Typst:** `0.15.1` using `@preview/lovelace:0.3.1` (cached locally by Typst on first online compile; not vendored in-repo, so offline CI/hosts require a populated Typst package cache).
+> - **System HDF5 (`hdf5`):** Native `libhdf5` + `pkg-config` (`brew install hdf5` on macOS; `libhdf5-dev pkg-config` on Debian/Ubuntu) is required by both `service_a` (`hdf5_stubs.c`) and `service_b` (`atome-io`).
 
 ```zsh
-# 1. Specifications & PDFs (requires cached @preview/lovelace:0.3.1)
+# Unified zero-Python CI script (Typst PDFs, Service A, Service B fmt/clippy/tests + Creusot + Kani if installed)
+./scripts/ci.sh
+
+# 1. Specifications & PDFs (requires cached @preview/lovelace:0.3.1; export/ is gitignored)
 mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf
 
-# 2. Closure Property Proofs (pure SMT-LIB2 via Z3 CLI, zero Python)
-for f in docs/checks/*.smt2(N); do
-  out="$(z3 "$f")"
-  [[ "$out" == "unsat" ]] || { echo "FAIL $f: $out" >&2; exit 1; }
-done
+# 2. Service A (OxCaml Data Pipeline)
+(cd service_a && opam exec --switch="$PWD" -- dune build && opam exec --switch="$PWD" -- dune runtest && opam exec --switch="$PWD" -- dune build @fmt)
 
-# 3. Service A (OxCaml Data Pipeline)
-(cd service_a && dune build && dune runtest)
-
-# 4. Service B (Rust Unit / Source-Table / MMS Tests + Creusot Proof Replay)
-(cd service_b && cargo test --workspace)
+# 3. Service B (Rust fmt/clippy/tests + Creusot Proof Replay + Kani Bounded Model Checking)
+(cd service_b && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked)
 (cd service_b && cargo creusot --replay -p atome-kernel)
+(cd service_b && cargo kani -p atome-data && cargo kani -p atome-kernel)
 ```
 
 ---

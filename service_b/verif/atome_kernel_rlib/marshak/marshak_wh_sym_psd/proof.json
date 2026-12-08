@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_marshak_wh_sym_psd": { "prover": "z3", "time": 0.004 } }
+  }
+}

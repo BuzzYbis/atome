@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_uo2_cp_strictly_positive": { "prover": "z3", "time": 0.037 }
+    }
+  }
+}

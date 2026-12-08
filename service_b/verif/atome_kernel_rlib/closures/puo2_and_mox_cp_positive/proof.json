@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_puo2_and_mox_cp_positive": { "prover": "alt-ergo", "time": 0.038 }
+    }
+  }
+}

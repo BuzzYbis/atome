@@ -1,0 +1,13 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_len_u32": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_validate_mesh_graph": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_verify_expansion_topology_preserved": {
+        "prover": "alt-ergo",
+        "time": 0.026
+      }
+    }
+  }
+}

@@ -1,30 +1,1111 @@
-let test_unit_add_and_sha256 () =
-  let a = Atome_units.barn 1.5 in
-  let b = Atome_units.barn 2.5 in
-  let sum = Atome_units.add a b |> Atome_units.to_float in
+open Atome_units
+open Atome_endf
+
+let test_unit_mul_and_sha256 () =
+  let a = Units.barn 1.5 in
+  let b = Units.barn 2.5 in
+  let sum = Units.add a b |> Units.to_float in
   Alcotest.(check (float 1e-12)) "barn addition" 4.0 sum;
+  let density = Units.atom_per_b_cm 0.02 in
+  let mac = Units.mul_density_xs density a |> Units.to_float in
+  Alcotest.(check (float 1e-12)) "density * xs" 0.03 mac;
   let digest = Atome_bundle.sha256_hex "atome" in
   Alcotest.(check int) "sha256 hex length" 64 (String.length digest)
 ;;
 
-let qcheck_add_commutative =
+let test_nuclide_id_and_lfp () =
+  (match Nuclide_id.make ~z:95 ~a:242 ~isomer:1 with
+   | Ok id ->
+     Alcotest.(check int) "Am-242m ZAI" 952421 (Nuclide_id.to_int id);
+     Alcotest.(check string) "HDF5 group" "95_242_1" (Nuclide_id.to_hdf5_group id);
+     Alcotest.(check bool) "not LFP" false (Nuclide_id.is_lfp id)
+   | Error msg -> Alcotest.fail msg);
+  (match Nuclide_id.make_lfp 9_900_001 with
+   | Ok id ->
+     Alcotest.(check bool) "is LFP" true (Nuclide_id.is_lfp id);
+     Alcotest.(check string) "LFP HDF5 group" "lfp/9900001" (Nuclide_id.to_hdf5_group id)
+   | Error msg -> Alcotest.fail msg);
+  Alcotest.(check bool)
+    "rejects Z=119"
+    true
+    (Result.is_error (Nuclide_id.make ~z:119 ~a:294 ~isomer:0))
+;;
+
+let cleanup_bundle_dir dir =
+  let manifest_path = Filename.concat dir "manifest.json" in
+  let h5_path = Filename.concat dir "bundle.h5" in
+  (try Sys.remove manifest_path with
+   | _ -> ());
+  (try Sys.remove h5_path with
+   | _ -> ());
+  try Unix.rmdir dir with
+  | _ -> ()
+;;
+
+let test_synthetic_bundles_and_hdf5_emit () =
+  let b2g = Atome_bundle.Synthetic.make_two_group_analytic () in
+  let becco = Atome_bundle.Synthetic.make_ecco33_smoke () in
+  let bb10 = Atome_bundle.Synthetic.make_b10_absorber_test () in
+  Alcotest.(check bool)
+    "2g valid"
+    true
+    (Result.is_ok (Atome_bundle.Validate.validate_bundle b2g));
+  Alcotest.(check bool)
+    "ecco33 valid"
+    true
+    (Result.is_ok (Atome_bundle.Validate.validate_bundle becco));
+  Alcotest.(check bool)
+    "b10 valid"
+    true
+    (Result.is_ok (Atome_bundle.Validate.validate_bundle bb10));
+  (* Verify B-10 capture (MT102) != nalpha (MT107) and absorption = capture + np + nalpha *)
+  let b10 = bb10.nuclides.(0) in
+  Alcotest.(check int) "B-10 ZAI" 50100 (Nuclide_id.to_int b10.zai);
+  Alcotest.(check bool)
+    "B-10 capture << nalpha"
+    true
+    (b10.sigma_inf.(4) < 1e-3 && b10.sigma_inf.(12) > 1.0);
+  Alcotest.(check (float 1e-12))
+    "B-10 absorption = capture + np + nalpha (g=0)"
+    (b10.sigma_inf.(4) +. b10.sigma_inf.(10) +. b10.sigma_inf.(12))
+    b10.sigma_inf.(2);
+  let tmp_dir =
+    Filename.concat (Filename.get_temp_dir_name ()) "atome_service_a_unit_bundle"
+  in
+  cleanup_bundle_dir tmp_dir;
+  match Atome_bundle.Writer.write_bundle ~out_dir:tmp_dir b2g with
+  | Error msg -> Alcotest.fail msg
+  | Ok sha ->
+    Alcotest.(check int) "bundle sha256 len" 64 (String.length sha);
+    let manifest_path = Filename.concat tmp_dir "manifest.json" in
+    let st = Unix.stat manifest_path in
+    Alcotest.(check bool) "manifest < 10 KB" true (st.st_size < 10_240);
+    let h5_path = Filename.concat tmp_dir "bundle.h5" in
+    Alcotest.(check bool) "bundle.h5 non-empty" true ((Unix.stat h5_path).st_size > 0);
+    cleanup_bundle_dir tmp_dir
+;;
+
+let read_all_file path =
+  let ic = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in ic)
+    (fun () ->
+      let len = in_channel_length ic in
+      really_input_string ic len)
+;;
+
+let contains_substring ~needle haystack =
+  let n = String.length needle in
+  let h = String.length haystack in
+  let rec loop i =
+    if i + n > h
+    then false
+    else if String.sub haystack i n = needle
+    then true
+    else loop (i + 1)
+  in
+  loop 0
+;;
+
+let find_ocamlc () =
+  match Sys.getenv_opt "OCAMLC" with
+  | Some p when Sys.file_exists p -> p
+  | _ ->
+    (match Sys.getenv_opt "OPAM_SWITCH_PREFIX" with
+     | Some prefix ->
+       let cand = Filename.concat prefix "bin/ocamlc" in
+       if Sys.file_exists cand then cand else "ocamlc"
+     | None -> "ocamlc")
+;;
+
+let find_units_inc () =
+  let exe_dir = Filename.dirname Sys.executable_name in
+  let env_cands =
+    match Sys.getenv_opt "ATOME_UNITS_INC" with
+    | Some d when d <> "" -> [ d ]
+    | _ -> []
+  in
+  let opam_cands =
+    match Sys.getenv_opt "OPAM_SWITCH_PREFIX" with
+    | Some p -> [ Filename.concat p "lib/atome_service_a/units" ]
+    | None -> []
+  in
+  let rel_cands =
+    [ Filename.concat exe_dir "../lib/atome_units/.atome_units.objs/byte"
+    ; "../lib/atome_units/.atome_units.objs/byte"
+    ; "../../lib/atome_units/.atome_units.objs/byte"
+    ; "lib/atome_units/.atome_units.objs/byte"
+    ]
+  in
+  List.find_opt
+    (fun d -> Sys.file_exists (Filename.concat d "atome_units.cmi"))
+    (env_cands @ rel_cands @ opam_cands)
+;;
+
+let assert_compile_fails ~ocamlc ~inc ~label code =
+  let tmp_ml = Filename.temp_file "atome_compile_fail_" ".ml" in
+  let tmp_err = Filename.temp_file "atome_compile_err_" ".txt" in
+  Fun.protect
+    ~finally:(fun () ->
+      (try Sys.remove tmp_ml with
+       | _ -> ());
+      (try Sys.remove tmp_err with
+       | _ -> ());
+      let base = Filename.chop_extension tmp_ml in
+      (try Sys.remove (base ^ ".cmi") with
+       | _ -> ());
+      try Sys.remove (base ^ ".cmo") with
+      | _ -> ())
+    (fun () ->
+      let oc = open_out tmp_ml in
+      output_string oc code;
+      close_out oc;
+      let cmd =
+        Printf.sprintf
+          "%s -I %s -c %s 2>%s"
+          (Filename.quote ocamlc)
+          (Filename.quote inc)
+          (Filename.quote tmp_ml)
+          (Filename.quote tmp_err)
+      in
+      let rc = Sys.command cmd in
+      let err_msg = read_all_file tmp_err in
+      Alcotest.(check bool) (label ^ " fails compilation") true (rc <> 0);
+      Alcotest.(check bool)
+        (label ^ " reports type error")
+        true
+        (contains_substring ~needle:"This expression has type" err_msg))
+;;
+
+let test_compile_fail_type_safety () =
+  match find_units_inc () with
+  | None ->
+    Alcotest.fail
+      "atome_units.cmi not found via ATOME_UNITS_INC, exe-relative, or OPAM_SWITCH_PREFIX"
+  | Some inc ->
+    let ocamlc = find_ocamlc () in
+    assert_compile_fails
+      ~ocamlc
+      ~inc
+      ~label:"mixing barn + cm_inv"
+      "let _ = Atome_units.Units.add (Atome_units.Units.barn 1.0) \
+       (Atome_units.Units.cm_inv 2.0)\n";
+    assert_compile_fails
+      ~ocamlc
+      ~inc
+      ~label:"swapping Group_idx.src and dst"
+      "let f (x : Atome_units.Group_idx.src) = x\n\
+       let _ = f (Atome_units.Group_idx.of_int_dst 0)\n"
+;;
+
+let qcheck_units_scaling_bilinear =
   QCheck.Test.make
     ~count:200
-    ~name:"Atome_units.add commutativity"
-    QCheck.(pair (float_range 0.0 1e6) (float_range 0.0 1e6))
-    (fun (x, y) ->
-      let bx = Atome_units.barn x in
-      let by = Atome_units.barn y in
-      let lhs = Atome_units.add bx by |> Atome_units.to_float in
-      let rhs = Atome_units.add by bx |> Atome_units.to_float in
-      Float.abs (lhs -. rhs) <= 1e-12 *. Float.max 1.0 (Float.abs lhs))
+    ~name:"Units.mul_density_xs scales linearly with density and xs"
+    QCheck.(
+      triple (float_range 0.001 10.0) (float_range 0.001 100.0) (float_range 0.1 10.0))
+    (fun (n, xs, k) ->
+      let d = Units.atom_per_b_cm n in
+      let s = Units.barn xs in
+      let lhs = Units.mul_density_xs (Units.scale k d) s |> Units.to_float in
+      let rhs = Units.mul_density_xs d (Units.scale k s) |> Units.to_float in
+      let expected = k *. n *. xs in
+      Float.abs (lhs -. rhs) <= 1e-12 *. Float.max 1.0 (Float.abs expected)
+      && Float.abs (lhs -. expected) <= 1e-12 *. Float.max 1.0 (Float.abs expected))
+;;
+
+let qcheck_zai_bijection =
+  QCheck.Test.make
+    ~count:500
+    ~name:"Nuclide_id ZAI encode/decode bijection"
+    QCheck.(triple (int_range 0 118) (int_range 0 300) (int_range 0 9))
+    (fun (z, a, isomer) ->
+      match Nuclide_id.make ~z ~a ~isomer with
+      | Error _ -> false
+      | Ok id -> Nuclide_id.z_a_m id = Some (z, a, isomer))
+;;
+
+let find_fixture rel_path =
+  let candidates =
+    [ Filename.concat "fixtures" rel_path; Filename.concat "test/fixtures" rel_path ]
+  in
+  match List.find_opt Sys.file_exists candidates with
+  | Some p -> p
+  | None -> failwith ("fixture not found in sandbox: " ^ rel_path)
+;;
+
+let test_endf_float_and_mf1_458 () =
+  let check_flt raw expected =
+    match Endf_record.parse_endf_float raw with
+    | Error msg -> Alcotest.fail msg
+    | Ok v -> Alcotest.(check (float 1e-12)) raw expected v
+  in
+  check_flt " 1.234567+5" 1.234567e5;
+  check_flt "-3.14159-10" (-3.14159e-10);
+  check_flt "           " 0.0;
+  match Mf1_mt458.parse_file (find_fixture "u235_mf1_458.endf") with
+  | Error msg -> Alcotest.fail msg
+  | Ok [ fe ] ->
+    Alcotest.(check int) "U235 ZAI" 922350 (Nuclide_id.to_int fe.zai);
+    (* CR-A13: E_nd (7.0e3 eV) is delayed-neutron energy, counted in kappa_decay *)
+    let expected_prompt = 169.127e6 +. 4.79e6 +. 6.60e6 in
+    let expected_decay = 7.0e3 +. 6.50e6 +. 6.33e6 in
+    Alcotest.(check (float 1.0))
+      "kappa_prompt eV (no Enu, no End)"
+      expected_prompt
+      (Units.to_float fe.kappa_prompt);
+    Alcotest.(check (float 1.0))
+      "kappa_decay eV (includes End)"
+      expected_decay
+      (Units.to_float fe.kappa_decay)
+  | Ok _ -> Alcotest.fail "expected exactly 1 MF1/MT458 record"
+;;
+
+let test_mf8_decay_and_yields () =
+  (match Mf8_mt457.parse_file (find_fixture "pu239_mf8_457.endf") with
+   | Error msg -> Alcotest.fail msg
+   | Ok [ pu239; am242m ] ->
+     Alcotest.(check int) "Pu239 ZAI" 942390 (Nuclide_id.to_int pu239.zai);
+     Alcotest.(check bool)
+       "Pu239 SF lambda > 0"
+       true
+       (Units.to_float pu239.lambda_sf > 0.0);
+     Alcotest.(check int) "Am242m ZAI" 952421 (Nuclide_id.to_int am242m.zai);
+     Alcotest.(check int) "Am242m 2 modes" 2 (Array.length am242m.modes);
+     let br_sum =
+       Array.fold_left (fun a m -> a +. m.Mf8_mt457.branching_ratio) 0.0 am242m.modes
+     in
+     Alcotest.(check (float 1e-10)) "Am242m BR sum = 1" 1.0 br_sum
+   | Ok _ -> Alcotest.fail "expected 2 MF8/MT457 records");
+  (match
+     ( Mf8_mt454_459.parse_file ~target_mt:454 (find_fixture "u235_mf8_454_459.endf")
+     , Mf8_mt454_459.parse_file ~target_mt:459 (find_fixture "u235_mf8_454_459.endf") )
+   with
+   | Ok [ indep ], Ok [ cum ] ->
+     Alcotest.(check int)
+       "U235 2 yield energies"
+       2
+       (Array.length indep.incident_energies_ev);
+     Alcotest.(check int) "U235 3 FP products" 3 (Array.length indep.product_zais);
+     Alcotest.(check int) "I135 ZAI" 531350 cum.product_zais.(0);
+     Alcotest.(check int) "Xe135 ZAI" 541350 cum.product_zais.(1);
+     Alcotest.(check bool)
+       "cum >= indep for Xe135"
+       true
+       (cum.yields.(1) > indep.yields.(1))
+   | Error msg, _ | _, Error msg -> Alcotest.fail msg
+   | Ok _, Ok _ -> Alcotest.fail "unexpected yield table count");
+  (match Atome_endf.Mf8_mt457.classify_rtyp ~z:35 ~a:87 ~rtyp:10.0 ~rfs:0 with
+   | Error _ -> ()
+   | Ok _ -> Alcotest.fail "RTYP=10.0 must be rejected, not misclassified as beta-");
+  let am242m_cards =
+    [| { Atome_endf.Endf_record.f1 = " 9.524200+4"
+       ; f2 = " 2.400000+2"
+       ; f3 = "          0"
+       ; f4 = "          0"
+       ; f5 = "          0"
+       ; f6 = "          0"
+       ; mat = 9547
+       ; mf = 1
+       ; mt = 451
+       }
+     ; { Atome_endf.Endf_record.f1 = " 0.000000+0"
+       ; f2 = " 0.000000+0"
+       ; f3 = "          0"
+       ; f4 = "          1"
+       ; f5 = "          0"
+       ; f6 = "          0"
+       ; mat = 9547
+       ; mf = 1
+       ; mt = 451
+       }
+     ; { Atome_endf.Endf_record.f1 = " 9.524200+4"
+       ; f2 = " 2.400000+2"
+       ; f3 = "          0"
+       ; f4 = "          0"
+       ; f5 = "          0"
+       ; f6 = "          0"
+       ; mat = 9547
+       ; mf = 1
+       ; mt = 458
+       }
+     ; { Atome_endf.Endf_record.f1 = " 0.000000+0"
+       ; f2 = " 0.000000+0"
+       ; f3 = "          0"
+       ; f4 = "          0"
+       ; f5 = "         18"
+       ; f6 = "          0"
+       ; mat = 9547
+       ; mf = 1
+       ; mt = 458
+       }
+     ; { Atome_endf.Endf_record.f1 = " 1.700000+8"
+       ; f2 = " 0.000000+0"
+       ; f3 = " 1.000000+6"
+       ; f4 = " 0.000000+0"
+       ; f5 = " 5.000000+5"
+       ; f6 = " 0.000000+0"
+       ; mat = 9547
+       ; mf = 1
+       ; mt = 458
+       }
+     ; { Atome_endf.Endf_record.f1 = " 7.000000+6"
+       ; f2 = " 0.000000+0"
+       ; f3 = " 6.000000+6"
+       ; f4 = " 0.000000+0"
+       ; f5 = " 6.000000+6"
+       ; f6 = " 0.000000+0"
+       ; mat = 9547
+       ; mf = 1
+       ; mt = 458
+       }
+     ; { Atome_endf.Endf_record.f1 = " 8.000000+6"
+       ; f2 = " 0.000000+0"
+       ; f3 = " 1.970000+8"
+       ; f4 = " 0.000000+0"
+       ; f5 = " 2.050000+8"
+       ; f6 = " 0.000000+0"
+       ; mat = 9547
+       ; mf = 1
+       ; mt = 458
+       }
+    |]
+  in
+  match Atome_endf.Mf1_mt458.parse_cards am242m_cards with
+  | Ok [ fe ] ->
+    Alcotest.(check int) "MF1/MT458 LISO=1 Am-242m ZAI" 952421 (Nuclide_id.to_int fe.zai)
+  | _ -> Alcotest.fail "MF1/MT458 LISO=1 test failed"
+;;
+
+let test_gendf_awr_and_n3n () =
+  let open Atome_endf in
+  match Gendf.parse_file (find_fixture "mini_4g.gendf") with
+  | Error msg -> Alcotest.fail msg
+  | Ok nucs ->
+    let u235 =
+      List.find (fun (n : Gendf.gendf_nuclide) -> Nuclide_id.to_int n.zai = 922350) nucs
+    in
+    let expected_amu = 233.0250 *. 1.00866491595 in
+    Alcotest.(check (float 1e-9))
+      "U235 mass uses AWR*mn [amu]"
+      expected_amu
+      u235.atomic_mass_amu;
+    Alcotest.(check int)
+      "rx_names includes n3n (10 slots)"
+      10
+      (Array.length Gendf.rx_names)
+;;
+
+let test_sph_fixed_point_absorbing_supercell () =
+  let open Atome_bundle in
+  (* 2-region absorbing model where smaller mu increases hom flux (multiplicative update
+     cur_mu * ratio_mu diverges; fixed-point Selengut update converges cleanly). *)
+  let ref_flux = [| 2.0; 1.0 |] in
+  let vols = [| 10.0; 2.0 |] in
+  let eval_hom_flux mu = Ok [| 4.0 /. Float.sqrt mu.(0); 0.5 /. Float.sqrt mu.(1) |] in
+  match
+    Sph.solve_sph_fixed_point
+      ~ref_flux
+      ~region_vols:vols
+      ~n_groups:1
+      ~max_iter:80
+      ~tol:1e-10
+      ~relax:0.8
+      ~eval_hom_flux
+      ()
+  with
+  | Error msg -> Alcotest.fail msg
+  | Ok mu ->
+    let hf = [| 4.0 /. Float.sqrt mu.(0); 0.5 /. Float.sqrt mu.(1) |] in
+    let phi_v_ref = (vols.(0) *. ref_flux.(0)) +. (vols.(1) *. ref_flux.(1)) in
+    let phi_v_hom = (vols.(0) *. hf.(0)) +. (vols.(1) *. hf.(1)) in
+    let norm = phi_v_hom /. phi_v_ref in
+    Alcotest.(check (float 1e-8))
+      "fixed-point mu0 satisfies Eq 3.9"
+      (ref_flux.(0) /. hf.(0) *. norm)
+      mu.(0);
+    Alcotest.(check (float 1e-8))
+      "fixed-point mu1 satisfies Eq 3.9"
+      (ref_flux.(1) /. hf.(1) *. norm)
+      mu.(1)
+;;
+
+let test_gendf_parse_collapse_and_pipeline () =
+  let gendf_path = find_fixture "mini_4g.gendf" in
+  match Gendf.parse_file gendf_path with
+  | Error msg -> Alcotest.fail msg
+  | Ok nucs ->
+    Alcotest.(check int) "3 GENDF nuclides (B10, Na23, U235)" 3 (List.length nucs);
+    let b10 =
+      List.find (fun (n : Gendf.gendf_nuclide) -> Nuclide_id.to_int n.zai = 50100) nucs
+    in
+    (* CR-X01: B-10 capture = MT102 only (tiny), nalpha = MT107 (large), absorption = sum *)
+    Alcotest.(check bool)
+      "B-10 MT102 capture << MT107 nalpha"
+      true
+      (b10.sigma_inf.((2 * 4) + 3) < 1.0 && b10.sigma_inf.((6 * 4) + 3) > 100.0);
+    Alcotest.(check (float 1e-6))
+      "B-10 absorption = capture + np + nalpha (g=3)"
+      (b10.sigma_inf.((2 * 4) + 3)
+       +. b10.sigma_inf.((5 * 4) + 3)
+       +. b10.sigma_inf.((6 * 4) + 3))
+      b10.sigma_inf.((1 * 4) + 3);
+    let u235 =
+      List.find (fun (n : Gendf.gendf_nuclide) -> Nuclide_id.to_int n.zai = 922350) nucs
+    in
+    Alcotest.(check int) "2 temps sorted" 2 (Array.length u235.temp_grid_k);
+    Alcotest.(check (float 1e-6))
+      "E_0 = 1e7 eV descending"
+      1.0e7
+      (Units.to_float u235.energy_bounds_ev.(0));
+    Alcotest.(check (float 1e-12))
+      "E_4 = 1e-5 eV"
+      1.0e-5
+      (Units.to_float u235.energy_bounds_ev.(4));
+    let sum_chi = Array.fold_left ( +. ) 0.0 u235.chi_prompt in
+    Alcotest.(check (float 1e-12)) "chi_prompt sums to 1" 1.0 sum_chi;
+    (* CR-A01/CR-A02: MF6/MT18 IG=0 chi_prompt and MF5/MT455 8-family chi_delayed *)
+    Alcotest.(check (float 1e-6)) "U235 chi_prompt[0] from IG=0" 0.35 u235.chi_prompt.(0);
+    Alcotest.(check int) "U235 chi_delayed length 8*4" 32 (Array.length u235.chi_delayed);
+    Alcotest.(check bool)
+      "U235 chi_delayed differs from chi_prompt"
+      true
+      (Float.abs (u235.chi_delayed.(0) -. u235.chi_prompt.(0)) > 0.05);
+    Alcotest.(check bool)
+      "U235 delayed_lambda_s_inv parsed"
+      true
+      (Option.is_some u235.delayed_lambda_s_inv);
+    Alcotest.(check bool)
+      "U235 nu_delayed_per_family parsed"
+      true
+      (Option.is_some u235.nu_delayed_per_family);
+    Alcotest.(check bool)
+      "U235 inv_vel_s_per_cm converted (0.01 * s/m)"
+      true
+      (Option.is_some u235.inv_vel_s_per_cm);
+    (* Test full Pipeline.build_bundle with 4g->2g collapse + ENDF MF=1/8 + SPH + HDF5
+       emit *)
+    let cfg_path = find_fixture "build_config.json" in
+    (match Atome_bundle.Pipeline.load_build_config_json cfg_path with
+     | Error msg -> Alcotest.fail msg
+     | Ok cfg ->
+       let tmp_dir =
+         Filename.concat (Filename.get_temp_dir_name ()) "atome_service_a_pipeline_e2e"
+       in
+       cleanup_bundle_dir tmp_dir;
+       (match Atome_bundle.Pipeline.build_bundle ~out_dir:tmp_dir cfg with
+        | Error msg -> Alcotest.fail msg
+        | Ok sha ->
+          Alcotest.(check int) "pipeline sha256 len" 64 (String.length sha);
+          let h5_path = Filename.concat tmp_dir "bundle.h5" in
+          let manifest_path = Filename.concat tmp_dir "manifest.json" in
+          let mj = Yojson.Safe.from_file manifest_path in
+          let runtime_h5_ver = Atome_bundle.Hdf5.libversion () in
+          Alcotest.(check string)
+            "manifest hdf5_version matches runtime H5get_libversion"
+            runtime_h5_ver
+            Yojson.Safe.Util.(member "hdf5_version" mj |> to_string);
+          let prov_hash_1 =
+            Yojson.Safe.Util.(member "sha256_provenance" mj |> to_string)
+          in
+          (* CR-A05: Provenance hash is path-independent and includes sph_json + config *)
+          let cfg_copy = { cfg with sph_json = None } in
+          let tmp_dir2 =
+            Filename.concat
+              (Filename.get_temp_dir_name ())
+              "atome_service_a_pipeline_e2e_2"
+          in
+          cleanup_bundle_dir tmp_dir2;
+          (match Atome_bundle.Pipeline.build_bundle ~out_dir:tmp_dir2 cfg_copy with
+           | Error msg -> Alcotest.fail msg
+           | Ok _ ->
+             let mj2 = Yojson.Safe.from_file (Filename.concat tmp_dir2 "manifest.json") in
+             let prov_hash_2 =
+               Yojson.Safe.Util.(member "sha256_provenance" mj2 |> to_string)
+             in
+             Alcotest.(check bool)
+               "sha256_provenance changes when sph_json omitted"
+               true
+               (prov_hash_1 <> prov_hash_2);
+             cleanup_bundle_dir tmp_dir2);
+          Atome_bundle.Hdf5.with_readonly_file h5_path (fun fid ->
+            Alcotest.(check bool)
+              "SPH dataset exists"
+              true
+              (Atome_bundle.Hdf5.exists fid "/macro_tables/csd_rod/sph_factors");
+            let sph_csd =
+              Atome_bundle.Hdf5.read_f64_flat fid "/macro_tables/csd_rod/sph_factors"
+            in
+            Alcotest.(check (float 1e-12)) "csd_rod mu[0]" 0.94 sph_csd.(0);
+            Alcotest.(check (float 1e-12)) "csd_rod mu[1]" 0.88 sph_csd.(1);
+            (* CR-A04: region-spectrum-weighted inv_velocity_s_per_cm differs by region in
+               collapsed group 1 *)
+            let iv =
+              Atome_bundle.Hdf5.read_f64_flat fid "/metadata/inv_velocity_s_per_cm"
+            in
+            Alcotest.(check int) "inv_vel len = 2*2" 4 (Array.length iv);
+            Alcotest.(check bool)
+              "inv_vel[ic_mox, g=1] != inv_vel[csd_rod, g=1]"
+              true
+              (Float.abs (iv.(1) -. iv.(3)) > 1e-12);
+            (* CR-A04: 23-group ANSI/ANS-5.1 decay heat *)
+            let alpha_h =
+              Atome_bundle.Hdf5.read_f64_flat fid "/metadata/decay_heat_ans51/alpha_h"
+            in
+            let lambda_h =
+              Atome_bundle.Hdf5.read_f64_flat
+                fid
+                "/metadata/decay_heat_ans51/lambda_h_s_inv"
+            in
+            Alcotest.(check int) "23 ANS-5.1 decay heat groups" 23 (Array.length alpha_h);
+            Alcotest.(check int) "23 ANS-5.1 lambda groups" 23 (Array.length lambda_h);
+            Alcotest.(check (float 1e-10))
+              "sum(alpha_h) = 1.0"
+              1.0
+              (Array.fold_left ( +. ) 0.0 alpha_h);
+            (* CR-A04: kappa_capture_ev > 0 & transmutation_branching populated *)
+            let kc_u235 =
+              Atome_bundle.Hdf5.read_f64_flat
+                fid
+                "/nuclides/92_235_0/scalars/kappa_capture_ev"
+            in
+            Alcotest.(check bool) "U235 kappa_capture_ev > 0" true (kc_u235.(0) > 1.0e6);
+            Alcotest.(check bool)
+              "U235 transmutation_branching populated"
+              true
+              (Atome_bundle.Hdf5.exists
+                 fid
+                 "/nuclides/92_235_0/transmutation_branching/rx_id");
+            (* CR-A02: real delayed spectra written *)
+            let cd =
+              Atome_bundle.Hdf5.read_f64_flat
+                fid
+                "/nuclides/92_235_0/fission_spectra/chi_delayed"
+            in
+            let cp =
+              Atome_bundle.Hdf5.read_f64_flat
+                fid
+                "/nuclides/92_235_0/fission_spectra/chi_prompt"
+            in
+            Alcotest.(check bool)
+              "bundle chi_delayed != chi_prompt"
+              true
+              (Float.abs (cd.(0) -. cp.(0)) > 1e-3));
+          cleanup_bundle_dir tmp_dir))
+;;
+
+let test_pipeline_reject_missing_mt458_and_atomic_writer () =
+  let open Atome_bundle in
+  let cfg_path = find_fixture "build_config.json" in
+  match Pipeline.load_build_config_json cfg_path with
+  | Error msg -> Alcotest.fail msg
+  | Ok cfg ->
+    let bad_cfg = { cfg with mf1_mt458_files = [] } in
+    let tmp_bad =
+      Filename.concat (Filename.get_temp_dir_name ()) "atome_missing_mt458_test"
+    in
+    cleanup_bundle_dir tmp_bad;
+    Alcotest.(check bool)
+      "rejects fissile nuclide lacking MF1/MT458"
+      true
+      (Result.is_error (Pipeline.build_bundle ~out_dir:tmp_bad bad_cfg));
+    Alcotest.(check bool)
+      "no output dir left on pipeline error"
+      false
+      (Sys.file_exists tmp_bad);
+    (* CR-A10: manifest > 64 KiB leaves NO partial bundle.h5 *)
+    let b = Synthetic.make_two_group_analytic () in
+    let huge_id = String.make 70_000 'x' in
+    let b_huge = { b with meta = { b.meta with library_id = huge_id } } in
+    let tmp_atomic =
+      Filename.concat (Filename.get_temp_dir_name ()) "atome_atomic_writer_test"
+    in
+    cleanup_bundle_dir tmp_atomic;
+    Alcotest.(check bool)
+      "rejects > 64 KiB manifest"
+      true
+      (Result.is_error (Writer.write_bundle ~out_dir:tmp_atomic b_huge));
+    Alcotest.(check bool)
+      "no half-written bundle.h5 left behind"
+      false
+      (Sys.file_exists (Filename.concat tmp_atomic "bundle.h5"))
+;;
+
+let test_sf_only_and_transmutation_collapse () =
+  let open Atome_bundle in
+  (* Extra sf_yields bug: SF-only nuclide (ky=0, ne=0, ksf>0) writes sf_product_zais &
+     sf_yields *)
+  let b = Synthetic.make_two_group_analytic () in
+  let u = b.Types.nuclides.(0) in
+  let na = b.Types.nuclides.(1) in
+  let sf_only =
+    { na with
+      zai = Synthetic.must_zai 96 244 0
+    ; lambda_sf_s_inv = Units.s_inv 1.0e-11
+    ; fission_yields =
+        { incident_energies_ev = [||]
+        ; product_zais = [||]
+        ; indep_yields = [||]
+        ; cum_yields = [||]
+        ; sf_product_zais = [| 531350; 541350 |]
+        ; sf_yields = [| 0.03; 0.06 |]
+        }
+    }
+  in
+  let b_sf = { b with nuclides = [| u; sf_only |] } in
+  let tmp_sf = Filename.concat (Filename.get_temp_dir_name ()) "atome_sf_only_test" in
+  cleanup_bundle_dir tmp_sf;
+  (match Writer.write_bundle ~out_dir:tmp_sf b_sf with
+   | Error msg -> Alcotest.fail msg
+   | Ok _ ->
+     Hdf5.with_readonly_file (Filename.concat tmp_sf "bundle.h5") (fun fid ->
+       Alcotest.(check bool)
+         "SF-only sf_product_zais written when ky=0, ne=0"
+         true
+         (Hdf5.exists fid "/nuclides/96_244_0/fission_yields/sf_product_zais");
+       let sf_y = Hdf5.read_f64_flat fid "/nuclides/96_244_0/fission_yields/sf_yields" in
+       Alcotest.(check (float 1e-12)) "sf_yields[1]" 0.06 sf_y.(1));
+     cleanup_bundle_dir tmp_sf);
+  (* CR-A09: capture-rate-weighted isomeric ratios in Collapse & Result error on bad SPH *)
+  let u_tb =
+    { u with
+      transmutation_branching =
+        { rx_id = [| 0 |]; target_zais = [| 922360 |]; isomeric_ratios = [| 0.2; 0.8 |] }
+    }
+  in
+  let b_tb = { b with nuclides = [| u_tb; na |] } in
+  let flux = [| 1.0; 1.0 |] in
+  (match
+     Collapse.collapse_bundle
+       ~target_bounds_ev:(Array.map Units.ev [| 1.964e7; 1.0e-5 |])
+       ~flux_spectrum:flux
+       b_tb
+   with
+   | Error msg -> Alcotest.fail msg
+   | Ok c ->
+     (* u.sigma_inf capture = [0.5; 2.0], flux = [1.0; 1.0] -> (0.2*0.5 +
+        0.8*2.0)/(0.5+2.0) = 1.7/2.5 = 0.68 *)
+     let iso = c.nuclides.(0).transmutation_branching.isomeric_ratios.(0) in
+     Alcotest.(check (float 1e-12)) "capture-rate-weighted isomeric ratio = 0.68" 0.68 iso);
+  let b_bad_sph = { b with sph_factors = [| "core", [| 1.0; 1.0; 1.0 |] |] } in
+  Alcotest.(check bool)
+    "collapse returns Error on SPH length mismatch (no failwith)"
+    true
+    (Result.is_error
+       (Collapse.collapse_bundle
+          ~target_bounds_ev:(Array.map Units.ev [| 1.964e7; 1.0e-5 |])
+          ~flux_spectrum:flux
+          b_bad_sph))
+;;
+
+let test_escape_xs_and_external_decks () =
+  match Atome_bundle.Escape_xs.mean_chord_annular_cm ~r_in_cm:0.10 ~r_fo_cm:0.357 with
+  | Error msg -> Alcotest.fail msg
+  | Ok lbar ->
+    Alcotest.(check bool) "mean chord > 0" true (lbar > 0.6 && lbar < 0.72);
+    (match
+       Atome_bundle.Escape_xs.compute_escape_xs
+         ~bell_factor:1.20
+         ~mean_chord_cm:[| lbar |]
+         ~dancoff:[| 0.35; 0.40 |]
+         ~n_groups:2
+     with
+     | Error msg -> Alcotest.fail msg
+     | Ok exs ->
+       Alcotest.(check bool)
+         "sigma_e[0] > sigma_e[1]"
+         true
+         (exs.sigma_e_cm_inv.(0) > exs.sigma_e_cm_inv.(1));
+       let deck =
+         Atome_bundle.External_decks.emit_njoy2016_deck
+           ~za:92235
+           ~mat:9228
+           ~library_name:"JEFF-3.3"
+           ~temp_grid_k:[| 600.0; 1200.0; 1800.0 |]
+           ~sigma0_grid_b:[| 1.0e10; 1.0e2; 10.0 |]
+           ~energy_bounds_ev:[| 1.0e7; 1.0e5; 1.0e-5 |]
+       in
+       (* CR-A07: Card 8c for iwt=4, Card 9 per temperature (3 temps + 1 mat=0 = 4 '0/'
+          lines), and 5 455 *)
+       Alcotest.(check bool)
+         "NJOY deck has Card 8c and 5 455 delayed chi"
+         true
+         (contains_substring ~needle:"0.10 0.0253 8.2085e5 1.40e6 /" deck
+          && contains_substring ~needle:"5 455 'delayed chi'/" deck);
+       let lines = String.split_on_char '\n' deck in
+       let count_occ target =
+         List.fold_left
+           (fun acc l -> if String.trim l = target then acc + 1 else acc)
+           0
+           lines
+       in
+       Alcotest.(check int)
+         "3 temperature blocks request 5 455"
+         3
+         (count_occ "5 455 'delayed chi'/");
+       Alcotest.(check int) "3 temp 0/ + 1 mat 0/ inside groupr" 4 (count_occ "0/");
+       let tmp_xml =
+         Filename.concat (Filename.get_temp_dir_name ()) "atome_openmc_xml_test"
+       in
+       (match
+          Atome_bundle.External_decks.emit_openmc_supercell_xml
+            ~out_dir:tmp_xml
+            ~energy_bounds_ev:[| 1.0e7; 1.0e5; 1.0e-5 |]
+        with
+        | Error msg -> Alcotest.fail msg
+        | Ok () ->
+          let mat_xml = read_all_file (Filename.concat tmp_xml "materials.xml") in
+          Alcotest.(check bool)
+            "materials.xml uses C12 & C13 (no C0)"
+            true
+            (contains_substring ~needle:"\"C12\"" mat_xml
+             && contains_substring ~needle:"\"C13\"" mat_xml
+             && not (contains_substring ~needle:"\"C0\"" mat_xml));
+          List.iter
+            (fun f ->
+              try Sys.remove (Filename.concat tmp_xml f) with
+              | _ -> ())
+            [ "materials.xml"; "geometry.xml"; "settings.xml"; "tallies.xml" ];
+          (try Unix.rmdir tmp_xml with
+           | _ -> ())))
+;;
+
+let write_synthetic_openmc_v182
+  ~h5_path
+  ~n_realizations
+  ~flux_cell0_asc
+  ~flux_cell1_asc
+  ?(energy_first = false)
+  ()
+  =
+  let open Atome_bundle in
+  Hdf5.with_new_file h5_path (fun fid ->
+    Hdf5.write_i32_scalar fid "/tallies/tally 1/n_realizations" n_realizations;
+    Hdf5.write_strings
+      fid
+      "/tallies/tally 1/score_bins"
+      [| 3 |]
+      [| "total"; "flux"; "fission" |];
+    if energy_first
+    then (
+      Hdf5.write_i32 fid "/tallies/tally 1/filters" [| 2 |] [| 2; 1 |];
+      Hdf5.write_strings fid "/tallies/filters/filter 2/type" [||] [| "energy" |];
+      Hdf5.write_f64
+        fid
+        "/tallies/filters/filter 2/bins"
+        [| 3 |]
+        [| 1.0e-5; 1.0e5; 1.0e7 |];
+      Hdf5.write_strings fid "/tallies/filters/filter 1/type" [||] [| "cell" |];
+      Hdf5.write_i32 fid "/tallies/filters/filter 1/bins" [| 2 |] [| 10; 20 |])
+    else (
+      Hdf5.write_i32 fid "/tallies/tally 1/filters" [| 2 |] [| 1; 2 |];
+      Hdf5.write_strings fid "/tallies/filters/filter 1/type" [||] [| "cell" |];
+      Hdf5.write_i32 fid "/tallies/filters/filter 1/bins" [| 2 |] [| 10; 20 |];
+      Hdf5.write_strings fid "/tallies/filters/filter 2/type" [||] [| "energy" |];
+      Hdf5.write_f64
+        fid
+        "/tallies/filters/filter 2/bins"
+        [| 3 |]
+        [| 1.0e-5; 1.0e5; 1.0e7 |]);
+    let results = Array.make (4 * 3 * 2) 0.0 in
+    let nr = float_of_int n_realizations in
+    let set_bin b total_v flux_v fiss_v =
+      results.(((b * 3) + 0) * 2) <- total_v *. nr;
+      results.((((b * 3) + 0) * 2) + 1) <- (total_v *. nr) ** 2.0;
+      results.(((b * 3) + 1) * 2) <- flux_v *. nr;
+      results.((((b * 3) + 1) * 2) + 1) <- (flux_v *. nr) ** 2.0;
+      results.(((b * 3) + 2) * 2) <- fiss_v *. nr;
+      results.((((b * 3) + 2) * 2) + 1) <- (fiss_v *. nr) ** 2.0
+    in
+    if energy_first
+    then (
+      set_bin 0 9.0 flux_cell0_asc.(0) 1.0;
+      set_bin 1 7.0 flux_cell1_asc.(0) 0.0;
+      set_bin 2 8.0 flux_cell0_asc.(1) 2.0;
+      set_bin 3 6.0 flux_cell1_asc.(1) 0.0)
+    else (
+      set_bin 0 9.0 flux_cell0_asc.(0) 1.0;
+      set_bin 1 8.0 flux_cell0_asc.(1) 2.0;
+      set_bin 2 7.0 flux_cell1_asc.(0) 0.0;
+      set_bin 3 6.0 flux_cell1_asc.(1) 0.0);
+    Hdf5.write_f64 fid "/tallies/tally 1/results" [| 4; 3; 2 |] results)
+;;
+
+let test_openmc_v18_2_sph () =
+  let open Atome_bundle in
+  let tmp_ref = Filename.temp_file "openmc_ref_v182_" ".h5" in
+  let tmp_hom = Filename.temp_file "openmc_hom_v182_" ".h5" in
+  let tmp_ref_t = Filename.temp_file "openmc_ref_efirst_" ".h5" in
+  Fun.protect
+    ~finally:(fun () ->
+      (try Sys.remove tmp_ref with
+       | _ -> ());
+      (try Sys.remove tmp_hom with
+       | _ -> ());
+      try Sys.remove tmp_ref_t with
+      | _ -> ())
+    (fun () ->
+      (* OpenMC stores volume-integrated V_m * phi_m! Volumes=[10.0; 2.0], so cell-avg
+         [2.0; 4.0] & [1.0; 3.0] give OpenMC tallies [20.0; 40.0] & [2.0; 6.0]. *)
+      write_synthetic_openmc_v182
+        ~h5_path:tmp_ref
+        ~n_realizations:100
+        ~flux_cell0_asc:[| 20.0; 40.0 |]
+        ~flux_cell1_asc:[| 2.0; 6.0 |]
+        ();
+      write_synthetic_openmc_v182
+        ~h5_path:tmp_ref_t
+        ~n_realizations:100
+        ~flux_cell0_asc:[| 20.0; 40.0 |]
+        ~flux_cell1_asc:[| 2.0; 6.0 |]
+        ~energy_first:true
+        ();
+      write_synthetic_openmc_v182
+        ~h5_path:tmp_hom
+        ~n_realizations:50
+        ~flux_cell0_asc:[| 20.0; 40.0 |]
+        ~flux_cell1_asc:[| 4.0; 6.0 |]
+        ();
+      match
+        ( Sph.read_openmc_tally_mean
+            ~h5_path:tmp_ref
+            ~tally_id:1
+            ~score:(Sph.Score_name "flux")
+            ()
+        , Sph.read_openmc_tally_mean
+            ~h5_path:tmp_ref_t
+            ~tally_id:1
+            ~score:(Sph.Score_name "flux")
+            () )
+      with
+      | Error msg, _ | _, Error msg -> Alcotest.fail msg
+      | Ok ref_raw, Ok ref_raw_t ->
+        Alcotest.(check (float 1e-12)) "cell0 fast V*phi" 40.0 ref_raw.(0);
+        Alcotest.(check (float 1e-12)) "cell0 slow V*phi" 20.0 ref_raw.(1);
+        Alcotest.(check (float 1e-12)) "cell1 fast V*phi" 6.0 ref_raw.(2);
+        Alcotest.(check (float 1e-12)) "cell1 slow V*phi" 2.0 ref_raw.(3);
+        for i = 0 to 3 do
+          Alcotest.(check (float 1e-12))
+            "transposed tally matches"
+            ref_raw.(i)
+            ref_raw_t.(i)
+        done;
+        let region_vols = [| 10.0; 2.0 |] in
+        let region_ids = [| "ic_mox"; "csd_rod" |] in
+        (match
+           Sph.sph_from_openmc_statepoint
+             ~ref_h5_path:tmp_ref_t
+             ~tally_id:1
+             ~score:(Sph.Score_name "flux")
+             ~hom_h5_path:tmp_hom
+             ~region_ids
+             ~region_vols
+             ~n_groups:2
+             ()
+         with
+         | Error msg -> Alcotest.fail msg
+         | Ok tbl ->
+           let _, mu0 = tbl.(0) in
+           let _, mu1 = tbl.(1) in
+           Alcotest.(check (float 1e-12)) "fast group mu0 = 1" 1.0 mu0.(0);
+           Alcotest.(check (float 1e-12)) "fast group mu1 = 1" 1.0 mu1.(0);
+           Alcotest.(check (float 1e-12)) "slow group Selengut mu0" (12.0 /. 11.0) mu0.(1);
+           Alcotest.(check (float 1e-12)) "slow group Selengut mu1" (6.0 /. 11.0) mu1.(1));
+        (match
+           Sph.sph_from_openmc_statepoint
+             ~ref_h5_path:tmp_ref
+             ~tally_id:1
+             ~score:(Sph.Score_name "flux")
+             ~hom_flux:[| 4.0; 2.0; 3.0; 2.0 |]
+             ~region_ids
+             ~region_vols
+             ~n_groups:2
+             ()
+         with
+         | Error msg -> Alcotest.fail msg
+         | Ok tbl2 ->
+           let _, mu0 = tbl2.(0) in
+           let _, mu1 = tbl2.(1) in
+           Alcotest.(check (float 1e-12)) "mixed slow mu0" (12.0 /. 11.0) mu0.(1);
+           Alcotest.(check (float 1e-12)) "mixed slow mu1" (6.0 /. 11.0) mu1.(1)))
+;;
+
+let qcheck_five_service_a_invariants =
+  QCheck.Test.make
+    ~count:100
+    ~name:"Service A 5 validation invariants & NJOY GROUPR closure"
+    QCheck.(
+      quad
+        (float_range 6.5 20.0)
+        (float_range 0.5 3.0)
+        (float_range 0.1 1.5)
+        (float_range 0.01 0.5))
+    (fun (sig_t_g0, sig_c_g0, off_scatter, br1) ->
+      let open Atome_bundle in
+      let b = Synthetic.make_two_group_analytic () in
+      let u = b.nuclides.(0) in
+      let g = 2 in
+      let sig_f_g0 = 2.0 in
+      let sig_n2n_g0 = 0.2 in
+      let sig_a_g0 = sig_c_g0 +. sig_f_g0 in
+      let sig_t = [| sig_t_g0; u.Types.sigma_inf.(1) |] in
+      let sig_a = [| sig_a_g0; u.Types.sigma_inf.(3) |] in
+      let sig_n2n = [| sig_n2n_g0; 0.0 |] in
+      let off = [| 0.0; 0.0; off_scatter; 0.0 |] in
+      let s0 =
+        Synthetic.build_s0_csr_with_groupr_closure
+          ~g
+          ~sig_t
+          ~sig_a
+          ~sig_n2n
+          ~off_diag_dense:off
+      in
+      let sigma_inf = Array.copy u.Types.sigma_inf in
+      sigma_inf.(0) <- sig_t_g0;
+      sigma_inf.(2) <- sig_a_g0;
+      sigma_inf.(4) <- sig_c_g0;
+      sigma_inf.(6) <- sig_f_g0;
+      sigma_inf.(8) <- sig_n2n_g0;
+      sigma_inf.(14) <- 2.5 *. sig_f_g0;
+      sigma_inf.(16) <- sig_a_g0 +. sig_n2n_g0;
+      let br_norm = br1 /. (br1 +. 1.0) in
+      let u' =
+        { u with
+          Types.sigma_inf
+        ; scatter_l = [| s0; u.scatter_l.(1); u.scatter_l.(2); u.scatter_l.(3) |]
+        ; decay_lambda_s_inv = Units.s_inv 1e-6
+        ; decay_branching =
+            { mode_id = [| 0; 2 |]
+            ; target_zais = [| 932350; 902310 |]
+            ; branching_ratios = [| br_norm; 1.0 -. br_norm |]
+            }
+        }
+      in
+      let b' = { b with nuclides = [| u'; b.nuclides.(1) |] } in
+      Result.is_ok (Validate.validate_bundle b'))
+;;
+
+let qcheck_negative_validation_cases =
+  QCheck.Test.make
+    ~count:100
+    ~name:
+      "Negative invariants rejected (bounds, chi!=1, f<=0, dup ZAI, neg diag, unsafe \
+       region)"
+    QCheck.(
+      quad
+        (float_range 0.1 5.0)
+        (float_range 0.05 0.5)
+        (float_range (-2.0) 0.0)
+        (float_range 1.01 2.0))
+    (fun (e_delta, chi_err, bad_f, bad_dancoff) ->
+      let open Atome_bundle in
+      let b = Synthetic.make_two_group_analytic () in
+      let u = b.nuclides.(0) in
+      (* 1. Unordered energy bounds *)
+      let bad_eb = Array.copy b.meta.energy_bounds_ev in
+      bad_eb.(1) <- Units.ev (Units.to_float bad_eb.(0) +. e_delta);
+      let r1 =
+        Result.is_error
+          (Validate.validate_bundle
+             { b with meta = { b.meta with energy_bounds_ev = bad_eb } })
+      in
+      (* 2. sum(chi_prompt) != 1 *)
+      let bad_chi = Array.copy u.chi_prompt in
+      bad_chi.(0) <- bad_chi.(0) +. chi_err;
+      let r2 =
+        Result.is_error
+          (Validate.validate_bundle
+             { b with nuclides = [| { u with chi_prompt = bad_chi }; b.nuclides.(1) |] })
+      in
+      (* 3. f_factors <= 0 *)
+      let bad_ff = Array.copy u.f_factors in
+      bad_ff.(0) <- bad_f;
+      let r3 =
+        Result.is_error
+          (Validate.validate_bundle
+             { b with nuclides = [| { u with f_factors = bad_ff }; b.nuclides.(1) |] })
+      in
+      (* 4. Duplicate ZAIs *)
+      let r4 =
+        Result.is_error (Validate.validate_bundle { b with nuclides = [| u; u |] })
+      in
+      (* 5. Negative implied GROUPR diagonal (huge off-diagonal scatter) *)
+      let big_off = Array.copy u.scatter_l.(0).values in
+      let huge_s0 =
+        { (u.scatter_l.(0)) with values = Array.map (fun v -> v +. 100.0) big_off }
+      in
+      let r5 =
+        Result.is_error
+          (Validate.validate_bundle
+             { b with
+               nuclides =
+                 [| { u with
+                      scatter_l =
+                        [| huge_s0; u.scatter_l.(1); u.scatter_l.(2); u.scatter_l.(3) |]
+                    }
+                  ; b.nuclides.(1)
+                 |]
+             })
+      in
+      (* 6. Dancoff outside [0,1] & unsafe region_id *)
+      let bad_dc = Array.make 2 bad_dancoff in
+      let r6 =
+        Result.is_error
+          (Validate.validate_bundle
+             { b with escape_xs = { b.escape_xs with dancoff = bad_dc } })
+      in
+      let r7 =
+        Result.is_error
+          (Validate.validate_bundle
+             { b with meta = { b.meta with region_ids = [| "../bad" |] } })
+      in
+      r1 && r2 && r3 && r4 && r5 && r6 && r7)
 ;;
 
 let () =
   Alcotest.run
     "atome_service_a"
-    [ ( "smoke"
-      , [ Alcotest.test_case "unit_add_and_sha256" `Quick test_unit_add_and_sha256 ] )
-    ; "properties", [ QCheck_alcotest.to_alcotest qcheck_add_commutative ]
+    [ ( "unit_and_bundle"
+      , [ Alcotest.test_case "unit_mul_and_sha256" `Quick test_unit_mul_and_sha256
+        ; Alcotest.test_case "nuclide_id_and_lfp" `Quick test_nuclide_id_and_lfp
+        ; Alcotest.test_case
+            "synthetic_bundles_and_hdf5_emit"
+            `Quick
+            test_synthetic_bundles_and_hdf5_emit
+        ; Alcotest.test_case
+            "compile_fail_type_safety"
+            `Quick
+            test_compile_fail_type_safety
+        ; Alcotest.test_case "endf_float_and_mf1_458" `Quick test_endf_float_and_mf1_458
+        ; Alcotest.test_case "mf8_decay_and_yields" `Quick test_mf8_decay_and_yields
+        ; Alcotest.test_case
+            "gendf_parse_collapse_and_pipeline"
+            `Quick
+            test_gendf_parse_collapse_and_pipeline
+        ; Alcotest.test_case
+            "pipeline_reject_missing_mt458_and_atomic_writer"
+            `Quick
+            test_pipeline_reject_missing_mt458_and_atomic_writer
+        ; Alcotest.test_case
+            "sf_only_and_transmutation_collapse"
+            `Quick
+            test_sf_only_and_transmutation_collapse
+        ; Alcotest.test_case
+            "escape_xs_and_external_decks"
+            `Quick
+            test_escape_xs_and_external_decks
+        ; Alcotest.test_case "openmc_v18_2_sph" `Quick test_openmc_v18_2_sph
+        ; Alcotest.test_case "gendf_awr_and_n3n" `Quick test_gendf_awr_and_n3n
+        ; Alcotest.test_case
+            "sph_fixed_point_absorbing_supercell"
+            `Quick
+            test_sph_fixed_point_absorbing_supercell
+        ] )
+    ; ( "properties"
+      , [ QCheck_alcotest.to_alcotest qcheck_units_scaling_bilinear
+        ; QCheck_alcotest.to_alcotest qcheck_zai_bijection
+        ; QCheck_alcotest.to_alcotest qcheck_five_service_a_invariants
+        ; QCheck_alcotest.to_alcotest qcheck_negative_validation_cases
+        ] )
     ]
 ;;

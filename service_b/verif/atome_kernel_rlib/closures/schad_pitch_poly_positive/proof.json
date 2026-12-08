@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_schad_pitch_poly_positive": { "prover": "alt-ergo", "time": 0.016 }
+    }
+  }
+}

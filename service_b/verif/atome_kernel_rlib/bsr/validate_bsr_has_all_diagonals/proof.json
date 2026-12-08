@@ -1,0 +1,9 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_find_bsr_entry": { "prover": "alt-ergo", "time": 0.011 },
+      "vc_validate_bsr_has_all_diagonals": { "prover": "z3", "time": 0.03 }
+    }
+  }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "atome-viz"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hybrid 2D Plotters, VTU/PVD 3D ParaView export, and CSV telemetry for Atome"
+
+[dependencies]
+plotters = { version = "0.3.7", default-features = false, features = [
+  "svg_backend",
+  "bitmap_backend",
+  "bitmap_encoder",
+  "bitmap_gif",
+  "ttf",
+  "fontconfig-dlopen",
+  "all_series",
+  "all_elements",
+  "full_palette",
+  "colormaps",
+] }
+
+[lints]
+workspace = true

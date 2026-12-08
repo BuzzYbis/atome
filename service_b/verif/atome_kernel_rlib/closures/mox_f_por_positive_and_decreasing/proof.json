@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_mox_f_por_positive_and_decreasing": {
+        "prover": "z3",
+        "time": 0.005
+      }
+    }
+  }
+}

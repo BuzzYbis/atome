@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Atome unified CI verification script (Zero Python)
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+echo "==> (a) Typst compile specifications into export/"
+mkdir -p export
+typst compile docs/main_physics.typ export/main_physics.pdf
+typst compile docs/main_numerics.typ export/main_numerics.pdf
+
+echo "==> (b) Service A (OxCaml / Dune build, tests, format)"
+(
+  cd "$REPO_ROOT/service_a"
+  if [ -d "$REPO_ROOT/service_a/_opam" ] && command -v opam >/dev/null 2>&1; then
+    opam exec --switch="$REPO_ROOT/service_a" -- dune build
+    opam exec --switch="$REPO_ROOT/service_a" -- dune runtest
+    opam exec --switch="$REPO_ROOT/service_a" -- dune build @fmt
+  elif command -v opam >/dev/null 2>&1 && opam var prefix >/dev/null 2>&1; then
+    opam exec -- dune build
+    opam exec -- dune runtest
+    opam exec -- dune build @fmt
+  else
+    dune build
+    dune runtest
+    dune build @fmt
+  fi
+)
+
+echo "==> (c) Service B (Rust fmt, Clippy, workspace tests + Creusot proof replay)"
+(
+  cd "$REPO_ROOT/service_b"
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  cargo creusot --replay -p atome-kernel
+)
+
+echo "==> (d) Kani bounded model checking (atome-data & atome-kernel)"
+if cargo kani --version >/dev/null 2>&1; then
+  (
+    cd "$REPO_ROOT/service_b"
+    cargo kani -p atome-data
+    cargo kani -p atome-kernel
+  )
+else
+  echo "cargo-kani not installed; skipping Kani bounded model checking."
+fi
+
+echo "==> All CI checks passed."

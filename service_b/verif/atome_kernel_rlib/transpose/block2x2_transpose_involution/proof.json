@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_block2x2_transpose_involution_T": {
+        "prover": "alt-ergo",
+        "time": 0.012
+      }
+    }
+  }
+}

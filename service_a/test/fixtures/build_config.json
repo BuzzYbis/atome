@@ -1,0 +1,22 @@
+{
+  "library_id": "JEFF-3.3-MINI-2G",
+  "njoy_version": "2016.78",
+  "openmc_version": "0.15.0",
+  "allow_upscatter": false,
+  "region_ids": ["ic_mox", "csd_rod"],
+  "region_spectra": {
+    "ic_mox": [0.60, 0.25, 0.10, 0.05],
+    "csd_rod": [0.15, 0.25, 0.35, 0.25]
+  },
+  "gendf_files": ["mini_4g.gendf"],
+  "mf1_mt458_files": ["u235_mf1_458.endf"],
+  "mf8_mt457_files": ["pu239_mf8_457.endf"],
+  "mf8_mt454_files": ["u235_mf8_454_459.endf"],
+  "mf8_mt459_files": ["u235_mf8_454_459.endf"],
+  "sph_json": "sph_test.json",
+  "target_bounds_ev": [1.0e7, 1.0e5, 1.0e-5],
+  "flux_spectrum": [0.45, 0.30, 0.15, 0.10],
+  "bell_factor": 1.20,
+  "mean_chord_cm": [0.60, 0.42],
+  "dancoff": [0.35, 0.35, 0.35, 0.35, 0.15, 0.15, 0.15, 0.15]
+}

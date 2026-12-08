@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_marshak_factored_form_equiv": {
+        "prover": "alt-ergo",
+        "time": 0.166
+      }
+    }
+  }
+}

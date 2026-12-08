@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_wielandt_shift_no_singularity": { "prover": "z3", "time": 0.005 }
+    }
+  }
+}

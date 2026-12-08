@@ -1,0 +1,495 @@
+//! Pure-Rust VTK XML UnstructuredGrid (`.vtu`) and ParaView Collection (`.pvd`) writer.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use crate::VizError;
+
+/// Standard VTK unstructured cell type codes supported by Atome meshes.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VtkCellType {
+    Triangle = 5,
+    Polygon = 7,
+    Quad = 9,
+    Wedge = 13,
+    HexagonalPrism = 16,
+}
+
+impl VtkCellType {
+    /// Convert a raw VTK numeric cell type code into `VtkCellType`.
+    pub fn from_vtk_code(code: u8) -> Result<Self, VizError> {
+        match code {
+            5 => Ok(Self::Triangle),
+            7 => Ok(Self::Polygon),
+            9 => Ok(Self::Quad),
+            13 => Ok(Self::Wedge),
+            16 => Ok(Self::HexagonalPrism),
+            other => Err(VizError::InvalidData(format!(
+                "unsupported VTK cell type code {other}"
+            ))),
+        }
+    }
+}
+
+/// Borrowed view over an unstructured mesh ready for VTK XML export.
+pub struct UnstructuredMeshView<'a> {
+    pub points: &'a [[f64; 3]],
+    pub connectivity: &'a [u32],
+    pub offsets: &'a [u32],
+    pub cell_types: &'a [VtkCellType],
+}
+
+/// Borrowed view over a scalar cell-centered field exported into `<CellData>`.
+pub struct CellFieldView<'a> {
+    pub name: &'a str,
+    pub values: &'a [f64],
+}
+
+fn is_legal_xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r' | '\u{0020}'..='\u{007E}' | '\u{0080}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if !is_legal_xml_char(ch) {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn validate_vtu_inputs(
+    mesh: &UnstructuredMeshView<'_>,
+    fields: &[CellFieldView<'_>],
+) -> Result<(), VizError> {
+    let i32_max = i32::MAX as usize;
+    if mesh.points.len() > i32_max
+        || mesh.connectivity.len() > i32_max
+        || mesh.cell_types.len() > i32_max
+    {
+        return Err(VizError::InvalidData(
+            "VTU counts exceed Int32 limit (i32::MAX)".to_owned(),
+        ));
+    }
+    for (pt_idx, p) in mesh.points.iter().enumerate() {
+        if p.iter().any(|&c| !c.is_finite()) {
+            return Err(VizError::InvalidData(format!(
+                "non-finite VTU point coordinate at point {pt_idx}"
+            )));
+        }
+    }
+    let n_cells = mesh.cell_types.len();
+    if mesh.offsets.len() != n_cells {
+        return Err(VizError::InvalidData(format!(
+            "offsets length ({}) != cell_types length ({n_cells})",
+            mesh.offsets.len()
+        )));
+    }
+    let mut prev_offset = 0usize;
+    for (cell_idx, (&offset_u32, &cell_ty)) in
+        mesh.offsets.iter().zip(mesh.cell_types.iter()).enumerate()
+    {
+        let offset = offset_u32 as usize;
+        if offset < prev_offset || offset > mesh.connectivity.len() {
+            return Err(VizError::InvalidData(format!(
+                "invalid cell offset {offset} at cell {cell_idx} (prev={prev_offset}, conn_len={})",
+                mesh.connectivity.len()
+            )));
+        }
+        let n_verts = offset - prev_offset;
+        let arity_ok = match cell_ty {
+            VtkCellType::Triangle => n_verts == 3,
+            VtkCellType::Polygon => n_verts >= 3,
+            VtkCellType::Quad => n_verts == 4,
+            VtkCellType::Wedge => n_verts == 6,
+            VtkCellType::HexagonalPrism => n_verts == 12,
+        };
+        if !arity_ok {
+            return Err(VizError::InvalidData(format!(
+                "cell {cell_idx} type {cell_ty:?} has invalid vertex count {n_verts}"
+            )));
+        }
+        prev_offset = offset;
+    }
+    if n_cells > 0 && prev_offset != mesh.connectivity.len() {
+        return Err(VizError::InvalidData(format!(
+            "final cell offset ({prev_offset}) != connectivity length ({})",
+            mesh.connectivity.len()
+        )));
+    }
+    if n_cells == 0 && !mesh.connectivity.is_empty() {
+        return Err(VizError::InvalidData(
+            "non-empty connectivity with zero cells".to_owned(),
+        ));
+    }
+    for &pt_idx in mesh.connectivity {
+        if (pt_idx as usize) >= mesh.points.len() {
+            return Err(VizError::InvalidData(format!(
+                "connectivity point index {pt_idx} out of bounds (points={})",
+                mesh.points.len()
+            )));
+        }
+    }
+    let mut seen_names = HashSet::with_capacity(fields.len());
+    for field in fields {
+        if field.name.trim().is_empty() {
+            return Err(VizError::InvalidData(
+                "cell field name must not be empty".to_owned(),
+            ));
+        }
+        if field.name.chars().any(|c| !is_legal_xml_char(c)) {
+            return Err(VizError::InvalidData(format!(
+                "cell field name '{}' contains illegal XML 1.0 control characters",
+                field.name
+            )));
+        }
+        if !seen_names.insert(field.name) {
+            return Err(VizError::InvalidData(format!(
+                "duplicate VTU cell field name '{}'",
+                field.name
+            )));
+        }
+        if field.values.len() != n_cells {
+            return Err(VizError::InvalidData(format!(
+                "field '{}' length ({}) != n_cells ({n_cells})",
+                field.name,
+                field.values.len()
+            )));
+        }
+        if field.values.iter().any(|&v| !v.is_finite()) {
+            return Err(VizError::InvalidData(format!(
+                "field '{}' contains non-finite value",
+                field.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Write a single `.vtu` XML UnstructuredGrid file containing cell geometry and scalar cell fields.
+pub fn write_vtu(
+    path: &Path,
+    mesh: &UnstructuredMeshView<'_>,
+    fields: &[CellFieldView<'_>],
+) -> Result<(), VizError> {
+    validate_vtu_inputs(mesh, fields)?;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut w = BufWriter::new(File::create(path)?);
+    let n_points = mesh.points.len();
+    let n_cells = mesh.cell_types.len();
+
+    writeln!(w, "<?xml version=\"1.0\"?>")?;
+    writeln!(
+        w,
+        "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">"
+    )?;
+    writeln!(w, "  <UnstructuredGrid>")?;
+    writeln!(
+        w,
+        "    <Piece NumberOfPoints=\"{n_points}\" NumberOfCells=\"{n_cells}\">"
+    )?;
+
+    writeln!(w, "      <Points>")?;
+    writeln!(
+        w,
+        "        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">"
+    )?;
+    for p in mesh.points {
+        writeln!(w, "          {:.12e} {:.12e} {:.12e}", p[0], p[1], p[2])?;
+    }
+    writeln!(w, "        </DataArray>")?;
+    writeln!(w, "      </Points>")?;
+
+    writeln!(w, "      <Cells>")?;
+    writeln!(
+        w,
+        "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">"
+    )?;
+    for chunk in mesh.connectivity.chunks(16) {
+        write!(w, "         ")?;
+        for idx in chunk {
+            write!(w, " {idx}")?;
+        }
+        writeln!(w)?;
+    }
+    writeln!(w, "        </DataArray>")?;
+
+    writeln!(
+        w,
+        "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">"
+    )?;
+    for chunk in mesh.offsets.chunks(16) {
+        write!(w, "         ")?;
+        for off in chunk {
+            write!(w, " {off}")?;
+        }
+        writeln!(w)?;
+    }
+    writeln!(w, "        </DataArray>")?;
+
+    writeln!(
+        w,
+        "        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">"
+    )?;
+    for chunk in mesh.cell_types.chunks(16) {
+        write!(w, "         ")?;
+        for ty in chunk {
+            write!(w, " {}", *ty as u8)?;
+        }
+        writeln!(w)?;
+    }
+    writeln!(w, "        </DataArray>")?;
+    writeln!(w, "      </Cells>")?;
+
+    writeln!(w, "      <CellData>")?;
+    for field in fields {
+        let escaped = xml_escape(field.name);
+        writeln!(
+            w,
+            "        <DataArray type=\"Float64\" Name=\"{escaped}\" format=\"ascii\">"
+        )?;
+        for chunk in field.values.chunks(8) {
+            write!(w, "         ")?;
+            for val in chunk {
+                write!(w, " {val:.12e}")?;
+            }
+            writeln!(w)?;
+        }
+        writeln!(w, "        </DataArray>")?;
+    }
+    writeln!(w, "      </CellData>")?;
+
+    writeln!(w, "    </Piece>")?;
+    writeln!(w, "  </UnstructuredGrid>")?;
+    writeln!(w, "</VTKFile>")?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Incremental `.pvd` ParaView Data collection writer emitting one `.vtu` file per timestep.
+pub struct PvdSeriesWriter {
+    out_dir: PathBuf,
+    series_name: String,
+    entries: Vec<(f64, String)>,
+}
+
+impl PvdSeriesWriter {
+    /// Initialize a `.pvd` collection writer targeting `out_dir/{series_name}.pvd`.
+    pub fn new(
+        out_dir: impl AsRef<Path>,
+        series_name: impl Into<String>,
+    ) -> Result<Self, VizError> {
+        let out_dir = out_dir.as_ref().to_path_buf();
+        let series_name = series_name.into();
+        if series_name.trim().is_empty()
+            || series_name == "."
+            || series_name.contains('/')
+            || series_name.contains('\\')
+            || series_name.contains('\0')
+            || series_name.contains("..")
+            || series_name.chars().any(|c| !is_legal_xml_char(c))
+        {
+            return Err(VizError::InvalidData(format!(
+                "invalid PVD series_name '{series_name}'"
+            )));
+        }
+        fs::create_dir_all(&out_dir)?;
+        Ok(Self {
+            out_dir,
+            series_name,
+            entries: Vec::new(),
+        })
+    }
+
+    /// Write `step_{idx:04}.vtu` and refresh `{series_name}.pvd`.
+    pub fn push_step(
+        &mut self,
+        timestep: f64,
+        mesh: &UnstructuredMeshView<'_>,
+        fields: &[CellFieldView<'_>],
+    ) -> Result<PathBuf, VizError> {
+        if !timestep.is_finite() {
+            return Err(VizError::InvalidData(format!(
+                "non-finite PVD timestep {timestep}"
+            )));
+        }
+        let idx = self.entries.len();
+        let filename = format!("step_{idx:04}.vtu");
+        let vtu_path = self.out_dir.join(&filename);
+        write_vtu(&vtu_path, mesh, fields)?;
+        self.entries.push((timestep, filename));
+        self.write_pvd_manifest()?;
+        Ok(vtu_path)
+    }
+
+    /// Path to the `.pvd` collection manifest file.
+    pub fn pvd_path(&self) -> PathBuf {
+        self.out_dir.join(format!("{}.pvd", self.series_name))
+    }
+
+    fn write_pvd_manifest(&self) -> Result<(), VizError> {
+        let mut w = BufWriter::new(File::create(self.pvd_path())?);
+        writeln!(w, "<?xml version=\"1.0\"?>")?;
+        writeln!(
+            w,
+            "<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">"
+        )?;
+        writeln!(w, "  <Collection>")?;
+        for (t, file) in &self.entries {
+            let escaped = xml_escape(file);
+            writeln!(
+                w,
+                "    <DataSet timestep=\"{t:.12e}\" group=\"\" part=\"0\" file=\"{escaped}\"/>"
+            )?;
+        }
+        writeln!(w, "  </Collection>")?;
+        writeln!(w, "</VTKFile>")?;
+        w.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vtk_pvd_wedge_series_roundtrip() {
+        let dir = crate::unique_temp_dir("vtk_pvd");
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 0.866, 0.0],
+            [0.0, 0.0, 10.0],
+            [1.0, 0.0, 10.0],
+            [0.5, 0.866, 10.0],
+        ];
+        let connectivity = [0_u32, 2, 1, 3, 5, 4];
+        let offsets = [6_u32];
+        let cell_types = [VtkCellType::Wedge];
+        let mesh = UnstructuredMeshView {
+            points: &points,
+            connectivity: &connectivity,
+            offsets: &offsets,
+            cell_types: &cell_types,
+        };
+
+        let mut writer = PvdSeriesWriter::new(&dir, "sim").expect("init pvd");
+        let t0 = [600.0];
+        let t1 = [650.0];
+        writer
+            .push_step(
+                0.0,
+                &mesh,
+                &[CellFieldView {
+                    name: "t_na_k",
+                    values: &t0,
+                }],
+            )
+            .expect("step 0");
+        writer
+            .push_step(
+                0.5,
+                &mesh,
+                &[CellFieldView {
+                    name: "t_na_k",
+                    values: &t1,
+                }],
+            )
+            .expect("step 1");
+
+        let vtu0 = fs::read_to_string(dir.join("step_0000.vtu")).expect("read step 0");
+        let vtu1 = fs::read_to_string(dir.join("step_0001.vtu")).expect("read step 1");
+        let pvd = fs::read_to_string(dir.join("sim.pvd")).expect("read sim.pvd");
+
+        assert!(vtu0.contains("<UnstructuredGrid>") && vtu0.contains("<CellData>"));
+        assert!(vtu0.contains("Name=\"t_na_k\"") && vtu0.contains("13"));
+        assert!(vtu1.contains("6.500000000000e2") || vtu1.contains("6.500000000000e+02"));
+        assert!(pvd.contains("<Collection>"));
+        assert!(pvd.contains("file=\"step_0000.vtu\"") && pvd.contains("file=\"step_0001.vtu\""));
+        assert!(
+            pvd.contains("timestep=\"5.000000000000e-1\"")
+                || pvd.contains("timestep=\"5.000000000000e-01\"")
+        );
+
+        fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn vtk_rejects_nan_bad_arity_duplicate_field_and_path_traversal() {
+        let dir = crate::unique_temp_dir("vtk_neg");
+        assert!(PvdSeriesWriter::new(&dir, "../evil").is_err());
+
+        let points = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.866, 0.0]];
+        let mesh = UnstructuredMeshView {
+            points: &points,
+            connectivity: &[0, 1, 2],
+            offsets: &[3],
+            cell_types: &[VtkCellType::Triangle],
+        };
+        let bad_vals = [f64::NAN];
+        assert!(
+            write_vtu(
+                &dir.join("nan.vtu"),
+                &mesh,
+                &[CellFieldView {
+                    name: "f",
+                    values: &bad_vals
+                }]
+            )
+            .is_err()
+        );
+        let ok_vals = [1.0];
+        assert!(
+            write_vtu(
+                &dir.join("dup.vtu"),
+                &mesh,
+                &[
+                    CellFieldView {
+                        name: "f",
+                        values: &ok_vals
+                    },
+                    CellFieldView {
+                        name: "f",
+                        values: &ok_vals
+                    },
+                ]
+            )
+            .is_err()
+        );
+        let bad_mesh = UnstructuredMeshView {
+            points: &points,
+            connectivity: &[0, 1, 2],
+            offsets: &[3],
+            cell_types: &[VtkCellType::Quad],
+        };
+        assert!(
+            write_vtu(
+                &dir.join("arity.vtu"),
+                &bad_mesh,
+                &[CellFieldView {
+                    name: "f",
+                    values: &ok_vals
+                }]
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

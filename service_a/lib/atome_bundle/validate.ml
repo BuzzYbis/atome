@@ -1,0 +1,588 @@
+open Atome_units
+open Types
+
+let find_index arr needle =
+  let n = Array.length arr in
+  let rec loop i =
+    if i >= n then None else if arr.(i) = needle then Some i else loop (i + 1)
+  in
+  loop 0
+;;
+
+let contains_substring ~needle s =
+  let nl = String.length needle in
+  let sl = String.length s in
+  let rec loop i =
+    if i + nl > sl
+    then false
+    else if String.sub s i nl = needle
+    then true
+    else loop (i + 1)
+  in
+  loop 0
+;;
+
+let is_safe_region_id r =
+  String.length r > 0
+  && r <> "."
+  && (not (String.contains r '/'))
+  && (not (String.contains r '\\'))
+  && (not (String.contains r '\000'))
+  && not (contains_substring ~needle:".." r)
+;;
+
+let is_valid_zai tz =
+  if tz >= 9_900_000 && tz <= 9_909_999
+  then Result.is_ok (Nuclide_id.make_lfp tz)
+  else if tz >= 0
+  then (
+    let z = tz / 10_000 in
+    let rem = tz mod 10_000 in
+    let a = rem / 10 in
+    let isomer = rem mod 10 in
+    Result.is_ok (Nuclide_id.make ~z ~a ~isomer))
+  else false
+;;
+
+let is_strictly_ascending_pos arr =
+  let n = Array.length arr in
+  let ok = ref (n > 0) in
+  for i = 0 to n - 1 do
+    if (not (Float.is_finite arr.(i))) || arr.(i) <= 0.0 then ok := false;
+    if i + 1 < n && not (arr.(i) < arr.(i + 1)) then ok := false
+  done;
+  !ok
+;;
+
+let is_strictly_monotonic_pos arr =
+  let n = Array.length arr in
+  if n < 2
+  then false
+  else (
+    let all_pos = Array.for_all (fun v -> Float.is_finite v && v > 0.0) arr in
+    if not all_pos
+    then false
+    else (
+      let asc = ref true in
+      let desc = ref true in
+      for i = 0 to n - 2 do
+        if not (arr.(i) < arr.(i + 1)) then asc := false;
+        if not (arr.(i) > arr.(i + 1)) then desc := false
+      done;
+      !asc || !desc))
+;;
+
+let validate_csr label g (m : csr_matrix) =
+  if m.n_rows <> g || m.n_cols <> g
+  then
+    Error (Printf.sprintf "%s: CSR dimensions %dx%d != %dx%d" label m.n_rows m.n_cols g g)
+  else if Array.length m.indptr <> g + 1
+  then Error (Printf.sprintf "%s: indptr length != G+1" label)
+  else if m.indptr.(0) <> 0
+  then Error (Printf.sprintf "%s: indptr.(0) != 0" label)
+  else if m.indptr.(g) <> Array.length m.indices
+  then Error (Printf.sprintf "%s: indptr.(G) != nnz" label)
+  else if Array.length m.values <> Array.length m.indices
+  then Error (Printf.sprintf "%s: values length != indices length" label)
+  else (
+    let rec check_rows r =
+      if r >= g
+      then Ok ()
+      else if m.indptr.(r) > m.indptr.(r + 1)
+      then Error (Printf.sprintf "%s: indptr not monotonic at row %d" label r)
+      else check_rows (r + 1)
+    in
+    match check_rows 0 with
+    | Error _ as e -> e
+    | Ok () ->
+      let nnz = Array.length m.indices in
+      let rec check_cols k =
+        if k >= nnz
+        then Ok ()
+        else if m.indices.(k) < 0 || m.indices.(k) >= g
+        then Error (Printf.sprintf "%s: column index out of bounds at %d" label k)
+        else if not (Float.is_finite m.values.(k))
+        then Error (Printf.sprintf "%s: non-finite CSR value at %d" label k)
+        else check_cols (k + 1)
+      in
+      check_cols 0)
+;;
+
+let off_diag_column_sum (m : csr_matrix) src_g =
+  let sum = ref 0.0 in
+  for dst_g = 0 to m.n_rows - 1 do
+    if dst_g <> src_g
+    then
+      for k = m.indptr.(dst_g) to m.indptr.(dst_g + 1) - 1 do
+        if m.indices.(k) = src_g then sum := !sum +. m.values.(k)
+      done
+  done;
+  !sum
+;;
+
+let diag_entry (m : csr_matrix) g =
+  let v = ref 0.0 in
+  for k = m.indptr.(g) to m.indptr.(g + 1) - 1 do
+    if m.indices.(k) = g then v := m.values.(k)
+  done;
+  !v
+;;
+
+let validate_bundle (b : bundle) =
+  let eb = b.meta.energy_bounds_ev in
+  let g = Array.length eb - 1 in
+  if g <= 0
+  then Error "energy_bounds_ev must have at least 2 bounds (G >= 1)"
+  else if not
+            (let ok = ref true in
+             for i = 0 to g - 1 do
+               if not (Units.to_float eb.(i) > Units.to_float eb.(i + 1)) then ok := false
+             done;
+             Units.to_float eb.(g) > 0.0 && Float.is_finite (Units.to_float eb.(0)) && !ok)
+  then Error "Invariant (i): energy_bounds_ev must satisfy E_0 > E_1 > ... > E_G > 0"
+  else (
+    let n_reg = Array.length b.meta.region_ids in
+    let n_rx = Array.length b.meta.rx_names in
+    let n_rx_ss = Array.length b.meta.rx_ss_names in
+    let n_t = Array.length b.meta.temperature_grid_k in
+    let n_s0 = Array.length b.meta.sigma0_grid_b in
+    let i_del = Array.length b.meta.delayed_lambda_s_inv in
+    if n_reg = 0
+    then Error "region_ids cannot be empty"
+    else if Array.exists (fun r -> not (is_safe_region_id r)) b.meta.region_ids
+    then
+      Error
+        "region_ids must be non-empty safe HDF5 path segments (no '/', '..', '\\', or \
+         NUL)"
+    else if let seen_regs = Hashtbl.create n_reg in
+            let dup = ref false in
+            Array.iter
+              (fun r ->
+                if Hashtbl.mem seen_regs r
+                then dup := true
+                else Hashtbl.add seen_regs r ())
+              b.meta.region_ids;
+            !dup
+    then Error "region_ids contains duplicate entries"
+    else if Array.length b.inv_velocity_s_per_cm <> n_reg * g
+    then Error "inv_velocity_s_per_cm shape mismatch"
+    else if Array.exists
+              (fun v -> (not (Float.is_finite v)) || v <= 0.0)
+              b.inv_velocity_s_per_cm
+    then Error "inv_velocity_s_per_cm entries must be finite and > 0"
+    else if n_t < 2 || n_s0 < 2
+    then Error "temperature_grid_k and sigma0_grid_b must each have >= 2 entries"
+    else if not
+              (is_strictly_ascending_pos
+                 (Array.map Units.to_float b.meta.temperature_grid_k))
+    then Error "temperature_grid_k must be strictly ascending, finite, and > 0"
+    else if not
+              (is_strictly_monotonic_pos (Array.map Units.to_float b.meta.sigma0_grid_b))
+    then
+      Error
+        "sigma0_grid_b must be strictly monotonic (ascending or descending), finite, and \
+         > 0"
+    else if Array.exists
+              (fun q ->
+                let v = Units.to_float q in
+                (not (Float.is_finite v)) || v <= 0.0)
+              b.meta.delayed_lambda_s_inv
+    then Error "delayed_lambda_s_inv entries must be finite and > 0"
+    else if (not (Float.is_finite b.escape_xs.bell_factor))
+            || b.escape_xs.bell_factor <= 0.0
+            || Array.length b.escape_xs.mean_chord_cm <> n_reg
+            || Array.exists
+                 (fun v -> (not (Float.is_finite v)) || v <= 0.0)
+                 b.escape_xs.mean_chord_cm
+            || Array.length b.escape_xs.dancoff <> n_reg * g
+            || Array.exists
+                 (fun c -> (not (Float.is_finite c)) || c < 0.0 || c > 1.0)
+                 b.escape_xs.dancoff
+            || Array.length b.escape_xs.sigma_e_cm_inv <> n_reg * g
+            || Array.exists
+                 (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                 b.escape_xs.sigma_e_cm_inv
+    then Error "escape_xs domain or shape check failed (dancoff must lie in [0, 1])"
+    else if Array.length b.decay_heat.alpha_h = 0
+            || Array.length b.decay_heat.alpha_h
+               <> Array.length b.decay_heat.lambda_h_s_inv
+            || Array.exists
+                 (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                 b.decay_heat.alpha_h
+            || Array.exists
+                 (fun v -> (not (Float.is_finite v)) || v <= 0.0)
+                 b.decay_heat.lambda_h_s_inv
+            || Float.abs (Array.fold_left ( +. ) 0.0 b.decay_heat.alpha_h -. 1.0) > 1e-5
+    then
+      Error
+        "decay_heat metadata must be non-empty with equal lengths, alpha_h >= 0 summing \
+         to 1, lambda_h_s_inv > 0"
+    else if Array.length b.nuclides = 0
+    then Error "nuclides cannot be empty"
+    else (
+      match
+        ( find_index b.meta.rx_names "total"
+        , find_index b.meta.rx_names "absorption"
+        , find_index b.meta.rx_names "fission"
+        , find_index b.meta.rx_names "n2n" )
+      with
+      | Some idx_t, Some idx_a, Some idx_f, Some idx_n2n ->
+        let check_nuclide (nuc : nuclide_data) =
+          let zai = Nuclide_id.to_int nuc.zai in
+          if (not (Float.is_finite nuc.atomic_mass_amu)) || nuc.atomic_mass_amu <= 0.0
+          then Error (Printf.sprintf "nuclide %d: invalid atomic_mass_amu" zai)
+          else if let dlam = Units.to_float nuc.decay_lambda_s_inv in
+                  let sflam = Units.to_float nuc.lambda_sf_s_inv in
+                  let kp = Units.to_float nuc.kappa_prompt_ev in
+                  let kd = Units.to_float nuc.kappa_decay_ev in
+                  let kc = Units.to_float nuc.kappa_capture_ev in
+                  not
+                    (Float.is_finite dlam
+                     && dlam >= 0.0
+                     && Float.is_finite sflam
+                     && sflam >= 0.0
+                     && Float.is_finite kp
+                     && kp >= 0.0
+                     && Float.is_finite kd
+                     && kd >= 0.0
+                     && Float.is_finite kc
+                     && kc >= 0.0)
+          then
+            Error
+              (Printf.sprintf "nuclide %d: negative or non-finite scalar metadata" zai)
+          else if Array.length nuc.sigma_inf <> n_rx * g
+          then Error (Printf.sprintf "nuclide %d: sigma_inf shape mismatch" zai)
+          else if Array.exists (fun v -> v < 0.0 || not (Float.is_finite v)) nuc.sigma_inf
+          then Error (Printf.sprintf "Invariant (iii): nuclide %d negative sigma_inf" zai)
+          else if Array.length nuc.f_factors <> n_rx_ss * n_t * n_s0 * g
+          then Error (Printf.sprintf "nuclide %d: f_factors shape mismatch" zai)
+          else if Array.exists
+                    (fun v -> v <= 0.0 || not (Float.is_finite v))
+                    nuc.f_factors
+          then
+            Error
+              (Printf.sprintf "Invariant (iii): nuclide %d non-positive f_factors" zai)
+          else if Array.length nuc.chi_prompt <> g
+          then
+            Error
+              (Printf.sprintf
+                 "nuclide %d: chi_prompt length %d != G=%d"
+                 zai
+                 (Array.length nuc.chi_prompt)
+                 g)
+          else if Array.exists
+                    (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                    nuc.chi_prompt
+          then Error (Printf.sprintf "nuclide %d: negative or non-finite chi_prompt" zai)
+          else if Array.length nuc.chi_delayed <> i_del * g
+          then
+            Error
+              (Printf.sprintf
+                 "nuclide %d: chi_delayed length %d != I*G=%d"
+                 zai
+                 (Array.length nuc.chi_delayed)
+                 (i_del * g))
+          else if Array.exists
+                    (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                    nuc.chi_delayed
+          then Error (Printf.sprintf "nuclide %d: negative or non-finite chi_delayed" zai)
+          else if Array.length nuc.nu_prompt <> g
+          then
+            Error
+              (Printf.sprintf
+                 "nuclide %d: nu_prompt length %d != G=%d"
+                 zai
+                 (Array.length nuc.nu_prompt)
+                 g)
+          else if Array.exists
+                    (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                    nuc.nu_prompt
+          then Error (Printf.sprintf "nuclide %d: negative or non-finite nu_prompt" zai)
+          else if Array.length nuc.nu_delayed <> i_del * g
+          then
+            Error
+              (Printf.sprintf
+                 "nuclide %d: nu_delayed length %d != I*G=%d"
+                 zai
+                 (Array.length nuc.nu_delayed)
+                 (i_del * g))
+          else if Array.exists
+                    (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                    nuc.nu_delayed
+          then Error (Printf.sprintf "nuclide %d: negative or non-finite nu_delayed" zai)
+          else if Array.length nuc.scatter_l <> b.meta.legendre_order_max + 1
+          then Error (Printf.sprintf "nuclide %d: scatter_l length mismatch" zai)
+          else (
+            let rec check_l l =
+              if l >= Array.length nuc.scatter_l
+              then Ok ()
+              else (
+                match
+                  validate_csr
+                    (Printf.sprintf "nuclide %d l=%d" zai l)
+                    g
+                    nuc.scatter_l.(l)
+                with
+                | Error _ as e -> e
+                | Ok () -> check_l (l + 1))
+            in
+            match check_l 0 with
+            | Error _ as e -> e
+            | Ok () ->
+              let is_fissile =
+                Array.exists (fun v -> v > 0.0) nuc.nu_prompt
+                ||
+                let found = ref false in
+                for grp = 0 to g - 1 do
+                  if nuc.sigma_inf.((idx_f * g) + grp) > 0.0 then found := true
+                done;
+                !found
+              in
+              let spectra_ok =
+                if not is_fissile
+                then Ok ()
+                else (
+                  let sum_p = Array.fold_left ( +. ) 0.0 nuc.chi_prompt in
+                  if Float.abs (sum_p -. 1.0) > 1e-10
+                  then
+                    Error
+                      (Printf.sprintf
+                         "Invariant (ii): nuclide %d chi_prompt sum = %.12g != 1"
+                         zai
+                         sum_p)
+                  else (
+                    let rec check_del d =
+                      if d >= i_del
+                      then Ok ()
+                      else (
+                        let sum_d = ref 0.0 in
+                        for grp = 0 to g - 1 do
+                          sum_d := !sum_d +. nuc.chi_delayed.((d * g) + grp)
+                        done;
+                        if Float.abs (!sum_d -. 1.0) > 1e-10
+                        then
+                          Error
+                            (Printf.sprintf
+                               "Invariant (ii): nuclide %d chi_delayed[%d] sum != 1"
+                               zai
+                               d)
+                        else check_del (d + 1))
+                    in
+                    check_del 0))
+              in
+              (match spectra_ok with
+               | Error _ as e -> e
+               | Ok () ->
+                 let db = nuc.decay_branching in
+                 let kd = Array.length db.mode_id in
+                 if Array.length db.target_zais <> kd
+                    || Array.length db.branching_ratios <> kd
+                 then
+                   Error
+                     (Printf.sprintf
+                        "nuclide %d: decay_branching array length mismatch"
+                        zai)
+                 else if Array.exists (fun m -> m < 0 || m > 7) db.mode_id
+                 then
+                   Error
+                     (Printf.sprintf
+                        "nuclide %d: decay_branching mode_id outside documented 0..7 \
+                         range"
+                        zai)
+                 else if Array.exists (fun tz -> not (is_valid_zai tz)) db.target_zais
+                 then Error (Printf.sprintf "nuclide %d: invalid decay target ZAI" zai)
+                 else if Array.exists
+                           (fun br -> (not (Float.is_finite br)) || br < 0.0 || br > 1.0)
+                           db.branching_ratios
+                 then
+                   Error
+                     (Printf.sprintf
+                        "nuclide %d: decay branching ratio outside [0, 1]"
+                        zai)
+                 else (
+                   let decay_ok =
+                     if Units.to_float nuc.decay_lambda_s_inv > 0.0 && kd > 0
+                     then (
+                       let s = Array.fold_left ( +. ) 0.0 db.branching_ratios in
+                       if Float.abs (s -. 1.0) > 1e-10
+                       then
+                         Error
+                           (Printf.sprintf
+                              "Invariant (iv): nuclide %d decay branching sum = %.12g != \
+                               1"
+                              zai
+                              s)
+                       else Ok ())
+                     else Ok ()
+                   in
+                   match decay_ok with
+                   | Error _ as e -> e
+                   | Ok () ->
+                     let tb = nuc.transmutation_branching in
+                     let kt = Array.length tb.rx_id in
+                     if Array.length tb.target_zais <> kt
+                        || Array.length tb.isomeric_ratios <> kt * g
+                     then
+                       Error
+                         (Printf.sprintf
+                            "nuclide %d: transmutation_branching shape mismatch"
+                            zai)
+                     else if Array.exists (fun r -> r < 0 || r > 255) tb.rx_id
+                     then
+                       Error
+                         (Printf.sprintf
+                            "nuclide %d: transmutation_branching rx_id out of u8 range"
+                            zai)
+                     else if Array.exists (fun tz -> not (is_valid_zai tz)) tb.target_zais
+                     then
+                       Error
+                         (Printf.sprintf
+                            "nuclide %d: invalid transmutation target ZAI"
+                            zai)
+                     else if Array.exists
+                               (fun v -> (not (Float.is_finite v)) || v < 0.0 || v > 1.0)
+                               tb.isomeric_ratios
+                     then
+                       Error
+                         (Printf.sprintf "nuclide %d: isomeric_ratios outside [0, 1]" zai)
+                     else (
+                       let fy = nuc.fission_yields in
+                       let ne = Array.length fy.incident_energies_ev in
+                       let ky = Array.length fy.product_zais in
+                       let ksf = Array.length fy.sf_product_zais in
+                       if ne = 0 <> (ky = 0)
+                          || Array.length fy.indep_yields <> ne * ky
+                          || Array.length fy.cum_yields <> ne * ky
+                          || Array.length fy.sf_yields <> ksf
+                       then
+                         Error
+                           (Printf.sprintf
+                              "nuclide %d: fission_yields shape mismatch"
+                              zai)
+                       else if Array.exists
+                                 (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                                 fy.incident_energies_ev
+                               || (ne >= 2
+                                   && not
+                                        (is_strictly_ascending_pos
+                                           fy.incident_energies_ev))
+                       then
+                         Error
+                           (Printf.sprintf
+                              "nuclide %d: invalid fission_yields incident_energies_ev"
+                              zai)
+                       else if Array.exists
+                                 (fun pz -> not (is_valid_zai pz))
+                                 fy.product_zais
+                       then
+                         Error
+                           (Printf.sprintf "nuclide %d: invalid fission product ZAI" zai)
+                       else if Array.exists
+                                 (fun pz -> not (is_valid_zai pz))
+                                 fy.sf_product_zais
+                       then
+                         Error (Printf.sprintf "nuclide %d: invalid SF product ZAI" zai)
+                       else if Array.exists
+                                 (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                                 fy.indep_yields
+                               || Array.exists
+                                    (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                                    fy.cum_yields
+                               || Array.exists
+                                    (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                                    fy.sf_yields
+                       then
+                         Error
+                           (Printf.sprintf
+                              "nuclide %d: negative or non-finite fission yield"
+                              zai)
+                       else (
+                         (* NJOY GROUPR neutron-production closure check *)
+                         let s0 = nuc.scatter_l.(0) in
+                         let rec check_g src_g =
+                           if src_g >= g
+                           then Ok ()
+                           else (
+                             let sig_t = nuc.sigma_inf.((idx_t * g) + src_g) in
+                             let sig_a = nuc.sigma_inf.((idx_a * g) + src_g) in
+                             let sig_n2n = nuc.sigma_inf.((idx_n2n * g) + src_g) in
+                             let sig_n3n =
+                               match find_index b.meta.rx_names "n3n" with
+                               | Some idx_n3n -> nuc.sigma_inf.((idx_n3n * g) + src_g)
+                               | None -> 0.0
+                             in
+                             let off_diag = off_diag_column_sum s0 src_g in
+                             let expected =
+                               sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. off_diag
+                             in
+                             let actual = diag_entry s0 src_g in
+                             let tol = 1e-9 *. Float.max 1.0 (Float.abs sig_t) in
+                             if expected < -1e-11
+                             then
+                               Error
+                                 (Printf.sprintf
+                                    "NJOY GROUPR closure: nuclide %d g=%d implied \
+                                     diagonal %.12g < 0"
+                                    zai
+                                    src_g
+                                    expected)
+                             else if Float.abs (actual -. expected) > tol
+                             then
+                               Error
+                                 (Printf.sprintf
+                                    "NJOY GROUPR closure: nuclide %d g=%d actual=%.12g \
+                                     != expected=%.12g"
+                                    zai
+                                    src_g
+                                    actual
+                                    expected)
+                             else check_g (src_g + 1))
+                         in
+                         check_g 0)))))
+        in
+        let seen_zais = Hashtbl.create (Array.length b.nuclides) in
+        let rec loop_nucs i =
+          if i >= Array.length b.nuclides
+          then Ok ()
+          else (
+            let zai = Nuclide_id.to_int b.nuclides.(i).zai in
+            if Hashtbl.mem seen_zais zai
+            then Error (Printf.sprintf "duplicate nuclide ZAI %d" zai)
+            else (
+              Hashtbl.add seen_zais zai ();
+              match check_nuclide b.nuclides.(i) with
+              | Error _ as e -> e
+              | Ok () -> loop_nucs (i + 1)))
+        in
+        let seen_sph_regs = Hashtbl.create (max 4 (Array.length b.sph_factors)) in
+        let rec check_sph idx =
+          if idx >= Array.length b.sph_factors
+          then Ok ()
+          else (
+            let reg, mu = b.sph_factors.(idx) in
+            if Hashtbl.mem seen_sph_regs reg
+            then Error (Printf.sprintf "duplicate SPH region '%s'" reg)
+            else if find_index b.meta.region_ids reg = None
+            then
+              Error
+                (Printf.sprintf "SPH region '%s' not found in manifest region_ids" reg)
+            else if Array.length mu <> g
+            then
+              Error
+                (Printf.sprintf
+                   "SPH region '%s' factor length %d != G=%d"
+                   reg
+                   (Array.length mu)
+                   g)
+            else if Array.exists (fun v -> (not (Float.is_finite v)) || v <= 0.0) mu
+            then
+              Error (Printf.sprintf "SPH region '%s' factors must be finite and > 0" reg)
+            else (
+              Hashtbl.add seen_sph_regs reg ();
+              check_sph (idx + 1)))
+        in
+        (match check_sph 0 with
+         | Error _ as e -> e
+         | Ok () -> loop_nucs 0)
+      | _ -> Error "rx_names must contain 'total', 'absorption', 'fission', and 'n2n'"))
+;;

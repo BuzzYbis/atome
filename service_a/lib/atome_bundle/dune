@@ -1,4 +1,18 @@
 (library
  (name atome_bundle)
  (public_name atome_service_a.bundle)
- (libraries atome_units atome_endf yojson digestif))
+ (libraries atome_units atome_endf yojson digestif bigarray)
+ (foreign_stubs
+  (language c)
+  (names hdf5_stubs)
+  (flags
+   (:standard
+    (:include c_flags.sexp))))
+ (c_library_flags
+  (:standard
+   (:include c_library_flags.sexp))))
+
+(rule
+ (targets c_flags.sexp c_library_flags.sexp)
+ (action
+  (run ./config/discover.exe)))

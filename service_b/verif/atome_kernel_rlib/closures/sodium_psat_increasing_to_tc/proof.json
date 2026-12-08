@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_sodium_psat_increasing_to_tc": { "prover": "z3", "time": 0.005 }
+    }
+  }
+}

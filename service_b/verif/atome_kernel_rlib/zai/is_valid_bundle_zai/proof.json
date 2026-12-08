@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_is_lfp_zai": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_is_some_tup3_u32_u32_u32": { "prover": "alt-ergo", "time": 0.016 },
+      "vc_is_valid_bundle_zai": { "prover": "alt-ergo", "time": 0.015 },
+      "vc_zai_decode_checked": { "prover": "alt-ergo", "time": 0.011 }
+    }
+  }
+}

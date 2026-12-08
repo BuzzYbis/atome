@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_sodium_k_strictly_positive": {
+        "prover": "alt-ergo",
+        "time": 0.123
+      }
+    }
+  }
+}

@@ -1,0 +1,147 @@
+name: Atome CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  docs:
+    name: Docs (Typst PDFs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Typst 0.15.1
+        shell: bash
+        run: |
+          curl -fsSL https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz \
+            | tar -xJ --strip-components=1 -C /usr/local/bin typst-x86_64-unknown-linux-musl/typst
+          typst --version
+
+      - name: Compile Typst specifications into export/
+        shell: bash
+        run: |
+          mkdir -p export
+          typst compile docs/main_physics.typ export/main_physics.pdf
+          typst compile docs/main_numerics.typ export/main_numerics.pdf
+
+      - name: Upload compiled PDFs
+        uses: actions/upload-artifact@v4
+        with:
+          name: atome-spec-pdfs
+          path: export/*.pdf
+
+  service-a:
+    name: Service A (OxCaml / Dune)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native HDF5 & pkg-config
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libhdf5-dev pkg-config
+
+      - name: Set up OCaml / OxCaml
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 5.4.0+ox
+          opam-repositories: |
+            oxcaml: https://github.com/oxcaml/opam-repository.git
+            default: https://opam.ocaml.org
+
+      - name: Install OCaml dependencies
+        shell: bash
+        run: |
+          opam install -y --deps-only --with-test ./service_a
+          opam install -y ocamlformat.0.29.0+ox
+
+      - name: Build, test, and check formatting (Service A)
+        shell: bash
+        run: |
+          cd service_a
+          opam exec -- dune build
+          opam exec -- dune runtest
+          opam exec -- dune build @fmt
+
+      - name: Upload compiled atome_service_a executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: atome-service-a-bin
+          path: service_a/_build/default/bin/main.exe
+
+  service-b:
+    name: Service B (Rust Workspace, Clippy & Formatting)
+    needs: [service-a]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native HDF5, pkg-config & plotters fonts
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libhdf5-dev pkg-config libfontconfig1 fonts-dejavu-core
+
+      - name: Download compiled atome_service_a executable
+        uses: actions/download-artifact@v4
+        with:
+          name: atome-service-a-bin
+          path: service_a/_build/default/bin
+
+      - name: Set up Rust toolchain (service_b/rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup show active-toolchain --verbose || true
+          (cd service_b && rustc --version && cargo --version)
+
+      - name: Check formatting, Clippy lints & workspace tests (incl. cross-language)
+        shell: bash
+        env:
+          ATOME_SERVICE_A_BIN: ${{ github.workspace }}/service_a/_build/default/bin/main.exe
+        run: |
+          chmod +x "$ATOME_SERVICE_A_BIN"
+          cd service_b
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
+
+  creusot-replay:
+    name: Creusot Formal Proof Replay (atome-kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies for Creusot & Why3
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgmp-dev m4 autoconf pkg-config git curl
+
+      - name: Initialize opam for Why3 / Creusot prelude
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 5.2.1
+
+      - name: Set up Rust toolchain (service_b/rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup show active-toolchain --verbose || true
+          (cd service_b && rustc --version && cargo --version)
+
+      - name: Install Creusot, Why3, prelude & SMT provers at pinned rev
+        shell: bash
+        run: |
+          git clone https://github.com/creusot-rs/creusot /tmp/creusot-src
+          git -C /tmp/creusot-src checkout c2dea58cfa425ad22c7382872720216c6093ae61
+          cd /tmp/creusot-src
+          opam exec -- cargo run --bin creusot-install -- why3 prelude cargo-creusot creusot-rustc provers why3-conf
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Replay atome-kernel Creusot proofs
+        shell: bash
+        run: |
+          cd service_b
+          cargo creusot --replay -p atome-kernel

@@ -15,7 +15,7 @@
  (synopsis "Atome Service A: OxCaml nuclear data pipeline")
  (depends
   (ocaml (>= 5.4))
-  (dune (>= 3.22))
+  dune-configurator
   yojson
   digestif
   (alcotest :with-test)

@@ -7,8 +7,9 @@ license: "MIT"
 homepage: "https://github.com/BuzzYbis/atome"
 bug-reports: "https://github.com/BuzzYbis/atome/issues"
 depends: [
+  "dune" {>= "3.22"}
   "ocaml" {>= "5.4"}
-  "dune" {>= "3.22" & >= "3.22"}
+  "dune-configurator"
   "yojson"
   "digestif"
   "alcotest" {with-test}

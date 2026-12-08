@@ -2,10 +2,13 @@
 resolver = "2"
 members = [
   "crates/atome-kernel",
+  "crates/atome-data",
+  "crates/atome-io",
   "crates/atome-mesh",
   "crates/atome-neutronics",
   "crates/atome-depletion",
   "crates/atome-th",
+  "crates/atome-viz",
   "crates/atome-cli",
 ]
 
@@ -20,4 +23,4 @@ repository = "https://github.com/BuzzYbis/atome"
 default-members = ["atome-kernel"]
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(creusot)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(creusot)', 'cfg(kani)'] }

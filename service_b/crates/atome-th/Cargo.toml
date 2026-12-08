@@ -9,6 +9,7 @@ description = "Radial MOX pin TDMA, liquid-sodium channel TH, and Picard AA coup
 
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
+atome-data = { path = "../atome-data" }
 atome-mesh = { path = "../atome-mesh" }
 
 [lints]

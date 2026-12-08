@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_sodium_mu_and_psat_monotone": { "prover": "z3", "time": 0.008 }
+    }
+  }
+}

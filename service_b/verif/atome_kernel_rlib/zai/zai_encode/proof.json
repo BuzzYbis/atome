@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_zai_encode": { "prover": "z3", "time": 0.008 } }
+  }
+}

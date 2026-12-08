@@ -1,3 +1,14 @@
 (test
  (name test_service_a)
- (libraries atome_units atome_bundle alcotest qcheck-core qcheck-alcotest))
+ (deps
+  (env_var ATOME_UNITS_INC)
+  ../lib/atome_units/.atome_units.objs/byte/atome_units.cmi
+  (glob_files fixtures/*))
+ (libraries
+  atome_units
+  atome_endf
+  atome_bundle
+  unix
+  alcotest
+  qcheck-core
+  qcheck-alcotest))

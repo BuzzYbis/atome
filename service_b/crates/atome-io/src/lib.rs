@@ -1,0 +1,645 @@
+//! Sole IO boundary for Atome (`std::fs`, HDF5, JSON manifest, and SHA-256 verification).
+//!
+//! No physics, mesh, neutronics, depletion, or TH crate may depend on `atome-io`.
+
+mod hdf5;
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::time::SystemTime;
+
+use atome_data::{
+    CsrMatrixF64, DecayBranching, DecayHeatMetadata, EV_TO_JOULE, EscapeXsMetadata, FissionYields,
+    Manifest, NuclearDataBundle, NuclideData, SolverErr, TransmutationBranching,
+    encode_strictly_ascending_f64_keys,
+};
+use atome_kernel::zai::{is_lfp_zai, zai_decode_checked};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::hdf5::Hdf5File;
+pub use crate::hdf5::MAX_DATASET_ELEMS;
+
+/// Enforces the lightweight metadata-only JSON contract (`<= 64 KiB`).
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+/// Upper bound on scattering Legendre expansion order `L_max` before allocation.
+pub const MAX_LEGENDRE_ORDER: usize = 16;
+
+#[derive(Deserialize)]
+struct ManifestJson {
+    schema_version: String,
+    library_id: String,
+    sha256_provenance: String,
+    bundle_sha256: String,
+    njoy_version: String,
+    openmc_version: String,
+    hdf5_version: String,
+    energy_bounds_ev: Vec<f64>,
+    num_groups: usize,
+    delayed_group_count: usize,
+    delayed_lambda_s_inv: Vec<f64>,
+    legendre_order_max: usize,
+    allow_upscatter: bool,
+    temperature_grid_k: Vec<f64>,
+    sigma0_grid_b: Vec<f64>,
+    region_ids: Vec<String>,
+    rx_names: Vec<String>,
+    rx_ss_names: Vec<String>,
+    nuclide_zais: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    modified: Option<SystemTime>,
+}
+
+fn capture_file_identity(file: &File, path: &Path) -> Result<FileIdentity, SolverErr> {
+    let meta = file.metadata().map_err(|e| {
+        SolverErr::InvalidInput(format!("failed to stat '{}': {e}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(SolverErr::InvalidInput(format!(
+            "'{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FileIdentity {
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            modified: meta.modified().ok(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(FileIdentity {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+fn sha256_file_with_identity(path: &Path) -> Result<(String, File, FileIdentity), SolverErr> {
+    let mut f = File::open(path).map_err(|e| {
+        SolverErr::InvalidInput(format!(
+            "failed to open '{}' for hashing: {e}",
+            path.display()
+        ))
+    })?;
+    let id_before = capture_file_identity(&f, path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 65_536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| {
+            SolverErr::InvalidInput(format!(
+                "failed reading '{}' for hashing: {e}",
+                path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let id_after = capture_file_identity(&f, path)?;
+    if id_after != id_before {
+        return Err(SolverErr::IntegrityError(format!(
+            "TOCTOU metadata mismatch while hashing '{}'",
+            path.display()
+        )));
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok((out, f, id_before))
+}
+
+fn nuclide_hdf5_prefix(zai: u32) -> Result<String, SolverErr> {
+    if is_lfp_zai(zai) {
+        Ok(format!("/nuclides/lfp/{zai}"))
+    } else if let Some((z, a, m)) = zai_decode_checked(zai) {
+        Ok(format!("/nuclides/{z}_{a}_{m}"))
+    } else {
+        Err(SolverErr::InvalidInput(format!("invalid ZAI key {zai}")))
+    }
+}
+
+fn flip_s0_axis(
+    raw: &[f64],
+    n_rx_ss: usize,
+    n_t: usize,
+    n_s0: usize,
+    g: usize,
+) -> Result<Vec<f64>, SolverErr> {
+    if raw.len() != n_rx_ss * n_t * n_s0 * g {
+        return Err(SolverErr::InvalidInput(
+            "f_factors length mismatch before s0 normalization".to_string(),
+        ));
+    }
+    let mut out = vec![0.0_f64; raw.len()];
+    for rx in 0..n_rx_ss {
+        for t in 0..n_t {
+            for s in 0..n_s0 {
+                let rev_s = n_s0 - 1 - s;
+                let src_base = (((rx * n_t) + t) * n_s0 + s) * g;
+                let dst_base = (((rx * n_t) + t) * n_s0 + rev_s) * g;
+                out[dst_base..dst_base + g].copy_from_slice(&raw[src_base..src_base + g]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
+    if raw.schema_version != "1.0.0" {
+        return Err(SolverErr::InvalidInput(format!(
+            "unsupported NuclearDataBundle schema_version '{}' (expected '1.0.0')",
+            raw.schema_version
+        )));
+    }
+    if raw.legendre_order_max > MAX_LEGENDRE_ORDER {
+        return Err(SolverErr::InvalidInput(format!(
+            "legendre_order_max {} exceeds MAX_LEGENDRE_ORDER ({MAX_LEGENDRE_ORDER})",
+            raw.legendre_order_max
+        )));
+    }
+    if raw
+        .temperature_grid_k
+        .iter()
+        .any(|&t| t <= 0.0 || !t.is_finite())
+    {
+        return Err(SolverErr::InvalidInput(
+            "temperature_grid_k must be finite and positive".to_string(),
+        ));
+    }
+    let sqrt_t_grid: Vec<f64> = raw.temperature_grid_k.iter().map(|t| t.sqrt()).collect();
+    let sqrt_t_keys = encode_strictly_ascending_f64_keys(&sqrt_t_grid, "sqrt_t_grid")?;
+
+    if raw.sigma0_grid_b.len() < 2
+        || raw
+            .sigma0_grid_b
+            .iter()
+            .any(|&s| s <= 0.0 || !s.is_finite())
+    {
+        return Err(SolverErr::InvalidInput(
+            "sigma0_grid_b must contain >= 2 positive finite values".to_string(),
+        ));
+    }
+    let is_asc = raw.sigma0_grid_b.windows(2).all(|w| w[0] < w[1]);
+    let is_desc = raw.sigma0_grid_b.windows(2).all(|w| w[0] > w[1]);
+    if !is_asc && !is_desc {
+        return Err(SolverErr::InvalidInput(
+            "sigma0_grid_b must be strictly monotonic (ascending or descending)".to_string(),
+        ));
+    }
+    let sigma0_was_reversed = is_desc;
+    let mut sigma0_grid_b_asc = raw.sigma0_grid_b.clone();
+    if sigma0_was_reversed {
+        sigma0_grid_b_asc.reverse();
+    }
+    let ln_sigma0_grid_asc: Vec<f64> = sigma0_grid_b_asc.iter().map(|s| s.ln()).collect();
+    let ln_sigma0_keys =
+        encode_strictly_ascending_f64_keys(&ln_sigma0_grid_asc, "ln_sigma0_grid_asc")?;
+
+    if raw.region_ids.is_empty() {
+        return Err(SolverErr::InvalidInput(
+            "region_ids cannot be empty".to_string(),
+        ));
+    }
+    for reg_id in &raw.region_ids {
+        if reg_id.is_empty()
+            || reg_id.contains('/')
+            || reg_id.contains('\\')
+            || reg_id.contains('\0')
+            || reg_id == "."
+            || reg_id.contains("..")
+        {
+            return Err(SolverErr::InvalidInput(format!(
+                "unsafe region_id '{reg_id}' in manifest.json"
+            )));
+        }
+    }
+
+    Ok(Manifest {
+        schema_version: raw.schema_version,
+        library_id: raw.library_id,
+        sha256_provenance: raw.sha256_provenance,
+        bundle_sha256: raw.bundle_sha256,
+        njoy_version: raw.njoy_version,
+        openmc_version: raw.openmc_version,
+        hdf5_version: raw.hdf5_version,
+        energy_bounds_ev: raw.energy_bounds_ev,
+        num_groups: raw.num_groups,
+        delayed_group_count: raw.delayed_group_count,
+        delayed_lambda_s_inv: raw.delayed_lambda_s_inv,
+        legendre_order_max: raw.legendre_order_max,
+        allow_upscatter: raw.allow_upscatter,
+        temperature_grid_k: raw.temperature_grid_k,
+        sqrt_t_grid,
+        sqrt_t_keys,
+        sigma0_grid_b_raw: raw.sigma0_grid_b,
+        sigma0_grid_b_asc,
+        ln_sigma0_grid_asc,
+        ln_sigma0_keys,
+        sigma0_was_reversed,
+        region_ids: raw.region_ids,
+        rx_names: raw.rx_names,
+        rx_ss_names: raw.rx_ss_names,
+        nuclide_zais: raw.nuclide_zais,
+    })
+}
+
+/// Loads, cryptographically verifies (`bundle_sha256`), normalizes, and validates a
+/// `NuclearDataBundle` v1.0 directory (`manifest.json` + `bundle.h5`).
+pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
+    let manifest_path = bundle_dir.join("manifest.json");
+    let h5_path = bundle_dir.join("bundle.h5");
+
+    let mut manifest_bytes = Vec::new();
+    let manifest_file = File::open(&manifest_path).map_err(|e| {
+        SolverErr::InvalidInput(format!(
+            "failed to read manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    manifest_file
+        .take((MAX_MANIFEST_BYTES as u64) + 1)
+        .read_to_end(&mut manifest_bytes)
+        .map_err(|e| {
+            SolverErr::InvalidInput(format!(
+                "failed to read manifest '{}': {e}",
+                manifest_path.display()
+            ))
+        })?;
+    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(SolverErr::InvalidInput(format!(
+            "manifest.json (> {MAX_MANIFEST_BYTES} bytes) exceeds lightweight metadata cap"
+        )));
+    }
+    let raw_manifest: ManifestJson = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| SolverErr::InvalidInput(format!("failed to parse manifest.json: {e}")))?;
+    let manifest = normalize_manifest(raw_manifest)?;
+
+    let (actual_sha, h5_os_file, hashed_id) = sha256_file_with_identity(&h5_path)?;
+    if actual_sha != manifest.bundle_sha256 {
+        return Err(SolverErr::IntegrityError(format!(
+            "bundle.h5 SHA-256 mismatch: expected {}, got {actual_sha}",
+            manifest.bundle_sha256
+        )));
+    }
+
+    let h5 = Hdf5File::open_readonly(&h5_path)?;
+    let (h5_dev, h5_ino, h5_size) = h5.fstat_identity()?;
+    #[cfg(unix)]
+    if h5_dev != hashed_id.dev || h5_ino != hashed_id.ino || h5_size != hashed_id.len {
+        return Err(SolverErr::IntegrityError(
+            "bundle.h5 TOCTOU mismatch: opened HDF5 inode/size differs from hashed file"
+                .to_string(),
+        ));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (h5_dev, h5_ino);
+        if h5_size != hashed_id.len {
+            return Err(SolverErr::IntegrityError(
+                "bundle.h5 TOCTOU mismatch: opened HDF5 size differs from hashed file".to_string(),
+            ));
+        }
+    }
+    let after_open_id = capture_file_identity(&h5_os_file, &h5_path)?;
+    if after_open_id != hashed_id {
+        return Err(SolverErr::IntegrityError(
+            "bundle.h5 TOCTOU mismatch: file modified during open".to_string(),
+        ));
+    }
+    drop(h5_os_file);
+
+    let g = manifest.num_groups;
+    let n_reg = manifest.region_ids.len();
+    let n_rx = manifest.rx_names.len();
+    let n_rx_ss = manifest.rx_ss_names.len();
+    let n_t = manifest.temperature_grid_k.len();
+    let n_s0 = manifest.sigma0_grid_b_asc.len();
+    let i_del = manifest.delayed_group_count;
+
+    let inv_velocity_s_per_cm =
+        h5.read_f64_shaped("/metadata/inv_velocity_s_per_cm", &[n_reg, g])?;
+
+    let bell_factor = h5.read_f64_scalar("/metadata/escape_xs/bell_factor")?;
+    let mean_chord_cm = h5.read_f64_shaped("/metadata/escape_xs/mean_chord_cm", &[n_reg])?;
+    let dancoff = h5.read_f64_shaped("/metadata/escape_xs/dancoff", &[n_reg, g])?;
+    let sigma_e_cm_inv = h5.read_f64_shaped("/metadata/escape_xs/sigma_e_cm_inv", &[n_reg, g])?;
+    let escape_xs = EscapeXsMetadata {
+        bell_factor,
+        mean_chord_cm,
+        dancoff,
+        sigma_e_cm_inv,
+    };
+
+    let (alpha_shape, alpha_h) = h5.read_f64_vec("/metadata/decay_heat_ans51/alpha_h")?;
+    if alpha_shape.len() != 1 {
+        return Err(SolverErr::InvalidInput(format!(
+            "/metadata/decay_heat_ans51/alpha_h expected 1D shape, got {alpha_shape:?}"
+        )));
+    }
+    let lambda_h_s_inv =
+        h5.read_f64_shaped("/metadata/decay_heat_ans51/lambda_h_s_inv", &alpha_shape)?;
+    let decay_heat = DecayHeatMetadata {
+        alpha_h,
+        lambda_h_s_inv,
+    };
+
+    let mut nuclides = Vec::with_capacity(manifest.nuclide_zais.len());
+    for &zai_expected in &manifest.nuclide_zais {
+        let prefix = nuclide_hdf5_prefix(zai_expected)?;
+        let zai = h5.read_u32_scalar(&format!("{prefix}/scalars/zai"))?;
+        if zai != zai_expected {
+            return Err(SolverErr::InvalidInput(format!(
+                "nuclide scalar ZAI {zai} != manifest {zai_expected}"
+            )));
+        }
+        let atomic_mass_amu = h5.read_f64_scalar(&format!("{prefix}/scalars/atomic_mass_amu"))?;
+        let decay_lambda_s_inv =
+            h5.read_f64_scalar(&format!("{prefix}/scalars/decay_lambda_s_inv"))?;
+        let lambda_sf_s_inv = h5.read_f64_scalar(&format!("{prefix}/scalars/lambda_sf_s_inv"))?;
+        let kappa_prompt_j =
+            h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_prompt_ev"))? * EV_TO_JOULE;
+        let kappa_decay_j =
+            h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_decay_ev"))? * EV_TO_JOULE;
+        let kappa_capture_j =
+            h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_capture_ev"))? * EV_TO_JOULE;
+
+        let db_mode_p = format!("{prefix}/decay_branching/mode_id");
+        let db_tgt_p = format!("{prefix}/decay_branching/target_zais");
+        let db_br_p = format!("{prefix}/decay_branching/branching_ratios");
+        let has_db = h5.exists(&db_mode_p)? || h5.exists(&db_tgt_p)? || h5.exists(&db_br_p)?;
+        let decay_branching = if has_db {
+            let (kd_shape, mode_id) = h5.read_u8_vec(&db_mode_p)?;
+            if kd_shape.len() != 1 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "{db_mode_p} expected 1D shape, got {kd_shape:?}"
+                )));
+            }
+            DecayBranching {
+                mode_id,
+                target_zais: h5.read_u32_shaped(&db_tgt_p, &kd_shape)?,
+                branching_ratios: h5.read_f64_shaped(&db_br_p, &kd_shape)?,
+            }
+        } else {
+            DecayBranching {
+                mode_id: Vec::new(),
+                target_zais: Vec::new(),
+                branching_ratios: Vec::new(),
+            }
+        };
+
+        let tb_rx_p = format!("{prefix}/transmutation_branching/rx_id");
+        let tb_tgt_p = format!("{prefix}/transmutation_branching/target_zais");
+        let tb_iso_p = format!("{prefix}/transmutation_branching/isomeric_ratios");
+        let has_tb = h5.exists(&tb_rx_p)? || h5.exists(&tb_tgt_p)? || h5.exists(&tb_iso_p)?;
+        let transmutation_branching = if has_tb {
+            let (kt_shape, rx_id) = h5.read_u8_vec(&tb_rx_p)?;
+            if kt_shape.len() != 1 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "{tb_rx_p} expected 1D shape, got {kt_shape:?}"
+                )));
+            }
+            let kt = kt_shape[0];
+            TransmutationBranching {
+                rx_id,
+                target_zais: h5.read_u32_shaped(&tb_tgt_p, &[kt])?,
+                isomeric_ratios: h5.read_f64_shaped(&tb_iso_p, &[kt, g])?,
+            }
+        } else {
+            TransmutationBranching {
+                rx_id: Vec::new(),
+                target_zais: Vec::new(),
+                isomeric_ratios: Vec::new(),
+            }
+        };
+
+        let fy_ne_p = format!("{prefix}/fission_yields/incident_energies_ev");
+        let fy_ky_p = format!("{prefix}/fission_yields/product_zais");
+        let fy_ind_p = format!("{prefix}/fission_yields/indep_yields");
+        let fy_cum_p = format!("{prefix}/fission_yields/cum_yields");
+        let has_nf_yields = h5.exists(&fy_ne_p)?
+            || h5.exists(&fy_ky_p)?
+            || h5.exists(&fy_ind_p)?
+            || h5.exists(&fy_cum_p)?;
+        let (incident_energies_ev, product_zais, indep_yields, cum_yields) = if has_nf_yields {
+            let (ne_shape, incident_energies_ev) = h5.read_f64_vec(&fy_ne_p)?;
+            let (ky_shape, product_zais) = h5.read_u32_vec(&fy_ky_p)?;
+            if ne_shape.len() != 1 || ky_shape.len() != 1 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "{prefix}/fission_yields expected 1D axes, got ne={ne_shape:?}, ky={ky_shape:?}"
+                )));
+            }
+            let ne = ne_shape[0];
+            let ky = ky_shape[0];
+            let indep_yields = h5.read_f64_shaped(&fy_ind_p, &[ne, ky])?;
+            let cum_yields = h5.read_f64_shaped(&fy_cum_p, &[ne, ky])?;
+            (incident_energies_ev, product_zais, indep_yields, cum_yields)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
+        // Decoupled from neutron-induced product_zais so SF-only nuclides load cleanly!
+        let sf_z_p = format!("{prefix}/fission_yields/sf_product_zais");
+        let sf_y_p = format!("{prefix}/fission_yields/sf_yields");
+        let has_sf_yields = h5.exists(&sf_z_p)? || h5.exists(&sf_y_p)?;
+        let (sf_product_zais, sf_yields) = if has_sf_yields {
+            let (ksf_shape, sf_product_zais) = h5.read_u32_vec(&sf_z_p)?;
+            if ksf_shape.len() != 1 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "{sf_z_p} expected 1D shape, got {ksf_shape:?}"
+                )));
+            }
+            let sf_yields = h5.read_f64_shaped(&sf_y_p, &ksf_shape)?;
+            (sf_product_zais, sf_yields)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let fission_yields = FissionYields {
+            incident_energies_ev,
+            product_zais,
+            indep_yields,
+            cum_yields,
+            sf_product_zais,
+            sf_yields,
+        };
+
+        let sigma_inf = h5.read_f64_shaped(&format!("{prefix}/sigma_inf"), &[n_rx, g])?;
+        let f_factors_raw =
+            h5.read_f64_shaped(&format!("{prefix}/f_factors"), &[n_rx_ss, n_t, n_s0, g])?;
+        let f_factors = if manifest.sigma0_was_reversed {
+            flip_s0_axis(&f_factors_raw, n_rx_ss, n_t, n_s0, g)?
+        } else {
+            f_factors_raw
+        };
+
+        let mut scatter_l = Vec::with_capacity(manifest.legendre_order_max + 1);
+        for l in 0..=manifest.legendre_order_max {
+            let indptr = h5.read_u32_shaped(&format!("{prefix}/scatter_l{l}/indptr"), &[g + 1])?;
+            let (nnz_shape, indices) =
+                h5.read_u32_vec(&format!("{prefix}/scatter_l{l}/indices"))?;
+            if nnz_shape.len() != 1 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "{prefix}/scatter_l{l}/indices expected 1D shape, got {nnz_shape:?}"
+                )));
+            }
+            let values =
+                h5.read_f64_shaped(&format!("{prefix}/scatter_l{l}/values"), &nnz_shape)?;
+            scatter_l.push(CsrMatrixF64 {
+                n_rows: g as u32,
+                n_cols: g as u32,
+                indptr,
+                indices,
+                values,
+            });
+        }
+
+        let chi_prompt =
+            h5.read_f64_shaped(&format!("{prefix}/fission_spectra/chi_prompt"), &[g])?;
+        let chi_delayed = h5.read_f64_shaped(
+            &format!("{prefix}/fission_spectra/chi_delayed"),
+            &[i_del, g],
+        )?;
+        let nu_prompt = h5.read_f64_shaped(&format!("{prefix}/fission_spectra/nu_prompt"), &[g])?;
+        let nu_delayed =
+            h5.read_f64_shaped(&format!("{prefix}/fission_spectra/nu_delayed"), &[i_del, g])?;
+
+        nuclides.push(NuclideData {
+            zai,
+            atomic_mass_amu,
+            decay_lambda_s_inv,
+            lambda_sf_s_inv,
+            kappa_prompt_j,
+            kappa_decay_j,
+            kappa_capture_j,
+            sigma_inf,
+            f_factors,
+            scatter_l,
+            chi_prompt,
+            chi_delayed,
+            nu_prompt,
+            nu_delayed,
+            decay_branching,
+            transmutation_branching,
+            fission_yields,
+        });
+    }
+
+    let mut sph_buf = vec![1.0_f64; n_reg * g];
+    let mut any_sph = false;
+    for (r_idx, reg_id) in manifest.region_ids.iter().enumerate() {
+        let sph_path = format!("/macro_tables/{reg_id}/sph_factors");
+        if h5.exists(&sph_path)? {
+            let vals = h5.read_f64_shaped(&sph_path, &[g])?;
+            sph_buf[r_idx * g..(r_idx + 1) * g].copy_from_slice(&vals);
+            any_sph = true;
+        }
+    }
+    let sph_factors = if any_sph { Some(sph_buf) } else { None };
+
+    NuclearDataBundle::try_new(
+        manifest,
+        inv_velocity_s_per_cm,
+        escape_xs,
+        decay_heat,
+        sph_factors,
+        nuclides,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest_json(sigma0_grid_b: Vec<f64>) -> ManifestJson {
+        ManifestJson {
+            schema_version: "1.0.0".to_string(),
+            library_id: "TEST".to_string(),
+            sha256_provenance: "0".repeat(64),
+            bundle_sha256: "0".repeat(64),
+            njoy_version: "2016.78".to_string(),
+            openmc_version: "0.15.0".to_string(),
+            hdf5_version: "2.3.0".to_string(),
+            energy_bounds_ev: vec![1.0e7, 1.0e5, 1.0e-5],
+            num_groups: 2,
+            delayed_group_count: 1,
+            delayed_lambda_s_inv: vec![0.08],
+            legendre_order_max: 3,
+            allow_upscatter: false,
+            temperature_grid_k: vec![300.0, 900.0],
+            sigma0_grid_b,
+            region_ids: vec!["core".to_string()],
+            rx_names: vec!["total".to_string()],
+            rx_ss_names: vec!["total".to_string()],
+            nuclide_zais: vec![922_350],
+        }
+    }
+
+    #[test]
+    fn oversize_manifest_is_rejected() {
+        let dir = std::env::temp_dir().join("atome_io_oversize_manifest_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = vec![b' '; MAX_MANIFEST_BYTES + 1];
+        std::fs::write(dir.join("manifest.json"), &big).unwrap();
+        std::fs::write(dir.join("bundle.h5"), b"").unwrap();
+        let err = load_bundle(&dir).unwrap_err();
+        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_manifest_reverses_descending_sigma0_and_rejects_non_monotonic() {
+        let m = normalize_manifest(sample_manifest_json(vec![1.0e4, 1.0e2, 1.0])).unwrap();
+        assert!(m.sigma0_was_reversed);
+        assert_eq!(m.sigma0_grid_b_asc, vec![1.0, 1.0e2, 1.0e4]);
+        assert!(m.ln_sigma0_grid_asc.windows(2).all(|w| w[0] < w[1]));
+
+        let err = normalize_manifest(sample_manifest_json(vec![1.0, 1.0e4, 1.0e2])).unwrap_err();
+        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn flip_s0_axis_is_involution() {
+        let raw: Vec<f64> = (0..24).map(|i| i as f64).collect();
+        let flipped = flip_s0_axis(&raw, 2, 2, 3, 2).unwrap();
+        assert_ne!(flipped, raw);
+        let double_flipped = flip_s0_axis(&flipped, 2, 2, 3, 2).unwrap();
+        assert_eq!(double_flipped, raw);
+    }
+
+    #[test]
+    fn unsafe_region_id_rejected_in_manifest_normalization() {
+        let mut raw = sample_manifest_json(vec![1.0, 100.0]);
+        raw.region_ids = vec!["bad/region".to_string()];
+        let err = normalize_manifest(raw).unwrap_err();
+        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn oversize_legendre_order_rejected_in_manifest_normalization() {
+        for bad in [MAX_LEGENDRE_ORDER + 1, usize::MAX] {
+            let mut raw = sample_manifest_json(vec![1.0, 100.0]);
+            raw.legendre_order_max = bad;
+            let err = normalize_manifest(raw).unwrap_err();
+            assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+        }
+    }
+}

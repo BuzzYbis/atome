@@ -1,0 +1,14 @@
+[package]
+name = "atome-data"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure GPU-ready flat FP64 SoA/CSR domain and NuclearDataBundle structs (zero IO)"
+
+[dependencies]
+atome-kernel = { path = "../atome-kernel" }
+
+[lints]
+workspace = true

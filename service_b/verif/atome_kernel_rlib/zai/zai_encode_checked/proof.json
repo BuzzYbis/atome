@@ -1,0 +1,9 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_zai_encode": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_zai_encode_checked": { "prover": "alt-ergo", "time": 0.013 }
+    }
+  }
+}

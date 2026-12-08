@@ -9,6 +9,7 @@ description = "SP3/P1 FVM, Trigonal-Z NEM, eigenvalue, adjoint, and PCQM solvers
 
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
+atome-data = { path = "../atome-data" }
 atome-mesh = { path = "../atome-mesh" }
 
 [lints]

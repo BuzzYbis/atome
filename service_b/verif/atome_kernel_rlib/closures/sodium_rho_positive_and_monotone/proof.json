@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_sodium_rho_positive_and_monotone": {
+        "prover": "z3",
+        "time": 0.005
+      }
+    }
+  }
+}

@@ -1,0 +1,1370 @@
+//! Pure Bondarenko self-shielding, `(sqrt(T), ln(sigma0))` interpolation, and isotopic
+//! macroscopic condensation (`ATOME-SPEC-01` Ch. 3 & `ATOME-SPEC-02` Sec. 6.4.1).
+//!
+//! ## Bundle Reaction-Slot Contract (`Manifest::rx_names` & `Manifest::rx_ss_names`)
+//!
+//! Service A and Service B lock the exact semantics of every reaction slot (`CR-X01`):
+//! - `total`: MT1 total cross section (`sigma_t`).
+//! - `capture`: **MT102 `(n,gamma)` radiative capture ONLY** (MUST NOT include MT103 `(n,p)` or
+//!   MT107 `(n,alpha)`, which occupy their own dedicated slots).
+//! - `fission`: MT18 total fission cross section (`sigma_f`).
+//! - `n2n`: MT16 `(n,2n)` neutron-production reaction.
+//! - `np`: MT103 `(n,p)` charged-particle disappearance reaction.
+//! - `nalpha`: MT107 `(n,alpha)` charged-particle disappearance reaction.
+//! - `absorption`: total disappearance absorption
+//!   `sigma_a = sigma_capture(MT102) + sigma_fission(MT18) + sigma_np(MT103) + sigma_nalpha(MT107)`.
+//!   Service B reconstructs self-shielded `sigma_a` from `f_c * capture + f_f * fission + np + nalpha`
+//!   so `(n,p)` and `(n,alpha)` are counted **exactly once**.
+//! - `nu_fission`: total neutron production `nu * sigma_f`.
+//! - `dest`: destruction cross section `sigma_a + sigma_n2n`.
+//! - `rx_ss_names`: `total` (MT1), `capture` (MT102 ONLY), `fission` (MT18), `elastic` (MT2),
+//!   and `p1_transport` (P1 out-scatter / transport).
+
+use std::collections::{HashMap, HashSet};
+
+use atome_data::{CsrMatrixF64, MacroXsField, NuclearDataBundle, NuclideData, SolverErr};
+use atome_kernel::csr::csr_row_range;
+
+/// Barn-to-cm^2 conversion factor (`1e-24 cm^2 / b`).
+const BARN_TO_CM2: f64 = 1.0e-24;
+/// Density unit `atom/(b*cm)` times `barn` already yields `cm^-1` directly (`1e24 * 1e-24 = 1`).
+#[allow(dead_code)]
+const _UNIT_CHECK: f64 = BARN_TO_CM2 * 1.0e24;
+
+/// Computes Fritsch-Carlson PCHIP slopes `d[0..n]` in-place without per-lookup allocations.
+fn compute_pchip_slopes(xs: &[f64], h: &[f64], ys: &[f64], delta: &mut [f64], d: &mut [f64]) {
+    let n = xs.len();
+    debug_assert!(
+        n >= 2 && ys.len() == n && h.len() == n - 1 && delta.len() == n - 1 && d.len() == n
+    );
+    if n == 2 {
+        let slope = (ys[1] - ys[0]) / h[0];
+        d[0] = slope;
+        d[1] = slope;
+        return;
+    }
+    for k in 0..(n - 1) {
+        delta[k] = (ys[k + 1] - ys[k]) / h[k];
+    }
+    d[0] = 0.0;
+    d[n - 1] = 0.0;
+    for k in 1..(n - 1) {
+        if delta[k - 1] * delta[k] > 0.0 {
+            let w1 = 2.0 * h[k] + h[k - 1];
+            let w2 = h[k] + 2.0 * h[k - 1];
+            d[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k]);
+        } else {
+            d[k] = 0.0;
+        }
+    }
+
+    let d0 = ((2.0 * h[0] + h[1]) * delta[0] - h[0] * delta[1]) / (h[0] + h[1]);
+    d[0] = if d0 * delta[0] <= 0.0 {
+        0.0
+    } else if delta[0] * delta[1] <= 0.0 && d0.abs() > 3.0 * delta[0].abs() {
+        3.0 * delta[0]
+    } else {
+        d0
+    };
+
+    let dn = ((2.0 * h[n - 2] + h[n - 3]) * delta[n - 2] - h[n - 2] * delta[n - 3])
+        / (h[n - 2] + h[n - 3]);
+    d[n - 1] = if dn * delta[n - 2] <= 0.0 {
+        0.0
+    } else if delta[n - 2] * delta[n - 3] <= 0.0 && dn.abs() > 3.0 * delta[n - 2].abs() {
+        3.0 * delta[n - 2]
+    } else {
+        dn
+    };
+}
+
+/// Evaluates monotone PCHIP 1D interpolation using precomputed Hermite slopes (`O(1)`, zero-alloc).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_pchip_1d_precomputed(
+    xs: &[f64],
+    i0: usize,
+    x: f64,
+    y_first: f64,
+    y_last: f64,
+    y_i0: f64,
+    y_i1: f64,
+    d_i0: f64,
+    d_i1: f64,
+) -> f64 {
+    let n = xs.len();
+    debug_assert!(n >= 2 && i0 + 1 < n);
+    if x <= xs[0] {
+        return y_first;
+    }
+    if x >= xs[n - 1] {
+        return y_last;
+    }
+    if n == 2 {
+        let w = ((x - xs[0]) / (xs[1] - xs[0])).clamp(0.0, 1.0);
+        return y_i0 + w * (y_i1 - y_i0);
+    }
+    let dx = xs[i0 + 1] - xs[i0];
+    let t = ((x - xs[i0]) / dx).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+
+    h00 * y_i0 + h10 * dx * d_i0 + h01 * y_i1 + h11 * dx * d_i1
+}
+
+/// Pure Bondarenko self-shielding and macroscopic XS provider with precomputed PCHIP slopes.
+pub struct BondarenkoXsProvider<'a> {
+    bundle: &'a NuclearDataBundle,
+    zai_to_idx: HashMap<u32, usize>,
+    /// Precomputed `ln(sigma0)` PCHIP slopes, indexed as
+    /// `((((nuc_idx * n_rx_ss + rx_ss_idx) * n_t + it) * n_s0 + is) * ng) + g`.
+    pchip_derivs: Vec<f64>,
+}
+
+fn validate_mixture_inputs(
+    zais: &[u32],
+    densities_atom_per_b_cm: &[f64],
+    temps_k: &[f64],
+) -> Result<(), SolverErr> {
+    let n = zais.len();
+    if n == 0 || densities_atom_per_b_cm.len() != n || temps_k.len() != n {
+        return Err(SolverErr::InvalidInput(
+            "nuclide, density, and temperature slices must match and be non-empty".to_string(),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(n);
+    for (k, &z) in zais.iter().enumerate() {
+        if !seen.insert(z) {
+            return Err(SolverErr::InvalidInput(format!(
+                "duplicate nuclide ZAI {z} in mixture"
+            )));
+        }
+        let d = densities_atom_per_b_cm[k];
+        let t = temps_k[k];
+        if !d.is_finite() || d < 0.0 {
+            return Err(SolverErr::InvalidInput(format!(
+                "nuclide {z} has invalid density {d} (must be finite and >= 0)"
+            )));
+        }
+        if !t.is_finite() || t <= 0.0 {
+            return Err(SolverErr::InvalidInput(format!(
+                "nuclide {z} has invalid temperature {t} K (must be finite and > 0)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl<'a> BondarenkoXsProvider<'a> {
+    /// Constructs a `BondarenkoXsProvider`, precomputing all `ln(sigma0)` PCHIP slopes once.
+    pub fn new(bundle: &'a NuclearDataBundle) -> Self {
+        let m = bundle.manifest();
+        let ng = m.num_groups;
+        let n_rx_ss = m.rx_ss_names.len();
+        let n_t = m.temperature_grid_k.len();
+        let n_s0 = m.sigma0_grid_b_asc.len();
+        let n_nuc = bundle.nuclides().len();
+
+        let mut zai_to_idx = HashMap::with_capacity(n_nuc);
+        for (idx, nuc) in bundle.nuclides().iter().enumerate() {
+            zai_to_idx.insert(nuc.zai, idx);
+        }
+
+        let per_nuc = n_rx_ss * n_t * n_s0 * ng;
+        let mut pchip_derivs = vec![0.0_f64; n_nuc * per_nuc];
+
+        if n_s0 >= 2 && n_rx_ss > 0 && n_t > 0 && ng > 0 {
+            let xs = &m.ln_sigma0_grid_asc;
+            let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+            let mut ys = vec![0.0_f64; n_s0];
+            let mut delta = vec![0.0_f64; n_s0 - 1];
+            let mut d = vec![0.0_f64; n_s0];
+
+            for (nuc_idx, nuc) in bundle.nuclides().iter().enumerate() {
+                let nuc_base = nuc_idx * per_nuc;
+                for rx in 0..n_rx_ss {
+                    for it in 0..n_t {
+                        for g in 0..ng {
+                            for (is, y_slot) in ys.iter_mut().enumerate().take(n_s0) {
+                                let local_idx = ((((rx * n_t) + it) * n_s0 + is) * ng) + g;
+                                *y_slot = nuc.f_factors[local_idx];
+                            }
+                            compute_pchip_slopes(xs, &h, &ys, &mut delta, &mut d);
+                            for (is, &d_val) in d.iter().enumerate().take(n_s0) {
+                                let local_idx = ((((rx * n_t) + it) * n_s0 + is) * ng) + g;
+                                pchip_derivs[nuc_base + local_idx] = d_val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            bundle,
+            zai_to_idx,
+            pchip_derivs,
+        }
+    }
+
+    pub fn bundle(&self) -> &'a NuclearDataBundle {
+        self.bundle
+    }
+
+    #[inline]
+    fn interp_f_factor_with_derivs(
+        &self,
+        nuc: &NuclideData,
+        nuc_deriv_base: Option<usize>,
+        rx_ss_idx: usize,
+        g: usize,
+        temp_k: f64,
+        sigma0_b: f64,
+    ) -> Result<f64, SolverErr> {
+        if temp_k <= 0.0 || !temp_k.is_finite() || sigma0_b <= 0.0 || !sigma0_b.is_finite() {
+            return Err(SolverErr::InvalidInput(
+                "temperature and sigma0 must be positive and finite".to_string(),
+            ));
+        }
+        let m = self.bundle.manifest();
+        let ng = m.num_groups;
+        let n_t = m.temperature_grid_k.len();
+        let n_s0 = m.sigma0_grid_b_asc.len();
+        if rx_ss_idx >= m.rx_ss_names.len() || g >= ng {
+            return Err(SolverErr::InvalidInput(
+                "rx_ss_idx or group index out of bounds".to_string(),
+            ));
+        }
+
+        let st = temp_k.sqrt();
+        let (it0, it1) = self.bundle.bracket_sqrt_t(st)?;
+        let st_lo = m.sqrt_t_grid[it0];
+        let st_hi = m.sqrt_t_grid[it1];
+        let wt = ((st - st_lo) / (st_hi - st_lo)).clamp(0.0, 1.0);
+
+        let ls0 = sigma0_b.ln();
+        let (is0, _is1) = self.bundle.bracket_ln_sigma0(ls0)?;
+        let is1 = is0 + 1;
+
+        let local_idx =
+            |it: usize, is: usize| -> usize { ((((rx_ss_idx * n_t) + it) * n_s0 + is) * ng) + g };
+
+        let eval_t = |it: usize| -> f64 {
+            let y_first = nuc.f_factors[local_idx(it, 0)];
+            let y_last = nuc.f_factors[local_idx(it, n_s0 - 1)];
+            let i_lo = local_idx(it, is0);
+            let i_hi = local_idx(it, is1);
+            let y_i0 = nuc.f_factors[i_lo];
+            let y_i1 = nuc.f_factors[i_hi];
+            if let Some(base) = nuc_deriv_base {
+                let d_i0 = self.pchip_derivs[base + i_lo];
+                let d_i1 = self.pchip_derivs[base + i_hi];
+                eval_pchip_1d_precomputed(
+                    &m.ln_sigma0_grid_asc,
+                    is0,
+                    ls0,
+                    y_first,
+                    y_last,
+                    y_i0,
+                    y_i1,
+                    d_i0,
+                    d_i1,
+                )
+            } else {
+                // Fallback only if caller passes a NuclideData not owned by self.bundle
+                let xs = &m.ln_sigma0_grid_asc;
+                let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+                let ys: Vec<f64> = (0..n_s0)
+                    .map(|is| nuc.f_factors[local_idx(it, is)])
+                    .collect();
+                let mut delta = vec![0.0_f64; n_s0 - 1];
+                let mut d = vec![0.0_f64; n_s0];
+                compute_pchip_slopes(xs, &h, &ys, &mut delta, &mut d);
+                eval_pchip_1d_precomputed(xs, is0, ls0, y_first, y_last, y_i0, y_i1, d[is0], d[is1])
+            }
+        };
+
+        let f_t0 = eval_t(it0);
+        let f_t1 = eval_t(it1);
+        Ok(f_t0 + wt * (f_t1 - f_t0))
+    }
+
+    #[inline]
+    fn nuc_deriv_base(&self, nuc: &NuclideData) -> Option<usize> {
+        let idx = *self.zai_to_idx.get(&nuc.zai)?;
+        let bundle_nuc = &self.bundle.nuclides()[idx];
+        if std::ptr::eq(nuc, bundle_nuc) {
+            let m = self.bundle.manifest();
+            let per_nuc = m.rx_ss_names.len()
+                * m.temperature_grid_k.len()
+                * m.sigma0_grid_b_asc.len()
+                * m.num_groups;
+            Some(idx * per_nuc)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates Bondarenko `f_factor` via bilinear interpolation in `(sqrt(T), ln(sigma0))`,
+    /// clamping smoothly at grid bounds (`ATOME-SPEC-01` Eq. 3.7, `ATOME-SPEC-02` Sec. 6.4.1).
+    /// Zero-allocation O(log N) lookup for nuclides in the provider's bundle.
+    pub fn interp_f_factor(
+        &self,
+        nuc: &NuclideData,
+        rx_ss_idx: usize,
+        g: usize,
+        temp_k: f64,
+        sigma0_b: f64,
+    ) -> Result<f64, SolverErr> {
+        let base = self.nuc_deriv_base(nuc);
+        self.interp_f_factor_with_derivs(nuc, base, rx_ss_idx, g, temp_k, sigma0_b)
+    }
+
+    /// Fixed-point Bondarenko background cross-section loop (`ATOME-SPEC-01` Eqs. 3.5–3.6).
+    /// Converges to `max_k |Delta sigma0| / |sigma0| < 1e-5`.
+    pub fn solve_cell_sigma0(
+        &self,
+        region_idx: usize,
+        zais: &[u32],
+        densities_atom_per_b_cm: &[f64],
+        temps_k: &[f64],
+        g: usize,
+    ) -> Result<Vec<f64>, SolverErr> {
+        let m = self.bundle.manifest();
+        let ng = m.num_groups;
+        if region_idx >= m.region_ids.len() || g >= ng {
+            return Err(SolverErr::InvalidInput(
+                "region_idx or group index out of bounds".to_string(),
+            ));
+        }
+        validate_mixture_inputs(zais, densities_atom_per_b_cm, temps_k)?;
+        let n = zais.len();
+        let idx_t = m
+            .rx_index("total")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'total' reaction".to_string()))?;
+        let idx_ss_t = m
+            .rx_ss_index("total")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'total' f-factor".to_string()))?;
+
+        let per_nuc =
+            m.rx_ss_names.len() * m.temperature_grid_k.len() * m.sigma0_grid_b_asc.len() * ng;
+        let mut nucs = Vec::with_capacity(n);
+        let mut deriv_bases = Vec::with_capacity(n);
+        for &z in zais {
+            let idx = *self.zai_to_idx.get(&z).ok_or_else(|| {
+                SolverErr::InvalidInput(format!("nuclide ZAI {z} missing from bundle"))
+            })?;
+            nucs.push(&self.bundle.nuclides()[idx]);
+            deriv_bases.push(idx * per_nuc);
+        }
+
+        let sigma_e = self.bundle.escape_xs().sigma_e_cm_inv[region_idx * ng + g];
+        let mut s0 = vec![*m.sigma0_grid_b_asc.last().unwrap_or(&1.0e4); n];
+        let mut next_s0 = vec![0.0_f64; n];
+        let mut contrib = vec![0.0_f64; n];
+
+        for _iter in 0..32 {
+            let mut tot_cm_inv = sigma_e;
+            for k in 0..n {
+                let nk = densities_atom_per_b_cm[k];
+                if nk > 0.0 {
+                    let ft = self.interp_f_factor_with_derivs(
+                        nucs[k],
+                        Some(deriv_bases[k]),
+                        idx_ss_t,
+                        g,
+                        temps_k[k],
+                        s0[k],
+                    )?;
+                    let c = nk * ft * nucs[k].sigma_inf[idx_t * ng + g];
+                    contrib[k] = c;
+                    tot_cm_inv += c;
+                } else {
+                    contrib[k] = 0.0;
+                }
+            }
+            let mut max_rel = 0.0_f64;
+            for k in 0..n {
+                let nk = densities_atom_per_b_cm[k];
+                let val = if nk > 0.0 {
+                    ((tot_cm_inv - contrib[k]) / nk).max(1.0e-3)
+                } else {
+                    *m.sigma0_grid_b_asc.last().unwrap_or(&1.0e4)
+                };
+                let rel = (val - s0[k]).abs() / val.abs().max(1.0e-12);
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+                next_s0[k] = val;
+            }
+            s0.copy_from_slice(&next_s0);
+            if max_rel < 1.0e-5 {
+                return Ok(s0);
+            }
+        }
+        Err(SolverErr::NonConverged(format!(
+            "Bondarenko sigma0 fixed-point did not converge in group {g}"
+        )))
+    }
+
+    /// Evaluates macroscopic cross-sections for a single homogeneous cell/region using flat
+    /// group weights (`flux_weight = None`) for mixture `chi` / `beta_i` condensation, optionally
+    /// applying SPH equivalence `sph_mu[g]` (`ATOME-SPEC-01` Eq. 3.8).
+    ///
+    /// Note on SPH and `inv_vel`: `inv_vel[g] = mu_g * (1 / v_g)` so transient balance
+    /// `(1 / v_g) * d(phi_ref)/dt = (mu_g / v_g) * d(phi_hom)/dt` holds consistently.
+    pub fn evaluate_cell_macro_xs(
+        &self,
+        region_idx: usize,
+        zais: &[u32],
+        densities_atom_per_b_cm: &[f64],
+        temps_k: &[f64],
+        sph_mu: Option<&[f64]>,
+    ) -> Result<MacroXsField, SolverErr> {
+        self.evaluate_cell_macro_xs_weighted(
+            region_idx,
+            zais,
+            densities_atom_per_b_cm,
+            temps_k,
+            sph_mu,
+            None,
+        )
+    }
+
+    /// Evaluates macroscopic cross-sections for a single homogeneous cell/region with optional
+    /// spectrum `flux_weight[g]` for mixture `chi`, `chi_p`, `chi_d`, and `beta_i` condensation
+    /// (defaults to flat unit weight when `None`), plus SPH equivalence (`ATOME-SPEC-01` Eq. 3.8).
+    pub fn evaluate_cell_macro_xs_weighted(
+        &self,
+        region_idx: usize,
+        zais: &[u32],
+        densities_atom_per_b_cm: &[f64],
+        temps_k: &[f64],
+        sph_mu: Option<&[f64]>,
+        flux_weight: Option<&[f64]>,
+    ) -> Result<MacroXsField, SolverErr> {
+        let m = self.bundle.manifest();
+        let ng = m.num_groups;
+        let i_del = m.delayed_group_count;
+        if region_idx >= m.region_ids.len() {
+            return Err(SolverErr::InvalidInput(
+                "region_idx out of bounds".to_string(),
+            ));
+        }
+        validate_mixture_inputs(zais, densities_atom_per_b_cm, temps_k)?;
+        if let Some(mu) = sph_mu {
+            if mu.len() != ng {
+                return Err(SolverErr::InvalidInput(
+                    "sph_mu length != num_groups".to_string(),
+                ));
+            }
+            if mu.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                return Err(SolverErr::InvalidInput(
+                    "sph_mu values must be finite and > 0.0".to_string(),
+                ));
+            }
+        }
+        if let Some(fw) = flux_weight {
+            if fw.len() != ng {
+                return Err(SolverErr::InvalidInput(
+                    "flux_weight length != num_groups".to_string(),
+                ));
+            }
+            if fw.iter().any(|&v| !v.is_finite() || v < 0.0) {
+                return Err(SolverErr::InvalidInput(
+                    "flux_weight must be finite and non-negative".to_string(),
+                ));
+            }
+            let fw_sum: f64 = fw.iter().sum();
+            if !fw_sum.is_finite() || fw_sum <= 0.0 {
+                return Err(SolverErr::InvalidInput(
+                    "flux_weight sum must be finite and > 0.0".to_string(),
+                ));
+            }
+        }
+
+        let idx_t = m
+            .rx_index("total")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'total'".to_string()))?;
+        let idx_a = m
+            .rx_index("absorption")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'absorption'".to_string()))?;
+        let idx_c = m
+            .rx_index("capture")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'capture'".to_string()))?;
+        let idx_f = m
+            .rx_index("fission")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'fission'".to_string()))?;
+        let idx_n2n = m
+            .rx_index("n2n")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'n2n'".to_string()))?;
+        let idx_n3n = m.rx_index("n3n");
+        let idx_np = m
+            .rx_index("np")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'np'".to_string()))?;
+        let idx_na = m
+            .rx_index("nalpha")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'nalpha'".to_string()))?;
+
+        let idx_ss_t = m
+            .rx_ss_index("total")
+            .ok_or_else(|| SolverErr::InvalidInput("missing ss 'total'".to_string()))?;
+        let idx_ss_c = m
+            .rx_ss_index("capture")
+            .ok_or_else(|| SolverErr::InvalidInput("missing ss 'capture'".to_string()))?;
+        let idx_ss_f = m
+            .rx_ss_index("fission")
+            .ok_or_else(|| SolverErr::InvalidInput("missing ss 'fission'".to_string()))?;
+        let idx_ss_el = m
+            .rx_ss_index("elastic")
+            .ok_or_else(|| SolverErr::InvalidInput("missing ss 'elastic'".to_string()))?;
+        let idx_ss_p1 = m
+            .rx_ss_index("p1_transport")
+            .ok_or_else(|| SolverErr::InvalidInput("missing ss 'p1_transport'".to_string()))?;
+
+        let n = zais.len();
+        let per_nuc =
+            m.rx_ss_names.len() * m.temperature_grid_k.len() * m.sigma0_grid_b_asc.len() * ng;
+        let mut nucs = Vec::with_capacity(n);
+        let mut deriv_bases = Vec::with_capacity(n);
+        for &z in zais {
+            let idx = *self.zai_to_idx.get(&z).ok_or_else(|| {
+                SolverErr::InvalidInput(format!("nuclide ZAI {z} missing from bundle"))
+            })?;
+            nucs.push(&self.bundle.nuclides()[idx]);
+            deriv_bases.push(idx * per_nuc);
+        }
+
+        let effective_sph = sph_mu.or_else(|| self.bundle.region_sph(region_idx));
+        let mut sig_t = vec![0.0_f64; ng];
+        let mut sig_tr = vec![0.0_f64; ng];
+        let mut sig_t2 = vec![0.0_f64; ng];
+        let mut d0 = vec![0.0_f64; ng];
+        let mut d2 = vec![0.0_f64; ng];
+        let mut sig_a = vec![0.0_f64; ng];
+        let mut nu_sig_f = vec![0.0_f64; ng];
+        let mut kappa_prompt_sig_f = vec![0.0_f64; ng];
+        let mut kappa_decay_sig_f = vec![0.0_f64; ng];
+        let mut chi = vec![0.0_f64; ng];
+        let mut chi_p = vec![0.0_f64; ng];
+        let mut chi_d = vec![0.0_f64; i_del * ng];
+        let mut beta_i = vec![0.0_f64; i_del];
+        let mut inv_vel = vec![0.0_f64; ng];
+        let mut dense_s0 = vec![0.0_f64; ng * ng];
+
+        let mut total_nu_fiss_rate = 0.0_f64;
+        let mut nu_p_fiss_rate = 0.0_f64;
+        let mut nu_d_fiss_rate = vec![0.0_f64; i_del];
+
+        for g in 0..ng {
+            let s0_vec =
+                self.solve_cell_sigma0(region_idx, zais, densities_atom_per_b_cm, temps_k, g)?;
+            let w_g = flux_weight.map_or(1.0, |fw| fw[g]);
+            let mut raw_tr_acc = 0.0_f64;
+            let mut raw_t2_acc = 0.0_f64;
+            let mut raw_t3_acc = 0.0_f64;
+
+            for k in 0..n {
+                let nk = densities_atom_per_b_cm[k];
+                if nk <= 0.0 {
+                    continue;
+                }
+                let nuc = nucs[k];
+                let d_base = Some(deriv_bases[k]);
+                let t_k = temps_k[k];
+                let s0_k = s0_vec[k];
+
+                let ft = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_t, g, t_k, s0_k)?;
+                let fc = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_c, g, t_k, s0_k)?;
+                let ff = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_f, g, t_k, s0_k)?;
+                let fel = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_el, g, t_k, s0_k)?;
+                let fp1 = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_p1, g, t_k, s0_k)?;
+
+                let st_inf_k = nuc.sigma_inf[idx_t * ng + g];
+                let sc_inf_k = nuc.sigma_inf[idx_c * ng + g];
+                let sf_inf_k = nuc.sigma_inf[idx_f * ng + g];
+                let snp_inf_k = nuc.sigma_inf[idx_np * ng + g];
+                let sna_inf_k = nuc.sigma_inf[idx_na * ng + g];
+                // Preserve minor charged-particle absorption (MT=104..106, 108..117) when absorption was filled from MT=101+MT=18.
+                let other_abs_inf = (nuc.sigma_inf[idx_a * ng + g]
+                    - (sc_inf_k + sf_inf_k + snp_inf_k + sna_inf_k))
+                    .max(0.0);
+
+                let st_k = ft * st_inf_k;
+                // CR-X01: `capture` slot is MT102 (n,gamma) ONLY; `np` (MT103) and `nalpha` (MT107)
+                // are separate slots summed here once into absorption.
+                let sc_k = fc * sc_inf_k;
+                let sf_k = ff * sf_inf_k;
+                let sa_k = sc_k + sf_k + snp_inf_k + sna_inf_k + other_abs_inf;
+                let sn2n_k = nuc.sigma_inf[idx_n2n * ng + g];
+                let sn3n_k = idx_n3n.map_or(0.0, |i| nuc.sigma_inf[i * ng + g]);
+
+                sig_t[g] += nk * st_k;
+                sig_a[g] += nk * sa_k;
+
+                let nu_tot_k =
+                    nuc.nu_prompt[g] + (0..i_del).map(|d| nuc.nu_delayed[d * ng + g]).sum::<f64>();
+                let nuf_k = nk * nu_tot_k * sf_k;
+                nu_sig_f[g] += nuf_k;
+                // Note: `nuc.kappa_capture_j` is retained in `NuclearDataBundle` for future
+                // capture-gamma heating (M5/M7a); steady fission power normalizes with prompt + decay.
+                kappa_prompt_sig_f[g] += nk * nuc.kappa_prompt_j * sf_k;
+                kappa_decay_sig_f[g] += nk * nuc.kappa_decay_j * sf_k;
+
+                let nu_p_rate = nk * nuc.nu_prompt[g] * sf_k * w_g;
+                nu_p_fiss_rate += nu_p_rate;
+                total_nu_fiss_rate += nuf_k * w_g;
+                for (c, &cp) in chi_p.iter_mut().zip(&nuc.chi_prompt) {
+                    *c += nu_p_rate * cp;
+                }
+                for d in 0..i_del {
+                    let nu_d_rate = nk * nuc.nu_delayed[d * ng + g] * sf_k * w_g;
+                    nu_d_fiss_rate[d] += nu_d_rate;
+                    for grp in 0..ng {
+                        chi_d[d * ng + grp] += nu_d_rate * nuc.chi_delayed[d * ng + grp];
+                    }
+                }
+
+                // Scatter l=0 column g -> dst: scale off-diagonal transfers by `fel`, and close
+                // within-group diagonal with `(st_k - sa_k + sn2n_k + 2*sn3n_k)` so removal balance holds identically.
+                let s0_mat = &nuc.scatter_l[0];
+                let mut off_diag_el_k = 0.0_f64;
+                for dst in 0..ng {
+                    if dst == g {
+                        continue;
+                    }
+                    let (start, end) = csr_row_range(&s0_mat.indptr, dst);
+                    for idx in start..end {
+                        if s0_mat.indices[idx] as usize == g {
+                            let val = fel * s0_mat.values[idx];
+                            off_diag_el_k += val;
+                            dense_s0[dst * ng + g] += nk * val;
+                        }
+                    }
+                }
+                let raw_diag_k = st_k - sa_k + sn2n_k + 2.0 * sn3n_k - off_diag_el_k;
+                let diag_tol = -1.0e-11 * st_k.abs().max(1.0);
+                if raw_diag_k < diag_tol {
+                    return Err(SolverErr::InvalidInput(format!(
+                        "nuclide {} group {g} negative implied self-shielded elastic diagonal {raw_diag_k:.6e}",
+                        nuc.zai
+                    )));
+                }
+                let diag_k = raw_diag_k.max(0.0);
+                dense_s0[g * ng + g] += nk * diag_k;
+
+                // Contract aligned with Service A `gendf.ml` / `collapse.ml`:
+                // `f_factors["p1_transport"]` shields full transport XS `(sigma_t_inf - s1_out_inf)`.
+                let s1_out_inf_k = if nuc.scatter_l.len() > 1 {
+                    let s1_mat = &nuc.scatter_l[1];
+                    let mut s1_sum = 0.0_f64;
+                    for dst in 0..ng {
+                        let (start, end) = csr_row_range(&s1_mat.indptr, dst);
+                        for idx in start..end {
+                            if s1_mat.indices[idx] as usize == g {
+                                s1_sum += s1_mat.values[idx];
+                            }
+                        }
+                    }
+                    s1_sum
+                } else {
+                    0.0
+                };
+                let str_inf_k = if st_inf_k - s1_out_inf_k > 0.0 {
+                    st_inf_k - s1_out_inf_k
+                } else {
+                    st_inf_k
+                };
+                raw_tr_acc += nk * fp1 * str_inf_k;
+
+                let s2_diag_k = if nuc.scatter_l.len() > 2 {
+                    fel * nuc.scatter_l[2].diag_entry(g)
+                } else {
+                    0.0
+                };
+                let s3_diag_k = if nuc.scatter_l.len() > 3 {
+                    fel * nuc.scatter_l[3].diag_entry(g)
+                } else {
+                    0.0
+                };
+                raw_t2_acc += nk
+                    * if st_k - s2_diag_k > 0.0 {
+                        st_k - s2_diag_k
+                    } else {
+                        st_k
+                    };
+                raw_t3_acc += nk
+                    * if st_k - s3_diag_k > 0.0 {
+                        st_k - s3_diag_k
+                    } else {
+                        st_k
+                    };
+            }
+
+            let raw_tr = raw_tr_acc.max(1.0e-12);
+            let raw_t2 = raw_t2_acc.max(1.0e-12);
+            let raw_t3 = raw_t3_acc.max(1.0e-12);
+
+            let mu_g = effective_sph.map_or(1.0, |m_arr| m_arr[g]);
+            sig_t[g] *= mu_g;
+            sig_a[g] *= mu_g;
+            nu_sig_f[g] *= mu_g;
+            kappa_prompt_sig_f[g] *= mu_g;
+            kappa_decay_sig_f[g] *= mu_g;
+
+            sig_tr[g] = raw_tr / mu_g;
+            sig_t2[g] = raw_t2 * mu_g;
+            d0[g] = mu_g / (3.0 * raw_tr);
+            d2[g] = mu_g * (9.0 / (35.0 * raw_t3));
+            // ATOME-SPEC-01 Eq. 3.8 transient consistency:
+            // (1/v_g) * d(phi_ref)/dt = (mu_{m,g} / v_g) * d(phi_hom)/dt
+            inv_vel[g] = mu_g * self.bundle.inv_velocity_s_per_cm()[region_idx * ng + g];
+        }
+
+        // Apply SPH source-group column scaling mu_{m, src_g} to scatter_l0
+        if let Some(mu) = effective_sph {
+            for dst in 0..ng {
+                for src in 0..ng {
+                    dense_s0[dst * ng + src] *= mu[src];
+                }
+            }
+        }
+
+        // Normalize chi_p, chi_d, beta_i, and total chi
+        if nu_p_fiss_rate > 0.0 {
+            for v in &mut chi_p {
+                *v /= nu_p_fiss_rate;
+            }
+        }
+        for d in 0..i_del {
+            if nu_d_fiss_rate[d] > 0.0 {
+                for grp in 0..ng {
+                    chi_d[d * ng + grp] /= nu_d_fiss_rate[d];
+                }
+            }
+            if total_nu_fiss_rate > 0.0 {
+                beta_i[d] = nu_d_fiss_rate[d] / total_nu_fiss_rate;
+            }
+        }
+        if total_nu_fiss_rate > 0.0 {
+            let beta_tot: f64 = beta_i.iter().sum();
+            for grp in 0..ng {
+                let mut val = (1.0 - beta_tot) * chi_p[grp];
+                for d in 0..i_del {
+                    val += beta_i[d] * chi_d[d * ng + grp];
+                }
+                chi[grp] = val;
+            }
+        }
+
+        // Pack dense_s0 into GPU-ready CSR
+        let mut indptr = Vec::with_capacity(ng + 1);
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        for dst in 0..ng {
+            indptr.push(indices.len() as u32);
+            for src in 0..ng {
+                let v = dense_s0[dst * ng + src];
+                if v != 0.0 || dst == src {
+                    indices.push(src as u32);
+                    values.push(v);
+                }
+            }
+        }
+        indptr.push(indices.len() as u32);
+        let csr = CsrMatrixF64 {
+            n_rows: ng as u32,
+            n_cols: ng as u32,
+            indptr,
+            indices,
+            values,
+        };
+
+        Ok(MacroXsField {
+            n_cells: 1,
+            n_groups: ng,
+            delayed_groups: i_del,
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f,
+            kappa_prompt_sig_f,
+            kappa_decay_sig_f,
+            chi,
+            chi_p,
+            chi_d,
+            beta_i,
+            inv_vel,
+            sig_s0_cells: vec![csr],
+        })
+    }
+}
+
+/// Evaluates the exact closed-form two-group infinite-medium eigenvalue `k_inf`
+/// (`ATOME-SPEC-01` Eq. 7.2: `G = 2`, `chi_1 = 1`, `chi_2 = 0`, zero upscatter).
+/// Uses actual removal from `sig_t - sig_s0(g->g)` or `sig_a + sig_s0(1->2)` consistently
+/// (note: when `(n,2n) = 0`, `sig_t1 - sig_s0(1->1) = sig_a1 + sig_s0(1->2)`).
+pub fn two_group_kinf(xs: &MacroXsField, cell: usize) -> Result<f64, SolverErr> {
+    if xs.n_groups != 2 || cell >= xs.n_cells {
+        return Err(SolverErr::InvalidInput(
+            "two_group_kinf requires n_groups == 2 and valid cell index".to_string(),
+        ));
+    }
+    let off = cell * 2;
+    let s0 = &xs.sig_s0_cells[cell];
+    let sig_1_to_2 = {
+        let (start, end) = csr_row_range(&s0.indptr, 1);
+        let mut v = 0.0;
+        for k in start..end {
+            if s0.indices[k] == 0 {
+                v = s0.values[k];
+            }
+        }
+        v
+    };
+    let rem1 = xs.sig_t[off] - s0.diag_entry(0);
+    let rem2 = xs.sig_t[off + 1] - s0.diag_entry(1);
+    if rem1 <= 0.0 || rem2 <= 0.0 {
+        return Err(SolverErr::InvalidInput(
+            "non-positive removal cross-section in two_group_kinf".to_string(),
+        ));
+    }
+    let nuf1 = xs.nu_sig_f[off];
+    let nuf2 = xs.nu_sig_f[off + 1];
+    Ok(nuf1 / rem1 + (sig_1_to_2 / rem1) * (nuf2 / rem2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atome_data::{
+        DecayBranching, DecayHeatMetadata, EscapeXsMetadata, FissionYields, Manifest,
+        TransmutationBranching, encode_strictly_ascending_f64_keys,
+    };
+
+    fn synthetic_test_bundle() -> NuclearDataBundle {
+        let temps: Vec<f64> = vec![293.6, 600.0, 900.0, 1200.0];
+        let sqrt_t: Vec<f64> = temps.iter().map(|t| t.sqrt()).collect();
+        let sqrt_t_keys = encode_strictly_ascending_f64_keys(&sqrt_t, "sqrt_t").unwrap();
+        let s0_asc: Vec<f64> = vec![10.0, 100.0, 1000.0, 10000.0];
+        let ln_s0: Vec<f64> = s0_asc.iter().map(|s| s.ln()).collect();
+        let ln_s0_keys = encode_strictly_ascending_f64_keys(&ln_s0, "ln_s0").unwrap();
+
+        let n_t = temps.len();
+        let n_s0 = s0_asc.len();
+        let ng = 2;
+        let base = [0.85, 0.80, 0.88, 0.90, 0.92];
+        let slopes_t = [0.002, 0.003, 0.0015, 0.001, 0.0008];
+        let slopes_s0 = [0.012, 0.015, 0.008, 0.006, 0.005];
+        let mut f_factors = vec![1.0; 5 * n_t * n_s0 * ng];
+        let st0 = 293.6_f64.sqrt();
+        for rx in 0..5 {
+            for t in 0..n_t {
+                for s in 0..n_s0 {
+                    let val =
+                        base[rx] + slopes_t[rx] * (sqrt_t[t] - st0) + slopes_s0[rx] * ln_s0[s];
+                    for g in 0..ng {
+                        f_factors[(((rx * n_t + t) * n_s0 + s) * ng) + g] = val;
+                    }
+                }
+            }
+        }
+
+        // U-235 with zero (n,2n) here so Eq 7.2 holds identically:
+        // sig_t = [10, 25], sig_a = [2, 8], s0(1->2) = 1.2 => s0_diag = [6.8, 17.0]
+        let mut sig_inf = vec![0.0; 9 * 2];
+        sig_inf[0] = 10.0;
+        sig_inf[1] = 25.0; // total
+        sig_inf[2] = 2.0;
+        sig_inf[3] = 8.0; // absorption
+        sig_inf[4] = 0.5;
+        sig_inf[5] = 2.0; // capture
+        sig_inf[6] = 1.5;
+        sig_inf[7] = 6.0; // fission
+        sig_inf[14] = 3.75;
+        sig_inf[15] = 14.58; // nu_fission
+
+        let s0_csr = CsrMatrixF64 {
+            n_rows: 2,
+            n_cols: 2,
+            indptr: vec![0, 1, 3],
+            indices: vec![0, 0, 1],
+            values: vec![6.8, 1.2, 17.0],
+        };
+        let zero = CsrMatrixF64 {
+            n_rows: 2,
+            n_cols: 2,
+            indptr: vec![0, 0, 0],
+            indices: vec![],
+            values: vec![],
+        };
+
+        let u235 = NuclideData {
+            zai: 922_350,
+            atomic_mass_amu: 235.044,
+            decay_lambda_s_inv: 0.0,
+            lambda_sf_s_inv: 0.0,
+            kappa_prompt_j: 3.1e-11,
+            kappa_decay_j: 1.4e-12,
+            kappa_capture_j: 1.0e-12,
+            sigma_inf: sig_inf,
+            f_factors,
+            scatter_l: vec![s0_csr, zero.clone(), zero.clone(), zero],
+            chi_prompt: vec![1.0, 0.0],
+            chi_delayed: vec![1.0, 0.0],
+            nu_prompt: vec![2.48375, 2.414205],
+            nu_delayed: vec![0.01625, 0.015795],
+            decay_branching: DecayBranching {
+                mode_id: vec![],
+                target_zais: vec![],
+                branching_ratios: vec![],
+            },
+            transmutation_branching: TransmutationBranching {
+                rx_id: vec![],
+                target_zais: vec![],
+                isomeric_ratios: vec![],
+            },
+            fission_yields: FissionYields {
+                incident_energies_ev: vec![],
+                product_zais: vec![],
+                indep_yields: vec![],
+                cum_yields: vec![],
+                sf_product_zais: vec![],
+                sf_yields: vec![],
+            },
+        };
+
+        NuclearDataBundle::try_new(
+            Manifest {
+                schema_version: "1.0.0".to_string(),
+                library_id: "TEST-2G".to_string(),
+                sha256_provenance: "0".repeat(64),
+                bundle_sha256: "0".repeat(64),
+                njoy_version: "2016.78".to_string(),
+                openmc_version: "0.15.0".to_string(),
+                hdf5_version: "2.3.0".to_string(),
+                energy_bounds_ev: vec![1.964e7, 1.0e5, 1.0e-5],
+                num_groups: 2,
+                delayed_group_count: 1,
+                delayed_lambda_s_inv: vec![0.08],
+                legendre_order_max: 3,
+                allow_upscatter: false,
+                temperature_grid_k: temps,
+                sqrt_t_grid: sqrt_t,
+                sqrt_t_keys,
+                sigma0_grid_b_raw: s0_asc.clone(),
+                sigma0_grid_b_asc: s0_asc,
+                ln_sigma0_grid_asc: ln_s0,
+                ln_sigma0_keys: ln_s0_keys,
+                sigma0_was_reversed: false,
+                region_ids: vec!["core".to_string()],
+                rx_names: vec![
+                    "total",
+                    "absorption",
+                    "capture",
+                    "fission",
+                    "n2n",
+                    "np",
+                    "nalpha",
+                    "nu_fission",
+                    "dest",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                rx_ss_names: vec!["total", "capture", "fission", "elastic", "p1_transport"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                nuclide_zais: vec![922_350],
+            },
+            vec![1.0e-9, 5.0e-7],
+            EscapeXsMetadata {
+                bell_factor: 1.2,
+                mean_chord_cm: vec![0.6],
+                dancoff: vec![0.35, 0.35],
+                sigma_e_cm_inv: vec![1.15, 1.15],
+            },
+            DecayHeatMetadata {
+                alpha_h: vec![1.0],
+                lambda_h_s_inv: vec![0.01],
+            },
+            None,
+            vec![u235],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sqrt_t_and_ln_sigma0_interp_matches_analytic_to_1e15() {
+        let bundle = synthetic_test_bundle();
+        let prov = BondarenkoXsProvider::new(&bundle);
+        let nuc = &bundle.nuclides()[0];
+
+        let t = 742.5_f64;
+        let s0 = 315.0_f64;
+        let expected = 0.80 + 0.003 * (t.sqrt() - 293.6_f64.sqrt()) + 0.015 * s0.ln();
+        let got = prov.interp_f_factor(nuc, 1, 0, t, s0).unwrap();
+        assert!(
+            (got - expected).abs() < 1e-15,
+            "got={got} expected={expected}"
+        );
+    }
+
+    #[test]
+    fn two_group_kinf_matches_spec_eq_7_2() {
+        let bundle = synthetic_test_bundle();
+        let prov = BondarenkoXsProvider::new(&bundle);
+        let xs = prov
+            .evaluate_cell_macro_xs(0, &[922_350], &[0.005], &[750.0], None)
+            .unwrap();
+        let kinf = two_group_kinf(&xs, 0).unwrap();
+
+        // Direct Eq. 7.2 check using evaluated macro_xs:
+        let s12 = 0.005
+            * prov
+                .interp_f_factor(&bundle.nuclides()[0], 3, 0, 750.0, 230.0)
+                .unwrap()
+            * 1.2;
+        let rem1 = xs.sig_a[0] + s12;
+        let k_eq72 = xs.nu_sig_f[0] / rem1 + (s12 / rem1) * (xs.nu_sig_f[1] / xs.sig_a[1]);
+        assert!((kinf - k_eq72).abs() < 1e-12, "kinf={kinf} k_eq72={k_eq72}");
+    }
+
+    #[test]
+    fn pchip_ln_sigma0_outperforms_linear_on_nonlinear_bondarenko_and_uses_bundle_sph() {
+        let base = synthetic_test_bundle();
+        let s0_grid: Vec<f64> = vec![1.0, 10.0, 100.0, 1000.0, 1.0e4, 1.0e6];
+        let ln_grid: Vec<f64> = s0_grid.iter().map(|&v| v.ln()).collect();
+        let ln_keys: Vec<u64> = ln_grid
+            .iter()
+            .map(|&v| atome_data::f64_order_key(v))
+            .collect();
+        let mut m = base.manifest().clone();
+        let n_t = m.temperature_grid_k.len();
+        let n_s0 = s0_grid.len();
+        let ng = m.num_groups;
+        let n_rx_ss = m.rx_ss_names.len();
+
+        let exact_f = |s0: f64| -> f64 { (s0 + 18.0) / (s0 + 30.0) };
+        let mut f_factors = vec![1.0_f64; n_rx_ss * n_t * n_s0 * ng];
+        for rx in 0..n_rx_ss {
+            for it in 0..n_t {
+                for (is, &s0) in s0_grid.iter().enumerate() {
+                    for g in 0..ng {
+                        let idx = ((((rx * n_t) + it) * n_s0 + is) * ng) + g;
+                        f_factors[idx] = exact_f(s0);
+                    }
+                }
+            }
+        }
+        m.sigma0_grid_b_raw = s0_grid.clone();
+        m.sigma0_grid_b_asc = s0_grid;
+        m.ln_sigma0_grid_asc = ln_grid.clone();
+        m.ln_sigma0_keys = ln_keys;
+        let mut nucs = base.nuclides().to_vec();
+        nucs[0].f_factors = f_factors;
+        let bundle = NuclearDataBundle::try_new(
+            m,
+            base.inv_velocity_s_per_cm().to_vec(),
+            base.escape_xs().clone(),
+            base.decay_heat().clone(),
+            Some(vec![0.92, 0.85]),
+            nucs,
+        )
+        .unwrap();
+
+        let prov = BondarenkoXsProvider::new(&bundle);
+        // Query midpoints inside the Bondarenko resonance transition region [10, 100] and [100, 1000]
+        let mut prev_val = 0.0;
+        let mut sse_pchip = 0.0_f64;
+        let mut sse_lin = 0.0_f64;
+        for &s_query in &[3.0, 15.0, 35.0, 70.0, 250.0, 600.0, 3000.0] {
+            let pchip = prov
+                .interp_f_factor(&bundle.nuclides()[0], 1, 0, 600.0, s_query)
+                .unwrap();
+            assert!(pchip > 0.0 && pchip <= 1.0 && pchip > prev_val);
+            prev_val = pchip;
+
+            let (i0, i1) = atome_data::find_bracket_f64(
+                &bundle.manifest().ln_sigma0_grid_asc,
+                &bundle.manifest().ln_sigma0_keys,
+                s_query.ln(),
+            )
+            .unwrap();
+            let w = (s_query.ln() - ln_grid[i0]) / (ln_grid[i1] - ln_grid[i0]);
+            let lin = exact_f(bundle.manifest().sigma0_grid_b_asc[i0]) * (1.0 - w)
+                + exact_f(bundle.manifest().sigma0_grid_b_asc[i1]) * w;
+            let ex = exact_f(s_query);
+            sse_pchip += (pchip - ex).powi(2);
+            sse_lin += (lin - ex).powi(2);
+        }
+        assert!(
+            sse_pchip < 0.5 * sse_lin,
+            "PCHIP SSE {sse_pchip} not strictly < 0.5 * linear SSE {sse_lin}"
+        );
+
+        // Verify bundle-embedded SPH factors apply automatically when sph_mu = None, and match explicit Some(&[1, 1]) * mu
+        let xs_sph = prov
+            .evaluate_cell_macro_xs(0, &[922_350], &[0.005], &[750.0], None)
+            .unwrap();
+        let xs_unit = prov
+            .evaluate_cell_macro_xs(0, &[922_350], &[0.005], &[750.0], Some(&[1.0, 1.0]))
+            .unwrap();
+        assert!((xs_sph.sig_t[0] - 0.92 * xs_unit.sig_t[0]).abs() < 1e-14);
+        assert!((xs_sph.d0[1] - 0.85 * xs_unit.d0[1]).abs() < 1e-14);
+        assert!(
+            (xs_sph.sig_s0_cells[0].values[1] - 0.92 * xs_unit.sig_s0_cells[0].values[1]).abs()
+                < 1e-14
+        );
+        assert!((xs_sph.inv_vel[0] - 0.92 * xs_unit.inv_vel[0]).abs() < 1e-22);
+        assert!((xs_sph.inv_vel[1] - 0.85 * xs_unit.inv_vel[1]).abs() < 1e-20);
+    }
+
+    #[test]
+    fn b10_nalpha_absorption_is_counted_once_cr_x01() {
+        let base = synthetic_test_bundle();
+        let mut m = base.manifest().clone();
+        m.nuclide_zais.push(50_100);
+
+        let b10_t = [12.0_f64, 520.0];
+        let b10_c = [0.001_f64, 0.05]; // MT102 ONLY
+        let b10_np = [0.02_f64, 0.0];
+        let b10_na = [4.5_f64, 500.0]; // MT107 (n,alpha)
+        let b10_a = [
+            b10_c[0] + b10_np[0] + b10_na[0],
+            b10_c[1] + b10_np[1] + b10_na[1],
+        ];
+        let mut b10_sig = vec![0.0_f64; 9 * 2];
+        b10_sig[..2].copy_from_slice(&b10_t);
+        b10_sig[2..4].copy_from_slice(&b10_a);
+        b10_sig[4..6].copy_from_slice(&b10_c);
+        b10_sig[10..12].copy_from_slice(&b10_np);
+        b10_sig[12..14].copy_from_slice(&b10_na);
+        b10_sig[16..18].copy_from_slice(&b10_a);
+        let b10_s0 = CsrMatrixF64 {
+            n_rows: 2,
+            n_cols: 2,
+            indptr: vec![0, 1, 3],
+            indices: vec![0, 0, 1],
+            values: vec![b10_t[0] - b10_a[0] - 0.5, 0.5, b10_t[1] - b10_a[1]],
+        };
+        let zero = CsrMatrixF64 {
+            n_rows: 2,
+            n_cols: 2,
+            indptr: vec![0, 0, 0],
+            indices: vec![],
+            values: vec![],
+        };
+        let b10 = NuclideData {
+            zai: 50_100,
+            atomic_mass_amu: 10.012937,
+            decay_lambda_s_inv: 0.0,
+            lambda_sf_s_inv: 0.0,
+            kappa_prompt_j: 0.0,
+            kappa_decay_j: 0.0,
+            kappa_capture_j: 0.0,
+            sigma_inf: b10_sig,
+            f_factors: vec![1.0_f64; 5 * 4 * m.sigma0_grid_b_asc.len() * 2],
+            scatter_l: vec![b10_s0, zero.clone(), zero.clone(), zero],
+            chi_prompt: vec![0.0, 0.0],
+            chi_delayed: vec![0.0, 0.0],
+            nu_prompt: vec![0.0, 0.0],
+            nu_delayed: vec![0.0, 0.0],
+            decay_branching: DecayBranching {
+                mode_id: vec![],
+                target_zais: vec![],
+                branching_ratios: vec![],
+            },
+            transmutation_branching: TransmutationBranching {
+                rx_id: vec![],
+                target_zais: vec![],
+                isomeric_ratios: vec![],
+            },
+            fission_yields: FissionYields {
+                incident_energies_ev: vec![],
+                product_zais: vec![],
+                indep_yields: vec![],
+                cum_yields: vec![],
+                sf_product_zais: vec![],
+                sf_yields: vec![],
+            },
+        };
+        let mut nucs = base.nuclides().to_vec();
+        nucs.push(b10);
+        let bundle = NuclearDataBundle::try_new(
+            m,
+            base.inv_velocity_s_per_cm().to_vec(),
+            base.escape_xs().clone(),
+            base.decay_heat().clone(),
+            None,
+            nucs,
+        )
+        .unwrap();
+
+        let prov = BondarenkoXsProvider::new(&bundle);
+        let dens = 0.01_f64;
+        let xs = prov
+            .evaluate_cell_macro_xs(0, &[50_100], &[dens], &[600.0], None)
+            .unwrap();
+        for (g, &sa_inf) in b10_a.iter().enumerate() {
+            let expected_sa = dens * sa_inf;
+            assert!(
+                (xs.sig_a[g] - expected_sa).abs() < 1e-13,
+                "group {g}: sig_a={} expected={expected_sa}",
+                xs.sig_a[g]
+            );
+            let out_s = xs.sig_s0_cells[0].off_diag_column_sum(g);
+            let rem = xs.sig_t[g] - xs.sig_s0_cells[0].diag_entry(g);
+            assert!((rem - (xs.sig_a[g] + out_s)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn flux_weighted_chi_beta_and_negative_elastic_diag_error() {
+        let bundle = synthetic_test_bundle();
+        let prov = BondarenkoXsProvider::new(&bundle);
+        let xs_flat = prov
+            .evaluate_cell_macro_xs_weighted(0, &[922_350], &[0.005], &[750.0], None, None)
+            .unwrap();
+        let xs_weighted = prov
+            .evaluate_cell_macro_xs_weighted(
+                0,
+                &[922_350],
+                &[0.005],
+                &[750.0],
+                None,
+                Some(&[10.0, 1.0]),
+            )
+            .unwrap();
+        assert!((xs_weighted.chi[0] - 1.0).abs() < 1e-14);
+        assert_eq!(xs_weighted.nu_sig_f, xs_flat.nu_sig_f);
+        assert!(xs_weighted.beta_i[0] > 0.0);
+
+        let m = bundle.manifest().clone();
+        let n_s0 = m.sigma0_grid_b_asc.len();
+        let mut nucs = bundle.nuclides().to_vec();
+        for it in 0..4 {
+            for is in 0..n_s0 {
+                let idx = ((3 * 4 + it) * n_s0 + is) * 2;
+                nucs[0].f_factors[idx] = 10.0;
+            }
+        }
+        let bad_bundle = NuclearDataBundle::try_new(
+            m,
+            bundle.inv_velocity_s_per_cm().to_vec(),
+            bundle.escape_xs().clone(),
+            bundle.decay_heat().clone(),
+            None,
+            nucs,
+        )
+        .unwrap();
+        let bad_prov = BondarenkoXsProvider::new(&bad_bundle);
+        let err = bad_prov
+            .evaluate_cell_macro_xs(0, &[922_350], &[0.005], &[750.0], None)
+            .unwrap_err();
+        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn p1_transport_mt101_excess_abs_n3n_and_input_validation() {
+        let base = synthetic_test_bundle();
+        let mut m = base.manifest().clone();
+        m.rx_names.push("n3n".to_string());
+        let ng = m.num_groups;
+        let idx_t = m.rx_index("total").unwrap();
+        let idx_a = m.rx_index("absorption").unwrap();
+        let idx_n2n = m.rx_index("n2n").unwrap();
+        let idx_n3n = m.rx_index("n3n").unwrap();
+        let idx_ss_p1 = m.rx_ss_index("p1_transport").unwrap();
+        let n_t = m.temperature_grid_k.len();
+        let n_s0 = m.sigma0_grid_b_asc.len();
+
+        let mut nuc = base.nuclides()[0].clone();
+        // Add empty scatter_l[1] initially for 1 nuc; set n3n > 0 and extra absorption (MT=101 residual)
+        let mut new_sig_inf = nuc.sigma_inf.clone();
+        new_sig_inf.extend_from_slice(&[0.5, 0.0]); // n3n
+        nuc.sigma_inf = new_sig_inf;
+        // Adjust scatter_l0 diagonal so NJOY GROUPR closure + 2*n3n holds, plus 0.4 residual absorption in g=0
+        nuc.sigma_inf[idx_a * ng] += 0.4;
+        // Reclose scatter_l0 diagonal: sig_t - sig_a + n2n + 2*n3n - off_diag
+        let off0 = nuc.scatter_l[0].off_diag_column_sum(0);
+        let new_diag0 = nuc.sigma_inf[idx_t * ng] - nuc.sigma_inf[idx_a * ng]
+            + nuc.sigma_inf[idx_n2n * ng]
+            + 2.0 * nuc.sigma_inf[idx_n3n * ng]
+            - off0;
+        let p0 = nuc.scatter_l[0].indptr[0] as usize;
+        nuc.scatter_l[0].values[p0] = new_diag0;
+        // Make scatter_l[1] anisotropic in group 0
+        nuc.scatter_l[1] = CsrMatrixF64 {
+            n_rows: ng as u32,
+            n_cols: ng as u32,
+            indptr: vec![0, 1, 1],
+            indices: vec![0],
+            values: vec![1.0],
+        };
+        // Set p1_transport f_factor = 0.5 uniformly
+        for it in 0..n_t {
+            for is in 0..n_s0 {
+                for g in 0..ng {
+                    let idx = (((idx_ss_p1 * n_t) + it) * n_s0 + is) * ng + g;
+                    nuc.f_factors[idx] = 0.5;
+                }
+            }
+        }
+
+        let bundle = NuclearDataBundle::try_new(
+            m,
+            base.inv_velocity_s_per_cm().to_vec(),
+            base.escape_xs().clone(),
+            base.decay_heat().clone(),
+            None,
+            vec![nuc.clone()],
+        )
+        .unwrap();
+        let prov = BondarenkoXsProvider::new(&bundle);
+        let xs = prov
+            .evaluate_cell_macro_xs(0, &[nuc.zai], &[0.01], &[700.0], None)
+            .unwrap();
+        let expected_tr0 = 0.01 * 0.5 * (nuc.sigma_inf[idx_t * ng] - 1.0);
+        assert!((xs.sig_tr[0] - expected_tr0).abs() < 1e-13);
+
+        // Input validation checks: duplicate ZAI, negative density, zero SPH, zero flux_weight
+        assert!(
+            prov.evaluate_cell_macro_xs(
+                0,
+                &[nuc.zai, nuc.zai],
+                &[0.01, 0.01],
+                &[700.0, 700.0],
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            prov.evaluate_cell_macro_xs(0, &[nuc.zai], &[-0.01], &[700.0], None)
+                .is_err()
+        );
+        assert!(
+            prov.evaluate_cell_macro_xs(0, &[nuc.zai], &[0.01], &[700.0], Some(&[0.0, 1.0]))
+                .is_err()
+        );
+        assert!(
+            prov.evaluate_cell_macro_xs_weighted(
+                0,
+                &[nuc.zai],
+                &[0.01],
+                &[700.0],
+                None,
+                Some(&[0.0, 0.0])
+            )
+            .is_err()
+        );
+    }
+}

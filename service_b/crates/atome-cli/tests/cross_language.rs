@@ -1,0 +1,336 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use atome_data::SolverErr;
+use atome_io::load_bundle;
+use atome_kernel::csr::csr_row_range;
+use atome_neutronics::{BondarenkoXsProvider, two_group_kinf};
+
+static DUNE_LOCK: Mutex<()> = Mutex::new(());
+
+fn service_a_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("service_b dir")
+        .parent()
+        .expect("repo root")
+        .join("service_a")
+}
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "atome_xlang_{tag}_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn run_service_a(args: &[&str]) {
+    if let Some(bin) = std::env::var_os("ATOME_SERVICE_A_BIN") {
+        let output = Command::new(&bin)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("spawn ATOME_SERVICE_A_BIN {:?}: {e}", bin));
+        assert!(
+            output.status.success(),
+            "Service A `{args:?}` failed (status={}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let _guard = DUNE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sa_dir = service_a_dir();
+
+    let output = if sa_dir.join("_opam").exists() {
+        Command::new("opam")
+            .arg("exec")
+            .arg(format!("--switch={}", sa_dir.display()))
+            .arg("--")
+            .arg("dune")
+            .arg("exec")
+            .arg("atome_service_a")
+            .arg("--")
+            .args(args)
+            .current_dir(&sa_dir)
+            .output()
+            .expect("spawn opam exec dune")
+    } else {
+        Command::new("dune")
+            .arg("exec")
+            .arg("atome_service_a")
+            .arg("--")
+            .args(args)
+            .current_dir(&sa_dir)
+            .output()
+            .expect("spawn dune exec")
+    };
+
+    assert!(
+        output.status.success(),
+        "Service A `{args:?}` failed (status={}):\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_service_a_emitter(subcmd: &str, out_dir: &Path) {
+    let out_str = out_dir.to_str().expect("UTF-8 temp dir");
+    run_service_a(&[subcmd, out_str]);
+}
+
+#[test]
+fn cross_language_roundtrip_2g_ecco33_b10_and_integrity_error() {
+    // 1. emit-synthetic-2g: roundtrip, sqrt(T)/ln(sigma0) interpolation, two_group_kinf, and 1-byte flip
+    let dir_2g = unique_temp_dir("2g");
+    run_service_a_emitter("emit-synthetic-2g", &dir_2g);
+
+    let bundle_2g = load_bundle(&dir_2g).expect("load synthetic-2g bundle");
+    let m2 = bundle_2g.manifest();
+    assert_eq!(m2.num_groups, 2);
+    assert!(
+        m2.sigma0_was_reversed,
+        "Service A writes descending sigma0 grid"
+    );
+    assert_eq!(m2.sigma0_grid_b_asc, vec![10.0, 100.0, 1000.0, 10000.0]);
+
+    let prov_2g = BondarenkoXsProvider::new(&bundle_2g);
+    let u235 = bundle_2g.nuclide_by_zai(922_350).expect("U-235 present");
+    // Analytic f_factor from service_a/lib/atome_bundle/synthetic.ml for capture (rx_ss=1)
+    let t_q = 742.5_f64;
+    let s0_q = 315.0_f64;
+    let expected_f = 0.80 + 0.003 * (t_q.sqrt() - 293.6_f64.sqrt()) + 0.015 * s0_q.ln();
+    let got_f = prov_2g.interp_f_factor(u235, 1, 0, t_q, s0_q).unwrap();
+    assert!(
+        (got_f - expected_f).abs() < 1e-15,
+        "2G sqrt(T)/ln(sigma0) interp mismatch: got={got_f} expected={expected_f}"
+    );
+
+    let zais_2g = [922_350_u32, 110_230_u32];
+    let dens_2g = [0.005_f64, 0.02_f64];
+    let temps_2g = [750.0_f64, 700.0_f64];
+    let xs_2g = prov_2g
+        .evaluate_cell_macro_xs(0, &zais_2g, &dens_2g, &temps_2g, None)
+        .expect("evaluate 2G macro XS");
+    let kinf = two_group_kinf(&xs_2g, 0).expect("two_group_kinf");
+    assert!(kinf > 1.0 && kinf < 2.5, "unexpected kinf={kinf}");
+
+    // Independent verification computed directly from raw NuclearDataBundle nuclide tables
+    let idx_c = m2.rx_index("capture").unwrap();
+    let idx_f = m2.rx_index("fission").unwrap();
+    let idx_np = m2.rx_index("np").unwrap();
+    let idx_na = m2.rx_index("nalpha").unwrap();
+    let idx_n2n = m2.rx_index("n2n").unwrap();
+    let idx_n3n = m2.rx_index("n3n");
+    let idx_ss_c = m2.rx_ss_index("capture").unwrap();
+    let idx_ss_f = m2.rx_ss_index("fission").unwrap();
+    let idx_ss_el = m2.rx_ss_index("elastic").unwrap();
+
+    let mut sa_raw = [0.0_f64; 2];
+    let mut nsf_raw = [0.0_f64; 2];
+    let mut sn2n_raw = [0.0_f64; 2];
+    let mut sn3n_raw = [0.0_f64; 2];
+    let mut s12_raw = 0.0_f64;
+    for g in 0..2 {
+        let s0_g = prov_2g
+            .solve_cell_sigma0(0, &zais_2g, &dens_2g, &temps_2g, g)
+            .unwrap();
+        for k_i in 0..2 {
+            let nuc = bundle_2g.nuclide_by_zai(zais_2g[k_i]).unwrap();
+            let fc = prov_2g
+                .interp_f_factor(nuc, idx_ss_c, g, temps_2g[k_i], s0_g[k_i])
+                .unwrap();
+            let ff = prov_2g
+                .interp_f_factor(nuc, idx_ss_f, g, temps_2g[k_i], s0_g[k_i])
+                .unwrap();
+            let fel = prov_2g
+                .interp_f_factor(nuc, idx_ss_el, g, temps_2g[k_i], s0_g[k_i])
+                .unwrap();
+            let nk = dens_2g[k_i];
+            let sc_inf = nuc.sigma_inf[idx_c * 2 + g];
+            let sf_inf = nuc.sigma_inf[idx_f * 2 + g];
+            let snp_inf = nuc.sigma_inf[idx_np * 2 + g];
+            let sna_inf = nuc.sigma_inf[idx_na * 2 + g];
+            let idx_a = m2.rx_index("absorption").unwrap();
+            let other_abs =
+                (nuc.sigma_inf[idx_a * 2 + g] - (sc_inf + sf_inf + snp_inf + sna_inf)).max(0.0);
+            let sf = ff * sf_inf;
+            sa_raw[g] += nk * (fc * sc_inf + sf + snp_inf + sna_inf + other_abs);
+            let i_del = m2.delayed_group_count;
+            let nu_tot =
+                nuc.nu_prompt[g] + (0..i_del).map(|d| nuc.nu_delayed[d * 2 + g]).sum::<f64>();
+            nsf_raw[g] += nk * nu_tot * sf;
+            sn2n_raw[g] += nk * nuc.sigma_inf[idx_n2n * 2 + g];
+            sn3n_raw[g] += nk * idx_n3n.map_or(0.0, |i| nuc.sigma_inf[i * 2 + g]);
+            if g == 0 {
+                let s0m = &nuc.scatter_l[0];
+                let (st, en) = csr_row_range(&s0m.indptr, 1);
+                if let Some(pos) = (st..en).find(|&idx| s0m.indices[idx] == 0) {
+                    s12_raw += nk * fel * s0m.values[pos];
+                }
+            }
+        }
+    }
+    let rem1 = sa_raw[0] + s12_raw - sn2n_raw[0] - 2.0 * sn3n_raw[0];
+    let rem2 = sa_raw[1] - sn2n_raw[1] - 2.0 * sn3n_raw[1];
+    let k_formula = nsf_raw[0] / rem1 + (s12_raw / rem1) * (nsf_raw[1] / rem2);
+    assert!((kinf - k_formula).abs() < 1e-12);
+
+    // Flip 1 byte in bundle.h5 -> must fail with SolverErr::IntegrityError
+    let h5_path_2g = dir_2g.join("bundle.h5");
+    let mut bytes = fs::read(&h5_path_2g).expect("read bundle.h5");
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    fs::write(&h5_path_2g, &bytes).expect("write corrupted bundle.h5");
+    let corrupt_err = load_bundle(&dir_2g).expect_err("corrupted bundle.h5 must fail");
+    assert!(
+        matches!(corrupt_err, SolverErr::IntegrityError(_)),
+        "expected IntegrityError, got {corrupt_err:?}"
+    );
+    let _ = fs::remove_dir_all(&dir_2g);
+
+    // 2. emit-synthetic-ecco33: 33-group roundtrip + multi-region XS condensation
+    let dir_ecco = unique_temp_dir("ecco33");
+    run_service_a_emitter("emit-synthetic-ecco33", &dir_ecco);
+    let bundle_ecco = load_bundle(&dir_ecco).expect("load synthetic-ecco33 bundle");
+    assert_eq!(bundle_ecco.manifest().num_groups, 33);
+    assert_eq!(bundle_ecco.manifest().region_ids.len(), 3);
+    let prov_ecco = BondarenkoXsProvider::new(&bundle_ecco);
+    let xs_ecco = prov_ecco
+        .evaluate_cell_macro_xs(
+            0,
+            &[922_350, 942_390, 110_230],
+            &[0.001, 0.002, 0.01],
+            &[900.0, 900.0, 700.0],
+            None,
+        )
+        .expect("evaluate ECCO-33 macro XS");
+    assert_eq!(xs_ecco.n_groups, 33);
+    assert!(xs_ecco.sig_t.iter().all(|&v| v.is_finite() && v > 0.0));
+    assert!(xs_ecco.d0.iter().all(|&v| v.is_finite() && v > 0.0));
+    let _ = fs::remove_dir_all(&dir_ecco);
+
+    // 3. emit-synthetic-b10: CR-X01 cross-language verification (capture = MT102 only, nalpha counted once)
+    let dir_b10 = unique_temp_dir("b10");
+    run_service_a_emitter("emit-synthetic-b10", &dir_b10);
+    let bundle_b10 = load_bundle(&dir_b10).expect("load synthetic-b10 bundle");
+    let mb = bundle_b10.manifest();
+    let ng = mb.num_groups;
+    let b10 = bundle_b10
+        .nuclide_by_zai(50_100)
+        .expect("B-10 (ZAI 50100) present");
+
+    let idx_c = mb.rx_index("capture").expect("capture slot");
+    let idx_a = mb.rx_index("absorption").expect("absorption slot");
+    let idx_f = mb.rx_index("fission").expect("fission slot");
+    let idx_np = mb.rx_index("np").expect("np slot");
+    let idx_na = mb.rx_index("nalpha").expect("nalpha slot");
+    let idx_ss_c = mb.rx_ss_index("capture").expect("ss capture slot");
+
+    let prov_b10 = BondarenkoXsProvider::new(&bundle_b10);
+    let dens = 0.01_f64;
+    let temp = 600.0_f64;
+    let xs_b10 = prov_b10
+        .evaluate_cell_macro_xs(0, &[50_100], &[dens], &[temp], None)
+        .expect("evaluate B-10 macro XS");
+    let s0_b10_g = (0..ng)
+        .map(|g| {
+            prov_b10
+                .solve_cell_sigma0(0, &[50_100], &[dens], &[temp], g)
+                .unwrap()[0]
+        })
+        .collect::<Vec<_>>();
+
+    for (g, &s0_val) in s0_b10_g.iter().enumerate().take(ng) {
+        let sig_c = b10.sigma_inf[idx_c * ng + g];
+        let sig_a = b10.sigma_inf[idx_a * ng + g];
+        let sig_f = b10.sigma_inf[idx_f * ng + g];
+        let sig_np = b10.sigma_inf[idx_np * ng + g];
+        let sig_na = b10.sigma_inf[idx_na * ng + g];
+        assert!(
+            sig_na > sig_c,
+            "expected B-10 (n,alpha) > (n,gamma) capture in group {g}: na={sig_na}, c={sig_c}"
+        );
+        assert!(
+            (sig_a - (sig_c + sig_f + sig_np + sig_na)).abs() < 1e-12,
+            "Service A absorption slot mismatch at group {g}"
+        );
+        let fc = prov_b10
+            .interp_f_factor(b10, idx_ss_c, g, temp, s0_val)
+            .unwrap();
+        let expected_sa = dens * (fc * sig_c + sig_f + sig_np + sig_na);
+        assert!(
+            (xs_b10.sig_a[g] - expected_sa).abs() < 1e-12,
+            "CR-X01 B-10 absorption mismatch at group {g}: got={} expected={expected_sa}",
+            xs_b10.sig_a[g]
+        );
+        let out_s = xs_b10.sig_s0_cells[0].off_diag_column_sum(g);
+        let rem = xs_b10.sig_t[g] - xs_b10.sig_s0_cells[0].diag_entry(g);
+        assert!(
+            (rem - (xs_b10.sig_a[g] + out_s)).abs() < 1e-12,
+            "B-10 removal closure mismatch at group {g}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_b10);
+}
+
+#[test]
+fn cross_language_build_from_endf_roundtrip() {
+    let dir_endf = unique_temp_dir("endf");
+    let cfg_path = service_a_dir().join("test/fixtures/build_config.json");
+    let cfg_str = cfg_path.to_str().expect("UTF-8 config path");
+    let out_str = dir_endf.to_str().expect("UTF-8 out dir");
+    run_service_a(&["build-from-endf", cfg_str, out_str]);
+
+    let bundle = load_bundle(&dir_endf).expect("load ENDF-built NuclearDataBundle");
+    let m = bundle.manifest();
+    assert_eq!(m.num_groups, 2);
+    assert_eq!(m.region_ids, vec!["ic_mox", "csd_rod"]);
+    assert!(
+        m.rx_index("n3n").is_some(),
+        "expected 'n3n' in Service A rx_names"
+    );
+    assert!(
+        bundle.sph_factors().is_some(),
+        "expected SPH factors loaded"
+    );
+
+    // AWR -> AMU conversion check for U-235 (~235.0439 amu, not AWR ~233.025)
+    let u235 = bundle
+        .nuclide_by_zai(922_350)
+        .expect("U-235 in ENDF bundle");
+    assert!(
+        u235.atomic_mass_amu > 234.5,
+        "AWR->AMU conversion missing: {}",
+        u235.atomic_mass_amu
+    );
+
+    let prov = BondarenkoXsProvider::new(&bundle);
+    let xs = prov
+        .evaluate_cell_macro_xs(
+            0,
+            &[922_350, 110_230, 50_100],
+            &[0.004, 0.015, 0.0005],
+            &[900.0, 700.0, 800.0],
+            None,
+        )
+        .expect("evaluate XS from ENDF-built bundle");
+    assert!(xs.sig_t.iter().all(|&v| v.is_finite() && v > 0.0));
+    assert!(xs.d0.iter().all(|&v| v.is_finite() && v > 0.0));
+
+    let _ = fs::remove_dir_all(&dir_endf);
+}

@@ -1,0 +1,40 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_validate_bsr_has_all_diagonals": {
+        "prover": "alt-ergo",
+        "time": 0.014
+      },
+      "vc_validate_bsr_pattern": { "prover": "alt-ergo", "time": 0.016 },
+      "vc_validate_bsr_structurally_symmetric": {
+        "prover": "alt-ergo",
+        "time": 0.012
+      },
+      "vc_validate_bsr_symmetric_with_diag": {
+        "tactic": "compute_specified",
+        "children": [
+          {
+            "tactic": "split_vc",
+            "children": [
+              { "prover": "alt-ergo", "time": 0.011 },
+              { "prover": "alt-ergo", "time": 0.011 },
+              { "prover": "alt-ergo", "time": 0.014 },
+              { "prover": "alt-ergo", "time": 0.012 },
+              { "prover": "alt-ergo", "time": 0.013 },
+              {
+                "tactic": "split_vc",
+                "children": [
+                  { "prover": "alt-ergo", "time": 0.012 },
+                  { "prover": "alt-ergo", "time": 0.012 },
+                  { "prover": "z3", "time": 0.004 },
+                  { "prover": "alt-ergo", "time": 0.017 }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

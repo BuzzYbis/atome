@@ -1,0 +1,9 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_validate_cell_face_refs": { "prover": "alt-ergo", "time": 0.016 },
+      "vc_validate_csr": { "prover": "alt-ergo", "time": 0.017 }
+    }
+  }
+}

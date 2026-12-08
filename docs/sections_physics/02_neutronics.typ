@@ -15,7 +15,7 @@ By convention, $g = 1$ denotes the fastest group and $g = G$ the slowest (therma
   table(
     columns: (auto, auto, auto, auto, auto, auto),
     [*Grp $g$*], [*Upper $E_(g-1)$ [eV]*], [*Grp $g$*], [*Upper $E_(g-1)$ [eV]*], [*Grp $g$*], [*Upper $E_(g-1)$ [eV]*],
-    [$1$], [$1.9640 times 10^7$], [$12$], [$6.7379 times 10^4$], [$23$], [$3.0433 times 10^2$],
+    [$1$], [$1.9640 times 10^7$], [$12$], [$6.7379 times 10^4$], [$23$], [$3.0432 times 10^2$],
     [$2$], [$1.0000 times 10^7$], [$13$], [$4.0868 times 10^4$], [$24$], [$1.4863 times 10^2$],
     [$3$], [$6.0653 times 10^6$], [$14$], [$2.4788 times 10^4$], [$25$], [$9.1661 times 10^1$],
     [$4$], [$3.6788 times 10^6$], [$15$], [$1.5034 times 10^4$], [$26$], [$6.7904 times 10^1$],

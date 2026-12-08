@@ -1,0 +1,39 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_len_u32": { "prover": "alt-ergo", "time": 0.016 },
+      "vc_len_usize": { "prover": "alt-ergo", "time": 0.013 },
+      "vc_validate_csr": { "prover": "alt-ergo", "time": 0.017 },
+      "vc_validate_csr_sorted": { "prover": "alt-ergo", "time": 0.014 },
+      "vc_validate_csr_transpose": {
+        "tactic": "compute_specified",
+        "children": [
+          {
+            "tactic": "split_vc",
+            "children": [
+              { "prover": "alt-ergo", "time": 0.013 },
+              { "prover": "alt-ergo", "time": 0.016 },
+              { "prover": "alt-ergo", "time": 0.014 },
+              { "prover": "alt-ergo", "time": 0.021 },
+              { "prover": "alt-ergo", "time": 0.016 },
+              { "prover": "alt-ergo", "time": 0.022 },
+              { "prover": "alt-ergo", "time": 0.017 },
+              { "prover": "alt-ergo", "time": 0.02 },
+              { "prover": "alt-ergo", "time": 0.016 },
+              { "prover": "alt-ergo", "time": 0.019 }
+            ]
+          }
+        ]
+      },
+      "vc_validate_csr_transpose_complete": {
+        "prover": "alt-ergo",
+        "time": 0.015
+      },
+      "vc_validate_csr_transpose_map": {
+        "prover": "alt-ergo",
+        "time": 0.016
+      }
+    }
+  }
+}
