@@ -1,0 +1,18 @@
+[package]
+name = "atome-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI driver, MMS runner, and SFR benchmark harness for Atome"
+
+[dependencies]
+atome-kernel = { path = "../atome-kernel" }
+atome-mesh = { path = "../atome-mesh" }
+atome-neutronics = { path = "../atome-neutronics" }
+atome-depletion = { path = "../atome-depletion" }
+atome-th = { path = "../atome-th" }
+
+[lints]
+workspace = true

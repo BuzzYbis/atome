@@ -1,0 +1,7 @@
+{
+  "recommendations": [
+    "myriad-dreamin.tinymist",
+    "ocamllabs.ocaml-platform",
+    "rust-lang.rust-analyzer"
+  ]
+}

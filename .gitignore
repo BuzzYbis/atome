@@ -1,36 +1,31 @@
+# OxCaml / Dune / Opam
+_build/
+_opam/
+*.install
+.merlin
 *.annot
 *.cmo
 *.cma
 *.cmi
-*.a
-*.o
+*.cmt
+*.cmti
 *.cmx
 *.cmxs
 *.cmxa
-
-# Files containing detailed information about the compilation (generated
-# by `ocamlc`/`ocamlopt` when invoked using the option `-bin-annot`).
-# These files are typically useful for code inspection tools
-# (e.g. Merlin).
-*.cmt
-*.cmti
-
-# ocamlbuild and Dune default working directory
-_build/
-
-# ocamlbuild targets
+*.o
+*.a
 *.byte
 *.native
-
-# oasis generated files
 setup.data
 setup.log
 
-# Merlin configuring file for Vim and Emacs
-.merlin
+# Rust / Cargo / Creusot (keep service_b/verif/**/proof.json tracked for --replay)
+target/
+_creusot_erasure/
+*.coma
+.why3find/
 
-# Dune generated files
-*.install
-
-# Local OPAM switch
-_opam/
+# macOS / Editor
+.DS_Store
+*.swp
+/export/*

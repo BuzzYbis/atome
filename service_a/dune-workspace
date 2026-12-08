@@ -1,0 +1,5 @@
+(lang dune 3.22)
+
+(env
+ (release
+  (ocamlopt_flags (:standard -O3))))

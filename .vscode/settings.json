@@ -1,0 +1,8 @@
+{
+  "tinymist.exportPdf": "onSave",
+  "tinymist.outputPath": "$root/export/$name",
+  "tinymist.compileStatus": "enable",
+  "rust-analyzer.linkedProjects": [
+    "service_b/Cargo.toml"
+  ]
+}

@@ -1,0 +1,14 @@
+[package]
+name = "atome-kernel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Creusot-verified pure discrete and algebraic kernels for Atome (C1-C14)"
+
+[dependencies]
+creusot-std = "0.14.0-dev"
+
+[lints]
+workspace = true

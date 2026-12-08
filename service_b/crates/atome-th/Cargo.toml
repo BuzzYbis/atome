@@ -1,0 +1,15 @@
+[package]
+name = "atome-th"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Radial MOX pin TDMA, liquid-sodium channel TH, and Picard AA coupling for Atome"
+
+[dependencies]
+atome-kernel = { path = "../atome-kernel" }
+atome-mesh = { path = "../atome-mesh" }
+
+[lints]
+workspace = true

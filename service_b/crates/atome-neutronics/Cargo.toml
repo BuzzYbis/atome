@@ -1,0 +1,15 @@
+[package]
+name = "atome-neutronics"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SP3/P1 FVM, Trigonal-Z NEM, eigenvalue, adjoint, and PCQM solvers for Atome"
+
+[dependencies]
+atome-kernel = { path = "../atome-kernel" }
+atome-mesh = { path = "../atome-mesh" }
+
+[lints]
+workspace = true

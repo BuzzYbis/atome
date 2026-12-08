@@ -1,0 +1,4 @@
+(library
+ (name atome_bundle)
+ (public_name atome_service_a.bundle)
+ (libraries atome_units atome_endf yojson digestif))

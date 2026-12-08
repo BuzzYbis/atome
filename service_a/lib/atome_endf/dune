@@ -1,0 +1,4 @@
+(library
+ (name atome_endf)
+ (public_name atome_service_a.endf)
+ (libraries atome_units))

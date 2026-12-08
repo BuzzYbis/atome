@@ -1,0 +1,14 @@
+[package]
+name = "atome-mesh"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified RZ, Hex2D, and HexZ mesh topology and thermal expansion for Atome"
+
+[dependencies]
+atome-kernel = { path = "../atome-kernel" }
+
+[lints]
+workspace = true

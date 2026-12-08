@@ -1,0 +1,4 @@
+(executable
+ (name main)
+ (public_name atome_service_a)
+ (libraries atome_units atome_endf atome_bundle))

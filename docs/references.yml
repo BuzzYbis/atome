@@ -1,0 +1,671 @@
+# Hayagriva YAML Bibliography for Atome Specifications (ATOME-SPEC-01 & ATOME-SPEC-02)
+
+hebert2020:
+  type: book
+  author:
+    - Hébert, Alain
+  title: Applied Reactor Physics
+  edition: "3rd"
+  publisher:
+    name: Presses internationales Polytechnique
+    location: Montréal
+  date: 2020
+  serial-number:
+    isbn: "978-2-553-01735-3"
+
+waltar2012:
+  type: book
+  editor:
+    - Waltar, Alan E.
+    - Todd, Donald R.
+    - Tsvetkov, Pavel V.
+  title: Fast Spectrum Reactors
+  publisher:
+    name: Springer
+    location: New York
+  date: 2012
+  serial-number:
+    isbn: "978-1-4419-9571-1"
+    doi: "10.1007/978-1-4419-9572-8"
+
+bell1970:
+  type: book
+  author:
+    - Bell, George I.
+    - Glasstone, Samuel
+  title: Nuclear Reactor Theory
+  publisher:
+    name: Van Nostrand Reinhold
+    location: New York
+  date: 1970
+
+stacey2018:
+  type: book
+  author:
+    - Stacey, Weston M.
+  title: Nuclear Reactor Physics
+  edition: "3rd"
+  publisher:
+    name: Wiley-VCH
+    location: Weinheim
+  date: 2018
+  serial-number:
+    isbn: "978-3-527-41366-9"
+
+gelbard1960:
+  # Presented Dec 1960; WAPD-T-1182 report issued 1961 (citation key kept stable)
+  type: report
+  author:
+    - Gelbard, Ely M.
+  title: Simplified Spherical Harmonics Equations and Their Use in Shielding Problems
+  publisher:
+    name: Westinghouse Electric Corporation, Bettis Atomic Power Laboratory
+    location: Pittsburgh, PA
+  date: 1961
+  serial-number:
+    serial: "WAPD-T-1182"
+
+brantley2000:
+  type: article
+  author:
+    - Brantley, Patrick S.
+    - Larsen, Edward W.
+  title: The Simplified P3 Approximation
+  date: 2000
+  page-range: "1-21"
+  serial-number:
+    doi: "10.13182/NSE134-01"
+  parent:
+    type: periodical
+    title: Nuclear Science and Engineering
+    volume: "134"
+    issue: "1"
+
+beckert2008:
+  type: article
+  author:
+    - Beckert, Carsten
+    - Grundmann, Ulrich
+  title: Development and verification of a nodal approach for solving the multigroup SP3 equations
+  date: 2008
+  page-range: "75-86"
+  serial-number:
+    doi: "10.1016/j.anucene.2007.05.014"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "35"
+    issue: "1"
+
+duerigen2012:
+  type: article
+  author:
+    - Duerigen, Susan
+    - Fridman, Emil
+  title: The simplified P3 approach on a trigonal geometry of the nodal reactor code DYN3D
+  date: 2012
+  page-range: "226-229"
+  serial-number:
+    doi: "10.3139/124.110247"
+  parent:
+    type: periodical
+    title: Kerntechnik
+    volume: "77"
+    issue: "4"
+
+rimpault2002:
+  type: article
+  author:
+    - Rimpault, Gérald
+    - Plisson, Danièle
+    - Tommasi, Jean
+    - Jacqmin, Robert
+    - Rieunier, Jean-Marie
+    - Verrier, Denis
+    - Biron, Didier
+  title: The ERANOS Code and Data System for Fast Reactor Neutronic Analyses
+  date: 2002-10
+  parent:
+    type: proceedings
+    title: "Proceedings of PHYSOR 2002: International Conference on the New Frontiers of Nuclear Technology"
+    location: Seoul, Korea
+
+keepin1965:
+  type: book
+  author:
+    - Keepin, George Robert
+  title: Physics of Nuclear Kinetics
+  publisher:
+    name: Addison-Wesley
+    location: Reading, MA
+  date: 1965
+
+spriggs2002:
+  type: article
+  author:
+    - Spriggs, Gregory D.
+    - Campbell, Joann M.
+    - Piksaikin, Vladimir M.
+  title: An 8-group delayed neutron model based on a consistent set of half-lives
+  date: 2002
+  page-range: "223-251"
+  serial-number:
+    doi: "10.1016/S0149-1970(02)00013-6"
+  parent:
+    type: periodical
+    title: Progress in Nuclear Energy
+    volume: "41"
+    issue: "1-4"
+
+ponomarev2022_p1:
+  type: article
+  author:
+    - Ponomarev, Alexander
+    - Mikityuk, Konstantin
+    - Zhang, Liang
+    - Nikitin, Evgeny
+    - Fridman, Emil
+    - Álvarez-Velarde, Francisco
+    - Romojaro Otero, Pablo
+    - Jiménez-Carrascosa, Antonio
+    - García-Herranz, Nuria
+    - Lindley, Ben
+    - Baker, Una
+    - Seubert, Armin
+    - Henry, Romain
+  title: "Superphénix Benchmark Part I: Results of Static Neutronics"
+  date: 2022
+  page-range: "011320"
+  serial-number:
+    doi: "10.1115/1.4051449"
+  parent:
+    type: periodical
+    title: Journal of Nuclear Engineering and Radiation Science
+    volume: "8"
+    issue: "1"
+
+ponomarev2022_p2:
+  type: article
+  author:
+    - Ponomarev, Alexander
+    - Mikityuk, Konstantin
+    - Fridman, Emil
+    - Di Nora, Vincenzo Andrea
+    - Bubelis, Evaldas
+    - Schikorr, Michael
+  title: "Superphénix Benchmark Part II: Transient Results"
+  date: 2022
+  page-range: "011321"
+  serial-number:
+    doi: "10.1115/1.4051877"
+  parent:
+    type: periodical
+    title: Journal of Nuclear Engineering and Radiation Science
+    volume: "8"
+    issue: "1"
+
+nea2016_sfr:
+  type: report
+  author:
+    - OECD Nuclear Energy Agency
+  title: Benchmark for Neutronic Analysis of Sodium-cooled Fast Reactor Cores with Various Fuel Types and Core Sizes
+  publisher:
+    name: OECD/NEA Nuclear Science Committee
+    location: Paris
+  date: 2016
+  serial-number:
+    serial: "NEA/NSC/R(2015)9"
+
+iaea2013_td1703:
+  type: report
+  author:
+    - International Atomic Energy Agency
+  title: Benchmark Analyses on the Natural Circulation Test Performed During the PHÉNIX End-of-Life Experiments
+  publisher:
+    name: IAEA
+    location: Vienna
+  date: 2013
+  serial-number:
+    serial: "IAEA-TECDOC-1703"
+
+iaea2014_td1742:
+  type: report
+  author:
+    - International Atomic Energy Agency
+  title: Benchmark Analyses on the Control Rod Withdrawal Tests Performed during the PHÉNIX End-of-Life Experiments
+  publisher:
+    name: IAEA
+    location: Vienna
+  date: 2014
+  serial-number:
+    serial: "IAEA-TECDOC-1742"
+
+jeff40_2025:
+  type: misc
+  author:
+    - Joint Evaluated Fission and Fusion Project
+  title: "JEFF-4.0 Evaluated Data: neutron data"
+  publisher: OECD Nuclear Energy Agency Data Repository
+  date: 2025-06
+  serial-number:
+    doi: "10.82555/e9ajn-a3p20"
+
+plompen2020:
+  type: article
+  author:
+    - Plompen, Arjan J. M.
+    - Cabellos, Olivier
+    - De Saint Jean, Christophe
+    - Fleming, Michael
+    - Algora, Alberto
+    - Angelone, Massimo
+    - JEFF-3.3 Collaboration
+  title: The joint evaluated fission and fusion nuclear data library, JEFF-3.3
+  date: 2020
+  page-range: "181"
+  serial-number:
+    doi: "10.1140/epja/s10050-020-00141-9"
+  parent:
+    type: periodical
+    title: The European Physical Journal A
+    volume: "56"
+    issue: "7"
+
+nobre2026_endf81:
+  type: article
+  author:
+    - Nobre, Gustavo P. A.
+    - CSEWG Collaboration
+  title: "ENDF/B-VIII.1: Updated Nuclear Reaction Data Library for Science and Applications"
+  date: 2026
+  page-range: "1-224"
+  serial-number:
+    doi: "10.1016/j.nds.2026.04.001"
+  parent:
+    type: periodical
+    title: Nuclear Data Sheets
+    volume: "210"
+
+trkov2018:
+  type: report
+  author:
+    - Trkov, Andrej
+    - Herman, Michal
+    - Brown, David A.
+  title: "ENDF-6 Formats Manual: Data Formats and Procedures for the Evaluated Nuclear Data Files"
+  publisher:
+    name: Brookhaven National Laboratory, Cross Section Evaluation Working Group
+    location: Upton, NY
+  date: 2018
+  serial-number:
+    serial: "BNL-203218-2018-INRE (ENDF-102)"
+
+macfarlane2017:
+  type: report
+  author:
+    - MacFarlane, Robert E.
+    - Muir, Douglas W.
+    - Boicourt, R. M.
+    - Kahler, Albert C.
+    - Conlin, Jeremy L.
+  title: The NJOY Nuclear Data Processing System, Version 2016
+  publisher:
+    name: Los Alamos National Laboratory
+    location: Los Alamos, NM
+  date: 2017
+  serial-number:
+    serial: "LA-UR-17-20093"
+
+bondarenko1964:
+  type: book
+  editor:
+    - Bondarenko, Igor I.
+  title: Group Constants for Nuclear Reactor Calculations
+  publisher:
+    name: Consultants Bureau
+    location: New York
+  date: 1964
+
+rowlands1962:
+  type: article
+  author:
+    - Rowlands, G.
+  title: Resonance absorption and non-uniform temperature distributions
+  date: 1962
+  page-range: "235-236"
+  parent:
+    type: periodical
+    title: "Journal of Nuclear Energy. Parts A/B. Reactor Science and Technology"
+    volume: "16"
+    issue: "4"
+
+ans51_2014:
+  type: report
+  author:
+    - American Nuclear Society
+  title: Decay Heat Power in Light Water Reactors
+  publisher:
+    name: American Nuclear Society
+    location: La Grange Park, IL
+  date: 2014
+  serial-number:
+    serial: "ANSI/ANS-5.1-2014 (R2023)"
+
+dulla2008:
+  type: article
+  author:
+    - Dulla, Sandra
+    - Mund, Ernest H.
+    - Ravetto, Piero
+  title: The quasi-static method revisited
+  date: 2008
+  page-range: "908-920"
+  serial-number:
+    doi: "10.1016/j.pnucene.2008.04.009"
+  parent:
+    type: periodical
+    title: Progress in Nuclear Energy
+    volume: "50"
+    issue: "8"
+
+pusa2011:
+  type: article
+  author:
+    - Pusa, Maria
+  title: Rational approximations to the matrix exponential in burnup calculations
+  date: 2011
+  page-range: "155-167"
+  serial-number:
+    doi: "10.13182/NSE10-81"
+  parent:
+    type: periodical
+    title: Nuclear Science and Engineering
+    volume: "169"
+    issue: "2"
+
+isotalo2016:
+  type: article
+  author:
+    - Isotalo, Aarno
+    - Pusa, Maria
+  title: Improving the accuracy of the Chebyshev rational approximation method using substeps
+  date: 2016
+  page-range: "65-77"
+  serial-number:
+    doi: "10.13182/NSE15-67"
+  parent:
+    type: periodical
+    title: Nuclear Science and Engineering
+    volume: "183"
+    issue: "1"
+
+isotalo2011:
+  type: article
+  author:
+    - Isotalo, Aarno E.
+    - Aarnio, Pertti A.
+  title: Higher order methods for burnup calculations with Bateman solutions
+  date: 2011
+  page-range: "1987-1995"
+  serial-number:
+    doi: "10.1016/j.anucene.2011.04.022"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "38"
+    issue: "9"
+
+walker2011:
+  type: article
+  author:
+    - Walker, Homer F.
+    - Ni, Peng
+  title: Anderson Acceleration for Fixed-Point Iterations
+  date: 2011
+  page-range: "1715-1735"
+  serial-number:
+    doi: "10.1137/10078356X"
+  parent:
+    type: periodical
+    title: SIAM Journal on Numerical Analysis
+    volume: "49"
+    issue: "4"
+
+knoll2004:
+  type: article
+  author:
+    - Knoll, Dana A.
+    - Keyes, David E.
+  title: "Jacobian-free Newton–Krylov methods: a survey of approaches and applications"
+  date: 2004
+  page-range: "357-397"
+  serial-number:
+    doi: "10.1016/j.jcp.2003.08.010"
+  parent:
+    type: periodical
+    title: Journal of Computational Physics
+    volume: "193"
+    issue: "2"
+
+stewart2001:
+  # Published online 2001; SIMAX print volume 23(3) dated 2002 (citation key kept stable)
+  type: article
+  author:
+    - Stewart, Gilbert W.
+  title: A Krylov–Schur Algorithm for Large Eigenproblems
+  date: 2002
+  page-range: "601-614"
+  serial-number:
+    doi: "10.1137/S0895479800371529"
+  parent:
+    type: periodical
+    title: SIAM Journal on Matrix Analysis and Applications
+    volume: "23"
+    issue: "3"
+
+fink1995:
+  type: report
+  author:
+    - Fink, Joanne K.
+    - Leibowitz, Leonard
+  title: Thermodynamic and Transport Properties of Sodium Liquid and Vapor
+  publisher:
+    name: Argonne National Laboratory
+    location: Argonne, IL
+  date: 1995
+  serial-number:
+    serial: "ANL/RE-95/2"
+    doi: "10.2172/94649"
+
+popov2000:
+  type: report
+  author:
+    - Popov, Sergey G.
+    - Ivanov, Victor K.
+    - Carbajo, Juan J.
+    - Yoder, Graydon L.
+  title: Thermophysical Properties of MOX and UO2 Fuels Including the Effects of Irradiation
+  publisher:
+    name: Oak Ridge National Laboratory
+    location: Oak Ridge, TN
+  date: 2000
+  serial-number:
+    serial: "ORNL/TM-2000/351"
+    doi: "10.2172/777671"
+
+carbajo2001:
+  type: article
+  author:
+    - Carbajo, Juan J.
+    - Yoder, Graydon L.
+    - Popov, Sergey G.
+    - Ivanov, Victor K.
+  title: A review of the thermophysical properties of MOX and UO2 fuels
+  date: 2001
+  page-range: "181-198"
+  serial-number:
+    doi: "10.1016/S0022-3115(01)00692-4"
+  parent:
+    type: periodical
+    title: Journal of Nuclear Materials
+    volume: "299"
+    issue: "3"
+
+lucuta1996:
+  type: article
+  author:
+    - Lucuta, P. G.
+    - Matzke, Hj.
+    - Hastings, I. J.
+  title: "A pragmatic approach to modelling thermal conductivity of irradiated UO2 fuel: Review and recommendations"
+  date: 1996
+  page-range: "166-180"
+  serial-number:
+    doi: "10.1016/S0022-3115(96)00404-7"
+  parent:
+    type: periodical
+    title: Journal of Nuclear Materials
+    volume: "232"
+    issue: "2-3"
+
+kim1975:
+  type: report
+  author:
+    - Kim, Choong S.
+  title: Thermophysical Properties of Stainless Steels
+  publisher:
+    name: Argonne National Laboratory
+    location: Argonne, IL
+  date: 1975
+  serial-number:
+    serial: "ANL-75-55"
+
+iaea2006_td1496:
+  type: report
+  author:
+    - International Atomic Energy Agency
+  title: Thermophysical Properties Database of Materials for Light Water Reactors and Heavy Water Reactors
+  publisher:
+    name: IAEA
+    location: Vienna
+  date: 2006
+  serial-number:
+    serial: "IAEA-TECDOC-1496"
+
+kazimi1976:
+  type: report
+  author:
+    - Kazimi, Mujid S.
+    - Carelli, Mario D.
+  title: Heat Transfer Correlation for Analysis of CRBRP Assemblies
+  publisher:
+    name: Westinghouse Advanced Reactors Division
+  date: 1976
+  serial-number:
+    serial: "CRBRP-ARD-0034"
+
+cheng1986:
+  type: article
+  author:
+    - Cheng, Shih-Kuei
+    - Todreas, Neil E.
+  title: Hydrodynamic models and correlations for bare and wire-wrapped hexagonal rod bundles — Bundle friction factors, subchannel friction factors and mixing parameters
+  date: 1986
+  page-range: "227-251"
+  serial-number:
+    doi: "10.1016/0029-5493(86)90249-9"
+  parent:
+    type: periodical
+    title: Nuclear Engineering and Design
+    volume: "92"
+    issue: "2"
+
+mikityuk2009:
+  type: article
+  author:
+    - Mikityuk, Konstantin
+  title: "Heat transfer to liquid metal: Review of data and correlations for tube bundles"
+  date: 2009
+  page-range: "680-687"
+  serial-number:
+    doi: "10.1016/j.nucengdes.2008.12.014"
+  parent:
+    type: periodical
+    title: Nuclear Engineering and Design
+    volume: "239"
+    issue: "4"
+
+todreas2021:
+  type: book
+  author:
+    - Todreas, Neil E.
+    - Kazimi, Mujid S.
+  title: "Nuclear Systems Volume I: Thermal Hydraulic Fundamentals"
+  edition: "3rd"
+  publisher:
+    name: CRC Press
+    location: Boca Raton, FL
+  date: 2021
+
+ross1962:
+  type: report
+  author:
+    - Ross, A. M.
+    - Stoute, R. L.
+  title: Heat Transfer Coefficient Between UO2 and Zircaloy-2
+  publisher:
+    name: Atomic Energy of Canada Limited
+    location: Chalk River, ON
+  date: 1962
+  serial-number:
+    serial: "AECL-1552"
+
+lyon1951:
+  type: article
+  author:
+    - Lyon, Richard N.
+  title: Liquid Metal Heat-Transfer Coefficients
+  date: 1951
+  page-range: "75-79"
+  parent:
+    type: periodical
+    title: Chemical Engineering Progress
+    volume: "47"
+
+ushakov1977:
+  type: article
+  author:
+    - Ushakov, P. A.
+    - Zhukov, A. V.
+    - Matyukhin, N. M.
+  title: Heat transfer to liquid metals in regular arrays of fuel elements
+  date: 1977
+  page-range: "868-873"
+  parent:
+    type: periodical
+    title: High Temperature
+    volume: "15"
+    issue: "5"
+
+saad2003:
+  type: book
+  author:
+    - Saad, Yousef
+  title: Iterative Methods for Sparse Linear Systems
+  edition: "2nd"
+  publisher:
+    name: SIAM
+    location: Philadelphia, PA
+  date: 2003
+
+hairer1996:
+  type: book
+  author:
+    - Hairer, Ernst
+    - Wanner, Gerhard
+  title: "Solving Ordinary Differential Equations II: Stiff and Differential-Algebraic Problems"
+  edition: "2nd"
+  publisher:
+    name: Springer
+    location: Berlin
+  date: 1996

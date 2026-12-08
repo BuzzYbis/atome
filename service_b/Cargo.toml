@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/atome-kernel",
+  "crates/atome-mesh",
+  "crates/atome-neutronics",
+  "crates/atome-depletion",
+  "crates/atome-th",
+  "crates/atome-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["BuzzY_ <contact@buzzybis.com>"]
+license = "MIT"
+repository = "https://github.com/BuzzYbis/atome"
+
+[workspace.metadata.creusot]
+default-members = ["atome-kernel"]
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(creusot)'] }

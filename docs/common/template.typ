@@ -1,0 +1,226 @@
+// Main-document template for Atome technical specifications.
+// Uses Typst 0.15.1 + cached @preview/lovelace:0.3.1 for algorithms.
+
+#import "@preview/lovelace:0.3.1": *
+
+#let title-font = "Atkinson Hyperlegible Next"
+#let note-bar = 2pt
+#let rule = line(length: 100%, stroke: 1pt + luma(17))
+
+#let base-style(doc) = {
+  set text(font: "STIX Two Text", size: 10pt, lang: "en")
+  show math.equation: set text(font: "STIX Two Math")
+  show sym.lt.eq: sym.lt.eq.slant
+  show sym.gt.eq: sym.gt.eq.slant
+  show raw: set text(font: "JuliaMono", size: 7.2pt)
+  show heading: set text(font: title-font)
+  show heading.where(level: 1): set block(above: 1.8em, below: 0.9em)
+  show heading.where(level: 2): set block(above: 1.05em, below: 0.45em)
+  doc
+}
+
+#let code-style(doc) = {
+  show raw.where(block: true): it => {
+    show raw.line: ln => {
+      let digits = str(ln.count).len()
+      box(width: digits * 0.62em, align(right, text(fill: luma(140), str(ln.number))))
+      h(1em)
+      ln.body
+    }
+    align(center, block(
+      breakable: true,
+      stroke: (y: 0.6pt + luma(150)),
+      inset: (y: 8pt),
+      align(left, it),
+    ))
+  }
+  doc
+}
+
+#let note-box(title, bar-color, fill-color, body) = block(
+  width: 100%,
+  breakable: true,
+  stroke: (left: note-bar + bar-color),
+  inset: (left: 12pt, right: 10pt, y: 8pt),
+  fill: fill-color,
+  radius: (right: 4pt),
+  above: 8pt,
+  below: 8pt,
+  [#text(font: title-font, weight: "bold")[#title] #linebreak() #body],
+)
+
+#let definition(title, body) = note-box([Definition --- #title], luma(85), luma(246), body)
+#let assumption(title, body) = note-box([Scope & Assumption --- #title], luma(110), luma(248), body)
+#let validity-box(title, body) = note-box([Validity Domain & Uncertainty --- #title], luma(70), luma(244), body)
+#let theorem-box(title, body) = note-box([Mathematical Property --- #title], luma(55), luma(245), body)
+#let contract-box(title, body) = note-box([Interface Contract --- #title], luma(95), luma(247), body)
+
+#let proof(title: [Proof], body) = block(
+  width: 100%,
+  breakable: true,
+  stroke: (left: 1pt + luma(160)),
+  inset: (left: 10pt, right: 8pt, y: 5pt),
+  above: 4pt,
+  below: 8pt,
+)[
+  #set math.equation(numbering: none)
+  #emph[#title.] #body #h(1fr) $square.stroked$
+]
+
+#let algorithm-box(title, body) = {
+  figure(
+    kind: "algorithm",
+    supplement: [Algorithm],
+    outlined: true,
+  )[
+    #set align(left)
+    #set text(font: "JuliaMono", size: 8pt)
+    #show raw: set text(size: 8pt)
+    #show math.equation: set text(font: "STIX Two Math", size: 9.2pt)
+    #set par(justify: false, leading: 0.9em)
+    #pseudocode-list(
+      booktabs: true,
+      booktabs-stroke: 1pt + luma(17),
+      stroke: 0.7pt + luma(160),
+      hooks: 0.45em,
+      indentation: 1.2em,
+      line-gap: 0.9em,
+      title-inset: 0.7em,
+      numbered-title: title,
+      body,
+    )
+  ]
+}
+
+#let spec-doc(
+  title: [],
+  subtitle: [],
+  doc-id: "ATOME-SPEC",
+  short-title: "Atome Specification",
+  version: "v1.0",
+  metadata-line: none,
+  authors: ("BuzzY_",),
+  date: auto,
+  abstract: [],
+  nomenclature: none,
+  body,
+) = {
+  let doc-date = if date == auto { datetime.today().display("[year]-[month]-[day]") } else { date }
+  set document(title: title, author: authors, date: if date == auto { datetime.today() } else { auto })
+  show: base-style
+  show: code-style
+  set page(
+    paper: "a4",
+    margin: (x: 2.5cm, y: 2.5cm),
+    header: context {
+      if counter(page).get().first() > 1 {
+        set text(size: 8pt, fill: luma(110))
+        grid(
+          columns: (1fr, auto),
+          [#doc-id --- #short-title],
+          [#version],
+        )
+        v(-4pt)
+        line(length: 100%, stroke: 0.4pt + luma(180))
+      }
+    },
+  )
+  set par(justify: true)
+  set heading(numbering: "1.1.1")
+  set math.equation(supplement: [Eq.])
+
+  show table: it => {
+    set text(size: 8.8pt)
+    set par(justify: false, leading: 0.48em)
+    it
+  }
+  set table(
+    stroke: 0.4pt + luma(180),
+    inset: 5.5pt,
+    fill: (x, y) => if y == 0 { luma(238) },
+  )
+
+  show figure.where(kind: table): set figure.caption(position: top)
+  show figure.where(kind: "algorithm"): set figure.caption(position: top)
+  show figure.where(kind: "algorithm"): set block(breakable: false)
+
+  let meta = if metadata-line != none {
+    metadata-line
+  } else {
+    [#doc-id (#version)]
+  }
+
+  // Cover page
+  page(numbering: none, header: none, {
+    v(7em)
+    rule
+    v(1em)
+    align(center, text(weight: "bold", size: 22pt, font: title-font)[
+      #title
+    ])
+    v(0.5em)
+    align(center, text(size: 12pt, font: title-font, fill: luma(70))[
+      #subtitle
+    ])
+    v(1em)
+    rule
+    v(1em)
+    align(center, text(size: 11pt)[
+      #meta
+    ])
+    v(0.8em)
+    align(center, block(width: 92%, text(size: 9.8pt)[#abstract]))
+    v(1em)
+    rule
+    v(1fr)
+    align(center, text(size: 11.5pt, font: title-font)[#authors.join(", ") · #doc-date])
+    rule
+  })
+
+  // Colophon: CC-BY-4.0 license (docs/non-code), MIT (code), contact & AI generation/review notice
+  page(numbering: none, header: none, {
+    align(left + horizon, text(font: title-font, size: 10.5pt)[
+      This document is part of the *Atome* project and is available freely at #link("https://github.com/BuzzYbis/atome") under the *CC-BY-4.0 license* (documentation and non-code components), while project source code is licensed under the *MIT license*. \
+      It is updated regularly with new information, corrections, and improvements; to find the latest version, please check the repository releases. \
+
+      If you have a comment, an observation, or find an error, please reach out via the project GitHub or send a mail to \[contact at buzzybis.com\]. \
+      As this project is open to contributions, you are encouraged to propose fixes for observed issues or suggest additional content relevant to a chapter. Contributions are encouraged but shall be justified using logical or mathematical arguments or by referring to existing literature.
+
+      This project uses AI tools to assist with parts of the generation, formatting, and review of its documentation and code. All physical models, equations, and verification checks remain under the author's direction and are validated against primary literature and automated tests.
+    ])
+    align(right, line(length: 60%, stroke: 1pt + luma(17)))
+  })
+
+  // Roman-numeral front matter
+  set page(numbering: "i")
+  counter(page).update(1)
+  outline(title: [Contents], indent: auto, depth: 2)
+
+  if nomenclature != none {
+    pagebreak(weak: true)
+    [
+      #set heading(numbering: none)
+      #heading(level: 1, numbering: none, outlined: true)[Master Nomenclature & Unit Conventions]
+      #nomenclature
+    ]
+  }
+
+  // Arabic-numeral main body
+  pagebreak(weak: true)
+  set page(numbering: "1")
+  counter(page).update(1)
+
+  show heading.where(level: 1): it => {
+    counter(math.equation).update(0)
+    pagebreak(weak: true)
+    block(above: 1.8em, below: 0.9em, it)
+  }
+
+  set math.equation(numbering: it => {
+    let h = counter(heading).get()
+    let sec = if h.len() > 0 { h.at(0) } else { 0 }
+    numbering("(1.1)", sec, it)
+  })
+
+  body
+}

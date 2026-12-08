@@ -1,0 +1,71 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Typst: Build All Specs (export/)",
+      "type": "shell",
+      "command": "mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Typst: Build Physics Spec (export/)",
+      "type": "shell",
+      "command": "mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf",
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Typst: Build Numerics Spec (export/)",
+      "type": "shell",
+      "command": "mkdir -p export && typst compile docs/main_numerics.typ export/main_numerics.pdf",
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Typst: Build Active File (export/)",
+      "type": "shell",
+      "command": "mkdir -p export && typst compile \"${file}\" \"export/${fileBasenameNoExtension}.pdf\"",
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Typst: Watch Physics Spec (export/)",
+      "type": "shell",
+      "command": "mkdir -p export && typst watch docs/main_physics.typ export/main_physics.pdf",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "Typst: Watch Numerics Spec (export/)",
+      "type": "shell",
+      "command": "mkdir -p export && typst watch docs/main_numerics.typ export/main_numerics.pdf",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "Service A: Dune Build & Test (OxCaml)",
+      "type": "shell",
+      "command": "cd service_a && opam exec -- dune build && opam exec -- dune runtest",
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Service B: Cargo Test (Workspace)",
+      "type": "shell",
+      "command": "cd service_b && cargo test --workspace",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "Service B: Creusot Replay (atome-kernel)",
+      "type": "shell",
+      "command": "cd service_b && cargo creusot --replay -p atome-kernel",
+      "group": "test",
+      "problemMatcher": []
+    }
+  ]
+}

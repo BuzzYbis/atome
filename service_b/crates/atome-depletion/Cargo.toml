@@ -1,0 +1,14 @@
+[package]
+name = "atome-depletion"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Substepped CRAM-14/16 depletion engine and burnup coupling for Atome"
+
+[dependencies]
+atome-kernel = { path = "../atome-kernel" }
+
+[lints]
+workspace = true
