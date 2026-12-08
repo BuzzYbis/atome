@@ -1,0 +1,9 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_find_bateman_entry": { "prover": "alt-ergo", "time": 0.035 },
+      "vc_find_bsr_entry": { "prover": "alt-ergo", "time": 0.015 }
+    }
+  }
+}

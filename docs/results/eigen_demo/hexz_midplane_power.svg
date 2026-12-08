@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 640" width="860" height="640">
+  <defs>
+    <linearGradient id="cbgrad_poly" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0.00%" stop-color="#000004"/>
+      <stop offset="3.12%" stop-color="#080519"/>
+      <stop offset="6.25%" stop-color="#10092d"/>
+      <stop offset="9.38%" stop-color="#1e0b42"/>
+      <stop offset="12.50%" stop-color="#2c0c57"/>
+      <stop offset="15.62%" stop-color="#3c0d62"/>
+      <stop offset="18.75%" stop-color="#4d0e6a"/>
+      <stop offset="21.88%" stop-color="#5e136d"/>
+      <stop offset="25.00%" stop-color="#6f196d"/>
+      <stop offset="28.12%" stop-color="#7f1f6b"/>
+      <stop offset="31.25%" stop-color="#8f2468"/>
+      <stop offset="34.38%" stop-color="#9f2a62"/>
+      <stop offset="37.50%" stop-color="#af315a"/>
+      <stop offset="40.62%" stop-color="#be3952"/>
+      <stop offset="43.75%" stop-color="#ca4249"/>
+      <stop offset="46.88%" stop-color="#d74c3f"/>
+      <stop offset="50.00%" stop-color="#e25a33"/>
+      <stop offset="53.12%" stop-color="#ec6826"/>
+      <stop offset="56.25%" stop-color="#f27819"/>
+      <stop offset="59.38%" stop-color="#f8890d"/>
+      <stop offset="62.50%" stop-color="#fa990d"/>
+      <stop offset="65.62%" stop-color="#fcaa12"/>
+      <stop offset="68.75%" stop-color="#faba20"/>
+      <stop offset="71.88%" stop-color="#f8ca34"/>
+      <stop offset="75.00%" stop-color="#f6d849"/>
+      <stop offset="78.12%" stop-color="#f3e460"/>
+      <stop offset="81.25%" stop-color="#f3ed79"/>
+      <stop offset="84.38%" stop-color="#f5f393"/>
+      <stop offset="87.50%" stop-color="#f7f8ab"/>
+      <stop offset="90.62%" stop-color="#f8fbc0"/>
+      <stop offset="93.75%" stop-color="#fafdce"/>
+      <stop offset="96.88%" stop-color="#fbfeb9"/>
+      <stop offset="100.00%" stop-color="#fcffa4"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="860" height="640" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="430" y="30" text-anchor="middle" font-size="18" font-weight="700">Hex-Z Midplane Fission Power Density</text>
+    <text x="430" y="50" text-anchor="middle" font-size="12" fill="#475569">Normalized to 3.0 GWth total core thermal power</text>
+    <polygon points="248.42,396.54 336.81,396.54 292.62,320.00" fill="#200b45" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,396.54 292.62,320.00 204.23,320.00" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,396.54 204.23,320.00 160.04,396.54" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,396.54 160.04,396.54 204.23,473.09" fill="#000004" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,396.54 204.23,473.09 292.62,473.09" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,396.54 292.62,473.09 336.81,396.54" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,243.46 336.81,243.46 292.62,166.91" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,243.46 292.62,166.91 204.23,166.91" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,243.46 204.23,166.91 160.04,243.46" fill="#000004" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,243.46 160.04,243.46 204.23,320.00" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,243.46 204.23,320.00 292.62,320.00" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="248.42,243.46 292.62,320.00 336.81,243.46" fill="#200b45" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,473.09 469.38,473.09 425.19,396.54" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,473.09 425.19,396.54 336.81,396.54" fill="#200b45" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,473.09 336.81,396.54 292.62,473.09" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,473.09 292.62,473.09 336.81,549.63" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,473.09 336.81,549.63 425.19,549.63" fill="#000004" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,473.09 425.19,549.63 469.38,473.09" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,320.00 469.38,320.00 425.19,243.46" fill="#fcffa4" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,320.00 425.19,243.46 336.81,243.46" fill="#fcffa4" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,320.00 336.81,243.46 292.62,320.00" fill="#fcffa4" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,320.00 292.62,320.00 336.81,396.54" fill="#fcffa4" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,320.00 336.81,396.54 425.19,396.54" fill="#fcffa4" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,320.00 425.19,396.54 469.38,320.00" fill="#fcffa4" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,166.91 469.38,166.91 425.19,90.37" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,166.91 425.19,90.37 336.81,90.37" fill="#000004" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,166.91 336.81,90.37 292.62,166.91" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,166.91 292.62,166.91 336.81,243.46" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,166.91 336.81,243.46 425.19,243.46" fill="#200b45" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="381.00,166.91 425.19,243.46 469.38,166.91" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,396.54 601.96,396.54 557.77,320.00" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,396.54 557.77,320.00 469.38,320.00" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,396.54 469.38,320.00 425.19,396.54" fill="#200b45" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,396.54 425.19,396.54 469.38,473.09" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,396.54 469.38,473.09 557.77,473.09" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,396.54 557.77,473.09 601.96,396.54" fill="#000004" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,243.46 601.96,243.46 557.77,166.91" fill="#000004" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,243.46 557.77,166.91 469.38,166.91" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,243.46 469.38,166.91 425.19,243.46" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,243.46 425.19,243.46 469.38,320.00" fill="#200b45" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,243.46 469.38,320.00 557.77,320.00" fill="#0e0828" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <polygon points="513.58,243.46 557.77,320.00 601.96,243.46" fill="#03020b" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>
+    <line x1="425.19" y1="396.54" x2="469.38" y2="320.00" stroke="#0f172a" stroke-opacity="0.7" stroke-width="1.15" stroke-linecap="round"/>
+    <line x1="336.81" y1="243.46" x2="425.19" y2="243.46" stroke="#0f172a" stroke-opacity="0.7" stroke-width="1.15" stroke-linecap="round"/>
+    <line x1="425.19" y1="243.46" x2="469.38" y2="320.00" stroke="#0f172a" stroke-opacity="0.7" stroke-width="1.15" stroke-linecap="round"/>
+    <line x1="292.62" y1="320.00" x2="336.81" y2="243.46" stroke="#0f172a" stroke-opacity="0.7" stroke-width="1.15" stroke-linecap="round"/>
+    <line x1="336.81" y1="396.54" x2="425.19" y2="396.54" stroke="#0f172a" stroke-opacity="0.7" stroke-width="1.15" stroke-linecap="round"/>
+    <line x1="292.62" y1="320.00" x2="336.81" y2="396.54" stroke="#0f172a" stroke-opacity="0.7" stroke-width="1.15" stroke-linecap="round"/>
+    <rect x="142.36" y="72.00" width="477.28" height="496.00" fill="none" stroke="#1e293b" stroke-width="1.2"/>
+    <line x1="210.90" y1="568.00" x2="210.90" y2="573.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="210.90" y="588.00" text-anchor="middle" font-size="11" fill="#334155">-20</text>
+    <line x1="295.95" y1="568.00" x2="295.95" y2="573.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="295.95" y="588.00" text-anchor="middle" font-size="11" fill="#334155">-10</text>
+    <line x1="381.00" y1="568.00" x2="381.00" y2="573.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="381.00" y="588.00" text-anchor="middle" font-size="11" fill="#334155">0</text>
+    <line x1="466.05" y1="568.00" x2="466.05" y2="573.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="466.05" y="588.00" text-anchor="middle" font-size="11" fill="#334155">10</text>
+    <line x1="551.10" y1="568.00" x2="551.10" y2="573.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="551.10" y="588.00" text-anchor="middle" font-size="11" fill="#334155">20</text>
+    <line x1="137.36" y1="490.10" x2="142.36" y2="490.10" stroke="#1e293b" stroke-width="1"/>
+    <text x="133.36" y="490.10" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">-20</text>
+    <line x1="137.36" y1="405.05" x2="142.36" y2="405.05" stroke="#1e293b" stroke-width="1"/>
+    <text x="133.36" y="405.05" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">-10</text>
+    <line x1="137.36" y1="320.00" x2="142.36" y2="320.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="133.36" y="320.00" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">0</text>
+    <line x1="137.36" y1="234.95" x2="142.36" y2="234.95" stroke="#1e293b" stroke-width="1"/>
+    <text x="133.36" y="234.95" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">10</text>
+    <line x1="137.36" y1="149.90" x2="142.36" y2="149.90" stroke="#1e293b" stroke-width="1"/>
+    <text x="133.36" y="149.90" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">20</text>
+    <text x="381.00" y="610.00" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">x [cm]</text>
+    <text x="22" y="320.00" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a" transform="rotate(-90 22 320.00)">y [cm]</text>
+    <rect x="643.64" y="72.00" width="18.00" height="496.00" fill="url(#cbgrad_poly)" stroke="#1e293b" stroke-width="1"/>
+    <line x1="661.64" y1="568.00" x2="665.64" y2="568.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="669.64" y="568.00" dy="0.35em" text-anchor="start" font-size="10.5" fill="#334155">1809</text>
+    <line x1="661.64" y1="444.00" x2="665.64" y2="444.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="669.64" y="444.00" dy="0.35em" text-anchor="start" font-size="10.5" fill="#334155">2.52e4</text>
+    <line x1="661.64" y1="320.00" x2="665.64" y2="320.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="669.64" y="320.00" dy="0.35em" text-anchor="start" font-size="10.5" fill="#334155">4.86e4</text>
+    <line x1="661.64" y1="196.00" x2="665.64" y2="196.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="669.64" y="196.00" dy="0.35em" text-anchor="start" font-size="10.5" fill="#334155">7.2e4</text>
+    <line x1="661.64" y1="72.00" x2="665.64" y2="72.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="669.64" y="72.00" dy="0.35em" text-anchor="start" font-size="10.5" fill="#334155">9.54e4</text>
+    <text x="729.64" y="320.00" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a" transform="rotate(-90 729.64 320.00)">Power [W/cm^3]</text>
+  </g>
+</svg>

@@ -10,6 +10,11 @@ description = "Substepped CRAM-14/16 depletion engine and burnup coupling for At
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
 atome-data = { path = "../atome-data" }
+atome-neutronics = { path = "../atome-neutronics" }
+rayon = "1.12"
+
+[dev-dependencies]
+atome-mesh = { path = "../atome-mesh" }
 
 [lints]
 workspace = true

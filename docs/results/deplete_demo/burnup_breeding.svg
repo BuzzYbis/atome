@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 500" width="880" height="500">
+  <rect x="0" y="0" width="880" height="500" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="440" y="34" text-anchor="middle" font-size="18" font-weight="700">Cycle Breeding Gain &amp; Ratio Evolution</text>
+    <line x1="92.00" y1="82.00" x2="92.00" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="92.00" y1="430.00" x2="92.00" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="92.00" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">0</text>
+    <line x1="216.33" y1="82.00" x2="216.33" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="216.33" y1="430.00" x2="216.33" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="216.33" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">20</text>
+    <line x1="340.67" y1="82.00" x2="340.67" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="340.67" y1="430.00" x2="340.67" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="340.67" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">40</text>
+    <line x1="465.00" y1="82.00" x2="465.00" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="465.00" y1="430.00" x2="465.00" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="465.00" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">60</text>
+    <line x1="589.33" y1="82.00" x2="589.33" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="589.33" y1="430.00" x2="589.33" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="589.33" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">80</text>
+    <line x1="713.67" y1="82.00" x2="713.67" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="713.67" y1="430.00" x2="713.67" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="713.67" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">100</text>
+    <line x1="838.00" y1="82.00" x2="838.00" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="838.00" y1="430.00" x2="838.00" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="838.00" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">120</text>
+    <line x1="92.00" y1="326.28" x2="838.00" y2="326.28" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="326.28" x2="92.00" y2="326.28" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="326.28" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0</text>
+    <line x1="92.00" y1="220.83" x2="838.00" y2="220.83" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="220.83" x2="92.00" y2="220.83" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="220.83" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0.5</text>
+    <line x1="92.00" y1="115.37" x2="838.00" y2="115.37" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="115.37" x2="92.00" y2="115.37" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="115.37" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">1</text>
+    <polyline points="92.00,107.90 278.50,105.32 465.00,102.77 651.50,100.27 838.00,97.82" fill="none" stroke="#1d4ed8" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="92.00" cy="107.90" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="278.50" cy="105.32" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="465.00" cy="102.77" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="651.50" cy="100.27" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="838.00" cy="97.82" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <polyline points="92.00,230.91 278.50,230.12 465.00,229.35 651.50,228.62 838.00,227.93" fill="none" stroke="#059669" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="92.00" cy="230.91" r="3.6" fill="#ffffff" stroke="#059669" stroke-width="2"/>
+    <circle cx="278.50" cy="230.12" r="3.6" fill="#ffffff" stroke="#059669" stroke-width="2"/>
+    <circle cx="465.00" cy="229.35" r="3.6" fill="#ffffff" stroke="#059669" stroke-width="2"/>
+    <circle cx="651.50" cy="228.62" r="3.6" fill="#ffffff" stroke="#059669" stroke-width="2"/>
+    <circle cx="838.00" cy="227.93" r="3.6" fill="#ffffff" stroke="#059669" stroke-width="2"/>
+    <polyline points="92.00,414.18 278.50,412.39 465.00,410.61 651.50,408.84 838.00,407.08" fill="none" stroke="#dc2626" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="92.00" cy="414.18" r="3.6" fill="#ffffff" stroke="#dc2626" stroke-width="2"/>
+    <circle cx="278.50" cy="412.39" r="3.6" fill="#ffffff" stroke="#dc2626" stroke-width="2"/>
+    <circle cx="465.00" cy="410.61" r="3.6" fill="#ffffff" stroke="#dc2626" stroke-width="2"/>
+    <circle cx="651.50" cy="408.84" r="3.6" fill="#ffffff" stroke="#dc2626" stroke-width="2"/>
+    <circle cx="838.00" cy="407.08" r="3.6" fill="#ffffff" stroke="#dc2626" stroke-width="2"/>
+    <rect x="92.00" y="82.00" width="746.00" height="348.00" fill="none" stroke="#1e293b" stroke-width="1.2"/>
+    <rect x="162.50" y="48.00" width="605.00" height="24.00" rx="4" fill="#ffffff" fill-opacity="0.96" stroke="#cbd5e1" stroke-width="1"/>
+    <line x1="176.50" y1="60.00" x2="198.50" y2="60.00" stroke="#1d4ed8" stroke-width="2.5"/>
+    <circle cx="187.50" cy="60.00" r="3.2" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
+    <text x="206.50" y="60.00" dy="0.35em" font-size="11.5" font-weight="600" fill="#0f172a">BR = 1+IBG+EBG</text>
+    <line x1="371.50" y1="60.00" x2="393.50" y2="60.00" stroke="#059669" stroke-width="2.5"/>
+    <circle cx="382.50" cy="60.00" r="3.2" fill="#ffffff" stroke="#059669" stroke-width="1.8"/>
+    <text x="401.50" y="60.00" dy="0.35em" font-size="11.5" font-weight="600" fill="#0f172a">EBG (Blanket)</text>
+    <line x1="566.50" y1="60.00" x2="588.50" y2="60.00" stroke="#dc2626" stroke-width="2.5"/>
+    <circle cx="577.50" cy="60.00" r="3.2" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <text x="596.50" y="60.00" dy="0.35em" font-size="11.5" font-weight="600" fill="#0f172a">IBG (Core)</text>
+    <text x="465.00" y="474.00" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0f172a">Time [EFPD]</text>
+    <text x="24" y="256.00" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0f172a" transform="rotate(-90 24 256.00)">Breeding Metric [-]</text>
+  </g>
+</svg>

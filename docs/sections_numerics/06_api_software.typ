@@ -30,8 +30,8 @@ Separating nuclear data processing from numerical PDE solving isolates ENDF-6 pa
       - Startup deserialization from `bundle.h5` into aligned SoA & CSR/BSR buffers (`Vec<f64>`, `Vec<u32>`; future M4--M7a `faer`, SIMD, `rayon`)
       - Unit-safe boundary newtypes (`#[repr(transparent)]` wrappers)
       - Runtime-selectable `GeometryEngine` (`RZ`, `Hex2D`, `HexZ`, future `Cartesian3D`)
-      - Implemented M3 `FvmNeutronicsSolver` / `MultiGroupOperator` (`TransportSP3` $arrow.l.r$ `DiffusionP1`)
-      - Planned M4--M6 PCQM transients, CRAM-16 depletion & multi-channel TH
+      - Implemented M3--M4 `FvmNeutronicsSolver` / `MultiGroupOperator` (`TransportSP3` $arrow.l.r$ `DiffusionP1`) & `CramDepletionEngine` / `BurnupStepper` (`CRAM-14/16` `IPF`/`PFD`, `CE/LI`--`LE/QI`)
+      - Planned M5--M6 multi-channel TH & PCQM / Direct BDF-2 transients
     ],
   ),
   caption: [Decoupled OxCaml $arrow.r$ Data--Solver API $arrow.r$ Rust system architecture.],
@@ -148,7 +148,7 @@ The canonical on-disk exchange format consists of a self-describing JSON manifes
   - `/metadata/decay_heat_ans51`: `alpha_h: f64[J]`, `lambda_h_s_inv: f64[J]` ($J = 23$ ANSI/ANS-5.1 decay-heat groups);
   - `/nuclides/{Z}_{A}_{M}/scalars`: `zai: u32`, `atomic_mass_amu: f64`, `decay_lambda_s_inv: f64`, `lambda_sf_s_inv: f64`, `kappa_prompt_ev: f64`, `kappa_decay_ev: f64`, `kappa_capture_ev: f64` (aligned with Document 1, Eqs. (2.14)--(2.15) & (3.2); converted to J on load via exact $1.602176634 times 10^(-19) thin "J/eV"$; `kappa_capture_j` is stored in `NuclideData` for future capture-gamma heating);
   - `/nuclides/{Z}_{A}_{M}/decay_branching`: `mode_id: u8[K_d]` (`0:beta-`, `1:EC/beta+`, `2:alpha`, `3:IT`, `4:beta-n`, `5:SF`, `6:n`, `7:p`), `target_zais: u32[K_d]`, `branching_ratios: f64[K_d]`;
-  - `/nuclides/{Z}_{A}_{M}/transmutation_branching`: `rx_id: u8[K_t]` (`0:(n,g)`, `1:(n,2n)`, `2:(n,p)`, `3:(n,alpha)`, `4:(n,n')`), `target_zais: u32[K_t]`, `isomeric_ratios: f64[K_t, G]` (resolving e.g. $attach("Am", tl: 241)(n,gamma)attach("Am", tl: 242) / attach("Am", tl: "242m")$);
+  - `/nuclides/{Z}_{A}_{M}/transmutation_branching`: `rx_id: u8[K_t]` (`0:(n,g)`, `1:(n,2n)`, `2:(n,p)`, `3:(n,alpha)`, `4:(n,n')`, `5:(n,3n)`), `target_zais: u32[K_t]`, `isomeric_ratios: f64[K_t, G]` (resolving e.g. $attach("Am", tl: 241)(n,gamma)attach("Am", tl: 242) / attach("Am", tl: "242m")$);
   - `/nuclides/{Z}_{A}_{M}/fission_yields`: `incident_energies_ev: f64[N_E]`, `product_zais: u32[K_y]`, `indep_yields: f64[N_E, K_y]`, `cum_yields: f64[N_E, K_y]`, `sf_product_zais: u32[K_sf]`, `sf_yields: f64[K_sf]` (interpolated piecewise-linearly in $ln E$ / $E$ using the local spectrum mean fission energy);
   - `/nuclides/{Z}_{A}_{M}/sigma_inf`: `f64[N_rx, G]` in barn ordered by `rx_names`;
   - `/nuclides/{Z}_{A}_{M}/f_factors`: `f64[N_rx_ss, N_T, N_s0, G]` dimensionless Bondarenko self-shielding tensors ordered by `rx_ss_names` (`p1_transport` scales the full infinite-dilution transport XS $(sigma_t^infinity - sigma_(s 1,"out")^infinity)$, while $P_2$/$P_3$ within-group scattering diagonals are self-shielded by `elastic`);
@@ -159,7 +159,7 @@ The canonical on-disk exchange format consists of a self-describing JSON manifes
 
 == Service B: Rust Core Physics Solver Architecture <sec:num-rust>
 
-Service B deserializes `NuclearDataBundle` once at startup into cache-aligned, contiguous Structure-of-Arrays (SoA) and CSR/BSR buffers (`Vec<f64>`, `Vec<u32>`; with `BondarenkoXsProvider`, `MultiGroupOperator`, and `FvmNeutronicsSolver` implemented for M1--M3, and the generic `CrossSectionProvider` refactor, `DepletionEngine`/`ThermalHydraulicsModel`/`TransientSolver` implementations, `faer` sparse/dense BLAS, and `rayon` parallelism planned across M4--M7a). Boundary interfaces wrap physical quantities in `#[repr(transparent)]` zero-cost Rust newtypes (`CmInv(f64)`, `Kelvin(f64)`, `Pascal(f64)`) to preserve type-safe units across the API boundary.
+Service B deserializes `NuclearDataBundle` once at startup into cache-aligned, contiguous Structure-of-Arrays (SoA) and CSR/BSR buffers (`Vec<f64>`, `Vec<u32>`; with `BondarenkoXsProvider`, `MultiGroupOperator`, `FvmNeutronicsSolver`, `CramDepletionEngine`/`BurnupStepper`, and `rayon` parallel zone depletion implemented for M1--M4, and the generic `CrossSectionProvider` SoA refactor, `ThermalHydraulicsModel`/`TransientSolver` implementations, and `faer` sparse/dense BLAS planned across M5--M7a). Boundary interfaces wrap physical quantities in `#[repr(transparent)]` zero-cost Rust newtypes (`CmInv(f64)`, `Kelvin(f64)`, `Pascal(f64)`) to preserve type-safe units across the API boundary.
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq)] pub struct CmInv(f64);
@@ -240,7 +240,9 @@ pub trait ThermalHydraulicsModel: Send + Sync {
 }
 
 pub trait BatemanBuilder: Send + Sync {
-    fn assemble_csr(&self, zone_id: usize, th: &ThField, zone_flux: &[f64]) -> (Vec<usize>, Vec<usize>, Vec<f64>);
+    fn assemble_csr(
+        &self, zone_id: usize, th: &ThField, zone_densities: &[f64], zone_flux: &[f64],
+    ) -> Result<(Vec<u32>, Vec<u32>, Vec<f64>), SolverErr>;
 }
 
 pub trait DepletionEngine: Send + Sync {

@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 500" width="880" height="500">
+  <rect x="0" y="0" width="880" height="500" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="440" y="34" text-anchor="middle" font-size="18" font-weight="700">MOX + Blanket SFR Depletion k_eff(t)</text>
+    <line x1="92.00" y1="62.00" x2="92.00" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="92.00" y1="430.00" x2="92.00" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="92.00" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">0</text>
+    <line x1="216.33" y1="62.00" x2="216.33" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="216.33" y1="430.00" x2="216.33" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="216.33" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">20</text>
+    <line x1="340.67" y1="62.00" x2="340.67" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="340.67" y1="430.00" x2="340.67" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="340.67" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">40</text>
+    <line x1="465.00" y1="62.00" x2="465.00" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="465.00" y1="430.00" x2="465.00" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="465.00" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">60</text>
+    <line x1="589.33" y1="62.00" x2="589.33" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="589.33" y1="430.00" x2="589.33" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="589.33" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">80</text>
+    <line x1="713.67" y1="62.00" x2="713.67" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="713.67" y1="430.00" x2="713.67" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="713.67" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">100</text>
+    <line x1="838.00" y1="62.00" x2="838.00" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="838.00" y1="430.00" x2="838.00" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="838.00" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">120</text>
+    <line x1="92.00" y1="406.56" x2="838.00" y2="406.56" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="406.56" x2="92.00" y2="406.56" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="406.56" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0.755</text>
+    <line x1="92.00" y1="351.39" x2="838.00" y2="351.39" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="351.39" x2="92.00" y2="351.39" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="351.39" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0.76</text>
+    <line x1="92.00" y1="296.22" x2="838.00" y2="296.22" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="296.22" x2="92.00" y2="296.22" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="296.22" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0.765</text>
+    <line x1="92.00" y1="241.04" x2="838.00" y2="241.04" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="241.04" x2="92.00" y2="241.04" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="241.04" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0.77</text>
+    <line x1="92.00" y1="185.87" x2="838.00" y2="185.87" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="185.87" x2="92.00" y2="185.87" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="185.87" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0.775</text>
+    <line x1="92.00" y1="130.70" x2="838.00" y2="130.70" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="130.70" x2="92.00" y2="130.70" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="130.70" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0.78</text>
+    <line x1="92.00" y1="75.53" x2="838.00" y2="75.53" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="75.53" x2="92.00" y2="75.53" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="75.53" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0.785</text>
+    <polygon points="92.00,430.00 92.00,78.73 278.50,164.46 465.00,248.82 651.50,331.77 838.00,413.27 838.00,430.00" fill="#1d4ed8" fill-opacity="0.08" stroke="none"/>
+    <polyline points="92.00,78.73 278.50,164.46 465.00,248.82 651.50,331.77 838.00,413.27" fill="none" stroke="#1d4ed8" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="92.00" cy="78.73" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="278.50" cy="164.46" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="465.00" cy="248.82" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="651.50" cy="331.77" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="838.00" cy="413.27" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <rect x="92.00" y="62.00" width="746.00" height="368.00" fill="none" stroke="#1e293b" stroke-width="1.2"/>
+    <text x="465.00" y="474.00" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0f172a">Time [EFPD]</text>
+    <text x="24" y="246.00" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0f172a" transform="rotate(-90 24 246.00)">k_eff</text>
+  </g>
+</svg>

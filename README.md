@@ -2,7 +2,7 @@
 
 > **A formally specified, verification-driven nuclear reactor core simulation suite (`OxCaml → HDF5/JSON → Rust`).**
 
-Atome is under active development. Milestones `M0`–`M3` are implemented and verified (continuous physics spec `ATOME-SPEC-01`, numerical/software API spec `ATOME-SPEC-02`, closed spec ledger [`docs/REVIEW_SPEC.md`](docs/REVIEW_SPEC.md), M0–M3 audit ledger [`docs/REVIEW.md`](docs/REVIEW.md), OxCaml pipeline [`service_a/`](service_a) with `17` unit/QCheck tests, Rust core workspace [`service_b/`](service_b) with `54` tests across `atome-kernel`, `atome-data`, `atome-io`, `atome-mesh`, `atome-neutronics`, `atome-viz`, and `atome-cli`, `82` Creusot proof files, and `23` Kani bounded model-checking harnesses), with `M4`–`M7b` proceeding along [`docs/ROADMAP.md`](docs/ROADMAP.md).
+Atome is under active development. Milestones `M0`–`M4` are implemented and verified (continuous physics spec `ATOME-SPEC-01`, numerical/software API spec `ATOME-SPEC-02`, simulation results report `ATOME-REPORT-01`, closed spec ledger [`docs/REVIEW_SPEC.md`](docs/REVIEW_SPEC.md), OxCaml pipeline [`service_a/`](service_a) with `17` unit/QCheck tests, Rust core workspace [`service_b/`](service_b) with `69` tests across `atome-kernel`, `atome-data`, `atome-io`, `atome-mesh`, `atome-neutronics`, `atome-depletion`, `atome-viz`, and `atome-cli`, `95` Creusot proof files, and `25` Kani bounded model-checking harnesses), with `M5`–`M7b` proceeding along [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ---
 
@@ -48,6 +48,7 @@ JEFF-3.3 / ENDF-6 ──▶ service_a/ (OxCaml 5.4.0+ox) ──▶ NuclearDataBu
 | [`docs/REVIEW.md`](docs/REVIEW.md) | M0–M3 implementation audit findings & gate tracker |
 | [`docs/main_physics.typ`](docs/main_physics.typ) | **ATOME-SPEC-01:** Continuous Physical & Mathematical Model Specification (PDF built via `typst compile` or CI `atome-spec-pdfs` artifact) |
 | [`docs/main_numerics.typ`](docs/main_numerics.typ) | **ATOME-SPEC-02:** Numerical Methods, Solver Architecture & Data–Solver API (PDF built via `typst compile` or CI `atome-spec-pdfs` artifact) |
+| [`docs/main_results.typ`](docs/main_results.typ) | **ATOME-REPORT-01:** Reproducible Simulation Verification Report embedding SVG heatmaps, charts & CSV tables from [`docs/results/`](docs/results) |
 | [`docs/references.yml`](docs/references.yml) | Hayagriva bibliography of primary physics and numerical literature |
 | [`service_a/`](service_a) | OxCaml Nuclear Data Pipeline (`atome_units`, `atome_endf`, `atome_bundle`) |
 | [`service_b/`](service_b) | Rust Core Physics Solver workspace (`atome-kernel`, `atome-data`, `atome-io`, `atome-{mesh,neutronics,depletion,th,viz,cli}`) |
@@ -68,15 +69,15 @@ JEFF-3.3 / ENDF-6 ──▶ service_a/ (OxCaml 5.4.0+ox) ──▶ NuclearDataBu
 ./scripts/ci.sh
 
 # Or run each stage individually:
-# 1. Compile Typst specifications to PDF (export/ is gitignored)
-mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf
+# 1. Compile Typst specifications and simulation report to PDF (export/ is gitignored)
+mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf && typst compile docs/main_results.typ export/main_results.pdf
 
 # 2. Build, test, and check formatting of Service A (OxCaml Nuclear Data Pipeline)
 #    Subcommands: build-from-endf, emit-synthetic-{2g,ecco33,b10}, sph-from-openmc, emit-njoy-deck, emit-openmc-supercell
 (cd service_a && opam exec --switch="$PWD" -- dune build && opam exec --switch="$PWD" -- dune runtest && opam exec --switch="$PWD" -- dune build @fmt)
 
 # 3. Check formatting, lint, test, and run Creusot/Kani on Service B
-#    CLI subcommands: inspect-bundle, verify-2g-kinf, viz-demo, solve-eigen-demo
+#    CLI subcommands: inspect-bundle, verify-2g-kinf, viz-demo, solve-eigen-demo, deplete-demo, report-assets
 (cd service_b && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked)
 (cd service_b && cargo creusot --replay -p atome-kernel)
 (cd service_b && cargo kani -p atome-data && cargo kani -p atome-kernel)

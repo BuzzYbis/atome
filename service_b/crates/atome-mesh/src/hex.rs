@@ -362,6 +362,18 @@ impl Hex2dMesh {
     pub fn subdivision(&self) -> HexSubdivision {
         self.subdivision
     }
+
+    pub fn points_2d(&self) -> &[[f64; 2]] {
+        &self.points_2d
+    }
+
+    pub fn verts_per_cell(&self) -> usize {
+        self.verts_per_cell
+    }
+
+    pub fn cell_vertices(&self) -> &[u32] {
+        &self.cell_vertices
+    }
 }
 
 impl GeometryEngine for Hex2dMesh {

@@ -170,11 +170,11 @@ atome/
 ### Milestone 4 — Isotopic Depletion Engine (CRAM-14 / CRAM-16 & Flux Coupling)
 - **Objectives:** *(Depends on `M1` for nuclear data and `M3` for flux-coupled CE/LI and LE/QI tests.)*
   - Assemble sparse Bateman matrix $\mathcal{A}(\phi) \in \mathbb{R}^{N_{\text{nuc}} \times N_{\text{nuc}}}$ from `NuclearDataBundle` ([04_depletion.typ](sections_physics/04_depletion.typ)), tracking spontaneous fission via $y_{j \to k}^{\text{SF}}$ and separating $\sigma_{\text{dest}}$ from neutronic $\Sigma_a$.
-  - Implement substepped CRAM-14/CRAM-16 (`IPF` default + `PFD` option) with AMD/COLAMD permutation and cached complex LU reuse across substeps (`alg:cram16`), parallelized with `rayon` ([04_depletion_solver.typ](sections_numerics/04_depletion_solver.typ)).
+  - Implement substepped CRAM-14/CRAM-16 (`IPF` default + `PFD` option) with minimum-degree fill-reducing permutation and cached complex LU reuse across substeps (`alg:cram16`), parallelized with `rayon` ([04_depletion_solver.typ](sections_numerics/04_depletion_solver.typ)).
   - Implement CE/LI and LE/QI predictor-corrector depletion, $\mathrm{Xe}/\mathrm{Sm}$ poison chains, lumped LFP mode, and consistent breeding metrics ($\mathrm{IBG}, \mathrm{EBG}, \mathrm{BR}, \mathrm{Bu}$).
 - **Creusot Proof Obligations (`atome-kernel`):**
-  - `C9` (`bateman`): Prove sparsity assembly indices stay $< N_{\text{nuc}}$, clamped nuclide vector satisfies `N_k >= 0` for all $k$, and `clamped_density >= 0` is tracked faithfully.
-  - `C10` (`cram_ctrl`): Prove `m_sub >= 1` ensures substep $h = (\Delta t) / M_{\text{sub}} > 0$ and bounded loop termination over $K/2$ poles and $M_{\text{sub}}$ substeps.
+  - `C9` (`bateman`): Prove sparsity assembly indices stay $< N_{\text{nuc}}$, prove over ghost `Real`/`Seq<Real>` that clamped nuclide entries satisfy `N_k >= 0` and exact clamp accounting, and verify `f64` clamping safety (`clamp_nuclide_densities_f64`) via bounded Kani proofs for lengths `0..=4`.
+  - `C10` (`cram_ctrl`): Prove `m_sub >= 1` ensures substep $h = (\Delta t) / M_{\text{sub}} > 0$ over ghost `Real` and bounded loop termination over $K/2$ poles and $M_{\text{sub}}$ substeps (`cram_schedule_step_count`), paired with bounded Kani verification of `cram_substep_f64`.
 - **Associated Tests:**
   - **Analytical 3-Nuclide Bateman Chain (Spec 01 Eq. 7.3):** Error relative to $\|N(0)\|_2$ below $< 10^{-12}$ against an extended-precision reference across stiffness ratio $10^{12}$.
   - **Post-Shutdown ${}^{135}\mathrm{I}\text{–}{}^{135}\mathrm{Xe}$ Peaking Curve:** Agreement $< 10^{-8}$ with closed-form solution.
@@ -258,7 +258,7 @@ atome/
 > **Pinned Toolchain & System Dependencies:**
 > - **OxCaml (`service_a/`):** Pinned local switch `5.4.0+ox` (`service_a/_opam`). Current units use boxed `private float` without `float#` syntax extensions yet, so standard OCaml $\geqslant 5.4$ or OxCaml `5.4.0+ox` compiles cleanly until `float#` hot loops are enabled.
 > - **Rust & Creusot (`service_b/`):** Pinned via [rust-toolchain.toml](../service_b/rust-toolchain.toml) (`nightly-2026-08-03`, with `rustfmt` & `clippy`) and `cargo-creusot 0.14.0-dev` (`creusot-std` pinned via git rev in [atome-kernel/Cargo.toml](../service_b/crates/atome-kernel/Cargo.toml)), `Why3 1.8.2+git`, `why3find v1.3.0+dev`, `Z3 4.15.3`, `Alt-Ergo 2.6.2`, `CVC5 1.3.1` (exclude `cvc4` on Apple Silicon), and `cargo-kani` (`CBMC`).
-> - **Current Implementation Progress:** Milestones `M0`–`M3` are implemented and verified (`17` Service A tests, `54` Service B tests, `82` Creusot proofs, `23` Kani harnesses); `M4`–`M7b` await implementation.
+> - **Current Implementation Progress:** Milestones `M0`–`M4` are implemented and verified (`17` Service A tests, `69` Service B tests, `95` Creusot proofs, `25` Kani harnesses); `M5`–`M7b` await implementation.
 > - **Typst:** `0.15.1` using `@preview/lovelace:0.3.1` (cached locally by Typst on first online compile; not vendored in-repo, so offline CI/hosts require a populated Typst package cache).
 > - **System HDF5 (`hdf5`):** Native `libhdf5` + `pkg-config` (`brew install hdf5` on macOS; `libhdf5-dev pkg-config` on Debian/Ubuntu) is required by both `service_a` (`hdf5_stubs.c`) and `service_b` (`atome-io`).
 
@@ -266,8 +266,8 @@ atome/
 # Unified zero-Python CI script (Typst PDFs, Service A, Service B fmt/clippy/tests + Creusot + Kani if installed)
 ./scripts/ci.sh
 
-# 1. Specifications & PDFs (requires cached @preview/lovelace:0.3.1; export/ is gitignored)
-mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf
+# 1. Specifications & simulation report PDFs (requires cached @preview/lovelace:0.3.1; export/ is gitignored)
+mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf && typst compile docs/main_results.typ export/main_results.pdf
 
 # 2. Service A (OxCaml Data Pipeline)
 (cd service_a && opam exec --switch="$PWD" -- dune build && opam exec --switch="$PWD" -- dune runtest && opam exec --switch="$PWD" -- dune build @fmt)

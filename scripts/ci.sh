@@ -5,10 +5,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "==> (a) Typst compile specifications into export/"
+echo "==> (a) Typst compile specifications & simulation report into export/"
 mkdir -p export
 typst compile docs/main_physics.typ export/main_physics.pdf
 typst compile docs/main_numerics.typ export/main_numerics.pdf
+typst compile docs/main_results.typ export/main_results.pdf
 
 echo "==> (b) Service A (OxCaml / Dune build, tests, format)"
 (

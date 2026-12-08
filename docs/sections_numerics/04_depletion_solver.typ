@@ -28,13 +28,13 @@ In standard IEEE-754 `f64` arithmetic, direct PFD summation @eq:cram-pfd can suf
 === Sparsity Exploitation, Symbolic & Numeric LU Reuse
 
 Each nuclide typically has fewer than $10$ non-zero decay/transmutation transitions, giving $Amat$ a density below $1\%$ ($"nnz"(Amat) < 10 N_"nuc"$). Because the sparsity graph of $(Amat h - theta_k Imat)$ is *identical* across all $K/2$ complex poles, all substeps, and all burnup zones, and the matrix entries themselves are *identical across all $M_"sub"$ substeps*:
-1. Compute a single fill-reducing symbolic permutation $upright(P)_"perm"$ via *AMD / COLAMD* once at solver initialization;
+1. Compute a single fill-reducing symbolic permutation $upright(P)_"perm"$ via a *minimum-degree ordering heuristic* (`SymbolicOrdering::compute_min_degree`) once at solver initialization;
 2. Compute the *numeric complex LU factorization* $(L_k, U_k)$ of $(Amat h - theta_k Imat)$ *once* per pole $k in {1, dots, K/2}$ and reuse all $K/2$ factorizations across every internal constant-$Amat$ CRAM substep $s = 1, dots, M_"sub"$ (reducing factorization cost by $M_"sub" times$, matching OpenMC's `IPFCramSolver`; outer time-varying `CE/LI`/`LE/QI` quadrature substeps re-factorize numerically while reusing $upright(P)_"perm"$) @isotalo2016;
 3. Execute independent burnup zones in parallel across `rayon` threads.
 
 #algorithm-box([Substepped CRAM-$K$ (IPF / PFD) Bateman Depletion Step])[
   + Assemble sparse CSR matrix $Amat(phi)$ from Document 1, Eq. (4.2) using self-shielded cross-sections and $h = (Delta t) slash M_"sub"$ ($M_"sub" >= 1$ user-configured integer, default $1$).
-  + Reuse cached AMD/COLAMD symbolic ordering $upright(P)_"perm"$ and compute numeric LU factorizations $(L_k, U_k)$ of $(Amat h - theta_k Imat)$ for $k = 1, dots, K slash 2$.
+  + Reuse cached minimum-degree symbolic ordering $upright(P)_"perm"$ and compute numeric LU factorizations $(L_k, U_k)$ of $(Amat h - theta_k Imat)$ for $k = 1, dots, K slash 2$.
   + $Nvec <- Nvec (t)$
   + *if* `mode == IPF` *then*
     + *for* $s = 1, dots, M_"sub"$ *do*
@@ -67,4 +67,4 @@ Because neutron flux spectra $phi(rvec, t)$ evolve as fissile isotopes burn and 
   caption: [Flux--depletion predictor-corrector coupling schemes.],
 ) <tab:burnup-coupling>
 
-When the core poison worth ($abs(Delta rho_"Xe") + abs(Delta rho_"Sm")$) exceeds $50 thin "pcm"$ (e.g., thermal-spectrum PWR/BWR/CANDU/MSR modes), the macro burnup step automatically triggers fine $1$--$2 thin "h"$ predictor-corrector substeps during initial start-up or power ramps to track poison transients without step-size instability.
+When the equilibrium volume-weighted poison absorption fraction ($attach("Xe", tl: 135) + attach("Sm", tl: 149)$ evaluated at equilibrium saturation over the transient window) exceeds $50 thin "pcm"$ (e.g., thermal-spectrum PWR/BWR/CANDU/MSR modes), the macro burnup step automatically triggers event-driven fine $1$--$2 thin "h"$ predictor-corrector substeps inside a bounded transient window at initial start-up, history reset, or power ramps, returning to macro steps once poison approaches equilibrium.

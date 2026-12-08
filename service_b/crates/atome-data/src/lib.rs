@@ -861,7 +861,7 @@ impl NuclearDataBundle {
                 }
             }
 
-            // Transmutation branching shapes and valid target ZAIs
+            // Transmutation branching shapes, supported rx_id values, and valid target ZAIs
             let kt = nuc.transmutation_branching.rx_id.len();
             if nuc.transmutation_branching.target_zais.len() != kt
                 || nuc.transmutation_branching.isomeric_ratios.len() != kt * g
@@ -870,6 +870,30 @@ impl NuclearDataBundle {
                     "nuclide {} transmutation_branching shape mismatch",
                     nuc.zai
                 )));
+            }
+            for &rx_id in &nuc.transmutation_branching.rx_id {
+                if rx_id > 5 {
+                    return Err(SolverErr::InvalidInput(format!(
+                        "nuclide {} unsupported transmutation rx_id {rx_id} (expected 0..=5)",
+                        nuc.zai
+                    )));
+                }
+                if rx_id == 4
+                    && m.rx_index("nn_prime")
+                        .or_else(|| m.rx_index("inelastic"))
+                        .is_none()
+                {
+                    return Err(SolverErr::InvalidInput(format!(
+                        "nuclide {} transmutation rx_id 4 requires 'nn_prime' or 'inelastic' in rx_names",
+                        nuc.zai
+                    )));
+                }
+                if rx_id == 5 && m.rx_index("n3n").is_none() {
+                    return Err(SolverErr::InvalidInput(format!(
+                        "nuclide {} transmutation rx_id 5 requires 'n3n' in rx_names",
+                        nuc.zai
+                    )));
+                }
             }
             for &tz in &nuc.transmutation_branching.target_zais {
                 if !is_valid_bundle_zai(tz) {
@@ -1293,6 +1317,23 @@ mod tests {
         let mut p = minimal_valid_bundle_parts();
         p.nucs[0].transmutation_branching.rx_id = vec![1];
         p.nucs[0].transmutation_branching.target_zais = vec![999_999_999];
+        p.nucs[0].transmutation_branching.isomeric_ratios = vec![1.0];
+        assert!(
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+        );
+
+        // Unsupported transmutation rx_id (> 5) or missing optional rx_names rejected
+        let mut p = minimal_valid_bundle_parts();
+        p.nucs[0].transmutation_branching.rx_id = vec![6];
+        p.nucs[0].transmutation_branching.target_zais = vec![922_350];
+        p.nucs[0].transmutation_branching.isomeric_ratios = vec![1.0];
+        assert!(
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+        );
+
+        let mut p = minimal_valid_bundle_parts();
+        p.nucs[0].transmutation_branching.rx_id = vec![4];
+        p.nucs[0].transmutation_branching.target_zais = vec![922_350];
         p.nucs[0].transmutation_branching.isomeric_ratios = vec![1.0];
         assert!(
             NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()

@@ -805,6 +805,195 @@ impl<'a> BondarenkoXsProvider<'a> {
             sig_s0_cells: vec![csr],
         })
     }
+
+    /// Evaluates self-shielded microscopic cross sections in barn for every requested nuclide
+    /// (including zero-density daughters at infinite dilution) for Bateman matrix assembly.
+    pub fn evaluate_cell_shielded_micro_xs(
+        &self,
+        region_idx: usize,
+        zais: &[u32],
+        densities_atom_per_b_cm: &[f64],
+        temps_k: &[f64],
+        sph_mu: Option<&[f64]>,
+    ) -> Result<ShieldedMicroXs, SolverErr> {
+        let m = self.bundle.manifest();
+        let ng = m.num_groups;
+        if region_idx >= m.region_ids.len() {
+            return Err(SolverErr::InvalidInput(
+                "region_idx out of bounds".to_string(),
+            ));
+        }
+        validate_mixture_inputs(zais, densities_atom_per_b_cm, temps_k)?;
+        if let Some(mu) = sph_mu {
+            if mu.len() != ng {
+                return Err(SolverErr::InvalidInput(
+                    "sph_mu length != num_groups".to_string(),
+                ));
+            }
+            if mu.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                return Err(SolverErr::InvalidInput(
+                    "sph_mu values must be finite and > 0.0".to_string(),
+                ));
+            }
+        }
+
+        let idx_a = m
+            .rx_index("absorption")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'absorption'".to_string()))?;
+        let idx_c = m
+            .rx_index("capture")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'capture'".to_string()))?;
+        let idx_f = m
+            .rx_index("fission")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'fission'".to_string()))?;
+        let idx_n2n = m
+            .rx_index("n2n")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'n2n'".to_string()))?;
+        let idx_n3n = m.rx_index("n3n");
+        let idx_nnp = m.rx_index("nn_prime").or_else(|| m.rx_index("inelastic"));
+        let idx_np = m
+            .rx_index("np")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'np'".to_string()))?;
+        let idx_na = m
+            .rx_index("nalpha")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'nalpha'".to_string()))?;
+        let idx_dest = m.rx_index("dest");
+
+        let idx_ss_c = m
+            .rx_ss_index("capture")
+            .ok_or_else(|| SolverErr::InvalidInput("missing ss 'capture'".to_string()))?;
+        let idx_ss_f = m
+            .rx_ss_index("fission")
+            .ok_or_else(|| SolverErr::InvalidInput("missing ss 'fission'".to_string()))?;
+
+        let n = zais.len();
+        let per_nuc =
+            m.rx_ss_names.len() * m.temperature_grid_k.len() * m.sigma0_grid_b_asc.len() * ng;
+        let mut nucs = Vec::with_capacity(n);
+        let mut deriv_bases = Vec::with_capacity(n);
+        for &z in zais {
+            let idx = *self.zai_to_idx.get(&z).ok_or_else(|| {
+                SolverErr::InvalidInput(format!("nuclide ZAI {z} missing from bundle"))
+            })?;
+            nucs.push(&self.bundle.nuclides()[idx]);
+            deriv_bases.push(idx * per_nuc);
+        }
+
+        let effective_sph = sph_mu.or_else(|| self.bundle.region_sph(region_idx));
+        let len = n * ng;
+        let mut sigma_capture = vec![0.0_f64; len];
+        let mut sigma_fission = vec![0.0_f64; len];
+        let mut sigma_n2n = vec![0.0_f64; len];
+        let mut sigma_n3n = vec![0.0_f64; len];
+        let mut sigma_np = vec![0.0_f64; len];
+        let mut sigma_nalpha = vec![0.0_f64; len];
+        let mut sigma_nn_prime = vec![0.0_f64; len];
+        let mut sigma_other_abs = vec![0.0_f64; len];
+        let mut sigma_dest = vec![0.0_f64; len];
+
+        for g in 0..ng {
+            let s0_vec =
+                self.solve_cell_sigma0(region_idx, zais, densities_atom_per_b_cm, temps_k, g)?;
+            let mu_g = effective_sph.map_or(1.0, |m_arr| m_arr[g]);
+            for k in 0..n {
+                let nuc = nucs[k];
+                let d_base = Some(deriv_bases[k]);
+                let t_k = temps_k[k];
+                let s0_k = s0_vec[k];
+
+                let fc = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_c, g, t_k, s0_k)?;
+                let ff = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_f, g, t_k, s0_k)?;
+
+                let sc_inf_k = nuc.sigma_inf[idx_c * ng + g];
+                let sf_inf_k = nuc.sigma_inf[idx_f * ng + g];
+                let sa_inf_k = nuc.sigma_inf[idx_a * ng + g];
+                let sn2n_inf_k = nuc.sigma_inf[idx_n2n * ng + g];
+                let sn3n_inf_k = idx_n3n.map_or(0.0, |i| nuc.sigma_inf[i * ng + g]);
+                let snp_inf_k = nuc.sigma_inf[idx_np * ng + g];
+                let sna_inf_k = nuc.sigma_inf[idx_na * ng + g];
+                let snnp_inf_k = idx_nnp.map_or(0.0, |i| nuc.sigma_inf[i * ng + g]);
+
+                let other_abs_inf =
+                    (sa_inf_k - (sc_inf_k + sf_inf_k + snp_inf_k + sna_inf_k)).max(0.0);
+                let other_dest_inf = idx_dest.map_or(0.0, |i| {
+                    (nuc.sigma_inf[i * ng + g] - (sa_inf_k + sn2n_inf_k + sn3n_inf_k + snnp_inf_k))
+                        .max(0.0)
+                });
+
+                let sc_k = fc * sc_inf_k * mu_g;
+                let sf_k = ff * sf_inf_k * mu_g;
+                let sn2n_k = sn2n_inf_k * mu_g;
+                let sn3n_k = sn3n_inf_k * mu_g;
+                let snp_k = snp_inf_k * mu_g;
+                let sna_k = sna_inf_k * mu_g;
+                let snnp_k = snnp_inf_k * mu_g;
+                let other_abs_k = other_abs_inf * mu_g;
+                let other_dest_k = other_dest_inf * mu_g;
+
+                let off = k * ng + g;
+                sigma_capture[off] = sc_k;
+                sigma_fission[off] = sf_k;
+                sigma_n2n[off] = sn2n_k;
+                sigma_n3n[off] = sn3n_k;
+                sigma_np[off] = snp_k;
+                sigma_nalpha[off] = sna_k;
+                sigma_nn_prime[off] = snnp_k;
+                sigma_other_abs[off] = other_abs_k;
+                sigma_dest[off] = sc_k
+                    + sf_k
+                    + sn2n_k
+                    + sn3n_k
+                    + snp_k
+                    + sna_k
+                    + snnp_k
+                    + other_abs_k
+                    + other_dest_k;
+            }
+        }
+
+        Ok(ShieldedMicroXs {
+            n_nuclides: n,
+            n_groups: ng,
+            zais: zais.to_vec(),
+            sigma_capture,
+            sigma_fission,
+            sigma_n2n,
+            sigma_n3n,
+            sigma_np,
+            sigma_nalpha,
+            sigma_nn_prime,
+            sigma_other_abs,
+            sigma_dest,
+        })
+    }
+}
+
+/// Self-shielded (and optionally SPH-scaled) microscopic cross sections `[n_nuclides * n_groups]`
+/// in barn for Bateman depletion matrix assembly (`ATOME-SPEC-01` Eqs. 4.2, 4.7).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShieldedMicroXs {
+    pub n_nuclides: usize,
+    pub n_groups: usize,
+    pub zais: Vec<u32>,
+    /// Radiative capture `MT=102` (`[k * n_groups + g]`).
+    pub sigma_capture: Vec<f64>,
+    /// Total fission `MT=18` (`[k * n_groups + g]`).
+    pub sigma_fission: Vec<f64>,
+    /// `(n,2n)` `MT=16` (`[k * n_groups + g]`).
+    pub sigma_n2n: Vec<f64>,
+    /// `(n,3n)` `MT=17` (`[k * n_groups + g]`).
+    pub sigma_n3n: Vec<f64>,
+    /// `(n,p)` `MT=103` (`[k * n_groups + g]`).
+    pub sigma_np: Vec<f64>,
+    /// `(n,alpha)` `MT=107` (`[k * n_groups + g]`).
+    pub sigma_nalpha: Vec<f64>,
+    /// Isomeric inelastic excitation `(n,n')` (`[k * n_groups + g]`).
+    pub sigma_nn_prime: Vec<f64>,
+    /// Residual absorption channels (`MT=104..106, 108..117`) when `absorption > c + f + np + na`.
+    pub sigma_other_abs: Vec<f64>,
+    /// Bateman total destruction cross section `sigma_dest` (`[k * n_groups + g]`),
+    /// distinct from neutronic absorption `sigma_a`.
+    pub sigma_dest: Vec<f64>,
 }
 
 /// Evaluates the exact closed-form two-group infinite-medium eigenvalue `k_inf`

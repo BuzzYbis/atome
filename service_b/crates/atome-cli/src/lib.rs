@@ -1,9 +1,20 @@
 //! Library CLI driver for Atome (outer IO boundary wiring `atome-io` & `atome-viz` to pure solver crates).
 
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use atome_data::{CsrMatrixF64, EigenTol, MacroXsField, VtkGeometryData};
+use atome_data::{
+    CsrMatrixF64, DecayBranching, DecayHeatMetadata, EV_TO_JOULE, EigenTol, EscapeXsMetadata,
+    FissionYields, MacroXsField, Manifest, NuclearDataBundle, NuclideData, TransmutationBranching,
+    VtkGeometryData, encode_strictly_ascending_f64_keys,
+};
+use atome_depletion::{
+    BatemanOptions, BreedingWeights, BundleBatemanBuilder, BurnupConfig, BurnupStepper, CramConfig,
+    CramForm, CramOrder, DepletionCoupling, FluxEvaluation, ZoneKind, compute_breeding_metrics,
+    heavy_metal_mass_kg, specific_burnup_gwd_per_thm,
+};
 use atome_mesh::{
     BoundaryCond, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh, RzMesh, hex_ring_coords,
 };
@@ -12,7 +23,10 @@ use atome_neutronics::{
     assemble_within_group_sp3, compute_kinetics_params, normalize_power, solve_sp3_pcg,
     two_group_kinf,
 };
-use atome_viz::charts::{write_line_chart_png, write_line_chart_svg};
+use atome_viz::charts::{
+    LineSeriesSpec, write_line_chart_png, write_line_chart_svg, write_multi_line_chart_svg,
+};
+use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg, write_rz_heatmap_svg};
 use atome_viz::telemetry::{KineticsCsvRow, TelemetryRow, TelemetryWriter, write_kinetics_csv};
 use atome_viz::vtk::{CellFieldView, PvdSeriesWriter, UnstructuredMeshView, VtkCellType};
 
@@ -240,6 +254,80 @@ pub fn run_viz_demo(out_dir: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("PNG chart: {e}"))?;
 
+    // 2b. Vector SVG heatmaps (HexZ midplane & RZ longitudinal cut)
+    let n2d_hz = hexz.base_2d().num_cells();
+    let iz_hz_mid = hexz.nz() / 2;
+    let hz_off = iz_hz_mid * n2d_hz;
+    let hz_base = hexz.base_2d();
+    write_polygon_heatmap_svg(
+        &out_dir.join("hexz_midplane_phi0.svg"),
+        hz_base.points_2d(),
+        hz_base.verts_per_cell(),
+        hz_base.cell_vertices(),
+        &hz_p0[hz_off..hz_off + n2d_hz],
+        Some(hz_base.cell_regions()),
+        &HeatmapSpec {
+            title: "Hex-Z Midplane SP3 Scalar Flux",
+            subtitle: "7-hex heterogeneous MOX / blanket core (Tri-2 sub-mesh)",
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "phi0 [a.u.]",
+            colormap: ColorMap::Viridis,
+            show_cell_edges: true,
+        },
+    )
+    .map_err(|e| format!("hexz phi0 SVG heatmap: {e}"))?;
+    write_polygon_heatmap_svg(
+        &out_dir.join("hexz_midplane_phi2.svg"),
+        hz_base.points_2d(),
+        hz_base.verts_per_cell(),
+        hz_base.cell_vertices(),
+        &hz_p2[hz_off..hz_off + n2d_hz],
+        Some(hz_base.cell_regions()),
+        &HeatmapSpec {
+            title: "Hex-Z Midplane SP3 Second Moment",
+            subtitle: "Anisotropic phi2(x, y) transport correction (diverging)",
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "phi2 [a.u.]",
+            colormap: ColorMap::RdBu,
+            show_cell_edges: true,
+        },
+    )
+    .map_err(|e| format!("hexz phi2 SVG heatmap: {e}"))?;
+    write_rz_heatmap_svg(
+        &out_dir.join("rz_phi0_heatmap.svg"),
+        rz.r_edges(),
+        rz.z_edges(),
+        &rz_p0,
+        &HeatmapSpec {
+            title: "RZ Cylindrical SP3 Scalar Flux",
+            subtitle: "16 x 16 axisymmetric core / reflector geometry",
+            x_label: "r [cm]",
+            y_label: "z [cm]",
+            colorbar_label: "phi0(r, z) [a.u.]",
+            colormap: ColorMap::Viridis,
+            show_cell_edges: false,
+        },
+    )
+    .map_err(|e| format!("rz phi0 SVG heatmap: {e}"))?;
+    write_rz_heatmap_svg(
+        &out_dir.join("rz_phi2_heatmap.svg"),
+        rz.r_edges(),
+        rz.z_edges(),
+        &rz_p2,
+        &HeatmapSpec {
+            title: "RZ Cylindrical SP3 Second Moment",
+            subtitle: "Anisotropic phi2(r, z) moment peaking at core-reflector interfaces",
+            x_label: "r [cm]",
+            y_label: "z [cm]",
+            colorbar_label: "phi2(r, z) [a.u.]",
+            colormap: ColorMap::RdBu,
+            show_cell_edges: false,
+        },
+    )
+    .map_err(|e| format!("rz phi2 SVG heatmap: {e}"))?;
+
     // 3. Synchronized telemetry CSV (cold-zero steady reference snapshot for viz-demo)
     let mut csv = TelemetryWriter::create(out_dir.join("timeseries.csv"))
         .map_err(|e| format!("TelemetryWriter create: {e}"))?;
@@ -248,11 +336,11 @@ pub fn run_viz_demo(out_dir: &Path) -> Result<(), String> {
         k_eff: 1.0,
         rho_pcm: 0.0,
         power_rel: 1.0,
-        t_fuel_max_k: 900.0,
-        t_clad_max_k: 700.0,
-        t_na_max_k: 673.15,
-        min_boil_margin_k: 480.0,
-        z_cr_cm: 100.0,
+        t_fuel_max_k: None,
+        t_clad_max_k: None,
+        t_na_max_k: None,
+        min_boil_margin_k: None,
+        z_cr_cm: None,
     })
     .and_then(|_| csv.flush())
     .map_err(|e| format!("TelemetryWriter write: {e}"))?;
@@ -471,6 +559,64 @@ pub fn run_solve_eigen_demo(out_dir: &Path) -> Result<(f64, f64, f64, f64), Stri
     )
     .map_err(|e| format!("PNG error: {e}"))?;
 
+    let iz_eigen_mid = nz / 2;
+    let eig_off = iz_eigen_mid * n2d;
+    let eig_base = mesh.base_2d();
+    write_polygon_heatmap_svg(
+        &out_dir.join("hexz_midplane_phi0_g0.svg"),
+        eig_base.points_2d(),
+        eig_base.verts_per_cell(),
+        eig_base.cell_vertices(),
+        &phi0_g0[eig_off..eig_off + n2d],
+        Some(eig_base.cell_regions()),
+        &HeatmapSpec {
+            title: "Hex-Z Midplane Fast Scalar Flux (g=0)",
+            subtitle: "3.0 GWth critical TransportSP3 eigenmode (Central MOX / Outer Blanket)",
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "phi0_g0 [n/cm^2/s]",
+            colormap: ColorMap::Viridis,
+            show_cell_edges: true,
+        },
+    )
+    .map_err(|e| format!("eigen phi0_g0 SVG heatmap: {e}"))?;
+    write_polygon_heatmap_svg(
+        &out_dir.join("hexz_midplane_adj0_g0.svg"),
+        eig_base.points_2d(),
+        eig_base.verts_per_cell(),
+        eig_base.cell_vertices(),
+        &adj0_g0[eig_off..eig_off + n2d],
+        Some(eig_base.cell_regions()),
+        &HeatmapSpec {
+            title: "Hex-Z Midplane Fast Adjoint Importance (g=0)",
+            subtitle: "Discrete transposed adjoint mode (|k_adj - k_fwd| < 1e-7)",
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "phi_adj0_g0 [a.u.]",
+            colormap: ColorMap::Plasma,
+            show_cell_edges: true,
+        },
+    )
+    .map_err(|e| format!("eigen adj0_g0 SVG heatmap: {e}"))?;
+    write_polygon_heatmap_svg(
+        &out_dir.join("hexz_midplane_power.svg"),
+        eig_base.points_2d(),
+        eig_base.verts_per_cell(),
+        eig_base.cell_vertices(),
+        &power_density[eig_off..eig_off + n2d],
+        Some(eig_base.cell_regions()),
+        &HeatmapSpec {
+            title: "Hex-Z Midplane Fission Power Density",
+            subtitle: "Normalized to 3.0 GWth total core thermal power",
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "Power [W/cm^3]",
+            colormap: ColorMap::Inferno,
+            show_cell_edges: true,
+        },
+    )
+    .map_err(|e| format!("eigen power SVG heatmap: {e}"))?;
+
     let delta_k_pcm = (adj.keff - fwd.keff) * 1.0e5;
     let beta_eff_pcm = kin.beta_eff * 1.0e5;
     write_kinetics_csv(
@@ -487,6 +633,568 @@ pub fn run_solve_eigen_demo(out_dir: &Path) -> Result<(f64, f64, f64, f64), Stri
     .map_err(|e| format!("kinetics.csv write error: {e}"))?;
 
     Ok((fwd.keff, adj.keff, kin.beta_eff, kin.lambda_gen_s))
+}
+
+fn demo_deplete_nuclide(
+    zai: u32,
+    amu: f64,
+    kappa_ev: f64,
+    sig_c: [f64; 2],
+    sig_f: [f64; 2],
+    nu: [f64; 2],
+    transmutation_branching: TransmutationBranching,
+) -> NuclideData {
+    let sig_a = [sig_c[0] + sig_f[0], sig_c[1] + sig_f[1]];
+    let sig_t = [sig_a[0] + 4.4, sig_a[1] + 5.0];
+    let nuf = [nu[0] * sig_f[0], nu[1] * sig_f[1]];
+    let sigma_inf = vec![
+        sig_t[0], sig_t[1], sig_a[0], sig_a[1], sig_c[0], sig_c[1], sig_f[0], sig_f[1], 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, nuf[0], nuf[1], sig_a[0], sig_a[1],
+    ];
+    let s0 = CsrMatrixF64 {
+        n_rows: 2,
+        n_cols: 2,
+        indptr: vec![0, 1, 3],
+        indices: vec![0, 0, 1],
+        values: vec![4.0, 0.4, 5.0],
+    };
+    let s1 = CsrMatrixF64 {
+        n_rows: 2,
+        n_cols: 2,
+        indptr: vec![0, 1, 2],
+        indices: vec![0, 1],
+        values: vec![0.4, 0.5],
+    };
+    NuclideData {
+        zai,
+        atomic_mass_amu: amu,
+        decay_lambda_s_inv: 0.0,
+        lambda_sf_s_inv: 0.0,
+        kappa_prompt_j: kappa_ev * EV_TO_JOULE * 0.96,
+        kappa_decay_j: kappa_ev * EV_TO_JOULE * 0.04,
+        kappa_capture_j: 0.0,
+        sigma_inf,
+        f_factors: vec![1.0; 5 * 2 * 2 * 2],
+        scatter_l: vec![s0, s1],
+        chi_prompt: vec![0.95, 0.05],
+        chi_delayed: vec![0.90, 0.10],
+        nu_prompt: vec![0.996 * nu[0], 0.996 * nu[1]],
+        nu_delayed: vec![0.004 * nu[0], 0.004 * nu[1]],
+        decay_branching: DecayBranching {
+            mode_id: Vec::new(),
+            target_zais: Vec::new(),
+            branching_ratios: Vec::new(),
+        },
+        transmutation_branching,
+        fission_yields: FissionYields {
+            incident_energies_ev: Vec::new(),
+            product_zais: Vec::new(),
+            indep_yields: Vec::new(),
+            cum_yields: Vec::new(),
+            sf_product_zais: Vec::new(),
+            sf_yields: Vec::new(),
+        },
+    }
+}
+
+fn demo_deplete_bundle() -> Result<NuclearDataBundle, String> {
+    let temps = vec![300.0_f64, 1200.0_f64];
+    let sqrt_t: Vec<f64> = temps.iter().map(|t| t.sqrt()).collect();
+    let sqrt_t_keys =
+        encode_strictly_ascending_f64_keys(&sqrt_t, "sqrt_t").map_err(|e| format!("{e:?}"))?;
+    let s0_asc = vec![10.0_f64, 10_000.0_f64];
+    let ln_s0: Vec<f64> = s0_asc.iter().map(|s| s.ln()).collect();
+    let ln_s0_keys =
+        encode_strictly_ascending_f64_keys(&ln_s0, "ln_s0").map_err(|e| format!("{e:?}"))?;
+    let u238 = demo_deplete_nuclide(
+        922_380,
+        238.051,
+        205.0e6,
+        [0.35, 0.80],
+        [0.05, 0.0],
+        [2.7, 2.4],
+        TransmutationBranching {
+            rx_id: vec![0],
+            target_zais: vec![942_390],
+            isomeric_ratios: vec![1.0, 1.0],
+        },
+    );
+    let pu239 = demo_deplete_nuclide(
+        942_390,
+        239.052,
+        210.0e6,
+        [0.45, 0.65],
+        [2.10, 2.40],
+        [2.95, 2.88],
+        TransmutationBranching {
+            rx_id: vec![0],
+            target_zais: vec![942_400],
+            isomeric_ratios: vec![1.0, 1.0],
+        },
+    );
+    let pu240 = demo_deplete_nuclide(
+        942_400,
+        240.054,
+        210.0e6,
+        [0.30, 0.50],
+        [0.25, 0.02],
+        [3.0, 2.8],
+        TransmutationBranching {
+            rx_id: Vec::new(),
+            target_zais: Vec::new(),
+            isomeric_ratios: Vec::new(),
+        },
+    );
+    let manifest = Manifest {
+        schema_version: "1.0.0".to_string(),
+        library_id: "DEMO-SFR-M4".to_string(),
+        sha256_provenance: "0".repeat(64),
+        bundle_sha256: "1".repeat(64),
+        njoy_version: "2016.78".to_string(),
+        openmc_version: "0.15.0".to_string(),
+        hdf5_version: "1.14.5".to_string(),
+        energy_bounds_ev: vec![1.0e7, 1.0e5, 1.0e-5],
+        num_groups: 2,
+        delayed_group_count: 1,
+        delayed_lambda_s_inv: vec![0.08],
+        legendre_order_max: 1,
+        allow_upscatter: false,
+        temperature_grid_k: temps,
+        sqrt_t_grid: sqrt_t,
+        sqrt_t_keys,
+        sigma0_grid_b_raw: s0_asc.clone(),
+        sigma0_grid_b_asc: s0_asc,
+        ln_sigma0_grid_asc: ln_s0,
+        ln_sigma0_keys: ln_s0_keys,
+        sigma0_was_reversed: false,
+        region_ids: vec!["core".to_string(), "blanket".to_string()],
+        rx_names: vec![
+            "total".into(),
+            "absorption".into(),
+            "capture".into(),
+            "fission".into(),
+            "n2n".into(),
+            "np".into(),
+            "nalpha".into(),
+            "nu_fission".into(),
+            "dest".into(),
+        ],
+        rx_ss_names: vec![
+            "total".into(),
+            "capture".into(),
+            "fission".into(),
+            "elastic".into(),
+            "p1_transport".into(),
+        ],
+        nuclide_zais: vec![922_380, 942_390, 942_400],
+    };
+    NuclearDataBundle::try_new(
+        manifest,
+        vec![1.0e-9; 4],
+        EscapeXsMetadata {
+            bell_factor: 1.2,
+            mean_chord_cm: vec![1.0; 2],
+            dancoff: vec![0.1; 4],
+            sigma_e_cm_inv: vec![0.02; 4],
+        },
+        DecayHeatMetadata {
+            alpha_h: vec![1.0],
+            lambda_h_s_inv: vec![0.01],
+        },
+        None,
+        vec![u238, pu239, pu240],
+    )
+    .map_err(|e| format!("demo bundle: {e:?}"))
+}
+
+fn pack_zone_macro_xs(
+    provider: &BondarenkoXsProvider<'_>,
+    mesh: &RzMesh,
+    chain: &[u32],
+    dens: &[Vec<f64>],
+    temps: &[f64],
+) -> Result<MacroXsField, String> {
+    let mut by_reg = Vec::with_capacity(dens.len());
+    for z in 0..dens.len() {
+        let t = vec![temps[z]; chain.len()];
+        by_reg.push(
+            provider
+                .evaluate_cell_macro_xs(z, chain, &dens[z], &t, None)
+                .map_err(|e| format!("XS zone {z}: {e:?}"))?,
+        );
+    }
+    let nc = mesh.num_cells();
+    let mut sig_t = Vec::with_capacity(nc * 2);
+    let mut sig_tr = Vec::with_capacity(nc * 2);
+    let mut sig_t2 = Vec::with_capacity(nc * 2);
+    let mut d0 = Vec::with_capacity(nc * 2);
+    let mut d2 = Vec::with_capacity(nc * 2);
+    let mut sig_a = Vec::with_capacity(nc * 2);
+    let mut nu_sig_f = Vec::with_capacity(nc * 2);
+    let mut kappa_prompt_sig_f = Vec::with_capacity(nc * 2);
+    let mut kappa_decay_sig_f = Vec::with_capacity(nc * 2);
+    let mut chi = Vec::with_capacity(nc * 2);
+    let mut chi_p = Vec::with_capacity(nc * 2);
+    let mut chi_d = Vec::with_capacity(nc * 2);
+    let mut beta_i = Vec::with_capacity(nc);
+    let mut inv_vel = Vec::with_capacity(nc * 2);
+    let mut sig_s0_cells = Vec::with_capacity(nc);
+    for &r in mesh.cell_regions() {
+        let rx = &by_reg[r];
+        sig_t.extend_from_slice(&rx.sig_t);
+        sig_tr.extend_from_slice(&rx.sig_tr);
+        sig_t2.extend_from_slice(&rx.sig_t2);
+        d0.extend_from_slice(&rx.d0);
+        d2.extend_from_slice(&rx.d2);
+        sig_a.extend_from_slice(&rx.sig_a);
+        nu_sig_f.extend_from_slice(&rx.nu_sig_f);
+        kappa_prompt_sig_f.extend_from_slice(&rx.kappa_prompt_sig_f);
+        kappa_decay_sig_f.extend_from_slice(&rx.kappa_decay_sig_f);
+        chi.extend_from_slice(&rx.chi);
+        chi_p.extend_from_slice(&rx.chi_p);
+        chi_d.extend_from_slice(&rx.chi_d);
+        beta_i.extend_from_slice(&rx.beta_i);
+        inv_vel.extend_from_slice(&rx.inv_vel);
+        sig_s0_cells.push(rx.sig_s0_cells[0].clone());
+    }
+    Ok(MacroXsField {
+        n_cells: nc,
+        n_groups: 2,
+        delayed_groups: 1,
+        sig_t,
+        sig_tr,
+        sig_t2,
+        d0,
+        d2,
+        sig_a,
+        nu_sig_f,
+        kappa_prompt_sig_f,
+        kappa_decay_sig_f,
+        chi,
+        chi_p,
+        chi_d,
+        beta_i,
+        inv_vel,
+        sig_s0_cells,
+    })
+}
+
+/// Runs a coupled 2-zone MOX core + U-238 blanket RZ `TransportSp3` burnup cycle using
+/// `CRAM-16` (`IPF`) + `CE/LI` and exports `timeseries.csv`, `breeding.csv`, SVG heatmaps, and
+/// `burnup_keff.{svg,png}` / `burnup_breeding.svg`.
+/// Returns `(k_boc, k_eoc, br_boc)`.
+pub fn run_deplete_demo(out_dir: &Path) -> Result<(f64, f64, f64), String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("create out_dir: {e}"))?;
+    let bundle = demo_deplete_bundle()?;
+    let chain = vec![922_380_u32, 942_390_u32, 942_400_u32];
+    let r_edges = vec![
+        0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0,
+    ];
+    let z_edges = vec![0.0, 12.5, 25.0, 37.5, 50.0, 62.5, 75.0, 87.5, 100.0];
+    let nr = r_edges.len() - 1;
+    let nz = z_edges.len() - 1;
+    let mut regs = Vec::with_capacity(nr * nz);
+    for iz in 0..nz {
+        for ir in 0..nr {
+            let is_core = ir < 6 && (1..7).contains(&iz);
+            regs.push(if is_core { 0 } else { 1 });
+        }
+    }
+    let mesh = RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Albedo(vec![0.0, 0.0]))
+        .map_err(|e| format!("RzMesh: {e:?}"))?;
+
+    let mut zone_vols = [0.0_f64; 2];
+    for (&r, &v) in mesh.cell_regions().iter().zip(mesh.cell_volumes()) {
+        zone_vols[r] += v;
+    }
+    let temps = [900.0_f64, 700.0_f64];
+    let p_th = 1.0e9_f64;
+    let dt_s = 30.0 * 86_400.0;
+    let n_steps = 4_usize;
+
+    let mut dens = vec![vec![0.008, 0.0022, 0.0004], vec![0.010, 0.0001, 0.0]];
+    let m_hm0 =
+        heavy_metal_mass_kg(&bundle, &chain, &zone_vols, &dens).map_err(|e| format!("{e:?}"))?;
+    let provider = BondarenkoXsProvider::new(&bundle);
+    let builder = BundleBatemanBuilder::new(
+        &bundle,
+        chain.clone(),
+        vec![0, 1],
+        vec![0, 1],
+        BatemanOptions::default(),
+    )
+    .map_err(|e| format!("BatemanBuilder: {e:?}"))?;
+    let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
+    let tol = EigenTol {
+        k_tol: 1.0e-10,
+        flux_tol: 1.0e-9,
+        fiss_tol: 1.0e-10,
+        inner_floor: 1.0e-11,
+    };
+
+    type DepleteState = (f64, Vec<Vec<f64>>, Vec<f64>);
+    let solve_state = |d: &[Vec<f64>]| -> Result<DepleteState, String> {
+        let xs = pack_zone_macro_xs(&provider, &mesh, &chain, d, &temps)?;
+        let op = neut
+            .assemble_system(&mesh, &xs)
+            .map_err(|e| format!("assemble: {e:?}"))?;
+        let sol = neut
+            .solve_eigenvalue(&op, &tol)
+            .map_err(|e| format!("eigen: {e:?}"))?;
+        let phi = normalize_power(&op, &sol.flux, p_th).map_err(|e| format!("power: {e:?}"))?;
+        let mut zf = vec![vec![0.0_f64; 2]; 2];
+        let mut cell_power = Vec::with_capacity(mesh.num_cells());
+        for (c, (&r, &v)) in mesh
+            .cell_regions()
+            .iter()
+            .zip(mesh.cell_volumes())
+            .enumerate()
+        {
+            let mut p_c = 0.0_f64;
+            for (g, zf_g) in zf[r].iter_mut().enumerate() {
+                let p0 = op.scalar_flux_at(&phi.0, g, c);
+                *zf_g += v * p0;
+                let base = c * op.n_groups + g;
+                p_c += (op.kappa_prompt_sig_f[base] + op.kappa_decay_sig_f[base]) * p0;
+            }
+            cell_power.push(p_c);
+        }
+        for (z, &zv) in zone_vols.iter().enumerate() {
+            for val in &mut zf[z] {
+                *val /= zv;
+            }
+        }
+        Ok((sol.keff, zf, cell_power))
+    };
+
+    let cfg = BurnupConfig {
+        cram: CramConfig {
+            order: CramOrder::Cram16,
+            form: CramForm::Ipf,
+            m_sub: 1,
+            clamp_negative: true,
+        },
+        coupling: DepletionCoupling::CeLi,
+        ..BurnupConfig::default()
+    };
+    let mut stepper = BurnupStepper::new(&builder, zone_vols.to_vec(), cfg)
+        .map_err(|e| format!("BurnupStepper: {e:?}"))?;
+    let mut tel = TelemetryWriter::create(out_dir.join("timeseries.csv"))
+        .map_err(|e| format!("TelemetryWriter: {e}"))?;
+    let mut breed_file = fs::File::create(out_dir.join("breeding.csv"))
+        .map_err(|e| format!("breeding.csv create: {e}"))?;
+    writeln!(
+        breed_file,
+        "t_days,bu_gwd_thm,ibg,ebg,br,br_atom,hm_mass_kg"
+    )
+    .map_err(|e| format!("breeding header: {e}"))?;
+
+    let mut keff_pts = Vec::with_capacity(n_steps + 1);
+    let mut ibg_pts = Vec::with_capacity(n_steps + 1);
+    let mut ebg_pts = Vec::with_capacity(n_steps + 1);
+    let mut br_pts = Vec::with_capacity(n_steps + 1);
+    let mut k_boc = 0.0_f64;
+    let mut k_eoc = 0.0_f64;
+    let mut br_boc = 0.0_f64;
+    let mut boc_power: Option<Vec<f64>> = None;
+    let mut eoc_power: Option<Vec<f64>> = None;
+
+    for step in 0..=n_steps {
+        let (keff, zf, cell_power) = solve_state(&dens)?;
+        let micro_0 = provider
+            .evaluate_cell_shielded_micro_xs(0, &chain, &dens[0], &[temps[0]; 3], None)
+            .map_err(|e| format!("micro0: {e:?}"))?;
+        let micro_1 = provider
+            .evaluate_cell_shielded_micro_xs(1, &chain, &dens[1], &[temps[1]; 3], None)
+            .map_err(|e| format!("micro1: {e:?}"))?;
+        let bm = compute_breeding_metrics(
+            &bundle,
+            &chain,
+            &[ZoneKind::Core, ZoneKind::Blanket],
+            &zone_vols,
+            &dens,
+            &[micro_0, micro_1],
+            &zf,
+            &BreedingWeights::default(),
+        )
+        .map_err(|e| format!("breeding: {e:?}"))?;
+        let t_s = (step as f64) * dt_s;
+        let t_days = t_s / 86_400.0;
+        let bu = specific_burnup_gwd_per_thm(p_th * t_s, m_hm0).map_err(|e| format!("{e:?}"))?;
+        let m_hm = heavy_metal_mass_kg(&bundle, &chain, &zone_vols, &dens)
+            .map_err(|e| format!("{e:?}"))?;
+        if step == 0 {
+            k_boc = keff;
+            br_boc = bm.br;
+            boc_power = Some(cell_power.clone());
+        }
+        k_eoc = keff;
+        eoc_power = Some(cell_power);
+        keff_pts.push((t_days, keff));
+        ibg_pts.push((t_days, bm.ibg));
+        ebg_pts.push((t_days, bm.ebg));
+        br_pts.push((t_days, bm.br));
+
+        tel.write_row(&TelemetryRow {
+            t_s,
+            k_eff: keff,
+            rho_pcm: (1.0 - 1.0 / keff) * 1.0e5,
+            power_rel: 1.0,
+            t_fuel_max_k: None,
+            t_clad_max_k: None,
+            t_na_max_k: None,
+            min_boil_margin_k: None,
+            z_cr_cm: None,
+        })
+        .map_err(|e| format!("TelemetryRow: {e}"))?;
+        writeln!(
+            breed_file,
+            "{t_days:.6},{bu:.6},{:.8},{:.8},{:.8},{:.8},{m_hm:.6}",
+            bm.ibg, bm.ebg, bm.br, bm.br_atom
+        )
+        .map_err(|e| format!("breeding row: {e}"))?;
+
+        if step < n_steps {
+            let boc_eval = FluxEvaluation {
+                zone_fluxes: zf,
+                k_eff: keff,
+                poison_worth_pcm: None,
+                power_w: Some(p_th),
+            };
+            let mut cb = |d: &[Vec<f64>]| match solve_state(d) {
+                Ok((k_eff, zone_fluxes, _)) => Ok(FluxEvaluation {
+                    zone_fluxes,
+                    k_eff,
+                    poison_worth_pcm: None,
+                    power_w: Some(p_th),
+                }),
+                Err(msg) => Err(atome_data::SolverErr::NonConverged(msg)),
+            };
+            let stats = stepper
+                .step_with_boc_eval(&temps, &mut dens, dt_s, Some(boc_eval), &mut cb)
+                .map_err(|e| format!("burnup step {step}: {e:?}"))?;
+            if stats.clamp_warning {
+                eprintln!(
+                    "warning: CRAM relative clamped density {:.3e} exceeded 1e-10 threshold at step {step} ({} zones)",
+                    stats.max_rel_clamped, stats.clamp_warning_count
+                );
+            }
+        }
+    }
+
+    write_line_chart_svg(
+        &out_dir.join("burnup_keff.svg"),
+        "MOX + Blanket SFR Depletion k_eff(t)",
+        "Time [EFPD]",
+        "k_eff",
+        &keff_pts,
+    )
+    .map_err(|e| format!("SVG error: {e}"))?;
+    write_multi_line_chart_svg(
+        &out_dir.join("burnup_breeding.svg"),
+        "Cycle Breeding Gain & Ratio Evolution",
+        "Time [EFPD]",
+        "Breeding Metric [-]",
+        &[
+            LineSeriesSpec {
+                label: "BR = 1+IBG+EBG",
+                color: "#1d4ed8",
+                points: &br_pts,
+            },
+            LineSeriesSpec {
+                label: "EBG (Blanket)",
+                color: "#059669",
+                points: &ebg_pts,
+            },
+            LineSeriesSpec {
+                label: "IBG (Core)",
+                color: "#dc2626",
+                points: &ibg_pts,
+            },
+        ],
+    )
+    .map_err(|e| format!("breeding SVG error: {e}"))?;
+    write_line_chart_png(
+        &out_dir.join("burnup_keff.png"),
+        "MOX + Blanket SFR Depletion k_eff(t)",
+        "Time [EFPD]",
+        "k_eff",
+        &keff_pts,
+    )
+    .map_err(|e| format!("PNG error: {e}"))?;
+
+    if let Some(ref p_boc) = boc_power {
+        write_rz_heatmap_svg(
+            &out_dir.join("rz_boc_power_heatmap.svg"),
+            mesh.r_edges(),
+            mesh.z_edges(),
+            p_boc,
+            &HeatmapSpec {
+                title: "RZ Power Density at BOC (0 EFPD)",
+                subtitle: "1.0 GWth MOX Core + Depleted U-238 Radial/Axial Blanket",
+                x_label: "r [cm]",
+                y_label: "z [cm]",
+                colorbar_label: "Power [W/cm^3]",
+                colormap: ColorMap::Inferno,
+                show_cell_edges: true,
+            },
+        )
+        .map_err(|e| format!("BOC heatmap SVG error: {e}"))?;
+    }
+    if let Some(ref p_eoc) = eoc_power {
+        write_rz_heatmap_svg(
+            &out_dir.join("rz_eoc_power_heatmap.svg"),
+            mesh.r_edges(),
+            mesh.z_edges(),
+            p_eoc,
+            &HeatmapSpec {
+                title: "RZ Power Density at EOC (120 EFPD)",
+                subtitle: "Pu-239 breeding shifts power into radial/axial blankets",
+                x_label: "r [cm]",
+                y_label: "z [cm]",
+                colorbar_label: "Power [W/cm^3]",
+                colormap: ColorMap::Inferno,
+                show_cell_edges: true,
+            },
+        )
+        .map_err(|e| format!("EOC heatmap SVG error: {e}"))?;
+    }
+
+    Ok((k_boc, k_eoc, br_boc))
+}
+
+fn strip_non_report_artifacts(dir: &Path) -> Result<(), String> {
+    for sub in ["hexz", "rz"] {
+        let p = dir.join(sub);
+        if p.exists() {
+            fs::remove_dir_all(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+        }
+    }
+    for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("png") {
+            fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Generates clean lightweight `.svg` and `.csv` report assets across `viz_demo`,
+/// `eigen_demo`, and `deplete_demo` into `out_dir` for `docs/main_results.typ`.
+pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
+    let viz_dir = out_dir.join("viz_demo");
+    let eig_dir = out_dir.join("eigen_demo");
+    let dep_dir = out_dir.join("deplete_demo");
+
+    run_viz_demo(&viz_dir)?;
+    run_solve_eigen_demo(&eig_dir)?;
+    run_deplete_demo(&dep_dir)?;
+
+    strip_non_report_artifacts(&viz_dir)?;
+    strip_non_report_artifacts(&eig_dir)?;
+    strip_non_report_artifacts(&dep_dir)?;
+    Ok(())
 }
 
 pub fn run() -> ExitCode {
@@ -594,9 +1302,43 @@ pub fn run() -> ExitCode {
                 }
             }
         }
+        "deplete-demo" => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("usage: atome-cli deplete-demo <out_dir>");
+                return ExitCode::from(2);
+            };
+            match run_deplete_demo(Path::new(dir)) {
+                Ok((k_boc, k_eoc, br_boc)) => {
+                    println!(
+                        "deplete-demo ok: k_boc={k_boc:.8} k_eoc={k_eoc:.8} br_boc={br_boc:.6} -> {dir}"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("deplete-demo error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "report-assets" => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("usage: atome-cli report-assets <out_dir>");
+                return ExitCode::from(2);
+            };
+            match run_report_assets(Path::new(dir)) {
+                Ok(()) => {
+                    println!("report-assets exported to {dir}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("report-assets error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo)"
+                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | report-assets)"
             );
             ExitCode::from(2)
         }
@@ -641,6 +1383,15 @@ mod tests {
         assert!(svg.contains("<svg") && svg.contains("</svg>"));
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(csv.starts_with("t_s,k_eff,rho_pcm"));
+        for hm in [
+            "hexz_midplane_phi0.svg",
+            "hexz_midplane_phi2.svg",
+            "rz_phi0_heatmap.svg",
+            "rz_phi2_heatmap.svg",
+        ] {
+            let s = fs::read_to_string(dir.join(hm)).expect(hm);
+            assert!(s.contains("<svg") && s.contains("</svg>") && s.contains("<linearGradient"));
+        }
 
         fs::remove_dir_all(&dir).expect("cleanup viz demo dir");
     }
@@ -683,7 +1434,52 @@ mod tests {
         assert!(svg.contains("<svg") && svg.contains("</svg>"));
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(csv.starts_with("k_fwd,k_adj,delta_k_pcm,beta_eff_pcm,lambda_gen_s,total_power_w"));
+        for hm in [
+            "hexz_midplane_phi0_g0.svg",
+            "hexz_midplane_adj0_g0.svg",
+            "hexz_midplane_power.svg",
+        ] {
+            let s = fs::read_to_string(dir.join(hm)).expect(hm);
+            assert!(s.contains("<svg") && s.contains("</svg>") && s.contains("<linearGradient"));
+        }
 
         fs::remove_dir_all(&dir).expect("cleanup solve-eigen-demo dir");
+    }
+
+    #[test]
+    fn deplete_demo_runs_coupled_burnup_and_exports_viz() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "atome_cli_deplete_demo_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let (k_boc, k_eoc, br_boc) = run_deplete_demo(&dir).expect("deplete-demo succeeds");
+        assert!(k_boc > 0.0 && k_eoc > 0.0 && br_boc > 0.5);
+
+        let ts_csv = fs::read_to_string(dir.join("timeseries.csv")).expect("timeseries.csv");
+        let breed_csv = fs::read_to_string(dir.join("breeding.csv")).expect("breeding.csv");
+        let svg = fs::read_to_string(dir.join("burnup_keff.svg")).expect("burnup_keff.svg");
+        let png = fs::read(dir.join("burnup_keff.png")).expect("burnup_keff.png");
+
+        assert!(ts_csv.starts_with("t_s,k_eff,rho_pcm"));
+        assert!(breed_csv.starts_with("t_days,bu_gwd_thm,ibg,ebg,br,br_atom,hm_mass_kg"));
+        assert_eq!(breed_csv.lines().count(), 6);
+        assert!(svg.contains("<svg") && svg.contains("</svg>"));
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        for f in [
+            "burnup_breeding.svg",
+            "rz_boc_power_heatmap.svg",
+            "rz_eoc_power_heatmap.svg",
+        ] {
+            let s = fs::read_to_string(dir.join(f)).expect(f);
+            assert!(s.contains("<svg") && s.contains("</svg>"));
+        }
+
+        fs::remove_dir_all(&dir).expect("cleanup deplete-demo dir");
     }
 }

@@ -19,12 +19,13 @@ jobs:
             | tar -xJ --strip-components=1 -C /usr/local/bin typst-x86_64-unknown-linux-musl/typst
           typst --version
 
-      - name: Compile Typst specifications into export/
+      - name: Compile Typst specifications & simulation report into export/
         shell: bash
         run: |
           mkdir -p export
           typst compile docs/main_physics.typ export/main_physics.pdf
           typst compile docs/main_numerics.typ export/main_numerics.pdf
+          typst compile docs/main_results.typ export/main_results.pdf
 
       - name: Upload compiled PDFs
         uses: actions/upload-artifact@v4

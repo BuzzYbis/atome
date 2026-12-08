@@ -1,10 +1,21 @@
-# Code Review — Implementation Audit (Milestones M0–M3)
+# Code Review — Implementation Audit (Milestone M4: CRAM Depletion & Burnup Coupling)
 
-**Scope:** Adversarial review of the full current **Atome** implementation across `service_a/` (OxCaml ENDF-6, GENDF, SPH, and HDF5 bundle pipeline), `service_b/` (`atome-kernel`, `atome-data`, `atome-io`, `atome-mesh`, `atome-neutronics`, `atome-viz`, `atome-cli`, plus M4/M5 stubs `atome-depletion` and `atome-th`), CI/CD ([scripts/ci.sh](../scripts/ci.sh), [.github/workflows/ci.yml](../.github/workflows/ci.yml)), and project documentation (~20,375 LOC total), evaluated against `ATOME-SPEC-01`, `ATOME-SPEC-02`, and [ROADMAP.md](ROADMAP.md).
+**Scope:** Adversarial review of the Milestone 4 implementation against [ROADMAP.md](ROADMAP.md#L169-L182), `ATOME-SPEC-01` §4 ([04_depletion.typ](sections_physics/04_depletion.typ)) and `ATOME-SPEC-02` §4 ([04_depletion_solver.typ](sections_numerics/04_depletion_solver.typ)):
 
-**Ledger Continuity Note:**
-- The closed specification review ledger (`REV-001`–`REV-055`, all `Status: Closed`) resides in [REVIEW_SPEC.md](REVIEW_SPEC.md).
-- The previous pruned M0/M1 status ledger (closing initial findings `CR-A01`–`CR-A13`, `CR-B01`–`CR-B03`, `CR-K01`–`CR-K04`, `CR-X01`–`CR-X06`) is superseded by this full M0–M3 implementation audit. External gate `EXT-M1-01` and environment note `ENV-M0-01` are retained and updated in Section 8.
+- `atome-kernel`: [bateman.rs](../service_b/crates/atome-kernel/src/bateman.rs) (`C9`, 262 LOC), [cram_ctrl.rs](../service_b/crates/atome-kernel/src/cram_ctrl.rs) (`C10`, 113 LOC), and the new Kani harnesses in [lib.rs](../service_b/crates/atome-kernel/src/lib.rs#L992-L1028).
+- `atome-depletion` (2,664 LOC of source): [bateman.rs](../service_b/crates/atome-depletion/src/bateman.rs), [cram.rs](../service_b/crates/atome-depletion/src/cram.rs), [sparse_lu.rs](../service_b/crates/atome-depletion/src/sparse_lu.rs), [c64.rs](../service_b/crates/atome-depletion/src/c64.rs), [coupling.rs](../service_b/crates/atome-depletion/src/coupling.rs), [metrics.rs](../service_b/crates/atome-depletion/src/metrics.rs), and [lib.rs](../service_b/crates/atome-depletion/src/lib.rs). Tests: [m4_depletion.rs](../service_b/crates/atome-depletion/tests/m4_depletion.rs) (1,506 LOC, 7 tests).
+- `atome-neutronics`: `ShieldedMicroXs` and `evaluate_cell_shielded_micro_xs` in [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L811) (+173 LOC).
+- `atome-cli`: `deplete-demo` ([lib.rs](../service_b/crates/atome-cli/src/lib.rs#L700-L1168)).
+
+**Snapshot:** Uncommitted working tree on `main` (HEAD `52d86c4`), 2026-12-08 around 21:45 CET. The `atome-depletion` sources were last modified at 21:22, before every test and probe below. A parallel session was editing other files during this review:
+- CLI `report-assets`, `docs/main_results.typ` and `docs/results/`;
+- `atome-viz` heatmaps;
+- CI scripts;
+- the test and proof counts in README, ROADMAP and OVERVIEW.
+
+Those edits are out of scope, except for `deplete-demo` and the M4 status claims.
+
+**Ledger note:** The M0–M3 implementation audit (`IMP-*`) remains in git history (`git show HEAD:docs/REVIEW.md`). The spec ledger is [REVIEW_SPEC.md](REVIEW_SPEC.md). This file tracks M4 only: `M4-Mxx` (Major), `M4-mxx` (Minor), `M4-Nxx` (Nit).
 
 ---
 
@@ -12,291 +23,319 @@
 
 | Check | Result | Observed Details |
 |---|---|---|
-| `dune build && dune runtest && dune build @fmt` (`service_a`, local `5.4.0+ox` switch) | **PASS** | `15/15` tests passed (`11` Alcotest unit/integration + `4` QCheck properties); `@fmt` clean |
-| `cargo test --workspace` (`service_b`, pinned `nightly-2026-08-03`) | **PASS** | `44/44` tests passed (`12` `atome-kernel`, `2` `atome-data`, `4` `atome-io`, `3` `atome-mesh`, `17` `atome-neutronics`, `3` `atome-viz`, `3` `atome-cli` incl. `cross_language`) |
-| `cargo clippy --workspace --all-targets -- -D warnings` (`service_b`) | **PASS** | `0` warnings across all crates and test targets |
-| `cargo fmt --all -- --check` (`service_b`) | **FAIL** | Exit code `1`; `19/33` `.rs` files fail `rustfmt` (~117 KiB formatting diff) |
-| `cargo creusot --replay -p atome-kernel` (`service_b`) | **PASS** | `Proved (80 files)` (`80/80` `proof.json` sessions tracked under [service_b/verif/](../service_b/verif), `0` `#[trusted]` / `admit` / `unknown` / `timeout`) |
-| `cargo kani -p atome-data && cargo kani -p atome-kernel` (`service_b`) | **FAIL / 0 HARNESSES** | `kani-verifier 0.68.0` (`CBMC 6.11.0`) reports `No proof harnesses (functions with #[kani::proof]) were found to verify`, despite `cfg(kani)` declared in [Cargo.toml](../service_b/Cargo.toml#L26) |
-| Pure/IO crate graph (`cargo tree`), 1-line `main` invariant, Zero Python, Zero forbidden legacy mentions | **PASS** | All `6` pure crates have `0` IO/`serde`/`sha2`/`hdf5`/`plotters` deps; `unsafe` confined strictly to [hdf5.rs](../service_b/crates/atome-io/src/hdf5.rs#L18-L265); `0` `.py` files; `1`-line delegators in [main.ml](../service_a/bin/main.ml#L1) & [main.rs](../service_b/crates/atome-cli/src/main.rs#L1-L3) |
+| `cargo test -p atome-depletion` (debug, then `--release --locked`) | **PASS** | `7/7` (0.47 s debug; 0.06 s release, re-run at 21:44 on the current tree) |
+| `cargo test --workspace` | **PASS** (at 21:27) | `63/63`. README and ROADMAP now say `64` after the parallel CLI edits; not re-run on the moving tree |
+| `cargo fmt -p atome-depletion -p atome-kernel -- --check` | **PASS** | Clean |
+| `cargo clippy -p atome-depletion --all-targets --locked -- -D warnings` | **PASS** | `0` warnings |
+| `cargo creusot --replay -p atome-kernel` | **PASS** | `Proved (95 files)`, including the 9 new `bateman` and 4 `cram_ctrl` sessions under [service_b/verif/](../service_b/verif) |
+| `cargo kani -p atome-kernel --harness check_bateman_clamp_f64 --harness check_cram_substep_f64` | **PASS** | `2/2` harnesses; `0/321` and `0/297` checks failed (Kani 0.68.0, CBMC 6.11.0). The other 23 harnesses were not re-run |
+| CRAM coefficient audit: exact rational arithmetic on the stored constants, 422 points over z ∈ {0} ∪ [−10¹⁵, −10⁻⁶] | **PASS** | See [§7](#7-verified-correct-no-change-needed) |
+| Scratch probe crate (path dependencies on the M4 crates, built outside the repo) | **5 probes** | P1–P5, see [§9](#9-reproduction-notes-scratch-probes) |
 
 ---
 
-## 2. Executive Summary & Milestone Gate Matrix
+## 2. Executive Summary & M4 Gate Matrix
 
-The algebraic core of M2 and M3 (FVM-SP3/P1 discretization, exact discrete transpose $M^T/F^T$, FGMRES with 2×2 Block `IC(0)`, kinetics/perturbation formulas, Creusot `C1`–`C8` replay, pure/IO separation, and TOCTOU/HDF5 hardening in Rust) is structurally sound. However, the audit uncovered **10 Critical**, **20 Major**, **14 Minor**, and **8 Nit** findings — notably: CI breakage on GitHub Actions, missing Kani harnesses, real `JEFF-3.3`/`OpenMC` blockers in `service_a` (including `FEND` early-exit dropping all `MF=3`/`5`/`6` cross-sections, a broken SPH fixed-point update, and missing OpenMC tally volume normalization), `p1_transport` cross-language contract drift, floating-point hex vertex splitting, Krylov–Schur block-sorting corruption, Wielandt shift-backoff bypass, and relaxed 2D buckling verification gates.
+The numerical core of M4 is sound and carefully built:
 
-| Milestone / Area | Local Status | Open Findings Summary |
+- CRAM-14 and CRAM-16 in both IPF and PFD forms, with correct constants.
+- A Gilbert–Peierls complex sparse LU, with each pole's factorization reused across substeps.
+- A correctly weighted fourth-order commutator-free Magnus integrator (CF4) under the CE/LI and LE/QI predictor-corrector schemes.
+- Clean handling of spontaneous fission (SF), isomeric branching and fission-yield interpolation in the Bateman assembly.
+- `C9` validators guarding every assembled and combined matrix.
+
+The probes confirm CRAM-16 per-nuclide accuracy of ≤ 2.6e-15 on the stiffness-10¹² chain. They also confirm coupled convergence orders of **1.98** (CE/LI) and **3.00** (LE/QI) at N = 16→32.
+
+The defects sit in the physics bookkeeping on top of that core, and in the gates:
+
+- LFP mode overcounts lumped fission-product production by about 2.5× ([M4-M01](#m4-maj-01)).
+- The breeding ratio comes out as **−0.05 at BOL** for any explicit U-239/Np-239 chain ([M4-M02](#m4-maj-02)).
+- Automatic poison substepping skips start-up, yet turns a 30-day thermal step into **720 flux solves** ([M4-M03](#m4-maj-03)).
+- Two roadmap gates are checked by tests that cannot fail for the property the roadmap states ([M4-M04](#m4-maj-04)).
+
+**Totals: 0 Critical, 4 Major, 10 Minor, 3 Nit.** M4 should not be labelled "verified" until the four Major findings are closed ([M4-m10](#m4-min-10)).
+
+| M4 Item (ROADMAP) | Evidence | Status |
 |---|---|---|
-| **M0** (Specs, Closures, Scaffold, CI, Creusot) | **Partial (CI Broken / Kani Regressed)** | GitHub Actions broken ([IMP-C01](#imp-c01), [IMP-C02](#imp-c02)); missing `fmt`/`clippy` CI gates & path-patched `Cargo.lock` ([IMP-M18](#imp-m18)); `0/27` Kani harnesses ([IMP-M08](#imp-m08)); `why3find` timeout risk ([IMP-m12](#imp-m12)) |
-| **M1** (`service_a`, `atome-data`, `atome-io`, `xs.rs`) | **Local Synthetic Pass / Blocked for Real JEFF-3.3 & OpenMC** | `FEND` early exit ([IMP-C03](#imp-c03)), SPH equation & OpenMC volume bugs ([IMP-C04](#imp-c04), [IMP-C05](#imp-c05)), OCaml C-stub GC UAF ([IMP-C06](#imp-c06)), `p1_transport` mismatch ([IMP-C07](#imp-c07)), `AWR`/partial-fission/`LISO`/OOM/absorption/fixture gaps ([IMP-M01](#imp-m01)–[IMP-M07](#imp-m07)), plus `EXT-M1-01` |
-| **M2** (`atome-mesh`, `sp3.rs`, `atome-viz`, `C4`–`C6`) | **Implemented with Open Defects** | Hex float vertex crack ([IMP-C08](#imp-c08)), `VTK_WEDGE` winding ([IMP-M09](#imp-m09)), `C4`/`C6` proof & rational test gaps ([IMP-M08](#imp-m08)), missing SP3/PCG/expansion/VTU validation ([IMP-M10](#imp-m10)–[IMP-M13](#imp-m13)), `charts.rs` & Robin MMS gaps ([IMP-m06](#imp-m06)–[IMP-m08](#imp-m08)) |
-| **M3** (`eigen.rs`, `krylov.rs`, `C7`, `C8`, `solve-eigen-demo`) | **Implemented with Open Defects** | Schur sort corruption ([IMP-C09](#imp-c09)), Wielandt backoff bypass ([IMP-C10](#imp-c10)), QR zero-cluster stall ([IMP-M14](#imp-m14)), adjoint `.max(1e-7)` clamp ([IMP-M15](#imp-m15)), slice validation ([IMP-M16](#imp-m16)), relaxed 2D buckling `1e-5` gate ([IMP-M17](#imp-m17)) |
-| **M4 / M5** (`atome-depletion`, `atome-th`) | **Stubs Only (Not Started)** | Trait stubs only (`31` LOC & `30` LOC); `0` tests and no `C9`–`C13` kernels yet (consistent with M4/M5 not yet started) |
+| Bateman matrix from `NuclearDataBundle`; SF yields; σ_dest kept separate from Σ_a | Builder test covers: λ_SF not double counted, 0.75/0.25 isomeric split, ln(E) yield weight 0.5, zero-density daughters shielded | **Done**, with open [M4-M01](#m4-maj-01), [M4-m02](#m4-min-02), [M4-m03](#m4-min-03) |
+| Substepped CRAM-14/16 (`IPF` default, `PFD` option), cached LU, `rayon` | Constants verified (§7); LU reused across `m_sub`; rayon output = sequential to < 1e-14 | **Done**; ordering reuse partial ([M4-m07](#m4-min-07)) |
+| AMD/COLAMD ordering | Custom minimum-degree ordering (clique cap 48); beats natural ordering in the test | **Deviation** ([M4-m07](#m4-min-07)) |
+| CE/LI and LE/QI predictor-corrector | CF4 weights correct; coupled to the M3 SP3 solver; LE/QI falls back to CE/LI after `reset_history` | **Done** |
+| Xe/Sm chains | Te/I/Xe and Nd/Pm/Sm chains; cumulative yields auto-selected for reduced chains | **Done** |
+| Automatic > 50 pcm poison substepping | Triggered on the poison worth present at BOC; estimator ignores zone volumes | **Not to spec** ([M4-M03](#m4-maj-03)) |
+| Lumped LFP mode | Cumulative yields summed along decay chains; mapping keyed by product only | **Defective** ([M4-M01](#m4-maj-01)) |
+| IBG, EBG, BR, Bu | Bu and HM mass correct; fissile production counted at precursor decay | **Defective at BOL** ([M4-M02](#m4-maj-02)) |
+| Gate: 3-nuclide chain < 1e-12 ‖N(0)‖₂, extended precision, stiffness 10¹² | Test passes against an `f64` closed form; the norm metric cannot see the stiff nuclide (P1) | **Partial** ([M4-M04](#m4-maj-04)) |
+| Gate: I-135/Xe-135 post-shutdown peaking < 1e-8 | CRAM-16 < 1e-12; CRAM-14 < 1e-8 | **Pass** |
+| Gate: closed chain < 1e-13 over 10⁷ s; HM ≈ 1.05 g/MWd | CRAM run on a hand-written 4×4 generator, not an assembled chain; HM within 5 % | **Partial** ([M4-M04](#m4-maj-04)) |
+| Gate: CE/LI O(Δt²) and LE/QI O(Δt³), coupled with M3 | Passes; the CE/LI check passes by a 0.01 margin; P5 measures 1.98 and 3.00 | **Pass**, fragile threshold ([M4-m05](#m4-min-05)) |
+| `C9` (`bateman`) | Index validators proven and used; N_k ≥ 0 and clamp accounting proven on `Real`; `f64` clamp Kani-checked for n = 2 | **Pass with caveat** ([M4-m08](#m4-min-08)) |
+| `C10` (`cram_ctrl`) | Counting model and a `Real` lemma; the `f64` guard is Kani-checked | **Pass with caveat** ([M4-m08](#m4-min-08)) |
 
 ---
 
-## 3. Critical Findings (`IMP-C01` – `IMP-C10`)
+## 3. Critical Findings
 
-- **IMP-C01 · Critical · CI/CD · GitHub Actions `service-b` job panics on `cross_language` test**
-  - **Component & Lines:** [.github/workflows/ci.yml](../.github/workflows/ci.yml#L95-L118), [cross_language.rs](../service_b/crates/atome-cli/tests/cross_language.rs#L44-L68)
-  - **Evidence & Impact:** The `service-b` job runs on an isolated `ubuntu-latest` runner with only `libhdf5-dev pkg-config` + Rust, then runs `cargo test --workspace`. [cross_language.rs](../service_b/crates/atome-cli/tests/cross_language.rs#L44-L68) unconditionally spawns `opam exec ... dune exec atome_service_a` or `dune exec atome_service_a` with `.expect("spawn dune exec")`. Because `service-b` has neither OCaml/`dune` nor a built `service_a` binary artifact, `cargo test --workspace` panics on CI (`NotFound`).
-  - **Fix:** Upload the compiled `atome_service_a` executable from `service-a` (or run `cross_language` in a combined integration job where both toolchains exist), and allow `cross_language.rs` to consume a prebuilt binary path via an environment variable when present.
-
-- **IMP-C02 · Critical · CI/Verification · GitHub Actions Creusot step invokes nonexistent `cargo creusot setup` and omits toolchain components**
-  - **Component & Lines:** [.github/workflows/ci.yml](../.github/workflows/ci.yml#L119-L125)
-  - **Evidence & Impact:** Line `122` installs only `cargo-creusot` (omitting `creusot-rustc`, `why3`, `why3find`, `alt-ergo`, `z3`, `cvc5`, and Creusot's Why3 prelude). Line `123` then runs `cargo creusot setup --no-interactive || cargo creusot setup`. On the pinned `cargo-creusot 0.14.0-dev`, `setup` is not a subcommand (`doc`, `new`, `init`, `clean`, `why3`, `config`, `version`, `help` only) and `--no-interactive` is rejected; the fallback treats `setup` as a `why3find` pattern in repo root without `Cargo.toml` and fails.
-  - **Fix:** Install the full matching Creusot release/commit binaries (`cargo-creusot`, `creusot-rustc`), `why3`, `why3find`, SMT provers (`alt-ergo`, `z3`, `cvc5`), and initialize `cargo creusot config` cleanly before running `cargo creusot --replay -p atome-kernel`.
-
-- **IMP-C03 · Critical · Service A ENDF/GENDF · `gendf.ml` aborts `scan_section` on `FEND` (`MF=0, MT=0`), dropping all `MF=3`/`5`/`6` data on real NJOY2016 files**
-  - **Component & Lines:** [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L223-L226); masked by [mini_4g.gendf](../service_a/test/fixtures/mini_4g.gendf#L7-L8)
-  - **Evidence & Impact:** Line `223` terminates `scan_section` on `c.mat <> mat || (c.mf = 1 && c.mt = 451) || (c.mf = 0 && c.mt = 0)`. In authentic NJOY2016 `GROUPR` GENDF tapes, every ENDF file (`MF=1`, `MF=3`, `MF=5`, `MF=6`) ends with a standard `FEND` record (`MAT=mat, MF=0, MT=0`), while temperature blocks end with `MEND` (`MAT=0, MF=0, MT=0`). Terminating at the `FEND` right after `MF=1/MT=451` causes `gendf.ml` to skip **100%** of `MF=3`, `MF=5`, and `MF=6` sections on real NJOY output. [mini_4g.gendf](../service_a/test/fixtures/mini_4g.gendf#L113-L114) omitted intra-block `FEND` cards, hiding the bug.
-  - **Fix:** Remove `|| (c.mf = 0 && c.mt = 0)` from the termination predicate (`c.mat <> mat` already stops at `MEND`/`TEND`, and `c.mf = 1 && c.mt = 451` stops at the next temperature block), so line `225` (`else if c.mt = 0 || c.mf = 0`) skips `FEND`/`SEND` properly; add real `FEND` cards to fixtures.
-
-- **IMP-C04 · Critical · Service A SPH · `Sph.solve_sph_fixed_point` solves the wrong fixed-point equation and diverges on absorbers**
-  - **Component & Lines:** [sph.ml](../service_a/lib/atome_bundle/sph.ml#L385-L404)
-  - **Spec Reference:** `ATOME-SPEC-01` Eqs. (3.8)–(3.9) ([03_nuclear_data.typ](sections_physics/03_nuclear_data.typ#L50-L54))
-  - **Evidence & Impact:** `compute_sph_from_flux_ratios` ([sph.ml](../service_a/lib/atome_bundle/sph.ml#L308-L356)) already computes the complete Selengut factor $\mu_{m,g}^{(k+1)} = (\bar\phi^{\text{ref}}_{m,g} / \bar\phi^{\text{hom},(k)}_{m,g}) (\sum V \bar\phi^{\text{hom},(k)} / \sum V \bar\phi^{\text{ref}})$. Line `394` then multiplies by `cur_mu`: `cur_mu.(i) *. ratio_mu.(i)`. Any fixed point `next_mu == cur_mu` therefore forces `ratio_mu == 1`, enforcing $\bar\phi^{\text{hom}}(\mu^*) \propto \bar\phi^{\text{ref}}$ instead of reaction-rate equivalence $\mu^* \bar\phi^{\text{hom}} \propto \bar\phi^{\text{ref}}$. On absorbing control rods where smaller $\mu$ increases $\bar\phi^{\text{hom}}$, multiplying by `cur_mu` drives $\mu \to 0$. Uncovered by any test in `service_a/test/`.
-  - **Fix:** Replace `cur_mu.(i) *. ratio_mu.(i)` with direct fixed-point update `ratio_mu.(i)` (optionally damped by relaxation $\omega \in (0, 1]$) and add a 2-region absorbing supercell fixed-point test.
-
-- **IMP-C05 · Critical · Service A SPH · `Sph.sph_from_openmc_statepoint` uses OpenMC volume-integrated `flux` tallies ($V_m \bar\phi_m$) without dividing by `region_vols`**
-  - **Component & Lines:** [sph.ml](../service_a/lib/atome_bundle/sph.ml#L191-L195), [sph.ml](../service_a/lib/atome_bundle/sph.ml#L425-L446); masked by [test_service_a.ml](../service_a/test/test_service_a.ml#L637-L731)
-  - **Spec Reference:** `ATOME-SPEC-01` Eq. (3.9) ([03_nuclear_data.typ](sections_physics/03_nuclear_data.typ#L53))
-  - **Evidence & Impact:** OpenMC cell `flux` tallies store track-length volume-integrated values $\int_{V_m}\phi\,dV = V_m \bar\phi_m$. `sph_from_openmc_statepoint` passes raw tally means directly to `compute_sph_from_flux_ratios` without dividing by `region_vols.(m)`. Comparing two OpenMC statepoints weights Selengut normalization by $V_m^2 \bar\phi_m$, while pairing an OpenMC reference tally with a deterministic cell-averaged `hom_flux` distorts $\mu_{m,g}$ by $V_m$ (~239× on the emitted B4C/MOX supercell). The synthetic test in [test_service_a.ml](../service_a/test/test_service_a.ml#L637-L731) wrote cell-averaged flux instead of $V_m \bar\phi_m$, masking the unit mismatch.
-  - **Fix:** Divide OpenMC `flux` tally means by `region_vols.(m)` inside `sph_from_openmc_statepoint` before calling `compute_sph_from_flux_ratios`, and update the synthetic OpenMC test fixture to emit true $V_m \bar\phi_m$.
-
-- **IMP-C06 · Critical · Service A FFI · Use-after-GC dangling `const char *path` pointer in `hdf5_stubs.c`**
-  - **Component & Lines:** [hdf5_stubs.c](../service_a/lib/atome_bundle/hdf5_stubs.c#L173-L215), [hdf5_stubs.c](../service_a/lib/atome_bundle/hdf5_stubs.c#L237-L261), [hdf5_stubs.c](../service_a/lib/atome_bundle/hdf5_stubs.c#L273-L368)
-  - **Evidence & Impact:** `caml_atome_h5_read_f64_shaped`, `caml_atome_h5_read_i64_flat`, and `caml_atome_h5_read_strings` cache `const char *path = String_val(v_path);` (a raw OCaml-heap pointer) before calling GC-triggering allocators (`caml_alloc_tuple`, `caml_ba_alloc`, `caml_alloc`). If a minor GC or heap compaction moves `v_path`, `CAMLparam` updates `v_path` but **not** `path`, causing `fail_with_path(..., path)` on error paths to dereference a dangling pointer (undefined behavior / segfault).
-  - **Fix:** Never hold `String_val(v_path)` across OCaml allocations; extract `String_val(v_path)` only immediately at the `fail_with_path` call site (or pass `v_path` directly to a helper taking `value`).
-
-- **IMP-C07 · Critical · Cross-Language XS · Mismatch on `f_factors["p1_transport"]` contract and unshielded `P2`/`P3` scattering in `xs.rs`**
-  - **Component & Lines:** [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L826-L832), [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L913-L922), [collapse.ml](../service_a/lib/atome_bundle/collapse.ml#L170-L195), [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L600-L632)
-  - **Spec Reference:** `ATOME-SPEC-01` Eq. (2.4), `ATOME-SPEC-02` Sec. 6.3 ([06_api_software.typ](sections_numerics/06_api_software.typ#L154-L155))
-  - **Evidence & Impact:** Service A defines `p1_transport` as the self-shielding ratio of the *full* transport XS, $(\sigma_{t1}(T,\sigma_0)-\sigma_{s1,\text{out}}(T,\sigma_0))/(\sigma_{t1}^\infty-\sigma_{s1,\text{out}}^\infty)$. Rust ([xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L606-L626)) instead multiplies only `scatter_l[1]` by `fp1` and subtracts from `ft * sigma_t_inf`. For isotropic scatterers (`s1 = 0`), `fp1` is ignored; for anisotropic scatterers (`Na-23`, `Fe-56`), the formula disagrees with `gendf.ml`, and when `fp1 > ft` under forward scattering, `raw_tr` can go negative and clamp to `1e-12` ($D_0 \to 3.3\times 10^{11}\;\text{cm}$). Similarly, [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L611-L628) subtracts *unshielded* `scatter_l[2]`/`scatter_l[3]` diagonals from *self-shielded* `sig_t`, risking negative `raw_t2`/`raw_t3` clamping ($D_2 \to 2.6\times 10^{11}\;\text{cm}$) in deep resonances.
-  - **Fix:** Standardize one exact contract between Service A and Rust (e.g., either store $\sigma_{\text{tr}}^\infty$ in HDF5 and scale by `fp1`, or define the `p1` f-factor strictly as $\sigma_{s1,\text{out}}/\sigma_{s1,\text{out}}^\infty$ and use `fel`/`fp1` consistently on $P_2/P_3$ scattering).
-
-- **IMP-C08 · Critical · `atome-mesh` · Floating-point vertex quantization silently splits shared hex corners into internal boundary cracks**
-  - **Component & Lines:** [hex.rs](../service_b/crates/atome-mesh/src/hex.rs#L39-L57), [hex.rs](../service_b/crates/atome-mesh/src/hex.rs#L156-L232)
-  - **Evidence & Impact:** `quantize_pt` interns hex/triangle corners via `((p[0] * 1.0e9).round() as i64, (p[1] * 1.0e9).round() as i64)`. At ordinary SFR pitches (reproduced directly at `pitch_cm = 19.0702`), hex `(0,0)` corner 0 evaluates to `x = 11.0101851035000013` (`11010185104`) while adjacent hex `(1,0)` corner 4 evaluates to `x = 11.0101851034999960` (`11010185103`). Straddling the `.5` rounding boundary splits the shared vertex, causing `edge_map` to emit **two interior `FaceKind::Boundary` faces** (an unphysical vacuum/albedo crack inside the core) while `validate_topology()` still returns `Ok(())`.
-  - **Fix:** Replace floating-point quantization with exact integer triangular-lattice vertex coordinates `(iu, iv): (i64, i64)` in basis `e1 = (s/k, 0)`, `e2 = (s/(2k), sqrt(3)*s/(2k))` (exact integer arithmetic for both `Hex1` and `Tri(k)`).
-
-- **IMP-C09 · Critical · `atome-neutronics` (M3) · `sort_schur_descending` corrupts 2×2 complex Schur blocks and omits `(1,2)`/`(2,2)` swaps**
-  - **Component & Lines:** [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1634-L1668)
-  - **Evidence & Impact:** `swapped` at line `1640` is a pass-level boolean initialized once per outer loop, while lines `1658-1662` advance `i` via `if swapped { i += 1; } else { i += sz1; }`. Once *any* swap happens earlier in a pass, every later unswapped 2×2 block (`sz1 == 2`) advances by `1` instead of `2`, placing `i` onto the middle of the 2×2 block. `schur_block_score(t, i)` then misclassifies the half-block as `1x1`; a subsequent `swap_1x1_schur` mixes row/column `i` with `i+1`, injecting fill below the subdiagonal and corrupting the Schur form `A Q = Q T`. Additionally, `(1,2)` and `(2,2)` swaps are omitted ([eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1649-L1657)).
-  - **Fix:** Track a per-step `did_swap` boolean (advancing `i += 1` only when `did_swap` is true, otherwise `i += sz1`) and implement `(1,2)` and `(2,2)` real Schur block swaps with unit tests containing mixed 1×1 and complex 2×2 blocks.
-
-- **IMP-C10 · Critical · `atome-neutronics` (M3) · Wielandt dynamic shift backoff is bypassed when GMRES fails near $k_s \approx k_1$ or indefinite $k_s < k_1$**
-  - **Component & Lines:** [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L783-L841), [krylov.rs](../service_b/crates/atome-neutronics/src/krylov.rs#L677-L710)
-  - **Evidence & Impact:** `C8` (`wielandt_shift_f64`) only prevents $k_s = k^{(m)}$; when $k^{(m)}$ approaches $k_1$ from below, $k_s$ can land near $k_1$ (making $M - \frac{1}{k_s} F$ nearly singular) or below $k_1$ (indefinite). When `gmres_matrix_free(...)` at [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L814-L823) hits a singular Hessenberg pivot or fails to converge in `8` restarts, the `?` operator at line `823` immediately aborts `solve_wielandt`, never reaching the dynamic shift-raising backoff at lines `833-840`.
-  - **Fix:** `match gmres_matrix_free(...)` so `Err(SolverErr::NonConverged(_))` triggers the shift-raising backoff loop (and falls back to an unshifted power sweep if `attempts` exhausts).
+None.
 
 ---
 
-## 4. Major Findings (`IMP-M01` – `IMP-M20`)
+## 4. Major Findings (`M4-M01` – `M4-M04`)
 
-### 4.1 Service A, `atome-io`, `atome-data` & Cross-Language (`xs.rs`)
-
-- **IMP-M01 · Major · Service A GENDF · Stores ENDF `AWR` ($m/m_n$) as `atomic_mass_amu` (~0.87% mass error)**
-  - **Component & Lines:** [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L1085), [pipeline.ml](../service_a/lib/atome_bundle/pipeline.ml#L675); Spec [06_api_software.typ](sections_numerics/06_api_software.typ#L149)
-  - **Evidence & Impact:** ENDF/GENDF header `C2 = AWR` is atomic weight ratio $m / m_n$, not unified atomic mass units (`u`). Storing `b0.awr` directly under `atomic_mass_amu` introduces a ~0.87% systematic error (`2.02 u` on `U-235`), biasing heavy-metal inventory and `MWd/tHM` burnup.
-  - **Fix:** Multiply `b0.awr` by `1.00866491595` (CODATA neutron mass in amu) when populating `atomic_mass_amu`.
-
-- **IMP-M02 · Major · Service A GENDF · Mishandles `JEFF-3.3` partial fission (`MT=19,20,21,38`), `(n,3n)` (`MT=17`), and threshold-zero `f_factors`**
-  - **Component & Lines:** [external_decks.ml](../service_a/lib/atome_bundle/external_decks.ml#L83), [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L812), [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L848-L878), [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L946-L967)
-  - **Evidence & Impact:** `external_decks.ml` emits `6/` (all `MF=6` matrices). On `JEFF-3.3` actinides (`U-235`, `U-238`, `Pu-239`), NJOY `GROUPR` outputs partial fission matrices (`MT=19, 20, 21, 38`) and `(n,3n)` (`MT=17`, multiplicity 3). Lines `812` and `946` only exclude `mt <> 18`, summing partial fission matrices into `scatter_l`/`s1_outscatter` while line `967` omits `+ 2 * sig_n3n`, corrupting $l=0$ diagonal closure and potentially tripping `validate.ml:511`. Additionally, `compute_f` (`864-878`) errors whenever `sig_inf > 0` at $T_0$ and `sig_val == 0` at another $(T,\sigma_0)$ (common near thresholds).
-  - **Fix:** Exclude `MT=19, 20, 21, 38` from scattering matrices, include `MT=17` multiplicity (`+ 2 * sig_n3n`) in $l=0$ closure, and define explicit handling for threshold-zero `(T, sigma0)` cells.
-
-- **IMP-M03 · Major · Service A ENDF/Pipeline · Hardcoded `liso = 0` collides metastable actinides (`Am-242m`); missing multi-block/multi-nuclide grid equality checks**
-  - **Component & Lines:** [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L154), [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L753-L775), [mf1_mt458.ml](../service_a/lib/atome_endf/mf1_mt458.ml#L35), [pipeline.ml](../service_a/lib/atome_bundle/pipeline.ml#L420-L421), [pipeline.ml](../service_a/lib/atome_bundle/pipeline.ml#L716-L721)
-  - **Evidence & Impact:** Unlike [mf8_mt454_459.ml](../service_a/lib/atome_endf/mf8_mt454_459.ml#L14-L37), `gendf.ml` and `mf1_mt458.ml` hardcode `liso = 0`, colliding `Am-242m` (`952421`) into `Am-242g` (`952420`) despite Spec 02 requiring `Am-241(n,g)Am-242/Am-242m`. Moreover, `gendf.ml` takes `energy_bounds_ev`/`sigma0_b` only from the highest-T block (`sorted.(0)`) without checking cross-temperature grid equality, and `pipeline.ml` adopts `g0`'s grids without verifying identical grid values across nuclides.
-  - **Fix:** Parse `LISO` from ENDF/GENDF `MF=1/MT=451` (following `LISO` offset rules) and enforce exact grid equality across temperature blocks and across all nuclides in `pipeline.ml`.
-
-- **IMP-M04 · Major · Service A FFI · Unchecked integer overflow, silent `i32`/`u8` truncation, handle leaks on OCaml exceptions, and deprecated HDF5 API in `hdf5_stubs.c` / `hdf5.ml`**
-  - **Component & Lines:** [hdf5_stubs.c](../service_a/lib/atome_bundle/hdf5_stubs.c#L13-L19), [hdf5_stubs.c](../service_a/lib/atome_bundle/hdf5_stubs.c#L79-L89), [hdf5_stubs.c](../service_a/lib/atome_bundle/hdf5_stubs.c#L313-L377), [hdf5.ml](../service_a/lib/atome_bundle/hdf5.ml#L77-L99)
-  - **Evidence & Impact:** (1) `write_dataset` computes `expected *= (size_t)d` without overflow checking (risking OOB reads past `ba->data`) and truncates `Wosize_val(v_dims)` to `int`; (2) `hdf5.ml` `Int32.of_int` and `u32`/`u8` setters silently wrap out-of-range OCaml ints; (3) OCaml allocations inside `caml_atome_h5_read_*` can raise `Out_of_memory`/`Invalid_argument` while HDF5 handles (`dset`, `space`, `ftype`, `mtype`) and `rbuf` are live, leaking all of them; (4) `H5Tis_variable_str(ftype)` ignores `< 0` errors; (5) line `344` calls `H5Dvlen_reclaim` (deprecated in HDF5 2.x in favor of `H5Treclaim`); (6) `static int silenced` and unserialized `libhdf5` calls are not OCaml-5 domain-safe.
-  - **Fix:** Add checked `size_t` multiplication + OCaml range checks in `hdf5.ml`, allocate/close HDF5 handles in deterministic C-only scopes before OCaml heap allocation (or copy via C buffers before raising), check `is_vlen < 0`, switch to `H5Treclaim`, and serialize `libhdf5` behind a mutex.
-
-- **IMP-M05 · Major · `atome-io` · Unbounded `manifest.legendre_order_max` causes OOM abort / overflow panic before validation**
-  - **Component & Lines:** [lib.rs](../service_b/crates/atome-io/src/lib.rs#L246-L257), [lib.rs](../service_b/crates/atome-io/src/lib.rs#L460-L462)
-  - **Evidence & Impact:** `Vec::with_capacity(manifest.legendre_order_max + 1)` executes *before* `NuclearDataBundle::try_new` runs validation, and `normalize_manifest` never bounds `legendre_order_max`. A crafted `< 64 KiB` `manifest.json` with `usize::MAX` overflows `+ 1` (panic in debug / `0` in release), and a large value (`1e12`) aborts on OOM. Line `246` also reads all of `manifest.json` via `std::fs::read` before checking `MAX_MANIFEST_BYTES`.
-  - **Fix:** Validate `manifest.legendre_order_max <= MAX_LEGENDRE_ORDER` (e.g. `16`) in `normalize_manifest`, and read `manifest.json` using `File::open` + `.take(MAX_MANIFEST_BYTES as u64 + 1)`.
-
-- **IMP-M06 · Major · `atome-neutronics` (`xs.rs`) · Drops `MT=104..117` absorption when `MT=101` is used and misses `sph_mu`/density/`flux_weight`/ZAI validation**
-  - **Component & Lines:** [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L340-L364), [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L423-L441), [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L540-L543), [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L589), [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L620-L632)
-  - **Evidence & Impact:** (1) When Service A fills `absorption` from `MT=101 + MT=18` ([gendf.ml](../service_a/lib/atome_endf/gendf.ml#L788-L790)), `xs.rs` ignores `absorption` and recomputes `fc*capture + ff*fission + np + nalpha`, dropping `(n,d)/(n,t)/(n,3He)/(n,2alpha)` (`MT=104..106, 108..117`) from `sig_a` and pushing them into elastic scattering `raw_diag_k`; (2) `sph_mu = Some(&[0.0, ...])` is accepted and produces `0.0 / 0.0 = NaN`; (3) negative/`NaN` densities silently drop to `0.0`; (4) all-zero `flux_weight` yields all-zero `chi`/`chi_p`/`chi_d`/`beta_i`; (5) duplicate ZAIs self-shield against themselves.
-  - **Fix:** Include any excess `absorption - (capture + fission + np + nalpha)` residual in `sig_a`, and return `Err(SolverErr::InvalidInput)` on non-finite/non-positive `sph_mu`, negative/`NaN` densities, zero-sum `flux_weight`, or duplicate ZAIs.
-
-- **IMP-M07 · Major · M1 Testing · Inauthentic fixtures and cross-language blind spots hide M1 defects**
-  - **Component & Lines:** [mini_4g.gendf](../service_a/test/fixtures/mini_4g.gendf), [test_service_a.ml](../service_a/test/test_service_a.ml#L637-L731), [cross_language.rs](../service_b/crates/atome-cli/tests/cross_language.rs#L80-L202)
-  - **Evidence & Impact:** `mini_4g.gendf` omits `FEND`, `P2`/`P3`, `MT=17`, `MT=19..21,38`, and `MT=101`. `test_service_a.ml` never tests `solve_sph_fixed_point` and emits cell-averaged OpenMC tallies instead of $V_m\bar\phi_m$. [cross_language.rs](../service_b/crates/atome-cli/tests/cross_language.rs#L80-L202) only runs `emit-synthetic-{2g,ecco33,b10}` (all with `zero_csr` for `P1`–`P3` and empty decay/transmutation/NFY/SFY/SPH/LFP/metastables), never exercises `build-from-endf`, checks `1e-13` vs. ROADMAP `1e-15` at line `99`, and asserts `two_group_kinf` against the identical formula on `xs_2g`.
-  - **Fix:** Upgrade fixtures to genuine ENDF/NJOY/OpenMC conventions (with `FEND`, partial fission, `(n,3n)`, `MT=101`, `V*phi` tallies, `LISO=1`) and add a `cross_language` test driven by `build-from-endf` covering `P1`–`P3`, decay/transmutation/NFY/SFY/SPH/`LFP`.
-
-### 4.2 Milestone 2: `atome-kernel`, `atome-mesh`, `sp3.rs` & `atome-viz`
-
-- **IMP-M08 · Major · Formal Verification · `0/27` Kani `f64` harnesses present; Creusot `C4`/`C6` proof-strength and rational-test gaps**
-  - **Component & Lines:** [Cargo.toml](../service_b/Cargo.toml#L26), [graph.rs](../service_b/crates/atome-kernel/src/graph.rs#L85-L96), [marshak.rs](../service_b/crates/atome-kernel/src/marshak.rs#L39-L67), [marshak.rs](../service_b/crates/atome-kernel/src/marshak.rs#L89-L96), [marshak.rs](../service_b/crates/atome-kernel/src/marshak.rs#L138-L207), [lib.rs](../service_b/crates/atome-kernel/src/lib.rs#L243-L246)
+<a id="m4-maj-01"></a>
+- **M4-M01 · Major · Bateman/LFP · LFP mode overcounts lumped fission-product production (cumulative yields summed along decay chains)**
+  - **Component & Lines:** [bateman.rs](../service_b/crates/atome-depletion/src/bateman.rs#L83-L104) (`should_use_cumulative_yield`; `is_lfp_zai(product_zai) → true` at [L94](../service_b/crates/atome-depletion/src/bateman.rs#L94)); `resolve_target` at [L187-L194](../service_b/crates/atome-depletion/src/bateman.rs#L187-L194); yield selection at [L294-L303](../service_b/crates/atome-depletion/src/bateman.rs#L294-L303); option docs at [L37-L42](../service_b/crates/atome-depletion/src/bateman.rs#L37-L42).
+  - **Spec Reference:** LFP mode, [04_depletion.typ](sections_physics/04_depletion.typ#L58): lumps "constructed from cumulative yields (MF=8/MT=459) to preserve macroscopic capture per fission", actinide-specific (`LFP_U235`, `LFP_U238`, `LFP_Pu239`, `LFP_Pu241`).
   - **Evidence & Impact:**
-    1. **Kani regression:** `cfg(kani)` is enabled in workspace lints, yet `cargo kani` finds **0** harnesses across all `27` `f64` evaluators (`25` in `closures.rs` + `2` in `marshak.rs`) and `atome-data`.
-    2. **Tautological C4 expansion lemma:** `expansion_preserves_mesh_graph` assumes `owners_after == owners_before && neighbors_after == neighbors_before` (pure congruence) rather than connecting to `RzMesh`/`HexZMesh::apply_expansion` which rebuild `faces`.
-    3. **Incomplete C6 PSD postcondition:** `marshak_wh_sym_psd` checks `wh11 >= 0 && wh11*wh22 - wh12*wh21 >= 0` but omits `wh22 >= 0` (at reflective `gamma == 0`, `wh11 == 0` allows `diag(0, -1)` under that predicate alone).
-    4. **Unbridged factored vs. unfactored Marshak:** Creusot proves unfactored `adj(K)*(gamma*B)` while `marshak_surface_matrix_f64` evaluates `gamma*B + gamma^2*det(B)*diag(s2, s0)` with no equivalence lemma; exact-rational unit test in [lib.rs](../service_b/crates/atome-kernel/src/lib.rs#L244-L245) checks only `h[0][0]` against `Rat`, skipping `h[0][1]`, `h[1][0]`, `h[1][1]`.
-    5. **Inconsistent Marshak overflow handling:** Thick cells (`s0 * s2 > f64::MAX`) return `Err(NonConverged)` in `marshak_surface_matrix_f64` even though `H -> diag(1/s0, 1/s2)` is finite, while `marshak_p1_robin_f64` returns `Ok(0.0)`.
-  - **Fix:** Restore/add Kani `#[kani::proof]` harnesses for all `atome-kernel::closures`, `marshak`, and `atome-data` float kernels (checking `Inf`, `NaN`, subnormal/overflow edge cases); add `wh22 >= 0` and factored-form equivalence to `marshak.rs`; test all 4 entries of `H` against `Rat`; connect `expansion_preserves_mesh_graph` to actual mesh builder postconditions.
+    - When `lfp_mapping` routes a raw fission-product ZAI into an LFP, `resolve_target` returns the LFP ZAI. `should_use_cumulative_yield(LFP)` then returns `true`, so the **cumulative** yield of every mapped product is added to the LFP row.
+    - A cumulative yield counts the same fragment once for each member of its decay chain.
+    - Probe P2 uses the repo test's own A = 135 yields (independent/cumulative): Te-135 0.032/0.032, I-135 0.029/0.061, Xe-135 0.002/0.063. Mapping all three into one LFP gives **0.156 LFP atoms per fission**, against **0.063** fragments actually born (×2.48). With `auto_poison_cumulative = false` the result is the correct 0.063.
+    - With full ENDF yield sets (4–6 members per mass chain), the LFP inventory and its capture would be inflated 3–5×.
+    - The repo test sets cumulative = independent for its LFP-mapped I-135 ([m4_depletion.rs](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L826-L828)), so it cannot detect this.
+    - `lfp_mapping: HashMap<u32, u32>` is keyed by product ZAI only. It therefore cannot send U-235 fragments to `LFP_U235` and Pu-239 fragments to `LFP_Pu239`, as the spec requires.
+  - **Fix:**
+    - For LFP-mapped products, use **independent** yields. Their sum equals the fragments born, and decays between mapped members become self-loops, which the `dst_row != j` check already skips. Alternatively, use cumulative yields only for chain-terminal (stable) members.
+    - Key the mapping per parent actinide: `(parent ZAI, product ZAI) → LFP`.
+    - Add a test with cumulative ≠ independent yields asserting that the LFP yield equals 2 minus the independent yields of tracked products.
 
-- **IMP-M09 · Major · `atome-mesh` / `atome-viz` · Inverted `VTK_WEDGE` (cell type 13) bottom-face winding for VTK ≤ 9.6 / ParaView 5.x**
-  - **Component & Lines:** [hex.rs](../service_b/crates/atome-mesh/src/hex.rs#L693-L733), [vtk.rs](../service_b/crates/atome-viz/src/vtk.rs#L275-L287)
-  - **Evidence & Impact:** `HexZMesh::export_vtk_geometry` emits `[bot + v0, bot + v1, bot + v2, top + v0, top + v1, top + v2]` with CCW `verts`. While `VTK_HEXAGONAL_PRISM` (`16`) matches the VTK spec (bottom normal points toward top), classic `VTK_WEDGE` (`13`) in VTK ≤ 9.6 / ParaView 5.x requires bottom `(0,1,2)` RHR normal to point *away* from `(3,4,5)` (CW in XY). CCW bottom triangles yield inward face normals and negative cell volumes in ParaView 5.x for all `672`/`252` wedges emitted by `viz-demo` and `solve-eigen-demo`.
-  - **Fix:** Swap vertices 1 and 2 on both faces of `VTK_WEDGE` (`[bot+v0, bot+v2, bot+v1, top+v0, top+v2, top+v1]`) and document VTK ≤ 9.6 compatibility.
+<a id="m4-maj-02"></a>
+- **M4-M02 · Major · Breeding metrics · Fissile production is credited at precursor decay, so BOL breeding metrics are wrong for explicit U-239/Np-239 chains**
+  - **Component & Lines:** [metrics.rs](../service_b/crates/atome-depletion/src/metrics.rs#L144-L186): production is counted only for decays into weighted fissile daughters, or transmutations whose direct target is fissile.
+  - **Spec Reference:** `eq:breeding-gain` / `eq:breeding-ratio` ([04_depletion.typ](sections_physics/04_depletion.typ#L35-L39)), Waltar convention; Superphénix BR ≈ 1.15–1.24.
+  - **Evidence & Impact:**
+    - Pu-239 production is credited only through `λ_Np239 · N_Np239`. U-238 (n,γ) → U-239 has weight 0.
+    - Fresh fuel has N_Np239 = 0, so fissile production is zero at BOL.
+    - Probe P4 uses an explicit chain U-238 → U-239 → Np-239 → Pu-239 with the repo test's core/blanket data:
+      - **BOL:** IBG = −1.048, EBG = 0.000, **BR = −0.048**.
+      - **After 30 d** (Np-239 at equilibrium): IBG = −0.377, EBG = +0.574, BR = 1.198.
+      - U-238 captures / R_fiss,tot are 0.667 (core) and 0.575 (blanket) at both times; crediting them gives BR ≈ 1.19 at BOL.
+    - The metric also lags any composition change by the Np-239 half-life (2.36 d), for example in blanket assemblies after reload.
+    - The repo test and `deplete-demo` both use a direct U-238(n,γ) → Pu-239 proxy ([m4_depletion.rs](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L794), [cli lib.rs](../service_b/crates/atome-cli/src/lib.rs#L717-L719)), which hides the problem. Real explicit-mode bundles (the production default) carry U-239 and Np-239.
+  - **Fix:**
+    - Credit production when atoms enter the short-lived precursor group of a fissile nuclide. Propagate weights back through decays with T½ below a cutoff (e.g. 30 d): w_eff(Np-239) = w(Pu-239), w_eff(U-239) = w_eff(Np-239).
+    - Count precursor losses other than decay as destruction, and stop crediting the precursor decay itself.
+    - State the convention in the spec.
+    - Add a test asserting that BR from an explicit precursor chain at BOL matches BR at precursor equilibrium within 1e-3.
 
-- **IMP-M10 · Major · `atome-neutronics` (`sp3.rs`) · Missing positivity/finiteness validation for XS, `B_z^2`, and `MmsFlux` RHS**
-  - **Component & Lines:** [sp3.rs](../service_b/crates/atome-neutronics/src/sp3.rs#L106-L135), [sp3.rs](../service_b/crates/atome-neutronics/src/sp3.rs#L154-L372), [hex.rs](../service_b/crates/atome-mesh/src/hex.rs#L110-L116)
-  - **Spec Reference:** `ATOME-SPEC-01` ([02_neutronics.typ](sections_physics/02_neutronics.typ#L67-L72), Proof P1a requires $\Sigma_r > 0, \Sigma_{t2} > 0$), `ATOME-SPEC-02` ([01_discretization.typ](sections_numerics/01_discretization.typ#L28))
-  - **Evidence & Impact:** `validate_xs_for_mesh` validates only slice lengths — omitting `d0 > 0`, `d2 > 0`, `sig_t2 > 0`, `sig_r >= 0`, finiteness, `volumes.len() == n_cells`, and `sig_s0_cells[i].validate(...)` (malformed CSR panics in `diag_entry`). `d0_i == d0_j == 0.0` produces `NaN` in harmonic transmissibility (`202-203`, `319`); `Hex2dMesh::new` allows negative `axial_buckling_sq` (`Some(-10.0)`); `MmsFlux` does not reject `NaN`/`Inf` RHS entries.
-  - **Fix:** Enforce full finiteness and physical positivity checks inside `validate_xs_for_mesh`, `Hex2dMesh::new` (`bz2 >= 0.0`), and `MmsFlux` assembly.
+<a id="m4-maj-03"></a>
+- **M4-M03 · Major · Burnup coupling · Automatic Xe/Sm substepping fires on the wrong condition, and its estimator is not a core-wide worth**
+  - **Component & Lines:** estimator in [coupling.rs](../service_b/crates/atome-depletion/src/coupling.rs#L409-L459) (reaction rates at [L444](../service_b/crates/atome-depletion/src/coupling.rs#L444)); trigger at [L520-L541](../service_b/crates/atome-depletion/src/coupling.rs#L520-L541).
+  - **Spec Reference:** [04_depletion_solver.typ](sections_numerics/04_depletion_solver.typ#L70): above 50 pcm of poison worth, use "fine 1–2 h predictor-corrector substeps **during initial start-up or power ramps**".
+  - **Evidence & Impact:**
+    1. **Start-up is missed.** The trigger uses the worth present at BOC. Fresh fuel has Xe = Sm = 0, so the estimate is 0 pcm and no substeps are taken during the very transient the spec targets. Probe P3: a fresh-fuel 2-day step gives `0.0 pcm`, 1 substep.
+    2. **Steady state explodes in cost.** At Xe/Sm equilibrium the worth stays above 50 pcm permanently, so every long step is cut into 2-h pieces. Probe P3: a 30-day step gives `4982.8 pcm`, **360 substeps and 720 neutronics solves** (instead of 2).
+    3. **The estimator is not a worth.**
+       - It sums reaction-rate densities N·σ·φ (per cm³) over zones with no zone volumes, so a small zone weighs as much as a large one.
+       - It treats σ_dest, which includes fission and (n,2n), as absorption.
+       - It returns 1e5 × an absorption fraction, not a Δρ.
+       - It cannot detect power ramps, because power normalization happens inside the callback.
+    4. **The estimator is never exercised.** The only test injects `poison_worth_pcm: Some(250.0)` ([m4_depletion.rs](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L724)), and `deplete-demo` passes `Some(0.0)` ([cli lib.rs](../service_b/crates/atome-cli/src/lib.rs#L1061)).
+  - **Fix:**
+    - Decide *whether* fine substeps apply from the **equilibrium** poison worth (from N_Xe^eq = (γ_I + γ_Xe) Σ_f φ / (λ_Xe + σ_Xe φ), and likewise for Sm), not the instantaneous one.
+    - Decide *when* from events: start-up, power change, or `reset_history`. Apply fine substeps only within a transient window (about 3 × T½(Xe), 30–50 h), then return to macro steps.
+    - Add zone volumes to the estimator, and either compute an importance-weighted worth or rename the result to an absorption fraction.
+    - Add tests with `poison_worth_pcm: None` covering start-up, equilibrium and a power ramp.
 
-- **IMP-M11 · Major · `atome-neutronics` (`sp3.rs`) · PCG solver defects: incomplete 2×2 SPD guard, off-by-one `rz_old` breakdown check, and unvalidated matrix panic**
-  - **Component & Lines:** [sp3.rs](../service_b/crates/atome-neutronics/src/sp3.rs#L379-L559)
-  - **Evidence & Impact:** (1) `solve_sp3_pcg` checks `!det.is_finite() || det <= 0.0` at line `402` without checking `b[0] <= 0.0`, accepting negative-definite blocks `[-1, 0; 0, -1]`; (2) both `solve_sp3_pcg` (`456`) and `solve_p1_pcg` (`544`) compute `rz_new = dot(&r, &z)` and check `rz_old <= 0.0` instead of `rz_new <= 0.0`, executing a corrupted step before aborting; (3) neither validates `mat.validate(...)` on entry, allowing panics on malformed public `Bsr2x2MatrixF64`/`CsrMatrixF64` fields, and `NaN` RHS returns `NonConverged` instead of `InvalidInput`.
-  - **Fix:** Validate `mat.validate(...)` and `!b_norm.is_finite()`, require `b[0] > 0.0 && det > 0.0`, check `rz_old <= 0.0` before the loop, and check `rz_new <= 0.0` immediately after computing it.
-
-- **IMP-M12 · Major · `atome-mesh` · `apply_expansion` lacks post-scaling validation and can silently misalign `RzMesh` boundary conditions**
-  - **Component & Lines:** [rz.rs](../service_b/crates/atome-mesh/src/rz.rs#L255-L300), [hex.rs](../service_b/crates/atome-mesh/src/hex.rs#L355-L385), [hex.rs](../service_b/crates/atome-mesh/src/hex.rs#L642-L691)
-  - **Evidence & Impact:** If `cold_r_edges[0] > 0.0` and `1.0 + eps_r` underflows scaled `r_edges[0]` to `0.0`, `RzMesh::build_geometry` omits the `nz` inner radial boundary faces, silently shifting `existing_bcs` onto wrong faces. None of the three mesh types validates post-expansion finite positive edges/volumes/areas or calls `validate_topology()`. `Hex2dMesh::apply_expansion` (`355`) also ignores `_eps_z` without checking `NaN` or `<= -1.0`.
-  - **Fix:** Validate `eps_r`/`eps_z` consistently across all three meshes (`> -1.0 && is_finite()`), check strictly ascending finite edges and positive volumes/areas after scaling, preserve/verify boundary face count invariance, and assert `validate_topology()?`.
-
-- **IMP-M13 · Major · `atome-viz` · VTU writer lacks `NaN`/`Inf`, vertex-count, `Int32` bounds, and duplicate-field validation and buffers large meshes in RAM**
-  - **Component & Lines:** [vtk.rs](../service_b/crates/atome-viz/src/vtk.rs#L65-L203), [vtk.rs](../service_b/crates/atome-viz/src/vtk.rs#L231-L267)
-  - **Evidence & Impact:** `validate_vtu_inputs` omits `.is_finite()` checks on `points`, `field.values`, and `timestep` (writing literal `NaN`/`inf` into XML), does not verify `offset - prev_offset` against `VtkCellType` (`Triangle=3`, `Polygon>=3`, `Quad=4`, `Wedge=6`, `HexagonalPrism=12`), omits `<= i32::MAX` checks despite emitting `type="Int32"`, and allows duplicate field names. `write_vtu` builds the entire XML document in a single heap `String` (with underestimated initial capacity) and writes giant unwrapped lines.
-  - **Fix:** Add finiteness, `VtkCellType` arity, `i32::MAX`, and unique-name validation; stream VTU XML via `BufWriter<File>` with bounded line wrapping.
-
-### 4.3 Milestone 3: Eigenvalue, Krylov, Adjoint & Kinetics
-
-- **IMP-M14 · Major · `atome-neutronics` (M3) · `real_schur_qr` stalls on zero-eigenvalue clusters of rank-deficient $M^{-1} F$ and silently returns unconverged Schur factors**
-  - **Component & Lines:** [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1378-L1522), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L982), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1036), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1535), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1679)
-  - **Evidence & Impact:** Since $\text{rank}(F) \le N_{\text{fissile\_cells}}$, $M^{-1} F$ has a zero-eigenvalue cluster whenever `m_sub > rank(F)`. Line `1395` sets deflation scale `s = (h[l-1][l-1].abs() + h[l][l].abs()).max(1e-30)` instead of falling back to `||H||`, so `~1e-16` subdiagonal noise around zero blocks fails to deflate against `eps * s ~ 1e-32`, exhausting `max_qr_iters = 80 * n` on every restart and returning `Ok((q, h))` unconverged (`1463`). Four inconsistent subdiagonal thresholds appear across `eigen.rs` (`eps * .max(1e-30)`, `1e-12 * .max(1e-30)`, `== 0.0`, `1e-12 * .max(1.0)`).
-  - **Fix:** Use LAPACK `DLAHQR`-style deflation (`|h[l][l-1]| <= eps * max(s, ||H||)`), return `Err(SolverErr::NonConverged)` if `iters == max_qr_iters`, and unify subdiagonal detection with one helper.
-
-- **IMP-M15 · Major · `atome-neutronics` (M3) · `solve_adjoint` uses `.max(1.0e-7)` instead of `.min(1.0e-7)`, defeating Verification Mode `< 1e-12`**
-  - **Component & Lines:** [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1105-L1139), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L884), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1015)
-  - **Spec Reference:** `ATOME-SPEC-02` Ch. 2 & Ch. 7 ([07_verification.typ](sections_numerics/07_verification.typ#L18-L24)), [ROADMAP.md](ROADMAP.md#L166)
-  - **Evidence & Impact:** Line `1125` enforces `(sol.keff - kf).abs() >= (tol.k_tol * 10.0).max(1.0e-7)`. Under `EigenTol::verification()` (`k_tol = 1e-13`), this loosens the `< 1e-12` Verification Mode adjoint gate to `1e-7`; under loose caller `k_tol = 1e-5`, it widens to `1e-4` (violating mandatory `< 1e-7`). Also `solve_adjoint` checks `sol.residual >= 1e-8` while `solve_wielandt`/`solve_krylov_schur_modes` accept `res <= 1e-8`, creating a boundary reject at `res == 1e-8`.
-  - **Fix:** Change line `1125` to `.min(1.0e-7)` and align the adjoint residual bound (`< (eff_tol.fiss_tol * 10.0).min(1.0e-8)`).
-
-- **IMP-M16 · Major · `atome-neutronics` (M3) · Missing length/compatibility validation in `compute_kinetics_params` & `exact_perturbation_rho`**
-  - **Component & Lines:** [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1172-L1233), [krylov.rs](../service_b/crates/atome-neutronics/src/krylov.rs#L31-L33)
-  - **Evidence & Impact:** Neither function verifies `phi_adj.0.len() == op.total_dof()`, nor does `exact_perturbation_rho` verify `op0` and `op_pert` share `(mode, n_cells, n_groups)`. If `phi_adj0.0.len() > op0.total_dof()`, line `1230` (`fp_p[i]`) **panics out of bounds**; if shorter, `dot()` silently truncates via `.zip()`.
-  - **Fix:** Explicitly validate vector lengths against `total_dof()` and operator shape equality up front, returning `Err(SolverErr::InvalidInput)` on mismatch.
-
-- **IMP-M17 · Major · M3 Tests · Relaxes ROADMAP 2D cylinder buckling `< 1e-6` gate by 10× and leaves key M3 paths untested**
-  - **Component & Lines:** [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L2222), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L2322-L2337), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L2403-L2415)
-  - **Spec Reference:** [ROADMAP.md](ROADMAP.md#L164-L166)
-  - **Evidence & Impact:** 2D cylinder P1 and SP3 Richardson buckling checks (`2326`, `2334`) pass `< 1.0e-5` instead of ROADMAP's `< 10^{-6}` gate; 3-group upscatter $k_\infty$ (`2222`) relaxes `< 1e-12` to `< 1e-11`. Untested M3 paths include: `solve_adjoint` with `allow_upscatter: true`, `solve_adjoint` in `DiffusionP1`, Wielandt shift backoff (`attempts > 0`), Krylov–Schur multi-restart & complex 2×2 sorting & `n_modes >= 3`, `Hex2D` ($B_z^2$) solves, and `exact_perturbation_rho` with `d0`/`d2`/`sig_s0` perturbations (`2403-2415` perturbs `sig_tr` without updating `d0`).
-  - **Fix:** Refine the 2D cylinder Richardson sequence (`32x32 -> 64x64`) to meet `< 1e-6`, tighten upscatter $k_\infty$ to `< 1e-12`, and add tests for all missing M3 paths.
-
-### 4.4 CI, GPU-Readiness & Documentation
-
-- **IMP-M18 · Major · CI & Lockfile · Missing `rustfmt` / `clippy` CI gates (`19/33` `.rs` files fail) and machine-local `Cargo.lock` path override**
-  - **Component & Lines:** [ci.sh](../scripts/ci.sh#L31-L36), [ci.yml](../.github/workflows/ci.yml#L113-L118), [Cargo.lock](../service_b/Cargo.lock#L230-L245)
-  - **Evidence & Impact:** Neither `scripts/ci.sh` nor `.github/workflows/ci.yml` runs `cargo fmt --all -- --check` or `cargo clippy --workspace --all-targets -- -D warnings`, and `19/33` `.rs` files currently fail `rustfmt`. In `service_b/Cargo.lock`, `creusot-std`, `creusot-std-proc`, and `pearlite-syn` lack `source = "git+..."`, reflecting a user-local `~/.cargo/config.toml` path override that breaks `--locked` CI builds.
-  - **Fix:** Run `cargo fmt --all` and regenerate `Cargo.lock` with the upstream git patch cleanly (`cargo update -p creusot-std` with local `~/.cargo/config.toml` patch disabled), and add `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` to both `ci.sh` and `ci.yml`.
-
-- **IMP-M19 · Major · GPU Architecture · Per-cell heap `Vec<CsrMatrixF64>`, AoS boundary `Vec<f64>`, jagged `Vec<Vec<usize>>`, and hot-loop allocations block zero-copy GPU upload**
-  - **Component & Lines:** [atome-data/src/lib.rs](../service_b/crates/atome-data/src/lib.rs#L965), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L140-L141), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L269-L460), [atome-mesh/src/lib.rs](../service_b/crates/atome-mesh/src/lib.rs#L14-L78), [hex.rs](../service_b/crates/atome-mesh/src/hex.rs#L69), [krylov.rs](../service_b/crates/atome-neutronics/src/krylov.rs#L431-L521)
-  - **Evidence & Impact:** `MacroXsField::sig_s0_cells: Vec<CsrMatrixF64>` and `MultiGroupOperator::scatter_s0{,_t}` create `6 * n_cells` separate heap allocations, breaking the flat SoA `$O(1)` GPU upload claim (`OVERVIEW.md:155`). `FaceDescriptor` embeds `Vec<f64>` per boundary face, `Hex2dMesh::cell_vertices` is jagged `Vec<Vec<usize>>`, and `apply_*`/`solve_*_pcg_precond` allocate temporary full-core vectors per call.
-  - **Fix:** Consolidate `sig_s0_cells` into a single batched/strided CSR (`cell_offsets` + flat `indptr`/`indices`/`values`), flatten boundary payloads and vertex connectivity into contiguous CSR + type arrays, and provide zero-allocation `*_into(&[f64], &mut [f64], &mut Workspace)` solver APIs ahead of M7a GPU offloading.
-
-- **IMP-M20 · Major · Documentation · Docs lag M2–M3 state (`71` vs `80` proofs, M0/M1 claims) and link to gitignored `export/*.pdf`**
-  - **Component & Lines:** [README.md](../README.md#L5), [README.md](../README.md#L48-L50), [OVERVIEW.md](../docs/OVERVIEW.md#L5), [OVERVIEW.md](../docs/OVERVIEW.md#L52-L63), [OVERVIEW.md](../docs/OVERVIEW.md#L199-L201), [.gitignore](../.gitignore#L31)
-  - **Evidence & Impact:** `README.md` and `OVERVIEW.md` still state `"Milestone 0/1 monorepo scaffolds"` and `71` Creusot proofs (actual: M0–M3 implemented, `80/80` Creusot proofs, `44` Rust tests, `4` `atome-cli` and `8` `atome_service_a` subcommands), and link directly to `/export/main_physics.pdf` and `/export/main_numerics.pdf`, which are gitignored (`404` on GitHub).
-  - **Fix:** Update `README.md`, `OVERVIEW.md`, and `ROADMAP.md` to reflect M0–M3 reality and document CLI commands; link to `.typ` sources or CI artifacts instead of gitignored `export/*.pdf`.
+<a id="m4-maj-04"></a>
+- **M4-M04 · Major · Verification gates · Two M4 gate tests do not exercise the property the roadmap states**
+  - **Component & Lines:** 3-nuclide chain test in [m4_depletion.rs](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L392-L456); closed-chain test at [L735-L776](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L735-L776).
+  - **Spec Reference:** [ROADMAP.md](ROADMAP.md#L179) (extended-precision reference, < 1e-12 ‖N(0)‖₂, stiffness 10¹²); [ROADMAP.md](ROADMAP.md#L181) (closed decay/capture chains); closed-chain identity Σ_k A_kj = 0 in [04_depletion.typ](sections_physics/04_depletion.typ#L25).
+  - **Evidence & Impact:**
+    - **3-nuclide chain.**
+      - The reference is the `f64` closed form, not extended precision. It happens to be well-conditioned here.
+      - The metric is normalized by ‖N(0)‖₂, which makes it blind to the stiff nuclide: N₂/‖N(0)‖ = 8.0e-13 and N₃/‖N(0)‖ = 6.9e-7 at Δt = 100 s. A solver returning **N₂ = 0 scores 8.0e-13 < 1e-12 and passes** (P1).
+      - The actual per-nuclide errors are excellent (CRAM-16 IPF ≤ 2.6e-15, CRAM-14 ≤ 1.7e-13); the test just does not show them.
+    - **Closed chain.**
+      - The test builds a 4×4 generator by hand and never assembles a chain from `NuclearDataBundle`.
+      - So the column-sum identity of `assemble_bateman_from_micro_xs` is untested. It can fail silently, because reaction ids without daughters and residual destruction channels drop atoms ([M4-m03](#m4-min-03)).
+  - **Fix:**
+    - Compute the 3-nuclide reference in extended precision (double-double, or a checked-in table generated offline at 50 digits) and assert per-nuclide relative errors (e.g. < 1e-12 for CRAM-16 IPF and < 1e-11 for CRAM-14).
+    - Add a closed chain assembled from a bundle, with decay branching, (n,γ), (n,2n) and isomeric ratios. Assert |Σ_k A_kj| ≤ 1e-15 |A_jj| and atom drift < 1e-13.
 
 ---
 
-## 5. Minor Findings (`IMP-m01` – `IMP-m14`) & Nits (`IMP-N01` – `IMP-N08`)
+## 5. Minor Findings (`M4-m01` – `M4-m10`)
 
-### Minor Findings
+<a id="m4-min-01"></a>
+- **M4-m01 · Minor · API · The `DepletionEngine` path (`CramDepletionEngine`) silently differs from `BurnupStepper`**
+  - **Component & Lines:** `BatemanBuilder` impl in [bateman.rs](../service_b/crates/atome-depletion/src/bateman.rs#L489-L515); `deplete_zone` in [coupling.rs](../service_b/crates/atome-depletion/src/coupling.rs#L297-L382).
+  - **Evidence & Impact:**
+    - (a) `assemble_csr` evaluates self-shielding with the frozen `zone_initial_densities` ([L510](../service_b/crates/atome-depletion/src/bateman.rs#L510)). `BurnupStepper` uses the current densities.
+    - (b) Temperature comes from `th.t_eff[zone_id]`, which conflates the thermal-hydraulics index with the depletion-zone index. It silently falls back to `t_eff[0]` or **600 K** ([L506](../service_b/crates/atome-depletion/src/bateman.rs#L506)).
+    - (c) The snapshot contract is undocumented. CE/LI and LE/QI interpolate across `[t_0, t_1]` of the last snapshots ([L371](../service_b/crates/atome-depletion/src/coupling.rs#L371)) but integrate over `dt_s`, with no check that `dt_s == t_1 − t_0`. A caller passing a history of past fluxes gets an operator lagged by one step.
+    - The test feeds two identical snapshots ([m4_depletion.rs](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L1479-L1490)), so none of this is exercised.
+  - **Fix:** Pass densities (or a `ZoneState`) through the trait. Require an explicit zone-to-thermal-hydraulics mapping and return an error instead of falling back to 600 K. Assert `|dt_s − (t_1 − t_0)| ≤ ε·dt_s`, and document that the last snapshot is the end-of-step (predicted) flux.
 
-- **IMP-m01 · Minor · Service A ENDF · `mf8_mt457.ml` misclassifies `RTYP = 10.0` (unknown) as `beta-` and emits undocumented `mode_id = 6, 7`** ([mf8_mt457.ml](../service_a/lib/atome_endf/mf8_mt457.ml#L4-L39), [mf8_mt454_459.ml](../service_a/lib/atome_endf/mf8_mt454_459.ml#L105), [06_api_software.typ](sections_numerics/06_api_software.typ#L150)): Formatting `10.0` via `%.6f` and stripping trailing `'0'`s past the decimal turns `10` into `1` (`beta-`); `mode_id = 6, 7` exceeds Spec 02 `0..5`; `mf8_mt454_459.ml` omits `0 <= fps <= 9` and `incident_energies_ev` sorting checks. **Fix:** Parse ENDF `RTYP` cleanly by integer/fractional digits without skipping zeros past `.`, document/reject `6..7`, and validate `fps`/`E_inc` ordering.
-- **IMP-m02 · Minor · Service A Pipeline · Ignores `region_spectra` when `target_bounds_ev = None`, buffers huge files in RAM for SHA-256, and leaks `Sys_error`/`Failure`** ([pipeline.ml](../service_a/lib/atome_bundle/pipeline.ml#L146-L164), [pipeline.ml](../service_a/lib/atome_bundle/pipeline.ml#L404-L409), [pipeline.ml](../service_a/lib/atome_bundle/pipeline.ml#L745-L768), [writer.ml](../service_a/lib/atome_bundle/writer.ml#L265-L270), [validate.ml](../service_a/lib/atome_bundle/validate.ml#L548-L569)): Native ECCO-33 runs skip `region_spectra` weighting for `inv_vel`, whole files are concatenated in RAM before hashing, duplicate `region_id`s in `sph_factors` aren't rejected in `validate.ml`, and `Sys_error` escapes `Error` returns. **Fix:** Apply region spectra even uncollapsed, stream hashes with `Digestif.SHA256.init`/`feed_bytes`, reject duplicate SPH region IDs in `validate.ml`, and catch `Sys_error` into `Error`.
-- **IMP-m03 · Minor · Service A SPH · `read_openmc_tally_mean` assumes `(region, energy)` filter axis ordering** ([sph.ml](../service_a/lib/atome_bundle/sph.ml#L209-L296)): Silently scrambles `[m * G + g]` indexing if an OpenMC tally orders `[energy, cell]`. **Fix:** Record/transpose axes into canonical `(region, energy)` order or reject mismatched axis order explicitly.
-- **IMP-m04 · Minor · `atome-io` C Shim · Missing HDF5 datatype check, VFD SEC2 check, `dims_out` null guard, and Windows `fstat_identity` support** ([hdf5_shim.c](../service_b/crates/atome-io/c/hdf5_shim.c#L18-L41), [hdf5_shim.c](../service_b/crates/atome-io/c/hdf5_shim.c#L88-L173)): `read_dataset_typed` allows silent numeric conversion across HDF5 types (`H5Dget_type` not checked), `atome_h5_file_stat` casts VFD handle without checking `H5FD_SEC2` and breaks `load_bundle` on `_WIN32`. **Fix:** Verify `H5Tget_class`/`H5Tget_size`, check `H5Fget_driver`, guard `!dims_out || max_dims < 0`, and use `_stat64` fallback on Windows.
-- **IMP-m05 · Minor · `atome-data` · `NuclearDataBundle::validate` gaps vs. `validate.ml` & Spec 02** ([atome-data/src/lib.rs](../service_b/crates/atome-data/src/lib.rs#L56-L68), [atome-data/src/lib.rs](../service_b/crates/atome-data/src/lib.rs#L517-L941), [writer.ml](../service_a/lib/atome_bundle/writer.ml#L268), [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L553-L554)): `validate` omits verifying `keys[i] == f64_order_key(axis[i])`, non-empty `nuclides`, `incident_energies_ev` ascending, `decay_heat.alpha_h` sum `== 1.0`, and `kappa_capture_j` remains unused in heating; `/macro_tables/*/sph_factors` is 1D `[G]` rather than Spec 02 2D `[N_state, G]`. **Fix:** Add missing `NuclearDataBundle::validate` assertions and align `sph_factors` shape / heating docs.
-- **IMP-m06 · Minor · `atome-viz` · `charts.rs` writes blank SVG / black PNG files to disk on `InvalidData` error paths; `padded_bounds` overflow** ([charts.rs](../service_b/crates/atome-viz/src/charts.rs#L39-L44), [charts.rs](../service_b/crates/atome-viz/src/charts.rs#L93-L116)): `SVGBackend::new`/`BitMapBackend::new` run before `draw_line_chart` validates `series`, and `plotters`'s `Drop` calls `present()`, clobbering `path` on error. **Fix:** Validate `series` and finite `padded_bounds` *before* creating backend writers.
-- **IMP-m07 · Minor · `atome-viz` · Missing finiteness in `telemetry.rs`, path-traversal guard in `PvdSeriesWriter`, and XML 1.0 control-char stripping in `vtk.rs`** ([telemetry.rs](../service_b/crates/atome-viz/src/telemetry.rs#L44-L59), [vtk.rs](../service_b/crates/atome-viz/src/vtk.rs#L50-L63), [vtk.rs](../service_b/crates/atome-viz/src/vtk.rs#L214-L228)): **Fix:** Reject non-finite telemetry rows, disallow `/`, `\`, `..` in `series_name`, and reject/strip illegal XML 1.0 control characters.
-- **IMP-m08 · Minor · `atome-neutronics` (`sp3.rs`) · MMS suite omits Marshak `Albedo` Robin $O(h^2)$ test and step-discontinuous $D$ test** ([sp3.rs](../service_b/crates/atome-neutronics/src/sp3.rs#L906-L1325), [atome-mesh/src/lib.rs](../service_b/crates/atome-mesh/src/lib.rs#L15-L19), [07_verification.typ](sections_numerics/07_verification.typ#L12)): All 4 MMS tests use Dirichlet `MmsFlux` on $C^\infty$ fields. **Fix:** Add inhomogeneous Marshak Robin boundary forcing + $O(h^2)$ Marshak MMS test and a sharp step-$D$ interface MMS test.
-- **IMP-m09 · Minor · `atome-kernel` / `atome-mesh` · Unused `C4` `validate_cell_face_refs`, missing duplicate-interior-face check, and thin Lucuta `F_D` (`omega <= 1e8`) verification** ([graph.rs](../service_b/crates/atome-kernel/src/graph.rs#L61-L81), [atome-mesh/src/lib.rs](../service_b/crates/atome-mesh/src/lib.rs#L50-L85), [closures.rs](../service_b/crates/atome-kernel/src/closures.rs#L338-L359), [atome-kernel/src/lib.rs](../service_b/crates/atome-kernel/src/lib.rs#L440-L468)): **Fix:** Reject duplicate `{owner, neighbor}` interior faces and positive non-finite geometry metrics in `validate_topology()`, and add primary-literature tabulated unit tests + Kani/bounds checks for `F_D` (`omega <= 1e8`), `F_PFP`, and `F_R` at `Bu > 0`.
-- **IMP-m10 · Minor · `atome-neutronics` (M3) · `upper_schur_eigenvector` collapses degenerate eigenvectors; `solve_wielandt` forbids warmup convergence; `solve_group_sweep` `b_norm == 0` bypass** ([eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L489-L567), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L878), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1671-L1720)): On symmetric `Hex2D`/`HexZ` degenerate modes ($k_2 = k_3$), clamping `t[hi][hi] - lam` to `±1e-14` collapses mode `idx` onto mode `hi`; `iter >= wielandt_warm` breaks unshifted power-iteration configs (`wielandt_warm >= max_outer`); `solve_group_sweep` skips residual check when `b_norm == 0.0` (nonzero `x_init` not zeroed). **Fix:** Handle degenerate Schur eigenvectors via orthogonal/nullspace back-substitution, check convergence whenever residual meets `tol`, and short-circuit `b_norm == 0.0` to zeros.
-- **IMP-m11 · Minor · `atome-neutronics` (`krylov.rs` / `eigen.rs`) · Unscaled `1e-30` BiCGSTAB guards, invariant-subspace `1e-30` noise in Krylov-Schur & period-17 `random_orthogonal_unit`, PCG exact-residual check, and Krylov-Schur abort on `ker(F)` Ritz vector** ([krylov.rs](../service_b/crates/atome-neutronics/src/krylov.rs#L461-L542), [krylov.rs](../service_b/crates/atome-neutronics/src/krylov.rs#L753-L792), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L958-L1014), [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L1237-L1258)): **Fix:** Scale BiCGSTAB breakdown tolerances by `b_norm^2`, treat `h_next <= 1e-13 * ||w||` as invariant breakdown with 2-pass MGS in full-rank deterministic fallback, verify exact `||b - Ax||` on PCG exit (and check `rz_new <= 0`), and score `ker(F)` Ritz vectors as unconverged rather than aborting.
-- **IMP-m12 · Minor · CI / Toolchain · `why3find.json` `1s` timeout exceeded locally (`1.800s`); CI unpinned `ocamlformat`, missing `fontconfig` fonts, and no-op `docs/checks/` Z3 step** ([why3find.json](../service_b/why3find.json#L3), [proof.json](../service_b/verif/atome_kernel_rlib/bsr/validate_bsr_structurally_symmetric/proof.json#L37), [ci.yml](../.github/workflows/ci.yml#L22-L105), [ci.sh](../scripts/ci.sh#L38-L53)): **Fix:** Increase `why3find.json` `"time"` from `1` to `5`, pin `ocamlformat` version, install `libfontconfig1 fonts-dejavu-core` in `service-b`, and remove or populate the currently unused `docs/checks/*.smt2` step.
-- **IMP-m13 · Minor · GPU Types & Indices · Missing `#[repr(transparent)]` on unit newtypes and `Vec<usize>` indices in `IC(0)` / `VtkGeometryData`** ([units.rs](../service_b/crates/atome-kernel/src/units.rs#L3-L30), [krylov.rs](../service_b/crates/atome-neutronics/src/krylov.rs#L42-L240), [atome-data/src/lib.rs](../service_b/crates/atome-data/src/lib.rs#L201-L202)): **Fix:** Add `#[repr(transparent)]` to all unit newtypes in `units.rs` and convert `IC(0)`/`VtkGeometryData` offsets/connectivity from `usize` to `u32` (or `u64` for large VTK offsets).
-- **IMP-m14 · Minor · Docs vs. Code · `OVERVIEW.md` & `06_api_software.typ` cite unadded `faer`/`rayon` deps, absent `CrossSectionProvider` trait, and M4–M6 solvers in present tense** ([OVERVIEW.md](../docs/OVERVIEW.md#L34), [OVERVIEW.md](../docs/OVERVIEW.md#L133-L167), [06_api_software.typ](sections_numerics/06_api_software.typ#L30-L211)): **Fix:** Clearly separate implemented M0–M3 types (`BondarenkoXsProvider`, `MultiGroupOperator`, `FvmNeutronicsSolver`) from planned M4–M7a items (`CrossSectionProvider` refactor, `DepletionEngine` impl, `ThermalHydraulicsModel` impl, `rayon`/`faer` or custom GPU kernels).
+<a id="m4-min-02"></a>
+- **M4-m02 · Minor · Bateman yields · Yield-mode selection can double count, or silently drop precursor feed**
+  - **Component & Lines:** [bateman.rs](../service_b/crates/atome-depletion/src/bateman.rs#L83-L104).
+  - **Evidence & Impact:**
+    - `YieldMode::Cumulative` applies cumulative yields to *every* product, even when its precursors are tracked. With Te-135 and I-135 both tracked, I-135 receives 0.061 directly plus the Te-135 decay feed: a double count.
+    - Auto mode only corrects I-135 (when Te-135 is absent) and Pm-149 (when Nd-149 is absent). Tracking Xe-135 without I-135, or truncating any decay chain, silently loses the precursor feed.
+  - **Fix:** For each tracked product, use its cumulative yield minus the cumulative yields of its tracked precursors (OpenMC-style chain reduction). Otherwise, reject `Cumulative` mode when precursors are tracked, and warn on tracked fission products with untracked precursors.
 
-### Nits
+<a id="m4-min-03"></a>
+- **M4-m03 · Minor · Bateman assembly · Reaction channels without daughters lose atoms silently**
+  - **Component & Lines:** [bateman.rs](../service_b/crates/atome-depletion/src/bateman.rs#L236-L263) (`_ => 0.0` at [L254](../service_b/crates/atome-depletion/src/bateman.rs#L254)); [metrics.rs](../service_b/crates/atome-depletion/src/metrics.rs#L172-L179); residual terms in [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L913-L917) summed into `sigma_dest` at [L936-L937](../service_b/crates/atome-neutronics/src/xs.rs#L936-L937); bundle validation in [atome-data lib.rs](../service_b/crates/atome-data/src/lib.rs#L864-L880).
+  - **Spec Reference:** `eq:bateman-entries` includes σ_(n,n′), j→k ([04_depletion.typ](sections_physics/04_depletion.typ#L15)).
+  - **Evidence & Impact:**
+    - Bundle validation checks only shapes and target ZAIs, so `rx_id = 4` ((n,n′) per the code comment) and any `rx_id ≥ 6` are accepted. They then contribute 0 to the matrix and to the metrics.
+    - `sigma_dest` also includes the `other_abs` and `other_dest` residuals, which have no daughter, so those atoms vanish.
+    - Whenever the data carry these channels, the closed-chain identity breaks.
+  - **Fix:** Either implement σ_(n,n′) (add a `ShieldedMicroXs` field) or reject unknown `rx_id` at load. Add a debug check of the per-column balance (excluding fission terms), and cover it in the bundle-assembled conservation test ([M4-M04](#m4-maj-04)).
 
-- **IMP-N01 · Nit · Manifest cap inequality:** Docs specify `< 64 KiB`, whereas [writer.ml](../service_a/lib/atome_bundle/writer.ml#L304) and [atome-io/src/lib.rs](../service_b/crates/atome-io/src/lib.rs#L252) reject `> 65_536` (allowing exactly 65,536 B).
-- **IMP-N02 · Nit · Dead `fission_prod_mt18` field & ECCO-33 rounding:** [gendf.ml](../service_a/lib/atome_endf/gendf.ml#L25) populates `fission_prod_mt18` unused; [synthetic.ml](../service_a/lib/atome_bundle/synthetic.ml#L283) uses `3.0432e2` eV vs. `3.0433e2` eV in [02_neutronics.typ](sections_physics/02_neutronics.typ#L23).
-- **IMP-N03 · Nit · `xs.rs` SPH multiply-then-divide:** [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L620-L628) multiplies `sig_t[g]` by `mu_g` and immediately divides back (`sig_t[g] / mu_g`), introducing avoidable 1-ULP rounding vs. keeping `raw_t`.
-- **IMP-N04 · Nit · Creusot `zai.rs`, `wielandt.rs`, & `transpose.rs` docs/postconditions:** `zai_encode_checked`/`zai_decode_checked`/`is_valid_bundle_zai` ([zai.rs](../service_b/crates/atome-kernel/src/zai.rs#L64-L84)) omit explicit `#[ensures]` clauses; [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L840) raises `k_s` inline rather than via a runtime `wielandt.rs` helper; [transpose.rs](../service_b/crates/atome-kernel/src/transpose.rs#L296) documents `O(n_rows + n_cols + nnz)` whereas `validate_csr_transpose` binary search makes it `O(n_rows + n_cols + nnz * log(max_col_nnz))`.
-- **IMP-N05 · Nit · Harmonic transmissibility overflow & unchecked integer casts:** [sp3.rs](../service_b/crates/atome-neutronics/src/sp3.rs#L202-L203) forms `d0_i * d0_j` before dividing; `area / (d_own / d0_i + dj / d0_j)` avoids extreme-`D` overflow. [hex.rs](../service_b/crates/atome-mesh/src/hex.rs#L27-L148) uses unchecked `n_rings as i32` and `6 * k * k`; [rat.rs](../service_b/crates/atome-kernel/src/rat.rs#L10-L33) lacks a compile-time `$den != 0` assertion.
-- **IMP-N06 · Nit · Silent drops in `eigen.rs` & stale Schur comment:** [eigen.rs](../service_b/crates/atome-neutronics/src/eigen.rs#L214) drops `MmsFlux` RHS; `allow_upscatter = false` (`512-517`) silently skips nonzero upscatter; line `972` says `|lambda|` when sorting by signed `Re(lambda)`; `solve_wielandt` does not validate `EigenTol` fields up front; `bicgstab_matrix_free` is tested ([krylov.rs](../service_b/crates/atome-neutronics/src/krylov.rs#L934)) but unused until NEM (M7b).
-- **IMP-N07 · Nit · CLI & visualization minor hygiene:** [atome-cli/src/lib.rs](../service_b/crates/atome-cli/src/lib.rs#L242-L254) emits placeholder `TelemetryRow` numbers in `viz-demo` and line `476` writes `kinetics.csv` directly via `std::fs::write` instead of `atome-viz`. [xs.rs](../service_b/crates/atome-neutronics/src/xs.rs#L122) stores `HashMap<u32, usize>` for CPU lookup.
-- **IMP-N08 · Nit · Doc/task hygiene:** [.vscode/tasks.json](../.vscode/tasks.json#L52) omits `--switch="$PWD"` and `dune build @fmt`; [OVERVIEW.md](../docs/OVERVIEW.md#L13-L25) Mermaid diagram omits `atome-viz`; [REVIEW_SPEC.md](../docs/REVIEW_SPEC.md#L61) cites `45` bibliography entries (actual `46`) and retains 4 archival notes on pre-M0 checks ([REVIEW_SPEC.md](../docs/REVIEW_SPEC.md#L109), `771-774`) with zero `.py` files anywhere in the repo.
+<a id="m4-min-04"></a>
+- **M4-m04 · Minor · Diagnostics · The relative-clamp warning threshold is never surfaced**
+  - **Component & Lines:** `exceeds_warn_threshold` in [kernel bateman.rs](../service_b/crates/atome-kernel/src/bateman.rs#L209-L262), merged in [coupling.rs](../service_b/crates/atome-depletion/src/coupling.rs#L204-L217); `BurnupStepStats` at [L396-L407](../service_b/crates/atome-depletion/src/coupling.rs#L396-L407).
+  - **Spec Reference:** [04_depletion_solver.typ](sections_numerics/04_depletion_solver.typ#L52) ("raising a warning if relative clamped density exceeds 1e-10").
+  - **Evidence & Impact:** The flag is computed and merged, but nothing logs or returns it. `BurnupStepStats` exposes only `max_rel_clamped`, and the CLI ignores that too.
+  - **Fix:** Add a warning count or flag to `BurnupStepStats`, print it in the CLI, and test it with a deliberately non-Metzler matrix.
+
+<a id="m4-min-05"></a>
+- **M4-m05 · Minor · Tests · Fragile convergence threshold; poison and breeding tests are indirect**
+  - **Component & Lines:** convergence assertions in [m4_depletion.rs](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L1218-L1259); injected poison worth at [L724](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L724); breeding assertions at [L932-L942](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L932-L942).
+  - **Evidence & Impact:**
+    - The CE/LI order is asserted only between N = 4 and N = 8. The measured value is **1.91 against a 1.90 threshold** (P5); the asymptotic value is 1.98 at 16→32. LE/QI measures 2.94 against 2.85.
+    - The breeding test asserts BR = 1 + IBG + EBG (a definition), EBG > 0 and BR > 1, and nothing numeric.
+  - **Fix:** Fit the order over N = 8/16/32 by least squares, with thresholds of 1.85 and 2.8. Add a hand-computed IBG/EBG case, and the poison-estimator tests from [M4-M03](#m4-maj-03).
+
+<a id="m4-min-06"></a>
+- **M4-m06 · Minor · Coupling · The Metzler guard and its fallback in the CF4 path are ineffective and misdocumented**
+  - **Component & Lines:** [coupling.rs](../service_b/crates/atome-depletion/src/coupling.rs#L143-L165) (tolerance at [L149](../service_b/crates/atome-depletion/src/coupling.rs#L149)), [L196-L245](../service_b/crates/atome-depletion/src/coupling.rs#L196-L245), [L689-L699](../service_b/crates/atome-depletion/src/coupling.rs#L689-L699).
+  - **Evidence & Impact:**
+    - The tolerance is 1e-14 · max|A_ij|. With λ = 1e5 s⁻¹ in the chain (within the spec range), negative off-diagonals up to 1e-9 s⁻¹ pass. That is the size of a 1-barn reaction rate at 1e15 n/cm²/s.
+    - For CE/LI, the CF4 exponents reduce exactly to 5/12·A_n + 1/12·A_pred and 1/12·A_n + 5/12·A_pred, which are always Metzler. The fallback can never trigger there.
+    - For the LE/QI corrector, the Lagrange weight on A_{n−1} is negative on (t_n, t_{n+1}). The "convex midpoint" fallback therefore does **not** guarantee non-negative weights, contrary to the comment at [L228](../service_b/crates/atome-depletion/src/coupling.rs#L228). It is also only second order, so it silently degrades LE/QI's O(Δt³).
+    - `n_quad_substeps` values below 8 are silently raised to 8.
+  - **Fix:** Form the CE/LI exponents directly with the 5/12–1/12 weights. Check signs relative to each entry's reaction-rate scale, or drop the guard and rely on clamp accounting. Fix the comment, and log when the fallback runs.
+
+<a id="m4-min-07"></a>
+- **M4-m07 · Minor · Performance/spec · The symbolic ordering is not reused in the predictor-corrector path, and "AMD" is a minimum-degree heuristic**
+  - **Component & Lines:** `cram_expm_vec` calls `factorize(…, None)` in [cram.rs](../service_b/crates/atome-depletion/src/cram.rs#L375-L384); call sites in [coupling.rs](../service_b/crates/atome-depletion/src/coupling.rs#L202-L203) and [L237](../service_b/crates/atome-depletion/src/coupling.rs#L237); `compute_amd` in [sparse_lu.rs](../service_b/crates/atome-depletion/src/sparse_lu.rs#L38-L123).
+  - **Spec Reference:** [04_depletion_solver.typ](sections_numerics/04_depletion_solver.typ#L31-L32): permutation computed "once at solver initialization"; time-varying quadrature substeps "re-factorize numerically while reusing P_perm".
+  - **Evidence & Impact:**
+    - Every `cram_expm_vec` call recomputes the ordering. `integrate_time_varying_bateman` makes 2 such calls per zone per step (at least 8 in the fallback, and ×360 under poison substepping).
+    - `BurnupStepper::shared_ordering` is passed only to the CE predictor.
+    - `compute_amd` is a minimum-degree heuristic with a clique cap of 48, not AMD or COLAMD as the spec and OVERVIEW say.
+  - **Fix:** Pass `Option<&SymbolicOrdering>` through `integrate_time_varying_bateman` and `cram_expm_vec`. Rename the function `compute_min_degree`, or update the spec wording.
+
+<a id="m4-min-08"></a>
+- **M4-m08 · Minor · Verification · C9/C10 prove models; the running `f64` code is covered by bounded Kani harnesses**
+  - **Component & Lines:** [kernel bateman.rs](../service_b/crates/atome-kernel/src/bateman.rs#L122-L190), [cram_ctrl.rs](../service_b/crates/atome-kernel/src/cram_ctrl.rs#L50-L91), [lib.rs](../service_b/crates/atome-kernel/src/lib.rs#L992-L1028).
+  - **Spec Reference:** [ROADMAP.md](ROADMAP.md#L176-L177).
+  - **Evidence & Impact:**
+    - **C9:** N_k ≥ 0 and the clamp accounting are proven on `Real`/`Seq<Real>`. `clamp_nuclide_densities_f64` is `cfg(not(creusot))` and is covered by `check_bateman_clamp_f64` for 2-element arrays (PASS in this review).
+    - **C10:** The loop proof in `cram_schedule_step_count` is never called by `cram.rs`, only by a kernel unit test. The runtime h > 0 guard is Kani-checked for dt ∈ [1e-6, 1e9] and m_sub ∈ [1, 64] (PASS).
+    - The `validate_bateman_*` validators are genuinely enforced on every assembled and combined matrix.
+  - **Fix:** Reword C9/C10 in the roadmap as "Real model + bounded Kani on f64", or drive the CRAM loops through the verified schedule. Extend the clamp harness to lengths up to 4.
+
+<a id="m4-min-09"></a>
+- **M4-m09 · Minor · CLI · `deplete-demo` writes placeholder thermal-hydraulics telemetry into report data, and solves the flux three times per step**
+  - **Component & Lines:** [cli lib.rs](../service_b/crates/atome-cli/src/lib.rs#L1037-L1047), [L1002](../service_b/crates/atome-cli/src/lib.rs#L1002); output in `docs/results/deplete_demo/timeseries.csv`.
+  - **Evidence & Impact:**
+    - `t_fuel_max_k = temps[0]` (a constant 900 K), `t_clad_max_k = t_na_max_k = temps[1]`, `min_boil_margin_k = 450.0` and `power_rel = 1.0` are inputs, not computed values (there is no thermal-hydraulics until M5). They nonetheless feed the new `ATOME-REPORT-01` CSVs.
+    - Each step calls `solve_state` itself, and the stepper then makes its own BOC and predictor solves: three eigensolves where two would do.
+  - **Fix:** Write NaN, or leave the thermal-hydraulics columns empty, until M5. Reuse the stepper's BOC evaluation.
+
+<a id="m4-min-10"></a>
+- **M4-m10 · Minor · Docs · Status claims are ahead of verification**
+  - **Component & Lines:** [README.md](../README.md#L5), [ROADMAP.md](ROADMAP.md#L261), and the `atome-depletion` bullet in [OVERVIEW.md](OVERVIEW.md) ("AMD/Gilbert–Peierls", "auto Xe/Sm > 50 pcm substepping", "LFP mapping").
+  - **Evidence & Impact:**
+    - The docs say "M0–M4 implemented and verified" and advertise features that have open Major findings ([M4-M01](#m4-maj-01)–[M4-M03](#m4-maj-03)) or only partially met gates ([M4-M04](#m4-maj-04)).
+    - The docs now say 64 Service B tests; 63 passed at 21:27, and a test has since been added in the parallel CLI edits.
+  - **Fix:** Label M4 "implemented; verification open (REVIEW.md M4-*)" until the Major findings close, and recount tests at commit time.
 
 ---
 
-## 6. Formal Verification Coverage Audit (Creusot + Kani)
+## 6. Nits (`M4-N01` – `M4-N03`)
 
-### 6.1 Creusot Deductive Proofs (`service_b/verif/atome_kernel_rlib/`)
+<a id="m4-nit-01"></a>
+- **M4-N01 · Nit · CRAM provenance:**
+  - The doc comment ([cram.rs](../service_b/crates/atome-depletion/src/cram.rs#L4-L5)) cites Pusa 2012 Table 1, which gives the PFD form only. The CRAM-14 IPF residues ([L43-L64](../service_b/crates/atome-depletion/src/cram.rs#L43-L64)) are derived from it.
+  - They are numerically correct (§7). Document the derivation, and add an IPF ≡ PFD equivalence test.
+  - Also document why the CRAM-16 PFD tolerance is looser: as stored, the PFD-16 residues reach 3.5e-15 at z = 0, against 3.8e-16 for IPF-16.
 
-All **80/80** `.coma` / `proof.json` sessions replay cleanly via `cargo creusot --replay -p atome-kernel` (`224` Alt-Ergo + `31` Z3 leaf VCs, `0` `#[trusted]`, `0` `admit`/`sorry`/`unknown`/`timeout`).
+<a id="m4-nit-02"></a>
+- **M4-N02 · Nit · Stats semantics:**
+  - `BurnupStepStats::k_eff_eoc` is k at the *predicted* composition ([coupling.rs](../service_b/crates/atome-depletion/src/coupling.rs#L561), [L783](../service_b/crates/atome-depletion/src/coupling.rs#L783)), not at the corrected end-of-cycle state.
+  - The CF4 path reports `substep_dt_s = 0.5·dt` ([L223](../service_b/crates/atome-depletion/src/coupling.rs#L223)), although each exponential spans the full dt.
 
-| Proof Group / Requirement | Tracked Sessions | Wired at Runtime? | Audit Notes |
-|---|---|---|---|
-| `units` & `smoke_*` (M0) | 33 (`31` + `2`) | Yes | SI newtypes & `P1`–`P5` helper scaffolding |
-| `closures` (M0 Layer 0) | 14 | Partial (`atome-th` pending M5) | Strong rational bounds; Lucuta `F_D` main branch (`omega <= 1e8`) unproved ([IMP-m09](#imp-m09)) |
-| `zai` (**C1**) | 7 | Yes (`atome-data`, `atome-neutronics`) | Clean bijection lemma; checked wrappers lack explicit `#[ensures]` ([IMP-N04](#imp-n04)) |
-| `interp` (**C2**) | 2 | Yes (`atome-data::find_bracket_f64`) | Relies on callers checking `keys[i] == f64_order_key(axis[i])` ([IMP-m05](#imp-m05)) |
-| `csr` (**C3**) | 3 | Yes (`atome-data`, `sp3.rs`, `eigen.rs`) | Complete row-bounds and monotonicity invariants |
-| `graph` (**C4**) | 3 | Partial (`validate_mesh_graph` yes; `validate_cell_face_refs` unused) | `expansion_preserves_mesh_graph` is a pure equality tautology ([IMP-M08](#imp-m08)) |
-| `bsr` (**C5**) | 5 | Yes (`atome-data::Bsr2x2MatrixF64`) | Strong sorted-row, diagonal, and structural symmetry proofs |
-| `marshak` (**C6**) | 4 | Yes (`sp3.rs`) | Missing `wh22 >= 0` in PSD spec & unbridged factored `f64` form ([IMP-M08](#imp-m08)) |
-| `transpose` (**C7**) | 7 | Yes (`eigen.rs`, `Bsr2x2MatrixF64::transpose`, `CsrMatrixF64::transpose`) | Strong exact bijection `(A^T)_{c,r} = A_{r,c}`, reverse group involution, 2×2 block involution |
-| `wielandt` (**C8**) | 2 | Yes (`eigen.rs::solve_wielandt`) | Shift clamp `k_s >= k + delta_min` proved; backoff helper not extracted ([IMP-C10](#imp-c10), [IMP-N04](#imp-n04)) |
-| **Pending M4–M6 (`C9`–`C14`)** | 0 | N/A | `bateman`, `cram_ctrl`, `tdma`, `channel`, `anderson`, `pcqm_ctrl` deferred to M4–M6 |
-
-### 6.2 Kani IEEE-754 Bounded Model Checking Regression
-
-Despite [Cargo.toml](../service_b/Cargo.toml#L26) retaining `check-cfg = ['cfg(creusot)', 'cfg(kani)']` and local installation of `kani-verifier 0.68.0` (`CBMC 6.11.0`), **0** `#[kani::proof]` harnesses currently exist in the workspace (`0/27` `f64` kernels in `atome-kernel`, `0` in `atome-data`), leaving runtime IEEE-754 overflow, `0.0 * Inf`, and `Inf - Inf` NaN hazards unchecked by model checking ([IMP-M08](#imp-m08)).
+<a id="m4-nit-03"></a>
+- **M4-N03 · Nit · Repo hygiene:** An untracked `runs/viz_demo/` appeared at the repo root. No test code writes to `runs/`, so it is likely manual `viz-demo` output. Add `/runs/` to `.gitignore`, or write demo output under `export/`.
 
 ---
 
-## 7. Architecture, Stub Crates & Verified Strengths
+## 7. Verified Correct (No Change Needed)
 
-- **Architecture & Policy Compliance:** Pure vs. IO separation is strictly respected (`atome-io` and `atome-viz` depend on IO/serialization crates and are wired exclusively in `atome-cli`; all `6` pure crates have `0` IO dependencies). Both entry points ([main.ml](../service_a/bin/main.ml#L1) and [main.rs](../service_b/crates/atome-cli/src/main.rs#L1-L3)) are single-line delegators, `0` `.py` files exist, and `0` forbidden legacy mentions appear anywhere in the repo.
-- **Verified Numerical & Data Foundations:**
-  - **Service A:** Phantom `private float` units with compile-fail tests (`ocamlc`); Fortran exponent parsing in `endf_record.ml`; atomic bundle staging (`writer.ml`); PCHIP/Bondarenko/B-10 `CR-X01` agreement on synthetic pipelines.
-  - **Rust IO & Interpolation:** `HDF5_LOCK` mutex, `!Send`/`!Sync` handle wrapper, `Drop`-guaranteed `H5Fclose`, `MAX_DATASET_ELEMS` (`512 MiB`) bound, Unix `dev`/`ino`/`len`/`mtime` TOCTOU verification (`atome-io`), Fritsch–Butland monotone PCHIP in $\ln\sigma_0$, and $\sqrt{T}$ Doppler interpolation (`xs.rs`).
-  - **M2/M3 Spatial & Linear Algebra:** Exact RZ annular/axial & triangular/hex volumes and thermal-expansion area/volume exponents; `VTK_HEXAGONAL_PRISM` (`16`) winding; times-5 SPD two-moment SP3 operator, symmetric Marshak `W*H`, and $O(h^2)$ Dirichlet MMS across `RZ`, `Hex2D`, `HexZ`, and smooth $D(r,z)$; exact `M^T`/`F^T` discrete adjoint (`< 1e-14`), FGMRES + 2×2 Block `IC(0)`, Krylov–Schur thick restart algebra, delayed kinetics ($\beta_{\text{eff},i}, \Lambda$), exact perturbation $\Delta\rho$, power normalization units, and `solve-eigen-demo` end-to-end execution.
-- **Stub Crates & Roadmap Alignment:** [atome-depletion](../service_b/crates/atome-depletion/src/lib.rs#L1-L31) (`31` LOC) and [atome-th](../service_b/crates/atome-th/src/lib.rs#L1-L30) (`30` LOC) remain trait-only M4/M5 placeholders. `atome-viz` implements 1D SVG/PNG line plots (`charts.rs`), VTU/PVD 2D/3D exports (`vtk.rs`), and CSV telemetry (`telemetry.rs`); native 2D spatial SVG/PNG hex/RZ colormaps from M2 are not yet implemented.
+- **CRAM constants.**
+  - CRAM-16 θ_k and IPF α̃_k, and α₀ = 2.124853710495224e-16, match OpenMC `cram.py`. The PFD residues pair correctly with θ₁₆.
+  - CRAM-14 PFD constants follow Pusa 2012, with α₀ = 1.8321743782540413e-14.
+  - Exact-arithmetic audit, max|r(z) − eᶻ|:
+
+    | Form | Max error | Theoretical ε |
+    |---|---|---|
+    | CRAM-14 IPF | 1.85e-14 | 1.83e-14 |
+    | CRAM-14 PFD | 1.93e-14 | 1.83e-14 |
+    | CRAM-16 IPF | 3.8e-16 | 2.1e-16 |
+    | CRAM-16 PFD | 3.5e-15 | 2.1e-16 |
+
+    IPF and PFD agree to 8.0e-16 (CRAM-14) and 3.5e-15 (CRAM-16), and the pole sets are identical.
+- **CRAM algorithm.** The IPF and PFD loops match spec Alg. 4 and OpenMC's `IPFCramSolver` ([cram.rs](../service_b/crates/atome-depletion/src/cram.rs#L328-L357)). There is one LU per pole, reused across all `m_sub` substeps, and the clamp runs after the last substep with full accounting.
+- **Sparse LU.** Gilbert–Peierls DFS reach, threshold pivoting (0.1, diagonal preferred) and permuted triangular solves give a relative residual < 1e-13 on the 400-nuclide stiff graph. Complex division uses Smith's algorithm.
+- **CF4 and predictor-corrector.**
+  - Nodes c₁,₂ = ½ ∓ √3/6 and weights ¼ ± √3/6 are applied in the right order: BCH yields −(√3/12)h²[A₁, A₂].
+  - With linear interpolation they reduce to the CE/LI CFQ4 exponents (5/12 and 1/12).
+  - The LE/QI extrapolation uses h/h_prev and handles variable steps.
+  - `reset_history` falls back to CE/LI, as in spec Table 4.1, and each step costs 2 neutronics solves.
+- **Coupled orders (P5, LE/QI ×256 reference; a CE/LI ×256 reference gives the same).** Observed over N = 2…32: constant Euler 1.02 → 1.01; CE/LI 1.82 → 1.98; LE/QI 2.79 → 3.00.
+- **Bateman details.**
+  - λ_SF is not double counted on the diagonal, and SF fragments enter via λ_SF·y_SF (decay mode 5 skipped).
+  - Isomeric ratios are applied per group, and fission-yield energy bins are accumulated once per energy point.
+  - `validate_bateman_triplets` and `validate_bateman_csr` run on every assembled and combined matrix, and the CSR is canonical with explicit diagonals.
+  - In reduced chains, I-135 and Pm-149 switch to cumulative yields; Xe equilibrium in the explicit and reduced chains agrees within 2 %.
+- **Units.** BARN_TO_CM2 = 1e-24 with densities in atom/(b·cm); HM mass for Z ≥ 90; Bu = E / (8.64e10 · m_HM0) GWd/t; g/MWd using 8.64e10 J/MWd.
 
 ---
 
-## 8. Open External Gates, Environment Notes & Prioritized Remediation
+## 8. Needed Changes (Ordered)
 
-- **EXT-M1-01 · Open Gate (External / Colab) · Produce real `JEFF-3.3` `GENDF`/SPH exit artifact bundle**
-  - **Status:** Blocked externally by missing `njoy` and `openmc` binaries on local macOS, and **currently blocked locally in software** by `IMP-C03` (`FEND` abort), `IMP-C04` (SPH fixed-point equation), `IMP-C05` (OpenMC `V * phi` tally units), `IMP-M01` (`AWR` vs. amu), `IMP-M02` (partial fission / `(n,3n)` / threshold-zero `f_factors`), and `IMP-M03` (`LISO` + multi-block grid checks).
-  - **Action:** Fix the local Service A/XS blockers first, re-run authentic ENDF/GENDF/OpenMC tests, then execute the `JEFF-3.3` NJOY2016 + OpenMC + `atome_service_a` pipeline on Colab and verify via `atome-cli inspect-bundle`.
+**Before marking M4 verified:**
 
-- **ENV-M0-01 · Environment Notes (Non-Blocking)**
-  - **Typst package caching:** `@preview/lovelace:0.3.1` is cached locally by Typst (`typst 0.15.1`) rather than vendored; offline CI/builds need populated Typst cache or network access on first run.
-  - **OxCaml representation:** `service_a` compiles on `5.4.0+ox` using boxed `private float` units (`float#` unboxed hot loops not yet adopted).
+1. [M4-M01](#m4-maj-01): independent yields for LFP-mapped products (or cumulative for chain-terminal members only); a parent-keyed LFP map; a test with cumulative ≠ independent.
+2. [M4-M02](#m4-maj-02): credit production on entry into the short-lived precursor group; state the convention in the spec; a test comparing BOL with precursor equilibrium.
+3. [M4-M03](#m4-maj-03): equilibrium-worth classification plus event-driven, windowed 1–2 h substeps; a volume-weighted estimator; tests with `poison_worth_pcm: None`.
+4. [M4-M04](#m4-maj-04): an extended-precision 3-nuclide reference with per-nuclide assertions; a bundle-assembled closed chain with column-sum and drift assertions.
 
-### Prioritized Remediation Plan
+**Next:**
 
-| Wave | Focus | Findings Addressed |
-|---|---|---|
-| **Wave 1** | Unblock GitHub CI & Pre-Colab Data Pipeline | `IMP-C01`, `IMP-C02`, `IMP-C03`, `IMP-C04`, `IMP-C05`, `IMP-C07`, `IMP-M01`, `IMP-M02`, `IMP-M03`, `IMP-M18` |
-| **Wave 2** | Fix Geometry, Neutronics & FFI Memory/Math Criticals | `IMP-C06`, `IMP-C08`, `IMP-C09`, `IMP-C10`, `IMP-M04`, `IMP-M05`, `IMP-M06`, `IMP-M09`, `IMP-M10`, `IMP-M11`, `IMP-M14`, `IMP-M15`, `IMP-M16` |
-| **Wave 3** | Restore Kani, Tighten Creusot Specs & Close Gate Gaps | `IMP-M07`, `IMP-M08`, `IMP-M12`, `IMP-M13`, `IMP-M17` |
-| **Wave 4** | Harden Minors, Flatten SoA for GPU (M7a) & Sync Docs | `IMP-M19`, `IMP-M20`, `IMP-m01`–`IMP-m14`, `IMP-N01`–`IMP-N08` |
+5. [M4-m01](#m4-min-01): densities and explicit temperature through the `DepletionEngine` trait; a checked snapshot contract.
+6. [M4-m02](#m4-min-02) and [M4-m03](#m4-min-03): yield-mode guards, and reject or implement unknown reaction ids.
+7. [M4-m04](#m4-min-04) and [M4-m05](#m4-min-05): surface clamp warnings; robust order fits; poison and breeding numeric tests.
+
+**Cleanup:**
+
+8. [M4-m06](#m4-min-06) through [M4-m10](#m4-min-10), then [M4-N01](#m4-nit-01) through [M4-N03](#m4-nit-03).
+
+---
+
+## 9. Reproduction Notes (Scratch Probes)
+
+The probes ran in a throwaway crate outside the repo. It had path dependencies on `atome-{depletion,data,kernel,neutronics,mesh}` and reused the helpers from [m4_depletion.rs](../service_b/crates/atome-depletion/tests/m4_depletion.rs#L1-L227) plus `pack_zone_xs_on_rz_mesh`. To rebuild one, copy those helpers and the setup described below.
+
+- **P1:** The 3-nuclide chain from the repo test. Prints per-nuclide relative errors for CRAM-16/14 in IPF/PFD at Δt = 1e2 s and 1e5 s, then the gate metric with N₂ forced to 0.
+- **P2:** U-235 with A = 135 yields (Te/I/Xe, cumulative ≠ independent), all mapped to one LFP. Measures A[LFP, U235] / fission rate with `auto_poison_cumulative` = true and false.
+- **P3:** The thermal Xe/Sm bundle from the repo test with `poison_worth_pcm: None`: fresh fuel over a 2-day step, then equilibrium (after 20 d) over a 30-day step.
+- **P4:** The explicit U-238 → U-239 → Np-239 → Pu-239 chain with the repo's core/blanket data. Breeding metrics at BOL and after 30 d at constant flux.
+- **P5:** The repo's coupled RZ SP3 convergence case, N = 2…32, against LE/QI ×256 and CE/LI ×256 references.
+- **CRAM audit:** The constants are parsed from `cram.rs` and evaluated with exact rational arithmetic (Python `fractions`, 60-digit `decimal`) at z = 0 plus 421 log-spaced points over [−10¹⁵, −10⁻⁶].
+
+---
+
+## 10. Sources
+
+- M. Pusa, "Rational approximations to the matrix exponential in burnup calculations", *Nucl. Sci. Eng.* 169 (2011); "Correction to partial fraction decomposition coefficients for Chebyshev rational approximation on the negative real axis", arXiv:1206.2880 (2012).
+- A. Isotalo, M. Pusa, "Improving the accuracy of the Chebyshev rational approximation method using substeps", *Nucl. Sci. Eng.* 183 (2016).
+- A. Isotalo, P. Aarnio, "Higher order methods for burnup calculations with Bateman solutions", *Ann. Nucl. Energy* 38 (2011).
+- S. Blanes, P. C. Moan, "Fourth- and sixth-order commutator-free Magnus integrators for linear and non-linear dynamical systems", *Appl. Numer. Math.* 56 (2006).
+- C. Josey, B. Forget, K. Smith, "High order methods for the integration of the Bateman equations and other problems of the form y′ = F(y,t)y", *J. Comput. Phys.* 350 (2017); OpenMC `openmc.deplete` (`IPFCramSolver`, `CELIIntegrator`).
+- A. Waltar, D. Todd, P. Tsvetkov, *Fast Spectrum Reactors*, Springer (2012).

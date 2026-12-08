@@ -1,0 +1,13 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_validate_bateman_csr": { "prover": "alt-ergo", "time": 0.013 },
+      "vc_validate_bsr_has_all_diagonals": {
+        "prover": "alt-ergo",
+        "time": 0.014
+      },
+      "vc_validate_bsr_pattern": { "prover": "alt-ergo", "time": 0.016 }
+    }
+  }
+}

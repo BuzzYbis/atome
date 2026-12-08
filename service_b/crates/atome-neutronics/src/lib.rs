@@ -19,7 +19,7 @@ pub use sp3::{
     assemble_within_group_sp3, build_mesh_bsr_pattern, solve_p1_pcg, solve_sp3_pcg,
     solve_within_group_pcg,
 };
-pub use xs::{BondarenkoXsProvider, two_group_kinf};
+pub use xs::{BondarenkoXsProvider, ShieldedMicroXs, two_group_kinf};
 
 pub const CRATE_NAME: &str = "atome-neutronics";
 

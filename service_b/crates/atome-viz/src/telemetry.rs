@@ -7,17 +7,20 @@ use std::path::Path;
 use crate::VizError;
 
 /// One global core telemetry sample per steady, burnup, or transient step.
+///
+/// Thermal-hydraulics and control-rod columns use `Option<f64>` so uncoupled neutronics/burnup
+/// workflows before Milestone 5 write empty CSV fields instead of placeholder constants.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TelemetryRow {
     pub t_s: f64,
     pub k_eff: f64,
     pub rho_pcm: f64,
     pub power_rel: f64,
-    pub t_fuel_max_k: f64,
-    pub t_clad_max_k: f64,
-    pub t_na_max_k: f64,
-    pub min_boil_margin_k: f64,
-    pub z_cr_cm: f64,
+    pub t_fuel_max_k: Option<f64>,
+    pub t_clad_max_k: Option<f64>,
+    pub t_na_max_k: Option<f64>,
+    pub min_boil_margin_k: Option<f64>,
+    pub z_cr_cm: Option<f64>,
 }
 
 /// Streaming CSV writer for synchronized scalar reactor telemetry.
@@ -40,36 +43,37 @@ impl TelemetryWriter {
         Ok(Self { writer })
     }
 
-    /// Append one telemetry sample row after verifying finiteness.
+    /// Append one telemetry sample row after verifying finiteness (empty cells for `None` options).
     pub fn write_row(&mut self, row: &TelemetryRow) -> Result<(), VizError> {
-        let vals = [
-            row.t_s,
-            row.k_eff,
-            row.rho_pcm,
-            row.power_rel,
+        let req = [row.t_s, row.k_eff, row.rho_pcm, row.power_rel];
+        let opt = [
             row.t_fuel_max_k,
             row.t_clad_max_k,
             row.t_na_max_k,
             row.min_boil_margin_k,
             row.z_cr_cm,
         ];
-        if vals.iter().any(|&v| !v.is_finite()) {
+        if req.iter().any(|&v| !v.is_finite()) || opt.iter().flatten().any(|&v| !v.is_finite()) {
             return Err(VizError::InvalidData(
                 "TelemetryRow contains non-finite value".to_owned(),
             ));
         }
+        let fmt_opt = |v: Option<f64>| match v {
+            Some(x) => format!("{x:.12e}"),
+            None => String::new(),
+        };
         writeln!(
             self.writer,
-            "{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e}",
+            "{:.12e},{:.12e},{:.12e},{:.12e},{},{},{},{},{}",
             row.t_s,
             row.k_eff,
             row.rho_pcm,
             row.power_rel,
-            row.t_fuel_max_k,
-            row.t_clad_max_k,
-            row.t_na_max_k,
-            row.min_boil_margin_k,
-            row.z_cr_cm
+            fmt_opt(row.t_fuel_max_k),
+            fmt_opt(row.t_clad_max_k),
+            fmt_opt(row.t_na_max_k),
+            fmt_opt(row.min_boil_margin_k),
+            fmt_opt(row.z_cr_cm),
         )?;
         Ok(())
     }
@@ -145,11 +149,11 @@ mod tests {
                 k_eff: 1.0,
                 rho_pcm: 0.0,
                 power_rel: 1.0,
-                t_fuel_max_k: 2150.0,
-                t_clad_max_k: 890.0,
-                t_na_max_k: 820.0,
-                min_boil_margin_k: 340.0,
-                z_cr_cm: 100.0,
+                t_fuel_max_k: Some(2150.0),
+                t_clad_max_k: Some(890.0),
+                t_na_max_k: Some(820.0),
+                min_boil_margin_k: Some(340.0),
+                z_cr_cm: Some(100.0),
             })
             .expect("row 0");
         writer
@@ -158,11 +162,11 @@ mod tests {
                 k_eff: 1.001,
                 rho_pcm: 100.0,
                 power_rel: 1.25,
-                t_fuel_max_k: 2190.0,
-                t_clad_max_k: 900.0,
-                t_na_max_k: 825.0,
-                min_boil_margin_k: 335.0,
-                z_cr_cm: 105.0,
+                t_fuel_max_k: None,
+                t_clad_max_k: None,
+                t_na_max_k: None,
+                min_boil_margin_k: None,
+                z_cr_cm: None,
             })
             .expect("row 1");
         writer.flush().expect("flush");
@@ -171,6 +175,7 @@ mod tests {
         let lines: Vec<&str> = contents.lines().collect();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("t_s,k_eff,rho_pcm,power_rel"));
+        assert!(lines[2].ends_with(",,,,,"));
 
         assert!(
             writer
@@ -179,11 +184,26 @@ mod tests {
                     k_eff: 1.0,
                     rho_pcm: 0.0,
                     power_rel: 1.0,
-                    t_fuel_max_k: 2150.0,
-                    t_clad_max_k: 890.0,
-                    t_na_max_k: 820.0,
-                    min_boil_margin_k: 340.0,
-                    z_cr_cm: 100.0,
+                    t_fuel_max_k: Some(2150.0),
+                    t_clad_max_k: Some(890.0),
+                    t_na_max_k: Some(820.0),
+                    min_boil_margin_k: Some(340.0),
+                    z_cr_cm: Some(100.0),
+                })
+                .is_err()
+        );
+        assert!(
+            writer
+                .write_row(&TelemetryRow {
+                    t_s: 0.2,
+                    k_eff: 1.0,
+                    rho_pcm: 0.0,
+                    power_rel: 1.0,
+                    t_fuel_max_k: Some(f64::NAN),
+                    t_clad_max_k: None,
+                    t_na_max_k: None,
+                    min_boil_margin_k: None,
+                    z_cr_cm: None,
                 })
                 .is_err()
         );

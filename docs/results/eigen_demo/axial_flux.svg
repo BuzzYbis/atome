@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 500" width="880" height="500">
+  <rect x="0" y="0" width="880" height="500" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="440" y="34" text-anchor="middle" font-size="18" font-weight="700">Hex-Z SP3 Fast Scalar Flux (3.0 GWth)</text>
+    <line x1="166.60" y1="62.00" x2="166.60" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="166.60" y1="430.00" x2="166.60" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="166.60" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">20</text>
+    <line x1="315.80" y1="62.00" x2="315.80" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="315.80" y1="430.00" x2="315.80" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="315.80" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">40</text>
+    <line x1="465.00" y1="62.00" x2="465.00" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="465.00" y1="430.00" x2="465.00" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="465.00" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">60</text>
+    <line x1="614.20" y1="62.00" x2="614.20" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="614.20" y1="430.00" x2="614.20" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="614.20" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">80</text>
+    <line x1="763.40" y1="62.00" x2="763.40" y2="430.00" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="763.40" y1="430.00" x2="763.40" y2="435.00" stroke="#1e293b" stroke-width="1"/>
+    <text x="763.40" y="451.00" text-anchor="middle" font-size="11.5" fill="#334155">100</text>
+    <line x1="92.00" y1="395.98" x2="838.00" y2="395.98" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="395.98" x2="92.00" y2="395.98" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="395.98" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">3e15</text>
+    <line x1="92.00" y1="333.33" x2="838.00" y2="333.33" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="333.33" x2="92.00" y2="333.33" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="333.33" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">4e15</text>
+    <line x1="92.00" y1="270.69" x2="838.00" y2="270.69" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="270.69" x2="92.00" y2="270.69" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="270.69" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">5e15</text>
+    <line x1="92.00" y1="208.05" x2="838.00" y2="208.05" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="208.05" x2="92.00" y2="208.05" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="208.05" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">6e15</text>
+    <line x1="92.00" y1="145.40" x2="838.00" y2="145.40" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="145.40" x2="92.00" y2="145.40" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="145.40" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">7e15</text>
+    <line x1="92.00" y1="82.76" x2="838.00" y2="82.76" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="87.00" y1="82.76" x2="92.00" y2="82.76" stroke="#1e293b" stroke-width="1"/>
+    <text x="82.00" y="82.76" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">8e15</text>
+    <polygon points="92.00,430.00 92.00,413.27 241.20,200.00 390.40,78.73 539.60,78.73 688.80,200.00 838.00,413.27 838.00,430.00" fill="#1d4ed8" fill-opacity="0.08" stroke="none"/>
+    <polyline points="92.00,413.27 241.20,200.00 390.40,78.73 539.60,78.73 688.80,200.00 838.00,413.27" fill="none" stroke="#1d4ed8" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="92.00" cy="413.27" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="241.20" cy="200.00" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="390.40" cy="78.73" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="539.60" cy="78.73" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="688.80" cy="200.00" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <circle cx="838.00" cy="413.27" r="3.6" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+    <rect x="92.00" y="62.00" width="746.00" height="368.00" fill="none" stroke="#1e293b" stroke-width="1.2"/>
+    <text x="465.00" y="474.00" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0f172a">z [cm]</text>
+    <text x="24" y="246.00" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0f172a" transform="rotate(-90 24 246.00)">avg phi0_g0 [n / cm^2 / s]</text>
+  </g>
+</svg>

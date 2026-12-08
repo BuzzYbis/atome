@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_clamp_vector_entrywise_nonneg": {
+        "prover": "alt-ergo",
+        "time": 0.018
+      }
+    }
+  }
+}

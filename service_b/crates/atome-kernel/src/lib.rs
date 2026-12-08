@@ -1,7 +1,9 @@
 //! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C14`).
 
+pub mod bateman;
 pub mod bsr;
 pub mod closures;
+pub mod cram_ctrl;
 pub mod csr;
 pub mod graph;
 pub mod interp;
@@ -32,6 +34,10 @@ pub fn smoke_positive_real_sum(x: Real, y: Real) {}
 
 #[cfg(test)]
 mod tests {
+    use super::bateman::{
+        CLAMP_WARN_REL_THRESHOLD, ClampSummary, clamp_nuclide_densities_f64, find_bateman_entry,
+        validate_bateman_csr, validate_bateman_triplets,
+    };
     use super::bsr::{find_bsr_entry, validate_bsr_pattern, validate_bsr_symmetric_with_diag};
     use super::closures::{
         CT_L0_RAT, CT_L1_RAT, CT_L2_RAT, MOX_A0_RAT, MOX_A1_RAT, MOX_C0_RAT, MOX_C1_RAT,
@@ -45,6 +51,9 @@ mod tests {
         mox_solidus_f64, na_cp_f64, na_k_f64, na_mu_f64, na_psat_mpa_f64, na_rho_f64, puo2_cp_f64,
         schad_nusselt_f64, schad_pitch_poly_f64, uo2_molar_cp_f64, uo2_molar_mass_f64,
         ushakov_nusselt_f64,
+    };
+    use super::cram_ctrl::{
+        cram_half_order, cram_schedule_step_count, cram_substep_f64, cram_total_solves,
     };
     use super::csr::{csr_row_range, validate_csr};
     use super::graph::{BOUNDARY_NEIGHBOR, validate_cell_face_refs, validate_mesh_graph};
@@ -709,6 +718,54 @@ mod tests {
         let ks_up = crate::wielandt::wielandt_shift_raise_f64(1.02, 1.0, 0.02).unwrap();
         assert!((ks_up - 1.03).abs() < 1e-15 && (1.0 / 1.0 - 1.0 / ks_up) > 0.0);
     }
+
+    #[test]
+    fn bateman_c9_and_cram_ctrl_c10() {
+        assert!(validate_bateman_triplets(3, &[0, 1, 2, 2], &[0, 0, 1, 2]));
+        assert!(!validate_bateman_triplets(3, &[0, 3], &[0, 1]));
+
+        let indptr = [0_u32, 1, 3, 5];
+        let indices = [0_u32, 0, 1, 1, 2];
+        assert!(validate_bateman_csr(3, &indptr, &indices));
+        assert_eq!(find_bateman_entry(3, &indptr, &indices, 2, 1), Some(3));
+        assert_eq!(find_bateman_entry(3, &indptr, &indices, 0, 2), None);
+        // Missing diagonal in row 1
+        assert!(!validate_bateman_csr(3, &[0, 1, 2, 4], &[0, 0, 1, 2]));
+
+        let mut vec_n = [1.0e22, -1.0e5, -0.0, 5.0e20];
+        let summary: ClampSummary = clamp_nuclide_densities_f64(&mut vec_n).unwrap();
+        assert!(vec_n.iter().all(|&x| x >= 0.0 && !x.is_sign_negative()));
+        assert!((summary.total_clamped_density - 1.0e5).abs() < 1e-12);
+        assert!(!summary.exceeds_warn_threshold);
+        assert!(summary.relative_clamped_density < CLAMP_WARN_REL_THRESHOLD);
+
+        let mut vec_bad = [1.0, -2.0e-5, 1.0];
+        let warn_sum = clamp_nuclide_densities_f64(&mut vec_bad).unwrap();
+        assert!(warn_sum.exceeds_warn_threshold);
+        assert!(matches!(
+            clamp_nuclide_densities_f64(&mut [1.0, f64::NAN]),
+            Err(SolverErr::InvalidInput(_))
+        ));
+
+        assert_eq!(cram_half_order(14), Some(7));
+        assert_eq!(cram_half_order(16), Some(8));
+        assert_eq!(cram_half_order(12), None);
+        assert_eq!(cram_total_solves(8, 5), Some(40));
+        assert_eq!(cram_total_solves(8, 0), None);
+        assert_eq!(cram_total_solves(8, usize::MAX), None);
+        assert_eq!(cram_schedule_step_count(8, 4), 32);
+
+        let h = cram_substep_f64(86_400.0, 4).unwrap();
+        assert!((h - 21_600.0).abs() < 1e-12);
+        assert!(matches!(
+            cram_substep_f64(86_400.0, 0),
+            Err(SolverErr::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cram_substep_f64(-1.0, 1),
+            Err(SolverErr::InvalidInput(_))
+        ));
+    }
 }
 
 #[cfg(kani)]
@@ -930,5 +987,59 @@ mod kani_proofs {
         let bad_pe: f64 = kani::any();
         kani::assume(!bad_pe.is_finite() || bad_pe < 100.0 || bad_pe > 10_000.0);
         assert!(lyon_martinelli_nusselt_f64(bad_pe).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn check_bateman_clamp_f64() {
+        fn check_slice(slice: &mut [f64]) {
+            if let Ok(summary) = super::bateman::clamp_nuclide_densities_f64(slice) {
+                for &v in slice.iter() {
+                    assert!(v >= 0.0 && !v.is_sign_negative());
+                }
+                assert!(summary.total_clamped_density >= 0.0);
+                assert!(summary.total_positive_density >= 0.0);
+                assert!(
+                    summary.total_clamped_density.is_finite()
+                        && summary.total_positive_density.is_finite()
+                );
+            }
+        }
+
+        let x0: f64 = kani::any();
+        let x1: f64 = kani::any();
+        let x2: f64 = kani::any();
+        let x3: f64 = kani::any();
+        let len: usize = kani::any();
+        kani::assume(x0.is_finite() && x1.is_finite() && x2.is_finite() && x3.is_finite());
+        kani::assume(len <= 4);
+        match len {
+            0 => check_slice(&mut []),
+            1 => check_slice(&mut [x0]),
+            2 => check_slice(&mut [x0, x1]),
+            3 => check_slice(&mut [x0, x1, x2]),
+            _ => check_slice(&mut [x0, x1, x2, x3]),
+        }
+
+        let mut bad = [x0, x1, x2, f64::NAN];
+        assert!(super::bateman::clamp_nuclide_densities_f64(&mut bad).is_err());
+        assert_eq!(bad[0].to_bits(), x0.to_bits());
+        assert_eq!(bad[1].to_bits(), x1.to_bits());
+        assert_eq!(bad[2].to_bits(), x2.to_bits());
+    }
+
+    #[kani::proof]
+    fn check_cram_substep_f64() {
+        let dt_bad: f64 = kani::any();
+        kani::assume(!dt_bad.is_finite() || dt_bad <= 0.0);
+        assert!(super::cram_ctrl::cram_substep_f64(dt_bad, 1).is_err());
+
+        let dt: f64 = kani::any();
+        let m_sub: usize = kani::any();
+        kani::assume(dt.is_finite() && (1.0e-6..=1.0e9).contains(&dt));
+        kani::assume((1..=64).contains(&m_sub));
+        if let Ok(h) = super::cram_ctrl::cram_substep_f64(dt, m_sub) {
+            assert!(h.is_finite() && h > 0.0);
+        }
     }
 }
