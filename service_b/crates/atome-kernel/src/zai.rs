@@ -2,11 +2,17 @@
 
 use creusot_std::prelude::*;
 
+/// Maximum supported IUPAC atomic number `Z`.
 pub const Z_MAX: u32 = 118;
+/// Maximum supported mass number `A`.
 pub const A_MAX: u32 = 300;
+/// Maximum supported isomeric state digit `M`.
 pub const M_MAX: u32 = 9;
+/// Maximum encoded physical `(Z, A, M)` `ZAI` key.
 pub const MAX_PHYSICAL_ZAI: u32 = Z_MAX * 10_000 + A_MAX * 10 + M_MAX;
+/// Inclusive minimum reserved key for lumped fission products (`LFP`).
 pub const LFP_MIN: u32 = 9_900_000;
+/// Inclusive maximum reserved key for lumped fission products (`LFP`).
 pub const LFP_MAX: u32 = 9_909_999;
 
 /// Predicate defining valid physical `(Z, A, M)` nuclide triples.
@@ -25,6 +31,7 @@ pub fn valid_physical_zai(zai: u32) -> bool {
 #[requires(valid_nuclide_triple(z, a, m))]
 #[ensures(result@ == z@ * 10000 + a@ * 10 + m@)]
 #[ensures(valid_physical_zai(result))]
+#[must_use]
 pub fn zai_encode(z: u32, a: u32, m: u32) -> u32 {
     z * 10_000 + a * 10 + m
 }
@@ -36,6 +43,7 @@ pub fn zai_encode(z: u32, a: u32, m: u32) -> u32 {
 #[ensures(result.2@ == zai@ % 10)]
 #[ensures(valid_nuclide_triple(result.0, result.1, result.2))]
 #[ensures(result.0@ * 10000 + result.1@ * 10 + result.2@ == zai@)]
+#[must_use]
 pub fn zai_decode(zai: u32) -> (u32, u32, u32) {
     let z = zai / 10_000;
     let rem = zai % 10_000;
@@ -55,7 +63,11 @@ pub fn zai_bijection_lemma(z: u32, a: u32, m: u32) {}
 
 /// Returns `true` if `zai` lies in the reserved lumped pseudo-FP range `9900000..=9909999`.
 #[ensures(result == (9_900_000 <= zai@ && zai@ <= 9_909_999))]
-#[allow(clippy::manual_range_contains)]
+#[must_use]
+#[allow(
+    clippy::manual_range_contains,
+    reason = "Creusot specification uses explicit >= && <= conjunction"
+)]
 pub fn is_lfp_zai(zai: u32) -> bool {
     zai >= LFP_MIN && zai <= LFP_MAX
 }
@@ -67,6 +79,7 @@ pub fn is_lfp_zai(zai: u32) -> bool {
         && zai@ == z@ * 10000 + a@ * 10 + m@,
     None => !valid_nuclide_triple(z, a, m),
 })]
+#[must_use]
 pub fn zai_encode_checked(z: u32, a: u32, m: u32) -> Option<u32> {
     if z <= Z_MAX && a <= A_MAX && m <= M_MAX {
         Some(zai_encode(z, a, m))
@@ -82,6 +95,7 @@ pub fn zai_encode_checked(z: u32, a: u32, m: u32) -> Option<u32> {
         && z@ * 10000 + a@ * 10 + m@ == zai@,
     None => !valid_physical_zai(zai),
 })]
+#[must_use]
 pub fn zai_decode_checked(zai: u32) -> Option<(u32, u32, u32)> {
     if zai <= MAX_PHYSICAL_ZAI && (zai % 10_000) / 10 <= A_MAX {
         Some(zai_decode(zai))
@@ -92,6 +106,7 @@ pub fn zai_decode_checked(zai: u32) -> Option<(u32, u32, u32)> {
 
 /// Returns `true` for either a valid physical nuclide `ZAI` or a reserved `LFP_*` key.
 #[ensures(result == (valid_physical_zai(zai) || (9_900_000 <= zai@ && zai@ <= 9_909_999)))]
+#[must_use]
 pub fn is_valid_bundle_zai(zai: u32) -> bool {
     zai_decode_checked(zai).is_some() || is_lfp_zai(zai)
 }

@@ -18,9 +18,100 @@ edition = "2024"
 authors = ["BuzzY_ <contact@buzzybis.com>"]
 license = "MIT"
 repository = "https://github.com/BuzzYbis/atome"
+readme = "../README.md"
+keywords = ["nuclear", "physics", "simulation", "neutronics", "verification"]
+categories = ["science", "simulation"]
 
 [workspace.metadata.creusot]
 default-members = ["atome-kernel"]
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(creusot)', 'cfg(kani)'] }
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+missing_docs = "warn"
+non_ascii_idents = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+# Lint groups (matching phy-trng discipline; promoted to errors via `-D warnings`)
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = 0 }
+cargo = { level = "warn", priority = 0 }
+
+# Targeted workspace allows with engineering rationale:
+# - `multiple_crate_versions`: transitive upstream crates (`creusot-std`, `plotters`, `rayon`)
+#   pull duplicate versions of `syn`, `bitflags`, `miniz_oxide`, and `windows-sys`.
+# - `similar_names` & `many_single_char_names`: physics and linear-algebra equations preserve
+#   `ATOME-SPEC-01`/`02` mathematical notation (`h00/h01`, `t_in/t_na`, `d0/d2`, `a/b/c/d`, `r/z`).
+# - `suboptimal_flops` is intentionally NOT enabled globally because `f64::mul_add` emits slow
+#   software `libm::fma()` calls on default x86_64 builds without `+fma` and obscures equations;
+#   `imprecise_flops` IS enabled below to catch genuine catastrophic-cancellation patterns.
+multiple_crate_versions = { level = "allow", priority = 1 }
+similar_names = { level = "allow", priority = 1 }
+many_single_char_names = { level = "allow", priority = 1 }
+
+# Fail-closed safety & complexity invariants (from phy-trng)
+cognitive_complexity = { level = "warn", priority = 1 }
+unwrap_used = { level = "warn", priority = 1 }
+expect_used = { level = "warn", priority = 1 }
+panic = { level = "warn", priority = 1 }
+todo = { level = "warn", priority = 1 }
+unimplemented = { level = "warn", priority = 1 }
+unreachable = { level = "warn", priority = 1 }
+exit = { level = "warn", priority = 1 }
+mem_forget = { level = "warn", priority = 1 }
+allow_attributes_without_reason = { level = "warn", priority = 1 }
+as_conversions = { level = "warn", priority = 1 }
+undocumented_unsafe_blocks = { level = "warn", priority = 1 }
+multiple_unsafe_ops_per_block = { level = "warn", priority = 1 }
+
+# Pure / IO boundary enforcement (only `atome-cli` may print to stdout/stderr)
+dbg_macro = { level = "warn", priority = 1 }
+print_stdout = { level = "warn", priority = 1 }
+print_stderr = { level = "warn", priority = 1 }
+
+# Numerical simulation & scientific-computing hardening
+float_cmp = { level = "warn", priority = 1 }
+float_cmp_const = { level = "warn", priority = 1 }
+float_equality_without_abs = { level = "warn", priority = 1 }
+imprecise_flops = { level = "warn", priority = 1 }
+lossy_float_literal = { level = "warn", priority = 1 }
+suspicious_operation_groupings = { level = "warn", priority = 1 }
+large_stack_arrays = { level = "warn", priority = 1 }
+mixed_read_write_in_expression = { level = "warn", priority = 1 }
+fn_to_numeric_cast_any = { level = "warn", priority = 1 }
+as_underscore = { level = "warn", priority = 1 }
+get_unwrap = { level = "warn", priority = 1 }
+fallible_impl_from = { level = "warn", priority = 1 }
+branches_sharing_code = { level = "warn", priority = 1 }
+collection_is_never_read = { level = "warn", priority = 1 }
+equatable_if_let = { level = "warn", priority = 1 }
+or_fun_call = { level = "warn", priority = 1 }
+path_buf_push_overwrite = { level = "warn", priority = 1 }
+verbose_file_reads = { level = "warn", priority = 1 }
+
+[profile.dev]
+opt-level = 0
+debug = true
+debug-assertions = true
+overflow-checks = true
+incremental = true
+
+[profile.test]
+opt-level = 1
+debug = true
+debug-assertions = true
+overflow-checks = true
+incremental = true
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false

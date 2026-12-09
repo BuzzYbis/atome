@@ -12,7 +12,13 @@
 //! `det(K) == det(K_spec)` and the resulting boundary matrix `H` is identical, while the
 //! off-diagonal entries of `K` itself differ from `K_spec` (`gamma * b12 * s2` vs. `s0 * gamma * b12`).
 
-#[cfg_attr(not(creusot), allow(unused_imports))]
+#[cfg_attr(
+    not(creusot),
+    allow(
+        unused_imports,
+        reason = "Creusot Real type used only under cfg(creusot)"
+    )
+)]
 use creusot_std::logic::real::Real;
 use creusot_std::prelude::*;
 
@@ -152,7 +158,15 @@ fn marshak_scale_component(gamma: f64, d: f64, d_ib: f64) -> (f64, f64, f64) {
 
 /// Computes the 2x2 Marshak boundary matrix `H_{g,i,b} = K^(-1) * (gamma * B)` in `f64`
 /// using the exact same `b11..b22` constants proved above and overflow-free `(1 + gamma*s_m)` rescaling.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `alpha` is outside `[0, 1]` or diffusion lengths are non-positive,
+/// or `SolverErr::NonConverged` if numerical inversion fails finiteness/determinant bounds.
 #[cfg(not(creusot))]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact reflective albedo alpha == 1.0 yields identically zero Marshak matrix"
+)]
 pub fn marshak_surface_matrix_f64(
     alpha: f64,
     d0: f64,
@@ -209,7 +223,15 @@ pub fn marshak_surface_matrix_f64(
 }
 
 /// Computes the exact P1 scalar Marshak Robin coefficient `h00` in `f64`.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `alpha` is outside `[0, 1]` or diffusion lengths are non-positive,
+/// or `SolverErr::NonConverged` if `h00` is non-finite.
 #[cfg(not(creusot))]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact reflective albedo alpha == 1.0 yields identically zero scalar Robin coefficient"
+)]
 pub fn marshak_p1_robin_f64(alpha: f64, d0: f64, d_ib: f64) -> Result<f64, SolverErr> {
     if !alpha.is_finite()
         || alpha < 0.0

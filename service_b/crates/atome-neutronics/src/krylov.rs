@@ -1,19 +1,394 @@
 //! Within-group Krylov solvers (`PCG` with `IC(0)` / Block-Jacobi, `GMRES(m)`, `BiCGSTAB`)
 //! and Eisenstat-Walker adaptive inner forcing (`ATOME-SPEC-02` Sec. 2.2).
 
+use std::cmp::Ordering;
+use std::time::Instant;
+
 use atome_data::{Bsr2x2MatrixF64, CsrMatrixF64, SolverErr};
+use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
+use rayon::prelude::*;
+
+use crate::envelope::BlockEnvelopeCholesky;
+
+pub(crate) const PAR_CELL_THRESHOLD: usize = 8_192;
+const PAR_VEC_THRESHOLD: usize = 65_536;
+
+fn parallel_slab_count() -> usize {
+    (rayon::current_num_threads() / 2).clamp(2, 4)
+}
+
+/// Computes `y = A * x` on flat 2-component unknowns `[phi0_hat_0, phi2_0, ...]`, parallelizing
+/// across cell chunks for large meshes (`nc >= 8192`).
+///
+/// # Panics
+/// Panics if `x.len() != 2 * n_cells` or `y.len() != 2 * n_cells`.
+pub fn sp3_matvec(mat: &Bsr2x2MatrixF64, x: &[f64], y: &mut [f64]) {
+    let nc = u32_to_usize(mat.n_cells);
+    if nc < PAR_CELL_THRESHOLD {
+        mat.matvec(x, y);
+        return;
+    }
+    let (x_pairs, x_rem) = x.as_chunks::<2>();
+    let (y_pairs, y_rem) = y.as_chunks_mut::<2>();
+    assert!(x_rem.is_empty() && y_rem.is_empty() && x_pairs.len() == nc && y_pairs.len() == nc);
+    let chunk_cells = nc.div_ceil(parallel_slab_count()).max(2048);
+    y_pairs
+        .par_chunks_mut(chunk_cells)
+        .enumerate()
+        .for_each(|(blk_idx, y_chunk)| {
+            let r_start = blk_idx * chunk_cells;
+            for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
+                let r = r_start + local_r;
+                let (start, end) = csr_row_range(&mat.indptr, r);
+                let cols = &mat.indices[start..end];
+                let blks = &mat.blocks[start..end];
+                let mut acc0 = 0.0;
+                let mut acc1 = 0.0;
+                for (&col, b) in cols.iter().zip(blks.iter()) {
+                    let xv = x_pairs[u32_to_usize(col)];
+                    acc0 += b[0] * xv[0] + b[1] * xv[1];
+                    acc1 += b[2] * xv[0] + b[3] * xv[1];
+                }
+                y_out[0] = acc0;
+                y_out[1] = acc1;
+            }
+        });
+}
+
+/// Computes `y = A * x` on scalar CSR unknowns, parallelizing across row chunks for large meshes (`n >= 8192`).
+///
+/// # Panics
+/// Panics if `x.len() != n_cols` or `y.len() != n_rows`.
+pub fn p1_matvec(mat: &CsrMatrixF64, x: &[f64], y: &mut [f64]) {
+    let nr = u32_to_usize(mat.n_rows);
+    let nc = u32_to_usize(mat.n_cols);
+    if nr < PAR_CELL_THRESHOLD {
+        mat.matvec(x, y);
+        return;
+    }
+    assert_eq!(x.len(), nc);
+    assert_eq!(y.len(), nr);
+    let chunk_rows = nr.div_ceil(parallel_slab_count()).max(2048);
+    y.par_chunks_mut(chunk_rows)
+        .enumerate()
+        .for_each(|(blk_idx, y_chunk)| {
+            let r_start = blk_idx * chunk_rows;
+            for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
+                let r = r_start + local_r;
+                let (start, end) = csr_row_range(&mat.indptr, r);
+                let cols = &mat.indices[start..end];
+                let vals = &mat.values[start..end];
+                let mut acc = 0.0;
+                for (&col, &val) in cols.iter().zip(vals.iter()) {
+                    acc += val * x[u32_to_usize(col)];
+                }
+                *y_out = acc;
+            }
+        });
+}
+
+/// Row-range kernel `y_r = (A x)_r` returning the partial dot product `sum_r x_r . y_r`.
+#[inline]
+fn bsr_rows_matvec_dot(
+    mat: &Bsr2x2MatrixF64,
+    x_pairs: &[[f64; 2]],
+    y_chunk: &mut [[f64; 2]],
+    r_start: usize,
+) -> f64 {
+    let mut d = 0.0_f64;
+    for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
+        let r = r_start + local_r;
+        let (start, end) = csr_row_range(&mat.indptr, r);
+        let cols = &mat.indices[start..end];
+        let blks = &mat.blocks[start..end];
+        let mut acc0 = 0.0;
+        let mut acc1 = 0.0;
+        for (&col, b) in cols.iter().zip(blks.iter()) {
+            let xv = x_pairs[u32_to_usize(col)];
+            acc0 += b[0] * xv[0] + b[1] * xv[1];
+            acc1 += b[2] * xv[0] + b[3] * xv[1];
+        }
+        *y_out = [acc0, acc1];
+        let xr = x_pairs[r];
+        d += xr[0] * acc0 + xr[1] * acc1;
+    }
+    d
+}
+
+/// Computes `y = A * x` and returns `x . y` in the same pass (fused PCG curvature `p^T A p`),
+/// with a deterministic fixed-chunk reduction on large meshes.
+///
+/// # Panics
+/// Panics if `x.len() != 2 * n_cells` or `y.len() != 2 * n_cells`.
+pub(crate) fn sp3_matvec_dot(mat: &Bsr2x2MatrixF64, x: &[f64], y: &mut [f64]) -> f64 {
+    let nc = u32_to_usize(mat.n_cells);
+    let (x_pairs, x_rem) = x.as_chunks::<2>();
+    let (y_pairs, y_rem) = y.as_chunks_mut::<2>();
+    assert!(x_rem.is_empty() && y_rem.is_empty() && x_pairs.len() == nc && y_pairs.len() == nc);
+    if nc < PAR_CELL_THRESHOLD {
+        return bsr_rows_matvec_dot(mat, x_pairs, y_pairs, 0);
+    }
+    let chunk_cells = nc.div_ceil(parallel_slab_count()).max(2048);
+    let partial: Vec<f64> = y_pairs
+        .par_chunks_mut(chunk_cells)
+        .enumerate()
+        .map(|(blk_idx, y_chunk)| bsr_rows_matvec_dot(mat, x_pairs, y_chunk, blk_idx * chunk_cells))
+        .collect();
+    partial.into_iter().sum()
+}
+
+/// Row-range kernel `y_r = (A x)_r` returning the partial dot product `sum_r x_r y_r`.
+#[inline]
+fn csr_rows_matvec_dot(mat: &CsrMatrixF64, x: &[f64], y_chunk: &mut [f64], r_start: usize) -> f64 {
+    let mut d = 0.0_f64;
+    for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
+        let r = r_start + local_r;
+        let (start, end) = csr_row_range(&mat.indptr, r);
+        let cols = &mat.indices[start..end];
+        let vals = &mat.values[start..end];
+        let mut acc = 0.0;
+        for (&col, &val) in cols.iter().zip(vals.iter()) {
+            acc += val * x[u32_to_usize(col)];
+        }
+        *y_out = acc;
+        d += x[r] * acc;
+    }
+    d
+}
+
+/// Computes `y = A * x` and returns `x . y` in the same pass for square scalar CSR matrices.
+///
+/// # Panics
+/// Panics if the matrix is not square or `x`/`y` lengths do not match its order.
+pub(crate) fn p1_matvec_dot(mat: &CsrMatrixF64, x: &[f64], y: &mut [f64]) -> f64 {
+    let nr = u32_to_usize(mat.n_rows);
+    assert!(u32_to_usize(mat.n_cols) == nr && x.len() == nr && y.len() == nr);
+    if nr < PAR_CELL_THRESHOLD {
+        return csr_rows_matvec_dot(mat, x, y, 0);
+    }
+    let chunk_rows = nr.div_ceil(parallel_slab_count()).max(2048);
+    let partial: Vec<f64> = y
+        .par_chunks_mut(chunk_rows)
+        .enumerate()
+        .map(|(blk_idx, y_chunk)| csr_rows_matvec_dot(mat, x, y_chunk, blk_idx * chunk_rows))
+        .collect();
+    partial.into_iter().sum()
+}
+
+/// Compact `SP3` within-group operator: full 2x2 diagonal blocks plus the diagonal face-coupling
+/// blocks `[-tau0, 0; 0, -5 tau2]` stored as two values (the FVM-SP3 interior faces never couple
+/// `phi0` with `phi2`). Entries keep the BSR column order (lower, diagonal, upper), so products
+/// are bitwise identical to [`Bsr2x2MatrixF64::matvec`] while streaming ~40 % fewer bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct CompactSp3 {
+    nc: usize,
+    diag: Vec<[f64; 4]>,
+    off_ptr: Vec<u32>,
+    lower_end: Vec<u32>,
+    off_cols: Vec<u32>,
+    off_vals: Vec<[f64; 2]>,
+}
+
+impl CompactSp3 {
+    /// Builds the compact form, or `None` if any off-diagonal block couples the two moments or a
+    /// diagonal block is missing (then the BSR kernels are used unchanged).
+    pub(crate) fn try_from_bsr(m: &Bsr2x2MatrixF64) -> Result<Option<Self>, SolverErr> {
+        let nc = u32_to_usize(m.n_cells);
+        if m.indptr.len() != nc + 1 || m.blocks.len() != m.indices.len() {
+            return Ok(None);
+        }
+        let n_off = m.indices.len().saturating_sub(nc);
+        let mut diag = Vec::with_capacity(nc);
+        let mut off_ptr = Vec::with_capacity(nc + 1);
+        let mut lower_end = Vec::with_capacity(nc);
+        let mut off_cols = Vec::with_capacity(n_off);
+        let mut off_vals = Vec::with_capacity(n_off);
+        off_ptr.push(0_u32);
+        for r in 0..nc {
+            let (s, e) = csr_row_range(&m.indptr, r);
+            let mut d = None;
+            let mut lower = usize_to_u32(off_cols.len())?;
+            for (&c, b) in m.indices[s..e].iter().zip(m.blocks[s..e].iter()) {
+                let cu = u32_to_usize(c);
+                if cu == r {
+                    d = Some(*b);
+                    lower = usize_to_u32(off_cols.len())?;
+                    continue;
+                }
+                if b[1].to_bits() != 0 || b[2].to_bits() != 0 {
+                    return Ok(None);
+                }
+                if cu < r {
+                    lower = usize_to_u32(off_cols.len() + 1)?;
+                }
+                off_cols.push(c);
+                off_vals.push([b[0], b[3]]);
+            }
+            let Some(d) = d else {
+                return Ok(None);
+            };
+            diag.push(d);
+            lower_end.push(lower);
+            off_ptr.push(usize_to_u32(off_cols.len())?);
+        }
+        Ok(Some(Self {
+            nc,
+            diag,
+            off_ptr,
+            lower_end,
+            off_cols,
+            off_vals,
+        }))
+    }
+
+    /// Row-range kernel `y_r = (A x)_r`, returning the partial dot `sum_r x_r . y_r`.
+    #[inline]
+    fn rows_matvec_dot(
+        &self,
+        x_pairs: &[[f64; 2]],
+        y_chunk: &mut [[f64; 2]],
+        r_start: usize,
+    ) -> f64 {
+        let mut dsum = 0.0_f64;
+        for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
+            let r = r_start + local_r;
+            let s = u32_to_usize(self.off_ptr[r]);
+            let m = u32_to_usize(self.lower_end[r]);
+            let e = u32_to_usize(self.off_ptr[r + 1]);
+            let mut acc0 = 0.0;
+            let mut acc1 = 0.0;
+            for (&c, v) in self.off_cols[s..m].iter().zip(self.off_vals[s..m].iter()) {
+                let xv = x_pairs[u32_to_usize(c)];
+                acc0 += v[0] * xv[0];
+                acc1 += v[1] * xv[1];
+            }
+            let b = self.diag[r];
+            let xr = x_pairs[r];
+            acc0 += b[0] * xr[0] + b[1] * xr[1];
+            acc1 += b[2] * xr[0] + b[3] * xr[1];
+            for (&c, v) in self.off_cols[m..e].iter().zip(self.off_vals[m..e].iter()) {
+                let xv = x_pairs[u32_to_usize(c)];
+                acc0 += v[0] * xv[0];
+                acc1 += v[1] * xv[1];
+            }
+            *y_out = [acc0, acc1];
+            dsum += xr[0] * acc0 + xr[1] * acc1;
+        }
+        dsum
+    }
+
+    /// `y = A x` returning `x . y` (deterministic fixed-chunk reduction on large meshes).
+    ///
+    /// # Panics
+    /// Panics if `x.len()` or `y.len()` differs from `2 * n_cells`.
+    pub(crate) fn matvec_dot(&self, x: &[f64], y: &mut [f64]) -> f64 {
+        let nc = self.nc;
+        let (x_pairs, x_rem) = x.as_chunks::<2>();
+        let (y_pairs, y_rem) = y.as_chunks_mut::<2>();
+        assert!(x_rem.is_empty() && y_rem.is_empty() && x_pairs.len() == nc && y_pairs.len() == nc);
+        if nc < PAR_CELL_THRESHOLD {
+            return self.rows_matvec_dot(x_pairs, y_pairs, 0);
+        }
+        let chunk_cells = nc.div_ceil(parallel_slab_count()).max(2048);
+        let partial: Vec<f64> = y_pairs
+            .par_chunks_mut(chunk_cells)
+            .enumerate()
+            .map(|(blk_idx, y_chunk)| self.rows_matvec_dot(x_pairs, y_chunk, blk_idx * chunk_cells))
+            .collect();
+        partial.into_iter().sum()
+    }
+
+    /// `y = A x`.
+    ///
+    /// # Panics
+    /// Panics if `x.len()` or `y.len()` differs from `2 * n_cells`.
+    pub(crate) fn matvec(&self, x: &[f64], y: &mut [f64]) {
+        let _ = self.matvec_dot(x, y);
+    }
+}
+
+/// Wall-clock nanosecond and iteration counters accumulated inside within-group Krylov solves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KrylovProfile {
+    /// Number of within-group Krylov linear solves invoked.
+    pub calls: u64,
+    /// Total inner Krylov iterations executed across all calls.
+    pub iters: u64,
+    /// Number of explicit residual refreshes triggered near convergence.
+    pub residual_refreshes: u64,
+    /// Cumulative nanoseconds spent inside sparse matrix-vector products (`matvec`).
+    pub spmv_ns: u64,
+    /// Cumulative nanoseconds spent applying preconditioners (`M^{-1} r`).
+    pub precond_ns: u64,
+    /// Cumulative nanoseconds in forward preconditioner sweep (`L y = r` or Jacobi).
+    pub precond_fwd_ns: u64,
+    /// Cumulative nanoseconds in backward preconditioner sweep (`L^T z = y`).
+    pub precond_bwd_ns: u64,
+    /// Cumulative nanoseconds spent in dot products and vector updates (`axpy`).
+    pub vec_ns: u64,
+    /// Cumulative nanoseconds spent in inner dot products (`dot`).
+    pub dot_ns: u64,
+    /// Cumulative nanoseconds spent in vector `axpy` and direction updates.
+    pub axpy_ns: u64,
+    /// Cumulative nanoseconds spent in exact residual refresh checks.
+    pub refresh_ns: u64,
+    /// Cumulative nanoseconds spent allocating buffers and forming initial residuals.
+    pub alloc_init_ns: u64,
+}
+
+impl KrylovProfile {
+    /// Accumulates all counters from `other` into `self`.
+    pub fn add_assign(&mut self, other: Self) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.iters = self.iters.saturating_add(other.iters);
+        self.residual_refreshes = self
+            .residual_refreshes
+            .saturating_add(other.residual_refreshes);
+        self.spmv_ns = self.spmv_ns.saturating_add(other.spmv_ns);
+        self.precond_ns = self.precond_ns.saturating_add(other.precond_ns);
+        self.precond_fwd_ns = self.precond_fwd_ns.saturating_add(other.precond_fwd_ns);
+        self.precond_bwd_ns = self.precond_bwd_ns.saturating_add(other.precond_bwd_ns);
+        self.vec_ns = self.vec_ns.saturating_add(other.vec_ns);
+        self.dot_ns = self.dot_ns.saturating_add(other.dot_ns);
+        self.axpy_ns = self.axpy_ns.saturating_add(other.axpy_ns);
+        self.refresh_ns = self.refresh_ns.saturating_add(other.refresh_ns);
+        self.alloc_init_ns = self.alloc_init_ns.saturating_add(other.alloc_init_ns);
+    }
+
+    /// Total profiled time summed across `spmv_ns`, `precond_ns`, `vec_ns`, `refresh_ns`, and `alloc_init_ns`.
+    #[must_use]
+    pub fn total_ns(&self) -> u64 {
+        self.spmv_ns
+            .saturating_add(self.precond_ns)
+            .saturating_add(self.vec_ns)
+            .saturating_add(self.refresh_ns)
+            .saturating_add(self.alloc_init_ns)
+    }
+}
+
+#[inline]
+pub(crate) fn elapsed_ns(t0: Instant) -> u64 {
+    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// Within-group preconditioner selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrecondKind {
+    /// Diagonal (scalar or 2x2 block) Jacobi preconditioner.
     BlockJacobi,
+    /// Incomplete Cholesky with zero fill (`IC(0)`), falling back to Jacobi if unstable.
     Ic0,
+    /// Exact reverse-Cuthill-McKee envelope Cholesky for small, low-bandwidth `SP3` operators
+    /// (`n_cells <= 16384`, mean envelope width `<= 64` blocks), otherwise `IC(0)`. Intended for
+    /// operators reused across many inner solves (eigenvalue / burnup / coupled TH loops).
+    Auto,
 }
 
 /// Eisenstat-Walker adaptive inner forcing (`ATOME-SPEC-02` Sec. 2.2):
 /// `eta_in = max(inner_floor, min(1e-2, 0.1 * outer_res))`.
 #[inline]
+#[must_use]
 pub fn eisenstat_walker_tol(outer_res: f64, inner_floor: f64) -> f64 {
     let floor = if inner_floor.is_finite() && inner_floor > 0.0 {
         inner_floor
@@ -29,86 +404,125 @@ pub fn eisenstat_walker_tol(outer_res: f64, inner_floor: f64) -> f64 {
 
 #[inline]
 pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    let n = a.len().min(b.len());
+    let (a_chunks, a_rem) = a[..n].as_chunks::<4>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<4>();
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        s0 += ac[0] * bc[0];
+        s1 += ac[1] * bc[1];
+        s2 += ac[2] * bc[2];
+        s3 += ac[3] * bc[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        sum += x * y;
+    }
+    sum
 }
 
-/// Scalar `IC(0)` incomplete Cholesky preconditioner for SPD `CsrMatrixF64` (falls back to Jacobi
-/// automatically if any diagonal pivot drops non-positive).
+type UpperCsr<T> = (Vec<u32>, Vec<u32>, Vec<T>);
+
+fn transpose_lower_csr_to_upper_rev<T: Copy>(
+    n: usize,
+    l_indptr: &[u32],
+    l_indices: &[u32],
+    l_vals: &[T],
+    tx: impl Fn(T) -> T,
+) -> Result<UpperCsr<T>, SolverErr> {
+    let mut counts = vec![0usize; n];
+    for &col in l_indices {
+        let j = u32_to_usize(col);
+        if j < n {
+            counts[n - 1 - j] += 1;
+        }
+    }
+    let mut u_indptr = Vec::with_capacity(n + 1);
+    u_indptr.push(0_u32);
+    let mut acc = 0usize;
+    for &c in &counts {
+        acc += c;
+        u_indptr.push(usize_to_u32(acc)?);
+    }
+    let nnz = l_indices.len();
+    let mut u_indices = vec![0_u32; nnz];
+    let mut u_vals: Vec<Option<T>> = vec![None; nnz];
+    let mut next_pos: Vec<usize> = u_indptr[..n].iter().map(|&p| u32_to_usize(p)).collect();
+    for i in 0..n {
+        let i_u32 = usize_to_u32(i)?;
+        let (s, e) = csr_row_range(l_indptr, i);
+        for (&col, &val) in l_indices[s..e].iter().zip(l_vals[s..e].iter()) {
+            let rev_j = n - 1 - u32_to_usize(col);
+            let dst = next_pos[rev_j];
+            u_indices[dst] = i_u32;
+            u_vals[dst] = Some(tx(val));
+            next_pos[rev_j] = dst + 1;
+        }
+    }
+    let packed = u_vals.into_iter().flatten().collect();
+    Ok((u_indptr, u_indices, packed))
+}
+
+/// Opaque scalar subdomain `IC(0)` core factor used by [`ScalarSlabFactor`].
 #[derive(Clone, Debug)]
-pub enum ScalarPrecond {
-    Jacobi {
-        inv_diag: Vec<f64>,
-    },
-    Ic0 {
-        n: usize,
-        l_indptr: Vec<u32>,
-        l_indices: Vec<u32>,
-        l_values: Vec<f64>,
-        inv_diag: Vec<f64>,
-    },
+pub struct ScalarIc0Core {
+    n: usize,
+    l_indptr: Vec<u32>,
+    l_indices: Vec<u32>,
+    l_values: Vec<f64>,
+    u_indptr_rev: Vec<u32>,
+    u_indices_rev: Vec<u32>,
+    u_values_rev: Vec<f64>,
+    inv_diag: Vec<f64>,
+    inv_diag_rev: Vec<f64>,
 }
 
-impl ScalarPrecond {
-    pub fn build(mat: &CsrMatrixF64, kind: PrecondKind) -> Result<Self, SolverErr> {
-        mat.validate("ScalarPrecond::build matrix")?;
-        let n = mat.n_rows as usize;
-        if mat.n_cols as usize != n {
-            return Err(SolverErr::InvalidInput(
-                "ScalarPrecond requires a square CSR matrix".to_string(),
-            ));
-        }
+/// Disjoint scalar subdomain factor stored in [`ScalarPrecond::ParallelIc0`].
+#[derive(Clone, Debug)]
+pub enum ScalarSlabFactor {
+    /// Diagonal Jacobi fallback on the subdomain.
+    Jacobi(Vec<f64>),
+    /// Incomplete Cholesky `IC(0)` factor on the subdomain.
+    Ic0(ScalarIc0Core),
+}
 
-        let mut jacobi_inv = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut d = 0.0;
-            let (s, e) = csr_row_range(&mat.indptr, i);
-            for k in s..e {
-                if mat.indices[k] as usize == i {
-                    d = mat.values[k];
-                    break;
-                }
-            }
-            if !d.is_finite() || d <= 0.0 {
-                return Err(SolverErr::NonConverged(format!(
-                    "non-positive scalar diagonal at row {i}: {d}"
-                )));
-            }
-            jacobi_inv.push(1.0 / d);
-        }
-
-        if matches!(kind, PrecondKind::BlockJacobi) {
-            return Ok(Self::Jacobi {
-                inv_diag: jacobi_inv,
-            });
-        }
-
-        // Build strictly lower-triangular sorted pattern from A
-        let mut l_indptr = Vec::with_capacity(n + 1);
+impl ScalarIc0Core {
+    fn factor_range(
+        mat: &CsrMatrixF64,
+        start: usize,
+        end: usize,
+    ) -> Result<ScalarSlabFactor, SolverErr> {
+        let len = end - start;
+        let mut jacobi_inv = Vec::with_capacity(len);
+        let mut l_indptr = Vec::with_capacity(len + 1);
         l_indptr.push(0_u32);
-        let mut l_indices: Vec<u32> = Vec::new();
-        let mut l_values = Vec::new();
-        let mut inv_diag = vec![0.0_f64; n];
+        let mut l_indices: Vec<u32> = Vec::with_capacity(len * 4);
+        let mut l_values = Vec::with_capacity(len * 4);
+        let mut inv_diag = vec![0.0_f64; len];
+        let mut fallback_jacobi = false;
 
-        for i in 0..n {
-            let (s, e) = csr_row_range(&mat.indptr, i);
-            let mut row_lower: Vec<(usize, f64)> = Vec::new();
+        for li in 0..len {
+            let gi = start + li;
+            let (s, e) = csr_row_range(&mat.indptr, gi);
             let mut a_ii = 0.0_f64;
-            for k in s..e {
-                let c = mat.indices[k] as usize;
-                if c < i {
-                    row_lower.push((c, mat.values[k]));
-                } else if c == i {
-                    a_ii = mat.values[k];
-                }
-            }
-            row_lower.sort_unstable_by_key(|&(c, _)| c);
-
             let row_start = l_indices.len();
             let mut row_sq_sum = 0.0_f64;
-            for (j, a_ij) in row_lower {
-                // Sparse inner product sum_{col < j} L_{i,col} * L_{j,col}
-                let js = l_indptr[j] as usize;
-                let je = l_indptr[j + 1] as usize;
+
+            for (&col_u32, &a_val) in mat.indices[s..e].iter().zip(mat.values[s..e].iter()) {
+                let c = u32_to_usize(col_u32);
+                if c == gi {
+                    a_ii = a_val;
+                    continue;
+                }
+                if c < start || c > gi || fallback_jacobi {
+                    continue;
+                }
+                let j = c - start;
+                let js = u32_to_usize(l_indptr[j]);
+                let je = u32_to_usize(l_indptr[j + 1]);
                 let mut pi = row_start;
                 let pi_end = l_indices.len();
                 let mut pj = js;
@@ -116,46 +530,341 @@ impl ScalarPrecond {
                 while pi < pi_end && pj < je {
                     let ci = l_indices[pi];
                     let cj = l_indices[pj];
-                    if ci == cj {
-                        acc += l_values[pi] * l_values[pj];
-                        pi += 1;
-                        pj += 1;
-                    } else if ci < cj {
-                        pi += 1;
-                    } else {
-                        pj += 1;
+                    match ci.cmp(&cj) {
+                        Ordering::Equal => {
+                            acc += l_values[pi] * l_values[pj];
+                            pi += 1;
+                            pj += 1;
+                        }
+                        Ordering::Less => pi += 1,
+                        Ordering::Greater => pj += 1,
                     }
                 }
-                let l_ij = (a_ij - acc) * inv_diag[j];
-                let j_u32 = u32::try_from(j)
-                    .map_err(|_| SolverErr::InvalidInput("IC(0) index exceeds u32".to_string()))?;
-                l_indices.push(j_u32);
+                let l_ij = (a_val - acc) * inv_diag[j];
+                l_indices.push(usize_to_u32(j)?);
                 l_values.push(l_ij);
                 row_sq_sum += l_ij * l_ij;
             }
 
-            let d_rem = a_ii - row_sq_sum;
-            if !d_rem.is_finite() || d_rem <= 1.0e-14 * a_ii.abs().max(1.0) {
-                return Ok(Self::Jacobi {
-                    inv_diag: jacobi_inv,
-                });
+            if !a_ii.is_finite() || a_ii <= 0.0 {
+                return Err(SolverErr::NonConverged(format!(
+                    "non-positive scalar diagonal at row {gi}: {a_ii}"
+                )));
             }
-            inv_diag[i] = 1.0 / d_rem.sqrt();
-            let ptr_u32 = u32::try_from(l_indices.len())
-                .map_err(|_| SolverErr::InvalidInput("IC(0) nnz exceeds u32".to_string()))?;
-            l_indptr.push(ptr_u32);
+            jacobi_inv.push(1.0 / a_ii);
+            if !fallback_jacobi {
+                let d_rem = a_ii - row_sq_sum;
+                if !d_rem.is_finite() || d_rem <= 1.0e-14 * a_ii.abs().max(1.0) {
+                    fallback_jacobi = true;
+                } else {
+                    inv_diag[li] = 1.0 / d_rem.sqrt();
+                    l_indptr.push(usize_to_u32(l_indices.len())?);
+                }
+            }
         }
 
-        Ok(Self::Ic0 {
-            n,
+        if fallback_jacobi {
+            return Ok(ScalarSlabFactor::Jacobi(jacobi_inv));
+        }
+
+        let (u_indptr_rev, u_indices_rev, u_values_rev) =
+            transpose_lower_csr_to_upper_rev(len, &l_indptr, &l_indices, &l_values, |v| v)?;
+        let inv_diag_rev: Vec<f64> = inv_diag.iter().copied().rev().collect();
+        Ok(ScalarSlabFactor::Ic0(Self {
+            n: len,
             l_indptr,
             l_indices,
             l_values,
+            u_indptr_rev,
+            u_indices_rev,
+            u_values_rev,
             inv_diag,
-        })
+            inv_diag_rev,
+        }))
     }
 
+    #[inline]
+    fn apply_fwd(&self, r: &[f64], z: &mut [f64]) {
+        for i in 0..self.n {
+            let mut sum = r[i];
+            let s = u32_to_usize(self.l_indptr[i]);
+            let e = u32_to_usize(self.l_indptr[i + 1]);
+            for (&j, &lij) in self.l_indices[s..e].iter().zip(self.l_values[s..e].iter()) {
+                sum -= lij * z[u32_to_usize(j)];
+            }
+            z[i] = sum * self.inv_diag[i];
+        }
+    }
+
+    #[inline]
+    fn apply_bwd(&self, z: &mut [f64]) {
+        let n = self.n;
+        for rev_i in 0..n {
+            let i = n - 1 - rev_i;
+            let mut sum = z[i];
+            let s = u32_to_usize(self.u_indptr_rev[rev_i]);
+            let e = u32_to_usize(self.u_indptr_rev[rev_i + 1]);
+            for (&j, &uij) in self.u_indices_rev[s..e]
+                .iter()
+                .zip(self.u_values_rev[s..e].iter())
+            {
+                sum -= uij * z[u32_to_usize(j)];
+            }
+            z[i] = sum * self.inv_diag_rev[rev_i];
+        }
+    }
+}
+
+/// Scalar `IC(0)` incomplete Cholesky preconditioner for SPD `CsrMatrixF64` (falls back to Jacobi
+/// automatically if any diagonal pivot drops non-positive).
+#[derive(Clone, Debug)]
+pub enum ScalarPrecond {
+    /// Point-Jacobi inverse diagonal preconditioner.
+    Jacobi {
+        /// Reciprocal diagonal entries `1 / A_{ii}`.
+        inv_diag: Vec<f64>,
+    },
+    /// Zero-fill incomplete Cholesky factor `L` with forward-streaming reversed-row `U = L^T`.
+    Ic0 {
+        /// Matrix order.
+        n: usize,
+        /// Strict lower-triangle row pointer array.
+        l_indptr: Vec<u32>,
+        /// Strict lower-triangle column indices.
+        l_indices: Vec<u32>,
+        /// Strict lower-triangle entries `L_{ij}`.
+        l_values: Vec<f64>,
+        /// Strict upper-triangle `U = L^T` row pointer array (reversed row order).
+        u_indptr: Vec<u32>,
+        /// Strict upper-triangle `U = L^T` column indices (reversed row order).
+        u_indices: Vec<u32>,
+        /// Strict upper-triangle `U = L^T` entries (reversed row order).
+        u_values: Vec<f64>,
+        /// Reciprocal Cholesky diagonal entries `1 / L_{ii}`.
+        inv_diag: Vec<f64>,
+        /// Reciprocal Cholesky diagonal entries in reversed row order.
+        inv_diag_rev: Vec<f64>,
+    },
+    /// Contiguous block-diagonal domain-decomposed parallel `IC(0)` preconditioner for large meshes.
+    ParallelIc0 {
+        /// Matrix order.
+        n: usize,
+        /// Rows per slab chunk (last slab may be shorter).
+        chunk_rows: usize,
+        /// Disjoint domain-decomposed scalar `IC(0)` slabs.
+        slabs: Vec<ScalarSlabFactor>,
+    },
+}
+
+impl ScalarPrecond {
+    /// Builds a scalar preconditioner (`BlockJacobi` or `IC(0)`) for square SPD matrix `mat`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `mat` fails validation, is non-square, or has a non-positive diagonal.
+    pub fn build(mat: &CsrMatrixF64, kind: PrecondKind) -> Result<Self, SolverErr> {
+        mat.validate("ScalarPrecond::build matrix")?;
+        Self::build_validated(mat, kind)
+    }
+
+    pub(crate) fn build_validated(
+        mat: &CsrMatrixF64,
+        kind: PrecondKind,
+    ) -> Result<Self, SolverErr> {
+        let n = u32_to_usize(mat.n_rows);
+        if u32_to_usize(mat.n_cols) != n {
+            return Err(SolverErr::InvalidInput(
+                "ScalarPrecond requires a square CSR matrix".to_string(),
+            ));
+        }
+
+        if matches!(kind, PrecondKind::BlockJacobi) {
+            let mut jacobi_inv = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut d = 0.0;
+                let (s, e) = csr_row_range(&mat.indptr, i);
+                for (&col, &val) in mat.indices[s..e].iter().zip(mat.values[s..e].iter()) {
+                    if u32_to_usize(col) == i {
+                        d = val;
+                        break;
+                    }
+                }
+                if !d.is_finite() || d <= 0.0 {
+                    return Err(SolverErr::NonConverged(format!(
+                        "non-positive scalar diagonal at row {i}: {d}"
+                    )));
+                }
+                jacobi_inv.push(1.0 / d);
+            }
+            return Ok(Self::Jacobi {
+                inv_diag: jacobi_inv,
+            });
+        }
+
+        if n >= PAR_CELL_THRESHOLD {
+            let p = parallel_slab_count();
+            let chunk_rows = n.div_ceil(p).max(1024);
+            let ranges: Vec<(usize, usize)> = (0..n)
+                .step_by(chunk_rows)
+                .map(|s| (s, (s + chunk_rows).min(n)))
+                .collect();
+            let slabs: Vec<ScalarSlabFactor> = ranges
+                .into_par_iter()
+                .map(|(s, e)| ScalarIc0Core::factor_range(mat, s, e))
+                .collect::<Result<Vec<_>, SolverErr>>()?;
+            return Ok(Self::ParallelIc0 {
+                n,
+                chunk_rows,
+                slabs,
+            });
+        }
+
+        match ScalarIc0Core::factor_range(mat, 0, n)? {
+            ScalarSlabFactor::Jacobi(inv_diag) => Ok(Self::Jacobi { inv_diag }),
+            ScalarSlabFactor::Ic0(core) => Ok(Self::Ic0 {
+                n: core.n,
+                l_indptr: core.l_indptr,
+                l_indices: core.l_indices,
+                l_values: core.l_values,
+                u_indptr: core.u_indptr_rev,
+                u_indices: core.u_indices_rev,
+                u_values: core.u_values_rev,
+                inv_diag: core.inv_diag,
+                inv_diag_rev: core.inv_diag_rev,
+            }),
+        }
+    }
+
+    /// Applies the preconditioner `z = M^{-1} r`.
+    ///
+    /// # Panics
+    /// Panics if `r.len()` or `z.len()` does not match the preconditioner order.
     pub fn apply(&self, r: &[f64], z: &mut [f64]) {
+        if let Self::ParallelIc0 {
+            n,
+            chunk_rows,
+            slabs,
+        } = self
+        {
+            assert!(r.len() == *n && z.len() == *n);
+            z.par_chunks_mut(*chunk_rows)
+                .zip(r.par_chunks(*chunk_rows))
+                .zip(slabs.par_iter())
+                .for_each(|((z_c, r_c), slab)| match slab {
+                    ScalarSlabFactor::Jacobi(inv_diag) => {
+                        for ((dst, &ri), &di) in z_c.iter_mut().zip(r_c.iter()).zip(inv_diag) {
+                            *dst = ri * di;
+                        }
+                    }
+                    ScalarSlabFactor::Ic0(core) => {
+                        core.apply_fwd(r_c, z_c);
+                        core.apply_bwd(z_c);
+                    }
+                });
+        } else {
+            self.apply_fwd(r, z);
+            self.apply_bwd(z);
+        }
+    }
+
+    /// Applies `z = M^{-1} r` and returns `r . z`, fusing the dot product into each parallel slab.
+    ///
+    /// # Panics
+    /// Panics if `r.len()` or `z.len()` does not match the preconditioner order.
+    pub(crate) fn apply_dot(&self, r: &[f64], z: &mut [f64]) -> f64 {
+        if let Self::ParallelIc0 {
+            n,
+            chunk_rows,
+            slabs,
+        } = self
+        {
+            assert!(r.len() == *n && z.len() == *n);
+            let partial: Vec<f64> = z
+                .par_chunks_mut(*chunk_rows)
+                .zip(r.par_chunks(*chunk_rows))
+                .zip(slabs.par_iter())
+                .map(|((z_c, r_c), slab)| {
+                    match slab {
+                        ScalarSlabFactor::Jacobi(inv_diag) => {
+                            for ((dst, &ri), &di) in z_c.iter_mut().zip(r_c.iter()).zip(inv_diag) {
+                                *dst = ri * di;
+                            }
+                        }
+                        ScalarSlabFactor::Ic0(core) => {
+                            core.apply_fwd(r_c, z_c);
+                            core.apply_bwd(z_c);
+                        }
+                    }
+                    dot(r_c, z_c)
+                })
+                .collect();
+            return partial.into_iter().sum();
+        }
+        self.apply(r, z);
+        dot(r, z)
+    }
+
+    /// Profiled [`Self::apply_dot`]: returns `(fwd_ns, bwd_ns, r . z)` (dot time folded into `bwd_ns`).
+    ///
+    /// # Panics
+    /// Panics if `r.len()` or `z.len()` does not match the preconditioner order.
+    pub(crate) fn apply_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64) {
+        let (f_ns, b_ns) = self.apply_profiled(r, z);
+        let t0 = Instant::now();
+        let d = dot(r, z);
+        (f_ns, b_ns.saturating_add(elapsed_ns(t0)), d)
+    }
+
+    /// Applies the preconditioner and returns `(fwd_ns, bwd_ns)` nanosecond timings.
+    ///
+    /// # Panics
+    /// Panics if `r.len()` or `z.len()` does not match the preconditioner order.
+    pub fn apply_profiled(&self, r: &[f64], z: &mut [f64]) -> (u64, u64) {
+        if let Self::ParallelIc0 {
+            n,
+            chunk_rows,
+            slabs,
+        } = self
+        {
+            assert!(r.len() == *n && z.len() == *n);
+            let t_wall = Instant::now();
+            let (sum_f, sum_b) = z
+                .par_chunks_mut(*chunk_rows)
+                .zip(r.par_chunks(*chunk_rows))
+                .zip(slabs.par_iter())
+                .map(|((z_c, r_c), slab)| match slab {
+                    ScalarSlabFactor::Jacobi(inv_diag) => {
+                        let t0 = Instant::now();
+                        for ((dst, &ri), &di) in z_c.iter_mut().zip(r_c.iter()).zip(inv_diag) {
+                            *dst = ri * di;
+                        }
+                        (u128::from(elapsed_ns(t0)), 0_u128)
+                    }
+                    ScalarSlabFactor::Ic0(core) => {
+                        let t0 = Instant::now();
+                        core.apply_fwd(r_c, z_c);
+                        let f_ns = elapsed_ns(t0);
+                        let t1 = Instant::now();
+                        core.apply_bwd(z_c);
+                        (u128::from(f_ns), u128::from(elapsed_ns(t1)))
+                    }
+                })
+                .reduce(|| (0_u128, 0_u128), |a, b| (a.0 + b.0, a.1 + b.1));
+            let wall = elapsed_ns(t_wall);
+            let tot = (sum_f + sum_b).max(1);
+            let fwd_ns = u64::try_from((u128::from(wall) * sum_f) / tot).unwrap_or(wall);
+            return (fwd_ns, wall.saturating_sub(fwd_ns));
+        }
+        let t0 = Instant::now();
+        self.apply_fwd(r, z);
+        let fwd_ns = elapsed_ns(t0);
+        let t1 = Instant::now();
+        self.apply_bwd(z);
+        let bwd_ns = elapsed_ns(t1);
+        (fwd_ns, bwd_ns)
+    }
+
+    #[inline]
+    fn apply_fwd(&self, r: &[f64], z: &mut [f64]) {
         match self {
             Self::Jacobi { inv_diag } => {
                 for ((dst, &ri), &di) in z.iter_mut().zip(r.iter()).zip(inv_diag.iter()) {
@@ -168,23 +877,43 @@ impl ScalarPrecond {
                 l_indices,
                 l_values,
                 inv_diag,
+                ..
             } => {
-                // Forward solve L y = r
                 for i in 0..*n {
                     let mut sum = r[i];
-                    for k in (l_indptr[i] as usize)..(l_indptr[i + 1] as usize) {
-                        sum -= l_values[k] * z[l_indices[k] as usize];
+                    let s = u32_to_usize(l_indptr[i]);
+                    let e = u32_to_usize(l_indptr[i + 1]);
+                    for (&j, &lij) in l_indices[s..e].iter().zip(l_values[s..e].iter()) {
+                        sum -= lij * z[u32_to_usize(j)];
                     }
                     z[i] = sum * inv_diag[i];
                 }
-                // Backward solve L^T z = y using transpose of L's lower rows
-                for i in (0..*n).rev() {
-                    let zi = z[i] * inv_diag[i];
-                    z[i] = zi;
-                    for k in (l_indptr[i] as usize)..(l_indptr[i + 1] as usize) {
-                        z[l_indices[k] as usize] -= l_values[k] * zi;
-                    }
+            }
+            Self::ParallelIc0 { .. } => {}
+        }
+    }
+
+    #[inline]
+    fn apply_bwd(&self, z: &mut [f64]) {
+        if let Self::Ic0 {
+            n,
+            u_indptr,
+            u_indices,
+            u_values,
+            inv_diag_rev,
+            ..
+        } = self
+        {
+            let n_len = *n;
+            for rev_i in 0..n_len {
+                let i = n_len - 1 - rev_i;
+                let mut sum = z[i];
+                let s = u32_to_usize(u_indptr[rev_i]);
+                let e = u32_to_usize(u_indptr[rev_i + 1]);
+                for (&j, &uij) in u_indices[s..e].iter().zip(u_values[s..e].iter()) {
+                    sum -= uij * z[u32_to_usize(j)];
                 }
+                z[i] = sum * inv_diag_rev[rev_i];
             }
         }
     }
@@ -206,9 +935,9 @@ fn invert_2x2(b: [f64; 4]) -> Option<[f64; 4]> {
 
 /// 2x2 block `L_i` lower-triangular Cholesky factor `[l00, 0, l10, l11]` and its inverse `[il00, 0, il10, il11]`.
 #[inline]
-fn cholesky_2x2_spd(d: [f64; 4]) -> Option<([f64; 4], [f64; 4])> {
+pub(crate) fn cholesky_2x2_spd(d: [f64; 4]) -> Option<([f64; 4], [f64; 4])> {
     let d00 = d[0];
-    let d01 = 0.5 * (d[1] + d[2]);
+    let d01 = f64::midpoint(d[1], d[2]);
     let d11 = d[3];
     if !d00.is_finite() || d00 <= 1.0e-14 {
         return None;
@@ -229,7 +958,7 @@ fn cholesky_2x2_spd(d: [f64; 4]) -> Option<([f64; 4], [f64; 4])> {
 }
 
 #[inline]
-fn mat2_mul_transpose(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+pub(crate) fn mat2_mul_transpose(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     // A * B^T
     [
         a[0] * b[0] + a[1] * b[1],
@@ -239,67 +968,147 @@ fn mat2_mul_transpose(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-/// 2x2 Block `IC(0)` incomplete Cholesky preconditioner for SPD `Bsr2x2MatrixF64` (`SP3`).
-/// Falls back automatically to 2x2 Block-Jacobi if any diagonal block fails SPD factorization.
+/// `f64` latency-optimized 2x2 block `IC(0)` factor (`G = L_D^{-1} L`, `H = L_D^{-T} L^T`).
 #[derive(Clone, Debug)]
-pub enum Block2x2Precond {
-    BlockJacobi {
-        inv_diag: Vec<[f64; 4]>,
-    },
-    Ic0 {
-        nc: usize,
-        l_indptr: Vec<u32>,
-        l_indices: Vec<u32>,
-        l_blocks: Vec<[f64; 4]>,
-        /// Lower-triangular Cholesky inverse `L_{ii}^{-1}` per cell.
-        diag_l_inv: Vec<[f64; 4]>,
-    },
+struct ScaledBlockIc0 {
+    nc: usize,
+    l_indptr: Vec<u32>,
+    l_indices: Vec<u32>,
+    l_blocks: Vec<[f64; 4]>,
+    u_indptr_rev: Vec<u32>,
+    u_indices_rev: Vec<u32>,
+    u_blocks_rev: Vec<[f64; 4]>,
+    diag_l_inv: Vec<[f64; 4]>,
+    diag_lt_inv_rev: Vec<[f64; 4]>,
 }
 
-impl Block2x2Precond {
-    pub fn build(mat: &Bsr2x2MatrixF64, kind: PrecondKind) -> Result<Self, SolverErr> {
-        mat.validate("Block2x2Precond::build matrix")?;
-        let nc = mat.n_cells as usize;
-        let mut jacobi_inv = Vec::with_capacity(nc);
-        for i in 0..nc {
-            let b = mat.diag_block(i);
-            let inv = invert_2x2(b).ok_or_else(|| {
-                SolverErr::NonConverged(format!("singular 2x2 diagonal block at cell {i}"))
-            })?;
-            jacobi_inv.push(inv);
-        }
+/// Result of a slab `IC(0)` factorization attempt (2x2 block-Jacobi fallback on breakdown).
+enum ScaledSlab {
+    Jacobi(Vec<[f64; 4]>),
+    Ic0(ScaledBlockIc0),
+}
 
-        if matches!(kind, PrecondKind::BlockJacobi) {
-            return Ok(Self::BlockJacobi {
-                inv_diag: jacobi_inv,
-            });
-        }
+/// Rounds a 2x2 block to `f32` storage (preconditioner-only data; arithmetic stays `f64`).
+#[inline]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "deliberate f64 -> f32 rounding of preconditioner factor storage"
+)]
+fn round_block_f32(b: [f64; 4]) -> [f32; 4] {
+    [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32]
+}
 
-        let mut l_indptr = Vec::with_capacity(nc + 1);
+/// Opaque mixed-precision 2x2 block subdomain `IC(0)` core used by [`BlockSlabFactor`] on large
+/// meshes. The factor is stored as `L~ = L_D (I + G~)` with unit-lower `G~ = f32(L_D^{-1} L)` and an
+/// exact transposed copy `G~^T` for the backward sweep, while the diagonal blocks `L_D^{-1}` stay
+/// `f64`. `M~ = L~ L~^T` is therefore exactly symmetric positive definite, within ~1e-7 relative
+/// of `IC(0)`, and the bandwidth-bound sweeps stream half the factor bytes.
+#[derive(Clone, Debug)]
+pub struct BlockIc0Core {
+    nc: usize,
+    l_indptr: Vec<u32>,
+    l_indices: Vec<u32>,
+    g_blocks: Vec<[f32; 4]>,
+    u_indptr_rev: Vec<u32>,
+    u_indices_rev: Vec<u32>,
+    gt_blocks_rev: Vec<[f32; 4]>,
+    diag_l_inv: Vec<[f64; 4]>,
+    diag_lt_inv_rev: Vec<[f64; 4]>,
+}
+
+/// Disjoint 2x2 block subdomain factor stored in [`Block2x2Precond::ParallelIc0`].
+#[derive(Clone, Debug)]
+pub enum BlockSlabFactor {
+    /// 2x2 block-Jacobi fallback on the subdomain.
+    Jacobi(Vec<[f64; 4]>),
+    /// 2x2 block incomplete Cholesky `IC(0)` factor on the subdomain.
+    Ic0(BlockIc0Core),
+}
+
+/// Rewrites a 2x2 block `IC(0)` factor into latency-optimized sweep form (`ATOME` Pass 4):
+/// forward blocks become `G_ij = L_ii^{-1} L_ij` and backward blocks `H_ij = L_ii^{-T} L_ji^T`, so
+/// each sweep row is `z_i = L_ii^{-1} r_i - sum_j G_ij z_j` with the diagonal solve off the
+/// row-to-row dependency chain. Backward rows are reordered so the most recently solved neighbour
+/// (`i + 1`) is subtracted last, keeping far-neighbour terms off the critical path too.
+/// Mathematically identical to `(L L^T)^{-1}`; only floating-point rounding order changes.
+fn scale_ic0_blocks_for_short_chains(
+    l_indptr: &[u32],
+    l_blocks: &mut [[f64; 4]],
+    diag_l_inv: &[[f64; 4]],
+    u_indptr_rev: &[u32],
+    u_indices_rev: &mut [u32],
+    u_blocks_rev: &mut [[f64; 4]],
+    diag_lt_inv_rev: &[[f64; 4]],
+) {
+    // Lower-triangular inverse `[a, 0, c, d]` times block `B` (row-major).
+    let lmul = |li: [f64; 4], b: [f64; 4]| {
+        [
+            li[0] * b[0],
+            li[0] * b[1],
+            li[2] * b[0] + li[3] * b[2],
+            li[2] * b[1] + li[3] * b[3],
+        ]
+    };
+    // Upper-triangular inverse `[a, b, 0, d]` times block `B` (row-major).
+    let umul = |ui: [f64; 4], b: [f64; 4]| {
+        [
+            ui[0] * b[0] + ui[1] * b[2],
+            ui[0] * b[1] + ui[1] * b[3],
+            ui[3] * b[2],
+            ui[3] * b[3],
+        ]
+    };
+    for (i, li) in diag_l_inv.iter().enumerate() {
+        let (s, e) = csr_row_range(l_indptr, i);
+        for blk in &mut l_blocks[s..e] {
+            *blk = lmul(*li, *blk);
+        }
+    }
+    for (rev_i, ui) in diag_lt_inv_rev.iter().enumerate() {
+        let (s, e) = csr_row_range(u_indptr_rev, rev_i);
+        for blk in &mut u_blocks_rev[s..e] {
+            *blk = umul(*ui, *blk);
+        }
+        u_indices_rev[s..e].reverse();
+        u_blocks_rev[s..e].reverse();
+    }
+}
+
+impl ScaledBlockIc0 {
+    fn factor_range(
+        mat: &Bsr2x2MatrixF64,
+        start: usize,
+        end: usize,
+    ) -> Result<ScaledSlab, SolverErr> {
+        let len = end - start;
+        let mut jacobi_inv = Vec::with_capacity(len);
+        let mut l_indptr = Vec::with_capacity(len + 1);
         l_indptr.push(0_u32);
-        let mut l_indices: Vec<u32> = Vec::new();
-        let mut l_blocks: Vec<[f64; 4]> = Vec::new();
-        let mut diag_l_inv = vec![[0.0_f64; 4]; nc];
+        let mut l_indices: Vec<u32> = Vec::with_capacity(len * 4);
+        let mut l_blocks: Vec<[f64; 4]> = Vec::with_capacity(len * 4);
+        let mut diag_l_inv = vec![[0.0_f64; 4]; len];
+        let mut fallback_jacobi = false;
 
-        for i in 0..nc {
-            let (s, e) = csr_row_range(&mat.indptr, i);
-            let mut row_lower: Vec<(usize, [f64; 4])> = Vec::new();
-            let mut a_ii = [0.0_f64; 4];
-            for k in s..e {
-                let c = mat.indices[k] as usize;
-                if c < i {
-                    row_lower.push((c, mat.blocks[k]));
-                } else if c == i {
-                    a_ii = mat.blocks[k];
-                }
-            }
-            row_lower.sort_unstable_by_key(|&(c, _)| c);
-
+        for li in 0..len {
+            let gi = start + li;
+            let (s, e) = csr_row_range(&mat.indptr, gi);
+            let mut found_diag = None;
             let row_start = l_indices.len();
             let mut sum_llt = [0.0_f64; 4];
-            for (j, a_ij) in row_lower {
-                let js = l_indptr[j] as usize;
-                let je = l_indptr[j + 1] as usize;
+
+            for (&col_u32, &a_blk) in mat.indices[s..e].iter().zip(mat.blocks[s..e].iter()) {
+                let c = u32_to_usize(col_u32);
+                if c == gi {
+                    found_diag = Some(a_blk);
+                    continue;
+                }
+                if c < start || c > gi || fallback_jacobi {
+                    continue;
+                }
+                let j = c - start;
+                let js = u32_to_usize(l_indptr[j]);
+                let je = u32_to_usize(l_indptr[j + 1]);
                 let mut pi = row_start;
                 let pi_end = l_indices.len();
                 let mut pj = js;
@@ -307,121 +1116,1187 @@ impl Block2x2Precond {
                 while pi < pi_end && pj < je {
                     let ci = l_indices[pi];
                     let cj = l_indices[pj];
-                    if ci == cj {
-                        let p = mat2_mul_transpose(l_blocks[pi], l_blocks[pj]);
-                        acc[0] += p[0];
-                        acc[1] += p[1];
-                        acc[2] += p[2];
-                        acc[3] += p[3];
-                        pi += 1;
-                        pj += 1;
-                    } else if ci < cj {
-                        pi += 1;
-                    } else {
-                        pj += 1;
+                    match ci.cmp(&cj) {
+                        Ordering::Equal => {
+                            let p = mat2_mul_transpose(l_blocks[pi], l_blocks[pj]);
+                            acc[0] += p[0];
+                            acc[1] += p[1];
+                            acc[2] += p[2];
+                            acc[3] += p[3];
+                            pi += 1;
+                            pj += 1;
+                        }
+                        Ordering::Less => pi += 1,
+                        Ordering::Greater => pj += 1,
                     }
                 }
                 let s_ij = [
-                    a_ij[0] - acc[0],
-                    a_ij[1] - acc[1],
-                    a_ij[2] - acc[2],
-                    a_ij[3] - acc[3],
+                    a_blk[0] - acc[0],
+                    a_blk[1] - acc[1],
+                    a_blk[2] - acc[2],
+                    a_blk[3] - acc[3],
                 ];
-                // L_{ij} = S_{ij} * (L_{jj}^{-1})^T
                 let l_ij = mat2_mul_transpose(s_ij, diag_l_inv[j]);
                 let llt = mat2_mul_transpose(l_ij, l_ij);
                 sum_llt[0] += llt[0];
                 sum_llt[1] += llt[1];
                 sum_llt[2] += llt[2];
                 sum_llt[3] += llt[3];
-                let j_u32 = u32::try_from(j).map_err(|_| {
-                    SolverErr::InvalidInput("Block IC(0) index exceeds u32".to_string())
-                })?;
-                l_indices.push(j_u32);
+                l_indices.push(usize_to_u32(j)?);
                 l_blocks.push(l_ij);
             }
 
-            let d_rem = [
-                a_ii[0] - sum_llt[0],
-                a_ii[1] - sum_llt[1],
-                a_ii[2] - sum_llt[2],
-                a_ii[3] - sum_llt[3],
-            ];
-            let Some((_, l_inv)) = cholesky_2x2_spd(d_rem) else {
-                return Ok(Self::BlockJacobi {
-                    inv_diag: jacobi_inv,
-                });
-            };
-            diag_l_inv[i] = l_inv;
-            let ptr_u32 = u32::try_from(l_indices.len())
-                .map_err(|_| SolverErr::InvalidInput("Block IC(0) nnz exceeds u32".to_string()))?;
-            l_indptr.push(ptr_u32);
+            let a_ii = found_diag.ok_or_else(|| {
+                SolverErr::InvalidInput(format!("BSR matrix missing diagonal block at cell {gi}"))
+            })?;
+            let inv = invert_2x2(a_ii).ok_or_else(|| {
+                SolverErr::NonConverged(format!("singular 2x2 diagonal block at cell {gi}"))
+            })?;
+            jacobi_inv.push(inv);
+
+            if !fallback_jacobi {
+                let d_rem = [
+                    a_ii[0] - sum_llt[0],
+                    a_ii[1] - sum_llt[1],
+                    a_ii[2] - sum_llt[2],
+                    a_ii[3] - sum_llt[3],
+                ];
+                if let Some((_, l_inv)) = cholesky_2x2_spd(d_rem) {
+                    diag_l_inv[li] = l_inv;
+                    l_indptr.push(usize_to_u32(l_indices.len())?);
+                } else {
+                    fallback_jacobi = true;
+                }
+            }
         }
 
-        Ok(Self::Ic0 {
-            nc,
+        if fallback_jacobi {
+            return Ok(ScaledSlab::Jacobi(jacobi_inv));
+        }
+
+        let (u_indptr_rev, mut u_indices_rev, mut u_blocks_rev) =
+            transpose_lower_csr_to_upper_rev(len, &l_indptr, &l_indices, &l_blocks, |b| {
+                [b[0], b[2], b[1], b[3]]
+            })?;
+        let diag_lt_inv_rev: Vec<[f64; 4]> = diag_l_inv
+            .iter()
+            .rev()
+            .map(|d| [d[0], d[2], d[1], d[3]])
+            .collect();
+        scale_ic0_blocks_for_short_chains(
+            &l_indptr,
+            &mut l_blocks,
+            &diag_l_inv,
+            &u_indptr_rev,
+            &mut u_indices_rev,
+            &mut u_blocks_rev,
+            &diag_lt_inv_rev,
+        );
+
+        Ok(ScaledSlab::Ic0(Self {
+            nc: len,
             l_indptr,
             l_indices,
             l_blocks,
+            u_indptr_rev,
+            u_indices_rev,
+            u_blocks_rev,
             diag_l_inv,
+            diag_lt_inv_rev,
+        }))
+    }
+}
+
+impl BlockIc0Core {
+    /// Builds the mixed-precision slab core from the `f64` scaled factor (uses its `G` blocks and
+    /// recomputes the exact transpose of their `f32` rounding for the backward sweep).
+    fn from_scaled(sc: &ScaledBlockIc0) -> Result<Self, SolverErr> {
+        let g_blocks: Vec<[f32; 4]> = sc.l_blocks.iter().map(|&b| round_block_f32(b)).collect();
+        let (u_indptr_rev, mut u_indices_rev, gt_rev_f64) = transpose_lower_csr_to_upper_rev(
+            sc.nc,
+            &sc.l_indptr,
+            &sc.l_indices,
+            &sc.l_blocks,
+            |b| [b[0], b[2], b[1], b[3]],
+        )?;
+        let mut gt_blocks_rev: Vec<[f32; 4]> =
+            gt_rev_f64.iter().map(|&b| round_block_f32(b)).collect();
+        for rev_i in 0..sc.nc {
+            let (s, e) = csr_row_range(&u_indptr_rev, rev_i);
+            u_indices_rev[s..e].reverse();
+            gt_blocks_rev[s..e].reverse();
+        }
+        Ok(Self {
+            nc: sc.nc,
+            l_indptr: sc.l_indptr.clone(),
+            l_indices: sc.l_indices.clone(),
+            g_blocks,
+            u_indptr_rev,
+            u_indices_rev,
+            gt_blocks_rev,
+            diag_l_inv: sc.diag_l_inv.clone(),
+            diag_lt_inv_rev: sc.diag_lt_inv_rev.clone(),
         })
     }
 
-    pub fn apply(&self, r: &[f64], z: &mut [f64]) {
-        match self {
-            Self::BlockJacobi { inv_diag } => {
-                for (i, d) in inv_diag.iter().enumerate() {
-                    let r0 = r[2 * i];
-                    let r1 = r[2 * i + 1];
-                    z[2 * i] = d[0] * r0 + d[1] * r1;
-                    z[2 * i + 1] = d[2] * r0 + d[3] * r1;
-                }
+    /// Forward sweep `y_i = L_ii^{-1} r_i - sum_{j<i} G~_ij y_j`.
+    #[inline]
+    fn apply_fwd(&self, r: &[f64], z: &mut [f64]) {
+        let (r_pairs, r_rem) = r.as_chunks::<2>();
+        let (z_pairs, z_rem) = z.as_chunks_mut::<2>();
+        assert!(
+            r_rem.is_empty()
+                && z_rem.is_empty()
+                && r_pairs.len() == self.nc
+                && z_pairs.len() == self.nc
+        );
+        for (i, ri) in r_pairs.iter().enumerate() {
+            let s = u32_to_usize(self.l_indptr[i]);
+            let e = u32_to_usize(self.l_indptr[i + 1]);
+            let li = self.diag_l_inv[i];
+            let mut s0 = li[0] * ri[0];
+            let mut s1 = li[2] * ri[0] + li[3] * ri[1];
+            for (&j, g) in self.l_indices[s..e].iter().zip(self.g_blocks[s..e].iter()) {
+                let yj = z_pairs[u32_to_usize(j)];
+                s0 -= f64::from(g[0]) * yj[0] + f64::from(g[1]) * yj[1];
+                s1 -= f64::from(g[2]) * yj[0] + f64::from(g[3]) * yj[1];
             }
+            z_pairs[i] = [s0, s1];
+        }
+    }
+
+    /// Backward sweep on `w = L_D^T z`: `w_i = y_i - sum_{j>i} G~_ji^T w_j` (no diagonal on the
+    /// row-to-row chain, nearest neighbour last), then the diagonal pass `z_i = L_ii^{-T} w_i`.
+    #[inline]
+    fn apply_bwd(&self, z: &mut [f64]) {
+        let nc = self.nc;
+        let (z_pairs, z_rem) = z.as_chunks_mut::<2>();
+        assert!(z_rem.is_empty() && z_pairs.len() == nc);
+        for rev_i in 0..nc {
+            let i = nc - 1 - rev_i;
+            let s = u32_to_usize(self.u_indptr_rev[rev_i]);
+            let e = u32_to_usize(self.u_indptr_rev[rev_i + 1]);
+            let yi = z_pairs[i];
+            let mut s0 = yi[0];
+            let mut s1 = yi[1];
+            for (&j, u) in self.u_indices_rev[s..e]
+                .iter()
+                .zip(self.gt_blocks_rev[s..e].iter())
+            {
+                let wj = z_pairs[u32_to_usize(j)];
+                s0 -= f64::from(u[0]) * wj[0] + f64::from(u[1]) * wj[1];
+                s1 -= f64::from(u[2]) * wj[0] + f64::from(u[3]) * wj[1];
+            }
+            z_pairs[i] = [s0, s1];
+        }
+        for (zi, lt) in z_pairs.iter_mut().zip(self.diag_lt_inv_rev.iter().rev()) {
+            let w = *zi;
+            *zi = [lt[0] * w[0] + lt[1] * w[1], lt[3] * w[1]];
+        }
+    }
+}
+
+fn apply_block_jacobi_pairs(inv_diag: &[[f64; 4]], r: &[f64], z: &mut [f64]) {
+    let (r_pairs, r_rem) = r.as_chunks::<2>();
+    let (z_pairs, z_rem) = z.as_chunks_mut::<2>();
+    assert!(
+        r_rem.is_empty()
+            && z_rem.is_empty()
+            && r_pairs.len() == inv_diag.len()
+            && z_pairs.len() == inv_diag.len()
+    );
+    for ((dst, &ri), &d) in z_pairs.iter_mut().zip(r_pairs.iter()).zip(inv_diag.iter()) {
+        *dst = [d[0] * ri[0] + d[1] * ri[1], d[2] * ri[0] + d[3] * ri[1]];
+    }
+}
+
+/// 2x2 Block `IC(0)` incomplete Cholesky preconditioner for SPD `Bsr2x2MatrixF64` (`SP3`).
+/// Falls back automatically to 2x2 Block-Jacobi if any diagonal block fails SPD factorization.
+#[derive(Clone, Debug)]
+pub enum Block2x2Precond {
+    /// Cell-wise 2x2 inverse diagonal block preconditioner.
+    BlockJacobi {
+        /// Inverted 2x2 diagonal blocks per cell.
+        inv_diag: Vec<[f64; 4]>,
+    },
+    /// Block zero-fill incomplete Cholesky factor `L` with forward-streaming reversed-row `U = L^T`.
+    Ic0 {
+        /// Number of mesh cells.
+        nc: usize,
+        /// Strict lower-triangle block row pointer array.
+        l_indptr: Vec<u32>,
+        /// Strict lower-triangle block column indices.
+        l_indices: Vec<u32>,
+        /// Strict lower-triangle 2x2 blocks pre-scaled as `G_{ij} = L_{ii}^{-1} L_{ij}`.
+        l_blocks: Vec<[f64; 4]>,
+        /// Strict upper-triangle `U = L^T` block row pointer array (reversed row order).
+        u_indptr: Vec<u32>,
+        /// Strict upper-triangle `U = L^T` block column indices (reversed row order).
+        u_indices: Vec<u32>,
+        /// Strict upper-triangle blocks pre-scaled as `H_{ij} = L_{ii}^{-T} L_{ji}^T` (reversed row
+        /// order, nearest solved neighbour last).
+        u_blocks: Vec<[f64; 4]>,
+        /// Lower-triangular Cholesky inverse `L_{ii}^{-1}` per cell.
+        diag_l_inv: Vec<[f64; 4]>,
+        /// Transposed inverse `(L_{ii}^{-1})^T` in reversed row order.
+        diag_lt_inv: Vec<[f64; 4]>,
+    },
+    /// Exact envelope Cholesky factor `P A P^T = L L^T` (selected by [`PrecondKind::Auto`]).
+    Envelope(BlockEnvelopeCholesky),
+    /// Contiguous block-diagonal domain-decomposed parallel `IC(0)` preconditioner for large meshes.
+    ParallelIc0 {
+        /// Number of mesh cells.
+        nc: usize,
+        /// Cells per slab chunk (last slab may be shorter).
+        chunk_cells: usize,
+        /// Disjoint domain-decomposed 2x2 block `IC(0)` slabs.
+        slabs: Vec<BlockSlabFactor>,
+    },
+}
+
+impl Block2x2Precond {
+    /// Builds a 2x2 block preconditioner (`BlockJacobi` or `IC(0)`) for SPD BSR matrix `mat`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `mat` fails validation or has a singular/missing diagonal block.
+    pub fn build(mat: &Bsr2x2MatrixF64, kind: PrecondKind) -> Result<Self, SolverErr> {
+        mat.validate("Block2x2Precond::build matrix")?;
+        Self::build_validated(mat, kind)
+    }
+
+    pub(crate) fn build_validated(
+        mat: &Bsr2x2MatrixF64,
+        kind: PrecondKind,
+    ) -> Result<Self, SolverErr> {
+        let nc = u32_to_usize(mat.n_cells);
+        if matches!(kind, PrecondKind::BlockJacobi) {
+            let mut jacobi_inv = Vec::with_capacity(nc);
+            for i in 0..nc {
+                let (s, e) = csr_row_range(&mat.indptr, i);
+                let mut b_diag = None;
+                for (&col_u32, &blk) in mat.indices[s..e].iter().zip(mat.blocks[s..e].iter()) {
+                    if u32_to_usize(col_u32) == i {
+                        b_diag = Some(blk);
+                        break;
+                    }
+                }
+                let b = b_diag.ok_or_else(|| {
+                    SolverErr::InvalidInput(format!(
+                        "BSR matrix missing diagonal block at cell {i}"
+                    ))
+                })?;
+                let inv = invert_2x2(b).ok_or_else(|| {
+                    SolverErr::NonConverged(format!("singular 2x2 diagonal block at cell {i}"))
+                })?;
+                jacobi_inv.push(inv);
+            }
+            return Ok(Self::BlockJacobi {
+                inv_diag: jacobi_inv,
+            });
+        }
+
+        if matches!(kind, PrecondKind::Auto)
+            && let Some(fac) = BlockEnvelopeCholesky::try_build(mat)?
+        {
+            return Ok(Self::Envelope(fac));
+        }
+
+        if nc >= PAR_CELL_THRESHOLD {
+            let p = parallel_slab_count();
+            let chunk_cells = nc.div_ceil(p).max(1024);
+            let ranges: Vec<(usize, usize)> = (0..nc)
+                .step_by(chunk_cells)
+                .map(|s| (s, (s + chunk_cells).min(nc)))
+                .collect();
+            let slabs: Vec<BlockSlabFactor> = ranges
+                .into_par_iter()
+                .map(|(s, e)| match ScaledBlockIc0::factor_range(mat, s, e)? {
+                    ScaledSlab::Jacobi(inv) => Ok(BlockSlabFactor::Jacobi(inv)),
+                    ScaledSlab::Ic0(sc) => {
+                        Ok(BlockSlabFactor::Ic0(BlockIc0Core::from_scaled(&sc)?))
+                    }
+                })
+                .collect::<Result<Vec<_>, SolverErr>>()?;
+            return Ok(Self::ParallelIc0 {
+                nc,
+                chunk_cells,
+                slabs,
+            });
+        }
+
+        match ScaledBlockIc0::factor_range(mat, 0, nc)? {
+            ScaledSlab::Jacobi(inv_diag) => Ok(Self::BlockJacobi { inv_diag }),
+            ScaledSlab::Ic0(core) => Ok(Self::Ic0 {
+                nc: core.nc,
+                l_indptr: core.l_indptr,
+                l_indices: core.l_indices,
+                l_blocks: core.l_blocks,
+                u_indptr: core.u_indptr_rev,
+                u_indices: core.u_indices_rev,
+                u_blocks: core.u_blocks_rev,
+                diag_l_inv: core.diag_l_inv,
+                diag_lt_inv: core.diag_lt_inv_rev,
+            }),
+        }
+    }
+
+    /// Applies the 2x2 block preconditioner `z = M^{-1} r`.
+    ///
+    /// # Panics
+    /// Panics if `r.len()` or `z.len()` does not match `2 * nc`.
+    pub fn apply(&self, r: &[f64], z: &mut [f64]) {
+        if let Self::ParallelIc0 {
+            nc,
+            chunk_cells,
+            slabs,
+        } = self
+        {
+            assert!(r.len() == 2 * *nc && z.len() == 2 * *nc);
+            let step = 2 * *chunk_cells;
+            z.par_chunks_mut(step)
+                .zip(r.par_chunks(step))
+                .zip(slabs.par_iter())
+                .for_each(|((z_c, r_c), slab)| match slab {
+                    BlockSlabFactor::Jacobi(inv_diag) => {
+                        apply_block_jacobi_pairs(inv_diag, r_c, z_c);
+                    }
+                    BlockSlabFactor::Ic0(core) => {
+                        core.apply_fwd(r_c, z_c);
+                        core.apply_bwd(z_c);
+                    }
+                });
+        } else if let Self::Envelope(fac) = self {
+            fac.apply(r, z);
+        } else {
+            self.apply_fwd(r, z);
+            self.apply_bwd(z);
+        }
+    }
+
+    /// Applies `z = M^{-1} r` and returns `r . z`, fusing the dot product into each parallel slab
+    /// while its `z` chunk is still cache-resident (deterministic fixed-slab reduction).
+    ///
+    /// # Panics
+    /// Panics if `r.len()` or `z.len()` does not match `2 * nc`.
+    pub(crate) fn apply_dot(&self, r: &[f64], z: &mut [f64]) -> f64 {
+        if let Self::ParallelIc0 {
+            nc,
+            chunk_cells,
+            slabs,
+        } = self
+        {
+            assert!(r.len() == 2 * *nc && z.len() == 2 * *nc);
+            let step = 2 * *chunk_cells;
+            let partial: Vec<f64> = z
+                .par_chunks_mut(step)
+                .zip(r.par_chunks(step))
+                .zip(slabs.par_iter())
+                .map(|((z_c, r_c), slab)| {
+                    match slab {
+                        BlockSlabFactor::Jacobi(inv_diag) => {
+                            apply_block_jacobi_pairs(inv_diag, r_c, z_c);
+                        }
+                        BlockSlabFactor::Ic0(core) => {
+                            core.apply_fwd(r_c, z_c);
+                            core.apply_bwd(z_c);
+                        }
+                    }
+                    dot(r_c, z_c)
+                })
+                .collect();
+            return partial.into_iter().sum();
+        }
+        self.apply(r, z);
+        dot(r, z)
+    }
+
+    /// Profiled [`Self::apply_dot`]: returns `(fwd_ns, bwd_ns, r . z)` (dot time folded into `bwd_ns`).
+    ///
+    /// # Panics
+    /// Panics if `r.len()` or `z.len()` does not match `2 * nc`.
+    pub(crate) fn apply_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64) {
+        if let Self::ParallelIc0 {
+            nc,
+            chunk_cells,
+            slabs,
+        } = self
+        {
+            assert!(r.len() == 2 * *nc && z.len() == 2 * *nc);
+            let step = 2 * *chunk_cells;
+            let t_wall = Instant::now();
+            let parts: Vec<(u128, u128, f64)> = z
+                .par_chunks_mut(step)
+                .zip(r.par_chunks(step))
+                .zip(slabs.par_iter())
+                .map(|((z_c, r_c), slab)| match slab {
+                    BlockSlabFactor::Jacobi(inv_diag) => {
+                        let t0 = Instant::now();
+                        apply_block_jacobi_pairs(inv_diag, r_c, z_c);
+                        let d = dot(r_c, z_c);
+                        (u128::from(elapsed_ns(t0)), 0_u128, d)
+                    }
+                    BlockSlabFactor::Ic0(core) => {
+                        let t0 = Instant::now();
+                        core.apply_fwd(r_c, z_c);
+                        let f_ns = elapsed_ns(t0);
+                        let t1 = Instant::now();
+                        core.apply_bwd(z_c);
+                        let d = dot(r_c, z_c);
+                        (u128::from(f_ns), u128::from(elapsed_ns(t1)), d)
+                    }
+                })
+                .collect();
+            let wall = elapsed_ns(t_wall);
+            let (mut sum_f, mut sum_b, mut d) = (0_u128, 0_u128, 0.0_f64);
+            for (f, b, dd) in parts {
+                sum_f += f;
+                sum_b += b;
+                d += dd;
+            }
+            let tot = (sum_f + sum_b).max(1);
+            let fwd_ns = u64::try_from((u128::from(wall) * sum_f) / tot).unwrap_or(wall);
+            return (fwd_ns, wall.saturating_sub(fwd_ns), d);
+        }
+        let (f_ns, b_ns) = self.apply_profiled(r, z);
+        let t0 = Instant::now();
+        let d = dot(r, z);
+        (f_ns, b_ns.saturating_add(elapsed_ns(t0)), d)
+    }
+
+    /// Applies the 2x2 block preconditioner and returns `(fwd_ns, bwd_ns)` nanosecond timings.
+    ///
+    /// # Panics
+    /// Panics if `r.len()` or `z.len()` does not match `2 * nc`.
+    pub fn apply_profiled(&self, r: &[f64], z: &mut [f64]) -> (u64, u64) {
+        if let Self::ParallelIc0 {
+            nc,
+            chunk_cells,
+            slabs,
+        } = self
+        {
+            assert!(r.len() == 2 * *nc && z.len() == 2 * *nc);
+            let step = 2 * *chunk_cells;
+            let t_wall = Instant::now();
+            let (sum_f, sum_b) = z
+                .par_chunks_mut(step)
+                .zip(r.par_chunks(step))
+                .zip(slabs.par_iter())
+                .map(|((z_c, r_c), slab)| match slab {
+                    BlockSlabFactor::Jacobi(inv_diag) => {
+                        let t0 = Instant::now();
+                        apply_block_jacobi_pairs(inv_diag, r_c, z_c);
+                        (u128::from(elapsed_ns(t0)), 0_u128)
+                    }
+                    BlockSlabFactor::Ic0(core) => {
+                        let t0 = Instant::now();
+                        core.apply_fwd(r_c, z_c);
+                        let f_ns = elapsed_ns(t0);
+                        let t1 = Instant::now();
+                        core.apply_bwd(z_c);
+                        (u128::from(f_ns), u128::from(elapsed_ns(t1)))
+                    }
+                })
+                .reduce(|| (0_u128, 0_u128), |a, b| (a.0 + b.0, a.1 + b.1));
+            let wall = elapsed_ns(t_wall);
+            let tot = (sum_f + sum_b).max(1);
+            let fwd_ns = u64::try_from((u128::from(wall) * sum_f) / tot).unwrap_or(wall);
+            return (fwd_ns, wall.saturating_sub(fwd_ns));
+        }
+        if let Self::Envelope(fac) = self {
+            let t0 = Instant::now();
+            let mut y = vec![[0.0_f64; 2]; fac.n_cells()];
+            fac.forward(r, &mut y);
+            let fwd_ns = elapsed_ns(t0);
+            let t1 = Instant::now();
+            fac.backward(&mut y, z);
+            return (fwd_ns, elapsed_ns(t1));
+        }
+        let t0 = Instant::now();
+        self.apply_fwd(r, z);
+        let fwd_ns = elapsed_ns(t0);
+        let t1 = Instant::now();
+        self.apply_bwd(z);
+        let bwd_ns = elapsed_ns(t1);
+        (fwd_ns, bwd_ns)
+    }
+
+    #[inline]
+    fn apply_fwd(&self, r: &[f64], z: &mut [f64]) {
+        match self {
+            Self::BlockJacobi { inv_diag } => apply_block_jacobi_pairs(inv_diag, r, z),
             Self::Ic0 {
                 nc,
                 l_indptr,
                 l_indices,
                 l_blocks,
                 diag_l_inv,
+                ..
             } => {
-                // Forward block solve L y = r
-                for i in 0..*nc {
-                    let mut s0 = r[2 * i];
-                    let mut s1 = r[2 * i + 1];
-                    for k in (l_indptr[i] as usize)..(l_indptr[i + 1] as usize) {
-                        let j = l_indices[k] as usize;
-                        let b = l_blocks[k];
-                        let y0 = z[2 * j];
-                        let y1 = z[2 * j + 1];
-                        s0 -= b[0] * y0 + b[1] * y1;
-                        s1 -= b[2] * y0 + b[3] * y1;
-                    }
+                let (r_pairs, r_rem) = r.as_chunks::<2>();
+                let (z_pairs, z_rem) = z.as_chunks_mut::<2>();
+                assert!(
+                    r_rem.is_empty()
+                        && z_rem.is_empty()
+                        && r_pairs.len() == *nc
+                        && z_pairs.len() == *nc
+                );
+                for (i, ri) in r_pairs.iter().enumerate() {
+                    let s = u32_to_usize(l_indptr[i]);
+                    let e = u32_to_usize(l_indptr[i + 1]);
                     let li = diag_l_inv[i];
-                    z[2 * i] = li[0] * s0 + li[1] * s1;
-                    z[2 * i + 1] = li[2] * s0 + li[3] * s1;
-                }
-                // Backward block solve L^T z = y
-                for i in (0..*nc).rev() {
-                    let li = diag_l_inv[i];
-                    let y0 = z[2 * i];
-                    let y1 = z[2 * i + 1];
-                    let z0 = li[0] * y0 + li[2] * y1;
-                    let z1 = li[1] * y0 + li[3] * y1;
-                    z[2 * i] = z0;
-                    z[2 * i + 1] = z1;
-                    for k in (l_indptr[i] as usize)..(l_indptr[i + 1] as usize) {
-                        let j = l_indices[k] as usize;
-                        let b = l_blocks[k];
-                        z[2 * j] -= b[0] * z0 + b[2] * z1;
-                        z[2 * j + 1] -= b[1] * z0 + b[3] * z1;
+                    let mut s0 = li[0] * ri[0];
+                    let mut s1 = li[2] * ri[0] + li[3] * ri[1];
+                    for (&j, g) in l_indices[s..e].iter().zip(l_blocks[s..e].iter()) {
+                        let yj = z_pairs[u32_to_usize(j)];
+                        s0 -= g[0] * yj[0] + g[1] * yj[1];
+                        s1 -= g[2] * yj[0] + g[3] * yj[1];
                     }
+                    z_pairs[i] = [s0, s1];
                 }
+            }
+            Self::ParallelIc0 { .. } | Self::Envelope(_) => {}
+        }
+    }
+
+    #[inline]
+    fn apply_bwd(&self, z: &mut [f64]) {
+        if let Self::Ic0 {
+            nc,
+            u_indptr,
+            u_indices,
+            u_blocks,
+            diag_lt_inv,
+            ..
+        } = self
+        {
+            let nc_len = *nc;
+            let (z_pairs, z_rem) = z.as_chunks_mut::<2>();
+            assert!(z_rem.is_empty() && z_pairs.len() == nc_len);
+            for rev_i in 0..nc_len {
+                let i = nc_len - 1 - rev_i;
+                let s = u32_to_usize(u_indptr[rev_i]);
+                let e = u32_to_usize(u_indptr[rev_i + 1]);
+                let zi = z_pairs[i];
+                let lt = diag_lt_inv[rev_i];
+                let mut s0 = lt[0] * zi[0] + lt[1] * zi[1];
+                let mut s1 = lt[3] * zi[1];
+                for (&j, h) in u_indices[s..e].iter().zip(u_blocks[s..e].iter()) {
+                    let zj = z_pairs[u32_to_usize(j)];
+                    s0 -= h[0] * zj[0] + h[1] * zj[1];
+                    s1 -= h[2] * zj[0] + h[3] * zj[1];
+                }
+                z_pairs[i] = [s0, s1];
             }
         }
     }
 }
 
+trait PcgSystem {
+    fn tag(&self) -> &'static str;
+    fn validate_and_dim(&self, rhs_len: usize) -> Result<usize, SolverErr>;
+    fn dim_checked(&self, rhs_len: usize) -> Result<usize, SolverErr>;
+    fn matvec(&self, v: &[f64], out: &mut [f64]);
+    fn matvec_dot(&self, v: &[f64], out: &mut [f64]) -> f64;
+    fn precond_dot(&self, r: &[f64], z: &mut [f64]) -> f64;
+    fn precond_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64);
+}
+
+impl PcgSystem for (&Bsr2x2MatrixF64, &Block2x2Precond) {
+    fn tag(&self) -> &'static str {
+        "SP3"
+    }
+
+    fn validate_and_dim(&self, rhs_len: usize) -> Result<usize, SolverErr> {
+        self.0.validate("SP3 PCG matrix")?;
+        self.dim_checked(rhs_len)
+    }
+
+    fn dim_checked(&self, rhs_len: usize) -> Result<usize, SolverErr> {
+        let nc = u32_to_usize(self.0.n_cells);
+        let n = 2 * nc;
+        if rhs_len != n
+            || self.0.indptr.len() != nc + 1
+            || self.0.blocks.len() != self.0.indices.len()
+        {
+            return Err(SolverErr::InvalidInput(format!(
+                "SP3 rhs/BSR dimension mismatch (rhs={rhs_len}, 2*n_cells={n})"
+            )));
+        }
+        Ok(n)
+    }
+
+    fn matvec(&self, v: &[f64], out: &mut [f64]) {
+        sp3_matvec(self.0, v, out);
+    }
+
+    fn matvec_dot(&self, v: &[f64], out: &mut [f64]) -> f64 {
+        sp3_matvec_dot(self.0, v, out)
+    }
+
+    fn precond_dot(&self, r: &[f64], z: &mut [f64]) -> f64 {
+        self.1.apply_dot(r, z)
+    }
+
+    fn precond_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64) {
+        self.1.apply_profiled_dot(r, z)
+    }
+}
+
+/// `SP3` PCG system using the [`CompactSp3`] operator for products (validation via the BSR).
+struct CompactSp3System<'a> {
+    bsr: &'a Bsr2x2MatrixF64,
+    compact: &'a CompactSp3,
+    precond: &'a Block2x2Precond,
+}
+
+impl PcgSystem for CompactSp3System<'_> {
+    fn tag(&self) -> &'static str {
+        "SP3"
+    }
+
+    fn validate_and_dim(&self, rhs_len: usize) -> Result<usize, SolverErr> {
+        (self.bsr, self.precond).validate_and_dim(rhs_len)
+    }
+
+    fn dim_checked(&self, rhs_len: usize) -> Result<usize, SolverErr> {
+        let n = (self.bsr, self.precond).dim_checked(rhs_len)?;
+        if 2 * self.compact.nc != n {
+            return Err(SolverErr::InvalidInput(
+                "compact SP3 operator dimension mismatch".to_string(),
+            ));
+        }
+        Ok(n)
+    }
+
+    fn matvec(&self, v: &[f64], out: &mut [f64]) {
+        self.compact.matvec(v, out);
+    }
+
+    fn matvec_dot(&self, v: &[f64], out: &mut [f64]) -> f64 {
+        self.compact.matvec_dot(v, out)
+    }
+
+    fn precond_dot(&self, r: &[f64], z: &mut [f64]) -> f64 {
+        self.precond.apply_dot(r, z)
+    }
+
+    fn precond_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64) {
+        self.precond.apply_profiled_dot(r, z)
+    }
+}
+
+impl PcgSystem for (&CsrMatrixF64, &ScalarPrecond) {
+    fn tag(&self) -> &'static str {
+        "P1"
+    }
+
+    fn validate_and_dim(&self, rhs_len: usize) -> Result<usize, SolverErr> {
+        self.0.validate("P1 PCG matrix")?;
+        self.dim_checked(rhs_len)
+    }
+
+    fn dim_checked(&self, rhs_len: usize) -> Result<usize, SolverErr> {
+        let n = u32_to_usize(self.0.n_rows);
+        if u32_to_usize(self.0.n_cols) != n
+            || rhs_len != n
+            || self.0.indptr.len() != n + 1
+            || self.0.values.len() != self.0.indices.len()
+        {
+            return Err(SolverErr::InvalidInput(
+                "P1 matrix must be square and match rhs length".to_string(),
+            ));
+        }
+        Ok(n)
+    }
+
+    fn matvec(&self, v: &[f64], out: &mut [f64]) {
+        p1_matvec(self.0, v, out);
+    }
+
+    fn matvec_dot(&self, v: &[f64], out: &mut [f64]) -> f64 {
+        p1_matvec_dot(self.0, v, out)
+    }
+
+    fn precond_dot(&self, r: &[f64], z: &mut [f64]) -> f64 {
+        self.1.apply_dot(r, z)
+    }
+
+    fn precond_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64) {
+        self.1.apply_profiled_dot(r, z)
+    }
+}
+
+/// Fused `out = A v` returning `v . out` (timed as `spmv`).
+#[inline]
+fn timed_matvec_dot<S: PcgSystem>(
+    sys: &S,
+    v: &[f64],
+    out: &mut [f64],
+    prof: &mut Option<&mut KrylovProfile>,
+) -> f64 {
+    if let Some(p) = prof.as_deref_mut() {
+        let t0 = Instant::now();
+        let d = sys.matvec_dot(v, out);
+        p.spmv_ns = p.spmv_ns.saturating_add(elapsed_ns(t0));
+        d
+    } else {
+        sys.matvec_dot(v, out)
+    }
+}
+
+/// Fused `z = M^{-1} r` returning `r . z` (timed as `precond`).
+#[inline]
+fn timed_precond_dot<S: PcgSystem>(
+    sys: &S,
+    r: &[f64],
+    z: &mut [f64],
+    prof: &mut Option<&mut KrylovProfile>,
+) -> f64 {
+    if let Some(p) = prof.as_deref_mut() {
+        let (fwd_ns, bwd_ns, d) = sys.precond_profiled_dot(r, z);
+        p.precond_fwd_ns = p.precond_fwd_ns.saturating_add(fwd_ns);
+        p.precond_bwd_ns = p.precond_bwd_ns.saturating_add(bwd_ns);
+        p.precond_ns = p.precond_ns.saturating_add(fwd_ns.saturating_add(bwd_ns));
+        d
+    } else {
+        sys.precond_dot(r, z)
+    }
+}
+
+#[inline]
+fn timed_dot(a: &[f64], b: &[f64], prof: &mut Option<&mut KrylovProfile>) -> f64 {
+    if let Some(p) = prof.as_deref_mut() {
+        let t0 = Instant::now();
+        let d = dot(a, b);
+        let ns = elapsed_ns(t0);
+        p.dot_ns = p.dot_ns.saturating_add(ns);
+        p.vec_ns = p.vec_ns.saturating_add(ns);
+        d
+    } else {
+        dot(a, b)
+    }
+}
+
+#[inline]
+fn axpy_norm2_chunk(x: &mut [f64], r: &mut [f64], p_dir: &[f64], ap: &[f64], alpha: f64) -> f64 {
+    let n = x.len();
+    let (xc, xr) = x[..n].as_chunks_mut::<4>();
+    let (rc, rr) = r[..n].as_chunks_mut::<4>();
+    let (pc, pr_tail) = p_dir[..n].as_chunks::<4>();
+    let (apc, apr) = ap[..n].as_chunks::<4>();
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    for (((xv, rv), pv), apv) in xc
+        .iter_mut()
+        .zip(rc.iter_mut())
+        .zip(pc.iter())
+        .zip(apc.iter())
+    {
+        xv[0] += alpha * pv[0];
+        xv[1] += alpha * pv[1];
+        xv[2] += alpha * pv[2];
+        xv[3] += alpha * pv[3];
+        let r0 = rv[0] - alpha * apv[0];
+        let r1 = rv[1] - alpha * apv[1];
+        let r2 = rv[2] - alpha * apv[2];
+        let r3 = rv[3] - alpha * apv[3];
+        rv[0] = r0;
+        rv[1] = r1;
+        rv[2] = r2;
+        rv[3] = r3;
+        s0 += r0 * r0;
+        s1 += r1 * r1;
+        s2 += r2 * r2;
+        s3 += r3 * r3;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (((xv, rv), &pv), &apv) in xr
+        .iter_mut()
+        .zip(rr.iter_mut())
+        .zip(pr_tail.iter())
+        .zip(apr.iter())
+    {
+        *xv += alpha * pv;
+        let rn = *rv - alpha * apv;
+        *rv = rn;
+        sum += rn * rn;
+    }
+    sum
+}
+
+#[inline]
+fn timed_pcg_axpy_norm2(
+    x: &mut [f64],
+    r: &mut [f64],
+    p_dir: &[f64],
+    ap: &[f64],
+    alpha: f64,
+    prof: &mut Option<&mut KrylovProfile>,
+) -> f64 {
+    let t0 = prof.as_ref().map(|_| Instant::now());
+    let n = x.len();
+    let sum = if n >= PAR_VEC_THRESHOLD {
+        let chunk_elems = ((n / 4).div_ceil(parallel_slab_count()) * 4).max(4096);
+        let chunk_sums: Vec<f64> = x[..n]
+            .par_chunks_mut(chunk_elems)
+            .zip(r[..n].par_chunks_mut(chunk_elems))
+            .zip(p_dir[..n].par_chunks(chunk_elems))
+            .zip(ap[..n].par_chunks(chunk_elems))
+            .map(|(((xc, rc), pc), apc)| axpy_norm2_chunk(xc, rc, pc, apc, alpha))
+            .collect();
+        chunk_sums.into_iter().sum()
+    } else {
+        axpy_norm2_chunk(x, r, p_dir, ap, alpha)
+    };
+    if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t0) {
+        let ns = elapsed_ns(start);
+        pr.axpy_ns = pr.axpy_ns.saturating_add(ns);
+        pr.vec_ns = pr.vec_ns.saturating_add(ns);
+    }
+    sum
+}
+
+#[inline]
+fn timed_pcg_direction(
+    p_dir: &mut [f64],
+    z: &[f64],
+    beta: f64,
+    prof: &mut Option<&mut KrylovProfile>,
+) {
+    let t0 = prof.as_ref().map(|_| Instant::now());
+    let n = p_dir.len();
+    if n >= PAR_VEC_THRESHOLD {
+        let chunk_elems = ((n / 4).div_ceil(parallel_slab_count()) * 4).max(4096);
+        p_dir
+            .par_chunks_mut(chunk_elems)
+            .zip(z.par_chunks(chunk_elems))
+            .for_each(|(pc, zc)| {
+                for (pk, &zk) in pc.iter_mut().zip(zc.iter()) {
+                    *pk = zk + beta * *pk;
+                }
+            });
+    } else {
+        for (pk, &zk) in p_dir.iter_mut().zip(z.iter()) {
+            *pk = zk + beta * *pk;
+        }
+    }
+    if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t0) {
+        let ns = elapsed_ns(start);
+        pr.axpy_ns = pr.axpy_ns.saturating_add(ns);
+        pr.vec_ns = pr.vec_ns.saturating_add(ns);
+    }
+}
+
+enum RefreshOutcome {
+    Converged,
+    Refreshed(f64),
+    MaxRefreshes,
+}
+
+fn pcg_check_and_refresh<S: PcgSystem>(
+    sys: &S,
+    rhs: &[f64],
+    abs_tol: f64,
+    x: &[f64],
+    ap_r_z_p: (&mut [f64], &mut [f64], &mut [f64], &mut [f64]),
+    refreshes: &mut u32,
+    prof: &mut Option<&mut KrylovProfile>,
+) -> Result<RefreshOutcome, SolverErr> {
+    let (ap_work, r, z, p_dir) = ap_r_z_p;
+    let t_ref = prof.as_ref().map(|_| Instant::now());
+    sys.matvec(x, ap_work);
+    let mut r_ex = 0.0_f64;
+    for k in 0..x.len() {
+        let rk = rhs[k] - ap_work[k];
+        r[k] = rk;
+        r_ex += rk * rk;
+    }
+    if r_ex.sqrt() <= abs_tol {
+        if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t_ref) {
+            pr.refresh_ns = pr.refresh_ns.saturating_add(elapsed_ns(start));
+        }
+        return Ok(RefreshOutcome::Converged);
+    }
+    if *refreshes >= 2 {
+        if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t_ref) {
+            pr.refresh_ns = pr.refresh_ns.saturating_add(elapsed_ns(start));
+        }
+        return Ok(RefreshOutcome::MaxRefreshes);
+    }
+    *refreshes += 1;
+    if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t_ref) {
+        pr.residual_refreshes = pr.residual_refreshes.saturating_add(1);
+        pr.refresh_ns = pr.refresh_ns.saturating_add(elapsed_ns(start));
+    }
+    let rz = timed_precond_dot(sys, r, z, prof);
+    p_dir.copy_from_slice(z);
+    if !rz.is_finite() || rz <= 0.0 {
+        return Err(SolverErr::NonConverged(format!(
+            "{} PCG preconditioner breakdown after residual refresh",
+            sys.tag()
+        )));
+    }
+    Ok(RefreshOutcome::Refreshed(rz))
+}
+
+#[derive(Default)]
+pub(crate) struct PcgWorkspace {
+    pub(crate) ap: Vec<f64>,
+    pub(crate) r: Vec<f64>,
+    pub(crate) z: Vec<f64>,
+    pub(crate) p_dir: Vec<f64>,
+}
+
+impl PcgWorkspace {
+    fn ensure(&mut self, n: usize) {
+        if self.ap.len() < n {
+            self.ap.resize(n, 0.0);
+            self.r.resize(n, 0.0);
+            self.z.resize(n, 0.0);
+            self.p_dir.resize(n, 0.0);
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal workspace-backed PCG driver"
+)]
+fn solve_pcg_generic_into<S: PcgSystem>(
+    sys: &S,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    validate_matrix: bool,
+    ws: &mut PcgWorkspace,
+    mut prof: Option<&mut KrylovProfile>,
+) -> Result<(Vec<f64>, usize), SolverErr> {
+    let n = if validate_matrix {
+        sys.validate_and_dim(rhs.len())?
+    } else {
+        sys.dim_checked(rhs.len())?
+    };
+    let tag = sys.tag();
+    if !tol.is_finite() || tol <= 0.0 {
+        return Err(SolverErr::InvalidInput(format!("invalid PCG tol {tol}")));
+    }
+    let b_norm = timed_dot(rhs, rhs, &mut prof).sqrt();
+    if !b_norm.is_finite() {
+        return Err(SolverErr::InvalidInput(format!(
+            "{tag} PCG rhs contains non-finite value"
+        )));
+    }
+    if let Some(p) = prof.as_deref_mut() {
+        p.calls = p.calls.saturating_add(1);
+    }
+    if b_norm == 0.0 {
+        return Ok((vec![0.0; n], 0));
+    }
+    let abs_tol = tol * b_norm;
+
+    let t_alloc = prof.as_ref().map(|_| Instant::now());
+    let valid_init = x0.filter(|init| init.len() == n && init.iter().all(|v| v.is_finite()));
+    ws.ensure(n);
+    let mut x = vec![0.0_f64; n];
+    let (ap, r, z, p_dir) = (
+        &mut ws.ap[..n],
+        &mut ws.r[..n],
+        &mut ws.z[..n],
+        &mut ws.p_dir[..n],
+    );
+    if let Some(init) = valid_init {
+        x.copy_from_slice(init);
+        sys.matvec(&x, ap);
+        for ((rk, &bi), &axi) in r.iter_mut().zip(rhs).zip(ap.iter()) {
+            *rk = bi - axi;
+        }
+    } else {
+        r.copy_from_slice(rhs);
+    }
+    if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t_alloc) {
+        pr.alloc_init_ns = pr.alloc_init_ns.saturating_add(elapsed_ns(start));
+    }
+    if (valid_init.is_some() || tol >= 1.0) && timed_dot(r, r, &mut prof).sqrt() <= abs_tol {
+        return Ok((x, 0));
+    }
+
+    let mut rz_old = timed_precond_dot(sys, r, z, &mut prof);
+    p_dir.copy_from_slice(z);
+    if !rz_old.is_finite() || rz_old <= 0.0 {
+        return Err(SolverErr::NonConverged(format!(
+            "{tag} PCG initial preconditioner breakdown"
+        )));
+    }
+    let mut residual_refreshes = 0u32;
+
+    for iter in 0..max_iter {
+        let p_ap = timed_matvec_dot(sys, p_dir, ap, &mut prof);
+        if !p_ap.is_finite() || p_ap <= 0.0 {
+            return Err(SolverErr::NonConverged(format!(
+                "{tag} PCG non-positive curvature p^T A p = {p_ap} at iter {iter}"
+            )));
+        }
+        let alpha = rz_old / p_ap;
+        let r_sq = timed_pcg_axpy_norm2(&mut x, r, p_dir, ap, alpha, &mut prof);
+        if let Some(pr) = prof.as_deref_mut() {
+            pr.iters = pr.iters.saturating_add(1);
+        }
+        if r_sq.sqrt() <= abs_tol {
+            // First-iteration convergence (typical with the exact envelope factor): the recursive
+            // residual `r_1 = (b - A x_0) - alpha A p_0` equals `b - A x_1` up to rounding, so the
+            // explicit refresh matvec would only repeat the same arithmetic.
+            if iter == 0 && residual_refreshes == 0 && r_sq.sqrt() <= 0.5 * abs_tol {
+                return Ok((x, 1));
+            }
+            // Loose (preconditioner-grade) tolerances: the recursive residual drifts from
+            // `b - A x_k` by only `O(k eps ||A|| ||x||)` (~1e-13 relative), far below `tol >= 1e-6`,
+            // so the explicit refresh matvec cannot change the outcome.
+            if tol >= 1.0e-6 && residual_refreshes == 0 {
+                return Ok((x, iter + 1));
+            }
+            match pcg_check_and_refresh(
+                sys,
+                rhs,
+                abs_tol,
+                &x,
+                (ap, r, z, p_dir),
+                &mut residual_refreshes,
+                &mut prof,
+            )? {
+                RefreshOutcome::Converged => return Ok((x, iter + 1)),
+                RefreshOutcome::Refreshed(rz) => {
+                    rz_old = rz;
+                    continue;
+                }
+                RefreshOutcome::MaxRefreshes => break,
+            }
+        }
+        let rz_new = timed_precond_dot(sys, r, z, &mut prof);
+        if !rz_new.is_finite() || rz_new <= 0.0 {
+            return Err(SolverErr::NonConverged(format!(
+                "{tag} PCG preconditioner breakdown"
+            )));
+        }
+        timed_pcg_direction(p_dir, z, rz_new / rz_old, &mut prof);
+        rz_old = rz_new;
+    }
+
+    Err(SolverErr::NonConverged(format!(
+        "{tag} PCG did not converge in {max_iter} iterations"
+    )))
+}
+
+fn solve_pcg_generic<S: PcgSystem>(
+    sys: &S,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    validate_matrix: bool,
+    prof: Option<&mut KrylovProfile>,
+) -> Result<(Vec<f64>, usize), SolverErr> {
+    let mut ws = PcgWorkspace::default();
+    solve_pcg_generic_into(sys, rhs, x0, tol, max_iter, validate_matrix, &mut ws, prof)
+}
+
+pub(crate) fn solve_sp3_pcg_into(
+    mat: &Bsr2x2MatrixF64,
+    precond: &Block2x2Precond,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    prof: Option<&mut KrylovProfile>,
+) -> Result<(Vec<f64>, usize), SolverErr> {
+    mat.validate("SP3 PCG matrix")?;
+    // One pass builds the compact (2-value face coupling) operator; its products are bitwise
+    // identical to the BSR kernels while streaming ~40 % fewer bytes per PCG iteration.
+    if let Some(compact) = CompactSp3::try_from_bsr(mat)? {
+        let mut ws = PcgWorkspace::default();
+        return solve_sp3_compact_pcg_ws_into(
+            mat, &compact, precond, rhs, x0, tol, max_iter, &mut ws, prof,
+        );
+    }
+    solve_pcg_generic(&(mat, precond), rhs, x0, tol, max_iter, false, prof)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal workspace-reusing SP3 PCG helper"
+)]
+pub(crate) fn solve_sp3_pcg_validated_ws_into(
+    mat: &Bsr2x2MatrixF64,
+    precond: &Block2x2Precond,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    ws: &mut PcgWorkspace,
+    prof: Option<&mut KrylovProfile>,
+) -> Result<(Vec<f64>, usize), SolverErr> {
+    solve_pcg_generic_into(&(mat, precond), rhs, x0, tol, max_iter, false, ws, prof)
+}
+
+/// Workspace-reusing `SP3` PCG on a pre-validated BSR matrix using its [`CompactSp3`] products.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal workspace-reusing compact SP3 PCG helper"
+)]
+pub(crate) fn solve_sp3_compact_pcg_ws_into(
+    mat: &Bsr2x2MatrixF64,
+    compact: &CompactSp3,
+    precond: &Block2x2Precond,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    ws: &mut PcgWorkspace,
+    prof: Option<&mut KrylovProfile>,
+) -> Result<(Vec<f64>, usize), SolverErr> {
+    let sys = CompactSp3System {
+        bsr: mat,
+        compact,
+        precond,
+    };
+    solve_pcg_generic_into(&sys, rhs, x0, tol, max_iter, false, ws, prof)
+}
+
+pub(crate) fn solve_p1_pcg_into(
+    mat: &CsrMatrixF64,
+    precond: &ScalarPrecond,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    prof: Option<&mut KrylovProfile>,
+) -> Result<(Vec<f64>, usize), SolverErr> {
+    solve_pcg_generic(&(mat, precond), rhs, x0, tol, max_iter, true, prof)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal workspace-reusing P1 PCG helper"
+)]
+pub(crate) fn solve_p1_pcg_validated_ws_into(
+    mat: &CsrMatrixF64,
+    precond: &ScalarPrecond,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    ws: &mut PcgWorkspace,
+    prof: Option<&mut KrylovProfile>,
+) -> Result<(Vec<f64>, usize), SolverErr> {
+    solve_pcg_generic_into(&(mat, precond), rhs, x0, tol, max_iter, false, ws, prof)
+}
+
 /// Solves SPD `Bsr2x2MatrixF64` system `mat * x = rhs` via preconditioned PCG with optional warm start.
+///
+/// # Errors
+/// Returns [`SolverErr`] if dimensions or tolerance fail validation, PCG breaks down, or max iterations are reached.
 pub fn solve_sp3_pcg_precond(
     mat: &Bsr2x2MatrixF64,
     precond: &Block2x2Precond,
@@ -430,109 +2305,30 @@ pub fn solve_sp3_pcg_precond(
     tol: f64,
     max_iter: usize,
 ) -> Result<(Vec<f64>, usize), SolverErr> {
-    mat.validate("SP3 PCG matrix")?;
-    let n = 2 * (mat.n_cells as usize);
-    if rhs.len() != n {
-        return Err(SolverErr::InvalidInput(format!(
-            "SP3 rhs len ({}) != 2 * n_cells ({n})",
-            rhs.len()
-        )));
-    }
-    if !tol.is_finite() || tol <= 0.0 {
-        return Err(SolverErr::InvalidInput(format!("invalid PCG tol {tol}")));
-    }
-    let b_norm = dot(rhs, rhs).sqrt();
-    if !b_norm.is_finite() {
-        return Err(SolverErr::InvalidInput(
-            "SP3 PCG rhs contains non-finite value".to_string(),
-        ));
-    }
-    if b_norm == 0.0 {
-        return Ok((vec![0.0; n], 0));
-    }
-    let abs_tol = tol * b_norm;
+    solve_sp3_pcg_into(mat, precond, rhs, x0, tol, max_iter, None)
+}
 
-    let mut x = match x0 {
-        Some(init) if init.len() == n && init.iter().all(|v| v.is_finite()) => init.to_vec(),
-        _ => vec![0.0_f64; n],
-    };
-    let mut ax = vec![0.0_f64; n];
-    mat.matvec(&x, &mut ax);
-    let mut r: Vec<f64> = rhs.iter().zip(&ax).map(|(bi, axi)| bi - axi).collect();
-    if dot(&r, &r).sqrt() <= abs_tol {
-        return Ok((x, 0));
-    }
-
-    let mut z = vec![0.0_f64; n];
-    precond.apply(&r, &mut z);
-    let mut p = z.clone();
-    let mut ap = vec![0.0_f64; n];
-    let mut rz_old = dot(&r, &z);
-    if !rz_old.is_finite() || rz_old <= 0.0 {
-        return Err(SolverErr::NonConverged(
-            "SP3 PCG initial preconditioner breakdown".to_string(),
-        ));
-    }
-    let mut residual_refreshes = 0u32;
-
-    for iter in 0..max_iter {
-        mat.matvec(&p, &mut ap);
-        let p_ap = dot(&p, &ap);
-        if !p_ap.is_finite() || p_ap <= 0.0 {
-            return Err(SolverErr::NonConverged(format!(
-                "SP3 PCG non-positive curvature p^T A p = {p_ap} at iter {iter}"
-            )));
-        }
-        let alpha = rz_old / p_ap;
-        for k in 0..n {
-            x[k] += alpha * p[k];
-            r[k] -= alpha * ap[k];
-        }
-        if dot(&r, &r).sqrt() <= abs_tol {
-            mat.matvec(&x, &mut ax);
-            let mut r_ex = 0.0_f64;
-            for k in 0..n {
-                let rk = rhs[k] - ax[k];
-                r[k] = rk;
-                r_ex += rk * rk;
-            }
-            if r_ex.sqrt() <= abs_tol {
-                return Ok((x, iter + 1));
-            }
-            if residual_refreshes >= 2 {
-                break;
-            }
-            residual_refreshes += 1;
-            precond.apply(&r, &mut z);
-            p.copy_from_slice(&z);
-            rz_old = dot(&r, &z);
-            if !rz_old.is_finite() || rz_old <= 0.0 {
-                return Err(SolverErr::NonConverged(
-                    "SP3 PCG preconditioner breakdown after residual refresh".to_string(),
-                ));
-            }
-            continue;
-        }
-        precond.apply(&r, &mut z);
-        let rz_new = dot(&r, &z);
-        if !rz_new.is_finite() || rz_new <= 0.0 {
-            return Err(SolverErr::NonConverged(
-                "SP3 PCG preconditioner breakdown".to_string(),
-            ));
-        }
-        let beta = rz_new / rz_old;
-        for k in 0..n {
-            p[k] = z[k] + beta * p[k];
-        }
-        rz_old = rz_new;
-    }
-
-    Err(SolverErr::NonConverged(format!(
-        "SP3 PCG did not converge in {max_iter} iterations"
-    )))
+/// Solves SPD `Bsr2x2MatrixF64` system `mat * x = rhs` via PCG and records [`KrylovProfile`] counters.
+///
+/// # Errors
+/// Returns [`SolverErr`] if dimensions or tolerance fail validation, PCG breaks down, or max iterations are reached.
+pub fn solve_sp3_pcg_profiled(
+    mat: &Bsr2x2MatrixF64,
+    precond: &Block2x2Precond,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, usize, KrylovProfile), SolverErr> {
+    let mut prof = KrylovProfile::default();
+    let (x, iters) = solve_sp3_pcg_into(mat, precond, rhs, x0, tol, max_iter, Some(&mut prof))?;
+    Ok((x, iters, prof))
 }
 
 /// Solves SPD `CsrMatrixF64` system `mat * x = rhs` via preconditioned PCG with optional warm start.
+///
+/// # Errors
+/// Returns [`SolverErr`] if dimensions or tolerance fail validation, PCG breaks down, or max iterations are reached.
 pub fn solve_p1_pcg_precond(
     mat: &CsrMatrixF64,
     precond: &ScalarPrecond,
@@ -541,110 +2337,144 @@ pub fn solve_p1_pcg_precond(
     tol: f64,
     max_iter: usize,
 ) -> Result<(Vec<f64>, usize), SolverErr> {
-    mat.validate("P1 PCG matrix")?;
-    let n = mat.n_rows as usize;
-    if mat.n_cols as usize != n || rhs.len() != n {
-        return Err(SolverErr::InvalidInput(
-            "P1 matrix must be square and match rhs length".to_string(),
-        ));
-    }
-    if !tol.is_finite() || tol <= 0.0 {
-        return Err(SolverErr::InvalidInput(format!("invalid PCG tol {tol}")));
-    }
-    let b_norm = dot(rhs, rhs).sqrt();
-    if !b_norm.is_finite() {
-        return Err(SolverErr::InvalidInput(
-            "P1 PCG rhs contains non-finite value".to_string(),
-        ));
-    }
-    if b_norm == 0.0 {
-        return Ok((vec![0.0; n], 0));
-    }
-    let abs_tol = tol * b_norm;
+    solve_p1_pcg_into(mat, precond, rhs, x0, tol, max_iter, None)
+}
 
-    let mut x = match x0 {
-        Some(init) if init.len() == n && init.iter().all(|v| v.is_finite()) => init.to_vec(),
-        _ => vec![0.0_f64; n],
-    };
-    let mut ax = vec![0.0_f64; n];
-    mat.matvec(&x, &mut ax);
-    let mut r: Vec<f64> = rhs.iter().zip(&ax).map(|(bi, axi)| bi - axi).collect();
-    if dot(&r, &r).sqrt() <= abs_tol {
-        return Ok((x, 0));
-    }
+/// Solves SPD `CsrMatrixF64` system `mat * x = rhs` via PCG and records [`KrylovProfile`] counters.
+///
+/// # Errors
+/// Returns [`SolverErr`] if dimensions or tolerance fail validation, PCG breaks down, or max iterations are reached.
+pub fn solve_p1_pcg_profiled(
+    mat: &CsrMatrixF64,
+    precond: &ScalarPrecond,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, usize, KrylovProfile), SolverErr> {
+    let mut prof = KrylovProfile::default();
+    let (x, iters) = solve_p1_pcg_into(mat, precond, rhs, x0, tol, max_iter, Some(&mut prof))?;
+    Ok((x, iters, prof))
+}
 
-    let mut z = vec![0.0_f64; n];
-    precond.apply(&r, &mut z);
-    let mut p = z.clone();
-    let mut ap = vec![0.0_f64; n];
-    let mut rz_old = dot(&r, &z);
-    if !rz_old.is_finite() || rz_old <= 0.0 {
+fn gmres_arnoldi_cycle<FMat, FPrec>(
+    n: usize,
+    m: usize,
+    abs_tol: f64,
+    apply_a: &mut FMat,
+    apply_precond: &mut FPrec,
+    b: &[f64],
+    state: &mut (&mut [f64], &mut usize),
+) -> Result<bool, SolverErr>
+where
+    FMat: FnMut(&[f64]) -> Result<Vec<f64>, SolverErr>,
+    FPrec: FnMut(&[f64]) -> Result<Vec<f64>, SolverErr>,
+{
+    let (x, total_iters) = (&mut *state.0, &mut *state.1);
+    let ax = apply_a(x)?;
+    let r: Vec<f64> = b.iter().zip(&ax).map(|(bi, axi)| bi - axi).collect();
+    let beta = dot(&r, &r).sqrt();
+    if !beta.is_finite() {
         return Err(SolverErr::NonConverged(
-            "P1 PCG initial preconditioner breakdown".to_string(),
+            "GMRES residual non-finite".to_string(),
         ));
     }
-    let mut residual_refreshes = 0u32;
+    if beta <= abs_tol {
+        return Ok(true);
+    }
 
-    for iter in 0..max_iter {
-        mat.matvec(&p, &mut ap);
-        let p_ap = dot(&p, &ap);
-        if !p_ap.is_finite() || p_ap <= 0.0 {
-            return Err(SolverErr::NonConverged(format!(
-                "P1 PCG non-positive curvature p^T A p = {p_ap} at iter {iter}"
-            )));
+    let mut v: Vec<Vec<f64>> = Vec::with_capacity(m + 1);
+    let mut z_list: Vec<Vec<f64>> = Vec::with_capacity(m);
+    v.push(r.iter().map(|&ri| ri / beta).collect());
+
+    let mut h = vec![vec![0.0_f64; m]; m + 1];
+    let mut cs = vec![0.0_f64; m];
+    let mut sn = vec![0.0_f64; m];
+    let mut g = vec![0.0_f64; m + 1];
+    g[0] = beta;
+
+    let mut k_done = 0usize;
+    for j in 0..m {
+        let z_j = apply_precond(&v[j])?;
+        let mut w = apply_a(&z_j)?;
+        z_list.push(z_j);
+
+        for _pass in 0..2 {
+            for (i, v_i) in v.iter().enumerate().take(j + 1) {
+                let hij = dot(&w, v_i);
+                h[i][j] += hij;
+                // Zipped (bounds-check-free, vectorizable) MGS update; same arithmetic order.
+                for (w_r, &v_r) in w.iter_mut().zip(v_i.iter()) {
+                    *w_r -= hij * v_r;
+                }
+            }
         }
-        let alpha = rz_old / p_ap;
-        for k in 0..n {
-            x[k] += alpha * p[k];
-            r[k] -= alpha * ap[k];
+        let h_next = dot(&w, &w).sqrt();
+        h[j + 1][j] = h_next;
+        if h_next > 1.0e-30 {
+            let inv_h = 1.0 / h_next;
+            v.push(w.iter().map(|&wi| wi * inv_h).collect());
+        } else {
+            v.push(vec![0.0; n]);
         }
-        if dot(&r, &r).sqrt() <= abs_tol {
-            mat.matvec(&x, &mut ax);
-            let mut r_ex = 0.0_f64;
-            for k in 0..n {
-                let rk = rhs[k] - ax[k];
-                r[k] = rk;
-                r_ex += rk * rk;
-            }
-            if r_ex.sqrt() <= abs_tol {
-                return Ok((x, iter + 1));
-            }
-            if residual_refreshes >= 2 {
-                break;
-            }
-            residual_refreshes += 1;
-            precond.apply(&r, &mut z);
-            p.copy_from_slice(&z);
-            rz_old = dot(&r, &z);
-            if !rz_old.is_finite() || rz_old <= 0.0 {
-                return Err(SolverErr::NonConverged(
-                    "P1 PCG preconditioner breakdown after residual refresh".to_string(),
-                ));
-            }
-            continue;
+
+        for i in 0..j {
+            let tmp = cs[i] * h[i][j] + sn[i] * h[i + 1][j];
+            h[i + 1][j] = -sn[i] * h[i][j] + cs[i] * h[i + 1][j];
+            h[i][j] = tmp;
         }
-        precond.apply(&r, &mut z);
-        let rz_new = dot(&r, &z);
-        if !rz_new.is_finite() || rz_new <= 0.0 {
+        let rho = h[j][j].hypot(h[j + 1][j]);
+        if rho > 0.0 {
+            cs[j] = h[j][j] / rho;
+            sn[j] = h[j + 1][j] / rho;
+        } else {
+            cs[j] = 1.0;
+            sn[j] = 0.0;
+        }
+        h[j][j] = cs[j] * h[j][j] + sn[j] * h[j + 1][j];
+        h[j + 1][j] = 0.0;
+
+        let g_next = -sn[j] * g[j];
+        g[j] *= cs[j];
+        g[j + 1] = g_next;
+
+        *total_iters += 1;
+        k_done = j + 1;
+        if g[j + 1].abs() <= abs_tol || h_next <= 1.0e-30 {
+            break;
+        }
+    }
+
+    let mut y = vec![0.0_f64; k_done];
+    for i in (0..k_done).rev() {
+        let mut sum = g[i];
+        for col in (i + 1)..k_done {
+            sum -= h[i][col] * y[col];
+        }
+        if h[i][i].abs() <= 1.0e-30 {
             return Err(SolverErr::NonConverged(
-                "P1 PCG preconditioner breakdown".to_string(),
+                "GMRES singular Hessenberg pivot".to_string(),
             ));
         }
-        let beta = rz_new / rz_old;
-        for k in 0..n {
-            p[k] = z[k] + beta * p[k];
-        }
-        rz_old = rz_new;
+        y[i] = sum / h[i][i];
     }
-
-    Err(SolverErr::NonConverged(format!(
-        "P1 PCG did not converge in {max_iter} iterations"
-    )))
+    for (&yj, z_j) in y.iter().zip(z_list.iter()) {
+        for (x_r, &z_r) in x.iter_mut().zip(z_j.iter()) {
+            *x_r += yj * z_r;
+        }
+    }
+    Ok(g[k_done].abs() <= abs_tol)
 }
 
 /// Matrix-free right-preconditioned restarted `GMRES(m)` solving `A x = b` (`ATOME-SPEC-02` Sec. 2.3).
 /// Uses twice-applied Modified Gram-Schmidt for orthogonality down to `< 1e-13` Verification Mode tolerances.
-#[allow(clippy::too_many_arguments)]
+///
+/// # Errors
+/// Returns [`SolverErr`] if dimensions/tolerance are invalid, operator closures fail, or GMRES does not converge.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public matrix-free GMRES signature exposes operator, preconditioner, and solver controls"
+)]
 pub fn gmres_matrix_free<FMat, FPrec>(
     n: usize,
     mut apply_a: FMat,
@@ -682,105 +2512,17 @@ where
     };
     let mut total_iters = 0usize;
 
+    let mut state = (x.as_mut_slice(), &mut total_iters);
     for _cycle in 0..=max_restarts {
-        let ax = apply_a(&x)?;
-        let r: Vec<f64> = b.iter().zip(&ax).map(|(bi, axi)| bi - axi).collect();
-        let beta = dot(&r, &r).sqrt();
-        if !beta.is_finite() {
-            return Err(SolverErr::NonConverged(
-                "GMRES residual non-finite".to_string(),
-            ));
-        }
-        if beta <= abs_tol {
-            return Ok((x, total_iters));
-        }
-
-        let mut v: Vec<Vec<f64>> = Vec::with_capacity(m + 1);
-        let mut z_list: Vec<Vec<f64>> = Vec::with_capacity(m);
-        v.push(r.iter().map(|&ri| ri / beta).collect());
-
-        let mut h = vec![vec![0.0_f64; m]; m + 1];
-        let mut cs = vec![0.0_f64; m];
-        let mut sn = vec![0.0_f64; m];
-        let mut g = vec![0.0_f64; m + 1];
-        g[0] = beta;
-
-        let mut k_done = 0usize;
-        for j in 0..m {
-            let z_j = apply_precond(&v[j])?;
-            let mut w = apply_a(&z_j)?;
-            z_list.push(z_j);
-
-            // Twice-applied MGS orthogonalization
-            for _pass in 0..2 {
-                for i in 0..=j {
-                    let hij = dot(&w, &v[i]);
-                    h[i][j] += hij;
-                    for row in 0..n {
-                        w[row] -= hij * v[i][row];
-                    }
-                }
-            }
-            let h_next = dot(&w, &w).sqrt();
-            h[j + 1][j] = h_next;
-
-            if h_next > 1.0e-30 {
-                let inv_h = 1.0 / h_next;
-                v.push(w.iter().map(|&wi| wi * inv_h).collect());
-            } else {
-                v.push(vec![0.0; n]);
-            }
-
-            // Apply previous Givens rotations to column j of H
-            for i in 0..j {
-                let tmp = cs[i] * h[i][j] + sn[i] * h[i + 1][j];
-                h[i + 1][j] = -sn[i] * h[i][j] + cs[i] * h[i + 1][j];
-                h[i][j] = tmp;
-            }
-            // Eliminate h[j+1][j]
-            let rho = h[j][j].hypot(h[j + 1][j]);
-            if rho > 0.0 {
-                cs[j] = h[j][j] / rho;
-                sn[j] = h[j + 1][j] / rho;
-            } else {
-                cs[j] = 1.0;
-                sn[j] = 0.0;
-            }
-            h[j][j] = cs[j] * h[j][j] + sn[j] * h[j + 1][j];
-            h[j + 1][j] = 0.0;
-
-            let g_next = -sn[j] * g[j];
-            g[j] *= cs[j];
-            g[j + 1] = g_next;
-
-            total_iters += 1;
-            k_done = j + 1;
-            if g[j + 1].abs() <= abs_tol || h_next <= 1.0e-30 {
-                break;
-            }
-        }
-
-        // Back-substitution on k_done x k_done upper-triangular H
-        let mut y = vec![0.0_f64; k_done];
-        for i in (0..k_done).rev() {
-            let mut sum = g[i];
-            for col in (i + 1)..k_done {
-                sum -= h[i][col] * y[col];
-            }
-            if h[i][i].abs() <= 1.0e-30 {
-                return Err(SolverErr::NonConverged(
-                    "GMRES singular Hessenberg pivot".to_string(),
-                ));
-            }
-            y[i] = sum / h[i][i];
-        }
-        for (j, &yj) in y.iter().enumerate() {
-            for row in 0..n {
-                x[row] += yj * z_list[j][row];
-            }
-        }
-
-        if g[k_done].abs() <= abs_tol {
+        if gmres_arnoldi_cycle(
+            n,
+            m,
+            abs_tol,
+            &mut apply_a,
+            &mut apply_precond,
+            b,
+            &mut state,
+        )? {
             return Ok((x, total_iters));
         }
     }
@@ -804,6 +2546,9 @@ where
 }
 
 /// Matrix-free right-preconditioned `BiCGSTAB` fallback for non-symmetric linear systems.
+///
+/// # Errors
+/// Returns [`SolverErr`] if dimensions/tolerance are invalid, closures fail, or `BiCGSTAB` breaks down / diverges.
 pub fn bicgstab_matrix_free<FMat, FPrec>(
     n: usize,
     mut apply_a: FMat,
@@ -909,17 +2654,16 @@ where
 mod tests {
     use super::*;
     use crate::sp3::{assemble_within_group_p1, assemble_within_group_sp3};
+    use atome_kernel::cast::usize_to_f64;
     use atome_mesh::{BoundaryCond, GeometryEngine, RzMesh};
 
     #[test]
     fn ic0_reduces_pcg_iterations_versus_jacobi_and_agrees_to_1e13() {
         let nr = 10usize;
         let nz = 10usize;
-        let r_edges: Vec<f64> = (0..=nr).map(|i| i as f64 * 4.0).collect();
-        let z_edges: Vec<f64> = (0..=nz).map(|i| i as f64 * 5.0).collect();
-        let regs: Vec<usize> = (0..(nr * nz))
-            .map(|k| if (k % nr) < 5 { 0 } else { 1 })
-            .collect();
+        let r_edges: Vec<f64> = (0..=nr).map(|i| usize_to_f64(i) * 4.0).collect();
+        let z_edges: Vec<f64> = (0..=nz).map(|i| usize_to_f64(i) * 5.0).collect();
+        let regs: Vec<usize> = (0..(nr * nz)).map(|k| usize::from((k % nr) >= 5)).collect();
         let mesh = RzMesh::new(
             r_edges,
             z_edges,
@@ -1045,5 +2789,260 @@ mod tests {
             assert!((x_gmres[i] - x_true[i]).abs() < 1e-13);
             assert!((x_bicg[i] - x_true[i]).abs() < 1e-13);
         }
+    }
+
+    #[test]
+    fn block_ic0_gather_backward_matches_explicit_llt_to_1e14() {
+        let nc_mesh = 24usize;
+        let diag_csr = CsrMatrixF64 {
+            n_rows: 1,
+            n_cols: 1,
+            indptr: vec![0, 1],
+            indices: vec![0],
+            values: vec![0.25],
+        };
+        let xs = atome_data::MacroXsField {
+            n_cells: nc_mesh,
+            n_groups: 1,
+            delayed_groups: 0,
+            sig_t: vec![0.28; nc_mesh],
+            sig_tr: vec![0.25; nc_mesh],
+            sig_t2: vec![0.27; nc_mesh],
+            d0: vec![1.6; nc_mesh],
+            d2: vec![0.7; nc_mesh],
+            sig_a: vec![0.03; nc_mesh],
+            nu_sig_f: vec![0.0; nc_mesh],
+            kappa_prompt_sig_f: vec![0.0; nc_mesh],
+            kappa_decay_sig_f: vec![0.0; nc_mesh],
+            chi: vec![1.0; nc_mesh],
+            chi_p: vec![1.0; nc_mesh],
+            chi_d: Vec::new(),
+            beta_i: Vec::new(),
+            inv_vel: vec![1e-8; nc_mesh],
+            sig_s0_cells: vec![diag_csr; nc_mesh],
+        };
+        let mesh = RzMesh::new(
+            vec![0.0, 5.0, 10.0, 15.0, 20.0],
+            vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+            vec![0; nc_mesh],
+            BoundaryCond::Albedo(vec![0.0]),
+        )
+        .unwrap();
+        let (mat, _) = assemble_within_group_sp3(&mesh, &xs, 0).unwrap();
+        let precond = Block2x2Precond::build(&mat, PrecondKind::Ic0).unwrap();
+        let Block2x2Precond::Ic0 {
+            nc,
+            ref l_indptr,
+            ref l_indices,
+            ref l_blocks,
+            ref diag_l_inv,
+            ..
+        } = precond
+        else {
+            panic!("expected IC0");
+        };
+        let rhs: Vec<f64> = (0..2 * nc).map(|i| 1.0 + 0.1 * usize_to_f64(i)).collect();
+        let mut z_fast = vec![0.0; 2 * nc];
+        precond.apply(&rhs, &mut z_fast);
+
+        // Stored forward blocks are pre-scaled `G_ij = L_ii^{-1} L_ij`; rebuild the raw factor
+        // `L_ij = L_ii G_ij` (with `L_ii` the inverse of the lower-triangular `L_ii^{-1}`).
+        let l_blocks: Vec<[f64; 4]> = (0..nc)
+            .flat_map(|i| {
+                let li = diag_l_inv[i];
+                let l_ii = [1.0 / li[0], 0.0, -li[2] / (li[0] * li[3]), 1.0 / li[3]];
+                let (s, e) = (u32_to_usize(l_indptr[i]), u32_to_usize(l_indptr[i + 1]));
+                l_blocks[s..e]
+                    .iter()
+                    .map(move |g| {
+                        [
+                            l_ii[0] * g[0],
+                            l_ii[0] * g[1],
+                            l_ii[2] * g[0] + l_ii[3] * g[2],
+                            l_ii[2] * g[1] + l_ii[3] * g[3],
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        let mut z_ref = vec![0.0; 2 * nc];
+        for i in 0..nc {
+            let mut s0 = rhs[2 * i];
+            let mut s1 = rhs[2 * i + 1];
+            for k in u32_to_usize(l_indptr[i])..u32_to_usize(l_indptr[i + 1]) {
+                let j = u32_to_usize(l_indices[k]);
+                let b = l_blocks[k];
+                s0 -= b[0] * z_ref[2 * j] + b[1] * z_ref[2 * j + 1];
+                s1 -= b[2] * z_ref[2 * j] + b[3] * z_ref[2 * j + 1];
+            }
+            let li = diag_l_inv[i];
+            z_ref[2 * i] = li[0] * s0 + li[1] * s1;
+            z_ref[2 * i + 1] = li[2] * s0 + li[3] * s1;
+        }
+        for i in (0..nc).rev() {
+            let li = diag_l_inv[i];
+            let (y0, y1) = (z_ref[2 * i], z_ref[2 * i + 1]);
+            let z0 = li[0] * y0 + li[2] * y1;
+            let z1 = li[1] * y0 + li[3] * y1;
+            z_ref[2 * i] = z0;
+            z_ref[2 * i + 1] = z1;
+            for k in u32_to_usize(l_indptr[i])..u32_to_usize(l_indptr[i + 1]) {
+                let j = u32_to_usize(l_indices[k]);
+                let b = l_blocks[k];
+                z_ref[2 * j] -= b[0] * z0 + b[2] * z1;
+                z_ref[2 * j + 1] -= b[1] * z0 + b[3] * z1;
+            }
+        }
+        let err = z_fast
+            .iter()
+            .zip(&z_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(err < 1e-14, "IC0 gather bwd mismatch={err}");
+    }
+
+    #[test]
+    fn compact_sp3_matvec_is_bitwise_identical_to_bsr_serial_and_parallel() {
+        for &(nr, nz) in &[(20usize, 30usize), (60, 140)] {
+            let nc = nr * nz;
+            let r_edges: Vec<f64> = (0..=nr).map(|i| usize_to_f64(i) * 2.0).collect();
+            let z_edges: Vec<f64> = (0..=nz).map(|i| usize_to_f64(i) * 1.5).collect();
+            let regs: Vec<usize> = (0..nc).map(|c| usize::from((c % nr) >= nr / 2)).collect();
+            let mesh =
+                RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Albedo(vec![0.1])).unwrap();
+            let diag_csr = CsrMatrixF64 {
+                n_rows: 1,
+                n_cols: 1,
+                indptr: vec![0, 1],
+                indices: vec![0],
+                values: vec![0.24],
+            };
+            let xs = atome_data::MacroXsField {
+                n_cells: nc,
+                n_groups: 1,
+                delayed_groups: 0,
+                sig_t: vec![0.27; nc],
+                sig_tr: vec![0.25; nc],
+                sig_t2: vec![0.26; nc],
+                d0: (0..nc).map(|c| 1.2 + 0.01 * usize_to_f64(c % 13)).collect(),
+                d2: vec![0.7; nc],
+                sig_a: vec![0.03; nc],
+                nu_sig_f: vec![0.0; nc],
+                kappa_prompt_sig_f: vec![0.0; nc],
+                kappa_decay_sig_f: vec![0.0; nc],
+                chi: vec![1.0; nc],
+                chi_p: vec![1.0; nc],
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                inv_vel: vec![1e-8; nc],
+                sig_s0_cells: vec![diag_csr; nc],
+            };
+            let (mat, _) = assemble_within_group_sp3(&mesh, &xs, 0).unwrap();
+            let compact = CompactSp3::try_from_bsr(&mat)
+                .unwrap()
+                .expect("diagonal face couplings");
+            let x: Vec<f64> = (0..2 * nc)
+                .map(|i| 1.0 + 0.003 * usize_to_f64(i % 29) - 0.5 * usize_to_f64(i % 2))
+                .collect();
+            let mut y_bsr = vec![0.0; 2 * nc];
+            let mut y_cmp = vec![0.0; 2 * nc];
+            mat.matvec(&x, &mut y_bsr);
+            let d_cmp = compact.matvec_dot(&x, &mut y_cmp);
+            assert!(
+                y_bsr
+                    .iter()
+                    .zip(&y_cmp)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            let d_ref = sp3_matvec_dot(&mat, &x, &mut y_bsr);
+            assert!((d_cmp - d_ref).abs() <= 1.0e-12 * d_ref.abs());
+        }
+    }
+
+    #[test]
+    fn parallel_ic0_and_spmv_are_spd_and_match_serial_to_1e12() {
+        let (nr, nz) = (60usize, 140usize);
+        let nc = nr * nz;
+        assert!(nc >= PAR_CELL_THRESHOLD);
+        let r_edges: Vec<f64> = (0..=nr).map(|i| usize_to_f64(i) * 2.0).collect();
+        let z_edges: Vec<f64> = (0..=nz).map(|i| usize_to_f64(i) * 1.5).collect();
+        let regs: Vec<usize> = (0..nc).map(|c| usize::from((c % nr) >= 35)).collect();
+        let mesh = RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Albedo(vec![0.1])).unwrap();
+        let diag_csr = CsrMatrixF64 {
+            n_rows: 1,
+            n_cols: 1,
+            indptr: vec![0, 1],
+            indices: vec![0],
+            values: vec![0.24],
+        };
+        let xs = atome_data::MacroXsField {
+            n_cells: nc,
+            n_groups: 1,
+            delayed_groups: 0,
+            sig_t: vec![0.27; nc],
+            sig_tr: vec![0.25; nc],
+            sig_t2: vec![0.26; nc],
+            d0: vec![1.5; nc],
+            d2: vec![0.7; nc],
+            sig_a: vec![0.03; nc],
+            nu_sig_f: vec![0.0; nc],
+            kappa_prompt_sig_f: vec![0.0; nc],
+            kappa_decay_sig_f: vec![0.0; nc],
+            chi: vec![1.0; nc],
+            chi_p: vec![1.0; nc],
+            chi_d: Vec::new(),
+            beta_i: Vec::new(),
+            inv_vel: vec![1e-8; nc],
+            sig_s0_cells: vec![diag_csr; nc],
+        };
+        let (mat, _) = assemble_within_group_sp3(&mesh, &xs, 0).unwrap();
+        let rhs: Vec<f64> = (0..2 * nc)
+            .map(|i| {
+                if i % 2 == 0 {
+                    1.0 + 0.01 * usize_to_f64(i % 17)
+                } else {
+                    0.05
+                }
+            })
+            .collect();
+        let precond = Block2x2Precond::build(&mat, PrecondKind::Ic0).unwrap();
+        assert!(matches!(precond, Block2x2Precond::ParallelIc0 { .. }));
+
+        let (mut y_par, mut y_ser) = (vec![0.0; 2 * nc], vec![0.0; 2 * nc]);
+        sp3_matvec(&mat, &rhs, &mut y_par);
+        mat.matvec(&rhs, &mut y_ser);
+        assert_eq!(y_par, y_ser);
+
+        let y_probe: Vec<f64> = (0..2 * nc)
+            .map(|i| 0.7 - 0.02 * usize_to_f64((i * 3) % 19))
+            .collect();
+        let (mut px, mut py) = (vec![0.0; 2 * nc], vec![0.0; 2 * nc]);
+        precond.apply(&rhs, &mut px);
+        precond.apply(&y_probe, &mut py);
+        let x_px = dot(&rhs, &px);
+        assert!(x_px > 0.0 && x_px.is_finite());
+        let sym_rel = (dot(&rhs, &py) - dot(&y_probe, &px)).abs() / x_px.max(1.0);
+        assert!(sym_rel < 1e-12, "ParallelIc0 symmetry rel err {sym_rel}");
+
+        let (x_par, _) = solve_sp3_pcg_precond(&mat, &precond, &rhs, None, 1e-13, 2_000).unwrap();
+        let mut ax = vec![0.0; 2 * nc];
+        sp3_matvec(&mat, &x_par, &mut ax);
+        let res_sq: f64 = ax.iter().zip(&rhs).map(|(a, b)| (a - b) * (a - b)).sum();
+        let rel_res = res_sq.sqrt() / dot(&rhs, &rhs).sqrt();
+        assert!(rel_res < 1e-12, "ParallelIc0 PCG rel_res={rel_res}");
+
+        let jac = Block2x2Precond::build(&mat, PrecondKind::BlockJacobi).unwrap();
+        let (x_jac, _) = solve_sp3_pcg_precond(&mat, &jac, &rhs, None, 1e-13, 4_000).unwrap();
+        let diff_sq: f64 = x_par
+            .iter()
+            .zip(&x_jac)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        let rel_diff = diff_sq.sqrt() / dot(&x_jac, &x_jac).sqrt();
+        assert!(
+            rel_diff < 1e-11,
+            "ParallelIc0 vs Jacobi rel_diff={rel_diff}"
+        );
     }
 }

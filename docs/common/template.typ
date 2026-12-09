@@ -54,6 +54,56 @@
 #let validity-box(title, body) = note-box([Validity Domain & Uncertainty --- #title], luma(70), luma(244), body)
 #let theorem-box(title, body) = note-box([Mathematical Property --- #title], luma(55), luma(245), body)
 #let contract-box(title, body) = note-box([Interface Contract --- #title], luma(95), luma(247), body)
+#let guide-box(title, body) = note-box(title, luma(75), luma(247), body)
+
+// Format a numeric value (float, int, or numeric string) in exact scientific notation
+// as inline Typst math `$m times 10^(e)$` with `sig` coherent significant figures.
+// Handles zero (and -0.0), negatives, exact trailing zeros, and rounding rollover.
+#let sci(val, sig: 4, plus: false) = {
+  let x = float(val)
+  let sign-prefix = if x < 0.0 {
+    "-"
+  } else if plus and x > 0.0 {
+    "+"
+  } else {
+    ""
+  }
+  if x == 0.0 {
+    let mant-str = if sig <= 1 {
+      "0"
+    } else {
+      "0." + "0" * (sig - 1)
+    }
+    math.equation(eval(mant-str + " times 10^(0)", mode: "math"))
+  } else {
+    let ax = calc.abs(x)
+    let exp = int(calc.floor(calc.log(ax, base: 10)))
+    let mant-f = ax / calc.pow(10.0, exp)
+    if mant-f >= 10.0 {
+      mant-f = mant-f / 10.0
+      exp = exp + 1
+    } else if mant-f < 1.0 {
+      mant-f = mant-f * 10.0
+      exp = exp - 1
+    }
+    let factor = calc.pow(10, sig - 1)
+    let rounded = int(calc.round(mant-f * factor))
+    if rounded >= factor * 10 {
+      rounded = calc.quo(rounded, 10)
+      exp = exp + 1
+    } else if rounded < factor {
+      rounded = factor
+    }
+    let s = str(rounded)
+    let mant-str = if sig <= 1 {
+      s
+    } else {
+      s.slice(0, 1) + "." + s.slice(1)
+    }
+    let expr = sign-prefix + mant-str + " times 10^(" + str(exp) + ")"
+    math.equation(eval(expr, mode: "math"))
+  }
+}
 
 #let proof(title: [Proof], body) = block(
   width: 100%,
@@ -103,26 +153,45 @@
   date: auto,
   abstract: [],
   nomenclature: none,
+  compact-layout: false,
+  list-of-figures: false,
+  chapter-pagebreaks: true,
   body,
 ) = {
   let doc-date = if date == auto { datetime.today().display("[year]-[month]-[day]") } else { date }
   set document(title: title, author: authors, date: if date == auto { datetime.today() } else { auto })
   show: base-style
   show: code-style
+  let body-margin = if compact-layout {
+    (x: 1.3cm, top: 1.8cm, bottom: 1.3cm)
+  } else {
+    (x: 2.5cm, y: 2.5cm)
+  }
   set page(
     paper: "a4",
-    margin: (x: 2.5cm, y: 2.5cm),
+    margin: body-margin,
+    header-ascent: if compact-layout { 0.35cm } else { 30% + 0pt },
+    footer-descent: if compact-layout { 0.30cm } else { 30% + 0pt },
     header: context {
       if counter(page).get().first() > 1 {
         set text(size: 8pt, fill: luma(110))
         grid(
           columns: (1fr, auto),
-          [#doc-id --- #short-title],
-          [#version],
+          [#doc-id --- #short-title], [#version],
         )
         v(-4pt)
         line(length: 100%, stroke: 0.4pt + luma(180))
       }
+    },
+    footer: if compact-layout {
+      context {
+        if page.numbering != none {
+          set text(size: 8pt, fill: luma(110))
+          align(center, counter(page).display(page.numbering))
+        }
+      }
+    } else {
+      auto
     },
   )
   set par(justify: true)
@@ -140,6 +209,7 @@
     fill: (x, y) => if y == 0 { luma(238) },
   )
 
+  show figure.caption: set text(size: 8.8pt)
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.where(kind: "algorithm"): set figure.caption(position: top)
   show figure.where(kind: "algorithm"): set block(breakable: false)
@@ -151,7 +221,7 @@
   }
 
   // Cover page
-  page(numbering: none, header: none, {
+  page(numbering: none, header: none, footer: none, margin: (x: 2.5cm, y: 2.5cm), {
     v(7em)
     rule
     v(1em)
@@ -178,7 +248,7 @@
   })
 
   // Colophon: CC-BY-4.0 license (docs/non-code), MIT (code), contact & AI generation/review notice
-  page(numbering: none, header: none, {
+  page(numbering: none, header: none, footer: none, margin: (x: 2.5cm, y: 2.5cm), {
     align(left + horizon, text(font: title-font, size: 10.5pt)[
       This document is part of the *Atome* project and is available freely at #link("https://github.com/BuzzYbis/atome") under the *CC-BY-4.0 license* (documentation and non-code components), while project source code is licensed under the *MIT license*. \
       It is updated regularly with new information, corrections, and improvements; to find the latest version, please check the repository releases. \
@@ -196,6 +266,11 @@
   counter(page).update(1)
   outline(title: [Contents], indent: auto, depth: 2)
 
+  if list-of-figures {
+    pagebreak(weak: true)
+    outline(title: [List of Figures], target: figure.where(kind: image))
+  }
+
   if nomenclature != none {
     pagebreak(weak: true)
     [
@@ -212,8 +287,12 @@
 
   show heading.where(level: 1): it => {
     counter(math.equation).update(0)
-    pagebreak(weak: true)
-    block(above: 1.8em, below: 0.9em, it)
+    if chapter-pagebreaks {
+      pagebreak(weak: true)
+      block(above: if compact-layout { 0.8em } else { 1.8em }, below: if compact-layout { 0.65em } else { 0.9em }, it)
+    } else {
+      block(above: 1.4em, below: 0.6em, it)
+    }
   }
 
   set math.equation(numbering: it => {

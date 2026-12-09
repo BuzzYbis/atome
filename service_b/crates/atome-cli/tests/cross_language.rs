@@ -1,3 +1,11 @@
+//! Cross-language `OxCaml` (`service_a`) -> HDF5/JSON -> Rust (`service_b`) integration tests.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "integration test helpers fail closed via assertions, unwrap, expect, and panic"
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,10 +46,12 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
 
 fn run_service_a(args: &[&str]) {
     if let Some(bin) = std::env::var_os("ATOME_SERVICE_A_BIN") {
-        let output = Command::new(&bin)
-            .args(args)
-            .output()
-            .unwrap_or_else(|e| panic!("spawn ATOME_SERVICE_A_BIN {:?}: {e}", bin));
+        let output = Command::new(&bin).args(args).output().unwrap_or_else(|e| {
+            panic!(
+                "spawn ATOME_SERVICE_A_BIN {}: {e}",
+                Path::new(&bin).display()
+            )
+        });
         assert!(
             output.status.success(),
             "Service A `{args:?}` failed (status={}):\nstdout: {}\nstderr: {}",
@@ -52,7 +62,9 @@ fn run_service_a(args: &[&str]) {
         return;
     }
 
-    let _guard = DUNE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DUNE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sa_dir = service_a_dir();
 
     let output = if sa_dir.join("_opam").exists() {
@@ -93,8 +105,7 @@ fn run_service_a_emitter(subcmd: &str, out_dir: &Path) {
     run_service_a(&[subcmd, out_str]);
 }
 
-#[test]
-fn cross_language_roundtrip_2g_ecco33_b10_and_integrity_error() {
+fn verify_2g_bundle_and_integrity() {
     // 1. emit-synthetic-2g: roundtrip, sqrt(T)/ln(sigma0) interpolation, two_group_kinf, and 1-byte flip
     let dir_2g = unique_temp_dir("2g");
     run_service_a_emitter("emit-synthetic-2g", &dir_2g);
@@ -136,6 +147,7 @@ fn cross_language_roundtrip_2g_ecco33_b10_and_integrity_error() {
     let idx_na = m2.rx_index("nalpha").unwrap();
     let idx_n2n = m2.rx_index("n2n").unwrap();
     let idx_n3n = m2.rx_index("n3n");
+    let idx_a = m2.rx_index("absorption").unwrap();
     let idx_ss_c = m2.rx_ss_index("capture").unwrap();
     let idx_ss_f = m2.rx_ss_index("fission").unwrap();
     let idx_ss_el = m2.rx_ss_index("elastic").unwrap();
@@ -165,7 +177,6 @@ fn cross_language_roundtrip_2g_ecco33_b10_and_integrity_error() {
             let sf_inf = nuc.sigma_inf[idx_f * 2 + g];
             let snp_inf = nuc.sigma_inf[idx_np * 2 + g];
             let sna_inf = nuc.sigma_inf[idx_na * 2 + g];
-            let idx_a = m2.rx_index("absorption").unwrap();
             let other_abs =
                 (nuc.sigma_inf[idx_a * 2 + g] - (sc_inf + sf_inf + snp_inf + sna_inf)).max(0.0);
             let sf = ff * sf_inf;
@@ -202,7 +213,9 @@ fn cross_language_roundtrip_2g_ecco33_b10_and_integrity_error() {
         "expected IntegrityError, got {corrupt_err:?}"
     );
     let _ = fs::remove_dir_all(&dir_2g);
+}
 
+fn verify_ecco33_bundle() {
     // 2. emit-synthetic-ecco33: 33-group roundtrip + multi-region XS condensation
     let dir_ecco = unique_temp_dir("ecco33");
     run_service_a_emitter("emit-synthetic-ecco33", &dir_ecco);
@@ -213,17 +226,45 @@ fn cross_language_roundtrip_2g_ecco33_b10_and_integrity_error() {
     let xs_ecco = prov_ecco
         .evaluate_cell_macro_xs(
             0,
-            &[922_350, 942_390, 110_230],
-            &[0.001, 0.002, 0.01],
-            &[900.0, 900.0, 700.0],
+            &[922_350, 942_390, 110_230, 260_560, 240_520, 280_580],
+            &[0.001, 0.002, 0.01, 0.014, 0.0038, 0.0022],
+            &[900.0, 900.0, 700.0, 750.0, 750.0, 750.0],
             None,
         )
         .expect("evaluate ECCO-33 macro XS");
     assert_eq!(xs_ecco.n_groups, 33);
     assert!(xs_ecco.sig_t.iter().all(|&v| v.is_finite() && v > 0.0));
     assert!(xs_ecco.d0.iter().all(|&v| v.is_finite() && v > 0.0));
-    let _ = fs::remove_dir_all(&dir_ecco);
 
+    // Verify structural steel (Fe-56, Cr-52, Ni-58) Doppler capture broadening in groups 8..=25.
+    let steel_cold = prov_ecco
+        .evaluate_cell_macro_xs(
+            0,
+            &[260_560, 240_520, 280_580],
+            &[0.014, 0.0038, 0.0022],
+            &[600.0, 600.0, 600.0],
+            None,
+        )
+        .expect("evaluate cold steel macro XS");
+    let steel_hot = prov_ecco
+        .evaluate_cell_macro_xs(
+            0,
+            &[260_560, 240_520, 280_580],
+            &[0.014, 0.0038, 0.0022],
+            &[1200.0, 1200.0, 1200.0],
+            None,
+        )
+        .expect("evaluate hot steel macro XS");
+    for grp in 8..=25 {
+        assert!(
+            steel_hot.sig_a[grp] > steel_cold.sig_a[grp],
+            "expected positive steel Doppler capture broadening in group {grp}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_ecco);
+}
+
+fn verify_b10_bundle() {
     // 3. emit-synthetic-b10: CR-X01 cross-language verification (capture = MT102 only, nalpha counted once)
     let dir_b10 = unique_temp_dir("b10");
     run_service_a_emitter("emit-synthetic-b10", &dir_b10);
@@ -286,6 +327,13 @@ fn cross_language_roundtrip_2g_ecco33_b10_and_integrity_error() {
         );
     }
     let _ = fs::remove_dir_all(&dir_b10);
+}
+
+#[test]
+fn cross_language_roundtrip_2g_ecco33_b10_and_integrity_error() {
+    verify_2g_bundle_and_integrity();
+    verify_ecco33_bundle();
+    verify_b10_bundle();
 }
 
 #[test]

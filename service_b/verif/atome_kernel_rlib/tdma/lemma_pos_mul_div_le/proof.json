@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_lemma_pos_mul_div_le": { "prover": "z3", "time": 0.003 } }
+  }
+}

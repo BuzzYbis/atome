@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_anderson_ring_push": { "prover": "alt-ergo", "time": 0.023 }
+    }
+  }
+}

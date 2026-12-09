@@ -1,0 +1,368 @@
+#import "common/template.typ": *
+#import "common/notation.typ": *
+
+#show: spec-doc.with(
+  title: [Novice Visual Guide to #linebreak() Atome Simulation Diagrams],
+  subtitle: [Plain-Language Walkthrough of Every Reactor Schema · Spatial Transport, Criticality, Breeding & Liquid-Sodium Thermal-Hydraulics],
+  doc-id: "ATOME-GUIDE-01",
+  short-title: "Novice Diagram Guide",
+  version: "v1.0",
+  metadata-line: [ATOME-GUIDE-01 (v1.0) · Companion Visual Guide to `ATOME-REPORT-01`],
+  authors: ("BuzzY_",),
+  abstract: [
+    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. Sections 2--5 then walk through all 17 live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually.
+  ],
+  nomenclature: none,
+  compact-layout: true,
+  list-of-figures: true,
+  chapter-pagebreaks: false,
+)
+
+#let kinetics-rows = csv("results/eigen_demo/kinetics.csv")
+#let kr = kinetics-rows.at(1)
+#let breeding-rows = csv("results/deplete_demo/breeding.csv")
+#let br-boc = breeding-rows.at(1)
+#let br-eoc = breeding-rows.last()
+#let ts-deplete = csv("results/deplete_demo/timeseries.csv")
+#let tr-boc = ts-deplete.at(1)
+#let tr-eoc = ts-deplete.last()
+#let th-summary = csv("results/th_demo/th_summary.csv").at(1)
+#let th-channels = csv("results/th_demo/channels.csv")
+
+#let colormap-swatch(stops) = box(
+  width: 3.4cm,
+  height: 0.34cm,
+  radius: 2pt,
+  stroke: 0.4pt + luma(140),
+  fill: gradient.linear(..stops),
+)
+
+#let schema-entry(
+  img-path,
+  img-height: 6.9cm,
+  caption-text,
+  what-it-shows,
+  how-to-read,
+  physics-to-notice,
+) = {
+  block(breakable: false, width: 100%, above: 2pt, below: 6pt)[
+    #figure(
+      image(img-path, height: img-height),
+      caption: caption-text,
+    )
+    #v(1pt)
+    #block(
+      width: 100%,
+      stroke: (left: 2.2pt + luma(75), rest: 0.4pt + luma(205)),
+      fill: luma(249),
+      radius: (right: 4pt),
+      inset: (x: 10pt, y: 6pt),
+      [
+        #set text(size: 9.0pt)
+        #set par(leading: 0.50em, justify: true)
+        *What it shows:* #what-it-shows
+        #v(2.5pt)
+        *How to read the axes, scale & colors:* #how-to-read
+        #v(2.5pt)
+        *What physics to notice in the picture:* #physics-to-notice
+      ],
+    )
+  ]
+}
+
+= How to Read This Guide
+
+Before looking at individual plots, this short primer gives you the mental model needed to read every diagram in *Atome* effortlessly—even if this is your very first encounter with nuclear reactor physics.
+
+== What Kind of Reactor Does Atome Simulate?
+
+*Atome* models a *Sodium-cooled Fast Reactor (SFR)* inspired by France's *Superphénix* ($3.0 times 10^3 thin "MW"_"th"$ thermal power). Three ideas explain almost every visual pattern you will see:
+
+- *Fast neutrons (no water moderator):* Conventional reactors use water to slow neutrons down. A fast reactor keeps neutrons moving near their birth speed so they can both split plutonium fuel cleanly and convert abundant, otherwise unused uranium ($attach("U", tl: 238)$) into fresh plutonium fuel ($attach("Pu", tl: 239)$).
+- *Core + breeding blanket layout:* The hot center of the reactor contains *MOX* (mixed uranium--plutonium oxide) *driver fuel* where most fission heat is generated. Surrounding the driver fuel—both radially around the sides and axially above/below—sits a *blanket* of depleted $attach("U", tl: 238)$ that catches escaping neutrons and breeds new fissile $attach("Pu", tl: 239)$.
+- *Liquid sodium coolant:* Instead of pressurized water, molten metallic sodium flows upward from bottom ($z = 0$) to top through narrow channels between thin steel-clad fuel rods. Sodium stays liquid at atmospheric pressure up to roughly $1.15 times 10^3 thin "K"$ ($approx 880 degree "C"$), conducts heat extraordinarily well, and barely slows neutrons down.
+
+== Two Ways to Slice a 3D Reactor: `Hex-Z` vs. `RZ`
+
+A real fast reactor core is a tall cylinder packed with hundreds of hexagonal fuel bundles ("subassemblies"). Visualizing a 3D volume on a flat page uses two complementary 2D slices:
+
+#figure(
+  table(
+    columns: (0.9fr, 1.35fr, 1.35fr, 1.4fr),
+    align: (left, left, left, left),
+    table.header([*Geometry*], [*Analogy / Camera View*], [*Axes Shown*], [*What It Reveals Best*]),
+    [*`Hex-Z` Midplane*], [Looking *straight down* onto a horizontal slice cut through the reactor's waist (like slicing a beehive horizontally).], [Horizontal coordinates $x$ and $y$ ($"cm"$), isotropic 1:1 scale centered at $(0, 0)$.], [Exact hexagonal subassembly layout, sharp jumps between the central MOX assembly and the 6 surrounding blanket assemblies, resolved with smooth fine triangular sub-cells inside each hexagon.],
+    [*`RZ` Longitudinal*], [Looking *sideways* at a vertical half-slice from the reactor's vertical symmetry axis out to its outer rim.], [Radial distance $r$ ($"cm"$) from center ($r = 0$, left) to outer edge (right); vertical height $z$ ($"cm"$) from coolant inlet ($z = 0$, bottom) to outlet (top).], [Vertical heat-up of rising sodium coolant, top/bottom axial blankets and reflectors, and radial core-to-blanket transitions simultaneously.],
+  ),
+  caption: [How the two 2D slice conventions (`Hex-Z` and `RZ`) map the 3D reactor geometry onto flat diagrams.],
+) <tab:guide-geom>
+
+== How to Read Colormaps (Color Scales)
+
+Every 2D heatmap pairs each pixel's color with a vertical *colorbar* on the right. *Atome* uses four scientifically designed, colorblind-friendly palettes—each reserved for a specific kind of physical quantity:
+
+#figure(
+  table(
+    columns: (0.85fr, 1.15fr, 1.5fr, 1.5fr),
+    align: (left, center, left, left),
+    table.header([*Palette*], [*Color Progression*], [*Used For*], [*Visual Reading Cue*]),
+    [*Viridis*], [#colormap-swatch((rgb("#440154"), rgb("#3b528b"), rgb("#21918c"), rgb("#5ec962"), rgb("#fde725")))], [Scalar neutron flux ($phi_0$) and liquid-sodium temperature ($Tcool$).], [Dark purple = low value; teal/green = intermediate; bright yellow = peak value.],
+    [*Inferno*], [#colormap-swatch((rgb("#000004"), rgb("#57106e"), rgb("#bc3754"), rgb("#f98e09"), rgb("#fcffa4")))], [Fission power density ($"W/cm"^3$) and fuel temperature ($Teff$).], [Intuitive "glowing metal" scale: near-black = cold/unpowered; bright yellow-white = hottest peak.],
+    [*Plasma*], [#colormap-swatch((rgb("#0d0887"), rgb("#7e03a8"), rgb("#cc4778"), rgb("#f89540"), rgb("#f0f921")))], [Adjoint neutron importance ($PhiAdj0$).], [Deep indigo = low chain-reaction leverage; magenta/orange $arrow.r$ yellow = highest importance.],
+    [*RdBu* (Diverging)], [#colormap-swatch((rgb("#2166ac"), rgb("#92c5de"), rgb("#f7f7f7"), rgb("#f4a582"), rgb("#b2182b")))], [Anisotropic #SP3 transport correction ($phi_2$).], [*Zero-centered:* white = $0$ (isotropic neutrons), blue = negative ($phi_2 < 0$), red = positive ($phi_2 > 0$).],
+  ),
+  caption: [Colormap conventions across all *Atome* heatmaps.],
+) <tab:guide-colormaps>
+
+== Reading Scientific Notation & Nuclear Units
+
+Reactor quantities span over twenty orders of magnitude—from microsecond neutron lifetimes to billions of watts of heat—so tables and axis/colorbar ticks use *scientific notation* $m times 10^e$ with true superscript exponents (e.g., $1.5 times 10^(15)$). Positive exponents move the decimal point right (big numbers); negative exponents move it left (tiny numbers).
+
+#figure(
+  table(
+    columns: (0.95fr, 1.25fr, 1.2fr, 1.6fr),
+    align: (left, left, left, left),
+    table.header([*Symbol / Unit*], [*Plain Name*], [*Reference Scale*], [*Intuitive Meaning*]),
+    [$"cm"$, $"mm"$], [Centimeter, millimeter], [$1.0 times 10^(-2) thin "m"$, $1.0 times 10^(-3) thin "m"$], [Core dimensions span tens to hundreds of $"cm"$; a single fuel pin radius is a few $"mm"$.],
+    [$"K"$ (Kelvin)], [Absolute temperature], [$T(degree "C") = T("K") - 2.7315 times 10^2$], [Sodium enters near $6.68 times 10^2 thin "K"$ ($395 degree "C"$); MOX fuel centers reach $approx 2.0 times 10^3 thin "K"$ ($approx 1730 degree "C"$).],
+    [$"n" \/ ("cm"^2 dot.op "s")$], [Neutron scalar flux ($phi_0$)], [$approx 1.0 times 10^(15) thin "n" \/ ("cm"^2 dot.op "s")$], [Total track length swept by neutrons per cubic centimeter each second—a measure of neutron crowd intensity.],
+    [$"W/cm"^3$], [Volumetric power density], [$1.0 times 10^2$--$5.0 times 10^2 thin "W/cm"^3$], [Thermal heat generated inside a sugar-cube-sized ($1 thin "cm"^3$) volume of reactor core.],
+    [#keff], [Multiplication factor], [$1.000000 times 10^0$ (critical)], [Ratio of neutrons in one fission generation to the previous one: $< 1$ dies out, $= 1$ steady, $> 1$ grows.],
+    [$"pcm"$], [Per cent mille (reactivity)], [$1.0 times 10^(-5)$ in $(Delta k) \/ k$], [Fine reactivity unit used by reactor operators: $1.0 times 10^3 thin "pcm"$ equals a $1\%$ reactivity shift.],
+    [$"EFPD"$], [Effective Full-Power Days], [$8.640 times 10^4 thin "s/day"$], [Operating calendar time measured at steady $100\%$ rated reactor power.],
+    [$"GWd/tHM"$], [Specific fuel burnup], [$8.640 times 10^(10) thin "J/kgHM"$], [Total thermal energy extracted per metric tonne of initial heavy metal (uranium + plutonium).],
+  ),
+  caption: [Quick-reference glossary of scientific units and nuclear quantities used throughout the diagrams.],
+) <tab:guide-units>
+
+= Spatial Neutron Transport Schemas (`viz_demo`)
+
+*Big picture:* Before simulating a self-sustaining chain reaction, `viz_demo` tests how neutrons travel through heterogeneous materials when driven by a known steady neutron source ("fixed-source problem")—strong inside the central fuel region and weak outside.
+
+Simple textbook diffusion theory (#P1) assumes neutrons fly equally in all directions like ink diffusing in water. Near sharp core-to-blanket walls or vacuum edges, however, neutrons stream preferentially outward. *Atome* solves the higher-order *Simplified #P3 (#SP3)* equations, which compute two coupled spatial fields: the familiar *scalar flux* $phi_0$ (how many neutrons are present) and a *second angular moment* $phi_2$ (how strongly their flight directions are skewed away from uniform).
+
+== Hex-Z Midplane #SP3 Scalar Flux (`hexz_midplane_phi0.svg`)
+
+#schema-entry(
+  "results/viz_demo/hexz_midplane_phi0.svg",
+  img-height: 7.3cm,
+  [Top-down midplane slice of the 7-assembly hexagonal core showing scalar neutron flux $phi_0(x, y)$.],
+  [A horizontal cross-section through the middle of a 7-hexagon mini-core: one central MOX fuel assembly surrounded by a ring of six outer blanket assemblies. Colors show the local neutron population $phi_0$ generated by the fixed neutron source.],
+  [Both $x$ and $y$ axes are in centimeters ($"cm"$) at true 1:1 geometric aspect ratio so hexagons are undistorted. Bold black outlines trace material boundaries between the central MOX assembly and the six outer blanket assemblies, while the fine internal `Tri(6)` triangular mesh (1,512 midplane triangles, $1.0 thin "cm"$ centroid spacing) renders smoothly without grid clutter. The `Viridis` colorbar runs from dark purple (few neutrons near the outer vacuum edge) to bright yellow (highest neutron concentration at the center).],
+  [Flux peaks cleanly at the center of the central hexagon and falls smoothly with hexagonal six-fold symmetry toward the six flat outer faces, where vacuum boundary conditions let neutrons escape without returning. Notice how smoothly the gradient bends across the bold material interface between the strong central driver and the weaker surrounding ring.],
+)
+
+== Hex-Z Midplane #SP3 Second Moment (`hexz_midplane_phi2.svg`)
+
+#schema-entry(
+  "results/viz_demo/hexz_midplane_phi2.svg",
+  img-height: 7.1cm,
+  [Top-down midplane slice showing the anisotropic #SP3 second angular moment $phi_2(x, y)$ on a zero-centered diverging color scale.],
+  [The *directional transport correction* $phi_2$ that distinguishes #SP3 transport from basic diffusion theory (#P1). Wherever $phi_2$ is far from zero, neutrons are streaming preferentially in one direction rather than bouncing randomly in all directions.],
+  [Same 1:1 $(x, y)$ geometry as Section 2.1, but colored with the zero-centered `RdBu` (Red--White--Blue) palette. Pure white means $phi_2 = 0$ (nearly isotropic neutrons); deep red marks positive $phi_2$ and deep blue marks negative $phi_2$.],
+  [Instead of peaking smoothly at the center like $phi_0$, the strongest blue and red lobes hug the *material interface* around the central hexagon and the *outer vacuum perimeter*. That dipole-like sign flip right across the assembly wall is the unmistakable visual fingerprint of high-order transport corrections acting where material properties change abruptly.],
+)
+
+== Cylindrical RZ #SP3 Scalar Flux (`rz_phi0_heatmap.svg`)
+
+#schema-entry(
+  "results/viz_demo/rz_phi0_heatmap.svg",
+  img-height: 7.0cm,
+  [Side-view axisymmetric `RZ` cross-section of scalar neutron flux $phi_0(r, z)$.],
+  [A vertical slice from the cylinder's centerline ($r = 0$ on the left) to its outer edge ($r = 50 thin "cm"$ on the right), and from bottom ($z = 0$) to top ($z = 100 thin "cm"$). An inner cylindrical core containing the strong neutron source sits wrapped in radial and top/bottom reflectors.],
+  [Horizontal axis: radius $r$ ($"cm"$); vertical axis: axial height $z$ ($"cm"$) across a crisp $50 times 100$ mesh ($1.0 thin "cm" times 1.0 thin "cm"$ cells). The `Viridis` colorbar indicates scalar flux intensity in arbitrary fixed-source units (a.u.). Because the left border ($r = 0$) is a mirror symmetry axis, the full 3D cylinder is obtained by spinning this rectangle $360 degree$ around the left edge.],
+  [The bright yellow core glow is centered on the symmetry axis at mid-height ($r = 0, z = 50 thin "cm"$), where neutrons are farthest from all leaking walls. Moving radially right or vertically toward $z = 0$ and $z = 100 thin "cm"$, the flux drops steadily into dark purple inside the surrounding reflector as neutrons leak out of the outer boundaries.],
+)
+
+== Cylindrical RZ #SP3 Second Moment (`rz_phi2_heatmap.svg`)
+
+#schema-entry(
+  "results/viz_demo/rz_phi2_heatmap.svg",
+  img-height: 7.0cm,
+  [Side-view axisymmetric `RZ` cross-section of the directional #SP3 moment $phi_2(r, z)$.],
+  [The companion directional correction $phi_2(r, z)$ for the same cylindrical core-and-reflector geometry shown in Section 2.3.],
+  [Horizontal axis $r$ ($"cm"$), vertical axis $z$ ($"cm"$), and diverging `RdBu` colorbar centered at $0$ (white).],
+  [Look at the crisp rectangular "frame" traced by opposing red and blue bands right along the inner core boundary ($r = 25 thin "cm"$ and $z = 25, 75 thin "cm"$). Inside the uniform deep core interior and far out in the quiet outer corners, $phi_2$ fades toward pale white—confirming visually that transport anisotropy is localized sharply at physical interfaces and corners.],
+)
+
+== Midplane Radial Scalar Flux Profile (`radial_flux.svg`)
+
+#schema-entry(
+  "results/viz_demo/radial_flux.svg",
+  img-height: 6.9cm,
+  [One-dimensional radial line slice of scalar flux $phi_0(r, z_"mid")$ extracted horizontally across the midplane of Section 2.3.],
+  [A 1D graph slicing straight across the horizontal midplane ($z approx 50 thin "cm"$) of the `RZ` heatmap in Section 2.3, turning color shades into exact numerical heights so you can inspect the curve's slope and smoothness directly.],
+  [Horizontal axis: radial position $r$ from the centerline ($0 thin "cm"$) to the outer boundary ($50 thin "cm"$), sampled smoothly at 50 points ($1.0 thin "cm"$ spacing). Vertical axis: scalar neutron flux $phi_0(r, z_"mid")$ (a.u.).],
+  [Notice three textbook physics features: (1) the curve starts completely flat at $r = 0$ (zero slope due to cylindrical symmetry—no net neutron current crosses the centerline), (2) the downward curvature changes inflection around $r = 25 thin "cm"$ where the strong core source ends and the reflector begins, and (3) the flux approaches zero smoothly at the outer vacuum edge ($r = 50 thin "cm"$).],
+)
+
+= Criticality, Neutron Importance & Power Schemas (`eigen_demo`)
+
+*Big picture:* Now we remove the external neutron lamp and ask a real reactor question: *if fission produces its own neutrons, what shape does the self-sustaining population naturally settle into?* That natural shape is the *forward eigenmode*, and its multiplication factor is #keff (for this small 7-assembly 2-group demo, $#keff = #sci(kr.at(0), sig: 7)$ because high leakage out of a tiny 7-hex cluster makes it strongly subcritical without a full-size core).
+
+`eigen_demo` also solves the mathematically transposed *adjoint problem*, which produces the *neutron importance map* ($PhiAdj0$)—answering the intuitive question: *"If I drop one extra neutron at spot $(x, y)$, how strongly will it amplify the future chain reaction?"* Exact discrete transpose parity guarantees $#keffAdj = #keff$ to within $#sci(kr.at(2), sig: 4) thin "pcm"$!
+
+== Hex-Z Midplane Fast Scalar Flux (`hexz_midplane_phi0_g0.svg`)
+
+#schema-entry(
+  "results/eigen_demo/hexz_midplane_phi0_g0.svg",
+  img-height: 7.3cm,
+  [Top-down midplane map of fast-energy-group ($g = 1$) forward scalar flux scaled to $3.0 times 10^9 thin "W"$ total core power.],
+  [The actual spatial distribution of high-energy ("fast") neutrons in the 7-hex critical eigenmode once the entire core's fission output is scaled to a full Superphénix-class thermal power of $3.0 thin "GW"_"th"$.],
+  [Isotropic 1:1 $(x, y)$ slice in $"cm"$ (`Tri(6)`, 1,512 fine midplane triangles) with bold black outlines separating the central MOX driver assembly from the six outer blanket assemblies. The `Viridis` colorbar reports physical flux in neutrons per square centimeter per second ($"n" \/ ("cm"^2 dot.op "s")$).],
+  [Fast neutron flux peaks strongly inside the central MOX driver—where most fissions born at MeV energies occur—and drops sharply across the outer blanket assemblies as neutrons either slow down into the lower energy group or leak out the outer hexagon faces. Notice the six-fold symmetry reflecting the identical outer assemblies.],
+)
+
+== Hex-Z Midplane Fast Adjoint Importance (`hexz_midplane_adj0_g0.svg`)
+
+#schema-entry(
+  "results/eigen_demo/hexz_midplane_adj0_g0.svg",
+  img-height: 7.1cm,
+  [Top-down midplane map of fast-group ($g = 1$) discrete adjoint importance $phi_(0,1)^dagger (x, y)$.],
+  [How "valuable" a fast neutron placed at position $(x, y)$ is to sustaining the reactor's chain reaction. Reactor physicists use this importance map as a weighting function to compute safety-critical kinetic parameters like the effective delayed neutron fraction ($#beff = #sci(kr.at(3), sig: 4) thin "pcm"$) and prompt neutron lifetime ($#LambdaGen = #sci(kr.at(4), sig: 4) thin "s"$).],
+  [Same 1:1 $(x, y)$ geometry as Section 3.1, now using the `Plasma` palette (deep indigo = low importance, warm yellow = maximum importance) in normalized arbitrary units (a.u.).],
+  [A neutron born deep in the central MOX hexagon (bright yellow) is surrounded by fissile plutonium on all sides and has a high chance of triggering another fission. A neutron placed near the outer rim of a blanket assembly (deep indigo) is very likely to escape into empty space without causing a single fission—so its importance drops dramatically toward the perimeter.],
+)
+
+== Hex-Z Midplane Fission Power Density (`hexz_midplane_power.svg`)
+
+#schema-entry(
+  "results/eigen_demo/hexz_midplane_power.svg",
+  img-height: 7.1cm,
+  [Top-down midplane volumetric fission heat generation ($"W/cm"^3$) normalized to $3.0 thin "GW"_"th"$.],
+  [Where thermal heat is actually produced inside the reactor slice. Unlike flux (which spreads smoothly even into weakly fissile regions), power density multiplies neutron flux by each zone's local fission cross-section ($kappa Sigma_f$).],
+  [Isotropic 1:1 $(x, y)$ geometry in $"cm"$, colored with the `Inferno` heat palette (near-black = very low heat, fiery orange/yellow = intense heat production) in watts per cubic centimeter ($"W/cm"^3$).],
+  [Compare this directly with Section 3.1! While neutron flux $phi_0$ transitions fairly smoothly from center to outer assemblies, fission *power* plunges abruptly like a cliff right at the bold hexagonal wall separating the central MOX driver from the outer blanket. Because the blanket contains far less fissile material, the central MOX hexagon carries the overwhelming share of heat generation (note: concentrating full $3.0 thin "GW"_"th"$ plant power into this single 7-hex cluster pushes central peak power density to $approx 1.17 times 10^5 thin "W/cm"^3$, compared with $100$--$500 thin "W/cm"^3$ spread across a full 364-assembly Superphénix core).],
+)
+
+== Axial Layer-Averaged Fast Scalar Flux (`axial_flux.svg`)
+
+#schema-entry(
+  "results/eigen_demo/axial_flux.svg",
+  img-height: 6.9cm,
+  [Vertical (axial) profile of layer-averaged fast scalar flux $chevron.l phi_(0,1) chevron.r (z)$ from bottom ($z = 0$) to top ($z = 120 thin "cm"$).],
+  [How the neutron population varies with height from the bottom of the $120 thin "cm"$ active core to the top. Each point averages the fast flux across all 7 hexagonal assemblies at that vertical elevation $z$.],
+  [Horizontal axis: elevation $z$ ($"cm"$) from $0$ to $120 thin "cm"$ across 60 fine axial layers ($Delta z = 2.0 thin "cm"$). Vertical axis: layer-averaged fast scalar flux in $"n" \/ ("cm"^2 dot.op "s")$.],
+  [The curve forms a classic symmetric *chopped cosine* arch—peaking right at the vertical midplane ($z = 60 thin "cm"$) and curving gracefully downward toward the top and bottom boundaries where neutrons escape axially. Because this demo uses uniform axial fuel properties and symmetric top/bottom boundaries, the arch is mirror-symmetric around $z = 60 thin "cm"$.],
+)
+
+= Fuel Burnup & Plutonium Breeding Schemas (`deplete_demo`)
+
+*Big picture:* A reactor does not stay chemically frozen while it produces power. Over 120 Effective Full-Power Days ($"EFPD"$) at $1.0 thin "GW"_"th"$, `deplete_demo` alternates between solving #SP3 neutron transport and evolving the isotopic inventory ($attach("U", tl: 238)$, $attach("Pu", tl: 239)$, $attach("Pu", tl: 240)$) with the high-precision `CRAM-16` matrix exponential solver.
+
+As the core burns fissile $attach("Pu", tl: 239)$, the surrounding depleted-$attach("U", tl: 238)$ blanket captures escaping neutrons and transmutes into fresh $attach("Pu", tl: 239)$. Engineers track this fuel balance with three linked metrics:
+- *Internal Breeding Gain (#IBG):* net fissile gain inside the MOX core (negative because the core consumes more fissile plutonium than it creates internally).
+- *External Breeding Gain (#EBG):* fissile plutonium created inside the surrounding uranium blankets (strongly positive).
+- *Breeding Ratio ($#BR = 1 + #IBG + #EBG$):* total fissile atoms produced per fissile atom destroyed. Whenever $#BR > 1$, the reactor is a net *breeder*—creating more nuclear fuel than it burns!
+
+== Multiplication Factor Evolution over Time (`burnup_keff.svg`)
+
+#schema-entry(
+  "results/deplete_demo/burnup_keff.svg",
+  img-height: 6.8cm,
+  [Cycle trajectory of the core multiplication factor $keff(t)$ over 120 Effective Full-Power Days.],
+  [How the reactor's reactivity drifts as fuel is consumed over 120 days of continuous $1.0 thin "GW"_"th"$ operation (accumulating $#sci(br-eoc.at(1), sig: 4) thin "GWd/tHM"$ of burnup).],
+  [Horizontal axis: operating time in Effective Full-Power Days ($"EFPD"$) from Beginning of Cycle (`BOC`, $0$) to End of Cycle (`EOC`, $120$), resolved across 60 fine `LE/QI` steps ($Delta t = 2.0 thin "EFPD"$, 61 smooth states). Vertical axis: dimensionless multiplication factor #keff.],
+  [The curve slopes smoothly and monotonically downward from $#sci(tr-boc.at(1), sig: 7)$ at BOC to $#sci(tr-eoc.at(1), sig: 7)$ at EOC. Why does #keff drop even though the whole reactor has $#BR > 1$? Because fissile $attach("Pu", tl: 239)$ is being destroyed in the *high-importance central core* while replacement $attach("Pu", tl: 239)$ is being bred in the *low-importance outer blanket* (remember Section 3.2!). In a real reactor, control rods are gradually withdrawn over the cycle to compensate for this burnup reactivity swing.],
+)
+
+== Breeding Ratio & Gain Decomposition (`burnup_breeding.svg`)
+
+#schema-entry(
+  "results/deplete_demo/burnup_breeding.svg",
+  img-height: 6.8cm,
+  [Simultaneous 120-EFPD evolution of total Breeding Ratio (#BR, blue), External Breeding Gain (#EBG, green), and Internal Breeding Gain (#IBG, red).],
+  [A three-curve breakdown revealing *where* new fissile fuel is won or lost across the core-plus-blanket system over the operating cycle.],
+  [Horizontal axis: time in $"EFPD"$ ($0$ to $120$). Vertical axis: dimensionless breeding metrics. The legend distinguishes the three colored curves: blue = total $#BR = 1 + #IBG + #EBG$, green = blanket #EBG (positive), and red = core #IBG (negative, below zero).],
+  [Look at three striking physical trends: (1) red #IBG starts negative ($#sci(br-boc.at(2), sig: 4)$) because the MOX core is a net consumer of plutonium; (2) green #EBG sits higher in magnitude ($#sci(br-boc.at(3), sig: 4)$) because the $attach("U", tl: 238)$ blanket captures escaping neutrons efficiently; and (3) blue #BR stays strictly above $1.0$ the entire time—climbing from $#sci(br-boc.at(4), sig: 5)$ at BOC to $#sci(br-eoc.at(4), sig: 5)$ at EOC as core plutonium depletes and the relative capture-to-fission balance shifts in favor of breeding.],
+)
+
+== Beginning-of-Cycle (BOC) RZ Power Density (`rz_boc_power_heatmap.svg`)
+
+#schema-entry(
+  "results/deplete_demo/rz_boc_power_heatmap.svg",
+  img-height: 7.0cm,
+  [2D `RZ` volumetric fission power density ($"W/cm"^3$) at Beginning of Cycle ($0 thin "EFPD"$).],
+  [A vertical center-to-edge snapshot of where heat is generated on Day 0, when the central MOX core ($r <= 60 thin "cm"$, $12.5 <= z <= 87.5 thin "cm"$) is fresh and the surrounding blanket contains almost pure depleted $attach("U", tl: 238)$.],
+  [Horizontal axis: radius $r$ ($0$ to $100 thin "cm"$); vertical axis: height $z$ ($0$ to $100 thin "cm"$) resolved on a crisp $100 times 80$ mesh ($1.0 thin "cm" times 1.25 thin "cm"$ cells). The `Inferno` colorbar maps volumetric heat generation in $"W/cm"^3$.],
+  [Virtually all heat production is tightly boxed inside the glowing central MOX rectangle, peaking on the centerline at mid-height ($r = 0, z = 50 thin "cm"$). The outer radial blanket ($r > 60 thin "cm"$) and top/bottom axial blankets ($z < 12.5 thin "cm"$ or $z > 87.5 thin "cm"$) appear almost pitch-black because fresh $attach("U", tl: 238)$ barely fissions at all.],
+)
+
+== End-of-Cycle (EOC) RZ Power Density (`rz_eoc_power_heatmap.svg`)
+
+#schema-entry(
+  "results/deplete_demo/rz_eoc_power_heatmap.svg",
+  img-height: 7.0cm,
+  [2D `RZ` volumetric fission power density ($"W/cm"^3$) at End of Cycle ($120 thin "EFPD"$).],
+  [The exact same core cross-section 120 full-power days later, after continuous neutron irradiation has converted part of the depleted-$attach("U", tl: 238)$ blanket into freshly bred fissile $attach("Pu", tl: 239)$.],
+  [Identical `RZ` axes ($r$ and $z$ in $"cm"$) and `Inferno` power density scale ($"W/cm"^3$) as Section 4.3, inviting direct side-by-side comparison.],
+  [Compare the colorbar ceiling and the core--blanket boundary against Section 4.3: while total reactor power remains fixed at $1.0 thin "GW"_"th"$, the peak power density inside the central MOX core softens visibly (from $approx 2.10 times 10^3 thin "W/cm"^3$ at BOC down to $approx 2.02 times 10^3 thin "W/cm"^3$ at EOC) as newly bred $attach("Pu", tl: 239)$ begins carrying a larger fraction of fission heat in the surrounding radial and axial blankets (raising the outer blanket floor from $3$ to $4 thin "W/cm"^3$). That gradual *outward power shift into the blanket* is why fast-reactor engineers must provide growing cooling capacity for blanket assemblies over their lifetime.],
+)
+
+== Net RZ Power Shift Map ($Delta P = P_"EOC" - P_"BOC"$) (`rz_delta_power_heatmap.svg`)
+
+#schema-entry(
+  "results/deplete_demo/rz_delta_power_heatmap.svg",
+  img-height: 7.0cm,
+  [Zero-centered diverging `RdBu` difference map $Delta P(r, z) = P_"EOC"(r, z) - P_"BOC"(r, z)$ in $"W/cm"^3$.],
+  [Instead of comparing Section 4.3 and Section 4.4 side by side by eye, this map subtracts Day 0 directly from Day 120 in every single mesh cell—revealing *exactly where* local fission heat rose or fell over the cycle.],
+  [Identical `RZ` axes ($r$ and $z$ in $"cm"$) as Sections 4.3--4.4, using a white-centered diverging red--blue (`RdBu`) palette where zero sits at pure white: *red* marks cells gaining power over time ($Delta P > 0$) and *blue* marks cells losing power ($Delta P < 0$).],
+  [Notice how unmistakable the breeding wave becomes: the entire surrounding radial and axial blanket frame lights up solid *red* as bred $attach("Pu", tl: 239)$ builds up, while the high-burnup central MOX region turns deep *blue* as its plutonium depletes and overall reactor power stays normalized at $1.0 thin "GW"_"th"$.],
+)
+
+= Heat Removal, Fuel Pin Internals & Multiphysics Schemas (`th_demo`)
+
+*Big picture:* In a real reactor, neutrons and heat continuously talk to each other. Fission heats the MOX fuel pellets, steel cladding, and rising liquid sodium. When the core heats up from isothermal cold inlet temperature ($668.15 thin "K"$) to full power ($1.0 thin "GW"_"th"$), three physical feedbacks immediately push back on the chain reaction:
+1. *Doppler broadening ($#sci(th-summary.at(17), sig: 5) thin "pcm"$):* hotter $attach("U", tl: 238)$, $attach("Pu", tl: 239)$, and structural $attach("Fe", tl: 56)$ nuclei jiggle faster and broaden resonance capture.
+2. *Sodium thermal expansion ($#sci(th-summary.at(18), sig: 4, plus: true) thin "pcm"$ whole-core, $#sci(th-summary.at(19), sig: 4, plus: true) thin "pcm"$ central IC):* hotter sodium becomes slightly less dense—hardening the neutron spectrum positively in the central IC while increasing outward neutron leakage around the perimeter.
+3. *Fuel & driveline thermal expansion ($#sci(th-summary.at(20), sig: 4) thin "pcm"$):* the heated fuel stack stretches axially ($epsilon_z = #sci(th-summary.at(12), sig: 4)\%$ here), lowering fissile density; the diagnostic control-rod shift $Delta z_"CR" = #sci(th-summary.at(14), sig: 4, plus: true) thin "cm"$ tracks differential driveline motion while rods are withdrawn.
+
+Together, these feedbacks drop reactivity by $#sci(th-summary.at(2), sig: 5) thin "pcm"$ (from cold $#keff = #sci(th-summary.at(0), sig: 7)$ down to hot $#keff = #sci(th-summary.at(1), sig: 7)$)—a crucial *inherent negative feedback* that naturally stabilizes the reactor against overheating!
+
+== RZ Effective Fuel Temperature Map (`rz_t_fuel_heatmap.svg`)
+
+#schema-entry(
+  "results/th_demo/rz_t_fuel_heatmap.svg",
+  img-height: 7.1cm,
+  [2D `RZ` map of converged effective Doppler fuel temperature $Teff(r, z)$ ($"K"$) at $1.0 thin "GW"_"th"$.],
+  [The effective ceramic fuel temperature inside every ring and axial slice of the Superphénix-scale core at full-power equilibrium. This radial-weighted average temperature $Teff$ governs Doppler neutron absorption in the nuclear cross-section solver.],
+  [Horizontal axis: radius $r$ ($"cm"$) across 20 parallel radial rings covering three material zones—10 Inner Core MOX (`IC MOX`), 5 higher-enrichment Outer Core MOX (`OC MOX`), and 5 depleted-$attach("U", tl: 238)$ Radial Blanket (`RB UO2`). Vertical axis: active core height $z$ ($"cm"$) resolved in 200 exact $0.5 thin "cm"$ slices, with cold sodium entering at the bottom ($z = 0$) and exiting at the top. The `Inferno` colorbar gives temperature in Kelvin ($"K"$).],
+  [Notice two classic fast-reactor signatures! First, the hottest bright-yellow band is *not* only at $r = 0$, but also flares up in the higher-plutonium `OC MOX` enrichment zone (engineers deliberately boost outer-core enrichment to flatten the radial power profile across the reactor). Second, vertically the hot spot sits *above* mid-height because rising sodium is already warmer in the upper half of the core, pushing the fuel temperature peak upward! Meanwhile, the outer radial blanket stays dramatically cooler (dark purple).],
+)
+
+== RZ Liquid-Sodium Coolant Temperature Map (`rz_t_na_heatmap.svg`)
+
+#schema-entry(
+  "results/th_demo/rz_t_na_heatmap.svg",
+  img-height: 7.0cm,
+  [2D `RZ` map of liquid-sodium coolant temperature $Tcool(r, z)$ ($"K"$) under common-plenum flow splitting.],
+  [How the liquid sodium warms up as it travels vertically upward through parallel cooling channels from bottom ($z = 0$) to top, driven by a shared pressure drop across all assemblies (`common plenum`, total flow $5.30 times 10^3 thin "kg/s"$).],
+  [Same `RZ` axes as Section 5.1, colored with `Viridis` in Kelvin ($"K"$) from cold inlet temperature ($668.15 thin "K"$, dark purple at bottom) to the hottest channel outlet ($#sci(th-summary.at(9), sig: 4) thin "K"$, bright yellow at top).],
+  [Unlike the fuel temperature (which peaks near mid-upper height and drops back down near the top), coolant temperature rises *monotonically from bottom to top* in every single channel because sodium keeps accumulating heat all the way up the fuel rod! Also notice how inlet flow gagging (3-zone graded $K_"orif" = 280 \/ 475 \/ 2850$ across the radial blanket rings, matching Superphénix's inner-to-outer flow grading and steering only $#sci(th-summary.at(16), sig: 3)\%$ of core flow through `RB UO2`) concentrates cooling through the hot MOX core (mean outlet $#sci(th-summary.at(8), sig: 4) thin "K"$) while leaving the peak sodium temperature safely $#sci(th-summary.at(10), sig: 4) thin "K"$ below boiling.],
+)
+
+== Peak-Node Radial Fuel Pin Temperature Profile (`pin_radial_temp.svg`)
+
+#schema-entry(
+  "results/th_demo/pin_radial_temp.svg",
+  img-height: 6.5cm,
+  [Radial temperature slice $T(r)$ inside the hottest single MOX fuel pin, from its central hole out to the steel cladding wall.],
+  [Zooming in by a factor of $1000$ from the meter-scale reactor down to a *single pencil-thin fuel rod* (radius just $4.25 thin "mm"$!) at the hottest node in the core. The curve shows how heat flows radially outward from the ceramic MOX pellet to the liquid sodium outside.],
+  [Horizontal axis: radial distance $r$ from the pin's center in *millimeters* ($"mm"$), starting at the hollow inner bore ($1.00 thin "mm"$) and ending at the outer steel cladding surface ($4.25 thin "mm"$), resolved with 64 fine radial shells (48 MOX + 16 Type 316Ti cladding). Vertical axis: local material temperature in Kelvin ($"K"$).],
+  [Every bend in this curve reveals a distinct physical layer of a fast-reactor fuel pin:
+    (1) *Hollow bore ($r < 1.00 thin "mm"$):* left empty on purpose to keep the center cooler and give fission gases room to escape;
+    (2) *Annular MOX ceramic ($1.00$--$3.57 thin "mm"$):* a steep downward dome dropping from $#sci(th-summary.at(6), sig: 4) thin "K"$ down toward $approx 1.1 times 10^3 thin "K"$ because oxide ceramic conducts heat poorly;
+    (3) *Helium gas gap ($3.57$--$3.685 thin "mm"$):* $115 thin mu"m"$ nominal cold gap ($45 thin mu"m"$ hot gap in the Ross--Stoute closure), yet it creates a dramatic vertical temperature *cliff* because gas insulates far more than solid metal;
+    (4) *Type 316Ti steel cladding ($3.685$--$4.25 thin "mm"$):* $0.565 thin "mm"$-thick steel conducts heat briskly, so temperature slopes gently across the wall at this mid-core peak-fuel elevation (while the core-wide hottest cladding near the top sodium outlet reaches $#sci(th-summary.at(15), sig: 4) thin "K"$ inner / $#sci(th-summary.at(7), sig: 4) thin "K"$ outer—safely below steel's $1.683 times 10^3 thin "K"$ melting point).],
+)
+
+== Multiphysics Solver Convergence: Anderson vs. Picard (`picard_convergence.svg`)
+
+#schema-entry(
+  "results/th_demo/picard_convergence.svg",
+  img-height: 6.6cm,
+  [Logarithmic decay of the maximum temperature mismatch between successive neutronics--thermal-hydraulics iterations for Anderson Acceleration (`blue`) vs. plain Picard fixed-point iteration (`red`).],
+  [A behind-the-scenes "health monitor" of the numerical algorithm finding the coupled equilibrium. Because neutron power depends on temperature and temperature depends on neutron power, the solver alternates back and forth—measuring after each loop how much the hottest temperature anywhere in the core still changed ($max abs(Delta T)$).],
+  [Horizontal axis: outer iteration number $k = 0, 1, 2, dots$ Vertical axis: *base-10 logarithm* $log_(10)(max abs(Delta T))$ in Kelvin—so each step of $-2$ on the vertical axis means the error shrank by a factor of $100$ ($0 -> 1 thin "K"$, $-2 -> 10^(-2) thin "K"$, $-5 -> 10^(-5) thin "K"$ convergence gate). Blue curve: *Anderson Acceleration* ($m_"AA" = 4$, smartly blends the last 4 iterations); red curve: *Plain Picard* ($m_"AA" = 0$, naive back-and-forth substitution).],
+  [Both curves plummet steeply across seven orders of magnitude—proving that the multiphysics coupling is numerically stable and converges cleanly to machine-tight equilibrium ($< 1.0 times 10^(-5) thin "K"$ temperature residual and $#sci(th-summary.at(5), sig: 3)$ global energy conservation error). Notice how blue Anderson Acceleration bends downward faster than plain Picard (#th-summary.at(3) vs. #th-summary.at(4) outer iterations here), demonstrating why accelerated fixed-point coupling saves expensive 3D transport solves on larger full-core runs.],
+)

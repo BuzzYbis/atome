@@ -5,25 +5,35 @@ use core::ops::{Add, Div, Mul, Neg, Sub};
 /// Complex double-precision scalar `re + i * im`.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct C64 {
+    /// Real part.
     pub re: f64,
+    /// Imaginary part.
     pub im: f64,
 }
 
 impl C64 {
+    /// Additive identity `0 + 0i`.
     pub const ZERO: Self = Self { re: 0.0, im: 0.0 };
+    /// Multiplicative identity `1 + 0i`.
     pub const ONE: Self = Self { re: 1.0, im: 0.0 };
 
+    /// Constructs a complex number `re + i * im`.
     #[inline]
+    #[must_use]
     pub const fn new(re: f64, im: f64) -> Self {
         Self { re, im }
     }
 
+    /// Constructs a purely real complex number `re + 0i`.
     #[inline]
+    #[must_use]
     pub fn from_real(re: f64) -> Self {
         Self { re, im: 0.0 }
     }
 
+    /// Returns the complex conjugate `re - i * im`.
     #[inline]
+    #[must_use]
     pub fn conj(self) -> Self {
         Self {
             re: self.re,
@@ -31,12 +41,16 @@ impl C64 {
         }
     }
 
+    /// Returns the Euclidean modulus `hypot(re, im)`.
     #[inline]
+    #[must_use]
     pub fn abs(self) -> f64 {
         self.re.hypot(self.im)
     }
 
+    /// Multiplies both components by real scalar `s`.
     #[inline]
+    #[must_use]
     pub fn scale(self, s: f64) -> Self {
         Self {
             re: self.re * s,
@@ -44,12 +58,16 @@ impl C64 {
         }
     }
 
+    /// Returns `true` if both `re` and `im` are finite.
     #[inline]
+    #[must_use]
     pub fn is_finite(self) -> bool {
         self.re.is_finite() && self.im.is_finite()
     }
 
+    /// Returns `true` if both `re` and `im` equal zero.
     #[inline]
+    #[must_use]
     pub fn is_zero(self) -> bool {
         self.re == 0.0 && self.im == 0.0
     }

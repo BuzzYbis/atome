@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use atome_data::{SolverErr, VtkGeometryData};
+use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::graph::{
     BOUNDARY_NEIGHBOR, validate_cell_face_refs, validate_mesh_graph,
     verify_expansion_topology_preserved,
@@ -14,49 +15,82 @@ pub mod rz;
 pub use hex::{AxialCoord, Hex2dMesh, HexSubdivision, HexZMesh, hex_ring_coords};
 pub use rz::RzMesh;
 
+/// Human-readable crate identifier returned by CLI diagnostics.
 pub const CRATE_NAME: &str = "atome-mesh";
 
 pub(crate) type BuiltMeshGeom = (Vec<f64>, Vec<[f64; 3]>, Vec<FaceDescriptor>);
 
+/// Neutronic boundary condition assigned to exterior mesh faces.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BoundaryCond {
+    /// Group-wise Marshak albedo reflection `[G]` (`0 = vacuum`, `1 = fully reflective`).
     Albedo(Vec<f64>),
+    /// Homogeneous zero-flux Dirichlet exterior boundary condition.
     DirichletZero,
+    /// Prescribed outward normal flux `[G]` for manufactured-solution (`MMS`) verification.
     MmsFlux(Vec<f64>),
 }
 
+/// Topological classification of a mesh face relative to its `owner` cell.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FaceKind {
-    Interior { neighbor: usize, d_neighbor_cm: f64 },
+    /// Shared interior interface between `owner` and `neighbor`.
+    Interior {
+        /// Neighboring cell index `< num_cells`.
+        neighbor: usize,
+        /// Orthogonal distance from face centroid to `neighbor` cell centroid `[cm]`.
+        d_neighbor_cm: f64,
+    },
+    /// Exterior domain boundary face carrying a [`BoundaryCond`].
     Boundary(BoundaryCond),
 }
 
+/// Oriented mesh face metric and adjacency descriptor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceDescriptor {
+    /// Owning cell index `< num_cells`.
     pub owner: usize,
+    /// Interior connectivity or exterior boundary condition.
     pub kind: FaceKind,
+    /// Face area in `3D` or edge length in `2D` (`[cm^2]` / `[cm]`).
     pub area_cm2: f64,
+    /// Orthogonal distance from face centroid to `owner` cell centroid `[cm]`.
     pub d_owner_cm: f64,
+    /// Geometric centroid `[x, y, z]` `[cm]`.
     pub center_cm: [f64; 3],
 }
 
+/// Unified finite-volume geometry contract (`RZ`, `Hex2D`, `HexZ`) for transport & depletion.
 pub trait GeometryEngine: Send + Sync {
+    /// Total number of finite-volume control cells.
     fn num_cells(&self) -> usize;
+    /// Cell volumes (`[cm^3]` in 3D, `[cm^2]` in 2D) of length `num_cells()`.
     fn cell_volumes(&self) -> &[f64];
+    /// Cell centroids `[x, y, z]` `[cm]` of length `num_cells()`.
     fn cell_centroids(&self) -> &[[f64; 3]];
+    /// Material region indices matching bundle `region_ids`, of length `num_cells()`.
     fn cell_regions(&self) -> &[usize];
+    /// Oriented interior and exterior boundary faces.
     fn faces(&self) -> &[FaceDescriptor];
+    /// Mutable access to mesh faces (used for per-face boundary assignments).
     fn faces_mut(&mut self) -> &mut [FaceDescriptor];
+    /// Optional transverse axial buckling `B_z^2` `[cm^-2]` for 2D planar models.
     fn axial_buckling_sq(&self) -> Option<f64>;
     /// Idempotent update relative to immutable cold reference geometry.
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` on non-physical strains (`<= -1`) or broken topology.
     fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), SolverErr>;
     /// Exports pure VTK unstructured geometry ready for `atome-viz`.
     fn export_vtk_geometry(&self) -> VtkGeometryData;
 
     /// Verifies cell-face graph invariants via Creusot-proved `atome_kernel::graph::validate_mesh_graph`.
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if any metric, index bound, or Creusot `C4` graph check fails.
     fn validate_topology(&self) -> Result<(), SolverErr> {
         let n_cells = self.num_cells();
-        if n_cells >= u32::MAX as usize {
+        if n_cells >= u32_to_usize(u32::MAX) {
             return Err(SolverErr::InvalidInput(
                 "mesh n_cells exceeds u32::MAX - 1".to_string(),
             ));
@@ -169,21 +203,22 @@ pub(crate) fn extract_face_graph(
 ) -> Result<(Vec<u32>, Vec<u32>), SolverErr> {
     let mut owners = Vec::with_capacity(faces.len());
     let mut neighbors = Vec::with_capacity(faces.len());
+    let max_cell = u32_to_usize(u32::MAX);
     for f in faces {
-        if f.owner >= u32::MAX as usize {
+        if f.owner >= max_cell {
             return Err(SolverErr::InvalidInput(
                 "face owner exceeds u32::MAX - 1".to_string(),
             ));
         }
-        owners.push(f.owner as u32);
+        owners.push(usize_to_u32(f.owner)?);
         match &f.kind {
             FaceKind::Interior { neighbor, .. } => {
-                if *neighbor >= u32::MAX as usize {
+                if *neighbor >= max_cell {
                     return Err(SolverErr::InvalidInput(
                         "face neighbor exceeds u32::MAX - 1".to_string(),
                     ));
                 }
-                neighbors.push(*neighbor as u32);
+                neighbors.push(usize_to_u32(*neighbor)?);
             }
             FaceKind::Boundary(_) => neighbors.push(BOUNDARY_NEIGHBOR),
         }
@@ -212,6 +247,8 @@ pub(crate) fn check_expansion_preserved(
     Ok(())
 }
 
+/// Smoke link check exercising `atome-kernel` linkage.
+#[must_use]
 pub fn smoke_link() -> u32 {
     atome_kernel::smoke_checked_add(1, 0)
 }
@@ -286,7 +323,7 @@ mod tests {
         assert_eq!(coords.len(), 7);
         let regions: Vec<usize> = coords
             .iter()
-            .map(|c| if c.q == 0 && c.r == 0 { 0 } else { 1 })
+            .map(|c| usize::from(!(c.q == 0 && c.r == 0)))
             .collect();
         let pitch = 17.99_f64;
         let sqrt3 = 3.0_f64.sqrt();

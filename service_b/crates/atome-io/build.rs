@@ -1,3 +1,5 @@
+//! Build script compiling the C `libhdf5` FFI shim for `atome-io`.
+
 fn main() {
     println!("cargo:rerun-if-changed=c/hdf5_shim.c");
     let mut build = cc::Build::new();

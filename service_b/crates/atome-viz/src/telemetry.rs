@@ -12,14 +12,23 @@ use crate::VizError;
 /// workflows before Milestone 5 write empty CSV fields instead of placeholder constants.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TelemetryRow {
+    /// Simulation timestamp `[s]`.
     pub t_s: f64,
+    /// Core effective multiplication factor `k_eff`.
     pub k_eff: f64,
+    /// Core reactivity `[pcm]`.
     pub rho_pcm: f64,
+    /// Normalized reactor power relative to nominal rating.
     pub power_rel: f64,
+    /// Peak fuel temperature `[K]` when coupled to thermal-hydraulics.
     pub t_fuel_max_k: Option<f64>,
+    /// Peak cladding temperature `[K]` when coupled to thermal-hydraulics.
     pub t_clad_max_k: Option<f64>,
+    /// Peak coolant outlet temperature `[K]` when coupled to thermal-hydraulics.
     pub t_na_max_k: Option<f64>,
+    /// Minimum boiling subcooling margin `[K]` when coupled to thermal-hydraulics.
     pub min_boil_margin_k: Option<f64>,
+    /// Control-rod bank insertion `[cm]` when active.
     pub z_cr_cm: Option<f64>,
 }
 
@@ -30,6 +39,9 @@ pub struct TelemetryWriter {
 
 impl TelemetryWriter {
     /// Create `path` and write the canonical Atome telemetry CSV header.
+    ///
+    /// # Errors
+    /// Returns `VizError::Io` if creating parent directories or opening/writing the CSV fails.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, VizError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -44,6 +56,9 @@ impl TelemetryWriter {
     }
 
     /// Append one telemetry sample row after verifying finiteness (empty cells for `None` options).
+    ///
+    /// # Errors
+    /// Returns `VizError::InvalidData` if any field is non-finite or `VizError::Io` on write failure.
     pub fn write_row(&mut self, row: &TelemetryRow) -> Result<(), VizError> {
         let req = [row.t_s, row.k_eff, row.rho_pcm, row.power_rel];
         let opt = [
@@ -79,6 +94,9 @@ impl TelemetryWriter {
     }
 
     /// Flush buffered output to disk.
+    ///
+    /// # Errors
+    /// Returns `VizError::Io` if flushing the buffered writer fails.
     pub fn flush(&mut self) -> Result<(), VizError> {
         self.writer.flush()?;
         Ok(())
@@ -88,15 +106,24 @@ impl TelemetryWriter {
 /// Summary CSV row emitted by steady-state eigenvalue/kinetics runs (`kinetics.csv`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KineticsCsvRow {
+    /// Forward eigenvalue `k_eff`.
     pub k_fwd: f64,
+    /// Discrete adjoint eigenvalue `k_eff^+`.
     pub k_adj: f64,
+    /// Forward/adjoint discrepancy `[pcm]`.
     pub delta_k_pcm: f64,
+    /// Effective delayed neutron fraction `[pcm]`.
     pub beta_eff_pcm: f64,
+    /// Prompt neutron generation time `[s]`.
     pub lambda_gen_s: f64,
+    /// Normalized total core fission thermal power `[W]`.
     pub total_power_w: f64,
 }
 
 /// Write a single validated `kinetics.csv` summary file.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` on non-finite kinetics fields or `VizError::Io` on write failure.
 pub fn write_kinetics_csv(path: &Path, row: &KineticsCsvRow) -> Result<(), VizError> {
     let vals = [
         row.k_fwd,
@@ -128,6 +155,80 @@ pub fn write_kinetics_csv(path: &Path, row: &KineticsCsvRow) -> Result<(), VizEr
         row.beta_eff_pcm,
         row.lambda_gen_s,
         row.total_power_w
+    )?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Hardware & execution provenance record (`run_meta.csv`) emitted alongside simulation outputs
+/// for both local workstation (e.g. Apple Silicon CPU) and cloud GPU (e.g. Google Colab NVIDIA
+/// Blackwell RTX) runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunMetadataRow {
+    /// Simulation or demo command identifier.
+    pub sim_name: String,
+    /// Host operating system / cloud runtime description.
+    pub platform: String,
+    /// Host processor model string.
+    pub cpu_model: String,
+    /// Logical CPU thread count available.
+    pub cpu_cores: usize,
+    /// System memory `[GiB]`.
+    pub ram_gib: f64,
+    /// Detected accelerator GPU model (or `"None (CPU-only)"`).
+    pub gpu_model: String,
+    /// Active compute backend label.
+    pub compute_backend: String,
+    /// Binary optimization profile (`debug` vs. `release`).
+    pub build_profile: String,
+    /// Measured solver wall time `[ms]`.
+    pub wall_time_ms: f64,
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        let escaped = field.replace('"', "\"\"");
+        format!("\"{escaped}\"")
+    } else {
+        field.to_string()
+    }
+}
+
+/// Write a single validated `run_meta.csv` hardware and runtime provenance file.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` if memory or timing metrics are negative/non-finite, or
+/// `VizError::Io` on write failure.
+pub fn write_run_metadata_csv(path: &Path, row: &RunMetadataRow) -> Result<(), VizError> {
+    if !row.ram_gib.is_finite()
+        || row.ram_gib < 0.0
+        || !row.wall_time_ms.is_finite()
+        || row.wall_time_ms < 0.0
+    {
+        return Err(VizError::InvalidData(
+            "RunMetadataRow ram_gib and wall_time_ms must be finite and >= 0".to_owned(),
+        ));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut writer = BufWriter::new(File::create(path)?);
+    writeln!(
+        writer,
+        "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms"
+    )?;
+    writeln!(
+        writer,
+        "{},{},{},{},{:.2},{},{},{},{:.3}",
+        csv_escape(&row.sim_name),
+        csv_escape(&row.platform),
+        csv_escape(&row.cpu_model),
+        row.cpu_cores,
+        row.ram_gib,
+        csv_escape(&row.gpu_model),
+        csv_escape(&row.compute_backend),
+        csv_escape(&row.build_profile),
+        row.wall_time_ms,
     )?;
     writer.flush()?;
     Ok(())
@@ -208,6 +309,11 @@ mod tests {
                 .is_err()
         );
 
+        verify_kinetics_and_meta_csv(&dir);
+        fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    fn verify_kinetics_and_meta_csv(dir: &Path) {
         let kin_path = dir.join("kinetics.csv");
         write_kinetics_csv(
             &kin_path,
@@ -227,6 +333,64 @@ mod tests {
                 .contains("k_fwd,k_adj")
         );
 
-        fs::remove_dir_all(&dir).expect("cleanup temp dir");
+        let meta_path = dir.join("run_meta.csv");
+        write_run_metadata_csv(
+            &meta_path,
+            &RunMetadataRow {
+                sim_name: "eigen_demo".to_owned(),
+                platform: "Google Colab (Linux x86_64)".to_owned(),
+                cpu_model: "Intel Xeon".to_owned(),
+                cpu_cores: 12,
+                ram_gib: 167.0,
+                gpu_model: "NVIDIA RTX PRO 6000 Blackwell, 96 GiB".to_owned(),
+                compute_backend: "CUDA FP64".to_owned(),
+                build_profile: "release".to_owned(),
+                wall_time_ms: 12.345,
+            },
+        )
+        .expect("write run_meta.csv");
+        let meta_str = fs::read_to_string(&meta_path).expect("read run_meta.csv");
+        let meta_lines: Vec<&str> = meta_str.lines().collect();
+        assert_eq!(meta_lines.len(), 2);
+        assert_eq!(
+            meta_lines[0],
+            "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms"
+        );
+        assert!(meta_lines[1].contains("\"NVIDIA RTX PRO 6000 Blackwell, 96 GiB\""));
+
+        assert!(
+            write_run_metadata_csv(
+                &meta_path,
+                &RunMetadataRow {
+                    sim_name: "bad".to_owned(),
+                    platform: "Local".to_owned(),
+                    cpu_model: "M2".to_owned(),
+                    cpu_cores: 8,
+                    ram_gib: f64::NAN,
+                    gpu_model: "None".to_owned(),
+                    compute_backend: "CPU".to_owned(),
+                    build_profile: "debug".to_owned(),
+                    wall_time_ms: 1.0,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            write_run_metadata_csv(
+                &meta_path,
+                &RunMetadataRow {
+                    sim_name: "bad".to_owned(),
+                    platform: "Local".to_owned(),
+                    cpu_model: "M2".to_owned(),
+                    cpu_cores: 8,
+                    ram_gib: 24.0,
+                    gpu_model: "None".to_owned(),
+                    compute_backend: "CPU".to_owned(),
+                    build_profile: "debug".to_owned(),
+                    wall_time_ms: -0.5,
+                },
+            )
+            .is_err()
+        );
     }
 }

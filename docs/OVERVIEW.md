@@ -2,7 +2,7 @@
 
 > **Scope:** Repository architecture, component boundaries, and source-code organization for **Atome** — a coupled nuclear reactor core simulation suite (`OxCaml → HDF5/JSON → Rust`) built around strict acyclic layering, pure/IO isolation, GPU-ready contiguous FP64 layouts, and deductive formal verification.
 
-**Current Repository Status:** The continuous physics specification ([`ATOME-SPEC-01`](main_physics.typ)), numerical/software specification ([`ATOME-SPEC-02`](main_numerics.typ)), closed technical specification review ledger ([`REVIEW_SPEC.md`](REVIEW_SPEC.md)), `service_a` OxCaml + C HDF5 builder ([`service_a/`](../service_a)), `service_b` Rust workspace ([`service_b/`](../service_b)) through Milestone `M4` (`atome-kernel`, `atome-data`, `atome-io`, `atome-mesh`, `atome-viz`, `atome-neutronics`, `atome-depletion`, `atome-cli`), and single-source-of-truth Creusot closure/kernel proofs ([`atome-kernel`](../service_b/crates/atome-kernel)) are implemented (`M5`–`M7b` remain planned per [`ROADMAP.md`](ROADMAP.md)).
+**Current Repository Status:** The continuous physics specification ([`ATOME-SPEC-01`](main_physics.typ)), numerical/software specification ([`ATOME-SPEC-02`](main_numerics.typ)), simulation verification report ([`ATOME-REPORT-01`](main_results.typ)), closed technical specification review ledger ([`REVIEW_SPEC.md`](REVIEW_SPEC.md)), `service_a` OxCaml + C HDF5 builder ([`service_a/`](../service_a)), `service_b` Rust workspace ([`service_b/`](../service_b)) through Milestone `M5` (`atome-kernel`, `atome-data`, `atome-io`, `atome-mesh`, `atome-neutronics`, `atome-depletion`, `atome-th`, `atome-viz`, `atome-cli`), and single-source-of-truth Creusot closure/kernel proofs ([`atome-kernel`](../service_b/crates/atome-kernel)) are implemented (`M6`–`M7b` remain planned per [`ROADMAP.md`](ROADMAP.md)).
 
 ---
 
@@ -32,7 +32,7 @@ flowchart LR
 | **Verified Kernel** | [`service_b/crates/atome-kernel/`](../service_b/crates/atome-kernel) | Pure Rust (`nightly-2026-08-03`) + `cargo creusot` | Zero-IO discrete indexing, `ZAI` bijections, Marshak/TDMA `Real` invariants & loop guards (`C1`–`C14`) |
 | **Pure Data Layer** | `service_b/crates/atome-data/` | Pure Rust (`Vec<f64>`, `Vec<u32>`) | Zero-IO, contiguous FP64/u32 structs (`NuclearDataBundle`, `MacroXsField`, `ThField`, `VtkGeometryData`) |
 | **Sole Bundle IO Boundary** | `service_b/crates/atome-io/` | Rust (`std::fs`, native `libhdf5` shim, `serde_json`, `sha2`) | Isolated bundle filesystem/HDF5/JSON/SHA-256 boundary feeding pure `atome-data` structs; never imported by solver crates |
-| **Physics Solvers, Viz & CLI** | [`service_b/crates/`](../service_b/crates) (`atome-{mesh,neutronics,depletion,th,viz,cli}`) | Rust (`faer`, `rayon`, `plotters`, future GPU backend) | Pure mesh, $\mathrm{SP}_3$/$\mathrm{P}_1$, Wielandt/Krylov–Schur/adjoint, CRAM-14/16 depletion (`M1`–`M4`), `atome-viz`, thin CLI, plus planned `M5`–`M6` TH/transient crates |
+| **Physics Solvers, Viz & CLI** | [`service_b/crates/`](../service_b/crates) (`atome-{mesh,neutronics,depletion,th,viz,cli}`) | Rust (`faer`, `rayon`, `plotters`, future GPU backend) | Pure mesh, $\mathrm{SP}_3$/$\mathrm{P}_1$, Wielandt/Krylov–Schur/adjoint, CRAM-14/16 depletion, multi-channel liquid-Na TH (`M1`–`M5`), `atome-viz`, thin CLI, plus planned `M6` transient solvers |
 | **Specifications & Docs** | [`docs/`](.) | Typst (`0.15.1` + `@preview/lovelace:0.3.1`), Markdown | Continuous & numerical specs (`ATOME-SPEC-01`, `ATOME-SPEC-02`; local PDF export via `typst compile`), roadmap, closed `REV` ledger & code review |
 
 ---
@@ -42,6 +42,7 @@ flowchart LR
 ```text
 atome/
 ├── LICENSE                           # MIT License (source code)
+├── Makefile                          # Unified root build, lint, test, proof, demo & report shortcuts
 ├── README.md                         # Project entry point, quickstart & documentation index
 ├── .github/workflows/ci.yml          # GitHub Actions CI (Typst, Service A, Service B, Z3)
 ├── scripts/ci.sh                     # Unified zero-Python local CI verification script
@@ -54,7 +55,7 @@ atome/
 │   ├── main_physics.typ              # ATOME-SPEC-01 entry point (Continuous Physical Model)
 │   ├── main_numerics.typ             # ATOME-SPEC-02 entry point (Numerical Methods & Software API)
 │   ├── main_results.typ              # ATOME-REPORT-01 entry point (Simulation Verification Report)
-│   ├── results/                      # Pure-Rust SVG heatmaps/charts & CSV tables (viz/eigen/deplete demos)
+│   ├── results/                      # Pure-Rust SVG heatmaps/charts & CSV tables (viz/eigen/deplete/th demos)
 │   ├── common/                       # Shared Typst template, styling & locked nomenclature macros
 │   │   ├── template.typ
 │   │   └── notation.typ
@@ -73,7 +74,8 @@ atome/
 │   │   └── atome_bundle/             # Bondarenko sig0, group collapse, SPH import, HDF5/JSON writer & CLI
 │   └── test/                         # Compile-fail type tests & QCheck invariant suites
 └── service_b/                        # Rust Cargo workspace (Core Physics Solver & Creusot Proofs)
-    ├── Cargo.toml                    # Workspace manifest
+    ├── .clippy.toml                  # Strict workspace Clippy complexity, line-limit & panic-free rules
+    ├── Cargo.toml                    # Workspace manifest & strict Rust/Clippy lint policies
     ├── rust-toolchain.toml           # Pinned nightly-2026-08-03 toolchain (+ rustfmt, clippy)
     ├── why3find.json                 # Why3 / Z3 / Alt-Ergo / CVC5 proof replay configuration
     ├── verif/                        # Creusot-generated Coma / Why3 proof sessions
@@ -163,15 +165,15 @@ All physics crates depend solely on `atome-kernel`, `atome-data`, and (where nee
 * [`crates/atome-mesh/`](../service_b/crates/atome-mesh) — Implements `GeometryEngine` (`RzMesh`, `Hex2dMesh` with axial buckling $B_z^2$ and 6/24-triangle refinement, `HexZMesh`) plus idempotent transactional thermal expansion (`apply_expansion`) relative to cold reference geometry.
 * [`crates/atome-neutronics/`](../service_b/crates/atome-neutronics) — Implements `CrossSectionProvider` (`ShieldedXsProvider`: Bondarenko $\sigma_0$ fixed-point loop, $\sqrt{T}$/$\ln\sigma_0$ interpolation, SPH, rod-cusping) and `NeutronicsOperator` (`Sp3System` $\leftrightarrow$ `P1`, `solve_linear` PCG/BiCGSTAB/GMRES, `solve_eigen` Wielandt/Krylov–Schur, `solve_adjoint`, `compute_kinetics_params`, `exact_perturbation_rho`); `M6` `TransientSolver` (PCQM + Radau IIA / BDF-2) is planned.
 * [`crates/atome-depletion/`](../service_b/crates/atome-depletion) — Implements (`M4`) `BatemanBuilder` (`BundleBatemanBuilder`), `DepletionEngine` (`CramDepletionEngine`), minimum-degree / Gilbert–Peierls `SparseComplexLu`, substepped CRAM-14/16 (`IPF`/`PFD`), `CE/LI`–`LE/QI` flux coupling (`BurnupStepper` with windowed equilibrium-gated `Xe`/`Sm` substepping), parent-keyed LFP mapping, and breeding/burnup metrics.
-* [`crates/atome-th/`](../service_b/crates/atome-th) — Planned (`M5`): `CoolantEos` (`SodiumFinkLeibowitz` + boiling alarm), `ThermalHydraulicsModel` (Crank–Nicolson pin TDMA, Cheng–Todreas friction, liquid-metal Nusselt, conservative enthalpy FVM, plenum $\Delta P$ flow-split), and Anderson-accelerated multiphysics Picard coupling.
-* [`crates/atome-viz/`](../service_b/crates/atome-viz) — Hybrid 2D SVG/PNG heatmaps & line charts (pure-Rust RZ/Hex2D SVG heatmaps & HiDPI PNGs) + pure-Rust streaming `.vtu`/`.pvd` 3D ParaView exports + CSV telemetry (`timeseries.csv`/`kinetics.csv`/`breeding.csv`).
-* [`crates/atome-cli/`](../service_b/crates/atome-cli) — Thin 1-line `main.rs` calling `atome_cli::run()`, wiring `atome-io` and `service_a` invocation (`ATOME_SERVICE_A_BIN`) at the outer boundary to orchestrate `bundle.h5` loading, verification checks, and visualizations.
+* [`crates/atome-th/`](../service_b/crates/atome-th) — Implements (`M5`) `CoolantEos` (`SodiumFinkLeibowitz` + boiling alarm), `ThermalHydraulicsModel` (Crank–Nicolson pin TDMA, Cheng–Todreas friction, liquid-metal Nusselt, conservative enthalpy FVM, plenum $\Delta P$ flow-split), and Anderson-accelerated multiphysics Picard coupling (`AndersonPicardCoupler`).
+* [`crates/atome-viz/`](../service_b/crates/atome-viz) — Hybrid 2D SVG/PNG heatmaps & line charts (pure-Rust RZ/Hex2D SVG heatmaps & HiDPI PNGs) + pure-Rust streaming `.vtu`/`.pvd` 3D ParaView exports + CSV telemetry (`timeseries.csv`/`kinetics.csv`/`breeding.csv`). Zero internal workspace dependencies.
+* [`crates/atome-cli/`](../service_b/crates/atome-cli) — Thin 1-line `main.rs` calling `atome_cli::run()`, wiring `atome-io` and `service_a` invocation (`ATOME_SERVICE_A_BIN`) at the outer boundary (and the sole crate allowed to emit `stdout`/`stderr`) to orchestrate `bundle.h5` loading, verification checks, and visualizations.
 
 ---
 
 ## 4. Layering, GPU Readiness & Architectural Boundaries
 
-1. **Haskell-Style Pure / IO Isolation (Rust):** All physics, meshing, cross-section evaluation, depletion, and TH crates are strictly pure over borrowed/owned `atome-data` structs. `atome-io` is the single IO boundary crate, imported only by `atome-cli` and integration tests.
+1. **Haskell-Style Pure / IO Isolation (Rust):** All physics, meshing, cross-section evaluation, depletion, and TH crates are strictly pure over borrowed/owned `atome-data` structs. `atome-io` is the single IO boundary crate, imported only by `atome-cli` and integration tests; workspace-wide `print_stdout`/`print_stderr`/`dbg_macro` lints confine terminal output strictly to `atome-cli`.
 2. **Pure Verification Kernel Isolation:** `atome-kernel` depends solely on `creusot-std` (zero I/O, HDF5, `faer`, or `rayon`), keeping `cargo creusot` and `Why3` replay fast and self-contained.
 3. **Lightweight JSON + Binary HDF5 Contract:** `manifest.json` stores compact metadata only (`<= 64 KiB` enforced); bulk multi-dimensional cross-sections and sparse matrices stay in binary `bundle.h5`.
 4. **Thin 1-Line `main` Entry Points:** Both `service_a/bin/main.ml` and `service_b/crates/atome-cli/src/main.rs` are single-line delegators into library modules (`Atome_bundle.Cli.run ()` and `atome_cli::run()`), making every workflow directly importable and testable from libraries.

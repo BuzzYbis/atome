@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_tdma_p5a_all_pivots_positive": {
+        "prover": "alt-ergo",
+        "time": 0.015
+      }
+    }
+  }
+}

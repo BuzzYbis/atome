@@ -6,7 +6,13 @@
 //! - Proves over ghost `Real` that clamping residual negative densities to zero preserves entrywise
 //!   non-negativity `N_k >= 0` and exact clamped-density accounting `sum(clamp(N)) - sum(loss(N)) == sum(N)`.
 
-#[cfg_attr(not(creusot), allow(unused_imports))]
+#[cfg_attr(
+    not(creusot),
+    allow(
+        unused_imports,
+        reason = "Creusot Real type used only under cfg(creusot)"
+    )
+)]
 use creusot_std::logic::real::Real;
 use creusot_std::prelude::*;
 
@@ -32,10 +38,15 @@ pub fn bateman_triplets_in_bounds(n_nuc: Int, rows: Seq<u32>, cols: Seq<u32>) ->
     }
 }
 
-/// Validates Bateman `(row, col)` triplet arrays in O(nnz) time and proves equivalence to
+/// Validates Bateman `(row, col)` triplet arrays in `O(nnz)` time and proves equivalence to
 /// `bateman_triplets_in_bounds`.
 #[requires(n_nuc@ <= u32::MAX@)]
 #[ensures(result == bateman_triplets_in_bounds(n_nuc@, rows@, cols@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
+)]
 pub fn validate_bateman_triplets(n_nuc: usize, rows: &[u32], cols: &[u32]) -> bool {
     if rows.len() != cols.len() {
         return false;
@@ -68,6 +79,7 @@ pub fn bateman_csr_valid(n_nuc: Int, indptr: Seq<u32>, indices: Seq<u32>) -> boo
 /// `bateman_csr_valid`.
 #[requires(n_nuc@ < u32::MAX@)]
 #[ensures(result == bateman_csr_valid(n_nuc@, indptr@, indices@))]
+#[must_use]
 pub fn validate_bateman_csr(n_nuc: usize, indptr: &[u32], indices: &[u32]) -> bool {
     if !validate_bsr_pattern(n_nuc, indptr, indices) {
         return false;
@@ -84,7 +96,11 @@ pub fn validate_bateman_csr(n_nuc: usize, indptr: &[u32], indices: &[u32]) -> bo
     Some(idx) => indptr@[row@]@ <= idx@ && idx@ < indptr@[row@ + 1]@ && idx@ < indices@.len() && indices@[idx@]@ == col@,
     None => forall<k: Int> indptr@[row@]@ <= k && k < indptr@[row@ + 1]@ ==> indices@[k]@ != col@,
 })]
-#[allow(unused_variables)]
+#[must_use]
+#[allow(
+    unused_variables,
+    reason = "ghost snapshot uses n_nuc while runtime delegates directly to find_bsr_entry"
+)]
 pub fn find_bateman_entry(
     n_nuc: usize,
     indptr: &[u32],
@@ -190,11 +206,17 @@ pub fn clamp_vector_entrywise_nonneg(s: Seq<Real>, i: Int) {
 #[cfg(not(creusot))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClampSummary {
+    /// Sum of all non-negative nuclide densities before clamping `[atoms/b-cm]`.
     pub total_positive_density: f64,
+    /// Sum of magnitudes `|N_k|` of clamped negative entries `[atoms/b-cm]`.
     pub total_clamped_density: f64,
+    /// Ratio of `total_clamped_density` to `total_positive_density`.
     pub relative_clamped_density: f64,
+    /// Largest single clamped negative entry magnitude `max(-N_k, 0)`.
     pub max_negative_magnitude: f64,
+    /// Number of negative nuclide entries set to `0.0`.
     pub clamped_count: usize,
+    /// True when `relative_clamped_density > CLAMP_WARN_REL_THRESHOLD`.
     pub exceeds_warn_threshold: bool,
 }
 
@@ -205,6 +227,9 @@ fn bateman_invalid(msg: &'static str) -> SolverErr {
 
 /// Clamps negative round-off values in `densities` to `0.0`, accumulating total clamped density
 /// (`ATOME-SPEC-02` Algorithm 4, `C9`) without mutating any entry if a non-finite value is present.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if any entry is non-finite or the accumulated sum overflows.
 #[cfg(not(creusot))]
 pub fn clamp_nuclide_densities_f64(densities: &mut [f64]) -> Result<ClampSummary, SolverErr> {
     let mut total_positive_density = 0.0_f64;

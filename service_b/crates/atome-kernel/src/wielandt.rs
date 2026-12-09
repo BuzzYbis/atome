@@ -4,7 +4,13 @@
 //! `k_s = k^{(m)} + max(delta_min, c_s * |k^{(m)} - k^{(m-1)}|)` with `delta_min > 0`,
 //! guaranteeing `k_s >= k^{(m)} + delta_min > k^{(m)} > 0` and `(1 / k^{(m)} - 1 / k_s) > 0`.
 
-#[cfg_attr(not(creusot), allow(unused_imports))]
+#[cfg_attr(
+    not(creusot),
+    allow(
+        unused_imports,
+        reason = "Creusot Real type used only under cfg(creusot)"
+    )
+)]
 use creusot_std::logic::real::Real;
 use creusot_std::prelude::*;
 
@@ -96,6 +102,10 @@ fn wielandt_nonconv(msg: impl FnOnce() -> String) -> SolverErr {
 }
 
 /// Evaluates the clamped adaptive Wielandt shift `k_s` in `f64`, enforcing domain and no-singularity guards.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` on non-finite or non-positive inputs, or `SolverErr::NonConverged`
+/// if `k_s` overflows or violates the adaptive clamp bound.
 #[cfg(not(creusot))]
 pub fn wielandt_shift_f64(k: f64, k_prev: f64, delta_min: f64, c_s: f64) -> Result<f64, SolverErr> {
     if !k.is_finite()
@@ -130,6 +140,10 @@ pub fn wielandt_shift_f64(k: f64, k_prev: f64, delta_min: f64, c_s: f64) -> Resu
 
 /// Raises `k_s` during dynamic shift-backoff (`k_next = k_s + 0.5 * max(delta_min, k_s - k_cur)`),
 /// corresponding to Creusot lemma [`wielandt_shift_raise_preserves_positivity`].
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` on non-positive or non-finite inputs, or `SolverErr::NonConverged`
+/// if the raised shift overflows or loses positivity.
 #[cfg(not(creusot))]
 pub fn wielandt_shift_raise_f64(k_s: f64, k_cur: f64, delta_min: f64) -> Result<f64, SolverErr> {
     if !k_s.is_finite()

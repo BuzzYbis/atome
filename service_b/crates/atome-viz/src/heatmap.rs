@@ -7,7 +7,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::{
-    SVG_FONT_STACK, VizError, ensure_parent_dir, escape_xml, format_tick_label, nice_ticks,
+    SVG_FONT_STACK, VizError, cast, ensure_parent_dir, estimate_text_width, fit_font_size,
+    fit_nice_x_ticks, format_colorbar_ticks, format_tick_label, nice_ticks, render_svg_rich_text,
 };
 
 /// Perceptually-uniform scientific and categorical colormaps for reactor field plots.
@@ -28,12 +29,19 @@ pub enum ColorMap {
 /// Configuration for SVG heatmap titles, axis labels, colorbar, and cell outlines.
 #[derive(Clone, Copy, Debug)]
 pub struct HeatmapSpec<'a> {
+    /// Main chart heading text.
     pub title: &'a str,
+    /// Secondary descriptive subtitle shown beneath `title`.
     pub subtitle: &'a str,
+    /// Horizontal axis title.
     pub x_label: &'a str,
+    /// Vertical axis title.
     pub y_label: &'a str,
+    /// Colorbar axis label.
     pub colorbar_label: &'a str,
+    /// Colorbar mapping selection.
     pub colormap: ColorMap,
+    /// Whether to draw subtle dark edges around individual cells/polygons.
     pub show_cell_edges: bool,
 }
 
@@ -122,38 +130,35 @@ const CATEGORICAL_PALETTE: [[u8; 3]; 8] = [
 fn lerp_lut(stops: &[[u8; 3]], t: f64) -> [u8; 3] {
     let tc = t.clamp(0.0, 1.0);
     let max_idx = stops.len() - 1;
-    let scaled = tc * (max_idx as f64);
-    let idx = (scaled.floor() as usize).min(max_idx - 1);
-    let frac = scaled - (idx as f64);
+    let scaled = tc * cast::usize_to_f64(max_idx);
+    let idx = cast::f64_to_usize_nonneg(scaled.floor()).min(max_idx - 1);
+    let frac = scaled - cast::usize_to_f64(idx);
     let c0 = stops[idx];
     let c1 = stops[idx + 1];
     [
-        (c0[0] as f64 + frac * (c1[0] as f64 - c0[0] as f64)).round() as u8,
-        (c0[1] as f64 + frac * (c1[1] as f64 - c0[1] as f64)).round() as u8,
-        (c0[2] as f64 + frac * (c1[2] as f64 - c0[2] as f64)).round() as u8,
+        cast::f64_to_u8_clamped(f64::from(c0[0]) + frac * (f64::from(c1[0]) - f64::from(c0[0]))),
+        cast::f64_to_u8_clamped(f64::from(c0[1]) + frac * (f64::from(c1[1]) - f64::from(c0[1]))),
+        cast::f64_to_u8_clamped(f64::from(c0[2]) + frac * (f64::from(c1[2]) - f64::from(c0[2]))),
     ]
 }
 
 fn sample_rgb(cmap: ColorMap, value: f64, lo: f64, hi: f64) -> [u8; 3] {
-    if cmap == ColorMap::Categorical {
-        let k = if value.is_finite() && value >= 0.0 {
-            value.round() as usize
+    let normalized = || {
+        if (hi - lo).abs() <= 1.0e-30 * lo.abs().max(1.0) {
+            0.5
         } else {
-            0
-        };
-        return CATEGORICAL_PALETTE[k % CATEGORICAL_PALETTE.len()];
-    }
-    let t = if (hi - lo).abs() <= 1.0e-30 * lo.abs().max(1.0) {
-        0.5
-    } else {
-        ((value - lo) / (hi - lo)).clamp(0.0, 1.0)
+            ((value - lo) / (hi - lo)).clamp(0.0, 1.0)
+        }
     };
     match cmap {
-        ColorMap::Viridis => lerp_lut(&VIRIDIS_STOPS, t),
-        ColorMap::Inferno => lerp_lut(&INFERNO_STOPS, t),
-        ColorMap::Plasma => lerp_lut(&PLASMA_STOPS, t),
-        ColorMap::RdBu => lerp_lut(&RDBU_STOPS, t),
-        ColorMap::Categorical => unreachable!(),
+        ColorMap::Categorical => {
+            let k = cast::f64_to_usize_nonneg(value.round());
+            CATEGORICAL_PALETTE[k % CATEGORICAL_PALETTE.len()]
+        }
+        ColorMap::Viridis => lerp_lut(&VIRIDIS_STOPS, normalized()),
+        ColorMap::Inferno => lerp_lut(&INFERNO_STOPS, normalized()),
+        ColorMap::Plasma => lerp_lut(&PLASMA_STOPS, normalized()),
+        ColorMap::RdBu => lerp_lut(&RDBU_STOPS, normalized()),
     }
 }
 
@@ -210,58 +215,28 @@ fn check_strictly_ascending(edges: &[f64], label: &str) -> Result<(), VizError> 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_svg_header_and_title(
-    svg: &mut String,
+const TITLE_FONT: f64 = 22.0;
+const SUBTITLE_FONT: f64 = 17.5;
+const AXIS_TITLE_FONT: f64 = 18.5;
+const TICK_FONT: f64 = 15.0;
+const CB_TICK_FONT: f64 = 14.5;
+const CB_TITLE_FONT: f64 = 18.0;
+
+const TOP_MARGIN_WITH_SUB: f64 = 73.0;
+const TOP_MARGIN_NO_SUB: f64 = 46.0;
+const BOTTOM_MARGIN: f64 = 62.0;
+const Y_TICK_LEN: f64 = 6.0;
+const Y_TICK_TEXT_PAD: f64 = 12.0;
+const AXIS_LABEL_GAP: f64 = 13.0;
+const CB_GAP: f64 = 16.0;
+const CB_WIDTH: f64 = 20.0;
+const CB_TICK_LEN: f64 = 5.0;
+const CB_TICK_TEXT_PAD: f64 = 10.0;
+const CB_LABEL_GAP: f64 = 13.0;
+
+struct HeatmapLayout {
     width: usize,
     height: usize,
-    spec: &HeatmapSpec<'_>,
-    cb_id: &str,
-    v_lo: f64,
-    v_hi: f64,
-) {
-    let _ = writeln!(
-        svg,
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">
-  <defs>
-    <linearGradient id="{cb_id}" x1="0" y1="1" x2="0" y2="0">"#
-    );
-    let stops = 32_usize;
-    for i in 0..=stops {
-        let frac = (i as f64) / (stops as f64);
-        let v = v_lo + frac * (v_hi - v_lo);
-        let col = hex_color(sample_rgb(spec.colormap, v, v_lo, v_hi));
-        let pct = 100.0 * frac;
-        let _ = writeln!(
-            svg,
-            r#"      <stop offset="{pct:.2}%" stop-color="{col}"/>"#
-        );
-    }
-    let _ = writeln!(
-        svg,
-        r##"    </linearGradient>
-  </defs>
-  <rect x="0" y="0" width="{width}" height="{height}" fill="#ffffff"/>
-  <g font-family="{font}" fill="#0f172a">
-    <text x="{cx}" y="30" text-anchor="middle" font-size="18" font-weight="700">{title}</text>"##,
-        font = SVG_FONT_STACK,
-        cx = width / 2,
-        title = escape_xml(spec.title),
-    );
-    if !spec.subtitle.is_empty() {
-        let _ = writeln!(
-            svg,
-            r##"    <text x="{cx}" y="50" text-anchor="middle" font-size="12" fill="#475569">{sub}</text>"##,
-            cx = width / 2,
-            sub = escape_xml(spec.subtitle),
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_axes_and_colorbar(
-    svg: &mut String,
     px: f64,
     py: f64,
     pw: f64,
@@ -272,93 +247,184 @@ fn write_axes_and_colorbar(
     y_hi: f64,
     v_lo: f64,
     v_hi: f64,
+    y_ticks: Vec<f64>,
+    y_labels: Vec<String>,
+    cb_labels: [String; 5],
+    max_y_tick_w: f64,
+    max_cb_tick_w: f64,
+}
+
+fn compute_horizontal_margins(
+    y_labels: &[String],
+    cb_labels: &[String; 5],
+) -> (f64, f64, f64, f64) {
+    let max_y_tick_w = y_labels
+        .iter()
+        .map(|l| estimate_text_width(l, TICK_FONT, false))
+        .fold(18.0_f64, f64::max);
+    let max_cb_tick_w = cb_labels
+        .iter()
+        .map(|l| estimate_text_width(l, CB_TICK_FONT, false))
+        .fold(22.0_f64, f64::max);
+    // Left: outer pad (10) + y-label ascender/superscript (17) + descender (4) + gap + y-ticks + tick pad
+    let left_margin = (31.0 + AXIS_LABEL_GAP + max_y_tick_w + Y_TICK_TEXT_PAD).ceil();
+    // Right: cb gap + cb width + cb tick pad + cb ticks + gap + cb-label asc/sup (18) + desc (4) + outer pad (10)
+    let right_margin =
+        (CB_GAP + CB_WIDTH + CB_TICK_TEXT_PAD + max_cb_tick_w + CB_LABEL_GAP + 35.0).ceil();
+    (left_margin, right_margin, max_y_tick_w, max_cb_tick_w)
+}
+
+fn write_svg_header_and_title(
+    svg: &mut String,
+    layout: &HeatmapLayout,
+    spec: &HeatmapSpec<'_>,
+    cb_id: &str,
+    clip_id: &str,
+) {
+    let w = layout.width;
+    let h = layout.height;
+    let _ = writeln!(
+        svg,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <defs>
+    <linearGradient id="{cb_id}" x1="0" y1="1" x2="0" y2="0">"#
+    );
+    let stops = 32_usize;
+    for i in 0..=stops {
+        let frac = cast::usize_to_f64(i) / cast::usize_to_f64(stops);
+        let v = layout.v_lo + frac * (layout.v_hi - layout.v_lo);
+        let col = hex_color(sample_rgb(spec.colormap, v, layout.v_lo, layout.v_hi));
+        let pct = 100.0 * frac;
+        let _ = writeln!(
+            svg,
+            r#"      <stop offset="{pct:.2}%" stop-color="{col}"/>"#
+        );
+    }
+    let w_f = cast::usize_to_f64(w);
+    let cx = 0.5 * w_f;
+    let max_hdr_w = (w_f - 24.0).max(200.0);
+    let title_fs = fit_font_size(spec.title, TITLE_FONT, 16.0, max_hdr_w, true);
+    let _ = writeln!(
+        svg,
+        r##"    </linearGradient>
+    <clipPath id="{clip_id}">
+      <rect x="{px:.2}" y="{py:.2}" width="{pw:.2}" height="{ph:.2}"/>
+    </clipPath>
+  </defs>
+  <rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff"/>
+  <g font-family="{font}" fill="#0f172a">
+    <text x="{cx:.2}" y="28" text-anchor="middle" font-size="{title_fs:.1}" font-weight="700">{title}</text>"##,
+        px = layout.px,
+        py = layout.py,
+        pw = layout.pw,
+        ph = layout.ph,
+        font = SVG_FONT_STACK,
+        title = render_svg_rich_text(spec.title, title_fs),
+    );
+    if !spec.subtitle.is_empty() {
+        let sub_fs = fit_font_size(spec.subtitle, SUBTITLE_FONT, 13.0, max_hdr_w, false);
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{cx:.2}" y="53" text-anchor="middle" font-size="{sub_fs:.1}" font-weight="500" fill="#1e293b">{sub}</text>"##,
+            sub = render_svg_rich_text(spec.subtitle, sub_fs),
+        );
+    }
+}
+
+fn write_axes_and_colorbar(
+    svg: &mut String,
+    layout: &HeatmapLayout,
     cb_id: &str,
     spec: &HeatmapSpec<'_>,
 ) {
-    // Plot frame
+    let (px, py, pw, ph) = (layout.px, layout.py, layout.pw, layout.ph);
+    let y_bot = py + ph;
+
+    // Crisp plot frame
     let _ = writeln!(
         svg,
-        r##"    <rect x="{px:.2}" y="{py:.2}" width="{pw:.2}" height="{ph:.2}" fill="none" stroke="#1e293b" stroke-width="1.2"/>"##
+        r##"    <rect x="{px:.2}" y="{py:.2}" width="{pw:.2}" height="{ph:.2}" fill="none" stroke="#0f172a" stroke-width="1.4"/>"##
     );
 
-    // X ticks (bottom)
-    let (xticks, xstep) = nice_ticks(x_lo, x_hi, 6);
-    for &xt in &xticks {
-        let sx = px + pw * ((xt - x_lo) / (x_hi - x_lo));
-        let y_bot = py + ph;
-        let lbl = format_tick_label(xt, xstep);
+    // X ticks (bottom, collision-free)
+    let (xticks, xlabels) = fit_nice_x_ticks(layout.x_lo, layout.x_hi, pw, TICK_FONT, 6);
+    for (&xt, lbl) in xticks.iter().zip(&xlabels) {
+        let sx = px + pw * ((xt - layout.x_lo) / (layout.x_hi - layout.x_lo));
         let _ = writeln!(
             svg,
-            r##"    <line x1="{sx:.2}" y1="{y_bot:.2}" x2="{sx:.2}" y2="{t2:.2}" stroke="#1e293b" stroke-width="1"/>
-    <text x="{sx:.2}" y="{ty:.2}" text-anchor="middle" font-size="11" fill="#334155">{lbl}</text>"##,
-            t2 = y_bot + 5.0,
-            ty = y_bot + 20.0,
-            lbl = escape_xml(&lbl),
+            r##"    <line x1="{sx:.2}" y1="{y_bot:.2}" x2="{sx:.2}" y2="{t2:.2}" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="{sx:.2}" y="{ty:.2}" text-anchor="middle" font-size="{TICK_FONT:.1}" font-weight="500" fill="#1e293b">{lbl}</text>"##,
+            t2 = y_bot + Y_TICK_LEN,
+            ty = y_bot + 23.0,
+            lbl = render_svg_rich_text(lbl, TICK_FONT),
         );
     }
 
     // Y ticks (left)
-    let (yticks, ystep) = nice_ticks(y_lo, y_hi, 6);
-    for &yt in &yticks {
-        let sy = py + ph * (1.0 - (yt - y_lo) / (y_hi - y_lo));
-        let lbl = format_tick_label(yt, ystep);
+    for (&yt, lbl) in layout.y_ticks.iter().zip(&layout.y_labels) {
+        let sy = py + ph * (1.0 - (yt - layout.y_lo) / (layout.y_hi - layout.y_lo));
         let _ = writeln!(
             svg,
-            r##"    <line x1="{x1:.2}" y1="{sy:.2}" x2="{px:.2}" y2="{sy:.2}" stroke="#1e293b" stroke-width="1"/>
-    <text x="{tx:.2}" y="{sy:.2}" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">{lbl}</text>"##,
-            x1 = px - 5.0,
-            tx = px - 9.0,
-            lbl = escape_xml(&lbl),
+            r##"    <line x1="{x1:.2}" y1="{sy:.2}" x2="{px:.2}" y2="{sy:.2}" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="{tx:.2}" y="{sy:.2}" dy="0.35em" text-anchor="end" font-size="{TICK_FONT:.1}" font-weight="500" fill="#1e293b">{lbl}</text>"##,
+            x1 = px - Y_TICK_LEN,
+            tx = px - Y_TICK_TEXT_PAD,
+            lbl = render_svg_rich_text(lbl, TICK_FONT),
         );
     }
 
-    // Axis titles
+    // Axis titles fitted directly against the plot axes and tick labels
     let x_mid = px + 0.5 * pw;
-    let y_lbl_pos = py + ph + 42.0;
+    let x_lbl_y = y_bot + 49.0;
     let y_mid = py + 0.5 * ph;
+    let y_lbl_x = px - Y_TICK_TEXT_PAD - layout.max_y_tick_w - AXIS_LABEL_GAP - 5.0;
+    let x_fs = fit_font_size(spec.x_label, AXIS_TITLE_FONT, 14.0, pw + 40.0, true);
+    let y_fs = fit_font_size(spec.y_label, AXIS_TITLE_FONT, 14.0, ph + 24.0, true);
     let _ = writeln!(
         svg,
-        r##"    <text x="{x_mid:.2}" y="{y_lbl_pos:.2}" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">{xl}</text>
-    <text x="22" y="{y_mid:.2}" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a" transform="rotate(-90 22 {y_mid:.2})">{yl}</text>"##,
-        xl = escape_xml(spec.x_label),
-        yl = escape_xml(spec.y_label),
+        r##"    <text x="{x_mid:.2}" y="{x_lbl_y:.2}" text-anchor="middle" font-size="{x_fs:.1}" font-weight="600" fill="#0f172a">{xl}</text>
+    <text x="{y_lbl_x:.2}" y="{y_mid:.2}" text-anchor="middle" font-size="{y_fs:.1}" font-weight="600" fill="#0f172a" transform="rotate(-90 {y_lbl_x:.2} {y_mid:.2})">{yl}</text>"##,
+        xl = render_svg_rich_text(spec.x_label, x_fs),
+        yl = render_svg_rich_text(spec.y_label, y_fs),
     );
 
-    // Colorbar
-    let cb_x = px + pw + 24.0;
-    let cb_w = 18.0;
+    // Colorbar + coherent ticks + tightly fitted colorbar label
+    let cb_x = px + pw + CB_GAP;
     let _ = writeln!(
         svg,
-        r##"    <rect x="{cb_x:.2}" y="{py:.2}" width="{cb_w:.2}" height="{ph:.2}" fill="url(#{cb_id})" stroke="#1e293b" stroke-width="1"/>"##
+        r##"    <rect x="{cb_x:.2}" y="{py:.2}" width="{CB_WIDTH:.2}" height="{ph:.2}" fill="url(#{cb_id})" stroke="#0f172a" stroke-width="1.2"/>"##
     );
-    let cb_tick_step = (v_hi - v_lo) / 4.0;
-    for i in 0..=4 {
-        let frac = (i as f64) / 4.0;
-        let val = v_lo + frac * (v_hi - v_lo);
+    for (i, lbl) in layout.cb_labels.iter().enumerate() {
+        let frac = cast::usize_to_f64(i) / 4.0;
         let sy = py + ph * (1.0 - frac);
-        let lbl = format_tick_label(val, cb_tick_step.max(1.0e-30));
         let _ = writeln!(
             svg,
-            r##"    <line x1="{tx0:.2}" y1="{sy:.2}" x2="{tx1:.2}" y2="{sy:.2}" stroke="#1e293b" stroke-width="1"/>
-    <text x="{lx:.2}" y="{sy:.2}" dy="0.35em" text-anchor="start" font-size="10.5" fill="#334155">{lbl}</text>"##,
-            tx0 = cb_x + cb_w,
-            tx1 = cb_x + cb_w + 4.0,
-            lx = cb_x + cb_w + 8.0,
-            lbl = escape_xml(&lbl),
+            r##"    <line x1="{tx0:.2}" y1="{sy:.2}" x2="{tx1:.2}" y2="{sy:.2}" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="{lx:.2}" y="{sy:.2}" dy="0.35em" text-anchor="start" font-size="{CB_TICK_FONT:.1}" font-weight="500" fill="#1e293b">{lbl}</text>"##,
+            tx0 = cb_x + CB_WIDTH,
+            tx1 = cb_x + CB_WIDTH + CB_TICK_LEN,
+            lx = cb_x + CB_WIDTH + CB_TICK_TEXT_PAD,
+            lbl = render_svg_rich_text(lbl, CB_TICK_FONT),
         );
     }
-    let cb_lbl_x = cb_x + cb_w + 68.0;
+    let cb_lbl_x = cb_x + CB_WIDTH + CB_TICK_TEXT_PAD + layout.max_cb_tick_w + CB_LABEL_GAP + 13.0;
+    let cb_fs = fit_font_size(spec.colorbar_label, CB_TITLE_FONT, 14.0, ph + 24.0, true);
     let _ = writeln!(
         svg,
-        r##"    <text x="{cb_lbl_x:.2}" y="{y_mid:.2}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a" transform="rotate(-90 {cb_lbl_x:.2} {y_mid:.2})">{cbl}</text>
+        r##"    <text x="{cb_lbl_x:.2}" y="{y_mid:.2}" text-anchor="middle" font-size="{cb_fs:.1}" font-weight="600" fill="#0f172a" transform="rotate(-90 {cb_lbl_x:.2} {y_mid:.2})">{cbl}</text>
   </g>
 </svg>"##,
-        cbl = escape_xml(spec.colorbar_label),
+        cbl = render_svg_rich_text(spec.colorbar_label, cb_fs),
     );
 }
 
 /// Renders a cylindrical `RZ` 2D cell-averaged scalar field to a publication-grade vector SVG heatmap.
 /// `values` is indexed as `iz * nr + ir` (`nr = r_edges.len() - 1`, `nz = z_edges.len() - 1`).
+///
+/// # Errors
+/// Returns `VizError::InvalidData` if edges are not strictly ascending or values contain non-finite entries,
+/// or `VizError::Io` on file write failure.
 pub fn write_rz_heatmap_svg(
     path: &Path,
     r_edges: &[f64],
@@ -380,82 +446,112 @@ pub fn write_rz_heatmap_svg(
     let (v_lo, v_hi) = compute_color_range(values, spec.colormap)?;
     ensure_parent_dir(path)?;
 
-    let width = 860_usize;
-    let height = 560_usize;
-    let px = 82.0_f64;
-    let py = 70.0_f64;
-    let pw = 610.0_f64;
-    let ph = 420.0_f64;
-    let r_lo = r_edges[0];
-    let r_hi = r_edges[nr];
-    let z_lo = z_edges[0];
-    let z_hi = z_edges[nz];
+    let (r_lo, r_hi, z_lo, z_hi) = (r_edges[0], r_edges[nr], z_edges[0], z_edges[nz]);
+    let (y_ticks, y_step) = nice_ticks(z_lo, z_hi, 6);
+    let y_labels: Vec<String> = y_ticks
+        .iter()
+        .map(|&z| format_tick_label(z, y_step))
+        .collect();
+    let cb_labels = format_colorbar_ticks(v_lo, v_hi);
+    let (left_margin, right_margin, max_y_tick_w, max_cb_tick_w) =
+        compute_horizontal_margins(&y_labels, &cb_labels);
+    let top_margin = if spec.subtitle.is_empty() {
+        TOP_MARGIN_NO_SUB
+    } else {
+        TOP_MARGIN_WITH_SUB
+    };
+    let width = 760_usize;
+    let height = if spec.subtitle.is_empty() {
+        516_usize
+    } else {
+        540_usize
+    };
+    let layout = HeatmapLayout {
+        width,
+        height,
+        px: left_margin,
+        py: top_margin,
+        pw: (cast::usize_to_f64(width) - left_margin - right_margin).max(260.0),
+        ph: cast::usize_to_f64(height) - top_margin - BOTTOM_MARGIN,
+        x_lo: r_lo,
+        x_hi: r_hi,
+        y_lo: z_lo,
+        y_hi: z_hi,
+        v_lo,
+        v_hi,
+        y_ticks,
+        y_labels,
+        cb_labels,
+        max_y_tick_w,
+        max_cb_tick_w,
+    };
 
-    let mut svg = String::with_capacity(values.len() * 110 + 4096);
-    write_svg_header_and_title(&mut svg, width, height, spec, "cbgrad_rz", v_lo, v_hi);
+    let mut svg = String::with_capacity(values.len() * 82 + 4096);
+    write_svg_header_and_title(&mut svg, &layout, spec, "cbgrad_rz", "clip_rz");
+
+    if spec.show_cell_edges {
+        let (edge_w, edge_op) = if nr.max(nz) >= 32 {
+            ("0.35", "0.18")
+        } else {
+            ("0.6", "0.24")
+        };
+        let _ = writeln!(
+            svg,
+            r##"    <g clip-path="url(#clip_rz)" stroke="#1e293b" stroke-opacity="{edge_op}" stroke-width="{edge_w}">"##
+        );
+    } else {
+        let _ = writeln!(
+            svg,
+            r#"    <g clip-path="url(#clip_rz)" shape-rendering="crispEdges" stroke="none">"#
+        );
+    }
 
     for iz in 0..nz {
         let z0 = z_edges[iz];
         let z1 = z_edges[iz + 1];
-        let y_top = py + ph * (1.0 - (z1 - z_lo) / (z_hi - z_lo));
-        let y_bot = py + ph * (1.0 - (z0 - z_lo) / (z_hi - z_lo));
-        let rect_h = (y_bot - y_top).max(0.2);
+        let y_top = layout.py + layout.ph * (1.0 - (z1 - z_lo) / (z_hi - z_lo));
+        let y_bot = layout.py + layout.ph * (1.0 - (z0 - z_lo) / (z_hi - z_lo));
+        let y_overlap = if !spec.show_cell_edges && iz + 1 < nz {
+            0.4
+        } else {
+            0.0
+        };
+        let y_draw = y_top - y_overlap;
+        let rect_h = (y_bot - y_top).max(0.2) + y_overlap;
 
         for ir in 0..nr {
             let r0 = r_edges[ir];
             let r1 = r_edges[ir + 1];
-            let x0 = px + pw * ((r0 - r_lo) / (r_hi - r_lo));
-            let x1 = px + pw * ((r1 - r_lo) / (r_hi - r_lo));
-            let rect_w = (x1 - x0).max(0.2);
-            let fill = hex_color(sample_rgb(spec.colormap, values[iz * nr + ir], v_lo, v_hi));
-
-            if spec.show_cell_edges {
-                let _ = writeln!(
-                    svg,
-                    r##"    <rect x="{x0:.2}" y="{y_top:.2}" width="{rect_w:.2}" height="{rect_h:.2}" fill="{fill}" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.6"/>"##
-                );
+            let x0 = layout.px + layout.pw * ((r0 - r_lo) / (r_hi - r_lo));
+            let x1 = layout.px + layout.pw * ((r1 - r_lo) / (r_hi - r_lo));
+            let x_overlap = if !spec.show_cell_edges && ir + 1 < nr {
+                0.4
             } else {
-                let _ = writeln!(
-                    svg,
-                    r#"    <rect x="{x0:.2}" y="{y_top:.2}" width="{rect_w:.2}" height="{rect_h:.2}" fill="{fill}" stroke="{fill}" stroke-width="0.4"/>"#
-                );
-            }
+                0.0
+            };
+            let rect_w = (x1 - x0).max(0.2) + x_overlap;
+            let fill = hex_color(sample_rgb(spec.colormap, values[iz * nr + ir], v_lo, v_hi));
+            let _ = writeln!(
+                svg,
+                r#"      <rect x="{x0:.2}" y="{y_draw:.2}" width="{rect_w:.2}" height="{rect_h:.2}" fill="{fill}"/>"#
+            );
         }
     }
+    let _ = writeln!(svg, "    </g>");
 
-    write_axes_and_colorbar(
-        &mut svg,
-        px,
-        py,
-        pw,
-        ph,
-        r_lo,
-        r_hi,
-        z_lo,
-        z_hi,
-        v_lo,
-        v_hi,
-        "cbgrad_rz",
-        spec,
-    );
+    write_axes_and_colorbar(&mut svg, &layout, "cbgrad_rz", spec);
 
     fs::write(path, svg)?;
     Ok(())
 }
 
-/// Renders an isotropic 1:1 polygonal 2D core map (hexagons `verts_per_cell = 6` or sub-triangles
-/// `verts_per_cell = 3`) to a publication-grade vector SVG heatmap.
-///
-/// Optionally highlights material/region boundaries when `region_ids` (`len == values.len()`) is supplied.
-pub fn write_polygon_heatmap_svg(
-    path: &Path,
+fn compute_polygon_bounds(
     points_2d: &[[f64; 2]],
     verts_per_cell: usize,
     cell_vertices: &[u32],
     values: &[f64],
     region_ids: Option<&[usize]>,
-    spec: &HeatmapSpec<'_>,
-) -> Result<(), VizError> {
+) -> Result<(f64, f64, f64, f64), VizError> {
     if points_2d.is_empty() || verts_per_cell < 3 {
         return Err(VizError::InvalidData(
             "polygon heatmap requires non-empty points_2d and verts_per_cell >= 3".to_owned(),
@@ -484,12 +580,14 @@ pub fn write_polygon_heatmap_svg(
             ));
         }
     }
-    let mut x_lo = f64::INFINITY;
-    let mut x_hi = f64::NEG_INFINITY;
-    let mut y_lo = f64::INFINITY;
-    let mut y_hi = f64::NEG_INFINITY;
+    let (mut x_lo, mut x_hi, mut y_lo, mut y_hi) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
     for &v_idx in cell_vertices {
-        let i = v_idx as usize;
+        let i = cast::u32_to_usize(v_idx);
         if i >= points_2d.len() {
             return Err(VizError::InvalidData(format!(
                 "polygon vertex index {i} >= points_2d len {}",
@@ -502,33 +600,137 @@ pub fn write_polygon_heatmap_svg(
         y_lo = y_lo.min(y);
         y_hi = y_hi.max(y);
     }
-    let dx = (x_hi - x_lo).max(1.0e-12);
-    let dy = (y_hi - y_lo).max(1.0e-12);
-    let pad_x = 0.04 * dx;
-    let pad_y = 0.04 * dy;
-    let dom_x0 = x_lo - pad_x;
-    let dom_x1 = x_hi + pad_x;
-    let dom_y0 = y_lo - pad_y;
-    let dom_y1 = y_hi + pad_y;
+    let pad_x = 0.03 * (x_hi - x_lo).max(1.0e-12);
+    let pad_y = 0.03 * (y_hi - y_lo).max(1.0e-12);
+    Ok((x_lo - pad_x, x_hi + pad_x, y_lo - pad_y, y_hi + pad_y))
+}
 
+fn write_polygon_region_interfaces(
+    svg: &mut String,
+    points_2d: &[[f64; 2]],
+    verts_per_cell: usize,
+    cell_vertices: &[u32],
+    regs: &[usize],
+    layout: &HeatmapLayout,
+    scale: f64,
+) {
+    let mut edge_owners: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for cell_i in 0..regs.len() {
+        let base = cell_i * verts_per_cell;
+        let verts = &cell_vertices[base..base + verts_per_cell];
+        for e in 0..verts_per_cell {
+            let u = verts[e];
+            let v = verts[(e + 1) % verts_per_cell];
+            edge_owners
+                .entry((u.min(v), u.max(v)))
+                .or_default()
+                .push(cell_i);
+        }
+    }
+    let map_x = |x: f64| -> f64 { layout.px + (x - layout.x_lo) * scale };
+    let map_y = |y: f64| -> f64 { layout.py + layout.ph - (y - layout.y_lo) * scale };
+    for ((u, v), owners) in edge_owners {
+        if owners.len() == 2 && regs[owners[0]] != regs[owners[1]] {
+            let p0 = points_2d[cast::u32_to_usize(u)];
+            let p1 = points_2d[cast::u32_to_usize(v)];
+            let _ = writeln!(
+                svg,
+                r##"    <line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f172a" stroke-opacity="0.82" stroke-width="1.5" stroke-linecap="round"/>"##,
+                map_x(p0[0]),
+                map_y(p0[1]),
+                map_x(p1[0]),
+                map_y(p1[1])
+            );
+        }
+    }
+}
+
+/// Renders an isotropic 1:1 polygonal 2D core map (hexagons `verts_per_cell = 6` or sub-triangles
+/// `verts_per_cell = 3`) to a publication-grade vector SVG heatmap.
+///
+/// Optionally highlights material/region boundaries when `region_ids` (`len == values.len()`) is supplied.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` on mismatched vertex/cell arrays, out-of-bounds indices, or
+/// non-finite values, or `VizError::Io` on write failure.
+pub fn write_polygon_heatmap_svg(
+    path: &Path,
+    points_2d: &[[f64; 2]],
+    verts_per_cell: usize,
+    cell_vertices: &[u32],
+    values: &[f64],
+    region_ids: Option<&[usize]>,
+    spec: &HeatmapSpec<'_>,
+) -> Result<(), VizError> {
+    let (dom_x0, dom_x1, dom_y0, dom_y1) =
+        compute_polygon_bounds(points_2d, verts_per_cell, cell_vertices, values, region_ids)?;
     let (v_lo, v_hi) = compute_color_range(values, spec.colormap)?;
     ensure_parent_dir(path)?;
 
-    let width = 860_usize;
-    let height = 640_usize;
-    let max_pw = 590.0_f64;
-    let max_ph = 496.0_f64;
+    let (y_ticks, y_step) = nice_ticks(dom_y0, dom_y1, 6);
+    let y_labels: Vec<String> = y_ticks
+        .iter()
+        .map(|&y| format_tick_label(y, y_step))
+        .collect();
+    let cb_labels = format_colorbar_ticks(v_lo, v_hi);
+    let (left_margin, right_margin, max_y_tick_w, max_cb_tick_w) =
+        compute_horizontal_margins(&y_labels, &cb_labels);
+    let top_margin = if spec.subtitle.is_empty() {
+        TOP_MARGIN_NO_SUB
+    } else {
+        TOP_MARGIN_WITH_SUB
+    };
+
+    let max_pw = 540.0_f64;
+    let max_ph = 500.0_f64;
     let scale = (max_pw / (dom_x1 - dom_x0)).min(max_ph / (dom_y1 - dom_y0));
     let pw = (dom_x1 - dom_x0) * scale;
     let ph = (dom_y1 - dom_y0) * scale;
-    let px = 86.0 + 0.5 * (max_pw - pw);
-    let py = 72.0 + 0.5 * (max_ph - ph);
+    let natural_w = (left_margin + pw + right_margin).ceil();
+    let canvas_w = natural_w.max(720.0);
+    let extra_x = 0.5 * (canvas_w - natural_w);
+    let layout = HeatmapLayout {
+        width: cast::f64_to_usize_nonneg(canvas_w),
+        height: cast::f64_to_usize_nonneg((top_margin + ph + BOTTOM_MARGIN).ceil()),
+        px: left_margin + extra_x,
+        py: top_margin,
+        pw,
+        ph,
+        x_lo: dom_x0,
+        x_hi: dom_x1,
+        y_lo: dom_y0,
+        y_hi: dom_y1,
+        v_lo,
+        v_hi,
+        y_ticks,
+        y_labels,
+        cb_labels,
+        max_y_tick_w,
+        max_cb_tick_w,
+    };
 
-    let map_x = |x: f64| -> f64 { px + (x - dom_x0) * scale };
-    let map_y = |y: f64| -> f64 { py + ph - (y - dom_y0) * scale };
+    let map_x = |x: f64| -> f64 { layout.px + (x - dom_x0) * scale };
+    let map_y = |y: f64| -> f64 { layout.py + layout.ph - (y - dom_y0) * scale };
 
-    let mut svg = String::with_capacity(n_cells * 140 + 4096);
-    write_svg_header_and_title(&mut svg, width, height, spec, "cbgrad_poly", v_lo, v_hi);
+    let mut svg = String::with_capacity(values.len() * 110 + 4096);
+    write_svg_header_and_title(&mut svg, &layout, spec, "cbgrad_poly", "clip_poly");
+
+    if spec.show_cell_edges {
+        let (edge_w, edge_op) = if values.len() >= 300 {
+            ("0.35", "0.18")
+        } else {
+            ("0.55", "0.24")
+        };
+        let _ = writeln!(
+            svg,
+            r##"    <g clip-path="url(#clip_poly)" stroke="#1e293b" stroke-opacity="{edge_op}" stroke-width="{edge_w}" stroke-linejoin="round">"##
+        );
+    } else {
+        let _ = writeln!(
+            svg,
+            r#"    <g clip-path="url(#clip_poly)" stroke-width="0.55" stroke-linejoin="round">"#
+        );
+    }
 
     let mut pts_buf = String::with_capacity(96);
     for (cell_i, &val) in values.iter().enumerate() {
@@ -538,7 +740,7 @@ pub fn write_polygon_heatmap_svg(
             .iter()
             .enumerate()
         {
-            let [x, y] = points_2d[v_idx as usize];
+            let [x, y] = points_2d[cast::u32_to_usize(v_idx)];
             if vi > 0 {
                 pts_buf.push(' ');
             }
@@ -546,63 +748,29 @@ pub fn write_polygon_heatmap_svg(
         }
         let fill = hex_color(sample_rgb(spec.colormap, val, v_lo, v_hi));
         if spec.show_cell_edges {
-            let _ = writeln!(
-                svg,
-                r##"    <polygon points="{pts_buf}" fill="{fill}" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.5"/>"##
-            );
+            let _ = writeln!(svg, r#"      <polygon points="{pts_buf}" fill="{fill}"/>"#);
         } else {
             let _ = writeln!(
                 svg,
-                r#"    <polygon points="{pts_buf}" fill="{fill}" stroke="{fill}" stroke-width="0.45"/>"#
+                r#"      <polygon points="{pts_buf}" fill="{fill}" stroke="{fill}"/>"#
             );
         }
     }
+    let _ = writeln!(svg, "    </g>");
 
-    // Highlight inter-region boundaries cleanly when `region_ids` is provided
     if let Some(regs) = region_ids {
-        let mut edge_owners: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
-        for (cell_i, _) in values.iter().enumerate() {
-            let base = cell_i * verts_per_cell;
-            let verts = &cell_vertices[base..base + verts_per_cell];
-            for e in 0..verts_per_cell {
-                let u = verts[e];
-                let v = verts[(e + 1) % verts_per_cell];
-                let key = (u.min(v), u.max(v));
-                edge_owners.entry(key).or_default().push(cell_i);
-            }
-        }
-        for ((u, v), owners) in edge_owners {
-            let is_interface = owners.len() == 2 && regs[owners[0]] != regs[owners[1]];
-            if is_interface {
-                let p0 = points_2d[u as usize];
-                let p1 = points_2d[v as usize];
-                let _ = writeln!(
-                    svg,
-                    r##"    <line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f172a" stroke-opacity="0.7" stroke-width="1.15" stroke-linecap="round"/>"##,
-                    map_x(p0[0]),
-                    map_y(p0[1]),
-                    map_x(p1[0]),
-                    map_y(p1[1])
-                );
-            }
-        }
+        write_polygon_region_interfaces(
+            &mut svg,
+            points_2d,
+            verts_per_cell,
+            cell_vertices,
+            regs,
+            &layout,
+            scale,
+        );
     }
 
-    write_axes_and_colorbar(
-        &mut svg,
-        px,
-        py,
-        pw,
-        ph,
-        dom_x0,
-        dom_x1,
-        dom_y0,
-        dom_y1,
-        v_lo,
-        v_hi,
-        "cbgrad_poly",
-        spec,
-    );
+    write_axes_and_colorbar(&mut svg, &layout, "cbgrad_poly", spec);
 
     fs::write(path, svg)?;
     Ok(())
@@ -620,7 +788,7 @@ mod tests {
 
         let r_edges = [0.0, 20.0, 40.0, 60.0];
         let z_edges = [0.0, 25.0, 50.0, 75.0, 100.0];
-        let vals: Vec<f64> = (0..12).map(|i| 1.0e14 * ((i + 1) as f64)).collect();
+        let vals: Vec<f64> = (0..12).map(|i| 1.0e14 * f64::from(i + 1)).collect();
         let spec_rz = HeatmapSpec {
             title: "RZ Scalar Flux",
             subtitle: "Mid-cycle 2-zone MOX",
@@ -682,5 +850,65 @@ mod tests {
         assert!(!bad_path.exists());
 
         fs::remove_dir_all(&dir).expect("cleanup heatmap temp dir");
+    }
+
+    #[test]
+    fn fine_rz_heatmap_and_axis_fitted_polygon_layout() {
+        let dir = crate::unique_temp_dir("heatmap_fine");
+        let fine_rz_path = dir.join("rz_fine.svg");
+        let narrow_poly_path = dir.join("poly_narrow.svg");
+
+        let r_edges: Vec<f64> = (0..=50).map(|i| 2.0 * cast::usize_to_f64(i)).collect();
+        let z_edges: Vec<f64> = (0..=50).map(|i| 2.0 * cast::usize_to_f64(i)).collect();
+        let vals: Vec<f64> = (0..2500)
+            .map(|i| 1.0e15 * (1.0 + cast::usize_to_f64(i) / 2500.0))
+            .collect();
+        let spec_fine = HeatmapSpec {
+            title: "Fine 50x50 RZ Field",
+            subtitle: "2 cm x 2 cm cell resolution with crispEdges and seam overlap",
+            x_label: "r [cm]",
+            y_label: "z [cm]",
+            colorbar_label: "phi0 [n/cm^2/s]",
+            colormap: ColorMap::Viridis,
+            show_cell_edges: false,
+        };
+        write_rz_heatmap_svg(&fine_rz_path, &r_edges, &z_edges, &vals, &spec_fine)
+            .expect("fine rz svg");
+        let fine_svg = fs::read_to_string(&fine_rz_path).expect("read fine rz");
+        assert!(fine_svg.contains(r#"shape-rendering="crispEdges""#));
+        assert!(fine_svg.contains(r#"clip-path="url(#clip_rz)""#));
+        assert!(fine_svg.contains(r#"font-size="17.5""#));
+        assert!(fine_svg.contains(r#"font-size="18.5""#));
+
+        // Narrow tall polygon should keep y-axis label fitted next to plot frame, not pinned at x=22
+        let pts = [[0.0, 0.0], [4.0, 0.0], [2.0, 40.0]];
+        let verts = [0_u32, 1, 2];
+        let spec_narrow = HeatmapSpec {
+            title: "Narrow Domain",
+            subtitle: "",
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "val",
+            colormap: ColorMap::Plasma,
+            show_cell_edges: true,
+        };
+        write_polygon_heatmap_svg(
+            &narrow_poly_path,
+            &pts,
+            3,
+            &verts,
+            &[42.0],
+            None,
+            &spec_narrow,
+        )
+        .expect("narrow poly");
+        let narrow_svg = fs::read_to_string(&narrow_poly_path).expect("read narrow poly");
+        assert!(narrow_svg.contains(r#"clip-path="url(#clip_poly)""#));
+        assert!(
+            !narrow_svg.contains("rotate(-90 22 "),
+            "y_label must follow shifted plot frame rather than hardcoded x=22"
+        );
+
+        fs::remove_dir_all(&dir).expect("cleanup fine heatmap temp dir");
     }
 }

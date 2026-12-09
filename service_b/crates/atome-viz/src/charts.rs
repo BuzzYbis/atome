@@ -1,4 +1,4 @@
-//! 2D charts and core/pin visualization via pure-Rust vector SVG and HiDPI `plotters` PNG.
+//! 2D charts and core/pin visualization via pure-Rust vector SVG and `HiDPI` `plotters` PNG.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -8,14 +8,19 @@ use plotters::coord::Shift;
 use plotters::prelude::*;
 
 use crate::{
-    SVG_FONT_STACK, VizError, ensure_parent_dir, escape_xml, format_tick_label, nice_ticks,
+    SVG_FONT_STACK, VizError, cast, ensure_parent_dir, escape_xml, estimate_text_width,
+    fit_font_size, fit_nice_x_ticks, format_tick_label, nice_ticks, render_svg_rich_text,
+    strip_rich_text_plain,
 };
 
 /// Series descriptor for multi-curve SVG charts.
 #[derive(Clone, Copy, Debug)]
 pub struct LineSeriesSpec<'a> {
+    /// Legend label for this curve.
     pub label: &'a str,
+    /// Hex or SVG CSS stroke color string.
     pub color: &'a str,
+    /// Ordered `(x, y)` data points.
     pub points: &'a [(f64, f64)],
 }
 
@@ -79,22 +84,106 @@ fn validate_multi_bounds(series: &[LineSeriesSpec<'_>]) -> Result<ChartBounds, V
     })
 }
 
-fn render_svg_line_chart(
-    title: &str,
-    x_label: &str,
-    y_label: &str,
-    series: &[LineSeriesSpec<'_>],
+const CHART_WIDTH: usize = 760;
+const BASE_CHART_HEIGHT: usize = 490;
+const TITLE_FONT: f64 = 22.0;
+const AXIS_TITLE_FONT: f64 = 18.5;
+const TICK_FONT: f64 = 15.0;
+const LEGEND_FONT: f64 = 17.0;
+
+const TICK_LEN: f64 = 6.0;
+const Y_TICK_TEXT_PAD: f64 = 12.0;
+const AXIS_LABEL_GAP: f64 = 13.0;
+const BOTTOM_MARGIN: f64 = 62.0;
+const LEGEND_SWATCH_W: f64 = 26.0;
+const LEGEND_SWATCH_GAP: f64 = 8.0;
+const LEGEND_ITEM_GAP: f64 = 24.0;
+const LEGEND_ROW_H: f64 = 28.0;
+const LEGEND_TOP_Y: f64 = 40.0;
+
+struct LegendRow {
+    items: Vec<(usize, f64)>,
+    total_w: f64,
+}
+
+struct LegendLayout {
+    font_size: f64,
+    rows: Vec<LegendRow>,
+    box_y: f64,
+    box_h: f64,
+}
+
+struct ChartLayout {
+    width: usize,
+    height: usize,
+    px: f64,
+    py: f64,
+    pw: f64,
+    ph: f64,
+    x_lo: f64,
+    x_hi: f64,
+    y_lo: f64,
+    y_hi: f64,
+    x_ticks: Vec<f64>,
+    x_labels: Vec<String>,
+    y_ticks: Vec<f64>,
+    y_labels: Vec<String>,
+    max_y_tick_w: f64,
+    legend: Option<LegendLayout>,
+}
+
+fn layout_chart_legend(pw: f64, series: &[LineSeriesSpec<'_>]) -> LegendLayout {
+    let inner_w = (pw - 24.0).max(160.0);
+    let max_lbl_space = (inner_w - LEGEND_SWATCH_W - LEGEND_SWATCH_GAP).max(80.0);
+    let font_size = series
+        .iter()
+        .map(|s| fit_font_size(s.label, LEGEND_FONT, 12.5, max_lbl_space, true))
+        .fold(LEGEND_FONT, f64::min);
+
+    let mut rows: Vec<LegendRow> = Vec::new();
+    let mut cur_items: Vec<(usize, f64)> = Vec::new();
+    let mut cur_w = 0.0_f64;
+
+    for (idx, s) in series.iter().enumerate() {
+        let item_w =
+            LEGEND_SWATCH_W + LEGEND_SWATCH_GAP + estimate_text_width(s.label, font_size, true);
+        let needed = if cur_items.is_empty() {
+            item_w
+        } else {
+            cur_w + LEGEND_ITEM_GAP + item_w
+        };
+        if !cur_items.is_empty() && needed > inner_w {
+            rows.push(LegendRow {
+                items: cur_items,
+                total_w: cur_w,
+            });
+            cur_items = vec![(idx, item_w)];
+            cur_w = item_w;
+        } else {
+            cur_items.push((idx, item_w));
+            cur_w = needed;
+        }
+    }
+    if !cur_items.is_empty() {
+        rows.push(LegendRow {
+            items: cur_items,
+            total_w: cur_w,
+        });
+    }
+    let box_h = 8.0 + LEGEND_ROW_H * cast::usize_to_f64(rows.len().max(1));
+    LegendLayout {
+        font_size,
+        rows,
+        box_y: LEGEND_TOP_Y,
+        box_h,
+    }
+}
+
+fn build_chart_layout(
     bounds: ChartBounds,
+    series: &[LineSeriesSpec<'_>],
     show_legend: bool,
-    fill_first: bool,
-) -> String {
-    let width = 880_usize;
-    let height = 500_usize;
-    let has_legend = show_legend && !series.is_empty();
-    let px = 92.0_f64;
-    let py = if has_legend { 82.0_f64 } else { 62.0_f64 };
-    let pw = 746.0_f64;
-    let ph = if has_legend { 348.0_f64 } else { 368.0_f64 };
+) -> ChartLayout {
     let (x_lo, x_hi) = bounds.x;
     let (mut y_lo, mut y_hi) = bounds.y;
     let y_pad = 0.05 * (y_hi - y_lo);
@@ -105,56 +194,156 @@ fn render_svg_line_chart(
     }
     y_hi += y_pad;
 
-    let map_x = |x: f64| -> f64 { px + pw * ((x - x_lo) / (x_hi - x_lo)) };
-    let map_y = |y: f64| -> f64 { py + ph * (1.0 - (y - y_lo) / (y_hi - y_lo)) };
+    let (y_ticks, y_step) = nice_ticks(y_lo, y_hi, 6);
+    let y_labels: Vec<String> = y_ticks
+        .iter()
+        .map(|&y| format_tick_label(y, y_step))
+        .collect();
+    let max_y_tick_w = y_labels
+        .iter()
+        .map(|l| estimate_text_width(l, TICK_FONT, false))
+        .fold(20.0_f64, f64::max);
+    let px = (31.0 + AXIS_LABEL_GAP + max_y_tick_w + Y_TICK_TEXT_PAD).ceil();
 
-    let mut svg = String::with_capacity(4096);
+    let w_f = cast::usize_to_f64(CHART_WIDTH);
+    let provisional_pw = (w_f - px - 24.0).max(260.0);
+    let (prov_xt, prov_xl) = fit_nice_x_ticks(x_lo, x_hi, provisional_pw, TICK_FONT, 7);
+    let right_overhang = prov_xt
+        .iter()
+        .zip(&prov_xl)
+        .map(|(&xt, lbl)| {
+            let frac = (xt - x_lo) / (x_hi - x_lo);
+            let half_w = 0.5 * estimate_text_width(lbl, TICK_FONT, false);
+            (half_w - (1.0 - frac) * provisional_pw).max(0.0)
+        })
+        .fold(0.0_f64, f64::max);
+    let right_margin = (right_overhang + 12.0).max(20.0).ceil();
+    let pw = (w_f - px - right_margin).max(260.0);
+    let (x_ticks, x_labels) = fit_nice_x_ticks(x_lo, x_hi, pw, TICK_FONT, 7);
+
+    let legend = if show_legend && !series.is_empty() {
+        Some(layout_chart_legend(pw, series))
+    } else {
+        None
+    };
+    let (py, height) = if let Some(ref leg) = legend {
+        let extra_rows = leg.rows.len().saturating_sub(1);
+        let extra_h = cast::f64_to_usize_nonneg(LEGEND_ROW_H * cast::usize_to_f64(extra_rows));
+        (leg.box_y + leg.box_h + 10.0, BASE_CHART_HEIGHT + extra_h)
+    } else {
+        (46.0_f64, BASE_CHART_HEIGHT)
+    };
+    let ph = cast::usize_to_f64(height) - py - BOTTOM_MARGIN;
+
+    ChartLayout {
+        width: CHART_WIDTH,
+        height,
+        px,
+        py,
+        pw,
+        ph,
+        x_lo,
+        x_hi,
+        y_lo,
+        y_hi,
+        x_ticks,
+        x_labels,
+        y_ticks,
+        y_labels,
+        max_y_tick_w,
+        legend,
+    }
+}
+
+fn write_chart_grid_and_ticks(svg: &mut String, layout: &ChartLayout) {
+    let (px, py, pw, ph) = (layout.px, layout.py, layout.pw, layout.ph);
+    let y_bot = py + ph;
+    let x_right = px + pw;
+    for (&xt, lbl) in layout.x_ticks.iter().zip(&layout.x_labels) {
+        let sx = px + pw * ((xt - layout.x_lo) / (layout.x_hi - layout.x_lo));
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{sx:.2}" y1="{py:.2}" x2="{sx:.2}" y2="{y_bot:.2}" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="{sx:.2}" y1="{y_bot:.2}" x2="{sx:.2}" y2="{t2:.2}" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="{sx:.2}" y="{ty:.2}" text-anchor="middle" font-size="{TICK_FONT:.1}" font-weight="500" fill="#1e293b">{lbl}</text>"##,
+            t2 = y_bot + TICK_LEN,
+            ty = y_bot + 23.0,
+            lbl = render_svg_rich_text(lbl, TICK_FONT),
+        );
+    }
+    for (&yt, lbl) in layout.y_ticks.iter().zip(&layout.y_labels) {
+        let sy = py + ph * (1.0 - (yt - layout.y_lo) / (layout.y_hi - layout.y_lo));
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{px:.2}" y1="{sy:.2}" x2="{x_right:.2}" y2="{sy:.2}" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="{t1:.2}" y1="{sy:.2}" x2="{px:.2}" y2="{sy:.2}" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="{tx:.2}" y="{sy:.2}" dy="0.35em" text-anchor="end" font-size="{TICK_FONT:.1}" font-weight="500" fill="#1e293b">{lbl}</text>"##,
+            t1 = px - TICK_LEN,
+            tx = px - Y_TICK_TEXT_PAD,
+            lbl = render_svg_rich_text(lbl, TICK_FONT),
+        );
+    }
+}
+
+fn write_chart_legend(
+    svg: &mut String,
+    layout: &ChartLayout,
+    legend: &LegendLayout,
+    series: &[LineSeriesSpec<'_>],
+) {
     let _ = writeln!(
         svg,
-        r##"<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">
-  <rect x="0" y="0" width="{width}" height="{height}" fill="#ffffff"/>
-  <g font-family="{font}" fill="#0f172a">
-    <text x="{cx}" y="34" text-anchor="middle" font-size="18" font-weight="700">{title}</text>"##,
-        font = SVG_FONT_STACK,
-        cx = width / 2,
-        title = escape_xml(title),
+        r##"    <rect x="{x:.2}" y="{y:.2}" width="{w:.2}" height="{h:.2}" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>"##,
+        x = layout.px,
+        y = legend.box_y,
+        w = layout.pw,
+        h = legend.box_h,
     );
-
-    // Subtle dashed gridlines
-    let (xticks, xstep) = nice_ticks(x_lo, x_hi, 7);
-    let (yticks, ystep) = nice_ticks(y_lo, y_hi, 6);
-    for &xt in &xticks {
-        let sx = map_x(xt);
-        let y_bot = py + ph;
-        let lbl = format_tick_label(xt, xstep);
-        let _ = writeln!(
-            svg,
-            r##"    <line x1="{sx:.2}" y1="{py:.2}" x2="{sx:.2}" y2="{y_bot:.2}" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="{sx:.2}" y1="{y_bot:.2}" x2="{sx:.2}" y2="{t2:.2}" stroke="#1e293b" stroke-width="1"/>
-    <text x="{sx:.2}" y="{ty:.2}" text-anchor="middle" font-size="11.5" fill="#334155">{lbl}</text>"##,
-            t2 = y_bot + 5.0,
-            ty = y_bot + 21.0,
-            lbl = escape_xml(&lbl),
-        );
+    for (r_idx, row) in legend.rows.iter().enumerate() {
+        let ry = legend.box_y + 4.0 + 0.5 * LEGEND_ROW_H + LEGEND_ROW_H * cast::usize_to_f64(r_idx);
+        let mut cur_x = layout.px + 0.5 * (layout.pw - row.total_w);
+        for &(s_idx, item_w) in &row.items {
+            let s = &series[s_idx];
+            let col = escape_xml(s.color);
+            let lbl = render_svg_rich_text(s.label, legend.font_size);
+            let x0 = cur_x;
+            let x1 = cur_x + LEGEND_SWATCH_W;
+            let xm = cur_x + 0.5 * LEGEND_SWATCH_W;
+            let tx = cur_x + LEGEND_SWATCH_W + LEGEND_SWATCH_GAP;
+            let fs = legend.font_size;
+            if s.points.len() <= 35 {
+                let _ = writeln!(
+                    svg,
+                    r##"    <line x1="{x0:.2}" y1="{ry:.2}" x2="{x1:.2}" y2="{ry:.2}" stroke="{col}" stroke-width="3"/>
+    <circle cx="{xm:.2}" cy="{ry:.2}" r="3.8" fill="#ffffff" stroke="{col}" stroke-width="2.1"/>
+    <text x="{tx:.2}" y="{ry:.2}" dy="0.35em" font-size="{fs:.1}" font-weight="600" fill="#0f172a">{lbl}</text>"##,
+                );
+            } else {
+                let _ = writeln!(
+                    svg,
+                    r##"    <line x1="{x0:.2}" y1="{ry:.2}" x2="{x1:.2}" y2="{ry:.2}" stroke="{col}" stroke-width="3.4" stroke-linecap="round"/>
+    <text x="{tx:.2}" y="{ry:.2}" dy="0.35em" font-size="{fs:.1}" font-weight="600" fill="#0f172a">{lbl}</text>"##,
+                );
+            }
+            cur_x += item_w + LEGEND_ITEM_GAP;
+        }
     }
-    for &yt in &yticks {
-        let sy = map_y(yt);
-        let x_right = px + pw;
-        let lbl = format_tick_label(yt, ystep);
-        let _ = writeln!(
-            svg,
-            r##"    <line x1="{px:.2}" y1="{sy:.2}" x2="{x_right:.2}" y2="{sy:.2}" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="{t1:.2}" y1="{sy:.2}" x2="{px:.2}" y2="{sy:.2}" stroke="#1e293b" stroke-width="1"/>
-    <text x="{tx:.2}" y="{sy:.2}" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">{lbl}</text>"##,
-            t1 = px - 5.0,
-            tx = px - 10.0,
-            lbl = escape_xml(&lbl),
-        );
-    }
+}
 
-    // Plot curves & markers
-    let y_base = py + ph;
+fn write_chart_series(
+    svg: &mut String,
+    layout: &ChartLayout,
+    series: &[LineSeriesSpec<'_>],
+    fill_first: bool,
+) {
+    let map_x = |x: f64| -> f64 {
+        layout.px + layout.pw * ((x - layout.x_lo) / (layout.x_hi - layout.x_lo))
+    };
+    let map_y = |y: f64| -> f64 {
+        layout.py + layout.ph * (1.0 - (y - layout.y_lo) / (layout.y_hi - layout.y_lo))
+    };
+    let y_base = layout.py + layout.ph;
+
     for (s_idx, s) in series.iter().enumerate() {
         let mut pts = String::with_capacity(s.points.len() * 18);
         for (i, &(x, y)) in s.points.iter().enumerate() {
@@ -168,80 +357,109 @@ fn render_svg_line_chart(
             let x_last = map_x(s.points[s.points.len() - 1].0);
             let _ = writeln!(
                 svg,
-                r#"    <polygon points="{x_first:.2},{y_base:.2} {pts} {x_last:.2},{y_base:.2}" fill="{col}" fill-opacity="0.08" stroke="none"/>"#,
+                r#"    <polygon points="{x_first:.2},{y_base:.2} {pts} {x_last:.2},{y_base:.2}" fill="{col}" fill-opacity="0.09" stroke="none"/>"#,
                 col = escape_xml(s.color),
             );
         }
         let _ = writeln!(
             svg,
-            r#"    <polyline points="{pts}" fill="none" stroke="{col}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>"#,
+            r#"    <polyline points="{pts}" fill="none" stroke="{col}" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>"#,
             col = escape_xml(s.color),
         );
-        if s.points.len() <= 80 {
+    }
+
+    // Crisp plot border frame drawn beneath data markers
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{px:.2}" y="{py:.2}" width="{pw:.2}" height="{ph:.2}" fill="none" stroke="#0f172a" stroke-width="1.4"/>"##,
+        px = layout.px,
+        py = layout.py,
+        pw = layout.pw,
+        ph = layout.ph,
+    );
+
+    for s in series {
+        let marker_style = if s.points.len() <= 20 {
+            Some(("4.0", "2.2"))
+        } else if s.points.len() <= 35 {
+            Some(("2.8", "1.8"))
+        } else {
+            None
+        };
+        if let Some((r, sw)) = marker_style {
+            let col = escape_xml(s.color);
             for &(x, y) in s.points {
                 let _ = writeln!(
                     svg,
-                    r##"    <circle cx="{:.2}" cy="{:.2}" r="3.6" fill="#ffffff" stroke="{}" stroke-width="2"/>"##,
+                    r##"    <circle cx="{:.2}" cy="{:.2}" r="{r}" fill="#ffffff" stroke="{col}" stroke-width="{sw}"/>"##,
                     map_x(x),
                     map_y(y),
-                    escape_xml(s.color),
                 );
             }
         }
     }
+}
 
-    // Crisp outer border frame
+fn render_svg_line_chart(
+    title: &str,
+    x_label: &str,
+    y_label: &str,
+    series: &[LineSeriesSpec<'_>],
+    bounds: ChartBounds,
+    show_legend: bool,
+    fill_first: bool,
+) -> String {
+    let layout = build_chart_layout(bounds, series, show_legend);
+    let w_f = cast::usize_to_f64(layout.width);
+    let title_fs = fit_font_size(title, TITLE_FONT, 16.0, w_f - 28.0, true);
+    let half_tw = 0.5 * estimate_text_width(title, title_fs, true);
+    let plot_cx = layout.px + 0.5 * layout.pw;
+    let min_cx = (14.0 + half_tw).min(0.5 * w_f);
+    let max_cx = (w_f - 14.0 - half_tw).max(0.5 * w_f);
+    let title_cx = plot_cx.clamp(min_cx, max_cx);
+
+    let mut svg = String::with_capacity(4096);
     let _ = writeln!(
         svg,
-        r##"    <rect x="{px:.2}" y="{py:.2}" width="{pw:.2}" height="{ph:.2}" fill="none" stroke="#1e293b" stroke-width="1.2"/>"##
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff"/>
+  <g font-family="{font}" fill="#0f172a">
+    <text x="{title_cx:.2}" y="28" text-anchor="middle" font-size="{title_fs:.1}" font-weight="700">{title}</text>"##,
+        w = layout.width,
+        h = layout.height,
+        font = SVG_FONT_STACK,
+        title = render_svg_rich_text(title, title_fs),
     );
 
-    // Optional multi-series legend bar placed above the plot area so it never overlaps data
-    if has_legend {
-        let item_w = ((pw - 24.0) / (series.len() as f64)).min(195.0);
-        let leg_w = 20.0 + item_w * (series.len() as f64);
-        let leg_h = 24.0;
-        let leg_x = px + (pw - leg_w) * 0.5;
-        let leg_y = 48.0;
-        let ry = leg_y + leg_h * 0.5;
-        let _ = writeln!(
-            svg,
-            r##"    <rect x="{leg_x:.2}" y="{leg_y:.2}" width="{leg_w:.2}" height="{leg_h:.2}" rx="4" fill="#ffffff" fill-opacity="0.96" stroke="#cbd5e1" stroke-width="1"/>"##
-        );
-        for (idx, s) in series.iter().enumerate() {
-            let ix = leg_x + 14.0 + item_w * (idx as f64);
-            let _ = writeln!(
-                svg,
-                r##"    <line x1="{x0:.2}" y1="{ry:.2}" x2="{x1:.2}" y2="{ry:.2}" stroke="{col}" stroke-width="2.5"/>
-    <circle cx="{xm:.2}" cy="{ry:.2}" r="3.2" fill="#ffffff" stroke="{col}" stroke-width="1.8"/>
-    <text x="{tx:.2}" y="{ry:.2}" dy="0.35em" font-size="11.5" font-weight="600" fill="#0f172a">{lbl}</text>"##,
-                x0 = ix,
-                x1 = ix + 22.0,
-                xm = ix + 11.0,
-                tx = ix + 30.0,
-                col = escape_xml(s.color),
-                lbl = escape_xml(s.label),
-            );
-        }
+    write_chart_grid_and_ticks(&mut svg, &layout);
+    write_chart_series(&mut svg, &layout, series, fill_first);
+    if let Some(ref leg) = layout.legend {
+        write_chart_legend(&mut svg, &layout, leg, series);
     }
 
-    // Axis titles
-    let x_mid = px + 0.5 * pw;
-    let x_lbl_y = py + ph + 44.0;
-    let y_mid = py + 0.5 * ph;
+    // Axis titles tightly fitted to the plot axes
+    let x_lbl_y = layout.py + layout.ph + 49.0;
+    let y_mid = layout.py + 0.5 * layout.ph;
+    let y_lbl_x = layout.px - Y_TICK_TEXT_PAD - layout.max_y_tick_w - AXIS_LABEL_GAP - 5.0;
+    let x_fs = fit_font_size(x_label, AXIS_TITLE_FONT, 14.0, layout.pw + 40.0, true);
+    let y_fs = fit_font_size(y_label, AXIS_TITLE_FONT, 14.0, layout.ph + 24.0, true);
     let _ = writeln!(
         svg,
-        r##"    <text x="{x_mid:.2}" y="{x_lbl_y:.2}" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0f172a">{xl}</text>
-    <text x="24" y="{y_mid:.2}" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0f172a" transform="rotate(-90 24 {y_mid:.2})">{yl}</text>
+        r##"    <text x="{plot_cx:.2}" y="{x_lbl_y:.2}" text-anchor="middle" font-size="{x_fs:.1}" font-weight="600" fill="#0f172a">{xl}</text>
+    <text x="{y_lbl_x:.2}" y="{y_mid:.2}" text-anchor="middle" font-size="{y_fs:.1}" font-weight="600" fill="#0f172a" transform="rotate(-90 {y_lbl_x:.2} {y_mid:.2})">{yl}</text>
   </g>
 </svg>"##,
-        xl = escape_xml(x_label),
-        yl = escape_xml(y_label),
+        xl = render_svg_rich_text(x_label, x_fs),
+        yl = render_svg_rich_text(y_label, y_fs),
     );
     svg
 }
 
 /// Render a publication-grade 2D vector SVG line chart.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` if series data is empty/non-finite or `VizError::Io` on write failure.
 pub fn write_line_chart_svg(
     path: &Path,
     title: &str,
@@ -262,6 +480,9 @@ pub fn write_line_chart_svg(
 }
 
 /// Render a publication-grade multi-series vector SVG line chart with legend.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` if series data is empty/non-finite or `VizError::Io` on write failure.
 pub fn write_multi_line_chart_svg(
     path: &Path,
     title: &str,
@@ -277,7 +498,7 @@ pub fn write_multi_line_chart_svg(
 }
 
 fn draw_line_chart_hidpi_png(
-    root: DrawingArea<BitMapBackend<'_>, Shift>,
+    root: &DrawingArea<BitMapBackend<'_>, Shift>,
     title: &str,
     x_label: &str,
     y_label: &str,
@@ -290,7 +511,7 @@ fn draw_line_chart_hidpi_png(
 
     root.fill(&WHITE)
         .map_err(|e| VizError::Render(format!("{e:?}")))?;
-    let mut chart = ChartBuilder::on(&root)
+    let mut chart = ChartBuilder::on(root)
         .caption(title, ("sans-serif", 36).into_font().style(FontStyle::Bold))
         .margin(28)
         .x_label_area_size(72)
@@ -333,7 +554,11 @@ fn draw_line_chart_hidpi_png(
     Ok(())
 }
 
-/// Render a crisp 2x HiDPI (`1600x1000`) PNG line chart using `plotters`.
+/// Render a crisp 2x `HiDPI` (`1600x1000`) PNG line chart using `plotters`.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` on invalid series, `VizError::Io` on directory failure, or
+/// `VizError::Render` if `plotters` fails to draw/encode the PNG.
 pub fn write_line_chart_png(
     path: &Path,
     title: &str,
@@ -349,7 +574,10 @@ pub fn write_line_chart_png(
     let bounds = validate_multi_bounds(&spec)?;
     ensure_parent_dir(path)?;
     let root = BitMapBackend::new(path, (1600, 1000)).into_drawing_area();
-    draw_line_chart_hidpi_png(root, title, x_label, y_label, series, bounds)
+    let plain_title = strip_rich_text_plain(title);
+    let plain_x = strip_rich_text_plain(x_label);
+    let plain_y = strip_rich_text_plain(y_label);
+    draw_line_chart_hidpi_png(&root, &plain_title, &plain_x, &plain_y, series, bounds)
 }
 
 #[cfg(test)]
@@ -432,5 +660,94 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn multi_line_legend_wrapping_and_dense_curve_markers() {
+        let dir = crate::unique_temp_dir("charts_legend");
+        let wrap_path = dir.join("wrapped.svg");
+        let dense_pts: Vec<(f64, f64)> = (0..49)
+            .map(|i| {
+                let x = 2.5 * cast::usize_to_f64(i);
+                (x, 1.0 + 0.001 * x)
+            })
+            .collect();
+        let specs = [
+            LineSeriesSpec {
+                label: "Inner Core MOX",
+                color: "#1d4ed8",
+                points: &dense_pts,
+            },
+            LineSeriesSpec {
+                label: "Outer Core MOX",
+                color: "#059669",
+                points: &dense_pts,
+            },
+            LineSeriesSpec {
+                label: "Radial Blanket U-238",
+                color: "#dc2626",
+                points: &dense_pts,
+            },
+            LineSeriesSpec {
+                label: "Lower Axial Blanket",
+                color: "#d97706",
+                points: &dense_pts,
+            },
+            LineSeriesSpec {
+                label: "Upper Axial Blanket",
+                color: "#7c3aed",
+                points: &dense_pts,
+            },
+        ];
+        write_multi_line_chart_svg(
+            &wrap_path,
+            "Wrapped Multi-Series Legend",
+            "Time [EFPD]",
+            "Metric [-]",
+            &specs,
+        )
+        .expect("wrapped legend render");
+        let svg = fs::read_to_string(&wrap_path).expect("read wrapped svg");
+        // 5 long series wrap across multiple legend rows, growing canvas height beyond BASE_CHART_HEIGHT
+        assert!(
+            !svg.contains(r#"height="490""#),
+            "5 long series should wrap beyond 1 legend row"
+        );
+        assert!(svg.contains(r#"height="546""#) || svg.contains(r#"height="518""#));
+        // Dense (>35 pts) curves render smoothly without dot clutter
+        assert!(!svg.contains("<circle"));
+        assert!(svg.contains(r#"font-size="18.5""#));
+        assert!(svg.contains(r#"font-size="17.0""#));
+
+        // 3 breeding-style series fit cleanly in a single flush-aligned legend row (height = 490)
+        let breeding_path = dir.join("breeding_single_row.svg");
+        write_multi_line_chart_svg(
+            &breeding_path,
+            "Cycle Breeding Gain & Ratio Evolution",
+            "Time [EFPD]",
+            "Breeding Metric [-]",
+            &[
+                LineSeriesSpec {
+                    label: "BR = 1+IBG+EBG",
+                    color: "#1d4ed8",
+                    points: &dense_pts,
+                },
+                LineSeriesSpec {
+                    label: "EBG (Blanket)",
+                    color: "#059669",
+                    points: &dense_pts,
+                },
+                LineSeriesSpec {
+                    label: "IBG (Core)",
+                    color: "#dc2626",
+                    points: &dense_pts,
+                },
+            ],
+        )
+        .expect("single-row breeding legend render");
+        let breeding_svg = fs::read_to_string(&breeding_path).expect("read breeding svg");
+        assert!(breeding_svg.contains(r#"height="490""#));
+
+        fs::remove_dir_all(&dir).expect("cleanup legend temp dir");
     }
 }

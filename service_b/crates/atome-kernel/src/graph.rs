@@ -24,9 +24,14 @@ pub fn mesh_graph_valid(n_cells: Int, owners: Seq<u32>, neighbors: Seq<u32>) -> 
     }
 }
 
-/// Validates oriented face connectivity in O(n_faces) and proves equivalence to `mesh_graph_valid`.
+/// Validates oriented face connectivity in `O(n_faces)` and proves equivalence to `mesh_graph_valid`.
 #[requires(n_cells@ < u32::MAX@)]
 #[ensures(result == mesh_graph_valid(n_cells@, owners@, neighbors@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
+)]
 pub fn validate_mesh_graph(n_cells: usize, owners: &[u32], neighbors: &[u32]) -> bool {
     let nf = owners.len();
     if neighbors.len() != nf {
@@ -67,10 +72,11 @@ pub fn cell_face_refs_valid(
     pearlite! { csr_valid(n_cells, n_faces, cell_face_indptr, cell_face_indices) }
 }
 
-/// Validates cell-to-face CSR incidence arrays in O(n_cells + nnz).
+/// Validates cell-to-face CSR incidence arrays in `O(n_cells + nnz)`.
 #[requires(n_cells@ < usize::MAX@)]
 #[requires(n_faces@ <= u32::MAX@)]
 #[ensures(result == cell_face_refs_valid(n_cells@, n_faces@, cell_face_indptr@, cell_face_indices@))]
+#[must_use]
 pub fn validate_cell_face_refs(
     n_cells: usize,
     n_faces: usize,
@@ -100,6 +106,7 @@ pub fn expansion_preserves_mesh_graph(
 #[ensures(result ==> owners_after@ == owners_before@
     && neighbors_after@ == neighbors_before@
     && mesh_graph_valid(n_cells@, owners_after@, neighbors_after@))]
+#[must_use]
 pub fn verify_expansion_topology_preserved(
     n_cells: usize,
     owners_before: &[u32],

@@ -3,7 +3,13 @@
 //! Every polynomial/rational coefficient is defined once via `define_rat_const!` and shared
 //! between Creusot `Real` proofs (with strict safety margins) and runtime `f64` evaluators.
 
-#[cfg_attr(not(creusot), allow(unused_imports))]
+#[cfg_attr(
+    not(creusot),
+    allow(
+        unused_imports,
+        reason = "Creusot Real type used only under cfg(creusot)"
+    )
+)]
 use creusot_std::logic::real::Real;
 use creusot_std::prelude::*;
 
@@ -1223,6 +1229,10 @@ pub fn liquid_metal_nusselt_positive(
 
 // === Executable f64 Evaluators (Single Source of Truth) ===
 
+/// Evaluates MOX porosity correction factor `F_por(p) = (1 - p) / (1 + 2p)` (`ATOME-SPEC-01` Eq. 5.5).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if porosity `p` is non-finite or outside `[0, 0.15]`.
 #[cfg(not(creusot))]
 pub fn f_por_f64(p: f64) -> Result<f64, SolverErr> {
     if !p.is_finite() || p < 0.0 || p > 0.15 {
@@ -1233,6 +1243,10 @@ pub fn f_por_f64(p: f64) -> Result<f64, SolverErr> {
     Ok((1.0 - p) / (1.0 + fpor_den_c_f64() * p))
 }
 
+/// Evaluates MOX phonon thermal-resistivity denominator `A(x) + C(x) * T` (`ATOME-SPEC-01` Eq. 5.4).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `x` is outside `[0, 0.05]` or `t_k` is outside `[298.15, 3100] K`.
 #[cfg(not(creusot))]
 pub fn mox_phonon_denom_f64(x: f64, t_k: f64) -> Result<f64, SolverErr> {
     if !x.is_finite() || x < 0.0 || x > 0.05 || !t_k.is_finite() || t_k < 298.15 || t_k > 3100.0 {
@@ -1246,6 +1260,9 @@ pub fn mox_phonon_denom_f64(x: f64, t_k: f64) -> Result<f64, SolverErr> {
 }
 
 /// Evaluates `k_100(T, x)` [W/(m*K)] for solid MOX at 100% TD (`ATOME-SPEC-01` Eq. 5.3).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `(x_stoich, t_k)` lies outside validity domain.
 #[cfg(not(creusot))]
 pub fn mox_k100_f64(t_k: f64, x_stoich: f64) -> Result<f64, SolverErr> {
     let denom = mox_phonon_denom_f64(x_stoich, t_k)?;
@@ -1257,6 +1274,9 @@ pub fn mox_k100_f64(t_k: f64, x_stoich: f64) -> Result<f64, SolverErr> {
 
 /// Evaluates Lucuta dissolved fission-product factor `F_D(Bu, T)` (`ATOME-SPEC-01` Eq. 5.6).
 /// Returns `1.0` identically at `bu_gwd_thm == 0.0`, and uses `1 - 1/(3*omega^2)` for `omega > 1e8`.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `(t_k, bu_gwd_thm)` lies outside `[298.15, 3100] x [0, 80]`.
 #[cfg(not(creusot))]
 pub fn lucuta_fd_f64(t_k: f64, bu_gwd_thm: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite()
@@ -1287,6 +1307,9 @@ pub fn lucuta_fd_f64(t_k: f64, bu_gwd_thm: f64) -> Result<f64, SolverErr> {
 }
 
 /// Evaluates Lucuta precipitated fission-product factor `F_PFP(Bu, T)` (`ATOME-SPEC-01` Eq. 5.6).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `(t_k, bu_gwd_thm)` lies outside `[298.15, 3100] x [0, 80]`.
 #[cfg(not(creusot))]
 pub fn lucuta_pfp_f64(t_k: f64, bu_gwd_thm: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite()
@@ -1311,6 +1334,9 @@ pub fn lucuta_pfp_f64(t_k: f64, bu_gwd_thm: f64) -> Result<f64, SolverErr> {
 
 /// Evaluates Lucuta radiation point-defect factor `F_R(T)` (`ATOME-SPEC-01` Eq. 5.6).
 /// Returns `1.0` identically at `bu_gwd_thm == 0.0`.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `(t_k, bu_gwd_thm)` lies outside `[298.15, 3100] x [0, 80]`.
 #[cfg(not(creusot))]
 pub fn lucuta_fr_f64(t_k: f64, bu_gwd_thm: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite()
@@ -1333,6 +1359,9 @@ pub fn lucuta_fr_f64(t_k: f64, bu_gwd_thm: f64) -> Result<f64, SolverErr> {
 
 /// Evaluates full irradiated MOX thermal conductivity `k_mox(T, x, p, Bu)` [W/(m*K)]
 /// (`ATOME-SPEC-01` Eqs. 5.3-5.6).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if any thermodynamic or burnup input lies outside its correlation range.
 #[cfg(not(creusot))]
 pub fn mox_k_f64(
     t_k: f64,
@@ -1349,6 +1378,9 @@ pub fn mox_k_f64(
 }
 
 /// Evaluates solid UO2 molar heat capacity `Cp(T)` [J/(mol*K)] (`IAEA-TECDOC-1496`, Eq. 5.8).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `t_k` is outside `[298.15, 3120] K`.
 #[cfg(not(creusot))]
 pub fn uo2_molar_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite() || t_k < 298.15 || t_k > 3120.0 {
@@ -1363,7 +1395,10 @@ pub fn uo2_molar_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
     Ok(poly + uo2_cp_cm2_f64() / (t * t))
 }
 
-/// Evaluates solid PuO2 specific heat `cp(T)` [J/(kg*K)] (`ORNL/TM-2000/351` Eq. 4.2, Eq. 5.9).
+/// Evaluates solid `PuO2` specific heat `cp(T)` [J/(kg*K)] (`ORNL/TM-2000/351` Eq. 4.2, Eq. 5.9).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `t_k` is outside `[298.15, 2701] K`.
 #[cfg(not(creusot))]
 pub fn puo2_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite() || t_k < 298.15 || t_k > 2701.0 {
@@ -1379,6 +1414,9 @@ pub fn puo2_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
 }
 
 /// Evaluates Neumann-Kopp MOX specific heat `cp_MOX(T, y)` [J/(kg*K)] (`ATOME-SPEC-01` Eq. 5.7).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `y_pu` is outside `[0, 0.30]` or temperature exceeds phase range.
 #[cfg(not(creusot))]
 pub fn mox_cp_f64(t_k: f64, y_pu: f64) -> Result<f64, SolverErr> {
     if !y_pu.is_finite() || y_pu < 0.0 || y_pu > 1.0 {
@@ -1395,6 +1433,10 @@ pub fn mox_cp_f64(t_k: f64, y_pu: f64) -> Result<f64, SolverErr> {
     Ok(((1.0 - y_pu) * cp_uo2_mol + y_pu * cp_puo2_mol) / m_mox)
 }
 
+/// Evaluates MOX solidus temperature `T_solidus(y, Bu)` `[K]` (`ATOME-SPEC-01` Eq. 5.9).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if Plutonium fraction `y` is outside `[0, 0.30]` or `bu_gwd_thm` is outside `[0, 80]`.
 #[cfg(not(creusot))]
 pub fn mox_solidus_f64(y: f64, bu_gwd_thm: f64) -> Result<f64, SolverErr> {
     if !y.is_finite()
@@ -1414,6 +1456,9 @@ pub fn mox_solidus_f64(y: f64, bu_gwd_thm: f64) -> Result<f64, SolverErr> {
 }
 
 /// Evaluates Fink-Leibowitz liquid sodium density `rho_Na(T)` [kg/m^3] (`ANL/RE-95/2`, Eq. 5.25).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `t_k` is outside `[371, 2503.7] K`.
 #[cfg(not(creusot))]
 pub fn na_rho_f64(t_k: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite() || t_k < 371.0 || t_k > na_tc_f64() {
@@ -1425,6 +1470,10 @@ pub fn na_rho_f64(t_k: f64) -> Result<f64, SolverErr> {
     Ok(na_rho_c0_f64() + na_rho_c1_f64() * tau + na_rho_c2_f64() * tau.sqrt())
 }
 
+/// Evaluates Fink-Leibowitz liquid sodium isobaric heat capacity `c_p,Na(T)` `[J/(kg*K)]` (`ANL/RE-95/2`).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if temperature `t_k` is outside `[371, 1644] K`.
 #[cfg(not(creusot))]
 pub fn na_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite() || t_k < 371.0 || t_k > 1644.0 {
@@ -1437,6 +1486,10 @@ pub fn na_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
         + na_cp_c0_f64() / (t_k * t_k))
 }
 
+/// Evaluates Fink-Leibowitz liquid sodium thermal conductivity `k_Na(T)` `[W/(m*K)]` (`ANL/RE-95/2`).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if temperature `t_k` is outside `[371, 1500] K`.
 #[cfg(not(creusot))]
 pub fn na_k_f64(t_k: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite() || t_k < 371.0 || t_k > 1500.0 {
@@ -1448,6 +1501,9 @@ pub fn na_k_f64(t_k: f64) -> Result<f64, SolverErr> {
 }
 
 /// Evaluates Fink-Leibowitz liquid sodium dynamic viscosity `mu_Na(T)` [Pa*s] (`ANL/RE-95/2`, Eq. 5.28).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `t_k` is outside `[371, 2500] K`.
 #[cfg(not(creusot))]
 pub fn na_mu_f64(t_k: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite() || t_k < 371.0 || t_k > 2500.0 {
@@ -1458,7 +1514,10 @@ pub fn na_mu_f64(t_k: f64) -> Result<f64, SolverErr> {
     Ok((na_mu_c0_f64() + na_mu_c1_f64() * t_k.ln() + na_mu_c2_f64() / t_k).exp())
 }
 
-/// Evaluates Fink-Leibowitz sodium vapor pressure `P_sat(T)` [MPa] (`ANL/RE-95/2`, Eq. 5.29).
+/// Evaluates Fink-Leibowitz sodium vapor pressure `P_sat(T)` `[MPa]` (`ANL/RE-95/2`, Eq. 5.29).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `t_k` is outside `[371, 2503.7] K`.
 #[cfg(not(creusot))]
 pub fn na_psat_mpa_f64(t_k: f64) -> Result<f64, SolverErr> {
     if !t_k.is_finite() || t_k < 371.0 || t_k > na_tc_f64() {
@@ -1469,6 +1528,10 @@ pub fn na_psat_mpa_f64(t_k: f64) -> Result<f64, SolverErr> {
     Ok((na_psat_c0_f64() + na_psat_c1_f64() / t_k + na_psat_c2_f64() * t_k.ln()).exp())
 }
 
+/// Evaluates Schad-Modified pitch-to-diameter base polynomial in `p/D` (`ATOME-SPEC-01` Eq. 5.18).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `p_over_d` is outside `[1.1, 1.5]`.
 #[cfg(not(creusot))]
 pub fn schad_pitch_poly_f64(p_over_d: f64) -> Result<f64, SolverErr> {
     if !p_over_d.is_finite() || p_over_d < 1.1 || p_over_d > 1.5 {
@@ -1479,6 +1542,10 @@ pub fn schad_pitch_poly_f64(p_over_d: f64) -> Result<f64, SolverErr> {
     Ok((schad_c2_f64() * p_over_d + schad_c1_f64()) * p_over_d + schad_c0_f64())
 }
 
+/// Evaluates Cheng-Todreas laminar bundle polynomial in `p/D` (`ATOME-SPEC-01` Eq. 5.21).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `p_over_d` is outside `[1.067, 1.35]`.
 #[cfg(not(creusot))]
 pub fn ct_laminar_poly_f64(p_over_d: f64) -> Result<f64, SolverErr> {
     if !p_over_d.is_finite() || p_over_d < 1.067 || p_over_d > 1.35 {
@@ -1490,6 +1557,9 @@ pub fn ct_laminar_poly_f64(p_over_d: f64) -> Result<f64, SolverErr> {
 }
 
 /// Evaluates Cheng-Todreas regime boundaries `(Re_bL, Re_bT)` (`ATOME-SPEC-01` Eq. 5.20).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `p_over_d` is outside `[1.067, 1.35]`.
 #[cfg(not(creusot))]
 pub fn ct_regime_bounds_f64(p_over_d: f64) -> Result<(f64, f64), SolverErr> {
     if !p_over_d.is_finite() || p_over_d < 1.067 || p_over_d > 1.35 {
@@ -1504,6 +1574,9 @@ pub fn ct_regime_bounds_f64(p_over_d: f64) -> Result<(f64, f64), SolverErr> {
 }
 
 /// Evaluates Cheng-Todreas geometry friction coefficients `(C_fL, C_fT)` (`ATOME-SPEC-01` Eq. 5.21).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `p_over_d` is outside `[1.067, 1.35]` or `hw_over_d` is outside `[4, 52]`.
 #[cfg(not(creusot))]
 pub fn ct_coeffs_f64(p_over_d: f64, hw_over_d: f64) -> Result<(f64, f64), SolverErr> {
     let lam_poly = ct_laminar_poly_f64(p_over_d)?;
@@ -1522,6 +1595,10 @@ pub fn ct_coeffs_f64(p_over_d: f64, hw_over_d: f64) -> Result<(f64, f64), Solver
 }
 
 /// Evaluates Cheng-Todreas (1986) wire-wrapped bundle friction factor `f_b` (`ATOME-SPEC-01` Eq. 5.19).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `re_b <= 0` or geometry ratios are out of range, or
+/// `SolverErr::NonConverged` if the resulting friction factor is non-finite.
 #[cfg(not(creusot))]
 pub fn ct_friction_factor_f64(re_b: f64, p_over_d: f64, hw_over_d: f64) -> Result<f64, SolverErr> {
     if !re_b.is_finite() || re_b <= 0.0 {
@@ -1550,6 +1627,9 @@ pub fn ct_friction_factor_f64(re_b: f64, p_over_d: f64, hw_over_d: f64) -> Resul
 }
 
 /// Evaluates Schad-Modified (Kazimi & Carelli, 1976) Nusselt number (`ATOME-SPEC-01` Eq. 5.22).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `p_over_d` is outside `[1.1, 1.5]` or `pe` is outside `[0, 1000]`.
 #[cfg(not(creusot))]
 pub fn schad_nusselt_f64(p_over_d: f64, pe: f64) -> Result<f64, SolverErr> {
     let poly = schad_pitch_poly_f64(p_over_d)?;
@@ -1566,6 +1646,9 @@ pub fn schad_nusselt_f64(p_over_d: f64, pe: f64) -> Result<f64, SolverErr> {
 }
 
 /// Evaluates Mikityuk (2009) triangular/square bundle Nusselt number (`ATOME-SPEC-01` Eq. 5.23).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `(p_over_d, pe)` lies outside `[1.1, 1.95] x [30, 5000]`.
 #[cfg(not(creusot))]
 pub fn mikityuk_nusselt_f64(p_over_d: f64, pe: f64) -> Result<f64, SolverErr> {
     if !p_over_d.is_finite()
@@ -1584,6 +1667,9 @@ pub fn mikityuk_nusselt_f64(p_over_d: f64, pe: f64) -> Result<f64, SolverErr> {
 }
 
 /// Evaluates Ushakov / Subbotin (1977) bundle Nusselt number (`ATOME-SPEC-01` Eq. 5.24).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `(p_over_d, pe)` lies outside `[1.2, 2.0] x [1, 4000]`.
 #[cfg(not(creusot))]
 pub fn ushakov_nusselt_f64(p_over_d: f64, pe: f64) -> Result<f64, SolverErr> {
     if !p_over_d.is_finite()
@@ -1604,6 +1690,9 @@ pub fn ushakov_nusselt_f64(p_over_d: f64, pe: f64) -> Result<f64, SolverErr> {
 }
 
 /// Evaluates Lyon-Martinelli (1951) circular-tube liquid-metal Nusselt number (`ATOME-SPEC-01` Eq. 5.25).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `pe` lies outside `[100, 10_000]`.
 #[cfg(not(creusot))]
 pub fn lyon_martinelli_nusselt_f64(pe: f64) -> Result<f64, SolverErr> {
     if !pe.is_finite() || pe < 100.0 || pe > 10_000.0 {

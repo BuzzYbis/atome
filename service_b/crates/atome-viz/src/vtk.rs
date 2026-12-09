@@ -1,25 +1,45 @@
-//! Pure-Rust VTK XML UnstructuredGrid (`.vtu`) and ParaView Collection (`.pvd`) writer.
+//! Pure-Rust VTK XML `UnstructuredGrid` (`.vtu`) and `ParaView` Collection (`.pvd`) writer.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::VizError;
+use crate::{VizError, cast};
 
 /// Standard VTK unstructured cell type codes supported by Atome meshes.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VtkCellType {
+    /// VTK linear triangle (`code = 5`).
     Triangle = 5,
+    /// VTK convex/simple 2D polygon (`code = 7`).
     Polygon = 7,
+    /// VTK linear quadrilateral (`code = 9`).
     Quad = 9,
+    /// VTK 6-node triangular prism / wedge (`code = 13`).
     Wedge = 13,
+    /// VTK 12-node hexagonal prism (`code = 16`).
     HexagonalPrism = 16,
 }
 
 impl VtkCellType {
+    /// Returns the VTK integer type code for this cell variant.
+    #[must_use]
+    pub const fn vtk_code(self) -> u8 {
+        match self {
+            Self::Triangle => 5,
+            Self::Polygon => 7,
+            Self::Quad => 9,
+            Self::Wedge => 13,
+            Self::HexagonalPrism => 16,
+        }
+    }
+
     /// Convert a raw VTK numeric cell type code into `VtkCellType`.
+    ///
+    /// # Errors
+    /// Returns `VizError::InvalidData` if `code` is not one of the supported VTK cell codes.
     pub fn from_vtk_code(code: u8) -> Result<Self, VizError> {
         match code {
             5 => Ok(Self::Triangle),
@@ -36,15 +56,21 @@ impl VtkCellType {
 
 /// Borrowed view over an unstructured mesh ready for VTK XML export.
 pub struct UnstructuredMeshView<'a> {
+    /// Vertex 3D coordinates `[x, y, z]` `[n_points]`.
     pub points: &'a [[f64; 3]],
+    /// Flattened zero-based vertex connectivity indices.
     pub connectivity: &'a [u32],
+    /// Cumulative end-offset into `connectivity` per cell `[n_cells]`.
     pub offsets: &'a [u32],
+    /// Cell element types `[n_cells]`.
     pub cell_types: &'a [VtkCellType],
 }
 
 /// Borrowed view over a scalar cell-centered field exported into `<CellData>`.
 pub struct CellFieldView<'a> {
+    /// Field dataset attribute name in `<DataArray Name="...">`.
     pub name: &'a str,
+    /// Cell-centered scalar values `[n_cells]`.
     pub values: &'a [f64],
 }
 
@@ -74,7 +100,7 @@ fn validate_vtu_inputs(
     mesh: &UnstructuredMeshView<'_>,
     fields: &[CellFieldView<'_>],
 ) -> Result<(), VizError> {
-    let i32_max = i32::MAX as usize;
+    let i32_max = cast::u32_to_usize(i32::MAX.cast_unsigned());
     if mesh.points.len() > i32_max
         || mesh.connectivity.len() > i32_max
         || mesh.cell_types.len() > i32_max
@@ -101,7 +127,7 @@ fn validate_vtu_inputs(
     for (cell_idx, (&offset_u32, &cell_ty)) in
         mesh.offsets.iter().zip(mesh.cell_types.iter()).enumerate()
     {
-        let offset = offset_u32 as usize;
+        let offset = cast::u32_to_usize(offset_u32);
         if offset < prev_offset || offset > mesh.connectivity.len() {
             return Err(VizError::InvalidData(format!(
                 "invalid cell offset {offset} at cell {cell_idx} (prev={prev_offset}, conn_len={})",
@@ -135,7 +161,7 @@ fn validate_vtu_inputs(
         ));
     }
     for &pt_idx in mesh.connectivity {
-        if (pt_idx as usize) >= mesh.points.len() {
+        if cast::u32_to_usize(pt_idx) >= mesh.points.len() {
             return Err(VizError::InvalidData(format!(
                 "connectivity point index {pt_idx} out of bounds (points={})",
                 mesh.points.len()
@@ -178,7 +204,11 @@ fn validate_vtu_inputs(
     Ok(())
 }
 
-/// Write a single `.vtu` XML UnstructuredGrid file containing cell geometry and scalar cell fields.
+/// Write a single `.vtu` XML `UnstructuredGrid` file containing cell geometry and scalar cell fields.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` if mesh connectivity, offsets, or cell field lengths are invalid,
+/// or `VizError::Io` on file write failure.
 pub fn write_vtu(
     path: &Path,
     mesh: &UnstructuredMeshView<'_>,
@@ -249,7 +279,7 @@ pub fn write_vtu(
     for chunk in mesh.cell_types.chunks(16) {
         write!(w, "         ")?;
         for ty in chunk {
-            write!(w, " {}", *ty as u8)?;
+            write!(w, " {}", ty.vtk_code())?;
         }
         writeln!(w)?;
     }
@@ -281,7 +311,7 @@ pub fn write_vtu(
     Ok(())
 }
 
-/// Incremental `.pvd` ParaView Data collection writer emitting one `.vtu` file per timestep.
+/// Incremental `.pvd` `ParaView` Data collection writer emitting one `.vtu` file per timestep.
 pub struct PvdSeriesWriter {
     out_dir: PathBuf,
     series_name: String,
@@ -290,6 +320,10 @@ pub struct PvdSeriesWriter {
 
 impl PvdSeriesWriter {
     /// Initialize a `.pvd` collection writer targeting `out_dir/{series_name}.pvd`.
+    ///
+    /// # Errors
+    /// Returns `VizError::InvalidData` if `series_name` contains path separators or invalid XML chars,
+    /// or `VizError::Io` if `out_dir` cannot be created.
     pub fn new(
         out_dir: impl AsRef<Path>,
         series_name: impl Into<String>,
@@ -317,6 +351,10 @@ impl PvdSeriesWriter {
     }
 
     /// Write `step_{idx:04}.vtu` and refresh `{series_name}.pvd`.
+    ///
+    /// # Errors
+    /// Returns `VizError::InvalidData` for non-finite `timestep` or invalid mesh/fields, or
+    /// `VizError::Io` on write failure.
     pub fn push_step(
         &mut self,
         timestep: f64,
@@ -338,6 +376,7 @@ impl PvdSeriesWriter {
     }
 
     /// Path to the `.pvd` collection manifest file.
+    #[must_use]
     pub fn pvd_path(&self) -> PathBuf {
         self.out_dir.join(format!("{}.pvd", self.series_name))
     }

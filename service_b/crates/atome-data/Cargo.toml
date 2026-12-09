@@ -5,6 +5,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Pure GPU-ready flat FP64 SoA/CSR domain and NuclearDataBundle structs (zero IO)"
 
 [dependencies]

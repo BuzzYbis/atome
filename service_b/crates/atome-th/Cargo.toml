@@ -5,12 +5,19 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Radial MOX pin TDMA, liquid-sodium channel TH, and Picard AA coupling for Atome"
 
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
 atome-data = { path = "../atome-data" }
 atome-mesh = { path = "../atome-mesh" }
+rayon = "1.12"
+
+[dev-dependencies]
+atome-neutronics = { path = "../atome-neutronics" }
 
 [lints]
 workspace = true

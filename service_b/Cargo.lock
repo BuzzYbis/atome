@@ -20,6 +20,7 @@ dependencies = [
  "atome-neutronics",
  "atome-th",
  "atome-viz",
+ "rayon",
 ]
 
 [[package]]
@@ -75,6 +76,7 @@ dependencies = [
  "atome-data",
  "atome-kernel",
  "atome-mesh",
+ "rayon",
 ]
 
 [[package]]
@@ -84,6 +86,8 @@ dependencies = [
  "atome-data",
  "atome-kernel",
  "atome-mesh",
+ "atome-neutronics",
+ "rayon",
 ]
 
 [[package]]

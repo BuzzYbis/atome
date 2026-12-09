@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_boiling_guard_guarantees_subcooled": {
+        "prover": "alt-ergo",
+        "time": 0.011
+      }
+    }
+  }
+}

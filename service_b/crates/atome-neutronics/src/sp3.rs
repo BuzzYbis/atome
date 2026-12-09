@@ -1,26 +1,35 @@
 //! Level 1 Cell-Centered Finite Volume SP3 & P1 assembly, PCG solvers, and MMS verification.
 
 use atome_data::{Bsr2x2MatrixF64, CsrMatrixF64, MacroXsField, SolverErr};
-use atome_kernel::bsr::{find_bsr_entry, validate_bsr_symmetric_with_diag};
+use atome_kernel::bsr::validate_bsr_symmetric_with_diag;
+use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
 use atome_kernel::marshak::{marshak_p1_robin_f64, marshak_surface_matrix_f64};
-use atome_mesh::{BoundaryCond, FaceKind, GeometryEngine};
+use atome_kernel::transpose::{csr_transpose_u32_map, transpose_block2x2_f64};
+use atome_mesh::{BoundaryCond, FaceDescriptor, FaceKind, GeometryEngine};
 
 /// Runtime neutronics angular transport approximation mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportMode {
+    /// Simplified spherical harmonics `SP3` coupled `(phi0, phi2)` transport operator.
     TransportSp3,
+    /// Scalar `P1` diffusion operator.
     DiffusionP1,
 }
 
 /// Unified within-group sparse operator returned by [`assemble_within_group`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum WithinGroupOperator {
+    /// 2x2 block-sparse `SP3` within-group operator.
     Sp3(Bsr2x2MatrixF64),
+    /// Scalar CSR `P1` within-group operator.
     P1(CsrMatrixF64),
 }
 
 /// Dispatches within-group assembly to `SP3` (2x2 BSR) or `P1` (scalar CSR) according to `mode`.
+///
+/// # Errors
+/// Returns [`SolverErr`] if `mesh`, `xs`, or `group` fail validation or assembly.
 pub fn assemble_within_group(
     mode: TransportMode,
     mesh: &dyn GeometryEngine,
@@ -40,6 +49,9 @@ pub fn assemble_within_group(
 }
 
 /// Solves a [`WithinGroupOperator`] system `A x = rhs` via PCG according to `mode`.
+///
+/// # Errors
+/// Returns [`SolverErr`] if `mode` mismatches `op`, dimensions fail validation, or PCG breaks down / fails to converge.
 pub fn solve_within_group_pcg(
     mode: TransportMode,
     op: &WithinGroupOperator,
@@ -60,42 +72,134 @@ pub fn solve_within_group_pcg(
     }
 }
 
-/// Validates mesh graph topology (`C4`) and constructs the symmetric sorted BSR/CSR pattern (`C5`).
-pub fn build_mesh_bsr_pattern(
+/// Assembles a within-group operator using a precomputed immutable [`MeshSparsityPattern`].
+///
+/// # Errors
+/// Returns [`SolverErr`] if `pattern`, `mesh`, `xs`, or `group` fail validation or assembly.
+pub fn assemble_within_group_with_pattern(
+    mode: TransportMode,
     mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    group: usize,
+    pattern: &MeshSparsityPattern,
+) -> Result<(WithinGroupOperator, Vec<f64>), SolverErr> {
+    match mode {
+        TransportMode::TransportSp3 => {
+            let (mat, rhs) = assemble_within_group_sp3_with_pattern(mesh, xs, group, pattern)?;
+            Ok((WithinGroupOperator::Sp3(mat), rhs))
+        }
+        TransportMode::DiffusionP1 => {
+            let (mat, rhs) = assemble_within_group_p1_with_pattern(mesh, xs, group, pattern)?;
+            Ok((WithinGroupOperator::P1(mat), rhs))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaceSparsitySlots {
+    Interior {
+        k_ii: usize,
+        k_jj: usize,
+        k_ij: usize,
+        k_ji: usize,
+    },
+    Boundary {
+        k_ii: usize,
+    },
+}
+
+/// Immutable precomputed BSR/CSR sparsity graph, face lookup slots, and `C7` transpose permutation
+/// for a [`GeometryEngine`] mesh (`Objective 5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshSparsityPattern {
+    n_cells: usize,
+    n_faces: usize,
+    indptr: Vec<u32>,
+    indices: Vec<u32>,
+    diag_slot: Vec<usize>,
+    face_slots: Vec<FaceSparsitySlots>,
+    transpose_perm: Vec<usize>,
+}
+
+fn find_bsr_slot(
+    indptr: &[u32],
+    indices: &[u32],
+    row: usize,
+    col: usize,
+) -> Result<usize, SolverErr> {
+    let col_u32 = usize_to_u32(col)?;
+    atome_kernel::bsr::find_bsr_entry(indptr, indices, row, col_u32).ok_or_else(|| {
+        SolverErr::InvalidInput(format!(
+            "missing BSR/CSR sparsity entry ({row}, {col}) violating C5 invariant"
+        ))
+    })
+}
+
+fn build_flat_bsr_pattern(
+    n_cells: usize,
+    faces: &[FaceDescriptor],
 ) -> Result<(Vec<u32>, Vec<u32>), SolverErr> {
-    mesh.validate_topology()?;
-    let n_cells = mesh.num_cells();
     if n_cells == 0 {
         return Err(SolverErr::InvalidInput(
             "mesh must contain at least one cell".to_string(),
         ));
     }
-    if n_cells >= u32::MAX as usize {
+    if n_cells >= u32_to_usize(u32::MAX) {
         return Err(SolverErr::InvalidInput(
             "mesh n_cells exceeds u32::MAX - 1".to_string(),
         ));
     }
-    let mut rows: Vec<Vec<u32>> = (0..n_cells).map(|i| vec![i as u32]).collect();
-    for f in mesh.faces() {
+    let mut deg = vec![1_usize; n_cells];
+    for f in faces {
         if let FaceKind::Interior { neighbor, .. } = f.kind {
-            rows[f.owner].push(neighbor as u32);
-            rows[neighbor].push(f.owner as u32);
+            deg[f.owner] += 1;
+            deg[neighbor] += 1;
         }
     }
+    let mut raw_starts = Vec::with_capacity(n_cells + 1);
+    let mut total_est = 0_usize;
+    for &d in &deg {
+        raw_starts.push(total_est);
+        total_est += d;
+    }
+    raw_starts.push(total_est);
+
+    let mut raw = vec![0_u32; total_est];
+    let mut cursor = raw_starts[..n_cells].to_vec();
+    for (i, pos) in cursor.iter_mut().enumerate() {
+        raw[*pos] = usize_to_u32(i)?;
+        *pos += 1;
+    }
+    for f in faces {
+        if let FaceKind::Interior { neighbor, .. } = f.kind {
+            let p_own = cursor[f.owner];
+            raw[p_own] = usize_to_u32(neighbor)?;
+            cursor[f.owner] = p_own + 1;
+            let p_nei = cursor[neighbor];
+            raw[p_nei] = usize_to_u32(f.owner)?;
+            cursor[neighbor] = p_nei + 1;
+        }
+    }
+
     let mut indptr = Vec::with_capacity(n_cells + 1);
     indptr.push(0_u32);
-    let mut indices = Vec::new();
-    for row in &mut rows {
-        row.sort_unstable();
-        row.dedup();
-        indices.extend_from_slice(row);
-        if indices.len() > u32::MAX as usize {
+    let mut indices = Vec::with_capacity(total_est);
+    for i in 0..n_cells {
+        let row_slice = &mut raw[raw_starts[i]..raw_starts[i + 1]];
+        row_slice.sort_unstable();
+        let mut prev: Option<u32> = None;
+        for &col in row_slice.iter() {
+            if prev != Some(col) {
+                indices.push(col);
+                prev = Some(col);
+            }
+        }
+        if indices.len() > u32_to_usize(u32::MAX) {
             return Err(SolverErr::InvalidInput(
                 "BSR nnz exceeds u32::MAX".to_string(),
             ));
         }
-        indptr.push(indices.len() as u32);
+        indptr.push(usize_to_u32(indices.len())?);
     }
     if !validate_bsr_symmetric_with_diag(n_cells, &indptr, &indices) {
         return Err(SolverErr::InvalidInput(
@@ -103,6 +207,148 @@ pub fn build_mesh_bsr_pattern(
         ));
     }
     Ok((indptr, indices))
+}
+
+impl MeshSparsityPattern {
+    /// Validates mesh topology (`C4`), constructs the `C5`-verified symmetric sorted BSR/CSR pattern,
+    /// and caches cell-diagonal slots, per-face lookup slots, and the `C7` transpose permutation.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if topology validation fails, indices overflow `u32::MAX`, or `C5`/`C7` fails.
+    pub fn build(mesh: &dyn GeometryEngine) -> Result<Self, SolverErr> {
+        mesh.validate_topology()?;
+        let n_cells = mesh.num_cells();
+        let faces = mesh.faces();
+        let (indptr, indices) = build_flat_bsr_pattern(n_cells, faces)?;
+        let mut diag_slot = Vec::with_capacity(n_cells);
+        for i in 0..n_cells {
+            diag_slot.push(find_bsr_slot(&indptr, &indices, i, i)?);
+        }
+        let mut face_slots = Vec::with_capacity(faces.len());
+        for f in faces {
+            let slot = match f.kind {
+                FaceKind::Interior { neighbor, .. } => FaceSparsitySlots::Interior {
+                    k_ii: diag_slot[f.owner],
+                    k_jj: diag_slot[neighbor],
+                    k_ij: find_bsr_slot(&indptr, &indices, f.owner, neighbor)?,
+                    k_ji: find_bsr_slot(&indptr, &indices, neighbor, f.owner)?,
+                },
+                FaceKind::Boundary(_) => FaceSparsitySlots::Boundary {
+                    k_ii: diag_slot[f.owner],
+                },
+            };
+            face_slots.push(slot);
+        }
+        let (t_indptr, t_indices, transpose_perm) =
+            csr_transpose_u32_map(n_cells, n_cells, &indptr, &indices)?;
+        if t_indptr != indptr || t_indices != indices {
+            return Err(SolverErr::InvalidInput(
+                "symmetric mesh pattern transpose mismatch".to_string(),
+            ));
+        }
+        Ok(Self {
+            n_cells,
+            n_faces: faces.len(),
+            indptr,
+            indices,
+            diag_slot,
+            face_slots,
+            transpose_perm,
+        })
+    }
+
+    /// Number of mesh cells covered by this sparsity pattern.
+    #[must_use]
+    pub fn n_cells(&self) -> usize {
+        self.n_cells
+    }
+
+    /// Total non-zero BSR/CSR entries per group.
+    #[must_use]
+    pub fn nnz(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Row pointer array of length `n_cells + 1`.
+    #[must_use]
+    pub fn indptr(&self) -> &[u32] {
+        &self.indptr
+    }
+
+    /// Sorted column index array of length `nnz`.
+    #[must_use]
+    pub fn indices(&self) -> &[u32] {
+        &self.indices
+    }
+
+    fn check_mesh_compat(&self, mesh: &dyn GeometryEngine) -> Result<(), SolverErr> {
+        if mesh.num_cells() != self.n_cells || mesh.faces().len() != self.n_faces {
+            return Err(SolverErr::InvalidInput(format!(
+                "MeshSparsityPattern mismatch: pattern (cells={}, faces={}) vs mesh (cells={}, faces={})",
+                self.n_cells,
+                self.n_faces,
+                mesh.num_cells(),
+                mesh.faces().len()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transpose_bsr(
+        &self,
+        mat: &Bsr2x2MatrixF64,
+    ) -> Result<Bsr2x2MatrixF64, SolverErr> {
+        if u32_to_usize(mat.n_cells) != self.n_cells
+            || mat.indptr.len() != self.indptr.len()
+            || mat.blocks.len() != self.transpose_perm.len()
+        {
+            return Err(SolverErr::InvalidInput(
+                "Bsr2x2MatrixF64 mismatch against MeshSparsityPattern".to_string(),
+            ));
+        }
+        let blocks: Vec<[f64; 4]> = self
+            .transpose_perm
+            .iter()
+            .map(|&k| transpose_block2x2_f64(mat.blocks[k]))
+            .collect();
+        Ok(Bsr2x2MatrixF64 {
+            n_cells: mat.n_cells,
+            indptr: self.indptr.clone(),
+            indices: self.indices.clone(),
+            blocks,
+        })
+    }
+
+    pub(crate) fn transpose_csr(&self, mat: &CsrMatrixF64) -> Result<CsrMatrixF64, SolverErr> {
+        if u32_to_usize(mat.n_rows) != self.n_cells
+            || u32_to_usize(mat.n_cols) != self.n_cells
+            || mat.indptr.len() != self.indptr.len()
+            || mat.values.len() != self.transpose_perm.len()
+        {
+            return Err(SolverErr::InvalidInput(
+                "CsrMatrixF64 mismatch against MeshSparsityPattern".to_string(),
+            ));
+        }
+        let values: Vec<f64> = self.transpose_perm.iter().map(|&k| mat.values[k]).collect();
+        Ok(CsrMatrixF64 {
+            n_rows: mat.n_rows,
+            n_cols: mat.n_cols,
+            indptr: self.indptr.clone(),
+            indices: self.indices.clone(),
+            values,
+        })
+    }
+}
+
+/// Validates mesh graph topology (`C4`) and constructs the symmetric sorted BSR/CSR pattern (`C5`).
+///
+/// # Errors
+/// Returns [`SolverErr`] if topology validation fails, the mesh is empty, or indices exceed `u32::MAX`.
+pub fn build_mesh_bsr_pattern(
+    mesh: &dyn GeometryEngine,
+) -> Result<(Vec<u32>, Vec<u32>), SolverErr> {
+    mesh.validate_topology()?;
+    build_flat_bsr_pattern(mesh.num_cells(), mesh.faces())
 }
 
 fn validate_xs_for_mesh(
@@ -149,7 +395,7 @@ fn validate_xs_for_mesh(
     let ng = xs.n_groups;
     for (i, s0_cell) in xs.sig_s0_cells.iter().enumerate() {
         s0_cell.validate(&format!("MacroXsField cell {i} sig_s0"))?;
-        if s0_cell.n_rows as usize != ng || s0_cell.n_cols as usize != ng {
+        if u32_to_usize(s0_cell.n_rows) != ng || u32_to_usize(s0_cell.n_cols) != ng {
             return Err(SolverErr::InvalidInput(format!(
                 "cell {i} sig_s0 CSR dimensions != {ng}x{ng}"
             )));
@@ -179,60 +425,103 @@ fn validate_xs_for_mesh(
     Ok(())
 }
 
-/// Assembles the symmetric `times-5` scaled within-group 2x2 BSR operator and boundary MMS RHS
-/// for group `group` on any `GeometryEngine`.
-pub fn assemble_within_group_sp3(
+fn validate_face_geom(f: &FaceDescriptor) -> Result<(), SolverErr> {
+    if f.d_owner_cm <= 0.0
+        || !f.d_owner_cm.is_finite()
+        || !f.area_cm2.is_finite()
+        || f.area_cm2 < 0.0
+    {
+        return Err(SolverErr::InvalidInput(
+            "invalid mesh face geometry (area or d_owner_cm)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn assemble_sp3_boundary_face(
+    bc: &BoundaryCond,
+    grp: (usize, usize),
+    geom_xs: (f64, f64, f64, f64),
+    i: usize,
+    diag_blk: &mut [f64; 4],
+    rhs: &mut [f64],
+) -> Result<(), SolverErr> {
+    let (group, ng) = grp;
+    let (area, d_own, d0_i, d2_i) = geom_xs;
+    match bc {
+        BoundaryCond::Albedo(alphas) => {
+            let alpha = *alphas.get(group).ok_or_else(|| {
+                SolverErr::InvalidInput("Albedo vec shorter than n_groups".to_string())
+            })?;
+            let h = marshak_surface_matrix_f64(alpha, d0_i, d2_i, d_own)?;
+            diag_blk[0] += area * h[0][0];
+            diag_blk[1] += area * h[0][1];
+            diag_blk[2] += 5.0 * area * h[1][0];
+            diag_blk[3] += 5.0 * area * h[1][1];
+        }
+        BoundaryCond::DirichletZero => {
+            diag_blk[0] += area * d0_i / d_own;
+            diag_blk[3] += 5.0 * area * d2_i / d_own;
+        }
+        BoundaryCond::MmsFlux(vals) => {
+            let (g0, g2) = if vals.len() == 2 * ng {
+                (vals[2 * group], vals[2 * group + 1])
+            } else if vals.len() == ng {
+                (vals[group], 0.0)
+            } else {
+                return Err(SolverErr::InvalidInput(
+                    "MmsFlux vec length must be n_groups or 2 * n_groups".to_string(),
+                ));
+            };
+            if !g0.is_finite() || !g2.is_finite() {
+                return Err(SolverErr::InvalidInput(
+                    "MmsFlux contains non-finite value".to_string(),
+                ));
+            }
+            let c0 = area * d0_i / d_own;
+            let c2 = 5.0 * area * d2_i / d_own;
+            diag_blk[0] += c0;
+            diag_blk[3] += c2;
+            rhs[2 * i] += c0 * g0;
+            rhs[2 * i + 1] += c2 * g2;
+        }
+    }
+    Ok(())
+}
+
+fn assemble_sp3_faces_with_pattern(
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
     group: usize,
-) -> Result<(Bsr2x2MatrixF64, Vec<f64>), SolverErr> {
-    validate_xs_for_mesh(mesh, xs, group)?;
-    let n_cells = mesh.num_cells();
+    pattern: &MeshSparsityPattern,
+    blocks: &mut [[f64; 4]],
+    rhs: &mut [f64],
+) -> Result<(), SolverErr> {
     let ng = xs.n_groups;
-    let (indptr, indices) = build_mesh_bsr_pattern(mesh)?;
-    let mut blocks = vec![[0.0_f64; 4]; indices.len()];
-    let mut rhs = vec![0.0_f64; 2 * n_cells];
-    let volumes = mesh.cell_volumes();
-    let bz2 = mesh.axial_buckling_sq().unwrap_or(0.0);
-
-    // 1. Volumetric reaction + transverse axial leakage diagonal blocks
-    for (i, &v) in volumes.iter().enumerate().take(n_cells) {
-        let idx = i * ng + group;
-        let sig_t = xs.sig_t[idx];
-        let sig_s0_gg = xs.sig_s0_cells[i].diag_entry(group);
-        let sig_r = sig_t - sig_s0_gg;
-        let sig_t2 = xs.sig_t2[idx];
-        let d0 = xs.d0[idx];
-        let d2 = xs.d2[idx];
-        let k =
-            find_bsr_entry(&indptr, &indices, i, i as u32).expect("C5 guarantees diagonal entry");
-        blocks[k][0] += v * (sig_r + d0 * bz2);
-        blocks[k][1] += -2.0 * v * sig_r;
-        blocks[k][2] += -2.0 * v * sig_r;
-        blocks[k][3] += v * (4.0 * sig_r + 5.0 * sig_t2 + 5.0 * d2 * bz2);
-    }
-
-    // 2. Interior face harmonic diffusion transmissibilities & Marshak/MMS boundaries
-    for f in mesh.faces() {
+    for (f, slot) in mesh.faces().iter().zip(pattern.face_slots.iter()) {
         let i = f.owner;
         let area = f.area_cm2;
         if area == 0.0 {
             continue;
         }
-        if f.d_owner_cm <= 0.0 || !f.d_owner_cm.is_finite() || !area.is_finite() || area < 0.0 {
-            return Err(SolverErr::InvalidInput(
-                "invalid mesh face geometry (area or d_owner_cm)".to_string(),
-            ));
-        }
+        validate_face_geom(f)?;
         let i_idx = i * ng + group;
         let d0_i = xs.d0[i_idx];
         let d2_i = xs.d2[i_idx];
 
-        match &f.kind {
-            FaceKind::Interior {
-                neighbor,
-                d_neighbor_cm,
-            } => {
+        match (&f.kind, *slot) {
+            (
+                FaceKind::Interior {
+                    neighbor,
+                    d_neighbor_cm,
+                },
+                FaceSparsitySlots::Interior {
+                    k_ii,
+                    k_jj,
+                    k_ij,
+                    k_ji,
+                },
+            ) => {
                 let j = *neighbor;
                 let dj = *d_neighbor_cm;
                 if dj <= 0.0 || !dj.is_finite() {
@@ -241,17 +530,8 @@ pub fn assemble_within_group_sp3(
                     ));
                 }
                 let j_idx = j * ng + group;
-                let d0_j = xs.d0[j_idx];
-                let d2_j = xs.d2[j_idx];
-
-                let tau0 = area / (f.d_owner_cm / d0_i + dj / d0_j);
-                let tau2 = area / (f.d_owner_cm / d2_i + dj / d2_j);
-
-                let k_ii = find_bsr_entry(&indptr, &indices, i, i as u32).unwrap();
-                let k_jj = find_bsr_entry(&indptr, &indices, j, j as u32).unwrap();
-                let k_ij = find_bsr_entry(&indptr, &indices, i, j as u32).unwrap();
-                let k_ji = find_bsr_entry(&indptr, &indices, j, i as u32).unwrap();
-
+                let tau0 = area / (f.d_owner_cm / d0_i + dj / xs.d0[j_idx]);
+                let tau2 = area / (f.d_owner_cm / d2_i + dj / xs.d2[j_idx]);
                 blocks[k_ii][0] += tau0;
                 blocks[k_ii][3] += 5.0 * tau2;
                 blocks[k_jj][0] += tau0;
@@ -261,176 +541,341 @@ pub fn assemble_within_group_sp3(
                 blocks[k_ji][0] -= tau0;
                 blocks[k_ji][3] -= 5.0 * tau2;
             }
-            FaceKind::Boundary(bc) => {
-                let k_ii = find_bsr_entry(&indptr, &indices, i, i as u32).unwrap();
-                match bc {
-                    BoundaryCond::Albedo(alphas) => {
-                        let alpha = *alphas.get(group).ok_or_else(|| {
-                            SolverErr::InvalidInput("Albedo vec shorter than n_groups".to_string())
-                        })?;
-                        let h = marshak_surface_matrix_f64(alpha, d0_i, d2_i, f.d_owner_cm)?;
-                        blocks[k_ii][0] += area * h[0][0];
-                        blocks[k_ii][1] += area * h[0][1];
-                        blocks[k_ii][2] += 5.0 * area * h[1][0];
-                        blocks[k_ii][3] += 5.0 * area * h[1][1];
-                    }
-                    BoundaryCond::DirichletZero => {
-                        blocks[k_ii][0] += area * d0_i / f.d_owner_cm;
-                        blocks[k_ii][3] += 5.0 * area * d2_i / f.d_owner_cm;
-                    }
-                    BoundaryCond::MmsFlux(vals) => {
-                        let (g0, g2) = if vals.len() == 2 * ng {
-                            (vals[2 * group], vals[2 * group + 1])
-                        } else if vals.len() == ng {
-                            (vals[group], 0.0)
-                        } else {
-                            return Err(SolverErr::InvalidInput(
-                                "MmsFlux vec length must be n_groups or 2 * n_groups".to_string(),
-                            ));
-                        };
-                        if !g0.is_finite() || !g2.is_finite() {
-                            return Err(SolverErr::InvalidInput(
-                                "MmsFlux contains non-finite value".to_string(),
-                            ));
-                        }
-                        let c0 = area * d0_i / f.d_owner_cm;
-                        let c2 = 5.0 * area * d2_i / f.d_owner_cm;
-                        blocks[k_ii][0] += c0;
-                        blocks[k_ii][3] += c2;
-                        rhs[2 * i] += c0 * g0;
-                        rhs[2 * i + 1] += c2 * g2;
-                    }
-                }
+            (FaceKind::Boundary(bc), FaceSparsitySlots::Boundary { k_ii }) => {
+                assemble_sp3_boundary_face(
+                    bc,
+                    (group, ng),
+                    (area, f.d_owner_cm, d0_i, d2_i),
+                    i,
+                    &mut blocks[k_ii],
+                    rhs,
+                )?;
+            }
+            _ => {
+                return Err(SolverErr::InvalidInput(
+                    "MeshSparsityPattern face kind mismatch".to_string(),
+                ));
             }
         }
     }
-
-    let mat = Bsr2x2MatrixF64 {
-        n_cells: n_cells as u32,
-        indptr,
-        indices,
-        blocks,
-    };
-    mat.validate("within-group SP3")?;
-    Ok((mat, rhs))
+    Ok(())
 }
 
-/// Assembles the symmetric within-group scalar `P1` Diffusion CSR operator and boundary MMS RHS.
-pub fn assemble_within_group_p1(
+/// Assembles the symmetric `times-5` scaled within-group 2x2 BSR operator and boundary MMS RHS
+/// for `group` using a precomputed [`MeshSparsityPattern`].
+///
+/// # Errors
+/// Returns [`SolverErr`] if `pattern`, `mesh`, `xs`, or `group` fail validation or assembly.
+pub fn assemble_within_group_sp3_with_pattern(
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
     group: usize,
-) -> Result<(CsrMatrixF64, Vec<f64>), SolverErr> {
+    pattern: &MeshSparsityPattern,
+) -> Result<(Bsr2x2MatrixF64, Vec<f64>), SolverErr> {
+    pattern.check_mesh_compat(mesh)?;
     validate_xs_for_mesh(mesh, xs, group)?;
-    let n_cells = mesh.num_cells();
+    let n_cells = pattern.n_cells;
     let ng = xs.n_groups;
-    let (indptr, indices) = build_mesh_bsr_pattern(mesh)?;
-    let mut values = vec![0.0_f64; indices.len()];
-    let mut rhs = vec![0.0_f64; n_cells];
+    let mut blocks = vec![[0.0_f64; 4]; pattern.indices.len()];
+    let mut rhs = vec![0.0_f64; 2 * n_cells];
     let volumes = mesh.cell_volumes();
     let bz2 = mesh.axial_buckling_sq().unwrap_or(0.0);
 
-    for (i, &v) in volumes.iter().enumerate().take(n_cells) {
+    for (i, (&v, &k)) in volumes
+        .iter()
+        .zip(pattern.diag_slot.iter())
+        .enumerate()
+        .take(n_cells)
+    {
         let idx = i * ng + group;
         let sig_t = xs.sig_t[idx];
         let sig_s0_gg = xs.sig_s0_cells[i].diag_entry(group);
         let sig_r = sig_t - sig_s0_gg;
+        let sig_t2 = xs.sig_t2[idx];
         let d0 = xs.d0[idx];
-        let k = find_bsr_entry(&indptr, &indices, i, i as u32).unwrap();
-        values[k] += v * (sig_r + d0 * bz2);
+        let d2 = xs.d2[idx];
+        blocks[k][0] += v * (sig_r + d0 * bz2);
+        blocks[k][1] += -2.0 * v * sig_r;
+        blocks[k][2] += -2.0 * v * sig_r;
+        blocks[k][3] += v * (4.0 * sig_r + 5.0 * sig_t2 + 5.0 * d2 * bz2);
     }
 
-    for f in mesh.faces() {
+    assemble_sp3_faces_with_pattern(mesh, xs, group, pattern, &mut blocks, &mut rhs)?;
+    if blocks.iter().any(|b| b.iter().any(|v| !v.is_finite())) {
+        return Err(SolverErr::InvalidInput(
+            "within-group SP3: BSR contains non-finite block entry".to_string(),
+        ));
+    }
+
+    Ok((
+        Bsr2x2MatrixF64 {
+            n_cells: usize_to_u32(n_cells)?,
+            indptr: pattern.indptr.clone(),
+            indices: pattern.indices.clone(),
+            blocks,
+        },
+        rhs,
+    ))
+}
+
+/// Assembles the symmetric `times-5` scaled within-group 2x2 BSR operator and boundary MMS RHS
+/// for group `group` on any `GeometryEngine`.
+///
+/// # Errors
+/// Returns [`SolverErr`] if `mesh`, `xs`, or `group` fail validation or if matrix construction fails.
+pub fn assemble_within_group_sp3(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    group: usize,
+) -> Result<(Bsr2x2MatrixF64, Vec<f64>), SolverErr> {
+    let pattern = MeshSparsityPattern::build(mesh)?;
+    assemble_within_group_sp3_with_pattern(mesh, xs, group, &pattern)
+}
+
+fn assemble_p1_boundary_face(
+    bc: &BoundaryCond,
+    grp: (usize, usize),
+    geom_xs: (f64, f64, f64),
+    i: usize,
+    diag_val: &mut f64,
+    rhs: &mut [f64],
+) -> Result<(), SolverErr> {
+    let (group, ng) = grp;
+    let (area, d_own, d0_i) = geom_xs;
+    match bc {
+        BoundaryCond::Albedo(alphas) => {
+            let alpha = *alphas.get(group).ok_or_else(|| {
+                SolverErr::InvalidInput("Albedo vec shorter than n_groups".to_string())
+            })?;
+            let h00 = marshak_p1_robin_f64(alpha, d0_i, d_own)?;
+            *diag_val += area * h00;
+        }
+        BoundaryCond::DirichletZero => {
+            *diag_val += area * d0_i / d_own;
+        }
+        BoundaryCond::MmsFlux(vals) => {
+            let g0 = if vals.len() == 2 * ng {
+                vals[2 * group]
+            } else if vals.len() == ng {
+                vals[group]
+            } else {
+                return Err(SolverErr::InvalidInput(
+                    "MmsFlux vec length must be n_groups or 2 * n_groups".to_string(),
+                ));
+            };
+            if !g0.is_finite() {
+                return Err(SolverErr::InvalidInput(
+                    "MmsFlux contains non-finite value".to_string(),
+                ));
+            }
+            let c0 = area * d0_i / d_own;
+            *diag_val += c0;
+            rhs[i] += c0 * g0;
+        }
+    }
+    Ok(())
+}
+
+/// Assembles the symmetric within-group scalar `P1` Diffusion CSR operator and boundary MMS RHS
+/// using a precomputed [`MeshSparsityPattern`].
+///
+/// # Errors
+/// Returns [`SolverErr`] if `pattern`, `mesh`, `xs`, or `group` fail validation or assembly.
+pub fn assemble_within_group_p1_with_pattern(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    group: usize,
+    pattern: &MeshSparsityPattern,
+) -> Result<(CsrMatrixF64, Vec<f64>), SolverErr> {
+    pattern.check_mesh_compat(mesh)?;
+    validate_xs_for_mesh(mesh, xs, group)?;
+    let n_cells = pattern.n_cells;
+    let ng = xs.n_groups;
+    let mut values = vec![0.0_f64; pattern.indices.len()];
+    let mut rhs = vec![0.0_f64; n_cells];
+    let volumes = mesh.cell_volumes();
+    let bz2 = mesh.axial_buckling_sq().unwrap_or(0.0);
+
+    for (i, (&v, &k)) in volumes
+        .iter()
+        .zip(pattern.diag_slot.iter())
+        .enumerate()
+        .take(n_cells)
+    {
+        let idx = i * ng + group;
+        let sig_t = xs.sig_t[idx];
+        let sig_s0_gg = xs.sig_s0_cells[i].diag_entry(group);
+        let sig_r = sig_t - sig_s0_gg;
+        values[k] += v * (sig_r + xs.d0[idx] * bz2);
+    }
+
+    for (f, slot) in mesh.faces().iter().zip(pattern.face_slots.iter()) {
         let i = f.owner;
         let area = f.area_cm2;
         if area == 0.0 {
             continue;
         }
-        if f.d_owner_cm <= 0.0 || !f.d_owner_cm.is_finite() || !area.is_finite() || area < 0.0 {
-            return Err(SolverErr::InvalidInput(
-                "invalid mesh face geometry (area or d_owner_cm)".to_string(),
-            ));
-        }
+        validate_face_geom(f)?;
         let d0_i = xs.d0[i * ng + group];
-
-        match &f.kind {
-            FaceKind::Interior {
-                neighbor,
-                d_neighbor_cm,
-            } => {
-                let j = *neighbor;
+        match (&f.kind, *slot) {
+            (
+                FaceKind::Interior {
+                    neighbor,
+                    d_neighbor_cm,
+                },
+                FaceSparsitySlots::Interior {
+                    k_ii,
+                    k_jj,
+                    k_ij,
+                    k_ji,
+                },
+            ) => {
                 let dj = *d_neighbor_cm;
                 if dj <= 0.0 || !dj.is_finite() {
                     return Err(SolverErr::InvalidInput(
                         "invalid interior neighbor distance".to_string(),
                     ));
                 }
-                let d0_j = xs.d0[j * ng + group];
-                let tau0 = area / (f.d_owner_cm / d0_i + dj / d0_j);
-
-                let k_ii = find_bsr_entry(&indptr, &indices, i, i as u32).unwrap();
-                let k_jj = find_bsr_entry(&indptr, &indices, j, j as u32).unwrap();
-                let k_ij = find_bsr_entry(&indptr, &indices, i, j as u32).unwrap();
-                let k_ji = find_bsr_entry(&indptr, &indices, j, i as u32).unwrap();
-
+                let tau0 = area / (f.d_owner_cm / d0_i + dj / xs.d0[(*neighbor) * ng + group]);
                 values[k_ii] += tau0;
                 values[k_jj] += tau0;
                 values[k_ij] -= tau0;
                 values[k_ji] -= tau0;
             }
-            FaceKind::Boundary(bc) => {
-                let k_ii = find_bsr_entry(&indptr, &indices, i, i as u32).unwrap();
-                match bc {
-                    BoundaryCond::Albedo(alphas) => {
-                        let alpha = *alphas.get(group).ok_or_else(|| {
-                            SolverErr::InvalidInput("Albedo vec shorter than n_groups".to_string())
-                        })?;
-                        let h00 = marshak_p1_robin_f64(alpha, d0_i, f.d_owner_cm)?;
-                        values[k_ii] += area * h00;
-                    }
-                    BoundaryCond::DirichletZero => {
-                        values[k_ii] += area * d0_i / f.d_owner_cm;
-                    }
-                    BoundaryCond::MmsFlux(vals) => {
-                        let g0 = if vals.len() == 2 * ng {
-                            vals[2 * group]
-                        } else if vals.len() == ng {
-                            vals[group]
-                        } else {
-                            return Err(SolverErr::InvalidInput(
-                                "MmsFlux vec length must be n_groups or 2 * n_groups".to_string(),
-                            ));
-                        };
-                        if !g0.is_finite() {
-                            return Err(SolverErr::InvalidInput(
-                                "MmsFlux contains non-finite value".to_string(),
-                            ));
-                        }
-                        let c0 = area * d0_i / f.d_owner_cm;
-                        values[k_ii] += c0;
-                        rhs[i] += c0 * g0;
-                    }
-                }
+            (FaceKind::Boundary(bc), FaceSparsitySlots::Boundary { k_ii }) => {
+                assemble_p1_boundary_face(
+                    bc,
+                    (group, ng),
+                    (area, f.d_owner_cm, d0_i),
+                    i,
+                    &mut values[k_ii],
+                    &mut rhs,
+                )?;
+            }
+            _ => {
+                return Err(SolverErr::InvalidInput(
+                    "MeshSparsityPattern face kind mismatch".to_string(),
+                ));
             }
         }
     }
 
-    let mat = CsrMatrixF64 {
-        n_rows: n_cells as u32,
-        n_cols: n_cells as u32,
-        indptr,
-        indices,
-        values,
-    };
-    mat.validate("within-group P1")?;
-    Ok((mat, rhs))
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(SolverErr::InvalidInput(
+            "within-group P1: CSR contains non-finite value".to_string(),
+        ));
+    }
+    let n_cells_u32 = usize_to_u32(n_cells)?;
+    Ok((
+        CsrMatrixF64 {
+            n_rows: n_cells_u32,
+            n_cols: n_cells_u32,
+            indptr: pattern.indptr.clone(),
+            indices: pattern.indices.clone(),
+            values,
+        },
+        rhs,
+    ))
+}
+
+/// Assembles the symmetric within-group scalar `P1` Diffusion CSR operator and boundary MMS RHS.
+///
+/// # Errors
+/// Returns [`SolverErr`] if `mesh`, `xs`, or `group` fail validation or if matrix construction fails.
+pub fn assemble_within_group_p1(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    group: usize,
+) -> Result<(CsrMatrixF64, Vec<f64>), SolverErr> {
+    let pattern = MeshSparsityPattern::build(mesh)?;
+    assemble_within_group_p1_with_pattern(mesh, xs, group, &pattern)
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+struct PcgWork {
+    x: Vec<f64>,
+    r: Vec<f64>,
+    z: Vec<f64>,
+    p: Vec<f64>,
+    ap: Vec<f64>,
+    rz_old: f64,
+    refreshes: u32,
+}
+
+#[derive(Clone, Copy)]
+enum RefreshStatus {
+    Converged,
+    Refreshed,
+    Stagnated,
+}
+
+fn build_sp3_block_jacobi(mat: &Bsr2x2MatrixF64, nc: usize) -> Result<Vec<[f64; 4]>, SolverErr> {
+    let mut inv_diag = Vec::with_capacity(nc);
+    for i in 0..nc {
+        let b = mat.diag_block(i).ok_or_else(|| {
+            SolverErr::InvalidInput(format!("BSR matrix missing diagonal block at cell {i}"))
+        })?;
+        let det = b[0] * b[3] - b[1] * b[2];
+        if !b[0].is_finite() || b[0] <= 0.0 || !det.is_finite() || det <= 0.0 {
+            return Err(SolverErr::NonConverged(format!(
+                "singular or non-SPD 2x2 diagonal block at cell {i}: b00={}, det={det}",
+                b[0]
+            )));
+        }
+        let inv = 1.0 / det;
+        inv_diag.push([b[3] * inv, -b[1] * inv, -b[2] * inv, b[0] * inv]);
+    }
+    Ok(inv_diag)
+}
+
+fn apply_block_jacobi(inv_diag: &[[f64; 4]], r: &[f64], z: &mut [f64]) {
+    for (i, d) in inv_diag.iter().enumerate() {
+        let r0 = r[2 * i];
+        let r1 = r[2 * i + 1];
+        z[2 * i] = d[0] * r0 + d[1] * r1;
+        z[2 * i + 1] = d[2] * r0 + d[3] * r1;
+    }
+}
+
+fn check_or_refresh_sp3(
+    mat: &Bsr2x2MatrixF64,
+    rhs: &[f64],
+    abs_tol: f64,
+    inv_diag: &[[f64; 4]],
+    w: &mut PcgWork,
+) -> Result<RefreshStatus, SolverErr> {
+    mat.matvec(&w.x, &mut w.ap);
+    let mut r_ex = 0.0_f64;
+    for ((ri, &rhs_k), &ap_k) in w.r.iter_mut().zip(rhs).zip(&w.ap) {
+        let rk = rhs_k - ap_k;
+        *ri = rk;
+        r_ex += rk * rk;
+    }
+    if r_ex.sqrt() <= abs_tol {
+        return Ok(RefreshStatus::Converged);
+    }
+    if w.refreshes >= 2 {
+        return Ok(RefreshStatus::Stagnated);
+    }
+    w.refreshes += 1;
+    apply_block_jacobi(inv_diag, &w.r, &mut w.z);
+    w.p.copy_from_slice(&w.z);
+    w.rz_old = dot(&w.r, &w.z);
+    if !w.rz_old.is_finite() || w.rz_old <= 0.0 {
+        return Err(SolverErr::NonConverged(
+            "SP3 PCG preconditioner breakdown after residual refresh".to_string(),
+        ));
+    }
+    Ok(RefreshStatus::Refreshed)
+}
+
 /// Solves a symmetric positive-definite `Bsr2x2MatrixF64` system `A x = rhs` via 2x2 Block-Jacobi PCG.
+///
+/// # Errors
+/// Returns [`SolverErr`] if `mat` or `rhs` fail validation, a diagonal block is non-SPD, or PCG fails to converge.
 pub fn solve_sp3_pcg(
     mat: &Bsr2x2MatrixF64,
     rhs: &[f64],
@@ -438,7 +883,7 @@ pub fn solve_sp3_pcg(
     max_iter: usize,
 ) -> Result<(Vec<f64>, usize), SolverErr> {
     mat.validate("solve_sp3_pcg matrix")?;
-    let nc = mat.n_cells as usize;
+    let nc = u32_to_usize(mat.n_cells);
     let n = 2 * nc;
     if rhs.len() != n {
         return Err(SolverErr::InvalidInput(format!(
@@ -450,30 +895,7 @@ pub fn solve_sp3_pcg(
         return Err(SolverErr::InvalidInput(format!("invalid PCG tol {tol}")));
     }
 
-    // Build exact 2x2 block-diagonal inverses as Jacobi preconditioner
-    let mut inv_diag = Vec::with_capacity(nc);
-    for i in 0..nc {
-        let b = mat.diag_block(i);
-        let det = b[0] * b[3] - b[1] * b[2];
-        if !b[0].is_finite() || b[0] <= 0.0 || !det.is_finite() || det <= 0.0 {
-            return Err(SolverErr::NonConverged(format!(
-                "singular or non-SPD 2x2 diagonal block at cell {i}: b00={}, det={det}",
-                b[0]
-            )));
-        }
-        let inv = 1.0 / det;
-        inv_diag.push([b[3] * inv, -b[1] * inv, -b[2] * inv, b[0] * inv]);
-    }
-
-    let apply_precond = |r: &[f64], z: &mut [f64]| {
-        for (i, d) in inv_diag.iter().enumerate() {
-            let r0 = r[2 * i];
-            let r1 = r[2 * i + 1];
-            z[2 * i] = d[0] * r0 + d[1] * r1;
-            z[2 * i + 1] = d[2] * r0 + d[3] * r1;
-        }
-    };
-
+    let inv_diag = build_sp3_block_jacobi(mat, nc)?;
     let b_norm = dot(rhs, rhs).sqrt();
     if !b_norm.is_finite() {
         return Err(SolverErr::InvalidInput(
@@ -485,96 +907,63 @@ pub fn solve_sp3_pcg(
     }
     let abs_tol = tol * b_norm;
 
-    let mut x = vec![0.0_f64; n];
-    let mut r = rhs.to_vec();
-    let mut z = vec![0.0_f64; n];
-    apply_precond(&r, &mut z);
-    let mut p = z.clone();
-    let mut ap = vec![0.0_f64; n];
-    let mut rz_old = dot(&r, &z);
-    if !rz_old.is_finite() || rz_old <= 0.0 {
+    let mut z0 = vec![0.0_f64; n];
+    apply_block_jacobi(&inv_diag, rhs, &mut z0);
+    let rz_init = dot(rhs, &z0);
+    if !rz_init.is_finite() || rz_init <= 0.0 {
         return Err(SolverErr::NonConverged(
             "SP3 PCG initial preconditioner breakdown".to_string(),
         ));
     }
-    let mut residual_refreshes = 0u32;
+    let mut w = PcgWork {
+        x: vec![0.0_f64; n],
+        r: rhs.to_vec(),
+        p: z0.clone(),
+        z: z0,
+        ap: vec![0.0_f64; n],
+        rz_old: rz_init,
+        refreshes: 0,
+    };
 
     for iter in 0..max_iter {
-        let r_norm = dot(&r, &r).sqrt();
-        if r_norm <= abs_tol {
-            mat.matvec(&x, &mut ap);
-            let mut r_ex = 0.0_f64;
-            for k in 0..n {
-                let rk = rhs[k] - ap[k];
-                r[k] = rk;
-                r_ex += rk * rk;
+        if dot(&w.r, &w.r).sqrt() <= abs_tol {
+            match check_or_refresh_sp3(mat, rhs, abs_tol, &inv_diag, &mut w)? {
+                RefreshStatus::Converged => return Ok((w.x, iter)),
+                RefreshStatus::Refreshed => continue,
+                RefreshStatus::Stagnated => break,
             }
-            if r_ex.sqrt() <= abs_tol || residual_refreshes >= 2 {
-                if r_ex.sqrt() <= abs_tol {
-                    return Ok((x, iter));
-                }
-                break;
-            }
-            residual_refreshes += 1;
-            apply_precond(&r, &mut z);
-            p.copy_from_slice(&z);
-            rz_old = dot(&r, &z);
-            if !rz_old.is_finite() || rz_old <= 0.0 {
-                return Err(SolverErr::NonConverged(
-                    "SP3 PCG preconditioner breakdown after residual refresh".to_string(),
-                ));
-            }
-            continue;
         }
-        mat.matvec(&p, &mut ap);
-        let p_ap = dot(&p, &ap);
+        mat.matvec(&w.p, &mut w.ap);
+        let p_ap = dot(&w.p, &w.ap);
         if !p_ap.is_finite() || p_ap <= 0.0 {
             return Err(SolverErr::NonConverged(format!(
                 "SP3 PCG non-positive curvature p^T A p = {p_ap} at iter {iter}"
             )));
         }
-        let alpha = rz_old / p_ap;
+        let alpha = w.rz_old / p_ap;
         for k in 0..n {
-            x[k] += alpha * p[k];
-            r[k] -= alpha * ap[k];
+            w.x[k] += alpha * w.p[k];
+            w.r[k] -= alpha * w.ap[k];
         }
-        if dot(&r, &r).sqrt() <= abs_tol {
-            mat.matvec(&x, &mut ap);
-            let mut r_ex = 0.0_f64;
-            for k in 0..n {
-                let rk = rhs[k] - ap[k];
-                r[k] = rk;
-                r_ex += rk * rk;
+        if dot(&w.r, &w.r).sqrt() <= abs_tol {
+            match check_or_refresh_sp3(mat, rhs, abs_tol, &inv_diag, &mut w)? {
+                RefreshStatus::Converged => return Ok((w.x, iter + 1)),
+                RefreshStatus::Refreshed => continue,
+                RefreshStatus::Stagnated => break,
             }
-            if r_ex.sqrt() <= abs_tol {
-                return Ok((x, iter + 1));
-            }
-            if residual_refreshes >= 2 {
-                break;
-            }
-            residual_refreshes += 1;
-            apply_precond(&r, &mut z);
-            p.copy_from_slice(&z);
-            rz_old = dot(&r, &z);
-            if !rz_old.is_finite() || rz_old <= 0.0 {
-                return Err(SolverErr::NonConverged(
-                    "SP3 PCG preconditioner breakdown after residual refresh".to_string(),
-                ));
-            }
-            continue;
         }
-        apply_precond(&r, &mut z);
-        let rz_new = dot(&r, &z);
+        apply_block_jacobi(&inv_diag, &w.r, &mut w.z);
+        let rz_new = dot(&w.r, &w.z);
         if !rz_new.is_finite() || rz_new <= 0.0 {
             return Err(SolverErr::NonConverged(
                 "SP3 PCG preconditioner breakdown".to_string(),
             ));
         }
-        let beta = rz_new / rz_old;
+        let beta = rz_new / w.rz_old;
         for k in 0..n {
-            p[k] = z[k] + beta * p[k];
+            w.p[k] = w.z[k] + beta * w.p[k];
         }
-        rz_old = rz_new;
+        w.rz_old = rz_new;
     }
 
     Err(SolverErr::NonConverged(format!(
@@ -582,30 +971,13 @@ pub fn solve_sp3_pcg(
     )))
 }
 
-/// Solves a symmetric positive-definite `CsrMatrixF64` system `A x = rhs` via Jacobi PCG.
-pub fn solve_p1_pcg(
-    mat: &CsrMatrixF64,
-    rhs: &[f64],
-    tol: f64,
-    max_iter: usize,
-) -> Result<(Vec<f64>, usize), SolverErr> {
-    mat.validate("solve_p1_pcg matrix")?;
-    let n = mat.n_rows as usize;
-    if mat.n_cols as usize != n || rhs.len() != n {
-        return Err(SolverErr::InvalidInput(
-            "P1 matrix must be square and match rhs length".to_string(),
-        ));
-    }
-    if !tol.is_finite() || tol <= 0.0 {
-        return Err(SolverErr::InvalidInput(format!("invalid PCG tol {tol}")));
-    }
-
+fn build_p1_jacobi(mat: &CsrMatrixF64, n: usize) -> Result<Vec<f64>, SolverErr> {
     let mut inv_diag = Vec::with_capacity(n);
     for i in 0..n {
         let mut diag = 0.0;
         let (s, e) = csr_row_range(&mat.indptr, i);
         for k in s..e {
-            if mat.indices[k] as usize == i {
+            if u32_to_usize(mat.indices[k]) == i {
                 diag = mat.values[k];
                 break;
             }
@@ -617,7 +989,65 @@ pub fn solve_p1_pcg(
         }
         inv_diag.push(1.0 / diag);
     }
+    Ok(inv_diag)
+}
 
+fn check_or_refresh_p1(
+    mat: &CsrMatrixF64,
+    rhs: &[f64],
+    abs_tol: f64,
+    inv_diag: &[f64],
+    w: &mut PcgWork,
+) -> Result<RefreshStatus, SolverErr> {
+    mat.matvec(&w.x, &mut w.ap);
+    let mut r_ex = 0.0_f64;
+    for ((ri, &rhs_k), &ap_k) in w.r.iter_mut().zip(rhs).zip(&w.ap) {
+        let rk = rhs_k - ap_k;
+        *ri = rk;
+        r_ex += rk * rk;
+    }
+    if r_ex.sqrt() <= abs_tol {
+        return Ok(RefreshStatus::Converged);
+    }
+    if w.refreshes >= 2 {
+        return Ok(RefreshStatus::Stagnated);
+    }
+    w.refreshes += 1;
+    for ((zi, &ri), &inv_d) in w.z.iter_mut().zip(&w.r).zip(inv_diag) {
+        *zi = ri * inv_d;
+    }
+    w.p.copy_from_slice(&w.z);
+    w.rz_old = dot(&w.r, &w.z);
+    if !w.rz_old.is_finite() || w.rz_old <= 0.0 {
+        return Err(SolverErr::NonConverged(
+            "P1 PCG preconditioner breakdown after residual refresh".to_string(),
+        ));
+    }
+    Ok(RefreshStatus::Refreshed)
+}
+
+/// Solves a symmetric positive-definite `CsrMatrixF64` system `A x = rhs` via Jacobi PCG.
+///
+/// # Errors
+/// Returns [`SolverErr`] if `mat` or `rhs` fail validation, a diagonal entry is non-positive, or PCG fails to converge.
+pub fn solve_p1_pcg(
+    mat: &CsrMatrixF64,
+    rhs: &[f64],
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, usize), SolverErr> {
+    mat.validate("solve_p1_pcg matrix")?;
+    let n = u32_to_usize(mat.n_rows);
+    if u32_to_usize(mat.n_cols) != n || rhs.len() != n {
+        return Err(SolverErr::InvalidInput(
+            "P1 matrix must be square and match rhs length".to_string(),
+        ));
+    }
+    if !tol.is_finite() || tol <= 0.0 {
+        return Err(SolverErr::InvalidInput(format!("invalid PCG tol {tol}")));
+    }
+
+    let inv_diag = build_p1_jacobi(mat, n)?;
     let b_norm = dot(rhs, rhs).sqrt();
     if !b_norm.is_finite() {
         return Err(SolverErr::InvalidInput(
@@ -629,100 +1059,64 @@ pub fn solve_p1_pcg(
     }
     let abs_tol = tol * b_norm;
 
-    let mut x = vec![0.0_f64; n];
-    let mut r = rhs.to_vec();
-    let mut z: Vec<f64> = r.iter().zip(&inv_diag).map(|(ri, di)| ri * di).collect();
-    let mut p = z.clone();
-    let mut ap = vec![0.0_f64; n];
-    let mut rz_old = dot(&r, &z);
-    if !rz_old.is_finite() || rz_old <= 0.0 {
+    let z0: Vec<f64> = rhs.iter().zip(&inv_diag).map(|(ri, di)| ri * di).collect();
+    let rz_init = dot(rhs, &z0);
+    if !rz_init.is_finite() || rz_init <= 0.0 {
         return Err(SolverErr::NonConverged(
             "P1 PCG initial preconditioner breakdown".to_string(),
         ));
     }
-    let mut residual_refreshes = 0u32;
+    let mut w = PcgWork {
+        x: vec![0.0_f64; n],
+        r: rhs.to_vec(),
+        p: z0.clone(),
+        z: z0,
+        ap: vec![0.0_f64; n],
+        rz_old: rz_init,
+        refreshes: 0,
+    };
 
     for iter in 0..max_iter {
-        if dot(&r, &r).sqrt() <= abs_tol {
-            mat.matvec(&x, &mut ap);
-            let mut r_ex = 0.0_f64;
-            for k in 0..n {
-                let rk = rhs[k] - ap[k];
-                r[k] = rk;
-                r_ex += rk * rk;
+        if dot(&w.r, &w.r).sqrt() <= abs_tol {
+            match check_or_refresh_p1(mat, rhs, abs_tol, &inv_diag, &mut w)? {
+                RefreshStatus::Converged => return Ok((w.x, iter)),
+                RefreshStatus::Refreshed => continue,
+                RefreshStatus::Stagnated => break,
             }
-            if r_ex.sqrt() <= abs_tol {
-                return Ok((x, iter));
-            }
-            if residual_refreshes >= 2 {
-                break;
-            }
-            residual_refreshes += 1;
-            for k in 0..n {
-                z[k] = r[k] * inv_diag[k];
-            }
-            p.copy_from_slice(&z);
-            rz_old = dot(&r, &z);
-            if !rz_old.is_finite() || rz_old <= 0.0 {
-                return Err(SolverErr::NonConverged(
-                    "P1 PCG preconditioner breakdown after residual refresh".to_string(),
-                ));
-            }
-            continue;
         }
-        mat.matvec(&p, &mut ap);
-        let p_ap = dot(&p, &ap);
+        mat.matvec(&w.p, &mut w.ap);
+        let p_ap = dot(&w.p, &w.ap);
         if !p_ap.is_finite() || p_ap <= 0.0 {
             return Err(SolverErr::NonConverged(format!(
                 "P1 PCG non-positive curvature p^T A p = {p_ap} at iter {iter}"
             )));
         }
-        let alpha = rz_old / p_ap;
+        let alpha = w.rz_old / p_ap;
         for k in 0..n {
-            x[k] += alpha * p[k];
-            r[k] -= alpha * ap[k];
+            w.x[k] += alpha * w.p[k];
+            w.r[k] -= alpha * w.ap[k];
         }
-        if dot(&r, &r).sqrt() <= abs_tol {
-            mat.matvec(&x, &mut ap);
-            let mut r_ex = 0.0_f64;
-            for k in 0..n {
-                let rk = rhs[k] - ap[k];
-                r[k] = rk;
-                r_ex += rk * rk;
+        if dot(&w.r, &w.r).sqrt() <= abs_tol {
+            match check_or_refresh_p1(mat, rhs, abs_tol, &inv_diag, &mut w)? {
+                RefreshStatus::Converged => return Ok((w.x, iter + 1)),
+                RefreshStatus::Refreshed => continue,
+                RefreshStatus::Stagnated => break,
             }
-            if r_ex.sqrt() <= abs_tol {
-                return Ok((x, iter + 1));
-            }
-            if residual_refreshes >= 2 {
-                break;
-            }
-            residual_refreshes += 1;
-            for k in 0..n {
-                z[k] = r[k] * inv_diag[k];
-            }
-            p.copy_from_slice(&z);
-            rz_old = dot(&r, &z);
-            if !rz_old.is_finite() || rz_old <= 0.0 {
-                return Err(SolverErr::NonConverged(
-                    "P1 PCG preconditioner breakdown after residual refresh".to_string(),
-                ));
-            }
-            continue;
         }
-        for k in 0..n {
-            z[k] = r[k] * inv_diag[k];
+        for ((zi, &ri), &inv_d) in w.z.iter_mut().zip(&w.r).zip(&inv_diag) {
+            *zi = ri * inv_d;
         }
-        let rz_new = dot(&r, &z);
+        let rz_new = dot(&w.r, &w.z);
         if !rz_new.is_finite() || rz_new <= 0.0 {
             return Err(SolverErr::NonConverged(
                 "P1 PCG preconditioner breakdown".to_string(),
             ));
         }
-        let beta = rz_new / rz_old;
+        let beta = rz_new / w.rz_old;
         for k in 0..n {
-            p[k] = z[k] + beta * p[k];
+            w.p[k] = w.z[k] + beta * w.p[k];
         }
-        rz_old = rz_new;
+        w.rz_old = rz_new;
     }
 
     Err(SolverErr::NonConverged(format!(
@@ -735,6 +1129,7 @@ mod tests {
     use std::f64::consts::PI;
 
     use atome_data::CsrMatrixF64;
+    use atome_kernel::cast::usize_to_f64;
     use atome_kernel::csr::csr_row_range;
     use atome_mesh::{AxialCoord, Hex2dMesh, HexSubdivision, HexZMesh, RzMesh, hex_ring_coords};
 
@@ -831,13 +1226,13 @@ mod tests {
     }
 
     fn verify_dense_cholesky_spd(mat: &Bsr2x2MatrixF64) {
-        let nc = mat.n_cells as usize;
+        let nc = u32_to_usize(mat.n_cells);
         let n = 2 * nc;
         let mut a = vec![vec![0.0_f64; n]; n];
         for r in 0..nc {
             let (s, e) = csr_row_range(&mat.indptr, r);
             for k in s..e {
-                let c = mat.indices[k] as usize;
+                let c = u32_to_usize(mat.indices[k]);
                 let b = mat.blocks[k];
                 a[2 * r][2 * c] = b[0];
                 a[2 * r][2 * c + 1] = b[1];
@@ -870,8 +1265,8 @@ mod tests {
         // Heterogeneous 3-region RZ grid
         let nr = 6;
         let nz = 6;
-        let r_edges: Vec<f64> = (0..=nr).map(|i| (i as f64) * 5.0).collect();
-        let z_edges: Vec<f64> = (0..=nz).map(|i| (i as f64) * 8.0).collect();
+        let r_edges: Vec<f64> = (0..=nr).map(|i| usize_to_f64(i) * 5.0).collect();
+        let z_edges: Vec<f64> = (0..=nz).map(|i| usize_to_f64(i) * 8.0).collect();
         let mut rz_regs = Vec::with_capacity(nr * nz);
         for iz in 0..nz {
             for ir in 0..nr {
@@ -931,7 +1326,7 @@ mod tests {
         let coords = hex_ring_coords(1);
         let hex_regs: Vec<usize> = coords
             .iter()
-            .map(|c| if c.q == 0 && c.r == 0 { 0 } else { 1 })
+            .map(|c| usize::from(!(c.q == 0 && c.r == 0)))
             .collect();
         let hex = Hex2dMesh::new(
             &coords,
@@ -1116,8 +1511,9 @@ mod tests {
         let mut errs_sp3_2 = Vec::new();
 
         for n in [8_usize, 16, 32, 64] {
-            let r_edges: Vec<f64> = (0..=n).map(|i| (i as f64) * r_max / (n as f64)).collect();
-            let z_edges: Vec<f64> = (0..=n).map(|i| (i as f64) * h_max / (n as f64)).collect();
+            let n_f = usize_to_f64(n);
+            let r_edges: Vec<f64> = (0..=n).map(|i| usize_to_f64(i) * r_max / n_f).collect();
+            let z_edges: Vec<f64> = (0..=n).map(|i| usize_to_f64(i) * h_max / n_f).collect();
             let mut rz = RzMesh::new(
                 r_edges,
                 z_edges,
@@ -1321,7 +1717,8 @@ mod tests {
                 BoundaryCond::DirichletZero,
             )
             .unwrap();
-            let z_edges: Vec<f64> = (0..=nz).map(|i| (i as f64) * h_max / (nz as f64)).collect();
+            let nz_f = usize_to_f64(nz);
+            let z_edges: Vec<f64> = (0..=nz).map(|i| usize_to_f64(i) * h_max / nz_f).collect();
             let mut hz = HexZMesh::new(base, z_edges, None, BoundaryCond::DirichletZero).unwrap();
             for f in hz.faces_mut() {
                 if let FaceKind::Boundary(bc) = &mut f.kind {
@@ -1382,39 +1779,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mms_rz_spatially_varying_d_second_order_with_harmonic_transmissibilities() {
+    fn varying_d_rz_case(n: usize) -> (f64, f64, f64) {
         let r_max = 50.0_f64;
         let h_max = 100.0_f64;
-        let kr = PI / r_max;
-        let kz = PI / h_max;
-        let ar = PI / (2.0 * r_max);
-        let az = PI / h_max;
+        let (kr, kz) = (PI / r_max, PI / h_max);
+        let (ar, az) = (PI / (2.0 * r_max), PI / h_max);
         let (sig_t, sig_s0, sig_t2) = (0.30_f64, 0.25_f64, 0.28_f64);
         let sig_r = sig_t - sig_s0;
 
         let eval_d = |r: f64, z: f64| -> (f64, f64, f64, f64, f64, f64) {
             let m = (kr * r).cos() * (kz * z).cos();
-            let d0 = 1.20 + 0.30 * m;
-            let d2 = 0.75 + 0.20 * m;
             let dm_dr = -kr * (kr * r).sin() * (kz * z).cos();
             let dm_dz = -kz * (kr * r).cos() * (kz * z).sin();
             (
-                d0,
+                1.20 + 0.30 * m,
                 0.30 * dm_dr,
                 0.30 * dm_dz,
-                d2,
+                0.75 + 0.20 * m,
                 0.20 * dm_dr,
                 0.20 * dm_dz,
             )
         };
-
         let eval_exact = |r: f64, z: f64| -> (f64, f64, f64, f64, f64) {
             let (d0, dd0_dr, dd0_dz, d2, dd2_dr, dd2_dz) = eval_d(r, z);
             let cs = (ar * r).cos() * (az * z).sin();
             let phi0 = 1.0 + 0.30 * cs;
             let phi2 = 0.08 * cs;
-
             let dcs_dr = -ar * (ar * r).sin() * (az * z).sin();
             let dcs_dz = az * (ar * r).cos() * (az * z).cos();
             let sinc_term = if r < 1e-12 {
@@ -1424,12 +1814,10 @@ mod tests {
             };
             let neg_lap_cs =
                 (ar * ar * (ar * r).cos() + sinc_term + az * az * (ar * r).cos()) * (az * z).sin();
-
             let neg_div_d0_grad_phi0 =
                 -(dd0_dr * (0.30 * dcs_dr) + dd0_dz * (0.30 * dcs_dz)) + d0 * (0.30 * neg_lap_cs);
             let neg_div_d2_grad_phi2 =
                 -(dd2_dr * (0.08 * dcs_dr) + dd2_dz * (0.08 * dcs_dz)) + d2 * (0.08 * neg_lap_cs);
-
             let q_p1 = neg_div_d0_grad_phi0 + sig_r * phi0;
             let q0_sp3 = neg_div_d0_grad_phi0 + sig_r * (phi0 - 2.0 * phi2);
             let q2_sp3 = 5.0 * neg_div_d2_grad_phi2 + (4.0 * sig_r + 5.0 * sig_t2) * phi2
@@ -1437,70 +1825,74 @@ mod tests {
             (phi0, phi2, q_p1, q0_sp3, q2_sp3)
         };
 
+        let n_f = usize_to_f64(n);
+        let r_edges: Vec<f64> = (0..=n).map(|i| usize_to_f64(i) * r_max / n_f).collect();
+        let z_edges: Vec<f64> = (0..=n).map(|i| usize_to_f64(i) * h_max / n_f).collect();
+        let mut rz = RzMesh::new(
+            r_edges,
+            z_edges,
+            vec![0; n * n],
+            BoundaryCond::DirichletZero,
+        )
+        .unwrap();
+        for f in rz.faces_mut() {
+            if let FaceKind::Boundary(bc) = &mut f.kind {
+                let (p0, p2, _, _, _) = eval_exact(f.center_cm[0], f.center_cm[2]);
+                *bc = BoundaryCond::MmsFlux(vec![p0, p2]);
+            }
+        }
+        let nc = rz.num_cells();
+        let vols = rz.cell_volumes();
+        let cents = rz.cell_centroids();
+        let mut xs = homogeneous_xs(nc, sig_t, sig_s0, sig_t2, 1.0, 1.0);
+        let (mut exact0, mut exact2) = (Vec::with_capacity(nc), Vec::with_capacity(nc));
+        for (i, c) in cents.iter().enumerate() {
+            let (d0_c, _, _, d2_c, _, _) = eval_d(c[0], c[2]);
+            xs.d0[i] = d0_c;
+            xs.sig_tr[i] = 1.0 / (3.0 * d0_c);
+            xs.d2[i] = d2_c;
+            let (p0, p2, _, _, _) = eval_exact(c[0], c[2]);
+            exact0.push(p0);
+            exact2.push(p2);
+        }
+
+        let (op_p1, mut rhs_p1) =
+            assemble_within_group(TransportMode::DiffusionP1, &rz, &xs, 0).unwrap();
+        for (i, c) in cents.iter().enumerate() {
+            rhs_p1[i] += vols[i] * eval_exact(c[0], c[2]).2;
+        }
+        let (sol_p1, _) =
+            solve_within_group_pcg(TransportMode::DiffusionP1, &op_p1, &rhs_p1, 1e-13, 10_000)
+                .unwrap();
+        let err_p1 = l2_rel_error_p1(vols, &sol_p1, &exact0);
+
+        let (op_sp3, mut rhs_sp3) =
+            assemble_within_group(TransportMode::TransportSp3, &rz, &xs, 0).unwrap();
+        for (i, c) in cents.iter().enumerate() {
+            let (_, _, _, q0, q2) = eval_exact(c[0], c[2]);
+            rhs_sp3[2 * i] += vols[i] * q0;
+            rhs_sp3[2 * i + 1] += vols[i] * q2;
+        }
+        let (sol_sp3, _) = solve_within_group_pcg(
+            TransportMode::TransportSp3,
+            &op_sp3,
+            &rhs_sp3,
+            1e-13,
+            10_000,
+        )
+        .unwrap();
+        let (e0, e2) = l2_rel_errors_sp3(vols, &sol_sp3, &exact0, &exact2);
+        (err_p1, e0, e2)
+    }
+
+    #[test]
+    fn mms_rz_spatially_varying_d_second_order_with_harmonic_transmissibilities() {
         let mut errs_p1 = Vec::new();
         let mut errs_sp3_0 = Vec::new();
         let mut errs_sp3_2 = Vec::new();
-
         for n in [8_usize, 16, 32, 64] {
-            let r_edges: Vec<f64> = (0..=n).map(|i| (i as f64) * r_max / (n as f64)).collect();
-            let z_edges: Vec<f64> = (0..=n).map(|i| (i as f64) * h_max / (n as f64)).collect();
-            let mut rz = RzMesh::new(
-                r_edges,
-                z_edges,
-                vec![0; n * n],
-                BoundaryCond::DirichletZero,
-            )
-            .unwrap();
-            for f in rz.faces_mut() {
-                if let FaceKind::Boundary(bc) = &mut f.kind {
-                    let (p0, p2, _, _, _) = eval_exact(f.center_cm[0], f.center_cm[2]);
-                    *bc = BoundaryCond::MmsFlux(vec![p0, p2]);
-                }
-            }
-            let nc = rz.num_cells();
-            let vols = rz.cell_volumes();
-            let cents = rz.cell_centroids();
-
-            let mut xs = homogeneous_xs(nc, sig_t, sig_s0, sig_t2, 1.0, 1.0);
-            let mut exact0 = Vec::with_capacity(nc);
-            let mut exact2 = Vec::with_capacity(nc);
-            for (i, c) in cents.iter().enumerate() {
-                let (d0_c, _, _, d2_c, _, _) = eval_d(c[0], c[2]);
-                xs.d0[i] = d0_c;
-                xs.sig_tr[i] = 1.0 / (3.0 * d0_c);
-                xs.d2[i] = d2_c;
-                let (p0, p2, _, _, _) = eval_exact(c[0], c[2]);
-                exact0.push(p0);
-                exact2.push(p2);
-            }
-
-            let (op_p1, mut rhs_p1) =
-                assemble_within_group(TransportMode::DiffusionP1, &rz, &xs, 0).unwrap();
-            for (i, c) in cents.iter().enumerate() {
-                let (_, _, q_p1, _, _) = eval_exact(c[0], c[2]);
-                rhs_p1[i] += vols[i] * q_p1;
-            }
-            let (sol_p1, _) =
-                solve_within_group_pcg(TransportMode::DiffusionP1, &op_p1, &rhs_p1, 1e-13, 10_000)
-                    .unwrap();
-            errs_p1.push(l2_rel_error_p1(vols, &sol_p1, &exact0));
-
-            let (op_sp3, mut rhs_sp3) =
-                assemble_within_group(TransportMode::TransportSp3, &rz, &xs, 0).unwrap();
-            for (i, c) in cents.iter().enumerate() {
-                let (_, _, _, q0, q2) = eval_exact(c[0], c[2]);
-                rhs_sp3[2 * i] += vols[i] * q0;
-                rhs_sp3[2 * i + 1] += vols[i] * q2;
-            }
-            let (sol_sp3, _) = solve_within_group_pcg(
-                TransportMode::TransportSp3,
-                &op_sp3,
-                &rhs_sp3,
-                1e-13,
-                10_000,
-            )
-            .unwrap();
-            let (e0, e2) = l2_rel_errors_sp3(vols, &sol_sp3, &exact0, &exact2);
+            let (ep1, e0, e2) = varying_d_rz_case(n);
+            errs_p1.push(ep1);
             errs_sp3_0.push(e0);
             errs_sp3_2.push(e2);
         }
@@ -1579,9 +1971,8 @@ mod tests {
         let mut errs_p1 = Vec::new();
         let mut errs_sp3 = Vec::new();
         for nz in [16usize, 32, 64, 128] {
-            let z_edges: Vec<f64> = (0..=nz)
-                .map(|i| h_slab * (i as f64) / (nz as f64))
-                .collect();
+            let nz_f = usize_to_f64(nz);
+            let z_edges: Vec<f64> = (0..=nz).map(|i| h_slab * usize_to_f64(i) / nz_f).collect();
             let mut mesh = RzMesh::new(
                 vec![0.0, r_slab],
                 z_edges,
@@ -1687,8 +2078,9 @@ mod tests {
         let mut errs_p1 = Vec::new();
         let mut errs_sp3 = Vec::new();
         for nz in [16usize, 32, 64, 128] {
+            let nz_f = usize_to_f64(nz);
             let z_edges: Vec<f64> = (0..=nz)
-                .map(|i| -1.0 + 2.0 * (i as f64) / (nz as f64))
+                .map(|i| -1.0 + 2.0 * usize_to_f64(i) / nz_f)
                 .collect();
             let mut mesh = RzMesh::new(
                 vec![0.0, r_slab],
@@ -1760,5 +2152,80 @@ mod tests {
             order_sp3 >= 1.95,
             "Step-D SP3 order {order_sp3} < 1.95 ({errs_sp3:?})"
         );
+    }
+
+    #[test]
+    fn mesh_sparsity_pattern_assembly_and_expansion_match_direct() {
+        let (nr, nz) = (6usize, 8usize);
+        let r_edges: Vec<f64> = (0..=nr).map(|i| usize_to_f64(i) * 5.0).collect();
+        let z_edges: Vec<f64> = (0..=nz).map(|i| usize_to_f64(i) * 10.0).collect();
+        let regs: Vec<usize> = (0..(nr * nz)).map(|c| c % 2).collect();
+        let mut mesh = RzMesh::new(
+            r_edges,
+            z_edges,
+            regs.clone(),
+            BoundaryCond::Albedo(vec![0.15]),
+        )
+        .unwrap();
+
+        let nc = mesh.num_cells();
+        let mut xs = homogeneous_xs(nc, 0.30, 0.24, 0.27, 1.5, 0.65);
+        for (i, &reg) in regs.iter().enumerate() {
+            if reg == 1 {
+                xs.sig_t[i] = 0.24;
+                xs.d0[i] = 1.9;
+                xs.d2[i] = 0.85;
+                xs.sig_tr[i] = 1.0 / (3.0 * xs.d0[i]);
+                xs.sig_t2[i] = 0.22;
+                xs.sig_s0_cells[i].values[0] = 0.19;
+            }
+        }
+
+        let pattern = MeshSparsityPattern::build(&mesh).unwrap();
+        let (mat_pat, rhs_pat) =
+            assemble_within_group_sp3_with_pattern(&mesh, &xs, 0, &pattern).unwrap();
+        let (mat_dir, rhs_dir) = assemble_within_group_sp3(&mesh, &xs, 0).unwrap();
+        assert_eq!(mat_pat, mat_dir);
+        assert_eq!(rhs_pat, rhs_dir);
+
+        let (p1_pat, p1_rhs_pat) =
+            assemble_within_group_p1_with_pattern(&mesh, &xs, 0, &pattern).unwrap();
+        let (p1_dir, p1_rhs_dir) = assemble_within_group_p1(&mesh, &xs, 0).unwrap();
+        assert_eq!(p1_pat, p1_dir);
+        assert_eq!(p1_rhs_pat, p1_rhs_dir);
+
+        let mut asym = mat_pat.clone();
+        for (k, blk) in asym.blocks.iter_mut().enumerate() {
+            blk[1] += 1.0e-3 * usize_to_f64((k % 5) + 1);
+            blk[2] -= 2.0e-3 * usize_to_f64((k % 3) + 1);
+        }
+        let asym_t = pattern.transpose_bsr(&asym).unwrap();
+        let x: Vec<f64> = (0..2 * nc).map(|i| 0.5 + 0.03 * usize_to_f64(i)).collect();
+        let y: Vec<f64> = (0..2 * nc)
+            .map(|i| 1.0 - 0.02 * usize_to_f64(i % 13))
+            .collect();
+        let (mut ax, mut aty) = (vec![0.0; 2 * nc], vec![0.0; 2 * nc]);
+        asym.matvec(&x, &mut ax);
+        asym_t.matvec(&y, &mut aty);
+        let lhs: f64 = y.iter().zip(&ax).map(|(a, b)| a * b).sum();
+        let rhs: f64 = x.iter().zip(&aty).map(|(a, b)| a * b).sum();
+        let rel_err = (lhs - rhs).abs() / lhs.abs().max(1.0);
+        assert!(
+            rel_err < 1e-14,
+            "transpose dot mismatch: {lhs} vs {rhs} (rel={rel_err})"
+        );
+
+        mesh.apply_expansion(0.008, &vec![0.012; nz]).unwrap();
+        let (mat_exp_pat, rhs_exp_pat) =
+            assemble_within_group_sp3_with_pattern(&mesh, &xs, 0, &pattern).unwrap();
+        let (mat_exp_dir, rhs_exp_dir) = assemble_within_group_sp3(&mesh, &xs, 0).unwrap();
+        assert_eq!(mat_exp_pat, mat_exp_dir);
+        assert_eq!(rhs_exp_pat, rhs_exp_dir);
+
+        let (p1_exp_pat, p1_exp_rhs_pat) =
+            assemble_within_group_p1_with_pattern(&mesh, &xs, 0, &pattern).unwrap();
+        let (p1_exp_dir, p1_exp_rhs_dir) = assemble_within_group_p1(&mesh, &xs, 0).unwrap();
+        assert_eq!(p1_exp_pat, p1_exp_dir);
+        assert_eq!(p1_exp_rhs_pat, p1_exp_rhs_dir);
     }
 }

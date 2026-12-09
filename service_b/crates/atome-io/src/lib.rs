@@ -14,6 +14,7 @@ use atome_data::{
     Manifest, NuclearDataBundle, NuclideData, SolverErr, TransmutationBranching,
     encode_strictly_ascending_f64_keys,
 };
+use atome_kernel::cast::{usize_to_u32, usize_to_u64};
 use atome_kernel::zai::{is_lfp_zai, zai_decode_checked};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -97,7 +98,7 @@ fn sha256_file_with_identity(path: &Path) -> Result<(String, File, FileIdentity)
     })?;
     let id_before = capture_file_identity(&f, path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0_u8; 65_536];
+    let mut buf = vec![0_u8; 65_536];
     loop {
         let n = f.read(&mut buf).map_err(|e| {
             SolverErr::InvalidInput(format!(
@@ -261,21 +262,17 @@ fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
     })
 }
 
-/// Loads, cryptographically verifies (`bundle_sha256`), normalizes, and validates a
-/// `NuclearDataBundle` v1.0 directory (`manifest.json` + `bundle.h5`).
-pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
-    let manifest_path = bundle_dir.join("manifest.json");
-    let h5_path = bundle_dir.join("bundle.h5");
-
+fn load_and_verify_manifest(manifest_path: &Path) -> Result<Manifest, SolverErr> {
     let mut manifest_bytes = Vec::new();
-    let manifest_file = File::open(&manifest_path).map_err(|e| {
+    let manifest_file = File::open(manifest_path).map_err(|e| {
         SolverErr::InvalidInput(format!(
             "failed to read manifest '{}': {e}",
             manifest_path.display()
         ))
     })?;
+    let max_bytes_u64 = usize_to_u64(MAX_MANIFEST_BYTES)?;
     manifest_file
-        .take((MAX_MANIFEST_BYTES as u64) + 1)
+        .take(max_bytes_u64 + 1)
         .read_to_end(&mut manifest_bytes)
         .map_err(|e| {
             SolverErr::InvalidInput(format!(
@@ -290,17 +287,17 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
     }
     let raw_manifest: ManifestJson = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| SolverErr::InvalidInput(format!("failed to parse manifest.json: {e}")))?;
-    let manifest = normalize_manifest(raw_manifest)?;
+    normalize_manifest(raw_manifest)
+}
 
-    let (actual_sha, h5_os_file, hashed_id) = sha256_file_with_identity(&h5_path)?;
-    if actual_sha != manifest.bundle_sha256 {
+fn open_verified_hdf5(h5_path: &Path, expected_sha: &str) -> Result<Hdf5File, SolverErr> {
+    let (actual_sha, h5_os_file, hashed_id) = sha256_file_with_identity(h5_path)?;
+    if actual_sha != expected_sha {
         return Err(SolverErr::IntegrityError(format!(
-            "bundle.h5 SHA-256 mismatch: expected {}, got {actual_sha}",
-            manifest.bundle_sha256
+            "bundle.h5 SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
         )));
     }
-
-    let h5 = Hdf5File::open_readonly(&h5_path)?;
+    let h5 = Hdf5File::open_readonly(h5_path)?;
     let (h5_dev, h5_ino, h5_size) = h5.fstat_identity()?;
     #[cfg(unix)]
     if h5_dev != hashed_id.dev || h5_ino != hashed_id.ino || h5_size != hashed_id.len {
@@ -318,22 +315,20 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
             ));
         }
     }
-    let after_open_id = capture_file_identity(&h5_os_file, &h5_path)?;
+    let after_open_id = capture_file_identity(&h5_os_file, h5_path)?;
     if after_open_id != hashed_id {
         return Err(SolverErr::IntegrityError(
             "bundle.h5 TOCTOU mismatch: file modified during open".to_string(),
         ));
     }
-    drop(h5_os_file);
+    Ok(h5)
+}
 
-    let g = manifest.num_groups;
-    let n_reg = manifest.region_ids.len();
-    let n_rx = manifest.rx_names.len();
-    let n_rx_ss = manifest.rx_ss_names.len();
-    let n_t = manifest.temperature_grid_k.len();
-    let n_s0 = manifest.sigma0_grid_b_asc.len();
-    let i_del = manifest.delayed_group_count;
-
+fn load_core_metadata(
+    h5: &Hdf5File,
+    n_reg: usize,
+    g: usize,
+) -> Result<(Vec<f64>, EscapeXsMetadata, DecayHeatMetadata), SolverErr> {
     let inv_velocity_s_per_cm =
         h5.read_f64_shaped("/metadata/inv_velocity_s_per_cm", &[n_reg, g])?;
 
@@ -360,188 +355,212 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
         alpha_h,
         lambda_h_s_inv,
     };
+    Ok((inv_velocity_s_per_cm, escape_xs, decay_heat))
+}
 
-    let mut nuclides = Vec::with_capacity(manifest.nuclide_zais.len());
-    for &zai_expected in &manifest.nuclide_zais {
-        let prefix = nuclide_hdf5_prefix(zai_expected)?;
-        let zai = h5.read_u32_scalar(&format!("{prefix}/scalars/zai"))?;
-        if zai != zai_expected {
+fn load_nuclide_branching(
+    h5: &Hdf5File,
+    prefix: &str,
+    g: usize,
+) -> Result<(DecayBranching, TransmutationBranching, FissionYields), SolverErr> {
+    let db_mode_p = format!("{prefix}/decay_branching/mode_id");
+    let db_tgt_p = format!("{prefix}/decay_branching/target_zais");
+    let db_br_p = format!("{prefix}/decay_branching/branching_ratios");
+    let has_db = h5.exists(&db_mode_p)? || h5.exists(&db_tgt_p)? || h5.exists(&db_br_p)?;
+    let decay_branching = if has_db {
+        let (kd_shape, mode_id) = h5.read_u8_vec(&db_mode_p)?;
+        if kd_shape.len() != 1 {
             return Err(SolverErr::InvalidInput(format!(
-                "nuclide scalar ZAI {zai} != manifest {zai_expected}"
+                "{db_mode_p} expected 1D shape, got {kd_shape:?}"
             )));
         }
-        let atomic_mass_amu = h5.read_f64_scalar(&format!("{prefix}/scalars/atomic_mass_amu"))?;
-        let decay_lambda_s_inv =
-            h5.read_f64_scalar(&format!("{prefix}/scalars/decay_lambda_s_inv"))?;
-        let lambda_sf_s_inv = h5.read_f64_scalar(&format!("{prefix}/scalars/lambda_sf_s_inv"))?;
-        let kappa_prompt_j =
-            h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_prompt_ev"))? * EV_TO_JOULE;
-        let kappa_decay_j =
-            h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_decay_ev"))? * EV_TO_JOULE;
-        let kappa_capture_j =
-            h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_capture_ev"))? * EV_TO_JOULE;
-
-        let db_mode_p = format!("{prefix}/decay_branching/mode_id");
-        let db_tgt_p = format!("{prefix}/decay_branching/target_zais");
-        let db_br_p = format!("{prefix}/decay_branching/branching_ratios");
-        let has_db = h5.exists(&db_mode_p)? || h5.exists(&db_tgt_p)? || h5.exists(&db_br_p)?;
-        let decay_branching = if has_db {
-            let (kd_shape, mode_id) = h5.read_u8_vec(&db_mode_p)?;
-            if kd_shape.len() != 1 {
-                return Err(SolverErr::InvalidInput(format!(
-                    "{db_mode_p} expected 1D shape, got {kd_shape:?}"
-                )));
-            }
-            DecayBranching {
-                mode_id,
-                target_zais: h5.read_u32_shaped(&db_tgt_p, &kd_shape)?,
-                branching_ratios: h5.read_f64_shaped(&db_br_p, &kd_shape)?,
-            }
-        } else {
-            DecayBranching {
-                mode_id: Vec::new(),
-                target_zais: Vec::new(),
-                branching_ratios: Vec::new(),
-            }
-        };
-
-        let tb_rx_p = format!("{prefix}/transmutation_branching/rx_id");
-        let tb_tgt_p = format!("{prefix}/transmutation_branching/target_zais");
-        let tb_iso_p = format!("{prefix}/transmutation_branching/isomeric_ratios");
-        let has_tb = h5.exists(&tb_rx_p)? || h5.exists(&tb_tgt_p)? || h5.exists(&tb_iso_p)?;
-        let transmutation_branching = if has_tb {
-            let (kt_shape, rx_id) = h5.read_u8_vec(&tb_rx_p)?;
-            if kt_shape.len() != 1 {
-                return Err(SolverErr::InvalidInput(format!(
-                    "{tb_rx_p} expected 1D shape, got {kt_shape:?}"
-                )));
-            }
-            let kt = kt_shape[0];
-            TransmutationBranching {
-                rx_id,
-                target_zais: h5.read_u32_shaped(&tb_tgt_p, &[kt])?,
-                isomeric_ratios: h5.read_f64_shaped(&tb_iso_p, &[kt, g])?,
-            }
-        } else {
-            TransmutationBranching {
-                rx_id: Vec::new(),
-                target_zais: Vec::new(),
-                isomeric_ratios: Vec::new(),
-            }
-        };
-
-        let fy_ne_p = format!("{prefix}/fission_yields/incident_energies_ev");
-        let fy_ky_p = format!("{prefix}/fission_yields/product_zais");
-        let fy_ind_p = format!("{prefix}/fission_yields/indep_yields");
-        let fy_cum_p = format!("{prefix}/fission_yields/cum_yields");
-        let has_nf_yields = h5.exists(&fy_ne_p)?
-            || h5.exists(&fy_ky_p)?
-            || h5.exists(&fy_ind_p)?
-            || h5.exists(&fy_cum_p)?;
-        let (incident_energies_ev, product_zais, indep_yields, cum_yields) = if has_nf_yields {
-            let (ne_shape, incident_energies_ev) = h5.read_f64_vec(&fy_ne_p)?;
-            let (ky_shape, product_zais) = h5.read_u32_vec(&fy_ky_p)?;
-            if ne_shape.len() != 1 || ky_shape.len() != 1 {
-                return Err(SolverErr::InvalidInput(format!(
-                    "{prefix}/fission_yields expected 1D axes, got ne={ne_shape:?}, ky={ky_shape:?}"
-                )));
-            }
-            let ne = ne_shape[0];
-            let ky = ky_shape[0];
-            let indep_yields = h5.read_f64_shaped(&fy_ind_p, &[ne, ky])?;
-            let cum_yields = h5.read_f64_shaped(&fy_cum_p, &[ne, ky])?;
-            (incident_energies_ev, product_zais, indep_yields, cum_yields)
-        } else {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        };
-
-        // Decoupled from neutron-induced product_zais so SF-only nuclides load cleanly!
-        let sf_z_p = format!("{prefix}/fission_yields/sf_product_zais");
-        let sf_y_p = format!("{prefix}/fission_yields/sf_yields");
-        let has_sf_yields = h5.exists(&sf_z_p)? || h5.exists(&sf_y_p)?;
-        let (sf_product_zais, sf_yields) = if has_sf_yields {
-            let (ksf_shape, sf_product_zais) = h5.read_u32_vec(&sf_z_p)?;
-            if ksf_shape.len() != 1 {
-                return Err(SolverErr::InvalidInput(format!(
-                    "{sf_z_p} expected 1D shape, got {ksf_shape:?}"
-                )));
-            }
-            let sf_yields = h5.read_f64_shaped(&sf_y_p, &ksf_shape)?;
-            (sf_product_zais, sf_yields)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        let fission_yields = FissionYields {
-            incident_energies_ev,
-            product_zais,
-            indep_yields,
-            cum_yields,
-            sf_product_zais,
-            sf_yields,
-        };
-
-        let sigma_inf = h5.read_f64_shaped(&format!("{prefix}/sigma_inf"), &[n_rx, g])?;
-        let f_factors_raw =
-            h5.read_f64_shaped(&format!("{prefix}/f_factors"), &[n_rx_ss, n_t, n_s0, g])?;
-        let f_factors = if manifest.sigma0_was_reversed {
-            flip_s0_axis(&f_factors_raw, n_rx_ss, n_t, n_s0, g)?
-        } else {
-            f_factors_raw
-        };
-
-        let mut scatter_l = Vec::with_capacity(manifest.legendre_order_max + 1);
-        for l in 0..=manifest.legendre_order_max {
-            let indptr = h5.read_u32_shaped(&format!("{prefix}/scatter_l{l}/indptr"), &[g + 1])?;
-            let (nnz_shape, indices) =
-                h5.read_u32_vec(&format!("{prefix}/scatter_l{l}/indices"))?;
-            if nnz_shape.len() != 1 {
-                return Err(SolverErr::InvalidInput(format!(
-                    "{prefix}/scatter_l{l}/indices expected 1D shape, got {nnz_shape:?}"
-                )));
-            }
-            let values =
-                h5.read_f64_shaped(&format!("{prefix}/scatter_l{l}/values"), &nnz_shape)?;
-            scatter_l.push(CsrMatrixF64 {
-                n_rows: g as u32,
-                n_cols: g as u32,
-                indptr,
-                indices,
-                values,
-            });
+        DecayBranching {
+            mode_id,
+            target_zais: h5.read_u32_shaped(&db_tgt_p, &kd_shape)?,
+            branching_ratios: h5.read_f64_shaped(&db_br_p, &kd_shape)?,
         }
+    } else {
+        DecayBranching {
+            mode_id: Vec::new(),
+            target_zais: Vec::new(),
+            branching_ratios: Vec::new(),
+        }
+    };
 
-        let chi_prompt =
-            h5.read_f64_shaped(&format!("{prefix}/fission_spectra/chi_prompt"), &[g])?;
-        let chi_delayed = h5.read_f64_shaped(
-            &format!("{prefix}/fission_spectra/chi_delayed"),
-            &[i_del, g],
-        )?;
-        let nu_prompt = h5.read_f64_shaped(&format!("{prefix}/fission_spectra/nu_prompt"), &[g])?;
-        let nu_delayed =
-            h5.read_f64_shaped(&format!("{prefix}/fission_spectra/nu_delayed"), &[i_del, g])?;
+    let tb_rx_p = format!("{prefix}/transmutation_branching/rx_id");
+    let tb_tgt_p = format!("{prefix}/transmutation_branching/target_zais");
+    let tb_iso_p = format!("{prefix}/transmutation_branching/isomeric_ratios");
+    let has_tb = h5.exists(&tb_rx_p)? || h5.exists(&tb_tgt_p)? || h5.exists(&tb_iso_p)?;
+    let transmutation_branching = if has_tb {
+        let (kt_shape, rx_id) = h5.read_u8_vec(&tb_rx_p)?;
+        if kt_shape.len() != 1 {
+            return Err(SolverErr::InvalidInput(format!(
+                "{tb_rx_p} expected 1D shape, got {kt_shape:?}"
+            )));
+        }
+        let kt = kt_shape[0];
+        TransmutationBranching {
+            rx_id,
+            target_zais: h5.read_u32_shaped(&tb_tgt_p, &[kt])?,
+            isomeric_ratios: h5.read_f64_shaped(&tb_iso_p, &[kt, g])?,
+        }
+    } else {
+        TransmutationBranching {
+            rx_id: Vec::new(),
+            target_zais: Vec::new(),
+            isomeric_ratios: Vec::new(),
+        }
+    };
 
-        nuclides.push(NuclideData {
-            zai,
-            atomic_mass_amu,
-            decay_lambda_s_inv,
-            lambda_sf_s_inv,
-            kappa_prompt_j,
-            kappa_decay_j,
-            kappa_capture_j,
-            sigma_inf,
-            f_factors,
-            scatter_l,
-            chi_prompt,
-            chi_delayed,
-            nu_prompt,
-            nu_delayed,
-            decay_branching,
-            transmutation_branching,
-            fission_yields,
+    let fy_ne_p = format!("{prefix}/fission_yields/incident_energies_ev");
+    let fy_ky_p = format!("{prefix}/fission_yields/product_zais");
+    let fy_ind_p = format!("{prefix}/fission_yields/indep_yields");
+    let fy_cum_p = format!("{prefix}/fission_yields/cum_yields");
+    let has_nf_yields = h5.exists(&fy_ne_p)?
+        || h5.exists(&fy_ky_p)?
+        || h5.exists(&fy_ind_p)?
+        || h5.exists(&fy_cum_p)?;
+    let (incident_energies_ev, product_zais, indep_yields, cum_yields) = if has_nf_yields {
+        let (ne_shape, incident_energies_ev) = h5.read_f64_vec(&fy_ne_p)?;
+        let (ky_shape, product_zais) = h5.read_u32_vec(&fy_ky_p)?;
+        if ne_shape.len() != 1 || ky_shape.len() != 1 {
+            return Err(SolverErr::InvalidInput(format!(
+                "{prefix}/fission_yields expected 1D axes, got ne={ne_shape:?}, ky={ky_shape:?}"
+            )));
+        }
+        let ne = ne_shape[0];
+        let ky = ky_shape[0];
+        let indep_yields = h5.read_f64_shaped(&fy_ind_p, &[ne, ky])?;
+        let cum_yields = h5.read_f64_shaped(&fy_cum_p, &[ne, ky])?;
+        (incident_energies_ev, product_zais, indep_yields, cum_yields)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let sf_z_p = format!("{prefix}/fission_yields/sf_product_zais");
+    let sf_y_p = format!("{prefix}/fission_yields/sf_yields");
+    let has_sf_yields = h5.exists(&sf_z_p)? || h5.exists(&sf_y_p)?;
+    let (sf_product_zais, sf_yields) = if has_sf_yields {
+        let (ksf_shape, sf_product_zais) = h5.read_u32_vec(&sf_z_p)?;
+        if ksf_shape.len() != 1 {
+            return Err(SolverErr::InvalidInput(format!(
+                "{sf_z_p} expected 1D shape, got {ksf_shape:?}"
+            )));
+        }
+        let sf_yields = h5.read_f64_shaped(&sf_y_p, &ksf_shape)?;
+        (sf_product_zais, sf_yields)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let fission_yields = FissionYields {
+        incident_energies_ev,
+        product_zais,
+        indep_yields,
+        cum_yields,
+        sf_product_zais,
+        sf_yields,
+    };
+    Ok((decay_branching, transmutation_branching, fission_yields))
+}
+
+fn load_nuclide_record(
+    h5: &Hdf5File,
+    manifest: &Manifest,
+    zai_expected: u32,
+) -> Result<NuclideData, SolverErr> {
+    let g = manifest.num_groups;
+    let n_rx = manifest.rx_names.len();
+    let n_rx_ss = manifest.rx_ss_names.len();
+    let n_t = manifest.temperature_grid_k.len();
+    let n_s0 = manifest.sigma0_grid_b_asc.len();
+    let i_del = manifest.delayed_group_count;
+
+    let prefix = nuclide_hdf5_prefix(zai_expected)?;
+    let zai = h5.read_u32_scalar(&format!("{prefix}/scalars/zai"))?;
+    if zai != zai_expected {
+        return Err(SolverErr::InvalidInput(format!(
+            "nuclide scalar ZAI {zai} != manifest {zai_expected}"
+        )));
+    }
+    let atomic_mass_amu = h5.read_f64_scalar(&format!("{prefix}/scalars/atomic_mass_amu"))?;
+    let decay_lambda_s_inv = h5.read_f64_scalar(&format!("{prefix}/scalars/decay_lambda_s_inv"))?;
+    let lambda_sf_s_inv = h5.read_f64_scalar(&format!("{prefix}/scalars/lambda_sf_s_inv"))?;
+    let kappa_prompt_j =
+        h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_prompt_ev"))? * EV_TO_JOULE;
+    let kappa_decay_j =
+        h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_decay_ev"))? * EV_TO_JOULE;
+    let kappa_capture_j =
+        h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_capture_ev"))? * EV_TO_JOULE;
+
+    let (decay_branching, transmutation_branching, fission_yields) =
+        load_nuclide_branching(h5, &prefix, g)?;
+
+    let sigma_inf = h5.read_f64_shaped(&format!("{prefix}/sigma_inf"), &[n_rx, g])?;
+    let f_factors_raw =
+        h5.read_f64_shaped(&format!("{prefix}/f_factors"), &[n_rx_ss, n_t, n_s0, g])?;
+    let f_factors = if manifest.sigma0_was_reversed {
+        flip_s0_axis(&f_factors_raw, n_rx_ss, n_t, n_s0, g)?
+    } else {
+        f_factors_raw
+    };
+
+    let g_u32 = usize_to_u32(g)?;
+    let mut scatter_l = Vec::with_capacity(manifest.legendre_order_max + 1);
+    for l in 0..=manifest.legendre_order_max {
+        let indptr = h5.read_u32_shaped(&format!("{prefix}/scatter_l{l}/indptr"), &[g + 1])?;
+        let (nnz_shape, indices) = h5.read_u32_vec(&format!("{prefix}/scatter_l{l}/indices"))?;
+        if nnz_shape.len() != 1 {
+            return Err(SolverErr::InvalidInput(format!(
+                "{prefix}/scatter_l{l}/indices expected 1D shape, got {nnz_shape:?}"
+            )));
+        }
+        let values = h5.read_f64_shaped(&format!("{prefix}/scatter_l{l}/values"), &nnz_shape)?;
+        scatter_l.push(CsrMatrixF64 {
+            n_rows: g_u32,
+            n_cols: g_u32,
+            indptr,
+            indices,
+            values,
         });
     }
 
+    let chi_prompt = h5.read_f64_shaped(&format!("{prefix}/fission_spectra/chi_prompt"), &[g])?;
+    let chi_delayed = h5.read_f64_shaped(
+        &format!("{prefix}/fission_spectra/chi_delayed"),
+        &[i_del, g],
+    )?;
+    let nu_prompt = h5.read_f64_shaped(&format!("{prefix}/fission_spectra/nu_prompt"), &[g])?;
+    let nu_delayed =
+        h5.read_f64_shaped(&format!("{prefix}/fission_spectra/nu_delayed"), &[i_del, g])?;
+
+    Ok(NuclideData {
+        zai,
+        atomic_mass_amu,
+        decay_lambda_s_inv,
+        lambda_sf_s_inv,
+        kappa_prompt_j,
+        kappa_decay_j,
+        kappa_capture_j,
+        sigma_inf,
+        f_factors,
+        scatter_l,
+        chi_prompt,
+        chi_delayed,
+        nu_prompt,
+        nu_delayed,
+        decay_branching,
+        transmutation_branching,
+        fission_yields,
+    })
+}
+
+fn load_sph_factors(
+    h5: &Hdf5File,
+    manifest: &Manifest,
+    n_reg: usize,
+    g: usize,
+) -> Result<Option<Vec<f64>>, SolverErr> {
     let mut sph_buf = vec![1.0_f64; n_reg * g];
     let mut any_sph = false;
     for (r_idx, reg_id) in manifest.region_ids.iter().enumerate() {
@@ -552,7 +571,30 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
             any_sph = true;
         }
     }
-    let sph_factors = if any_sph { Some(sph_buf) } else { None };
+    Ok(if any_sph { Some(sph_buf) } else { None })
+}
+
+/// Loads, cryptographically verifies (`bundle_sha256`), normalizes, and validates a
+/// `NuclearDataBundle` v1.0 directory (`manifest.json` + `bundle.h5`).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if JSON/HDF5 files are malformed or exceed size caps, or
+/// `SolverErr::IntegrityError` if SHA-256 verification or `TOCTOU` file-identity checks fail.
+pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
+    let manifest_path = bundle_dir.join("manifest.json");
+    let h5_path = bundle_dir.join("bundle.h5");
+    let manifest = load_and_verify_manifest(&manifest_path)?;
+    let h5 = open_verified_hdf5(&h5_path, &manifest.bundle_sha256)?;
+
+    let g = manifest.num_groups;
+    let n_reg = manifest.region_ids.len();
+    let (inv_velocity_s_per_cm, escape_xs, decay_heat) = load_core_metadata(&h5, n_reg, g)?;
+
+    let mut nuclides = Vec::with_capacity(manifest.nuclide_zais.len());
+    for &zai_expected in &manifest.nuclide_zais {
+        nuclides.push(load_nuclide_record(&h5, &manifest, zai_expected)?);
+    }
+    let sph_factors = load_sph_factors(&h5, &manifest, n_reg, g)?;
 
     NuclearDataBundle::try_new(
         manifest,
@@ -618,11 +660,21 @@ mod tests {
 
     #[test]
     fn flip_s0_axis_is_involution() {
-        let raw: Vec<f64> = (0..24).map(|i| i as f64).collect();
+        let raw: Vec<f64> = (0..24).map(atome_kernel::cast::usize_to_f64).collect();
         let flipped = flip_s0_axis(&raw, 2, 2, 3, 2).unwrap();
-        assert_ne!(flipped, raw);
+        assert!(
+            flipped
+                .iter()
+                .zip(&raw)
+                .any(|(a, b)| a.to_bits() != b.to_bits())
+        );
         let double_flipped = flip_s0_axis(&flipped, 2, 2, 3, 2).unwrap();
-        assert_eq!(double_flipped, raw);
+        assert!(
+            double_flipped
+                .iter()
+                .zip(&raw)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use atome_data::{CsrMatrixF64, SolverErr};
 use atome_kernel::bateman::validate_bateman_csr;
+use atome_kernel::cast::u32_to_usize;
 use atome_kernel::csr::csr_row_range;
 
 use crate::c64::C64;
@@ -16,6 +17,7 @@ use crate::c64::C64;
 /// Fill-reducing symmetric permutation `P` for sparse LU (`new_idx -> old_idx`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymbolicOrdering {
+    /// Matrix dimension `n`.
     pub n: usize,
     /// `perm[new] = old`.
     pub perm: Vec<usize>,
@@ -25,6 +27,7 @@ pub struct SymbolicOrdering {
 
 impl SymbolicOrdering {
     /// Identity permutation `0..n`.
+    #[must_use]
     pub fn identity(n: usize) -> Self {
         let perm: Vec<usize> = (0..n).collect();
         let inv_perm = perm.clone();
@@ -36,12 +39,15 @@ impl SymbolicOrdering {
     ///
     /// Keeps dense fissioning actinide rows near the end of the elimination order to avoid
     /// unnecessary fill-in inside light-nuclide decay and activation chains.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `n_nuc >= u32::MAX` or `(indptr, indices)` fail canonical Bateman validation.
     pub fn compute_min_degree(
         n_nuc: usize,
         indptr: &[u32],
         indices: &[u32],
     ) -> Result<Self, SolverErr> {
-        if n_nuc >= u32::MAX as usize {
+        if n_nuc >= u32_to_usize(u32::MAX) {
             return Err(SolverErr::InvalidInput(
                 "n_nuc >= u32::MAX in SymbolicOrdering::compute_min_degree".to_string(),
             ));
@@ -56,10 +62,10 @@ impl SymbolicOrdering {
         }
 
         let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_nuc];
-        for r in 0..n_nuc {
+        for (r, _) in (0..n_nuc).enumerate() {
             let (start, end) = csr_row_range(indptr, r);
             for &col in &indices[start..end] {
-                let c = col as usize;
+                let c = u32_to_usize(col);
                 if r != c {
                     adj[r].insert(c);
                     adj[c].insert(r);
@@ -127,6 +133,8 @@ impl SymbolicOrdering {
         })
     }
 
+    /// Returns `true` if `ordering` is dimensionally consistent with an `n x n` matrix.
+    #[must_use]
     pub fn is_valid_for(&self, n: usize) -> bool {
         self.n == n && self.perm.len() == n && self.inv_perm.len() == n
     }
@@ -136,6 +144,7 @@ impl SymbolicOrdering {
 /// using Gilbert–Peierls left-looking DFS reachability and threshold partial pivoting.
 #[derive(Clone, Debug)]
 pub struct SparseComplexLu {
+    /// Matrix dimension `n`.
     pub n: usize,
     /// Pivot row mapping: `p_row[k]` is the permuted matrix row chosen as pivot at step `k`.
     p_row: Vec<usize>,
@@ -153,21 +162,236 @@ pub struct SparseComplexLu {
     ordering: SymbolicOrdering,
 }
 
+struct CscMatrixC64 {
+    col_ptr: Vec<usize>,
+    row_idx: Vec<usize>,
+    vals: Vec<C64>,
+}
+
+fn build_permuted_shifted_csc(
+    csr: &CsrMatrixF64,
+    h_scale: f64,
+    theta_shift: C64,
+    ordering: &SymbolicOrdering,
+) -> Result<CscMatrixC64, SolverErr> {
+    let n = u32_to_usize(csr.n_rows);
+    let mut col_counts = vec![0_usize; n];
+    for &idx_u32 in &csr.indices {
+        let c_new = ordering.inv_perm[u32_to_usize(idx_u32)];
+        col_counts[c_new] += 1;
+    }
+    let mut m_col_ptr = Vec::with_capacity(n + 1);
+    let mut acc = 0_usize;
+    for &cnt in &col_counts {
+        m_col_ptr.push(acc);
+        acc += cnt;
+    }
+    m_col_ptr.push(acc);
+
+    let nnz = acc;
+    let mut m_row_idx = vec![0_usize; nnz];
+    let mut m_vals = vec![C64::ZERO; nnz];
+    let mut write_pos = m_col_ptr[..n].to_vec();
+
+    for r_old in 0..n {
+        let r_new = ordering.inv_perm[r_old];
+        let (start, end) = csr_row_range(&csr.indptr, r_old);
+        for k in start..end {
+            let c_old = u32_to_usize(csr.indices[k]);
+            let c_new = ordering.inv_perm[c_old];
+            let a_val = csr.values[k];
+            if !a_val.is_finite() {
+                return Err(SolverErr::InvalidInput(
+                    "non-finite Bateman CSR matrix entry".to_string(),
+                ));
+            }
+            let val = if r_old == c_old {
+                C64::new(h_scale * a_val - theta_shift.re, -theta_shift.im)
+            } else {
+                C64::from_real(h_scale * a_val)
+            };
+            if !val.is_finite() {
+                return Err(SolverErr::InvalidInput(
+                    "shifted Bateman entry overflowed".to_string(),
+                ));
+            }
+            let pos = write_pos[c_new];
+            m_row_idx[pos] = r_new;
+            m_vals[pos] = val;
+            write_pos[c_new] += 1;
+        }
+    }
+    Ok(CscMatrixC64 {
+        col_ptr: m_col_ptr,
+        row_idx: m_row_idx,
+        vals: m_vals,
+    })
+}
+
+struct LuWork {
+    p_row: Vec<usize>,
+    pinv: Vec<Option<usize>>,
+    l_col_ptr: Vec<usize>,
+    l_row_idx: Vec<usize>,
+    l_vals: Vec<C64>,
+    u_col_ptr: Vec<usize>,
+    u_row_idx: Vec<usize>,
+    u_vals: Vec<C64>,
+    u_diag: Vec<C64>,
+    x: Vec<C64>,
+    marked: Vec<bool>,
+    dfs_stack: Vec<(usize, usize, usize)>,
+    xi_pivoted: Vec<(usize, usize)>,
+    unpivoted_rows: Vec<usize>,
+    touched_rows: Vec<usize>,
+}
+
+impl LuWork {
+    fn new(n: usize, nnz: usize) -> Self {
+        Self {
+            p_row: vec![0_usize; n],
+            pinv: vec![None; n],
+            l_col_ptr: vec![0],
+            l_row_idx: Vec::with_capacity(nnz),
+            l_vals: Vec::with_capacity(nnz),
+            u_col_ptr: vec![0],
+            u_row_idx: Vec::with_capacity(nnz),
+            u_vals: Vec::with_capacity(nnz),
+            u_diag: vec![C64::ZERO; n],
+            x: vec![C64::ZERO; n],
+            marked: vec![false; n],
+            dfs_stack: Vec::new(),
+            xi_pivoted: Vec::new(),
+            unpivoted_rows: Vec::new(),
+            touched_rows: Vec::new(),
+        }
+    }
+
+    fn factor_column(&mut self, k: usize, m: &CscMatrixC64) -> Result<(), SolverErr> {
+        self.xi_pivoted.clear();
+        self.unpivoted_rows.clear();
+        self.touched_rows.clear();
+
+        for pos in m.col_ptr[k]..m.col_ptr[k + 1] {
+            let row = m.row_idx[pos];
+            self.x[row] = self.x[row] + m.vals[pos];
+            if !self.marked[row] {
+                self.marked[row] = true;
+                self.touched_rows.push(row);
+                if let Some(step) = self.pinv[row] {
+                    self.dfs_stack.push((row, step, self.l_col_ptr[step]));
+                    while let Some((cur_row, cur_step, cur_pos)) = self.dfs_stack.pop() {
+                        if cur_pos < self.l_col_ptr[cur_step + 1] {
+                            self.dfs_stack.push((cur_row, cur_step, cur_pos + 1));
+                            let child_row = self.l_row_idx[cur_pos];
+                            if !self.marked[child_row] {
+                                self.marked[child_row] = true;
+                                self.touched_rows.push(child_row);
+                                if let Some(child_step) = self.pinv[child_row] {
+                                    self.dfs_stack.push((
+                                        child_row,
+                                        child_step,
+                                        self.l_col_ptr[child_step],
+                                    ));
+                                } else {
+                                    self.unpivoted_rows.push(child_row);
+                                }
+                            }
+                        } else {
+                            self.xi_pivoted.push((cur_row, cur_step));
+                        }
+                    }
+                } else {
+                    self.unpivoted_rows.push(row);
+                }
+            }
+        }
+
+        for &(piv_row, step) in self.xi_pivoted.iter().rev() {
+            let x_s = self.x[piv_row];
+            if !x_s.is_zero() {
+                for l_pos in self.l_col_ptr[step]..self.l_col_ptr[step + 1] {
+                    let target = self.l_row_idx[l_pos];
+                    self.x[target] = self.x[target] - self.l_vals[l_pos] * x_s;
+                }
+                self.u_row_idx.push(step);
+                self.u_vals.push(x_s);
+            }
+        }
+        self.u_col_ptr.push(self.u_row_idx.len());
+
+        let (mut max_abs, mut max_row) = (-1.0_f64, usize::MAX);
+        for &r in &self.unpivoted_rows {
+            let mag = self.x[r].abs();
+            if mag > max_abs {
+                max_abs = mag;
+                max_row = r;
+            }
+        }
+        if max_row == usize::MAX || !max_abs.is_finite() || max_abs == 0.0 {
+            return Err(SolverErr::NonConverged(format!(
+                "zero or non-finite pivot in SparseComplexLu at step {k}"
+            )));
+        }
+        let ipiv = if self.pinv[k].is_none() && self.marked[k] && self.x[k].abs() >= 0.1 * max_abs {
+            k
+        } else {
+            max_row
+        };
+
+        let pivot = self.x[ipiv];
+        if !pivot.is_finite() || pivot.is_zero() {
+            return Err(SolverErr::NonConverged(format!(
+                "singular pivot in SparseComplexLu at step {k}"
+            )));
+        }
+        self.pinv[ipiv] = Some(k);
+        self.p_row[k] = ipiv;
+        self.u_diag[k] = pivot;
+
+        for &r in &self.unpivoted_rows {
+            if r != ipiv {
+                let val = self.x[r] / pivot;
+                if !val.is_finite() {
+                    return Err(SolverErr::NonConverged(format!(
+                        "overflow in L multiplier at step {k}"
+                    )));
+                }
+                if !val.is_zero() {
+                    self.l_row_idx.push(r);
+                    self.l_vals.push(val);
+                }
+            }
+        }
+        self.l_col_ptr.push(self.l_row_idx.len());
+
+        for &r in &self.touched_rows {
+            self.x[r] = C64::ZERO;
+            self.marked[r] = false;
+        }
+        Ok(())
+    }
+}
+
 impl SparseComplexLu {
     /// Total stored nonzeros `nnz(L_off) + nnz(U_strict) + n`.
+    #[must_use]
     pub fn nnz_lu(&self) -> usize {
         self.l_vals.len() + self.u_vals.len() + self.n
     }
 
     /// Factorizes `(h_scale * A - theta_shift * I)` under `ordering`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if dimensions, shifts, or CSR invariants fail validation, or a zero/non-finite pivot is encountered.
     pub fn factorize_shifted(
         csr: &CsrMatrixF64,
         h_scale: f64,
         theta_shift: C64,
         ordering: &SymbolicOrdering,
     ) -> Result<Self, SolverErr> {
-        let n = csr.n_rows as usize;
-        if n >= u32::MAX as usize || csr.n_cols as usize != n {
+        let n = u32_to_usize(csr.n_rows);
+        if n >= u32_to_usize(u32::MAX) || u32_to_usize(csr.n_cols) != n {
             return Err(SolverErr::InvalidInput(
                 "SparseComplexLu requires square matrix with n < u32::MAX".to_string(),
             ));
@@ -204,195 +428,22 @@ impl SparseComplexLu {
             });
         }
 
-        // Convert P_amd * (h A - theta I) * P_amd^T into CSC format.
-        let mut col_counts = vec![0_usize; n];
-        for k in 0..csr.indices.len() {
-            let c_new = ordering.inv_perm[csr.indices[k] as usize];
-            col_counts[c_new] += 1;
-        }
-        let mut m_col_ptr = Vec::with_capacity(n + 1);
-        let mut acc = 0_usize;
-        for &cnt in &col_counts {
-            m_col_ptr.push(acc);
-            acc += cnt;
-        }
-        m_col_ptr.push(acc);
-
-        let nnz = acc;
-        let mut m_row_idx = vec![0_usize; nnz];
-        let mut m_vals = vec![C64::ZERO; nnz];
-        let mut write_pos = m_col_ptr[..n].to_vec();
-
-        for r_old in 0..n {
-            let r_new = ordering.inv_perm[r_old];
-            let (start, end) = csr_row_range(&csr.indptr, r_old);
-            for k in start..end {
-                let c_old = csr.indices[k] as usize;
-                let c_new = ordering.inv_perm[c_old];
-                let a_val = csr.values[k];
-                if !a_val.is_finite() {
-                    return Err(SolverErr::InvalidInput(
-                        "non-finite Bateman CSR matrix entry".to_string(),
-                    ));
-                }
-                let val = if r_old == c_old {
-                    C64::new(h_scale * a_val - theta_shift.re, -theta_shift.im)
-                } else {
-                    C64::from_real(h_scale * a_val)
-                };
-                if !val.is_finite() {
-                    return Err(SolverErr::InvalidInput(
-                        "shifted Bateman entry overflowed".to_string(),
-                    ));
-                }
-                let pos = write_pos[c_new];
-                m_row_idx[pos] = r_new;
-                m_vals[pos] = val;
-                write_pos[c_new] += 1;
-            }
-        }
-
-        let mut p_row = vec![0_usize; n];
-        let mut pinv: Vec<Option<usize>> = vec![None; n];
-        let mut l_col_ptr: Vec<usize> = Vec::with_capacity(n + 1);
-        let mut l_row_idx: Vec<usize> = Vec::with_capacity(nnz);
-        let mut l_vals: Vec<C64> = Vec::with_capacity(nnz);
-        let mut u_col_ptr: Vec<usize> = Vec::with_capacity(n + 1);
-        let mut u_row_idx: Vec<usize> = Vec::with_capacity(nnz);
-        let mut u_vals: Vec<C64> = Vec::with_capacity(nnz);
-        let mut u_diag = vec![C64::ZERO; n];
-
-        l_col_ptr.push(0);
-        u_col_ptr.push(0);
-
-        // Workspaces reused across all n columns (Gilbert–Peierls O(flops) sparse reach).
-        let mut x = vec![C64::ZERO; n];
-        let mut marked = vec![false; n];
-        let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
-        let mut xi_pivoted: Vec<usize> = Vec::new();
-        let mut unpivoted_rows: Vec<usize> = Vec::new();
-        let mut touched_rows: Vec<usize> = Vec::new();
-
+        let m = build_permuted_shifted_csc(csr, h_scale, theta_shift, ordering)?;
+        let mut work = LuWork::new(n, m.vals.len());
         for k in 0..n {
-            xi_pivoted.clear();
-            unpivoted_rows.clear();
-            touched_rows.clear();
-
-            // 1. Reachability DFS in L's active columns for entries in M[:, k].
-            for pos in m_col_ptr[k]..m_col_ptr[k + 1] {
-                let row = m_row_idx[pos];
-                x[row] = x[row] + m_vals[pos];
-                if !marked[row] {
-                    marked[row] = true;
-                    touched_rows.push(row);
-                    if let Some(step) = pinv[row] {
-                        dfs_stack.push((row, l_col_ptr[step]));
-                        while let Some((cur_row, cur_pos)) = dfs_stack.pop() {
-                            let cur_step = pinv[cur_row].expect("pivoted step");
-                            let col_end = l_col_ptr[cur_step + 1];
-                            if cur_pos < col_end {
-                                dfs_stack.push((cur_row, cur_pos + 1));
-                                let child_row = l_row_idx[cur_pos];
-                                if !marked[child_row] {
-                                    marked[child_row] = true;
-                                    touched_rows.push(child_row);
-                                    if let Some(child_step) = pinv[child_row] {
-                                        dfs_stack.push((child_row, l_col_ptr[child_step]));
-                                    } else {
-                                        unpivoted_rows.push(child_row);
-                                    }
-                                }
-                            } else {
-                                xi_pivoted.push(cur_row);
-                            }
-                        }
-                    } else {
-                        unpivoted_rows.push(row);
-                    }
-                }
-            }
-
-            // 2. Left-looking triangular solve over pivoted reachable nodes in topological order.
-            for &piv_row in xi_pivoted.iter().rev() {
-                let step = pinv[piv_row].expect("pivoted row");
-                let x_s = x[piv_row];
-                if !x_s.is_zero() {
-                    for l_pos in l_col_ptr[step]..l_col_ptr[step + 1] {
-                        let target = l_row_idx[l_pos];
-                        x[target] = x[target] - l_vals[l_pos] * x_s;
-                    }
-                    u_row_idx.push(step);
-                    u_vals.push(x_s);
-                }
-            }
-            u_col_ptr.push(u_row_idx.len());
-
-            // 3. Threshold partial pivoting among untouched rows (`thresh = 0.1` prefers AMD diagonal).
-            let mut max_abs = -1.0_f64;
-            let mut max_row = usize::MAX;
-            for &r in &unpivoted_rows {
-                let mag = x[r].abs();
-                if mag > max_abs {
-                    max_abs = mag;
-                    max_row = r;
-                }
-            }
-            if max_row == usize::MAX || !max_abs.is_finite() || max_abs == 0.0 {
-                return Err(SolverErr::NonConverged(format!(
-                    "zero or non-finite pivot in SparseComplexLu at step {k}"
-                )));
-            }
-            let ipiv = if pinv[k].is_none() && marked[k] && x[k].abs() >= 0.1 * max_abs {
-                k
-            } else {
-                max_row
-            };
-
-            let pivot = x[ipiv];
-            if !pivot.is_finite() || pivot.is_zero() {
-                return Err(SolverErr::NonConverged(format!(
-                    "singular pivot in SparseComplexLu at step {k}"
-                )));
-            }
-
-            pinv[ipiv] = Some(k);
-            p_row[k] = ipiv;
-            u_diag[k] = pivot;
-
-            // 4. Write strictly lower multipliers to column k of L.
-            for &r in &unpivoted_rows {
-                if r != ipiv {
-                    let val = x[r] / pivot;
-                    if !val.is_finite() {
-                        return Err(SolverErr::NonConverged(format!(
-                            "overflow in L multiplier at step {k}"
-                        )));
-                    }
-                    if !val.is_zero() {
-                        l_row_idx.push(r);
-                        l_vals.push(val);
-                    }
-                }
-            }
-            l_col_ptr.push(l_row_idx.len());
-
-            // 5. O(nnz_col) clean reset of touched workspace slots.
-            for &r in &touched_rows {
-                x[r] = C64::ZERO;
-                marked[r] = false;
-            }
+            work.factor_column(k, &m)?;
         }
 
         Ok(Self {
             n,
-            p_row,
-            l_col_ptr,
-            l_row_idx,
-            l_vals,
-            u_col_ptr,
-            u_row_idx,
-            u_vals,
-            u_diag,
+            p_row: work.p_row,
+            l_col_ptr: work.l_col_ptr,
+            l_row_idx: work.l_row_idx,
+            l_vals: work.l_vals,
+            u_col_ptr: work.u_col_ptr,
+            u_row_idx: work.u_row_idx,
+            u_vals: work.u_vals,
+            u_diag: work.u_diag,
             ordering: ordering.clone(),
         })
     }

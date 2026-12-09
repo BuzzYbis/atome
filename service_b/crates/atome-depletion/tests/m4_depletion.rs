@@ -1,3 +1,5 @@
+//! Integration tests for Bateman assembly, CRAM-14/16, coupling schemes, and breeding metrics.
+
 use atome_data::{
     CsrMatrixF64, DecayBranching, DecayHeatMetadata, EV_TO_JOULE, EigenTol, EscapeXsMetadata,
     FissionYields, FluxSnapshot, MacroXsField, Manifest, NuclearDataBundle, NuclideData, ThField,
@@ -12,6 +14,7 @@ use atome_depletion::{
     cram_expm_vec, deplete_zones_parallel, estimate_equilibrium_poison_abs_fraction_pcm,
     heavy_metal_mass_kg, hm_consumption_g_per_mwd, specific_burnup_gwd_per_thm,
 };
+use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
 use atome_kernel::zai::zai_encode;
 use atome_mesh::{BoundaryCond, GeometryEngine, RzMesh};
@@ -20,20 +23,28 @@ use atome_neutronics::{
     normalize_power,
 };
 
+#[allow(
+    clippy::unwrap_used,
+    reason = "synthetic test helper; test dimensions always fit in u32"
+)]
 fn make_diag_csr(diag_entries: &[f64]) -> CsrMatrixF64 {
     let n = diag_entries.len();
-    let indptr: Vec<u32> = (0..=n).map(|i| i as u32).collect();
-    let indices: Vec<u32> = (0..n).map(|i| i as u32).collect();
+    let indptr: Vec<u32> = (0..=n).map(|i| usize_to_u32(i).unwrap()).collect();
+    let indices: Vec<u32> = (0..n).map(|i| usize_to_u32(i).unwrap()).collect();
+    let n_u32 = usize_to_u32(n).unwrap();
     CsrMatrixF64 {
-        n_rows: n as u32,
-        n_cols: n as u32,
+        n_rows: n_u32,
+        n_cols: n_u32,
         indptr,
         indices,
         values: diag_entries.to_vec(),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "synthetic test builder packs all NuclideData fields cleanly"
+)]
 fn make_2g_nuclide_with_n2n(
     zai: u32,
     amu: f64,
@@ -151,6 +162,11 @@ fn empty_fy() -> FissionYields {
     }
 }
 
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "synthetic test fixture builder; inputs are valid by construction"
+)]
 fn build_test_sfr_bundle(nuclides: Vec<NuclideData>, regions: Vec<String>) -> NuclearDataBundle {
     let temps: Vec<f64> = vec![300.0, 1200.0];
     let sqrt_t: Vec<f64> = temps.iter().map(|t| t.sqrt()).collect();
@@ -295,12 +311,12 @@ fn sparse_lu_amd_and_residual_on_stiff_and_large_bateman_graph() {
     let mut rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
     for (r, row) in rows.iter_mut().enumerate().take(n) {
         let diag = if r < 3 {
-            -1.0e-17 - (r as f64) * 1.0e-8
+            -1.0e-17 - usize_to_f64(r) * 1.0e-8
         } else {
-            let exp_pow = -17 + ((r * 23) % 23) as i32; // -17 .. +5
+            let exp_pow = -17 + i32::try_from((r * 23) % 23).unwrap_or(0); // -17 .. +5
             -(10.0_f64.powi(exp_pow))
         };
-        row.push((r as u32, diag));
+        row.push((usize_to_u32(r).unwrap(), diag));
     }
     // Actinide chain 0 -> 1 -> 2 and reverse cycle 2 -> 0 (plus recycle feedback into hubs 0..3)
     rows[1].push((0, 2.5e-8));
@@ -308,14 +324,16 @@ fn sparse_lu_amd_and_residual_on_stiff_and_large_bateman_graph() {
     rows[0].push((2, 1.0e-9));
     // Fission fan-out from actinides 0, 1, 2 into FPs 3..399 + decay/alpha recycle back to hubs
     for dst in 3..n {
-        let act = (dst % 3) as u32;
-        rows[dst].push((act, 1.0e-9 * ((dst % 7 + 1) as f64)));
+        let act_idx = dst % 3;
+        let act = usize_to_u32(act_idx).unwrap();
+        let dst_u32 = usize_to_u32(dst).unwrap();
+        rows[dst].push((act, 1.0e-9 * usize_to_f64(dst % 7 + 1)));
         if dst % 4 == 0 {
-            rows[act as usize].push((dst as u32, 1.0e-10));
+            rows[act_idx].push((dst_u32, 1.0e-10));
         }
         if dst + 1 < n {
             let decay_r = 0.3 * rows[dst][0].1.abs();
-            rows[dst + 1].push((dst as u32, decay_r));
+            rows[dst + 1].push((dst_u32, decay_r));
         }
     }
 
@@ -323,18 +341,19 @@ fn sparse_lu_amd_and_residual_on_stiff_and_large_bateman_graph() {
     let mut indices = Vec::new();
     let mut values = Vec::new();
     for entries in &mut rows {
-        indptr.push(indices.len() as u32);
+        indptr.push(usize_to_u32(indices.len()).unwrap());
         entries.sort_unstable_by_key(|&(c, _)| c);
         for &(c, v) in entries.iter() {
             indices.push(c);
             values.push(v);
         }
     }
-    indptr.push(indices.len() as u32);
+    indptr.push(usize_to_u32(indices.len()).unwrap());
 
+    let n_u32 = usize_to_u32(n).unwrap();
     let csr = CsrMatrixF64 {
-        n_rows: n as u32,
-        n_cols: n as u32,
+        n_rows: n_u32,
+        n_cols: n_u32,
         indptr,
         indices,
         values,
@@ -359,7 +378,7 @@ fn sparse_lu_amd_and_residual_on_stiff_and_large_bateman_graph() {
         lu_id.nnz_lu()
     );
 
-    let rhs: Vec<f64> = (0..n).map(|i| 1.0 / ((i + 1) as f64)).collect();
+    let rhs: Vec<f64> = (0..n).map(|i| 1.0 / usize_to_f64(i + 1)).collect();
     let mut sol = vec![C64::ZERO; n];
     lu_amd.solve_real_rhs(&rhs, &mut sol);
 
@@ -370,7 +389,7 @@ fn sparse_lu_amd_and_residual_on_stiff_and_large_bateman_graph() {
         let (s, e) = csr_row_range(&csr.indptr, r);
         let mut ax = C64::ZERO;
         for k in s..e {
-            let c = csr.indices[k] as usize;
+            let c = u32_to_usize(csr.indices[k]);
             let a_rc = csr.values[k];
             let m_rc = if r == c {
                 C64::new(dt * a_rc - theta.re, -theta.im)
@@ -466,7 +485,7 @@ impl Dd {
         let mut sum = Self::ONE;
         let mut term = Self::ONE;
         for k in 1..=36 {
-            term = term.mul(r).div(Self::from_f64(k as f64));
+            term = term.mul(r).div(Self::from_f64(f64::from(k)));
             sum = sum.add(term);
         }
         for _ in 0..8 {
@@ -571,11 +590,7 @@ fn analytical_3_nuclide_bateman_chain_stiffness_1e12() {
     }
 }
 
-#[test]
-fn post_shutdown_i135_xe135_peaking_and_sm149_poison_chains() {
-    // 1. Exact closed-form post-shutdown I-135 -> Xe-135 peaking curve (`ATOME-SPEC-01` Eq. 4.7, phi = 0).
-    let lam_i = 2.874e-5_f64; // s^-1 (T_1/2 = 6.7 h)
-    let lam_x = 2.107e-5_f64; // s^-1 (T_1/2 = 9.14 h)
+fn verify_post_shutdown_xe135_peaking(lam_i: f64, lam_x: f64) -> Result<(), atome_data::SolverErr> {
     let a = CsrMatrixF64 {
         n_rows: 2,
         n_cols: 2,
@@ -589,13 +604,13 @@ fn post_shutdown_i135_xe135_peaking_and_sm149_poison_chains() {
     let mut max_rel_err_14 = 0.0_f64;
     let mut peak_xe = x0;
     for hr in 1..=48 {
-        let t = (hr as f64) * 3600.0;
+        let t = f64::from(hr) * 3600.0;
         let i_ex = i0 * (-lam_i * t).exp();
         let x_ex = x0 * (-lam_x * t).exp()
             + i0 * (lam_i / (lam_x - lam_i)) * ((-lam_i * t).exp() - (-lam_x * t).exp());
         peak_xe = peak_xe.max(x_ex);
 
-        let (r16, _) = cram_expm_vec(&a, t, &[i0, x0], CramConfig::default()).unwrap();
+        let (r16, _) = cram_expm_vec(&a, t, &[i0, x0], CramConfig::default())?;
         let (r14, _) = cram_expm_vec(
             &a,
             t,
@@ -606,9 +621,8 @@ fn post_shutdown_i135_xe135_peaking_and_sm149_poison_chains() {
                 m_sub: 1,
                 clamp_negative: true,
             },
-        )
-        .unwrap();
-        let norm0 = (i0 * i0 + x0 * x0).sqrt();
+        )?;
+        let norm0 = i0.hypot(x0);
         max_rel_err_16 = max_rel_err_16.max(((r16[0] - i_ex).hypot(r16[1] - x_ex)) / norm0);
         max_rel_err_14 = max_rel_err_14.max(((r14[0] - i_ex).hypot(r14[1] - x_ex)) / norm0);
     }
@@ -624,8 +638,10 @@ fn post_shutdown_i135_xe135_peaking_and_sm149_poison_chains() {
         max_rel_err_14 < 1.0e-8,
         "CRAM-14 Xe peaking rel_err={max_rel_err_14:.3e}"
     );
+    Ok(())
+}
 
-    // 2. Explicit 3-step vs reduced 2-step cumulative-yield Xe/Sm chains + automatic >50 pcm substepping.
+fn build_xe_sm_poison_bundle(lam_i: f64, lam_x: f64) -> NuclearDataBundle {
     let u235 = make_2g_nuclide_with_n2n(
         922_350,
         235.044,
@@ -656,6 +672,12 @@ fn post_shutdown_i135_xe135_peaking_and_sm149_poison_chains() {
             sf_yields: Vec::new(),
         },
     );
+    let mut fps = build_xe_sm_fission_products(lam_i, lam_x);
+    fps.insert(0, u235);
+    build_test_sfr_bundle(fps, vec!["thermal_core".to_string()])
+}
+
+fn build_xe_sm_fission_products(lam_i: f64, lam_x: f64) -> Vec<NuclideData> {
     let te135 = make_2g_nuclide_with_n2n(
         ZAI_TE135,
         134.916,
@@ -769,10 +791,16 @@ fn post_shutdown_i135_xe135_peaking_and_sm149_poison_chains() {
         empty_fy(),
     );
 
-    let bundle = build_test_sfr_bundle(
-        vec![u235, te135, i135, xe135, nd149, pm149, sm149],
-        vec!["thermal_core".to_string()],
-    );
+    vec![te135, i135, xe135, nd149, pm149, sm149]
+}
+
+#[test]
+fn post_shutdown_i135_xe135_peaking_and_sm149_poison_chains() {
+    // 1. Exact closed-form post-shutdown I-135 -> Xe-135 peaking curve (`ATOME-SPEC-01` Eq. 4.7, phi = 0).
+    let lam_i = 2.874e-5_f64; // s^-1 (T_1/2 = 6.7 h)
+    let lam_x = 2.107e-5_f64; // s^-1 (T_1/2 = 9.14 h)
+    verify_post_shutdown_xe135_peaking(lam_i, lam_x).unwrap();
+    let bundle = build_xe_sm_poison_bundle(lam_i, lam_x);
 
     let explicit_chain = vec![
         922_350, ZAI_TE135, ZAI_I135, ZAI_XE135, ZAI_ND149, ZAI_PM149, ZAI_SM149,
@@ -892,32 +920,11 @@ fn post_shutdown_i135_xe135_peaking_and_sm149_poison_chains() {
     let _ = n0_with_xe;
 }
 
-#[test]
-fn closed_chain_atom_conservation_and_hm_burnup_and_breeding_metrics() {
-    // 1. Closed-chain atom conservation (`< 1e-13` over 1e7 s, no fission/escape)
+fn verify_closed_chain_atom_conservation() -> Result<(), atome_data::SolverErr> {
     let l1 = 3.0e-6;
     let l2 = 1.2e-4;
     let c3 = 4.0e-5;
     let n2n = 5.0e-7;
-    // Cycle: 0 -> 1 -> 2 -> 3 -> 0 (plus cross branch 1 -> 3)
-    let closed = CsrMatrixF64 {
-        n_rows: 4,
-        n_cols: 4,
-        indptr: vec![0, 2, 4, 6, 8],
-        indices: vec![0, 3, 0, 1, 1, 2, 1, 3],
-        values: vec![
-            -l1,
-            n2n, // row 0: diag=-l1, +n2n from 3
-            l1,
-            -l2, // row 1: +l1 from 0, diag=-l2
-            0.7 * l2,
-            -c3, // row 2: +0.7*l2 from 1, diag=-c3
-            0.3 * l2,
-            -(n2n), // row 3: ... wait make sure row sums per column == 0!
-        ],
-    };
-    let _ = closed;
-    // Build exact column-sum-zero generator cleanly via col totals:
     // col 0: -3.0e-6 -> +3.0e-6 (row 1)
     // col 1: -1.2e-4 -> +0.8e-4 (row 2), +0.4e-4 (row 3)
     // col 2: -4.0e-5 -> +4.0e-5 (row 3)
@@ -931,12 +938,14 @@ fn closed_chain_atom_conservation_and_hm_burnup_and_breeding_metrics() {
     };
     let n0 = [0.6e22, 0.2e22, 0.1e22, 0.1e22];
     let tot0: f64 = n0.iter().sum();
-    let (res, _) = cram_expm_vec(&closed, 1.0e7, &n0, CramConfig::default()).unwrap();
+    let (res, _) = cram_expm_vec(&closed, 1.0e7, &n0, CramConfig::default())?;
     let tot_end: f64 = res.iter().sum();
     let drift = (tot_end - tot0).abs() / tot0;
     assert!(drift < 1.0e-13, "closed-chain atom drift={drift:.3e}");
+    Ok(())
+}
 
-    // 2. Two-zone MOX core + depleted blanket SFR bundle: LFP mode, HM burnup (~1.05 g/MWd), BreedingMetrics
+fn build_mox_blanket_lfp_bundle() -> NuclearDataBundle {
     let u238 = make_2g_nuclide_with_n2n(
         922_380,
         238.051,
@@ -1040,10 +1049,18 @@ fn closed_chain_atom_conservation_and_hm_burnup_and_breeding_metrics() {
         empty_fy(),
     );
 
-    let bundle = build_test_sfr_bundle(
+    build_test_sfr_bundle(
         vec![u238, pu239, pu240, lfp_pu239, i135_unmapped],
         vec!["core".to_string(), "blanket".to_string()],
-    );
+    )
+}
+
+#[test]
+fn closed_chain_atom_conservation_and_hm_burnup_and_breeding_metrics() {
+    // 1. Closed-chain atom conservation (`< 1e-13` over 1e7 s, no fission/escape)
+    verify_closed_chain_atom_conservation().unwrap();
+    // 2. Two-zone MOX core + depleted blanket SFR bundle: LFP mode, HM burnup (~1.05 g/MWd), BreedingMetrics
+    let bundle = build_mox_blanket_lfp_bundle();
 
     let chain_zais = vec![922_380, 942_390, 942_400, 9_900_239];
     // LFP mode maps non-tracked FPs per parent actinide into 9900239 cleanly
@@ -1147,17 +1164,19 @@ fn pack_zone_xs_on_rz_mesh(
     chain_zais: &[u32],
     zone_densities: &[Vec<f64>],
     zone_temps: &[f64],
-) -> MacroXsField {
+) -> Result<MacroXsField, atome_data::SolverErr> {
     let ng = 2_usize;
     let i_del = 1_usize;
     let mut xs_by_reg = Vec::with_capacity(zone_densities.len());
     for z in 0..zone_densities.len() {
         let temps = vec![zone_temps[z]; chain_zais.len()];
-        xs_by_reg.push(
-            provider
-                .evaluate_cell_macro_xs(z, chain_zais, &zone_densities[z], &temps, None)
-                .unwrap(),
-        );
+        xs_by_reg.push(provider.evaluate_cell_macro_xs(
+            z,
+            chain_zais,
+            &zone_densities[z],
+            &temps,
+            None,
+        )?);
     }
 
     let regions = mesh.cell_regions();
@@ -1197,7 +1216,7 @@ fn pack_zone_xs_on_rz_mesh(
         sig_s0_cells.push(rx.sig_s0_cells[0].clone());
     }
 
-    MacroXsField {
+    Ok(MacroXsField {
         n_cells: nc,
         n_groups: ng,
         delayed_groups: i_del,
@@ -1216,14 +1235,10 @@ fn pack_zone_xs_on_rz_mesh(
         beta_i,
         inv_vel,
         sig_s0_cells,
-    }
+    })
 }
 
-#[test]
-fn temporal_burnup_convergence_celi_o2_and_leqi_o3_coupled_with_m3() {
-    // Realistic 2-group, 2-zone RZ core + radial blanket coupled to FVM-SP3 + normalize_power
-    // (scale = 1.0 SFR cross sections so Wielandt converges rapidly; 300-day high-power cycle
-    // drives significant Pu-239 consumption and blanket Pu-239 breeding).
+fn build_m3_coupled_sfr_bundle() -> NuclearDataBundle {
     let u238 = make_2g_nuclide_with_n2n(
         922_380,
         238.051,
@@ -1280,10 +1295,99 @@ fn temporal_burnup_convergence_celi_o2_and_leqi_o3_coupled_with_m3() {
         empty_tb(),
         empty_fy(),
     );
-    let bundle = build_test_sfr_bundle(
+    build_test_sfr_bundle(
         vec![u238, pu239, pu240],
         vec!["core".to_string(), "blanket".to_string()],
-    );
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test helper groups bundle, mesh, volumes, coupling scheme, and step count"
+)]
+fn run_coupled_burnup_cycle(
+    bundle: &NuclearDataBundle,
+    mesh: &RzMesh,
+    core_vol: f64,
+    blank_vol: f64,
+    chain: &[u32],
+    n0_zones: &[Vec<f64>],
+    coupling: DepletionCoupling,
+    n_steps: usize,
+) -> Result<Vec<Vec<f64>>, atome_data::SolverErr> {
+    let temps = [900.0, 700.0];
+    let provider = BondarenkoXsProvider::new(bundle);
+    let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
+    let verif_tol = EigenTol {
+        k_tol: 1.0e-13,
+        flux_tol: 1.0e-13,
+        fiss_tol: 1.0e-13,
+        inner_floor: 1.0e-13,
+    };
+    let total_t = 300.0 * 86_400.0;
+    let dt = total_t / usize_to_f64(n_steps);
+    let builder = BundleBatemanBuilder::new(
+        bundle,
+        chain.to_vec(),
+        vec![0, 1],
+        vec![0, 1],
+        BatemanOptions::default(),
+    )?;
+    let cfg = BurnupConfig {
+        cram: CramConfig {
+            order: CramOrder::Cram16,
+            form: CramForm::Ipf,
+            m_sub: 1,
+            clamp_negative: true,
+        },
+        coupling,
+        n_quad_substeps: 8,
+        poison_substep_threshold_pcm: 1.0e9,
+        poison_substep_max_dt_s: 1.0e12,
+        ..BurnupConfig::default()
+    };
+    let mut stepper = BurnupStepper::new(&builder, vec![core_vol, blank_vol], cfg)?;
+    let mut dens = n0_zones.to_vec();
+
+    let mut solve_cb = |d: &[Vec<f64>]| -> Result<FluxEvaluation, _> {
+        let xs = pack_zone_xs_on_rz_mesh(&provider, mesh, chain, d, &temps)?;
+        let op = neut.assemble_system(mesh, &xs)?;
+        let sol = neut.solve_eigenvalue(&op, &verif_tol)?;
+        let phi_norm = normalize_power(&op, &sol.flux, 6.0e9)?;
+        let vols = mesh.cell_volumes();
+        let regs = mesh.cell_regions();
+        let mut zone_flux = vec![vec![0.0_f64; 2]; 2];
+        let mut zone_vol = [0.0_f64; 2];
+        for (c, (&reg, &vol)) in regs.iter().zip(vols).enumerate() {
+            zone_vol[reg] += vol;
+            for (g, zf_g) in zone_flux[reg].iter_mut().enumerate() {
+                let g_off = g * 2 * mesh.num_cells();
+                let p0 = phi_norm.0[g_off + 2 * c] - 2.0 * phi_norm.0[g_off + 2 * c + 1];
+                *zf_g += vol * p0;
+            }
+        }
+        for (z, &zv) in zone_vol.iter().enumerate() {
+            for val in &mut zone_flux[z] {
+                *val /= zv;
+            }
+        }
+        Ok(FluxEvaluation {
+            zone_fluxes: zone_flux,
+            k_eff: sol.keff,
+            poison_worth_pcm: Some(0.0),
+            power_w: Some(6.0e9),
+        })
+    };
+
+    for _ in 0..n_steps {
+        stepper.step(&temps, &mut dens, dt, &mut solve_cb)?;
+    }
+    Ok(dens)
+}
+
+#[test]
+fn temporal_burnup_convergence_celi_o2_and_leqi_o3_coupled_with_m3() {
+    let bundle = build_m3_coupled_sfr_bundle();
 
     // 4 radial cells (2 core r in [0, 60], 2 blanket r in [60, 100]) x 2 axial layers (z in [0, 100]).
     let mesh = RzMesh::new(
@@ -1304,77 +1408,12 @@ fn temporal_burnup_convergence_celi_o2_and_leqi_o3_coupled_with_m3() {
     }
     let chain = vec![922_380, 942_390, 942_400];
     let n0_zones = vec![vec![0.008, 0.0022, 0.0004], vec![0.010, 0.0001, 0.0]];
-    let temps = [900.0, 700.0];
-    let provider = BondarenkoXsProvider::new(&bundle);
-    let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
-    let verif_tol = EigenTol {
-        k_tol: 1.0e-13,
-        flux_tol: 1.0e-13,
-        fiss_tol: 1.0e-13,
-        inner_floor: 1.0e-13,
-    };
 
     let run_cycle = |coupling: DepletionCoupling, n_steps: usize| -> Vec<Vec<f64>> {
-        let total_t = 300.0 * 86_400.0;
-        let dt = total_t / (n_steps as f64);
-        let builder = BundleBatemanBuilder::new(
-            &bundle,
-            chain.clone(),
-            vec![0, 1],
-            vec![0, 1],
-            BatemanOptions::default(),
+        run_coupled_burnup_cycle(
+            &bundle, &mesh, core_vol, blank_vol, &chain, &n0_zones, coupling, n_steps,
         )
-        .unwrap();
-        let cfg = BurnupConfig {
-            cram: CramConfig {
-                order: CramOrder::Cram16,
-                form: CramForm::Ipf,
-                m_sub: 1,
-                clamp_negative: true,
-            },
-            coupling,
-            n_quad_substeps: 8,
-            poison_substep_threshold_pcm: 1.0e9,
-            poison_substep_max_dt_s: 1.0e12,
-            ..BurnupConfig::default()
-        };
-        let mut stepper = BurnupStepper::new(&builder, vec![core_vol, blank_vol], cfg).unwrap();
-        let mut dens = n0_zones.clone();
-
-        let mut solve_cb = |d: &[Vec<f64>]| -> Result<FluxEvaluation, _> {
-            let xs = pack_zone_xs_on_rz_mesh(&provider, &mesh, &chain, d, &temps);
-            let op = neut.assemble_system(&mesh, &xs)?;
-            let sol = neut.solve_eigenvalue(&op, &verif_tol)?;
-            let phi_norm = normalize_power(&op, &sol.flux, 6.0e9)?;
-            let vols = mesh.cell_volumes();
-            let regs = mesh.cell_regions();
-            let mut zone_flux = vec![vec![0.0_f64; 2]; 2];
-            let mut zone_vol = [0.0_f64; 2];
-            for (c, (&reg, &vol)) in regs.iter().zip(vols).enumerate() {
-                zone_vol[reg] += vol;
-                for (g, zf_g) in zone_flux[reg].iter_mut().enumerate() {
-                    let g_off = g * 2 * mesh.num_cells();
-                    let p0 = phi_norm.0[g_off + 2 * c] - 2.0 * phi_norm.0[g_off + 2 * c + 1];
-                    *zf_g += vol * p0;
-                }
-            }
-            for (z, &zv) in zone_vol.iter().enumerate() {
-                for val in &mut zone_flux[z] {
-                    *val /= zv;
-                }
-            }
-            Ok(FluxEvaluation {
-                zone_fluxes: zone_flux,
-                k_eff: sol.keff,
-                poison_worth_pcm: Some(0.0),
-                power_w: Some(6.0e9),
-            })
-        };
-
-        for _ in 0..n_steps {
-            stepper.step(&temps, &mut dens, dt, &mut solve_cb).unwrap();
-        }
-        dens
+        .unwrap()
     };
 
     // High-resolution LE/QI reference (N = 64 steps) and least-squares order fit over N = 8, 16, 32.
@@ -1473,22 +1512,15 @@ fn temporal_burnup_convergence_celi_o2_and_leqi_o3_coupled_with_m3() {
     }
 }
 
-#[test]
-fn bundle_bateman_builder_sf_isomeric_yield_interp_and_dest_separation() {
-    // Verifies:
-    // 1. Spontaneous fission uses sf_yields * lambda_sf WITHOUT adding lambda_sf twice to diagonal A_jj;
-    // 2. Isomeric capture branching Am-241 -> Am-242 / Am-242m;
-    // 3. Piecewise-linear ln(E) fission yield interpolation;
-    // 4. Zero-density daughters receive shielded/infinite-dilution destruction XS;
-    // 5. Bateman sigma_dest = sigma_a + sigma_n2n differs cleanly from neutronic sigma_a.
-    let am241_g = 952_410_u32;
-    let am242_g = 952_420_u32;
-    let am242_m = zai_encode(95, 242, 1);
-    let pu238_sf_parent = 942_380_u32;
-    let sf_daughter = 541_350_u32;
-
-    let lam_sf_parent = 1.0e-10; // total decay_lambda (includes SF!)
-    let lam_sf = 2.0e-11; // SF partial branch (20%)
+fn build_sf_isomeric_test_bundle(
+    am241_g: u32,
+    am242_g: u32,
+    am242_m: u32,
+    pu238_sf_parent: u32,
+    sf_daughter: u32,
+    lam_sf_parent: f64,
+    lam_sf: f64,
+) -> NuclearDataBundle {
     let mut am241 = make_2g_nuclide_with_n2n(
         am241_g,
         241.057,
@@ -1597,9 +1629,30 @@ fn bundle_bateman_builder_sf_isomeric_yield_interp_and_dest_separation() {
         empty_fy(),
     );
 
-    let bundle = build_test_sfr_bundle(
+    build_test_sfr_bundle(
         vec![am241, am242g_nuc, am242m_nuc, pu238_nuc, xe_nuc],
         vec!["core".to_string()],
+    )
+}
+
+#[test]
+fn bundle_bateman_builder_sf_isomeric_yield_interp_and_dest_separation() {
+    let am241_g = 952_410_u32;
+    let am242_g = 952_420_u32;
+    let am242_m = zai_encode(95, 242, 1);
+    let pu238_sf_parent = 942_380_u32;
+    let sf_daughter = 541_350_u32;
+
+    let lam_sf_parent = 1.0e-10; // total decay_lambda (includes SF!)
+    let lam_sf = 2.0e-11; // SF partial branch (20%)
+    let bundle = build_sf_isomeric_test_bundle(
+        am241_g,
+        am242_g,
+        am242_m,
+        pu238_sf_parent,
+        sf_daughter,
+        lam_sf_parent,
+        lam_sf,
     );
     let chain = vec![am241_g, am242_g, am242_m, pu238_sf_parent, sf_daughter];
     let dens = vec![0.01, 0.0, 0.0, 0.005, 0.0]; // am242_g/m zero-density initially!
@@ -1620,7 +1673,7 @@ fn bundle_bateman_builder_sf_isomeric_yield_interp_and_dest_separation() {
     let get_entry = |r: usize, c: usize| -> f64 {
         let (s, e) = csr_row_range(&a_mat.indptr, r);
         for k in s..e {
-            if a_mat.indices[k] as usize == c {
+            if u32_to_usize(a_mat.indices[k]) == c {
                 return a_mat.values[k];
             }
         }
@@ -1652,15 +1705,15 @@ fn bundle_bateman_builder_sf_isomeric_yield_interp_and_dest_separation() {
         BatemanOptions::default(),
     )
     .unwrap();
-    let th = ThField {
-        t_eff: vec![atome_data::Kelvin::new(600.0)],
-        t_clad: Vec::new(),
-        t_na: Vec::new(),
-        rho_na: Vec::new(),
-        p_na: Vec::new(),
-        mdot_ch: Vec::new(),
-        boiling_margin: Vec::new(),
-    };
+    let th = ThField::from_bulk(
+        vec![atome_data::Kelvin::new(600.0)],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     let engine = CramDepletionEngine::new(0, th, BurnupConfig::default());
     let snaps = [
         FluxSnapshot {
@@ -1690,14 +1743,44 @@ fn bundle_bateman_builder_sf_isomeric_yield_interp_and_dest_separation() {
     }
 }
 
-#[test]
-fn lfp_parent_keyed_independent_yields_and_chain_reduction() {
-    // M4-M01 + M4-m02: U-235 & Pu-239 with distinct indep != cum A=135 chain yields routed into
-    // actinide-specific LFP_U235 (9900235) and LFP_Pu239 (9900239), plus OpenMC chain reduction.
-    let other_fp_zai = 551_370_u32;
-    let lfp_u235_zai = 9_900_235_u32;
-    let lfp_pu239_zai = 9_900_239_u32;
+fn make_simple_fp(
+    zai: u32,
+    amu: f64,
+    decay_lambda: f64,
+    sig_c: [f64; 2],
+    daughter: Option<u32>,
+) -> NuclideData {
+    let db = match daughter {
+        Some(target) => DecayBranching {
+            mode_id: vec![0],
+            target_zais: vec![target],
+            branching_ratios: vec![1.0],
+        },
+        None => empty_db(),
+    };
+    make_2g_nuclide_with_n2n(
+        zai,
+        amu,
+        decay_lambda,
+        0.0,
+        0.0,
+        sig_c,
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        0.0,
+        1.0,
+        db,
+        empty_tb(),
+        empty_fy(),
+    )
+}
 
+fn build_lfp_yield_test_bundle(
+    other_fp_zai: u32,
+    lfp_u235_zai: u32,
+    lfp_pu239_zai: u32,
+) -> NuclearDataBundle {
     let u235 = make_2g_nuclide_with_n2n(
         922_350,
         235.044,
@@ -1754,106 +1837,34 @@ fn lfp_parent_keyed_independent_yields_and_chain_reduction() {
             sf_yields: Vec::new(),
         },
     );
-    let te135 = make_2g_nuclide_with_n2n(
-        ZAI_TE135,
-        134.916,
-        0.0365,
-        0.0,
-        0.0,
-        [0.0, 0.0],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        0.0,
-        1.0,
-        DecayBranching {
-            mode_id: vec![0],
-            target_zais: vec![ZAI_I135],
-            branching_ratios: vec![1.0],
-        },
-        empty_tb(),
-        empty_fy(),
-    );
-    let i135 = make_2g_nuclide_with_n2n(
-        ZAI_I135,
-        134.910,
-        2.874e-5,
-        0.0,
-        0.0,
-        [0.0, 0.0],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        0.0,
-        1.0,
-        DecayBranching {
-            mode_id: vec![0],
-            target_zais: vec![ZAI_XE135],
-            branching_ratios: vec![1.0],
-        },
-        empty_tb(),
-        empty_fy(),
-    );
-    let xe135 = make_2g_nuclide_with_n2n(
-        ZAI_XE135,
-        134.907,
-        2.107e-5,
-        0.0,
-        0.0,
-        [0.05, 2.65e6],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        0.0,
-        1.0,
-        empty_db(),
-        empty_tb(),
-        empty_fy(),
-    );
-    let lfp_u = make_2g_nuclide_with_n2n(
-        lfp_u235_zai,
-        118.0,
-        0.0,
-        0.0,
-        0.0,
-        [0.2, 0.5],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        0.0,
-        1.0,
-        empty_db(),
-        empty_tb(),
-        empty_fy(),
-    );
-    let lfp_p = make_2g_nuclide_with_n2n(
-        lfp_pu239_zai,
-        119.0,
-        0.0,
-        0.0,
-        0.0,
-        [0.3, 0.8],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        [0.0, 0.0],
-        0.0,
-        1.0,
-        empty_db(),
-        empty_tb(),
-        empty_fy(),
-    );
+    let te135 = make_simple_fp(ZAI_TE135, 134.916, 0.0365, [0.0, 0.0], Some(ZAI_I135));
+    let i135 = make_simple_fp(ZAI_I135, 134.910, 2.874e-5, [0.0, 0.0], Some(ZAI_XE135));
+    let xe135 = make_simple_fp(ZAI_XE135, 134.907, 2.107e-5, [0.05, 2.65e6], None);
+    let lfp_u = make_simple_fp(lfp_u235_zai, 118.0, 0.0, [0.2, 0.5], None);
+    let lfp_p = make_simple_fp(lfp_pu239_zai, 119.0, 0.0, [0.3, 0.8], None);
 
-    let bundle = build_test_sfr_bundle(
+    build_test_sfr_bundle(
         vec![u235, pu239, te135, i135, xe135, lfp_u, lfp_p],
         vec!["core".to_string()],
-    );
+    )
+}
+
+#[test]
+fn lfp_parent_keyed_independent_yields_and_chain_reduction() {
+    // M4-M01 + M4-m02: U-235 & Pu-239 with distinct indep != cum A=135 chain yields routed into
+    // actinide-specific LFP_U235 (9900235) and LFP_Pu239 (9900239), plus OpenMC chain reduction.
+    let other_fp_zai = 551_370_u32;
+    let lfp_u235_zai = 9_900_235_u32;
+    let lfp_pu239_zai = 9_900_239_u32;
+
+    let bundle = build_lfp_yield_test_bundle(other_fp_zai, lfp_u235_zai, lfp_pu239_zai);
     let phi = vec![1.0e14, 2.0e13];
     let prov = BondarenkoXsProvider::new(&bundle);
 
     let get_entry = |mat: &CsrMatrixF64, r: usize, c: usize| -> f64 {
         let (s, e) = csr_row_range(&mat.indptr, r);
         for k in s..e {
-            if mat.indices[k] as usize == c {
+            if u32_to_usize(mat.indices[k]) == c {
                 return mat.values[k];
             }
         }
@@ -1880,9 +1891,8 @@ fn lfp_parent_keyed_independent_yields_and_chain_reduction() {
         "LFP_U235 yield from U-235 must equal 2.000 (indep sum), got {}",
         get_entry(&a_lfp, 2, 0) / rf_u235
     );
-    assert_eq!(
-        get_entry(&a_lfp, 3, 0),
-        0.0,
+    assert!(
+        get_entry(&a_lfp, 3, 0).abs() < 1.0e-30,
         "U-235 must not feed LFP_Pu239"
     );
     assert!(
@@ -1890,9 +1900,8 @@ fn lfp_parent_keyed_independent_yields_and_chain_reduction() {
         "LFP_Pu239 yield from Pu-239 must equal 2.000, got {}",
         get_entry(&a_lfp, 3, 1) / rf_pu239
     );
-    assert_eq!(
-        get_entry(&a_lfp, 2, 1),
-        0.0,
+    assert!(
+        get_entry(&a_lfp, 2, 1).abs() < 1.0e-30,
         "Pu-239 must not feed LFP_U235"
     );
 
@@ -1944,11 +1953,7 @@ fn lfp_parent_keyed_independent_yields_and_chain_reduction() {
     );
 }
 
-#[test]
-fn explicit_precursor_breeding_bol_matches_equilibrium() {
-    // M4-M02 + M4-m05: Explicit U-238 -> U-239 (23.5m) -> Np-239 (2.36d) -> Pu-239 -> Pu-240 chain.
-    let z_u239 = 922_390_u32;
-    let z_np239 = 932_390_u32;
+fn build_precursor_breeding_bundle(z_u239: u32, z_np239: u32) -> NuclearDataBundle {
     let lam_u239 = std::f64::consts::LN_2 / (23.5 * 60.0);
     let lam_np239 = std::f64::consts::LN_2 / (2.36 * 86_400.0);
 
@@ -2049,10 +2054,18 @@ fn explicit_precursor_breeding_bol_matches_equilibrium() {
         empty_fy(),
     );
 
-    let bundle = build_test_sfr_bundle(
+    build_test_sfr_bundle(
         vec![u238, u239, np239, pu239, pu240],
         vec!["core".to_string(), "blanket".to_string()],
-    );
+    )
+}
+
+#[test]
+fn explicit_precursor_breeding_bol_matches_equilibrium() {
+    // M4-M02 + M4-m05: Explicit U-238 -> U-239 (23.5m) -> Np-239 (2.36d) -> Pu-239 -> Pu-240 chain.
+    let z_u239 = 922_390_u32;
+    let z_np239 = 932_390_u32;
+    let bundle = build_precursor_breeding_bundle(z_u239, z_np239);
     let chain = vec![922_380, z_u239, z_np239, 942_390, 942_400];
     let dens_bol = vec![
         vec![0.008, 0.0, 0.0, 0.002, 0.0005],
@@ -2159,88 +2172,84 @@ fn explicit_precursor_breeding_bol_matches_equilibrium() {
     );
 }
 
-#[test]
-fn bundle_assembled_closed_chain_rx4_and_conservation() {
-    // M4-M04 + M4-m03: Bundle-assembled 5-nuclide closed cycle exercising decay branching,
-    // isomeric (n,g), (n,n') rx_id=4, (n,2n), (n,p), and (n,alpha).
-    let z_a = 952_410_u32;
-    let z_b = 952_420_u32;
-    let z_c = zai_encode(95, 242, 1);
-    let z_d = 952_400_u32;
-    let z_e = 932_360_u32;
-
-    let make_closed_nuc = |zai: u32,
-                           decay_lam: f64,
-                           sig_c: [f64; 2],
-                           sig_n2n: [f64; 2],
-                           sig_np: [f64; 2],
-                           sig_na: [f64; 2],
-                           sig_nnp: [f64; 2],
-                           db: DecayBranching,
-                           tb: TransmutationBranching|
-     -> NuclideData {
-        // rx_names = ["total", "absorption", "capture", "fission", "n2n", "np", "nalpha", "nu_fission", "dest", "nn_prime"]
-        let sig_a = [
-            sig_c[0] + sig_np[0] + sig_na[0],
-            sig_c[1] + sig_np[1] + sig_na[1],
-        ];
-        let sig_dest = [
-            sig_a[0] + sig_n2n[0] + sig_nnp[0],
-            sig_a[1] + sig_n2n[1] + sig_nnp[1],
-        ];
-        let sig_t = [sig_a[0] - sig_n2n[0] + 4.0, sig_a[1] - sig_n2n[1] + 5.0];
-        let sigma_inf = vec![
-            sig_t[0],
-            sig_t[1],
-            sig_a[0],
-            sig_a[1],
-            sig_c[0],
-            sig_c[1],
-            0.0,
-            0.0,
-            sig_n2n[0],
-            sig_n2n[1],
-            sig_np[0],
-            sig_np[1],
-            sig_na[0],
-            sig_na[1],
-            0.0,
-            0.0,
-            sig_dest[0],
-            sig_dest[1],
-            sig_nnp[0],
-            sig_nnp[1],
-        ];
-        let s0 = CsrMatrixF64 {
-            n_rows: 2,
-            n_cols: 2,
-            indptr: vec![0, 1, 2],
-            indices: vec![0, 1],
-            values: vec![4.0, 5.0],
-        };
-        let s1 = make_diag_csr(&[0.2, 0.3]);
-        NuclideData {
-            zai,
-            atomic_mass_amu: 240.0,
-            decay_lambda_s_inv: decay_lam,
-            lambda_sf_s_inv: 0.0,
-            kappa_prompt_j: 0.0,
-            kappa_decay_j: 0.0,
-            kappa_capture_j: 0.0,
-            sigma_inf,
-            f_factors: vec![1.0; 5 * 2 * 2 * 2],
-            scatter_l: vec![s0, s1],
-            chi_prompt: vec![1.0, 0.0],
-            chi_delayed: vec![1.0, 0.0],
-            nu_prompt: vec![0.0, 0.0],
-            nu_delayed: vec![0.0, 0.0],
-            decay_branching: db,
-            transmutation_branching: tb,
-            fission_yields: empty_fy(),
-        }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "closed-cycle nuclide builder packs decay and reaction channels cleanly"
+)]
+fn make_closed_rx4_nuc(
+    zai: u32,
+    decay_lam: f64,
+    sig_c: [f64; 2],
+    sig_n2n: [f64; 2],
+    sig_np: [f64; 2],
+    sig_na: [f64; 2],
+    sig_nnp: [f64; 2],
+    db: DecayBranching,
+    tb: TransmutationBranching,
+) -> NuclideData {
+    // rx_names = ["total", "absorption", "capture", "fission", "n2n", "np", "nalpha", "nu_fission", "dest", "nn_prime"]
+    let sig_a = [
+        sig_c[0] + sig_np[0] + sig_na[0],
+        sig_c[1] + sig_np[1] + sig_na[1],
+    ];
+    let sig_dest = [
+        sig_a[0] + sig_n2n[0] + sig_nnp[0],
+        sig_a[1] + sig_n2n[1] + sig_nnp[1],
+    ];
+    let sig_t = [sig_a[0] - sig_n2n[0] + 4.0, sig_a[1] - sig_n2n[1] + 5.0];
+    let sigma_inf = vec![
+        sig_t[0],
+        sig_t[1],
+        sig_a[0],
+        sig_a[1],
+        sig_c[0],
+        sig_c[1],
+        0.0,
+        0.0,
+        sig_n2n[0],
+        sig_n2n[1],
+        sig_np[0],
+        sig_np[1],
+        sig_na[0],
+        sig_na[1],
+        0.0,
+        0.0,
+        sig_dest[0],
+        sig_dest[1],
+        sig_nnp[0],
+        sig_nnp[1],
+    ];
+    let s0 = CsrMatrixF64 {
+        n_rows: 2,
+        n_cols: 2,
+        indptr: vec![0, 1, 2],
+        indices: vec![0, 1],
+        values: vec![4.0, 5.0],
     };
+    let s1 = make_diag_csr(&[0.2, 0.3]);
+    NuclideData {
+        zai,
+        atomic_mass_amu: 240.0,
+        decay_lambda_s_inv: decay_lam,
+        lambda_sf_s_inv: 0.0,
+        kappa_prompt_j: 0.0,
+        kappa_decay_j: 0.0,
+        kappa_capture_j: 0.0,
+        sigma_inf,
+        f_factors: vec![1.0; 5 * 2 * 2 * 2],
+        scatter_l: vec![s0, s1],
+        chi_prompt: vec![1.0, 0.0],
+        chi_delayed: vec![1.0, 0.0],
+        nu_prompt: vec![0.0, 0.0],
+        nu_delayed: vec![0.0, 0.0],
+        decay_branching: db,
+        transmutation_branching: tb,
+        fission_yields: empty_fy(),
+    }
+}
 
-    let n_a = make_closed_nuc(
+fn build_closed_rx4_nuclides(z_a: u32, z_b: u32, z_c: u32, z_d: u32, z_e: u32) -> Vec<NuclideData> {
+    let n_a = make_closed_rx4_nuc(
         z_a,
         1.0e-7,
         [2.0, 4.0],
@@ -2259,14 +2268,14 @@ fn bundle_assembled_closed_chain_rx4_and_conservation() {
             isomeric_ratios: vec![0.7, 0.6, 0.3, 0.4],
         },
     );
-    let n_b = make_closed_nuc(
+    let n_b = make_closed_rx4_nuc(
         z_b,
         2.0e-5,
         [0.0, 0.0],
         [0.0, 0.0],
         [0.0, 0.0],
         [0.0, 0.0],
-        [1.5, 0.0], // (n,n') excitation into z_c!
+        [1.5, 0.0],
         DecayBranching {
             mode_id: vec![3, 0],
             target_zais: vec![z_c, z_d],
@@ -2278,7 +2287,7 @@ fn bundle_assembled_closed_chain_rx4_and_conservation() {
             isomeric_ratios: vec![1.0, 1.0],
         },
     );
-    let n_c = make_closed_nuc(
+    let n_c = make_closed_rx4_nuc(
         z_c,
         0.0,
         [0.0, 0.0],
@@ -2293,7 +2302,7 @@ fn bundle_assembled_closed_chain_rx4_and_conservation() {
             isomeric_ratios: vec![1.0, 1.0, 1.0, 1.0],
         },
     );
-    let n_d = make_closed_nuc(
+    let n_d = make_closed_rx4_nuc(
         z_d,
         0.0,
         [0.0, 0.0],
@@ -2308,7 +2317,7 @@ fn bundle_assembled_closed_chain_rx4_and_conservation() {
             isomeric_ratios: vec![1.0, 1.0],
         },
     );
-    let n_e = make_closed_nuc(
+    let n_e = make_closed_rx4_nuc(
         z_e,
         5.0e-6,
         [1.0, 2.0],
@@ -2327,6 +2336,21 @@ fn bundle_assembled_closed_chain_rx4_and_conservation() {
             isomeric_ratios: vec![1.0, 1.0],
         },
     );
+    vec![n_a, n_b, n_c, n_d, n_e]
+}
+
+#[test]
+fn bundle_assembled_closed_chain_rx4_and_conservation() {
+    // M4-M04 + M4-m03: Bundle-assembled 5-nuclide closed cycle exercising decay branching,
+    // isomeric (n,g), (n,n') rx_id=4, (n,2n), (n,p), and (n,alpha).
+    let z_a = 952_410_u32;
+    let z_b = 952_420_u32;
+    let z_c = zai_encode(95, 242, 1);
+    let z_d = 952_400_u32;
+    let z_e = 932_360_u32;
+
+    let closed_nucs = build_closed_rx4_nuclides(z_a, z_b, z_c, z_d, z_e);
+    let mut bad_mut_n_a = closed_nucs[0].clone();
 
     let dummy = make_2g_nuclide_with_n2n(
         922_380,
@@ -2348,14 +2372,13 @@ fn bundle_assembled_closed_chain_rx4_and_conservation() {
     let mut m = base.manifest().clone();
     m.rx_names.push("nn_prime".to_string());
     m.nuclide_zais = vec![z_a, z_b, z_c, z_d, z_e];
-    let mut bad_mut_n_a = n_a.clone();
     let bundle = NuclearDataBundle::try_new(
         m,
         base.inv_velocity_s_per_cm().to_vec(),
         base.escape_xs().clone(),
         base.decay_heat().clone(),
         None,
-        vec![n_a, n_b, n_c, n_d, n_e],
+        closed_nucs,
     )
     .unwrap();
 
@@ -2406,10 +2429,7 @@ fn bundle_assembled_closed_chain_rx4_and_conservation() {
     assert!(raw_bad_err.is_err());
 }
 
-#[test]
-fn poison_estimator_volume_weighting_and_fast_sfr_sub_threshold() {
-    // M4-M03: (a) Volume weighting over 1 cm^3 fissile zone vs 1e6 cm^3 absorber blanket lowers
-    // core-wide poison absorption fraction below 50 pcm; (b) Fast SFR Xe/Sm stays < 50 pcm at BOL.
+fn build_poison_volume_test_bundle() -> NuclearDataBundle {
     let u235 = make_2g_nuclide_with_n2n(
         922_350,
         235.044,
@@ -2482,10 +2502,17 @@ fn poison_estimator_volume_weighting_and_fast_sfr_sub_threshold() {
         empty_fy(),
     );
 
-    let bundle = build_test_sfr_bundle(
+    build_test_sfr_bundle(
         vec![u235, u238_abs, xe135, sm149],
         vec!["driver".to_string(), "absorber".to_string()],
-    );
+    )
+}
+
+#[test]
+fn poison_estimator_volume_weighting_and_fast_sfr_sub_threshold() {
+    // M4-M03: (a) Volume weighting over 1 cm^3 fissile zone vs 1e6 cm^3 absorber blanket lowers
+    // core-wide poison absorption fraction below 50 pcm; (b) Fast SFR Xe/Sm stays < 50 pcm at BOL.
+    let bundle = build_poison_volume_test_bundle();
     let chain = vec![922_350, 922_380, ZAI_XE135, ZAI_SM149];
     let b_2z = BundleBatemanBuilder::new(
         &bundle,
@@ -2557,6 +2584,93 @@ fn poison_estimator_volume_weighting_and_fast_sfr_sub_threshold() {
         })
         .unwrap();
     assert_eq!(stats_fast.auto_substeps, 1);
+}
+
+fn verify_depletion_engine_bad_th_and_timestamp() -> Result<(), atome_data::SolverErr> {
+    let u238 = make_2g_nuclide_with_n2n(
+        922_380,
+        238.051,
+        0.0,
+        0.0,
+        205.0e6,
+        [0.4, 0.8],
+        [0.05, 0.0],
+        [0.0, 0.0],
+        [2.7, 2.4],
+        0.4,
+        0.85,
+        empty_db(),
+        TransmutationBranching {
+            rx_id: vec![0],
+            target_zais: vec![942_390],
+            isomeric_ratios: vec![1.0, 1.0],
+        },
+        empty_fy(),
+    );
+    let pu239 = make_2g_nuclide_with_n2n(
+        942_390,
+        239.052,
+        0.0,
+        0.0,
+        210.0e6,
+        [0.4, 0.6],
+        [1.8, 2.2],
+        [0.0, 0.0],
+        [2.95, 2.88],
+        0.4,
+        0.92,
+        empty_db(),
+        empty_tb(),
+        empty_fy(),
+    );
+    let bdl = build_test_sfr_bundle(vec![u238, pu239], vec!["core".to_string()]);
+    let builder_bad_th = BundleBatemanBuilder::new(
+        &bdl,
+        vec![922_380, 942_390],
+        vec![0],
+        vec![5], // invalid TH index!
+        BatemanOptions::default(),
+    )?;
+    let builder_ok = BundleBatemanBuilder::new(
+        &bdl,
+        vec![922_380, 942_390],
+        vec![0],
+        vec![0],
+        BatemanOptions::default(),
+    )?;
+    let th = ThField::from_bulk(
+        vec![atome_data::Kelvin::new(900.0)],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let engine = CramDepletionEngine::new(0, th.clone(), BurnupConfig::default());
+    assert!(
+        builder_bad_th
+            .assemble_csr(0, &th, &[0.008, 0.002], &[1.0e15, 2.0e14])
+            .is_err(),
+        "out-of-bounds th_idx must error rather than falling back to 600 K"
+    );
+    let mismatched_snaps = [
+        FluxSnapshot {
+            t_s: 0.0,
+            zone_flux: vec![1.0e15, 2.0e14],
+        },
+        FluxSnapshot {
+            t_s: 100.0,
+            zone_flux: vec![1.2e15, 2.2e14],
+        },
+    ];
+    assert!(
+        engine
+            .deplete_zone(&builder_ok, &mismatched_snaps, 200.0, &[0.008, 0.002])
+            .is_err(),
+        "snapshot timestamp delta != dt_s must error"
+    );
+    Ok(())
 }
 
 #[test]
@@ -2639,89 +2753,5 @@ fn depletion_engine_contract_clamp_warnings_fallback_and_ipf_pfd_equivalence() {
     assert!(fb_res.used_metzler_fallback);
 
     // 3. M4-m01: CramDepletionEngine rejects bad timestamps & out-of-bounds TH index
-    let u238 = make_2g_nuclide_with_n2n(
-        922_380,
-        238.051,
-        0.0,
-        0.0,
-        205.0e6,
-        [0.4, 0.8],
-        [0.05, 0.0],
-        [0.0, 0.0],
-        [2.7, 2.4],
-        0.4,
-        0.85,
-        empty_db(),
-        TransmutationBranching {
-            rx_id: vec![0],
-            target_zais: vec![942_390],
-            isomeric_ratios: vec![1.0, 1.0],
-        },
-        empty_fy(),
-    );
-    let pu239 = make_2g_nuclide_with_n2n(
-        942_390,
-        239.052,
-        0.0,
-        0.0,
-        210.0e6,
-        [0.4, 0.6],
-        [1.8, 2.2],
-        [0.0, 0.0],
-        [2.95, 2.88],
-        0.4,
-        0.92,
-        empty_db(),
-        empty_tb(),
-        empty_fy(),
-    );
-    let bdl = build_test_sfr_bundle(vec![u238, pu239], vec!["core".to_string()]);
-    let builder_bad_th = BundleBatemanBuilder::new(
-        &bdl,
-        vec![922_380, 942_390],
-        vec![0],
-        vec![5], // invalid TH index!
-        BatemanOptions::default(),
-    )
-    .unwrap();
-    let builder_ok = BundleBatemanBuilder::new(
-        &bdl,
-        vec![922_380, 942_390],
-        vec![0],
-        vec![0],
-        BatemanOptions::default(),
-    )
-    .unwrap();
-    let th = ThField {
-        t_eff: vec![atome_data::Kelvin::new(900.0)],
-        t_clad: Vec::new(),
-        t_na: Vec::new(),
-        rho_na: Vec::new(),
-        p_na: Vec::new(),
-        mdot_ch: Vec::new(),
-        boiling_margin: Vec::new(),
-    };
-    let engine = CramDepletionEngine::new(0, th.clone(), BurnupConfig::default());
-    assert!(
-        builder_bad_th
-            .assemble_csr(0, &th, &[0.008, 0.002], &[1.0e15, 2.0e14])
-            .is_err(),
-        "out-of-bounds th_idx must error rather than falling back to 600 K"
-    );
-    let mismatched_snaps = [
-        FluxSnapshot {
-            t_s: 0.0,
-            zone_flux: vec![1.0e15, 2.0e14],
-        },
-        FluxSnapshot {
-            t_s: 100.0,
-            zone_flux: vec![1.2e15, 2.2e14],
-        },
-    ];
-    assert!(
-        engine
-            .deplete_zone(&builder_ok, &mismatched_snaps, 200.0, &[0.008, 0.002])
-            .is_err(),
-        "snapshot timestamp delta != dt_s must error"
-    );
+    verify_depletion_engine_bad_th_and_timestamp().unwrap();
 }

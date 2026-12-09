@@ -302,7 +302,27 @@ let make_ecco33_smoke () : bundle =
   let n_rx_ss = Array.length default_rx_ss_names in
   let n_t = Array.length default_temp_grid in
   let n_s0 = Array.length default_s0_grid in
-  let make_nuc z a m mass fissile =
+  let make_steel_f_factors () =
+    let arr = Array.make (n_rx_ss * n_t * n_s0 * g) 1.0 in
+    let sqrt_t0 = Float.sqrt 293.6 in
+    for rx = 0 to n_rx_ss - 1 do
+      if rx <> 2
+      then
+        for t = 0 to n_t - 1 do
+          let st = Units.sqrt_kelvin default_temp_grid.(t) -. sqrt_t0 in
+          for s = 0 to n_s0 - 1 do
+            let ls0 = Float.log (Units.to_float default_s0_grid.(s)) in
+            for grp = 8 to 25 do
+              let v = 0.72 +. (0.0025 *. st) +. (0.020 *. ls0) in
+              let idx = (((((rx * n_t) + t) * n_s0) + s) * g) + grp in
+              arr.(idx) <- v
+            done
+          done
+        done
+    done;
+    arr
+  in
+  let make_nuc ~steel z a m mass fissile =
     let sig_t = Array.make g 8.0 in
     let sig_c = Array.make g 0.3 in
     let sig_f = Array.init g (fun _ -> if fissile then 1.8 else 0.0) in
@@ -345,7 +365,10 @@ let make_ecco33_smoke () : bundle =
     ; kappa_decay_ev = Units.ev (if fissile then 9.0e6 else 0.0)
     ; kappa_capture_ev = Units.ev 6.5e6
     ; sigma_inf = sig_inf
-    ; f_factors = Array.make (n_rx_ss * n_t * n_s0 * g) 1.0
+    ; f_factors =
+        (if steel
+         then make_steel_f_factors ()
+         else Array.make (n_rx_ss * n_t * n_s0 * g) 1.0)
     ; scatter_l = [| s0; zero_csr g; zero_csr g; zero_csr g |]
     ; chi_prompt = chi_p
     ; chi_delayed = chi_d
@@ -393,11 +416,14 @@ let make_ecco33_smoke () : bundle =
   ; decay_heat = { alpha_h = [| 1.0 |]; lambda_h_s_inv = [| 0.01 |] }
   ; sph_factors = [||]
   ; nuclides =
-      [| make_nuc 92 235 0 235.0439 true
-       ; make_nuc 92 238 0 238.0508 true
-       ; make_nuc 94 239 0 239.0522 true
-       ; make_nuc 94 240 0 240.0538 true
-       ; make_nuc 11 23 0 22.9898 false
+      [| make_nuc ~steel:false 92 235 0 235.0439 true
+       ; make_nuc ~steel:false 92 238 0 238.0508 true
+       ; make_nuc ~steel:false 94 239 0 239.0522 true
+       ; make_nuc ~steel:false 94 240 0 240.0538 true
+       ; make_nuc ~steel:false 11 23 0 22.9898 false
+       ; make_nuc ~steel:true 26 56 0 55.9349 false
+       ; make_nuc ~steel:true 24 52 0 51.9405 false
+       ; make_nuc ~steel:true 28 58 0 57.9353 false
       |]
   }
 ;;

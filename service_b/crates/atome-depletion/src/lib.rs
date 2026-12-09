@@ -33,12 +33,18 @@ pub use metrics::{
 };
 pub use sparse_lu::{SparseComplexLu, SymbolicOrdering};
 
+/// Crate identifier string.
 pub const CRATE_NAME: &str = "atome-depletion";
 
 /// Raw CSR triplet `(indptr, indices, values)`.
 pub type CsrTriplet = (Vec<u32>, Vec<u32>, Vec<f64>);
 
+/// Trait assembling zone-wise sparse Bateman depletion matrices from shielded microscopic data.
 pub trait BatemanBuilder: Send + Sync {
+    /// Assembles the canonical Bateman CSR triplet `(indptr, indices, values)` for `zone_id`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if zone data, temperatures, densities, or fluxes fail validation.
     fn assemble_csr(
         &self,
         zone_id: usize,
@@ -48,7 +54,12 @@ pub trait BatemanBuilder: Send + Sync {
     ) -> Result<CsrTriplet, SolverErr>;
 }
 
+/// Trait integrating zone-wise Bateman ODEs over a depletion step.
 pub trait DepletionEngine: Send + Sync {
+    /// Depletes `n_init` over interval `dt_s` given piecewise flux snapshots.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if inputs mismatch or the matrix exponential solver fails.
     fn deplete_zone(
         &self,
         bateman: &dyn BatemanBuilder,
@@ -58,6 +69,8 @@ pub trait DepletionEngine: Send + Sync {
     ) -> Result<Vec<f64>, SolverErr>;
 }
 
+/// Smoke-test link helper verifying workspace dependency wiring.
+#[must_use]
 pub fn smoke_link() -> u32 {
     atome_kernel::smoke_checked_add(2, 1)
 }

@@ -5,12 +5,16 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "SP3/P1 FVM, Trigonal-Z NEM, eigenvalue, adjoint, and PCQM solvers for Atome"
 
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
 atome-data = { path = "../atome-data" }
 atome-mesh = { path = "../atome-mesh" }
+rayon = "1.12"
 
 [lints]
 workspace = true

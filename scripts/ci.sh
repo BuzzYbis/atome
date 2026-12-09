@@ -5,11 +5,12 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "==> (a) Typst compile specifications & simulation report into export/"
+echo "==> (a) Typst compile specifications, simulation report & novice guide into export/"
 mkdir -p export
 typst compile docs/main_physics.typ export/main_physics.pdf
 typst compile docs/main_numerics.typ export/main_numerics.pdf
 typst compile docs/main_results.typ export/main_results.pdf
+typst compile docs/main_guide.typ export/main_guide.pdf
 
 echo "==> (b) Service A (OxCaml / Dune build, tests, format)"
 (
@@ -34,7 +35,7 @@ echo "==> (c) Service B (Rust fmt, Clippy, workspace tests + Creusot proof repla
   cd "$REPO_ROOT/service_b"
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
-  cargo test --workspace
+  cargo test --workspace --locked
   cargo creusot --replay -p atome-kernel
 )
 
@@ -42,8 +43,8 @@ echo "==> (d) Kani bounded model checking (atome-data & atome-kernel)"
 if cargo kani --version >/dev/null 2>&1; then
   (
     cd "$REPO_ROOT/service_b"
-    cargo kani -p atome-data
-    cargo kani -p atome-kernel
+    cargo kani -p atome-data -j --output-format terse
+    cargo kani -p atome-kernel -j --output-format terse
   )
 else
   echo "cargo-kani not installed; skipping Kani bounded model checking."

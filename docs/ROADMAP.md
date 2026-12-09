@@ -24,13 +24,17 @@ flowchart LR
   M3 --> M4
   M2 --> M5["M5: Sodium TH & Picard AA (C11-C13)"]
   M3 --> M5
-  M3 --> M6["M6: PCQM & Direct BDF-2 (C14)"]
+  M3 --> M6["M6: PCQM, Direct BDF-2 & KGH (C14)"]
   M5 --> M6
-  M3 --> M7a["M7a: FVM-SP3 SFR Benchmarks"]
+  M3 --> M7a["M7a (Tier 1 / v1.5): Full 919-Hex FVM-SP3 + Pin Recon"]
   M4 --> M7a
   M5 --> M7a
   M6 --> M7a
-  M7a --> M7b["M7b: Trigonal-Z Nodal Upgrade"]
+  M7a --> M7b["M7b (v1.5+): Trigonal-Z Nodal SP3 Upgrade"]
+  M7a --> M8a["M8a (Tier 2a / v2.0): Hot-SA 546-Subchannel Zoom"]
+  M7b --> M8b["M8b (Tier 2b / v2.0): Blackwell RTX GPU + Full-Core Pin TH"]
+  M8a --> M8b
+  M8b --> M9["M9 (Tier 3 / v3+ Opt.): Local Pin-Mesh Neutronics"]
 ```
 
 ---
@@ -40,20 +44,22 @@ flowchart LR
 ```text
 atome/
 ├── LICENSE                       # MIT License (source code)
+├── Makefile                      # Root orchestration (check, ci, demos, report, profiling)
 ├── README.md                     # Project entry point, quickstart & documentation index
 ├── docs/
 │   ├── LICENSE                   # CC-BY-4.0 License (documentation & non-code assets)
 │   ├── main_physics.typ          # ATOME-SPEC-01 Continuous Physical Model
 │   ├── main_numerics.typ         # ATOME-SPEC-02 Numerical Methods & Software API
+│   ├── main_results.typ          # ATOME-REPORT-01 Verification Results Report
+│   ├── main_guide.typ            # ATOME-GUIDE-01 Visual Companion Guide
 │   ├── common/                   # Shared Typst template (#proof, grayscale) & notation
 │   ├── references.yml            # Hayagriva bibliography (46 cited works)
 │   ├── sections_physics/         # Spec 01 chapters + analytical proofs P1-P2
 │   ├── sections_numerics/        # Spec 02 chapters + proofs P3-P5 + Creusot table
 │   ├── OVERVIEW.md               # Repository architecture & source code overview
-│   ├── REVIEW_SPEC.md            # Closed specification review ledger (REV-001..REV-055)
-│   ├── REVIEW.md                 # M0/M1 codebase review findings & gate tracker (CR-*)
+│   ├── REVIEW.md                 # M0-M5 codebase review & CPU performance profiling tracker
 │   └── ROADMAP.md                # This milestone & verification plan
-├── export/                       # Compiled ATOME-SPEC-01 & ATOME-SPEC-02 PDFs
+├── export/                       # Compiled SPEC-01/02, REPORT-01 & GUIDE-01 PDFs
 ├── service_a/                    # OxCaml 5.4.0+ox / Dune workspace (Nuclear Data Pipeline)
 │   ├── dune-project
 │   ├── bin/                      # 1-line main.ml -> Atome_bundle.Cli.run ()
@@ -88,9 +94,12 @@ atome/
 | **M3** | Inner Krylov, Wielandt / Krylov–Schur & exact discrete adjoint | `P4` | `C7`–`C8` | Analytical $k_\infty$/buckling, $\|k_{\text{eff}}^\dagger - k_{\text{eff}}\| < 10^{-7}$ |
 | **M4** | Substepped CRAM-14/16 (`IPF`/`PFD`), $\mathrm{Xe}/\mathrm{Sm}$ & CE/LI–LE/QI | `P2` | `C9`–`C10` | 3-nuclide chain ($< 10^{-12} \|N(0)\|$), closed-chain atoms ($< 10^{-13}$) |
 | **M5** | Radial pin TDMA, 1D Na channel, feedbacks & Anderson Picard | `P5` | `C11`–`C13` | Analytical pin $O(\Delta r^2)$, global enthalpy balance ($< 10^{-12}$) |
-| **M6** | PCQM + Radau IIA, ANS-5.1 decay heat & Direct BDF-2 fallback | — | `C14` | Verification-mode null transient ($< 10^{-10}$), $1.15\;\$$ PCQM vs. BDF-2 ($< 0.5\%$) |
-| **M7a** | Baseline v1 full-core SFR validation on **FVM-$\mathrm{SP}_3$ + SPH** | — | Full `C1`–`C14` CI green | Superphénix Part I (`Conf1`/`Conf2`) & II, OECD/NEA SFR & Phénix CRW |
-| **M7b** | **Level 2 Trigonal-$Z$ NEM $\mathrm{SP}_3$** upgrade & re-validation | — | Full `C1`–`C14` CI green | Tightened criticality ($\pm 100\;\text{pcm}$) & full Part I/II/NEA parity |
+| **M6** | PCQM + Radau IIA, ANS-5.1 decay heat, Direct BDF-2 & **KGH feedback CLI** | — | `C14` | Verification-mode null transient ($< 10^{-10}$), $1.15\;\$$ PCQM vs. BDF-2 ($< 0.5\%$), Superphénix $(k, g, h)$ check |
+| **M7a** | **Tier 1 (v1.5):** Full 919-hex (or 307-hex) 1.60 m 3D FVM-$\mathrm{SP}_3$ + exact-pin OpenMC XS/SPH ($117{,}493$ pin powers, $941$ TDMA pins) | — | Full `C1`–`C14` CI green | Superphénix Part I (`Conf1`/`Conf2`) & II, OECD/NEA SFR & Phénix CRW |
+| **M7b** | **v1.5+:** **Level 2 Trigonal-$Z$ NEM $\mathrm{SP}_3$** upgrade & re-validation | — | Full `C1`–`C14` CI green | Tightened criticality ($\pm 100\;\text{pcm}$) & full Part I/II/NEA parity |
+| **M8a** | **Tier 2a (v2.0):** Hot-assembly `SubchannelThModel` (546-subchannel / 271-pin zoom on top $N_{\text{hot}} = 1\text{–}7$ SAs, Cheng–Todreas sweeping) | — | `C1`–`C14` + subchannel bounds | Intra-bundle $\Delta T_{\text{sub}}$ & hot-pin temperature convergence vs. `DASSH` |
+| **M8b** | **Tier 2b (v2.0 — Blackwell RTX):** `--features cuda` (`cudarc` + cuSPARSE BSR + FP64/FP32 precond.) + batched CRAM-16 + all $97{,}018$–$117{,}493$ TH pins | — | `C1`–`C14` + CPU oracle bit-parity | Full 3D 33-group + full-core pin-by-pin subchannel solve ($\sim 4\text{–}6\;\text{GB}$ VRAM) |
+| **M9** | **Tier 3 (v3+ Optional):** Local explicit pin-cell neutronics mesh inside $1\text{–}7$ target SAs ($31\;\mathrm{B}_4\mathrm{C}$ + up to $1{,}626$ MOX pins) | — | Full `C1`–`C14` CI green | Pin-mesh vs. Tier 1 SPH/form-factor absorber/diluent power parity |
 
 ---
 
@@ -98,7 +107,7 @@ atome/
 
 ### Milestone 0 — Technical Review Closure, Formal Spec Proofs, Regression Baseline & Monorepo Scaffold
 - **Objectives:**
-  - Close all Critical and Major technical review findings (`REV-001`–`REV-055` in [REVIEW_SPEC.md](REVIEW_SPEC.md), all Status: `Closed`) across the specifications, API contract, and roadmap prior to writing solver code; track M0/M1 implementation findings in [REVIEW.md](REVIEW.md).
+  - Close all Critical and Major technical review findings (`REV-001`–`REV-055`, closed prior to implementation) across the specifications, API contract, and roadmap prior to writing solver code; track `M0`–`M5` audit findings and CPU optimization passes in [REVIEW.md](REVIEW.md).
   - Lock analytical proofs `P1`–`P5` (`P1a`, `P1b`, `P2`, `P3`, `P4`, `P5a`, `P5b`) inside [02_neutronics.typ](sections_physics/02_neutronics.typ), [04_depletion.typ](sections_physics/04_depletion.typ), [01_discretization.typ](sections_numerics/01_discretization.typ), [02_eigenvalue.typ](sections_numerics/02_eigenvalue.typ), and [05_th_coupling.typ](sections_numerics/05_th_coupling.typ), and lock Creusot obligations (`C1`–`C14`) in [07_verification.typ](sections_numerics/07_verification.typ).
   - Build a **single-source-of-truth closure & source-table regression baseline**: exact-rational (`i128`) differential tests and tabulated property tests against `IAEA-TECDOC-1496` ($\mathrm{UO}_2$ $c_p$), `ORNL/TM-2000/351` (MOX $k$, $\mathrm{PuO}_2$ $c_p$), `ANL/RE-95/2` (sodium EOS), and `DASSH` (Cheng–Todreas), paired directly with Creusot `Real` positivity/monotonicity/SPD proofs in `atome-kernel::{closures, marshak}` sharing the same rational constants as runtime `f64` code.
   - Initialize the polyglot monorepo (`service_a/` Dune workspace on OxCaml `5.4.0+ox` — currently standard OCaml 5.4+ compatible `private float` until `float#` hot loops are enabled; `service_b/` Cargo workspace with [rust-toolchain.toml](../service_b/rust-toolchain.toml) `nightly-2026-08-03` and direct git pin for `creusot-std` in [atome-kernel/Cargo.toml](../service_b/crates/atome-kernel/Cargo.toml)), native `hdf5` system dependency, cached `@preview/lovelace:0.3.1` Typst package, and CI pipeline ([scripts/ci.sh](../scripts/ci.sh), [.github/workflows/ci.yml](../.github/workflows/ci.yml)).
@@ -183,11 +192,12 @@ atome/
 
 ---
 
-### Milestone 5 — Multi-Channel Liquid-Sodium Thermal-Hydraulics & Multiphysics Coupling
+### Milestone 5 — Multi-Channel Liquid-Sodium Thermal-Hydraulics & Multiphysics Coupling *(Implemented & Verified)*
 - **Objectives:**
-  - Implement `CoolantEos` (`SodiumFinkLeibowitz` + boiling alarm), Cheng–Todreas bundle friction, and liquid-metal Nusselt correlations ([05_thermal_hydraulics.typ](sections_physics/05_thermal_hydraulics.typ)), including perimeter-averaged inter-wrapper exchange $q''_{\text{IWF}}$ and `Bu = 0` vs. `Bu > 0` $F_R$ selection.
-  - Implement 1D radial annular fuel pin Crank–Nicolson TDMA (Carbajo MOX with fixed single-step `F_por(p)` + Lucuta + Fink/Carbajo `2 C_2 T` $C_p$ + Ross–Stoute + Kim 316Ti) ([05_th_coupling.typ](sections_numerics/05_th_coupling.typ)).
-  - Implement 1D conservative axial enthalpy FVM (`eq:na-fvm`), common-plenum $\Delta P$ momentum flow-split (`eq:na-momentum-disc` with inlet orifice loss $K_{\text{orif},c}$ outside the axial sum), volume-averaged $T_{\text{eff}}$ Doppler feedback ([06_feedbacks.typ](sections_physics/06_feedbacks.typ)), and Anderson-accelerated Picard (`alg:anderson-picard`).
+  - Implement `CoolantEos` (`SodiumFinkLeibowitz` + boiling alarm), Cheng–Todreas bundle friction, and liquid-metal Nusselt correlations ([05_thermal_hydraulics.typ](sections_physics/05_thermal_hydraulics.typ)), including perimeter-averaged inter-wrapper exchange $q''_{\text{IWF}}$, low-$Pe$ conductive sodium limit on tight $p/D = 1.0673$ blanket bundles (`ConstantH(8.5e4)`), and `Bu = 0` vs. `Bu > 0` $F_R$ selection.
+  - Implement 1D radial annular fuel pin Crank–Nicolson TDMA (Carbajo MOX with fixed single-step `F_por(p)` + Lucuta + Fink/Carbajo `2 C_2 T` $C_p$ + Ross–Stoute + Kim 316Ti) ([05_th_coupling.typ](sections_numerics/05_th_coupling.typ)) with Superphénix pin dimensions ($R_{\text{ci}} = 3.685\;\text{mm}$, $R_{\text{co}} = 4.25\;\text{mm}$, $0.565\;\text{mm}$ wall, $115\;\mu\text{m}$ cold gap).
+  - Implement 1D conservative axial enthalpy FVM (`eq:na-fvm`), common-plenum $\Delta P$ momentum flow-split (`eq:na-momentum-disc` with 3-zone graded radial blanket inlet orifice loss $K_{\text{orif},c}$ outside the axial sum), volume-averaged $T_{\text{eff}}$ Doppler feedback including resonant ${}^{56}\mathrm{Fe}$ structural steel shielding ([06_feedbacks.typ](sections_physics/06_feedbacks.typ)), single-perturbation reactivity decomposition (Doppler, core/IC sodium density, axial expansion), and Anderson-accelerated Picard (`alg:anderson-picard`).
+  - Pre-M6 CPU performance passes (Passes 1–4): flat contiguous SoA + $2 \times 2$ BSR layouts, RCM exact envelope Cholesky, cached symbolic CRAM-16 LU ordering, lazy `OnceLock` adjoint preconditioners, pre-scaled short-chain `IC(0)` / `f32` `BlockIc0Core` slabs, and warm-started Wielandt depletion steps.
 - **Creusot Proof Obligations (`atome-kernel`):**
   - `C11` (`tdma`): Prove TDMA index panic-freedom (`n >= 2`) and prove strictly positive pivots over Creusot ghost `Real` under the weak diagonal-dominance invariant $b_k' \geqslant |c_k| > 0$ ($k < N_r$) and $b_{N_r}' > 0$ (`P5a`, covering both steady state and transient), paired with an explicit `f64` runtime pivot guard ($b_k' > \varepsilon_{\text{pivot}}$).
   - `C12` (`channel`): Prove automatic upwind index selection for $\dot{m}_c \geqslant 0$ vs. $\dot{m}_c < 0$ stays in `[0, N_z)` and the boiling alarm triggers whenever $T_{\text{Na},j} \geqslant T_{\text{sat}}(P_j) - \Delta T_{\text{margin}}$.
@@ -200,36 +210,104 @@ atome/
 ---
 
 ### Milestone 6 — Stiff Fast-Reactor Transients (PCQM + Radau IIA + Direct BDF-2)
-- **Objectives:**
+- **Objectives:** *(Validate the first M6 pass cleanly on CPU to lock all mathematical gates before GPU porting.)*
   - Implement `TransientSolver` driver trait ([06_api_software.typ](sections_numerics/06_api_software.typ)) supporting both **PCQM** (`alg:pcqm`) and **`DirectImplicit`** (BDF-1 / variable-step BDF-2).
   - Implement exponential precursor weights, Radau IIA (3-stage, 5th-order) PRK micro-steps, 23-group ANSI/ANS-5.1 decay heat initialized by irradiation time $T_{\text{irr}}$ (fresh core $T_{\text{irr}} = 0 \implies H_j(0) = 0$), inner implicit TH + prompt $(\varepsilon_z, +H_0\varepsilon_z)$ Picard loop, and explicit thermal-lag $( \varepsilon_r, \Delta z_{\text{CR,struct}} )$ structural strains ([03_transients.typ](sections_numerics/03_transients.typ)).
-  - Export synchronized `timeseries.csv`, 2D `plotters` PNG→MP4 dashboards, and 3D `.vtu`/`.pvd` ParaView animation sequences (with optional HDF5+XDMF for large 3D runs in M7).
+  - Export synchronized `timeseries.csv`, 2D `plotters` SVG/PNG dashboards, and 3D `.vtu`/`.pvd` ParaView animation sequences (with optional HDF5+XDMF for large 3D runs in M7+).
 - **Creusot Proof Obligations (`atome-kernel`):**
   - `C14` (`pcqm_ctrl`): Prove adaptive macro-step controller keeps $\Delta t_{\text{shape}} \in [\Delta t_{\min}, \Delta t_{\max}]$, halving rejection loop terminates cleanly or raises an explicit min-step error, and $\max(\eta_\Psi, 10^{-8}) > 0$ guards division.
 - **Associated Tests:**
   - **Null-Transient Conservation (Verification Mode):** Starting from a $10^{-13}$-converged steady state ($1/k_0$-normalized fission, $|\rho_0| \ll 10^{-12}$, equilibrium decay heat $T_{\text{irr}} \to \infty$ or fixed TH), verify $\max_t |p(t) - 1| < 10^{-10}$ (PCQM) and $\max_t |P(t)/P(0) - 1| < 10^{-10}$ (Direct BDF-2) over 100 steps at $\rho = 0$.
   - **Super-Prompt-Critical Rod Ejection ($1.15\;\$$):** PCQM vs. Direct BDF-2 agree within $< 0.5\%$ peak power and $< 0.2\%$ total energy.
+  - **KGH Stationary Feedback Verification:** Add a 3-perturbation CLI benchmark ($\mathrm{d}T_{\text{in}}, \mathrm{d}\Delta T, \mathrm{d}P$) comparing ATOME directly against Superphénix plant measurements ($k = -1.41$, $g = -1.2$, $h = -3.1$, Garcia-Cervantes Table 9.7).
   - **Coupled Space-Time MMS:** Verify $O(h, \Delta t)$ (upwind + Backward Euler `@eq:na-fvm`) and $O(h^2, \Delta t^2)$ (conduction-dominated / zero-flow limit with Crank–Nicolson pin + Direct BDF-2) convergence.
 
 ---
 
-### Milestone 7a — Baseline International SFR Validation (FVM-$\mathrm{SP}_3$ + SPH)
+### Milestone 7a — Tier 1 (v1.5): Full-Core 919-Hex 3D SFR Validation & Pin Power Reconstruction
 - **Objectives:**
-  - Validate the full-core v1 multiphysics solver first on **FVM-$\mathrm{SP}_3$ + SPH** (6- or 24-triangle sub-meshing) against the open international SFR benchmark matrix ([07_verification.typ](sections_numerics/07_verification.typ)) so any cross-section, SPH, or TH coupling biases are isolated before introducing nodal response matrices:
+  - Scale from 7-hex / 20-ring RZ models to the full **919-assembly** ($\sim 3.7\;\text{m}$ hexagonal honeycomb, optional $120^\circ$ / 307-hex rotational sector) and **1.60 m** multi-zone axial column (0.30 m lower blanket + 1.00 m active annular MOX + 0.30 m upper blanket + plena) using offline **OpenMC** exact-pin lattices (**271** MOX, **91** RB, **31** $\mathrm{B}_4\mathrm{C}$ pins + color-sets with 18 DIMEP steel diluents) $\to$ **33-group** `JEFF-3.3` XS + SPH + per-pin form factors (`/pin_recon/{region_id}/form_factors`).
+  - Solve full-core **FVM-$\mathrm{SP}_3$ + SPH** (`Tri(1)` 6 triangles/hex $\times$ 40–60 axial layers), reconstruct power for all **117,493** fuel/blanket pins, and couple **941 explicit TDMA pins** ($358 \times 2$ avg + peak MOX + $225$ avg RB) with 3-zone graded radial blanket orificing (`superphenix_919.json`).
+  - Validate against the open international SFR benchmark matrix ([07_verification.typ](sections_numerics/07_verification.typ)):
     - **Superphénix Start-Up Part I (`Conf1` / `Conf2`):** Critical $k_{\text{eff}}$ ($\pm 300\;\text{pcm}$ FVM-$\mathrm{SP}_3$), assembly fission power maps ($\pm 2\%$ RMS), whole-core & zone fuel Doppler ($-1135\;\text{pcm}$, $\pm 5\%$), Na void ($+968\;\text{pcm}$ `Conf1` / $+853\;\text{pcm}$ `Conf2`, $\pm 5\text{–}8\%$), kinetics ($\beta_{\text{eff}} = 370.7\;\text{pcm}$, $\Lambda = 4.94 \times 10^{-7}\;\text{s}$, $\pm 2\%$), CSD bank S-curve ($\pm 3\text{–}5\%$).
-    - **OECD/NEA SFR Benchmark:** BOC/EOC $k_{\text{eff}}$ swing and actinide inventories ($\pm 1\text{–}2\%$ major, $\pm 5\%$ minor actinides; v1 coupled TH on oxide cores, carbide/metal cores in isothermal neutronics/burnup mode).
-    - **Superphénix Part II & Phénix EOL Control Rod Withdrawal (`TECDOC-1742`):** Transient peak power ($\pm 3\%$), outlet sodium temperature ($\pm 5\;\text{K}$), and peak cladding temperature ($\pm 10\;\text{K}$). *(v2 deferred: Phénix EOL Natural Circulation `IAEA-TECDOC-1703` once primary IHX loop is added.)*
+    - **OECD/NEA SFR Benchmark:** BOC/EOC $k_{\text{eff}}$ swing and actinide inventories ($\pm 1\text{–}2\%$ major, $\pm 5\%$ minor actinides; coupled TH on oxide cores, carbide/metal cores in isothermal neutronics/burnup mode).
+    - **Superphénix Part II & Phénix EOL Control Rod Withdrawal (`TECDOC-1742`):** Transient peak power ($\pm 3\%$), outlet sodium temperature ($\pm 5\;\text{K}$), and peak cladding temperature ($\pm 10\;\text{K}$). *(v2+ deferred: Phénix EOL Natural Circulation `IAEA-TECDOC-1703` once primary IHX loop is added.)*
 - **Formal Proof Obligations:**
   - 100% of `C1`–`C14` obligations re-verified automatically by `cargo creusot --replay` in release CI with zero `#[trusted]`/`admit` holes inside executable integer/structural contracts (real-number algebraic invariants `C6`/`C11` proved over ghost `Real` and bridged to `f64` via runtime guards and rational regression tests).
 - **Associated Tests:**
-  - End-to-end automated benchmark scorecard locked to `NuclearDataBundle` SHA-256 digests, NJOY/OpenMC/HDF5 provenance metadata, and `git` commit SHA, plus full-core 2D (`plotters`) & 3D (`.vtu`/`.pvd` or HDF5+XDMF) visual verification exports.
+  - End-to-end automated benchmark scorecard locked to `NuclearDataBundle` (Schema v1.5) SHA-256 digests, NJOY/OpenMC/HDF5 provenance metadata, and `git` commit SHA, plus full-core 2D (`plotters`) & 3D (`.vtu`/`.pvd` or HDF5+XDMF) visual verification exports.
 
 ---
 
-### Milestone 7b — Level 2 Trigonal-$Z$ Nodal $\mathrm{SP}_3$ Upgrade & Full Re-Validation
+### Milestone 7b — v1.5+: Level 2 Trigonal-$Z$ Nodal $\mathrm{SP}_3$ Upgrade & Full Re-Validation
 - **Objectives:**
   - Implement Level 2 **Trigonal-$Z$ Nodal $\mathrm{SP}_3$** (6 equilateral triangular prisms per hexagonal assembly, Duerigen & Fridman 2012) atop Level 1's 6-triangle connectivity ([01_discretization.typ](sections_numerics/01_discretization.typ)), tightening Superphénix `Conf1` criticality target to $\pm 100\;\text{pcm}$ (Trigonal-$\mathrm{SP}_3$ + SPH).
   - Re-execute the full M7a benchmark scorecard and verify agreement between fine-mesh FVM-$\mathrm{SP}_3$ and Trigonal-$Z$ NEM $\mathrm{SP}_3$.
+
+---
+
+### Milestone 8a — Tier 2a (v2.0): Hot-Assembly Pin-by-Pin Subchannel Zoom (`SubchannelThModel`)
+- **Objectives:**
+  - Implement `SubchannelThModel` behind the existing `ThermalHydraulicsModel` trait, storing the static **546-subchannel** adjacency graph for 271-pin MOX bundles (`486` interior + `54` wall/edge + `6` corner) and **186-subchannel** graph for 91-pin RB bundles (`150` interior + `30` wall/edge + `6` corner) coupled radially via Cheng–Todreas wire-wrap sweeping and turbulent cross-flow mixing.
+  - Solve all `941` core avg+peak TDMA pins **plus** full **271-pin / 546-subchannel** thermal-hydraulics on the top $N_{\text{hot}} = 1\text{–}7$ limiting assemblies (`+271` to `+1,897` explicit radial TDMA pins) driven by Tier 1 reconstructed pin powers on Apple M2 CPU or Blackwell RTX.
+
+---
+
+### Milestone 8b — Tier 2b (v2.0 — Blackwell RTX): CUDA Backend & Full-Core Pin-by-Pin Subchannel TH
+- **Objectives:**
+  - Implement a `--features cuda` backend using **`cudarc`** (`cuSPARSE` BSR SpMV + `cuBLAS` dot/axpy + compact `NVRTC` kernels for group scattering, Bondarenko interpolation, and fused 1D TH updates), keeping the pure-Rust CPU backend as the bit-exact verification oracle.
+  - Keep the entire core **resident in VRAM** ($\sim 4\text{–}6\;\text{GB}$ total, comfortably inside 32 GB RTX 5090 / 96 GB RTX PRO 6000) with zero per-iteration PCIe array transfers; use **mixed-precision preconditioning** (strict `f64` outer Krylov vectors, Wielandt shifts, adjoint dot products, and residuals paired with `f32` within-group preconditioners to bypass Blackwell's 1:64 FP64 compute throttle without sacrificing $10^{-10}\text{–}10^{-12}$ convergence gates).
+  - Scale `SubchannelThModel` across GPU streaming multiprocessors to solve **all 97,018 MOX pins + 195,468 subchannels** simultaneously (or all **117,493** MOX+RB pins + **237,318** subchannels) $\times 40\text{–}60$ axial layers, alongside **batched GPU CRAM-16** across all assembly $\times$ axial burnup zones (`150–300` explicit nuclides) and full-3D Direct BDF-2 vs. PCQM transient cross-checks.
+
+---
+
+### Milestone 9 — Tier 3 (v3+ Optional): Local Explicit Pin-Mesh Neutronics Cutout
+- **Objectives:**
+  - Embed an explicit pin-cell neutronics mesh inside $1\text{–}7$ target assemblies ($31\;\mathrm{B}_4\mathrm{C}$ absorber pins + up to $1{,}626$ explicit MOX pins) while keeping the remainder of the 919-assembly core homogenized, coupled directly to Tier 2a/2b subchannel TH for steep control-rod / diluent flux-gradient verification.
+
+---
+
+### 4.1 Full-Core 3D & Pin-Resolved Architecture Reference (`ATOME-SPEC-01/02 v1.5 & v2.0`)
+
+1. **Exact Macro-Core Shape (Cold $20\,^\circ\mathrm{C}$ Geometry):**
+   - **Radial honeycomb:** **919** trimmed hexagonal assemblies ($\sim 3.7\;\text{m}$ flat-to-flat) on a regular hexagonal lattice with diagrid pitch $P_{\text{SA}} = 179.0\;\text{mm}$. Outer hexcan flat-to-flat $173.0\;\text{mm}$, Type 316Ti wall thickness $4.5\;\text{mm}$, inner flat-to-flat $D_{\text{flat,in}} = 164.0\;\text{mm}$, separated by a $6.0\;\text{mm}$ inter-wrapper liquid-sodium gap. Supports **Full $360^\circ$ (919 SAs)** for asymmetric transients and **$120^\circ$ ($2\pi/3$) Rotational Sector ($\sim 307$ SAs)** for steady-state criticality and cycle depletion.
+   - **Axial extrusion:** Fissile MOX assemblies (IC & OC) stack `Lower plenum/shielding` $\to$ `0.30 m` solid depleted $\mathrm{UO}_2$ lower axial blanket $\to$ `1.00 m` active annular MOX $\to$ `0.30 m` solid depleted $\mathrm{UO}_2$ upper axial blanket $\to$ `Upper plenum`. Radial blanket (RB) assemblies form a continuous `1.60 m` solid depleted $\mathrm{UO}_2$ column aligned with the active + axial blanket stack.
+
+   | Core Zone | Assemblies | Lattice Geometry | Pins / Assembly | Total Physical Pins |
+   | :--- | ---: | :--- | ---: | ---: |
+   | Inner Core MOX (IC) | 190 | 10-ring triangular hex | 271 | 51,490 |
+   | Outer Core MOX (OC) | 168 | 10-ring triangular hex | 271 | 45,528 |
+   | *Subtotal: Active Fissile MOX* | *358* | *10-ring triangular hex* | *271* | *97,018 MOX pins* |
+   | Radial Blanket $\mathrm{UO}_2$ (RB) | 225 | 6-ring triangular hex | 91 | 20,475 fertile pins |
+   | Main Control Rods (SCP / CSD) | 21 | Circular/hex $\mathrm{B}_4\mathrm{C}$ cluster | 31 | 651 absorber pins |
+   | Backup Shutdown (SAC / DSD) | 3 | Benchmark: 31-pin (Plant: 4/6–8 pin) | 31 | 93 absorber pins |
+   | Steel Diluents (DIMEP / DDC) | 18 | 84 steel rods + central capsule | (steel/bypass) | (1,512 steel rods) |
+   | Steel Reflectors | 294 | Solid/slotted 316Ti blocks | (steel/bypass) | — |
+   | **TOTAL CORE** | **919** | **3D Hex-Z Honeycomb** | — | **117,493 fuel/blanket + 744 absorber pins** |
+
+2. **Exact Pin, Wire-Wrap & Subchannel Geometry ($20\,^\circ\mathrm{C}$):**
+   - **Fissile MOX Bundle (271 Pins, $R = 10$ rings, $N_{\text{pin}} = 3R(R-1)+1$, 10 pins/flat):** 4 radial layers — central void bore $R_{\text{in}} = 1.00\;\text{mm}$ ($2.00\;\text{mm}$ ID); annular MOX pellet $R_{\text{fo}} = 3.57\;\text{mm}$ ($7.14\;\text{mm}$ OD; solid $7.07\;\text{mm}$ OD $\mathrm{UO}_2$ in $0.30\;\text{m}$ axial blankets); helium/fission-gas gap $\delta_{\text{gap}} = 115\;\mu\text{m}$ ($3.57 \to 3.685\;\text{mm}$); Type 316Ti cladding $R_{\text{ci}} = 3.685\;\text{mm}$, $R_{\text{co}} = 4.25\;\text{mm}$ ($8.50\;\text{mm}$ OD, $0.565\;\text{mm}$ wall). Pitch $p_{\text{pin}} = 9.80\;\text{mm}$ ($p_{\text{pin}}/D = 1.153$), helical spacer wire $d_{\text{wire}} \approx 1.2\;\text{mm}$ ($D_{\text{eq}} = 8.584\;\text{mm}$). Subchannels: $6(9)^2 = 486$ interior + $6(9) = 54$ wall/edge + $6$ corner = **546 subchannels / SA**.
+   - **Radial Blanket Bundle (91 Pins, $R = 6$ rings, 6 pins/flat):** Solid depleted $\mathrm{UO}_2$ ($R_{\text{in}} = 0$, $14.36\;\text{mm}$ OD), cladding ID/OD $14.66 / 15.835\;\text{mm}$, pitch $p_{\text{pin}} = 16.90\;\text{mm}$ ($p_{\text{pin}}/D = 1.0673$). Subchannels: $6(5)^2 = 150$ interior + $6(5) = 30$ wall/edge + $6$ corner = **186 subchannels / SA**.
+   - **Control Rod Bundle (31 $\mathrm{B}_4\mathrm{C}$ Absorber Pins):** $90\%$ ${}^{10}\mathrm{B}$-enriched $\mathrm{B}_4\mathrm{C}$ ($21.0\;\text{mm}$ OD) inside a cylindrical inner guide tube inside the outer hexagonal wrapper duct.
+
+3. **Selectable Enhancement Tiers & Blackwell RTX Memory Budget:**
+
+   | Feature | Current v1 (M5–M6) | Tier 1 (v1.5 / M7) | Tier 2a (v2.0 / M8a) | Tier 2b (v2.0 / M8b — Blackwell RTX) | Tier 3 (v3+ Opt. / M9) |
+   | :--- | :--- | :--- | :--- | :--- | :--- |
+   | **Radial Core** | 7-hex or 20-ring RZ | Full 919-hex (or 307-hex 1/3) | Full 919-hex | Full 919-hex | Full 919-hex w/ local pin cutout |
+   | **Axial Stack** | 1.00–1.20 m active | 1.60 m (0.30+1.00+0.30) + plena | 1.60 m + plena | 1.60 m + plena | 1.60 m + plena |
+   | **Neutronics Pins** | Homogenized | Offline OpenMC 271/91/31 + diluents $\to$ 33-grp XS + SPH + $117{,}493$ reconstructed pin powers (`Tri(1)` / NEM $\times$ 40–60 layers) | Same as Tier 1 ($117{,}493$ pin powers) | Same as Tier 1 ($117{,}493$ pin powers) | Explicit pin mesh in 1–7 SAs ($31\;\mathrm{B}_4\mathrm{C}$ + up to $1{,}626$ MOX pins) |
+   | **TH Pins Solved** | 1 pin/ring (20 in `th-demo`) | 941 TDMA pins ($358 \times 2$ MOX + $225$ RB) + 3-zone RB orificing | 941 pins + 271-pin / 546-subchannel zoom on top 1–7 SAs ($+271$ to $+1{,}897$ pins) | All **97,018 MOX pins + 195,468 subchannels** (or **117,493 pins + 237,318 subchannels**) | Coupled to Tier 2a/2b subchannels |
+   | **Target Hardware** | Apple M2 CPU | Apple M2 / Blackwell RTX | Apple M2 / Blackwell RTX | Blackwell RTX (`cudarc` + cuSPARSE) | Blackwell RTX GPU |
+
+   - **Blackwell RTX VRAM Footprint ($\sim 4\text{–}6\;\text{GB}$ total, fitting inside 32 GB RTX 5090 / 96 GB RTX PRO 6000):**
+     - 3D Core Neutronics (`919 hexes * 6 tri * 40 axial = 220,560 cells`, 33 groups, $\mathrm{SP}_3$): $220{,}560 \times 2 \times 33 \approx \mathbf{14.6\text{M}}$ `f64` unknowns ($\approx \mathbf{116\;\text{MB}}$ per flux vector, $\sim 2\text{–}4\;\text{GB}$ with BSR matrices and Krylov basis).
+     - Full-Core Pin-by-Pin Subchannel TH (`97,018 MOX pins + 195,468 subchannels * 40 layers`): TDMA radial shells ($20 \times 8\;\text{B}$) $\approx \mathbf{621\;\text{MB}}$; subchannel state ($\sim 6$ `f64` fields/node) $\approx \mathbf{375\;\text{MB}}$; every assembly's 546-subchannel / 271-pin solve executes independently in parallel across SMs.
+
+4. **Three Zero-Rewrite v1.5 / v2.0 API Hooks (Extending `ATOME-SPEC-02`):**
+   - `NuclearDataBundle` (Schema v1.5): add `/pin_recon/{region_id}/form_factors: f64[N_pin]` (`271` IC/OC MOX, `91` RB) from exact-pin OpenMC lattices + color-set SPH for the `21` SCP rods adjacent to `18` DIMEP steel diluents.
+   - Core Map (`superphenix_919.json`): axial-coordinate `(q, r)` table of all `919` assemblies with `region_id`, `orifice_zone` (including 3-zone graded blanket orificing), and `cr_bank_id` (6 inner SCP, 15 outer SCP, 3 SAC).
+   - `SubchannelThModel`: implements `ThermalHydraulicsModel`, owning static `546`- and `186`-subchannel adjacency graphs with Cheng–Todreas wire-wrap sweeping cross-flow coupled to per-pin radial TDMA solvers.
 
 ---
 
@@ -240,11 +318,11 @@ atome/
 
 | Execution Tier | Workloads | Milestones | Persisted Artifacts |
 | :--- | :--- | :--- | :--- |
-| **Local Mac (Primary Dev & Proof Host)** | OxCaml (`service_a`) & Rust (`service_b`) development, `cargo creusot --replay` (`Why3` + `Z3`/`Alt-Ergo`/`CVC5`), `dune runtest`, source-table/rational tests, 1D/2D (`RZ`, `Hex2D`) MMS sweeps, and lightweight 3D smoke tests | `M0`–`M7b` | Source code, Creusot proof sessions, Typst PDFs, local V&V reports |
+| **Local Mac (Primary Dev & Proof Host)** | OxCaml (`service_a`) & Rust (`service_b`) development, `cargo creusot --replay` (`Why3` + `Z3`/`Alt-Ergo`/`CVC5`), `dune runtest`, source-table/rational tests, `RZ`/`Hex2D`/`HexZ` MMS & fine demos, and Tier 1/2a CPU runs | `M0`–`M8a` | Source code, Creusot proof sessions, Typst PDFs, local V&V reports |
 | **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | `NJOY2016` (`RECONR`/`BROADR`/`UNRESR`/`GROUPR`) processing of **`JEFF-3.3`** (primary) and `ENDF/B-VIII.1` (cross-check) into `GENDF`, followed by `service_a` emitting `NuclearDataBundle` | `M1` | Immutable `GENDF` cache, `bundle.h5` + `manifest.json` (SHA-256 + tool versions) on Google Drive |
-| **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | Headless `OpenMC` CLI using official pre-built `JEFF-3.3` `.tar.xz` (`OPENMC_CROSS_SECTIONS`, XML generated + `statepoint.*.h5` parsed in OxCaml/Rust, zero Python) for Superphénix `Conf1`/`Conf2` reference tallies and SPH factors ($\mu_{m,g}$) | `M1`, `M7a`, `M7b` | Reference HDF5 statepoints and SPH factor tables on Google Drive |
-| **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | Multi-core batch runs of the compiled Linux `x86_64` release `atome-cli` binary (`RAYON_NUM_THREADS`) for full-core 3D `HexZ` burnup, reactivity-coefficient sweeps, and transient benchmark campaigns | `M4`–`M7b` (as needed) | HDF5/JSON simulation checkpoints and benchmark scorecards on Google Drive |
-| **GPU Runtimes (Large-GPU Simulation Backends)** | Flat FP64 SoA/CSR (`Vec<f64>`, `Vec<u32>`) buffers in `atome-data` are kept device-uploadable from v1; GPU-accelerated SpMV/GMRES, batched zone CRAM, and batched TH sweeps plug behind pure solver traits when scaling to massive 3D/burnup campaigns | *Data layout ready in v1; GPU kernels v1+/v2* | Device-ready SoA/CSR buffers & backend parity checks |
+| **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | Headless `OpenMC` CLI using official pre-built `JEFF-3.3` `.tar.xz` (`OPENMC_CROSS_SECTIONS`, XML generated + `statepoint.*.h5` parsed in OxCaml/Rust, zero Python) for exact 271/91/31-pin lattices, Superphénix `Conf1`/`Conf2` reference tallies, pin form factors (`/pin_recon`), and SPH factors ($\mu_{m,g}$) | `M1`, `M7a`, `M7b` | Reference HDF5 statepoints, pin form factors & SPH factor tables on Google Drive |
+| **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | Multi-core batch runs of the compiled Linux `x86_64` release `atome-cli` binary (`RAYON_NUM_THREADS`) for full-core 3D `HexZ` burnup, reactivity-coefficient sweeps, and Tier 1/2a transient campaigns | `M4`–`M8a` (as needed) | HDF5/JSON simulation checkpoints and benchmark scorecards on Google Drive |
+| **Blackwell RTX GPU (`--features cuda` — Local / Colab GPU)** | `cudarc` (`cuSPARSE` BSR SpMV + `cuBLAS` + `NVRTC` kernels) keeping the full 919-SA core VRAM-resident ($\sim 4\text{–}6\;\text{GB}$); mixed-precision (`f64` outer / `f32` within-group preconditioner), batched GPU CRAM-16, and all $97{,}018$–$117{,}493$ pin-resolved subchannels, verified against CPU bit-exact oracle | `M8b`, `M9` | Device-resident SoA/BSR buffers, CUDA/CPU parity checks & full 3D scorecards |
 
 ### Artifact Exchange & Reproducibility Rules
 - **Generate once, reuse via SHA-256:** Archive `GENDF` intermediates, OpenMC reference/SPH tallies, and `bundle.h5` + `manifest.json` on Google Drive (recording `NJOY`, `OpenMC`, and `HDF5` versions in `manifest.json`) so CUs are never spent regenerating nuclear data.
@@ -258,16 +336,21 @@ atome/
 > **Pinned Toolchain & System Dependencies:**
 > - **OxCaml (`service_a/`):** Pinned local switch `5.4.0+ox` (`service_a/_opam`). Current units use boxed `private float` without `float#` syntax extensions yet, so standard OCaml $\geqslant 5.4$ or OxCaml `5.4.0+ox` compiles cleanly until `float#` hot loops are enabled.
 > - **Rust & Creusot (`service_b/`):** Pinned via [rust-toolchain.toml](../service_b/rust-toolchain.toml) (`nightly-2026-08-03`, with `rustfmt` & `clippy`) and `cargo-creusot 0.14.0-dev` (`creusot-std` pinned via git rev in [atome-kernel/Cargo.toml](../service_b/crates/atome-kernel/Cargo.toml)), `Why3 1.8.2+git`, `why3find v1.3.0+dev`, `Z3 4.15.3`, `Alt-Ergo 2.6.2`, `CVC5 1.3.1` (exclude `cvc4` on Apple Silicon), and `cargo-kani` (`CBMC`).
-> - **Current Implementation Progress:** Milestones `M0`–`M4` are implemented and verified (`17` Service A tests, `69` Service B tests, `95` Creusot proofs, `25` Kani harnesses); `M5`–`M7b` await implementation.
+> - **Current Implementation Progress:** Milestones `M0`–`M5` and CPU performance Passes 1–4 are implemented and verified (`17` Service A tests, `103` Service B tests, `111` Creusot proofs, `28` Kani harnesses); `M6`–`M9` await implementation.
 > - **Typst:** `0.15.1` using `@preview/lovelace:0.3.1` (cached locally by Typst on first online compile; not vendored in-repo, so offline CI/hosts require a populated Typst package cache).
 > - **System HDF5 (`hdf5`):** Native `libhdf5` + `pkg-config` (`brew install hdf5` on macOS; `libhdf5-dev pkg-config` on Debian/Ubuntu) is required by both `service_a` (`hdf5_stubs.c`) and `service_b` (`atome-io`).
 
 ```zsh
-# Unified zero-Python CI script (Typst PDFs, Service A, Service B fmt/clippy/tests + Creusot + Kani if installed)
-./scripts/ci.sh
+# Root Makefile shortcuts (`make help` lists all targets)
+make help
+make check           # Fast pre-push gate: fmt-check + strict Clippy + Service A/B tests + Creusot replay
+make ci              # Unified zero-Python CI script (./scripts/ci.sh)
+make demos           # Run viz-demo, solve-eigen-demo, deplete-demo, and th-demo into export/demos
+make report          # Regenerate docs/results assets and compile export/main_results.pdf & main_guide.pdf
 
+# Or run each underlying stage directly:
 # 1. Specifications & simulation report PDFs (requires cached @preview/lovelace:0.3.1; export/ is gitignored)
-mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf && typst compile docs/main_results.typ export/main_results.pdf
+mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf && typst compile docs/main_results.typ export/main_results.pdf && typst compile docs/main_guide.typ export/main_guide.pdf
 
 # 2. Service A (OxCaml Data Pipeline)
 (cd service_a && opam exec --switch="$PWD" -- dune build && opam exec --switch="$PWD" -- dune runtest && opam exec --switch="$PWD" -- dune build @fmt)

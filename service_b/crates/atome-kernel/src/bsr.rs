@@ -51,6 +51,11 @@ pub fn bsr_structurally_symmetric(n_cells: Int, indptr: Seq<u32>, indices: Seq<u
 /// Validates a `n_cells x n_cells` BSR/CSR sparsity pattern and strict per-row column sorting.
 #[requires(n_cells@ < u32::MAX@)]
 #[ensures(result == bsr_valid(n_cells@, indptr@, indices@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
+)]
 pub fn validate_bsr_pattern(n_cells: usize, indptr: &[u32], indices: &[u32]) -> bool {
     if !validate_csr(n_cells, n_cells, indptr, indices) {
         return false;
@@ -93,6 +98,12 @@ pub fn validate_bsr_pattern(n_cells: usize, indptr: &[u32], indices: &[u32]) -> 
     Some(k) => indptr@[row@]@ <= k@ && k@ < indptr@[row@ + 1]@ && k@ < indices@.len() && indices@[k@]@ == col@,
     None => forall<k: Int> indptr@[row@]@ <= k && k < indptr@[row@ + 1]@ ==> indices@[k]@ != col@,
 })]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::comparison_chain,
+    reason = "Creusot binary-search loop invariant requires explicit if-else and widening casts"
+)]
 pub fn find_bsr_entry(indptr: &[u32], indices: &[u32], row: usize, col: u32) -> Option<usize> {
     let start = indptr[row] as usize;
     let end = indptr[row + 1] as usize;
@@ -120,6 +131,12 @@ pub fn find_bsr_entry(indptr: &[u32], indices: &[u32], row: usize, col: u32) -> 
 #[requires(n_cells@ < u32::MAX@)]
 #[requires(bsr_valid(n_cells@, indptr@, indices@))]
 #[ensures(result == bsr_has_all_diagonals(n_cells@, indptr@, indices@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "Creusot precondition n_cells < u32::MAX guarantees r fits in u32"
+)]
 pub fn validate_bsr_has_all_diagonals(n_cells: usize, indptr: &[u32], indices: &[u32]) -> bool {
     let mut r: usize = 0;
     #[invariant(r@ <= n_cells@)]
@@ -129,7 +146,10 @@ pub fn validate_bsr_has_all_diagonals(n_cells: usize, indptr: &[u32], indices: &
     while r < n_cells {
         let _ =
             snapshot! { csr_indptr_le(n_cells@, n_cells@, indptr@, indices@, r@ + 1, n_cells@) };
-        #[allow(clippy::single_match)]
+        #[allow(
+            clippy::single_match,
+            reason = "Creusot proof_assert inside None arm preserved cleanly"
+        )]
         match find_bsr_entry(indptr, indices, r, r as u32) {
             None => {
                 proof_assert! { !bsr_has_all_diagonals(n_cells@, indptr@, indices@) };
@@ -146,6 +166,12 @@ pub fn validate_bsr_has_all_diagonals(n_cells: usize, indptr: &[u32], indices: &
 #[requires(n_cells@ < u32::MAX@)]
 #[requires(bsr_valid(n_cells@, indptr@, indices@))]
 #[ensures(result == bsr_structurally_symmetric(n_cells@, indptr@, indices@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "Creusot precondition n_cells < u32::MAX and C5 bounds prove all casts exact"
+)]
 pub fn validate_bsr_structurally_symmetric(
     n_cells: usize,
     indptr: &[u32],
@@ -215,6 +241,7 @@ pub fn validate_bsr_structurally_symmetric(
         && bsr_has_all_diagonals(n_cells@, indptr@, indices@)
         && bsr_structurally_symmetric(n_cells@, indptr@, indices@)
 ))]
+#[must_use]
 pub fn validate_bsr_symmetric_with_diag(n_cells: usize, indptr: &[u32], indices: &[u32]) -> bool {
     validate_bsr_pattern(n_cells, indptr, indices)
         && validate_bsr_has_all_diagonals(n_cells, indptr, indices)

@@ -1062,6 +1062,34 @@ let qcheck_negative_validation_cases =
       r1 && r2 && r3 && r4 && r5 && r6 && r7)
 ;;
 
+let test_ecco33_steel_self_shielding () =
+  let open Atome_bundle in
+  let b = Synthetic.make_ecco33_smoke () in
+  (match Validate.validate_bundle b with
+   | Ok () -> ()
+   | Error msg -> Alcotest.fail ("ecco33 steel bundle invalid: " ^ msg));
+  let find_nuc zai =
+    Array.find_opt
+      (fun (n : Types.nuclide_data) -> Nuclide_id.to_int n.zai = zai)
+      b.nuclides
+  in
+  let rx_capt = 1 in
+  let n_t = Array.length b.meta.temperature_grid_k in
+  let n_s0 = Array.length b.meta.sigma0_grid_b in
+  let g = Array.length b.meta.energy_bounds_ev - 1 in
+  List.iter
+    (fun zai ->
+      match find_nuc zai with
+      | None -> Alcotest.fail (Printf.sprintf "missing structural steel ZAI %d" zai)
+      | Some nuc ->
+        let idx t = (((((rx_capt * n_t) + t) * n_s0) + 0) * g) + 12 in
+        Alcotest.(check bool)
+          (Printf.sprintf "steel %d f_factor increases with T" zai)
+          true
+          (nuc.f_factors.(idx (n_t - 1)) > nuc.f_factors.(idx 0)))
+    [ 260560; 240520; 280580 ]
+;;
+
 let () =
   Alcotest.run
     "atome_service_a"
@@ -1072,6 +1100,10 @@ let () =
             "synthetic_bundles_and_hdf5_emit"
             `Quick
             test_synthetic_bundles_and_hdf5_emit
+        ; Alcotest.test_case
+            "ecco33_steel_self_shielding"
+            `Quick
+            test_ecco33_steel_self_shielding
         ; Alcotest.test_case
             "compile_fail_type_safety"
             `Quick

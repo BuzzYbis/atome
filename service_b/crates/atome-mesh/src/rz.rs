@@ -3,6 +3,7 @@
 use std::f64::consts::PI;
 
 use atome_data::{SolverErr, VtkGeometryData};
+use atome_kernel::cast::usize_to_u32;
 
 use crate::{
     BoundaryCond, BuiltMeshGeom, FaceDescriptor, FaceKind, GeometryEngine,
@@ -53,7 +54,14 @@ fn check_strictly_ascending_nonneg(
 }
 
 impl RzMesh {
-    /// Builds a 2D axisymmetric R-Z mesh with cell ordering `iz * nr + ir`.
+    /// Builds a 2D axisymmetric `R-Z` mesh with cell ordering `iz * nr + ir`.
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if `r_edges`/`z_edges` are non-ascending or `regions` mismatches `nr * nz`.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "ergonomic public constructor takes owned BoundaryCond matching Hex2dMesh::new"
+    )]
     pub fn new(
         r_edges: Vec<f64>,
         z_edges: Vec<f64>,
@@ -91,18 +99,26 @@ impl RzMesh {
         Ok(mesh)
     }
 
+    /// Number of radial annular zones `N_r`.
+    #[must_use]
     pub fn nr(&self) -> usize {
         self.r_edges.len() - 1
     }
 
+    /// Number of axial layers `N_z`.
+    #[must_use]
     pub fn nz(&self) -> usize {
         self.z_edges.len() - 1
     }
 
+    /// Radial node boundary coordinates `[cm]` (`len == nr() + 1`).
+    #[must_use]
     pub fn r_edges(&self) -> &[f64] {
         &self.r_edges
     }
 
+    /// Axial layer boundary coordinates `[cm]` (`len == nz() + 1`).
+    #[must_use]
     pub fn z_edges(&self) -> &[f64] {
         &self.z_edges
     }
@@ -119,43 +135,84 @@ impl RzMesh {
         let mut centroids = Vec::with_capacity(nr * nz);
         for iz in 0..nz {
             let dz = z_edges[iz + 1] - z_edges[iz];
-            let z_mid = 0.5 * (z_edges[iz] + z_edges[iz + 1]);
+            let z_mid = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
             for ir in 0..nr {
                 let r_lo = r_edges[ir];
                 let r_hi = r_edges[ir + 1];
                 let vol = PI * (r_hi * r_hi - r_lo * r_lo) * dz;
                 volumes.push(vol);
-                centroids.push([0.5 * (r_lo + r_hi), 0.0, z_mid]);
+                centroids.push([f64::midpoint(r_lo, r_hi), 0.0, z_mid]);
             }
         }
 
         let mut faces = Vec::new();
-        let mut bc_cursor = 0usize;
-        let next_bc = |cursor: &mut usize| -> Result<BoundaryCond, SolverErr> {
-            let out = if let Some(bcs) = existing_bcs {
-                bcs.get(*cursor)
-                    .ok_or_else(|| {
-                        SolverErr::InvalidInput(
-                            "RzMesh boundary condition count mismatch during rebuild".to_string(),
-                        )
-                    })?
-                    .clone()
-            } else {
-                default_bc.clone()
-            };
-            *cursor += 1;
-            Ok(out)
-        };
+        let mut bc_cursor = 0_usize;
+        Self::append_radial_faces(
+            r_edges,
+            z_edges,
+            default_bc,
+            existing_bcs,
+            &mut bc_cursor,
+            &mut faces,
+        )?;
+        Self::append_axial_faces(
+            r_edges,
+            z_edges,
+            default_bc,
+            existing_bcs,
+            &mut bc_cursor,
+            &mut faces,
+        )?;
 
-        // Radial faces: inner boundary if r_edges[0] > 0 (r = 0 has area 0 -> symmetry), interior, outer boundary
+        if let Some(bcs) = existing_bcs
+            && bc_cursor != bcs.len()
+        {
+            return Err(SolverErr::InvalidInput(format!(
+                "RzMesh boundary condition count mismatch: used {bc_cursor}, had {}",
+                bcs.len()
+            )));
+        }
+        Ok((volumes, centroids, faces))
+    }
+
+    fn take_bc(
+        default_bc: &BoundaryCond,
+        existing_bcs: Option<&[BoundaryCond]>,
+        cursor: &mut usize,
+    ) -> Result<BoundaryCond, SolverErr> {
+        let out = if let Some(bcs) = existing_bcs {
+            bcs.get(*cursor)
+                .ok_or_else(|| {
+                    SolverErr::InvalidInput(
+                        "RzMesh boundary condition count mismatch during rebuild".to_string(),
+                    )
+                })?
+                .clone()
+        } else {
+            default_bc.clone()
+        };
+        *cursor += 1;
+        Ok(out)
+    }
+
+    fn append_radial_faces(
+        r_edges: &[f64],
+        z_edges: &[f64],
+        default_bc: &BoundaryCond,
+        existing_bcs: Option<&[BoundaryCond]>,
+        bc_cursor: &mut usize,
+        faces: &mut Vec<FaceDescriptor>,
+    ) -> Result<(), SolverErr> {
+        let nr = r_edges.len() - 1;
+        let nz = z_edges.len() - 1;
         for iz in 0..nz {
             let dz = z_edges[iz + 1] - z_edges[iz];
-            let z_mid = 0.5 * (z_edges[iz] + z_edges[iz + 1]);
+            let z_mid = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
             if r_edges[0] > 0.0 {
                 let dr = r_edges[1] - r_edges[0];
                 faces.push(FaceDescriptor {
                     owner: iz * nr,
-                    kind: FaceKind::Boundary(next_bc(&mut bc_cursor)?),
+                    kind: FaceKind::Boundary(Self::take_bc(default_bc, existing_bcs, bc_cursor)?),
                     area_cm2: 2.0 * PI * r_edges[0] * dz,
                     d_owner_cm: 0.5 * dr,
                     center_cm: [r_edges[0], 0.0, z_mid],
@@ -182,24 +239,35 @@ impl RzMesh {
             let dr_last = r_edges[nr] - r_edges[nr - 1];
             faces.push(FaceDescriptor {
                 owner: iz * nr + (nr - 1),
-                kind: FaceKind::Boundary(next_bc(&mut bc_cursor)?),
+                kind: FaceKind::Boundary(Self::take_bc(default_bc, existing_bcs, bc_cursor)?),
                 area_cm2: 2.0 * PI * r_max * dz,
                 d_owner_cm: 0.5 * dr_last,
                 center_cm: [r_max, 0.0, z_mid],
             });
         }
+        Ok(())
+    }
 
-        // Axial faces: bottom boundary, interior z-layers, top boundary
+    fn append_axial_faces(
+        r_edges: &[f64],
+        z_edges: &[f64],
+        default_bc: &BoundaryCond,
+        existing_bcs: Option<&[BoundaryCond]>,
+        bc_cursor: &mut usize,
+        faces: &mut Vec<FaceDescriptor>,
+    ) -> Result<(), SolverErr> {
+        let nr = r_edges.len() - 1;
+        let nz = z_edges.len() - 1;
         for ir in 0..nr {
             let r_lo = r_edges[ir];
             let r_hi = r_edges[ir + 1];
-            let r_mid = 0.5 * (r_lo + r_hi);
+            let r_mid = f64::midpoint(r_lo, r_hi);
             let area_z = PI * (r_hi * r_hi - r_lo * r_lo);
 
             let dz0 = z_edges[1] - z_edges[0];
             faces.push(FaceDescriptor {
                 owner: ir,
-                kind: FaceKind::Boundary(next_bc(&mut bc_cursor)?),
+                kind: FaceKind::Boundary(Self::take_bc(default_bc, existing_bcs, bc_cursor)?),
                 area_cm2: area_z,
                 d_owner_cm: 0.5 * dz0,
                 center_cm: [r_mid, 0.0, z_edges[0]],
@@ -225,23 +293,13 @@ impl RzMesh {
             let dzn = z_edges[nz] - z_edges[nz - 1];
             faces.push(FaceDescriptor {
                 owner: (nz - 1) * nr + ir,
-                kind: FaceKind::Boundary(next_bc(&mut bc_cursor)?),
+                kind: FaceKind::Boundary(Self::take_bc(default_bc, existing_bcs, bc_cursor)?),
                 area_cm2: area_z,
                 d_owner_cm: 0.5 * dzn,
                 center_cm: [r_mid, 0.0, z_edges[nz]],
             });
         }
-
-        if let Some(bcs) = existing_bcs
-            && bc_cursor != bcs.len()
-        {
-            return Err(SolverErr::InvalidInput(format!(
-                "RzMesh boundary condition count mismatch: used {bc_cursor}, had {}",
-                bcs.len()
-            )));
-        }
-
-        Ok((volumes, centroids, faces))
+        Ok(())
     }
 }
 
@@ -355,10 +413,10 @@ impl GeometryEngine for RzMesh {
         let mut off = 0_u32;
         for iz in 0..nz {
             for ir in 0..nr {
-                let p0 = (iz * n_r_pts + ir) as u32;
+                let p0 = usize_to_u32(iz * n_r_pts + ir).unwrap_or(u32::MAX);
                 let p1 = p0 + 1;
-                let p2 = ((iz + 1) * n_r_pts + ir + 1) as u32;
-                let p3 = ((iz + 1) * n_r_pts + ir) as u32;
+                let p2 = usize_to_u32((iz + 1) * n_r_pts + ir + 1).unwrap_or(u32::MAX);
+                let p3 = usize_to_u32((iz + 1) * n_r_pts + ir).unwrap_or(u32::MAX);
                 connectivity.extend_from_slice(&[p0, p1, p2, p3]);
                 off += 4;
                 offsets.push(off);

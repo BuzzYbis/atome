@@ -5,11 +5,12 @@
 //!   `arXiv:1206.2880` Table 1); `THETA14_IPF` / `ALPHA14_IPF` are algebraically factored from
 //!   that PFD representation (`max|r_IPF - r_PFD| < 1e-15`).
 //! - CRAM-16 (`THETA16`, `ALPHA16_IPF`, `CRAM16_ALPHA0`) follows Isotalo & Pusa (2016,
-//!   *Nucl. Sci. Eng.* 183) / OpenMC; the paired `ALPHA16_PFD` residues reach `~3.5e-15` error at
+//!   *Nucl. Sci. Eng.* 183) / `OpenMC`; the paired `ALPHA16_PFD` residues reach `~3.5e-15` error at
 //!   `z = 0` vs `~3.8e-16` for IPF-16.
 
 use atome_data::{CsrMatrixF64, SolverErr};
 use atome_kernel::bateman::{ClampSummary, clamp_nuclide_densities_f64, validate_bateman_csr};
+use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::cram_ctrl::{
     cram_half_order, cram_schedule_step_count, cram_substep_f64, cram_total_solves,
 };
@@ -21,9 +22,13 @@ use crate::sparse_lu::{SparseComplexLu, SymbolicOrdering};
 
 // ---- CRAM-14 constants (Pusa 2012, arXiv:1206.2880 Table 1) ----
 
+/// CRAM-14 asymptotic constant `alpha_0` (Pusa 2012).
 pub const CRAM14_ALPHA0: f64 = 1.832_174_378_254_041_3e-14;
 
-#[allow(clippy::excessive_precision)]
+#[allow(
+    clippy::excessive_precision,
+    reason = "published CRAM-14 PFD pole literals from Pusa (2012) preserved at full mantissa width"
+)]
 const THETA14_PFD: [C64; 7] = [
     C64::new(-8.897_773_186_468_889e0, 1.663_098_261_990_208_5e1),
     C64::new(-3.703_275_049_423_448e0, 1.365_637_187_148_326_8e1),
@@ -34,7 +39,10 @@ const THETA14_PFD: [C64; 7] = [
     C64::new(2.269_783_829_231_112_7e0, 8.461_737_973_040_221e0),
 ];
 
-#[allow(clippy::excessive_precision)]
+#[allow(
+    clippy::excessive_precision,
+    reason = "published CRAM-14 PFD residue literals from Pusa (2012) preserved at full mantissa width"
+)]
 const ALPHA14_PFD: [C64; 7] = [
     C64::new(-7.154_288_063_589_067e-5, 1.436_104_334_954_13e-4),
     C64::new(9.439_025_310_736_169e-3, -1.718_479_195_848_301_8e-2),
@@ -45,7 +53,10 @@ const ALPHA14_PFD: [C64; 7] = [
     C64::new(4.807_112_098_832_509e0, -1.320_979_383_742_872_4e0),
 ];
 
-#[allow(clippy::excessive_precision)]
+#[allow(
+    clippy::excessive_precision,
+    reason = "CRAM-14 IPF factored pole literals derived from Pusa (2012)"
+)]
 const THETA14_IPF: [C64; 7] = [
     C64::new(2.269_783_829_231_112_7e0, 8.461_737_973_040_221e0),
     C64::new(5.089_345_060_580_624_5e0, 3.588_824_029_027_006_5e0),
@@ -56,7 +67,10 @@ const THETA14_IPF: [C64; 7] = [
     C64::new(-8.897_773_186_468_889e0, 1.663_098_261_990_208_5e1),
 ];
 
-#[allow(clippy::excessive_precision)]
+#[allow(
+    clippy::excessive_precision,
+    reason = "CRAM-14 IPF factored residue literals derived from Pusa (2012)"
+)]
 const ALPHA14_IPF: [C64; 7] = [
     C64::new(3.715_320_866_117_134_7e3, -2.276_535_139_872_217_3e4),
     C64::new(1.174_374_207_327_438_6e2, -1.639_111_880_044_573_2e3),
@@ -69,6 +83,7 @@ const ALPHA14_IPF: [C64; 7] = [
 
 // ---- CRAM-16 constants (Isotalo & Pusa 2016 / OpenMC) ----
 
+/// CRAM-16 asymptotic constant `alpha_0` (Isotalo & Pusa 2016).
 pub const CRAM16_ALPHA0: f64 = 2.124_853_710_495_224e-16;
 
 const THETA16: [C64; 8] = [
@@ -93,7 +108,10 @@ const ALPHA16_IPF: [C64; 8] = [
     C64::new(2.394_538_338_734_709e1, -5.650_522_971_778_156e0),
 ];
 
-#[allow(clippy::excessive_precision)]
+#[allow(
+    clippy::excessive_precision,
+    reason = "published CRAM-16 PFD residue literals from Isotalo & Pusa (2016)"
+)]
 const ALPHA16_PFD: [C64; 8] = [
     C64::new(1.505_958_527_002_347_9e1, -5.751_405_277_642_194e0),
     C64::new(1.133_977_517_848_394_6e2, 1.019_472_170_421_586_1e2),
@@ -108,11 +126,15 @@ const ALPHA16_PFD: [C64; 8] = [
 /// Supported CRAM rational approximation orders (`K in {14, 16}`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CramOrder {
+    /// Order-14 CRAM (`K = 14`, 7 conjugate pole pairs).
     Cram14,
+    /// Order-16 CRAM (`K = 16`, 8 conjugate pole pairs).
     Cram16,
 }
 
 impl CramOrder {
+    /// Returns the polynomial/rational degree (`14` or `16`).
+    #[must_use]
     pub const fn order_u32(self) -> u32 {
         match self {
             Self::Cram14 => 14,
@@ -120,8 +142,14 @@ impl CramOrder {
         }
     }
 
+    /// Returns the half-order `K / 2` (`7` or `8`).
+    #[must_use]
     pub fn half_order(self) -> usize {
-        cram_half_order(self.order_u32()).expect("CramOrder only constructs 14 or 16")
+        let fallback = match self {
+            Self::Cram14 => 7,
+            Self::Cram16 => 8,
+        };
+        cram_half_order(self.order_u32()).unwrap_or(fallback)
     }
 }
 
@@ -137,7 +165,9 @@ pub enum CramForm {
 /// Configuration for [`CramFactorizedStep`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CramConfig {
+    /// Rational approximation order (`Cram14` or `Cram16`).
     pub order: CramOrder,
+    /// Factor evaluation form (`Ipf` or `Pfd`).
     pub form: CramForm,
     /// Integer substep count `M_sub >= 1` (`h = dt_s / M_sub`) reusing cached complex LU factors.
     pub m_sub: usize,
@@ -159,8 +189,11 @@ impl Default for CramConfig {
 /// Diagnostics produced by a CRAM matrix-exponential application.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CramStepResult {
+    /// Negative density clamping diagnostics (`ClampSummary`).
     pub clamp: ClampSummary,
+    /// Total sparse complex triangular solves executed across substeps and poles.
     pub total_solves: usize,
+    /// Substep interval length `dt_s / M_sub` in seconds.
     pub substep_dt_s: f64,
     /// `true` when time-varying integration fell back to clamped midpoint quadrature.
     pub used_metzler_fallback: bool,
@@ -177,10 +210,13 @@ fn cram_constants(order: CramOrder, form: CramForm) -> (f64, &'static [C64], &'s
 
 /// Promotes any square `CsrMatrixF64` into canonical Bateman CSR (strictly ascending columns
 /// per row and explicit `(r, r)` diagonal slot in every row), validated by `C9` [`validate_bateman_csr`].
+///
+/// # Errors
+/// Returns [`SolverErr`] if `csr` fails validation, is non-square, or exceeds `u32` bounds.
 pub fn canonicalize_bateman_csr(csr: &CsrMatrixF64) -> Result<CsrMatrixF64, SolverErr> {
     csr.validate("Bateman matrix")?;
-    let n = csr.n_rows as usize;
-    if n >= u32::MAX as usize || csr.n_cols as usize != n {
+    let n = u32_to_usize(csr.n_rows);
+    if n >= u32_to_usize(u32::MAX) || u32_to_usize(csr.n_cols) != n {
         return Err(SolverErr::InvalidInput(
             "Bateman matrix must be square with n < u32::MAX".to_string(),
         ));
@@ -195,18 +231,19 @@ pub fn canonicalize_bateman_csr(csr: &CsrMatrixF64) -> Result<CsrMatrixF64, Solv
     let mut row_entries: Vec<(u32, f64)> = Vec::new();
 
     for r in 0..n {
-        indptr.push(indices.len() as u32);
+        let row_start = indices.len();
+        indptr.push(usize_to_u32(row_start)?);
         row_entries.clear();
         let (start, end) = csr_row_range(&csr.indptr, r);
         for k in start..end {
             row_entries.push((csr.indices[k], csr.values[k]));
         }
-        row_entries.push((r as u32, 0.0));
+        row_entries.push((usize_to_u32(r)?, 0.0));
         row_entries.sort_unstable_by_key(|&(col, _)| col);
 
         for (col, val) in row_entries.drain(..) {
             if let Some(&last_col) = indices.last()
-                && indices.len() > *indptr.last().unwrap() as usize
+                && indices.len() > row_start
                 && last_col == col
             {
                 let last_idx = values.len() - 1;
@@ -217,7 +254,7 @@ pub fn canonicalize_bateman_csr(csr: &CsrMatrixF64) -> Result<CsrMatrixF64, Solv
             }
         }
     }
-    indptr.push(indices.len() as u32);
+    indptr.push(usize_to_u32(indices.len())?);
 
     let out = CsrMatrixF64 {
         n_rows: csr.n_rows,
@@ -249,6 +286,9 @@ pub struct CramFactorizedStep {
 
 impl CramFactorizedStep {
     /// Computes (or reuses) `SymbolicOrdering` and factorizes `(h * A - theta_k * I)` for all `K/2` poles.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `a_csr`, `dt_s`, or `config.m_sub` are invalid, or complex LU fails.
     pub fn factorize(
         a_csr: &CsrMatrixF64,
         dt_s: f64,
@@ -256,7 +296,7 @@ impl CramFactorizedStep {
         cached_ordering: Option<&SymbolicOrdering>,
     ) -> Result<(Self, SymbolicOrdering), SolverErr> {
         let canonical = canonicalize_bateman_csr(a_csr)?;
-        let n = canonical.n_rows as usize;
+        let n = u32_to_usize(canonical.n_rows);
         let half = config.order.half_order();
         let total_solves = cram_total_solves(half, config.m_sub).ok_or_else(|| {
             SolverErr::InvalidInput(format!(
@@ -304,15 +344,22 @@ impl CramFactorizedStep {
         ))
     }
 
+    /// Substep interval length `dt_s / M_sub` in seconds.
+    #[must_use]
     pub fn substep_dt_s(&self) -> f64 {
         self.h_s
     }
 
+    /// Total LU fill nonzeros summed over all `K / 2` complex conjugate poles.
+    #[must_use]
     pub fn total_lu_nnz(&self) -> usize {
         self.poles_lu.iter().map(SparseComplexLu::nnz_lu).sum()
     }
 
     /// Applies `exp(A * dt_s) * n_state` in place across all `M_sub` CRAM substeps reusing cached LUs.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `n_state` length mismatches, contains non-finite values, or clamping fails.
     pub fn apply(&self, n_state: &mut [f64]) -> Result<CramStepResult, SolverErr> {
         if n_state.len() != self.n {
             return Err(SolverErr::InvalidInput(format!(
@@ -394,6 +441,9 @@ impl CramFactorizedStep {
 }
 
 /// Evaluates `exp(a_csr * dt_s) * n_init` reusing an optional `cached_ordering`.
+///
+/// # Errors
+/// Returns [`SolverErr`] if factorization or CRAM application fails.
 pub fn cram_expm_vec_with_ordering(
     a_csr: &CsrMatrixF64,
     dt_s: f64,
@@ -408,6 +458,9 @@ pub fn cram_expm_vec_with_ordering(
 }
 
 /// Evaluates `exp(a_csr * dt_s) * n_init` with `CramConfig` in a single call.
+///
+/// # Errors
+/// Returns [`SolverErr`] if factorization or CRAM application fails.
 pub fn cram_expm_vec(
     a_csr: &CsrMatrixF64,
     dt_s: f64,
@@ -419,6 +472,9 @@ pub fn cram_expm_vec(
 
 /// Evaluates `exp(A_z * dt_s) * n_z` in parallel across independent burnup zones via `rayon`,
 /// sharing a precomputed `SymbolicOrdering` when supplied.
+///
+/// # Errors
+/// Returns [`SolverErr`] if zone slices mismatch or any zone fails factorization/application.
 pub fn deplete_zones_parallel(
     zone_matrices: &[CsrMatrixF64],
     zone_n_init: &[Vec<f64>],
@@ -440,7 +496,7 @@ pub fn deplete_zones_parallel(
     } else {
         let canonical0 = canonicalize_bateman_csr(&zone_matrices[0])?;
         ord_owned = SymbolicOrdering::compute_min_degree(
-            canonical0.n_rows as usize,
+            u32_to_usize(canonical0.n_rows),
             &canonical0.indptr,
             &canonical0.indices,
         )?;

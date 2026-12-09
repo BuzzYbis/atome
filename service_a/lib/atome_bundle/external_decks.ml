@@ -128,6 +128,17 @@ let emit_openmc_supercell_xml ~out_dir ~(energy_bounds_ev : float array) =
     <nuclide name="C12" wo="0.2145"/>
     <nuclide name="C13" wo="0.0025"/>
   </material>
+  <material id="4" name="clad_316ti">
+    <density units="g/cm3" value="7.95"/>
+    <nuclide name="Fe56" wo="0.610"/>
+    <nuclide name="Fe54" wo="0.038"/>
+    <nuclide name="Fe57" wo="0.015"/>
+    <nuclide name="Cr52" wo="0.146"/>
+    <nuclide name="Cr53" wo="0.017"/>
+    <nuclide name="Ni58" wo="0.095"/>
+    <nuclide name="Ni60" wo="0.037"/>
+    <nuclide name="Mo98" wo="0.042"/>
+  </material>
 </materials>
 |}
     in

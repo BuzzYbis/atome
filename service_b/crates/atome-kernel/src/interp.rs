@@ -21,6 +21,11 @@ pub fn strictly_ascending_u64(s: Seq<u64>) -> bool {
         || (x >= axis@[axis@.len() - 1] && result.1@ == axis@.len() - 1)
         || (axis@[result.0@] <= x && x <= axis@[result.1@])
 )]
+#[must_use]
+#[allow(
+    clippy::comparison_chain,
+    reason = "Creusot binary-search loop invariant requires explicit if-else comparisons"
+)]
 pub fn find_bracket_u64(axis: &[u64], x: u64) -> (usize, usize) {
     let n = axis.len();
     if x <= axis[0] {
@@ -50,6 +55,7 @@ pub fn find_bracket_u64(axis: &[u64], x: u64) -> (usize, usize) {
 
 /// Checks at runtime that `axis` has length `>= 2` and is strictly ascending.
 #[ensures(result == (axis@.len() >= 2 && strictly_ascending_u64(axis@)))]
+#[must_use]
 pub fn is_strictly_ascending_u64(axis: &[u64]) -> bool {
     let n = axis.len();
     if n < 2 {

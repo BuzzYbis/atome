@@ -1,0 +1,7 @@
+cognitive-complexity-threshold = 20
+too-many-lines-threshold = 120
+
+# Production paths enforce panic-free error handling; tests may panic/unwrap/expect on failure.
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

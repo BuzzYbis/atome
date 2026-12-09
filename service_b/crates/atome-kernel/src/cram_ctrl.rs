@@ -4,7 +4,13 @@
 //! - Enforces `m_sub >= 1` so substep `h = dt_s / m_sub > 0` holds strictly over ghost `Real` and `f64`;
 //! - Proves bounded loop termination over `K/2` complex pole pairs (`K in {14, 16}`) and `M_sub` substeps.
 
-#[cfg_attr(not(creusot), allow(unused_imports))]
+#[cfg_attr(
+    not(creusot),
+    allow(
+        unused_imports,
+        reason = "Creusot Real type used only under cfg(creusot)"
+    )
+)]
 use creusot_std::logic::real::Real;
 use creusot_std::prelude::*;
 
@@ -16,6 +22,7 @@ use crate::units::SolverErr;
     Some(half) => (order@ == 14 && half@ == 7) || (order@ == 16 && half@ == 8),
     None => order@ != 14 && order@ != 16,
 })]
+#[must_use]
 pub fn cram_half_order(order: u32) -> Option<usize> {
     match order {
         14 => Some(7),
@@ -35,6 +42,7 @@ pub fn cram_half_order(order: u32) -> Option<usize> {
     None =>
         m_sub@ == 0 || half_order@ == 0 || m_sub@ * half_order@ > usize::MAX@,
 })]
+#[must_use]
 pub fn cram_total_solves(half_order: usize, m_sub: usize) -> Option<usize> {
     if half_order == 0 || m_sub == 0 {
         return None;
@@ -47,6 +55,7 @@ pub fn cram_total_solves(half_order: usize, m_sub: usize) -> Option<usize> {
 #[requires(half_order@ >= 1 && m_sub@ >= 1)]
 #[requires(m_sub@ * half_order@ <= usize::MAX@)]
 #[ensures(result@ == m_sub@ * half_order@)]
+#[must_use]
 pub fn cram_schedule_step_count(half_order: usize, m_sub: usize) -> usize {
     let mut s: usize = 0;
     let mut total: usize = 0;
@@ -90,7 +99,10 @@ fn cram_ctrl_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     }
 }
 
-/// Computes `h = dt_s / (m_sub as f64)` with explicit `m_sub >= 1`, finiteness, and underflow guards.
+/// Computes `h = dt_s / m_sub` with explicit `m_sub >= 1`, finiteness, and underflow guards.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `dt_s <= 0.0`, `m_sub == 0`, or `h` underflows.
 #[cfg(not(creusot))]
 pub fn cram_substep_f64(dt_s: f64, m_sub: usize) -> Result<f64, SolverErr> {
     if !dt_s.is_finite() || dt_s <= 0.0 {
@@ -103,7 +115,7 @@ pub fn cram_substep_f64(dt_s: f64, m_sub: usize) -> Result<f64, SolverErr> {
             "CRAM substep count m_sub must be >= 1".to_string()
         }));
     }
-    let h = dt_s / (m_sub as f64);
+    let h = dt_s / crate::cast::usize_to_f64(m_sub);
     if !h.is_finite() || h <= 0.0 {
         return Err(cram_ctrl_invalid(|| {
             format!("CRAM substep underflow for dt_s={dt_s}, m_sub={m_sub}")

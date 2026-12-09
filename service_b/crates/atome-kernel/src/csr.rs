@@ -39,10 +39,15 @@ pub fn csr_indptr_le(
     }
 }
 
-/// Validates CSR arrays in O(n_rows + nnz) time and proves equivalence to `csr_valid`.
+/// Validates CSR arrays in `O(n_rows + nnz)` time and proves equivalence to `csr_valid`.
 #[requires(n_rows@ < usize::MAX@)]
 #[requires(n_cols@ <= u32::MAX@)]
 #[ensures(result == csr_valid(n_rows@, n_cols@, indptr@, indices@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
+)]
 pub fn validate_csr(n_rows: usize, n_cols: usize, indptr: &[u32], indices: &[u32]) -> bool {
     if indptr.len() != n_rows + 1 {
         return false;
@@ -83,6 +88,11 @@ pub fn validate_csr(n_rows: usize, n_cols: usize, indptr: &[u32], indices: &[u32
 #[ensures(result.0@ == indptr@[row@]@)]
 #[ensures(result.1@ == indptr@[row@ + 1]@)]
 #[ensures(result.0@ <= result.1@)]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
+)]
 pub fn csr_row_range(indptr: &[u32], row: usize) -> (usize, usize) {
     (indptr[row] as usize, indptr[row + 1] as usize)
 }

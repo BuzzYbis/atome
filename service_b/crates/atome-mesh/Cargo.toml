@@ -5,6 +5,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Unified RZ, Hex2D, and HexZ mesh topology and thermal expansion for Atome"
 
 [dependencies]

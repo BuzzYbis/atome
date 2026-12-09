@@ -19,6 +19,7 @@ pub const JOULE_PER_KG_PER_GWD_THM: f64 = 8.64e10;
 /// paired with a short-lived precursor half-life cutoff (`precursor_half_life_cutoff_s`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BreedingWeights {
+    /// Map from `ZAI` identifier to fissile reactivity equivalence weight.
     pub weights_by_zai: HashMap<u32, f64>,
     /// Maximum half-life `(s)` for short-lived beta-decay precursors (`U-239 -> Np-239 -> Pu-239`)
     /// so fissile production is credited at neutron capture into the precursor group at BOL.
@@ -44,27 +45,217 @@ impl Default for BreedingWeights {
 /// Core/blanket zone classification for decomposing `BR = 1 + IBG + EBG`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZoneKind {
+    /// Fissile driver core zone (contributes to `IBG`).
     Core,
+    /// Fertile radial/axial blanket zone (contributes to `EBG`).
     Blanket,
 }
 
 /// Consistent reactivity-weighted and unweighted breeding metrics (`ATOME-SPEC-01` Eqs. 4.4–4.5).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BreedingMetrics {
+    /// Internal breeding gain inside driver core zones.
     pub ibg: f64,
+    /// External breeding gain inside blanket zones.
     pub ebg: f64,
+    /// Total breeding ratio `1 + IBG + EBG`.
     pub br: f64,
+    /// Unweighted atomic breeding ratio `P / D`.
     pub br_atom: f64,
+    /// Total integrated core + blanket fission reaction rate `[1/s]`.
     pub r_fiss_tot: f64,
+    /// Total fissile atom production rate in core zones `[1/s]`.
     pub r_prod_core: f64,
+    /// Total fissile atom destruction rate in core zones `[1/s]`.
     pub r_dest_core: f64,
+    /// Total fissile atom production rate in blanket zones `[1/s]`.
     pub r_prod_blanket: f64,
+    /// Total fissile atom destruction rate in blanket zones `[1/s]`.
     pub r_dest_blanket: f64,
+}
+
+fn propagate_precursor_weights(
+    nucs: &[&atome_data::NuclideData],
+    zai_to_row: &HashMap<u32, usize>,
+    weights: &BreedingWeights,
+) -> (Vec<bool>, Vec<bool>, Vec<f64>, Vec<f64>) {
+    let n_nuc = nucs.len();
+    let mut is_direct_fissile = vec![false; n_nuc];
+    let mut w_eff = vec![0.0_f64; n_nuc];
+    let mut atom_eff = vec![0.0_f64; n_nuc];
+    for (row, nuc) in nucs.iter().enumerate() {
+        if let Some(&w) = weights.weights_by_zai.get(&nuc.zai)
+            && w > 0.0
+        {
+            is_direct_fissile[row] = true;
+            w_eff[row] = w;
+            atom_eff[row] = 1.0;
+        }
+    }
+    let ln2 = std::f64::consts::LN_2;
+    let cutoff_s = weights.precursor_half_life_cutoff_s.max(0.0);
+    for _pass in 0..n_nuc {
+        let mut changed = false;
+        for (j, nuc) in nucs.iter().enumerate() {
+            if is_direct_fissile[j] || nuc.decay_lambda_s_inv <= 0.0 {
+                continue;
+            }
+            if (ln2 / nuc.decay_lambda_s_inv) > cutoff_s {
+                continue;
+            }
+            let db = &nuc.decay_branching;
+            let (mut nw, mut na) = (0.0_f64, 0.0_f64);
+            for k in 0..db.mode_id.len() {
+                if db.mode_id[k] == 5 {
+                    continue;
+                }
+                let br = db.branching_ratios[k];
+                if br > 0.0
+                    && let Some(&dst_row) = zai_to_row.get(&db.target_zais[k])
+                    && dst_row != j
+                {
+                    nw += br * w_eff[dst_row];
+                    na += br * atom_eff[dst_row];
+                }
+            }
+            if (nw - w_eff[j]).abs() > 1.0e-15 || (na - atom_eff[j]).abs() > 1.0e-15 {
+                w_eff[j] = nw;
+                atom_eff[j] = na;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let is_precursor: Vec<bool> = (0..n_nuc)
+        .map(|j| !is_direct_fissile[j] && w_eff[j] > 0.0)
+        .collect();
+    (is_direct_fissile, is_precursor, w_eff, atom_eff)
+}
+
+#[derive(Default)]
+struct ZoneBreedingAccum {
+    fiss_tot: f64,
+    prod_w: f64,
+    dest_w: f64,
+    prod_atom: f64,
+    dest_atom: f64,
+}
+
+fn transmutation_channel_xs(
+    micro: &ShieldedMicroXs,
+    rx_id: u8,
+    off: usize,
+    zai: u32,
+) -> Result<f64, SolverErr> {
+    match rx_id {
+        0 => Ok(micro.sigma_capture[off]),
+        1 => Ok(micro.sigma_n2n[off]),
+        2 => Ok(micro.sigma_np[off]),
+        3 => Ok(micro.sigma_nalpha[off]),
+        4 => Ok(micro.sigma_nn_prime[off]),
+        5 => Ok(micro.sigma_n3n[off]),
+        _ => Err(SolverErr::InvalidInput(format!(
+            "unsupported transmutation rx_id {rx_id} on nuclide {zai}"
+        ))),
+    }
+}
+
+struct PrecursorTable<'a> {
+    nucs: &'a [&'a atome_data::NuclideData],
+    zai_to_row: &'a HashMap<u32, usize>,
+    is_direct_fissile: &'a [bool],
+    is_precursor: &'a [bool],
+    w_eff: &'a [f64],
+    atom_eff: &'a [f64],
+}
+
+fn accumulate_zone_breeding(
+    tbl: &PrecursorTable<'_>,
+    vol: f64,
+    dens: &[f64],
+    micro: &ShieldedMicroXs,
+    flux: &[f64],
+) -> Result<ZoneBreedingAccum, SolverErr> {
+    let ng = flux.len();
+    let mut acc = ZoneBreedingAccum::default();
+    for (j, nuc) in tbl.nucs.iter().enumerate() {
+        let nj = dens[j];
+        if nj <= 0.0 {
+            continue;
+        }
+        let mut fiss_rate_j = 0.0_f64;
+        let mut neutron_dest_j = 0.0_f64;
+        for (g, &phi_g) in flux.iter().enumerate() {
+            let off = j * ng + g;
+            fiss_rate_j += BARN_TO_CM2 * micro.sigma_fission[off] * phi_g * nj * vol;
+            neutron_dest_j += BARN_TO_CM2 * micro.sigma_dest[off] * phi_g * nj * vol;
+        }
+        let decay_dest_j = nuc.decay_lambda_s_inv * nj * vol;
+        acc.fiss_tot += fiss_rate_j;
+
+        if tbl.is_direct_fissile[j] {
+            let tot_dest = decay_dest_j + neutron_dest_j;
+            acc.dest_w += tbl.w_eff[j] * tot_dest;
+            acc.dest_atom += tbl.atom_eff[j] * tot_dest;
+        } else if tbl.is_precursor[j] {
+            acc.dest_w += tbl.w_eff[j] * neutron_dest_j;
+            acc.dest_atom += tbl.atom_eff[j] * neutron_dest_j;
+        }
+
+        if !tbl.is_precursor[j] && nuc.decay_lambda_s_inv > 0.0 {
+            let db = &nuc.decay_branching;
+            for k in 0..db.mode_id.len() {
+                if db.mode_id[k] != 5
+                    && let Some(&dst_row) = tbl.zai_to_row.get(&db.target_zais[k])
+                    && dst_row != j
+                    && tbl.w_eff[dst_row] > 0.0
+                {
+                    let prod = db.branching_ratios[k] * nuc.decay_lambda_s_inv * nj * vol;
+                    acc.prod_w += tbl.w_eff[dst_row] * prod;
+                    acc.prod_atom += tbl.atom_eff[dst_row] * prod;
+                }
+            }
+        }
+
+        let tb = &nuc.transmutation_branching;
+        for t in 0..tb.rx_id.len() {
+            let rx_id = tb.rx_id[t];
+            let dst_opt = tbl
+                .zai_to_row
+                .get(&tb.target_zais[t])
+                .copied()
+                .filter(|&dst| dst != j && tbl.w_eff[dst] > 0.0);
+            if let Some(dst_row) = dst_opt {
+                let mut prod = 0.0_f64;
+                for (g, &phi_g) in flux.iter().enumerate() {
+                    let sig = transmutation_channel_xs(micro, rx_id, j * ng + g, nuc.zai)?;
+                    prod += BARN_TO_CM2 * sig * tb.isomeric_ratios[t * ng + g] * phi_g * nj * vol;
+                }
+                acc.prod_w += tbl.w_eff[dst_row] * prod;
+                acc.prod_atom += tbl.atom_eff[dst_row] * prod;
+            } else if rx_id > 5 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "unsupported transmutation rx_id {rx_id} on nuclide {}",
+                    nuc.zai
+                )));
+            }
+        }
+    }
+    Ok(acc)
 }
 
 /// Computes `IBG`, `EBG`, `BR = 1 + IBG + EBG`, and unweighted `BR_atom` from per-zone volumes,
 /// nuclide densities, shielded micro XS, and group scalar fluxes.
-#[allow(clippy::too_many_arguments)]
+///
+/// # Errors
+/// Returns [`SolverErr`] if zone slices mismatch, a chain ZAI or valid volume is invalid,
+/// a transmutation channel ID is unsupported, or total fission rate is non-positive.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public breeding-metrics API accepts explicit per-zone geometry, compositions, fluxes, and weights"
+)]
 pub fn compute_breeding_metrics(
     bundle: &NuclearDataBundle,
     chain_zais: &[u32],
@@ -98,67 +289,20 @@ pub fn compute_breeding_metrics(
         nucs.push(nuc);
     }
 
-    let mut is_direct_fissile = vec![false; n_nuc];
-    let mut w_eff = vec![0.0_f64; n_nuc];
-    let mut atom_eff = vec![0.0_f64; n_nuc];
-    for (row, nuc) in nucs.iter().enumerate() {
-        if let Some(&w) = weights.weights_by_zai.get(&nuc.zai)
-            && w > 0.0
-        {
-            is_direct_fissile[row] = true;
-            w_eff[row] = w;
-            atom_eff[row] = 1.0;
-        }
-    }
-    let ln2 = std::f64::consts::LN_2;
-    let cutoff_s = weights.precursor_half_life_cutoff_s.max(0.0);
-    for _pass in 0..n_nuc {
-        let mut changed = false;
-        for (j, nuc) in nucs.iter().enumerate() {
-            if is_direct_fissile[j] || nuc.decay_lambda_s_inv <= 0.0 {
-                continue;
-            }
-            let half_life_s = ln2 / nuc.decay_lambda_s_inv;
-            if half_life_s > cutoff_s {
-                continue;
-            }
-            let db = &nuc.decay_branching;
-            let mut nw = 0.0_f64;
-            let mut na = 0.0_f64;
-            for k in 0..db.mode_id.len() {
-                if db.mode_id[k] == 5 {
-                    continue;
-                }
-                let br = db.branching_ratios[k];
-                if br > 0.0
-                    && let Some(&dst_row) = zai_to_row.get(&db.target_zais[k])
-                    && dst_row != j
-                {
-                    nw += br * w_eff[dst_row];
-                    na += br * atom_eff[dst_row];
-                }
-            }
-            if (nw - w_eff[j]).abs() > 1.0e-15 || (na - atom_eff[j]).abs() > 1.0e-15 {
-                w_eff[j] = nw;
-                atom_eff[j] = na;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let is_precursor: Vec<bool> = (0..n_nuc)
-        .map(|j| !is_direct_fissile[j] && w_eff[j] > 0.0)
-        .collect();
+    let (is_direct_fissile, is_precursor, w_eff, atom_eff) =
+        propagate_precursor_weights(&nucs, &zai_to_row, weights);
+    let tbl = PrecursorTable {
+        nucs: &nucs,
+        zai_to_row: &zai_to_row,
+        is_direct_fissile: &is_direct_fissile,
+        is_precursor: &is_precursor,
+        w_eff: &w_eff,
+        atom_eff: &atom_eff,
+    };
 
-    let mut r_fiss_tot = 0.0_f64;
-    let mut rw_net_core = 0.0_f64;
-    let mut rw_net_blanket = 0.0_f64;
-    let mut r_prod_core = 0.0_f64;
-    let mut r_dest_core = 0.0_f64;
-    let mut r_prod_blanket = 0.0_f64;
-    let mut r_dest_blanket = 0.0_f64;
+    let (mut r_fiss_tot, mut rw_net_core, mut rw_net_blanket) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut r_prod_core, mut r_dest_core, mut r_prod_blanket, mut r_dest_blanket) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
 
     for z in 0..n_zones {
         let vol = zone_volumes_cm3[z];
@@ -167,109 +311,29 @@ pub fn compute_breeding_metrics(
                 "zone {z} volume {vol} must be finite and > 0"
             )));
         }
-        let dens = &zone_densities[z];
-        let micro = &zone_micro_xs[z];
-        let flux = &zone_fluxes[z];
-        if dens.len() != n_nuc || flux.len() != ng {
+        if zone_densities[z].len() != n_nuc || zone_fluxes[z].len() != ng {
             return Err(SolverErr::InvalidInput(
                 "zone density or flux length mismatch in compute_breeding_metrics".to_string(),
             ));
         }
-
-        let mut zone_prod_w = 0.0_f64;
-        let mut zone_dest_w = 0.0_f64;
-        let mut zone_prod_atom = 0.0_f64;
-        let mut zone_dest_atom = 0.0_f64;
-
-        for (j, nuc) in nucs.iter().enumerate() {
-            let nj = dens[j];
-            if nj <= 0.0 {
-                continue;
-            }
-
-            let mut fiss_rate_j = 0.0_f64;
-            let mut neutron_dest_j = 0.0_f64;
-            for (g, &phi_g) in flux.iter().enumerate() {
-                let off = j * ng + g;
-                fiss_rate_j += BARN_TO_CM2 * micro.sigma_fission[off] * phi_g * nj * vol;
-                neutron_dest_j += BARN_TO_CM2 * micro.sigma_dest[off] * phi_g * nj * vol;
-            }
-            let decay_dest_j = nuc.decay_lambda_s_inv * nj * vol;
-            r_fiss_tot += fiss_rate_j;
-
-            if is_direct_fissile[j] {
-                let tot_dest = decay_dest_j + neutron_dest_j;
-                zone_dest_w += w_eff[j] * tot_dest;
-                zone_dest_atom += atom_eff[j] * tot_dest;
-            } else if is_precursor[j] {
-                // Precursor losses other than decay remove atoms before reaching the fissile state.
-                zone_dest_w += w_eff[j] * neutron_dest_j;
-                zone_dest_atom += atom_eff[j] * neutron_dest_j;
-            }
-
-            // Production via decay (`mode_id != 5`) only from non-precursor parents; decays out of a
-            // short-lived precursor group stay inside the group and do not create fresh fissile worth.
-            if !is_precursor[j] && nuc.decay_lambda_s_inv > 0.0 {
-                let db = &nuc.decay_branching;
-                for k in 0..db.mode_id.len() {
-                    if db.mode_id[k] == 5 {
-                        continue;
-                    }
-                    if let Some(&dst_row) = zai_to_row.get(&db.target_zais[k])
-                        && dst_row != j
-                        && w_eff[dst_row] > 0.0
-                    {
-                        let prod = db.branching_ratios[k] * nuc.decay_lambda_s_inv * nj * vol;
-                        zone_prod_w += w_eff[dst_row] * prod;
-                        zone_prod_atom += atom_eff[dst_row] * prod;
-                    }
-                }
-            }
-
-            let tb = &nuc.transmutation_branching;
-            for t in 0..tb.rx_id.len() {
-                let rx_id = tb.rx_id[t];
-                if rx_id > 5 {
-                    return Err(SolverErr::InvalidInput(format!(
-                        "unsupported transmutation rx_id {rx_id} on nuclide {}",
-                        nuc.zai
-                    )));
-                }
-                if let Some(&dst_row) = zai_to_row.get(&tb.target_zais[t])
-                    && dst_row != j
-                    && w_eff[dst_row] > 0.0
-                {
-                    let mut prod = 0.0_f64;
-                    for (g, &phi_g) in flux.iter().enumerate() {
-                        let off = j * ng + g;
-                        let sig = match rx_id {
-                            0 => micro.sigma_capture[off],
-                            1 => micro.sigma_n2n[off],
-                            2 => micro.sigma_np[off],
-                            3 => micro.sigma_nalpha[off],
-                            4 => micro.sigma_nn_prime[off],
-                            5 => micro.sigma_n3n[off],
-                            _ => unreachable!(),
-                        };
-                        prod +=
-                            BARN_TO_CM2 * sig * tb.isomeric_ratios[t * ng + g] * phi_g * nj * vol;
-                    }
-                    zone_prod_w += w_eff[dst_row] * prod;
-                    zone_prod_atom += atom_eff[dst_row] * prod;
-                }
-            }
-        }
-
+        let acc = accumulate_zone_breeding(
+            &tbl,
+            vol,
+            &zone_densities[z],
+            &zone_micro_xs[z],
+            &zone_fluxes[z],
+        )?;
+        r_fiss_tot += acc.fiss_tot;
         match zone_kinds[z] {
             ZoneKind::Core => {
-                rw_net_core += zone_prod_w - zone_dest_w;
-                r_prod_core += zone_prod_atom;
-                r_dest_core += zone_dest_atom;
+                rw_net_core += acc.prod_w - acc.dest_w;
+                r_prod_core += acc.prod_atom;
+                r_dest_core += acc.dest_atom;
             }
             ZoneKind::Blanket => {
-                rw_net_blanket += zone_prod_w - zone_dest_w;
-                r_prod_blanket += zone_prod_atom;
-                r_dest_blanket += zone_dest_atom;
+                rw_net_blanket += acc.prod_w - acc.dest_w;
+                r_prod_blanket += acc.prod_atom;
+                r_dest_blanket += acc.dest_atom;
             }
         }
     }
@@ -305,6 +369,9 @@ pub fn compute_breeding_metrics(
 
 /// Computes total heavy-metal mass in `kg` across all tracked actinides (`Z >= 90`) in `bundle`.
 /// Note: atom density in `atom/(b*cm)` equals `1e24 atoms/cm^3`.
+///
+/// # Errors
+/// Returns [`SolverErr`] if slice lengths differ, a chain ZAI is missing from `bundle`, or zone volume is invalid.
 pub fn heavy_metal_mass_kg(
     bundle: &NuclearDataBundle,
     chain_zais: &[u32],
@@ -348,6 +415,9 @@ pub fn heavy_metal_mass_kg(
 
 /// Evaluates specific burnup in `GWd/tHM` from integrated thermal energy `e_th_joules` and
 /// initial heavy-metal mass `m_hm0_kg` (`ATOME-SPEC-01` Eq. 4.6).
+///
+/// # Errors
+/// Returns [`SolverErr`] if `e_th_joules` is negative/non-finite or `m_hm0_kg <= 0`.
 pub fn specific_burnup_gwd_per_thm(e_th_joules: f64, m_hm0_kg: f64) -> Result<f64, SolverErr> {
     if !e_th_joules.is_finite() || e_th_joules < 0.0 || !m_hm0_kg.is_finite() || m_hm0_kg <= 0.0 {
         return Err(SolverErr::InvalidInput(
@@ -360,6 +430,9 @@ pub fn specific_burnup_gwd_per_thm(e_th_joules: f64, m_hm0_kg: f64) -> Result<f6
 
 /// Evaluates heavy-metal consumption in `g / MWd` from mass loss `delta_m_hm_kg` (`m0 - m_t`)
 /// and thermal energy `e_th_joules` (physical expectation `~ 1.05 g/MWd`).
+///
+/// # Errors
+/// Returns [`SolverErr`] if inputs are non-finite or `e_th_joules <= 0`.
 pub fn hm_consumption_g_per_mwd(delta_m_hm_kg: f64, e_th_joules: f64) -> Result<f64, SolverErr> {
     if !delta_m_hm_kg.is_finite() || !e_th_joules.is_finite() || e_th_joules <= 0.0 {
         return Err(SolverErr::InvalidInput(

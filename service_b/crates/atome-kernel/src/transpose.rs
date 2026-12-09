@@ -15,6 +15,7 @@ use crate::units::SolverErr;
 #[requires(n_groups@ > 0 && step@ < n_groups@)]
 #[ensures(result@ == n_groups@ - 1 - step@)]
 #[ensures(result@ < n_groups@)]
+#[must_use]
 pub fn reverse_group_index(n_groups: usize, step: usize) -> usize {
     n_groups - 1 - step
 }
@@ -111,6 +112,11 @@ pub fn csr_transpose_valid(
 #[requires(n_rows@ < usize::MAX@)]
 #[requires(n_cols@ <= u32::MAX@)]
 #[ensures(result == csr_sorted_valid(n_rows@, n_cols@, indptr@, indices@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
+)]
 pub fn validate_csr_sorted(n_rows: usize, n_cols: usize, indptr: &[u32], indices: &[u32]) -> bool {
     if !validate_csr(n_rows, n_cols, indptr, indices) {
         return false;
@@ -149,6 +155,11 @@ pub fn validate_csr_sorted(n_rows: usize, n_cols: usize, indptr: &[u32], indices
 #[requires(csr_sorted_valid(n_cols@, n_rows@, t_indptr@, t_indices@))]
 #[requires(perm@.len() == t_indices@.len())]
 #[ensures(result == csr_transpose_map_valid(n_cols@, indptr@, indices@, t_indptr@, t_indices@, perm@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
+)]
 pub fn validate_csr_transpose_map(
     n_rows: usize,
     n_cols: usize,
@@ -201,6 +212,12 @@ pub fn validate_csr_transpose_map(
 #[requires(csr_sorted_valid(n_cols@, n_rows@, t_indptr@, t_indices@))]
 #[requires(perm@.len() == t_indices@.len())]
 #[ensures(result == csr_transpose_complete(n_rows@, indptr@, indices@, t_indptr@, t_indices@, perm@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "Creusot precondition n_rows < u32::MAX guarantees r fits in u32 and widening casts are exact"
+)]
 pub fn validate_csr_transpose_complete(
     n_rows: usize,
     n_cols: usize,
@@ -260,6 +277,7 @@ pub fn validate_csr_transpose_complete(
 #[requires(n_rows@ < u32::MAX@)]
 #[requires(n_cols@ < u32::MAX@)]
 #[ensures(result == csr_transpose_valid(n_rows@, n_cols@, indptr@, indices@, t_indptr@, t_indices@, perm@))]
+#[must_use]
 pub fn validate_csr_transpose(
     n_rows: usize,
     n_cols: usize,
@@ -282,6 +300,7 @@ pub fn validate_csr_transpose(
 /// Computes `2x2` row-major block transpose `[b0, b1, b2, b3] -> [b0, b2, b1, b3]`.
 #[cfg(not(creusot))]
 #[inline]
+#[must_use]
 pub const fn transpose_block2x2_f64(b: [f64; 4]) -> [f64; 4] {
     [b[0], b[2], b[1], b[3]]
 }
@@ -291,9 +310,13 @@ pub const fn transpose_block2x2_f64(b: [f64; 4]) -> [f64; 4] {
 pub type CsrTransposeParts = (Vec<u32>, Vec<u32>, Vec<usize>);
 
 /// Computes the CSR transpose sparsity `(t_indptr, t_indices)` and index map `perm` in
-/// O(n_rows + n_cols + nnz * log(max_col_nnz)), verified via Creusot-proved [`validate_csr_transpose`].
+/// `O(n_rows + n_cols + nnz * log(max_col_nnz))`, verified via Creusot-proved [`validate_csr_transpose`].
 /// Rows in the source CSR need not be sorted, provided no duplicate `(row, col)` entry exists;
 /// `t_indices` is guaranteed strictly sorted per row.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if dimensions exceed `u32::MAX - 1`, `nnz` overflows `u32`,
+/// or the source CSR fails C3/C7 validation (including duplicate `(row, col)` entries).
 #[cfg(not(creusot))]
 pub fn csr_transpose_u32_map(
     n_rows: usize,
@@ -301,7 +324,9 @@ pub fn csr_transpose_u32_map(
     indptr: &[u32],
     indices: &[u32],
 ) -> Result<CsrTransposeParts, SolverErr> {
-    if n_rows >= u32::MAX as usize || n_cols >= u32::MAX as usize {
+    if n_rows >= crate::cast::u32_to_usize(u32::MAX)
+        || n_cols >= crate::cast::u32_to_usize(u32::MAX)
+    {
         return Err(SolverErr::InvalidInput(
             "CSR transpose dimensions exceed u32::MAX - 1".to_string(),
         ));
@@ -315,7 +340,7 @@ pub fn csr_transpose_u32_map(
     let nnz = indices.len();
     let mut counts = std::vec![0_usize; n_cols];
     for &c in indices {
-        counts[c as usize] += 1;
+        counts[crate::cast::u32_to_usize(c)] += 1;
     }
     let mut t_indptr = Vec::with_capacity(n_cols + 1);
     t_indptr.push(0_u32);
@@ -327,17 +352,21 @@ pub fn csr_transpose_u32_map(
         })?);
     }
 
-    let mut next_slot: Vec<usize> = t_indptr[..n_cols].iter().map(|&v| v as usize).collect();
+    let mut next_slot: Vec<usize> = t_indptr[..n_cols]
+        .iter()
+        .map(|&v| crate::cast::u32_to_usize(v))
+        .collect();
     let mut t_indices = std::vec![0_u32; nnz];
     let mut perm = std::vec![0_usize; nnz];
     for r in 0..n_rows {
-        let start = indptr[r] as usize;
-        let end = indptr[r + 1] as usize;
+        let start = crate::cast::u32_to_usize(indptr[r]);
+        let end = crate::cast::u32_to_usize(indptr[r + 1]);
+        let r_u32 = crate::cast::usize_to_u32(r)?;
         for (k, &col_u32) in indices.iter().enumerate().take(end).skip(start) {
-            let c = col_u32 as usize;
+            let c = crate::cast::u32_to_usize(col_u32);
             let dst = next_slot[c];
             next_slot[c] += 1;
-            t_indices[dst] = r as u32;
+            t_indices[dst] = r_u32;
             perm[dst] = k;
         }
     }

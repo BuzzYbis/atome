@@ -2,7 +2,7 @@
 
 > **A formally specified, verification-driven nuclear reactor core simulation suite (`OxCaml → HDF5/JSON → Rust`).**
 
-Atome is under active development. Milestones `M0`–`M4` are implemented and verified (continuous physics spec `ATOME-SPEC-01`, numerical/software API spec `ATOME-SPEC-02`, simulation results report `ATOME-REPORT-01`, closed spec ledger [`docs/REVIEW_SPEC.md`](docs/REVIEW_SPEC.md), OxCaml pipeline [`service_a/`](service_a) with `17` unit/QCheck tests, Rust core workspace [`service_b/`](service_b) with `69` tests across `atome-kernel`, `atome-data`, `atome-io`, `atome-mesh`, `atome-neutronics`, `atome-depletion`, `atome-viz`, and `atome-cli`, `95` Creusot proof files, and `25` Kani bounded model-checking harnesses), with `M5`–`M7b` proceeding along [`docs/ROADMAP.md`](docs/ROADMAP.md).
+Atome is under active development. Milestones `M0`–`M5` are implemented and verified (continuous physics spec `ATOME-SPEC-01`, numerical/software API spec `ATOME-SPEC-02`, simulation results report `ATOME-REPORT-01`, closed spec ledger [`docs/REVIEW_SPEC.md`](docs/REVIEW_SPEC.md), OxCaml pipeline [`service_a/`](service_a) with `17` unit/QCheck tests, Rust core workspace [`service_b/`](service_b) with `77` tests across `atome-kernel`, `atome-data`, `atome-io`, `atome-mesh`, `atome-neutronics`, `atome-depletion`, `atome-th`, `atome-viz`, and `atome-cli`, `111` Creusot proof files, and `28` Kani bounded model-checking harnesses), with `M6`–`M7b` proceeding along [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ---
 
@@ -52,7 +52,9 @@ JEFF-3.3 / ENDF-6 ──▶ service_a/ (OxCaml 5.4.0+ox) ──▶ NuclearDataBu
 | [`docs/references.yml`](docs/references.yml) | Hayagriva bibliography of primary physics and numerical literature |
 | [`service_a/`](service_a) | OxCaml Nuclear Data Pipeline (`atome_units`, `atome_endf`, `atome_bundle`) |
 | [`service_b/`](service_b) | Rust Core Physics Solver workspace (`atome-kernel`, `atome-data`, `atome-io`, `atome-{mesh,neutronics,depletion,th,viz,cli}`) |
+| [`Makefile`](Makefile) | Unified root build, lint, test, Creusot/Kani proof, demo & report shortcuts (`make help`) |
 | [`scripts/ci.sh`](scripts/ci.sh) | Unified zero-Python CI script (Typst PDFs, Service A, Service B + Creusot, Z3 SMT2) |
+| [`service_b/.clippy.toml`](service_b/.clippy.toml) | Strict workspace Clippy complexity, line-length, and panic-free production rules |
 
 ---
 
@@ -65,10 +67,33 @@ JEFF-3.3 / ENDF-6 ──▶ service_a/ (OxCaml 5.4.0+ox) ──▶ NuclearDataBu
 > - **System HDF5 (`hdf5`):** Native `libhdf5` + `pkg-config` (`brew install hdf5` on macOS; `libhdf5-dev pkg-config` on Debian/Ubuntu) is required by both `service_a` (`hdf5_stubs.c`) and `service_b` (`atome-io`).
 
 ```zsh
-# Run the full zero-Python CI suite (PDFs, Service A, Service B fmt/clippy/tests + Creusot replay + Kani if installed)
-./scripts/ci.sh
+# Discover all root Make targets (zero Python)
+make help
 
-# Or run each stage individually:
+# Fast pre-push gate (fmt-check, strict workspace Clippy, Service A/B tests, Creusot replay)
+make check
+
+# Run the full zero-Python CI suite (PDFs, Service A, Service B fmt/clippy/tests + Creusot replay + Kani if installed)
+make ci
+
+# Common individual targets:
+make clippy          # cargo clippy --workspace --all-targets -- -D warnings
+make test            # Service A (dune runtest) + Service B (cargo test --workspace --locked)
+make verify          # Creusot proof replay (atome-kernel) + Kani bounded model checking
+make demos           # Run all M2-M5 CLI demos into export/demos (override via OUT_DIR=...)
+make report          # Regenerate docs/results SVG/CSV assets and compile export/main_results.pdf
+make docs            # Compile ATOME-SPEC-01, ATOME-SPEC-02, ATOME-REPORT-01, and ATOME-GUIDE-01 into export/
+make profile         # Profile all fine M2-M5 cases (`profile-detail CASE=eigen|deplete|th|viz` for branch splits)
+make profile-kernels # Benchmark isolated kernels (`spmv`, `ic0`, `pcg`, `tdma`, `bondarenko`, `cram`)
+make perf-hotspots   # OS callstack + source-line hotspot table (`xctrace`/`atos` on macOS, `perf` on Linux)
+make perf-counters        # Hardware PMU Top-Down, IPC, CPU load & stalls (xctrace / Linux perf stat)
+make perf-kernel-counters # Micro-kernel hardware counters & CPU load (KERNEL=spmv|ic0|pcg|tdma|bondarenko|cram)
+make perf-asm             # Disassemble hot symbol `SYM=...` with source lines via `llvm-objdump`
+make clean                # Clean dune, cargo, and all files/subdirectories inside export/
+make clean-opam           # Run non-destructive opam clean (caches/logs/build dirs; keeps switch)
+make clean-all            # Clean build artifacts, export/ contents, and opam caches
+
+# Or invoke the underlying tools directly:
 # 1. Compile Typst specifications and simulation report to PDF (export/ is gitignored)
 mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf && typst compile docs/main_results.typ export/main_results.pdf
 
@@ -77,7 +102,7 @@ mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf &
 (cd service_a && opam exec --switch="$PWD" -- dune build && opam exec --switch="$PWD" -- dune runtest && opam exec --switch="$PWD" -- dune build @fmt)
 
 # 3. Check formatting, lint, test, and run Creusot/Kani on Service B
-#    CLI subcommands: inspect-bundle, verify-2g-kinf, viz-demo, solve-eigen-demo, deplete-demo, report-assets
+#    CLI subcommands: inspect-bundle, verify-2g-kinf, viz-demo, solve-eigen-demo, deplete-demo, th-demo, report-assets
 (cd service_b && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked)
 (cd service_b && cargo creusot --replay -p atome-kernel)
 (cd service_b && cargo kani -p atome-data && cargo kani -p atome-kernel)
