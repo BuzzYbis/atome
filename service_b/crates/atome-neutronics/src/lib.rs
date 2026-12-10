@@ -5,6 +5,7 @@ pub mod eigen;
 mod envelope;
 pub mod krylov;
 mod ndchol;
+pub mod nem;
 pub mod sp3;
 pub mod transient;
 pub mod xs;
@@ -26,6 +27,12 @@ pub use krylov::{
     solve_p1_pcg_profiled, solve_sp3_pcg_precond, solve_sp3_pcg_profiled, sp3_matvec,
 };
 pub use ndchol::BlockNdCholesky;
+pub use nem::{
+    NemNode1d, NodalEigenSolution, NodalKrylovSolver, NodalOperator, Sp3EigenModes,
+    TransverseLeakageOrder, TrigonalNemConfig, TrigonalNemSolver, TwoNodeSp3Current,
+    blend_partial_rod_macro_xs, compute_nodal_kinetics_params, solve_boundary_sp3_current,
+    solve_two_node_sp3_current, sp3_1d_eigen_modes,
+};
 pub use sp3::{
     MeshSparsityPattern, TransportMode, WithinGroupOperator, assemble_within_group,
     assemble_within_group_p1, assemble_within_group_p1_with_pattern, assemble_within_group_sp3,
