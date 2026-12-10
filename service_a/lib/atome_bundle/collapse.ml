@@ -461,6 +461,7 @@ let collapse_bundle
                          }
                      ; decay_heat = b.decay_heat
                      ; sph_factors
+                     ; pin_form_factors = b.pin_form_factors
                      ; nuclides = Array.map collapse_nuc b.nuclides
                      }
                    in

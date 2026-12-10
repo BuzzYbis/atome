@@ -36,6 +36,7 @@ type build_config =
   ; sf_yield_files : string list
   ; sph_json : string option
   ; sph_openmc : openmc_sph_config option
+  ; pin_recon_json : string option
   ; target_bounds_ev : Units.ev Units.qty array option
   ; flux_spectrum : float array option
   ; current_spectrum : float array option
@@ -209,6 +210,77 @@ let parse_sf_yield_file path =
   | Error _ as e -> e
   | Ok (_ :: _ as items) -> Ok items
   | Ok [] -> Mf8_mt454_459.parse_file ~target_mt:459 path
+;;
+
+(** One ENDF ingestion task. Immutable (a constructor over a path), so worker domains may
+    read the task array concurrently. *)
+type ingest_task =
+  | Gendf_tape of string
+  | Fission_energy of string
+  | Decay of string
+  | Indep_yield of string
+  | Cum_yield of string
+  | Sf_yield of string
+
+type ingest_outcome =
+  | Gendf_parsed of (Gendf.gendf_nuclide list, string) result
+  | Fission_energy_parsed of (Mf1_mt458.fission_energy list, string) result
+  | Decay_parsed of (Mf8_mt457.decay_data list, string) result
+  | Yield_parsed of (Mf8_mt454_459.yield_table list, string) result
+
+(** Runs one task (on any domain), capturing its warnings instead of printing them. *)
+let run_ingest_task ~mat_liso task =
+  let buf = Buffer.create 0 in
+  let warn msg = Buffer.add_string buf msg in
+  let outcome =
+    match task with
+    | Gendf_tape p -> Gendf_parsed (Gendf.parse_file ~mat_liso ~warn p)
+    | Fission_energy p -> Fission_energy_parsed (Mf1_mt458.parse_file p)
+    | Decay p -> Decay_parsed (Mf8_mt457.parse_file ~warn p)
+    | Indep_yield p -> Yield_parsed (Mf8_mt454_459.parse_file ~target_mt:454 p)
+    | Cum_yield p -> Yield_parsed (Mf8_mt454_459.parse_file ~target_mt:459 p)
+    | Sf_yield p -> Yield_parsed (parse_sf_yield_file p)
+  in
+  outcome, Buffer.contents buf
+;;
+
+(** Results of one task category, files in order, as [parse_many_files] would produce
+    them: warnings are replayed and parsing "stops" at the first error (later files of the
+    category stay silent), and an exception a parse raised is re-raised. *)
+let replay_category outcomes ~offset paths project =
+  let rec loop i acc = function
+    | [] -> Ok (List.rev acc |> List.concat)
+    | p :: rest ->
+      (match outcomes.(offset + i) with
+       | Error exn -> raise exn
+       | Ok (outcome, warnings) ->
+         prerr_string warnings;
+         flush stderr;
+         (match project outcome with
+          | Error msg -> Error (Printf.sprintf "%s: %s" p msg)
+          | Ok items -> loop (i + 1) (items :: acc) rest))
+  in
+  loop 0 [] paths
+;;
+
+let gendf_of = function
+  | Gendf_parsed r -> r
+  | _ -> Error "internal: ingestion outcome mismatch"
+;;
+
+let fission_energy_of = function
+  | Fission_energy_parsed r -> r
+  | _ -> Error "internal: ingestion outcome mismatch"
+;;
+
+let decay_of = function
+  | Decay_parsed r -> r
+  | _ -> Error "internal: ingestion outcome mismatch"
+;;
+
+let yields_of = function
+  | Yield_parsed r -> r
+  | _ -> Error "internal: ingestion outcome mismatch"
 ;;
 
 let find_rx_idx name =
@@ -457,6 +529,9 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
       @ (match cfg.sph_json with
          | Some p -> [ "sph_json", p ]
          | None -> [])
+      @ (match cfg.pin_recon_json with
+         | Some p -> [ "pin_recon_json", p ]
+         | None -> [])
       @
       match cfg.sph_openmc with
       | None -> []
@@ -467,25 +542,62 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
          | Some hp -> [ "sph_openmc_hom", hp ]
          | None -> [])
     in
-    let sha256_provenance = hash_input_provenance role_inputs in
+    let provenance () = hash_input_provenance role_inputs in
+    (* The digest used to be computed first: on any failure of this small pre-scan, hash
+       first so that an unreadable input reports exactly the same error. *)
     let endf_mat_liso_res =
-      collect_mat_liso_from_endf_files
-        (cfg.mf1_mt458_files
-         @ cfg.mf8_mt457_files
-         @ cfg.mf8_mt454_files
-         @ cfg.mf8_mt459_files)
+      match
+        collect_mat_liso_from_endf_files
+          (cfg.mf1_mt458_files
+           @ cfg.mf8_mt457_files
+           @ cfg.mf8_mt454_files
+           @ cfg.mf8_mt459_files)
+      with
+      | Ok _ as ok -> ok
+      | Error _ as e ->
+        ignore (provenance ());
+        e
+      | exception ((Sys_error _ | Failure _) as exn) ->
+        ignore (provenance ());
+        raise exn
     in
     match endf_mat_liso_res with
     | Error _ as e -> e
     | Ok mat_liso ->
-      (match
-         ( parse_many_files (Gendf.parse_file ~mat_liso) cfg.gendf_files
-         , parse_many_files Mf1_mt458.parse_file cfg.mf1_mt458_files
-         , parse_many_files Mf8_mt457.parse_file cfg.mf8_mt457_files
-         , parse_many_files (Mf8_mt454_459.parse_file ~target_mt:454) cfg.mf8_mt454_files
-         , parse_many_files (Mf8_mt454_459.parse_file ~target_mt:459) cfg.mf8_mt459_files
-         , parse_many_files parse_sf_yield_file cfg.sf_yield_files )
-       with
+      (* Every ENDF tape is parsed on parallel domains (mode-checked: the task function is
+         portable) while this domain computes the input provenance digest. The outcomes
+         are then replayed in the order the sequential code evaluated its six
+         [parse_many_files] (right to left, files in order), so warnings, errors and
+         exceptions are unchanged. *)
+      let groups =
+        [ List.map (fun p -> Gendf_tape p) cfg.gendf_files
+        ; List.map (fun p -> Fission_energy p) cfg.mf1_mt458_files
+        ; List.map (fun p -> Decay p) cfg.mf8_mt457_files
+        ; List.map (fun p -> Indep_yield p) cfg.mf8_mt454_files
+        ; List.map (fun p -> Cum_yield p) cfg.mf8_mt459_files
+        ; List.map (fun p -> Sf_yield p) cfg.sf_yield_files
+        ]
+      in
+      let outcomes, sha256_provenance =
+        Par.map_with_main
+          (run_ingest_task ~mat_liso)
+          (Iarray.of_list (List.concat groups))
+          ~main:provenance
+      in
+      let off_gendf = 0 in
+      let off_mf1 = off_gendf + List.length cfg.gendf_files in
+      let off_457 = off_mf1 + List.length cfg.mf1_mt458_files in
+      let off_454 = off_457 + List.length cfg.mf8_mt457_files in
+      let off_459 = off_454 + List.length cfg.mf8_mt454_files in
+      let off_sf = off_459 + List.length cfg.mf8_mt459_files in
+      let replay ~offset paths project = replay_category outcomes ~offset paths project in
+      let sf_res = replay ~offset:off_sf cfg.sf_yield_files yields_of in
+      let cum_res = replay ~offset:off_459 cfg.mf8_mt459_files yields_of in
+      let indep_res = replay ~offset:off_454 cfg.mf8_mt454_files yields_of in
+      let decay_res = replay ~offset:off_457 cfg.mf8_mt457_files decay_of in
+      let fe_res = replay ~offset:off_mf1 cfg.mf1_mt458_files fission_energy_of in
+      let gendf_res = replay ~offset:off_gendf cfg.gendf_files gendf_of in
+      (match gendf_res, fe_res, decay_res, indep_res, cum_res, sf_res with
        | Error e, _, _, _, _, _
        | _, Error e, _, _, _, _
        | _, _, Error e, _, _, _
@@ -623,273 +735,284 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                   (match sph_res with
                    | Error _ as e -> e
                    | Ok sph_factors ->
-                     let nuclides_res =
-                       List.map
-                         (fun (gn : Gendf.gendf_nuclide) ->
-                           let z = Nuclide_id.to_int gn.zai in
-                           let is_fiss =
-                             Array.exists (fun v -> v > 0.0) gn.chi_prompt
-                             || has_positive_xs gn g "fission"
-                             || Array.exists (fun v -> v > 0.0) gn.nu_prompt
-                           in
-                           let kappa_res =
-                             match Hashtbl.find_opt e_tbl z with
-                             | Some fe -> Ok (fe.kappa_prompt, fe.kappa_decay)
-                             | None ->
-                               if is_fiss
-                               then
-                                 Error
-                                   (Printf.sprintf
-                                      "CR-A05: fissile nuclide %d lacks required \
-                                       MF1/MT458 fission energy data"
-                                      z)
-                               else Ok (Units.ev 0.0, Units.ev 0.0)
-                           in
-                           match kappa_res with
-                           | Error _ as e -> e
-                           | Ok (kappa_prompt_ev, kappa_decay_ev) ->
-                             let kappa_capture_ev =
-                               match List.assoc_opt z cfg.kappa_capture_ev_by_zai with
-                               | Some ev -> Units.ev ev
-                               | None ->
-                                 (match default_kappa_capture_ev z with
+                     let pin_recon_res =
+                       match cfg.pin_recon_json with
+                       | Some p -> Sph.load_pin_recon_json p
+                       | None -> Ok [||]
+                     in
+                     (match pin_recon_res with
+                      | Error _ as e -> e
+                      | Ok pin_form_factors ->
+                        let nuclides_res =
+                          List.map
+                            (fun (gn : Gendf.gendf_nuclide) ->
+                              let z = Nuclide_id.to_int gn.zai in
+                              let is_fiss =
+                                Array.exists (fun v -> v > 0.0) gn.chi_prompt
+                                || has_positive_xs gn g "fission"
+                                || Array.exists (fun v -> v > 0.0) gn.nu_prompt
+                              in
+                              let kappa_res =
+                                match Hashtbl.find_opt e_tbl z with
+                                | Some fe -> Ok (fe.kappa_prompt, fe.kappa_decay)
+                                | None ->
+                                  if is_fiss
+                                  then
+                                    Error
+                                      (Printf.sprintf
+                                         "CR-A05: fissile nuclide %d lacks required \
+                                          MF1/MT458 fission energy data"
+                                         z)
+                                  else Ok (Units.ev 0.0, Units.ev 0.0)
+                              in
+                              match kappa_res with
+                              | Error _ as e -> e
+                              | Ok (kappa_prompt_ev, kappa_decay_ev) ->
+                                let kappa_capture_ev =
+                                  match List.assoc_opt z cfg.kappa_capture_ev_by_zai with
                                   | Some ev -> Units.ev ev
                                   | None ->
-                                    if has_positive_xs gn g "capture"
-                                    then
-                                      Printf.eprintf
-                                        "Warning [CR-A04]: nuclide %d has capture xs but \
-                                         no kappa_capture_ev entry; using 0.0 eV\n\
-                                         %!"
-                                        z;
-                                    Units.ev 0.0)
-                             in
-                             let decay_lambda_s_inv, lambda_sf_s_inv, decay_branching =
-                               match Hashtbl.find_opt d_tbl z with
-                               | Some dd ->
-                                 ( dd.decay_lambda
-                                 , dd.lambda_sf
-                                 , { mode_id =
-                                       Array.map (fun m -> m.Mf8_mt457.mode_id) dd.modes
-                                   ; target_zais =
-                                       Array.map
-                                         (fun m -> m.Mf8_mt457.target_zai)
-                                         dd.modes
-                                   ; branching_ratios =
-                                       Array.map
-                                         (fun m -> m.Mf8_mt457.branching_ratio)
-                                         dd.modes
-                                   } )
-                               | None ->
-                                 Printf.eprintf
-                                   "Warning [CR-A05]: nuclide %d lacks MF8/MT457 decay \
-                                    data; treating as stable\n\
-                                    %!"
-                                   z;
-                                 ( Units.s_inv 0.0
-                                 , Units.s_inv 0.0
-                                 , { mode_id = [||]
-                                   ; target_zais = [||]
-                                   ; branching_ratios = [||]
-                                   } )
-                             in
-                             (match
-                                Mf8_mt454_459.merge_indep_cum
-                                  ~indep:(Hashtbl.find_opt iy_tbl z)
-                                  ~cum:(Hashtbl.find_opt cy_tbl z)
-                                  ~sf:(Hashtbl.find_opt sf_tbl z)
-                              with
-                              | Error _ as e -> e
-                              | Ok
-                                  ( incident_energies_ev
-                                  , product_zais
-                                  , indep_yields
-                                  , cum_yields
-                                  , sf_product_zais
-                                  , sf_yields ) ->
-                                let chi_delayed =
-                                  if not is_fiss
-                                  then Array.make (i_del * g) 0.0
-                                  else if Array.length gn.chi_delayed = i_del * g
-                                  then gn.chi_delayed
-                                  else (
-                                    Printf.eprintf
-                                      "Warning [CR-A02]: fissile nuclide %d lacks \
-                                       MF5/MT455 chi_delayed (len=%d != %d); copying \
-                                       chi_prompt\n\
-                                       %!"
-                                      z
-                                      (Array.length gn.chi_delayed)
-                                      (i_del * g);
-                                    let arr = Array.make (i_del * g) 0.0 in
-                                    for d = 0 to i_del - 1 do
-                                      Array.blit gn.chi_prompt 0 arr (d * g) g
-                                    done;
-                                    arr)
+                                    (match default_kappa_capture_ev z with
+                                     | Some ev -> Units.ev ev
+                                     | None ->
+                                       if has_positive_xs gn g "capture"
+                                       then
+                                         Printf.eprintf
+                                           "Warning [CR-A04]: nuclide %d has capture xs \
+                                            but no kappa_capture_ev entry; using 0.0 eV\n\
+                                            %!"
+                                           z;
+                                       Units.ev 0.0)
                                 in
-                                let nu_delayed =
-                                  if not is_fiss
-                                  then Array.make (i_del * g) 0.0
-                                  else (
-                                    match gn.nu_delayed_per_family with
-                                    | Some nd_fam when Array.length nd_fam = i_del * g ->
-                                      nd_fam
-                                    | _ ->
-                                      if Array.exists (fun v -> v > 0.0) gn.nu_delayed
-                                      then
-                                        Printf.eprintf
-                                          "Warning [CR-A02]: fissile nuclide %d lacks \
-                                           per-family nu_delayed; splitting total \
-                                           uniformly\n\
-                                           %!"
-                                          z;
-                                      let arr = Array.make (i_del * g) 0.0 in
-                                      for d = 0 to i_del - 1 do
-                                        for grp = 0 to g - 1 do
-                                          arr.((d * g) + grp)
-                                          <- gn.nu_delayed.(grp) /. float_of_int i_del
-                                        done
-                                      done;
-                                      arr)
+                                let decay_lambda_s_inv, lambda_sf_s_inv, decay_branching =
+                                  match Hashtbl.find_opt d_tbl z with
+                                  | Some dd ->
+                                    ( dd.decay_lambda
+                                    , dd.lambda_sf
+                                    , { mode_id =
+                                          Array.map
+                                            (fun m -> m.Mf8_mt457.mode_id)
+                                            dd.modes
+                                      ; target_zais =
+                                          Array.map
+                                            (fun m -> m.Mf8_mt457.target_zai)
+                                            dd.modes
+                                      ; branching_ratios =
+                                          Array.map
+                                            (fun m -> m.Mf8_mt457.branching_ratio)
+                                            dd.modes
+                                      } )
+                                  | None ->
+                                    Printf.eprintf
+                                      "Warning [CR-A05]: nuclide %d lacks MF8/MT457 \
+                                       decay data; treating as stable\n\
+                                       %!"
+                                      z;
+                                    ( Units.s_inv 0.0
+                                    , Units.s_inv 0.0
+                                    , { mode_id = [||]
+                                      ; target_zais = [||]
+                                      ; branching_ratios = [||]
+                                      } )
                                 in
                                 (match
-                                   build_transmutation_for_nuclide
-                                     ~zai:z
-                                     ~gn
-                                     ~g
-                                     cfg.transmutation_entries
+                                   Mf8_mt454_459.merge_indep_cum
+                                     ~indep:(Hashtbl.find_opt iy_tbl z)
+                                     ~cum:(Hashtbl.find_opt cy_tbl z)
+                                     ~sf:(Hashtbl.find_opt sf_tbl z)
                                  with
                                  | Error _ as e -> e
-                                 | Ok transmutation_branching ->
-                                   let scatter_l =
-                                     Array.init (l_max + 1) (fun l ->
-                                       if l < Array.length gn.scatter_l
-                                       then sparse_list_to_csr g gn.scatter_l.(l)
-                                       else sparse_list_to_csr g [])
+                                 | Ok
+                                     ( incident_energies_ev
+                                     , product_zais
+                                     , indep_yields
+                                     , cum_yields
+                                     , sf_product_zais
+                                     , sf_yields ) ->
+                                   let chi_delayed =
+                                     if not is_fiss
+                                     then Array.make (i_del * g) 0.0
+                                     else if Array.length gn.chi_delayed = i_del * g
+                                     then gn.chi_delayed
+                                     else (
+                                       Printf.eprintf
+                                         "Warning [CR-A02]: fissile nuclide %d lacks \
+                                          MF5/MT455 chi_delayed (len=%d != %d); copying \
+                                          chi_prompt\n\
+                                          %!"
+                                         z
+                                         (Array.length gn.chi_delayed)
+                                         (i_del * g);
+                                       let arr = Array.make (i_del * g) 0.0 in
+                                       for d = 0 to i_del - 1 do
+                                         Array.blit gn.chi_prompt 0 arr (d * g) g
+                                       done;
+                                       arr)
                                    in
-                                   Ok
-                                     { zai = gn.zai
-                                     ; atomic_mass_amu = gn.atomic_mass_amu
-                                     ; decay_lambda_s_inv
-                                     ; lambda_sf_s_inv
-                                     ; kappa_prompt_ev
-                                     ; kappa_decay_ev
-                                     ; kappa_capture_ev
-                                     ; sigma_inf = gn.sigma_inf
-                                     ; f_factors = gn.f_factors
-                                     ; scatter_l
-                                     ; chi_prompt = gn.chi_prompt
-                                     ; chi_delayed
-                                     ; nu_prompt = gn.nu_prompt
-                                     ; nu_delayed
-                                     ; decay_branching
-                                     ; transmutation_branching
-                                     ; fission_yields =
-                                         { incident_energies_ev
-                                         ; product_zais
-                                         ; indep_yields
-                                         ; cum_yields
-                                         ; sf_product_zais
-                                         ; sf_yields
-                                         }
-                                     })))
-                         gnucs
-                     in
-                     let rec seq_results acc = function
-                       | [] -> Ok (Array.of_list (List.rev acc))
-                       | Ok x :: rest -> seq_results (x :: acc) rest
-                       | Error msg :: _ -> Error msg
-                     in
-                     (match seq_results [] nuclides_res with
-                      | Error _ as e -> e
-                      | Ok nuclides ->
-                        let raw_bundle =
-                          { meta =
-                              { library_id = cfg.library_id
-                              ; sha256_provenance
-                              ; njoy_version = cfg.njoy_version
-                              ; openmc_version = cfg.openmc_version
-                              ; hdf5_version = cfg.hdf5_version
-                              ; energy_bounds_ev = g0.energy_bounds_ev
-                              ; delayed_lambda_s_inv
-                              ; legendre_order_max = l_max
-                              ; allow_upscatter = cfg.allow_upscatter
-                              ; temperature_grid_k = g0.temp_grid_k
-                              ; sigma0_grid_b = g0.sigma0_grid_b
-                              ; region_ids = cfg.region_ids
-                              ; rx_names = Gendf.rx_names
-                              ; rx_ss_names = Gendf.rx_ss_names
-                              }
-                          ; inv_velocity_s_per_cm
-                          ; escape_xs
-                          ; decay_heat = cfg.decay_heat
-                          ; sph_factors
-                          ; nuclides
-                          }
-                        in
-                        let final_res =
-                          match cfg.target_bounds_ev, cfg.flux_spectrum with
-                          | Some tgt, Some fl ->
-                            (match
-                               Collapse.collapse_bundle
-                                 ~target_bounds_ev:tgt
-                                 ~flux_spectrum:fl
-                                 ?current_spectrum:cfg.current_spectrum
-                                 raw_bundle
-                             with
-                             | Error _ as e -> e
-                             | Ok collapsed ->
-                               if cfg.region_spectra = []
-                               then Ok collapsed
-                               else (
-                                 match
-                                   compute_region_coarse_inv_vel
-                                     ~fine_bounds:g0.energy_bounds_ev
-                                     ~target_bounds:tgt
-                                     ~region_ids:cfg.region_ids
-                                     ~region_spectra:cfg.region_spectra
-                                     ~default_flux:fl
-                                     ~base_inv_vel
-                                 with
-                                 | Error _ as e -> e
-                                 | Ok reg_iv ->
-                                   let updated =
-                                     { collapsed with inv_velocity_s_per_cm = reg_iv }
+                                   let nu_delayed =
+                                     if not is_fiss
+                                     then Array.make (i_del * g) 0.0
+                                     else (
+                                       match gn.nu_delayed_per_family with
+                                       | Some nd_fam when Array.length nd_fam = i_del * g
+                                         -> nd_fam
+                                       | _ ->
+                                         if Array.exists (fun v -> v > 0.0) gn.nu_delayed
+                                         then
+                                           Printf.eprintf
+                                             "Warning [CR-A02]: fissile nuclide %d lacks \
+                                              per-family nu_delayed; splitting total \
+                                              uniformly\n\
+                                              %!"
+                                             z;
+                                         let arr = Array.make (i_del * g) 0.0 in
+                                         for d = 0 to i_del - 1 do
+                                           for grp = 0 to g - 1 do
+                                             arr.((d * g) + grp)
+                                             <- gn.nu_delayed.(grp) /. float_of_int i_del
+                                           done
+                                         done;
+                                         arr)
                                    in
-                                   (match Validate.validate_bundle updated with
+                                   (match
+                                      build_transmutation_for_nuclide
+                                        ~zai:z
+                                        ~gn
+                                        ~g
+                                        cfg.transmutation_entries
+                                    with
                                     | Error _ as e -> e
-                                    | Ok () -> Ok updated)))
-                          | None, None ->
-                            let reg_spec_check =
-                              if cfg.region_spectra = []
-                              then Ok raw_bundle
-                              else (
-                                match
-                                  compute_region_coarse_inv_vel
-                                    ~fine_bounds:g0.energy_bounds_ev
-                                    ~target_bounds:g0.energy_bounds_ev
-                                    ~region_ids:cfg.region_ids
-                                    ~region_spectra:cfg.region_spectra
-                                    ~default_flux:(Array.make g 1.0)
-                                    ~base_inv_vel
+                                    | Ok transmutation_branching ->
+                                      let scatter_l =
+                                        Array.init (l_max + 1) (fun l ->
+                                          if l < Array.length gn.scatter_l
+                                          then sparse_list_to_csr g gn.scatter_l.(l)
+                                          else sparse_list_to_csr g [])
+                                      in
+                                      Ok
+                                        { zai = gn.zai
+                                        ; atomic_mass_amu = gn.atomic_mass_amu
+                                        ; decay_lambda_s_inv
+                                        ; lambda_sf_s_inv
+                                        ; kappa_prompt_ev
+                                        ; kappa_decay_ev
+                                        ; kappa_capture_ev
+                                        ; sigma_inf = gn.sigma_inf
+                                        ; f_factors = gn.f_factors
+                                        ; scatter_l
+                                        ; chi_prompt = gn.chi_prompt
+                                        ; chi_delayed
+                                        ; nu_prompt = gn.nu_prompt
+                                        ; nu_delayed
+                                        ; decay_branching
+                                        ; transmutation_branching
+                                        ; fission_yields =
+                                            { incident_energies_ev
+                                            ; product_zais
+                                            ; indep_yields
+                                            ; cum_yields
+                                            ; sf_product_zais
+                                            ; sf_yields
+                                            }
+                                        })))
+                            gnucs
+                        in
+                        let rec seq_results acc = function
+                          | [] -> Ok (Array.of_list (List.rev acc))
+                          | Ok x :: rest -> seq_results (x :: acc) rest
+                          | Error msg :: _ -> Error msg
+                        in
+                        (match seq_results [] nuclides_res with
+                         | Error _ as e -> e
+                         | Ok nuclides ->
+                           let raw_bundle =
+                             { meta =
+                                 { library_id = cfg.library_id
+                                 ; sha256_provenance
+                                 ; njoy_version = cfg.njoy_version
+                                 ; openmc_version = cfg.openmc_version
+                                 ; hdf5_version = cfg.hdf5_version
+                                 ; energy_bounds_ev = g0.energy_bounds_ev
+                                 ; delayed_lambda_s_inv
+                                 ; legendre_order_max = l_max
+                                 ; allow_upscatter = cfg.allow_upscatter
+                                 ; temperature_grid_k = g0.temp_grid_k
+                                 ; sigma0_grid_b = g0.sigma0_grid_b
+                                 ; region_ids = cfg.region_ids
+                                 ; rx_names = Gendf.rx_names
+                                 ; rx_ss_names = Gendf.rx_ss_names
+                                 }
+                             ; inv_velocity_s_per_cm
+                             ; escape_xs
+                             ; decay_heat = cfg.decay_heat
+                             ; sph_factors
+                             ; pin_form_factors
+                             ; nuclides
+                             }
+                           in
+                           let final_res =
+                             match cfg.target_bounds_ev, cfg.flux_spectrum with
+                             | Some tgt, Some fl ->
+                               (match
+                                  Collapse.collapse_bundle
+                                    ~target_bounds_ev:tgt
+                                    ~flux_spectrum:fl
+                                    ?current_spectrum:cfg.current_spectrum
+                                    raw_bundle
                                 with
                                 | Error _ as e -> e
-                                | Ok _ -> Ok raw_bundle)
-                            in
-                            (match reg_spec_check with
-                             | Error _ as e -> e
-                             | Ok b ->
-                               (match Validate.validate_bundle b with
-                                | Ok () -> Ok b
-                                | Error _ as e -> e))
-                          | _ ->
-                            Error
-                              "both target_bounds_ev and flux_spectrum must be set \
-                               together"
-                        in
-                        (match final_res with
-                         | Error _ as e -> e
-                         | Ok b -> Writer.write_bundle ~out_dir b)))))))
+                                | Ok collapsed ->
+                                  if cfg.region_spectra = []
+                                  then Ok collapsed
+                                  else (
+                                    match
+                                      compute_region_coarse_inv_vel
+                                        ~fine_bounds:g0.energy_bounds_ev
+                                        ~target_bounds:tgt
+                                        ~region_ids:cfg.region_ids
+                                        ~region_spectra:cfg.region_spectra
+                                        ~default_flux:fl
+                                        ~base_inv_vel
+                                    with
+                                    | Error _ as e -> e
+                                    | Ok reg_iv ->
+                                      let updated =
+                                        { collapsed with inv_velocity_s_per_cm = reg_iv }
+                                      in
+                                      (match Validate.validate_bundle updated with
+                                       | Error _ as e -> e
+                                       | Ok () -> Ok updated)))
+                             | None, None ->
+                               let reg_spec_check =
+                                 if cfg.region_spectra = []
+                                 then Ok raw_bundle
+                                 else (
+                                   match
+                                     compute_region_coarse_inv_vel
+                                       ~fine_bounds:g0.energy_bounds_ev
+                                       ~target_bounds:g0.energy_bounds_ev
+                                       ~region_ids:cfg.region_ids
+                                       ~region_spectra:cfg.region_spectra
+                                       ~default_flux:(Array.make g 1.0)
+                                       ~base_inv_vel
+                                   with
+                                   | Error _ as e -> e
+                                   | Ok _ -> Ok raw_bundle)
+                               in
+                               (match reg_spec_check with
+                                | Error _ as e -> e
+                                | Ok b ->
+                                  (match Validate.validate_bundle b with
+                                   | Ok () -> Ok b
+                                   | Error _ as e -> e))
+                             | _ ->
+                               Error
+                                 "both target_bounds_ev and flux_spectrum must be set \
+                                  together"
+                           in
+                           (match final_res with
+                            | Error _ as e -> e
+                            | Ok b -> Writer.write_bundle ~out_dir b))))))))
   with
   | Sys_error msg | Failure msg -> Error ("bundle build failed: " ^ msg)
 ;;
@@ -1104,6 +1227,7 @@ let load_build_config_json path : (build_config, string) result =
       ; sf_yield_files = str_list "sf_yield_files"
       ; sph_json = opt_str "sph_json"
       ; sph_openmc
+      ; pin_recon_json = opt_str "pin_recon_json"
       ; target_bounds_ev
       ; flux_spectrum
       ; current_spectrum

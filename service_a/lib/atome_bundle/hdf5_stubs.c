@@ -28,6 +28,24 @@ static void fail_with_path(const char *op, value v_path) {
   caml_failwith(buf);
 }
 
+/* Creation property list of class [cls] with HDF5 object time tracking disabled, or
+   H5P_DEFAULT if it cannot be made. Group, dataset and root-group headers otherwise record
+   creation/modification times, so byte-identical inputs built a second apart produced
+   different bundle.h5 files and bundle_sha256 digests. */
+static hid_t untimed_create_plist(hid_t cls) {
+  hid_t pl = H5Pcreate(cls);
+  if (pl < 0) return H5P_DEFAULT;
+  if (H5Pset_obj_track_times(pl, 0) < 0) {
+    H5Pclose(pl);
+    return H5P_DEFAULT;
+  }
+  return pl;
+}
+
+static void close_plist(hid_t pl) {
+  if (pl != H5P_DEFAULT) H5Pclose(pl);
+}
+
 static int ensure_parent_groups(hid_t fid, const char *dset_path) {
   if (!dset_path || dset_path[0] != '/') return -1;
   const char *last_slash = strrchr(dset_path, '/');
@@ -57,7 +75,9 @@ static int ensure_parent_groups(hid_t fid, const char *dset_path) {
       return -1;
     }
     if (ex == 0) {
-      hid_t g = H5Gcreate2(fid, buf, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+      hid_t gcpl = untimed_create_plist(H5P_GROUP_CREATE);
+      hid_t g = H5Gcreate2(fid, buf, H5P_DEFAULT, gcpl, H5P_DEFAULT);
+      close_plist(gcpl);
       if (g < 0) {
         free(buf);
         return -1;
@@ -102,7 +122,9 @@ static int write_dataset(
 
   hid_t space = (ndims == 0) ? H5Screate(H5S_SCALAR) : H5Screate_simple(ndims, hdims, NULL);
   if (space < 0) return -1;
-  hid_t dset = H5Dcreate2(fid, path, file_type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+  hid_t dcpl = untimed_create_plist(H5P_DATASET_CREATE);
+  hid_t dset = H5Dcreate2(fid, path, file_type, space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
+  close_plist(dcpl);
   if (dset < 0) {
     H5Sclose(space);
     return -1;
@@ -437,7 +459,9 @@ CAMLprim value caml_atome_h5_create(value v_path) {
   CAMLparam1(v_path);
   pthread_mutex_lock(&atome_h5_mutex);
   silence_h5_errors_locked();
-  hid_t fid = H5Fcreate(String_val(v_path), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+  hid_t fcpl = untimed_create_plist(H5P_FILE_CREATE);
+  hid_t fid = H5Fcreate(String_val(v_path), H5F_ACC_TRUNC, fcpl, H5P_DEFAULT);
+  close_plist(fcpl);
   pthread_mutex_unlock(&atome_h5_mutex);
   if (fid < 0) fail_with_path("H5Fcreate", v_path);
   CAMLreturn(caml_copy_int64((int64_t)fid));

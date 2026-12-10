@@ -1500,7 +1500,7 @@ pub fn na_k_f64(t_k: f64) -> Result<f64, SolverErr> {
     Ok(((na_k_c3_f64() * t_k + na_k_c2_f64()) * t_k + na_k_c1_f64()) * t_k + na_k_c0_f64())
 }
 
-/// Evaluates Fink-Leibowitz liquid sodium dynamic viscosity `mu_Na(T)` [Pa*s] (`ANL/RE-95/2`, Eq. 5.28).
+/// Evaluates Fink-Leibowitz liquid sodium dynamic viscosity `mu_Na(T)` `[Pa*s]` (`ANL/RE-95/2`, Eq. 5.28).
 ///
 /// # Errors
 /// Returns `SolverErr::InvalidInput` if `t_k` is outside `[371, 2500] K`.

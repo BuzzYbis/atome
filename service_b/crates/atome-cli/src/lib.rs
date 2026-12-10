@@ -54,9 +54,13 @@ use rayon::prelude::*;
 mod profile;
 mod profile_kernels;
 mod profile_os;
+mod sfr_bench;
+mod sfr_bench_suite;
 mod transient_cli;
 
 pub(crate) use profile::build_deplete_prof_mesh as build_deplete_rz_mesh;
+pub use sfr_bench::{SpxBenchOpts, run_spx_bench};
+pub use sfr_bench_suite::{run_m7a_scorecard, run_oecd_sfr_bench, run_phenix_crw_bench};
 pub use transient_cli::{run_kgh_bench, run_transient_demo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1680,7 +1684,7 @@ pub fn run_deplete_demo(out_dir: &Path) -> Result<(f64, f64, f64), String> {
 }
 
 fn strip_non_report_artifacts(dir: &Path) -> Result<(), String> {
-    for sub in ["hexz", "rz"] {
+    for sub in ["hexz", "rz", "spx_3d"] {
         let p = dir.join(sub);
         if p.exists() {
             fs::remove_dir_all(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
@@ -2983,12 +2987,12 @@ pub fn run_th_demo(out_dir: &Path) -> Result<(f64, usize, f64), String> {
     run_th_demo_with_scale(out_dir, DemoScale::Fine)
 }
 
-/// Generates clean lightweight `.svg` and `.csv` report assets across `viz_demo`,
-/// `eigen_demo`, `deplete_demo`, `th_demo`, `transient_demo`, and `kgh_bench` into `out_dir`
-/// for `docs/main_results.typ` and `docs/main_guide.typ`.
+/// Generates clean lightweight `.svg`, `.csv`, and scorecard `.json` report assets across
+/// `viz_demo`, `eigen_demo`, `deplete_demo`, `th_demo`, `transient_demo`, `kgh_bench`, and
+/// `m7a_scorecard` into `out_dir` for `docs/main_results.typ` and `docs/main_guide.typ`.
 ///
 /// # Errors
-/// Returns an error if any demo run fails or if stripping non-report artifacts fails.
+/// Returns an error if any demo/benchmark run fails or if stripping non-report artifacts fails.
 pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     let viz_dir = out_dir.join("viz_demo");
     let eig_dir = out_dir.join("eigen_demo");
@@ -2996,6 +3000,7 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     let th_dir = out_dir.join("th_demo");
     let trans_dir = out_dir.join("transient_demo");
     let kgh_dir = out_dir.join("kgh_bench");
+    let m7a_dir = out_dir.join("m7a_scorecard");
 
     run_viz_demo(&viz_dir)?;
     run_solve_eigen_demo(&eig_dir)?;
@@ -3003,6 +3008,7 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     run_th_demo(&th_dir)?;
     run_transient_demo(&trans_dir)?;
     run_kgh_bench(&kgh_dir)?;
+    run_m7a_scorecard(&m7a_dir, &SpxBenchOpts::default())?;
 
     strip_non_report_artifacts(&viz_dir)?;
     strip_non_report_artifacts(&eig_dir)?;
@@ -3010,6 +3016,7 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     strip_non_report_artifacts(&th_dir)?;
     strip_non_report_artifacts(&trans_dir)?;
     strip_non_report_artifacts(&kgh_dir)?;
+    strip_non_report_artifacts(&m7a_dir.join("spx_startup"))?;
     Ok(())
 }
 
@@ -3173,9 +3180,12 @@ pub fn run() -> ExitCode {
             dispatch_demo_command(cmd, dir)
         }
         "profile" => profile::dispatch_profile_command(&args),
+        "emit-core-map" | "spx-bench" | "oecd-sfr-bench" | "phenix-crw-bench" | "m7a-scorecard" => {
+            sfr_bench_suite::dispatch_m7a_command(cmd, &args)
+        }
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile)"
+                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard)"
             );
             ExitCode::from(2)
         }

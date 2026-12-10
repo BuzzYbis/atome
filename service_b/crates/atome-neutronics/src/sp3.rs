@@ -5,7 +5,7 @@ use atome_kernel::bsr::validate_bsr_symmetric_with_diag;
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
 use atome_kernel::marshak::{marshak_p1_robin_f64, marshak_surface_matrix_f64};
-use atome_kernel::transpose::{csr_transpose_u32_map, transpose_block2x2_f64};
+use atome_kernel::transpose::csr_transpose_u32_map;
 use atome_mesh::{BoundaryCond, FaceDescriptor, FaceKind, GeometryEngine};
 
 /// Runtime neutronics angular transport approximation mode.
@@ -118,7 +118,6 @@ pub struct MeshSparsityPattern {
     indices: Vec<u32>,
     diag_slot: Vec<usize>,
     face_slots: Vec<FaceSparsitySlots>,
-    transpose_perm: Vec<usize>,
 }
 
 fn find_bsr_slot(
@@ -239,8 +238,7 @@ impl MeshSparsityPattern {
             };
             face_slots.push(slot);
         }
-        let (t_indptr, t_indices, transpose_perm) =
-            csr_transpose_u32_map(n_cells, n_cells, &indptr, &indices)?;
+        let (t_indptr, t_indices, _) = csr_transpose_u32_map(n_cells, n_cells, &indptr, &indices)?;
         if t_indptr != indptr || t_indices != indices {
             return Err(SolverErr::InvalidInput(
                 "symmetric mesh pattern transpose mismatch".to_string(),
@@ -253,7 +251,6 @@ impl MeshSparsityPattern {
             indices,
             diag_slot,
             face_slots,
-            transpose_perm,
         })
     }
 
@@ -292,51 +289,6 @@ impl MeshSparsityPattern {
             )));
         }
         Ok(())
-    }
-
-    pub(crate) fn transpose_bsr(
-        &self,
-        mat: &Bsr2x2MatrixF64,
-    ) -> Result<Bsr2x2MatrixF64, SolverErr> {
-        if u32_to_usize(mat.n_cells) != self.n_cells
-            || mat.indptr.len() != self.indptr.len()
-            || mat.blocks.len() != self.transpose_perm.len()
-        {
-            return Err(SolverErr::InvalidInput(
-                "Bsr2x2MatrixF64 mismatch against MeshSparsityPattern".to_string(),
-            ));
-        }
-        let blocks: Vec<[f64; 4]> = self
-            .transpose_perm
-            .iter()
-            .map(|&k| transpose_block2x2_f64(mat.blocks[k]))
-            .collect();
-        Ok(Bsr2x2MatrixF64 {
-            n_cells: mat.n_cells,
-            indptr: self.indptr.clone(),
-            indices: self.indices.clone(),
-            blocks,
-        })
-    }
-
-    pub(crate) fn transpose_csr(&self, mat: &CsrMatrixF64) -> Result<CsrMatrixF64, SolverErr> {
-        if u32_to_usize(mat.n_rows) != self.n_cells
-            || u32_to_usize(mat.n_cols) != self.n_cells
-            || mat.indptr.len() != self.indptr.len()
-            || mat.values.len() != self.transpose_perm.len()
-        {
-            return Err(SolverErr::InvalidInput(
-                "CsrMatrixF64 mismatch against MeshSparsityPattern".to_string(),
-            ));
-        }
-        let values: Vec<f64> = self.transpose_perm.iter().map(|&k| mat.values[k]).collect();
-        Ok(CsrMatrixF64 {
-            n_rows: mat.n_rows,
-            n_cols: mat.n_cols,
-            indptr: self.indptr.clone(),
-            indices: self.indices.clone(),
-            values,
-        })
     }
 }
 
@@ -2209,7 +2161,12 @@ mod tests {
             blk[1] += 1.0e-3 * usize_to_f64((k % 5) + 1);
             blk[2] -= 2.0e-3 * usize_to_f64((k % 3) + 1);
         }
-        let asym_t = pattern.transpose_bsr(&asym).unwrap();
+        let asym_t = asym.transpose().unwrap();
+        assert_eq!(
+            (&asym_t.indptr, &asym_t.indices),
+            (&asym.indptr, &asym.indices),
+            "the transpose of a pattern-structured matrix keeps the symmetric mesh pattern"
+        );
         let x: Vec<f64> = (0..2 * nc).map(|i| 0.5 + 0.03 * usize_to_f64(i)).collect();
         let y: Vec<f64> = (0..2 * nc)
             .map(|i| 1.0 - 0.02 * usize_to_f64(i % 13))

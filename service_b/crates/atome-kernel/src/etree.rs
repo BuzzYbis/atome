@@ -2,8 +2,8 @@
 //! (Milestone 7 preparation, C22).
 //!
 //! Scope: `C22` proves that [`validate_postorder_forest`] is equivalent to
-//! [`is_postorder_forest`] (every supernode's parent is a later supernode, or the root sentinel
-//! [`NO_PARENT`]) and that [`validate_rows_below`] is equivalent to [`rows_below_valid`] (each
+//! `is_postorder_forest` (every supernode's parent is a later supernode, or the root sentinel
+//! [`NO_PARENT`]) and that [`validate_rows_below`] is equivalent to `rows_below_valid` (each
 //! supernode's below-diagonal row structure is strictly ascending, starts at or after the
 //! supernode's last column and stays in range). These are the facts the nested-dissection
 //! multifrontal Cholesky (`atome-neutronics::ndchol`) relies on: children are factored before
@@ -25,7 +25,7 @@ pub fn is_postorder_forest(parent: Seq<usize>) -> bool {
 }
 
 /// Validates in `O(n)` a postordered elimination forest and proves the result equals
-/// [`is_postorder_forest`].
+/// `is_postorder_forest`.
 #[ensures(result == is_postorder_forest(parent@))]
 #[must_use]
 pub fn validate_postorder_forest(parent: &[usize]) -> bool {
@@ -89,7 +89,7 @@ pub fn rows_below_valid(n: Int, ends: Seq<usize>, rows_ptr: Seq<usize>, rows: Se
 }
 
 /// Validates a supernodal below-diagonal row structure in `O(n_sn + nnz)` and proves the result
-/// equals [`rows_below_valid`].
+/// equals `rows_below_valid`.
 #[ensures(result == rows_below_valid(n@, ends@, rows_ptr@, rows@))]
 #[must_use]
 #[allow(

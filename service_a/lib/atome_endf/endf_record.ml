@@ -29,7 +29,10 @@ type list_rec =
   ; values : float array
   }
 
-let parse_endf_float (raw : string) : (float, string) result =
+(** Reference ENDF/Fortran float parser: normalizes the exponent marker ([D] and the
+    implicit [+]/[-] exponent of [1.234567+5]) and defers to [float_of_string]. It is the
+    fallback of [parse_endf_float] and the oracle of its property test. *)
+let parse_endf_float_reference (raw : string) : (float, string) result =
   let s = String.trim raw in
   if s = ""
   then Ok 0.0
@@ -57,6 +60,168 @@ let parse_endf_float (raw : string) : (float, string) result =
     match float_of_string_opt normalized with
     | Some v when Float.is_finite v -> Ok v
     | _ -> Error (Printf.sprintf "invalid ENDF float %S (normalized %S)" raw normalized))
+;;
+
+module F = Stdlib_upstream_compatible.Float_u
+
+(** Exact powers of ten [1e0 .. 1e22], every one representable in binary64. An immutable
+    array, so the portable kernels below may read it from any domain. *)
+let pow10_exact : float iarray =
+  [: 1e0
+   ; 1e1
+   ; 1e2
+   ; 1e3
+   ; 1e4
+   ; 1e5
+   ; 1e6
+   ; 1e7
+   ; 1e8
+   ; 1e9
+   ; 1e10
+   ; 1e11
+   ; 1e12
+   ; 1e13
+   ; 1e14
+   ; 1e15
+   ; 1e16
+   ; 1e17
+   ; 1e18
+   ; 1e19
+   ; 1e20
+   ; 1e21
+   ; 1e22
+  :]
+;;
+
+let[@inline] is_digit c = c >= '0' && c <= '9'
+
+(** Inclusive bounds [#(a, b)] of the span of [s] between leading and trailing blanks
+    (spaces); [a > b] when [s] is blank. Returned as an unboxed pair. *)
+let[@zero_alloc] blank_trimmed_bounds (s : string) : #(int * int) =
+  let n = String.length s in
+  let mutable a = 0 in
+  while a < n && s.[a] = ' ' do
+    a <- a + 1
+  done;
+  let mutable b = n - 1 in
+  while b >= a && s.[b] = ' ' do
+    b <- b - 1
+  done;
+  #(a, b)
+;;
+
+(** Allocation-free parse of the well-formed ENDF float [s.[a .. b]] (inclusive bounds,
+    surrounding blanks already removed): optional sign, digits with at most one ['.'], and
+    an optional exponent written [e]/[E]/[d]/[D] or as a bare sign ([1.234567+5]). Returns
+    an unboxed [nan] unless the mantissa has at most 15 significant digits and the decimal
+    exponent lies in [[-22, 22]]: then [m * 10^e] (or [m / 10^-e]) is one correctly
+    rounded IEEE operation on exact operands (Clinger's fast path), so the value equals
+    [float_of_string]'s. Any other input returns [nan] and is left to
+    [parse_endf_float_reference]. Checked [@zero_alloc] by the OxCaml compiler. *)
+let[@zero_alloc] fast_endf_float (s : string) (a : int) (b : int) : float# =
+  let mutable k = a in
+  let neg = s.[a] = '-' in
+  if s.[a] = '-' || s.[a] = '+' then k <- k + 1;
+  let mutable m = 0 in
+  let mutable nd = 0 in
+  let mutable dexp = 0 in
+  let mutable any = false in
+  while k <= b && is_digit s.[k] do
+    let d = Char.code s.[k] - 48 in
+    if m > 0 || d > 0 then nd <- nd + 1;
+    if nd <= 15 then m <- (m * 10) + d;
+    any <- true;
+    k <- k + 1
+  done;
+  if k <= b && s.[k] = '.'
+  then (
+    k <- k + 1;
+    while k <= b && is_digit s.[k] do
+      let d = Char.code s.[k] - 48 in
+      if m > 0 || d > 0 then nd <- nd + 1;
+      if nd <= 15 then m <- (m * 10) + d;
+      any <- true;
+      dexp <- dexp - 1;
+      k <- k + 1
+    done);
+  let mutable ok = any in
+  let mutable e = 0 in
+  if ok && k <= b
+  then (
+    let c = s.[k] in
+    let explicit = c = 'e' || c = 'E' || c = 'd' || c = 'D' in
+    if explicit then k <- k + 1;
+    if (not explicit) && c <> '+' && c <> '-' then ok <- false;
+    let eneg = k <= b && s.[k] = '-' in
+    if k <= b && (s.[k] = '+' || s.[k] = '-') then k <- k + 1;
+    let mutable ed = 0 in
+    while k <= b && is_digit s.[k] do
+      if e < 10_000 then e <- (e * 10) + (Char.code s.[k] - 48);
+      ed <- ed + 1;
+      k <- k + 1
+    done;
+    if ed = 0 then ok <- false;
+    if eneg then e <- -e);
+  if (not ok) || k <> b + 1 || nd > 15
+  then F.of_float Float.nan
+  else if m = 0
+  then if neg then F.of_float (-0.0) else F.of_float 0.0
+  else (
+    let ex = dexp + e in
+    if ex < -22 || ex > 22
+    then F.of_float Float.nan
+    else (
+      let v =
+        if ex >= 0
+        then F.mul (F.of_int m) (F.of_float (Iarray.get pow10_exact ex))
+        else F.div (F.of_int m) (F.of_float (Iarray.get pow10_exact (-ex)))
+      in
+      if neg then F.neg v else v))
+;;
+
+(** Parses one ENDF float field (blank fields read as [0.0]). Well-formed fields take the
+    allocation-free [fast_endf_float] path; everything else, including every error, is
+    handled by [parse_endf_float_reference], so results and messages are unchanged. *)
+let parse_endf_float (raw : string) : (float, string) result =
+  let #(a, b) = blank_trimmed_bounds raw in
+  if a > b
+  then Ok 0.0
+  else (
+    let v = fast_endf_float raw a b in
+    if F.is_nan v then parse_endf_float_reference raw else Ok (F.to_float v))
+;;
+
+(** Stores the value of the ENDF float field [raw] into [dst.(k)] when it takes the fast
+    path (blank, or accepted by [fast_endf_float]) and returns [true]; returns [false],
+    leaving [dst] untouched, for the inputs [parse_endf_float_reference] must handle.
+    Checked [@zero_alloc]: the unboxed value goes straight into the flat float array. *)
+let[@zero_alloc] store_endf_float_fast (raw : string) (dst : float array) (k : int) : bool
+  =
+  let #(a, b) = blank_trimmed_bounds raw in
+  if a > b
+  then (
+    dst.(k) <- 0.0;
+    true)
+  else (
+    let v = fast_endf_float raw a b in
+    if F.is_nan v
+    then false
+    else (
+      dst.(k) <- F.to_float v;
+      true))
+;;
+
+(** [parse_endf_float raw] written to [dst.(k)]: [None] on success, [Some msg] with the
+    reference parser's error otherwise. Allocation-free on the fast path. *)
+let parse_endf_float_into (raw : string) (dst : float array) (k : int) : string option =
+  if store_endf_float_fast raw dst k
+  then None
+  else (
+    match parse_endf_float_reference raw with
+    | Ok v ->
+      dst.(k) <- v;
+      None
+    | Error msg -> Some msg)
 ;;
 
 let parse_endf_int (raw : string) : (int, string) result =
@@ -96,19 +261,113 @@ let parse_card line : (card, string) result =
     Error (Printf.sprintf "malformed MAT/MF/MT on line %S: %s" line e)
 ;;
 
+let is_trim_space c = c = ' ' || c = '\012' || c = '\n' || c = '\r' || c = '\t'
+
+(** Sentinel returned by [fast_int_field] for fields it leaves to [parse_endf_int] (no
+    accepted field reaches it: at most 9 digits). *)
+let int_field_defer = min_int
+
+(** Allocation-free [parse_endf_int] for a field [text.[pos .. pos + w - 1]] made of
+    blanks around an optional sign and decimal digits; [int_field_defer] defers to
+    [parse_endf_int]. Checked [@zero_alloc]. *)
+let[@zero_alloc] fast_int_field (text : string) (pos : int) (w : int) : int =
+  let stop = pos + w in
+  let mutable k = pos in
+  while k < stop && text.[k] = ' ' do
+    k <- k + 1
+  done;
+  if k = stop
+  then 0
+  else (
+    let neg = text.[k] = '-' in
+    if text.[k] = '-' || text.[k] = '+' then k <- k + 1;
+    let mutable v = 0 in
+    let mutable nd = 0 in
+    while k < stop && is_digit text.[k] do
+      v <- (v * 10) + (Char.code text.[k] - 48);
+      nd <- nd + 1;
+      k <- k + 1
+    done;
+    while k < stop && text.[k] = ' ' do
+      k <- k + 1
+    done;
+    if nd = 0 || nd > 9 || k <> stop then int_field_defer else if neg then -v else v)
+;;
+
+(** [parse_card] of the line [text.[a .. b - 1]] without copying the line: fields are
+    sliced straight from [text] (blank-padded past the line end, like [pad_card_line]). *)
+let parse_card_in (text : string) (a : int) (b : int) : (card, string) result =
+  let b' = if b > a && text.[b - 1] = '\r' then b - 1 else b in
+  let len = b' - a in
+  if len < 80
+  then parse_card (String.sub text a (b - a))
+  else (
+    let field off = String.sub text (a + off) 11 in
+    let card mat mf mt =
+      { f1 = field 0
+      ; f2 = field 11
+      ; f3 = field 22
+      ; f4 = field 33
+      ; f5 = field 44
+      ; f6 = field 55
+      ; mat
+      ; mf
+      ; mt
+      }
+    in
+    let mat = fast_int_field text (a + 66) 4 in
+    let mf = fast_int_field text (a + 70) 2 in
+    let mt = fast_int_field text (a + 72) 3 in
+    if mat <> int_field_defer && mf <> int_field_defer && mt <> int_field_defer
+    then Ok (card mat mf mt)
+    else (
+      let int_field off w v =
+        if v <> int_field_defer
+        then Ok v
+        else parse_endf_int (String.sub text (a + off) w)
+      in
+      match int_field 66 4 mat, int_field 70 2 mf, int_field 72 3 mt with
+      | Ok mat, Ok mf, Ok mt -> Ok (card mat mf mt)
+      | Error e, _, _ | _, Error e, _ | _, _, Error e ->
+        Error
+          (Printf.sprintf
+             "malformed MAT/MF/MT on line %S: %s"
+             (String.sub text a (b - a))
+             e)))
+;;
+
+(** Splits [text] into ENDF cards, skipping blank lines. Lines are scanned in place (no
+    intermediate line list), with the same cards and first error as parsing each line of
+    [String.split_on_char '\n' text] through [parse_card]. Cards accumulate in a young
+    list, which is cheaper than storing young cards into a preallocated (major-heap) array
+    behind the write barrier. *)
 let read_cards (text : string) : (card array, string) result =
-  let lines = String.split_on_char '\n' text in
-  let rec loop acc = function
-    | [] -> Ok (Array.of_list (List.rev acc))
-    | line :: rest ->
-      if String.trim line = ""
-      then loop acc rest
-      else (
-        match parse_card line with
-        | Ok c -> loop (c :: acc) rest
-        | Error _ as e -> e)
-  in
-  loop [] lines
+  let n = String.length text in
+  let mutable acc = [] in
+  let mutable err = None in
+  let mutable start = 0 in
+  while Option.is_none err && start <= n do
+    let stop =
+      match String.index_from_opt text start '\n' with
+      | Some k -> k
+      | None -> n
+    in
+    let mutable blank = true in
+    let mutable k = start in
+    while blank && k < stop do
+      if not (is_trim_space text.[k]) then blank <- false;
+      k <- k + 1
+    done;
+    if not blank
+    then (
+      match parse_card_in text start stop with
+      | Ok c -> acc <- c :: acc
+      | Error e -> err <- Some e);
+    start <- stop + 1
+  done;
+  match err with
+  | Some e -> Error e
+  | None -> Ok (Array.of_list (List.rev acc))
 ;;
 
 let read_file_string path =
@@ -141,6 +400,17 @@ let parse_cont (c : card) : (cont, string) result =
 
 let card_floats (c : card) = [| c.f1; c.f2; c.f3; c.f4; c.f5; c.f6 |]
 
+(** Float field [col] ([0 .. 5]) of card [c] (no allocation). *)
+let[@inline] card_field (c : card) (col : int) : string =
+  match col with
+  | 0 -> c.f1
+  | 1 -> c.f2
+  | 2 -> c.f3
+  | 3 -> c.f4
+  | 4 -> c.f5
+  | _ -> c.f6
+;;
+
 let read_list (cards : card array) (idx : int) : (list_rec * int, string) result =
   if idx < 0 || idx >= Array.length cards
   then Error "unexpected EOF reading ENDF LIST header"
@@ -162,23 +432,21 @@ let read_list (cards : card array) (idx : int) : (list_rec * int, string) result
                (Array.length cards - idx - 1))
         else (
           let values = Array.make n1 0.0 in
-          let err = ref None in
-          let k = ref 0 in
+          let mutable err = None in
+          let mutable k = 0 in
           for row = 0 to n_cards - 1 do
-            if !err = None
+            if Option.is_none err
             then (
-              let fields = card_floats cards.(idx + 1 + row) in
+              let c = cards.(idx + 1 + row) in
               for col = 0 to 5 do
-                if !k < n1 && !err = None
+                if k < n1 && Option.is_none err
                 then (
-                  match parse_endf_float fields.(col) with
-                  | Ok v ->
-                    values.(!k) <- v;
-                    incr k
-                  | Error msg -> err := Some msg)
+                  match parse_endf_float_into (card_field c col) values k with
+                  | None -> k <- k + 1
+                  | Some msg -> err <- Some msg)
               done)
           done;
-          match !err with
+          match err with
           | Some msg -> Error msg
           | None -> Ok ({ head; values }, idx + 1 + n_cards))))
 ;;

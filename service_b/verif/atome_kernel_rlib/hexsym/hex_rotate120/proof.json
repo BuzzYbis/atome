@@ -1,0 +1,9 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_hex_coord_in_domain": { "prover": "alt-ergo", "time": 0.015 },
+      "vc_hex_rotate120": { "prover": "alt-ergo", "time": 0.021 }
+    }
+  }
+}

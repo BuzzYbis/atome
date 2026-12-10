@@ -5,10 +5,18 @@
 
 pub use atome_kernel::units::*;
 
+pub mod core_map;
+pub use core_map::{
+    AssemblyEntry, AssemblyZone, BenchmarkScorecard, ControlRodBank, CoreInventory, CoreMap,
+    CrwTransientResult, OecdBurnupResult, PinReconResult, ScorecardProvenance, SpxStartupResult,
+    canonical_sector120_coord, hex_ring_of, in_sector120_fundamental, reconstruct_core_pin_powers,
+};
+
 use atome_kernel::bsr::{find_bsr_entry, validate_bsr_symmetric_with_diag};
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::{csr_row_range, validate_csr};
 use atome_kernel::interp::{find_bracket_u64, is_strictly_ascending_u64};
+use atome_kernel::prefix::exclusive_prefix_sum;
 use atome_kernel::transpose::{csr_transpose_u32_map, transpose_block2x2_f64};
 use atome_kernel::zai::is_valid_bundle_zai;
 
@@ -373,7 +381,7 @@ impl Bsr2x2MatrixF64 {
 /// Lightweight manifest metadata parsed from `manifest.json` plus normalized interpolation axes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
-    /// Contract schema version (`"1.0.0"`).
+    /// Contract schema version (`"1.0.0"` or `"1.5.0"`).
     pub schema_version: String,
     /// Evaluated library tag (e.g., `"JEFF-3.3"`, `"SYNTH-2G"`).
     pub library_id: String,
@@ -568,11 +576,11 @@ impl DecayHeatMetadata {
     }
 }
 
-/// Immutable, validated in-memory `NuclearDataBundle` v1.0.
+/// Immutable, validated in-memory `NuclearDataBundle` (Schema v1.0 / v1.5).
 ///
-/// All fields are private and can only be constructed via [`NuclearDataBundle::try_new`],
-/// guaranteeing at the type level that all structural, physics, and Creusot-verified axis
-/// invariants hold for the lifetime of the value.
+/// All fields are private and can only be constructed via [`NuclearDataBundle::try_new`] or
+/// [`NuclearDataBundle::try_new_with_pin_recon`], guaranteeing at the type level that all
+/// structural, physics, and Creusot-verified axis invariants hold for the lifetime of the value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NuclearDataBundle {
     manifest: Manifest,
@@ -581,6 +589,10 @@ pub struct NuclearDataBundle {
     decay_heat: DecayHeatMetadata,
     /// Optional flat `[N_reg * G]` Superhomogenization (SPH) equivalence factors.
     sph_factors: Option<Vec<f64>>,
+    /// Exclusive prefix offsets `[N_reg + 1]` into `pin_recon_factors` built via Creusot `C16`.
+    pin_recon_offsets: Vec<u32>,
+    /// Flat per-region pin power form factors (`mean == 1.0` per populated region).
+    pin_recon_factors: Vec<f64>,
     nuclides: Vec<NuclideData>,
 }
 
@@ -597,12 +609,75 @@ impl NuclearDataBundle {
         sph_factors: Option<Vec<f64>>,
         nuclides: Vec<NuclideData>,
     ) -> Result<Self, SolverErr> {
+        Self::try_new_with_pin_recon(
+            manifest,
+            inv_velocity_s_per_cm,
+            escape_xs,
+            decay_heat,
+            sph_factors,
+            None,
+            nuclides,
+        )
+    }
+
+    /// Constructs a Schema v1.5 `NuclearDataBundle` including optional per-region pin power form
+    /// factors `/pin_recon/{region_id}/form_factors`, verified via Creusot `C16` prefix offsets.
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if any structural, axis, form-factor, or conservation
+    /// invariant fails.
+    pub fn try_new_with_pin_recon(
+        manifest: Manifest,
+        inv_velocity_s_per_cm: Vec<f64>,
+        escape_xs: EscapeXsMetadata,
+        decay_heat: DecayHeatMetadata,
+        sph_factors: Option<Vec<f64>>,
+        pin_recon_by_region: Option<Vec<Option<Vec<f64>>>>,
+        nuclides: Vec<NuclideData>,
+    ) -> Result<Self, SolverErr> {
+        let n_reg = manifest.region_ids.len();
+        let (pin_recon_offsets, pin_recon_factors) = match pin_recon_by_region {
+            None => (vec![0_u32; n_reg + 1], Vec::new()),
+            Some(by_reg) => {
+                if by_reg.len() != n_reg {
+                    return Err(SolverErr::InvalidInput(format!(
+                        "pin_recon_by_region len {} != region_ids len {n_reg}",
+                        by_reg.len()
+                    )));
+                }
+                let counts: Vec<usize> = by_reg
+                    .iter()
+                    .map(|opt| opt.as_ref().map_or(0, Vec::len))
+                    .collect();
+                let ptrs = exclusive_prefix_sum(&counts)?;
+                let mut offsets = Vec::with_capacity(ptrs.len());
+                for &p in &ptrs {
+                    offsets.push(usize_to_u32(p)?);
+                }
+                let total = *ptrs.last().unwrap_or(&0);
+                let mut flat = Vec::with_capacity(total);
+                for (r_idx, opt) in by_reg.into_iter().enumerate() {
+                    if let Some(ff) = opt {
+                        if ff.is_empty() || ff.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                            return Err(SolverErr::InvalidInput(format!(
+                                "pin_recon region {} empty or non-positive",
+                                manifest.region_ids[r_idx]
+                            )));
+                        }
+                        flat.extend_from_slice(&ff);
+                    }
+                }
+                (offsets, flat)
+            }
+        };
         let bundle = Self {
             manifest,
             inv_velocity_s_per_cm,
             escape_xs,
             decay_heat,
             sph_factors,
+            pin_recon_offsets,
+            pin_recon_factors,
             nuclides,
         };
         bundle.validate()?;
@@ -637,6 +712,24 @@ impl NuclearDataBundle {
     #[must_use]
     pub fn sph_factors(&self) -> Option<&[f64]> {
         self.sph_factors.as_deref()
+    }
+
+    /// Returns Tier 1 normalized pin power form factors `[N_pin]` for `region_idx`, if present.
+    #[must_use]
+    pub fn pin_form_factors(&self, region_idx: usize) -> Option<&[f64]> {
+        let start = self.pin_recon_offsets.get(region_idx).copied()?;
+        let end = self.pin_recon_offsets.get(region_idx + 1).copied()?;
+        if start >= end {
+            return None;
+        }
+        self.pin_recon_factors
+            .get(u32_to_usize(start)..u32_to_usize(end))
+    }
+
+    /// True if any region in the bundle carries Schema v1.5 pin power form factors.
+    #[must_use]
+    pub fn has_pin_form_factors(&self) -> bool {
+        !self.pin_recon_factors.is_empty()
     }
 
     /// Returns slice of validated per-nuclide datasets in manifest ZAI order.
@@ -741,7 +834,7 @@ impl NuclearDataBundle {
 
     fn validate_manifest_axes_and_regions(&self) -> Result<(usize, usize), SolverErr> {
         let m = &self.manifest;
-        if m.schema_version != "1.0.0" {
+        if m.schema_version != "1.0.0" && m.schema_version != "1.5.0" {
             return Err(SolverErr::InvalidInput(format!(
                 "unsupported schema_version '{}'",
                 m.schema_version
@@ -868,6 +961,41 @@ impl NuclearDataBundle {
                 "invalid /macro_tables/*/sph_factors (length != N_reg*G or non-positive)"
                     .to_string(),
             ));
+        }
+        if self.pin_recon_offsets.len() != n_reg + 1
+            || self.pin_recon_offsets[0] != 0
+            || u32_to_usize(self.pin_recon_offsets[n_reg]) != self.pin_recon_factors.len()
+        {
+            return Err(SolverErr::InvalidInput(
+                "invalid Schema v1.5 pin_recon_offsets structure".to_string(),
+            ));
+        }
+        for r_idx in 0..n_reg {
+            let s = u32_to_usize(self.pin_recon_offsets[r_idx]);
+            let e = u32_to_usize(self.pin_recon_offsets[r_idx + 1]);
+            if e < s {
+                return Err(SolverErr::InvalidInput(
+                    "non-monotonic pin_recon_offsets".to_string(),
+                ));
+            }
+            if e > s {
+                let slice = &self.pin_recon_factors[s..e];
+                if slice.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                    return Err(SolverErr::InvalidInput(format!(
+                        "pin_recon region {} contains non-positive or non-finite factor",
+                        m.region_ids[r_idx]
+                    )));
+                }
+                let sum: f64 = slice.iter().sum();
+                let n_f = f64::from(usize_to_u32(slice.len())?);
+                if ((sum / n_f) - 1.0).abs() > 1.0e-9 {
+                    return Err(SolverErr::InvalidInput(format!(
+                        "pin_recon region {} mean factor {:.12} != 1.0",
+                        m.region_ids[r_idx],
+                        sum / n_f
+                    )));
+                }
+            }
         }
         if m.sqrt_t_grid.len() < 2
             || m.sqrt_t_keys.len() != m.sqrt_t_grid.len()

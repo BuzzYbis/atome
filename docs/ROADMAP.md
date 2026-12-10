@@ -12,7 +12,7 @@ Every solver milestone is gated by a **three-layer verification strategy**:
 
 1. **Layer 0 — Formula & Closure Verification (Single Source of Truth in Rust + Creusot):** Regression and exact-rational (`i128`) differential tests in Rust against tabulated primary-source values (`ORNL/TM-2000/351` MOX $k$/$\mathrm{PuO}_2$ $c_p$, `IAEA-TECDOC-1496` $\mathrm{UO}_2$ $c_p$, `ANL/RE-95/2` sodium, `DASSH` Cheng–Todreas) paired with Creusot `Real` closure proofs (`atome-kernel::{closures, marshak}`) checking positivity, monotonicity, and regime ordering directly on the exact rational constants executed at runtime (zero detached `.smt2` drift).
 2. **Layer 1 — Specification & Analytical Proofs (`P1`–`P5`):** Core SPD (`P1a`), exact perturbation (`P1b`), Bateman positivity/atom-conservation (`P2`), Marshak boundary-invertibility (`P3`), discrete-adjoint (`P4`), and TDMA weak diagonal dominance / telescoping enthalpy-balance (`P5a`, `P5b`) guarantees are proven analytically inside [main_physics.typ](main_physics.typ) (`ATOME-SPEC-01`) and [main_numerics.typ](main_numerics.typ) (`ATOME-SPEC-02`).
-3. **Layer 2 — Code-Level Deductive Proofs (`C1`–`C18` and `C22` proved; `C19`–`C21` planned for `M8c`) + Numerical/Physics V&V:**
+3. **Layer 2 — Code-Level Deductive Proofs (`C1`–`C18`, `C22` and `C23` proved; `C19`–`C21` planned for `M8c`) + Numerical/Physics V&V:**
    - **Service A (OxCaml `5.4.0+ox`):** Enforces physical units (`barn`, `cm_inv`, `atom_per_b_cm`, `kelvin`, `ev`, `s_inv`) via per-unit constructors, group-index directionality (`src` vs. `dst`), and exhaustive ENDF-6 `MF`/`MT` matching at **compile time**, backed by **QCheck** property tests.
    - **Service B (Rust `atome-kernel` + Creusot / Why3 / Z3):** Isolates discrete indexing, `ZAI` bijections, mesh topology, lookup bracketing, Marshak/TDMA algebraic invariants (`Real` ghost spec), and control-loop guards into pure kernels proven deductively via `cargo creusot` (`cargo-creusot 0.14.0-dev`, `creusot-std`, `nightly-2026-08-03`, `Why3 1.8.2+git`, `why3find`, `Z3 4.15.3`, `Alt-Ergo 2.6.2`, `CVC5 1.3.1`, excluding `cvc4`).
    - **Numerical & Physical Validation:** Floating-point PDE accuracy, iterative solver convergence, and empirical closures are verified via **Method of Manufactured Solutions (MMS)** sweeps, six automated mathematical self-consistency checks (with an explicit **Verification Mode** using tight $10^{-13}$ direct/inner tolerances), and open international **Superphénix / OECD-NEA / PHÉNIX** benchmarks ([07_verification.typ](sections_numerics/07_verification.typ)).
@@ -81,7 +81,7 @@ atome/
 └── service_b/                    # Rust Cargo workspace (Core Physics Solver)
     ├── Cargo.toml
     └── crates/
-        ├── atome-kernel/         # Pure Creusot-verified kernels (C1-C18 proved, C19-C21 planned M8c, Why3/Z3)
+        ├── atome-kernel/         # Pure Creusot-verified kernels (C1-C18, C22-C23 proved, C19-C21 planned M8c, Why3/Z3)
         ├── atome-data/           # Pure GPU-ready flat FP64 SoA/CSR structs (zero IO)
         ├── atome-io/             # Sole IO boundary (std::fs, libhdf5 shim, serde_json, sha2)
         ├── atome-mesh/           # Pure RZ, Hex2D, HexZ cell-face topology & thermal expansion
@@ -254,8 +254,10 @@ atome/
     - `C17` (`hexgeom`): hexagonal-lattice counts (919-hex core, 307-hex sector, 271/91-pin bundles), the ring-major `(ring, pos) <-> index` bijection, and the layer-major `Tri(k)` prism-cell bijection for the full-core mesh.
     - `C18` (`split`): strict lower/upper row splits used by the compact SpMV, the `IC(0)` factors and, in M8b, GPU triangular-solve scheduling.
   - **`C22` (`etree`), proved ahead of this milestone** (Optimization Pass 8, [REVIEW.md](REVIEW.md) §11): postordered elimination forests and ascending supernodal row structures, guarding the nested-dissection multifrontal Cholesky that replaced the envelope factor on wide meshes (1.9× faster `deplete`). Numbered after the `C19`–`C21` reserved for `M8c`.
+  - **`C23` (`hexsym`), proved with this milestone** (Optimization & Proof Pass 9, [REVIEW.md](REVIEW.md) §12): the 120° rotation `R120(q, r) = (-q - r, q)` has order 3 and preserves rings, the fundamental sector holds exactly one image of every non-centre orbit, and a sector-major `index <-> (ring, pos) <-> (q, r)` enumeration with `2k` hexagons on ring `k` is a bijection (so the sector has exactly `R(R + 1) + 1` hexagons). Its total, overflow-free ring/rotation/canonicalization routines replace the `core_map` helpers that panicked on extreme coordinates from untrusted JSON, and `CoreMap::validate` now rejects 120° maps holding a hexagon outside the sector.
 - **Associated Tests:**
   - End-to-end automated benchmark scorecard locked to `NuclearDataBundle` (Schema v1.5) SHA-256 digests, NJOY/OpenMC/HDF5 provenance metadata, and `git` commit SHA, plus full-core 2D (`plotters`) & 3D (`.vtu`/`.pvd` or HDF5+XDMF) visual verification exports.
+  - **Delivered (M7a Verified):** Service A Schema `1.5.0` `/pin_recon/{reg}/form_factors` + headless OpenMC Tier 1 XML emitters (`emit-openmc-tier1-decks`) + OpenMC v18.2 extractor (`pin-recon-from-openmc`); canonical [`superphenix_919.json`](../data/core_maps/superphenix_919.json) (`919` SAs, `117,493` fuel+blanket pins, `744` absorber pins) and `307`-hex `120°` rotational sector; 3D Hex-Z `TransportSp3` + `941` coupled TDMA pins + `117,493`-pin reconstruction (`spx-bench`), OECD/NEA 3-core burnup (`oecd-sfr-bench`), Superphénix NRI + Phénix EOL CRW w/ ACLP on/off (`phenix-crw-bench`), and reproducible `m7a-scorecard` (validating on synthetic Schema `1.5.0` bundles locally while `--bundle <dir>` accepts Colab `JEFF-3.3` ECCO-33 bundles).
 
 ---
 

@@ -25,6 +25,8 @@ let run () =
     emit_and_report out_dir "synthetic-ecco33" (Synthetic.make_ecco33_smoke ())
   | [ _; "emit-synthetic-b10"; out_dir ] ->
     emit_and_report out_dir "synthetic-b10" (Synthetic.make_b10_absorber_test ())
+  | [ _; "emit-synthetic-spx-v15"; out_dir ] ->
+    emit_and_report out_dir "synthetic-spx-v15" (Synthetic.make_spx_v15_ecco33 ())
   | [ _; "build-from-endf"; config_json; out_dir ] ->
     (match Pipeline.load_build_config_json config_json with
      | Error msg ->
@@ -103,11 +105,55 @@ let run () =
      | Error msg ->
        Printf.eprintf "openmc xml error: %s\n" msg;
        exit 1)
+  | [ _; "emit-openmc-tier1-decks"; out_dir ] ->
+    (match
+       External_decks.emit_openmc_tier1_decks
+         ~out_dir
+         ~energy_bounds_ev:Synthetic.ecco33_bounds_ev
+     with
+     | Ok () -> Printf.printf "wrote OpenMC Tier 1 decks to %s\n" out_dir
+     | Error msg ->
+       Printf.eprintf "openmc tier1 error: %s\n" msg;
+       exit 1)
+  | [ _
+    ; "pin-recon-from-openmc"
+    ; statepoint_h5
+    ; tally_id_s
+    ; region_id
+    ; n_pins_s
+    ; out_json
+    ] ->
+    (match int_of_string_opt tally_id_s, int_of_string_opt n_pins_s with
+     | Some tally_id, Some n_pins ->
+       (match
+          Sph.extract_pin_form_factors_from_openmc
+            ~h5_path:statepoint_h5
+            ~tally_id
+            ~n_pins
+            ()
+        with
+        | Error msg ->
+          Printf.eprintf "pin-recon error: %s\n" msg;
+          exit 1
+        | Ok ff ->
+          (match Sph.write_pin_recon_json ~path:out_json [| region_id, ff |] with
+           | Error msg ->
+             Printf.eprintf "pin-recon write error: %s\n" msg;
+             exit 1
+           | Ok () ->
+             Printf.printf "wrote pin form factors (%d pins) to %s\n" n_pins out_json))
+     | _ ->
+       Printf.eprintf
+         "usage: atome_service_a pin-recon-from-openmc <statepoint.h5> <tally_id> \
+          <region_id> <n_pins> <out.json>\n";
+       exit 2)
   | _ ->
     Printf.eprintf
       "usage: atome_service_a <version | emit-synthetic-2g <dir> | emit-synthetic-ecco33 \
-       <dir> | emit-synthetic-b10 <dir> | build-from-endf <cfg.json> <dir> | \
-       sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> <out.json> | \
-       emit-njoy-deck <za> <mat> <file> | emit-openmc-supercell <dir>>\n";
+       <dir> | emit-synthetic-b10 <dir> | emit-synthetic-spx-v15 <dir> | build-from-endf \
+       <cfg.json> <dir> | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> \
+       <out.json> | pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | \
+       emit-njoy-deck <za> <mat> <file> | emit-openmc-supercell <dir> | \
+       emit-openmc-tier1-decks <dir>>\n";
     exit 2
 ;;

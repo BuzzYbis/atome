@@ -139,7 +139,7 @@ pub fn wielandt_shift_f64(k: f64, k_prev: f64, delta_min: f64, c_s: f64) -> Resu
 }
 
 /// Raises `k_s` during dynamic shift-backoff (`k_next = k_s + 0.5 * max(delta_min, k_s - k_cur)`),
-/// corresponding to Creusot lemma [`wielandt_shift_raise_preserves_positivity`].
+/// corresponding to Creusot lemma `wielandt_shift_raise_preserves_positivity`.
 ///
 /// # Errors
 /// Returns `SolverErr::InvalidInput` on non-positive or non-finite inputs, or `SolverErr::NonConverged`

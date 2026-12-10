@@ -847,3 +847,179 @@ Two checks along the way:
 2. **`eigen` (3.7 s, 90,720-cell HexZ).** Exact factors are out of reach in 3D (7 M+ blocks). The lever remains fewer PCG iterations: CMFD acceleration (M7b) or a multigrid / relaxed-modified `IC` preconditioner.
 3. **Transient:** the lazy adjoint operator bundle (§10.3 Q5).
 4. **Host hygiene for benchmarks:** exclude the `service_b/target/` directory from Spotlight indexing (System Settings → Siri & Spotlight → Spotlight Privacy). Its re-indexing of fresh build outputs repeatedly saturated cores during this session.
+
+---
+
+## 12. Optimization & Proof Pass 9 (M7a Full-Core Workloads, Warnings, `C23`, Service A Ingestion)
+
+**Scope.** A full pass over both services on top of the M6 commit and the M7a working tree: remove the remaining Rust warnings, speed up Service B (with the new M7a `spx-bench` / `m7a-scorecard` as the main targets) and Service A, and extend the formal verification. Timings are medians of 5 interleaved runs of the baseline and final `profiling` binaries on the Apple M2 (8 cores), with host load 3–4.5 from the IDE.
+
+### 12.1 Warnings and Errors
+
+| Source | Finding | Action |
+|---|---|---|
+| `cargo doc --workspace --no-deps` | **16 warnings**: 14 intra-doc links to Creusot-only logic predicates (`is_perm_pair`, `is_exclusive_prefix`, `is_envelope_layout`, `is_postorder_forest`, `rows_below_valid`, `strict_split_valid`, a `wielandt` lemma) that do not exist outside `cfg(creusot)`, and a `[Pa*s]` unit read as a link. | Plain code spans: **0 warnings**. |
+| `cargo kani -p atome-kernel` | Future-incompatibility warning: `assert!` in match-arm expression position in the `C16` harness (`prefix.rs`). | Block arms. |
+| IDE (rust-analyzer) | 10 errors and 2 warnings in `sfr_bench.rs` / `sfr_bench_suite.rs`, from an intermediate M7a state: their line numbers no longer match and `cargo build` / `clippy --all-targets` compile both files cleanly. | None: they clear at the next save or check. |
+| Every `cargo` command | `patch creusot-std … was not used in the crate graph` comes from the user-level `~/.cargo/config.toml` (`[patch.crates-io]` on a local Creusot checkout). The workspace pins Creusot by git revision, so that patch never applies. | Outside the repository: remove or scope that patch to silence it. |
+
+### 12.2 Defects Found
+
+| # | Defect | Fix |
+|---|---|---|
+| D1 | **Non-deterministic SVGs.** `write_polygon_region_interfaces` emitted region-interface lines by iterating a `HashMap`, so every render of the same core reordered them. This is why the `docs/results/*/hexz_midplane_*.svg` files changed at each regeneration. | `BTreeMap`: renders are byte-identical run to run (the set of lines is unchanged). |
+| D2 | **Overflow panics on core-map input.** `hex_ring_of` used `i32::abs` and `q + r`, and `canonical_sector120_coord` / `in_sector120_fundamental` computed `-q - r` / `q + r`. `load_core_map` feeds them coordinates from JSON, and the release profile has `overflow-checks = true`, so a map holding `q = i32::MIN` aborted instead of failing validation. | The proven, total `C23` routines (§12.5). Out-of-domain coordinates now fail `CoreMap::validate` with `InvalidInput`. |
+| D3 | **Unchecked sector maps.** `CoreMap::validate` checked a 120° map's count, rings and distinctness but not that its hexagons lie in the sector. | Sector membership is checked. With the count and distinctness checks it pins the map to exactly the fundamental sector (`C23` bijection). |
+
+### 12.3 Service B Performance
+
+| # | Finding (measured) | Action | Effect |
+|---|---|---|---|
+| P1 | `spx-bench` solved its 14 eigenproblems with `PrecondKind::BlockJacobi` (2×2 diagonal scaling). | `IC(0)` (the mixed-precision slab factor already used by `eigen`). | −14 % full core, −20 % on `--sector120`, −36 % on `--subdivision tri1`. |
+| P2 | `pack_spx_macro_xs` evaluated Bondarenko cross sections for all 14,704 `(assembly, layer)` columns in each of 15 solves (≈19 ms each), although the isothermal states (configurations, Doppler, Na void, S-curve) hold only a handful of distinct column states. | Evaluate each bit-exact state `(region, T_fuel, T_Na, rho_Na)` once. The column → state map is checked against the proven `C15` total index map before use. | ≈−0.25 s; bitwise identical. |
+| P3 | `Conf2` and every S-curve point rebuilt the full 3D Hex-Z mesh only to obtain region vectors. | Region vectors only (`spx_regions_3d`). | ≈−60 ms; bitwise identical. |
+| P4 | Every parallel kernel called from the main thread went through rayon's cold path: inject a job, wake a worker, park the caller on a condition variable. That is thousands of times per solve, with idle workers spin-yielding (`swtch_pri`: 49 % of `spx-bench` samples, 7.5 s system time for 3.4 s wall). | `main` runs the command on a pool worker (8 MiB stack), so nested parallel regions take the work-stealing fast path. | `spx-bench` −8 %; system time −25 %; neutral elsewhere. |
+| P5 | (§10.3 Q5) Every operator assembly eagerly built the `C7` adjoint parts: transposed within-group matrices, their compact forms and the transposed scattering. Burnup, transients and perturbation solves never use them (`deplete`: 107 ms, 4 %). | Lazy `AdjointParts` (`OnceLock`) built on the first adjoint use. The per-cell flat-scatter transpose reproduces the CSR-transpose entry order, so adjoint results are bitwise identical. Scatter validation and upscatter detection stay eager, so error behaviour is unchanged. The pattern-based transposes became dead code and were removed. | `deplete` −4 %, `transient-demo` −2 %. |
+| P6 | The VTU writer formatted ≈0.5 M `{:.12e}` floats sequentially. | Parallel formatting in line-aligned chunks, written in order. | `viz-demo` −18 %; byte-identical files. |
+| P7 | The `spx` assembly CSV was written unbuffered (≈920 `write` syscalls). | `BufWriter` with a checked flush. | Small. |
+| Tried | Warm-starting the `spx` adjoint from the forward flux. | No measurable gain and it perturbs the mismatch diagnostic: reverted. | — |
+
+| Case | Baseline | Pass 9 | Change |
+|---|---:|---:|---:|
+| **`spx-bench`** (919 SAs, 14,704 cells, 14 eigen solves) | 3.45 s | **2.45 s** | **1.41×** |
+| **`m7a-scorecard`** | 3.92 s | **2.92 s** | **1.34×** |
+| `viz-demo` (with VTU export) | 0.38 s | 0.31 s | −18 % |
+| `solve-eigen-demo` / `profile eigen` | 3.99 / 3.86 s | 3.81 / 3.73 s | −4.5 % / −3.4 % |
+| `profile deplete` | 2.71 s | 2.59 s | −4.4 % |
+| `transient-demo` | 1.31 s | 1.28 s | −2.3 % |
+| `viz`, `th`, `kgh-bench`, `oecd-sfr-bench`, `phenix-crw-bench` | 0.24 / 0.45 / 1.07 / 0.12 / 0.35 s | unchanged | — |
+
+**Physics regression.**
+- Every demo except `spx-bench` is bitwise identical to the baseline: `viz`, `solve-eigen`, `deplete`, `th`, `transient`, `kgh`, `oecd-sfr`, `phenix-crw`. The only differences are wall-time columns, plus the SVG line order fixed by D1.
+- `spx-bench` changes at round-off level only, because `IC(0)` changes the iterate path. Every printed physical value is unchanged: assembly table and S-curve identical; `k`, `beta_eff`, `Lambda`, Doppler, Na-void and control-rod worths identical. The diagnostics move as follows:
+  - adjoint `k` mismatch: 3.0e-9 → 3.8e-7 pcm, against a 1e-7 gate on `|Δk|`;
+  - TH energy balance: 5.6e-15 → 6.4e-16;
+  - pin-power conservation: 2.6e-15 → 5.7e-15.
+
+### 12.4 Service A Performance (GENDF Ingestion)
+
+Service A's shipped commands run in ≤ 10 ms; the workload that scales is `build-from-endf` on real GROUPR tapes. The benchmark is a synthetic heavy-nuclide tape in the fixture's exact record layout: 33 groups, 8 dilutions, 7 temperatures, 9 MF3 reactions, 4 MF6 matrices, 39,125 lines (3.2 MB) per nuclide.
+
+| # | Finding (`xctrace`) | Action | `parse_string`, 1 / 4 nuclides |
+|---|---|---|---:|
+| — | Baseline | — | 93 / 370 ms |
+| A1 | `s1_outscatter`, the P1 out-scatter sum for `p1_transport` self-shielding, rescanned every scatter entry of every reaction for each `(temperature, dilution, group)`: O(N_T · N_σ0 · G · entries), **43 %** of the time. | One-pass per-block table, adding each sum's entries in the same `Hashtbl` / list order, so the sums are bitwise identical. | 47 / 199 ms |
+| A2 | Per-value allocation, with GC at 48 %: `parse_endf_float` did a trim, a `Buffer`, per-character appends and `Buffer.contents`; `read_cards` built a list of every line, padded copies and nine substrings per card. | Allocation-free Clinger fast path: ≤ 15 significant digits and an exponent in [−22, 22] give one correctly rounded IEEE operation on exact operands, so the result equals `float_of_string`'s. In-place card scan with direct MAT/MF/MT parsing. Every other input, including every error, goes through the original code. | **35 / 137 ms** |
+
+**Result.** GENDF ingestion is **2.7× faster**. The `Marshal` digests of the parsed nuclides are identical to the original code's on both synthetic tapes and on the test fixture.
+
+### 12.5 Formal Verification
+
+- **`C23` (`hexsym`), new Creusot obligation (15 goals, alt-ergo / z3 / cvc5, longest 1.4 s).**
+  - Logic lemmas:
+    - `R120` has order 3 and preserves rings;
+    - the 120° sector is a fundamental domain (exactly one orbit image per non-centre hexagon);
+    - the sector-major enumeration `(ring, pos) ↦ (k − 1 − pos, min(pos + 1, k))` is sound and complete;
+    - the sector index `k(k − 1) + 1 + (k − 1 − q)` lies in its ring window and is injective. So a sector of outer ring `R` holds exactly `R(R + 1) + 1` hexagons (`C17`'s `hex_sector120_count`).
+  - Executable routines, total on `i32` and overflow-free on `|q|, |r| ≤ 37,836`, proved against those definitions:
+    - `sector120_contains`;
+    - `hex_ring_checked`;
+    - `hex_rotate120`;
+    - `hex_sector120_canonical`;
+    - `hex_sector120_index`.
+  - They back `core_map` (D2, D3), with brute-force tests over the 919-hex core and the 307-hex sector.
+- **`C15` reused** for the `spx` cross-section state map (P2).
+- **Service A properties (QCheck).**
+  - `parse_endf_float` is bit-identical to the `float_of_string` reference, with the same error messages, on 5,000 generated ENDF/Fortran fields: implicit and explicit exponents, `D` markers, padding, and junk mutations.
+  - The in-place `read_cards` equals the split-lines reference on 2,000 generated tapes: blank, short, CRLF and malformed-MAT lines.
+  - A mutation test confirms the float property has teeth: multiplying by a reciprocal power of ten instead of dividing is caught.
+- **New regression tests.**
+  - Bitwise lazy scatter transpose.
+  - Forward work never building the adjoint.
+  - Fail-closed extreme and off-sector core maps.
+  - `C23` brute force and domain rejection.
+
+### 12.6 Verification Summary (Post-Edit)
+
+- `cargo fmt --all -- --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`: exit 0. `cargo doc --workspace --no-deps`: 0 warnings.
+- `cargo test --workspace --release`: **150 passed, 0 failed** (+5).
+- Creusot: **158 files proved** (`prove` and `--replay`), +15 for `C23`.
+- Kani: **49 harnesses verified** (2 `atome-data`, 47 `atome-kernel`).
+- Service A: `dune build @fmt` clean, `dune test` **21 passed** (+2 properties).
+- `main_numerics.typ` compiles with the `C23` row.
+- New files: `crates/atome-kernel/src/hexsym.rs`, `verif/atome_kernel_rlib/hexsym/`.
+
+### 12.7 Next ROI
+
+1. **Inner `PCG` in `eigen` / `spx` (3.7 / 2.5 s).** Each iteration costs ≈0.75 ms on 181 k unknowns, far above the bandwidth bound: the slab-`IC(0)` triangular solves are latency-bound dependency chains. The levers are fewer iterations (modified / relaxed `IC`, a two-level preconditioner, or CMFD in M7b) rather than faster sweeps.
+2. **`deplete` (2.6 s).** Packed lower-triangular ND panels and pipelining of the two groups' sweeps (§11.5).
+3. **`kgh-bench` (1.07 s, 6.7× parallel).** Compute-bound in the pin conduction solve (TDMA 18 %, MOX conductivity 15 %, conductance assembly 14 %). It needs fewer Picard sweeps, for example Newton on `k(T)`.
+4. **Service A.** Profile the rest of `build-from-endf` (collapse, SPH, HDF5 writer) on a full JEFF-3.3 ECCO-33 library once one is available locally.
+
+---
+
+## 13. Service A OxCaml Pass (Pass 10: Modes, Unboxed Kernels, Mode-Checked Parallel Ingestion)
+
+**Scope.** Before this pass Service A used no OxCaml-specific feature: it was ordinary OCaml compiled by the OxCaml toolchain (`5.4.0+ox`, Flambda 2, stack allocation, zero-alloc checker; `layouts`, `mode`, `let_mutable`, `immutable_arrays`, `comprehensions`, `simd` and other extensions available). The pass puts the features to work where they buy speed or a compile-time guarantee.
+
+**Benchmark.** Real GROUPR libraries are not available locally, so the benchmark is a synthetic ECCO-33-shaped library in the fixture's exact record layout: one tape per nuclide, 33 groups, 8 dilutions, 7 temperatures, U-235 fissile with the fixture's MF1/MF8 data. At 40 nuclides (78 MB), `build-from-endf` took **1.14 s on a single core**: SHA-256 input provenance 25 %, GENDF parsing ≈25 %, garbage collection ≈30 %.
+
+### 13.1 OxCaml Features Applied
+
+| Feature | Where | What it buys |
+|---|---|---|
+| **Portability modes** (`@@ portable` interfaces) | `Atome_units` (3 submodules), `Endf_record`, `Gendf`, `Mf1_mt458`, `Mf8_mt457`, `Mf8_mt454_459`, `Par` | The compiler proves these functions capture no shared mutable state, so they may run on any domain. A racy closure is rejected at compile time ("This value is contended … expected to be uncontended"). |
+| **`Domain.Safe.spawn`**, `Atomic` (`sync_data`), `iarray` inputs, kind-constrained generics | `Par.map_with_main : ('a : value mod contended portable) …` | A deterministic parallel map whose data-race freedom is checked by typing, not by convention. Work is claimed through one atomic counter and results are placed by index. |
+| **Immutable arrays** (`[: … :]`) | `pow10_exact`, the ingestion task array | Constant tables readable from any domain (a mutable array would be `contended` there). |
+| **Unboxed types**: `float#` (`Float_u`), unboxed pairs `#(int * int)`, `let mutable` | ENDF float and integer fast paths, store-in-place list reader, CSR validation kernels | No boxing on the hot paths: values stay in registers or go straight into flat float arrays. |
+| **`[@zero_alloc]`** (statically checked, also stated in the `.mli`) | `blank_trimmed_bounds`, `fast_endf_float`, `store_endf_float_fast`, `fast_int_field`, `off_diag_column_sum_u`, `diag_entry_u` | Compile-time proof that the kernels never allocate. The checker pinpointed allocations while developing them. |
+
+Smaller supporting changes:
+- **Warning sinks.** `Gendf` and `Mf8_mt457` take an optional `?warn` sink, so workers collect warnings and the main domain replays them in a deterministic order.
+- **Card parsing.** It no longer allocates three `Ok` results and a tuple per card for MAT/MF/MT: results are built only on the slow path.
+
+### 13.2 Mode-Checked Parallel Ingestion
+
+- **One pool for all tapes.** Every ENDF tape (GENDF, MF1/MT458, MF8 decay and yields, spontaneous-fission yields) is parsed in a single `Par` pool. Meanwhile the main domain computes the input-provenance SHA-256, which is a single stream by definition and therefore cannot be split. Digestif is not OxCaml-annotated (it is nonportable), so it stays on the main domain: no unsafe portability casts were used.
+- **Unchanged outcomes.** Results are replayed in exactly the order the sequential code evaluated its six `parse_many_files` (a tuple, evaluated right to left; files in order; each category stopping at its first error). Warnings, the first error and exceptions are therefore all as before.
+- **Exception handling.**
+  - If the main task raises, every worker is joined first, then that exception is re-raised.
+  - If the small MF1/MF8 pre-scan fails, the provenance hash runs first, as it did originally, so an unreadable input reports the same file.
+
+### 13.3 Defect Found: Non-Reproducible Bundles
+
+- **Symptom.** Identical inputs built about a second apart produced different `bundle.h5` files (3,626 bytes differed), and so different `bundle_sha256` digests. Small builds looked stable only because both runs fell inside the same second.
+- **Cause.** HDF5 records creation and modification times in every group, dataset and root-group header by default.
+- **Impact.** This silently broke `bundle_sha256` as a content digest, which the M7a scorecard uses to lock provenance.
+- **Fix.** `hdf5_stubs.c` now creates groups, datasets and the file with object time tracking disabled. Bundles are byte-reproducible run to run. Existing `bundle_sha256` values change once.
+
+### 13.4 Results
+
+| Workload | Pass 9 | Pass 10 | Change |
+|---|---:|---:|---:|
+| **`build-from-endf`, 12 nuclides (26 MB)** | 0.35 s | **0.17 s** | **2.06×** |
+| **`build-from-endf`, 40 nuclides (78 MB)** | 1.14 s | **0.55 s** | **2.07×** |
+| GENDF `parse_string`, one domain, 4 heavy nuclides | 137 ms | 137 ms | unchanged (see 13.6, item 2) |
+
+**Equivalence.**
+- `h5diff` reports 0 differences on every dataset: 349 (12 nuclides), 1,133 (40 nuclides), the test fixture, and a warning-producing configuration.
+- stderr is byte-identical.
+- Adversarial configurations give identical stdout and stderr: a missing GENDF tape, a missing MF1 file, a corrupt tape together with decay warnings, and missing files in several categories (the same file is reported).
+- The `Marshal` digests of parsed nuclides are identical.
+- The three Service A → Service B cross-language Rust tests pass.
+
+### 13.5 Verification Summary (Post-Edit)
+
+- **Compile time.** Portability is checked for 7 interfaces; 6 kernels pass the zero-alloc checker.
+- **Tests.** `dune test`: **24 passed** (+3):
+  - `parse_endf_float_into` stores exactly `parse_endf_float`'s bits (or returns the same error) on 3,000 generated fields;
+  - `Par`: input-order results under uneven work, per-item exception capture, the main task's exception re-raised after joining, and `domains = 1` equal to parallel;
+  - parallel GENDF parsing equals sequential parsing.
+- **Build targets.** `make service-a`, `make test-a` and `dune build @fmt` are clean. `cargo test --test cross_language`: 3 / 3.
+- **Docs.** The verification chapter (`07_verification.typ`) now states the portability and zero-alloc guarantees.
+
+### 13.6 Next ROI
+
+1. **Provenance hashing is now the critical path:** ≈0.3 s for 78 MB on the main domain (Digestif's portable C runs at ≈270 MB/s). Hardware SHA-256 (ARMv8 SHA2 instructions, e.g. via CommonCrypto, ≈2 GB/s) through a C stub would cut this about 7× without changing the digest's definition.
+2. **Card layout.** Every card (a record plus six field strings) survives to the end of the parse and is promoted to the major heap: GC is ≈40 % of worker CPU. A struct-of-arrays card table (line offsets plus unboxed MAT/MF/MT) with fields parsed straight from the text would make ingestion nearly allocation-free. It changes the public `card` type.
+3. **Downstream pipeline.** Collapse, validation and HDF5 writing (≈0.1 s) remain sequential.

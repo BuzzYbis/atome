@@ -23,6 +23,7 @@ plotters = { version = "0.3.7", default-features = false, features = [
   "full_palette",
   "colormaps",
 ] }
+rayon = "1.12"
 
 [lints]
 workspace = true

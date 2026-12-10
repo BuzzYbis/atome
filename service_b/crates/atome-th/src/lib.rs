@@ -17,8 +17,9 @@ pub use channel::{
 };
 pub use coupling::{
     AndersonPicardConfig, AndersonPicardCoupler, ChannelKind, ChannelSpec, CoupledSteadySolution,
-    IwfLink, MultiChannelThModel, PicardIterRecord, ThModelConfig, ThSpatialMapper,
-    ThSteadyProfile, check_th_boiling_limits, steady_energy_balance_rel_error,
+    IwfLink, MultiChannelThModel, PeakPinSummary, PicardIterRecord, ThModelConfig, ThSpatialMapper,
+    ThSteadyProfile, build_spx_core_channels, check_th_boiling_limits, solve_paired_peak_pins,
+    spx_orifice_loss_k, steady_energy_balance_rel_error,
 };
 pub use eos::{
     AVOGADRO_MOL_INV, NA_MOLAR_MASS_KG_MOL, NA_T_CP_MAX_K, NA_T_CRIT_K, NA_T_MELT_K,

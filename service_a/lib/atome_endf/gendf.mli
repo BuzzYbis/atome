@@ -1,0 +1,120 @@
+@@ portable
+
+(** NJOY2016 GROUPR GENDF tape parser: per-temperature blocks merged into one
+    self-shielded multigroup nuclide (infinite-dilution cross sections, Bondarenko
+    f-factors, scattering matrices, fission spectra, delayed-neutron data).
+
+    Every value is [portable]: the OxCaml mode checker verifies that none captures shared
+    mutable state, so independent tapes can be parsed on parallel domains
+    ([Domain.Safe.spawn]). *)
+
+open Atome_units
+
+type scatter_entry =
+  { l : int
+  ; iz : int
+  ; src : Group_idx.src
+  ; dst : Group_idx.dst
+  ; value : float
+  }
+
+type gendf_temp_block =
+  { mat : int
+  ; za : int
+  ; zai : Nuclide_id.t
+  ; awr : float
+  ; temp_k : Units.kelvin Units.qty
+  ; sigma0_b : Units.barn Units.qty array
+  ; energy_bounds_ev : Units.ev Units.qty array (** Descending E_0 > ... > E_G *)
+  ; rx_by_mt : (int, float array) Hashtbl.t
+  (** [N_s0 * G] P0 cross section indexed by atome group *)
+  ; rx_p1_by_mt : (int, float array) Hashtbl.t
+  (** [N_s0 * G] P1 cross section when NL >= 2 *)
+  ; flux_by_mt : (int, float array) Hashtbl.t (** [N_s0 * G] scalar flux per MT *)
+  ; scatter_by_mt : (int, scatter_entry list) Hashtbl.t
+  ; fission_chi_ig0 : (int, float array) Hashtbl.t
+  (** iz -> [G] from MF=6/MT=18 IG=0 record *)
+  ; delayed_lambda_s_inv : float array option
+  (** [I_del] from MF=3/MT=455 or MF=5/MT=455 *)
+  ; nu_delayed_by_family : (int, float array) Hashtbl.t
+  (** iz -> [I_del * G] when MF=3/MT=455 has per-family data *)
+  ; chi_delayed_by_family : float array option
+  (** [I_del * G] normalized per family from MF=5/MT=455 *)
+  ; chi_delayed_abundances : float array option
+  (** [I_del] family weights if MF=5/MT=455 spectra were weighted *)
+  ; legendre_max : int
+  }
+
+type sparse_entry =
+  { dst : Group_idx.dst
+  ; src : Group_idx.src
+  ; value : float
+  }
+
+type gendf_nuclide =
+  { zai : Nuclide_id.t
+  ; atomic_mass_amu : float
+  ; energy_bounds_ev : Units.ev Units.qty array
+  ; temp_grid_k : Units.kelvin Units.qty array
+  ; sigma0_grid_b : Units.barn Units.qty array
+  ; sigma_inf : float array (** [N_rx * G], canonical rx_names order *)
+  ; f_factors : float array (** [N_rx_ss * N_T * N_s0 * G], canonical rx_ss_names order *)
+  ; scatter_l : sparse_entry list array (** len = legendre_max + 1 *)
+  ; inv_vel_s_per_cm : float array option
+  (** [G] from MT=259, converted from NJOY s/m to s/cm *)
+  ; chi_prompt : float array (** [G] *)
+  ; nu_prompt : float array (** [G] *)
+  ; nu_delayed : float array (** [G] total delayed nu from MT=455 *)
+  ; chi_delayed : float array
+  (** [I_del * G] per-family delayed spectra from MF=5/MT=455 (empty if absent) *)
+  ; delayed_lambda_s_inv : float array option
+  (** [I_del] decay constants in s^-1 from MF=3 or MF=5 MT=455 *)
+  ; nu_delayed_per_family : float array option
+  (** [I_del * G] per-family delayed nu if available *)
+  }
+
+(** Canonical reaction names of [sigma_inf] rows. *)
+val rx_names : string array
+
+(** Canonical self-shielded reaction names of [f_factors] rows. *)
+val rx_ss_names : string array
+
+val is_fission_mt : int -> bool
+val njoy_to_atome_group : ng:int -> ig_njoy:int -> int
+
+(** MF=1/MT=451 LIST record, skipping the first [ntw] title words. *)
+val read_mt451_list
+  :  ntw:int
+  -> Endf_record.card array
+  -> int
+  -> (Endf_record.list_rec * int, string) result
+
+(** One temperature block starting at the MF=1/MT=451 card [i]. *)
+val parse_temp_block
+  :  Endf_record.card array
+  -> int
+  -> (gendf_temp_block * int, string) result
+
+val index_of_max_sigma0 : 'a Units.qty array -> int
+
+(** Merges the temperature blocks of one material. Warnings (zero threshold or tiny
+    f-factors) go to [warn], which by default prints them to stderr. *)
+val merge_temp_blocks
+  :  ?mat_liso:(int * int) list
+  -> ?warn:(string -> unit)
+  -> gendf_temp_block list
+  -> (gendf_nuclide, string) result
+
+(** Parses every material of a GENDF tape (sorted by MAT). *)
+val parse_string
+  :  ?mat_liso:(int * int) list
+  -> ?warn:(string -> unit)
+  -> string
+  -> (gendf_nuclide list, string) result
+
+(** [parse_string] of a file's contents. *)
+val parse_file
+  :  ?mat_liso:(int * int) list
+  -> ?warn:(string -> unit)
+  -> string
+  -> (gendf_nuclide list, string) result

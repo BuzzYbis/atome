@@ -1,11 +1,43 @@
 //! Pure-Rust VTK XML `UnstructuredGrid` (`.vtu`) and `ParaView` Collection (`.pvd`) writer.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
 use crate::{VizError, cast};
+
+/// Output lines formatted per parallel task when writing large ASCII data arrays.
+const VTU_LINES_PER_TASK: usize = 2_048;
+
+/// Writes `items` as ASCII lines of `per_line` items each, formatted by `fmt_line` in parallel
+/// tasks of whole lines and written in order, so the bytes match a sequential loop exactly.
+/// (Large meshes spend most of the export formatting `{:.12e}` floats.)
+fn write_lines_par<T: Sync, W: Write>(
+    w: &mut W,
+    items: &[T],
+    per_line: usize,
+    fmt_line: impl Fn(&mut String, &[T]) + Sync,
+) -> std::io::Result<()> {
+    let per_line = per_line.max(1);
+    let bufs: Vec<String> = items
+        .par_chunks(per_line * VTU_LINES_PER_TASK)
+        .map(|task| {
+            let mut buf = String::with_capacity(task.len() * 24);
+            for line in task.chunks(per_line) {
+                fmt_line(&mut buf, line);
+            }
+            buf
+        })
+        .collect();
+    for buf in &bufs {
+        w.write_all(buf.as_bytes())?;
+    }
+    Ok(())
+}
 
 /// Standard VTK unstructured cell type codes supported by Atome meshes.
 #[repr(u8)]
@@ -239,9 +271,11 @@ pub fn write_vtu(
         w,
         "        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">"
     )?;
-    for p in mesh.points {
-        writeln!(w, "          {:.12e} {:.12e} {:.12e}", p[0], p[1], p[2])?;
-    }
+    write_lines_par(&mut w, mesh.points, 1, |buf, line| {
+        for p in line {
+            let _ = writeln!(buf, "          {:.12e} {:.12e} {:.12e}", p[0], p[1], p[2]);
+        }
+    })?;
     writeln!(w, "        </DataArray>")?;
     writeln!(w, "      </Points>")?;
 
@@ -250,26 +284,26 @@ pub fn write_vtu(
         w,
         "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">"
     )?;
-    for chunk in mesh.connectivity.chunks(16) {
-        write!(w, "         ")?;
-        for idx in chunk {
-            write!(w, " {idx}")?;
+    write_lines_par(&mut w, mesh.connectivity, 16, |buf, line| {
+        buf.push_str("         ");
+        for idx in line {
+            let _ = write!(buf, " {idx}");
         }
-        writeln!(w)?;
-    }
+        buf.push('\n');
+    })?;
     writeln!(w, "        </DataArray>")?;
 
     writeln!(
         w,
         "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">"
     )?;
-    for chunk in mesh.offsets.chunks(16) {
-        write!(w, "         ")?;
-        for off in chunk {
-            write!(w, " {off}")?;
+    write_lines_par(&mut w, mesh.offsets, 16, |buf, line| {
+        buf.push_str("         ");
+        for off in line {
+            let _ = write!(buf, " {off}");
         }
-        writeln!(w)?;
-    }
+        buf.push('\n');
+    })?;
     writeln!(w, "        </DataArray>")?;
 
     writeln!(
@@ -293,13 +327,13 @@ pub fn write_vtu(
             w,
             "        <DataArray type=\"Float64\" Name=\"{escaped}\" format=\"ascii\">"
         )?;
-        for chunk in field.values.chunks(8) {
-            write!(w, "         ")?;
-            for val in chunk {
-                write!(w, " {val:.12e}")?;
+        write_lines_par(&mut w, field.values, 8, |buf, line| {
+            buf.push_str("         ");
+            for val in line {
+                let _ = write!(buf, " {val:.12e}");
             }
-            writeln!(w)?;
-        }
+            buf.push('\n');
+        })?;
         writeln!(w, "        </DataArray>")?;
     }
     writeln!(w, "      </CellData>")?;

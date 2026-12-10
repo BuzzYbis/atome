@@ -33,7 +33,9 @@ endif
 .PHONY: help all service-a build release \
 	fmt fmt-check clippy lint \
 	test-a test-b test creusot creusot-prove kani verify \
-	docs viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos report-assets report \
+	docs viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos \
+	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard \
+	report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
 	profile-viz profile-eigen profile-deplete profile-th \
 	profile-kernels profile-kernel perf-hotspots perf-counters perf-kernel-counters perf-asm profile-xctrace \
@@ -117,6 +119,27 @@ kgh-bench: ## Run M6 Superphenix KGH stationary feedback benchmark into $(OUT_DI
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- kgh-bench "$(OUT_DIR)/kgh_bench"
 
 demos: viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench ## Run all M2-M6 CLI demos into $(OUT_DIR)
+
+##@ Milestone 7a Full-Core SFR Validation
+core-map: ## Export canonical 919-SA Superphenix JSON core map to data/core_maps/superphenix_919.json
+	mkdir -p "$(ROOT_DIR)/data/core_maps"
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919.json"
+
+openmc-tier1-decks: ## Emit headless OpenMC Tier 1 XML decks (271/91/31-pin + Fig 6.20 + Fig 6.27C)
+	mkdir -p "$(OUT_DIR)/openmc_tier1_decks"
+	cd "$(SERVICE_A_DIR)" && $(DUNE_A) exec atome_service_a -- emit-openmc-tier1-decks "$(OUT_DIR)/openmc_tier1_decks"
+
+spx-bench: core-map ## Run M7a 919-hex Superphenix Start-Up Part I benchmark into $(OUT_DIR)/spx_bench
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- spx-bench "$(OUT_DIR)/spx_bench" $(if $(BUNDLE),--bundle "$(BUNDLE)",)
+
+oecd-sfr-bench: ## Run M7a OECD/NEA SFR 3-core burnup benchmark into $(OUT_DIR)/oecd_sfr_bench
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- oecd-sfr-bench "$(OUT_DIR)/oecd_sfr_bench"
+
+phenix-crw-bench: ## Run M7a Superphenix NRI & Phenix EOL CRW (ACLP on/off) benchmark into $(OUT_DIR)/phenix_crw_bench
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- phenix-crw-bench "$(OUT_DIR)/phenix_crw_bench"
+
+m7a-scorecard: core-map ## Run full M7a benchmark matrix and write SHA-256 scorecard to $(OUT_DIR)/m7a_scorecard
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- m7a-scorecard "$(OUT_DIR)/m7a_scorecard" $(if $(BUNDLE),--bundle "$(BUNDLE)",)
 
 report-assets: ## Regenerate docs/results SVG/CSV assets for ATOME-REPORT-01
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- report-assets "$(RESULTS_DIR)"

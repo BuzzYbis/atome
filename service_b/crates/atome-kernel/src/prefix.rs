@@ -1,9 +1,9 @@
 //! Creusot-verified exclusive prefix sums and envelope (skyline) layouts (Milestone 7 preparation,
 //! C16).
 //!
-//! Scope: `C16` proves that [`validate_exclusive_prefix`] is equivalent to [`is_exclusive_prefix`]
+//! Scope: `C16` proves that [`validate_exclusive_prefix`] is equivalent to `is_exclusive_prefix`
 //! (`ptr[0] == 0`, `ptr[i + 1] == ptr[i] + counts[i]`) and that [`validate_envelope_layout`] is
-//! equivalent to [`is_envelope_layout`] (every row's first stored column satisfies
+//! equivalent to `is_envelope_layout` (every row's first stored column satisfies
 //! `first[i] <= i`, and `row_ptr` is the exclusive prefix sum of the strict-lower widths
 //! `i - first[i]`). The ghost lemmas give the facts the envelope Cholesky's loops rely on: row
 //! segments `blocks[row_ptr[i]..row_ptr[i + 1]]` are ordered, non-overlapping and exactly as long
@@ -39,7 +39,7 @@ pub fn exclusive_prefix_le(counts: Seq<usize>, ptr: Seq<usize>, a: Int, b: Int) 
 }
 
 /// Validates in `O(n)` that `ptr` is the exclusive prefix sum of `counts` and proves the result
-/// equals [`is_exclusive_prefix`].
+/// equals `is_exclusive_prefix`.
 #[ensures(result == is_exclusive_prefix(counts@, ptr@))]
 #[must_use]
 pub fn validate_exclusive_prefix(counts: &[usize], ptr: &[usize]) -> bool {
@@ -101,7 +101,7 @@ pub fn envelope_row_ptr_le(first: Seq<usize>, row_ptr: Seq<usize>, a: Int, b: In
 pub fn envelope_segment_matches_window(first: Seq<usize>, row_ptr: Seq<usize>, i: Int) {}
 
 /// Validates in `O(n)` an envelope layout `(first, row_ptr)` and proves the result equals
-/// [`is_envelope_layout`].
+/// `is_envelope_layout`.
 #[ensures(result == is_envelope_layout(first@, row_ptr@))]
 #[must_use]
 pub fn validate_envelope_layout(first: &[usize], row_ptr: &[usize]) -> bool {
@@ -194,8 +194,12 @@ mod kani_proofs {
         let c: usize = kani::any();
         let total = a.checked_add(b).and_then(|ab| ab.checked_add(c));
         match exclusive_prefix_sum(&[a, b, c]) {
-            Ok(ptr) => assert!(total == Some(ptr[3]) && ptr[1] == a),
-            Err(_) => assert!(total.is_none()),
+            Ok(ptr) => {
+                assert!(total == Some(ptr[3]) && ptr[1] == a);
+            }
+            Err(_) => {
+                assert!(total.is_none());
+            }
         }
     }
 }

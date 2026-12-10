@@ -110,7 +110,12 @@ let classify_rtyp ~z ~a ~rtyp ~rfs =
                   msg))))
 ;;
 
-let parse_cards (cards : Endf_record.card array) : (decay_data list, string) result =
+(** Default warning sink: the message goes to stderr at once (flushed). *)
+let prerr_warning msg = Printf.eprintf "%s%!" msg
+
+let parse_cards ?(warn = prerr_warning) (cards : Endf_record.card array)
+  : (decay_data list, string) result
+  =
   let n = Array.length cards in
   let ln2 = Float.log 2.0 in
   let rec loop i acc =
@@ -160,12 +165,12 @@ let parse_cards (cards : Endf_record.card array) : (decay_data list, string) res
                  let t_half = l_half.head.c1 in
                  if (not (Float.is_finite t_half)) || t_half <= 0.0
                  then (
-                   Printf.eprintf
-                     "Warning: ZAI %d has non-positive half-life %.12g in MF=8/MT=457; \
-                      treating as stable/no decay modes\n\
-                      %!"
-                     zai_int
-                     t_half;
+                   warn
+                   @@ Printf.sprintf
+                        "Warning: ZAI %d has non-positive half-life %.12g in \
+                         MF=8/MT=457; treating as stable/no decay modes\n"
+                        zai_int
+                        t_half;
                    loop (skip_section idx2) (stable_entry () :: acc))
                  else (
                    let lambda = ln2 /. t_half in
@@ -182,11 +187,11 @@ let parse_cards (cards : Endf_record.card array) : (decay_data list, string) res
                             zai_int)
                      else if ndk = 0
                      then (
-                       Printf.eprintf
-                         "Warning: ZAI %d has NDK=0 in MF=8/MT=457; keeping decay_lambda \
-                          with empty modes\n\
-                          %!"
-                         zai_int;
+                       warn
+                       @@ Printf.sprintf
+                            "Warning: ZAI %d has NDK=0 in MF=8/MT=457; keeping \
+                             decay_lambda with empty modes\n"
+                            zai_int;
                        let item =
                          { zai
                          ; awr = head.c2
@@ -222,13 +227,13 @@ let parse_cards (cards : Endf_record.card array) : (decay_data list, string) res
                            else (
                              match classify_rtyp ~z ~a ~rtyp ~rfs with
                              | Error msg ->
-                               Printf.eprintf
-                                 "Warning: ZAI %d skipping unsupported decay mode \
-                                  RTYP=%.3f (%s)\n\
-                                  %!"
-                                 zai_int
-                                 rtyp
-                                 msg
+                               warn
+                               @@ Printf.sprintf
+                                    "Warning: ZAI %d skipping unsupported decay mode \
+                                     RTYP=%.3f (%s)\n"
+                                    zai_int
+                                    rtyp
+                                    msg
                              | Ok (mode_id, target_zai) ->
                                kept_modes
                                := { mode_id; target_zai; branching_ratio = br; q_ev }
@@ -242,11 +247,11 @@ let parse_cards (cards : Endf_record.card array) : (decay_data list, string) res
                          let modes = Array.of_list (List.rev !kept_modes) in
                          if Array.length modes = 0
                          then (
-                           Printf.eprintf
-                             "Warning: ZAI %d had no supported decay modes in \
-                              MF=8/MT=457; keeping decay_lambda with empty modes\n\
-                              %!"
-                             zai_int;
+                           warn
+                           @@ Printf.sprintf
+                                "Warning: ZAI %d had no supported decay modes in \
+                                 MF=8/MT=457; keeping decay_lambda with empty modes\n"
+                                zai_int;
                            let item =
                              { zai
                              ; awr = head.c2
@@ -271,12 +276,12 @@ let parse_cards (cards : Endf_record.card array) : (decay_data list, string) res
                            else (
                              if dev > 1e-6
                              then
-                               Printf.eprintf
-                                 "Warning: ZAI %d decay branching sum %.12g differs from \
-                                  1.0 (within 1e-3); renormalizing\n\
-                                  %!"
-                                 zai_int
-                                 !br_sum;
+                               warn
+                               @@ Printf.sprintf
+                                    "Warning: ZAI %d decay branching sum %.12g differs \
+                                     from 1.0 (within 1e-3); renormalizing\n"
+                                    zai_int
+                                    !br_sum;
                              let scale = if !br_sum > 0.0 then 1.0 /. !br_sum else 1.0 in
                              if scale <> 1.0
                              then (
@@ -303,10 +308,12 @@ let parse_cards (cards : Endf_record.card array) : (decay_data list, string) res
   loop 0 []
 ;;
 
-let parse_string s =
+let parse_string ?(warn = prerr_warning) s =
   match Endf_record.read_cards s with
   | Error _ as e -> e
-  | Ok cards -> parse_cards cards
+  | Ok cards -> parse_cards ~warn cards
 ;;
 
-let parse_file path = parse_string (Endf_record.read_file_string path)
+let parse_file ?(warn = prerr_warning) path =
+  parse_string ~warn (Endf_record.read_file_string path)
+;;

@@ -30,6 +30,23 @@ pub trait CrossSectionProvider: Send + Sync {
         n_dens: &[f64],
         z_cr_eff: &[f64],
     ) -> Result<MacroXsField, SolverErr>;
+
+    /// Re-evaluates cell-wise homogenized macroscopic cross-sections under active radial and
+    /// axial thermal expansion strains `(eps_r, eps_z)`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if densities, temperatures, or self-shielding evaluations fail.
+    fn evaluate_macro_xs_with_strains(
+        &self,
+        mesh: &dyn GeometryEngine,
+        th: &ThField,
+        n_dens: &[f64],
+        z_cr_eff: &[f64],
+        _eps_r: f64,
+        _eps_z: f64,
+    ) -> Result<MacroXsField, SolverErr> {
+        self.evaluate_macro_xs(mesh, th, n_dens, z_cr_eff)
+    }
 }
 
 /// Trivial no-op thermal-hydraulics model for pure neutronics / isothermal transient verification.
@@ -313,22 +330,7 @@ impl TransientState {
             None,
         )?;
 
-        let n_ch = th_steady.n_channels.max(1);
-        let nz = th_steady.n_axial.max(1);
-        let mdot_sum: f64 = th_steady.mdot_ch.iter().map(|m| m.get()).sum();
-        let t_out_bar = if mdot_sum > 0.0 && th_steady.t_na.len() >= n_ch * nz {
-            (0..n_ch)
-                .map(|c| th_steady.mdot_ch[c].get() * th_steady.t_na[c * nz + nz - 1].get())
-                .sum::<f64>()
-                / mdot_sum
-        } else {
-            th_steady.t_na.first().map_or(668.15, |t| t.get())
-        };
-        let t_in_bar = if mdot_sum > 0.0 && !th_steady.t_na.is_empty() {
-            th_steady.t_na.first().map_or(668.15, |t| t.get())
-        } else {
-            668.15
-        };
+        let (t_in_bar, t_out_bar) = core_plenum_temps_k(&th_steady);
 
         Ok(Self {
             t_s: 0.0,

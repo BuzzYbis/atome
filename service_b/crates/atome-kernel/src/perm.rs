@@ -1,7 +1,7 @@
 //! Creusot-verified permutation pairs for fill-reducing reorderings (Milestone 7 preparation, C15).
 //!
 //! Scope: `C15` proves that [`validate_perm_pair`] is equivalent to the bijection predicate
-//! [`is_perm_pair`] (every entry in range, `inv[perm[i]] == i` and `perm[inv[j]] == j`). The
+//! `is_perm_pair` (every entry in range, `inv[perm[i]] == i` and `perm[inv[j]] == j`). The
 //! envelope Cholesky's reverse Cuthill-McKee ordering (`atome-neutronics`) builds its inverse with
 //! [`invert_permutation`], which is translation-validated by this proven check before any factor
 //! row is gathered through it; future nested-dissection and hex-lattice renumberings (M7a/M7b)
@@ -75,7 +75,7 @@ pub fn validate_index_map(map: &[usize], n_sources: usize, n_targets: usize) -> 
 }
 
 /// Validates in `O(n)` that `perm` and `inv` are mutually inverse permutations of `0..n` and
-/// proves the result equals [`is_perm_pair`].
+/// proves the result equals `is_perm_pair`.
 #[ensures(result == is_perm_pair(perm@, inv@))]
 #[must_use]
 pub fn validate_perm_pair(perm: &[usize], inv: &[usize]) -> bool {

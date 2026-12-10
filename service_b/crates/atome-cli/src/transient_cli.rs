@@ -37,26 +37,26 @@ use crate::{
     detect_host_hardware, extract_th_q_cells, pack_th_cell_macro_xs, uniform_edges, write_vtk_mesh,
 };
 
-fn jeff8_lambdas() -> Vec<f64> {
+pub(crate) fn jeff8_lambdas() -> Vec<f64> {
     vec![
         0.01246, 0.02829, 0.04252, 0.13304, 0.29247, 0.66649, 1.63478, 3.55460,
     ]
 }
 
 #[derive(Clone, Copy)]
-struct M6NucSpec {
-    zai: u32,
-    mass: f64,
-    sig_c: [f64; 2],
-    sig_f: [f64; 2],
-    nu: [f64; 2],
-    s0_col0: [f64; 2],
-    s0_col1: [f64; 2],
-    kappa_tot_j: f64,
-    capt_f_grid: [f64; 4],
+pub(crate) struct M6NucSpec {
+    pub(crate) zai: u32,
+    pub(crate) mass: f64,
+    pub(crate) sig_c: [f64; 2],
+    pub(crate) sig_f: [f64; 2],
+    pub(crate) nu: [f64; 2],
+    pub(crate) s0_col0: [f64; 2],
+    pub(crate) s0_col1: [f64; 2],
+    pub(crate) kappa_tot_j: f64,
+    pub(crate) capt_f_grid: [f64; 4],
 }
 
-fn make_m6_2g_nuclide(spec: M6NucSpec) -> NuclideData {
+pub(crate) fn make_m6_2g_nuclide(spec: M6NucSpec) -> NuclideData {
     let (n_rx, n_ss, g, idel) = (9_usize, 5_usize, 2_usize, 8_usize);
     let mut f_factors = Vec::with_capacity(n_ss * 2 * 2 * g);
     for _rx in 0..n_ss {
@@ -205,7 +205,7 @@ fn build_m6_nuclides() -> Vec<NuclideData> {
     ]
 }
 
-fn build_m6_bundle(lib_id: &str) -> Result<(NuclearDataBundle, Vec<u32>), String> {
+pub(crate) fn build_m6_bundle(lib_id: &str) -> Result<(NuclearDataBundle, Vec<u32>), String> {
     let temps = vec![600.0_f64, 1500.0];
     let sqrt_t: Vec<f64> = temps.iter().map(|t| t.sqrt()).collect();
     let sqrt_t_keys = encode_strictly_ascending_f64_keys(&sqrt_t, "sqrt_t")
@@ -280,12 +280,13 @@ fn build_m6_bundle(lib_id: &str) -> Result<(NuclearDataBundle, Vec<u32>), String
     Ok((bundle, zais))
 }
 
-struct TransientXsProv<'a> {
-    provider: BondarenkoXsProvider<'a>,
-    mapper: ThSpatialMapper,
-    zais: Vec<u32>,
-    n_r: usize,
-    rod_b10_density: f64,
+pub(crate) struct TransientXsProv<'a> {
+    pub(crate) provider: BondarenkoXsProvider<'a>,
+    pub(crate) mapper: ThSpatialMapper,
+    pub(crate) zais: Vec<u32>,
+    pub(crate) n_r: usize,
+    pub(crate) rod_b10_density: f64,
+    pub(crate) rod_stroke_cm: f64,
 }
 
 impl CrossSectionProvider for TransientXsProv<'_> {
@@ -296,10 +297,23 @@ impl CrossSectionProvider for TransientXsProv<'_> {
         n_dens: &[f64],
         z_cr_eff: &[f64],
     ) -> Result<MacroXsField, SolverErr> {
+        self.evaluate_macro_xs_with_strains(mesh, th, n_dens, z_cr_eff, 0.0, 0.0)
+    }
+
+    fn evaluate_macro_xs_with_strains(
+        &self,
+        mesh: &dyn GeometryEngine,
+        th: &ThField,
+        n_dens: &[f64],
+        z_cr_eff: &[f64],
+        eps_r: f64,
+        eps_z: f64,
+    ) -> Result<MacroXsField, SolverErr> {
         let nc = mesh.num_cells();
         let (ng, idel, n_nuc) = (2_usize, 8_usize, self.zais.len());
         let (t_eff_cells, t_na_cells, rho_na_cells) = self.mapper.th_to_neutronics_cells(th)?;
-        let rod_frac = z_cr_eff.first().copied().unwrap_or(0.0).clamp(0.0, 2.0);
+        let stroke = self.rod_stroke_cm.max(1.0e-12);
+        let rod_frac = (z_cr_eff.first().copied().unwrap_or(0.0) / stroke).clamp(0.0, 2.0);
         let mut xs = empty_macro_xs(nc, ng, idel);
         let mut dens_c = [0.0_f64; 5];
         let mut temps_c = [0.0_f64; 5];
@@ -307,13 +321,13 @@ impl CrossSectionProvider for TransientXsProv<'_> {
             let ir = c % self.n_r;
             let reg = mesh.cell_regions()[c];
             let base = c * n_nuc;
-            let n_na = SodiumFinkLeibowitz::atom_density_b_cm(rho_na_cells[c])? * 0.36;
-            dens_c[0] = n_dens[base];
-            dens_c[1] = n_dens[base + 1];
-            dens_c[2] = n_na;
-            dens_c[3] = n_dens[base + 3];
+            let n_na = SodiumFinkLeibowitz::atom_density_b_cm(rho_na_cells[c])?;
+            dens_c[0] = atome_th::diluted_fuel_density(n_dens[base], eps_z, eps_r);
+            dens_c[1] = atome_th::diluted_fuel_density(n_dens[base + 1], eps_z, eps_r);
+            dens_c[2] = atome_th::homogenized_sodium_density(n_na, 0.36, eps_r);
+            dens_c[3] = atome_th::diluted_solid_density(n_dens[base + 3], eps_r);
             dens_c[4] = if ir == 0 {
-                rod_frac * self.rod_b10_density
+                atome_th::diluted_solid_density(rod_frac * self.rod_b10_density, eps_r)
             } else {
                 0.0
             };
@@ -352,13 +366,13 @@ fn empty_macro_xs(nc: usize, ng: usize, idel: usize) -> MacroXsField {
     }
 }
 
-fn rz_cell_to_th_map(n_r: usize, n_z: usize) -> Vec<usize> {
+pub(crate) fn rz_cell_to_th_map(n_r: usize, n_z: usize) -> Vec<usize> {
     (0..n_r * n_z)
         .map(|c| (c % n_r) * n_z + (c / n_r))
         .collect()
 }
 
-fn build_transient_fixture(
+pub(crate) fn build_transient_fixture(
     n_r: usize,
     n_z: usize,
     th_cfg: ThModelConfig,
@@ -454,7 +468,7 @@ fn build_transient_fixture(
     clippy::too_many_arguments,
     reason = "coupled steady-state helper takes mesh, TH model, BCs, densities, mapper, XS provider, power, and tol"
 )]
-fn solve_coupled_steady(
+pub(crate) fn solve_coupled_steady(
     mesh: &RzMesh,
     th_model: &MultiChannelThModel,
     bc: &CoreBoundaryInputs,
@@ -519,7 +533,7 @@ fn solve_coupled_steady(
     Ok((op0, phi0, adj.flux, fwd.keff, coupled.th))
 }
 
-fn calibrate_b10_for_dollars(
+pub(crate) fn calibrate_b10_for_dollars(
     mesh: &RzMesh,
     mapper: &ThSpatialMapper,
     cold_dens: &[f64],
@@ -537,6 +551,7 @@ fn calibrate_b10_for_dollars(
             zais: zais.to_vec(),
             n_r: mapper.n_channels,
             rod_b10_density: b10_d,
+            rod_stroke_cm: 1.0,
         };
         let xs_in = xp
             .evaluate_macro_xs(mesh, th_ref, cold_dens, &[1.0])
@@ -627,6 +642,7 @@ fn run_null_transient_gate(
         zais: zais.to_vec(),
         n_r,
         rod_b10_density: 0.0,
+        rod_stroke_cm: 1.0,
     };
     let (op0, phi0, adj0, k0, th0) = solve_coupled_steady(
         &mesh,
@@ -1113,6 +1129,7 @@ pub(crate) fn run_transient_demo_with_scale(
         zais,
         n_r,
         rod_b10_density: b10_cal,
+        rod_stroke_cm: 1.0,
     };
     let (op0, phi0, adj0, k0, th0) = solve_coupled_steady(
         &mesh,

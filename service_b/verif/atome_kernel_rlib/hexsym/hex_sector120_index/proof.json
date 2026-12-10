@@ -1,0 +1,14 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_branch_Option_i32": { "prover": "alt-ergo", "time": 0.014 },
+      "vc_elim_Break": { "prover": "alt-ergo", "time": 0.013 },
+      "vc_elim_Continue": { "prover": "alt-ergo", "time": 0.014 },
+      "vc_from_residual_Option_i32": { "prover": "alt-ergo", "time": 0.011 },
+      "vc_hex_ring_checked": { "prover": "alt-ergo", "time": 0.017 },
+      "vc_hex_sector120_index": { "prover": "cvc5", "time": 1.4 },
+      "vc_sector120_contains": { "prover": "alt-ergo", "time": 0.013 }
+    }
+  }
+}

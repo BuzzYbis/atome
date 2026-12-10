@@ -2,8 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use atome_data::{SolverErr, VtkGeometryData};
+use atome_data::{
+    AssemblyZone, ControlRodBank, CoreMap, SolverErr, VtkGeometryData, canonical_sector120_coord,
+    hex_ring_of, in_sector120_fundamental,
+};
 use atome_kernel::cast::{i64_to_f64, u32_to_usize, usize_to_f64, usize_to_u32};
+use atome_kernel::hexgeom::prism_cell_index;
 
 use crate::{
     BoundaryCond, BuiltMeshGeom, FaceDescriptor, FaceKind, GeometryEngine,
@@ -43,6 +47,230 @@ pub fn hex_ring_coords(n_rings: usize) -> Vec<AxialCoord> {
         }
     }
     coords
+}
+
+/// Generates connected 120° rotational symmetry sector coordinates (`307` for `R = 17`),
+/// matching [`atome_kernel::hexgeom::hex_sector120_count`].
+#[must_use]
+pub fn hex_sector120_coords(n_rings: usize) -> Vec<AxialCoord> {
+    hex_ring_coords(n_rings)
+        .into_iter()
+        .filter(|c| in_sector120_fundamental(c.q, c.r))
+        .collect()
+}
+
+fn cube_round_axial(xf: f64, yf: f64) -> AxialCoord {
+    let zf = -xf - yf;
+    let mut rx = xf.round();
+    let mut ry = yf.round();
+    let rz = zf.round();
+    let x_diff = (rx - xf).abs();
+    let y_diff = (ry - yf).abs();
+    let z_diff = (rz - zf).abs();
+    if x_diff > y_diff && x_diff > z_diff {
+        rx = -ry - rz;
+    } else if y_diff > z_diff {
+        ry = -rx - rz;
+    }
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "cube-rounded coordinates for bounded finite reactor rings fit easily within i32"
+    )]
+    AxialCoord {
+        q: rx as i32,
+        r: ry as i32,
+    }
+}
+
+/// Axial layer zone classification for the full 2.00 m Superphénix assembly stack
+/// (`0.20 m` lower plenum -> `0.30 m` lower axial blanket -> `1.00 m` active MOX ->
+/// `0.30 m` upper axial blanket -> `0.20 m` upper plenum).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AxialZoneKind {
+    /// Lower sodium plenum / shielding nozzle (`0.20 m`).
+    LowerPlenum,
+    /// Lower depleted UO2 axial blanket (`0.30 m`).
+    LowerBlanket,
+    /// Active MOX fissile column (`1.00 m`).
+    ActiveCore,
+    /// Upper depleted UO2 axial blanket (`0.30 m`).
+    UpperBlanket,
+    /// Upper fission-gas / sodium outlet plenum (`0.20 m`).
+    UpperPlenum,
+}
+
+/// Lookup table of `NuclearDataBundle` region indices for building 3D Superphénix core models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpxRegionIndices {
+    /// Inner-core MOX region index.
+    pub ic_mox: usize,
+    /// Outer-core MOX region index.
+    pub oc_mox: usize,
+    /// Radial blanket depleted UO2 region index.
+    pub rad_blanket: usize,
+    /// Axial blanket depleted UO2 region index.
+    pub ax_blanket: usize,
+    /// Main SCP B4C absorber region index.
+    pub scp_abs: usize,
+    /// Withdrawn control-rod sodium follower region index.
+    pub scp_foll: usize,
+    /// Backup SAC B4C absorber region index.
+    pub sac_abs: usize,
+    /// Steel diluent DIMEP region index.
+    pub dimep_dil: usize,
+    /// 316Ti steel reflector region index.
+    pub steel_refl: usize,
+    /// Upper/lower sodium plenum region index.
+    pub na_plenum: usize,
+}
+
+/// Builds axial layer edges `[cm]` (`200.0 cm` total, spanning `20..50` lower blanket, `50..150`
+/// active core, `150..180` upper blanket) together with each layer's [`AxialZoneKind`].
+#[must_use]
+pub fn build_superphenix_axial_z_edges(
+    nz_plenum_bot: usize,
+    nz_lb: usize,
+    nz_active: usize,
+    nz_ub: usize,
+    nz_plenum_top: usize,
+) -> (Vec<f64>, Vec<AxialZoneKind>) {
+    let segs = [
+        (nz_plenum_bot.max(1), 20.0_f64, AxialZoneKind::LowerPlenum),
+        (nz_lb.max(1), 30.0_f64, AxialZoneKind::LowerBlanket),
+        (nz_active.max(1), 100.0_f64, AxialZoneKind::ActiveCore),
+        (nz_ub.max(1), 30.0_f64, AxialZoneKind::UpperBlanket),
+        (nz_plenum_top.max(1), 20.0_f64, AxialZoneKind::UpperPlenum),
+    ];
+    let mut z_edges = vec![0.0_f64];
+    let mut kinds = Vec::new();
+    let mut z_cur = 0.0_f64;
+    for (n, thickness, kind) in segs {
+        let dz = thickness / usize_to_f64(n);
+        for _ in 0..n {
+            z_cur += dz;
+            z_edges.push(z_cur);
+            kinds.push(kind);
+        }
+    }
+    (z_edges, kinds)
+}
+
+/// Assigns per-cell 3D material region indices (`len = nz * n_hex * cells_per_hex`) using
+/// Creusot-proved `C17` [`prism_cell_index`] across active MOX, 1.60 m radial blanket, DIMEP
+/// diluents, reflectors, and top-down inserted `SCP` (inner/outer) and `SAC` absorber curtains.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if any `prism_cell_index` overflows `usize`.
+pub fn build_core_regions_3d(
+    map: &CoreMap,
+    axial_zones: &[AxialZoneKind],
+    cells_per_hex: usize,
+    scp_inner_ins_frac: f64,
+    scp_outer_ins_frac: f64,
+    sac_ins_frac: f64,
+    regs: SpxRegionIndices,
+) -> Result<Vec<usize>, SolverErr> {
+    let nz = axial_zones.len();
+    let n_hex = map.assemblies.len();
+    let total = nz
+        .checked_mul(n_hex)
+        .and_then(|v| v.checked_mul(cells_per_hex))
+        .ok_or_else(|| SolverErr::InvalidInput("3D region count overflow".to_string()))?;
+    let mut out = vec![0_usize; total];
+
+    let stack_indices: Vec<usize> = axial_zones
+        .iter()
+        .enumerate()
+        .filter_map(|(iz, z)| {
+            matches!(
+                z,
+                AxialZoneKind::LowerBlanket
+                    | AxialZoneKind::ActiveCore
+                    | AxialZoneKind::UpperBlanket
+            )
+            .then_some(iz)
+        })
+        .collect();
+    let active_indices: Vec<usize> = axial_zones
+        .iter()
+        .enumerate()
+        .filter_map(|(iz, z)| matches!(z, AxialZoneKind::ActiveCore).then_some(iz))
+        .collect();
+    let active_lo = active_indices.first().copied().unwrap_or(0);
+    let active_hi = active_indices
+        .last()
+        .copied()
+        .unwrap_or_else(|| nz.saturating_sub(1));
+    let n_active = active_indices.len().max(1);
+    let cutoff_layer = |frac: f64| -> usize {
+        let f = frac.clamp(0.0, 1.0);
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "f is clamped in [0.0, 1.0] and n_active is small axial plane count"
+        )]
+        let ins_layers = (f * usize_to_f64(n_active)).round() as usize;
+        (active_hi + 1).saturating_sub(ins_layers.min(n_active))
+    };
+    let scp_in_cut = cutoff_layer(scp_inner_ins_frac);
+    let scp_out_cut = cutoff_layer(scp_outer_ins_frac);
+    let sac_cut = cutoff_layer(sac_ins_frac);
+    let _ = stack_indices;
+
+    for (iz, &ax) in axial_zones.iter().enumerate() {
+        for (sa_idx, sa) in map.assemblies.iter().enumerate() {
+            let reg = match (sa.zone, ax) {
+                (AssemblyZone::InnerCoreMox, AxialZoneKind::ActiveCore) => regs.ic_mox,
+                (AssemblyZone::OuterCoreMox, AxialZoneKind::ActiveCore) => regs.oc_mox,
+                (
+                    AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox,
+                    AxialZoneKind::LowerBlanket | AxialZoneKind::UpperBlanket,
+                ) => regs.ax_blanket,
+                (
+                    AssemblyZone::RadialBlanket,
+                    AxialZoneKind::LowerBlanket
+                    | AxialZoneKind::ActiveCore
+                    | AxialZoneKind::UpperBlanket,
+                ) => regs.rad_blanket,
+                (
+                    AssemblyZone::InnerCoreMox
+                    | AssemblyZone::OuterCoreMox
+                    | AssemblyZone::RadialBlanket,
+                    AxialZoneKind::LowerPlenum | AxialZoneKind::UpperPlenum,
+                ) => regs.na_plenum,
+                (AssemblyZone::MainControlRod, _) => {
+                    let cut = match sa.cr_bank {
+                        ControlRodBank::ScpInner => scp_in_cut,
+                        _ => scp_out_cut,
+                    };
+                    if iz >= cut && iz >= active_lo {
+                        regs.scp_abs
+                    } else {
+                        regs.scp_foll
+                    }
+                }
+                (AssemblyZone::BackupShutdown, _) => {
+                    if iz >= sac_cut && iz >= active_lo {
+                        regs.sac_abs
+                    } else {
+                        regs.scp_foll
+                    }
+                }
+                (AssemblyZone::SteelDiluent, _) => regs.dimep_dil,
+                (AssemblyZone::SteelReflector, _) => regs.steel_refl,
+            };
+            for sub in 0..cells_per_hex {
+                let cell =
+                    prism_cell_index(iz, sa_idx, sub, n_hex, cells_per_hex).ok_or_else(|| {
+                        SolverErr::InvalidInput("C17 prism index overflow".to_string())
+                    })?;
+                out[cell] = reg;
+            }
+        }
+    }
+    Ok(out)
 }
 
 const CORNER_DIRS: [(i64, i64); 6] = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
@@ -178,6 +406,148 @@ impl Hex2dMesh {
         };
         mesh.validate_topology()?;
         Ok(mesh)
+    }
+
+    /// Applies exact `C_3` (`120°`) rotational quotient boundary conditions on `Hex1` sectors
+    /// (pairing interior cut faces directly across `R120` orbits and scaling the fixed central
+    /// hex `(0, 0)` volume by `1/3`), or reflective `Albedo(1.0)` cut faces on `Tri(k)` sub-meshes,
+    /// while leaving true outer core perimeter faces at vacuum (`Albedo(0.0)`).
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if `num_groups == 0` or topology fails.
+    pub fn apply_sector120_symmetry_bcs(
+        &mut self,
+        outer_ring: usize,
+        num_groups: usize,
+    ) -> Result<(), SolverErr> {
+        if num_groups == 0 {
+            return Err(SolverErr::InvalidInput(
+                "num_groups must be >= 1 for symmetry BCs".to_string(),
+            ));
+        }
+        if self.subdivision == HexSubdivision::Hex1 {
+            return self.apply_sector120_quotient_hex1(outer_ring, num_groups);
+        }
+        let sqrt3 = 3.0_f64.sqrt();
+        let side = self.pitch_cm / sqrt3;
+        for f in &mut self.faces {
+            if let FaceKind::Boundary(bc) = &mut f.kind {
+                let oc = self.centroids[f.owner];
+                let px = f.center_cm[0] + (f.center_cm[0] - oc[0]);
+                let py = f.center_cm[1] + (f.center_cm[1] - oc[1]);
+                let qf = (2.0 / 3.0) * px / side;
+                let rf = (py / self.pitch_cm) - 0.5 * qf;
+                let nbr = cube_round_axial(qf, rf);
+                let nbr_ring = hex_ring_of(nbr.q, nbr.r);
+                *bc = if nbr_ring <= outer_ring && !in_sector120_fundamental(nbr.q, nbr.r) {
+                    BoundaryCond::Albedo(vec![1.0; num_groups])
+                } else {
+                    BoundaryCond::Albedo(vec![0.0; num_groups])
+                };
+            }
+        }
+        self.validate_topology()
+    }
+
+    fn apply_sector120_quotient_hex1(
+        &mut self,
+        outer_ring: usize,
+        num_groups: usize,
+    ) -> Result<(), SolverErr> {
+        let sqrt3 = 3.0_f64.sqrt();
+        let side = self.pitch_cm / sqrt3;
+        let to_axial = |cx: f64, cy: f64| -> (i32, i32) {
+            let qf = (2.0 / 3.0) * cx / side;
+            let rf = (cy / self.pitch_cm) - 0.5 * qf;
+            let a = cube_round_axial(qf, rf);
+            (a.q, a.r)
+        };
+        let mut qr_to_cell: BTreeMap<(i32, i32), usize> = BTreeMap::new();
+        for (c, cen) in self.centroids.iter().enumerate() {
+            qr_to_cell.insert(to_axial(cen[0], cen[1]), c);
+        }
+        let center_cell = qr_to_cell.get(&(0, 0)).copied();
+        if let Some(cc) = center_cell {
+            self.volumes[cc] /= 3.0;
+            self.cold_volumes[cc] /= 3.0;
+        }
+        let mut pair_to_face: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        for (idx, f) in self.faces.iter().enumerate() {
+            if let FaceKind::Interior { neighbor, .. } = f.kind {
+                pair_to_face.insert((f.owner.min(neighbor), f.owner.max(neighbor)), idx);
+            }
+        }
+        let mut keep = vec![true; self.faces.len()];
+        let mut double_area_faces = Vec::new();
+        for (f_idx, keep_flag) in keep.iter_mut().enumerate() {
+            let FaceKind::Boundary(_) = self.faces[f_idx].kind else {
+                continue;
+            };
+            let owner = self.faces[f_idx].owner;
+            let oc = self.centroids[owner];
+            let fc = self.faces[f_idx].center_cm;
+            let nbr = to_axial(fc[0] + (fc[0] - oc[0]), fc[1] + (fc[1] - oc[1]));
+            let nbr_ring = hex_ring_of(nbr.0, nbr.1);
+            let is_cut = nbr_ring <= outer_ring && !in_sector120_fundamental(nbr.0, nbr.1);
+            if !is_cut {
+                self.faces[f_idx].kind =
+                    FaceKind::Boundary(BoundaryCond::Albedo(vec![0.0; num_groups]));
+                continue;
+            }
+            if center_cell == Some(owner) {
+                self.faces[f_idx].kind =
+                    FaceKind::Boundary(BoundaryCond::Albedo(vec![1.0; num_groups]));
+                continue;
+            }
+            let Some(canon) = canonical_sector120_coord(nbr.0, nbr.1) else {
+                return Err(SolverErr::InvalidInput(
+                    "C23 sector canonical lookup failed".to_string(),
+                ));
+            };
+            let Some(&target) = qr_to_cell.get(&canon) else {
+                return Err(SolverErr::InvalidInput(format!(
+                    "sector120 periodic partner {canon:?} missing"
+                )));
+            };
+            if owner < target {
+                if let Some(&existing_idx) = pair_to_face.get(&(owner, target)) {
+                    double_area_faces.push(existing_idx);
+                    *keep_flag = false;
+                } else {
+                    let d_own = self.faces[f_idx].d_owner_cm;
+                    self.faces[f_idx].kind = FaceKind::Interior {
+                        neighbor: target,
+                        d_neighbor_cm: d_own,
+                    };
+                    self.cold_face_d_neighbor[f_idx] = Some(self.cold_face_d_owner[f_idx]);
+                }
+            } else {
+                *keep_flag = false;
+            }
+        }
+        for idx in double_area_faces {
+            self.faces[idx].area_cm2 *= 2.0;
+            self.cold_face_areas[idx] *= 2.0;
+        }
+        let mut w = 0_usize;
+        for (i, &keep_flag) in keep.iter().enumerate() {
+            if keep_flag {
+                if w != i {
+                    self.faces.swap(w, i);
+                    self.cold_face_areas.swap(w, i);
+                    self.cold_face_d_owner.swap(w, i);
+                    self.cold_face_d_neighbor.swap(w, i);
+                    self.cold_face_centers.swap(w, i);
+                }
+                w += 1;
+            }
+        }
+        self.faces.truncate(w);
+        self.cold_face_areas.truncate(w);
+        self.cold_face_d_owner.truncate(w);
+        self.cold_face_d_neighbor.truncate(w);
+        self.cold_face_centers.truncate(w);
+        self.validate_topology()
     }
 
     fn validate_hex2d_inputs(
@@ -1150,5 +1520,81 @@ mod tests {
             cross_z < 0.0,
             "VTK_WEDGE bottom face (0,1,2) must be CW (-z normal) for VTK<=9.6, got cross_z={cross_z}"
         );
+    }
+
+    #[test]
+    fn superphenix_307_sector_symmetry_and_919_hex_z_regions() {
+        let coords = hex_sector120_coords(17);
+        assert_eq!(coords.len(), 307);
+        let regs = vec![0_usize; coords.len()];
+        let mut sec = Hex2dMesh::new(
+            &coords,
+            &regs,
+            17.90,
+            HexSubdivision::Hex1,
+            None,
+            BoundaryCond::Albedo(vec![0.0; 2]),
+        )
+        .unwrap();
+        sec.apply_sector120_symmetry_bcs(17, 2).unwrap();
+        let n_refl = sec
+            .faces()
+            .iter()
+            .filter(|f| {
+                matches!(
+                    &f.kind,
+                    FaceKind::Boundary(BoundaryCond::Albedo(a))
+                        if a.first().is_some_and(|&v| (v - 1.0).abs() < 1.0e-12)
+                )
+            })
+            .count();
+        let n_vac = sec
+            .faces()
+            .iter()
+            .filter(|f| {
+                matches!(
+                    &f.kind,
+                    FaceKind::Boundary(BoundaryCond::Albedo(a))
+                        if a.first().is_some_and(|&v| v.abs() < 1.0e-12)
+                )
+            })
+            .count();
+        let reg_vol = 0.5 * 3.0_f64.sqrt() * 17.90 * 17.90;
+        let cc_vol = sec
+            .cell_volumes()
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        assert!((cc_vol - reg_vol / 3.0).abs() < 1.0e-10);
+        // Exact C_3 quotient leaves 4 reflective cut faces on (0,0) and 70 outer R=17 vacuum faces.
+        assert_eq!(
+            n_refl, 4,
+            "expected 4 reflective faces on center hex, got {n_refl}"
+        );
+        assert_eq!(
+            n_vac, 70,
+            "expected 1/3 of 210 outer R=17 faces = 70, got {n_vac}"
+        );
+        sec.apply_expansion(0.01, &[0.0]).unwrap();
+
+        let map = CoreMap::superphenix_919().unwrap();
+        let (z_edges, ax_kinds) = build_superphenix_axial_z_edges(1, 1, 4, 1, 1);
+        assert_eq!(z_edges.len(), 9);
+        assert!((z_edges[8] - 200.0).abs() < 1.0e-12);
+        let reg_lut = SpxRegionIndices {
+            ic_mox: 0,
+            oc_mox: 1,
+            rad_blanket: 2,
+            ax_blanket: 3,
+            scp_abs: 4,
+            scp_foll: 5,
+            sac_abs: 6,
+            dimep_dil: 7,
+            steel_refl: 8,
+            na_plenum: 9,
+        };
+        let regs_3d = build_core_regions_3d(&map, &ax_kinds, 1, 0.5, 0.5, 0.0, reg_lut).unwrap();
+        assert_eq!(regs_3d.len(), 919 * 8);
+        assert!(regs_3d.contains(&4) && regs_3d.contains(&5) && regs_3d.contains(&7));
     }
 }

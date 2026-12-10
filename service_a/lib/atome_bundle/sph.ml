@@ -517,3 +517,65 @@ let sph_from_openmc_statepoint
                in
                Ok tbl))))
 ;;
+
+type pin_recon_table = (string * float array) array
+
+let load_pin_recon_json = load_sph_json
+let write_pin_recon_json = write_sph_json
+
+(** Extracts normalized per-pin power form factors `f_i = R_i / avg(R)` from an OpenMC
+    v18.2 statepoint `<distribcell>` or pin-cell tally, requiring every pin value to be
+    finite and strictly positive. If energy bins are also present (`len = n_pins * G`),
+    group fission rates are summed per pin before normalization. *)
+let extract_pin_form_factors_from_openmc
+  ~h5_path
+  ~tally_id
+  ?(score = Score_name "fission")
+  ~n_pins
+  ()
+  : (float array, string) result
+  =
+  if n_pins <= 0
+  then Error "n_pins must be > 0 for pin form-factor extraction"
+  else (
+    match read_openmc_tally_mean ~h5_path ~tally_id ~score () with
+    | Error _ as e -> e
+    | Ok raw ->
+      let len = Array.length raw in
+      let per_pin_res =
+        if len = n_pins
+        then Ok raw
+        else if len > n_pins && len mod n_pins = 0
+        then (
+          let g = len / n_pins in
+          Ok
+            (Array.init n_pins (fun p ->
+               let acc = ref 0.0 in
+               for grp = 0 to g - 1 do
+                 acc := !acc +. raw.((p * g) + grp)
+               done;
+               !acc)))
+        else
+          Error
+            (Printf.sprintf
+               "OpenMC tally %d length %d is neither n_pins=%d nor a multiple n_pins*G"
+               tally_id
+               len
+               n_pins)
+      in
+      (match per_pin_res with
+       | Error _ as e -> e
+       | Ok rates ->
+         if Array.exists (fun v -> (not (Float.is_finite v)) || v <= 0.0) rates
+         then
+           Error
+             (Printf.sprintf
+                "OpenMC tally %d pin fission rates must be finite and > 0"
+                tally_id)
+         else (
+           let sum = Array.fold_left ( +. ) 0.0 rates in
+           let mean = sum /. float_of_int n_pins in
+           if (not (Float.is_finite mean)) || mean <= 0.0
+           then Error "pin form factor mean must be finite and > 0"
+           else Ok (Array.map (fun r -> r /. mean) rates))))
+;;

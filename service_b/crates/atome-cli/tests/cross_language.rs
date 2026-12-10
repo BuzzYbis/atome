@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use atome_data::SolverErr;
+use atome_data::{AssemblyZone, CoreMap, SolverErr, reconstruct_core_pin_powers};
 use atome_io::load_bundle;
 use atome_kernel::csr::csr_row_range;
 use atome_neutronics::{BondarenkoXsProvider, two_group_kinf};
@@ -381,4 +381,65 @@ fn cross_language_build_from_endf_roundtrip() {
     assert!(xs.d0.iter().all(|&v| v.is_finite() && v > 0.0));
 
     let _ = fs::remove_dir_all(&dir_endf);
+}
+
+#[test]
+fn cross_language_schema_v15_spx_and_117k_pin_recon() {
+    let dir_v15 = unique_temp_dir("spx_v15");
+    run_service_a_emitter("emit-synthetic-spx-v15", &dir_v15);
+
+    let bundle = load_bundle(&dir_v15).expect("load SPX v1.5 bundle");
+    let m = bundle.manifest();
+    assert_eq!(m.schema_version, "1.5.0");
+    assert_eq!(m.num_groups, 33);
+    assert!(bundle.has_pin_form_factors());
+    assert!(bundle.sph_factors().is_some());
+
+    let ic_idx = m.region_ids.iter().position(|r| r == "ic_mox").unwrap();
+    let oc_idx = m.region_ids.iter().position(|r| r == "oc_mox").unwrap();
+    let rb_idx = m
+        .region_ids
+        .iter()
+        .position(|r| r == "rad_blanket")
+        .unwrap();
+    let ic_ff = bundle
+        .pin_form_factors(ic_idx)
+        .expect("271 IC form factors");
+    let oc_ff = bundle
+        .pin_form_factors(oc_idx)
+        .expect("271 OC form factors");
+    let rb_ff = bundle.pin_form_factors(rb_idx).expect("91 RB form factors");
+    assert_eq!(ic_ff.len(), 271);
+    assert_eq!(oc_ff.len(), 271);
+    assert_eq!(rb_ff.len(), 91);
+
+    let map = CoreMap::superphenix_919().expect("919-hex core map");
+    let sa_power_w: Vec<f64> = map
+        .assemblies
+        .iter()
+        .map(|sa| match sa.zone {
+            AssemblyZone::InnerCoreMox => 8.5e6,
+            AssemblyZone::OuterCoreMox => 7.2e6,
+            AssemblyZone::RadialBlanket => 0.35e6,
+            _ => 0.0,
+        })
+        .collect();
+    let tilt: Vec<f64> = map
+        .assemblies
+        .iter()
+        .map(|sa| 0.04 * (atome_kernel::cast::usize_to_f64(sa.ring) / 17.0))
+        .collect();
+
+    let recon = reconstruct_core_pin_powers(&map, &sa_power_w, Some(&tilt), &bundle)
+        .expect("reconstruct 117,493 pin powers");
+    assert_eq!(recon.pin_powers_w.len(), 117_493);
+    assert_eq!(recon.sa_pin_offsets.len(), 920);
+    assert!(
+        recon.max_conservation_rel_err < 1.0e-13,
+        "pin power conservation error too large: {}",
+        recon.max_conservation_rel_err
+    );
+    assert!(recon.global_peak_pin.2 > 0.0);
+
+    let _ = fs::remove_dir_all(&dir_v15);
 }

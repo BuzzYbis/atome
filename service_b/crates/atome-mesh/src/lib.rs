@@ -12,7 +12,10 @@ use atome_kernel::graph::{
 pub mod hex;
 pub mod rz;
 
-pub use hex::{AxialCoord, Hex2dMesh, HexSubdivision, HexZMesh, hex_ring_coords};
+pub use hex::{
+    AxialCoord, AxialZoneKind, Hex2dMesh, HexSubdivision, HexZMesh, SpxRegionIndices,
+    build_core_regions_3d, build_superphenix_axial_z_edges, hex_ring_coords, hex_sector120_coords,
+};
 pub use rz::RzMesh;
 
 /// Human-readable crate identifier returned by CLI diagnostics.

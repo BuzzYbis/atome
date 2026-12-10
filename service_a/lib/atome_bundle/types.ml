@@ -84,5 +84,7 @@ type bundle =
   ; escape_xs : escape_xs_metadata
   ; decay_heat : decay_heat_metadata
   ; sph_factors : (string * float array) array (** optional (region_id, mu_g[G]) *)
+  ; pin_form_factors : (string * float array) array
+  (** optional (region_id, f_pin[N_pin]), mean = 1.0 (Schema v1.5) *)
   ; nuclides : nuclide_data array
   }

@@ -1,7 +1,13 @@
 (library
  (name atome_bundle)
  (public_name atome_service_a.bundle)
- (libraries atome_units atome_endf yojson digestif bigarray)
+ (libraries
+  atome_units
+  atome_endf
+  yojson
+  digestif
+  bigarray
+  stdlib_upstream_compatible)
  (foreign_stubs
   (language c)
   (names hdf5_stubs)

@@ -1,7 +1,7 @@
 //! Pure-Rust publication-grade vector SVG heatmaps for cylindrical `RZ` and unstructured/hexagonal
 //! polygonal 2D reactor cores (`ATOME-REPORT-01` visual verification layer).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -43,6 +43,17 @@ pub struct HeatmapSpec<'a> {
     pub colormap: ColorMap,
     /// Whether to draw subtle dark edges around individual cells/polygons.
     pub show_cell_edges: bool,
+}
+
+/// Configuration and discrete legend for [`write_categorical_polygon_map_svg`].
+#[derive(Clone, Copy, Debug)]
+pub struct CategoricalMapSpec<'a> {
+    /// Plot headings, axis labels, cell outlines, and legend heading (`colorbar_label`).
+    pub heatmap: HeatmapSpec<'a>,
+    /// Discrete `(RGB, label)` legend entries indexed by `categories[cell]`.
+    pub legend: &'a [([u8; 3], &'a str)],
+    /// Optional per-cell region IDs to highlight inter-zone borders (`None` skips borders).
+    pub region_ids: Option<&'a [usize]>,
 }
 
 const VIRIDIS_STOPS: [[u8; 3]; 16] = [
@@ -614,7 +625,9 @@ fn write_polygon_region_interfaces(
     layout: &HeatmapLayout,
     scale: f64,
 ) {
-    let mut edge_owners: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    // Ordered map: interface lines are emitted in a deterministic `(u, v)` order, so repeated
+    // renders of the same core produce byte-identical SVGs.
+    let mut edge_owners: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
     for cell_i in 0..regs.len() {
         let base = cell_i * verts_per_cell;
         let verts = &cell_vertices[base..base + verts_per_cell];
@@ -776,6 +789,269 @@ pub fn write_polygon_heatmap_svg(
     Ok(())
 }
 
+fn write_categorical_axes_and_legend(
+    svg: &mut String,
+    layout: &HeatmapLayout,
+    spec: &CategoricalMapSpec<'_>,
+) {
+    let (px, py, pw, ph) = (layout.px, layout.py, layout.pw, layout.ph);
+    let y_bot = py + ph;
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{px:.2}" y="{py:.2}" width="{pw:.2}" height="{ph:.2}" fill="none" stroke="#0f172a" stroke-width="1.4"/>"##
+    );
+    let (xticks, xlabels) = fit_nice_x_ticks(layout.x_lo, layout.x_hi, pw, TICK_FONT, 6);
+    for (&xt, lbl) in xticks.iter().zip(&xlabels) {
+        let sx = px + pw * ((xt - layout.x_lo) / (layout.x_hi - layout.x_lo));
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{sx:.2}" y1="{y_bot:.2}" x2="{sx:.2}" y2="{t2:.2}" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="{sx:.2}" y="{ty:.2}" text-anchor="middle" font-size="{TICK_FONT:.1}" font-weight="500" fill="#1e293b">{lbl}</text>"##,
+            t2 = y_bot + Y_TICK_LEN,
+            ty = y_bot + 23.0,
+            lbl = render_svg_rich_text(lbl, TICK_FONT),
+        );
+    }
+    for (&yt, lbl) in layout.y_ticks.iter().zip(&layout.y_labels) {
+        let sy = py + ph * (1.0 - (yt - layout.y_lo) / (layout.y_hi - layout.y_lo));
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{x1:.2}" y1="{sy:.2}" x2="{px:.2}" y2="{sy:.2}" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="{tx:.2}" y="{sy:.2}" dy="0.35em" text-anchor="end" font-size="{TICK_FONT:.1}" font-weight="500" fill="#1e293b">{lbl}</text>"##,
+            x1 = px - Y_TICK_LEN,
+            tx = px - Y_TICK_TEXT_PAD,
+            lbl = render_svg_rich_text(lbl, TICK_FONT),
+        );
+    }
+    let x_mid = px + 0.5 * pw;
+    let x_lbl_y = y_bot + 49.0;
+    let y_mid = py + 0.5 * ph;
+    let y_lbl_x = px - Y_TICK_TEXT_PAD - layout.max_y_tick_w - AXIS_LABEL_GAP - 5.0;
+    let x_fs = fit_font_size(spec.heatmap.x_label, AXIS_TITLE_FONT, 14.0, pw + 40.0, true);
+    let y_fs = fit_font_size(spec.heatmap.y_label, AXIS_TITLE_FONT, 14.0, ph + 24.0, true);
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{x_mid:.2}" y="{x_lbl_y:.2}" text-anchor="middle" font-size="{x_fs:.1}" font-weight="600" fill="#0f172a">{xl}</text>
+    <text x="{y_lbl_x:.2}" y="{y_mid:.2}" text-anchor="middle" font-size="{y_fs:.1}" font-weight="600" fill="#0f172a" transform="rotate(-90 {y_lbl_x:.2} {y_mid:.2})">{yl}</text>"##,
+        xl = render_svg_rich_text(spec.heatmap.x_label, x_fs),
+        yl = render_svg_rich_text(spec.heatmap.y_label, y_fs),
+    );
+    let leg_x = px + pw + CB_GAP;
+    let hdr_y = py + 18.0;
+    let hdr_txt = render_svg_rich_text(spec.heatmap.colorbar_label, 16.5);
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{leg_x:.2}" y="{hdr_y:.2}" font-size="16.5" font-weight="700" fill="#0f172a">{hdr_txt}</text>"##
+    );
+    let n_items = spec.legend.len().max(1);
+    let row_step = ((ph - 44.0) / cast::usize_to_f64(n_items)).clamp(24.0, 36.0);
+    for (idx, &(rgb, label)) in spec.legend.iter().enumerate() {
+        let ry = hdr_y + 18.0 + cast::usize_to_f64(idx) * row_step;
+        let fill = hex_color(rgb);
+        let tx = leg_x + 26.0;
+        let ty = ry + 13.0;
+        let lbl = render_svg_rich_text(label, 14.5);
+        let _ = writeln!(
+            svg,
+            r##"    <rect x="{leg_x:.2}" y="{ry:.2}" width="18" height="18" rx="3" fill="{fill}" stroke="#0f172a" stroke-width="0.8"/>
+    <text x="{tx:.2}" y="{ty:.2}" font-size="14.5" font-weight="500" fill="#0f172a">{lbl}</text>"##
+        );
+    }
+    let _ = writeln!(svg, "  </g>\n</svg>");
+}
+
+fn build_categorical_layout(
+    dom: (f64, f64, f64, f64),
+    spec: &CategoricalMapSpec<'_>,
+) -> (HeatmapLayout, f64) {
+    let (dom_x0, dom_x1, dom_y0, dom_y1) = dom;
+    let (y_ticks, y_step) = nice_ticks(dom_y0, dom_y1, 6);
+    let y_labels: Vec<String> = y_ticks
+        .iter()
+        .map(|&y| format_tick_label(y, y_step))
+        .collect();
+    let cb_labels = format_colorbar_ticks(0.0, 1.0);
+    let (left_margin, _, max_y_tick_w, max_cb_tick_w) =
+        compute_horizontal_margins(&y_labels, &cb_labels);
+    let max_leg_w = spec
+        .legend
+        .iter()
+        .map(|&(_, l)| estimate_text_width(l, 14.5, false))
+        .chain(std::iter::once(estimate_text_width(
+            spec.heatmap.colorbar_label,
+            16.5,
+            true,
+        )))
+        .fold(90.0_f64, f64::max);
+    let right_margin = (CB_GAP + 26.0 + max_leg_w + 16.0).ceil();
+    let top_margin = if spec.heatmap.subtitle.is_empty() {
+        TOP_MARGIN_NO_SUB
+    } else {
+        TOP_MARGIN_WITH_SUB
+    };
+    let (max_pw, max_ph) = (540.0_f64, 500.0_f64);
+    let scale = (max_pw / (dom_x1 - dom_x0)).min(max_ph / (dom_y1 - dom_y0));
+    let pw = (dom_x1 - dom_x0) * scale;
+    let ph = (dom_y1 - dom_y0) * scale;
+    let natural_w = (left_margin + pw + right_margin).ceil();
+    let canvas_w = natural_w.max(740.0);
+    let extra_x = 0.5 * (canvas_w - natural_w);
+    let layout = HeatmapLayout {
+        width: cast::f64_to_usize_nonneg(canvas_w),
+        height: cast::f64_to_usize_nonneg((top_margin + ph + BOTTOM_MARGIN).ceil()),
+        px: left_margin + extra_x,
+        py: top_margin,
+        pw,
+        ph,
+        x_lo: dom_x0,
+        x_hi: dom_x1,
+        y_lo: dom_y0,
+        y_hi: dom_y1,
+        v_lo: 0.0,
+        v_hi: 1.0,
+        y_ticks,
+        y_labels,
+        cb_labels,
+        max_y_tick_w,
+        max_cb_tick_w,
+    };
+    (layout, scale)
+}
+
+/// Renders an isotropic 1:1 polygonal 2D core map colored by discrete integer `categories`
+/// (`0..spec.legend.len()`), drawing a clean categorical swatch legend with zero numeric gradient.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` on invalid polygon arrays, empty legend, or out-of-range
+/// category index, or `VizError::Io` on write failure.
+pub fn write_categorical_polygon_map_svg(
+    path: &Path,
+    points_2d: &[[f64; 2]],
+    verts_per_cell: usize,
+    cell_vertices: &[u32],
+    categories: &[usize],
+    spec: &CategoricalMapSpec<'_>,
+) -> Result<(), VizError> {
+    if spec.legend.is_empty() {
+        return Err(VizError::InvalidData(
+            "categorical map requires non-empty legend".to_owned(),
+        ));
+    }
+    let vals_dummy = vec![0.0_f64; categories.len()];
+    let dom = compute_polygon_bounds(
+        points_2d,
+        verts_per_cell,
+        cell_vertices,
+        &vals_dummy,
+        spec.region_ids,
+    )?;
+    if let Some(&bad) = categories.iter().find(|&&c| c >= spec.legend.len()) {
+        return Err(VizError::InvalidData(format!(
+            "category index {bad} >= legend length {}",
+            spec.legend.len()
+        )));
+    }
+    ensure_parent_dir(path)?;
+    let (dom_x0, _, dom_y0, _) = dom;
+    let (layout, scale) = build_categorical_layout(dom, spec);
+    let canvas_w = cast::usize_to_f64(layout.width);
+    let map_x = |x: f64| -> f64 { layout.px + (x - dom_x0) * scale };
+    let map_y = |y: f64| -> f64 { layout.py + layout.ph - (y - dom_y0) * scale };
+    let mut svg = String::with_capacity(categories.len() * 110 + 4096);
+    let title_fs = fit_font_size(
+        spec.heatmap.title,
+        TITLE_FONT,
+        16.0,
+        (canvas_w - 24.0).max(200.0),
+        true,
+    );
+    let _ = writeln!(
+        svg,
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <defs>
+    <clipPath id="clip_cat">
+      <rect x="{px:.2}" y="{py:.2}" width="{pw:.2}" height="{ph:.2}"/>
+    </clipPath>
+  </defs>
+  <rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff"/>
+  <g font-family="{font}" fill="#0f172a">
+    <text x="{cx:.2}" y="28" text-anchor="middle" font-size="{title_fs:.1}" font-weight="700">{title}</text>"##,
+        w = layout.width,
+        h = layout.height,
+        px = layout.px,
+        py = layout.py,
+        pw = layout.pw,
+        ph = layout.ph,
+        font = SVG_FONT_STACK,
+        cx = 0.5 * canvas_w,
+        title = render_svg_rich_text(spec.heatmap.title, title_fs),
+    );
+    if !spec.heatmap.subtitle.is_empty() {
+        let sub_fs = fit_font_size(
+            spec.heatmap.subtitle,
+            SUBTITLE_FONT,
+            13.0,
+            (canvas_w - 24.0).max(200.0),
+            false,
+        );
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{cx:.2}" y="53" text-anchor="middle" font-size="{sub_fs:.1}" font-weight="500" fill="#1e293b">{sub}</text>"##,
+            cx = 0.5 * canvas_w,
+            sub = render_svg_rich_text(spec.heatmap.subtitle, sub_fs),
+        );
+    }
+    let edge_attr = if spec.heatmap.show_cell_edges {
+        r##"stroke="#1e293b" stroke-opacity="0.20" stroke-width="0.40""##
+    } else {
+        r#"stroke-width="0.55""#
+    };
+    let _ = writeln!(
+        svg,
+        r#"    <g clip-path="url(#clip_cat)" {edge_attr} stroke-linejoin="round">"#
+    );
+    let mut pts_buf = String::with_capacity(96);
+    for (cell_i, &cat) in categories.iter().enumerate() {
+        pts_buf.clear();
+        let base = cell_i * verts_per_cell;
+        for (vi, &v_idx) in cell_vertices[base..base + verts_per_cell]
+            .iter()
+            .enumerate()
+        {
+            let [x, y] = points_2d[cast::u32_to_usize(v_idx)];
+            if vi > 0 {
+                pts_buf.push(' ');
+            }
+            let _ = write!(pts_buf, "{:.2},{:.2}", map_x(x), map_y(y));
+        }
+        let fill = hex_color(spec.legend[cat].0);
+        if spec.heatmap.show_cell_edges {
+            let _ = writeln!(svg, r#"      <polygon points="{pts_buf}" fill="{fill}"/>"#);
+        } else {
+            let _ = writeln!(
+                svg,
+                r#"      <polygon points="{pts_buf}" fill="{fill}" stroke="{fill}"/>"#
+            );
+        }
+    }
+    let _ = writeln!(svg, "    </g>");
+    if let Some(regs) = spec.region_ids {
+        write_polygon_region_interfaces(
+            &mut svg,
+            points_2d,
+            verts_per_cell,
+            cell_vertices,
+            regs,
+            &layout,
+            scale,
+        );
+    }
+    write_categorical_axes_and_legend(&mut svg, &layout, spec);
+    fs::write(path, svg)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,6 +1184,28 @@ mod tests {
             !narrow_svg.contains("rotate(-90 22 "),
             "y_label must follow shifted plot frame rather than hardcoded x=22"
         );
+
+        let cat_path = dir.join("cat_zones.svg");
+        let cat_pts = [[0.0, 0.0], [10.0, 0.0], [5.0, 8.66], [15.0, 8.66]];
+        let cat_verts = [0_u32, 1, 2, 1, 3, 2];
+        let cat_spec = CategoricalMapSpec {
+            heatmap: HeatmapSpec {
+                title: "Zone Map",
+                subtitle: "Discrete legend",
+                x_label: "x [cm]",
+                y_label: "y [cm]",
+                colorbar_label: "Core Zone",
+                colormap: ColorMap::Categorical,
+                show_cell_edges: true,
+            },
+            legend: &[([185, 28, 28], "IC MOX"), ([245, 158, 11], "OC MOX")],
+            region_ids: Some(&[0, 1]),
+        };
+        write_categorical_polygon_map_svg(&cat_path, &cat_pts, 3, &cat_verts, &[0, 1], &cat_spec)
+            .expect("cat svg");
+        let cat_svg = fs::read_to_string(&cat_path).expect("read cat svg");
+        assert!(!cat_svg.contains("<linearGradient"));
+        assert!(cat_svg.contains("IC MOX") && cat_svg.contains("OC MOX"));
 
         fs::remove_dir_all(&dir).expect("cleanup fine heatmap temp dir");
     }

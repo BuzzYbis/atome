@@ -198,3 +198,382 @@ let emit_openmc_supercell_xml ~out_dir ~(energy_bounds_ev : float array) =
   with
   | exn -> Error (Printf.sprintf "emit OpenMC XML failed: %s" (Printexc.to_string exn))
 ;;
+
+let ascending_bounds_str energy_bounds_ev =
+  let g = Array.length energy_bounds_ev - 1 in
+  let eb_asc = Array.init (g + 1) (fun k -> energy_bounds_ev.(g - k)) in
+  Array.to_list eb_asc |> List.map (Printf.sprintf "%.8e") |> String.concat " "
+;;
+
+let tier1_spx_materials_xml =
+  {|<?xml version="1.0"?>
+<materials>
+  <material id="1" name="ic_mox">
+    <density units="g/cm3" value="10.42"/>
+    <nuclide name="U235" wo="0.0020"/>
+    <nuclide name="U238" wo="0.7280"/>
+    <nuclide name="Pu239" wo="0.1180"/>
+    <nuclide name="Pu240" wo="0.0320"/>
+    <nuclide name="Pu241" wo="0.0080"/>
+    <nuclide name="O16" wo="0.1120"/>
+  </material>
+  <material id="2" name="oc_mox">
+    <density units="g/cm3" value="10.42"/>
+    <nuclide name="U235" wo="0.0018"/>
+    <nuclide name="U238" wo="0.6902"/>
+    <nuclide name="Pu239" wo="0.1450"/>
+    <nuclide name="Pu240" wo="0.0390"/>
+    <nuclide name="Pu241" wo="0.0110"/>
+    <nuclide name="O16" wo="0.1130"/>
+  </material>
+  <material id="3" name="rad_blanket_uo2">
+    <density units="g/cm3" value="10.55"/>
+    <nuclide name="U235" wo="0.0022"/>
+    <nuclide name="U238" wo="0.8798"/>
+    <nuclide name="O16" wo="0.1180"/>
+  </material>
+  <material id="4" name="sodium">
+    <density units="g/cm3" value="0.832"/>
+    <nuclide name="Na23" ao="1.0"/>
+  </material>
+  <material id="5" name="clad_316ti">
+    <density units="g/cm3" value="7.95"/>
+    <nuclide name="Fe56" wo="0.610"/>
+    <nuclide name="Fe54" wo="0.038"/>
+    <nuclide name="Fe57" wo="0.015"/>
+    <nuclide name="Cr52" wo="0.146"/>
+    <nuclide name="Cr53" wo="0.017"/>
+    <nuclide name="Ni58" wo="0.095"/>
+    <nuclide name="Ni60" wo="0.037"/>
+    <nuclide name="Mo98" wo="0.042"/>
+  </material>
+  <material id="6" name="scp_b4c_90pct">
+    <density units="g/cm3" value="2.38"/>
+    <nuclide name="B10" wo="0.703"/>
+    <nuclide name="B11" wo="0.080"/>
+    <nuclide name="C12" wo="0.2145"/>
+    <nuclide name="C13" wo="0.0025"/>
+  </material>
+  <material id="7" name="dimep_steel">
+    <density units="g/cm3" value="7.85"/>
+    <nuclide name="Fe56" wo="0.640"/>
+    <nuclide name="Cr52" wo="0.170"/>
+    <nuclide name="Ni58" wo="0.120"/>
+    <nuclide name="Na23" wo="0.070"/>
+  </material>
+</materials>
+|}
+;;
+
+let hex_lattice_universes ~n_rings ~univ_id ?(corner_na_uid = None) () =
+  let buf = Buffer.create 512 in
+  (* OpenMC flat-topped hex_lattice outer rings down to center *)
+  for ring = n_rings downto 1 do
+    Buffer.add_string buf "      ";
+    let n_pos = 6 * ring in
+    for p = 0 to n_pos - 1 do
+      let u =
+        match corner_na_uid with
+        | Some na_id when ring = n_rings && p mod ring = 0 -> na_id
+        | _ -> univ_id
+      in
+      Buffer.add_string buf (Printf.sprintf "%d" u);
+      if p + 1 < n_pos then Buffer.add_char buf ' '
+    done;
+    Buffer.add_char buf '\n'
+  done;
+  Buffer.add_string buf (Printf.sprintf "      %d\n" univ_id);
+  Buffer.contents buf
+;;
+
+(** Emits exact-pin hexagonal lattice OpenMC decks (`mox_271`, `rb_91`, `scp_31`) with
+    `<hex_lattice>` and `<distribcell>` pin fission tallies for Tier 1 form factors. *)
+let write_openmc_pin_lattice_decks ~out_dir ~(energy_bounds_ev : float array) =
+  let eb_str = ascending_bounds_str energy_bounds_ev in
+  let emit_pin_bundle
+    ~sub_dir
+    ~pitch_pin
+    ~n_rings
+    ~r_in
+    ~r_fo
+    ~r_ci
+    ~r_co
+    ~fuel_mat_id
+    ~score
+    ~trim_outer_corners
+    =
+    let dir = Filename.concat out_dir sub_dir in
+    mkdir_p_dir dir;
+    write_file (Filename.concat dir "materials.xml") tier1_spx_materials_xml;
+    let bore_surf =
+      if r_in > 0.0
+      then
+        Printf.sprintf
+          "  <surface id=\"1\" type=\"z-cylinder\" coeffs=\"0.0 0.0 %.6f\"/>\n"
+          r_in
+      else ""
+    in
+    let fuel_region = if r_in > 0.0 then "1 -2" else "-2" in
+    let bore_cell =
+      if r_in > 0.0
+      then "  <cell id=\"1\" universe=\"10\" material=\"void\" region=\"-1\"/>\n"
+      else ""
+    in
+    let corner_na_uid = if trim_outer_corners then Some 11 else None in
+    let ulist = hex_lattice_universes ~n_rings ~univ_id:10 ~corner_na_uid () in
+    let geometry_xml =
+      Printf.sprintf
+        {|<?xml version="1.0"?>
+<geometry>
+  <!-- Exact Superphenix pin + helical wire-equivalent bundle geometry -->
+%s  <surface id="2" type="z-cylinder" coeffs="0.0 0.0 %.6f"/>
+  <surface id="3" type="z-cylinder" coeffs="0.0 0.0 %.6f"/>
+  <surface id="4" type="z-cylinder" coeffs="0.0 0.0 %.6f"/>
+  <surface id="10" type="z-cylinder" coeffs="0.0 0.0 8.20"/>
+  <surface id="11" type="z-cylinder" coeffs="0.0 0.0 8.65"/>
+  <surface id="20" type="z-cylinder" coeffs="0.0 0.0 8.95" boundary="reflective"/>
+%s  <cell id="2" universe="10" material="%d" region="%s"/>
+  <cell id="3" universe="10" material="void" region="2 -3"/>
+  <cell id="4" universe="10" material="5" region="3 -4"/>
+  <cell id="5" universe="10" material="4" region="4"/>
+  <cell id="12" universe="11" material="4"/>
+  <hex_lattice id="100" n_rings="%d" orientation="y">
+    <center>0.0 0.0</center>
+    <pitch>%.6f</pitch>
+    <outer>11</outer>
+    <universes>
+%s    </universes>
+  </hex_lattice>
+  <cell id="101" fill="100" region="-10"/>
+  <cell id="102" material="5" region="10 -11"/>
+  <cell id="103" material="4" region="11 -20"/>
+</geometry>
+|}
+        bore_surf
+        r_fo
+        r_ci
+        r_co
+        bore_cell
+        fuel_mat_id
+        fuel_region
+        (n_rings + 1)
+        pitch_pin
+        ulist
+    in
+    let settings_xml =
+      {|<?xml version="1.0"?>
+<settings>
+  <run_mode>eigenvalue</run_mode>
+  <batches>150</batches>
+  <inactive>30</inactive>
+  <particles>100000</particles>
+  <source>
+    <space type="box">
+      <parameters>-8.0 -8.0 -1.0 8.0 8.0 1.0</parameters>
+    </space>
+  </source>
+</settings>
+|}
+    in
+    let tallies_xml =
+      Printf.sprintf
+        {|<?xml version="1.0"?>
+<tallies>
+  <filter id="1" type="distribcell">
+    <bins>2</bins>
+  </filter>
+  <filter id="2" type="energy">
+    <bins>%s</bins>
+  </filter>
+  <tally id="1">
+    <filters>1</filters>
+    <scores>%s</scores>
+  </tally>
+  <tally id="2">
+    <filters>2</filters>
+    <scores>flux total fission absorption nu-fission</scores>
+  </tally>
+</tallies>
+|}
+        eb_str
+        score
+    in
+    write_file (Filename.concat dir "geometry.xml") geometry_xml;
+    write_file (Filename.concat dir "settings.xml") settings_xml;
+    write_file (Filename.concat dir "tallies.xml") tallies_xml
+  in
+  emit_pin_bundle
+    ~sub_dir:"mox_271"
+    ~pitch_pin:0.980
+    ~n_rings:9
+    ~r_in:0.100
+    ~r_fo:0.357
+    ~r_ci:0.3685
+    ~r_co:0.425
+    ~fuel_mat_id:1
+    ~score:"fission"
+    ~trim_outer_corners:false;
+  emit_pin_bundle
+    ~sub_dir:"rb_91"
+    ~pitch_pin:1.690
+    ~n_rings:5
+    ~r_in:0.0
+    ~r_fo:0.718
+    ~r_ci:0.733
+    ~r_co:0.79175
+    ~fuel_mat_id:3
+    ~score:"fission"
+    ~trim_outer_corners:false;
+  emit_pin_bundle
+    ~sub_dir:"scp_31"
+    ~pitch_pin:2.450
+    ~n_rings:3
+    ~r_in:0.0
+    ~r_fo:0.950
+    ~r_ci:0.960
+    ~r_co:1.050
+    ~fuel_mat_id:6
+    ~score:"absorption"
+    ~trim_outer_corners:true
+;;
+
+(** Emits Garcia-Cervantes Fig. 6.20 transversal core-blanket-reflector column OpenMC deck
+    so radial blanket and 316Ti reflector XS capture the true leaking spectrum. *)
+let write_openmc_transversal_column_deck ~out_dir ~(energy_bounds_ev : float array) =
+  let dir = Filename.concat out_dir "transversal_column" in
+  mkdir_p_dir dir;
+  let eb_str = ascending_bounds_str energy_bounds_ev in
+  write_file (Filename.concat dir "materials.xml") tier1_spx_materials_xml;
+  let geometry_xml =
+    {|<?xml version="1.0"?>
+<geometry>
+  <!-- Transversal Superphenix column (Fig. 6.20): IC MOX -> OC MOX -> RB UO2 -> 316Ti Refl -->
+  <surface id="1" type="x-plane" coeffs="0.0" boundary="reflective"/>
+  <surface id="2" type="x-plane" coeffs="88.0"/>
+  <surface id="3" type="x-plane" coeffs="128.0"/>
+  <surface id="4" type="x-plane" coeffs="178.0"/>
+  <surface id="5" type="x-plane" coeffs="232.0" boundary="vacuum"/>
+  <surface id="6" type="y-plane" coeffs="-8.95" boundary="reflective"/>
+  <surface id="7" type="y-plane" coeffs="8.95" boundary="reflective"/>
+  <cell id="10" material="1" region="1 -2 6 -7"/>
+  <cell id="20" material="2" region="2 -3 6 -7"/>
+  <cell id="30" material="3" region="3 -4 6 -7"/>
+  <cell id="40" material="5" region="4 -5 6 -7"/>
+</geometry>
+|}
+  in
+  let settings_xml =
+    {|<?xml version="1.0"?>
+<settings>
+  <run_mode>eigenvalue</run_mode>
+  <batches>120</batches>
+  <inactive>20</inactive>
+  <particles>80000</particles>
+  <source>
+    <space type="box">
+      <parameters>5.0 -8.0 -1.0 120.0 8.0 1.0</parameters>
+    </space>
+  </source>
+</settings>
+|}
+  in
+  let tallies_xml =
+    Printf.sprintf
+      {|<?xml version="1.0"?>
+<tallies>
+  <filter id="1" type="cell">
+    <bins>10 20 30 40</bins>
+  </filter>
+  <filter id="2" type="energy">
+    <bins>%s</bins>
+  </filter>
+  <tally id="1">
+    <filters>1 2</filters>
+    <scores>flux total fission absorption nu-fission</scores>
+  </tally>
+</tallies>
+|}
+      eb_str
+  in
+  write_file (Filename.concat dir "geometry.xml") geometry_xml;
+  write_file (Filename.concat dir "settings.xml") settings_xml;
+  write_file (Filename.concat dir "tallies.xml") tallies_xml
+;;
+
+(** Emits Garcia-Cervantes Fig. 6.27C 7-hex multi-assembly color-set deck for outer
+    curtain SCP (B4C) adjacent to MOX driver fuel and a DIMEP steel diluent assembly. *)
+let write_openmc_scp_dimep_colorset_deck ~out_dir ~(energy_bounds_ev : float array) =
+  let dir = Filename.concat out_dir "scp_dimep_colorset" in
+  mkdir_p_dir dir;
+  let eb_str = ascending_bounds_str energy_bounds_ev in
+  write_file (Filename.concat dir "materials.xml") tier1_spx_materials_xml;
+  let geometry_xml =
+    {|<?xml version="1.0"?>
+<geometry>
+  <!-- 7-hex color-set (Fig. 6.27C): central SCP B4C surrounded by 5 MOX + 1 DIMEP diluent -->
+  <cell id="10" universe="1" material="6"/>
+  <cell id="20" universe="2" material="1"/>
+  <cell id="30" universe="3" material="7"/>
+  <cell id="40" universe="4" material="4"/>
+  <hex_lattice id="200" n_rings="2" orientation="y">
+    <center>0.0 0.0</center>
+    <pitch>17.90</pitch>
+    <outer>4</outer>
+    <universes>
+      2 2 3 2 2 2
+      1
+    </universes>
+  </hex_lattice>
+  <surface id="1" type="z-cylinder" coeffs="0.0 0.0 27.5" boundary="reflective"/>
+  <cell id="201" fill="200" region="-1"/>
+</geometry>
+|}
+  in
+  let settings_xml =
+    {|<?xml version="1.0"?>
+<settings>
+  <run_mode>eigenvalue</run_mode>
+  <batches>150</batches>
+  <inactive>25</inactive>
+  <particles>100000</particles>
+  <source>
+    <space type="box">
+      <parameters>-25.0 -25.0 -1.0 25.0 25.0 1.0</parameters>
+    </space>
+  </source>
+</settings>
+|}
+  in
+  let tallies_xml =
+    Printf.sprintf
+      {|<?xml version="1.0"?>
+<tallies>
+  <filter id="1" type="cell">
+    <bins>10 20 30</bins>
+  </filter>
+  <filter id="2" type="energy">
+    <bins>%s</bins>
+  </filter>
+  <tally id="1">
+    <filters>1 2</filters>
+    <scores>flux total fission absorption nu-fission</scores>
+  </tally>
+</tallies>
+|}
+      eb_str
+  in
+  write_file (Filename.concat dir "geometry.xml") geometry_xml;
+  write_file (Filename.concat dir "settings.xml") settings_xml;
+  write_file (Filename.concat dir "tallies.xml") tallies_xml
+;;
+
+let emit_openmc_tier1_decks ~out_dir ~(energy_bounds_ev : float array) =
+  try
+    write_openmc_pin_lattice_decks ~out_dir ~energy_bounds_ev;
+    write_openmc_transversal_column_deck ~out_dir ~energy_bounds_ev;
+    write_openmc_scp_dimep_colorset_deck ~out_dir ~energy_bounds_ev;
+    Ok ()
+  with
+  | exn ->
+    Error (Printf.sprintf "emit OpenMC Tier 1 decks failed: %s" (Printexc.to_string exn))
+;;

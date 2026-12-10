@@ -3,14 +3,14 @@
 
 #show: spec-doc.with(
   title: [Simulation Verification & #linebreak() Demonstration Report],
-  subtitle: [Milestones M0--M6 · Hex-Z / RZ #SP3 Transport, Adjoint, CRAM-16 Depletion, Liquid-Sodium Multiphysics & Stiff Transients],
+  subtitle: [Milestones M0--M7a · Hex-Z / RZ #SP3 Transport, Adjoint, CRAM-16 Depletion, Multiphysics, Stiff Transients & 919-SA Full-Core Validation],
   doc-id: "ATOME-REPORT-01",
   short-title: "Simulation Verification Report",
-  version: "v1.1",
-  metadata-line: [ATOME-REPORT-01 (v1.1) · Live Simulation Outputs (`atome-cli report-assets`)],
+  version: "v1.2",
+  metadata-line: [ATOME-REPORT-01 (v1.2) · Live Simulation Outputs (`atome-cli report-assets`)],
   authors: ("BuzzY_",),
   abstract: [
-    This report presents reproducible vector visualizations and quantitative observables generated directly by the *Atome* core physics solver (`atome-cli`, Milestones `M0`--`M6`). Every plot and table in Sections 2--6 is compiled directly from pure-Rust SVG/CSV outputs under `docs/results/` covering: (i) 3D Hex-Z and 2D cylindrical `RZ` fixed-source #SP3 transport, (ii) 2-group heterogeneous Hex-Z #SP3 forward criticality, exact discrete adjoint (#keffAdj), kinetics (#beff, #LambdaGen), and $3.0 thin "GW"_"th"$ power density maps, (iii) a 120-EFPD coupled 2-zone MOX core plus depleted $attach("U", tl: 238)$ blanket #SP3 + `CRAM-16` (`IPF`) `LE/QI` depletion and breeding cycle, (iv) coupled multi-channel liquid-sodium thermal-hydraulics (`TDMA` annular/solid pins, Cheng--Todreas + Schad/Lyon--Martinelli closures, Anderson-accelerated steady-state equilibrium), and (v) stiff coupled transients (`PCQM` + 3-stage 5th-order `Radau IIA` PRK + 23-group `ANSI/ANS-5.1` decay heat vs. `Direct BDF-2`, 100-step null conservation, calibrated \$1.15 rod ejection) plus the Superphénix `KGH` stationary feedback benchmark. For a plain-language visual explanation of every diagram, see the companion guide `ATOME-GUIDE-01` (`main_guide.pdf`).
+    This report presents reproducible vector visualizations and quantitative observables generated directly by the *Atome* core physics solver (`atome-cli`, Milestones `M0`--`M7a`). Every plot and table in Sections 2--7 is compiled directly from pure-Rust SVG/CSV outputs under `docs/results/` covering: (i) 3D Hex-Z and 2D cylindrical `RZ` fixed-source #SP3 transport, (ii) 2-group heterogeneous Hex-Z #SP3 forward criticality, exact discrete adjoint (#keffAdj), kinetics (#beff, #LambdaGen), and $3.0 thin "GW"_"th"$ power density maps, (iii) a 120-EFPD coupled 2-zone MOX core plus depleted $attach("U", tl: 238)$ blanket #SP3 + `CRAM-16` (`IPF`) `LE/QI` depletion and breeding cycle, (iv) coupled multi-channel liquid-sodium thermal-hydraulics (`TDMA` annular/solid pins, Cheng--Todreas + Schad/Lyon--Martinelli closures, Anderson-accelerated steady-state equilibrium), (v) stiff coupled transients (`PCQM` + 3-stage 5th-order `Radau IIA` PRK + 23-group `ANSI/ANS-5.1` decay heat vs. `Direct BDF-2`, 100-step null conservation, calibrated \$1.15 rod ejection) plus the Superphénix `KGH` stationary feedback benchmark, and (vi) Milestone `M7a` Tier 1 (`v1.5`) full-core 919-assembly Superphénix 3D validation (`117,493`-pin power reconstruction, `941` explicit `TDMA` pins, 4-zone `MOX` + 3-zone `RB` graded orificing, exact 1/3 sector parity, 11-point `21-SCP` S-curve, `OECD/NEA` 3-core SFR burnup, Superphénix `-25 pcm` `NRI` macro-step relaxation, and Phénix EOL `CRW` `ACLP` comparison). For a plain-language visual explanation of every diagram, see the companion guide `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -24,12 +24,22 @@
 #let th-channels = csv("results/th_demo/channels.csv")
 #let trans-summary = csv("results/transient_demo/transient_summary.csv").at(1)
 #let kgh-summary = csv("results/kgh_bench/kgh_summary.csv").at(1)
+#let m7a-card = csv("results/m7a_scorecard/scorecard.csv").at(1)
+#let spx-summary = csv("results/m7a_scorecard/spx_startup/spx_startup_summary.csv").at(1)
+#let spx-pin-recon = csv("results/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv")
+#let oecd-rows = csv("results/m7a_scorecard/oecd_burnup/oecd_burnup.csv")
+#let oecd-cores = csv("results/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv")
+#let phenix-summary = csv("results/m7a_scorecard/phenix_crw/phenix_crw_summary.csv").at(1)
 #let viz-meta = csv("results/viz_demo/run_meta.csv").at(1)
 #let eigen-meta = csv("results/eigen_demo/run_meta.csv").at(1)
 #let deplete-meta = csv("results/deplete_demo/run_meta.csv").at(1)
 #let th-meta = csv("results/th_demo/run_meta.csv").at(1)
 #let trans-meta = csv("results/transient_demo/run_meta.csv").at(1)
 #let kgh-meta = csv("results/kgh_bench/run_meta.csv").at(1)
+#let spx-meta = csv("results/m7a_scorecard/spx_startup/run_meta.csv").at(1)
+#let oecd-meta = csv("results/m7a_scorecard/oecd_burnup/run_meta.csv").at(1)
+#let phenix-meta = csv("results/m7a_scorecard/phenix_crw/run_meta.csv").at(1)
+#let m7a-meta = csv("results/m7a_scorecard/run_meta.csv").at(1)
 
 #let deplete-n-states = breeding-rows.len() - 1
 #let deplete-stride = if deplete-n-states <= 13 {
@@ -63,7 +73,7 @@
 
 = Solver Milestone Status & Reproducibility
 
-All physics demonstrations reported here run on the pure-Rust simulation pipeline (`service_b/`) verified at Milestones `M0`--`M6`. Quantitative inputs use synthetic 1- and 2-group fast-reactor cross sections for fast regression execution pending full 33-group `JEFF-3.3` + OpenMC SPH data generation on Colab High-RAM CPU. All continuous physical and measured quantities in tables are reported in normalized scientific notation with coherent significant figures (7 significant figures for multiplication factors #keff to resolve sub-pcm reactivity; 5 significant figures for breeding ratio #BR, heavy-metal mass, and reactivity defect; 4 significant figures for kinetics, fluxes, temperatures, pressures, strains, and KGH/transient observables; 3 significant figures for wall-clock timings, RAM capacity, and machine-precision residuals), while exact discrete integers (CPU thread counts, solver iteration/step/rejection counts, and channel indices) remain plain integers.
+All physics demonstrations reported here run on the pure-Rust simulation pipeline (`service_b/`) verified through Milestone `M7a` (Tier 1 `v1.5`). Quantitative inputs use synthetic 1- and 2-group fast-reactor cross sections for fast local regression execution pending full 33-group `JEFF-3.3` + OpenMC `SPH` + pin form-factor bundle generation (`--bundle <dir>`) on Colab High-RAM CPU. All continuous physical and measured quantities in tables are reported in normalized scientific notation with coherent significant figures (7 significant figures for multiplication factors #keff to resolve sub-pcm reactivity; 5 significant figures for breeding ratio #BR, heavy-metal mass, and reactivity defect; 4 significant figures for kinetics, fluxes, temperatures, pressures, strains, and KGH/transient/M7a observables; 3 significant figures for wall-clock timings, RAM capacity, and machine-precision residuals), while exact discrete integers (CPU thread counts, assembly/pin/cell counts, solver iteration/step/rejection counts, and channel indices) remain plain integers.
 
 To regenerate every SVG heatmap, line chart, and CSV table embedded in this document from clean build outputs, run from the repository root:
 
@@ -79,6 +89,7 @@ mkdir -p export && typst compile docs/main_results.typ export/main_results.pdf
   - *`th_demo` (20-ring `RZ` coupled #SP3 + multi-channel liquid-sodium TH):* Coupled `TransportSP3` + `BondarenkoXsProvider` + common-plenum sodium flow-split on $20 times 200$ ($Delta z = 0.5 thin "cm"$, 4,000 cells) + 64-shell (48 MOX + 16 clad) radial `TDMA` pins ($1.0 thin "GW"_"th"$, $5300 thin "kg/s"$) with Verification Mode neutronics + $1.0 times 10^(-5) thin "K"$ Anderson gate, exporting `th_summary.csv`, `channels.csv`, `timeseries.csv`, `run_meta.csv`, $Teff(r, z)$ / $Tcool(r, z)$ heatmaps, radial pin profile, and Anderson vs. Picard convergence.
   - *`transient_demo` (`RZ` stiff coupled #SP3 + TH transients):* Runs (i) a 100-step Verification-mode coupled null transient ($\< 1.0 times 10^(-10)$ power drift) and (ii) a calibrated $+1.15 thin #beff$ super-prompt-critical $1.0 thin "ms"$ rod-ejection excursion over $12.0 thin "ms"$ comparing adaptive `PCQM` (`Radau IIA` 5th-order PRK + 23-group `ANSI/ANS-5.1` decay heat) against `Direct BDF-2` using exact radial-`TDMA` Schur-complement Robin TH coupling, exporting `transient_summary.csv`, synchronized `timeseries.csv`, linear/log power overlays, reactivity, peak thermal trajectories, and `run_meta.csv`.
   - *`kgh_bench` (Superphénix `KGH` stationary feedback benchmark):* Solves 4 coupled Anderson--Picard steady states across the 20-ring Superphénix-scale `RZ` core (nominal $1.0 thin "GW"_"th"$, $+10 thin "K"$ inlet, $-10\%$ coolant flow, $+5\%$ power + flow) with active diagrid, Superphénix preset ($w_"pad" = 0.0$, disabling ACLP flowering per Garcia-Cervantes p. 225 while retaining configurable $w_"pad" > 0$ in the solver for Phénix-class cores), and differential `CRDL` insertion, inverting the exact $3 times 3$ system for $(k, g, h)$ in `kgh_summary.csv` and `run_meta.csv`.
+  - *`m7a_scorecard` (Tier 1 full-core 919-SA Superphénix + international SFR matrix):* Combines full 919-hex 3D `SP3` + `941` explicit `TDMA` pins + `117,493`-pin power reconstruction (`spx_startup/`), `OECD/NEA` 3-core burnup (`oecd_burnup/`), and Superphénix `-25 pcm` `NRI` + Phénix EOL `CRW` `ACLP` transients (`phenix_crw/`), locking `scorecard.json` / `scorecard.csv` to bundle Schema `1.5.0` SHA-256 and `git` provenance.
 ]
 
 #figure(
@@ -91,7 +102,7 @@ mkdir -p export && typst compile docs/main_results.typ export/main_results.pdf
       table.header(
         [*Simulation*], [*Platform*], [*CPU (Threads)*], [*RAM (GiB)*], [*GPU*], [*Backend*], [*Solver (ms)*],
       ),
-      ..for m in (viz-meta, eigen-meta, deplete-meta, th-meta, trans-meta, kgh-meta) {
+      ..for m in (viz-meta, eigen-meta, deplete-meta, th-meta, trans-meta, kgh-meta, spx-meta, oecd-meta, phenix-meta, m7a-meta) {
         (
           [#raw(m.at(0))],
           [#m.at(1)],
@@ -335,7 +346,7 @@ A $20 times 200$ axisymmetric `RZ` Superphénix-scale fast core (4,000 cells: 10
 
 #hw-strip(trans-meta)
 
-Two coupled multiphysics time-domain and stationary perturbation gates validate Milestone `M6` on CPU prior to 3D `Blackwell` GPU deployment: (i) a 100-step Verification-mode coupled null transient starting from $1\/k_0$-normalized critical equilibrium (`IrradiationHistory::Equilibrium`, 23-group `ANSI/ANS-5.1` decay heat), and (ii) a calibrated $+1.15 thin #beff$ super-prompt-critical rod-ejection excursion ($1.0 thin "ms"$ linear central-bank withdrawal over $12.0 thin "ms"$, $P_"th"(0) = 4.00 times 10^7 thin "W"$) cross-checking adaptive `PCQM` (3-stage 5th-order `Radau IIA` PRK micro-stepping, Creusot `C14` macro-step controller) against un-factored `Direct BDF-2`, with exact radial-`TDMA` Schur-complement Robin linearization stabilizing implicit pin--sodium coupling across all time steps (@tab:transient-summary).
+Two coupled multiphysics time-domain and stationary perturbation gates validate Milestone `M6` on CPU prior to 3D `Blackwell` GPU deployment: (i) a 100-step Verification-mode coupled null transient starting from $1\/k_0$-normalized critical equilibrium (`IrradiationHistory::Equilibrium`, 23-group `ANSI/ANS-5.1` decay heat), and (ii) a calibrated $+1.15 thin #beff$ super-prompt-critical rod-ejection excursion ($1.0 thin "ms"$ linear central-bank withdrawal over $12.0 thin "ms"$, $P_"th" (0) = 4.00 times 10^7 thin "W"$) cross-checking adaptive `PCQM` (3-stage 5th-order `Radau IIA` PRK micro-stepping, Creusot `C14` macro-step controller) against un-factored `Direct BDF-2`, with exact radial-`TDMA` Schur-complement Robin linearization stabilizing implicit pin--sodium coupling across all time steps (@tab:transient-summary).
 
 #figure(
   table(
@@ -398,3 +409,127 @@ Four coupled Anderson--Picard steady states on the 20-ring Superphénix-scale `R
   ),
   caption: [3-perturbation `KGH` stationary reactivity feedback coefficients and perturbation shifts from `docs/results/kgh_bench/kgh_summary.csv` compared with Superphénix start-up measurements (Garcia-Cervantes Table 9.7).],
 ) <tab:kgh-summary>
+
+= Full-Core 919-Hex 3D SFR Validation & Pin Power Reconstruction (`m7a-scorecard`)
+
+#hw-strip(m7a-meta)
+
+Milestone `M7a` (Tier 1 `v1.5`) scales *Atome* from 7-hex and 20-ring `RZ` reduced cores to the full canonical 919-assembly Superphénix honeycomb (`data/core_maps/superphenix_919.json`: 190 `IC` MOX, 168 `OC` MOX, 225 `RB` $attach("U", tl: 238)$ blanket, 21 `SCP` main control rods in `6+15` curtains, 3 `SAC` backup shutdown rods, 18 `DIMEP` diluents, and 294 steel reflectors) extruded across a $2.00 thin "m"$ 5-zone axial column (lower/upper plena, $0.30 thin "m"$ lower/upper axial blankets, and $1.00 thin "m"$ active MOX) in 18 axial layers (`16,542` 3D hex-prism cells in standard `m7a-scorecard`; `Tri(1)` 6-triangle/hex refinement verified up to `220,560` 3D cells at 40 layers for `M7b` and `JEFF-3.3` comparisons). Coupled ARO Hot Full Power ($3.00 thin "GW"_"th"$, $16 thin 400 thin "kg/s"$) `TransportSP3` + Anderson-TH drives `941` explicit radial `TDMA` pins (358 average MOX + 358 paired peak MOX + 225 average `RB`) with 4-zone graded fissile MOX (`ASS1`--`ASS4`, $K_"orif" = 10.0\/16.5\/13.5\/38.0$) plus 3-zone graded radial blanket orificing ($K_"orif" = 280\/660\/3400$, matched to `superphenix_919.json`) and reconstructs individual pin powers across all `117,493` fuel and blanket pins via Schema `1.5.0` `/pin_recon` form factors, alongside `Conf1`/`Conf2` isothermal start-up physics, exact $C_3$ $120 degree$ sector (`307`-SA) parity, $K_D = Delta rho \/ ln(T_2 \/ T_1)$, and Na-void diagnostics on the builtin `BUILTIN-SPX-V15-2G` synthetic 2-group bundle (`--bundle <dir>` drops in Colab `JEFF-3.3` ECCO-33 data without code changes) (@tab:m7a-spx-summary, @tab:m7a-pin-recon).
+
+#figure(
+  table(
+    columns: (1.62fr, 1.18fr, 1.20fr),
+    align: (left, right, left),
+    table.header([*Observable*], [*Value*], [*Model / Gate*]),
+    [3D core geometry (SAs / 3D cells / axial)], [#spx-summary.at(0) / #spx-summary.at(1) / #spx-summary.at(2)], [Canonical 919-hex `2.00 m` stack],
+    [Reconstructed pins / Explicit `TDMA` pins], [#spx-summary.at(3) / #spx-summary.at(4)], [`C16`/`C17`-verified indexing],
+    [Start-up #keff (`Conf1` ARO / `Conf2` 40% `SCP`)], [#sci(spx-summary.at(5), sig: 7) / #sci(spx-summary.at(6), sig: 7)], [Synthetic 2-group Schema `1.5.0`],
+    [Adjoint mismatch $abs(keffAdj - #keff)$ (pcm)], [#sci(spx-summary.at(7), sig: 4)], [Gate $< 1.0 times 10^(-4) thin "pcm"$],
+    [1/3 sector (`307`-SA) vs. `919`-SA parity (pcm)], [#sci(spx-summary.at(22), sig: 3)], [Exact $C_3$ quotient $< 1.0 times 10^(-3) thin "pcm"$],
+    [Kinetics (#beff `pcm` / #LambdaGen `s`)], [#sci(spx-summary.at(8), sig: 4) / #sci(spx-summary.at(9), sig: 4)], [Discrete adjoint bilinear weights],
+    [Doppler constant $K_D$ (pcm)], [#sci(spx-summary.at(10), sig: 4)], [$Delta rho \/ ln(T_2\/T_1)$, fuel + $attach("Fe", tl: 56)$ (`2G` XS)],
+    [Na void worth: whole core / `IC` (pcm)], [#sci(spx-summary.at(11), sig: 4, plus: true) / #sci(spx-summary.at(12), sig: 4, plus: true)], [Positive spectral hardening (`2G` XS)],
+    [`21-SCP` full-insertion bank worth (pcm)], [#sci(spx-summary.at(13), sig: 4)], [11-point `S`-curve (`0%..100%`)],
+    [Radial blanket coolant flow share (%)], [#sci(spx-summary.at(15), sig: 3)%], [4-zone MOX + 3-zone `RB` (`5--15%` gate)],
+    [Peak fuel avg / hotspot pin temp. (K)], [#sci(spx-summary.at(16), sig: 4) / #sci(spx-summary.at(17), sig: 4)], [Margin below $3.023 times 10^3 thin "K"$ solidus],
+    [Peak inner clad / max Na outlet temp. (K)], [#sci(spx-summary.at(18), sig: 4) / #sci(spx-summary.at(19), sig: 4)], [Well within 316Ti / Na limits],
+    [TH energy balance / Pin-recon rel. err.], [#sci(spx-summary.at(14), sig: 3) / #sci(spx-summary.at(20), sig: 3)], [Both $< 1.0 times 10^(-12)$],
+  ),
+  caption: [Full-core 919-assembly Superphénix Start-Up Part I and coupled 3D ARO Hot Full Power (`3.00 GWth`) observables from `docs/results/m7a_scorecard/spx_startup/spx_startup_summary.csv`. Discrete assembly, cell, layer, and pin counts are exact integers.],
+) <tab:m7a-spx-summary>
+
+#figure(
+  table(
+    columns: (0.85fr, 0.70fr, 0.85fr, 0.90fr, 1.00fr, 1.00fr, 1.10fr),
+    align: (left, right, right, right, right, right, right),
+    table.header(
+      [*Core Zone*], [*SAs*], [*Pins*], [*Max $F_q$*], [*Peak Pin (kW)*], [*Zone Power (MW)*], [*Max Cons. Err.*],
+    ),
+    ..for i in range(1, spx-pin-recon.len()) {
+      let r = spx-pin-recon.at(i)
+      (
+        [#r.at(0)],
+        [#r.at(1)],
+        [#r.at(2)],
+        [#sci(r.at(3), sig: 5)],
+        [#sci(r.at(4), sig: 4)],
+        [#sci(r.at(5), sig: 5)],
+        [#sci(r.at(6), sig: 3)],
+      )
+    },
+  ),
+  caption: [Tier 1 Schema `1.5.0` pin-power reconstruction inventory, intra-assembly peaking, zone power split, and per-assembly energy conservation across all `117,493` pins from `docs/results/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv`. Assembly and pin counts are exact discrete integers.],
+) <tab:m7a-pin-recon>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results/m7a_scorecard/spx_startup/spx_core_zones.svg", width: 100%),
+    image("results/m7a_scorecard/spx_startup/spx_assembly_power.svg", width: 100%),
+  ),
+  caption: [Canonical 919-assembly Superphénix core map with discrete 7-color categorical legend (left: `IC MOX` (190), `OC MOX` (168), `RB UO2` (225), `SCP` (21), `SAC` (3), `DIMEP` (18), `Refl` (294)) and coupled 3D ARO Hot Full Power assembly distribution (right, showing flattened two-zone `IC`/`OC` MOX radial power matching #sci(spx-pin-recon.at(1).at(4), sig: 4) vs. #sci(spx-pin-recon.at(2).at(4), sig: 4) kW peak pins).],
+) <fig:m7a-core-power>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results/m7a_scorecard/spx_startup/spx_peak_pin_fq.svg", width: 100%),
+    image("results/m7a_scorecard/spx_startup/spx_t_na_outlet.svg", width: 100%),
+  ),
+  caption: [Reconstructed intra-assembly hot-pin peaking factor $F_q$ across all 358 MOX and 225 radial blanket subassemblies (left) and subassembly liquid-sodium outlet temperatures $T_"Na,out"$ under 4-zone graded fissile MOX (`ASS1`--`ASS4`), 3-zone graded `RB` orificing, and 919-channel plenum flow splitting (right).],
+) <fig:m7a-pin-tna>
+
+== Control Rod Worth, `OECD/NEA` Burnup & Phénix EOL `CRW`
+
+Beyond the 3D Superphénix Start-Up Part I core, `m7a-scorecard` runs two international SFR benchmark suites under identical provenance tracking: the `OECD/NEA` SFR 3-core burnup benchmark (`oecd_sfr_bench`, 365-EFPD 24-step `LE/QI` + `CRAM-16`) and the Superphénix `-25 pcm` negative reactivity insertion (`NRI`) + Phénix End-of-Life (`TECDOC-1742`) control-rod withdrawal (`CRW`) transient suite with toggleable above-core load-pad (`ACLP`) flowering $w_"pad"$ (@tab:m7a-oecd-phenix, @fig:m7a-csd-oecd, @fig:m7a-nri-phenix).
+
+#let oecd-boc = oecd-rows.at(1)
+#let oecd-eoc = oecd-rows.last()
+
+#figure(
+  table(
+    columns: (1.50fr, 1.22fr, 1.28fr),
+    align: (left, right, left),
+    table.header([*Observable / Benchmark Core*], [*Value*], [*Cycle Scope / Gate*]),
+    ..for i in range(1, oecd-cores.len()) {
+      let r = oecd-cores.at(i)
+      (
+        [`OECD/NEA` #r.at(0) (#r.at(1))],
+        [#sci(r.at(3), sig: 6) / #sci(r.at(4), sig: 6)],
+        [#sci(r.at(5), sig: 4) pcm · #BR #sci(r.at(6), sig: 4) / #sci(r.at(7), sig: 4)],
+      )
+    },
+    [`OECD/NEA` `Oxide` burnup (`GWd/tHM`)], [#sci(m7a-card.at(13), sig: 4)], [`365 EFPD`, 24 `LE/QI` + `CRAM-16` steps],
+    [Superphénix `-25 pcm` `NRI` max $Delta t_"shape"$ (ms)], [#sci(m7a-card.at(16), sig: 4)], [Gate $>= 5.00 times 10^1 thin "ms"$ (`pcqm_ctrl` C14)],
+    [Phénix `CRW` ($w_"pad" = 0.5$ `ACLP` on)], [#sci(phenix-summary.at(2), sig: 5) $P\/P_0$], [$Delta T_"out" = #sci(phenix-summary.at(4), sig: 4) thin "K"$ · $T_"fuel" = #sci(phenix-summary.at(6), sig: 4) thin "K"$],
+    [Phénix `CRW` ($w_"pad" = 0.0$ `ACLP` off)], [#sci(phenix-summary.at(3), sig: 5) $P\/P_0$], [$Delta T_"out" = #sci(phenix-summary.at(5), sig: 4) thin "K"$ (flowering off)],
+    [Full `m7a-scorecard` end-to-end wall time (s)], [#sci(m7a-card.at(18), sig: 3)], [`919`-SA 3D + 3-core `OECD` + `NRI`/`CRW`],
+  ),
+  caption: [`OECD/NEA` 3-core SFR burnup (`Oxide`, `Carbide`, `Metallic`; `BOC` / `EOC` #keff in Value column) and Superphénix `NRI` / Phénix EOL `CRW` (`160 MW` scaled 49-SA model, `100 cm` bank) observables from `docs/results/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv`, `phenix_crw/phenix_crw_summary.csv`, and `scorecard.csv`.],
+) <tab:m7a-oecd-phenix>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results/m7a_scorecard/spx_startup/spx_csd_scurve.svg", width: 100%),
+    image("results/m7a_scorecard/oecd_burnup/oecd_keff_burnup.svg", width: 100%),
+  ),
+  caption: [Warm-started 11-point `21-SCP` main control-rod bank integral reactivity worth S-curve (left, `0%--100%`, `spx_startup/spx_csd_scurve.svg`) and `OECD/NEA` 365-EFPD 3-core (`Oxide`, `Carbide`, `Metallic`) cycle #keff evolution (right, `oecd_burnup/oecd_keff_burnup.svg`).],
+) <fig:m7a-csd-oecd>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results/m7a_scorecard/phenix_crw/spx_nri_step_relaxation.svg", width: 100%),
+    image("results/m7a_scorecard/phenix_crw/phenix_crw_power_temp.svg", width: 100%),
+  ),
+  caption: [Adaptive `PCQM` macro-step relaxation $Delta t_"shape"$ up to `500 ms` after a `-25 pcm` Superphénix negative reactivity insertion (left) and Phénix EOL control-rod withdrawal relative power with `ACLP` flowering ($w_"pad" = 0.5$, red) vs. disabled `ACLP` ($w_"pad" = 0.0$, dashed blue) (right).],
+) <fig:m7a-nri-phenix>

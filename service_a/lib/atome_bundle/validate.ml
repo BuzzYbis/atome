@@ -108,25 +108,37 @@ let validate_csr label g (m : csr_matrix) =
       check_cols 0)
 ;;
 
-let off_diag_column_sum (m : csr_matrix) src_g =
-  let sum = ref 0.0 in
+module F = Stdlib_upstream_compatible.Float_u
+
+(** Sum of column [src_g] of [m] outside the diagonal, as an unboxed float. Checked
+    [@zero_alloc] by the OxCaml compiler. *)
+let[@zero_alloc] off_diag_column_sum_u (m : csr_matrix) src_g : float# =
+  let mutable sum = F.of_float 0.0 in
   for dst_g = 0 to m.n_rows - 1 do
     if dst_g <> src_g
     then
       for k = m.indptr.(dst_g) to m.indptr.(dst_g + 1) - 1 do
-        if m.indices.(k) = src_g then sum := !sum +. m.values.(k)
+        if m.indices.(k) = src_g then sum <- F.add sum (F.of_float m.values.(k))
       done
   done;
-  !sum
+  sum
 ;;
 
-let diag_entry (m : csr_matrix) g =
-  let v = ref 0.0 in
+(** Diagonal entry [m.(g).(g)] (0.0 when absent; the last stored one if repeated), as an
+    unboxed float. Checked [@zero_alloc]. *)
+let[@zero_alloc] diag_entry_u (m : csr_matrix) g : float# =
+  let mutable v = F.of_float 0.0 in
   for k = m.indptr.(g) to m.indptr.(g + 1) - 1 do
-    if m.indices.(k) = g then v := m.values.(k)
+    if m.indices.(k) = g then v <- F.of_float m.values.(k)
   done;
-  !v
+  v
 ;;
+
+let off_diag_column_sum (m : csr_matrix) src_g =
+  F.to_float (off_diag_column_sum_u m src_g)
+;;
+
+let diag_entry (m : csr_matrix) g = F.to_float (diag_entry_u m g)
 
 let validate_bundle (b : bundle) =
   let eb = b.meta.energy_bounds_ev in
@@ -581,8 +593,48 @@ let validate_bundle (b : bundle) =
               Hashtbl.add seen_sph_regs reg ();
               check_sph (idx + 1)))
         in
+        let seen_pin_regs = Hashtbl.create (max 4 (Array.length b.pin_form_factors)) in
+        let rec check_pin_recon idx =
+          if idx >= Array.length b.pin_form_factors
+          then Ok ()
+          else (
+            let reg, ff = b.pin_form_factors.(idx) in
+            let n_pin = Array.length ff in
+            if Hashtbl.mem seen_pin_regs reg
+            then Error (Printf.sprintf "duplicate pin_recon region '%s'" reg)
+            else if find_index b.meta.region_ids reg = None
+            then
+              Error
+                (Printf.sprintf
+                   "pin_recon region '%s' not found in manifest region_ids"
+                   reg)
+            else if n_pin = 0
+            then Error (Printf.sprintf "pin_recon region '%s' form_factors empty" reg)
+            else if Array.exists (fun v -> (not (Float.is_finite v)) || v <= 0.0) ff
+            then
+              Error
+                (Printf.sprintf
+                   "pin_recon region '%s' factors must be finite and > 0"
+                   reg)
+            else (
+              let sum_ff = Array.fold_left ( +. ) 0.0 ff in
+              let mean_ff = sum_ff /. float_of_int n_pin in
+              if Float.abs (mean_ff -. 1.0) > 1e-9
+              then
+                Error
+                  (Printf.sprintf
+                     "pin_recon region '%s' mean factor %.12g != 1.0"
+                     reg
+                     mean_ff)
+              else (
+                Hashtbl.add seen_pin_regs reg ();
+                check_pin_recon (idx + 1))))
+        in
         (match check_sph 0 with
          | Error _ as e -> e
-         | Ok () -> loop_nucs 0)
+         | Ok () ->
+           (match check_pin_recon 0 with
+            | Error _ as e -> e
+            | Ok () -> loop_nucs 0))
       | _ -> Error "rx_names must contain 'total', 'absorption', 'fission', and 'n2n'"))
 ;;

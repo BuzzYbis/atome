@@ -253,6 +253,7 @@ let make_two_group_analytic () : bundle =
       }
   ; decay_heat = { alpha_h = [| 1.0 |]; lambda_h_s_inv = [| 0.01 |] }
   ; sph_factors = [||]
+  ; pin_form_factors = [||]
   ; nuclides = [| u235; na23 |]
   }
 ;;
@@ -415,6 +416,7 @@ let make_ecco33_smoke () : bundle =
       }
   ; decay_heat = { alpha_h = [| 1.0 |]; lambda_h_s_inv = [| 0.01 |] }
   ; sph_factors = [||]
+  ; pin_form_factors = [||]
   ; nuclides =
       [| make_nuc ~steel:false 92 235 0 235.0439 true
        ; make_nuc ~steel:false 92 238 0 238.0508 true
@@ -498,5 +500,166 @@ let make_b10_absorber_test () : bundle =
       ; hdf5_version = Hdf5.libversion ()
       }
   ; nuclides = [| b10; base.nuclides.(0) |]
+  }
+;;
+
+let make_ring_pin_form_factors ~outer_ring ~slope =
+  let n_pin = (3 * outer_ring * (outer_ring + 1)) + 1 in
+  let raw = Array.make n_pin 1.0 in
+  let idx = ref 1 in
+  for ring = 1 to outer_ring do
+    let len = 6 * ring in
+    let r_frac = float_of_int ring /. float_of_int outer_ring in
+    let val_r = 1.0 +. (slope *. ((r_frac *. r_frac) -. 0.45)) in
+    for pos = 0 to len - 1 do
+      (* Mild azimuthal 6-fold variation near inter-wrapper corner channels *)
+      let corner_mod = if pos mod ring = 0 then 1.008 else 0.998 in
+      raw.(!idx) <- val_r *. corner_mod;
+      incr idx
+    done
+  done;
+  let mean = Array.fold_left ( +. ) 0.0 raw /. float_of_int n_pin in
+  Array.map (fun v -> v /. mean) raw
+;;
+
+(** Schema v1.5 synthetic ECCO-33 Superphenix bundle carrying 10 core regions, B-10
+    absorber + Fe/Cr/Ni resonance shielding + color-set SPH factors + exact 271/91-pin
+    normalized Tier 1 power form factors. *)
+let make_spx_v15_ecco33 () : bundle =
+  let base = make_ecco33_smoke () in
+  let g = 33 in
+  let i_del = Array.length jeff_delayed_lambda in
+  let n_rx = Array.length default_rx_names in
+  let n_rx_ss = Array.length default_rx_ss_names in
+  let n_t = Array.length default_temp_grid in
+  let n_s0 = Array.length default_s0_grid in
+  let make_extra_nuc ~zai ~mass ~fissile ~sig_c_val ~sig_na_val =
+    let sig_t = Array.make g (6.0 +. sig_c_val +. sig_na_val) in
+    let sig_c = Array.make g sig_c_val in
+    let sig_f = Array.init g (fun _ -> if fissile then 2.1 else 0.0) in
+    let sig_na = Array.make g sig_na_val in
+    let sig_n2n = Array.make g 0.0 in
+    let sig_a = Array.init g (fun k -> sig_c.(k) +. sig_f.(k) +. sig_na.(k)) in
+    let sig_inf = Array.make (n_rx * g) 0.0 in
+    for grp = 0 to g - 1 do
+      sig_inf.((0 * g) + grp) <- sig_t.(grp);
+      sig_inf.((1 * g) + grp) <- sig_a.(grp);
+      sig_inf.((2 * g) + grp) <- sig_c.(grp);
+      sig_inf.((3 * g) + grp) <- sig_f.(grp);
+      sig_inf.((6 * g) + grp) <- sig_na.(grp);
+      sig_inf.((7 * g) + grp) <- (if fissile then 2.9 *. sig_f.(grp) else 0.0);
+      sig_inf.((8 * g) + grp) <- sig_a.(grp)
+    done;
+    let off = Array.make (g * g) 0.0 in
+    for src = 0 to g - 2 do
+      off.(((src + 1) * g) + src) <- 0.35
+    done;
+    let s0 =
+      build_s0_csr_with_groupr_closure ~g ~sig_t ~sig_a ~sig_n2n ~off_diag_dense:off
+    in
+    let chi_p = Array.init g (fun grp -> if fissile && grp = 4 then 1.0 else 0.0) in
+    let chi_d = Array.make (i_del * g) 0.0 in
+    let nu_p = Array.init g (fun _ -> if fissile then 2.88 else 0.0) in
+    let nu_d = Array.make (i_del * g) 0.0 in
+    if fissile
+    then
+      for d = 0 to i_del - 1 do
+        chi_d.((d * g) + 6) <- 1.0;
+        for grp = 0 to g - 1 do
+          nu_d.((d * g) + grp) <- 0.02 /. float_of_int i_del
+        done
+      done;
+    { zai =
+        (match
+           Nuclide_id.make ~z:(zai / 10_000) ~a:(zai mod 10_000 / 10) ~isomer:(zai mod 10)
+         with
+         | Ok id -> id
+         | Error msg -> failwith msg)
+    ; atomic_mass_amu = mass
+    ; decay_lambda_s_inv = Units.s_inv 0.0
+    ; lambda_sf_s_inv = Units.s_inv 0.0
+    ; kappa_prompt_ev = Units.ev (if fissile then 200.0e6 else 0.0)
+    ; kappa_decay_ev = Units.ev (if fissile then 9.2e6 else 0.0)
+    ; kappa_capture_ev = Units.ev 6.5e6
+    ; sigma_inf = sig_inf
+    ; f_factors = Array.make (n_rx_ss * n_t * n_s0 * g) 1.0
+    ; scatter_l = [| s0; zero_csr g; zero_csr g; zero_csr g |]
+    ; chi_prompt = chi_p
+    ; chi_delayed = chi_d
+    ; nu_prompt = nu_p
+    ; nu_delayed = nu_d
+    ; decay_branching = { mode_id = [||]; target_zais = [||]; branching_ratios = [||] }
+    ; transmutation_branching =
+        { rx_id = [||]; target_zais = [||]; isomeric_ratios = [||] }
+    ; fission_yields =
+        { incident_energies_ev = [||]
+        ; product_zais = [||]
+        ; indep_yields = [||]
+        ; cum_yields = [||]
+        ; sf_product_zais = [||]
+        ; sf_yields = [||]
+        }
+    }
+  in
+  let region_ids =
+    [| "ic_mox"
+     ; "oc_mox"
+     ; "rad_blanket"
+     ; "ax_blanket"
+     ; "scp_abs"
+     ; "scp_foll"
+     ; "sac_abs"
+     ; "dimep_dil"
+     ; "steel_refl"
+     ; "na_plenum"
+    |]
+  in
+  let n_reg = Array.length region_ids in
+  let scp_sph =
+    Array.init g (fun grp -> 0.84 +. (0.12 *. (1.0 -. (float_of_int grp /. 32.0))))
+  in
+  let sac_sph =
+    Array.init g (fun grp -> 0.86 +. (0.10 *. (1.0 -. (float_of_int grp /. 32.0))))
+  in
+  let o16 =
+    make_extra_nuc
+      ~zai:80160
+      ~mass:15.9949
+      ~fissile:false
+      ~sig_c_val:0.001
+      ~sig_na_val:0.0
+  in
+  let pu241 =
+    make_extra_nuc
+      ~zai:942410
+      ~mass:241.0568
+      ~fissile:true
+      ~sig_c_val:0.35
+      ~sig_na_val:0.0
+  in
+  let b10 =
+    make_extra_nuc
+      ~zai:50100
+      ~mass:10.0129
+      ~fissile:false
+      ~sig_c_val:0.001
+      ~sig_na_val:4.5
+  in
+  { base with
+    meta = { base.meta with library_id = "SYNTHETIC-SPX-ECCO33-V15"; region_ids }
+  ; inv_velocity_s_per_cm = Array.make (n_reg * g) 1.0e-8
+  ; escape_xs =
+      { bell_factor = 1.20
+      ; mean_chord_cm = Array.make n_reg 0.55
+      ; dancoff = Array.make (n_reg * g) 0.30
+      ; sigma_e_cm_inv = Array.make (n_reg * g) 1.20
+      }
+  ; sph_factors = [| "scp_abs", scp_sph; "sac_abs", sac_sph |]
+  ; pin_form_factors =
+      [| "ic_mox", make_ring_pin_form_factors ~outer_ring:9 ~slope:0.06
+       ; "oc_mox", make_ring_pin_form_factors ~outer_ring:9 ~slope:0.10
+       ; "rad_blanket", make_ring_pin_form_factors ~outer_ring:5 ~slope:(-0.22)
+      |]
+  ; nuclides = Array.append base.nuclides [| pu241; o16; b10 |]
   }
 ;;

@@ -111,26 +111,29 @@ let read_mt451_list ~ntw (cards : Endf_record.card array) (idx : int)
                (Array.length cards - idx - 1))
         else (
           let values = Array.make n1 0.0 in
-          let err = ref None in
-          let k = ref 0 in
+          let mutable err = None in
+          let mutable k = 0 in
           for row = 0 to n_cards - 1 do
-            if !err = None
+            if Option.is_none err
             then (
-              let fields = Endf_record.card_floats cards.(idx + 1 + row) in
+              let c = cards.(idx + 1 + row) in
               for col = 0 to 5 do
-                if !k < n1 && !err = None
+                if k < n1 && Option.is_none err
                 then
-                  if !k < ntw
-                  then incr k
+                  if k < ntw
+                  then k <- k + 1
                   else (
-                    match Endf_record.parse_endf_float fields.(col) with
-                    | Ok v ->
-                      values.(!k) <- v;
-                      incr k
-                    | Error msg -> err := Some msg)
+                    match
+                      Endf_record.parse_endf_float_into
+                        (Endf_record.card_field c col)
+                        values
+                        k
+                    with
+                    | None -> k <- k + 1
+                    | Some msg -> err <- Some msg)
               done)
           done;
-          match !err with
+          match err with
           | Some msg -> Error msg
           | None -> Ok ({ Endf_record.head; values }, idx + 1 + n_cards))))
 ;;
@@ -716,6 +719,9 @@ let index_of_max_sigma0 arr =
   !best
 ;;
 
+(** Default warning sink: the message goes to stderr at once (flushed). *)
+let prerr_warning msg = Printf.eprintf "%s%!" msg
+
 (** Merge per-temperature GENDF blocks for one nuclide into [gendf_nuclide].
     Approximations documented per CR-A08 & CR-X01:
     - [sigma_inf] is evaluated at the lowest temperature [sorted.(0)] and highest
@@ -728,7 +734,10 @@ let index_of_max_sigma0 arr =
       convert to s/cm.
     - [chi_prompt] uses MF=6/MT=18 IG=0 spectrum when present, or flux-weighted MF=6/MT=18
       matrix. *)
-let merge_temp_blocks ?(mat_liso = []) (blocks : gendf_temp_block list)
+let merge_temp_blocks
+  ?(mat_liso = [])
+  ?(warn = prerr_warning)
+  (blocks : gendf_temp_block list)
   : (gendf_nuclide, string) result
   =
   match blocks with
@@ -871,21 +880,34 @@ let merge_temp_blocks ?(mat_liso = []) (blocks : gendf_temp_block list)
             sigma_inf.((8 * ng) + g) <- Float.max 0.0 sig_dest;
             sigma_inf.((9 * ng) + g) <- Float.max 0.0 sig_n3n
           done;
-          (* 2. Out-scatter P1 sum at (blk, iz, g) for p1_transport self-shielding *)
-          let s1_outscatter blk iz g =
-            let acc = ref 0.0 in
+          (* 2. Out-scatter P1 sums [iz * G + g] of one block for p1_transport
+             self-shielding, accumulated in a single pass over its non-fission P1 entries.
+             Each sum adds its entries in the same Hashtbl/list order as a per-(iz, g)
+             scan, so the values are bitwise identical at O(entries) instead of O(N_T *
+             N_s0 * G * entries). *)
+          let s1_outscatter_table blk =
+            let tab = Array.make (ns0 * ng) 0.0 in
             Hashtbl.iter
               (fun mt entries ->
                 if not (is_fission_mt mt)
                 then
                   List.iter
-                    (fun e ->
-                      if e.l = 1 && e.iz = iz && Group_idx.to_int_src e.src = g
-                      then acc := !acc +. e.value)
+                    (fun (e : scatter_entry) ->
+                      let g = Group_idx.to_int_src e.src in
+                      if e.l = 1 && e.iz >= 0 && e.iz < ns0 && g >= 0 && g < ng
+                      then (
+                        let k = (e.iz * ng) + g in
+                        tab.(k) <- tab.(k) +. e.value))
                     entries)
               blk.scatter_by_mt;
-            !acc
+            tab
           in
+          let s1_at tab iz g =
+            let k = (iz * ng) + g in
+            if k >= 0 && k < Array.length tab then tab.(k) else 0.0
+          in
+          let s1_ref = s1_outscatter_table ref_blk in
+          let s1_tabs = Array.map s1_outscatter_table sorted in
           let total_p1_or_p0 blk iz g =
             let st1 = get_p1_mt_s0_g blk 1 iz g in
             if st1 > 0.0 then st1 else get_mt_s0_g blk 1 iz g
@@ -893,7 +915,7 @@ let merge_temp_blocks ?(mat_liso = []) (blocks : gendf_temp_block list)
           let sig_tr_inf =
             Array.init ng (fun g ->
               let st = sigma_inf.((0 * ng) + g) in
-              let s1 = s1_outscatter ref_blk iz_inf g in
+              let s1 = s1_at s1_ref iz_inf g in
               let tr = st -. s1 in
               if tr > 0.0 then tr else st)
           in
@@ -937,15 +959,15 @@ let merge_temp_blocks ?(mat_liso = []) (blocks : gendf_temp_block list)
                      is
                      g)
               | _ ->
-                Printf.eprintf
-                  "Warning: GENDF ZAI %d zero threshold sigma for %s at T_idx=%d \
-                   s0_idx=%d g=%d; clamping f=1e-12\n\
-                   %!"
-                  zai_int
-                  rx_name
-                  it
-                  is
-                  g;
+                warn
+                  (Printf.sprintf
+                     "Warning: GENDF ZAI %d zero threshold sigma for %s at T_idx=%d \
+                      s0_idx=%d g=%d; clamping f=1e-12\n"
+                     zai_int
+                     rx_name
+                     it
+                     is
+                     g);
                 Ok 1e-12)
             else (
               let ratio = sig_val /. sig_inf_val in
@@ -966,16 +988,16 @@ let merge_temp_blocks ?(mat_liso = []) (blocks : gendf_temp_block list)
               else (
                 if ratio < 1e-6
                 then
-                  Printf.eprintf
-                    "Warning: GENDF ZAI %d tiny f-factor %.6e for %s at T_idx=%d \
-                     s0_idx=%d g=%d\n\
-                     %!"
-                    zai_int
-                    ratio
-                    rx_name
-                    it
-                    is
-                    g;
+                  warn
+                    (Printf.sprintf
+                       "Warning: GENDF ZAI %d tiny f-factor %.6e for %s at T_idx=%d \
+                        s0_idx=%d g=%d\n"
+                       zai_int
+                       ratio
+                       rx_name
+                       it
+                       is
+                       g);
                 Ok ratio))
           in
           let f_err = ref None in
@@ -999,7 +1021,7 @@ let merge_temp_blocks ?(mat_liso = []) (blocks : gendf_temp_block list)
                       let sf = get_mt_s0_g blk 18 is g in
                       let sel = get_mt_s0_g blk 2 is g in
                       let str =
-                        let cand = total_p1_or_p0 blk is g -. s1_outscatter blk is g in
+                        let cand = total_p1_or_p0 blk is g -. s1_at s1_tabs.(it) is g in
                         if cand > 0.0 then cand else total_p1_or_p0 blk is g
                       in
                       let checks =
@@ -1191,7 +1213,9 @@ let merge_temp_blocks ?(mat_liso = []) (blocks : gendf_temp_block list)
                })))
 ;;
 
-let parse_string ?(mat_liso = []) (s : string) : (gendf_nuclide list, string) result =
+let parse_string ?(mat_liso = []) ?(warn = prerr_warning) (s : string)
+  : (gendf_nuclide list, string) result
+  =
   match Endf_record.read_cards s with
   | Error _ as e -> e
   | Ok cards ->
@@ -1227,13 +1251,13 @@ let parse_string ?(mat_liso = []) (s : string) : (gendf_nuclide list, string) re
        let rec merge_all acc = function
          | [] -> Ok (List.rev acc)
          | (_, blks) :: rest ->
-           (match merge_temp_blocks ~mat_liso blks with
+           (match merge_temp_blocks ~mat_liso ~warn blks with
             | Error _ as e -> e
             | Ok nuc -> merge_all (nuc :: acc) rest)
        in
        merge_all [] pairs)
 ;;
 
-let parse_file ?(mat_liso = []) path =
-  parse_string ~mat_liso (Endf_record.read_file_string path)
+let parse_file ?(mat_liso = []) ?(warn = prerr_warning) path =
+  parse_string ~mat_liso ~warn (Endf_record.read_file_string path)
 ;;

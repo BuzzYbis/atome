@@ -324,6 +324,37 @@ impl FvmTransientSolver {
         Ok(())
     }
 
+    fn eval_radial_strain_from_temps(
+        exp: &TransientExpansionConfig,
+        t_diag_k: f64,
+        t_out_bar_k: f64,
+    ) -> f64 {
+        let alpha_304l = |t: f64| 1.62e-5 + 6.5e-9 * (t - 300.0);
+        let alpha_316ti = |t: f64| 1.294e-5 + 9.354e-9 * t - 3.314e-12 * t * t;
+        alpha_304l(f64::midpoint(t_diag_k, exp.t_in_ref_k)) * (t_diag_k - exp.t_in_ref_k)
+            + exp.w_pad
+                * alpha_316ti(f64::midpoint(t_out_bar_k, exp.t_out_ref_k))
+                * (t_out_bar_k - exp.t_out_ref_k)
+    }
+
+    fn eval_prompt_radial_strain(
+        exp: &TransientExpansionConfig,
+        state: &TransientState,
+        th: &ThField,
+        dt_s: f64,
+    ) -> Result<f64, SolverErr> {
+        if !exp.tau_diagrid_s.is_finite() || exp.tau_diagrid_s <= 0.0 {
+            return Err(SolverErr::InvalidInput(format!(
+                "structural thermal lag tau_diagrid_s={} must be > 0",
+                exp.tau_diagrid_s
+            )));
+        }
+        let (t_in_bar, t_out_bar) = core_plenum_temps_k(th);
+        let r = dt_s / exp.tau_diagrid_s;
+        let t_diag = (state.t_diagrid_k + r * t_in_bar) / (1.0 + r);
+        Ok(Self::eval_radial_strain_from_temps(exp, t_diag, t_out_bar))
+    }
+
     fn update_structural_lags(
         exp: &TransientExpansionConfig,
         state: &mut TransientState,
@@ -345,10 +376,7 @@ impl FvmTransientSolver {
 
         let alpha_304l = |t: f64| 1.62e-5 + 6.5e-9 * (t - 300.0);
         let alpha_316ti = |t: f64| 1.294e-5 + 9.354e-9 * t - 3.314e-12 * t * t;
-        let eps_r = alpha_304l(f64::midpoint(t_diag, exp.t_in_ref_k)) * (t_diag - exp.t_in_ref_k)
-            + exp.w_pad
-                * alpha_316ti(f64::midpoint(t_out_bar, exp.t_out_ref_k))
-                * (t_out_bar - exp.t_out_ref_k);
+        let eps_r = Self::eval_radial_strain_from_temps(exp, t_diag, t_out_bar);
         let dz_struct = exp.l_dl_cm
             * alpha_316ti(f64::midpoint(t_dl, exp.t_out_ref_k))
             * (t_dl - exp.t_out_ref_k)
@@ -458,15 +486,24 @@ impl FvmTransientSolver {
         let mut total_krylov = 0_usize;
 
         for iter_idx in 0..max_picard {
-            if let Some(exp) = self.config.expansion {
+            let eps_r_trial = if let Some(exp) = self.config.expansion {
+                let r_e = Self::eval_prompt_radial_strain(&exp, state, &th_trial, dt_s)?;
                 let ez = vec![eps_z_trial; exp.n_axial_mesh.max(1)];
-                mesh.apply_expansion(state.eps_r, &ez)?;
-            }
+                mesh.apply_expansion(r_e, &ez)?;
+                r_e
+            } else {
+                state.eps_r
+            };
             let z_eff =
                 self.effective_rod_positions(models.bc, eps_z_trial, state.delta_z_cr_struct_cm);
-            let macro_xs = models
-                .xs
-                .evaluate_macro_xs(mesh, &th_trial, &state.n_dens, &z_eff)?;
+            let macro_xs = models.xs.evaluate_macro_xs_with_strains(
+                mesh,
+                &th_trial,
+                &state.n_dens,
+                &z_eff,
+                eps_r_trial,
+                eps_z_trial,
+            )?;
             let op = self.assemble_op(models.neut, mesh, &macro_xs)?;
             let rhs =
                 self.build_space_time_rhs(&op, state, &weights, bdf_coeffs, dt_s, q_ext_next)?;

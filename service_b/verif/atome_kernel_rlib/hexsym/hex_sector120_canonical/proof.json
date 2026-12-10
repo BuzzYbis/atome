@@ -1,0 +1,10 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_hex_coord_in_domain": { "prover": "alt-ergo", "time": 0.018 },
+      "vc_hex_sector120_canonical": { "prover": "alt-ergo", "time": 0.062 },
+      "vc_sector120_contains": { "prover": "alt-ergo", "time": 0.015 }
+    }
+  }
+}

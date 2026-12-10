@@ -225,6 +225,137 @@ let qcheck_zai_bijection =
       | Ok id -> Nuclide_id.z_a_m id = Some (z, a, isomer))
 ;;
 
+(* ENDF/Fortran float fields: optional sign, digits with an optional '.', and an exponent
+   written e/E/d/D or as a bare sign (1.234567+5), padded with blanks; about one in eight
+   fields gets a junk character so the error paths are exercised too. *)
+let gen_endf_float_field =
+  let open QCheck.Gen in
+  let digits lo hi = string_size ~gen:(char_range '0' '9') (int_range lo hi) in
+  let* sign = oneof_list [ ""; "-"; "+" ] in
+  let* int_part = digits 0 4 in
+  let* frac = option (digits 0 16) in
+  let* exp =
+    oneof
+      [ return ""
+      ; map2 (fun s d -> s ^ d) (oneof_list [ "+"; "-" ]) (digits 1 3)
+      ; map3
+          (fun m s d -> m ^ s ^ d)
+          (oneof_list [ "e"; "E"; "d"; "D" ])
+          (oneof_list [ ""; "+"; "-" ])
+          (digits 0 3)
+      ]
+  in
+  let core =
+    sign
+    ^ int_part
+    ^ (match frac with
+       | None -> ""
+       | Some f -> "." ^ f)
+    ^ exp
+  in
+  let* core =
+    oneof_weighted
+      [ 7, return core
+      ; ( 1
+        , map2
+            (fun pos c ->
+              let k = if core = "" then 0 else pos mod (String.length core + 1) in
+              String.sub core 0 k
+              ^ String.make 1 c
+              ^ String.sub core k (String.length core - k))
+            nat
+            (oneof_list [ ' '; '.'; 'x'; '_'; '\t'; '+'; 'e' ]) )
+      ]
+  in
+  let* left = int_range 0 4 in
+  let* right = int_range 0 2 in
+  return (String.make left ' ' ^ core ^ String.make right ' ')
+;;
+
+let qcheck_endf_float_fast_path_matches_reference =
+  QCheck.Test.make
+    ~count:5000
+    ~name:"parse_endf_float fast path = float_of_string reference (bitwise, same errors)"
+    (QCheck.make ~print:(Printf.sprintf "%S") gen_endf_float_field)
+    (fun raw ->
+      match
+        Endf_record.parse_endf_float raw, Endf_record.parse_endf_float_reference raw
+      with
+      | Ok a, Ok b -> Int64.equal (Int64.bits_of_float a) (Int64.bits_of_float b)
+      | Error a, Error b -> String.equal a b
+      | _ -> false)
+;;
+
+let qcheck_endf_float_store_matches_parse =
+  QCheck.Test.make
+    ~count:3000
+    ~name:"parse_endf_float_into stores exactly parse_endf_float's bits"
+    (QCheck.make ~print:(Printf.sprintf "%S") gen_endf_float_field)
+    (fun raw ->
+      let dst = [| Float.nan; 7.0 |] in
+      match
+        Endf_record.parse_endf_float_into raw dst 1, Endf_record.parse_endf_float raw
+      with
+      | None, Ok v ->
+        Int64.equal (Int64.bits_of_float dst.(1)) (Int64.bits_of_float v)
+        && Float.is_nan dst.(0)
+      | Some a, Error b -> String.equal a b && Float.equal dst.(1) 7.0
+      | _ -> false)
+;;
+
+(* Tapes mixing 80-column cards (some with a CR), short cards, blank lines and cards whose
+   MAT/MF/MT columns hold junk; the in-place scanner must match the per-line reference. *)
+let gen_endf_tape =
+  let open QCheck.Gen in
+  let printable = char_range ' ' '~' in
+  let num w =
+    map
+      (fun v -> Printf.sprintf "%*d" w v)
+      (int_range 0 (int_of_float (10. ** float_of_int w) - 1))
+  in
+  let card =
+    let* body = string_size ~gen:printable (return 66) in
+    let* mat = oneof_weighted [ 9, num 4; 1, string_size ~gen:printable (return 4) ] in
+    let* mf = num 2 in
+    let* mt = num 3 in
+    let* seq = num 5 in
+    let* cr = oneof_weighted [ 4, return ""; 1, return "\r" ] in
+    return (body ^ mat ^ mf ^ mt ^ seq ^ cr)
+  in
+  let line =
+    oneof_weighted
+      [ 8, card
+      ; 1, string_size ~gen:printable (int_range 0 79)
+      ; 1, string_size ~gen:(oneof_list [ ' '; '\t'; '\r' ]) (int_range 0 6)
+      ]
+  in
+  let* lines = list_size (int_range 0 25) line in
+  let* trailing = bool in
+  return (String.concat "\n" lines ^ if trailing then "\n" else "")
+;;
+
+let reference_read_cards text =
+  let rec loop acc = function
+    | [] -> Ok (Array.of_list (List.rev acc))
+    | line :: rest ->
+      if String.trim line = ""
+      then loop acc rest
+      else (
+        match Endf_record.parse_card line with
+        | Ok c -> loop (c :: acc) rest
+        | Error _ as e -> e)
+  in
+  loop [] (String.split_on_char '\n' text)
+;;
+
+let qcheck_read_cards_matches_line_reference =
+  QCheck.Test.make
+    ~count:2000
+    ~name:"in-place read_cards = split-lines parse_card reference"
+    (QCheck.make ~print:(Printf.sprintf "%S") gen_endf_tape)
+    (fun text -> Endf_record.read_cards text = reference_read_cards text)
+;;
+
 let find_fixture rel_path =
   let candidates =
     [ Filename.concat "fixtures" rel_path; Filename.concat "test/fixtures" rel_path ]
@@ -1090,6 +1221,171 @@ let test_ecco33_steel_self_shielding () =
     [ 260560; 240520; 280580 ]
 ;;
 
+let test_schema_v15_pin_recon_and_tier1_decks () =
+  let open Atome_bundle in
+  let b = Synthetic.make_spx_v15_ecco33 () in
+  (match Validate.validate_bundle b with
+   | Ok () -> ()
+   | Error msg -> Alcotest.fail ("spx v1.5 bundle invalid: " ^ msg));
+  (* Negative validation: mean != 1.0 or unknown region rejected *)
+  let bad_mean = { b with pin_form_factors = [| "ic_mox", Array.make 271 1.05 |] } in
+  Alcotest.(check bool)
+    "non-unit mean pin_form_factors rejected"
+    true
+    (Result.is_error (Validate.validate_bundle bad_mean));
+  let bad_reg =
+    { b with pin_form_factors = [| "nonexistent_reg", Array.make 91 1.0 |] }
+  in
+  Alcotest.(check bool)
+    "unknown region pin_form_factors rejected"
+    true
+    (Result.is_error (Validate.validate_bundle bad_reg));
+  let tmp_v15 = Filename.concat (Filename.get_temp_dir_name ()) "atome_spx_v15_test" in
+  cleanup_bundle_dir tmp_v15;
+  (match Writer.write_bundle ~out_dir:tmp_v15 b with
+   | Error msg -> Alcotest.fail ("write spx v1.5 failed: " ^ msg)
+   | Ok _ ->
+     let mj = Yojson.Safe.from_file (Filename.concat tmp_v15 "manifest.json") in
+     Alcotest.(check string)
+       "schema_version bumped to 1.5.0"
+       "1.5.0"
+       Yojson.Safe.Util.(member "schema_version" mj |> to_string);
+     Hdf5.with_readonly_file (Filename.concat tmp_v15 "bundle.h5") (fun fid ->
+       Alcotest.(check bool)
+         "/pin_recon/ic_mox/form_factors present"
+         true
+         (Hdf5.exists fid "/pin_recon/ic_mox/form_factors");
+       let ic_ff = Hdf5.read_f64_flat fid "/pin_recon/ic_mox/form_factors" in
+       Alcotest.(check int) "ic_mox has 271 pin form factors" 271 (Array.length ic_ff);
+       let mean = Array.fold_left ( +. ) 0.0 ic_ff /. 271.0 in
+       Alcotest.(check (float 1e-12)) "ic_mox pin form factor mean = 1.0" 1.0 mean;
+       let rb_ff = Hdf5.read_f64_flat fid "/pin_recon/rad_blanket/form_factors" in
+       Alcotest.(check int) "rad_blanket has 91 pin form factors" 91 (Array.length rb_ff));
+     cleanup_bundle_dir tmp_v15);
+  (* Pin form factor extraction from synthetic OpenMC statepoint (271 bins) *)
+  let sp_h5 = Filename.temp_file "openmc_pin271_" ".h5" in
+  Fun.protect
+    ~finally:(fun () ->
+      try Sys.remove sp_h5 with
+      | _ -> ())
+    (fun () ->
+      Hdf5.with_new_file sp_h5 (fun fid ->
+        Hdf5.write_i32_scalar fid "/tallies/tally 1/n_realizations" 50;
+        Hdf5.write_strings fid "/tallies/tally 1/score_bins" [| 1 |] [| "fission" |];
+        Hdf5.write_i32 fid "/tallies/tally 1/filters" [| 1 |] [| 1 |];
+        Hdf5.write_strings fid "/tallies/filters/filter 1/type" [||] [| "distribcell" |];
+        Hdf5.write_i32_scalar fid "/tallies/filters/filter 1/n_bins" 271;
+        let res = Array.make (271 * 1 * 2) 0.0 in
+        for p = 0 to 270 do
+          let v = 10.0 +. (0.05 *. float_of_int (p mod 19)) in
+          res.(p * 2) <- v *. 50.0;
+          res.((p * 2) + 1) <- (v *. 50.0) ** 2.0
+        done;
+        Hdf5.write_f64 fid "/tallies/tally 1/results" [| 271; 1; 2 |] res);
+      match
+        Sph.extract_pin_form_factors_from_openmc ~h5_path:sp_h5 ~tally_id:1 ~n_pins:271 ()
+      with
+      | Error msg -> Alcotest.fail ("pin form extraction failed: " ^ msg)
+      | Ok ff ->
+        Alcotest.(check int) "extracted 271 pin factors" 271 (Array.length ff);
+        let m = Array.fold_left ( +. ) 0.0 ff /. 271.0 in
+        Alcotest.(check (float 1e-12)) "extracted pin factors mean = 1.0" 1.0 m);
+  (* Tier 1 OpenMC XML decks: exact pin lattices + transversal column + SCP+DIMEP
+     color-set *)
+  let t1_dir = Filename.concat (Filename.get_temp_dir_name ()) "atome_tier1_xml_test" in
+  match
+    External_decks.emit_openmc_tier1_decks
+      ~out_dir:t1_dir
+      ~energy_bounds_ev:Synthetic.ecco33_bounds_ev
+  with
+  | Error msg -> Alcotest.fail msg
+  | Ok () ->
+    let mox_geom = read_all_file (Filename.concat t1_dir "mox_271/geometry.xml") in
+    let mox_tal = read_all_file (Filename.concat t1_dir "mox_271/tallies.xml") in
+    let scp_geom = read_all_file (Filename.concat t1_dir "scp_31/geometry.xml") in
+    let cs_geom =
+      read_all_file (Filename.concat t1_dir "scp_dimep_colorset/geometry.xml")
+    in
+    let tr_geom =
+      read_all_file (Filename.concat t1_dir "transversal_column/geometry.xml")
+    in
+    Alcotest.(check bool)
+      "Tier 1 OpenMC XMLs contain hex_lattice, distribcell, DIMEP color-set, transversal \
+       column"
+      true
+      (contains_substring ~needle:"<hex_lattice" mox_geom
+       && contains_substring ~needle:"type=\"distribcell\"" mox_tal
+       && contains_substring ~needle:"n_rings=\"4\"" scp_geom
+       && contains_substring ~needle:"DIMEP" cs_geom
+       && contains_substring ~needle:"Fig. 6.20" tr_geom)
+;;
+
+(* Portable worker functions for the [Par] tests (top level, no captured mutable state). *)
+let par_busy_square (x : string) =
+  let n = int_of_string x in
+  let acc = ref 0 in
+  for i = 1 to n mod 7 * 20_000 do
+    acc := (!acc + i) land 0xffff
+  done;
+  ignore (Sys.opaque_identity !acc);
+  n * n
+;;
+
+let par_fail_on_13 (x : string) = if x = "13" then failwith "boom 13" else String.length x
+
+let test_par_map_deterministic_and_exceptions () =
+  let inputs = List.init 97 string_of_int in
+  let xs = Iarray.of_list inputs in
+  let res, main_v =
+    Atome_bundle.Par.map_with_main ~domains:4 par_busy_square xs ~main:(fun () -> 42)
+  in
+  Alcotest.(check int) "main result" 42 main_v;
+  Array.iteri
+    (fun i r ->
+      match r with
+      | Ok v -> Alcotest.(check int) (Printf.sprintf "item %d in order" i) (i * i) v
+      | Error e -> Alcotest.fail (Printexc.to_string e))
+    res;
+  let seq, () =
+    Atome_bundle.Par.map_with_main ~domains:1 par_busy_square xs ~main:ignore
+  in
+  Alcotest.(check bool) "domains=1 equals parallel" true (seq = res);
+  let res2, () =
+    Atome_bundle.Par.map_with_main ~domains:3 par_fail_on_13 xs ~main:ignore
+  in
+  (match res2.(13) with
+   | Error (Failure m) -> Alcotest.(check string) "captured exception" "boom 13" m
+   | _ -> Alcotest.fail "exception of item 13 not captured");
+  Alcotest.(check bool)
+    "other items unaffected"
+    true
+    (res2.(12) = Ok 2 && res2.(14) = Ok 2);
+  match
+    Atome_bundle.Par.map_with_main ~domains:4 par_busy_square xs ~main:(fun () ->
+      failwith "main failed")
+  with
+  | _ -> Alcotest.fail "main exception swallowed"
+  | exception Failure m ->
+    Alcotest.(check string) "main exception re-raised" "main failed" m
+;;
+
+let par_parse_fixture_gendf (path : string) = Gendf.parse_file ~warn:ignore path
+
+let test_par_gendf_matches_sequential () =
+  let path = find_fixture "mini_4g.gendf" in
+  let xs = Iarray.of_list (List.init 6 (fun _ -> path)) in
+  let par, () =
+    Atome_bundle.Par.map_with_main ~domains:4 par_parse_fixture_gendf xs ~main:ignore
+  in
+  let seq = Gendf.parse_file ~warn:ignore path in
+  Array.iter
+    (fun r ->
+      match r, seq with
+      | Ok (Ok a), Ok b -> Alcotest.(check bool) "parallel parse = sequential" true (a = b)
+      | _ -> Alcotest.fail "fixture parse failed")
+    par
+;;
+
 let () =
   Alcotest.run
     "atome_service_a"
@@ -1132,12 +1428,29 @@ let () =
             "sph_fixed_point_absorbing_supercell"
             `Quick
             test_sph_fixed_point_absorbing_supercell
+        ; Alcotest.test_case
+            "schema_v15_pin_recon_and_tier1_decks"
+            `Quick
+            test_schema_v15_pin_recon_and_tier1_decks
         ] )
     ; ( "properties"
       , [ QCheck_alcotest.to_alcotest qcheck_units_scaling_bilinear
         ; QCheck_alcotest.to_alcotest qcheck_zai_bijection
         ; QCheck_alcotest.to_alcotest qcheck_five_service_a_invariants
         ; QCheck_alcotest.to_alcotest qcheck_negative_validation_cases
+        ; QCheck_alcotest.to_alcotest qcheck_endf_float_fast_path_matches_reference
+        ; QCheck_alcotest.to_alcotest qcheck_read_cards_matches_line_reference
+        ; QCheck_alcotest.to_alcotest qcheck_endf_float_store_matches_parse
+        ] )
+    ; ( "oxcaml_parallel"
+      , [ Alcotest.test_case
+            "par_map_deterministic_and_exceptions"
+            `Quick
+            test_par_map_deterministic_and_exceptions
+        ; Alcotest.test_case
+            "par_gendf_matches_sequential"
+            `Quick
+            test_par_gendf_matches_sequential
         ] )
     ]
 ;;

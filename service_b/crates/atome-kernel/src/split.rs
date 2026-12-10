@@ -1,7 +1,7 @@
 //! Creusot-verified strict lower/upper row splits of diagonal-free sparse patterns (Milestone 7
 //! preparation, C18).
 //!
-//! Scope: `C18` proves that [`validate_strict_split`] is equivalent to [`strict_split_valid`]: a
+//! Scope: `C18` proves that [`validate_strict_split`] is equivalent to `strict_split_valid`: a
 //! square CSR pattern whose every row `r` is split at `mid[r]` into columns `< r`
 //! (`indptr[r]..mid[r]`) and columns `> r` (`mid[r]..indptr[r + 1]`), with no diagonal entry.
 //! This is the layout the compact `SP3` `SpMV` streams in lower / diagonal / upper order and the
@@ -36,7 +36,7 @@ pub fn strict_split_valid(n: Int, indptr: Seq<u32>, indices: Seq<u32>, mid: Seq<
 }
 
 /// Validates a strict lower/upper split in `O(n + nnz)` and proves the result equals
-/// [`strict_split_valid`].
+/// `strict_split_valid`.
 #[requires(n@ < usize::MAX@)]
 #[requires(n@ <= u32::MAX@)]
 #[ensures(result == strict_split_valid(n@, indptr@, indices@, mid@))]

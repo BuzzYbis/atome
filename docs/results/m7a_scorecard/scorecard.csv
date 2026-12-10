@@ -1,0 +1,2 @@
+schema,bundle_sha256,spx_n_sa,spx_pins_recon,spx_tdma_pins,spx_k_conf1,spx_k_conf2,spx_adj_pcm,spx_sector120_pcm,spx_doppler_kd_pcm,spx_na_void_ic_pcm,spx_csd_worth_pcm,spx_rb_flow_pct,oecd_bu_gwd_thm,oecd_br_boc,oecd_delta_rho_pcm,spx_nri_max_dt_ms,phenix_aclp_peak_rel,total_wall_s
+1.5.0,builtin-spx-v15-2g,919,117493,941,0.99765296,0.98773302,1.407e-5,7.562e-6,-3921.89,3542.10,-2688.53,7.82,34.568,1.06008,-13450.43,500.00,1.43060,5.154

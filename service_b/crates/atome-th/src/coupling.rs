@@ -3,12 +3,15 @@
 
 use std::time::Instant;
 
-use atome_data::{CoreBoundaryInputs, JPerKg, Kelvin, KgPerS, Pascal, SolverErr, ThField};
+use atome_data::{
+    AssemblyZone, CoreBoundaryInputs, CoreMap, JPerKg, Kelvin, KgPerS, Pascal, SolverErr, ThField,
+};
 use atome_kernel::anderson::{
     anderson_col_offset, anderson_depth, anderson_ring_col, anderson_ring_push,
 };
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::channel::check_boiling_alarm_f64;
+use atome_kernel::hexgeom::prism_cell_decode;
 
 use crate::channel::{
     ChannelEnergySolution, ChannelHydraulics, FlowSplitMode, channel_pressure_and_boiling,
@@ -1447,6 +1450,35 @@ impl ThSpatialMapper {
         })
     }
 
+    /// Builds an exact 3D spatial mapper for an extruded `HexZMesh` using Creusot `C17`
+    /// [`prism_cell_decode`], mapping cell `(layer, hex, sub)` to `(channel = hex, axial = layer)`.
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if any dimension is zero or cell count overflows `usize`.
+    pub fn from_hex_z_mesh(
+        n_hex: usize,
+        cells_per_hex: usize,
+        n_z: usize,
+    ) -> Result<Self, SolverErr> {
+        if n_hex == 0 || cells_per_hex == 0 || n_z == 0 {
+            return Err(SolverErr::InvalidInput(
+                "HexZ spatial mapper requires n_hex > 0, cells_per_hex > 0, n_z > 0".to_string(),
+            ));
+        }
+        let n_cells = n_z
+            .checked_mul(n_hex)
+            .and_then(|v| v.checked_mul(cells_per_hex))
+            .ok_or_else(|| SolverErr::InvalidInput("HexZ cell count overflow".to_string()))?;
+        let mut cell_to_ch = Vec::with_capacity(n_cells);
+        let mut cell_to_ax = Vec::with_capacity(n_cells);
+        for cell in 0..n_cells {
+            let (layer, hex, _sub) = prism_cell_decode(cell, n_hex, cells_per_hex);
+            cell_to_ch.push(hex);
+            cell_to_ax.push(layer);
+        }
+        Self::try_new_3d(n_hex, n_z, cell_to_ch, cell_to_ax)
+    }
+
     /// Builds a 2D `Hex2D` mapper expanding each assembly's power axially via `axial_weights`.
     ///
     /// # Errors
@@ -1560,6 +1592,297 @@ impl ThSpatialMapper {
 
         Ok((t_eff_cells, t_na_cells, rho_na_cells))
     }
+}
+
+/// Returns canonical Superphénix inlet orifice pressure-loss coefficient `K_orif` for
+/// orifice zone `0..=9`, implementing 4-zone graded fissile MOX (`0..=3`, `ASS1--ASS4`) plus
+/// 3-zone graded radial blanket gagging (`4..=6`) matching Garcia-Cervantes Table 8.1.
+#[must_use]
+pub const fn spx_orifice_loss_k(orifice_zone: usize) -> f64 {
+    match orifice_zone {
+        0 => 10.0,    // Inner Core MOX zone 1 (ASS1, rings 0..=3)
+        1 => 16.5,    // Inner Core MOX zone 2 (ASS2, rings 4..=8)
+        2 => 13.5,    // Outer Core MOX zone 3 (ASS3, rings 9..=10, enrichment peak)
+        3 => 38.0,    // Outer Core MOX zone 4 (ASS4, ring 11 + ring-12 flat edge)
+        4 => 280.0,   // Radial Blanket inner ring (ring 12)
+        5 => 660.0,   // Radial Blanket middle ring (ring 13)
+        6 => 3_400.0, // Radial Blanket outer ring (ring 14)
+        7 => 1_800.0, // Control rod follower bypass (SCP / SAC)
+        8 => 3_000.0, // Steel diluent bypass (DIMEP)
+        _ => 7_500.0, // Peripheral 316Ti steel reflector bypass
+    }
+}
+
+/// Summary of Tier 1 explicit radial TDMA pin temperatures across average (`583` SAs) and paired
+/// hot/peak MOX pins (`+358` pins = `941` total explicit TDMA pins in the full 919-SA core).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeakPinSummary {
+    /// Count of representative average fuel/blanket SA pins (`358 MOX + 225 RB = 583` full core).
+    pub n_avg_fuel_pins_solved: usize,
+    /// Count of extra paired hot/peak MOX pins solved (`358` full core -> `941` total).
+    pub n_peak_mox_pins_solved: usize,
+    /// Total explicit radial TDMA pins evaluated (`n_avg_fuel_pins_solved + n_peak_mox_pins_solved`).
+    pub total_tdma_pins_solved: usize,
+    /// Per-channel peak fuel centerline temperature `[K]` from the average pin (`0.0` for bypass).
+    pub t_fuel_avg_max_k: Vec<f64>,
+    /// Per-channel peak fuel centerline temperature `[K]` from the paired peak pin (`t_fuel_avg` if unpeaked).
+    pub t_fuel_peak_max_k: Vec<f64>,
+    /// Per-channel peak inner cladding temperature `[K]` from the paired peak pin.
+    pub t_clad_inner_peak_max_k: Vec<f64>,
+    /// Per-channel peak outer cladding temperature `[K]` from the paired peak pin.
+    pub t_clad_outer_peak_max_k: Vec<f64>,
+    /// Global maximum average-pin fuel temperature `[K]`.
+    pub global_t_fuel_avg_k: f64,
+    /// Global maximum peak-pin fuel temperature `[K]`.
+    pub global_t_fuel_peak_k: f64,
+    /// Global maximum peak-pin inner cladding temperature `[K]`.
+    pub global_t_clad_inner_peak_k: f64,
+    /// Global maximum peak-pin outer cladding temperature `[K]`.
+    pub global_t_clad_outer_peak_k: f64,
+    /// Channel index achieving `global_t_fuel_peak_k`.
+    pub hottest_sa_idx: usize,
+}
+
+fn solve_channel_peak_pin_row(
+    model: &MultiChannelThModel,
+    ch: &ChannelSpec,
+    c: usize,
+    th: &ThField,
+    power_c: &[f64],
+    fq: f64,
+) -> Result<(f64, f64, f64, f64), SolverErr> {
+    let nz = model.n_axial;
+    let mdot_c = th.mdot_ch[c].get();
+    let ChannelKind::FuelPin {
+        pin_mesh,
+        fuel,
+        clad,
+        gap,
+        assembly_mult,
+    } = &ch.kind
+    else {
+        return Ok((0.0, 0.0, 0.0, 0.0));
+    };
+    let n_pins_tot = usize_to_f64(ch.hyd.bundle.n_pins) * (*assembly_mult);
+    let mut ws = PinSteadyWorkspace::new(pin_mesh.geom.n_radial());
+    let mut tf_avg_max = 0.0_f64;
+    let mut tf_pk_max = 0.0_f64;
+    let mut tci_pk_max = 0.0_f64;
+    let mut tco_pk_max = 0.0_f64;
+    for (j, &p_j) in power_c.iter().enumerate().take(nz) {
+        let idx = c * nz + j;
+        let tf_avg = th.t_fuel_max[idx].get();
+        tf_avg_max = tf_avg_max.max(tf_avg);
+        if fq <= 1.0 || p_j <= 0.0 {
+            tf_pk_max = tf_pk_max.max(tf_avg);
+            tci_pk_max = tci_pk_max.max(th.t_clad_inner[idx].get());
+            tco_pk_max = tco_pk_max.max(th.t_clad_outer[idx].get());
+            continue;
+        }
+        let t_na_j = th.t_na[idx];
+        let mu = model.eos.viscosity(t_na_j, th.p_na[idx])?;
+        let k_na = model.eos.thermal_conductivity(t_na_j, th.p_na[idx])?;
+        let cp_na = model.eos.specific_heat(t_na_j)?;
+        let h_conv = MultiChannelThModel::eval_h_conv_node(ch, mdot_c, mu, k_na, cp_na)?;
+        let q_fuel = fq * p_j / (n_pins_tot * ch.hyd.dz_m[j] * pin_mesh.area_fuel);
+        let sol = solve_pin_steady_with_ws(
+            pin_mesh,
+            q_fuel,
+            t_na_j.get(),
+            h_conv,
+            None,
+            fuel,
+            clad,
+            gap,
+            &model.cfg.pin_cfg,
+            &mut ws,
+        )?;
+        tf_pk_max = tf_pk_max.max(sol.t_fuel_max_k);
+        tci_pk_max = tci_pk_max.max(sol.t_ci_k);
+        tco_pk_max = tco_pk_max.max(sol.t_clad_outer_k);
+    }
+    Ok((tf_avg_max, tf_pk_max, tci_pk_max, tco_pk_max))
+}
+
+/// Evaluates an explicit paired hot/peak radial TDMA pin across all `n_axial` layers for every
+/// masked fissile subassembly (`358` MOX SAs in full core => `583 + 358 = 941` explicit TDMA
+/// pins), driven by Tier 1 reconstructed peaking factors `peak_fq_per_ch[c]`.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if array lengths mismatch or peaking factors `< 1.0`, or
+/// propagates thermal/melting errors from radial pin solves.
+pub fn solve_paired_peak_pins(
+    model: &MultiChannelThModel,
+    th: &ThField,
+    power_w: &[f64],
+    peak_fq_per_ch: &[f64],
+    solve_peak_mask: &[bool],
+) -> Result<PeakPinSummary, SolverErr> {
+    let n_ch = model.channels.len();
+    let nz = model.n_axial;
+    if th.n_channels != n_ch
+        || th.n_axial != nz
+        || power_w.len() != n_ch * nz
+        || peak_fq_per_ch.len() != n_ch
+        || solve_peak_mask.len() != n_ch
+    {
+        return Err(SolverErr::InvalidInput(
+            "solve_paired_peak_pins dimension mismatch".to_string(),
+        ));
+    }
+    let mut n_avg_fuel_pins_solved = 0_usize;
+    let mut n_peak_mox_pins_solved = 0_usize;
+    for c in 0..n_ch {
+        if !peak_fq_per_ch[c].is_finite() || peak_fq_per_ch[c] < 1.0 {
+            return Err(SolverErr::InvalidInput(format!(
+                "peak_fq_per_ch[{c}]={} must be finite and >= 1.0",
+                peak_fq_per_ch[c]
+            )));
+        }
+        if matches!(model.channels[c].kind, ChannelKind::FuelPin { .. }) {
+            n_avg_fuel_pins_solved += 1;
+            if solve_peak_mask[c] {
+                n_peak_mox_pins_solved += 1;
+            }
+        }
+    }
+
+    let rows: Vec<Result<(f64, f64, f64, f64), SolverErr>> = map_channels(n_ch, |c| {
+        let ch = &model.channels[c];
+        let fq = if solve_peak_mask[c] {
+            peak_fq_per_ch[c]
+        } else {
+            1.0
+        };
+        solve_channel_peak_pin_row(model, ch, c, th, &power_w[c * nz..(c + 1) * nz], fq)
+    });
+
+    let mut t_fuel_avg_max_k = Vec::with_capacity(n_ch);
+    let mut t_fuel_peak_max_k = Vec::with_capacity(n_ch);
+    let mut t_clad_inner_peak_max_k = Vec::with_capacity(n_ch);
+    let mut t_clad_outer_peak_max_k = Vec::with_capacity(n_ch);
+    let mut global_avg = 0.0_f64;
+    let mut global_pk = 0.0_f64;
+    let mut global_tci = 0.0_f64;
+    let mut global_tco = 0.0_f64;
+    let mut hottest_sa_idx = 0_usize;
+
+    for (c, res) in rows.into_iter().enumerate() {
+        let (tf_a, tf_p, tci_p, tco_p) = res?;
+        if tf_p > global_pk {
+            global_pk = tf_p;
+            hottest_sa_idx = c;
+        }
+        global_avg = global_avg.max(tf_a);
+        global_tci = global_tci.max(tci_p);
+        global_tco = global_tco.max(tco_p);
+        t_fuel_avg_max_k.push(tf_a);
+        t_fuel_peak_max_k.push(tf_p);
+        t_clad_inner_peak_max_k.push(tci_p);
+        t_clad_outer_peak_max_k.push(tco_p);
+    }
+
+    Ok(PeakPinSummary {
+        n_avg_fuel_pins_solved,
+        n_peak_mox_pins_solved,
+        total_tdma_pins_solved: n_avg_fuel_pins_solved + n_peak_mox_pins_solved,
+        t_fuel_avg_max_k,
+        t_fuel_peak_max_k,
+        t_clad_inner_peak_max_k,
+        t_clad_outer_peak_max_k,
+        global_t_fuel_avg_k: global_avg,
+        global_t_fuel_peak_k: global_pk,
+        global_t_clad_inner_peak_k: global_tci,
+        global_t_clad_outer_peak_k: global_tco,
+        hottest_sa_idx,
+    })
+}
+
+/// Builds single-SA-per-channel [`ChannelSpec`] descriptors matching a full 919-SA (or 307-SA
+/// sector) [`CoreMap`] with 3-zone graded radial blanket orificing ([`spx_orifice_loss_k`]).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if any bundle hydraulic or pin mesh validation fails.
+pub fn build_spx_core_channels(
+    map: &CoreMap,
+    dz_m: &[f64],
+    n_fuel: usize,
+    n_clad: usize,
+    boiling_margin_k: f64,
+    cfg: ThModelConfig,
+) -> Result<MultiChannelThModel, SolverErr> {
+    let fissile_b = BundleGeometry::superphenix_fissile();
+    let blanket_b = BundleGeometry::superphenix_blanket();
+    let mox_mesh = PinGeometry::superphenix_mox(n_fuel, n_clad);
+    let rb_mesh = PinGeometry::superphenix_blanket(n_fuel, n_clad);
+    let mut specs = Vec::with_capacity(map.assemblies.len());
+    for sa in &map.assemblies {
+        let k_orif = spx_orifice_loss_k(sa.orifice_zone);
+        let sa_mult = if map.sector_120 && sa.q == 0 && sa.r == 0 {
+            1.0 / 3.0
+        } else {
+            1.0
+        };
+        let ch = match sa.zone {
+            AssemblyZone::InnerCoreMox => ChannelSpec::try_fuel_pin(
+                fissile_b,
+                dz_m.to_vec(),
+                k_orif,
+                None,
+                boiling_margin_k,
+                mox_mesh,
+                MoxFuelSpec::superphenix_ic(),
+                Clad316TiSpec::default(),
+                GapModel::default(),
+                NusseltModel::SchadModified,
+                sa_mult,
+                1.0,
+            )?,
+            AssemblyZone::OuterCoreMox => ChannelSpec::try_fuel_pin(
+                fissile_b,
+                dz_m.to_vec(),
+                k_orif,
+                None,
+                boiling_margin_k,
+                mox_mesh,
+                MoxFuelSpec {
+                    pu_frac_y: 0.19,
+                    ..MoxFuelSpec::superphenix_ic()
+                },
+                Clad316TiSpec::default(),
+                GapModel::default(),
+                NusseltModel::SchadModified,
+                sa_mult,
+                1.0,
+            )?,
+            AssemblyZone::RadialBlanket => ChannelSpec::try_fuel_pin(
+                blanket_b,
+                dz_m.to_vec(),
+                k_orif,
+                None,
+                boiling_margin_k,
+                rb_mesh,
+                MoxFuelSpec::superphenix_blanket(),
+                Clad316TiSpec::default(),
+                GapModel::default(),
+                NusseltModel::ConstantH(8.5e4),
+                sa_mult,
+                1.0,
+            )?,
+            AssemblyZone::MainControlRod
+            | AssemblyZone::BackupShutdown
+            | AssemblyZone::SteelDiluent
+            | AssemblyZone::SteelReflector => ChannelSpec::try_bypass(
+                blanket_b,
+                dz_m.to_vec(),
+                k_orif,
+                boiling_margin_k,
+                sa_mult,
+            )?,
+        };
+        specs.push(ch);
+    }
+    MultiChannelThModel::try_new(specs, Vec::new(), cfg)
 }
 
 /// Stopping & acceleration settings for [`AndersonPicardCoupler`] (`ATOME-SPEC-02` Alg. 5).
@@ -2210,5 +2533,118 @@ mod tests {
             warm_prof.pin_picard_iters,
             cold_prof.pin_picard_iters
         );
+    }
+
+    #[test]
+    fn hex_z_spatial_mapper_conserves_power_over_919_hex_mesh() {
+        let mapper = ThSpatialMapper::from_hex_z_mesh(919, 6, 8).unwrap();
+        assert_eq!(mapper.n_cells, 44_112);
+        let q = vec![2.5_f64; mapper.n_cells];
+        let vols = vec![10.0_f64; mapper.n_cells];
+        let p_nodes = mapper.neutronics_power_to_th(&q, &vols).unwrap();
+        assert_eq!(p_nodes.len(), 919 * 8);
+        let sum_in: f64 = q.iter().zip(&vols).map(|(&qi, &vi)| qi * vi).sum();
+        let sum_out: f64 = p_nodes.iter().sum();
+        assert!((sum_in - sum_out).abs() / sum_in < 1.0e-14);
+    }
+
+    #[test]
+    fn superphenix_919_th_941_explicit_tdma_pins_and_graded_rb_orificing() {
+        let map = CoreMap::superphenix_919().unwrap();
+        let nz = 8_usize;
+        let dz_m = vec![0.20_f64; nz];
+        let model =
+            build_spx_core_channels(&map, &dz_m, 10, 3, 10.0, ThModelConfig::default()).unwrap();
+        let n_ch = map.assemblies.len();
+        let mut power = vec![0.0_f64; n_ch * nz];
+        for (c, sa) in map.assemblies.iter().enumerate() {
+            let sa_tot = match sa.zone {
+                AssemblyZone::InnerCoreMox => 8.2e6,
+                AssemblyZone::OuterCoreMox => 7.4e6,
+                AssemblyZone::RadialBlanket if sa.orifice_zone == 4 => 0.42e6,
+                AssemblyZone::RadialBlanket if sa.orifice_zone == 5 => 0.22e6,
+                AssemblyZone::RadialBlanket => 0.08e6,
+                _ => 0.0,
+            };
+            for j in 1..(nz - 1) {
+                let shape = 1.0 - 0.15 * (usize_to_f64(j) - 3.5).abs();
+                power[c * nz + j] = sa_tot * (shape / 4.2);
+            }
+        }
+        let bc = CoreBoundaryInputs {
+            t_in: vec![Kelvin::new(668.15); n_ch],
+            mdot_core: KgPerS::new(16_400.0),
+            p_out: Pascal::new(2.0e5),
+            z_cr: vec![0.0; 2],
+        };
+        let th = model.solve_steady(&power, &bc).unwrap();
+        let bal_err = steady_energy_balance_rel_error(&th, &power).unwrap();
+        assert!(
+            bal_err < 1.0e-12,
+            "919-SA TH energy balance err={bal_err:.3e}"
+        );
+
+        let mdot_tot: f64 = th.mdot_ch.iter().map(|m| m.get()).sum();
+        let mut mdot_rb = 0.0_f64;
+        let mut mdot_z3 = 0.0_f64;
+        let mut mdot_z4 = 0.0_f64;
+        let mut mdot_z5 = 0.0_f64;
+        let mut max_mox_out = 0.0_f64;
+        let mut max_rb_out = 0.0_f64;
+        for (c, sa) in map.assemblies.iter().enumerate() {
+            let t_out = th.t_na[c * nz + nz - 1].get();
+            match sa.zone {
+                AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox => {
+                    max_mox_out = max_mox_out.max(t_out);
+                }
+                AssemblyZone::RadialBlanket => {
+                    mdot_rb += th.mdot_ch[c].get();
+                    max_rb_out = max_rb_out.max(t_out);
+                    if sa.orifice_zone == 4 {
+                        mdot_z3 = th.mdot_ch[c].get();
+                    } else if sa.orifice_zone == 5 {
+                        mdot_z4 = th.mdot_ch[c].get();
+                    } else {
+                        mdot_z5 = th.mdot_ch[c].get();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let rb_pct = 100.0 * mdot_rb / mdot_tot;
+        assert!(mdot_z3 > mdot_z4 && mdot_z4 > mdot_z5);
+        assert!(
+            (6.0..=13.5).contains(&rb_pct),
+            "expected graded RB flow in [6%, 13.5%], got {rb_pct:.2}%"
+        );
+        assert!(
+            max_rb_out < max_mox_out,
+            "expected inner RB out ({max_rb_out:.2} K) < peak MOX out ({max_mox_out:.2} K)"
+        );
+
+        let fq: Vec<f64> = map
+            .assemblies
+            .iter()
+            .map(|sa| match sa.zone {
+                AssemblyZone::InnerCoreMox => 1.05,
+                AssemblyZone::OuterCoreMox => 1.08,
+                _ => 1.0,
+            })
+            .collect();
+        let mask: Vec<bool> = map
+            .assemblies
+            .iter()
+            .map(|sa| {
+                matches!(
+                    sa.zone,
+                    AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox
+                )
+            })
+            .collect();
+        let pk = solve_paired_peak_pins(&model, &th, &power, &fq, &mask).unwrap();
+        assert_eq!(pk.n_avg_fuel_pins_solved, 583);
+        assert_eq!(pk.n_peak_mox_pins_solved, 358);
+        assert_eq!(pk.total_tdma_pins_solved, 941);
+        assert!(pk.global_t_fuel_peak_k > pk.global_t_fuel_avg_k);
     }
 }

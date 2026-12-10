@@ -3,14 +3,14 @@
 
 #show: spec-doc.with(
   title: [Novice Visual Guide to #linebreak() Atome Simulation Diagrams],
-  subtitle: [Plain-Language Walkthrough of Every Reactor Schema · Spatial Transport, Criticality, Breeding, Thermal-Hydraulics & Fast Transients],
+  subtitle: [Plain-Language Walkthrough of Every Reactor Schema · Spatial Transport, Criticality, Breeding, Thermal-Hydraulics, Fast Transients & Full-Core 919-SA Benchmarks],
   doc-id: "ATOME-GUIDE-01",
   short-title: "Novice Diagram Guide",
-  version: "v1.1",
-  metadata-line: [ATOME-GUIDE-01 (v1.1) · Companion Visual Guide to `ATOME-REPORT-01`],
+  version: "v1.2",
+  metadata-line: [ATOME-GUIDE-01 (v1.2) · Companion Visual Guide to `ATOME-REPORT-01`],
   authors: ("BuzzY_",),
   abstract: [
-    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. Sections 2--6 then walk through all 21 live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually.
+    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. Sections 2--7 then walk through all 29 live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually, up through the Milestone `M7a` full 919-assembly Superphénix core and international benchmark suite.
   ],
   nomenclature: none,
   compact-layout: true,
@@ -30,6 +30,14 @@
 #let th-channels = csv("results/th_demo/channels.csv")
 #let trans-summary = csv("results/transient_demo/transient_summary.csv").at(1)
 #let kgh-summary = csv("results/kgh_bench/kgh_summary.csv").at(1)
+#let m7a-card = csv("results/m7a_scorecard/scorecard.csv").at(1)
+#let spx-summary = csv("results/m7a_scorecard/spx_startup/spx_startup_summary.csv").at(1)
+#let spx-pin-recon = csv("results/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv")
+#let oecd-rows = csv("results/m7a_scorecard/oecd_burnup/oecd_burnup.csv")
+#let oecd-cores = csv("results/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv")
+#let phenix-summary = csv("results/m7a_scorecard/phenix_crw/phenix_crw_summary.csv").at(1)
+#let oecd-boc = oecd-rows.at(1)
+#let oecd-eoc = oecd-rows.last()
 
 #let colormap-swatch(stops) = box(
   width: 3.4cm,
@@ -421,4 +429,96 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
   [How much heat actually reaches the fuel, cladding, and sodium coolant during the brief millisecond power burst.],
   [Horizontal axis: time in milliseconds ($0$ to $12 thin "ms"$). Vertical axis: maximum temperature anywhere in the core in Kelvin ($"K"$). Three curves separate the thermal layers—and because thermal inertia holds cladding and sodium nearly flat at $approx 704 thin "K"$ over just $12 thin "ms"$, $T_"Na,max"$ uses dashed blue so solid amber $T_"clad,max"$ peeks cleanly through every gap.],
   [Because the power spike deposits energy so quickly inside oxide ceramic pellets, *red fuel temperature* shoots up sharply from around $8.9 times 10^2 thin "K"$ to $#sci(trans-summary.at(12), sig: 4) thin "K"$ right during the burst—delivering the instant Doppler braking seen in Section 6.3—while thermal inertia across the gas gap and steel wall keeps *amber cladding* ($#sci(trans-summary.at(13), sig: 4) thin "K"$) and *blue sodium* ($#sci(trans-summary.at(14), sig: 4) thin "K"$) barely disturbed and $#sci(trans-summary.at(15), sig: 4) thin "K"$ below boiling!],
+)
+
+= Full-Core 919-Assembly 3D Superphénix & International SFR Schemas (`m7a_scorecard`)
+
+*Big picture:* Until Section 6, *Atome* verified its solvers on simplified 7-hexagon clusters and smooth 2D cylindrical `RZ` slices. In Milestone `M7a` (`m7a_scorecard`), every solver comes together at *full commercial reactor scale*: all *919 individual hexagonal assemblies* of France's `3.0 GWth` *Superphénix* plant stacked `2.00 m` tall (`16,542` 3D cells across 18 axial layers in standard mode), tracking temperatures in *941 explicit fuel-pin models* and reconstructing local heat output for every single one of the reactor's *117,493 physical fuel and blanket pins*, plus the 3-core `OECD/NEA` burnup benchmark and *Phénix* transient checks.
+
+== Canonical 919-Assembly Core Blueprint (`spx_core_zones.svg`)
+
+#schema-entry(
+  "results/m7a_scorecard/spx_startup/spx_core_zones.svg",
+  img-height: 6.9cm,
+  [Top-down map of all 919 hexagonal subassemblies inside the full-scale *Superphénix* core with a discrete 7-color categorical legend.],
+  [The real honeycomb floorplan of *Superphénix*: what sits inside every single hexagonal slot from the core center (`0, 0`) out to the outer steel shielding boundary.],
+  [Horizontal and vertical axes measure position $(x, y)$ in centimeters (`cm`, $plus.minus 300 thin "cm"$ span). Seven discrete color swatches identify each assembly family cleanly without a continuous colorbar: *crimson* = Inner MOX (`190` SAs, 271 pins each); *amber* = higher-enrichment Outer MOX (`168` SAs, 271 pins); *olive* = depleted-$attach("U", tl: 238)$ Radial Blanket (`225` SAs, 91 pins); *charcoal* = 21 main `SCP` control rods; *purple* = 3 backup `SAC` shutdown rods; *cream* = 18 `DIMEP` steel diluents; *light grey* = 294 outer 316Ti steel reflectors.],
+  [Notice how carefully engineered a real fast reactor is! Rather than a uniform block of fuel, designers tuck 21 charcoal `SCP` control rods into an inner (`6`) + outer (`15`) ring, place cream `DIMEP` steel diluents inside the inner core to flatten flux, wrap two olive breeding blanket rings around the amber outer MOX, and surround everything with thick light-grey steel reflector rings to bounce escaping neutrons back inside.],
+)
+
+== Full-Core Assembly Power Distribution (`spx_assembly_power.svg`)
+
+#schema-entry(
+  "results/m7a_scorecard/spx_startup/spx_assembly_power.svg",
+  img-height: 6.9cm,
+  [3D #SP3 + Thermal-Hydraulics equilibrium thermal power $P_"SA"$ (`MW`) produced by each of the 919 assemblies at `3.00 GWth` Hot Full Power.],
+  [How the total `3,000 MW` of nuclear heat splits across individual assemblies across the entire core footprint when neutrons and sodium cooling reach steady state.],
+  [Isotropic $(x, y)$ honeycomb in centimeters (`cm`). The `Inferno` colorbar reads megawatts thermal (`MW`) per assembly—bright yellow (`> 10 MW`) marks the hardest-working MOX assemblies, deep purple marks low-power blanket assemblies, and black slots (`0 MW`) are non-fissile control rods, diluents, and reflectors.],
+  [Compare the inner crimson vs. outer amber zones from Section 7.1! Even near the edge of the active core, outer MOX assemblies pull almost equal duty with the center (peak pin power $#sci(spx-pin-recon.at(2).at(4), sig: 4) thin "kW"$ in outer MOX vs. $#sci(spx-pin-recon.at(1).at(4), sig: 4) thin "kW"$ in inner MOX)—proving that two-zone plutonium enrichment successfully *flattens radial power* so the outer core pulls its weight without overheating the center. Meanwhile, control-rod and diluent slots stamp dark non-fissile cutouts right inside the honeycomb.],
+)
+
+== Intra-Assembly Reconstructed Pin Peaking $F_q$ (`spx_peak_pin_fq.svg`)
+
+#schema-entry(
+  "results/m7a_scorecard/spx_startup/spx_peak_pin_fq.svg",
+  img-height: 6.9cm,
+  [Hottest-to-average pin power ratio $F_q$ inside every MOX (`271` pins) and Radial Blanket (`91` pins) assembly, spanning `117,493` reconstructed fuel pins.],
+  [Even inside *one single hexagonal bundle*, not all 271 pins generate identical heat: pins closer to an adjacent high-flux neighbor run hotter than average. $F_q$ measures that local hot-pin multiplier ($F_q = P_"pin,max" \/ P_"pin,avg"$).],
+  [Identical $(x, y)$ honeycomb map colored with `Viridis` showing the dimensionless peaking ratio $F_q >= 1.0$.],
+  [Notice how $F_q$ climbs systematically toward the outer MOX ring and especially inside the radial blanket edge (`teal`/`bright green`, up to $approx 1.14$), where steep neutron flux gradients across a blanket bundle drive asymmetric plutonium breeding and power on its core-facing side! Non-fissile rods and reflectors sit flat at `1.00`.],
+)
+
+== Full-Core Liquid-Sodium Outlet Temperatures (`spx_t_na_outlet.svg`)
+
+#schema-entry(
+  "results/m7a_scorecard/spx_startup/spx_t_na_outlet.svg",
+  img-height: 6.9cm,
+  [Top-of-core sodium exit temperature $T_"Na,out"$ (`K`) across all 919 parallel assembly channels with 4-zone MOX (`ASS1`--`ASS4`) and 3-zone radial blanket orificing.],
+  [How hot the molten liquid sodium leaves the top of each assembly after absorbing fission heat along the `2.00 m` stack—directly governing thermal stress on upper steel structures and margin below sodium boiling.],
+  [Same $(x, y)$ core map colored with `Plasma` in Kelvin (`K`), from cold `668.15 K` inlet sodium inside zero-power steel reflectors (deep purple) up to #sci(spx-summary.at(19), sig: 4) K at the hottest MOX outlets (bright yellow).],
+  [Look at two realistic plant-design features working together: (1) graded multi-zone flow gagging (4-zone fissile MOX `ASS1`--`ASS4` + 3-zone radial blanket $K_"orif"$) matches coolant flow to radial power—keeping blanket cooling at #sci(spx-summary.at(15), sig: 3)% while flattening sodium exit temperatures across the MOX honeycomb, and (2) zero-power steel reflectors, `DIMEP` diluents, and withdrawn control rods remain cool (`purple`) near core inlet temperature.],
+)
+
+== 21-SCP Control Rod Bank Integral Worth Curve (`spx_csd_scurve.svg`)
+
+#schema-entry(
+  "results/m7a_scorecard/spx_startup/spx_csd_scurve.svg",
+  img-height: 6.5cm,
+  [Integral reactivity inserted $Delta rho$ (`pcm`) as all 21 main `SCP` (`CSD`) control rods move smoothly from 0% withdrawn (`ARO`) to 100% fully inserted.],
+  [How strongly the reactor's 21 main boron-carbide control rods shut the chain reaction down at every percentage of downward stroke.],
+  [Horizontal axis: bank insertion from `0%` (completely out) to `100%` (fully in, sampled across 11 smooth insertion steps). Vertical axis: negative reactivity worth $Delta rho$ in `pcm`, reaching #sci(spx-summary.at(13), sig: 4) pcm at full insertion.],
+  [Notice why engineers call this an *`S`-curve*! Moving the rods through the first `0--20%` near the top blanket/plenum boundary barely absorbs neutrons (`shallow slope`); once the tips enter the high-flux mid-core (`25--75%`), the curve plunges steeply (`maximum differential worth`); and near `80--100%` it flattens out again as the bottom of the rods approaches low-flux lower fuel.],
+)
+
+== OECD/NEA 365-EFPD 3-Core Fast-Reactor Burnup Curves (`oecd_keff_burnup.svg`)
+
+#schema-entry(
+  "results/m7a_scorecard/oecd_burnup/oecd_keff_burnup.svg",
+  img-height: 6.5cm,
+  [Cycle multiplication factor $keff(t)$ over a 365-day (`1.0 year`) irradiation campaign across all three `OECD/NEA` SFR fuel families (`Oxide`, `Carbide`, `Metallic`).],
+  [A long-duration "fuel mileage" check: starting with fresh fuel on Day 0 and burning through `365 EFPD` (#sci(m7a-card.at(13), sig: 4) `GWd/tHM` on the reference `Oxide` core), comparing how different fast-reactor fuel types hold reactivity over a full reactor year.],
+  [Horizontal axis: irradiation time in Effective Full-Power Days (`0` to `365 EFPD`) across 24 `LE/QI` + `CRAM-16` steps. Vertical axis: dimensionless #keff comparing `Oxide (MOX)` (#sci(oecd-boc.at(1), sig: 6) to #sci(oecd-eoc.at(1), sig: 6), #sci(m7a-card.at(15), sig: 4) pcm swing) alongside denser `Carbide (MC)` and harder-spectrum `Metallic (U-Pu-Zr)` cores.],
+  [Notice how smooth and distinct the three reactivity curves stay across 365 days—with denser/harder-spectrum `Carbide` and `Metallic` fuels sustaining higher internal breeding and flatter reactivity loss, while the `Oxide` core steadily breeds plutonium so its breeding ratio #BR rises from #sci(oecd-boc.at(2), sig: 4) to #sci(oecd-eoc.at(2), sig: 4).],
+)
+
+== Superphénix `-25 pcm` NRI Adaptive Macro-Step Relaxation (`spx_nri_step_relaxation.svg`)
+
+#schema-entry(
+  "results/m7a_scorecard/phenix_crw/spx_nri_step_relaxation.svg",
+  img-height: 6.5cm,
+  [Adaptive `PCQM` neutronic shape macro-step size $Delta t_"shape"$ (`ms`) relaxing smoothly over a 20-second Superphénix `-25 pcm` step transient.],
+  [Why *Atome* can run slow reactor transients *faster than real time*: instead of staying locked to tiny microsecond time steps forever, the `pcqm_ctrl` controller checks when the spatial neutron shape settles down and automatically stretches its macro-step size.],
+  [Horizontal axis: transient time in seconds (`0` to `20 s`). Vertical axis: macro-step duration $Delta t_"shape"$ in milliseconds (`ms`), climbing stepwise from the prompt-jump disturbance up to #sci(m7a-card.at(16), sig: 4) ms.],
+  [Right after the `-25 pcm` control-rod step at $t = 0$, the solver takes tiny crisp steps (`~50 ms`) to capture the fast flux rearrangement cleanly. Once the prompt jump settles onto slow thermal cooling, each accepted step doubles/scales upward until reaching the `500 ms` ceiling—saving orders of magnitude of CPU work without losing accuracy!],
+)
+
+== Phénix EOL Control-Rod Withdrawal: `ACLP` Flowering Test (`phenix_crw_power_temp.svg`)
+
+#schema-entry(
+  "results/m7a_scorecard/phenix_crw/phenix_crw_power_temp.svg",
+  img-height: 6.5cm,
+  [Relative reactor power $P(t) \/ P_0$ during the *Phénix* End-of-Life (`IAEA-TECDOC-1742`, `160 MW` scaled model) control-rod withdrawal benchmark comparing `ACLP` structural flowering on ($w_"pad" = 0.5$, red) vs. off ($w_"pad" = 0.0$, dashed blue).],
+  [A direct validation of a crucial structural-physics toggle in *Atome*: *Phénix*'s fuel wrappers bowed outward at the above-core load pads (`ACLP`, $w_"pad" = 0.5$) as coolant warmed, whereas *Superphénix* was designed without that pad flowering ($w_"pad" = 0.0$).],
+  [Horizontal axis: transient time (`0` to `8 s`) while a control rod bank withdraws continuously over a realistic `100 cm` bank stroke. Vertical axis: dimensionless relative power $P(t) \/ P_0$ climbing from `1.00` to #sci(phenix-summary.at(2), sig: 5) with `ACLP` active vs. #sci(phenix-summary.at(3), sig: 5) without `ACLP`.],
+  [As core outlet coolant warms by $approx #sci(phenix-summary.at(4), sig: 3) thin "K"$, the solid red trajectory ($w_"pad" = 0.5$) bends noticeably *below* the dashed blue baseline ($w_"pad" = 0.0$): extra radial splay of the fuel wrappers at the above-core load pads adds strong negative expansion feedback, proving multi-reactor structural configuration in one verified solver!],
 )

@@ -289,7 +289,12 @@ let write_bundle ~out_dir (b : bundle) =
               (fun (reg_id, mu) ->
                 let path = Printf.sprintf "/macro_tables/%s/sph_factors" reg_id in
                 Hdf5.write_f64 fid path [| g |] mu)
-              b.sph_factors);
+              b.sph_factors;
+            Array.iter
+              (fun (reg_id, ff) ->
+                let path = Printf.sprintf "/pin_recon/%s/form_factors" reg_id in
+                Hdf5.write_f64 fid path [| Array.length ff |] ff)
+              b.pin_form_factors);
           let h5_sha256 = sha256_file_streaming stage_h5 in
           let json_floats arr =
             `List (Array.to_list (Array.map (fun q -> `Float (Units.to_float q)) arr))
@@ -301,9 +306,12 @@ let write_bundle ~out_dir (b : bundle) =
             `List
               (Array.to_list (Array.map (fun n -> `Int (Nuclide_id.to_int n.zai)) arr))
           in
+          let schema_ver =
+            if Array.length b.pin_form_factors > 0 then "1.5.0" else "1.0.0"
+          in
           let manifest_json =
             `Assoc
-              [ "schema_version", `String "1.0.0"
+              [ "schema_version", `String schema_ver
               ; "library_id", `String b.meta.library_id
               ; "sha256_provenance", `String b.meta.sha256_provenance
               ; "bundle_sha256", `String h5_sha256

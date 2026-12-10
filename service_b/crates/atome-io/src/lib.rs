@@ -4,19 +4,20 @@
 
 mod hdf5;
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
 use atome_data::{
-    CsrMatrixF64, DecayBranching, DecayHeatMetadata, EV_TO_JOULE, EscapeXsMetadata, FissionYields,
-    Manifest, NuclearDataBundle, NuclideData, SolverErr, TransmutationBranching,
+    AssemblyEntry, AssemblyZone, BenchmarkScorecard, ControlRodBank, CoreMap, CsrMatrixF64,
+    DecayBranching, DecayHeatMetadata, EV_TO_JOULE, EscapeXsMetadata, FissionYields, Manifest,
+    NuclearDataBundle, NuclideData, SolverErr, TransmutationBranching,
     encode_strictly_ascending_f64_keys,
 };
 use atome_kernel::cast::{usize_to_u32, usize_to_u64};
 use atome_kernel::zai::{is_lfp_zai, zai_decode_checked};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hdf5::Hdf5File;
@@ -164,9 +165,9 @@ fn flip_s0_axis(
 }
 
 fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
-    if raw.schema_version != "1.0.0" {
+    if raw.schema_version != "1.0.0" && raw.schema_version != "1.5.0" {
         return Err(SolverErr::InvalidInput(format!(
-            "unsupported NuclearDataBundle schema_version '{}' (expected '1.0.0')",
+            "unsupported NuclearDataBundle schema_version '{}' (expected '1.0.0' or '1.5.0')",
             raw.schema_version
         )));
     }
@@ -574,8 +575,31 @@ fn load_sph_factors(
     Ok(if any_sph { Some(sph_buf) } else { None })
 }
 
+fn load_pin_form_factors(
+    h5: &Hdf5File,
+    manifest: &Manifest,
+) -> Result<Option<Vec<Option<Vec<f64>>>>, SolverErr> {
+    let n_reg = manifest.region_ids.len();
+    let mut by_reg = vec![None; n_reg];
+    let mut any_pin = false;
+    for (r_idx, reg_id) in manifest.region_ids.iter().enumerate() {
+        let pin_path = format!("/pin_recon/{reg_id}/form_factors");
+        if h5.exists(&pin_path)? {
+            let (shape, vals) = h5.read_f64_vec(&pin_path)?;
+            if shape.len() != 1 || vals.is_empty() {
+                return Err(SolverErr::InvalidInput(format!(
+                    "{pin_path} expected non-empty 1D array, got {shape:?}"
+                )));
+            }
+            by_reg[r_idx] = Some(vals);
+            any_pin = true;
+        }
+    }
+    Ok(if any_pin { Some(by_reg) } else { None })
+}
+
 /// Loads, cryptographically verifies (`bundle_sha256`), normalizes, and validates a
-/// `NuclearDataBundle` v1.0 directory (`manifest.json` + `bundle.h5`).
+/// `NuclearDataBundle` (Schema v1.0 or v1.5) directory (`manifest.json` + `bundle.h5`).
 ///
 /// # Errors
 /// Returns `SolverErr::InvalidInput` if JSON/HDF5 files are malformed or exceed size caps, or
@@ -595,15 +619,275 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
         nuclides.push(load_nuclide_record(&h5, &manifest, zai_expected)?);
     }
     let sph_factors = load_sph_factors(&h5, &manifest, n_reg, g)?;
+    let pin_recon = load_pin_form_factors(&h5, &manifest)?;
 
-    NuclearDataBundle::try_new(
+    NuclearDataBundle::try_new_with_pin_recon(
         manifest,
         inv_velocity_s_per_cm,
         escape_xs,
         decay_heat,
         sph_factors,
+        pin_recon,
         nuclides,
     )
+}
+
+#[derive(Serialize, Deserialize)]
+struct AssemblyJson {
+    index: usize,
+    q: i32,
+    r: i32,
+    ring: usize,
+    zone: String,
+    region_id: String,
+    orifice_zone: usize,
+    cr_bank: String,
+    n_pins: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CoreMapJson {
+    schema_version: String,
+    name: String,
+    outer_ring: usize,
+    pitch_cold_cm: f64,
+    sector_120: bool,
+    assemblies: Vec<AssemblyJson>,
+}
+
+/// Loads and validates a core map JSON file (`data/core_maps/superphenix_919.json`).
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` on file I/O, JSON syntax, or inventory mismatch.
+pub fn load_core_map(path: &Path) -> Result<CoreMap, SolverErr> {
+    let bytes = fs::read(path).map_err(|e| {
+        SolverErr::InvalidInput(format!("failed to read core map '{}': {e}", path.display()))
+    })?;
+    let dto: CoreMapJson = serde_json::from_slice(&bytes)
+        .map_err(|e| SolverErr::InvalidInput(format!("failed to parse core map JSON: {e}")))?;
+    let mut assemblies = Vec::with_capacity(dto.assemblies.len());
+    for a in dto.assemblies {
+        assemblies.push(AssemblyEntry {
+            index: a.index,
+            q: a.q,
+            r: a.r,
+            ring: a.ring,
+            zone: AssemblyZone::parse(&a.zone)?,
+            region_id: a.region_id,
+            orifice_zone: a.orifice_zone,
+            cr_bank: ControlRodBank::parse(&a.cr_bank)?,
+            n_pins: a.n_pins,
+        });
+    }
+    let map = CoreMap {
+        name: dto.name,
+        outer_ring: dto.outer_ring,
+        pitch_cold_cm: dto.pitch_cold_cm,
+        sector_120: dto.sector_120,
+        assemblies,
+    };
+    let _ = map.validate()?;
+    Ok(map)
+}
+
+/// Serializes a validated [`CoreMap`] cleanly to JSON.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if validation or file writing fails.
+pub fn write_core_map_json(path: &Path, map: &CoreMap) -> Result<(), SolverErr> {
+    let _ = map.validate()?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            SolverErr::InvalidInput(format!("failed to create core map parent dir: {e}"))
+        })?;
+    }
+    let dto = CoreMapJson {
+        schema_version: "1.5.0".to_string(),
+        name: map.name.clone(),
+        outer_ring: map.outer_ring,
+        pitch_cold_cm: map.pitch_cold_cm,
+        sector_120: map.sector_120,
+        assemblies: map
+            .assemblies
+            .iter()
+            .map(|a| AssemblyJson {
+                index: a.index,
+                q: a.q,
+                r: a.r,
+                ring: a.ring,
+                zone: a.zone.as_str().to_string(),
+                region_id: a.region_id.clone(),
+                orifice_zone: a.orifice_zone,
+                cr_bank: a.cr_bank.as_str().to_string(),
+                n_pins: a.n_pins,
+            })
+            .collect(),
+    };
+    let json = serde_json::to_string_pretty(&dto)
+        .map_err(|e| SolverErr::InvalidInput(format!("failed to serialize core map JSON: {e}")))?;
+    fs::write(path, format!("{json}\n")).map_err(|e| {
+        SolverErr::InvalidInput(format!(
+            "failed to write core map '{}': {e}",
+            path.display()
+        ))
+    })
+}
+
+#[derive(Serialize)]
+struct ProvenanceJson<'a> {
+    git_sha: &'a str,
+    bundle_sha256: &'a str,
+    schema_version: &'a str,
+    library_id: &'a str,
+    njoy_version: &'a str,
+    openmc_version: &'a str,
+    host_hardware: &'a str,
+}
+
+#[derive(Serialize)]
+struct SpxStartupJson {
+    n_assemblies: usize,
+    n_cells_3d: usize,
+    n_axial: usize,
+    n_reconstructed_pins: usize,
+    n_explicit_tdma_pins: usize,
+    keff_conf1: f64,
+    keff_conf2: f64,
+    adjoint_mismatch_pcm: f64,
+    sector120_mismatch_pcm: f64,
+    beta_eff_pcm: f64,
+    lambda_gen_s: f64,
+    doppler_kd_pcm: f64,
+    na_void_total_pcm: f64,
+    na_void_ic_pcm: f64,
+    csd_total_worth_pcm: f64,
+    th_energy_bal_rel_err: f64,
+    rb_flow_frac_pct: f64,
+    t_fuel_avg_max_k: f64,
+    t_fuel_peak_max_k: f64,
+    t_clad_inner_peak_k: f64,
+    t_na_out_max_k: f64,
+    pin_recon_cons_err: f64,
+    wall_time_s: f64,
+}
+
+#[derive(Serialize)]
+struct OecdBurnupJson {
+    n_steps: usize,
+    final_burnup_gwd_thm: f64,
+    keff_boc: f64,
+    keff_eoc: f64,
+    delta_rho_pcm: f64,
+    br_boc: f64,
+    br_eoc: f64,
+    fissile_pu_change_pct: f64,
+    wall_time_s: f64,
+}
+
+#[derive(Serialize)]
+struct CrwTransientJson {
+    spx_nri_max_macro_dt_ms: f64,
+    spx_nri_final_rel_power: f64,
+    phenix_crw_aclp_peak_rel_power: f64,
+    phenix_crw_no_aclp_peak_rel_power: f64,
+    phenix_crw_aclp_dt_out_k: f64,
+    phenix_crw_no_aclp_dt_out_k: f64,
+    phenix_crw_peak_fuel_k: f64,
+    phenix_crw_peak_clad_inner_k: f64,
+    wall_time_s: f64,
+}
+
+#[derive(Serialize)]
+struct ScorecardJson<'a> {
+    milestone: &'static str,
+    provenance: ProvenanceJson<'a>,
+    spx_startup: SpxStartupJson,
+    oecd_burnup: OecdBurnupJson,
+    crw_transient: CrwTransientJson,
+    total_wall_time_s: f64,
+}
+
+/// Serializes the M7a reproducible validation [`BenchmarkScorecard`] to JSON.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if directory creation or writing fails.
+pub fn write_scorecard_json(path: &Path, card: &BenchmarkScorecard) -> Result<(), SolverErr> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            SolverErr::InvalidInput(format!("failed to create scorecard parent dir: {e}"))
+        })?;
+    }
+    let s = &card.spx_startup;
+    let o = &card.oecd_burnup;
+    let c = &card.crw_transient;
+    let dto = ScorecardJson {
+        milestone: "M7a-Tier1-v1.5",
+        provenance: ProvenanceJson {
+            git_sha: &card.provenance.git_sha,
+            bundle_sha256: &card.provenance.bundle_sha256,
+            schema_version: &card.provenance.schema_version,
+            library_id: &card.provenance.library_id,
+            njoy_version: &card.provenance.njoy_version,
+            openmc_version: &card.provenance.openmc_version,
+            host_hardware: &card.provenance.host_hardware,
+        },
+        spx_startup: SpxStartupJson {
+            n_assemblies: s.n_assemblies,
+            n_cells_3d: s.n_cells_3d,
+            n_axial: s.n_axial,
+            n_reconstructed_pins: s.n_reconstructed_pins,
+            n_explicit_tdma_pins: s.n_explicit_tdma_pins,
+            keff_conf1: s.keff_conf1,
+            keff_conf2: s.keff_conf2,
+            adjoint_mismatch_pcm: s.adjoint_mismatch_pcm,
+            sector120_mismatch_pcm: s.sector120_mismatch_pcm,
+            beta_eff_pcm: s.beta_eff_pcm,
+            lambda_gen_s: s.lambda_gen_s,
+            doppler_kd_pcm: s.doppler_kd_pcm,
+            na_void_total_pcm: s.na_void_total_pcm,
+            na_void_ic_pcm: s.na_void_ic_pcm,
+            csd_total_worth_pcm: s.csd_total_worth_pcm,
+            th_energy_bal_rel_err: s.th_energy_bal_rel_err,
+            rb_flow_frac_pct: s.rb_flow_frac_pct,
+            t_fuel_avg_max_k: s.t_fuel_avg_max_k,
+            t_fuel_peak_max_k: s.t_fuel_peak_max_k,
+            t_clad_inner_peak_k: s.t_clad_inner_peak_k,
+            t_na_out_max_k: s.t_na_out_max_k,
+            pin_recon_cons_err: s.pin_recon_cons_err,
+            wall_time_s: s.wall_time_s,
+        },
+        oecd_burnup: OecdBurnupJson {
+            n_steps: o.n_steps,
+            final_burnup_gwd_thm: o.final_burnup_gwd_thm,
+            keff_boc: o.keff_boc,
+            keff_eoc: o.keff_eoc,
+            delta_rho_pcm: o.delta_rho_pcm,
+            br_boc: o.br_boc,
+            br_eoc: o.br_eoc,
+            fissile_pu_change_pct: o.fissile_pu_change_pct,
+            wall_time_s: o.wall_time_s,
+        },
+        crw_transient: CrwTransientJson {
+            spx_nri_max_macro_dt_ms: c.spx_nri_max_macro_dt_ms,
+            spx_nri_final_rel_power: c.spx_nri_final_rel_power,
+            phenix_crw_aclp_peak_rel_power: c.phenix_crw_aclp_peak_rel_power,
+            phenix_crw_no_aclp_peak_rel_power: c.phenix_crw_no_aclp_peak_rel_power,
+            phenix_crw_aclp_dt_out_k: c.phenix_crw_aclp_dt_out_k,
+            phenix_crw_no_aclp_dt_out_k: c.phenix_crw_no_aclp_dt_out_k,
+            phenix_crw_peak_fuel_k: c.phenix_crw_peak_fuel_k,
+            phenix_crw_peak_clad_inner_k: c.phenix_crw_peak_clad_inner_k,
+            wall_time_s: c.wall_time_s,
+        },
+        total_wall_time_s: card.total_wall_time_s,
+    };
+    let json = serde_json::to_string_pretty(&dto)
+        .map_err(|e| SolverErr::InvalidInput(format!("failed to serialize scorecard JSON: {e}")))?;
+    fs::write(path, format!("{json}\n")).map_err(|e| {
+        SolverErr::InvalidInput(format!(
+            "failed to write scorecard '{}': {e}",
+            path.display()
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -693,5 +977,23 @@ mod tests {
             let err = normalize_manifest(raw).unwrap_err();
             assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
         }
+    }
+
+    #[test]
+    fn core_map_919_json_roundtrip_preserves_inventory() {
+        let dir = std::env::temp_dir().join("atome_io_core_map_919_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("superphenix_919.json");
+
+        let map = CoreMap::superphenix_919().unwrap();
+        write_core_map_json(&path, &map).unwrap();
+        let loaded = load_core_map(&path).unwrap();
+        assert_eq!(loaded.assemblies.len(), 919);
+        assert_eq!(
+            loaded.validate().unwrap().total_fuel_and_blanket_pins(),
+            117_493
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

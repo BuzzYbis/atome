@@ -224,13 +224,13 @@ fn compact_within(op: &WithinGroupOperator) -> Result<Option<CompactSp3>, Solver
     }
 }
 
-fn transpose_within_with_pattern(
-    op: &WithinGroupOperator,
-    pattern: &MeshSparsityPattern,
-) -> Result<WithinGroupOperator, SolverErr> {
+/// Exact algebraic transpose of a within-group operator. Its sparsity is the symmetric mesh
+/// pattern, whose own transpose map comes from the same `csr_transpose_u32_map`, so the result
+/// is bitwise identical to [`MeshSparsityPattern`]'s pattern-based transpose.
+fn transpose_within(op: &WithinGroupOperator) -> Result<WithinGroupOperator, SolverErr> {
     match op {
-        WithinGroupOperator::Sp3(m) => Ok(WithinGroupOperator::Sp3(pattern.transpose_bsr(m)?)),
-        WithinGroupOperator::P1(m) => Ok(WithinGroupOperator::P1(pattern.transpose_csr(m)?)),
+        WithinGroupOperator::Sp3(m) => Ok(WithinGroupOperator::Sp3(m.transpose()?)),
+        WithinGroupOperator::P1(m) => Ok(WithinGroupOperator::P1(m.transpose()?)),
     }
 }
 
@@ -277,10 +277,11 @@ pub struct MultiGroupOperator {
     /// Cell volumes in `cm^3`.
     pub cell_volumes: Vec<f64>,
     within_group: Vec<WithinGroupOperator>,
-    within_group_t: Vec<WithinGroupOperator>,
-    /// Compact `SP3` product forms of `within_group` / `within_group_t` (`None` for `P1`).
+    /// Compact `SP3` product forms of `within_group` (`None` for `P1`).
     compact: Vec<Option<CompactSp3>>,
-    compact_t: Vec<Option<CompactSp3>>,
+    /// `C7`-transposed adjoint parts, built on the first adjoint use: forward-only workloads
+    /// (burnup, coupled TH, transients, perturbation solves) never pay for the transposes.
+    adjoint: OnceLock<AdjointParts>,
     /// Forward within-group preconditioners, factored lazily on the first forward group solve:
     /// transient steps solve only the time-shifted operator, which carries its own factors.
     preconds: OnceLock<Vec<WithinGroupPrecond>>,
@@ -290,8 +291,6 @@ pub struct MultiGroupOperator {
     precond_kind: PrecondKind,
     /// Contiguous inter-group (`src != dst`) per-cell `S_0` scattering over rows `(cell, dst)`.
     scat_flat: FlatScatter,
-    /// Contiguous inter-group `C7` transposed scattering `S_0^T` over rows `(cell, src)`.
-    scat_flat_t: FlatScatter,
     /// Whether any cell contains nonzero upscattering (`g_src > g_dst`).
     pub has_upscatter: bool,
     /// Cell-group `nu * Sigma_f` `[1/cm]`.
@@ -357,13 +356,107 @@ impl FlatScatter {
     }
 }
 
+impl FlatScatter {
+    /// Per-cell transpose over rows `(cell, src)`: row `(cell, src)` lists `(dst, S_0[dst][src])`
+    /// in ascending `dst`, the entry order a CSR transpose of each cell matrix produces, so the
+    /// result is bitwise identical to flattening the transposed `S_0^T` matrices.
+    fn transpose_cells(&self, n_cells: usize, n_groups: usize) -> Result<Self, SolverErr> {
+        let n_rows = n_cells * n_groups;
+        if self.indptr.len() != n_rows + 1 {
+            return Err(SolverErr::InvalidInput(
+                "flat scatter row count mismatch".to_string(),
+            ));
+        }
+        let mut indptr = Vec::with_capacity(n_rows + 1);
+        indptr.push(0_u32);
+        let mut other = Vec::with_capacity(self.other.len());
+        let mut values = Vec::with_capacity(self.values.len());
+        let mut counts = vec![0_usize; n_groups];
+        let mut slots = vec![0_usize; n_groups];
+        for cell in 0..n_cells {
+            counts.fill(0);
+            for dst in 0..n_groups {
+                for &src in self.row(cell, dst, n_groups).0 {
+                    let src = u32_to_usize(src);
+                    let c = counts.get_mut(src).ok_or_else(|| {
+                        SolverErr::InvalidInput(format!(
+                            "cell {cell} scatter source group {src} >= {n_groups}"
+                        ))
+                    })?;
+                    *c += 1;
+                }
+            }
+            let mut acc = other.len();
+            for (slot, &c) in slots.iter_mut().zip(&counts) {
+                *slot = acc;
+                acc += c;
+                indptr.push(usize_to_u32(acc)?);
+            }
+            other.resize(acc, 0);
+            values.resize(acc, 0.0);
+            for dst in 0..n_groups {
+                let (srcs, vals) = self.row(cell, dst, n_groups);
+                for (&src, &v) in srcs.iter().zip(vals) {
+                    let slot = &mut slots[u32_to_usize(src)];
+                    other[*slot] = usize_to_u32(dst)?;
+                    values[*slot] = v;
+                    *slot += 1;
+                }
+            }
+        }
+        Ok(Self {
+            indptr,
+            other,
+            values,
+        })
+    }
+}
+
+/// `C7`-transposed adjoint parts of a [`MultiGroupOperator`]: within-group `M_g^T`, their compact
+/// `SP3` forms, and the inter-group `S_0^T` (rows `(cell, src)`).
+#[derive(Clone, Debug)]
+struct AdjointParts {
+    within_group: Vec<WithinGroupOperator>,
+    compact: Vec<Option<CompactSp3>>,
+    scat_flat: FlatScatter,
+}
+
+impl AdjointParts {
+    fn build(
+        within_group: &[WithinGroupOperator],
+        scat_flat: &FlatScatter,
+        n_cells: usize,
+    ) -> Result<Self, SolverErr> {
+        let ng = within_group.len();
+        let transpose_one = |op: &WithinGroupOperator| -> Result<_, SolverErr> {
+            let op_t = transpose_within(op)?;
+            let compact_t = compact_within(&op_t)?;
+            Ok((op_t, compact_t))
+        };
+        let pairs: Vec<(WithinGroupOperator, Option<CompactSp3>)> = if ng >= 2 && n_cells >= 1_000 {
+            within_group
+                .par_iter()
+                .map(transpose_one)
+                .collect::<Result<_, _>>()?
+        } else {
+            within_group
+                .iter()
+                .map(transpose_one)
+                .collect::<Result<_, _>>()?
+        };
+        let (within_group, compact) = pairs.into_iter().unzip();
+        Ok(Self {
+            within_group,
+            compact,
+            scat_flat: scat_flat.transpose_cells(n_cells, ng)?,
+        })
+    }
+}
+
 struct GroupAsmEntry {
     op_g: WithinGroupOperator,
-    op_t: WithinGroupOperator,
     compact_g: Option<CompactSp3>,
-    compact_t: Option<CompactSp3>,
     wg_ns: u64,
-    tx_ns: u64,
 }
 
 fn assemble_group_entry(
@@ -376,21 +469,13 @@ fn assemble_group_entry(
 ) -> Result<GroupAsmEntry, SolverErr> {
     let t0 = record_prof.then(Instant::now);
     let (op_g, _) = assemble_within_group_with_pattern(mode, mesh, xs, g, pattern)?;
-    let wg_ns = t0.map_or(0, elapsed_ns);
-
-    let t1 = record_prof.then(Instant::now);
-    let op_t = transpose_within_with_pattern(&op_g, pattern)?;
     let compact_g = compact_within(&op_g)?;
-    let compact_t = compact_within(&op_t)?;
-    let tx_ns = t1.map_or(0, elapsed_ns);
+    let wg_ns = t0.map_or(0, elapsed_ns);
 
     Ok(GroupAsmEntry {
         op_g,
-        op_t,
         compact_g,
-        compact_t,
         wg_ns,
-        tx_ns,
     })
 }
 
@@ -414,17 +499,16 @@ fn build_forward_preconds(
     }
 }
 
-fn build_scatter_transpose(xs: &MacroXsField) -> Result<(Vec<CsrMatrixF64>, bool), SolverErr> {
-    let nc = xs.n_cells;
+/// Validates every per-cell `S_0` (dimensions and CSR invariants, as the eager transpose did)
+/// and reports whether any cell upscatters (`g_src > g_dst`). Identical matrices are checked once.
+fn validate_scatter_cells(xs: &MacroXsField) -> Result<bool, SolverErr> {
     let ng = xs.n_groups;
-    let mut scatter_s0_t = Vec::with_capacity(nc);
     let mut has_upscatter = false;
-    let mut s0_cache: Vec<(&CsrMatrixF64, CsrMatrixF64, bool)> = Vec::with_capacity(8);
+    let mut s0_cache: Vec<(&CsrMatrixF64, bool)> = Vec::with_capacity(8);
 
     for (i, s0) in xs.sig_s0_cells.iter().enumerate() {
-        if let Some((_, cached, cell_up)) = s0_cache.iter().find(|&&(k, _, _)| *k == *s0) {
-            scatter_s0_t.push(cached.clone());
-            has_upscatter |= *cell_up;
+        if let Some(&(_, cell_up)) = s0_cache.iter().find(|&&(k, _)| *k == *s0) {
+            has_upscatter |= cell_up;
             continue;
         }
         if u32_to_usize(s0.n_rows) != ng || u32_to_usize(s0.n_cols) != ng {
@@ -432,6 +516,7 @@ fn build_scatter_transpose(xs: &MacroXsField) -> Result<(Vec<CsrMatrixF64>, bool
                 "cell {i} sig_s0 CSR dimensions != {ng}x{ng}"
             )));
         }
+        s0.validate("CsrMatrixF64::transpose source")?;
         let mut cell_up = false;
         for dst in 0..ng {
             let (rs, re) = csr_row_range(&s0.indptr, dst);
@@ -442,22 +527,15 @@ fn build_scatter_transpose(xs: &MacroXsField) -> Result<(Vec<CsrMatrixF64>, bool
                 }
             }
         }
-        let s0_t = s0.transpose()?;
         has_upscatter |= cell_up;
         if s0_cache.len() < 8 {
-            s0_cache.push((s0, s0_t.clone(), cell_up));
+            s0_cache.push((s0, cell_up));
         }
-        scatter_s0_t.push(s0_t);
     }
-    Ok((scatter_s0_t, has_upscatter))
+    Ok(has_upscatter)
 }
 
-type WithinGroupBundle = (
-    Vec<WithinGroupOperator>,
-    Vec<WithinGroupOperator>,
-    Vec<Option<CompactSp3>>,
-    Vec<Option<CompactSp3>>,
-);
+type WithinGroupBundle = (Vec<WithinGroupOperator>, Vec<Option<CompactSp3>>);
 
 /// Factors the adjoint within-group preconditioners (cloning the forward factor whenever the
 /// transposed operator is bitwise identical), in parallel across groups for large meshes.
@@ -508,36 +586,23 @@ fn assemble_all_groups_bundle(
     let par_wall_ns = t_wall.map_or(0, elapsed_ns);
 
     let mut within_group = Vec::with_capacity(ng);
-    let mut within_group_t = Vec::with_capacity(ng);
     let mut compact = Vec::with_capacity(ng);
-    let mut compact_t = Vec::with_capacity(ng);
-    let (mut sum_wg, mut sum_tx) = (0_u128, 0_u128);
+    let mut sum_wg = 0_u128;
     for entry in entries {
         sum_wg += u128::from(entry.wg_ns);
-        sum_tx += u128::from(entry.tx_ns);
         within_group.push(entry.op_g);
-        within_group_t.push(entry.op_t);
         compact.push(entry.compact_g);
-        compact_t.push(entry.compact_t);
     }
 
     if let Some(p) = prof {
-        if use_par {
-            let tot = (sum_wg + sum_tx).max(1);
-            let wg = u64::try_from((u128::from(par_wall_ns) * sum_wg) / tot).unwrap_or(0);
-            let tx = par_wall_ns.saturating_sub(wg);
-            p.within_group_ns = p.within_group_ns.saturating_add(wg);
-            p.transpose_ns = p.transpose_ns.saturating_add(tx);
+        let wg = if use_par {
+            par_wall_ns
         } else {
-            p.within_group_ns = p
-                .within_group_ns
-                .saturating_add(u64::try_from(sum_wg).unwrap_or(u64::MAX));
-            p.transpose_ns = p
-                .transpose_ns
-                .saturating_add(u64::try_from(sum_tx).unwrap_or(u64::MAX));
-        }
+            u64::try_from(sum_wg).unwrap_or(u64::MAX)
+        };
+        p.within_group_ns = p.within_group_ns.saturating_add(wg);
     }
-    Ok((within_group, within_group_t, compact, compact_t))
+    Ok((within_group, compact))
 }
 
 impl MultiGroupOperator {
@@ -554,6 +619,19 @@ impl MultiGroupOperator {
         })
     }
 
+    /// `C7`-transposed adjoint parts, built on first use (thread-safe; a racing duplicate build
+    /// is discarded).
+    fn adjoint_parts(&self) -> Result<&AdjointParts, SolverErr> {
+        if let Some(a) = self.adjoint.get() {
+            return Ok(a);
+        }
+        let built = AdjointParts::build(&self.within_group, &self.scat_flat, self.n_cells)?;
+        let _ = self.adjoint.set(built);
+        self.adjoint
+            .get()
+            .ok_or_else(|| SolverErr::NonConverged("adjoint operator cache unset".to_string()))
+    }
+
     /// Adjoint within-group preconditioners, factored on first use (thread-safe; a racing
     /// duplicate build is discarded).
     fn adjoint_preconds(&self) -> Result<&[WithinGroupPrecond], SolverErr> {
@@ -562,7 +640,7 @@ impl MultiGroupOperator {
         }
         let built = build_adjoint_preconds(
             &self.within_group,
-            &self.within_group_t,
+            &self.adjoint_parts()?.within_group,
             self.forward_preconds()?,
             self.precond_kind,
             self.n_cells,
@@ -703,7 +781,7 @@ impl MultiGroupOperator {
             ));
         }
 
-        let (within_group, within_group_t, compact, compact_t) =
+        let (within_group, compact) =
             assemble_all_groups_bundle(mode, mesh, xs, pattern, prof.as_deref_mut())?;
         // Profiled assemblies factor eagerly so the `precond` stage stays attributed to assembly.
         let preconds = OnceLock::new();
@@ -715,9 +793,8 @@ impl MultiGroupOperator {
         }
 
         let t_scat = prof.as_ref().map(|_| Instant::now());
-        let (scatter_s0_t, has_upscatter) = build_scatter_transpose(xs)?;
+        let has_upscatter = validate_scatter_cells(xs)?;
         let scat_flat = FlatScatter::build(&xs.sig_s0_cells, ng)?;
-        let scat_flat_t = FlatScatter::build(&scatter_s0_t, ng)?;
         if let (Some(p), Some(s)) = (prof, t_scat) {
             p.scatter_transpose_ns = p.scatter_transpose_ns.saturating_add(elapsed_ns(s));
         }
@@ -729,14 +806,12 @@ impl MultiGroupOperator {
             delayed_groups: i_del,
             cell_volumes: mesh.cell_volumes().to_vec(),
             within_group,
-            within_group_t,
             compact,
-            compact_t,
+            adjoint: OnceLock::new(),
             preconds,
             preconds_t: OnceLock::new(),
             precond_kind: precond,
             scat_flat,
-            scat_flat_t,
             has_upscatter,
             nu_sig_f: xs.nu_sig_f.clone(),
             chi: xs.chi.clone(),
@@ -842,7 +917,7 @@ impl MultiGroupOperator {
         Ok(y)
     }
 
-    /// Evaluates `y = M^T * x` (exact algebraic transpose via `within_group_t` and `C7` `scatter_s0_t`).
+    /// Evaluates `y = M^T * x` (exact algebraic transpose via the lazily built `C7` transposes `M_g^T` and `S_0^T`).
     ///
     /// # Errors
     /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
@@ -854,15 +929,16 @@ impl MultiGroupOperator {
                 "apply_m_transpose vector length mismatch".to_string(),
             ));
         }
+        let adj = self.adjoint_parts()?;
         let mut y = vec![0.0_f64; total];
-        for (g, wgt) in self.within_group_t.iter().enumerate().take(self.n_groups) {
+        for (g, wgt) in adj.within_group.iter().enumerate().take(self.n_groups) {
             let s = g * dof_g;
             let e = s + dof_g;
-            matvec_within(wgt, self.compact_t[g].as_ref(), &x[s..e], &mut y[s..e]);
+            matvec_within(wgt, adj.compact[g].as_ref(), &x[s..e], &mut y[s..e]);
         }
-        if !self.scat_flat_t.other.is_empty() {
+        if !adj.scat_flat.other.is_empty() {
             let phi = self.scalar_flux_all(x);
-            self.add_flat_scatter(&self.scat_flat_t, &phi, -1.0, &mut y);
+            self.add_flat_scatter(&adj.scat_flat, &phi, -1.0, &mut y);
         }
         Ok(y)
     }
@@ -1221,12 +1297,13 @@ impl MultiGroupOperator {
         self.apply_v_inv_with_volumes(&self.cell_volumes, true, x)
     }
 
-    fn accumulate_in_scatter_rhs(&self, adjoint: bool, g: usize, x: &[f64], group_rhs: &mut [f64]) {
-        let flat = if adjoint {
-            &self.scat_flat_t
-        } else {
-            &self.scat_flat
-        };
+    fn accumulate_in_scatter_rhs(
+        &self,
+        flat: &FlatScatter,
+        g: usize,
+        x: &[f64],
+        group_rhs: &mut [f64],
+    ) {
         if flat.other.is_empty() {
             return;
         }
@@ -1260,9 +1337,10 @@ impl MultiGroupOperator {
         SolverErr,
     > {
         Ok(if adjoint {
+            let adj = self.adjoint_parts()?;
             (
-                &self.within_group_t[g],
-                self.compact_t[g].as_ref(),
+                &adj.within_group[g],
+                adj.compact[g].as_ref(),
                 &self.adjoint_preconds()?[g],
             )
         } else {
@@ -1312,6 +1390,11 @@ impl MultiGroupOperator {
         };
         let mut group_rhs = vec![0.0_f64; dof_g];
         let mut pcg_ws = PcgWorkspace::default();
+        let flat = if adjoint {
+            &self.adjoint_parts()?.scat_flat
+        } else {
+            &self.scat_flat
+        };
         let upscat_tol = inner_tol.min(1.0e-8);
         let within_tol = if allow_upscatter {
             (upscat_tol * 0.25).max(1.0e-14)
@@ -1337,7 +1420,7 @@ impl MultiGroupOperator {
                 group_rhs.copy_from_slice(&rhs[g_off..g_off + dof_g]);
 
                 let t_sc = prof.as_ref().map(|_| Instant::now());
-                self.accumulate_in_scatter_rhs(adjoint, g, &x, &mut group_rhs);
+                self.accumulate_in_scatter_rhs(flat, g, &x, &mut group_rhs);
                 if let (Some(p), Some(s)) = (prof.as_deref_mut(), t_sc) {
                     p.scatter_rhs_ns = p.scatter_rhs_ns.saturating_add(elapsed_ns(s));
                 }
@@ -1600,7 +1683,7 @@ impl MultiGroupOperator {
             for g in 0..ng {
                 let g_off = g * dof_g;
                 group_rhs.copy_from_slice(&rhs[g_off..g_off + dof_g]);
-                self.accumulate_in_scatter_rhs(false, g, &x, &mut group_rhs);
+                self.accumulate_in_scatter_rhs(&self.scat_flat, g, &x, &mut group_rhs);
                 let (sol_g, _) = solve_within_with_precond(
                     &precond.within_group[g],
                     precond.compact[g].as_ref(),
@@ -4615,6 +4698,112 @@ mod tests {
         assert!((beta_small - 0.0038).abs() < 1.0e-12);
         // Verify SP3 also reports unscaled generation time Lambda (~4.14 us), not k*Lambda (< 0.4 us).
         assert!(sp3_small.0 < 0.25 && sp3_small.1 >= 0.99 * lam_exact);
+    }
+
+    /// Three-group, 9-cell `RZ` cross sections with heterogeneous down- and upscatter.
+    fn upscatter_test_xs() -> MacroXsField {
+        let mut xs = build_uniform_xs(
+            9,
+            3,
+            1,
+            &[0.18, 0.30, 0.42],
+            &[0.18, 0.30, 0.42],
+            &[1.9, 1.2, 0.85],
+            &[0.45, 0.28, 0.19],
+            &[0.007, 0.011, 0.018],
+            &[0.82, 0.16, 0.02],
+            &[0.82, 0.16, 0.02],
+            &[0.7, 0.2, 0.1],
+            &[0.0034],
+            &[1.0e-8, 5.0e-8, 2.0e-7],
+            &[2.0e-12; 3],
+            &[
+                vec![0.12, 0.002, 0.001],
+                vec![0.030, 0.22, 0.012],
+                vec![0.005, 0.045, 0.30],
+            ],
+        );
+        set_region_xs(
+            &mut xs,
+            4,
+            3,
+            1,
+            &[0.24, 0.40, 0.55],
+            &[0.24, 0.40, 0.55],
+            &[1.3, 0.9, 0.6],
+            &[0.3, 0.22, 0.14],
+            &[0.001, 0.002, 0.004],
+            &[0.9, 0.08, 0.02],
+            &[0.002],
+            &[1.0e-8, 5.0e-8, 2.0e-7],
+            &[3.0e-13; 3],
+            &[
+                vec![0.14, 0.004, 0.002],
+                vec![0.02, 0.26, 0.025],
+                vec![0.004, 0.05, 0.35],
+            ],
+        );
+        xs
+    }
+
+    #[test]
+    fn lazy_scatter_transpose_is_bitwise_identical_to_cellwise_csr_transpose() {
+        let xs = upscatter_test_xs();
+        let ng = xs.n_groups;
+        let flat = FlatScatter::build(&xs.sig_s0_cells, ng).unwrap();
+        let t_cells: Vec<CsrMatrixF64> = xs
+            .sig_s0_cells
+            .iter()
+            .map(|m| m.transpose().unwrap())
+            .collect();
+        let expected = FlatScatter::build(&t_cells, ng).unwrap();
+        let got = flat.transpose_cells(xs.n_cells, ng).unwrap();
+        assert_eq!(got.indptr, expected.indptr);
+        assert_eq!(got.other, expected.other);
+        assert_eq!(got.values.len(), expected.values.len());
+        assert!(
+            got.values
+                .iter()
+                .zip(&expected.values)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(
+            validate_scatter_cells(&xs).unwrap(),
+            "upscatter must be detected"
+        );
+    }
+
+    #[test]
+    fn forward_work_never_builds_adjoint_parts() {
+        let mesh = RzMesh::new(
+            vec![0.0, 20.0, 45.0, 70.0],
+            vec![0.0, 30.0, 70.0, 100.0],
+            vec![0, 1, 0, 1, 2, 1, 0, 2, 1],
+            BoundaryCond::Albedo(vec![0.15, 0.30, 0.45]),
+        )
+        .unwrap();
+        let xs = upscatter_test_xs();
+        let solver = FvmNeutronicsSolver::new(
+            TransportMode::TransportSp3,
+            EigenConfig {
+                allow_upscatter: true,
+                ..EigenConfig::default()
+            },
+        );
+        let op = solver.assemble_system(&mesh, &xs).unwrap();
+        let fwd = solver
+            .solve_eigenvalue(&op, &EigenTol::production())
+            .unwrap();
+        assert!(fwd.keff.is_finite() && fwd.keff > 0.0);
+        assert!(
+            op.adjoint.get().is_none(),
+            "forward solve built the adjoint"
+        );
+        let adj = solver
+            .solve_adjoint(&op, Some(fwd.keff), &EigenTol::production())
+            .unwrap();
+        assert!(op.adjoint.get().is_some(), "adjoint solve must build it");
+        assert!((adj.keff - fwd.keff).abs() < 1.0e-8 * fwd.keff);
     }
 
     #[test]

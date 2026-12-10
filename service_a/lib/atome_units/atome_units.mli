@@ -1,6 +1,9 @@
-(** Phantom-typed physical units, energy-group indices, and canonical nuclide IDs. *)
+(** Phantom-typed physical units, energy-group indices, and canonical nuclide IDs.
 
-module Units : sig
+    Every value is [portable]: the OxCaml mode checker verifies that none captures shared
+    mutable state, so the parsers built on them may run on any domain. *)
+
+module Units : sig @@ portable
   type barn
   type cm_inv
   type atom_per_b_cm
@@ -25,7 +28,7 @@ module Units : sig
   val sqrt_kelvin : kelvin qty -> float
 end
 
-module Group_idx : sig
+module Group_idx : sig @@ portable
   type src = private int
   type dst = private int
 
@@ -35,7 +38,7 @@ module Group_idx : sig
   val to_int_dst : dst -> int
 end
 
-module Nuclide_id : sig
+module Nuclide_id : sig @@ portable
   (** Canonical ZAI integer: [z * 10000 + a * 10 + isomer] or LFP [9900000..9909999]. *)
   type t = private int
 

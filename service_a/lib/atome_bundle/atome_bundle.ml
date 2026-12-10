@@ -7,6 +7,7 @@ module Escape_xs = Escape_xs
 module Collapse = Collapse
 module Sph = Sph
 module External_decks = External_decks
+module Par = Par
 module Pipeline = Pipeline
 module Cli = Cli
 
