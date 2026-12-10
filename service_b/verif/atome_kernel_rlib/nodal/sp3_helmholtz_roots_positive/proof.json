@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_sp3_helmholtz_roots_positive": { "prover": "z3", "time": 0.005 }
+    }
+  }
+}

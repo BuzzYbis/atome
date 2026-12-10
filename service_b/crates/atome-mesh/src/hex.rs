@@ -1390,6 +1390,139 @@ impl GeometryEngine for HexZMesh {
     }
 }
 
+/// Continuous per-cell absorber volume fraction `eta in [0.0, 1.0]` for 3D Hex-Z partial-node
+/// control-rod insertion (rod-cusping mitigation).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxialRodWeights {
+    /// Per-cell absorber fraction (`len = nz * n_hex * cells_per_hex`), indexed via `prism_cell_index`.
+    pub cell_rodded_frac: Vec<f64>,
+}
+
+struct BankRodSpan {
+    tip_layer: usize,
+    full_start: usize,
+    tip_frac: f64,
+}
+
+impl BankRodSpan {
+    fn from_ins_frac(
+        active_lo: usize,
+        active_hi: usize,
+        n_active: usize,
+        ins_frac: f64,
+    ) -> Result<Self, SolverErr> {
+        if !ins_frac.is_finite() || !(0.0..=1.0).contains(&ins_frac) {
+            return Err(SolverErr::InvalidInput(format!(
+                "control-rod insertion fraction {ins_frac} must be finite and in [0.0, 1.0]"
+            )));
+        }
+        let raw_layers = ins_frac * usize_to_f64(n_active);
+        let ins_layers = atome_kernel::cast::f64_to_usize_trunc(raw_layers.floor())?.min(n_active);
+        let tip_frac = (raw_layers - usize_to_f64(ins_layers)).clamp(0.0, 1.0);
+        let (tip_layer, full_start) =
+            atome_kernel::nodal::rod_tip_axial_layer(active_lo, active_hi, n_active, ins_layers)
+                .ok_or_else(|| {
+                    SolverErr::InvalidInput(
+                        "active axial span failed Creusot C24 rod_tip_axial_layer bounds"
+                            .to_string(),
+                    )
+                })?;
+        Ok(Self {
+            tip_layer,
+            full_start,
+            tip_frac,
+        })
+    }
+
+    fn layer_eta(&self, iz: usize, active_lo: usize, active_hi: usize) -> f64 {
+        if iz >= self.full_start && iz >= active_lo {
+            1.0
+        } else if iz == self.tip_layer && iz >= active_lo && iz <= active_hi {
+            self.tip_frac
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Builds continuous per-cell absorber volume fractions `eta in [0.0, 1.0]` (`len = nz * n_hex * cells_per_hex`)
+/// for top-down control-rod insertion, validated against Creusot `C24`
+/// [`atome_kernel::nodal::rod_tip_axial_layer`].
+///
+/// Fully rodded layers (`iz >= full_start`) receive `1.0`, the single tip layer receives the exact
+/// fractional overlap `0 < eta < 1` whenever `ins_frac * n_active` is non-integer, and layers
+/// below the tip as well as non-control-rod assemblies receive `0.0`.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if `cells_per_hex == 0`, `axial_zones` has no contiguous
+/// `ActiveCore` span, any insertion fraction is outside `[0.0, 1.0]`, or cell indexing overflows.
+pub fn build_core_rod_weights_3d(
+    map: &CoreMap,
+    axial_zones: &[AxialZoneKind],
+    cells_per_hex: usize,
+    scp_inner_ins_frac: f64,
+    scp_outer_ins_frac: f64,
+    sac_ins_frac: f64,
+) -> Result<AxialRodWeights, SolverErr> {
+    if cells_per_hex == 0 || axial_zones.is_empty() {
+        return Err(SolverErr::InvalidInput(
+            "build_core_rod_weights_3d requires non-empty axial_zones and cells_per_hex >= 1"
+                .to_string(),
+        ));
+    }
+    let nz = axial_zones.len();
+    let n_hex = map.assemblies.len();
+    let total = nz
+        .checked_mul(n_hex)
+        .and_then(|v| v.checked_mul(cells_per_hex))
+        .ok_or_else(|| SolverErr::InvalidInput("3D rod weight count overflow".to_string()))?;
+
+    let active_indices: Vec<usize> = axial_zones
+        .iter()
+        .enumerate()
+        .filter_map(|(iz, z)| matches!(z, AxialZoneKind::ActiveCore).then_some(iz))
+        .collect();
+    let (&active_lo, &active_hi) = active_indices
+        .first()
+        .zip(active_indices.last())
+        .ok_or_else(|| {
+            SolverErr::InvalidInput(
+                "axial_zones must contain at least one ActiveCore layer".to_string(),
+            )
+        })?;
+    let n_active = active_indices.len();
+
+    let scp_in = BankRodSpan::from_ins_frac(active_lo, active_hi, n_active, scp_inner_ins_frac)?;
+    let scp_out = BankRodSpan::from_ins_frac(active_lo, active_hi, n_active, scp_outer_ins_frac)?;
+    let sac = BankRodSpan::from_ins_frac(active_lo, active_hi, n_active, sac_ins_frac)?;
+
+    let mut cell_rodded_frac = vec![0.0_f64; total];
+    for iz in 0..nz {
+        for (sa_idx, sa) in map.assemblies.iter().enumerate() {
+            let eta = match sa.zone {
+                AssemblyZone::MainControlRod => {
+                    let span = match sa.cr_bank {
+                        ControlRodBank::ScpInner => &scp_in,
+                        _ => &scp_out,
+                    };
+                    span.layer_eta(iz, active_lo, active_hi)
+                }
+                AssemblyZone::BackupShutdown => sac.layer_eta(iz, active_lo, active_hi),
+                _ => 0.0,
+            };
+            for sub in 0..cells_per_hex {
+                let cell =
+                    prism_cell_index(iz, sa_idx, sub, n_hex, cells_per_hex).ok_or_else(|| {
+                        SolverErr::InvalidInput("C17 prism index overflow".to_string())
+                    })?;
+                cell_rodded_frac[cell] = eta;
+            }
+        }
+    }
+
+    Ok(AxialRodWeights { cell_rodded_frac })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1596,5 +1729,148 @@ mod tests {
         let regs_3d = build_core_regions_3d(&map, &ax_kinds, 1, 0.5, 0.5, 0.0, reg_lut).unwrap();
         assert_eq!(regs_3d.len(), 919 * 8);
         assert!(regs_3d.contains(&4) && regs_3d.contains(&5) && regs_3d.contains(&7));
+    }
+
+    fn assert_sa_rod_profile(
+        weights: &AxialRodWeights,
+        ax_kinds: &[AxialZoneKind],
+        n_hex: usize,
+        cph: usize,
+        sa_idx: usize,
+        expected_frac: f64,
+        is_cr: bool,
+    ) {
+        let n_active = ax_kinds
+            .iter()
+            .filter(|z| matches!(z, AxialZoneKind::ActiveCore))
+            .count();
+        for sub in 0..cph {
+            let mut active_sum = 0.0_f64;
+            let mut n_partial = 0_usize;
+            for (iz, &ax) in ax_kinds.iter().enumerate() {
+                let cell = prism_cell_index(iz, sa_idx, sub, n_hex, cph).unwrap();
+                let eta = weights.cell_rodded_frac[cell];
+                match ax {
+                    AxialZoneKind::ActiveCore => {
+                        active_sum += eta;
+                        if eta > 0.0 && eta < 1.0 {
+                            n_partial += 1;
+                        }
+                    }
+                    AxialZoneKind::LowerPlenum | AxialZoneKind::LowerBlanket => {
+                        assert_eq!(eta.to_bits(), 0.0_f64.to_bits());
+                    }
+                    AxialZoneKind::UpperBlanket | AxialZoneKind::UpperPlenum => {
+                        let expect_top = if is_cr { 1.0_f64 } else { 0.0_f64 };
+                        assert_eq!(eta.to_bits(), expect_top.to_bits());
+                    }
+                }
+            }
+            let expected_sum = expected_frac * usize_to_f64(n_active);
+            assert!(
+                (active_sum - expected_sum).abs() < 1.0e-12,
+                "sa={sa_idx}, sub={sub}: got {active_sum}, expected {expected_sum}"
+            );
+            let expected_partial =
+                usize::from((expected_sum - expected_sum.round()).abs() > 1.0e-12);
+            assert_eq!(n_partial, expected_partial);
+        }
+    }
+
+    #[test]
+    fn partial_node_rod_weights_conserve_insertion_depth_and_match_c24() {
+        let map = CoreMap::superphenix_919().unwrap().to_sector_120().unwrap();
+        let n_hex = map.assemblies.len();
+        let (_, ax_kinds) = build_superphenix_axial_z_edges(1, 1, 10, 1, 1);
+
+        let scp_in_idx = map
+            .assemblies
+            .iter()
+            .position(|a| {
+                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner
+            })
+            .unwrap();
+        let scp_out_idx = map
+            .assemblies
+            .iter()
+            .position(|a| {
+                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter
+            })
+            .unwrap();
+        let sac_idx = map
+            .assemblies
+            .iter()
+            .position(|a| a.zone == AssemblyZone::BackupShutdown)
+            .unwrap();
+        let fuel_idx = map
+            .assemblies
+            .iter()
+            .position(|a| a.zone == AssemblyZone::InnerCoreMox)
+            .unwrap();
+
+        let cph = 6_usize;
+        for ins in [0.0_f64, 0.35, 0.40, 1.0] {
+            let weights =
+                build_core_rod_weights_3d(&map, &ax_kinds, cph, ins, ins * 0.5, 1.0 - ins).unwrap();
+            assert_eq!(weights.cell_rodded_frac.len(), ax_kinds.len() * n_hex * cph);
+            assert!(
+                weights
+                    .cell_rodded_frac
+                    .iter()
+                    .all(|&eta| eta.is_finite() && (0.0..=1.0).contains(&eta))
+            );
+
+            for (sa_idx, expected_frac, is_cr) in [
+                (scp_in_idx, ins, true),
+                (scp_out_idx, ins * 0.5, true),
+                (sac_idx, 1.0 - ins, true),
+                (fuel_idx, 0.0, false),
+            ] {
+                assert_sa_rod_profile(
+                    &weights,
+                    &ax_kinds,
+                    n_hex,
+                    cph,
+                    sa_idx,
+                    expected_frac,
+                    is_cr,
+                );
+            }
+        }
+
+        // Exact parity with build_core_regions_3d at integer-layer insertion 0.40.
+        let reg_lut = SpxRegionIndices {
+            ic_mox: 0,
+            oc_mox: 1,
+            rad_blanket: 2,
+            ax_blanket: 3,
+            scp_abs: 4,
+            scp_foll: 5,
+            sac_abs: 6,
+            dimep_dil: 7,
+            steel_refl: 8,
+            na_plenum: 9,
+        };
+        let regs_04 = build_core_regions_3d(&map, &ax_kinds, 1, 0.40, 0.40, 0.0, reg_lut).unwrap();
+        let w_04 = build_core_rod_weights_3d(&map, &ax_kinds, 1, 0.40, 0.40, 0.0).unwrap();
+        for (cell, &reg) in regs_04.iter().enumerate() {
+            if reg == reg_lut.scp_abs || reg == reg_lut.sac_abs {
+                assert_eq!(w_04.cell_rodded_frac[cell].to_bits(), 1.0_f64.to_bits());
+            } else {
+                assert_eq!(w_04.cell_rodded_frac[cell].to_bits(), 0.0_f64.to_bits());
+            }
+        }
+
+        // Error guards: out-of-range fraction, zero cells_per_hex, non-contiguous active span.
+        assert!(build_core_rod_weights_3d(&map, &ax_kinds, 1, -0.01, 0.0, 0.0).is_err());
+        assert!(build_core_rod_weights_3d(&map, &ax_kinds, 1, 1.01, 0.0, 0.0).is_err());
+        assert!(build_core_rod_weights_3d(&map, &ax_kinds, 1, f64::NAN, 0.0, 0.0).is_err());
+        assert!(build_core_rod_weights_3d(&map, &ax_kinds, 0, 0.5, 0.5, 0.0).is_err());
+        let non_contig = [
+            AxialZoneKind::ActiveCore,
+            AxialZoneKind::UpperBlanket,
+            AxialZoneKind::ActiveCore,
+        ];
+        assert!(build_core_rod_weights_3d(&map, &non_contig, 1, 0.5, 0.5, 0.0).is_err());
     }
 }

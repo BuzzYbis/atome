@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_tri_in_hex_neighbor_involution": {
+        "prover": "alt-ergo",
+        "time": 0.037
+      }
+    }
+  }
+}

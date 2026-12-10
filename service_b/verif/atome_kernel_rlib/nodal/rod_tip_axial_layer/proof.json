@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_rod_tip_axial_layer": { "prover": "alt-ergo", "time": 0.062 }
+    }
+  }
+}
