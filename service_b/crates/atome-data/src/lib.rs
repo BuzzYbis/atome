@@ -539,6 +539,35 @@ pub struct DecayHeatMetadata {
     pub lambda_h_s_inv: Vec<f64>, // [J]
 }
 
+impl DecayHeatMetadata {
+    /// Canonical 23-group ANSI/ANS-5.1 U-235 decay-heat constants (`NUREG/CR-4356` / `ANS-5.1-1979`)
+    /// matching `service_a/lib/atome_bundle/pipeline.ml`.
+    #[must_use]
+    pub fn ans51_default_23() -> Self {
+        let lambda_h_s_inv = vec![
+            2.2138e+1, 5.1587e-1, 1.9594e-1, 1.0314e-1, 3.3656e-2, 1.1681e-2, 3.5870e-3, 1.3930e-3,
+            6.2630e-4, 1.8906e-4, 5.4988e-5, 2.0958e-5, 1.0010e-5, 2.5438e-6, 6.6361e-7, 1.2290e-7,
+            2.7213e-8, 4.3714e-9, 7.5780e-10, 2.4786e-10, 2.2384e-13, 2.4600e-14, 1.5699e-14,
+        ];
+        let alpha_ans = [
+            6.5057e-1, 5.1264e-1, 2.4384e-1, 1.3850e-1, 5.5440e-2, 2.2225e-2, 3.3088e-3, 9.3015e-4,
+            8.0943e-4, 1.9567e-4, 3.2535e-5, 7.5595e-6, 2.5232e-6, 4.9948e-7, 1.8531e-7, 2.6608e-8,
+            2.2398e-9, 8.1641e-12, 8.7797e-11, 2.5131e-14, 3.2176e-16, 4.5038e-17, 7.4791e-17,
+        ];
+        let raw_e: Vec<f64> = alpha_ans
+            .iter()
+            .zip(&lambda_h_s_inv)
+            .map(|(&a, &lam)| a / lam)
+            .collect();
+        let total_e: f64 = raw_e.iter().sum();
+        let alpha_h = raw_e.into_iter().map(|e| e / total_e).collect();
+        Self {
+            alpha_h,
+            lambda_h_s_inv,
+        }
+    }
+}
+
 /// Immutable, validated in-memory `NuclearDataBundle` v1.0.
 ///
 /// All fields are private and can only be constructed via [`NuclearDataBundle::try_new`],
@@ -1204,6 +1233,8 @@ pub struct ThField {
     pub t_clad_outer: Vec<Kelvin>,
     /// Wall heat flux `q''_w` `[W/m^2]` per `(channel, axial)` node.
     pub q_wall: Vec<f64>,
+    /// Nodal thermal power `[W]` deposited per `(channel, axial)` node when this state was solved.
+    pub q_node_w: Vec<f64>,
     /// Sodium specific enthalpy per `(channel, axial)` node.
     pub h_na: Vec<JPerKg>,
     /// Channel inlet sodium specific enthalpy `[n_channels]`.
@@ -1244,6 +1275,7 @@ impl ThField {
             t_clad_inner: t_clad,
             t_clad_outer: Vec::new(),
             q_wall: Vec::new(),
+            q_node_w: Vec::new(),
             h_na: Vec::new(),
             h_in_ch: Vec::new(),
             h_out_ch: Vec::new(),
@@ -1261,8 +1293,46 @@ pub struct CoreBoundaryInputs {
     pub mdot_core: KgPerS,
     /// Upper core outlet plenum pressure `[Pa]`.
     pub p_out: Pascal,
-    /// Control-rod bank insertion heights `[m]`.
+    /// Control-rod bank insertion heights `[cm]`.
     pub z_cr: Vec<f64>,
+}
+
+/// Pure, rollback-safe TH stepper: consumes `prev: &ThField` cleanly without mutating `t_n` state.
+pub trait ThermalHydraulicsModel: Send + Sync {
+    /// Solves the steady-state coupled thermal-hydraulic field for zonal power `power` and boundary conditions `bc`.
+    ///
+    /// # Errors
+    /// Returns `SolverErr` on invalid inputs, invalid thermal state, or non-convergence.
+    fn solve_steady(&self, power: &[f64], bc: &CoreBoundaryInputs) -> Result<ThField, SolverErr>;
+
+    /// Advances the thermal-hydraulic state implicitly from `prev` over time step `dt` `[s]`.
+    ///
+    /// # Errors
+    /// Returns `SolverErr` on invalid inputs, mismatched state dimensions, or solver failure.
+    fn step_implicit(
+        &self,
+        prev: &ThField,
+        power: &[f64],
+        bc: &CoreBoundaryInputs,
+        dt: f64,
+    ) -> Result<ThField, SolverErr>;
+}
+
+/// Diagnostic metrics returned by one transient solver macro-step (`ATOME-SPEC-02` Sec. 6.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepStats {
+    /// Accepted time step size `[s]`.
+    pub dt_used: f64,
+    /// Suggested next macro-step size from the adaptive controller `[s]`.
+    pub dt_next: f64,
+    /// Relative shape distortion `eta_Psi` at step acceptance (`0.0` for `DirectImplicit`).
+    pub shape_err: f64,
+    /// Inner implicit TH + prompt-expansion Picard iterations executed.
+    pub picard_iters: usize,
+    /// Number of PCQM macro-step rejections prior to acceptance.
+    pub rejections: usize,
+    /// Total space-time linear Krylov iterations executed during the step.
+    pub krylov_iters: usize,
 }
 
 /// Contiguous scalar group-flux vector across mesh cells and energy groups.

@@ -1,6 +1,8 @@
 # Atome Engineering & Formal Verification Roadmap
 
 > **Scope:** Implementation, mathematical proof, deductive verification (**Creusot / Why3 / Z3**), and international SFR benchmark validation roadmap for **Atome** — the polyglot **OxCaml → HDF5 → Rust** coupled neutronics, depletion, and liquid-sodium thermal-hydraulics simulation suite.
+>
+> **Pinnacle (North Star):** [Milestone 10](#milestone-10--pinnacle-v30-industry-grade-scorecard--accuracy--speed--proof) is the capstone every other milestone builds toward. It means delivering industry-grade accuracy against a continuous-energy Monte Carlo reference at nodal-code speed on a single workstation, with formally proven solver kernels. That combination does not exist today in an open-source code.
 
 ---
 
@@ -10,7 +12,7 @@ Every solver milestone is gated by a **three-layer verification strategy**:
 
 1. **Layer 0 — Formula & Closure Verification (Single Source of Truth in Rust + Creusot):** Regression and exact-rational (`i128`) differential tests in Rust against tabulated primary-source values (`ORNL/TM-2000/351` MOX $k$/$\mathrm{PuO}_2$ $c_p$, `IAEA-TECDOC-1496` $\mathrm{UO}_2$ $c_p$, `ANL/RE-95/2` sodium, `DASSH` Cheng–Todreas) paired with Creusot `Real` closure proofs (`atome-kernel::{closures, marshak}`) checking positivity, monotonicity, and regime ordering directly on the exact rational constants executed at runtime (zero detached `.smt2` drift).
 2. **Layer 1 — Specification & Analytical Proofs (`P1`–`P5`):** Core SPD (`P1a`), exact perturbation (`P1b`), Bateman positivity/atom-conservation (`P2`), Marshak boundary-invertibility (`P3`), discrete-adjoint (`P4`), and TDMA weak diagonal dominance / telescoping enthalpy-balance (`P5a`, `P5b`) guarantees are proven analytically inside [main_physics.typ](main_physics.typ) (`ATOME-SPEC-01`) and [main_numerics.typ](main_numerics.typ) (`ATOME-SPEC-02`).
-3. **Layer 2 — Code-Level Deductive Proofs (`C1`–`C14`) + Numerical/Physics V&V:**
+3. **Layer 2 — Code-Level Deductive Proofs (`C1`–`C18` and `C22` proved; `C19`–`C21` planned for `M8c`) + Numerical/Physics V&V:**
    - **Service A (OxCaml `5.4.0+ox`):** Enforces physical units (`barn`, `cm_inv`, `atom_per_b_cm`, `kelvin`, `ev`, `s_inv`) via per-unit constructors, group-index directionality (`src` vs. `dst`), and exhaustive ENDF-6 `MF`/`MT` matching at **compile time**, backed by **QCheck** property tests.
    - **Service B (Rust `atome-kernel` + Creusot / Why3 / Z3):** Isolates discrete indexing, `ZAI` bijections, mesh topology, lookup bracketing, Marshak/TDMA algebraic invariants (`Real` ghost spec), and control-loop guards into pure kernels proven deductively via `cargo creusot` (`cargo-creusot 0.14.0-dev`, `creusot-std`, `nightly-2026-08-03`, `Why3 1.8.2+git`, `why3find`, `Z3 4.15.3`, `Alt-Ergo 2.6.2`, `CVC5 1.3.1`, excluding `cvc4`).
    - **Numerical & Physical Validation:** Floating-point PDE accuracy, iterative solver convergence, and empirical closures are verified via **Method of Manufactured Solutions (MMS)** sweeps, six automated mathematical self-consistency checks (with an explicit **Verification Mode** using tight $10^{-13}$ direct/inner tolerances), and open international **Superphénix / OECD-NEA / PHÉNIX** benchmarks ([07_verification.typ](sections_numerics/07_verification.typ)).
@@ -34,7 +36,15 @@ flowchart LR
   M7a --> M8a["M8a (Tier 2a / v2.0): Hot-SA 546-Subchannel Zoom"]
   M7b --> M8b["M8b (Tier 2b / v2.0): Blackwell RTX GPU + Full-Core Pin TH"]
   M8a --> M8b
+  M1 --> M8c["M8c (v2.0+ — 90 GB Blackwell): Warp-Batched Nonlinear BEPU & Parametric Engine (C19-C21)"]
+  M3 --> M8c
+  M6 --> M8c
+  M8b --> M8c
   M8b --> M9["M9 (Tier 3 / v3+ Opt.): Local Pin-Mesh Neutronics"]
+  M7b --> M10["M10 (Pinnacle / v3.0): Industry-Grade Scorecard — Accuracy x Speed x Proof"]
+  M8b --> M10
+  M8c --> M10
+  M9 -.-> M10
 ```
 
 ---
@@ -65,13 +75,13 @@ atome/
 │   ├── bin/                      # 1-line main.ml -> Atome_bundle.Cli.run ()
 │   ├── lib/
 │   │   ├── atome_units/          # Phantom-typed units & Group_idx
-│   │   ├── atome_endf/           # GENDF (NJOY GROUPR) & raw ENDF-6 MF=1/8 parsers
+│   │   ├── atome_endf/           # GENDF (NJOY GROUPR), ENDF-6 MF=1/8 & MF=31/33/35 cov (`M8c` v2.0)
 │   │   └── atome_bundle/         # Bondarenko sig0, group collapse, SPH, HDF5/JSON writer & CLI
 │   └── test/                     # Compile-fail tests & QCheck invariant suites
 └── service_b/                    # Rust Cargo workspace (Core Physics Solver)
     ├── Cargo.toml
     └── crates/
-        ├── atome-kernel/         # Pure Creusot-verified kernels (C1-C14, Why3/Z3)
+        ├── atome-kernel/         # Pure Creusot-verified kernels (C1-C18 proved, C19-C21 planned M8c, Why3/Z3)
         ├── atome-data/           # Pure GPU-ready flat FP64 SoA/CSR structs (zero IO)
         ├── atome-io/             # Sole IO boundary (std::fs, libhdf5 shim, serde_json, sha2)
         ├── atome-mesh/           # Pure RZ, Hex2D, HexZ cell-face topology & thermal expansion
@@ -79,6 +89,8 @@ atome/
         ├── atome-depletion/      # Pure substepped CRAM-14/16 (IPF/PFD) & CE/LI, LE/QI coupling
         ├── atome-th/             # Pure TDMA MOX pin, Cheng-Todreas/Fink Na channel, Picard AA
         ├── atome-viz/            # Hybrid Plotters (2D/SVG/PNG/GIF/live) + VTU/PVD (3D ParaView) + CSV
+        ├── atome-cuda/           # [Planned M8b/M8c] Isolated --features cuda (cudarc/NVRTC) FFI crate
+        ├── atome-uq/             # [Planned M8c] Seeded LHS/Sobol sampler, Wilks 95/95 & warp-batched BEPU
         └── atome-cli/            # 1-line main.rs -> lib driver, MMS runner & SFR benchmarks
 ```
 
@@ -95,11 +107,13 @@ atome/
 | **M4** | Substepped CRAM-14/16 (`IPF`/`PFD`), $\mathrm{Xe}/\mathrm{Sm}$ & CE/LI–LE/QI | `P2` | `C9`–`C10` | 3-nuclide chain ($< 10^{-12} \|N(0)\|$), closed-chain atoms ($< 10^{-13}$) |
 | **M5** | Radial pin TDMA, 1D Na channel, feedbacks & Anderson Picard | `P5` | `C11`–`C13` | Analytical pin $O(\Delta r^2)$, global enthalpy balance ($< 10^{-12}$) |
 | **M6** | PCQM + Radau IIA, ANS-5.1 decay heat, Direct BDF-2 & **KGH feedback CLI** | — | `C14` | Verification-mode null transient ($< 10^{-10}$), $1.15\;\$$ PCQM vs. BDF-2 ($< 0.5\%$), Superphénix $(k, g, h)$ check |
-| **M7a** | **Tier 1 (v1.5):** Full 919-hex (or 307-hex) 1.60 m 3D FVM-$\mathrm{SP}_3$ + exact-pin OpenMC XS/SPH ($117{,}493$ pin powers, $941$ TDMA pins) | — | Full `C1`–`C14` CI green | Superphénix Part I (`Conf1`/`Conf2`) & II, OECD/NEA SFR & Phénix CRW |
-| **M7b** | **v1.5+:** **Level 2 Trigonal-$Z$ NEM $\mathrm{SP}_3$** upgrade & re-validation | — | Full `C1`–`C14` CI green | Tightened criticality ($\pm 100\;\text{pcm}$) & full Part I/II/NEA parity |
-| **M8a** | **Tier 2a (v2.0):** Hot-assembly `SubchannelThModel` (546-subchannel / 271-pin zoom on top $N_{\text{hot}} = 1\text{–}7$ SAs, Cheng–Todreas sweeping) | — | `C1`–`C14` + subchannel bounds | Intra-bundle $\Delta T_{\text{sub}}$ & hot-pin temperature convergence vs. `DASSH` |
-| **M8b** | **Tier 2b (v2.0 — Blackwell RTX):** `--features cuda` (`cudarc` + cuSPARSE BSR + FP64/FP32 precond.) + batched CRAM-16 + all $97{,}018$–$117{,}493$ TH pins | — | `C1`–`C14` + CPU oracle bit-parity | Full 3D 33-group + full-core pin-by-pin subchannel solve ($\sim 4\text{–}6\;\text{GB}$ VRAM) |
-| **M9** | **Tier 3 (v3+ Optional):** Local explicit pin-cell neutronics mesh inside $1\text{–}7$ target SAs ($31\;\mathrm{B}_4\mathrm{C}$ + up to $1{,}626$ MOX pins) | — | Full `C1`–`C14` CI green | Pin-mesh vs. Tier 1 SPH/form-factor absorber/diluent power parity |
+| **M7a** | **Tier 1 (v1.5):** Full 919-hex (or 307-hex) 1.60 m 3D FVM-$\mathrm{SP}_3$ + exact-pin OpenMC XS/SPH ($117{,}493$ pin powers, $941$ TDMA pins) | — | Full `C1`–`C14` CI green + `C15`–`C17` (proved ahead: reorderings & index maps, prefix/envelope layouts, hex lattice) | Superphénix Part I (`Conf1`/`Conf2`) & II, OECD/NEA SFR & Phénix CRW |
+| **M7b** | **v1.5+:** **Level 2 Trigonal-$Z$ NEM $\mathrm{SP}_3$** upgrade & re-validation | — | Full `C1`–`C17` CI green (`C17` prism-cell bijection for trigonal-$Z$ nodes) | Tightened criticality ($\pm 100\;\text{pcm}$) & full Part I/II/NEA parity |
+| **M8a** | **Tier 2a (v2.0):** Hot-assembly `SubchannelThModel` (546-subchannel / 271-pin zoom on top $N_{\text{hot}} = 1\text{–}7$ SAs, Cheng–Todreas sweeping) | — | `C1`–`C17` + subchannel graph bounds (`C17` proves the $6R^2 / 6R / 6$ counts) | Intra-bundle $\Delta T_{\text{sub}}$ & hot-pin temperature convergence vs. `DASSH` |
+| **M8b** | **Tier 2b (v2.0 — Blackwell RTX):** `--features cuda` (`cudarc` + cuSPARSE BSR + FP64/FP32 precond.) + batched CRAM-16 + all $97{,}018$–$117{,}493$ TH pins | — | `C1`–`C18` (`C18` triangular splits for GPU scheduling) + CPU oracle bit-parity | Full 3D 33-group + full-core pin-by-pin subchannel solve ($\sim 2.5\text{–}4.5\;\text{GB}$ VRAM, $\le 6\;\text{GB}$) |
+| **M8c** | **Tier 2c (v2.0+ — 90 GB Blackwell):** Warp-batched `[group][cell][replica]` nonlinear BEPU (`atome-uq`, `bundle.h5` v2.0 `/uq/covariances/`), operational critical-search Wilks 95/95 & 1-shot parametric sweeps | — | `C1`–`C18` + `C19`–`C21` (`uq_sampler`, `wilks_stats`, `batch_layout`) + bit-exact replica parity | Replica parity vs. `M8b`/CPU ($|\Delta k_{\text{eff}}| \le 10^{-10}$), linear adjoint $\mathbf{S}^T\mathbf{M}\mathbf{S}$ check ($< 1\%$), 21-pt S-curve $\le 5\;\text{s}$, 59-run Tier 2b BEPU $\le 60\;\text{s}$ ($\le 90\;\text{GB}$ VRAM) |
+| **M9** | **Tier 3 (v3+ Optional):** Local explicit pin-cell neutronics mesh inside $1\text{–}7$ target SAs ($31\;\mathrm{B}_4\mathrm{C}$ + up to $1{,}626$ MOX pins) | — | Full `C1`–`C18` CI green | Pin-mesh vs. Tier 1 SPH/form-factor absorber/diluent power parity |
+| **M10** | **Pinnacle (v3.0): Industry-grade scorecard.** Accuracy against continuous-energy OpenMC and the experimental benchmarks, nodal-code speed on one workstation, formal assurance, uncertainty quantification and software QA | — | Full `C1`–`C21` (`C1`–`C18` + `M8c` `C19`–`C21`) + every hot-path kernel proven (Creusot) or bounded (Kani) | $k_{\text{eff}}$ $\pm 100\;\text{pcm}$, assembly power $\pm 1\%$ RMS, coefficients $\pm 5\%$ at $\geq 1{,}000\times$ OpenMC time-to-matched-accuracy; full-core steady state $\leq 10\;\text{s}$ (M2 CPU); Blackwell RTX pin-resolved coupled steady state $\leq 10\;\text{s}$ with CPU-oracle parity; 90 GB RTX PRO 6000 `M8c` 59-run Wilks 95/95 BEPU $\le 60\;\text{s}$ (steady) / $\le 5\;\text{min}$ ($100\;\text{s}$ transient) |
 
 ---
 
@@ -127,9 +141,9 @@ atome/
 ### Milestone 1 — `JEFF-3.3` Data Production, `Service A` (OxCaml Pipeline) & `NuclearDataBundle` v1.0
 - **Objectives:**
   - Standardize v1 nuclear data on **`JEFF-3.3`** (with `ENDF/B-VIII.1` as cross-check; `JEFF-4.0` and pointwise ACE/OpenMC fine-group integration deferred beyond v1).
-  - Run **`NJOY2016`** (`RECONR`/`BROADR`/`UNRESR`/`GROUPR`) on Colab High-RAM CPU across all tracked nuclides, 7 temperatures, and 8 $\sigma_0$ values to generate an immutable `GENDF` cache; download the official pre-built OpenMC `JEFF-3.3` HDF5 `.tar.xz` library and run headless `OpenMC` CLI (XML emitted and `statepoint.*.h5` tallies parsed directly in OxCaml/Rust, zero Python) to produce Superphénix reference supercell tallies and SPH factors ($\mu_{m,g}$).
+  - Run **`NJOY2016`** (`RECONR`/`BROADR`/`UNRESR`/`GROUPR`) on Colab High-RAM CPU across all tracked nuclides, 7 temperatures, and 8 $\sigma_0$ values to generate an immutable `GENDF` cache; download the official pre-built OpenMC `JEFF-3.3` HDF5 `.tar.xz` library and run headless `OpenMC` CLI (XML emitted and `statepoint.*.h5` tallies parsed directly in OxCaml/Rust, zero Python) to produce Superphénix reference supercell tallies and SPH factors ($\mu_{m,g}$), modeling blankets/reflectors in a **transversal core–blanket–reflector column** (Garcia-Cervantes Fig. 6.20) and outer-curtain SCP control rods in a **multi-assembly color-set with adjacent DIMEP steel diluents** (Fig. 6.27C).
   - Implement phantom-typed units (`Units`: per-unit constructors `barn`, `cm_inv`, `atom_per_b_cm`, `kelvin`, `ev`, `s_inv`, keeping `of_float` private; Flambda2 unboxing with optional `float#` hot loops) and distinct `Group_idx.src` / `Group_idx.dst` types ([06_api_software.typ](sections_numerics/06_api_software.typ)).
-  - Implement `Nuclide_id` (`ZAI = 10000 Z + 10 A + M` plus reserved `9900000..9909999` for `LFP_*`), NJOY `GENDF` ingestor, raw ENDF-6 parsers (`MF=1/MT=458`, `MF=8/MT=454,457,459`), ECCO-33 $\to$ $G$-group collapsing, Bondarenko $\sigma_0$ self-shielding (including `elastic`/`p1_transport` $f$-factors and `/metadata/escape_xs`), SPH import, region-spectrum $1/v_g$ weighting, spontaneous fission (`lambda_sf_s_inv`, `sf_yields`), and HDF5 + `manifest.json` emission (`bundle.h5`) recording `sha256_provenance`, `bundle_sha256`, and NJOY/OpenMC/HDF5 versions.
+  - Implement `Nuclide_id` (`ZAI = 10000 Z + 10 A + M` plus reserved `9900000..9909999` for `LFP_*`), NJOY `GENDF` ingestor, raw ENDF-6 parsers (`MF=1/MT=458`, `MF=8/MT=454,457,459`), ECCO-33 $\to$ $G$-group collapsing, Bondarenko $\sigma_0$ self-shielding (including `elastic`/`p1_transport` $f$-factors and `/metadata/escape_xs`), SPH import, region-spectrum $1/v_g$ weighting, spontaneous fission (`lambda_sf_s_inv`, `sf_yields`), and HDF5 + `manifest.json` emission (`bundle.h5`) recording `sha256_provenance`, `bundle_sha256`, and NJOY/OpenMC/HDF5 versions. Archiving `NJOY2016` (`ERRORR`) / `JEFF-3.3` `MF=31/33/35` covariance matrices alongside `GENDF` feeds `Service A`'s Schema v2.0 PSD-projected Cholesky factors (`/uq/covariances/` $\mathbf{L}$) in [Milestone 8c](#milestone-8c--90-gb-blackwell-warp-batched-nonlinear-bepu--parametric-ensemble-engine-atome-uq) and linear covariance propagation in [Milestone 10](#milestone-10--pinnacle-v30-industry-grade-scorecard--accuracy--speed--proof).
   - Implement Rust `NuclearDataBundle` reader and `CrossSectionProvider` with linear-in-$\sqrt{T}$ Doppler and cubic-spline/rational $\ln\sigma_0$ interpolation.
 - **Creusot Proof Obligations (`atome-kernel`):**
   - `C1` (`zai`): Prove `zai_encode(z, a, m)` $\leftrightarrow$ `zai_decode(zai)` is an exact bijection with zero `u32` overflow for $0 \leqslant Z \leqslant 118$, $0 \leqslant A \leqslant 300$, $0 \leqslant M \leqslant 9$.
@@ -164,7 +178,7 @@ atome/
 - **Objectives:**
   - Implement within-group Krylov solvers (PCG + `IC(0)`/Block-Jacobi; BiCGSTAB/GMRES($m$) fallback) with Eisenstat–Walker adaptive forcing (production floor $10^{-9}$; **Verification Mode** direct/tight $10^{-13}$ floor) ([02_eigenvalue.typ](sections_numerics/02_eigenvalue.typ)).
   - Implement Adaptive Wielandt-Shifted Power Iteration (`alg:wielandt`) and Krylov–Schur outer eigensolver with `allow_upscatter` toggle.
-  - Implement exact transposed algebraic discrete adjoint solver ($\mathcal{M}^T \Phi^\dagger = \frac{1}{k_{\text{eff}}^\dagger} \mathcal{F}^T \Phi^\dagger$), kinetics parameters ($\beta_{\text{eff},i}, \Lambda$), exact perturbation reactivity $\Delta\rho$, and power normalization ($P_{\text{th}}$).
+  - Implement exact transposed algebraic discrete adjoint solver ($\mathcal{M}^T \Phi^\dagger = \frac{1}{k_{\text{eff}}^\dagger} \mathcal{F}^T \Phi^\dagger$), kinetics parameters ($\beta_{\text{eff},i}, \Lambda$), exact perturbation reactivity $\Delta\rho$, and power normalization ($P_{\text{th}}$). Exact discrete-adjoint sensitivity vectors $\mathbf{S}$ provide first-order covariance propagation ($\mathbf{S}^T\mathbf{M}\mathbf{S}$) in `M10` and the $< 1\%$ small-perturbation reference check for nonlinear ensemble BEPU in [Milestone 8c](#milestone-8c--90-gb-blackwell-warp-batched-nonlinear-bepu--parametric-ensemble-engine-atome-uq).
 - **Creusot Proof Obligations (`atome-kernel`):**
   - `C7` (`transpose`): Prove CSR/BSR transpose preserves `nnz`, produces strictly sorted column indices per row, satisfies $(A^T)_{ji} = A_{ij}$, and reverse group sweep visits $g = G-1 \dots 0$ safely.
   - `C8` (`wielandt`): Prove adaptive Wielandt shift clamp $k_s \geqslant k^{(m)} + \delta_{\min}$ ($\delta_{\min} > 0$) prevents shift singularity.
@@ -209,7 +223,7 @@ atome/
 
 ---
 
-### Milestone 6 — Stiff Fast-Reactor Transients (PCQM + Radau IIA + Direct BDF-2)
+### Milestone 6 — Stiff Fast-Reactor Transients (PCQM + Radau IIA + Direct BDF-2) *(Implemented & Verified)*
 - **Objectives:** *(Validate the first M6 pass cleanly on CPU to lock all mathematical gates before GPU porting.)*
   - Implement `TransientSolver` driver trait ([06_api_software.typ](sections_numerics/06_api_software.typ)) supporting both **PCQM** (`alg:pcqm`) and **`DirectImplicit`** (BDF-1 / variable-step BDF-2).
   - Implement exponential precursor weights, Radau IIA (3-stage, 5th-order) PRK micro-steps, 23-group ANSI/ANS-5.1 decay heat initialized by irradiation time $T_{\text{irr}}$ (fresh core $T_{\text{irr}} = 0 \implies H_j(0) = 0$), inner implicit TH + prompt $(\varepsilon_z, +H_0\varepsilon_z)$ Picard loop, and explicit thermal-lag $( \varepsilon_r, \Delta z_{\text{CR,struct}} )$ structural strains ([03_transients.typ](sections_numerics/03_transients.typ)).
@@ -219,21 +233,27 @@ atome/
 - **Associated Tests:**
   - **Null-Transient Conservation (Verification Mode):** Starting from a $10^{-13}$-converged steady state ($1/k_0$-normalized fission, $|\rho_0| \ll 10^{-12}$, equilibrium decay heat $T_{\text{irr}} \to \infty$ or fixed TH), verify $\max_t |p(t) - 1| < 10^{-10}$ (PCQM) and $\max_t |P(t)/P(0) - 1| < 10^{-10}$ (Direct BDF-2) over 100 steps at $\rho = 0$.
   - **Super-Prompt-Critical Rod Ejection ($1.15\;\$$):** PCQM vs. Direct BDF-2 agree within $< 0.5\%$ peak power and $< 0.2\%$ total energy.
-  - **KGH Stationary Feedback Verification:** Add a 3-perturbation CLI benchmark ($\mathrm{d}T_{\text{in}}, \mathrm{d}\Delta T, \mathrm{d}P$) comparing ATOME directly against Superphénix plant measurements ($k = -1.41$, $g = -1.2$, $h = -3.1$, Garcia-Cervantes Table 9.7).
+  - **KGH Stationary Feedback Verification:** Add a 3-perturbation CLI benchmark ($\mathrm{d}T_{\text{in}}, \mathrm{d}\Delta T, \mathrm{d}P$) comparing ATOME directly against Superphénix plant measurements ($k = -1.41$, $g = -1.2$, $h = -3.1$, Garcia-Cervantes Table 9.7). Together with coupled `PCQM` transients, these drivers extend directly into [Milestone 8c](#milestone-8c--90-gb-blackwell-warp-batched-nonlinear-bepu--parametric-ensemble-engine-atome-uq)'s 1-shot multi-perturbation `KGH`/Doppler/void matrices and 59-run Wilks 95/95 100 s transient BEPU ensembles.
   - **Coupled Space-Time MMS:** Verify $O(h, \Delta t)$ (upwind + Backward Euler `@eq:na-fvm`) and $O(h^2, \Delta t^2)$ (conduction-dominated / zero-flow limit with Crank–Nicolson pin + Direct BDF-2) convergence.
 
 ---
 
 ### Milestone 7a — Tier 1 (v1.5): Full-Core 919-Hex 3D SFR Validation & Pin Power Reconstruction
 - **Objectives:**
-  - Scale from 7-hex / 20-ring RZ models to the full **919-assembly** ($\sim 3.7\;\text{m}$ hexagonal honeycomb, optional $120^\circ$ / 307-hex rotational sector) and **1.60 m** multi-zone axial column (0.30 m lower blanket + 1.00 m active annular MOX + 0.30 m upper blanket + plena) using offline **OpenMC** exact-pin lattices (**271** MOX, **91** RB, **31** $\mathrm{B}_4\mathrm{C}$ pins + color-sets with 18 DIMEP steel diluents) $\to$ **33-group** `JEFF-3.3` XS + SPH + per-pin form factors (`/pin_recon/{region_id}/form_factors`).
+  - Scale from 7-hex / 20-ring RZ models to the full **919-assembly** ($\sim 3.7\;\text{m}$ hexagonal honeycomb, optional $120^\circ$ / 307-hex rotational sector) and **1.60 m** multi-zone axial column (0.30 m lower blanket + 1.00 m active annular MOX + 0.30 m upper blanket + plena) using offline **OpenMC** exact-pin lattices (**271** MOX, **91** RB, **31** $\mathrm{B}_4\mathrm{C}$ pins) — generating blanket/reflector XS in a **transversal core–blanket–reflector column** (Garcia-Cervantes Fig. 6.20) and outer-curtain SCP SPH factors in a **multi-assembly color-set with adjacent 18 DIMEP steel diluents** (Fig. 6.27C) — $\to$ **33-group** `JEFF-3.3` XS + SPH + per-pin form factors (`/pin_recon/{region_id}/form_factors`).
   - Solve full-core **FVM-$\mathrm{SP}_3$ + SPH** (`Tri(1)` 6 triangles/hex $\times$ 40–60 axial layers), reconstruct power for all **117,493** fuel/blanket pins, and couple **941 explicit TDMA pins** ($358 \times 2$ avg + peak MOX + $225$ avg RB) with 3-zone graded radial blanket orificing (`superphenix_919.json`).
   - Validate against the open international SFR benchmark matrix ([07_verification.typ](sections_numerics/07_verification.typ)):
-    - **Superphénix Start-Up Part I (`Conf1` / `Conf2`):** Critical $k_{\text{eff}}$ ($\pm 300\;\text{pcm}$ FVM-$\mathrm{SP}_3$), assembly fission power maps ($\pm 2\%$ RMS), whole-core & zone fuel Doppler ($-1135\;\text{pcm}$, $\pm 5\%$), Na void ($+968\;\text{pcm}$ `Conf1` / $+853\;\text{pcm}$ `Conf2`, $\pm 5\text{–}8\%$), kinetics ($\beta_{\text{eff}} = 370.7\;\text{pcm}$, $\Lambda = 4.94 \times 10^{-7}\;\text{s}$, $\pm 2\%$), CSD bank S-curve ($\pm 3\text{–}5\%$).
+    - **Superphénix Start-Up Part I (`Conf1` / `Conf2`):** Critical $k_{\text{eff}}$ ($\pm 300\;\text{pcm}$ FVM-$\mathrm{SP}_3$), assembly fission power maps ($\pm 2\%$ RMS), whole-core & zone fuel Doppler ($-1135\;\text{pcm}$, $\pm 5\%$), Na void ($+968\;\text{pcm}$ `Conf1` / $+853\;\text{pcm}$ `Conf2`, $\pm 5\text{–}8\%$), kinetics ($\beta_{\text{eff}} = 370.7\;\text{pcm}$, $\Lambda = 4.94 \times 10^{-7}\;\text{s}$, $\pm 2\%$), CSD bank S-curve ($\pm 3\text{–}5\%$). *(Accelerated in [Milestone 8c](#milestone-8c--90-gb-blackwell-warp-batched-nonlinear-bepu--parametric-ensemble-engine-atome-uq) to 1-shot 21-point `SCP` S-curves in $\le 5\;\text{s}$ and 59-run Wilks 95/95 uncertainty ensembles.)*
     - **OECD/NEA SFR Benchmark:** BOC/EOC $k_{\text{eff}}$ swing and actinide inventories ($\pm 1\text{–}2\%$ major, $\pm 5\%$ minor actinides; coupled TH on oxide cores, carbide/metal cores in isothermal neutronics/burnup mode).
-    - **Superphénix Part II & Phénix EOL Control Rod Withdrawal (`TECDOC-1742`):** Transient peak power ($\pm 3\%$), outlet sodium temperature ($\pm 5\;\text{K}$), and peak cladding temperature ($\pm 10\;\text{K}$). *(v2+ deferred: Phénix EOL Natural Circulation `IAEA-TECDOC-1703` once primary IHX loop is added.)*
+    - **Superphénix Part II & Phénix EOL Control Rod Withdrawal (`TECDOC-1742`):** Transient peak power ($\pm 3\%$), outlet sodium temperature ($\pm 5\;\text{K}$), and peak cladding temperature ($\pm 10\;\text{K}$), extended with 95/95 BEPU fan-chart bounds in `M8c`. *(v2+ deferred: Phénix EOL Natural Circulation `IAEA-TECDOC-1703` once primary IHX loop is added.)*
 - **Formal Proof Obligations:**
   - 100% of `C1`–`C14` obligations re-verified automatically by `cargo creusot --replay` in release CI with zero `#[trusted]`/`admit` holes inside executable integer/structural contracts (real-number algebraic invariants `C6`/`C11` proved over ghost `Real` and bridged to `f64` via runtime guards and rational regression tests).
+  - **`C15`–`C18`, proved ahead of this milestone** (Optimization & Proof Pass 7, [REVIEW.md](REVIEW.md) §10), each a Creusot-proved validator that the runtime builders are checked against:
+    - `C15` (`perm`): mutually inverse permutation pairs and total index maps, for fill-reducing reorderings (reverse Cuthill–McKee today, nested dissection next) and cell → TH-node power maps.
+    - `C16` (`prefix`): checked exclusive prefix sums and envelope (skyline) layouts, for the 117,493-pin and 941-TDMA-pin offset tables and the envelope Cholesky storage.
+    - `C17` (`hexgeom`): hexagonal-lattice counts (919-hex core, 307-hex sector, 271/91-pin bundles), the ring-major `(ring, pos) <-> index` bijection, and the layer-major `Tri(k)` prism-cell bijection for the full-core mesh.
+    - `C18` (`split`): strict lower/upper row splits used by the compact SpMV, the `IC(0)` factors and, in M8b, GPU triangular-solve scheduling.
+  - **`C22` (`etree`), proved ahead of this milestone** (Optimization Pass 8, [REVIEW.md](REVIEW.md) §11): postordered elimination forests and ascending supernodal row structures, guarding the nested-dissection multifrontal Cholesky that replaced the envelope factor on wide meshes (1.9× faster `deplete`). Numbered after the `C19`–`C21` reserved for `M8c`.
 - **Associated Tests:**
   - End-to-end automated benchmark scorecard locked to `NuclearDataBundle` (Schema v1.5) SHA-256 digests, NJOY/OpenMC/HDF5 provenance metadata, and `git` commit SHA, plus full-core 2D (`plotters`) & 3D (`.vtu`/`.pvd` or HDF5+XDMF) visual verification exports.
 
@@ -241,7 +261,7 @@ atome/
 
 ### Milestone 7b — v1.5+: Level 2 Trigonal-$Z$ Nodal $\mathrm{SP}_3$ Upgrade & Full Re-Validation
 - **Objectives:**
-  - Implement Level 2 **Trigonal-$Z$ Nodal $\mathrm{SP}_3$** (6 equilateral triangular prisms per hexagonal assembly, Duerigen & Fridman 2012) atop Level 1's 6-triangle connectivity ([01_discretization.typ](sections_numerics/01_discretization.typ)), tightening Superphénix `Conf1` criticality target to $\pm 100\;\text{pcm}$ (Trigonal-$\mathrm{SP}_3$ + SPH).
+  - Implement Level 2 **Trigonal-$Z$ Nodal $\mathrm{SP}_3$** (6 equilateral triangular prisms per hexagonal assembly, Duerigen & Fridman 2012) atop Level 1's 6-triangle connectivity ([01_discretization.typ](sections_numerics/01_discretization.typ)), reducing axial discretization from `40–60` fine FVM planes to `~16–24` nodal planes ($\sim 2.5\times$ fewer unknowns at higher accuracy), and pair with **1-group / 2-group CMFD (Coarse-Mesh Finite Difference) acceleration** atop the 33-group Wielandt/Krylov loop to hit the $\leq 10\;\text{s}$ M2 CPU target (and $< 0.5\;\text{s}$ on Blackwell RTX) while tightening Superphénix `Conf1` criticality to $\pm 100\;\text{pcm}$ (Trigonal-$\mathrm{SP}_3$ + SPH).
   - Re-execute the full M7a benchmark scorecard and verify agreement between fine-mesh FVM-$\mathrm{SP}_3$ and Trigonal-$Z$ NEM $\mathrm{SP}_3$.
 
 ---
@@ -255,15 +275,137 @@ atome/
 
 ### Milestone 8b — Tier 2b (v2.0 — Blackwell RTX): CUDA Backend & Full-Core Pin-by-Pin Subchannel TH
 - **Objectives:**
-  - Implement a `--features cuda` backend using **`cudarc`** (`cuSPARSE` BSR SpMV + `cuBLAS` dot/axpy + compact `NVRTC` kernels for group scattering, Bondarenko interpolation, and fused 1D TH updates), keeping the pure-Rust CPU backend as the bit-exact verification oracle.
-  - Keep the entire core **resident in VRAM** ($\sim 4\text{–}6\;\text{GB}$ total, comfortably inside 32 GB RTX 5090 / 96 GB RTX PRO 6000) with zero per-iteration PCIe array transfers; use **mixed-precision preconditioning** (strict `f64` outer Krylov vectors, Wielandt shifts, adjoint dot products, and residuals paired with `f32` within-group preconditioners to bypass Blackwell's 1:64 FP64 compute throttle without sacrificing $10^{-10}\text{–}10^{-12}$ convergence gates).
+  - Implement a `--features cuda` backend (`atome-cuda` FFI crate) using **`cudarc >= 0.19.10` / CUDA 13.x** (`cuSPARSE` BSR SpMV + `cuBLAS` dot/axpy + compact `NVRTC` kernels for group scattering, Bondarenko interpolation, and fused 1D TH updates), keeping the pure-Rust CPU backend as the bit-exact verification oracle; this single-core GPU solver also serves as the Phase 1 MIG/multi-stream baseline and bit-exact replica parity oracle for [Milestone 8c](#milestone-8c--90-gb-blackwell-warp-batched-nonlinear-bepu--parametric-ensemble-engine-atome-uq).
+  - Keep the entire core **resident in VRAM** ($\sim 2.5\text{–}4.5\;\text{GB}$ working set, safely under the `6 GB` ceiling inside 32 GB RTX 5090 / 96 GB RTX PRO 6000) with zero per-iteration PCIe array transfers; exploit fast-reactor down-scattering via a **single reusable group BSR buffer** (group-by-group solve) or a **matrix-free face-based $\mathrm{SP}_3$ SpMV kernel** (cutting matrix VRAM $\sim 10\text{–}30\times$ vs. storing 33 simultaneous group matrices), keep Wielandt GMRES restart depth lean ($m = 8\text{–}12$) or use preconditioned BiCGSTAB (6 fixed vectors), chunk batched GPU CRAM-16 across burnup zones (`2,048` zones/batch, $\leq 300\;\text{MB}$ LU workspace), and use **mixed-precision preconditioning** (strict `f64` outer Krylov vectors, Wielandt shifts, adjoint dot products, and residuals paired with `f32` within-group preconditioners to bypass Blackwell's 1:64 FP64 compute throttle without sacrificing $10^{-10}\text{–}10^{-12}$ convergence gates).
   - Scale `SubchannelThModel` across GPU streaming multiprocessors to solve **all 97,018 MOX pins + 195,468 subchannels** simultaneously (or all **117,493** MOX+RB pins + **237,318** subchannels) $\times 40\text{–}60$ axial layers, alongside **batched GPU CRAM-16** across all assembly $\times$ axial burnup zones (`150–300` explicit nuclides) and full-3D Direct BDF-2 vs. PCQM transient cross-checks.
+
+---
+
+### Milestone 8c — 90 GB Blackwell Warp-Batched Nonlinear BEPU & Parametric Ensemble Engine (`atome-uq`)
+- **Objectives:** *(Depends on [M8b](#milestone-8b--tier-2b-v20--blackwell-rtx-cuda-backend--full-core-pin-by-pin-subchannel-th) `--features cuda` on `cudarc >= 0.19.10` / CUDA 13.x, [M1](#milestone-1--jeff-33-data-production-service-a-oxcaml-pipeline--nucleardatabundle-v10) `JEFF-3.3` covariances, [M3](#milestone-3--eigenvalue-solvers-exact-discrete-adjoint--criticality-verification) adjoint sensitivity $\mathbf{S}$, [M6](#milestone-6--stiff-fast-reactor-transients-pcqm--radau-iia--direct-bdf-2-implemented--verified) `PCQM`/`KGH`, and [M7a](#milestone-7a--tier-1-v15-full-core-919-hex-3d-sfr-validation--pin-power-reconstruction)/[M7b](#milestone-7b--v15-level-2-trigonal-z-nodal-mathrmsp_3-upgrade--full-re-validation) full-core models; feeds uncertainty bounds directly into [Milestone 10](#milestone-10--pinnacle-v30-industry-grade-scorecard--accuracy--speed--proof).)*
+  - **Phase 1 (Zero-Code Multi-Instance Baseline):** Validate 4-way concurrent ensemble execution via NVIDIA RTX PRO 6000 Blackwell hardware MIG (`4 × 24 GB` slices) or multi-stream dispatch of the `M8b` single-core solver as an exact numerical oracle.
+  - **Phase 2 (Warp-Batched `[group][cell][replica]` Kernels):** Build shared-topology, warp-coalesced CUDA kernels (`B = 32` lanes per warp) executing **Regime A** (`B = 32` simultaneous Tier 2b pin-resolved cores, `~87.5 GB` VRAM; 59-run Wilks in 2 batches) and **Regime B** (`B = 59` simultaneous Tier 1 cores in a single GPU pass, `~82.6 GB` VRAM).
+  - **Zero-Python Covariance & Sampling Pipeline (`Service A` + `atome-uq`):**
+    - `Service A` (OxCaml) parses `JEFF-3.3` `MF=31/33/35` (or `COMAC`-class 33-group) covariance matrices, enforces PSD via eigenvalue clipping (logging Frobenius delta), and writes Cholesky factors $\mathbf{L}$ into `/uq/covariances/` inside `bundle.h5` (Schema v2.0).
+    - `Service B` (`atome-uq`) performs deterministic seeded **Latin Hypercube / Sobol sampling** across coupled **nuclear data** (${}^{238}\mathrm{U}, {}^{239\text{–}241}\mathrm{Pu}, {}^{23}\mathrm{Na}, {}^{56}\mathrm{Fe}, {}^{10}\mathrm{B}$) **and** **TH/material closures** ($k_{\text{MOX}}$, Ross–Stoute $h_{\text{gap}}$, Cheng–Todreas $f_b$, Schad/Mikityuk $\mathrm{Nu}$, thermal expansion $\alpha$, and control-rod position uncertainty).
+  - **Dual Operational UQ Modes (State-of-the-Art VVUQ):**
+    - *Fixed-configuration mode:* Direct propagation of raw reactivity spread (benchmarking against `COMAC-V2` $\pm 756\;\text{pcm}$ on Superphénix `CMP`).
+    - *Operational critical-search mode:* Each replica independently trims its `SCP` control-rod bank to $k_{\text{eff}} = 1.00000$ before entering depletion or transients, quantifying true operational 95/95 margins on critical rod position, peak fuel/inner-clad temperature, and minimum sodium boiling margin $\Delta T_{\text{sub}}$.
+  - **Instant Parametric Sweep Mode:** Reuse the identical `B = 32` batched engine for one-shot **21-point `SCP` control-rod S-curves**, **multi-perturbation `KGH` + Doppler/void matrices**, and **ASTRID/Superphénix core design-space sweeps**.
+- **Creusot / Kani Proof Obligations (`atome-kernel`):** *(Sequenced directly after `M7a`–`M8b`'s `C15`–`C18` obligations.)*
+  - `C19` (`uq_sampler`): Prove stratified Latin Hypercube bin bijection (`0..N`), deterministic seed replay, and strict positivity clamping on all sampled multipliers (preserving `P1a`/`P3`/`P5a` SPD & diagonal-dominance preconditions across every replica).
+  - `C20` (`wilks_stats`): Prove non-parametric Wilks order-statistic rank indexing ($N \in \{59, 93, 124\}$) and sorted quantile bounds panic-free.
+  - `C21` (`batch_layout`): Prove `[group][cell][replica]` stride arithmetic (`B <= 64`, zero overflow) and active-replica bitmask bounds over shared topology.
+- **Associated Tests & Showcase Deliverables:**
+  - **Bit-Exact Ensemble Parity Gate:** Every single replica $b \in \{0, \dots, B-1\}$ in the batched GPU run matches an independent single-core `M8b`/CPU-oracle solve to $|\Delta k_{\text{eff}}| \le 10^{-10}$ and pin powers $\le 10^{-8}$ relative.
+  - **Linear vs. Nonlinear UQ Cross-Check:** In the small-perturbation limit ($\sigma \to 10^{-3}\sigma_0$), empirical ensemble variance reproduces the `M3`/`M10` exact discrete-adjoint sandwich formula $\mathbf{S}^T \mathbf{M} \mathbf{S}$ to $< 1\%$.
+  - **Hardware Efficiency & Showcase Scorecard (RTX PRO 6000 Blackwell, `≤ 90 GB` VRAM):**
+    - Sustained GDDR7 bandwidth efficiency $\ge 65\%$ of peak (`≥ 1.0–1.1 TB/s`) measured via `CUPTI` (`cudarc::cupti`).
+    - **1-shot 21-point Superphénix `SCP` S-curve (33-group 3D $\mathrm{SP}_3$):** $\le 5\;\text{s}$ total.
+    - **59-run Wilks 95/95 Nonlinear Coupled Steady-State BEPU (Tier 2b, 97,018 MOX pins/core):** $\le 60\;\text{s}$ total (`~1 s`/core amortized).
+    - **59-run Wilks 95/95 Coupled 3D Transient BEPU (100 s `CRW` / `ULOF`, Regime B):** $\le 5\;\text{min}$ total, exporting **95/95 fan-chart envelopes** ($P(t)$, $T_{\text{fuel,max}}(t)$, $T_{\text{clad,in,max}}(t)$, $\Delta T_{\text{sub,min}}(t)$) and **Spearman rank-sensitivity rankings** directly into `ATOME-REPORT-01` & `ATOME-GUIDE-01`.
 
 ---
 
 ### Milestone 9 — Tier 3 (v3+ Optional): Local Explicit Pin-Mesh Neutronics Cutout
 - **Objectives:**
   - Embed an explicit pin-cell neutronics mesh inside $1\text{–}7$ target assemblies ($31\;\mathrm{B}_4\mathrm{C}$ absorber pins + up to $1{,}626$ explicit MOX pins) while keeping the remainder of the 919-assembly core homogenized, coupled directly to Tier 2a/2b subchannel TH for steep control-rod / diluent flux-gradient verification.
+
+---
+
+### Milestone 10 — Pinnacle (v3.0): Industry-Grade Scorecard — Accuracy × Speed × Proof
+
+> **Capstone (North Star):** this milestone is the goal the whole roadmap builds toward. Three rules apply:
+> - All four feats below must hold **at the same time**.
+> - They must hold on **real `JEFF-3.3` data**: no synthetic cross sections anywhere in the scorecard.
+> - Feats 1–3 are measured on the **reference workstation** (Apple M2, 8 cores, 24 GB), where the CPU path is the one that counts.
+> - Feat 4 covers both the single-core **Blackwell RTX** run using the [M8b](#milestone-8b--tier-2b-v20--blackwell-rtx-cuda-backend--full-core-pin-by-pin-subchannel-th) backend ($\le 6\;\text{GB}$ on RTX 5090 / PRO 6000) and the **90 GB RTX PRO 6000** warp-batched BEPU & parametric ensemble showcase using [M8c](#milestone-8c--90-gb-blackwell-warp-batched-nonlinear-bepu--parametric-ensemble-engine-atome-uq) ($\le 90\;\text{GB}$). Both reproduce the CPU oracle, adding speed, pin-level resolution, and nonlinear uncertainty quantification without changing the answers.
+>
+> Beating continuous-energy Monte Carlo on speed alone is not the feat; deterministic codes have done that for decades. The feat is matching the accuracy of established industrial deterministic codes (APOLLO3 / ERANOS class) at nodal-code speed on a laptop, with formally proven solver kernels.
+
+- **Feat 1 — Accuracy.**
+  - Primary reference: continuous-energy **OpenMC** using the same `JEFF-3.3` library, converged to $\sigma_k \leq 10\;\text{pcm}$ and $\leq 1\%$ local power.
+  - Also checked against the experimental benchmark values of [Milestone 7a](#milestone-7a--tier-1-v15-full-core-919-hex-3d-sfr-validation--pin-power-reconstruction).
+
+  | Observable | Pinnacle target | Earlier gate (M7a / M7b) |
+  | :--- | :--- | :--- |
+  | Critical $k_{\text{eff}}$ | $\pm 100\;\text{pcm}$ | $\pm 300\;\text{pcm}$ (M7a) / $\pm 100\;\text{pcm}$ (M7b) |
+  | Assembly fission power map | $\pm 1\%$ RMS, $\pm 3\%$ max | $\pm 2\%$ RMS |
+  | Reconstructed pin power ($117{,}493$ pins) | $\pm 2\text{–}3\%$ | — |
+  | Kinetics ($\beta_{\text{eff}}$, $\Lambda$) | $\pm 2\%$ | $\pm 2\%$ |
+  | Fuel Doppler / CSD bank worth & S-curve | $\pm 5\%$ / $\pm 3\%$ | $\pm 5\%$ / $\pm 3\text{–}5\%$ |
+  | Sodium void worth | $\pm 5\%$ | $\pm 5\text{–}8\%$ |
+  | End-of-cycle inventories | $\pm 1\%$ major / $\pm 5\%$ minor actinides | $\pm 1\text{–}2\%$ / $\pm 5\%$ |
+  | Transients (Superphénix Part II, Phénix CRW) | Peak power $\pm 3\%$, outlet Na $\pm 5\;\text{K}$, peak clad $\pm 10\;\text{K}$ | Same |
+
+- **Feat 2 — Nodal-code speed on one workstation (production tolerances).**
+
+  | Workload | Pinnacle target |
+  | :--- | :--- |
+  | Full-core 919-hex, 33-group $\mathrm{SP}_3$ + SPH steady state (`M7b` Trigonal-$Z$ NEM `16–24` planes + `1/2`-group CMFD), including pin-power reconstruction | $\leq 10\;\text{s}$ on CPU (GPU targets in Feat 4) |
+  | Full depletion cycle with coupled TH ($\approx 20\text{–}40$ CE/LI or LE/QI steps) | $\leq 5\;\text{min}$ |
+  | Coupled transients (control-rod withdrawal, unprotected loss of flow; $\sim 100\;\text{s}$ simulated) | Faster than real time |
+  | Complete benchmark scorecard (Superphénix Parts I/II, OECD/NEA, Phénix CRW) | $\leq 1\;\text{h}$ end-to-end |
+  | Time to matched accuracy versus continuous-energy OpenMC on the same machine (full-core power map) | $\geq 1{,}000\times$ faster |
+
+- **Feat 3 — Formal assurance.**
+  - 100% of `C1`–`C21` (`C1`–`C18` + `M8c` `C19`–`C21`) replayed with zero holes.
+  - Every kernel on the hot path (sparse and envelope factorizations, Krylov solvers, CRAM, TDMA, coupling control loops, `atome-uq` LHS sampling, Wilks rank statistics & batched strides) is either **Creusot**-proven for its indexing, termination and structural invariants, or **Kani**-bounded with explicit `f64` runtime guards.
+  - No `unsafe` code outside the HDF5 I/O boundary across pure-Rust CPU solver crates; the optional `M8b`/`M8c` `--features cuda` (`cudarc >= 0.19.10` / NVRTC) FFI kernels are isolated in a dedicated `atome-cuda` crate validated against the safe CPU `f64` oracle to $10^{-10}$.
+
+- **Feat 4 — Full-core pin-resolved run on one Blackwell RTX GPU.**
+  - Hardware: a single NVIDIA Blackwell RTX card. The RTX 5090 (32 GB) is the reference; the RTX PRO 6000 (96 GB) also qualifies.
+  - Backend: the M8b `--features cuda` path, with the problem resident in VRAM.
+  - Problem: the full Tier 2b core:
+    - 919 hexes × 6 triangles × 40–60 layers (220,560 cells at 40 layers) and 33 groups in $\mathrm{SP}_3$, about **14.6 M** `f64` unknowns;
+    - all **117,493** pins and **237,318** subchannels of thermal-hydraulics;
+    - batched CRAM-16 over every assembly × axial burnup zone, with 150–300 explicit nuclides.
+
+  | Workload (GPU, production tolerances) | Pinnacle target |
+  | :--- | :--- |
+  | Full-core 33-group $\mathrm{SP}_3$ + SPH neutronics steady state, including reconstruction of all 117,493 pin powers | $\leq 1\;\text{s}$ |
+  | Fully coupled pin-resolved steady state: neutronics plus every pin's radial TDMA and every subchannel, Anderson-accelerated to the coupling gates | $\leq 10\;\text{s}$ |
+  | Pin-resolved full depletion cycle ($\approx 20\text{–}40$ steps, batched GPU CRAM-16, coupled pin and subchannel TH) | $\leq 2\;\text{min}$ |
+  | Pin-resolved coupled transients (control-rod withdrawal, unprotected loss of flow; $\sim 100\;\text{s}$ simulated) | Faster than real time |
+  | Speedup over the M2 CPU path on the identical Tier 1 problem | $\geq 10\times$ |
+  | Time to matched accuracy versus continuous-energy OpenMC for a full-core **pin-power** map | $\geq 10{,}000\times$ faster |
+  | `M8c` (`90 GB` RTX PRO 6000) 1-shot 21-pt Superphénix `SCP` S-curve (`33`-grp 3D $\mathrm{SP}_3$) | $\le 5\;\text{s}$ total ($\ge 65\%$ GDDR7 BW via `CUPTI`) |
+  | `M8c` (`90 GB` RTX PRO 6000) 59-run Wilks 95/95 Tier 2b steady BEPU (`Regime A`, `B = 32`) | $\le 60\;\text{s}$ total ($\sim 1\;\text{s}$/core amortized) |
+  | `M8c` (`90 GB` RTX PRO 6000) 59-run Wilks 95/95 3D 100 s `CRW`/`ULOF` BEPU (`Regime B`, `B = 59`) | $\le 5\;\text{min}$ total (fan charts + Spearman) |
+
+  - **Correctness is part of the feat.**
+    - Mixed precision (strict `f64` outer Krylov vectors, Wielandt shifts, adjoint inner products and residuals; `f32` within-group preconditioners) must still meet every $10^{-10}\text{–}10^{-12}$ verification gate.
+    - GPU results must match the CPU `f64` oracle within the verification tolerances ($|\Delta k_{\text{eff}}| \leq 10^{-10}$, pin powers within $10^{-8}$ relative), and every warp-batched `M8c` replica $b \in \{0, \dots, B-1\}$ must match an independent single-core `M8b`/CPU solve within the same parity bounds. Integer and index kernels must match bit for bit.
+  - **Resource limits.**
+    - **Single-core Tier 2b (`M8b`):** At most **6 GB** of VRAM resident (~2.5–4.5 GB via group-by-group reusable BSR or matrix-free face SpMV, lean GMRES($8\text{–}12$) / BiCGSTAB(6), and `2,048`-zone chunked CRAM-16 $\leq 300\;\text{MB}$).
+    - **Warp-batched BEPU (`M8c`, RTX PRO 6000 Blackwell):** At most **90 GB** of VRAM resident (`Regime A`: `~87.5 GB` for `B = 32` Tier 2b cores; `Regime B`: `~82.6 GB` for `B = 59` Tier 1 cores), sustaining $\ge 65\%$ peak GDDR7 bandwidth (`≥ 1.0–1.1 TB/s` via `CUPTI`).
+    - No per-iteration PCIe array transfers; only scalars and convergence flags cross the bus.
+    - Energy to solution is measured by integrating GPU board power and reported in the scorecard.
+
+- **Industry-grade requirements (deliverables):**
+  - **Real data chain only:** `JEFF-3.3` → NJOY `GENDF` → 33 groups with Bondarenko self-shielding, plus SPH factors and pin form factors from OpenMC supercells (transversal core–blanket–reflector columns per Fig. 6.20 and SCP + DIMEP diluent color-sets per Fig. 6.27C).
+  - **Code-to-code comparison:**
+    - (a) OpenMC in **multigroup mode** on Atome's own cross sections, which isolates the $\mathrm{SP}_3$ and mesh error;
+    - (b) **continuous-energy** OpenMC on the exact Superphénix geometry, which measures the full error budget;
+    - (c) published **APOLLO3 / ERANOS-class** results for the OECD/NEA and Superphénix benchmarks.
+  - **Uncertainty quantification (best estimate plus uncertainty):**
+    - *Linear covariance propagation:* Nuclear-data sensitivities from first-order perturbation theory on the exact discrete adjoint ([M3](#milestone-3--eigenvalue-solvers-exact-discrete-adjoint--criticality-verification)), propagated with `JEFF-3.3` covariances ($\mathbf{S}^T\mathbf{M}\mathbf{S}$).
+    - *Nonlinear coupled Wilks 95/95 BEPU:* Seeded LHS/Sobol warp-batched propagation (`atome-uq`, [M8c](#milestone-8c--90-gb-blackwell-warp-batched-nonlinear-bepu--parametric-ensemble-engine-atome-uq)) across `/uq/covariances/` (`JEFF-3.3` `MF=31/33/35`) and TH/material closure uncertainties in both fixed-configuration (`COMAC-V2`) and operational critical-search (`SCP` trim) modes, cross-checked against $\mathbf{S}^T\mathbf{M}\mathbf{S}$ to $< 1\%$ at $\sigma \to 10^{-3}\sigma_0$.
+    - Combined with the code bias measured in the code-to-code step.
+    - Result: bias plus 95/95 uncertainty bounds on $k_{\text{eff}}$, reactivity coefficients, power maps, transient fan charts ($P(t)$, $T_{\text{fuel,max}}(t)$, $T_{\text{clad,in,max}}(t)$, $\Delta T_{\text{sub,min}}(t)$), and Spearman rank sensitivities exported directly into `ATOME-REPORT-01` & `ATOME-GUIDE-01`.
+  - **Software quality assurance:**
+    - A requirements traceability matrix linking each spec equation to its code, tests and proofs.
+    - A versioned V&V report (`ATOME-REPORT-01`) and change control.
+    - An NQA-1 / ISO 19443-style documentation package.
+- **Formal Proof Obligations:** the full `C1`–`C21` replay plus the hot-path kernel coverage of Feat 3. No new analytical `P`-proofs are required.
+- **Associated Tests:**
+  - A single **Pinnacle scorecard** CI job reports every accuracy and speed target above as pass or fail.
+  - It is locked to the `NuclearDataBundle` SHA-256, the NJOY/OpenMC versions, the `git` commit and the hardware metadata (`run_meta.csv`).
+  - The OpenMC reference runs (statepoints, histories per second, wall time) are archived with it.
+  - The Blackwell RTX run of Feat 4 adds its own rows:
+    - the GPU model, driver and CUDA versions;
+    - peak VRAM (`<= 6 GB` `M8b`, `<= 90 GB` `M8c`), `CUPTI` GDDR7 bandwidth efficiency (`M8c`), and energy to solution;
+    - the GPU-versus-CPU-oracle parity deltas, plus `M8c` replica parity and linear-vs.-nonlinear variance agreement (`< 1%`).
 
 ---
 
@@ -292,22 +434,25 @@ atome/
 
 3. **Selectable Enhancement Tiers & Blackwell RTX Memory Budget:**
 
-   | Feature | Current v1 (M5–M6) | Tier 1 (v1.5 / M7) | Tier 2a (v2.0 / M8a) | Tier 2b (v2.0 / M8b — Blackwell RTX) | Tier 3 (v3+ Opt. / M9) |
-   | :--- | :--- | :--- | :--- | :--- | :--- |
-   | **Radial Core** | 7-hex or 20-ring RZ | Full 919-hex (or 307-hex 1/3) | Full 919-hex | Full 919-hex | Full 919-hex w/ local pin cutout |
-   | **Axial Stack** | 1.00–1.20 m active | 1.60 m (0.30+1.00+0.30) + plena | 1.60 m + plena | 1.60 m + plena | 1.60 m + plena |
-   | **Neutronics Pins** | Homogenized | Offline OpenMC 271/91/31 + diluents $\to$ 33-grp XS + SPH + $117{,}493$ reconstructed pin powers (`Tri(1)` / NEM $\times$ 40–60 layers) | Same as Tier 1 ($117{,}493$ pin powers) | Same as Tier 1 ($117{,}493$ pin powers) | Explicit pin mesh in 1–7 SAs ($31\;\mathrm{B}_4\mathrm{C}$ + up to $1{,}626$ MOX pins) |
-   | **TH Pins Solved** | 1 pin/ring (20 in `th-demo`) | 941 TDMA pins ($358 \times 2$ MOX + $225$ RB) + 3-zone RB orificing | 941 pins + 271-pin / 546-subchannel zoom on top 1–7 SAs ($+271$ to $+1{,}897$ pins) | All **97,018 MOX pins + 195,468 subchannels** (or **117,493 pins + 237,318 subchannels**) | Coupled to Tier 2a/2b subchannels |
-   | **Target Hardware** | Apple M2 CPU | Apple M2 / Blackwell RTX | Apple M2 / Blackwell RTX | Blackwell RTX (`cudarc` + cuSPARSE) | Blackwell RTX GPU |
+   | Feature | Current v1 (M5–M6) | Tier 1 (v1.5 / M7) | Tier 2a (v2.0 / M8a) | Tier 2b (v2.0 / M8b — Blackwell RTX) | Tier 2c (v2.0+ / M8c — 90 GB PRO 6000) | Tier 3 (v3+ Opt. / M9) |
+   | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+   | **Radial Core** | 7-hex or 20-ring RZ | Full 919-hex (or 307-hex 1/3) | Full 919-hex | Full 919-hex | Warp-batched `B=32` (Regime A) or `B=59` (Regime B) full 919-hex ensemble | Full 919-hex w/ local pin cutout |
+   | **Axial Stack** | 1.00–1.20 m active | 1.60 m (0.30+1.00+0.30) + plena | 1.60 m + plena | 1.60 m + plena | Shared 1.60 m + plena topology | 1.60 m + plena |
+   | **Neutronics Pins** | Homogenized | Offline OpenMC 271/91/31 + diluents $\to$ 33-grp XS + SPH + $117{,}493$ reconstructed pin powers (`Tri(1)` / NEM $\times$ 40–60 layers) | Same as Tier 1 ($117{,}493$ pin powers) | Same as Tier 1 ($117{,}493$ pin powers) | Perturbed `JEFF-3.3` `MF=31/33/35` XS + SPH + $117{,}493$ pin powers per replica | Explicit pin mesh in 1–7 SAs ($31\;\mathrm{B}_4\mathrm{C}$ + up to $1{,}626$ MOX pins) |
+   | **TH Pins Solved** | 1 pin/ring (20 in `th-demo`) | 941 TDMA pins ($358 \times 2$ MOX + $225$ RB) + 3-zone RB orificing | 941 pins + 271-pin / 546-subchannel zoom on top 1–7 SAs ($+271$ to $+1{,}897$ pins) | All **97,018 MOX pins + 195,468 subchannels** (or **117,493 pins + 237,318 subchannels**) | `B=32` × Tier 2b (`~87.5 GB`) or `B=59` × Tier 1 (`~82.6 GB`) w/ perturbed TH closures | Coupled to Tier 2a/2b subchannels |
+   | **Target Hardware** | Apple M2 CPU | Apple M2 / Blackwell RTX | Apple M2 / Blackwell RTX | Blackwell RTX (`cudarc` + cuSPARSE, $\le 6\;\text{GB}$) | RTX PRO 6000 Blackwell (`atome-uq`, $\le 90\;\text{GB}$) | Blackwell RTX GPU |
 
-   - **Blackwell RTX VRAM Footprint ($\sim 4\text{–}6\;\text{GB}$ total, fitting inside 32 GB RTX 5090 / 96 GB RTX PRO 6000):**
-     - 3D Core Neutronics (`919 hexes * 6 tri * 40 axial = 220,560 cells`, 33 groups, $\mathrm{SP}_3$): $220{,}560 \times 2 \times 33 \approx \mathbf{14.6\text{M}}$ `f64` unknowns ($\approx \mathbf{116\;\text{MB}}$ per flux vector, $\sim 2\text{–}4\;\text{GB}$ with BSR matrices and Krylov basis).
-     - Full-Core Pin-by-Pin Subchannel TH (`97,018 MOX pins + 195,468 subchannels * 40 layers`): TDMA radial shells ($20 \times 8\;\text{B}$) $\approx \mathbf{621\;\text{MB}}$; subchannel state ($\sim 6$ `f64` fields/node) $\approx \mathbf{375\;\text{MB}}$; every assembly's 546-subchannel / 271-pin solve executes independently in parallel across SMs.
+   - **Blackwell RTX VRAM Footprint (Single-Core `M8b` $\sim 2.5\text{–}4.5\;\text{GB}$ $\le 6\;\text{GB}$ vs. Warp-Batched `M8c` $\le 90\;\text{GB}$):**
+     - *Single-Core Tier 2b (`M8b`, fits 32 GB RTX 5090 & 96 GB RTX PRO 6000):*
+       - 3D Core Neutronics (`919 hexes * 6 tri * 40 FVM` or `16–24` NEM planes, 33 groups, $\mathrm{SP}_3$): $220{,}560 \times 2 \times 33 \approx \mathbf{14.6\text{M}}$ `f64` unknowns at 40 layers ($\approx \mathbf{116\;\text{MB}}$ per flux vector); solving group-by-group with a **single reusable group BSR buffer** (or matrix-free face-based SpMV) and lean GMRES($8\text{–}12$) / BiCGSTAB(6) keeps matrix + Krylov VRAM $\sim 1.0\text{–}2.0\;\text{GB}$ (vs. $> 6\;\text{GB}$ if holding 33 BSR matrices + GMRES(30) simultaneously), alongside `2,048`-zone chunked batched CRAM-16 ($\leq 300\;\text{MB}$).
+       - Full-Core Pin-by-Pin Subchannel TH (`97,018 MOX pins + 195,468 subchannels * 40 layers`): TDMA radial shells ($20 \times 8\;\text{B}$) $\approx \mathbf{621\;\text{MB}}$; subchannel state ($\sim 6$ `f64` fields/node) $\approx \mathbf{375\;\text{MB}}$; every assembly's 546-subchannel / 271-pin solve executes independently in parallel across SMs.
+     - *Warp-Batched Ensembles (`M8c`, 96 GB RTX PRO 6000 Blackwell, `[group][cell][replica]` layout):* **Regime A** holds `B = 32` simultaneous Tier 2b pin-resolved cores in `~87.5 GB` VRAM (59-run Wilks in 2 batches); **Regime B** holds `B = 59` simultaneous Tier 1 cores in `~82.6 GB` VRAM in a single GPU pass.
 
-4. **Three Zero-Rewrite v1.5 / v2.0 API Hooks (Extending `ATOME-SPEC-02`):**
+4. **Four Zero-Rewrite v1.5 / v2.0 API Hooks (Extending `ATOME-SPEC-02`):**
    - `NuclearDataBundle` (Schema v1.5): add `/pin_recon/{region_id}/form_factors: f64[N_pin]` (`271` IC/OC MOX, `91` RB) from exact-pin OpenMC lattices + color-set SPH for the `21` SCP rods adjacent to `18` DIMEP steel diluents.
    - Core Map (`superphenix_919.json`): axial-coordinate `(q, r)` table of all `919` assemblies with `region_id`, `orifice_zone` (including 3-zone graded blanket orificing), and `cr_bank_id` (6 inner SCP, 15 outer SCP, 3 SAC).
    - `SubchannelThModel`: implements `ThermalHydraulicsModel`, owning static `546`- and `186`-subchannel adjacency graphs with Cheng–Todreas wire-wrap sweeping cross-flow coupled to per-pin radial TDMA solvers.
+   - `NuclearDataBundle` (Schema v2.0) + `atome-uq`: `Service A` emits PSD-projected Cholesky covariance factors $\mathbf{L}$ into `/uq/covariances/` (`JEFF-3.3` `MF=31/33/35` / `COMAC`), consumed by `atome-uq`'s seeded LHS/Sobol sampler and `[group][cell][replica]` warp-batched BEPU/parametric GPU driver.
 
 ---
 
@@ -319,10 +464,10 @@ atome/
 | Execution Tier | Workloads | Milestones | Persisted Artifacts |
 | :--- | :--- | :--- | :--- |
 | **Local Mac (Primary Dev & Proof Host)** | OxCaml (`service_a`) & Rust (`service_b`) development, `cargo creusot --replay` (`Why3` + `Z3`/`Alt-Ergo`/`CVC5`), `dune runtest`, source-table/rational tests, `RZ`/`Hex2D`/`HexZ` MMS & fine demos, and Tier 1/2a CPU runs | `M0`–`M8a` | Source code, Creusot proof sessions, Typst PDFs, local V&V reports |
-| **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | `NJOY2016` (`RECONR`/`BROADR`/`UNRESR`/`GROUPR`) processing of **`JEFF-3.3`** (primary) and `ENDF/B-VIII.1` (cross-check) into `GENDF`, followed by `service_a` emitting `NuclearDataBundle` | `M1` | Immutable `GENDF` cache, `bundle.h5` + `manifest.json` (SHA-256 + tool versions) on Google Drive |
+| **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | `NJOY2016` (`RECONR`/`BROADR`/`UNRESR`/`GROUPR`/`ERRORR`) processing of **`JEFF-3.3`** (primary + `MF=31/33/35` covariances) and `ENDF/B-VIII.1` (cross-check) into `GENDF`, followed by `service_a` emitting `NuclearDataBundle` (`v1.0`–`v2.0` w/ `/uq/covariances/`) | `M1`, `M8c` | Immutable `GENDF`/covariance cache, `bundle.h5` + `manifest.json` (SHA-256 + tool versions) on Google Drive |
 | **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | Headless `OpenMC` CLI using official pre-built `JEFF-3.3` `.tar.xz` (`OPENMC_CROSS_SECTIONS`, XML generated + `statepoint.*.h5` parsed in OxCaml/Rust, zero Python) for exact 271/91/31-pin lattices, Superphénix `Conf1`/`Conf2` reference tallies, pin form factors (`/pin_recon`), and SPH factors ($\mu_{m,g}$) | `M1`, `M7a`, `M7b` | Reference HDF5 statepoints, pin form factors & SPH factor tables on Google Drive |
 | **Colab High-RAM CPU (Google AI Ultra CUs — Linux `x86_64` Shell Host)** | Multi-core batch runs of the compiled Linux `x86_64` release `atome-cli` binary (`RAYON_NUM_THREADS`) for full-core 3D `HexZ` burnup, reactivity-coefficient sweeps, and Tier 1/2a transient campaigns | `M4`–`M8a` (as needed) | HDF5/JSON simulation checkpoints and benchmark scorecards on Google Drive |
-| **Blackwell RTX GPU (`--features cuda` — Local / Colab GPU)** | `cudarc` (`cuSPARSE` BSR SpMV + `cuBLAS` + `NVRTC` kernels) keeping the full 919-SA core VRAM-resident ($\sim 4\text{–}6\;\text{GB}$); mixed-precision (`f64` outer / `f32` within-group preconditioner), batched GPU CRAM-16, and all $97{,}018$–$117{,}493$ pin-resolved subchannels, verified against CPU bit-exact oracle | `M8b`, `M9` | Device-resident SoA/BSR buffers, CUDA/CPU parity checks & full 3D scorecards |
+| **Blackwell RTX GPU (`--features cuda` — Local / Colab GPU)** | `cudarc >= 0.19.10` (`cuSPARSE` BSR SpMV + `cuBLAS` + `NVRTC` kernels) keeping the full 919-SA core VRAM-resident (`<= 6 GB` single-core `M8b`: mixed-precision preconditioning, batched CRAM-16, all $97{,}018$–$117{,}493$ subchannel pins); on 90 GB RTX PRO 6000 (`M8c`: `<= 90 GB` warp-batched `[group][cell][replica]` `atome-uq` BEPU in Regimes A/B + 1-shot parametric sweeps), verified against `M8b`/CPU bit-exact oracle | `M8b`, `M8c`, `M9`, `M10` | Device-resident SoA/BSR buffers, CUDA/CPU & replica parity checks, `CUPTI` bandwidth logs, 95/95 fan charts & Spearman rankings |
 
 ### Artifact Exchange & Reproducibility Rules
 - **Generate once, reuse via SHA-256:** Archive `GENDF` intermediates, OpenMC reference/SPH tallies, and `bundle.h5` + `manifest.json` on Google Drive (recording `NJOY`, `OpenMC`, and `HDF5` versions in `manifest.json`) so CUs are never spent regenerating nuclear data.
@@ -336,7 +481,7 @@ atome/
 > **Pinned Toolchain & System Dependencies:**
 > - **OxCaml (`service_a/`):** Pinned local switch `5.4.0+ox` (`service_a/_opam`). Current units use boxed `private float` without `float#` syntax extensions yet, so standard OCaml $\geqslant 5.4$ or OxCaml `5.4.0+ox` compiles cleanly until `float#` hot loops are enabled.
 > - **Rust & Creusot (`service_b/`):** Pinned via [rust-toolchain.toml](../service_b/rust-toolchain.toml) (`nightly-2026-08-03`, with `rustfmt` & `clippy`) and `cargo-creusot 0.14.0-dev` (`creusot-std` pinned via git rev in [atome-kernel/Cargo.toml](../service_b/crates/atome-kernel/Cargo.toml)), `Why3 1.8.2+git`, `why3find v1.3.0+dev`, `Z3 4.15.3`, `Alt-Ergo 2.6.2`, `CVC5 1.3.1` (exclude `cvc4` on Apple Silicon), and `cargo-kani` (`CBMC`).
-> - **Current Implementation Progress:** Milestones `M0`–`M5` and CPU performance Passes 1–4 are implemented and verified (`17` Service A tests, `103` Service B tests, `111` Creusot proofs, `28` Kani harnesses); `M6`–`M9` await implementation.
+> - **Current Implementation Progress:** Milestones `M0`–`M6` and CPU performance Passes 1–4 are implemented and verified (`18` Service A tests, `121` Service B tests, `118` Creusot proofs, `48` Kani harnesses); `M7a`–`M10` await implementation.
 > - **Typst:** `0.15.1` using `@preview/lovelace:0.3.1` (cached locally by Typst on first online compile; not vendored in-repo, so offline CI/hosts require a populated Typst package cache).
 > - **System HDF5 (`hdf5`):** Native `libhdf5` + `pkg-config` (`brew install hdf5` on macOS; `libhdf5-dev pkg-config` on Debian/Ubuntu) is required by both `service_a` (`hdf5_stubs.c`) and `service_b` (`atome-io`).
 

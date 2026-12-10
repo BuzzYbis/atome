@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_hex_sector120_count": { "prover": "alt-ergo", "time": 0.089 }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_bdf2_coeffs_sum_zero": { "prover": "z3", "time": 0.009 } }
+  }
+}

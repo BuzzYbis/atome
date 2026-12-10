@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_pcqm_clamp_dt_bounds": { "prover": "alt-ergo", "time": 0.017 }
+    }
+  }
+}

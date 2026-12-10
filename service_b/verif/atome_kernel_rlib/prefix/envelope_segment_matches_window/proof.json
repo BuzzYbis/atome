@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_envelope_segment_matches_window": { "prover": "z3", "time": 0.006 }
+    }
+  }
+}

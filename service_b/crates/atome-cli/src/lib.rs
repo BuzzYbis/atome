@@ -54,8 +54,10 @@ use rayon::prelude::*;
 mod profile;
 mod profile_kernels;
 mod profile_os;
+mod transient_cli;
 
 pub(crate) use profile::build_deplete_prof_mesh as build_deplete_rz_mesh;
+pub use transient_cli::{run_kgh_bench, run_transient_demo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DemoScale {
@@ -221,7 +223,7 @@ pub(crate) fn detect_host_hardware() -> HostHardware {
     }
 }
 
-fn write_vtk_mesh(
+pub(crate) fn write_vtk_mesh(
     writer: &mut PvdSeriesWriter,
     timestep: f64,
     geom: &VtkGeometryData,
@@ -2982,7 +2984,8 @@ pub fn run_th_demo(out_dir: &Path) -> Result<(f64, usize, f64), String> {
 }
 
 /// Generates clean lightweight `.svg` and `.csv` report assets across `viz_demo`,
-/// `eigen_demo`, `deplete_demo`, and `th_demo` into `out_dir` for `docs/main_results.typ`.
+/// `eigen_demo`, `deplete_demo`, `th_demo`, `transient_demo`, and `kgh_bench` into `out_dir`
+/// for `docs/main_results.typ` and `docs/main_guide.typ`.
 ///
 /// # Errors
 /// Returns an error if any demo run fails or if stripping non-report artifacts fails.
@@ -2991,16 +2994,22 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     let eig_dir = out_dir.join("eigen_demo");
     let dep_dir = out_dir.join("deplete_demo");
     let th_dir = out_dir.join("th_demo");
+    let trans_dir = out_dir.join("transient_demo");
+    let kgh_dir = out_dir.join("kgh_bench");
 
     run_viz_demo(&viz_dir)?;
     run_solve_eigen_demo(&eig_dir)?;
     run_deplete_demo(&dep_dir)?;
     run_th_demo(&th_dir)?;
+    run_transient_demo(&trans_dir)?;
+    run_kgh_bench(&kgh_dir)?;
 
     strip_non_report_artifacts(&viz_dir)?;
     strip_non_report_artifacts(&eig_dir)?;
     strip_non_report_artifacts(&dep_dir)?;
     strip_non_report_artifacts(&th_dir)?;
+    strip_non_report_artifacts(&trans_dir)?;
+    strip_non_report_artifacts(&kgh_dir)?;
     Ok(())
 }
 
@@ -3092,6 +3101,30 @@ fn dispatch_demo_command(cmd: &str, dir: &str) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        "transient-demo" => match run_transient_demo(path) {
+            Ok((peak_err_pct, energy_err_pct, null_drift)) => {
+                println!(
+                    "transient-demo ok: peak_err_pct={peak_err_pct:.4} energy_err_pct={energy_err_pct:.4} null_drift={null_drift:.3e} -> {dir}"
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("transient-demo error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "kgh-bench" => match run_kgh_bench(path) {
+            Ok((k_c, g_c, h_c)) => {
+                println!(
+                    "kgh-bench ok: k={k_c:.4} pcm/K g={g_c:.4} pcm/K h={h_c:.4} pcm/% -> {dir}"
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("kgh-bench error: {e}");
+                ExitCode::from(1)
+            }
+        },
         _ => match run_report_assets(path) {
             Ok(()) => {
                 println!("report-assets exported to {dir}");
@@ -3131,7 +3164,8 @@ pub fn run() -> ExitCode {
             };
             dispatch_inspect_or_kinf(cmd, dir)
         }
-        "viz-demo" | "solve-eigen-demo" | "deplete-demo" | "th-demo" | "report-assets" => {
+        "viz-demo" | "solve-eigen-demo" | "deplete-demo" | "th-demo" | "transient-demo"
+        | "kgh-bench" | "report-assets" => {
             let Some(dir) = args.get(2) else {
                 eprintln!("usage: atome-cli {cmd} <out_dir>");
                 return ExitCode::from(2);
@@ -3141,7 +3175,7 @@ pub fn run() -> ExitCode {
         "profile" => profile::dispatch_profile_command(&args),
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | report-assets | profile)"
+                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile)"
             );
             ExitCode::from(2)
         }
@@ -3224,7 +3258,10 @@ mod tests {
             "adjoint k_adj={k_adj} vs k_fwd={k_fwd}"
         );
         assert!(beta_eff > 0.0 && beta_eff < 0.02);
-        assert!(lambda_gen > 0.0 && lambda_gen < 1.0e-3);
+        assert!(
+            lambda_gen > 2.0e-6 && lambda_gen < 4.0e-6,
+            "kinetics.csv must report unscaled generation time Lambda (~2.8 us), not k*Lambda: {lambda_gen:.4e}"
+        );
 
         let pvd = fs::read_to_string(dir.join("hexz/eigen.pvd")).expect("eigen pvd");
         let vtu = fs::read_to_string(dir.join("hexz/step_0000.vtu")).expect("eigen vtu");
@@ -3389,5 +3426,61 @@ mod tests {
         assert!(rb_orifice_loss_k(0, 5) < rb_orifice_loss_k(1, 5));
         assert!(rb_orifice_loss_k(1, 5) < rb_orifice_loss_k(2, 5));
         assert!((rb_orifice_loss_k(2, 5) - rb_orifice_loss_k(4, 5)).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn transient_demo_fast_runs_and_exports_viz() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("atome_transient_fast_{nanos}"));
+        let (peak_err, energy_err, null_drift) =
+            transient_cli::run_transient_demo_with_scale(&dir, true)
+                .expect("transient-demo fast succeeds");
+        assert!(null_drift < 1.0e-10);
+        assert!(peak_err < 0.5 && energy_err < 0.2);
+
+        let sum = fs::read_to_string(dir.join("transient_summary.csv")).expect("summary");
+        let ts = fs::read_to_string(dir.join("timeseries.csv")).expect("timeseries.csv");
+        let pvd = fs::read_to_string(dir.join("rz/transient.pvd")).expect("pvd");
+        let meta = fs::read_to_string(dir.join("run_meta.csv")).expect("run_meta");
+        assert!(sum.starts_with("null_max_p_drift_pcqm,null_max_p_drift_bdf2"));
+        assert!(ts.starts_with("t_s,k_eff,rho_pcm,power_rel"));
+        assert!(pvd.contains("step_0000.vtu"));
+        assert!(meta.contains("transient_demo"));
+        for f in [
+            "power_pcqm_vs_bdf2.svg",
+            "power_log_pcqm_vs_bdf2.svg",
+            "reactivity_pcm.svg",
+            "peak_temps_k.svg",
+        ] {
+            let s = fs::read_to_string(dir.join(f)).expect(f);
+            assert!(s.contains("<svg") && s.contains("</svg>"));
+        }
+        assert!(dir.join("power_pcqm.png").exists());
+        fs::remove_dir_all(&dir).expect("cleanup transient-demo dir");
+    }
+
+    #[test]
+    fn kgh_bench_fast_produces_negative_feedback_coeffs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("atome_kgh_fast_{nanos}"));
+        let (k_c, g_c, h_c) = transient_cli::run_kgh_bench_with_scale(&dir, DemoScale::Fast)
+            .expect("kgh-bench fast succeeds");
+        assert!(k_c.is_finite() && g_c.is_finite() && h_c.is_finite());
+        assert!(
+            k_c < 0.0 && g_c < 0.0 && h_c < 0.0,
+            "expected k<0,g<0,h<0: ({k_c}, {g_c}, {h_c})"
+        );
+
+        let sum = fs::read_to_string(dir.join("kgh_summary.csv")).expect("kgh_summary");
+        let meta = fs::read_to_string(dir.join("run_meta.csv")).expect("run_meta");
+        assert!(sum.starts_with("k_pcm_per_k,g_pcm_per_k,h_pcm_per_pct"));
+        assert!(meta.contains("kgh_bench"));
+        fs::remove_dir_all(&dir).expect("cleanup kgh-bench dir");
     }
 }

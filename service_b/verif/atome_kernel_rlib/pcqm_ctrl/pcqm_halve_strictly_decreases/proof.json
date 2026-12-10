@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_pcqm_halve_strictly_decreases": {
+        "prover": "alt-ergo",
+        "time": 0.016
+      }
+    }
+  }
+}

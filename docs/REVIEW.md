@@ -497,3 +497,353 @@ CSVs: `export/profile/before_pass5_fine.csv` and `export/profile/after_pass5_fin
    - Fuse the residual update into the preconditioner's forward sweep.
    - Single-copy `f32` diagonal inverses in the slab IC(0) factor.
 3. **`th` (454 ms)**: pin Picard work (211 ms) is governed by the `1e-11 K` verification tolerance at the f64 noise floor (P11).
+
+---
+
+## 9. AFTER Optimization Pass 6 (Milestone 6 Transients: `transient-demo` & `kgh-bench`)
+
+> **Scope.** M6 adds two new end-to-end workloads, which the `profile` harness does not cover. They are timed with their internal `wall_time_s` (`transient_summary.csv`, `kgh_summary.csv`) and with `/usr/bin/time`.
+> - `transient-demo`: a null-transient gate (100 × 0.05 s PCQM + BDF-2 steps, verification tolerances), then a calibrated $1.15 rod ejection on a 4 × 10 RZ mesh with 4 TH channels (817 PCQM + 1,000 BDF-2 steps).
+> - `kgh-bench`: four coupled steady states on the 20-channel TH demo mesh.
+>
+> A parallel session recalibrated the rod-ejection demo at 00:03 (peak power 4.27e11 → 2.54e10 W). The **baseline binary** was therefore rebuilt from a snapshot of the tree taken after that change, with only the files below reverted. All comparisons are interleaved against it, 5 rounds.
+
+Files touched:
+- `atome-neutronics`:
+  - [transient/kinetics.rs](service_b/crates/atome-neutronics/src/transient/kinetics.rs)
+  - [xs.rs](service_b/crates/atome-neutronics/src/xs.rs)
+  - [eigen.rs](service_b/crates/atome-neutronics/src/eigen.rs)
+- `atome-th`:
+  - [channel.rs](service_b/crates/atome-th/src/channel.rs)
+  - [coupling.rs](service_b/crates/atome-th/src/coupling.rs)
+- `atome-cli`:
+  - [transient_cli.rs](service_b/crates/atome-cli/src/transient_cli.rs) (two small edits)
+
+`atome-kernel` (Creusot-verified), `atome-data`, `service_b/verif/`, `Cargo.toml`/`Cargo.lock` and `service_a/` are untouched.
+
+### 9.1 Findings
+
+| # | Finding (measured) | Action |
+|---|---|---|
+| Q1 | The point-kinetics Radau IIA step assembled and solved a dense `3(1+I) = 27`-unknown stage system by Gaussian elimination on every micro-step, allocating each time. The null gate runs about 2,500 micro-steps per 0.05 s macro-step (`dt_pk_max = 2e-5 s`), so the integrator took **900 ms**, 43 % of baseline main-thread time. | **Implemented**: exact block elimination of the arrowhead PRK Jacobian, `O(I)` per step, no allocation |
+| Q2 | TH channel loops ran as Rayon regions even for the transient's 4 channels. The demo ran **faster single-threaded** (1.59 s vs 1.64–1.77 s), and idle workers spun for 2.7 s of `sys` CPU (`swtch_pri` = 54 % of all samples). | **Implemented**: channel parallelism only at `n_ch >= 8` (the 20-channel TH demo stays parallel, where it is 2.7× faster) |
+| Q3 | Bondarenko lookups recomputed `sqrt(T)`, `ln(sigma0)` and two binary searches for every reaction and every `sigma0` iteration. Each per-group `sigma0` solve also re-resolved the mixture, allocated 5 vectors and hashed the ZAIs into a `HashSet`. XS evaluation was **553 ms**, 26 % of baseline main-thread time. | **Implemented**: shared stencils and scratch, bitwise identical |
+| Q4 | Each transient Picard iteration re-assembled the operator, including envelope Cholesky factors of the *steady* within-group operators. The transient never uses them: its linear solve factors `(gamma_t V^-1 + M)` separately. | **Implemented**: forward preconditioners factored lazily, like the adjoint ones in Pass 5 |
+| Q5 | The CLI packed the XS field by evaluating each cell into a temporary 1-cell `MacroXsField` (about 25 allocations) and copying it. | **Implemented**: `BondarenkoXsProvider::append_cell_macro_xs` writes straight into the packed field |
+| Q6 | `kgh-bench` solved its four independent coupled states one after another. Each state's serial Wielandt phase left the cores idle between channel-parallel TH sweeps. | **Implemented**: the four states run concurrently (`par_iter`, ordered collect) |
+| Q7 | Tried: cell-parallel XS evaluation in the transient (40 cells, about 100 µs per call). No wall-time gain (1.47 s vs 1.465 s), and worker spin returned (+2.3 s CPU). | **Rejected** |
+| Q8 | Tried: one shared cubic Hermite basis per `ln(sigma0)` stencil, instead of one per reaction and temperature level. Bitwise identical, but consistently **3 % slower** (enum dispatch and a 40-byte stencil copy in the hot loop). | **Rejected** |
+
+### 9.2 Implemented Changes
+
+- **Radau IIA by block elimination ([kinetics.rs](service_b/crates/atome-neutronics/src/transient/kinetics.rs), Q1)**
+  - Each precursor family couples only to the power stages, so `Z_zeta_i = M_i^-1 R_i + K_i D_i Z_p`, with:
+    - `M_i = I + h lambda_i A`;
+    - `K_i = h M_i^-1 A`;
+    - `D_i = diag(beta_{i,r} / Lambda_r)`.
+  - Substituting into the power rows leaves one 3×3 system, solved with partial pivoting.
+  - `M_i^-1` and `K_i` depend only on `(h, lambda_i)`, so they are built once per `integrate_prk_radau_iia` call.
+  - The tableau is now a `const` (`SQRT6` is checked bit-for-bit against `6.0_f64.sqrt()`).
+  - The micro-step loop allocates nothing, and interpolates parameters directly at `theta = (m + c_r) / n`.
+  - The singularity rule (`|pivot| <= 1e-30`) and all input validation are unchanged.
+  - New tests: `radau_tests`, which compare against the retained dense formulation (as a test oracle), single step and integrated, and check error paths.
+- **Channel-parallel gating ([channel.rs](service_b/crates/atome-th/src/channel.rs), [coupling.rs](service_b/crates/atome-th/src/coupling.rs), Q2)**
+  - `map_channels(n_ch, f)` replaces the five per-channel regions: flow split, pressure/boiling, steady pins, enthalpy and transient pin-step rows.
+  - It runs in parallel only when `n_ch >= PAR_MIN_CHANNELS = 8`. The ordered collect keeps results bitwise identical.
+- **Bondarenko stencils and scratch ([xs.rs](service_b/crates/atome-neutronics/src/xs.rs), Q3/Q5)**
+  - `TStencil` holds the `sqrt(T)` bracket and weight, computed once per nuclide per cell.
+  - `S0Stencil` holds the `ln(sigma0)` bracket, computed once per nuclide per group, and shared by the 5 self-shielded reactions.
+  - `resolve_mixture` and an allocation-free `solve_sigma0_into` handle the `sigma0` fixed point. The duplicate-ZAI check is a quadratic scan for mixtures of 32 nuclides or fewer.
+  - `append_cell_macro_xs` is the new in-place API, and `evaluate_cell_macro_xs_weighted` now wraps it.
+  - The arithmetic and its order are unchanged, so outputs are bitwise identical.
+- **Lazy forward preconditioners ([eigen.rs](service_b/crates/atome-neutronics/src/eigen.rs), Q4)**
+  - `preconds: OnceLock<…>` is built on the first forward group sweep, in parallel across groups when `n_cells >= 1,000`.
+  - Profiled assemblies still factor eagerly, so the `precond` stage of `make profile` keeps its meaning.
+- **CLI ([transient_cli.rs](service_b/crates/atome-cli/src/transient_cli.rs), Q5/Q6)**
+  - `TransientXsProv` calls `append_cell_macro_xs`, and the unused `push_cell_xs` helper is removed.
+  - `kgh-bench` solves its four states with `par_iter`.
+
+### 9.3 End-to-End M6 Workloads: Baseline vs Pass 6 (interleaved, 5 rounds)
+
+| Workload | Baseline internal `wall_time_s` (median) | Pass 6 (median) | Speedup | Process `real` / `user+sys` CPU (baseline → Pass 6) |
+|---|---:|---:|---:|---|
+| **`transient-demo`** | 2.545 s | **1.303 s** | **1.95×** | 2.54 s / 5.78 s → **1.31 s / 1.30 s** (4.4× less CPU) |
+| **`kgh-bench`** | 1.817 s | **1.086 s** | **1.67×** | 1.79 s / 6.91 s → **1.04 s / 6.92 s** (same CPU, better overlap) |
+
+Step-by-step on `transient-demo` (single runs, internal seconds):
+
+| Step | Time |
+|---|---:|
+| Baseline | 2.70 |
+| + Radau elimination | 1.90 |
+| + XS stencils | 1.65 |
+| + channel gating | 1.47 |
+| + lazy preconditioners | 1.39 |
+| + XS append | 1.30 |
+
+The M2–M5 `profile --fine` suite is unchanged within noise (interleaved, 3 rounds, medians in ms):
+
+| Case | Baseline | Pass 6 |
+|---|---:|---:|
+| `viz` | 249.5 | 243.2 |
+| `eigen` | 3,968 | 3,996 |
+| `deplete` | 5,318 | 5,298 |
+| `th` | 451.5 | 451.2 |
+
+### 9.4 Component Breakdown (`transient-demo`, `xctrace` main-thread samples, ms)
+
+| Component | Baseline | Pass 6 | Driver |
+|---|---:|---:|---|
+| PRK integrator (`integrate_prk_radau_iia`) | 900 | **33** | Q1 |
+| XS provider (`TransientXsProv::evaluate_macro_xs`) | 553 | **341** | Q3, Q5 |
+| Operator assembly (`assemble_system`) | 142 | **93** | Q4 |
+| Within-group precond builds (`build_validated`) | 80 | **27** | Q4 (time-shifted factors only) |
+| `malloc` + `free` | 186 | **108** | Q1, Q3, Q5 |
+| Space-time GMRES | 274 | 285 | Unchanged (noise) |
+| All-thread samples (CPU incl. Rayon spin) | 5,801 | **1,332** | Q2 |
+
+TH work moved from worker threads onto the main thread (Q2), so main-thread TH samples rose (67 → 436 ms) while wall time fell.
+
+### 9.5 Verification Summary (Post-Edit)
+
+- **Physics regression.** All six demos were run with both binaries.
+  - Bitwise identical (max relative difference `0`):
+    - `viz-demo`, `solve-eigen-demo`, `deplete-demo`, `th-demo`;
+    - `transient-demo/timeseries_bdf2.csv`;
+    - `kgh-bench` coefficients (`k = -2.9502`, `g = -1.2197`, `h = -9.5910` pcm/·).
+  - The PCQM series (`timeseries.csv`) differs by at most **2.99e-12** relative. The differences come only from the reordered Radau arithmetic.
+  - Every summary value prints identically: null drifts `2.633e-13 / 2.385e-13`, peak power, energy, step and rejection counts, peak temperatures.
+- **Radau accuracy.** Block elimination vs the dense solve:
+  - At most **5.4e-16** relative for `h <= 2e-5 s`.
+  - At most **1.6e-12** for a deliberately stiff `h = 0.05 s` step at −3$ (`h beta / Lambda ~ 1e3`).
+  - In that stiff step, an exact rational (`fractions`) solve puts **both** methods about 1e-12 from the truth, with comparable errors. The M6 fifth-order convergence test still passes.
+- **Tests.** 4 new Radau unit tests.
+- **Gates.**
+  - `cargo fmt --all -- --check`: clean.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  - `cargo test --workspace --release`: **118 passed, 0 failed**.
+  - Creusot and Kani were not re-run; `atome-kernel` is untouched.
+
+### 9.6 Remaining Hotspots & Next ROI (`transient-demo`, 1.30 s)
+
+1. **TH transient pin steps (33 %).**
+   - `solve_pin_step` Picard: conductances 155 ms, `mox_k_f64` 76 ms, `mox_cp_f64` 44 ms.
+   - Per-call workspace allocations: about 3 %.
+   - The material closures live in the Creusot-verified kernel, so speeding them up means re-proving.
+2. **XS evaluation (26 %).**
+   - The remaining cost is the PCHIP/bilinear arithmetic itself: about 6,000 f-factor evaluations per call.
+   - A warm-started `sigma0` fixed point would cut iterations, but shifts results at the `1e-5` `sigma0` tolerance level, which is a policy decision.
+3. **Space-time GMRES (21 %).**
+   - Each preconditioner application runs one PCG per group with an *exact* envelope factor (1 iteration, 2 SpMVs).
+   - Applying the Cholesky solve directly would save about 40 ms, but moves results at round-off.
+   - `apply_transient_fission` (54 ms) could cache `(1-beta)chi_p + sum w_d beta_d chi_d` per step, also at round-off cost.
+4. **Policy levers (not taken).**
+   - The rod ejection runs at verification tolerances: `linear_tol = 1e-11`, `th_picard_tol = 1e-6 K`, pin Picard `1e-11 K` in the null gate.
+   - Production tolerances, or stagnation detection at the f64 floor (P11), would cut Picard and Krylov work substantially.
+
+---
+
+## 10. Optimization & Proof Pass 7 (Formal Enhancement Ahead of M7–M8, Performance Review)
+
+> **Scope.** A full code pass with two objectives: performance, and formal-proof coverage ahead of the next milestones.
+> - **Formal objective.** M7a (919-hex full core, 117,493 reconstructed pins, 941 TDMA pins), M7b (trigonal-$Z$ nodal), M8a (546-subchannel bundles) and M8b (GPU) all index through reorderings, offset tables, hexagonal numberings and triangular solves. Today those are unproven runtime code.
+> - **Baseline binary.** Built from a snapshot of the tree at the start of the pass.
+> - **Host noise.** Three macOS services saturated a core each for most of the session (`spotlightknowledged`, `ANECompilerService`, `icloudmailagent`; load average 5–7). Interleaved repeat runs of the same binary varied by up to 2×, so this section reports per-function `xctrace` attribution wherever wall clocks were unreliable.
+
+Files touched:
+- `atome-kernel`:
+  - new [perm.rs](service_b/crates/atome-kernel/src/perm.rs) (`C15`)
+  - new [prefix.rs](service_b/crates/atome-kernel/src/prefix.rs) (`C16`)
+  - new [hexgeom.rs](service_b/crates/atome-kernel/src/hexgeom.rs) (`C17`)
+  - new [split.rs](service_b/crates/atome-kernel/src/split.rs) (`C18`)
+  - [lib.rs](service_b/crates/atome-kernel/src/lib.rs) (module list)
+- `atome-neutronics`:
+  - [envelope.rs](service_b/crates/atome-neutronics/src/envelope.rs) (`C15`/`C16` guards)
+  - [krylov.rs](service_b/crates/atome-neutronics/src/krylov.rs) (`C18` guards)
+  - [sp3.rs](service_b/crates/atome-neutronics/src/sp3.rs) (lazy validation label)
+  - [transient/state.rs](service_b/crates/atome-neutronics/src/transient/state.rs) (`C15` power map)
+  - [transient/solver.rs](service_b/crates/atome-neutronics/src/transient/solver.rs) (PRK micro-step count)
+- Documentation:
+  - [07_verification.typ](sections_numerics/07_verification.typ) (obligations table)
+  - [ROADMAP.md](ROADMAP.md) (proof columns)
+  - this section
+- New proof artifacts: `service_b/verif/atome_kernel_rlib/{perm,prefix,hexgeom,split}/`.
+
+`atome-cli`, `atome-th`, `atome-data`, `Cargo.toml`/`Cargo.lock` and `service_a/` are untouched.
+
+### 10.1 New Creusot Obligations `C15`–`C18`
+
+They follow the kernel's existing translation-validation pattern (`C7`'s transpose). Each obligation is a Creusot-proved validator `validate_*(...) == predicate(...)`, plus ghost lemmas for the facts the consumers rely on. The `Vec`-building runtime builders (`#[cfg(not(creusot))]`) check their output against the proved validator before returning it.
+
+| ID | Module | Proved | Used today | Prepares |
+|---|---|---|---|---|
+| `C15` | `perm` | `validate_perm_pair == is_perm_pair` (entries in range, `inv[perm[i]] = i`, `perm[inv[j]] = j`). `validate_index_map` (one in-range target per source). Lemmas: symmetry, injectivity, totality. | Envelope RCM ordering (`invert_permutation`). Transient cell → TH-node power map. | Nested-dissection / hex renumbering (M7a/M7b). Cell → node maps of M7a/M8a. |
+| `C16` | `prefix` | `validate_exclusive_prefix` and `validate_envelope_layout` (`first[i] <= i`, `row_ptr[i+1] - row_ptr[i] = i - first[i]`). Lemmas: non-decreasing offsets; row segment length equals its window. | Envelope Cholesky storage (`envelope_row_ptr`): the factor segments are proved as long as the `y[first[i]..i]` windows they are zipped with. | 117,493-pin / 941-pin / 546-subchannel offset tables (`exclusive_prefix_sum`). |
+| `C17` | `hexgeom` | Patch counts `3R(R+1)+1 <= u32::MAX` for `R <= 37,836`. 120° sector `R(R+1)+1`. Ring-major `(ring, pos) <-> index` (encode, decode, uniqueness lemma). Subchannels `(6R^2, 6R, 6)` with total `2 * pins + 4`. Layer-major prism-cell encode/decode. | Unit-tested against Superphénix numbers (919, 307, 271, 91, 546, 186). | M7a assembly / pin numbering and `Tri(k)` × axial meshes. M7b nodes. M8a subchannel graphs. |
+| `C18` | `split` | `validate_strict_split == strict_split_valid`: valid square CSR, each row split at `mid[r]` into columns `< r` then `> r`, no diagonal. | Compact SP3 SpMV layout (fails over to BSR). Strictly lower `IC(0)` slab factors (error otherwise). | M8b GPU triangular-solve scheduling (CPU-oracle parity on the same validated structure). |
+
+- **Proof statistics.**
+  - `cargo creusot -p atome-kernel`: 118 → **140 files proved**, every new goal discharged by Alt-Ergo or Z3 in under 0.1 s.
+  - The nonlinear bounds (`3R(R+1)+1 <= 4,294,802,197`) and the ring-start monotonicity are proved by induction lemmas.
+  - The replay is green. No `#[trusted]`, no `admit`, and no contractless external call: `is_empty` has no Creusot contract, so length guards use `checked_sub`.
+- **Bounded checking.**
+  - The Kani harness `check_exclusive_prefix_sum_overflow` (symbolic 64-bit counts) passes in 2.8 s.
+  - For the allocating builders (`invert_permutation`, `envelope_row_ptr`), Kani ran over 9–12 minutes without finishing: heap and `String` modelling, and bit-blasted 64-bit `mul`/`div` in the hex round trips. They are replaced by **bounded-exhaustive unit tests** (all 1,555 candidates of length `<= 4` with entries `< 6`), which give the same guarantee on that domain in milliseconds.
+  - Lesson for the M10 "proven or bounded" goal: keep Kani harnesses on allocation-free kernels with narrow arithmetic.
+
+### 10.2 Robustness Defects Found While Wiring the Proofs
+
+| # | Defect (before) | Fix |
+|---|---|---|
+| R1 | `neutronics_power_to_th_nodes` (M6) panicked on a short `cell_to_th_node` map, and **silently dropped** the power of any cell mapped to an out-of-range node. The nodal powers then no longer summed to the core power. | Fail-closed `C15` `validate_index_map` before the scatter. All current producers (`rz_cell_to_th_map`) are bijections, so outputs are unchanged. |
+| R2 | `prk_micro_steps` (M6) silently used **one** Radau IIA micro-step whenever `ceil(dt / dt_pk_max)` was not representable (`dt_pk_max <= 0`, NaN, or more than 2^53 steps). A request for finer kinetics got the coarsest integration. | Returns an error. `step_pcqm` validates `dt_pk_max_s > 0` and finiteness up front. |
+| R3 | `CompactSp3::try_from_bsr` assumed sorted, duplicate-free BSR rows when locating the lower/upper split. | `C18` check: a malformed pattern keeps the BSR kernels, which are order-agnostic. |
+| R4 | The envelope ordering, the envelope layout and the `IC(0)` factor pattern were trusted by construction. | Machine-checked at construction (`C15` / `C16` / `C18`); `try_build` also checks `blocks.len() == row_ptr[nc]`. |
+
+### 10.3 Performance
+
+| # | Finding (measured) | Action |
+|---|---|---|
+| Q1 | `validate_xs_for_mesh` formatted a label `String` for every cell, group and assembly (`s0.validate(&format!(...))`, about 1.9 M allocations per `deplete` run): **256 ms** inclusive (`xctrace`, `deplete`). | **Implemented**: static label, with the cell index spliced in only on failure (identical messages). **256 → 39 ms**. |
+| Q2 | Cost of the new proven guards. | Measured: `validate_strict_split` 16 ms and `invert_permutation` 3 ms per `deplete` run (0.2 % of samples); 3 ms in `eigen`. |
+| Q3 | Tried: fused PCG on the `eigen` hot path (compact SpMV + slab `IC(0)`). Iterates were bitwise identical to the generic driver (unit-tested at tight and loose tolerances, cold and warm starts). | **Rejected**: at most 1.5–2 % on `eigen`, within noise, for about 350 lines. The PCG vector updates are bandwidth-bound wherever they run. Variants measured: |
+| | (a) Direction update `p = z + beta p` recomputed per neighbour inside the SpMV. | SpMV CPU about 8× (4.2 s vs 0.5 s), net about −1.5 %. |
+| | (b) Chunk-local direction pass, then gathering from it. | SpMV +23 % (606 → 741 ms) against the removed pass: net about −2 %. |
+| | (c) `x` / `r` update fused into each slab, first as a separate loop, then inside the forward-sweep row loop. | No saving: the fused forward sweep cost +189 ms, about what the standalone update cost (≈180 ms). |
+| Q4 | Observation: `deplete` is algorithm-bound. Envelope factor threads take 61 % of samples (including pipeline waits), backward solves 11.5 %, forward solves 9.3 %. | Next ROI: a nested-dissection supernodal Cholesky. On the 100 × 80 mesh it should cut factor flops about 3–4× and fill about 1.6×. |
+| Q5 | Observation: transient Picard re-assemblies build adjoint operator parts (transposes, compact transposes, transposed scatter) that the transient never uses: about 4 % of `transient-demo`. | Next ROI: a lazily built adjoint bundle. It touches most operator call sites, so it was not done in this pass. |
+
+### 10.4 Verification Summary (Post-Edit)
+
+- **Physics regression.** All six demos were run with both binaries. Every output is bitwise identical, including:
+  - `transient-demo` PCQM and BDF-2 series and summary (null drifts `2.633e-13 / 2.385e-13`);
+  - `kgh-bench` coefficients;
+  - `deplete` and `th` CSVs.
+- **Timing.** On the saturated host, interleaved medians moved within ±8 % in both directions (see the scope note). The measured deltas are the per-function figures in §10.3.
+- **Gates.**
+  - `cargo fmt --all -- --check`: clean.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  - `cargo test --workspace --release`: **128 passed, 0 failed**, including 7 new kernel tests (2 bounded-exhaustive).
+  - Creusot: 140 files proved (`prove` and `--replay`).
+  - Kani: the new overflow harness succeeds.
+- **Spec.** `main_numerics.typ` compiles with the four new rows of `tab:creusot-obligations`.
+
+### 10.5 Next ROI
+
+1. **Nested-dissection supernodal Cholesky** for `deplete`-class meshes (Q4). Its permutation and supernode offsets are exactly what `C15` / `C16` validate.
+2. **Lazy adjoint operator bundle** for transient re-assemblies (Q5).
+3. **Fewer `eigen` PCG iterations:** CMFD acceleration (planned for M7b) or a multigrid / relaxed-modified `IC` preconditioner. The vector passes are already bandwidth-bound (Q3).
+4. **Kani for M10:** bounded harnesses on allocation-free `f64` kernels (TDMA sweeps, the 2×2 Cholesky, the Radau 3×3 solve) rather than on allocating builders.
+
+---
+
+## 11. Optimization Pass 8 (Nested-Dissection Multifrontal Cholesky)
+
+> **Scope.** The first "Next ROI" item of §10.5: replace the reverse Cuthill–McKee (RCM) envelope factor with a fill-reducing nested-dissection (ND) factor where it pays.
+> - **Host.** Cleaner than Pass 7 (applications closed). `corespotlightd` still re-indexed the `target/` build outputs at times; all comparisons are interleaved and repeated against the Pass 7 baseline binary.
+> - **Model first.** A pattern-only model of the 100 × 80 `deplete` matrix (5-point RZ grid, 2 × 2 blocks):
+>   - RCM envelope: **472,440** strict-lower blocks and **15.8 M** factor block multiply-adds.
+>   - ND with dense tree supernodes: **160,660** blocks and **3.3 M** multiply-adds.
+>
+>   That is 2.9× less storage (so less solve traffic) and 4.8× less factor work. The advantage grows with mesh size: at 200 × 160 it is 4.1× / 7.6×.
+
+Files touched:
+- `atome-neutronics`:
+  - new [ndchol.rs](service_b/crates/atome-neutronics/src/ndchol.rs)
+  - [envelope.rs](service_b/crates/atome-neutronics/src/envelope.rs) (`envelope_estimate`)
+  - [krylov.rs](service_b/crates/atome-neutronics/src/krylov.rs) (`NestedDissection` variant, `Auto` selection)
+  - [lib.rs](service_b/crates/atome-neutronics/src/lib.rs)
+- `atome-kernel`:
+  - new [etree.rs](service_b/crates/atome-kernel/src/etree.rs) (`C22`)
+  - [lib.rs](service_b/crates/atome-kernel/src/lib.rs)
+- Documentation:
+  - [07_verification.typ](sections_numerics/07_verification.typ)
+  - [ROADMAP.md](ROADMAP.md)
+  - this section
+- New proof artifacts: `service_b/verif/atome_kernel_rlib/etree/`.
+
+**Numbering.** The parallel session's ROADMAP reserves `C19`–`C21` for M8c, so the new obligation is **`C22`**.
+
+### 11.1 Design
+
+- **Ordering.**
+  - Recursive bisection by breadth-first level structures from a George–Liu pseudo-peripheral node.
+  - The separator is the smallest level that crosses the median or lies in the central 40 % of the subdomain; this trims factor work 13 % against the median level alone.
+  - Parts are numbered before their separator, so the column order is a postorder of the dissection tree. Disconnected parts become sibling subtrees.
+- **Supernodes.**
+  - Every dissection-tree node (a separator, or a leaf of at most 8 cells) is one dense supernode.
+  - Its front rows are its own columns followed by the ascending below-diagonal rows inherited from the matrix and its children.
+  - On the model, dense tree supernodes stay within a few percent of the exact sparse fill, so no general symbolic supernode detection is needed.
+- **Numeric factorization (multifrontal).**
+  - Each front is assembled straight into its final panel and its parent-bound update buffer: the matrix columns plus the children's update matrices (extend-add).
+  - It is factored by a blocked right-looking partial Cholesky (panel width 8, unrolled rank-8 column updates). The Schur complement goes up to the parent.
+  - Independent subtrees run in parallel (`rayon`). Every front's arithmetic order is fixed, so the factor is bitwise identical however subtrees are scheduled (tested).
+- **Solves.**
+  - Dense sweeps, one cell (two columns) per step over each panel's full column, through a per-node work vector.
+  - Large factors solve sibling subtrees in parallel. Forward contributions travel up like an extend-add; backward values travel down. Child-to-parent front positions are precomputed.
+  - Factors under 200 k panel scalars use a sequential in-place sweep, which has no recursion overhead.
+- **Selection** (`PrecondKind::Auto`, pattern analysis cached per sparsity pattern).
+  - ND is used when it is admissible (≤ 65,536 cells, fronts ≤ 512 cells, ≤ 2 M stored blocks), and
+  - either the envelope is inadmissible, or both of the following hold:
+    - ND's strict-lower blocks plus a 10-block-per-supernode solve overhead are ≤ 80 % of the envelope's;
+    - ND's factor work does not exceed the envelope's.
+  - The overhead term keeps narrow strips (the 20 × 80 `th` mesh: 23 % fewer blocks over 420 supernodes) on the envelope, whose row kernel has no per-node cost.
+  - 3D-like meshes are rejected by the storage budget: a 26 × 26 × 60 grid would need 7.0 M blocks and 1.8 G multiply-adds.
+- **Formal guards**, checked once per analysed pattern:
+  - `C15`: the ordering is a bijection.
+  - `C16`: supernode column ranges, row structures, panel offsets and work-vector offsets are exact prefix sums.
+  - **`C22` (new, `etree`):** `validate_postorder_forest` (every parent is a later supernode or the root sentinel) and `validate_rows_below` (each supernode's rows are strictly ascending, at or after its last column, and in range). It is reused on the child-to-parent front positions, which keeps extend-add entries in the lower triangle.
+  - All `C22` goals were proved on the first attempt (Alt-Ergo / Z3).
+
+### 11.2 Iterations (`deplete --fine`, interleaved against the Pass 7 baseline)
+
+| Step | `asm_precond_build` (factor) | `eig_pcg_precond` (solves) | `deplete` total |
+|---|---:|---:|---:|
+| Baseline (RCM envelope, 2-thread pipelined factor) | 1,665 ms | 2,117 ms | 5,026 ms |
+| ND v1: multifrontal + sequential solves | 511 ms | 1,644 ms | 3,289 ms |
+| + factor fronts in place (no per-front allocation, zeroing or copies), cell-blocked fused sweeps | 442 ms | 1,338 ms | 2,914 ms |
+| + subtree-parallel solves with precomputed front positions | **418 ms** | **1,079 ms** | **2,661 ms** |
+
+Two checks along the way:
+- **A regression the benchmarks caught.** With the first selection rule, ND was also chosen for the 20 × 80 `th` mesh, and its solves ran 1.7× slower than the envelope's (148 vs 88 ms): per-node overhead dominates at 1,600 cells. The overhead-aware rule and the sequential small-factor sweep restored `th` to the envelope.
+- **Profile of v1.** The dense-front allocations (`memset`, `memmove`, `madvise`, `malloc`) cost about 0.65 s of CPU. Factoring in place removed them.
+
+### 11.3 End-to-End Results
+
+| Case | Baseline | Pass 8 | Speedup |
+|---|---:|---:|---:|
+| **`deplete`** (3 interleaved rounds, final code) | 5,024–5,031 ms | **2,650–2,672 ms** | **1.89×** |
+| `deplete` factor / solves | 1,654–1,688 / 2,109–2,131 ms | 414–425 / 1,078–1,080 ms | 4.0× / 1.96× |
+| `viz`, `th` | medians 229 / 436 ms | 237 / 437 ms | unchanged: `viz` uses an explicit `IC(0)`, `th` keeps the envelope |
+| `eigen` | median 3,834 ms (min 3,659) | median 4,064 ms (min 3,678) | unchanged within noise: its HexZ mesh (90,720 cells) is above the ND limit and stays on `IC(0)` |
+| `transient-demo`, `kgh-bench` | — | — | unchanged (envelope kept on their meshes) |
+
+### 11.4 Verification Summary (Post-Edit)
+
+- **Physics regression.** All six demos were run with both binaries.
+  - `deplete-demo`'s timeseries differs by at most **3.2e-13** relative (in `rho_pcm`), round-off from a different exact factorization. Its breeding table is identical.
+  - Every other demo is bitwise identical (`viz`, `solve-eigen`, `th`, `transient`, `kgh`).
+- **Tests.**
+  - 6 new `ndchol` tests:
+    - exact inverse (residual < 1e-13) and agreement with the envelope to 1e-12;
+    - disconnected, isolated and tiny patterns;
+    - bitwise-identical parallel versus single-thread factors and solves;
+    - agreement of the sequential and recursive sweeps;
+    - selection (ND on wide grids, envelope on strips, pattern-cache reuse);
+    - rejection of 3D grids.
+  - Plus a non-SPD rejection test and the `C22` kernel test.
+- **Gates.**
+  - `cargo fmt --all -- --check`: clean.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  - `cargo test --workspace --release`: **135 passed, 0 failed**.
+  - Creusot: **143 files proved** (`prove` and `--replay`).
+  - `main_numerics.typ` compiles with the `C22` row.
+
+### 11.5 Next ROI
+
+1. **`deplete` (2.66 s).** The exact solves (1.08 s) are now the largest piece, followed by the PCG vector work (≈0.35 s) and the scatter/fission operators (≈0.4 s).
+   - The ND solve could store its panels as packed lower triangles (it currently carries the unused upper half of each diagonal block).
+   - The forward and backward sweeps of the two energy groups could be pipelined, since the group-1 forward only needs the group-0 result.
+2. **`eigen` (3.7 s, 90,720-cell HexZ).** Exact factors are out of reach in 3D (7 M+ blocks). The lever remains fewer PCG iterations: CMFD acceleration (M7b) or a multigrid / relaxed-modified `IC` preconditioner.
+3. **Transient:** the lazy adjoint operator bundle (§10.3 Q5).
+4. **Host hygiene for benchmarks:** exclude the `service_b/target/` directory from Spotlight indexing (System Settings → Siri & Spotlight → Spotlight Privacy). Its re-indexing of fresh build outputs repeatedly saturated cores during this session.

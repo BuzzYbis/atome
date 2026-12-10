@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_pcqm_eta_denom_positive": { "prover": "alt-ergo", "time": 0.014 }
+    }
+  }
+}

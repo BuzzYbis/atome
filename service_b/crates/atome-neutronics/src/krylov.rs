@@ -7,9 +7,11 @@ use std::time::Instant;
 use atome_data::{Bsr2x2MatrixF64, CsrMatrixF64, SolverErr};
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
+use atome_kernel::split::validate_strict_split;
 use rayon::prelude::*;
 
 use crate::envelope::BlockEnvelopeCholesky;
+use crate::ndchol::{BlockNdCholesky, ExactFactor, exact_factor};
 
 pub(crate) const PAR_CELL_THRESHOLD: usize = 8_192;
 const PAR_VEC_THRESHOLD: usize = 65_536;
@@ -231,6 +233,12 @@ impl CompactSp3 {
             diag.push(d);
             lower_end.push(lower);
             off_ptr.push(usize_to_u32(off_cols.len())?);
+        }
+        // C18: every row splits at `lower_end` into columns `< r` then `> r` (no diagonal), so the
+        // lower / diagonal / upper streaming order reproduces the BSR product. A pattern that
+        // fails the check (unsorted or duplicated columns) keeps the BSR kernels.
+        if !validate_strict_split(nc, &off_ptr, &off_cols, &lower_end) {
+            return Ok(None);
         }
         Ok(Some(Self {
             nc,
@@ -1075,6 +1083,18 @@ fn scale_ic0_blocks_for_short_chains(
     }
 }
 
+/// C18: an `IC(0)` slab factor must be strictly lower triangular (`mid[r] = row end`), which the
+/// forward/backward sweeps and their dependency order assume.
+fn ensure_strictly_lower(n: usize, l_indptr: &[u32], l_indices: &[u32]) -> Result<(), SolverErr> {
+    if validate_strict_split(n, l_indptr, l_indices, &l_indptr[1..]) {
+        Ok(())
+    } else {
+        Err(SolverErr::InvalidInput(
+            "IC(0) slab factor pattern is not strictly lower triangular (C18)".to_string(),
+        ))
+    }
+}
+
 impl ScaledBlockIc0 {
     fn factor_range(
         mat: &Bsr2x2MatrixF64,
@@ -1173,6 +1193,7 @@ impl ScaledBlockIc0 {
         if fallback_jacobi {
             return Ok(ScaledSlab::Jacobi(jacobi_inv));
         }
+        ensure_strictly_lower(len, &l_indptr, &l_indices)?;
 
         let (u_indptr_rev, mut u_indices_rev, mut u_blocks_rev) =
             transpose_lower_csr_to_upper_rev(len, &l_indptr, &l_indices, &l_blocks, |b| {
@@ -1343,6 +1364,9 @@ pub enum Block2x2Precond {
     },
     /// Exact envelope Cholesky factor `P A P^T = L L^T` (selected by [`PrecondKind::Auto`]).
     Envelope(BlockEnvelopeCholesky),
+    /// Exact nested-dissection multifrontal Cholesky factor (selected by [`PrecondKind::Auto`]
+    /// where its fill-reducing ordering clearly beats the envelope).
+    NestedDissection(BlockNdCholesky),
     /// Contiguous block-diagonal domain-decomposed parallel `IC(0)` preconditioner for large meshes.
     ParallelIc0 {
         /// Number of mesh cells.
@@ -1395,10 +1419,12 @@ impl Block2x2Precond {
             });
         }
 
-        if matches!(kind, PrecondKind::Auto)
-            && let Some(fac) = BlockEnvelopeCholesky::try_build(mat)?
-        {
-            return Ok(Self::Envelope(fac));
+        if matches!(kind, PrecondKind::Auto) {
+            match exact_factor(mat)? {
+                Some(ExactFactor::Envelope(fac)) => return Ok(Self::Envelope(fac)),
+                Some(ExactFactor::Nd(fac)) => return Ok(Self::NestedDissection(fac)),
+                None => {}
+            }
         }
 
         if nc >= PAR_CELL_THRESHOLD {
@@ -1466,6 +1492,8 @@ impl Block2x2Precond {
                     }
                 });
         } else if let Self::Envelope(fac) = self {
+            fac.apply(r, z);
+        } else if let Self::NestedDissection(fac) = self {
             fac.apply(r, z);
         } else {
             self.apply_fwd(r, z);
@@ -1602,6 +1630,9 @@ impl Block2x2Precond {
             let fwd_ns = u64::try_from((u128::from(wall) * sum_f) / tot).unwrap_or(wall);
             return (fwd_ns, wall.saturating_sub(fwd_ns));
         }
+        if let Self::NestedDissection(fac) = self {
+            return fac.apply_timed(r, z);
+        }
         if let Self::Envelope(fac) = self {
             let t0 = Instant::now();
             let mut y = vec![[0.0_f64; 2]; fac.n_cells()];
@@ -1654,7 +1685,7 @@ impl Block2x2Precond {
                     z_pairs[i] = [s0, s1];
                 }
             }
-            Self::ParallelIc0 { .. } | Self::Envelope(_) => {}
+            Self::ParallelIc0 { .. } | Self::Envelope(_) | Self::NestedDissection(_) => {}
         }
     }
 

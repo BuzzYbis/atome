@@ -394,7 +394,17 @@ fn validate_xs_for_mesh(
     }
     let ng = xs.n_groups;
     for (i, s0_cell) in xs.sig_s0_cells.iter().enumerate() {
-        s0_cell.validate(&format!("MacroXsField cell {i} sig_s0"))?;
+        // Static label on the hot path; the cell index is spliced in only on failure (same message).
+        s0_cell
+            .validate("MacroXsField sig_s0")
+            .map_err(|e| match e {
+                SolverErr::InvalidInput(m) => SolverErr::InvalidInput(m.replacen(
+                    "MacroXsField sig_s0",
+                    &format!("MacroXsField cell {i} sig_s0"),
+                    1,
+                )),
+                other => other,
+            })?;
         if u32_to_usize(s0_cell.n_rows) != ng || u32_to_usize(s0_cell.n_cols) != ng {
             return Err(SolverErr::InvalidInput(format!(
                 "cell {i} sig_s0 CSR dimensions != {ng}x{ng}"

@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_pcqm_halve_budget_next": { "prover": "alt-ergo", "time": 0.016 }
+    }
+  }
+}

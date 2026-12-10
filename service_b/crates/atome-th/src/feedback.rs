@@ -65,6 +65,28 @@ impl Default for ThermalExpansionParams {
     }
 }
 
+impl ThermalExpansionParams {
+    /// Superphénix structural preset (`w_pad = 0.0`, no above-core load-pad flowering,
+    /// Garcia-Cervantes p. 225) with `H_0 = 100 cm`, `T_ref = 668.15 K`, and free pellet expansion.
+    #[must_use]
+    pub fn superphenix() -> Self {
+        Self {
+            w_pad: 0.0,
+            ..Self::default()
+        }
+    }
+
+    /// Phénix-class structural preset with configurable cantilever above-core load-pad
+    /// flowering ratio `w_pad > 0` for IAEA-TECDOC-1742 benchmarks.
+    #[must_use]
+    pub fn phenix_aclp(w_pad: f64) -> Self {
+        Self {
+            w_pad,
+            ..Self::default()
+        }
+    }
+}
+
 /// Type 316Ti stainless steel instantaneous linear expansion coefficient `alpha(T)` `[K^-1]`
 /// (`ATOME-SPEC-01` Sec. 6.3, Ponomarev et al.).
 #[inline]

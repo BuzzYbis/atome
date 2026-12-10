@@ -1,7 +1,8 @@
 //! Radial MOX fuel-pin TDMA conduction, conservative liquid-sodium channels,
 //! and Anderson-accelerated multiphysics coupling (Milestone 5).
 
-use atome_data::{CoreBoundaryInputs, JPerKg, Kelvin, Pascal, SolverErr, ThField};
+pub use atome_data::ThermalHydraulicsModel;
+use atome_data::{JPerKg, Kelvin, Pascal, SolverErr};
 
 pub mod channel;
 pub mod coupling;
@@ -74,27 +75,6 @@ pub trait CoolantEos: Send + Sync {
     /// # Errors
     /// Returns `SolverErr` if `p` lies outside the saturation vapor-pressure domain.
     fn saturation_temp(&self, p: Pascal) -> Result<Kelvin, SolverErr>;
-}
-
-/// Pure, rollback-safe TH stepper: consumes `prev: &ThField` cleanly without mutating `t_n` state.
-pub trait ThermalHydraulicsModel: Send + Sync {
-    /// Solves the steady-state coupled thermal-hydraulic field for zonal power `power` and boundary conditions `bc`.
-    ///
-    /// # Errors
-    /// Returns `SolverErr` on invalid inputs, invalid thermal state, or non-convergence.
-    fn solve_steady(&self, power: &[f64], bc: &CoreBoundaryInputs) -> Result<ThField, SolverErr>;
-
-    /// Advances the thermal-hydraulic state implicitly from `prev` over time step `dt` `[s]`.
-    ///
-    /// # Errors
-    /// Returns `SolverErr` on invalid inputs, mismatched state dimensions, or solver failure.
-    fn step_implicit(
-        &self,
-        prev: &ThField,
-        power: &[f64],
-        bc: &CoreBoundaryInputs,
-        dt: f64,
-    ) -> Result<ThField, SolverErr>;
 }
 
 /// Crate identifier string.

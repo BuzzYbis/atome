@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_hex_patch_bound": { "prover": "alt-ergo", "time": 0.012 } }
+  }
+}

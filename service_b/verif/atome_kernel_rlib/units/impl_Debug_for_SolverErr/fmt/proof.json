@@ -7,6 +7,7 @@
       "vc_elim_IntegrityError": { "prover": "alt-ergo", "time": 0.032 },
       "vc_elim_InvalidInput": { "prover": "alt-ergo", "time": 0.024 },
       "vc_elim_MeltAlarm": { "prover": "alt-ergo", "time": 0.033 },
+      "vc_elim_MinStepExceeded": { "prover": "alt-ergo", "time": 0.024 },
       "vc_elim_NonConverged": { "prover": "alt-ergo", "time": 0.026 },
       "vc_fmt_SolverErr": { "prover": "z3", "time": 0.006 }
     }

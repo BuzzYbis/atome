@@ -139,9 +139,18 @@ fn validate_mixture_inputs(
             "nuclide, density, and temperature slices must match and be non-empty".to_string(),
         ));
     }
-    let mut seen = HashSet::with_capacity(n);
+    // Mixtures are a handful of nuclides: a quadratic scan avoids hashing and allocation.
+    let mut seen = if n > 32 {
+        Some(HashSet::with_capacity(n))
+    } else {
+        None
+    };
     for (k, &z) in zais.iter().enumerate() {
-        if !seen.insert(z) {
+        let dup = match seen.as_mut() {
+            Some(set) => !set.insert(z),
+            None => zais[..k].contains(&z),
+        };
+        if dup {
             return Err(SolverErr::InvalidInput(format!(
                 "duplicate nuclide ZAI {z} in mixture"
             )));
@@ -160,6 +169,29 @@ fn validate_mixture_inputs(
         }
     }
     Ok(())
+}
+
+/// Temperature half of a Bondarenko f-factor stencil: `sqrt(T)` bracket and weight.
+#[derive(Clone, Copy)]
+struct TStencil {
+    it0: usize,
+    it1: usize,
+    wt: f64,
+}
+
+/// `ln(sigma0)` half of a Bondarenko f-factor stencil.
+#[derive(Clone, Copy)]
+struct S0Stencil {
+    is0: usize,
+    ls0: f64,
+}
+
+/// A mixture nuclide resolved once per cell: bundle data, PCHIP slope base and `sqrt(T)` stencil.
+#[derive(Clone, Copy)]
+struct MixNuc<'b> {
+    nuc: &'b NuclideData,
+    base: usize,
+    ts: TStencil,
 }
 
 struct MacroRxIndices {
@@ -242,6 +274,36 @@ impl<'a> BondarenkoXsProvider<'a> {
         self.bundle
     }
 
+    fn invalid_t_s0() -> SolverErr {
+        SolverErr::InvalidInput("temperature and sigma0 must be positive and finite".to_string())
+    }
+
+    /// `sqrt(T)` bracket and linear weight (shared by every reaction/group at temperature `T`).
+    #[inline]
+    fn t_stencil(&self, temp_k: f64) -> Result<TStencil, SolverErr> {
+        if temp_k <= 0.0 || !temp_k.is_finite() {
+            return Err(Self::invalid_t_s0());
+        }
+        let m = self.bundle.manifest();
+        let st = temp_k.sqrt();
+        let (it0, it1) = self.bundle.bracket_sqrt_t(st)?;
+        let st_lo = m.sqrt_t_grid[it0];
+        let st_hi = m.sqrt_t_grid[it1];
+        let wt = ((st - st_lo) / (st_hi - st_lo)).clamp(0.0, 1.0);
+        Ok(TStencil { it0, it1, wt })
+    }
+
+    /// `ln(sigma0)` bracket (shared by every reaction at background `sigma0`).
+    #[inline]
+    fn s0_stencil(&self, sigma0_b: f64) -> Result<S0Stencil, SolverErr> {
+        if sigma0_b <= 0.0 || !sigma0_b.is_finite() {
+            return Err(Self::invalid_t_s0());
+        }
+        let ls0 = sigma0_b.ln();
+        let (is0, _is1) = self.bundle.bracket_ln_sigma0(ls0)?;
+        Ok(S0Stencil { is0, ls0 })
+    }
+
     #[inline]
     fn interp_f_factor_with_derivs(
         &self,
@@ -253,10 +315,24 @@ impl<'a> BondarenkoXsProvider<'a> {
         sigma0_b: f64,
     ) -> Result<f64, SolverErr> {
         if temp_k <= 0.0 || !temp_k.is_finite() || sigma0_b <= 0.0 || !sigma0_b.is_finite() {
-            return Err(SolverErr::InvalidInput(
-                "temperature and sigma0 must be positive and finite".to_string(),
-            ));
+            return Err(Self::invalid_t_s0());
         }
+        let ts = self.t_stencil(temp_k)?;
+        let ss = self.s0_stencil(sigma0_b)?;
+        self.interp_f_stencil(nuc, nuc_deriv_base, rx_ss_idx, g, ts, ss)
+    }
+
+    /// Bilinear `(sqrt(T), ln(sigma0))` f-factor evaluation on precomputed stencils.
+    #[inline]
+    fn interp_f_stencil(
+        &self,
+        nuc: &NuclideData,
+        nuc_deriv_base: Option<usize>,
+        rx_ss_idx: usize,
+        g: usize,
+        ts: TStencil,
+        ss: S0Stencil,
+    ) -> Result<f64, SolverErr> {
         let m = self.bundle.manifest();
         let ng = m.num_groups;
         let n_t = m.temperature_grid_k.len();
@@ -266,15 +342,7 @@ impl<'a> BondarenkoXsProvider<'a> {
                 "rx_ss_idx or group index out of bounds".to_string(),
             ));
         }
-
-        let st = temp_k.sqrt();
-        let (it0, it1) = self.bundle.bracket_sqrt_t(st)?;
-        let st_lo = m.sqrt_t_grid[it0];
-        let st_hi = m.sqrt_t_grid[it1];
-        let wt = ((st - st_lo) / (st_hi - st_lo)).clamp(0.0, 1.0);
-
-        let ls0 = sigma0_b.ln();
-        let (is0, _is1) = self.bundle.bracket_ln_sigma0(ls0)?;
+        let (is0, ls0) = (ss.is0, ss.ls0);
         let is1 = is0 + 1;
 
         let local_idx =
@@ -315,9 +383,9 @@ impl<'a> BondarenkoXsProvider<'a> {
             }
         };
 
-        let f_t0 = eval_t(it0);
-        let f_t1 = eval_t(it1);
-        Ok(f_t0 + wt * (f_t1 - f_t0))
+        let f_t0 = eval_t(ts.it0);
+        let f_t1 = eval_t(ts.it1);
+        Ok(f_t0 + ts.wt * (f_t1 - f_t0))
     }
 
     #[inline]
@@ -377,44 +445,96 @@ impl<'a> BondarenkoXsProvider<'a> {
         }
         validate_mixture_inputs(zais, densities_atom_per_b_cm, temps_k)?;
         let n = zais.len();
+        let [idx_t, idx_ss_t] = Self::total_rx_indices(m)?;
+
+        let mix = self.resolve_mixture(zais, temps_k)?;
+        let mut work = vec![0.0_f64; 3 * n];
+        let (s0, rest) = work.split_at_mut(n);
+        let (next_s0, contrib) = rest.split_at_mut(n);
+        self.solve_sigma0_into(
+            region_idx,
+            &mix,
+            densities_atom_per_b_cm,
+            g,
+            [idx_t, idx_ss_t],
+            s0,
+            next_s0,
+            contrib,
+        )?;
+        Ok(s0.to_vec())
+    }
+
+    /// `[rx_index("total"), rx_ss_index("total")]` for the Bondarenko `sigma0` fixed point.
+    fn total_rx_indices(m: &atome_data::Manifest) -> Result<[usize; 2], SolverErr> {
         let idx_t = m
             .rx_index("total")
             .ok_or_else(|| SolverErr::InvalidInput("missing 'total' reaction".to_string()))?;
         let idx_ss_t = m
             .rx_ss_index("total")
             .ok_or_else(|| SolverErr::InvalidInput("missing 'total' f-factor".to_string()))?;
+        Ok([idx_t, idx_ss_t])
+    }
 
-        let per_nuc =
-            m.rx_ss_names.len() * m.temperature_grid_k.len() * m.sigma0_grid_b_asc.len() * ng;
-        let mut nucs = Vec::with_capacity(n);
-        let mut deriv_bases = Vec::with_capacity(n);
-        for &z in zais {
-            let idx = *self.zai_to_idx.get(&z).ok_or_else(|| {
-                SolverErr::InvalidInput(format!("nuclide ZAI {z} missing from bundle"))
-            })?;
-            nucs.push(&self.bundle.nuclides()[idx]);
-            deriv_bases.push(idx * per_nuc);
-        }
+    /// Resolves mixture nuclides (bundle data, PCHIP slope base, `sqrt(T)` stencil) once per cell.
+    fn resolve_mixture(&self, zais: &[u32], temps_k: &[f64]) -> Result<Vec<MixNuc<'a>>, SolverErr> {
+        let m = self.bundle.manifest();
+        let per_nuc = m.rx_ss_names.len()
+            * m.temperature_grid_k.len()
+            * m.sigma0_grid_b_asc.len()
+            * m.num_groups;
+        zais.iter()
+            .zip(temps_k)
+            .map(|(&z, &t)| {
+                let idx = *self.zai_to_idx.get(&z).ok_or_else(|| {
+                    SolverErr::InvalidInput(format!("nuclide ZAI {z} missing from bundle"))
+                })?;
+                Ok(MixNuc {
+                    nuc: &self.bundle.nuclides()[idx],
+                    base: idx * per_nuc,
+                    ts: self.t_stencil(t)?,
+                })
+            })
+            .collect()
+    }
 
+    /// Bondarenko `sigma0` fixed point for group `g` on a pre-resolved mixture
+    /// (`rx_t = [rx_index("total"), rx_ss_index("total")]`). Converged values land in `s0`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "allocation-free kernel takes caller-owned scratch slices"
+    )]
+    fn solve_sigma0_into(
+        &self,
+        region_idx: usize,
+        mix: &[MixNuc<'_>],
+        densities_atom_per_b_cm: &[f64],
+        g: usize,
+        rx_t: [usize; 2],
+        s0: &mut [f64],
+        next_s0: &mut [f64],
+        contrib: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let m = self.bundle.manifest();
+        let ng = m.num_groups;
+        let [idx_t, idx_ss_t] = rx_t;
+        let s0_top = *m.sigma0_grid_b_asc.last().unwrap_or(&1.0e4);
         let sigma_e = self.bundle.escape_xs().sigma_e_cm_inv[region_idx * ng + g];
-        let mut s0 = vec![*m.sigma0_grid_b_asc.last().unwrap_or(&1.0e4); n];
-        let mut next_s0 = vec![0.0_f64; n];
-        let mut contrib = vec![0.0_f64; n];
+        s0.fill(s0_top);
 
         for _iter in 0..32 {
             let mut tot_cm_inv = sigma_e;
-            for k in 0..n {
+            for (k, mx) in mix.iter().enumerate() {
                 let nk = densities_atom_per_b_cm[k];
                 if nk > 0.0 {
-                    let ft = self.interp_f_factor_with_derivs(
-                        nucs[k],
-                        Some(deriv_bases[k]),
+                    let ft = self.interp_f_stencil(
+                        mx.nuc,
+                        Some(mx.base),
                         idx_ss_t,
                         g,
-                        temps_k[k],
-                        s0[k],
+                        mx.ts,
+                        self.s0_stencil(s0[k])?,
                     )?;
-                    let c = nk * ft * nucs[k].sigma_inf[idx_t * ng + g];
+                    let c = nk * ft * mx.nuc.sigma_inf[idx_t * ng + g];
                     contrib[k] = c;
                     tot_cm_inv += c;
                 } else {
@@ -422,12 +542,12 @@ impl<'a> BondarenkoXsProvider<'a> {
                 }
             }
             let mut max_rel = 0.0_f64;
-            for k in 0..n {
+            for k in 0..mix.len() {
                 let nk = densities_atom_per_b_cm[k];
                 let val = if nk > 0.0 {
                     ((tot_cm_inv - contrib[k]) / nk).max(1.0e-3)
                 } else {
-                    *m.sigma0_grid_b_asc.last().unwrap_or(&1.0e4)
+                    s0_top
                 };
                 let rel = (val - s0[k]).abs() / val.abs().max(1.0e-12);
                 if rel > max_rel {
@@ -435,9 +555,9 @@ impl<'a> BondarenkoXsProvider<'a> {
                 }
                 next_s0[k] = val;
             }
-            s0.copy_from_slice(&next_s0);
+            s0.copy_from_slice(next_s0);
             if max_rel < 1.0e-5 {
-                return Ok(s0);
+                return Ok(());
             }
         }
         Err(SolverErr::NonConverged(format!(
@@ -538,27 +658,6 @@ impl<'a> BondarenkoXsProvider<'a> {
         Ok(())
     }
 
-    fn resolve_mixture_nucs(
-        &self,
-        zais: &[u32],
-    ) -> Result<(Vec<&NuclideData>, Vec<usize>), SolverErr> {
-        let m = self.bundle.manifest();
-        let per_nuc = m.rx_ss_names.len()
-            * m.temperature_grid_k.len()
-            * m.sigma0_grid_b_asc.len()
-            * m.num_groups;
-        let mut nucs = Vec::with_capacity(zais.len());
-        let mut deriv_bases = Vec::with_capacity(zais.len());
-        for &z in zais {
-            let idx = *self.zai_to_idx.get(&z).ok_or_else(|| {
-                SolverErr::InvalidInput(format!("nuclide ZAI {z} missing from bundle"))
-            })?;
-            nucs.push(&self.bundle.nuclides()[idx]);
-            deriv_bases.push(idx * per_nuc);
-        }
-        Ok((nucs, deriv_bases))
-    }
-
     fn pack_dense_s0_csr(dense_s0: &[f64], ng: usize) -> Result<CsrMatrixF64, SolverErr> {
         let mut indptr = Vec::with_capacity(ng + 1);
         let mut indices = Vec::new();
@@ -597,26 +696,28 @@ impl<'a> BondarenkoXsProvider<'a> {
     )]
     fn accumulate_group_nuclide(
         &self,
-        nuc: &NuclideData,
-        d_base: Option<usize>,
+        mx: &MixNuc<'_>,
         idx: &MacroRxIndices,
         g: usize,
         ng: usize,
         i_del: usize,
         nk: f64,
-        t_k: f64,
         s0_k: f64,
         w_g: f64,
         acc: &mut MacroAccum<'_>,
     ) -> Result<(), SolverErr> {
         let [idx_t, idx_a, idx_c, idx_f, idx_n2n, idx_np, idx_na] = idx.rx;
         let [idx_ss_t, idx_ss_c, idx_ss_f, idx_ss_el, idx_ss_p1] = idx.ss;
+        let nuc = mx.nuc;
+        let d_base = Some(mx.base);
+        let ss = self.s0_stencil(s0_k)?;
+        let ts = mx.ts;
 
-        let ft = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_t, g, t_k, s0_k)?;
-        let fc = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_c, g, t_k, s0_k)?;
-        let ff = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_f, g, t_k, s0_k)?;
-        let fel = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_el, g, t_k, s0_k)?;
-        let fp1 = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_p1, g, t_k, s0_k)?;
+        let ft = self.interp_f_stencil(nuc, d_base, idx_ss_t, g, ts, ss)?;
+        let fc = self.interp_f_stencil(nuc, d_base, idx_ss_c, g, ts, ss)?;
+        let ff = self.interp_f_stencil(nuc, d_base, idx_ss_f, g, ts, ss)?;
+        let fel = self.interp_f_stencil(nuc, d_base, idx_ss_el, g, ts, ss)?;
+        let fp1 = self.interp_f_stencil(nuc, d_base, idx_ss_p1, g, ts, ss)?;
 
         let st_inf_k = nuc.sigma_inf[idx_t * ng + g];
         let sc_inf_k = nuc.sigma_inf[idx_c * ng + g];
@@ -696,64 +797,145 @@ impl<'a> BondarenkoXsProvider<'a> {
     ) -> Result<MacroXsField, SolverErr> {
         let m = self.bundle.manifest();
         let (ng, i_del) = (m.num_groups, m.delayed_group_count);
+        let mut out = MacroXsField {
+            n_cells: 1,
+            n_groups: ng,
+            delayed_groups: i_del,
+            sig_t: Vec::with_capacity(ng),
+            sig_tr: Vec::with_capacity(ng),
+            sig_t2: Vec::with_capacity(ng),
+            d0: Vec::with_capacity(ng),
+            d2: Vec::with_capacity(ng),
+            sig_a: Vec::with_capacity(ng),
+            nu_sig_f: Vec::with_capacity(ng),
+            kappa_prompt_sig_f: Vec::with_capacity(ng),
+            kappa_decay_sig_f: Vec::with_capacity(ng),
+            chi: Vec::with_capacity(ng),
+            chi_p: Vec::with_capacity(ng),
+            chi_d: Vec::with_capacity(i_del * ng),
+            beta_i: Vec::with_capacity(i_del),
+            inv_vel: Vec::with_capacity(ng),
+            sig_s0_cells: Vec::with_capacity(1),
+        };
+        self.append_cell_macro_xs(
+            region_idx,
+            zais,
+            densities_atom_per_b_cm,
+            temps_k,
+            sph_mu,
+            flux_weight,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// Evaluates one cell exactly as [`Self::evaluate_cell_macro_xs_weighted`] and appends its
+    /// per-group / per-family entries and `sig_s0` matrix to `out` in place, so a caller packing
+    /// many cells avoids one temporary [`MacroXsField`] per cell. `out.n_cells` is left to the
+    /// caller; on error `out` may hold a partially appended cell.
+    ///
+    /// # Errors
+    /// As [`Self::evaluate_cell_macro_xs_weighted`], plus `SolverErr::InvalidInput` if
+    /// `out.n_groups` / `out.delayed_groups` do not match the bundle.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors evaluate_cell_macro_xs_weighted plus the output field"
+    )]
+    pub fn append_cell_macro_xs(
+        &self,
+        region_idx: usize,
+        zais: &[u32],
+        densities_atom_per_b_cm: &[f64],
+        temps_k: &[f64],
+        sph_mu: Option<&[f64]>,
+        flux_weight: Option<&[f64]>,
+        out: &mut MacroXsField,
+    ) -> Result<(), SolverErr> {
+        let m = self.bundle.manifest();
+        let (ng, i_del) = (m.num_groups, m.delayed_group_count);
         if region_idx >= m.region_ids.len() {
             return Err(SolverErr::InvalidInput(
                 "region_idx out of bounds".to_string(),
             ));
         }
+        if out.n_groups != ng || out.delayed_groups != i_del {
+            return Err(SolverErr::InvalidInput(
+                "output MacroXsField group/family counts do not match the bundle".to_string(),
+            ));
+        }
         validate_mixture_inputs(zais, densities_atom_per_b_cm, temps_k)?;
         Self::validate_sph_and_weights(sph_mu, flux_weight, ng)?;
         let idx = Self::resolve_macro_indices(m)?;
-        let (nucs, deriv_bases) = self.resolve_mixture_nucs(zais)?;
+        let mix = self.resolve_mixture(zais, temps_k)?;
+        let n_mix = zais.len();
+        let mut s0_work = vec![0.0_f64; 3 * n_mix];
         let effective_sph = sph_mu.or_else(|| self.bundle.region_sph(region_idx));
 
-        let (mut sig_t, mut sig_tr, mut sig_t2) = (vec![0.0; ng], vec![0.0; ng], vec![0.0; ng]);
-        let (mut d0, mut d2, mut sig_a) = (vec![0.0; ng], vec![0.0; ng], vec![0.0; ng]);
-        let (mut nu_sig_f, mut kappa_prompt_sig_f, mut kappa_decay_sig_f) =
-            (vec![0.0; ng], vec![0.0; ng], vec![0.0; ng]);
-        let (mut chi, mut chi_p, mut inv_vel) = (vec![0.0; ng], vec![0.0; ng], vec![0.0; ng]);
-        let mut chi_d = vec![0.0_f64; i_del * ng];
-        let mut beta_i = vec![0.0_f64; i_del];
+        // Grow every per-cell array by one zeroed cell and accumulate into the new tails.
+        let tail = |v: &mut Vec<f64>, n: usize| -> usize {
+            let at = v.len();
+            v.resize(at + n, 0.0);
+            at
+        };
+        let o_t = tail(&mut out.sig_t, ng);
+        let o_tr = tail(&mut out.sig_tr, ng);
+        let o_t2 = tail(&mut out.sig_t2, ng);
+        let o_d0 = tail(&mut out.d0, ng);
+        let o_d2 = tail(&mut out.d2, ng);
+        let o_a = tail(&mut out.sig_a, ng);
+        let o_nf = tail(&mut out.nu_sig_f, ng);
+        let o_kp = tail(&mut out.kappa_prompt_sig_f, ng);
+        let o_kd = tail(&mut out.kappa_decay_sig_f, ng);
+        let o_chi = tail(&mut out.chi, ng);
+        let o_chip = tail(&mut out.chi_p, ng);
+        let o_chid = tail(&mut out.chi_d, i_del * ng);
+        let o_beta = tail(&mut out.beta_i, i_del);
+        let o_iv = tail(&mut out.inv_vel, ng);
+        let sig_tr = &mut out.sig_tr[o_tr..];
+        let sig_t2 = &mut out.sig_t2[o_t2..];
+        let d0 = &mut out.d0[o_d0..];
+        let d2 = &mut out.d2[o_d2..];
+        let inv_vel = &mut out.inv_vel[o_iv..];
         let mut dense_s0 = vec![0.0_f64; ng * ng];
         let (mut total_nu_fiss_rate, mut nu_p_fiss_rate) = (0.0_f64, 0.0_f64);
         let mut nu_d_fiss_rate = vec![0.0_f64; i_del];
         let mut acc = MacroAccum {
-            sig_t: &mut sig_t,
-            sig_a: &mut sig_a,
-            nu_sig_f: &mut nu_sig_f,
-            kappa_p: &mut kappa_prompt_sig_f,
-            kappa_d: &mut kappa_decay_sig_f,
+            sig_t: &mut out.sig_t[o_t..],
+            sig_a: &mut out.sig_a[o_a..],
+            nu_sig_f: &mut out.nu_sig_f[o_nf..],
+            kappa_p: &mut out.kappa_prompt_sig_f[o_kp..],
+            kappa_d: &mut out.kappa_decay_sig_f[o_kd..],
             nu_p_fiss_rate: &mut nu_p_fiss_rate,
             total_nu_fiss_rate: &mut total_nu_fiss_rate,
-            chi_p: &mut chi_p,
+            chi_p: &mut out.chi_p[o_chip..],
             nu_d_fiss_rate: &mut nu_d_fiss_rate,
-            chi_d: &mut chi_d,
+            chi_d: &mut out.chi_d[o_chid..],
             dense_s0: &mut dense_s0,
             raw_accs: [0.0_f64; 3],
         };
 
         for g in 0..ng {
-            let s0_vec =
-                self.solve_cell_sigma0(region_idx, zais, densities_atom_per_b_cm, temps_k, g)?;
+            let (s0_vec, rest) = s0_work.split_at_mut(n_mix);
+            let (next_s0, contrib) = rest.split_at_mut(n_mix);
+            self.solve_sigma0_into(
+                region_idx,
+                &mix,
+                densities_atom_per_b_cm,
+                g,
+                [idx.rx[0], idx.ss[0]],
+                s0_vec,
+                next_s0,
+                contrib,
+            )?;
             let w_g = flux_weight.map_or(1.0, |fw| fw[g]);
             acc.raw_accs = [0.0_f64; 3];
-            for k in 0..zais.len() {
+            for (k, mx) in mix.iter().enumerate() {
                 let nk = densities_atom_per_b_cm[k];
                 if nk <= 0.0 {
                     continue;
                 }
                 self.accumulate_group_nuclide(
-                    nucs[k],
-                    Some(deriv_bases[k]),
-                    &idx,
-                    g,
-                    ng,
-                    i_del,
-                    nk,
-                    temps_k[k],
-                    s0_vec[k],
-                    w_g,
-                    &mut acc,
+                    mx, &idx, g, ng, i_del, nk, s0_vec[k], w_g, &mut acc,
                 )?;
             }
             let [raw_tr, raw_t2, raw_t3] = acc.raw_accs.map(|v| v.max(1.0e-12));
@@ -783,33 +965,15 @@ impl<'a> BondarenkoXsProvider<'a> {
             nu_p_fiss_rate,
             total_nu_fiss_rate,
             &nu_d_fiss_rate,
-            &mut chi_p,
-            &mut chi_d,
-            &mut beta_i,
-            &mut chi,
+            &mut out.chi_p[o_chip..],
+            &mut out.chi_d[o_chid..],
+            &mut out.beta_i[o_beta..],
+            &mut out.chi[o_chi..],
         );
 
-        let csr = Self::pack_dense_s0_csr(&dense_s0, ng)?;
-        Ok(MacroXsField {
-            n_cells: 1,
-            n_groups: ng,
-            delayed_groups: i_del,
-            sig_t,
-            sig_tr,
-            sig_t2,
-            d0,
-            d2,
-            sig_a,
-            nu_sig_f,
-            kappa_prompt_sig_f,
-            kappa_decay_sig_f,
-            chi,
-            chi_p,
-            chi_d,
-            beta_i,
-            inv_vel,
-            sig_s0_cells: vec![csr],
-        })
+        out.sig_s0_cells
+            .push(Self::pack_dense_s0_csr(&dense_s0, ng)?);
+        Ok(())
     }
 
     #[allow(
@@ -991,7 +1155,10 @@ impl<'a> BondarenkoXsProvider<'a> {
             .rx_ss_index("fission")
             .ok_or_else(|| SolverErr::InvalidInput("missing ss 'fission'".to_string()))?;
 
-        let (nucs, deriv_bases) = self.resolve_mixture_nucs(zais)?;
+        let [idx_t, idx_ss_t] = Self::total_rx_indices(m)?;
+        let mix = self.resolve_mixture(zais, temps_k)?;
+        let n_mix = zais.len();
+        let mut s0_work = vec![0.0_f64; 3 * n_mix];
         let effective_sph = sph_mu.or_else(|| self.bundle.region_sph(region_idx));
         let len = zais.len() * ng;
         let mut out = ShieldedMicroXs {
@@ -1010,17 +1177,26 @@ impl<'a> BondarenkoXsProvider<'a> {
         };
 
         for g in 0..ng {
-            let s0_vec =
-                self.solve_cell_sigma0(region_idx, zais, densities_atom_per_b_cm, temps_k, g)?;
+            let (s0_vec, rest) = s0_work.split_at_mut(n_mix);
+            let (next_s0, contrib) = rest.split_at_mut(n_mix);
+            self.solve_sigma0_into(
+                region_idx,
+                &mix,
+                densities_atom_per_b_cm,
+                g,
+                [idx_t, idx_ss_t],
+                s0_vec,
+                next_s0,
+                contrib,
+            )?;
             let mu_g = effective_sph.map_or(1.0, |m_arr| m_arr[g]);
-            for k in 0..zais.len() {
-                let nuc = nucs[k];
-                let d_base = Some(deriv_bases[k]);
-                let t_k = temps_k[k];
-                let s0_k = s0_vec[k];
+            for (k, mx) in mix.iter().enumerate() {
+                let nuc = mx.nuc;
+                let d_base = Some(mx.base);
+                let ss = self.s0_stencil(s0_vec[k])?;
 
-                let fc = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_c, g, t_k, s0_k)?;
-                let ff = self.interp_f_factor_with_derivs(nuc, d_base, idx_ss_f, g, t_k, s0_k)?;
+                let fc = self.interp_f_stencil(nuc, d_base, idx_ss_c, g, mx.ts, ss)?;
+                let ff = self.interp_f_stencil(nuc, d_base, idx_ss_f, g, mx.ts, ss)?;
 
                 let sc_inf_k = nuc.sigma_inf[idx_c * ng + g];
                 let sf_inf_k = nuc.sigma_inf[idx_f * ng + g];

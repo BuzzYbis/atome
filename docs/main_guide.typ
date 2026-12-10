@@ -3,14 +3,14 @@
 
 #show: spec-doc.with(
   title: [Novice Visual Guide to #linebreak() Atome Simulation Diagrams],
-  subtitle: [Plain-Language Walkthrough of Every Reactor Schema · Spatial Transport, Criticality, Breeding & Liquid-Sodium Thermal-Hydraulics],
+  subtitle: [Plain-Language Walkthrough of Every Reactor Schema · Spatial Transport, Criticality, Breeding, Thermal-Hydraulics & Fast Transients],
   doc-id: "ATOME-GUIDE-01",
   short-title: "Novice Diagram Guide",
-  version: "v1.0",
-  metadata-line: [ATOME-GUIDE-01 (v1.0) · Companion Visual Guide to `ATOME-REPORT-01`],
+  version: "v1.1",
+  metadata-line: [ATOME-GUIDE-01 (v1.1) · Companion Visual Guide to `ATOME-REPORT-01`],
   authors: ("BuzzY_",),
   abstract: [
-    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. Sections 2--5 then walk through all 17 live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually.
+    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. Sections 2--6 then walk through all 21 live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually.
   ],
   nomenclature: none,
   compact-layout: true,
@@ -28,6 +28,8 @@
 #let tr-eoc = ts-deplete.last()
 #let th-summary = csv("results/th_demo/th_summary.csv").at(1)
 #let th-channels = csv("results/th_demo/channels.csv")
+#let trans-summary = csv("results/transient_demo/transient_summary.csv").at(1)
+#let kgh-summary = csv("results/kgh_bench/kgh_summary.csv").at(1)
 
 #let colormap-swatch(stops) = box(
   width: 3.4cm,
@@ -365,4 +367,58 @@ Together, these feedbacks drop reactivity by $#sci(th-summary.at(2), sig: 5) thi
   [A behind-the-scenes "health monitor" of the numerical algorithm finding the coupled equilibrium. Because neutron power depends on temperature and temperature depends on neutron power, the solver alternates back and forth—measuring after each loop how much the hottest temperature anywhere in the core still changed ($max abs(Delta T)$).],
   [Horizontal axis: outer iteration number $k = 0, 1, 2, dots$ Vertical axis: *base-10 logarithm* $log_(10)(max abs(Delta T))$ in Kelvin—so each step of $-2$ on the vertical axis means the error shrank by a factor of $100$ ($0 -> 1 thin "K"$, $-2 -> 10^(-2) thin "K"$, $-5 -> 10^(-5) thin "K"$ convergence gate). Blue curve: *Anderson Acceleration* ($m_"AA" = 4$, smartly blends the last 4 iterations); red curve: *Plain Picard* ($m_"AA" = 0$, naive back-and-forth substitution).],
   [Both curves plummet steeply across seven orders of magnitude—proving that the multiphysics coupling is numerically stable and converges cleanly to machine-tight equilibrium ($< 1.0 times 10^(-5) thin "K"$ temperature residual and $#sci(th-summary.at(5), sig: 3)$ global energy conservation error). Notice how blue Anderson Acceleration bends downward faster than plain Picard (#th-summary.at(3) vs. #th-summary.at(4) outer iterations here), demonstrating why accelerated fixed-point coupling saves expensive 3D transport solves on larger full-core runs.],
+)
+
+= Fast-Reactor Transients & Inherent Safety Schemas (`transient_demo` & `kgh_bench`)
+
+*Big picture:* Everything in Sections 2--5 was either a steady snapshot or a slow weeks-long burnup cycle. In `transient_demo` and `kgh_bench`, *Atome* answers the ultimate reactor safety question: *what happens second-by-second—and even millisecond-by-millisecond—if a control rod suddenly shoots out of the core?*
+
+Two physics ideas make fast-reactor transients both dramatic and remarkably safe:
+- *The Dollar Reactivity Scale (\$1.00 = #beff):* Roughly $0.37\%$ of fast-fission neutrons are born "delayed" (seconds after fission), acting like a gentle brake on chain-reaction speed. Reactors count reactivity in *dollars*: below \$1.00, delayed neutrons pace power changes safely; above \$1.00 (*prompt supercritical*), fission multiplies purely on microsecond prompt neutrons.
+- *Self-Quenching Doppler Brake (`kgh_bench`):* Even without scramming control rods, heating the fuel widens resonance capture in $attach("U", tl: 238)$ and expands core structures ($k = #sci(kgh-summary.at(0), sig: 4) thin "pcm/K"$, $g = #sci(kgh-summary.at(1), sig: 4) thin "pcm/K"$, $h = #sci(kgh-summary.at(2), sig: 4) thin "pcm/%"$). Notice all three `KGH` coefficients are strictly negative: hotter coolant or higher power automatically pushes reactivity *down*.
+
+To prove the transient solver is mathematically rock-solid, `transient_demo` compares two completely independent time-integration methods on the exact same $+1.15 thin #beff$ (\$1.15) rod ejection: fast adaptive `PCQM` (`Radau IIA`, solid blue) vs. brute-force full-space `Direct BDF-2` (dashed red overlay), agreeing to within $#sci(trans-summary.at(5), sig: 3)\%$ in peak power and $#sci(trans-summary.at(8), sig: 3)\%$ in total energy!
+
+== Prompt Burst Power Excursion: Linear Scale (`power_pcqm_vs_bdf2.svg`)
+
+#schema-entry(
+  "results/transient_demo/power_pcqm_vs_bdf2.svg",
+  img-height: 6.7cm,
+  [Relative core power $P(t) \/ P_0$ during a calibrated $+1.15 thin #beff$ control-rod ejection comparing solid blue `PCQM` and dashed red `Direct BDF-2`.],
+  [How reactor power skyrockets into a sharp spike when a control rod worth $+1.15 thin #beff$ (\$1.15) is pulled linearly out over $1.0 thin "ms"$, and then slams right back down on its own within a few milliseconds.],
+  [Horizontal axis: elapsed transient time in *milliseconds* ($0$ to $12 thin "ms"$). Vertical axis: dimensionless relative power $P(t) \/ P_0$ (how many times higher power rises compared to initial power $P_0 = 4.00 times 10^7 thin "W"$). The solid blue `PCQM` curve sits directly underneath the dashed red `Direct BDF-2` curve so both solvers remain simultaneously visible.],
+  [Power stays almost flat until the rod passes $+1.00 thin #beff$ near $t approx 0.9 thin "ms"$, surges to a sharp peak as prompt neutrons multiply, and then drops precipitously back down as heated fuel creates negative Doppler reactivity. Seeing the dashed red curve trace cleanly over the solid blue curve confirms `PCQM` matches full direct integration without bias.],
+)
+
+== Prompt Burst Power Excursion: Log Scale (`power_log_pcqm_vs_bdf2.svg`)
+
+#schema-entry(
+  "results/transient_demo/power_log_pcqm_vs_bdf2.svg",
+  img-height: 6.7cm,
+  [Base-10 logarithm $log_(10)(P(t) \/ P_0)$ of the same $+1.15 thin #beff$ power excursion shown in Section 6.1.],
+  [The exact same rod-ejection curve, plotted logarithmically so each `+1` tick means $10 times$ higher power (`0` $= 1 times$, `2` $= 100 times$, `4` $= "10,000" times$). Whereas linear scale squashes everything before and after the peak flat against zero, log scale reveals the entire rise and cooling tail.],
+  [Horizontal axis: time in milliseconds ($0$ to $12 thin "ms"$). Vertical axis: $log_(10)(P(t) \/ P_0)$ comparing solid blue `PCQM` vs. dashed red `Direct BDF-2`.],
+  [Look at the straight diagonal climb following rod ejection: a straight line on a log plot means pure *exponential growth* at the prompt reactor period! After the rounded apex, notice the curve drops steeply and flattens onto a gentler decay-heat and delayed-neutron tail—still tracked identically across orders of magnitude by both solvers.],
+)
+
+== Dynamic Reactivity Turnaround (`reactivity_pcm.svg`)
+
+#schema-entry(
+  "results/transient_demo/reactivity_pcm.svg",
+  img-height: 6.7cm,
+  [Dynamic core reactivity $rho(t)$ in `pcm` across the $+1.15 thin #beff$ rod ejection and self-quenching Doppler turnaround (vs. dashed red $1.00 thin #beff$ prompt-critical threshold).],
+  [The tug-of-war between external reactivity *pushed in* by the ejected control rod and negative reactivity *pushing back* from heating fuel (`Doppler`).],
+  [Horizontal axis: time in milliseconds ($0$ to $12 thin "ms"$). Vertical axis: dynamic reactivity $rho(t)$ in `pcm` ($+1.0 times 10^2 thin "pcm"$ $= 0.1\%$). The horizontal dashed red reference line marks the prompt-critical threshold $1.00 thin #beff = #sci(trans-summary.at(17), sig: 4) thin "pcm"$ (\$1.00).],
+  [Three clear stages jump right off the graph: (1) from $0$ to $1.0 thin "ms"$, reactivity climbs across the dashed red $1.00 thin #beff$ line to peak near $#sci(trans-summary.at(18), sig: 4) thin "pcm"$ as early Doppler feedback subtracts slightly from the $+426 thin "pcm"$ static rod worth; (2) during the prompt burst, massive fuel heating drives $rho(t)$ steeply *downward*, crossing back *below* $1.00 thin #beff$ precisely as power peaks in Section 6.1; (3) per Nordheim--Fuchs prompt-burst symmetry, Doppler only needs to pull $rho(t)$ below prompt-critical ($#beff$)—settling near $#sci(trans-summary.at(19), sig: 4) thin "pcm"$ ($approx$ +\$0.81)—to terminate the burst onto the gentle delayed-neutron tail.],
+)
+
+== Peak Core Thermal Response (`peak_temps_k.svg`)
+
+#schema-entry(
+  "results/transient_demo/peak_temps_k.svg",
+  img-height: 6.7cm,
+  [Peak MOX fuel temperature ($T_"fuel,max"$, solid dark red), outer steel cladding ($T_"clad,max"$, solid amber), and liquid sodium coolant ($T_"Na,max"$, dashed blue) during the $+1.15 thin #beff$ excursion.],
+  [How much heat actually reaches the fuel, cladding, and sodium coolant during the brief millisecond power burst.],
+  [Horizontal axis: time in milliseconds ($0$ to $12 thin "ms"$). Vertical axis: maximum temperature anywhere in the core in Kelvin ($"K"$). Three curves separate the thermal layers—and because thermal inertia holds cladding and sodium nearly flat at $approx 704 thin "K"$ over just $12 thin "ms"$, $T_"Na,max"$ uses dashed blue so solid amber $T_"clad,max"$ peeks cleanly through every gap.],
+  [Because the power spike deposits energy so quickly inside oxide ceramic pellets, *red fuel temperature* shoots up sharply from around $8.9 times 10^2 thin "K"$ to $#sci(trans-summary.at(12), sig: 4) thin "K"$ right during the burst—delivering the instant Doppler braking seen in Section 6.3—while thermal inertia across the gas gap and steel wall keeps *amber cladding* ($#sci(trans-summary.at(13), sig: 4) thin "K"$) and *blue sodium* ($#sci(trans-summary.at(14), sig: 4) thin "K"$) barely disturbed and $#sci(trans-summary.at(15), sig: 4) thin "K"$ below boiling!],
 )

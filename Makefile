@@ -33,7 +33,7 @@ endif
 .PHONY: help all service-a build release \
 	fmt fmt-check clippy lint \
 	test-a test-b test creusot creusot-prove kani verify \
-	docs viz-demo eigen-demo deplete-demo th-demo demos report-assets report \
+	docs viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
 	profile-viz profile-eigen profile-deplete profile-th \
 	profile-kernels profile-kernel perf-hotspots perf-counters perf-kernel-counters perf-asm profile-xctrace \
@@ -110,7 +110,13 @@ deplete-demo: ## Run M4 deplete-demo into $(OUT_DIR)/deplete_demo
 th-demo: ## Run M5 th-demo into $(OUT_DIR)/th_demo
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- th-demo "$(OUT_DIR)/th_demo"
 
-demos: viz-demo eigen-demo deplete-demo th-demo ## Run all M2-M5 CLI demos into $(OUT_DIR)
+transient-demo: ## Run M6 transient-demo (null + $1.15 PCQM vs Direct BDF-2) into $(OUT_DIR)/transient_demo
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- transient-demo "$(OUT_DIR)/transient_demo"
+
+kgh-bench: ## Run M6 Superphenix KGH stationary feedback benchmark into $(OUT_DIR)/kgh_bench
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- kgh-bench "$(OUT_DIR)/kgh_bench"
+
+demos: viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench ## Run all M2-M6 CLI demos into $(OUT_DIR)
 
 report-assets: ## Regenerate docs/results SVG/CSV assets for ATOME-REPORT-01
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- report-assets "$(RESULTS_DIR)"

@@ -1,4 +1,4 @@
-//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C14`).
+//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C18`, `C22`; `C19`–`C21` are reserved for M8c).
 
 #![cfg_attr(
     creusot,
@@ -17,10 +17,16 @@ pub mod channel;
 pub mod closures;
 pub mod cram_ctrl;
 pub mod csr;
+pub mod etree;
 pub mod graph;
+pub mod hexgeom;
 pub mod interp;
 pub mod marshak;
+pub mod pcqm_ctrl;
+pub mod perm;
+pub mod prefix;
 pub mod rat;
+pub mod split;
 pub mod tdma;
 pub mod transpose;
 pub mod units;
@@ -871,6 +877,53 @@ mod tests {
         assert_eq!(anderson_ring_col(2, 3, 3, 1), 0);
         assert_eq!(anderson_ring_col(2, 3, 3, 2), 1);
     }
+
+    #[test]
+    fn pcqm_ctrl_c14_guards_and_bdf2_coeffs() {
+        use super::pcqm_ctrl::{
+            bdf2_coeffs_f64, pcqm_accept_next_dt_f64, pcqm_eta_denom_f64, pcqm_eta_floor_f64,
+            pcqm_halve_budget_next, pcqm_halving_steps, pcqm_reject_halve_f64,
+        };
+
+        assert!((pcqm_eta_denom_f64(0.0).unwrap() - pcqm_eta_floor_f64()).abs() < 1e-18);
+        assert!((pcqm_eta_denom_f64(5.0e-3).unwrap() - 5.0e-3).abs() < 1e-18);
+        assert!(matches!(
+            pcqm_eta_denom_f64(-1.0e-9),
+            Err(SolverErr::InvalidInput(_))
+        ));
+
+        // Clamp upper & lower bounds
+        let dt_hi = pcqm_accept_next_dt_f64(1.0, 1.0e-5, 1.2, 0.0, 1.0e-2).unwrap();
+        assert!((dt_hi - 1.2).abs() < 1e-15);
+        let dt_lo = pcqm_accept_next_dt_f64(1.0e-5, 1.0e-5, 1.0, 1.0, 1.0e-2).unwrap();
+        assert!((dt_lo - 1.0e-5).abs() < 1e-18);
+
+        // Halving & MinStepExceeded
+        let half = pcqm_reject_halve_f64(2.0e-4, 5.0e-5).unwrap();
+        assert!((half - 1.0e-4).abs() < 1e-18);
+        assert!(matches!(
+            pcqm_reject_halve_f64(6.0e-5, 5.0e-5),
+            Err(SolverErr::MinStepExceeded(_))
+        ));
+
+        assert!(pcqm_halving_steps(1024, 1) <= 64);
+        assert_eq!(pcqm_halve_budget_next(0, 2), Some(1));
+        assert_eq!(pcqm_halve_budget_next(2, 2), None);
+
+        // BDF-2 constant step (r = 1 => 3/2, -2, 1/2) & ratio > 2 rejection
+        let (a0, a1, a2) = bdf2_coeffs_f64(0.05, 0.05).unwrap();
+        assert!((a0 - 1.5).abs() < 1e-14);
+        assert!((a1 + 2.0).abs() < 1e-14);
+        assert!((a2 - 0.5).abs() < 1e-14);
+        assert!((a0 + a1 + a2).abs() < 1e-14);
+
+        let (b0, b1, b2) = bdf2_coeffs_f64(0.10, 0.05).unwrap();
+        assert!((b0 + b1 + b2).abs() < 1e-14);
+        assert!(matches!(
+            bdf2_coeffs_f64(0.11, 0.05),
+            Err(SolverErr::InvalidInput(_))
+        ));
+    }
 }
 
 #[cfg(kani)]
@@ -1365,5 +1418,50 @@ mod kani_proofs {
         let u: u32 = kani::any();
         let uz = super::cast::u32_to_usize(u);
         assert!(matches!(super::cast::usize_to_u32(uz), Ok(v) if v == u));
+    }
+
+    #[kani::proof]
+    fn check_pcqm_accept_next_dt_f64() {
+        let dt_shape: f64 = kani::any();
+        let dt_min: f64 = kani::any();
+        let dt_max: f64 = kani::any();
+        let eta_psi: f64 = kani::any();
+        let eta_tol: f64 = kani::any();
+        kani::assume(dt_min.is_finite() && (1.0e-7..=1.0).contains(&dt_min));
+        kani::assume(dt_max.is_finite() && (dt_min..=10.0).contains(&dt_max));
+        kani::assume(dt_shape.is_finite() && (dt_min..=dt_max).contains(&dt_shape));
+        kani::assume(eta_psi.is_finite() && (0.0..=1.0).contains(&eta_psi));
+        kani::assume(eta_tol.is_finite() && (1.0e-5..=1.0e-1).contains(&eta_tol));
+        let next =
+            super::pcqm_ctrl::pcqm_accept_next_dt_f64(dt_shape, dt_min, dt_max, eta_psi, eta_tol)
+                .expect("valid PCQM step inputs succeed");
+        assert!(next.is_finite() && next >= dt_min && next <= dt_max);
+    }
+
+    #[kani::proof]
+    fn check_pcqm_reject_halve_f64() {
+        let dt_shape: f64 = kani::any();
+        let dt_min: f64 = kani::any();
+        kani::assume(dt_min.is_finite() && (1.0e-7..=1.0).contains(&dt_min));
+        kani::assume(dt_shape.is_finite() && (1.0e-7..=10.0).contains(&dt_shape));
+        match super::pcqm_ctrl::pcqm_reject_halve_f64(dt_shape, dt_min) {
+            Ok(half) => {
+                assert!(half.is_finite() && half >= dt_min && half < dt_shape);
+            }
+            Err(crate::units::SolverErr::MinStepExceeded(_)) => {}
+            Err(_) => panic!("unexpected error variant for valid positive bounds"),
+        }
+    }
+
+    #[kani::proof]
+    fn check_bdf2_coeffs_f64() {
+        let dt_n: f64 = kani::any();
+        let dt_prev: f64 = kani::any();
+        kani::assume(dt_n.is_finite() && (1.0e-6..=10.0).contains(&dt_n));
+        kani::assume(dt_prev.is_finite() && (1.0e-6..=10.0).contains(&dt_prev));
+        if let Ok((a0, a1, a2)) = super::pcqm_ctrl::bdf2_coeffs_f64(dt_n, dt_prev) {
+            assert!(a0.is_finite() && a1.is_finite() && a2.is_finite());
+            assert!(a0 > 1.0 && a1 < -1.0 && a2 > 0.0);
+        }
     }
 }

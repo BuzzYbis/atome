@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
+use atome_kernel::bsr::find_bsr_entry;
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
 use atome_kernel::transpose::reverse_group_index;
@@ -280,7 +281,9 @@ pub struct MultiGroupOperator {
     /// Compact `SP3` product forms of `within_group` / `within_group_t` (`None` for `P1`).
     compact: Vec<Option<CompactSp3>>,
     compact_t: Vec<Option<CompactSp3>>,
-    preconds: Vec<WithinGroupPrecond>,
+    /// Forward within-group preconditioners, factored lazily on the first forward group solve:
+    /// transient steps solve only the time-shifted operator, which carries its own factors.
+    preconds: OnceLock<Vec<WithinGroupPrecond>>,
     /// Adjoint (`M^T`) preconditioners, factored lazily on the first adjoint solve so forward-only
     /// workloads (burnup, coupled TH) never pay for a second set of factorizations.
     preconds_t: OnceLock<Vec<WithinGroupPrecond>>,
@@ -359,10 +362,8 @@ struct GroupAsmEntry {
     op_t: WithinGroupOperator,
     compact_g: Option<CompactSp3>,
     compact_t: Option<CompactSp3>,
-    prec_g: WithinGroupPrecond,
     wg_ns: u64,
     tx_ns: u64,
-    prec_ns: u64,
 }
 
 fn assemble_group_entry(
@@ -370,7 +371,6 @@ fn assemble_group_entry(
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
     g: usize,
-    precond: PrecondKind,
     pattern: &MeshSparsityPattern,
     record_prof: bool,
 ) -> Result<GroupAsmEntry, SolverErr> {
@@ -384,20 +384,34 @@ fn assemble_group_entry(
     let compact_t = compact_within(&op_t)?;
     let tx_ns = t1.map_or(0, elapsed_ns);
 
-    let t2 = record_prof.then(Instant::now);
-    let prec_g = WithinGroupPrecond::build(&op_g, precond)?;
-    let prec_ns = t2.map_or(0, elapsed_ns);
-
     Ok(GroupAsmEntry {
         op_g,
         op_t,
         compact_g,
         compact_t,
-        prec_g,
         wg_ns,
         tx_ns,
-        prec_ns,
     })
+}
+
+/// Factors the forward within-group preconditioners, in parallel across groups for large meshes.
+fn build_forward_preconds(
+    within_group: &[WithinGroupOperator],
+    kind: PrecondKind,
+    n_cells: usize,
+) -> Result<Vec<WithinGroupPrecond>, SolverErr> {
+    let ng = within_group.len();
+    if ng >= 2 && n_cells >= 1_000 {
+        within_group
+            .par_iter()
+            .map(|op| WithinGroupPrecond::build(op, kind))
+            .collect()
+    } else {
+        within_group
+            .iter()
+            .map(|op| WithinGroupPrecond::build(op, kind))
+            .collect()
+    }
 }
 
 fn build_scatter_transpose(xs: &MacroXsField) -> Result<(Vec<CsrMatrixF64>, bool), SolverErr> {
@@ -441,7 +455,6 @@ fn build_scatter_transpose(xs: &MacroXsField) -> Result<(Vec<CsrMatrixF64>, bool
 type WithinGroupBundle = (
     Vec<WithinGroupOperator>,
     Vec<WithinGroupOperator>,
-    Vec<WithinGroupPrecond>,
     Vec<Option<CompactSp3>>,
     Vec<Option<CompactSp3>>,
 );
@@ -474,7 +487,6 @@ fn assemble_all_groups_bundle(
     mode: TransportMode,
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
-    precond: PrecondKind,
     pattern: &MeshSparsityPattern,
     prof: Option<&mut AssembleProfile>,
 ) -> Result<WithinGroupBundle, SolverErr> {
@@ -486,41 +498,36 @@ fn assemble_all_groups_bundle(
     let entries: Vec<GroupAsmEntry> = if use_par {
         (0..ng)
             .into_par_iter()
-            .map(|g| assemble_group_entry(mode, mesh, xs, g, precond, pattern, record_prof))
+            .map(|g| assemble_group_entry(mode, mesh, xs, g, pattern, record_prof))
             .collect::<Result<Vec<_>, SolverErr>>()?
     } else {
         (0..ng)
-            .map(|g| assemble_group_entry(mode, mesh, xs, g, precond, pattern, record_prof))
+            .map(|g| assemble_group_entry(mode, mesh, xs, g, pattern, record_prof))
             .collect::<Result<Vec<_>, SolverErr>>()?
     };
     let par_wall_ns = t_wall.map_or(0, elapsed_ns);
 
     let mut within_group = Vec::with_capacity(ng);
     let mut within_group_t = Vec::with_capacity(ng);
-    let mut preconds = Vec::with_capacity(ng);
     let mut compact = Vec::with_capacity(ng);
     let mut compact_t = Vec::with_capacity(ng);
-    let (mut sum_wg, mut sum_tx, mut sum_prec) = (0_u128, 0_u128, 0_u128);
+    let (mut sum_wg, mut sum_tx) = (0_u128, 0_u128);
     for entry in entries {
         sum_wg += u128::from(entry.wg_ns);
         sum_tx += u128::from(entry.tx_ns);
-        sum_prec += u128::from(entry.prec_ns);
         within_group.push(entry.op_g);
         within_group_t.push(entry.op_t);
         compact.push(entry.compact_g);
         compact_t.push(entry.compact_t);
-        preconds.push(entry.prec_g);
     }
 
     if let Some(p) = prof {
         if use_par {
-            let tot = (sum_wg + sum_tx + sum_prec).max(1);
+            let tot = (sum_wg + sum_tx).max(1);
             let wg = u64::try_from((u128::from(par_wall_ns) * sum_wg) / tot).unwrap_or(0);
-            let tx = u64::try_from((u128::from(par_wall_ns) * sum_tx) / tot).unwrap_or(0);
-            let prec = par_wall_ns.saturating_sub(wg.saturating_add(tx));
+            let tx = par_wall_ns.saturating_sub(wg);
             p.within_group_ns = p.within_group_ns.saturating_add(wg);
             p.transpose_ns = p.transpose_ns.saturating_add(tx);
-            p.precond_build_ns = p.precond_build_ns.saturating_add(prec);
         } else {
             p.within_group_ns = p
                 .within_group_ns
@@ -528,15 +535,25 @@ fn assemble_all_groups_bundle(
             p.transpose_ns = p
                 .transpose_ns
                 .saturating_add(u64::try_from(sum_tx).unwrap_or(u64::MAX));
-            p.precond_build_ns = p
-                .precond_build_ns
-                .saturating_add(u64::try_from(sum_prec).unwrap_or(u64::MAX));
         }
     }
-    Ok((within_group, within_group_t, preconds, compact, compact_t))
+    Ok((within_group, within_group_t, compact, compact_t))
 }
 
 impl MultiGroupOperator {
+    /// Forward within-group preconditioners, factored on first use (thread-safe; a racing
+    /// duplicate build is discarded).
+    fn forward_preconds(&self) -> Result<&[WithinGroupPrecond], SolverErr> {
+        if let Some(p) = self.preconds.get() {
+            return Ok(p);
+        }
+        let built = build_forward_preconds(&self.within_group, self.precond_kind, self.n_cells)?;
+        let _ = self.preconds.set(built);
+        self.preconds.get().map(Vec::as_slice).ok_or_else(|| {
+            SolverErr::NonConverged("forward preconditioner cache unset".to_string())
+        })
+    }
+
     /// Adjoint within-group preconditioners, factored on first use (thread-safe; a racing
     /// duplicate build is discarded).
     fn adjoint_preconds(&self) -> Result<&[WithinGroupPrecond], SolverErr> {
@@ -546,7 +563,7 @@ impl MultiGroupOperator {
         let built = build_adjoint_preconds(
             &self.within_group,
             &self.within_group_t,
-            &self.preconds,
+            self.forward_preconds()?,
             self.precond_kind,
             self.n_cells,
         )?;
@@ -686,8 +703,16 @@ impl MultiGroupOperator {
             ));
         }
 
-        let (within_group, within_group_t, preconds, compact, compact_t) =
-            assemble_all_groups_bundle(mode, mesh, xs, precond, pattern, prof.as_deref_mut())?;
+        let (within_group, within_group_t, compact, compact_t) =
+            assemble_all_groups_bundle(mode, mesh, xs, pattern, prof.as_deref_mut())?;
+        // Profiled assemblies factor eagerly so the `precond` stage stays attributed to assembly.
+        let preconds = OnceLock::new();
+        if let Some(p) = prof.as_deref_mut() {
+            let t_prec = Instant::now();
+            let built = build_forward_preconds(&within_group, precond, nc)?;
+            let _ = preconds.set(built);
+            p.precond_build_ns = p.precond_build_ns.saturating_add(elapsed_ns(t_prec));
+        }
 
         let t_scat = prof.as_ref().map(|_| Instant::now());
         let (scatter_s0_t, has_upscatter) = build_scatter_transpose(xs)?;
@@ -952,29 +977,232 @@ impl MultiGroupOperator {
         Ok(y)
     }
 
-    /// Evaluates `y = V^{-1} * x` (`ATOME-SPEC-01` Eq. 2.8 & Proof P1a, times-5 scaled in `SP3`).
+    /// Evaluates `y = F_p * x` (prompt fission production `(1 - sum_i beta_i) chi_p <nuSigma_f, phi0>`,
+    /// `ATOME-SPEC-02` Eq. 3.1).
     ///
     /// # Errors
     /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
-    pub fn apply_v_inv(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    pub fn apply_f_prompt(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if x.len() != total {
             return Err(SolverErr::InvalidInput(
-                "apply_v_inv length mismatch".to_string(),
+                "apply_f_prompt vector length mismatch".to_string(),
             ));
         }
         let mut y = vec![0.0_f64; total];
+        let (nc, ng, idel) = (self.n_cells, self.n_groups, self.delayed_groups);
+        let phi = self.scalar_flux_all(x);
+        for (i, &vol) in self.cell_volumes.iter().enumerate() {
+            let mut beta_tot = 0.0_f64;
+            let b_base = i * idel;
+            for d in 0..idel {
+                beta_tot += self.beta_i[b_base + d];
+            }
+            let prompt_frac = 1.0 - beta_tot;
+            if prompt_frac == 0.0 {
+                continue;
+            }
+            let base = i * ng;
+            let mut fiss_rate = 0.0_f64;
+            for g_src in 0..ng {
+                fiss_rate += self.nu_sig_f[base + g_src] * phi[g_src * nc + i];
+            }
+            let prod = vol * prompt_frac * fiss_rate;
+            if prod != 0.0 {
+                for g_dst in 0..ng {
+                    let c = self.chi_p[base + g_dst];
+                    if c != 0.0 {
+                        self.add_source_at(&mut y, g_dst * dof_g, i, c * prod);
+                    }
+                }
+            }
+        }
+        Ok(y)
+    }
+
+    /// Evaluates fused transient fission source
+    /// `y = inv_k0 * (F_p + sum_i w_{i,1} F_{d,i}) x` in one cell pass (`ATOME-SPEC-02` Eq. 3.8).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `w1.len() != delayed_groups` or `x.len() != total_dof`.
+    pub fn apply_transient_fission(
+        &self,
+        inv_k0: f64,
+        w1: &[f64],
+        x: &[f64],
+    ) -> Result<Vec<f64>, SolverErr> {
+        let dof_g = self.dof_per_group();
+        let total = self.total_dof();
+        if w1.len() != self.delayed_groups || x.len() != total || !inv_k0.is_finite() {
+            return Err(SolverErr::InvalidInput(
+                "apply_transient_fission weight or flux length mismatch".to_string(),
+            ));
+        }
+        let mut y = vec![0.0_f64; total];
+        let (nc, ng, idel) = (self.n_cells, self.n_groups, self.delayed_groups);
+        let phi = self.scalar_flux_all(x);
+        for (i, &vol) in self.cell_volumes.iter().enumerate() {
+            let base = i * ng;
+            let mut fiss_rate = 0.0_f64;
+            for g_src in 0..ng {
+                fiss_rate += self.nu_sig_f[base + g_src] * phi[g_src * nc + i];
+            }
+            if fiss_rate == 0.0 {
+                continue;
+            }
+            let prod = vol * inv_k0 * fiss_rate;
+            let b_base = i * idel;
+            let mut beta_tot = 0.0_f64;
+            for d in 0..idel {
+                beta_tot += self.beta_i[b_base + d];
+            }
+            let prompt_w = prod * (1.0 - beta_tot);
+            for g_dst in 0..ng {
+                let mut src = prompt_w * self.chi_p[base + g_dst];
+                for (d, &wd) in w1.iter().enumerate() {
+                    let bd = self.beta_i[b_base + d];
+                    if bd != 0.0 && wd != 0.0 {
+                        let chi_d_val = self.chi_d[(b_base + d) * ng + g_dst];
+                        src += prod * wd * bd * chi_d_val;
+                    }
+                }
+                if src != 0.0 {
+                    self.add_source_at(&mut y, g_dst * dof_g, i, src);
+                }
+            }
+        }
+        Ok(y)
+    }
+
+    /// Accumulates delayed precursor emission `X_{d,i} u = V_k chi_{d,k,i,g} u_k [1; -2]`
+    /// into output flux residual vector `y` (`ATOME-SPEC-02` Eq. 3.1).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `family_idx` is out of range or vector lengths mismatch `self`.
+    pub fn apply_precursor_emission(
+        &self,
+        family_idx: usize,
+        rate_per_cm3: &[f64],
+        y: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let dof_g = self.dof_per_group();
+        if family_idx >= self.delayed_groups
+            || rate_per_cm3.len() != self.n_cells
+            || y.len() != self.total_dof()
+        {
+            return Err(SolverErr::InvalidInput(
+                "apply_precursor_emission invalid family index or vector length".to_string(),
+            ));
+        }
+        for (i, (&vol, &rate)) in self
+            .cell_volumes
+            .iter()
+            .zip(rate_per_cm3.iter())
+            .enumerate()
+        {
+            let emit = vol * rate;
+            if emit == 0.0 {
+                continue;
+            }
+            let chi_base = (i * self.delayed_groups + family_idx) * self.n_groups;
+            for g_dst in 0..self.n_groups {
+                let c = self.chi_d[chi_base + g_dst];
+                if c != 0.0 {
+                    self.add_source_at(y, g_dst * dof_g, i, c * emit);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes per-cell fission neutron source density `sum_g nu * Sigma_{f,k,g} * phi_{0,k,g}` `[1/(cm^3*s)]`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn cell_fission_source_rate(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        if x.len() != self.total_dof() {
+            return Err(SolverErr::InvalidInput(
+                "cell_fission_source_rate vector length mismatch".to_string(),
+            ));
+        }
+        let (nc, ng) = (self.n_cells, self.n_groups);
+        let phi = self.scalar_flux_all(x);
+        let mut out = vec![0.0_f64; nc];
+        for (i, rate_i) in out.iter_mut().enumerate() {
+            let base = i * ng;
+            let mut s = 0.0_f64;
+            for g in 0..ng {
+                s += self.nu_sig_f[base + g] * phi[g * nc + i];
+            }
+            *rate_i = s;
+        }
+        Ok(out)
+    }
+
+    /// Computes per-cell instantaneous prompt power density and delayed-decay-source power density
+    /// `(q_prompt_w_cm3, q_decay_w_cm3)` `[W/cm^3]` (`ATOME-SPEC-01` Eq. 2.15).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn cell_prompt_and_decay_power(
+        &self,
+        x: &[f64],
+    ) -> Result<(Vec<f64>, Vec<f64>), SolverErr> {
+        if x.len() != self.total_dof() {
+            return Err(SolverErr::InvalidInput(
+                "cell_prompt_and_decay_power vector length mismatch".to_string(),
+            ));
+        }
+        let (nc, ng) = (self.n_cells, self.n_groups);
+        let phi = self.scalar_flux_all(x);
+        let mut q_p = vec![0.0_f64; nc];
+        let mut q_d = vec![0.0_f64; nc];
+        for i in 0..nc {
+            let base = i * ng;
+            let mut sp = 0.0_f64;
+            let mut sd = 0.0_f64;
+            for g in 0..ng {
+                let p0 = phi[g * nc + i];
+                sp += self.kappa_prompt_sig_f[base + g] * p0;
+                sd += self.kappa_decay_sig_f[base + g] * p0;
+            }
+            q_p[i] = sp;
+            q_d[i] = sd;
+        }
+        Ok((q_p, q_d))
+    }
+
+    /// Evaluates `y = V_ref^{-1} * x` (`ATOME-SPEC-02` Eq. 3.3) using frozen reference volumes
+    /// `volumes` (ensuring `<Phi_0^dagger, V_0^{-1} dPsi/dt> = 0` under thermal expansion).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `volumes.len() != n_cells` or `x.len() != total_dof`.
+    pub fn apply_v_inv_with_volumes(
+        &self,
+        volumes: &[f64],
+        include_phi2_dt: bool,
+        x: &[f64],
+    ) -> Result<Vec<f64>, SolverErr> {
+        let dof_g = self.dof_per_group();
+        let total = self.total_dof();
+        if volumes.len() != self.n_cells || x.len() != total {
+            return Err(SolverErr::InvalidInput(
+                "apply_v_inv_with_volumes length mismatch".to_string(),
+            ));
+        }
+        let mut y = vec![0.0_f64; total];
+        let c22 = if include_phi2_dt { 9.0 } else { 4.0 };
         for g in 0..self.n_groups {
             let g_off = g * dof_g;
-            for (i, &vol) in self.cell_volumes.iter().enumerate() {
+            for (i, &vol) in volumes.iter().enumerate() {
                 let w = vol * self.inv_vel[i * self.n_groups + g];
                 match self.mode {
                     TransportMode::TransportSp3 => {
                         let p0h = x[g_off + 2 * i];
                         let p2 = x[g_off + 2 * i + 1];
                         y[g_off + 2 * i] = w * (p0h - 2.0 * p2);
-                        y[g_off + 2 * i + 1] = w * (-2.0 * p0h + 9.0 * p2);
+                        y[g_off + 2 * i + 1] = w * (-2.0 * p0h + c22 * p2);
                     }
                     TransportMode::DiffusionP1 => {
                         y[g_off + i] = w * x[g_off + i];
@@ -983,6 +1211,14 @@ impl MultiGroupOperator {
             }
         }
         Ok(y)
+    }
+
+    /// Evaluates `y = V^{-1} * x` (`ATOME-SPEC-01` Eq. 2.8 & Proof P1a, times-5 scaled in `SP3`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn apply_v_inv(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        self.apply_v_inv_with_volumes(&self.cell_volumes, true, x)
     }
 
     fn accumulate_in_scatter_rhs(&self, adjoint: bool, g: usize, x: &[f64], group_rhs: &mut [f64]) {
@@ -1033,7 +1269,7 @@ impl MultiGroupOperator {
             (
                 &self.within_group[g],
                 self.compact[g].as_ref(),
-                &self.preconds[g],
+                &self.forward_preconds()?[g],
             )
         })
     }
@@ -1209,6 +1445,199 @@ impl MultiGroupOperator {
             None,
         )
     }
+
+    /// Evaluates `y = (gamma_t V_ref^{-1} + M) x` for time-shifted implicit neutron solves.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on length mismatch or negative/non-finite `gamma_t`.
+    pub fn apply_time_shifted_m(
+        &self,
+        gamma_t: f64,
+        volumes: &[f64],
+        include_phi2_dt: bool,
+        x: &[f64],
+    ) -> Result<Vec<f64>, SolverErr> {
+        if !gamma_t.is_finite() || gamma_t < 0.0 {
+            return Err(SolverErr::InvalidInput(format!(
+                "invalid time-shift coefficient gamma_t={gamma_t}"
+            )));
+        }
+        let mut y = self.apply_m(x)?;
+        if gamma_t > 0.0 {
+            let vx = self.apply_v_inv_with_volumes(volumes, include_phi2_dt, x)?;
+            for (yi, &vi) in y.iter_mut().zip(vx.iter()) {
+                *yi += gamma_t * vi;
+            }
+        }
+        Ok(y)
+    }
+
+    /// Builds a group-wise preconditioner for `(gamma_t V_ref^{-1} + M)` where `gamma_t = alpha_0 / dt`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `gamma_t < 0`, `volumes` mismatches `n_cells`, or diagonal blocks fail SPD checks.
+    pub fn build_time_shifted_precond(
+        &self,
+        gamma_t: f64,
+        volumes: &[f64],
+        include_phi2_dt: bool,
+    ) -> Result<TimeShiftedMPrecond, SolverErr> {
+        if !gamma_t.is_finite()
+            || gamma_t < 0.0
+            || volumes.len() != self.n_cells
+            || volumes.iter().any(|&v| !v.is_finite() || v <= 0.0)
+        {
+            return Err(SolverErr::InvalidInput(
+                "invalid time-shifted preconditioner inputs".to_string(),
+            ));
+        }
+        let ng = self.n_groups;
+        let nc = self.n_cells;
+        let c22 = if include_phi2_dt { 9.0 } else { 4.0 };
+        let mut within_group = Vec::with_capacity(ng);
+        let mut compact = Vec::with_capacity(ng);
+        let mut preconds = Vec::with_capacity(ng);
+        for g in 0..ng {
+            let mut op_g = self.within_group[g].clone();
+            if gamma_t > 0.0 {
+                match &mut op_g {
+                    WithinGroupOperator::Sp3(bsr) => {
+                        for (i, &vol) in volumes.iter().enumerate().take(nc) {
+                            let w = gamma_t * vol * self.inv_vel[i * ng + g];
+                            let col_u32 = usize_to_u32(i)?;
+                            let k = find_bsr_entry(&bsr.indptr, &bsr.indices, i, col_u32)
+                                .ok_or_else(|| {
+                                    SolverErr::InvalidInput(format!(
+                                        "missing BSR diagonal ({i},{i}) in time-shifted build"
+                                    ))
+                                })?;
+                            bsr.blocks[k][0] += w;
+                            bsr.blocks[k][1] += -2.0 * w;
+                            bsr.blocks[k][2] += -2.0 * w;
+                            bsr.blocks[k][3] += c22 * w;
+                        }
+                    }
+                    WithinGroupOperator::P1(csr) => {
+                        for (i, &vol) in volumes.iter().enumerate().take(nc) {
+                            let w = gamma_t * vol * self.inv_vel[i * ng + g];
+                            let col_u32 = usize_to_u32(i)?;
+                            let k = find_bsr_entry(&csr.indptr, &csr.indices, i, col_u32)
+                                .ok_or_else(|| {
+                                    SolverErr::InvalidInput(format!(
+                                        "missing CSR diagonal ({i},{i}) in time-shifted build"
+                                    ))
+                                })?;
+                            csr.values[k] += w;
+                        }
+                    }
+                }
+            }
+            let comp_g = compact_within(&op_g)?;
+            let prec_g = WithinGroupPrecond::build(&op_g, self.precond_kind)?;
+            within_group.push(op_g);
+            compact.push(comp_g);
+            preconds.push(prec_g);
+        }
+        Ok(TimeShiftedMPrecond {
+            within_group,
+            compact,
+            preconds,
+        })
+    }
+
+    /// Applies `(gamma_t V_ref^{-1} + M)^{-1} rhs` via forward Gauss-Seidel group sweep using a
+    /// prebuilt [`TimeShiftedMPrecond`].
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on dimension mismatch, disallowed upscatter, or inner PCG failure.
+    pub fn solve_time_shifted_m_inv(
+        &self,
+        precond: &TimeShiftedMPrecond,
+        rhs: &[f64],
+        inner_tol: f64,
+        allow_upscatter: bool,
+        max_inner: usize,
+        x_init: Option<&[f64]>,
+    ) -> Result<Vec<f64>, SolverErr> {
+        let ng = self.n_groups;
+        let dof_g = self.dof_per_group();
+        let total = self.total_dof();
+        if precond.within_group.len() != ng || rhs.len() != total {
+            return Err(SolverErr::InvalidInput(
+                "time-shifted M^{-1} length mismatch".to_string(),
+            ));
+        }
+        if !allow_upscatter && self.has_upscatter {
+            return Err(SolverErr::InvalidInput(
+                "nonzero thermal upscatter present while allow_upscatter=false".to_string(),
+            ));
+        }
+        let b_norm = dot(rhs, rhs).sqrt();
+        if !b_norm.is_finite() {
+            return Err(SolverErr::InvalidInput(
+                "time-shifted rhs contains non-finite value".to_string(),
+            ));
+        }
+        if b_norm == 0.0 {
+            return Ok(vec![0.0_f64; total]);
+        }
+        let mut x = match x_init {
+            Some(init) if init.len() == total => init.to_vec(),
+            _ => vec![0.0_f64; total],
+        };
+        let mut group_rhs = vec![0.0_f64; dof_g];
+        let mut pcg_ws = PcgWorkspace::default();
+        let upscat_tol = inner_tol.min(1.0e-8);
+        let within_tol = if allow_upscatter {
+            (upscat_tol * 0.25).max(1.0e-14)
+        } else {
+            inner_tol
+        };
+        let max_sweeps = if allow_upscatter { 300 } else { 1 };
+        for _sweep in 0..max_sweeps {
+            let mut max_delta = 0.0_f64;
+            let mut max_norm = 0.0_f64;
+            for g in 0..ng {
+                let g_off = g * dof_g;
+                group_rhs.copy_from_slice(&rhs[g_off..g_off + dof_g]);
+                self.accumulate_in_scatter_rhs(false, g, &x, &mut group_rhs);
+                let (sol_g, _) = solve_within_with_precond(
+                    &precond.within_group[g],
+                    precond.compact[g].as_ref(),
+                    &precond.preconds[g],
+                    &group_rhs,
+                    None,
+                    within_tol,
+                    max_inner,
+                    &mut pcg_ws,
+                    None,
+                )?;
+                let x_g = &mut x[g_off..g_off + dof_g];
+                if allow_upscatter {
+                    for (&sk, &xk) in sol_g.iter().zip(x_g.iter()) {
+                        max_delta = max_delta.max((sk - xk).abs());
+                        max_norm = max_norm.max(sk.abs());
+                    }
+                }
+                x_g.copy_from_slice(&sol_g);
+            }
+            if !allow_upscatter || max_delta <= upscat_tol * max_norm.max(1.0) {
+                return Ok(x);
+            }
+        }
+        Err(SolverErr::NonConverged(
+            "time-shifted upscatter sweep did not converge".to_string(),
+        ))
+    }
+}
+
+/// Prebuilt `(gamma_t V_ref^{-1} + M)` within-group operators and preconditioners for transient
+/// linear solves (`ATOME-SPEC-02` Eqs. 3.8 & 3.12).
+#[derive(Clone, Debug)]
+pub struct TimeShiftedMPrecond {
+    within_group: Vec<WithinGroupOperator>,
+    compact: Vec<Option<CompactSp3>>,
+    preconds: Vec<WithinGroupPrecond>,
 }
 
 /// Core neutronics solver contract (`ATOME-SPEC-02` Sec. 6.3).

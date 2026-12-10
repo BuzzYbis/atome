@@ -3,7 +3,9 @@
 pub mod eigen;
 mod envelope;
 pub mod krylov;
+mod ndchol;
 pub mod sp3;
+pub mod transient;
 pub mod xs;
 
 pub use eigen::{
@@ -17,11 +19,20 @@ pub use krylov::{
     eisenstat_walker_tol, gmres_matrix_free, p1_matvec, solve_p1_pcg_precond,
     solve_p1_pcg_profiled, solve_sp3_pcg_precond, solve_sp3_pcg_profiled, sp3_matvec,
 };
+pub use ndchol::BlockNdCholesky;
 pub use sp3::{
     MeshSparsityPattern, TransportMode, WithinGroupOperator, assemble_within_group,
     assemble_within_group_p1, assemble_within_group_p1_with_pattern, assemble_within_group_sp3,
     assemble_within_group_sp3_with_pattern, assemble_within_group_with_pattern,
     build_mesh_bsr_pattern, solve_p1_pcg, solve_sp3_pcg, solve_within_group_pcg,
+};
+pub use transient::{
+    CrossSectionProvider, ExpDiffWeights, FixedThModel, FvmTransientSolver, IrradiationHistory,
+    PrkParams, PrkState, TransientConfig, TransientExpansionConfig, TransientSolver,
+    TransientState, advance_decay_heat_precursors, advance_delayed_precursors,
+    compute_dynamic_prk_params, decay_heat_power_from_precursors, exp_diff_weights,
+    init_decay_heat_precursors, init_delayed_precursors, integrate_prk_radau_iia,
+    radau_iia_prk_step,
 };
 pub use xs::{BondarenkoXsProvider, ShieldedMicroXs, two_group_kinf};
 

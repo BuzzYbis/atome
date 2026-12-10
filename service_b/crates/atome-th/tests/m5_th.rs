@@ -1250,3 +1250,29 @@ fn coupled_neutronics_th_anderson_acceleration_and_mass_conservation() {
     }
     let _ = integrated_strain_316ti(600.0, 800.0);
 }
+
+#[test]
+fn aclp_flowering_phenix_preset_vs_superphenix_zero_w_pad() {
+    let spx = ThermalExpansionParams::superphenix();
+    let phx = ThermalExpansionParams::phenix_aclp(0.5);
+    assert!(spx.w_pad.abs() < 1.0e-15);
+    assert!((phx.w_pad - 0.5).abs() < 1.0e-15);
+
+    let (t_fuel_bar, t_clad_bar, t_out_bar) = (1200.0_f64, 760.0_f64, 820.0_f64);
+    let lag = StructuralLagState::steady_equilibrium(668.15, t_out_bar);
+
+    let s_spx = ExpansionStrains::evaluate(t_fuel_bar, t_clad_bar, t_out_bar, &lag, &spx).unwrap();
+    let s_spx_cold_fuel =
+        ExpansionStrains::evaluate(668.15, t_clad_bar, t_out_bar, &lag, &spx).unwrap();
+    assert!(s_spx.eps_r.abs() < 1.0e-15);
+    assert!(s_spx.eps_z > 0.0);
+    let prompt_shift = s_spx.delta_z_cr_cm - s_spx_cold_fuel.delta_z_cr_cm;
+    assert!((prompt_shift - spx.h0_active_cm * s_spx.eps_z).abs() < 1.0e-12);
+
+    let s_phx = ExpansionStrains::evaluate(t_fuel_bar, t_clad_bar, t_out_bar, &lag, &phx).unwrap();
+    let expected_eps_r = 0.5
+        * atome_th::alpha_316ti_k_inv(f64::midpoint(t_out_bar, phx.t_out_ref_k))
+        * (t_out_bar - phx.t_out_ref_k);
+    assert!((s_phx.eps_r - expected_eps_r).abs() < 1.0e-15);
+    assert!(s_phx.eps_r > 1.0e-3);
+}

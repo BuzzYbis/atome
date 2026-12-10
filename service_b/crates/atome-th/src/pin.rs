@@ -253,6 +253,8 @@ pub struct PinSolution {
     pub q_wall_w_m2: f64,
     /// Converged gap heat-transfer coefficient `h_gap` `[W/(m^2*K)]`.
     pub h_gap_w_m2k: f64,
+    /// Linearized wall-heat sensitivity `-d(q'_wall)/d(T_Na)` `[W/(m*K)]` (`0.0` in steady state).
+    pub dq_wall_dt_na_w_mk: f64,
     /// Number of inner Picard iterations performed.
     pub picard_iters: usize,
 }
@@ -418,6 +420,7 @@ fn summarize_pin_solution(
     cond: &PinScalarConductances,
     t_na_k: f64,
     h_conv_w_m2k: f64,
+    dq_wall_dt_na_w_mk: f64,
     picard_iters: usize,
     fuel: &MoxFuelSpec,
     clad: &Clad316TiSpec,
@@ -470,6 +473,7 @@ fn summarize_pin_solution(
         t_clad_outer_k,
         q_wall_w_m2,
         h_gap_w_m2k: cond.h_gap,
+        dq_wall_dt_na_w_mk,
         picard_iters,
     })
 }
@@ -733,6 +737,7 @@ fn solve_pin_steady_shell_sources_with_ws(
         &cond,
         t_na_k,
         h_conv_w_m2k,
+        0.0,
         iters_done,
         fuel,
         clad,
@@ -881,6 +886,16 @@ fn assemble_transient_pin_tridiagonal(
     Ok(())
 }
 
+fn compute_dq_wall_dt_na(ws: &PinSteadyWorkspace, nr: usize, theta: f64, g_conv: f64) -> f64 {
+    let b_prime_last = ws.b[nr - 1] - ws.a[nr - 1] * ws.cp_ws[nr - 2];
+    let dt_outer_d_tna = if b_prime_last > 0.0 {
+        (theta * g_conv / b_prime_last).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (g_conv * (1.0 - dt_outer_d_tna)).clamp(0.0, g_conv)
+}
+
 /// Implicit transient pin step accepting explicit per-shell source terms `q_prev` and `q_next` `[W/m^3]`.
 ///
 /// # Errors
@@ -1014,12 +1029,14 @@ pub fn solve_pin_step_shell_sources(
         }
     }
 
+    let dq_wall_dt_na_w_mk = compute_dq_wall_dt_na(&ws, nr, theta, cond_next.g_conv);
     summarize_pin_solution(
         mesh,
         t_cur,
         &cond_next,
         t_na_next_k,
         h_conv_next_w_m2k,
+        dq_wall_dt_na_w_mk,
         iters_done,
         fuel,
         clad,

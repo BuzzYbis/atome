@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_hex_ring_pos_to_index": { "prover": "z3", "time": 0.051 } }
+  }
+}

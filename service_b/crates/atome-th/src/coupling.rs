@@ -3,8 +3,6 @@
 
 use std::time::Instant;
 
-use rayon::prelude::*;
-
 use atome_data::{CoreBoundaryInputs, JPerKg, Kelvin, KgPerS, Pascal, SolverErr, ThField};
 use atome_kernel::anderson::{
     anderson_col_offset, anderson_depth, anderson_ring_col, anderson_ring_push,
@@ -14,7 +12,7 @@ use atome_kernel::channel::check_boiling_alarm_f64;
 
 use crate::channel::{
     ChannelEnergySolution, ChannelHydraulics, FlowSplitMode, channel_pressure_and_boiling,
-    solve_channel_enthalpy, solve_core_flow_split_refs,
+    map_channels, solve_channel_enthalpy, solve_channel_enthalpy_robin, solve_core_flow_split_refs,
 };
 use crate::eos::{NA_T_CP_MAX_K, NA_T_MELT_K, SodiumFinkLeibowitz};
 use crate::materials::{BundleGeometry, Clad316TiSpec, GapModel, MoxFuelSpec, NusseltModel};
@@ -29,6 +27,11 @@ type ChannelPinStepRes = Result<(ChannelEnergySolution, Vec<Option<PinSolution>>
 type ChannelEnthProfRes = Result<(ChannelEnergySolution, u64), SolverErr>;
 type ChannelPinsProfRes = Result<(Vec<Option<PinSolution>>, PinRowProfile), SolverErr>;
 type PrevStepBuffers = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+type ChannelOutputs<'a> = (
+    &'a [KgPerS],
+    &'a [ChannelEnergySolution],
+    &'a [Vec<Option<PinSolution>>],
+);
 
 /// Stage-level CPU/wall timing counters accumulated inside `MultiChannelThModel::solve_steady_profiled`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -598,7 +601,9 @@ impl MultiChannelThModel {
         for (c, ch) in self.channels.iter().enumerate().take(n_ch) {
             for j in 0..nz {
                 let idx = c * nz + j;
-                if prev.q_wall.len() == n_ch * nz {
+                if prev.q_node_w.len() == n_ch * nz {
+                    q_prev_wall_w[idx] = prev.q_node_w[idx];
+                } else if prev.q_wall.len() == n_ch * nz {
                     q_prev_wall_w[idx] = match &ch.kind {
                         ChannelKind::FuelPin {
                             pin_mesh,
@@ -655,6 +660,7 @@ impl MultiChannelThModel {
         let q_next_vec = &power[c * nz..(c + 1) * nz];
         let mut pins = Vec::with_capacity(nz);
         let mut q_wall_next_w = Vec::with_capacity(nz);
+        let mut u_wall_w_k = Vec::with_capacity(nz);
 
         match &ch.kind {
             ChannelKind::FuelPin {
@@ -712,26 +718,29 @@ impl MultiChannelThModel {
                         * dz_j
                         * pin_sol.q_wall_w_m2;
                     q_wall_next_w.push(qw);
+                    u_wall_w_k.push(n_pins_tot * dz_j * pin_sol.dq_wall_dt_na_w_mk);
                     pins.push(Some(pin_sol));
                 }
             }
             ChannelKind::Bypass { .. } => {
                 for &q_w in q_next_vec.iter().take(nz) {
                     q_wall_next_w.push(q_w);
+                    u_wall_w_k.push(0.0);
                     pins.push(None);
                 }
             }
         }
 
-        let ch_sol = solve_channel_enthalpy(
+        let ch_sol = solve_channel_enthalpy_robin(
             &ch.hyd,
-            &self.eos,
+            self.eos,
             mdot_c,
             bc.t_in[c].get(),
             bc.p_out.get(),
             &q_wall_next_w,
             q_iwf_c,
             Some((h_prev_c, dt)),
+            Some((&t_na_cur[c * nz..(c + 1) * nz], &u_wall_w_k)),
             self.cfg.channel_tol_rel,
         )?;
         Ok((ch_sol, pins))
@@ -739,13 +748,13 @@ impl MultiChannelThModel {
 
     fn assemble_th_field(
         &self,
+        power: &[f64],
         bc: &CoreBoundaryInputs,
         dp_core: Pascal,
-        mdot_ch: &[KgPerS],
-        ch_sols: &[ChannelEnergySolution],
-        pin_sols: &[Vec<Option<PinSolution>>],
+        channels_out: ChannelOutputs<'_>,
         mdot_prev_dt: Option<(&[KgPerS], f64)>,
     ) -> Result<ThField, SolverErr> {
+        let (mdot_ch, ch_sols, pin_sols) = channels_out;
         let n_ch = self.channels.len();
         let nz = self.n_axial;
         let nr = self.max_radial;
@@ -767,24 +776,21 @@ impl MultiChannelThModel {
         let mut h_out_ch = Vec::with_capacity(n_ch);
 
         // Per-channel pressure reconstruction & boiling checks in canonical order 0..n_ch.
-        let pressure_res: Vec<ChannelPressureRes> = (0..n_ch)
-            .into_par_iter()
-            .map(|c| {
-                let prev_c = mdot_prev_dt.map(|(m, dt)| (m[c].get(), dt));
-                channel_pressure_and_boiling(
-                    &self.channels[c].hyd,
-                    &self.eos,
-                    mdot_ch[c].get(),
-                    prev_c,
-                    &ch_sols[c].t_na,
-                    &ch_sols[c].rho_na,
-                    &ch_sols[c].mu_na,
-                    bc.t_in[c].get(),
-                    bc.p_out.get(),
-                    self.cfg.check_boiling,
-                )
-            })
-            .collect();
+        let pressure_res: Vec<ChannelPressureRes> = map_channels(n_ch, |c| {
+            let prev_c = mdot_prev_dt.map(|(m, dt)| (m[c].get(), dt));
+            channel_pressure_and_boiling(
+                &self.channels[c].hyd,
+                &self.eos,
+                mdot_ch[c].get(),
+                prev_c,
+                &ch_sols[c].t_na,
+                &ch_sols[c].rho_na,
+                &ch_sols[c].mu_na,
+                bc.t_in[c].get(),
+                bc.p_out.get(),
+                self.cfg.check_boiling,
+            )
+        });
 
         let mut p_and_margins = Vec::with_capacity(n_ch);
         for res in pressure_res {
@@ -842,6 +848,7 @@ impl MultiChannelThModel {
             t_clad_inner,
             t_clad_outer,
             q_wall,
+            q_node_w: power.to_vec(),
             h_na,
             h_in_ch,
             h_out_ch,
@@ -977,19 +984,16 @@ impl MultiChannelThModel {
         let n_ch = self.channels.len();
         let record_prof = prof.is_some();
         let t_pins = record_prof.then(Instant::now);
-        let pin_results: Vec<ChannelPinsProfRes> = (0..n_ch)
-            .into_par_iter()
-            .map(|c| {
-                self.solve_steady_channel_pins_row(
-                    c,
-                    power,
-                    mdot_vec[c].get(),
-                    &ch_sols[c],
-                    prev_guess,
-                    record_prof,
-                )
-            })
-            .collect();
+        let pin_results: Vec<ChannelPinsProfRes> = map_channels(n_ch, |c| {
+            self.solve_steady_channel_pins_row(
+                c,
+                power,
+                mdot_vec[c].get(),
+                &ch_sols[c],
+                prev_guess,
+                record_prof,
+            )
+        });
         if let (Some(p), Some(s)) = (prof.as_deref_mut(), t_pins) {
             p.channels_wall_ns = p.channels_wall_ns.saturating_add(elapsed_th_ns(s));
         }
@@ -1061,19 +1065,16 @@ impl MultiChannelThModel {
             }
 
             let t_ch = record_prof.then(Instant::now);
-            let enth_results: Vec<ChannelEnthProfRes> = (0..n_ch)
-                .into_par_iter()
-                .map(|c| {
-                    self.solve_steady_channel_enthalpy_row(
-                        c,
-                        power,
-                        bc,
-                        mdot_new[c].get(),
-                        &q_iwf_all[c],
-                        record_prof,
-                    )
-                })
-                .collect();
+            let enth_results: Vec<ChannelEnthProfRes> = map_channels(n_ch, |c| {
+                self.solve_steady_channel_enthalpy_row(
+                    c,
+                    power,
+                    bc,
+                    mdot_new[c].get(),
+                    &q_iwf_all[c],
+                    record_prof,
+                )
+            });
             if let (Some(p), Some(s)) = (prof.as_deref_mut(), t_ch) {
                 p.channels_wall_ns = p.channels_wall_ns.saturating_add(elapsed_th_ns(s));
             }
@@ -1123,7 +1124,8 @@ impl MultiChannelThModel {
             self.run_steady_pin_pass(power, &mdot_vec, &ch_sols, prev_guess, prof.as_deref_mut())?;
 
         let t_asm = record_prof.then(Instant::now);
-        let out = self.assemble_th_field(bc, dp_core, &mdot_vec, &ch_sols, &pin_sols, None)?;
+        let out =
+            self.assemble_th_field(power, bc, dp_core, (&mdot_vec, &ch_sols, &pin_sols), None)?;
         if let (Some(p), Some(s)) = (prof, t_asm) {
             p.assemble_field_ns = p.assemble_field_ns.saturating_add(elapsed_th_ns(s));
         }
@@ -1224,26 +1226,23 @@ impl ThermalHydraulicsModel for MultiChannelThModel {
                 Some((&prev.mdot_ch, dt)),
             )?;
 
-            let step_results: Vec<ChannelPinStepRes> = (0..n_ch)
-                .into_par_iter()
-                .map(|c| {
-                    self.step_implicit_channel_row(
-                        c,
-                        power,
-                        bc,
-                        prev.mdot_ch[c].get(),
-                        mdot_new[c].get(),
-                        dt,
-                        &h_prev[c * nz..(c + 1) * nz],
-                        &t_na_prev,
-                        &t_na_cur,
-                        &mu_na_cur,
-                        &t_pin_prev,
-                        &q_prev_wall_w,
-                        &q_iwf_lagged[c],
-                    )
-                })
-                .collect();
+            let step_results: Vec<ChannelPinStepRes> = map_channels(n_ch, |c| {
+                self.step_implicit_channel_row(
+                    c,
+                    power,
+                    bc,
+                    prev.mdot_ch[c].get(),
+                    mdot_new[c].get(),
+                    dt,
+                    &h_prev[c * nz..(c + 1) * nz],
+                    &t_na_prev,
+                    &t_na_cur,
+                    &mu_na_cur,
+                    &t_pin_prev,
+                    &q_prev_wall_w,
+                    &q_iwf_lagged[c],
+                )
+            });
 
             let (max_dt, max_dm, ch_sols, pin_sols) = unpack_step_channel_rows(
                 step_results,
@@ -1257,11 +1256,10 @@ impl ThermalHydraulicsModel for MultiChannelThModel {
             {
                 let mdot_vec: Vec<KgPerS> = mdot_guess.into_iter().map(KgPerS::new).collect();
                 return self.assemble_th_field(
+                    power,
                     bc,
                     dp_core,
-                    &mdot_vec,
-                    &ch_sols,
-                    &pin_sols,
+                    (&mdot_vec, &ch_sols, &pin_sols),
                     Some((&prev.mdot_ch, dt)),
                 );
             }

@@ -152,6 +152,8 @@ pub enum SolverErr {
     BoilingAlarm(Kelvin),
     /// Fuel solidus or cladding melting limit reached at the enclosed temperature `[K]`.
     MeltAlarm(Kelvin),
+    /// PCQM adaptive macro-step shrank below configured minimum step size `dt_min` `[s]`.
+    MinStepExceeded(f64),
     /// Bundle SHA-256 or structural metadata integrity failure.
     IntegrityError(String),
 }

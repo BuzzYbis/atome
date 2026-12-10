@@ -3,14 +3,14 @@
 
 #show: spec-doc.with(
   title: [Simulation Verification & #linebreak() Demonstration Report],
-  subtitle: [Milestones M0--M5 · Hex-Z / RZ #SP3 Transport, Adjoint, CRAM-16 Depletion & Liquid-Sodium Multiphysics],
+  subtitle: [Milestones M0--M6 · Hex-Z / RZ #SP3 Transport, Adjoint, CRAM-16 Depletion, Liquid-Sodium Multiphysics & Stiff Transients],
   doc-id: "ATOME-REPORT-01",
   short-title: "Simulation Verification Report",
-  version: "v1.0",
-  metadata-line: [ATOME-REPORT-01 (v1.0) · Live Simulation Outputs (`atome-cli report-assets`)],
+  version: "v1.1",
+  metadata-line: [ATOME-REPORT-01 (v1.1) · Live Simulation Outputs (`atome-cli report-assets`)],
   authors: ("BuzzY_",),
   abstract: [
-    This report presents reproducible vector visualizations and quantitative observables generated directly by the *Atome* core physics solver (`atome-cli`, Milestones `M0`--`M5`). Every plot and table in Sections 2--5 is compiled directly from pure-Rust SVG/CSV outputs under `docs/results/` covering: (i) 3D Hex-Z and 2D cylindrical `RZ` fixed-source #SP3 transport, (ii) 2-group heterogeneous Hex-Z #SP3 forward criticality, exact discrete adjoint (#keffAdj), kinetics (#beff, #LambdaGen), and $3.0 thin "GW"_"th"$ power density maps, (iii) a 120-EFPD coupled 2-zone MOX core plus depleted $attach("U", tl: 238)$ blanket #SP3 + `CRAM-16` (`IPF`) `LE/QI` depletion and breeding cycle, and (iv) coupled multi-channel liquid-sodium thermal-hydraulics (`TDMA` annular/solid pins, Cheng--Todreas + Schad/Lyon--Martinelli closures, Anderson-accelerated steady-state equilibrium). For a plain-language visual explanation of every diagram, see the companion guide `ATOME-GUIDE-01` (`main_guide.pdf`).
+    This report presents reproducible vector visualizations and quantitative observables generated directly by the *Atome* core physics solver (`atome-cli`, Milestones `M0`--`M6`). Every plot and table in Sections 2--6 is compiled directly from pure-Rust SVG/CSV outputs under `docs/results/` covering: (i) 3D Hex-Z and 2D cylindrical `RZ` fixed-source #SP3 transport, (ii) 2-group heterogeneous Hex-Z #SP3 forward criticality, exact discrete adjoint (#keffAdj), kinetics (#beff, #LambdaGen), and $3.0 thin "GW"_"th"$ power density maps, (iii) a 120-EFPD coupled 2-zone MOX core plus depleted $attach("U", tl: 238)$ blanket #SP3 + `CRAM-16` (`IPF`) `LE/QI` depletion and breeding cycle, (iv) coupled multi-channel liquid-sodium thermal-hydraulics (`TDMA` annular/solid pins, Cheng--Todreas + Schad/Lyon--Martinelli closures, Anderson-accelerated steady-state equilibrium), and (v) stiff coupled transients (`PCQM` + 3-stage 5th-order `Radau IIA` PRK + 23-group `ANSI/ANS-5.1` decay heat vs. `Direct BDF-2`, 100-step null conservation, calibrated \$1.15 rod ejection) plus the Superphénix `KGH` stationary feedback benchmark. For a plain-language visual explanation of every diagram, see the companion guide `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -22,10 +22,14 @@
 #let ts-rows = csv("results/deplete_demo/timeseries.csv")
 #let th-summary = csv("results/th_demo/th_summary.csv").at(1)
 #let th-channels = csv("results/th_demo/channels.csv")
+#let trans-summary = csv("results/transient_demo/transient_summary.csv").at(1)
+#let kgh-summary = csv("results/kgh_bench/kgh_summary.csv").at(1)
 #let viz-meta = csv("results/viz_demo/run_meta.csv").at(1)
 #let eigen-meta = csv("results/eigen_demo/run_meta.csv").at(1)
 #let deplete-meta = csv("results/deplete_demo/run_meta.csv").at(1)
 #let th-meta = csv("results/th_demo/run_meta.csv").at(1)
+#let trans-meta = csv("results/transient_demo/run_meta.csv").at(1)
+#let kgh-meta = csv("results/kgh_bench/run_meta.csv").at(1)
 
 #let deplete-n-states = breeding-rows.len() - 1
 #let deplete-stride = if deplete-n-states <= 13 {
@@ -59,7 +63,7 @@
 
 = Solver Milestone Status & Reproducibility
 
-All physics demonstrations reported here run on the pure-Rust simulation pipeline (`service_b/`) verified at Milestones `M0`--`M5`. Quantitative inputs use synthetic 1- and 2-group fast-reactor cross sections for fast regression execution pending full 33-group `JEFF-3.3` + OpenMC SPH data generation on Colab High-RAM CPU. All continuous physical and measured quantities in tables are reported in normalized scientific notation with coherent significant figures (7 significant figures for multiplication factors #keff to resolve sub-pcm reactivity; 5 significant figures for breeding ratio #BR, heavy-metal mass, and reactivity defect; 4 significant figures for kinetics, fluxes, temperatures, pressures, and strains; 3 significant figures for wall-clock timings, RAM capacity, and machine-precision residuals), while exact discrete integers (CPU thread counts, solver iteration counts, and channel indices) remain plain integers.
+All physics demonstrations reported here run on the pure-Rust simulation pipeline (`service_b/`) verified at Milestones `M0`--`M6`. Quantitative inputs use synthetic 1- and 2-group fast-reactor cross sections for fast regression execution pending full 33-group `JEFF-3.3` + OpenMC SPH data generation on Colab High-RAM CPU. All continuous physical and measured quantities in tables are reported in normalized scientific notation with coherent significant figures (7 significant figures for multiplication factors #keff to resolve sub-pcm reactivity; 5 significant figures for breeding ratio #BR, heavy-metal mass, and reactivity defect; 4 significant figures for kinetics, fluxes, temperatures, pressures, strains, and KGH/transient observables; 3 significant figures for wall-clock timings, RAM capacity, and machine-precision residuals), while exact discrete integers (CPU thread counts, solver iteration/step/rejection counts, and channel indices) remain plain integers.
 
 To regenerate every SVG heatmap, line chart, and CSV table embedded in this document from clean build outputs, run from the repository root:
 
@@ -73,6 +77,8 @@ mkdir -p export && typst compile docs/main_results.typ export/main_results.pdf
   - *`eigen_demo` (2-group 3D `HexZ` criticality & adjoint):* Forward/adjoint criticality (`kinetics.csv`), midplane fast flux #phi0g(1), adjoint importance $phi_(0,1)^dagger$ (`Plasma`), normalized fission power density (`Inferno`) on `Tri(6)` $times 60$ (90,720 cells, $1.0 thin "cm"$ centroid / $Delta z = 2.0 thin "cm"$), 60-point axial flux profile (`axial_flux.svg`), Verification Mode (`k_tol` $= 1.0 times 10^(-12)$), and `run_meta.csv`.
   - *`deplete_demo` (120-EFPD MOX + blanket cycle):* Coupled $O(Delta t^3)$ `LE/QI` + `CRAM-16` `IPF` depletion across a $100 times 80$ ($1.0 thin "cm" times 1.25 thin "cm"$, 8,000 cells) `RZ` mesh over 60 fine steps ($Delta t = 2.0 thin "EFPD"$, 61 states) exporting `breeding.csv`, `timeseries.csv`, `run_meta.csv`, $keff(t)$, #IBG, #EBG, #BR curves, and BOC vs. EOC 2D fission power density heatmaps.
   - *`th_demo` (20-ring `RZ` coupled #SP3 + multi-channel liquid-sodium TH):* Coupled `TransportSP3` + `BondarenkoXsProvider` + common-plenum sodium flow-split on $20 times 200$ ($Delta z = 0.5 thin "cm"$, 4,000 cells) + 64-shell (48 MOX + 16 clad) radial `TDMA` pins ($1.0 thin "GW"_"th"$, $5300 thin "kg/s"$) with Verification Mode neutronics + $1.0 times 10^(-5) thin "K"$ Anderson gate, exporting `th_summary.csv`, `channels.csv`, `timeseries.csv`, `run_meta.csv`, $Teff(r, z)$ / $Tcool(r, z)$ heatmaps, radial pin profile, and Anderson vs. Picard convergence.
+  - *`transient_demo` (`RZ` stiff coupled #SP3 + TH transients):* Runs (i) a 100-step Verification-mode coupled null transient ($\< 1.0 times 10^(-10)$ power drift) and (ii) a calibrated $+1.15 thin #beff$ super-prompt-critical $1.0 thin "ms"$ rod-ejection excursion over $12.0 thin "ms"$ comparing adaptive `PCQM` (`Radau IIA` 5th-order PRK + 23-group `ANSI/ANS-5.1` decay heat) against `Direct BDF-2` using exact radial-`TDMA` Schur-complement Robin TH coupling, exporting `transient_summary.csv`, synchronized `timeseries.csv`, linear/log power overlays, reactivity, peak thermal trajectories, and `run_meta.csv`.
+  - *`kgh_bench` (Superphénix `KGH` stationary feedback benchmark):* Solves 4 coupled Anderson--Picard steady states across the 20-ring Superphénix-scale `RZ` core (nominal $1.0 thin "GW"_"th"$, $+10 thin "K"$ inlet, $-10\%$ coolant flow, $+5\%$ power + flow) with active diagrid, Superphénix preset ($w_"pad" = 0.0$, disabling ACLP flowering per Garcia-Cervantes p. 225 while retaining configurable $w_"pad" > 0$ in the solver for Phénix-class cores), and differential `CRDL` insertion, inverting the exact $3 times 3$ system for $(k, g, h)$ in `kgh_summary.csv` and `run_meta.csv`.
 ]
 
 #figure(
@@ -85,7 +91,7 @@ mkdir -p export && typst compile docs/main_results.typ export/main_results.pdf
       table.header(
         [*Simulation*], [*Platform*], [*CPU (Threads)*], [*RAM (GiB)*], [*GPU*], [*Backend*], [*Solver (ms)*],
       ),
-      ..for m in (viz-meta, eigen-meta, deplete-meta, th-meta) {
+      ..for m in (viz-meta, eigen-meta, deplete-meta, th-meta, trans-meta, kgh-meta) {
         (
           [#raw(m.at(0))],
           [#m.at(1)],
@@ -324,3 +330,71 @@ A $20 times 200$ axisymmetric `RZ` Superphénix-scale fast core (4,000 cells: 10
   ),
   caption: [Peak-node 64-shell (48 MOX + 16 clad) radial pin profile $T(r)$ across the central bore, annular MOX pellet, Ross--Stoute gas gap, and Type 316Ti cladding (left), and Anderson-accelerated ($m_"AA" = 4$) vs. plain Picard residual decay (right).],
 ) <fig:th-pin-conv>
+
+= Stiff Fast-Reactor Transients & `KGH` Feedback Verification (`transient-demo` & `kgh-bench`)
+
+#hw-strip(trans-meta)
+
+Two coupled multiphysics time-domain and stationary perturbation gates validate Milestone `M6` on CPU prior to 3D `Blackwell` GPU deployment: (i) a 100-step Verification-mode coupled null transient starting from $1\/k_0$-normalized critical equilibrium (`IrradiationHistory::Equilibrium`, 23-group `ANSI/ANS-5.1` decay heat), and (ii) a calibrated $+1.15 thin #beff$ super-prompt-critical rod-ejection excursion ($1.0 thin "ms"$ linear central-bank withdrawal over $12.0 thin "ms"$, $P_"th"(0) = 4.00 times 10^7 thin "W"$) cross-checking adaptive `PCQM` (3-stage 5th-order `Radau IIA` PRK micro-stepping, Creusot `C14` macro-step controller) against un-factored `Direct BDF-2`, with exact radial-`TDMA` Schur-complement Robin linearization stabilizing implicit pin--sodium coupling across all time steps (@tab:transient-summary).
+
+#figure(
+  table(
+    columns: (1.62fr, 1.30fr, 1.08fr),
+    align: (left, right, left),
+    table.header([*Observable*], [*Value*], [*Model / Gate*]),
+    [Null-transient max drift (PCQM / BDF-2)], [#sci(trans-summary.at(0), sig: 3) / #sci(trans-summary.at(1), sig: 3)], [Gate $< 1.0 times 10^(-10)$ over 100 steps],
+    [Calibrated static rod worth (\$)], [#sci(trans-summary.at(2), sig: 4)], [Central $attach("B", tl: 10)$ curtain ($1.15 thin beta_"eff"$)],
+    [Peak power (PCQM / Direct BDF-2, W)], [#sci(trans-summary.at(3), sig: 4) / #sci(trans-summary.at(4), sig: 4)], [Prompt excursion burst],
+    [Peak power mismatch (`PCQM` vs. `BDF-2`, %)], [#sci(trans-summary.at(5), sig: 3)%], [Cross-check gate $< 5.0 times 10^(-1)%$],
+    [Integrated energy (PCQM / Direct BDF-2, MJ)], [#sci(trans-summary.at(6), sig: 4) / #sci(trans-summary.at(7), sig: 4)], [Over $1.20 times 10^1 thin "ms"$ excursion],
+    [Total energy mismatch (`PCQM` vs. `BDF-2`, %)], [#sci(trans-summary.at(8), sig: 3)%], [Cross-check gate $< 2.0 times 10^(-1)%$],
+    [Macro-steps (`PCQM` (rej.) vs. `BDF-2`)], [#trans-summary.at(9) (#trans-summary.at(10)) vs. #trans-summary.at(11)], [Exact discrete step counts],
+    [Peak fuel / outer clad / sodium temp. (K)], [#sci(trans-summary.at(12), sig: 4) / #sci(trans-summary.at(13), sig: 4) / #sci(trans-summary.at(14), sig: 4)], [Within solidus limits],
+    [Minimum sodium boiling margin $Delta T_"sub"$ (K)], [#sci(trans-summary.at(15), sig: 4)], [Well above boiling alarm],
+  ),
+  caption: [Null-transient conservation and calibrated $+1.15 thin #beff$ rod-ejection cross-check observables from `docs/results/transient_demo/transient_summary.csv`. Step and rejection counts are exact discrete integers.],
+) <tab:transient-summary>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results/transient_demo/power_pcqm_vs_bdf2.svg", width: 100%),
+    image("results/transient_demo/power_log_pcqm_vs_bdf2.svg", width: 100%),
+  ),
+  caption: [Calibrated $+1.15 thin #beff$ super-prompt-critical rod-ejection power excursion $P(t) \/ P_0$ comparing solid blue `PCQM` (`Radau IIA`) overlapped by dashed red `Direct BDF-2` on linear scale (left) and base-10 logarithmic scale $log_(10)(P(t) \/ P_0)$ (right).],
+) <fig:transient-power>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results/transient_demo/reactivity_pcm.svg", width: 100%),
+    image("results/transient_demo/peak_temps_k.svg", width: 100%),
+  ),
+  caption: [Dynamic reactivity trajectory $rho(t)$ (`pcm`, left, crossing the dashed red $1.00 thin #beff = #sci(trans-summary.at(17), sig: 4) thin "pcm"$ prompt-critical line to peak near $#sci(trans-summary.at(18), sig: 4) thin "pcm"$ at $t approx 1.0 thin "ms"$ before Doppler quenching pulls $rho(t)$ back below $#beff$ to $#sci(trans-summary.at(19), sig: 4) thin "pcm"$ per Nordheim--Fuchs burst symmetry) and core-wide peak fuel, cladding, and sodium temperatures (right, with dashed blue $T_"Na,max"$ drawn over solid amber $T_"clad,max"$ along the $approx 704 thin "K"$ baseline over the brief millisecond burst).],
+) <fig:transient-rho-temp>
+
+== Stationary Superphénix `KGH` Feedback Benchmark (`kgh-bench`)
+
+#hw-strip(kgh-meta)
+
+Four coupled Anderson--Picard steady states on the 20-ring Superphénix-scale `RZ` core (nominal $1.0 thin "GW"_"th"$, $+10 thin "K"$ inlet temperature $T_"in"$, $-10\%$ core mass flow changing core $Delta T_c$, and simultaneous $+5\%$ power $+$ $+5\%$ flow) quantify the stationary reactivity balance $Delta rho = k thin Delta T_"in" + g thin Delta(Delta T_c) + h thin Delta P$ with active diagrid, Superphénix preset ($w_"pad" = 0.0$, disabling cantilever above-core load-pad flowering per Garcia-Cervantes p. 225 while keeping $w_"pad"$ configurable for Phénix-class cores), and differential `CRDL` control-rod insertion (@tab:kgh-summary). Because this benchmark currently runs on the fast synthetic 2-group cross-section deck (`KGH-BENCH-M6`) rather than full-core 33-group `JEFF-3.3` (`M7a`), magnitude discrepancies vs. Garcia-Cervantes Table 9.7 plant values reflect the 2-group synthetic core enrichment and Doppler/rod weights, while verifying negative reactivity signs across all three channels ($k < 0$, $g < 0$, $h < 0$).
+
+#figure(
+  table(
+    columns: (1.58fr, 1.18fr, 1.24fr),
+    align: (left, right, left),
+    table.header([*Observable*], [*ATOME (2-grp RZ)*], [*Superphénix Ref. / Notes*]),
+    [Inlet coefficient $k$ ($"pcm/K"$)], [#sci(kgh-summary.at(0), sig: 4)], [#sci(kgh-summary.at(3), sig: 3) (Table 9.7 Ref.)],
+    [Core temperature-rise coeff. $g$ ($"pcm/K"$)], [#sci(kgh-summary.at(1), sig: 4)], [#sci(kgh-summary.at(4), sig: 3) (Table 9.7 Ref.)],
+    [Power coefficient $h$ ($"pcm/%"$)], [#sci(kgh-summary.at(2), sig: 4)], [#sci(kgh-summary.at(5), sig: 3) (Table 9.7 Ref.)],
+    [Nominal criticality $k_0$ / $Delta T_c$ (K)], [#sci(kgh-summary.at(6), sig: 7) / #sci(kgh-summary.at(7), sig: 4)], [$P_"nom" = #sci(kgh-summary.at(8), sig: 4) thin "MW"_"th"$],
+    [$Delta rho(+10 thin "K" thin T_"in")$ (pcm)], [#sci(kgh-summary.at(9), sig: 4)], [Diagrid + `CRDL` + Doppler ($w_"pad" = 0$)],
+    [$Delta rho(-10\% thin mdot_"core")$ (pcm)], [#sci(kgh-summary.at(10), sig: 4)], [`CRDL` + core heating ($w_"pad" = 0$)],
+    [$Delta rho(+5\% thin P, +5\% thin mdot)$ (pcm)], [#sci(kgh-summary.at(11), sig: 4)], [Doppler + $epsilon_z$ + prompt $+H_0 epsilon_z$ `CRDL` ($h = "FC"_"Dop" + "FC"_"Fuel" + "FC"_"Cr"$)],
+  ),
+  caption: [3-perturbation `KGH` stationary reactivity feedback coefficients and perturbation shifts from `docs/results/kgh_bench/kgh_summary.csv` compared with Superphénix start-up measurements (Garcia-Cervantes Table 9.7).],
+) <tab:kgh-summary>

@@ -290,6 +290,7 @@ fn write_chart_legend(
     layout: &ChartLayout,
     legend: &LegendLayout,
     series: &[LineSeriesSpec<'_>],
+    dashed: Option<&[bool]>,
 ) {
     let _ = writeln!(
         svg,
@@ -311,17 +312,23 @@ fn write_chart_legend(
             let xm = cur_x + 0.5 * LEGEND_SWATCH_W;
             let tx = cur_x + LEGEND_SWATCH_W + LEGEND_SWATCH_GAP;
             let fs = legend.font_size;
-            if s.points.len() <= 35 {
+            let is_dashed = dashed.and_then(|d| d.get(s_idx).copied()).unwrap_or(false);
+            let dash_attr = if is_dashed {
+                r#" stroke-dasharray="6,4""#
+            } else {
+                ""
+            };
+            if !is_dashed && s.points.len() <= 35 {
                 let _ = writeln!(
                     svg,
-                    r##"    <line x1="{x0:.2}" y1="{ry:.2}" x2="{x1:.2}" y2="{ry:.2}" stroke="{col}" stroke-width="3"/>
+                    r##"    <line x1="{x0:.2}" y1="{ry:.2}" x2="{x1:.2}" y2="{ry:.2}" stroke="{col}" stroke-width="3"{dash_attr}/>
     <circle cx="{xm:.2}" cy="{ry:.2}" r="3.8" fill="#ffffff" stroke="{col}" stroke-width="2.1"/>
     <text x="{tx:.2}" y="{ry:.2}" dy="0.35em" font-size="{fs:.1}" font-weight="600" fill="#0f172a">{lbl}</text>"##,
                 );
             } else {
                 let _ = writeln!(
                     svg,
-                    r##"    <line x1="{x0:.2}" y1="{ry:.2}" x2="{x1:.2}" y2="{ry:.2}" stroke="{col}" stroke-width="3.4" stroke-linecap="round"/>
+                    r##"    <line x1="{x0:.2}" y1="{ry:.2}" x2="{x1:.2}" y2="{ry:.2}" stroke="{col}" stroke-width="3.2" stroke-linecap="round"{dash_attr}/>
     <text x="{tx:.2}" y="{ry:.2}" dy="0.35em" font-size="{fs:.1}" font-weight="600" fill="#0f172a">{lbl}</text>"##,
                 );
             }
@@ -335,6 +342,7 @@ fn write_chart_series(
     layout: &ChartLayout,
     series: &[LineSeriesSpec<'_>],
     fill_first: bool,
+    dashed: Option<&[bool]>,
 ) {
     let map_x = |x: f64| -> f64 {
         layout.px + layout.pw * ((x - layout.x_lo) / (layout.x_hi - layout.x_lo))
@@ -361,9 +369,15 @@ fn write_chart_series(
                 col = escape_xml(s.color),
             );
         }
+        let is_dashed = dashed.and_then(|d| d.get(s_idx).copied()).unwrap_or(false);
+        let (sw, dash_attr) = if is_dashed {
+            ("2.6", r#" stroke-dasharray="10,6""#)
+        } else {
+            ("3.2", "")
+        };
         let _ = writeln!(
             svg,
-            r#"    <polyline points="{pts}" fill="none" stroke="{col}" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>"#,
+            r#"    <polyline points="{pts}" fill="none" stroke="{col}" stroke-width="{sw}" stroke-linejoin="round" stroke-linecap="round"{dash_attr}/>"#,
             col = escape_xml(s.color),
         );
     }
@@ -378,7 +392,11 @@ fn write_chart_series(
         ph = layout.ph,
     );
 
-    for s in series {
+    for (s_idx, s) in series.iter().enumerate() {
+        let is_dashed = dashed.and_then(|d| d.get(s_idx).copied()).unwrap_or(false);
+        if is_dashed {
+            continue;
+        }
         let marker_style = if s.points.len() <= 20 {
             Some(("4.0", "2.2"))
         } else if s.points.len() <= 35 {
@@ -400,6 +418,10 @@ fn write_chart_series(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "SVG renderer accepts title, axis labels, series, bounds, legend, fill, and dash options"
+)]
 fn render_svg_line_chart(
     title: &str,
     x_label: &str,
@@ -408,6 +430,7 @@ fn render_svg_line_chart(
     bounds: ChartBounds,
     show_legend: bool,
     fill_first: bool,
+    dashed: Option<&[bool]>,
 ) -> String {
     let layout = build_chart_layout(bounds, series, show_legend);
     let w_f = cast::usize_to_f64(layout.width);
@@ -433,9 +456,9 @@ fn render_svg_line_chart(
     );
 
     write_chart_grid_and_ticks(&mut svg, &layout);
-    write_chart_series(&mut svg, &layout, series, fill_first);
+    write_chart_series(&mut svg, &layout, series, fill_first, dashed);
     if let Some(ref leg) = layout.legend {
-        write_chart_legend(&mut svg, &layout, leg, series);
+        write_chart_legend(&mut svg, &layout, leg, series, dashed);
     }
 
     // Axis titles tightly fitted to the plot axes
@@ -474,7 +497,7 @@ pub fn write_line_chart_svg(
     }];
     let bounds = validate_multi_bounds(&spec)?;
     ensure_parent_dir(path)?;
-    let svg = render_svg_line_chart(title, x_label, y_label, &spec, bounds, false, true);
+    let svg = render_svg_line_chart(title, x_label, y_label, &spec, bounds, false, true, None);
     fs::write(path, svg)?;
     Ok(())
 }
@@ -492,7 +515,43 @@ pub fn write_multi_line_chart_svg(
 ) -> Result<(), VizError> {
     let bounds = validate_multi_bounds(series)?;
     ensure_parent_dir(path)?;
-    let svg = render_svg_line_chart(title, x_label, y_label, series, bounds, true, false);
+    let svg = render_svg_line_chart(title, x_label, y_label, series, bounds, true, false, None);
+    fs::write(path, svg)?;
+    Ok(())
+}
+
+/// Render a multi-series vector SVG line chart with per-series solid/dashed line styling.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` if `dashed.len() != series.len()` or data is invalid,
+/// or `VizError::Io` on file write failure.
+pub fn write_multi_line_chart_styled_svg(
+    path: &Path,
+    title: &str,
+    x_label: &str,
+    y_label: &str,
+    series: &[LineSeriesSpec<'_>],
+    dashed: &[bool],
+) -> Result<(), VizError> {
+    if dashed.len() != series.len() {
+        return Err(VizError::InvalidData(format!(
+            "dashed length {} != series length {}",
+            dashed.len(),
+            series.len()
+        )));
+    }
+    let bounds = validate_multi_bounds(series)?;
+    ensure_parent_dir(path)?;
+    let svg = render_svg_line_chart(
+        title,
+        x_label,
+        y_label,
+        series,
+        bounds,
+        true,
+        false,
+        Some(dashed),
+    );
     fs::write(path, svg)?;
     Ok(())
 }
@@ -636,6 +695,35 @@ mod tests {
         assert!(multi.contains("P/P0") && multi.contains("BR"));
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
+        let styled_path = dir.join("styled.svg");
+        write_multi_line_chart_styled_svg(
+            &styled_path,
+            "Styled Overlay",
+            "t [s]",
+            "Value",
+            &[
+                LineSeriesSpec {
+                    label: "Solid",
+                    color: "#1d4ed8",
+                    points: &series,
+                },
+                LineSeriesSpec {
+                    label: "Dashed",
+                    color: "#dc2626",
+                    points: &s2,
+                },
+            ],
+            &[false, true],
+        )
+        .expect("styled svg render");
+        let styled = fs::read_to_string(&styled_path).expect("read styled svg");
+        assert!(styled.contains(r#"stroke-dasharray="10,6""#));
+        assert!(styled.contains(r#"stroke-dasharray="6,4""#));
+        assert!(
+            write_multi_line_chart_styled_svg(&dir.join("bad_len.svg"), "Bad", "x", "y", &[], &[])
+                .is_err()
+        );
+
         let bad_svg = dir.join("should_not_exist.svg");
         let bad_png = dir.join("should_not_exist.png");
         assert!(write_line_chart_svg(&bad_svg, "Bad", "x", "y", &[]).is_err());
@@ -749,5 +837,42 @@ mod tests {
         assert!(breeding_svg.contains(r#"height="490""#));
 
         fs::remove_dir_all(&dir).expect("cleanup legend temp dir");
+    }
+
+    #[test]
+    fn styled_dashed_reference_line_suppresses_markers() {
+        let dir = crate::unique_temp_dir("charts_ref");
+        let dense: Vec<(f64, f64)> = (0..40)
+            .map(|i| {
+                let t = cast::usize_to_f64(i) * 0.25;
+                (t, (t * 0.4).sin())
+            })
+            .collect();
+        let ref_path = dir.join("styled_ref.svg");
+        write_multi_line_chart_styled_svg(
+            &ref_path,
+            "Dense With Reference Line",
+            "t [ms]",
+            "rho [pcm]",
+            &[
+                LineSeriesSpec {
+                    label: "rho(t)",
+                    color: "#1d4ed8",
+                    points: &dense,
+                },
+                LineSeriesSpec {
+                    label: "1.00 beta_eff",
+                    color: "#dc2626",
+                    points: &[(0.0, 0.5), (9.75, 0.5)],
+                },
+            ],
+            &[false, true],
+        )
+        .expect("styled ref svg render");
+        let styled_ref = fs::read_to_string(&ref_path).expect("read styled ref svg");
+        assert!(styled_ref.contains(r#"stroke-dasharray="10,6""#));
+        assert!(styled_ref.contains(r#"stroke-dasharray="6,4""#));
+        assert!(!styled_ref.contains("<circle"));
+        fs::remove_dir_all(&dir).expect("cleanup ref temp dir");
     }
 }

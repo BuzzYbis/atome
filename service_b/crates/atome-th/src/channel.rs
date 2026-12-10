@@ -8,6 +8,25 @@ use atome_kernel::closures::{ct_coeffs_f64, ct_regime_bounds_f64, ct_turb_re_exp
 use atome_kernel::tdma::solve_tdma_f64;
 use rayon::prelude::*;
 
+/// Minimum channel count for channel-parallel Rayon regions. Below it, fork-join latency and
+/// worker wake-ups cost more than the per-channel work (M6 transient fixture: 4 channels ran
+/// faster single-threaded; the 20-channel TH demo runs ~2.7x faster in parallel).
+pub(crate) const PAR_MIN_CHANNELS: usize = 8;
+
+/// Maps `f` over channels `0..n_ch` in canonical order, in parallel only when `n_ch` reaches
+/// [`PAR_MIN_CHANNELS`]. The collected results are identical either way.
+pub(crate) fn map_channels<T, F>(n_ch: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync + Send,
+{
+    if n_ch >= PAR_MIN_CHANNELS {
+        (0..n_ch).into_par_iter().map(f).collect()
+    } else {
+        (0..n_ch).map(f).collect()
+    }
+}
+
 use crate::CoolantEos;
 use crate::eos::SodiumFinkLeibowitz;
 use crate::materials::BundleGeometry;
@@ -194,6 +213,7 @@ fn assemble_channel_enthalpy_system(
     h_plenum_in: f64,
     mdot_kg_s: f64,
     transient_prev: Option<(&[f64], f64)>,
+    robin_wall: Option<(&[f64], &[f64])>,
     d_ax: &mut [f64],
     rhs: &mut [f64],
     a: &mut [f64],
@@ -233,8 +253,12 @@ fn assemble_channel_enthalpy_system(
         } else {
             0.0
         };
-        // Residual of eq:na-fvm: R_j = storage + adv - cond_top + cond_bot - q_net = 0.
-        let r_j = cap_rate + adv - cond_top + cond_bot - q_net_w[j];
+        let (robin_res, robin_diag) = match robin_wall {
+            Some((t_ref, u_wall)) => (u_wall[j] * (t_cur[j] - t_ref[j]), u_wall[j] / cp_cur[j]),
+            None => (0.0, 0.0),
+        };
+        // Residual of eq:na-fvm: R_j = storage + adv - cond_top + cond_bot - q_net + robin_res = 0.
+        let r_j = cap_rate + adv - cond_top + cond_bot - q_net_w[j] + robin_res;
         rhs[j] = -r_j;
         max_res = max_res.max(r_j.abs());
 
@@ -254,7 +278,7 @@ fn assemble_channel_enthalpy_system(
         } else {
             0.0
         };
-        b[j] = cap_diag + abs_mdot + (d_bot + d_top) / cp_cur[j];
+        b[j] = cap_diag + abs_mdot + (d_bot + d_top) / cp_cur[j] + robin_diag;
     }
     max_res
 }
@@ -285,6 +309,80 @@ pub fn solve_channel_enthalpy(
     transient_prev: Option<(&[f64], f64)>,
     tol_rel: f64,
 ) -> Result<ChannelEnergySolution, SolverErr> {
+    solve_channel_enthalpy_impl(
+        hyd,
+        *eos,
+        mdot_kg_s,
+        t_in_k,
+        p_ref_pa,
+        q_wall_w,
+        q_iwf_w,
+        transient_prev,
+        None,
+        tol_rel,
+    )
+}
+
+fn validate_robin_wall(n_z: usize, robin_wall: Option<(&[f64], &[f64])>) -> Result<(), SolverErr> {
+    if let Some((t_ref, u_wall)) = robin_wall
+        && (t_ref.len() != n_z
+            || u_wall.len() != n_z
+            || t_ref.iter().any(|v| !v.is_finite())
+            || u_wall.iter().any(|v| !v.is_finite() || *v < 0.0))
+    {
+        return Err(SolverErr::InvalidInput(
+            "invalid robin_wall slice lengths or negative/non-finite wall conductance".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "coupled Schur-complement transient enthalpy solver requires Robin wall linearization slices"
+)]
+pub(crate) fn solve_channel_enthalpy_robin(
+    hyd: &ChannelHydraulics,
+    eos: SodiumFinkLeibowitz,
+    mdot_kg_s: f64,
+    t_in_k: f64,
+    p_ref_pa: f64,
+    q_wall_w: &[f64],
+    q_iwf_w: &[f64],
+    transient_prev: Option<(&[f64], f64)>,
+    robin_wall: Option<(&[f64], &[f64])>,
+    tol_rel: f64,
+) -> Result<ChannelEnergySolution, SolverErr> {
+    solve_channel_enthalpy_impl(
+        hyd,
+        eos,
+        mdot_kg_s,
+        t_in_k,
+        p_ref_pa,
+        q_wall_w,
+        q_iwf_w,
+        transient_prev,
+        robin_wall,
+        tol_rel,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal channel enthalpy solver implementation with optional transient and Robin wall terms"
+)]
+fn solve_channel_enthalpy_impl(
+    hyd: &ChannelHydraulics,
+    eos: SodiumFinkLeibowitz,
+    mdot_kg_s: f64,
+    t_in_k: f64,
+    p_ref_pa: f64,
+    q_wall_w: &[f64],
+    q_iwf_w: &[f64],
+    transient_prev: Option<(&[f64], f64)>,
+    robin_wall: Option<(&[f64], &[f64])>,
+    tol_rel: f64,
+) -> Result<ChannelEnergySolution, SolverErr> {
     let n_z = hyd.n_axial();
     validate_channel_enthalpy_inputs(
         n_z,
@@ -295,6 +393,7 @@ pub fn solve_channel_enthalpy(
         q_iwf_w,
         transient_prev,
     )?;
+    validate_robin_wall(n_z, robin_wall)?;
 
     let p_ref = Pascal::new(p_ref_pa);
     let h_plenum_in = eos.enthalpy_from_tp(Kelvin::new(t_in_k), p_ref)?.get();
@@ -307,6 +406,9 @@ pub fn solve_channel_enthalpy(
         let qn = q_wall_w[j] - q_iwf_w[j];
         q_net_w.push(qn);
         scale_w = scale_w.max(qn.abs());
+        if let Some((t_ref, u_wall)) = robin_wall {
+            scale_w = scale_w.max(0.5 * u_wall[j] * t_ref[j].abs());
+        }
     }
     scale_w = scale_w.max(1.0);
 
@@ -328,7 +430,7 @@ pub fn solve_channel_enthalpy(
 
     let mut converged = false;
     for _iter in 0..48 {
-        eval_channel_thermo_state(*eos, p_ref, &h_cur, &mut st)?;
+        eval_channel_thermo_state(eos, p_ref, &h_cur, &mut st)?;
         let max_res = assemble_channel_enthalpy_system(
             hyd,
             &h_cur,
@@ -340,6 +442,7 @@ pub fn solve_channel_enthalpy(
             h_plenum_in,
             mdot_kg_s,
             transient_prev,
+            robin_wall,
             &mut d_ax,
             &mut rhs,
             &mut a,
@@ -379,7 +482,7 @@ pub fn solve_channel_enthalpy(
             max_dh = max_dh.max((alpha * dh[j]).abs());
         }
         if max_dh <= tol_rel * 1.0e-2 && max_res <= tol_rel * 10.0 * scale_w {
-            eval_channel_thermo_state(*eos, p_ref, &h_cur, &mut st)?;
+            eval_channel_thermo_state(eos, p_ref, &h_cur, &mut st)?;
             converged = true;
             break;
         }
@@ -935,16 +1038,9 @@ fn solve_common_plenum_flow_split(
 
     let eval_core_sum_and_deriv =
         |dp: f64, last_m: &[f64]| -> Result<(f64, f64, Vec<f64>), SolverErr> {
-            let results: Vec<Result<(f64, f64), SolverErr>> = if n_ch >= 4 {
-                (0..n_ch)
-                    .into_par_iter()
-                    .map(|c| solve_channel_mdot_for_dp_cached(&caches[c], dp, last_m[c]))
-                    .collect()
-            } else {
-                (0..n_ch)
-                    .map(|c| solve_channel_mdot_for_dp_cached(&caches[c], dp, last_m[c]))
-                    .collect()
-            };
+            let results: Vec<Result<(f64, f64), SolverErr>> = map_channels(n_ch, |c| {
+                solve_channel_mdot_for_dp_cached(&caches[c], dp, last_m[c])
+            });
             let mut m_vec = Vec::with_capacity(n_ch);
             let mut sum_m = 0.0_f64;
             let mut sum_dm_ddp = 0.0_f64;

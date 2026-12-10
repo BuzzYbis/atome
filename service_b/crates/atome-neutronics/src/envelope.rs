@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use atome_data::{Bsr2x2MatrixF64, SolverErr};
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
+use atome_kernel::perm::invert_permutation;
+use atome_kernel::prefix::envelope_row_ptr;
 
 use crate::krylov::{cholesky_2x2_spd, mat2_mul_transpose};
 
@@ -271,6 +273,9 @@ fn factor_envelope_parallel(
 }
 
 /// Exact 2x2 block envelope Cholesky factor `P A P^T = L L^T` (row-oriented skyline storage).
+///
+/// Structural invariants are machine-checked at construction: `perm` is a bijection (Creusot
+/// `C15`) and `(first, row_ptr)` is a valid envelope layout (Creusot `C16`).
 #[derive(Clone, Debug)]
 pub struct BlockEnvelopeCholesky {
     nc: usize,
@@ -412,6 +417,41 @@ fn envelope_profile(
     (first, total)
 }
 
+/// Pattern-only cost of the envelope factor [`BlockEnvelopeCholesky::try_build`] would build:
+/// `(strict-lower envelope blocks, factor block multiply-adds, admissible)` under the better of
+/// the natural and reverse Cuthill-McKee orderings. `admissible` repeats the size and mean-width
+/// gates of `try_build`.
+///
+/// # Errors
+/// Returns [`SolverErr`] if the RCM ordering fails `C15` validation.
+pub(crate) fn envelope_estimate(
+    nc: usize,
+    indptr: &[u32],
+    indices: &[u32],
+) -> Result<(usize, usize, bool), SolverErr> {
+    let natural: Vec<usize> = (0..nc).collect();
+    let (first_nat, env_nat) = envelope_profile(&natural, &natural, indptr, indices);
+    let rcm = reverse_cuthill_mckee(nc, indptr, indices);
+    let rcm_inv = invert_permutation(&rcm)?;
+    let (first_rcm, env_rcm) = envelope_profile(&rcm, &rcm_inv, indptr, indices);
+    let (first, env) = if env_rcm < env_nat {
+        (first_rcm, env_rcm)
+    } else {
+        (first_nat, env_nat)
+    };
+    // Row `i`, column `j` in `first[i]..i` costs a dot product over `max(first[i], first[j])..j`;
+    // the diagonal block costs `i - first[i]` more block products.
+    let mut macs = 0_usize;
+    for (i, &fi) in first.iter().enumerate() {
+        for (j, &fj) in first.iter().enumerate().take(i).skip(fi) {
+            macs += j - fi.max(fj);
+        }
+        macs += i - fi;
+    }
+    let admissible = nc > 0 && nc <= ENVELOPE_MAX_CELLS && env <= ENVELOPE_MAX_MEAN_WIDTH * nc;
+    Ok((env, macs, admissible))
+}
+
 impl BlockEnvelopeCholesky {
     /// Attempts an exact envelope factorization of the (pre-validated, structurally symmetric) SPD
     /// matrix `mat`. Returns `Ok(None)` when the mesh is too large, the envelope too wide, or a
@@ -427,10 +467,8 @@ impl BlockEnvelopeCholesky {
         let natural: Vec<usize> = (0..nc).collect();
         let (first_nat, env_nat) = envelope_profile(&natural, &natural, &mat.indptr, &mat.indices);
         let rcm = reverse_cuthill_mckee(nc, &mat.indptr, &mat.indices);
-        let mut rcm_inv = vec![0usize; nc];
-        for (new, &old) in rcm.iter().enumerate() {
-            rcm_inv[old] = new;
-        }
+        // C15: the ordering must be a bijection before any row is gathered through it.
+        let rcm_inv = invert_permutation(&rcm)?;
         let (first_rcm, env_rcm) = envelope_profile(&rcm, &rcm_inv, &mat.indptr, &mat.indices);
         let (perm, inv, first, env) = if env_rcm < env_nat {
             (rcm, rcm_inv, first_rcm, env_rcm)
@@ -441,13 +479,9 @@ impl BlockEnvelopeCholesky {
             return Ok(None);
         }
 
-        let mut row_ptr = Vec::with_capacity(nc + 1);
-        let mut acc = 0usize;
-        row_ptr.push(0);
-        for (i, &fi) in first.iter().enumerate() {
-            acc += i - fi;
-            row_ptr.push(acc);
-        }
+        // C16: `first[i] <= i` and `row_ptr[i + 1] - row_ptr[i] == i - first[i]`, so every factor
+        // segment is exactly as long as the `first[i]..i` window it is zipped with.
+        let row_ptr = envelope_row_ptr(&first)?;
         let lay = EnvelopeLayout {
             mat,
             perm: &perm,
@@ -463,6 +497,11 @@ impl BlockEnvelopeCholesky {
         let Some((blocks, diag_inv)) = factored else {
             return Ok(None);
         };
+        if blocks.len() != row_ptr[nc] || diag_inv.len() != nc {
+            return Err(SolverErr::InvalidInput(
+                "envelope factor storage does not match its C16 layout".to_string(),
+            ));
+        }
 
         let perm_u32 = perm
             .iter()

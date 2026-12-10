@@ -45,8 +45,8 @@
     <line x1="76.00" y1="128.33" x2="740.00" y2="128.33" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
     <line x1="70.00" y1="128.33" x2="76.00" y2="128.33" stroke="#0f172a" stroke-width="1.2"/>
     <text x="64.00" y="128.33" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">2</text>
-    <polyline points="76.00,101.55 170.86,144.79 265.71,186.57 360.57,239.25 455.43,300.80 550.29,371.73 645.14,412.45" fill="none" stroke="#2563eb" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
-    <polyline points="76.00,101.55 170.86,144.79 265.71,183.19 360.57,217.97 455.43,252.94 550.29,288.07 645.14,323.27 740.00,358.51" fill="none" stroke="#dc2626" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="76.00,101.55 170.86,144.79 265.71,186.57 360.57,239.25 455.43,300.80 550.29,371.73 645.14,412.45" fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="76.00,101.55 170.86,144.79 265.71,183.19 360.57,217.97 455.43,252.94 550.29,288.07 645.14,323.27 740.00,358.51" fill="none" stroke="#dc2626" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
     <rect x="76.00" y="86.00" width="664.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
     <circle cx="76.00" cy="101.55" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
     <circle cx="170.86" cy="144.79" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
