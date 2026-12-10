@@ -553,13 +553,13 @@ On a 7-hex `Tri(1)` heterogeneous 3D core (`MOX` driver, upper/lower blankets, a
 
 #figure(
   block[
-    #set text(size: 8.3pt)
-    #set table(inset: (x: 4.5pt, y: 4.2pt))
+    #set text(size: 7.7pt)
+    #set table(inset: (x: 3.2pt, y: 4.0pt))
     #table(
-      columns: (0.65fr, 0.72fr, 0.95fr, 0.95fr, 0.90fr, 0.90fr, 0.78fr, 0.92fr, 0.92fr, 0.78fr),
+      columns: (0.48fr, 0.56fr, 1.08fr, 1.08fr, 0.98fr, 0.98fr, 0.78fr, 0.98fr, 0.98fr, 0.78fr),
       align: (right, right, right, right, right, right, right, right, right, right),
       table.header(
-        [*$N_z^"act"$*], [*Cells*], [*`FVM` #keff*], [*`NEM` #keff*], [*`FVM` ax. (pcm)*], [*`NEM` ax. (pcm)*], [*Ax. Red.*], [*`FVM` Tri3 (pcm)*], [*`NEM` Tri3 (pcm)*], [*Tri3 Red.*],
+        [*$N_z^"act"$*], [*Cells*], [*`FVM` #keff*], [*`NEM` #keff*], [*`FVM` ax. (pcm)*], [*`NEM` ax. (pcm)*], [*Ax. Red. ($times$)*], [*`FVM` Tri3 (pcm)*], [*`NEM` Tri3 (pcm)*], [*Tri3 Red. ($times$)*],
       ),
       ..for i in range(1, m7b-conv-rows.len()) {
         let r = m7b-conv-rows.at(i)
@@ -570,10 +570,10 @@ On a 7-hex `Tri(1)` heterogeneous 3D core (`MOX` driver, upper/lower blankets, a
           [#sci(r.at(4), sig: 7)],
           [#sci(r.at(5), sig: 4)],
           [#sci(r.at(6), sig: 4)],
-          [#sci(r.at(7), sig: 3)$times$],
+          [#sci(r.at(7), sig: 3)],
           [#sci(r.at(8), sig: 4)],
           [#sci(r.at(9), sig: 4)],
-          [#sci(r.at(10), sig: 3)$times$],
+          [#sci(r.at(10), sig: 3)],
         )
       },
     )
@@ -583,32 +583,32 @@ On a 7-hex `Tri(1)` heterogeneous 3D core (`MOX` driver, upper/lower blankets, a
 
 == `1G` & `2G` `odCMFD` Acceleration on `2G` and `33G` `ECCO-33` Cores
 
-Pairing fine-group #SP3 transport sweeps with 1-group (`1G-CMFD`) or 2-group (`2G-CMFD`, `fast_split = 11` on `ECCO-33`) coarse-mesh finite-difference acceleration preserves exact fixed-point eigenvalues ($abs(Delta #keff) < 1.0 times 10^(-8)$) while cutting fine transport sweeps by $2.94 times$--$6.50 times$ and delivering up to $#sci(m7b-cmfd-rows.at(5).at(11), sig: 3) times$ pure-solver CPU speedup on the 33-group `ECCO-33` core (@tab:m7b-cmfd, @fig:m7b-conv-cmfd).
+Pairing fine-group #SP3 transport sweeps with 1-group (`1G-CMFD`) or 2-group (`2G-CMFD`, `fast_split = 11` on `ECCO-33`) coarse-mesh finite-difference acceleration preserves exact fixed-point eigenvalues ($abs(Delta #keff) < 1.0 times 10^(-8)$) while cutting fine transport sweeps by a factor of `2.94`--`6.50` and delivering up to a $#sci(m7b-cmfd-rows.at(5).at(11), sig: 3)$fold pure-solver CPU speedup on the 33-group `ECCO-33` core (@tab:m7b-cmfd, @fig:m7b-conv-cmfd).
 
 #figure(
   block[
-    #set text(size: 8.3pt)
-    #set table(inset: (x: 4.5pt, y: 4.2pt))
+    #set text(size: 7.5pt)
+    #set table(inset: (x: 3.0pt, y: 4.0pt))
     #table(
-      columns: (1.05fr, 0.55fr, 0.65fr, 0.90fr, 1.05fr, 0.90fr, 0.85fr, 0.72fr, 0.72fr, 0.82fr, 0.72fr),
+      columns: (1.05fr, 0.36fr, 0.56fr, 0.88fr, 1.12fr, 0.96fr, 0.94fr, 0.62fr, 0.68fr, 0.86fr, 0.70fr),
       align: (left, right, right, left, right, right, right, right, right, right, right),
       table.header(
-        [*Case*], [*$G$*], [*Cells*], [*Solver*], [*#keff*], [*$abs(Delta #keff)$*], [*#Phi $L_2$*], [*Sweeps*], [*Red.*], [*Wall (ms)*], [*Speedup*],
+        [*Case*], [*$G$*], [*Cells*], [*Solver*], [*#keff*], [*$abs(Delta #keff)$*], [*#Phi $L_2$*], [*Sweeps*], [*Red. ($times$)*], [*Wall (ms)*], [*Speedup ($times$)*],
       ),
       ..for i in range(1, m7b-cmfd-rows.len()) {
         let r = m7b-cmfd-rows.at(i)
         (
-          [`#r.at(0)`],
+          [#raw(r.at(0))],
           [#r.at(1)],
           [#r.at(2)],
-          [`#r.at(3)`],
+          [#raw(r.at(3))],
           [#sci(r.at(4), sig: 7)],
           [#sci(r.at(5), sig: 3)],
           [#sci(r.at(6), sig: 3)],
           [#r.at(8)],
-          [#sci(r.at(9), sig: 3)$times$],
+          [#sci(r.at(9), sig: 3)],
           [#sci(r.at(10), sig: 3)],
-          [#sci(r.at(11), sig: 3)$times$],
+          [#sci(r.at(11), sig: 3)],
         )
       },
     )
@@ -638,7 +638,7 @@ Re-running the canonical 919-assembly Superphénix Start-Up core (`Conf1` ARO an
     table.header([*Observable*], [*Value*], [*Solver / Gate*]),
     [Superphénix 3D mesh (SAs / cells / axial)], [#m7b-summary.at(0) / #m7b-summary.at(1) / #m7b-summary.at(2)], [Canonical 919-hex `2.00 m` stack],
     [`Conf1` ARO #keff (`FVM` / `1G-CMFD` / `NEM`)], [#sci(m7b-summary.at(3), sig: 7) / #sci(m7b-summary.at(5), sig: 7) / #sci(m7b-summary.at(7), sig: 7)], [`1G-CMFD` $abs(Delta #keff) = #sci(m7b-summary.at(11), sig: 3) thin "pcm"$],
-    [`Conf2` 40% `SCP` #keff (`FVM` / `1G-CMFD` / `NEM`)], [#sci(m7b-summary.at(4), sig: 7) / #sci(m7b-summary.at(6), sig: 7) / #sci(m7b-summary.at(8), sig: 7)], [Consistent `-989` to `-1015 pcm` insertion],
+    [`Conf2` 40% `SCP` #keff (`FVM` / `1G-CMFD` / `NEM`)], [#sci(m7b-summary.at(4), sig: 7) / #sci(m7b-summary.at(6), sig: 7) / #sci(m7b-summary.at(8), sig: 7)], [Consistent `-909` to `-1025 pcm` $Delta rho$],
     [Discrete adjoint mismatch (`FVM` / `NEM`, pcm)], [#sci(m7b-summary.at(9), sig: 3) / #sci(m7b-summary.at(10), sig: 3)], [Gate $< 1.0 times 10^(-6) thin "pcm"$],
     [Kinetics #beff (`FVM` / `NEM`, pcm)], [#sci(m7b-summary.at(12), sig: 4) / #sci(m7b-summary.at(13), sig: 4)], [Adjoint-weighted bilinear functional],
     [Assembly power diff `NEM` vs. `FVM` (max / `RMS`)], [#sci(m7b-summary.at(17), sig: 3)% / #sci(m7b-summary.at(18), sig: 3)%], [583 fueled SAs (`Conf1` ARO)],

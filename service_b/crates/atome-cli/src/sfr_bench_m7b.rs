@@ -1658,6 +1658,79 @@ fn write_m7b_summary_csv(out_dir: &Path, r: &SpxM7bResult) -> Result<(), String>
     .map_err(|e| format!("m7b summary row: {e}"))
 }
 
+struct CuspingStepCtx<'a> {
+    bundle: &'a NuclearDataBundle,
+    map: &'a CoreMap,
+    ax_kinds: &'a [AxialZoneKind],
+    lut: SpxRegionIndices,
+    mesh: &'a HexZMesh,
+    xs_unrod: &'a MacroXsField,
+    xs_rodded: &'a MacroXsField,
+    ref_fwd: &'a FluxVec,
+    ref_adj: &'a FluxVec,
+    k_ref: f64,
+    rho_na: f64,
+    fvm: &'a FvmNeutronicsSolver,
+    tol: &'a EigenTol,
+}
+
+type CuspingCsvRow = (usize, f64, f64, f64, f64, f64);
+
+fn eval_cusping_step(
+    ctx: &CuspingStepCtx<'_>,
+    pct: usize,
+    prev_stair: &mut (FluxVec, f64),
+    prev_smooth: &mut (FluxVec, f64),
+) -> Result<CuspingCsvRow, String> {
+    let cph = ctx.mesh.base_2d().cells_per_hex();
+    let ins = usize_to_f64(pct) / 100.0;
+    let regs_snap = build_core_regions_3d(ctx.map, ctx.ax_kinds, cph, ins, ins, 0.0, ctx.lut)
+        .map_err(|e| format!("cusp snap regs: {e:?}"))?;
+    let xs_snap = pack_iso_spx_xs(
+        ctx.bundle, ctx.lut, ctx.mesh, &regs_snap, 900.0, 720.0, ctx.rho_na,
+    )?;
+    let op_snap = ctx
+        .fvm
+        .assemble_system(ctx.mesh, &xs_snap)
+        .map_err(|e| format!("cusp snap asm {pct}%: {e:?}"))?;
+    let sol_snap = ctx
+        .fvm
+        .solve_eigenvalue_with_guess(&op_snap, ctx.tol, Some((&prev_stair.0, prev_stair.1)))
+        .map_err(|e| format!("cusp snap solve {pct}%: {e:?}"))?;
+    let rho_stair = ((sol_snap.keff - ctx.k_ref) / (sol_snap.keff * ctx.k_ref)) * 1.0e5;
+    *prev_stair = (sol_snap.flux, sol_snap.keff);
+
+    let weights = build_core_rod_weights_3d(ctx.map, ctx.ax_kinds, cph, ins, ins, 0.0)
+        .map_err(|e| format!("cusp rod weights {pct}%: {e:?}"))?;
+    let xs_smooth = blend_partial_rod_macro_xs(
+        ctx.xs_unrod,
+        ctx.xs_rodded,
+        &weights.cell_rodded_frac,
+        Some((ctx.ref_fwd, ctx.ref_adj)),
+        Some(ctx.mesh),
+    )
+    .map_err(|e| format!("cusp blend {pct}%: {e:?}"))?;
+    let op_smooth = ctx
+        .fvm
+        .assemble_system(ctx.mesh, &xs_smooth)
+        .map_err(|e| format!("cusp smooth asm {pct}%: {e:?}"))?;
+    let sol_smooth = ctx
+        .fvm
+        .solve_eigenvalue_with_guess(&op_smooth, ctx.tol, Some((&prev_smooth.0, prev_smooth.1)))
+        .map_err(|e| format!("cusp smooth solve {pct}%: {e:?}"))?;
+    let rho_smooth = ((sol_smooth.keff - ctx.k_ref) / (sol_smooth.keff * ctx.k_ref)) * 1.0e5;
+    *prev_smooth = (sol_smooth.flux, sol_smooth.keff);
+
+    Ok((
+        pct,
+        sol_snap.keff,
+        rho_stair,
+        sol_smooth.keff,
+        rho_smooth,
+        (rho_stair - rho_smooth).abs(),
+    ))
+}
+
 fn run_m7b_cusping_scurve(out_dir: &Path, fast: bool) -> Result<(f64, f64), String> {
     let bundle = build_builtin_spx_v15_bundle()?;
     let full_map = if Path::new("data/core_maps/superphenix_919.json").exists() {
@@ -1724,57 +1797,32 @@ fn run_m7b_cusping_scurve(out_dir: &Path, fast: bool) -> Result<(f64, f64), Stri
         (0..=20).map(|i| i * 5).collect()
     };
 
+    let ctx = CuspingStepCtx {
+        bundle: &bundle,
+        map: &map,
+        ax_kinds: &ax_kinds,
+        lut,
+        mesh: &mesh,
+        xs_unrod: &xs_unrod,
+        xs_rodded: &xs_rodded,
+        ref_fwd: &ref_fwd.flux,
+        ref_adj: &ref_adj.flux,
+        k_ref: ref_fwd.keff,
+        rho_na,
+        fvm: &fvm,
+        tol: &tol,
+    };
     let mut stair_pts = Vec::with_capacity(steps_pct.len());
     let mut smooth_pts = Vec::with_capacity(steps_pct.len());
     let mut csv_rows = Vec::with_capacity(steps_pct.len());
     let mut prev_stair = (ref_fwd.flux.clone(), ref_fwd.keff);
     let mut prev_smooth = (ref_fwd.flux.clone(), ref_fwd.keff);
-
     for &pct in &steps_pct {
-        let ins = usize_to_f64(pct) / 100.0;
-        let regs_snap = build_core_regions_3d(&map, &ax_kinds, cph, ins, ins, 0.0, lut)
-            .map_err(|e| format!("cusp snap regs: {e:?}"))?;
-        let xs_snap = pack_iso_spx_xs(&bundle, lut, &mesh, &regs_snap, 900.0, 720.0, rho_na)?;
-        let op_snap = fvm
-            .assemble_system(&mesh, &xs_snap)
-            .map_err(|e| format!("cusp snap asm {pct}%: {e:?}"))?;
-        let sol_snap = fvm
-            .solve_eigenvalue_with_guess(&op_snap, &tol, Some((&prev_stair.0, prev_stair.1)))
-            .map_err(|e| format!("cusp snap solve {pct}%: {e:?}"))?;
-        let rho_stair = ((sol_snap.keff - ref_fwd.keff) / (sol_snap.keff * ref_fwd.keff)) * 1.0e5;
-        prev_stair = (sol_snap.flux, sol_snap.keff);
-
-        let weights = build_core_rod_weights_3d(&map, &ax_kinds, cph, ins, ins, 0.0)
-            .map_err(|e| format!("cusp rod weights {pct}%: {e:?}"))?;
-        let xs_smooth = blend_partial_rod_macro_xs(
-            &xs_unrod,
-            &xs_rodded,
-            &weights.cell_rodded_frac,
-            Some((&ref_fwd.flux, &ref_adj.flux)),
-            Some(&mesh),
-        )
-        .map_err(|e| format!("cusp blend {pct}%: {e:?}"))?;
-        let op_smooth = fvm
-            .assemble_system(&mesh, &xs_smooth)
-            .map_err(|e| format!("cusp smooth asm {pct}%: {e:?}"))?;
-        let sol_smooth = fvm
-            .solve_eigenvalue_with_guess(&op_smooth, &tol, Some((&prev_smooth.0, prev_smooth.1)))
-            .map_err(|e| format!("cusp smooth solve {pct}%: {e:?}"))?;
-        let rho_smooth =
-            ((sol_smooth.keff - ref_fwd.keff) / (sol_smooth.keff * ref_fwd.keff)) * 1.0e5;
-        prev_smooth = (sol_smooth.flux, sol_smooth.keff);
-
+        let row = eval_cusping_step(&ctx, pct, &mut prev_stair, &mut prev_smooth)?;
         let x = usize_to_f64(pct);
-        stair_pts.push((x, rho_stair));
-        smooth_pts.push((x, rho_smooth));
-        csv_rows.push((
-            pct,
-            sol_snap.keff,
-            rho_stair,
-            sol_smooth.keff,
-            rho_smooth,
-            (rho_stair - rho_smooth).abs(),
-        ));
+        stair_pts.push((x, row.2));
+        smooth_pts.push((x, row.4));
+        csv_rows.push(row);
     }
 
     write_cusping_artifacts(out_dir, &csv_rows, &stair_pts, &smooth_pts)?;
