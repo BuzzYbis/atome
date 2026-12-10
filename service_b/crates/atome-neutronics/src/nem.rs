@@ -13,6 +13,7 @@ use atome_kernel::csr::csr_row_range;
 use atome_kernel::marshak::{
     b11_f64, b12_f64, b21_f64, b22_f64, marshak_p1_robin_f64, marshak_surface_matrix_f64,
 };
+use atome_kernel::nodal::{prism_face_slot, tri_in_hex_neighbor};
 use atome_kernel::tdma::solve_tdma_f64;
 use atome_kernel::transpose::reverse_group_index;
 use atome_kernel::wielandt::{
@@ -774,8 +775,32 @@ fn build_side_topo(
     }
 }
 
+fn validate_nodal_prism_and_tri_slots(cell_faces: &[Vec<CellFaceRef>]) -> Result<(), SolverErr> {
+    for (cell, c_faces) in cell_faces.iter().enumerate() {
+        if c_faces.len() == 5 {
+            for local_face in 0..c_faces.len() {
+                let _slot = prism_face_slot(cell, local_face).ok_or_else(|| {
+                    SolverErr::InvalidInput(format!(
+                        "C24 prism_face_slot overflow at cell {cell}, face {local_face}"
+                    ))
+                })?;
+            }
+            let tri = cell % 6;
+            let has_both = tri_in_hex_neighbor(tri, 0).is_some()
+                && tri_in_hex_neighbor(tri, 1).is_some()
+                && tri_in_hex_neighbor(tri, 2).is_none();
+            if !has_both {
+                return Err(SolverErr::InvalidInput(format!(
+                    "C24 tri_in_hex_neighbor invariant failed at tri {tri}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl NemMeshTopo {
-    fn build(mesh: &dyn GeometryEngine) -> Self {
+    fn build(mesh: &dyn GeometryEngine) -> Result<Self, SolverErr> {
         let nc = mesh.num_cells();
         let centroids = mesh.cell_centroids();
         let faces = mesh.faces();
@@ -876,12 +901,13 @@ impl NemMeshTopo {
             }
         }
 
-        Self {
+        validate_nodal_prism_and_tri_slots(&cell_faces)?;
+        Ok(Self {
             cell_faces,
             owner_side,
             neighbor_side,
             has_axial_faces,
-        }
+        })
     }
 }
 
@@ -2660,7 +2686,7 @@ impl TrigonalNemSolver {
         self.validate_inputs(mesh, xs, tol)?;
         let pattern = MeshSparsityPattern::build(mesh)?;
         let slots = NemSparsitySlots::from_pattern(&pattern, mesh.faces())?;
-        let topo = NemMeshTopo::build(mesh);
+        let topo = NemMeshTopo::build(mesh)?;
         let ng = xs.n_groups;
         let nc = mesh.num_cells();
 

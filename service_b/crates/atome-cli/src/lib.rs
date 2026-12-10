@@ -55,11 +55,13 @@ mod profile;
 mod profile_kernels;
 mod profile_os;
 mod sfr_bench;
+mod sfr_bench_m7b;
 mod sfr_bench_suite;
 mod transient_cli;
 
 pub(crate) use profile::build_deplete_prof_mesh as build_deplete_rz_mesh;
 pub use sfr_bench::{SpxBenchOpts, run_spx_bench};
+pub use sfr_bench_m7b::{M7bBenchSummary, run_m7b_bench};
 pub use sfr_bench_suite::{run_m7a_scorecard, run_oecd_sfr_bench, run_phenix_crw_bench};
 pub use transient_cli::{run_kgh_bench, run_transient_demo};
 
@@ -3001,6 +3003,7 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     let trans_dir = out_dir.join("transient_demo");
     let kgh_dir = out_dir.join("kgh_bench");
     let m7a_dir = out_dir.join("m7a_scorecard");
+    let m7b_dir = out_dir.join("m7b_validation");
 
     run_viz_demo(&viz_dir)?;
     run_solve_eigen_demo(&eig_dir)?;
@@ -3009,6 +3012,7 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     run_transient_demo(&trans_dir)?;
     run_kgh_bench(&kgh_dir)?;
     run_m7a_scorecard(&m7a_dir, &SpxBenchOpts::default())?;
+    run_m7b_bench(&m7b_dir, false)?;
 
     strip_non_report_artifacts(&viz_dir)?;
     strip_non_report_artifacts(&eig_dir)?;
@@ -3017,6 +3021,7 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     strip_non_report_artifacts(&trans_dir)?;
     strip_non_report_artifacts(&kgh_dir)?;
     strip_non_report_artifacts(&m7a_dir.join("spx_startup"))?;
+    strip_non_report_artifacts(&m7b_dir)?;
     Ok(())
 }
 
@@ -3183,9 +3188,38 @@ pub fn run() -> ExitCode {
         "emit-core-map" | "spx-bench" | "oecd-sfr-bench" | "phenix-crw-bench" | "m7a-scorecard" => {
             sfr_bench_suite::dispatch_m7a_command(cmd, &args)
         }
+        "m7b-bench" => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("usage: atome-cli m7b-bench <out_dir> [--fast]");
+                return ExitCode::from(2);
+            };
+            let fast = args.iter().skip(3).any(|a| a == "--fast");
+            match run_m7b_bench(Path::new(dir), fast) {
+                Ok(s) => {
+                    println!(
+                        "m7b-bench ok: conv_ax_red={:.2}x ecco33_1g={:.2}x/{:.2}x ecco33_2g={:.2}x/{:.2}x spx_nem_k1={:.6} adj_pcm={:.2e} max_dp={:.3}% cusp_worth={:.1}pcm ({:.2}s)",
+                        s.min_axial_err_reduction_x,
+                        s.ecco33_1g_sweep_red_x,
+                        s.ecco33_1g_speedup_x,
+                        s.ecco33_2g_sweep_red_x,
+                        s.ecco33_2g_speedup_x,
+                        s.spx_nem_k_conf1,
+                        s.spx_nem_adj_mismatch_pcm,
+                        s.spx_max_power_diff_pct,
+                        s.cusping_total_worth_pcm,
+                        s.wall_time_s
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("m7b-bench error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard)"
+                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench)"
             );
             ExitCode::from(2)
         }

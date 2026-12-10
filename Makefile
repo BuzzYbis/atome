@@ -34,7 +34,7 @@ endif
 	fmt fmt-check clippy lint \
 	test-a test-b test creusot creusot-prove kani verify \
 	docs viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos \
-	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard \
+	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench \
 	report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
 	profile-viz profile-eigen profile-deplete profile-th \
@@ -140,6 +140,9 @@ phenix-crw-bench: ## Run M7a Superphenix NRI & Phenix EOL CRW (ACLP on/off) benc
 
 m7a-scorecard: core-map ## Run full M7a benchmark matrix and write SHA-256 scorecard to $(OUT_DIR)/m7a_scorecard
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- m7a-scorecard "$(OUT_DIR)/m7a_scorecard" $(if $(BUNDLE),--bundle "$(BUNDLE)",)
+
+m7b-bench: core-map ## Run M7b Trigonal-Z NEM, 1G/2G odCMFD, 919-SA re-validation & rod-cusping suite into $(OUT_DIR)/m7b_validation
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- m7b-bench "$(OUT_DIR)/m7b_validation"
 
 report-assets: ## Regenerate docs/results SVG/CSV assets for ATOME-REPORT-01
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli -- report-assets "$(RESULTS_DIR)"

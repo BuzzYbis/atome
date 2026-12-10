@@ -8,6 +8,7 @@ use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
 use atome_kernel::marshak::{marshak_p1_robin_f64, marshak_surface_matrix_f64};
+use atome_kernel::nodal::validate_coarse_group_map;
 use atome_kernel::wielandt::{wielandt_shift_f64, wielandt_shift_raise_f64};
 use atome_mesh::{BoundaryCond, FaceKind, GeometryEngine};
 
@@ -114,31 +115,32 @@ impl CoarseGroupMap {
                 "CoarseGroupMap requires n_groups >= 1".to_string(),
             ));
         }
-        match mode {
-            CmfdGroupMode::OneGroup => Ok(Self {
-                n_fine: n_groups,
-                n_coarse: 1,
-                fine_to_coarse: vec![0_usize; n_groups],
-                coarse_bounds: vec![(0, n_groups)],
-            }),
+        let (n_coarse, fine_to_coarse, coarse_bounds) = match mode {
+            CmfdGroupMode::OneGroup => (1_usize, vec![0_usize; n_groups], vec![(0, n_groups)]),
             CmfdGroupMode::TwoGroup { fast_split } => {
                 if n_groups < 2 || fast_split == 0 || fast_split >= n_groups {
                     return Err(SolverErr::InvalidInput(format!(
                         "TwoGroup fast_split={fast_split} must satisfy 1 <= fast_split < n_groups ({n_groups})"
                     )));
                 }
-                let mut fine_to_coarse = Vec::with_capacity(n_groups);
+                let mut map = Vec::with_capacity(n_groups);
                 for g in 0..n_groups {
-                    fine_to_coarse.push(usize::from(g >= fast_split));
+                    map.push(usize::from(g >= fast_split));
                 }
-                Ok(Self {
-                    n_fine: n_groups,
-                    n_coarse: 2,
-                    fine_to_coarse,
-                    coarse_bounds: vec![(0, fast_split), (fast_split, n_groups)],
-                })
+                (2_usize, map, vec![(0, fast_split), (fast_split, n_groups)])
             }
+        };
+        if !validate_coarse_group_map(&fine_to_coarse, n_coarse) {
+            return Err(SolverErr::InvalidInput(
+                "C24 validate_coarse_group_map rejected group collapse".to_string(),
+            ));
         }
+        Ok(Self {
+            n_fine: n_groups,
+            n_coarse,
+            fine_to_coarse,
+            coarse_bounds,
+        })
     }
 }
 

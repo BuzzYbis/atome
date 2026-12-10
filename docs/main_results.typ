@@ -3,14 +3,14 @@
 
 #show: spec-doc.with(
   title: [Simulation Verification & #linebreak() Demonstration Report],
-  subtitle: [Milestones M0--M7a · Hex-Z / RZ #SP3 Transport, Adjoint, CRAM-16 Depletion, Multiphysics, Stiff Transients & 919-SA Full-Core Validation],
+  subtitle: [Milestones M0--M7b · Hex-Z / RZ #SP3 Transport, Trigonal-Z Nodal #SP3, odCMFD, Adjoint, CRAM-16 Depletion, Multiphysics, Stiff Transients & 919-SA Full-Core Validation],
   doc-id: "ATOME-REPORT-01",
   short-title: "Simulation Verification Report",
-  version: "v1.2",
-  metadata-line: [ATOME-REPORT-01 (v1.2) · Live Simulation Outputs (`atome-cli report-assets`)],
+  version: "v1.3",
+  metadata-line: [ATOME-REPORT-01 (v1.3) · Live Simulation Outputs (`atome-cli report-assets`)],
   authors: ("BuzzY_",),
   abstract: [
-    This report presents reproducible vector visualizations and quantitative observables generated directly by the *Atome* core physics solver (`atome-cli`, Milestones `M0`--`M7a`). Every plot and table in Sections 2--7 is compiled directly from pure-Rust SVG/CSV outputs under `docs/results/` covering: (i) 3D Hex-Z and 2D cylindrical `RZ` fixed-source #SP3 transport, (ii) 2-group heterogeneous Hex-Z #SP3 forward criticality, exact discrete adjoint (#keffAdj), kinetics (#beff, #LambdaGen), and $3.0 thin "GW"_"th"$ power density maps, (iii) a 120-EFPD coupled 2-zone MOX core plus depleted $attach("U", tl: 238)$ blanket #SP3 + `CRAM-16` (`IPF`) `LE/QI` depletion and breeding cycle, (iv) coupled multi-channel liquid-sodium thermal-hydraulics (`TDMA` annular/solid pins, Cheng--Todreas + Schad/Lyon--Martinelli closures, Anderson-accelerated steady-state equilibrium), (v) stiff coupled transients (`PCQM` + 3-stage 5th-order `Radau IIA` PRK + 23-group `ANSI/ANS-5.1` decay heat vs. `Direct BDF-2`, 100-step null conservation, calibrated \$1.15 rod ejection) plus the Superphénix `KGH` stationary feedback benchmark, and (vi) Milestone `M7a` Tier 1 (`v1.5`) full-core 919-assembly Superphénix 3D validation (`117,493`-pin power reconstruction, `941` explicit `TDMA` pins, 4-zone `MOX` + 3-zone `RB` graded orificing, exact 1/3 sector parity, 11-point `21-SCP` S-curve, `OECD/NEA` 3-core SFR burnup, Superphénix `-25 pcm` `NRI` macro-step relaxation, and Phénix EOL `CRW` `ACLP` comparison). For a plain-language visual explanation of every diagram, see the companion guide `ATOME-GUIDE-01` (`main_guide.pdf`).
+    This report presents reproducible vector visualizations and quantitative observables generated directly by the *Atome* core physics solver (`atome-cli`, Milestones `M0`--`M7b`). Every plot and table in Sections 2--8 is compiled directly from pure-Rust SVG/CSV outputs under `docs/results/` covering: (i) 3D Hex-Z and 2D cylindrical `RZ` fixed-source #SP3 transport, (ii) 2-group heterogeneous Hex-Z #SP3 forward criticality, exact discrete adjoint (#keffAdj), kinetics (#beff, #LambdaGen), and $3.0 thin "GW"_"th"$ power density maps, (iii) a 120-EFPD coupled 2-zone MOX core plus depleted $attach("U", tl: 238)$ blanket #SP3 + `CRAM-16` (`IPF`) `LE/QI` depletion and breeding cycle, (iv) coupled multi-channel liquid-sodium thermal-hydraulics (`TDMA` annular/solid pins, Cheng--Todreas + Schad/Lyon--Martinelli closures, Anderson-accelerated steady-state equilibrium), (v) stiff coupled transients (`PCQM` + 3-stage 5th-order `Radau IIA` PRK + 23-group `ANSI/ANS-5.1` decay heat vs. `Direct BDF-2`, 100-step null conservation, calibrated \$1.15 rod ejection) plus the Superphénix `KGH` stationary feedback benchmark, and (vi) Milestone `M7a` Tier 1 (`v1.5`) full-core 919-assembly Superphénix 3D validation (`117,493`-pin power reconstruction, `941` explicit `TDMA` pins, 4-zone `MOX` + 3-zone `RB` graded orificing, exact 1/3 sector parity, 11-point `21-SCP` S-curve, `OECD/NEA` 3-core SFR burnup, Superphénix `-25 pcm` `NRI` macro-step relaxation, and Phénix EOL `CRW` `ACLP` comparison), and (vii) Milestone `M7b` (`v1.5+`) Level 2 Trigonal-$Z$ Nodal #SP3 (`NEM`/`NLI` with exact discrete adjoint $< 1.0 times 10^(-6) thin "pcm"$), `1G`/`2G` `odCMFD` acceleration on 2-group & 33-group `ECCO-33` 3D cores, full 919-SA Superphénix Level 2 vs. Level 1 re-validation, and bilinear flux-weighted `AxialRodWeights` rod-cusping mitigation. For a plain-language visual explanation of every diagram, see the companion guide `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -40,6 +40,12 @@
 #let oecd-meta = csv("results/m7a_scorecard/oecd_burnup/run_meta.csv").at(1)
 #let phenix-meta = csv("results/m7a_scorecard/phenix_crw/run_meta.csv").at(1)
 #let m7a-meta = csv("results/m7a_scorecard/run_meta.csv").at(1)
+#let m7b-conv-rows = csv("results/m7b_validation/m7b_convergence.csv")
+#let m7b-cmfd-rows = csv("results/m7b_validation/m7b_cmfd_bench.csv")
+#let m7b-summary = csv("results/m7b_validation/m7b_summary.csv").at(1)
+#let m7b-cusp-rows = csv("results/m7b_validation/m7b_cusping_scurve.csv")
+#let m7b-meta = csv("results/m7b_validation/run_meta.csv").at(1)
+#let m7b-cusp-max-art = calc.max(..range(1, m7b-cusp-rows.len()).map(i => float(m7b-cusp-rows.at(i).at(5))))
 
 #let deplete-n-states = breeding-rows.len() - 1
 #let deplete-stride = if deplete-n-states <= 13 {
@@ -73,7 +79,7 @@
 
 = Solver Milestone Status & Reproducibility
 
-All physics demonstrations reported here run on the pure-Rust simulation pipeline (`service_b/`) verified through Milestone `M7a` (Tier 1 `v1.5`). Quantitative inputs use synthetic 1- and 2-group fast-reactor cross sections for fast local regression execution pending full 33-group `JEFF-3.3` + OpenMC `SPH` + pin form-factor bundle generation (`--bundle <dir>`) on Colab High-RAM CPU. All continuous physical and measured quantities in tables are reported in normalized scientific notation with coherent significant figures (7 significant figures for multiplication factors #keff to resolve sub-pcm reactivity; 5 significant figures for breeding ratio #BR, heavy-metal mass, and reactivity defect; 4 significant figures for kinetics, fluxes, temperatures, pressures, strains, and KGH/transient/M7a observables; 3 significant figures for wall-clock timings, RAM capacity, and machine-precision residuals), while exact discrete integers (CPU thread counts, assembly/pin/cell counts, solver iteration/step/rejection counts, and channel indices) remain plain integers.
+All physics demonstrations reported here run on the pure-Rust simulation pipeline (`service_b/`) verified through Milestone `M7b` (Level 2 Trigonal-$Z$ `v1.5+`). Quantitative inputs use synthetic 1-, 2-, and 33-group fast-reactor cross sections for fast local regression execution pending full 33-group `JEFF-3.3` + OpenMC `SPH` + pin form-factor bundle generation (`--bundle <dir>`) on Colab High-RAM CPU. All continuous physical and measured quantities in tables are reported in normalized scientific notation with coherent significant figures (7 significant figures for multiplication factors #keff to resolve sub-pcm reactivity; 5 significant figures for breeding ratio #BR, heavy-metal mass, and reactivity defect; 4 significant figures for kinetics, fluxes, temperatures, pressures, strains, and KGH/transient/M7a observables; 3 significant figures for wall-clock timings, RAM capacity, and machine-precision residuals), while exact discrete integers (CPU thread counts, assembly/pin/cell counts, solver iteration/step/rejection counts, and channel indices) remain plain integers.
 
 To regenerate every SVG heatmap, line chart, and CSV table embedded in this document from clean build outputs, run from the repository root:
 
@@ -90,6 +96,7 @@ mkdir -p export && typst compile docs/main_results.typ export/main_results.pdf
   - *`transient_demo` (`RZ` stiff coupled #SP3 + TH transients):* Runs (i) a 100-step Verification-mode coupled null transient ($\< 1.0 times 10^(-10)$ power drift) and (ii) a calibrated $+1.15 thin #beff$ super-prompt-critical $1.0 thin "ms"$ rod-ejection excursion over $12.0 thin "ms"$ comparing adaptive `PCQM` (`Radau IIA` 5th-order PRK + 23-group `ANSI/ANS-5.1` decay heat) against `Direct BDF-2` using exact radial-`TDMA` Schur-complement Robin TH coupling, exporting `transient_summary.csv`, synchronized `timeseries.csv`, linear/log power overlays, reactivity, peak thermal trajectories, and `run_meta.csv`.
   - *`kgh_bench` (Superphénix `KGH` stationary feedback benchmark):* Solves 4 coupled Anderson--Picard steady states across the 20-ring Superphénix-scale `RZ` core (nominal $1.0 thin "GW"_"th"$, $+10 thin "K"$ inlet, $-10\%$ coolant flow, $+5\%$ power + flow) with active diagrid, Superphénix preset ($w_"pad" = 0.0$, disabling ACLP flowering per Garcia-Cervantes p. 225 while retaining configurable $w_"pad" > 0$ in the solver for Phénix-class cores), and differential `CRDL` insertion, inverting the exact $3 times 3$ system for $(k, g, h)$ in `kgh_summary.csv` and `run_meta.csv`.
   - *`m7a_scorecard` (Tier 1 full-core 919-SA Superphénix + international SFR matrix):* Combines full 919-hex 3D `SP3` + `941` explicit `TDMA` pins + `117,493`-pin power reconstruction (`spx_startup/`), `OECD/NEA` 3-core burnup (`oecd_burnup/`), and Superphénix `-25 pcm` `NRI` + Phénix EOL `CRW` `ACLP` transients (`phenix_crw/`), locking `scorecard.json` / `scorecard.csv` to bundle Schema `1.5.0` SHA-256 and `git` provenance.
+  - *`m7b_validation` (Level 2 Trigonal-$Z$ Nodal #SP3, `odCMFD` & rod-cusping mitigation):* Benchmarks (i) 7-hex `Tri(1)` axial refinement (`4..20` active planes vs. `42`-plane `Tri(1)` and `Tri(3)` `FVM` references), (ii) `1G`/`2G` `odCMFD` vs. `Wielandt` on 2-group and 33-group `ECCO-33` 3D Hex-Z cores, (iii) full 919-SA Superphénix Start-Up Level 2 `NEM` vs. Level 1 `FVM-SP3` and `1G-CMFD` (`Conf1`, `Conf2`, exact discrete adjoint $< 1.0 times 10^(-6) thin "pcm"$), and (iv) 21-point `21-SCP` stair-stepped vs. bilinear `AxialRodWeights` rod-cusping S-curves.
 ]
 
 #figure(
@@ -102,7 +109,7 @@ mkdir -p export && typst compile docs/main_results.typ export/main_results.pdf
       table.header(
         [*Simulation*], [*Platform*], [*CPU (Threads)*], [*RAM (GiB)*], [*GPU*], [*Backend*], [*Solver (ms)*],
       ),
-      ..for m in (viz-meta, eigen-meta, deplete-meta, th-meta, trans-meta, kgh-meta, spx-meta, oecd-meta, phenix-meta, m7a-meta) {
+      ..for m in (viz-meta, eigen-meta, deplete-meta, th-meta, trans-meta, kgh-meta, spx-meta, oecd-meta, phenix-meta, m7a-meta, m7b-meta) {
         (
           [#raw(m.at(0))],
           [#m.at(1)],
@@ -533,3 +540,121 @@ Beyond the 3D Superphénix Start-Up Part I core, `m7a-scorecard` runs two intern
   ),
   caption: [Adaptive `PCQM` macro-step relaxation $Delta t_"shape"$ up to `500 ms` after a `-25 pcm` Superphénix negative reactivity insertion (left) and Phénix EOL control-rod withdrawal relative power with `ACLP` flowering ($w_"pad" = 0.5$, red) vs. disabled `ACLP` ($w_"pad" = 0.0$, dashed blue) (right).],
 ) <fig:m7a-nri-phenix>
+
+= Level 2 Trigonal-$Z$ Nodal #SP3, `1G`/`2G` `odCMFD` & Rod-Cusping Re-Validation (`m7b-bench`)
+
+#hw-strip(m7b-meta)
+
+Milestone `M7b` (`v1.5+`) upgrades the neutronics engine with three complementary capabilities proved against Creusot `C24` invariants (`atome_kernel::nodal`): (1) a Level 2 Trigonal-$Z$ Nodal Expansion Method (`TrigonalNemSolver`) combining analytical 1D #SP3 two-node hyperbolic + quadratic polynomial solutions, Nonlinear Nodal-Equivalence Iteration (`NLI` via $hat(D)$), quadratic transverse leakage, and exact algebraic discrete transpose adjoints (`< 1.0e-6 pcm`); (2) 1-group and 2-group Optimally Damped Coarse-Mesh Finite Difference (`odCMFD`) acceleration (`1G-CMFD` / `2G-CMFD`) atop multi-group #SP3/`P1` sweeps; and (3) continuous partial-node control-rod weighting (`AxialRodWeights` + `blend_partial_rod_macro_xs`) eliminating axial rod-cusping steps.
+
+== Axial Refinement: Trigonal-$Z$ `NEM` vs. Level 1 `FVM-SP3`
+
+On a 7-hex `Tri(1)` heterogeneous 3D core (`MOX` driver, upper/lower blankets, and perimeter `B4C` absorber), sweeping active axial planes across $N_z^"act" in \{4, 6, 8, 12, 16, 20\}$ against `42`-plane `Tri(1)` and `Tri(3)` `FVM-SP3` references confirms multi-fold axial and radial error reduction (@tab:m7b-convergence, @fig:m7b-conv-cmfd).
+
+#figure(
+  block[
+    #set text(size: 8.3pt)
+    #set table(inset: (x: 4.5pt, y: 4.2pt))
+    #table(
+      columns: (0.65fr, 0.72fr, 0.95fr, 0.95fr, 0.90fr, 0.90fr, 0.78fr, 0.92fr, 0.92fr, 0.78fr),
+      align: (right, right, right, right, right, right, right, right, right, right),
+      table.header(
+        [*$N_z^"act"$*], [*Cells*], [*`FVM` #keff*], [*`NEM` #keff*], [*`FVM` ax. (pcm)*], [*`NEM` ax. (pcm)*], [*Ax. Red.*], [*`FVM` Tri3 (pcm)*], [*`NEM` Tri3 (pcm)*], [*Tri3 Red.*],
+      ),
+      ..for i in range(1, m7b-conv-rows.len()) {
+        let r = m7b-conv-rows.at(i)
+        (
+          [#r.at(0)],
+          [#r.at(2)],
+          [#sci(r.at(3), sig: 7)],
+          [#sci(r.at(4), sig: 7)],
+          [#sci(r.at(5), sig: 4)],
+          [#sci(r.at(6), sig: 4)],
+          [#sci(r.at(7), sig: 3)$times$],
+          [#sci(r.at(8), sig: 4)],
+          [#sci(r.at(9), sig: 4)],
+          [#sci(r.at(10), sig: 3)$times$],
+        )
+      },
+    )
+  ],
+  caption: [7-hex `Tri(1)` 3D #SP3 axial refinement sweep comparing Level 1 `FVM-SP3` and Level 2 `TrigonalNemSolver` against `42`-plane `Tri(1)` axial and `42`-plane `Tri(3)` reference eigenvalues (`docs/results/m7b_validation/m7b_convergence.csv`). Plane and cell counts are exact discrete integers.],
+) <tab:m7b-convergence>
+
+== `1G` & `2G` `odCMFD` Acceleration on `2G` and `33G` `ECCO-33` Cores
+
+Pairing fine-group #SP3 transport sweeps with 1-group (`1G-CMFD`) or 2-group (`2G-CMFD`, `fast_split = 11` on `ECCO-33`) coarse-mesh finite-difference acceleration preserves exact fixed-point eigenvalues ($abs(Delta #keff) < 1.0 times 10^(-8)$) while cutting fine transport sweeps by $2.94 times$--$6.50 times$ and delivering up to $#sci(m7b-cmfd-rows.at(5).at(11), sig: 3) times$ pure-solver CPU speedup on the 33-group `ECCO-33` core (@tab:m7b-cmfd, @fig:m7b-conv-cmfd).
+
+#figure(
+  block[
+    #set text(size: 8.3pt)
+    #set table(inset: (x: 4.5pt, y: 4.2pt))
+    #table(
+      columns: (1.05fr, 0.55fr, 0.65fr, 0.90fr, 1.05fr, 0.90fr, 0.85fr, 0.72fr, 0.72fr, 0.82fr, 0.72fr),
+      align: (left, right, right, left, right, right, right, right, right, right, right),
+      table.header(
+        [*Case*], [*$G$*], [*Cells*], [*Solver*], [*#keff*], [*$abs(Delta #keff)$*], [*#Phi $L_2$*], [*Sweeps*], [*Red.*], [*Wall (ms)*], [*Speedup*],
+      ),
+      ..for i in range(1, m7b-cmfd-rows.len()) {
+        let r = m7b-cmfd-rows.at(i)
+        (
+          [`#r.at(0)`],
+          [#r.at(1)],
+          [#r.at(2)],
+          [`#r.at(3)`],
+          [#sci(r.at(4), sig: 7)],
+          [#sci(r.at(5), sig: 3)],
+          [#sci(r.at(6), sig: 3)],
+          [#r.at(8)],
+          [#sci(r.at(9), sig: 3)$times$],
+          [#sci(r.at(10), sig: 3)],
+          [#sci(r.at(11), sig: 3)$times$],
+        )
+      },
+    )
+  ],
+  caption: [Baseline `Wielandt` vs. `1G-CMFD` and `2G-CMFD` #SP3 eigenvalue convergence, sweep reduction, and wall-clock speedup on `2G` (`307`-hex $times 6$) and `33G` `ECCO-33` (`91`-hex $times 6$) 3D Hex-Z cores (`docs/results/m7b_validation/m7b_cmfd_bench.csv`).],
+) <tab:m7b-cmfd>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results/m7b_validation/m7b_nem_vs_fvm_convergence.svg", width: 100%),
+    image("results/m7b_validation/m7b_cmfd_speedup.svg", width: 100%),
+  ),
+  caption: [Axial refinement convergence of Level 2 Trigonal-$Z$ `NEM` vs. Level 1 `FVM-SP3` on the 7-hex `Tri(1)` core (left) and fine-group sweep reduction plus wall-clock speedup of `1G-CMFD` and `2G-CMFD` on `2G` and `33G` `ECCO-33` 3D Hex-Z cores (right).],
+) <fig:m7b-conv-cmfd>
+
+== Full 919-SA Superphénix Re-Validation & Rod-Cusping S-Curve
+
+Re-running the canonical 919-assembly Superphénix Start-Up core (`Conf1` ARO and `Conf2` 40% `SCP` insertion across #m7b-summary.at(2) axial layers, #m7b-summary.at(1) 3D cells) directly compares Level 1 `FVM-SP3`, `1G-CMFD`, and Level 2 `NEM-SP3` (@tab:m7b-spx-summary). Level 2 `NEM` maintains exact algebraic discrete adjoint parity ($abs(#keffAdj - #keff) = #sci(m7b-summary.at(10), sig: 3) thin "pcm" < 1.0 times 10^(-6) thin "pcm"$), reproduces #beff within $0.41 thin "pcm"$ ($#sci(m7b-summary.at(13), sig: 4)$ vs. $#sci(m7b-summary.at(12), sig: 4) thin "pcm"$), and highlights nodal vs. coarse-FVM radial flux redistribution across the inner/outer MOX and blanket boundaries (`RMS` $#sci(m7b-summary.at(18), sig: 3)%$, max $#sci(m7b-summary.at(17), sig: 3)%$, @fig:m7b-spx-cusp left). On the 21-point `21-SCP` bank stroke (`0%--100%` in `5%` steps, @fig:m7b-spx-cusp right), `AxialRodWeights` + `blend_partial_rod_macro_xs` eliminates stair-stepped plateaus of up to $#sci(m7b-cusp-max-art, sig: 4) thin "pcm"$ while reproducing exact integer-node endpoints (`0, 10, ..., 100%`).
+
+#figure(
+  table(
+    columns: (1.62fr, 1.18fr, 1.20fr),
+    align: (left, right, left),
+    table.header([*Observable*], [*Value*], [*Solver / Gate*]),
+    [Superphénix 3D mesh (SAs / cells / axial)], [#m7b-summary.at(0) / #m7b-summary.at(1) / #m7b-summary.at(2)], [Canonical 919-hex `2.00 m` stack],
+    [`Conf1` ARO #keff (`FVM` / `1G-CMFD` / `NEM`)], [#sci(m7b-summary.at(3), sig: 7) / #sci(m7b-summary.at(5), sig: 7) / #sci(m7b-summary.at(7), sig: 7)], [`1G-CMFD` $abs(Delta #keff) = #sci(m7b-summary.at(11), sig: 3) thin "pcm"$],
+    [`Conf2` 40% `SCP` #keff (`FVM` / `1G-CMFD` / `NEM`)], [#sci(m7b-summary.at(4), sig: 7) / #sci(m7b-summary.at(6), sig: 7) / #sci(m7b-summary.at(8), sig: 7)], [Consistent `-989` to `-1015 pcm` insertion],
+    [Discrete adjoint mismatch (`FVM` / `NEM`, pcm)], [#sci(m7b-summary.at(9), sig: 3) / #sci(m7b-summary.at(10), sig: 3)], [Gate $< 1.0 times 10^(-6) thin "pcm"$],
+    [Kinetics #beff (`FVM` / `NEM`, pcm)], [#sci(m7b-summary.at(12), sig: 4) / #sci(m7b-summary.at(13), sig: 4)], [Adjoint-weighted bilinear functional],
+    [Assembly power diff `NEM` vs. `FVM` (max / `RMS`)], [#sci(m7b-summary.at(17), sig: 3)% / #sci(m7b-summary.at(18), sig: 3)%], [583 fueled SAs (`Conf1` ARO)],
+    [21-point `21-SCP` worth / max cusping artifact (pcm)], [#sci(m7b-cusp-rows.last().at(4), sig: 5) / #sci(m7b-cusp-max-art, sig: 4)], [`AxialRodWeights` bilinear blending],
+    [Solve time (`FVM` / `1G-CMFD` / `NEM`, ms)], [#sci(m7b-summary.at(14), sig: 3) / #sci(m7b-summary.at(15), sig: 3) / #sci(m7b-summary.at(16), sig: 3)], [`Conf1` + `Conf2` + adjoint (`919` SAs)],
+  ),
+  caption: [Milestone `M7b` full-core 919-SA Superphénix Start-Up re-validation (`FVM-SP3` vs. `1G-CMFD` vs. Level 2 `TrigonalNemSolver`) and 21-point `21-SCP` rod-cusping S-curve summary from `docs/results/m7b_validation/m7b_summary.csv` and `m7b_cusping_scurve.csv`.],
+) <tab:m7b-spx-summary>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results/m7b_validation/m7b_spx_nem_power_diff.svg", width: 100%),
+    image("results/m7b_validation/m7b_cusping_scurve.svg", width: 100%),
+  ),
+  caption: [Relative assembly power difference `(P_NEM - P_FVM) / P_FVM * 100` (%) across all 919 Superphénix assemblies using diverging `RdBu` (left) and 21-point `21-SCP` rod-cusping comparison between stair-stepped snapping and bilinear `AxialRodWeights` blending (right).],
+) <fig:m7b-spx-cusp>

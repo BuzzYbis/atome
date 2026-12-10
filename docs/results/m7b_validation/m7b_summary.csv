@@ -1,0 +1,2 @@
+n_sas,n_cells,nz,k_fvm_conf1,k_fvm_conf2,k_cmfd_conf1,k_cmfd_conf2,k_nem_conf1,k_nem_conf2,fvm_adj_pcm,nem_adj_pcm,cmfd_dk_pcm,beta_eff_fvm_pcm,beta_eff_nem_pcm,fvm_ms,cmfd_ms,nem_ms,max_power_diff_pct,rms_power_diff_pct
+919,14704,16,0.99811690,0.98914607,0.99811690,0.98914607,0.98739850,0.97750416,2.954e-5,1.466e-7,4.263e-5,354.939,355.347,516.405,2241.045,12453.629,8.0777,3.5375

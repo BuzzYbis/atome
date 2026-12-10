@@ -3,14 +3,14 @@
 
 #show: spec-doc.with(
   title: [Novice Visual Guide to #linebreak() Atome Simulation Diagrams],
-  subtitle: [Plain-Language Walkthrough of Every Reactor Schema · Spatial Transport, Criticality, Breeding, Thermal-Hydraulics, Fast Transients & Full-Core 919-SA Benchmarks],
+  subtitle: [Plain-Language Walkthrough of Every Reactor Schema · Spatial Transport, Nodal #SP3, odCMFD, Criticality, Breeding, Thermal-Hydraulics, Fast Transients & Full-Core 919-SA Benchmarks],
   doc-id: "ATOME-GUIDE-01",
   short-title: "Novice Diagram Guide",
-  version: "v1.2",
-  metadata-line: [ATOME-GUIDE-01 (v1.2) · Companion Visual Guide to `ATOME-REPORT-01`],
+  version: "v1.3",
+  metadata-line: [ATOME-GUIDE-01 (v1.3) · Companion Visual Guide to `ATOME-REPORT-01`],
   authors: ("BuzzY_",),
   abstract: [
-    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. Sections 2--7 then walk through all 29 live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually, up through the Milestone `M7a` full 919-assembly Superphénix core and international benchmark suite.
+    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. Sections 2--8 then walk through all 33 live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually, through the Milestone `M7a` full 919-assembly Superphénix core and Milestone `M7b` Level 2 Trigonal-$Z$ Nodal #SP3, `1G`/`2G` `odCMFD` acceleration, and rod-cusping mitigation suite.
   ],
   nomenclature: none,
   compact-layout: true,
@@ -38,6 +38,11 @@
 #let phenix-summary = csv("results/m7a_scorecard/phenix_crw/phenix_crw_summary.csv").at(1)
 #let oecd-boc = oecd-rows.at(1)
 #let oecd-eoc = oecd-rows.last()
+#let m7b-conv-rows = csv("results/m7b_validation/m7b_convergence.csv")
+#let m7b-cmfd-rows = csv("results/m7b_validation/m7b_cmfd_bench.csv")
+#let m7b-summary = csv("results/m7b_validation/m7b_summary.csv").at(1)
+#let m7b-cusp-rows = csv("results/m7b_validation/m7b_cusping_scurve.csv")
+#let m7b-cusp-max-art = calc.max(..range(1, m7b-cusp-rows.len()).map(i => float(m7b-cusp-rows.at(i).at(5))))
 
 #let colormap-swatch(stops) = box(
   width: 3.4cm,
@@ -521,4 +526,52 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
   [A direct validation of a crucial structural-physics toggle in *Atome*: *Phénix*'s fuel wrappers bowed outward at the above-core load pads (`ACLP`, $w_"pad" = 0.5$) as coolant warmed, whereas *Superphénix* was designed without that pad flowering ($w_"pad" = 0.0$).],
   [Horizontal axis: transient time (`0` to `8 s`) while a control rod bank withdraws continuously over a realistic `100 cm` bank stroke. Vertical axis: dimensionless relative power $P(t) \/ P_0$ climbing from `1.00` to #sci(phenix-summary.at(2), sig: 5) with `ACLP` active vs. #sci(phenix-summary.at(3), sig: 5) without `ACLP`.],
   [As core outlet coolant warms by $approx #sci(phenix-summary.at(4), sig: 3) thin "K"$, the solid red trajectory ($w_"pad" = 0.5$) bends noticeably *below* the dashed blue baseline ($w_"pad" = 0.0$): extra radial splay of the fuel wrappers at the above-core load pads adds strong negative expansion feedback, proving multi-reactor structural configuration in one verified solver!],
+)
+
+= Level 2 Trigonal-$Z$ Nodal #SP3, `odCMFD` & Rod-Cusping Schemas (`m7b_validation`)
+
+*Big picture:* In Milestone `M7b` (`m7b-bench`), *Atome* upgrades from Level 1 cell-averaged finite volumes (`FVM`) to Level 2 *Nodal Expansion Method (`NEM`)* #SP3 transport, adds *1-group and 2-group `odCMFD` acceleration* to slash 33-group solver cost, re-validates the full 919-assembly *Superphénix* core, and eliminates artificial control-rod "cusping" jumps during partial insertion.
+
+== Axial Mesh Convergence: Nodal `NEM` vs. Finite-Volume `FVM` (`m7b_nem_vs_fvm_convergence.svg`)
+
+#schema-entry(
+  "results/m7b_validation/m7b_nem_vs_fvm_convergence.svg",
+  img-height: 6.5cm,
+  [Logarithmic eigenvalue error $log_(10)(abs(Delta k) thin ["pcm"])$ as active axial slices refine from `4` to `20` planes on a 7-hex `Tri(1)` 3D core.],
+  [How accurately a coarse axial grid (`4` to `20` vertical slices) predicts criticality when solved with Level 2 `NEM` (solid curves) versus Level 1 `FVM` (dashed curves), measured against ultra-fine `42`-plane references.],
+  [Horizontal axis: number of active core slices (`4` to `20`). Vertical axis: $log_(10)$ of error in `pcm`—remember each `-1` drop on a log scale means *$10 times$ smaller error*! Blue and red compare against a `42`-plane `Tri(1)` reference; green and amber compare against a radially and axially refined `42`-plane `Tri(3)` reference.],
+  [Look at the massive vertical gap between dashed red (`FVM`) and solid blue (`NEM`): by `12--16` active planes, `NEM` shrinks axial discretization error down to $#sci(m7b-conv-rows.at(4).at(6), sig: 3)$--$#sci(m7b-conv-rows.at(5).at(6), sig: 3) thin "pcm"$—achieving up to $#sci(m7b-conv-rows.at(5).at(7), sig: 3) times$ smaller axial error than `FVM` on the exact same mesh, while cutting total `Tri(3)` discrepancy by $#sci(m7b-conv-rows.at(1).at(10), sig: 3) times$--$#sci(m7b-conv-rows.at(6).at(10), sig: 3) times$!],
+)
+
+== `1G` & `2G` `odCMFD` Solver Speedup (`m7b_cmfd_speedup.svg`)
+
+#schema-entry(
+  "results/m7b_validation/m7b_cmfd_speedup.svg",
+  img-height: 6.5cm,
+  [Comparison of fine-group transport sweeps (left) and pure-solver wall-clock time (right) for baseline `Wielandt` (slate) vs. `1G-CMFD` (blue) and `2G-CMFD` (green) on `2G` and `33G` `ECCO-33` 3D cores.],
+  [How much work `odCMFD` saves by solving a tiny 1- or 2-group coarse energy model between full 33-group transport sweeps—like checking a zoomed-out roadmap so you take far fewer expensive fine-scale steps.],
+  [Left panel: total fine-group transport sweeps (`104` down to `16` on `2G`; `50` down to `17` on `33G` `ECCO-33`). Right panel: pure-solver runtime in milliseconds (`ms`), with speedup multipliers printed above each `CMFD` bar.],
+  [Both `1G-CMFD` and `2G-CMFD` match the baseline eigenvalue to $abs(Delta #keff) < 10^(-9)$ while slashing fine sweeps by $2.94 times$--$6.50 times$. On `2G` (`2` groups), `Wielandt` is already fast (`23 ms`) so coarse condensation overhead dominates; on realistic 33-group `ECCO-33` (`36,036` unknowns), cutting sweeps from `50` to `17` delivers a real $#sci(m7b-cmfd-rows.at(5).at(11), sig: 3) times$ (`1G-CMFD`) and $#sci(m7b-cmfd-rows.at(6).at(11), sig: 3) times$ (`2G-CMFD`) CPU wall-clock speedup!],
+)
+
+== Full 919-SA Superphénix Power Difference: `NEM` vs. `FVM` (`m7b_spx_nem_power_diff.svg`)
+
+#schema-entry(
+  "results/m7b_validation/m7b_spx_nem_power_diff.svg",
+  img-height: 6.9cm,
+  [Relative assembly power difference `(P_NEM - P_FVM) / P_FVM * 100` (%) across all 919 *Superphénix* subassemblies at `Conf1` ARO (`RdBu` diverging colormap centered at `0%`).],
+  [Where Level 2 `NEM` redistributes predicted reactor power relative to Level 1 `FVM` on the full 919-assembly *Superphénix* honeycomb.],
+  [Isotropic $(x, y)$ core map in `cm` using the zero-centered `RdBu` scale (`blue` = `NEM` predicts lower local power than `FVM`; `white` = `0%` agreement; `red` = `NEM` predicts higher local power, up to $plus.minus #sci(m7b-summary.at(17), sig: 3)%$).],
+  [Notice the concentric ring pattern! With continuous cubic/hyperbolic intra-node flux profiles instead of flat cell-centered finite differences, `NEM` resolves steep leakage gradients across the inner-to-outer MOX and outer-MOX-to-blanket interfaces—shifting power slightly (`RMS` $#sci(m7b-summary.at(18), sig: 3)%$) from the inner/blanket boundary into the outer MOX ring while keeping exact discrete adjoint parity at $#sci(m7b-summary.at(10), sig: 3) thin "pcm"$.],
+)
+
+== Smooth vs. Stair-Stepped Control-Rod Cusping (`m7b_cusping_scurve.svg`)
+
+#schema-entry(
+  "results/m7b_validation/m7b_cusping_scurve.svg",
+  img-height: 6.5cm,
+  [Fine 21-point `21-SCP` bank reactivity worth curve (`0%` to `100%` in `5%` steps) comparing naive stair-stepped layer snapping (dashed red) against bilinear `AxialRodWeights` mitigation (solid blue).],
+  [Why control rods seem to "stutter" in naive reactor meshes when a rod tip stops halfway inside a grid cell—and how *Atome*'s flux-weighted blending restores a smooth physical S-curve.],
+  [Horizontal axis: `21-SCP` bank insertion (`0%` out to `100%` fully inserted) over a 10-active-layer axial stack. Vertical axis: reactivity worth $Delta rho$ in `pcm`, reaching $#sci(m7b-cusp-rows.last().at(4), sig: 5) thin "pcm"$ at `100%`.],
+  [Look at the dashed red staircase: because each active layer spans `10%` of core height, naive snapping freezes reactivity completely between `0% -> 5%`, `10% -> 15%`, and `40% -> 45%`, creating artificial cusping errors up to $#sci(m7b-cusp-max-art, sig: 4) thin "pcm"$! Solid blue (`AxialRodWeights` + `blend_partial_rod_macro_xs`) tracks the smooth physical worth continuously at every `5%` step while landing identically on every integer mesh node.],
 )
