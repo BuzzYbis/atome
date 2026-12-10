@@ -515,21 +515,7 @@ fn cmfd_exact_fixed_point_and_external_face_j0_equivalence() {
     }
 }
 
-#[test]
-fn two_group_hexz_7hex_and_307hex_cmfd_parity_sp3_and_p1() {
-    let tol = EigenTol {
-        k_tol: 1.0e-9,
-        flux_tol: 5.0e-8,
-        fiss_tol: 5.0e-8,
-        inner_floor: 1.0e-10,
-    };
-    let eigen_cfg = EigenConfig {
-        solver: EigenSolverKind::Wielandt,
-        precond: PrecondKind::Ic0,
-        ..Default::default()
-    };
-
-    // 1. 7-hex x 4-layer 3D Hex-Z heterogeneous core (SP3 & P1, 1G & 2G CMFD)
+fn verify_2g_hexz_7hex(eigen_cfg: EigenConfig, tol: &EigenTol) {
     let coords7 = hex_ring_coords(1);
     let reg7 = build_hexz_core_regions(&coords7, 4, 0, 1);
     let base7 = Hex2dMesh::new(
@@ -553,7 +539,7 @@ fn two_group_hexz_7hex_and_307hex_cmfd_parity_sp3_and_p1() {
     for mode in [TransportMode::TransportSp3, TransportMode::DiffusionP1] {
         let fvm = FvmNeutronicsSolver::new(mode, eigen_cfg);
         let op = fvm.assemble_system(&mesh7, &xs7).unwrap();
-        let ref_sol = fvm.solve_eigenvalue(&op, &tol).unwrap();
+        let ref_sol = fvm.solve_eigenvalue(&op, tol).unwrap();
 
         for gmode in [
             CmfdGroupMode::OneGroup,
@@ -564,8 +550,7 @@ fn two_group_hexz_7hex_and_307hex_cmfd_parity_sp3_and_p1() {
                 ..Default::default()
             };
             let cmfd_sol =
-                solve_eigenvalue_cmfd(&mesh7, &xs7, &op, &eigen_cfg, &cmfd_cfg, &tol, None)
-                    .unwrap();
+                solve_eigenvalue_cmfd(&mesh7, &xs7, &op, &eigen_cfg, &cmfd_cfg, tol, None).unwrap();
             let dk = (cmfd_sol.solution.keff - ref_sol.keff).abs();
             let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
             align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
@@ -586,8 +571,9 @@ fn two_group_hexz_7hex_and_307hex_cmfd_parity_sp3_and_p1() {
             );
         }
     }
+}
 
-    // 2. 307-hex (120-deg sector R=17) x 6-layer = 1,842-cell 3D Hex-Z core (SP3 & P1)
+fn verify_2g_hexz_307hex(eigen_cfg: EigenConfig, tol: &EigenTol) {
     let coords307 = hex_sector120_coords(17);
     assert_eq!(coords307.len(), 307);
     let reg307 = build_hexz_core_regions(&coords307, 6, 10, 14);
@@ -613,15 +599,14 @@ fn two_group_hexz_7hex_and_307hex_cmfd_parity_sp3_and_p1() {
     for mode in [TransportMode::TransportSp3, TransportMode::DiffusionP1] {
         let fvm = FvmNeutronicsSolver::new(mode, eigen_cfg);
         let op = fvm.assemble_system(&mesh307, &xs307).unwrap();
-        let (ref_sol, ref_prof) = fvm.solve_eigenvalue_profiled(&op, &tol).unwrap();
+        let (ref_sol, ref_prof) = fvm.solve_eigenvalue_profiled(&op, tol).unwrap();
 
         let cmfd_cfg = CmfdConfig {
             group_mode: CmfdGroupMode::OneGroup,
             ..Default::default()
         };
         let cmfd_sol =
-            solve_eigenvalue_cmfd(&mesh307, &xs307, &op, &eigen_cfg, &cmfd_cfg, &tol, None)
-                .unwrap();
+            solve_eigenvalue_cmfd(&mesh307, &xs307, &op, &eigen_cfg, &cmfd_cfg, tol, None).unwrap();
 
         let dk = (cmfd_sol.solution.keff - ref_sol.keff).abs();
         let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
@@ -645,6 +630,23 @@ fn two_group_hexz_7hex_and_307hex_cmfd_parity_sp3_and_p1() {
             ref_prof.group_sweeps
         );
     }
+}
+
+#[test]
+fn two_group_hexz_7hex_and_307hex_cmfd_parity_sp3_and_p1() {
+    let tol = EigenTol {
+        k_tol: 1.0e-9,
+        flux_tol: 5.0e-8,
+        fiss_tol: 5.0e-8,
+        inner_floor: 1.0e-10,
+    };
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+    verify_2g_hexz_7hex(eigen_cfg, &tol);
+    verify_2g_hexz_307hex(eigen_cfg, &tol);
 }
 
 #[test]
@@ -731,22 +733,8 @@ fn ecco33_hexz_1g_and_2g_cmfd_parity_and_cpu_speedup() {
     }
 }
 
-#[test]
-fn cmfd_handles_upscatter_and_2d_axial_buckling_sp3_and_p1() {
-    let coords = hex_ring_coords(1); // 7 hexes
-    let regions = vec![0, 0, 1, 0, 1, 0, 1];
-    let mesh = Hex2dMesh::new(
-        &coords,
-        &regions,
-        20.0,
-        HexSubdivision::Hex1,
-        Some(1.2e-3),
-        BoundaryCond::Albedo(vec![0.1, 0.2, 0.35]),
-    )
-    .unwrap();
-
-    // 3-group XS with nonzero upscattering (g=2 -> g=1 and g=1 -> g=0)
-    let nc = mesh.num_cells();
+fn build_3g_upscatter_xs(regions: &[usize]) -> MacroXsField {
+    let nc = regions.len();
     let ng = 3_usize;
     let idel = 1_usize;
     let s0_core = dense_to_csr(
@@ -774,7 +762,7 @@ fn cmfd_handles_upscatter_and_2d_axial_buckling_sp3_and_p1() {
     let mut nu_sig_f = Vec::with_capacity(nc * ng);
     let mut chi = Vec::with_capacity(nc * ng);
     let mut sig_s0_cells = Vec::with_capacity(nc);
-    for &r in &regions {
+    for &r in regions {
         let (st, nsf) = if r == 0 {
             ([0.18, 0.30, 0.42], [0.008, 0.014, 0.024])
         } else {
@@ -800,7 +788,7 @@ fn cmfd_handles_upscatter_and_2d_axial_buckling_sp3_and_p1() {
             s0_refl.clone()
         });
     }
-    let xs = MacroXsField {
+    MacroXsField {
         n_cells: nc,
         n_groups: ng,
         delayed_groups: idel,
@@ -819,7 +807,23 @@ fn cmfd_handles_upscatter_and_2d_axial_buckling_sp3_and_p1() {
         beta_i: vec![0.0037; nc],
         inv_vel: vec![1.0e-8; nc * ng],
         sig_s0_cells,
-    };
+    }
+}
+
+#[test]
+fn cmfd_handles_upscatter_and_2d_axial_buckling_sp3_and_p1() {
+    let coords = hex_ring_coords(1); // 7 hexes
+    let regions = vec![0, 0, 1, 0, 1, 0, 1];
+    let mesh = Hex2dMesh::new(
+        &coords,
+        &regions,
+        20.0,
+        HexSubdivision::Hex1,
+        Some(1.2e-3),
+        BoundaryCond::Albedo(vec![0.1, 0.2, 0.35]),
+    )
+    .unwrap();
+    let xs = build_3g_upscatter_xs(&regions);
 
     let tol = EigenTol::verification();
     let eigen_cfg = EigenConfig {

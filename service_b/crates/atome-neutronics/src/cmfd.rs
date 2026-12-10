@@ -1949,6 +1949,106 @@ fn validate_cmfd_inputs(
     Ok(())
 }
 
+struct CmfdCycleState {
+    phi: Vec<f64>,
+    q: Vec<f64>,
+    k: f64,
+    outer_rel: f64,
+    omega: f64,
+    prev_dq: f64,
+    stall_count: usize,
+    best_k: f64,
+    best_phi: Vec<f64>,
+    best_dq: f64,
+    cmfd_cycles: usize,
+    fine_sweeps: usize,
+    cmfd_wall_ns: u64,
+    fine_wall_ns: u64,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal single CMFD cycle execution helper"
+)]
+fn run_one_cmfd_cycle(
+    cache: &CmfdMeshCache,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    group_map: &CoarseGroupMap,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    cycle: usize,
+    st: &mut CmfdCycleState,
+) -> Result<Option<CmfdEigenSolution>, SolverErr> {
+    let t_cmfd = Instant::now();
+    let coarse_tol = (st.outer_rel * 0.05).clamp(tol.inner_floor.min(1.0e-11), 1.0e-4);
+    let (mut k_est, mut phi_work, mut q_work) = apply_cmfd_coarse_step(
+        cache, xs, op, group_map, cmfd_cfg, coarse_tol, st.omega, st.k, &st.phi, &st.q,
+    )?;
+    st.cmfd_wall_ns = st.cmfd_wall_ns.saturating_add(elapsed_ns(t_cmfd));
+    st.cmfd_cycles += 1;
+
+    let t_fine = Instant::now();
+    let inner_tol = (0.02 * st.outer_rel).clamp(tol.inner_floor, 1.0e-3);
+    run_fine_sweeps(
+        op,
+        eigen_cfg,
+        cmfd_cfg.fine_sweeps_per_cycle,
+        inner_tol,
+        &mut phi_work,
+        &mut q_work,
+        &mut k_est,
+    )?;
+    st.fine_sweeps += cmfd_cfg.fine_sweeps_per_cycle;
+
+    let dk = (k_est - st.k).abs();
+    let (dphi, dq) = step_deltas(&phi_work, &st.phi, &q_work, &st.q);
+
+    st.k = k_est;
+    st.phi = phi_work;
+    st.q = q_work;
+    st.outer_rel = dq.max(dphi);
+
+    if dq < st.best_dq {
+        st.best_dq = dq;
+        st.best_k = st.k;
+        st.best_phi.clone_from(&st.phi);
+    }
+
+    if dk < tol.k_tol && dphi < tol.flux_tol && dq < tol.fiss_tol {
+        let res = fine_eigen_residual(op, st.k, &st.phi, &st.q)?;
+        st.fine_wall_ns = st.fine_wall_ns.saturating_add(elapsed_ns(t_fine));
+        if res < tol.fiss_tol {
+            canonicalize_sign(op, &mut st.phi);
+            return Ok(Some(CmfdEigenSolution {
+                solution: EigenSolution {
+                    keff: st.k,
+                    flux: FluxVec(std::mem::take(&mut st.phi)),
+                    outer_iters: st.cmfd_cycles,
+                    residual: res,
+                },
+                cmfd_cycles: st.cmfd_cycles,
+                fine_sweeps: st.fine_sweeps,
+                cmfd_wall_ns: st.cmfd_wall_ns,
+                fine_wall_ns: st.fine_wall_ns,
+            }));
+        }
+        st.outer_rel = res.min(st.outer_rel);
+    } else {
+        st.fine_wall_ns = st.fine_wall_ns.saturating_add(elapsed_ns(t_fine));
+    }
+
+    if cycle >= 1 && dq > 2.5 * st.prev_dq {
+        st.stall_count += 1;
+        st.omega = (st.omega * 0.5).max(0.125);
+    } else {
+        st.stall_count = 0;
+    }
+    st.prev_dq = dq;
+    Ok(None)
+}
+
 /// Solves the multi-group `SP3` or `P1` forward eigenvalue problem using 1-group or 2-group `odCMFD`
 /// acceleration alternating with `1..2` fine-group Gauss-Seidel transport sweeps.
 ///
@@ -1967,16 +2067,12 @@ pub fn solve_eigenvalue_cmfd(
     guess: Option<(&FluxVec, f64)>,
 ) -> Result<CmfdEigenSolution, SolverErr> {
     validate_cmfd_inputs(xs, op, eigen_cfg, cmfd_cfg, tol)?;
-
     let group_map = CoarseGroupMap::build(op.n_groups, cmfd_cfg.group_mode)?;
     let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map)?;
 
-    let mut cmfd_cycles = 0_usize;
     let mut fine_sweeps = 0_usize;
-    let mut cmfd_wall_ns = 0_u64;
     let mut fine_wall_ns = 0_u64;
-
-    let (mut phi, mut q, mut k) = initialize_cmfd_state(
+    let (phi, q, k) = initialize_cmfd_state(
         op,
         eigen_cfg,
         tol,
@@ -1985,89 +2081,42 @@ pub fn solve_eigenvalue_cmfd(
         &mut fine_wall_ns,
     )?;
 
-    let mut outer_rel = 1.0_f64;
-    let mut omega = 1.0_f64;
-    let mut prev_dq = f64::INFINITY;
-    let mut stall_count = 0_usize;
-    let mut best_k = k;
-    let mut best_phi = phi.clone();
-    let mut best_dq = f64::INFINITY;
+    let mut st = CmfdCycleState {
+        best_k: k,
+        best_phi: phi.clone(),
+        phi,
+        q,
+        k,
+        outer_rel: 1.0,
+        omega: 1.0,
+        prev_dq: f64::INFINITY,
+        stall_count: 0,
+        best_dq: f64::INFINITY,
+        cmfd_cycles: 0,
+        fine_sweeps,
+        cmfd_wall_ns: 0,
+        fine_wall_ns,
+    };
 
     for cycle in 0..cmfd_cfg.max_cycles {
-        let t_cmfd = Instant::now();
-        let coarse_tol = (outer_rel * 0.05).clamp(tol.inner_floor.min(1.0e-11), 1.0e-4);
-        let (mut k_est, mut phi_work, mut q_work) = apply_cmfd_coarse_step(
-            &cache, xs, op, &group_map, cmfd_cfg, coarse_tol, omega, k, &phi, &q,
-        )?;
-        cmfd_wall_ns = cmfd_wall_ns.saturating_add(elapsed_ns(t_cmfd));
-        cmfd_cycles += 1;
-
-        let t_fine = Instant::now();
-        let inner_tol = (0.02 * outer_rel).clamp(tol.inner_floor, 1.0e-3);
-        run_fine_sweeps(
-            op,
-            eigen_cfg,
-            cmfd_cfg.fine_sweeps_per_cycle,
-            inner_tol,
-            &mut phi_work,
-            &mut q_work,
-            &mut k_est,
-        )?;
-        fine_sweeps += cmfd_cfg.fine_sweeps_per_cycle;
-
-        let dk = (k_est - k).abs();
-        let (dphi, dq) = step_deltas(&phi_work, &phi, &q_work, &q);
-
-        k = k_est;
-        phi = phi_work;
-        q = q_work;
-        outer_rel = dq.max(dphi);
-
-        if dq < best_dq {
-            best_dq = dq;
-            best_k = k;
-            best_phi.clone_from(&phi);
+        if let Some(sol) = run_one_cmfd_cycle(
+            &cache, xs, op, &group_map, eigen_cfg, cmfd_cfg, tol, cycle, &mut st,
+        )? {
+            return Ok(sol);
         }
-
-        if dk < tol.k_tol && dphi < tol.flux_tol && dq < tol.fiss_tol {
-            let res = fine_eigen_residual(op, k, &phi, &q)?;
-            fine_wall_ns = fine_wall_ns.saturating_add(elapsed_ns(t_fine));
-            if res < tol.fiss_tol {
-                canonicalize_sign(op, &mut phi);
-                return Ok(CmfdEigenSolution {
-                    solution: EigenSolution {
-                        keff: k,
-                        flux: FluxVec(phi),
-                        outer_iters: cmfd_cycles,
-                        residual: res,
-                    },
-                    cmfd_cycles,
-                    fine_sweeps,
-                    cmfd_wall_ns,
-                    fine_wall_ns,
-                });
-            }
-            outer_rel = res.min(outer_rel);
-        } else {
-            fine_wall_ns = fine_wall_ns.saturating_add(elapsed_ns(t_fine));
-        }
-
-        if cycle >= 1 && dq > 2.5 * prev_dq {
-            stall_count += 1;
-            omega = (omega * 0.5).max(0.125);
-        } else {
-            stall_count = 0;
-        }
-        prev_dq = dq;
-
-        if cmfd_cfg.allow_wielandt_fallback && stall_count >= 3 {
+        if cmfd_cfg.allow_wielandt_fallback && st.stall_count >= 3 {
             return wielandt_fallback_solution(
                 op,
                 eigen_cfg,
                 tol,
-                best_phi,
-                best_k,
-                (cmfd_cycles, fine_sweeps, cmfd_wall_ns, fine_wall_ns),
+                st.best_phi,
+                st.best_k,
+                (
+                    st.cmfd_cycles,
+                    st.fine_sweeps,
+                    st.cmfd_wall_ns,
+                    st.fine_wall_ns,
+                ),
             );
         }
     }
@@ -2077,14 +2126,19 @@ pub fn solve_eigenvalue_cmfd(
             op,
             eigen_cfg,
             tol,
-            best_phi,
-            best_k,
-            (cmfd_cycles, fine_sweeps, cmfd_wall_ns, fine_wall_ns),
+            st.best_phi,
+            st.best_k,
+            (
+                st.cmfd_cycles,
+                st.fine_sweeps,
+                st.cmfd_wall_ns,
+                st.fine_wall_ns,
+            ),
         );
     }
 
     Err(SolverErr::NonConverged(format!(
-        "CMFD eigensolver did not converge in {} cycles (last k={k})",
-        cmfd_cfg.max_cycles
+        "CMFD eigensolver did not converge in {} cycles (last k={})",
+        cmfd_cfg.max_cycles, st.k
     )))
 }
