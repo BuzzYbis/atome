@@ -1,0 +1,860 @@
+//! Milestone 7b Verification Tests: 1-Group and 2-Group odCMFD Acceleration
+//!
+//! - Exact fixed-point preservation & external face-current (`face_j0`) equivalence;
+//! - 2-group 3D Hex-Z heterogeneous core (7-hex and 307-hex): 1G-CMFD vs Wielandt
+//!   (`|Delta k_eff| < 1e-8`, flux L2 diff `< 1e-7`) for both `TransportSp3` and `DiffusionP1`;
+//! - 33-group synthetic ECCO-33 fast-spectrum 3D Hex-Z core (MOX + blanket + reflector, full
+//!   down-scattering matrix): 1G-CMFD and 2G-CMFD vs Wielandt (`|Delta k_eff| < 1e-8`,
+//!   `>= 2x` fewer fine sweeps, and measurable CPU wall-clock speedup).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test assertions unwrap validated test fixtures"
+)]
+
+use std::time::Instant;
+
+use atome_data::{CsrMatrixF64, EigenTol, MacroXsField};
+use atome_kernel::cast::{usize_to_f64, usize_to_u32};
+use atome_mesh::{
+    AxialCoord, BoundaryCond, FaceKind, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh,
+    hex_ring_coords, hex_sector120_coords,
+};
+use atome_neutronics::{
+    CmfdConfig, CmfdGroupMode, CoarseGroupMap, EigenConfig, EigenSolverKind, FvmNeutronicsSolver,
+    MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode, condense_cmfd_operator,
+    solve_eigenvalue_cmfd,
+};
+
+fn dense_to_csr(ng: usize, dense: &[f64]) -> CsrMatrixF64 {
+    let mut indptr = Vec::with_capacity(ng + 1);
+    let mut indices = Vec::new();
+    let mut values = Vec::new();
+    indptr.push(0_u32);
+    for r in 0..ng {
+        for c in 0..ng {
+            let v = dense[r * ng + c];
+            if v != 0.0 {
+                indices.push(usize_to_u32(c).expect("col fits u32"));
+                values.push(v);
+            }
+        }
+        indptr.push(usize_to_u32(indices.len()).expect("nnz fits u32"));
+    }
+    let ng_u32 = usize_to_u32(ng).expect("ng fits u32");
+    CsrMatrixF64 {
+        n_rows: ng_u32,
+        n_cols: ng_u32,
+        indptr,
+        indices,
+        values,
+    }
+}
+
+fn build_hexz_core_regions(
+    coords: &[AxialCoord],
+    n_z: usize,
+    core_ring_max: u32,
+    blanket_ring_max: u32,
+) -> Vec<usize> {
+    let n2d = coords.len();
+    let mut reg3d = Vec::with_capacity(n_z * n2d);
+    for iz in 0..n_z {
+        let is_axial_blanket = n_z >= 4 && (iz == 0 || iz + 1 == n_z);
+        for c in coords {
+            let ring = c.q.abs().max(c.r.abs()).max((c.q + c.r).abs());
+            let r_u32 = u32::try_from(ring).unwrap_or(0);
+            let reg = if r_u32 <= core_ring_max {
+                usize::from(is_axial_blanket)
+            } else if r_u32 <= blanket_ring_max {
+                1
+            } else {
+                2
+            };
+            reg3d.push(reg);
+        }
+    }
+    reg3d
+}
+
+fn build_2g_heterogeneous_xs(regions: &[usize]) -> MacroXsField {
+    let nc = regions.len();
+    let ng = 2_usize;
+    let idel = 1_usize;
+    let mut sig_t = Vec::with_capacity(nc * ng);
+    let mut sig_tr = Vec::with_capacity(nc * ng);
+    let mut sig_t2 = Vec::with_capacity(nc * ng);
+    let mut d0 = Vec::with_capacity(nc * ng);
+    let mut d2 = Vec::with_capacity(nc * ng);
+    let mut sig_a = Vec::with_capacity(nc * ng);
+    let mut nu_sig_f = Vec::with_capacity(nc * ng);
+    let mut kappa_prompt_sig_f = Vec::with_capacity(nc * ng);
+    let mut kappa_decay_sig_f = Vec::with_capacity(nc * ng);
+    let mut chi = Vec::with_capacity(nc * ng);
+    let mut chi_p = Vec::with_capacity(nc * ng);
+    let mut chi_d = Vec::with_capacity(nc * idel * ng);
+    let mut beta_i = Vec::with_capacity(nc * idel);
+    let mut inv_vel = Vec::with_capacity(nc * ng);
+    let mut sig_s0_cells = Vec::with_capacity(nc);
+
+    let csr_core = dense_to_csr(ng, &[0.155, 0.0, 0.022, 0.285]);
+    let csr_blanket = dense_to_csr(ng, &[0.175, 0.0, 0.024, 0.330]);
+    let csr_refl = dense_to_csr(ng, &[0.170, 0.0, 0.015, 0.320]);
+
+    for &reg in regions {
+        match reg {
+            0 => {
+                let (st, sa, nsf) = ([0.185, 0.315], [0.008, 0.030], [0.014, 0.029]);
+                sig_t.extend_from_slice(&st);
+                sig_tr.extend_from_slice(&st);
+                sig_t2.extend_from_slice(&st);
+                d0.extend_from_slice(&[1.0 / (3.0 * st[0]), 1.0 / (3.0 * st[1])]);
+                d2.extend_from_slice(&[9.0 / (35.0 * st[0]), 9.0 / (35.0 * st[1])]);
+                sig_a.extend_from_slice(&sa);
+                nu_sig_f.extend_from_slice(&nsf);
+                chi.extend_from_slice(&[0.92, 0.08]);
+                chi_p.extend_from_slice(&[0.92, 0.08]);
+                chi_d.extend_from_slice(&[0.80, 0.20]);
+                sig_s0_cells.push(csr_core.clone());
+            }
+            1 => {
+                let (st, sa, nsf) = ([0.205, 0.365], [0.006, 0.035], [0.0025, 0.0040]);
+                sig_t.extend_from_slice(&st);
+                sig_tr.extend_from_slice(&st);
+                sig_t2.extend_from_slice(&st);
+                d0.extend_from_slice(&[1.0 / (3.0 * st[0]), 1.0 / (3.0 * st[1])]);
+                d2.extend_from_slice(&[9.0 / (35.0 * st[0]), 9.0 / (35.0 * st[1])]);
+                sig_a.extend_from_slice(&sa);
+                nu_sig_f.extend_from_slice(&nsf);
+                chi.extend_from_slice(&[0.92, 0.08]);
+                chi_p.extend_from_slice(&[0.92, 0.08]);
+                chi_d.extend_from_slice(&[0.80, 0.20]);
+                sig_s0_cells.push(csr_blanket.clone());
+            }
+            _ => {
+                let (st, sa, nsf) = ([0.188, 0.324], [0.003, 0.004], [0.0, 0.0]);
+                sig_t.extend_from_slice(&st);
+                sig_tr.extend_from_slice(&st);
+                sig_t2.extend_from_slice(&st);
+                d0.extend_from_slice(&[1.0 / (3.0 * st[0]), 1.0 / (3.0 * st[1])]);
+                d2.extend_from_slice(&[9.0 / (35.0 * st[0]), 9.0 / (35.0 * st[1])]);
+                sig_a.extend_from_slice(&sa);
+                nu_sig_f.extend_from_slice(&nsf);
+                chi.extend_from_slice(&[0.0, 0.0]);
+                chi_p.extend_from_slice(&[0.0, 0.0]);
+                chi_d.extend_from_slice(&[0.0, 0.0]);
+                sig_s0_cells.push(csr_refl.clone());
+            }
+        }
+        kappa_prompt_sig_f.extend_from_slice(&[1.0e-12, 1.0e-12]);
+        kappa_decay_sig_f.extend_from_slice(&[1.0e-13, 1.0e-13]);
+        beta_i.push(0.0037);
+        inv_vel.extend_from_slice(&[5.0e-9, 5.0e-8]);
+    }
+
+    MacroXsField {
+        n_cells: nc,
+        n_groups: ng,
+        delayed_groups: idel,
+        sig_t,
+        sig_tr,
+        sig_t2,
+        d0,
+        d2,
+        sig_a,
+        nu_sig_f,
+        kappa_prompt_sig_f,
+        kappa_decay_sig_f,
+        chi,
+        chi_p,
+        chi_d,
+        beta_i,
+        inv_vel,
+        sig_s0_cells,
+    }
+}
+
+fn build_ecco33_region_data(reg: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, CsrMatrixF64) {
+    let ng = 33_usize;
+    let mut sig_t = vec![0.0_f64; ng];
+    let mut sig_a = vec![0.0_f64; ng];
+    let mut nu_sig_f = vec![0.0_f64; ng];
+    let mut chi = vec![0.0_f64; ng];
+    let mut s0_dense = vec![0.0_f64; ng * ng];
+
+    for g in 0..ng {
+        let gf = usize_to_f64(g) / 32.0;
+        let (st, sa, nsf) = match reg {
+            0 => {
+                // MOX active fuel: harder spectrum, peak fission in fast & resonance bands
+                let st = 0.14 + 0.24 * gf + 0.06 * (gf * 6.0).sin().abs();
+                let sa = 0.0055 + 0.016 * gf * gf;
+                let fast_fiss = if g < 5 { 0.0045 } else { 0.0 };
+                let fiss = 0.0085 + 0.014 * (1.0 - 0.35 * gf) + fast_fiss;
+                (st, sa, fiss)
+            }
+            1 => {
+                // Depleted UO2 blanket: threshold fast fission + strong resonance capture
+                let st = 0.16 + 0.26 * gf;
+                let sa = 0.0035 + 0.020 * gf;
+                let fiss = if g < 4 { 0.0022 } else { 0.0008 * gf };
+                (st, sa, fiss)
+            }
+            _ => {
+                // Steel + Na reflector: low absorption, high scattering
+                let st = 0.17 + 0.28 * gf;
+                let sa = 0.0008 + 0.0035 * gf;
+                (st, sa, 0.0)
+            }
+        };
+        sig_t[g] = st;
+        sig_a[g] = sa;
+        nu_sig_f[g] = nsf;
+
+        // Watt-like fast fission spectrum concentrated in groups 0..10
+        let x = usize_to_f64(g);
+        chi[g] = if reg == 2 {
+            0.0
+        } else {
+            (-0.42 * x).exp() * (1.0 + 0.4 * x)
+        };
+    }
+
+    if reg != 2 {
+        let chi_sum: f64 = chi.iter().sum();
+        for c in &mut chi {
+            *c /= chi_sum;
+        }
+    }
+
+    // Full down-scattering matrix: self-scatter + elastic (1..3 groups) + inelastic (up to 10 groups)
+    for src in 0..ng {
+        let sig_s_out = sig_t[src] - sig_a[src];
+        if src + 1 == ng {
+            s0_dense[src * ng + src] = sig_s_out;
+            continue;
+        }
+        let max_dst = (src + 11).min(ng);
+        let mut weights = vec![0.0_f64; max_dst - src];
+        // Self-scatter fraction (~65-80%), decaying down-scatter tail
+        weights[0] = 3.5;
+        for (offset, w) in weights.iter_mut().enumerate().skip(1) {
+            let decay = (-0.55 * usize_to_f64(offset)).exp();
+            let inel_boost = if src < 11 { 1.4 } else { 0.75 };
+            *w = inel_boost * decay;
+        }
+        let w_sum: f64 = weights.iter().sum();
+        for (offset, &w) in weights.iter().enumerate() {
+            let dst = src + offset;
+            s0_dense[dst * ng + src] = sig_s_out * (w / w_sum);
+        }
+    }
+
+    (sig_t, sig_a, nu_sig_f, chi, dense_to_csr(ng, &s0_dense))
+}
+
+fn build_ecco33_xs(regions: &[usize]) -> MacroXsField {
+    let nc = regions.len();
+    let ng = 33_usize;
+    let idel = 1_usize;
+    let mut reg_cache = Vec::with_capacity(3);
+    for r in 0..3 {
+        reg_cache.push(build_ecco33_region_data(r));
+    }
+
+    let mut sig_t = Vec::with_capacity(nc * ng);
+    let mut sig_tr = Vec::with_capacity(nc * ng);
+    let mut sig_t2 = Vec::with_capacity(nc * ng);
+    let mut d0 = Vec::with_capacity(nc * ng);
+    let mut d2 = Vec::with_capacity(nc * ng);
+    let mut sig_a = Vec::with_capacity(nc * ng);
+    let mut nu_sig_f = Vec::with_capacity(nc * ng);
+    let mut kappa_prompt_sig_f = Vec::with_capacity(nc * ng);
+    let mut kappa_decay_sig_f = Vec::with_capacity(nc * ng);
+    let mut chi = Vec::with_capacity(nc * ng);
+    let mut chi_p = Vec::with_capacity(nc * ng);
+    let mut chi_d = Vec::with_capacity(nc * idel * ng);
+    let mut beta_i = Vec::with_capacity(nc * idel);
+    let mut inv_vel = Vec::with_capacity(nc * ng);
+    let mut sig_s0_cells = Vec::with_capacity(nc);
+
+    for &reg in regions {
+        let (st, sa, nsf, ch, csr) = &reg_cache[reg.min(2)];
+        sig_t.extend_from_slice(st);
+        sig_tr.extend_from_slice(st);
+        sig_t2.extend_from_slice(st);
+        for &s in st {
+            d0.push(1.0 / (3.0 * s));
+            d2.push(9.0 / (35.0 * s));
+        }
+        sig_a.extend_from_slice(sa);
+        nu_sig_f.extend_from_slice(nsf);
+        chi.extend_from_slice(ch);
+        chi_p.extend_from_slice(ch);
+        chi_d.extend_from_slice(ch);
+        for (g, &nsf_g) in nsf.iter().enumerate().take(ng) {
+            kappa_prompt_sig_f.push(nsf_g * 1.0e-11);
+            kappa_decay_sig_f.push(nsf_g * 7.0e-13);
+            inv_vel.push(1.0e-9 * (1.25_f64).powi(i32::try_from(g / 4).unwrap_or(0)));
+        }
+        beta_i.push(0.0037);
+        sig_s0_cells.push(csr.clone());
+    }
+
+    MacroXsField {
+        n_cells: nc,
+        n_groups: ng,
+        delayed_groups: idel,
+        sig_t,
+        sig_tr,
+        sig_t2,
+        d0,
+        d2,
+        sig_a,
+        nu_sig_f,
+        kappa_prompt_sig_f,
+        kappa_decay_sig_f,
+        chi,
+        chi_p,
+        chi_d,
+        beta_i,
+        inv_vel,
+        sig_s0_cells,
+    }
+}
+
+fn scalar_flux_l2_rel_diff(op: &MultiGroupOperator, a: &[f64], b: &[f64]) -> f64 {
+    let mut num_sq = 0.0_f64;
+    let mut den_sq = 0.0_f64;
+    for g in 0..op.n_groups {
+        for i in 0..op.n_cells {
+            let va = op.scalar_flux_at(a, g, i);
+            let vb = op.scalar_flux_at(b, g, i);
+            num_sq += (va - vb).powi(2);
+            den_sq += va * va;
+        }
+    }
+    (num_sq / den_sq.max(1.0e-30)).sqrt()
+}
+
+fn align_flux_sign_and_norm(op: &MultiGroupOperator, ref_flux: &[f64], test_flux: &mut [f64]) {
+    let mut dot_p = 0.0_f64;
+    let mut norm_r = 0.0_f64;
+    let mut norm_t = 0.0_f64;
+    for g in 0..op.n_groups {
+        for i in 0..op.n_cells {
+            let vr = op.scalar_flux_at(ref_flux, g, i);
+            let vt = op.scalar_flux_at(test_flux, g, i);
+            dot_p += vr * vt;
+            norm_r += vr * vr;
+            norm_t += vt * vt;
+        }
+    }
+    let scale = if dot_p < 0.0 { -1.0 } else { 1.0 } * (norm_r / norm_t.max(1.0e-30)).sqrt();
+    for v in test_flux.iter_mut() {
+        *v *= scale;
+    }
+}
+
+fn compute_exact_fvm_face_j0(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    mode: TransportMode,
+    phi: &[f64],
+) -> Vec<f64> {
+    let nc = mesh.num_cells();
+    let ng = xs.n_groups;
+    let nf = mesh.faces().len();
+    let mut j0 = vec![0.0_f64; ng * nf];
+    for (f_idx, f) in mesh.faces().iter().enumerate() {
+        if f.area_cm2 <= 0.0 {
+            continue;
+        }
+        let i = f.owner;
+        for g in 0..ng {
+            let i_idx = i * ng + g;
+            let d0_i = xs.d0[i_idx];
+            let d2_i = xs.d2[i_idx];
+            let val = match &f.kind {
+                FaceKind::Interior {
+                    neighbor,
+                    d_neighbor_cm,
+                } => {
+                    let j = *neighbor;
+                    let d0_j = xs.d0[j * ng + g];
+                    let inv_res = 1.0 / (f.d_owner_cm / d0_i + *d_neighbor_cm / d0_j);
+                    let (p0h_i, p0h_j) = match mode {
+                        TransportMode::TransportSp3 => {
+                            (phi[g * 2 * nc + 2 * i], phi[g * 2 * nc + 2 * j])
+                        }
+                        TransportMode::DiffusionP1 => (phi[g * nc + i], phi[g * nc + j]),
+                    };
+                    inv_res * (p0h_i - p0h_j)
+                }
+                FaceKind::Boundary(BoundaryCond::DirichletZero) => {
+                    let p0h_i = match mode {
+                        TransportMode::TransportSp3 => phi[g * 2 * nc + 2 * i],
+                        TransportMode::DiffusionP1 => phi[g * nc + i],
+                    };
+                    (d0_i / f.d_owner_cm) * p0h_i
+                }
+                FaceKind::Boundary(BoundaryCond::Albedo(alphas)) => {
+                    let alpha = alphas[g];
+                    match mode {
+                        TransportMode::DiffusionP1 => {
+                            let h00 = atome_kernel::marshak::marshak_p1_robin_f64(
+                                alpha,
+                                d0_i,
+                                f.d_owner_cm,
+                            )
+                            .unwrap();
+                            h00 * phi[g * nc + i]
+                        }
+                        TransportMode::TransportSp3 => {
+                            let h = atome_kernel::marshak::marshak_surface_matrix_f64(
+                                alpha,
+                                d0_i,
+                                d2_i,
+                                f.d_owner_cm,
+                            )
+                            .unwrap();
+                            h[0][0] * phi[g * 2 * nc + 2 * i]
+                                + h[0][1] * phi[g * 2 * nc + 2 * i + 1]
+                        }
+                    }
+                }
+                FaceKind::Boundary(BoundaryCond::MmsFlux(_)) => 0.0,
+            };
+            j0[g * nf + f_idx] = val;
+        }
+    }
+    j0
+}
+
+#[test]
+fn cmfd_exact_fixed_point_and_external_face_j0_equivalence() {
+    let coords = hex_ring_coords(1); // 7 hexes
+    let n_z = 3_usize;
+    let regions = build_hexz_core_regions(&coords, n_z, 0, 1);
+    let base = Hex2dMesh::new(
+        &coords,
+        &regions[..coords.len()],
+        20.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.1; 2]),
+    )
+    .unwrap();
+    let mesh = HexZMesh::new(
+        base,
+        vec![0.0, 30.0, 60.0, 90.0],
+        Some(regions.clone()),
+        BoundaryCond::Albedo(vec![0.05; 2]),
+    )
+    .unwrap();
+    let xs = build_2g_heterogeneous_xs(&regions);
+    let tol = EigenTol::verification();
+
+    for mode in [TransportMode::TransportSp3, TransportMode::DiffusionP1] {
+        let eigen_cfg = EigenConfig {
+            solver: EigenSolverKind::Wielandt,
+            precond: PrecondKind::Ic0,
+            ..Default::default()
+        };
+        let fvm = FvmNeutronicsSolver::new(mode, eigen_cfg);
+        let op = fvm.assemble_system(&mesh, &xs).unwrap();
+        let ref_sol = fvm.solve_eigenvalue(&op, &tol).unwrap();
+
+        let gmap = CoarseGroupMap::build(2, CmfdGroupMode::OneGroup).unwrap();
+        let cfg = CmfdConfig::default();
+        let coarse_auto =
+            condense_cmfd_operator(&mesh, &xs, &op, &ref_sol.flux.0, &gmap, &cfg, None).unwrap();
+
+        let ext_j0 = compute_exact_fvm_face_j0(&mesh, &xs, mode, &ref_sol.flux.0);
+        let coarse_ext =
+            condense_cmfd_operator(&mesh, &xs, &op, &ref_sol.flux.0, &gmap, &cfg, Some(&ext_j0))
+                .unwrap();
+
+        // External face_j0 matches internal FVM current condensation to machine precision
+        for (a, b) in coarse_auto
+            .within_group
+            .iter()
+            .zip(&coarse_ext.within_group)
+        {
+            let max_rel_diff = a
+                .values
+                .iter()
+                .zip(&b.values)
+                .map(|(&x, &y)| (x - y).abs() / x.abs().max(1.0))
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_rel_diff < 1.0e-13,
+                "{mode:?} external face_j0 rel mismatch: {max_rel_diff}"
+            );
+        }
+
+        // Fixed-point preservation: ||M_cmfd Phi* - (1/k*) F_cmfd Phi*||_2 / ||F_cmfd Phi*||_2 < 1e-12
+        let phi_c =
+            atome_neutronics::condense_coarse_flux(mode, op.n_cells, &gmap, &ref_sol.flux.0)
+                .unwrap();
+        let mc = coarse_auto.apply_m(&phi_c).unwrap();
+        let fc = coarse_auto.apply_f(&phi_c).unwrap();
+        let f_norm: f64 = fc.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let res: f64 = mc
+            .iter()
+            .zip(&fc)
+            .map(|(m, f)| (m - f / ref_sol.keff).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / f_norm;
+        assert!(
+            res < 1.0e-12,
+            "{mode:?} fixed-point preservation failed: residual={res}"
+        );
+    }
+}
+
+#[test]
+fn two_group_hexz_7hex_and_307hex_cmfd_parity_sp3_and_p1() {
+    let tol = EigenTol {
+        k_tol: 1.0e-9,
+        flux_tol: 5.0e-8,
+        fiss_tol: 5.0e-8,
+        inner_floor: 1.0e-10,
+    };
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+
+    // 1. 7-hex x 4-layer 3D Hex-Z heterogeneous core (SP3 & P1, 1G & 2G CMFD)
+    let coords7 = hex_ring_coords(1);
+    let reg7 = build_hexz_core_regions(&coords7, 4, 0, 1);
+    let base7 = Hex2dMesh::new(
+        &coords7,
+        &reg7[..coords7.len()],
+        21.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.15; 2]),
+    )
+    .unwrap();
+    let mesh7 = HexZMesh::new(
+        base7,
+        vec![0.0, 25.0, 55.0, 85.0, 110.0],
+        Some(reg7.clone()),
+        BoundaryCond::Albedo(vec![0.10; 2]),
+    )
+    .unwrap();
+    let xs7 = build_2g_heterogeneous_xs(&reg7);
+
+    for mode in [TransportMode::TransportSp3, TransportMode::DiffusionP1] {
+        let fvm = FvmNeutronicsSolver::new(mode, eigen_cfg);
+        let op = fvm.assemble_system(&mesh7, &xs7).unwrap();
+        let ref_sol = fvm.solve_eigenvalue(&op, &tol).unwrap();
+
+        for gmode in [
+            CmfdGroupMode::OneGroup,
+            CmfdGroupMode::TwoGroup { fast_split: 1 },
+        ] {
+            let cmfd_cfg = CmfdConfig {
+                group_mode: gmode,
+                ..Default::default()
+            };
+            let cmfd_sol =
+                solve_eigenvalue_cmfd(&mesh7, &xs7, &op, &eigen_cfg, &cmfd_cfg, &tol, None)
+                    .unwrap();
+            let dk = (cmfd_sol.solution.keff - ref_sol.keff).abs();
+            let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
+            align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
+            let l2_diff = scalar_flux_l2_rel_diff(&op, &ref_sol.flux.0, &flux_cmp);
+            assert!(
+                dk < 1.0e-8,
+                "7-hex {mode:?}/{gmode:?} |Delta k_eff|={dk} >= 1e-8"
+            );
+            assert!(
+                l2_diff < 1.0e-7,
+                "7-hex {mode:?}/{gmode:?} flux L2 diff={l2_diff} >= 1e-7"
+            );
+            assert!(
+                cmfd_sol.solution.residual < tol.fiss_tol,
+                "7-hex {mode:?}/{gmode:?} fine residual {} >= {}",
+                cmfd_sol.solution.residual,
+                tol.fiss_tol
+            );
+        }
+    }
+
+    // 2. 307-hex (120-deg sector R=17) x 6-layer = 1,842-cell 3D Hex-Z core (SP3 & P1)
+    let coords307 = hex_sector120_coords(17);
+    assert_eq!(coords307.len(), 307);
+    let reg307 = build_hexz_core_regions(&coords307, 6, 10, 14);
+    let mut base307 = Hex2dMesh::new(
+        &coords307,
+        &reg307[..coords307.len()],
+        21.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    base307.apply_sector120_symmetry_bcs(17, 2).unwrap();
+    let mesh307 = HexZMesh::new(
+        base307,
+        vec![0.0, 25.0, 55.0, 85.0, 115.0, 145.0, 170.0],
+        Some(reg307.clone()),
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    let xs307 = build_2g_heterogeneous_xs(&reg307);
+
+    for mode in [TransportMode::TransportSp3, TransportMode::DiffusionP1] {
+        let fvm = FvmNeutronicsSolver::new(mode, eigen_cfg);
+        let op = fvm.assemble_system(&mesh307, &xs307).unwrap();
+        let (ref_sol, ref_prof) = fvm.solve_eigenvalue_profiled(&op, &tol).unwrap();
+
+        let cmfd_cfg = CmfdConfig {
+            group_mode: CmfdGroupMode::OneGroup,
+            ..Default::default()
+        };
+        let cmfd_sol =
+            solve_eigenvalue_cmfd(&mesh307, &xs307, &op, &eigen_cfg, &cmfd_cfg, &tol, None)
+                .unwrap();
+
+        let dk = (cmfd_sol.solution.keff - ref_sol.keff).abs();
+        let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
+        align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
+        let l2_diff = scalar_flux_l2_rel_diff(&op, &ref_sol.flux.0, &flux_cmp);
+
+        assert!(
+            dk < 1.0e-8,
+            "307-hex {mode:?} |Delta k_eff|={dk} >= 1e-8 (cmfd={}, ref={})",
+            cmfd_sol.solution.keff,
+            ref_sol.keff
+        );
+        assert!(
+            l2_diff < 1.0e-7,
+            "307-hex {mode:?} flux L2 diff={l2_diff} >= 1e-7"
+        );
+        assert!(
+            cmfd_sol.fine_sweeps < usize::try_from(ref_prof.group_sweeps).unwrap_or(usize::MAX),
+            "307-hex {mode:?} CMFD fine_sweeps ({}) should be < Wielandt group_sweeps ({})",
+            cmfd_sol.fine_sweeps,
+            ref_prof.group_sweeps
+        );
+    }
+}
+
+#[test]
+fn ecco33_hexz_1g_and_2g_cmfd_parity_and_cpu_speedup() {
+    let coords = hex_ring_coords(5); // 91 hexes x 6 axial layers = 546 cells, 33 groups (36,036 SP3 DOF)
+    assert_eq!(coords.len(), 91);
+    let n_z = 6_usize;
+    let reg33 = build_hexz_core_regions(&coords, n_z, 3, 4);
+    let base = Hex2dMesh::new(
+        &coords,
+        &reg33[..coords.len()],
+        21.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let mesh = HexZMesh::new(
+        base,
+        vec![0.0, 20.0, 50.0, 80.0, 110.0, 140.0, 160.0],
+        Some(reg33.clone()),
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let xs = build_ecco33_xs(&reg33);
+    let tol = EigenTol {
+        k_tol: 1.0e-9,
+        flux_tol: 5.0e-8,
+        fiss_tol: 5.0e-8,
+        inner_floor: 1.0e-10,
+    };
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+
+    for mode in [TransportMode::TransportSp3, TransportMode::DiffusionP1] {
+        let fvm = FvmNeutronicsSolver::new(mode, eigen_cfg);
+        let op = fvm.assemble_system(&mesh, &xs).unwrap();
+
+        let t_ref = Instant::now();
+        let (ref_sol, ref_prof) = fvm.solve_eigenvalue_profiled(&op, &tol).unwrap();
+        let ref_ms = t_ref.elapsed().as_secs_f64() * 1.0e3;
+        let ref_sweeps = usize::try_from(ref_prof.group_sweeps).unwrap_or(usize::MAX);
+
+        for gmode in [
+            CmfdGroupMode::OneGroup,
+            CmfdGroupMode::TwoGroup { fast_split: 11 },
+        ] {
+            let cmfd_cfg = CmfdConfig {
+                group_mode: gmode,
+                ..Default::default()
+            };
+            let t_cmfd = Instant::now();
+            let cmfd_sol =
+                solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cmfd_cfg, &tol, None).unwrap();
+            let cmfd_ms = t_cmfd.elapsed().as_secs_f64() * 1.0e3;
+
+            let dk = (cmfd_sol.solution.keff - ref_sol.keff).abs();
+            let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
+            align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
+            let l2_diff = scalar_flux_l2_rel_diff(&op, &ref_sol.flux.0, &flux_cmp);
+
+            assert!(
+                dk < 1.0e-8,
+                "ECCO-33 {mode:?}/{gmode:?} |Delta k_eff|={dk} >= 1e-8"
+            );
+            assert!(
+                l2_diff < 1.0e-7,
+                "ECCO-33 {mode:?}/{gmode:?} flux L2 diff={l2_diff} >= 1e-7"
+            );
+            assert!(
+                cmfd_sol.fine_sweeps * 2 <= ref_sweeps,
+                "ECCO-33 {mode:?}/{gmode:?} expected >= 2x fewer sweeps: cmfd={}, wielandt={ref_sweeps}",
+                cmfd_sol.fine_sweeps
+            );
+            assert!(
+                cmfd_ms < ref_ms,
+                "ECCO-33 {mode:?}/{gmode:?} expected CPU speedup: cmfd={cmfd_ms:.1} ms vs wielandt={ref_ms:.1} ms (sweeps {} vs {ref_sweeps})",
+                cmfd_sol.fine_sweeps
+            );
+        }
+    }
+}
+
+#[test]
+fn cmfd_handles_upscatter_and_2d_axial_buckling_sp3_and_p1() {
+    let coords = hex_ring_coords(1); // 7 hexes
+    let regions = vec![0, 0, 1, 0, 1, 0, 1];
+    let mesh = Hex2dMesh::new(
+        &coords,
+        &regions,
+        20.0,
+        HexSubdivision::Hex1,
+        Some(1.2e-3),
+        BoundaryCond::Albedo(vec![0.1, 0.2, 0.35]),
+    )
+    .unwrap();
+
+    // 3-group XS with nonzero upscattering (g=2 -> g=1 and g=1 -> g=0)
+    let nc = mesh.num_cells();
+    let ng = 3_usize;
+    let idel = 1_usize;
+    let s0_core = dense_to_csr(
+        ng,
+        &[
+            0.12, 0.003, 0.001, // dst 0 (with upscatter from 1, 2)
+            0.030, 0.22, 0.015, // dst 1 (with upscatter from 2)
+            0.005, 0.045, 0.30, // dst 2
+        ],
+    );
+    let s0_refl = dense_to_csr(
+        ng,
+        &[
+            0.14, 0.004, 0.001, //
+            0.025, 0.25, 0.018, //
+            0.004, 0.040, 0.33, //
+        ],
+    );
+    let mut sig_t = Vec::with_capacity(nc * ng);
+    let mut sig_tr = Vec::with_capacity(nc * ng);
+    let mut sig_t2 = Vec::with_capacity(nc * ng);
+    let mut d0 = Vec::with_capacity(nc * ng);
+    let mut d2 = Vec::with_capacity(nc * ng);
+    let mut sig_a = Vec::with_capacity(nc * ng);
+    let mut nu_sig_f = Vec::with_capacity(nc * ng);
+    let mut chi = Vec::with_capacity(nc * ng);
+    let mut sig_s0_cells = Vec::with_capacity(nc);
+    for &r in &regions {
+        let (st, nsf) = if r == 0 {
+            ([0.18, 0.30, 0.42], [0.008, 0.014, 0.024])
+        } else {
+            ([0.20, 0.33, 0.44], [0.0, 0.0, 0.0])
+        };
+        sig_t.extend_from_slice(&st);
+        sig_tr.extend_from_slice(&st);
+        sig_t2.extend_from_slice(&st);
+        for &s in &st {
+            d0.push(1.0 / (3.0 * s));
+            d2.push(9.0 / (35.0 * s));
+        }
+        sig_a.extend_from_slice(&[0.01, 0.02, 0.03]);
+        nu_sig_f.extend_from_slice(&nsf);
+        if r == 0 {
+            chi.extend_from_slice(&[0.82, 0.16, 0.02]);
+        } else {
+            chi.extend_from_slice(&[0.0, 0.0, 0.0]);
+        }
+        sig_s0_cells.push(if r == 0 {
+            s0_core.clone()
+        } else {
+            s0_refl.clone()
+        });
+    }
+    let xs = MacroXsField {
+        n_cells: nc,
+        n_groups: ng,
+        delayed_groups: idel,
+        sig_t,
+        sig_tr,
+        sig_t2,
+        d0,
+        d2,
+        sig_a,
+        nu_sig_f,
+        kappa_prompt_sig_f: vec![1.0e-12; nc * ng],
+        kappa_decay_sig_f: vec![1.0e-13; nc * ng],
+        chi: chi.clone(),
+        chi_p: chi.clone(),
+        chi_d: chi,
+        beta_i: vec![0.0037; nc],
+        inv_vel: vec![1.0e-8; nc * ng],
+        sig_s0_cells,
+    };
+
+    let tol = EigenTol::verification();
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        allow_upscatter: true,
+        ..Default::default()
+    };
+
+    for mode in [TransportMode::TransportSp3, TransportMode::DiffusionP1] {
+        let fvm = FvmNeutronicsSolver::new(mode, eigen_cfg);
+        let op = fvm.assemble_system(&mesh, &xs).unwrap();
+        let ref_sol = fvm.solve_eigenvalue(&op, &tol).unwrap();
+
+        for gmode in [
+            CmfdGroupMode::OneGroup,
+            CmfdGroupMode::TwoGroup { fast_split: 2 },
+        ] {
+            let cmfd_cfg = CmfdConfig {
+                group_mode: gmode,
+                ..Default::default()
+            };
+            let cmfd_sol =
+                solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cmfd_cfg, &tol, None).unwrap();
+            let dk = (cmfd_sol.solution.keff - ref_sol.keff).abs();
+            let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
+            align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
+            let l2_diff = scalar_flux_l2_rel_diff(&op, &ref_sol.flux.0, &flux_cmp);
+
+            assert!(dk < 1.0e-11, "upscatter {mode:?}/{gmode:?} dk={dk}");
+            assert!(
+                l2_diff < 1.0e-10,
+                "upscatter {mode:?}/{gmode:?} l2={l2_diff}"
+            );
+            assert!(cmfd_sol.solution.residual < tol.fiss_tol);
+        }
+    }
+}

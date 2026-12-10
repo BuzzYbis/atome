@@ -1,5 +1,6 @@
 //! Multi-group SP3/P1 neutronics, Bondarenko XS evaluation, eigenvalue, discrete adjoint, and PCQM solvers.
 
+pub mod cmfd;
 pub mod eigen;
 mod envelope;
 pub mod krylov;
@@ -8,6 +9,11 @@ pub mod sp3;
 pub mod transient;
 pub mod xs;
 
+pub use cmfd::{
+    CmfdConfig, CmfdEigenSolution, CmfdGroupMode, CoarseCmfdOperator, CoarseGroupMap,
+    condense_cmfd_operator, condense_cmfd_operator_with_mode, condense_coarse_flux,
+    solve_eigenvalue_cmfd,
+};
 pub use eigen::{
     AssembleProfile, EigenConfig, EigenProfile, EigenSolution, EigenSolverKind,
     FvmNeutronicsSolver, KineticsParams, MultiGroupOperator, NeutronicsOperator,
