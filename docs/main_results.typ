@@ -583,7 +583,7 @@ On a 7-hex `Tri(1)` heterogeneous 3D core (`MOX` driver, upper/lower blankets, a
 
 == `1G` & `2G` `odCMFD` Acceleration on `2G` and `33G` `ECCO-33` Cores
 
-Pairing fine-group #SP3 transport sweeps with 1-group (`1G-CMFD`) or 2-group (`2G-CMFD`, `fast_split = 11` on `ECCO-33`) coarse-mesh finite-difference acceleration preserves exact fixed-point eigenvalues ($abs(Delta #keff) < 1.0 times 10^(-8)$) while cutting fine transport sweeps by a factor of `2.94`--`6.50` and delivering up to a $#sci(m7b-cmfd-rows.at(5).at(11), sig: 3)$fold pure-solver CPU speedup on the 33-group `ECCO-33` core (@tab:m7b-cmfd, @fig:m7b-conv-cmfd).
+Pairing fine-group #SP3 transport sweeps with 1-group (`1G-CMFD`) or 2-group (`2G-CMFD`, `fast_split = 11` on `ECCO-33`) coarse-mesh finite-difference acceleration preserves exact fixed-point eigenvalues ($abs(Delta #keff) < 1.0 times 10^(-8)$) while cutting fine transport sweeps by a factor of `2.94`--`6.50` and delivering up to a $#sci(m7b-cmfd-rows.at(5).at(11), sig: 3)$-fold pure-solver CPU speedup on the 33-group `ECCO-33` core (@tab:m7b-cmfd, @fig:m7b-conv-cmfd).
 
 #figure(
   block[
