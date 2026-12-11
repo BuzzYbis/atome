@@ -1023,3 +1023,135 @@ Smaller supporting changes:
 1. **Provenance hashing is now the critical path:** ≈0.3 s for 78 MB on the main domain (Digestif's portable C runs at ≈270 MB/s). Hardware SHA-256 (ARMv8 SHA2 instructions, e.g. via CommonCrypto, ≈2 GB/s) through a C stub would cut this about 7× without changing the digest's definition.
 2. **Card layout.** Every card (a record plus six field strings) survives to the end of the parse and is promoted to the major heap: GC is ≈40 % of worker CPU. A struct-of-arrays card table (line offsets plus unboxed MAT/MF/MT) with fields parsed straight from the text would make ingestion nearly allocation-free. It changes the public `card` type.
 3. **Downstream pipeline.** Collapse, validation and HDF5 writing (≈0.1 s) remain sequential.
+
+## 14. M7 Audit & M8 Readiness Pass (Pass 11)
+
+**Scope.** A review of Services A and B against the Milestone 7 deliverables and of the environment needed to start M8 on a Blackwell RTX host. The audit was cut short; its findings were checked and fixed inline.
+
+### 14.1 Defects Found and Fixed
+
+| Finding | Fix |
+|---|---|
+| `--nz N` did not distribute exactly `N` layers over the five axial zones | `C25` `axial_zone_layers` (Creusot-proved exact split, every zone `>= 1`), used by `spx-bench` |
+| `--sector120 --subdivision tri1` crashed with a melt alarm | rejected up front (`--sector120 requires --subdivision hex1`) |
+| Sector parity reported `0.0` when it was not evaluated (a vacuous pass) | reported as `NaN` |
+| Sector runs reconstructed the centre-assembly pins at one third of their power | centre assembly reconstructed from its full physical power |
+| `outer_ring = 2^64 - 1` in a core-map JSON panicked the loader | `validate()` rejects `outer_ring > HEX_MAX_RING` before the `C17` counts |
+| The committed core-map JSON was never read under `make` (cwd-relative path) | `ATOME_CORE_MAP`, then the JSON from the working directory or an ancestor, then the builtin map; source and SHA-256 recorded in the provenance |
+| Unknown region names silently fell back to other regions | region resolution fails closed |
+| Scorecard lacked mesh, core-map and dirty-tree provenance | `mesh_subdivision`, `cells_per_hex`, `n_groups`, `core_map_sha256` columns (appended at the end, so the Typst readers are unaffected) and `-dirty` git SHAs |
+
+### 14.2 Proofs and M8 Readiness
+
+- **`C25` `axial`** (M7a) and **`C21` `batch_layout`** (M8c, proved ahead): exact five-zone split; replica-fastest batched GPU layout with exact counts, in-bound offsets and their inverse.
+- **CUDA scaffold.** `atome-cuda` builds and lints clean with and without `--features cuda`; the PTX disk-cache key covers architecture, NVRTC options and source (atomic stores); CPU-oracle fixtures carry mesh, group and core-map descriptors and are byte-reproducible.
+- **`scripts/blackwell_bootstrap.sh`.** `--dry-run`, `--with-service-a`, `--verify`; warnings for `nvcc < 12.8`, compute capability other than 12.x, driver `< 570` and ECC disabled.
+
+### 14.3 Gaps Left Open
+
+Reference values are not encoded with pass/fail bands; the start-up states, the Doppler definition and the kinetics state differ from the specification (900/720 K instead of isothermal 600 K, 600 -> 1500 K Doppler, kinetics on `Conf2`); the synthetic data fail the reference bands; `--bundle` is not yet drop-in for the 33-group Service A bundle.
+
+## 15. M7 Performance & Proof Pass (Pass 12: Aggregated odCMFD, Parallel Coarse Solves, NLI Damping Release)
+
+**Scope.** The precision upgrades (full-core `Tri(1) × 40` start-up, `Tri(8) × 120` eigen demo at Verification Mode, `919`-SA fine-mesh and `NEM` oracles) roughly doubled the report wall time. This pass recovers it without changing any reported observable, and adds the proofs the new kernels index with.
+
+### 15.1 Profile (Before)
+
+| Suite | Wall | Where the time went |
+|---|---:|---|
+| `spx-bench` `Tri(1) × 40` (`220,560` cells) | 94.6 s | ~75 % inner `PCG` (compact SpMV 29 %, block `IC(0)` sweeps 37 %, vector updates 8 %) over ~20 Wielandt solves |
+| `m7b-bench` | 124.6 s | `SPX-919-33G` benchmark 58 s; fine-mesh `FVM` oracles 22 s; `NEM` oracles 36 s (70 % of `NEM` CPU in the `D_hat` face updates, 77 nodal updates per solve) |
+| `eigen_demo` `Tri(8) × 120` | 21.0 s | forward + adjoint Wielandt at `fiss_tol = 1e-12` |
+
+The existing cell-wise `1G-CMFD` needed only 20 fine sweeps on `Tri(1) × 40` (Wielandt: 92), but its 1-group coarse solve (`220,560` unknowns, serial `ILU(0)` + `BiCGSTAB`) took 4.3 s of its 4.9 s.
+
+### 15.2 Changes
+
+1. **Slab-parallel coarse `ILU(0)` and parallel `BiCGSTAB`** (`atome-neutronics/src/coarse_krylov.rs`). Rows split into contiguous slabs; the factor keeps the in-slab couplings (block Jacobi across slabs) located by Creusot-proved row windows (`C26`). One slab is bitwise the serial natural-order factor (unit test against a reference `ILU(0)`); slabs only above `32,768` rows, because a 4-slab cut of the `16,542`-node `SPX-919-33G` coarse problem raised `1G-CMFD` from 82 to 150 cycles.
+2. **Hexagon-aggregated odCMFD** (`atome-neutronics/src/cmfd/agg.rs`, `CmfdConfig::spatial_block`). Every `b` consecutive fine cells form a coarse node (`C27`); on `Tri(k)` meshes `b = 6 k^2` is one hexagon per axial layer. Node rates are sums of the energy-collapsed cell rates, coarse-face currents are sums of the fine face currents on the face, `D~` uses node-centroid distances and `D^` closes the current exactly, so a converged fine eigenpair is a fixed point; the coarse problem reuses the existing assembly and Wielandt machinery through an aggregated mesh cache. Periodic (rotational sector) couplings, whose centroids live in different frames, take owner-frame distances.
+3. **CMFD acceptance floor.** The final fine residual gate is `max(fiss_tol, 1e-11)` (the Wielandt acceptance floor at `fiss_tol = 1e-12`) and the fine inner tolerance never drops below `1e-13`; at Verification Mode the residual check otherwise read `1.02e-12` and drove the inner `PCG` to an unreachable `1e-14`.
+4. **Wiring.** `spx-bench`: every forward solve on aggregated `1G-CMFD`, the adjoint seeded with the forward eigenvector; the CPU-oracle snapshot keeps Wielandt (sealed fixtures unchanged). `eigen_demo`: forward on aggregated `1G-CMFD`, warm-started adjoint. `m7b-bench`: the `Tri(1)`/`Tri(2)` `FVM` oracles on aggregated `1G-CMFD` (the Wielandt-vs-CMFD benchmark itself is untouched).
+5. **`NLI` damping release** (`TrigonalNemConfig::d_hat_release_res = 1e-3`). `D_hat` updates keep `d_hat_damping = 0.5` while the nodal current residual is large and use `omega = 1` once it is below `1e-3`; the fixed point does not depend on `omega`. Sweep on the full-core `Tri(1)` solve: `omega = 0.5 / 0.7 / 0.85 / 1` -> 77 / 55 / 45 / 38 updates, identical `k` to 1e-12.
+
+**Rejected after measurement.** Smaller coarse Wielandt shift margins (`delta_min = 0.04 / 0.02 / 0.01`: harder shifted solves, 26 cycles, up to 5.6x slower); 2–3 fine sweeps per CMFD cycle (cycle count unchanged); cell-wise CMFD for the `RZ` depletion demo (warm starts one day apart: 150 s vs 11.5 s, Wielandt kept); a symbolic Kani tiling harness for `C26` (64-bit symbolic division intractable; the tiling is covered by the Creusot proof).
+
+### 15.3 Results (`report-assets`, Apple M2, `run_meta.csv` solver wall times)
+
+| Suite | Before | After | Speedup |
+|---|---:|---:|---:|
+| **`spx-bench`** `Tri(1) × 40` | 94.6 s | **35.9 s** | **2.6x** |
+| **`m7a-scorecard`** (`spx` + `OECD` + `NRI`/`CRW`) | 107.4 s | **47.7 s** | **2.3x** |
+| **`m7b-bench`** | 124.6 s | **90.0 s** | **1.4x** |
+| **`eigen_demo`** `Tri(8) × 120` | 21.0 s | **12.5 s** | **1.7x** |
+| Report total (8 suites) | 286 s | **186 s** | **1.5x** |
+
+Per-solve detail: `Tri(1) × 40` cold `Conf1` 5.29 s (Wielandt) -> 1.44 s, warm S-curve step 3.34 s -> 1.13 s; `m7b` `Tri(2)` `FVM` oracle 11.9 s -> 2.0 s, `60`-layer `Tri(1)` 8.9 s -> 2.4 s, full-core `Tri(1)` `NEM` 12.7 s -> 6.8 s. The untouched `deplete` / `th` / `transient` / `kgh` / `OECD` / `CRW` suites vary by ±15 % run to run (isolated reruns match their old times). A full `report-assets` into `docs/results` also contends with the IDE's Typst language server, which recompiles the report whenever a result file changes; the numbers above come from a run into an unwatched directory.
+
+**Equivalence.** Against the pre-pass `docs/results/`, every CSV value is identical to its printed digits except: `eigen_demo` `delta_k_pcm` `5.6e-11 -> 1.0e-9` (`k_fwd` 15th digit); `spx` adjoint mismatch `1.1e-8 -> 2.6e-8 pcm`, sector parity `5.8e-9 -> 5.6e-8 pcm`, energy-balance and pin-conservation errors at `1e-15`; `NEM` adjoint mismatch `1.5e-8 -> 2.6e-8 pcm`; timing-derived `speedup_x`. All stay orders of magnitude inside their gates.
+
+### 15.4 Verification
+
+- **Creusot `Proved (187 files)`** (+10): `C26` `slab` (`slab_count_for`, `slab_range`, `slab_tiling`, `sorted_row_window` sound and complete, multiplication lemmas) and `C27` `aggregate` (`block_aggregate_count`, `block_aggregate_of`, `block_member`).
+- **Kani `62/62`** in `atome-kernel` (+4: overflow-free `slab_range` on arbitrary `usize`, sound/complete `sorted_row_window`, block-map round trip and `block_member` decomposition on bounded operands; symbolic 64-bit division and products are left to the unbounded Creusot proofs) and `2/2` in `atome-data`.
+- **Tests** `186 passed`, 0 failed (`cargo test --workspace --release`), including the aggregated-CMFD parity test (full core and periodic sector, `Tri(1)`/`Tri(2)`: `|Delta k| <= 2.2e-14`) and the slab-`ILU(0)` equivalence test; strict workspace `clippy` (default and `--no-default-features`) and `cargo fmt` clean.
+
+### 15.5 Next ROI
+
+1. **Adjoint.** The Wielandt adjoint is now the largest single solve (`spx` ~3.5 s, eigen demo ~8 s); an adjoint odCMFD (condensation with transposed currents) would cut it like the forward.
+2. **`NEM` face updates.** ~20 % of the `D_hat` CPU is flux-independent (`sp3_1d_eigen_modes`, hyperbolic coefficients, coupling matrices, material weights, `diag_entry`); caching it per material and node width is bitwise neutral.
+3. **`2G-CMFD`** on `SPX-919-33G` needs 111 cycles vs 82 for `1G`; its coarse symmetric block Gauss–Seidel solve is the lever.
+4. **Transient pins.** `transient_demo` spends 55 % in the pin conduction (MOX `k`/`c_p` closures, tridiagonal assembly) with ~5 % in allocations.
+
+## 16. M7 Performance & Proof Pass 13 (Adjoint odCMFD, Damping Ladder, Sweep Kernels, NEM and Pin Reuse)
+
+Follow-up to §15.5. Two process fixes come first: the long verification gates now hold a macOS sleep assertion (`KEEP_AWAKE := caffeinate -is` in the root `Makefile` for `kani`, `creusot`, `creusot-prove`, `m7a-scorecard`, `m7b-bench`, `report-assets`; empty where `caffeinate` is absent). A `make kani` that started while the Mac was idle only advanced during 10 s maintenance wakes and took 48 min (394 s CPU); held awake it takes 1 min 22 s.
+
+### 16.1 Findings (profiling and traces)
+
+- **`odCMFD` damping stuck at 0.5.** A single fission-source spike halved the prolongation relaxation and nothing restored it: `SPX-919-33G` `1G-CMFD` ran 73 of its 82 cycles at `omega = 0.5` (contraction 0.83), `2G-CMFD` 111 cycles. The `Hex1` (hexagon-pitch) cells make the full prolongation overshoot some modes by up to ~2.5x, so `omega` alternates `1 / 0.5` once it is restored (~0.4 per two cycles). Larger `od_damping` (0.15–0.5) removed the spikes but slowed convergence (53–83 cycles); fixed `omega` 0.6/0.7 gave 67–68 cycles; gradual restore (x1.5) 86.
+- **Cold first coarse solve.** One fine sweep from the flat guess left face currents so far from any mode that the first `SPX-919-33G` coarse eigensolve took 2,479 `BiCGSTAB` iterations with 21 breakdowns (2.3 s); after three sweeps it takes 19.
+- **Stopping test after a damped cycle.** With alternating `omega`, the step right after an `omega = 0.5` cycle is small while the error the next full step exposes is not: flux `L2` error against a `1e-12`-residual reference `1.9e-8` (`1G`) / `3.2e-8` (`2G`) vs `5e-9` for `Wielandt`.
+- **Serial group-sweep kernels.** `accumulate_in_scatter_rhs_cell_cache` (9.3 s CPU over `m7b-bench`) and the scalar-flux update ran serially over all cells for every group of every sweep.
+- **`NEM` face updates** recomputed the flux-independent node data (1D `SP3` eigenmodes, hyperbolic basis, conductance matrix `K`) at every face, group and `D_hat` update.
+- **Transient pins.** Each pin step allocated ~14 buffers and evaluated the `t_prev` conductances twice; the 20 axial pins of a channel ran serially under an 8-way channel loop (performance cores idle while efficiency cores finished).
+
+### 16.2 Changes
+
+1. **Adjoint `odCMFD`** (`solve_adjoint_cmfd`, `cmfd::Direction`). The within-group `SP3` (x5 scaled) and `P1` blocks are symmetric (checked entrywise to `1e-12` of the block maximum; assembly round-off is `~1e-17`) and the scalar-flux extraction `(1, -2)` equals the source injection, so `M^T phi* = F^T phi* / k` is a forward-form problem with `S_0^T` and swapped `chi` / `nu_sig_f`. The unchanged machinery runs on it: adjoint (reverse-order) group sweeps, `F^T` sources, coarse tables collapsed from `S_0^T` (`precompute_scatter_and_chi_transposed`), production read from `chi`. Same gates as the Wielandt adjoint (tightened tolerances, `|k* - k_fwd| < min(10 k_tol, 1e-7)`, fine `M^T` residual); non-self-adjoint operators go straight to Wielandt. Used by the `spx-bench` `Conf2` kinetics adjoint and the eigen demo adjoint (the sealed oracle and RZ adjoints stay Wielandt).
+2. **`C28` damping ladder** (`atome_kernel::damping`, used by `cmfd.rs`): `omega = 2^-level`, one level deeper after a spike (cap 3), one level back otherwise; convergence is accepted only at level 0. Plus a no-progress guard (12 cycles without a new best source change -> Wielandt fallback) and `CmfdConfig::init_sweeps = 3` on cold starts.
+3. **Parallel current aggregation** (`cmfd/agg.rs`): one sum per coarse face in serial order over rayon (bitwise neutral).
+4. **Parallel group-sweep kernels** (`eigen.rs`): in-scatter source and scalar-flux update in 4,096-cell blocks above 8,192 cells (bitwise neutral).
+5. **`NEM` statics cache** (`nem.rs`, `NemStaticsCache`): the flux-independent node data per exact material (bit patterns of `D0, D2, Sig_r, Sig_t2` over all groups) and half-width, built once per solve in the `D_hat` state; the per-update path keeps the same arithmetic (bitwise neutral).
+6. **Pin step** (`atome-th`): `t_prev` conductances reused for the first Picard iterate (only `G_conv` depends on the next `h_conv`), per-thread scratch buffers, and the axial pins of each channel as parallel tasks collected in axial order (bitwise neutral).
+
+### 16.3 Results
+
+Interleaved old (Pass 12) / new (Pass 13) binaries, ABBA order with 20 s pauses, solver wall times from `run_meta.csv`:
+
+| Suite | Pass 12 | Pass 13 | Speedup |
+|---|---:|---:|---:|
+| **`eigen_demo`** `Tri(8) × 120` | 12.62 / 12.57 s | **6.29 / 6.25 s** | **2.0x** |
+| **`spx-bench`** `Tri(1) × 40` | 30.88 / 31.37 s | **27.60 / 27.39 s** | **1.13x** |
+| **`transient_demo`** | 13.65 / 13.41 s | **11.79 / 11.91 s** | **1.14x** |
+| **`m7b-bench`** | 89.51 s (second run 112.40 s, throttled) | **63.87 / 65.52 s** | **1.38x** (vs the first run) |
+
+The full `report-assets` run of this pass (one sequential, partly throttled run) records 169.7 s of solver time over the 8 suites against 186 s at the end of Pass 12.
+
+Per-solve detail (standalone runs): `SPX-919-33G` `1G-CMFD` 82 cycles / 7.9 s -> 42 cycles / 2.7 s, `2G-CMFD` 111 cycles / 22.7 s -> 42 cycles / 7.6 s, the `Wielandt` reference 26.0 s -> 20.8 s (sweep kernels only); eigen demo (forward unchanged, adjoint now CMFD) 12.5 s -> 6.4 s; `NEM` sector `Tri(1)` 7.19 s -> 6.94 s; transient demo 13.8 s -> 12.0 s.
+
+**Equivalence.** Against the Pass 12 `docs/results/`, every CSV value is identical to its printed digits except timing columns, the `m7b_cmfd_bench` iteration counts and these residual-level diagnostics: eigen-demo `delta_k_pcm` `1.0e-9 -> 1.7e-9`; `spx` adjoint mismatch `2.6e-8 -> 6.2e-9 pcm`, `Tri(1)` 120° sector parity `5.6e-8 -> 3.1e-7 pcm` (`3e-12` in `k`, at the solve tolerance), pin-reconstruction conservation `2.8e-15 -> 2.1e-15`; `m7b` `cmfd_dk_pcm` `1.5e-7 -> 2.8e-8`. Accuracy check on `SPX-919-33G` against a `1e-12`-residual reference: flux `L2` error `Wielandt` `4.1e-9`, `1G-CMFD` `3.9e-9`, `2G-CMFD` `5.0e-9`. The sweep-kernel, `NEM` and pin changes are bitwise neutral (all suites diffed run to run).
+
+**Timing caveat.** The host is a fanless MacBook Air M2: in a full `report-assets` run the late suites (`m7a`, `m7b`) run 30–50 % slower than standalone with identical iteration counts (thermal throttling), so §15's `report-assets` wall times and this pass's are not comparable one to one. The table above uses interleaved old/new binaries (ABBA order, 20 s pauses).
+
+### 16.4 Verification
+
+- **Creusot `Proved (190 files)`** (+3: `C28` `damping_level_next`, `damping_accepts_convergence`, lemma `calm_cycles_restore_full_prolongation`).
+- **Kani `63/63`** in `atome-kernel` (+1: the level ladder reproduces the floating-point halve/double rule bit for bit) and `2/2` in `atome-data`; `make kani` 1 min 22 s.
+- **Tests** `188 passed`, 0 failed, 2 ignored (`cargo test --workspace --release`), including the new adjoint-CMFD parity test (full core and 120° periodic sector, `Tri(1)`/`Tri(2)`, cell `1G`, node `1G`, cell `2G`: `|Delta k| <= 1.0e-13`, flux `L2 <= 1.0e-11` against the Wielandt adjoint) and the damping-ladder unit test; strict workspace `clippy --all-targets -D warnings`, `--no-default-features` `clippy`, `cargo fmt --check` clean.
+
+### 16.5 Next ROI
+
+1. **`Wielandt` reference** on `SPX-919-33G` (20.8 s, the largest single solve of `m7b-bench`): its shifted multigroup `GMRES` (`gmres_matrix_free_ws`) dominates; it is the comparison baseline and the sealed oracle path, so it was left alone.
+2. **`NEM` per-face work.** `build_node_1d` (source moments, transverse-leakage reconstruction, material weights) is ~10 % of `m7b-bench` CPU, and the `D_hat` update opens one parallel region per group.
+3. **`2G-CMFD` cold start.** The first four `2G` coarse solves still cost ~2 s of 7.6 s (`BiCGSTAB` breakdowns -> `GMRES`).
+4. **Pin Picard start.** An extrapolated initial iterate would save Picard iterations (MOX `k`/`c_p` closures and `TDMA` are ~45 % of the transient) but changes results within the Picard tolerance.

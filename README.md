@@ -43,6 +43,7 @@ JEFF-3.3 / ENDF-6 ──▶ service_a/ (OxCaml 5.4.0+ox) ──▶ NuclearDataBu
 | Path | Description |
 | :--- | :--- |
 | [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | Repository architecture, crate/module layout & layering boundaries |
+| [`docs/USAGE.md`](docs/USAGE.md) | Step-by-step usage guide: running simulations only (Linux/macOS) and full contributor setup (Service A, proofs, docs, profiling, CUDA) |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Engineering milestones (`M0`–`M7b`), proof gates & execution strategy |
 | [`docs/REVIEW_SPEC.md`](docs/REVIEW_SPEC.md) | Closed technical specification review ledger (`REV-001`–`REV-055`, Status: Closed) |
 | [`docs/REVIEW.md`](docs/REVIEW.md) | M0–M3 implementation audit findings & gate tracker |
@@ -59,6 +60,8 @@ JEFF-3.3 / ENDF-6 ──▶ service_a/ (OxCaml 5.4.0+ox) ──▶ NuclearDataBu
 ---
 
 ## Building & Verification Commands
+
+For step-by-step instructions — starting with **running simulations only** (safe Rust CLI on Linux/macOS, no OCaml/Creusot/Typst required) and continuing to the **full contributor setup** (Service A, Creusot/Kani proofs, Typst PDFs, profiling, and CUDA) — see [`docs/USAGE.md`](docs/USAGE.md).
 
 > **Pinned Toolchain & System Dependencies:**
 > - **OxCaml (`service_a/`):** Pinned local switch `5.4.0+ox` (via `service_a/_opam`). Currently uses boxed `private float` units without `float#` syntax extensions yet, so standard OCaml 5.4+ or OxCaml `5.4.0+ox` builds cleanly until `float#` hot loops are enabled.

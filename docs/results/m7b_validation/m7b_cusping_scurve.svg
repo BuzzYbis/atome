@@ -39,35 +39,13 @@
     <line x1="101.00" y1="129.55" x2="733.00" y2="129.55" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
     <line x1="95.00" y1="129.55" x2="101.00" y2="129.55" stroke="#0f172a" stroke-width="1.2"/>
     <text x="89.00" y="129.55" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
-    <polyline points="101.00,129.55 132.60,147.26 164.20,147.26 195.80,173.05 227.40,173.05 259.00,207.20 290.60,207.20 322.20,247.88 353.80,247.88 385.40,292.01 417.00,292.01 448.60,335.74 480.20,335.74 511.80,375.03 543.40,375.03 575.00,406.53 606.60,406.53 638.20,428.39 669.80,428.39 701.40,440.45 733.00,440.45" fill="none" stroke="#dc2626" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10,6"/>
-    <polyline points="101.00,129.55 132.60,134.71 164.20,147.26 195.80,159.50 227.40,173.05 259.00,190.26 290.60,207.20 322.20,228.70 353.80,247.88 385.40,272.19 417.00,292.01 448.60,317.06 480.20,335.74 511.80,359.16 543.40,375.03 575.00,394.65 606.60,406.53 638.20,420.87 669.80,428.39 701.40,437.91 733.00,440.45" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="101.00,129.55 113.64,129.55 126.28,129.55 138.92,147.26 151.56,147.26 164.20,147.26 176.84,147.26 189.48,147.26 202.12,173.05 214.76,173.05 227.40,173.05 240.04,173.05 252.68,173.05 265.32,207.20 277.96,207.20 290.60,207.20 303.24,207.20 315.88,207.20 328.52,247.88 341.16,247.88 353.80,247.88 366.44,247.88 379.08,247.88 391.72,292.01 404.36,292.01 417.00,292.01 429.64,292.01 442.28,292.01 454.92,335.74 467.56,335.74 480.20,335.74 492.84,335.74 505.48,335.74 518.12,375.03 530.76,375.03 543.40,375.03 556.04,375.03 568.68,375.03 581.32,406.53 593.96,406.53 606.60,406.53 619.24,406.53 631.88,406.53 644.52,428.39 657.16,428.39 669.80,428.39 682.44,428.39 695.08,428.39 707.72,440.45 720.36,440.45 733.00,440.45" fill="none" stroke="#dc2626" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10,6"/>
+    <polyline points="101.00,129.55 113.64,130.70 126.28,133.06 138.92,136.66 151.56,141.45 164.20,147.26 176.84,151.92 189.48,156.92 202.12,162.13 214.76,167.50 227.40,173.05 240.04,179.93 252.68,186.84 265.32,193.66 277.96,200.43 290.60,207.20 303.24,216.12 315.88,224.62 328.52,232.67 341.16,240.37 353.80,247.88 366.44,258.27 379.08,267.76 391.72,276.42 404.36,284.42 417.00,292.01 429.64,303.02 442.28,312.68 454.92,321.17 467.56,328.76 480.20,335.74 492.84,346.32 505.48,355.24 518.12,362.78 530.76,369.26 543.40,375.03 556.04,384.16 568.68,391.52 581.32,397.47 593.96,402.36 606.60,406.53 619.24,413.44 631.88,418.72 644.52,422.75 657.16,425.87 669.80,428.39 682.44,433.62 695.08,436.83 707.72,438.73 720.36,439.83 733.00,440.45" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
     <rect x="101.00" y="114.00" width="632.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
-    <circle cx="101.00" cy="129.55" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="132.60" cy="134.71" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="164.20" cy="147.26" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="195.80" cy="159.50" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="227.40" cy="173.05" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="259.00" cy="190.26" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="290.60" cy="207.20" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="322.20" cy="228.70" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="353.80" cy="247.88" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="385.40" cy="272.19" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="417.00" cy="292.01" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="448.60" cy="317.06" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="480.20" cy="335.74" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="511.80" cy="359.16" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="543.40" cy="375.03" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="575.00" cy="394.65" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="606.60" cy="406.53" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="638.20" cy="420.87" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="669.80" cy="428.39" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="701.40" cy="437.91" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
-    <circle cx="733.00" cy="440.45" r="2.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
     <rect x="101.00" y="40.00" width="632.00" height="64.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
     <line x1="262.30" y1="58.00" x2="288.30" y2="58.00" stroke="#dc2626" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="6,4"/>
     <text x="296.30" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Stair-Stepped Layer Snapping</text>
-    <line x1="208.64" y1="86.00" x2="234.64" y2="86.00" stroke="#1d4ed8" stroke-width="3"/>
-    <circle cx="221.64" cy="86.00" r="3.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.1"/>
+    <line x1="208.64" y1="86.00" x2="234.64" y2="86.00" stroke="#1d4ed8" stroke-width="3.2" stroke-linecap="round"/>
     <text x="242.64" y="86.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Bilinear Flux-Weighted (AxialRodWeights)</text>
     <text x="417.00" y="505.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">21-SCP Bank Insertion [%]</text>
     <text x="26.32" y="285.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.32 285.00)">Δρ [pcm]</text>

@@ -23,14 +23,14 @@ use atome_neutronics::{
     MeshSparsityPattern, MultiGroupOperator, TransientConfig, TransientExpansionConfig,
     TransientSolver, TransientState, TransportMode, normalize_power,
 };
-use atome_th::{ThModelConfig, ThermalExpansionParams};
+use atome_th::{PinSolverConfig, ThModelConfig, ThermalExpansionParams};
 use atome_viz::charts::{LineSeriesSpec, write_line_chart_svg, write_multi_line_chart_styled_svg};
 use atome_viz::telemetry::write_run_metadata_csv;
 
 use crate::sfr_bench::{SpxBenchOpts, run_spx_bench};
 use crate::transient_cli::{
-    TransientXsProv, build_m6_bundle, build_transient_fixture, calibrate_b10_for_dollars,
-    jeff8_lambdas, rz_cell_to_th_map, solve_coupled_steady,
+    TransientXsProv, build_m6_bundle, calibrate_b10_for_dollars, jeff8_lambdas, rz_cell_to_th_map,
+    solve_coupled_steady,
 };
 use crate::{demo_deplete_bundle, detect_host_hardware, pack_zone_macro_xs, uniform_edges};
 
@@ -89,7 +89,7 @@ fn solve_oecd_step_state(
 }
 
 fn build_oecd_mesh_and_vols(fast: bool) -> Result<(RzMesh, [f64; 2]), String> {
-    let (n_r, n_z) = if fast { (12, 12) } else { (24, 24) };
+    let (n_r, n_z) = if fast { (20, 20) } else { (60, 60) };
     let r_edges = uniform_edges(100.0, n_r);
     let z_edges = uniform_edges(100.0, n_z);
     let mut regs = Vec::with_capacity(n_r * n_z);
@@ -244,7 +244,7 @@ pub fn run_oecd_sfr_bench(out_dir: &Path, fast: bool) -> Result<OecdBurnupResult
     let bundle = demo_deplete_bundle()?;
     let chain = [922_380_u32, 942_390_u32, 942_400_u32];
     let (mesh, zone_vols) = build_oecd_mesh_and_vols(fast)?;
-    let mesh_tag = if fast { "12x12 RZ" } else { "24x24 RZ" };
+    let mesh_tag = if fast { "20x20 RZ" } else { "60x60 RZ" };
     let provider = BondarenkoXsProvider::new(&bundle);
     let builder = BundleBatemanBuilder::new(
         &bundle,
@@ -261,13 +261,21 @@ pub fn run_oecd_sfr_bench(out_dir: &Path, fast: bool) -> Result<OecdBurnupResult
             m_sub: 1,
             clamp_negative: true,
         },
-        coupling: DepletionCoupling::CeLi,
+        coupling: if fast {
+            DepletionCoupling::CeLi
+        } else {
+            DepletionCoupling::LeQi
+        },
         ..BurnupConfig::default()
     };
     let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
-    let tol = EigenTol::production();
+    let tol = if fast {
+        EigenTol::production()
+    } else {
+        EigenTol::verification()
+    };
     let pattern = MeshSparsityPattern::build(&mesh).map_err(|e| format!("oecd pattern: {e:?}"))?;
-    let n_steps = if fast { 8_usize } else { 24_usize };
+    let n_steps = if fast { 8_usize } else { 48_usize };
     let p_th = 1.2e9_f64;
 
     let specs = [
@@ -437,6 +445,20 @@ fn execute_oecd_cycle(
     Ok((k_boc, k_eoc, br_boc, br_eoc, k_pts))
 }
 
+fn transient_suite_th_cfg(fast: bool) -> ThModelConfig {
+    if fast {
+        ThModelConfig::default()
+    } else {
+        ThModelConfig {
+            pin_cfg: PinSolverConfig::verification(),
+            channel_tol_rel: 1.0e-12,
+            outer_temp_tol_k: 1.0e-6,
+            max_outer_iters: 64,
+            ..ThModelConfig::default()
+        }
+    }
+}
+
 fn run_spx_nri_leg(
     out_dir: &Path,
     bundle: &atome_data::NuclearDataBundle,
@@ -444,12 +466,15 @@ fn run_spx_nri_leg(
     fast: bool,
 ) -> Result<(f64, f64), String> {
     let p_th_w = 1.0e8_f64;
+    let (n_r, n_z) = if fast { (4, 6) } else { (8, 18) };
+    let pin_shells = if fast { (12, 4) } else { (32, 12) };
+    let th_cfg = transient_suite_th_cfg(fast);
     let (mut mesh, th_model, mut bc, cold_dens, mapper) =
-        build_transient_fixture(4, 6, ThModelConfig::default())?;
+        crate::transient_cli::build_transient_fixture_with_shells(n_r, n_z, pin_shells, th_cfg)?;
     bc.z_cr[0] = 0.0;
-    let n_nodes = 24;
+    let p_ref = crate::transient_cli::volume_uniform_th_power(&mesh, &mapper, p_th_w)?;
     let th_ref = th_model
-        .solve_steady(&vec![p_th_w / 24.0; n_nodes], &bc)
+        .solve_steady(&p_ref, &bc)
         .map_err(|e| format!("nri th_ref: {e:?}"))?;
     let (b10_d, _) =
         calibrate_b10_for_dollars(&mesh, &mapper, &cold_dens, &th_ref, bundle, zais, 0.068)?;
@@ -457,7 +482,7 @@ fn run_spx_nri_leg(
         provider: BondarenkoXsProvider::new(bundle),
         mapper,
         zais: zais.to_vec(),
-        n_r: 4,
+        n_r,
         rod_b10_density: b10_d,
         rod_stroke_cm: 1.0,
     };
@@ -489,9 +514,13 @@ fn run_spx_nri_leg(
     let mut cfg = TransientConfig::production();
     cfg.dt_min_s = 1.0e-5;
     cfg.dt_max_s = 0.5;
-    cfg.dt_pk_max_s = 1.0e-3;
-    cfg.eta_tol = 1.0e-2;
-    cfg.cell_to_th_node = Some(rz_cell_to_th_map(4, 6));
+    cfg.dt_pk_max_s = if fast { 1.0e-3 } else { 5.0e-4 };
+    cfg.eta_tol = if fast { 1.0e-2 } else { 5.0e-3 };
+    if !fast {
+        cfg.linear_tol = 1.0e-11;
+        cfg.th_picard_tol_k = 1.0e-5;
+    }
+    cfg.cell_to_th_node = Some(rz_cell_to_th_map(n_r, n_z));
     let solver = FvmTransientSolver::new(cfg);
     let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
 
@@ -540,19 +569,63 @@ struct PhenixAclpLegOut {
     pts: Vec<(f64, f64)>,
 }
 
+fn build_phenix_transient_cfg(
+    w_pad: f64,
+    t_fuel_0: f64,
+    t_in_0: f64,
+    t_out_0: f64,
+    n_r: usize,
+    n_z: usize,
+    fast: bool,
+) -> TransientConfig {
+    let exp = ThermalExpansionParams::phenix_aclp(w_pad);
+    let mut cfg = TransientConfig::production();
+    cfg.dt_min_s = 1.0e-4;
+    cfg.dt_max_s = if fast { 0.25 } else { 0.10 };
+    cfg.dt_pk_max_s = if fast { 2.0e-3 } else { 5.0e-4 };
+    if !fast {
+        cfg.linear_tol = 1.0e-11;
+        cfg.th_picard_tol_k = 1.0e-5;
+    }
+    cfg.cell_to_th_node = Some(rz_cell_to_th_map(n_r, n_z));
+    cfg.expansion = Some(TransientExpansionConfig {
+        h0_active_cm: exp.h0_active_cm,
+        alpha_fuel_k_inv: exp.alpha_fuel_k_inv,
+        clad_locked: false,
+        t_fuel_ref_k: t_fuel_0,
+        t_clad_ref_k: exp.t_in_ref_k,
+        t_in_ref_k: t_in_0,
+        t_out_ref_k: t_out_0,
+        w_pad: exp.w_pad,
+        l_dl_cm: exp.l_dl_cm,
+        l_vessel_cm: exp.l_vessel_cm,
+        tau_diagrid_s: exp.tau_diagrid_s,
+        tau_dl_s: exp.tau_dl_s,
+        tau_vessel_s: exp.tau_vessel_s,
+        n_axial_mesh: n_z,
+    });
+    cfg
+}
+
 fn run_phenix_aclp_leg(
     bundle: &atome_data::NuclearDataBundle,
     zais: &[u32],
     w_pad: f64,
     t_end: f64,
+    fast: bool,
 ) -> Result<PhenixAclpLegOut, String> {
     let p_th_w = 1.6e8_f64;
+    let (n_r, n_z) = if fast { (4, 6) } else { (8, 18) };
+    let pin_shells = if fast { (12, 4) } else { (32, 12) };
+    let th_cfg = transient_suite_th_cfg(fast);
     let (mut mesh, th_model, mut bc, cold_dens, mapper) =
-        build_transient_fixture(4, 6, ThModelConfig::default())?;
+        crate::transient_cli::build_transient_fixture_with_shells(n_r, n_z, pin_shells, th_cfg)?;
+    let n_nodes = n_r * n_z;
     bc.mdot_core = atome_data::KgPerS::new(900.0);
     bc.z_cr[0] = 100.0;
+    let p_ref = crate::transient_cli::volume_uniform_th_power(&mesh, &mapper, p_th_w)?;
     let th_ref = th_model
-        .solve_steady(&[p_th_w / 24.0; 24], &bc)
+        .solve_steady(&p_ref, &bc)
         .map_err(|e| format!("phenix th_ref: {e:?}"))?;
     let (b10_d, _) =
         calibrate_b10_for_dollars(&mesh, &mapper, &cold_dens, &th_ref, bundle, zais, 0.50)?;
@@ -560,7 +633,7 @@ fn run_phenix_aclp_leg(
         provider: BondarenkoXsProvider::new(bundle),
         mapper,
         zais: zais.to_vec(),
-        n_r: 4,
+        n_r,
         rod_b10_density: b10_d,
         rod_stroke_cm: 100.0,
     };
@@ -577,17 +650,17 @@ fn run_phenix_aclp_leg(
     let flow_plenum = |th: &atome_data::ThField, iz: usize| -> f64 {
         let m_tot: f64 = th.mdot_ch.iter().map(|m| m.get()).sum();
         if m_tot > 0.0 {
-            (0..4)
-                .map(|c| th.mdot_ch[c].get() * th.t_na[c * 6 + iz].get())
+            (0..n_r)
+                .map(|c| th.mdot_ch[c].get() * th.t_na[c * n_z + iz].get())
                 .sum::<f64>()
                 / m_tot
         } else {
-            (0..4).map(|c| th.t_na[c * 6 + iz].get()).sum::<f64>() / 4.0
+            (0..n_r).map(|c| th.t_na[c * n_z + iz].get()).sum::<f64>() / usize_to_f64(n_r)
         }
     };
     let t_in_0 = flow_plenum(&th0, 0);
-    let t_out_0 = flow_plenum(&th0, 5);
-    let t_fuel_0 = th0.t_eff.iter().map(|v| v.get()).sum::<f64>() / 24.0;
+    let t_out_0 = flow_plenum(&th0, n_z - 1);
+    let t_fuel_0 = th0.t_eff.iter().map(|v| v.get()).sum::<f64>() / usize_to_f64(n_nodes);
     let mut st = TransientState::from_steady(
         &op0,
         &mesh,
@@ -603,43 +676,24 @@ fn run_phenix_aclp_leg(
     )
     .map_err(|e| format!("phenix state: {e:?}"))?;
 
-    let exp = ThermalExpansionParams::phenix_aclp(w_pad);
-    let mut cfg = TransientConfig::production();
-    cfg.dt_min_s = 1.0e-4;
-    cfg.dt_max_s = 0.25;
-    cfg.dt_pk_max_s = 2.0e-3;
-    cfg.cell_to_th_node = Some(rz_cell_to_th_map(4, 6));
-    cfg.expansion = Some(TransientExpansionConfig {
-        h0_active_cm: exp.h0_active_cm,
-        alpha_fuel_k_inv: exp.alpha_fuel_k_inv,
-        clad_locked: false,
-        t_fuel_ref_k: t_fuel_0,
-        t_clad_ref_k: exp.t_in_ref_k,
-        t_in_ref_k: t_in_0,
-        t_out_ref_k: t_out_0,
-        w_pad: exp.w_pad,
-        l_dl_cm: exp.l_dl_cm,
-        l_vessel_cm: exp.l_vessel_cm,
-        tau_diagrid_s: exp.tau_diagrid_s,
-        tau_dl_s: exp.tau_dl_s,
-        tau_vessel_s: exp.tau_vessel_s,
-        n_axial_mesh: 6,
-    });
-    let solver = FvmTransientSolver::new(cfg);
+    let solver = FvmTransientSolver::new(build_phenix_transient_cfg(
+        w_pad, t_fuel_0, t_in_0, t_out_0, n_r, n_z, fast,
+    ));
     let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
 
     let (mut p_pk, mut tf_pk, mut tci_pk, mut dt_out_pk) = (1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let mut p_pts = vec![(0.0, 1.0)];
+    let dt_step_cap = if fast { 0.20 } else { 0.10 };
     let mut dt_next = 0.05_f64;
     while st.t_s < t_end - 1.0e-12 {
-        let dt = dt_next.min(t_end - st.t_s).min(0.20);
+        let dt = dt_next.min(t_end - st.t_s).min(dt_step_cap);
         bc.z_cr[0] = (100.0 * (1.0 - f64::midpoint(st.t_s, st.t_s + dt) / 2.0)).clamp(0.0, 100.0);
         let stats = solver
             .step_pcqm(&neut, &mut mesh, &xp, &th_model, &bc, &mut st, dt)
             .map_err(|e| format!("phenix step_pcqm: {e:?}"))?;
         dt_next = stats.dt_next;
         p_pk = p_pk.max(st.p_amp);
-        dt_out_pk = dt_out_pk.max(flow_plenum(&st.th_field, 5) - t_out_0);
+        dt_out_pk = dt_out_pk.max(flow_plenum(&st.th_field, n_z - 1) - t_out_0);
         let tf = st
             .th_field
             .t_fuel_max
@@ -678,8 +732,8 @@ pub fn run_phenix_crw_bench(out_dir: &Path, fast: bool) -> Result<CrwTransientRe
     let (spx_nri_max_macro_dt_ms, spx_nri_final_rel_power) =
         run_spx_nri_leg(out_dir, &bundle, &zais, fast)?;
     let t_end = if fast { 4.0_f64 } else { 8.0_f64 };
-    let aclp = run_phenix_aclp_leg(&bundle, &zais, 0.5, t_end)?;
-    let no_aclp = run_phenix_aclp_leg(&bundle, &zais, 0.0, t_end)?;
+    let aclp = run_phenix_aclp_leg(&bundle, &zais, 0.5, t_end, fast)?;
+    let no_aclp = run_phenix_aclp_leg(&bundle, &zais, 0.0, t_end, fast)?;
 
     let mut f = fs::File::create(out_dir.join("phenix_crw_timeseries.csv"))
         .map_err(|e| format!("phenix_crw csv: {e}"))?;
@@ -749,15 +803,26 @@ pub fn run_phenix_crw_bench(out_dir: &Path, fast: bool) -> Result<CrwTransientRe
     })
 }
 
+/// `git rev-parse HEAD`, suffixed `-dirty` when the working tree has uncommitted changes (a
+/// clean SHA would otherwise claim results came from code that was never committed).
 fn git_head_sha() -> String {
-    Command::new("git")
+    let sha = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
+        .filter(|s| !s.is_empty());
+    let Some(sha) = sha else {
+        return "unknown".to_string();
+    };
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| !o.stdout.is_empty());
+    if dirty { format!("{sha}-dirty") } else { sha }
 }
 
 /// Runs all three M7a international SFR benchmarks (`spx-bench`, `oecd-sfr-bench`,
@@ -788,6 +853,8 @@ pub fn run_m7a_scorecard(
             njoy_version: m.njoy_version.clone(),
             openmc_version: m.openmc_version.clone(),
             host_hardware: format!("{} ({}, {} cores)", hw.platform, hw.cpu_model, hw.cpu_cores),
+            core_map_source: spx_startup.core_map_source.clone(),
+            core_map_sha256: spx_startup.core_map_sha256.clone(),
         },
         spx_startup,
         oecd_burnup,
@@ -802,12 +869,12 @@ pub fn run_m7a_scorecard(
         .map_err(|e| format!("scorecard.csv: {e}"))?;
     writeln!(
         f,
-        "schema,bundle_sha256,spx_n_sa,spx_pins_recon,spx_tdma_pins,spx_k_conf1,spx_k_conf2,spx_adj_pcm,spx_sector120_pcm,spx_doppler_kd_pcm,spx_na_void_ic_pcm,spx_csd_worth_pcm,spx_rb_flow_pct,oecd_bu_gwd_thm,oecd_br_boc,oecd_delta_rho_pcm,spx_nri_max_dt_ms,phenix_aclp_peak_rel,total_wall_s"
+        "schema,bundle_sha256,spx_n_sa,spx_pins_recon,spx_tdma_pins,spx_k_conf1,spx_k_conf2,spx_adj_pcm,spx_sector120_pcm,spx_doppler_kd_pcm,spx_na_void_ic_pcm,spx_csd_worth_pcm,spx_rb_flow_pct,oecd_bu_gwd_thm,oecd_br_boc,oecd_delta_rho_pcm,spx_nri_max_dt_ms,phenix_aclp_peak_rel,total_wall_s,spx_mesh,spx_n_cells,spx_n_axial,spx_n_groups,core_map_sha256"
     )
     .and_then(|()| {
         writeln!(
             f,
-            "{},{},{},{},{},{:.8},{:.8},{:.3e},{:.3e},{:.2},{:.2},{:.2},{:.2},{:.3},{:.5},{:.2},{:.2},{:.5},{:.3}",
+            "{},{},{},{},{},{:.8},{:.8},{:.3e},{:.3e},{:.2},{:.2},{:.2},{:.2},{:.3},{:.5},{:.2},{:.2},{:.5},{:.3},{},{},{},{},{}",
             card.provenance.schema_version,
             card.provenance.bundle_sha256,
             card.spx_startup.n_assemblies,
@@ -827,6 +894,11 @@ pub fn run_m7a_scorecard(
             card.crw_transient.spx_nri_max_macro_dt_ms,
             card.crw_transient.phenix_crw_aclp_peak_rel_power,
             card.total_wall_time_s,
+            card.spx_startup.mesh_subdivision,
+            card.spx_startup.n_cells_3d,
+            card.spx_startup.n_axial,
+            card.spx_startup.n_groups,
+            card.provenance.core_map_sha256,
         )
     })
     .map_err(|e| format!("scorecard row: {e}"))?;
@@ -1113,5 +1185,114 @@ mod tests {
         let inv = loaded.validate().unwrap();
         assert_eq!(loaded.assemblies.len(), 919);
         assert_eq!(inv.total_fuel_and_blanket_pins(), 117_493);
+        // The committed map must be exactly the builtin canonical map, in canonical form, so
+        // results are identical whichever source a run resolves.
+        let builtin = CoreMap::superphenix_919().unwrap();
+        assert_eq!(loaded, builtin);
+        let canonical = atome_io::core_map_json_string(&builtin).unwrap();
+        assert_eq!(fs::read_to_string(&json_path).unwrap(), canonical);
+    }
+
+    fn spx_opts(f: impl FnOnce(&mut SpxBenchOpts)) -> SpxBenchOpts {
+        let mut o = SpxBenchOpts::default();
+        f(&mut o);
+        o
+    }
+
+    #[test]
+    fn spx_axial_split_is_exact_and_tri_sector_is_rejected() {
+        let load = |o: &SpxBenchOpts| crate::sfr_bench::load_spx_bundle_and_map(o);
+        assert_eq!(load(&spx_opts(|_| ())).unwrap().nz_segs, (2, 2, 10, 2, 2));
+        assert_eq!(
+            load(&spx_opts(|o| o.fast = true)).unwrap().nz_segs,
+            (1, 1, 4, 1, 1)
+        );
+        assert_eq!(
+            load(&spx_opts(|o| o.nz_override = Some(40)))
+                .unwrap()
+                .nz_segs,
+            (4, 6, 20, 6, 4)
+        );
+        assert_eq!(
+            load(&spx_opts(|o| o.nz_override = Some(60)))
+                .unwrap()
+                .nz_segs,
+            (6, 9, 30, 9, 6)
+        );
+        assert!(load(&spx_opts(|o| o.nz_override = Some(4))).is_err());
+        let err = load(&spx_opts(|o| {
+            o.sector_120 = true;
+            o.subdivision = HexSubdivision::Tri(1);
+        }))
+        .err()
+        .unwrap();
+        assert!(err.contains("--sector120 requires"), "{err}");
+        let setup = load(&spx_opts(|_| ())).unwrap();
+        assert_eq!(setup.core_map_sha256.len(), 64);
+        assert!(
+            setup.core_map_source.starts_with("file:")
+                || setup.core_map_source.starts_with("builtin:")
+                || setup.core_map_source.starts_with("env:"),
+            "{}",
+            setup.core_map_source
+        );
+    }
+
+    fn ic_peak_pin_kw(dir: &Path) -> f64 {
+        let csv = fs::read_to_string(dir.join("spx_pin_recon_summary.csv")).unwrap();
+        let row = csv.lines().find(|l| l.starts_with("IC_MOX,")).unwrap();
+        row.split(',').nth(4).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn spx_sector_reconstructs_the_physical_centre_pins() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let full_dir = std::env::temp_dir().join(format!("atome_m7a_pin_full_{nanos}"));
+        let sec_dir = std::env::temp_dir().join(format!("atome_m7a_pin_sec_{nanos}"));
+        let (full, _) = run_spx_bench(&full_dir, &spx_opts(|o| o.fast = true)).unwrap();
+        let (sec, _) = run_spx_bench(
+            &sec_dir,
+            &spx_opts(|o| {
+                o.fast = true;
+                o.sector_120 = true;
+            }),
+        )
+        .unwrap();
+        // The global IC peak sits on the centre assembly: the Hex1 sector is an exact quotient,
+        // so it must reconstruct the same physical peak pin power as the full core.
+        let (pf, ps) = (ic_peak_pin_kw(&full_dir), ic_peak_pin_kw(&sec_dir));
+        assert!(
+            (pf - ps).abs() <= 1.0e-4 * pf,
+            "full {pf} kW vs sector {ps} kW"
+        );
+        assert!(full.sector120_mismatch_pcm.is_finite() && full.sector120_mismatch_pcm < 1.0e-3);
+        assert!(
+            sec.sector120_mismatch_pcm.is_nan(),
+            "sector parity must be 'not evaluated'"
+        );
+        fs::remove_dir_all(&full_dir).unwrap();
+        fs::remove_dir_all(&sec_dir).unwrap();
+    }
+
+    #[test]
+    fn oecd_mesh_commensurate_volumes_invariant_across_refinements() {
+        let v_core_exact = std::f64::consts::PI * 70.0_f64.powi(2) * 70.0_f64;
+        let v_blk_exact = std::f64::consts::PI * 100.0_f64.powi(2) * 100.0_f64 - v_core_exact;
+        for fast in [true, false] {
+            let (_, vols) = build_oecd_mesh_and_vols(fast).unwrap();
+            assert!(
+                (vols[0] - v_core_exact).abs() / v_core_exact < 1.0e-12,
+                "fast={fast} OECD core volume {} != exact {v_core_exact}",
+                vols[0]
+            );
+            assert!(
+                (vols[1] - v_blk_exact).abs() / v_blk_exact < 1.0e-12,
+                "fast={fast} OECD blanket volume {} != exact {v_blk_exact}",
+                vols[1]
+            );
+        }
     }
 }

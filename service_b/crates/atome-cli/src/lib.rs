@@ -9,10 +9,10 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use atome_kernel::cast::{u64_to_f64, usize_to_f64};
+use atome_kernel::cast::usize_to_f64;
 
 use atome_data::{
     CoreBoundaryInputs, CsrMatrixF64, DecayBranching, DecayHeatMetadata, EV_TO_JOULE, EigenTol,
@@ -29,9 +29,10 @@ use atome_mesh::{
     BoundaryCond, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh, RzMesh, hex_ring_coords,
 };
 use atome_neutronics::{
-    Block2x2Precond, BondarenkoXsProvider, EigenConfig, FvmNeutronicsSolver, MeshSparsityPattern,
-    MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode, assemble_within_group_sp3,
-    compute_kinetics_params, normalize_power, solve_sp3_pcg_precond, two_group_kinf,
+    Block2x2Precond, BondarenkoXsProvider, CmfdConfig, EigenConfig, FvmNeutronicsSolver,
+    MeshSparsityPattern, MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode,
+    assemble_within_group_sp3, compute_kinetics_params, normalize_power, solve_adjoint_cmfd,
+    solve_eigenvalue_cmfd, solve_sp3_pcg_precond, two_group_kinf,
 };
 use atome_th::{
     AndersonPicardConfig, AndersonPicardCoupler, AxialExpansionMode, BundleGeometry, ChannelSpec,
@@ -45,20 +46,26 @@ use atome_viz::charts::{
 };
 use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg, write_rz_heatmap_svg};
 use atome_viz::telemetry::{
-    KineticsCsvRow, RunMetadataRow, TelemetryRow, TelemetryWriter, write_kinetics_csv,
-    write_run_metadata_csv,
+    KineticsCsvRow, TelemetryRow, TelemetryWriter, write_kinetics_csv, write_run_metadata_csv,
 };
 use atome_viz::vtk::{CellFieldView, PvdSeriesWriter, UnstructuredMeshView, VtkCellType};
 use rayon::prelude::*;
 
+#[cfg(feature = "cuda")]
+mod cuda_cli;
+mod host_hw;
+mod oracle_cli;
 mod profile;
 mod profile_kernels;
+#[cfg(feature = "macos-tools")]
 mod profile_os;
 mod sfr_bench;
 mod sfr_bench_m7b;
 mod sfr_bench_suite;
 mod transient_cli;
 
+pub(crate) use host_hw::{HostHardware, detect_host_hardware};
+pub use oracle_cli::run_dump_oracle;
 pub(crate) use profile::build_deplete_prof_mesh as build_deplete_rz_mesh;
 pub use sfr_bench::{SpxBenchOpts, run_spx_bench};
 pub use sfr_bench_m7b::{M7bBenchSummary, run_m7b_bench};
@@ -75,158 +82,6 @@ pub(crate) fn uniform_edges(max_cm: f64, n: usize) -> Vec<f64> {
     (0..=n)
         .map(|i| usize_to_f64(i) * max_cm / usize_to_f64(n))
         .collect()
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct HostHardware {
-    platform: String,
-    cpu_model: String,
-    cpu_cores: usize,
-    ram_gib: f64,
-    gpu_model: String,
-    compute_backend: String,
-    build_profile: String,
-}
-
-impl HostHardware {
-    fn to_metadata_row(&self, sim_name: &str, solve_dur: Duration) -> RunMetadataRow {
-        RunMetadataRow {
-            sim_name: sim_name.to_string(),
-            platform: self.platform.clone(),
-            cpu_model: self.cpu_model.clone(),
-            cpu_cores: self.cpu_cores,
-            ram_gib: self.ram_gib,
-            gpu_model: self.gpu_model.clone(),
-            compute_backend: self.compute_backend.clone(),
-            build_profile: self.build_profile.clone(),
-            wall_time_ms: solve_dur.as_secs_f64() * 1.0e3,
-        }
-    }
-}
-
-fn run_capture_stdout(prog: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(prog).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
-}
-
-pub(crate) fn detect_host_hardware() -> HostHardware {
-    let arch = std::env::consts::ARCH;
-    let is_colab = std::env::var_os("COLAB_RELEASE_TAG").is_some()
-        || std::env::var_os("COLAB_GPU").is_some()
-        || Path::new("/content").exists();
-    let platform = std::env::var("ATOME_HW_PLATFORM")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            if is_colab {
-                format!("Google Colab (Linux {arch})")
-            } else {
-                match std::env::consts::OS {
-                    "macos" => format!("Local macOS ({arch})"),
-                    "linux" => format!("Local Linux ({arch})"),
-                    other => format!("Local {other} ({arch})"),
-                }
-            }
-        });
-
-    let cpu_cores = std::thread::available_parallelism().map_or(1, usize::from);
-
-    let cpu_model = if cfg!(target_os = "macos") {
-        run_capture_stdout("sysctl", &["-n", "machdep.cpu.brand_string"])
-            .unwrap_or_else(|| format!("Apple ({arch})"))
-    } else if cfg!(target_os = "linux") {
-        fs::read_to_string("/proc/cpuinfo")
-            .ok()
-            .and_then(|s| {
-                s.lines().find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    if k.trim() == "model name" || k.trim() == "Hardware" {
-                        let name = v.trim().to_string();
-                        if name.is_empty() { None } else { Some(name) }
-                    } else {
-                        None
-                    }
-                })
-            })
-            .unwrap_or_else(|| arch.to_string())
-    } else {
-        arch.to_string()
-    };
-
-    let ram_gib = if cfg!(target_os = "macos") {
-        run_capture_stdout("sysctl", &["-n", "hw.memsize"])
-            .and_then(|s| s.parse::<u64>().ok())
-            .map_or(0.0, |b| u64_to_f64(b) / (1024.0 * 1024.0 * 1024.0))
-    } else if cfg!(target_os = "linux") {
-        fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| {
-                s.lines().find_map(|line| {
-                    let rest = line.strip_prefix("MemTotal:")?;
-                    let kb_str = rest.split_whitespace().next()?;
-                    kb_str.parse::<f64>().ok().map(|kb| kb / (1024.0 * 1024.0))
-                })
-            })
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-
-    let gpu_model = std::env::var("ATOME_GPU_MODEL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            run_capture_stdout(
-                "nvidia-smi",
-                &[
-                    "--query-gpu=name,memory.total",
-                    "--format=csv,noheader,nounits",
-                ],
-            )
-            .map(|out| {
-                out.lines()
-                    .filter_map(|line| {
-                        let (name, mem_mb) = line.split_once(',')?;
-                        let name = name.trim();
-                        let mb = mem_mb.trim().parse::<f64>().unwrap_or(0.0);
-                        if mb > 0.0 {
-                            Some(format!("{name} ({:.0} GiB)", mb / 1024.0))
-                        } else {
-                            Some(name.to_string())
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "None (CPU-only)".to_string());
-
-    let compute_backend = std::env::var("ATOME_BACKEND")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "CPU (Rust FP64 + rayon)".to_string());
-
-    let build_profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    }
-    .to_string();
-
-    HostHardware {
-        platform,
-        cpu_model,
-        cpu_cores,
-        ram_gib,
-        gpu_model,
-        compute_backend,
-        build_profile,
-    }
 }
 
 pub(crate) fn write_vtk_mesh(
@@ -385,8 +240,8 @@ fn export_viz_hexz_outputs(
             true,
         ),
         DemoScale::Fine => (
-            "7-hex MOX / blanket (Tri-6 × 100, 151,200 cells)",
-            "Anisotropic φ_{2}(x, y) at Tri-6 × 100 (diverging)",
+            "7-hex MOX / blanket (Tri-8 × 120, 322,560 cells)",
+            "Anisotropic φ_{2}(x, y) at Tri-8 × 120 (diverging)",
             false,
         ),
     };
@@ -497,8 +352,8 @@ fn export_viz_rz_outputs(
             "Anisotropic φ_{2}(r, z) moment peaking at core-reflector interfaces",
         ),
         DemoScale::Fine => (
-            "50 × 100 RZ mesh (1.0 cm × 1.0 cm cells)",
-            "Anisotropic φ_{2}(r, z) at 1.0 cm resolution (diverging)",
+            "80 × 160 RZ mesh (0.625 cm × 0.625 cm cells)",
+            "Anisotropic φ_{2}(r, z) at 0.625 cm resolution (diverging)",
         ),
     };
     write_rz_heatmap_svg(
@@ -539,7 +394,7 @@ fn export_viz_rz_outputs(
 pub(crate) fn viz_demo_dims(scale: DemoScale) -> (usize, usize, usize, usize) {
     match scale {
         DemoScale::Fast => (2, 4, 16, 16),
-        DemoScale::Fine => (6, 100, 50, 100),
+        DemoScale::Fine => (8, 120, 80, 160),
     }
 }
 
@@ -736,9 +591,9 @@ fn export_eigen_midplane_heatmaps(
             true,
         ),
         DemoScale::Fine => (
-            "3.0 GW_{th} SP_{3} eigenmode (Tri-6 × 60, 90,720 cells)",
-            "Discrete transposed adjoint (Tri-6 × 60, |Δk| < 10^{−11})",
-            "Normalized to 3.0 GW_{th} (Tri-6 × 60, Δz = 2.0 cm)",
+            "3.0 GW_{th} SP_{3} eigenmode (Tri-8 × 120, 322,560 cells)",
+            "Discrete transposed adjoint (Tri-8 × 120, |Δk| < 10^{−11})",
+            "Normalized to 3.0 GW_{th} (Tri-8 × 120, Δz = 1.0 cm)",
             false,
         ),
     };
@@ -876,7 +731,7 @@ fn export_eigen_demo_outputs(
 pub(crate) fn eigen_demo_dims(scale: DemoScale) -> (usize, usize) {
     match scale {
         DemoScale::Fast => (1, 6),
-        DemoScale::Fine => (6, 60),
+        DemoScale::Fine => (8, 120),
     }
 }
 
@@ -925,9 +780,29 @@ fn run_solve_eigen_demo_with_scale(
         DemoScale::Fast => EigenTol::production(),
         DemoScale::Fine => EigenTol::verification(),
     };
-    let (fwd, adj) = solver
-        .solve_forward_and_adjoint(&op, &tol)
-        .map_err(|e| format!("solve_forward_and_adjoint error: {e:?}"))?;
+    // Forward and discrete adjoint: 1G odCMFD on one coarse node per hexagon and axial plane
+    // (`C27` block aggregation of the `6 k^2` wedges), each converged to the Verification-Mode fine
+    // residual of its own operator (`M`, `M^T`); the adjoint is seeded with the forward eigenpair
+    // and gated on `|k_adj - k_fwd|`.
+    let cmfd_cfg = CmfdConfig {
+        spatial_block: mesh.base_2d().cells_per_hex(),
+        ..CmfdConfig::default()
+    };
+    let fwd = solve_eigenvalue_cmfd(&mesh, &xs, &op, &solver.config, &cmfd_cfg, &tol, None)
+        .map_err(|e| format!("forward CMFD eigen error: {e:?}"))?
+        .solution;
+    let adj = solve_adjoint_cmfd(
+        &mesh,
+        &xs,
+        &op,
+        &solver.config,
+        &cmfd_cfg,
+        &tol,
+        Some(fwd.keff),
+        Some((&fwd.flux, fwd.keff)),
+    )
+    .map_err(|e| format!("discrete adjoint CMFD error: {e:?}"))?
+    .solution;
 
     let total_power_w = 3.0e9_f64;
     let norm_flux = normalize_power(&op, &fwd.flux, total_power_w)
@@ -1511,9 +1386,9 @@ fn export_deplete_charts(
             true,
         ),
         DemoScale::Fine => (
-            "100 × 80 RZ (1.0 × 1.25 cm), 1.0 GW_{th} MOX + ^{238}U blanket",
-            "100 × 80 RZ (60 LE/QI steps, Δt = 2.0 d): blanket ^{239}Pu buildup",
-            "100 × 80 RZ (120 EFPD): Red blanket ^{239}Pu gain vs. Blue core depletion",
+            "100 × 100 RZ (1.0 × 1.0 cm), 1.0 GW_{th} MOX + ^{238}U blanket",
+            "100 × 100 RZ (120 LE/QI steps, Δt = 1.0 d): blanket ^{239}Pu buildup",
+            "100 × 100 RZ (120 EFPD): Red blanket ^{239}Pu gain vs. Blue core depletion",
             false,
         ),
     };
@@ -1583,7 +1458,7 @@ fn export_deplete_charts(
 pub(crate) fn deplete_demo_dims(scale: DemoScale) -> (usize, usize, usize) {
     match scale {
         DemoScale::Fast => (10, 8, 4),
-        DemoScale::Fine => (100, 80, 60),
+        DemoScale::Fine => (100, 100, 120),
     }
 }
 
@@ -1627,11 +1502,14 @@ fn run_deplete_demo_with_scale(
     )
     .map_err(|e| format!("BatemanBuilder: {e:?}"))?;
     let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
-    let tol = EigenTol {
-        k_tol: 1.0e-10,
-        flux_tol: 1.0e-9,
-        fiss_tol: 1.0e-10,
-        inner_floor: 1.0e-11,
+    let tol = match scale {
+        DemoScale::Fast => EigenTol {
+            k_tol: 1.0e-10,
+            flux_tol: 1.0e-9,
+            fiss_tol: 1.0e-10,
+            inner_floor: 1.0e-11,
+        },
+        DemoScale::Fine => EigenTol::verification(),
     };
     let cfg = BurnupConfig {
         cram: CramConfig {
@@ -2092,9 +1970,9 @@ fn th_demo_scale_spec(scale: DemoScale) -> ThScaleSpec {
             n_ic: 10,
             n_oc: 5,
             n_rb: 5,
-            n_z: 200,
-            n_fuel_shells: 48,
-            n_clad_shells: 16,
+            n_z: 400,
+            n_fuel_shells: 80,
+            n_clad_shells: 24,
             show_cell_edges: false,
         },
     }
@@ -2455,8 +2333,8 @@ fn export_th_heatmaps_and_vtk(
             "Common-plenum flow split (T_{in} = 668.15 K, m_{dot} = 5300 kg/s)",
         ),
         DemoScale::Fine => (
-            "20 × 200 RZ (Δz = 0.5 cm), 1.0 GW_{th} SP_{3} + 64-shell TDMA",
-            "20 rings × 200 axial (Δz = 0.5 cm, T_{in} = 668.15 K)",
+            "20 × 400 RZ (Δz = 0.25 cm), 1.0 GW_{th} SP_{3} + 104-shell TDMA",
+            "20 rings × 400 axial (Δz = 0.25 cm, T_{in} = 668.15 K)",
         ),
     };
     write_rz_heatmap_svg(
@@ -3011,7 +2889,12 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     run_th_demo(&th_dir)?;
     run_transient_demo(&trans_dir)?;
     run_kgh_bench(&kgh_dir)?;
-    run_m7a_scorecard(&m7a_dir, &SpxBenchOpts::default())?;
+    let spx_full_prec = SpxBenchOpts {
+        subdivision: HexSubdivision::Tri(1),
+        nz_override: Some(40),
+        ..SpxBenchOpts::default()
+    };
+    run_m7a_scorecard(&m7a_dir, &spx_full_prec)?;
     run_m7b_bench(&m7b_dir, false)?;
 
     strip_non_report_artifacts(&viz_dir)?;
@@ -3217,9 +3100,21 @@ pub fn run() -> ExitCode {
                 }
             }
         }
+        "dump-oracle" => oracle_cli::dispatch_dump_oracle(&args),
+        "cuda-probe" => {
+            #[cfg(feature = "cuda")]
+            return cuda_cli::dispatch_cuda_probe();
+            #[cfg(not(feature = "cuda"))]
+            {
+                eprintln!(
+                    "cuda-probe requires building atome-cli with --no-default-features --features cuda"
+                );
+                ExitCode::from(2)
+            }
+        }
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench)"
+                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | dump-oracle | cuda-probe)"
             );
             ExitCode::from(2)
         }
@@ -3457,15 +3352,15 @@ mod tests {
 
     #[test]
     fn fine_scale_mesh_dimensions_match_expected_resolution() {
-        assert_eq!(viz_demo_dims(DemoScale::Fine), (6, 100, 50, 100));
-        assert_eq!(eigen_demo_dims(DemoScale::Fine), (6, 60));
-        assert_eq!(deplete_demo_dims(DemoScale::Fine), (100, 80, 60));
+        assert_eq!(viz_demo_dims(DemoScale::Fine), (8, 120, 80, 160));
+        assert_eq!(eigen_demo_dims(DemoScale::Fine), (8, 120));
+        assert_eq!(deplete_demo_dims(DemoScale::Fine), (100, 100, 120));
         let th_mesh = build_th_demo_mesh(DemoScale::Fine).expect("fine TH mesh");
         assert_eq!(th_mesh.r_edges.len() - 1, 20);
-        assert_eq!(th_mesh.z_edges.len() - 1, 200);
-        assert_eq!(th_mesh.mesh.num_cells(), 4_000);
+        assert_eq!(th_mesh.z_edges.len() - 1, 400);
+        assert_eq!(th_mesh.mesh.num_cells(), 8_000);
         let spec = th_demo_scale_spec(DemoScale::Fine);
-        assert_eq!(spec.n_fuel_shells + spec.n_clad_shells, 64);
+        assert_eq!(spec.n_fuel_shells + spec.n_clad_shells, 104);
         assert!(!spec.show_cell_edges);
         assert!(rb_orifice_loss_k(0, 5) < rb_orifice_loss_k(1, 5));
         assert!(rb_orifice_loss_k(1, 5) < rb_orifice_loss_k(2, 5));

@@ -11,6 +11,9 @@ members = [
   "crates/atome-viz",
   "crates/atome-cli",
 ]
+exclude = [
+  "crates/atome-cuda",
+]
 
 [workspace.package]
 version = "0.1.0"

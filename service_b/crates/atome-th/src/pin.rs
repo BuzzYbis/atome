@@ -320,6 +320,13 @@ impl PinSteadyWorkspace {
     }
 }
 
+/// Series cladding-to-coolant conductance `G_conv` of the outer shell `[W/(m*K)]`.
+fn conv_conductance(mesh: &RadialMesh, h_conv_w_m2k: f64, k_last: f64) -> f64 {
+    let nr = mesh.geom.n_radial();
+    (2.0 * std::f64::consts::PI * mesh.geom.r_co_m * h_conv_w_m2k)
+        / (1.0 + h_conv_w_m2k * mesh.dr[nr - 1] / (2.0 * k_last))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal in-place conductance evaluator reusing k_shell and g_face workspace slices"
@@ -398,9 +405,7 @@ fn evaluate_conductances_into(
         };
     }
 
-    let k_last = k_shell[nr - 1];
-    let g_conv = (2.0 * std::f64::consts::PI * mesh.geom.r_co_m * h_conv_w_m2k)
-        / (1.0 + h_conv_w_m2k * mesh.dr[nr - 1] / (2.0 * k_last));
+    let g_conv = conv_conductance(mesh, h_conv_w_m2k, k_shell[nr - 1]);
 
     Ok(PinScalarConductances {
         g_conv,
@@ -795,6 +800,9 @@ pub fn solve_pin_step(
     )
 }
 
+/// Explicit `(1 - theta)` part of the conduction and wall fluxes at `t_prev`, written into
+/// `explicit_flux`. Returns the `t_prev` conductances (`ws.k_shell`, `ws.g_face` hold their fields)
+/// when they were evaluated, i.e. when `one_m_theta > 0`.
 fn compute_explicit_pin_flux(
     mesh: &RadialMesh,
     t_prev: &[f64],
@@ -802,11 +810,12 @@ fn compute_explicit_pin_flux(
     one_m_theta: f64,
     mats: (&MoxFuelSpec, &Clad316TiSpec, &GapModel),
     ws: &mut PinSteadyWorkspace,
-) -> Result<Vec<f64>, SolverErr> {
+    explicit_flux: &mut [f64],
+) -> Result<Option<PinScalarConductances>, SolverErr> {
     let (fuel, clad, gap) = mats;
     let (t_na_prev_k, h_conv_prev_w_m2k) = prev_bc;
     let nr = mesh.geom.n_radial();
-    let mut explicit_flux = vec![0.0_f64; nr];
+    explicit_flux.fill(0.0);
     if one_m_theta > 0.0 {
         let cond_prev = evaluate_conductances_into(
             mesh,
@@ -831,8 +840,9 @@ fn compute_explicit_pin_flux(
             };
             explicit_flux[k] = one_m_theta * (l_in + l_out);
         }
+        return Ok(Some(cond_prev));
     }
-    Ok(explicit_flux)
+    Ok(None)
 }
 
 #[allow(
@@ -921,7 +931,6 @@ pub fn solve_pin_step_shell_sources(
     config: &PinSolverConfig,
 ) -> Result<PinSolution, SolverErr> {
     let nr = mesh.geom.n_radial();
-    let nf = mesh.geom.n_fuel;
     if t_prev.len() != nr
         || q_prev_w_m3.len() != nr
         || q_next_w_m3.len() != nr
@@ -948,19 +957,70 @@ pub fn solve_pin_step_shell_sources(
         ));
     }
 
-    let mut ws = PinSteadyWorkspace::new(nr);
+    PIN_STEP_SCRATCH.with_borrow_mut(|scratch| {
+        pin_step_picard(
+            mesh,
+            (t_prev, q_prev_w_m3, q_next_w_m3),
+            (
+                t_na_prev_k,
+                t_na_next_k,
+                h_conv_prev_w_m2k,
+                h_conv_next_w_m2k,
+            ),
+            dt_s,
+            (fuel, clad, gap),
+            config,
+            scratch,
+        )
+    })
+}
+
+/// Reusable buffers of one transient pin step (one set per thread: the per-call allocations
+/// were `~5 %` of the coupled transient's CPU time).
+#[derive(Default)]
+struct PinStepScratch {
+    ws: Option<PinSteadyWorkspace>,
+    explicit_flux: Vec<f64>,
+    g_face_cur: Vec<f64>,
+}
+
+thread_local! {
+    static PIN_STEP_SCRATCH: std::cell::RefCell<PinStepScratch> =
+        std::cell::RefCell::new(PinStepScratch::default());
+}
+
+/// Picard loop of [`solve_pin_step_shell_sources`] on validated inputs.
+fn pin_step_picard(
+    mesh: &RadialMesh,
+    (t_prev, q_prev_w_m3, q_next_w_m3): (&[f64], &[f64], &[f64]),
+    (t_na_prev_k, t_na_next_k, h_conv_prev_w_m2k, h_conv_next_w_m2k): (f64, f64, f64, f64),
+    dt_s: f64,
+    (fuel, clad, gap): (&MoxFuelSpec, &Clad316TiSpec, &GapModel),
+    config: &PinSolverConfig,
+    scratch: &mut PinStepScratch,
+) -> Result<PinSolution, SolverErr> {
+    let nr = mesh.geom.n_radial();
+    let nf = mesh.geom.n_fuel;
+    let ws = scratch
+        .ws
+        .get_or_insert_with(|| PinSteadyWorkspace::new(nr));
+    ws.resize(nr);
+    scratch.explicit_flux.resize(nr, 0.0);
+    scratch.g_face_cur.resize(nr.saturating_sub(1), 0.0);
+    let explicit_flux = &mut scratch.explicit_flux;
+    let g_face_cur = &mut scratch.g_face_cur;
     let theta = config.theta;
-    let explicit_flux = compute_explicit_pin_flux(
+    let cond_prev = compute_explicit_pin_flux(
         mesh,
         t_prev,
         (t_na_prev_k, h_conv_prev_w_m2k),
         1.0 - theta,
         (fuel, clad, gap),
-        &mut ws,
+        ws,
+        explicit_flux,
     )?;
 
     let mut t_cur = t_prev.to_vec();
-    let mut g_face_cur = vec![0.0_f64; nr.saturating_sub(1)];
     let mut iters_done = 0;
 
     let t_sol_fuel = if config.check_melt {
@@ -969,16 +1029,27 @@ pub fn solve_pin_step_shell_sources(
         None
     };
     check_shell_melt(&t_cur, nf, t_sol_fuel, clad.solidus_k)?;
-    let mut cond_next = evaluate_conductances_into(
-        mesh,
-        &t_cur,
-        fuel,
-        clad,
-        gap,
-        h_conv_next_w_m2k,
-        &mut ws.k_shell,
-        &mut g_face_cur,
-    )?;
+    // The first iterate is `t_prev`, whose conductivities, gap and face conductances the explicit
+    // flux just evaluated: only the coolant-side `G_conv` depends on the (next) `h_conv`.
+    let mut cond_next = match cond_prev {
+        Some(c) => {
+            g_face_cur.copy_from_slice(&ws.g_face);
+            PinScalarConductances {
+                g_conv: conv_conductance(mesh, h_conv_next_w_m2k, ws.k_shell[nr - 1]),
+                ..c
+            }
+        }
+        None => evaluate_conductances_into(
+            mesh,
+            &t_cur,
+            fuel,
+            clad,
+            gap,
+            h_conv_next_w_m2k,
+            &mut ws.k_shell,
+            g_face_cur,
+        )?,
+    };
 
     for iter in 0..config.max_picard_iters {
         iters_done = iter + 1;
@@ -988,15 +1059,15 @@ pub fn solve_pin_step_shell_sources(
             &t_cur,
             q_prev_w_m3,
             q_next_w_m3,
-            &explicit_flux,
-            &g_face_cur,
+            explicit_flux,
+            g_face_cur,
             &cond_next,
             t_na_next_k,
             dt_s,
             theta,
             fuel,
             clad,
-            &mut ws,
+            ws,
         )?;
 
         solve_tdma_f64(
@@ -1022,14 +1093,14 @@ pub fn solve_pin_step_shell_sources(
             gap,
             h_conv_next_w_m2k,
             &mut ws.k_shell,
-            &mut g_face_cur,
+            g_face_cur,
         )?;
         if max_diff < config.picard_tol_k {
             break;
         }
     }
 
-    let dq_wall_dt_na_w_mk = compute_dq_wall_dt_na(&ws, nr, theta, cond_next.g_conv);
+    let dq_wall_dt_na_w_mk = compute_dq_wall_dt_na(ws, nr, theta, cond_next.g_conv);
     summarize_pin_solution(
         mesh,
         t_cur,

@@ -317,6 +317,7 @@ impl CrossSectionProvider for TransientXsProv<'_> {
         let mut xs = empty_macro_xs(nc, ng, idel);
         let mut dens_c = [0.0_f64; 5];
         let mut temps_c = [0.0_f64; 5];
+        let rod_rings = (self.n_r / 4).max(1);
         for c in 0..nc {
             let ir = c % self.n_r;
             let reg = mesh.cell_regions()[c];
@@ -326,7 +327,7 @@ impl CrossSectionProvider for TransientXsProv<'_> {
             dens_c[1] = atome_th::diluted_fuel_density(n_dens[base + 1], eps_z, eps_r);
             dens_c[2] = atome_th::homogenized_sodium_density(n_na, 0.36, eps_r);
             dens_c[3] = atome_th::diluted_solid_density(n_dens[base + 3], eps_r);
-            dens_c[4] = if ir == 0 {
+            dens_c[4] = if ir < rod_rings {
                 atome_th::diluted_solid_density(rod_frac * self.rod_b10_density, eps_r)
             } else {
                 0.0
@@ -372,9 +373,10 @@ pub(crate) fn rz_cell_to_th_map(n_r: usize, n_z: usize) -> Vec<usize> {
         .collect()
 }
 
-pub(crate) fn build_transient_fixture(
+pub(crate) fn build_transient_fixture_with_shells(
     n_r: usize,
     n_z: usize,
+    pin_shells: (usize, usize),
     th_cfg: ThModelConfig,
 ) -> Result<
     (
@@ -389,10 +391,11 @@ pub(crate) fn build_transient_fixture(
     let r_edges = uniform_edges(88.0, n_r);
     let z_edges = uniform_edges(100.0, n_z);
     let dz_m: Vec<f64> = z_edges.windows(2).map(|w| (w[1] - w[0]) * 1.0e-2).collect();
+    let blanket_start = ((3 * n_r) / 4).max(1).min(n_r.saturating_sub(1));
     let mut regions = Vec::with_capacity(n_r * n_z);
     for _iz in 0..n_z {
         for ir in 0..n_r {
-            regions.push(usize::from(ir + 1 == n_r));
+            regions.push(usize::from(ir >= blanket_start));
         }
     }
     let mesh = RzMesh::new(
@@ -409,14 +412,14 @@ pub(crate) fn build_transient_fixture(
     for ir in 0..n_r {
         let ring_area = std::f64::consts::PI * (r_edges[ir + 1].powi(2) - r_edges[ir].powi(2));
         let n_eq_sa = (ring_area / sa_area_cm2).max(1.0);
-        let spec = if ir + 1 < n_r {
+        let spec = if ir < blanket_start {
             ChannelSpec::try_fuel_pin(
                 fissile,
                 dz_m.clone(),
                 16.0,
                 None,
                 10.0,
-                PinGeometry::superphenix_mox(12, 4),
+                PinGeometry::superphenix_mox(pin_shells.0, pin_shells.1),
                 MoxFuelSpec::superphenix_ic(),
                 Clad316TiSpec::default(),
                 GapModel::default(),
@@ -431,7 +434,7 @@ pub(crate) fn build_transient_fixture(
                 280.0,
                 None,
                 10.0,
-                PinGeometry::superphenix_blanket(12, 4),
+                PinGeometry::superphenix_blanket(pin_shells.0, pin_shells.1),
                 MoxFuelSpec::superphenix_blanket(),
                 Clad316TiSpec::default(),
                 GapModel::default(),
@@ -453,7 +456,7 @@ pub(crate) fn build_transient_fixture(
     };
     let mut cold_dens = Vec::with_capacity(n_r * n_z * 5);
     for c in 0..(n_r * n_z) {
-        if (c % n_r) + 1 < n_r {
+        if (c % n_r) < blanket_start {
             cold_dens.extend_from_slice(&[0.0155, 0.0052, 0.008, 0.012, 0.0]);
         } else {
             cold_dens.extend_from_slice(&[0.0205, 0.0005, 0.008, 0.012, 0.0]);
@@ -462,6 +465,19 @@ pub(crate) fn build_transient_fixture(
     let mapper =
         ThSpatialMapper::from_rz_mesh(n_r, n_z).map_err(|e| format!("transient mapper: {e:?}"))?;
     Ok((mesh, th_model, bc, cold_dens, mapper))
+}
+
+pub(crate) fn volume_uniform_th_power(
+    mesh: &RzMesh,
+    mapper: &ThSpatialMapper,
+    p_th_w: f64,
+) -> Result<Vec<f64>, String> {
+    let vols = mesh.cell_volumes();
+    let v_tot: f64 = vols.iter().sum();
+    let q_uniform = vec![p_th_w / v_tot.max(1.0e-12); vols.len()];
+    mapper
+        .neutronics_power_to_th(&q_uniform, vols)
+        .map_err(|e| format!("uniform th power: {e:?}"))
 }
 
 #[allow(
@@ -480,7 +496,7 @@ pub(crate) fn solve_coupled_steady(
 ) -> Result<(MultiGroupOperator, FluxVec, FluxVec, f64, ThField), String> {
     let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
     let n_nodes = mapper.n_channels * mapper.n_axial;
-    let p_guess = vec![p_th_w / usize_to_f64(n_nodes); n_nodes];
+    let p_guess = volume_uniform_th_power(mesh, mapper, p_th_w)?;
     let th_init = th_model
         .solve_steady(&p_guess, bc)
         .map_err(|e| format!("init TH steady: {e:?}"))?;
@@ -630,11 +646,12 @@ fn telemetry_row_from_state(st: &TransientState, z_cr_frac: f64) -> TelemetryRow
 fn run_null_transient_gate(
     n_r: usize,
     n_z: usize,
+    pin_shells: (usize, usize),
     bundle: &NuclearDataBundle,
     zais: &[u32],
 ) -> Result<(f64, f64), String> {
     let (mut mesh, th_model, mut bc, cold_dens, mapper) =
-        build_transient_fixture(n_r, n_z, ThModelConfig::verification())?;
+        build_transient_fixture_with_shells(n_r, n_z, pin_shells, ThModelConfig::verification())?;
     bc.z_cr[0] = 0.0;
     let xp = TransientXsProv {
         provider: BondarenkoXsProvider::new(bundle),
@@ -823,13 +840,21 @@ fn run_rod_ejection_comparison(
     xs_prov: &TransientXsProv<'_>,
     state0: &TransientState,
     bdf_steps: usize,
+    fast: bool,
 ) -> Result<TransientRunCurves, String> {
     let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
     let mut cfg = TransientConfig::production();
-    cfg.linear_tol = 1.0e-11;
-    cfg.th_picard_tol_k = 1.0e-4;
-    cfg.eta_tol = 5.0e-4;
-    cfg.dt_pk_max_s = 5.0e-6;
+    if fast {
+        cfg.linear_tol = 1.0e-11;
+        cfg.th_picard_tol_k = 1.0e-4;
+        cfg.eta_tol = 5.0e-4;
+        cfg.dt_pk_max_s = 5.0e-6;
+    } else {
+        cfg.linear_tol = 1.0e-12;
+        cfg.th_picard_tol_k = 1.0e-6;
+        cfg.eta_tol = 1.0e-4;
+        cfg.dt_pk_max_s = 2.0e-6;
+    }
     cfg.cell_to_th_node = Some(rz_cell_to_th_map(mapper.n_channels, mapper.n_axial));
     let solver = FvmTransientSolver::new(cfg);
 
@@ -864,10 +889,11 @@ fn run_rod_ejection_comparison(
     let mut tc_pts = vec![(0.0, tc_max)];
     let mut tna_pts = vec![(0.0, tna_max)];
 
-    let mut dt_next = 1.5e-5_f64;
+    let pcqm_dt_cap = if fast { 1.5e-5_f64 } else { 1.0e-5_f64 };
+    let mut dt_next = pcqm_dt_cap;
     let mut next_snap_t = 1.0e-3_f64;
     while st_p.t_s < t_end - 1.0e-12 {
-        let dt = dt_next.min(t_end - st_p.t_s).min(1.5e-5);
+        let dt = dt_next.min(t_end - st_p.t_s).min(pcqm_dt_cap);
         bc_p.z_cr[0] = (1.0 - (st_p.t_s + dt) / t_ramp).clamp(0.0, 1.0);
         let p_prev = st_p.power_w;
         let stats = solver
@@ -1110,16 +1136,22 @@ pub(crate) fn run_transient_demo_with_scale(
     fs::create_dir_all(out_dir).map_err(|e| format!("create transient out_dir: {e}"))?;
     let t0 = Instant::now();
     let (bundle, zais) = build_m6_bundle("DEMO-M6-TRANSIENT")?;
-    let (n_r, n_z) = if fast { (4, 6) } else { (4, 10) };
+    let (n_r, n_z) = if fast { (4, 6) } else { (8, 20) };
+    let pin_shells = if fast { (12, 4) } else { (32, 12) };
+    let th_cfg = if fast {
+        ThModelConfig::default()
+    } else {
+        ThModelConfig::verification()
+    };
 
-    let (null_pcqm, null_bdf2) = run_null_transient_gate(n_r, n_z, &bundle, &zais)?;
+    let (null_pcqm, null_bdf2) = run_null_transient_gate(n_r, n_z, pin_shells, &bundle, &zais)?;
 
     let p_th_w = 4.0e7_f64;
     let (mut mesh, th_model, bc, cold_dens, mapper) =
-        build_transient_fixture(n_r, n_z, ThModelConfig::default())?;
-    let n_nodes = n_r * n_z;
+        build_transient_fixture_with_shells(n_r, n_z, pin_shells, th_cfg)?;
+    let p_ref = volume_uniform_th_power(&mesh, &mapper, p_th_w)?;
     let th_ref = th_model
-        .solve_steady(&vec![p_th_w / usize_to_f64(n_nodes); n_nodes], &bc)
+        .solve_steady(&p_ref, &bc)
         .map_err(|e| format!("th_ref steady: {e:?}"))?;
     let (b10_cal, worth_dollars) =
         calibrate_b10_for_dollars(&mesh, &mapper, &cold_dens, &th_ref, &bundle, &zais, 1.15)?;
@@ -1156,9 +1188,9 @@ pub(crate) fn run_transient_demo_with_scale(
     )
     .map_err(|e| format!("ejection from_steady: {e:?}"))?;
 
-    let bdf_steps = if fast { 800 } else { 1000 };
+    let bdf_steps = if fast { 800 } else { 2_400 };
     let curves = run_rod_ejection_comparison(
-        out_dir, &mut mesh, &th_model, &bc, &mapper, &xp, &state0, bdf_steps,
+        out_dir, &mut mesh, &th_model, &bc, &mapper, &xp, &state0, bdf_steps, fast,
     )?;
     let wall_dur = t0.elapsed();
     let (peak_err_pct, energy_err_pct) = export_transient_charts_and_summary(

@@ -330,6 +330,8 @@ type HexCellBuild = (
     Vec<f64>,
 );
 
+type TriQuotientMaps = (BTreeMap<(i64, i64), usize>, Option<(usize, usize)>);
+
 struct HexFaceBuild {
     faces: Vec<FaceDescriptor>,
     cold_face_areas: Vec<f64>,
@@ -408,13 +410,14 @@ impl Hex2dMesh {
         Ok(mesh)
     }
 
-    /// Applies exact `C_3` (`120°`) rotational quotient boundary conditions on `Hex1` sectors
-    /// (pairing interior cut faces directly across `R120` orbits and scaling the fixed central
-    /// hex `(0, 0)` volume by `1/3`), or reflective `Albedo(1.0)` cut faces on `Tri(k)` sub-meshes,
-    /// while leaving true outer core perimeter faces at vacuum (`Albedo(0.0)`).
+    /// Applies exact `C_3` (`120°`) rotational quotient boundary conditions on `Hex1` and `Tri(k)`
+    /// sectors (pairing interior cut faces directly across `R120` orbits and scaling the fixed
+    /// central hex `(0, 0)` volume and internal/adjacent cut face areas by `1/3`), while leaving
+    /// true outer core perimeter faces at vacuum (`Albedo(0.0)`).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `num_groups == 0` or topology fails.
+    /// Returns `SolverErr::InvalidInput` if `num_groups == 0`, periodic partner lookup fails,
+    /// or topology validation fails.
     pub fn apply_sector120_symmetry_bcs(
         &mut self,
         outer_ring: usize,
@@ -425,28 +428,214 @@ impl Hex2dMesh {
                 "num_groups must be >= 1 for symmetry BCs".to_string(),
             ));
         }
-        if self.subdivision == HexSubdivision::Hex1 {
-            return self.apply_sector120_quotient_hex1(outer_ring, num_groups);
-        }
-        let sqrt3 = 3.0_f64.sqrt();
-        let side = self.pitch_cm / sqrt3;
-        for f in &mut self.faces {
-            if let FaceKind::Boundary(bc) = &mut f.kind {
-                let oc = self.centroids[f.owner];
-                let px = f.center_cm[0] + (f.center_cm[0] - oc[0]);
-                let py = f.center_cm[1] + (f.center_cm[1] - oc[1]);
-                let qf = (2.0 / 3.0) * px / side;
-                let rf = (py / self.pitch_cm) - 0.5 * qf;
-                let nbr = cube_round_axial(qf, rf);
-                let nbr_ring = hex_ring_of(nbr.q, nbr.r);
-                *bc = if nbr_ring <= outer_ring && !in_sector120_fundamental(nbr.q, nbr.r) {
-                    BoundaryCond::Albedo(vec![1.0; num_groups])
-                } else {
-                    BoundaryCond::Albedo(vec![0.0; num_groups])
-                };
+        match self.subdivision {
+            HexSubdivision::Hex1 => self.apply_sector120_quotient_hex1(outer_ring, num_groups),
+            HexSubdivision::Tri(k_sub) => {
+                self.apply_sector120_quotient_tri(k_sub, outer_ring, num_groups)
             }
         }
+    }
+
+    fn tri_lattice_coords(&self, k_sub: usize, cx: f64, cy: f64) -> ((i32, i32), (i64, i64)) {
+        let sqrt3 = 3.0_f64.sqrt();
+        let side = self.pitch_cm / sqrt3;
+        let kf = usize_to_f64(k_sub);
+        let qf = (2.0 / 3.0) * cx / side;
+        let rf = (cy / self.pitch_cm) - 0.5 * qf;
+        let a = cube_round_axial(qf, rf);
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "rounded integer sub-triangle lattice sum coordinates fit cleanly in i64"
+        )]
+        let sv = (6.0 * cy * kf / self.pitch_cm).round() as i64;
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "rounded integer sub-triangle lattice sum coordinates fit cleanly in i64"
+        )]
+        let su = (3.0 * cx * kf / side - 0.5 * i64_to_f64(sv)).round() as i64;
+        ((a.q, a.r), (su, sv))
+    }
+
+    fn build_tri_quotient_maps(&self, k_sub: usize) -> Result<TriQuotientMaps, SolverErr> {
+        let cph = self.cells_per_hex;
+        let mut tri_key_to_cell: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        for (c, cen) in self.centroids.iter().enumerate() {
+            let (_, key) = self.tri_lattice_coords(k_sub, cen[0], cen[1]);
+            if tri_key_to_cell.insert(key, c).is_some() {
+                return Err(SolverErr::InvalidInput(format!(
+                    "duplicate Tri({k_sub}) centroid key {key:?}"
+                )));
+            }
+        }
+        let n_hex = self.centroids.len() / cph;
+        let inv_cph = 1.0 / usize_to_f64(cph);
+        let mut center_range = None;
+        for h in 0..n_hex {
+            let start = h * cph;
+            let end = start + cph;
+            let (mut sx, mut sy) = (0.0_f64, 0.0_f64);
+            for cen in &self.centroids[start..end] {
+                sx += cen[0];
+                sy += cen[1];
+            }
+            let (qr, _) = self.tri_lattice_coords(k_sub, sx * inv_cph, sy * inv_cph);
+            if qr == (0, 0) {
+                center_range = Some((start, end));
+                break;
+            }
+        }
+        Ok((tri_key_to_cell, center_range))
+    }
+
+    fn link_tri_cut_face(
+        &mut self,
+        f_idx: usize,
+        target: usize,
+        in_center: bool,
+        pair_to_face: &mut BTreeMap<(usize, usize), usize>,
+        keep: &mut [bool],
+        add_areas: &mut Vec<(usize, f64)>,
+    ) {
+        let owner = self.faces[f_idx].owner;
+        if in_center {
+            let area_scaled = self.faces[f_idx].area_cm2 / 3.0;
+            self.faces[f_idx].area_cm2 = area_scaled;
+            self.cold_face_areas[f_idx] /= 3.0;
+            let pair = (owner.min(target), owner.max(target));
+            if let Some(&existing_idx) = pair_to_face.get(&pair) {
+                add_areas.push((existing_idx, area_scaled));
+                keep[f_idx] = false;
+            } else {
+                let d_own = self.faces[f_idx].d_owner_cm;
+                self.faces[f_idx].kind = FaceKind::Interior {
+                    neighbor: target,
+                    d_neighbor_cm: d_own,
+                };
+                self.cold_face_d_neighbor[f_idx] = Some(self.cold_face_d_owner[f_idx]);
+                pair_to_face.insert(pair, f_idx);
+            }
+        } else if owner < target {
+            if let Some(&existing_idx) = pair_to_face.get(&(owner, target)) {
+                let area_add = self.faces[f_idx].area_cm2;
+                add_areas.push((existing_idx, area_add));
+                keep[f_idx] = false;
+            } else {
+                let d_own = self.faces[f_idx].d_owner_cm;
+                self.faces[f_idx].kind = FaceKind::Interior {
+                    neighbor: target,
+                    d_neighbor_cm: d_own,
+                };
+                self.cold_face_d_neighbor[f_idx] = Some(self.cold_face_d_owner[f_idx]);
+                pair_to_face.insert((owner, target), f_idx);
+            }
+        } else {
+            keep[f_idx] = false;
+        }
+    }
+
+    fn apply_sector120_quotient_tri(
+        &mut self,
+        k_sub: usize,
+        outer_ring: usize,
+        num_groups: usize,
+    ) -> Result<(), SolverErr> {
+        let (tri_key_to_cell, center_range) = self.build_tri_quotient_maps(k_sub)?;
+        if let Some((cs, ce)) = center_range {
+            for c in cs..ce {
+                self.volumes[c] /= 3.0;
+                self.cold_volumes[c] /= 3.0;
+            }
+            for (f_idx, f) in self.faces.iter_mut().enumerate() {
+                if let FaceKind::Interior { neighbor, .. } = f.kind
+                    && ((cs..ce).contains(&f.owner) || (cs..ce).contains(&neighbor))
+                {
+                    f.area_cm2 /= 3.0;
+                    self.cold_face_areas[f_idx] /= 3.0;
+                }
+            }
+        }
+
+        let mut pair_to_face: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        for (idx, f) in self.faces.iter().enumerate() {
+            if let FaceKind::Interior { neighbor, .. } = f.kind {
+                pair_to_face.insert((f.owner.min(neighbor), f.owner.max(neighbor)), idx);
+            }
+        }
+
+        let mut keep = vec![true; self.faces.len()];
+        let mut add_areas: Vec<(usize, f64)> = Vec::new();
+        for f_idx in 0..self.faces.len() {
+            let FaceKind::Boundary(_) = self.faces[f_idx].kind else {
+                continue;
+            };
+            let owner = self.faces[f_idx].owner;
+            let oc = self.centroids[owner];
+            let fc = self.faces[f_idx].center_cm;
+            let px = 2.0 * fc[0] - oc[0];
+            let py = 2.0 * fc[1] - oc[1];
+            let (nbr_qr, (su, sv)) = self.tri_lattice_coords(k_sub, px, py);
+            let nbr_ring = hex_ring_of(nbr_qr.0, nbr_qr.1);
+            if nbr_ring > outer_ring || in_sector120_fundamental(nbr_qr.0, nbr_qr.1) {
+                self.faces[f_idx].kind =
+                    FaceKind::Boundary(BoundaryCond::Albedo(vec![0.0; num_groups]));
+                continue;
+            }
+            let r1 = (-nbr_qr.0 - nbr_qr.1, nbr_qr.0);
+            let canon_key = if in_sector120_fundamental(r1.0, r1.1) {
+                (-su - sv, su)
+            } else {
+                let r2 = (nbr_qr.1, -nbr_qr.0 - nbr_qr.1);
+                if !in_sector120_fundamental(r2.0, r2.1) {
+                    return Err(SolverErr::InvalidInput(
+                        "Tri(k) C23 sector canonical rotation failed".to_string(),
+                    ));
+                }
+                (sv, -su - sv)
+            };
+            let Some(&target) = tri_key_to_cell.get(&canon_key) else {
+                return Err(SolverErr::InvalidInput(format!(
+                    "Tri({k_sub}) sector120 periodic partner {canon_key:?} missing"
+                )));
+            };
+            let in_center = center_range.is_some_and(|(cs, ce)| (cs..ce).contains(&owner));
+            self.link_tri_cut_face(
+                f_idx,
+                target,
+                in_center,
+                &mut pair_to_face,
+                &mut keep,
+                &mut add_areas,
+            );
+        }
+        for (idx, add_a) in add_areas {
+            self.faces[idx].area_cm2 += add_a;
+            self.cold_face_areas[idx] += add_a;
+        }
+        self.compact_faces_by_mask(&keep);
         self.validate_topology()
+    }
+
+    fn compact_faces_by_mask(&mut self, keep: &[bool]) {
+        let mut w = 0_usize;
+        for (i, &keep_flag) in keep.iter().enumerate() {
+            if keep_flag {
+                if w != i {
+                    self.faces.swap(w, i);
+                    self.cold_face_areas.swap(w, i);
+                    self.cold_face_d_owner.swap(w, i);
+                    self.cold_face_d_neighbor.swap(w, i);
+                    self.cold_face_centers.swap(w, i);
+                }
+                w += 1;
+            }
+        }
+        self.faces.truncate(w);
+        self.cold_face_areas.truncate(w);
+        self.cold_face_d_owner.truncate(w);
+        self.cold_face_d_neighbor.truncate(w);
+        self.cold_face_centers.truncate(w);
     }
 
     fn apply_sector120_quotient_hex1(
@@ -529,24 +718,7 @@ impl Hex2dMesh {
             self.faces[idx].area_cm2 *= 2.0;
             self.cold_face_areas[idx] *= 2.0;
         }
-        let mut w = 0_usize;
-        for (i, &keep_flag) in keep.iter().enumerate() {
-            if keep_flag {
-                if w != i {
-                    self.faces.swap(w, i);
-                    self.cold_face_areas.swap(w, i);
-                    self.cold_face_d_owner.swap(w, i);
-                    self.cold_face_d_neighbor.swap(w, i);
-                    self.cold_face_centers.swap(w, i);
-                }
-                w += 1;
-            }
-        }
-        self.faces.truncate(w);
-        self.cold_face_areas.truncate(w);
-        self.cold_face_d_owner.truncate(w);
-        self.cold_face_d_neighbor.truncate(w);
-        self.cold_face_centers.truncate(w);
+        self.compact_faces_by_mask(&keep);
         self.validate_topology()
     }
 
@@ -1872,5 +2044,62 @@ mod tests {
             AxialZoneKind::ActiveCore,
         ];
         assert!(build_core_rod_weights_3d(&map, &non_contig, 1, 0.5, 0.5, 0.0).is_err());
+    }
+
+    #[test]
+    fn superphenix_307_sector_tri_quotient_volumes_and_bcs() {
+        let coords = hex_sector120_coords(17);
+        let regs = vec![0_usize; coords.len()];
+        let reg_vol = 0.5 * 3.0_f64.sqrt() * 17.90 * 17.90;
+        let expected_sec_vol = (919.0 / 3.0) * reg_vol;
+        for k_sub in [1_usize, 2_usize] {
+            let mut sec = Hex2dMesh::new(
+                &coords,
+                &regs,
+                17.90,
+                HexSubdivision::Tri(k_sub),
+                None,
+                BoundaryCond::Albedo(vec![0.0; 2]),
+            )
+            .unwrap();
+            sec.apply_sector120_symmetry_bcs(17, 2).unwrap();
+            let total_vol: f64 = sec.cell_volumes().iter().sum();
+            assert!(
+                (total_vol - expected_sec_vol).abs() / expected_sec_vol < 1.0e-12,
+                "Tri({k_sub}) sector total volume {total_vol} != 1/3 full 919 ({expected_sec_vol})"
+            );
+            let n_refl = sec
+                .faces()
+                .iter()
+                .filter(|f| {
+                    matches!(
+                        &f.kind,
+                        FaceKind::Boundary(BoundaryCond::Albedo(a))
+                            if a.first().is_some_and(|&v| (v - 1.0).abs() < 1.0e-12)
+                    )
+                })
+                .count();
+            let n_vac = sec
+                .faces()
+                .iter()
+                .filter(|f| {
+                    matches!(
+                        &f.kind,
+                        FaceKind::Boundary(BoundaryCond::Albedo(a))
+                            if a.first().is_some_and(|&v| v.abs() < 1.0e-12)
+                    )
+                })
+                .count();
+            assert_eq!(
+                n_refl, 0,
+                "Tri({k_sub}) quotient must have zero reflective BCs"
+            );
+            assert_eq!(
+                n_vac,
+                70 * k_sub,
+                "Tri({k_sub}) outer R=17 vacuum face count mismatch"
+            );
+            sec.apply_expansion(0.01, &[0.0]).unwrap();
+        }
     }
 }

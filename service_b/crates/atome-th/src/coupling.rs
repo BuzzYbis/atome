@@ -3,6 +3,8 @@
 
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use atome_data::{
     AssemblyZone, CoreBoundaryInputs, CoreMap, JPerKg, Kelvin, KgPerS, Pascal, SolverErr, ThField,
 };
@@ -27,6 +29,9 @@ use crate::{CoolantEos, ThermalHydraulicsModel};
 
 type ChannelPressureRes = Result<(f64, Vec<f64>, Vec<Kelvin>), SolverErr>;
 type ChannelPinStepRes = Result<(ChannelEnergySolution, Vec<Option<PinSolution>>), SolverErr>;
+
+/// Axial pin steps per channel from which one channel's pins run as parallel tasks.
+const PAR_MIN_PIN_STEPS: usize = 8;
 type ChannelEnthProfRes = Result<(ChannelEnergySolution, u64), SolverErr>;
 type ChannelPinsProfRes = Result<(Vec<Option<PinSolution>>, PinRowProfile), SolverErr>;
 type PrevStepBuffers = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
@@ -674,12 +679,13 @@ impl MultiChannelThModel {
                 assembly_mult,
             } => {
                 let n_pins_tot = usize_to_f64(ch.hyd.bundle.n_pins) * (*assembly_mult);
-                for (j, (&q_next_j, &dz_j)) in q_next_vec
-                    .iter()
-                    .zip(ch.hyd.dz_m.iter())
-                    .enumerate()
-                    .take(nz)
-                {
+                // Every axial pin step depends only on its own previous state and this channel's
+                // coolant iterate, so the column's pins run as parallel tasks (balances the
+                // channel-level parallelism across performance and efficiency cores); results are
+                // collected in axial order, bitwise as the serial loop.
+                let pin_step = |j: usize| -> Result<(f64, f64, PinSolution), SolverErr> {
+                    let q_next_j = q_next_vec[j];
+                    let dz_j = ch.hyd.dz_m[j];
                     let idx = c * nz + j;
                     let h_conv_prev = Self::eval_h_conv_node(
                         ch,
@@ -720,8 +726,20 @@ impl MultiChannelThModel {
                         * (2.0 * std::f64::consts::PI * pin_mesh.geom.r_co_m)
                         * dz_j
                         * pin_sol.q_wall_w_m2;
+                    let uw = n_pins_tot * dz_j * pin_sol.dq_wall_dt_na_w_mk;
+                    Ok((qw, uw, pin_sol))
+                };
+                let n_steps = nz.min(q_next_vec.len()).min(ch.hyd.dz_m.len());
+                let results: Vec<Result<(f64, f64, PinSolution), SolverErr>> =
+                    if n_steps >= PAR_MIN_PIN_STEPS {
+                        (0..n_steps).into_par_iter().map(pin_step).collect()
+                    } else {
+                        (0..n_steps).map(pin_step).collect()
+                    };
+                for r in results {
+                    let (qw, uw, pin_sol) = r?;
                     q_wall_next_w.push(qw);
-                    u_wall_w_k.push(n_pins_tot * dz_j * pin_sol.dq_wall_dt_na_w_mk);
+                    u_wall_w_k.push(uw);
                     pins.push(Some(pin_sol));
                 }
             }

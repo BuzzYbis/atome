@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use atome_kernel::cast::usize_to_u32;
-use atome_kernel::hexgeom::{hex_patch_count, hex_sector120_count};
+use atome_kernel::hexgeom::{HEX_MAX_RING, hex_patch_count, hex_sector120_count};
 use atome_kernel::hexsym::{hex_ring_checked, hex_sector120_canonical, sector120_contains};
 use atome_kernel::prefix::exclusive_prefix_sum;
 
@@ -398,6 +398,14 @@ impl CoreMap {
                 "CoreMap pitch_cold_cm must be finite and > 0".to_string(),
             ));
         }
+        // The C17 counts are proved only for `outer_ring <= HEX_MAX_RING` (their precondition);
+        // a map read from untrusted JSON must be rejected before calling them.
+        if self.outer_ring > HEX_MAX_RING {
+            return Err(SolverErr::InvalidInput(format!(
+                "CoreMap outer_ring {} exceeds the supported maximum {HEX_MAX_RING}",
+                self.outer_ring
+            )));
+        }
         let expected_n = if self.sector_120 {
             hex_sector120_count(self.outer_ring)
         } else {
@@ -677,6 +685,12 @@ pub struct ScorecardProvenance {
     pub openmc_version: String,
     /// Host CPU/OS description.
     pub host_hardware: String,
+    /// Where the Superphénix core map came from (`file:<repo-relative path>`, `env:<path>` or
+    /// `builtin:superphenix_919`).
+    pub core_map_source: String,
+    /// SHA-256 of the core map's canonical JSON (identical for the committed file and the
+    /// builtin map exactly when their content is identical).
+    pub core_map_sha256: String,
 }
 
 /// Superphénix Start-Up Part I (`Conf1`/`Conf2`) scorecard metrics.
@@ -692,19 +706,23 @@ pub struct SpxStartupResult {
     pub n_reconstructed_pins: usize,
     /// Total explicit radial TDMA pins solved (`941` full / `315` sector).
     pub n_explicit_tdma_pins: usize,
-    /// Hot `Conf1` (ARO / CMP) effective multiplication factor.
+    /// `Conf1` (all rods out) effective multiplication factor at the bench state temperatures.
     pub keff_conf1: f64,
-    /// Hot `Conf2` (nominal critical CSD curtain) effective multiplication factor.
+    /// `Conf2` (both SCP banks inserted 40 %) effective multiplication factor at the bench state
+    /// temperatures.
     pub keff_conf2: f64,
     /// Discrete adjoint criticality mismatch `|k_adj - k_fwd|` `[pcm]`.
     pub adjoint_mismatch_pcm: f64,
-    /// `1/3` (`120°`, `307`-SA) rotational sector vs. `919`-SA full-core `k_eff` parity `[pcm]`.
+    /// `1/3` (`120°`, `307`-SA) rotational sector vs. `919`-SA full-core `k_eff` parity `[pcm]`;
+    /// `NaN` when not evaluated (sector runs, or Tri(k) meshes whose sector is not an exact
+    /// quotient).
     pub sector120_mismatch_pcm: f64,
     /// Effective delayed neutron fraction `beta_eff` `[pcm]`.
     pub beta_eff_pcm: f64,
     /// Prompt neutron generation time `Lambda` `[s]` (using unscaled `F`).
     pub lambda_gen_s: f64,
-    /// Zone fuel Doppler constant `K_D = T dk/dT` `[pcm]`.
+    /// Whole-core fuel Doppler constant `K_D = d rho / d ln T_fuel` `[pcm]` (U/Pu temperatures
+    /// raised from 600 K to 1500 K).
     pub doppler_kd_pcm: f64,
     /// Total fissile sodium void worth `(k_void - k_ref)/(k_void*k_ref)` `[pcm]`.
     pub na_void_total_pcm: f64,
@@ -728,6 +746,16 @@ pub struct SpxStartupResult {
     pub pin_recon_cons_err: f64,
     /// Wall-clock runtime `[s]`.
     pub wall_time_s: f64,
+    /// Radial mesh subdivision (`hex1`, `tri1`, ...).
+    pub mesh_subdivision: String,
+    /// Prism cells per hexagon in each axial layer (`1` for `hex1`, `6 k^2` for `tri<k>`).
+    pub cells_per_hex: usize,
+    /// Energy groups of the bundle used.
+    pub n_groups: usize,
+    /// Where the core map came from (see [`ScorecardProvenance::core_map_source`]).
+    pub core_map_source: String,
+    /// SHA-256 of the core map's canonical JSON.
+    pub core_map_sha256: String,
 }
 
 /// OECD/NEA SFR 365-EFPD burnup benchmark metrics.
@@ -865,6 +893,11 @@ mod tests {
         let mut map = CoreMap::superphenix_919().unwrap();
         map.assemblies[5].q = i32::MIN;
         assert!(matches!(map.validate(), Err(SolverErr::InvalidInput(_))));
+
+        // An outer ring beyond the proved C17 domain is rejected before the counts are computed.
+        let mut huge = CoreMap::superphenix_919().unwrap();
+        huge.outer_ring = usize::MAX;
+        assert!(matches!(huge.validate(), Err(SolverErr::InvalidInput(_))));
 
         // A 120-deg map whose hexagon was rotated out of the fundamental sector is rejected.
         let mut sec = CoreMap::superphenix_919().unwrap().to_sector_120().unwrap();

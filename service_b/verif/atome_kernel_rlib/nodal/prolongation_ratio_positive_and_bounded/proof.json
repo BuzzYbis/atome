@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_prolongation_ratio_positive_and_bounded": {
+        "prover": "alt-ergo",
+        "time": 0.044
+      }
+    }
+  }
+}

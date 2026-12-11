@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_checked_i32_index_bound": { "prover": "alt-ergo", "time": 0.013 }
+    }
+  }
+}

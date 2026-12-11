@@ -230,6 +230,57 @@ impl CsrMatrixF64 {
         out.validate("CsrMatrixF64::transpose result")?;
         Ok(out)
     }
+
+    /// Exports this CSR matrix into signed 32-bit `cuSPARSE` index arrays (`row_ptr`, `col_idx`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if validation fails or any dimension/index exceeds `i32::MAX`.
+    pub fn to_cusparse_i32(&self) -> Result<CuSparseCsrI32, SolverErr> {
+        self.validate("CsrMatrixF64::to_cusparse_i32")?;
+        let n_rows = i32::try_from(self.n_rows)
+            .map_err(|_| SolverErr::InvalidInput("CSR n_rows exceeds i32::MAX".to_string()))?;
+        let n_cols = i32::try_from(self.n_cols)
+            .map_err(|_| SolverErr::InvalidInput("CSR n_cols exceeds i32::MAX".to_string()))?;
+        let nnz = i32::try_from(self.values.len())
+            .map_err(|_| SolverErr::InvalidInput("CSR nnz exceeds i32::MAX".to_string()))?;
+        let row_ptr = u32_slice_to_i32(&self.indptr, "CSR row_ptr")?;
+        let col_idx = u32_slice_to_i32(&self.indices, "CSR col_idx")?;
+        Ok(CuSparseCsrI32 {
+            n_rows,
+            n_cols,
+            nnz,
+            row_ptr,
+            col_idx,
+            values: self.values.clone(),
+        })
+    }
+}
+
+/// GPU-native signed 32-bit CSR descriptor (`cuSPARSE` `CUSPARSE_INDEX_32I`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CuSparseCsrI32 {
+    /// Number of matrix rows (`i32` for `cuSPARSE`).
+    pub n_rows: i32,
+    /// Number of matrix columns (`i32` for `cuSPARSE`).
+    pub n_cols: i32,
+    /// Number of stored nonzeros.
+    pub nnz: i32,
+    /// CSR row offset pointers (`len == n_rows + 1`).
+    pub row_ptr: Vec<i32>,
+    /// CSR column indices (`len == nnz`).
+    pub col_idx: Vec<i32>,
+    /// Nonzero FP64 values (`len == nnz`).
+    pub values: Vec<f64>,
+}
+
+fn u32_slice_to_i32(src: &[u32], label: &str) -> Result<Vec<i32>, SolverErr> {
+    let mut out = Vec::with_capacity(src.len());
+    for &v in src {
+        let converted = i32::try_from(v)
+            .map_err(|_| SolverErr::InvalidInput(format!("{label}: index {v} exceeds i32::MAX")))?;
+        out.push(converted);
+    }
+    Ok(out)
 }
 
 /// Pure VTK unstructured geometry data produced by `GeometryEngine` for `atome-viz`.
@@ -375,6 +426,202 @@ impl Bsr2x2MatrixF64 {
         };
         out.validate("Bsr2x2MatrixF64::transpose result")?;
         Ok(out)
+    }
+
+    /// Exports this 2x2 BSR operator into signed 32-bit `cuSPARSE` index arrays and row-major
+    /// flat `f64` values (`CUSPARSE_DIRECTION_ROW`, `blockDim = 2`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if validation fails or any dimension/index exceeds `i32::MAX`.
+    pub fn to_cusparse_i32(&self) -> Result<CuSparseBsr2x2I32, SolverErr> {
+        self.validate("Bsr2x2MatrixF64::to_cusparse_i32")?;
+        let n_blocks = i32::try_from(self.n_cells)
+            .map_err(|_| SolverErr::InvalidInput("BSR n_blocks exceeds i32::MAX".to_string()))?;
+        let nnz_blocks = i32::try_from(self.blocks.len())
+            .map_err(|_| SolverErr::InvalidInput("BSR nnz_blocks exceeds i32::MAX".to_string()))?;
+        let row_ptr = u32_slice_to_i32(&self.indptr, "BSR row_ptr")?;
+        let col_idx = u32_slice_to_i32(&self.indices, "BSR col_idx")?;
+        let mut values = Vec::with_capacity(self.blocks.len().saturating_mul(4));
+        for b in &self.blocks {
+            values.extend_from_slice(b);
+        }
+        Ok(CuSparseBsr2x2I32 {
+            n_blocks,
+            nnz_blocks,
+            row_ptr,
+            col_idx,
+            values,
+        })
+    }
+
+    /// Narrows every 2x2 FP64 block entry to flat row-major `f32` for mixed-precision GPU
+    /// within-group preconditioning on throughput-oriented accelerators (e.g. Blackwell RTX).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if any entry is non-finite or overflows `f32::MAX`.
+    pub fn values_f32_flat(&self) -> Result<Vec<f32>, SolverErr> {
+        let mut out = Vec::with_capacity(self.blocks.len().saturating_mul(4));
+        let f32_lim = f64::from(f32::MAX);
+        for b in &self.blocks {
+            for &v in b {
+                if !v.is_finite() || v.abs() > f32_lim {
+                    return Err(SolverErr::InvalidInput(
+                        "BSR entry non-finite or overflows f32".to_string(),
+                    ));
+                }
+                #[allow(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    reason = "explicitly checked finite and within f32::MAX for mixed-precision GPU preconditioning"
+                )]
+                let narrow = v as f32;
+                out.push(narrow);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// GPU-native 2x2 block-sparse-row descriptor (`cuSPARSE` `i32` indices, flat row-major blocks).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CuSparseBsr2x2I32 {
+    /// Number of 2x2 block rows/columns (`i32` for `cuSPARSE`).
+    pub n_blocks: i32,
+    /// Number of stored nonzero 2x2 blocks.
+    pub nnz_blocks: i32,
+    /// BSR row offset pointers (`len == n_blocks + 1`).
+    pub row_ptr: Vec<i32>,
+    /// BSR block column indices (`len == nnz_blocks`).
+    pub col_idx: Vec<i32>,
+    /// Flat row-major 2x2 FP64 blocks (`len == 4 * nnz_blocks`).
+    pub values: Vec<f64>,
+}
+
+/// Shared GPU buffer layout descriptor carrying an explicit `batch_size` stride hook (`1` for
+/// single-core M8b, up to `64` for warp-batched `[group][cell][comp][replica]` M8c ensembles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuBufferLayout {
+    /// Number of energy groups.
+    pub n_groups: usize,
+    /// Number of spatial mesh cells.
+    pub n_cells: usize,
+    /// Scalar flux components per `(group, cell)` (`2` for `SP3`, `1` for `P1`).
+    pub components_per_cell: usize,
+    /// Number of simultaneous core replicas (`1` for M8b, `B <= 64` for M8c BEPU/sweeps).
+    pub batch_size: usize,
+}
+
+impl GpuBufferLayout {
+    /// Maximum supported replica batch width (the Creusot-proved `C21` bound).
+    pub const MAX_BATCH_SIZE: usize = atome_kernel::batch_layout::MAX_BATCH;
+
+    /// Constructs a validated single-core (`batch_size = 1`) buffer descriptor.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] on zero dimensions or element-count overflow.
+    pub fn single_core(
+        n_groups: usize,
+        n_cells: usize,
+        components_per_cell: usize,
+    ) -> Result<Self, SolverErr> {
+        Self::batched(n_groups, n_cells, components_per_cell, 1)
+    }
+
+    /// Constructs a validated batched (`1 <= batch_size <= 64`) buffer descriptor.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if any dimension is zero, `batch_size > 64`, or total
+    /// elements overflow `usize`.
+    pub fn batched(
+        n_groups: usize,
+        n_cells: usize,
+        components_per_cell: usize,
+        batch_size: usize,
+    ) -> Result<Self, SolverErr> {
+        if n_groups == 0 || n_cells == 0 || components_per_cell == 0 {
+            return Err(SolverErr::InvalidInput(
+                "GpuBufferLayout dimensions must be > 0".to_string(),
+            ));
+        }
+        if batch_size == 0 || batch_size > Self::MAX_BATCH_SIZE {
+            return Err(SolverErr::InvalidInput(format!(
+                "GpuBufferLayout batch_size={batch_size} must lie in 1..={}",
+                Self::MAX_BATCH_SIZE
+            )));
+        }
+        let layout = Self {
+            n_groups,
+            n_cells,
+            components_per_cell,
+            batch_size,
+        };
+        let _ = layout.total_elements()?;
+        Ok(layout)
+    }
+
+    /// Checked total scalar element count across `[group][cell][comp][replica]` (Creusot `C21`
+    /// `batch_total`: exact product, or an error on a zero dimension, `batch_size > 64` or
+    /// `usize` overflow).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if the layout is invalid or overflows `usize`.
+    pub fn total_elements(&self) -> Result<usize, SolverErr> {
+        atome_kernel::batch_layout::batch_total(
+            self.n_groups,
+            self.n_cells,
+            self.components_per_cell,
+            self.batch_size,
+        )
+        .ok_or_else(|| {
+            SolverErr::InvalidInput("GpuBufferLayout element count overflow".to_string())
+        })
+    }
+
+    /// Byte size required when storing one vector in strict FP64.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] on byte-count overflow.
+    pub fn vram_bytes_f64(&self) -> Result<usize, SolverErr> {
+        self.total_elements()?
+            .checked_mul(std::mem::size_of::<f64>())
+            .ok_or_else(|| SolverErr::InvalidInput("GpuBufferLayout f64 byte overflow".to_string()))
+    }
+
+    /// Byte size required when storing one vector in FP32.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] on byte-count overflow.
+    pub fn vram_bytes_f32(&self) -> Result<usize, SolverErr> {
+        self.total_elements()?
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| SolverErr::InvalidInput("GpuBufferLayout f32 byte overflow".to_string()))
+    }
+
+    /// Linear offset for `(group, cell, comp, replica)` in `[group][cell][comp][replica]` order
+    /// (`replica` stride `= 1` for warp-coalesced memory loads across replicas).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if any coordinate is out of bounds.
+    pub fn index(
+        &self,
+        group: usize,
+        cell: usize,
+        comp: usize,
+        replica: usize,
+    ) -> Result<usize, SolverErr> {
+        // Creusot `C21` `batch_offset`: the offset is exactly the mixed-radix formula and lies
+        // strictly inside the buffer for every in-range coordinate (no overflow possible).
+        atome_kernel::batch_layout::batch_offset(
+            self.n_groups,
+            self.n_cells,
+            self.components_per_cell,
+            self.batch_size,
+            group,
+            cell,
+            comp,
+            replica,
+        )
+        .ok_or_else(|| SolverErr::InvalidInput("GpuBufferLayout index out of bounds".to_string()))
     }
 }
 
@@ -1759,6 +2006,54 @@ mod tests {
         assert!(
             NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
         );
+    }
+
+    #[test]
+    fn cusparse_i32_exports_and_gpu_buffer_layout_match_contracts() {
+        let csr = CsrMatrixF64 {
+            n_rows: 2,
+            n_cols: 2,
+            indptr: vec![0, 2, 3],
+            indices: vec![0, 1, 1],
+            values: vec![1.5, -0.25, 2.0],
+        };
+        let csr_i32 = csr.to_cusparse_i32().expect("csr i32");
+        assert_eq!(csr_i32.n_rows, 2);
+        assert_eq!(csr_i32.nnz, 3);
+        assert_eq!(csr_i32.row_ptr, vec![0, 2, 3]);
+        assert_eq!(csr_i32.col_idx, vec![0, 1, 1]);
+
+        let bsr = Bsr2x2MatrixF64 {
+            n_cells: 2,
+            indptr: vec![0, 2, 4],
+            indices: vec![0, 1, 0, 1],
+            blocks: vec![
+                [4.0, -0.5, -0.5, 9.0],
+                [-0.2, 0.0, 0.0, -0.1],
+                [-0.2, 0.0, 0.0, -0.1],
+                [5.0, -0.4, -0.4, 8.0],
+            ],
+        };
+        let bsr_i32 = bsr.to_cusparse_i32().expect("bsr i32");
+        assert_eq!(bsr_i32.n_blocks, 2);
+        assert_eq!(bsr_i32.nnz_blocks, 4);
+        assert_eq!(bsr_i32.values.len(), 16);
+        let f32_vals = bsr.values_f32_flat().expect("bsr f32");
+        assert_eq!(f32_vals.len(), 16);
+        assert!((f64::from(f32_vals[0]) - 4.0).abs() < 1.0e-6);
+
+        let too_big = u32_slice_to_i32(&[u32::MAX], "overflow");
+        assert!(too_big.is_err());
+
+        let m8b = GpuBufferLayout::single_core(33, 220_560, 2).expect("m8b layout");
+        assert_eq!(m8b.vram_bytes_f64().unwrap(), 116_455_680);
+        assert_eq!(m8b.vram_bytes_f32().unwrap(), 58_227_840);
+
+        let m8c = GpuBufferLayout::batched(33, 220_560, 2, 32).expect("m8c layout");
+        let idx0 = m8c.index(5, 100, 1, 0).expect("idx0");
+        let idx1 = m8c.index(5, 100, 1, 1).expect("idx1");
+        assert_eq!(idx1 - idx0, 1);
+        assert!(GpuBufferLayout::batched(33, 100, 2, 65).is_err());
     }
 }
 

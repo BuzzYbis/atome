@@ -1,21 +1,29 @@
 //! 1-Group and 2-Group Optimally Damped Coarse-Mesh Finite Difference (`odCMFD`) acceleration
 //! for multi-group `SP3` and `P1` FVM (and external nodal current) eigenvalue solves.
 
-use std::cmp::Ordering;
 use std::time::Instant;
 
 use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
+use atome_kernel::damping::{damping_accepts_convergence, damping_level_next, damping_omega};
 use atome_kernel::marshak::{marshak_p1_robin_f64, marshak_surface_matrix_f64};
 use atome_kernel::nodal::validate_coarse_group_map;
 use atome_kernel::wielandt::{wielandt_shift_f64, wielandt_shift_raise_f64};
 use atome_mesh::{BoundaryCond, FaceKind, GeometryEngine};
 
-use crate::eigen::{EigenConfig, EigenSolution, FvmNeutronicsSolver, MultiGroupOperator};
-use crate::krylov::{
-    bicgstab_matrix_free, dot, eisenstat_walker_tol, elapsed_ns, gmres_matrix_free, p1_matvec,
+use rayon::prelude::*;
+
+use crate::coarse_krylov::{
+    CsrPattern, DiagShift, PivotRule, SlabIluPlan, XrUpdate, apply_ilu0_slabs, axpy, dot_tt_ts,
+    factor_ilu0_slabs, pdot, residual_into, update_p, update_s, update_x_r,
 };
+use crate::eigen::{
+    EigenConfig, EigenSolution, FvmNeutronicsSolver, GroupSweepWorkspace, MultiGroupOperator,
+};
+use crate::krylov::{PAR_CELL_THRESHOLD, dot, eisenstat_walker_tol, elapsed_ns};
+
+mod agg;
 use crate::sp3::{MeshSparsityPattern, TransportMode};
 
 /// Coarse-group energy condensation partitioning mode for CMFD acceleration.
@@ -56,6 +64,15 @@ pub struct CmfdConfig {
     pub max_prolong_ratio: f64,
     /// Whether to fall back to unaccelerated Wielandt if CMFD stalls or diverges.
     pub allow_wielandt_fallback: bool,
+    /// Spatial aggregation: `1` = one coarse node per fine cell; `b >= 2` = every `b`
+    /// consecutive fine cells form one coarse node (Creusot `C27` block map), e.g. the
+    /// `cells_per_hex` triangles of one hexagon per axial layer of a `Tri(k)` Hex-Z mesh.
+    pub spatial_block: usize,
+    /// Fine-group power sweeps before the first coarse solve of a cold start (`>= 1`; a warm
+    /// start skips them). One sweep from the flat guess leaves face currents far from any
+    /// eigenmode: on the `919`-hexagon `Hex1` core the first 1G coarse solve then took `2,479`
+    /// `BiCGSTAB` iterations (`21` breakdowns), against `19` after three sweeps.
+    pub init_sweeps: usize,
 }
 
 impl Default for CmfdConfig {
@@ -72,6 +89,8 @@ impl Default for CmfdConfig {
             min_prolong_ratio: 0.1,
             max_prolong_ratio: 10.0,
             allow_wielandt_fallback: true,
+            spatial_block: 1,
+            init_sweeps: 3,
         }
     }
 }
@@ -145,25 +164,93 @@ impl CoarseGroupMap {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum CoarseFaceSlot {
-    ZeroArea,
-    Interior {
-        owner: usize,
-        neighbor: usize,
-        k_ii: usize,
-        k_jj: usize,
-        k_ij: usize,
-        k_ji: usize,
-        area: f64,
-        d_own: f64,
-        d_nei: f64,
-    },
-    Boundary {
-        owner: usize,
-        k_ii: usize,
-        area: f64,
-        bnd_idx: usize,
-    },
+struct InteriorFaceSlot {
+    f_idx: usize,
+    owner: usize,
+    neighbor: usize,
+    k_ii: usize,
+    k_jj: usize,
+    k_ij: usize,
+    k_ji: usize,
+    area: f64,
+    d_own: f64,
+    d_nei: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BoundaryFaceSlot {
+    f_idx: usize,
+    owner: usize,
+    k_ii: usize,
+    area: f64,
+    bnd_idx: usize,
+}
+
+/// Which eigenproblem a CMFD solve accelerates.
+///
+/// The within-group `SP3` (`times-5` scaled) and `P1` blocks are symmetric and the scalar-flux
+/// extraction `(1, -2)` equals the source injection, so `M^T phi* = (1/k) F^T phi*` is again a
+/// forward-form multigroup problem with transposed scattering `S_0^T` and swapped spectrum and
+/// production (`F^T = nu_sig_f chi^T`). [`Direction::Adjoint`] runs the unchanged machinery on
+/// that transposed problem: adjoint group sweeps, `F^T` sources, transposed collapse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Forward,
+    Adjoint,
+}
+
+impl Direction {
+    fn is_adjoint(self) -> bool {
+        self == Self::Adjoint
+    }
+
+    /// `y = F x` (forward) or `y = F^T x` (adjoint).
+    fn apply_f_into(
+        self,
+        op: &MultiGroupOperator,
+        x: &[f64],
+        scratch: &mut Vec<f64>,
+        y: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        match self {
+            Self::Forward => op.apply_f_into(x, scratch, y),
+            Self::Adjoint => op.apply_f_transpose_into(x, scratch, y),
+        }
+    }
+
+    /// `y = M x` (forward) or `y = M^T x` (adjoint).
+    fn apply_m_into(
+        self,
+        op: &MultiGroupOperator,
+        x: &[f64],
+        scratch: &mut Vec<f64>,
+        y: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        match self {
+            Self::Forward => op.apply_m_into(x, scratch, y),
+            Self::Adjoint => op.apply_m_transpose_into(x, scratch, y),
+        }
+    }
+
+    /// Allocating `F x` / `F^T x`.
+    fn apply_f(self, op: &MultiGroupOperator, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        match self {
+            Self::Forward => op.apply_f(x),
+            Self::Adjoint => op.apply_f_transpose(x),
+        }
+    }
+
+    /// One multigroup Gauss-Seidel sweep `M^{-1} rhs` (forward order) or `M^{-T} rhs` (reverse).
+    fn sweep_into(
+        self,
+        op: &MultiGroupOperator,
+        rhs: &[f64],
+        inner_cfg: (f64, bool, usize),
+        x_init: Option<&[f64]>,
+        ws: &mut GroupSweepWorkspace,
+    ) -> Result<(), SolverErr> {
+        op.solve_group_sweep_into(self.is_adjoint(), rhs, inner_cfg, x_init, ws, None)
+    }
 }
 
 /// Precomputed mesh sparsity slots and fine-group face transmissibilities / Marshak boundary tables.
@@ -178,15 +265,23 @@ struct CmfdMeshCache {
     indptr: Vec<u32>,
     indices: Vec<u32>,
     diag_slots: Vec<usize>,
-    faces: Vec<CoarseFaceSlot>,
-    /// Group-major `[g * n_faces + f_idx]` interior harmonic transmissibilities.
-    fine_tau0: Vec<f64>,
-    /// Group-major `[g * n_bnd + bnd_idx]` boundary Marshak `[h00, h02]` entries.
-    fine_bnd_h: Vec<[f64; 2]>,
+    /// Slab partition and in-slab row windows of the coarse pattern (`C26`).
+    ilu_plan: SlabIluPlan,
+    interior_faces: Vec<InteriorFaceSlot>,
+    boundary_faces: Vec<BoundaryFaceSlot>,
+    /// Face-major `[int_idx * n_groups + g]` interior harmonic transmissibilities.
+    fine_tau0_fm: Vec<f64>,
+    /// Boundary-major `[bnd_idx * n_groups + g]` boundary Marshak `[h00, h02]` entries.
+    fine_bnd_h_fm: Vec<[f64; 2]>,
     /// Pre-collapsed per-cell scattering column sums `[(i * gc + c_dst) * ng + g_src]`.
     scat_col: Vec<f64>,
     /// Unweighted scattering block sums `[i * gc * gc + c_dst * gc + c_src]`.
     sum_s_unw: Vec<f64>,
+    /// Precomputed summed coarse fission spectrum `[i * gc + c]`.
+    chi_coarse: Vec<f64>,
+    /// `true` when the tables describe the transposed (adjoint) problem: `scat_col` and
+    /// `sum_s_unw` from `S_0^T`, `chi_coarse` from `nu_sig_f`, production read from `chi`.
+    adjoint: bool,
 }
 
 fn find_csr_slot(
@@ -224,22 +319,30 @@ fn validate_xs_dims(mesh: &dyn GeometryEngine, xs: &MacroXsField) -> Result<(), 
     Ok(())
 }
 
-fn precompute_scatter_columns(
+fn precompute_scatter_and_chi(
     xs: &MacroXsField,
     group_map: &CoarseGroupMap,
-) -> (Vec<f64>, Vec<f64>) {
+    adjoint: bool,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    if adjoint {
+        return precompute_scatter_and_chi_transposed(xs, group_map);
+    }
     let nc = xs.n_cells;
     let ng = xs.n_groups;
     let gc = group_map.n_coarse;
     let mut scat_col = vec![0.0_f64; nc * gc * ng];
     let mut sum_s_unw = vec![0.0_f64; nc * gc * gc];
+    let mut chi_coarse = vec![0.0_f64; nc * gc];
 
     for (i, s0_i) in xs.sig_s0_cells.iter().enumerate() {
         let cell_off = i * gc * ng;
         let unw_off = i * gc * gc;
+        let xs_base = i * ng;
         for (c_dst, &(gs_d, ge_d)) in group_map.coarse_bounds.iter().enumerate() {
             let dst_off = cell_off + c_dst * ng;
+            let mut sum_chi = 0.0_f64;
             for g_dst in gs_d..ge_d {
+                sum_chi += xs.chi[xs_base + g_dst];
                 let (rs, re) = csr_row_range(&s0_i.indptr, g_dst);
                 for (&col_u32, &s_val) in s0_i.indices[rs..re].iter().zip(&s0_i.values[rs..re]) {
                     let g_src = u32_to_usize(col_u32);
@@ -248,17 +351,67 @@ fn precompute_scatter_columns(
                     sum_s_unw[unw_off + c_dst * gc + c_src] += s_val;
                 }
             }
+            chi_coarse[i * gc + c_dst] = sum_chi;
         }
     }
-    (scat_col, sum_s_unw)
+    (scat_col, sum_s_unw, chi_coarse)
+}
+
+/// [`precompute_scatter_and_chi`] of the transposed problem: the forward entry
+/// `S(g_dst <- g_src)` is the adjoint entry `S^T(g_src <- g_dst)`, and the adjoint spectrum is
+/// `nu_sig_f` (`F^T = nu_sig_f chi^T`).
+fn precompute_scatter_and_chi_transposed(
+    xs: &MacroXsField,
+    group_map: &CoarseGroupMap,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let nc = xs.n_cells;
+    let ng = xs.n_groups;
+    let gc = group_map.n_coarse;
+    let mut scat_col = vec![0.0_f64; nc * gc * ng];
+    let mut sum_s_unw = vec![0.0_f64; nc * gc * gc];
+    let mut chi_coarse = vec![0.0_f64; nc * gc];
+    for (i, s0_i) in xs.sig_s0_cells.iter().enumerate() {
+        let cell_off = i * gc * ng;
+        let unw_off = i * gc * gc;
+        let xs_base = i * ng;
+        for g_row in 0..ng {
+            let c_row = group_map.fine_to_coarse[g_row];
+            let (rs, re) = csr_row_range(&s0_i.indptr, g_row);
+            for (&col_u32, &s_val) in s0_i.indices[rs..re].iter().zip(&s0_i.values[rs..re]) {
+                let g_col = u32_to_usize(col_u32);
+                let c_col = group_map.fine_to_coarse[g_col];
+                // Adjoint destination `g_col`, adjoint source `g_row`.
+                scat_col[cell_off + c_col * ng + g_row] += s_val;
+                sum_s_unw[unw_off + c_col * gc + c_row] += s_val;
+            }
+        }
+        for (c, &(gs, ge)) in group_map.coarse_bounds.iter().enumerate() {
+            chi_coarse[i * gc + c] = xs.nu_sig_f[xs_base + gs..xs_base + ge].iter().sum();
+        }
+    }
+    (scat_col, sum_s_unw, chi_coarse)
 }
 
 impl CmfdMeshCache {
+    /// Production cross section of the solved problem: `nu_sig_f` (forward) or `chi` (adjoint).
+    fn production<'x>(&self, xs: &'x MacroXsField) -> &'x [f64] {
+        if self.adjoint { &xs.chi } else { &xs.nu_sig_f }
+    }
+
+    fn direction(&self) -> Direction {
+        if self.adjoint {
+            Direction::Adjoint
+        } else {
+            Direction::Forward
+        }
+    }
+
     fn build(
         mesh: &dyn GeometryEngine,
         xs: &MacroXsField,
         mode: TransportMode,
         group_map: &CoarseGroupMap,
+        dir: Direction,
     ) -> Result<Self, SolverErr> {
         validate_xs_dims(mesh, xs)?;
         let pattern = MeshSparsityPattern::build(mesh)?;
@@ -272,14 +425,27 @@ impl CmfdMeshCache {
         for i in 0..nc {
             diag_slots.push(find_csr_slot(&indptr, &indices, i, i)?);
         }
+        let ilu_plan = SlabIluPlan::build(
+            nc,
+            CsrPattern {
+                indptr: &indptr,
+                indices: &indices,
+                diag_slots: &diag_slots,
+            },
+        )
+        .ok_or_else(|| {
+            SolverErr::InvalidInput(
+                "CMFD coarse pattern rejected by the C26 slab row windows".to_string(),
+            )
+        })?;
 
-        let mut faces = Vec::with_capacity(n_faces);
-        let mut fine_tau0 = vec![0.0_f64; ng * n_faces];
+        let mut interior_faces = Vec::with_capacity(n_faces);
+        let mut boundary_faces = Vec::new();
+        let mut fine_tau0_fm = Vec::with_capacity(n_faces * ng);
         let mut bnd_entries: Vec<(usize, f64, &BoundaryCond)> = Vec::new();
 
         for (f_idx, f) in faces_desc.iter().enumerate() {
             if f.area_cm2 <= 0.0 {
-                faces.push(CoarseFaceSlot::ZeroArea);
                 continue;
             }
             match &f.kind {
@@ -307,10 +473,10 @@ impl CmfdMeshCache {
                                 "non-positive diffusion coefficient d0".to_string(),
                             ));
                         }
-                        fine_tau0[g * n_faces + f_idx] =
-                            f.area_cm2 / (f.d_owner_cm / d0_i + d_nei / d0_j);
+                        fine_tau0_fm.push(f.area_cm2 / (f.d_owner_cm / d0_i + d_nei / d0_j));
                     }
-                    faces.push(CoarseFaceSlot::Interior {
+                    interior_faces.push(InteriorFaceSlot {
+                        f_idx,
                         owner: i,
                         neighbor: j,
                         k_ii,
@@ -326,7 +492,8 @@ impl CmfdMeshCache {
                     let i = f.owner;
                     let bnd_idx = bnd_entries.len();
                     bnd_entries.push((i, f.d_owner_cm, bc));
-                    faces.push(CoarseFaceSlot::Boundary {
+                    boundary_faces.push(BoundaryFaceSlot {
+                        f_idx,
                         owner: i,
                         k_ii: diag_slots[i],
                         area: f.area_cm2,
@@ -336,8 +503,9 @@ impl CmfdMeshCache {
             }
         }
 
-        let fine_bnd_h = Self::build_boundary_table(&bnd_entries, mode, xs)?;
-        let (scat_col, sum_s_unw) = precompute_scatter_columns(xs, group_map);
+        let fine_bnd_h_fm = Self::build_boundary_table(&bnd_entries, mode, xs)?;
+        let (scat_col, sum_s_unw, chi_coarse) =
+            precompute_scatter_and_chi(xs, group_map, dir.is_adjoint());
 
         Ok(Self {
             n_cells: nc,
@@ -349,11 +517,15 @@ impl CmfdMeshCache {
             indptr,
             indices,
             diag_slots,
-            faces,
-            fine_tau0,
-            fine_bnd_h,
+            ilu_plan,
+            interior_faces,
+            boundary_faces,
+            fine_tau0_fm,
+            fine_bnd_h_fm,
             scat_col,
             sum_s_unw,
+            chi_coarse,
+            adjoint: dir.is_adjoint(),
         })
     }
 
@@ -364,10 +536,10 @@ impl CmfdMeshCache {
     ) -> Result<Vec<[f64; 2]>, SolverErr> {
         let ng = xs.n_groups;
         let n_bnd = bnd_entries.len();
-        let mut out = vec![[0.0_f64; 2]; ng * n_bnd];
-        for g in 0..ng {
-            let g_off = g * n_bnd;
-            for (bnd_idx, &(i, d_own, bc)) in bnd_entries.iter().enumerate() {
+        let mut out = vec![[0.0_f64; 2]; n_bnd * ng];
+        for (bnd_idx, &(i, d_own, bc)) in bnd_entries.iter().enumerate() {
+            let b_off = bnd_idx * ng;
+            for g in 0..ng {
                 let idx = i * ng + g;
                 let d0 = xs.d0[idx];
                 let d2 = xs.d2[idx];
@@ -392,7 +564,7 @@ impl CmfdMeshCache {
                         [m[0][0], m[0][1]]
                     }
                 };
-                out[g_off + bnd_idx] = h;
+                out[b_off + g] = h;
             }
         }
         Ok(out)
@@ -441,177 +613,1366 @@ pub fn condense_coarse_flux(
     Ok(phi_c)
 }
 
-/// Non-symmetric `ILU(0)` (with diagonal-damped / Jacobi fallback) preconditioner for coarse CSR systems.
-#[derive(Clone, Debug)]
-enum CoarseCsrPrecond {
-    Ilu0 {
-        n: usize,
-        indptr: Vec<u32>,
-        indices: Vec<u32>,
-        diag_slots: Vec<usize>,
-        lu: Vec<f64>,
-        inv_diag: Vec<f64>,
-    },
-    Jacobi {
-        inv_diag: Vec<f64>,
-    },
+fn csr_matvec_slices(
+    n: usize,
+    indptr: &[u32],
+    indices: &[u32],
+    values: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+) {
+    if n < PAR_CELL_THRESHOLD {
+        for (r, y_out) in y.iter_mut().enumerate().take(n) {
+            let (start, end) = csr_row_range(indptr, r);
+            let mut acc = 0.0_f64;
+            for (&col, &val) in indices[start..end].iter().zip(&values[start..end]) {
+                acc += val * x[u32_to_usize(col)];
+            }
+            *y_out = acc;
+        }
+        return;
+    }
+    let slabs = (rayon::current_num_threads() / 2).clamp(2, 4);
+    let chunk_rows = n.div_ceil(slabs).max(2048);
+    y[..n]
+        .par_chunks_mut(chunk_rows)
+        .enumerate()
+        .for_each(|(blk_idx, y_chunk)| {
+            let r_start = blk_idx * chunk_rows;
+            for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
+                let r = r_start + local_r;
+                let (start, end) = csr_row_range(indptr, r);
+                let mut acc = 0.0_f64;
+                for (&col, &val) in indices[start..end].iter().zip(&values[start..end]) {
+                    acc += val * x[u32_to_usize(col)];
+                }
+                *y_out = acc;
+            }
+        });
 }
 
-impl CoarseCsrPrecond {
-    fn try_factor_ilu0(
-        mat: &CsrMatrixF64,
-        diag_slots: &[usize],
-        diag_shift: f64,
-        pivot_floor: f64,
-    ) -> Option<(Vec<f64>, Vec<f64>)> {
-        let n = u32_to_usize(mat.n_rows);
-        let mut lu = mat.values.clone();
-        if diag_shift > 0.0 {
-            for &ds in diag_slots {
-                lu[ds] += diag_shift;
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation fused 1-group shifted (M - (1/k_s) F) SpMV"
+)]
+fn csr_shifted_matvec_1g(
+    n: usize,
+    indptr: &[u32],
+    indices: &[u32],
+    values: &[f64],
+    diag_f: &[f64],
+    inv_ks: f64,
+    x: &[f64],
+    y: &mut [f64],
+) {
+    if n < PAR_CELL_THRESHOLD {
+        for r in 0..n {
+            let (start, end) = csr_row_range(indptr, r);
+            let mut acc = 0.0_f64;
+            for (&col, &val) in indices[start..end].iter().zip(&values[start..end]) {
+                acc += val * x[u32_to_usize(col)];
             }
+            y[r] = acc - inv_ks * diag_f[r] * x[r];
         }
-        let mut inv_diag = vec![0.0_f64; n];
+        return;
+    }
+    let slabs = (rayon::current_num_threads() / 2).clamp(2, 4);
+    let chunk_rows = n.div_ceil(slabs).max(2048);
+    y[..n]
+        .par_chunks_mut(chunk_rows)
+        .enumerate()
+        .for_each(|(blk_idx, y_chunk)| {
+            let r_start = blk_idx * chunk_rows;
+            for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
+                let r = r_start + local_r;
+                let (start, end) = csr_row_range(indptr, r);
+                let mut acc = 0.0_f64;
+                for (&col, &val) in indices[start..end].iter().zip(&values[start..end]) {
+                    acc += val * x[u32_to_usize(col)];
+                }
+                *y_out = acc - inv_ks * diag_f[r] * x[r];
+            }
+        });
+}
 
-        for i in 0..n {
-            let rs = u32_to_usize(mat.indptr[i]);
-            let ds = diag_slots[i];
-            let re = u32_to_usize(mat.indptr[i + 1]);
-            for k in rs..ds {
-                let j = u32_to_usize(mat.indices[k]);
-                let l_ik = lu[k] * inv_diag[j];
-                if !l_ik.is_finite() {
-                    return None;
-                }
-                lu[k] = l_ik;
-                let j_ds = diag_slots[j];
-                let j_re = u32_to_usize(mat.indptr[j + 1]);
-                let mut pi = k + 1;
-                let mut pj = j_ds + 1;
-                while pi < re && pj < j_re {
-                    let ci = mat.indices[pi];
-                    let cj = mat.indices[pj];
-                    match ci.cmp(&cj) {
-                        Ordering::Equal => {
-                            lu[pi] -= l_ik * lu[pj];
-                            pi += 1;
-                            pj += 1;
-                        }
-                        Ordering::Less => pi += 1,
-                        Ordering::Greater => pj += 1,
-                    }
-                }
-            }
-            let d = lu[ds];
-            if !d.is_finite() || d <= pivot_floor {
-                return None;
-            }
-            inv_diag[i] = 1.0 / d;
+/// Factors the shifted coarse operator `A - inv_ks diag(df)` into the slab `ILU(0)` of `plan`,
+/// retrying with local pivot stabilization (`allow_local_stab`), growing diagonal shifts, and a
+/// final Jacobi fallback (returns `false`, `inv_diag` then holds the Jacobi inverse diagonal).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation slab ILU(0) factorization with diagonal-shift and Jacobi fallback"
+)]
+fn factor_ilu0_or_jacobi_inplace(
+    plan: &SlabIluPlan,
+    pat: CsrPattern<'_>,
+    values: &[f64],
+    diag_f_shift: Option<(&[f64], f64)>,
+    allow_local_stab: bool,
+    lu: &mut [f64],
+    inv_diag: &mut [f64],
+) -> bool {
+    let n = pat.diag_slots.len();
+    let mut sum_diag = 0.0_f64;
+    let mut min_diag = f64::INFINITY;
+    for (i, &ds) in pat.diag_slots.iter().enumerate() {
+        let base_d = values[ds];
+        sum_diag += base_d.abs();
+        let d = match diag_f_shift {
+            Some((diag_f, inv_ks)) => base_d - inv_ks * diag_f[i],
+            None => base_d,
+        };
+        if d < min_diag {
+            min_diag = d;
         }
-        Some((lu, inv_diag))
+    }
+    let mean_diag = (sum_diag / usize_to_f64(n.max(1))).max(1.0e-30);
+    let pivot_floor = 1.0e-12 * mean_diag;
+    let strict = PivotRule::Strict { floor: pivot_floor };
+    let shift0 = DiagShift {
+        fission: diag_f_shift,
+        constant: 0.0,
+    };
+
+    if factor_ilu0_slabs(plan, pat, values, shift0, strict, lu, inv_diag) {
+        return true;
+    }
+    if allow_local_stab {
+        let rule = PivotRule::LocalStab {
+            global_floor: 0.05 * mean_diag,
+        };
+        if factor_ilu0_slabs(plan, pat, values, shift0, rule, lu, inv_diag) {
+            return true;
+        }
     }
 
-    fn build(mat: &CsrMatrixF64, diag_slots: &[usize]) -> Result<Self, SolverErr> {
-        let n = u32_to_usize(mat.n_rows);
-        if diag_slots.len() != n {
-            return Err(SolverErr::InvalidInput(
-                "CoarseCsrPrecond diag_slots length mismatch".to_string(),
+    let base_shift = if min_diag <= 0.0 {
+        (-min_diag) + 0.1 * mean_diag
+    } else {
+        0.1 * mean_diag
+    };
+    for mult in [1.0, 4.0, 16.0] {
+        let shift = DiagShift {
+            fission: diag_f_shift,
+            constant: base_shift * mult,
+        };
+        if factor_ilu0_slabs(plan, pat, values, shift, strict, lu, inv_diag) {
+            return true;
+        }
+    }
+
+    for (i, &ds) in pat.diag_slots.iter().enumerate() {
+        let d = match diag_f_shift {
+            Some((diag_f, inv_ks)) => values[ds] - inv_ks * diag_f[i],
+            None => values[ds],
+        };
+        let safe_d = if d.abs() >= pivot_floor {
+            d
+        } else if d < 0.0 {
+            -pivot_floor
+        } else {
+            pivot_floor
+        };
+        inv_diag[i] = 1.0 / safe_d;
+    }
+    false
+}
+
+/// Applies the slab `ILU(0)` factor (or its Jacobi fallback): `z = M^{-1} r`.
+fn apply_precond_slices(
+    op: &CoarseOpView<'_>,
+    lu: &[f64],
+    inv_diag: &[f64],
+    is_ilu: bool,
+    r: &[f64],
+    z: &mut [f64],
+) {
+    apply_ilu0_slabs(op.plan, op.pattern(), lu, inv_diag, is_ilu, r, z);
+}
+
+struct BicgScratch {
+    x: Vec<f64>,
+    r: Vec<f64>,
+    r_hat: Vec<f64>,
+    p: Vec<f64>,
+    y: Vec<f64>,
+    v: Vec<f64>,
+    s: Vec<f64>,
+    z: Vec<f64>,
+    t: Vec<f64>,
+    improved: bool,
+}
+
+impl BicgScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            x: vec![0.0; n],
+            r: vec![0.0; n],
+            r_hat: vec![0.0; n],
+            p: vec![0.0; n],
+            y: vec![0.0; n],
+            v: vec![0.0; n],
+            s: vec![0.0; n],
+            z: vec![0.0; n],
+            t: vec![0.0; n],
+            improved: false,
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation in-place BiCGSTAB solver"
+)]
+fn bicgstab_inplace<FMat, FPrec>(
+    n: usize,
+    mut apply_a: FMat,
+    mut apply_prec: FPrec,
+    b: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    ws: &mut BicgScratch,
+) -> Result<usize, SolverErr>
+where
+    FMat: FnMut(&[f64], &mut [f64]),
+    FPrec: FnMut(&[f64], &mut [f64]),
+{
+    ws.improved = false;
+    let b_norm = pdot(n, b, b).sqrt();
+    if !b_norm.is_finite() {
+        return Err(SolverErr::InvalidInput(
+            "BiCGSTAB rhs contains non-finite value".to_string(),
+        ));
+    }
+    if b_norm == 0.0 {
+        ws.x[..n].fill(0.0);
+        return Ok(0);
+    }
+    let abs_tol = tol * b_norm;
+    let breakdown_tol = 1.0e-30 * (b_norm * b_norm).max(1.0e-300);
+
+    match x0 {
+        Some(init) if init.len() >= n => ws.x[..n].copy_from_slice(&init[..n]),
+        _ => ws.x[..n].fill(0.0),
+    }
+    apply_a(&ws.x[..n], &mut ws.v[..n]);
+    residual_into(n, &mut ws.r, b, &ws.v);
+    let init_r_norm = pdot(n, &ws.r, &ws.r).sqrt();
+    if init_r_norm <= abs_tol {
+        return Ok(0);
+    }
+    ws.r_hat[..n].copy_from_slice(&ws.r[..n]);
+    ws.p[..n].copy_from_slice(&ws.r[..n]);
+    let mut rho_old = pdot(n, &ws.r_hat, &ws.r);
+
+    for iter in 0..max_iter {
+        if rho_old.abs() <= breakdown_tol || !rho_old.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "BiCGSTAB rho breakdown".to_string(),
             ));
         }
-        let mut sum_diag = 0.0_f64;
-        let mut min_diag = f64::INFINITY;
-        for &ds in diag_slots {
-            let d = mat.values[ds];
-            sum_diag += d.abs();
-            if d < min_diag {
-                min_diag = d;
+        apply_prec(&ws.p[..n], &mut ws.y[..n]);
+        apply_a(&ws.y[..n], &mut ws.v[..n]);
+        let denom = pdot(n, &ws.r_hat, &ws.v);
+        if denom.abs() <= breakdown_tol || !denom.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "BiCGSTAB alpha breakdown".to_string(),
+            ));
+        }
+        let alpha = rho_old / denom;
+        if update_s(n, &mut ws.s, &ws.r, &ws.v, alpha).sqrt() <= abs_tol {
+            axpy(n, &mut ws.x, &ws.y, alpha);
+            return Ok(iter + 1);
+        }
+
+        apply_prec(&ws.s[..n], &mut ws.z[..n]);
+        apply_a(&ws.z[..n], &mut ws.t[..n]);
+        let (tt, ts) = dot_tt_ts(n, &ws.t, &ws.s);
+        if tt <= breakdown_tol || !tt.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "BiCGSTAB omega breakdown".to_string(),
+            ));
+        }
+        let omega = ts / tt;
+        let r_norm = update_x_r(
+            n,
+            XrUpdate {
+                x: &mut ws.x,
+                r: &mut ws.r,
+                s: &ws.s,
+                y: &ws.y,
+                z: &ws.z,
+                t: &ws.t,
+            },
+            alpha,
+            omega,
+        )
+        .sqrt();
+        if !r_norm.is_finite() {
+            return Err(SolverErr::NonConverged("BiCGSTAB diverged".to_string()));
+        }
+        if r_norm <= abs_tol {
+            return Ok(iter + 1);
+        }
+        if omega.abs() <= 1.0e-30 {
+            return Err(SolverErr::NonConverged(
+                "BiCGSTAB omega vanished".to_string(),
+            ));
+        }
+        let rho_new = pdot(n, &ws.r_hat, &ws.r);
+        let beta = (rho_new / rho_old) * (alpha / omega);
+        update_p(n, &mut ws.p, &ws.r, &ws.v, beta, omega);
+        rho_old = rho_new;
+    }
+    let final_r_norm = pdot(n, &ws.r, &ws.r).sqrt();
+    if final_r_norm.is_finite() && final_r_norm < init_r_norm {
+        // The improved iterate stays in `ws.x`; callers read `ws.improved`.
+        ws.improved = true;
+    }
+    Err(SolverErr::NonConverged(format!(
+        "BiCGSTAB did not converge in {max_iter} iterations"
+    )))
+}
+
+struct GmresScratch {
+    m_cap: usize,
+    x: Vec<f64>,
+    w: Vec<f64>,
+    v: Vec<f64>,
+    z: Vec<f64>,
+    h: Vec<f64>,
+    cs: Vec<f64>,
+    sn: Vec<f64>,
+    g: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl GmresScratch {
+    fn new(n: usize, m_cap: usize) -> Self {
+        let mc = m_cap.max(1);
+        Self {
+            m_cap: mc,
+            x: vec![0.0; n],
+            w: vec![0.0; n],
+            v: vec![0.0; (mc + 1) * n],
+            z: vec![0.0; mc * n],
+            h: vec![0.0; (mc + 1) * mc],
+            cs: vec![0.0; mc],
+            sn: vec![0.0; mc],
+            g: vec![0.0; mc + 1],
+            y: vec![0.0; mc],
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation GMRES Arnoldi cycle"
+)]
+fn gmres_arnoldi_cycle_inplace<FMat, FPrec>(
+    n: usize,
+    m: usize,
+    abs_tol: f64,
+    apply_a: &mut FMat,
+    apply_prec: &mut FPrec,
+    b: &[f64],
+    ws: &mut GmresScratch,
+    total_iters: &mut usize,
+) -> Result<bool, SolverErr>
+where
+    FMat: FnMut(&[f64], &mut [f64]),
+    FPrec: FnMut(&[f64], &mut [f64]),
+{
+    apply_a(&ws.x[..n], &mut ws.w[..n]);
+    for (wk, &bk) in ws.w[..n].iter_mut().zip(&b[..n]) {
+        *wk = bk - *wk;
+    }
+    let beta = dot(&ws.w[..n], &ws.w[..n]).sqrt();
+    if !beta.is_finite() {
+        return Err(SolverErr::NonConverged(
+            "GMRES residual non-finite".to_string(),
+        ));
+    }
+    if beta <= abs_tol {
+        return Ok(true);
+    }
+
+    let v0 = &mut ws.v[..n];
+    for (dst, &src) in v0.iter_mut().zip(&ws.w[..n]) {
+        *dst = src / beta;
+    }
+    ws.h[..(m + 1) * m].fill(0.0);
+    ws.g[..=m].fill(0.0);
+    ws.g[0] = beta;
+
+    let mut k_done = 0_usize;
+    for j in 0..m {
+        let v_j_off = j * n;
+        let z_j_off = j * n;
+        apply_prec(&ws.v[v_j_off..v_j_off + n], &mut ws.z[z_j_off..z_j_off + n]);
+        apply_a(&ws.z[z_j_off..z_j_off + n], &mut ws.w[..n]);
+
+        for _pass in 0..2 {
+            for i in 0..=j {
+                let v_i = &ws.v[i * n..(i + 1) * n];
+                let hij = dot(&ws.w[..n], v_i);
+                ws.h[i * m + j] += hij;
+                for (wr, &vr) in ws.w[..n].iter_mut().zip(v_i) {
+                    *wr -= hij * vr;
+                }
             }
         }
-        let mean_diag = (sum_diag / usize_to_f64(n.max(1))).max(1.0e-30);
-        let pivot_floor = 1.0e-12 * mean_diag;
-
-        if let Some((lu, inv_diag)) = Self::try_factor_ilu0(mat, diag_slots, 0.0, pivot_floor) {
-            return Ok(Self::Ilu0 {
-                n,
-                indptr: mat.indptr.clone(),
-                indices: mat.indices.clone(),
-                diag_slots: diag_slots.to_vec(),
-                lu,
-                inv_diag,
-            });
-        }
-
-        let base_shift = if min_diag <= 0.0 {
-            (-min_diag) + 0.1 * mean_diag
+        let h_next = dot(&ws.w[..n], &ws.w[..n]).sqrt();
+        ws.h[(j + 1) * m + j] = h_next;
+        let v_next = &mut ws.v[(j + 1) * n..(j + 2) * n];
+        if h_next > 1.0e-30 {
+            let inv_h = 1.0 / h_next;
+            for (dst, &wi) in v_next.iter_mut().zip(&ws.w[..n]) {
+                *dst = wi * inv_h;
+            }
         } else {
-            0.1 * mean_diag
-        };
-        for mult in [1.0, 4.0, 16.0] {
-            if let Some((lu, inv_diag)) =
-                Self::try_factor_ilu0(mat, diag_slots, base_shift * mult, pivot_floor)
-            {
-                return Ok(Self::Ilu0 {
-                    n,
-                    indptr: mat.indptr.clone(),
-                    indices: mat.indices.clone(),
-                    diag_slots: diag_slots.to_vec(),
-                    lu,
-                    inv_diag,
-                });
-            }
+            v_next.fill(0.0);
         }
 
-        let mut inv_diag = Vec::with_capacity(n);
-        for &ds in diag_slots {
-            let d = mat.values[ds];
-            let safe_d = if d.abs() >= pivot_floor {
-                d
-            } else if d < 0.0 {
-                -pivot_floor
-            } else {
-                pivot_floor
-            };
-            inv_diag.push(1.0 / safe_d);
+        for i in 0..j {
+            let h_ij = ws.h[i * m + j];
+            let h_i1j = ws.h[(i + 1) * m + j];
+            ws.h[i * m + j] = ws.cs[i] * h_ij + ws.sn[i] * h_i1j;
+            ws.h[(i + 1) * m + j] = -ws.sn[i] * h_ij + ws.cs[i] * h_i1j;
         }
-        Ok(Self::Jacobi { inv_diag })
+        let h_jj = ws.h[j * m + j];
+        let h_j1j = ws.h[(j + 1) * m + j];
+        let rho = h_jj.hypot(h_j1j);
+        if rho > 0.0 {
+            ws.cs[j] = h_jj / rho;
+            ws.sn[j] = h_j1j / rho;
+        } else {
+            ws.cs[j] = 1.0;
+            ws.sn[j] = 0.0;
+        }
+        ws.h[j * m + j] = ws.cs[j] * h_jj + ws.sn[j] * h_j1j;
+        ws.h[(j + 1) * m + j] = 0.0;
+
+        ws.g[j + 1] = -ws.sn[j] * ws.g[j];
+        ws.g[j] *= ws.cs[j];
+
+        *total_iters += 1;
+        k_done = j + 1;
+        if ws.g[j + 1].abs() <= abs_tol || h_next <= 1.0e-30 {
+            break;
+        }
     }
 
-    fn apply(&self, r: &[f64], z: &mut [f64]) {
+    for i in (0..k_done).rev() {
+        let mut sum = ws.g[i];
+        for col in (i + 1)..k_done {
+            sum -= ws.h[i * m + col] * ws.y[col];
+        }
+        if ws.h[i * m + i].abs() <= 1.0e-30 {
+            return Err(SolverErr::NonConverged(
+                "GMRES singular Hessenberg pivot".to_string(),
+            ));
+        }
+        ws.y[i] = sum / ws.h[i * m + i];
+    }
+    for (j, &yj) in ws.y[..k_done].iter().enumerate() {
+        let z_j = &ws.z[j * n..(j + 1) * n];
+        for (xr, &zr) in ws.x[..n].iter_mut().zip(z_j) {
+            *xr += yj * zr;
+        }
+    }
+    Ok(ws.g[k_done].abs() <= abs_tol)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation restarted GMRES(m) solver"
+)]
+fn gmres_inplace<FMat, FPrec>(
+    n: usize,
+    mut apply_a: FMat,
+    mut apply_prec: FPrec,
+    b: &[f64],
+    x0: Option<&[f64]>,
+    restart: usize,
+    tol: f64,
+    max_restarts: usize,
+    ws: &mut GmresScratch,
+) -> Result<usize, SolverErr>
+where
+    FMat: FnMut(&[f64], &mut [f64]),
+    FPrec: FnMut(&[f64], &mut [f64]),
+{
+    let m = restart.min(ws.m_cap).min(n).max(1);
+    let b_norm = dot(&b[..n], &b[..n]).sqrt();
+    if !b_norm.is_finite() {
+        return Err(SolverErr::InvalidInput(
+            "GMRES rhs contains non-finite value".to_string(),
+        ));
+    }
+    if b_norm == 0.0 {
+        ws.x[..n].fill(0.0);
+        return Ok(0);
+    }
+    let abs_tol = tol * b_norm;
+    match x0 {
+        Some(init) if init.len() >= n => ws.x[..n].copy_from_slice(&init[..n]),
+        _ => ws.x[..n].fill(0.0),
+    }
+    let mut total_iters = 0_usize;
+    for _ in 0..=max_restarts {
+        if gmres_arnoldi_cycle_inplace(
+            n,
+            m,
+            abs_tol,
+            &mut apply_a,
+            &mut apply_prec,
+            b,
+            ws,
+            &mut total_iters,
+        )? {
+            return Ok(total_iters);
+        }
+    }
+    apply_a(&ws.x[..n], &mut ws.w[..n]);
+    let r_norm = b[..n]
+        .iter()
+        .zip(&ws.w[..n])
+        .map(|(&bi, &axi)| (bi - axi).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if r_norm <= abs_tol {
+        Ok(total_iters)
+    } else {
+        Err(SolverErr::NonConverged(format!(
+            "GMRES did not converge in {total_iters} iterations (rel_res={:.3e})",
+            r_norm / b_norm
+        )))
+    }
+}
+
+struct CoarsePrecondScratch {
+    lu: Vec<Vec<f64>>,
+    inv_diag: Vec<Vec<f64>>,
+    is_ilu: Vec<bool>,
+    m_precond_ready: bool,
+    diag_f: Vec<f64>,
+    shifted_lu: Vec<Vec<f64>>,
+    shifted_inv_diag: Vec<Vec<f64>>,
+    shifted_is_ilu: Vec<bool>,
+    last_shifted_inv_ks: f64,
+    group_rhs: Vec<f64>,
+    group_corr: Vec<f64>,
+}
+
+impl CoarsePrecondScratch {
+    fn new(nc: usize, gc: usize, nnz: usize) -> Self {
+        Self {
+            lu: vec![vec![0.0_f64; nnz]; gc],
+            inv_diag: vec![vec![0.0_f64; nc]; gc],
+            is_ilu: vec![false; gc],
+            m_precond_ready: false,
+            diag_f: vec![0.0_f64; gc * nc],
+            shifted_lu: vec![vec![0.0_f64; nnz]; gc],
+            shifted_inv_diag: vec![vec![0.0_f64; nc]; gc],
+            shifted_is_ilu: vec![false; gc],
+            last_shifted_inv_ks: f64::NAN,
+            group_rhs: vec![0.0_f64; nc],
+            group_corr: vec![0.0_f64; nc],
+        }
+    }
+}
+
+struct CoarseSolveWorkspace {
+    precond: CoarsePrecondScratch,
+    bicg: BicgScratch,
+    gmres: GmresScratch,
+    c_phi: Vec<f64>,
+    c_q: Vec<f64>,
+    c_phi_t: Vec<f64>,
+    c_q_t: Vec<f64>,
+    c_rhs: Vec<f64>,
+    c_mv: Vec<f64>,
+}
+
+impl CoarseSolveWorkspace {
+    fn new(nc: usize, gc: usize, nnz: usize, gmres_restart: usize) -> Self {
+        let total = gc * nc;
+        let m_cap = gmres_restart.max(20).min(total.max(1));
+        Self {
+            precond: CoarsePrecondScratch::new(nc, gc, nnz),
+            bicg: BicgScratch::new(total),
+            gmres: GmresScratch::new(total, m_cap),
+            c_phi: vec![0.0_f64; total],
+            c_q: vec![0.0_f64; total],
+            c_phi_t: vec![0.0_f64; total],
+            c_q_t: vec![0.0_f64; total],
+            c_rhs: vec![0.0_f64; total],
+            c_mv: vec![0.0_f64; total],
+        }
+    }
+}
+
+enum CoarseWithin<'a> {
+    Slices(&'a [Vec<f64>]),
+    Csrs(&'a [CsrMatrixF64]),
+}
+
+impl CoarseWithin<'_> {
+    #[inline]
+    fn values(&self, c: usize) -> &[f64] {
         match self {
-            Self::Ilu0 {
-                n,
-                indptr,
-                indices,
-                diag_slots,
-                lu,
-                inv_diag,
-            } => {
-                for i in 0..*n {
-                    let rs = u32_to_usize(indptr[i]);
-                    let ds = diag_slots[i];
-                    let mut sum = r[i];
-                    for idx in rs..ds {
-                        sum -= lu[idx] * z[u32_to_usize(indices[idx])];
+            Self::Slices(v) => &v[c],
+            Self::Csrs(m) => &m[c].values,
+        }
+    }
+}
+
+struct CoarseOpView<'a> {
+    n_cells: usize,
+    n_coarse: usize,
+    indptr: &'a [u32],
+    indices: &'a [u32],
+    diag_slots: &'a [usize],
+    /// Slab partition of the coarse rows for the parallel `ILU(0)` (`C26` windows).
+    plan: &'a SlabIluPlan,
+    cell_volumes: &'a [f64],
+    within: CoarseWithin<'a>,
+    sig_s_offdiag: &'a [f64],
+    has_upscatter: bool,
+    nu_sig_f: &'a [f64],
+    chi: &'a [f64],
+}
+
+impl CoarseOpView<'_> {
+    /// Borrowed CSR pattern of the coarse within-group operators.
+    fn pattern(&self) -> CsrPattern<'_> {
+        CsrPattern {
+            indptr: self.indptr,
+            indices: self.indices,
+            diag_slots: self.diag_slots,
+        }
+    }
+
+    fn apply_m_into(&self, x: &[f64], y: &mut [f64]) {
+        let nc = self.n_cells;
+        let gc = self.n_coarse;
+        for c in 0..gc {
+            let s = c * nc;
+            csr_matvec_slices(
+                nc,
+                self.indptr,
+                self.indices,
+                self.within.values(c),
+                &x[s..s + nc],
+                &mut y[s..s + nc],
+            );
+        }
+        if gc > 1 {
+            for (i, &vol) in self.cell_volumes.iter().enumerate() {
+                let base = i * gc * gc;
+                for c_dst in 0..gc {
+                    let mut scat = 0.0_f64;
+                    for c_src in 0..gc {
+                        if c_src != c_dst {
+                            scat +=
+                                self.sig_s_offdiag[base + c_dst * gc + c_src] * x[c_src * nc + i];
+                        }
                     }
-                    z[i] = sum;
-                }
-                for i in (0..*n).rev() {
-                    let ds = diag_slots[i];
-                    let re = u32_to_usize(indptr[i + 1]);
-                    let mut sum = z[i];
-                    for idx in (ds + 1)..re {
-                        sum -= lu[idx] * z[u32_to_usize(indices[idx])];
+                    if scat != 0.0 {
+                        y[c_dst * nc + i] -= vol * scat;
                     }
-                    z[i] = sum * inv_diag[i];
-                }
-            }
-            Self::Jacobi { inv_diag } => {
-                for ((zi, &ri), &di) in z.iter_mut().zip(r.iter()).zip(inv_diag.iter()) {
-                    *zi = ri * di;
                 }
             }
         }
     }
+
+    fn apply_f_into(&self, x: &[f64], y: &mut [f64]) {
+        let nc = self.n_cells;
+        let gc = self.n_coarse;
+        y[..gc * nc].fill(0.0);
+        for (i, &vol) in self.cell_volumes.iter().enumerate() {
+            let base = i * gc;
+            let mut fiss = 0.0_f64;
+            for c_src in 0..gc {
+                fiss += self.nu_sig_f[base + c_src] * x[c_src * nc + i];
+            }
+            let src = vol * fiss;
+            if src != 0.0 {
+                for c_dst in 0..gc {
+                    let c_val = self.chi[base + c_dst];
+                    if c_val != 0.0 {
+                        y[c_dst * nc + i] += c_val * src;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_shifted_2g_into(&self, inv_ks: f64, x: &[f64], y: &mut [f64]) {
+        let nc = self.n_cells;
+        let gc = self.n_coarse;
+        for c in 0..gc {
+            let s = c * nc;
+            csr_matvec_slices(
+                nc,
+                self.indptr,
+                self.indices,
+                self.within.values(c),
+                &x[s..s + nc],
+                &mut y[s..s + nc],
+            );
+        }
+        if gc == 2 {
+            let (y0, y1) = y[..2 * nc].split_at_mut(nc);
+            let x0 = &x[..nc];
+            let x1 = &x[nc..2 * nc];
+            for (i, &vol) in self.cell_volumes.iter().enumerate() {
+                let s_base = i * 4;
+                let f_base = i * 2;
+                let x0i = x0[i];
+                let x1i = x1[i];
+                let fiss_src =
+                    inv_ks * vol * (self.nu_sig_f[f_base] * x0i + self.nu_sig_f[f_base + 1] * x1i);
+                y0[i] -= vol * self.sig_s_offdiag[s_base + 1] * x1i + self.chi[f_base] * fiss_src;
+                y1[i] -=
+                    vol * self.sig_s_offdiag[s_base + 2] * x0i + self.chi[f_base + 1] * fiss_src;
+            }
+            return;
+        }
+        for (i, &vol) in self.cell_volumes.iter().enumerate() {
+            let s_base = i * gc * gc;
+            let f_base = i * gc;
+            let mut fiss = 0.0_f64;
+            for c_src in 0..gc {
+                fiss += self.nu_sig_f[f_base + c_src] * x[c_src * nc + i];
+            }
+            let fiss_src = inv_ks * vol * fiss;
+            for c_dst in 0..gc {
+                let mut scat = 0.0_f64;
+                for c_src in 0..gc {
+                    if c_src != c_dst {
+                        scat += self.sig_s_offdiag[s_base + c_dst * gc + c_src] * x[c_src * nc + i];
+                    }
+                }
+                y[c_dst * nc + i] -= vol * scat + self.chi[f_base + c_dst] * fiss_src;
+            }
+        }
+    }
+
+    fn reset_cycle_preconds(&self, pre: &mut CoarsePrecondScratch) {
+        let nc = self.n_cells;
+        let gc = self.n_coarse;
+        pre.m_precond_ready = false;
+        pre.last_shifted_inv_ks = f64::NAN;
+        for c in 0..gc {
+            for (i, &vol) in self.cell_volumes.iter().enumerate() {
+                let idx = i * gc + c;
+                pre.diag_f[c * nc + i] = vol * self.chi[idx] * self.nu_sig_f[idx];
+            }
+        }
+    }
+
+    fn ensure_m_preconds(&self, pre: &mut CoarsePrecondScratch) {
+        if pre.m_precond_ready {
+            return;
+        }
+        pre.m_precond_ready = true;
+        let gc = self.n_coarse;
+        for c in 0..gc {
+            pre.is_ilu[c] = factor_ilu0_or_jacobi_inplace(
+                self.plan,
+                self.pattern(),
+                self.within.values(c),
+                None,
+                gc > 1,
+                &mut pre.lu[c],
+                &mut pre.inv_diag[c],
+            );
+        }
+    }
+
+    fn build_shifted_preconds_into(&self, inv_ks: f64, pre: &mut CoarsePrecondScratch) {
+        if pre.last_shifted_inv_ks.is_finite()
+            && (inv_ks - pre.last_shifted_inv_ks).abs() <= 1.0e-3 * inv_ks.abs().max(1.0)
+        {
+            return;
+        }
+        pre.last_shifted_inv_ks = inv_ks;
+        let nc = self.n_cells;
+        let gc = self.n_coarse;
+        for c in 0..gc {
+            let df_c = &pre.diag_f[c * nc..(c + 1) * nc];
+            let ok = factor_ilu0_or_jacobi_inplace(
+                self.plan,
+                self.pattern(),
+                self.within.values(c),
+                Some((df_c, inv_ks)),
+                gc > 1,
+                &mut pre.shifted_lu[c],
+                &mut pre.shifted_inv_diag[c],
+            );
+            if ok {
+                pre.shifted_is_ilu[c] = true;
+            } else {
+                self.ensure_m_preconds(pre);
+                if pre.is_ilu[c] {
+                    pre.shifted_lu[c].copy_from_slice(&pre.lu[c]);
+                    pre.shifted_inv_diag[c].copy_from_slice(&pre.inv_diag[c]);
+                    pre.shifted_is_ilu[c] = true;
+                } else {
+                    pre.shifted_is_ilu[c] = false;
+                }
+            }
+        }
+    }
+
+    fn apply_precond_gs_into(
+        &self,
+        pre: &mut CoarsePrecondScratch,
+        use_shifted: bool,
+        inv_ks: f64,
+        r: &[f64],
+        z: &mut [f64],
+    ) {
+        let nc = self.n_cells;
+        let gc = self.n_coarse;
+        let (lus, invs, is_ilus) = if use_shifted {
+            (&pre.shifted_lu, &pre.shifted_inv_diag, &pre.shifted_is_ilu)
+        } else {
+            (&pre.lu, &pre.inv_diag, &pre.is_ilu)
+        };
+        if gc == 1 {
+            apply_precond_slices(self, &lus[0], &invs[0], is_ilus[0], r, z);
+            return;
+        }
+        apply_precond_slices(self, &lus[0], &invs[0], is_ilus[0], &r[..nc], &mut z[..nc]);
+        for c in 1..gc {
+            let off = c * nc;
+            pre.group_rhs[..nc].copy_from_slice(&r[off..off + nc]);
+            for (i, &vol) in self.cell_volumes.iter().enumerate() {
+                let s_base = i * gc * gc + c * gc;
+                let f_base = i * gc;
+                let mut coup = 0.0_f64;
+                for c_src in 0..c {
+                    let s_term = self.sig_s_offdiag[s_base + c_src];
+                    let f_term = if use_shifted {
+                        inv_ks * self.chi[f_base + c] * self.nu_sig_f[f_base + c_src]
+                    } else {
+                        0.0
+                    };
+                    coup += (s_term + f_term) * z[c_src * nc + i];
+                }
+                pre.group_rhs[i] += vol * coup;
+            }
+            apply_precond_slices(
+                self,
+                &lus[c],
+                &invs[c],
+                is_ilus[c],
+                &pre.group_rhs[..nc],
+                &mut z[off..off + nc],
+            );
+        }
+        if use_shifted && gc == 2 {
+            // Backward 1 -> 0 fission (and upscatter) sweep completes Symmetric Block Gauss-Seidel.
+            let z1 = &z[nc..2 * nc];
+            for (i, &vol) in self.cell_volumes.iter().enumerate() {
+                let f_base = i * 2;
+                let s_01 = if self.has_upscatter {
+                    self.sig_s_offdiag[i * 4 + 1]
+                } else {
+                    0.0
+                };
+                let f_01 = inv_ks * self.chi[f_base] * self.nu_sig_f[f_base + 1];
+                pre.group_rhs[i] = vol * (s_01 + f_01) * z1[i];
+            }
+            apply_precond_slices(
+                self,
+                &lus[0],
+                &invs[0],
+                is_ilus[0],
+                &pre.group_rhs[..nc],
+                &mut pre.group_corr[..nc],
+            );
+            for (z0i, &ci) in z[..nc].iter_mut().zip(&pre.group_corr[..nc]) {
+                *z0i += ci;
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation within-group linear solver"
+)]
+fn solve_within_group_ws(
+    op: &CoarseOpView<'_>,
+    c: usize,
+    lu_c: &[f64],
+    inv_diag_c: &[f64],
+    is_ilu_c: bool,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    gmres_restart: usize,
+    bicg: &mut BicgScratch,
+    gmres: &mut GmresScratch,
+) -> Result<bool, SolverErr> {
+    let nc = op.n_cells;
+    let mat_vals = op.within.values(c);
+    let apply_a = |v: &[f64], out: &mut [f64]| {
+        csr_matvec_slices(nc, op.indptr, op.indices, mat_vals, v, out);
+    };
+    let apply_prec = |r: &[f64], z: &mut [f64]| {
+        apply_precond_slices(op, lu_c, inv_diag_c, is_ilu_c, r, z);
+    };
+    match bicgstab_inplace(nc, apply_a, apply_prec, rhs, x0, tol, max_iter, bicg) {
+        Ok(_) => Ok(true),
+        Err(SolverErr::NonConverged(_)) => {
+            gmres_inplace(
+                nc,
+                apply_a,
+                apply_prec,
+                rhs,
+                x0,
+                gmres_restart.max(5),
+                tol,
+                8,
+                gmres,
+            )?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn solve_m_inv_ws(
+    op: &CoarseOpView<'_>,
+    use_c_phi_init: bool,
+    tol: f64,
+    max_inner: usize,
+    gmres_restart: usize,
+    ws: &mut CoarseSolveWorkspace,
+) -> Result<(), SolverErr> {
+    op.ensure_m_preconds(&mut ws.precond);
+    let nc = op.n_cells;
+    let gc = op.n_coarse;
+    let total = gc * nc;
+    let b_norm = dot(&ws.c_q[..total], &ws.c_q[..total]).sqrt();
+    if b_norm == 0.0 {
+        ws.c_phi_t[..total].fill(0.0);
+        return Ok(());
+    }
+    if use_c_phi_init {
+        ws.c_phi_t[..total].copy_from_slice(&ws.c_phi[..total]);
+    } else {
+        ws.c_phi_t[..total].fill(0.0);
+    }
+    let upscat = op.has_upscatter && gc > 1;
+    let max_sweeps = if upscat { 80 } else { 1 };
+    let within_tol = if upscat {
+        (tol * 0.25).max(1.0e-12)
+    } else {
+        tol
+    };
+
+    for sweep in 0..max_sweeps {
+        let mut max_delta = 0.0_f64;
+        let mut max_norm = 0.0_f64;
+        for c in 0..gc {
+            let off = c * nc;
+            ws.precond.group_rhs[..nc].copy_from_slice(&ws.c_q[off..off + nc]);
+            if gc > 1 {
+                for (i, &vol) in op.cell_volumes.iter().enumerate() {
+                    let base = i * gc * gc + c * gc;
+                    let mut scat = 0.0_f64;
+                    for c_src in 0..gc {
+                        if c_src != c {
+                            scat += op.sig_s_offdiag[base + c_src] * ws.c_phi_t[c_src * nc + i];
+                        }
+                    }
+                    ws.precond.group_rhs[i] += vol * scat;
+                }
+            }
+            let g_x0 = if use_c_phi_init || sweep > 0 {
+                Some(&ws.c_phi_t[off..off + nc])
+            } else {
+                None
+            };
+            let used_bicg = solve_within_group_ws(
+                op,
+                c,
+                &ws.precond.lu[c],
+                &ws.precond.inv_diag[c],
+                ws.precond.is_ilu[c],
+                &ws.precond.group_rhs[..nc],
+                g_x0,
+                within_tol,
+                max_inner,
+                gmres_restart,
+                &mut ws.bicg,
+                &mut ws.gmres,
+            )?;
+            let sol = if used_bicg {
+                &ws.bicg.x[..nc]
+            } else {
+                &ws.gmres.x[..nc]
+            };
+            if upscat {
+                for (&sk, &xk) in sol.iter().zip(&ws.c_phi_t[off..off + nc]) {
+                    max_delta = max_delta.max((sk - xk).abs());
+                    max_norm = max_norm.max(sk.abs());
+                }
+            }
+            ws.c_phi_t[off..off + nc].copy_from_slice(sol);
+        }
+        if !upscat || max_delta <= tol * max_norm.max(1.0) {
+            return Ok(());
+        }
+    }
+    Err(SolverErr::NonConverged(
+        "coarse upscatter Gauss-Seidel sweep did not converge".to_string(),
+    ))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation shifted linear solve for Wielandt step"
+)]
+fn try_shifted_krylov_step(
+    op: &CoarseOpView<'_>,
+    inv_ks: f64,
+    inner_tol: f64,
+    max_inner: usize,
+    gmres_restart: usize,
+    ws: &mut CoarseSolveWorkspace,
+) -> Result<(), SolverErr> {
+    let nc = op.n_cells;
+    let gc = op.n_coarse;
+    let total = gc * nc;
+    op.build_shifted_preconds_into(inv_ks, &mut ws.precond);
+
+    let pre = &mut ws.precond;
+    let rhs = &ws.c_rhs[..total];
+    let x0 = Some(&ws.c_phi[..total]);
+    let used_bicg = if gc == 1 {
+        let vals0 = op.within.values(0);
+        let apply_a = |v: &[f64], out: &mut [f64]| {
+            csr_shifted_matvec_1g(
+                nc,
+                op.indptr,
+                op.indices,
+                vals0,
+                &pre.diag_f[..nc],
+                inv_ks,
+                v,
+                out,
+            );
+        };
+        let apply_prec = |r: &[f64], z: &mut [f64]| {
+            apply_precond_slices(
+                op,
+                &pre.shifted_lu[0],
+                &pre.shifted_inv_diag[0],
+                pre.shifted_is_ilu[0],
+                r,
+                z,
+            );
+        };
+        let (bicg_cap, gmres_restarts) = if inner_tol < 1.0e-9 {
+            (max_inner.min(100), 6)
+        } else {
+            (max_inner.min(60), 3)
+        };
+        match bicgstab_inplace(
+            total,
+            apply_a,
+            apply_prec,
+            rhs,
+            x0,
+            inner_tol,
+            bicg_cap,
+            &mut ws.bicg,
+        ) {
+            Ok(_) => true,
+            Err(SolverErr::NonConverged(_)) => {
+                gmres_inplace(
+                    total,
+                    apply_a,
+                    apply_prec,
+                    rhs,
+                    x0,
+                    gmres_restart.clamp(10, 15),
+                    inner_tol,
+                    gmres_restarts,
+                    &mut ws.gmres,
+                )?;
+                false
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        let apply_a = |v: &[f64], out: &mut [f64]| {
+            op.apply_shifted_2g_into(inv_ks, v, out);
+        };
+        let mut apply_prec = |r: &[f64], z: &mut [f64]| {
+            op.apply_precond_gs_into(pre, true, inv_ks, r, z);
+        };
+        let (bicg_cap, gmres_restarts) = if inner_tol < 1.0e-9 {
+            (max_inner.min(60), 5)
+        } else {
+            (max_inner.min(30), 2)
+        };
+        match bicgstab_inplace(
+            total,
+            apply_a,
+            &mut apply_prec,
+            rhs,
+            x0,
+            inner_tol,
+            bicg_cap,
+            &mut ws.bicg,
+        ) {
+            Ok(_) => true,
+            Err(SolverErr::NonConverged(_)) => {
+                let gm_x0 = if ws.bicg.improved {
+                    Some(&ws.bicg.x[..total])
+                } else {
+                    x0
+                };
+                gmres_inplace(
+                    total,
+                    apply_a,
+                    apply_prec,
+                    rhs,
+                    gm_x0,
+                    gmres_restart.clamp(15, 20),
+                    inner_tol,
+                    gmres_restarts,
+                    &mut ws.gmres,
+                )?;
+                false
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let sol = if used_bicg {
+        &ws.bicg.x[..total]
+    } else {
+        &ws.gmres.x[..total]
+    };
+    ws.c_phi_t[..total].copy_from_slice(sol);
+    Ok(())
+}
+
+fn shifted_wielandt_step_ws(
+    op: &CoarseOpView<'_>,
+    k: f64,
+    k_prev: f64,
+    delta_min: &mut f64,
+    inner_cfg: (f64, usize, usize),
+    ws: &mut CoarseSolveWorkspace,
+) -> Result<f64, SolverErr> {
+    let (inner_tol, max_inner, gmres_restart) = inner_cfg;
+    let total = op.n_coarse * op.n_cells;
+    let max_attempts = if op.n_coarse == 2 { 2_usize } else { 3_usize };
+    let mut k_s = wielandt_shift_f64(k, k_prev, *delta_min, 5.0)?;
+
+    for _attempt in 0..max_attempts {
+        let inv_k = 1.0 / k;
+        let inv_ks = 1.0 / k_s;
+        for (dst, &qi) in ws.c_rhs[..total].iter_mut().zip(&ws.c_q[..total]) {
+            *dst = (inv_k - inv_ks) * qi;
+        }
+        if try_shifted_krylov_step(op, inv_ks, inner_tol, max_inner, gmres_restart, ws).is_ok() {
+            op.apply_f_into(&ws.c_phi_t[..total], &mut ws.c_q_t[..total]);
+            let qq = dot(&ws.c_q[..total], &ws.c_q[..total]);
+            let qq_t = dot(&ws.c_q[..total], &ws.c_q_t[..total]);
+            if qq_t > 0.0 && qq_t.is_finite() {
+                let inv_k_new = inv_ks + (inv_k - inv_ks) * (qq / qq_t);
+                if inv_k_new > 0.0 && inv_k_new.is_finite() {
+                    return Ok(1.0 / inv_k_new);
+                }
+            }
+        }
+        k_s = wielandt_shift_raise_f64(k_s, k, *delta_min)?;
+    }
+
+    // Raise floor for subsequent outer steps in this cycle so a stiff shift is not retried verbatim.
+    *delta_min = (*delta_min * 2.0).min(1.0 * k.max(1.0));
+
+    // Cheap ILU(0)-preconditioned inverse power fallback (never nested Krylov-inside-Krylov).
+    solve_m_inv_ws(op, true, inner_tol, max_inner, gmres_restart, ws)?;
+    op.apply_f_into(&ws.c_phi_t[..total], &mut ws.c_q_t[..total]);
+    let qq = dot(&ws.c_q[..total], &ws.c_q[..total]);
+    let qq_t = dot(&ws.c_q[..total], &ws.c_q_t[..total]);
+    if qq_t <= 0.0 || !qq_t.is_finite() {
+        return Err(SolverErr::NonConverged(
+            "coarse CMFD eigensolve failed to keep positive Rayleigh quotient".to_string(),
+        ));
+    }
+    Ok(qq_t / qq)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation coarse Wielandt eigensolve"
+)]
+fn init_coarse_eigen_state(
+    op: &CoarseOpView<'_>,
+    k_init: f64,
+    phi_init: &[f64],
+    ws: &mut CoarseSolveWorkspace,
+) -> Result<f64, SolverErr> {
+    let total = op.n_coarse * op.n_cells;
+    ws.c_phi[..total].copy_from_slice(phi_init);
+    if op.n_coarse == 1 {
+        for (dst, (&df, &p)) in ws.c_q[..total]
+            .iter_mut()
+            .zip(ws.precond.diag_f[..total].iter().zip(&ws.c_phi[..total]))
+        {
+            *dst = df * p;
+        }
+    } else {
+        op.apply_f_into(&ws.c_phi[..total], &mut ws.c_q[..total]);
+    }
+    let q0_norm = dot(&ws.c_q[..total], &ws.c_q[..total]).sqrt();
+    if q0_norm <= 1.0e-30 || !q0_norm.is_finite() {
+        return Err(SolverErr::InvalidInput(
+            "coarse fission source vanished".to_string(),
+        ));
+    }
+    for v in &mut ws.c_phi[..total] {
+        *v /= q0_norm;
+    }
+    for v in &mut ws.c_q[..total] {
+        *v /= q0_norm;
+    }
+
+    op.apply_m_into(&ws.c_phi[..total], &mut ws.c_mv[..total]);
+    let inv_k0 = 1.0 / k_init;
+    Ok(ws.c_mv[..total]
+        .iter()
+        .zip(&ws.c_q[..total])
+        .map(|(&m, &qi)| (m - inv_k0 * qi).powi(2))
+        .sum::<f64>()
+        .sqrt())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation coarse Wielandt solver"
+)]
+fn solve_coarse_eigenvalue_ws(
+    op: &CoarseOpView<'_>,
+    k_init: f64,
+    phi_init: &[f64],
+    tol: f64,
+    max_outer: usize,
+    called_from_cmfd: bool,
+    max_inner: usize,
+    gmres_restart: usize,
+    ws: &mut CoarseSolveWorkspace,
+) -> Result<(f64, usize), SolverErr> {
+    let total = op.n_coarse * op.n_cells;
+    if phi_init.len() != total
+        || !k_init.is_finite()
+        || k_init <= 0.0
+        || !tol.is_finite()
+        || tol <= 0.0
+        || max_outer == 0
+    {
+        return Err(SolverErr::InvalidInput(
+            "invalid CoarseCmfdOperator::solve_eigenvalue inputs".to_string(),
+        ));
+    }
+    op.reset_cycle_preconds(&mut ws.precond);
+    let res0 = init_coarse_eigen_state(op, k_init, phi_init, ws)?;
+    let skip_gate = if called_from_cmfd {
+        (tol * 0.1).min(1.0e-11)
+    } else {
+        tol
+    };
+    if res0 <= skip_gate {
+        return Ok((k_init, 0));
+    }
+    let eff_tol = tol;
+
+    let mut k = k_init;
+    let mut k_prev = k_init;
+    let mut outer_rel = res0.clamp(eff_tol.min(1.0e-6), 1.0);
+    let warm_limit = usize::from(res0 >= 0.05);
+    let inner_floor = (eff_tol * 0.01).clamp(1.0e-13, 1.0e-4);
+    let mut delta_min = if op.n_coarse == 2 { 0.14_f64 } else { 0.08_f64 };
+
+    for iter in 0..max_outer {
+        let inner_tol = eisenstat_walker_tol(outer_rel, inner_floor);
+        let k_next = if iter < warm_limit {
+            solve_m_inv_ws(op, true, inner_tol, max_inner, gmres_restart, ws)?;
+            if op.n_coarse == 1 {
+                for (dst, (&df, &p)) in ws.c_q_t[..total]
+                    .iter_mut()
+                    .zip(ws.precond.diag_f[..total].iter().zip(&ws.c_phi_t[..total]))
+                {
+                    *dst = df * p;
+                }
+            } else {
+                op.apply_f_into(&ws.c_phi_t[..total], &mut ws.c_q_t[..total]);
+            }
+            let qq = dot(&ws.c_q[..total], &ws.c_q[..total]);
+            let qq_t = dot(&ws.c_q[..total], &ws.c_q_t[..total]);
+            if qq_t <= 0.0 || !qq_t.is_finite() {
+                return Err(SolverErr::NonConverged(
+                    "non-positive coarse warmup Rayleigh quotient".to_string(),
+                ));
+            }
+            qq_t / qq
+        } else {
+            shifted_wielandt_step_ws(
+                op,
+                k,
+                k_prev,
+                &mut delta_min,
+                (inner_tol, max_inner, gmres_restart),
+                ws,
+            )?
+        };
+
+        let qt_norm = dot(&ws.c_q_t[..total], &ws.c_q_t[..total]).sqrt();
+        if qt_norm <= 1.0e-30 || !qt_norm.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "coarse fission norm collapsed".to_string(),
+            ));
+        }
+        for i in 0..total {
+            ws.c_phi_t[i] /= qt_norm;
+            ws.c_q_t[i] /= qt_norm;
+        }
+        let dk = (k_next - k).abs();
+        let dq = ws.c_q_t[..total]
+            .iter()
+            .zip(&ws.c_q[..total])
+            .map(|(&a, &b)| (a - b).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        outer_rel = dq.max(dk / k_next.max(1.0e-30));
+        k_prev = k;
+        k = k_next;
+        ws.c_phi[..total].copy_from_slice(&ws.c_phi_t[..total]);
+        ws.c_q[..total].copy_from_slice(&ws.c_q_t[..total]);
+
+        if dk <= eff_tol * k.max(1.0) && dq <= eff_tol {
+            return Ok((k, iter + 1));
+        }
+    }
+    if called_from_cmfd {
+        return Ok((k, max_outer));
+    }
+    Err(SolverErr::NonConverged(format!(
+        "coarse CMFD eigensolve did not converge in {max_outer} iterations"
+    )))
 }
 
 /// Condensed `1`-group or `2`-group non-symmetric CMFD operator preserving exact fine-group
@@ -662,33 +2023,15 @@ impl CoarseCmfdOperator {
     pub fn apply_m(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
         let nc = self.n_cells;
         let gc = self.n_coarse;
-        if x.len() != gc * nc {
+        if x.len() != gc * nc || self.within_group.len() != gc {
             return Err(SolverErr::InvalidInput(
                 "CoarseCmfdOperator::apply_m length mismatch".to_string(),
             ));
         }
+        let plan = self.ilu_plan()?;
+        let view = self.as_view(&plan)?;
         let mut y = vec![0.0_f64; gc * nc];
-        for c in 0..gc {
-            let s = c * nc;
-            p1_matvec(&self.within_group[c], &x[s..s + nc], &mut y[s..s + nc]);
-        }
-        if gc > 1 {
-            for (i, &vol) in self.cell_volumes.iter().enumerate() {
-                let base = i * gc * gc;
-                for c_dst in 0..gc {
-                    let mut scat = 0.0_f64;
-                    for c_src in 0..gc {
-                        if c_src != c_dst {
-                            scat +=
-                                self.sig_s_offdiag[base + c_dst * gc + c_src] * x[c_src * nc + i];
-                        }
-                    }
-                    if scat != 0.0 {
-                        y[c_dst * nc + i] -= vol * scat;
-                    }
-                }
-            }
-        }
+        view.apply_m_into(x, &mut y);
         Ok(y)
     }
 
@@ -704,276 +2047,69 @@ impl CoarseCmfdOperator {
                 "CoarseCmfdOperator::apply_f length mismatch".to_string(),
             ));
         }
+        let plan = self.ilu_plan()?;
+        let view = self.as_view(&plan)?;
         let mut y = vec![0.0_f64; gc * nc];
-        for (i, &vol) in self.cell_volumes.iter().enumerate() {
-            let base = i * gc;
-            let mut fiss = 0.0_f64;
-            for c_src in 0..gc {
-                fiss += self.nu_sig_f[base + c_src] * x[c_src * nc + i];
-            }
-            let src = vol * fiss;
-            if src != 0.0 {
-                for c_dst in 0..gc {
-                    let c_val = self.chi[base + c_dst];
-                    if c_val != 0.0 {
-                        y[c_dst * nc + i] += c_val * src;
-                    }
-                }
-            }
-        }
+        view.apply_f_into(x, &mut y);
         Ok(y)
     }
 
-    fn build_preconds(&self) -> Result<Vec<CoarseCsrPrecond>, SolverErr> {
-        self.within_group
-            .iter()
-            .map(|mat| CoarseCsrPrecond::build(mat, &self.diag_slots))
-            .collect()
+    /// Slab `ILU(0)` plan of the coarse pattern (`C26` windows).
+    fn ilu_plan(&self) -> Result<SlabIluPlan, SolverErr> {
+        let mat0 = self.within_group.first().ok_or_else(|| {
+            SolverErr::InvalidInput("invalid CoarseCmfdOperator dimensions".to_string())
+        })?;
+        SlabIluPlan::build(
+            self.n_cells,
+            CsrPattern {
+                indptr: &mat0.indptr,
+                indices: &mat0.indices,
+                diag_slots: &self.diag_slots,
+            },
+        )
+        .ok_or_else(|| {
+            SolverErr::InvalidInput(
+                "CoarseCmfdOperator pattern rejected by the C26 slab row windows".to_string(),
+            )
+        })
     }
 
-    fn solve_within_group(
-        mat: &CsrMatrixF64,
-        precond: &CoarseCsrPrecond,
-        rhs: &[f64],
-        x0: Option<&[f64]>,
-        tol: f64,
-        max_iter: usize,
-        gmres_restart: usize,
-    ) -> Result<Vec<f64>, SolverErr> {
-        let n = rhs.len();
-        let mut scratch = vec![0.0_f64; n];
-        let apply_a = |v: &[f64]| -> Result<Vec<f64>, SolverErr> {
-            let mut out = vec![0.0_f64; n];
-            p1_matvec(mat, v, &mut out);
-            Ok(out)
-        };
-        let mut apply_prec = |r: &[f64]| -> Result<Vec<f64>, SolverErr> {
-            precond.apply(r, &mut scratch);
-            Ok(scratch.clone())
-        };
-        match bicgstab_matrix_free(n, apply_a, &mut apply_prec, rhs, x0, tol, max_iter) {
-            Ok((sol, _)) => Ok(sol),
-            Err(SolverErr::NonConverged(_)) => {
-                let mut scratch_g = vec![0.0_f64; n];
-                let apply_a_g = |v: &[f64]| -> Result<Vec<f64>, SolverErr> {
-                    let mut out = vec![0.0_f64; n];
-                    p1_matvec(mat, v, &mut out);
-                    Ok(out)
-                };
-                let apply_prec_g = |r: &[f64]| -> Result<Vec<f64>, SolverErr> {
-                    precond.apply(r, &mut scratch_g);
-                    Ok(scratch_g.clone())
-                };
-                let (sol, _) = gmres_matrix_free(
-                    n,
-                    apply_a_g,
-                    apply_prec_g,
-                    rhs,
-                    x0,
-                    gmres_restart.max(5),
-                    tol,
-                    8,
-                )?;
-                Ok(sol)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn solve_m_inv(
-        &self,
-        preconds: &[CoarseCsrPrecond],
-        rhs: &[f64],
-        x_init: Option<&[f64]>,
-        tol: f64,
-        max_inner: usize,
-        gmres_restart: usize,
-    ) -> Result<Vec<f64>, SolverErr> {
-        let nc = self.n_cells;
+    fn as_view<'a>(&'a self, plan: &'a SlabIluPlan) -> Result<CoarseOpView<'a>, SolverErr> {
         let gc = self.n_coarse;
-        let total = gc * nc;
-        let b_norm = dot(rhs, rhs).sqrt();
-        if b_norm == 0.0 {
-            return Ok(vec![0.0_f64; total]);
-        }
-        let mut x = match x_init {
-            Some(init) if init.len() == total => init.to_vec(),
-            _ => vec![0.0_f64; total],
-        };
-        let mut group_rhs = vec![0.0_f64; nc];
-        let upscat = self.has_upscatter && gc > 1;
-        let max_sweeps = if upscat { 80 } else { 1 };
-        let within_tol = if upscat {
-            (tol * 0.25).max(1.0e-12)
-        } else {
-            tol
-        };
-
-        for sweep in 0..max_sweeps {
-            let mut max_delta = 0.0_f64;
-            let mut max_norm = 0.0_f64;
-            for (c, precond_c) in preconds.iter().enumerate().take(gc) {
-                let off = c * nc;
-                group_rhs.copy_from_slice(&rhs[off..off + nc]);
-                if gc > 1 {
-                    for (i, &vol) in self.cell_volumes.iter().enumerate() {
-                        let base = i * gc * gc + c * gc;
-                        let mut scat = 0.0_f64;
-                        for c_src in 0..gc {
-                            if c_src != c {
-                                scat += self.sig_s_offdiag[base + c_src] * x[c_src * nc + i];
-                            }
-                        }
-                        group_rhs[i] += vol * scat;
-                    }
-                }
-                let g_x0 = if x_init.is_some() || sweep > 0 {
-                    Some(&x[off..off + nc])
-                } else {
-                    None
-                };
-                let sol = Self::solve_within_group(
-                    &self.within_group[c],
-                    precond_c,
-                    &group_rhs,
-                    g_x0,
-                    within_tol,
-                    max_inner,
-                    gmres_restart,
-                )?;
-                if upscat {
-                    for (&sk, &xk) in sol.iter().zip(&x[off..off + nc]) {
-                        max_delta = max_delta.max((sk - xk).abs());
-                        max_norm = max_norm.max(sk.abs());
-                    }
-                }
-                x[off..off + nc].copy_from_slice(&sol);
-            }
-            if !upscat || max_delta <= tol * max_norm.max(1.0) {
-                return Ok(x);
-            }
-        }
-        Err(SolverErr::NonConverged(
-            "coarse upscatter Gauss-Seidel sweep did not converge".to_string(),
-        ))
-    }
-
-    fn apply_precond_gs(&self, preconds: &[CoarseCsrPrecond], r: &[f64]) -> Vec<f64> {
-        let nc = self.n_cells;
-        let gc = self.n_coarse;
-        let mut z = vec![0.0_f64; gc * nc];
-        if gc == 1 {
-            preconds[0].apply(r, &mut z);
-            return z;
-        }
-        let mut rhs_c = vec![0.0_f64; nc];
-        for (c, precond_c) in preconds.iter().enumerate().take(gc) {
-            let off = c * nc;
-            rhs_c.copy_from_slice(&r[off..off + nc]);
-            for (i, &vol) in self.cell_volumes.iter().enumerate() {
-                let base = i * gc * gc + c * gc;
-                let mut scat = 0.0_f64;
-                for c_src in 0..c {
-                    scat += self.sig_s_offdiag[base + c_src] * z[c_src * nc + i];
-                }
-                rhs_c[i] += vol * scat;
-            }
-            precond_c.apply(&rhs_c, &mut z[off..off + nc]);
-        }
-        z
-    }
-
-    fn shifted_wielandt_step(
-        &self,
-        preconds: &[CoarseCsrPrecond],
-        k_cfg: (f64, f64, f64, usize, usize),
-        phi: &[f64],
-        q: &[f64],
-    ) -> Result<(f64, Vec<f64>, Vec<f64>), SolverErr> {
-        let (k, k_prev, inner_tol, max_inner, gmres_restart) = k_cfg;
-        let total = self.total_dof();
-        let mut k_s = wielandt_shift_f64(k, k_prev, 0.05, 5.0)?;
-
-        for attempt in 0..6 {
-            let inv_k = 1.0 / k;
-            let inv_ks = 1.0 / k_s;
-            let rhs: Vec<f64> = q.iter().map(|&qi| (inv_k - inv_ks) * qi).collect();
-            let inner_p = (inner_tol * 0.1).clamp(1.0e-12, 1.0e-5);
-            let apply_shifted = |v: &[f64]| -> Result<Vec<f64>, SolverErr> {
-                let mut mv = self.apply_m(v)?;
-                let fv = self.apply_f(v)?;
-                for (o, &f) in mv.iter_mut().zip(&fv) {
-                    *o -= inv_ks * f;
-                }
-                Ok(mv)
-            };
-            let apply_prec = |r: &[f64]| -> Result<Vec<f64>, SolverErr> {
-                if attempt == 0 {
-                    Ok(self.apply_precond_gs(preconds, r))
-                } else {
-                    self.solve_m_inv(preconds, r, None, inner_p, max_inner, gmres_restart)
-                }
-            };
-            let lin_res = if attempt == 0 {
-                match bicgstab_matrix_free(
-                    total,
-                    apply_shifted,
-                    apply_prec,
-                    &rhs,
-                    Some(phi),
-                    inner_tol,
-                    max_inner.min(80),
-                ) {
-                    Ok(ok) => Ok(ok),
-                    Err(SolverErr::NonConverged(_)) => gmres_matrix_free(
-                        total,
-                        apply_shifted,
-                        apply_prec,
-                        &rhs,
-                        Some(phi),
-                        gmres_restart.max(20),
-                        inner_tol,
-                        6,
-                    ),
-                    Err(e) => Err(e),
-                }
-            } else {
-                gmres_matrix_free(
-                    total,
-                    apply_shifted,
-                    apply_prec,
-                    &rhs,
-                    Some(phi),
-                    gmres_restart.max(20),
-                    inner_tol,
-                    6,
-                )
-            };
-            if let Ok((phi_t, _)) = lin_res {
-                let q_t = self.apply_f(&phi_t)?;
-                let qq = dot(q, q);
-                let qq_t = dot(q, &q_t);
-                if qq_t > 0.0 && qq_t.is_finite() {
-                    let inv_k_new = inv_ks + (inv_k - inv_ks) * (qq / qq_t);
-                    if inv_k_new > 0.0 && inv_k_new.is_finite() {
-                        return Ok((1.0 / inv_k_new, phi_t, q_t));
-                    }
-                }
-            }
-            k_s = wielandt_shift_raise_f64(k_s, k, 0.05)?;
-        }
-
-        let phi_t =
-            self.solve_m_inv(preconds, q, Some(phi), inner_tol, max_inner, gmres_restart)?;
-        let q_t = self.apply_f(&phi_t)?;
-        let qq = dot(q, q);
-        let qq_t = dot(q, &q_t);
-        if qq_t <= 0.0 || !qq_t.is_finite() {
-            return Err(SolverErr::NonConverged(
-                "coarse CMFD eigensolve failed to keep positive Rayleigh quotient".to_string(),
+        if gc == 0
+            || self.within_group.len() != gc
+            || self.diag_slots.len() != self.n_cells
+            || self.cell_volumes.len() != self.n_cells
+        {
+            return Err(SolverErr::InvalidInput(
+                "invalid CoarseCmfdOperator dimensions".to_string(),
             ));
         }
-        Ok((qq_t / qq, phi_t, q_t))
+        let mat0 = &self.within_group[0];
+        let nnz = mat0.values.len();
+        if self
+            .within_group
+            .iter()
+            .any(|m| m.values.len() != nnz || m.indptr.len() != self.n_cells + 1)
+        {
+            return Err(SolverErr::InvalidInput(
+                "CoarseCmfdOperator within_group CSR shape mismatch".to_string(),
+            ));
+        }
+        Ok(CoarseOpView {
+            n_cells: self.n_cells,
+            n_coarse: gc,
+            indptr: &mat0.indptr,
+            indices: &mat0.indices,
+            diag_slots: &self.diag_slots,
+            plan,
+            cell_volumes: &self.cell_volumes,
+            within: CoarseWithin::Csrs(&self.within_group),
+            sig_s_offdiag: &self.sig_s_offdiag,
+            has_upscatter: self.has_upscatter,
+            nu_sig_f: &self.nu_sig_f,
+            chi: &self.chi,
+        })
     }
 
     /// Solves the non-symmetric coarse CMFD generalized eigenvalue problem
@@ -990,111 +2126,29 @@ impl CoarseCmfdOperator {
         max_inner: usize,
         gmres_restart: usize,
     ) -> Result<(f64, Vec<f64>, usize), SolverErr> {
-        let total = self.total_dof();
-        if phi_init.len() != total
-            || !k_init.is_finite()
-            || k_init <= 0.0
-            || !tol.is_finite()
-            || tol <= 0.0
-        {
-            return Err(SolverErr::InvalidInput(
-                "invalid CoarseCmfdOperator::solve_eigenvalue inputs".to_string(),
-            ));
-        }
-        let preconds = self.build_preconds()?;
-        let mut phi = phi_init.to_vec();
-        let mut q = self.apply_f(&phi)?;
-        let q0_norm = dot(&q, &q).sqrt();
-        if q0_norm <= 1.0e-30 || !q0_norm.is_finite() {
-            return Err(SolverErr::InvalidInput(
-                "coarse fission source vanished".to_string(),
-            ));
-        }
-        for v in &mut phi {
-            *v /= q0_norm;
-        }
-        for v in &mut q {
-            *v /= q0_norm;
-        }
-
-        let m_phi0 = self.apply_m(&phi)?;
-        let inv_k0 = 1.0 / k_init;
-        let res0 = m_phi0
-            .iter()
-            .zip(&q)
-            .map(|(&m, &qi)| (m - inv_k0 * qi).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        if res0 <= tol {
-            return Ok((k_init, phi, 0));
-        }
-
-        let mut k = k_init;
-        let mut k_prev = k_init;
-        let mut outer_rel = res0.clamp(1.0e-6, 1.0);
-        let warm_limit = usize::from(res0 >= 0.05);
-
-        for iter in 0..max_outer {
-            let inner_tol = eisenstat_walker_tol(outer_rel, (tol * 0.01).min(1.0e-12));
-            let (k_next, phi_t, q_t) = if iter < warm_limit {
-                let pt = self.solve_m_inv(
-                    &preconds,
-                    &q,
-                    Some(&phi),
-                    inner_tol,
-                    max_inner,
-                    gmres_restart,
-                )?;
-                let qt = self.apply_f(&pt)?;
-                let qq = dot(&q, &q);
-                let qq_t = dot(&q, &qt);
-                if qq_t <= 0.0 || !qq_t.is_finite() {
-                    return Err(SolverErr::NonConverged(
-                        "non-positive coarse warmup Rayleigh quotient".to_string(),
-                    ));
-                }
-                (qq_t / qq, pt, qt)
-            } else {
-                self.shifted_wielandt_step(
-                    &preconds,
-                    (k, k_prev, inner_tol, max_inner, gmres_restart),
-                    &phi,
-                    &q,
-                )?
-            };
-
-            let qt_norm = dot(&q_t, &q_t).sqrt();
-            if qt_norm <= 1.0e-30 || !qt_norm.is_finite() {
-                return Err(SolverErr::NonConverged(
-                    "coarse fission norm collapsed".to_string(),
-                ));
-            }
-            let phi_next: Vec<f64> = phi_t.iter().map(|&v| v / qt_norm).collect();
-            let q_next: Vec<f64> = q_t.iter().map(|&v| v / qt_norm).collect();
-            let dk = (k_next - k).abs();
-            let dq = q_next
-                .iter()
-                .zip(&q)
-                .map(|(&a, &b)| (a - b).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            outer_rel = dq.max(dk / k_next.max(1.0e-30));
-            k_prev = k;
-            k = k_next;
-            phi = phi_next;
-            q = q_next;
-
-            if dk <= tol * k.max(1.0) && dq <= tol {
-                return Ok((k, phi, iter + 1));
-            }
-        }
-        Err(SolverErr::NonConverged(format!(
-            "coarse CMFD eigensolve did not converge in {max_outer} iterations"
-        )))
+        let plan = self.ilu_plan()?;
+        let view = self.as_view(&plan)?;
+        let nnz = self.within_group[0].values.len();
+        let mut ws = CoarseSolveWorkspace::new(self.n_cells, self.n_coarse, nnz, gmres_restart);
+        let (k, iters) = solve_coarse_eigenvalue_ws(
+            &view,
+            k_init,
+            phi_init,
+            tol,
+            max_outer,
+            false,
+            max_inner,
+            gmres_restart,
+            &mut ws,
+        )?;
+        Ok((k, ws.c_phi, iters))
     }
 }
 
-struct CellCollapseOut {
+struct CellCollapseBuffers {
+    p0_cell: Vec<f64>,
+    p0h_cell: Vec<f64>,
+    phi_c_raw: Vec<f64>,
     phi_c_pos: Vec<f64>,
     sig_r_coarse: Vec<f64>,
     sig_bz_coarse: Vec<f64>,
@@ -1103,322 +2157,746 @@ struct CellCollapseOut {
     has_upscatter: bool,
     nu_sig_f: Vec<f64>,
     chi: Vec<f64>,
+    scat_rates: Vec<f64>,
 }
 
-fn transpose_flux_by_cell(
+impl CellCollapseBuffers {
+    fn new(nc: usize, ng: usize, gc: usize, mode: TransportMode) -> Self {
+        let is_sp3 = mode == TransportMode::TransportSp3;
+        Self {
+            p0_cell: vec![0.0_f64; nc * ng],
+            p0h_cell: if is_sp3 {
+                vec![0.0_f64; nc * ng]
+            } else {
+                Vec::new()
+            },
+            phi_c_raw: vec![0.0_f64; gc * nc],
+            phi_c_pos: vec![0.0_f64; gc * nc],
+            sig_r_coarse: vec![0.0_f64; nc * gc],
+            sig_bz_coarse: vec![0.0_f64; nc * gc],
+            d_coarse: vec![0.0_f64; nc * gc],
+            sig_s_offdiag: vec![0.0_f64; nc * gc * gc],
+            has_upscatter: false,
+            nu_sig_f: vec![0.0_f64; nc * gc],
+            chi: vec![0.0_f64; nc * gc],
+            scat_rates: vec![0.0_f64; gc * gc],
+        }
+    }
+}
+
+fn transpose_flux_chunk(
     mode: TransportMode,
     nc: usize,
     ng: usize,
-    bz2: f64,
     phi: &[f64],
-) -> (Vec<f64>, Option<Vec<f64>>) {
-    let mut p0_cell = vec![0.0_f64; nc * ng];
+    i_start: usize,
+    p0_chunk: &mut [f64],
+    p0h_chunk: &mut [f64],
+) {
+    let chunk_cells = p0_chunk.len() / ng;
     let dof_g = match mode {
         TransportMode::TransportSp3 => 2 * nc,
         TransportMode::DiffusionP1 => nc,
     };
     for g in 0..ng {
-        let xg = &phi[g * dof_g..(g + 1) * dof_g];
         match mode {
             TransportMode::TransportSp3 => {
-                for (i, pair) in xg.as_chunks::<2>().0.iter().enumerate() {
-                    p0_cell[i * ng + g] = pair[0] - 2.0 * pair[1];
+                let xg = &phi[g * dof_g + 2 * i_start..g * dof_g + 2 * (i_start + chunk_cells)];
+                for (loc_i, pair) in xg.as_chunks::<2>().0.iter().enumerate() {
+                    let cell_g = loc_i * ng + g;
+                    p0_chunk[cell_g] = pair[0] - 2.0 * pair[1];
+                    p0h_chunk[cell_g] = pair[0];
                 }
             }
             TransportMode::DiffusionP1 => {
-                for (i, &val) in xg.iter().enumerate() {
-                    p0_cell[i * ng + g] = val;
+                let xg = &phi[g * dof_g + i_start..g * dof_g + i_start + chunk_cells];
+                for (loc_i, &val) in xg.iter().enumerate() {
+                    p0_chunk[loc_i * ng + g] = val;
                 }
             }
         }
     }
-    let p0h_cell = if bz2 != 0.0 && mode == TransportMode::TransportSp3 {
-        let mut buf = vec![0.0_f64; nc * ng];
-        for g in 0..ng {
-            let xg = &phi[g * dof_g..(g + 1) * dof_g];
-            for (i, pair) in xg.as_chunks::<2>().0.iter().enumerate() {
-                buf[i * ng + g] = pair[0];
-            }
-        }
-        Some(buf)
-    } else {
-        None
-    };
-    (p0_cell, p0h_cell)
 }
 
-fn collapse_cell_xs(
+fn transpose_flux_by_cell_into(
+    mode: TransportMode,
+    nc: usize,
+    ng: usize,
+    phi: &[f64],
+    p0_cell: &mut [f64],
+    p0h_cell: &mut [f64],
+) {
+    if nc * ng < 131_072 {
+        transpose_flux_chunk(mode, nc, ng, phi, 0, p0_cell, p0h_cell);
+        return;
+    }
+    let slabs = rayon::current_num_threads().clamp(2, 8);
+    let chunk_cells = nc.div_ceil(slabs).max(64);
+    let elem_chunk = chunk_cells * ng;
+    if mode == TransportMode::TransportSp3 {
+        p0_cell
+            .par_chunks_mut(elem_chunk)
+            .zip(p0h_cell.par_chunks_mut(elem_chunk))
+            .enumerate()
+            .for_each(|(blk, (p0_c, p0h_c))| {
+                transpose_flux_chunk(mode, nc, ng, phi, blk * chunk_cells, p0_c, p0h_c);
+            });
+    } else {
+        p0_cell
+            .par_chunks_mut(elem_chunk)
+            .enumerate()
+            .for_each(|(blk, p0_c)| {
+                transpose_flux_chunk(mode, nc, ng, phi, blk * chunk_cells, p0_c, &mut []);
+            });
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal per-cell 1G XS collapse kernel"
+)]
+fn collapse_cell_1g_item(
+    cache: &CmfdMeshCache,
+    xs: &MacroXsField,
+    flux_floor: f64,
+    i: usize,
+    p0_i: &[f64],
+    p0h_i: &[f64],
+    raw_i: &mut f64,
+    pos_i: &mut f64,
+    sig_r_i: &mut f64,
+    sig_bz_i: &mut f64,
+    d_i: &mut f64,
+    nsf_i: &mut f64,
+) {
+    let ng = cache.n_groups;
+    let xs_base = i * ng;
+    let prod = cache.production(xs);
+    let scat_cell = &cache.scat_col[xs_base..xs_base + ng];
+    let (mut sum_p0, mut sum_st, mut sum_scat, mut sum_d0, mut sum_d0h, mut sum_nsf) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for g in 0..ng {
+        let idx = xs_base + g;
+        let p0 = p0_i[g];
+        sum_p0 += p0;
+        sum_st += xs.sig_t[idx] * p0;
+        sum_scat += scat_cell[g] * p0;
+        sum_d0 += xs.d0[idx] * p0;
+        if cache.bz2 != 0.0 {
+            sum_d0h += xs.d0[idx] * p0h_i[g];
+        }
+        sum_nsf += prod[idx] * p0;
+    }
+    *raw_i = sum_p0;
+    if sum_p0 > flux_floor {
+        *pos_i = sum_p0;
+        *sig_r_i = (sum_st - sum_scat) / sum_p0;
+        let d_val = sum_d0 / sum_p0;
+        *d_i = if d_val > 0.0 && d_val.is_finite() {
+            d_val
+        } else {
+            xs.d0[xs_base..xs_base + ng].iter().sum::<f64>() / usize_to_f64(ng)
+        };
+        *sig_bz_i = if cache.bz2 == 0.0 {
+            0.0
+        } else {
+            cache.bz2 * sum_d0h / sum_p0
+        };
+        *nsf_i = sum_nsf / sum_p0;
+    } else {
+        let count_f = usize_to_f64(ng);
+        let uw_st: f64 = xs.sig_t[xs_base..xs_base + ng].iter().sum();
+        let uw_d0: f64 = xs.d0[xs_base..xs_base + ng].iter().sum();
+        let uw_nsf: f64 = prod[xs_base..xs_base + ng].iter().sum();
+        *pos_i = flux_floor;
+        *sig_r_i = (uw_st - cache.sum_s_unw[i]) / count_f;
+        *d_i = uw_d0 / count_f;
+        *sig_bz_i = cache.bz2 * *d_i;
+        *nsf_i = uw_nsf / count_f;
+    }
+}
+
+type Collapse2gFluxOut<'a> = (&'a mut f64, &'a mut f64, &'a mut f64, &'a mut f64);
+type Collapse2gXsOut<'a> = (
+    &'a mut [f64],
+    &'a mut [f64],
+    &'a mut [f64],
+    &'a mut [f64],
+    &'a mut [f64],
+);
+
+fn collapse_cell_1g_into(
+    cache: &CmfdMeshCache,
+    xs: &MacroXsField,
+    flux_floor: f64,
+    bufs: &mut CellCollapseBuffers,
+) {
+    let nc = cache.n_cells;
+    let ng = cache.n_groups;
+    if nc * ng < 131_072 {
+        for i in 0..nc {
+            let xs_base = i * ng;
+            let p0_i = &bufs.p0_cell[xs_base..xs_base + ng];
+            let p0h_i = if bufs.p0h_cell.is_empty() {
+                p0_i
+            } else {
+                &bufs.p0h_cell[xs_base..xs_base + ng]
+            };
+            collapse_cell_1g_item(
+                cache,
+                xs,
+                flux_floor,
+                i,
+                p0_i,
+                p0h_i,
+                &mut bufs.phi_c_raw[i],
+                &mut bufs.phi_c_pos[i],
+                &mut bufs.sig_r_coarse[i],
+                &mut bufs.sig_bz_coarse[i],
+                &mut bufs.d_coarse[i],
+                &mut bufs.nu_sig_f[i],
+            );
+        }
+    } else {
+        let slabs = rayon::current_num_threads().clamp(2, 8);
+        let chunk = nc.div_ceil(slabs).max(64);
+        let p0_all = &bufs.p0_cell;
+        let p0h_all = &bufs.p0h_cell;
+        (
+            bufs.phi_c_raw.par_chunks_mut(chunk),
+            bufs.phi_c_pos.par_chunks_mut(chunk),
+            bufs.sig_r_coarse.par_chunks_mut(chunk),
+            bufs.sig_bz_coarse.par_chunks_mut(chunk),
+            bufs.d_coarse.par_chunks_mut(chunk),
+            bufs.nu_sig_f.par_chunks_mut(chunk),
+        )
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(blk, (raw_c, pos_c, sr_c, sbz_c, d_c, nsf_c))| {
+                let i_start = blk * chunk;
+                for loc in 0..raw_c.len() {
+                    let i = i_start + loc;
+                    let xs_base = i * ng;
+                    let p0_i = &p0_all[xs_base..xs_base + ng];
+                    let p0h_i = if p0h_all.is_empty() {
+                        p0_i
+                    } else {
+                        &p0h_all[xs_base..xs_base + ng]
+                    };
+                    collapse_cell_1g_item(
+                        cache,
+                        xs,
+                        flux_floor,
+                        i,
+                        p0_i,
+                        p0h_i,
+                        &mut raw_c[loc],
+                        &mut pos_c[loc],
+                        &mut sr_c[loc],
+                        &mut sbz_c[loc],
+                        &mut d_c[loc],
+                        &mut nsf_c[loc],
+                    );
+                }
+            });
+    }
+}
+
+fn collapse_cell_2g_parallel(
+    cache: &CmfdMeshCache,
+    xs: &MacroXsField,
+    group_map: &CoarseGroupMap,
+    flux_floor: f64,
+    bufs: &mut CellCollapseBuffers,
+) {
+    let nc = cache.n_cells;
+    let ng = cache.n_groups;
+    let (gs0, ge0) = group_map.coarse_bounds[0];
+    let (gs1, ge1) = group_map.coarse_bounds[1];
+    let slabs = rayon::current_num_threads().clamp(2, 8);
+    let chunk = nc.div_ceil(slabs).max(64);
+    let p0_all = &bufs.p0_cell;
+    let p0h_all = &bufs.p0h_cell;
+    let (raw0, raw1) = bufs.phi_c_raw.split_at_mut(nc);
+    let (pos0, pos1) = bufs.phi_c_pos.split_at_mut(nc);
+    let any_upscat: bool = (
+        raw0.par_chunks_mut(chunk),
+        raw1.par_chunks_mut(chunk),
+        pos0.par_chunks_mut(chunk),
+        pos1.par_chunks_mut(chunk),
+        bufs.sig_r_coarse.par_chunks_mut(2 * chunk),
+        bufs.sig_bz_coarse.par_chunks_mut(2 * chunk),
+        bufs.d_coarse.par_chunks_mut(2 * chunk),
+        bufs.nu_sig_f.par_chunks_mut(2 * chunk),
+        bufs.sig_s_offdiag.par_chunks_mut(4 * chunk),
+    )
+        .into_par_iter()
+        .enumerate()
+        .map(|(blk, (r0, r1, p0, p1, sr, sbz, d, nsf, ss))| {
+            let i_start = blk * chunk;
+            let mut upscat = false;
+            for loc in 0..r0.len() {
+                let i = i_start + loc;
+                let xs_base = i * ng;
+                let p0_i = &p0_all[xs_base..xs_base + ng];
+                let p0h_i = if p0h_all.is_empty() {
+                    p0_i
+                } else {
+                    &p0h_all[xs_base..xs_base + ng]
+                };
+                let u = collapse_cell_2g_item(
+                    cache,
+                    xs,
+                    ((gs0, ge0), (gs1, ge1)),
+                    flux_floor,
+                    i,
+                    p0_i,
+                    p0h_i,
+                    (&mut r0[loc], &mut r1[loc], &mut p0[loc], &mut p1[loc]),
+                    (
+                        &mut sr[2 * loc..2 * loc + 2],
+                        &mut sbz[2 * loc..2 * loc + 2],
+                        &mut d[2 * loc..2 * loc + 2],
+                        &mut nsf[2 * loc..2 * loc + 2],
+                        &mut ss[4 * loc..4 * loc + 4],
+                    ),
+                );
+                upscat |= u;
+            }
+            upscat
+        })
+        .reduce(|| false, |a, b| a || b);
+    bufs.has_upscatter = any_upscat;
+}
+
+fn collapse_cell_xs_into(
     cache: &CmfdMeshCache,
     xs: &MacroXsField,
     phi: &[f64],
     group_map: &CoarseGroupMap,
     flux_floor: f64,
-) -> CellCollapseOut {
+    bufs: &mut CellCollapseBuffers,
+) {
     let nc = cache.n_cells;
     let ng = cache.n_groups;
     let gc = group_map.n_coarse;
-    let mut phi_c_raw = vec![0.0_f64; gc * nc];
-    let mut phi_c_pos = vec![flux_floor; gc * nc];
-    let mut sig_r_coarse = vec![0.0_f64; nc * gc];
-    let mut sig_bz_coarse = vec![0.0_f64; nc * gc];
-    let mut d_coarse = vec![0.0_f64; nc * gc];
-    let mut nu_sig_f = vec![0.0_f64; nc * gc];
-    let mut chi = vec![0.0_f64; nc * gc];
-    let mut sig_s_offdiag = vec![0.0_f64; nc * gc * gc];
-    let mut has_upscatter = false;
+    bufs.has_upscatter = false;
+    bufs.chi.copy_from_slice(&cache.chi_coarse);
 
-    let (p0_cell, p0h_cell) = transpose_flux_by_cell(cache.mode, nc, ng, cache.bz2, phi);
-    let mut scat_rates = vec![0.0_f64; gc * gc];
+    transpose_flux_by_cell_into(
+        cache.mode,
+        nc,
+        ng,
+        phi,
+        &mut bufs.p0_cell,
+        &mut bufs.p0h_cell,
+    );
 
-    for i in 0..nc {
-        let xs_base = i * ng;
-        let p0_i = &p0_cell[xs_base..xs_base + ng];
-        let p0h_i = p0h_cell
-            .as_deref()
-            .map_or(p0_i, |b| &b[xs_base..xs_base + ng]);
-        let scat_cell = &cache.scat_col[i * gc * ng..(i + 1) * gc * ng];
-        let unw_cell = &cache.sum_s_unw[i * gc * gc..(i + 1) * gc * gc];
-        scat_rates.fill(0.0);
-
-        for c_dst in 0..gc {
-            let col_dst = &scat_cell[c_dst * ng..(c_dst + 1) * ng];
-            for (c_src, &(gs_s, ge_s)) in group_map.coarse_bounds.iter().enumerate() {
-                let mut acc = 0.0_f64;
-                for g_src in gs_s..ge_s {
-                    acc += col_dst[g_src] * p0_i[g_src];
-                }
-                scat_rates[c_dst * gc + c_src] = acc;
-            }
-        }
-
-        for (c, &(gs, ge)) in group_map.coarse_bounds.iter().enumerate() {
-            let (mut sum_p0, mut sum_st, mut sum_d0, mut sum_d0h, mut sum_nsf, mut sum_chi) =
-                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-            let (mut uw_st, mut uw_d0, mut uw_nsf) = (0.0_f64, 0.0_f64, 0.0_f64);
-            let count_f = usize_to_f64(ge - gs);
-            for g in gs..ge {
-                let idx = xs_base + g;
-                let p0 = p0_i[g];
-                sum_p0 += p0;
-                sum_st += xs.sig_t[idx] * p0;
-                sum_d0 += xs.d0[idx] * p0;
-                sum_d0h += xs.d0[idx] * p0h_i[g];
-                sum_nsf += xs.nu_sig_f[idx] * p0;
-                sum_chi += xs.chi[idx];
-                uw_st += xs.sig_t[idx];
-                uw_d0 += xs.d0[idx];
-                uw_nsf += xs.nu_sig_f[idx];
-            }
-
-            phi_c_raw[c * nc + i] = sum_p0;
-            let out_idx = i * gc + c;
-            chi[out_idx] = sum_chi;
-            if sum_p0 > flux_floor {
-                phi_c_pos[c * nc + i] = sum_p0;
-                sig_r_coarse[out_idx] = (sum_st - scat_rates[c * gc + c]) / sum_p0;
-                let d_val = sum_d0 / sum_p0;
-                d_coarse[out_idx] = if d_val > 0.0 && d_val.is_finite() {
-                    d_val
-                } else {
-                    uw_d0 / count_f
-                };
-                sig_bz_coarse[out_idx] = cache.bz2 * sum_d0h / sum_p0;
-                nu_sig_f[out_idx] = sum_nsf / sum_p0;
-            } else {
-                phi_c_pos[c * nc + i] = flux_floor;
-                sig_r_coarse[out_idx] = (uw_st - unw_cell[c * gc + c]) / count_f;
-                d_coarse[out_idx] = uw_d0 / count_f;
-                sig_bz_coarse[out_idx] = cache.bz2 * d_coarse[out_idx];
-                nu_sig_f[out_idx] = uw_nsf / count_f;
-            }
-        }
-
-        if gc > 1 {
-            let s_base = i * gc * gc;
-            for c_dst in 0..gc {
-                for c_src in 0..gc {
-                    if c_src == c_dst {
-                        continue;
-                    }
-                    let (gs_s, ge_s) = group_map.coarse_bounds[c_src];
-                    let val = if phi_c_raw[c_src * nc + i] > flux_floor {
-                        scat_rates[c_dst * gc + c_src] / phi_c_raw[c_src * nc + i]
-                    } else {
-                        unw_cell[c_dst * gc + c_src] / usize_to_f64(ge_s - gs_s)
-                    };
-                    sig_s_offdiag[s_base + c_dst * gc + c_src] = val;
-                    has_upscatter |= c_src > c_dst && val != 0.0;
-                }
-            }
+    if gc == 1 {
+        collapse_cell_1g_into(cache, xs, flux_floor, bufs);
+    } else if gc == 2 && nc * ng >= 131_072 {
+        collapse_cell_2g_parallel(cache, xs, group_map, flux_floor, bufs);
+    } else {
+        for i in 0..nc {
+            collapse_cell_mg_item(cache, xs, group_map, flux_floor, i, bufs);
         }
     }
-
-    CellCollapseOut {
-        phi_c_pos,
-        sig_r_coarse,
-        sig_bz_coarse,
-        d_coarse,
-        sig_s_offdiag,
-        has_upscatter,
-        nu_sig_f,
-        chi,
-    }
-}
-
-fn accumulate_coarse_face_currents(
-    cache: &CmfdMeshCache,
-    phi: &[f64],
-    gs: usize,
-    ge: usize,
-    face_j0: Option<&[f64]>,
-) -> Vec<f64> {
-    let nc = cache.n_cells;
-    let nf = cache.n_faces;
-    let mut aj_faces = vec![0.0_f64; nf];
-    if let Some(j0) = face_j0 {
-        for g in gs..ge {
-            let j_g = &j0[g * nf..(g + 1) * nf];
-            for (f_idx, &slot) in cache.faces.iter().enumerate() {
-                match slot {
-                    CoarseFaceSlot::ZeroArea => {}
-                    CoarseFaceSlot::Interior { area, .. }
-                    | CoarseFaceSlot::Boundary { area, .. } => {
-                        aj_faces[f_idx] += area * j_g[f_idx];
-                    }
-                }
-            }
-        }
-        return aj_faces;
-    }
-
-    let n_bnd = cache.fine_bnd_h.len() / cache.n_groups.max(1);
-    let dof_g = match cache.mode {
-        TransportMode::TransportSp3 => 2 * nc,
-        TransportMode::DiffusionP1 => nc,
-    };
-    for g in gs..ge {
-        let tau_g = &cache.fine_tau0[g * nf..(g + 1) * nf];
-        let bnd_g = &cache.fine_bnd_h[g * n_bnd..(g + 1) * n_bnd];
-        let phi_g = &phi[g * dof_g..(g + 1) * dof_g];
-        for (f_idx, &slot) in cache.faces.iter().enumerate() {
-            match slot {
-                CoarseFaceSlot::ZeroArea => {}
-                CoarseFaceSlot::Interior {
-                    owner, neighbor, ..
-                } => {
-                    let (p0h_i, p0h_j) = match cache.mode {
-                        TransportMode::TransportSp3 => (phi_g[2 * owner], phi_g[2 * neighbor]),
-                        TransportMode::DiffusionP1 => (phi_g[owner], phi_g[neighbor]),
-                    };
-                    aj_faces[f_idx] += tau_g[f_idx] * (p0h_i - p0h_j);
-                }
-                CoarseFaceSlot::Boundary {
-                    owner,
-                    area,
-                    bnd_idx,
-                    ..
-                } => {
-                    let h = bnd_g[bnd_idx];
-                    let (p0h_i, p2_i) = match cache.mode {
-                        TransportMode::TransportSp3 => (phi_g[2 * owner], phi_g[2 * owner + 1]),
-                        TransportMode::DiffusionP1 => (phi_g[owner], 0.0),
-                    };
-                    aj_faces[f_idx] += area * (h[0] * p0h_i + h[1] * p2_i);
-                }
-            }
-        }
-    }
-    aj_faces
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal per-coarse-group CSR matrix and face-coupling assembly helper"
+    reason = "internal per-cell 2G XS collapse kernel for parallel chunks"
 )]
-fn assemble_coarse_group_within(
+fn collapse_cell_2g_item(
     cache: &CmfdMeshCache,
-    cell_out: &CellCollapseOut,
+    xs: &MacroXsField,
+    bounds: ((usize, usize), (usize, usize)),
+    flux_floor: f64,
+    i: usize,
+    p0_i: &[f64],
+    p0h_i: &[f64],
+    flux_out: Collapse2gFluxOut<'_>,
+    xs_out: Collapse2gXsOut<'_>,
+) -> bool {
+    let ng = cache.n_groups;
+    let xs_base = i * ng;
+    let prod = cache.production(xs);
+    let scat_cell = &cache.scat_col[i * 2 * ng..(i + 1) * 2 * ng];
+    let unw_cell = &cache.sum_s_unw[i * 4..(i + 1) * 4];
+    let ((gs0, ge0), (gs1, ge1)) = bounds;
+    let [c0, c1] = [&scat_cell[..ng], &scat_cell[ng..2 * ng]];
+    let (mut s00, mut s01, mut s10, mut s11) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for g in gs0..ge0 {
+        let p = p0_i[g];
+        s00 += c0[g] * p;
+        s10 += c1[g] * p;
+    }
+    for g in gs1..ge1 {
+        let p = p0_i[g];
+        s01 += c0[g] * p;
+        s11 += c1[g] * p;
+    }
+    let (raw0, raw1, pos0, pos1) = flux_out;
+    let (sr, sbz, d, nsf, ss) = xs_out;
+    let mut raws = [0.0_f64; 2];
+    for (c, (gs, ge)) in [(gs0, ge0), (gs1, ge1)].into_iter().enumerate() {
+        let (mut sp0, mut sst, mut sd0, mut sd0h, mut snsf) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for g in gs..ge {
+            let idx = xs_base + g;
+            let p0 = p0_i[g];
+            sp0 += p0;
+            sst += xs.sig_t[idx] * p0;
+            sd0 += xs.d0[idx] * p0;
+            if cache.bz2 != 0.0 {
+                sd0h += xs.d0[idx] * p0h_i[g];
+            }
+            snsf += prod[idx] * p0;
+        }
+        raws[c] = sp0;
+        let s_self = if c == 0 { s00 } else { s11 };
+        if sp0 > flux_floor {
+            sr[c] = (sst - s_self) / sp0;
+            let dv = sd0 / sp0;
+            d[c] = if dv > 0.0 && dv.is_finite() {
+                dv
+            } else {
+                xs.d0[xs_base + gs..xs_base + ge].iter().sum::<f64>() / usize_to_f64(ge - gs)
+            };
+            sbz[c] = if cache.bz2 == 0.0 {
+                0.0
+            } else {
+                cache.bz2 * sd0h / sp0
+            };
+            nsf[c] = snsf / sp0;
+        } else {
+            let cf = usize_to_f64(ge - gs);
+            let uw_st: f64 = xs.sig_t[xs_base + gs..xs_base + ge].iter().sum();
+            let uw_d0: f64 = xs.d0[xs_base + gs..xs_base + ge].iter().sum();
+            let uw_nsf: f64 = prod[xs_base + gs..xs_base + ge].iter().sum();
+            sr[c] = (uw_st - unw_cell[c * 2 + c]) / cf;
+            d[c] = uw_d0 / cf;
+            sbz[c] = cache.bz2 * d[c];
+            nsf[c] = uw_nsf / cf;
+        }
+    }
+    *raw0 = raws[0];
+    *raw1 = raws[1];
+    *pos0 = if raws[0] > flux_floor {
+        raws[0]
+    } else {
+        flux_floor
+    };
+    *pos1 = if raws[1] > flux_floor {
+        raws[1]
+    } else {
+        flux_floor
+    };
+    let v01 = if raws[1] > flux_floor {
+        s01 / raws[1]
+    } else {
+        unw_cell[1] / usize_to_f64(ge1 - gs1)
+    };
+    let v10 = if raws[0] > flux_floor {
+        s10 / raws[0]
+    } else {
+        unw_cell[2] / usize_to_f64(ge0 - gs0)
+    };
+    ss[1] = v01;
+    ss[2] = v10;
+    v01 != 0.0
+}
+
+fn collapse_cell_mg_item(
+    cache: &CmfdMeshCache,
+    xs: &MacroXsField,
+    group_map: &CoarseGroupMap,
+    flux_floor: f64,
+    i: usize,
+    bufs: &mut CellCollapseBuffers,
+) {
+    let nc = cache.n_cells;
+    let ng = cache.n_groups;
+    let gc = group_map.n_coarse;
+    let xs_base = i * ng;
+    let prod = cache.production(xs);
+    let p0_i = &bufs.p0_cell[xs_base..xs_base + ng];
+    let p0h_i = if bufs.p0h_cell.is_empty() {
+        p0_i
+    } else {
+        &bufs.p0h_cell[xs_base..xs_base + ng]
+    };
+    let scat_cell = &cache.scat_col[i * gc * ng..(i + 1) * gc * ng];
+    let unw_cell = &cache.sum_s_unw[i * gc * gc..(i + 1) * gc * gc];
+
+    for c_dst in 0..gc {
+        let col_dst = &scat_cell[c_dst * ng..(c_dst + 1) * ng];
+        for (c_src, &(gs_s, ge_s)) in group_map.coarse_bounds.iter().enumerate() {
+            let mut acc = 0.0_f64;
+            for g_src in gs_s..ge_s {
+                acc += col_dst[g_src] * p0_i[g_src];
+            }
+            bufs.scat_rates[c_dst * gc + c_src] = acc;
+        }
+    }
+
+    for (c, &(gs, ge)) in group_map.coarse_bounds.iter().enumerate() {
+        let (mut sum_p0, mut sum_st, mut sum_d0, mut sum_d0h, mut sum_nsf) =
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for g in gs..ge {
+            let idx = xs_base + g;
+            let p0 = p0_i[g];
+            sum_p0 += p0;
+            sum_st += xs.sig_t[idx] * p0;
+            sum_d0 += xs.d0[idx] * p0;
+            if cache.bz2 != 0.0 {
+                sum_d0h += xs.d0[idx] * p0h_i[g];
+            }
+            sum_nsf += prod[idx] * p0;
+        }
+
+        bufs.phi_c_raw[c * nc + i] = sum_p0;
+        let out_idx = i * gc + c;
+        if sum_p0 > flux_floor {
+            bufs.phi_c_pos[c * nc + i] = sum_p0;
+            bufs.sig_r_coarse[out_idx] = (sum_st - bufs.scat_rates[c * gc + c]) / sum_p0;
+            let d_val = sum_d0 / sum_p0;
+            bufs.d_coarse[out_idx] = if d_val > 0.0 && d_val.is_finite() {
+                d_val
+            } else {
+                xs.d0[xs_base + gs..xs_base + ge].iter().sum::<f64>() / usize_to_f64(ge - gs)
+            };
+            bufs.sig_bz_coarse[out_idx] = if cache.bz2 == 0.0 {
+                0.0
+            } else {
+                cache.bz2 * sum_d0h / sum_p0
+            };
+            bufs.nu_sig_f[out_idx] = sum_nsf / sum_p0;
+        } else {
+            let count_f = usize_to_f64(ge - gs);
+            let uw_st: f64 = xs.sig_t[xs_base + gs..xs_base + ge].iter().sum();
+            let uw_d0: f64 = xs.d0[xs_base + gs..xs_base + ge].iter().sum();
+            let uw_nsf: f64 = prod[xs_base + gs..xs_base + ge].iter().sum();
+            bufs.phi_c_pos[c * nc + i] = flux_floor;
+            bufs.sig_r_coarse[out_idx] = (uw_st - unw_cell[c * gc + c]) / count_f;
+            bufs.d_coarse[out_idx] = uw_d0 / count_f;
+            bufs.sig_bz_coarse[out_idx] = cache.bz2 * bufs.d_coarse[out_idx];
+            bufs.nu_sig_f[out_idx] = uw_nsf / count_f;
+        }
+    }
+
+    let s_base = i * gc * gc;
+    for c_dst in 0..gc {
+        for c_src in 0..gc {
+            if c_src == c_dst {
+                continue;
+            }
+            let (gs_s, ge_s) = group_map.coarse_bounds[c_src];
+            let val = if bufs.phi_c_raw[c_src * nc + i] > flux_floor {
+                bufs.scat_rates[c_dst * gc + c_src] / bufs.phi_c_raw[c_src * nc + i]
+            } else {
+                unw_cell[c_dst * gc + c_src] / usize_to_f64(ge_s - gs_s)
+            };
+            bufs.sig_s_offdiag[s_base + c_dst * gc + c_src] = val;
+            bufs.has_upscatter |= c_src > c_dst && val != 0.0;
+        }
+    }
+}
+
+#[inline]
+fn compute_interior_aj(
+    cache: &CmfdMeshCache,
+    bufs: &CellCollapseBuffers,
+    int_idx: usize,
+    iface: &InteriorFaceSlot,
+    gs: usize,
+    ge: usize,
+    face_j0: Option<&[f64]>,
+) -> f64 {
+    if let Some(j0) = face_j0 {
+        let nf = cache.n_faces;
+        let mut sum = 0.0_f64;
+        for g in gs..ge {
+            sum += iface.area * j0[g * nf + iface.f_idx];
+        }
+        return sum;
+    }
+    let ng = cache.n_groups;
+    let p0h = if bufs.p0h_cell.is_empty() {
+        &bufs.p0_cell
+    } else {
+        &bufs.p0h_cell
+    };
+    let p_own = &p0h[iface.owner * ng + gs..iface.owner * ng + ge];
+    let p_nei = &p0h[iface.neighbor * ng + gs..iface.neighbor * ng + ge];
+    let tau_f = &cache.fine_tau0_fm[int_idx * ng + gs..int_idx * ng + ge];
+    let (t4, t_rem) = tau_f.as_chunks::<4>();
+    let (o4, o_rem) = p_own.as_chunks::<4>();
+    let (n4, n_rem) = p_nei.as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for ((tc, oc), nc) in t4.iter().zip(o4).zip(n4) {
+        s0 += tc[0] * (oc[0] - nc[0]);
+        s1 += tc[1] * (oc[1] - nc[1]);
+        s2 += tc[2] * (oc[2] - nc[2]);
+        s3 += tc[3] * (oc[3] - nc[3]);
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for ((&t, &o), &n) in t_rem.iter().zip(o_rem).zip(n_rem) {
+        sum += t * (o - n);
+    }
+    sum
+}
+
+#[inline]
+fn compute_boundary_aj(
+    cache: &CmfdMeshCache,
+    bufs: &CellCollapseBuffers,
+    phi: &[f64],
+    bface: &BoundaryFaceSlot,
+    gs: usize,
+    ge: usize,
+    face_j0: Option<&[f64]>,
+) -> f64 {
+    if let Some(j0) = face_j0 {
+        let nf = cache.n_faces;
+        let mut sum = 0.0_f64;
+        for g in gs..ge {
+            sum += bface.area * j0[g * nf + bface.f_idx];
+        }
+        return sum;
+    }
+    let ng = cache.n_groups;
+    let nc = cache.n_cells;
+    let b_h = &cache.fine_bnd_h_fm[bface.bnd_idx * ng + gs..bface.bnd_idx * ng + ge];
+    let mut sum = 0.0_f64;
+    match cache.mode {
+        TransportMode::DiffusionP1 => {
+            let p_own = &bufs.p0_cell[bface.owner * ng + gs..bface.owner * ng + ge];
+            for k in 0..(ge - gs) {
+                sum += b_h[k][0] * p_own[k];
+            }
+        }
+        TransportMode::TransportSp3 => {
+            let p_own = &bufs.p0h_cell[bface.owner * ng + gs..bface.owner * ng + ge];
+            let dof_g = 2 * nc;
+            let p2_idx = 2 * bface.owner + 1;
+            for (k, g) in (gs..ge).enumerate() {
+                sum += b_h[k][0] * p_own[k] + b_h[k][1] * phi[g * dof_g + p2_idx];
+            }
+        }
+    }
+    bface.area * sum
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation per-coarse-group CSR matrix and face-coupling assembly helper"
+)]
+fn assemble_coarse_group_within_into(
+    cache: &CmfdMeshCache,
+    bufs: &CellCollapseBuffers,
     phi: &[f64],
     c: usize,
     gs_ge: (usize, usize),
     gc: usize,
     od_damping: f64,
     face_j0: Option<&[f64]>,
-    tau_faces: &mut [f64],
-    d_hat_faces: &mut [f64],
-    h_bnd_faces: &mut [f64],
-) -> Result<CsrMatrixF64, SolverErr> {
+    aj_int: &mut [f64],
+    values: &mut [f64],
+    mut face_diag_out: Option<(&mut [f64], &mut [f64], &mut [f64])>,
+) {
     let nc = cache.n_cells;
     let nf = cache.n_faces;
     let (gs, ge) = gs_ge;
-    let nc_u32 = usize_to_u32(nc)?;
-    let mut values = vec![0.0_f64; cache.indices.len()];
+    values.fill(0.0);
     let c_cell_off = c * nc;
     let c_face_off = c * nf;
 
     for (i, (&vol, &ds)) in cache.cell_volumes.iter().zip(&cache.diag_slots).enumerate() {
         let idx = i * gc + c;
-        values[ds] += vol * (cell_out.sig_r_coarse[idx] + cell_out.sig_bz_coarse[idx]);
+        values[ds] += vol * (bufs.sig_r_coarse[idx] + bufs.sig_bz_coarse[idx]);
+    }
+    let phi_c_slice = &bufs.phi_c_pos[c_cell_off..c_cell_off + nc];
+    let phi_max = phi_c_slice.iter().copied().fold(0.0_f64, f64::max);
+    let safe_phi_floor = (1.0e-10 * phi_max).max(1.0e-30);
+
+    let par_aj = face_j0.is_none() && cache.interior_faces.len() * (ge - gs) >= 131_072;
+    if par_aj {
+        let slabs = rayon::current_num_threads().clamp(2, 8);
+        let chunk = cache.interior_faces.len().div_ceil(slabs).max(256);
+        aj_int
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(blk, aj_c)| {
+                let start = blk * chunk;
+                for (loc, aj_out) in aj_c.iter_mut().enumerate() {
+                    let int_idx = start + loc;
+                    *aj_out = compute_interior_aj(
+                        cache,
+                        bufs,
+                        int_idx,
+                        &cache.interior_faces[int_idx],
+                        gs,
+                        ge,
+                        None,
+                    );
+                }
+            });
     }
 
-    let aj_faces = accumulate_coarse_face_currents(cache, phi, gs, ge, face_j0);
-    for (f_idx, &slot) in cache.faces.iter().enumerate() {
-        match slot {
-            CoarseFaceSlot::ZeroArea => {}
-            CoarseFaceSlot::Interior {
-                owner,
-                neighbor,
-                k_ii,
-                k_jj,
-                k_ij,
-                k_ji,
-                area,
-                d_own,
-                d_nei,
-            } => {
-                let phi_i = cell_out.phi_c_pos[c_cell_off + owner];
-                let phi_j = cell_out.phi_c_pos[c_cell_off + neighbor];
-                let d_i = cell_out.d_coarse[owner * gc + c];
-                let d_j = cell_out.d_coarse[neighbor * gc + c];
-                let h_f = d_own + d_nei;
-                let d_od_i = if od_damping > 0.0 {
-                    d_i + 0.25 * od_damping * h_f
-                } else {
-                    d_i
-                };
-                let d_od_j = if od_damping > 0.0 {
-                    d_j + 0.25 * od_damping * h_f
-                } else {
-                    d_j
-                };
-                let tau_c = area / (d_own / d_od_i + d_nei / d_od_j);
-                let d_hat = (tau_c * (phi_i - phi_j) - aj_faces[f_idx]) / (phi_i + phi_j);
+    for (int_idx, iface) in cache.interior_faces.iter().enumerate() {
+        let aj = if par_aj {
+            aj_int[int_idx]
+        } else {
+            compute_interior_aj(cache, bufs, int_idx, iface, gs, ge, face_j0)
+        };
+        let phi_i = bufs.phi_c_pos[c_cell_off + iface.owner];
+        let phi_j = bufs.phi_c_pos[c_cell_off + iface.neighbor];
+        let d_i = bufs.d_coarse[iface.owner * gc + c];
+        let d_j = bufs.d_coarse[iface.neighbor * gc + c];
+        let h_f = iface.d_own + iface.d_nei;
+        let d_od_i = if od_damping > 0.0 {
+            d_i + 0.25 * od_damping * h_f
+        } else {
+            d_i
+        };
+        let d_od_j = if od_damping > 0.0 {
+            d_j + 0.25 * od_damping * h_f
+        } else {
+            d_j
+        };
+        let tau_c = iface.area / (iface.d_own / d_od_i + iface.d_nei / d_od_j);
+        let raw_d_hat = (tau_c * (phi_i - phi_j) - aj) / (phi_i + phi_j);
+        let d_hat = if phi_i < safe_phi_floor || phi_j < safe_phi_floor {
+            raw_d_hat.clamp(-0.95 * tau_c, 0.95 * tau_c)
+        } else {
+            raw_d_hat
+        };
 
-                tau_faces[c_face_off + f_idx] = tau_c;
-                d_hat_faces[c_face_off + f_idx] = d_hat;
-                values[k_ii] += tau_c - d_hat;
-                values[k_jj] += tau_c + d_hat;
-                values[k_ij] -= tau_c + d_hat;
-                values[k_ji] -= tau_c - d_hat;
-            }
-            CoarseFaceSlot::Boundary {
-                owner, k_ii, area, ..
-            } => {
-                let phi_i = cell_out.phi_c_pos[c_cell_off + owner];
-                let ah_b = aj_faces[f_idx] / phi_i;
-                h_bnd_faces[c_face_off + f_idx] = ah_b / area;
-                values[k_ii] += ah_b;
-            }
+        if let Some((tau_faces, d_hat_faces, _)) = &mut face_diag_out {
+            tau_faces[c_face_off + iface.f_idx] = tau_c;
+            d_hat_faces[c_face_off + iface.f_idx] = d_hat;
         }
+        values[iface.k_ii] += tau_c - d_hat;
+        values[iface.k_jj] += tau_c + d_hat;
+        values[iface.k_ij] -= tau_c + d_hat;
+        values[iface.k_ji] -= tau_c - d_hat;
     }
 
-    Ok(CsrMatrixF64 {
-        n_rows: nc_u32,
-        n_cols: nc_u32,
-        indptr: cache.indptr.clone(),
-        indices: cache.indices.clone(),
-        values,
-    })
+    for bface in &cache.boundary_faces {
+        let aj = compute_boundary_aj(cache, bufs, phi, bface, gs, ge, face_j0);
+        let phi_i = bufs.phi_c_pos[c_cell_off + bface.owner];
+        let ah_b = if phi_i < safe_phi_floor {
+            let d_i = bufs.d_coarse[bface.owner * gc + c];
+            let h_diff = bface.area * (d_i / cache.cell_volumes[bface.owner].cbrt().max(1.0));
+            (aj / safe_phi_floor).clamp(0.0, 100.0 * h_diff.max(1.0))
+        } else {
+            aj / phi_i
+        };
+        if let Some((_, _, h_bnd_faces)) = &mut face_diag_out {
+            h_bnd_faces[c_face_off + bface.f_idx] = ah_b / bface.area;
+        }
+        values[bface.k_ii] += ah_b;
+    }
 }
 
 fn condense_with_cache(
@@ -1458,27 +2936,39 @@ fn condense_with_cache(
         )));
     }
 
-    let cell_out = collapse_cell_xs(cache, xs, phi, group_map, flux_floor);
+    let mut bufs = CellCollapseBuffers::new(nc, ng, gc, cache.mode);
+    collapse_cell_xs_into(cache, xs, phi, group_map, flux_floor, &mut bufs);
+
+    let nc_u32 = usize_to_u32(nc)?;
+    let nnz = cache.indices.len();
     let mut within_group = Vec::with_capacity(gc);
     let mut tau_faces = vec![0.0_f64; gc * nf];
     let mut d_hat_faces = vec![0.0_f64; gc * nf];
     let mut h_bnd_faces = vec![0.0_f64; gc * nf];
+    let mut aj_int = vec![0.0_f64; cache.interior_faces.len()];
 
     for (c, &gs_ge) in group_map.coarse_bounds.iter().enumerate() {
-        let mat = assemble_coarse_group_within(
+        let mut values = vec![0.0_f64; nnz];
+        assemble_coarse_group_within_into(
             cache,
-            &cell_out,
+            &bufs,
             phi,
             c,
             gs_ge,
             gc,
             od_damping,
             face_j0,
-            &mut tau_faces,
-            &mut d_hat_faces,
-            &mut h_bnd_faces,
-        )?;
-        within_group.push(mat);
+            &mut aj_int,
+            &mut values,
+            Some((&mut tau_faces, &mut d_hat_faces, &mut h_bnd_faces)),
+        );
+        within_group.push(CsrMatrixF64 {
+            n_rows: nc_u32,
+            n_cols: nc_u32,
+            indptr: cache.indptr.clone(),
+            indices: cache.indices.clone(),
+            values,
+        });
     }
 
     Ok(CoarseCmfdOperator {
@@ -1487,12 +2977,12 @@ fn condense_with_cache(
         cell_volumes: cache.cell_volumes.clone(),
         within_group,
         diag_slots: cache.diag_slots.clone(),
-        sig_r_coarse: cell_out.sig_r_coarse,
-        d_coarse: cell_out.d_coarse,
-        sig_s_offdiag: cell_out.sig_s_offdiag,
-        has_upscatter: cell_out.has_upscatter,
-        nu_sig_f: cell_out.nu_sig_f,
-        chi: cell_out.chi,
+        sig_r_coarse: bufs.sig_r_coarse,
+        d_coarse: bufs.d_coarse,
+        sig_s_offdiag: bufs.sig_s_offdiag,
+        has_upscatter: bufs.has_upscatter,
+        nu_sig_f: bufs.nu_sig_f,
+        chi: bufs.chi,
         tau_faces,
         d_hat_faces,
         h_bnd_faces,
@@ -1525,7 +3015,7 @@ pub fn condense_cmfd_operator_with_mode(
             group_map.n_fine, xs.n_groups
         )));
     }
-    let cache = CmfdMeshCache::build(mesh, xs, mode, group_map)?;
+    let cache = CmfdMeshCache::build(mesh, xs, mode, group_map, Direction::Forward)?;
     condense_with_cache(&cache, phi, xs, group_map, od_damping, flux_floor, face_j0)
 }
 
@@ -1577,13 +3067,16 @@ fn validate_eigen_tol(tol: &EigenTol) -> Result<(), SolverErr> {
     Ok(())
 }
 
-fn fine_eigen_residual(
+fn fine_eigen_residual_ws(
     op: &MultiGroupOperator,
+    dir: Direction,
     keff: f64,
     phi: &[f64],
     q: &[f64],
+    scalar_scratch: &mut Vec<f64>,
+    m_buf: &mut [f64],
 ) -> Result<f64, SolverErr> {
-    let m_phi = op.apply_m(phi)?;
+    dir.apply_m_into(op, phi, scalar_scratch, m_buf)?;
     let f_norm = dot(q, q).sqrt();
     if f_norm <= 1.0e-30 || !f_norm.is_finite() {
         return Err(SolverErr::NonConverged(
@@ -1591,7 +3084,7 @@ fn fine_eigen_residual(
         ));
     }
     let inv_k = 1.0 / keff;
-    let res_sq: f64 = m_phi
+    let res_sq: f64 = m_buf
         .iter()
         .zip(q)
         .map(|(&mi, &qi)| (mi - inv_k * qi).powi(2))
@@ -1692,9 +3185,53 @@ fn prolong_multiplicative(
     true
 }
 
+struct CmfdWorkspace {
+    phi_work: Vec<f64>,
+    q_work: Vec<f64>,
+    fine_rhs: Vec<f64>,
+    q_buf: Vec<f64>,
+    m_buf: Vec<f64>,
+    scalar_scratch: Vec<f64>,
+    sweep_ws: GroupSweepWorkspace,
+    aj_int: Vec<f64>,
+    within_values: Vec<Vec<f64>>,
+    cell_bufs: CellCollapseBuffers,
+    coarse_ws: CoarseSolveWorkspace,
+    /// Spatial aggregation state (`CmfdConfig::spatial_block >= 2`).
+    agg: Option<agg::AggState>,
+}
+
+impl CmfdWorkspace {
+    fn new(cache: &CmfdMeshCache, total_fine_dof: usize, gc: usize, gmres_restart: usize) -> Self {
+        let nc = cache.n_cells;
+        let ng = cache.n_groups;
+        let nnz = cache.indices.len();
+        Self {
+            phi_work: vec![0.0_f64; total_fine_dof],
+            q_work: vec![0.0_f64; total_fine_dof],
+            fine_rhs: vec![0.0_f64; total_fine_dof],
+            q_buf: vec![0.0_f64; total_fine_dof],
+            m_buf: vec![0.0_f64; total_fine_dof],
+            scalar_scratch: Vec::with_capacity(nc * ng),
+            sweep_ws: GroupSweepWorkspace::default(),
+            aj_int: vec![0.0_f64; cache.interior_faces.len()],
+            within_values: vec![vec![0.0_f64; nnz]; gc],
+            cell_bufs: CellCollapseBuffers::new(nc, ng, gc, cache.mode),
+            coarse_ws: CoarseSolveWorkspace::new(nc, gc, nnz, gmres_restart),
+            agg: None,
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal CMFD start helper threading direction, sweep counters and the warm start"
+)]
 fn initialize_cmfd_state(
     op: &MultiGroupOperator,
+    dir: Direction,
     eigen_cfg: &EigenConfig,
+    init_sweeps: usize,
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
     fine_sweeps: &mut usize,
@@ -1709,7 +3246,7 @@ fn initialize_cmfd_state(
         && k0 > 0.0
     {
         let mut phi = phi0.0.clone();
-        let mut q = op.apply_f(&phi)?;
+        let mut q = dir.apply_f(op, &phi)?;
         let q_norm = dot(&q, &q).sqrt();
         if q_norm > 1.0e-30 && q_norm.is_finite() {
             for v in &mut phi {
@@ -1734,7 +3271,7 @@ fn initialize_cmfd_state(
             }
         }
     }
-    let mut q = op.apply_f(&phi)?;
+    let mut q = dir.apply_f(op, &phi)?;
     let q0_norm = dot(&q, &q).sqrt();
     if q0_norm <= 1.0e-30 || !q0_norm.is_finite() {
         return Err(SolverErr::InvalidInput(
@@ -1748,17 +3285,35 @@ fn initialize_cmfd_state(
         *v /= q0_norm;
     }
 
-    // One initial fine sweep establishes physical face currents before the first CMFD solve.
-    let init_tol = eisenstat_walker_tol(1.0, tol.inner_floor);
-    let mut phi_init = op.solve_m_inv(
-        &q,
-        init_tol,
+    // `init_sweeps` fine power sweeps establish physical face currents before the first CMFD
+    // solve; the last one also yields the starting Rayleigh quotient.
+    let inner_cfg = (
+        eisenstat_walker_tol(1.0, tol.inner_floor),
         eigen_cfg.allow_upscatter,
         eigen_cfg.max_inner,
-        Some(&phi),
-    )?;
+    );
+    let mut sweep_ws = GroupSweepWorkspace::default();
+    for _ in 1..init_sweeps.max(1) {
+        dir.sweep_into(op, &q, inner_cfg, Some(&phi), &mut sweep_ws)?;
+        *fine_sweeps += 1;
+        let q_new = dir.apply_f(op, &sweep_ws.x)?;
+        let qn = dot(&q_new, &q_new).sqrt();
+        if qn <= 1.0e-30 || !qn.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "fission source vanished during a CMFD start sweep".to_string(),
+            ));
+        }
+        for (dst, &src) in phi.iter_mut().zip(&sweep_ws.x) {
+            *dst = src / qn;
+        }
+        for (dst, &src) in q.iter_mut().zip(&q_new) {
+            *dst = src / qn;
+        }
+    }
+    dir.sweep_into(op, &q, inner_cfg, Some(&phi), &mut sweep_ws)?;
     *fine_sweeps += 1;
-    let mut q_init = op.apply_f(&phi_init)?;
+    let mut phi_init = sweep_ws.x;
+    let mut q_init = dir.apply_f(op, &phi_init)?;
     let qq_t = dot(&q, &q_init);
     let qq = dot(&q, &q);
     if qq_t <= 0.0 || !qq_t.is_finite() {
@@ -1778,112 +3333,162 @@ fn initialize_cmfd_state(
     Ok((phi_init, q_init, k0))
 }
 
-fn run_fine_sweeps(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation fine-group sweep helper reusing workspace buffers"
+)]
+fn run_fine_sweeps_ws(
     op: &MultiGroupOperator,
+    dir: Direction,
     eigen_cfg: &EigenConfig,
     n_sweeps: usize,
     inner_tol: f64,
-    phi: &mut Vec<f64>,
-    q: &mut Vec<f64>,
+    phi: &mut [f64],
+    q: &mut [f64],
+    ws: &mut CmfdWorkspace,
     k_est: &mut f64,
 ) -> Result<(), SolverErr> {
+    let total = phi.len();
     for _ in 0..n_sweeps.max(1) {
         let inv_k = 1.0 / *k_est;
-        let rhs: Vec<f64> = q.iter().map(|&qi| inv_k * qi).collect();
-        let mut phi_new = op.solve_m_inv(
-            &rhs,
-            inner_tol,
-            eigen_cfg.allow_upscatter,
-            eigen_cfg.max_inner,
+        for (dst, &qi) in ws.fine_rhs.iter_mut().zip(q.iter()) {
+            *dst = inv_k * qi;
+        }
+        dir.sweep_into(
+            op,
+            &ws.fine_rhs,
+            (inner_tol, eigen_cfg.allow_upscatter, eigen_cfg.max_inner),
             Some(phi),
+            &mut ws.sweep_ws,
         )?;
-        let mut q_new = op.apply_f(&phi_new)?;
+        let phi_new = &ws.sweep_ws.x[..total];
+        dir.apply_f_into(op, phi_new, &mut ws.scalar_scratch, &mut ws.q_buf)?;
         let qq = dot(q, q);
-        let qq_t = dot(q, &q_new);
+        let qq_t = dot(q, &ws.q_buf);
         if qq_t <= 0.0 || !qq_t.is_finite() {
             return Err(SolverErr::NonConverged(
                 "fine-group sweep produced non-positive Rayleigh quotient".to_string(),
             ));
         }
         *k_est *= qq_t / qq;
-        let qn = dot(&q_new, &q_new).sqrt();
+        let qn = dot(&ws.q_buf, &ws.q_buf).sqrt();
         if qn <= 1.0e-30 || !qn.is_finite() {
             return Err(SolverErr::NonConverged(
                 "fission source norm collapsed during CMFD fine sweep".to_string(),
             ));
         }
-        for v in &mut phi_new {
-            *v /= qn;
+        let inv_qn = 1.0 / qn;
+        for (dst, &src) in phi.iter_mut().zip(phi_new) {
+            *dst = src * inv_qn;
         }
-        for v in &mut q_new {
-            *v /= qn;
+        for (dst, &src) in q.iter_mut().zip(&ws.q_buf) {
+            *dst = src * inv_qn;
         }
-        *phi = phi_new;
-        *q = q_new;
     }
     Ok(())
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal coarse CMFD step and multiplicative prolongation helper"
+    reason = "internal zero-allocation coarse CMFD step and multiplicative prolongation helper"
 )]
-fn apply_cmfd_coarse_step(
+fn apply_cmfd_coarse_step_ws(
     cache: &CmfdMeshCache,
     xs: &MacroXsField,
     op: &MultiGroupOperator,
     group_map: &CoarseGroupMap,
     cmfd_cfg: &CmfdConfig,
     coarse_tol: f64,
+    coarse_max_outer: usize,
     omega: f64,
     k: f64,
     phi: &[f64],
-    q: &[f64],
-) -> Result<(f64, Vec<f64>, Vec<f64>), SolverErr> {
-    let coarse_op = condense_with_cache(
+    ws: &mut CmfdWorkspace,
+) -> (f64, bool) {
+    let nc = cache.n_cells;
+    let gc = group_map.n_coarse;
+    collapse_cell_xs_into(
         cache,
-        phi,
         xs,
+        phi,
         group_map,
-        cmfd_cfg.od_damping,
         cmfd_cfg.flux_floor,
-        None,
-    )?;
-    let phi_c_old = condense_coarse_flux(op.mode, op.n_cells, group_map, phi)?;
-    let mut phi_work = phi.to_vec();
-    if let Ok((k_c, phi_c_new, _)) = coarse_op.solve_eigenvalue(
+        &mut ws.cell_bufs,
+    );
+    if let Some(state) = ws.agg.as_mut() {
+        ws.phi_work.copy_from_slice(phi);
+        return agg::apply_agg_coarse_step(
+            state,
+            cache,
+            &ws.cell_bufs,
+            op,
+            group_map,
+            cmfd_cfg,
+            (coarse_tol, coarse_max_outer),
+            (omega, k),
+            phi,
+            &mut ws.phi_work,
+        );
+    }
+    for (c, &gs_ge) in group_map.coarse_bounds.iter().enumerate() {
+        assemble_coarse_group_within_into(
+            cache,
+            &ws.cell_bufs,
+            phi,
+            c,
+            gs_ge,
+            gc,
+            cmfd_cfg.od_damping,
+            None,
+            &mut ws.aj_int,
+            &mut ws.within_values[c],
+            None,
+        );
+    }
+
+    let view = CoarseOpView {
+        n_cells: nc,
+        n_coarse: gc,
+        indptr: &cache.indptr,
+        indices: &cache.indices,
+        diag_slots: &cache.diag_slots,
+        plan: &cache.ilu_plan,
+        cell_volumes: &cache.cell_volumes,
+        within: CoarseWithin::Slices(&ws.within_values),
+        sig_s_offdiag: &ws.cell_bufs.sig_s_offdiag,
+        has_upscatter: ws.cell_bufs.has_upscatter,
+        nu_sig_f: &ws.cell_bufs.nu_sig_f,
+        chi: &ws.cell_bufs.chi,
+    };
+
+    ws.phi_work.copy_from_slice(phi);
+    if let Ok((k_c, _)) = solve_coarse_eigenvalue_ws(
+        &view,
         k,
-        &phi_c_old,
+        &ws.cell_bufs.phi_c_raw,
         coarse_tol,
-        cmfd_cfg.coarse_max_outer,
+        coarse_max_outer,
+        true,
         cmfd_cfg.coarse_max_inner,
         cmfd_cfg.coarse_gmres_restart,
+        &mut ws.coarse_ws,
     ) && prolong_multiplicative(
         op,
         group_map,
-        &phi_c_old,
-        &phi_c_new,
+        &ws.cell_bufs.phi_c_raw,
+        &ws.coarse_ws.c_phi[..gc * nc],
         cmfd_cfg,
         omega,
-        &mut phi_work,
+        &mut ws.phi_work,
     ) {
-        let mut q_work = op.apply_f(&phi_work)?;
-        let qn = dot(&q_work, &q_work).sqrt();
-        if qn > 1.0e-30 && qn.is_finite() {
-            for v in &mut phi_work {
-                *v /= qn;
-            }
-            for v in &mut q_work {
-                *v /= qn;
-            }
-            return Ok((k_c, phi_work, q_work));
-        }
+        return (k_c, true);
     }
-    Ok((k, phi.to_vec(), q.to_vec()))
+    (k, false)
 }
 
 fn wielandt_fallback_solution(
     op: &MultiGroupOperator,
+    (dir, keff_fwd): (Direction, Option<f64>),
     eigen_cfg: &EigenConfig,
     tol: &EigenTol,
     best_phi: Vec<f64>,
@@ -1893,7 +3498,11 @@ fn wielandt_fallback_solution(
     let (cmfd_cycles, fine_sweeps, cmfd_wall_ns, mut fine_wall_ns) = counts;
     let t_fb = Instant::now();
     let fb_solver = FvmNeutronicsSolver::new(op.mode, *eigen_cfg);
-    let sol = fb_solver.solve_eigenvalue_with_guess(op, tol, Some((&FluxVec(best_phi), best_k)))?;
+    let guess = Some((&FluxVec(best_phi), best_k));
+    let sol = match dir {
+        Direction::Forward => fb_solver.solve_eigenvalue_with_guess(op, tol, guess)?,
+        Direction::Adjoint => fb_solver.solve_adjoint_with_guess(op, keff_fwd, tol, guess)?,
+    };
     fine_wall_ns = fine_wall_ns.saturating_add(elapsed_ns(t_fb));
     Ok(CmfdEigenSolution {
         solution: sol,
@@ -1956,12 +3565,17 @@ struct CmfdCycleState {
     q: Vec<f64>,
     k: f64,
     outer_rel: f64,
+    /// Prolongation relaxation `2^-omega_level` (`C28` ladder, `omega_level <= 3`).
     omega: f64,
+    omega_level: u8,
+    inner_tighten: f64,
     prev_dq: f64,
     stall_count: usize,
     best_k: f64,
     best_phi: Vec<f64>,
     best_dq: f64,
+    /// `cmfd_cycles` at the last `best_dq` improvement (no-progress fallback trigger).
+    best_cycle: usize,
     cmfd_cycles: usize,
     fine_sweeps: usize,
     cmfd_wall_ns: u64,
@@ -1970,7 +3584,61 @@ struct CmfdCycleState {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal single CMFD cycle execution helper"
+    reason = "internal single CMFD cycle execution helper reusing workspace"
+)]
+fn coarse_adaptive_schedule(
+    outer_rel: f64,
+    fiss_tol: f64,
+    configured_max_outer: usize,
+) -> (f64, usize) {
+    let min_coarse_tol = (fiss_tol * 0.05).min(1.0e-3);
+    if outer_rel > 1.0e-3 {
+        let ct = (outer_rel * 0.1).clamp(min_coarse_tol, 1.0e-3);
+        let cap = if outer_rel > 1.0e-1 {
+            8_usize
+        } else if outer_rel > 1.0e-2 {
+            10_usize
+        } else {
+            12_usize
+        };
+        (ct, cap.min(configured_max_outer.max(1)))
+    } else {
+        let ct = (outer_rel * 0.05).clamp(min_coarse_tol, 1.0e-4);
+        (ct, configured_max_outer.max(1))
+    }
+}
+
+fn update_prolonged_fission_source(
+    op: &MultiGroupOperator,
+    dir: Direction,
+    k_est: &mut f64,
+    prolonged: bool,
+    st: &CmfdCycleState,
+    ws: &mut CmfdWorkspace,
+) -> Result<(), SolverErr> {
+    if prolonged {
+        dir.apply_f_into(op, &ws.phi_work, &mut ws.scalar_scratch, &mut ws.q_buf)?;
+        let qn = dot(&ws.q_buf, &ws.q_buf).sqrt();
+        if qn > 1.0e-30 && qn.is_finite() {
+            let inv_qn = 1.0 / qn;
+            for v in &mut ws.phi_work {
+                *v *= inv_qn;
+            }
+            for (dst, &src) in ws.q_work.iter_mut().zip(&ws.q_buf) {
+                *dst = src * inv_qn;
+            }
+            return Ok(());
+        }
+        *k_est = st.k;
+    }
+    ws.phi_work.copy_from_slice(&st.phi);
+    ws.q_work.copy_from_slice(&st.q);
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal CMFD outer cycle step taking workspace and cycle state"
 )]
 fn run_one_cmfd_cycle(
     cache: &CmfdMeshCache,
@@ -1982,46 +3650,90 @@ fn run_one_cmfd_cycle(
     tol: &EigenTol,
     cycle: usize,
     st: &mut CmfdCycleState,
+    ws: &mut CmfdWorkspace,
 ) -> Result<Option<CmfdEigenSolution>, SolverErr> {
     let t_cmfd = Instant::now();
-    let coarse_tol = (st.outer_rel * 0.05).clamp(tol.inner_floor.min(1.0e-11), 1.0e-4);
-    let (mut k_est, mut phi_work, mut q_work) = apply_cmfd_coarse_step(
-        cache, xs, op, group_map, cmfd_cfg, coarse_tol, st.omega, st.k, &st.phi, &st.q,
-    )?;
+    let (coarse_tol, coarse_max_outer) =
+        coarse_adaptive_schedule(st.outer_rel, tol.fiss_tol, cmfd_cfg.coarse_max_outer);
+
+    let (mut k_est, prolonged) = apply_cmfd_coarse_step_ws(
+        cache,
+        xs,
+        op,
+        group_map,
+        cmfd_cfg,
+        coarse_tol,
+        coarse_max_outer,
+        st.omega,
+        st.k,
+        &st.phi,
+        ws,
+    );
     st.cmfd_wall_ns = st.cmfd_wall_ns.saturating_add(elapsed_ns(t_cmfd));
     st.cmfd_cycles += 1;
 
+    let dir = cache.direction();
     let t_fine = Instant::now();
-    let inner_tol = (0.02 * st.outer_rel).clamp(tol.inner_floor, 1.0e-3);
-    run_fine_sweeps(
+    update_prolonged_fission_source(op, dir, &mut k_est, prolonged, st, ws)?;
+    // Never below `1e-13`: the within-group PCG cannot certify a tighter relative residual on large
+    // meshes (the Wielandt Eisenstat-Walker forcing uses the same floor in Verification Mode).
+    let eff_inner_floor = (tol.inner_floor.min(1.0e-3) * st.inner_tighten).max(1.0e-13);
+    let inner_tol = if st.outer_rel > 1.0e-3 {
+        (0.05 * st.outer_rel).clamp(eff_inner_floor, 5.0e-3)
+    } else {
+        (0.02 * st.outer_rel * st.inner_tighten).clamp(eff_inner_floor, 1.0e-3)
+    };
+    let mut phi_work = std::mem::take(&mut ws.phi_work);
+    let mut q_work = std::mem::take(&mut ws.q_work);
+    run_fine_sweeps_ws(
         op,
+        dir,
         eigen_cfg,
         cmfd_cfg.fine_sweeps_per_cycle,
         inner_tol,
         &mut phi_work,
         &mut q_work,
+        ws,
         &mut k_est,
     )?;
+    ws.phi_work = phi_work;
+    ws.q_work = q_work;
     st.fine_sweeps += cmfd_cfg.fine_sweeps_per_cycle;
 
     let dk = (k_est - st.k).abs();
-    let (dphi, dq) = step_deltas(&phi_work, &st.phi, &q_work, &st.q);
+    let (dphi, dq) = step_deltas(&ws.phi_work, &st.phi, &ws.q_work, &st.q);
 
     st.k = k_est;
-    st.phi = phi_work;
-    st.q = q_work;
+    std::mem::swap(&mut st.phi, &mut ws.phi_work);
+    std::mem::swap(&mut st.q, &mut ws.q_work);
     st.outer_rel = dq.max(dphi);
 
     if dq < st.best_dq {
         st.best_dq = dq;
         st.best_k = st.k;
-        st.best_phi.clone_from(&st.phi);
+        st.best_phi.copy_from_slice(&st.phi);
+        st.best_cycle = st.cmfd_cycles;
     }
 
-    if dk < tol.k_tol && dphi < tol.flux_tol && dq < tol.fiss_tol {
-        let res = fine_eigen_residual(op, st.k, &st.phi, &st.q)?;
+    // Converged only on a cycle that applied the full prolongation (`C28`): right after a damped
+    // (`omega < 1`) cycle of an alternating iteration the step is small while the error the next
+    // full step exposes is not (`919`-hexagon `Hex1`: flux `L2` error `1.9e-8` vs `5e-9`).
+    if damping_accepts_convergence(st.omega_level)
+        && dk < tol.k_tol
+        && dphi < tol.flux_tol
+        && dq < tol.fiss_tol
+    {
+        let res = fine_eigen_residual_ws(
+            op,
+            dir,
+            st.k,
+            &st.phi,
+            &st.q,
+            &mut ws.scalar_scratch,
+            &mut ws.m_buf,
+        )?;
         st.fine_wall_ns = st.fine_wall_ns.saturating_add(elapsed_ns(t_fine));
-        if res < tol.fiss_tol {
+        if res < tol.fiss_tol.max(CMFD_RESIDUAL_FLOOR) {
             canonicalize_sign(op, &mut st.phi);
             return Ok(Some(CmfdEigenSolution {
                 solution: EigenSolution {
@@ -2036,26 +3748,43 @@ fn run_one_cmfd_cycle(
                 fine_wall_ns: st.fine_wall_ns,
             }));
         }
+        st.inner_tighten = (st.inner_tighten * 0.1).max(1.0e-3);
         st.outer_rel = res.min(st.outer_rel);
     } else {
         st.fine_wall_ns = st.fine_wall_ns.saturating_add(elapsed_ns(t_fine));
     }
 
-    if cycle >= 1 && dq > 2.5 * st.prev_dq {
+    // `C28` damping ladder: a spike halves `omega` (floor `1/8`), every other cycle doubles it back
+    // (cap `1`). A halving that persisted kept `919`-hexagon `Hex1` 1G-CMFD at `omega = 0.5` for 73
+    // of its 82 cycles (contraction `0.83`); restoring alternates `1 / 0.5` there (42 cycles).
+    let spike = cycle >= 1 && dq > 2.5 * st.prev_dq && dq > 10.0 * tol.fiss_tol;
+    if spike {
         st.stall_count += 1;
-        st.omega = (st.omega * 0.5).max(0.125);
     } else {
         st.stall_count = 0;
     }
+    st.omega_level = damping_level_next(st.omega_level, spike);
+    st.omega = damping_omega(st.omega_level);
     st.prev_dq = dq;
     Ok(None)
 }
 
+/// Smallest certifiable fine eigen-residual: the Wielandt acceptance floor
+/// (`10 * max(fiss_tol, 1e-12)` at Verification Mode `fiss_tol = 1e-12`), below which the residual
+/// of a converged eigenpair is round-off on `O(1e5)`-cell meshes.
+const CMFD_RESIDUAL_FLOOR: f64 = 1.0e-11;
+
+/// Cycles without a new best fission-source change after which a CMFD solve hands over to the
+/// Wielandt fallback (restored prolongation can alternate without ever reaching 3 stalls in a row).
+const CMFD_NO_PROGRESS_CYCLES: usize = 12;
+
 /// Solves the multi-group `SP3` or `P1` forward eigenvalue problem using 1-group or 2-group `odCMFD`
 /// acceleration alternating with `1..2` fine-group Gauss-Seidel transport sweeps.
 ///
-/// Guarantees exact fixed-point preservation (`||M Phi - (1/k) F Phi||_2 / ||F Phi||_2 < tol.fiss_tol`
-/// and `|Delta k| < tol.k_tol`), with under-relaxation and Wielandt fallback if CMFD stalls.
+/// Guarantees exact fixed-point preservation (`||M Phi - (1/k) F Phi||_2 / ||F Phi||_2 <
+/// max(tol.fiss_tol, 1e-11)` and `|Delta k| < tol.k_tol`), with under-relaxation and Wielandt
+/// fallback if CMFD stalls. With `CmfdConfig::spatial_block >= 2` the coarse problem lives on
+/// aggregated nodes (same fixed point, far smaller coarse solves).
 ///
 /// # Errors
 /// Returns [`SolverErr`] if inputs fail validation, core is non-fissile, or convergence is not achieved.
@@ -2068,15 +3797,131 @@ pub fn solve_eigenvalue_cmfd(
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
 ) -> Result<CmfdEigenSolution, SolverErr> {
+    let problem = CmfdProblem {
+        mesh,
+        xs,
+        op,
+        dir: Direction::Forward,
+        keff_fwd: None,
+    };
+    solve_cmfd_impl(&problem, eigen_cfg, cmfd_cfg, tol, guess)
+}
+
+/// Solves the discrete algebraic adjoint `M^T phi* = (1/k) F^T phi*` with the same `odCMFD`
+/// machinery, run on the transposed problem (adjoint group sweeps, `F^T` sources, coarse tables
+/// collapsed from `S_0^T` with `chi` and `nu_sig_f` swapped; see [`Direction`]).
+///
+/// The fixed point is the exact discrete adjoint of [`FvmNeutronicsSolver::solve_adjoint_with_guess`]:
+/// acceptance needs `||M^T phi* - (1/k) F^T phi*||_2 / ||F^T phi*||_2 < max(fiss_tol, 1e-11)` at the
+/// adjoint's tightened tolerances, and `|k* - keff_fwd| < min(10 k_tol, 1e-7)` when `keff_fwd` is
+/// given. Operators whose within-group blocks are not self-adjoint (the face currents the coarse
+/// problem matches would then differ from the rows of `M^T`) go straight to the Wielandt adjoint.
+///
+/// # Errors
+/// Returns [`SolverErr`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors solve_eigenvalue_cmfd plus the forward eigenvalue gate"
+)]
+pub fn solve_adjoint_cmfd(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    keff_fwd: Option<f64>,
+    guess: Option<(&FluxVec, f64)>,
+) -> Result<CmfdEigenSolution, SolverErr> {
+    validate_eigen_tol(tol)?;
+    let eff_tol = EigenTol {
+        k_tol: tol.k_tol.min(1.0e-9),
+        flux_tol: tol.flux_tol.min(1.0e-8),
+        fiss_tol: tol.fiss_tol.min(1.0e-9),
+        inner_floor: tol.inner_floor.min(1.0e-11),
+    };
+    if !op.within_group_self_adjoint()? {
+        let t0 = Instant::now();
+        let sol = FvmNeutronicsSolver::new(op.mode, *eigen_cfg)
+            .solve_adjoint_with_guess(op, keff_fwd, tol, guess)?;
+        return Ok(CmfdEigenSolution {
+            solution: sol,
+            cmfd_cycles: 0,
+            fine_sweeps: 0,
+            cmfd_wall_ns: 0,
+            fine_wall_ns: elapsed_ns(t0),
+        });
+    }
+    let problem = CmfdProblem {
+        mesh,
+        xs,
+        op,
+        dir: Direction::Adjoint,
+        keff_fwd,
+    };
+    let sol = solve_cmfd_impl(&problem, eigen_cfg, cmfd_cfg, &eff_tol, guess)?;
+    let k_gate = (tol.k_tol * 10.0).min(1.0e-7);
+    if let Some(kf) = keff_fwd
+        && (sol.solution.keff - kf).abs() >= k_gate
+    {
+        return Err(SolverErr::NonConverged(format!(
+            "CMFD discrete adjoint eigenvalue mismatch: k_adj={} vs k_fwd={kf} (gate={k_gate})",
+            sol.solution.keff
+        )));
+    }
+    Ok(sol)
+}
+
+/// The eigenproblem one CMFD solve works on.
+struct CmfdProblem<'a> {
+    mesh: &'a dyn GeometryEngine,
+    xs: &'a MacroXsField,
+    op: &'a MultiGroupOperator,
+    dir: Direction,
+    /// Forward eigenvalue passed on to the adjoint Wielandt fallback's gate.
+    keff_fwd: Option<f64>,
+}
+
+fn solve_cmfd_impl(
+    problem: &CmfdProblem<'_>,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    guess: Option<(&FluxVec, f64)>,
+) -> Result<CmfdEigenSolution, SolverErr> {
+    let &CmfdProblem {
+        mesh,
+        xs,
+        op,
+        dir,
+        keff_fwd,
+    } = problem;
     validate_cmfd_inputs(xs, op, eigen_cfg, cmfd_cfg, tol)?;
     let group_map = CoarseGroupMap::build(op.n_groups, cmfd_cfg.group_mode)?;
-    let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map)?;
+    let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir)?;
+    let mut ws = CmfdWorkspace::new(
+        &cache,
+        op.total_dof(),
+        group_map.n_coarse,
+        cmfd_cfg.coarse_gmres_restart,
+    );
+    if cmfd_cfg.spatial_block > 1 {
+        ws.agg = Some(agg::AggState::build(
+            mesh,
+            &cache,
+            group_map.n_coarse,
+            cmfd_cfg.spatial_block,
+            cmfd_cfg.coarse_gmres_restart,
+        )?);
+    }
 
     let mut fine_sweeps = 0_usize;
     let mut fine_wall_ns = 0_u64;
     let (phi, q, k) = initialize_cmfd_state(
         op,
+        dir,
         eigen_cfg,
+        cmfd_cfg.init_sweeps,
         tol,
         guess,
         &mut fine_sweeps,
@@ -2090,10 +3935,13 @@ pub fn solve_eigenvalue_cmfd(
         q,
         k,
         outer_rel: 1.0,
-        omega: 1.0,
+        omega: damping_omega(0),
+        omega_level: 0,
+        inner_tighten: 1.0,
         prev_dq: f64::INFINITY,
         stall_count: 0,
         best_dq: f64::INFINITY,
+        best_cycle: 0,
         cmfd_cycles: 0,
         fine_sweeps,
         cmfd_wall_ns: 0,
@@ -2102,13 +3950,15 @@ pub fn solve_eigenvalue_cmfd(
 
     for cycle in 0..cmfd_cfg.max_cycles {
         if let Some(sol) = run_one_cmfd_cycle(
-            &cache, xs, op, &group_map, eigen_cfg, cmfd_cfg, tol, cycle, &mut st,
+            &cache, xs, op, &group_map, eigen_cfg, cmfd_cfg, tol, cycle, &mut st, &mut ws,
         )? {
             return Ok(sol);
         }
-        if cmfd_cfg.allow_wielandt_fallback && st.stall_count >= 3 {
+        let no_progress = st.cmfd_cycles >= st.best_cycle + CMFD_NO_PROGRESS_CYCLES;
+        if cmfd_cfg.allow_wielandt_fallback && (st.stall_count >= 3 || no_progress) {
             return wielandt_fallback_solution(
                 op,
+                (dir, keff_fwd),
                 eigen_cfg,
                 tol,
                 st.best_phi,
@@ -2126,6 +3976,7 @@ pub fn solve_eigenvalue_cmfd(
     if cmfd_cfg.allow_wielandt_fallback {
         return wielandt_fallback_solution(
             op,
+            (dir, keff_fwd),
             eigen_cfg,
             tol,
             st.best_phi,

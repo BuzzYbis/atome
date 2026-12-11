@@ -1,0 +1,146 @@
+//! Creusot-verified batched GPU buffer layout `[group][cell][comp][replica]` (Milestone 8c,
+//! `C21`, proved ahead of M8b/M8c).
+//!
+//! Multigroup flux vectors of `B` simultaneous core replicas (`B = 1` for the M8b single-core
+//! solver, `B <= 64` for the M8c warp-batched ensembles) are stored replica-fastest, so the `B`
+//! lanes of a warp load adjacent words. `C21` proves:
+//! 1. [`batch_total`] returns the exact element count `G * N * K * B` or `None` (zero
+//!    dimension, `B > 64`, or `usize` overflow);
+//! 2. [`batch_offset`] returns `((g * N + c) * K + k) * B + r`, strictly below the total, for
+//!    every in-range coordinate, so no address computation can overflow or leave the buffer;
+//! 3. [`batch_decode`] inverts it (mixed-radix bijection between coordinates and offsets).
+
+use creusot_std::prelude::*;
+
+/// Largest supported replica batch width (two warps of 32 lanes).
+pub const MAX_BATCH: usize = 64;
+
+/// Proves the mixed-radix step bound `x * y_n + y < x_n * y_n` for `0 <= x < x_n`, `0 <= y < y_n`.
+#[logic]
+#[requires(0 <= x && x < x_n && 0 <= y && y < y_n)]
+#[ensures(x * y_n + y < x_n * y_n)]
+#[ensures(0 <= x * y_n + y)]
+pub fn radix_step_bound(x: Int, x_n: Int, y: Int, y_n: Int) {}
+
+/// Proves `x <= x * y` for `x >= 0` and `y >= 1` (a product never shrinks below a factor).
+#[logic]
+#[requires(0 <= x && 1 <= y)]
+#[ensures(x <= x * y)]
+pub fn mul_ge_factor(x: Int, y: Int) {}
+
+/// Exact element count `n_groups * n_cells * n_comp * batch`, or `None` when a dimension is
+/// zero, `batch > MAX_BATCH`, or the product overflows `usize`.
+#[ensures(match result {
+    Some(t) => n_groups@ > 0 && n_cells@ > 0 && n_comp@ > 0 && batch@ > 0
+        && batch@ <= MAX_BATCH@
+        && t@ == n_groups@ * n_cells@ * n_comp@ * batch@,
+    None => n_groups@ == 0 || n_cells@ == 0 || n_comp@ == 0 || batch@ == 0
+        || batch@ > MAX_BATCH@
+        || n_groups@ * n_cells@ * n_comp@ * batch@ > usize::MAX@,
+})]
+#[must_use]
+pub fn batch_total(n_groups: usize, n_cells: usize, n_comp: usize, batch: usize) -> Option<usize> {
+    if n_groups == 0 || n_cells == 0 || n_comp == 0 || batch == 0 || batch > MAX_BATCH {
+        return None;
+    }
+    let gc = n_groups.checked_mul(n_cells)?;
+    let gck = gc.checked_mul(n_comp)?;
+    gck.checked_mul(batch)
+}
+
+/// Offset `((g * n_cells + c) * n_comp + k) * batch + r` of an in-range coordinate, or `None`
+/// when a coordinate is out of range or the layout itself is invalid (see [`batch_total`]).
+#[ensures(match result {
+    Some(v) => g@ < n_groups@ && c@ < n_cells@ && k@ < n_comp@ && r@ < batch@
+        && batch@ <= MAX_BATCH@
+        && v@ == ((g@ * n_cells@ + c@) * n_comp@ + k@) * batch@ + r@
+        && v@ < n_groups@ * n_cells@ * n_comp@ * batch@,
+    None => true,
+})]
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "four extents and four coordinates of one layout"
+)]
+pub fn batch_offset(
+    n_groups: usize,
+    n_cells: usize,
+    n_comp: usize,
+    batch: usize,
+    g: usize,
+    c: usize,
+    k: usize,
+    r: usize,
+) -> Option<usize> {
+    let _total = batch_total(n_groups, n_cells, n_comp, batch)?;
+    if g >= n_groups || c >= n_cells || k >= n_comp || r >= batch {
+        return None;
+    }
+    let _ = snapshot! { mul_ge_factor(n_groups@ * n_cells@, n_comp@) };
+    let _ = snapshot! { mul_ge_factor(n_groups@ * n_cells@ * n_comp@, batch@) };
+    let _ = snapshot! { mul_ge_factor(g@, n_cells@) };
+    let _ = snapshot! { radix_step_bound(g@, n_groups@, c@, n_cells@) };
+    let _ = snapshot! { radix_step_bound(g@ * n_cells@ + c@, n_groups@ * n_cells@, k@, n_comp@) };
+    let _ = snapshot! {
+        radix_step_bound(
+            (g@ * n_cells@ + c@) * n_comp@ + k@,
+            n_groups@ * n_cells@ * n_comp@,
+            r@,
+            batch@,
+        )
+    };
+    let col = g * n_cells + c;
+    let lane_row = col * n_comp + k;
+    Some(lane_row * batch + r)
+}
+
+/// Inverse of [`batch_offset`]: the coordinate `(g, c, k, r)` of offset `idx`.
+#[requires(n_cells@ > 0 && n_comp@ > 0 && batch@ > 0)]
+#[ensures(result.1@ < n_cells@ && result.2@ < n_comp@ && result.3@ < batch@)]
+#[ensures(((result.0@ * n_cells@ + result.1@) * n_comp@ + result.2@) * batch@ + result.3@ == idx@)]
+#[must_use]
+pub fn batch_decode(
+    idx: usize,
+    n_cells: usize,
+    n_comp: usize,
+    batch: usize,
+) -> (usize, usize, usize, usize) {
+    let r = idx % batch;
+    let lane_row = idx / batch;
+    let k = lane_row % n_comp;
+    let col = lane_row / n_comp;
+    let c = col % n_cells;
+    let g = col / n_cells;
+    (g, c, k, r)
+}
+
+#[cfg(all(test, not(creusot)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_layout_round_trips_and_rejects_bad_shapes() {
+        let (ng, nc, nk, b) = (3_usize, 5_usize, 2_usize, 4_usize);
+        assert_eq!(batch_total(ng, nc, nk, b), Some(120));
+        let mut expect = 0_usize;
+        for g in 0..ng {
+            for c in 0..nc {
+                for k in 0..nk {
+                    for r in 0..b {
+                        assert_eq!(batch_offset(ng, nc, nk, b, g, c, k, r), Some(expect));
+                        assert_eq!(batch_decode(expect, nc, nk, b), (g, c, k, r));
+                        expect += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(batch_offset(ng, nc, nk, b, ng, 0, 0, 0), None);
+        assert_eq!(batch_offset(ng, nc, nk, b, 0, 0, 0, b), None);
+        assert_eq!(batch_total(1, 1, 1, MAX_BATCH + 1), None);
+        assert_eq!(batch_total(0, 1, 1, 1), None);
+        assert_eq!(batch_total(usize::MAX, 2, 1, 1), None);
+        assert_eq!(batch_offset(usize::MAX, 2, 1, 1, 0, 0, 0, 0), None);
+        // 33 groups x 220,560 Tri(1) cells x 2 SP3 moments x 64 replicas fits easily.
+        assert_eq!(batch_total(33, 220_560, 2, 64), Some(33 * 220_560 * 2 * 64));
+    }
+}

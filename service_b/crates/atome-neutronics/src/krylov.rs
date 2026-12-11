@@ -15,6 +15,7 @@ use crate::ndchol::{BlockNdCholesky, ExactFactor, exact_factor};
 
 pub(crate) const PAR_CELL_THRESHOLD: usize = 8_192;
 const PAR_VEC_THRESHOLD: usize = 65_536;
+const MAX_PAR_SLABS: usize = 8;
 
 fn parallel_slab_count() -> usize {
     (rayon::current_num_threads() / 2).clamp(2, 4)
@@ -99,11 +100,17 @@ fn bsr_rows_matvec_dot(
     r_start: usize,
 ) -> f64 {
     let mut d = 0.0_f64;
+    let indptr = &mat.indptr;
+    let indices = &mat.indices;
+    let blocks = &mat.blocks;
+    assert!(indptr.len() > r_start + y_chunk.len());
+    let mut start = u32_to_usize(indptr[r_start]);
     for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
         let r = r_start + local_r;
-        let (start, end) = csr_row_range(&mat.indptr, r);
-        let cols = &mat.indices[start..end];
-        let blks = &mat.blocks[start..end];
+        let end = u32_to_usize(indptr[r + 1]);
+        let cols = &indices[start..end];
+        let blks = &blocks[start..end];
+        start = end;
         let mut acc0 = 0.0;
         let mut acc1 = 0.0;
         for (&col, b) in cols.iter().zip(blks.iter()) {
@@ -132,6 +139,18 @@ pub(crate) fn sp3_matvec_dot(mat: &Bsr2x2MatrixF64, x: &[f64], y: &mut [f64]) ->
         return bsr_rows_matvec_dot(mat, x_pairs, y_pairs, 0);
     }
     let chunk_cells = nc.div_ceil(parallel_slab_count()).max(2048);
+    let n_slabs = nc.div_ceil(chunk_cells);
+    if n_slabs <= MAX_PAR_SLABS {
+        let mut partial = [0.0_f64; MAX_PAR_SLABS];
+        y_pairs
+            .par_chunks_mut(chunk_cells)
+            .zip(partial[..n_slabs].par_iter_mut())
+            .enumerate()
+            .for_each(|(blk_idx, (y_chunk, p_out))| {
+                *p_out = bsr_rows_matvec_dot(mat, x_pairs, y_chunk, blk_idx * chunk_cells);
+            });
+        return partial[..n_slabs].iter().sum();
+    }
     let partial: Vec<f64> = y_pairs
         .par_chunks_mut(chunk_cells)
         .enumerate()
@@ -144,11 +163,17 @@ pub(crate) fn sp3_matvec_dot(mat: &Bsr2x2MatrixF64, x: &[f64], y: &mut [f64]) ->
 #[inline]
 fn csr_rows_matvec_dot(mat: &CsrMatrixF64, x: &[f64], y_chunk: &mut [f64], r_start: usize) -> f64 {
     let mut d = 0.0_f64;
+    let indptr = &mat.indptr;
+    let indices = &mat.indices;
+    let values = &mat.values;
+    assert!(indptr.len() > r_start + y_chunk.len());
+    let mut start = u32_to_usize(indptr[r_start]);
     for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
         let r = r_start + local_r;
-        let (start, end) = csr_row_range(&mat.indptr, r);
-        let cols = &mat.indices[start..end];
-        let vals = &mat.values[start..end];
+        let end = u32_to_usize(indptr[r + 1]);
+        let cols = &indices[start..end];
+        let vals = &values[start..end];
+        start = end;
         let mut acc = 0.0;
         for (&col, &val) in cols.iter().zip(vals.iter()) {
             acc += val * x[u32_to_usize(col)];
@@ -170,6 +195,17 @@ pub(crate) fn p1_matvec_dot(mat: &CsrMatrixF64, x: &[f64], y: &mut [f64]) -> f64
         return csr_rows_matvec_dot(mat, x, y, 0);
     }
     let chunk_rows = nr.div_ceil(parallel_slab_count()).max(2048);
+    let n_slabs = nr.div_ceil(chunk_rows);
+    if n_slabs <= MAX_PAR_SLABS {
+        let mut partial = [0.0_f64; MAX_PAR_SLABS];
+        y.par_chunks_mut(chunk_rows)
+            .zip(partial[..n_slabs].par_iter_mut())
+            .enumerate()
+            .for_each(|(blk_idx, (y_chunk, p_out))| {
+                *p_out = csr_rows_matvec_dot(mat, x, y_chunk, blk_idx * chunk_rows);
+            });
+        return partial[..n_slabs].iter().sum();
+    }
     let partial: Vec<f64> = y
         .par_chunks_mut(chunk_rows)
         .enumerate()
@@ -259,27 +295,36 @@ impl CompactSp3 {
         r_start: usize,
     ) -> f64 {
         let mut dsum = 0.0_f64;
+        let off_ptr = &self.off_ptr;
+        let lower_end = &self.lower_end;
+        let off_cols = &self.off_cols;
+        let off_vals = &self.off_vals;
+        let diag = &self.diag;
+        assert!(off_ptr.len() > r_start + y_chunk.len());
+        assert!(lower_end.len() >= r_start + y_chunk.len());
+        assert!(diag.len() >= r_start + y_chunk.len());
+        let mut s = u32_to_usize(off_ptr[r_start]);
         for (local_r, y_out) in y_chunk.iter_mut().enumerate() {
             let r = r_start + local_r;
-            let s = u32_to_usize(self.off_ptr[r]);
-            let m = u32_to_usize(self.lower_end[r]);
-            let e = u32_to_usize(self.off_ptr[r + 1]);
+            let m = u32_to_usize(lower_end[r]);
+            let e = u32_to_usize(off_ptr[r + 1]);
             let mut acc0 = 0.0;
             let mut acc1 = 0.0;
-            for (&c, v) in self.off_cols[s..m].iter().zip(self.off_vals[s..m].iter()) {
+            for (&c, v) in off_cols[s..m].iter().zip(off_vals[s..m].iter()) {
                 let xv = x_pairs[u32_to_usize(c)];
                 acc0 += v[0] * xv[0];
                 acc1 += v[1] * xv[1];
             }
-            let b = self.diag[r];
+            let b = diag[r];
             let xr = x_pairs[r];
             acc0 += b[0] * xr[0] + b[1] * xr[1];
             acc1 += b[2] * xr[0] + b[3] * xr[1];
-            for (&c, v) in self.off_cols[m..e].iter().zip(self.off_vals[m..e].iter()) {
+            for (&c, v) in off_cols[m..e].iter().zip(off_vals[m..e].iter()) {
                 let xv = x_pairs[u32_to_usize(c)];
                 acc0 += v[0] * xv[0];
                 acc1 += v[1] * xv[1];
             }
+            s = e;
             *y_out = [acc0, acc1];
             dsum += xr[0] * acc0 + xr[1] * acc1;
         }
@@ -299,6 +344,18 @@ impl CompactSp3 {
             return self.rows_matvec_dot(x_pairs, y_pairs, 0);
         }
         let chunk_cells = nc.div_ceil(parallel_slab_count()).max(2048);
+        let n_slabs = nc.div_ceil(chunk_cells);
+        if n_slabs <= MAX_PAR_SLABS {
+            let mut partial = [0.0_f64; MAX_PAR_SLABS];
+            y_pairs
+                .par_chunks_mut(chunk_cells)
+                .zip(partial[..n_slabs].par_iter_mut())
+                .enumerate()
+                .for_each(|(blk_idx, (y_chunk, p_out))| {
+                    *p_out = self.rows_matvec_dot(x_pairs, y_chunk, blk_idx * chunk_cells);
+                });
+            return partial[..n_slabs].iter().sum();
+        }
         let partial: Vec<f64> = y_pairs
             .par_chunks_mut(chunk_cells)
             .enumerate()
@@ -786,6 +843,31 @@ impl ScalarPrecond {
         } = self
         {
             assert!(r.len() == *n && z.len() == *n);
+            let n_slabs = n.div_ceil(*chunk_rows);
+            if n_slabs <= MAX_PAR_SLABS {
+                let mut partial = [0.0_f64; MAX_PAR_SLABS];
+                z.par_chunks_mut(*chunk_rows)
+                    .zip(r.par_chunks(*chunk_rows))
+                    .zip(slabs.par_iter())
+                    .zip(partial[..n_slabs].par_iter_mut())
+                    .for_each(|(((z_c, r_c), slab), p_out)| {
+                        match slab {
+                            ScalarSlabFactor::Jacobi(inv_diag) => {
+                                for ((dst, &ri), &di) in
+                                    z_c.iter_mut().zip(r_c.iter()).zip(inv_diag)
+                                {
+                                    *dst = ri * di;
+                                }
+                            }
+                            ScalarSlabFactor::Ic0(core) => {
+                                core.apply_fwd(r_c, z_c);
+                                core.apply_bwd(z_c);
+                            }
+                        }
+                        *p_out = dot(r_c, z_c);
+                    });
+                return partial[..n_slabs].iter().sum();
+            }
             let partial: Vec<f64> = z
                 .par_chunks_mut(*chunk_rows)
                 .zip(r.par_chunks(*chunk_rows))
@@ -1263,25 +1345,32 @@ impl BlockIc0Core {
     /// Forward sweep `y_i = L_ii^{-1} r_i - sum_{j<i} G~_ij y_j`.
     #[inline]
     fn apply_fwd(&self, r: &[f64], z: &mut [f64]) {
+        let nc = self.nc;
         let (r_pairs, r_rem) = r.as_chunks::<2>();
         let (z_pairs, z_rem) = z.as_chunks_mut::<2>();
         assert!(
             r_rem.is_empty()
                 && z_rem.is_empty()
-                && r_pairs.len() == self.nc
-                && z_pairs.len() == self.nc
+                && r_pairs.len() == nc
+                && z_pairs.len() == nc
+                && self.l_indptr.len() > nc
+                && self.diag_l_inv.len() == nc
         );
+        let l_indptr = &self.l_indptr;
+        let l_indices = &self.l_indices;
+        let g_blocks = &self.g_blocks;
+        let mut s = u32_to_usize(l_indptr[0]);
         for (i, ri) in r_pairs.iter().enumerate() {
-            let s = u32_to_usize(self.l_indptr[i]);
-            let e = u32_to_usize(self.l_indptr[i + 1]);
+            let e = u32_to_usize(l_indptr[i + 1]);
             let li = self.diag_l_inv[i];
             let mut s0 = li[0] * ri[0];
             let mut s1 = li[2] * ri[0] + li[3] * ri[1];
-            for (&j, g) in self.l_indices[s..e].iter().zip(self.g_blocks[s..e].iter()) {
+            for (&j, g) in l_indices[s..e].iter().zip(g_blocks[s..e].iter()) {
                 let yj = z_pairs[u32_to_usize(j)];
                 s0 -= f64::from(g[0]) * yj[0] + f64::from(g[1]) * yj[1];
                 s1 -= f64::from(g[2]) * yj[0] + f64::from(g[3]) * yj[1];
             }
+            s = e;
             z_pairs[i] = [s0, s1];
         }
     }
@@ -1292,22 +1381,28 @@ impl BlockIc0Core {
     fn apply_bwd(&self, z: &mut [f64]) {
         let nc = self.nc;
         let (z_pairs, z_rem) = z.as_chunks_mut::<2>();
-        assert!(z_rem.is_empty() && z_pairs.len() == nc);
+        assert!(
+            z_rem.is_empty()
+                && z_pairs.len() == nc
+                && self.u_indptr_rev.len() > nc
+                && self.diag_lt_inv_rev.len() == nc
+        );
+        let u_indptr_rev = &self.u_indptr_rev;
+        let u_indices_rev = &self.u_indices_rev;
+        let gt_blocks_rev = &self.gt_blocks_rev;
+        let mut s = u32_to_usize(u_indptr_rev[0]);
         for rev_i in 0..nc {
             let i = nc - 1 - rev_i;
-            let s = u32_to_usize(self.u_indptr_rev[rev_i]);
-            let e = u32_to_usize(self.u_indptr_rev[rev_i + 1]);
+            let e = u32_to_usize(u_indptr_rev[rev_i + 1]);
             let yi = z_pairs[i];
             let mut s0 = yi[0];
             let mut s1 = yi[1];
-            for (&j, u) in self.u_indices_rev[s..e]
-                .iter()
-                .zip(self.gt_blocks_rev[s..e].iter())
-            {
+            for (&j, u) in u_indices_rev[s..e].iter().zip(gt_blocks_rev[s..e].iter()) {
                 let wj = z_pairs[u32_to_usize(j)];
                 s0 -= f64::from(u[0]) * wj[0] + f64::from(u[1]) * wj[1];
                 s1 -= f64::from(u[2]) * wj[0] + f64::from(u[3]) * wj[1];
             }
+            s = e;
             z_pairs[i] = [s0, s1];
         }
         for (zi, lt) in z_pairs.iter_mut().zip(self.diag_lt_inv_rev.iter().rev()) {
@@ -1515,6 +1610,27 @@ impl Block2x2Precond {
         {
             assert!(r.len() == 2 * *nc && z.len() == 2 * *nc);
             let step = 2 * *chunk_cells;
+            let n_slabs = slabs.len();
+            if n_slabs <= MAX_PAR_SLABS {
+                let mut partial = [0.0_f64; MAX_PAR_SLABS];
+                z.par_chunks_mut(step)
+                    .zip(r.par_chunks(step))
+                    .zip(slabs.par_iter())
+                    .zip(partial[..n_slabs].par_iter_mut())
+                    .for_each(|(((z_c, r_c), slab), p_out)| {
+                        match slab {
+                            BlockSlabFactor::Jacobi(inv_diag) => {
+                                apply_block_jacobi_pairs(inv_diag, r_c, z_c);
+                            }
+                            BlockSlabFactor::Ic0(core) => {
+                                core.apply_fwd(r_c, z_c);
+                                core.apply_bwd(z_c);
+                            }
+                        }
+                        *p_out = dot(r_c, z_c);
+                    });
+                return partial[..n_slabs].iter().sum();
+            }
             let partial: Vec<f64> = z
                 .par_chunks_mut(step)
                 .zip(r.par_chunks(step))
@@ -1970,14 +2086,29 @@ fn timed_pcg_axpy_norm2(
     let n = x.len();
     let sum = if n >= PAR_VEC_THRESHOLD {
         let chunk_elems = ((n / 4).div_ceil(parallel_slab_count()) * 4).max(4096);
-        let chunk_sums: Vec<f64> = x[..n]
-            .par_chunks_mut(chunk_elems)
-            .zip(r[..n].par_chunks_mut(chunk_elems))
-            .zip(p_dir[..n].par_chunks(chunk_elems))
-            .zip(ap[..n].par_chunks(chunk_elems))
-            .map(|(((xc, rc), pc), apc)| axpy_norm2_chunk(xc, rc, pc, apc, alpha))
-            .collect();
-        chunk_sums.into_iter().sum()
+        let n_slabs = n.div_ceil(chunk_elems);
+        if n_slabs <= MAX_PAR_SLABS {
+            let mut partial = [0.0_f64; MAX_PAR_SLABS];
+            x[..n]
+                .par_chunks_mut(chunk_elems)
+                .zip(r[..n].par_chunks_mut(chunk_elems))
+                .zip(p_dir[..n].par_chunks(chunk_elems))
+                .zip(ap[..n].par_chunks(chunk_elems))
+                .zip(partial[..n_slabs].par_iter_mut())
+                .for_each(|((((xc, rc), pc), apc), p_out)| {
+                    *p_out = axpy_norm2_chunk(xc, rc, pc, apc, alpha);
+                });
+            partial[..n_slabs].iter().sum()
+        } else {
+            let chunk_sums: Vec<f64> = x[..n]
+                .par_chunks_mut(chunk_elems)
+                .zip(r[..n].par_chunks_mut(chunk_elems))
+                .zip(p_dir[..n].par_chunks(chunk_elems))
+                .zip(ap[..n].par_chunks(chunk_elems))
+                .map(|(((xc, rc), pc), apc)| axpy_norm2_chunk(xc, rc, pc, apc, alpha))
+                .collect();
+            chunk_sums.into_iter().sum()
+        }
     } else {
         axpy_norm2_chunk(x, r, p_dir, ap, alpha)
     };
@@ -2091,26 +2222,62 @@ impl PcgWorkspace {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal workspace-backed PCG driver"
-)]
-fn solve_pcg_generic_into<S: PcgSystem>(
+fn init_pcg_residual<S: PcgSystem>(
     sys: &S,
     rhs: &[f64],
-    x0: Option<&[f64]>,
+    x_out: &mut [f64],
+    cfg: (bool, f64, f64),
+    ws: &mut PcgWorkspace,
+    prof: &mut Option<&mut KrylovProfile>,
+) -> bool {
+    let (use_x_as_init, tol, abs_tol) = cfg;
+    let n = rhs.len();
+    let t_alloc = prof.as_ref().map(|_| Instant::now());
+    let valid_init = use_x_as_init && x_out.iter().all(|v| v.is_finite());
+    ws.ensure(n);
+    let (ap, r) = (&mut ws.ap[..n], &mut ws.r[..n]);
+    if valid_init {
+        sys.matvec(x_out, ap);
+        for ((rk, &bi), &axi) in r.iter_mut().zip(rhs).zip(ap.iter()) {
+            *rk = bi - axi;
+        }
+    } else {
+        x_out.fill(0.0);
+        r.copy_from_slice(rhs);
+    }
+    if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t_alloc) {
+        pr.alloc_init_ns = pr.alloc_init_ns.saturating_add(elapsed_ns(start));
+    }
+    (valid_init || tol >= 1.0) && timed_dot(r, r, prof).sqrt() <= abs_tol
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation in-place PCG driver writing directly into x_out"
+)]
+fn solve_pcg_generic_into_slice<S: PcgSystem>(
+    sys: &S,
+    rhs: &[f64],
+    x_out: &mut [f64],
+    use_x_as_init: bool,
     tol: f64,
     max_iter: usize,
     validate_matrix: bool,
     ws: &mut PcgWorkspace,
     mut prof: Option<&mut KrylovProfile>,
-) -> Result<(Vec<f64>, usize), SolverErr> {
+) -> Result<usize, SolverErr> {
     let n = if validate_matrix {
         sys.validate_and_dim(rhs.len())?
     } else {
         sys.dim_checked(rhs.len())?
     };
     let tag = sys.tag();
+    if x_out.len() != n {
+        return Err(SolverErr::InvalidInput(format!(
+            "{tag} PCG x_out length ({}) != {n}",
+            x_out.len()
+        )));
+    }
     if !tol.is_finite() || tol <= 0.0 {
         return Err(SolverErr::InvalidInput(format!("invalid PCG tol {tol}")));
     }
@@ -2124,35 +2291,26 @@ fn solve_pcg_generic_into<S: PcgSystem>(
         p.calls = p.calls.saturating_add(1);
     }
     if b_norm == 0.0 {
-        return Ok((vec![0.0; n], 0));
+        x_out.fill(0.0);
+        return Ok(0);
     }
     let abs_tol = tol * b_norm;
-
-    let t_alloc = prof.as_ref().map(|_| Instant::now());
-    let valid_init = x0.filter(|init| init.len() == n && init.iter().all(|v| v.is_finite()));
-    ws.ensure(n);
-    let mut x = vec![0.0_f64; n];
+    if init_pcg_residual(
+        sys,
+        rhs,
+        x_out,
+        (use_x_as_init, tol, abs_tol),
+        ws,
+        &mut prof,
+    ) {
+        return Ok(0);
+    }
     let (ap, r, z, p_dir) = (
         &mut ws.ap[..n],
         &mut ws.r[..n],
         &mut ws.z[..n],
         &mut ws.p_dir[..n],
     );
-    if let Some(init) = valid_init {
-        x.copy_from_slice(init);
-        sys.matvec(&x, ap);
-        for ((rk, &bi), &axi) in r.iter_mut().zip(rhs).zip(ap.iter()) {
-            *rk = bi - axi;
-        }
-    } else {
-        r.copy_from_slice(rhs);
-    }
-    if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t_alloc) {
-        pr.alloc_init_ns = pr.alloc_init_ns.saturating_add(elapsed_ns(start));
-    }
-    if (valid_init.is_some() || tol >= 1.0) && timed_dot(r, r, &mut prof).sqrt() <= abs_tol {
-        return Ok((x, 0));
-    }
 
     let mut rz_old = timed_precond_dot(sys, r, z, &mut prof);
     p_dir.copy_from_slice(z);
@@ -2171,33 +2329,27 @@ fn solve_pcg_generic_into<S: PcgSystem>(
             )));
         }
         let alpha = rz_old / p_ap;
-        let r_sq = timed_pcg_axpy_norm2(&mut x, r, p_dir, ap, alpha, &mut prof);
+        let r_sq = timed_pcg_axpy_norm2(x_out, r, p_dir, ap, alpha, &mut prof);
         if let Some(pr) = prof.as_deref_mut() {
             pr.iters = pr.iters.saturating_add(1);
         }
         if r_sq.sqrt() <= abs_tol {
-            // First-iteration convergence (typical with the exact envelope factor): the recursive
-            // residual `r_1 = (b - A x_0) - alpha A p_0` equals `b - A x_1` up to rounding, so the
-            // explicit refresh matvec would only repeat the same arithmetic.
             if iter == 0 && residual_refreshes == 0 && r_sq.sqrt() <= 0.5 * abs_tol {
-                return Ok((x, 1));
+                return Ok(1);
             }
-            // Loose (preconditioner-grade) tolerances: the recursive residual drifts from
-            // `b - A x_k` by only `O(k eps ||A|| ||x||)` (~1e-13 relative), far below `tol >= 1e-6`,
-            // so the explicit refresh matvec cannot change the outcome.
             if tol >= 1.0e-6 && residual_refreshes == 0 {
-                return Ok((x, iter + 1));
+                return Ok(iter + 1);
             }
             match pcg_check_and_refresh(
                 sys,
                 rhs,
                 abs_tol,
-                &x,
+                x_out,
                 (ap, r, z, p_dir),
                 &mut residual_refreshes,
                 &mut prof,
             )? {
-                RefreshOutcome::Converged => return Ok((x, iter + 1)),
+                RefreshOutcome::Converged => return Ok(iter + 1),
                 RefreshOutcome::Refreshed(rz) => {
                     rz_old = rz;
                     continue;
@@ -2218,6 +2370,39 @@ fn solve_pcg_generic_into<S: PcgSystem>(
     Err(SolverErr::NonConverged(format!(
         "{tag} PCG did not converge in {max_iter} iterations"
     )))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal workspace-backed PCG driver"
+)]
+fn solve_pcg_generic_into<S: PcgSystem>(
+    sys: &S,
+    rhs: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    validate_matrix: bool,
+    ws: &mut PcgWorkspace,
+    prof: Option<&mut KrylovProfile>,
+) -> Result<(Vec<f64>, usize), SolverErr> {
+    let mut x = match x0 {
+        Some(init) if init.len() == rhs.len() => init.to_vec(),
+        _ => vec![0.0_f64; rhs.len()],
+    };
+    let use_init = x0.is_some_and(|init| init.len() == rhs.len());
+    let iters = solve_pcg_generic_into_slice(
+        sys,
+        rhs,
+        &mut x,
+        use_init,
+        tol,
+        max_iter,
+        validate_matrix,
+        ws,
+        prof,
+    )?;
+    Ok((x, iters))
 }
 
 fn solve_pcg_generic<S: PcgSystem>(
@@ -2256,19 +2441,65 @@ pub(crate) fn solve_sp3_pcg_into(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal workspace-reusing SP3 PCG helper"
+    reason = "internal workspace-reusing in-place SP3 PCG helper"
 )]
-pub(crate) fn solve_sp3_pcg_validated_ws_into(
+pub(crate) fn solve_sp3_pcg_validated_ws_into_slice(
     mat: &Bsr2x2MatrixF64,
     precond: &Block2x2Precond,
     rhs: &[f64],
-    x0: Option<&[f64]>,
+    x_out: &mut [f64],
+    use_x_as_init: bool,
     tol: f64,
     max_iter: usize,
     ws: &mut PcgWorkspace,
     prof: Option<&mut KrylovProfile>,
-) -> Result<(Vec<f64>, usize), SolverErr> {
-    solve_pcg_generic_into(&(mat, precond), rhs, x0, tol, max_iter, false, ws, prof)
+) -> Result<usize, SolverErr> {
+    solve_pcg_generic_into_slice(
+        &(mat, precond),
+        rhs,
+        x_out,
+        use_x_as_init,
+        tol,
+        max_iter,
+        false,
+        ws,
+        prof,
+    )
+}
+
+/// Workspace-reusing in-place `SP3` PCG on a pre-validated BSR matrix using [`CompactSp3`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal workspace-reusing in-place compact SP3 PCG helper"
+)]
+pub(crate) fn solve_sp3_compact_pcg_ws_into_slice(
+    mat: &Bsr2x2MatrixF64,
+    compact: &CompactSp3,
+    precond: &Block2x2Precond,
+    rhs: &[f64],
+    x_out: &mut [f64],
+    use_x_as_init: bool,
+    tol: f64,
+    max_iter: usize,
+    ws: &mut PcgWorkspace,
+    prof: Option<&mut KrylovProfile>,
+) -> Result<usize, SolverErr> {
+    let sys = CompactSp3System {
+        bsr: mat,
+        compact,
+        precond,
+    };
+    solve_pcg_generic_into_slice(
+        &sys,
+        rhs,
+        x_out,
+        use_x_as_init,
+        tol,
+        max_iter,
+        false,
+        ws,
+        prof,
+    )
 }
 
 /// Workspace-reusing `SP3` PCG on a pre-validated BSR matrix using its [`CompactSp3`] products.
@@ -2309,19 +2540,30 @@ pub(crate) fn solve_p1_pcg_into(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal workspace-reusing P1 PCG helper"
+    reason = "internal workspace-reusing in-place P1 PCG helper"
 )]
-pub(crate) fn solve_p1_pcg_validated_ws_into(
+pub(crate) fn solve_p1_pcg_validated_ws_into_slice(
     mat: &CsrMatrixF64,
     precond: &ScalarPrecond,
     rhs: &[f64],
-    x0: Option<&[f64]>,
+    x_out: &mut [f64],
+    use_x_as_init: bool,
     tol: f64,
     max_iter: usize,
     ws: &mut PcgWorkspace,
     prof: Option<&mut KrylovProfile>,
-) -> Result<(Vec<f64>, usize), SolverErr> {
-    solve_pcg_generic_into(&(mat, precond), rhs, x0, tol, max_iter, false, ws, prof)
+) -> Result<usize, SolverErr> {
+    solve_pcg_generic_into_slice(
+        &(mat, precond),
+        rhs,
+        x_out,
+        use_x_as_init,
+        tol,
+        max_iter,
+        false,
+        ws,
+        prof,
+    )
 }
 
 /// Solves SPD `Bsr2x2MatrixF64` system `mat * x = rhs` via preconditioned PCG with optional warm start.
@@ -2568,6 +2810,238 @@ where
         .sqrt();
     if r_norm <= abs_tol {
         Ok((x, total_iters))
+    } else {
+        Err(SolverErr::NonConverged(format!(
+            "GMRES did not converge in {total_iters} iterations (rel_res={:.3e})",
+            r_norm / b_norm
+        )))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct GmresWorkspace {
+    w: Vec<f64>,
+    v: Vec<f64>,
+    z: Vec<f64>,
+    h: Vec<f64>,
+    cs: Vec<f64>,
+    sn: Vec<f64>,
+    g: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl GmresWorkspace {
+    fn ensure(&mut self, n: usize, m: usize) {
+        if self.w.len() < n {
+            self.w.resize(n, 0.0);
+        }
+        let v_need = (m + 1) * n;
+        if self.v.len() < v_need {
+            self.v.resize(v_need, 0.0);
+        }
+        let z_need = m * n;
+        if self.z.len() < z_need {
+            self.z.resize(z_need, 0.0);
+        }
+        let h_need = (m + 1) * m;
+        if self.h.len() < h_need {
+            self.h.resize(h_need, 0.0);
+        }
+        if self.cs.len() < m {
+            self.cs.resize(m, 0.0);
+            self.sn.resize(m, 0.0);
+            self.y.resize(m, 0.0);
+        }
+        if self.g.len() < m + 1 {
+            self.g.resize(m + 1, 0.0);
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation restarted GMRES Arnoldi cycle"
+)]
+fn gmres_arnoldi_cycle_ws<FMat, FPrec>(
+    n: usize,
+    m: usize,
+    abs_tol: f64,
+    apply_a: &mut FMat,
+    apply_precond: &mut FPrec,
+    b: &[f64],
+    x: &mut [f64],
+    ws: &mut GmresWorkspace,
+    total_iters: &mut usize,
+) -> Result<bool, SolverErr>
+where
+    FMat: FnMut(&[f64], &mut [f64]) -> Result<(), SolverErr>,
+    FPrec: FnMut(&[f64], &mut [f64]) -> Result<(), SolverErr>,
+{
+    apply_a(x, &mut ws.w[..n])?;
+    for (wk, &bk) in ws.w[..n].iter_mut().zip(&b[..n]) {
+        *wk = bk - *wk;
+    }
+    let beta = dot(&ws.w[..n], &ws.w[..n]).sqrt();
+    if !beta.is_finite() {
+        return Err(SolverErr::NonConverged(
+            "GMRES residual non-finite".to_string(),
+        ));
+    }
+    if beta <= abs_tol {
+        return Ok(true);
+    }
+
+    for (dst, &src) in ws.v[..n].iter_mut().zip(&ws.w[..n]) {
+        *dst = src / beta;
+    }
+    ws.h[..(m + 1) * m].fill(0.0);
+    ws.g[..=m].fill(0.0);
+    ws.g[0] = beta;
+
+    let mut k_done = 0usize;
+    for j in 0..m {
+        let z_off = j * n;
+        apply_precond(&ws.v[z_off..z_off + n], &mut ws.z[z_off..z_off + n])?;
+        apply_a(&ws.z[z_off..z_off + n], &mut ws.w[..n])?;
+
+        for _pass in 0..2 {
+            for i in 0..=j {
+                let v_i = &ws.v[i * n..(i + 1) * n];
+                let hij = dot(&ws.w[..n], v_i);
+                ws.h[i * m + j] += hij;
+                for (wr, &vr) in ws.w[..n].iter_mut().zip(v_i) {
+                    *wr -= hij * vr;
+                }
+            }
+        }
+        let h_next = dot(&ws.w[..n], &ws.w[..n]).sqrt();
+        ws.h[(j + 1) * m + j] = h_next;
+        let v_next = &mut ws.v[(j + 1) * n..(j + 2) * n];
+        if h_next > 1.0e-30 {
+            let inv_h = 1.0 / h_next;
+            for (dst, &wi) in v_next.iter_mut().zip(&ws.w[..n]) {
+                *dst = wi * inv_h;
+            }
+        } else {
+            v_next.fill(0.0);
+        }
+
+        for i in 0..j {
+            let h_ij = ws.h[i * m + j];
+            let h_i1j = ws.h[(i + 1) * m + j];
+            ws.h[i * m + j] = ws.cs[i] * h_ij + ws.sn[i] * h_i1j;
+            ws.h[(i + 1) * m + j] = -ws.sn[i] * h_ij + ws.cs[i] * h_i1j;
+        }
+        let rho = ws.h[j * m + j].hypot(ws.h[(j + 1) * m + j]);
+        if rho > 0.0 {
+            ws.cs[j] = ws.h[j * m + j] / rho;
+            ws.sn[j] = ws.h[(j + 1) * m + j] / rho;
+        } else {
+            ws.cs[j] = 1.0;
+            ws.sn[j] = 0.0;
+        }
+        ws.h[j * m + j] = ws.cs[j] * ws.h[j * m + j] + ws.sn[j] * ws.h[(j + 1) * m + j];
+        ws.h[(j + 1) * m + j] = 0.0;
+
+        ws.g[j + 1] = -ws.sn[j] * ws.g[j];
+        ws.g[j] *= ws.cs[j];
+
+        *total_iters += 1;
+        k_done = j + 1;
+        if ws.g[j + 1].abs() <= abs_tol || h_next <= 1.0e-30 {
+            break;
+        }
+    }
+
+    for i in (0..k_done).rev() {
+        let mut sum = ws.g[i];
+        for col in (i + 1)..k_done {
+            sum -= ws.h[i * m + col] * ws.y[col];
+        }
+        if ws.h[i * m + i].abs() <= 1.0e-30 {
+            return Err(SolverErr::NonConverged(
+                "GMRES singular Hessenberg pivot".to_string(),
+            ));
+        }
+        ws.y[i] = sum / ws.h[i * m + i];
+    }
+    for (j, &yj) in ws.y[..k_done].iter().enumerate() {
+        let z_j = &ws.z[j * n..(j + 1) * n];
+        for (xr, &zr) in x[..n].iter_mut().zip(z_j) {
+            *xr += yj * zr;
+        }
+    }
+    Ok(ws.g[k_done].abs() <= abs_tol)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation restarted GMRES(m) driver"
+)]
+pub(crate) fn gmres_matrix_free_ws<FMat, FPrec>(
+    n: usize,
+    mut apply_a: FMat,
+    mut apply_precond: FPrec,
+    b: &[f64],
+    x_out: &mut [f64],
+    x0: Option<&[f64]>,
+    restart: usize,
+    tol: f64,
+    max_restarts: usize,
+    ws: &mut GmresWorkspace,
+) -> Result<usize, SolverErr>
+where
+    FMat: FnMut(&[f64], &mut [f64]) -> Result<(), SolverErr>,
+    FPrec: FnMut(&[f64], &mut [f64]) -> Result<(), SolverErr>,
+{
+    if b.len() != n || x_out.len() != n || restart == 0 || !tol.is_finite() || tol <= 0.0 {
+        return Err(SolverErr::InvalidInput(
+            "invalid GMRES dimensions, restart, or tolerance".to_string(),
+        ));
+    }
+    let m = restart.min(n).max(1);
+    let b_norm = dot(b, b).sqrt();
+    if !b_norm.is_finite() {
+        return Err(SolverErr::InvalidInput(
+            "GMRES rhs contains non-finite value".to_string(),
+        ));
+    }
+    if b_norm == 0.0 {
+        x_out.fill(0.0);
+        return Ok(0);
+    }
+    let abs_tol = tol * b_norm;
+    ws.ensure(n, m);
+    match x0 {
+        Some(init) if init.len() == n => x_out.copy_from_slice(init),
+        _ => x_out.fill(0.0),
+    }
+    let mut total_iters = 0usize;
+    for _cycle in 0..=max_restarts {
+        if gmres_arnoldi_cycle_ws(
+            n,
+            m,
+            abs_tol,
+            &mut apply_a,
+            &mut apply_precond,
+            b,
+            x_out,
+            ws,
+            &mut total_iters,
+        )? {
+            return Ok(total_iters);
+        }
+    }
+
+    apply_a(x_out, &mut ws.w[..n])?;
+    let r_norm = b
+        .iter()
+        .zip(&ws.w[..n])
+        .map(|(bi, axi)| (bi - axi).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if r_norm <= abs_tol {
+        Ok(total_iters)
     } else {
         Err(SolverErr::NonConverged(format!(
             "GMRES did not converge in {total_iters} iterations (rel_res={:.3e})",

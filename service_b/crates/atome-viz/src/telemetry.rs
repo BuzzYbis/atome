@@ -183,6 +183,24 @@ pub struct RunMetadataRow {
     pub build_profile: String,
     /// Measured solver wall time `[ms]`.
     pub wall_time_ms: f64,
+    /// Target GPU compute capability architecture tag (e.g. `"sm_120"`), or `None` on CPU runs.
+    pub gpu_arch: Option<String>,
+    /// Host NVIDIA driver version string, or `None` on CPU runs.
+    pub driver_version: Option<String>,
+    /// Host CUDA runtime/driver toolkit version string, or `None` on CPU runs.
+    pub cuda_version: Option<String>,
+    /// Device ECC memory status (`true`/`false`), or `None` on CPU runs.
+    pub ecc_enabled: Option<bool>,
+    /// Peak resident device memory `[MiB]`, or `None` on CPU runs.
+    pub peak_vram_mib: Option<f64>,
+    /// Sustained GDDR/HBM memory bandwidth `[GB/s]` from CUPTI, or `None` on CPU runs.
+    pub gddr_bw_gbps: Option<f64>,
+    /// Measured GPU package energy `[J]` via NVML, or `None` on CPU runs.
+    pub energy_joules: Option<f64>,
+    /// GPU vs. CPU-oracle `k_eff` discrepancy `[pcm]`, or `None` on CPU runs.
+    pub oracle_dk_eff_pcm: Option<f64>,
+    /// GPU vs. CPU-oracle pin-power max relative error, or `None` on CPU runs.
+    pub oracle_pin_rel_err: Option<f64>,
 }
 
 fn csv_escape(field: &str) -> String {
@@ -194,10 +212,38 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
+fn validate_opt_f64(val: Option<f64>, non_negative: bool, name: &str) -> Result<(), VizError> {
+    if let Some(v) = val
+        && (!v.is_finite() || (non_negative && v < 0.0))
+    {
+        return Err(VizError::InvalidData(format!(
+            "RunMetadataRow {name} must be finite{}",
+            if non_negative { " and >= 0" } else { "" }
+        )));
+    }
+    Ok(())
+}
+
+fn fmt_opt_str(val: Option<&str>) -> String {
+    val.map_or_else(|| "N/A".to_owned(), csv_escape)
+}
+
+fn fmt_opt_bool(val: Option<bool>) -> &'static str {
+    match val {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "N/A",
+    }
+}
+
+fn fmt_opt_sci(val: Option<f64>, prec: usize) -> String {
+    val.map_or_else(|| "N/A".to_owned(), |v| format!("{v:.prec$e}"))
+}
+
 /// Write a single validated `run_meta.csv` hardware and runtime provenance file.
 ///
 /// # Errors
-/// Returns `VizError::InvalidData` if memory or timing metrics are negative/non-finite, or
+/// Returns `VizError::InvalidData` if memory, timing, or GPU telemetry metrics are invalid, or
 /// `VizError::Io` on write failure.
 pub fn write_run_metadata_csv(path: &Path, row: &RunMetadataRow) -> Result<(), VizError> {
     if !row.ram_gib.is_finite()
@@ -209,17 +255,23 @@ pub fn write_run_metadata_csv(path: &Path, row: &RunMetadataRow) -> Result<(), V
             "RunMetadataRow ram_gib and wall_time_ms must be finite and >= 0".to_owned(),
         ));
     }
+    validate_opt_f64(row.peak_vram_mib, true, "peak_vram_mib")?;
+    validate_opt_f64(row.gddr_bw_gbps, true, "gddr_bw_gbps")?;
+    validate_opt_f64(row.energy_joules, true, "energy_joules")?;
+    validate_opt_f64(row.oracle_dk_eff_pcm, false, "oracle_dk_eff_pcm")?;
+    validate_opt_f64(row.oracle_pin_rel_err, true, "oracle_pin_rel_err")?;
+
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let mut writer = BufWriter::new(File::create(path)?);
     writeln!(
         writer,
-        "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms"
+        "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms,gpu_arch,driver_version,cuda_version,ecc_enabled,peak_vram_mib,gddr_bw_gbps,energy_joules,oracle_dk_eff_pcm,oracle_pin_rel_err"
     )?;
     writeln!(
         writer,
-        "{},{},{},{},{:.2},{},{},{},{:.3}",
+        "{},{},{},{},{:.2},{},{},{},{:.3},{},{},{},{},{},{},{},{},{}",
         csv_escape(&row.sim_name),
         csv_escape(&row.platform),
         csv_escape(&row.cpu_model),
@@ -229,6 +281,18 @@ pub fn write_run_metadata_csv(path: &Path, row: &RunMetadataRow) -> Result<(), V
         csv_escape(&row.compute_backend),
         csv_escape(&row.build_profile),
         row.wall_time_ms,
+        fmt_opt_str(row.gpu_arch.as_deref()),
+        fmt_opt_str(row.driver_version.as_deref()),
+        fmt_opt_str(row.cuda_version.as_deref()),
+        fmt_opt_bool(row.ecc_enabled),
+        row.peak_vram_mib
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}")),
+        row.gddr_bw_gbps
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}")),
+        row.energy_joules
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}")),
+        fmt_opt_sci(row.oracle_dk_eff_pcm, 4),
+        fmt_opt_sci(row.oracle_pin_rel_err, 4),
     )?;
     writer.flush()?;
     Ok(())
@@ -346,6 +410,15 @@ mod tests {
                 compute_backend: "CUDA FP64".to_owned(),
                 build_profile: "release".to_owned(),
                 wall_time_ms: 12.345,
+                gpu_arch: Some("sm_120".to_owned()),
+                driver_version: Some("575.51".to_owned()),
+                cuda_version: Some("13.4".to_owned()),
+                ecc_enabled: Some(true),
+                peak_vram_mib: Some(4120.50),
+                gddr_bw_gbps: Some(1180.25),
+                energy_joules: Some(3.85),
+                oracle_dk_eff_pcm: Some(-1.2e-11),
+                oracle_pin_rel_err: Some(2.4e-10),
             },
         )
         .expect("write run_meta.csv");
@@ -354,9 +427,48 @@ mod tests {
         assert_eq!(meta_lines.len(), 2);
         assert_eq!(
             meta_lines[0],
-            "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms"
+            "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms,gpu_arch,driver_version,cuda_version,ecc_enabled,peak_vram_mib,gddr_bw_gbps,energy_joules,oracle_dk_eff_pcm,oracle_pin_rel_err"
         );
         assert!(meta_lines[1].contains("\"NVIDIA RTX PRO 6000 Blackwell, 96 GiB\""));
+        assert!(meta_lines[1].contains(",sm_120,575.51,13.4,true,4120.50,1180.25,3.85,"));
+        verify_cpu_and_invalid_meta_rows(dir);
+    }
+
+    fn verify_cpu_and_invalid_meta_rows(dir: &Path) {
+        let meta_path = dir.join("run_meta.csv");
+        let cpu_meta_path = dir.join("run_meta_cpu.csv");
+        write_run_metadata_csv(
+            &cpu_meta_path,
+            &RunMetadataRow {
+                sim_name: "viz_demo".to_owned(),
+                platform: "Local macOS (aarch64)".to_owned(),
+                cpu_model: "Apple M2".to_owned(),
+                cpu_cores: 8,
+                ram_gib: 24.0,
+                gpu_model: "None (CPU-only)".to_owned(),
+                compute_backend: "CPU (Rust FP64 + rayon)".to_owned(),
+                build_profile: "release".to_owned(),
+                wall_time_ms: 42.0,
+                gpu_arch: None,
+                driver_version: None,
+                cuda_version: None,
+                ecc_enabled: None,
+                peak_vram_mib: None,
+                gddr_bw_gbps: None,
+                energy_joules: None,
+                oracle_dk_eff_pcm: None,
+                oracle_pin_rel_err: None,
+            },
+        )
+        .expect("write cpu run_meta.csv");
+        let cpu_str = fs::read_to_string(&cpu_meta_path).expect("read cpu run_meta.csv");
+        assert!(
+            cpu_str
+                .lines()
+                .nth(1)
+                .unwrap()
+                .ends_with(",N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A")
+        );
 
         assert!(
             write_run_metadata_csv(
@@ -371,6 +483,15 @@ mod tests {
                     compute_backend: "CPU".to_owned(),
                     build_profile: "debug".to_owned(),
                     wall_time_ms: 1.0,
+                    gpu_arch: None,
+                    driver_version: None,
+                    cuda_version: None,
+                    ecc_enabled: None,
+                    peak_vram_mib: None,
+                    gddr_bw_gbps: None,
+                    energy_joules: None,
+                    oracle_dk_eff_pcm: None,
+                    oracle_pin_rel_err: None,
                 },
             )
             .is_err()
@@ -388,6 +509,15 @@ mod tests {
                     compute_backend: "CPU".to_owned(),
                     build_profile: "debug".to_owned(),
                     wall_time_ms: -0.5,
+                    gpu_arch: None,
+                    driver_version: None,
+                    cuda_version: None,
+                    ecc_enabled: None,
+                    peak_vram_mib: None,
+                    gddr_bw_gbps: None,
+                    energy_joules: None,
+                    oracle_dk_eff_pcm: None,
+                    oracle_pin_rel_err: None,
                 },
             )
             .is_err()

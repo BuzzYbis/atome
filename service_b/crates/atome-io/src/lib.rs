@@ -3,6 +3,7 @@
 //! No physics, mesh, neutronics, depletion, or TH crate may depend on `atome-io`.
 
 mod hdf5;
+pub mod oracle;
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -690,17 +691,14 @@ pub fn load_core_map(path: &Path) -> Result<CoreMap, SolverErr> {
     Ok(map)
 }
 
-/// Serializes a validated [`CoreMap`] cleanly to JSON.
+/// Canonical JSON text of a validated [`CoreMap`] (exactly what [`write_core_map_json`] writes,
+/// trailing newline included), e.g. for a content digest that does not depend on where the map
+/// came from.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if validation or file writing fails.
-pub fn write_core_map_json(path: &Path, map: &CoreMap) -> Result<(), SolverErr> {
+/// Returns `SolverErr::InvalidInput` if validation or serialization fails.
+pub fn core_map_json_string(map: &CoreMap) -> Result<String, SolverErr> {
     let _ = map.validate()?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| {
-            SolverErr::InvalidInput(format!("failed to create core map parent dir: {e}"))
-        })?;
-    }
     let dto = CoreMapJson {
         schema_version: "1.5.0".to_string(),
         name: map.name.clone(),
@@ -725,7 +723,21 @@ pub fn write_core_map_json(path: &Path, map: &CoreMap) -> Result<(), SolverErr> 
     };
     let json = serde_json::to_string_pretty(&dto)
         .map_err(|e| SolverErr::InvalidInput(format!("failed to serialize core map JSON: {e}")))?;
-    fs::write(path, format!("{json}\n")).map_err(|e| {
+    Ok(format!("{json}\n"))
+}
+
+/// Serializes a validated [`CoreMap`] cleanly to JSON.
+///
+/// # Errors
+/// Returns `SolverErr::InvalidInput` if validation or file writing fails.
+pub fn write_core_map_json(path: &Path, map: &CoreMap) -> Result<(), SolverErr> {
+    let json = core_map_json_string(map)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            SolverErr::InvalidInput(format!("failed to create core map parent dir: {e}"))
+        })?;
+    }
+    fs::write(path, json).map_err(|e| {
         SolverErr::InvalidInput(format!(
             "failed to write core map '{}': {e}",
             path.display()
@@ -742,6 +754,8 @@ struct ProvenanceJson<'a> {
     njoy_version: &'a str,
     openmc_version: &'a str,
     host_hardware: &'a str,
+    core_map_source: &'a str,
+    core_map_sha256: &'a str,
 }
 
 #[derive(Serialize)]
@@ -769,6 +783,9 @@ struct SpxStartupJson {
     t_na_out_max_k: f64,
     pin_recon_cons_err: f64,
     wall_time_s: f64,
+    mesh_subdivision: String,
+    cells_per_hex: usize,
+    n_groups: usize,
 }
 
 #[derive(Serialize)]
@@ -830,6 +847,8 @@ pub fn write_scorecard_json(path: &Path, card: &BenchmarkScorecard) -> Result<()
             njoy_version: &card.provenance.njoy_version,
             openmc_version: &card.provenance.openmc_version,
             host_hardware: &card.provenance.host_hardware,
+            core_map_source: &card.provenance.core_map_source,
+            core_map_sha256: &card.provenance.core_map_sha256,
         },
         spx_startup: SpxStartupJson {
             n_assemblies: s.n_assemblies,
@@ -855,6 +874,9 @@ pub fn write_scorecard_json(path: &Path, card: &BenchmarkScorecard) -> Result<()
             t_na_out_max_k: s.t_na_out_max_k,
             pin_recon_cons_err: s.pin_recon_cons_err,
             wall_time_s: s.wall_time_s,
+            mesh_subdivision: s.mesh_subdivision.clone(),
+            cells_per_hex: s.cells_per_hex,
+            n_groups: s.n_groups,
         },
         oecd_burnup: OecdBurnupJson {
             n_steps: o.n_steps,

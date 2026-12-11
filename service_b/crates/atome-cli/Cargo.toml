@@ -10,6 +10,11 @@ keywords.workspace = true
 categories.workspace = true
 description = "CLI driver, MMS runner, and SFR benchmark harness for Atome"
 
+[features]
+default = ["macos-tools"]
+macos-tools = []
+cuda = ["dep:atome-cuda", "atome-cuda/cuda"]
+
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
 atome-data = { path = "../atome-data" }
@@ -19,6 +24,7 @@ atome-neutronics = { path = "../atome-neutronics" }
 atome-depletion = { path = "../atome-depletion" }
 atome-th = { path = "../atome-th" }
 atome-viz = { path = "../atome-viz" }
+atome-cuda = { path = "../atome-cuda", optional = true }
 rayon = "1.12"
 
 [lints]

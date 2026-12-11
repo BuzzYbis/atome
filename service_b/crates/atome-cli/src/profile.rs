@@ -1144,7 +1144,16 @@ pub(crate) fn dispatch_profile_command(args: &[String]) -> ExitCode {
             return crate::profile_kernels::dispatch_kernel_command(args);
         }
         if sub == "analyze-xctrace" {
+            #[cfg(feature = "macos-tools")]
             return crate::profile_os::dispatch_analyze_xctrace(args);
+            #[cfg(not(feature = "macos-tools"))]
+            {
+                let _ = args;
+                eprintln!(
+                    "analyze-xctrace requires building atome-cli with --features macos-tools"
+                );
+                return ExitCode::from(2);
+            }
         }
     }
 

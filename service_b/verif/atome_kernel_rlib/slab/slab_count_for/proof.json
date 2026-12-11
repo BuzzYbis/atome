@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_slab_count_for": { "prover": "cvc5", "time": 0.223 } }
+  }
+}

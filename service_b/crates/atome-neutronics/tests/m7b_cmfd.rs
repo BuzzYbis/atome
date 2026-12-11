@@ -10,7 +10,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "integration test assertions unwrap validated test fixtures"
+    clippy::print_stderr,
+    reason = "integration test assertions unwrap validated test fixtures and log benchmark timings"
 )]
 
 use std::time::Instant;
@@ -24,7 +25,7 @@ use atome_mesh::{
 use atome_neutronics::{
     CmfdConfig, CmfdGroupMode, CoarseGroupMap, EigenConfig, EigenSolverKind, FvmNeutronicsSolver,
     MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode, condense_cmfd_operator,
-    solve_eigenvalue_cmfd,
+    solve_adjoint_cmfd, solve_eigenvalue_cmfd,
 };
 
 fn dense_to_csr(ng: usize, dense: &[f64]) -> CsrMatrixF64 {
@@ -555,6 +556,14 @@ fn verify_2g_hexz_7hex(eigen_cfg: EigenConfig, tol: &EigenTol) {
             let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
             align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
             let l2_diff = scalar_flux_l2_rel_diff(&op, &ref_sol.flux.0, &flux_cmp);
+            eprintln!(
+                "[7-hex {mode:?}/{gmode:?}] cycles={} sweeps={} dk={dk:.3e} l2={l2_diff:.3e} res={:.3e} cmfd_ms={:.3} fine_ms={:.3}",
+                cmfd_sol.cmfd_cycles,
+                cmfd_sol.fine_sweeps,
+                cmfd_sol.solution.residual,
+                usize_to_f64(usize::try_from(cmfd_sol.cmfd_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6,
+                usize_to_f64(usize::try_from(cmfd_sol.fine_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6,
+            );
             assert!(
                 dk < 1.0e-8,
                 "7-hex {mode:?}/{gmode:?} |Delta k_eff|={dk} >= 1e-8"
@@ -599,36 +608,60 @@ fn verify_2g_hexz_307hex(eigen_cfg: EigenConfig, tol: &EigenTol) {
     for mode in [TransportMode::TransportSp3, TransportMode::DiffusionP1] {
         let fvm = FvmNeutronicsSolver::new(mode, eigen_cfg);
         let op = fvm.assemble_system(&mesh307, &xs307).unwrap();
+        let t_ref = Instant::now();
         let (ref_sol, ref_prof) = fvm.solve_eigenvalue_profiled(&op, tol).unwrap();
+        let ref_ms = t_ref.elapsed().as_secs_f64() * 1.0e3;
 
-        let cmfd_cfg = CmfdConfig {
-            group_mode: CmfdGroupMode::OneGroup,
-            ..Default::default()
-        };
-        let cmfd_sol =
-            solve_eigenvalue_cmfd(&mesh307, &xs307, &op, &eigen_cfg, &cmfd_cfg, tol, None).unwrap();
+        for gmode in [
+            CmfdGroupMode::OneGroup,
+            CmfdGroupMode::TwoGroup { fast_split: 1 },
+        ] {
+            let cmfd_cfg = CmfdConfig {
+                group_mode: gmode,
+                ..Default::default()
+            };
+            let t_cmfd = Instant::now();
+            let cmfd_sol =
+                solve_eigenvalue_cmfd(&mesh307, &xs307, &op, &eigen_cfg, &cmfd_cfg, tol, None)
+                    .unwrap();
+            let cmfd_ms = t_cmfd.elapsed().as_secs_f64() * 1.0e3;
+            let coarse_ms =
+                usize_to_f64(usize::try_from(cmfd_sol.cmfd_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6;
+            let fine_ms =
+                usize_to_f64(usize::try_from(cmfd_sol.fine_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6;
 
-        let dk = (cmfd_sol.solution.keff - ref_sol.keff).abs();
-        let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
-        align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
-        let l2_diff = scalar_flux_l2_rel_diff(&op, &ref_sol.flux.0, &flux_cmp);
+            let dk = (cmfd_sol.solution.keff - ref_sol.keff).abs();
+            let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
+            align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
+            let l2_diff = scalar_flux_l2_rel_diff(&op, &ref_sol.flux.0, &flux_cmp);
+            eprintln!(
+                "[307-hex {mode:?}/{gmode:?}] cycles={} sweeps={}/{} dk={dk:.3e} l2={l2_diff:.3e} res={:.3e}/{:.3e} wall={cmfd_ms:.2}ms (ref={ref_ms:.2}ms, x{:.2}) coarse={coarse_ms:.2}ms ({:.2}ms/cyc) fine={fine_ms:.2}ms",
+                cmfd_sol.cmfd_cycles,
+                cmfd_sol.fine_sweeps,
+                ref_prof.group_sweeps,
+                cmfd_sol.solution.residual,
+                ref_sol.residual,
+                ref_ms / cmfd_ms.max(1.0e-6),
+                coarse_ms / usize_to_f64(cmfd_sol.cmfd_cycles.max(1)),
+            );
 
-        assert!(
-            dk < 1.0e-8,
-            "307-hex {mode:?} |Delta k_eff|={dk} >= 1e-8 (cmfd={}, ref={})",
-            cmfd_sol.solution.keff,
-            ref_sol.keff
-        );
-        assert!(
-            l2_diff < 1.0e-7,
-            "307-hex {mode:?} flux L2 diff={l2_diff} >= 1e-7"
-        );
-        assert!(
-            cmfd_sol.fine_sweeps < usize::try_from(ref_prof.group_sweeps).unwrap_or(usize::MAX),
-            "307-hex {mode:?} CMFD fine_sweeps ({}) should be < Wielandt group_sweeps ({})",
-            cmfd_sol.fine_sweeps,
-            ref_prof.group_sweeps
-        );
+            assert!(
+                dk < 1.0e-8,
+                "307-hex {mode:?}/{gmode:?} |Delta k_eff|={dk} >= 1e-8 (cmfd={}, ref={})",
+                cmfd_sol.solution.keff,
+                ref_sol.keff
+            );
+            assert!(
+                l2_diff < 1.0e-7,
+                "307-hex {mode:?}/{gmode:?} flux L2 diff={l2_diff} >= 1e-7"
+            );
+            assert!(
+                cmfd_sol.fine_sweeps < usize::try_from(ref_prof.group_sweeps).unwrap_or(usize::MAX),
+                "307-hex {mode:?}/{gmode:?} CMFD fine_sweeps ({}) should be < Wielandt group_sweeps ({})",
+                cmfd_sol.fine_sweeps,
+                ref_prof.group_sweeps
+            );
+        }
     }
 }
 
@@ -636,9 +669,9 @@ fn verify_2g_hexz_307hex(eigen_cfg: EigenConfig, tol: &EigenTol) {
 fn two_group_hexz_7hex_and_307hex_cmfd_parity_sp3_and_p1() {
     let tol = EigenTol {
         k_tol: 1.0e-9,
-        flux_tol: 5.0e-8,
-        fiss_tol: 5.0e-8,
-        inner_floor: 1.0e-10,
+        flux_tol: 2.0e-9,
+        fiss_tol: 2.0e-9,
+        inner_floor: 1.0e-11,
     };
     let eigen_cfg = EigenConfig {
         solver: EigenSolverKind::Wielandt,
@@ -710,6 +743,22 @@ fn ecco33_hexz_1g_and_2g_cmfd_parity_and_cpu_speedup() {
             let mut flux_cmp = cmfd_sol.solution.flux.0.clone();
             align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
             let l2_diff = scalar_flux_l2_rel_diff(&op, &ref_sol.flux.0, &flux_cmp);
+            let coarse_ms =
+                usize_to_f64(usize::try_from(cmfd_sol.cmfd_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6;
+            let fine_ms =
+                usize_to_f64(usize::try_from(cmfd_sol.fine_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6;
+            let total_prof_ms = coarse_ms + fine_ms;
+            let coarse_pct = if total_prof_ms > 0.0 {
+                100.0 * coarse_ms / total_prof_ms
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[ECCO-33 {mode:?}/{gmode:?}] cycles={} sweeps={}/{ref_sweeps} dk={dk:.3e} l2={l2_diff:.3e} wall={cmfd_ms:.2}ms (ref={ref_ms:.2}ms, x{:.2}) coarse={coarse_ms:.2}ms ({coarse_pct:.1}%)",
+                cmfd_sol.cmfd_cycles,
+                cmfd_sol.fine_sweeps,
+                ref_ms / cmfd_ms.max(1e-6),
+            );
 
             assert!(
                 dk < 1.0e-8,
@@ -859,6 +908,654 @@ fn cmfd_handles_upscatter_and_2d_axial_buckling_sp3_and_p1() {
                 "upscatter {mode:?}/{gmode:?} l2={l2_diff}"
             );
             assert!(cmfd_sol.solution.residual < tol.fiss_tol);
+        }
+    }
+}
+
+fn verify_release_2g_2456cell(eigen_cfg: &EigenConfig, tol: &EigenTol) {
+    // 1) Medium/large 2G 3D Hex-Z core: 307 sector-120 hexes x 8 axial layers = 2,456 cells (4,912 SP3 DOF)
+    let coords_2g = hex_sector120_coords(17);
+    let nz_2g = 8_usize;
+    let reg_2g = build_hexz_core_regions(&coords_2g, nz_2g, 10, 14);
+    let mut base_2g = Hex2dMesh::new(
+        &coords_2g,
+        &reg_2g[..coords_2g.len()],
+        21.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    base_2g.apply_sector120_symmetry_bcs(17, 2).unwrap();
+    let z_2g: Vec<f64> = (0..=nz_2g)
+        .map(|i| 180.0 * usize_to_f64(i) / usize_to_f64(nz_2g))
+        .collect();
+    let mesh_2g = HexZMesh::new(
+        base_2g,
+        z_2g,
+        Some(reg_2g.clone()),
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    let xs_2g = build_2g_heterogeneous_xs(&reg_2g);
+    let fvm_2g = FvmNeutronicsSolver::new(TransportMode::TransportSp3, *eigen_cfg);
+    let op_2g = fvm_2g.assemble_system(&mesh_2g, &xs_2g).unwrap();
+    let t_ref_2g = Instant::now();
+    let (ref_2g, prof_2g) = fvm_2g.solve_eigenvalue_profiled(&op_2g, tol).unwrap();
+    let ref_2g_ms = t_ref_2g.elapsed().as_secs_f64() * 1.0e3;
+
+    let cfg_1g = CmfdConfig {
+        group_mode: CmfdGroupMode::OneGroup,
+        ..Default::default()
+    };
+    let t_cmfd_2g = Instant::now();
+    let sol_2g =
+        solve_eigenvalue_cmfd(&mesh_2g, &xs_2g, &op_2g, eigen_cfg, &cfg_1g, tol, None).unwrap();
+    let cmfd_2g_ms = t_cmfd_2g.elapsed().as_secs_f64() * 1.0e3;
+    let dk_2g = (sol_2g.solution.keff - ref_2g.keff).abs();
+    let coarse_2g_ms =
+        usize_to_f64(usize::try_from(sol_2g.cmfd_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6;
+    let coarse_2g_per_cyc = coarse_2g_ms / usize_to_f64(sol_2g.cmfd_cycles.max(1));
+    eprintln!(
+        "[release 2G 2456-cell 1G-CMFD] cycles={} sweeps={}/{} dk={dk_2g:.3e} wall={cmfd_2g_ms:.2}ms (ref={ref_2g_ms:.2}ms, x{:.2}) coarse={coarse_2g_ms:.2}ms ({coarse_2g_per_cyc:.3}ms/cyc)",
+        sol_2g.cmfd_cycles,
+        sol_2g.fine_sweeps,
+        prof_2g.group_sweeps,
+        ref_2g_ms / cmfd_2g_ms.max(1.0e-6),
+    );
+    assert!(dk_2g < 1.0e-8, "2G 2456-cell |Delta k_eff|={dk_2g} >= 1e-8");
+    assert!(sol_2g.solution.residual < tol.fiss_tol);
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            cmfd_2g_ms < ref_2g_ms,
+            "2G 2456-cell 1G-CMFD expected speedup: cmfd={cmfd_2g_ms:.2}ms vs ref={ref_2g_ms:.2}ms"
+        );
+        assert!(
+            coarse_2g_per_cyc < 2.0,
+            "2G 2456-cell 1G-CMFD coarse/cycle={coarse_2g_per_cyc:.3}ms >= 2.0ms"
+        );
+    }
+}
+
+fn verify_release_ecco33_1014cell(eigen_cfg: &EigenConfig, tol: &EigenTol) {
+    // 2) ECCO-33 3D Hex-Z core: 169 hexes x 6 axial layers = 1,014 cells x 33G (66,924 SP3 DOF)
+    let coords_33 = hex_ring_coords(7);
+    assert_eq!(coords_33.len(), 169);
+    let nz_33 = 6_usize;
+    let reg_33 = build_hexz_core_regions(&coords_33, nz_33, 4, 5);
+    let base_33 = Hex2dMesh::new(
+        &coords_33,
+        &reg_33[..coords_33.len()],
+        21.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let mesh_33 = HexZMesh::new(
+        base_33,
+        vec![0.0, 20.0, 50.0, 80.0, 110.0, 140.0, 160.0],
+        Some(reg_33.clone()),
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let xs_33 = build_ecco33_xs(&reg_33);
+    let fvm_33 = FvmNeutronicsSolver::new(TransportMode::TransportSp3, *eigen_cfg);
+    let op_33 = fvm_33.assemble_system(&mesh_33, &xs_33).unwrap();
+    let t_ref_33 = Instant::now();
+    let (ref_33, prof_33) = fvm_33.solve_eigenvalue_profiled(&op_33, tol).unwrap();
+    let ref_33_ms = t_ref_33.elapsed().as_secs_f64() * 1.0e3;
+
+    for gmode in [
+        CmfdGroupMode::OneGroup,
+        CmfdGroupMode::TwoGroup { fast_split: 11 },
+    ] {
+        let cmfd_cfg = CmfdConfig {
+            group_mode: gmode,
+            ..Default::default()
+        };
+        let t_cmfd_33 = Instant::now();
+        let sol_33 =
+            solve_eigenvalue_cmfd(&mesh_33, &xs_33, &op_33, eigen_cfg, &cmfd_cfg, tol, None)
+                .unwrap();
+        let cmfd_33_ms = t_cmfd_33.elapsed().as_secs_f64() * 1.0e3;
+        let dk_33 = (sol_33.solution.keff - ref_33.keff).abs();
+        let mut flux_cmp = sol_33.solution.flux.0.clone();
+        align_flux_sign_and_norm(&op_33, &ref_33.flux.0, &mut flux_cmp);
+        let l2_33 = scalar_flux_l2_rel_diff(&op_33, &ref_33.flux.0, &flux_cmp);
+        let coarse_ms =
+            usize_to_f64(usize::try_from(sol_33.cmfd_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6;
+        let fine_ms =
+            usize_to_f64(usize::try_from(sol_33.fine_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6;
+        let coarse_frac = coarse_ms / (coarse_ms + fine_ms).max(1.0e-9);
+        let coarse_per_cyc = coarse_ms / usize_to_f64(sol_33.cmfd_cycles.max(1));
+        eprintln!(
+            "[release ECCO-33 1014-cell {gmode:?}] cycles={} sweeps={}/{} dk={dk_33:.3e} l2={l2_33:.3e} wall={cmfd_33_ms:.2}ms (ref={ref_33_ms:.2}ms, x{:.2}) coarse={coarse_ms:.2}ms ({coarse_per_cyc:.3}ms/cyc, {:.1}%)",
+            sol_33.cmfd_cycles,
+            sol_33.fine_sweeps,
+            prof_33.group_sweeps,
+            ref_33_ms / cmfd_33_ms.max(1.0e-6),
+            coarse_frac * 100.0,
+        );
+        assert!(
+            dk_33 < 1.0e-8,
+            "ECCO-33 1014-cell {gmode:?} |Delta k_eff|={dk_33} >= 1e-8"
+        );
+        assert!(
+            l2_33 < 1.0e-7,
+            "ECCO-33 1014-cell {gmode:?} flux L2={l2_33} >= 1e-7"
+        );
+        assert!(sol_33.solution.residual < tol.fiss_tol);
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(
+                cmfd_33_ms < ref_33_ms,
+                "ECCO-33 1014-cell {gmode:?} expected speedup: cmfd={cmfd_33_ms:.2}ms vs ref={ref_33_ms:.2}ms"
+            );
+            assert!(
+                coarse_frac < 0.50,
+                "ECCO-33 1014-cell {gmode:?} coarse wall fraction {:.1}% >= 50%",
+                coarse_frac * 100.0
+            );
+        }
+    }
+}
+
+#[test]
+fn release_timing_and_parity_large_2g_and_ecco33() {
+    let tol = EigenTol {
+        k_tol: 1.0e-9,
+        flux_tol: 5.0e-8,
+        fiss_tol: 5.0e-8,
+        inner_floor: 1.0e-10,
+    };
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+    verify_release_2g_2456cell(&eigen_cfg, &tol);
+    verify_release_ecco33_1014cell(&eigen_cfg, &tol);
+}
+
+#[test]
+#[ignore = "large 16,542-cell x 33G SPX-scale benchmark; run explicitly with --ignored"]
+fn bench_large_919hex_18layer_ecco33_cmfd() {
+    let coords = hex_ring_coords(17); // 919 hexes x 18 layers = 16,542 cells x 33G
+    assert_eq!(coords.len(), 919);
+    let n_z = 18_usize;
+    let reg33 = build_hexz_core_regions(&coords, n_z, 10, 14);
+    let base = Hex2dMesh::new(
+        &coords,
+        &reg33[..coords.len()],
+        21.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let z_edges: Vec<f64> = (0..=n_z)
+        .map(|i| 180.0 * usize_to_f64(i) / usize_to_f64(n_z))
+        .collect();
+    let mesh = HexZMesh::new(
+        base,
+        z_edges,
+        Some(reg33.clone()),
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let xs = build_ecco33_xs(&reg33);
+    let tol = EigenTol {
+        k_tol: 1.0e-9,
+        flux_tol: 5.0e-8,
+        fiss_tol: 5.0e-8,
+        inner_floor: 1.0e-10,
+    };
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+    let t_asm = Instant::now();
+    let op = fvm.assemble_system(&mesh, &xs).unwrap();
+    let asm_ms = t_asm.elapsed().as_secs_f64() * 1.0e3;
+    eprintln!("[SPX-scale 919x18 33G asm={asm_ms:.1}ms]");
+
+    let mut k_1g = 0.0_f64;
+    for gmode in [
+        CmfdGroupMode::OneGroup,
+        CmfdGroupMode::TwoGroup { fast_split: 11 },
+    ] {
+        let cmfd_cfg = CmfdConfig {
+            group_mode: gmode,
+            ..Default::default()
+        };
+        let t_cmfd = Instant::now();
+        let cmfd_sol =
+            solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cmfd_cfg, &tol, None).unwrap();
+        let cmfd_ms = t_cmfd.elapsed().as_secs_f64() * 1.0e3;
+        if matches!(gmode, CmfdGroupMode::OneGroup) {
+            k_1g = cmfd_sol.solution.keff;
+        }
+        let dk = (cmfd_sol.solution.keff - k_1g).abs();
+        let coarse_ms =
+            usize_to_f64(usize::try_from(cmfd_sol.cmfd_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6;
+        let fine_ms =
+            usize_to_f64(usize::try_from(cmfd_sol.fine_wall_ns).unwrap_or(usize::MAX)) * 1.0e-6;
+        eprintln!(
+            "[SPX-scale 919x18 33G {gmode:?}] k={:.8} cycles={} sweeps={} dk_vs_1g={dk:.3e} wall={cmfd_ms:.1}ms coarse={coarse_ms:.1}ms fine={fine_ms:.1}ms",
+            cmfd_sol.solution.keff, cmfd_sol.cmfd_cycles, cmfd_sol.fine_sweeps,
+        );
+        assert!(dk < 1.0e-8, "919x18 {gmode:?} dk={dk}");
+    }
+}
+
+#[test]
+fn tri_sector120_quotient_matches_full_core_exact_pcm() {
+    let coords_full = hex_ring_coords(2);
+    let coords_sec = hex_sector120_coords(2);
+    assert_eq!(coords_full.len(), 19);
+    assert_eq!(coords_sec.len(), 7);
+    let nz = 3_usize;
+    let region_for_coord = |iz: usize, c: &AxialCoord| -> usize {
+        if iz == 0 || iz == 2 {
+            1
+        } else if matches!((c.q, c.r), (0 | -1, 0) | (0, 1) | (1, -1)) {
+            0
+        } else if matches!((c.q, c.r), (-1, 2 | -1) | (2, -1)) {
+            2
+        } else {
+            1
+        }
+    };
+    let mut reg_full_2d = Vec::with_capacity(coords_full.len());
+    for c in &coords_full {
+        reg_full_2d.push(region_for_coord(1, c));
+    }
+    let mut reg_sec_2d = Vec::with_capacity(coords_sec.len());
+    for c in &coords_sec {
+        reg_sec_2d.push(region_for_coord(1, c));
+    }
+
+    let z_edges = vec![0.0, 20.0, 80.0, 100.0];
+    let tol = EigenTol {
+        k_tol: 1.0e-12,
+        flux_tol: 1.0e-11,
+        fiss_tol: 1.0e-11,
+        inner_floor: 1.0e-13,
+    };
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+
+    for k_sub in [1_usize, 2_usize] {
+        let cph = 6 * k_sub * k_sub;
+        let mut reg_full_3d = Vec::with_capacity(nz * coords_full.len() * cph);
+        let mut reg_sec_3d = Vec::with_capacity(nz * coords_sec.len() * cph);
+        for iz in 0..nz {
+            for c in &coords_full {
+                let r = region_for_coord(iz, c);
+                for _ in 0..cph {
+                    reg_full_3d.push(r);
+                }
+            }
+            for c in &coords_sec {
+                let r = region_for_coord(iz, c);
+                for _ in 0..cph {
+                    reg_sec_3d.push(r);
+                }
+            }
+        }
+        let base_full = Hex2dMesh::new(
+            &coords_full,
+            &reg_full_2d,
+            17.90,
+            HexSubdivision::Tri(k_sub),
+            None,
+            BoundaryCond::Albedo(vec![0.0; 2]),
+        )
+        .unwrap();
+        let mesh_full = HexZMesh::new(
+            base_full,
+            z_edges.clone(),
+            Some(reg_full_3d.clone()),
+            BoundaryCond::Albedo(vec![0.0; 2]),
+        )
+        .unwrap();
+        let xs_full = build_2g_heterogeneous_xs(&reg_full_3d);
+        let op_full = fvm.assemble_system(&mesh_full, &xs_full).unwrap();
+        let sol_full = fvm.solve_eigenvalue(&op_full, &tol).unwrap();
+
+        let mut base_sec = Hex2dMesh::new(
+            &coords_sec,
+            &reg_sec_2d,
+            17.90,
+            HexSubdivision::Tri(k_sub),
+            None,
+            BoundaryCond::Albedo(vec![0.0; 2]),
+        )
+        .unwrap();
+        base_sec.apply_sector120_symmetry_bcs(2, 2).unwrap();
+        let mesh_sec = HexZMesh::new(
+            base_sec,
+            z_edges.clone(),
+            Some(reg_sec_3d.clone()),
+            BoundaryCond::Albedo(vec![0.0; 2]),
+        )
+        .unwrap();
+        let xs_sec = build_2g_heterogeneous_xs(&reg_sec_3d);
+        let op_sec = fvm.assemble_system(&mesh_sec, &xs_sec).unwrap();
+        let sol_sec = fvm.solve_eigenvalue(&op_sec, &tol).unwrap();
+
+        let mismatch_pcm = (sol_sec.keff - sol_full.keff).abs() * 1.0e5;
+        eprintln!(
+            "[19-hex Tri({k_sub}) C3 quotient] full={:.12} sec={:.12} mismatch={mismatch_pcm:.3e} pcm",
+            sol_full.keff, sol_sec.keff
+        );
+        assert!(
+            mismatch_pcm < 1.0e-7,
+            "Tri({k_sub}) sector120 quotient mismatch {mismatch_pcm:.3e} pcm >= 1e-7 pcm"
+        );
+    }
+}
+
+#[test]
+fn cmfd_ecco33_verification_tol_exits_below_max_cycles() {
+    let coords = hex_ring_coords(5); // 91 hexes x 6 axial layers = 546 cells x 33G
+    let nz = 6_usize;
+    let reg33 = build_hexz_core_regions(&coords, nz, 3, 4);
+    let base = Hex2dMesh::new(
+        &coords,
+        &reg33[..coords.len()],
+        21.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let z_edges: Vec<f64> = (0..=nz)
+        .map(|i| 160.0 * usize_to_f64(i) / usize_to_f64(nz))
+        .collect();
+    let mesh = HexZMesh::new(
+        base,
+        z_edges,
+        Some(reg33.clone()),
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let xs = build_ecco33_xs(&reg33);
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+    let tol = EigenTol {
+        k_tol: 1.0e-10,
+        flux_tol: 1.0e-9,
+        fiss_tol: 1.0e-9,
+        inner_floor: 1.0e-11,
+    };
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+    let op = fvm.assemble_system(&mesh, &xs).unwrap();
+    let ref_sol = fvm.solve_eigenvalue(&op, &tol).unwrap();
+
+    for gmode in [
+        CmfdGroupMode::OneGroup,
+        CmfdGroupMode::TwoGroup { fast_split: 11 },
+    ] {
+        let cmfd_cfg = CmfdConfig {
+            group_mode: gmode,
+            ..Default::default()
+        };
+        let sol =
+            solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cmfd_cfg, &tol, None).unwrap();
+        let dk = (sol.solution.keff - ref_sol.keff).abs();
+        eprintln!(
+            "[ECCO-33 verif-tol {gmode:?}] cycles={} sweeps={} dk={dk:.3e} res={:.3e}",
+            sol.cmfd_cycles, sol.fine_sweeps, sol.solution.residual,
+        );
+        assert!(
+            sol.cmfd_cycles < cmfd_cfg.max_cycles,
+            "{gmode:?} hit max_cycles={}",
+            cmfd_cfg.max_cycles
+        );
+        assert!(
+            sol.solution.residual < tol.fiss_tol,
+            "{gmode:?} res={} >= {}",
+            sol.solution.residual,
+            tol.fiss_tol
+        );
+        assert!(dk < 1.0e-10, "{gmode:?} dk={dk} >= 1e-10");
+    }
+}
+
+#[test]
+fn spatially_aggregated_cmfd_matches_wielandt_full_core_and_periodic_sector() {
+    let z_edges = vec![0.0, 20.0, 50.0, 80.0, 100.0];
+    let nz = z_edges.len() - 1;
+    let tol = EigenTol {
+        k_tol: 1.0e-12,
+        flux_tol: 1.0e-11,
+        fiss_tol: 1.0e-11,
+        inner_floor: 1.0e-13,
+    };
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+    for (sector, coords) in [(false, hex_ring_coords(2)), (true, hex_sector120_coords(2))] {
+        for k_sub in [1_usize, 2_usize] {
+            let cph = 6 * k_sub * k_sub;
+            let reg_2d: Vec<usize> = coords
+                .iter()
+                .map(|c| usize::from(c.q != 0 || c.r != 0))
+                .collect();
+            let mut reg_3d = Vec::with_capacity(nz * coords.len() * cph);
+            for iz in 0..nz {
+                for (h, _) in coords.iter().enumerate() {
+                    let r = if iz == 0 || iz + 1 == nz {
+                        1
+                    } else {
+                        reg_2d[h]
+                    };
+                    reg_3d.extend(std::iter::repeat_n(r, cph));
+                }
+            }
+            let mut base = Hex2dMesh::new(
+                &coords,
+                &reg_2d,
+                17.90,
+                HexSubdivision::Tri(k_sub),
+                None,
+                BoundaryCond::Albedo(vec![0.0; 2]),
+            )
+            .unwrap();
+            if sector {
+                base.apply_sector120_symmetry_bcs(2, 2).unwrap();
+            }
+            let mesh = HexZMesh::new(
+                base,
+                z_edges.clone(),
+                Some(reg_3d.clone()),
+                BoundaryCond::Albedo(vec![0.0; 2]),
+            )
+            .unwrap();
+            let xs = build_2g_heterogeneous_xs(&reg_3d);
+            let op = fvm.assemble_system(&mesh, &xs).unwrap();
+            let ref_sol = fvm.solve_eigenvalue(&op, &tol).unwrap();
+            let cfg = CmfdConfig {
+                spatial_block: cph,
+                ..Default::default()
+            };
+            let agg = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None).unwrap();
+            let dk = (agg.solution.keff - ref_sol.keff).abs();
+            let mut flux_cmp = agg.solution.flux.0.clone();
+            align_flux_sign_and_norm(&op, &ref_sol.flux.0, &mut flux_cmp);
+            let l2 = scalar_flux_l2_rel_diff(&op, &ref_sol.flux.0, &flux_cmp);
+            eprintln!(
+                "[aggregated CMFD sector={sector} Tri({k_sub}) block={cph}] cycles={} dk={dk:.3e} l2={l2:.3e} res={:.3e}",
+                agg.cmfd_cycles, agg.solution.residual
+            );
+            assert!(
+                dk < 1.0e-10,
+                "aggregated CMFD |dk|={dk:.3e} (sector={sector}, Tri({k_sub}))"
+            );
+            assert!(
+                l2 < 1.0e-8,
+                "aggregated CMFD flux L2={l2:.3e} (sector={sector}, Tri({k_sub}))"
+            );
+            assert!(agg.solution.residual < tol.fiss_tol);
+            assert!(
+                agg.cmfd_cycles < cfg.max_cycles,
+                "aggregated CMFD hit the cycle cap"
+            );
+        }
+    }
+    let bad = CmfdConfig {
+        spatial_block: 5,
+        ..Default::default()
+    };
+    let coords = hex_ring_coords(1);
+    let reg: Vec<usize> = vec![0; coords.len() * 6 * 2];
+    let base = Hex2dMesh::new(
+        &coords,
+        &vec![0; coords.len()],
+        17.90,
+        HexSubdivision::Tri(1),
+        None,
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    let mesh = HexZMesh::new(
+        base,
+        vec![0.0, 50.0, 100.0],
+        Some(reg.clone()),
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    let xs = build_2g_heterogeneous_xs(&reg);
+    let op = fvm.assemble_system(&mesh, &xs).unwrap();
+    assert!(
+        solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &bad, &tol, None).is_err(),
+        "a block that does not divide the cell count must be rejected (C27)"
+    );
+}
+
+#[test]
+fn adjoint_cmfd_matches_wielandt_adjoint_full_core_and_periodic_sector() {
+    let z_edges = vec![0.0, 20.0, 50.0, 80.0, 100.0];
+    let nz = z_edges.len() - 1;
+    let tol = EigenTol {
+        k_tol: 1.0e-12,
+        flux_tol: 1.0e-11,
+        fiss_tol: 1.0e-11,
+        inner_floor: 1.0e-13,
+    };
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+    for (sector, coords) in [(false, hex_ring_coords(2)), (true, hex_sector120_coords(2))] {
+        for k_sub in [1_usize, 2_usize] {
+            let cph = 6 * k_sub * k_sub;
+            let reg_2d: Vec<usize> = coords
+                .iter()
+                .map(|c| usize::from(c.q != 0 || c.r != 0))
+                .collect();
+            let mut reg_3d = Vec::with_capacity(nz * coords.len() * cph);
+            for iz in 0..nz {
+                for (h, _) in coords.iter().enumerate() {
+                    let r = if iz == 0 || iz + 1 == nz {
+                        1
+                    } else {
+                        reg_2d[h]
+                    };
+                    reg_3d.extend(std::iter::repeat_n(r, cph));
+                }
+            }
+            let mut base = Hex2dMesh::new(
+                &coords,
+                &reg_2d,
+                17.90,
+                HexSubdivision::Tri(k_sub),
+                None,
+                BoundaryCond::Albedo(vec![0.0; 2]),
+            )
+            .unwrap();
+            if sector {
+                base.apply_sector120_symmetry_bcs(2, 2).unwrap();
+            }
+            let mesh = HexZMesh::new(
+                base,
+                z_edges.clone(),
+                Some(reg_3d.clone()),
+                BoundaryCond::Albedo(vec![0.0; 2]),
+            )
+            .unwrap();
+            let xs = build_2g_heterogeneous_xs(&reg_3d);
+            let op = fvm.assemble_system(&mesh, &xs).unwrap();
+            let fwd = fvm.solve_eigenvalue(&op, &tol).unwrap();
+            let ref_adj = fvm
+                .solve_adjoint_with_guess(&op, Some(fwd.keff), &tol, None)
+                .unwrap();
+            for (label, cfg) in [
+                ("cell 1G", CmfdConfig::default()),
+                (
+                    "node 1G",
+                    CmfdConfig {
+                        spatial_block: cph,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "cell 2G",
+                    CmfdConfig {
+                        group_mode: CmfdGroupMode::TwoGroup { fast_split: 1 },
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let adj = solve_adjoint_cmfd(
+                    &mesh,
+                    &xs,
+                    &op,
+                    &eigen_cfg,
+                    &cfg,
+                    &tol,
+                    Some(fwd.keff),
+                    Some((&fwd.flux, fwd.keff)),
+                )
+                .unwrap();
+                let dk = (adj.solution.keff - ref_adj.keff).abs();
+                let mut flux_cmp = adj.solution.flux.0.clone();
+                align_flux_sign_and_norm(&op, &ref_adj.flux.0, &mut flux_cmp);
+                let l2 = scalar_flux_l2_rel_diff(&op, &ref_adj.flux.0, &flux_cmp);
+                eprintln!(
+                    "[adjoint CMFD {label} sector={sector} Tri({k_sub})] cycles={} sweeps={} dk={dk:.3e} l2={l2:.3e} res={:.3e}",
+                    adj.cmfd_cycles, adj.fine_sweeps, adj.solution.residual
+                );
+                assert!(
+                    adj.cmfd_cycles > 0,
+                    "{label}: CMFD adjoint must not bypass to Wielandt"
+                );
+                assert!(
+                    adj.cmfd_cycles < cfg.max_cycles,
+                    "{label}: hit the cycle cap"
+                );
+                assert!(dk < 1.0e-10, "{label} adjoint |dk|={dk:.3e}");
+                assert!((adj.solution.keff - fwd.keff).abs() < 1.0e-10);
+                assert!(l2 < 1.0e-8, "{label} adjoint flux L2={l2:.3e}");
+                assert!(adj.solution.residual < tol.fiss_tol.max(1.0e-11));
+            }
         }
     }
 }

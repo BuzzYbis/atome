@@ -367,6 +367,35 @@ pub(crate) fn solve_channel_enthalpy_robin(
     )
 }
 
+fn compute_enthalpy_scale_w(
+    hyd: &ChannelHydraulics,
+    abs_mdot: f64,
+    q_wall_w: &[f64],
+    q_iwf_w: &[f64],
+    transient_prev: Option<(&[f64], f64)>,
+    robin_wall: Option<(&[f64], &[f64])>,
+    q_net_w: &mut Vec<f64>,
+) -> f64 {
+    let mut scale_w = abs_mdot * 1.0e5;
+    for (j, (&qw, &qi)) in q_wall_w.iter().zip(q_iwf_w).enumerate() {
+        let qn = qw - qi;
+        q_net_w.push(qn);
+        scale_w = scale_w.max(qn.abs());
+        if let Some((t_ref, u_wall)) = robin_wall {
+            scale_w = scale_w.max(0.5 * u_wall[j] * t_ref[j].abs());
+        }
+    }
+    scale_w = scale_w.max(1.0);
+    if let Some((h_prev, dt_s)) = transient_prev {
+        let rho_ref = 860.0_f64;
+        for (&dz, &hp) in hyd.dz_m.iter().zip(h_prev) {
+            let storage_w = (rho_ref * hyd.bundle.a_flow_m2 * dz / dt_s) * hp.abs().max(1.0e5);
+            scale_w = scale_w.max(storage_w);
+        }
+    }
+    scale_w
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal channel enthalpy solver implementation with optional transient and Robin wall terms"
@@ -401,16 +430,15 @@ fn solve_channel_enthalpy_impl(
     let abs_mdot = mdot_kg_s.abs();
 
     let mut q_net_w = Vec::with_capacity(n_z);
-    let mut scale_w = abs_mdot * 1.0e5;
-    for j in 0..n_z {
-        let qn = q_wall_w[j] - q_iwf_w[j];
-        q_net_w.push(qn);
-        scale_w = scale_w.max(qn.abs());
-        if let Some((t_ref, u_wall)) = robin_wall {
-            scale_w = scale_w.max(0.5 * u_wall[j] * t_ref[j].abs());
-        }
-    }
-    scale_w = scale_w.max(1.0);
+    let scale_w = compute_enthalpy_scale_w(
+        hyd,
+        abs_mdot,
+        q_wall_w,
+        q_iwf_w,
+        transient_prev,
+        robin_wall,
+        &mut q_net_w,
+    );
 
     let mut h_cur = match transient_prev {
         Some((h_prev, _)) => h_prev.to_vec(),
@@ -481,7 +509,7 @@ fn solve_channel_enthalpy_impl(
             h_cur[j] += alpha * dh[j];
             max_dh = max_dh.max((alpha * dh[j]).abs());
         }
-        if max_dh <= tol_rel * 1.0e-2 && max_res <= tol_rel * 10.0 * scale_w {
+        if max_dh <= tol_rel * 1.0e5 && max_res <= tol_rel * 10.0 * scale_w {
             eval_channel_thermo_state(eos, p_ref, &h_cur, &mut st)?;
             converged = true;
             break;

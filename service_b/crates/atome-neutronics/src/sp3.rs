@@ -95,6 +95,25 @@ pub fn assemble_within_group_with_pattern(
     }
 }
 
+pub(crate) fn assemble_within_group_with_pattern_prevalidated(
+    mode: TransportMode,
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    group: usize,
+    pattern: &MeshSparsityPattern,
+) -> Result<(WithinGroupOperator, Vec<f64>), SolverErr> {
+    match mode {
+        TransportMode::TransportSp3 => {
+            let (mat, rhs) = assemble_sp3_with_pattern_core(mesh, xs, group, pattern)?;
+            Ok((WithinGroupOperator::Sp3(mat), rhs))
+        }
+        TransportMode::DiffusionP1 => {
+            let (mat, rhs) = assemble_p1_with_pattern_core(mesh, xs, group, pattern)?;
+            Ok((WithinGroupOperator::P1(mat), rhs))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaceSparsitySlots {
     Interior {
@@ -303,11 +322,37 @@ pub fn build_mesh_bsr_pattern(
     build_flat_bsr_pattern(mesh.num_cells(), mesh.faces())
 }
 
-fn validate_xs_for_mesh(
-    mesh: &dyn GeometryEngine,
-    xs: &MacroXsField,
-    group: usize,
+fn validate_s0_cell_cached<'a>(
+    s0_cell: &'a CsrMatrixF64,
+    cell_idx: usize,
+    ng: usize,
+    cache: &mut Vec<&'a CsrMatrixF64>,
 ) -> Result<(), SolverErr> {
+    if cache.iter().any(|&cached| *cached == *s0_cell) {
+        return Ok(());
+    }
+    s0_cell
+        .validate("MacroXsField sig_s0")
+        .map_err(|e| match e {
+            SolverErr::InvalidInput(m) => SolverErr::InvalidInput(m.replacen(
+                "MacroXsField sig_s0",
+                &format!("MacroXsField cell {cell_idx} sig_s0"),
+                1,
+            )),
+            other => other,
+        })?;
+    if u32_to_usize(s0_cell.n_rows) != ng || u32_to_usize(s0_cell.n_cols) != ng {
+        return Err(SolverErr::InvalidInput(format!(
+            "cell {cell_idx} sig_s0 CSR dimensions != {ng}x{ng}"
+        )));
+    }
+    if cache.len() < 8 {
+        cache.push(s0_cell);
+    }
+    Ok(())
+}
+
+fn validate_mesh_xs_header(mesh: &dyn GeometryEngine, xs: &MacroXsField) -> Result<(), SolverErr> {
     let n_cells = mesh.num_cells();
     let volumes = mesh.cell_volumes();
     if volumes.len() != n_cells || volumes.iter().any(|&v| !v.is_finite() || v <= 0.0) {
@@ -328,12 +373,6 @@ fn validate_xs_for_mesh(
             xs.n_cells
         )));
     }
-    if group >= xs.n_groups {
-        return Err(SolverErr::InvalidInput(format!(
-            "group {group} >= xs.n_groups ({})",
-            xs.n_groups
-        )));
-    }
     if xs.sig_s0_cells.len() != n_cells
         || xs.sig_t.len() != n_cells * xs.n_groups
         || xs.sig_t2.len() != n_cells * xs.n_groups
@@ -344,24 +383,63 @@ fn validate_xs_for_mesh(
             "MacroXsField slice lengths do not match n_cells * n_groups".to_string(),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_mesh_and_xs_all_groups(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    pattern: &MeshSparsityPattern,
+) -> Result<(), SolverErr> {
+    pattern.check_mesh_compat(mesh)?;
+    validate_mesh_xs_header(mesh, xs)?;
     let ng = xs.n_groups;
+    let mut s0_cache: Vec<&CsrMatrixF64> = Vec::with_capacity(8);
     for (i, s0_cell) in xs.sig_s0_cells.iter().enumerate() {
-        // Static label on the hot path; the cell index is spliced in only on failure (same message).
-        s0_cell
-            .validate("MacroXsField sig_s0")
-            .map_err(|e| match e {
-                SolverErr::InvalidInput(m) => SolverErr::InvalidInput(m.replacen(
-                    "MacroXsField sig_s0",
-                    &format!("MacroXsField cell {i} sig_s0"),
-                    1,
-                )),
-                other => other,
-            })?;
-        if u32_to_usize(s0_cell.n_rows) != ng || u32_to_usize(s0_cell.n_cols) != ng {
-            return Err(SolverErr::InvalidInput(format!(
-                "cell {i} sig_s0 CSR dimensions != {ng}x{ng}"
-            )));
+        validate_s0_cell_cached(s0_cell, i, ng, &mut s0_cache)?;
+        for group in 0..ng {
+            let idx = i * ng + group;
+            let sig_t = xs.sig_t[idx];
+            let sig_t2 = xs.sig_t2[idx];
+            let d0 = xs.d0[idx];
+            let d2 = xs.d2[idx];
+            let sig_r = sig_t - s0_cell.diag_entry(group);
+            if !sig_t.is_finite()
+                || sig_t < 0.0
+                || !sig_t2.is_finite()
+                || sig_t2 <= 0.0
+                || !d0.is_finite()
+                || d0 <= 0.0
+                || !d2.is_finite()
+                || d2 <= 0.0
+                || !sig_r.is_finite()
+                || sig_r < 0.0
+            {
+                return Err(SolverErr::InvalidInput(format!(
+                    "cell {i} group {group} invalid XS (sig_t={sig_t}, sig_r={sig_r}, sig_t2={sig_t2}, d0={d0}, d2={d2})"
+                )));
+            }
         }
+    }
+    Ok(())
+}
+
+fn validate_xs_for_mesh(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    group: usize,
+) -> Result<(), SolverErr> {
+    validate_mesh_xs_header(mesh, xs)?;
+    if group >= xs.n_groups {
+        return Err(SolverErr::InvalidInput(format!(
+            "group {group} >= xs.n_groups ({})",
+            xs.n_groups
+        )));
+    }
+    let ng = xs.n_groups;
+    let mut s0_cache: Vec<&CsrMatrixF64> = Vec::with_capacity(8);
+    for (i, s0_cell) in xs.sig_s0_cells.iter().enumerate() {
+        validate_s0_cell_cached(s0_cell, i, ng, &mut s0_cache)?;
         let idx = i * ng + group;
         let sig_t = xs.sig_t[idx];
         let sig_t2 = xs.sig_t2[idx];
@@ -453,13 +531,14 @@ fn assemble_sp3_boundary_face(
 
 fn assemble_sp3_faces_with_pattern(
     mesh: &dyn GeometryEngine,
-    xs: &MacroXsField,
-    group: usize,
+    grp: (usize, usize),
+    d0_g: &[f64],
+    d2_g: &[f64],
     pattern: &MeshSparsityPattern,
     blocks: &mut [[f64; 4]],
     rhs: &mut [f64],
 ) -> Result<(), SolverErr> {
-    let ng = xs.n_groups;
+    let (group, ng) = grp;
     for (f, slot) in mesh.faces().iter().zip(pattern.face_slots.iter()) {
         let i = f.owner;
         let area = f.area_cm2;
@@ -467,9 +546,8 @@ fn assemble_sp3_faces_with_pattern(
             continue;
         }
         validate_face_geom(f)?;
-        let i_idx = i * ng + group;
-        let d0_i = xs.d0[i_idx];
-        let d2_i = xs.d2[i_idx];
+        let d0_i = d0_g[i];
+        let d2_i = d2_g[i];
 
         match (&f.kind, *slot) {
             (
@@ -491,17 +569,16 @@ fn assemble_sp3_faces_with_pattern(
                         "invalid interior neighbor distance".to_string(),
                     ));
                 }
-                let j_idx = j * ng + group;
-                let tau0 = area / (f.d_owner_cm / d0_i + dj / xs.d0[j_idx]);
-                let tau2 = area / (f.d_owner_cm / d2_i + dj / xs.d2[j_idx]);
+                let tau0 = area / (f.d_owner_cm / d0_i + dj / d0_g[j]);
+                let five_tau2 = 5.0 * (area / (f.d_owner_cm / d2_i + dj / d2_g[j]));
                 blocks[k_ii][0] += tau0;
-                blocks[k_ii][3] += 5.0 * tau2;
+                blocks[k_ii][3] += five_tau2;
                 blocks[k_jj][0] += tau0;
-                blocks[k_jj][3] += 5.0 * tau2;
+                blocks[k_jj][3] += five_tau2;
                 blocks[k_ij][0] -= tau0;
-                blocks[k_ij][3] -= 5.0 * tau2;
+                blocks[k_ij][3] -= five_tau2;
                 blocks[k_ji][0] -= tau0;
-                blocks[k_ji][3] -= 5.0 * tau2;
+                blocks[k_ji][3] -= five_tau2;
             }
             (FaceKind::Boundary(bc), FaceSparsitySlots::Boundary { k_ii }) => {
                 assemble_sp3_boundary_face(
@@ -523,23 +600,18 @@ fn assemble_sp3_faces_with_pattern(
     Ok(())
 }
 
-/// Assembles the symmetric `times-5` scaled within-group 2x2 BSR operator and boundary MMS RHS
-/// for `group` using a precomputed [`MeshSparsityPattern`].
-///
-/// # Errors
-/// Returns [`SolverErr`] if `pattern`, `mesh`, `xs`, or `group` fail validation or assembly.
-pub fn assemble_within_group_sp3_with_pattern(
+fn assemble_sp3_with_pattern_core(
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
     group: usize,
     pattern: &MeshSparsityPattern,
 ) -> Result<(Bsr2x2MatrixF64, Vec<f64>), SolverErr> {
-    pattern.check_mesh_compat(mesh)?;
-    validate_xs_for_mesh(mesh, xs, group)?;
     let n_cells = pattern.n_cells;
     let ng = xs.n_groups;
     let mut blocks = vec![[0.0_f64; 4]; pattern.indices.len()];
     let mut rhs = vec![0.0_f64; 2 * n_cells];
+    let mut d0_g = Vec::with_capacity(n_cells);
+    let mut d2_g = Vec::with_capacity(n_cells);
     let volumes = mesh.cell_volumes();
     let bz2 = mesh.axial_buckling_sq().unwrap_or(0.0);
 
@@ -556,13 +628,23 @@ pub fn assemble_within_group_sp3_with_pattern(
         let sig_t2 = xs.sig_t2[idx];
         let d0 = xs.d0[idx];
         let d2 = xs.d2[idx];
+        d0_g.push(d0);
+        d2_g.push(d2);
         blocks[k][0] += v * (sig_r + d0 * bz2);
         blocks[k][1] += -2.0 * v * sig_r;
         blocks[k][2] += -2.0 * v * sig_r;
         blocks[k][3] += v * (4.0 * sig_r + 5.0 * sig_t2 + 5.0 * d2 * bz2);
     }
 
-    assemble_sp3_faces_with_pattern(mesh, xs, group, pattern, &mut blocks, &mut rhs)?;
+    assemble_sp3_faces_with_pattern(
+        mesh,
+        (group, ng),
+        &d0_g,
+        &d2_g,
+        pattern,
+        &mut blocks,
+        &mut rhs,
+    )?;
     if blocks.iter().any(|b| b.iter().any(|v| !v.is_finite())) {
         return Err(SolverErr::InvalidInput(
             "within-group SP3: BSR contains non-finite block entry".to_string(),
@@ -578,6 +660,22 @@ pub fn assemble_within_group_sp3_with_pattern(
         },
         rhs,
     ))
+}
+
+/// Assembles the symmetric `times-5` scaled within-group 2x2 BSR operator and boundary MMS RHS
+/// for `group` using a precomputed [`MeshSparsityPattern`].
+///
+/// # Errors
+/// Returns [`SolverErr`] if `pattern`, `mesh`, `xs`, or `group` fail validation or assembly.
+pub fn assemble_within_group_sp3_with_pattern(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    group: usize,
+    pattern: &MeshSparsityPattern,
+) -> Result<(Bsr2x2MatrixF64, Vec<f64>), SolverErr> {
+    pattern.check_mesh_compat(mesh)?;
+    validate_xs_for_mesh(mesh, xs, group)?;
+    assemble_sp3_with_pattern_core(mesh, xs, group, pattern)
 }
 
 /// Assembles the symmetric `times-5` scaled within-group 2x2 BSR operator and boundary MMS RHS
@@ -638,23 +736,17 @@ fn assemble_p1_boundary_face(
     Ok(())
 }
 
-/// Assembles the symmetric within-group scalar `P1` Diffusion CSR operator and boundary MMS RHS
-/// using a precomputed [`MeshSparsityPattern`].
-///
-/// # Errors
-/// Returns [`SolverErr`] if `pattern`, `mesh`, `xs`, or `group` fail validation or assembly.
-pub fn assemble_within_group_p1_with_pattern(
+fn assemble_p1_with_pattern_core(
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
     group: usize,
     pattern: &MeshSparsityPattern,
 ) -> Result<(CsrMatrixF64, Vec<f64>), SolverErr> {
-    pattern.check_mesh_compat(mesh)?;
-    validate_xs_for_mesh(mesh, xs, group)?;
     let n_cells = pattern.n_cells;
     let ng = xs.n_groups;
     let mut values = vec![0.0_f64; pattern.indices.len()];
     let mut rhs = vec![0.0_f64; n_cells];
+    let mut d0_g = Vec::with_capacity(n_cells);
     let volumes = mesh.cell_volumes();
     let bz2 = mesh.axial_buckling_sq().unwrap_or(0.0);
 
@@ -668,7 +760,9 @@ pub fn assemble_within_group_p1_with_pattern(
         let sig_t = xs.sig_t[idx];
         let sig_s0_gg = xs.sig_s0_cells[i].diag_entry(group);
         let sig_r = sig_t - sig_s0_gg;
-        values[k] += v * (sig_r + xs.d0[idx] * bz2);
+        let d0 = xs.d0[idx];
+        d0_g.push(d0);
+        values[k] += v * (sig_r + d0 * bz2);
     }
 
     for (f, slot) in mesh.faces().iter().zip(pattern.face_slots.iter()) {
@@ -678,7 +772,7 @@ pub fn assemble_within_group_p1_with_pattern(
             continue;
         }
         validate_face_geom(f)?;
-        let d0_i = xs.d0[i * ng + group];
+        let d0_i = d0_g[i];
         match (&f.kind, *slot) {
             (
                 FaceKind::Interior {
@@ -698,7 +792,7 @@ pub fn assemble_within_group_p1_with_pattern(
                         "invalid interior neighbor distance".to_string(),
                     ));
                 }
-                let tau0 = area / (f.d_owner_cm / d0_i + dj / xs.d0[(*neighbor) * ng + group]);
+                let tau0 = area / (f.d_owner_cm / d0_i + dj / d0_g[*neighbor]);
                 values[k_ii] += tau0;
                 values[k_jj] += tau0;
                 values[k_ij] -= tau0;
@@ -738,6 +832,22 @@ pub fn assemble_within_group_p1_with_pattern(
         },
         rhs,
     ))
+}
+
+/// Assembles the symmetric within-group scalar `P1` Diffusion CSR operator and boundary MMS RHS
+/// using a precomputed [`MeshSparsityPattern`].
+///
+/// # Errors
+/// Returns [`SolverErr`] if `pattern`, `mesh`, `xs`, or `group` fail validation or assembly.
+pub fn assemble_within_group_p1_with_pattern(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    group: usize,
+    pattern: &MeshSparsityPattern,
+) -> Result<(CsrMatrixF64, Vec<f64>), SolverErr> {
+    pattern.check_mesh_compat(mesh)?;
+    validate_xs_for_mesh(mesh, xs, group)?;
+    assemble_p1_with_pattern_core(mesh, xs, group, pattern)
 }
 
 /// Assembles the symmetric within-group scalar `P1` Diffusion CSR operator and boundary MMS RHS.

@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_cmfd_d_hat_m_matrix_bound": { "prover": "z3", "time": 0.005 }
+    }
+  }
+}

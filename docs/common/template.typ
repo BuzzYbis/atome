@@ -196,6 +196,16 @@
   )
   set par(justify: true)
   set heading(numbering: "1.1.1")
+  show heading: it => {
+    if it.numbering != none {
+      block(sticky: true)[
+        #set par(justify: false)
+        #counter(heading).display(it.numbering)~--- #it.body
+      ]
+    } else {
+      it
+    }
+  }
   set math.equation(supplement: [Eq.])
 
   show table: it => {
@@ -264,7 +274,20 @@
   // Roman-numeral front matter
   set page(numbering: "i")
   counter(page).update(1)
-  outline(title: [Contents], indent: auto, depth: 2)
+  [
+    #show outline.entry: it => {
+      let prefix = it.prefix()
+      if prefix != none {
+        link(
+          it.element.location(),
+          it.indented([#prefix~---], it.inner(), gap: 0.28em),
+        )
+      } else {
+        it
+      }
+    }
+    #outline(title: [Contents], indent: auto, depth: 2)
+  ]
 
   if list-of-figures {
     pagebreak(weak: true)

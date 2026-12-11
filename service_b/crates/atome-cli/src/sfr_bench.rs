@@ -16,6 +16,7 @@ use atome_data::{
     PinReconResult, SolverErr, SpxStartupResult, ThField, ThermalHydraulicsModel,
     encode_strictly_ascending_f64_keys, reconstruct_core_pin_powers,
 };
+use atome_kernel::axial::{AXIAL_MAX_LAYERS, axial_zone_layers};
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::hexgeom::prism_cell_index;
 use atome_kernel::perm::validate_index_map;
@@ -24,9 +25,9 @@ use atome_mesh::{
     SpxRegionIndices, build_core_regions_3d, build_superphenix_axial_z_edges,
 };
 use atome_neutronics::{
-    BondarenkoXsProvider, EigenConfig, FvmNeutronicsSolver, KineticsParams, MeshSparsityPattern,
-    MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode, compute_kinetics_params,
-    normalize_power,
+    BondarenkoXsProvider, CmfdConfig, EigenConfig, FvmNeutronicsSolver, KineticsParams,
+    MeshSparsityPattern, MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode,
+    compute_kinetics_params, normalize_power, solve_adjoint_cmfd, solve_eigenvalue_cmfd,
 };
 use atome_th::{
     AndersonPicardConfig, AndersonPicardCoupler, CoolantEos, CoupledSteadySolution,
@@ -49,11 +50,13 @@ use crate::{detect_host_hardware, write_vtk_mesh};
 pub struct SpxBenchOpts {
     /// Optional external Schema v1.0/v1.5 bundle directory (e.g., Colab `JEFF-3.3` ECCO-33).
     pub bundle_dir: Option<PathBuf>,
-    /// Simulate the connected `120°` (`307`-hex) rotational symmetry sector instead of `919`-hex.
+    /// Simulate the connected `120°` (`307`-hex) rotational symmetry sector instead of `919`-hex
+    /// (exact quotient of the full core with `Hex1` only; rejected with `Tri(k)`).
     pub sector_120: bool,
     /// Planar assembly tessellation (`Hex1` = 1 cell/hex or `Tri(1)` = 6 wedges/hex).
     pub subdivision: HexSubdivision,
-    /// Optional override for total axial layers (defaults to `16`, or `8` when `fast == true`).
+    /// Optional override for total axial layers, split exactly over the five axial zones by the
+    /// Creusot-proved `C25` allocation (defaults to `18`, or `8` when `fast == true`).
     pub nz_override: Option<usize>,
     /// Fast smoke configuration (`8` axial layers, compact CSD curve) for unit tests.
     pub fast: bool,
@@ -302,26 +305,66 @@ pub(crate) fn build_builtin_spx_v15_bundle() -> Result<NuclearDataBundle, String
     .map_err(|e| format!("builtin spx v15 bundle: {e:?}"))
 }
 
-fn find_reg_idx(bundle: &NuclearDataBundle, name: &str, fallback: usize) -> usize {
-    let regs = &bundle.manifest().region_ids;
-    regs.iter()
-        .position(|r| r == name)
-        .unwrap_or_else(|| fallback.min(regs.len().saturating_sub(1)))
-}
+/// Region IDs the Superphénix model needs from a bundle.
+const SPX_REGION_IDS: [&str; 10] = [
+    "ic_mox",
+    "oc_mox",
+    "rad_blanket",
+    "ax_blanket",
+    "scp_abs",
+    "scp_foll",
+    "sac_abs",
+    "dimep_dil",
+    "steel_refl",
+    "na_plenum",
+];
 
-fn resolve_spx_region_indices(bundle: &NuclearDataBundle) -> SpxRegionIndices {
-    SpxRegionIndices {
-        ic_mox: find_reg_idx(bundle, "ic_mox", 0),
-        oc_mox: find_reg_idx(bundle, "oc_mox", 1),
-        rad_blanket: find_reg_idx(bundle, "rad_blanket", 2),
-        ax_blanket: find_reg_idx(bundle, "ax_blanket", 2),
-        scp_abs: find_reg_idx(bundle, "scp_abs", 0),
-        scp_foll: find_reg_idx(bundle, "scp_foll", 0),
-        sac_abs: find_reg_idx(bundle, "sac_abs", 0),
-        dimep_dil: find_reg_idx(bundle, "dimep_dil", 0),
-        steel_refl: find_reg_idx(bundle, "steel_refl", 0),
-        na_plenum: find_reg_idx(bundle, "na_plenum", 0),
+/// Indices of the Superphénix regions in `bundle`, failing closed when any is missing: a
+/// silent fallback would give control rods, reflectors or plena a fuel composition.
+///
+/// # Errors
+/// Returns `Err(String)` listing every missing region ID.
+pub(crate) fn resolve_spx_region_indices(
+    bundle: &NuclearDataBundle,
+) -> Result<SpxRegionIndices, String> {
+    let regs = &bundle.manifest().region_ids;
+    let mut idx = [0_usize; SPX_REGION_IDS.len()];
+    let mut missing = Vec::new();
+    for (slot, name) in idx.iter_mut().zip(SPX_REGION_IDS) {
+        match regs.iter().position(|r| r == name) {
+            Some(i) => *slot = i,
+            None => missing.push(name),
+        }
     }
+    if !missing.is_empty() {
+        return Err(format!(
+            "bundle lacks the Superphenix region IDs {missing:?} (bundle regions: {regs:?})"
+        ));
+    }
+    let [
+        ic_mox,
+        oc_mox,
+        rad_blanket,
+        ax_blanket,
+        scp_abs,
+        scp_foll,
+        sac_abs,
+        dimep_dil,
+        steel_refl,
+        na_plenum,
+    ] = idx;
+    Ok(SpxRegionIndices {
+        ic_mox,
+        oc_mox,
+        rad_blanket,
+        ax_blanket,
+        scp_abs,
+        scp_foll,
+        sac_abs,
+        dimep_dil,
+        steel_refl,
+        na_plenum,
+    })
 }
 
 fn density_for_spx_region(
@@ -412,6 +455,9 @@ struct SpxSolveCtx<'a> {
     pattern: &'a MeshSparsityPattern,
     neut: &'a FvmNeutronicsSolver,
     tol: &'a EigenTol,
+    /// `Some` = forward solves by 1G odCMFD (same fixed point, Wielandt fallback built in);
+    /// `None` = adaptive Wielandt (CPU-oracle fixtures keep their sealed solver path).
+    cmfd: Option<CmfdConfig>,
 }
 
 /// Bit-exact cross-section state of one `(assembly, layer)` column: region index and the `f64`
@@ -529,6 +575,18 @@ fn solve_spx_eig_state(
     rho_na_node: &[f64],
     guess: Option<(&FluxVec, f64)>,
 ) -> Result<(MultiGroupOperator, FluxVec, f64), String> {
+    solve_spx_eig_state_xs(ctx, regions_3d, (t_eff_node, t_na_node, rho_na_node), guess)
+        .map(|(op, flux, k, _)| (op, flux, k))
+}
+
+/// [`solve_spx_eig_state`] that also returns the packed cross sections (needed by the CMFD
+/// adjoint, whose coarse tables are collapsed from them).
+fn solve_spx_eig_state_xs(
+    ctx: &SpxSolveCtx<'_>,
+    regions_3d: &[usize],
+    (t_eff_node, t_na_node, rho_na_node): (&[f64], &[f64], &[f64]),
+    guess: Option<(&FluxVec, f64)>,
+) -> Result<(MultiGroupOperator, FluxVec, f64, MacroXsField), String> {
     let xs = pack_spx_macro_xs(ctx, regions_3d, t_eff_node, t_na_node, rho_na_node)?;
     let op = MultiGroupOperator::assemble_with_pattern(
         ctx.neut.mode,
@@ -538,11 +596,18 @@ fn solve_spx_eig_state(
         ctx.pattern,
     )
     .map_err(|e| format!("spx assemble: {e:?}"))?;
-    let sol = ctx
-        .neut
-        .solve_eigenvalue_with_guess(&op, ctx.tol, guess)
-        .map_err(|e| format!("spx eigen: {e:?}"))?;
-    Ok((op, sol.flux, sol.keff))
+    let sol = match ctx.cmfd {
+        Some(cfg) => {
+            solve_eigenvalue_cmfd(ctx.mesh, &xs, &op, &ctx.neut.config, &cfg, ctx.tol, guess)
+                .map_err(|e| format!("spx cmfd eigen: {e:?}"))?
+                .solution
+        }
+        None => ctx
+            .neut
+            .solve_eigenvalue_with_guess(&op, ctx.tol, guess)
+            .map_err(|e| format!("spx eigen: {e:?}"))?,
+    };
+    Ok((op, sol.flux, sol.keff, xs))
 }
 
 /// Builds a 3D Superphénix [`HexZMesh`], axial zone sequence, and 3D region vector from `map`.
@@ -786,8 +851,14 @@ fn run_spx_coupled_th(
         .windows(2)
         .map(|w| (w[1] - w[0]) * 1.0e-2)
         .collect();
-    let th_model = build_spx_core_channels(map, &dz_m, 10, 3, 10.0, ThModelConfig::default())
-        .map_err(|e| format!("spx th_model: {e:?}"))?;
+    let (pin_fuel_shells, pin_clad_shells, th_cfg) = if fast {
+        (10, 3, ThModelConfig::default())
+    } else {
+        (24, 8, ThModelConfig::verification())
+    };
+    let th_model =
+        build_spx_core_channels(map, &dz_m, pin_fuel_shells, pin_clad_shells, 10.0, th_cfg)
+            .map_err(|e| format!("spx th_model: {e:?}"))?;
     let mapper = ThSpatialMapper::from_hex_z_mesh(n_hex, ctx.mesh.base_2d().cells_per_hex(), nz)
         .map_err(|e| format!("spx mapper: {e:?}"))?;
     let bc = CoreBoundaryInputs {
@@ -812,15 +883,28 @@ fn run_spx_coupled_th(
     let t_eff_init: Vec<f64> = th_init.t_eff.iter().map(|v| v.get()).collect();
     let t_na_init: Vec<f64> = th_init.t_na.iter().map(|v| v.get()).collect();
     let mut coupler_th = th_init;
-    let aa = AndersonPicardCoupler::new(AndersonPicardConfig {
-        m_aa: 3,
-        max_iters: if fast { 8 } else { 15 },
-        k_tol: 1.0e-6,
-        power_rel_tol: 1.0e-4,
-        t_eff_tol_k: 0.2,
-        t_na_tol_k: 0.1,
-        ..AndersonPicardConfig::default()
+    let aa = AndersonPicardCoupler::new(if fast {
+        AndersonPicardConfig {
+            m_aa: 3,
+            max_iters: 8,
+            k_tol: 1.0e-6,
+            power_rel_tol: 1.0e-4,
+            t_eff_tol_k: 0.2,
+            t_na_tol_k: 0.1,
+            ..AndersonPicardConfig::default()
+        }
+    } else {
+        AndersonPicardConfig {
+            m_aa: 4,
+            max_iters: 25,
+            k_tol: 1.0e-8,
+            power_rel_tol: 1.0e-6,
+            t_eff_tol_k: 1.0e-3,
+            t_na_tol_k: 5.0e-4,
+            ..AndersonPicardConfig::default()
+        }
     });
+    let mut last_eig = (phi_conf2_eig.clone(), keff_conf2);
     let aa_sol = aa
         .solve(&t_eff_init, &t_na_init, |t_e, t_n| {
             let rho_n: Vec<f64> = t_n
@@ -837,9 +921,10 @@ fn run_spx_coupled_th(
                 t_e,
                 t_n,
                 &rho_n,
-                Some((phi_conf2_eig, keff_conf2)),
+                Some((&last_eig.0, last_eig.1)),
             )
             .map_err(SolverErr::InvalidInput)?;
+            last_eig = (eig_f.clone(), ke);
             let phi_p = normalize_power(&op, &eig_f, p_th_core)?;
             let (qp, qd) = op.cell_prompt_and_decay_power(&phi_p.0)?;
             let qc: Vec<f64> = qp.iter().zip(&qd).map(|(&a, &b)| a + b).collect();
@@ -875,7 +960,22 @@ fn finalize_spx_coupled_th(
         .iter()
         .map(|sa| 0.05 * (usize_to_f64(sa.ring) / usize_to_f64(map.outer_ring)))
         .collect();
-    let recon = reconstruct_core_pin_powers(map, &sa_power_w, Some(&sa_tilt), ctx.bundle)
+    // In a 120-degree sector the centre assembly carries one third of its physical power (the
+    // mesh keeps one third of its volume); pins are physical, so reconstruct them from the full
+    // centre power.
+    let recon_power: Vec<f64> = map
+        .assemblies
+        .iter()
+        .zip(&sa_power_w)
+        .map(|(sa, &p)| {
+            if map.sector_120 && sa.q == 0 && sa.r == 0 {
+                3.0 * p
+            } else {
+                p
+            }
+        })
+        .collect();
+    let recon = reconstruct_core_pin_powers(map, &recon_power, Some(&sa_tilt), ctx.bundle)
         .map_err(|e| format!("pin recon: {e:?}"))?;
     let mask_mox: Vec<bool> = map
         .assemblies
@@ -921,38 +1021,34 @@ fn finalize_spx_coupled_th(
     })
 }
 
-fn export_spx_svgs(
+fn build_spx_plot_hex1_mesh(map: &CoreMap) -> Result<Hex2dMesh, String> {
+    let coords: Vec<AxialCoord> = map
+        .assemblies
+        .iter()
+        .map(|a| AxialCoord { q: a.q, r: a.r })
+        .collect();
+    let regs_2d: Vec<usize> = map
+        .assemblies
+        .iter()
+        .map(|sa| sa.zone.category_id())
+        .collect();
+    Hex2dMesh::new(
+        &coords,
+        &regs_2d,
+        map.pitch_cold_cm,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.0]),
+    )
+    .map_err(|e| format!("plot Hex2dMesh: {e:?}"))
+}
+
+fn write_spx_zone_map_svg(
     out_dir: &Path,
-    map: &CoreMap,
-    mesh: &HexZMesh,
-    sa_power_w: &[f64],
-    recon: &PinReconResult,
-    th: &ThField,
-    csd_pts: &[(f64, f64, f64)],
+    plot_2d: &Hex2dMesh,
+    cell_zone_ids: &[usize],
+    show_edges: bool,
 ) -> Result<(), String> {
-    let b2 = mesh.base_2d();
-    let cph = b2.cells_per_hex();
-    let n_hex = map.assemblies.len();
-    let nz = mesh.nz();
-    let show_edges = !map.sector_120 && cph == 1;
-
-    let mut cell_zone_ids = Vec::with_capacity(n_hex * cph);
-    let mut p_mw_vals = Vec::with_capacity(n_hex * cph);
-    let mut fq_vals = Vec::with_capacity(n_hex * cph);
-    let mut t_na_out_vals = Vec::with_capacity(n_hex * cph);
-    for (c, sa) in map.assemblies.iter().enumerate() {
-        let cat = sa.zone.category_id();
-        for _ in 0..cph {
-            cell_zone_ids.push(cat);
-            p_mw_vals.push(sa_power_w[c] * 1.0e-6);
-            fq_vals.push(recon.fq_per_sa[c]);
-            t_na_out_vals.push(th.t_na[c * nz + nz - 1].get());
-        }
-    }
-
-    let pts = b2.points_2d();
-    let vpc = b2.verts_per_cell();
-    let cv = b2.cell_vertices();
     let cat_legend: [([u8; 3], &str); 7] = [
         ([185, 28, 28], "IC MOX (190)"),
         ([245, 158, 11], "OC MOX (168)"),
@@ -973,17 +1069,58 @@ fn export_spx_svgs(
             show_cell_edges: show_edges,
         },
         legend: &cat_legend,
-        region_ids: Some(&cell_zone_ids),
+        region_ids: Some(cell_zone_ids),
     };
     write_categorical_polygon_map_svg(
         &out_dir.join("spx_core_zones.svg"),
-        pts,
-        vpc,
-        cv,
-        &cell_zone_ids,
+        plot_2d.points_2d(),
+        plot_2d.verts_per_cell(),
+        plot_2d.cell_vertices(),
+        cell_zone_ids,
         &cat_spec,
     )
-    .map_err(|e| format!("svg spx_core_zones.svg: {e}"))?;
+    .map_err(|e| format!("svg spx_core_zones.svg: {e}"))
+}
+
+fn export_spx_svgs(
+    out_dir: &Path,
+    map: &CoreMap,
+    mesh: &HexZMesh,
+    sa_power_w: &[f64],
+    recon: &PinReconResult,
+    th: &ThField,
+    csd_pts: &[(f64, f64, f64)],
+) -> Result<(), String> {
+    let cph = mesh.base_2d().cells_per_hex();
+    let n_hex = map.assemblies.len();
+    let nz = mesh.nz();
+    let show_edges = !map.sector_120;
+
+    let owned_hex1: Option<Hex2dMesh> = if cph == 1 {
+        None
+    } else {
+        Some(build_spx_plot_hex1_mesh(map)?)
+    };
+    let plot_2d = owned_hex1.as_ref().unwrap_or_else(|| mesh.base_2d());
+
+    let mut cell_zone_ids = Vec::with_capacity(n_hex);
+    let mut p_mw_vals = Vec::with_capacity(n_hex);
+    let mut fq_vals = Vec::with_capacity(n_hex);
+    let mut t_na_out_vals = Vec::with_capacity(n_hex);
+    for (c, sa) in map.assemblies.iter().enumerate() {
+        cell_zone_ids.push(sa.zone.category_id());
+        p_mw_vals.push(sa_power_w[c] * 1.0e-6);
+        fq_vals.push(recon.fq_per_sa[c]);
+        t_na_out_vals.push(th.t_na[c * nz + nz - 1].get());
+    }
+
+    let pts = plot_2d.points_2d();
+    let vpc = plot_2d.verts_per_cell();
+    let cv = plot_2d.cell_vertices();
+    let mesh_lbl = if cph == 1 { "Hex1" } else { "Tri(1)" };
+    let power_subtitle =
+        format!("Coupled 3D {mesh_lbl} × {nz}L SP_{{3}} + Anderson-TH Equilibrium");
+    write_spx_zone_map_svg(out_dir, plot_2d, &cell_zone_ids, show_edges)?;
 
     let specs: &[(&str, &[f64], HeatmapSpec<'_>)] = &[
         (
@@ -991,7 +1128,7 @@ fn export_spx_svgs(
             &p_mw_vals,
             HeatmapSpec {
                 title: "Superphénix Assembly Thermal Power",
-                subtitle: "Coupled 3D Hex-Z SP_{3} + Anderson-TH Equilibrium",
+                subtitle: &power_subtitle,
                 x_label: "x [cm]",
                 y_label: "y [cm]",
                 colorbar_label: "P_{SA} [MW]",
@@ -1195,12 +1332,12 @@ fn export_spx_vtk_and_csvs(
         .map_err(|e| format!("startup csv: {e}"))?;
     writeln!(
         f_sum,
-        "n_assemblies,n_cells_3d,n_axial,n_reconstructed_pins,n_explicit_tdma_pins,keff_conf1,keff_conf2,adjoint_mismatch_pcm,beta_eff_pcm,lambda_gen_s,doppler_kd_pcm,na_void_total_pcm,na_void_ic_pcm,csd_total_worth_pcm,th_energy_bal_rel_err,rb_flow_frac_pct,t_fuel_avg_max_k,t_fuel_peak_max_k,t_clad_inner_peak_k,t_na_out_max_k,pin_recon_cons_err,wall_time_s,sector120_mismatch_pcm"
+        "n_assemblies,n_cells_3d,n_axial,n_reconstructed_pins,n_explicit_tdma_pins,keff_conf1,keff_conf2,adjoint_mismatch_pcm,beta_eff_pcm,lambda_gen_s,doppler_kd_pcm,na_void_total_pcm,na_void_ic_pcm,csd_total_worth_pcm,th_energy_bal_rel_err,rb_flow_frac_pct,t_fuel_avg_max_k,t_fuel_peak_max_k,t_clad_inner_peak_k,t_na_out_max_k,pin_recon_cons_err,wall_time_s,sector120_mismatch_pcm,mesh_subdivision,cells_per_hex,n_groups,core_map_sha256"
     )
     .and_then(|()| {
         writeln!(
             f_sum,
-            "{},{},{},{},{},{:.8},{:.8},{:.4e},{:.3},{:.5e},{:.2},{:.2},{:.2},{:.2},{:.4e},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4e},{:.3},{:.4e}",
+            "{},{},{},{},{},{:.8},{:.8},{:.4e},{:.3},{:.5e},{:.2},{:.2},{:.2},{:.2},{:.4e},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4e},{:.3},{:.4e},{},{},{},{}",
             res.n_assemblies,
             res.n_cells_3d,
             res.n_axial,
@@ -1224,6 +1361,10 @@ fn export_spx_vtk_and_csvs(
             res.pin_recon_cons_err,
             res.wall_time_s,
             res.sector120_mismatch_pcm,
+            res.mesh_subdivision,
+            res.cells_per_hex,
+            res.n_groups,
+            res.core_map_sha256,
         )
     })
     .map_err(|e| format!("startup row: {e}"))
@@ -1234,34 +1375,142 @@ fn export_spx_vtk_and_csvs(
 /// `941` explicit TDMA pins, Doppler, Na-void, discrete adjoint kinetics, and CSD S-curve).
 ///
 type SpxNzSegs = (usize, usize, usize, usize, usize);
-type SpxBundleSetup = (NuclearDataBundle, CoreMap, SpxNzSegs);
 
-fn load_spx_bundle_and_map(opts: &SpxBenchOpts) -> Result<SpxBundleSetup, String> {
+/// Repository-relative path of the canonical Superphénix core map.
+const SPX_CORE_MAP_REL: &str = "data/core_maps/superphenix_919.json";
+
+/// The Superphénix core map a bench runs on, with its provenance.
+pub(crate) struct SpxCoreMapSource {
+    pub(crate) map: CoreMap,
+    /// `env:<path>` (from `ATOME_CORE_MAP`), `file:data/core_maps/superphenix_919.json`
+    /// (found from the working directory or one of its ancestors) or `builtin:superphenix_919`.
+    pub(crate) source: String,
+    /// SHA-256 of the map's canonical JSON.
+    pub(crate) sha256: String,
+}
+
+/// Loads the core map: `ATOME_CORE_MAP` names a file explicitly (an error if it does not load);
+/// otherwise the canonical JSON is searched in the working directory and its ancestors, so the
+/// Makefile targets that run from `service_b/` use the committed map; otherwise the builtin
+/// canonical map is used. The digest covers the canonical JSON of the map actually used.
+///
+/// # Errors
+/// Returns `Err(String)` if a map file fails to load or validate.
+pub(crate) fn load_spx_core_map() -> Result<SpxCoreMapSource, String> {
+    let explicit = std::env::var_os("ATOME_CORE_MAP").map(PathBuf::from);
+    let found = match explicit {
+        Some(p) => Some((p.clone(), format!("env:{}", p.display()))),
+        None => std::env::current_dir().ok().and_then(|cwd| {
+            cwd.ancestors()
+                .map(|d| d.join(SPX_CORE_MAP_REL))
+                .find(|p| p.is_file())
+                .map(|p| (p, format!("file:{SPX_CORE_MAP_REL}")))
+        }),
+    };
+    let (map, source) = match found {
+        Some((path, label)) => (
+            atome_io::load_core_map(&path)
+                .map_err(|e| format!("load core map '{}': {e:?}", path.display()))?,
+            label,
+        ),
+        None => (
+            CoreMap::superphenix_919().map_err(|e| format!("canonical core map: {e:?}"))?,
+            "builtin:superphenix_919".to_string(),
+        ),
+    };
+    let json =
+        atome_io::core_map_json_string(&map).map_err(|e| format!("core map digest: {e:?}"))?;
+    let sha256 = atome_io::oracle::sha256_hex_bytes(json.as_bytes());
+    Ok(SpxCoreMapSource {
+        map,
+        source,
+        sha256,
+    })
+}
+
+/// Bundle, core map (with provenance) and axial layer split of one Superphénix bench run.
+pub(crate) struct SpxSetup {
+    pub(crate) bundle: NuclearDataBundle,
+    pub(crate) map: CoreMap,
+    pub(crate) nz_segs: SpxNzSegs,
+    pub(crate) core_map_source: String,
+    pub(crate) core_map_sha256: String,
+}
+
+/// Loads the bundle and core map of a Superphénix run and splits the axial layers.
+///
+/// # Errors
+/// Returns `Err(String)` for `--sector120` with a `Tri(k)` mesh, a layer count outside
+/// `5..=AXIAL_MAX_LAYERS`, or a bundle/core map that fails to load.
+pub(crate) fn load_spx_bundle_and_map(opts: &SpxBenchOpts) -> Result<SpxSetup, String> {
+    if opts.sector_120 && opts.subdivision != HexSubdivision::Hex1 {
+        return Err(
+            "--sector120 requires --subdivision hex1 for coupled full-core TH: while Tri(k) \
+             sector120 is an exact FVM neutronics quotient, coupled TH assumes Hex1 center-channel scaling"
+                .to_string(),
+        );
+    }
     let bundle = match &opts.bundle_dir {
         Some(dir) => atome_io::load_bundle(dir).map_err(|e| format!("load bundle: {e:?}"))?,
         None => build_builtin_spx_v15_bundle()?,
     };
-    let canonical_path = Path::new("data/core_maps/superphenix_919.json");
-    let mut map = if canonical_path.exists() {
-        atome_io::load_core_map(canonical_path).map_err(|e| format!("load core_map: {e:?}"))?
-    } else {
-        CoreMap::superphenix_919().map_err(|e| format!("canonical core_map: {e:?}"))?
-    };
-    if opts.sector_120 {
-        map = map
+    let SpxCoreMapSource {
+        map: full_map,
+        source,
+        sha256,
+    } = load_spx_core_map()?;
+    let map = if opts.sector_120 {
+        full_map
             .to_sector_120()
-            .map_err(|e| format!("sector120 core_map: {e:?}"))?;
-    }
-    let nz_segs = if let Some(nz_tot) = opts.nz_override {
-        let a = (nz_tot / 2).max(2);
-        let side = (nz_tot.saturating_sub(a) / 4).max(1);
-        (side, side, a, side, side)
-    } else if opts.fast {
-        (1, 1, 4, 1, 1)
+            .map_err(|e| format!("sector120 core_map: {e:?}"))?
     } else {
-        (2, 2, 10, 2, 2)
+        full_map
     };
-    Ok((bundle, map, nz_segs))
+    // C25: the five axial zones always receive exactly `n_layers` layers in total.
+    let n_layers = match opts.nz_override {
+        Some(n) => n,
+        None if opts.fast => 8,
+        None => 18,
+    };
+    let nz_segs = axial_zone_layers(n_layers).ok_or_else(|| {
+        format!("--nz {n_layers} must be in 5..={AXIAL_MAX_LAYERS} (one layer per axial zone)")
+    })?;
+    Ok(SpxSetup {
+        bundle,
+        map,
+        nz_segs,
+        core_map_source: source,
+        core_map_sha256: sha256,
+    })
+}
+
+fn solve_map_conf1_k(
+    ctx: &SpxSolveCtx<'_>,
+    map: &CoreMap,
+    subdivision: HexSubdivision,
+    nz_segs: SpxNzSegs,
+    ng: usize,
+    rho_na_nom: f64,
+) -> Result<f64, String> {
+    let (h_mesh, _, h_regs) =
+        build_spx_hex_z_mesh(map, subdivision, nz_segs, ng, ctx.lut, (0.0, 0.0, 0.0))?;
+    let h_pat =
+        MeshSparsityPattern::build(&h_mesh).map_err(|e| format!("parity pattern: {e:?}"))?;
+    let h_ctx = SpxSolveCtx {
+        bundle: ctx.bundle,
+        lut: ctx.lut,
+        mesh: &h_mesh,
+        pattern: &h_pat,
+        neut: ctx.neut,
+        tol: ctx.tol,
+        cmfd: ctx.cmfd,
+    };
+    let n_nodes = map.assemblies.len() * h_mesh.nz();
+    let te = vec![900.0_f64; n_nodes];
+    let tn = vec![720.0_f64; n_nodes];
+    let rn = vec![rho_na_nom; n_nodes];
+    let (_, _, k) = solve_spx_eig_state(&h_ctx, &h_regs, &te, &tn, &rn, None)?;
+    Ok(k)
 }
 
 fn eval_sector120_parity_pcm(
@@ -1273,35 +1522,14 @@ fn eval_sector120_parity_pcm(
     rho_na_nom: f64,
     keff_conf1: f64,
 ) -> Result<f64, String> {
-    if map.sector_120 || opts.subdivision != HexSubdivision::Hex1 {
-        return Ok(0.0);
+    // Not evaluated (NaN, never a passing 0.0): sector runs have no full core to compare with.
+    if map.sector_120 {
+        return Ok(f64::NAN);
     }
     let sec_map = map
         .to_sector_120()
         .map_err(|e| format!("parity sector120: {e:?}"))?;
-    let (sec_mesh, _, sec_regs) = build_spx_hex_z_mesh(
-        &sec_map,
-        HexSubdivision::Hex1,
-        nz_segs,
-        ng,
-        ctx.lut,
-        (0.0, 0.0, 0.0),
-    )?;
-    let sec_pat =
-        MeshSparsityPattern::build(&sec_mesh).map_err(|e| format!("parity pattern: {e:?}"))?;
-    let sec_ctx = SpxSolveCtx {
-        bundle: ctx.bundle,
-        lut: ctx.lut,
-        mesh: &sec_mesh,
-        pattern: &sec_pat,
-        neut: ctx.neut,
-        tol: ctx.tol,
-    };
-    let n_sec_nodes = sec_map.assemblies.len() * sec_mesh.nz();
-    let te = vec![900.0_f64; n_sec_nodes];
-    let tn = vec![720.0_f64; n_sec_nodes];
-    let rn = vec![rho_na_nom; n_sec_nodes];
-    let (_, _, k_sec) = solve_spx_eig_state(&sec_ctx, &sec_regs, &te, &tn, &rn, None)?;
+    let k_sec = solve_map_conf1_k(ctx, &sec_map, opts.subdivision, nz_segs, ng, rho_na_nom)?;
     Ok((k_sec - keff_conf1).abs() * 1.0e5)
 }
 
@@ -1316,11 +1544,47 @@ struct SpxDiagSummary<'a> {
     solve_dur: Duration,
 }
 
+/// CLI-style label of a radial subdivision (`hex1`, `tri1`, ...).
+fn subdivision_label(s: HexSubdivision) -> String {
+    match s {
+        HexSubdivision::Hex1 => "hex1".to_string(),
+        HexSubdivision::Tri(k) => format!("tri{k}"),
+    }
+}
+
+/// Mesh, data and core-map descriptors recorded with a Superphénix result.
+struct SpxRunDescriptors {
+    mesh_subdivision: String,
+    cells_per_hex: usize,
+    n_groups: usize,
+    core_map_source: String,
+    core_map_sha256: String,
+}
+
+impl SpxRunDescriptors {
+    fn new(
+        opts: &SpxBenchOpts,
+        mesh: &HexZMesh,
+        n_groups: usize,
+        core_map_source: String,
+        core_map_sha256: String,
+    ) -> Self {
+        Self {
+            mesh_subdivision: subdivision_label(opts.subdivision),
+            cells_per_hex: mesh.base_2d().cells_per_hex(),
+            n_groups,
+            core_map_source,
+            core_map_sha256,
+        }
+    }
+}
+
 fn assemble_spx_startup_result(
     map: &CoreMap,
     mesh: &HexZMesh,
     diag: &SpxDiagSummary<'_>,
     coupled: &SpxCoupledOut,
+    desc: SpxRunDescriptors,
 ) -> SpxStartupResult {
     SpxStartupResult {
         n_assemblies: map.assemblies.len(),
@@ -1346,7 +1610,172 @@ fn assemble_spx_startup_result(
         t_na_out_max_k: coupled.t_na_out_max_k,
         pin_recon_cons_err: coupled.recon.max_conservation_rel_err,
         wall_time_s: diag.solve_dur.as_secs_f64(),
+        mesh_subdivision: desc.mesh_subdivision,
+        cells_per_hex: desc.cells_per_hex,
+        n_groups: desc.n_groups,
+        core_map_source: desc.core_map_source,
+        core_map_sha256: desc.core_map_sha256,
     }
+}
+
+/// Deterministic steady-state 919-SA Superphénix snapshot used by CPU-vs-GPU oracle exports.
+pub(crate) struct SpxOracleSnapshot {
+    pub(crate) n_assemblies: usize,
+    pub(crate) n_pins: usize,
+    pub(crate) k_eff_conf1: f64,
+    pub(crate) k_adj_conf1: f64,
+    pub(crate) adjoint_mismatch_pcm: f64,
+    pub(crate) beta_eff_pcm: f64,
+    pub(crate) lambda_gen_s: f64,
+    pub(crate) sa_powers_w: Vec<f64>,
+    pub(crate) pin_powers_w: Vec<f64>,
+    pub(crate) pin_recon_cons_err: f64,
+    pub(crate) mesh_subdivision: String,
+    pub(crate) cells_per_hex: usize,
+    pub(crate) n_axial: usize,
+    pub(crate) n_cells: usize,
+    pub(crate) n_groups: usize,
+    pub(crate) library_id: String,
+    pub(crate) core_map_sha256: String,
+}
+
+/// Solves full 919-SA Superphénix `Conf1` criticality, exact discrete adjoint, kinetics,
+/// and coupled `941`-pin TH + `117,493`-pin reconstruction without writing report SVGs.
+pub(crate) fn solve_spx_oracle_snapshot(fast: bool) -> Result<SpxOracleSnapshot, String> {
+    let opts = SpxBenchOpts {
+        fast,
+        ..SpxBenchOpts::default()
+    };
+    let SpxSetup {
+        bundle,
+        map,
+        nz_segs,
+        core_map_sha256,
+        ..
+    } = load_spx_bundle_and_map(&opts)?;
+    let lut = resolve_spx_region_indices(&bundle)?;
+    let ng = bundle.manifest().num_groups;
+    let (mesh, _, regs_conf1) =
+        build_spx_hex_z_mesh(&map, opts.subdivision, nz_segs, ng, lut, (0.0, 0.0, 0.0))?;
+    let pattern =
+        MeshSparsityPattern::build(&mesh).map_err(|e| format!("oracle pattern: {e:?}"))?;
+    let neut = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond: PrecondKind::Ic0,
+            ..EigenConfig::default()
+        },
+    );
+    let tol = EigenTol {
+        k_tol: 1.0e-10,
+        flux_tol: 1.0e-9,
+        fiss_tol: 1.0e-10,
+        inner_floor: 1.0e-11,
+    };
+    let ctx = SpxSolveCtx {
+        bundle: &bundle,
+        lut,
+        mesh: &mesh,
+        pattern: &pattern,
+        neut: &neut,
+        tol: &tol,
+        cmfd: None,
+    };
+    let n_nodes = map.assemblies.len() * mesh.nz();
+    let t_eff_iso = vec![900.0_f64; n_nodes];
+    let t_na_iso = vec![720.0_f64; n_nodes];
+    let rho_na_nom = SodiumFinkLeibowitz
+        .density(Kelvin::new(720.0), Pascal::new(2.0e5))
+        .map_err(|e| format!("oracle na density: {e:?}"))?;
+    let rho_na_iso = vec![rho_na_nom; n_nodes];
+    let (op_conf1, phi_conf1, keff_conf1) =
+        solve_spx_eig_state(&ctx, &regs_conf1, &t_eff_iso, &t_na_iso, &rho_na_iso, None)?;
+    let adj_conf1 = neut
+        .solve_adjoint(&op_conf1, Some(keff_conf1), &tol)
+        .map_err(|e| format!("oracle adjoint: {e:?}"))?;
+    let kin = compute_kinetics_params(&op_conf1, &phi_conf1, &adj_conf1.flux)
+        .map_err(|e| format!("oracle kinetics: {e:?}"))?;
+    let coupled = run_spx_coupled_th(
+        &ctx,
+        &map,
+        &regs_conf1,
+        &op_conf1,
+        &phi_conf1,
+        keff_conf1,
+        fast,
+    )?;
+    Ok(SpxOracleSnapshot {
+        n_assemblies: map.assemblies.len(),
+        n_pins: coupled.recon.pin_powers_w.len(),
+        k_eff_conf1: keff_conf1,
+        k_adj_conf1: adj_conf1.keff,
+        adjoint_mismatch_pcm: (adj_conf1.keff - keff_conf1).abs() * 1.0e5,
+        beta_eff_pcm: kin.beta_eff * 1.0e5,
+        lambda_gen_s: kin.lambda_gen_s,
+        sa_powers_w: coupled.sa_power_w,
+        pin_powers_w: coupled.recon.pin_powers_w,
+        pin_recon_cons_err: coupled.recon.max_conservation_rel_err,
+        mesh_subdivision: subdivision_label(opts.subdivision),
+        cells_per_hex: mesh.base_2d().cells_per_hex(),
+        n_axial: mesh.nz(),
+        n_cells: mesh.num_cells(),
+        n_groups: ng,
+        library_id: bundle.manifest().library_id.clone(),
+        core_map_sha256,
+    })
+}
+
+fn spx_solve_tol(fast: bool) -> EigenTol {
+    if fast {
+        EigenTol {
+            k_tol: 1.0e-8,
+            flux_tol: 1.0e-7,
+            fiss_tol: 1.0e-8,
+            inner_floor: 1.0e-9,
+        }
+    } else {
+        EigenTol {
+            k_tol: 1.0e-10,
+            flux_tol: 1.0e-9,
+            fiss_tol: 1.0e-10,
+            inner_floor: 1.0e-11,
+        }
+    }
+}
+
+/// Discrete adjoint of `op` seeded with the forward eigenvector (`M^T`, `F^T` share its
+/// eigenvalue) and the kinetics parameters; returns `(|k_adj - k_fwd|` in pcm`, kinetics)`.
+fn solve_spx_adjoint_kinetics(
+    ctx: &SpxSolveCtx<'_>,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    phi_fwd: &FluxVec,
+    keff: f64,
+) -> Result<(f64, KineticsParams), String> {
+    let guess = Some((phi_fwd, keff));
+    let adj = match ctx.cmfd {
+        Some(cfg) => {
+            solve_adjoint_cmfd(
+                ctx.mesh,
+                xs,
+                op,
+                &ctx.neut.config,
+                &cfg,
+                ctx.tol,
+                Some(keff),
+                guess,
+            )
+            .map_err(|e| format!("spx cmfd adjoint: {e:?}"))?
+            .solution
+        }
+        None => ctx
+            .neut
+            .solve_adjoint_with_guess(op, Some(keff), ctx.tol, guess)
+            .map_err(|e| format!("spx adjoint: {e:?}"))?,
+    };
+    let kin = compute_kinetics_params(op, phi_fwd, &adj.flux)
+        .map_err(|e| format!("spx kinetics: {e:?}"))?;
+    Ok(((adj.keff - keff).abs() * 1.0e5, kin))
 }
 
 /// # Errors
@@ -1357,8 +1786,14 @@ pub fn run_spx_bench(
 ) -> Result<(SpxStartupResult, NuclearDataBundle), String> {
     let t_start = Instant::now();
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir spx out: {e}"))?;
-    let (bundle, map, nz_segs) = load_spx_bundle_and_map(opts)?;
-    let lut = resolve_spx_region_indices(&bundle);
+    let SpxSetup {
+        bundle,
+        map,
+        nz_segs,
+        core_map_source,
+        core_map_sha256,
+    } = load_spx_bundle_and_map(opts)?;
+    let lut = resolve_spx_region_indices(&bundle)?;
     let ng = bundle.manifest().num_groups;
 
     let (mesh, ax_kinds, regs_conf1) =
@@ -1374,12 +1809,11 @@ pub fn run_spx_bench(
             ..EigenConfig::default()
         },
     );
-    let tol = EigenTol {
-        k_tol: 1.0e-8,
-        flux_tol: 1.0e-7,
-        fiss_tol: 1.0e-8,
-        inner_floor: 1.0e-9,
-    };
+    let tol = spx_solve_tol(opts.fast);
+    // Every forward solve (configurations, Doppler, Na void, S-curve, Anderson-TH) runs 1G odCMFD
+    // on one coarse node per hexagon and axial layer (`C27` block aggregation of the `Tri(k)`
+    // wedges): the converged fine-mesh SP3 eigenpair is the same fixed point (fine residual
+    // < fiss_tol, Wielandt fallback built in), reached with ~4x fewer fine transport sweeps.
     let ctx = SpxSolveCtx {
         bundle: &bundle,
         lut,
@@ -1387,6 +1821,10 @@ pub fn run_spx_bench(
         pattern: &pattern,
         neut: &neut,
         tol: &tol,
+        cmfd: Some(CmfdConfig {
+            spatial_block: mesh.base_2d().cells_per_hex(),
+            ..CmfdConfig::default()
+        }),
     };
 
     let n_nodes = map.assemblies.len() * mesh.nz();
@@ -1399,20 +1837,15 @@ pub fn run_spx_bench(
 
     let (op_conf1, phi_conf1, keff_conf1) =
         solve_spx_eig_state(&ctx, &regs_conf1, &t_eff_iso, &t_na_iso, &rho_na_iso, None)?;
-    let (op_conf2, phi_conf2_eig, keff_conf2) = solve_spx_eig_state(
+    let (op_conf2, phi_conf2_eig, keff_conf2, xs_conf2) = solve_spx_eig_state_xs(
         &ctx,
         &regs_conf2,
-        &t_eff_iso,
-        &t_na_iso,
-        &rho_na_iso,
+        (&t_eff_iso, &t_na_iso, &rho_na_iso),
         Some((&phi_conf1, keff_conf1)),
     )?;
-    let adj_conf2 = neut
-        .solve_adjoint(&op_conf2, Some(keff_conf2), &tol)
-        .map_err(|e| format!("spx adjoint: {e:?}"))?;
-    let adjoint_mismatch_pcm = ((adj_conf2.keff - keff_conf2).abs()) * 1.0e5;
-    let kin = compute_kinetics_params(&op_conf2, &phi_conf2_eig, &adj_conf2.flux)
-        .map_err(|e| format!("spx kinetics: {e:?}"))?;
+    let (adjoint_mismatch_pcm, kin) =
+        solve_spx_adjoint_kinetics(&ctx, &xs_conf2, &op_conf2, &phi_conf2_eig, keff_conf2)?;
+    drop(xs_conf2);
 
     let coeffs = eval_spx_reactivity_coeffs(
         &ctx,
@@ -1462,7 +1895,8 @@ pub fn run_spx_bench(
         csd_total_worth_pcm,
         solve_dur,
     };
-    let res = assemble_spx_startup_result(&map, &mesh, &diag, &coupled);
+    let desc = SpxRunDescriptors::new(opts, &mesh, ng, core_map_source, core_map_sha256);
+    let res = assemble_spx_startup_result(&map, &mesh, &diag, &coupled, desc);
     export_spx_svgs(
         out_dir,
         &map,

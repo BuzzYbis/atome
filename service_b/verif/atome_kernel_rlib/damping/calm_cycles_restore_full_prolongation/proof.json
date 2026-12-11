@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_calm_cycles_restore_full_prolongation": {
+        "prover": "alt-ergo",
+        "time": 0.012
+      }
+    }
+  }
+}

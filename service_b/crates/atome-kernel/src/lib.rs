@@ -1,4 +1,4 @@
-//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C18`, `C22`–`C24`; `C19`–`C21` are reserved for M8c).
+//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C18`, `C21`–`C28`; `C19`–`C20` are reserved for M8c).
 
 #![cfg_attr(
     creusot,
@@ -8,7 +8,10 @@
     )
 )]
 
+pub mod aggregate;
 pub mod anderson;
+pub mod axial;
+pub mod batch_layout;
 pub mod bateman;
 pub mod bsr;
 #[cfg(not(creusot))]
@@ -17,6 +20,7 @@ pub mod channel;
 pub mod closures;
 pub mod cram_ctrl;
 pub mod csr;
+pub mod damping;
 pub mod etree;
 pub mod graph;
 pub mod hexgeom;
@@ -28,6 +32,7 @@ pub mod pcqm_ctrl;
 pub mod perm;
 pub mod prefix;
 pub mod rat;
+pub mod slab;
 pub mod split;
 pub mod tdma;
 pub mod transpose;
@@ -1465,5 +1470,259 @@ mod kani_proofs {
             assert!(a0.is_finite() && a1.is_finite() && a2.is_finite());
             assert!(a0 > 1.0 && a1 < -1.0 && a2 > 0.0);
         }
+    }
+
+    #[kani::proof]
+    fn check_c24_prism_face_slot_decode() {
+        let cell: usize = kani::any();
+        let lf: usize = kani::any();
+        kani::assume(cell <= super::nodal::PRISM_MAX_CELLS + 2);
+        kani::assume(lf <= 6);
+        match super::nodal::prism_face_slot(cell, lf) {
+            Some(slot) => {
+                assert!(cell <= super::nodal::PRISM_MAX_CELLS && lf < 5);
+                assert!(slot == cell * 5 + lf);
+                assert!(u32::try_from(slot).is_ok());
+                assert!(super::nodal::prism_face_decode(slot) == (cell, lf));
+            }
+            None => {
+                assert!(cell > super::nodal::PRISM_MAX_CELLS || lf >= 5);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn check_c24_tri_in_hex_neighbor_involution() {
+        let tri: usize = kani::any();
+        let side: usize = kani::any();
+        match super::nodal::tri_in_hex_neighbor(tri, side) {
+            Some(n) => {
+                assert!(tri < 6 && side < 2 && n < 6);
+                assert!(super::nodal::tri_in_hex_neighbor(n, 1 - side) == Some(tri));
+            }
+            None => {
+                assert!(tri >= 6 || side >= 2);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn check_c24_validate_coarse_group_map() {
+        let g0: usize = kani::any();
+        let g1: usize = kani::any();
+        let g2: usize = kani::any();
+        let g3: usize = kani::any();
+        let len: usize = kani::any();
+        let n_coarse: usize = kani::any();
+        kani::assume(g0 <= 4 && g1 <= 4 && g2 <= 4 && g3 <= 4);
+        kani::assume(len <= 4 && n_coarse <= 5);
+        let buf = [g0, g1, g2, g3];
+        let slice = &buf[..len];
+        let ok = super::nodal::validate_coarse_group_map(slice, n_coarse);
+        if ok {
+            assert!(n_coarse >= 1 && n_coarse <= len);
+            assert!(slice[0] == 0);
+            assert!(slice[len - 1] == n_coarse - 1);
+            let mut i = 0_usize;
+            while i + 1 < len {
+                assert!(slice[i] <= slice[i + 1] && slice[i + 1] <= slice[i] + 1);
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn check_c24_rod_tip_axial_layer() {
+        let lo: usize = kani::any();
+        let hi: usize = kani::any();
+        let n_act: usize = kani::any();
+        let ins: usize = kani::any();
+        match super::nodal::rod_tip_axial_layer(lo, hi, n_act, ins) {
+            Some((tip, full)) => {
+                assert!(lo <= hi && hi < usize::MAX);
+                assert!(n_act == hi - lo + 1 && ins <= n_act);
+                assert!(full == hi + 1 - ins);
+                assert!(lo <= full && full <= hi + 1);
+                assert!(lo <= tip && tip <= hi + 1);
+            }
+            None => {
+                let valid = lo <= hi && hi < usize::MAX && n_act == hi - lo + 1 && ins <= n_act;
+                assert!(!valid);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn check_c24_checked_i32_index_bound() {
+        let idx: usize = kani::any();
+        match super::nodal::checked_i32_index_bound(idx) {
+            Some(v) => {
+                assert!(idx <= super::nodal::CUSPARSE_I32_MAX);
+                assert!(v >= 0);
+                assert!(usize::try_from(v) == Ok(idx));
+            }
+            None => {
+                assert!(idx > super::nodal::CUSPARSE_I32_MAX);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn check_c24_nodal_d_hat_clamp_f64() {
+        let tau_bad: f64 = kani::any();
+        kani::assume(!tau_bad.is_finite() || tau_bad <= 0.0);
+        assert!(super::nodal::nodal_d_hat_clamp_f64(0.0, tau_bad, 0.95).is_err());
+
+        let r_bad: f64 = kani::any();
+        kani::assume(!r_bad.is_finite() || r_bad <= 0.0 || r_bad >= 1.0);
+        assert!(super::nodal::nodal_d_hat_clamp_f64(0.0, 1.0, r_bad).is_err());
+
+        let d: f64 = kani::any();
+        let tau: f64 = kani::any();
+        kani::assume(d.is_finite() && (-200.0..=200.0).contains(&d));
+        kani::assume(tau.is_finite() && (0.1..=100.0).contains(&tau));
+        let Ok(clamped) = super::nodal::nodal_d_hat_clamp_f64(d, tau, 0.9375) else {
+            kani::assert(
+                false,
+                "nodal_d_hat_clamp_f64 must succeed on bounded valid domain",
+            );
+            return;
+        };
+        assert!(clamped.is_finite());
+        assert!(clamped.abs() < tau);
+        assert!(tau + clamped > 0.0 && tau - clamped > 0.0);
+    }
+
+    #[kani::proof]
+    fn check_c24_cmfd_prolong_damped_f64() {
+        let raw_bad: f64 = kani::any();
+        kani::assume(!raw_bad.is_finite() || raw_bad <= 0.0);
+        assert!(super::nodal::cmfd_prolong_damped_f64(raw_bad, 0.5, 0.1, 10.0).is_err());
+
+        let omega_bad: f64 = kani::any();
+        kani::assume(!omega_bad.is_finite() || omega_bad <= 0.0 || omega_bad > 1.0);
+        assert!(super::nodal::cmfd_prolong_damped_f64(1.0, omega_bad, 0.1, 10.0).is_err());
+
+        let raw: f64 = kani::any();
+        let omega: f64 = kani::any();
+        kani::assume(raw.is_finite() && (0.05..=20.0).contains(&raw));
+        kani::assume(omega.is_finite() && (0.01..=1.0).contains(&omega));
+        let Ok(ratio) = super::nodal::cmfd_prolong_damped_f64(raw, omega, 0.1, 10.0) else {
+            kani::assert(
+                false,
+                "cmfd_prolong_damped_f64 must succeed on bounded valid domain",
+            );
+            return;
+        };
+        assert!(ratio.is_finite() && ratio > 0.0);
+        assert!((0.1..=10.0).contains(&ratio));
+    }
+
+    #[kani::proof]
+    fn check_c24_bilinear_rod_frac_f64() {
+        let eta_bad: f64 = kani::any();
+        kani::assume(!eta_bad.is_finite() || !(0.0..=1.0).contains(&eta_bad));
+        assert!(super::nodal::bilinear_rod_frac_f64(eta_bad, 1.0, 1.0).is_err());
+
+        let w_bad: f64 = kani::any();
+        kani::assume(!w_bad.is_finite() || w_bad <= 0.0);
+        assert!(super::nodal::bilinear_rod_frac_f64(0.5, w_bad, 1.0).is_err());
+        assert!(super::nodal::bilinear_rod_frac_f64(0.5, 1.0, w_bad).is_err());
+
+        let eta: f64 = kani::any();
+        kani::assume(eta.is_finite() && (0.0..=1.0).contains(&eta));
+        for &(wr, wu) in &[(1.0_f64, 1.0_f64), (0.5, 2.0)] {
+            let Ok(f_eff) = super::nodal::bilinear_rod_frac_f64(eta, wr, wu) else {
+                kani::assert(
+                    false,
+                    "bilinear_rod_frac_f64 must succeed on bounded valid domain",
+                );
+                return;
+            };
+            assert!(f_eff.is_finite() && (0.0..=1.0).contains(&f_eff));
+            if eta == 0.0 {
+                assert!(f_eff == 0.0);
+            }
+            if eta == 1.0 {
+                assert!(f_eff == 1.0);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn check_c25_axial_zone_layers() {
+        let n: usize = kani::any();
+        kani::assume(n <= 256);
+        match super::axial::axial_zone_layers(n) {
+            Some((a, b, c, d, e)) => {
+                assert!((5..=super::axial::AXIAL_MAX_LAYERS).contains(&n));
+                assert!(a + b + c + d + e == n);
+                assert!(a >= 1 && b >= 1 && c >= 1);
+                assert!(a == e && b == d);
+                assert!(n - 5 <= 10 * a && 10 * a <= n + 5);
+                assert!(3 * n - 15 <= 20 * b && 20 * b <= 3 * n + 5);
+                assert!((n < 15 || n - 15 <= 2 * c) && 2 * c <= n + 15);
+            }
+            None => {
+                assert!(n < 5 || n > super::axial::AXIAL_MAX_LAYERS);
+            }
+        }
+        let n_hi: usize = kani::any();
+        kani::assume(n_hi >= super::axial::AXIAL_MAX_LAYERS);
+        if n_hi == super::axial::AXIAL_MAX_LAYERS {
+            assert!(super::axial::axial_zone_layers(n_hi).is_some());
+        } else {
+            assert!(super::axial::axial_zone_layers(n_hi).is_none());
+        }
+    }
+
+    #[kani::proof]
+    fn check_c21_batch_layout_roundtrip() {
+        let ng: usize = kani::any();
+        let nc: usize = kani::any();
+        let nk: usize = kani::any();
+        let b: usize = kani::any();
+        let g: usize = kani::any();
+        let c: usize = kani::any();
+        let k: usize = kani::any();
+        let r: usize = kani::any();
+        kani::assume(ng <= 4 && nc <= 4 && nk <= 2 && b <= 8);
+        kani::assume(g <= ng && c <= nc && k <= nk && r <= b);
+
+        let total_opt = super::batch_layout::batch_total(ng, nc, nk, b);
+        let in_shape = ng > 0 && nc > 0 && nk > 0 && b > 0 && b <= super::batch_layout::MAX_BATCH;
+        if let Some(total) = total_opt {
+            assert!(in_shape && total == ng * nc * nk * b);
+            match super::batch_layout::batch_offset(ng, nc, nk, b, g, c, k, r) {
+                Some(off) => {
+                    assert!(g < ng && c < nc && k < nk && r < b);
+                    assert!(off < total);
+                    assert!(super::batch_layout::batch_decode(off, nc, nk, b) == (g, c, k, r));
+                }
+                None => {
+                    assert!(g >= ng || c >= nc || k >= nk || r >= b);
+                }
+            }
+        } else {
+            assert!(!in_shape);
+            assert!(super::batch_layout::batch_offset(ng, nc, nk, b, g, c, k, r).is_none());
+        }
+
+        assert!(
+            super::batch_layout::batch_total(1, 1, 1, super::batch_layout::MAX_BATCH + 1).is_none()
+        );
+        assert!(
+            super::batch_layout::batch_total(1, 1, 1, super::batch_layout::MAX_BATCH)
+                == Some(super::batch_layout::MAX_BATCH)
+        );
+    }
+
+    #[kani::proof]
+    fn check_c21_batch_overflow_guard() {
+        let huge: usize = kani::any();
+        kani::assume(huge > usize::MAX / 2);
+        assert!(super::batch_layout::batch_total(huge, 2, 1, 1).is_none());
+        assert!(super::batch_layout::batch_offset(huge, 2, 1, 1, 0, 0, 0, 0).is_none());
     }
 }

@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# Zero-Python Linux x86_64 bootstrap for Atome (Colab High-RAM CPU & Blackwell RTX CUDA).
+set -euo pipefail
+
+# Usage: scripts/blackwell_bootstrap.sh [--dry-run] [--with-service-a] [--verify]
+#   --dry-run         print every command instead of running it
+#   --with-service-a  also create the local OxCaml switch for Service A (opam, ocaml-variants 5.4.0+ox)
+#   --verify          build both services, run their test suites, dump the CPU oracle and probe the GPU
+DRY_RUN=0
+WITH_SERVICE_A=0
+VERIFY=0
+for arg in "$@"; do
+  case "${arg}" in
+    --dry-run) DRY_RUN=1 ;;
+    --with-service-a) WITH_SERVICE_A=1 ;;
+    --verify) VERIFY=1 ;;
+    *) echo "error: unknown option ${arg}" >&2; exit 2 ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TOOLCHAIN_FILE="${ROOT_DIR}/service_b/rust-toolchain.toml"
+
+if [[ ! -f "${TOOLCHAIN_FILE}" ]]; then
+  echo "error: missing ${TOOLCHAIN_FILE}" >&2
+  exit 1
+fi
+
+PINNED_TOOLCHAIN="$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${TOOLCHAIN_FILE}")"
+if [[ -z "${PINNED_TOOLCHAIN}" ]]; then
+  echo "error: unable to parse toolchain channel from ${TOOLCHAIN_FILE}" >&2
+  exit 1
+fi
+
+CACHE_BASE="${ATOME_CACHE_DIR:-}"
+if [[ -z "${CACHE_BASE}" ]]; then
+  if [[ -d "/content/drive/MyDrive" ]]; then
+    CACHE_BASE="/content/drive/MyDrive/atome_cache"
+  else
+    CACHE_BASE="${HOME}/.cache/atome"
+  fi
+fi
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CACHE_BASE}/cargo_target}"
+export SCCACHE_DIR="${SCCACHE_DIR:-${CACHE_BASE}/sccache}"
+
+echo "[atome-bootstrap] root=${ROOT_DIR}"
+echo "[atome-bootstrap] rust_toolchain=${PINNED_TOOLCHAIN}"
+echo "[atome-bootstrap] CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
+echo "[atome-bootstrap] SCCACHE_DIR=${SCCACHE_DIR}"
+
+run_cmd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+run_cmd mkdir -p "${CARGO_TARGET_DIR}" "${SCCACHE_DIR}"
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if command -v apt-get >/dev/null 2>&1; then
+    APT_PREFIX=()
+    if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+      APT_PREFIX=(sudo)
+    fi
+    run_cmd "${APT_PREFIX[@]}" apt-get update
+    APT_PKGS=(build-essential pkg-config libhdf5-dev curl ca-certificates git)
+    if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
+      APT_PKGS+=(opam bubblewrap unzip m4)
+    fi
+    run_cmd "${APT_PREFIX[@]}" apt-get install -y --no-install-recommends "${APT_PKGS[@]}"
+  fi
+else
+  echo "[atome-bootstrap] non-Linux host ($(uname -s)); skipping apt-get package installation."
+fi
+
+if ! command -v rustup >/dev/null 2>&1; then
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain ${PINNED_TOOLCHAIN}"
+  else
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${PINNED_TOOLCHAIN}"
+    export PATH="${HOME}/.cargo/bin:${PATH}"
+  fi
+fi
+
+# service_b/rust-toolchain.toml selects the pinned nightly inside service_b/, so the user's
+# global default toolchain is left alone.
+if command -v rustup >/dev/null 2>&1; then
+  run_cmd rustup toolchain install "${PINNED_TOOLCHAIN}" --component rustfmt clippy
+fi
+
+if command -v sccache >/dev/null 2>&1; then
+  export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
+  echo "[atome-bootstrap] sccache enabled (${SCCACHE_DIR})"
+else
+  echo "[atome-bootstrap] tip: install sccache for faster cross-session rebuilds"
+fi
+
+# version_ge A B: true when dotted version A >= B.
+version_ge() {
+  [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" == "$2" ]]
+}
+
+HAS_GPU=0
+if command -v nvcc >/dev/null 2>&1; then
+  NVCC_VER="$(nvcc --version | sed -n 's/.*release \([0-9][0-9.]*\).*/\1/p' | head -n 1)"
+  echo "[atome-bootstrap] nvcc: ${NVCC_VER:-unknown}"
+  if [[ -n "${NVCC_VER}" ]] && ! version_ge "${NVCC_VER}" "12.8"; then
+    echo "WARNING: CUDA toolkit ${NVCC_VER} < 12.8 cannot target Blackwell (sm_120); install CUDA 12.8+ (13.x recommended)." >&2
+  fi
+else
+  echo "[atome-bootstrap] nvcc not found (fine: cudarc compiles kernels at run time through NVRTC from the driver/toolkit libraries)"
+fi
+
+if command -v nvidia-smi >/dev/null 2>&1; then
+  HAS_GPU=1
+  echo "[atome-bootstrap] GPU probe:"
+  GPU_CSV="$(nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total,ecc.mode.current --format=csv,noheader || true)"
+  echo "${GPU_CSV}"
+  while IFS=',' read -r gpu_name gpu_cc gpu_drv _gpu_mem gpu_ecc; do
+    gpu_cc="${gpu_cc// /}"; gpu_drv="${gpu_drv// /}"; gpu_ecc="${gpu_ecc// /}"
+    [[ -z "${gpu_cc}" ]] && continue
+    if [[ "${gpu_cc%%.*}" != "12" ]]; then
+      echo "WARNING:${gpu_name} has compute capability ${gpu_cc}; the M8 targets are Blackwell RTX (12.x, sm_120)." >&2
+    fi
+    if [[ -n "${gpu_drv}" ]] && ! version_ge "${gpu_drv}" "570"; then
+      echo "WARNING:${gpu_name} driver ${gpu_drv} < 570 does not support Blackwell; upgrade the NVIDIA driver." >&2
+    fi
+    if [[ "${gpu_ecc}" == "Disabled" ]]; then
+      echo "WARNING:${gpu_name} ECC is disabled; enable it (nvidia-smi -e 1, then reboot) for long FP64 runs." >&2
+    fi
+  done <<< "${GPU_CSV}"
+else
+  echo "[atome-bootstrap] nvidia-smi not found (CPU host)"
+fi
+
+# Service A (OxCaml): a local opam switch inside service_a/, as on the development Mac.
+if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
+  if ! command -v opam >/dev/null 2>&1; then
+    echo "error: opam not found (install it, e.g. apt-get install opam)" >&2
+    exit 1
+  fi
+  if [[ ! -d "${HOME}/.opam" ]]; then
+    run_cmd opam init --bare --yes --disable-sandboxing
+  fi
+  if [[ ! -d "${ROOT_DIR}/service_a/_opam" ]]; then
+    run_cmd opam repository add --dont-select ox git+https://github.com/oxcaml/opam-repository.git
+    run_cmd opam switch create "${ROOT_DIR}/service_a" ocaml-variants.5.4.0+ox --repositories=ox,default --yes
+  fi
+  run_cmd opam install --switch="${ROOT_DIR}/service_a" --yes --deps-only --with-test "${ROOT_DIR}/service_a"
+fi
+
+if [[ "${VERIFY}" -eq 1 ]]; then
+  FEATURES=(--no-default-features)
+  if [[ "${HAS_GPU}" -eq 1 ]]; then
+    FEATURES+=(--features cuda)
+  fi
+  ORACLE_DIR="${CACHE_BASE}/cpu_oracle"
+  (cd "${ROOT_DIR}/service_b" && run_cmd cargo test --workspace --release --locked)
+  (cd "${ROOT_DIR}/service_b" && run_cmd cargo build --release -p atome-cli --locked "${FEATURES[@]}")
+  (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- dump-oracle "${ORACLE_DIR}")
+  if [[ "${HAS_GPU}" -eq 1 ]]; then
+    (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- cuda-probe)
+  fi
+  if [[ -d "${ROOT_DIR}/service_a/_opam" ]]; then
+    run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune build --root "${ROOT_DIR}/service_a"
+    run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune test --root "${ROOT_DIR}/service_a"
+  fi
+  echo "[atome-bootstrap] verification passed; CPU oracle fixtures in ${ORACLE_DIR}"
+fi
+
+cat <<EOF
+
+[atome-bootstrap] Ready. Feature-isolated build commands:
+  # Portable Linux CPU (Colab High-RAM CPU / JEFF-3.3 Service A + Service B, no macOS/CUDA):
+  (cd "${ROOT_DIR}/service_b" && cargo build --release -p atome-cli --no-default-features --locked)
+
+  # Blackwell RTX GPU (--features cuda isolated in atome-cuda; dynamic compute_{major}{minor} -> sm_120):
+  (cd "${ROOT_DIR}/service_b" && cargo build --release -p atome-cli --no-default-features --features cuda --locked)
+  (cd "${ROOT_DIR}/service_b" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- cuda-probe)
+
+  # Service A JEFF-3.3 OpenMC Tier 1 decks & bundle build:
+  make -C "${ROOT_DIR}" openmc-tier1-decks OUT_DIR="${CACHE_BASE}/openmc_tier1_decks"
+EOF

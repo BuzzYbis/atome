@@ -3,10 +3,13 @@
 //! and bilinear forward-adjoint rod-cusping macroscopic cross-section blending
 //! (`ATOME-SPEC-02` Sec. 1.3, Duerigen & Fridman 2012, Beckert & Grundmann 2008).
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use atome_data::{Bsr2x2MatrixF64, CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
+use rayon::prelude::*;
+
+use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
 use atome_kernel::bsr::find_bsr_entry;
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
@@ -23,8 +26,8 @@ use atome_mesh::{BoundaryCond, FaceDescriptor, FaceKind, GeometryEngine};
 
 use crate::eigen::{EigenSolution, KineticsParams};
 use crate::krylov::{
-    Block2x2Precond, PrecondKind, ScalarPrecond, bicgstab_matrix_free, dot, eisenstat_walker_tol,
-    gmres_matrix_free, p1_matvec, sp3_matvec,
+    Block2x2Precond, PrecondKind, ScalarPrecond, dot, eisenstat_walker_tol, gmres_matrix_free,
+    p1_matvec, sp3_matvec,
 };
 use crate::sp3::{
     MeshSparsityPattern, TransportMode, WithinGroupOperator, assemble_within_group_with_pattern,
@@ -39,12 +42,24 @@ pub enum TransverseLeakageOrder {
     Quadratic,
 }
 
+/// Spatial axes on which nonlinear nodal `D_hat` coupling corrections are applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NodalAxisMode {
+    /// Apply nodal `D_hat` equivalence on all faces (3D axial + lateral).
+    #[default]
+    Full3d,
+    /// Apply nodal `D_hat` equivalence on axial faces only (keep FVM laterally).
+    AxialOnly,
+    /// Apply nodal `D_hat` equivalence on lateral faces only (keep FVM axially).
+    RadialOnly,
+}
+
 /// Non-symmetric within-group Krylov linear solver for `M_{gg}^{NEM}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodalKrylovSolver {
-    /// Right-preconditioned restarted `GMRES(m)` (default; immune to `BiCGSTAB` breakdowns).
+    /// Right-preconditioned restarted `GMRES(m)` (immune to `BiCGSTAB` breakdowns).
     Gmres,
-    /// Right-preconditioned `BiCGSTAB` with automatic `GMRES(m)` fallback on breakdown.
+    /// Right-preconditioned zero-alloc `BiCGSTAB` with automatic `GMRES(m)` fallback (default).
     BiCgStab,
 }
 
@@ -55,6 +70,8 @@ pub struct TrigonalNemConfig {
     pub mode: TransportMode,
     /// Transverse-leakage polynomial order (`Flat` or `Quadratic`).
     pub tl_order: TransverseLeakageOrder,
+    /// Spatial axes on which nodal `D_hat` coupling is active (`Full3d`, `AxialOnly`, or `RadialOnly`).
+    pub axis_mode: NodalAxisMode,
     /// Non-symmetric within-group linear solver (`Gmres` or `BiCgStab`).
     pub krylov_solver: NodalKrylovSolver,
     /// SPD FVM preconditioner kind used to precondition `M_{gg}^{NEM}`.
@@ -83,6 +100,13 @@ pub struct TrigonalNemConfig {
     pub d_hat_max_ratio: f64,
     /// Convergence tolerance for the normalized nodal current equivalence residual.
     pub d_hat_tol: f64,
+    /// Late-phase relaxation release: once the previous update's nodal current residual is
+    /// `<= d_hat_release_res`, `D_hat` updates use `omega = 1`. The damped `d_hat_damping` only
+    /// stabilizes the large early corrections; the fixed point does not depend on `omega`
+    /// (`0.0` keeps every update damped).
+    pub d_hat_release_res: f64,
+    /// Whether 1-group CMFD coarse acceleration is interleaved with NLI `D_hat` updates.
+    pub use_cmfd_accel: bool,
 }
 
 impl Default for TrigonalNemConfig {
@@ -90,7 +114,8 @@ impl Default for TrigonalNemConfig {
         Self {
             mode: TransportMode::TransportSp3,
             tl_order: TransverseLeakageOrder::Quadratic,
-            krylov_solver: NodalKrylovSolver::Gmres,
+            axis_mode: NodalAxisMode::Full3d,
+            krylov_solver: NodalKrylovSolver::BiCgStab,
             precond: PrecondKind::Auto,
             allow_upscatter: false,
             max_outer: 200,
@@ -104,6 +129,8 @@ impl Default for TrigonalNemConfig {
             d_hat_damping: 0.5,
             d_hat_max_ratio: 0.95,
             d_hat_tol: 1.0e-8,
+            d_hat_release_res: 1.0e-3,
+            use_cmfd_accel: true,
         }
     }
 }
@@ -294,17 +321,58 @@ struct NodeInterfaceMatrices {
     d_t_g: [f64; 2],
 }
 
-fn build_node_interface_matrices(
-    node: &NemNode1d,
-    at_plus_face: bool,
-) -> Result<NodeInterfaceMatrices, SolverErr> {
-    if !node.d_cm.is_finite() || node.d_cm <= 0.0 {
+/// Flux-independent part of one node's 1D SP3 interface problem: the eigenmodes of the 2x2
+/// operator, the hyperbolic basis coefficients of both modes and the conductance matrix `K`.
+/// It depends only on `(D0, D2, Sig_r, Sig_t2, d)`, so an NLI solve evaluates it once per material
+/// and half-width ([`NemStaticsCache`]) instead of at every face, group and `D_hat` update.
+#[derive(Clone, Copy, Debug)]
+struct NodeStatics {
+    modes: Sp3EigenModes,
+    hyp0: (f64, f64, f64),
+    hyp2: (f64, f64, f64),
+    k_mat: [[f64; 2]; 2],
+}
+
+fn node_statics(
+    d0: f64,
+    d2: f64,
+    sig_r: f64,
+    sig_t2: f64,
+    d: f64,
+) -> Result<NodeStatics, SolverErr> {
+    if !d.is_finite() || d <= 0.0 {
         return Err(SolverErr::InvalidInput(format!(
-            "invalid nodal half-width d_cm={}",
-            node.d_cm
+            "invalid nodal half-width d_cm={d}"
         )));
     }
-    let modes = sp3_1d_eigen_modes(node.d0, node.d2, node.sig_r, node.sig_t2)?;
+    let modes = sp3_1d_eigen_modes(d0, d2, sig_r, sig_t2)?;
+    let hyp0 = hyperbolic_basis_coeffs(modes.lambda0 * d);
+    let hyp2 = hyperbolic_basis_coeffs(modes.lambda2 * d);
+    let (b0_0, b0_2) = (hyp0.0, hyp2.0);
+    let t = modes.t_mat;
+    let ti = modes.t_inv;
+    let r0 = d0 / d;
+    let r2 = d2 / d;
+    let k00 = r0 * (t[0] * b0_0 * ti[0] + t[1] * b0_2 * ti[2]);
+    let k01 = r0 * (t[0] * b0_0 * ti[1] + t[1] * b0_2 * ti[3]);
+    let k10 = r2 * (t[2] * b0_0 * ti[0] + t[3] * b0_2 * ti[2]);
+    let k11 = r2 * (t[2] * b0_0 * ti[1] + t[3] * b0_2 * ti[3]);
+    Ok(NodeStatics {
+        modes,
+        hyp0,
+        hyp2,
+        k_mat: [[k00, k01], [k10, k11]],
+    })
+}
+
+/// Flux-dependent completion of [`NodeStatics`] for one node: the source / leakage particular
+/// solution and the interface terms `K e` and `D T g` (same arithmetic as the uncached path).
+fn node_interface_from_statics(
+    node: &NemNode1d,
+    st: &NodeStatics,
+    at_plus_face: bool,
+) -> NodeInterfaceMatrices {
+    let modes = &st.modes;
     let d = node.d_cm;
     let d2_sq = d * d;
     let psi_bar = mat2_vec(modes.t_inv, [node.phi0_hat, node.phi2]);
@@ -324,8 +392,8 @@ fn build_node_interface_matrices(
         q_tilde[1][m] = qt[1];
     }
 
-    let (b0_0, a0_0, a2_0) = hyperbolic_basis_coeffs(modes.lambda0 * d);
-    let (b0_2, a0_2, a2_2) = hyperbolic_basis_coeffs(modes.lambda2 * d);
+    let (_, a0_0, a2_0) = st.hyp0;
+    let (_, a0_2, a2_2) = st.hyp2;
 
     let e0 = psi_bar[0]
         + d2_sq * (modes.lambda0_sq * psi_bar[0] - q_tilde[0][0]) * a0_0
@@ -341,21 +409,27 @@ fn build_node_interface_matrices(
         - d2_sq * q_tilde[1][1] * a0_2;
 
     let t = modes.t_mat;
-    let ti = modes.t_inv;
     let r0 = node.d0 / d;
     let r2 = node.d2 / d;
-    let k00 = r0 * (t[0] * b0_0 * ti[0] + t[1] * b0_2 * ti[2]);
-    let k01 = r0 * (t[0] * b0_0 * ti[1] + t[1] * b0_2 * ti[3]);
-    let k10 = r2 * (t[2] * b0_0 * ti[0] + t[3] * b0_2 * ti[2]);
-    let k11 = r2 * (t[2] * b0_0 * ti[1] + t[3] * b0_2 * ti[3]);
-    let k_mat = [[k00, k01], [k10, k11]];
-
+    let [[k00, k01], [k10, k11]] = st.k_mat;
     let te = mat2_vec(t, [e0, e2]);
     let k_e = [k00 * te[0] + k01 * te[1], k10 * te[0] + k11 * te[1]];
     let tg = mat2_vec(t, [g0, g2]);
     let d_t_g = [r0 * tg[0], r2 * tg[1]];
 
-    Ok(NodeInterfaceMatrices { k_mat, k_e, d_t_g })
+    NodeInterfaceMatrices {
+        k_mat: st.k_mat,
+        k_e,
+        d_t_g,
+    }
+}
+
+fn build_node_interface_matrices(
+    node: &NemNode1d,
+    at_plus_face: bool,
+) -> Result<NodeInterfaceMatrices, SolverErr> {
+    let st = node_statics(node.d0, node.d2, node.sig_r, node.sig_t2, node.d_cm)?;
+    Ok(node_interface_from_statics(node, &st, at_plus_face))
 }
 
 /// Solves the coupled 1D SP3 Helmholtz ODEs across an interior face `(owner -> neighbor)`
@@ -370,7 +444,14 @@ pub fn solve_two_node_sp3_current(
 ) -> Result<TwoNodeSp3Current, SolverErr> {
     let m_own = build_node_interface_matrices(owner, true)?;
     let m_nei = build_node_interface_matrices(neighbor, false)?;
+    two_node_from_interfaces(&m_own, &m_nei)
+}
 
+/// Interface flux continuity and owner-side currents of two assembled node interfaces.
+fn two_node_from_interfaces(
+    m_own: &NodeInterfaceMatrices,
+    m_nei: &NodeInterfaceMatrices,
+) -> Result<TwoNodeSp3Current, SolverErr> {
     let lhs = [
         [
             m_own.k_mat[0][0] + m_nei.k_mat[0][0],
@@ -406,10 +487,6 @@ pub fn solve_two_node_sp3_current(
 ///
 /// # Errors
 /// Returns [`SolverErr`] if boundary data, albedo index, or node parameters fail validation.
-#[expect(
-    clippy::float_cmp,
-    reason = "exact reflective albedo alpha == 1.0 produces identically zero boundary currents"
-)]
 pub fn solve_boundary_sp3_current(
     owner: &NemNode1d,
     bc: &BoundaryCond,
@@ -417,6 +494,20 @@ pub fn solve_boundary_sp3_current(
     n_groups: usize,
 ) -> Result<TwoNodeSp3Current, SolverErr> {
     let m_own = build_node_interface_matrices(owner, true)?;
+    boundary_from_interface(&m_own, bc, group, n_groups)
+}
+
+/// Boundary-condition closure of an assembled owner node interface.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact reflective albedo alpha == 1.0 produces identically zero boundary currents"
+)]
+fn boundary_from_interface(
+    m_own: &NodeInterfaceMatrices,
+    bc: &BoundaryCond,
+    group: usize,
+    n_groups: usize,
+) -> Result<TwoNodeSp3Current, SolverErr> {
     match bc {
         BoundaryCond::Albedo(alphas) => {
             let alpha = *alphas.get(group).ok_or_else(|| {
@@ -584,6 +675,7 @@ enum NemFaceSlots {
 }
 
 struct NemSparsitySlots {
+    diag_slots: Vec<usize>,
     face_slots: Vec<NemFaceSlots>,
 }
 
@@ -630,7 +722,10 @@ impl NemSparsitySlots {
             };
             face_slots.push(slot);
         }
-        Ok(Self { face_slots })
+        Ok(Self {
+            diag_slots: diag_slot,
+            face_slots,
+        })
     }
 }
 
@@ -656,6 +751,7 @@ enum BackSupport {
 enum BoundarySupport {
     Reflective,
     DirichletZero,
+    Albedo { gamma: f64 },
     General,
 }
 
@@ -665,7 +761,9 @@ struct FaceSideTopo {
     is_axial: bool,
     opp_face_idx: Option<usize>,
     back: BackSupport,
+    back2_cell: Option<(usize, f64)>,
     fwd_cell: Option<(usize, f64)>,
+    fwd2_cell: Option<(usize, f64)>,
     fwd_boundary: Option<BoundarySupport>,
 }
 
@@ -692,10 +790,12 @@ fn boundary_support_kind(bc: &BoundaryCond) -> BoundarySupport {
     match bc {
         BoundaryCond::DirichletZero => BoundarySupport::DirichletZero,
         BoundaryCond::Albedo(a) => {
-            if a.first().is_some_and(|&v| (v - 1.0).abs() < 1.0e-12) {
+            let alpha = a.first().copied().unwrap_or(0.0);
+            if (alpha - 1.0).abs() < 1.0e-12 {
                 BoundarySupport::Reflective
             } else {
-                BoundarySupport::General
+                let gamma = (1.0 - alpha) / (1.0 + alpha).max(1.0e-30);
+                BoundarySupport::Albedo { gamma }
             }
         }
         BoundaryCond::MmsFlux(_) => BoundarySupport::General,
@@ -770,8 +870,68 @@ fn build_side_topo(
         is_axial,
         opp_face_idx,
         back,
+        back2_cell: None,
         fwd_cell,
+        fwd2_cell: None,
         fwd_boundary,
+    }
+}
+
+fn populate_two_hop_collinear(
+    faces: &[FaceDescriptor],
+    owner_side: &mut [FaceSideTopo],
+    neighbor_side: &mut [Option<FaceSideTopo>],
+) {
+    let nf = faces.len();
+    let orig_owner = owner_side.to_vec();
+    let orig_neighbor = neighbor_side.to_vec();
+    let back_of_cell_on_face = |face_idx: usize, cell: usize| -> Option<(usize, f64)> {
+        let side = if faces[face_idx].owner == cell {
+            &orig_owner[face_idx]
+        } else {
+            orig_neighbor[face_idx].as_ref()?
+        };
+        match side.back {
+            BackSupport::CollinearInterior { cell: c2, ratio } => Some((c2, ratio)),
+            _ => None,
+        }
+    };
+
+    for f_idx in 0..nf {
+        // owner_side[f_idx]
+        if let Some((r_cell, rr)) = orig_owner[f_idx].fwd_cell
+            && let Some((r2, r_r2)) = back_of_cell_on_face(f_idx, r_cell)
+        {
+            owner_side[f_idx].fwd2_cell = Some((r2, rr * r_r2));
+        }
+        if let BackSupport::CollinearInterior {
+            cell: l_cell,
+            ratio: rl,
+        } = orig_owner[f_idx].back
+            && let Some(opp_idx) = orig_owner[f_idx].opp_face_idx
+            && let Some((l2, r_l2)) = back_of_cell_on_face(opp_idx, l_cell)
+        {
+            owner_side[f_idx].back2_cell = Some((l2, rl * r_l2));
+        }
+        // neighbor_side[f_idx]
+        if let Some(ns) = orig_neighbor[f_idx].as_ref() {
+            if let Some((o_cell, ro)) = ns.fwd_cell
+                && let Some((o2, r_o2)) = back_of_cell_on_face(f_idx, o_cell)
+                && let Some(dst) = neighbor_side[f_idx].as_mut()
+            {
+                dst.fwd2_cell = Some((o2, ro * r_o2));
+            }
+            if let BackSupport::CollinearInterior {
+                cell: l_cell,
+                ratio: rl,
+            } = ns.back
+                && let Some(opp_idx) = ns.opp_face_idx
+                && let Some((l2, r_l2)) = back_of_cell_on_face(opp_idx, l_cell)
+                && let Some(dst) = neighbor_side[f_idx].as_mut()
+            {
+                dst.back2_cell = Some((l2, rl * r_l2));
+            }
+        }
     }
 }
 
@@ -901,6 +1061,7 @@ impl NemMeshTopo {
             }
         }
 
+        populate_two_hop_collinear(faces, &mut owner_side, &mut neighbor_side);
         validate_nodal_prism_and_tri_slots(&cell_faces)?;
         Ok(Self {
             cell_faces,
@@ -908,6 +1069,103 @@ impl NemMeshTopo {
             neighbor_side,
             has_axial_faces,
         })
+    }
+}
+
+fn one_sided_quadratic_moments(
+    yi: f64,
+    y1: f64,
+    r1: f64,
+    y2: f64,
+    r2: f64,
+    dir_sign: f64,
+) -> [f64; 3] {
+    let u1 = 1.0 + r1;
+    let p1 = u1 * (1.0 + 2.0 * r1);
+    let a0 = 1.0 + 2.0 * r1;
+    let b0 = a0 + 2.0 * r2;
+    let u2 = a0 + r2;
+    let p2 = 0.5 * (a0.powi(2) + a0 * b0 + b0.powi(2) - 1.0);
+    let det = u1 * p2 - u2 * p1;
+    if det.abs() <= 1.0e-30 {
+        return [yi, dir_sign * (y1 - yi) / u1, 0.0];
+    }
+    let dy1 = y1 - yi;
+    let dy2 = y2 - yi;
+    let c2 = (u1 * dy2 - u2 * dy1) / det;
+    let c1 = (dy1 - p1 * c2) / u1;
+    [yi, dir_sign * c1, c2]
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reconstructs boundary Legendre moments along +u or -u from neighbor cell and optional 2-hop cell"
+)]
+fn reconstruct_collinear_boundary(
+    cell: usize,
+    side: &FaceSideTopo,
+    values: &[f64],
+    d_weights: Option<(&[f64], usize, usize)>,
+    kind: BoundarySupport,
+    adj_cell: usize,
+    r_adj: f64,
+    y_adj: f64,
+    dir_sign: f64,
+) -> [f64; 3] {
+    let yi = values[cell];
+    let hop2 = if dir_sign > 0.0 {
+        side.fwd2_cell
+    } else {
+        side.back2_cell
+    };
+    let smooth_3 = |c1: usize, c2: usize| -> bool {
+        if let Some((d_arr, ng, g)) = d_weights {
+            let di = d_arr[cell * ng + g];
+            let d1 = d_arr[c1 * ng + g];
+            let d2 = d_arr[c2 * ng + g];
+            (di - d1).abs() <= 1.0e-3 * di.max(d1) && (d1 - d2).abs() <= 1.0e-3 * d1.max(d2)
+        } else {
+            true
+        }
+    };
+
+    match kind {
+        BoundarySupport::DirichletZero => {
+            let c2 = ((y_adj - yi) / (1.0 + r_adj) - yi) / (2.0 + 2.0 * r_adj);
+            let c1 = dir_sign * (yi + c2);
+            [yi, c1, c2]
+        }
+        BoundarySupport::Reflective => {
+            let c2 = (y_adj - yi) / ((1.0 + r_adj) * (4.0 + 2.0 * r_adj));
+            let c1 = dir_sign * 3.0 * c2;
+            [yi, c1, c2]
+        }
+        BoundarySupport::Albedo { gamma } => {
+            if let Some((d_arr, ng, g)) = d_weights {
+                let di = d_arr[cell * ng + g].max(1.0e-30);
+                let kb = gamma * b11_f64() * side.d_self / di;
+                let slope = (y_adj - yi) / (1.0 + r_adj);
+                let c2 =
+                    ((1.0 + kb) * slope - kb * yi) / (4.0 + 2.0 * r_adj + 2.0 * kb * (1.0 + r_adj));
+                let c1 = dir_sign * ((kb * yi + (3.0 + kb) * c2) / (1.0 + kb));
+                [yi, c1, c2]
+            } else if let Some((c2_cell, r2)) = hop2
+                && smooth_3(adj_cell, c2_cell)
+            {
+                one_sided_quadratic_moments(yi, y_adj, r_adj, values[c2_cell], r2, dir_sign)
+            } else {
+                [yi, dir_sign * (y_adj - yi) / (1.0 + r_adj), 0.0]
+            }
+        }
+        BoundarySupport::General => {
+            if let Some((c2_cell, r2)) = hop2
+                && smooth_3(adj_cell, c2_cell)
+            {
+                one_sided_quadratic_moments(yi, y_adj, r_adj, values[c2_cell], r2, dir_sign)
+            } else {
+                [yi, dir_sign * (y_adj - yi) / (1.0 + r_adj), 0.0]
+            }
+        }
     }
 }
 
@@ -949,24 +1207,9 @@ fn reconstruct_legendre_moments(
         }
         (BackSupport::CollinearBoundary { kind }, Some((r_cell, rr)), _) => {
             let yr = eff_val(r_cell, rr);
-            match kind {
-                BoundarySupport::DirichletZero => {
-                    let denom = 2.0 * (1.0 + rr) * (1.0 + rr);
-                    let c2 = ((yr - yi) / (1.0 + rr) - yi) / (2.0 + 2.0 * rr);
-                    let _ = denom;
-                    let c1 = yi + c2;
-                    [yi, c1, c2]
-                }
-                BoundarySupport::Reflective => {
-                    let c2 = (yr - yi) / ((1.0 + rr) * (4.0 + 2.0 * rr));
-                    let c1 = 3.0 * c2;
-                    [yi, c1, c2]
-                }
-                BoundarySupport::General => {
-                    let c1 = (yr - yi) / (1.0 + rr);
-                    [yi, c1, 0.0]
-                }
-            }
+            reconstruct_collinear_boundary(
+                cell, side, values, d_weights, *kind, r_cell, rr, yr, 1.0,
+            )
         }
         (
             BackSupport::CollinearInterior {
@@ -977,22 +1220,9 @@ fn reconstruct_legendre_moments(
             Some(b_kind),
         ) => {
             let yl = eff_val(*l_cell, *rl);
-            match b_kind {
-                BoundarySupport::DirichletZero => {
-                    let c2 = ((yl - yi) / (1.0 + rl) - yi) / (2.0 + 2.0 * rl);
-                    let c1 = -(yi + c2);
-                    [yi, c1, c2]
-                }
-                BoundarySupport::Reflective => {
-                    let c2 = (yl - yi) / ((1.0 + rl) * (4.0 + 2.0 * rl));
-                    let c1 = -3.0 * c2;
-                    [yi, c1, c2]
-                }
-                BoundarySupport::General => {
-                    let c1 = -(yl - yi) / (1.0 + rl);
-                    [yi, c1, 0.0]
-                }
-            }
+            reconstruct_collinear_boundary(
+                cell, side, values, d_weights, b_kind, *l_cell, *rl, yl, -1.0,
+            )
         }
         (BackSupport::TriangularBack { cells, count }, fwd_cell, fwd_boundary) => {
             let mut yl_sum = 0.0_f64;
@@ -1035,7 +1265,7 @@ fn reconstruct_triangular_moments(
             let c2 = 0.25 * (yl - yi);
             [yi, -3.0 * c2, c2]
         }
-        Some(BoundarySupport::General) => [yi, yi - yl, 0.0],
+        Some(BoundarySupport::General | BoundarySupport::Albedo { .. }) => [yi, yi - yl, 0.0],
         None => [yi, 0.0, 0.0],
     }
 }
@@ -1495,14 +1725,16 @@ impl NodalOperator {
         Ok(y)
     }
 
-    fn solve_within_group(
+    fn solve_within_group_into(
         &self,
-        adjoint: bool,
-        g: usize,
+        group_adj: (bool, usize),
         rhs: &[f64],
         x0: Option<&[f64]>,
         tol: f64,
-    ) -> Result<Vec<f64>, SolverErr> {
+        ws: &mut NemKrylovScratch,
+        out: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let (adjoint, g) = group_adj;
         let wg = if adjoint {
             &self.adjoint_parts()?.within_group[g]
         } else {
@@ -1510,47 +1742,56 @@ impl NodalOperator {
         };
         let prec = &self.preconds[g];
         let n = rhs.len();
-        let apply_a = |v: &[f64]| -> Result<Vec<f64>, SolverErr> {
-            let mut out = vec![0.0_f64; n];
-            matvec_within_nem(wg, v, &mut out);
-            Ok(out)
-        };
-        let apply_p = |r: &[f64]| -> Result<Vec<f64>, SolverErr> {
-            let mut z = vec![0.0_f64; n];
-            prec.apply(r, &mut z);
-            Ok(z)
-        };
+        let mut apply_a = |v: &[f64], y: &mut [f64]| matvec_within_nem(wg, v, y);
+        let mut apply_p = |r: &[f64], z: &mut [f64]| prec.apply(r, z);
+        let max_restarts = (self.max_inner / self.gmres_restart.max(1)).max(4);
         match self.krylov_solver {
             NodalKrylovSolver::Gmres => {
-                let max_restarts = (self.max_inner / self.gmres_restart.max(1)).max(4);
-                let (sol, _) = gmres_matrix_free(
+                let gm = ws.ensure_gmres(n, self.gmres_restart);
+                gmres_nem_inplace(
                     n,
-                    apply_a,
-                    apply_p,
+                    &mut apply_a,
+                    &mut apply_p,
                     rhs,
                     x0,
                     self.gmres_restart,
                     tol,
                     max_restarts,
+                    gm,
                 )?;
-                Ok(sol)
+                out[..n].copy_from_slice(&gm.x[..n]);
+                Ok(())
             }
             NodalKrylovSolver::BiCgStab => {
-                match bicgstab_matrix_free(n, apply_a, apply_p, rhs, x0, tol, self.max_inner) {
-                    Ok((sol, _)) => Ok(sol),
+                match bicgstab_nem_inplace(
+                    n,
+                    &mut apply_a,
+                    &mut apply_p,
+                    rhs,
+                    x0,
+                    tol,
+                    self.max_inner,
+                    &mut ws.bicg,
+                ) {
+                    Ok(_) => {
+                        out[..n].copy_from_slice(&ws.bicg.x[..n]);
+                        Ok(())
+                    }
                     Err(SolverErr::NonConverged(_)) => {
-                        let max_restarts = (self.max_inner / self.gmres_restart.max(1)).max(4);
-                        let (sol, _) = gmres_matrix_free(
+                        let gm = ws.ensure_gmres(n, self.gmres_restart);
+                        gmres_nem_inplace(
                             n,
-                            apply_a,
-                            apply_p,
+                            &mut apply_a,
+                            &mut apply_p,
                             rhs,
                             x0,
                             self.gmres_restart,
                             tol,
                             max_restarts,
+                            gm,
                         )?;
-                        Ok(sol)
+                        out[..n].copy_from_slice(&gm.x[..n]);
+                        Ok(())
                     }
                     Err(e) => Err(e),
                 }
@@ -1558,16 +1799,18 @@ impl NodalOperator {
         }
     }
 
-    fn solve_group_sweep(
+    fn solve_group_sweep_into(
         &self,
         adjoint: bool,
         rhs: &[f64],
         inner_tol: f64,
         x_init: Option<&[f64]>,
-    ) -> Result<Vec<f64>, SolverErr> {
+        ws: &mut NemSweepWorkspace,
+        x: &mut [f64],
+    ) -> Result<(), SolverErr> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
-        if rhs.len() != total {
+        if rhs.len() != total || x.len() != total {
             return Err(SolverErr::InvalidInput(
                 "nodal group sweep rhs length mismatch".to_string(),
             ));
@@ -1584,13 +1827,13 @@ impl NodalOperator {
             ));
         }
         if b_norm == 0.0 {
-            return Ok(vec![0.0_f64; total]);
+            x.fill(0.0);
+            return Ok(());
         }
-        let mut x = match x_init {
-            Some(init) if init.len() == total => init.to_vec(),
-            _ => vec![0.0_f64; total],
-        };
-        let mut group_rhs = vec![0.0_f64; dof_g];
+        match x_init {
+            Some(init) if init.len() == total => x.copy_from_slice(init),
+            _ => x.fill(0.0),
+        }
         let flat = if adjoint {
             &self.adjoint_parts()?.scat_flat
         } else {
@@ -1614,31 +1857,38 @@ impl NodalOperator {
                     step
                 };
                 let g_off = g * dof_g;
-                group_rhs.copy_from_slice(&rhs[g_off..g_off + dof_g]);
-                self.accumulate_in_scatter(flat, g, &x, &mut group_rhs);
+                ws.group_rhs.copy_from_slice(&rhs[g_off..g_off + dof_g]);
+                self.accumulate_in_scatter(flat, g, x, &mut ws.group_rhs);
                 let x0 = if x_init.is_some() || sweep > 0 {
                     Some(&x[g_off..g_off + dof_g])
                 } else {
                     None
                 };
-                let sol_g = self.solve_within_group(adjoint, g, &group_rhs, x0, within_tol)?;
+                self.solve_within_group_into(
+                    (adjoint, g),
+                    &ws.group_rhs,
+                    x0,
+                    within_tol,
+                    &mut ws.krylov,
+                    &mut ws.sol_g,
+                )?;
                 let x_g = &mut x[g_off..g_off + dof_g];
                 if self.allow_upscatter {
-                    for (&sk, &xk) in sol_g.iter().zip(x_g.iter()) {
+                    for (&sk, &xk) in ws.sol_g.iter().zip(x_g.iter()) {
                         max_delta = max_delta.max((sk - xk).abs());
                         max_norm = max_norm.max(sk.abs());
                     }
                 }
-                x_g.copy_from_slice(&sol_g);
+                x_g.copy_from_slice(&ws.sol_g);
             }
             if !self.allow_upscatter {
-                return Ok(x);
+                return Ok(());
             }
             if max_delta <= upscat_tol * max_norm.max(1.0) {
                 let res_vec = if adjoint {
-                    self.apply_m_transpose(&x)?
+                    self.apply_m_transpose(x)?
                 } else {
-                    self.apply_m(&x)?
+                    self.apply_m(x)?
                 };
                 let res_norm = rhs
                     .iter()
@@ -1647,7 +1897,7 @@ impl NodalOperator {
                     .sum::<f64>()
                     .sqrt();
                 if res_norm <= upscat_tol * 4.0 * b_norm {
-                    return Ok(x);
+                    return Ok(());
                 }
             }
         }
@@ -1686,6 +1936,401 @@ fn matvec_within_nem(op: &WithinGroupOperator, x: &[f64], y: &mut [f64]) {
     match op {
         WithinGroupOperator::Sp3(m) => sp3_matvec(m, x, y),
         WithinGroupOperator::P1(m) => p1_matvec(m, x, y),
+    }
+}
+
+struct NemBicgScratch {
+    x: Vec<f64>,
+    r: Vec<f64>,
+    r_hat: Vec<f64>,
+    p: Vec<f64>,
+    y: Vec<f64>,
+    v: Vec<f64>,
+    s: Vec<f64>,
+    z: Vec<f64>,
+    t: Vec<f64>,
+}
+
+impl NemBicgScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            x: vec![0.0_f64; n],
+            r: vec![0.0_f64; n],
+            r_hat: vec![0.0_f64; n],
+            p: vec![0.0_f64; n],
+            y: vec![0.0_f64; n],
+            v: vec![0.0_f64; n],
+            s: vec![0.0_f64; n],
+            z: vec![0.0_f64; n],
+            t: vec![0.0_f64; n],
+        }
+    }
+}
+
+struct NemGmresScratch {
+    m_cap: usize,
+    x: Vec<f64>,
+    w: Vec<f64>,
+    v: Vec<f64>,
+    z: Vec<f64>,
+    h: Vec<f64>,
+    cs: Vec<f64>,
+    sn: Vec<f64>,
+    g: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl NemGmresScratch {
+    fn new(n: usize, m_cap: usize) -> Self {
+        let mc = m_cap.max(1);
+        Self {
+            m_cap: mc,
+            x: vec![0.0_f64; n],
+            w: vec![0.0_f64; n],
+            v: vec![0.0_f64; (mc + 1) * n],
+            z: vec![0.0_f64; mc * n],
+            h: vec![0.0_f64; (mc + 1) * mc],
+            cs: vec![0.0_f64; mc],
+            sn: vec![0.0_f64; mc],
+            g: vec![0.0_f64; mc + 1],
+            y: vec![0.0_f64; mc],
+        }
+    }
+}
+
+struct NemKrylovScratch {
+    bicg: NemBicgScratch,
+    gmres: Option<NemGmresScratch>,
+}
+
+impl NemKrylovScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            bicg: NemBicgScratch::new(n),
+            gmres: None,
+        }
+    }
+
+    fn ensure_gmres(&mut self, n: usize, restart: usize) -> &mut NemGmresScratch {
+        let m_cap = restart.min(n).max(1);
+        let rebuild = self
+            .gmres
+            .as_ref()
+            .is_none_or(|g| g.x.len() < n || g.m_cap < m_cap);
+        if rebuild {
+            self.gmres = Some(NemGmresScratch::new(n, m_cap));
+        }
+        self.gmres
+            .get_or_insert_with(|| NemGmresScratch::new(n, m_cap))
+    }
+}
+
+struct NemSweepWorkspace {
+    krylov: NemKrylovScratch,
+    group_rhs: Vec<f64>,
+    sol_g: Vec<f64>,
+}
+
+impl NemSweepWorkspace {
+    fn new(dof_g: usize) -> Self {
+        Self {
+            krylov: NemKrylovScratch::new(dof_g),
+            group_rhs: vec![0.0_f64; dof_g],
+            sol_g: vec![0.0_f64; dof_g],
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation in-place BiCGSTAB solver"
+)]
+fn bicgstab_nem_inplace<FMat, FPrec>(
+    n: usize,
+    apply_a: &mut FMat,
+    apply_prec: &mut FPrec,
+    b: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iter: usize,
+    ws: &mut NemBicgScratch,
+) -> Result<usize, SolverErr>
+where
+    FMat: FnMut(&[f64], &mut [f64]),
+    FPrec: FnMut(&[f64], &mut [f64]),
+{
+    let b_norm = dot(&b[..n], &b[..n]).sqrt();
+    if !b_norm.is_finite() {
+        return Err(SolverErr::InvalidInput(
+            "BiCGSTAB rhs contains non-finite value".to_string(),
+        ));
+    }
+    if b_norm == 0.0 {
+        ws.x[..n].fill(0.0);
+        return Ok(0);
+    }
+    let abs_tol = tol * b_norm;
+    let breakdown_tol = 1.0e-30 * (b_norm * b_norm).max(1.0e-300);
+
+    match x0 {
+        Some(init) if init.len() >= n => ws.x[..n].copy_from_slice(&init[..n]),
+        _ => ws.x[..n].fill(0.0),
+    }
+    apply_a(&ws.x[..n], &mut ws.v[..n]);
+    for ((r, &bk), &vk) in ws.r[..n].iter_mut().zip(&b[..n]).zip(&ws.v[..n]) {
+        *r = bk - vk;
+    }
+    if dot(&ws.r[..n], &ws.r[..n]).sqrt() <= abs_tol {
+        return Ok(0);
+    }
+    ws.r_hat[..n].copy_from_slice(&ws.r[..n]);
+    ws.p[..n].copy_from_slice(&ws.r[..n]);
+    let mut rho_old = dot(&ws.r_hat[..n], &ws.r[..n]);
+
+    for iter in 0..max_iter {
+        if rho_old.abs() <= breakdown_tol || !rho_old.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "BiCGSTAB rho breakdown".to_string(),
+            ));
+        }
+        apply_prec(&ws.p[..n], &mut ws.y[..n]);
+        apply_a(&ws.y[..n], &mut ws.v[..n]);
+        let denom = dot(&ws.r_hat[..n], &ws.v[..n]);
+        if denom.abs() <= breakdown_tol || !denom.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "BiCGSTAB alpha breakdown".to_string(),
+            ));
+        }
+        let alpha = rho_old / denom;
+        for ((sk, &rk), &vk) in ws.s[..n].iter_mut().zip(&ws.r[..n]).zip(&ws.v[..n]) {
+            *sk = rk - alpha * vk;
+        }
+        if dot(&ws.s[..n], &ws.s[..n]).sqrt() <= abs_tol {
+            for (xk, &yk) in ws.x[..n].iter_mut().zip(&ws.y[..n]) {
+                *xk += alpha * yk;
+            }
+            return Ok(iter + 1);
+        }
+
+        apply_prec(&ws.s[..n], &mut ws.z[..n]);
+        apply_a(&ws.z[..n], &mut ws.t[..n]);
+        let tt = dot(&ws.t[..n], &ws.t[..n]);
+        if tt <= breakdown_tol || !tt.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "BiCGSTAB omega breakdown".to_string(),
+            ));
+        }
+        let omega = dot(&ws.t[..n], &ws.s[..n]) / tt;
+        for (((xk, rk), (&yk, &zk)), (&sk, &tk)) in ws.x[..n]
+            .iter_mut()
+            .zip(&mut ws.r[..n])
+            .zip(ws.y[..n].iter().zip(&ws.z[..n]))
+            .zip(ws.s[..n].iter().zip(&ws.t[..n]))
+        {
+            *xk += alpha * yk + omega * zk;
+            *rk = sk - omega * tk;
+        }
+        let r_norm = dot(&ws.r[..n], &ws.r[..n]).sqrt();
+        if !r_norm.is_finite() {
+            return Err(SolverErr::NonConverged("BiCGSTAB diverged".to_string()));
+        }
+        if r_norm <= abs_tol {
+            return Ok(iter + 1);
+        }
+        if omega.abs() <= 1.0e-30 {
+            return Err(SolverErr::NonConverged(
+                "BiCGSTAB omega vanished".to_string(),
+            ));
+        }
+        let rho_new = dot(&ws.r_hat[..n], &ws.r[..n]);
+        let beta = (rho_new / rho_old) * (alpha / omega);
+        for ((pk, &rk), &vk) in ws.p[..n].iter_mut().zip(&ws.r[..n]).zip(&ws.v[..n]) {
+            *pk = rk + beta * (*pk - omega * vk);
+        }
+        rho_old = rho_new;
+    }
+    Err(SolverErr::NonConverged(format!(
+        "BiCGSTAB did not converge in {max_iter} iterations"
+    )))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation GMRES Arnoldi cycle"
+)]
+fn gmres_nem_arnoldi_cycle_inplace<FMat, FPrec>(
+    n: usize,
+    m: usize,
+    abs_tol: f64,
+    apply_a: &mut FMat,
+    apply_prec: &mut FPrec,
+    b: &[f64],
+    ws: &mut NemGmresScratch,
+    total_iters: &mut usize,
+) -> Result<bool, SolverErr>
+where
+    FMat: FnMut(&[f64], &mut [f64]),
+    FPrec: FnMut(&[f64], &mut [f64]),
+{
+    apply_a(&ws.x[..n], &mut ws.w[..n]);
+    for (wk, &bk) in ws.w[..n].iter_mut().zip(&b[..n]) {
+        *wk = bk - *wk;
+    }
+    let beta = dot(&ws.w[..n], &ws.w[..n]).sqrt();
+    if !beta.is_finite() {
+        return Err(SolverErr::NonConverged(
+            "GMRES residual non-finite".to_string(),
+        ));
+    }
+    if beta <= abs_tol {
+        return Ok(true);
+    }
+
+    for (dst, &src) in ws.v[..n].iter_mut().zip(&ws.w[..n]) {
+        *dst = src / beta;
+    }
+    ws.h[..(m + 1) * m].fill(0.0);
+    ws.g[..=m].fill(0.0);
+    ws.g[0] = beta;
+
+    let mut k_done = 0_usize;
+    for j in 0..m {
+        let off = j * n;
+        apply_prec(&ws.v[off..off + n], &mut ws.z[off..off + n]);
+        apply_a(&ws.z[off..off + n], &mut ws.w[..n]);
+        for _pass in 0..2 {
+            for i in 0..=j {
+                let v_i = &ws.v[i * n..(i + 1) * n];
+                let hij = dot(&ws.w[..n], v_i);
+                ws.h[i * m + j] += hij;
+                for (wr, &vr) in ws.w[..n].iter_mut().zip(v_i) {
+                    *wr -= hij * vr;
+                }
+            }
+        }
+        let h_next = dot(&ws.w[..n], &ws.w[..n]).sqrt();
+        ws.h[(j + 1) * m + j] = h_next;
+        let v_next = &mut ws.v[(j + 1) * n..(j + 2) * n];
+        if h_next > 1.0e-30 {
+            let inv_h = 1.0 / h_next;
+            for (dst, &wi) in v_next.iter_mut().zip(&ws.w[..n]) {
+                *dst = wi * inv_h;
+            }
+        } else {
+            v_next.fill(0.0);
+        }
+        for i in 0..j {
+            let h_ij = ws.h[i * m + j];
+            let h_i1j = ws.h[(i + 1) * m + j];
+            ws.h[i * m + j] = ws.cs[i] * h_ij + ws.sn[i] * h_i1j;
+            ws.h[(i + 1) * m + j] = -ws.sn[i] * h_ij + ws.cs[i] * h_i1j;
+        }
+        let h_jj = ws.h[j * m + j];
+        let h_j1j = ws.h[(j + 1) * m + j];
+        let rho = h_jj.hypot(h_j1j);
+        if rho > 0.0 {
+            ws.cs[j] = h_jj / rho;
+            ws.sn[j] = h_j1j / rho;
+        } else {
+            ws.cs[j] = 1.0;
+            ws.sn[j] = 0.0;
+        }
+        ws.h[j * m + j] = ws.cs[j] * h_jj + ws.sn[j] * h_j1j;
+        ws.h[(j + 1) * m + j] = 0.0;
+        ws.g[j + 1] = -ws.sn[j] * ws.g[j];
+        ws.g[j] *= ws.cs[j];
+        *total_iters += 1;
+        k_done = j + 1;
+        if ws.g[j + 1].abs() <= abs_tol || h_next <= 1.0e-30 {
+            break;
+        }
+    }
+
+    for i in (0..k_done).rev() {
+        let mut sum = ws.g[i];
+        for col in (i + 1)..k_done {
+            sum -= ws.h[i * m + col] * ws.y[col];
+        }
+        if ws.h[i * m + i].abs() <= 1.0e-30 {
+            return Err(SolverErr::NonConverged(
+                "GMRES singular Hessenberg pivot".to_string(),
+            ));
+        }
+        ws.y[i] = sum / ws.h[i * m + i];
+    }
+    for (j, &yj) in ws.y[..k_done].iter().enumerate() {
+        let z_j = &ws.z[j * n..(j + 1) * n];
+        for (xr, &zr) in ws.x[..n].iter_mut().zip(z_j) {
+            *xr += yj * zr;
+        }
+    }
+    Ok(ws.g[k_done].abs() <= abs_tol)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation restarted GMRES(m) solver"
+)]
+fn gmres_nem_inplace<FMat, FPrec>(
+    n: usize,
+    apply_a: &mut FMat,
+    apply_prec: &mut FPrec,
+    b: &[f64],
+    x0: Option<&[f64]>,
+    restart: usize,
+    tol: f64,
+    max_restarts: usize,
+    ws: &mut NemGmresScratch,
+) -> Result<usize, SolverErr>
+where
+    FMat: FnMut(&[f64], &mut [f64]),
+    FPrec: FnMut(&[f64], &mut [f64]),
+{
+    let m = restart.min(ws.m_cap).min(n).max(1);
+    let b_norm = dot(&b[..n], &b[..n]).sqrt();
+    if !b_norm.is_finite() {
+        return Err(SolverErr::InvalidInput(
+            "GMRES rhs contains non-finite value".to_string(),
+        ));
+    }
+    if b_norm == 0.0 {
+        ws.x[..n].fill(0.0);
+        return Ok(0);
+    }
+    let abs_tol = tol * b_norm;
+    match x0 {
+        Some(init) if init.len() >= n => ws.x[..n].copy_from_slice(&init[..n]),
+        _ => ws.x[..n].fill(0.0),
+    }
+    let mut total_iters = 0_usize;
+    for _ in 0..=max_restarts {
+        if gmres_nem_arnoldi_cycle_inplace(
+            n,
+            m,
+            abs_tol,
+            apply_a,
+            apply_prec,
+            b,
+            ws,
+            &mut total_iters,
+        )? {
+            return Ok(total_iters);
+        }
+    }
+    apply_a(&ws.x[..n], &mut ws.w[..n]);
+    let r_norm = b[..n]
+        .iter()
+        .zip(&ws.w[..n])
+        .map(|(&bi, &axi)| (bi - axi).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if r_norm <= abs_tol {
+        Ok(total_iters)
+    } else {
+        Err(SolverErr::NonConverged(format!(
+            "GMRES did not converge in {total_iters} iterations (rel_res={:.3e})",
+            r_norm / b_norm
+        )))
     }
 }
 
@@ -1747,6 +2392,16 @@ pub struct NodalEigenSolution {
     pub nem_operator: NodalOperator,
 }
 
+/// Configuration of the next `D_hat` update: `omega = 1` once the previous update's nodal
+/// current residual is at or below `d_hat_release_res` (late phase), `d_hat_damping` before.
+fn dhat_update_config(cfg: &TrigonalNemConfig, prev_residual: f64) -> TrigonalNemConfig {
+    let mut eff = *cfg;
+    if prev_residual <= cfg.d_hat_release_res {
+        eff.d_hat_damping = 1.0;
+    }
+    eff
+}
+
 // === NLI State, D_hat Equivalence & Wielandt Outer Loop ===
 
 struct DhatState {
@@ -1764,6 +2419,105 @@ struct DhatState {
     dh_bnd20: Vec<f64>,
     face_j0: Vec<f64>,
     face_j2: Vec<f64>,
+    /// Flux-independent node data of this solve's cross sections, built on the first `SP3` update.
+    statics: Option<NemStaticsCache>,
+}
+
+/// [`NodeStatics`] of every face side of one solve, deduplicated by exact material (bit patterns of
+/// `D0, D2, Sig_r, Sig_t2` over all groups) and half-width: a handful of slots on SPX cores, so the
+/// eigenmodes, `exp`-based basis and `K` matrices leave the per-update face loop.
+struct NemStaticsCache {
+    n_groups: usize,
+    /// Slot of each face side: `[2 * f]` owner, `[2 * f + 1]` neighbor (`u32::MAX` = no side).
+    side_slot: Vec<u32>,
+    /// `[slot * n_groups + g]`.
+    table: Vec<NodeStatics>,
+}
+
+impl NemStaticsCache {
+    /// `None` when any slot fails the nodal domain checks: the uncached path then reports the
+    /// error exactly where it did before (only on active faces).
+    fn build(mesh: &dyn GeometryEngine, xs: &MacroXsField, topo: &NemMeshTopo) -> Option<Self> {
+        let ng = xs.n_groups;
+        let nc = mesh.num_cells();
+        let faces = mesh.faces();
+        let mut mat_of: HashMap<Vec<u64>, u32> = HashMap::new();
+        let mut cell_mat = Vec::with_capacity(nc);
+        let mut rep_cell: Vec<usize> = Vec::new();
+        let mut key = Vec::with_capacity(4 * ng);
+        for cell in 0..nc {
+            key.clear();
+            for g in 0..ng {
+                let idx = cell * ng + g;
+                let sig_r = xs.sig_t[idx] - xs.sig_s0_cells[cell].diag_entry(g);
+                key.extend([
+                    xs.d0[idx].to_bits(),
+                    xs.d2[idx].to_bits(),
+                    sig_r.to_bits(),
+                    xs.sig_t2[idx].to_bits(),
+                ]);
+            }
+            let next = u32::try_from(mat_of.len()).ok()?;
+            let id = *mat_of.entry(key.clone()).or_insert_with(|| {
+                rep_cell.push(cell);
+                next
+            });
+            cell_mat.push(id);
+        }
+        let mut slot_of: HashMap<(u32, u64), u32> = HashMap::new();
+        let mut side_slot = vec![u32::MAX; 2 * faces.len()];
+        let mut table: Vec<NodeStatics> = Vec::new();
+        for (f_idx, f) in faces.iter().enumerate() {
+            let neighbor = match &f.kind {
+                FaceKind::Interior { neighbor, .. } => topo.neighbor_side[f_idx]
+                    .as_ref()
+                    .map(|side| (*neighbor, side)),
+                FaceKind::Boundary(_) => None,
+            };
+            let sides = [Some((f.owner, &topo.owner_side[f_idx])), neighbor];
+            for (k, side) in sides.iter().enumerate() {
+                let Some((cell, side)) = side else { continue };
+                let mat = cell_mat[*cell];
+                let slot_key = (mat, side.d_self.to_bits());
+                let slot = if let Some(&slot) = slot_of.get(&slot_key) {
+                    slot
+                } else {
+                    let slot = u32::try_from(slot_of.len()).ok()?;
+                    let rc = rep_cell[u32_to_usize(mat)];
+                    for g in 0..ng {
+                        let idx = rc * ng + g;
+                        let sig_r = xs.sig_t[idx] - xs.sig_s0_cells[rc].diag_entry(g);
+                        table.push(
+                            node_statics(
+                                xs.d0[idx],
+                                xs.d2[idx],
+                                sig_r,
+                                xs.sig_t2[idx],
+                                side.d_self,
+                            )
+                            .ok()?,
+                        );
+                    }
+                    slot_of.insert(slot_key, slot);
+                    slot
+                };
+                side_slot[2 * f_idx + k] = slot;
+            }
+        }
+        Some(Self {
+            n_groups: ng,
+            side_slot,
+            table,
+        })
+    }
+
+    fn get(&self, f_idx: usize, neighbor: bool, g: usize) -> Option<&NodeStatics> {
+        let slot = *self.side_slot.get(2 * f_idx + usize::from(neighbor))?;
+        if slot == u32::MAX {
+            return None;
+        }
+        self.table.get(u32_to_usize(slot) * self.n_groups + g)
+    }
 }
 
 impl DhatState {
@@ -1807,6 +2561,7 @@ impl DhatState {
             dh_bnd20: vec![0.0_f64; ng * nf],
             face_j0: vec![0.0_f64; ng * nf],
             face_j2: vec![0.0_f64; ng * nf],
+            statics: None,
         }
     }
 
@@ -1929,19 +2684,20 @@ fn fvm_boundary_current_and_diag(
     }
 }
 
-fn assemble_nem_group_from_fvm(
-    mode: TransportMode,
+fn assemble_nem_group_from_fvm_into(
     fvm_op: &WithinGroupOperator,
     mesh: &dyn GeometryEngine,
     slots: &NemSparsitySlots,
     dhat: &DhatState,
     group: usize,
-) -> WithinGroupOperator {
+    dst: &mut WithinGroupOperator,
+) -> Result<(), SolverErr> {
     let nf = dhat.n_faces;
     let faces = mesh.faces();
-    match fvm_op {
-        WithinGroupOperator::Sp3(fvm_bsr) => {
-            let mut blocks = fvm_bsr.blocks.clone();
+    match (fvm_op, dst) {
+        (WithinGroupOperator::Sp3(fvm_bsr), WithinGroupOperator::Sp3(dst_bsr)) => {
+            dst_bsr.blocks.copy_from_slice(&fvm_bsr.blocks);
+            let blocks = &mut dst_bsr.blocks;
             for (f_idx, (f, slot)) in faces.iter().zip(slots.face_slots.iter()).enumerate() {
                 if f.area_cm2 == 0.0 {
                     continue;
@@ -1982,16 +2738,11 @@ fn assemble_nem_group_from_fvm(
                     }
                 }
             }
-            let _ = mode;
-            WithinGroupOperator::Sp3(Bsr2x2MatrixF64 {
-                n_cells: fvm_bsr.n_cells,
-                indptr: fvm_bsr.indptr.clone(),
-                indices: fvm_bsr.indices.clone(),
-                blocks,
-            })
+            Ok(())
         }
-        WithinGroupOperator::P1(fvm_csr) => {
-            let mut values = fvm_csr.values.clone();
+        (WithinGroupOperator::P1(fvm_csr), WithinGroupOperator::P1(dst_csr)) => {
+            dst_csr.values.copy_from_slice(&fvm_csr.values);
+            let values = &mut dst_csr.values;
             for (f_idx, (f, slot)) in faces.iter().zip(slots.face_slots.iter()).enumerate() {
                 if f.area_cm2 == 0.0 {
                     continue;
@@ -2016,14 +2767,11 @@ fn assemble_nem_group_from_fvm(
                     }
                 }
             }
-            WithinGroupOperator::P1(CsrMatrixF64 {
-                n_rows: fvm_csr.n_rows,
-                n_cols: fvm_csr.n_cols,
-                indptr: fvm_csr.indptr.clone(),
-                indices: fvm_csr.indices.clone(),
-                values,
-            })
+            Ok(())
         }
+        _ => Err(SolverErr::InvalidInput(
+            "mismatched FVM/NEM within-group operator mode".to_string(),
+        )),
     }
 }
 
@@ -2042,6 +2790,8 @@ struct CellNodalContext<'a> {
     tot_l2: &'a [f64],
     face_j0: &'a [f64],
     face_j2: &'a [f64],
+    /// Cached flux-independent node data (`SP3`; `None` = evaluate per face).
+    statics: Option<&'a NemStaticsCache>,
 }
 
 fn build_cell_source_moments(
@@ -2149,6 +2899,133 @@ fn cell_transverse_leakages_for_face(
     }
 }
 
+fn material_similarity_weight(
+    xs: &MacroXsField,
+    cell_i: usize,
+    cell_j: usize,
+    group: usize,
+) -> f64 {
+    let ng = xs.n_groups;
+    let ii = cell_i * ng + group;
+    let jj = cell_j * ng + group;
+    let rel_d0 = (xs.d0[ii] - xs.d0[jj]).abs() / xs.d0[ii].max(xs.d0[jj]).max(1.0e-30);
+    let rel_st = (xs.sig_t[ii] - xs.sig_t[jj]).abs() / xs.sig_t[ii].max(xs.sig_t[jj]).max(1.0e-30);
+    let max_nsf = xs.nu_sig_f[ii].abs().max(xs.nu_sig_f[jj].abs());
+    let rel_nsf = if max_nsf > 1.0e-12 {
+        (xs.nu_sig_f[ii] - xs.nu_sig_f[jj]).abs() / max_nsf
+    } else {
+        0.0
+    };
+    let jump = rel_d0.max(rel_st).max(rel_nsf);
+    let x = jump / 0.03;
+    1.0 / (1.0 + x * x * x * x)
+}
+
+fn reconstruct_tl_moments(
+    ctx: &CellNodalContext<'_>,
+    cell: usize,
+    group: usize,
+    side: &FaceSideTopo,
+    d_arr: &[f64],
+    val_fn: &dyn Fn(usize) -> f64,
+) -> [f64; 3] {
+    let ng = ctx.xs.n_groups;
+    let yi = val_fn(cell);
+    let di = d_arr[cell * ng + group].max(1.0e-30);
+    let scaled_val = |other: usize| -> f64 {
+        let do_val = d_arr[other * ng + group].max(1.0e-30);
+        val_fn(other) * (di / do_val)
+    };
+    let one_sided_smooth =
+        |c1: usize, r1: f64, c2_opt: Option<(usize, f64)>, dir: f64| -> [f64; 3] {
+            let y1 = scaled_val(c1);
+            let lin = [yi, dir * (y1 - yi) / (1.0 + r1), 0.0];
+            if let Some((c2, r2)) = c2_opt {
+                let w12 = material_similarity_weight(ctx.xs, c1, c2, group);
+                let y2 = scaled_val(c2);
+                let quad = one_sided_quadratic_moments(yi, y1, r1, y2, r2, dir);
+                [yi, w12 * quad[1] + (1.0 - w12) * lin[1], w12 * quad[2]]
+            } else {
+                lin
+            }
+        };
+
+    match (&side.back, side.fwd_cell, side.fwd_boundary) {
+        (
+            BackSupport::CollinearInterior {
+                cell: l_cell,
+                ratio: rl,
+            },
+            Some((r_cell, rr)),
+            _,
+        ) => {
+            let wl = material_similarity_weight(ctx.xs, cell, *l_cell, group);
+            let wr = material_similarity_weight(ctx.xs, cell, r_cell, group);
+            let yl = scaled_val(*l_cell);
+            let yr = scaled_val(r_cell);
+            let c2_c =
+                f64::midpoint((yl - yi) / (1.0 + rl), (yr - yi) / (1.0 + rr)) / (1.0 + rl + rr);
+            let c1_c = (yr - yi) / (1.0 + rr) - (1.0 + 2.0 * rr) * c2_c;
+            let m_c = [yi, c1_c, c2_c];
+            let m_lo = one_sided_smooth(*l_cell, *rl, side.back2_cell, -1.0);
+            let m_ro = one_sided_smooth(r_cell, rr, side.fwd2_cell, 1.0);
+            let wc = wl * wr;
+            let wlo = wl * (1.0 - wr);
+            let wro = (1.0 - wl) * wr;
+            let wflat = (1.0 - wl) * (1.0 - wr);
+            [
+                wc * m_c[0] + wlo * m_lo[0] + wro * m_ro[0] + wflat * yi,
+                wc * m_c[1] + wlo * m_lo[1] + wro * m_ro[1],
+                wc * m_c[2] + wlo * m_lo[2] + wro * m_ro[2],
+            ]
+        }
+        (BackSupport::CollinearBoundary { kind }, Some((r_cell, rr)), _) => {
+            let wr = material_similarity_weight(ctx.xs, cell, r_cell, group);
+            let yr = scaled_val(r_cell);
+            let m_b = match kind {
+                BoundarySupport::DirichletZero => {
+                    let c2 = ((yr - yi) / (1.0 + rr) - yi) / (2.0 + 2.0 * rr);
+                    [yi, yi + c2, c2]
+                }
+                BoundarySupport::Reflective => {
+                    let c2 = (yr - yi) / ((1.0 + rr) * (4.0 + 2.0 * rr));
+                    [yi, 3.0 * c2, c2]
+                }
+                BoundarySupport::General | BoundarySupport::Albedo { .. } => {
+                    one_sided_smooth(r_cell, rr, side.fwd2_cell, 1.0)
+                }
+            };
+            [yi, wr * m_b[1], wr * m_b[2]]
+        }
+        (
+            BackSupport::CollinearInterior {
+                cell: l_cell,
+                ratio: rl,
+            },
+            None,
+            Some(b_kind),
+        ) => {
+            let wl = material_similarity_weight(ctx.xs, cell, *l_cell, group);
+            let yl = scaled_val(*l_cell);
+            let m_b = match b_kind {
+                BoundarySupport::DirichletZero => {
+                    let c2 = ((yl - yi) / (1.0 + rl) - yi) / (2.0 + 2.0 * rl);
+                    [yi, -(yi + c2), c2]
+                }
+                BoundarySupport::Reflective => {
+                    let c2 = (yl - yi) / ((1.0 + rl) * (4.0 + 2.0 * rl));
+                    [yi, -3.0 * c2, c2]
+                }
+                BoundarySupport::General | BoundarySupport::Albedo { .. } => {
+                    one_sided_smooth(*l_cell, *rl, side.back2_cell, -1.0)
+                }
+            };
+            [yi, wl * m_b[1], wl * m_b[2]]
+        }
+        _ => [yi, 0.0, 0.0],
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "builds 1D nodal input for owner (aligned with +u) or neighbor (negating odd P1 moments)"
@@ -2178,9 +3055,10 @@ fn build_node_1d(
         }
         TransverseLeakageOrder::Quadratic => {
             if side.is_axial {
-                let m0 = reconstruct_legendre_moments(cell, side, l0_cell_buf, None);
+                let m0 =
+                    reconstruct_tl_moments(ctx, cell, group, side, &ctx.xs.d0, &|c| l0_cell_buf[c]);
                 let m2 = if ctx.mode == TransportMode::TransportSp3 {
-                    reconstruct_legendre_moments(cell, side, l2_cell_buf, None)
+                    reconstruct_tl_moments(ctx, cell, group, side, &ctx.xs.d2, &|c| l2_cell_buf[c])
                 } else {
                     [0.0; 3]
                 };
@@ -2211,26 +3089,42 @@ fn build_node_1d(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct FaceDhatEval {
+    active: bool,
+    is_interior: bool,
+    delta_tau0: f64,
+    d_hat0: f64,
+    d_hat2: f64,
+    d_hat20: f64,
+    dh_bnd0: f64,
+    dh_bnd2: f64,
+    dh_bnd20: f64,
+    face_j0: f64,
+    face_j2: f64,
+    err_max: f64,
+    ref_abs: f64,
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "computes damped D_hat update and zero-crossing-safe phi2 split for one interior face"
 )]
-fn update_interior_face_dhat(
+fn eval_interior_face_dhat(
     gf: usize,
     area: f64,
     phi_ij: (f64, f64, f64, f64),
     j_nem: TwoNodeSp3Current,
-    dhat: &mut DhatState,
+    dhat: &DhatState,
     omega: f64,
     r_max: f64,
     enforce_clamp: bool,
-) -> (f64, f64) {
+) -> FaceDhatEval {
     let (p0_i, p0_j, p2_i, p2_j) = phi_ij;
     let t0 = dhat.tau0[gf];
     let t2 = dhat.tau2[gf];
     let t0_cur = t0 + dhat.delta_tau0[gf];
 
-    // Current NLI flux-matrix prediction
     let j0_nli = (t0_cur - dhat.d_hat0[gf]) * p0_i - (t0_cur + dhat.d_hat0[gf]) * p0_j;
     let j2_nli = (t2 + dhat.delta_tau2[gf] - dhat.d_hat2[gf]) * p2_i
         - (t2 + dhat.delta_tau2[gf] + dhat.d_hat2[gf]) * p2_j
@@ -2242,7 +3136,6 @@ fn update_interior_face_dhat(
     let d0 = p0_i - p0_j;
     let aj0 = area * j_nem.j0;
     let safe_r = r_max.clamp(0.5, 0.98);
-    // Stabilized M-matrix ODCMFD shift: ensure |d_hat0| <= safe_r * (tau0 + delta_tau0) when possible
     let dt0_tgt = if s0.abs() > 1.0e-30 {
         let mut req_t = t0;
         let denom_j = 2.0 * p0_j - (1.0 - safe_r) * s0;
@@ -2270,8 +3163,6 @@ fn update_interior_face_dhat(
     } else {
         0.0
     };
-    dhat.delta_tau0[gf] = (1.0 - omega) * dhat.delta_tau0[gf] + omega * dt0_tgt;
-    dhat.d_hat0[gf] = (1.0 - omega) * dhat.d_hat0[gf] + omega * dh0_tgt;
 
     let s2 = p2_i + p2_j;
     let d2 = p2_i - p2_j;
@@ -2295,20 +3186,26 @@ fn update_interior_face_dhat(
         0.0
     };
 
-    dhat.d_hat2[gf] = (1.0 - omega) * dhat.d_hat2[gf] + omega * dh2_tgt;
-    dhat.delta_tau2[gf] = 0.0;
-    dhat.d_hat20[gf] = (1.0 - omega) * dhat.d_hat20[gf] + omega * dh20_tgt;
-    dhat.face_j0[gf] = j_nem.j0;
-    dhat.face_j2[gf] = j_nem.j2;
-
-    (err0, err2)
+    FaceDhatEval {
+        active: true,
+        is_interior: true,
+        delta_tau0: (1.0 - omega) * dhat.delta_tau0[gf] + omega * dt0_tgt,
+        d_hat0: (1.0 - omega) * dhat.d_hat0[gf] + omega * dh0_tgt,
+        d_hat2: (1.0 - omega) * dhat.d_hat2[gf] + omega * dh2_tgt,
+        d_hat20: (1.0 - omega) * dhat.d_hat20[gf] + omega * dh20_tgt,
+        face_j0: j_nem.j0,
+        face_j2: j_nem.j2,
+        err_max: err0.max(err2),
+        ref_abs: aj0.abs(),
+        ..FaceDhatEval::default()
+    }
 }
 
 #[allow(
     clippy::too_many_arguments,
     reason = "computes damped boundary nodal correction matching FVM Marshak baseline"
 )]
-fn update_boundary_face_dhat(
+fn eval_boundary_face_dhat(
     gf: usize,
     area: f64,
     mode: TransportMode,
@@ -2319,10 +3216,9 @@ fn update_boundary_face_dhat(
     p0_i: f64,
     p2_i: f64,
     j_nem: TwoNodeSp3Current,
-    dhat: &mut DhatState,
+    dhat: &DhatState,
     omega: f64,
-    r_max: f64,
-) -> Result<(f64, f64), SolverErr> {
+) -> Result<FaceDhatEval, SolverErr> {
     let (jfvm0, jfvm2, h00, h22) =
         fvm_boundary_current_and_diag(mode, bc, xs, cell_grp, d_own, p0_i, p2_i)?;
     let j0_nli = area * (jfvm0 + dhat.dh_bnd0[gf] * p0_i);
@@ -2346,7 +3242,6 @@ fn update_boundary_face_dhat(
     } else {
         -(h22 + 4.0 * scale2)
     };
-    let _ = r_max;
 
     let dj0 = j_nem.j0 - jfvm0;
     let dj2 = j_nem.j2 - jfvm2;
@@ -2368,13 +3263,132 @@ fn update_boundary_face_dhat(
         0.0
     };
 
-    dhat.dh_bnd0[gf] = (1.0 - omega) * dhat.dh_bnd0[gf] + omega * tgt0;
-    dhat.dh_bnd2[gf] = (1.0 - omega) * dhat.dh_bnd2[gf] + omega * tgt2;
-    dhat.dh_bnd20[gf] = (1.0 - omega) * dhat.dh_bnd20[gf] + omega * tgt20;
-    dhat.face_j0[gf] = j_nem.j0;
-    dhat.face_j2[gf] = j_nem.j2;
+    Ok(FaceDhatEval {
+        active: true,
+        is_interior: false,
+        dh_bnd0: (1.0 - omega) * dhat.dh_bnd0[gf] + omega * tgt0,
+        dh_bnd2: (1.0 - omega) * dhat.dh_bnd2[gf] + omega * tgt2,
+        dh_bnd20: (1.0 - omega) * dhat.dh_bnd20[gf] + omega * tgt20,
+        face_j0: j_nem.j0,
+        face_j2: j_nem.j2,
+        err_max: err0.max(err2),
+        ref_abs: (area * j_nem.j0).abs(),
+        ..FaceDhatEval::default()
+    })
+}
 
-    Ok((err0, err2))
+#[allow(
+    clippy::too_many_arguments,
+    reason = "evaluates nodal current and D_hat update for one face in group g"
+)]
+fn eval_one_face_dhat(
+    cfg: &TrigonalNemConfig,
+    ctx: &CellNodalContext<'_>,
+    dhat: &DhatState,
+    g: usize,
+    f_idx: usize,
+    f: &FaceDescriptor,
+    l0_buf: &[f64],
+    l2_buf: &[f64],
+    enforce_clamp: bool,
+) -> Result<FaceDhatEval, SolverErr> {
+    if f.area_cm2 == 0.0 {
+        return Ok(FaceDhatEval::default());
+    }
+    let side_o = &ctx.topo.owner_side[f_idx];
+    let active = match cfg.axis_mode {
+        NodalAxisMode::Full3d => true,
+        NodalAxisMode::AxialOnly => side_o.is_axial,
+        NodalAxisMode::RadialOnly => !side_o.is_axial,
+    };
+    if !active {
+        return Ok(FaceDhatEval::default());
+    }
+    let nf = dhat.n_faces;
+    let gf = g * nf + f_idx;
+    let o_node = build_node_1d(ctx, f.owner, g, f_idx, side_o, false, l0_buf, l2_buf);
+    let p0_i = o_node.phi0_hat;
+    let p2_i = o_node.phi2;
+    match &f.kind {
+        FaceKind::Interior { neighbor, .. } => {
+            let n_side = ctx.topo.neighbor_side[f_idx].as_ref().ok_or_else(|| {
+                SolverErr::InvalidInput("missing neighbor side topology".to_string())
+            })?;
+            let n_node = build_node_1d(ctx, *neighbor, g, f_idx, n_side, true, l0_buf, l2_buf);
+            let cached = ctx
+                .statics
+                .and_then(|sc| Some((sc.get(f_idx, false, g)?, sc.get(f_idx, true, g)?)));
+            let j_nem = match (cfg.mode, cached) {
+                (TransportMode::TransportSp3, Some((s_own, s_nei))) => two_node_from_interfaces(
+                    &node_interface_from_statics(&o_node, s_own, true),
+                    &node_interface_from_statics(&n_node, s_nei, false),
+                )?,
+                (TransportMode::TransportSp3, None) => {
+                    solve_two_node_sp3_current(&o_node, &n_node)?
+                }
+                (TransportMode::DiffusionP1, _) => solve_two_node_p1_current(&o_node, &n_node),
+            };
+            Ok(eval_interior_face_dhat(
+                gf,
+                f.area_cm2,
+                (p0_i, n_node.phi0_hat, p2_i, n_node.phi2),
+                j_nem,
+                dhat,
+                cfg.d_hat_damping,
+                cfg.d_hat_max_ratio,
+                enforce_clamp,
+            ))
+        }
+        FaceKind::Boundary(bc) => {
+            let cached = ctx.statics.and_then(|sc| sc.get(f_idx, false, g));
+            let j_nem = match cfg.mode {
+                TransportMode::TransportSp3 => match cached {
+                    Some(s_own) => boundary_from_interface(
+                        &node_interface_from_statics(&o_node, s_own, true),
+                        bc,
+                        g,
+                        ctx.xs.n_groups,
+                    )?,
+                    None => solve_boundary_sp3_current(&o_node, bc, g, ctx.xs.n_groups)?,
+                },
+                TransportMode::DiffusionP1 => solve_boundary_p1_current(&o_node, bc, g)?,
+            };
+            eval_boundary_face_dhat(
+                gf,
+                f.area_cm2,
+                cfg.mode,
+                bc,
+                ctx.xs,
+                (g, f.owner),
+                f.d_owner_cm,
+                p0_i,
+                p2_i,
+                j_nem,
+                dhat,
+                cfg.d_hat_damping,
+            )
+        }
+    }
+}
+
+#[inline]
+fn apply_face_dhat_eval(gf: usize, ev: &FaceDhatEval, dhat: &mut DhatState) {
+    if !ev.active {
+        return;
+    }
+    if ev.is_interior {
+        dhat.delta_tau0[gf] = ev.delta_tau0;
+        dhat.d_hat0[gf] = ev.d_hat0;
+        dhat.d_hat2[gf] = ev.d_hat2;
+        dhat.delta_tau2[gf] = 0.0;
+        dhat.d_hat20[gf] = ev.d_hat20;
+    } else {
+        dhat.dh_bnd0[gf] = ev.dh_bnd0;
+        dhat.dh_bnd2[gf] = ev.dh_bnd2;
+        dhat.dh_bnd20[gf] = ev.dh_bnd20;
+    }
+    dhat.face_j0[gf] = ev.face_j0;
+    dhat.face_j2[gf] = ev.face_j2;
 }
 
 #[allow(
@@ -2494,6 +3508,7 @@ fn perform_dhat_update(
     phi: &[f64],
     keff: f64,
     dhat: &mut DhatState,
+    face_evals: &mut [FaceDhatEval],
     enforce_clamp: bool,
 ) -> Result<f64, SolverErr> {
     let nc = mesh.num_cells();
@@ -2502,6 +3517,10 @@ fn perform_dhat_update(
     let nf = faces.len();
 
     let (phi0_scalar, phi0_hat, phi2) = split_flux_moments(cfg.mode, nc, ng, phi);
+    if dhat.statics.is_none() && cfg.mode == TransportMode::TransportSp3 {
+        dhat.statics = NemStaticsCache::build(mesh, xs, topo);
+    }
+    let statics = dhat.statics.take();
     dhat.refresh_nli_currents(cfg.mode, mesh, xs, phi)?;
     let nli_j0 = dhat.face_j0.clone();
     let nli_j2 = dhat.face_j2.clone();
@@ -2523,6 +3542,7 @@ fn perform_dhat_update(
         tot_l2: &tot_l2,
         face_j0: &nli_j0,
         face_j2: &nli_j2,
+        statics: statics.as_ref(),
     };
 
     let mut max_err = 0.0_f64;
@@ -2531,70 +3551,870 @@ fn perform_dhat_update(
     for g in 0..ng {
         let l0_buf = &ax_tl0[g * nc..(g + 1) * nc];
         let l2_buf = &ax_tl2[g * nc..(g + 1) * nc];
-        for (f_idx, f) in faces.iter().enumerate() {
-            if f.area_cm2 == 0.0 {
-                continue;
-            }
-            let gf = g * nf + f_idx;
-            let side_o = &topo.owner_side[f_idx];
-            let o_node = build_node_1d(&ctx, f.owner, g, f_idx, side_o, false, l0_buf, l2_buf);
-            let p0_i = o_node.phi0_hat;
-            let p2_i = o_node.phi2;
-            match &f.kind {
-                FaceKind::Interior { neighbor, .. } => {
-                    let n_side = topo.neighbor_side[f_idx].as_ref().ok_or_else(|| {
-                        SolverErr::InvalidInput("missing neighbor side topology".to_string())
-                    })?;
-                    let n_node =
-                        build_node_1d(&ctx, *neighbor, g, f_idx, n_side, true, l0_buf, l2_buf);
-                    let j_nem = match cfg.mode {
-                        TransportMode::TransportSp3 => {
-                            solve_two_node_sp3_current(&o_node, &n_node)?
-                        }
-                        TransportMode::DiffusionP1 => solve_two_node_p1_current(&o_node, &n_node),
-                    };
-                    max_ref = max_ref.max((f.area_cm2 * j_nem.j0).abs());
-                    let (e0, e2) = update_interior_face_dhat(
-                        gf,
-                        f.area_cm2,
-                        (p0_i, n_node.phi0_hat, p2_i, n_node.phi2),
-                        j_nem,
-                        dhat,
-                        cfg.d_hat_damping,
-                        cfg.d_hat_max_ratio,
+        if nf >= 1024 && face_evals.len() >= nf {
+            let eval_slice = &mut face_evals[..nf];
+            let dhat_ro: &DhatState = dhat;
+            eval_slice.par_iter_mut().enumerate().try_for_each(
+                |(f_idx, out)| -> Result<(), SolverErr> {
+                    *out = eval_one_face_dhat(
+                        cfg,
+                        &ctx,
+                        dhat_ro,
+                        g,
+                        f_idx,
+                        &faces[f_idx],
+                        l0_buf,
+                        l2_buf,
                         enforce_clamp,
-                    );
-                    max_err = max_err.max(e0).max(e2);
-                }
-                FaceKind::Boundary(bc) => {
-                    let j_nem = match cfg.mode {
-                        TransportMode::TransportSp3 => {
-                            solve_boundary_sp3_current(&o_node, bc, g, ng)?
-                        }
-                        TransportMode::DiffusionP1 => solve_boundary_p1_current(&o_node, bc, g)?,
-                    };
-                    max_ref = max_ref.max((f.area_cm2 * j_nem.j0).abs());
-                    let (e0, e2) = update_boundary_face_dhat(
-                        gf,
-                        f.area_cm2,
-                        cfg.mode,
-                        bc,
-                        xs,
-                        (g, f.owner),
-                        f.d_owner_cm,
-                        p0_i,
-                        p2_i,
-                        j_nem,
-                        dhat,
-                        cfg.d_hat_damping,
-                        cfg.d_hat_max_ratio,
                     )?;
-                    max_err = max_err.max(e0).max(e2);
-                }
+                    Ok(())
+                },
+            )?;
+            for (f_idx, ev) in eval_slice.iter().enumerate() {
+                apply_face_dhat_eval(g * nf + f_idx, ev, dhat);
+                max_err = max_err.max(ev.err_max);
+                max_ref = max_ref.max(ev.ref_abs);
+            }
+        } else {
+            for (f_idx, f) in faces.iter().enumerate() {
+                let ev = eval_one_face_dhat(
+                    cfg,
+                    &ctx,
+                    dhat,
+                    g,
+                    f_idx,
+                    f,
+                    l0_buf,
+                    l2_buf,
+                    enforce_clamp,
+                )?;
+                apply_face_dhat_eval(g * nf + f_idx, &ev, dhat);
+                max_err = max_err.max(ev.err_max);
+                max_ref = max_ref.max(ev.ref_abs);
             }
         }
     }
+    dhat.statics = statics;
     Ok(max_err / max_ref)
+}
+
+struct Nem1gCmfdAccel {
+    n_cells: usize,
+    n_groups: usize,
+    indptr: Vec<u32>,
+    indices: Vec<u32>,
+    diag_slots: Vec<usize>,
+    cell_volumes: Vec<f64>,
+    bz2: f64,
+    scat_col: Vec<f64>,
+    sum_s_unw: Vec<f64>,
+    chi_1g: Vec<f64>,
+    values: Vec<f64>,
+    lu: Vec<f64>,
+    inv_diag: Vec<f64>,
+    is_ilu: bool,
+    shifted_lu: Vec<f64>,
+    shifted_inv_diag: Vec<f64>,
+    shifted_is_ilu: bool,
+    phi_raw: Vec<f64>,
+    phi_pos: Vec<f64>,
+    sig_r: Vec<f64>,
+    sig_bz: Vec<f64>,
+    d_1g: Vec<f64>,
+    diag_f: Vec<f64>,
+    c_phi: Vec<f64>,
+    c_q: Vec<f64>,
+    c_phi_t: Vec<f64>,
+    c_q_t: Vec<f64>,
+    c_rhs: Vec<f64>,
+    c_mv: Vec<f64>,
+    krylov: NemKrylovScratch,
+}
+
+fn csr_1g_matvec(
+    n: usize,
+    indptr: &[u32],
+    indices: &[u32],
+    values: &[f64],
+    diag_f_shift: Option<(&[usize], &[f64], f64)>,
+    x: &[f64],
+    y: &mut [f64],
+) {
+    for i in 0..n {
+        let rs = u32_to_usize(indptr[i]);
+        let re = u32_to_usize(indptr[i + 1]);
+        let mut sum = 0.0_f64;
+        for (&col, &val) in indices[rs..re].iter().zip(&values[rs..re]) {
+            sum += val * x[u32_to_usize(col)];
+        }
+        y[i] = sum;
+    }
+    if let Some((diag_slots, diag_f, inv_ks)) = diag_f_shift {
+        let _ = diag_slots;
+        for (yi, (&df, &xi)) in y[..n].iter_mut().zip(diag_f[..n].iter().zip(&x[..n])) {
+            *yi -= inv_ks * df * xi;
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation in-place 1G ILU(0) factorization"
+)]
+fn try_ilu0_1g(
+    n: usize,
+    indptr: &[u32],
+    indices: &[u32],
+    diag_slots: &[usize],
+    values: &[f64],
+    diag_f_shift: Option<(&[f64], f64)>,
+    diag_shift: f64,
+    pivot_floor: f64,
+    lu: &mut [f64],
+    inv_diag: &mut [f64],
+) -> bool {
+    lu.copy_from_slice(values);
+    if let Some((diag_f, inv_ks)) = diag_f_shift {
+        for (i, &ds) in diag_slots.iter().enumerate() {
+            lu[ds] -= inv_ks * diag_f[i];
+        }
+    }
+    if diag_shift > 0.0 {
+        for &ds in diag_slots {
+            lu[ds] += diag_shift;
+        }
+    }
+    for i in 0..n {
+        let rs = u32_to_usize(indptr[i]);
+        let ds = diag_slots[i];
+        let re = u32_to_usize(indptr[i + 1]);
+        for k in rs..ds {
+            let j = u32_to_usize(indices[k]);
+            let l_ik = lu[k] * inv_diag[j];
+            if !l_ik.is_finite() {
+                return false;
+            }
+            lu[k] = l_ik;
+            let j_ds = diag_slots[j];
+            let j_re = u32_to_usize(indptr[j + 1]);
+            let mut pi = k + 1;
+            let mut pj = j_ds + 1;
+            while pi < re && pj < j_re {
+                match indices[pi].cmp(&indices[pj]) {
+                    Ordering::Equal => {
+                        lu[pi] -= l_ik * lu[pj];
+                        pi += 1;
+                        pj += 1;
+                    }
+                    Ordering::Less => pi += 1,
+                    Ordering::Greater => pj += 1,
+                }
+            }
+        }
+        let d = lu[ds];
+        if !d.is_finite() || d <= pivot_floor {
+            return false;
+        }
+        inv_diag[i] = 1.0 / d;
+    }
+    true
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation 1G ILU(0) factorization with diagonal-shift and Jacobi fallback"
+)]
+fn factor_ilu0_1g(
+    n: usize,
+    indptr: &[u32],
+    indices: &[u32],
+    diag_slots: &[usize],
+    values: &[f64],
+    diag_f_shift: Option<(&[f64], f64)>,
+    lu: &mut [f64],
+    inv_diag: &mut [f64],
+) -> bool {
+    let mut sum_diag = 0.0_f64;
+    let mut min_diag = f64::INFINITY;
+    for (i, &ds) in diag_slots.iter().enumerate() {
+        let base_d = values[ds];
+        sum_diag += base_d.abs();
+        let d = match diag_f_shift {
+            Some((diag_f, inv_ks)) => base_d - inv_ks * diag_f[i],
+            None => base_d,
+        };
+        min_diag = min_diag.min(d);
+    }
+    let mean_diag = (sum_diag / usize_to_f64(n.max(1))).max(1.0e-30);
+    let pivot_floor = 1.0e-12 * mean_diag;
+    if try_ilu0_1g(
+        n,
+        indptr,
+        indices,
+        diag_slots,
+        values,
+        diag_f_shift,
+        0.0,
+        pivot_floor,
+        lu,
+        inv_diag,
+    ) {
+        return true;
+    }
+    let base_shift = if min_diag <= 0.0 {
+        (-min_diag) + 0.1 * mean_diag
+    } else {
+        0.1 * mean_diag
+    };
+    for mult in [1.0, 4.0, 16.0] {
+        if try_ilu0_1g(
+            n,
+            indptr,
+            indices,
+            diag_slots,
+            values,
+            diag_f_shift,
+            base_shift * mult,
+            pivot_floor,
+            lu,
+            inv_diag,
+        ) {
+            return true;
+        }
+    }
+    for (i, &ds) in diag_slots.iter().enumerate() {
+        let d = match diag_f_shift {
+            Some((diag_f, inv_ks)) => values[ds] - inv_ks * diag_f[i],
+            None => values[ds],
+        };
+        let safe_d = if d.abs() >= pivot_floor {
+            d
+        } else if d < 0.0 {
+            -pivot_floor
+        } else {
+            pivot_floor
+        };
+        inv_diag[i] = 1.0 / safe_d;
+    }
+    false
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation 1G ILU(0)/Jacobi triangular solve"
+)]
+fn apply_ilu0_1g(
+    n: usize,
+    indptr: &[u32],
+    indices: &[u32],
+    diag_slots: &[usize],
+    lu: &[f64],
+    inv_diag: &[f64],
+    is_ilu: bool,
+    r: &[f64],
+    z: &mut [f64],
+) {
+    if !is_ilu {
+        for ((zi, &ri), &di) in z[..n].iter_mut().zip(&r[..n]).zip(&inv_diag[..n]) {
+            *zi = ri * di;
+        }
+        return;
+    }
+    for i in 0..n {
+        let rs = u32_to_usize(indptr[i]);
+        let ds = diag_slots[i];
+        let mut sum = r[i];
+        for idx in rs..ds {
+            sum -= lu[idx] * z[u32_to_usize(indices[idx])];
+        }
+        z[i] = sum;
+    }
+    for i in (0..n).rev() {
+        let ds = diag_slots[i];
+        let re = u32_to_usize(indptr[i + 1]);
+        let mut sum = z[i];
+        for idx in (ds + 1)..re {
+            sum -= lu[idx] * z[u32_to_usize(indices[idx])];
+        }
+        z[i] = sum * inv_diag[i];
+    }
+}
+
+impl Nem1gCmfdAccel {
+    fn new(
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        pattern: &MeshSparsityPattern,
+        slots: &NemSparsitySlots,
+    ) -> Self {
+        let nc = mesh.num_cells();
+        let ng = xs.n_groups;
+        let nnz = pattern.indices().len();
+        let mut scat_col = vec![0.0_f64; nc * ng];
+        let mut sum_s_unw = vec![0.0_f64; nc];
+        let mut chi_1g = vec![0.0_f64; nc];
+        for (i, s0_i) in xs.sig_s0_cells.iter().enumerate() {
+            let off = i * ng;
+            let mut sum_chi = 0.0_f64;
+            for g in 0..ng {
+                sum_chi += xs.chi[off + g];
+                let (rs, re) = csr_row_range(&s0_i.indptr, g);
+                for (&col, &val) in s0_i.indices[rs..re].iter().zip(&s0_i.values[rs..re]) {
+                    scat_col[off + u32_to_usize(col)] += val;
+                    sum_s_unw[i] += val;
+                }
+            }
+            chi_1g[i] = sum_chi;
+        }
+        Self {
+            n_cells: nc,
+            n_groups: ng,
+            indptr: pattern.indptr().to_vec(),
+            indices: pattern.indices().to_vec(),
+            diag_slots: slots.diag_slots.clone(),
+            cell_volumes: mesh.cell_volumes().to_vec(),
+            bz2: mesh.axial_buckling_sq().unwrap_or(0.0),
+            scat_col,
+            sum_s_unw,
+            chi_1g,
+            values: vec![0.0_f64; nnz],
+            lu: vec![0.0_f64; nnz],
+            inv_diag: vec![0.0_f64; nc],
+            is_ilu: false,
+            shifted_lu: vec![0.0_f64; nnz],
+            shifted_inv_diag: vec![0.0_f64; nc],
+            shifted_is_ilu: false,
+            phi_raw: vec![0.0_f64; nc],
+            phi_pos: vec![0.0_f64; nc],
+            sig_r: vec![0.0_f64; nc],
+            sig_bz: vec![0.0_f64; nc],
+            d_1g: vec![0.0_f64; nc],
+            diag_f: vec![0.0_f64; nc],
+            c_phi: vec![0.0_f64; nc],
+            c_q: vec![0.0_f64; nc],
+            c_phi_t: vec![0.0_f64; nc],
+            c_q_t: vec![0.0_f64; nc],
+            c_rhs: vec![0.0_f64; nc],
+            c_mv: vec![0.0_f64; nc],
+            krylov: NemKrylovScratch::new(nc),
+        }
+    }
+
+    fn collapse_cells(
+        &mut self,
+        xs: &MacroXsField,
+        mode: TransportMode,
+        phi: &[f64],
+        flux_floor: f64,
+    ) {
+        let nc = self.n_cells;
+        let ng = self.n_groups;
+        let dof_g = match mode {
+            TransportMode::TransportSp3 => 2 * nc,
+            TransportMode::DiffusionP1 => nc,
+        };
+        let count_f = usize_to_f64(ng);
+        for i in 0..nc {
+            let xs_base = i * ng;
+            let (mut sum_p0, mut sum_st, mut sum_scat, mut sum_d0, mut sum_d0h, mut sum_nsf) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for g in 0..ng {
+                let idx = xs_base + g;
+                let g_off = g * dof_g;
+                let (p0, p0h) = match mode {
+                    TransportMode::TransportSp3 => {
+                        let h = phi[g_off + 2 * i];
+                        (h - 2.0 * phi[g_off + 2 * i + 1], h)
+                    }
+                    TransportMode::DiffusionP1 => (phi[g_off + i], phi[g_off + i]),
+                };
+                sum_p0 += p0;
+                sum_st += xs.sig_t[idx] * p0;
+                sum_scat += self.scat_col[idx] * p0;
+                sum_d0 += xs.d0[idx] * p0;
+                if self.bz2 != 0.0 {
+                    sum_d0h += xs.d0[idx] * p0h;
+                }
+                sum_nsf += xs.nu_sig_f[idx] * p0;
+            }
+            self.phi_raw[i] = sum_p0;
+            let (pos, sr, d, sbz, nsf) = if sum_p0 > flux_floor {
+                let d_val = sum_d0 / sum_p0;
+                let d_safe = if d_val > 0.0 && d_val.is_finite() {
+                    d_val
+                } else {
+                    xs.d0[xs_base..xs_base + ng].iter().sum::<f64>() / count_f
+                };
+                let sbz_v = if self.bz2 == 0.0 {
+                    0.0
+                } else {
+                    self.bz2 * sum_d0h / sum_p0
+                };
+                (
+                    sum_p0,
+                    (sum_st - sum_scat) / sum_p0,
+                    d_safe,
+                    sbz_v,
+                    sum_nsf / sum_p0,
+                )
+            } else {
+                let uw_st: f64 = xs.sig_t[xs_base..xs_base + ng].iter().sum();
+                let uw_d0: f64 = xs.d0[xs_base..xs_base + ng].iter().sum::<f64>() / count_f;
+                let uw_nsf: f64 = xs.nu_sig_f[xs_base..xs_base + ng].iter().sum();
+                (
+                    flux_floor,
+                    (uw_st - self.sum_s_unw[i]) / count_f,
+                    uw_d0,
+                    self.bz2 * uw_d0,
+                    uw_nsf / count_f,
+                )
+            };
+            self.phi_pos[i] = pos;
+            self.sig_r[i] = sr;
+            self.d_1g[i] = d;
+            self.sig_bz[i] = sbz;
+            self.diag_f[i] = self.cell_volumes[i] * nsf * self.chi_1g[i];
+        }
+    }
+
+    fn assemble_matrix(
+        &mut self,
+        mesh: &dyn GeometryEngine,
+        slots: &NemSparsitySlots,
+        face_j0: &[f64],
+        od_damping: f64,
+    ) {
+        let nc = self.n_cells;
+        let ng = self.n_groups;
+        let faces = mesh.faces();
+        let nf = faces.len();
+        self.values.fill(0.0);
+        for (i, (&vol, &ds)) in self.cell_volumes.iter().zip(&self.diag_slots).enumerate() {
+            self.values[ds] += vol * (self.sig_r[i] + self.sig_bz[i]);
+        }
+        let phi_max = self.phi_pos.iter().copied().fold(0.0_f64, f64::max);
+        let safe_floor = (1.0e-10 * phi_max).max(1.0e-30);
+        for (f_idx, (f, slot)) in faces.iter().zip(&slots.face_slots).enumerate() {
+            if f.area_cm2 <= 0.0 {
+                continue;
+            }
+            let mut j0_sum = 0.0_f64;
+            for g in 0..ng {
+                j0_sum += face_j0[g * nf + f_idx];
+            }
+            let aj = f.area_cm2 * j0_sum;
+            match (&f.kind, slot) {
+                (
+                    FaceKind::Interior {
+                        neighbor,
+                        d_neighbor_cm,
+                    },
+                    NemFaceSlots::Interior {
+                        k_ii,
+                        k_jj,
+                        k_ij,
+                        k_ji,
+                    },
+                ) => {
+                    let i = f.owner;
+                    let j = *neighbor;
+                    let phi_i = self.phi_pos[i];
+                    let phi_j = self.phi_pos[j];
+                    let h_f = f.d_owner_cm + *d_neighbor_cm;
+                    let d_i = self.d_1g[i] + 0.25 * od_damping * h_f;
+                    let d_j = self.d_1g[j] + 0.25 * od_damping * h_f;
+                    let tau_c = f.area_cm2 / (f.d_owner_cm / d_i + *d_neighbor_cm / d_j);
+                    let raw_dh = (tau_c * (phi_i - phi_j) - aj) / (phi_i + phi_j);
+                    let dh = if phi_i < safe_floor || phi_j < safe_floor {
+                        raw_dh.clamp(-0.95 * tau_c, 0.95 * tau_c)
+                    } else {
+                        raw_dh
+                    };
+                    self.values[*k_ii] += tau_c - dh;
+                    self.values[*k_jj] += tau_c + dh;
+                    self.values[*k_ij] -= tau_c + dh;
+                    self.values[*k_ji] -= tau_c - dh;
+                }
+                (FaceKind::Boundary(_), NemFaceSlots::Boundary { k_ii }) => {
+                    let phi_i = self.phi_pos[f.owner];
+                    let ah_b = if phi_i < safe_floor {
+                        let h_diff = f.area_cm2
+                            * (self.d_1g[f.owner] / self.cell_volumes[f.owner].cbrt().max(1.0));
+                        (aj / safe_floor).clamp(0.0, 100.0 * h_diff.max(1.0))
+                    } else {
+                        aj / phi_i
+                    };
+                    self.values[*k_ii] += ah_b;
+                }
+                _ => {}
+            }
+        }
+        let _ = nc;
+    }
+
+    fn solve_linear_1g(
+        &mut self,
+        inv_ks: Option<f64>,
+        tol: f64,
+        max_inner: usize,
+        gmres_restart: usize,
+        use_x0: bool,
+    ) -> Result<(), SolverErr> {
+        let nc = self.n_cells;
+        let (lu, inv_d, is_ilu, shift) = if let Some(iks) = inv_ks {
+            self.shifted_is_ilu = factor_ilu0_1g(
+                nc,
+                &self.indptr,
+                &self.indices,
+                &self.diag_slots,
+                &self.values,
+                Some((&self.diag_f, iks)),
+                &mut self.shifted_lu,
+                &mut self.shifted_inv_diag,
+            );
+            (
+                &self.shifted_lu[..],
+                &self.shifted_inv_diag[..],
+                self.shifted_is_ilu,
+                Some((&self.diag_slots[..], &self.diag_f[..], iks)),
+            )
+        } else {
+            if !self.is_ilu && self.inv_diag.iter().all(|&v| v == 0.0) {
+                self.is_ilu = factor_ilu0_1g(
+                    nc,
+                    &self.indptr,
+                    &self.indices,
+                    &self.diag_slots,
+                    &self.values,
+                    None,
+                    &mut self.lu,
+                    &mut self.inv_diag,
+                );
+            }
+            (&self.lu[..], &self.inv_diag[..], self.is_ilu, None)
+        };
+        let indptr = &self.indptr;
+        let indices = &self.indices;
+        let diag_slots = &self.diag_slots;
+        let values = &self.values;
+        let mut apply_a = |v: &[f64], out: &mut [f64]| {
+            csr_1g_matvec(nc, indptr, indices, values, shift, v, out);
+        };
+        let mut apply_p = |r: &[f64], z: &mut [f64]| {
+            apply_ilu0_1g(nc, indptr, indices, diag_slots, lu, inv_d, is_ilu, r, z);
+        };
+        let x0 = if use_x0 { Some(&self.c_phi[..]) } else { None };
+        let res = bicgstab_nem_inplace(
+            nc,
+            &mut apply_a,
+            &mut apply_p,
+            &self.c_rhs,
+            x0,
+            tol,
+            max_inner.min(80),
+            &mut self.krylov.bicg,
+        );
+        match res {
+            Ok(_) => {
+                self.c_phi_t.copy_from_slice(&self.krylov.bicg.x);
+                Ok(())
+            }
+            Err(SolverErr::NonConverged(_)) => {
+                let restart = gmres_restart.clamp(10, 20);
+                let gm = self.krylov.ensure_gmres(nc, restart);
+                gmres_nem_inplace(
+                    nc,
+                    &mut apply_a,
+                    &mut apply_p,
+                    &self.c_rhs,
+                    x0,
+                    restart,
+                    tol,
+                    4,
+                    gm,
+                )?;
+                self.c_phi_t.copy_from_slice(&gm.x);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn solve_eigen_1g(
+        &mut self,
+        k_init: f64,
+        tol: f64,
+        max_outer: usize,
+        max_inner: usize,
+        gmres_restart: usize,
+    ) -> Result<f64, SolverErr> {
+        let nc = self.n_cells;
+        self.is_ilu = factor_ilu0_1g(
+            nc,
+            &self.indptr,
+            &self.indices,
+            &self.diag_slots,
+            &self.values,
+            None,
+            &mut self.lu,
+            &mut self.inv_diag,
+        );
+        self.c_phi.copy_from_slice(&self.phi_pos);
+        for (dst, (&df, &p)) in self.c_q.iter_mut().zip(self.diag_f.iter().zip(&self.c_phi)) {
+            *dst = df * p;
+        }
+        let q0_norm = dot(&self.c_q, &self.c_q).sqrt();
+        if q0_norm <= 1.0e-30 || !q0_norm.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "1G coarse fission vanished".to_string(),
+            ));
+        }
+        for v in &mut self.c_phi {
+            *v /= q0_norm;
+        }
+        for v in &mut self.c_q {
+            *v /= q0_norm;
+        }
+        csr_1g_matvec(
+            nc,
+            &self.indptr,
+            &self.indices,
+            &self.values,
+            None,
+            &self.c_phi,
+            &mut self.c_mv,
+        );
+        let inv_k0 = 1.0 / k_init;
+        let res0 = self
+            .c_mv
+            .iter()
+            .zip(&self.c_q)
+            .map(|(&m, &qi)| (m - inv_k0 * qi).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if res0 <= (tol * 0.1).min(1.0e-11) {
+            return Ok(k_init);
+        }
+
+        let mut k = k_init;
+        let mut k_prev = k_init;
+        let inner_floor = (tol * 0.01).clamp(1.0e-13, 1.0e-4);
+        let mut outer_rel = res0.clamp(inner_floor, 1.0);
+        let warm_limit = usize::from(res0 >= 0.05);
+
+        for iter in 0..max_outer {
+            let inner_tol = eisenstat_walker_tol(outer_rel, inner_floor);
+            let k_next = if iter < warm_limit {
+                self.c_rhs.copy_from_slice(&self.c_q);
+                self.solve_linear_1g(None, inner_tol, max_inner, gmres_restart, true)?;
+                for (dst, (&df, &p)) in self
+                    .c_q_t
+                    .iter_mut()
+                    .zip(self.diag_f.iter().zip(&self.c_phi_t))
+                {
+                    *dst = df * p;
+                }
+                let qq = dot(&self.c_q, &self.c_q);
+                let qq_t = dot(&self.c_q, &self.c_q_t);
+                if qq_t <= 0.0 || !qq_t.is_finite() {
+                    return Err(SolverErr::NonConverged(
+                        "1G coarse warmup non-positive".to_string(),
+                    ));
+                }
+                qq_t / qq
+            } else {
+                self.wielandt_step_1g(k, k_prev, inner_tol, max_inner, gmres_restart)?
+            };
+            let qt_norm = dot(&self.c_q_t, &self.c_q_t).sqrt();
+            if qt_norm <= 1.0e-30 || !qt_norm.is_finite() {
+                return Err(SolverErr::NonConverged(
+                    "1G coarse fission collapsed".to_string(),
+                ));
+            }
+            for i in 0..nc {
+                self.c_phi_t[i] /= qt_norm;
+                self.c_q_t[i] /= qt_norm;
+            }
+            let dk = (k_next - k).abs();
+            let dq = self
+                .c_q_t
+                .iter()
+                .zip(&self.c_q)
+                .map(|(&a, &b)| (a - b).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            outer_rel = dq.max(dk / k_next.max(1.0e-30));
+            k_prev = k;
+            k = k_next;
+            self.c_phi.copy_from_slice(&self.c_phi_t);
+            self.c_q.copy_from_slice(&self.c_q_t);
+            if dk <= tol * k.max(1.0) && dq <= tol {
+                return Ok(k);
+            }
+        }
+        Ok(k)
+    }
+
+    fn wielandt_step_1g(
+        &mut self,
+        k: f64,
+        k_prev: f64,
+        inner_tol: f64,
+        max_inner: usize,
+        gmres_restart: usize,
+    ) -> Result<f64, SolverErr> {
+        let delta_min = 0.08_f64;
+        let mut k_s = wielandt_shift_f64(k, k_prev, delta_min, 5.0)?;
+        for _attempt in 0..3 {
+            let inv_k = 1.0 / k;
+            let inv_ks = 1.0 / k_s;
+            for (dst, &qi) in self.c_rhs.iter_mut().zip(&self.c_q) {
+                *dst = (inv_k - inv_ks) * qi;
+            }
+            if self
+                .solve_linear_1g(Some(inv_ks), inner_tol, max_inner, gmres_restart, true)
+                .is_ok()
+            {
+                for (dst, (&df, &p)) in self
+                    .c_q_t
+                    .iter_mut()
+                    .zip(self.diag_f.iter().zip(&self.c_phi_t))
+                {
+                    *dst = df * p;
+                }
+                let qq = dot(&self.c_q, &self.c_q);
+                let qq_t = dot(&self.c_q, &self.c_q_t);
+                if qq_t > 0.0 && qq_t.is_finite() {
+                    let inv_k_new = inv_ks + (inv_k - inv_ks) * (qq / qq_t);
+                    if inv_k_new > 0.0 && inv_k_new.is_finite() {
+                        return Ok(1.0 / inv_k_new);
+                    }
+                }
+            }
+            k_s = wielandt_shift_raise_f64(k_s, k, delta_min)?;
+        }
+        self.c_rhs.copy_from_slice(&self.c_q);
+        self.solve_linear_1g(None, inner_tol, max_inner, gmres_restart, true)?;
+        for (dst, (&df, &p)) in self
+            .c_q_t
+            .iter_mut()
+            .zip(self.diag_f.iter().zip(&self.c_phi_t))
+        {
+            *dst = df * p;
+        }
+        let qq = dot(&self.c_q, &self.c_q);
+        let qq_t = dot(&self.c_q, &self.c_q_t);
+        if qq_t <= 0.0 || !qq_t.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "1G coarse fallback non-positive".to_string(),
+            ));
+        }
+        Ok(qq_t / qq)
+    }
+
+    fn prolong_into(&self, mode: TransportMode, omega: f64, phi: &mut [f64]) -> bool {
+        let nc = self.n_cells;
+        let ng = self.n_groups;
+        let dof_g = match mode {
+            TransportMode::TransportSp3 => 2 * nc,
+            TransportMode::DiffusionP1 => nc,
+        };
+        let mut vol_sum_new = 0.0_f64;
+        let mut vol_sum_old = 0.0_f64;
+        for (i, &vol) in self.cell_volumes.iter().enumerate() {
+            vol_sum_new += vol * self.c_phi[i];
+            vol_sum_old += vol * self.phi_pos[i];
+        }
+        if !vol_sum_new.is_finite() || vol_sum_new.abs() <= 1.0e-30 {
+            return false;
+        }
+        let sign = if vol_sum_new * vol_sum_old < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let scale = sign * (vol_sum_old.abs() / vol_sum_new.abs());
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let nonpos = self
+            .c_phi
+            .iter()
+            .filter(|&&v| !(v * sign).is_finite() || (v * sign) <= 0.0)
+            .count();
+        if nonpos * 4 > nc {
+            return false;
+        }
+        for i in 0..nc {
+            let old_v = self.phi_pos[i];
+            let new_v = self.c_phi[i] * scale;
+            let raw_ratio = if old_v > 1.0e-30 && new_v > 0.0 && new_v.is_finite() {
+                (new_v / old_v).clamp(0.1, 10.0)
+            } else {
+                1.0
+            };
+            let ratio = 1.0 + omega * (raw_ratio - 1.0);
+            for g in 0..ng {
+                let g_off = g * dof_g;
+                match mode {
+                    TransportMode::TransportSp3 => {
+                        phi[g_off + 2 * i] *= ratio;
+                        phi[g_off + 2 * i + 1] *= ratio;
+                    }
+                    TransportMode::DiffusionP1 => phi[g_off + i] *= ratio,
+                }
+            }
+        }
+        true
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "executes one zero-alloc 1G-CMFD condensation, eigensolve, and prolongation step"
+    )]
+    fn step(
+        &mut self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        mode: TransportMode,
+        slots: &NemSparsitySlots,
+        phi: &mut [f64],
+        k_cur: f64,
+        face_j0: &[f64],
+        coarse_tol: f64,
+        max_outer: usize,
+        omega: f64,
+        max_inner: usize,
+        gmres_restart: usize,
+    ) -> (f64, bool) {
+        self.collapse_cells(xs, mode, phi, 1.0e-30);
+        self.assemble_matrix(mesh, slots, face_j0, 0.05);
+        match self.solve_eigen_1g(k_cur, coarse_tol, max_outer, max_inner, gmres_restart) {
+            Ok(k_cmfd) => {
+                let prolonged = self.prolong_into(mode, omega, phi);
+                (if prolonged { k_cmfd } else { k_cur }, prolonged)
+            }
+            Err(_) => (k_cur, false),
+        }
+    }
+}
+
+fn cmfd_adaptive_schedule(outer_rel: f64, fiss_tol: f64) -> (f64, usize) {
+    let min_tol = (fiss_tol * 0.1).min(1.0e-3);
+    if outer_rel > 1.0e-3 {
+        let ct = (outer_rel * 0.1).clamp(min_tol, 1.0e-3);
+        let cap = if outer_rel > 1.0e-1 {
+            8_usize
+        } else if outer_rel > 1.0e-2 {
+            10_usize
+        } else {
+            12_usize
+        };
+        (ct, cap)
+    } else {
+        let ct = (outer_rel * 0.05).clamp(min_tol, 1.0e-4);
+        (ct, 100)
+    }
 }
 
 #[allow(
@@ -2723,13 +4543,20 @@ impl TrigonalNemSolver {
         let (mut phi, mut q, mut k, mut k_prev, mut outer_rel) =
             init_nodal_state(&nem_op, false, guess)?;
 
+        let mut sweep_ws = NemSweepWorkspace::new(nem_op.dof_per_group());
+        let mut face_evals = vec![FaceDhatEval::default(); mesh.faces().len()];
         let mut total_outer = 0_usize;
         if guess.is_none() {
-            let init_warm = self.config.wielandt_warm.clamp(2, 4);
+            let init_warm = if self.config.use_cmfd_accel {
+                2_usize
+            } else {
+                self.config.wielandt_warm.clamp(2, 4)
+            };
             self.run_fvm_warmup(
                 &nem_op,
                 tol,
                 init_warm,
+                &mut sweep_ws,
                 &mut phi,
                 &mut q,
                 &mut k,
@@ -2740,25 +4567,47 @@ impl TrigonalNemSolver {
         }
         dhat.refresh_nli_currents(self.config.mode, mesh, xs, &phi)?;
 
-        self.run_nli_loop(
-            mesh,
-            xs,
-            tol,
-            &slots,
-            &topo,
-            &scat_flat,
-            &fvm_within,
-            &mut dhat,
-            &mut nem_op,
-            (
-                &mut phi,
-                &mut q,
-                &mut k,
-                &mut k_prev,
-                &mut outer_rel,
-                &mut total_outer,
-            ),
-        )
+        let state = (
+            &mut phi,
+            &mut q,
+            &mut k,
+            &mut k_prev,
+            &mut outer_rel,
+            &mut total_outer,
+        );
+        if self.config.use_cmfd_accel {
+            let mut cmfd_accel = Nem1gCmfdAccel::new(mesh, xs, &pattern, &slots);
+            self.run_nli_cmfd_loop(
+                mesh,
+                xs,
+                tol,
+                &slots,
+                &topo,
+                &scat_flat,
+                &fvm_within,
+                &mut dhat,
+                &mut nem_op,
+                &mut cmfd_accel,
+                &mut sweep_ws,
+                &mut face_evals,
+                state,
+            )
+        } else {
+            self.run_nli_wielandt_loop(
+                mesh,
+                xs,
+                tol,
+                &slots,
+                &topo,
+                &scat_flat,
+                &fvm_within,
+                &mut dhat,
+                &mut nem_op,
+                &mut sweep_ws,
+                &mut face_evals,
+                state,
+            )
+        }
     }
 
     #[allow(
@@ -2770,6 +4619,7 @@ impl TrigonalNemSolver {
         nem_op: &NodalOperator,
         tol: &EigenTol,
         init_warm: usize,
+        sweep_ws: &mut NemSweepWorkspace,
         phi: &mut Vec<f64>,
         q: &mut Vec<f64>,
         k: &mut f64,
@@ -2779,10 +4629,16 @@ impl TrigonalNemSolver {
     ) -> Result<(), SolverErr> {
         for step in 0..init_warm {
             let inner_tol = eisenstat_walker_tol(*outer_rel, tol.inner_floor);
-            let (k_next, phi_t, q_t) = if step < 2 {
-                unshifted_step(nem_op, false, phi, q, inner_tol)?
+            let (k_next, phi_t, q_t) = if step < 2 || self.config.use_cmfd_accel {
+                unshifted_step_ws(nem_op, false, phi, q, inner_tol, sweep_ws)?
             } else {
-                self.wielandt_shifted_step(nem_op, false, (*k, *k_prev, inner_tol), (phi, q))?
+                self.wielandt_shifted_step(
+                    nem_op,
+                    false,
+                    (*k, *k_prev, inner_tol),
+                    (phi, q),
+                    sweep_ws,
+                )?
             };
             let (pn, qn, _, dphi, dq) = normalize_outer_step(phi, q, &phi_t, &q_t, *k, k_next)?;
             *outer_rel = dq.max(dphi);
@@ -2797,9 +4653,9 @@ impl TrigonalNemSolver {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "internal NLI fixed-point loop mutating D_hat, within-group operators, and outer state"
+        reason = "single 1G-CMFD NLI cycle updating D_hat, solving fine sweep, and prolonging"
     )]
-    fn run_nli_loop(
+    fn run_one_cmfd_nli_cycle(
         &self,
         mesh: &dyn GeometryEngine,
         xs: &MacroXsField,
@@ -2810,6 +4666,291 @@ impl TrigonalNemSolver {
         fvm_within: &[WithinGroupOperator],
         dhat: &mut DhatState,
         nem_op: &mut NodalOperator,
+        cmfd: &mut Nem1gCmfdAccel,
+        sweep_ws: &mut NemSweepWorkspace,
+        face_evals: &mut [FaceDhatEval],
+        work_vecs: (&mut [f64], &mut [f64]),
+        ctrl: (usize, bool, f64, &mut f64, &mut usize),
+        state: (
+            &mut Vec<f64>,
+            &mut Vec<f64>,
+            &mut f64,
+            &mut f64,
+            &mut f64,
+            &mut usize,
+        ),
+    ) -> Result<(f64, f64, f64), SolverErr> {
+        let (rhs_work, phi_work) = work_vecs;
+        let (cycle, dhat_frozen, cmfd_omega, max_d_hat_residual, nodal_updates) = ctrl;
+        let (phi, q, k, k_prev, outer_rel, total_outer) = state;
+        let ng = xs.n_groups;
+        if !dhat_frozen {
+            let enforce_clamp = *nodal_updates < (self.config.max_nodal_iters / 2).max(4);
+            *max_d_hat_residual = perform_dhat_update(
+                &dhat_update_config(&self.config, *max_d_hat_residual),
+                mesh,
+                xs,
+                topo,
+                scat_flat,
+                phi,
+                *k,
+                dhat,
+                face_evals,
+                enforce_clamp,
+            )?;
+            *nodal_updates += 1;
+            for (g, fvm_g) in fvm_within.iter().enumerate().take(ng) {
+                assemble_nem_group_from_fvm_into(
+                    fvm_g,
+                    mesh,
+                    slots,
+                    dhat,
+                    g,
+                    &mut nem_op.within_group[g],
+                )?;
+            }
+        }
+        let inv_k = 1.0 / *k;
+        for (dst, &qi) in rhs_work.iter_mut().zip(q.iter()) {
+            *dst = inv_k * qi;
+        }
+        let inner_tol = if *outer_rel > 1.0e-3 {
+            (0.05 * *outer_rel).clamp(tol.inner_floor.min(5.0e-3), 5.0e-3)
+        } else {
+            (0.02 * *outer_rel).clamp(tol.inner_floor.min(1.0e-3), 1.0e-3)
+        };
+        nem_op.solve_group_sweep_into(false, rhs_work, inner_tol, Some(phi), sweep_ws, phi_work)?;
+        dhat.refresh_nli_currents(self.config.mode, mesh, xs, phi_work)?;
+        let (coarse_tol, coarse_max_outer) = cmfd_adaptive_schedule(*outer_rel, tol.fiss_tol);
+        let (k_cmfd, prolonged) = cmfd.step(
+            mesh,
+            xs,
+            self.config.mode,
+            slots,
+            phi_work,
+            *k,
+            &dhat.face_j0,
+            coarse_tol,
+            coarse_max_outer,
+            cmfd_omega,
+            self.config.max_inner,
+            self.config.gmres_restart,
+        );
+        let q_t = nem_op.apply_f(phi_work)?;
+        let k_next = if prolonged {
+            k_cmfd
+        } else {
+            let qq = dot(q, q);
+            let qq_t = dot(q, &q_t);
+            if qq_t > 0.0 && qq_t.is_finite() {
+                *k * (qq_t / qq)
+            } else {
+                *k
+            }
+        };
+        let (pn, qn, dk, dphi, dq) = normalize_outer_step(phi, q, phi_work, &q_t, *k, k_next)?;
+        *outer_rel = dq.max(dphi);
+        *k_prev = *k;
+        *k = k_next;
+        *phi = pn;
+        *q = qn;
+        *total_outer += 1;
+        let _ = cycle;
+        Ok((dk, dphi, dq))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "1G-CMFD accelerated NLI outer loop interleaved with D_hat updates"
+    )]
+    fn run_nli_cmfd_loop(
+        &self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        tol: &EigenTol,
+        slots: &NemSparsitySlots,
+        topo: &NemMeshTopo,
+        scat_flat: &FlatScatter,
+        fvm_within: &[WithinGroupOperator],
+        dhat: &mut DhatState,
+        nem_op: &mut NodalOperator,
+        cmfd: &mut Nem1gCmfdAccel,
+        sweep_ws: &mut NemSweepWorkspace,
+        face_evals: &mut [FaceDhatEval],
+        state: (
+            &mut Vec<f64>,
+            &mut Vec<f64>,
+            &mut f64,
+            &mut f64,
+            &mut f64,
+            &mut usize,
+        ),
+    ) -> Result<NodalEigenSolution, SolverErr> {
+        let (phi, q, k, k_prev, outer_rel, total_outer) = state;
+        let mut nodal_updates = 0_usize;
+        let mut max_d_hat_residual = f64::INFINITY;
+        let dhat_gate = self.config.d_hat_tol;
+        let mut dhat_frozen = false;
+        let mut cmfd_omega = 1.0_f64;
+        let mut prev_dq = f64::INFINITY;
+        let max_cycles = self.config.max_outer.saturating_sub(*total_outer).max(1);
+        let total = nem_op.total_dof();
+        let mut rhs_work = vec![0.0_f64; total];
+        let mut phi_work = vec![0.0_f64; total];
+
+        for cycle in 0..max_cycles {
+            let (dk, dphi, dq) = self.run_one_cmfd_nli_cycle(
+                mesh,
+                xs,
+                tol,
+                slots,
+                topo,
+                scat_flat,
+                fvm_within,
+                dhat,
+                nem_op,
+                cmfd,
+                sweep_ws,
+                face_evals,
+                (&mut rhs_work, &mut phi_work),
+                (
+                    cycle,
+                    dhat_frozen,
+                    cmfd_omega,
+                    &mut max_d_hat_residual,
+                    &mut nodal_updates,
+                ),
+                (phi, q, k, k_prev, outer_rel, total_outer),
+            )?;
+            if cycle >= 1 && dq > 2.5 * prev_dq {
+                cmfd_omega = (cmfd_omega * 0.5).max(0.125);
+            }
+            prev_dq = dq;
+
+            if max_d_hat_residual <= dhat_gate
+                && dk < tol.k_tol
+                && dphi < tol.flux_tol
+                && dq < tol.fiss_tol
+            {
+                let res = eigen_residual(nem_op, false, *k, phi)?;
+                if res <= tol.fiss_tol.max(1.0e-12) * 10.0 {
+                    return Ok(finalize_nodal_solution(
+                        nem_op,
+                        phi,
+                        q,
+                        (*k, *total_outer, nodal_updates, max_d_hat_residual, res),
+                    ));
+                }
+            }
+            if (max_d_hat_residual <= dhat_gate && *outer_rel <= dhat_gate.max(1.0e-6))
+                || nodal_updates >= self.config.max_nodal_iters
+            {
+                dhat_frozen = true;
+            }
+            if *total_outer >= self.config.max_outer {
+                break;
+            }
+        }
+
+        let res = eigen_residual(nem_op, false, *k, phi)?;
+        if max_d_hat_residual <= dhat_gate.max(1.0e-6) && res <= tol.fiss_tol.max(1.0e-11) * 20.0 {
+            return Ok(finalize_nodal_solution(
+                nem_op,
+                phi,
+                q,
+                (*k, *total_outer, nodal_updates, max_d_hat_residual, res),
+            ));
+        }
+
+        Err(SolverErr::NonConverged(format!(
+            "TrigonalNemSolver did not converge in {} outer / {nodal_updates} nodal updates (k={:.8}, res={res:.3e}, d_hat_res={max_d_hat_residual:.3e})",
+            *total_outer, *k
+        )))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "runs Wielandt outer substeps between NLI D_hat updates"
+    )]
+    fn run_wielandt_substeps(
+        &self,
+        nem_op: &NodalOperator,
+        tol: &EigenTol,
+        sweep_ws: &mut NemSweepWorkspace,
+        step_budget: usize,
+        dhat_stats: (usize, f64),
+        state: (
+            &mut Vec<f64>,
+            &mut Vec<f64>,
+            &mut f64,
+            &mut f64,
+            &mut f64,
+            &mut usize,
+        ),
+    ) -> Result<Option<NodalEigenSolution>, SolverErr> {
+        let (nodal_updates, max_d_hat_residual) = dhat_stats;
+        let (phi, q, k, k_prev, outer_rel, total_outer) = state;
+        let dhat_gate = self.config.d_hat_tol;
+        for _sub in 0..step_budget {
+            if *total_outer >= self.config.max_outer {
+                break;
+            }
+            let inner_tol = eisenstat_walker_tol(*outer_rel, tol.inner_floor);
+            let (k_next, phi_t, q_t) = if *total_outer < self.config.wielandt_warm {
+                unshifted_step_ws(nem_op, false, phi, q, inner_tol, sweep_ws)?
+            } else {
+                self.wielandt_shifted_step(
+                    nem_op,
+                    false,
+                    (*k, *k_prev, inner_tol),
+                    (phi, q),
+                    sweep_ws,
+                )?
+            };
+            let (pn, qn, dk, dphi, dq) = normalize_outer_step(phi, q, &phi_t, &q_t, *k, k_next)?;
+            *outer_rel = dq.max(dphi);
+            *k_prev = *k;
+            *k = k_next;
+            *phi = pn;
+            *q = qn;
+            *total_outer += 1;
+
+            if max_d_hat_residual <= dhat_gate
+                && dk < tol.k_tol
+                && dphi < tol.flux_tol
+                && dq < tol.fiss_tol
+            {
+                let res = eigen_residual(nem_op, false, *k, phi)?;
+                if res <= tol.fiss_tol.max(1.0e-12) * 10.0 {
+                    return Ok(Some(finalize_nodal_solution(
+                        nem_op,
+                        phi,
+                        q,
+                        (*k, *total_outer, nodal_updates, max_d_hat_residual, res),
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal NLI fixed-point loop mutating D_hat, within-group operators, and outer state"
+    )]
+    fn run_nli_wielandt_loop(
+        &self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        tol: &EigenTol,
+        slots: &NemSparsitySlots,
+        topo: &NemMeshTopo,
+        scat_flat: &FlatScatter,
+        fvm_within: &[WithinGroupOperator],
+        dhat: &mut DhatState,
+        nem_op: &mut NodalOperator,
+        sweep_ws: &mut NemSweepWorkspace,
+        face_evals: &mut [FaceDhatEval],
         state: (
             &mut Vec<f64>,
             &mut Vec<f64>,
@@ -2830,7 +4971,7 @@ impl TrigonalNemSolver {
             if !dhat_frozen {
                 let enforce_clamp = nodal_iter < (self.config.max_nodal_iters / 2).max(4);
                 max_d_hat_residual = perform_dhat_update(
-                    &self.config,
+                    &dhat_update_config(&self.config, max_d_hat_residual),
                     mesh,
                     xs,
                     topo,
@@ -2838,12 +4979,19 @@ impl TrigonalNemSolver {
                     phi,
                     *k,
                     dhat,
+                    face_evals,
                     enforce_clamp,
                 )?;
                 nodal_updates += 1;
                 for (g, fvm_g) in fvm_within.iter().enumerate().take(ng) {
-                    nem_op.within_group[g] =
-                        assemble_nem_group_from_fvm(self.config.mode, fvm_g, mesh, slots, dhat, g);
+                    assemble_nem_group_from_fvm_into(
+                        fvm_g,
+                        mesh,
+                        slots,
+                        dhat,
+                        g,
+                        &mut nem_op.within_group[g],
+                    )?;
                 }
             }
 
@@ -2852,43 +5000,16 @@ impl TrigonalNemSolver {
             } else {
                 self.config.nodal_update_every.max(1)
             };
-
-            for _sub in 0..step_budget {
-                if *total_outer >= self.config.max_outer {
-                    break;
-                }
-                let inner_tol = eisenstat_walker_tol(*outer_rel, tol.inner_floor);
-                let (k_next, phi_t, q_t) = if *total_outer < self.config.wielandt_warm {
-                    unshifted_step(nem_op, false, phi, q, inner_tol)?
-                } else {
-                    self.wielandt_shifted_step(nem_op, false, (*k, *k_prev, inner_tol), (phi, q))?
-                };
-                let (pn, qn, dk, dphi, dq) =
-                    normalize_outer_step(phi, q, &phi_t, &q_t, *k, k_next)?;
-                *outer_rel = dq.max(dphi);
-                *k_prev = *k;
-                *k = k_next;
-                *phi = pn;
-                *q = qn;
-                *total_outer += 1;
-
-                if max_d_hat_residual <= dhat_gate
-                    && dk < tol.k_tol
-                    && dphi < tol.flux_tol
-                    && dq < tol.fiss_tol
-                {
-                    let res = eigen_residual(nem_op, false, *k, phi)?;
-                    if res <= tol.fiss_tol.max(1.0e-12) * 10.0 {
-                        return Ok(finalize_nodal_solution(
-                            nem_op,
-                            phi,
-                            q,
-                            (*k, *total_outer, nodal_updates, max_d_hat_residual, res),
-                        ));
-                    }
-                }
+            if let Some(sol) = self.run_wielandt_substeps(
+                nem_op,
+                tol,
+                sweep_ws,
+                step_budget,
+                (nodal_updates, max_d_hat_residual),
+                (phi, q, k, k_prev, outer_rel, total_outer),
+            )? {
+                return Ok(sol);
             }
-
             if max_d_hat_residual <= dhat_gate && *outer_rel <= dhat_gate.max(1.0e-6) {
                 dhat_frozen = true;
             }
@@ -2933,13 +5054,20 @@ impl TrigonalNemSolver {
         };
         let (mut phi, mut q, mut k, mut k_prev, mut outer_rel) =
             init_nodal_state(nem_op, true, None)?;
+        let mut sweep_ws = NemSweepWorkspace::new(nem_op.dof_per_group());
 
         for iter in 0..self.config.max_outer {
             let inner_tol = eisenstat_walker_tol(outer_rel, eff_tol.inner_floor);
             let (k_next, phi_t, q_t) = if iter < self.config.wielandt_warm {
-                unshifted_step(nem_op, true, &phi, &q, inner_tol)?
+                unshifted_step_ws(nem_op, true, &phi, &q, inner_tol, &mut sweep_ws)?
             } else {
-                self.wielandt_shifted_step(nem_op, true, (k, k_prev, inner_tol), (&phi, &q))?
+                self.wielandt_shifted_step(
+                    nem_op,
+                    true,
+                    (k, k_prev, inner_tol),
+                    (&phi, &q),
+                    &mut sweep_ws,
+                )?
             };
             let (pn, qn, dk, dphi, dq) = normalize_outer_step(&phi, &q, &phi_t, &q_t, k, k_next)?;
             outer_rel = dq.max(dphi);
@@ -3031,6 +5159,7 @@ impl TrigonalNemSolver {
         adjoint: bool,
         k_cfg: (f64, f64, f64),
         pq: (&[f64], &[f64]),
+        sweep_ws: &mut NemSweepWorkspace,
     ) -> Result<(f64, Vec<f64>, Vec<f64>), SolverErr> {
         let (k, k_prev, inner_tol) = k_cfg;
         let (phi, q) = pq;
@@ -3067,7 +5196,9 @@ impl TrigonalNemSolver {
                 } else {
                     (inner_tol * 0.1).clamp(1.0e-13, 1.0e-5)
                 };
-                op.solve_group_sweep(adjoint, r, inner_p, None)
+                let mut out = vec![0.0_f64; n];
+                op.solve_group_sweep_into(adjoint, r, inner_p, None, sweep_ws, &mut out)?;
+                Ok(out)
             };
             match gmres_matrix_free(
                 n,
@@ -3099,7 +5230,7 @@ impl TrigonalNemSolver {
             }
             k_s = wielandt_shift_raise_f64(k_s, k, self.config.wielandt_delta_min)?;
         }
-        unshifted_step(op, adjoint, phi, q, inner_tol)
+        unshifted_step_ws(op, adjoint, phi, q, inner_tol, sweep_ws)
     }
 }
 
@@ -3203,14 +5334,16 @@ fn init_nodal_state(
     Ok((phi, q, 1.0, 1.0, 1.0))
 }
 
-fn unshifted_step(
+fn unshifted_step_ws(
     op: &NodalOperator,
     adjoint: bool,
     phi: &[f64],
     q: &[f64],
     inner_tol: f64,
+    sweep_ws: &mut NemSweepWorkspace,
 ) -> Result<(f64, Vec<f64>, Vec<f64>), SolverErr> {
-    let phi_t = op.solve_group_sweep(adjoint, q, inner_tol, Some(phi))?;
+    let mut phi_t = vec![0.0_f64; op.total_dof()];
+    op.solve_group_sweep_into(adjoint, q, inner_tol, Some(phi), sweep_ws, &mut phi_t)?;
     let q_t = if adjoint {
         op.apply_f_transpose(&phi_t)?
     } else {

@@ -1,0 +1,345 @@
+# Atome Usage & Contributor Guide
+
+> **Scope:** Practical instructions for running **Atome** simulations on Linux or macOS via the root [`Makefile`](../Makefile), followed by the full contributor workflow covering **Service A** (`OxCaml`), strict linting & CI gates, **Creusot** & **Kani** formal verification, **Typst** documentation, profiling, and **Blackwell RTX CUDA** builds. For repository architecture and module layout, see [`OVERVIEW.md`](OVERVIEW.md).
+
+---
+
+## Which Workflow Do You Need?
+
+| Goal | Required Tools | Platforms | Jump To |
+| :--- | :--- | :--- | :--- |
+| **Run simulations & benchmarks only** | `make`, Rust (`rustup`), C toolchain, `pkg-config`, native `libhdf5` | Linux (`x86_64` / `aarch64`), macOS | [Part 1: Running Simulations Only](#part-1-running-simulations-only) |
+| **Develop, verify & contribute** | Above + `opam` (`OxCaml 5.4.0+ox`), `dune`, `cargo-creusot`/Why3/SMT provers, `cargo-kani`, `typst`, optional CUDA `12.8+`/`13.x` | Linux, macOS (CPU); Linux + NVIDIA RTX (CUDA) | [Part 2: Full Contributor Setup](#part-2-full-contributor-setup) |
+
+---
+
+## Part 1: Running Simulations Only
+
+You **do not** need OCaml/OxCaml, `opam`, Creusot, Why3, Kani, Typst, or Python to build and run the pure-Rust physics engine (`service_b/`). Every physics crate (`atome-kernel`, `atome-data`, `atome-mesh`, `atome-neutronics`, `atome-depletion`, `atome-th`) is 100% safe Rust; the sole `unsafe` code in the CPU workspace is the read-only `libhdf5` FFI binding inside [`service_b/crates/atome-io/src/hdf5.rs`](../service_b/crates/atome-io/src/hdf5.rs). Platform-specific extras (`macos-tools` for `xctrace`, and `cuda` for GPU execution) are isolated behind Cargo features, and the root [`Makefile`](../Makefile) selects portable flags automatically (`--no-default-features` on Linux, default host build on macOS) using `/bin/bash`.
+
+### 1. Prerequisites
+
+#### Debian / Ubuntu Linux
+
+```bash
+sudo apt-get update
+sudo apt-get install -y make build-essential pkg-config libhdf5-dev libfontconfig1 fonts-dejavu-core curl git
+```
+
+> [!NOTE]
+> On some Debian/Ubuntu installations, `pkg-config` does not expose `hdf5.pc` by default for serial HDF5 headers/libraries. If `atome-io` fails to locate `hdf5.h` or `-lhdf5`, export:
+> ```bash
+> export CPATH="/usr/include/hdf5/serial${CPATH:+:$CPATH}"
+> export LIBRARY_PATH="/usr/lib/x86_64-linux-gnu/hdf5/serial${LIBRARY_PATH:+:$LIBRARY_PATH}"
+> ```
+
+#### macOS (Apple Silicon / Intel)
+
+```zsh
+xcode-select --install
+brew install hdf5 pkg-config
+```
+
+#### Rust Toolchain (`rustup`)
+
+Install [`rustup`](https://rustup.rs) if it is not already installed:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+[`service_b/rust-toolchain.toml`](../service_b/rust-toolchain.toml) automatically selects the pinned `nightly-2026-08-03` toolchain (with `rustfmt` and `clippy`) whenever Cargo runs inside `service_b/`, leaving your global default toolchain untouched.
+
+### 2. Building `atome-cli`
+
+Clone the repository and build the release CLI from the repository root:
+
+```bash
+git clone https://github.com/BuzzYbis/atome.git
+cd atome
+
+# Portable CPU build optimized for your host ISA (-C target-cpu=native, --no-default-features):
+make release-portable
+
+# Or default host release build (auto-selects --no-default-features on Linux):
+make release
+```
+
+Both targets compile `service_b/target/release/atome-cli`. List every available Make command and default variable with:
+
+```bash
+make help
+```
+
+### 3. Simulation & Benchmark Commands
+
+All simulation, inspection, and benchmark commands below run directly from the repository root via [`Makefile`](../Makefile) (`CLI_FEATURES` and output paths are handled automatically).
+
+| `make` Command | Underlying `atome-cli` & Outputs |
+| :--- | :--- |
+| `make viz-demo` | **M2 (`viz-demo`):** Fixed-source $\mathrm{SP}_3$ on fine 3D `HexZ` & `RZ` meshes into `$(OUT_DIR)/viz_demo` (`*.vtu`/`*.pvd`, `*.svg`, `radial_flux.png`, `timeseries.csv`, `run_meta.csv`) |
+| `make eigen-demo` | **M3 (`solve-eigen-demo`):** 3D `HexZ` forward + discrete adjoint eigenvalue solve and point-kinetics parameters into `$(OUT_DIR)/eigen_demo` (`kinetics.csv`, SVGs, `hexz/eigen.pvd`) |
+| `make deplete-demo` | **M4 (`deplete-demo`):** Coupled 2D `RZ` MOX/blanket burnup cycle using substepped `CRAM-16` into `$(OUT_DIR)/deplete_demo` (`breeding.csv`, BOC/EOC/`delta_power` SVGs) |
+| `make th-demo` | **M5 (`th-demo`):** Coupled 20-ring liquid-Na thermal-hydraulics + Anderson-accelerated Picard equilibrium into `$(OUT_DIR)/th_demo` (`th_summary.csv`, `channels.csv`, pin/Na SVGs) |
+| `make transient-demo` | **M6 (`transient-demo`):** Null-transient conservation + `$1.15` super-prompt-critical rod ejection (`PCQM` Radau IIA vs `Direct BDF-2`) into `$(OUT_DIR)/transient_demo` |
+| `make kgh-bench` | **M6 (`kgh-bench`):** Superphénix 3-perturbation stationary reactivity feedback coefficients $k, g, h$ into `$(OUT_DIR)/kgh_bench` (`kgh_summary.csv`) |
+| `make demos` | Runs all 6 M2–M6 demos sequentially into `$(OUT_DIR)` |
+| `make core-map` | (`emit-core-map`) Exports the canonical 919-assembly Superphénix JSON core map to `data/core_maps/superphenix_919.json` |
+| `make spx-bench` | **M7a (`spx-bench`):** Full 919-SA 3D Superphénix Start-Up Part I benchmark into `$(OUT_DIR)/spx_bench` (accepts `BUNDLE`, `SUBDIVISION`, `NZ`, `SECTOR120`, `FAST`) |
+| `make oecd-sfr-bench` | **M7a (`oecd-sfr-bench`):** OECD/NEA SFR 3-core burnup benchmark (`60x60` RZ full / `20x20` RZ with `FAST=1`) into `$(OUT_DIR)/oecd_sfr_bench` |
+| `make phenix-crw-bench` | **M7a (`phenix-crw-bench`):** Superphénix `-25 pcm` NRI relaxation + Phénix EOL CRW (`w_pad = 0.5` vs `0.0`, optional `FAST=1`) into `$(OUT_DIR)/phenix_crw_bench` |
+| `make m7a-scorecard` | **M7a (`m7a-scorecard`):** Runs `spx-bench` + `oecd-sfr-bench` + `phenix-crw-bench` and writes SHA-256 `scorecard.json` into `$(OUT_DIR)/m7a_scorecard` (accepts `BUNDLE`, `SUBDIVISION`, `NZ`, `SECTOR120`, `FAST`) |
+| `make m7b-bench` | **M7b (`m7b-bench`):** Trigonal-$Z$ NEM $h$-convergence, `1G`/`2G` `odCMFD` on 33-group ECCO-33, 919-SA `Tri(2)` / `60L Tri(1)` validation, and `AxialRodWeights` rod-cusping sweep into `$(OUT_DIR)/m7b_validation` (`FAST=1` optional) |
+| `make report-assets` | (`report-assets`) Runs the complete full-precision M2–M7b suite (including 919-SA `Tri(1) × 40L` `m7a-scorecard` and full `m7b-bench`) staged cleanly into `$(RESULTS_DIR)` (`docs/results` by default), stripping heavy `.vtu`/`.pvd` files |
+| `make inspect-bundle BUNDLE=<dir>` | (`inspect-bundle`) Validates `manifest.json` + `bundle.h5` SHA-256 checksums and prints energy groups, temperatures, and nuclide counts |
+| `make verify-2g-kinf BUNDLE=<dir>` | (`verify-2g-kinf`) Checks analytic infinite-medium 2-group $k_\infty$ consistency on a `NuclearDataBundle` |
+| `make dump-oracle` | (`dump-oracle`) Exports SHA-256-sealed FP64 CPU-oracle parity fixtures into `$(ORACLE_DIR)` (`export/cpu_oracle` by default; `FAST=1` optional) |
+
+#### Make Variables for `spx-bench`, `m7a-scorecard` & Output Paths
+
+- `OUT_DIR=<dir>`: Destination root for demos and benchmarks (defaults to `export/demos`).
+- `RESULTS_DIR=<dir>`: Destination root for `make report-assets` (defaults to `docs/results`).
+- `ORACLE_DIR=<dir>`: Destination root for `make dump-oracle` (defaults to `export/cpu_oracle`).
+- `BUNDLE=<bundle_dir>`: Load an external HDF5/JSON `NuclearDataBundle` (such as a 33-group `JEFF-3.3` bundle) instead of the built-in 2-group Superphénix v1.5 test deck.
+- `SUBDIVISION=hex1|tri1`: Planar assembly discretization (`hex1` = 1 cell/assembly, `tri1` = 6 triangles/assembly).
+- `NZ=<N>`: Total axial layers distributed across the 5 axial core/blanket/plenum zones (`5 <= N <= 64`; defaults to `18`, or `8` with `FAST=1`).
+- `SECTOR120=1`: Solve the exact $120^\circ$ rotational $C_3$ sector (`307` assemblies); requires `SUBDIVISION=hex1` for coupled full-core TH.
+- `FAST=1`: Fast smoke configuration (`8` axial layers, compact control-rod S-curve, coarse OECD/Phénix smoke run).
+
+### 4. Copy-Paste Simulation Recipes
+
+Run from the repository root:
+
+```bash
+# 1. Quick smoke run (~seconds)
+make viz-demo OUT_DIR=export/sim_out
+make th-demo OUT_DIR=export/sim_out
+make spx-bench FAST=1 OUT_DIR=export/sim_out
+
+# 2. Full-precision 919-SA 3D Superphenix (Tri(1) x 40 axial layers = 220,560 cells) + M7b suite
+make core-map
+make m7a-scorecard SUBDIVISION=tri1 NZ=40 OUT_DIR=export/sim_out
+make m7b-bench OUT_DIR=export/sim_out
+
+# 3. Single-command full M2-M7b benchmark regeneration into a custom directory (without heavy VTU exports)
+make report-assets RESULTS_DIR=export/sim_out/all_results
+
+# 4. Run Superphenix Start-Up with an external NuclearDataBundle directory
+make inspect-bundle BUNDLE=/path/to/bundle_dir
+make spx-bench BUNDLE=/path/to/bundle_dir SUBDIVISION=tri1 NZ=40 OUT_DIR=export/sim_out
+```
+
+### 5. Inspecting Outputs & Multi-Core CPU Scaling
+
+- **2D Plots & Heatmaps (`*.svg`, `*.png`):** Vector SVGs open directly in any web browser.
+- **Tabular Metrics (`*.csv`, `scorecard.json`):** Plain CSV summaries (`timeseries.csv`, `kinetics.csv`, `breeding.csv`, `th_summary.csv`, `channels.csv`, `transient_summary.csv`, `kgh_summary.csv`, `m7a_scorecard.csv`, `m7b_*.csv`).
+- **3D Meshes (`*.pvd`, `*.vtu`):** Open `.pvd` series files in **ParaView** for 3D cell-wise inspection.
+- **Hardware Telemetry (`run_meta.csv`):** Every simulation writes `run_meta.csv` automatically with OS platform, CPU model, logical core count, RAM (GiB), GPU status, build profile, and wall-clock runtime (`ms`) for cross-machine comparisons.
+- **Controlling Thread Count (`RAYON_NUM_THREADS`):** By default Rayon uses all logical CPUs. On large Linux servers, sweep `RAYON_NUM_THREADS` to tune memory-bandwidth saturation:
+  ```bash
+  RAYON_NUM_THREADS=16 make m7b-bench OUT_DIR=export/sim_out
+  ```
+  > [!NOTE]
+  > Per-pin thermal-hydraulics solves, NEM face updates, and cross-section evaluations scale across all Rayon threads, whereas the inner Krylov SpMV, coarse-CMFD Krylov solver, and CMFD group-collapse loops currently cap slab partitioning (`4` slabs for SpMV/coarse Krylov, `8` for CMFD collapse) tuned for Apple Silicon memory bandwidth. Increasing `RAYON_NUM_THREADS` past `16`–`32` will improve pin-TH and NEM phases cleanly while dense Krylov bandwidth remains memory-bound.
+
+---
+
+## Part 2: Full Contributor Setup
+
+The contributor workflow covers **Service A** (`OxCaml 5.4.0+ox` nuclear data pipeline), strict Rust/OCaml lints, **Creusot** & **Kani** formal proofs, **Typst** documentation PDFs, CPU micro-architectural profiling, and the isolated **Blackwell RTX CUDA** backend.
+
+### 1. Full Toolchain Matrix
+
+| Component | Version / Pin | Purpose | Reference |
+| :--- | :--- | :--- | :--- |
+| **Rust** | `nightly-2026-08-03` (`rustfmt`, `clippy`) | Workspace build, strict lints, `cargo test` | [`service_b/rust-toolchain.toml`](../service_b/rust-toolchain.toml) |
+| **Native HDF5 & Fonts** | `libhdf5` + `pkg-config` (+ `libfontconfig1`, `fonts-dejavu-core` on Linux) | `service_a` C stubs, `atome-io` bundle IO, `plotters` SVGs | [`service_b/crates/atome-io/Cargo.toml`](../service_b/crates/atome-io/Cargo.toml) |
+| **OxCaml (`service_a`)** | `5.4.0+ox` local opam switch, `dune >= 3.22`, `ocamlformat.0.29.0+ox` | Evaluated nuclear data ingestion, phantom units, `bundle.h5` export | [`service_a/atome_service_a.opam`](../service_a/atome_service_a.opam) |
+| **Creusot + Why3 + SMT** | Pinned rev `c2dea58cfa425ad22c7382872720216c6093ae61`, Why3 / `why3find`, Z3, Alt-Ergo, CVC5 | Deductive proof verification & replay on `atome-kernel` (`190` `.coma` modules) | [`service_b/crates/atome-kernel/Cargo.toml`](../service_b/crates/atome-kernel/Cargo.toml) |
+| **Kani** | `cargo-kani` | Bounded `f64` model checking (`atome-data` + `atome-kernel`, `65` harnesses) | [`scripts/ci.sh`](../scripts/ci.sh) |
+| **Typst** | `0.15.1` (`@preview/lovelace:0.3.1`) | Compiles specs, verification report & novice guide into `export/` | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
+| **CUDA (Optional GPU)** | CUDA `12.8+` (`13.x` recommended), Driver `>= 570`, `sm_120` | Isolated `atome-cuda` crate via `cudarc` dynamic loading | [`scripts/blackwell_bootstrap.sh`](../scripts/blackwell_bootstrap.sh) |
+
+### 2. Service A (`OxCaml` Nuclear Data Pipeline)
+
+#### Creating the Local Opam Switch (`service_a/_opam`)
+
+Install `opam` (e.g. `sudo apt-get install -y opam bubblewrap unzip m4` on Ubuntu/Debian or `brew install opam` on macOS), then bootstrap the local OxCaml switch from the repository root:
+
+```bash
+make service-a-setup
+# Inside containers / Colab where sandboxing is unavailable:
+make service-a-setup OPAM_INIT_FLAGS=--disable-sandboxing
+```
+
+On Debian/Ubuntu Linux you can alternatively automate system packages, Rust, and the `service_a/_opam` switch in one command:
+
+```bash
+make bootstrap BOOTSTRAP_FLAGS="--with-service-a"
+```
+
+#### Building, Testing & Formatting Service A
+
+```bash
+make service-a   # Build Service A via local OxCaml switch (dune build)
+make test-a      # Run Service A unit & QCheck property tests (dune runtest)
+make test-cross  # Run Service B tests with ATOME_SERVICE_A_BIN wired to Service A
+make fmt-check   # Check OCaml (@fmt) and Rust (cargo fmt --check) formatting
+make fmt         # Format both Service A (dune fmt) and Service B (cargo fmt)
+```
+
+#### Service A CLI Subcommands
+
+Invoke any Service A subcommand through `make service-a-cli` (relative path arguments resolve from `service_a/`):
+
+| `make` Command / `CMD` | Purpose |
+| :--- | :--- |
+| `make service-a-cli CMD="version"` | Print Service A version (`Atome_endf.version`) |
+| `make service-a-cli CMD="emit-synthetic-2g <dir>"` | Write analytic 2-group verification `NuclearDataBundle` |
+| `make service-a-cli CMD="emit-synthetic-ecco33 <dir>"` | Write 33-group ECCO-33 smoke bundle |
+| `make service-a-cli CMD="emit-synthetic-b10 <dir>"` | Write $^{10}\text{B}$ absorber verification bundle |
+| `make service-a-cli CMD="emit-synthetic-spx-v15 <dir>"` | Write synthetic 33-group Superphénix v1.5 bundle |
+| `make service-a-cli CMD="build-from-endf <cfg.json> <dir>"` | Build HDF5/JSON `NuclearDataBundle` from `NJOY` `GENDF` / `ENDF-6` inputs |
+| `make service-a-cli CMD="sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> <out.json>"` | Compute Superhomogenization (SPH) factors from OpenMC statepoints |
+| `make service-a-cli CMD="pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json>"` | Extract Tier 1 pin-power form factors from OpenMC pin tallies |
+| `make service-a-cli CMD="emit-njoy-deck <za> <mat> <file>"` | Generate an `NJOY2016` input deck on the ECCO-33 grid |
+| `make service-a-cli CMD="emit-openmc-supercell <dir>"` | Emit basic OpenMC supercell XML decks |
+| `make openmc-tier1-decks` | Emit headless OpenMC Tier 1 XML decks (`271`/`91`/`31`-pin, Fig. 6.20, Fig. 6.27C) to `$(OUT_DIR)/openmc_tier1_decks` |
+
+### 3. Linting, Testing & CI Gates
+
+[`service_b/Cargo.toml`](../service_b/Cargo.toml) and [`service_b/.clippy.toml`](../service_b/.clippy.toml) enforce strict scientific-computing lints (`pedantic`, `cargo`, `unsafe_code`, `as_conversions`, `unwrap_used`/`expect_used`/`panic`, `print_stdout`/`print_stderr` outside `atome-cli`, `float_cmp`, `imprecise_flops`, `lossy_float_literal`) promoted to errors via `-D warnings`.
+
+```bash
+make help            # List every Makefile target and default variables
+make lint            # Run fmt-check + strict workspace Clippy (--all-targets -D warnings)
+make clippy          # cargo clippy --workspace --all-targets -- -D warnings
+make test            # Service A (dune runtest) + Service B (cargo test --workspace --locked)
+make test-cross      # Service B tests with ATOME_SERVICE_A_BIN pointing to Service A
+make portable-check  # Verify zero-macOS, zero-CUDA portable CPU build (--no-default-features)
+make cuda-check      # Verify isolated CUDA build, Clippy & unit tests (--no-default-features --features cuda)
+make check           # Fast pre-push gate: fmt-check + clippy + test + creusot replay
+make ci              # Full local CI script (scripts/ci.sh: Typst PDFs, Service A, Service B, Creusot, Kani)
+```
+
+> [!NOTE]
+> On macOS, long `Makefile` gates (`creusot`, `creusot-prove`, `kani`, `kani-harness`, `m7a-scorecard`, `m7b-bench`, `report-assets`) automatically wrap execution in `caffeinate -is` (`KEEP_AWAKE`) so system idle sleep cannot stall multi-minute solver or proof runs. On Linux this expands to empty cleanly.
+
+### 4. Formal Verification (`Creusot` & `Kani`)
+
+#### Installing Creusot at the Pinned Commit
+
+[`service_b/crates/atome-kernel/Cargo.toml`](../service_b/crates/atome-kernel/Cargo.toml) pins `creusot-std` to commit `c2dea58cfa425ad22c7382872720216c6093ae61`. As shown in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), install the matching Why3, prelude, `cargo-creusot`, `creusot-rustc`, and SMT provers inside an OCaml `5.2.1` opam switch (separate from `service_a`'s `5.4.0+ox` switch):
+
+```bash
+git clone https://github.com/creusot-rs/creusot /tmp/creusot-src
+git -C /tmp/creusot-src checkout c2dea58cfa425ad22c7382872720216c6093ae61
+cd /tmp/creusot-src
+opam exec -- cargo run --bin creusot-install -- why3 prelude cargo-creusot creusot-rustc provers why3-conf
+```
+
+*(On Apple Silicon macOS, exclude `cvc4` and use `Why3` + `why3find` + `Z3` / `Alt-Ergo` / `CVC5`.)*
+
+#### Installing Kani
+
+```bash
+cargo install --locked kani-verifier
+cargo kani setup
+```
+
+#### Running Formal Proofs
+
+```bash
+make creusot                                  # Fast proof replay on atome-kernel
+make creusot-prove                            # Regenerate Coma VCs and prove after editing atome-kernel
+make kani                                     # Run all Kani bounded model checks (atome-data + atome-kernel)
+make kani-harness HARNESS=<harness_name>      # Run a single Kani harness (optional CRATE=atome-data|atome-kernel)
+make verify                                   # Run both Creusot replay and Kani
+```
+
+### 5. Typst Documentation & Reports (`docs/`)
+
+Install **Typst `0.15.1`**. The first compile downloads `@preview/lovelace:0.3.1` into the local Typst package cache (subsequent compiles work offline).
+
+```bash
+make docs            # Compile ATOME-SPEC-01/02, ATOME-REPORT-01 & ATOME-GUIDE-01 PDFs to export/
+make report-assets   # Regenerate docs/results/ SVG heatmaps/charts & CSV tables (full precision, staged cleanly)
+make report          # Run report-assets + compile export/main_results.pdf & export/main_guide.pdf
+make all             # Build Service A, Service B (debug), and all four Typst PDFs
+```
+
+The four generated PDFs inside gitignored `export/` are:
+- `export/main_physics.pdf` — **ATOME-SPEC-01** ([`docs/main_physics.typ`](../docs/main_physics.typ))
+- `export/main_numerics.pdf` — **ATOME-SPEC-02** ([`docs/main_numerics.typ`](../docs/main_numerics.typ))
+- `export/main_results.pdf` — **ATOME-REPORT-01** ([`docs/main_results.typ`](../docs/main_results.typ))
+- `export/main_guide.pdf` — **ATOME-GUIDE-01** ([`docs/main_guide.typ`](../docs/main_guide.typ), novice guide to every schematic & table)
+
+### 6. Performance Profiling & Hardware Counters
+
+[`service_b/Cargo.toml`](../service_b/Cargo.toml) defines a dedicated `profiling` profile (`opt-level = 3`, DWARF debug info, unstripped). Built automatically by the targets below with frame pointers enabled:
+
+```bash
+# Pure-Rust stage breakdown & micro-kernels (cross-platform: Linux + macOS)
+make profile                                  # All fine M2-M5 stages
+make profile-fast                             # Fast smoke profiler pass
+make profile-detail CASE=eigen SCALE=--fine   # Stage + branch splits (CASE=all|viz|eigen|deplete|th)
+make profile-csv CASE=deplete SCALE=--fine    # Export CSV to export/profile/stages_<CASE>.csv
+make profile-viz                              # Shortcut for M2 viz --fine --detail
+make profile-eigen                            # Shortcut for M3 eigen --fine --detail
+make profile-deplete                          # Shortcut for M4 deplete --fine --detail
+make profile-th                               # Shortcut for M5 th --fine --detail
+make profile-kernels                          # All micro-kernels (spmv, ic0, pcg, tdma, bondarenko, cram)
+make profile-kernel KERNEL=spmv ITERS=5000    # Single micro-kernel benchmark
+
+# OS callstacks, PMU counters & annotated assembly (xctrace/atos on macOS, perf on Linux)
+make perf-hotspots CASE=eigen SCALE=--fine TOP=25
+make perf-counters CASE=eigen SCALE=--fine
+make perf-kernel-counters KERNEL=spmv MIN_MS=900
+make perf-asm SYM=apply_bwd                   # Requires rustup component llvm-tools
+make profile-xctrace CASE=eigen SCALE=--fine  # macOS Instruments GUI trace
+```
+
+> [!NOTE]
+> On Linux, `make perf-hotspots` and `make perf-counters` invoke `perf record` / `perf stat` (install `linux-tools-common` / `linux-perf` and check `/proc/sys/kernel/perf_event_paranoid`). On macOS they invoke `xcrun xctrace` and `atome-cli profile analyze-xctrace` (which uses the default `macos-tools` Cargo feature).
+
+### 7. Blackwell RTX CUDA Backend & Linux Bootstrap (`--features cuda`)
+
+[`service_b/crates/atome-cuda`](../service_b/crates/atome-cuda) is excluded from default workspace builds and wired into `atome-cli` strictly through `--no-default-features --features cuda` so macOS and CPU-only Linux builds never touch CUDA headers or symbols.
+
+On a Linux x86_64 host (or Google Colab High-RAM CPU / Blackwell RTX instance), run [`scripts/blackwell_bootstrap.sh`](../scripts/blackwell_bootstrap.sh) through the Makefile:
+
+```bash
+# Preview actions without modifying the host
+make bootstrap-dry-run
+
+# Provision Linux deps, Rust pinned toolchain, GPU ECC/driver checks, Service A switch & verify
+make bootstrap BOOTSTRAP_FLAGS="--with-service-a --verify"
+```
+
+Persistent build caches default to `/content/drive/MyDrive/atome_cache` (when Google Drive is mounted) or `${HOME}/.cache/atome`, overridable via `ATOME_CACHE_DIR`, `CARGO_TARGET_DIR`, and `SCCACHE_DIR`.
+
+Feature-isolated GPU & parity commands:
+
+```bash
+make portable-check   # Check & Clippy without macOS or CUDA features
+make cuda-check       # Check, Clippy & unit tests for --features cuda and crates/atome-cuda
+make release-cuda     # Release build of atome-cli with --no-default-features --features cuda
+make cuda-probe       # Probe attached NVIDIA GPU, CUDA driver/NVRTC & ECC status
+make dump-oracle      # Freeze SHA-256 CPU-oracle parity fixtures into $(ORACLE_DIR)
+```
+
+### 8. Cleanup Targets & Pre-PR Checklist
+
+```bash
+make clean       # Clean Service A (_build), Service B (target), and contents inside export/
+make clean-opam  # Non-destructive opam cache/log cleanup ONLY (keeps service_a/_opam switch intact)
+make clean-all   # Runs make clean + make clean-opam (also keeps service_a/_opam intact)
+```
+
+> [!WARNING]
+> Never delete `service_a/_opam` or run `opam switch remove` unless you intend to recompile the OxCaml `5.4.0+ox` switch from source. Use `make clean-opam` for safe cache cleanup.
+
+Before pushing changes:
+1. Keep the repository **100% Python-free** (no Python scripts, helpers, or dependencies).
+2. Respect strict layering: `atome-io` is the sole bundle IO boundary; keep all physics crates pure and safe (no `unsafe` outside [`service_b/crates/atome-io/src/hdf5.rs`](../service_b/crates/atome-io/src/hdf5.rs) and isolated [`service_b/crates/atome-cuda`](../service_b/crates/atome-cuda)).
+3. Verify `make check`, `make portable-check`, and `make cuda-check` pass; run `make kani` when modifying `atome-kernel` or `atome-data`, and `make docs` when editing Typst documentation.

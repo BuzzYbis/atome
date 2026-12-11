@@ -1,76 +1,96 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 430" width="860" height="430">
-  <rect x="0" y="0" width="860" height="430" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 440" width="940" height="440">
+  <rect x="0" y="0" width="940" height="440" fill="#ffffff"/>
   <g font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" fill="#0f172a">
-    <text x="430" y="28" text-anchor="middle" font-size="18.5" font-weight="700">1G &amp; 2G odCMFD Acceleration on 2G &amp; 33G ECCO-33 3D Hex-Z Cores</text>
-    <text x="244.0" y="62.0" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">Fine-Group Transport Sweeps</text>
-    <line x1="74.0" y1="339.0" x2="414.0" y2="339.0" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="68.0" y="339.0" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0</text>
-    <line x1="74.0" y1="272.8" x2="414.0" y2="272.8" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="68.0" y="272.8" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">32</text>
-    <line x1="74.0" y1="206.5" x2="414.0" y2="206.5" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="68.0" y="206.5" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">64</text>
-    <line x1="74.0" y1="140.2" x2="414.0" y2="140.2" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="68.0" y="140.2" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">97</text>
-    <line x1="74.0" y1="74.0" x2="414.0" y2="74.0" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="68.0" y="74.0" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">129</text>
-    <text x="28.0" y="206.5" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a" transform="rotate(-90 28.0 206.5)">Group Sweeps [-]</text>
-    <rect x="97.9" y="125.3" width="37.4" height="213.7" rx="2" fill="#64748b"/>
-    <text x="116.6" y="120.3" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">104</text>
-    <rect x="140.3" y="293.8" width="37.4" height="45.2" rx="2" fill="#1d4ed8"/>
-    <text x="159.0" y="278.8" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">22</text>
-    <text x="159.0" y="289.8" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">(4.7x)</text>
-    <rect x="182.7" y="306.1" width="37.4" height="32.9" rx="2" fill="#059669"/>
-    <text x="201.4" y="291.1" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">16</text>
-    <text x="201.4" y="302.1" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">(6.5x)</text>
-    <text x="159.0" y="359.0" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">2G Hex-Z</text>
-    <rect x="267.9" y="236.3" width="37.4" height="102.7" rx="2" fill="#64748b"/>
-    <text x="286.6" y="231.3" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">50</text>
-    <rect x="310.3" y="304.1" width="37.4" height="34.9" rx="2" fill="#1d4ed8"/>
-    <text x="329.0" y="289.1" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">17</text>
-    <text x="329.0" y="300.1" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">(2.9x)</text>
-    <rect x="352.7" y="304.1" width="37.4" height="34.9" rx="2" fill="#059669"/>
-    <text x="371.4" y="289.1" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">17</text>
-    <text x="371.4" y="300.1" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">(2.9x)</text>
-    <text x="329.0" y="359.0" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">33G ECCO-33</text>
-    <rect x="74.0" y="74.0" width="340.0" height="265.0" fill="none" stroke="#0f172a" stroke-width="1.3"/>
-    <text x="662.0" y="62.0" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">Pure-Solver Wall Time</text>
-    <line x1="492.0" y1="339.0" x2="832.0" y2="339.0" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="486.0" y="339.0" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">0</text>
-    <line x1="492.0" y1="272.8" x2="832.0" y2="272.8" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="486.0" y="272.8" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">18</text>
-    <line x1="492.0" y1="206.5" x2="832.0" y2="206.5" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="486.0" y="206.5" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">37</text>
-    <line x1="492.0" y1="140.2" x2="832.0" y2="140.2" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="486.0" y="140.2" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">55</text>
-    <line x1="492.0" y1="74.0" x2="832.0" y2="74.0" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="486.0" y="74.0" dy="0.35em" text-anchor="end" font-size="11.5" fill="#334155">74</text>
-    <text x="446.0" y="206.5" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a" transform="rotate(-90 446.0 206.5)">Wall Time [ms]</text>
-    <rect x="515.9" y="257.7" width="37.4" height="81.3" rx="2" fill="#64748b"/>
-    <text x="534.6" y="252.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">23</text>
-    <rect x="558.3" y="223.7" width="37.4" height="115.3" rx="2" fill="#1d4ed8"/>
-    <text x="577.0" y="208.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">32</text>
-    <text x="577.0" y="219.7" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">(0.7x)</text>
-    <rect x="600.7" y="191.2" width="37.4" height="147.8" rx="2" fill="#059669"/>
-    <text x="619.4" y="176.2" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">41</text>
-    <text x="619.4" y="187.2" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">(0.6x)</text>
-    <text x="577.0" y="359.0" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">2G Hex-Z</text>
-    <rect x="685.9" y="125.3" width="37.4" height="213.7" rx="2" fill="#64748b"/>
-    <text x="704.6" y="120.3" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">60</text>
-    <rect x="728.3" y="254.8" width="37.4" height="84.2" rx="2" fill="#1d4ed8"/>
-    <text x="747.0" y="239.8" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">23</text>
-    <text x="747.0" y="250.8" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">(2.5x)</text>
-    <rect x="770.7" y="234.9" width="37.4" height="104.1" rx="2" fill="#059669"/>
-    <text x="789.4" y="219.9" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">29</text>
-    <text x="789.4" y="230.9" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">(2.1x)</text>
-    <text x="747.0" y="359.0" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">33G ECCO-33</text>
-    <rect x="492.0" y="74.0" width="340.0" height="265.0" fill="none" stroke="#0f172a" stroke-width="1.3"/>
-    <rect x="195" y="376" width="470" height="34" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-    <rect x="215" y="387" width="16" height="12" rx="2" fill="#64748b"/>
-    <text x="237" y="397" font-size="13" font-weight="600">Wielandt Baseline</text>
-    <rect x="378" y="387" width="16" height="12" rx="2" fill="#1d4ed8"/>
-    <text x="400" y="397" font-size="13" font-weight="600">1G-CMFD</text>
-    <rect x="498" y="387" width="16" height="12" rx="2" fill="#059669"/>
-    <text x="520" y="397" font-size="13" font-weight="600">2G-CMFD</text>
+    <text x="470" y="28" text-anchor="middle" font-size="18.5" font-weight="700">1G &amp; 2G odCMFD Acceleration on 2G, 33G 91-SA &amp; 33G 919-SA Superphénix Cores</text>
+    <text x="266.0" y="64.0" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">Fine-Group Transport Sweeps</text>
+    <line x1="76.0" y1="346.0" x2="456.0" y2="346.0" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="70.0" y="346.0" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">0</text>
+    <line x1="76.0" y1="278.5" x2="456.0" y2="278.5" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="70.0" y="278.5" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">128</text>
+    <line x1="76.0" y1="211.0" x2="456.0" y2="211.0" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="70.0" y="211.0" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">256</text>
+    <line x1="76.0" y1="143.5" x2="456.0" y2="143.5" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="70.0" y="143.5" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">384</text>
+    <line x1="76.0" y1="76.0" x2="456.0" y2="76.0" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="70.0" y="76.0" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">512</text>
+    <text x="28.0" y="211.0" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a" transform="rotate(-90 28.0 211.0)">Group Sweeps [-]</text>
+    <rect x="92.3" y="280.1" width="28.7" height="65.9" rx="2" fill="#64748b"/>
+    <text x="106.6" y="275.1" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">125</text>
+    <rect x="125.0" y="334.9" width="28.7" height="11.1" rx="2" fill="#1d4ed8"/>
+    <text x="139.3" y="319.9" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">21</text>
+    <text x="139.3" y="330.9" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(6.0x)</text>
+    <rect x="157.7" y="333.9" width="28.7" height="12.1" rx="2" fill="#059669"/>
+    <text x="172.0" y="318.9" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">23</text>
+    <text x="172.0" y="329.9" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(5.4x)</text>
+    <text x="139.3" y="366.0" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">2G Hex-Z</text>
+    <rect x="218.9" y="314.9" width="28.7" height="31.1" rx="2" fill="#64748b"/>
+    <text x="233.3" y="309.9" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">59</text>
+    <rect x="251.6" y="334.4" width="28.7" height="11.6" rx="2" fill="#1d4ed8"/>
+    <text x="266.0" y="319.4" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">22</text>
+    <text x="266.0" y="330.4" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(2.7x)</text>
+    <rect x="284.4" y="336.0" width="28.7" height="10.0" rx="2" fill="#059669"/>
+    <text x="298.7" y="321.0" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">19</text>
+    <text x="298.7" y="332.0" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(3.1x)</text>
+    <text x="266.0" y="366.0" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">33G 91-SA</text>
+    <rect x="345.6" y="128.3" width="28.7" height="217.7" rx="2" fill="#64748b"/>
+    <text x="360.0" y="123.3" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">413</text>
+    <rect x="378.3" y="322.3" width="28.7" height="23.7" rx="2" fill="#1d4ed8"/>
+    <text x="392.7" y="307.3" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">45</text>
+    <text x="392.7" y="318.3" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(9.2x)</text>
+    <rect x="411.0" y="322.3" width="28.7" height="23.7" rx="2" fill="#059669"/>
+    <text x="425.4" y="307.3" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">45</text>
+    <text x="425.4" y="318.3" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(9.2x)</text>
+    <text x="392.7" y="366.0" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">33G 919-SA</text>
+    <rect x="76.0" y="76.0" width="380.0" height="270.0" fill="none" stroke="#0f172a" stroke-width="1.3"/>
+    <text x="724.0" y="64.0" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">Pure-Solver Wall Time (log10)</text>
+    <line x1="534.0" y1="346.0" x2="914.0" y2="346.0" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="528.0" y="346.0" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">1ms</text>
+    <line x1="534.0" y1="296.5" x2="914.0" y2="296.5" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="528.0" y="296.5" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">10ms</text>
+    <line x1="534.0" y1="246.9" x2="914.0" y2="246.9" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="528.0" y="246.9" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">100ms</text>
+    <line x1="534.0" y1="197.4" x2="914.0" y2="197.4" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="528.0" y="197.4" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">1s</text>
+    <line x1="534.0" y1="147.8" x2="914.0" y2="147.8" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="528.0" y="147.8" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">10s</text>
+    <line x1="534.0" y1="98.3" x2="914.0" y2="98.3" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
+    <text x="528.0" y="98.3" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">100s</text>
+    <text x="486.0" y="211.0" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a" transform="rotate(-90 486.0 211.0)">Wall Time (log10 scale)</text>
+    <rect x="550.3" y="274.7" width="28.7" height="71.3" rx="2" fill="#64748b"/>
+    <text x="564.6" y="269.7" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">27ms</text>
+    <rect x="583.0" y="288.9" width="28.7" height="57.1" rx="2" fill="#1d4ed8"/>
+    <text x="597.3" y="273.9" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">14ms</text>
+    <text x="597.3" y="284.9" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(1.9x)</text>
+    <rect x="615.7" y="260.1" width="28.7" height="85.9" rx="2" fill="#059669"/>
+    <text x="630.0" y="245.1" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">54ms</text>
+    <text x="630.0" y="256.1" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(0.5x)</text>
+    <text x="597.3" y="366.0" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">2G Hex-Z</text>
+    <rect x="676.9" y="255.8" width="28.7" height="90.2" rx="2" fill="#64748b"/>
+    <text x="691.3" y="250.8" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">66ms</text>
+    <rect x="709.6" y="277.9" width="28.7" height="68.1" rx="2" fill="#1d4ed8"/>
+    <text x="724.0" y="262.9" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">24ms</text>
+    <text x="724.0" y="273.9" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(2.8x)</text>
+    <rect x="742.4" y="277.0" width="28.7" height="69.0" rx="2" fill="#059669"/>
+    <text x="756.7" y="262.0" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">25ms</text>
+    <text x="756.7" y="273.0" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(2.7x)</text>
+    <text x="724.0" y="366.0" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">33G 91-SA</text>
+    <rect x="803.6" y="131.3" width="28.7" height="214.7" rx="2" fill="#64748b"/>
+    <text x="818.0" y="126.3" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">21.52s</text>
+    <rect x="836.3" y="175.8" width="28.7" height="170.2" rx="2" fill="#1d4ed8"/>
+    <text x="850.7" y="160.8" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">2.72s</text>
+    <text x="850.7" y="171.8" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(7.9x)</text>
+    <rect x="869.0" y="153.0" width="28.7" height="193.0" rx="2" fill="#059669"/>
+    <text x="883.4" y="138.0" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">7.87s</text>
+    <text x="883.4" y="149.0" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">(2.7x)</text>
+    <text x="850.7" y="366.0" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">33G 919-SA</text>
+    <rect x="534.0" y="76.0" width="380.0" height="270.0" fill="none" stroke="#0f172a" stroke-width="1.3"/>
+    <rect x="235" y="384" width="470" height="34" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <rect x="255" y="395" width="16" height="12" rx="2" fill="#64748b"/>
+    <text x="277" y="405" font-size="13" font-weight="600">Wielandt Baseline</text>
+    <rect x="418" y="395" width="16" height="12" rx="2" fill="#1d4ed8"/>
+    <text x="440" y="405" font-size="13" font-weight="600">1G-CMFD</text>
+    <rect x="538" y="395" width="16" height="12" rx="2" fill="#059669"/>
+    <text x="560" y="405" font-size="13" font-weight="600">2G-CMFD</text>
   </g>
 </svg>

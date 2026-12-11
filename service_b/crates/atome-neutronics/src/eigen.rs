@@ -18,13 +18,14 @@ use atome_mesh::{BoundaryCond, GeometryEngine};
 use rayon::prelude::*;
 
 use crate::krylov::{
-    Block2x2Precond, CompactSp3, KrylovProfile, PAR_CELL_THRESHOLD, PcgWorkspace, PrecondKind,
-    ScalarPrecond, dot, eisenstat_walker_tol, elapsed_ns, gmres_matrix_free, p1_matvec,
-    solve_p1_pcg_validated_ws_into, solve_sp3_compact_pcg_ws_into, solve_sp3_pcg_validated_ws_into,
-    sp3_matvec,
+    Block2x2Precond, CompactSp3, GmresWorkspace, KrylovProfile, PAR_CELL_THRESHOLD, PcgWorkspace,
+    PrecondKind, ScalarPrecond, dot, eisenstat_walker_tol, elapsed_ns, gmres_matrix_free_ws,
+    p1_matvec, solve_p1_pcg_validated_ws_into_slice, solve_sp3_compact_pcg_ws_into_slice,
+    solve_sp3_pcg_validated_ws_into_slice, sp3_matvec,
 };
 use crate::sp3::{
-    MeshSparsityPattern, TransportMode, WithinGroupOperator, assemble_within_group_with_pattern,
+    MeshSparsityPattern, TransportMode, WithinGroupOperator,
+    assemble_within_group_with_pattern_prevalidated, validate_mesh_and_xs_all_groups,
 };
 
 /// Outer eigenvalue algorithm selector (`ATOME-SPEC-02` Sec. 2.3).
@@ -227,6 +228,44 @@ fn compact_within(op: &WithinGroupOperator) -> Result<Option<CompactSp3>, Solver
 /// Exact algebraic transpose of a within-group operator. Its sparsity is the symmetric mesh
 /// pattern, whose own transpose map comes from the same `csr_transpose_u32_map`, so the result
 /// is bitwise identical to [`MeshSparsityPattern`]'s pattern-based transpose.
+/// Relative entrywise tolerance under which a within-group block counts as self-adjoint: assembly
+/// evaluates `a_ij` and `a_ji` separately, and they agree to `~1e-16` of the largest entry.
+const SELF_ADJOINT_RTOL: f64 = 1.0e-12;
+
+/// `true` when `a` and `b` share a pattern and agree entrywise within [`SELF_ADJOINT_RTOL`] of
+/// the largest magnitude in `a`.
+fn within_near_equal(a: &WithinGroupOperator, b: &WithinGroupOperator) -> bool {
+    fn close(x: &[f64], y: &[f64], scale: f64) -> bool {
+        x.iter()
+            .zip(y)
+            .all(|(p, q)| (p - q).abs() <= SELF_ADJOINT_RTOL * scale)
+    }
+    match (a, b) {
+        (WithinGroupOperator::Sp3(ma), WithinGroupOperator::Sp3(mb)) => {
+            if ma.indptr != mb.indptr || ma.indices != mb.indices {
+                return false;
+            }
+            let scale = ma
+                .blocks
+                .iter()
+                .flatten()
+                .fold(0.0_f64, |m, v| m.max(v.abs()));
+            ma.blocks
+                .iter()
+                .zip(&mb.blocks)
+                .all(|(x, y)| close(x, y, scale))
+        }
+        (WithinGroupOperator::P1(ma), WithinGroupOperator::P1(mb)) => {
+            if ma.indptr != mb.indptr || ma.indices != mb.indices {
+                return false;
+            }
+            let scale = ma.values.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            close(&ma.values, &mb.values, scale)
+        }
+        _ => false,
+    }
+}
+
 fn transpose_within(op: &WithinGroupOperator) -> Result<WithinGroupOperator, SolverErr> {
     match op {
         WithinGroupOperator::Sp3(m) => Ok(WithinGroupOperator::Sp3(m.transpose()?)),
@@ -236,26 +275,58 @@ fn transpose_within(op: &WithinGroupOperator) -> Result<WithinGroupOperator, Sol
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal workspace-backed within-group PCG dispatcher"
+    reason = "internal workspace-backed in-place within-group PCG dispatcher"
 )]
-fn solve_within_with_precond(
+fn solve_within_with_precond_into_slice(
     op: &WithinGroupOperator,
     compact: Option<&CompactSp3>,
     precond: &WithinGroupPrecond,
     rhs: &[f64],
-    x0: Option<&[f64]>,
+    x_out: &mut [f64],
+    use_x_as_init: bool,
     tol: f64,
     max_iter: usize,
     ws: &mut PcgWorkspace,
     prof: Option<&mut KrylovProfile>,
-) -> Result<(Vec<f64>, usize), SolverErr> {
+) -> Result<usize, SolverErr> {
     match (op, precond) {
         (WithinGroupOperator::Sp3(m), WithinGroupPrecond::Sp3(p)) => match compact {
-            Some(c) => solve_sp3_compact_pcg_ws_into(m, c, p, rhs, x0, tol, max_iter, ws, prof),
-            None => solve_sp3_pcg_validated_ws_into(m, p, rhs, x0, tol, max_iter, ws, prof),
+            Some(c) => solve_sp3_compact_pcg_ws_into_slice(
+                m,
+                c,
+                p,
+                rhs,
+                x_out,
+                use_x_as_init,
+                tol,
+                max_iter,
+                ws,
+                prof,
+            ),
+            None => solve_sp3_pcg_validated_ws_into_slice(
+                m,
+                p,
+                rhs,
+                x_out,
+                use_x_as_init,
+                tol,
+                max_iter,
+                ws,
+                prof,
+            ),
         },
         (WithinGroupOperator::P1(m), WithinGroupPrecond::P1(p)) => {
-            solve_p1_pcg_validated_ws_into(m, p, rhs, x0, tol, max_iter, ws, prof)
+            solve_p1_pcg_validated_ws_into_slice(
+                m,
+                p,
+                rhs,
+                x_out,
+                use_x_as_init,
+                tol,
+                max_iter,
+                ws,
+                prof,
+            )
         }
         _ => Err(SolverErr::InvalidInput(
             "WithinGroupOperator and preconditioner variant mismatch".to_string(),
@@ -412,6 +483,9 @@ impl FlatScatter {
     }
 }
 
+/// Cells per parallel block of the group-sweep scatter-source and scalar-flux kernels.
+const SWEEP_CELL_BLOCK: usize = 4_096;
+
 /// `C7`-transposed adjoint parts of a [`MultiGroupOperator`]: within-group `M_g^T`, their compact
 /// `SP3` forms, and the inter-group `S_0^T` (rows `(cell, src)`).
 #[derive(Clone, Debug)]
@@ -468,7 +542,7 @@ fn assemble_group_entry(
     record_prof: bool,
 ) -> Result<GroupAsmEntry, SolverErr> {
     let t0 = record_prof.then(Instant::now);
-    let (op_g, _) = assemble_within_group_with_pattern(mode, mesh, xs, g, pattern)?;
+    let (op_g, _) = assemble_within_group_with_pattern_prevalidated(mode, mesh, xs, g, pattern)?;
     let compact_g = compact_within(&op_g)?;
     let wg_ns = t0.map_or(0, elapsed_ns);
 
@@ -568,6 +642,7 @@ fn assemble_all_groups_bundle(
     pattern: &MeshSparsityPattern,
     prof: Option<&mut AssembleProfile>,
 ) -> Result<WithinGroupBundle, SolverErr> {
+    validate_mesh_and_xs_all_groups(mesh, xs, pattern)?;
     let ng = xs.n_groups;
     let nc = xs.n_cells;
     let record_prof = prof.is_some();
@@ -605,6 +680,31 @@ fn assemble_all_groups_bundle(
     Ok((within_group, compact))
 }
 
+#[derive(Default)]
+pub(crate) struct GroupSweepWorkspace {
+    pub(crate) x: Vec<f64>,
+    group_rhs: Vec<f64>,
+    phi0_cell: Vec<f64>,
+    phi_scratch: Vec<f64>,
+    res_buf: Vec<f64>,
+    pcg_ws: PcgWorkspace,
+}
+
+impl GroupSweepWorkspace {
+    fn ensure(&mut self, total: usize, dof_g: usize, n_cells: usize, n_groups: usize) {
+        if self.x.len() != total {
+            self.x.resize(total, 0.0);
+        }
+        if self.group_rhs.len() != dof_g {
+            self.group_rhs.resize(dof_g, 0.0);
+        }
+        let n_cg = n_cells * n_groups;
+        if self.phi0_cell.len() != n_cg {
+            self.phi0_cell.resize(n_cg, 0.0);
+        }
+    }
+}
+
 impl MultiGroupOperator {
     /// Forward within-group preconditioners, factored on first use (thread-safe; a racing
     /// duplicate build is discarded).
@@ -630,6 +730,22 @@ impl MultiGroupOperator {
         self.adjoint
             .get()
             .ok_or_else(|| SolverErr::NonConverged("adjoint operator cache unset".to_string()))
+    }
+
+    /// Whether every within-group block equals its exact `C7` transpose up to assembly round-off
+    /// (same pattern, entries within [`SELF_ADJOINT_RTOL`] of the block's largest magnitude), i.e.
+    /// the adjoint differs from the forward problem only through `S_0^T` and `F^T`. The transposes
+    /// are built (and cached for the adjoint sweeps) on first use.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if the transposed parts cannot be built.
+    pub(crate) fn within_group_self_adjoint(&self) -> Result<bool, SolverErr> {
+        let adj = self.adjoint_parts()?;
+        Ok(adj
+            .within_group
+            .iter()
+            .zip(&self.within_group)
+            .all(|(t, f)| within_near_equal(f, t)))
     }
 
     /// Adjoint within-group preconditioners, factored on first use (thread-safe; a racing
@@ -837,11 +953,15 @@ impl MultiGroupOperator {
         }
     }
 
-    /// Scalar fluxes `phi0[g * n_cells + i]` for every group, evaluated once per operator application
-    /// with exactly the expression of [`Self::scalar_flux_at`] (`phi0_hat - 2 * phi2` in `SP3`).
-    fn scalar_flux_all(&self, x: &[f64]) -> Vec<f64> {
+    /// Scalar fluxes `phi0[g * n_cells + i]` for every group, reusing `phi` without allocating
+    /// when already sized.
+    fn scalar_flux_all_into(&self, x: &[f64], phi: &mut Vec<f64>) {
         let dof_g = self.dof_per_group();
-        let mut phi = Vec::with_capacity(self.n_groups * self.n_cells);
+        let need = self.n_groups * self.n_cells;
+        phi.clear();
+        if phi.capacity() < need {
+            phi.reserve(need - phi.capacity());
+        }
         for g in 0..self.n_groups {
             let xg = &x[g * dof_g..(g + 1) * dof_g];
             match self.mode {
@@ -851,6 +971,13 @@ impl MultiGroupOperator {
                 TransportMode::DiffusionP1 => phi.extend_from_slice(xg),
             }
         }
+    }
+
+    /// Scalar fluxes `phi0[g * n_cells + i]` for every group, evaluated once per operator application
+    /// with exactly the expression of [`Self::scalar_flux_at`] (`phi0_hat - 2 * phi2` in `SP3`).
+    fn scalar_flux_all(&self, x: &[f64]) -> Vec<f64> {
+        let mut phi = Vec::with_capacity(self.n_groups * self.n_cells);
+        self.scalar_flux_all_into(x, &mut phi);
         phi
     }
 
@@ -891,30 +1018,67 @@ impl MultiGroupOperator {
         }
     }
 
-    /// Evaluates `y = M * x` (loss + within-group operator minus off-diagonal `g' != g` scatter).
-    ///
-    /// # Errors
-    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
-    pub fn apply_m(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    pub(crate) fn apply_m_into(
+        &self,
+        x: &[f64],
+        phi_scratch: &mut Vec<f64>,
+        y: &mut [f64],
+    ) -> Result<(), SolverErr> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
-        if x.len() != total {
+        if x.len() != total || y.len() != total {
             return Err(SolverErr::InvalidInput(
                 "apply_m vector length mismatch".to_string(),
             ));
         }
-        let mut y = vec![0.0_f64; total];
         for (g, wg) in self.within_group.iter().enumerate().take(self.n_groups) {
             let s = g * dof_g;
             let e = s + dof_g;
             matvec_within(wg, self.compact[g].as_ref(), &x[s..e], &mut y[s..e]);
         }
-        // Subtract V_i * sum_{src != g} sig_s0(i, g <- src) * phi0(src, i) * [1; -2]
         if !self.scat_flat.other.is_empty() {
-            let phi = self.scalar_flux_all(x);
-            self.add_flat_scatter(&self.scat_flat, &phi, -1.0, &mut y);
+            self.scalar_flux_all_into(x, phi_scratch);
+            self.add_flat_scatter(&self.scat_flat, phi_scratch, -1.0, y);
         }
+        Ok(())
+    }
+
+    /// Evaluates `y = M * x` (loss + within-group operator minus off-diagonal `g' != g` scatter).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn apply_m(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        let total = self.total_dof();
+        let mut y = vec![0.0_f64; total];
+        let mut phi_scratch = Vec::new();
+        self.apply_m_into(x, &mut phi_scratch, &mut y)?;
         Ok(y)
+    }
+
+    pub(crate) fn apply_m_transpose_into(
+        &self,
+        x: &[f64],
+        phi_scratch: &mut Vec<f64>,
+        y: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let dof_g = self.dof_per_group();
+        let total = self.total_dof();
+        if x.len() != total || y.len() != total {
+            return Err(SolverErr::InvalidInput(
+                "apply_m_transpose vector length mismatch".to_string(),
+            ));
+        }
+        let adj = self.adjoint_parts()?;
+        for (g, wgt) in adj.within_group.iter().enumerate().take(self.n_groups) {
+            let s = g * dof_g;
+            let e = s + dof_g;
+            matvec_within(wgt, adj.compact[g].as_ref(), &x[s..e], &mut y[s..e]);
+        }
+        if !adj.scat_flat.other.is_empty() {
+            self.scalar_flux_all_into(x, phi_scratch);
+            self.add_flat_scatter(&adj.scat_flat, phi_scratch, -1.0, y);
+        }
+        Ok(())
     }
 
     /// Evaluates `y = M^T * x` (exact algebraic transpose via the lazily built `C7` transposes `M_g^T` and `S_0^T`).
@@ -922,25 +1086,46 @@ impl MultiGroupOperator {
     /// # Errors
     /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
     pub fn apply_m_transpose(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        let total = self.total_dof();
+        let mut y = vec![0.0_f64; total];
+        let mut phi_scratch = Vec::new();
+        self.apply_m_transpose_into(x, &mut phi_scratch, &mut y)?;
+        Ok(y)
+    }
+
+    pub(crate) fn apply_f_into(
+        &self,
+        x: &[f64],
+        phi_scratch: &mut Vec<f64>,
+        y: &mut [f64],
+    ) -> Result<(), SolverErr> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
-        if x.len() != total {
+        if x.len() != total || y.len() != total {
             return Err(SolverErr::InvalidInput(
-                "apply_m_transpose vector length mismatch".to_string(),
+                "apply_f vector length mismatch".to_string(),
             ));
         }
-        let adj = self.adjoint_parts()?;
-        let mut y = vec![0.0_f64; total];
-        for (g, wgt) in adj.within_group.iter().enumerate().take(self.n_groups) {
-            let s = g * dof_g;
-            let e = s + dof_g;
-            matvec_within(wgt, adj.compact[g].as_ref(), &x[s..e], &mut y[s..e]);
+        y.fill(0.0);
+        let (nc, ng) = (self.n_cells, self.n_groups);
+        self.scalar_flux_all_into(x, phi_scratch);
+        for (i, &vol) in self.cell_volumes.iter().enumerate() {
+            let base = i * ng;
+            let mut fiss_rate = 0.0_f64;
+            for g_src in 0..ng {
+                fiss_rate += self.nu_sig_f[base + g_src] * phi_scratch[g_src * nc + i];
+            }
+            fiss_rate *= vol;
+            if fiss_rate != 0.0 {
+                for g_dst in 0..ng {
+                    let c = self.chi[base + g_dst];
+                    if c != 0.0 {
+                        self.add_source_at(y, g_dst * dof_g, i, c * fiss_rate);
+                    }
+                }
+            }
         }
-        if !adj.scat_flat.other.is_empty() {
-            let phi = self.scalar_flux_all(x);
-            self.add_flat_scatter(&adj.scat_flat, &phi, -1.0, &mut y);
-        }
-        Ok(y)
+        Ok(())
     }
 
     /// Evaluates `y = F * x` (total fission production source).
@@ -948,33 +1133,46 @@ impl MultiGroupOperator {
     /// # Errors
     /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
     pub fn apply_f(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        let total = self.total_dof();
+        let mut y = vec![0.0_f64; total];
+        let mut phi_scratch = Vec::new();
+        self.apply_f_into(x, &mut phi_scratch, &mut y)?;
+        Ok(y)
+    }
+
+    pub(crate) fn apply_f_transpose_into(
+        &self,
+        x: &[f64],
+        phi_scratch: &mut Vec<f64>,
+        y: &mut [f64],
+    ) -> Result<(), SolverErr> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
-        if x.len() != total {
+        if x.len() != total || y.len() != total {
             return Err(SolverErr::InvalidInput(
-                "apply_f vector length mismatch".to_string(),
+                "apply_f_transpose vector length mismatch".to_string(),
             ));
         }
-        let mut y = vec![0.0_f64; total];
+        y.fill(0.0);
         let (nc, ng) = (self.n_cells, self.n_groups);
-        let phi = self.scalar_flux_all(x);
+        self.scalar_flux_all_into(x, phi_scratch);
         for (i, &vol) in self.cell_volumes.iter().enumerate() {
             let base = i * ng;
-            let mut fiss_rate = 0.0_f64;
-            for g_src in 0..ng {
-                fiss_rate += self.nu_sig_f[base + g_src] * phi[g_src * nc + i];
+            let mut adj_fiss = 0.0_f64;
+            for g_dst in 0..ng {
+                adj_fiss += self.chi[base + g_dst] * phi_scratch[g_dst * nc + i];
             }
-            fiss_rate *= vol;
-            if fiss_rate != 0.0 {
-                for g_dst in 0..ng {
-                    let c = self.chi[base + g_dst];
-                    if c != 0.0 {
-                        self.add_source_at(&mut y, g_dst * dof_g, i, c * fiss_rate);
+            adj_fiss *= vol;
+            if adj_fiss != 0.0 {
+                for g_src in 0..ng {
+                    let nsf = self.nu_sig_f[base + g_src];
+                    if nsf != 0.0 {
+                        self.add_source_at(y, g_src * dof_g, i, nsf * adj_fiss);
                     }
                 }
             }
         }
-        Ok(y)
+        Ok(())
     }
 
     /// Evaluates `y = F^T * x` (exact transposed fission source).
@@ -982,32 +1180,10 @@ impl MultiGroupOperator {
     /// # Errors
     /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
     pub fn apply_f_transpose(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
-        let dof_g = self.dof_per_group();
         let total = self.total_dof();
-        if x.len() != total {
-            return Err(SolverErr::InvalidInput(
-                "apply_f_transpose vector length mismatch".to_string(),
-            ));
-        }
         let mut y = vec![0.0_f64; total];
-        let (nc, ng) = (self.n_cells, self.n_groups);
-        let phi = self.scalar_flux_all(x);
-        for (i, &vol) in self.cell_volumes.iter().enumerate() {
-            let base = i * ng;
-            let mut adj_fiss = 0.0_f64;
-            for g_dst in 0..ng {
-                adj_fiss += self.chi[base + g_dst] * phi[g_dst * nc + i];
-            }
-            adj_fiss *= vol;
-            if adj_fiss != 0.0 {
-                for g_src in 0..ng {
-                    let nsf = self.nu_sig_f[base + g_src];
-                    if nsf != 0.0 {
-                        self.add_source_at(&mut y, g_src * dof_g, i, nsf * adj_fiss);
-                    }
-                }
-            }
-        }
+        let mut phi_scratch = Vec::new();
+        self.apply_f_transpose_into(x, &mut phi_scratch, &mut y)?;
         Ok(y)
     }
 
@@ -1297,28 +1473,88 @@ impl MultiGroupOperator {
         self.apply_v_inv_with_volumes(&self.cell_volumes, true, x)
     }
 
-    fn accumulate_in_scatter_rhs(
+    fn accumulate_in_scatter_rhs_cell_cache(
         &self,
         flat: &FlatScatter,
         g: usize,
-        x: &[f64],
+        phi0_cell: &[f64],
         group_rhs: &mut [f64],
     ) {
         if flat.other.is_empty() {
             return;
         }
-        for (i, &vol) in self.cell_volumes.iter().enumerate() {
-            let (others, vals) = flat.row(i, g, self.n_groups);
-            if others.is_empty() {
-                continue;
+        let ng = self.n_groups;
+        let per_cell = self.dof_per_group() / self.n_cells.max(1);
+        let is_sp3 = self.mode == TransportMode::TransportSp3;
+        // One cell block: the per-cell sums and source writes of the serial loop (bitwise the same
+        // result for any block split; `add_source_at` semantics with the block-local index).
+        let block = |i0: usize, rhs: &mut [f64]| {
+            let n_loc = rhs.len() / per_cell;
+            for (loc, &vol) in self.cell_volumes[i0..i0 + n_loc].iter().enumerate() {
+                let i = i0 + loc;
+                let (others, vals) = flat.row(i, g, ng);
+                if others.is_empty() {
+                    continue;
+                }
+                let phi_i = &phi0_cell[i * ng..(i + 1) * ng];
+                let mut in_scat = 0.0_f64;
+                for (&other, &v) in others.iter().zip(vals) {
+                    in_scat += v * phi_i[u32_to_usize(other)];
+                }
+                if in_scat != 0.0 {
+                    let q = vol * in_scat;
+                    if is_sp3 {
+                        rhs[2 * loc] += q;
+                        rhs[2 * loc + 1] += -2.0 * q;
+                    } else {
+                        rhs[loc] += q;
+                    }
+                }
             }
-            let mut in_scat = 0.0_f64;
-            for (&other, &v) in others.iter().zip(vals) {
-                in_scat += v * self.scalar_flux_at(x, u32_to_usize(other), i);
+        };
+        let n = self.n_cells * per_cell;
+        if self.n_cells >= PAR_CELL_THRESHOLD {
+            group_rhs[..n]
+                .par_chunks_mut(SWEEP_CELL_BLOCK * per_cell)
+                .enumerate()
+                .for_each(|(b, rhs)| block(b * SWEEP_CELL_BLOCK, rhs));
+        } else {
+            block(0, &mut group_rhs[..n]);
+        }
+    }
+
+    fn update_phi0_cell_group(&self, x_g: &[f64], g: usize, phi0_cell: &mut [f64]) {
+        let ng = self.n_groups;
+        let is_sp3 = self.mode == TransportMode::TransportSp3;
+        let block = |x: &[f64], phi: &mut [f64]| {
+            if is_sp3 {
+                let (pairs, _) = x.as_chunks::<2>();
+                for (i, p) in pairs.iter().enumerate() {
+                    phi[i * ng + g] = p[0] - 2.0 * p[1];
+                }
+            } else {
+                for (i, &v) in x.iter().enumerate() {
+                    phi[i * ng + g] = v;
+                }
             }
-            if in_scat != 0.0 {
-                self.add_source_at(group_rhs, 0, i, vol * in_scat);
-            }
+        };
+        let per_cell = if is_sp3 { 2 } else { 1 };
+        let n_cells = x_g.len() / per_cell;
+        if n_cells >= PAR_CELL_THRESHOLD {
+            phi0_cell[..n_cells * ng]
+                .par_chunks_mut(SWEEP_CELL_BLOCK * ng)
+                .zip(x_g.par_chunks(SWEEP_CELL_BLOCK * per_cell))
+                .for_each(|(phi, x)| block(x, phi));
+        } else {
+            block(x_g, phi0_cell);
+        }
+    }
+
+    fn init_phi0_cell_all(&self, x: &[f64], phi0_cell: &mut [f64]) {
+        let dof_g = self.dof_per_group();
+        for g in 0..self.n_groups {
+            let g_off = g * dof_g;
+            self.update_phi0_cell_group(&x[g_off..g_off + dof_g], g, phi0_cell);
         }
     }
 
@@ -1352,16 +1588,11 @@ impl MultiGroupOperator {
         })
     }
 
-    fn solve_group_sweep(
+    fn validate_group_sweep_inputs(
         &self,
-        adjoint: bool,
         rhs: &[f64],
-        inner_cfg: (f64, bool, usize),
-        x_init: Option<&[f64]>,
-        mut prof: Option<&mut EigenProfile>,
-    ) -> Result<Vec<f64>, SolverErr> {
-        let (inner_tol, allow_upscatter, max_inner) = inner_cfg;
-        let dof_g = self.dof_per_group();
+        allow_upscatter: bool,
+    ) -> Result<f64, SolverErr> {
         let total = self.total_dof();
         if rhs.len() != total {
             return Err(SolverErr::InvalidInput(
@@ -1373,23 +1604,47 @@ impl MultiGroupOperator {
                 "nonzero thermal upscatter present while allow_upscatter=false".to_string(),
             ));
         }
-
         let b_norm = dot(rhs, rhs).sqrt();
         if !b_norm.is_finite() {
             return Err(SolverErr::InvalidInput(
                 "group sweep rhs contains non-finite value".to_string(),
             ));
         }
+        Ok(b_norm)
+    }
+
+    pub(crate) fn solve_group_sweep_into(
+        &self,
+        adjoint: bool,
+        rhs: &[f64],
+        inner_cfg: (f64, bool, usize),
+        x_init: Option<&[f64]>,
+        ws: &mut GroupSweepWorkspace,
+        mut prof: Option<&mut EigenProfile>,
+    ) -> Result<(), SolverErr> {
+        let (inner_tol, allow_upscatter, max_inner) = inner_cfg;
+        let dof_g = self.dof_per_group();
+        let total = self.total_dof();
+        let b_norm = self.validate_group_sweep_inputs(rhs, allow_upscatter)?;
+        ws.ensure(total, dof_g, self.n_cells, self.n_groups);
         if b_norm == 0.0 {
-            return Ok(vec![0.0_f64; total]);
+            ws.x.fill(0.0);
+            return Ok(());
         }
 
-        let mut x = match x_init {
-            Some(init) if init.len() == total => init.to_vec(),
-            _ => vec![0.0_f64; total],
+        let has_init = match x_init {
+            Some(init) if init.len() == total => {
+                ws.x.copy_from_slice(init);
+                if allow_upscatter {
+                    self.init_phi0_cell_all(&ws.x, &mut ws.phi0_cell);
+                }
+                true
+            }
+            _ => {
+                ws.x.fill(0.0);
+                false
+            }
         };
-        let mut group_rhs = vec![0.0_f64; dof_g];
-        let mut pcg_ws = PcgWorkspace::default();
         let flat = if adjoint {
             &self.adjoint_parts()?.scat_flat
         } else {
@@ -1407,9 +1662,6 @@ impl MultiGroupOperator {
             if let Some(p) = prof.as_deref_mut() {
                 p.group_sweeps = p.group_sweeps.saturating_add(1);
             }
-            let mut max_delta = 0.0_f64;
-            let mut max_norm = 0.0_f64;
-
             for step in 0..self.n_groups {
                 let g = if adjoint {
                     reverse_group_index(self.n_groups, step)
@@ -1417,74 +1669,73 @@ impl MultiGroupOperator {
                     step
                 };
                 let g_off = g * dof_g;
-                group_rhs.copy_from_slice(&rhs[g_off..g_off + dof_g]);
-
+                ws.group_rhs.copy_from_slice(&rhs[g_off..g_off + dof_g]);
                 let t_sc = prof.as_ref().map(|_| Instant::now());
-                self.accumulate_in_scatter_rhs(flat, g, &x, &mut group_rhs);
+                self.accumulate_in_scatter_rhs_cell_cache(
+                    flat,
+                    g,
+                    &ws.phi0_cell,
+                    &mut ws.group_rhs,
+                );
                 if let (Some(p), Some(s)) = (prof.as_deref_mut(), t_sc) {
                     p.scatter_rhs_ns = p.scatter_rhs_ns.saturating_add(elapsed_ns(s));
                 }
-
                 let (op_g, compact_g, prec_g) = self.group_system(adjoint, g)?;
                 let kprof = prof.as_deref_mut().map(|p| &mut p.krylov);
-                let group_x0 = if x_init.is_some() || sweep > 0 {
-                    Some(&x[g_off..g_off + dof_g])
-                } else {
-                    None
-                };
-                let (sol_g, _) = solve_within_with_precond(
+                let use_x_init = has_init || sweep > 0;
+                solve_within_with_precond_into_slice(
                     op_g,
                     compact_g,
                     prec_g,
-                    &group_rhs,
-                    group_x0,
+                    &ws.group_rhs,
+                    &mut ws.x[g_off..g_off + dof_g],
+                    use_x_init,
                     within_tol,
                     max_inner,
-                    &mut pcg_ws,
+                    &mut ws.pcg_ws,
                     kprof,
                 )?;
-                let x_g = &mut x[g_off..g_off + dof_g];
-                if allow_upscatter {
-                    for (&sk, &xk) in sol_g.iter().zip(x_g.iter()) {
-                        let d = (sk - xk).abs();
-                        if d > max_delta {
-                            max_delta = d;
-                        }
-                        let ax = sk.abs();
-                        if ax > max_norm {
-                            max_norm = ax;
-                        }
-                    }
+                if step + 1 < self.n_groups || allow_upscatter {
+                    self.update_phi0_cell_group(&ws.x[g_off..g_off + dof_g], g, &mut ws.phi0_cell);
                 }
-                x_g.copy_from_slice(&sol_g);
             }
-
             if !allow_upscatter {
-                return Ok(x);
+                return Ok(());
             }
-            if max_delta <= upscat_tol * max_norm.max(1.0) {
-                let res_vec = if adjoint {
-                    self.apply_m_transpose(&x)?
-                } else {
-                    self.apply_m(&x)?
-                };
-                let res_norm = rhs
-                    .iter()
-                    .zip(&res_vec)
-                    .map(|(bi, yi)| (bi - yi).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
-                if b_norm == 0.0 || res_norm <= upscat_tol * 4.0 * b_norm {
-                    return Ok(x);
-                }
+            if ws.res_buf.len() != total {
+                ws.res_buf.resize(total, 0.0);
             }
-            if sweep + 1 == max_sweeps {
-                return Err(SolverErr::NonConverged(
-                    "upscatter Gauss-Seidel sweep did not converge".to_string(),
-                ));
+            if adjoint {
+                self.apply_m_transpose_into(&ws.x, &mut ws.phi_scratch, &mut ws.res_buf)?;
+            } else {
+                self.apply_m_into(&ws.x, &mut ws.phi_scratch, &mut ws.res_buf)?;
+            }
+            let res_norm = rhs
+                .iter()
+                .zip(&ws.res_buf)
+                .map(|(bi, yi)| (bi - yi).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if b_norm == 0.0 || res_norm <= upscat_tol * 4.0 * b_norm {
+                return Ok(());
             }
         }
-        Ok(x)
+        Err(SolverErr::NonConverged(
+            "upscatter Gauss-Seidel sweep did not converge".to_string(),
+        ))
+    }
+
+    fn solve_group_sweep(
+        &self,
+        adjoint: bool,
+        rhs: &[f64],
+        inner_cfg: (f64, bool, usize),
+        x_init: Option<&[f64]>,
+        prof: Option<&mut EigenProfile>,
+    ) -> Result<Vec<f64>, SolverErr> {
+        let mut ws = GroupSweepWorkspace::default();
+        self.solve_group_sweep_into(adjoint, rhs, inner_cfg, x_init, &mut ws, prof)?;
+        Ok(ws.x)
     }
 
     /// Applies `M^{-1} rhs` via forward Gauss-Seidel group sweep (`g = 0 .. G-1`).
@@ -1669,6 +1920,10 @@ impl MultiGroupOperator {
             _ => vec![0.0_f64; total],
         };
         let mut group_rhs = vec![0.0_f64; dof_g];
+        let mut phi0_cell = vec![0.0_f64; self.n_cells * ng];
+        if x_init.is_some() && allow_upscatter {
+            self.init_phi0_cell_all(&x, &mut phi0_cell);
+        }
         let mut pcg_ws = PcgWorkspace::default();
         let upscat_tol = inner_tol.min(1.0e-8);
         let within_tol = if allow_upscatter {
@@ -1677,32 +1932,44 @@ impl MultiGroupOperator {
             inner_tol
         };
         let max_sweeps = if allow_upscatter { 300 } else { 1 };
-        for _sweep in 0..max_sweeps {
+        let mut prev_g = vec![0.0_f64; if allow_upscatter { dof_g } else { 0 }];
+        for sweep in 0..max_sweeps {
             let mut max_delta = 0.0_f64;
             let mut max_norm = 0.0_f64;
             for g in 0..ng {
                 let g_off = g * dof_g;
                 group_rhs.copy_from_slice(&rhs[g_off..g_off + dof_g]);
-                self.accumulate_in_scatter_rhs(&self.scat_flat, g, &x, &mut group_rhs);
-                let (sol_g, _) = solve_within_with_precond(
+                self.accumulate_in_scatter_rhs_cell_cache(
+                    &self.scat_flat,
+                    g,
+                    &phi0_cell,
+                    &mut group_rhs,
+                );
+                if allow_upscatter {
+                    prev_g.copy_from_slice(&x[g_off..g_off + dof_g]);
+                }
+                solve_within_with_precond_into_slice(
                     &precond.within_group[g],
                     precond.compact[g].as_ref(),
                     &precond.preconds[g],
                     &group_rhs,
-                    None,
+                    &mut x[g_off..g_off + dof_g],
+                    allow_upscatter && sweep > 0,
                     within_tol,
                     max_inner,
                     &mut pcg_ws,
                     None,
                 )?;
-                let x_g = &mut x[g_off..g_off + dof_g];
+                let x_g = &x[g_off..g_off + dof_g];
                 if allow_upscatter {
-                    for (&sk, &xk) in sol_g.iter().zip(x_g.iter()) {
+                    for (&sk, &xk) in x_g.iter().zip(prev_g.iter()) {
                         max_delta = max_delta.max((sk - xk).abs());
                         max_norm = max_norm.max(sk.abs());
                     }
                 }
-                x_g.copy_from_slice(&sol_g);
+                if g + 1 < ng || allow_upscatter {
+                    self.update_phi0_cell_group(x_g, g, &mut phi0_cell);
+                }
             }
             if !allow_upscatter || max_delta <= upscat_tol * max_norm.max(1.0) {
                 return Ok(x);
@@ -1778,6 +2045,35 @@ type WielandtInitState = (Vec<f64>, Vec<f64>, f64, f64, f64, usize);
 /// Paired eigenvalue solution and detailed profiling counters.
 pub type ProfiledEigen = (EigenSolution, EigenProfile);
 
+#[derive(Default)]
+struct WielandtWorkspace {
+    sweep_ws: GroupSweepWorkspace,
+    gmres_ws: GmresWorkspace,
+    phi_scratch: Vec<f64>,
+    fv_buf: Vec<f64>,
+    rhs: Vec<f64>,
+    phi_t: Vec<f64>,
+    q_t: Vec<f64>,
+    phi_next: Vec<f64>,
+    q_next: Vec<f64>,
+}
+
+impl WielandtWorkspace {
+    fn new(n: usize) -> Self {
+        Self {
+            sweep_ws: GroupSweepWorkspace::default(),
+            gmres_ws: GmresWorkspace::default(),
+            phi_scratch: Vec::new(),
+            fv_buf: vec![0.0_f64; n],
+            rhs: vec![0.0_f64; n],
+            phi_t: vec![0.0_f64; n],
+            q_t: vec![0.0_f64; n],
+            phi_next: vec![0.0_f64; n],
+            q_next: vec![0.0_f64; n],
+        }
+    }
+}
+
 impl FvmNeutronicsSolver {
     /// Constructs a new `FvmNeutronicsSolver` with transport `mode` and solver `config`.
     #[must_use]
@@ -1785,15 +2081,17 @@ impl FvmNeutronicsSolver {
         Self { mode, config }
     }
 
-    fn apply_loss(
+    fn apply_loss_into(
         op: &MultiGroupOperator,
         adjoint: bool,
         x: &[f64],
-    ) -> Result<Vec<f64>, SolverErr> {
+        phi_scratch: &mut Vec<f64>,
+        y: &mut [f64],
+    ) -> Result<(), SolverErr> {
         if adjoint {
-            op.apply_m_transpose(x)
+            op.apply_m_transpose_into(x, phi_scratch, y)
         } else {
-            op.apply_m(x)
+            op.apply_m_into(x, phi_scratch, y)
         }
     }
 
@@ -1809,18 +2107,34 @@ impl FvmNeutronicsSolver {
         }
     }
 
-    fn apply_loss_timed(
+    fn apply_fiss_into(
         op: &MultiGroupOperator,
         adjoint: bool,
         x: &[f64],
+        phi_scratch: &mut Vec<f64>,
+        y: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        if adjoint {
+            op.apply_f_transpose_into(x, phi_scratch, y)
+        } else {
+            op.apply_f_into(x, phi_scratch, y)
+        }
+    }
+
+    fn apply_loss_timed_into(
+        op: &MultiGroupOperator,
+        adjoint: bool,
+        x: &[f64],
+        phi_scratch: &mut Vec<f64>,
+        y: &mut [f64],
         prof: &mut Option<&mut EigenProfile>,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<(), SolverErr> {
         let t0 = prof.as_ref().map(|_| Instant::now());
-        let out = Self::apply_loss(op, adjoint, x)?;
+        Self::apply_loss_into(op, adjoint, x, phi_scratch, y)?;
         if let (Some(p), Some(s)) = (prof.as_deref_mut(), t0) {
             p.apply_loss_ns = p.apply_loss_ns.saturating_add(elapsed_ns(s));
         }
-        Ok(out)
+        Ok(())
     }
 
     fn apply_fiss_timed(
@@ -1835,6 +2149,22 @@ impl FvmNeutronicsSolver {
             p.apply_fiss_ns = p.apply_fiss_ns.saturating_add(elapsed_ns(s));
         }
         Ok(out)
+    }
+
+    fn apply_fiss_timed_into(
+        op: &MultiGroupOperator,
+        adjoint: bool,
+        x: &[f64],
+        phi_scratch: &mut Vec<f64>,
+        y: &mut [f64],
+        prof: &mut Option<&mut EigenProfile>,
+    ) -> Result<(), SolverErr> {
+        let t0 = prof.as_ref().map(|_| Instant::now());
+        Self::apply_fiss_into(op, adjoint, x, phi_scratch, y)?;
+        if let (Some(p), Some(s)) = (prof.as_deref_mut(), t0) {
+            p.apply_fiss_ns = p.apply_fiss_ns.saturating_add(elapsed_ns(s));
+        }
+        Ok(())
     }
 
     fn solve_loss_inv(
@@ -1859,6 +2189,34 @@ impl FvmNeutronicsSolver {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal zero-allocation group sweep wrapper"
+    )]
+    fn solve_loss_inv_into(
+        &self,
+        op: &MultiGroupOperator,
+        adjoint: bool,
+        rhs: &[f64],
+        inner_tol: f64,
+        x_init: Option<&[f64]>,
+        ws: &mut GroupSweepWorkspace,
+        prof: Option<&mut EigenProfile>,
+    ) -> Result<(), SolverErr> {
+        op.solve_group_sweep_into(
+            adjoint,
+            rhs,
+            (
+                inner_tol,
+                self.config.allow_upscatter,
+                self.config.max_inner,
+            ),
+            x_init,
+            ws,
+            prof,
+        )
+    }
+
     fn eigen_residual(
         op: &MultiGroupOperator,
         adjoint: bool,
@@ -1866,9 +2224,39 @@ impl FvmNeutronicsSolver {
         phi: &[f64],
         prof: &mut Option<&mut EigenProfile>,
     ) -> Result<f64, SolverErr> {
-        let m_phi = Self::apply_loss_timed(op, adjoint, phi, prof)?;
-        let f_phi = Self::apply_fiss_timed(op, adjoint, phi, prof)?;
-        let f_norm = dot(&f_phi, &f_phi).sqrt();
+        let n = op.total_dof();
+        let mut m_phi = vec![0.0_f64; n];
+        let mut f_phi = vec![0.0_f64; n];
+        let mut phi_scratch = Vec::new();
+        Self::eigen_residual_ws(
+            op,
+            adjoint,
+            keff,
+            phi,
+            &mut phi_scratch,
+            &mut m_phi,
+            &mut f_phi,
+            prof,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal zero-allocation residual helper"
+    )]
+    fn eigen_residual_ws(
+        op: &MultiGroupOperator,
+        adjoint: bool,
+        keff: f64,
+        phi: &[f64],
+        phi_scratch: &mut Vec<f64>,
+        m_phi: &mut [f64],
+        f_phi: &mut [f64],
+        prof: &mut Option<&mut EigenProfile>,
+    ) -> Result<f64, SolverErr> {
+        Self::apply_loss_timed_into(op, adjoint, phi, phi_scratch, m_phi, prof)?;
+        Self::apply_fiss_timed_into(op, adjoint, phi, phi_scratch, f_phi, prof)?;
+        let f_norm = dot(f_phi, f_phi).sqrt();
         if f_norm <= 1.0e-30 {
             return Err(SolverErr::NonConverged(
                 "fission source F * Phi vanished".to_string(),
@@ -1877,7 +2265,7 @@ impl FvmNeutronicsSolver {
         let inv_k = 1.0 / keff;
         let res_sq: f64 = m_phi
             .iter()
-            .zip(&f_phi)
+            .zip(f_phi.iter())
             .map(|(mi, fi)| (mi - inv_k * fi).powi(2))
             .sum();
         Ok(res_sq.sqrt() / f_norm)
@@ -1922,14 +2310,89 @@ impl FvmNeutronicsSolver {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal shifted-GMRES attempt helper using shared workspace"
+    )]
+    fn run_shifted_gmres_attempt(
+        &self,
+        op: &MultiGroupOperator,
+        adjoint: bool,
+        inv_ks: f64,
+        inner_tol: f64,
+        attempt: usize,
+        phi: &[f64],
+        ws: &mut WielandtWorkspace,
+        prof: &mut Option<&mut EigenProfile>,
+    ) -> Result<usize, SolverErr> {
+        let n = op.total_dof();
+        let prof_cell = prof.as_deref_mut().map(RefCell::new);
+        let mat_cell = RefCell::new((&mut ws.phi_scratch, &mut ws.fv_buf));
+        let sweep_cell = RefCell::new(&mut ws.sweep_ws);
+        let apply_shifted = |v: &[f64], out: &mut [f64]| -> Result<(), SolverErr> {
+            let mut mc = mat_cell.try_borrow_mut().map_err(|_| {
+                SolverErr::NonConverged("reentrant shifted matvec borrow".to_string())
+            })?;
+            let (phi_scr, fv_buf) = &mut *mc;
+            if let Some(cell) = prof_cell.as_ref() {
+                let mut p = cell
+                    .try_borrow_mut()
+                    .map_err(|_| SolverErr::NonConverged("reentrant profile borrow".to_string()))?;
+                let mut opt = Some(&mut **p);
+                Self::apply_loss_timed_into(op, adjoint, v, phi_scr, out, &mut opt)?;
+                Self::apply_fiss_timed_into(op, adjoint, v, phi_scr, fv_buf, &mut opt)?;
+            } else {
+                Self::apply_loss_into(op, adjoint, v, phi_scr, out)?;
+                Self::apply_fiss_into(op, adjoint, v, phi_scr, fv_buf)?;
+            }
+            for (o, &f) in out.iter_mut().zip(fv_buf.iter()) {
+                *o -= inv_ks * f;
+            }
+            Ok(())
+        };
+        let apply_prec = |r: &[f64], out: &mut [f64]| -> Result<(), SolverErr> {
+            let inner_p = if attempt == 0 {
+                (0.5 * inner_tol.sqrt()).clamp(5.0e-3, 2.0e-2)
+            } else {
+                (inner_tol * 0.1).clamp(1.0e-13, 1.0e-5)
+            };
+            let mut sw = sweep_cell
+                .try_borrow_mut()
+                .map_err(|_| SolverErr::NonConverged("reentrant sweep borrow".to_string()))?;
+            if let Some(cell) = prof_cell.as_ref() {
+                let mut p = cell
+                    .try_borrow_mut()
+                    .map_err(|_| SolverErr::NonConverged("reentrant profile borrow".to_string()))?;
+                self.solve_loss_inv_into(op, adjoint, r, inner_p, None, *sw, Some(&mut **p))?;
+            } else {
+                self.solve_loss_inv_into(op, adjoint, r, inner_p, None, *sw, None)?;
+            }
+            out.copy_from_slice(&sw.x[..n]);
+            Ok(())
+        };
+        gmres_matrix_free_ws(
+            n,
+            apply_shifted,
+            apply_prec,
+            &ws.rhs[..n],
+            &mut ws.phi_t[..n],
+            Some(phi),
+            self.config.gmres_restart,
+            inner_tol,
+            8,
+            &mut ws.gmres_ws,
+        )
+    }
+
     fn wielandt_shifted_step(
         &self,
         op: &MultiGroupOperator,
         adjoint: bool,
         k_cfg: (f64, f64, f64),
         pq: (&[f64], &[f64]),
+        ws: &mut WielandtWorkspace,
         mut prof: Option<&mut EigenProfile>,
-    ) -> Result<(f64, Vec<f64>, Vec<f64>), SolverErr> {
+    ) -> Result<f64, SolverErr> {
         let (k, k_prev, inner_tol) = k_cfg;
         let (phi, q) = pq;
         let n = op.total_dof();
@@ -1947,76 +2410,37 @@ impl FvmNeutronicsSolver {
             }
             let inv_k = 1.0 / k;
             let inv_ks = 1.0 / k_s;
-            let rhs: Vec<f64> = q.iter().map(|&qi| (inv_k - inv_ks) * qi).collect();
+            for (dst, &qi) in ws.rhs[..n].iter_mut().zip(q.iter()) {
+                *dst = (inv_k - inv_ks) * qi;
+            }
             let t_gm = prof.as_ref().map(|_| Instant::now());
-            let gm_res = {
-                let prof_cell = prof.as_deref_mut().map(RefCell::new);
-                let apply_shifted = |v: &[f64]| -> Result<Vec<f64>, SolverErr> {
-                    let (mv, fv) = if let Some(cell) = prof_cell.as_ref() {
-                        let mut p = cell.borrow_mut();
-                        let mut opt = Some(&mut **p);
-                        (
-                            Self::apply_loss_timed(op, adjoint, v, &mut opt)?,
-                            Self::apply_fiss_timed(op, adjoint, v, &mut opt)?,
-                        )
-                    } else {
-                        (
-                            Self::apply_loss(op, adjoint, v)?,
-                            Self::apply_fiss(op, adjoint, v)?,
-                        )
-                    };
-                    let mut out = mv;
-                    for (o, &f) in out.iter_mut().zip(&fv) {
-                        *o -= inv_ks * f;
-                    }
-                    Ok(out)
-                };
-                let apply_prec = |r: &[f64]| -> Result<Vec<f64>, SolverErr> {
-                    // Flexible GMRES applies the exact shifted operator to every preconditioned
-                    // vector, so the inner group-sweep accuracy only affects the GMRES iteration
-                    // count, never the attainable accuracy. Measured on the fine Hex-Z case, a
-                    // 5e-3 floor (was 1e-4) cuts inner PCG work ~32 % with no increase in GMRES or
-                    // outer iterations; the backoff path below keeps the strict tolerance.
-                    let inner_p = if attempt == 0 {
-                        (0.5 * inner_tol.sqrt()).clamp(5.0e-3, 2.0e-2)
-                    } else {
-                        (inner_tol * 0.1).clamp(1.0e-13, 1.0e-5)
-                    };
-                    if let Some(cell) = prof_cell.as_ref() {
-                        let mut p = cell.borrow_mut();
-                        self.solve_loss_inv(op, adjoint, r, inner_p, None, Some(&mut **p))
-                    } else {
-                        self.solve_loss_inv(op, adjoint, r, inner_p, None, None)
-                    }
-                };
-                gmres_matrix_free(
-                    n,
-                    apply_shifted,
-                    apply_prec,
-                    &rhs,
-                    Some(phi),
-                    self.config.gmres_restart,
-                    inner_tol,
-                    8,
-                )
-            };
+            let gm_res = self.run_shifted_gmres_attempt(
+                op, adjoint, inv_ks, inner_tol, attempt, phi, ws, &mut prof,
+            );
             if let (Some(p), Some(start)) = (prof.as_deref_mut(), t_gm) {
                 p.gmres_ns = p.gmres_ns.saturating_add(elapsed_ns(start));
             }
             match gm_res {
-                Ok((phi_t, gm_iters)) => {
+                Ok(gm_iters) => {
                     if let Some(p) = prof.as_deref_mut() {
                         p.gmres_iters = p
                             .gmres_iters
                             .saturating_add(u64::try_from(gm_iters).unwrap_or(0));
                     }
-                    let q_t = Self::apply_fiss_timed(op, adjoint, &phi_t, &mut prof)?;
+                    Self::apply_fiss_timed_into(
+                        op,
+                        adjoint,
+                        &ws.phi_t[..n],
+                        &mut ws.phi_scratch,
+                        &mut ws.q_t[..n],
+                        &mut prof,
+                    )?;
                     let qq = dot(q, q);
-                    let qq_t = dot(q, &q_t);
+                    let qq_t = dot(q, &ws.q_t[..n]);
                     if qq_t > 0.0 && qq_t.is_finite() {
                         let inv_k_new = inv_ks + (inv_k - inv_ks) * (qq / qq_t);
                         if inv_k_new > 0.0 && inv_k_new.is_finite() {
-                            return Ok((1.0 / inv_k_new, phi_t, q_t));
+                            return Ok(1.0 / inv_k_new);
                         }
                     }
                 }
@@ -2029,18 +2453,33 @@ impl FvmNeutronicsSolver {
         if let Some(p) = prof.as_deref_mut() {
             p.shift_backoffs = p.shift_backoffs.saturating_add(1);
         }
-        let phi_t =
-            self.solve_loss_inv(op, adjoint, q, inner_tol, Some(phi), prof.as_deref_mut())?;
-        let q_t = Self::apply_fiss_timed(op, adjoint, &phi_t, &mut prof)?;
+        self.solve_loss_inv_into(
+            op,
+            adjoint,
+            q,
+            inner_tol,
+            Some(phi),
+            &mut ws.sweep_ws,
+            prof.as_deref_mut(),
+        )?;
+        ws.phi_t[..n].copy_from_slice(&ws.sweep_ws.x[..n]);
+        Self::apply_fiss_timed_into(
+            op,
+            adjoint,
+            &ws.phi_t[..n],
+            &mut ws.phi_scratch,
+            &mut ws.q_t[..n],
+            &mut prof,
+        )?;
         let qq = dot(q, q);
-        let qq_t = dot(q, &q_t);
+        let qq_t = dot(q, &ws.q_t[..n]);
         if qq_t <= 0.0 || !qq_t.is_finite() {
             return Err(SolverErr::NonConverged(
                 "Wielandt dynamic shift backoff and unshifted fallback failed to restore <q, F phi_tilde> > 0"
                     .to_string(),
             ));
         }
-        Ok((qq_t / qq, phi_t, q_t))
+        Ok(qq_t / qq)
     }
 
     fn init_flat_fission_guess(
@@ -2099,7 +2538,8 @@ impl FvmNeutronicsSolver {
                 for v in &mut q {
                     *v /= q_norm;
                 }
-                let m_phi = Self::apply_loss_timed(op, adjoint, &phi, prof)?;
+                let mut m_phi = vec![0.0_f64; n];
+                Self::apply_loss_timed_into(op, adjoint, &phi, &mut Vec::new(), &mut m_phi, prof)?;
                 let inv_k0 = 1.0 / k0;
                 let res_k0: f64 = m_phi
                     .iter()
@@ -2121,6 +2561,87 @@ impl FvmNeutronicsSolver {
         Ok((phi, q, 1.0, 1.0, 1.0, usize::MAX))
     }
 
+    fn wielandt_warmup_step(
+        &self,
+        op: &MultiGroupOperator,
+        adjoint: bool,
+        inner_tol: f64,
+        pq: (&[f64], &[f64]),
+        ws: &mut WielandtWorkspace,
+        mut prof: Option<&mut EigenProfile>,
+    ) -> Result<f64, SolverErr> {
+        let (phi, q) = pq;
+        let n = op.total_dof();
+        let t_branch = prof.as_ref().map(|_| Instant::now());
+        self.solve_loss_inv_into(
+            op,
+            adjoint,
+            q,
+            inner_tol,
+            Some(phi),
+            &mut ws.sweep_ws,
+            prof.as_deref_mut(),
+        )?;
+        ws.phi_t[..n].copy_from_slice(&ws.sweep_ws.x[..n]);
+        Self::apply_fiss_timed_into(
+            op,
+            adjoint,
+            &ws.phi_t[..n],
+            &mut ws.phi_scratch,
+            &mut ws.q_t[..n],
+            &mut prof,
+        )?;
+        let qq = dot(q, q);
+        let qq_t = dot(q, &ws.q_t[..n]);
+        if qq_t <= 0.0 || !qq_t.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "non-positive Rayleigh inner product during warmup".to_string(),
+            ));
+        }
+        if let (Some(p), Some(start)) = (prof, t_branch) {
+            p.warm_iters = p.warm_iters.saturating_add(1);
+            p.warm_ns = p.warm_ns.saturating_add(elapsed_ns(start));
+        }
+        Ok(qq_t / qq)
+    }
+
+    fn normalize_wielandt_step(
+        n: usize,
+        phi: &[f64],
+        q: &[f64],
+        ws: &mut WielandtWorkspace,
+    ) -> Result<(f64, f64), SolverErr> {
+        let qt_norm = dot(&ws.q_t[..n], &ws.q_t[..n]).sqrt();
+        if qt_norm <= 1.0e-30 || !qt_norm.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "fission source norm collapsed in Wielandt iteration".to_string(),
+            ));
+        }
+        let inv_qn = 1.0 / qt_norm;
+        let mut phi_max = 1.0e-30_f64;
+        for (dst, &src) in ws.phi_next[..n].iter_mut().zip(&ws.phi_t[..n]) {
+            let v = src * inv_qn;
+            *dst = v;
+            phi_max = phi_max.max(v.abs());
+        }
+        for (dst, &src) in ws.q_next[..n].iter_mut().zip(&ws.q_t[..n]) {
+            *dst = src * inv_qn;
+        }
+        let dphi = ws.phi_next[..n]
+            .iter()
+            .zip(phi)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f64, f64::max)
+            / phi_max;
+        let dq = ws.q_next[..n]
+            .iter()
+            .zip(q)
+            .map(|(&a, &b)| (a - b).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        Ok((dphi, dq))
+    }
+
     fn solve_wielandt(
         &self,
         op: &MultiGroupOperator,
@@ -2133,86 +2654,59 @@ impl FvmNeutronicsSolver {
         let (mut phi, mut q, mut k, mut k_prev, mut outer_rel, warm_cap) =
             Self::init_wielandt_state(op, adjoint, guess, &mut prof)?;
         let warm_limit = self.config.wielandt_warm.min(warm_cap);
+        let n = op.total_dof();
+        let mut ws = WielandtWorkspace::new(n);
 
         for iter in 0..self.config.max_outer {
             if let Some(p) = prof.as_deref_mut() {
                 p.outer_iters = p.outer_iters.saturating_add(1);
             }
             let inner_tol = eisenstat_walker_tol(outer_rel, tol.inner_floor);
-            let t_branch = prof.as_ref().map(|_| Instant::now());
-            let (k_next, phi_tilde, q_tilde) = if iter < warm_limit {
-                let phi_t = self.solve_loss_inv(
+            let k_next = if iter < warm_limit {
+                self.wielandt_warmup_step(
                     op,
                     adjoint,
-                    &q,
                     inner_tol,
-                    Some(&phi),
+                    (&phi, &q),
+                    &mut ws,
                     prof.as_deref_mut(),
-                )?;
-                let q_t = Self::apply_fiss_timed(op, adjoint, &phi_t, &mut prof)?;
-                let qq = dot(&q, &q);
-                let qq_t = dot(&q, &q_t);
-                if qq_t <= 0.0 || !qq_t.is_finite() {
-                    return Err(SolverErr::NonConverged(
-                        "non-positive Rayleigh inner product during warmup".to_string(),
-                    ));
-                }
-                if let (Some(p), Some(start)) = (prof.as_deref_mut(), t_branch) {
-                    p.warm_iters = p.warm_iters.saturating_add(1);
-                    p.warm_ns = p.warm_ns.saturating_add(elapsed_ns(start));
-                }
-                (qq_t / qq, phi_t, q_t)
+                )?
             } else {
-                let step = self.wielandt_shifted_step(
+                let t_branch = prof.as_ref().map(|_| Instant::now());
+                let k_new = self.wielandt_shifted_step(
                     op,
                     adjoint,
                     (k, k_prev, inner_tol),
                     (&phi, &q),
+                    &mut ws,
                     prof.as_deref_mut(),
                 )?;
                 if let (Some(p), Some(start)) = (prof.as_deref_mut(), t_branch) {
                     p.shifted_iters = p.shifted_iters.saturating_add(1);
                     p.shifted_ns = p.shifted_ns.saturating_add(elapsed_ns(start));
                 }
-                step
+                k_new
             };
 
-            let qt_norm = dot(&q_tilde, &q_tilde).sqrt();
-            if qt_norm <= 1.0e-30 || !qt_norm.is_finite() {
-                return Err(SolverErr::NonConverged(
-                    "fission source norm collapsed in Wielandt iteration".to_string(),
-                ));
-            }
-            let phi_next: Vec<f64> = phi_tilde.iter().map(|&v| v / qt_norm).collect();
-            let q_next: Vec<f64> = q_tilde.iter().map(|&v| v / qt_norm).collect();
-
+            let (dphi, dq) = Self::normalize_wielandt_step(n, &phi, &q, &mut ws)?;
             let dk = (k_next - k).abs();
-            let phi_max = phi_next
-                .iter()
-                .map(|v| v.abs())
-                .fold(0.0_f64, f64::max)
-                .max(1.0e-30);
-            let dphi = phi_next
-                .iter()
-                .zip(&phi)
-                .map(|(&a, &b)| (a - b).abs())
-                .fold(0.0_f64, f64::max)
-                / phi_max;
-            let dq = q_next
-                .iter()
-                .zip(&q)
-                .map(|(&a, &b)| (a - b).powi(2))
-                .sum::<f64>()
-                .sqrt();
-
             outer_rel = dq.max(dphi);
             k_prev = k;
             k = k_next;
-            phi = phi_next;
-            q = q_next;
+            std::mem::swap(&mut phi, &mut ws.phi_next);
+            std::mem::swap(&mut q, &mut ws.q_next);
 
             if dk < tol.k_tol && dphi < tol.flux_tol && dq < tol.fiss_tol {
-                let res = Self::eigen_residual(op, adjoint, k, &phi, &mut prof)?;
+                let res = Self::eigen_residual_ws(
+                    op,
+                    adjoint,
+                    k,
+                    &phi,
+                    &mut ws.phi_scratch,
+                    &mut ws.phi_t,
+                    &mut ws.q_t,
+                    &mut prof,
+                )?;
                 if res <= tol.fiss_tol.max(1.0e-12) * 10.0 {
                     Self::canonicalize_sign(op, &mut phi, &mut q);
                     return Ok(EigenSolution {

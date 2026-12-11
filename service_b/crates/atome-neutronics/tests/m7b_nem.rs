@@ -8,7 +8,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "integration test assertions unwrap validated test fixtures"
+    clippy::print_stdout,
+    reason = "integration test assertions unwrap validated test fixtures and print diagnostic summaries"
 )]
 
 use std::f64::consts::PI;
@@ -22,8 +23,8 @@ use atome_mesh::{
 use atome_neutronics::{
     EigenConfig, FvmNeutronicsSolver, NemNode1d, NeutronicsOperator, NodalKrylovSolver,
     TransportMode, TransverseLeakageOrder, TrigonalNemConfig, TrigonalNemSolver,
-    blend_partial_rod_macro_xs, compute_nodal_kinetics_params, solve_two_node_sp3_current,
-    sp3_1d_eigen_modes,
+    blend_partial_rod_macro_xs, compute_nodal_kinetics_params, nem::NodalAxisMode,
+    solve_two_node_sp3_current, sp3_1d_eigen_modes,
 };
 
 fn make_dense_csr(ng: usize, rows: &[Vec<f64>]) -> CsrMatrixF64 {
@@ -643,4 +644,874 @@ fn rod_cusping_blending_produces_smooth_monotonic_worth_curve() {
         ratio_bilin < 0.25 && ratio_bilin <= ratio_vol + 1.0e-6,
         "bilinear rod-cusping differential worth asymmetry={ratio_bilin:.4} vs volume={ratio_vol:.4} (ks_bilin={ks_bilin:?}, ks_vol={ks_vol:?})"
     );
+}
+
+fn eval_hex_assembly_powers(
+    xs: &MacroXsField,
+    flux: &[f64],
+    mesh: &HexZMesh,
+    mode: TransportMode,
+    n_hex: usize,
+) -> Vec<f64> {
+    let nc = mesh.num_cells();
+    let ng = xs.n_groups;
+    let vols = mesh.cell_volumes();
+    let cph = mesh.base_2d().cells_per_hex();
+    let nz = mesh.nz();
+    let mut powers = vec![0.0_f64; n_hex];
+    let dof_g = match mode {
+        TransportMode::TransportSp3 => 2 * nc,
+        TransportMode::DiffusionP1 => nc,
+    };
+    for iz in 0..nz {
+        for (h, power) in powers.iter_mut().enumerate() {
+            for sub in 0..cph {
+                let cell = (iz * n_hex + h) * cph + sub;
+                let mut p_cell = 0.0;
+                for g in 0..ng {
+                    let phi0 = match mode {
+                        TransportMode::TransportSp3 => {
+                            let off = g * dof_g;
+                            flux[off + 2 * cell] - 2.0 * flux[off + 2 * cell + 1]
+                        }
+                        TransportMode::DiffusionP1 => flux[g * dof_g + cell],
+                    };
+                    p_cell += xs.nu_sig_f[cell * ng + g] * phi0;
+                }
+                *power += p_cell * vols[cell];
+            }
+        }
+    }
+    let sum: f64 = powers.iter().sum();
+    let active_cnt = powers.iter().filter(|&&p| p > 0.0).count().max(1);
+    let mean = sum / usize_to_f64(active_cnt);
+    for p in &mut powers {
+        *p /= mean;
+    }
+    powers
+}
+
+fn power_diff_stats(p_test: &[f64], p_ref: &[f64]) -> (f64, f64) {
+    let mut sq = 0.0;
+    let mut max_abs = 0.0_f64;
+    let mut cnt = 0_usize;
+    for (&pt, &pr) in p_test.iter().zip(p_ref.iter()) {
+        if pr > 0.05 {
+            let pct = (pt - pr) / pr * 100.0;
+            max_abs = max_abs.max(pct.abs());
+            sq += pct * pct;
+            cnt += 1;
+        }
+    }
+    (max_abs, (sq / usize_to_f64(cnt.max(1))).sqrt())
+}
+
+fn eval_2d_hex_assembly_powers(
+    xs: &MacroXsField,
+    flux: &[f64],
+    base: &Hex2dMesh,
+    n_hex: usize,
+) -> Vec<f64> {
+    let nc = base.num_cells();
+    let ng = xs.n_groups;
+    let vols = base.cell_volumes();
+    let cph = base.cells_per_hex();
+    let mut powers = vec![0.0_f64; n_hex];
+    for (h, power) in powers.iter_mut().enumerate() {
+        for sub in 0..cph {
+            let cell = h * cph + sub;
+            let mut p_cell = 0.0;
+            for g in 0..ng {
+                let phi0 = flux[g * 2 * nc + 2 * cell] - 2.0 * flux[g * 2 * nc + 2 * cell + 1];
+                p_cell += xs.nu_sig_f[cell * ng + g] * phi0;
+            }
+            *power += p_cell * vols[cell];
+        }
+    }
+    let sum: f64 = powers.iter().sum();
+    let active_cnt = powers.iter().filter(|&&p| p > 0.0).count().max(1);
+    let mean = sum / usize_to_f64(active_cnt);
+    for p in &mut powers {
+        *p /= mean;
+    }
+    powers
+}
+
+fn spx37_materials() -> [GroupMatParams; 4] {
+    [
+        GroupMatParams {
+            sig_t: [0.185, 0.335],
+            sig_t2: [0.265, 0.435],
+            d0: [1.90, 1.08],
+            d2: [0.45, 0.26],
+            nu_sig_f: [0.014, 0.025],
+            chi: [0.94, 0.06],
+            s0: [vec![0.154, 0.0], vec![0.022, 0.300]],
+        },
+        GroupMatParams {
+            sig_t: [0.190, 0.345],
+            sig_t2: [0.270, 0.445],
+            d0: [1.85, 1.05],
+            d2: [0.44, 0.25],
+            nu_sig_f: [0.017, 0.030],
+            chi: [0.94, 0.06],
+            s0: [vec![0.156, 0.0], vec![0.022, 0.304]],
+        },
+        GroupMatParams {
+            sig_t: [0.215, 0.390],
+            sig_t2: [0.305, 0.510],
+            d0: [1.55, 0.90],
+            d2: [0.37, 0.21],
+            nu_sig_f: [0.0018, 0.0030],
+            chi: [0.95, 0.05],
+            s0: [vec![0.182, 0.0], vec![0.024, 0.355]],
+        },
+        GroupMatParams {
+            sig_t: [0.24, 0.48],
+            sig_t2: [0.34, 0.62],
+            d0: [1.35, 0.68],
+            d2: [0.32, 0.16],
+            nu_sig_f: [0.0, 0.0],
+            chi: [0.95, 0.05],
+            s0: [vec![0.185, 0.0], vec![0.015, 0.360]],
+        },
+    ]
+}
+
+fn build_spx37_core(
+    coords: &[atome_mesh::AxialCoord],
+    hex_mats: &[usize],
+    mats: &[GroupMatParams; 4],
+    sub: HexSubdivision,
+    nz_act: usize,
+) -> (HexZMesh, MacroXsField) {
+    let base = Hex2dMesh::new(
+        coords,
+        hex_mats,
+        18.0,
+        sub,
+        None,
+        BoundaryCond::Albedo(vec![0.0, 0.0]),
+    )
+    .unwrap();
+    let cph = base.cells_per_hex();
+    let mut z_edges = vec![0.0_f64];
+    let mut is_act = Vec::new();
+    let nz_blk = if nz_act >= 20 { 3_usize } else { 2_usize };
+    for i in 0..nz_blk {
+        z_edges.push(30.0 * usize_to_f64(i + 1) / usize_to_f64(nz_blk));
+        is_act.push(false);
+    }
+    for i in 0..nz_act {
+        z_edges.push(30.0 + 100.0 * usize_to_f64(i + 1) / usize_to_f64(nz_act));
+        is_act.push(true);
+    }
+    for i in 0..nz_blk {
+        z_edges.push(130.0 + 30.0 * usize_to_f64(i + 1) / usize_to_f64(nz_blk));
+        is_act.push(false);
+    }
+    let mut regs = Vec::new();
+    for &act in &is_act {
+        for &hm in hex_mats {
+            let m = if act {
+                hm
+            } else if hm == 3 {
+                3
+            } else {
+                2
+            };
+            for _ in 0..cph {
+                regs.push(m);
+            }
+        }
+    }
+    let mesh = HexZMesh::new(
+        base,
+        z_edges,
+        Some(regs.clone()),
+        BoundaryCond::Albedo(vec![0.0, 0.0]),
+    )
+    .unwrap();
+    let xs = build_2g_macro_xs(mesh.num_cells(), &regs, mats);
+    (mesh, xs)
+}
+
+fn verify_2d_hom_hex1_vs_tri3(
+    coords: &[atome_mesh::AxialCoord],
+    mats: &[GroupMatParams; 4],
+    fvm: &FvmNeutronicsSolver,
+    nem: &TrigonalNemSolver,
+    tol: &EigenTol,
+) {
+    let n_hex = coords.len();
+    let b_t3 = Hex2dMesh::new(
+        coords,
+        &vec![0; n_hex],
+        18.0,
+        HexSubdivision::Tri(3),
+        None,
+        BoundaryCond::Albedo(vec![0.0, 0.0]),
+    )
+    .unwrap();
+    let xs_t3 = build_2g_macro_xs(b_t3.num_cells(), b_t3.cell_regions(), mats);
+    let sol_hom_t3 = fvm
+        .solve_eigenvalue(&fvm.assemble_system(&b_t3, &xs_t3).unwrap(), tol)
+        .unwrap();
+    let p_hom_ref = eval_2d_hex_assembly_powers(&xs_t3, &sol_hom_t3.flux.0, &b_t3, n_hex);
+
+    let b_h1 = Hex2dMesh::new(
+        coords,
+        &vec![0; n_hex],
+        18.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.0, 0.0]),
+    )
+    .unwrap();
+    let xs_h1_2d = build_2g_macro_xs(b_h1.num_cells(), b_h1.cell_regions(), mats);
+    let sol_hom_h1_fvm = fvm
+        .solve_eigenvalue(&fvm.assemble_system(&b_h1, &xs_h1_2d).unwrap(), tol)
+        .unwrap();
+    let sol_hom_h1_nem = nem.solve_eigenvalue(&b_h1, &xs_h1_2d, tol).unwrap();
+    let dk_hom_fvm = (sol_hom_h1_fvm.keff - sol_hom_t3.keff).abs() * 1.0e5;
+    let dk_hom_nem = (sol_hom_h1_nem.keff - sol_hom_t3.keff).abs() * 1.0e5;
+    let (_, rms_hom_fvm) = power_diff_stats(
+        &eval_2d_hex_assembly_powers(&xs_h1_2d, &sol_hom_h1_fvm.flux.0, &b_h1, n_hex),
+        &p_hom_ref,
+    );
+    let (_, rms_hom_nem) = power_diff_stats(
+        &eval_2d_hex_assembly_powers(&xs_h1_2d, &sol_hom_h1_nem.flux.0, &b_h1, n_hex),
+        &p_hom_ref,
+    );
+    println!(
+        "37-hex 2D HOM vs Tri(3) FVM: Hex1 FVM=({dk_hom_fvm:.1} pcm, rms={rms_hom_fvm:.3}%), Hex1 NEM=({dk_hom_nem:.1} pcm, rms={rms_hom_nem:.3}%)"
+    );
+    assert!(
+        dk_hom_nem * 10.0 < dk_hom_fvm && rms_hom_nem < 2.0,
+        "2D HOM Hex1 NEM ({dk_hom_nem:.1} pcm, {rms_hom_nem:.3}%) must beat Hex1 FVM ({dk_hom_fvm:.1} pcm, {rms_hom_fvm:.3}%) in k_eff with <2% power RMS"
+    );
+}
+
+#[test]
+fn hex1_and_tri1_nem_converge_toward_tri2_fvm_oracle() {
+    let mats = spx37_materials();
+    let coords = hex_ring_coords(3);
+    let n_hex = coords.len();
+    let hex_mats: Vec<usize> = coords
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let dist = c.q.abs().max(c.r.abs()).max((c.q + c.r).abs());
+            match (dist, idx % 6) {
+                (3, _) => 2,
+                (2, 0) => 3,
+                (2, _) => 1,
+                _ => 0,
+            }
+        })
+        .collect();
+
+    let tol = EigenTol::production();
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
+    let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+        mode: TransportMode::TransportSp3,
+        tl_order: TransverseLeakageOrder::Quadratic,
+        d_hat_tol: 1.0e-7,
+        max_nodal_iters: 200,
+        max_outer: 400,
+        ..Default::default()
+    });
+
+    let (m_t2, xs_t2) = build_spx37_core(&coords, &hex_mats, &mats, HexSubdivision::Tri(2), 20);
+    let sol_t2 = fvm
+        .solve_eigenvalue(&fvm.assemble_system(&m_t2, &xs_t2).unwrap(), &tol)
+        .unwrap();
+    let p_ref = eval_hex_assembly_powers(
+        &xs_t2,
+        &sol_t2.flux.0,
+        &m_t2,
+        TransportMode::TransportSp3,
+        n_hex,
+    );
+
+    let (m_h1, xs_h1) = build_spx37_core(&coords, &hex_mats, &mats, HexSubdivision::Hex1, 10);
+    let sol_h1_fvm = fvm
+        .solve_eigenvalue(&fvm.assemble_system(&m_h1, &xs_h1).unwrap(), &tol)
+        .unwrap();
+    let sol_h1_nem = nem.solve_eigenvalue(&m_h1, &xs_h1, &tol).unwrap();
+    let (_, rms_h1_fvm) = power_diff_stats(
+        &eval_hex_assembly_powers(
+            &xs_h1,
+            &sol_h1_fvm.flux.0,
+            &m_h1,
+            TransportMode::TransportSp3,
+            n_hex,
+        ),
+        &p_ref,
+    );
+    let (_, rms_h1_nem) = power_diff_stats(
+        &eval_hex_assembly_powers(
+            &xs_h1,
+            &sol_h1_nem.flux.0,
+            &m_h1,
+            TransportMode::TransportSp3,
+            n_hex,
+        ),
+        &p_ref,
+    );
+    let dk_h1_fvm = (sol_h1_fvm.keff - sol_t2.keff).abs() * 1.0e5;
+    let dk_h1_nem = (sol_h1_nem.keff - sol_t2.keff).abs() * 1.0e5;
+
+    let (m_t1, xs_t1) = build_spx37_core(&coords, &hex_mats, &mats, HexSubdivision::Tri(1), 10);
+    let sol_t1_fvm = fvm
+        .solve_eigenvalue(&fvm.assemble_system(&m_t1, &xs_t1).unwrap(), &tol)
+        .unwrap();
+    let sol_t1_nem = nem.solve_eigenvalue(&m_t1, &xs_t1, &tol).unwrap();
+    let (_, rms_t1_fvm) = power_diff_stats(
+        &eval_hex_assembly_powers(
+            &xs_t1,
+            &sol_t1_fvm.flux.0,
+            &m_t1,
+            TransportMode::TransportSp3,
+            n_hex,
+        ),
+        &p_ref,
+    );
+    let (_, rms_t1_nem) = power_diff_stats(
+        &eval_hex_assembly_powers(
+            &xs_t1,
+            &sol_t1_nem.flux.0,
+            &m_t1,
+            TransportMode::TransportSp3,
+            n_hex,
+        ),
+        &p_ref,
+    );
+    let dk_t1_fvm = (sol_t1_fvm.keff - sol_t2.keff).abs() * 1.0e5;
+    let dk_t1_nem = (sol_t1_nem.keff - sol_t2.keff).abs() * 1.0e5;
+
+    println!(
+        "37-hex 3D SPX-like vs Tri(2) 26p FVM (k={:.8}): Hex1 FVM=({dk_h1_fvm:.1} pcm, rms={rms_h1_fvm:.3}%), Hex1 NEM=({dk_h1_nem:.1} pcm, rms={rms_h1_nem:.3}%), Tri(1) FVM=({dk_t1_fvm:.1} pcm, rms={rms_t1_fvm:.3}%), Tri(1) NEM=({dk_t1_nem:.1} pcm, rms={rms_t1_nem:.3}%)",
+        sol_t2.keff
+    );
+    assert!(
+        dk_h1_nem * 3.0 < dk_h1_fvm && rms_h1_nem * 5.0 < rms_h1_fvm,
+        "Hex1 NEM must reduce FVM keff error >=3x and power RMS >=5x"
+    );
+    assert!(
+        dk_t1_nem < 150.0 && rms_t1_nem < 0.5 && dk_t1_nem * 5.0 < dk_t1_fvm,
+        "Tri(1) NEM must achieve |dk|<150 pcm ({dk_t1_nem:.2}) and power RMS<0.5% ({rms_t1_nem:.3}%)"
+    );
+
+    verify_2d_hom_hex1_vs_tri3(&coords, &mats, &fvm, &nem, &tol);
+}
+
+#[test]
+fn bare_3d_core_nem_high_order_axial_convergence() {
+    let mox = GroupMatParams {
+        sig_t: [0.20, 0.34],
+        sig_t2: [0.28, 0.42],
+        d0: [2.2, 1.3],
+        d2: [0.52, 0.30],
+        nu_sig_f: [0.009, 0.017],
+        chi: [0.95, 0.05],
+        s0: [vec![0.165, 0.0], vec![0.025, 0.312]],
+    };
+    let h_slab = 100.0;
+    let r_slab = 60.0;
+    let tol = EigenTol {
+        k_tol: 1.0e-12,
+        flux_tol: 1.0e-11,
+        fiss_tol: 1.0e-11,
+        inner_floor: 1.0e-13,
+    };
+
+    let run_rz_sweep = |mode: TransportMode, ax_bc: BoundaryCond| -> (f64, f64, f64, f64) {
+        let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+            mode,
+            tl_order: TransverseLeakageOrder::Quadratic,
+            d_hat_tol: 1.0e-11,
+            max_nodal_iters: 120,
+            max_outer: 300,
+            ..Default::default()
+        });
+        let fvm = FvmNeutronicsSolver::new(mode, EigenConfig::default());
+        let mut ks_nem = Vec::new();
+        let mut ks_fvm = Vec::new();
+        for &nz in &[4_usize, 8, 16, 32, 64] {
+            let z_edges: Vec<f64> = (0..=nz)
+                .map(|i| h_slab * usize_to_f64(i) / usize_to_f64(nz))
+                .collect();
+            let mut mesh =
+                RzMesh::new(vec![0.0, r_slab], z_edges, vec![0; nz], ax_bc.clone()).unwrap();
+            for f in mesh.faces_mut() {
+                if matches!(f.kind, FaceKind::Boundary(_))
+                    && (f.center_cm[0] - r_slab).abs() < 1.0e-12
+                {
+                    f.kind = FaceKind::Boundary(BoundaryCond::Albedo(vec![0.0, 0.0]));
+                }
+            }
+            let xs = build_2g_macro_xs(nz, &vec![0; nz], std::slice::from_ref(&mox));
+            ks_nem.push(nem.solve_eigenvalue(&mesh, &xs, &tol).unwrap().keff);
+            if nz == 8 || nz == 64 {
+                let op = fvm.assemble_system(&mesh, &xs).unwrap();
+                ks_fvm.push(fvm.solve_eigenvalue(&op, &tol).unwrap().keff);
+            }
+        }
+        let p_4_8_16 = ((ks_nem[0] - ks_nem[1]).abs() / (ks_nem[1] - ks_nem[2]).abs()).log2();
+        let p_8_16_32 = ((ks_nem[1] - ks_nem[2]).abs() / (ks_nem[2] - ks_nem[3]).abs()).log2();
+        let err_nem_8 = (ks_nem[1] - ks_nem[4]).abs() * 1.0e5;
+        let err_fvm_8 = (ks_fvm[0] - ks_fvm[1]).abs() * 1.0e5;
+        (p_4_8_16, p_8_16_32, err_nem_8, err_fvm_8)
+    };
+
+    let (p_sp3_d_4, p_sp3_d_8, en_sp3_d, ef_sp3_d) =
+        run_rz_sweep(TransportMode::TransportSp3, BoundaryCond::DirichletZero);
+    let (p_p1_d_4, p_p1_d_8, en_p1_d, ef_p1_d) =
+        run_rz_sweep(TransportMode::DiffusionP1, BoundaryCond::DirichletZero);
+    let (p_p1_a_4, p_p1_a_8, en_p1_a, ef_p1_a) = run_rz_sweep(
+        TransportMode::DiffusionP1,
+        BoundaryCond::Albedo(vec![0.0, 0.0]),
+    );
+    let (p_sp3_a_4, p_sp3_a_8, en_sp3_a, ef_sp3_a) = run_rz_sweep(
+        TransportMode::TransportSp3,
+        BoundaryCond::Albedo(vec![0.0, 0.0]),
+    );
+
+    println!(
+        "Bare 3D RzMesh RadVac Quad-TL axial convergence:\n  SP3 DirichletZero: p(4,8,16)={p_sp3_d_4:.3}, p(8,16,32)={p_sp3_d_8:.3}, err8={en_sp3_d:.2} vs FVM={ef_sp3_d:.2} pcm\n  P1  DirichletZero: p(4,8,16)={p_p1_d_4:.3}, p(8,16,32)={p_p1_d_8:.3}, err8={en_p1_d:.2} vs FVM={ef_p1_d:.2} pcm\n  P1  Albedo(0.0)  : p(4,8,16)={p_p1_a_4:.3}, p(8,16,32)={p_p1_a_8:.3}, err8={en_p1_a:.2} vs FVM={ef_p1_a:.2} pcm\n  SP3 Albedo(0.0)  : p(4,8,16)={p_sp3_a_4:.3}, p(8,16,32)={p_sp3_a_8:.3}, err8={en_sp3_a:.2} vs FVM={ef_sp3_a:.2} pcm"
+    );
+
+    assert!(
+        p_sp3_d_8 >= 3.0 && p_p1_d_8 >= 3.0,
+        "DirichletZero must achieve p >= 3.0 (SP3={p_sp3_d_8:.3}, P1={p_p1_d_8:.3})"
+    );
+    assert!(
+        p_p1_a_8 >= 3.5,
+        "P1 Albedo(0.0) must achieve p >= 3.5 (got {p_p1_a_8:.3})"
+    );
+    assert!(
+        en_sp3_a * 4.0 < ef_sp3_a,
+        "SP3 Albedo(0.0) 8-plane NEM error ({en_sp3_a:.2} pcm) must be >=4x smaller than FVM ({ef_sp3_a:.2} pcm)"
+    );
+
+    // Verify 3D 7-hex bare homogeneous Tri(1) core DirichletZero p >= 3.0
+    let coords = hex_ring_coords(1);
+    let base = Hex2dMesh::new(
+        &coords,
+        &[0; 7],
+        18.0,
+        HexSubdivision::Tri(1),
+        None,
+        BoundaryCond::Albedo(vec![0.0, 0.0]),
+    )
+    .unwrap();
+    let nem_sp3 = TrigonalNemSolver::new(TrigonalNemConfig {
+        mode: TransportMode::TransportSp3,
+        tl_order: TransverseLeakageOrder::Quadratic,
+        d_hat_tol: 1.0e-11,
+        max_nodal_iters: 120,
+        max_outer: 300,
+        ..Default::default()
+    });
+    let mut ks_hex = Vec::new();
+    for &nz in &[4_usize, 8, 16, 32] {
+        let z_edges: Vec<f64> = (0..=nz)
+            .map(|i| h_slab * usize_to_f64(i) / usize_to_f64(nz))
+            .collect();
+        let mesh = HexZMesh::new(base.clone(), z_edges, None, BoundaryCond::DirichletZero).unwrap();
+        let xs = build_2g_macro_xs(
+            mesh.num_cells(),
+            &vec![0; mesh.num_cells()],
+            std::slice::from_ref(&mox),
+        );
+        ks_hex.push(nem_sp3.solve_eigenvalue(&mesh, &xs, &tol).unwrap().keff);
+    }
+    let p_hex_d_8 = ((ks_hex[1] - ks_hex[2]).abs() / (ks_hex[2] - ks_hex[3]).abs()).log2();
+    println!("  HexZ7 Tri(1) SP3 DirichletZero: p(8,16,32)={p_hex_d_8:.3}");
+    assert!(
+        p_hex_d_8 >= 3.0,
+        "HexZ7 Tri(1) DirichletZero must achieve p >= 3.0 (got {p_hex_d_8:.3})"
+    );
+}
+
+fn spx37_5seg_materials() -> [GroupMatParams; 5] {
+    let base = spx37_materials();
+    let refl = GroupMatParams {
+        sig_t: [0.19, 0.36],
+        sig_t2: [0.28, 0.48],
+        d0: [1.80, 1.05],
+        d2: [0.42, 0.25],
+        nu_sig_f: [0.0, 0.0],
+        chi: [0.95, 0.05],
+        s0: [vec![0.172, 0.0], vec![0.014, 0.352]],
+    };
+    [
+        base[0].clone(),
+        base[1].clone(),
+        base[2].clone(),
+        base[3].clone(),
+        refl,
+    ]
+}
+
+fn build_spx37_5seg_core(
+    coords: &[atome_mesh::AxialCoord],
+    hex_mats: &[usize],
+    mats: &[GroupMatParams],
+    sub: HexSubdivision,
+    segs: (usize, usize, usize, usize, usize),
+) -> (HexZMesh, MacroXsField) {
+    let base = Hex2dMesh::new(
+        coords,
+        hex_mats,
+        18.0,
+        sub,
+        None,
+        BoundaryCond::Albedo(vec![0.0, 0.0]),
+    )
+    .unwrap();
+    let cph = base.cells_per_hex();
+    let mut z_edges = vec![0.0_f64];
+    let mut zone_kind = Vec::new();
+    let spans = [
+        (0.0, 30.0, segs.0, 0_u8),
+        (30.0, 60.0, segs.1, 1_u8),
+        (60.0, 160.0, segs.2, 2_u8),
+        (160.0, 190.0, segs.3, 1_u8),
+        (190.0, 220.0, segs.4, 0_u8),
+    ];
+    for (z0, z1, nz, kind) in spans {
+        for i in 0..nz {
+            z_edges.push(z0 + (z1 - z0) * usize_to_f64(i + 1) / usize_to_f64(nz));
+            zone_kind.push(kind);
+        }
+    }
+    let mut regs = Vec::new();
+    for kind in zone_kind {
+        for &hm in hex_mats {
+            let m = match kind {
+                0 => 4,
+                1 => {
+                    if hm == 3 {
+                        3
+                    } else {
+                        2
+                    }
+                }
+                _ => hm,
+            };
+            for _ in 0..cph {
+                regs.push(m);
+            }
+        }
+    }
+    let mesh = HexZMesh::new(
+        base,
+        z_edges,
+        Some(regs.clone()),
+        BoundaryCond::Albedo(vec![0.0, 0.0]),
+    )
+    .unwrap();
+    let xs = build_2g_macro_xs(mesh.num_cells(), &regs, mats);
+    (mesh, xs)
+}
+
+fn spx37_hex_mats(coords: &[atome_mesh::AxialCoord]) -> Vec<usize> {
+    coords
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let dist = c.q.abs().max(c.r.abs()).max((c.q + c.r).abs());
+            if dist == 3 {
+                2
+            } else if dist == 2 && idx % 6 == 0 {
+                3
+            } else {
+                usize::from(dist == 2)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn spx37_axial_vs_radial_split_diagnostic() {
+    let mats = spx37_5seg_materials();
+    let coords = hex_ring_coords(3);
+    let n_hex = coords.len();
+    let hex_mats = spx37_hex_mats(&coords);
+    let tol = EigenTol {
+        k_tol: 1.0e-10,
+        flux_tol: 1.0e-9,
+        fiss_tol: 1.0e-9,
+        inner_floor: 1.0e-11,
+    };
+    let fvm = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond: atome_neutronics::PrecondKind::Ic0,
+            ..Default::default()
+        },
+    );
+    let (m_t2_18, xs_t2_18) = build_spx37_5seg_core(
+        &coords,
+        &hex_mats,
+        &mats,
+        HexSubdivision::Tri(2),
+        (2, 2, 10, 2, 2),
+    );
+    let sol_t2_18 = fvm
+        .solve_eigenvalue(&fvm.assemble_system(&m_t2_18, &xs_t2_18).unwrap(), &tol)
+        .unwrap();
+    let p_t2_18 = eval_hex_assembly_powers(
+        &xs_t2_18,
+        &sol_t2_18.flux.0,
+        &m_t2_18,
+        TransportMode::TransportSp3,
+        n_hex,
+    );
+    let (m_t1_60, xs_t1_60) = build_spx37_5seg_core(
+        &coords,
+        &hex_mats,
+        &mats,
+        HexSubdivision::Tri(1),
+        (6, 9, 30, 9, 6),
+    );
+    let sol_t1_60 = fvm
+        .solve_eigenvalue(&fvm.assemble_system(&m_t1_60, &xs_t1_60).unwrap(), &tol)
+        .unwrap();
+    println!(
+        "SPX37 5-seg refs: 18L Tri(2) FVM k={:.8}, 60L Tri(1) FVM k={:.8}",
+        sol_t2_18.keff, sol_t1_60.keff
+    );
+
+    for (label, sub) in [
+        ("Hex1", HexSubdivision::Hex1),
+        ("Tri(1)", HexSubdivision::Tri(1)),
+    ] {
+        let (mesh, xs) = build_spx37_5seg_core(&coords, &hex_mats, &mats, sub, (2, 2, 10, 2, 2));
+        let sol_fvm = fvm
+            .solve_eigenvalue(&fvm.assemble_system(&mesh, &xs).unwrap(), &tol)
+            .unwrap();
+        let (_, rms_fvm) = power_diff_stats(
+            &eval_hex_assembly_powers(
+                &xs,
+                &sol_fvm.flux.0,
+                &mesh,
+                TransportMode::TransportSp3,
+                n_hex,
+            ),
+            &p_t2_18,
+        );
+        println!(
+            "  {label} 18L FVM: k={:.8}, dk_t2={:+.1} pcm, dk_60t1={:+.1} pcm, rms_t2={rms_fvm:.3}%",
+            sol_fvm.keff,
+            (sol_fvm.keff - sol_t2_18.keff) * 1.0e5,
+            (sol_fvm.keff - sol_t1_60.keff) * 1.0e5,
+        );
+        for (mode_lbl, axis_mode) in [
+            ("Full3d", NodalAxisMode::Full3d),
+            ("AxialOnly", NodalAxisMode::AxialOnly),
+            ("RadialOnly", NodalAxisMode::RadialOnly),
+        ] {
+            let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+                mode: TransportMode::TransportSp3,
+                tl_order: TransverseLeakageOrder::Quadratic,
+                axis_mode,
+                d_hat_tol: 1.0e-7,
+                max_nodal_iters: 150,
+                max_outer: 250,
+                ..Default::default()
+            });
+            let sol = nem.solve_eigenvalue(&mesh, &xs, &tol).unwrap();
+            let adj = nem
+                .solve_adjoint(&sol.nem_operator, Some(sol.keff), &tol)
+                .unwrap();
+            let adj_pcm = (adj.keff - sol.keff).abs() * 1.0e5;
+            assert!(
+                adj_pcm < 1.0e-6,
+                "{label} {mode_lbl} adjoint parity {adj_pcm:.3e} >= 1e-6 pcm"
+            );
+            let (_, rms) = power_diff_stats(
+                &eval_hex_assembly_powers(
+                    &xs,
+                    &sol.flux.0,
+                    &mesh,
+                    TransportMode::TransportSp3,
+                    n_hex,
+                ),
+                &p_t2_18,
+            );
+            println!(
+                "  {label} 18L NEM {mode_lbl}: k={:.8}, dk_t2={:+.1} pcm, dk_60t1={:+.1} pcm, rms_t2={rms:.3}%, adj={adj_pcm:.2e} pcm, dh_res={:.2e}",
+                sol.keff,
+                (sol.keff - sol_t2_18.keff) * 1.0e5,
+                (sol.keff - sol_t1_60.keff) * 1.0e5,
+                sol.max_d_hat_residual,
+            );
+        }
+    }
+    let base_mats = spx37_materials();
+    diag_2d_radial_tri1_check(&coords, &hex_mats, &base_mats, &fvm, &tol);
+}
+
+fn diag_2d_radial_tri1_check(
+    coords: &[atome_mesh::AxialCoord],
+    hex_mats: &[usize],
+    mats: &[GroupMatParams; 4],
+    fvm: &FvmNeutronicsSolver,
+    tol: &EigenTol,
+) {
+    let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+        mode: TransportMode::TransportSp3,
+        tl_order: TransverseLeakageOrder::Quadratic,
+        d_hat_tol: 1.0e-8,
+        max_nodal_iters: 200,
+        max_outer: 400,
+        ..Default::default()
+    });
+    for (name, hm) in [
+        ("2D-HOM", vec![0; coords.len()]),
+        ("2D-SPX37", hex_mats.to_vec()),
+    ] {
+        let b_t3 = Hex2dMesh::new(
+            coords,
+            &hm,
+            18.0,
+            HexSubdivision::Tri(3),
+            None,
+            BoundaryCond::Albedo(vec![0.0, 0.0]),
+        )
+        .unwrap();
+        let xs_t3 = build_2g_macro_xs(b_t3.num_cells(), b_t3.cell_regions(), mats);
+        let k_t3 = fvm
+            .solve_eigenvalue(&fvm.assemble_system(&b_t3, &xs_t3).unwrap(), tol)
+            .unwrap()
+            .keff;
+        let b_t1 = Hex2dMesh::new(
+            coords,
+            &hm,
+            18.0,
+            HexSubdivision::Tri(1),
+            None,
+            BoundaryCond::Albedo(vec![0.0, 0.0]),
+        )
+        .unwrap();
+        let xs_t1 = build_2g_macro_xs(b_t1.num_cells(), b_t1.cell_regions(), mats);
+        let k_t1_fvm = fvm
+            .solve_eigenvalue(&fvm.assemble_system(&b_t1, &xs_t1).unwrap(), tol)
+            .unwrap()
+            .keff;
+        let k_t1_nem = nem.solve_eigenvalue(&b_t1, &xs_t1, tol).unwrap().keff;
+        let b_h1 = Hex2dMesh::new(
+            coords,
+            &hm,
+            18.0,
+            HexSubdivision::Hex1,
+            None,
+            BoundaryCond::Albedo(vec![0.0, 0.0]),
+        )
+        .unwrap();
+        let xs_h1 = build_2g_macro_xs(b_h1.num_cells(), b_h1.cell_regions(), mats);
+        let k_h1_fvm = fvm
+            .solve_eigenvalue(&fvm.assemble_system(&b_h1, &xs_h1).unwrap(), tol)
+            .unwrap()
+            .keff;
+        let k_h1_nem = nem.solve_eigenvalue(&b_h1, &xs_h1, tol).unwrap().keff;
+        println!(
+            "  {name} vs Tri(3) FVM (k={k_t3:.8}): Hex1 FVM={:+.1}, Hex1 NEM={:+.1}, Tri(1) FVM={:+.1}, Tri(1) NEM={:+.1} pcm",
+            (k_h1_fvm - k_t3) * 1.0e5,
+            (k_h1_nem - k_t3) * 1.0e5,
+            (k_t1_fvm - k_t3) * 1.0e5,
+            (k_t1_nem - k_t3) * 1.0e5,
+        );
+    }
+}
+
+#[test]
+fn cmfd_accelerated_nli_timing_and_split_mode_parity() {
+    let mats = spx37_5seg_materials();
+    let coords = hex_ring_coords(3);
+    let hex_mats = spx37_hex_mats(&coords);
+    let (mesh, xs) = build_spx37_5seg_core(
+        &coords,
+        &hex_mats,
+        &mats,
+        HexSubdivision::Tri(1),
+        (2, 2, 10, 2, 2),
+    );
+    assert!(
+        mesh.faces().len() >= 1024,
+        "timing mesh must exercise parallel perform_dhat_update (>= 1024 faces)"
+    );
+    let tol = EigenTol {
+        k_tol: 1.0e-10,
+        flux_tol: 1.0e-9,
+        fiss_tol: 1.0e-9,
+        inner_floor: 1.0e-11,
+    };
+    for (mode_lbl, axis_mode) in [
+        ("Full3d", NodalAxisMode::Full3d),
+        ("AxialOnly", NodalAxisMode::AxialOnly),
+        ("RadialOnly", NodalAxisMode::RadialOnly),
+    ] {
+        let cfg_cmfd = TrigonalNemConfig {
+            mode: TransportMode::TransportSp3,
+            tl_order: TransverseLeakageOrder::Quadratic,
+            axis_mode,
+            krylov_solver: NodalKrylovSolver::BiCgStab,
+            use_cmfd_accel: true,
+            d_hat_tol: 1.0e-7,
+            max_nodal_iters: 120,
+            max_outer: 200,
+            ..Default::default()
+        };
+        let cfg_ref = TrigonalNemConfig {
+            krylov_solver: NodalKrylovSolver::Gmres,
+            use_cmfd_accel: false,
+            max_outer: 400,
+            ..cfg_cmfd
+        };
+        let t_c = std::time::Instant::now();
+        let sol_c = TrigonalNemSolver::new(cfg_cmfd)
+            .solve_eigenvalue(&mesh, &xs, &tol)
+            .unwrap();
+        let ms_c = t_c.elapsed().as_secs_f64() * 1.0e3;
+
+        let t_r = std::time::Instant::now();
+        let sol_r = TrigonalNemSolver::new(cfg_ref)
+            .solve_eigenvalue(&mesh, &xs, &tol)
+            .unwrap();
+        let ms_r = t_r.elapsed().as_secs_f64() * 1.0e3;
+
+        let dk_pcm = (sol_c.keff - sol_r.keff).abs() * 1.0e5;
+        let adj_c = TrigonalNemSolver::new(cfg_cmfd)
+            .solve_adjoint(&sol_c.nem_operator, Some(sol_c.keff), &tol)
+            .unwrap();
+        let adj_pcm = (adj_c.keff - sol_c.keff).abs() * 1.0e5;
+        println!(
+            "37-hex Tri(1) 18L {mode_lbl} ({} cells, {} faces): CMFD+BiCG={ms_c:.1}ms ({} outer / {} nodal) vs Wielandt+GMRES={ms_r:.1}ms ({} outer / {} nodal), speedup={:.2}x, parity={dk_pcm:.2e} pcm, adj={adj_pcm:.2e} pcm",
+            mesh.num_cells(),
+            mesh.faces().len(),
+            sol_c.outer_iters,
+            sol_c.nodal_updates,
+            sol_r.outer_iters,
+            sol_r.nodal_updates,
+            ms_r / ms_c.max(1.0e-3),
+        );
+        assert!(
+            dk_pcm < 1.0e-3,
+            "{mode_lbl} CMFD vs Wielandt parity {dk_pcm:.3e} pcm"
+        );
+        assert!(
+            adj_pcm < 1.0e-6,
+            "{mode_lbl} discrete adjoint parity {adj_pcm:.3e} pcm"
+        );
+        assert!(
+            sol_c.outer_iters <= sol_r.outer_iters,
+            "{mode_lbl} CMFD outer sweeps ({}) should be <= Wielandt ({})",
+            sol_c.outer_iters,
+            sol_r.outer_iters
+        );
+    }
 }

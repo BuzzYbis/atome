@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_block_aggregate_count": { "prover": "alt-ergo", "time": 0.016 }
+    }
+  }
+}
