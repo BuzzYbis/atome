@@ -21,14 +21,14 @@ __device__ __forceinline__ double dev_na_t_from_h(double h_j_kg) {
     double t = 371.0 + h_j_kg / 1280.0;
     if (t < 371.0) t = 371.0;
     if (t > 1644.0) t = 1644.0;
-    for (int it = 0; it < 12; ++it) {
+    for (int it = 0; it < 16; ++it) {
         double f = (dev_na_raw_h(t) - h0) - h_j_kg;
         double cp = dev_na_cp(t);
         double dt = f / cp;
         t -= dt;
         if (t < 371.0) t = 371.0;
         if (t > 1644.0) t = 1644.0;
-        if (fabs(dt) < 1.0e-12) {
+        if (fabs(dt) < 1.0e-13) {
             break;
         }
     }
@@ -218,12 +218,13 @@ extern "C" __global__ void subchannel_axial_march_block_f64(
         if (q_scale < 1.0) q_scale = 1.0;
 
         double omega = 0.85;
-        for (int sweep = 0; sweep < 1024; ++sweep) {
+        for (int sweep = 0; sweep < 4096; ++sweep) {
             double thread_max = 0.0;
             for (int sc = tid; sc < n_sub; sc += bdim) {
                 double m_i = mdot_sub_kg_s[sa_sub_base + sc];
                 double res = m_i * (s_h_cur[sc] - s_h_bot[sc]) - s_q_sub[sc];
                 double diag = m_i;
+                double m_sw_net = 0.0;
                 int s = adj_row_ptr[sc];
                 int e = adj_row_ptr[sc + 1];
                 for (int k = s; k < e; ++k) {
@@ -235,12 +236,16 @@ extern "C" __global__ void subchannel_axial_march_block_f64(
                     if (sd != 0) {
                         double m_sw = swirl_coeff * adj_gap_width_m[k] * dz;
                         if (sd > 0) {
-                            res += m_sw * s_h_cur[sc];
+                            m_sw_net += m_sw;
                             diag += m_sw;
                         } else {
-                            res -= m_sw * s_h_cur[nbr];
+                            m_sw_net -= m_sw;
+                            res += m_sw * (s_h_cur[sc] - s_h_cur[nbr]);
                         }
                     }
+                }
+                if (m_sw_net != 0.0) {
+                    res += m_sw_net * s_h_cur[sc];
                 }
                 double dh = -omega * res / diag;
                 s_h_nxt[sc] = s_h_cur[sc] + dh;
@@ -272,6 +277,28 @@ extern "C" __global__ void subchannel_axial_march_block_f64(
                 break;
             }
         }
+
+        double thread_bal = 0.0;
+        for (int sc = tid; sc < n_sub; sc += bdim) {
+            double m_i = mdot_sub_kg_s[sa_sub_base + sc];
+            thread_bal += s_q_sub[sc] - m_i * (s_h_cur[sc] - s_h_bot[sc]);
+        }
+        s_max_rel[tid] = thread_bal;
+        __syncthreads();
+        for (int s = bdim >> 1; s > 0; s >>= 1) {
+            if (tid < s) {
+                s_max_rel[tid] += s_max_rel[tid + s];
+            }
+            __syncthreads();
+        }
+        double dh_bal = (s_mdot_sa > 0.0) ? (s_max_rel[0] / s_mdot_sa) : 0.0;
+        if (dh_bal != 0.0) {
+            for (int sc = tid; sc < n_sub; sc += bdim) {
+                s_h_cur[sc] += dh_bal;
+                s_t_cur[sc] = dev_na_t_from_h(s_h_cur[sc]);
+            }
+        }
+        __syncthreads();
 
         for (int sc = tid; sc < n_sub; sc += bdim) {
             long long out_idx = sa_out_base + static_cast<long long>(sc) * n_axial + iz;

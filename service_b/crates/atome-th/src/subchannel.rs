@@ -68,8 +68,8 @@ impl Default for SubchannelConfig {
             enable_wire_mixing: true,
             enable_edge_swirl: true,
             enable_conduction: true,
-            layer_tol_rel: 1.0e-11,
-            max_layer_iters: 192,
+            layer_tol_rel: 1.0e-12,
+            max_layer_iters: 2048,
             pin_cfg: PinSolverConfig::default(),
             solve_all_pins: true,
         }
@@ -362,6 +362,7 @@ fn solve_subchannel_layer_enthalpy(
                 res += cap[i] * (h_cur[i] - hp[i]);
             }
             let mut diag = mdot_sub[i] + c.cap_layer.map_or(0.0, |cap| cap[i]);
+            let mut m_sw_net = 0.0_f64;
             for k in s..e {
                 let nbr = usize::try_from(graph.adj_col_idx[k]).unwrap_or(0);
                 let g_over_d = graph.adj_gap_width_m[k] / graph.adj_centroid_dist_m[k];
@@ -373,12 +374,16 @@ fn solve_subchannel_layer_enthalpy(
                 if sd != 0.0 {
                     let m_swirl = c.swirl_coeff * graph.adj_gap_width_m[k] * c.dz_m;
                     if sd > 0.0 {
-                        res += m_swirl * h_cur[i];
+                        m_sw_net += m_swirl;
                         diag += m_swirl;
                     } else {
-                        res -= m_swirl * h_cur[nbr];
+                        m_sw_net -= m_swirl;
+                        res += m_swirl * (h_cur[i] - h_cur[nbr]);
                     }
                 }
+            }
+            if m_sw_net != 0.0 {
+                res += m_sw_net * h_cur[i];
             }
             let dh = -res / diag;
             h_cur[i] += dh;
@@ -390,6 +395,28 @@ fn solve_subchannel_layer_enthalpy(
             max_rel = max_rel.max(dh.abs() / h_ref).max(res.abs() / q_scale);
         }
         if max_rel <= cfg.layer_tol_rel {
+            let mut bal_num = 0.0_f64;
+            let mut bal_den = 0.0_f64;
+            for i in 0..n_sub {
+                let mut res_i = q_sub[i] - mdot_sub[i] * (h_cur[i] - h_bot[i]);
+                let mut den_i = mdot_sub[i];
+                if let (Some(hp), Some(cap)) = (c.h_prev_layer, c.cap_layer) {
+                    res_i -= cap[i] * (h_cur[i] - hp[i]);
+                    den_i += cap[i];
+                }
+                bal_num += res_i;
+                bal_den += den_i;
+            }
+            if bal_den > 0.0 {
+                let dh_bal = bal_num / bal_den;
+                for (h_slot, t_slot) in h_cur.iter_mut().zip(t_cur.iter_mut()) {
+                    *h_slot += dh_bal;
+                    *t_slot = c
+                        .eos
+                        .temp_from_hp(JPerKg::new(*h_slot), c.p_layer_pa)?
+                        .get();
+                }
+            }
             return Ok(());
         }
     }
@@ -1514,5 +1541,62 @@ mod tests {
         assert!(step_up.energy_balance_rel_err < 1.0e-11);
         assert!(step_up.t_fuel_peak_k > steady.t_fuel_peak_k);
         assert!(step_up.t_na_out_mean_k > steady.t_na_out_mean_k);
+    }
+
+    #[test]
+    fn coarse_10_layer_2m_stack_with_zero_power_plenums_keeps_balance_below_1e13() {
+        let mut mox_spec = make_mox_spec(10, 16.5);
+        mox_spec.dz_m = vec![0.20_f64; 10];
+        let mut mox_pwr = vec![0.0_f64; mox_spec.graph.n_pins * 10];
+        let mut mox_wsum = 0.0_f64;
+        for p in 0..mox_spec.graph.n_pins {
+            let half = 0.5 * mox_spec.graph.bundle.d_flat_in_m;
+            let tilt = 1.0 + 0.15 * (mox_spec.graph.pin_x_m[p] / half);
+            for iz in 1..9 {
+                let zf = usize_to_f64(iz) / 9.0;
+                let w = tilt * (0.4 + (std::f64::consts::PI * zf).sin());
+                mox_pwr[p * 10 + iz] = w;
+                mox_wsum += w;
+            }
+        }
+        for v in &mut mox_pwr {
+            *v *= 4.5e6_f64 / mox_wsum;
+        }
+        let cfg = SubchannelConfig::default();
+        let mox_sol =
+            solve_subchannel_assembly_steady(&mox_spec, &mox_pwr, 32.0, 668.15, 2.0e5, &cfg)
+                .expect("coarse mox solve");
+        assert!(
+            mox_sol.energy_balance_rel_err < 1.0e-13,
+            "coarse MOX balance {} >= 1e-13",
+            mox_sol.energy_balance_rel_err
+        );
+
+        let rb_spec = SubchannelAssemblySpec {
+            graph: SubchannelGraph::superphenix_rb_91().expect("rb graph"),
+            dz_m: vec![0.20_f64; 10],
+            k_orif_inlet: 3200.0,
+            boiling_margin_k: 10.0,
+            pin_mesh: RadialMesh::try_new(PinGeometry::superphenix_blanket(12, 4))
+                .expect("rb mesh"),
+            fuel: MoxFuelSpec::superphenix_blanket(),
+            clad: Clad316TiSpec::default(),
+            gap: GapModel::default(),
+            nusselt: NusseltModel::ConstantH(8.5e4),
+        };
+        let mut rb_pwr = vec![0.0_f64; rb_spec.graph.n_pins * 10];
+        let rb_pin = 4.0e4_f64 / usize_to_f64(rb_spec.graph.n_pins * 8);
+        for p in 0..rb_spec.graph.n_pins {
+            for iz in 1..9 {
+                rb_pwr[p * 10 + iz] = rb_pin;
+            }
+        }
+        let rb_sol = solve_subchannel_assembly_steady(&rb_spec, &rb_pwr, 2.9, 668.15, 2.0e5, &cfg)
+            .expect("coarse rb solve");
+        assert!(
+            rb_sol.energy_balance_rel_err < 1.0e-13,
+            "coarse RB balance {} >= 1e-13",
+            rb_sol.energy_balance_rel_err
+        );
     }
 }

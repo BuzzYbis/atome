@@ -142,8 +142,8 @@ impl CoolantEos for SodiumFinkLeibowitz {
             let cp = na_cp_f64(t)?;
             let dt = f / cp;
             let t_newton = t - dt;
-            if f.abs() <= 1.0e-12 * h_val.abs().max(1.0)
-                || dt.abs() <= 1.0e-13 * t.max(1.0)
+            if f.abs() <= 1.0e-14 * h_val.abs().max(1.0)
+                || dt.abs() <= 1.0e-14 * t.max(1.0)
                 || (hi - lo) <= 1.0e-13 * t.max(1.0)
             {
                 return Ok(Kelvin::new(t_newton.clamp(NA_T_MELT_K, NA_T_CP_MAX_K)));

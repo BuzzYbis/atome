@@ -164,9 +164,8 @@ else
   CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
 fi
 
-if [[ -d "${CACHE_BASE}" || "${GPU_PARAM}" == "auto" ]]; then
-  : "${CARGO_TARGET_DIR:=${CACHE_BASE}/cargo_target}"
-fi
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CACHE_BASE}/cargo_target}"
+export SCCACHE_DIR="${SCCACHE_DIR:-${CACHE_BASE}/sccache}"
 export ATOME_PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR:-${CACHE_BASE}/ptx_cache}"
 export PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR}"
 export PATH="${CACHE_BASE}/bin:${HOME}/.cargo/bin:${PATH}"
@@ -225,7 +224,7 @@ fi
 echo "[gpu_bench] slot=${GPU_SLOT} detected='${DETECTED_NAME:-none} (${DETECTED_CC:-n/a})' mode=${MODE} label=${LABEL}"
 echo "[gpu_bench] out=${OUT_DIR} ptx=${ATOME_PTX_CACHE_DIR}"
 
-run_cmd mkdir -p "${OUT_DIR}" "${ATOME_PTX_CACHE_DIR}"
+run_cmd mkdir -p "${CARGO_TARGET_DIR}" "${OUT_DIR}" "${ATOME_PTX_CACHE_DIR}"
 run_cmd make -C "${ROOT_DIR}" release-cuda
 if [[ ! -f "${ROOT_DIR}/data/core_maps/superphenix_919.json" ]]; then
   run_cmd make -C "${ROOT_DIR}" core-map "CLI_FEATURES=--no-default-features --features cuda"
