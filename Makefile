@@ -265,7 +265,7 @@ m8b-bench: ## Run M8b Blackwell GPU SP3 + CRAM-16 (2,048 zones) + full-core Tier
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_OUT_DIR)/m8b_bench" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
 
-report-gpu: ## Run M8b into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=g4|h100, FULL_117K=1) and compile export/main_result_gpu.pdf
+report-gpu: ## Run M8b into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=l4|g4|h100, FULL_117K=1) and compile export/main_result_gpu.pdf
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" "$(EXPORT_DIR)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
 	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"

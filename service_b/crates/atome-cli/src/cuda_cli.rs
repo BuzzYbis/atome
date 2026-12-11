@@ -22,6 +22,8 @@ use atome_th::{
     SodiumFinkLeibowitz, SubchannelAssemblySpec, SubchannelConfig, SubchannelGraph,
     compute_subchannel_flow_split,
 };
+use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
+use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg};
 use atome_viz::telemetry::write_run_metadata_csv;
 
 use crate::detect_host_hardware;
@@ -410,7 +412,69 @@ struct Tier2bBatchMetrics {
     n_pins: usize,
     n_sub: usize,
     max_energy_bal_err: f64,
+    t_fuel_max_k: f64,
+    t_clad_in_max_k: f64,
+    t_na_out_max_k: f64,
     bytes_moved: usize,
+    viz: Option<GpuTier2bVizData>,
+}
+
+struct GpuTier2bVizData {
+    graph: SubchannelGraph,
+    t_na_sub_out_k: Vec<f64>,
+    t_fuel_max_z: Vec<(f64, f64)>,
+    t_fuel_avg_z: Vec<(f64, f64)>,
+    t_clad_in_z: Vec<(f64, f64)>,
+    t_clad_out_z: Vec<(f64, f64)>,
+    t_na_max_z: Vec<(f64, f64)>,
+}
+
+fn extract_tier2b_viz(
+    spec: &SubchannelAssemblySpec,
+    out: &atome_cuda::GpuSubchannelBatchOut,
+) -> GpuTier2bVizData {
+    let g = &spec.graph;
+    let nz = spec.dz_m.len();
+    let t_na_sub_out_k: Vec<f64> = (0..g.n_sub)
+        .map(|sc| out.t_na_sub_k[sc * nz + (nz - 1)])
+        .collect();
+    let mut best_pin = 0_usize;
+    let mut best_tf = f64::NEG_INFINITY;
+    for pin in 0..g.n_pins {
+        for iz in 0..nz {
+            let v = out.t_fuel_max_pin_k[pin * nz + iz];
+            if v > best_tf {
+                best_tf = v;
+                best_pin = pin;
+            }
+        }
+    }
+    let mut t_fuel_max_z = Vec::with_capacity(nz);
+    let mut t_fuel_avg_z = Vec::with_capacity(nz);
+    let mut t_clad_in_z = Vec::with_capacity(nz);
+    let mut t_clad_out_z = Vec::with_capacity(nz);
+    let mut t_na_max_z = Vec::with_capacity(nz);
+    let base_p = best_pin * nz;
+    for iz in 0..nz {
+        let z_cm = 100.0 * (usize_to_f64(iz) + 0.5) / usize_to_f64(nz);
+        t_fuel_max_z.push((z_cm, out.t_fuel_max_pin_k[base_p + iz]));
+        t_fuel_avg_z.push((z_cm, out.t_fuel_avg_pin_k[base_p + iz]));
+        t_clad_in_z.push((z_cm, out.t_clad_in_pin_k[base_p + iz]));
+        t_clad_out_z.push((z_cm, out.t_clad_out_pin_k[base_p + iz]));
+        let na_max = (0..g.n_sub)
+            .map(|sc| out.t_na_sub_k[sc * nz + iz])
+            .fold(f64::NEG_INFINITY, f64::max);
+        t_na_max_z.push((z_cm, na_max));
+    }
+    GpuTier2bVizData {
+        graph: g.clone(),
+        t_na_sub_out_k,
+        t_fuel_max_z,
+        t_fuel_avg_z,
+        t_clad_in_z,
+        t_clad_out_z,
+        t_na_max_z,
+    }
 }
 
 fn solve_tier2b_homogeneous_group(
@@ -420,13 +484,18 @@ fn solve_tier2b_homogeneous_group(
     total_power_sa_w: f64,
     mdot_sa_kg_s: f64,
     cfg: &SubchannelConfig,
+    capture_viz: bool,
 ) -> Result<Tier2bBatchMetrics, String> {
     if n_sa == 0 {
         return Ok(Tier2bBatchMetrics {
             n_pins: 0,
             n_sub: 0,
             max_energy_bal_err: 0.0,
+            t_fuel_max_k: 0.0,
+            t_clad_in_max_k: 0.0,
+            t_na_out_max_k: 0.0,
             bytes_moved: 0,
+            viz: None,
         });
     }
     let g = &spec.graph;
@@ -488,11 +557,34 @@ fn solve_tier2b_homogeneous_group(
             "GPU Tier 2b energy balance error {max_bal:.3e} >= 1e-12"
         ));
     }
+    let t_fuel_max_k = out
+        .t_fuel_max_pin_k
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let t_clad_in_max_k = out
+        .t_clad_in_pin_k
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let t_na_slice: &[f64] = &out.t_na_sub_k;
+    let t_na_out_max_k = (0..n_sa)
+        .flat_map(|sa| (0..g.n_sub).map(move |sc| t_na_slice[(sa * g.n_sub + sc) * nz + (nz - 1)]))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let viz = if capture_viz {
+        Some(extract_tier2b_viz(spec, &out))
+    } else {
+        None
+    };
     Ok(Tier2bBatchMetrics {
         n_pins: n_sa * g.n_pins,
         n_sub: n_sa * g.n_sub,
         max_energy_bal_err: max_bal,
+        t_fuel_max_k,
+        t_clad_in_max_k,
+        t_na_out_max_k,
         bytes_moved: out.bytes_moved,
+        viz,
     })
 }
 
@@ -538,7 +630,7 @@ fn run_tier2b_full_core_th(
         gap: GapModel::default(),
         nusselt: NusseltModel::SchadModified,
     };
-    let mut agg = solve_tier2b_homogeneous_group(sub, &mox_spec, n_mox, 8.4e6, 36.0, &cfg)?;
+    let mut agg = solve_tier2b_homogeneous_group(sub, &mox_spec, n_mox, 8.4e6, 36.0, &cfg, true)?;
 
     if full_117k && n_rb > 0 {
         let rb_spec = SubchannelAssemblySpec {
@@ -553,13 +645,78 @@ fn run_tier2b_full_core_th(
             gap: GapModel::default(),
             nusselt: NusseltModel::ConstantH(8.5e4),
         };
-        let rb_m = solve_tier2b_homogeneous_group(sub, &rb_spec, n_rb, 4.5e5, 9.2, &cfg)?;
+        let rb_m = solve_tier2b_homogeneous_group(sub, &rb_spec, n_rb, 4.5e5, 9.2, &cfg, false)?;
         agg.n_pins += rb_m.n_pins;
         agg.n_sub += rb_m.n_sub;
         agg.max_energy_bal_err = agg.max_energy_bal_err.max(rb_m.max_energy_bal_err);
+        agg.t_fuel_max_k = agg.t_fuel_max_k.max(rb_m.t_fuel_max_k);
+        agg.t_clad_in_max_k = agg.t_clad_in_max_k.max(rb_m.t_clad_in_max_k);
+        agg.t_na_out_max_k = agg.t_na_out_max_k.max(rb_m.t_na_out_max_k);
         agg.bytes_moved = agg.bytes_moved.saturating_add(rb_m.bytes_moved);
     }
     Ok(agg)
+}
+
+fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Result<(), String> {
+    let (pts, vpc, cv) = viz
+        .graph
+        .export_viz_polygons_cm()
+        .map_err(|e| format!("m8b viz polys: {e:?}"))?;
+    let sub_subtitle = format!("Tier 2b GPU ({gpu_tag}): 546-Subchannel MOX Outlet Na Map");
+    write_polygon_heatmap_svg(
+        &out_dir.join("m8b_gpu_subchannel_outlet.svg"),
+        &pts,
+        vpc,
+        &cv,
+        &viz.t_na_sub_out_k,
+        None,
+        &HeatmapSpec {
+            title: "GPU 546-Subchannel Outlet Sodium Temperature",
+            subtitle: &sub_subtitle,
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "T_{Na,out} [K]",
+            colormap: ColorMap::Inferno,
+            show_cell_edges: true,
+        },
+    )
+    .map_err(|e| format!("m8b subchannel svg: {e}"))?;
+
+    let pin_title = format!("GPU Tier 2b Hot MOX Pin Axial Profile ({gpu_tag})");
+    write_multi_line_chart_svg(
+        &out_dir.join("m8b_gpu_hot_pin_axial.svg"),
+        &pin_title,
+        "Active Axial Height z [cm]",
+        "Temperature T [K]",
+        &[
+            LineSeriesSpec {
+                label: "Peak Fuel T_{f,max}",
+                color: "#dc2626",
+                points: &viz.t_fuel_max_z,
+            },
+            LineSeriesSpec {
+                label: "Vol-Avg Fuel T_{f,avg}",
+                color: "#ea580c",
+                points: &viz.t_fuel_avg_z,
+            },
+            LineSeriesSpec {
+                label: "Inner Clad T_{ci}",
+                color: "#2563eb",
+                points: &viz.t_clad_in_z,
+            },
+            LineSeriesSpec {
+                label: "Outer Clad T_{co}",
+                color: "#0891b2",
+                points: &viz.t_clad_out_z,
+            },
+            LineSeriesSpec {
+                label: "Max Subchannel T_{Na}",
+                color: "#059669",
+                points: &viz.t_na_max_z,
+            },
+        ],
+    )
+    .map_err(|e| format!("m8b hot pin svg: {e}"))
 }
 
 fn resolve_oracle_dir_opt(opts: &M8bBenchOpts) -> Option<PathBuf> {
@@ -656,6 +813,15 @@ fn build_m8b_summary_rows(
             "tier2b_energy_bal_err",
             format!("{:.6e}", th_m.max_energy_bal_err),
         ),
+        ("tier2b_t_fuel_max_k", format!("{:.2}", th_m.t_fuel_max_k)),
+        (
+            "tier2b_t_clad_in_max_k",
+            format!("{:.2}", th_m.t_clad_in_max_k),
+        ),
+        (
+            "tier2b_t_na_out_max_k",
+            format!("{:.2}", th_m.t_na_out_max_k),
+        ),
         ("sp3_wall_s", format!("{:.4}", times.sp3_s)),
         ("cram_wall_s", format!("{:.4}", times.cram_s)),
         ("tier2b_th_wall_s", format!("{:.4}", times.tier2b_th_s)),
@@ -749,6 +915,10 @@ fn run_m8b_bench_impl(opts: &M8bBenchOpts) -> Result<(), String> {
         &times,
     );
     write_m8b_summary_csv(&opts.out_dir.join("m8b_summary.csv"), &rows)?;
+    if let Some(viz) = &th_m.viz {
+        let gpu_tag = format!("{} {}", rt.info.name, rt.info.arch.sm_tag());
+        write_m8b_svgs(&opts.out_dir, &gpu_tag, viz)?;
+    }
     export_gpu_run_meta(
         &opts.out_dir.join("run_meta.csv"),
         "m8b_bench",

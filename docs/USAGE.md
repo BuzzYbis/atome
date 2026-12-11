@@ -279,7 +279,7 @@ The four generated PDFs inside gitignored `export/` are:
 - `export/main_physics.pdf` — **ATOME-SPEC-01** ([`docs/main_physics.typ`](../docs/main_physics.typ))
 - `export/main_numerics.pdf` — **ATOME-SPEC-02** ([`docs/main_numerics.typ`](../docs/main_numerics.typ))
 - `export/main_results.pdf` — **ATOME-REPORT-01** ([`docs/main_results.typ`](../docs/main_results.typ))
-- `export/main_result_gpu.pdf` — **ATOME-REPORT-01-GPU** ([`docs/main_result_gpu.typ`](../docs/main_result_gpu.typ), CPU vs. Colab G4 Blackwell vs. H100 Hopper comparison)
+- `export/main_result_gpu.pdf` — **ATOME-REPORT-01-GPU** ([`docs/main_result_gpu.typ`](../docs/main_result_gpu.typ), CPU vs. Colab L4 Ada / G4 Blackwell / H100 Hopper comparison)
 - `export/main_guide.pdf` — **ATOME-GUIDE-01** ([`docs/main_guide.typ`](../docs/main_guide.typ), novice guide to every schematic & table)
 
 ### 6. Performance Profiling & Hardware Counters
@@ -336,9 +336,10 @@ make cuda-probe          # Probe attached NVIDIA GPU, CUDA driver/NVRTC & ECC st
 make dump-oracle         # Freeze SHA-256 CPU-oracle parity fixtures into $(ORACLE_DIR)
 make cuda-verify-oracle  # Verify GPU SpMV, SP3/117k-pins, CRAM-16 & Tier 2b TH against $(ORACLE_DIR)
 make m8b-bench FAST=1    # Run full Blackwell M8b suite (add FULL_117K=1 for MOX+RB 117,493 pins)
+make report-gpu GPU_SLOT=l4 FULL_117K=1   # Populate docs/results_gpu/l4 & compile export/main_result_gpu.pdf
 make report-gpu GPU_SLOT=g4 FULL_117K=1   # Populate docs/results_gpu/g4 & compile export/main_result_gpu.pdf
 make report-gpu GPU_SLOT=h100 FULL_117K=1 # Populate docs/results_gpu/h100 & compile export/main_result_gpu.pdf
-make docs-gpu            # Recompile export/main_result_gpu.pdf from docs/results_gpu/* CSVs/SVGs
+make docs-gpu                             # Recompile export/main_result_gpu.pdf from docs/results_gpu/* CSVs/SVGs
 make colab-jeff33-dry-run # Preview zero-Python NJOY2016 + headless OpenMC JEFF-3.3 bundle pipeline
 ```
 

@@ -14,6 +14,9 @@ cram_atom_err,0.000000e0
 tier2b_th_pins,0
 tier2b_th_subchannels,0
 tier2b_energy_bal_err,0.000000e0
+tier2b_t_fuel_max_k,0.00
+tier2b_t_clad_in_max_k,0.00
+tier2b_t_na_out_max_k,0.00
 sp3_wall_s,0.0000
 cram_wall_s,0.0000
 tier2b_th_wall_s,0.0000
