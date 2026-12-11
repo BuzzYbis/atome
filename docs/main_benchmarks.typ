@@ -203,7 +203,7 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
 = M8b Multi-GPU Performance, Memory & Throughput Scorecard
 
 #guide-box([Benchmark Scope & Precision-Tier Comparison], [
-  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones, whereas `ultra` runs `Tri(2) × 40L` (`882,240` cells, $53.3 times$ larger) and `8,192` CRAM zones. By contrast, the *Tier 2b `220,560 × 33G` (`14.56M` unknowns) `odCMFD` benchmark* keeps identical mesh size and tolerances across `standard` and `ultra`, directly measuring architectural + code optimizations across GPUs (`2.5 GiB` device-resident BSR, zero-host-sync scatter, adaptive PCG batching, and session caching).
+  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. When `m8b-only` is re-run at a higher tier (for example `extreme` on `A100`), @tab:bench-m8b-compare reflects the latest `m8b_summary.csv` while @tab:bench-m0-m8-suite preserves the last full `M0--M8b` suite run until re-run at that tier. By contrast, the *Tier 2b `220,560 × 33G` (`14.56M` unknowns) `odCMFD` benchmark* keeps identical mesh size and tolerances across `standard`--`extreme`, directly measuring architectural and solver optimizations across GPUs (`2.5 GiB` device-resident BSR, zero-host-sync scatter, adaptive PCG batching, and session caching).
 ])
 
 #figure(
@@ -335,7 +335,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
       columns: (0.94fr, 1.02fr, 1.12fr, 0.72fr, 0.72fr, 0.72fr),
       align: (left, left, left, left, left, left),
       table.header(
-        [*Precision Parameter*], [*CPU (`#cpu-tier`)*], [*L4 (`sm_89`)*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
+        [*Precision Parameter*], [*CPU (#raw(cpu-tier))*], [*L4 (`sm_89`)*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
       ),
       ..for (label, key) in (
         ([Preset tier], "tier"),
@@ -364,7 +364,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
       },
     )
   ],
-  caption: [CPU (`#cpu-tier`) preset (`docs/results/precision_config.csv`) vs. GPU parameterized precision configurations read from `docs/results_gpu/{l4,a100,g4,h100}/precision_config.csv`.],
+  caption: [CPU (#raw(cpu-tier)) preset (`docs/results/precision_config.csv`) vs. GPU parameterized precision configurations read from `docs/results_gpu/{l4,a100,g4,h100}/precision_config.csv`.],
 ) <tab:bench-precision-config>
 
 #let cpu-viz-meta = csv("results/viz_demo/run_meta.csv").at(1)
@@ -394,7 +394,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
       columns: (0.76fr, 0.46fr, 0.76fr, 1.12fr, 0.96fr, 0.96fr, 0.96fr),
       align: (left, center, right, left, left, left, left),
       table.header(
-        [*Stage*], [*Mile.*], [*CPU (`#cpu-tier`, s)*], [*L4 (`sm_89`) Wall & Scale*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
+        [*Stage*], [*Mile.*], [*CPU (#raw(cpu-tier), s)*], [*L4 (`sm_89`) Wall & Scale*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
       ),
       ..for (stage, mile, cpu-cell) in (
         ("m0_m1", "M0-M1", [Contract + XS]),
@@ -439,7 +439,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
         image("results_gpu/" + slot + "/m8b_gpu_subchannel_outlet.svg", width: 100%),
         image("results_gpu/" + slot + "/m8b_gpu_hot_pin_axial.svg", width: 100%),
       ),
-      caption: [Benchmark verification maps on #label (`tier=#kv.at("precision_tier", default: "standard")`): `546`-subchannel MOX outlet temperature (left) and hot MOX pin axial thermal profile from GPU `TDMA` (`#kv.at("tier2b_th_pins")` pins, right).],
+      caption: [Benchmark verification maps on #label (#raw("tier=" + kv.at("precision_tier", default: "standard"))): `546`-subchannel MOX outlet temperature (left) and hot MOX pin axial thermal profile from GPU `TDMA` (#kv.at("tier2b_th_pins") pins, right).],
     )
   ]
 }

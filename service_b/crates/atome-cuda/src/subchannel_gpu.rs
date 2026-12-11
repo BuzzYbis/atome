@@ -495,6 +495,222 @@ impl<'a> GpuSubchannelEngine<'a> {
         Ok((d_favg, d_fmax, d_ci, d_co))
     }
 
+    /// Benchmarks subchannel fluid march (`subchannel_axial_march_block_f64`) and radial pin
+    /// `TDMA` (`subchannel_pin_tdma_f64`) separately using `CU_EVENT_DEFAULT` timing events.
+    /// Returns `(fluid_samples_ms, tdma_samples_ms, fluid_bytes, tdma_bytes)`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] on length mismatches or CUDA timing errors.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "times isolated subchannel fluid and pin TDMA GPU kernels separately over preallocated device buffers"
+    )]
+    pub fn bench_homogeneous_batch_split(
+        &self,
+        spec: &SubchannelAssemblySpec,
+        pin_power_flat_w: &[f64],
+        mdot_sa: &[f64],
+        t_in_sa_k: &[f64],
+        p_out_pa: f64,
+        cfg: &SubchannelConfig,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>, usize, usize), SolverErr> {
+        let n_sa = mdot_sa.len();
+        let g = &spec.graph;
+        let nz = spec.dz_m.len();
+        if n_sa == 0 || t_in_sa_k.len() != n_sa || pin_power_flat_w.len() != n_sa * g.n_pins * nz {
+            return Err(SolverErr::InvalidInput(
+                "bench_homogeneous_batch_split slice mismatch".to_owned(),
+            ));
+        }
+        let prep = prepare_subchannel_batch_inputs(spec, mdot_sa, t_in_sa_k, p_out_pa)?;
+        let stream = self.rt.context().default_stream();
+        let d_dz = htod_slice(&stream, &spec.dz_m, "dz")?;
+        let d_pwr = htod_slice(&stream, pin_power_flat_w, "pwr")?;
+        let (nusselt_mode, const_h) = gpu_nusselt_mode(spec.nusselt)?;
+        let d_adj_rp = htod_slice(&stream, &g.adj_row_ptr, "adj_rp")?;
+        let d_adj_ci = htod_slice(&stream, &g.adj_col_idx, "adj_ci")?;
+        let d_gap_d = htod_slice(&stream, &prep.adj_gap_over_dist, "gap_d")?;
+        let d_gw = htod_slice(&stream, &g.adj_gap_width_m, "gw")?;
+        let d_sw = htod_slice(&stream, &g.adj_swirl_dir, "sw")?;
+        let d_sp_rp = htod_slice(&stream, &g.sub_pin_row_ptr, "sp_rp")?;
+        let d_sp_ci = htod_slice(&stream, &g.sub_pin_col_idx, "sp_ci")?;
+        let d_sp_w = htod_slice(&stream, &g.sub_pin_weight, "sp_w")?;
+        let d_msub = htod_slice(&stream, &prep.mdot_sub_flat, "msub")?;
+        let d_mix = htod_slice(&stream, &prep.mix_params_flat, "mix")?;
+        let d_tin = htod_slice(&stream, &prep.t_in_vec, "tin")?;
+        let sub_nodes = n_sa * g.n_sub * nz;
+        let pin_nodes = n_sa * g.n_pins * nz;
+        let mut d_h_sub = stream
+            .alloc_zeros::<f64>(sub_nodes)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench sub h: {e:?}")))?;
+        let mut d_t_sub = stream
+            .alloc_zeros::<f64>(sub_nodes)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench sub t: {e:?}")))?;
+        let mut d_hconv = stream
+            .alloc_zeros::<f64>(n_sa * nz)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench sub hconv: {e:?}")))?;
+
+        let (n_sa_i, n_sub_i, nz_i, n_pins_i) = (
+            i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?,
+            i32::try_from(g.n_sub).map_err(|_| SolverErr::InvalidInput("n_sub".to_owned()))?,
+            i32::try_from(nz).map_err(|_| SolverErr::InvalidInput("nz".to_owned()))?,
+            i32::try_from(g.n_pins).map_err(|_| SolverErr::InvalidInput("n_pins".to_owned()))?,
+        );
+        let (en_mix, en_sw, en_cond) = (
+            i32::from(cfg.enable_wire_mixing),
+            i32::from(cfg.enable_edge_swirl),
+            i32::from(cfg.enable_conduction),
+        );
+        let fluid_cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (
+                u32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("grid n_sa".to_owned()))?,
+                1,
+                1,
+            ),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let fluid_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            #[allow(
+                unsafe_code,
+                reason = "benchmarking isolated subchannel fluid march kernel over preallocated buffers"
+            )]
+            unsafe {
+                cudarc::driver::PushKernelArg::arg(
+                    cudarc::driver::PushKernelArg::arg(
+                        cudarc::driver::PushKernelArg::arg(
+                            stream
+                                .launch_builder(&self.lib.subchannel_axial_march_block_f64)
+                                .arg(&n_sa_i)
+                                .arg(&n_sub_i)
+                                .arg(&nz_i)
+                                .arg(&g.d_h_m[0])
+                                .arg(&g.bundle.a_flow_m2)
+                                .arg(&g.bundle.d_h_m)
+                                .arg(&g.bundle.p_over_d)
+                                .arg(&nusselt_mode)
+                                .arg(&const_h)
+                                .arg(&d_adj_rp)
+                                .arg(&d_adj_ci)
+                                .arg(&d_gap_d)
+                                .arg(&d_gw)
+                                .arg(&d_sw)
+                                .arg(&d_sp_rp)
+                                .arg(&d_sp_ci)
+                                .arg(&d_sp_w)
+                                .arg(&n_pins_i)
+                                .arg(&d_dz)
+                                .arg(&d_pwr)
+                                .arg(&d_msub)
+                                .arg(&d_mix)
+                                .arg(&d_tin)
+                                .arg(&en_mix)
+                                .arg(&en_sw)
+                                .arg(&en_cond)
+                                .arg(&cfg.layer_tol_rel),
+                            &mut d_h_sub,
+                        ),
+                        &mut d_t_sub,
+                    ),
+                    &mut d_hconv,
+                )
+                .launch(fluid_cfg)
+                .map_err(|e| SolverErr::InvalidInput(format!("bench fluid launch: {e:?}")))?;
+            }
+            Ok(())
+        })?;
+
+        let nr = spec.pin_mesh.geom.n_radial();
+        let nf = spec.pin_mesh.geom.n_fuel;
+        let (nr_i, nf_i, max_pic_i) = (
+            i32::try_from(nr).map_err(|_| SolverErr::InvalidInput("nr".to_owned()))?,
+            i32::try_from(nf).map_err(|_| SolverErr::InvalidInput("nf".to_owned()))?,
+            i32::try_from(cfg.pin_cfg.max_picard_iters)
+                .map_err(|_| SolverErr::InvalidInput("max_picard".to_owned()))?,
+        );
+        let d_ps_rp = htod_slice(&stream, &g.pin_sub_row_ptr, "ps_rp")?;
+        let d_ps_ci = htod_slice(&stream, &g.pin_sub_col_idx, "ps_ci")?;
+        let d_ps_w = htod_slice(&stream, &g.pin_sub_weight, "ps_w")?;
+        let d_s_area = htod_slice(&stream, &spec.pin_mesh.area, "s_area")?;
+        let d_s_dr = htod_slice(&stream, &spec.pin_mesh.dr, "s_dr")?;
+        let d_f_r = htod_slice(&stream, &spec.pin_mesh.r_hi, "f_r")?;
+        let mut d_favg = stream
+            .alloc_zeros::<f64>(pin_nodes)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench pin favg: {e:?}")))?;
+        let mut d_fmax = stream
+            .alloc_zeros::<f64>(pin_nodes)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench pin fmax: {e:?}")))?;
+        let mut d_ci = stream
+            .alloc_zeros::<f64>(pin_nodes)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench pin ci: {e:?}")))?;
+        let mut d_co = stream
+            .alloc_zeros::<f64>(pin_nodes)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench pin co: {e:?}")))?;
+        let x_stoich = 2.0 - spec.fuel.om_ratio;
+        let pin_cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (crate::kernels::checked_grid_1d(n_sa * g.n_pins, 128)?, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let tdma_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            #[allow(
+                unsafe_code,
+                reason = "benchmarking isolated pin TDMA kernel over preallocated buffers"
+            )]
+            unsafe {
+                cudarc::driver::PushKernelArg::arg(
+                    cudarc::driver::PushKernelArg::arg(
+                        cudarc::driver::PushKernelArg::arg(
+                            cudarc::driver::PushKernelArg::arg(
+                                stream
+                                    .launch_builder(&self.lib.subchannel_pin_tdma_f64)
+                                    .arg(&n_sa_i)
+                                    .arg(&n_pins_i)
+                                    .arg(&n_sub_i)
+                                    .arg(&nz_i)
+                                    .arg(&nr_i)
+                                    .arg(&nf_i)
+                                    .arg(&spec.pin_mesh.geom.r_fo_m)
+                                    .arg(&spec.pin_mesh.geom.r_ci_m)
+                                    .arg(&spec.pin_mesh.geom.r_co_m)
+                                    .arg(&spec.pin_mesh.area_fuel)
+                                    .arg(&prep.delta_gap_m)
+                                    .arg(&x_stoich)
+                                    .arg(&spec.fuel.porosity)
+                                    .arg(&spec.fuel.burnup_gwd_thm)
+                                    .arg(&cfg.pin_cfg.picard_tol_k)
+                                    .arg(&max_pic_i)
+                                    .arg(&d_ps_rp)
+                                    .arg(&d_ps_ci)
+                                    .arg(&d_ps_w)
+                                    .arg(&d_s_area)
+                                    .arg(&d_s_dr)
+                                    .arg(&d_f_r)
+                                    .arg(&d_dz)
+                                    .arg(&d_pwr)
+                                    .arg(&d_t_sub)
+                                    .arg(&d_hconv),
+                                &mut d_favg,
+                            ),
+                            &mut d_fmax,
+                        ),
+                        &mut d_ci,
+                    ),
+                    &mut d_co,
+                )
+                .launch(pin_cfg)
+                .map_err(|e| SolverErr::InvalidInput(format!("bench pin launch: {e:?}")))?;
+            }
+            Ok(())
+        })?;
+        let fluid_bytes = (sub_nodes * 2 + pin_nodes + n_sa * nz) * 8;
+        let tdma_bytes = (pin_nodes * 5 + sub_nodes + n_sa * nz) * 8;
+        Ok((fluid_ms, tdma_ms, fluid_bytes, tdma_bytes))
+    }
+
     /// Compares GPU subchannel fluid and explicit pin solutions against a CPU
     /// [`SubchannelAssemblySolution`] (`max |dT_na|`, `max |dT_pin|`).
     #[must_use]

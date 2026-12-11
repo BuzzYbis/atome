@@ -1,6 +1,7 @@
 //! Feature-gated (`--features cuda`) CLI drivers for M8b GPU probe, 4-suite CPU-oracle
 //! parity verification (`cuda-verify-oracle`), and full-core Blackwell RTX benchmarks (`m8b-bench`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,17 +14,21 @@ use atome_cuda::{
     MAX_M8B_VRAM_BYTES, OracleSpxCtx, cram_chunk_zones, estimate_core_vram_bytes,
     verify_gpu_against_cpu_oracle,
 };
-use atome_data::{AssemblyZone, EigenTol, GpuBufferLayout, Kelvin, Pascal};
+use atome_data::{
+    AssemblyZone, CoreBoundaryInputs, EigenTol, FluxVec, GpuBufferLayout, Kelvin, KgPerS, Pascal,
+    ThermalHydraulicsModel,
+};
 use atome_io::oracle::read_cpu_oracle_dir;
 use atome_kernel::cast::{u64_to_f64, usize_to_f64};
 use atome_mesh::{GeometryEngine, HexSubdivision, SpxRegionIndices};
 use atome_neutronics::{
     CmfdConfig, EigenConfig, MeshSparsityPattern, MultiGroupOperator, PrecondKind, TransportMode,
+    normalize_power,
 };
 use atome_th::{
     Clad316TiSpec, CoolantEos, GapModel, MoxFuelSpec, NusseltModel, PinGeometry, RadialMesh,
-    SodiumFinkLeibowitz, SubchannelAssemblySpec, SubchannelConfig, SubchannelGraph,
-    compute_subchannel_flow_split,
+    SodiumFinkLeibowitz, SubchannelAssemblySpec, SubchannelConfig, SubchannelGraph, ThModelConfig,
+    ThSpatialMapper, build_spx_core_channels, compute_subchannel_flow_split,
 };
 use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
 use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg};
@@ -146,7 +151,7 @@ fn parse_m8b_bench_args(args: &[String]) -> Result<M8bBenchOpts, String> {
     Ok(opts)
 }
 
-fn ptx_cache_dir_from_opt(dir: Option<PathBuf>) -> PathBuf {
+pub(crate) fn ptx_cache_dir_from_opt(dir: Option<PathBuf>) -> PathBuf {
     dir.unwrap_or_else(|| std::env::temp_dir().join("atome_ptx_cache"))
 }
 
@@ -465,6 +470,7 @@ struct GpuTier2bVizData {
 }
 
 fn extract_tier2b_viz(
+    local_sa: usize,
     sa_meta: (usize, i32, i32),
     spec: &SubchannelAssemblySpec,
     out: &atome_cuda::GpuSubchannelBatchOut,
@@ -472,14 +478,16 @@ fn extract_tier2b_viz(
     let (sa_index, q, r) = sa_meta;
     let g = &spec.graph;
     let nz = spec.dz_m.len();
+    let sc_off = local_sa * g.n_sub * nz;
+    let p_off = local_sa * g.n_pins * nz;
     let t_na_sub_out_k: Vec<f64> = (0..g.n_sub)
-        .map(|sc| out.t_na_sub_k[sc * nz + (nz - 1)])
+        .map(|sc| out.t_na_sub_k[sc_off + sc * nz + (nz - 1)])
         .collect();
     let mut best_pin = 0_usize;
     let mut best_tci = f64::NEG_INFINITY;
     for pin in 0..g.n_pins {
         for iz in 0..nz {
-            let v = out.t_clad_in_pin_k[pin * nz + iz];
+            let v = out.t_clad_in_pin_k[p_off + pin * nz + iz];
             if v > best_tci {
                 best_tci = v;
                 best_pin = pin;
@@ -495,9 +503,12 @@ fn extract_tier2b_viz(
     let mut t_clad_in_z = Vec::with_capacity(nz);
     let mut t_clad_out_z = Vec::with_capacity(nz);
     let mut t_na_adj_z = Vec::with_capacity(nz);
-    let base_p = best_pin * nz;
+    let base_p = p_off + best_pin * nz;
+    let mut z_acc_cm = 0.0_f64;
     for iz in 0..nz {
-        let z_cm = 100.0 * (usize_to_f64(iz) + 0.5) / usize_to_f64(nz);
+        let dz_cm = spec.dz_m[iz] * 100.0;
+        let z_cm = z_acc_cm + 0.5 * dz_cm;
+        z_acc_cm += dz_cm;
         let tf_max = out.t_fuel_max_pin_k[base_p + iz];
         let tf_avg = out.t_fuel_avg_pin_k[base_p + iz];
         let t_ci = out.t_clad_in_pin_k[base_p + iz];
@@ -507,7 +518,7 @@ fn extract_tier2b_viz(
             let sc = usize::try_from(g.pin_sub_col_idx[k])
                 .map_err(|_| "viz pin_sub col_idx overflow".to_owned())?;
             let w = g.pin_sub_weight[k];
-            t_na_adj += w * out.t_na_sub_k[sc * nz + iz];
+            t_na_adj += w * out.t_na_sub_k[sc_off + sc * nz + iz];
         }
         if tf_max + 1.0e-9 < tf_avg
             || tf_avg + 1.0e-9 < t_ci
@@ -539,19 +550,261 @@ fn extract_tier2b_viz(
     })
 }
 
+struct Tier2bGroupInputs {
+    sa_indices: Vec<usize>,
+    sa_qr: Vec<(i32, i32)>,
+    mdot_sa: Vec<f64>,
+    sa_total_powers_w: Vec<f64>,
+    pin_power_flat: Vec<f64>,
+    extract_viz: bool,
+}
+
+struct SpxRealM8bPowersAndFlows {
+    p_nodes_w: Vec<f64>,
+    sa_powers_w: Vec<f64>,
+    mdot_sa_kg_s: Vec<f64>,
+}
+
+fn compute_spx_real_m8b_powers_and_flows(
+    conf1: &crate::sfr_bench::SpxCudaConf1Setup,
+    flux_fwd: &FluxVec,
+) -> Result<SpxRealM8bPowersAndFlows, String> {
+    let n_sa = conf1.map.assemblies.len();
+    let nz_3d = conf1.mesh.nz();
+    let p_th_core = if conf1.map.sector_120 {
+        1.0e9_f64
+    } else {
+        3.0e9_f64
+    };
+    let mdot_core = if conf1.map.sector_120 {
+        5_466.666_7_f64
+    } else {
+        16_400.0_f64
+    };
+    let phi_norm =
+        normalize_power(&conf1.op, flux_fwd, p_th_core).map_err(|e| format!("m8b norm: {e:?}"))?;
+    let (qp, qd) = conf1
+        .op
+        .cell_prompt_and_decay_power(&phi_norm.0)
+        .map_err(|e| format!("m8b cell power: {e:?}"))?;
+    let q_cells: Vec<f64> = qp.iter().zip(&qd).map(|(&a, &b)| a + b).collect();
+    let mapper =
+        ThSpatialMapper::from_hex_z_mesh(n_sa, conf1.mesh.base_2d().cells_per_hex(), nz_3d)
+            .map_err(|e| format!("m8b th mapper: {e:?}"))?;
+    let p_nodes_w = mapper
+        .neutronics_power_to_th(&q_cells, conf1.mesh.cell_volumes())
+        .map_err(|e| format!("m8b p_nodes: {e:?}"))?;
+    let sa_powers_w: Vec<f64> = (0..n_sa)
+        .map(|sa| p_nodes_w[sa * nz_3d..(sa + 1) * nz_3d].iter().sum())
+        .collect();
+    let dz_3d_m: Vec<f64> = conf1
+        .mesh
+        .z_edges()
+        .windows(2)
+        .map(|w| (w[1] - w[0]) * 1.0e-2)
+        .collect();
+    let th_model =
+        build_spx_core_channels(&conf1.map, &dz_3d_m, 4, 2, 10.0, ThModelConfig::default())
+            .map_err(|e| format!("m8b flow model: {e:?}"))?;
+    let bc = CoreBoundaryInputs {
+        t_in: vec![Kelvin::new(668.15); n_sa],
+        mdot_core: KgPerS::new(mdot_core),
+        p_out: Pascal::new(2.0e5),
+        z_cr: vec![0.0; 2],
+    };
+    let steady = th_model
+        .solve_steady(&p_nodes_w, &bc)
+        .map_err(|e| format!("m8b graded flow solve: {e:?}"))?;
+    let mdot_sa_kg_s = steady.mdot_ch.iter().map(|m| m.get()).collect();
+    Ok(SpxRealM8bPowersAndFlows {
+        p_nodes_w,
+        sa_powers_w,
+        mdot_sa_kg_s,
+    })
+}
+
+fn build_sa_pin_factors_from_sp3(
+    map: &atome_data::CoreMap,
+    sa_powers_w: &[f64],
+    sa_idx: usize,
+    graph: &SubchannelGraph,
+    qr_map: &HashMap<(i32, i32), usize>,
+    sa_ff: &[f64],
+) -> Vec<f64> {
+    let sa = &map.assemblies[sa_idx];
+    let p_sa = sa_powers_w[sa_idx].max(1.0);
+    let dirs = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
+    let sqrt3_half = 0.5 * 3.0_f64.sqrt();
+    let mut gx = 0.0_f64;
+    let mut gy = 0.0_f64;
+    for (dq, dr) in dirs {
+        if let Some(&nbr) = qr_map.get(&(sa.q + dq, sa.r + dr)) {
+            let ux = f64::from(dq) + 0.5 * f64::from(dr);
+            let uy = sqrt3_half * f64::from(dr);
+            let rel = ((sa_powers_w[nbr] - p_sa) / p_sa).clamp(-0.6, 0.6);
+            gx += rel * ux / 3.0;
+            gy += rel * uy / 3.0;
+        }
+    }
+    let half_flat = 0.5 * graph.bundle.d_flat_in_m;
+    let mut factors = Vec::with_capacity(graph.n_pins);
+    for p in 0..graph.n_pins {
+        let base_f = sa_ff
+            .get(graph.pin_ring_major_index(p))
+            .copied()
+            .unwrap_or(1.0);
+        let xr = graph.pin_x_m[p] / half_flat;
+        let yr = graph.pin_y_m[p] / half_flat;
+        let tilt = (1.0 + 0.25 * (gx * xr + gy * yr)).clamp(0.65, 1.35);
+        factors.push(base_f * tilt);
+    }
+    let f_mean = factors.iter().sum::<f64>() / usize_to_f64(graph.n_pins);
+    if f_mean > 0.0 {
+        for v in &mut factors {
+            *v /= f_mean;
+        }
+    }
+    factors
+}
+
+fn resample_axial_profile_conservative(
+    z_edges_src: &[f64],
+    src_nodes_w: &[f64],
+    nz_out: usize,
+) -> Vec<f64> {
+    let nz_src = src_nodes_w.len();
+    if nz_out == 0 || nz_src == 0 || z_edges_src.len() != nz_src + 1 {
+        return vec![0.0_f64; nz_out];
+    }
+    let z0 = z_edges_src[0];
+    let z1 = z_edges_src[nz_src];
+    let span = z1 - z0;
+    let total_w: f64 = src_nodes_w.iter().sum();
+    if span <= 0.0 {
+        return vec![total_w / usize_to_f64(nz_out); nz_out];
+    }
+    let dz_out = span / usize_to_f64(nz_out);
+    let mut dst = vec![0.0_f64; nz_out];
+    for (is, &p_src) in src_nodes_w.iter().enumerate() {
+        let s_lo = z_edges_src[is];
+        let s_hi = z_edges_src[is + 1];
+        let s_len = s_hi - s_lo;
+        if s_len <= 0.0 {
+            continue;
+        }
+        for (io, d) in dst.iter_mut().enumerate() {
+            let o_lo = z0 + usize_to_f64(io) * dz_out;
+            let o_hi = o_lo + dz_out;
+            let ov = (s_hi.min(o_hi) - s_lo.max(o_lo)).max(0.0);
+            if ov > 0.0 {
+                *d += p_src * (ov / s_len);
+            }
+        }
+    }
+    let dst_sum: f64 = dst.iter().sum();
+    if dst_sum > 0.0 && total_w > 0.0 {
+        let corr = total_w / dst_sum;
+        for d in &mut dst {
+            *d *= corr;
+        }
+    }
+    dst
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "solves homogeneous GPU MOX/RB bundle batch and optionally extracts representative SA visualization"
+    reason = "packs per-assembly Tier 2b pin powers and flows from real 3D SP3 and TH flow split"
 )]
+fn build_group_tier2b_inputs(
+    conf1: &crate::sfr_bench::SpxCudaConf1Setup,
+    p_nodes_w: &[f64],
+    sa_powers_w: &[f64],
+    mdot_core_sa: &[f64],
+    graph: &SubchannelGraph,
+    qr_map: &HashMap<(i32, i32), usize>,
+    nz_th: usize,
+    zone_pred: impl Fn(AssemblyZone) -> bool,
+    extract_viz: bool,
+) -> Result<Tier2bGroupInputs, String> {
+    let nz_3d = conf1.mesh.nz();
+    let z_edges = conf1.mesh.z_edges();
+    let mut sa_indices = Vec::new();
+    let mut sa_qr = Vec::new();
+    let mut mdot_sa = Vec::new();
+    let mut sa_total_powers_w = Vec::new();
+    let mut pin_power_flat = Vec::new();
+    let inv_pins = 1.0_f64 / usize_to_f64(graph.n_pins);
+
+    for (sa_idx, sa) in conf1.map.assemblies.iter().enumerate() {
+        if !zone_pred(sa.zone) {
+            continue;
+        }
+        let p_s = usize::try_from(conf1.sa_pin_offsets[sa_idx])
+            .map_err(|_| "tier2b pin offset overflow".to_owned())?;
+        let p_e = usize::try_from(conf1.sa_pin_offsets[sa_idx + 1])
+            .map_err(|_| "tier2b pin offset overflow".to_owned())?;
+        let sa_ff = &conf1.pin_form_factors[p_s..p_e];
+        let pin_factors =
+            build_sa_pin_factors_from_sp3(&conf1.map, sa_powers_w, sa_idx, graph, qr_map, sa_ff);
+        let ax_nodes = resample_axial_profile_conservative(
+            z_edges,
+            &p_nodes_w[sa_idx * nz_3d..(sa_idx + 1) * nz_3d],
+            nz_th,
+        );
+        for &pf in &pin_factors {
+            for &pn in &ax_nodes {
+                pin_power_flat.push(pf * inv_pins * pn);
+            }
+        }
+        sa_indices.push(sa_idx);
+        sa_qr.push((sa.q, sa.r));
+        mdot_sa.push(mdot_core_sa[sa_idx]);
+        sa_total_powers_w.push(sa_powers_w[sa_idx]);
+    }
+
+    Ok(Tier2bGroupInputs {
+        sa_indices,
+        sa_qr,
+        mdot_sa,
+        sa_total_powers_w,
+        pin_power_flat,
+        extract_viz,
+    })
+}
+
+fn find_clad_limiting_local_sa(
+    sa_indices: &[usize],
+    t_clad_in_pin_k: &[f64],
+    n_pins: usize,
+    nz: usize,
+) -> usize {
+    let mut best_local = 0_usize;
+    let mut best_sa_idx = usize::MAX;
+    let mut best_tci = f64::NEG_INFINITY;
+    for (local_sa, &sa_idx) in sa_indices.iter().enumerate() {
+        let p_off = local_sa * n_pins * nz;
+        let sa_peak = t_clad_in_pin_k[p_off..p_off + n_pins * nz]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if sa_peak > best_tci + 1.0e-9
+            || ((sa_peak - best_tci).abs() <= 1.0e-9 && sa_idx < best_sa_idx)
+        {
+            best_tci = sa_peak;
+            best_local = local_sa;
+            best_sa_idx = sa_idx;
+        }
+    }
+    best_local
+}
+
 fn solve_tier2b_homogeneous_group(
     sub: &GpuSubchannelEngine<'_>,
     spec: &SubchannelAssemblySpec,
-    n_sa: usize,
-    total_power_sa_w: f64,
-    mdot_sa_kg_s: f64,
+    inputs: &Tier2bGroupInputs,
     cfg: &SubchannelConfig,
-    viz_sa: Option<(usize, i32, i32)>,
 ) -> Result<Tier2bBatchMetrics, String> {
+    let n_sa = inputs.sa_indices.len();
     if n_sa == 0 {
         return Ok(Tier2bBatchMetrics {
             n_pins: 0,
@@ -566,29 +819,16 @@ fn solve_tier2b_homogeneous_group(
     }
     let g = &spec.graph;
     let nz = spec.dz_m.len();
-    let mut one_sa_pwr = vec![0.0_f64; g.n_pins * nz];
-    let half_flat = 0.5 * g.bundle.d_flat_in_m;
-    let mut wsum = 0.0_f64;
-    for p in 0..g.n_pins {
-        let tilt = (1.0 + 0.20 * (g.pin_x_m[p] / half_flat)).max(0.5);
-        for iz in 0..nz {
-            let zf = (usize_to_f64(iz) + 0.5) / usize_to_f64(nz);
-            let w = tilt * (0.5 + (std::f64::consts::PI * zf).sin());
-            one_sa_pwr[p * nz + iz] = w;
-            wsum += w;
-        }
-    }
-    for v in &mut one_sa_pwr {
-        *v *= total_power_sa_w / wsum;
-    }
-    let mut pin_power_flat = Vec::with_capacity(n_sa * one_sa_pwr.len());
-    for _ in 0..n_sa {
-        pin_power_flat.extend_from_slice(&one_sa_pwr);
-    }
-    let mdot_sa = vec![mdot_sa_kg_s; n_sa];
     let t_in_sa = vec![668.15_f64; n_sa];
     let out = sub
-        .solve_homogeneous_batch_steady(spec, &pin_power_flat, &mdot_sa, &t_in_sa, 2.0e5, cfg)
+        .solve_homogeneous_batch_steady(
+            spec,
+            &inputs.pin_power_flat,
+            &inputs.mdot_sa,
+            &t_in_sa,
+            2.0e5,
+            cfg,
+        )
         .map_err(|e| format!("gpu tier2b batch: {e:?}"))?;
 
     let eos = SodiumFinkLeibowitz;
@@ -604,18 +844,19 @@ fn solve_tier2b_homogeneous_group(
     let mu_in = eos
         .viscosity(tk, p_pa)
         .map_err(|e| format!("tier2b mu: {e:?}"))?;
-    let (_, mdot_sub) = compute_subchannel_flow_split(g, mdot_sa_kg_s, rho_in, mu_in)
-        .map_err(|e| format!("tier2b split: {e:?}"))?;
 
     let mut max_bal = 0.0_f64;
     for sa in 0..n_sa {
+        let (_, mdot_sub) = compute_subchannel_flow_split(g, inputs.mdot_sa[sa], rho_in, mu_in)
+            .map_err(|e| format!("tier2b split: {e:?}"))?;
         let adv_w: f64 = (0..g.n_sub)
             .map(|sc| {
                 let idx = (sa * g.n_sub + sc) * nz + (nz - 1);
                 mdot_sub[sc] * (out.h_na_sub_j_kg[idx] - h_in)
             })
             .sum();
-        let err = (adv_w - total_power_sa_w).abs() / total_power_sa_w.max(1.0);
+        let p_sa = inputs.sa_total_powers_w[sa];
+        let err = (adv_w - p_sa).abs() / p_sa.max(1.0);
         max_bal = max_bal.max(err);
     }
     if max_bal >= 1.0e-12 {
@@ -637,9 +878,17 @@ fn solve_tier2b_homogeneous_group(
     let t_na_out_max_k = (0..n_sa)
         .flat_map(|sa| (0..g.n_sub).map(move |sc| t_na_slice[(sa * g.n_sub + sc) * nz + (nz - 1)]))
         .fold(f64::NEG_INFINITY, f64::max);
-    let viz = match viz_sa {
-        Some(sa_meta) => Some(extract_tier2b_viz(sa_meta, spec, &out)?),
-        None => None,
+    let viz = if inputs.extract_viz {
+        let best_local =
+            find_clad_limiting_local_sa(&inputs.sa_indices, &out.t_clad_in_pin_k, g.n_pins, nz);
+        let sa_meta = (
+            inputs.sa_indices[best_local],
+            inputs.sa_qr[best_local].0,
+            inputs.sa_qr[best_local].1,
+        );
+        Some(extract_tier2b_viz(best_local, sa_meta, spec, &out)?)
+    } else {
+        None
     };
     Ok(Tier2bBatchMetrics {
         n_pins: n_sa * g.n_pins,
@@ -653,57 +902,51 @@ fn solve_tier2b_homogeneous_group(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "solves MOX and optionally RB full-core Tier 2b subchannel batches from real 3D power/flow inputs"
+)]
 fn run_tier2b_full_core_th(
     sub: &GpuSubchannelEngine<'_>,
-    map: &atome_data::CoreMap,
+    conf1: &crate::sfr_bench::SpxCudaConf1Setup,
+    p_nodes_w: &[f64],
+    sa_powers_w: &[f64],
+    mdot_core_sa: &[f64],
     nz_th: usize,
     pin_shells: (usize, usize),
     full_117k: bool,
 ) -> Result<Tier2bBatchMetrics, String> {
-    let n_mox = map
-        .assemblies
-        .iter()
-        .filter(|sa| {
-            matches!(
-                sa.zone,
-                AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox
-            )
-        })
-        .count();
-    let n_rb = map
-        .assemblies
-        .iter()
-        .filter(|sa| sa.zone == AssemblyZone::RadialBlanket)
-        .count();
     let nz_th = nz_th.max(4);
     let (nf, nc) = clamp_gpu_shells(pin_shells);
-    let dz_th = vec![1.0_f64 / usize_to_f64(nz_th); nz_th];
+    let z_edges = conf1.mesh.z_edges();
+    let z_total_m = if let (Some(&z0), Some(&z1)) = (z_edges.first(), z_edges.last()) {
+        ((z1 - z0) * 1.0e-2).max(1.0)
+    } else {
+        1.0
+    };
+    let dz_th = vec![z_total_m / usize_to_f64(nz_th); nz_th];
     let cfg = SubchannelConfig::default();
 
-    let rep_mox = map
-        .assemblies
-        .iter()
-        .enumerate()
-        .find(|(_, sa)| {
-            sa.q == 0
-                && sa.r == 0
-                && matches!(
-                    sa.zone,
-                    AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox
-                )
-        })
-        .or_else(|| {
-            map.assemblies.iter().enumerate().find(|(_, sa)| {
-                matches!(
-                    sa.zone,
-                    AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox
-                )
-            })
-        })
-        .map_or((0_usize, 0_i32, 0_i32), |(idx, sa)| (idx, sa.q, sa.r));
+    let mut qr_map = HashMap::with_capacity(conf1.map.assemblies.len());
+    for (idx, sa) in conf1.map.assemblies.iter().enumerate() {
+        qr_map.insert((sa.q, sa.r), idx);
+    }
 
+    let mox_graph =
+        SubchannelGraph::superphenix_mox_271().map_err(|e| format!("mox graph: {e:?}"))?;
+    let mox_inputs = build_group_tier2b_inputs(
+        conf1,
+        p_nodes_w,
+        sa_powers_w,
+        mdot_core_sa,
+        &mox_graph,
+        &qr_map,
+        nz_th,
+        |z| matches!(z, AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox),
+        true,
+    )?;
     let mox_spec = SubchannelAssemblySpec {
-        graph: SubchannelGraph::superphenix_mox_271().map_err(|e| format!("mox graph: {e:?}"))?,
+        graph: mox_graph,
         dz_m: dz_th.clone(),
         k_orif_inlet: 16.5,
         boiling_margin_k: 10.0,
@@ -714,12 +957,29 @@ fn run_tier2b_full_core_th(
         gap: GapModel::default(),
         nusselt: NusseltModel::SchadModified,
     };
-    let mut agg =
-        solve_tier2b_homogeneous_group(sub, &mox_spec, n_mox, 8.4e6, 36.0, &cfg, Some(rep_mox))?;
+    let mut agg = solve_tier2b_homogeneous_group(sub, &mox_spec, &mox_inputs, &cfg)?;
 
-    if full_117k && n_rb > 0 {
+    let has_rb = conf1
+        .map
+        .assemblies
+        .iter()
+        .any(|sa| sa.zone == AssemblyZone::RadialBlanket);
+    if full_117k && has_rb {
+        let rb_graph =
+            SubchannelGraph::superphenix_rb_91().map_err(|e| format!("rb graph: {e:?}"))?;
+        let rb_inputs = build_group_tier2b_inputs(
+            conf1,
+            p_nodes_w,
+            sa_powers_w,
+            mdot_core_sa,
+            &rb_graph,
+            &qr_map,
+            nz_th,
+            |z| z == AssemblyZone::RadialBlanket,
+            false,
+        )?;
         let rb_spec = SubchannelAssemblySpec {
-            graph: SubchannelGraph::superphenix_rb_91().map_err(|e| format!("rb graph: {e:?}"))?,
+            graph: rb_graph,
             dz_m: dz_th,
             k_orif_inlet: 260.0,
             boiling_margin_k: 10.0,
@@ -730,7 +990,7 @@ fn run_tier2b_full_core_th(
             gap: GapModel::default(),
             nusselt: NusseltModel::ConstantH(8.5e4),
         };
-        let rb_m = solve_tier2b_homogeneous_group(sub, &rb_spec, n_rb, 4.5e5, 9.2, &cfg, None)?;
+        let rb_m = solve_tier2b_homogeneous_group(sub, &rb_spec, &rb_inputs, &cfg)?;
         agg.n_pins += rb_m.n_pins;
         agg.n_sub += rb_m.n_sub;
         agg.max_energy_bal_err = agg.max_energy_bal_err.max(rb_m.max_energy_bal_err);
@@ -777,7 +1037,7 @@ fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Resu
     write_multi_line_chart_svg(
         &out_dir.join("m8b_gpu_hot_pin_axial.svg"),
         &pin_title,
-        "Active Axial Height z [cm]",
+        "Axial Height z [cm]",
         "Temperature T [K]",
         &[
             LineSeriesSpec {
@@ -1183,20 +1443,18 @@ fn execute_m8b_gpu_stages(
             &mut ctx.sp3_cache,
         )
         .map_err(|e| format!("m8b sp3 cmfd adjoint: {e:?}"))?;
-    let sa_powers: Vec<f64> = conf1
-        .map
-        .assemblies
-        .iter()
-        .map(|sa| match sa.zone {
-            AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox => 8.38e6,
-            AssemblyZone::RadialBlanket => 3.3e5,
-            _ => 0.0,
-        })
-        .collect();
+    let t_prep = Instant::now();
+    let real_pf = compute_spx_real_m8b_powers_and_flows(&conf1, &fwd.solution.flux)?;
+    let prep_s = t_prep.elapsed().as_secs_f64();
+    host_setup_s += prep_s;
     let (pins_gpu, b_pins) = sp3
-        .reconstruct_pins_gpu(&conf1.sa_pin_offsets, &sa_powers, &conf1.pin_form_factors)
+        .reconstruct_pins_gpu(
+            &conf1.sa_pin_offsets,
+            &real_pf.sa_powers_w,
+            &conf1.pin_form_factors,
+        )
         .map_err(|e| format!("m8b pin recon: {e:?}"))?;
-    let sp3_s = t_sp3.elapsed().as_secs_f64();
+    let sp3_s = (t_sp3.elapsed().as_secs_f64() - prep_s).max(0.0);
     let b_sp3 = b_fwd.saturating_add(b_adj).saturating_add(b_pins);
     ctx.record_bytes(b_sp3);
     ctx.sp3_cache.clear();
@@ -1226,7 +1484,10 @@ fn execute_m8b_gpu_stages(
     let sub = GpuSubchannelEngine::new(&ctx.rt, &ctx.lib);
     let th_m = run_tier2b_full_core_th(
         &sub,
-        &conf1.map,
+        &conf1,
+        &real_pf.p_nodes_w,
+        &real_pf.sa_powers_w,
+        &real_pf.mdot_sa_kg_s,
         prec.m8b_th_nz,
         prec.clamped_gpu_pin_shells(),
         prec.m8b_full_117k,
@@ -1508,7 +1769,7 @@ mod tests {
             t_clad_out_pin_k: cpu.t_clad_out_pin_k.clone(),
             bytes_moved: 0,
         };
-        let viz = super::extract_tier2b_viz((459, 0, 0), &spec, &batch_out).expect("viz ok");
+        let viz = super::extract_tier2b_viz(0, (459, 0, 0), &spec, &batch_out).expect("viz ok");
         assert_eq!(viz.sa_index, 459);
         assert_eq!((viz.q, viz.r), (0, 0));
         for iz in 0..nz {
@@ -1517,6 +1778,147 @@ mod tests {
             assert!(viz.t_clad_in_z[iz].1 > viz.t_clad_out_z[iz].1);
             assert!(viz.t_clad_out_z[iz].1 > viz.t_na_adj_z[iz].1);
         }
+    }
+
+    #[test]
+    fn cuda_feature_gate_m8b_real_pin_tilt_c3_and_viz_offset() {
+        use atome_data::{AssemblyEntry, AssemblyZone, ControlRodBank, CoreMap};
+        use atome_th::SubchannelGraph;
+        use std::collections::HashMap;
+
+        let make_sa = |index: usize, q: i32, r: i32| AssemblyEntry {
+            index,
+            q,
+            r,
+            ring: usize::try_from(q.abs().max(r.abs()).max((q + r).abs())).unwrap_or(0),
+            zone: AssemblyZone::InnerCoreMox,
+            region_id: "IC_MOX".to_owned(),
+            orifice_zone: 1,
+            cr_bank: ControlRodBank::None,
+            n_pins: 271,
+        };
+        let mut assemblies = vec![make_sa(0, 0, 0)];
+        let ring1 = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
+        for (q, r) in ring1 {
+            let idx = assemblies.len();
+            assemblies.push(make_sa(idx, q, r));
+        }
+        let ring2 = [(2, 0), (-2, 2), (0, -2)];
+        for (q, r) in ring2 {
+            let idx = assemblies.len();
+            assemblies.push(make_sa(idx, q, r));
+        }
+        let map = CoreMap {
+            name: "test_c3".to_owned(),
+            outer_ring: 2,
+            pitch_cold_cm: 17.9,
+            sector_120: false,
+            assemblies,
+        };
+        let mut sa_powers = vec![10.0e6; map.assemblies.len()];
+        sa_powers[0] = 10.6e6;
+        for power in sa_powers.iter_mut().take(7).skip(1) {
+            *power = 10.2e6;
+        }
+        for power in sa_powers.iter_mut().skip(7) {
+            *power = 8.0e6;
+        }
+        let mut qr_map = HashMap::new();
+        for (i, a) in map.assemblies.iter().enumerate() {
+            qr_map.insert((a.q, a.r), i);
+        }
+        let graph = SubchannelGraph::superphenix_mox_271().expect("mox graph");
+        let unit_ff = vec![1.0_f64; graph.n_pins];
+
+        let f_center =
+            super::build_sa_pin_factors_from_sp3(&map, &sa_powers, 0, &graph, &qr_map, &unit_ff);
+        for &f in &f_center {
+            assert!(
+                (f - 1.0).abs() < 1.0e-12,
+                "center SA (0,0) must have zero tilt"
+            );
+        }
+
+        let orbit = [7_usize, 8_usize, 9_usize];
+        let mut f_orbits = Vec::new();
+        for &idx in &orbit {
+            let mut fs = super::build_sa_pin_factors_from_sp3(
+                &map, &sa_powers, idx, &graph, &qr_map, &unit_ff,
+            );
+            fs.sort_by(f64::total_cmp);
+            f_orbits.push(fs);
+        }
+        for ((&a, &b), &c) in f_orbits[0].iter().zip(&f_orbits[1]).zip(&f_orbits[2]) {
+            assert!((a - b).abs() < 1.0e-12);
+            assert!((a - c).abs() < 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn cuda_feature_gate_m8b_viz_local_sa_offset() {
+        use atome_kernel::cast::usize_to_f64;
+        use atome_th::{
+            Clad316TiSpec, GapModel, MoxFuelSpec, NusseltModel, PinGeometry, RadialMesh,
+            SubchannelAssemblySpec, SubchannelConfig, SubchannelGraph,
+            solve_subchannel_assembly_steady,
+        };
+
+        let graph = SubchannelGraph::superphenix_mox_271().expect("mox graph");
+
+        let nz = 4_usize;
+        let spec = SubchannelAssemblySpec {
+            graph: graph.clone(),
+            dz_m: vec![0.4; nz],
+            k_orif_inlet: 16.5,
+            boiling_margin_k: 10.0,
+            pin_mesh: RadialMesh::try_new(PinGeometry::superphenix_mox(8, 2)).expect("mesh"),
+            fuel: MoxFuelSpec::superphenix_ic(),
+            clad: Clad316TiSpec::default(),
+            gap: GapModel::default(),
+            nusselt: NusseltModel::SchadModified,
+        };
+        let p_pin = 8.0e6 / usize_to_f64(graph.n_pins * nz);
+        let cpu0 = solve_subchannel_assembly_steady(
+            &spec,
+            &vec![p_pin; graph.n_pins * nz],
+            36.0,
+            668.15,
+            2.0e5,
+            &SubchannelConfig::default(),
+        )
+        .expect("cpu0");
+        let cpu1 = solve_subchannel_assembly_steady(
+            &spec,
+            &vec![1.25 * p_pin; graph.n_pins * nz],
+            32.0,
+            668.15,
+            2.0e5,
+            &SubchannelConfig::default(),
+        )
+        .expect("cpu1");
+        let batch = atome_cuda::GpuSubchannelBatchOut {
+            n_sa: 2,
+            h_na_sub_j_kg: [cpu0.h_na_sub_j_kg, cpu1.h_na_sub_j_kg].concat(),
+            t_na_sub_k: [cpu0.t_na_sub_k, cpu1.t_na_sub_k].concat(),
+            t_fuel_avg_pin_k: [cpu0.t_fuel_avg_pin_k, cpu1.t_fuel_avg_pin_k].concat(),
+            t_fuel_max_pin_k: [cpu0.t_fuel_max_pin_k, cpu1.t_fuel_max_pin_k].concat(),
+            t_clad_in_pin_k: [cpu0.t_clad_in_pin_k.clone(), cpu1.t_clad_in_pin_k.clone()].concat(),
+            t_clad_out_pin_k: [cpu0.t_clad_out_pin_k, cpu1.t_clad_out_pin_k].concat(),
+            bytes_moved: 0,
+        };
+        let best_local = super::find_clad_limiting_local_sa(
+            &[459, 612],
+            &batch.t_clad_in_pin_k,
+            graph.n_pins,
+            nz,
+        );
+        assert_eq!(best_local, 1);
+        let viz = super::extract_tier2b_viz(best_local, (612, 3, -1), &spec, &batch).expect("viz");
+        assert_eq!(viz.sa_index, 612);
+        assert!(
+            (viz.t_clad_in_z[nz - 1].1 - cpu1.t_clad_in_pin_k[viz.pin_index * nz + (nz - 1)]).abs()
+                < 1.0e-12
+        );
     }
 
     #[test]

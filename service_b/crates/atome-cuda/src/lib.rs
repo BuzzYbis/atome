@@ -9,6 +9,7 @@ use atome_data::{GpuBufferLayout, SolverErr};
 
 pub mod context;
 pub mod cram_gpu;
+pub mod gpu_bench;
 pub mod kernels;
 pub mod nvrtc_cache;
 pub mod operators;
@@ -25,6 +26,14 @@ pub use cram_gpu::GpuCram16Engine;
 pub use cram_gpu::{
     GpuCramBatchResult, MAX_CRAM_WORKSPACE_BYTES, MAX_CRAM_ZONES_PER_CHUNK, cram_chunk_zones,
 };
+pub use gpu_bench::{
+    GpuBenchCompareRow, GpuCmfdStageProfile, GpuKernelBenchRow, GpuPeakSpec, GpuStageBreakdownRow,
+    TimingStats, compare_bench_rows, compute_timing_stats, format_gpu_bench_summary,
+    lookup_known_peak_bw_gbps, read_micro_bench_csv, stage_rows_from_spx33g, write_micro_bench_csv,
+    write_stage_breakdown_csv,
+};
+#[cfg(feature = "cuda")]
+pub use gpu_bench::{query_device_peak_spec, sample_used_vram_mib, time_cuda_events};
 #[cfg(feature = "cuda")]
 pub use kernels::GpuKernelLibrary;
 pub use kernels::{

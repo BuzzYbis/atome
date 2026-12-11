@@ -541,7 +541,7 @@ fn run_m7b_convergence(
     }
 
     let ref_total = ref_act + 2 * ref_blk;
-    write_convergence_artifacts(out_dir, &rows, ref_total)?;
+    write_convergence_artifacts(out_dir, &rows, ref_total, prec.m7b_conv_ref_tri)?;
     let (err_fvm_8, err_nem_8) = {
         let row8 = rows.iter().find(|r| r.nz_active == 8).unwrap_or(&rows[0]);
         (row8.err_fvm_ax_pcm, row8.err_nem_ax_pcm)
@@ -557,6 +557,7 @@ fn write_convergence_artifacts(
     out_dir: &Path,
     rows: &[ConvRow],
     ref_total: usize,
+    ref_tri: usize,
 ) -> Result<(), String> {
     let mut f = fs::File::create(out_dir.join("m7b_convergence.csv"))
         .map_err(|e| format!("conv csv: {e}"))?;
@@ -596,8 +597,8 @@ fn write_convergence_artifacts(
     }
     let lbl_fvm_ax = format!("FVM SP_{{3}} (axial vs {ref_total}p Tri(1))");
     let lbl_nem_ax = format!("Trigonal-Z NEM SP_{{3}} (axial vs {ref_total}p Tri(1))");
-    let lbl_fvm_t3 = format!("FVM SP_{{3}} (total vs {ref_total}p Tri(3))");
-    let lbl_nem_t3 = format!("Trigonal-Z NEM SP_{{3}} (total vs {ref_total}p Tri(3))");
+    let lbl_fvm_t3 = format!("FVM SP_{{3}} (total vs {ref_total}p Tri({ref_tri}))");
+    let lbl_nem_t3 = format!("Trigonal-Z NEM SP_{{3}} (total vs {ref_total}p Tri({ref_tri}))");
     write_multi_line_chart_styled_svg(
         &out_dir.join("m7b_nem_vs_fvm_convergence.svg"),
         "7-Hex Tri(1) SP_{3}: Trigonal-Z NEM vs FVM Proportional Refinement",

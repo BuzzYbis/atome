@@ -6,7 +6,11 @@
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 
-use atome_data::{Bsr2x2MatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
+#[cfg(feature = "cuda")]
+use atome_data::EigenTol;
+use atome_data::{Bsr2x2MatrixF64, SolverErr};
+#[cfg(any(feature = "cuda", test))]
+use atome_data::{FluxVec, MacroXsField};
 #[cfg(feature = "cuda")]
 use atome_mesh::GeometryEngine;
 #[cfg(feature = "cuda")]
@@ -1911,6 +1915,7 @@ impl<'a> GpuSp3Solver<'a> {
             return Ok((sol, 0));
         }
         let mut sweeper = GpuCmfdSweeper::new(self.rt, self.lib, cache, op, false)?;
+        sweeper.set_profile_syncs(true);
         let sol = solve_eigenvalue_cmfd_with_sweeper(
             mesh,
             xs,
@@ -2063,6 +2068,450 @@ impl<'a> GpuSp3Solver<'a> {
         let bytes = offsets_i32.len() * 4 + (sa_powers_w.len() + n_pins * 2) * 8;
         Ok((pins, bytes))
     }
+
+    /// Profiled `33G` `1G-odCMFD` eigenvalue solve attributing setup/upload, H2D, GPU fine PCG,
+    /// D2H, and host CPU `CMFD` coarse time into [`crate::gpu_bench::GpuCmfdStageProfile`].
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors solve_eigen_cmfd_gpu_cached with stage-level wall-clock attribution"
+    )]
+    pub fn solve_eigen_cmfd_gpu_profiled(
+        &self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        eigen_cfg: &EigenConfig,
+        cmfd_cfg: &CmfdConfig,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+        cache: &mut GpuSp3SessionCache,
+    ) -> Result<crate::gpu_bench::GpuCmfdStageProfile, SolverErr> {
+        let t_total = std::time::Instant::now();
+        let t_setup = std::time::Instant::now();
+        let mut sweeper = GpuCmfdSweeper::new(self.rt, self.lib, cache, op, false)?;
+        sweeper.set_profile_syncs(true);
+        let setup_upload_s = t_setup.elapsed().as_secs_f64();
+        let sol = solve_eigenvalue_cmfd_with_sweeper(
+            mesh,
+            xs,
+            op,
+            eigen_cfg,
+            cmfd_cfg,
+            tol,
+            guess,
+            &mut sweeper,
+        )?;
+        let total_s = t_total.elapsed().as_secs_f64();
+        let (h2d_ns, fine_pcg_ns, d2h_ns) = sweeper.stage_wall_ns();
+        Ok(crate::gpu_bench::GpuCmfdStageProfile {
+            setup_upload_s,
+            h2d_s: atome_kernel::cast::u64_to_f64(h2d_ns) * 1.0e-9,
+            gpu_fine_pcg_s: atome_kernel::cast::u64_to_f64(fine_pcg_ns) * 1.0e-9,
+            d2h_s: atome_kernel::cast::u64_to_f64(d2h_ns) * 1.0e-9,
+            host_cmfd_coarse_s: atome_kernel::cast::u64_to_f64(sol.cmfd_wall_ns) * 1.0e-9,
+            total_s,
+            cmfd_cycles: sol.cmfd_cycles,
+            fine_sweeps: sol.fine_sweeps,
+            keff: sol.solution.keff,
+            bytes_moved: sweeper.bytes_moved(),
+            peak_vram_mib: crate::gpu_bench::sample_used_vram_mib(self.rt),
+        })
+    }
+
+    /// Benchmarks isolated `sp3_bsr2x2_spmv_f64` and `sp3_bsr2x2_spmv_and_dot_f64` using CUDA
+    /// timing events (`CU_EVENT_DEFAULT`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on BSR validation or CUDA timing failures.
+    pub fn bench_spmv_and_dot(
+        &self,
+        bsr: &Bsr2x2MatrixF64,
+        spec: &crate::gpu_bench::GpuPeakSpec,
+        batch_size: usize,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<
+        (
+            crate::gpu_bench::GpuKernelBenchRow,
+            crate::gpu_bench::GpuKernelBenchRow,
+        ),
+        SolverErr,
+    > {
+        bsr.validate("bench_spmv_and_dot")?;
+        let n_cells = atome_kernel::cast::u32_to_usize(bsr.n_cells);
+        let ndof = n_cells * 2;
+        let nnz_blocks = bsr.blocks.len();
+        let stream = self.rt.context().default_stream();
+        let cached = CachedBsrOperator::from_single_bsr(self.lib, &stream, bsr)?;
+        let (d_rp, d_ci, d_vals) = match &cached.storage {
+            CachedBsrStorage::AllGroupsResident { d_vals, .. } => {
+                (&cached.d_rp, &cached.d_ci, &d_vals[0])
+            }
+            CachedBsrStorage::StreamingSingleGroup { .. } => {
+                return Err(SolverErr::InvalidInput(
+                    "unexpected streaming single-group".to_owned(),
+                ));
+            }
+        };
+        let x_host = vec![1.0_f64; ndof];
+        let d_x = stream
+            .clone_htod(&x_host)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench spmv htod x: {e:?}")))?;
+        let mut d_y = stream
+            .alloc_zeros::<f64>(ndof)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench spmv alloc y: {e:?}")))?;
+
+        let spmv_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            self.launch_bsr_spmv(&stream, n_cells, (d_rp, d_ci, d_vals), &d_x, &mut d_y)
+        })?;
+        let max_g = u32::try_from(PCG_REDUCE_MAX_BLOCKS).unwrap_or(512);
+        let grid_red = crate::kernels::checked_grid_1d(n_cells, 256)?.clamp(1, max_g);
+        let mut d_part = stream
+            .alloc_zeros::<f64>(usize::try_from(grid_red).unwrap_or(512))
+            .map_err(|e| SolverErr::InvalidInput(format!("bench spmv alloc part: {e:?}")))?;
+        let nc_i =
+            i32::try_from(n_cells).map_err(|_| SolverErr::InvalidInput("n_cells".to_owned()))?;
+        let red_cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (grid_red, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let dot_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            #[allow(
+                unsafe_code,
+                reason = "benchmarking fused 2x2 BSR SpMV + dot reduction over preallocated device buffers"
+            )]
+            unsafe {
+                cudarc::driver::PushKernelArg::arg(
+                    cudarc::driver::PushKernelArg::arg(
+                        stream
+                            .launch_builder(&self.lib.sp3_bsr2x2_spmv_and_dot_f64)
+                            .arg(&nc_i)
+                            .arg(d_rp)
+                            .arg(d_ci)
+                            .arg(d_vals)
+                            .arg(&d_x),
+                        &mut d_y,
+                    ),
+                    &mut d_part,
+                )
+                .launch(red_cfg)
+                .map_err(|e| SolverErr::InvalidInput(format!("bench spmv_dot launch: {e:?}")))?;
+            }
+            Ok(())
+        })?;
+        let vram = crate::gpu_bench::sample_used_vram_mib(self.rt);
+        let spmv_bytes = nnz_blocks * 36 + (n_cells + 1) * 4 + n_cells * 32;
+        let dot_bytes = spmv_bytes + n_cells * 16;
+        let scale = format!("{n_cells}cells");
+        let row_spmv = crate::gpu_bench::GpuKernelBenchRow::from_samples(
+            "spmv_bsr",
+            scale.clone(),
+            batch_size,
+            &spmv_ms,
+            spmv_bytes,
+            spec,
+            vram,
+            ">=65% peak",
+            None,
+        )?;
+        let row_dot = crate::gpu_bench::GpuKernelBenchRow::from_samples(
+            "spmv_dot",
+            scale,
+            batch_size,
+            &dot_ms,
+            dot_bytes,
+            spec,
+            vram,
+            ">=65% peak",
+            None,
+        )?;
+        Ok((row_spmv, row_dot))
+    }
+
+    /// Benchmarks one-group device-resident `solve_within_group_device_pcg_f64` (`pcg_1g`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if operator setup or CUDA timing fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "runs isolated within-group device PCG kernel benchmark under specified tolerance and iteration cap"
+    )]
+    pub fn bench_within_group_pcg(
+        &self,
+        op: &MultiGroupOperator,
+        group: usize,
+        within_tol: f64,
+        max_inner: usize,
+        spec: &crate::gpu_bench::GpuPeakSpec,
+        batch_size: usize,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, SolverErr> {
+        let stream = self.rt.context().default_stream();
+        let mut cache = GpuSp3SessionCache::new();
+        let _ = cache.prepare_for_multigroup(self.lib, &stream, op, false)?;
+        let GpuSp3SessionCache {
+            cached,
+            ws,
+            dedup,
+            cmfd_bufs,
+            ..
+        } = &mut cache;
+        let cached = cached
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("pcg bench missing cached".to_owned()))?;
+        let ws = ws
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("pcg bench missing ws".to_owned()))?;
+        let dedup = dedup
+            .as_ref()
+            .ok_or_else(|| SolverErr::InvalidInput("pcg bench missing dedup".to_owned()))?;
+        let bufs = cmfd_bufs
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("pcg bench missing bufs".to_owned()))?;
+        let rhs = vec![1.0_f64; op.total_dof()];
+        stream
+            .memcpy_htod(&rhs, &mut bufs.d_rhs_all)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench pcg htod rhs: {e:?}")))?;
+        let mut total_bytes = 0_usize;
+        let ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            let mut dummy_moved = 0_usize;
+            let _ = self.solve_within_group_device_pcg_f64(
+                &stream,
+                cached,
+                group,
+                &bufs.d_rhs_all,
+                dedup,
+                &mut bufs.d_phi0_cell,
+                &mut bufs.d_x_all,
+                false,
+                within_tol,
+                max_inner,
+                ws,
+                &mut dummy_moved,
+            )?;
+            total_bytes = total_bytes.saturating_add(dummy_moved);
+            Ok(())
+        })?;
+        let bytes_per_iter = total_bytes / (warmup + iters).max(1);
+        let vram = crate::gpu_bench::sample_used_vram_mib(self.rt);
+        crate::gpu_bench::GpuKernelBenchRow::from_samples(
+            "pcg_1g",
+            format!("{}cells_g{}", op.n_cells, group),
+            batch_size,
+            &ms,
+            bytes_per_iter,
+            spec,
+            vram,
+            ">=50% peak",
+            None,
+        )
+    }
+
+    /// Benchmarks `launch_group_scatter_rhs` swept across all `op.n_groups` energy groups (`scatter_33g`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if operator setup or CUDA timing fails.
+    pub fn bench_scatter_33g(
+        &self,
+        op: &MultiGroupOperator,
+        spec: &crate::gpu_bench::GpuPeakSpec,
+        batch_size: usize,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, SolverErr> {
+        let stream = self.rt.context().default_stream();
+        let mut cache = GpuSp3SessionCache::new();
+        let _ = cache.prepare_for_multigroup(self.lib, &stream, op, false)?;
+        let GpuSp3SessionCache {
+            ws,
+            dedup,
+            cmfd_bufs,
+            ..
+        } = &mut cache;
+        let ws = ws
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("scatter bench missing ws".to_owned()))?;
+        let dedup = dedup
+            .as_ref()
+            .ok_or_else(|| SolverErr::InvalidInput("scatter bench missing dedup".to_owned()))?;
+        let bufs = cmfd_bufs
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("scatter bench missing bufs".to_owned()))?;
+        let ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            for g in 0..op.n_groups {
+                self.launch_group_scatter_rhs(
+                    &stream,
+                    op.n_cells,
+                    op.n_groups,
+                    g,
+                    &bufs.d_rhs_all,
+                    dedup,
+                    &bufs.d_phi0_cell,
+                    &mut ws.b,
+                )?;
+            }
+            Ok(())
+        })?;
+        let bytes_per_iter = op.n_groups * op.n_cells * (8 + 8 + 16);
+        let vram = crate::gpu_bench::sample_used_vram_mib(self.rt);
+        crate::gpu_bench::GpuKernelBenchRow::from_samples(
+            "scatter_33g",
+            format!("{}x{}G", op.n_cells, op.n_groups),
+            batch_size,
+            &ms,
+            bytes_per_iter,
+            spec,
+            vram,
+            "zero-sync",
+            None,
+        )
+    }
+
+    /// Benchmarks `sp3_reconstruct_pins_f64` across `n_pins` core fuel/blanket pins (`pin_recon`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on overflow or CUDA timing failures.
+    pub fn bench_pin_recon(
+        &self,
+        sa_pin_offsets: &[u32],
+        spec: &crate::gpu_bench::GpuPeakSpec,
+        batch_size: usize,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, SolverErr> {
+        let n_sa = sa_pin_offsets.len().saturating_sub(1);
+        let n_pins = usize::try_from(*sa_pin_offsets.last().unwrap_or(&0))
+            .map_err(|_| SolverErr::InvalidInput("n_pins overflow".to_owned()))?;
+        let offsets_i32: Vec<i32> = sa_pin_offsets
+            .iter()
+            .map(|&v| i32::try_from(v))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| SolverErr::InvalidInput("offsets i32 overflow".to_owned()))?;
+        let stream = self.rt.context().default_stream();
+        let d_off = stream
+            .clone_htod(&offsets_i32)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench recon htod off: {e:?}")))?;
+        let d_sa = stream
+            .clone_htod(&vec![8.4e6_f64; n_sa])
+            .map_err(|e| SolverErr::InvalidInput(format!("bench recon htod sa: {e:?}")))?;
+        let d_ff = stream
+            .clone_htod(&vec![1.0_f64; n_pins])
+            .map_err(|e| SolverErr::InvalidInput(format!("bench recon htod ff: {e:?}")))?;
+        let mut d_pins = stream
+            .alloc_zeros::<f64>(n_pins)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench recon alloc pins: {e:?}")))?;
+        let n_sa_i = i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (
+                u32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("grid_x".to_owned()))?,
+                1,
+                1,
+            ),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            #[allow(
+                unsafe_code,
+                reason = "benchmarking pin-power reconstruction kernel over preallocated buffers"
+            )]
+            unsafe {
+                cudarc::driver::PushKernelArg::arg(
+                    stream
+                        .launch_builder(&self.lib.sp3_reconstruct_pins_f64)
+                        .arg(&n_sa_i)
+                        .arg(&d_off)
+                        .arg(&d_sa)
+                        .arg(&d_ff),
+                    &mut d_pins,
+                )
+                .launch(cfg)
+                .map_err(|e| SolverErr::InvalidInput(format!("bench recon launch: {e:?}")))?;
+            }
+            Ok(())
+        })?;
+        let vram = crate::gpu_bench::sample_used_vram_mib(self.rt);
+        let bytes = offsets_i32.len() * 4 + (n_sa + n_pins * 2) * 8;
+        crate::gpu_bench::GpuKernelBenchRow::from_samples(
+            "pin_recon",
+            format!("{n_pins}pins"),
+            batch_size,
+            &ms,
+            bytes,
+            spec,
+            vram,
+            ">=65% peak",
+            None,
+        )
+    }
+
+    /// Benchmarks H2D and D2H `PCIe` transfer rates across `n_f64` doubles (default `116.5 MiB`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on allocation or CUDA timing failure.
+    pub fn bench_pcie_transfer(
+        &self,
+        n_f64: usize,
+        spec: &crate::gpu_bench::GpuPeakSpec,
+        batch_size: usize,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<
+        (
+            crate::gpu_bench::GpuKernelBenchRow,
+            crate::gpu_bench::GpuKernelBenchRow,
+        ),
+        SolverErr,
+    > {
+        let stream = self.rt.context().default_stream();
+        let host = vec![1.0_f64; n_f64];
+        let mut host_out = vec![0.0_f64; n_f64];
+        let mut dev = stream
+            .alloc_zeros::<f64>(n_f64)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench pcie alloc: {e:?}")))?;
+        let h2d_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            stream
+                .memcpy_htod(&host, &mut dev)
+                .map_err(|e| SolverErr::InvalidInput(format!("bench h2d: {e:?}")))
+        })?;
+        let d2h_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            stream
+                .memcpy_dtoh(&dev, &mut host_out)
+                .map_err(|e| SolverErr::InvalidInput(format!("bench d2h: {e:?}")))
+        })?;
+        let bytes = n_f64 * 8;
+        let mib = atome_kernel::cast::usize_to_f64(bytes) / (1024.0 * 1024.0);
+        let scale = format!("{mib:.1}MiB");
+        let vram = crate::gpu_bench::sample_used_vram_mib(self.rt);
+        let r_h2d = crate::gpu_bench::GpuKernelBenchRow::from_samples(
+            "pcie_h2d",
+            scale.clone(),
+            batch_size,
+            &h2d_ms,
+            bytes,
+            spec,
+            vram,
+            "zero per-iter",
+            None,
+        )?;
+        let r_d2h = crate::gpu_bench::GpuKernelBenchRow::from_samples(
+            "pcie_d2h",
+            scale,
+            batch_size,
+            &d2h_ms,
+            bytes,
+            spec,
+            vram,
+            "zero per-iter",
+            None,
+        )?;
+        Ok((r_h2d, r_d2h))
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -2088,6 +2537,10 @@ pub struct GpuCmfdSweeper<'a> {
     cache: &'a mut GpuSp3SessionCache,
     op_adjoint: bool,
     bytes_moved: usize,
+    profile_syncs: bool,
+    h2d_ns: u64,
+    fine_pcg_ns: u64,
+    d2h_ns: u64,
 }
 
 #[cfg(feature = "cuda")]
@@ -2111,13 +2564,28 @@ impl<'a> GpuCmfdSweeper<'a> {
             cache,
             op_adjoint: adjoint,
             bytes_moved,
+            profile_syncs: false,
+            h2d_ns: 0,
+            fine_pcg_ns: 0,
+            d2h_ns: 0,
         })
+    }
+
+    /// Enables per-stage CUDA stream synchronization for accurate attribution in [`Self::stage_wall_ns`].
+    pub fn set_profile_syncs(&mut self, enabled: bool) {
+        self.profile_syncs = enabled;
     }
 
     /// Cumulative device bytes moved across matrix uploads and PCG sweeps.
     #[must_use]
     pub fn bytes_moved(&self) -> usize {
         self.bytes_moved
+    }
+
+    /// Returns cumulative `(h2d_ns, gpu_fine_pcg_ns, d2h_ns)` measured in device sweeps.
+    #[must_use]
+    pub fn stage_wall_ns(&self) -> (u64, u64, u64) {
+        (self.h2d_ns, self.fine_pcg_ns, self.d2h_ns)
     }
 
     fn sweep_into_device(
@@ -2148,6 +2616,7 @@ impl<'a> GpuCmfdSweeper<'a> {
             SolverErr::InvalidInput("GpuCmfdSweeper missing device CMFD buffers".to_owned())
         })?;
 
+        let t_h2d = std::time::Instant::now();
         self.stream
             .memcpy_htod(call.rhs, &mut bufs.d_rhs_all)
             .map_err(|e| SolverErr::InvalidInput(format!("cmfd htod rhs: {e:?}")))?;
@@ -2178,9 +2647,16 @@ impl<'a> GpuCmfdSweeper<'a> {
                 false
             }
         };
+        if self.profile_syncs {
+            let _ = self.stream.synchronize();
+        }
+        self.h2d_ns = self
+            .h2d_ns
+            .saturating_add(u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX));
 
         for sweep_iter in 0..call.max_sweeps {
             let is_warm = warm_init || sweep_iter > 0;
+            let t_fine = std::time::Instant::now();
             for step in 0..ng {
                 let g = if call.adjoint { ng - 1 - step } else { step };
                 let _ = self.sp3.solve_within_group_device_pcg_f64(
@@ -2198,9 +2674,20 @@ impl<'a> GpuCmfdSweeper<'a> {
                     &mut self.bytes_moved,
                 )?;
             }
+            if self.profile_syncs {
+                let _ = self.stream.synchronize();
+            }
+            self.fine_pcg_ns = self
+                .fine_pcg_ns
+                .saturating_add(u64::try_from(t_fine.elapsed().as_nanos()).unwrap_or(u64::MAX));
+
+            let t_d2h = std::time::Instant::now();
             self.stream
                 .memcpy_dtoh(&bufs.d_x_all, x_out)
                 .map_err(|e| SolverErr::InvalidInput(format!("cmfd dtoh x_out: {e:?}")))?;
+            self.d2h_ns = self
+                .d2h_ns
+                .saturating_add(u64::try_from(t_d2h.elapsed().as_nanos()).unwrap_or(u64::MAX));
             self.bytes_moved = self.bytes_moved.saturating_add(x_out.len() * 8);
             if !call.allow_upscatter {
                 return Ok(());

@@ -58,10 +58,10 @@
     <circle cx="208.13" cy="86.00" r="3.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.1"/>
     <text x="229.13" y="86.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Trigonal-Z NEM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (axial vs 180p Tri(1))</text>
     <line x1="246.97" y1="114.00" x2="272.97" y2="114.00" stroke="#d97706" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="6,4"/>
-    <text x="280.97" y="114.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">FVM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (total vs 180p Tri(3))</text>
+    <text x="280.97" y="114.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">FVM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (total vs 180p Tri(4))</text>
     <line x1="195.49" y1="142.00" x2="221.49" y2="142.00" stroke="#059669" stroke-width="3"/>
     <circle cx="208.49" cy="142.00" r="3.8" fill="#ffffff" stroke="#059669" stroke-width="2.1"/>
-    <text x="229.49" y="142.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Trigonal-Z NEM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (total vs 180p Tri(3))</text>
+    <text x="229.49" y="142.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Trigonal-Z NEM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (total vs 180p Tri(4))</text>
     <text x="407.00" y="561.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Active Axial Planes [-]</text>
     <text x="26.00" y="341.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.00 341.00)">log<tspan font-size="13.3" baseline-shift="sub">10</tspan>(|Δk| [pcm])</text>
   </g>

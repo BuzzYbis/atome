@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# Dedicated CUDA kernel micro-benchmarking, Nsight Systems (nsys), and Nsight Compute (ncu)
+# profiling harness for Atome (--features cuda). Outputs live exclusively under export/gpu_bench/.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/gpu_bench [auto|l4|a100|g4|h100] [options]
+
+Arguments:
+  auto|l4|a100|g4|h100   Target GPU slot (default: auto via nvidia-smi)
+
+Options:
+  --mode <mode>          micro (default) | timeline (nsys) | counters (ncu)
+  --label <name>         Output label under export/gpu_bench/<slot>/<label>/ (default: latest)
+  --compare <dir>        Compare against baseline run directory containing gpu_micro_bench.csv
+  --kernels <list>       all | spmv,spmv_dot,pcg,scatter,pin_recon,cram,th,pcie,spx33g (default: all)
+  --iters <N>            Timed iterations per kernel (default: 20)
+  --warmup <N>           Warmup iterations per kernel (default: 3)
+  --spx-nz <N>           Axial layers for 919-SA Tri(1) 33G SP3 operator (default: 40 -> 220,560 cells)
+  --th-nz <N>            Axial planes for 117,493-pin / 237,318-sc Tier 2b split benchmark (default: 40)
+  --cram-zones <N>       Independent burnup zones for CRAM-16 benchmark (default: 2048)
+  --batch <B>            Replica batch size hook 1..=64 (default: 1)
+  --device <ID>          CUDA device ordinal (default: 0)
+  --dry-run              Print commands without executing them
+  -h, --help             Show this help message
+EOF
+}
+
+GPU_RAW="auto"
+MODE="micro"
+LABEL="latest"
+COMPARE_DIR=""
+KERNELS="all"
+ITERS="20"
+WARMUP="3"
+SPX_NZ="40"
+TH_NZ="40"
+CRAM_ZONES="2048"
+BATCH="1"
+DEVICE="0"
+DRY_RUN=0
+POSITIONAL_SET=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --mode)
+      [[ $# -ge 2 ]] || { echo "error: --mode requires a value" >&2; exit 2; }
+      MODE="$2"
+      shift 2
+      ;;
+    --label)
+      [[ $# -ge 2 ]] || { echo "error: --label requires a value" >&2; exit 2; }
+      LABEL="$2"
+      shift 2
+      ;;
+    --compare)
+      [[ $# -ge 2 ]] || { echo "error: --compare requires a directory path" >&2; exit 2; }
+      COMPARE_DIR="$2"
+      shift 2
+      ;;
+    --kernels)
+      [[ $# -ge 2 ]] || { echo "error: --kernels requires a value" >&2; exit 2; }
+      KERNELS="$2"
+      shift 2
+      ;;
+    --iters)
+      [[ $# -ge 2 ]] || { echo "error: --iters requires an integer" >&2; exit 2; }
+      ITERS="$2"
+      shift 2
+      ;;
+    --warmup)
+      [[ $# -ge 2 ]] || { echo "error: --warmup requires an integer" >&2; exit 2; }
+      WARMUP="$2"
+      shift 2
+      ;;
+    --spx-nz)
+      [[ $# -ge 2 ]] || { echo "error: --spx-nz requires an integer" >&2; exit 2; }
+      SPX_NZ="$2"
+      shift 2
+      ;;
+    --th-nz)
+      [[ $# -ge 2 ]] || { echo "error: --th-nz requires an integer" >&2; exit 2; }
+      TH_NZ="$2"
+      shift 2
+      ;;
+    --cram-zones)
+      [[ $# -ge 2 ]] || { echo "error: --cram-zones requires an integer" >&2; exit 2; }
+      CRAM_ZONES="$2"
+      shift 2
+      ;;
+    --batch)
+      [[ $# -ge 2 ]] || { echo "error: --batch requires an integer" >&2; exit 2; }
+      BATCH="$2"
+      shift 2
+      ;;
+    --device)
+      [[ $# -ge 2 ]] || { echo "error: --device requires an integer" >&2; exit 2; }
+      DEVICE="$2"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -*)
+      echo "error: unknown flag '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ "${POSITIONAL_SET}" -eq 0 ]]; then
+        GPU_RAW="$1"
+        POSITIONAL_SET=1
+        shift
+      else
+        echo "error: unexpected positional argument '$1'" >&2
+        usage >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
+  auto) GPU_PARAM="auto" ;;
+  l4|ada) GPU_PARAM="l4" ;;
+  a100|ampere) GPU_PARAM="a100" ;;
+  g4|blackwell|rtx) GPU_PARAM="g4" ;;
+  h100|hopper) GPU_PARAM="h100" ;;
+  *)
+    echo "error: invalid GPU parameter '${GPU_RAW}' (expected auto | l4 | a100 | g4 | h100)" >&2
+    exit 2
+    ;;
+esac
+
+case "${MODE}" in
+  micro|timeline|counters) ;;
+  *)
+    echo "error: invalid --mode '${MODE}' (expected micro | timeline | counters)" >&2
+    exit 2
+    ;;
+esac
+
+run_cmd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [[ -d "/content/drive/MyDrive" ]]; then
+  CACHE_BASE="${ATOME_CACHE_DIR:-/content/drive/MyDrive/atome_cache}"
+else
+  CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
+fi
+
+if [[ -d "${CACHE_BASE}" || "${GPU_PARAM}" == "auto" ]]; then
+  : "${CARGO_TARGET_DIR:=${CACHE_BASE}/cargo_target}"
+fi
+export ATOME_PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR:-${CACHE_BASE}/ptx_cache}"
+export PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR}"
+export PATH="${CACHE_BASE}/bin:${HOME}/.cargo/bin:${PATH}"
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if ! pkg-config --exists hdf5 >/dev/null 2>&1; then
+    if [[ -f "/usr/include/hdf5/serial/hdf5.h" ]]; then
+      export CPATH="/usr/include/hdf5/serial${CPATH:+:${CPATH}}"
+      export LIBRARY_PATH="/usr/lib/x86_64-linux-gnu/hdf5/serial${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+    fi
+  fi
+fi
+
+DETECTED_NAME=""
+DETECTED_CC=""
+if command -v nvidia-smi >/dev/null 2>&1; then
+  FIRST_GPU="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader | head -n 1 || true)"
+  DETECTED_NAME="$(printf '%s' "${FIRST_GPU}" | cut -d',' -f1 | sed 's/^ *//;s/ *$//')"
+  DETECTED_CC="$(printf '%s' "${FIRST_GPU}" | cut -d',' -f2 | tr -d '[:space:]')"
+fi
+
+resolve_slot_from_cc() {
+  case "$1" in
+    12.*) echo "g4" ;;
+    9.*) echo "h100" ;;
+    8.9) echo "l4" ;;
+    8.0) echo "a100" ;;
+    *) return 1 ;;
+  esac
+}
+
+if [[ "${GPU_PARAM}" == "auto" ]]; then
+  if [[ -n "${DETECTED_CC}" ]]; then
+    if ! GPU_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
+      echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass l4|a100|g4|h100 explicitly" >&2
+      exit 1
+    fi
+  elif [[ "${DRY_RUN}" -eq 1 ]]; then
+    GPU_SLOT="a100"
+    echo "[gpu_bench] dry-run without nvidia-smi: previewing slot 'a100' for 'auto'"
+  else
+    echo "error: nvidia-smi not found; cannot auto-detect GPU slot" >&2
+    exit 1
+  fi
+else
+  GPU_SLOT="${GPU_PARAM}"
+fi
+
+OUT_DIR="${ROOT_DIR}/export/gpu_bench/${GPU_SLOT}/${LABEL}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  ATOME_BIN="${CARGO_TARGET_DIR}/release/atome-cli"
+else
+  ATOME_BIN="${ROOT_DIR}/service_b/target/release/atome-cli"
+fi
+
+echo "[gpu_bench] slot=${GPU_SLOT} detected='${DETECTED_NAME:-none} (${DETECTED_CC:-n/a})' mode=${MODE} label=${LABEL}"
+echo "[gpu_bench] out=${OUT_DIR} ptx=${ATOME_PTX_CACHE_DIR}"
+
+run_cmd mkdir -p "${OUT_DIR}" "${ATOME_PTX_CACHE_DIR}"
+run_cmd make -C "${ROOT_DIR}" release-cuda
+if [[ ! -f "${ROOT_DIR}/data/core_maps/superphenix_919.json" ]]; then
+  run_cmd make -C "${ROOT_DIR}" core-map "CLI_FEATURES=--no-default-features --features cuda"
+fi
+
+EFFECTIVE_KERNELS="${KERNELS}"
+EFFECTIVE_ITERS="${ITERS}"
+EFFECTIVE_WARMUP="${WARMUP}"
+if [[ "${MODE}" == "counters" ]]; then
+  if [[ "${EFFECTIVE_KERNELS}" == "all" ]]; then
+    EFFECTIVE_KERNELS="spmv"
+    echo "[gpu_bench] --mode counters narrowed --kernels all -> spmv (pass --kernels <name> to focus another kernel)"
+  fi
+  EFFECTIVE_ITERS=1
+  EFFECTIVE_WARMUP=1
+fi
+
+CLI_ARGS=(
+  profile-gpu "${OUT_DIR}"
+  --kernels "${EFFECTIVE_KERNELS}"
+  --iters "${EFFECTIVE_ITERS}"
+  --warmup "${EFFECTIVE_WARMUP}"
+  --batch "${BATCH}"
+  --spx-nz "${SPX_NZ}"
+  --th-nz "${TH_NZ}"
+  --cram-zones "${CRAM_ZONES}"
+  --device "${DEVICE}"
+  --ptx-cache "${ATOME_PTX_CACHE_DIR}"
+)
+if [[ -n "${COMPARE_DIR}" ]]; then
+  CLI_ARGS+=(--compare "${COMPARE_DIR}")
+fi
+
+case "${MODE}" in
+  micro)
+    run_cmd "${ATOME_BIN}" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
+    ;;
+  timeline)
+    if [[ "${DRY_RUN}" -eq 0 ]] && ! command -v nsys >/dev/null 2>&1; then
+      echo "error: Nsight Systems 'nsys' not found on PATH" >&2
+      exit 1
+    fi
+    run_cmd nsys profile \
+      --stats=true \
+      --force-overwrite=true \
+      -o "${OUT_DIR}/nsys_timeline" \
+      -- "${ATOME_BIN}" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
+    ;;
+  counters)
+    if [[ "${DRY_RUN}" -eq 0 ]] && ! command -v ncu >/dev/null 2>&1; then
+      echo "error: Nsight Compute 'ncu' not found on PATH" >&2
+      exit 1
+    fi
+    run_cmd ncu \
+      --set full \
+      --force-overwrite \
+      -o "${OUT_DIR}/ncu_counters" \
+      -- "${ATOME_BIN}" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
+    ;;
+esac
+
+echo "[gpu_bench] COMPLETE -> ${OUT_DIR}/"

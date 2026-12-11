@@ -277,4 +277,138 @@ impl<'a> GpuCram16Engine<'a> {
         }
         Ok(vals_flat.len() * 8 + init_flat.len() * 16 + count * 8)
     }
+
+    /// Benchmarks GPU `cram16_batched_ipf_f64` kernel execution time via `CU_EVENT_DEFAULT`
+    /// excluding repeated host packing.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] on length mismatches or CUDA timing errors.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "times isolated CRAM-16 batched kernel launches with configurable batch_size, warmup, and iters"
+    )]
+    pub fn bench_batched_kernel_only(
+        &self,
+        n_rows: usize,
+        row_ptr: &[i32],
+        col_idx: &[i32],
+        zone_values: &[&[f64]],
+        dt_s: &[f64],
+        n_init: &[&[f64]],
+        spec: &crate::gpu_bench::GpuPeakSpec,
+        batch_size: usize,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, SolverErr> {
+        let n_zones = zone_values.len();
+        let nnz = col_idx.len();
+        if n_zones == 0
+            || row_ptr.len() != n_rows + 1
+            || dt_s.len() != n_zones
+            || n_init.len() != n_zones
+            || zone_values.iter().any(|v| v.len() != nnz)
+            || n_init.iter().any(|v| v.len() != n_rows)
+        {
+            return Err(SolverErr::InvalidInput(
+                "bench_batched_kernel_only input mismatch".to_owned(),
+            ));
+        }
+        let count = cram_chunk_zones(n_rows, n_zones)?;
+        let chunks = n_zones.div_ceil(count);
+        let stream = self.rt.context().default_stream();
+        let d_rp = stream
+            .clone_htod(row_ptr)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram htod rp: {e:?}")))?;
+        let d_ci = stream
+            .clone_htod(col_idx)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram htod ci: {e:?}")))?;
+        let mut vals_flat = Vec::with_capacity(count * nnz);
+        let mut init_flat = Vec::with_capacity(count * n_rows);
+        for z in 0..count {
+            vals_flat.extend_from_slice(zone_values[z]);
+            init_flat.extend_from_slice(n_init[z]);
+        }
+        let d_vals = stream
+            .clone_htod(&vals_flat)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram htod vals: {e:?}")))?;
+        let d_dt = stream
+            .clone_htod(&dt_s[..count])
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram htod dt: {e:?}")))?;
+        let d_init = stream
+            .clone_htod(&init_flat)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram htod init: {e:?}")))?;
+        let mut d_out = stream
+            .alloc_zeros::<f64>(count * n_rows)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram alloc out: {e:?}")))?;
+        let mat_stride = n_rows * n_rows;
+        let mut d_work_re = stream
+            .alloc_zeros::<f64>(count * mat_stride)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram alloc wre: {e:?}")))?;
+        let mut d_work_im = stream
+            .alloc_zeros::<f64>(count * mat_stride)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram alloc wim: {e:?}")))?;
+        let mut d_rhs_re = stream
+            .alloc_zeros::<f64>(count * n_rows)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram alloc rre: {e:?}")))?;
+        let mut d_rhs_im = stream
+            .alloc_zeros::<f64>(count * n_rows)
+            .map_err(|e| SolverErr::InvalidInput(format!("bench cram alloc rim: {e:?}")))?;
+        let (count_i32, n_rows_i32, nnz_i32, m_sub_i32) = (
+            i32::try_from(count).map_err(|_| SolverErr::InvalidInput("count".to_owned()))?,
+            i32::try_from(n_rows).map_err(|_| SolverErr::InvalidInput("n_rows".to_owned()))?,
+            i32::try_from(nnz).map_err(|_| SolverErr::InvalidInput("nnz".to_owned()))?,
+            1_i32,
+        );
+        let clamp_i32 = 1_i32;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (crate::kernels::checked_grid_1d(count, 128)?, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+            for _ in 0..chunks {
+                #[allow(
+                    unsafe_code,
+                    reason = "benchmarking batched CRAM-16 IPF kernel over preallocated <=300 MiB device buffers"
+                )]
+                unsafe {
+                    cudarc::driver::PushKernelArg::arg(
+                        stream
+                            .launch_builder(&self.lib.cram16_batched_ipf_f64)
+                            .arg(&count_i32)
+                            .arg(&n_rows_i32)
+                            .arg(&nnz_i32)
+                            .arg(&d_rp)
+                            .arg(&d_ci)
+                            .arg(&d_vals)
+                            .arg(&d_dt)
+                            .arg(&m_sub_i32)
+                            .arg(&clamp_i32)
+                            .arg(&d_init)
+                            .arg(&mut d_out)
+                            .arg(&mut d_work_re)
+                            .arg(&mut d_work_im)
+                            .arg(&mut d_rhs_re),
+                        &mut d_rhs_im,
+                    )
+                    .launch(cfg)
+                    .map_err(|e| SolverErr::InvalidInput(format!("bench cram launch: {e:?}")))?;
+                }
+            }
+            Ok(())
+        })?;
+        let bytes = chunks * (vals_flat.len() * 8 + init_flat.len() * 16 + count * mat_stride * 16);
+        let vram = crate::gpu_bench::sample_used_vram_mib(self.rt);
+        crate::gpu_bench::GpuKernelBenchRow::from_samples(
+            "cram16",
+            format!("{n_zones}z_{n_rows}n"),
+            batch_size,
+            &ms,
+            bytes,
+            spec,
+            vram,
+            "<=300MiB ws",
+            None,
+        )
+    }
 }

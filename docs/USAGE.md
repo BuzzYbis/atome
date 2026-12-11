@@ -394,6 +394,27 @@ make colab-jeff33-dry-run # Preview zero-Python NJOY2016 + headless OpenMC JEFF-
    make m8b-bench BUNDLE=/content/drive/MyDrive/atome_cache/bundles/spx_jeff33_ecco33_v15 FULL_117K=1
    ```
 
+#### Developer GPU Performance Tuning (`export/gpu_bench/`)
+
+To isolate individual CUDA kernel timings (`CU_EVENT_DEFAULT`), measure `%` of theoretical peak HBM/GDDR bandwidth, attribute `220,560 x 33G` `1G-odCMFD` wall time across host CMFD vs. GPU fine PCG vs. PCIe transfers, and diff optimization sprints with `--compare` (kept strictly under `export/gpu_bench/` and excluded from `ATOME-BENCH-01`):
+
+```bash
+# Preview the GPU micro-benchmark invocation locally without CUDA hardware
+make gpu-bench-dry-run GPU_SLOT=a100 GPU_BENCH_LABEL=baseline
+
+# On Colab / Linux GPU host: capture baseline & stage breakdown
+./scripts/gpu_bench auto --mode micro --label baseline
+
+# Compare an optimized build against the baseline CSV
+./scripts/gpu_bench auto --mode micro --label opt_cmfd --compare export/gpu_bench/a100/baseline
+
+# Equivalent Makefile targets + Nsight Systems / Nsight Compute wrappers
+make profile-gpu GPU_SLOT=a100 GPU_BENCH_LABEL=baseline
+make gpu-bench GPU_SLOT=a100 GPU_BENCH_LABEL=opt1 GPU_BENCH_COMPARE=export/gpu_bench/a100/baseline
+make gpu-nsys GPU_SLOT=a100 GPU_BENCH_LABEL=timeline
+make gpu-ncu GPU_SLOT=a100 GPU_BENCH_KERNELS=spmv GPU_BENCH_LABEL=counters
+```
+
 ### 8. Cleanup Targets & Pre-PR Checklist
 
 ```bash

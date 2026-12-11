@@ -3,14 +3,14 @@
 
 #show: spec-doc.with(
   title: [Novice Visual Guide to #linebreak() Atome Simulation Diagrams],
-  subtitle: [Plain-Language Walkthrough of Every Reactor Schema · Spatial Transport, Nodal #SP3, odCMFD, Criticality, Breeding, Thermal-Hydraulics, Fast Transients & Full-Core 919-SA Benchmarks],
+  subtitle: [Plain-Language Walkthrough of Every Reactor Schema · Spatial Transport, Nodal #SP3, odCMFD, Criticality, Breeding, Thermal-Hydraulics, Fast Transients, Full-Core 919-SA & Tier 2 Subchannel Benchmarks],
   doc-id: "ATOME-GUIDE-01",
   short-title: "Novice Diagram Guide",
-  version: "v1.3",
-  metadata-line: [ATOME-GUIDE-01 (v1.3) · Companion Visual Guide to `ATOME-REPORT-01`],
+  version: "v1.4",
+  metadata-line: [ATOME-GUIDE-01 (v1.4) · Companion Visual Guide to `ATOME-REPORT-01`],
   authors: ("BuzzY_",),
   abstract: [
-    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. Sections 2--8 then walk through all 33 live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually, through the Milestone `M7a` full 919-assembly Superphénix core and Milestone `M7b` Level 2 Trigonal-$Z$ Nodal #SP3, `1G`/`2G` `odCMFD` acceleration, and rod-cusping mitigation suite.
+    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/` & `docs/results_gpu/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. Sections 2--10 then walk through all 37 live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually, through the Milestone `M7a` full 919-assembly Superphénix core, Milestone `M7b` Level 2 Trigonal-$Z$ Nodal #SP3 / `odCMFD` / rod-cusping suite, Milestone `M8a` Tier 2a `546`-subchannel wire-wrap mixing & `37`-SA zoom, and Milestone `M8b` full-core GPU `117,493`-pin / `237,318`-subchannel Tier 2b thermal-hydraulics.
   ],
   nomenclature: none,
   compact-layout: true,
@@ -43,6 +43,43 @@
 #let m7b-summary = csv("results/m7b_validation/m7b_summary.csv").at(1)
 #let m7b-cusp-rows = csv("results/m7b_validation/m7b_cusping_scurve.csv")
 #let m7b-cusp-max-art = calc.max(..range(1, m7b-cusp-rows.len()).map(i => float(m7b-cusp-rows.at(i).at(5))))
+
+#let kv-map(rows) = {
+  let d = (:)
+  for i in range(1, rows.len()) {
+    let r = rows.at(i)
+    d.insert(r.at(0), r.at(1))
+  }
+  d
+}
+#let is-kv-pending(kv) = kv.at("gpu_name", default: "PENDING_").starts-with("PENDING_")
+#let tier-rank(t) = {
+  if t == "extreme" { 5 }
+  else if t == "ultra" { 4 }
+  else if t == "fine" { 3 }
+  else if t == "standard" { 2 }
+  else if t == "fast" { 1 }
+  else { 0 }
+}
+
+#let m8a-summary = csv("results_gpu/m8a_bench/m8a_summary.csv").at(1)
+#let best-m8b-slot = {
+  let picked = none
+  let best-rank = -1
+  for s in ("h100", "g4", "a100", "l4") {
+    let kv = kv-map(csv("results_gpu/" + s + "/m8b_summary.csv"))
+    if not is-kv-pending(kv) {
+      let r = tier-rank(kv.at("precision_tier", default: "standard"))
+      if r > best-rank {
+        best-rank = r
+        picked = s
+      }
+    }
+  }
+  if picked == none { "l4" } else { picked }
+}
+#let m8b-kv = kv-map(csv("results_gpu/" + best-m8b-slot + "/m8b_summary.csv"))
+#let m8b-pending = is-kv-pending(m8b-kv)
 
 #let colormap-swatch(stops) = box(
   width: 3.4cm,
@@ -319,7 +356,7 @@ As the core burns fissile $attach("Pu", tl: 239)$, the surrounding depleted-$att
 #schema-entry(
   "results/deplete_demo/rz_delta_power_heatmap.svg",
   img-height: 7.0cm,
-  [Zero-centered diverging `RdBu` difference map $Delta P(r, z) = P_"EOC"(r, z) - P_"BOC"(r, z)$ in $"W/cm"^3$.],
+  [Zero-centered diverging `RdBu` difference map $Delta P(r, z) = P_"EOC" (r, z) - P_"BOC" (r, z)$ in $"W/cm"^3$.],
   [Instead of comparing Section 4.3 and Section 4.4 side by side by eye, this map subtracts Day 0 directly from Day 120 in every single mesh cell—revealing *exactly where* local fission heat rose or fell over the cycle.],
   [Identical `RZ` axes ($r$ and $z$ in $"cm"$) as Sections 4.3--4.4, using a white-centered diverging red--blue (`RdBu`) palette where zero sits at pure white: *red* marks cells gaining power over time ($Delta P > 0$) and *blue* marks cells losing power ($Delta P < 0$).],
   [Notice how unmistakable the breeding wave becomes: the entire surrounding radial and axial blanket frame lights up solid *red* as bred $attach("Pu", tl: 239)$ builds up, while the high-burnup central MOX region turns deep *blue* as its plutonium depletes and overall reactor power stays normalized at $1.0 thin "GW"_"th"$.],
@@ -537,10 +574,10 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 #schema-entry(
   "results/m7b_validation/m7b_nem_vs_fvm_convergence.svg",
   img-height: 6.5cm,
-  [Logarithmic eigenvalue error $log_(10)(abs(Delta k) thin ["pcm"])$ as active and blanket axial slices refine proportionally from `4/1` (`6` total planes) to `20/5` (`30` total planes) on a 7-hex `Tri(1)` 3D core.],
-  [How accurately a coarse proportional axial grid (`4` to `20` active slices) predicts criticality when solved with Level 2 `NEM` (solid curves) versus Level 1 `FVM` (dashed curves), measured against ultra-fine `120`-plane (`80` active $+$ `20+20` blanket) references.],
-  [Horizontal axis: number of active core slices (`4` to `20`, refining blankets proportionally at $N_z^"act" \/ N_z^"blk" = 4$). Vertical axis: $log_(10)$ of $abs(Delta k) times 10^5$ in `pcm`—remember each `-1` drop on a log scale means *$10 times$ smaller error*! Blue and red compare against a `120`-plane `Tri(1)` reference; green and amber compare against a radially and axially refined `120`-plane `Tri(3)` reference.],
-  [Look at the massive vertical gap between dashed red (`FVM`) and solid blue (`NEM`): by `12--20` active planes, `NEM` shrinks axial discretization error smoothly down to $#sci(m7b-conv-rows.at(3).at(6), sig: 3)$--$#sci(m7b-conv-rows.at(5).at(6), sig: 3) thin "pcm"$—achieving up to a factor of $#sci(m7b-conv-rows.at(5).at(7), sig: 3)$ smaller axial error than `FVM` on the exact same mesh, while cutting total `Tri(3)` discrepancy by factors of $#sci(m7b-conv-rows.at(1).at(10), sig: 3)$--$#sci(m7b-conv-rows.at(5).at(10), sig: 3)$!],
+  [Logarithmic eigenvalue error $log_(10)(abs(Delta k) thin ["pcm"])$ as active and blanket axial slices refine proportionally from `6/1` (`8` total planes) to `30/7` (`44` total planes) on a 7-hex `Tri(1)` 3D core.],
+  [How accurately a coarse proportional axial grid (`6` to `30` active slices) predicts criticality when solved with Level 2 `NEM` (solid curves) versus Level 1 `FVM` (dashed curves), measured against ultra-fine `180`-plane (`120` active $+$ `30+30` blanket) references.],
+  [Horizontal axis: number of active core slices (`6` to `30`, refining blankets proportionally at $N_z^"act" \/ N_z^"blk" = 4$). Vertical axis: $log_(10)$ of $abs(Delta k) times 10^5$ in `pcm`—remember each `-1` drop on a log scale means *$10 times$ smaller error*! Blue and red compare against an `180`-plane `Tri(1)` reference; green and amber compare against a radially and axially refined `180`-plane `Tri(4)` reference.],
+  [Look at the massive vertical gap between dashed red (`FVM`) and solid blue (`NEM`): by `18--30` active planes, `NEM` shrinks axial discretization error smoothly down to $#sci(m7b-conv-rows.at(3).at(6), sig: 3)$--$#sci(m7b-conv-rows.at(5).at(6), sig: 3) thin "pcm"$—achieving up to a factor of $#sci(m7b-conv-rows.at(5).at(7), sig: 3)$ smaller axial error than `FVM` on the exact same mesh, while cutting total `Tri(4)` discrepancy by factors of $#sci(m7b-conv-rows.at(1).at(10), sig: 3)$--$#sci(m7b-conv-rows.at(5).at(10), sig: 3)$!],
 )
 
 == `1G` & `2G` `odCMFD` Solver Speedup (`m7b_cmfd_speedup.svg`)
@@ -575,3 +612,57 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
   [Horizontal axis: `21-SCP` bank insertion (`0%` out to `100%` fully inserted) over a 10-active-layer axial stack. Vertical axis: reactivity worth $Delta rho$ in `pcm`, reaching $#sci(m7b-cusp-rows.last().at(4), sig: 5) thin "pcm"$ at `100%`.],
   [Look at the dashed red staircase: because each active layer spans `10%` of core height, naive snapping freezes reactivity completely inside every coarse layer (`0%..8%`, `10%..18%`, etc.), creating artificial cusping errors up to $#sci(m7b-cusp-max-art, sig: 4) thin "pcm"$! Solid blue (`AxialRodWeights` + `blend_partial_rod_macro_xs`) tracks the smooth physical worth continuously at every `2%` step while landing identically on every integer mesh node.],
 )
+
+= Subchannel Wire-Wrap Mixing & Hot-Assembly Zoom (`m8a_bench`)
+
+*Big picture:* Up through Milestone `M7b`, thermal-hydraulics treated each fuel assembly as just one or two lumped sodium channels. In Milestone `M8a` (`m8a-bench`), *Atome* zooms inside the hottest `271`-pin `IC_MOX` assemblies (#m8a-summary.at(11) zoomed assemblies, #m8a-summary.at(13) explicit coolant subchannels and #m8a-summary.at(12) explicit radial `TDMA` pins) to resolve every triangular interior, flat wall, and $120 degree$ corner coolant channel wrapped by helical spacer wires.
+
+== Limiting MOX Assembly `546`-Subchannel Outlet Temperature Map (`m8a_hot_sa_subchannels.svg`)
+
+#schema-entry(
+  "results_gpu/m8a_bench/m8a_hot_sa_subchannels.svg",
+  img-height: 6.7cm,
+  [Pin-by-pin `546`-subchannel outlet liquid-sodium temperature map across the hottest zoomed `IC_MOX` assembly (`#459`), pairing `486` interior, `54` edge, and `6` corner subchannels around `271` annular MOX pins.],
+  [Where sodium runs hottest inside a single real hexagonal fuel wrapper instead of averaging all 271 pins into a single assembly-mean temperature.],
+  [Each colored triangle or perimeter cell is an individual coolant subchannel between neighboring fuel rods (gray circles show pin positions). The color scale gives sodium outlet temperature $T_"Na,out"$ in Kelvin, peaking around #sci(m8a-summary.at(19), sig: 4) K ($approx #sci(float(m8a-summary.at(19)) - 273.15, sig: 3) degree "C"$).],
+  [Because subchannels near the hexagonal duct walls and corners have different hydraulic diameters ($x_1, x_2, x_3$ flow split) and lower neutron-power tilt than the hotter side of the interior bundle, an unmixed model would create sharp temperature spikes. Helical wire-wrap cross-flow washes heat outward toward the cooler hexcan flats, lowering intra-bundle spread while lifting zoomed peak inner cladding from Tier 1's #sci(m8a-summary.at(17), sig: 4) K to the true pin-resolved #sci(m8a-summary.at(18), sig: 4) K (leaving #sci(m8a-summary.at(20), sig: 4) K sodium boiling margin).],
+)
+
+== Wire-Wrap Turbulent Mixing & Edge Swirl Attenuation (`m8a_mixing_comparison.svg`)
+
+#schema-entry(
+  "results_gpu/m8a_bench/m8a_mixing_comparison.svg",
+  img-height: 6.5cm,
+  [Axial evolution of intra-bundle outlet sodium spread $Delta T_"out" (z)$ across the `20%` power-tilted MOX verification assembly comparing unmixed isolated subchannels, turbulent mixing + sodium conduction, and full Cheng--Todreas mixing + edge swirl ($C_(1L)$).],
+  [How much helical spacer wires actually flatten hot streaks as liquid sodium rises from the bottom of the core ($z = 0$) to the top outlet.],
+  [Horizontal axis: axial height $z$ along the fuel column (`cm`). Vertical axis: temperature spread $Delta T_"out" (z) = T_"max" (z) - T_"min" (z)$ across the `546` subchannels (`K`). Higher curves mean stronger hot spots; lower curves mean better thermal homogenization.],
+  [Without cross-flow mixing, a `20%` radial tilt balloons the outlet spread to #sci(m8a-summary.at(6), sig: 4) K! Turning on Cheng--Todreas wire-wrap sweeping ($epsilon_1^* = #sci(m8a-summary.at(3), sig: 3)$) and sodium thermal conduction drops the outlet spread to #sci(m8a-summary.at(7), sig: 4) K, and adding directional perimeter swirl ($C_(1L) = #sci(m8a-summary.at(4), sig: 3)$) tightens it further to #sci(m8a-summary.at(8), sig: 4) K while shifting perimeter sodium by #sci(m8a-summary.at(9), sig: 4) K.],
+)
+
+#if not m8b-pending [
+  = Full-Core GPU `117,493`-Pin Tier 2b Thermal-Hydraulics (`m8b_bench`)
+
+  *Big picture:* While `M8a` zooms into the hottest assemblies on CPU, Milestone `M8b` (`--features cuda`, displayed below from active GPU slot #raw(best-m8b-slot): #m8b-kv.at("gpu_name", default: "GPU") at tier #raw(m8b-kv.at("precision_tier", default: "standard"))) launches one GPU thread-block per fueled assembly and solves *all #m8b-kv.at("tier2b_th_pins") fuel & blanket pins* and *#m8b-kv.at("tier2b_th_subchannels") subchannels* simultaneously across the entire 919-assembly Superphénix core in #sci(m8b-kv.at("tier2b_th_wall_s", default: "0"), sig: 3) s.
+
+  == Full-Core GPU `546`-Subchannel MOX Outlet Temperature Map (`m8b_gpu_subchannel_outlet.svg`)
+
+  #schema-entry(
+    "results_gpu/" + best-m8b-slot + "/m8b_gpu_subchannel_outlet.svg",
+    img-height: 6.7cm,
+    [Full-core Tier 2b GPU subchannel sodium outlet map (#m8b-kv.at("gpu_name", default: "GPU"), tier #raw(m8b-kv.at("precision_tier", default: "standard")), #raw(m8b-kv.at("th_nz", default: "0") + "L") axial planes) generated from all #m8b-kv.at("tier2b_th_pins") explicit pins and #m8b-kv.at("tier2b_th_subchannels") subchannels.],
+    [The exact same `546`-subchannel pin-by-pin outlet sodium picture as `M8a`, now computed across *every* `MOX` and `RB` assembly in the whole 919-SA core on the GPU and verified against the CPU oracle.],
+    [Each hexagonal/triangular coolant channel inside the peak MOX bundle is shaded by outlet sodium temperature $T_"Na,out"$ (`K`), reaching a full-core Tier 2b peak of #sci(m8b-kv.at("tier2b_t_na_out_max_k", default: "0"), sig: 4) K with global GPU enthalpy conservation error #sci(m8b-kv.at("tier2b_energy_bal_err", default: "0"), sig: 3).],
+    [Look closely at the smooth radial transition from the hotter central subchannels toward the cooler hexcan perimeter flats: this confirms that GPU `subchannel_mixing_step_f64` preserves the exact Cheng--Todreas cross-flow, swirl advection, and CPU-oracle temperatures (within $10^(-10) thin "K"$) across all 583 fueled assemblies at once while keeping total VRAM at #sci(m8b-kv.at("peak_vram_mib", default: "0"), sig: 4) MiB ($< 6 thin "GiB"$).],
+  )
+
+  == Limiting Fuel Pin Axial Profile Across Fuel, Cladding & Adjacent Sodium (`m8b_gpu_hot_pin_axial.svg`)
+
+  #schema-entry(
+    "results_gpu/" + best-m8b-slot + "/m8b_gpu_hot_pin_axial.svg",
+    img-height: 6.5cm,
+    [Axial temperature trajectories from inlet ($z = 0$) to top ($z = 160 thin "cm"$) on the cladding-limiting fuel pin solved by the GPU radial `TDMA` kernel (#raw(m8b-kv.at("th_nz", default: "0") + "L"), #raw(m8b-kv.at("th_pin_shells", default: "N/A")) fuel+clad shells).],
+    [Walking up the hottest fuel rod from bottom to top while tracking four nested layers at every elevation: innermost fuel centerline ($T_"fuel,max"$), inner steel cladding ($T_"ci"$), outer cladding ($T_"co"$), and the adjacent sodium subchannel ($T_"Na,adj"$).],
+    [Horizontal axis: axial height $z$ (`cm`) across lower blanket, active MOX core, and upper blanket. Vertical axis: temperature (`K`). Notice the strict thermodynamic ordering from top curve to bottom curve: $T_"fuel,max" > T_"ci" > T_"co" > T_"Na,adj"$ at every height where power is generated.],
+    [Fuel centerline temperature tracks the cosine-shaped axial power profile—peaking near midplane at #sci(m8b-kv.at("tier2b_t_fuel_max_k", default: "0"), sig: 4) K—whereas coolant and cladding temperatures peak near the upper core exit (#sci(m8b-kv.at("tier2b_t_clad_in_max_k", default: "0"), sig: 4) K inner clad, #sci(m8b-kv.at("tier2b_t_na_out_max_k", default: "0"), sig: 4) K adjacent sodium) because sodium accumulates heat all the way up the channel before cooling off inside the upper axial blanket.],
+  )
+]

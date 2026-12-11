@@ -14,6 +14,11 @@ PERF_OUT_DIR ?= $(EXPORT_DIR)/profile
 ORACLE_DIR ?= $(EXPORT_DIR)/cpu_oracle
 PTX_CACHE_DIR ?= $(EXPORT_DIR)/ptx_cache
 GPU_RESULTS_DIR ?= $(DOCS_DIR)/results_gpu
+GPU_BENCH_DIR ?= $(EXPORT_DIR)/gpu_bench
+GPU_BENCH_LABEL ?= latest
+GPU_BENCH_KERNELS ?= all
+GPU_BENCH_ITERS ?= 20
+GPU_BENCH_COMPARE ?=
 GPU_SLOT ?= g4
 PRECISION ?= standard
 GPU_PRECISION ?= ultra
@@ -63,6 +68,7 @@ ABS_RESULTS_DIR := $(abspath $(RESULTS_DIR))
 ABS_ORACLE_DIR := $(abspath $(ORACLE_DIR))
 ABS_PTX_CACHE_DIR := $(abspath $(PTX_CACHE_DIR))
 ABS_GPU_RESULTS_DIR := $(abspath $(GPU_RESULTS_DIR))
+ABS_GPU_BENCH_DIR := $(abspath $(GPU_BENCH_DIR))
 ABS_PERF_OUT_DIR := $(abspath $(PERF_OUT_DIR))
 ABS_BUNDLE := $(if $(BUNDLE),$(abspath $(BUNDLE)),)
 COMMON_PREC_OVERRIDES := \
@@ -112,13 +118,14 @@ endif
 	fmt fmt-check clippy lint \
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify \
 	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-bench report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run \
-	docs m0-m1-verify inspect-bundle verify-2g-kinf \
+	docs-lint docs m0-m1-verify inspect-bundle verify-2g-kinf \
 	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos \
 	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
 	report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
 	profile-viz profile-eigen profile-deplete profile-th \
 	profile-kernels profile-kernel perf-hotspots perf-counters perf-kernel-counters perf-asm profile-xctrace \
+	profile-gpu gpu-bench gpu-bench-dry-run gpu-nsys gpu-ncu \
 	check ci clean clean-opam clean-all
 
 help: ## Show available Atome targets
@@ -201,7 +208,10 @@ kani-harness: ## Run a single Kani harness (HARNESS=<name> [CRATE=atome-kernel])
 verify: creusot kani ## Run Creusot replay and Kani bounded model checking
 
 ##@ Docs, Demos & Bundles
-docs: ## Compile ATOME-SPEC-01/02, ATOME-REPORT-01, ATOME-BENCH-01 & ATOME-GUIDE-01 PDFs to export/
+docs-lint: ## Fail if Typst prose/captions contain unevaluated `#ident` inside backticks or `_"..."(` traps
+	@perl -ne 'my $$l=$$.; while (/(`[^`\n]*`)/g) { if ($$1 =~ /#[a-zA-Z]/) { print STDERR "$$ARGV:$$l: raw Typst leak in backticks: $$1\n"; $$err=1; } } if (/_"[^"]+"\(/ ) { print STDERR "$$ARGV:$$l: Typst subscript-function-call trap (add space before parenthesis): $$&\n"; $$err=1; } END { exit($$err ? 1 : 0); }' $(DOCS_DIR)/main_*.typ
+
+docs: docs-lint ## Compile ATOME-SPEC-01/02, ATOME-REPORT-01, ATOME-BENCH-01 & ATOME-GUIDE-01 PDFs to export/
 	mkdir -p "$(EXPORT_DIR)"
 	typst compile "$(DOCS_DIR)/main_physics.typ" "$(EXPORT_DIR)/main_physics.pdf"
 	typst compile "$(DOCS_DIR)/main_numerics.typ" "$(EXPORT_DIR)/main_numerics.pdf"
@@ -209,7 +219,7 @@ docs: ## Compile ATOME-SPEC-01/02, ATOME-REPORT-01, ATOME-BENCH-01 & ATOME-GUIDE
 	typst compile "$(DOCS_DIR)/main_benchmarks.typ" "$(EXPORT_DIR)/main_benchmarks.pdf"
 	typst compile "$(DOCS_DIR)/main_guide.typ" "$(EXPORT_DIR)/main_guide.pdf"
 
-docs-bench: ## Compile export/main_results.pdf & export/main_benchmarks.pdf from docs/results{,_gpu}/
+docs-bench: docs-lint ## Compile export/main_results.pdf & export/main_benchmarks.pdf from docs/results{,_gpu}/
 	mkdir -p "$(EXPORT_DIR)"
 	typst compile "$(DOCS_DIR)/main_results.typ" "$(EXPORT_DIR)/main_results.pdf"
 	typst compile "$(DOCS_DIR)/main_benchmarks.typ" "$(EXPORT_DIR)/main_benchmarks.pdf"
@@ -452,6 +462,22 @@ profile-xctrace: build-profiling ## Save GUI Instruments Time Profiler trace int
 	mkdir -p "$(ABS_PERF_OUT_DIR)"
 	rm -rf "$(ABS_PERF_OUT_DIR)/profile_$(CASE).trace"
 	xcrun xctrace record --template 'Time Profiler' --no-prompt --output "$(ABS_PERF_OUT_DIR)/profile_$(CASE).trace" --launch -- "$(PROF_BIN)" profile "$(CASE)" $(SCALE)
+
+profile-gpu: ## Run GPU micro-benchmarks & 33G CMFD stage breakdown into $(GPU_BENCH_DIR)/$(GPU_SLOT)/$(GPU_BENCH_LABEL) (--features cuda)
+	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_BENCH_DIR)/$(GPU_SLOT)/$(GPU_BENCH_LABEL)"
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- profile-gpu "$(ABS_GPU_BENCH_DIR)/$(GPU_SLOT)/$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(if $(GPU_BENCH_COMPARE),--compare "$(abspath $(GPU_BENCH_COMPARE))",)
+
+gpu-bench: ## Run scripts/gpu_bench micro-kernel harness (GPU_SLOT=auto|l4|a100|g4|h100 GPU_BENCH_LABEL=latest)
+	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode micro --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" $(if $(GPU_BENCH_COMPARE),--compare "$(GPU_BENCH_COMPARE)",)
+
+gpu-bench-dry-run: ## Preview scripts/gpu_bench command sequence without executing
+	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode micro --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" $(if $(GPU_BENCH_COMPARE),--compare "$(GPU_BENCH_COMPARE)",) --dry-run
+
+gpu-nsys: ## Profile GPU micro-benchmarks under Nsight Systems (nsys) into $(GPU_BENCH_DIR)/$(GPU_SLOT)/$(GPU_BENCH_LABEL)
+	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode timeline --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)"
+
+gpu-ncu: ## Collect Nsight Compute (ncu) hardware counters on focused kernel (GPU_BENCH_KERNELS=spmv)
+	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode counters --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --device "$(GPU_DEVICE)"
 
 ##@ CI & Maintenance
 check: fmt-check clippy test creusot ## Fast pre-push gate (fmt, clippy, tests, Creusot replay)
