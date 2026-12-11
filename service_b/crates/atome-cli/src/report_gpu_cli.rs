@@ -1,0 +1,461 @@
+//! Complete Milestone M0–M8b GPU report suite runner (`atome-cli report-assets-gpu`, `--features cuda`).
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use crate::backend::{ComputeBackend, CudaBackendCtx};
+use crate::cuda_cli::run_m8b_bench_with_backend;
+use crate::m0_m1_cli::run_m0_m1_verify_with_backend;
+use crate::oracle_cli::run_dump_oracle;
+use crate::precision::{
+    PrecisionTier, SimPrecision, parse_precision_flag, write_precision_config_csv,
+};
+use crate::sfr_bench::SpxBenchOpts;
+use crate::sfr_bench_m7b::run_m7b_bench_with_config;
+use crate::sfr_bench_m8a::run_m8a_bench_with_config;
+use crate::sfr_bench_suite::run_m7a_scorecard_with_backend;
+use crate::transient_cli::{run_kgh_bench_with_config, run_transient_demo_with_config};
+use crate::{
+    run_deplete_demo_with_config, run_solve_eigen_demo_with_config, run_th_demo_with_config,
+    run_viz_demo_with_config,
+};
+
+struct ReportGpuOpts {
+    out_dir: PathBuf,
+    bundle_dir: Option<PathBuf>,
+    oracle_dir: Option<PathBuf>,
+    ptx_cache_dir: Option<PathBuf>,
+    device: usize,
+    prec: SimPrecision,
+}
+
+struct SuiteRow {
+    stage: &'static str,
+    milestone: &'static str,
+    status: &'static str,
+    mesh_or_scale: String,
+    primary_metric: String,
+    wall_time_s: f64,
+    peak_vram_mib: Option<f64>,
+    gddr_bw_gbps: Option<f64>,
+    energy_j: Option<f64>,
+    backend_tag: String,
+}
+
+fn next_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, String> {
+    let Some(val) = args.get(*idx + 1) else {
+        return Err(format!("{flag} requires a path argument"));
+    };
+    *idx += 2;
+    Ok(PathBuf::from(val))
+}
+
+fn parse_report_gpu_args(args: &[String]) -> Result<ReportGpuOpts, String> {
+    let Some(dir) = args.get(2) else {
+        return Err(
+            "usage: atome-cli report-assets-gpu <out_dir> [--precision fast|standard|fine|ultra|extreme] [--bundle <dir>] [--oracle-dir <dir>] [--ptx-cache <dir>] [--device <N>]"
+                .to_owned(),
+        );
+    };
+    let mut prec = SimPrecision::from_tier(PrecisionTier::Ultra);
+    prec.skip_vtk = true;
+    prec.m8b_full_117k = true;
+    let mut opts = ReportGpuOpts {
+        out_dir: PathBuf::from(dir),
+        bundle_dir: None,
+        oracle_dir: None,
+        ptx_cache_dir: std::env::var_os("ATOME_PTX_CACHE_DIR").map(PathBuf::from),
+        device: 0,
+        prec,
+    };
+    let mut i = 3_usize;
+    while i < args.len() {
+        if parse_precision_flag(args, &mut i, &mut opts.prec)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--bundle" => opts.bundle_dir = Some(next_path(args, &mut i, "--bundle")?),
+            "--oracle-dir" => opts.oracle_dir = Some(next_path(args, &mut i, "--oracle-dir")?),
+            "--ptx-cache" => opts.ptx_cache_dir = Some(next_path(args, &mut i, "--ptx-cache")?),
+            "--device" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--device requires a GPU ordinal".to_owned());
+                };
+                opts.device = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --device '{val}'"))?;
+                i += 2;
+            }
+            other => return Err(format!("report-assets-gpu: unknown flag '{other}'")),
+        }
+    }
+    opts.prec.m8b_full_117k = true;
+    Ok(opts)
+}
+
+fn ensure_oracle_dir(oracle_opt: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = oracle_opt {
+        if !p.join("manifest.json").exists() {
+            run_dump_oracle(p, false)?;
+        }
+        return Ok(p.to_path_buf());
+    }
+    for candidate in ["../export/cpu_oracle", "export/cpu_oracle"] {
+        let p = Path::new(candidate);
+        if p.join("manifest.json").exists() {
+            return Ok(p.to_path_buf());
+        }
+    }
+    let fallback = std::env::temp_dir().join("atome_cpu_oracle_suite");
+    if !fallback.join("manifest.json").exists() {
+        run_dump_oracle(&fallback, false)?;
+    }
+    Ok(fallback)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "records one milestone row together with snapshotted GPU VRAM/BW/energy telemetry"
+)]
+fn push_stage_row(
+    rows: &mut Vec<SuiteRow>,
+    backend: &mut ComputeBackend,
+    stage: &'static str,
+    milestone: &'static str,
+    mesh_or_scale: String,
+    primary_metric: String,
+    wall_time_s: f64,
+    backend_tag: &str,
+) {
+    let (vram, bw, energy) = backend.snapshot_stage_metrics();
+    rows.push(SuiteRow {
+        stage,
+        milestone,
+        status: "OK",
+        mesh_or_scale,
+        primary_metric,
+        wall_time_s,
+        peak_vram_mib: vram,
+        gddr_bw_gbps: bw,
+        energy_j: energy,
+        backend_tag: backend_tag.to_owned(),
+    });
+}
+
+fn run_m0_to_m6_stages(
+    out: &Path,
+    opts: &ReportGpuOpts,
+    backend: &mut ComputeBackend,
+    tag: &str,
+    rows: &mut Vec<SuiteRow>,
+) -> Result<(), String> {
+    let prec = &opts.prec;
+
+    let t = Instant::now();
+    let m0 =
+        run_m0_m1_verify_with_backend(&out.join("m0_m1"), opts.bundle_dir.as_deref(), backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "m0_m1",
+        "M0-M1",
+        format!("C01-C28 + {} XS", m0.library_id),
+        format!(
+            "proofs={}+{} kinf_err={:.2e} dopp_u={:.3}",
+            m0.creusot_proofs, m0.kani_harnesses, m0.kinf_parity_err, m0.u238_doppler_ratio
+        ),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+
+    let t = Instant::now();
+    run_viz_demo_with_config(&out.join("viz_demo"), prec, backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "viz_demo",
+        "M2",
+        format!(
+            "Hex Tri({})x{} + RZ {}x{}",
+            prec.viz_hex_subdiv, prec.viz_hex_nz, prec.viz_rz_nr, prec.viz_rz_nz
+        ),
+        "SP3+SVG+VTK OK".to_owned(),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+
+    let t = Instant::now();
+    let (k_eig, adj_pcm, beta_pcm, _) =
+        run_solve_eigen_demo_with_config(&out.join("eigen_demo"), prec, backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "eigen_demo",
+        "M3",
+        format!("7-Hex Tri({})x{}", prec.eigen_hex_subdiv, prec.eigen_hex_nz),
+        format!("k={k_eig:.6} adj={adj_pcm:.2e}pcm beta={beta_pcm:.1}pcm"),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+
+    let t = Instant::now();
+    let (k_boc, k_eoc, d_rho) =
+        run_deplete_demo_with_config(&out.join("deplete_demo"), prec, backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "deplete_demo",
+        "M4",
+        format!(
+            "{}x{} RZ x {} steps",
+            prec.deplete_nr, prec.deplete_nz, prec.deplete_steps
+        ),
+        format!("k_boc={k_boc:.5} k_eoc={k_eoc:.5} d_rho={d_rho:.1}pcm"),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+
+    let t = Instant::now();
+    let (k_th, _, tf_max) = run_th_demo_with_config(&out.join("th_demo"), prec, backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "th_demo",
+        "M5",
+        format!(
+            "({}+{}+{})x{} TH ({}+{}sh)",
+            prec.th_rings.0,
+            prec.th_rings.1,
+            prec.th_rings.2,
+            prec.th_nz,
+            prec.th_pin_shells.0,
+            prec.th_pin_shells.1
+        ),
+        format!("k_hot={k_th:.6} T_f_max={tf_max:.1}K"),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+
+    let t = Instant::now();
+    let (p_pk, _, rel_err) =
+        run_transient_demo_with_config(&out.join("transient_demo"), prec, backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "transient_demo",
+        "M6",
+        format!(
+            "{}x{} RZ x {} BDF2",
+            prec.trans_nr, prec.trans_nz, prec.trans_bdf2_steps
+        ),
+        format!("P_pk={p_pk:.3e}W rel_err={rel_err:.4}%"),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+
+    let t = Instant::now();
+    let (k_kgh, g_kgh, h_kgh) = run_kgh_bench_with_config(&out.join("kgh_bench"), prec, backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "kgh_bench",
+        "M6",
+        format!(
+            "({}+{}+{})x{} KGH",
+            prec.th_rings.0, prec.th_rings.1, prec.th_rings.2, prec.th_nz
+        ),
+        format!("k={k_kgh:.3} g={g_kgh:.3} h={h_kgh:.3}"),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+    Ok(())
+}
+
+fn run_m7_to_m8_stages(
+    out: &Path,
+    opts: &ReportGpuOpts,
+    oracle_dir: &Path,
+    backend: &mut ComputeBackend,
+    tag: &str,
+    rows: &mut Vec<SuiteRow>,
+) -> Result<(), String> {
+    let prec = &opts.prec;
+
+    let t = Instant::now();
+    let mut spx_opts = SpxBenchOpts::from_precision(prec.clone());
+    spx_opts.bundle_dir.clone_from(&opts.bundle_dir);
+    let card = run_m7a_scorecard_with_backend(&out.join("m7a_scorecard"), &spx_opts, backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "m7a_scorecard",
+        "M7a",
+        format!(
+            "919-SA {}x{}L ({} pins)",
+            card.spx_startup.mesh_subdivision,
+            card.spx_startup.n_axial,
+            card.spx_startup.n_reconstructed_pins
+        ),
+        format!(
+            "k1={:.6} Kd={:.1}pcm dt_NRI={:.0}ms",
+            card.spx_startup.keff_conf1,
+            card.spx_startup.doppler_kd_pcm,
+            card.crw_transient.spx_nri_max_macro_dt_ms
+        ),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+
+    let t = Instant::now();
+    let m7b = run_m7b_bench_with_config(&out.join("m7b_bench"), prec, backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "m7b_bench",
+        "M7b",
+        format!(
+            "NEM {}L/Tri({}) + CMFD",
+            prec.m7b_conv_ref_nz, prec.m7b_conv_ref_tri
+        ),
+        format!(
+            "red={:.1}x dk_cmfd={:.2e}",
+            m7b.min_axial_err_reduction_x, m7b.max_cmfd_dk_abs
+        ),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+
+    let t = Instant::now();
+    let m8a = run_m8a_bench_with_config(&out.join("m8a_bench"), prec, backend)?;
+    push_stage_row(
+        rows,
+        backend,
+        "m8a_bench",
+        "M8a",
+        format!(
+            "{}x546={}sc ({}L)",
+            m8a.n_hot_zoomed, m8a.total_explicit_subchannels, prec.m8a_nz
+        ),
+        format!(
+            "dT_full={:.2}K T_f_max={:.1}K",
+            m8a.mox_dt_out_full_k, m8a.tier2a_zoom_t_fuel_max_k
+        ),
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+
+    let m8b = run_m8b_bench_with_backend(
+        out,
+        prec,
+        opts.bundle_dir.as_deref(),
+        Some(oracle_dir),
+        backend,
+    )?;
+    rows.push(SuiteRow {
+        stage: "m8b_bench",
+        milestone: "M8b",
+        status: "OK",
+        mesh_or_scale: format!(
+            "919-SA {} ({} cells) + {} pins / {} sc",
+            m8b.mesh_label, m8b.n_cells_3d, m8b.th_pins, m8b.th_subchannels
+        ),
+        primary_metric: format!(
+            "k={:.6} adj={:.2e}pcm bal={:.1e} CRAM={} recon={}",
+            m8b.keff_fwd, m8b.adj_mismatch_pcm, m8b.th_bal_err, m8b.cram_zones, m8b.n_pins_recon
+        ),
+        wall_time_s: m8b.wall_time_s,
+        peak_vram_mib: Some(m8b.peak_vram_mib),
+        gddr_bw_gbps: Some(m8b.gddr_bw_gbps),
+        energy_j: m8b.energy_joules,
+        backend_tag: format!("CUDA ({} {})", m8b.gpu_name, m8b.gpu_arch),
+    });
+    Ok(())
+}
+
+fn write_suite_csv(path: &Path, rows: &[SuiteRow]) -> Result<(), String> {
+    let mut f = fs::File::create(path).map_err(|e| format!("create m0_m8_suite.csv: {e}"))?;
+    writeln!(
+        f,
+        "stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,gddr_bw_gbps,energy_j,backend"
+    )
+    .map_err(|e| format!("hdr m0_m8_suite.csv: {e}"))?;
+    for r in rows {
+        let vram = r
+            .peak_vram_mib
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
+        let bw = r
+            .gddr_bw_gbps
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
+        let en = r
+            .energy_j
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
+        writeln!(
+            f,
+            "{},{},{},\"{}\",\"{}\",{:.4},{vram},{bw},{en},\"{}\"",
+            r.stage,
+            r.milestone,
+            r.status,
+            r.mesh_or_scale.replace('"', "'"),
+            r.primary_metric.replace('"', "'"),
+            r.wall_time_s,
+            r.backend_tag.replace('"', "'")
+        )
+        .map_err(|e| format!("row m0_m8_suite.csv: {e}"))?;
+    }
+    Ok(())
+}
+
+fn run_report_assets_gpu_impl(opts: &ReportGpuOpts) -> Result<(), String> {
+    let t_total = Instant::now();
+    fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir out_dir: {e}"))?;
+    let oracle_dir = ensure_oracle_dir(opts.oracle_dir.as_deref())?;
+    let ptx_cache = opts
+        .ptx_cache_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("atome_ptx_cache"));
+
+    let ctx = CudaBackendCtx::init(opts.device, &ptx_cache)?;
+    let gpu_tag = format!("CUDA ({} {})", ctx.rt.info.name, ctx.rt.info.arch.sm_tag());
+    let mut backend = ComputeBackend::Cuda(ctx);
+    let mut rows = Vec::with_capacity(11);
+
+    run_m0_to_m6_stages(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
+    run_m7_to_m8_stages(
+        &opts.out_dir,
+        opts,
+        &oracle_dir,
+        &mut backend,
+        &gpu_tag,
+        &mut rows,
+    )?;
+
+    write_precision_config_csv(&opts.out_dir.join("precision_config.csv"), &opts.prec)?;
+    write_suite_csv(&opts.out_dir.join("m0_m8_suite.csv"), &rows)?;
+    println!(
+        "report-assets-gpu COMPLETE [{gpu_tag} | tier={}]: 11 stages written to {} in {:.2}s",
+        opts.prec.tier.as_str(),
+        opts.out_dir.display(),
+        t_total.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+pub(crate) fn dispatch_report_assets_gpu(args: &[String]) -> ExitCode {
+    let opts = match parse_report_gpu_args(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    match run_report_assets_gpu_impl(&opts) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("report-assets-gpu error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}

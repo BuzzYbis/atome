@@ -1831,6 +1831,84 @@ impl MultiGroupOperator {
         self.accumulate_offdiag_scatter_impl(true, adj, g, out)
     }
 
+    /// Populates a caller-owned cell-major scalar flux buffer `phi0_cell` (`len == n_cells * n_groups`)
+    /// from the full multi-group flux vector `flux` for zero-allocation repeated group sweeps.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] on length mismatch.
+    pub fn init_phi0_cell_cache(
+        &self,
+        flux: &[f64],
+        phi0_cell: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let expect_phi0 = self
+            .n_cells
+            .checked_mul(self.n_groups)
+            .ok_or_else(|| SolverErr::InvalidInput("phi0_cell size overflow".to_owned()))?;
+        if flux.len() != self.total_dof() || phi0_cell.len() != expect_phi0 {
+            return Err(SolverErr::InvalidInput(
+                "init_phi0_cell_cache buffer dimension mismatch".to_owned(),
+            ));
+        }
+        self.init_phi0_cell_all(flux, phi0_cell);
+        Ok(())
+    }
+
+    /// Updates group `g` of a caller-owned `phi0_cell` cache after solving within-group vector `x_g`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] on group or buffer dimension mismatch.
+    pub fn update_phi0_cell_cache_group(
+        &self,
+        x_g: &[f64],
+        g: usize,
+        phi0_cell: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let expect_phi0 = self
+            .n_cells
+            .checked_mul(self.n_groups)
+            .ok_or_else(|| SolverErr::InvalidInput("phi0_cell size overflow".to_owned()))?;
+        if g >= self.n_groups || x_g.len() != self.dof_per_group() || phi0_cell.len() != expect_phi0
+        {
+            return Err(SolverErr::InvalidInput(
+                "update_phi0_cell_cache_group buffer dimension mismatch".to_owned(),
+            ));
+        }
+        self.update_phi0_cell_group(x_g, g, phi0_cell);
+        Ok(())
+    }
+
+    /// Accumulates off-diagonal forward (`adjoint == false`) or transposed (`adjoint == true`)
+    /// in-scatter RHS into `out` from a pre-populated `phi0_cell` cache without heap allocations.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on dimension mismatch or lazy adjoint assembly failure.
+    pub fn accumulate_offdiag_scatter_cached(
+        &self,
+        adjoint: bool,
+        g: usize,
+        phi0_cell: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let expect_phi0 = self
+            .n_cells
+            .checked_mul(self.n_groups)
+            .ok_or_else(|| SolverErr::InvalidInput("phi0_cell size overflow".to_owned()))?;
+        let dof_g = self.dof_per_group();
+        if g >= self.n_groups || phi0_cell.len() != expect_phi0 || out.len() != dof_g {
+            return Err(SolverErr::InvalidInput(
+                "accumulate_offdiag_scatter_cached buffer dimension mismatch".to_owned(),
+            ));
+        }
+        let flat = if adjoint {
+            &self.adjoint_parts()?.scat_flat
+        } else {
+            &self.scat_flat
+        };
+        self.accumulate_in_scatter_rhs_cell_cache(flat, g, phi0_cell, out);
+        Ok(())
+    }
+
     fn accumulate_offdiag_scatter_impl(
         &self,
         adjoint: bool,

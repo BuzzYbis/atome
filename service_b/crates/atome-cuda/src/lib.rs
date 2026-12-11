@@ -35,9 +35,9 @@ pub use nvrtc_cache::PtxDiskCache;
 pub use operators::{CudaDepletionEngine, CudaNeutronicsOperator, CudaSubchannelTh};
 pub use oracle_verify::GpuOracleParityReport;
 #[cfg(feature = "cuda")]
-pub use oracle_verify::verify_gpu_against_cpu_oracle;
+pub use oracle_verify::{OracleSpxCtx, verify_gpu_against_cpu_oracle};
 #[cfg(feature = "cuda")]
-pub use sp3_gpu::GpuSp3Solver;
+pub use sp3_gpu::{GpuCmfdSweeper, GpuSp3Solver};
 pub use sp3_gpu::{GpuEigenAndAdjointOut, build_diag_inv_f32};
 #[cfg(feature = "cuda")]
 pub use subchannel_gpu::GpuSubchannelEngine;

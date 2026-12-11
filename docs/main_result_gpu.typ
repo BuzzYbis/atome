@@ -3,7 +3,7 @@
 
 #show: spec-doc.with(
   title: [GPU Acceleration & Tier 2 #linebreak() Verification Report],
-  subtitle: [Milestones M8a--M8b · M2 CPU Reference vs. Colab L4 Ada (sm_89), G4 Blackwell (sm_120) & H100 Hopper (sm_90)],
+  subtitle: [Milestones M8a--M8b · M2 CPU Reference vs. Colab L4 Ada (`sm_89`), G4 Blackwell (`sm_120`) & H100 Hopper (`sm_90`)],
   doc-id: "ATOME-REPORT-01-GPU",
   short-title: "GPU & Tier 2 Verification Report",
   version: "v1.0",
@@ -44,6 +44,35 @@
 #let g4-kv = kv-map(csv("results_gpu/g4/m8b_summary.csv"))
 #let h100-kv = kv-map(csv("results_gpu/h100/m8b_summary.csv"))
 
+#let l4-prec = kv-map(csv("results_gpu/l4/precision_config.csv"))
+#let g4-prec = kv-map(csv("results_gpu/g4/precision_config.csv"))
+#let h100-prec = kv-map(csv("results_gpu/h100/precision_config.csv"))
+
+#let l4-suite = csv("results_gpu/l4/m0_m8_suite.csv")
+#let g4-suite = csv("results_gpu/g4/m0_m8_suite.csv")
+#let h100-suite = csv("results_gpu/h100/m0_m8_suite.csv")
+
+#let has-full-suite(suite-rows) = {
+  let ok = false
+  for i in range(1, suite-rows.len()) {
+    if suite-rows.at(i).at(2) == "OK" {
+      ok = true
+    }
+  }
+  ok
+}
+
+#let find-suite-row(suite-rows, stage-name) = {
+  let found = none
+  for i in range(1, suite-rows.len()) {
+    let r = suite-rows.at(i)
+    if r.at(0) == stage-name and r.at(2) == "OK" {
+      found = r
+    }
+  }
+  found
+}
+
 #let is-meta-pending(m) = m.at(0).starts-with("PENDING_")
 #let is-kv-pending(kv) = kv.at("gpu_name", default: "PENDING_").starts-with("PENDING_")
 
@@ -71,12 +100,12 @@
   stroke: (left: 2.5pt + luma(90), rest: 0.5pt + luma(210)),
   text(size: 8.4pt)[
     #if is-meta-pending(m) [
-      *Execution Hardware (`run_meta.csv`):* `#raw(m.at(0))` — #m.at(1) · *Target GPU:* #m.at(5) (#m.at(9)) · *Status:* _Awaiting Colab execution (`make report-gpu`)_
+      *Execution Hardware (`run_meta.csv`):* #raw(m.at(0)) — #m.at(1) · *Target GPU:* #m.at(5) (#m.at(9)) · *Status:* _Awaiting Colab execution (`make report-gpu`)_
     ] else [
       *Execution Hardware (`run_meta.csv`):* #m.at(1) · *CPU:* #m.at(2) (#m.at(3) threads, #sci(m.at(4), sig: 3) GiB) · *GPU:* #m.at(5) · *Backend:* #m.at(6) (#m.at(7)) · *Solver Wall Time:* #sci(m.at(8), sig: 3) ms
       #if m.len() >= 18 and m.at(9) != "N/A" [
         #linebreak()
-        *GPU Telemetry (`M8b`):* Arch #m.at(9) · Driver #m.at(10) / CUDA #m.at(11) · ECC #m.at(12) · Peak VRAM #sci(m.at(13), sig: 3) MiB · GDDR/HBM BW #sci(m.at(14), sig: 3) GB/s · Energy #if m.at(15) == "N/A" [N/A] else [#sci(m.at(15), sig: 3) thin "J"] · Oracle $Delta k$ #if m.at(16) == "N/A" [N/A] else [#sci(m.at(16), sig: 3) thin "pcm"]
+        *GPU Telemetry (`M8b`):* Arch #m.at(9) · Driver #m.at(10) / CUDA #m.at(11) · ECC #m.at(12) · Peak VRAM #sci(m.at(13), sig: 3) MiB · GDDR/HBM BW #sci(m.at(14), sig: 3) GB/s · Energy #if m.at(15) == "N/A" [N/A] else [#sci(m.at(15), sig: 3) J] · Oracle $Delta k$ #if m.at(16) == "N/A" [N/A] else [#sci(m.at(16), sig: 3) pcm]
       ]
     ]
   ],
@@ -130,7 +159,7 @@ Milestone `M8b` compiles identical self-contained CUDA C++17 NVRTC kernels (`sp3
 
 = 4-Suite CPU-Oracle Parity Gates (L4, G4 & H100)
 
-Before any full-core `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-oracle` and `make report-gpu` verify all four mathematical parity suites against SHA-256-sealed FP64 CPU fixtures (`export/cpu_oracle/`): Suite 1 (`1G`/`33G` `Tri(1)` `2x2` BSR `SpMV` + narrowed `f32` diagonal preconditioner), Suite 2 (`919`-SA Superphénix `Conf1` forward & discrete adjoint `k_eff` plus `117,493`-pin reconstruction), Suite 3 (`64`-zone `CRAM-16` `IPF` depletion), and Suite 4 (`M8a` `546`-subchannel / `271`-pin MOX bundle).
+Before any full-core `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-oracle` and `make report-gpu` verify all four mathematical parity suites against SHA-256-sealed FP64 CPU fixtures (`export/cpu_oracle/`): Suite 1 (`1G`/`33G` `Tri(1)` `2x2` BSR `SpMV` + narrowed `f32` diagonal preconditioner), Suite 2 (`919`-SA Superphénix `Conf1` forward #keff & discrete adjoint #keffAdj plus `117,493`-pin reconstruction), Suite 3 (`64`-zone `CRAM-16` `IPF` depletion), and Suite 4 (`M8a` `546`-subchannel / `271`-pin MOX bundle).
 
 #figure(
   block[
@@ -252,6 +281,14 @@ Executing `make report-gpu GPU_SLOT=l4 FULL_117K=1` (and identically for `g4` / 
           num-or-pending(l4-kv.at("reconstructed_pins", default: "N/A"), lp),
           num-or-pending(g4-kv.at("reconstructed_pins", default: "N/A"), gp),
           num-or-pending(h100-kv.at("reconstructed_pins", default: "N/A"), hp),
+          [Tier 2b 33G scale (cells / unknowns)],
+          if lp or l4-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#l4-kv.at("spx33g_cells") / #l4-kv.at("spx33g_unknowns")] },
+          if gp or g4-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#g4-kv.at("spx33g_cells") / #g4-kv.at("spx33g_unknowns")] },
+          if hp or h100-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#h100-kv.at("spx33g_cells") / #h100-kv.at("spx33g_unknowns")] },
+          [Tier 2b 33G `SP3` `CMFD` time / BW (s / GB/s)],
+          if lp or l4-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(l4-kv.at("spx33g_wall_s"), sig: 3) / #sci(l4-kv.at("spx33g_bw_gbps"), sig: 3)] },
+          if gp or g4-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(g4-kv.at("spx33g_wall_s"), sig: 3) / #sci(g4-kv.at("spx33g_bw_gbps"), sig: 3)] },
+          if hp or h100-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(h100-kv.at("spx33g_wall_s"), sig: 3) / #sci(h100-kv.at("spx33g_bw_gbps"), sig: 3)] },
           [Batched `CRAM-16` zones / chunks],
           if lp { [_Pending_] } else { [#l4-kv.at("cram_zones") / #l4-kv.at("cram_chunks")] },
           if gp { [_Pending_] } else { [#g4-kv.at("cram_zones") / #g4-kv.at("cram_chunks")] },
@@ -280,7 +317,7 @@ Executing `make report-gpu GPU_SLOT=l4 FULL_117K=1` (and identically for `g4` / 
           sci-or-pending(l4-kv.at("sp3_wall_s", default: "N/A"), lp, sig: 3),
           sci-or-pending(g4-kv.at("sp3_wall_s", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("sp3_wall_s", default: "N/A"), hp, sig: 3),
-          [`CRAM-16` (`2,048` zones) stage time (s)],
+          [Batched `CRAM-16` stage time (s)],
           sci-or-pending(l4-kv.at("cram_wall_s", default: "N/A"), lp, sig: 3),
           sci-or-pending(g4-kv.at("cram_wall_s", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("cram_wall_s", default: "N/A"), hp, sig: 3),
@@ -288,11 +325,19 @@ Executing `make report-gpu GPU_SLOT=l4 FULL_117K=1` (and identically for `g4` / 
           sci-or-pending(l4-kv.at("tier2b_th_wall_s", default: "N/A"), lp, sig: 3),
           sci-or-pending(g4-kv.at("tier2b_th_wall_s", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("tier2b_th_wall_s", default: "N/A"), hp, sig: 3),
+          [Pure GPU solver wall time (s)],
+          sci-or-pending(l4-kv.at("solver_wall_s", default: "N/A"), lp, sig: 3),
+          sci-or-pending(g4-kv.at("solver_wall_s", default: "N/A"), gp, sig: 3),
+          sci-or-pending(h100-kv.at("solver_wall_s", default: "N/A"), hp, sig: 3),
+          [Oracle / CPU setup / NVRTC init (s)],
+          if lp or l4-kv.at("oracle_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(l4-kv.at("oracle_wall_s"), sig: 2) / #sci(l4-kv.at("host_setup_s"), sig: 2) / #sci(l4-kv.at("nvrtc_init_s"), sig: 2)] },
+          if gp or g4-kv.at("oracle_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(g4-kv.at("oracle_wall_s"), sig: 2) / #sci(g4-kv.at("host_setup_s"), sig: 2) / #sci(g4-kv.at("nvrtc_init_s"), sig: 2)] },
+          if hp or h100-kv.at("oracle_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(h100-kv.at("oracle_wall_s"), sig: 2) / #sci(h100-kv.at("host_setup_s"), sig: 2) / #sci(h100-kv.at("nvrtc_init_s"), sig: 2)] },
           [Total end-to-end GPU suite wall time (s)],
           sci-or-pending(l4-kv.at("wall_time_s", default: "N/A"), lp, sig: 3),
           sci-or-pending(g4-kv.at("wall_time_s", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("wall_time_s", default: "N/A"), hp, sig: 3),
-          [Peak resident VRAM (MiB, gate $< 6{,}144$)],
+          [Peak resident VRAM (MiB, gate $< 6144$)],
           sci-or-pending(l4-kv.at("peak_vram_mib", default: "N/A"), lp, sig: 4),
           sci-or-pending(g4-kv.at("peak_vram_mib", default: "N/A"), gp, sig: 4),
           sci-or-pending(h100-kv.at("peak_vram_mib", default: "N/A"), hp, sig: 4),
@@ -322,6 +367,153 @@ Executing `make report-gpu GPU_SLOT=l4 FULL_117K=1` (and identically for `g4` / 
         image("results_gpu/" + slot + "/m8b_gpu_hot_pin_axial.svg", width: 100%),
       ),
       caption: [Live Tier 2b GPU results on #label: `546`-subchannel MOX outlet sodium temperature map (left) and hot MOX pin axial thermal profile from GPU `TDMA` (`subchannel_pin_tdma_f64`) across #kv.at("tier2b_th_pins") explicit pins (right).],
+    )
+  ]
+}
+
+= Full M0--M8b CPU vs. GPU Precision & Performance Suite
+
+Executing `make report-assets-gpu GPU_SLOT=<l4|g4|h100> GPU_PRECISION=ultra` (or `make report-gpu`) runs the entire M0--M8b software stack sequentially atop one shared CUDA session, dramatically increasing mesh resolution, shell counts, time steps, and criticality tolerances relative to the CPU `Standard` baseline while logging hardware telemetry and `precision_config.csv` into `docs/results_gpu/<slot>/`.
+
+#let cpu-prec-cell(key) = {
+  if key == "tier" { [`standard`] }
+  else if key == "k_tol" { sci("1.0e-12", sig: 2) }
+  else if key == "flux_tol" { sci("1.0e-11", sig: 2) }
+  else if key == "m2_viz_hexz" { [`Tri(8)x120`] }
+  else if key == "m2_viz_rz" { [`80x160`] }
+  else if key == "m3_eigen_hexz" { [`Tri(8)x120`] }
+  else if key == "m4_deplete" { [`100x100x120_LEQI`] }
+  else if key == "m5_th_rz" { [`(10+5+5)x400_(80,24)`] }
+  else if key == "m6_transient" { [`8x20_2400`] }
+  else if key == "m7a_spx" { [`Tri(1)x40_sc=11`] }
+  else if key == "m7a_oecd" { [`60x60x48`] }
+  else if key == "m7b_nem" { [`Tri(3) 18L/60L 2%`] }
+  else if key == "m8a_subchannel" { [`nhot=7 nz=16 (20,8)`] }
+  else { [`Hex1x18 cram=2048`] }
+}
+
+#let prec-val(pkv, key) = {
+  let v = pkv.at(key, default: "PENDING")
+  if v == "PENDING" or v == "N/A" { [_Pending_] } else { raw(v) }
+}
+
+#figure(
+  block[
+    #set text(size: 7.5pt)
+    #set table(inset: (x: 3.6pt, y: 3.2pt))
+    #table(
+      columns: (1.10fr, 1.05fr, 1.05fr, 1.05fr, 1.05fr),
+      align: (left, left, left, left, left),
+      table.header(
+        [*Precision Parameter*], [*CPU (`Standard`)*], [*L4 (`sm_89`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
+      ),
+      ..for (label, key) in (
+        ([Preset tier], "tier"),
+        ([Criticality tol. $k_"tol"$], "k_tol"),
+        ([Flux tol. $phi_"tol"$], "flux_tol"),
+        ([M2 Hex-Z mesh], "m2_viz_hexz"),
+        ([M2 RZ grid], "m2_viz_rz"),
+        ([M3 Eigen 7-hex mesh], "m3_eigen_hexz"),
+        ([M4 Burnup RZ x steps], "m4_deplete"),
+        ([M5 TH channels x shells], "m5_th_rz"),
+        ([M6 Transient mesh x BDF-2], "m6_transient"),
+        ([M7a SPX grid & S-curve], "m7a_spx"),
+        ([M7a OECD RZ x steps], "m7a_oecd"),
+        ([M7b NEM / CMFD oracle], "m7b_nem"),
+        ([M8a Subchannel zoom], "m8a_subchannel"),
+        ([M8b GPU mesh / CRAM / TH], "m8b_gpu"),
+      ) {
+        (
+          label,
+          cpu-prec-cell(key),
+          prec-val(l4-prec, key),
+          prec-val(g4-prec, key),
+          prec-val(h100-prec, key),
+        )
+      },
+    )
+  ],
+  caption: [CPU `Standard` preset vs. GPU parameterized precision configurations read from `docs/results_gpu/{l4,g4,h100}/precision_config.csv`.],
+) <tab:gpu-precision-config>
+
+#let cpu-viz-meta = csv("results/viz_demo/run_meta.csv").at(1)
+#let cpu-eig-meta = csv("results/eigen_demo/run_meta.csv").at(1)
+#let cpu-dep-meta = csv("results/deplete_demo/run_meta.csv").at(1)
+#let cpu-th-meta = csv("results/th_demo/run_meta.csv").at(1)
+#let cpu-tr-meta = csv("results/transient_demo/run_meta.csv").at(1)
+#let cpu-kgh-meta = csv("results/kgh_bench/run_meta.csv").at(1)
+#let cpu-m7a-meta = csv("results/m7a_scorecard/run_meta.csv").at(1)
+
+#let cpu-stage-s(meta) = str(float(meta.at(8)) / 1000.0)
+
+#let suite-wall-cell(suite-rows, stage-name) = {
+  let r = find-suite-row(suite-rows, stage-name)
+  if r == none {
+    [_Pending_]
+  } else {
+    [#sci(r.at(5), sig: 3) (#r.at(3))]
+  }
+}
+
+#figure(
+  block[
+    #set text(size: 7.4pt)
+    #set table(inset: (x: 3.4pt, y: 3.2pt))
+    #table(
+      columns: (0.85fr, 0.55fr, 0.90fr, 1.35fr, 1.35fr, 1.35fr),
+      align: (left, center, right, left, left, left),
+      table.header(
+        [*Stage*], [*Mile.*], [*CPU Wall (s)*], [*L4 (`sm_89`) Wall (s) & Scale*], [*G4 (`sm_120`) Wall (s) & Scale*], [*H100 (`sm_90`) Wall (s) & Scale*],
+      ),
+      ..for (stage, mile, cpu-cell) in (
+        ("m0_m1", "M0-M1", [Contract + XS]),
+        ("viz_demo", "M2", sci(cpu-stage-s(cpu-viz-meta), sig: 3)),
+        ("eigen_demo", "M3", sci(cpu-stage-s(cpu-eig-meta), sig: 3)),
+        ("deplete_demo", "M4", sci(cpu-stage-s(cpu-dep-meta), sig: 3)),
+        ("th_demo", "M5", sci(cpu-stage-s(cpu-th-meta), sig: 3)),
+        ("transient_demo", "M6", sci(cpu-stage-s(cpu-tr-meta), sig: 3)),
+        ("kgh_bench", "M6", sci(cpu-stage-s(cpu-kgh-meta), sig: 3)),
+        ("m7a_scorecard", "M7a", sci(cpu-stage-s(cpu-m7a-meta), sig: 3)),
+        ("m7b_bench", "M7b", sci(cpu-stage-s(m7b-meta), sig: 3)),
+        ("m8a_bench", "M8a", sci(cpu-stage-s(m8a-meta), sig: 3)),
+        ("m8b_bench", "M8b", [CPU Oracle]),
+      ) {
+        (
+          [#raw(stage)],
+          [#mile],
+          cpu-cell,
+          suite-wall-cell(l4-suite, stage),
+          suite-wall-cell(g4-suite, stage),
+          suite-wall-cell(h100-suite, stage),
+        )
+      },
+    )
+  ],
+  caption: [Full `M0`--`M8b` pipeline comparison between CPU baselines (`docs/results/*/run_meta.csv` & `docs/results_gpu/m8a_bench/run_meta.csv`) and complete CUDA suite runs (`docs/results_gpu/{l4,g4,h100}/m0_m8_suite.csv`).],
+) <tab:m0-m8-gpu-suite>
+
+#for (slot, label, suite-rows) in (
+  ("l4", "Colab L4 (sm_89)", l4-suite),
+  ("g4", "Colab G4 Blackwell (sm_120)", g4-suite),
+  ("h100", "Colab H100 Hopper (sm_90)", h100-suite),
+) {
+  if has-full-suite(suite-rows) [
+    #heading(level: 2, [Full M0--M8b Visual Artifacts on #label])
+    #figure(
+      kind: image,
+      grid(
+        columns: (1fr, 1fr),
+        gutter: 6pt,
+        image("results_gpu/" + slot + "/viz_demo/rz_phi0_heatmap.svg", width: 100%),
+        image("results_gpu/" + slot + "/eigen_demo/midplane_phi0.svg", width: 100%),
+        image("results_gpu/" + slot + "/deplete_demo/burnup_keff.svg", width: 100%),
+        image("results_gpu/" + slot + "/th_demo/th_t_na_heatmap.svg", width: 100%),
+        image("results_gpu/" + slot + "/transient_demo/transient_power_comparison.svg", width: 100%),
+        image("results_gpu/" + slot + "/m7a_scorecard/spx_startup/spx_assembly_power.svg", width: 100%),
+        image("results_gpu/" + slot + "/m7b_bench/m7b_cmfd_speedup.svg", width: 100%),
+        image("results_gpu/" + slot + "/m8a_bench/m8a_hot_sa_subchannels.svg", width: 100%),
+      ),
+      caption: [High-precision `M2`--`M8a` visual verification gallery generated during `make report-assets-gpu` on #label.],
     )
   ]
 }

@@ -61,6 +61,10 @@ pub struct SubchannelGraph {
     pub pin_x_m: Vec<f64>,
     /// Pin center `y` coordinates `[m]` (`len == n_pins`).
     pub pin_y_m: Vec<f64>,
+    /// Pin axial column coordinate `q` (`len == n_pins`).
+    pub pin_q: Vec<i32>,
+    /// Pin axial row coordinate `r` (`len == n_pins`).
+    pub pin_r: Vec<i32>,
     /// Pin ring index `0..=outer_ring` (`len == n_pins`).
     pub pin_ring: Vec<u16>,
     /// Subchannel kind (`0` = Interior, `1` = Edge, `2` = Corner; `len == n_sub`).
@@ -135,7 +139,14 @@ fn axial_to_xy_m(q: i32, r: i32, pitch_m: f64) -> [f64; 2] {
 /// Non-overlapping 2D polygon mesh `(points_cm, verts_per_cell, cell_vertices)` for SVG heatmaps.
 pub type SubchannelPolygonMesh = (Vec<[f64; 2]>, usize, Vec<u32>);
 
-type PinCoordsBuilt = (BTreeMap<(i32, i32), usize>, Vec<f64>, Vec<f64>, Vec<u16>);
+type PinCoordsBuilt = (
+    BTreeMap<(i32, i32), usize>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<u16>,
+);
 type WeightedCsr = (Vec<i32>, Vec<i32>, Vec<f64>);
 type PinSubCsrPair = (WeightedCsr, WeightedCsr);
 
@@ -145,16 +156,20 @@ fn build_pin_coords_and_map(outer_ring: usize, pitch_m: f64) -> PinCoordsBuilt {
     let mut coord_to_idx = BTreeMap::new();
     let mut pin_x = Vec::with_capacity(n_pins);
     let mut pin_y = Vec::with_capacity(n_pins);
+    let mut pin_q = Vec::with_capacity(n_pins);
+    let mut pin_r = Vec::with_capacity(n_pins);
     let mut pin_ring = Vec::with_capacity(n_pins);
     for (idx, c) in coords.iter().enumerate() {
         coord_to_idx.insert((c.q, c.r), idx);
         let [x, y] = axial_to_xy_m(c.q, c.r, pitch_m);
         pin_x.push(x);
         pin_y.push(y);
+        pin_q.push(c.q);
+        pin_r.push(c.r);
         let ring_i = c.q.abs().max(c.r.abs()).max((c.q + c.r).abs());
         pin_ring.push(u16::try_from(ring_i).unwrap_or(u16::MAX));
     }
-    (coord_to_idx, pin_x, pin_y, pin_ring)
+    (coord_to_idx, pin_x, pin_y, pin_q, pin_r, pin_ring)
 }
 
 fn sub_geom_consts(bundle: &BundleGeometry, w_m: f64) -> Result<SubGeomConsts, SolverErr> {
@@ -499,7 +514,7 @@ impl SubchannelGraph {
             )));
         }
         let gc = sub_geom_consts(&bundle, pin_wall_dist_m)?;
-        let (coord_map, pin_x_m, pin_y_m, pin_ring) =
+        let (coord_map, pin_x_m, pin_y_m, pin_q, pin_r, pin_ring) =
             build_pin_coords_and_map(outer_ring, bundle.pin_pitch_m);
         let mut raw = SubchannelBuildRaw {
             sub_kind: Vec::with_capacity(n_sub),
@@ -539,6 +554,8 @@ impl SubchannelGraph {
             swirl_ccw,
             pin_x_m,
             pin_y_m,
+            pin_q,
+            pin_r,
             pin_ring,
             sub_kind: raw.sub_kind,
             area_m2: raw.area_m2,
@@ -601,6 +618,34 @@ impl SubchannelGraph {
     /// Returns [`SolverErr::InvalidInput`] only if invariant checks fail.
     pub fn superphenix_rb_91() -> Result<Self, SolverErr> {
         Self::try_build(5, BundleGeometry::superphenix_blanket(), true)
+    }
+
+    /// Maps `SubchannelGraph` column-major pin index `pin` (`0..n_pins`) to its canonical
+    /// concentric ring-major index (`hex_ring_pos_to_index(ring, pos)` matching bundle form factors).
+    #[must_use]
+    pub fn pin_ring_major_index(&self, pin: usize) -> usize {
+        let q = self.pin_q[pin];
+        let r = self.pin_r[pin];
+        let ring_i = q.abs().max(r.abs()).max((q + r).abs());
+        if ring_i == 0 {
+            return 0;
+        }
+        let pos_i = if q + r == ring_i && r >= 0 && r < ring_i {
+            r
+        } else if r == ring_i && q <= 0 && q > -ring_i {
+            ring_i - q
+        } else if q == -ring_i && r > 0 && r <= ring_i {
+            2 * ring_i + (ring_i - r)
+        } else if q + r == -ring_i && r <= 0 && r > -ring_i {
+            3 * ring_i - r
+        } else if r == -ring_i && q >= 0 && q < ring_i {
+            4 * ring_i + q
+        } else {
+            5 * ring_i + (ring_i + r)
+        };
+        let ring_u = usize::try_from(ring_i).unwrap_or(0);
+        let pos_u = usize::try_from(pos_i).unwrap_or(0);
+        atome_kernel::hexgeom::hex_ring_pos_to_index(ring_u, pos_u).unwrap_or(0)
     }
 
     /// Exports non-overlapping 2D polygon vertices `(points_cm, verts_per_cell, cell_vertices)`
@@ -730,5 +775,42 @@ impl SubchannelGraph {
             push_quad([p_c, w_prev, corner_v, w_curr], points_cm, cell_vertices)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubchannelGraph;
+
+    #[test]
+    fn pin_ring_major_index_is_bijective_and_c3_covariant() {
+        for g in [
+            SubchannelGraph::superphenix_mox_271().expect("mox graph"),
+            SubchannelGraph::superphenix_rb_91().expect("rb graph"),
+        ] {
+            let mut seen = vec![false; g.n_pins];
+            let mut qr_to_pin = std::collections::BTreeMap::new();
+            for p in 0..g.n_pins {
+                qr_to_pin.insert((g.pin_q[p], g.pin_r[p]), p);
+                let rm = g.pin_ring_major_index(p);
+                assert!(rm < g.n_pins);
+                assert!(!seen[rm], "duplicate ring-major index {rm}");
+                seen[rm] = true;
+            }
+            assert!(seen.into_iter().all(|v| v));
+            for p in 0..g.n_pins {
+                let (q, r) = (g.pin_q[p], g.pin_r[p]);
+                let p_rot = qr_to_pin[&(-q - r, q)];
+                let rm = g.pin_ring_major_index(p);
+                let rm_rot = g.pin_ring_major_index(p_rot);
+                let (ring, pos) = atome_kernel::hexgeom::hex_index_to_ring_pos(rm);
+                let (ring_rot, pos_rot) = atome_kernel::hexgeom::hex_index_to_ring_pos(rm_rot);
+                assert_eq!(ring, ring_rot);
+                if ring > 0 {
+                    assert_eq!((pos + 2 * ring) % (6 * ring), pos_rot);
+                    assert_eq!(pos % ring, pos_rot % ring);
+                }
+            }
+        }
     }
 }

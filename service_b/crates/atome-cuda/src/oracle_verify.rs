@@ -270,9 +270,23 @@ fn verify_suite4_m8a(
     Ok((max_dt_na, max_dt_pin, bal_err))
 }
 
+/// Full `Conf1` operator, mesh, and cross-section bundle context passed into Suite 2 parity checks.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+pub struct OracleSpxCtx<'a> {
+    /// Superphénix 3D geometry engine.
+    pub mesh: &'a dyn atome_mesh::GeometryEngine,
+    /// Packed `Conf1` macroscopic cross sections.
+    pub xs: &'a atome_data::MacroXsField,
+    /// Assembled multi-group `SP3` operator.
+    pub op: &'a atome_neutronics::MultiGroupOperator,
+    /// Cells per hexagon (`1` for `Hex1`, `6*k^2` for `Tri(k)`) for `C27` `1G-odCMFD` blocking.
+    pub cells_per_hex: usize,
+}
+
 /// Runs Suites 1, 3, and 4 + pin reconstruction from Suite 2 on GPU against `oracle_dir`
-/// (with `atome-cli cuda-verify-oracle` also executing the full `Conf1` neutronics solve when
-/// supplied with the matching `MultiGroupOperator`), returning [`GpuOracleParityReport`].
+/// (with `atome-cli cuda-verify-oracle` also executing the full `Conf1` `1G-odCMFD` neutronics solve
+/// when supplied with [`OracleSpxCtx`]), returning [`GpuOracleParityReport`].
 ///
 /// # Errors
 /// Returns [`SolverErr`] if `oracle_dir` fails SHA-256 verification or any GPU kernel fails.
@@ -281,7 +295,7 @@ pub fn verify_gpu_against_cpu_oracle(
     rt: &crate::context::CudaRuntime,
     lib: &crate::kernels::GpuKernelLibrary,
     oracle_dir: &Path,
-    spx_conf1_op: Option<&atome_neutronics::MultiGroupOperator>,
+    spx_conf1: Option<OracleSpxCtx<'_>>,
 ) -> Result<GpuOracleParityReport, SolverErr> {
     let oracle = atome_io::oracle::read_cpu_oracle_dir(oracle_dir)?;
     let sp3 = crate::sp3_gpu::GpuSp3Solver::new(rt, lib);
@@ -293,17 +307,36 @@ pub fn verify_gpu_against_cpu_oracle(
         verify_suite1_spmv(&sp3, &oracle.spmv, &mut bytes_moved)?;
     let (mut spx_dk_eff, mut spx_adj_mismatch_pcm, spx_pin_max_rel_err) =
         verify_suite2_spx(&sp3, &oracle.spx, &mut bytes_moved)?;
-    if let Some(op) = spx_conf1_op {
+    if let Some(ctx) = spx_conf1 {
         let tol = atome_data::EigenTol {
-            k_tol: oracle.spx.tol_dk_eff.min(1.0e-10),
-            flux_tol: 1.0e-9,
-            fiss_tol: 1.0e-10,
-            inner_floor: 1.0e-11,
+            k_tol: 1.0e-12,
+            flux_tol: 1.0e-11,
+            fiss_tol: 1.0e-12,
+            inner_floor: 1.0e-13,
         };
-        let eig = sp3.solve_multigroup_eigen_and_adjoint_gpu(op, &tol, None)?;
-        bytes_moved = bytes_moved.saturating_add(eig.bytes_moved);
-        spx_dk_eff = (eig.keff_fwd - oracle.spx.k_eff_conf1).abs();
-        spx_adj_mismatch_pcm = (eig.keff_adj - eig.keff_fwd).abs() * 1.0e5;
+        let eigen_cfg = atome_neutronics::EigenConfig {
+            precond: atome_neutronics::PrecondKind::BlockJacobi,
+            ..atome_neutronics::EigenConfig::default()
+        };
+        let cmfd_cfg = atome_neutronics::CmfdConfig {
+            spatial_block: ctx.cells_per_hex.max(1),
+            ..atome_neutronics::CmfdConfig::default()
+        };
+        let (fwd, b_fwd) =
+            sp3.solve_eigen_cmfd_gpu(ctx.mesh, ctx.xs, ctx.op, &eigen_cfg, &cmfd_cfg, &tol, None)?;
+        let (adj, b_adj) = sp3.solve_adjoint_cmfd_gpu(
+            ctx.mesh,
+            ctx.xs,
+            ctx.op,
+            &eigen_cfg,
+            &cmfd_cfg,
+            &tol,
+            Some(fwd.solution.keff),
+            Some((&fwd.solution.flux, fwd.solution.keff)),
+        )?;
+        bytes_moved = bytes_moved.saturating_add(b_fwd).saturating_add(b_adj);
+        spx_dk_eff = (fwd.solution.keff - oracle.spx.k_eff_conf1).abs();
+        spx_adj_mismatch_pcm = (adj.solution.keff - fwd.solution.keff).abs() * 1.0e5;
     }
     let (cram_max_rel_err, cram_max_atom_err) =
         verify_suite3_cram(&cram, &oracle.cram16, &mut bytes_moved)?;

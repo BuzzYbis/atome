@@ -112,11 +112,11 @@ impl NeutronicsOperator for CudaNeutronicsOperator {
         #[cfg(feature = "cuda")]
         if let (Some(rt), Some(lib)) = (&self.runtime, &self.kernels) {
             let gpu = crate::sp3_gpu::GpuSp3Solver::new(rt, lib);
-            let out = gpu.solve_multigroup_eigen_and_adjoint_gpu(op, tol, None)?;
+            let (keff, phi, outer_iters, _) = gpu.solve_single_eigen_gpu(op, false, tol, None)?;
             return Ok(EigenSolution {
-                keff: out.keff_fwd,
-                flux: atome_data::FluxVec(out.phi_fwd),
-                outer_iters: out.fwd_outer_iters,
+                keff,
+                flux: atome_data::FluxVec(phi),
+                outer_iters,
                 residual: tol.k_tol,
             });
         }
@@ -138,11 +138,11 @@ impl NeutronicsOperator for CudaNeutronicsOperator {
             let gpu = crate::sp3_gpu::GpuSp3Solver::new(rt, lib);
             let seed = keff_fwd.map(|k| (vec![1.0_f64; op.total_dof()], k));
             let init = seed.as_ref().map(|(v, k)| (v.as_slice(), *k));
-            let out = gpu.solve_multigroup_eigen_and_adjoint_gpu(op, tol, init)?;
+            let (keff, phi, outer_iters, _) = gpu.solve_single_eigen_gpu(op, true, tol, init)?;
             return Ok(EigenSolution {
-                keff: out.keff_adj,
-                flux: atome_data::FluxVec(out.phi_fwd),
-                outer_iters: out.adj_outer_iters,
+                keff,
+                flux: atome_data::FluxVec(phi),
+                outer_iters,
                 residual: tol.k_tol,
             });
         }

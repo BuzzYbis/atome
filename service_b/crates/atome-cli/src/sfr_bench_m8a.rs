@@ -17,10 +17,16 @@ use atome_th::{
 };
 use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
 use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg};
-use atome_viz::telemetry::write_run_metadata_csv;
 
-use crate::detect_host_hardware;
-use crate::sfr_bench::{SpxM8aBaseState, solve_spx_m8a_base_state};
+use crate::backend::ComputeBackend;
+use crate::precision::{PrecisionTier, SimPrecision, clamp_gpu_shells, parse_precision_flag};
+use crate::sfr_bench::{SpxM8aBaseState, solve_spx_m8a_base_state_with_config};
+#[cfg(feature = "cuda")]
+use atome_cuda::GpuSubchannelEngine;
+#[cfg(feature = "cuda")]
+use atome_data::{Kelvin, Pascal};
+#[cfg(feature = "cuda")]
+use atome_th::{CoolantEos, SodiumFinkLeibowitz, compute_subchannel_flow_split};
 
 /// Quantitative Milestone 8a summary returned by [`run_m8a_bench`].
 #[derive(Clone, Debug)]
@@ -120,9 +126,12 @@ fn build_bundle_power(
     power
 }
 
-fn run_standalone_dassh_cases(fast: bool) -> Result<StandaloneDasshOut, String> {
-    let nz_sa = if fast { 8 } else { 16 };
-    let (nf, nc) = if fast { (12, 4) } else { (20, 8) };
+fn run_standalone_dassh_cases(
+    nz_sa: usize,
+    pin_shells: (usize, usize),
+) -> Result<StandaloneDasshOut, String> {
+    let nz_sa = nz_sa.max(4);
+    let (nf, nc) = (pin_shells.0.max(4), pin_shells.1.max(2));
     let dz_sa = vec![1.0_f64 / usize_to_f64(nz_sa); nz_sa];
 
     let mox_spec = SubchannelAssemblySpec {
@@ -267,24 +276,31 @@ fn build_sa_pin_factors_with_gradient(
     let mut gy = 0.0_f64;
     for (dq, dr) in dirs {
         if let Some(&nbr) = qr_map.get(&(sa.q + dq, sa.r + dr)) {
-            let ux = sqrt3_half * f64::from(dq);
-            let uy = f64::from(dr) + 0.5 * f64::from(dq);
+            let ux = f64::from(dq) + 0.5 * f64::from(dr);
+            let uy = sqrt3_half * f64::from(dr);
             let rel = ((base.sa_power_w[nbr] - p_sa) / p_sa).clamp(-0.6, 0.6);
             gx += rel * ux / 3.0;
             gy += rel * uy / 3.0;
         }
     }
 
-    let off0 = usize::try_from(base.recon.sa_pin_offsets[sa_idx]).unwrap_or(0);
-    let recon_slice = &base.recon.pin_powers_w[off0..off0 + graph.n_pins];
-    let recon_mean = recon_slice.iter().sum::<f64>() / usize_to_f64(graph.n_pins);
+    let reg_idx = base
+        .bundle
+        .manifest()
+        .region_ids
+        .iter()
+        .position(|r| r == &sa.region_id);
+    let form_opt = reg_idx.and_then(|ri| base.bundle.pin_form_factors(ri));
     let half_flat = 0.5 * graph.bundle.d_flat_in_m;
     let mut factors = Vec::with_capacity(graph.n_pins);
-    for (p, &pw) in recon_slice.iter().enumerate() {
+    for p in 0..graph.n_pins {
+        let base_f = form_opt
+            .and_then(|ff| ff.get(graph.pin_ring_major_index(p)).copied())
+            .unwrap_or(1.0);
         let xr = graph.pin_x_m[p] / half_flat;
         let yr = graph.pin_y_m[p] / half_flat;
         let tilt = (1.0 + 0.25 * (gx * xr + gy * yr)).clamp(0.65, 1.35);
-        factors.push((pw / recon_mean) * tilt);
+        factors.push(base_f * tilt);
     }
     let f_mean = factors.iter().sum::<f64>() / usize_to_f64(graph.n_pins);
     for v in &mut factors {
@@ -296,11 +312,11 @@ fn build_sa_pin_factors_with_gradient(
 fn build_zoom_specs_and_factors(
     base: &SpxM8aBaseState,
     zoom_indices: &[usize],
-    fast: bool,
+    pin_shells: (usize, usize),
 ) -> Result<(Vec<SubchannelAssemblySpec>, Vec<Vec<f64>>), String> {
     let graph =
         SubchannelGraph::superphenix_mox_271().map_err(|e| format!("m8a zoom graph: {e:?}"))?;
-    let (nf, nc) = if fast { (12, 4) } else { (20, 8) };
+    let (nf, nc) = (pin_shells.0.max(4), pin_shells.1.max(2));
     let pin_mesh = RadialMesh::try_new(PinGeometry::superphenix_mox(nf, nc))
         .map_err(|e| format!("m8a zoom pin mesh: {e:?}"))?;
     let mut qr_map = HashMap::with_capacity(base.map.assemblies.len());
@@ -395,7 +411,6 @@ fn write_m8a_csvs(
     zoom_rows: &[ZoomSaRow],
     hot_graph: &SubchannelGraph,
     hot_sol: &SubchannelAssemblySolution,
-    solve_dur: Duration,
 ) -> Result<Vec<f64>, String> {
     let mut f_sum =
         fs::File::create(out_dir.join("m8a_summary.csv")).map_err(|e| format!("{e}"))?;
@@ -490,9 +505,6 @@ fn write_m8a_csvs(
         .map_err(|e| format!("{e}"))?;
     }
 
-    let meta_row = detect_host_hardware().to_metadata_row("m8a_bench", solve_dur);
-    write_run_metadata_csv(&out_dir.join("run_meta.csv"), &meta_row)
-        .map_err(|e| format!("m8a run_meta.csv: {e}"))?;
     Ok(t_out_sub)
 }
 
@@ -564,6 +576,10 @@ fn write_m8a_svgs(
     .map_err(|e| format!("m8a mixing svg: {e}"))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "exports CSVs, SVGs, and run_meta telemetry at end of m8a-bench"
+)]
 fn export_m8a_artifacts(
     out_dir: &Path,
     summary: &M8aBenchSummary,
@@ -572,40 +588,331 @@ fn export_m8a_artifacts(
     hot_graph: &SubchannelGraph,
     hot_sol: &SubchannelAssemblySolution,
     solve_dur: Duration,
+    backend: &mut ComputeBackend,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir m8a: {e}"))?;
-    let t_out_sub = write_m8a_csvs(out_dir, summary, zoom_rows, hot_graph, hot_sol, solve_dur)?;
-    write_m8a_svgs(out_dir, dassh, &zoom_rows[0], hot_graph, &t_out_sub)
+    let t_out_sub = write_m8a_csvs(out_dir, summary, zoom_rows, hot_graph, hot_sol)?;
+    write_m8a_svgs(out_dir, dassh, &zoom_rows[0], hot_graph, &t_out_sub)?;
+    backend.write_stage_run_meta(
+        &out_dir.join("run_meta.csv"),
+        "m8a_bench",
+        solve_dur,
+        None,
+        None,
+    )
 }
 
-/// Runs Milestone 8a standalone 546-/186-subchannel `DASSH` mixing checks and full 919-SA
-/// Superphénix Tier 2a hot-assembly zoom (`n_hot` in `1..=7`), exporting CSV & SVG artifacts.
+#[cfg(feature = "cuda")]
+fn build_zoom_pin_power_flat(
+    base: &SpxM8aBaseState,
+    sa: usize,
+    n_pins: usize,
+    pin_factors: &[f64],
+) -> Vec<f64> {
+    let nz = base.dz_m.len();
+    let ff_mean = pin_factors.iter().sum::<f64>() / usize_to_f64(n_pins);
+    let mut out = vec![0.0_f64; n_pins * nz];
+    for (pin, &ff) in pin_factors.iter().enumerate() {
+        let w_pin = (ff / ff_mean) / usize_to_f64(n_pins);
+        for iz in 0..nz {
+            out[pin * nz + iz] = base.p_nodes_w[sa * nz + iz] * w_pin;
+        }
+    }
+    out
+}
+
+#[cfg(feature = "cuda")]
+fn extract_sa_solution_from_batch(
+    spec: &SubchannelAssemblySpec,
+    out: &atome_cuda::GpuSubchannelBatchOut,
+    k_in_batch: usize,
+    mdot_sa_kg_s: f64,
+    t_in_k: f64,
+    p_out_pa: f64,
+    total_power_w: f64,
+) -> Result<SubchannelAssemblySolution, String> {
+    let g = &spec.graph;
+    let nz = spec.dz_m.len();
+    let sub_len = g.n_sub * nz;
+    let pin_len = g.n_pins * nz;
+    let s0 = k_in_batch * sub_len;
+    let p0 = k_in_batch * pin_len;
+    let h_slice = out.h_na_sub_j_kg[s0..s0 + sub_len].to_vec();
+    let t_slice = out.t_na_sub_k[s0..s0 + sub_len].to_vec();
+    let t_favg = out.t_fuel_avg_pin_k[p0..p0 + pin_len].to_vec();
+    let t_fmax = out.t_fuel_max_pin_k[p0..p0 + pin_len].to_vec();
+    let t_ci = out.t_clad_in_pin_k[p0..p0 + pin_len].to_vec();
+    let t_co = out.t_clad_out_pin_k[p0..p0 + pin_len].to_vec();
+
+    let eos = SodiumFinkLeibowitz;
+    let tk = Kelvin::new(t_in_k);
+    let p_pa = Pascal::new(p_out_pa);
+    let h_in = eos
+        .enthalpy_from_tp(tk, p_pa)
+        .map_err(|e| format!("{e:?}"))?
+        .get();
+    let rho_in = eos.density(tk, p_pa).map_err(|e| format!("{e:?}"))?;
+    let mu_in = eos.viscosity(tk, p_pa).map_err(|e| format!("{e:?}"))?;
+    let (splits, mdot_sub) = compute_subchannel_flow_split(g, mdot_sa_kg_s, rho_in, mu_in)
+        .map_err(|e| format!("{e:?}"))?;
+
+    let mut adv_w = 0.0_f64;
+    let mut t_na_out_min = f64::INFINITY;
+    let mut t_na_out_max = f64::NEG_INFINITY;
+    let mut t_na_out_mean = 0.0_f64;
+    let mut peak_sub_index = 0_usize;
+    for (sc, &md) in mdot_sub.iter().enumerate().take(g.n_sub) {
+        let idx = sc * nz + (nz - 1);
+        let t_out = t_slice[idx];
+        adv_w += md * (h_slice[idx] - h_in);
+        t_na_out_min = t_na_out_min.min(t_out);
+        if t_out > t_na_out_max {
+            t_na_out_max = t_out;
+            peak_sub_index = sc;
+        }
+        t_na_out_mean += (md / mdot_sa_kg_s.max(1.0e-12)) * t_out;
+    }
+    let bal_err = if total_power_w.abs() > 1.0 {
+        (adv_w - total_power_w).abs() / total_power_w.abs()
+    } else {
+        adv_w.abs()
+    };
+    let t_boil = eos
+        .saturation_temp(p_pa)
+        .map_err(|e| format!("{e:?}"))?
+        .get();
+    let mut t_fuel_peak_k = f64::NEG_INFINITY;
+    let mut peak_pin_index = 0_usize;
+    let mut t_clad_in_peak_k = f64::NEG_INFINITY;
+    let mut t_clad_out_peak_k = f64::NEG_INFINITY;
+    for pin in 0..g.n_pins {
+        for iz in 0..nz {
+            let idx = pin * nz + iz;
+            if t_fmax[idx] > t_fuel_peak_k {
+                t_fuel_peak_k = t_fmax[idx];
+                peak_pin_index = pin;
+            }
+            t_clad_in_peak_k = t_clad_in_peak_k.max(t_ci[idx]);
+            t_clad_out_peak_k = t_clad_out_peak_k.max(t_co[idx]);
+        }
+    }
+    Ok(SubchannelAssemblySolution {
+        n_sub: g.n_sub,
+        n_pins: g.n_pins,
+        n_axial: nz,
+        n_radial: spec.pin_mesh.geom.n_radial(),
+        mdot_sa_kg_s,
+        delta_p_pa: 0.0,
+        flow_split_x: splits,
+        eps_1_star: 0.0,
+        c_1l: 0.0,
+        kappa_s: 0.0,
+        mdot_sub_kg_s: mdot_sub,
+        h_na_sub_j_kg: h_slice,
+        t_na_sub_k: t_slice,
+        rho_na_sub_kg_m3: Vec::new(),
+        t_fuel_avg_pin_k: t_favg,
+        t_fuel_max_pin_k: t_fmax,
+        t_clad_in_pin_k: t_ci,
+        t_clad_out_pin_k: t_co,
+        t_na_pin_k: Vec::new(),
+        t_pin_shells_k: Vec::new(),
+        t_na_out_mean_k: t_na_out_mean,
+        t_na_out_max_k: t_na_out_max,
+        t_na_out_min_k: t_na_out_min,
+        intra_bundle_dt_out_k: t_na_out_max - t_na_out_min,
+        t_fuel_peak_k,
+        t_clad_in_peak_k,
+        t_clad_out_peak_k,
+        min_boil_margin_k: t_boil - t_na_out_max,
+        peak_pin_index,
+        peak_sub_index,
+        energy_balance_rel_err: bal_err,
+    })
+}
+
+#[cfg(feature = "cuda")]
+fn solve_zoom_gpu(
+    ctx: &mut crate::backend::CudaBackendCtx,
+    base: &SpxM8aBaseState,
+    zoom_indices: &[usize],
+    zoom_specs: &[SubchannelAssemblySpec],
+    zoom_factors: &[Vec<f64>],
+    sub_cfg: &SubchannelConfig,
+) -> Result<Vec<(usize, SubchannelAssemblySolution)>, String> {
+    let nz = base.dz_m.len();
+    let n_pins = zoom_specs[0].graph.n_pins;
+    let mut slots: Vec<Option<SubchannelAssemblySolution>> = vec![None; zoom_indices.len()];
+    for is_ic in [true, false] {
+        let positions: Vec<usize> = zoom_indices
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &sa)| {
+                let sa_is_ic = base.map.assemblies[sa].zone == AssemblyZone::InnerCoreMox;
+                (sa_is_ic == is_ic).then_some(pos)
+            })
+            .collect();
+        if positions.is_empty() {
+            continue;
+        }
+        let spec = &zoom_specs[positions[0]];
+        let mut pwr_flat = Vec::with_capacity(positions.len() * n_pins * nz);
+        let mut mdot = Vec::with_capacity(positions.len());
+        let mut tin = Vec::with_capacity(positions.len());
+        for &pos in &positions {
+            let sa = zoom_indices[pos];
+            pwr_flat.extend_from_slice(&build_zoom_pin_power_flat(
+                base,
+                sa,
+                n_pins,
+                &zoom_factors[pos],
+            ));
+            mdot.push(base.th.mdot_ch[sa].get());
+            tin.push(base.bc.t_in[sa].get());
+        }
+        let p_out_pa = base.bc.p_out.get();
+        let out = {
+            let eng = GpuSubchannelEngine::new(&ctx.rt, &ctx.lib);
+            eng.solve_homogeneous_batch_steady(spec, &pwr_flat, &mdot, &tin, p_out_pa, sub_cfg)
+                .map_err(|e| format!("m8a gpu batch: {e:?}"))?
+        };
+        ctx.record_bytes(out.bytes_moved);
+        for (bi, &pos) in positions.iter().enumerate() {
+            let sa = zoom_indices[pos];
+            let p_tot: f64 = base.p_nodes_w[sa * nz..(sa + 1) * nz].iter().sum();
+            let sol =
+                extract_sa_solution_from_batch(spec, &out, bi, mdot[bi], tin[bi], p_out_pa, p_tot)?;
+            slots[pos] = Some(sol);
+        }
+    }
+    let mut sols = Vec::with_capacity(zoom_indices.len());
+    for (pos, maybe_sol) in slots.into_iter().enumerate() {
+        let sol = maybe_sol.ok_or_else(|| "missing m8a gpu batch slot".to_owned())?;
+        sols.push((zoom_indices[pos], sol));
+    }
+    let hot_cpu = solve_subchannel_assembly_steady(
+        &zoom_specs[0],
+        &build_zoom_pin_power_flat(base, zoom_indices[0], n_pins, &zoom_factors[0]),
+        base.th.mdot_ch[zoom_indices[0]].get(),
+        base.bc.t_in[zoom_indices[0]].get(),
+        base.bc.p_out.get(),
+        sub_cfg,
+    )
+    .map_err(|e| format!("m8a cpu parity check: {e:?}"))?;
+    let dt_k = (sols[0].1.t_na_out_max_k - hot_cpu.t_na_out_max_k).abs();
+    if dt_k > 1.0e-7 {
+        return Err(format!(
+            "m8a GPU/CPU parity |Delta T_na| = {dt_k:.3e} K > 1e-7"
+        ));
+    }
+    Ok(sols)
+}
+
+/// Runs Milestone 8a standalone mixing checks and Tier 2a hot-assembly zoom with explicit
+/// [`SimPrecision`] and [`ComputeBackend`].
 ///
 /// # Errors
-/// Returns `Err(String)` if `n_hot` is out of `1..=7`, physics validation fails, or I/O fails.
-pub fn run_m8a_bench(out_dir: &Path, n_hot: usize, fast: bool) -> Result<M8aBenchSummary, String> {
-    if !(1..=7).contains(&n_hot) {
-        return Err(format!("m8a-bench n_hot={n_hot} must be within 1..=7"));
+/// Returns `Err(String)` if `m8a_nhot` is out of `1..=358`, physics validation fails, or I/O fails.
+pub(crate) fn run_m8a_bench_with_config(
+    out_dir: &Path,
+    prec: &SimPrecision,
+    backend: &mut ComputeBackend,
+) -> Result<M8aBenchSummary, String> {
+    let n_hot = prec.m8a_nhot;
+    if !(1..=358).contains(&n_hot) {
+        return Err(format!("m8a-bench n_hot={n_hot} must be within 1..=358"));
     }
     let t_start = Instant::now();
-    let dassh = run_standalone_dassh_cases(fast)?;
-    let base = solve_spx_m8a_base_state(fast)?;
+    backend.begin_stage();
+    let pin_shells = if backend.is_cuda() {
+        clamp_gpu_shells(prec.m8a_pin_shells)
+    } else {
+        prec.m8a_pin_shells
+    };
+    let fast = matches!(prec.tier, PrecisionTier::Fast);
+    let dassh = run_standalone_dassh_cases(prec.m8a_nz, pin_shells)?;
+    let base = solve_spx_m8a_base_state_with_config(
+        prec.m8a_nz,
+        pin_shells,
+        &prec.eigen_tol,
+        prec.th_tol,
+        fast,
+        backend,
+    )?;
     let zoom_indices = select_top_mox_sas(&base, n_hot)?;
-    let (zoom_specs, zoom_factors) = build_zoom_specs_and_factors(&base, &zoom_indices, fast)?;
+    let (zoom_specs, zoom_factors) =
+        build_zoom_specs_and_factors(&base, &zoom_indices, pin_shells)?;
+    let sub_cfg = SubchannelConfig::default();
 
-    let zoom_model = SubchannelThModel::try_new(
-        base.th_model.clone(),
-        zoom_indices,
-        zoom_specs,
-        zoom_factors,
-        SubchannelConfig::default(),
+    let zoom_sols = {
+        #[cfg(feature = "cuda")]
+        {
+            if let ComputeBackend::Cuda(ctx) = backend {
+                solve_zoom_gpu(
+                    ctx,
+                    &base,
+                    &zoom_indices,
+                    &zoom_specs,
+                    &zoom_factors,
+                    &sub_cfg,
+                )?
+            } else {
+                let zoom_model = SubchannelThModel::try_new(
+                    base.th_model.clone(),
+                    zoom_indices,
+                    zoom_specs.clone(),
+                    zoom_factors,
+                    sub_cfg,
+                )
+                .map_err(|e| format!("m8a SubchannelThModel: {e:?}"))?;
+                zoom_model
+                    .solve_zoom_detailed(&base.th, &base.p_nodes_w, &base.bc)
+                    .map_err(|e| format!("m8a zoom detailed: {e:?}"))?
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let zoom_model = SubchannelThModel::try_new(
+                base.th_model.clone(),
+                zoom_indices,
+                zoom_specs.clone(),
+                zoom_factors,
+                sub_cfg,
+            )
+            .map_err(|e| format!("m8a SubchannelThModel: {e:?}"))?;
+            zoom_model
+                .solve_zoom_detailed(&base.th, &base.p_nodes_w, &base.bc)
+                .map_err(|e| format!("m8a zoom detailed: {e:?}"))?
+        }
+    };
+
+    finish_m8a_summary_and_export(
+        out_dir,
+        n_hot,
+        &dassh,
+        &base,
+        &zoom_sols,
+        &zoom_specs[0].graph,
+        t_start,
+        backend,
     )
-    .map_err(|e| format!("m8a SubchannelThModel: {e:?}"))?;
-    let zoom_sols = zoom_model
-        .solve_zoom_detailed(&base.th, &base.p_nodes_w, &base.bc)
-        .map_err(|e| format!("m8a zoom detailed: {e:?}"))?;
+}
 
-    let zoom_rows = collect_zoom_rows(&base, &zoom_sols);
+#[allow(
+    clippy::too_many_arguments,
+    reason = "computes final M8a summary gates and writes CSV/SVG/run_meta artifacts"
+)]
+fn finish_m8a_summary_and_export(
+    out_dir: &Path,
+    n_hot: usize,
+    dassh: &StandaloneDasshOut,
+    base: &SpxM8aBaseState,
+    zoom_sols: &[(usize, SubchannelAssemblySolution)],
+    hot_graph: &SubchannelGraph,
+    t_start: Instant,
+    backend: &mut ComputeBackend,
+) -> Result<M8aBenchSummary, String> {
+    let zoom_rows = collect_zoom_rows(base, zoom_sols);
     let max_zoom_err = zoom_rows
         .iter()
         .map(|r| r.energy_bal_err)
@@ -660,48 +967,50 @@ pub fn run_m8a_bench(out_dir: &Path, n_hot: usize, fast: bool) -> Result<M8aBenc
 
     let solve_dur = t_start.elapsed();
     let (_, hot_sol) = &zoom_sols[0];
-    let hot_graph = &zoom_model.zoom_specs[0].graph;
     export_m8a_artifacts(
-        out_dir, &summary, &dassh, &zoom_rows, hot_graph, hot_sol, solve_dur,
+        out_dir, &summary, dassh, &zoom_rows, hot_graph, hot_sol, solve_dur, backend,
     )?;
     Ok(summary)
 }
 
+/// Runs Milestone 8a standalone 546-/186-subchannel `DASSH` mixing checks and full 919-SA
+/// Superphénix Tier 2a hot-assembly zoom (`n_hot` in `1..=358`), exporting CSV & SVG artifacts.
+///
+/// # Errors
+/// Returns `Err(String)` if `n_hot` is out of `1..=358`, physics validation fails, or I/O fails.
+pub fn run_m8a_bench(out_dir: &Path, n_hot: usize, fast: bool) -> Result<M8aBenchSummary, String> {
+    let mut prec = if fast {
+        SimPrecision::fast()
+    } else {
+        SimPrecision::standard()
+    };
+    prec.m8a_nhot = n_hot;
+    run_m8a_bench_with_config(out_dir, &prec, &mut ComputeBackend::Cpu)
+}
+
 pub(crate) fn dispatch_m8a_bench(args: &[String]) -> ExitCode {
     let Some(dir) = args.get(2) else {
-        eprintln!("usage: atome-cli m8a-bench <out_dir> [--nhot <1..=7>] [--fast]");
+        eprintln!(
+            "usage: atome-cli m8a-bench <out_dir> [--precision fast|standard|fine|ultra|extreme] [--nhot <1..=358>] [--nz <N>] [--pin-shells NF,NC] [--fast]"
+        );
         return ExitCode::from(2);
     };
-    let mut n_hot = 7_usize;
-    let mut fast = false;
+    let mut prec = SimPrecision::standard();
     let mut i = 3_usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--fast" => {
-                fast = true;
-                i += 1;
+        match parse_precision_flag(args, &mut i, &mut prec) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("m8a-bench: unknown flag '{}'", args[i]);
+                return ExitCode::from(2);
             }
-            "--nhot" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("m8a-bench: --nhot requires an integer in 1..=7");
-                    return ExitCode::from(2);
-                };
-                match val.parse::<usize>() {
-                    Ok(n) if (1..=7).contains(&n) => n_hot = n,
-                    _ => {
-                        eprintln!("m8a-bench: invalid --nhot '{val}' (expected 1..=7)");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 2;
-            }
-            other => {
-                eprintln!("m8a-bench: unknown flag '{other}'");
+            Err(msg) => {
+                eprintln!("m8a-bench option error: {msg}");
                 return ExitCode::from(2);
             }
         }
     }
-    match run_m8a_bench(Path::new(dir), n_hot, fast) {
+    match run_m8a_bench_with_config(Path::new(dir), &prec, &mut ComputeBackend::Cpu) {
         Ok(s) => {
             println!(
                 "m8a-bench ok: dt_out(unmix={:.2}K mix={:.2}K full={:.2}K) zoom={}x546={}sc explicit_pins={} t_fuel_tier2a={:.1}K bal={:.2e} ({:.2}s)",
@@ -758,5 +1067,49 @@ mod tests {
         assert!(svg1.contains("<svg") && svg1.contains("</svg>"));
         assert!(svg2.contains("<svg") && svg2.contains("</svg>"));
         fs::remove_dir_all(&dir).expect("cleanup m8a fast dir");
+    }
+
+    #[test]
+    fn m8a_ring1_c3_orbits_are_symmetric() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("atome_m8a_c3_{nanos}"));
+        let summary = run_m8a_bench(&dir, 7, true).expect("m8a-bench fast 7-SA succeeds");
+        assert_eq!(summary.n_hot_zoomed, 7);
+
+        let zoom_csv = fs::read_to_string(dir.join("m8a_zoom_assemblies.csv")).expect("zoom csv");
+        let mut by_qr = std::collections::HashMap::<(i32, i32), [f64; 4]>::new();
+        for line in zoom_csv.lines().skip(1) {
+            let cols: Vec<&str> = line.split(',').collect();
+            let q: i32 = cols[2].parse().expect("q");
+            let r: i32 = cols[3].parse().expect("r");
+            let vals = [
+                cols[9].parse().expect("t_fuel"),
+                cols[11].parse().expect("t_clad"),
+                cols[13].parse().expect("t_na_max"),
+                cols[14].parse().expect("dt_out"),
+            ];
+            by_qr.insert((q, r), vals);
+        }
+
+        for orbit in [[(-1, 1), (1, 0), (0, -1)], [(0, 1), (-1, 0), (1, -1)]] {
+            let ref_v = by_qr[&orbit[0]];
+            for qr in &orbit[1..] {
+                let v = by_qr[qr];
+                for k in 0..4 {
+                    assert!(
+                        (v[k] - ref_v[k]).abs() < 1.0e-3,
+                        "Ring-1 C3 orbit {:?} vs {:?} metric {k}: {} != {}",
+                        orbit[0],
+                        qr,
+                        ref_v[k],
+                        v[k]
+                    );
+                }
+            }
+        }
+        fs::remove_dir_all(&dir).expect("cleanup m8a c3 dir");
     }
 }

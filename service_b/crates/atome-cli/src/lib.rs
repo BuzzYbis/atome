@@ -29,44 +29,50 @@ use atome_mesh::{
     BoundaryCond, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh, RzMesh, hex_ring_coords,
 };
 use atome_neutronics::{
-    Block2x2Precond, BondarenkoXsProvider, CmfdConfig, EigenConfig, FvmNeutronicsSolver,
-    MeshSparsityPattern, MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode,
-    assemble_within_group_sp3, compute_kinetics_params, normalize_power, solve_adjoint_cmfd,
-    solve_eigenvalue_cmfd, solve_sp3_pcg_precond, two_group_kinf,
+    BondarenkoXsProvider, CmfdConfig, EigenConfig, FvmNeutronicsSolver, MeshSparsityPattern,
+    MultiGroupOperator, TransportMode, assemble_within_group_sp3, compute_kinetics_params,
+    normalize_power, two_group_kinf,
 };
 use atome_th::{
     AndersonPicardConfig, AndersonPicardCoupler, AxialExpansionMode, BundleGeometry, ChannelSpec,
-    Clad316TiSpec, CoolantEos, ExpansionStrains, GapModel, MoxFuelSpec, MultiChannelThModel,
-    NusseltModel, PinGeometry, RadialMesh, SodiumFinkLeibowitz, StructuralLagState, ThModelConfig,
-    ThSpatialMapper, ThermalExpansionParams, diluted_fuel_density, diluted_solid_density,
-    homogenized_sodium_density, steady_energy_balance_rel_error,
+    Clad316TiSpec, CoolantEos, CoupledSteadySolution, ExpansionStrains, GapModel, MoxFuelSpec,
+    MultiChannelThModel, NusseltModel, PinGeometry, RadialMesh, SodiumFinkLeibowitz,
+    StructuralLagState, ThModelConfig, ThSpatialMapper, ThermalExpansionParams,
+    diluted_fuel_density, diluted_solid_density, homogenized_sodium_density,
+    steady_energy_balance_rel_error,
 };
 use atome_viz::charts::{
     LineSeriesSpec, write_line_chart_png, write_line_chart_svg, write_multi_line_chart_svg,
 };
 use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg, write_rz_heatmap_svg};
-use atome_viz::telemetry::{
-    KineticsCsvRow, TelemetryRow, TelemetryWriter, write_kinetics_csv, write_run_metadata_csv,
-};
+use atome_viz::telemetry::{KineticsCsvRow, TelemetryRow, TelemetryWriter, write_kinetics_csv};
 use atome_viz::vtk::{CellFieldView, PvdSeriesWriter, UnstructuredMeshView, VtkCellType};
 use rayon::prelude::*;
 
+mod backend;
 #[cfg(feature = "cuda")]
 mod cuda_cli;
 mod host_hw;
+mod m0_m1_cli;
 mod oracle_cli;
+mod precision;
 mod profile;
 mod profile_kernels;
 #[cfg(feature = "macos-tools")]
 mod profile_os;
+#[cfg(feature = "cuda")]
+mod report_gpu_cli;
 mod sfr_bench;
 mod sfr_bench_m7b;
 mod sfr_bench_m8a;
 mod sfr_bench_suite;
 mod transient_cli;
 
-pub(crate) use host_hw::{HostHardware, detect_host_hardware};
+use crate::backend::ComputeBackend;
+pub(crate) use host_hw::detect_host_hardware;
+pub use m0_m1_cli::{M0M1Summary, run_m0_m1_verify};
 pub use oracle_cli::run_dump_oracle;
+pub use precision::{PrecisionTier, SimPrecision};
 pub(crate) use profile::build_deplete_prof_mesh as build_deplete_rz_mesh;
 pub use sfr_bench::{SpxBenchOpts, run_spx_bench};
 pub use sfr_bench_m7b::{M7bBenchSummary, run_m7b_bench};
@@ -162,7 +168,11 @@ pub(crate) fn demo_xs_from_regions(regions: &[usize]) -> MacroXsField {
 
 type Sp3Fields = (Vec<f64>, Vec<f64>, Vec<f64>);
 
-fn solve_sp3_fixed_source(mesh: &dyn GeometryEngine) -> Result<Sp3Fields, String> {
+fn solve_sp3_fixed_source(
+    mesh: &dyn GeometryEngine,
+    tol: f64,
+    backend: &mut ComputeBackend,
+) -> Result<Sp3Fields, String> {
     let regions = mesh.cell_regions();
     let xs = demo_xs_from_regions(regions);
     let (mat, mut rhs) =
@@ -173,10 +183,7 @@ fn solve_sp3_fixed_source(mesh: &dyn GeometryEngine) -> Result<Sp3Fields, String
         rhs[2 * i] += v * q0;
         rhs[2 * i + 1] += -2.0 * v * q0;
     }
-    let precond =
-        Block2x2Precond::build(&mat, PrecondKind::Ic0).map_err(|e| format!("SP3 IC(0): {e:?}"))?;
-    let (sol, _) = solve_sp3_pcg_precond(&mat, &precond, &rhs, None, 1e-12, 10_000)
-        .map_err(|e| format!("SP3 PCG: {e:?}"))?;
+    let sol = backend.solve_fixed_source_sp3(&mat, &rhs, tol, 10_000)?;
     let nc = mesh.num_cells();
     let mut phi0_hat = Vec::with_capacity(nc);
     let mut phi2 = Vec::with_capacity(nc);
@@ -197,56 +204,57 @@ fn export_viz_hexz_outputs(
     hz_p0h: &[f64],
     hz_p2: &[f64],
     hz_p0: &[f64],
-    scale: DemoScale,
+    prec: &SimPrecision,
 ) -> Result<(), String> {
-    let hz_reg_f64: Vec<f64> = hexz
-        .cell_regions()
-        .iter()
-        .map(|&r| usize_to_f64(r))
-        .collect();
-    let hz_geom = hexz.export_vtk_geometry();
-    let mut hz_writer = PvdSeriesWriter::new(out_dir.join("hexz"), "core")
-        .map_err(|e| format!("PvdSeriesWriter(hexz): {e}"))?;
-    write_vtk_mesh(
-        &mut hz_writer,
-        0.0,
-        &hz_geom,
-        &[
-            CellFieldView {
-                name: "phi0_hat",
-                values: hz_p0h,
-            },
-            CellFieldView {
-                name: "phi2",
-                values: hz_p2,
-            },
-            CellFieldView {
-                name: "phi0_scalar",
-                values: hz_p0,
-            },
-            CellFieldView {
-                name: "region_id",
-                values: &hz_reg_f64,
-            },
-        ],
-    )?;
+    if !prec.skip_vtk {
+        let hz_reg_f64: Vec<f64> = hexz
+            .cell_regions()
+            .iter()
+            .map(|&r| usize_to_f64(r))
+            .collect();
+        let hz_geom = hexz.export_vtk_geometry();
+        let mut hz_writer = PvdSeriesWriter::new(out_dir.join("hexz"), "core")
+            .map_err(|e| format!("PvdSeriesWriter(hexz): {e}"))?;
+        write_vtk_mesh(
+            &mut hz_writer,
+            0.0,
+            &hz_geom,
+            &[
+                CellFieldView {
+                    name: "phi0_hat",
+                    values: hz_p0h,
+                },
+                CellFieldView {
+                    name: "phi2",
+                    values: hz_p2,
+                },
+                CellFieldView {
+                    name: "phi0_scalar",
+                    values: hz_p0,
+                },
+                CellFieldView {
+                    name: "region_id",
+                    values: &hz_reg_f64,
+                },
+            ],
+        )?;
+    }
 
     let n2d_hz = hexz.base_2d().num_cells();
     let iz_hz_mid = hexz.nz() / 2;
     let hz_off = iz_hz_mid * n2d_hz;
     let hz_base = hexz.base_2d();
-    let (sub_phi0, sub_phi2, show_edges) = match scale {
-        DemoScale::Fast => (
-            "7-hex heterogeneous MOX / blanket core (Tri-2 sub-mesh)",
-            "Anisotropic φ_{2}(x, y) transport correction (diverging)",
-            true,
-        ),
-        DemoScale::Fine => (
-            "7-hex MOX / blanket (Tri-8 × 120, 322,560 cells)",
-            "Anisotropic φ_{2}(x, y) at Tri-8 × 120 (diverging)",
-            false,
-        ),
-    };
+    let show_edges = prec.tier == PrecisionTier::Fast;
+    let sub_phi0 = format!(
+        "7-hex MOX / blanket (Tri-{} × {}, {} cells)",
+        prec.viz_hex_subdiv,
+        prec.viz_hex_nz,
+        hexz.num_cells()
+    );
+    let sub_phi2 = format!(
+        "Anisotropic φ_{{2}}(x, y) at Tri-{} × {} (diverging)",
+        prec.viz_hex_subdiv, prec.viz_hex_nz
+    );
     write_polygon_heatmap_svg(
         &out_dir.join("hexz_midplane_phi0.svg"),
         hz_base.points_2d(),
@@ -256,7 +264,7 @@ fn export_viz_hexz_outputs(
         Some(hz_base.cell_regions()),
         &HeatmapSpec {
             title: "Hex-Z Midplane SP_{3} Scalar Flux",
-            subtitle: sub_phi0,
+            subtitle: &sub_phi0,
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "φ_{0} [a.u.]",
@@ -274,7 +282,7 @@ fn export_viz_hexz_outputs(
         Some(hz_base.cell_regions()),
         &HeatmapSpec {
             title: "Hex-Z Midplane SP_{3} Second Moment",
-            subtitle: sub_phi2,
+            subtitle: &sub_phi2,
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "φ_{2} [a.u.]",
@@ -288,7 +296,7 @@ fn export_viz_hexz_outputs(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal RZ viz export helper takes mesh, dimensions, SP3 fields, and scale"
+    reason = "internal RZ viz export helper takes mesh, dimensions, SP3 fields, and precision"
 )]
 fn export_viz_rz_outputs(
     out_dir: &Path,
@@ -298,30 +306,32 @@ fn export_viz_rz_outputs(
     rz_p0h: &[f64],
     rz_p2: &[f64],
     rz_p0: &[f64],
-    scale: DemoScale,
+    prec: &SimPrecision,
 ) -> Result<(), String> {
-    let rz_geom = rz.export_vtk_geometry();
-    let mut rz_writer = PvdSeriesWriter::new(out_dir.join("rz"), "rz")
-        .map_err(|e| format!("PvdSeriesWriter(rz): {e}"))?;
-    write_vtk_mesh(
-        &mut rz_writer,
-        0.0,
-        &rz_geom,
-        &[
-            CellFieldView {
-                name: "phi0_hat",
-                values: rz_p0h,
-            },
-            CellFieldView {
-                name: "phi2",
-                values: rz_p2,
-            },
-            CellFieldView {
-                name: "phi0_scalar",
-                values: rz_p0,
-            },
-        ],
-    )?;
+    if !prec.skip_vtk {
+        let rz_geom = rz.export_vtk_geometry();
+        let mut rz_writer = PvdSeriesWriter::new(out_dir.join("rz"), "rz")
+            .map_err(|e| format!("PvdSeriesWriter(rz): {e}"))?;
+        write_vtk_mesh(
+            &mut rz_writer,
+            0.0,
+            &rz_geom,
+            &[
+                CellFieldView {
+                    name: "phi0_hat",
+                    values: rz_p0h,
+                },
+                CellFieldView {
+                    name: "phi2",
+                    values: rz_p2,
+                },
+                CellFieldView {
+                    name: "phi0_scalar",
+                    values: rz_p0,
+                },
+            ],
+        )?;
+    }
 
     let iz_mid = nz / 2;
     let cents = rz.cell_centroids();
@@ -339,25 +349,21 @@ fn export_viz_rz_outputs(
         &radial_series,
     )
     .map_err(|e| format!("SVG chart: {e}"))?;
-    write_line_chart_png(
-        &out_dir.join("radial_flux.png"),
-        "Midplane SP_{3} Scalar Flux",
-        "r [cm]",
-        "φ_{0}(r, z_{mid}) [a.u.]",
-        &radial_series,
-    )
-    .map_err(|e| format!("PNG chart: {e}"))?;
+    if !prec.skip_vtk {
+        write_line_chart_png(
+            &out_dir.join("radial_flux.png"),
+            "Midplane SP_{3} Scalar Flux",
+            "r [cm]",
+            "φ_{0}(r, z_{mid}) [a.u.]",
+            &radial_series,
+        )
+        .map_err(|e| format!("PNG chart: {e}"))?;
+    }
 
-    let (sub_phi0, sub_phi2) = match scale {
-        DemoScale::Fast => (
-            "16 × 16 axisymmetric core / reflector geometry",
-            "Anisotropic φ_{2}(r, z) moment peaking at core-reflector interfaces",
-        ),
-        DemoScale::Fine => (
-            "80 × 160 RZ mesh (0.625 cm × 0.625 cm cells)",
-            "Anisotropic φ_{2}(r, z) at 0.625 cm resolution (diverging)",
-        ),
-    };
+    let dr_cm = 50.0 / usize_to_f64(nr);
+    let dz_cm = 100.0 / usize_to_f64(nz);
+    let sub_phi0 = format!("{nr} × {nz} RZ mesh ({dr_cm:.3} cm × {dz_cm:.3} cm cells)");
+    let sub_phi2 = format!("Anisotropic φ_{{2}}(r, z) at {dr_cm:.3} cm resolution (diverging)");
     write_rz_heatmap_svg(
         &out_dir.join("rz_phi0_heatmap.svg"),
         rz.r_edges(),
@@ -365,7 +371,7 @@ fn export_viz_rz_outputs(
         rz_p0,
         &HeatmapSpec {
             title: "RZ Cylindrical SP_{3} Scalar Flux",
-            subtitle: sub_phi0,
+            subtitle: &sub_phi0,
             x_label: "r [cm]",
             y_label: "z [cm]",
             colorbar_label: "φ_{0}(r, z) [a.u.]",
@@ -381,7 +387,7 @@ fn export_viz_rz_outputs(
         rz_p2,
         &HeatmapSpec {
             title: "RZ Cylindrical SP_{3} Second Moment",
-            subtitle: sub_phi2,
+            subtitle: &sub_phi2,
             x_label: "r [cm]",
             y_label: "z [cm]",
             colorbar_label: "φ_{2}(r, z) [a.u.]",
@@ -393,6 +399,10 @@ fn export_viz_rz_outputs(
     Ok(())
 }
 
+#[allow(
+    dead_code,
+    reason = "retained for unit tests verifying Standard/Fast dims"
+)]
 pub(crate) fn viz_demo_dims(scale: DemoScale) -> (usize, usize, usize, usize) {
     match scale {
         DemoScale::Fast => (2, 4, 16, 16),
@@ -400,10 +410,21 @@ pub(crate) fn viz_demo_dims(scale: DemoScale) -> (usize, usize, usize, usize) {
     }
 }
 
-fn run_viz_demo_with_scale(out_dir: &Path, scale: DemoScale) -> Result<(), String> {
-    let hw = detect_host_hardware();
+pub(crate) fn run_viz_demo_with_config(
+    out_dir: &Path,
+    prec: &SimPrecision,
+    backend: &mut ComputeBackend,
+) -> Result<(), String> {
+    backend.begin_stage();
+    fs::create_dir_all(out_dir).map_err(|e| format!("create viz out_dir: {e}"))?;
     let mut solve_dur = Duration::ZERO;
-    let (tri_k, hex_nz, nr, nz) = viz_demo_dims(scale);
+    let (tri_k, hex_nz, nr, nz) = (
+        prec.viz_hex_subdiv,
+        prec.viz_hex_nz,
+        prec.viz_rz_nr,
+        prec.viz_rz_nz,
+    );
+    let inner_tol = prec.eigen_tol.flux_tol.min(1.0e-12);
 
     let t0 = Instant::now();
     let coords = hex_ring_coords(1);
@@ -427,9 +448,9 @@ fn run_viz_demo_with_scale(out_dir: &Path, scale: DemoScale) -> Result<(), Strin
         BoundaryCond::Albedo(vec![0.0]),
     )
     .map_err(|e| format!("HexZ init: {e:?}"))?;
-    let (hz_p0h, hz_p2, hz_p0) = solve_sp3_fixed_source(&hexz)?;
+    let (hz_p0h, hz_p2, hz_p0) = solve_sp3_fixed_source(&hexz, inner_tol, backend)?;
     solve_dur += t0.elapsed();
-    export_viz_hexz_outputs(out_dir, &hexz, &hz_p0h, &hz_p2, &hz_p0, scale)?;
+    export_viz_hexz_outputs(out_dir, &hexz, &hz_p0h, &hz_p2, &hz_p0, prec)?;
 
     let t1 = Instant::now();
     let r_edges = uniform_edges(50.0, nr);
@@ -446,9 +467,9 @@ fn run_viz_demo_with_scale(out_dir: &Path, scale: DemoScale) -> Result<(), Strin
     }
     let rz = RzMesh::new(r_edges, z_edges, rz_regs, BoundaryCond::Albedo(vec![0.0]))
         .map_err(|e| format!("RZ init: {e:?}"))?;
-    let (rz_p0h, rz_p2, rz_p0) = solve_sp3_fixed_source(&rz)?;
+    let (rz_p0h, rz_p2, rz_p0) = solve_sp3_fixed_source(&rz, inner_tol, backend)?;
     solve_dur += t1.elapsed();
-    export_viz_rz_outputs(out_dir, &rz, nr, nz, &rz_p0h, &rz_p2, &rz_p0, scale)?;
+    export_viz_rz_outputs(out_dir, &rz, nr, nz, &rz_p0h, &rz_p2, &rz_p0, prec)?;
 
     let mut csv = TelemetryWriter::create(out_dir.join("timeseries.csv"))
         .map_err(|e| format!("TelemetryWriter create: {e}"))?;
@@ -465,13 +486,24 @@ fn run_viz_demo_with_scale(out_dir: &Path, scale: DemoScale) -> Result<(), Strin
     })
     .and_then(|()| csv.flush())
     .map_err(|e| format!("TelemetryWriter write: {e}"))?;
-    write_run_metadata_csv(
+    backend.write_stage_run_meta(
         &out_dir.join("run_meta.csv"),
-        &hw.to_metadata_row("viz_demo", solve_dur),
-    )
-    .map_err(|e| format!("run_meta.csv write error: {e}"))?;
+        "viz_demo",
+        solve_dur,
+        None,
+        None,
+    )?;
 
     Ok(())
+}
+
+fn run_viz_demo_with_scale(out_dir: &Path, scale: DemoScale) -> Result<(), String> {
+    let prec = match scale {
+        DemoScale::Fast => SimPrecision::fast(),
+        DemoScale::Fine => SimPrecision::standard(),
+    };
+    let mut backend = ComputeBackend::Cpu;
+    run_viz_demo_with_config(out_dir, &prec, &mut backend)
 }
 
 /// Runs a coupled 3D `HexZ` + 2D `RZ` 1-group `TransportSP3` fixed-source demo and exports
@@ -573,6 +605,10 @@ pub(crate) fn demo_two_group_hexz_xs(regions: &[usize]) -> MacroXsField {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal eigen midplane heatmap helper takes mesh and flux slices"
+)]
 fn export_eigen_midplane_heatmaps(
     out_dir: &Path,
     mesh: &HexZMesh,
@@ -580,25 +616,26 @@ fn export_eigen_midplane_heatmaps(
     phi0_g0: &[f64],
     adj0_g0: &[f64],
     power_density: &[f64],
-    scale: DemoScale,
+    prec: &SimPrecision,
 ) -> Result<(), String> {
     let n2d = mesh.base_2d().num_cells();
     let eig_off = (nz / 2) * n2d;
     let eig_base = mesh.base_2d();
-    let (sub_phi0, sub_adj, sub_pwr, show_edges) = match scale {
-        DemoScale::Fast => (
-            "3.0 GW_{th} critical TransportSP_{3} eigenmode (Central MOX / Outer Blanket)",
-            "Discrete transposed adjoint mode (|k_{adj} − k_{fwd}| < 10^{−7})",
-            "Normalized to 3.0 GW_{th} total core thermal power",
-            true,
-        ),
-        DemoScale::Fine => (
-            "3.0 GW_{th} SP_{3} eigenmode (Tri-8 × 120, 322,560 cells)",
-            "Discrete transposed adjoint (Tri-8 × 120, |Δk| < 10^{−11})",
-            "Normalized to 3.0 GW_{th} (Tri-8 × 120, Δz = 1.0 cm)",
-            false,
-        ),
-    };
+    let show_edges = prec.tier == PrecisionTier::Fast;
+    let nc_tot = mesh.num_cells();
+    let dz_cm = 120.0 / usize_to_f64(nz);
+    let sub_phi0 = format!(
+        "3.0 GW_{{th}} SP_{{3}} eigenmode (Tri-{} × {}, {nc_tot} cells)",
+        prec.eigen_hex_subdiv, prec.eigen_hex_nz
+    );
+    let sub_adj = format!(
+        "Discrete transposed adjoint (Tri-{} × {}, |Δk| < {:.0e})",
+        prec.eigen_hex_subdiv, prec.eigen_hex_nz, prec.eigen_tol.k_tol
+    );
+    let sub_pwr = format!(
+        "Normalized to 3.0 GW_{{th}} (Tri-{} × {}, Δz = {dz_cm:.2} cm)",
+        prec.eigen_hex_subdiv, prec.eigen_hex_nz
+    );
     write_polygon_heatmap_svg(
         &out_dir.join("hexz_midplane_phi0_g0.svg"),
         eig_base.points_2d(),
@@ -608,7 +645,7 @@ fn export_eigen_midplane_heatmaps(
         Some(eig_base.cell_regions()),
         &HeatmapSpec {
             title: "Hex-Z Midplane Fast Scalar Flux (g = 1)",
-            subtitle: sub_phi0,
+            subtitle: &sub_phi0,
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "φ_{0,1} [n/(cm^{2}·s)]",
@@ -626,7 +663,7 @@ fn export_eigen_midplane_heatmaps(
         Some(eig_base.cell_regions()),
         &HeatmapSpec {
             title: "Hex-Z Midplane Fast Adjoint Importance (g = 1)",
-            subtitle: sub_adj,
+            subtitle: &sub_adj,
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "φ_{0,1}^{†} [a.u.]",
@@ -644,7 +681,7 @@ fn export_eigen_midplane_heatmaps(
         Some(eig_base.cell_regions()),
         &HeatmapSpec {
             title: "Hex-Z Midplane Fission Power Density",
-            subtitle: sub_pwr,
+            subtitle: &sub_pwr,
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "Power [W/cm^{3}]",
@@ -658,7 +695,7 @@ fn export_eigen_midplane_heatmaps(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal eigen demo export helper takes mesh, flux arrays, scale, and output directory"
+    reason = "internal eigen demo export helper takes mesh, flux arrays, precision, and output directory"
 )]
 fn export_eigen_demo_outputs(
     out_dir: &Path,
@@ -669,39 +706,41 @@ fn export_eigen_demo_outputs(
     phi2_g0: &[f64],
     adj0_g0: &[f64],
     power_density: &[f64],
-    scale: DemoScale,
+    prec: &SimPrecision,
 ) -> Result<(), String> {
     let n2d = mesh.base_2d().num_cells();
     let nz = z_edges.len() - 1;
-    let mut hz_writer = PvdSeriesWriter::new(out_dir.join("hexz"), "eigen")
-        .map_err(|e| format!("PvdSeriesWriter error: {e}"))?;
-    write_vtk_mesh(
-        &mut hz_writer,
-        0.0,
-        &mesh.export_vtk_geometry(),
-        &[
-            CellFieldView {
-                name: "phi0_g0",
-                values: phi0_g0,
-            },
-            CellFieldView {
-                name: "phi0_g1",
-                values: phi0_g1,
-            },
-            CellFieldView {
-                name: "phi2_g0",
-                values: phi2_g0,
-            },
-            CellFieldView {
-                name: "adj0_g0",
-                values: adj0_g0,
-            },
-            CellFieldView {
-                name: "power_density_w_cm3",
-                values: power_density,
-            },
-        ],
-    )?;
+    if !prec.skip_vtk {
+        let mut hz_writer = PvdSeriesWriter::new(out_dir.join("hexz"), "eigen")
+            .map_err(|e| format!("PvdSeriesWriter error: {e}"))?;
+        write_vtk_mesh(
+            &mut hz_writer,
+            0.0,
+            &mesh.export_vtk_geometry(),
+            &[
+                CellFieldView {
+                    name: "phi0_g0",
+                    values: phi0_g0,
+                },
+                CellFieldView {
+                    name: "phi0_g1",
+                    values: phi0_g1,
+                },
+                CellFieldView {
+                    name: "phi2_g0",
+                    values: phi2_g0,
+                },
+                CellFieldView {
+                    name: "adj0_g0",
+                    values: adj0_g0,
+                },
+                CellFieldView {
+                    name: "power_density_w_cm3",
+                    values: power_density,
+                },
+            ],
+        )?;
+    }
 
     let mut axial_pts: Vec<(f64, f64)> = Vec::with_capacity(nz);
     for iz in 0..nz {
@@ -718,18 +757,24 @@ fn export_eigen_demo_outputs(
         &axial_pts,
     )
     .map_err(|e| format!("SVG error: {e}"))?;
-    write_line_chart_png(
-        &out_dir.join("axial_flux.png"),
-        "Hex-Z SP_{3} Fast Scalar Flux (3.0 GW_{th})",
-        "z [cm]",
-        "<φ_{0,1}> [n/(cm^{2}·s)]",
-        &axial_pts,
-    )
-    .map_err(|e| format!("PNG error: {e}"))?;
+    if !prec.skip_vtk {
+        write_line_chart_png(
+            &out_dir.join("axial_flux.png"),
+            "Hex-Z SP_{3} Fast Scalar Flux (3.0 GW_{th})",
+            "z [cm]",
+            "<φ_{0,1}> [n/(cm^{2}·s)]",
+            &axial_pts,
+        )
+        .map_err(|e| format!("PNG error: {e}"))?;
+    }
 
-    export_eigen_midplane_heatmaps(out_dir, mesh, nz, phi0_g0, adj0_g0, power_density, scale)
+    export_eigen_midplane_heatmaps(out_dir, mesh, nz, phi0_g0, adj0_g0, power_density, prec)
 }
 
+#[allow(
+    dead_code,
+    reason = "retained for unit tests verifying Standard/Fast dims"
+)]
 pub(crate) fn eigen_demo_dims(scale: DemoScale) -> (usize, usize) {
     match scale {
         DemoScale::Fast => (1, 6),
@@ -737,14 +782,15 @@ pub(crate) fn eigen_demo_dims(scale: DemoScale) -> (usize, usize) {
     }
 }
 
-fn run_solve_eigen_demo_with_scale(
+pub(crate) fn run_solve_eigen_demo_with_config(
     out_dir: &Path,
-    scale: DemoScale,
+    prec: &SimPrecision,
+    backend: &mut ComputeBackend,
 ) -> Result<(f64, f64, f64, f64), String> {
+    backend.begin_stage();
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create output dir {}: {e}", out_dir.display()))?;
-    let hw = detect_host_hardware();
-    let (tri_k, nz) = eigen_demo_dims(scale);
+    let (tri_k, nz) = (prec.eigen_hex_subdiv, prec.eigen_hex_nz);
     let t0 = Instant::now();
 
     let coords = hex_ring_coords(1);
@@ -767,7 +813,13 @@ fn run_solve_eigen_demo_with_scale(
         .map_err(|e| format!("HexZMesh error: {e:?}"))?;
     let xs = demo_two_group_hexz_xs(mesh.cell_regions());
 
-    let solver = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
+    let solver = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond: backend.precond_kind(),
+            ..EigenConfig::default()
+        },
+    );
     let pattern = MeshSparsityPattern::build(&mesh)
         .map_err(|e| format!("MeshSparsityPattern error: {e:?}"))?;
     let op = MultiGroupOperator::assemble_with_pattern(
@@ -778,33 +830,26 @@ fn run_solve_eigen_demo_with_scale(
         &pattern,
     )
     .map_err(|e| format!("assemble_with_pattern error: {e:?}"))?;
-    let tol = match scale {
-        DemoScale::Fast => EigenTol::production(),
-        DemoScale::Fine => EigenTol::verification(),
-    };
-    // Forward and discrete adjoint: 1G odCMFD on one coarse node per hexagon and axial plane
-    // (`C27` block aggregation of the `6 k^2` wedges), each converged to the Verification-Mode fine
-    // residual of its own operator (`M`, `M^T`); the adjoint is seeded with the forward eigenpair
-    // and gated on `|k_adj - k_fwd|`.
+    let tol = prec.eigen_tol;
     let cmfd_cfg = CmfdConfig {
         spatial_block: mesh.base_2d().cells_per_hex(),
         ..CmfdConfig::default()
     };
-    let fwd = solve_eigenvalue_cmfd(&mesh, &xs, &op, &solver.config, &cmfd_cfg, &tol, None)
-        .map_err(|e| format!("forward CMFD eigen error: {e:?}"))?
+    let fwd = backend
+        .solve_eigen_cmfd(&mesh, &xs, &op, &solver.config, &cmfd_cfg, &tol, None)?
         .solution;
-    let adj = solve_adjoint_cmfd(
-        &mesh,
-        &xs,
-        &op,
-        &solver.config,
-        &cmfd_cfg,
-        &tol,
-        Some(fwd.keff),
-        Some((&fwd.flux, fwd.keff)),
-    )
-    .map_err(|e| format!("discrete adjoint CMFD error: {e:?}"))?
-    .solution;
+    let adj = backend
+        .solve_adjoint_cmfd(
+            &mesh,
+            &xs,
+            &op,
+            &solver.config,
+            &cmfd_cfg,
+            &tol,
+            Some(fwd.keff),
+            Some((&fwd.flux, fwd.keff)),
+        )?
+        .solution;
 
     let total_power_w = 3.0e9_f64;
     let norm_flux = normalize_power(&op, &fwd.flux, total_power_w)
@@ -813,7 +858,56 @@ fn run_solve_eigen_demo_with_scale(
         .map_err(|e| format!("compute_kinetics_params error: {e:?}"))?;
     let solve_dur = t0.elapsed();
 
-    let nc = mesh.num_cells();
+    let fields = collect_eigen_cell_fields(&op, &norm_flux.0, &adj.flux.0);
+    export_eigen_demo_outputs(
+        out_dir,
+        &mesh,
+        &z_edges,
+        &fields.phi0_g0,
+        &fields.phi0_g1,
+        &fields.phi2_g0,
+        &fields.adj0_g0,
+        &fields.power_density,
+        prec,
+    )?;
+
+    write_kinetics_csv(
+        &out_dir.join("kinetics.csv"),
+        &KineticsCsvRow {
+            k_fwd: fwd.keff,
+            k_adj: adj.keff,
+            delta_k_pcm: (adj.keff - fwd.keff).abs() * 1.0e5,
+            beta_eff_pcm: kin.beta_eff * 1.0e5,
+            lambda_gen_s: kin.lambda_gen_s,
+            total_power_w,
+        },
+    )
+    .map_err(|e| format!("kinetics.csv write error: {e}"))?;
+    backend.write_stage_run_meta(
+        &out_dir.join("run_meta.csv"),
+        "eigen_demo",
+        solve_dur,
+        None,
+        None,
+    )?;
+
+    Ok((fwd.keff, adj.keff, kin.beta_eff, kin.lambda_gen_s))
+}
+
+struct EigenCellFields {
+    phi0_g0: Vec<f64>,
+    phi0_g1: Vec<f64>,
+    phi2_g0: Vec<f64>,
+    adj0_g0: Vec<f64>,
+    power_density: Vec<f64>,
+}
+
+fn collect_eigen_cell_fields(
+    op: &MultiGroupOperator,
+    norm_flux: &[f64],
+    adj_flux: &[f64],
+) -> EigenCellFields {
+    let nc = op.n_cells;
     let (mut phi0_g0, mut phi0_g1, mut phi2_g0, mut adj0_g0, mut power_density) = (
         Vec::with_capacity(nc),
         Vec::with_capacity(nc),
@@ -822,53 +916,41 @@ fn run_solve_eigen_demo_with_scale(
         Vec::with_capacity(nc),
     );
     for c in 0..nc {
-        phi0_g0.push(op.scalar_flux_at(&norm_flux.0, 0, c));
-        phi0_g1.push(op.scalar_flux_at(&norm_flux.0, 1, c));
-        phi2_g0.push(norm_flux.0[2 * c + 1]);
-        adj0_g0.push(op.scalar_flux_at(&adj.flux.0, 0, c));
+        phi0_g0.push(op.scalar_flux_at(norm_flux, 0, c));
+        phi0_g1.push(op.scalar_flux_at(norm_flux, 1, c));
+        phi2_g0.push(norm_flux[2 * c + 1]);
+        adj0_g0.push(op.scalar_flux_at(adj_flux, 0, c));
         let p_dens = (0..op.n_groups)
             .map(|g| {
                 (op.kappa_prompt_sig_f[c * op.n_groups + g]
                     + op.kappa_decay_sig_f[c * op.n_groups + g])
-                    * op.scalar_flux_at(&norm_flux.0, g, c)
+                    * op.scalar_flux_at(norm_flux, g, c)
             })
             .sum();
         power_density.push(p_dens);
     }
+    EigenCellFields {
+        phi0_g0,
+        phi0_g1,
+        phi2_g0,
+        adj0_g0,
+        power_density,
+    }
+}
 
-    export_eigen_demo_outputs(
-        out_dir,
-        &mesh,
-        &z_edges,
-        &phi0_g0,
-        &phi0_g1,
-        &phi2_g0,
-        &adj0_g0,
-        &power_density,
-        scale,
-    )?;
-
-    let delta_k_pcm = (adj.keff - fwd.keff).abs() * 1.0e5;
-    let beta_eff_pcm = kin.beta_eff * 1.0e5;
-    write_kinetics_csv(
-        &out_dir.join("kinetics.csv"),
-        &KineticsCsvRow {
-            k_fwd: fwd.keff,
-            k_adj: adj.keff,
-            delta_k_pcm,
-            beta_eff_pcm,
-            lambda_gen_s: kin.lambda_gen_s,
-            total_power_w,
-        },
-    )
-    .map_err(|e| format!("kinetics.csv write error: {e}"))?;
-    write_run_metadata_csv(
-        &out_dir.join("run_meta.csv"),
-        &hw.to_metadata_row("eigen_demo", solve_dur),
-    )
-    .map_err(|e| format!("run_meta.csv write error: {e}"))?;
-
-    Ok((fwd.keff, adj.keff, kin.beta_eff, kin.lambda_gen_s))
+fn run_solve_eigen_demo_with_scale(
+    out_dir: &Path,
+    scale: DemoScale,
+) -> Result<(f64, f64, f64, f64), String> {
+    let mut prec = match scale {
+        DemoScale::Fast => SimPrecision::fast(),
+        DemoScale::Fine => SimPrecision::standard(),
+    };
+    if scale == DemoScale::Fast {
+        prec.eigen_tol = EigenTol::production();
+    }
+    let mut backend = ComputeBackend::Cpu;
+    run_solve_eigen_demo_with_config(out_dir, &prec, &mut backend)
 }
 
 /// Runs a 2-group heterogeneous Hex-Z `TransportSp3` forward + discrete adjoint eigenvalue solve,
@@ -1128,7 +1210,7 @@ pub(crate) fn pack_zone_macro_xs(
 
 type DepleteState = (f64, Vec<Vec<f64>>, Vec<f64>);
 
-struct DepleteCtx<'a> {
+struct DepleteCtx<'a, 'b> {
     bundle: &'a NuclearDataBundle,
     provider: &'a BondarenkoXsProvider<'a>,
     mesh: &'a RzMesh,
@@ -1138,6 +1220,7 @@ struct DepleteCtx<'a> {
     chain: &'a [u32],
     temps: &'a [f64; 2],
     zone_vols: &'a [f64; 2],
+    backend: &'a RefCell<&'b mut ComputeBackend>,
 }
 
 struct DepleteCycleOut {
@@ -1154,29 +1237,32 @@ struct DepleteCycleOut {
 }
 
 fn solve_deplete_state(
-    ctx: &DepleteCtx<'_>,
+    ctx: &DepleteCtx<'_, '_>,
     d: &[Vec<f64>],
     p_th: f64,
     last_eig: &RefCell<Option<(FluxVec, f64)>>,
 ) -> Result<DepleteState, String> {
     let xs = pack_zone_macro_xs(ctx.provider, ctx.mesh, ctx.chain, d, ctx.temps)?;
+    let precond = ctx.backend.borrow().precond_kind();
     let op = MultiGroupOperator::assemble_with_pattern(
         ctx.neut.mode,
         ctx.mesh,
         &xs,
-        ctx.neut.config.precond,
+        precond,
         ctx.pattern,
     )
     .map_err(|e| format!("assemble: {e:?}"))?;
-    let sol = {
+    let (keff, flux) = {
         let borrowed = last_eig.borrow();
         let guess = borrowed.as_ref().map(|(f, k)| (f, *k));
-        ctx.neut
-            .solve_eigenvalue_with_guess(&op, ctx.tol, guess)
-            .map_err(|e| format!("eigen: {e:?}"))?
+        let (k, f, _) = ctx
+            .backend
+            .borrow_mut()
+            .solve_eigen_op(&op, ctx.neut, ctx.tol, guess)?;
+        (k, f)
     };
-    *last_eig.borrow_mut() = Some((sol.flux.clone(), sol.keff));
-    let phi = normalize_power(&op, &sol.flux, p_th).map_err(|e| format!("power: {e:?}"))?;
+    *last_eig.borrow_mut() = Some((flux.clone(), keff));
+    let phi = normalize_power(&op, &flux, p_th).map_err(|e| format!("power: {e:?}"))?;
     let mut zf = vec![vec![0.0_f64; 2]; 2];
     let mut cell_power = Vec::with_capacity(ctx.mesh.num_cells());
     for (c, (&r, &v)) in ctx
@@ -1200,11 +1286,11 @@ fn solve_deplete_state(
             *val /= zv;
         }
     }
-    Ok((sol.keff, zf, cell_power))
+    Ok((keff, zf, cell_power))
 }
 
 fn run_deplete_burnup_cycle(
-    ctx: &DepleteCtx<'_>,
+    ctx: &DepleteCtx<'_, '_>,
     out_dir: &Path,
     stepper: &mut BurnupStepper<'_>,
     dens: &mut [Vec<f64>],
@@ -1336,8 +1422,8 @@ fn export_deplete_charts(
     out_dir: &Path,
     mesh: &RzMesh,
     out: &DepleteCycleOut,
-    hw: &HostHardware,
-    scale: DemoScale,
+    prec: &SimPrecision,
+    backend: &mut ComputeBackend,
 ) -> Result<(), String> {
     write_line_chart_svg(
         &out_dir.join("burnup_keff.svg"),
@@ -1371,29 +1457,29 @@ fn export_deplete_charts(
         ],
     )
     .map_err(|e| format!("breeding SVG error: {e}"))?;
-    write_line_chart_png(
-        &out_dir.join("burnup_keff.png"),
-        "MOX + Blanket SFR Depletion k_{eff}(t)",
-        "Time [EFPD]",
-        "k_{eff}",
-        &out.keff_pts,
-    )
-    .map_err(|e| format!("PNG error: {e}"))?;
+    if !prec.skip_vtk {
+        write_line_chart_png(
+            &out_dir.join("burnup_keff.png"),
+            "MOX + Blanket SFR Depletion k_{eff}(t)",
+            "Time [EFPD]",
+            "k_{eff}",
+            &out.keff_pts,
+        )
+        .map_err(|e| format!("PNG error: {e}"))?;
+    }
 
-    let (sub_boc, sub_eoc, sub_delta, show_edges) = match scale {
-        DemoScale::Fast => (
-            "1.0 GW_{th} MOX Core + Depleted ^{238}U Radial/Axial Blanket",
-            "^{239}Pu breeding shifts power into radial/axial blankets",
-            "Red: blanket ^{239}Pu power gain; Blue: central MOX depletion",
-            true,
-        ),
-        DemoScale::Fine => (
-            "100 × 100 RZ (1.0 × 1.0 cm), 1.0 GW_{th} MOX + ^{238}U blanket",
-            "100 × 100 RZ (120 LE/QI steps, Δt = 1.0 d): blanket ^{239}Pu buildup",
-            "100 × 100 RZ (120 EFPD): Red blanket ^{239}Pu gain vs. Blue core depletion",
-            false,
-        ),
-    };
+    let scheme = if prec.deplete_leqi { "LE/QI" } else { "CE/LI" };
+    let (nr, nz, n_steps) = (prec.deplete_nr, prec.deplete_nz, prec.deplete_steps);
+    let show_edges = prec.tier == PrecisionTier::Fast;
+    let dr_cm = 100.0 / usize_to_f64(nr);
+    let dz_cm = 100.0 / usize_to_f64(nz);
+    let sub_boc = format!(
+        "{nr} × {nz} RZ ({dr_cm:.2} × {dz_cm:.2} cm), 1.0 GW_{{th}} MOX + ^{{238}}U blanket"
+    );
+    let sub_eoc = format!("{nr} × {nz} RZ ({n_steps} {scheme} steps): blanket ^{{239}}Pu buildup");
+    let sub_delta = format!(
+        "{nr} × {nz} RZ ({n_steps} {scheme} steps): Red blanket ^{{239}}Pu gain vs. Blue core depletion"
+    );
     if let Some(ref p_boc) = out.boc_power {
         write_rz_heatmap_svg(
             &out_dir.join("rz_boc_power_heatmap.svg"),
@@ -1402,7 +1488,7 @@ fn export_deplete_charts(
             p_boc,
             &HeatmapSpec {
                 title: "RZ Power Density at BOC (0 EFPD)",
-                subtitle: sub_boc,
+                subtitle: &sub_boc,
                 x_label: "r [cm]",
                 y_label: "z [cm]",
                 colorbar_label: "Power [W/cm^{3}]",
@@ -1420,7 +1506,7 @@ fn export_deplete_charts(
             p_eoc,
             &HeatmapSpec {
                 title: "RZ Power Density at EOC (120 EFPD)",
-                subtitle: sub_eoc,
+                subtitle: &sub_eoc,
                 x_label: "r [cm]",
                 y_label: "z [cm]",
                 colorbar_label: "Power [W/cm^{3}]",
@@ -1439,7 +1525,7 @@ fn export_deplete_charts(
             &delta_p,
             &HeatmapSpec {
                 title: "RZ Power Density Shift ΔP = P_{EOC} − P_{BOC}",
-                subtitle: sub_delta,
+                subtitle: &sub_delta,
                 x_label: "r [cm]",
                 y_label: "z [cm]",
                 colorbar_label: "ΔP [W/cm^{3}]",
@@ -1449,14 +1535,17 @@ fn export_deplete_charts(
         )
         .map_err(|e| format!("Delta power heatmap SVG error: {e}"))?;
     }
-    write_run_metadata_csv(
+    backend.write_stage_run_meta(
         &out_dir.join("run_meta.csv"),
-        &hw.to_metadata_row("deplete_demo", out.solve_dur),
-    )
-    .map_err(|e| format!("run_meta.csv write error: {e}"))?;
+        "deplete_demo",
+        out.solve_dur,
+        None,
+        None,
+    )?;
     Ok(())
 }
 
+#[allow(dead_code, reason = "retained for unit tests checking legacy dims")]
 pub(crate) fn deplete_demo_dims(scale: DemoScale) -> (usize, usize, usize) {
     match scale {
         DemoScale::Fast => (10, 8, 4),
@@ -1464,13 +1553,14 @@ pub(crate) fn deplete_demo_dims(scale: DemoScale) -> (usize, usize, usize) {
     }
 }
 
-fn run_deplete_demo_with_scale(
+pub(crate) fn run_deplete_demo_with_config(
     out_dir: &Path,
-    scale: DemoScale,
+    prec: &SimPrecision,
+    backend: &mut ComputeBackend,
 ) -> Result<(f64, f64, f64), String> {
+    backend.begin_stage();
     fs::create_dir_all(out_dir).map_err(|e| format!("create out_dir: {e}"))?;
-    let hw = detect_host_hardware();
-    let (nr, nz, n_steps) = deplete_demo_dims(scale);
+    let (nr, nz, n_steps) = (prec.deplete_nr, prec.deplete_nz, prec.deplete_steps);
     let t_setup = Instant::now();
     let bundle = demo_deplete_bundle()?;
     let chain = vec![922_380_u32, 942_390_u32, 942_400_u32];
@@ -1503,16 +1593,14 @@ fn run_deplete_demo_with_scale(
         BatemanOptions::default(),
     )
     .map_err(|e| format!("BatemanBuilder: {e:?}"))?;
-    let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
-    let tol = match scale {
-        DemoScale::Fast => EigenTol {
-            k_tol: 1.0e-10,
-            flux_tol: 1.0e-9,
-            fiss_tol: 1.0e-10,
-            inner_floor: 1.0e-11,
+    let neut = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond: backend.precond_kind(),
+            ..EigenConfig::default()
         },
-        DemoScale::Fine => EigenTol::verification(),
-    };
+    );
+    let tol = prec.eigen_tol;
     let cfg = BurnupConfig {
         cram: CramConfig {
             order: CramOrder::Cram16,
@@ -1520,9 +1608,10 @@ fn run_deplete_demo_with_scale(
             m_sub: 1,
             clamp_negative: true,
         },
-        coupling: match scale {
-            DemoScale::Fast => DepletionCoupling::CeLi,
-            DemoScale::Fine => DepletionCoupling::LeQi,
+        coupling: if prec.deplete_leqi {
+            DepletionCoupling::LeQi
+        } else {
+            DepletionCoupling::CeLi
         },
         ..BurnupConfig::default()
     };
@@ -1531,27 +1620,55 @@ fn run_deplete_demo_with_scale(
 
     let pattern =
         MeshSparsityPattern::build(&mesh).map_err(|e| format!("MeshSparsityPattern: {e:?}"))?;
-    let ctx = DepleteCtx {
-        bundle: &bundle,
-        provider: &provider,
-        mesh: &mesh,
-        pattern: &pattern,
-        neut: &neut,
-        tol: &tol,
-        chain: &chain,
-        temps: &temps,
-        zone_vols: &zone_vols,
+    if backend.is_cuda() {
+        let _ = backend.verify_gpu_cram16_batch(256, 8)?;
+    }
+    let backend_cell = RefCell::new(backend);
+    let out = {
+        let ctx = DepleteCtx {
+            bundle: &bundle,
+            provider: &provider,
+            mesh: &mesh,
+            pattern: &pattern,
+            neut: &neut,
+            tol: &tol,
+            chain: &chain,
+            temps: &temps,
+            zone_vols: &zone_vols,
+            backend: &backend_cell,
+        };
+        run_deplete_burnup_cycle(
+            &ctx,
+            out_dir,
+            &mut stepper,
+            &mut dens,
+            n_steps,
+            t_setup.elapsed(),
+        )?
     };
-    let out = run_deplete_burnup_cycle(
-        &ctx,
-        out_dir,
-        &mut stepper,
-        &mut dens,
-        n_steps,
-        t_setup.elapsed(),
-    )?;
-    export_deplete_charts(out_dir, &mesh, &out, &hw, scale)?;
+    let backend_ref = backend_cell.into_inner();
+    export_deplete_charts(out_dir, &mesh, &out, prec, backend_ref)?;
     Ok((out.k_boc, out.k_eoc, out.br_boc))
+}
+
+fn run_deplete_demo_with_scale(
+    out_dir: &Path,
+    scale: DemoScale,
+) -> Result<(f64, f64, f64), String> {
+    let mut prec = match scale {
+        DemoScale::Fast => SimPrecision::fast(),
+        DemoScale::Fine => SimPrecision::standard(),
+    };
+    if scale == DemoScale::Fast {
+        prec.eigen_tol = EigenTol {
+            k_tol: 1.0e-10,
+            flux_tol: 1.0e-9,
+            fiss_tol: 1.0e-10,
+            inner_floor: 1.0e-11,
+        };
+    }
+    let mut backend = ComputeBackend::Cpu;
+    run_deplete_demo_with_config(out_dir, &prec, &mut backend)
 }
 
 /// Runs a coupled 2-zone MOX core + U-238 blanket RZ `TransportSp3` burnup cycle using
@@ -1906,7 +2023,7 @@ pub(crate) fn pack_th_cell_macro_xs(
 type CellStateVecs = (Vec<Vec<f64>>, Vec<Vec<f64>>);
 type IterSnap = (f64, f64, f64, f64, f64);
 
-struct ThCouplerCtx<'a> {
+struct ThCouplerCtx<'a, 'b> {
     base_mesh: &'a RzMesh,
     pattern: &'a MeshSparsityPattern,
     regions: &'a [usize],
@@ -1919,12 +2036,14 @@ struct ThCouplerCtx<'a> {
     bc: &'a CoreBoundaryInputs,
     neut: &'a FvmNeutronicsSolver,
     tol: &'a EigenTol,
+    th_tol: f64,
     t_in_k: f64,
     p_out: Pascal,
     f_na_cold: f64,
     p_th_w: f64,
     n_r: usize,
     n_z: usize,
+    backend: &'a RefCell<&'b mut ComputeBackend>,
 }
 
 #[derive(Clone, Copy)]
@@ -1957,37 +2076,37 @@ struct ThScaleSpec {
     show_cell_edges: bool,
 }
 
+fn th_scale_spec_from_prec(prec: &SimPrecision) -> ThScaleSpec {
+    ThScaleSpec {
+        n_ic: prec.th_rings.0,
+        n_oc: prec.th_rings.1,
+        n_rb: prec.th_rings.2,
+        n_z: prec.th_nz,
+        n_fuel_shells: prec.th_pin_shells.0,
+        n_clad_shells: prec.th_pin_shells.1,
+        show_cell_edges: prec.tier == PrecisionTier::Fast,
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "retained for unit tests verifying Standard/Fast specs"
+)]
 fn th_demo_scale_spec(scale: DemoScale) -> ThScaleSpec {
     match scale {
-        DemoScale::Fast => ThScaleSpec {
-            n_ic: 4,
-            n_oc: 2,
-            n_rb: 2,
-            n_z: 8,
-            n_fuel_shells: 12,
-            n_clad_shells: 4,
-            show_cell_edges: true,
-        },
-        DemoScale::Fine => ThScaleSpec {
-            n_ic: 10,
-            n_oc: 5,
-            n_rb: 5,
-            n_z: 400,
-            n_fuel_shells: 80,
-            n_clad_shells: 24,
-            show_cell_edges: false,
-        },
+        DemoScale::Fast => th_scale_spec_from_prec(&SimPrecision::fast()),
+        DemoScale::Fine => th_scale_spec_from_prec(&SimPrecision::standard()),
     }
 }
 
 /// 3-zone graded radial blanket inlet orifice loss coefficients (`K_orif`)
 /// matching Superphenix's inner-to-outer blanket flow grading
-/// (`9.2 -> 7.1 -> 2.9 kg/s/SA`, Garcia-Cervantes Table 8.1).
+/// (`9.2 -> 7.1 -> 2.9 kg/s/SA`, Garcia-Cervantes Table 8.1), smoothly generalized for `n_rb >= 3`.
 fn rb_orifice_loss_k(rb_idx: usize, n_rb: usize) -> f64 {
     if n_rb <= 2 {
         if rb_idx == 0 { 280.0 } else { 1400.0 }
     } else {
-        match rb_idx {
+        match (rb_idx * 5) / n_rb {
             0 => 280.0,
             1 => 475.0,
             _ => 2850.0,
@@ -1995,13 +2114,12 @@ fn rb_orifice_loss_k(rb_idx: usize, n_rb: usize) -> f64 {
     }
 }
 
-pub(crate) fn build_th_demo_channels(
+pub(crate) fn build_th_demo_channels_with_spec(
     r_edges: &[f64],
     ring_regs: &[usize],
     dz_m: &[f64],
-    scale: DemoScale,
+    spec: ThScaleSpec,
 ) -> Result<(Vec<ChannelSpec>, Vec<&'static str>), String> {
-    let spec = th_demo_scale_spec(scale);
     let n_r = r_edges.len() - 1;
     let fissile = BundleGeometry::superphenix_fissile();
     let blanket = BundleGeometry::superphenix_blanket();
@@ -2016,7 +2134,7 @@ pub(crate) fn build_th_demo_channels(
             let is_oc = reg == 1;
             let k_in = if is_oc {
                 18.0
-            } else if scale == DemoScale::Fast {
+            } else if spec.show_cell_edges {
                 14.0 + 1.5 * usize_to_f64(ir)
             } else {
                 let r_mid = f64::midpoint(r_edges[ir], r_edges[ir + 1]);
@@ -2067,6 +2185,15 @@ pub(crate) fn build_th_demo_channels(
         }
     }
     Ok((ch_specs, ch_zone_names))
+}
+
+pub(crate) fn build_th_demo_channels(
+    r_edges: &[f64],
+    ring_regs: &[usize],
+    dz_m: &[f64],
+    scale: DemoScale,
+) -> Result<(Vec<ChannelSpec>, Vec<&'static str>), String> {
+    build_th_demo_channels_with_spec(r_edges, ring_regs, dz_m, th_demo_scale_spec(scale))
 }
 
 pub(crate) fn build_th_cell_state(
@@ -2121,20 +2248,28 @@ pub(crate) fn extract_th_q_cells(
 }
 
 fn run_th_coupler(
-    ctx: &ThCouplerCtx<'_>,
+    ctx: &ThCouplerCtx<'_, '_>,
     m_aa: usize,
 ) -> Result<(atome_th::CoupledSteadySolution, Vec<IterSnap>), String> {
     let mut work_mesh = ctx.base_mesh.clone();
     let mut iter_snaps: Vec<IterSnap> = Vec::new();
-    let fine_th = ctx.n_z >= 100;
+    let fine_th = ctx.n_z >= 20;
+    let temp_tol = if fine_th {
+        (ctx.th_tol * 100.0).clamp(1.0e-6, 1.0e-4)
+    } else {
+        1.0e-4
+    };
     let coupler = AndersonPicardCoupler::new(AndersonPicardConfig {
         m_aa,
         beta_aa: 1.0,
         max_iters: 40,
-        k_tol: if fine_th { 1.0e-10 } else { 1.0e-9 },
+        k_tol: ctx
+            .tol
+            .k_tol
+            .clamp(1.0e-12, if fine_th { 1.0e-10 } else { 1.0e-9 }),
         power_rel_tol: if fine_th { 1.0e-9 } else { 1.0e-8 },
-        t_eff_tol_k: if fine_th { 1.0e-5 } else { 1.0e-4 },
-        t_na_tol_k: if fine_th { 1.0e-5 } else { 1.0e-4 },
+        t_eff_tol_k: temp_tol,
+        t_na_tol_k: temp_tol,
         t_eff_ref_k: 1200.0,
         t_na_ref_k: 750.0,
     });
@@ -2181,17 +2316,22 @@ fn run_th_coupler(
             )?;
             let xs = pack_th_cell_macro_xs(ctx.provider, &work_mesh, ctx.zais, &dens, &temps)
                 .map_err(atome_data::SolverErr::InvalidInput)?;
+            let precond = ctx.backend.borrow().precond_kind();
             let op = MultiGroupOperator::assemble_with_pattern(
                 ctx.neut.mode,
                 &work_mesh,
                 &xs,
-                ctx.neut.config.precond,
+                precond,
                 ctx.pattern,
             )?;
             let guess = last_eig.as_ref().map(|(f, k)| (f, *k));
-            let eig = ctx.neut.solve_eigenvalue_with_guess(&op, ctx.tol, guess)?;
-            last_eig = Some((eig.flux.clone(), eig.keff));
-            let phi = normalize_power(&op, &eig.flux, ctx.p_th_w)?;
+            let (keff, flux, _) = ctx
+                .backend
+                .borrow_mut()
+                .solve_eigen_mesh_op(&work_mesh, &xs, &op, ctx.neut, ctx.tol, guess, 1)
+                .map_err(atome_data::SolverErr::NonConverged)?;
+            last_eig = Some((flux.clone(), keff));
+            let phi = normalize_power(&op, &flux, ctx.p_th_w)?;
             let q_cells = extract_th_q_cells(&op, &phi.0);
             let p_nodes = ctx
                 .mapper
@@ -2210,7 +2350,7 @@ fn run_th_coupler(
                     .fold(f64::INFINITY, f64::min),
                 strains.delta_z_cr_cm,
             ));
-            Ok((eig.keff, q_cells, th))
+            Ok((keff, q_cells, th))
         })
         .map_err(|e| format!("coupler m_aa={m_aa}: {e:?}"))?;
     Ok((sol, iter_snaps))
@@ -2222,9 +2362,8 @@ fn export_th_telemetry_and_charts(
     sol_picard: &atome_th::CoupledSteadySolution,
     aa_snaps: &[IterSnap],
     th_final: &atome_data::ThField,
-    scale: DemoScale,
+    spec: ThScaleSpec,
 ) -> Result<(), String> {
-    let spec = th_demo_scale_spec(scale);
     let n_z = spec.n_z;
     let mut ts = TelemetryWriter::create(out_dir.join("timeseries.csv"))
         .map_err(|e| format!("timeseries create: {e}"))?;
@@ -2308,6 +2447,10 @@ fn export_th_telemetry_and_charts(
     .map_err(|e| format!("pin_radial_temp SVG error: {e}"))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal TH heatmap + optional VTU export helper"
+)]
 fn export_th_heatmaps_and_vtk(
     out_dir: &Path,
     final_mesh: &RzMesh,
@@ -2315,9 +2458,9 @@ fn export_th_heatmaps_and_vtk(
     th_final: &atome_data::ThField,
     q_w_cm3: &[f64],
     dims: (usize, usize),
-    scale: DemoScale,
+    spec: ThScaleSpec,
+    skip_vtk: bool,
 ) -> Result<(), String> {
-    let spec = th_demo_scale_spec(scale);
     let (n_r, n_z) = dims;
     let (t_eff_rz, t_na_rz, rho_na_rz) = mapper
         .th_to_neutronics_cells(th_final)
@@ -2329,16 +2472,12 @@ fn export_th_heatmaps_and_vtk(
         }
     }
 
-    let (sub_fuel, sub_na) = match scale {
-        DemoScale::Fast => (
-            "1.0 GW_{th} coupled SP_{3} + multi-channel TDMA MOX/blanket equilibrium",
-            "Common-plenum flow split (T_{in} = 668.15 K, m_{dot} = 5300 kg/s)",
-        ),
-        DemoScale::Fine => (
-            "20 × 400 RZ (Δz = 0.25 cm), 1.0 GW_{th} SP_{3} + 104-shell TDMA",
-            "20 rings × 400 axial (Δz = 0.25 cm, T_{in} = 668.15 K)",
-        ),
-    };
+    let dz_cm = 100.0 / usize_to_f64(n_z);
+    let total_shells = spec.n_fuel_shells + spec.n_clad_shells;
+    let sub_fuel = format!(
+        "{n_r} × {n_z} RZ (Δz = {dz_cm:.3} cm), 1.0 GW_{{th}} SP_{{3}} + {total_shells}-shell TDMA"
+    );
+    let sub_na = format!("{n_r} rings × {n_z} axial (Δz = {dz_cm:.3} cm, T_{{in}} = 668.15 K)");
     write_rz_heatmap_svg(
         &out_dir.join("rz_t_fuel_heatmap.svg"),
         final_mesh.r_edges(),
@@ -2346,7 +2485,7 @@ fn export_th_heatmaps_and_vtk(
         &t_eff_rz,
         &HeatmapSpec {
             title: "RZ Effective Fuel Temperature T_{eff}(r, z)",
-            subtitle: sub_fuel,
+            subtitle: &sub_fuel,
             x_label: "r [cm]",
             y_label: "z [cm]",
             colorbar_label: "T_{eff} [K]",
@@ -2363,7 +2502,7 @@ fn export_th_heatmaps_and_vtk(
         &t_na_rz,
         &HeatmapSpec {
             title: "RZ Liquid-Sodium Temperature T_{Na}(r, z)",
-            subtitle: sub_na,
+            subtitle: &sub_na,
             x_label: "r [cm]",
             y_label: "z [cm]",
             colorbar_label: "T_{Na} [K]",
@@ -2373,36 +2512,38 @@ fn export_th_heatmaps_and_vtk(
     )
     .map_err(|e| format!("rz_t_na_heatmap SVG error: {e}"))?;
 
-    let mut pvd =
-        PvdSeriesWriter::new(out_dir.join("rz"), "th").map_err(|e| format!("pvd create: {e}"))?;
-    let geom = final_mesh.export_vtk_geometry();
-    write_vtk_mesh(
-        &mut pvd,
-        0.0,
-        &geom,
-        &[
-            CellFieldView {
-                name: "t_eff_k",
-                values: &t_eff_rz,
-            },
-            CellFieldView {
-                name: "t_clad_k",
-                values: &t_clad_rz,
-            },
-            CellFieldView {
-                name: "t_na_k",
-                values: &t_na_rz,
-            },
-            CellFieldView {
-                name: "rho_na_kg_m3",
-                values: &rho_na_rz,
-            },
-            CellFieldView {
-                name: "power_density_w_cm3",
-                values: q_w_cm3,
-            },
-        ],
-    )?;
+    if !skip_vtk {
+        let mut pvd = PvdSeriesWriter::new(out_dir.join("rz"), "th")
+            .map_err(|e| format!("pvd create: {e}"))?;
+        let geom = final_mesh.export_vtk_geometry();
+        write_vtk_mesh(
+            &mut pvd,
+            0.0,
+            &geom,
+            &[
+                CellFieldView {
+                    name: "t_eff_k",
+                    values: &t_eff_rz,
+                },
+                CellFieldView {
+                    name: "t_clad_k",
+                    values: &t_clad_rz,
+                },
+                CellFieldView {
+                    name: "t_na_k",
+                    values: &t_na_rz,
+                },
+                CellFieldView {
+                    name: "rho_na_kg_m3",
+                    values: &rho_na_rz,
+                },
+                CellFieldView {
+                    name: "power_density_w_cm3",
+                    values: q_w_cm3,
+                },
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -2461,8 +2602,8 @@ fn export_th_summary_and_channels(
     ch_zone_names: &[&str],
     p_final_nodes: &[f64],
     th_final: &atome_data::ThField,
-    hw: &HostHardware,
     summary: &ThRunSummary,
+    backend: &mut ComputeBackend,
 ) -> Result<(), String> {
     let n_r = ch_zone_names.len();
     let n_z = th_final.n_axial;
@@ -2539,11 +2680,13 @@ fn export_th_summary_and_channels(
 
     write_th_channels_csv(out_dir, ch_zone_names, p_final_nodes, th_final)?;
 
-    write_run_metadata_csv(
+    backend.write_stage_run_meta(
         &out_dir.join("run_meta.csv"),
-        &hw.to_metadata_row("th_demo", summary.solve_dur),
+        "th_demo",
+        summary.solve_dur,
+        None,
+        None,
     )
-    .map_err(|e| format!("th run_meta.csv write error: {e}"))
 }
 
 pub(crate) struct ThDemoMesh {
@@ -2554,30 +2697,28 @@ pub(crate) struct ThDemoMesh {
     pub(crate) z_edges: Vec<f64>,
 }
 
-pub(crate) fn build_th_demo_mesh(scale: DemoScale) -> Result<ThDemoMesh, String> {
-    let spec = th_demo_scale_spec(scale);
-    let (r_edges, ring_regs) = match scale {
-        DemoScale::Fast => (
+pub(crate) fn build_th_demo_mesh_with_spec(spec: ThScaleSpec) -> Result<ThDemoMesh, String> {
+    let (r_edges, ring_regs) = if spec.n_ic == 4 && spec.n_oc == 2 && spec.n_rb == 2 {
+        (
             vec![0.0, 22.0, 44.0, 66.0, 88.0, 108.0, 128.0, 152.0, 178.0],
             vec![0, 0, 0, 0, 1, 1, 2, 2],
-        ),
-        DemoScale::Fine => {
-            let mut edges = vec![0.0_f64];
-            let mut regs = Vec::with_capacity(spec.n_ic + spec.n_oc + spec.n_rb);
-            for i in 1..=spec.n_ic {
-                edges.push(88.0 * usize_to_f64(i) / usize_to_f64(spec.n_ic));
-                regs.push(0);
-            }
-            for i in 1..=spec.n_oc {
-                edges.push(88.0 + 40.0 * usize_to_f64(i) / usize_to_f64(spec.n_oc));
-                regs.push(1);
-            }
-            for i in 1..=spec.n_rb {
-                edges.push(128.0 + 50.0 * usize_to_f64(i) / usize_to_f64(spec.n_rb));
-                regs.push(2);
-            }
-            (edges, regs)
+        )
+    } else {
+        let mut edges = vec![0.0_f64];
+        let mut regs = Vec::with_capacity(spec.n_ic + spec.n_oc + spec.n_rb);
+        for i in 1..=spec.n_ic {
+            edges.push(88.0 * usize_to_f64(i) / usize_to_f64(spec.n_ic));
+            regs.push(0);
         }
+        for i in 1..=spec.n_oc {
+            edges.push(88.0 + 40.0 * usize_to_f64(i) / usize_to_f64(spec.n_oc));
+            regs.push(1);
+        }
+        for i in 1..=spec.n_rb {
+            edges.push(128.0 + 50.0 * usize_to_f64(i) / usize_to_f64(spec.n_rb));
+            regs.push(2);
+        }
+        (edges, regs)
     };
     let z_edges = uniform_edges(100.0, spec.n_z);
     let (n_r, n_z) = (r_edges.len() - 1, z_edges.len() - 1);
@@ -2601,8 +2742,12 @@ pub(crate) fn build_th_demo_mesh(scale: DemoScale) -> Result<ThDemoMesh, String>
     })
 }
 
+pub(crate) fn build_th_demo_mesh(scale: DemoScale) -> Result<ThDemoMesh, String> {
+    build_th_demo_mesh_with_spec(th_demo_scale_spec(scale))
+}
+
 fn eval_th_state_keff(
-    ctx: &ThCouplerCtx<'_>,
+    ctx: &ThCouplerCtx<'_, '_>,
     mesh: &RzMesh,
     t_eff: &[f64],
     t_na: &[f64],
@@ -2613,22 +2758,18 @@ fn eval_th_state_keff(
         build_th_cell_state(ctx.regions, t_eff, t_na, rho_na, ctx.f_na_cold, strains)
             .map_err(|e| format!("th state cell build: {e:?}"))?;
     let xs = pack_th_cell_macro_xs(ctx.provider, mesh, ctx.zais, &dens, &temps)?;
-    let op = MultiGroupOperator::assemble_with_pattern(
-        ctx.neut.mode,
-        mesh,
-        &xs,
-        ctx.neut.config.precond,
-        ctx.pattern,
-    )
-    .map_err(|e| format!("th state assemble: {e:?}"))?;
-    let eig = ctx
-        .neut
-        .solve_eigenvalue(&op, ctx.tol)
-        .map_err(|e| format!("th state eigen: {e:?}"))?;
-    Ok(eig.keff)
+    let precond = ctx.backend.borrow().precond_kind();
+    let op =
+        MultiGroupOperator::assemble_with_pattern(ctx.neut.mode, mesh, &xs, precond, ctx.pattern)
+            .map_err(|e| format!("th state assemble: {e:?}"))?;
+    let (keff, _, _) = ctx
+        .backend
+        .borrow_mut()
+        .solve_eigen_mesh_op(mesh, &xs, &op, ctx.neut, ctx.tol, None, 1)?;
+    Ok(keff)
 }
 
-fn solve_th_cold_eig(ctx: &ThCouplerCtx<'_>, rho_na_cold: f64) -> Result<f64, String> {
+fn solve_th_cold_eig(ctx: &ThCouplerCtx<'_, '_>, rho_na_cold: f64) -> Result<f64, String> {
     let n_cells = ctx.n_r * ctx.n_z;
     let t_cold = vec![ctx.t_in_k; n_cells];
     let rho_cold = vec![rho_na_cold; n_cells];
@@ -2636,7 +2777,7 @@ fn solve_th_cold_eig(ctx: &ThCouplerCtx<'_>, rho_na_cold: f64) -> Result<f64, St
 }
 
 fn decompose_th_feedbacks(
-    ctx: &ThCouplerCtx<'_>,
+    ctx: &ThCouplerCtx<'_, '_>,
     final_mesh: &RzMesh,
     th_final: &atome_data::ThField,
     k_cold: f64,
@@ -2700,7 +2841,7 @@ struct ThFinalState {
 }
 
 fn finalize_th_demo_state(
-    ctx: &ThCouplerCtx<'_>,
+    ctx: &ThCouplerCtx<'_, '_>,
     sol_aa: &atome_th::CoupledSteadySolution,
     k_cold: f64,
     rho_na_cold: f64,
@@ -2740,16 +2881,21 @@ fn finalize_th_demo_state(
     })
 }
 
-fn run_th_demo_with_scale(out_dir: &Path, scale: DemoScale) -> Result<(f64, usize, f64), String> {
+pub(crate) fn run_th_demo_with_config(
+    out_dir: &Path,
+    prec: &SimPrecision,
+    backend: &mut ComputeBackend,
+) -> Result<(f64, usize, f64), String> {
+    backend.begin_stage();
     fs::create_dir_all(out_dir).map_err(|e| format!("create out_dir: {e}"))?;
-    let hw = detect_host_hardware();
+    let spec = th_scale_spec_from_prec(prec);
     let ThDemoMesh {
         mesh: base_mesh,
         regions,
         ring_regs,
         r_edges,
         z_edges,
-    } = build_th_demo_mesh(scale)?;
+    } = build_th_demo_mesh_with_spec(spec)?;
     let (n_r, n_z) = (r_edges.len() - 1, z_edges.len() - 1);
 
     let t_in_k = 668.15_f64;
@@ -2758,11 +2904,11 @@ fn run_th_demo_with_scale(out_dir: &Path, scale: DemoScale) -> Result<(f64, usiz
     let rho_na_cold = eos
         .density(Kelvin::new(t_in_k), p_out)
         .map_err(|e| format!("eos density: {e:?}"))?;
-    let f_na_cold = 0.36_f64;
     let (bundle, zais) = demo_th_bundle()?;
     let provider = BondarenkoXsProvider::new(&bundle);
     let dz_m: Vec<f64> = z_edges.windows(2).map(|w| (w[1] - w[0]) * 1.0e-2).collect();
-    let (ch_specs, ch_zone_names) = build_th_demo_channels(&r_edges, &ring_regs, &dz_m, scale)?;
+    let (ch_specs, ch_zone_names) =
+        build_th_demo_channels_with_spec(&r_edges, &ring_regs, &dz_m, spec)?;
     let th_model = MultiChannelThModel::try_new(ch_specs, vec![], ThModelConfig::verification())
         .map_err(|e| format!("MultiChannelThModel: {e:?}"))?;
     let mapper =
@@ -2782,81 +2928,140 @@ fn run_th_demo_with_scale(out_dir: &Path, scale: DemoScale) -> Result<(f64, usiz
         p_out,
         z_cr: vec![0.0],
     };
-    let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
-    let tol = if matches!(scale, DemoScale::Fine) {
-        EigenTol::verification()
-    } else {
-        EigenTol::production()
-    };
+    let neut = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond: backend.precond_kind(),
+            ..EigenConfig::default()
+        },
+    );
+    let tol = prec.eigen_tol;
     let pattern =
         MeshSparsityPattern::build(&base_mesh).map_err(|e| format!("th pattern: {e:?}"))?;
 
-    let ctx = ThCouplerCtx {
-        base_mesh: &base_mesh,
-        pattern: &pattern,
-        regions: &regions,
-        eos: &eos,
-        provider: &provider,
-        zais: &zais,
-        th_model: &th_model,
-        mapper: &mapper,
-        exp_params: &exp_params,
-        bc: &bc,
-        neut: &neut,
-        tol: &tol,
-        t_in_k,
-        p_out,
-        f_na_cold,
-        p_th_w: 1.0e9_f64,
-        n_r,
-        n_z,
+    let backend_cell = RefCell::new(backend);
+    let (k_cold, sol_aa, aa_snaps, sol_picard, final_state, solve_dur) = {
+        let ctx = ThCouplerCtx {
+            base_mesh: &base_mesh,
+            pattern: &pattern,
+            regions: &regions,
+            eos: &eos,
+            provider: &provider,
+            zais: &zais,
+            th_model: &th_model,
+            mapper: &mapper,
+            exp_params: &exp_params,
+            bc: &bc,
+            neut: &neut,
+            tol: &tol,
+            th_tol: prec.th_tol,
+            t_in_k,
+            p_out,
+            f_na_cold: 0.36_f64,
+            p_th_w: 1.0e9_f64,
+            n_r,
+            n_z,
+            backend: &backend_cell,
+        };
+        let k_cold = solve_th_cold_eig(&ctx, rho_na_cold)?;
+        let t_solve = Instant::now();
+        let (sol_aa, aa_snaps) = run_th_coupler(&ctx, 4)?;
+        let solve_dur = t_solve.elapsed();
+        let (sol_picard, _) = run_th_coupler(&ctx, 0)?;
+        if !sol_aa.converged || !sol_picard.converged {
+            return Err("th-demo coupled solver did not converge".to_string());
+        }
+        let final_state = finalize_th_demo_state(&ctx, &sol_aa, k_cold, rho_na_cold)?;
+        (k_cold, sol_aa, aa_snaps, sol_picard, final_state, solve_dur)
     };
-    let k_cold = solve_th_cold_eig(&ctx, rho_na_cold)?;
-    let t_solve = Instant::now();
-    let (sol_aa, aa_snaps) = run_th_coupler(&ctx, 4)?;
-    let solve_dur = t_solve.elapsed();
-    let (sol_picard, _) = run_th_coupler(&ctx, 0)?;
-    if !sol_aa.converged || !sol_picard.converged {
-        return Err("th-demo coupled solver did not converge".to_string());
-    }
+    let backend_ref = backend_cell.into_inner();
 
-    let ThFinalState {
-        final_mesh,
-        p_final_nodes,
-        th_final,
-        energy_bal_rel,
-        strains,
-        feedbacks,
-    } = finalize_th_demo_state(&ctx, &sol_aa, k_cold, rho_na_cold)?;
+    export_th_all_outputs(
+        out_dir,
+        (&final_state, &mapper, (n_r, n_z), spec, prec.skip_vtk),
+        (
+            &ch_zone_names,
+            &sol_aa,
+            &sol_picard,
+            &aa_snaps,
+            k_cold,
+            solve_dur,
+        ),
+        backend_ref,
+    )?;
+    Ok((
+        sol_aa.k_eff,
+        sol_aa.history.len(),
+        final_state.energy_bal_rel,
+    ))
+}
 
-    export_th_telemetry_and_charts(out_dir, &sol_aa, &sol_picard, &aa_snaps, &th_final, scale)?;
+fn export_th_all_outputs(
+    out_dir: &Path,
+    (final_state, mapper, dims, spec, skip_vtk): (
+        &ThFinalState,
+        &ThSpatialMapper,
+        (usize, usize),
+        ThScaleSpec,
+        bool,
+    ),
+    (ch_zone_names, sol_aa, sol_picard, aa_snaps, k_cold, solve_dur): (
+        &[&str],
+        &CoupledSteadySolution,
+        &CoupledSteadySolution,
+        &[IterSnap],
+        f64,
+        Duration,
+    ),
+    backend: &mut ComputeBackend,
+) -> Result<(), String> {
+    export_th_telemetry_and_charts(
+        out_dir,
+        sol_aa,
+        sol_picard,
+        aa_snaps,
+        &final_state.th_final,
+        spec,
+    )?;
     export_th_heatmaps_and_vtk(
         out_dir,
-        &final_mesh,
-        &mapper,
-        &th_final,
+        &final_state.final_mesh,
+        mapper,
+        &final_state.th_final,
         &sol_aa.q_w_cm3,
-        (n_r, n_z),
-        scale,
+        dims,
+        spec,
+        skip_vtk,
     )?;
     export_th_summary_and_channels(
         out_dir,
-        &ch_zone_names,
-        &p_final_nodes,
-        &th_final,
-        &hw,
+        ch_zone_names,
+        &final_state.p_final_nodes,
+        &final_state.th_final,
         &ThRunSummary {
             k_cold,
             k_hot: sol_aa.k_eff,
             aa_iters: sol_aa.history.len(),
             picard_iters: sol_picard.history.len(),
-            energy_bal_rel,
-            strains,
-            feedbacks,
+            energy_bal_rel: final_state.energy_bal_rel,
+            strains: final_state.strains,
+            feedbacks: final_state.feedbacks,
             solve_dur,
         },
-    )?;
-    Ok((sol_aa.k_eff, sol_aa.history.len(), energy_bal_rel))
+        backend,
+    )
+}
+
+fn run_th_demo_with_scale(out_dir: &Path, scale: DemoScale) -> Result<(f64, usize, f64), String> {
+    let mut prec = match scale {
+        DemoScale::Fast => SimPrecision::fast(),
+        DemoScale::Fine => SimPrecision::standard(),
+    };
+    if scale == DemoScale::Fast {
+        prec.eigen_tol = EigenTol::production();
+    }
+    let mut backend = ComputeBackend::Cpu;
+    run_th_demo_with_config(out_dir, &prec, &mut backend)
 }
 
 /// Runs a coupled RZ multi-channel liquid-sodium TH + `TransportSp3` multiphysics steady-state
@@ -2869,13 +3074,15 @@ pub fn run_th_demo(out_dir: &Path) -> Result<(f64, usize, f64), String> {
     run_th_demo_with_scale(out_dir, DemoScale::Fine)
 }
 
-/// Generates clean lightweight `.svg`, `.csv`, and scorecard `.json` report assets across
-/// `viz_demo`, `eigen_demo`, `deplete_demo`, `th_demo`, `transient_demo`, `kgh_bench`, and
-/// `m7a_scorecard` into `out_dir` for `docs/main_results.typ` and `docs/main_guide.typ`.
+/// Generates clean lightweight `.svg`, `.csv`, `precision_config.csv`, and scorecard `.json`
+/// report assets across `m0_m1` and `viz_demo`–`m7b_validation` into `out_dir` using `prec`.
 ///
 /// # Errors
 /// Returns an error if any demo/benchmark run fails or if stripping non-report artifacts fails.
-pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
+pub fn run_report_assets_with_config(out_dir: &Path, prec_in: &SimPrecision) -> Result<(), String> {
+    let mut prec = prec_in.clone();
+    prec.skip_vtk = true;
+    let m0_dir = out_dir.join("m0_m1");
     let viz_dir = out_dir.join("viz_demo");
     let eig_dir = out_dir.join("eigen_demo");
     let dep_dir = out_dir.join("deplete_demo");
@@ -2885,29 +3092,42 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     let m7a_dir = out_dir.join("m7a_scorecard");
     let m7b_dir = out_dir.join("m7b_validation");
 
-    run_viz_demo(&viz_dir)?;
-    run_solve_eigen_demo(&eig_dir)?;
-    run_deplete_demo(&dep_dir)?;
-    run_th_demo(&th_dir)?;
-    run_transient_demo(&trans_dir)?;
-    run_kgh_bench(&kgh_dir)?;
-    let spx_full_prec = SpxBenchOpts {
-        subdivision: HexSubdivision::Tri(1),
-        nz_override: Some(40),
-        ..SpxBenchOpts::default()
-    };
-    run_m7a_scorecard(&m7a_dir, &spx_full_prec)?;
-    run_m7b_bench(&m7b_dir, false)?;
+    let mut backend = ComputeBackend::Cpu;
+    m0_m1_cli::run_m0_m1_verify_with_backend(&m0_dir, None, &mut backend)?;
+    run_viz_demo_with_config(&viz_dir, &prec, &mut backend)?;
+    run_solve_eigen_demo_with_config(&eig_dir, &prec, &mut backend)?;
+    run_deplete_demo_with_config(&dep_dir, &prec, &mut backend)?;
+    run_th_demo_with_config(&th_dir, &prec, &mut backend)?;
+    transient_cli::run_transient_demo_with_config(&trans_dir, &prec, &mut backend)?;
+    transient_cli::run_kgh_bench_with_config(&kgh_dir, &prec, &mut backend)?;
+    let spx_opts = SpxBenchOpts::from_precision(prec.clone());
+    sfr_bench_suite::run_m7a_scorecard_with_backend(&m7a_dir, &spx_opts, &mut backend)?;
+    sfr_bench_m7b::run_m7b_bench_with_config(&m7b_dir, &prec, &mut backend)?;
+    precision::write_precision_config_csv(&out_dir.join("precision_config.csv"), &prec)?;
 
-    strip_non_report_artifacts(&viz_dir)?;
-    strip_non_report_artifacts(&eig_dir)?;
-    strip_non_report_artifacts(&dep_dir)?;
-    strip_non_report_artifacts(&th_dir)?;
-    strip_non_report_artifacts(&trans_dir)?;
-    strip_non_report_artifacts(&kgh_dir)?;
-    strip_non_report_artifacts(&m7a_dir.join("spx_startup"))?;
-    strip_non_report_artifacts(&m7b_dir)?;
+    for d in [
+        &viz_dir,
+        &eig_dir,
+        &dep_dir,
+        &th_dir,
+        &trans_dir,
+        &kgh_dir,
+        &m7a_dir.join("spx_startup"),
+        &m7b_dir,
+    ] {
+        strip_non_report_artifacts(d)?;
+    }
     Ok(())
+}
+
+/// Generates clean lightweight `.svg`, `.csv`, and scorecard `.json` report assets across
+/// `m0_m1`, `viz_demo`–`m7b_validation` into `out_dir` for `docs/main_results.typ` and
+/// `docs/main_guide.typ` using the verified `Standard` preset.
+///
+/// # Errors
+/// Returns an error if any demo/benchmark run fails or if stripping non-report artifacts fails.
+pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
+    run_report_assets_with_config(out_dir, &SimPrecision::standard())
 }
 
 fn dispatch_inspect_or_kinf(cmd: &str, dir: &str) -> ExitCode {
@@ -2948,10 +3168,29 @@ fn dispatch_inspect_or_kinf(cmd: &str, dir: &str) -> ExitCode {
     }
 }
 
-fn dispatch_demo_command(cmd: &str, dir: &str) -> ExitCode {
+fn parse_demo_prec(args: &[String]) -> Result<SimPrecision, String> {
+    let mut prec = SimPrecision::standard();
+    let mut i = 3_usize;
+    while i < args.len() {
+        if !precision::parse_precision_flag(args, &mut i, &mut prec)? {
+            return Err(format!("unknown flag '{}'", args[i]));
+        }
+    }
+    Ok(prec)
+}
+
+fn dispatch_demo_command(cmd: &str, dir: &str, args: &[String]) -> ExitCode {
+    let prec = match parse_demo_prec(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{cmd} argument error: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let path = Path::new(dir);
+    let mut backend = ComputeBackend::Cpu;
     match cmd {
-        "viz-demo" => match run_viz_demo(path) {
+        "viz-demo" => match run_viz_demo_with_config(path, &prec, &mut backend) {
             Ok(()) => {
                 println!("viz-demo exported to {dir}");
                 ExitCode::SUCCESS
@@ -2961,7 +3200,7 @@ fn dispatch_demo_command(cmd: &str, dir: &str) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "solve-eigen-demo" => match run_solve_eigen_demo(path) {
+        "solve-eigen-demo" => match run_solve_eigen_demo_with_config(path, &prec, &mut backend) {
             Ok((k_fwd, k_adj, beta_eff, lambda_gen)) => {
                 println!(
                     "solve-eigen-demo ok: k_fwd={k_fwd:.12} k_adj={k_adj:.12} beta_eff_pcm={:.3} lambda_gen_s={lambda_gen:.4e} -> {dir}",
@@ -2974,7 +3213,7 @@ fn dispatch_demo_command(cmd: &str, dir: &str) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "deplete-demo" => match run_deplete_demo(path) {
+        "deplete-demo" => match run_deplete_demo_with_config(path, &prec, &mut backend) {
             Ok((k_boc, k_eoc, br_boc)) => {
                 println!(
                     "deplete-demo ok: k_boc={k_boc:.8} k_eoc={k_eoc:.8} br_boc={br_boc:.6} -> {dir}"
@@ -2986,7 +3225,7 @@ fn dispatch_demo_command(cmd: &str, dir: &str) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "th-demo" => match run_th_demo(path) {
+        "th-demo" => match run_th_demo_with_config(path, &prec, &mut backend) {
             Ok((k_hot, aa_iters, bal_err)) => {
                 println!(
                     "th-demo ok: k_hot={k_hot:.8} aa_iters={aa_iters} energy_bal_rel={bal_err:.3e} -> {dir}"
@@ -2998,19 +3237,21 @@ fn dispatch_demo_command(cmd: &str, dir: &str) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "transient-demo" => match run_transient_demo(path) {
-            Ok((peak_err_pct, energy_err_pct, null_drift)) => {
-                println!(
-                    "transient-demo ok: peak_err_pct={peak_err_pct:.4} energy_err_pct={energy_err_pct:.4} null_drift={null_drift:.3e} -> {dir}"
-                );
-                ExitCode::SUCCESS
+        "transient-demo" => {
+            match transient_cli::run_transient_demo_with_config(path, &prec, &mut backend) {
+                Ok((peak_err_pct, energy_err_pct, null_drift)) => {
+                    println!(
+                        "transient-demo ok: peak_err_pct={peak_err_pct:.4} energy_err_pct={energy_err_pct:.4} null_drift={null_drift:.3e} -> {dir}"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("transient-demo error: {e}");
+                    ExitCode::from(1)
+                }
             }
-            Err(e) => {
-                eprintln!("transient-demo error: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "kgh-bench" => match run_kgh_bench(path) {
+        }
+        "kgh-bench" => match transient_cli::run_kgh_bench_with_config(path, &prec, &mut backend) {
             Ok((k_c, g_c, h_c)) => {
                 println!(
                     "kgh-bench ok: k={k_c:.4} pcm/K g={g_c:.4} pcm/K h={h_c:.4} pcm/% -> {dir}"
@@ -3022,9 +3263,12 @@ fn dispatch_demo_command(cmd: &str, dir: &str) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        _ => match run_report_assets(path) {
+        _ => match run_report_assets_with_config(path, &prec) {
             Ok(()) => {
-                println!("report-assets exported to {dir}");
+                println!(
+                    "report-assets exported to {dir} (tier={})",
+                    prec.tier.as_str()
+                );
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -3032,6 +3276,43 @@ fn dispatch_demo_command(cmd: &str, dir: &str) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+    }
+}
+
+fn dispatch_m7b_command(args: &[String]) -> ExitCode {
+    let Some(dir) = args.get(2) else {
+        eprintln!("usage: atome-cli m7b-bench <out_dir> [--precision tier] [--fast]");
+        return ExitCode::from(2);
+    };
+    let prec = match parse_demo_prec(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("m7b-bench argument error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut backend = ComputeBackend::Cpu;
+    match sfr_bench_m7b::run_m7b_bench_with_config(Path::new(dir), &prec, &mut backend) {
+        Ok(s) => {
+            println!(
+                "m7b-bench ok: conv_ax_red={:.2}x ecco33_1g={:.2}x/{:.2}x ecco33_2g={:.2}x/{:.2}x spx_nem_k1={:.6} adj_pcm={:.2e} max_dp={:.3}% cusp_worth={:.1}pcm ({:.2}s)",
+                s.min_axial_err_reduction_x,
+                s.ecco33_1g_sweep_red_x,
+                s.ecco33_1g_speedup_x,
+                s.ecco33_2g_sweep_red_x,
+                s.ecco33_2g_speedup_x,
+                s.spx_nem_k_conf1,
+                s.spx_nem_adj_mismatch_pcm,
+                s.spx_max_power_diff_pct,
+                s.cusping_total_worth_pcm,
+                s.wall_time_s
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("m7b-bench error: {e}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -3054,6 +3335,7 @@ pub fn run() -> ExitCode {
 
     let cmd = args[1].as_str();
     match cmd {
+        "m0-m1-verify" => m0_m1_cli::dispatch_m0_m1_verify(&args),
         "inspect-bundle" | "verify-2g-kinf" => {
             let Some(dir) = args.get(2) else {
                 eprintln!("usage: atome-cli {cmd} <bundle_dir>");
@@ -3067,84 +3349,41 @@ pub fn run() -> ExitCode {
                 eprintln!("usage: atome-cli {cmd} <out_dir>");
                 return ExitCode::from(2);
             };
-            dispatch_demo_command(cmd, dir)
+            dispatch_demo_command(cmd, dir, &args)
         }
         "profile" => profile::dispatch_profile_command(&args),
         "emit-core-map" | "spx-bench" | "oecd-sfr-bench" | "phenix-crw-bench" | "m7a-scorecard" => {
             sfr_bench_suite::dispatch_m7a_command(cmd, &args)
         }
-        "m7b-bench" => {
-            let Some(dir) = args.get(2) else {
-                eprintln!("usage: atome-cli m7b-bench <out_dir> [--fast]");
-                return ExitCode::from(2);
-            };
-            let fast = args.iter().skip(3).any(|a| a == "--fast");
-            match run_m7b_bench(Path::new(dir), fast) {
-                Ok(s) => {
-                    println!(
-                        "m7b-bench ok: conv_ax_red={:.2}x ecco33_1g={:.2}x/{:.2}x ecco33_2g={:.2}x/{:.2}x spx_nem_k1={:.6} adj_pcm={:.2e} max_dp={:.3}% cusp_worth={:.1}pcm ({:.2}s)",
-                        s.min_axial_err_reduction_x,
-                        s.ecco33_1g_sweep_red_x,
-                        s.ecco33_1g_speedup_x,
-                        s.ecco33_2g_sweep_red_x,
-                        s.ecco33_2g_speedup_x,
-                        s.spx_nem_k_conf1,
-                        s.spx_nem_adj_mismatch_pcm,
-                        s.spx_max_power_diff_pct,
-                        s.cusping_total_worth_pcm,
-                        s.wall_time_s
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("m7b-bench error: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
+        "m7b-bench" => dispatch_m7b_command(&args),
         "m8a-bench" => sfr_bench_m8a::dispatch_m8a_bench(&args),
         "dump-oracle" => oracle_cli::dispatch_dump_oracle(&args),
-        "cuda-probe" => {
-            #[cfg(feature = "cuda")]
-            return cuda_cli::dispatch_cuda_probe();
-            #[cfg(not(feature = "cuda"))]
-            {
-                eprintln!(
-                    "cuda-probe requires building atome-cli with --no-default-features --features cuda"
-                );
-                ExitCode::from(2)
-            }
-        }
-        "cuda-verify-oracle" => {
-            #[cfg(feature = "cuda")]
-            return cuda_cli::dispatch_cuda_verify_oracle(&args);
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = &args;
-                eprintln!(
-                    "cuda-verify-oracle requires building atome-cli with --no-default-features --features cuda"
-                );
-                ExitCode::from(2)
-            }
-        }
-        "m8b-bench" => {
-            #[cfg(feature = "cuda")]
-            return cuda_cli::dispatch_m8b_bench(&args);
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = &args;
-                eprintln!(
-                    "m8b-bench requires building atome-cli with --no-default-features --features cuda"
-                );
-                ExitCode::from(2)
-            }
-        }
+        "cuda-probe" => dispatch_cuda_only_cmd("cuda-probe", &args),
+        "cuda-verify-oracle" => dispatch_cuda_only_cmd("cuda-verify-oracle", &args),
+        "m8b-bench" => dispatch_cuda_only_cmd("m8b-bench", &args),
+        "report-assets-gpu" => dispatch_cuda_only_cmd("report-assets-gpu", &args),
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench)"
+                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | report-assets-gpu)"
             );
             ExitCode::from(2)
         }
+    }
+}
+
+fn dispatch_cuda_only_cmd(cmd: &str, args: &[String]) -> ExitCode {
+    #[cfg(feature = "cuda")]
+    return match cmd {
+        "cuda-probe" => cuda_cli::dispatch_cuda_probe(),
+        "cuda-verify-oracle" => cuda_cli::dispatch_cuda_verify_oracle(args),
+        "m8b-bench" => cuda_cli::dispatch_m8b_bench(args),
+        _ => report_gpu_cli::dispatch_report_assets_gpu(args),
+    };
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = args;
+        eprintln!("{cmd} requires building atome-cli with --no-default-features --features cuda");
+        ExitCode::from(2)
     }
 }
 

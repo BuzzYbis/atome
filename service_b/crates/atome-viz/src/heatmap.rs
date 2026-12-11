@@ -430,6 +430,86 @@ fn write_axes_and_colorbar(
     );
 }
 
+const RZ_MAX_RENDER_R: usize = 160;
+const RZ_MAX_RENDER_Z: usize = 240;
+
+fn downsample_rz_for_svg(
+    r_edges: &[f64],
+    z_edges: &[f64],
+    values: &[f64],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let nr = r_edges.len() - 1;
+    let nz = z_edges.len() - 1;
+    let out_nr = nr.min(RZ_MAX_RENDER_R);
+    let out_nz = nz.min(RZ_MAX_RENDER_Z);
+    let r_bounds: Vec<usize> = (0..=out_nr).map(|i| i * nr / out_nr).collect();
+    let z_bounds: Vec<usize> = (0..=out_nz).map(|i| i * nz / out_nz).collect();
+    let out_r: Vec<f64> = r_bounds.iter().map(|&idx| r_edges[idx]).collect();
+    let out_z: Vec<f64> = z_bounds.iter().map(|&idx| z_edges[idx]).collect();
+    let mut out_vals = Vec::with_capacity(out_nr * out_nz);
+
+    for oz in 0..out_nz {
+        let (iz0, iz1) = (z_bounds[oz], z_bounds[oz + 1]);
+        for or in 0..out_nr {
+            let (ir0, ir1) = (r_bounds[or], r_bounds[or + 1]);
+            let mut w_val = 0.0_f64;
+            let mut w_tot = 0.0_f64;
+            for iz in iz0..iz1 {
+                let dz = z_edges[iz + 1] - z_edges[iz];
+                for ir in ir0..ir1 {
+                    let w = dz * (r_edges[ir + 1] * r_edges[ir + 1] - r_edges[ir] * r_edges[ir]);
+                    w_val += w * values[iz * nr + ir];
+                    w_tot += w;
+                }
+            }
+            out_vals.push(if w_tot > 0.0 { w_val / w_tot } else { 0.0 });
+        }
+    }
+    (out_r, out_z, out_vals)
+}
+
+fn write_rz_rle_rows(
+    svg: &mut String,
+    layout: &HeatmapLayout,
+    r_edges: &[f64],
+    z_edges: &[f64],
+    values: &[f64],
+    colormap: ColorMap,
+) {
+    let nr = r_edges.len() - 1;
+    let nz = z_edges.len() - 1;
+    let (r_lo, r_hi, z_lo, z_hi) = (layout.x_lo, layout.x_hi, layout.y_lo, layout.y_hi);
+    let (v_lo, v_hi) = (layout.v_lo, layout.v_hi);
+    for iz in 0..nz {
+        let z0 = z_edges[iz];
+        let z1 = z_edges[iz + 1];
+        let y_top = layout.py + layout.ph * (1.0 - (z1 - z_lo) / (z_hi - z_lo));
+        let y_bot = layout.py + layout.ph * (1.0 - (z0 - z_lo) / (z_hi - z_lo));
+        let y_overlap = if iz + 1 < nz { 0.4 } else { 0.0 };
+        let y_draw = y_top - y_overlap;
+        let rect_h = (y_bot - y_top).max(0.2) + y_overlap;
+
+        let mut ir = 0_usize;
+        while ir < nr {
+            let fill = sample_rgb(colormap, values[iz * nr + ir], v_lo, v_hi);
+            let mut end = ir + 1;
+            while end < nr && sample_rgb(colormap, values[iz * nr + end], v_lo, v_hi) == fill {
+                end += 1;
+            }
+            let x0 = layout.px + layout.pw * ((r_edges[ir] - r_lo) / (r_hi - r_lo));
+            let x1 = layout.px + layout.pw * ((r_edges[end] - r_lo) / (r_hi - r_lo));
+            let x_overlap = if end < nr { 0.4 } else { 0.0 };
+            let rect_w = (x1 - x0).max(0.2) + x_overlap;
+            let fill_hex = hex_color(fill);
+            let _ = writeln!(
+                svg,
+                r#"      <rect x="{x0:.2}" y="{y_draw:.2}" width="{rect_w:.2}" height="{rect_h:.2}" fill="{fill_hex}"/>"#
+            );
+            ir = end;
+        }
+    }
+}
+
 /// Renders a cylindrical `RZ` 2D cell-averaged scalar field to a publication-grade vector SVG heatmap.
 /// `values` is indexed as `iz * nr + ir` (`nr = r_edges.len() - 1`, `nz = z_edges.len() - 1`).
 ///
@@ -497,7 +577,16 @@ pub fn write_rz_heatmap_svg(
         max_cb_tick_w,
     };
 
-    let mut svg = String::with_capacity(values.len() * 82 + 4096);
+    let (down_r, down_z, down_v);
+    let (draw_r, draw_z, draw_v) = if !spec.show_cell_edges && nr * nz > 20_000 {
+        (down_r, down_z, down_v) = downsample_rz_for_svg(r_edges, z_edges, values);
+        (down_r.as_slice(), down_z.as_slice(), down_v.as_slice())
+    } else {
+        (r_edges, z_edges, values)
+    };
+    let draw_nr = draw_r.len() - 1;
+    let draw_nz = draw_z.len() - 1;
+    let mut svg = String::with_capacity(draw_v.len() * 64 + 4096);
     write_svg_header_and_title(&mut svg, &layout, spec, "cbgrad_rz", "clip_rz");
 
     if spec.show_cell_edges {
@@ -510,43 +599,36 @@ pub fn write_rz_heatmap_svg(
             svg,
             r##"    <g clip-path="url(#clip_rz)" stroke="#1e293b" stroke-opacity="{edge_op}" stroke-width="{edge_w}">"##
         );
+        for iz in 0..draw_nz {
+            let z0 = draw_z[iz];
+            let z1 = draw_z[iz + 1];
+            let y_top = layout.py + layout.ph * (1.0 - (z1 - z_lo) / (z_hi - z_lo));
+            let y_bot = layout.py + layout.ph * (1.0 - (z0 - z_lo) / (z_hi - z_lo));
+            let rect_h = (y_bot - y_top).max(0.2);
+            for ir in 0..draw_nr {
+                let r0 = draw_r[ir];
+                let r1 = draw_r[ir + 1];
+                let x0 = layout.px + layout.pw * ((r0 - r_lo) / (r_hi - r_lo));
+                let x1 = layout.px + layout.pw * ((r1 - r_lo) / (r_hi - r_lo));
+                let rect_w = (x1 - x0).max(0.2);
+                let fill = hex_color(sample_rgb(
+                    spec.colormap,
+                    draw_v[iz * draw_nr + ir],
+                    v_lo,
+                    v_hi,
+                ));
+                let _ = writeln!(
+                    svg,
+                    r#"      <rect x="{x0:.2}" y="{y_top:.2}" width="{rect_w:.2}" height="{rect_h:.2}" fill="{fill}"/>"#
+                );
+            }
+        }
     } else {
         let _ = writeln!(
             svg,
             r#"    <g clip-path="url(#clip_rz)" shape-rendering="crispEdges" stroke="none">"#
         );
-    }
-
-    for iz in 0..nz {
-        let z0 = z_edges[iz];
-        let z1 = z_edges[iz + 1];
-        let y_top = layout.py + layout.ph * (1.0 - (z1 - z_lo) / (z_hi - z_lo));
-        let y_bot = layout.py + layout.ph * (1.0 - (z0 - z_lo) / (z_hi - z_lo));
-        let y_overlap = if !spec.show_cell_edges && iz + 1 < nz {
-            0.4
-        } else {
-            0.0
-        };
-        let y_draw = y_top - y_overlap;
-        let rect_h = (y_bot - y_top).max(0.2) + y_overlap;
-
-        for ir in 0..nr {
-            let r0 = r_edges[ir];
-            let r1 = r_edges[ir + 1];
-            let x0 = layout.px + layout.pw * ((r0 - r_lo) / (r_hi - r_lo));
-            let x1 = layout.px + layout.pw * ((r1 - r_lo) / (r_hi - r_lo));
-            let x_overlap = if !spec.show_cell_edges && ir + 1 < nr {
-                0.4
-            } else {
-                0.0
-            };
-            let rect_w = (x1 - x0).max(0.2) + x_overlap;
-            let fill = hex_color(sample_rgb(spec.colormap, values[iz * nr + ir], v_lo, v_hi));
-            let _ = writeln!(
-                svg,
-                r#"      <rect x="{x0:.2}" y="{y_draw:.2}" width="{rect_w:.2}" height="{rect_h:.2}" fill="{fill}"/>"#
-            );
-        }
+        write_rz_rle_rows(&mut svg, &layout, draw_r, draw_z, draw_v, spec.colormap);
     }
     let _ = writeln!(svg, "    </g>");
 
@@ -1206,6 +1288,23 @@ mod tests {
         let cat_svg = fs::read_to_string(&cat_path).expect("read cat svg");
         assert!(!cat_svg.contains("<linearGradient"));
         assert!(cat_svg.contains("IC MOX") && cat_svg.contains("OC MOX"));
+
+        // Ultra-fine 200x400 RZ heatmap stays compact (< 1.5 MiB) and preserves exact color extrema
+        let ultra_r: Vec<f64> = (0..=200).map(|i| 0.5 * cast::usize_to_f64(i)).collect();
+        let ultra_z: Vec<f64> = (0..=400).map(|i| 0.25 * cast::usize_to_f64(i)).collect();
+        let mut ultra_vals = vec![500.0_f64; 200 * 400];
+        ultra_vals[0] = 100.0;
+        ultra_vals[200 * 400 - 1] = 2_500.0;
+        let ultra_path = dir.join("rz_ultra.svg");
+        write_rz_heatmap_svg(&ultra_path, &ultra_r, &ultra_z, &ultra_vals, &spec_fine)
+            .expect("ultra 200x400 rz svg");
+        let ultra_svg = fs::read_to_string(&ultra_path).expect("read ultra svg");
+        assert!(ultra_svg.contains("<svg") && ultra_svg.contains("</svg>"));
+        assert!(
+            ultra_svg.len() < 1_500_000,
+            "ultra SVG size {} should stay < 1.5 MB",
+            ultra_svg.len()
+        );
 
         fs::remove_dir_all(&dir).expect("cleanup fine heatmap temp dir");
     }

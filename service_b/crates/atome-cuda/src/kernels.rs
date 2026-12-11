@@ -58,6 +58,24 @@ pub struct GpuKernelLibrary {
     pub sp3_vec_scale_f64: cudarc::driver::CudaFunction,
     /// Deterministic shared-memory block partial dot product `block_partials[bid]`.
     pub sp3_vec_dot_partial_f64: cudarc::driver::CudaFunction,
+    /// Fused 2x2 BSR `SpMV` + `<x, A x>` block partial dot product.
+    pub sp3_bsr2x2_spmv_and_dot_f64: cudarc::driver::CudaFunction,
+    /// Fused PCG primal & residual update (`x += alpha * p; r -= alpha * ap`).
+    pub sp3_pcg_update_xr_f64: cudarc::driver::CudaFunction,
+    /// Fused FP32 2x2 block-diagonal precond + dual `<r,r>` and `<r,z>` block partial dots.
+    pub sp3_precond_and_dots_f32_f64: cudarc::driver::CudaFunction,
+    /// Initializes device scalar state `[rr, rz_cur, rz_prev, pap, alpha, beta, active_iters, done_flag]`.
+    pub sp3_pcg_init_scalars_f64: cudarc::driver::CudaFunction,
+    /// Fused 2x2 BSR `SpMV` + `<x, A x>` block partial dot product guarded by device `done_flag`.
+    pub sp3_bsr2x2_spmv_and_dot_dev_f64: cudarc::driver::CudaFunction,
+    /// Reduces `<p, A p>` partials on device and updates `alpha` and `active_iters` (no host sync).
+    pub sp3_pcg_finalize_alpha_f64: cudarc::driver::CudaFunction,
+    /// Fused `x += alpha p`, `r -= alpha ap`, `f32` precond `z`, and `<r,r>`/`<r,z>` partials on device.
+    pub sp3_pcg_xr_precond_dots_dev_f32_f64: cudarc::driver::CudaFunction,
+    /// Reduces `<r,r>` and `<r,z>` partials on device and updates `beta` or `done_flag` (no host sync).
+    pub sp3_pcg_finalize_beta_f64: cudarc::driver::CudaFunction,
+    /// Updates `p = z + beta p` guarded by device `done_flag`.
+    pub sp3_pcg_update_p_dev_f64: cudarc::driver::CudaFunction,
     /// Core-wide 117,493-pin power reconstruction kernel.
     pub sp3_reconstruct_pins_f64: cudarc::driver::CudaFunction,
     /// Chunked batched `CRAM-16` `IPF` depletion kernel.
@@ -66,6 +84,12 @@ pub struct GpuKernelLibrary {
     pub subchannel_axial_march_block_f64: cudarc::driver::CudaFunction,
     /// Per-pin radial `TDMA` + Picard conduction kernel (1 thread / physical pin).
     pub subchannel_pin_tdma_f64: cudarc::driver::CudaFunction,
+    /// Total time spent compiling/loading NVRTC PTX modules during initialization `[s]`.
+    pub nvrtc_init_s: f64,
+    /// Number of NVRTC modules served from SHA-256 disk PTX cache.
+    pub ptx_cache_hits: usize,
+    /// Number of NVRTC modules freshly compiled on cache miss.
+    pub ptx_cache_misses: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -74,11 +98,13 @@ fn compile_and_load_module(
     cache: &crate::PtxDiskCache,
     name: &str,
     src: &str,
-) -> Result<std::sync::Arc<cudarc::driver::CudaModule>, SolverErr> {
-    let ptx_src = cache.compile_or_load_ptx(rt.info.arch, name, src, &[])?;
-    rt.context()
+) -> Result<(std::sync::Arc<cudarc::driver::CudaModule>, bool), SolverErr> {
+    let (ptx_src, cache_hit) = cache.compile_or_load_ptx_with_hit(rt.info.arch, name, src, &[])?;
+    let module = rt
+        .context()
         .load_module(cudarc::nvrtc::Ptx::from_src(ptx_src))
-        .map_err(|e| SolverErr::InvalidInput(format!("load CUDA module {name}: {e:?}")))
+        .map_err(|e| SolverErr::InvalidInput(format!("load CUDA module {name}: {e:?}")))?;
+    Ok((module, cache_hit))
 }
 
 #[cfg(feature = "cuda")]
@@ -103,21 +129,49 @@ impl GpuKernelLibrary {
         rt: &crate::context::CudaRuntime,
         cache: &crate::PtxDiskCache,
     ) -> Result<Self, SolverErr> {
-        let m_sp3 = compile_and_load_module(rt, cache, "sp3_bsr_kernels", SP3_BSR_KERNEL_SRC)?;
-        let m_cram =
+        let t_init = std::time::Instant::now();
+        let (m_sp3, h_sp3) =
+            compile_and_load_module(rt, cache, "sp3_bsr_kernels", SP3_BSR_KERNEL_SRC)?;
+        let (m_cram, h_cram) =
             compile_and_load_module(rt, cache, "cram16_batched", CRAM16_BATCHED_KERNEL_SRC)?;
-        let m_sub = compile_and_load_module(rt, cache, "subchannel_th", SUBCHANNEL_TH_KERNEL_SRC)?;
-        Ok(Self {
+        let (m_sub, h_sub) =
+            compile_and_load_module(rt, cache, "subchannel_th", SUBCHANNEL_TH_KERNEL_SRC)?;
+        let mut hits = 0_usize;
+        let mut misses = 0_usize;
+        for hit in [h_sp3, h_cram, h_sub] {
+            if hit {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+        }
+        let lib = Self {
             sp3_bsr2x2_spmv_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_f64")?,
             sp3_bsr2x2_diag_precond_f32_f64: load_fn(&m_sp3, "sp3_bsr2x2_diag_precond_f32_f64")?,
             sp3_vec_axpy_f64: load_fn(&m_sp3, "sp3_vec_axpy_f64")?,
             sp3_vec_xpby_f64: load_fn(&m_sp3, "sp3_vec_xpby_f64")?,
             sp3_vec_scale_f64: load_fn(&m_sp3, "sp3_vec_scale_f64")?,
             sp3_vec_dot_partial_f64: load_fn(&m_sp3, "sp3_vec_dot_partial_f64")?,
+            sp3_bsr2x2_spmv_and_dot_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_and_dot_f64")?,
+            sp3_pcg_update_xr_f64: load_fn(&m_sp3, "sp3_pcg_update_xr_f64")?,
+            sp3_precond_and_dots_f32_f64: load_fn(&m_sp3, "sp3_precond_and_dots_f32_f64")?,
+            sp3_pcg_init_scalars_f64: load_fn(&m_sp3, "sp3_pcg_init_scalars_f64")?,
+            sp3_bsr2x2_spmv_and_dot_dev_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_and_dot_dev_f64")?,
+            sp3_pcg_finalize_alpha_f64: load_fn(&m_sp3, "sp3_pcg_finalize_alpha_f64")?,
+            sp3_pcg_xr_precond_dots_dev_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_xr_precond_dots_dev_f32_f64",
+            )?,
+            sp3_pcg_finalize_beta_f64: load_fn(&m_sp3, "sp3_pcg_finalize_beta_f64")?,
+            sp3_pcg_update_p_dev_f64: load_fn(&m_sp3, "sp3_pcg_update_p_dev_f64")?,
             sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
             subchannel_axial_march_block_f64: load_fn(&m_sub, "subchannel_axial_march_block_f64")?,
             subchannel_pin_tdma_f64: load_fn(&m_sub, "subchannel_pin_tdma_f64")?,
-        })
+            nvrtc_init_s: t_init.elapsed().as_secs_f64(),
+            ptx_cache_hits: hits,
+            ptx_cache_misses: misses,
+        };
+        Ok(lib)
     }
 }

@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# One-command self-contained Google Colab GPU runner for Atome (L4 / G4 Blackwell / H100).
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/colab <l4|g4|h100|auto> [options]
+
+Arguments:
+  l4|g4|h100|auto   Target GPU slot (aliases: ada->l4, blackwell->g4, hopper->h100)
+
+Options:
+  --precision <tier>   fast | standard | fine | ultra | extreme (default: ultra)
+  --mode <mode>        full (M0-M8b suite + M8b) | m8b-only (default: full)
+  --bundle <dir>       Optional external Schema v1.5 NuclearDataBundle directory
+  --refresh-oracle     Force regeneration of export/cpu_oracle fixtures
+  --skip-pull          Skip git pull --ff-only if repository already exists
+  --skip-pdf           Skip compiling export/main_result_gpu.pdf even if typst exists
+  --allow-mismatch     Allow GPU slot override even if nvidia-smi compute_cap differs
+  --dry-run            Print commands without executing them
+  -h, --help           Show this help message
+EOF
+}
+
+if [[ $# -eq 0 ]]; then
+  usage >&2
+  exit 2
+fi
+
+GPU_RAW=""
+PRECISION="ultra"
+MODE="full"
+BUNDLE_DIR=""
+REFRESH_ORACLE=0
+SKIP_PULL=0
+SKIP_PDF=0
+ALLOW_MISMATCH=0
+DRY_RUN=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --precision)
+      [[ $# -ge 2 ]] || { echo "error: --precision requires a value" >&2; exit 2; }
+      PRECISION="$2"
+      shift 2
+      ;;
+    --mode)
+      [[ $# -ge 2 ]] || { echo "error: --mode requires full|m8b-only" >&2; exit 2; }
+      MODE="$2"
+      shift 2
+      ;;
+    --bundle)
+      [[ $# -ge 2 ]] || { echo "error: --bundle requires a path" >&2; exit 2; }
+      BUNDLE_DIR="$2"
+      shift 2
+      ;;
+    --refresh-oracle)
+      REFRESH_ORACLE=1
+      shift
+      ;;
+    --skip-pull)
+      SKIP_PULL=1
+      shift
+      ;;
+    --skip-pdf)
+      SKIP_PDF=1
+      shift
+      ;;
+    --allow-mismatch)
+      ALLOW_MISMATCH=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -*)
+      echo "error: unknown flag '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -z "${GPU_RAW}" ]]; then
+        GPU_RAW="$1"
+        shift
+      else
+        echo "error: unexpected positional argument '$1'" >&2
+        usage >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
+  l4|ada) GPU_PARAM="l4" ;;
+  g4|blackwell|rtx) GPU_PARAM="g4" ;;
+  h100|hopper) GPU_PARAM="h100" ;;
+  auto) GPU_PARAM="auto" ;;
+  *)
+    echo "error: invalid GPU parameter '${GPU_RAW}' (expected l4 | g4 | h100 | auto)" >&2
+    exit 2
+    ;;
+esac
+
+case "${MODE}" in
+  full|m8b-only) ;;
+  *)
+    echo "error: invalid --mode '${MODE}' (expected full | m8b-only)" >&2
+    exit 2
+    ;;
+esac
+
+run_cmd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/../Makefile" && -f "${SCRIPT_DIR}/../service_b/Cargo.toml" ]]; then
+  ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+elif [[ -f "${PWD}/Makefile" && -f "${PWD}/service_b/Cargo.toml" ]]; then
+  ROOT_DIR="${PWD}"
+else
+  ROOT_DIR="${ATOME_REPO_DIR:-/content/atome}"
+fi
+
+if [[ -d "/content/drive/MyDrive" ]]; then
+  CACHE_BASE="${ATOME_CACHE_DIR:-/content/drive/MyDrive/atome_cache}"
+  EXPORT_DEST="${ATOME_EXPORT_DIR:-/content/drive/MyDrive/atome_exports}"
+else
+  CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
+  EXPORT_DEST=""
+fi
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CACHE_BASE}/cargo_target}"
+export SCCACHE_DIR="${SCCACHE_DIR:-${CACHE_BASE}/sccache}"
+export ATOME_PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR:-${CACHE_BASE}/ptx_cache}"
+export PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR}"
+export ORACLE_DIR="${ORACLE_DIR:-${CACHE_BASE}/cpu_oracle}"
+export PATH="${CACHE_BASE}/bin:${HOME}/.cargo/bin:${PATH}"
+
+if [[ ! -d "${ROOT_DIR}/.git" ]]; then
+  echo "[atome-colab] cloning repository into ${ROOT_DIR}"
+  run_cmd git clone https://github.com/BuzzYbis/atome.git "${ROOT_DIR}"
+elif [[ "${SKIP_PULL}" -eq 0 ]]; then
+  if git -C "${ROOT_DIR}" diff --quiet && git -C "${ROOT_DIR}" diff --cached --quiet; then
+    echo "[atome-colab] updating clean repository in ${ROOT_DIR}"
+    run_cmd git -C "${ROOT_DIR}" pull --ff-only || true
+  else
+    echo "[atome-colab] local changes detected; skipping git pull"
+  fi
+fi
+
+DETECTED_NAME=""
+DETECTED_CC=""
+if command -v nvidia-smi >/dev/null 2>&1; then
+  FIRST_GPU="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader | head -n 1 || true)"
+  DETECTED_NAME="$(printf '%s' "${FIRST_GPU}" | cut -d',' -f1 | sed 's/^ *//;s/ *$//')"
+  DETECTED_CC="$(printf '%s' "${FIRST_GPU}" | cut -d',' -f2 | tr -d '[:space:]')"
+fi
+
+resolve_slot_from_cc() {
+  local cc="$1"
+  case "${cc}" in
+    12.*) echo "g4" ;;
+    9.*) echo "h100" ;;
+    8.9) echo "l4" ;;
+    *) return 1 ;;
+  esac
+}
+
+if [[ "${GPU_PARAM}" == "auto" ]]; then
+  if [[ -n "${DETECTED_CC}" ]]; then
+    if ! GPU_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
+      echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass l4|g4|h100 explicitly with --allow-mismatch" >&2
+      exit 1
+    fi
+  elif [[ "${DRY_RUN}" -eq 1 ]]; then
+    GPU_SLOT="g4"
+    echo "[atome-colab] dry-run without nvidia-smi: previewing slot 'g4' for 'auto'"
+  else
+    echo "error: nvidia-smi not found; cannot auto-detect GPU slot" >&2
+    exit 1
+  fi
+else
+  GPU_SLOT="${GPU_PARAM}"
+  if [[ -n "${DETECTED_CC}" ]] && EXPECTED_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
+    if [[ "${EXPECTED_SLOT}" != "${GPU_SLOT}" && "${ALLOW_MISMATCH}" -eq 0 ]]; then
+      echo "error: attached GPU '${DETECTED_NAME}' (${DETECTED_CC} -> ${EXPECTED_SLOT}) mismatches requested slot '${GPU_SLOT}'. Pass --allow-mismatch to override." >&2
+      exit 1
+    fi
+  fi
+fi
+
+echo "[atome-colab] repo=${ROOT_DIR}"
+echo "[atome-colab] gpu_slot=${GPU_SLOT} detected='${DETECTED_NAME:-none} (${DETECTED_CC:-n/a})' precision=${PRECISION} mode=${MODE}"
+echo "[atome-colab] cache=${CACHE_BASE} oracle=${ORACLE_DIR} ptx=${ATOME_PTX_CACHE_DIR}"
+
+run_cmd mkdir -p "${CARGO_TARGET_DIR}" "${SCCACHE_DIR}" "${ATOME_PTX_CACHE_DIR}" "${ORACLE_DIR}"
+
+BOOTSTRAP_ARGS=()
+[[ "${DRY_RUN}" -eq 1 ]] && BOOTSTRAP_ARGS+=(--dry-run)
+"${ROOT_DIR}/scripts/blackwell_bootstrap.sh" ${BOOTSTRAP_ARGS[@]+"${BOOTSTRAP_ARGS[@]}"}
+
+if [[ "${DRY_RUN}" -eq 0 && -f "${HOME}/.cargo/env" ]]; then
+  # shellcheck disable=SC1091
+  source "${HOME}/.cargo/env"
+fi
+export PATH="${CACHE_BASE}/bin:${HOME}/.cargo/bin:${PATH}"
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if ! pkg-config --exists hdf5 >/dev/null 2>&1; then
+    if [[ -f "/usr/include/hdf5/serial/hdf5.h" ]]; then
+      export CPATH="/usr/include/hdf5/serial${CPATH:+:${CPATH}}"
+      export LIBRARY_PATH="/usr/lib/x86_64-linux-gnu/hdf5/serial${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+      echo "[atome-colab] exported Ubuntu serial HDF5 CPATH/LIBRARY_PATH fallback"
+    fi
+  fi
+fi
+
+MAKE_EXTRA=()
+[[ -n "${BUNDLE_DIR}" ]] && MAKE_EXTRA+=("BUNDLE=${BUNDLE_DIR}")
+
+run_cmd make -C "${ROOT_DIR}" release-cuda
+run_cmd make -C "${ROOT_DIR}" core-map "CLI_FEATURES=--no-default-features --features cuda"
+run_cmd make -C "${ROOT_DIR}" cuda-probe
+
+ORACLE_STAMP="${ORACLE_DIR}/.atome_oracle_v2_1e12"
+if [[ "${REFRESH_ORACLE}" -eq 1 || ! -f "${ORACLE_DIR}/manifest.json" || ! -f "${ORACLE_STAMP}" ]]; then
+  echo "[atome-colab] generating tightened SHA-256 CPU-oracle parity fixtures in ${ORACLE_DIR}"
+  run_cmd make -C "${ROOT_DIR}" dump-oracle "ORACLE_DIR=${ORACLE_DIR}" "CLI_FEATURES=--no-default-features --features cuda"
+  run_cmd touch "${ORACLE_STAMP}"
+else
+  echo "[atome-colab] reusing existing v2 CPU-oracle fixtures in ${ORACLE_DIR}"
+fi
+
+run_cmd make -C "${ROOT_DIR}" cuda-verify-oracle "ORACLE_DIR=${ORACLE_DIR}" "OUT_DIR=${CACHE_BASE}/m8b_runs/${GPU_SLOT}" ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+
+if [[ "${MODE}" == "full" ]]; then
+  run_cmd make -C "${ROOT_DIR}" report-assets-gpu \
+    "GPU_SLOT=${GPU_SLOT}" \
+    "GPU_PRECISION=${PRECISION}" \
+    "ORACLE_DIR=${ORACLE_DIR}" \
+    ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+else
+  STAGE_OUT="${CACHE_BASE}/m8b_runs/${GPU_SLOT}"
+  SLOT_DIR="${ROOT_DIR}/docs/results_gpu/${GPU_SLOT}"
+  run_cmd make -C "${ROOT_DIR}" m8b-bench \
+    "OUT_DIR=${STAGE_OUT}" \
+    "GPU_PRECISION=${PRECISION}" \
+    "ORACLE_DIR=${ORACLE_DIR}" \
+    FULL_117K=1 \
+    ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+  run_cmd mkdir -p "${SLOT_DIR}"
+  run_cmd cp -R "${STAGE_OUT}/m8b_bench/." "${SLOT_DIR}/"
+fi
+
+run_cmd make -C "${ROOT_DIR}" pack-gpu-results "GPU_SLOT=${GPU_SLOT}"
+
+BUILT_PDF=0
+if [[ "${SKIP_PDF}" -eq 0 ]]; then
+  if command -v typst >/dev/null 2>&1 || [[ "${DRY_RUN}" -eq 1 ]]; then
+    run_cmd make -C "${ROOT_DIR}" docs-gpu
+    BUILT_PDF=1
+  else
+    echo "[atome-colab] typst not found on PATH; skipping PDF compile (macOS can compile from archive)"
+  fi
+fi
+
+ARCHIVE_SRC="${ROOT_DIR}/export/atome_gpu_${GPU_SLOT}.tar.gz"
+PDF_SRC="${ROOT_DIR}/export/main_result_gpu.pdf"
+if [[ -n "${EXPORT_DEST}" ]]; then
+  run_cmd mkdir -p "${EXPORT_DEST}"
+  run_cmd cp "${ARCHIVE_SRC}" "${EXPORT_DEST}/"
+  if [[ "${BUILT_PDF}" -eq 1 ]]; then
+    run_cmd cp "${PDF_SRC}" "${EXPORT_DEST}/main_result_gpu_${GPU_SLOT}.pdf"
+  fi
+  echo "[atome-colab] copied artifacts to Google Drive: ${EXPORT_DEST}/"
+fi
+
+cat <<EOF
+
+[atome-colab] COMPLETE (slot=${GPU_SLOT}, precision=${PRECISION}, mode=${MODE}).
+  Archive: ${ARCHIVE_SRC}
+  Unpack locally on Mac:
+    tar -xzf atome_gpu_${GPU_SLOT}.tar.gz -C docs/results_gpu && make docs-gpu
+EOF

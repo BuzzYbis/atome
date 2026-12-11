@@ -1,0 +1,568 @@
+//! Feature-isolated compute backend abstraction (`ComputeBackend::Cpu` vs. `--features cuda`)
+//! unifying SP3 within-group solves, `1G`/`2G` `odCMFD` sweeps, pin reconstruction, CRAM-16 batch
+//! checks, and 18-column `run_meta.csv` GPU telemetry across Milestones M0–M8b.
+
+use std::path::Path;
+use std::time::Duration;
+#[cfg(feature = "cuda")]
+use std::time::Instant;
+
+use atome_data::{Bsr2x2MatrixF64, EigenTol, FluxVec, MacroXsField};
+use atome_kernel::cast::usize_to_f64;
+use atome_mesh::GeometryEngine;
+use atome_neutronics::{
+    Block2x2Precond, CmfdConfig, CmfdEigenSolution, EigenConfig, FvmNeutronicsSolver,
+    MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode, solve_adjoint_cmfd,
+    solve_eigenvalue_cmfd, solve_sp3_pcg_precond,
+};
+use atome_viz::telemetry::write_run_metadata_csv;
+
+use crate::detect_host_hardware;
+
+#[cfg(feature = "cuda")]
+use atome_cuda::{
+    CudaRuntime, GpuCram16Engine, GpuKernelLibrary, GpuSp3Solver, GpuTelemetrySample, PtxDiskCache,
+    apply_gpu_telemetry_to_metadata, cram_chunk_zones,
+};
+#[cfg(feature = "cuda")]
+use atome_depletion::{CramConfig, CramForm, CramOrder, cram_expm_vec};
+#[cfg(feature = "cuda")]
+use atome_kernel::cast::usize_to_u32;
+
+/// Active CUDA runtime, compiled NVRTC kernel bundle, and per-stage / suite telemetry state.
+#[cfg(feature = "cuda")]
+pub(crate) struct CudaBackendCtx {
+    pub(crate) rt: CudaRuntime,
+    pub(crate) lib: GpuKernelLibrary,
+    stage_bytes: usize,
+    stage_peak_vram_bytes: usize,
+    stage_power_start_w: Option<f64>,
+    stage_start: Instant,
+    pub(crate) suite_peak_vram_bytes: usize,
+    pub(crate) suite_total_bytes: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaBackendCtx {
+    pub(crate) fn init(ordinal: usize, ptx_cache_dir: &Path) -> Result<Self, String> {
+        let rt = CudaRuntime::try_init(ordinal).map_err(|e| format!("CUDA init: {e:?}"))?;
+        let cache = PtxDiskCache::new(ptx_cache_dir);
+        let lib = GpuKernelLibrary::compile_and_load(&rt, &cache)
+            .map_err(|e| format!("NVRTC kernel compile/load: {e:?}"))?;
+        let mut ctx = Self {
+            rt,
+            lib,
+            stage_bytes: 0,
+            stage_peak_vram_bytes: 0,
+            stage_power_start_w: None,
+            stage_start: Instant::now(),
+            suite_peak_vram_bytes: 0,
+            suite_total_bytes: 0,
+        };
+        ctx.sample_vram();
+        Ok(ctx)
+    }
+
+    fn sample_vram(&mut self) {
+        if let Ok((free, total)) = self.rt.context().mem_get_info() {
+            let used = total.saturating_sub(free);
+            if used > self.stage_peak_vram_bytes {
+                self.stage_peak_vram_bytes = used;
+            }
+            if used > self.suite_peak_vram_bytes {
+                self.suite_peak_vram_bytes = used;
+            }
+        }
+    }
+
+    pub(crate) fn record_bytes(&mut self, bytes: usize) {
+        self.stage_bytes = self.stage_bytes.saturating_add(bytes);
+        self.suite_total_bytes = self.suite_total_bytes.saturating_add(bytes);
+        self.sample_vram();
+    }
+
+    pub(crate) fn reset_stage(&mut self) {
+        self.stage_bytes = 0;
+        self.stage_peak_vram_bytes = 0;
+        self.stage_start = Instant::now();
+        let (_, p0) =
+            atome_cuda::telemetry::query_nvidia_smi_driver_and_power(self.rt.info.ordinal);
+        self.stage_power_start_w = p0;
+        self.sample_vram();
+    }
+
+    pub(crate) fn nvrtc_telemetry(&self) -> (f64, usize, usize) {
+        (
+            self.lib.nvrtc_init_s,
+            self.lib.ptx_cache_hits,
+            self.lib.ptx_cache_misses,
+        )
+    }
+
+    pub(crate) fn finish_stage_sample(
+        &mut self,
+        dk_pcm: Option<f64>,
+        pin_rel: Option<f64>,
+    ) -> GpuTelemetrySample {
+        let dt_s = self.stage_start.elapsed().as_secs_f64().max(1.0e-6);
+        let bytes = self.stage_bytes;
+        self.finish_stage_sample_with_window(dt_s, bytes, dk_pcm, pin_rel)
+    }
+
+    pub(crate) fn finish_stage_sample_with_window(
+        &mut self,
+        window_s: f64,
+        bytes_moved: usize,
+        dk_pcm: Option<f64>,
+        pin_rel: Option<f64>,
+    ) -> GpuTelemetrySample {
+        self.sample_vram();
+        let dt_s = window_s.max(1.0e-6);
+        let (drv_end, p_end) =
+            atome_cuda::telemetry::query_nvidia_smi_driver_and_power(self.rt.info.ordinal);
+        let energy_joules = match (self.stage_power_start_w, p_end) {
+            (Some(a), Some(b)) => Some(f64::midpoint(a, b) * dt_s),
+            (Some(a), None) | (None, Some(a)) => Some(a * dt_s),
+            (None, None) => None,
+        };
+        let peak_vram_mib = usize_to_f64(self.stage_peak_vram_bytes) / (1024.0 * 1024.0);
+        let gddr_bw_gbps = (usize_to_f64(bytes_moved) / 1.0e9) / dt_s;
+        GpuTelemetrySample {
+            gpu_model: self.rt.info.name.clone(),
+            compute_backend: "CUDA (cudarc + cached BSR + f32 PCG + odCMFD + NVRTC)".to_owned(),
+            gpu_arch: self.rt.info.arch.sm_tag(),
+            driver_version: drv_end.unwrap_or_else(|| self.rt.info.driver_version.clone()),
+            cuda_version: self.rt.info.cuda_version.clone(),
+            ecc_enabled: self.rt.info.ecc_enabled,
+            peak_vram_mib,
+            gddr_bw_gbps,
+            energy_joules,
+            oracle_dk_eff_pcm: dk_pcm,
+            oracle_pin_rel_err: pin_rel,
+        }
+    }
+}
+
+/// Execution backend selector shared by all M0–M8b CLI drivers.
+#[cfg_attr(
+    feature = "cuda",
+    allow(
+        clippy::large_enum_variant,
+        reason = "only one ComputeBackend exists per CLI invocation"
+    )
+)]
+pub(crate) enum ComputeBackend {
+    /// Pure-Rust multi-threaded CPU solver backend.
+    Cpu,
+    /// Isolated NVIDIA CUDA backend (`--features cuda`).
+    #[cfg(feature = "cuda")]
+    Cuda(CudaBackendCtx),
+}
+
+#[allow(
+    clippy::unused_self,
+    reason = "CUDA builds mutate self.rt/telemetry under --features cuda while CPU builds ignore self"
+)]
+impl ComputeBackend {
+    /// Returns `true` when executing on the CUDA backend.
+    #[must_use]
+    pub(crate) const fn is_cuda(&self) -> bool {
+        match self {
+            Self::Cpu => false,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => true,
+        }
+    }
+
+    /// Returns the CPU assembly preconditioner (`BlockJacobi` on CUDA avoids wasted `IC(0)` work).
+    #[must_use]
+    pub(crate) const fn precond_kind(&self) -> PrecondKind {
+        if self.is_cuda() {
+            PrecondKind::BlockJacobi
+        } else {
+            PrecondKind::Ic0
+        }
+    }
+
+    /// Starts per-stage GPU telemetry counters (no-op on CPU).
+    pub(crate) fn begin_stage(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            ctx.reset_stage();
+        }
+    }
+
+    /// Captures finished GPU stage metrics `(peak_vram_mib, gddr_bw_gbps, energy_joules)` when on CUDA.
+    #[cfg_attr(
+        not(feature = "cuda"),
+        allow(
+            dead_code,
+            reason = "queried by report-assets-gpu under --features cuda"
+        )
+    )]
+    pub(crate) fn snapshot_stage_metrics(&mut self) -> (Option<f64>, Option<f64>, Option<f64>) {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            let s = ctx.finish_stage_sample(None, None);
+            return (Some(s.peak_vram_mib), Some(s.gddr_bw_gbps), s.energy_joules);
+        }
+        (None, None, None)
+    }
+
+    /// Writes `run_meta.csv` for `sim_name`, attaching full 18-column GPU telemetry when on CUDA.
+    ///
+    /// # Errors
+    /// Returns an error string if writing `run_meta.csv` fails.
+    pub(crate) fn write_stage_run_meta(
+        &mut self,
+        path: &Path,
+        sim_name: &str,
+        solve_dur: Duration,
+        oracle_dk_pcm: Option<f64>,
+        oracle_pin_rel: Option<f64>,
+    ) -> Result<(), String> {
+        let hw = detect_host_hardware();
+        #[cfg(feature = "cuda")]
+        let mut row = hw.to_metadata_row(sim_name, solve_dur);
+        #[cfg(not(feature = "cuda"))]
+        let row = hw.to_metadata_row(sim_name, solve_dur);
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            let sample = ctx.finish_stage_sample(oracle_dk_pcm, oracle_pin_rel);
+            apply_gpu_telemetry_to_metadata(&mut row, &sample);
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (oracle_dk_pcm, oracle_pin_rel);
+        write_run_metadata_csv(path, &row).map_err(|e| format!("write run_meta.csv: {e}"))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn write_run_meta_with_sample(
+        path: &Path,
+        sim_name: &str,
+        solve_dur: Duration,
+        sample: &GpuTelemetrySample,
+    ) -> Result<(), String> {
+        let hw = detect_host_hardware();
+        let mut row = hw.to_metadata_row(sim_name, solve_dur);
+        apply_gpu_telemetry_to_metadata(&mut row, sample);
+        write_run_metadata_csv(path, &row).map_err(|e| format!("write run_meta.csv: {e}"))
+    }
+
+    /// Solves a single-group fixed-source `SP3` system `A x = rhs`.
+    ///
+    /// # Errors
+    /// Returns an error string on operator/vector mismatch or solver failure.
+    pub(crate) fn solve_fixed_source_sp3(
+        &mut self,
+        bsr: &Bsr2x2MatrixF64,
+        rhs: &[f64],
+        tol: f64,
+        max_iters: usize,
+    ) -> Result<Vec<f64>, String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let (sol, _iters, bytes) = sp3
+                .solve_fixed_source_bsr_gpu(bsr, rhs, tol, max_iters)
+                .map_err(|e| format!("gpu fixed-source sp3: {e:?}"))?;
+            ctx.record_bytes(bytes);
+            return Ok(sol);
+        }
+        let precond = Block2x2Precond::build(bsr, PrecondKind::Ic0)
+            .map_err(|e| format!("cpu SP3 IC(0): {e:?}"))?;
+        let (sol, _iters) = solve_sp3_pcg_precond(bsr, &precond, rhs, None, tol, max_iters)
+            .map_err(|e| format!("cpu fixed-source sp3: {e:?}"))?;
+        Ok(sol)
+    }
+
+    /// Solves multi-group forward eigenvalue via `odCMFD` on CPU or GPU (`GpuCmfdSweeper`).
+    ///
+    /// # Errors
+    /// Returns an error string if CMFD fails to converge or CUDA dispatch fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors solve_eigenvalue_cmfd signature cleanly across CPU/CUDA backends"
+    )]
+    pub(crate) fn solve_eigen_cmfd(
+        &mut self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        eigen_cfg: &EigenConfig,
+        cmfd_cfg: &CmfdConfig,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+    ) -> Result<CmfdEigenSolution, String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let (sol, bytes) = sp3
+                .solve_eigen_cmfd_gpu(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess)
+                .map_err(|e| format!("gpu eigen cmfd: {e:?}"))?;
+            ctx.record_bytes(bytes);
+            return Ok(sol);
+        }
+        solve_eigenvalue_cmfd(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess)
+            .map_err(|e| format!("cpu eigen cmfd: {e:?}"))
+    }
+
+    /// Solves forward criticality on `op`, automatically upgrading to `1G-odCMFD` on CUDA
+    /// for medium/large meshes (`op.n_cells >= 512` and `TransportSp3`).
+    ///
+    /// # Errors
+    /// Returns an error string if criticality solver fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "routes medium/large GPU solves through 1G-odCMFD while preserving CPU warm-start"
+    )]
+    pub(crate) fn solve_eigen_mesh_op(
+        &mut self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        neut: &FvmNeutronicsSolver,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+        spatial_block: usize,
+    ) -> Result<(f64, FluxVec, usize), String> {
+        if self.is_cuda() && op.n_cells >= 512 && op.mode == TransportMode::TransportSp3 {
+            let cmfd_cfg = CmfdConfig {
+                spatial_block: spatial_block.max(1),
+                ..CmfdConfig::default()
+            };
+            let sol = self
+                .solve_eigen_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, guess)?
+                .solution;
+            return Ok((sol.keff, sol.flux, sol.outer_iters));
+        }
+        self.solve_eigen_op(op, neut, tol, guess)
+    }
+
+    /// Solves multi-group discrete adjoint eigenvalue via `odCMFD` on CPU or GPU.
+    ///
+    /// # Errors
+    /// Returns an error string if CMFD adjoint fails to converge or CUDA dispatch fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors solve_adjoint_cmfd signature cleanly across CPU/CUDA backends"
+    )]
+    pub(crate) fn solve_adjoint_cmfd(
+        &mut self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        eigen_cfg: &EigenConfig,
+        cmfd_cfg: &CmfdConfig,
+        tol: &EigenTol,
+        keff_fwd: Option<f64>,
+        guess: Option<(&FluxVec, f64)>,
+    ) -> Result<CmfdEigenSolution, String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let (sol, bytes) = sp3
+                .solve_adjoint_cmfd_gpu(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess)
+                .map_err(|e| format!("gpu adjoint cmfd: {e:?}"))?;
+            ctx.record_bytes(bytes);
+            return Ok(sol);
+        }
+        solve_adjoint_cmfd(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess)
+            .map_err(|e| format!("cpu adjoint cmfd: {e:?}"))
+    }
+
+    /// Solves forward criticality on [`MultiGroupOperator`] (with optional warm-start guess).
+    ///
+    /// # Errors
+    /// Returns an error string if criticality solver fails.
+    pub(crate) fn solve_eigen_op(
+        &mut self,
+        op: &MultiGroupOperator,
+        neut: &FvmNeutronicsSolver,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+    ) -> Result<(f64, FluxVec, usize), String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self
+            && op.mode == TransportMode::TransportSp3
+        {
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let init = guess.map(|(f, k)| (f.0.as_slice(), k));
+            let (k, phi, iters, bytes) = sp3
+                .solve_single_eigen_gpu(op, false, tol, init)
+                .map_err(|e| format!("gpu sp3 eigen: {e:?}"))?;
+            ctx.record_bytes(bytes);
+            return Ok((k, FluxVec(phi), iters));
+        }
+        let sol = neut
+            .solve_eigenvalue_with_guess(op, tol, guess)
+            .map_err(|e| format!("cpu eigen: {e:?}"))?;
+        Ok((sol.keff, sol.flux, sol.outer_iters))
+    }
+
+    /// Solves discrete adjoint criticality on [`MultiGroupOperator`].
+    ///
+    /// # Errors
+    /// Returns an error string if adjoint solver fails.
+    pub(crate) fn solve_adjoint_op(
+        &mut self,
+        op: &MultiGroupOperator,
+        neut: &FvmNeutronicsSolver,
+        keff_fwd: Option<f64>,
+        tol: &EigenTol,
+    ) -> Result<(f64, FluxVec, usize), String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self
+            && op.mode == TransportMode::TransportSp3
+        {
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let seed = keff_fwd.map(|k| (vec![1.0_f64; op.total_dof()], k));
+            let init = seed.as_ref().map(|(v, k)| (v.as_slice(), *k));
+            let (k, phi, iters, bytes) = sp3
+                .solve_single_eigen_gpu(op, true, tol, init)
+                .map_err(|e| format!("gpu sp3 adjoint: {e:?}"))?;
+            ctx.record_bytes(bytes);
+            return Ok((k, FluxVec(phi), iters));
+        }
+        let sol = neut
+            .solve_adjoint(op, keff_fwd, tol)
+            .map_err(|e| format!("cpu adjoint: {e:?}"))?;
+        Ok((sol.keff, sol.flux, sol.outer_iters))
+    }
+
+    /// Reconstructs per-pin powers across all assemblies (`sa_powers[sa] * form_factors[pin]`).
+    ///
+    /// # Errors
+    /// Returns an error string on mismatched offset bounds or CUDA launch failure.
+    pub(crate) fn reconstruct_pins(
+        &mut self,
+        sa_pin_offsets: &[u32],
+        sa_powers_w: &[f64],
+        pin_form_factors: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let (pins, bytes) = sp3
+                .reconstruct_pins_gpu(sa_pin_offsets, sa_powers_w, pin_form_factors)
+                .map_err(|e| format!("gpu pin recon: {e:?}"))?;
+            ctx.record_bytes(bytes);
+            return Ok(pins);
+        }
+        let n_sa = sa_powers_w.len();
+        if sa_pin_offsets.len() != n_sa + 1 {
+            return Err("reconstruct_pins offset length mismatch".to_owned());
+        }
+        let mut out = vec![0.0_f64; pin_form_factors.len()];
+        for (sa, &p_sa) in sa_powers_w.iter().enumerate() {
+            let a = usize::try_from(sa_pin_offsets[sa]).unwrap_or(0);
+            let b = usize::try_from(sa_pin_offsets[sa + 1]).unwrap_or(0);
+            let count = b.saturating_sub(a);
+            if count > 0 {
+                let avg = p_sa / usize_to_f64(count);
+                for idx in a..b.min(out.len()) {
+                    out[idx] = avg * pin_form_factors[idx];
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs a chunked batched GPU `CRAM-16` `IPF` closed-chain verification over `n_zones`,
+    /// returning `Some((chunks_executed, max_atom_err, max_cpu_rel_err))` on CUDA or `None` on CPU.
+    ///
+    /// # Errors
+    /// Returns an error string if batch execution or CPU parity verification fails.
+    #[cfg_attr(
+        not(feature = "cuda"),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "CUDA builds return Err on device/NVRTC/conservation errors"
+        )
+    )]
+    pub(crate) fn verify_gpu_cram16_batch(
+        &mut self,
+        n_zones: usize,
+        n_nuc: usize,
+    ) -> Result<Option<(usize, f64, f64)>, String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            let template = crate::oracle_cli::closed_chain_csr(n_nuc, 0)?;
+            let row_ptr: Vec<i32> = template
+                .indptr
+                .iter()
+                .map(|&v| i32::try_from(v))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "cram row_ptr i32 overflow".to_owned())?;
+            let col_idx: Vec<i32> = template
+                .indices
+                .iter()
+                .map(|&v| i32::try_from(v))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "cram col_idx i32 overflow".to_owned())?;
+            let dt_step = 30.0 * 86_400.0;
+            let mut val_vecs = Vec::with_capacity(n_zones);
+            let mut init_vecs = Vec::with_capacity(n_zones);
+            for z in 0..n_zones {
+                let scale = 1.0 + 0.015 * usize_to_f64(z % 64);
+                val_vecs.push(
+                    template
+                        .values
+                        .iter()
+                        .map(|&v| v * scale)
+                        .collect::<Vec<_>>(),
+                );
+                init_vecs.push(
+                    (0..n_nuc)
+                        .map(|i| 1.0e-3 * (1.0 + 0.08 * usize_to_f64((i + z) % 7)))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            let zone_vals: Vec<&[f64]> = val_vecs.iter().map(Vec::as_slice).collect();
+            let init_refs: Vec<&[f64]> = init_vecs.iter().map(Vec::as_slice).collect();
+            let dts = vec![dt_step; n_zones];
+            let expected_chunks = cram_chunk_zones(n_nuc, n_zones)
+                .map(|c| n_zones.div_ceil(c.max(1)))
+                .map_err(|e| format!("cram_chunk_zones: {e:?}"))?;
+            let eng = GpuCram16Engine::new(&ctx.rt, &ctx.lib);
+            let res = eng
+                .deplete_batched_shared_csr(
+                    n_nuc, &row_ptr, &col_idx, &zone_vals, &dts, &init_refs, 1, true,
+                )
+                .map_err(|e| format!("gpu cram16 batch: {e:?}"))?;
+            ctx.record_bytes(res.bytes_moved);
+            let mut csr0 = template;
+            csr0.values.clone_from(&val_vecs[0]);
+            csr0.n_rows = usize_to_u32(n_nuc).map_err(|e| format!("cram n: {e:?}"))?;
+            csr0.n_cols = csr0.n_rows;
+            let cfg = CramConfig {
+                order: CramOrder::Cram16,
+                form: CramForm::Ipf,
+                m_sub: 1,
+                clamp_negative: true,
+            };
+            let (cpu_ref, _) = cram_expm_vec(&csr0, dt_step, &init_vecs[0], cfg)
+                .map_err(|e| format!("cpu cram: {e:?}"))?;
+            let mut max_rel = 0.0_f64;
+            for (&g, &c) in res.n_final_zones[0].iter().zip(&cpu_ref) {
+                let err = (g - c).abs() / c.abs().max(1.0e-18);
+                if err > max_rel {
+                    max_rel = err;
+                }
+            }
+            if res.chunks_executed != expected_chunks
+                || max_rel > 1.0e-11
+                || res.max_atom_err > 1.0e-12
+            {
+                return Err(format!(
+                    "GPU CRAM-16 batch gate failed: chunks={}/{} atom_err={:.3e} cpu_rel={:.3e}",
+                    res.chunks_executed, expected_chunks, res.max_atom_err, max_rel
+                ));
+            }
+            return Ok(Some((res.chunks_executed, res.max_atom_err, max_rel)));
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (n_zones, n_nuc);
+        Ok(None)
+    }
+}

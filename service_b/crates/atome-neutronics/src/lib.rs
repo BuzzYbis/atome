@@ -13,8 +13,9 @@ pub mod xs;
 
 pub use cmfd::{
     CmfdConfig, CmfdEigenSolution, CmfdGroupMode, CoarseCmfdOperator, CoarseGroupMap,
-    condense_cmfd_operator, condense_cmfd_operator_with_mode, condense_coarse_flux,
-    solve_adjoint_cmfd, solve_eigenvalue_cmfd,
+    CpuFineGroupSweeper, FineGroupSweeper, condense_cmfd_operator,
+    condense_cmfd_operator_with_mode, condense_coarse_flux, solve_adjoint_cmfd,
+    solve_adjoint_cmfd_with_sweeper, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_with_sweeper,
 };
 pub use eigen::{
     AssembleProfile, EigenConfig, EigenProfile, EigenSolution, EigenSolverKind,

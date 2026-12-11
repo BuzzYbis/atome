@@ -1559,3 +1559,117 @@ fn adjoint_cmfd_matches_wielandt_adjoint_full_core_and_periodic_sector() {
         }
     }
 }
+
+#[test]
+fn custom_fine_group_sweeper_matches_cmfd_forward_and_adjoint() {
+    struct CountingSweeper {
+        inner: atome_neutronics::CpuFineGroupSweeper,
+        calls: usize,
+    }
+    impl atome_neutronics::FineGroupSweeper for CountingSweeper {
+        fn sweep_into(
+            &mut self,
+            op: &MultiGroupOperator,
+            adjoint: bool,
+            rhs: &[f64],
+            inner_cfg: (f64, bool, usize),
+            x_init: Option<&[f64]>,
+            x_out: &mut [f64],
+        ) -> Result<(), atome_data::SolverErr> {
+            self.calls += 1;
+            self.inner
+                .sweep_into(op, adjoint, rhs, inner_cfg, x_init, x_out)
+        }
+    }
+
+    let coords = hex_ring_coords(1);
+    let reg_2d: Vec<usize> = coords
+        .iter()
+        .map(|c| usize::from(c.q != 0 || c.r != 0))
+        .collect();
+    let nz = 4_usize;
+    let cph = 6_usize;
+    let mut reg_3d = Vec::with_capacity(nz * coords.len() * cph);
+    for _ in 0..nz {
+        for &r in &reg_2d {
+            reg_3d.extend(std::iter::repeat_n(r, cph));
+        }
+    }
+    let base = Hex2dMesh::new(
+        &coords,
+        &reg_2d,
+        17.90,
+        HexSubdivision::Tri(1),
+        None,
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    let mesh = HexZMesh::new(
+        base,
+        vec![0.0, 25.0, 50.0, 75.0, 100.0],
+        Some(reg_3d.clone()),
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    let xs = build_2g_heterogeneous_xs(&reg_3d);
+    let eigen_cfg = EigenConfig::default();
+    let op = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg)
+        .assemble_system(&mesh, &xs)
+        .unwrap();
+    let cfg = CmfdConfig {
+        spatial_block: mesh.base_2d().cells_per_hex(),
+        ..Default::default()
+    };
+    let tol = EigenTol::production();
+
+    let ref_fwd = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None).unwrap();
+    let mut sweeper_fwd = CountingSweeper {
+        inner: atome_neutronics::CpuFineGroupSweeper::new(),
+        calls: 0,
+    };
+    let got_fwd = atome_neutronics::solve_eigenvalue_cmfd_with_sweeper(
+        &mesh,
+        &xs,
+        &op,
+        &eigen_cfg,
+        &cfg,
+        &tol,
+        None,
+        &mut sweeper_fwd,
+    )
+    .unwrap();
+    assert!(sweeper_fwd.calls > 0);
+    assert!((got_fwd.solution.keff - ref_fwd.solution.keff).abs() <= 1.0e-14);
+    assert_eq!(got_fwd.cmfd_cycles, ref_fwd.cmfd_cycles);
+
+    let ref_adj = solve_adjoint_cmfd(
+        &mesh,
+        &xs,
+        &op,
+        &eigen_cfg,
+        &cfg,
+        &tol,
+        Some(ref_fwd.solution.keff),
+        Some((&ref_fwd.solution.flux, ref_fwd.solution.keff)),
+    )
+    .unwrap();
+    let mut sweeper_adj = CountingSweeper {
+        inner: atome_neutronics::CpuFineGroupSweeper::new(),
+        calls: 0,
+    };
+    let got_adj = atome_neutronics::solve_adjoint_cmfd_with_sweeper(
+        &mesh,
+        &xs,
+        &op,
+        &eigen_cfg,
+        &cfg,
+        &tol,
+        Some(got_fwd.solution.keff),
+        Some((&got_fwd.solution.flux, got_fwd.solution.keff)),
+        &mut sweeper_adj,
+    )
+    .unwrap();
+    assert!(sweeper_adj.calls > 0);
+    assert!((got_adj.solution.keff - ref_adj.solution.keff).abs() <= 1.0e-14);
+    assert_eq!(got_adj.cmfd_cycles, ref_adj.cmfd_cycles);
+}

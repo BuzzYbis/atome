@@ -15,6 +15,21 @@ ORACLE_DIR ?= $(EXPORT_DIR)/cpu_oracle
 PTX_CACHE_DIR ?= $(EXPORT_DIR)/ptx_cache
 GPU_RESULTS_DIR ?= $(DOCS_DIR)/results_gpu
 GPU_SLOT ?= g4
+PRECISION ?= standard
+GPU_PRECISION ?= ultra
+GPU_DEVICE ?= 0
+HEX_SUBDIV ?=
+RZ_NR ?=
+RZ_NZ ?=
+PIN_SHELLS ?=
+BURNUP_STEPS ?=
+TRANSIENT_STEPS ?=
+SCURVE_POINTS ?=
+CRAM_ZONES ?=
+K_TOL ?=
+FLUX_TOL ?=
+TH_TOL ?=
+SKIP_VTK ?=
 CASE ?= eigen
 SCALE ?= --fine
 KERNEL ?= all
@@ -29,7 +44,7 @@ NZ ?=
 SECTOR120 ?=
 FAST ?=
 FULL_117K ?=
-NHOT ?= 7
+NHOT ?=
 CRATE ?= atome-kernel
 HARNESS ?=
 CMD ?=
@@ -50,15 +65,32 @@ ABS_PTX_CACHE_DIR := $(abspath $(PTX_CACHE_DIR))
 ABS_GPU_RESULTS_DIR := $(abspath $(GPU_RESULTS_DIR))
 ABS_PERF_OUT_DIR := $(abspath $(PERF_OUT_DIR))
 ABS_BUNDLE := $(if $(BUNDLE),$(abspath $(BUNDLE)),)
-SPX_CLI_FLAGS := $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
+COMMON_PREC_OVERRIDES := \
+	$(if $(HEX_SUBDIV),--hex-subdiv "$(HEX_SUBDIV)",) \
 	$(if $(SUBDIVISION),--subdivision "$(SUBDIVISION)",) \
 	$(if $(NZ),--nz "$(NZ)",) \
-	$(if $(filter 1 true yes,$(SECTOR120)),--sector120,) \
+	$(if $(RZ_NR),--rz-nr "$(RZ_NR)",) \
+	$(if $(RZ_NZ),--rz-nz "$(RZ_NZ)",) \
+	$(if $(PIN_SHELLS),--pin-shells "$(PIN_SHELLS)",) \
+	$(if $(BURNUP_STEPS),--burnup-steps "$(BURNUP_STEPS)",) \
+	$(if $(TRANSIENT_STEPS),--transient-steps "$(TRANSIENT_STEPS)",) \
+	$(if $(SCURVE_POINTS),--scurve-points "$(SCURVE_POINTS)",) \
+	$(if $(NHOT),--nhot "$(NHOT)",) \
+	$(if $(CRAM_ZONES),--cram-zones "$(CRAM_ZONES)",) \
+	$(if $(K_TOL),--k-tol "$(K_TOL)",) \
+	$(if $(FLUX_TOL),--flux-tol "$(FLUX_TOL)",) \
+	$(if $(TH_TOL),--th-tol "$(TH_TOL)",) \
+	$(if $(filter 1 true yes,$(SKIP_VTK)),--skip-vtk,) \
+	$(if $(filter 1 true yes,$(FULL_117K)),--full-117k,) \
 	$(if $(filter 1 true yes,$(FAST)),--fast,)
-M8B_FLAGS := $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
-	$(if $(SUBDIVISION),--subdivision "$(SUBDIVISION)",) \
-	$(if $(filter 1 true yes,$(FAST)),--fast,) \
-	$(if $(filter 1 true yes,$(FULL_117K)),--full-117k,)
+PRECISION_ARGS := --precision "$(PRECISION)" $(COMMON_PREC_OVERRIDES)
+GPU_PRECISION_ARGS := --precision "$(GPU_PRECISION)" $(COMMON_PREC_OVERRIDES)
+SPX_CLI_FLAGS := $(PRECISION_ARGS) \
+	$(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
+	$(if $(filter 1 true yes,$(SECTOR120)),--sector120,)
+M8B_FLAGS := $(GPU_PRECISION_ARGS) \
+	$(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
+	--device "$(GPU_DEVICE)"
 FAST_FLAG := $(if $(filter 1 true yes,$(FAST)),--fast,)
 NHOT_FLAG := $(if $(NHOT),--nhot "$(NHOT)",)
 
@@ -79,8 +111,8 @@ endif
 .PHONY: help all service-a service-a-setup service-a-cli build release release-portable \
 	fmt fmt-check clippy lint \
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify \
-	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench docs-gpu report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run \
-	docs inspect-bundle verify-2g-kinf \
+	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-gpu report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run \
+	docs m0-m1-verify inspect-bundle verify-2g-kinf \
 	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos \
 	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
 	report-assets report \
@@ -92,7 +124,7 @@ endif
 help: ## Show available Atome targets
 	@printf "Atome build, verification, and simulation targets:\n"
 	@awk 'BEGIN {FS = ":.*## "} /^##@ / {printf "\n%s:\n", substr($$0, 5)} /^[a-zA-Z0-9_.-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-	@printf "\nVariables:\n  OUT_DIR=%s\n  RESULTS_DIR=%s\n  GPU_RESULTS_DIR=%s\n  GPU_SLOT=%s\n  ORACLE_DIR=%s\n  PTX_CACHE_DIR=%s\n  BUNDLE=<dir>  SUBDIVISION=hex1|tri1  NZ=<N>  SECTOR120=1  NHOT=%s  FAST=1  FULL_117K=1\n" "$(OUT_DIR)" "$(RESULTS_DIR)" "$(GPU_RESULTS_DIR)" "$(GPU_SLOT)" "$(ORACLE_DIR)" "$(PTX_CACHE_DIR)" "$(NHOT)"
+	@printf "\nVariables:\n  OUT_DIR=%s\n  RESULTS_DIR=%s\n  GPU_RESULTS_DIR=%s\n  GPU_SLOT=%s\n  PRECISION=%s  GPU_PRECISION=%s  GPU_DEVICE=%s\n  ORACLE_DIR=%s\n  PTX_CACHE_DIR=%s\n  BUNDLE=<dir>  SUBDIVISION=hex1|tri1|tri2  NZ=<N>  RZ_NR=<N>  RZ_NZ=<N>  PIN_SHELLS=NF,NC\n  BURNUP_STEPS=<N>  TRANSIENT_STEPS=<N>  SCURVE_POINTS=<N>  NHOT=<1..358>  CRAM_ZONES=<N>\n  K_TOL=<tol>  FLUX_TOL=<tol>  TH_TOL=<tol>  SKIP_VTK=1  SECTOR120=1  FAST=1  FULL_117K=1\n" "$(OUT_DIR)" "$(RESULTS_DIR)" "$(GPU_RESULTS_DIR)" "$(GPU_SLOT)" "$(PRECISION)" "$(GPU_PRECISION)" "$(GPU_DEVICE)" "$(ORACLE_DIR)" "$(PTX_CACHE_DIR)"
 
 ##@ Build & Environment
 all: build docs ## Build Service A, Service B, and Typst PDFs
@@ -181,6 +213,9 @@ docs-gpu: ## Compile export/main_result_gpu.pdf from docs/results_gpu/{m8a_bench
 	mkdir -p "$(EXPORT_DIR)"
 	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"
 
+m0-m1-verify: ## Verify M0 Creusot/Kani contracts + M1 bundle/Doppler checks into $(OUT_DIR)/m0_m1 (optional BUNDLE)
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m0-m1-verify "$(ABS_OUT_DIR)/m0_m1" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+
 inspect-bundle: ## Inspect & SHA-256 verify a NuclearDataBundle (BUNDLE=<dir>)
 	@test -n "$(strip $(ABS_BUNDLE))" || { echo "usage: make inspect-bundle BUNDLE=<bundle_dir>"; exit 2; }
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- inspect-bundle "$(ABS_BUNDLE)"
@@ -189,23 +224,23 @@ verify-2g-kinf: ## Verify analytic 2-group k_inf on a NuclearDataBundle (BUNDLE=
 	@test -n "$(strip $(ABS_BUNDLE))" || { echo "usage: make verify-2g-kinf BUNDLE=<bundle_dir>"; exit 2; }
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- verify-2g-kinf "$(ABS_BUNDLE)"
 
-viz-demo: ## Run M2 viz-demo into $(OUT_DIR)/viz_demo
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- viz-demo "$(ABS_OUT_DIR)/viz_demo"
+viz-demo: ## Run M2 viz-demo into $(OUT_DIR)/viz_demo (supports PRECISION & granular overrides)
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- viz-demo "$(ABS_OUT_DIR)/viz_demo" $(PRECISION_ARGS)
 
-eigen-demo: ## Run M3 solve-eigen-demo into $(OUT_DIR)/eigen_demo
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- solve-eigen-demo "$(ABS_OUT_DIR)/eigen_demo"
+eigen-demo: ## Run M3 solve-eigen-demo into $(OUT_DIR)/eigen_demo (supports PRECISION & granular overrides)
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- solve-eigen-demo "$(ABS_OUT_DIR)/eigen_demo" $(PRECISION_ARGS)
 
-deplete-demo: ## Run M4 deplete-demo into $(OUT_DIR)/deplete_demo
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- deplete-demo "$(ABS_OUT_DIR)/deplete_demo"
+deplete-demo: ## Run M4 deplete-demo into $(OUT_DIR)/deplete_demo (supports PRECISION & granular overrides)
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- deplete-demo "$(ABS_OUT_DIR)/deplete_demo" $(PRECISION_ARGS)
 
-th-demo: ## Run M5 th-demo into $(OUT_DIR)/th_demo
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- th-demo "$(ABS_OUT_DIR)/th_demo"
+th-demo: ## Run M5 th-demo into $(OUT_DIR)/th_demo (supports PRECISION & granular overrides)
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- th-demo "$(ABS_OUT_DIR)/th_demo" $(PRECISION_ARGS)
 
 transient-demo: ## Run M6 transient-demo (null + $1.15 PCQM vs Direct BDF-2) into $(OUT_DIR)/transient_demo
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- transient-demo "$(ABS_OUT_DIR)/transient_demo"
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- transient-demo "$(ABS_OUT_DIR)/transient_demo" $(PRECISION_ARGS)
 
 kgh-bench: ## Run M6 Superphenix KGH stationary feedback benchmark into $(OUT_DIR)/kgh_bench
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- kgh-bench "$(ABS_OUT_DIR)/kgh_bench"
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- kgh-bench "$(ABS_OUT_DIR)/kgh_bench" $(PRECISION_ARGS)
 
 demos: viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench ## Run all M2-M6 CLI demos into $(OUT_DIR)
 
@@ -221,20 +256,20 @@ openmc-tier1-decks: ## Emit headless OpenMC Tier 1 XML decks (271/91/31-pin + Fi
 spx-bench: core-map ## Run M7a 919-hex Superphenix Start-Up Part I (optional BUNDLE, SUBDIVISION, NZ, SECTOR120=1, FAST=1)
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- spx-bench "$(ABS_OUT_DIR)/spx_bench" $(SPX_CLI_FLAGS)
 
-oecd-sfr-bench: ## Run M7a OECD/NEA SFR 3-core burnup benchmark (optional FAST=1)
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- oecd-sfr-bench "$(ABS_OUT_DIR)/oecd_sfr_bench" $(FAST_FLAG)
+oecd-sfr-bench: ## Run M7a OECD/NEA SFR 3-core burnup benchmark (supports PRECISION & granular overrides)
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- oecd-sfr-bench "$(ABS_OUT_DIR)/oecd_sfr_bench" $(PRECISION_ARGS)
 
-phenix-crw-bench: ## Run M7a Superphenix NRI & Phenix EOL CRW (ACLP on/off, optional FAST=1)
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- phenix-crw-bench "$(ABS_OUT_DIR)/phenix_crw_bench" $(FAST_FLAG)
+phenix-crw-bench: ## Run M7a Superphenix NRI & Phenix EOL CRW (ACLP on/off, supports PRECISION)
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- phenix-crw-bench "$(ABS_OUT_DIR)/phenix_crw_bench" $(PRECISION_ARGS)
 
-m7a-scorecard: core-map ## Run full M7a benchmark matrix + SHA-256 scorecard (optional BUNDLE, SUBDIVISION, NZ, SECTOR120=1, FAST=1)
+m7a-scorecard: core-map ## Run full M7a benchmark matrix + SHA-256 scorecard (supports PRECISION, BUNDLE, SUBDIVISION, NZ, SECTOR120)
 	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m7a-scorecard "$(ABS_OUT_DIR)/m7a_scorecard" $(SPX_CLI_FLAGS)
 
-m7b-bench: core-map ## Run M7b Trigonal-Z NEM, 1G/2G odCMFD, 919-SA re-validation & rod-cusping suite (optional FAST=1)
-	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m7b-bench "$(ABS_OUT_DIR)/m7b_validation" $(FAST_FLAG)
+m7b-bench: core-map ## Run M7b Trigonal-Z NEM, 1G/2G odCMFD, 919-SA re-validation & rod-cusping suite
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m7b-bench "$(ABS_OUT_DIR)/m7b_validation" $(PRECISION_ARGS)
 
-m8a-bench: core-map ## Run M8a 546/186-subchannel DASSH mixing & 919-SA Tier 2a hot-SA zoom (optional NHOT=1..7, FAST=1)
-	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m8a-bench "$(ABS_OUT_DIR)/m8a_bench" $(NHOT_FLAG) $(FAST_FLAG)
+m8a-bench: core-map ## Run M8a 546/186-subchannel DASSH mixing & 919-SA Tier 2a hot-SA zoom (NHOT=1..358, PRECISION)
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m8a-bench "$(ABS_OUT_DIR)/m8a_bench" $(PRECISION_ARGS)
 
 dump-oracle: core-map ## Export SHA-256-sealed CPU-oracle golden parity fixtures into $(ORACLE_DIR) (optional FAST=1)
 	mkdir -p "$(ABS_ORACLE_DIR)"
@@ -261,14 +296,20 @@ cuda-verify-oracle: ## Verify GPU SP3/CRAM-16/Tier-2b kernels against SHA-256 CP
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- cuda-verify-oracle "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) --out "$(ABS_OUT_DIR)/cuda_oracle"
 
-m8b-bench: ## Run M8b Blackwell GPU SP3 + CRAM-16 (2,048 zones) + full-core Tier 2b TH into $(OUT_DIR)/m8b_bench (optional FAST=1, FULL_117K=1)
+m8b-bench: ## Run M8b GPU SP3 CMFD + batched CRAM-16 + full-core Tier 2b TH into $(OUT_DIR)/m8b_bench (GPU_PRECISION=ultra)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_OUT_DIR)/m8b_bench" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
 
-report-gpu: ## Run M8b into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=l4|g4|h100, FULL_117K=1) and compile export/main_result_gpu.pdf
-	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" "$(EXPORT_DIR)"
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
-	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"
+report-assets-gpu: ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=l4|g4|h100 GPU_PRECISION=ultra)
+	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- report-assets-gpu "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" $(if $(ORACLE_DIR),--oracle-dir "$(ABS_ORACLE_DIR)",) --ptx-cache "$(ABS_PTX_CACHE_DIR)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(GPU_PRECISION_ARGS)
+
+pack-gpu-results: ## Archive $(GPU_RESULTS_DIR)/$(GPU_SLOT) into export/atome_gpu_$(GPU_SLOT).tar.gz for Colab transfer
+	mkdir -p "$(EXPORT_DIR)"
+	tar -czf "$(EXPORT_DIR)/atome_gpu_$(GPU_SLOT).tar.gz" -C "$(ABS_GPU_RESULTS_DIR)" "$(GPU_SLOT)"
+	@printf "Packed %s -> export/atome_gpu_%s.tar.gz\nLocal unpack: tar -xzf atome_gpu_%s.tar.gz -C docs/results_gpu && make docs-gpu\n" "$(GPU_RESULTS_DIR)/$(GPU_SLOT)" "$(GPU_SLOT)" "$(GPU_SLOT)"
+
+report-gpu: report-assets-gpu docs-gpu ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) and compile export/main_result_gpu.pdf
 
 bootstrap-dry-run: ## Preview Linux x86_64 Blackwell bootstrap script (optional BOOTSTRAP_FLAGS=...)
 	"$(ROOT_DIR)/scripts/blackwell_bootstrap.sh" --dry-run $(BOOTSTRAP_FLAGS)
@@ -276,13 +317,16 @@ bootstrap-dry-run: ## Preview Linux x86_64 Blackwell bootstrap script (optional 
 bootstrap: ## Run Linux x86_64 Blackwell bootstrap script (optional BOOTSTRAP_FLAGS="--with-service-a --verify")
 	"$(ROOT_DIR)/scripts/blackwell_bootstrap.sh" $(BOOTSTRAP_FLAGS)
 
+colab-dry-run: ## Preview one-shot Colab GPU runner script (GPU_SLOT=l4|g4|h100 GPU_PRECISION=ultra)
+	"$(ROOT_DIR)/scripts/colab" "$(GPU_SLOT)" --precision "$(GPU_PRECISION)" --dry-run
+
 colab-jeff33-dry-run: ## Preview zero-Python Colab High-RAM CPU JEFF-3.3 ECCO-33 + OpenMC pipeline
 	"$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" --dry-run
 
-report-assets: ## Regenerate $(RESULTS_DIR) SVG/CSV assets for ATOME-REPORT-01 (staged cleanly)
+report-assets: ## Regenerate $(RESULTS_DIR) SVG/CSV assets for ATOME-REPORT-01 (staged cleanly, supports PRECISION)
 	rm -rf "$(EXPORT_DIR)/.report_assets_staging"
 	mkdir -p "$(EXPORT_DIR)/.report_assets_staging" "$(ABS_RESULTS_DIR)"
-	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- report-assets "$(EXPORT_DIR)/.report_assets_staging"
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- report-assets "$(EXPORT_DIR)/.report_assets_staging" $(PRECISION_ARGS)
 	for d in "$(EXPORT_DIR)/.report_assets_staging"/*; do \
 		[ -d "$$d" ] || continue; \
 		name="$$(basename "$$d")"; \

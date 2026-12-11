@@ -1,0 +1,2 @@
+stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,gddr_bw_gbps,energy_j,backend
+m0_m8_suite,M0-M8b,PENDING,Awaiting report-assets-gpu,N/A,N/A,N/A,N/A,N/A,PENDING_G4_SUITE

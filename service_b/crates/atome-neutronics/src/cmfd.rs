@@ -239,17 +239,65 @@ impl Direction {
             Self::Adjoint => op.apply_f_transpose(x),
         }
     }
+}
 
-    /// One multigroup Gauss-Seidel sweep `M^{-1} rhs` (forward order) or `M^{-T} rhs` (reverse).
+/// Pluggable multi-group within-group transport sweep (`M^{-1} rhs` or `M^{-T} rhs`)
+/// used by `odCMFD` acceleration ([`CpuFineGroupSweeper`] by default; GPU BSR PCG under `--features cuda`).
+pub trait FineGroupSweeper {
+    /// Solves one fine multi-group Gauss-Seidel sweep into `x_out` (same length as `rhs`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if any within-group linear solve fails or dimensions mismatch.
     fn sweep_into(
-        self,
+        &mut self,
         op: &MultiGroupOperator,
+        adjoint: bool,
         rhs: &[f64],
         inner_cfg: (f64, bool, usize),
         x_init: Option<&[f64]>,
-        ws: &mut GroupSweepWorkspace,
+        x_out: &mut [f64],
+    ) -> Result<(), SolverErr>;
+}
+
+/// Default pure-Rust CPU multi-group sweep implementation delegating to [`MultiGroupOperator`].
+#[derive(Default)]
+pub struct CpuFineGroupSweeper {
+    ws: GroupSweepWorkspace,
+}
+
+impl CpuFineGroupSweeper {
+    /// Creates a reusable CPU multi-group transport sweeper.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for CpuFineGroupSweeper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpuFineGroupSweeper")
+            .finish_non_exhaustive()
+    }
+}
+
+impl FineGroupSweeper for CpuFineGroupSweeper {
+    fn sweep_into(
+        &mut self,
+        op: &MultiGroupOperator,
+        adjoint: bool,
+        rhs: &[f64],
+        inner_cfg: (f64, bool, usize),
+        x_init: Option<&[f64]>,
+        x_out: &mut [f64],
     ) -> Result<(), SolverErr> {
-        op.solve_group_sweep_into(self.is_adjoint(), rhs, inner_cfg, x_init, ws, None)
+        if x_out.len() != rhs.len() {
+            return Err(SolverErr::InvalidInput(
+                "CpuFineGroupSweeper x_out length mismatch".to_string(),
+            ));
+        }
+        op.solve_group_sweep_into(adjoint, rhs, inner_cfg, x_init, &mut self.ws, None)?;
+        x_out.copy_from_slice(&self.ws.x);
+        Ok(())
     }
 }
 
@@ -3192,7 +3240,7 @@ struct CmfdWorkspace {
     q_buf: Vec<f64>,
     m_buf: Vec<f64>,
     scalar_scratch: Vec<f64>,
-    sweep_ws: GroupSweepWorkspace,
+    sweep_x: Vec<f64>,
     aj_int: Vec<f64>,
     within_values: Vec<Vec<f64>>,
     cell_bufs: CellCollapseBuffers,
@@ -3213,7 +3261,7 @@ impl CmfdWorkspace {
             q_buf: vec![0.0_f64; total_fine_dof],
             m_buf: vec![0.0_f64; total_fine_dof],
             scalar_scratch: Vec::with_capacity(nc * ng),
-            sweep_ws: GroupSweepWorkspace::default(),
+            sweep_x: vec![0.0_f64; total_fine_dof],
             aj_int: vec![0.0_f64; cache.interior_faces.len()],
             within_values: vec![vec![0.0_f64; nnz]; gc],
             cell_bufs: CellCollapseBuffers::new(nc, ng, gc, cache.mode),
@@ -3225,7 +3273,7 @@ impl CmfdWorkspace {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal CMFD start helper threading direction, sweep counters and the warm start"
+    reason = "initializes CMFD flux and fission source with pluggable fine-group sweeper"
 )]
 fn initialize_cmfd_state(
     op: &MultiGroupOperator,
@@ -3234,6 +3282,7 @@ fn initialize_cmfd_state(
     init_sweeps: usize,
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
+    sweeper: &mut dyn FineGroupSweeper,
     fine_sweeps: &mut usize,
     fine_wall_ns: &mut u64,
 ) -> Result<(Vec<f64>, Vec<f64>, f64), SolverErr> {
@@ -3292,27 +3341,41 @@ fn initialize_cmfd_state(
         eigen_cfg.allow_upscatter,
         eigen_cfg.max_inner,
     );
-    let mut sweep_ws = GroupSweepWorkspace::default();
+    let mut sweep_x = vec![0.0_f64; n];
     for _ in 1..init_sweeps.max(1) {
-        dir.sweep_into(op, &q, inner_cfg, Some(&phi), &mut sweep_ws)?;
+        sweeper.sweep_into(
+            op,
+            dir.is_adjoint(),
+            &q,
+            inner_cfg,
+            Some(&phi),
+            &mut sweep_x,
+        )?;
         *fine_sweeps += 1;
-        let q_new = dir.apply_f(op, &sweep_ws.x)?;
+        let q_new = dir.apply_f(op, &sweep_x)?;
         let qn = dot(&q_new, &q_new).sqrt();
         if qn <= 1.0e-30 || !qn.is_finite() {
             return Err(SolverErr::NonConverged(
                 "fission source vanished during a CMFD start sweep".to_string(),
             ));
         }
-        for (dst, &src) in phi.iter_mut().zip(&sweep_ws.x) {
+        for (dst, &src) in phi.iter_mut().zip(&sweep_x) {
             *dst = src / qn;
         }
         for (dst, &src) in q.iter_mut().zip(&q_new) {
             *dst = src / qn;
         }
     }
-    dir.sweep_into(op, &q, inner_cfg, Some(&phi), &mut sweep_ws)?;
+    sweeper.sweep_into(
+        op,
+        dir.is_adjoint(),
+        &q,
+        inner_cfg,
+        Some(&phi),
+        &mut sweep_x,
+    )?;
     *fine_sweeps += 1;
-    let mut phi_init = sweep_ws.x;
+    let mut phi_init = sweep_x;
     let mut q_init = dir.apply_f(op, &phi_init)?;
     let qq_t = dot(&q, &q_init);
     let qq = dot(&q, &q);
@@ -3343,6 +3406,7 @@ fn run_fine_sweeps_ws(
     eigen_cfg: &EigenConfig,
     n_sweeps: usize,
     inner_tol: f64,
+    sweeper: &mut dyn FineGroupSweeper,
     phi: &mut [f64],
     q: &mut [f64],
     ws: &mut CmfdWorkspace,
@@ -3354,14 +3418,15 @@ fn run_fine_sweeps_ws(
         for (dst, &qi) in ws.fine_rhs.iter_mut().zip(q.iter()) {
             *dst = inv_k * qi;
         }
-        dir.sweep_into(
+        sweeper.sweep_into(
             op,
+            dir.is_adjoint(),
             &ws.fine_rhs,
             (inner_tol, eigen_cfg.allow_upscatter, eigen_cfg.max_inner),
             Some(phi),
-            &mut ws.sweep_ws,
+            &mut ws.sweep_x[..total],
         )?;
-        let phi_new = &ws.sweep_ws.x[..total];
+        let phi_new = &ws.sweep_x[..total];
         dir.apply_f_into(op, phi_new, &mut ws.scalar_scratch, &mut ws.q_buf)?;
         let qq = dot(q, q);
         let qq_t = dot(q, &ws.q_buf);
@@ -3638,7 +3703,7 @@ fn update_prolonged_fission_source(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal CMFD outer cycle step taking workspace and cycle state"
+    reason = "internal CMFD outer cycle step taking workspace, cycle state, and fine sweeper"
 )]
 fn run_one_cmfd_cycle(
     cache: &CmfdMeshCache,
@@ -3649,6 +3714,7 @@ fn run_one_cmfd_cycle(
     cmfd_cfg: &CmfdConfig,
     tol: &EigenTol,
     cycle: usize,
+    sweeper: &mut dyn FineGroupSweeper,
     st: &mut CmfdCycleState,
     ws: &mut CmfdWorkspace,
 ) -> Result<Option<CmfdEigenSolution>, SolverErr> {
@@ -3691,6 +3757,7 @@ fn run_one_cmfd_cycle(
         eigen_cfg,
         cmfd_cfg.fine_sweeps_per_cycle,
         inner_tol,
+        sweeper,
         &mut phi_work,
         &mut q_work,
         ws,
@@ -3797,6 +3864,29 @@ pub fn solve_eigenvalue_cmfd(
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
 ) -> Result<CmfdEigenSolution, SolverErr> {
+    let mut cpu = CpuFineGroupSweeper::new();
+    solve_eigenvalue_cmfd_with_sweeper(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, &mut cpu)
+}
+
+/// Solves the multi-group `SP3` or `P1` forward eigenvalue problem using 1-group or 2-group `odCMFD`
+/// acceleration with a pluggable [`FineGroupSweeper`] (`CpuFineGroupSweeper` or CUDA GPU BSR PCG).
+///
+/// # Errors
+/// Returns [`SolverErr`] if inputs fail validation, core is non-fissile, or convergence is not achieved.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors solve_eigenvalue_cmfd with a pluggable FineGroupSweeper"
+)]
+pub fn solve_eigenvalue_cmfd_with_sweeper(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    guess: Option<(&FluxVec, f64)>,
+    sweeper: &mut dyn FineGroupSweeper,
+) -> Result<CmfdEigenSolution, SolverErr> {
     let problem = CmfdProblem {
         mesh,
         xs,
@@ -3804,7 +3894,7 @@ pub fn solve_eigenvalue_cmfd(
         dir: Direction::Forward,
         keff_fwd: None,
     };
-    solve_cmfd_impl(&problem, eigen_cfg, cmfd_cfg, tol, guess)
+    solve_cmfd_impl(&problem, eigen_cfg, cmfd_cfg, tol, guess, sweeper)
 }
 
 /// Solves the discrete algebraic adjoint `M^T phi* = (1/k) F^T phi*` with the same `odCMFD`
@@ -3833,6 +3923,32 @@ pub fn solve_adjoint_cmfd(
     keff_fwd: Option<f64>,
     guess: Option<(&FluxVec, f64)>,
 ) -> Result<CmfdEigenSolution, SolverErr> {
+    let mut cpu = CpuFineGroupSweeper::new();
+    solve_adjoint_cmfd_with_sweeper(
+        mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, &mut cpu,
+    )
+}
+
+/// Solves the discrete algebraic adjoint `M^T phi* = (1/k) F^T phi*` using `odCMFD` acceleration
+/// with a pluggable [`FineGroupSweeper`].
+///
+/// # Errors
+/// Returns [`SolverErr`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors solve_adjoint_cmfd with a pluggable FineGroupSweeper"
+)]
+pub fn solve_adjoint_cmfd_with_sweeper(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    keff_fwd: Option<f64>,
+    guess: Option<(&FluxVec, f64)>,
+    sweeper: &mut dyn FineGroupSweeper,
+) -> Result<CmfdEigenSolution, SolverErr> {
     validate_eigen_tol(tol)?;
     let eff_tol = EigenTol {
         k_tol: tol.k_tol.min(1.0e-9),
@@ -3859,7 +3975,7 @@ pub fn solve_adjoint_cmfd(
         dir: Direction::Adjoint,
         keff_fwd,
     };
-    let sol = solve_cmfd_impl(&problem, eigen_cfg, cmfd_cfg, &eff_tol, guess)?;
+    let sol = solve_cmfd_impl(&problem, eigen_cfg, cmfd_cfg, &eff_tol, guess, sweeper)?;
     let k_gate = (tol.k_tol * 10.0).min(1.0e-7);
     if let Some(kf) = keff_fwd
         && (sol.solution.keff - kf).abs() >= k_gate
@@ -3888,6 +4004,7 @@ fn solve_cmfd_impl(
     cmfd_cfg: &CmfdConfig,
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
+    sweeper: &mut dyn FineGroupSweeper,
 ) -> Result<CmfdEigenSolution, SolverErr> {
     let &CmfdProblem {
         mesh,
@@ -3924,6 +4041,7 @@ fn solve_cmfd_impl(
         cmfd_cfg.init_sweeps,
         tol,
         guess,
+        sweeper,
         &mut fine_sweeps,
         &mut fine_wall_ns,
     )?;
@@ -3950,7 +4068,7 @@ fn solve_cmfd_impl(
 
     for cycle in 0..cmfd_cfg.max_cycles {
         if let Some(sol) = run_one_cmfd_cycle(
-            &cache, xs, op, &group_map, eigen_cfg, cmfd_cfg, tol, cycle, &mut st, &mut ws,
+            &cache, xs, op, &group_map, eigen_cfg, cmfd_cfg, tol, cycle, sweeper, &mut st, &mut ws,
         )? {
             return Ok(sol);
         }

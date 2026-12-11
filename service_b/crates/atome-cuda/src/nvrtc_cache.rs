@@ -150,6 +150,36 @@ impl PtxDiskCache {
         Ok(path)
     }
 
+    /// Returns `(ptx_src, cache_hit)` using disk cache or compiles `kernel_src` with NVRTC
+    /// (`--gpu-architecture=compute_{major}{minor}` plus `extra_options`), then caches it
+    /// (`--features cuda`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if NVRTC compilation or cache I/O fails.
+    #[cfg(feature = "cuda")]
+    pub fn compile_or_load_ptx_with_hit(
+        &self,
+        arch: GpuArch,
+        kernel_name: &str,
+        kernel_src: &str,
+        extra_options: &[String],
+    ) -> Result<(String, bool), SolverErr> {
+        let options = Self::nvrtc_options(arch, extra_options);
+        if let Some(hit) = self.load_cached(arch, kernel_name, &options, kernel_src)? {
+            return Ok((hit, true));
+        }
+        let opts = cudarc::nvrtc::CompileOptions {
+            options: options.clone(),
+            name: Some(kernel_name.to_owned()),
+            ..cudarc::nvrtc::CompileOptions::default()
+        };
+        let ptx = cudarc::nvrtc::compile_ptx_with_opts(kernel_src, opts)
+            .map_err(|e| SolverErr::InvalidInput(format!("NVRTC compile {kernel_name}: {e:?}")))?;
+        let ptx_src = ptx.to_src();
+        let _ = self.store_cached(arch, kernel_name, &options, kernel_src, &ptx_src)?;
+        Ok((ptx_src, false))
+    }
+
     /// Returns cached PTX or compiles `kernel_src` with NVRTC using
     /// `--gpu-architecture=compute_{major}{minor}` plus `extra_options`, then caches it
     /// (`--features cuda`).
@@ -164,19 +194,7 @@ impl PtxDiskCache {
         kernel_src: &str,
         extra_options: &[String],
     ) -> Result<String, SolverErr> {
-        let options = Self::nvrtc_options(arch, extra_options);
-        if let Some(hit) = self.load_cached(arch, kernel_name, &options, kernel_src)? {
-            return Ok(hit);
-        }
-        let opts = cudarc::nvrtc::CompileOptions {
-            options: options.clone(),
-            name: Some(kernel_name.to_owned()),
-            ..cudarc::nvrtc::CompileOptions::default()
-        };
-        let ptx = cudarc::nvrtc::compile_ptx_with_opts(kernel_src, opts)
-            .map_err(|e| SolverErr::InvalidInput(format!("NVRTC compile {kernel_name}: {e:?}")))?;
-        let ptx_src = ptx.to_src();
-        let _ = self.store_cached(arch, kernel_name, &options, kernel_src, &ptx_src)?;
-        Ok(ptx_src)
+        self.compile_or_load_ptx_with_hit(arch, kernel_name, kernel_src, extra_options)
+            .map(|(ptx, _)| ptx)
     }
 }
