@@ -16,7 +16,8 @@ use atome_mesh::GeometryEngine;
 #[cfg(feature = "cuda")]
 use atome_neutronics::{
     CmfdConfig, CmfdEigenSolution, CpuFineGroupSweeper, EigenConfig, FineGroupSweeper,
-    solve_adjoint_cmfd_with_sweeper, solve_eigenvalue_cmfd_with_sweeper,
+    resident_cmfd_unsupported, solve_adjoint_cmfd_resident, solve_adjoint_cmfd_with_sweeper,
+    solve_eigenvalue_cmfd_resident, solve_eigenvalue_cmfd_with_sweeper,
 };
 use atome_neutronics::{MultiGroupOperator, TransportMode};
 #[cfg(feature = "cuda")]
@@ -199,6 +200,29 @@ pub fn canonicalize_flux_sign(op: &MultiGroupOperator, phi: &mut [f64]) {
 /// Cache all group BSR matrices simultaneously on device up to `2.5 GiB` (well within the
 /// `6 GiB` M8b VRAM gate so 33G `Tri(1) x 40L` stays resident without per-group `PCIe` streaming),
 /// falling back to single-group streaming only on even larger extreme grids.
+#[cfg(feature = "cuda")]
+mod resident;
+
+/// Whether eigensolves try the device-resident CMFD path first (`ATOME_GPU_RESIDENT=0` disables it
+/// for A/B comparisons with the host-coarse sweeper path).
+#[cfg(feature = "cuda")]
+#[must_use]
+pub fn gpu_resident_cmfd_enabled() -> bool {
+    std::env::var("ATOME_GPU_RESIDENT").map_or(true, |v| v.trim() != "0")
+}
+
+/// Reports a resident-path failure before the solve falls back to the host-coarse sweeper path.
+#[cfg(feature = "cuda")]
+#[allow(
+    clippy::print_stderr,
+    reason = "a silent fallback would hide a 20x slower path in GPU benchmark logs"
+)]
+fn warn_resident_fallback(what: &str, e: &SolverErr) {
+    eprintln!("atome-cuda: resident {what} CMFD unavailable ({e:?}); using the host-coarse path");
+}
+#[cfg(feature = "cuda")]
+pub use resident::{GpuResidentCmfd, ResidentGpuStats};
+
 #[cfg(feature = "cuda")]
 const MAX_RESIDENT_BSR_BYTES: usize = 2_560 * 1024 * 1024;
 #[cfg(feature = "cuda")]
@@ -1914,8 +1938,24 @@ impl<'a> GpuSp3Solver<'a> {
             )?;
             return Ok((sol, 0));
         }
+        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+            let mut stats = ResidentGpuStats::default();
+            let res = solve_eigenvalue_cmfd_resident(
+                mesh,
+                xs,
+                op,
+                eigen_cfg,
+                cmfd_cfg,
+                tol,
+                guess,
+                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+            );
+            match res {
+                Ok(sol) => return Ok((sol, stats.bytes_moved)),
+                Err(e) => warn_resident_fallback("forward", &e),
+            }
+        }
         let mut sweeper = GpuCmfdSweeper::new(self.rt, self.lib, cache, op, false)?;
-        sweeper.set_profile_syncs(true);
         let sol = solve_eigenvalue_cmfd_with_sweeper(
             mesh,
             xs,
@@ -1982,6 +2022,24 @@ impl<'a> GpuSp3Solver<'a> {
                 mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, &mut cpu,
             )?;
             return Ok((sol, 0));
+        }
+        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+            let mut stats = ResidentGpuStats::default();
+            let res = solve_adjoint_cmfd_resident(
+                mesh,
+                xs,
+                op,
+                eigen_cfg,
+                cmfd_cfg,
+                tol,
+                keff_fwd,
+                guess,
+                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+            );
+            match res {
+                Ok(sol) => return Ok((sol, stats.bytes_moved)),
+                Err(e) => warn_resident_fallback("adjoint", &e),
+            }
         }
         let mut sweeper = GpuCmfdSweeper::new(self.rt, self.lib, cache, op, true)?;
         let sol = solve_adjoint_cmfd_with_sweeper(
@@ -2090,6 +2148,39 @@ impl<'a> GpuSp3Solver<'a> {
         cache: &mut GpuSp3SessionCache,
     ) -> Result<crate::gpu_bench::GpuCmfdStageProfile, SolverErr> {
         let t_total = std::time::Instant::now();
+        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+            let mut stats = ResidentGpuStats::default();
+            let res = solve_eigenvalue_cmfd_resident(
+                mesh,
+                xs,
+                op,
+                eigen_cfg,
+                cmfd_cfg,
+                tol,
+                guess,
+                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+            );
+            match res {
+                Ok(sol) => {
+                    let s = |ns: u64| atome_kernel::cast::u64_to_f64(ns) * 1.0e-9;
+                    return Ok(crate::gpu_bench::GpuCmfdStageProfile {
+                        setup_upload_s: s(stats.setup_ns),
+                        h2d_s: s(stats.h2d_ns),
+                        gpu_fine_pcg_s: s(stats.sweep_ns),
+                        d2h_s: s(stats.restrict_ns),
+                        host_cmfd_coarse_s: s(sol.cmfd_wall_ns.saturating_sub(stats.restrict_ns)),
+                        total_s: t_total.elapsed().as_secs_f64(),
+                        cmfd_cycles: sol.cmfd_cycles,
+                        fine_sweeps: sol.fine_sweeps,
+                        keff: sol.solution.keff,
+                        bytes_moved: stats.bytes_moved,
+                        peak_vram_mib: crate::gpu_bench::sample_used_vram_mib(self.rt),
+                        resident: true,
+                    });
+                }
+                Err(e) => warn_resident_fallback("profiled forward", &e),
+            }
+        }
         let t_setup = std::time::Instant::now();
         let mut sweeper = GpuCmfdSweeper::new(self.rt, self.lib, cache, op, false)?;
         sweeper.set_profile_syncs(true);
@@ -2118,6 +2209,7 @@ impl<'a> GpuSp3Solver<'a> {
             keff: sol.solution.keff,
             bytes_moved: sweeper.bytes_moved(),
             peak_vram_mib: crate::gpu_bench::sample_used_vram_mib(self.rt),
+            resident: false,
         })
     }
 

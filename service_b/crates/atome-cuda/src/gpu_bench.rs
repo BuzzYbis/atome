@@ -249,6 +249,8 @@ pub struct GpuCmfdStageProfile {
     pub bytes_moved: usize,
     /// Resident device VRAM after solve `[MiB]`.
     pub peak_vram_mib: f64,
+    /// Whether the device-resident `odCMFD` path ran (same stages, resident meanings in the notes).
+    pub resident: bool,
 }
 
 /// Converts [`GpuCmfdStageProfile`] into ordered [`GpuStageBreakdownRow`] entries summing to `100%`.
@@ -258,45 +260,63 @@ pub fn stage_rows_from_spx33g(p: &GpuCmfdStageProfile) -> Vec<GpuStageBreakdownR
     let accounted = p.setup_upload_s + p.h2d_s + p.gpu_fine_pcg_s + p.d2h_s + p.host_cmfd_coarse_s;
     let other_s = (p.total_s - accounted).max(0.0);
     let pct = |s: f64| 100.0 * s / total;
+    let (cycles, sweeps) = (p.cmfd_cycles, p.fine_sweeps);
+    let notes = if p.resident {
+        [
+            "Resident tables + BSR/dedup upload & NVRTC diag_inv".to_owned(),
+            format!("{cycles} prolongation ratio uploads (+ warm start)"),
+            format!("33G device sweeps: scatter + PCG + F x ({sweeps} sweeps)"),
+            format!("{cycles} device restrictions + node data D2H"),
+            format!("{cycles} host 1G node eigensolves (keff={:.7})", p.keff),
+            "Device fission/deltas/residual + host driver".to_owned(),
+        ]
+    } else {
+        [
+            "BSR + dedup scatter upload & NVRTC diag_inv".to_owned(),
+            format!("{sweeps} fine sweeps H2D rhs/x"),
+            format!("33G within-group device PCG ({sweeps} sweeps)"),
+            format!("{sweeps} fine sweeps D2H flux readback"),
+            format!("{cycles} CPU 1G-odCMFD cycles (keff={:.7})", p.keff),
+            "Host outer power/scatter bookkeeping".to_owned(),
+        ]
+    };
+    let [n_setup, n_h2d, n_fine, n_d2h, n_cmfd, n_other] = notes;
     vec![
         GpuStageBreakdownRow {
             stage: "setup_upload".to_owned(),
             wall_s: p.setup_upload_s,
             pct_of_total: pct(p.setup_upload_s),
-            notes: "BSR + dedup scatter upload & NVRTC diag_inv".to_owned(),
+            notes: n_setup,
         },
         GpuStageBreakdownRow {
             stage: "h2d_copy".to_owned(),
             wall_s: p.h2d_s,
             pct_of_total: pct(p.h2d_s),
-            notes: format!("{} fine sweeps H2D rhs/x", p.fine_sweeps),
+            notes: n_h2d,
         },
         GpuStageBreakdownRow {
             stage: "gpu_fine_pcg".to_owned(),
             wall_s: p.gpu_fine_pcg_s,
             pct_of_total: pct(p.gpu_fine_pcg_s),
-            notes: format!("33G within-group device PCG ({} sweeps)", p.fine_sweeps),
+            notes: n_fine,
         },
         GpuStageBreakdownRow {
             stage: "d2h_copy".to_owned(),
             wall_s: p.d2h_s,
             pct_of_total: pct(p.d2h_s),
-            notes: format!("{} fine sweeps D2H flux readback", p.fine_sweeps),
+            notes: n_d2h,
         },
         GpuStageBreakdownRow {
             stage: "host_cmfd_coarse".to_owned(),
             wall_s: p.host_cmfd_coarse_s,
             pct_of_total: pct(p.host_cmfd_coarse_s),
-            notes: format!(
-                "{} CPU 1G-odCMFD cycles (keff={:.7})",
-                p.cmfd_cycles, p.keff
-            ),
+            notes: n_cmfd,
         },
         GpuStageBreakdownRow {
             stage: "other_overhead".to_owned(),
             wall_s: other_s,
             pct_of_total: pct(other_s),
-            notes: "Host outer power/scatter bookkeeping".to_owned(),
+            notes: n_other,
         },
         GpuStageBreakdownRow {
             stage: "total".to_owned(),
@@ -773,6 +793,7 @@ mod tests {
             keff: 0.981_640_69,
             bytes_moved: 500_000_000,
             peak_vram_mib: 3053.94,
+            resident: false,
         });
         let sum_pct: f64 = stages
             .iter()

@@ -24,6 +24,7 @@ use crate::eigen::{
 use crate::krylov::{PAR_CELL_THRESHOLD, dot, eisenstat_walker_tol, elapsed_ns};
 
 mod agg;
+pub(crate) mod resident;
 use crate::sp3::{MeshSparsityPattern, TransportMode};
 
 /// Coarse-group energy condensation partitioning mode for CMFD acceleration.

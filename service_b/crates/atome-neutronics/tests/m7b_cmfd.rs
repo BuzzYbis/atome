@@ -24,8 +24,9 @@ use atome_mesh::{
 };
 use atome_neutronics::{
     CmfdConfig, CmfdGroupMode, CoarseGroupMap, EigenConfig, EigenSolverKind, FvmNeutronicsSolver,
-    MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode, condense_cmfd_operator,
-    solve_adjoint_cmfd, solve_eigenvalue_cmfd,
+    HostResidentBackend, MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode,
+    condense_cmfd_operator, solve_adjoint_cmfd, solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd,
+    solve_eigenvalue_cmfd_resident,
 };
 
 fn dense_to_csr(ng: usize, dense: &[f64]) -> CsrMatrixF64 {
@@ -1672,4 +1673,116 @@ fn custom_fine_group_sweeper_matches_cmfd_forward_and_adjoint() {
     assert!(sweeper_adj.calls > 0);
     assert!((got_adj.solution.keff - ref_adj.solution.keff).abs() <= 1.0e-14);
     assert_eq!(got_adj.cmfd_cycles, ref_adj.cmfd_cycles);
+}
+
+/// The resident `odCMFD` driver with the host backend is the CPU driver re-plumbed: same eigenpair
+/// bit for bit, same cycle and sweep counts (forward and adjoint, full core and periodic sector).
+#[test]
+fn resident_cmfd_host_backend_matches_cpu_cmfd_bitwise() {
+    let z_edges = vec![0.0, 20.0, 50.0, 80.0, 100.0];
+    let nz = z_edges.len() - 1;
+    let tol = EigenTol {
+        k_tol: 1.0e-12,
+        flux_tol: 1.0e-11,
+        fiss_tol: 1.0e-11,
+        inner_floor: 1.0e-13,
+    };
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+    for (sector, coords) in [(false, hex_ring_coords(2)), (true, hex_sector120_coords(2))] {
+        for k_sub in [1_usize, 2_usize] {
+            let cph = 6 * k_sub * k_sub;
+            let reg_2d: Vec<usize> = coords
+                .iter()
+                .map(|c| usize::from(c.q != 0 || c.r != 0))
+                .collect();
+            let mut reg_3d = Vec::with_capacity(nz * coords.len() * cph);
+            for iz in 0..nz {
+                for (h, _) in coords.iter().enumerate() {
+                    let r = if iz == 0 || iz + 1 == nz {
+                        1
+                    } else {
+                        reg_2d[h]
+                    };
+                    reg_3d.extend(std::iter::repeat_n(r, cph));
+                }
+            }
+            let mut base = Hex2dMesh::new(
+                &coords,
+                &reg_2d,
+                17.90,
+                HexSubdivision::Tri(k_sub),
+                None,
+                BoundaryCond::Albedo(vec![0.0; 2]),
+            )
+            .unwrap();
+            if sector {
+                base.apply_sector120_symmetry_bcs(2, 2).unwrap();
+            }
+            let mesh = HexZMesh::new(
+                base,
+                z_edges.clone(),
+                Some(reg_3d.clone()),
+                BoundaryCond::Albedo(vec![0.0; 2]),
+            )
+            .unwrap();
+            let xs = build_2g_heterogeneous_xs(&reg_3d);
+            let op = fvm.assemble_system(&mesh, &xs).unwrap();
+            let cfg = CmfdConfig {
+                spatial_block: cph,
+                ..Default::default()
+            };
+            let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None).unwrap();
+            let res = solve_eigenvalue_cmfd_resident(
+                &mesh,
+                &xs,
+                &op,
+                &eigen_cfg,
+                &cfg,
+                &tol,
+                None,
+                |t| Ok(HostResidentBackend::new(&op, t)),
+            )
+            .unwrap();
+            eprintln!(
+                "[resident host sector={sector} Tri({k_sub})] fwd cycles {} vs {} k {:.15} vs {:.15}",
+                res.cmfd_cycles, cpu.cmfd_cycles, res.solution.keff, cpu.solution.keff
+            );
+            assert_eq!(res.solution.keff.to_bits(), cpu.solution.keff.to_bits());
+            assert_eq!(res.solution.flux.0, cpu.solution.flux.0);
+            assert_eq!(res.cmfd_cycles, cpu.cmfd_cycles);
+            assert_eq!(res.fine_sweeps, cpu.fine_sweeps);
+            assert_eq!(
+                res.solution.residual.to_bits(),
+                cpu.solution.residual.to_bits()
+            );
+
+            let guess = Some((&cpu.solution.flux, cpu.solution.keff));
+            let k_fwd = Some(cpu.solution.keff);
+            let cpu_adj =
+                solve_adjoint_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, k_fwd, guess).unwrap();
+            let res_adj = solve_adjoint_cmfd_resident(
+                &mesh,
+                &xs,
+                &op,
+                &eigen_cfg,
+                &cfg,
+                &tol,
+                k_fwd,
+                guess,
+                |t| Ok(HostResidentBackend::new(&op, t)),
+            )
+            .unwrap();
+            assert_eq!(
+                res_adj.solution.keff.to_bits(),
+                cpu_adj.solution.keff.to_bits()
+            );
+            assert_eq!(res_adj.solution.flux.0, cpu_adj.solution.flux.0);
+            assert_eq!(res_adj.cmfd_cycles, cpu_adj.cmfd_cycles);
+        }
+    }
 }

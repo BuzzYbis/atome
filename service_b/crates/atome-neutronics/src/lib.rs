@@ -11,6 +11,11 @@ pub mod sp3;
 pub mod transient;
 pub mod xs;
 
+pub use cmfd::resident::{
+    CoarseRestriction, HostResidentBackend, HostRestrict, HostRestrictScratch, ResidentCmfdBackend,
+    ResidentTables, resident_cmfd_unsupported, solve_adjoint_cmfd_resident,
+    solve_eigenvalue_cmfd_resident,
+};
 pub use cmfd::{
     CmfdConfig, CmfdEigenSolution, CmfdGroupMode, CoarseCmfdOperator, CoarseGroupMap,
     CpuFineGroupSweeper, FineGroupSweeper, condense_cmfd_operator,

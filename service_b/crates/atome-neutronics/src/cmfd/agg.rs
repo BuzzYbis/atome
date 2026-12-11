@@ -382,6 +382,72 @@ impl AggState {
     }
 }
 
+impl AggState {
+    /// Fine cells per node.
+    pub(super) fn block(&self) -> usize {
+        self.plan.block
+    }
+
+    /// Node "mesh cache" (node volumes, coarse faces with their areas, boundary faces).
+    pub(super) fn coarse(&self) -> &CmfdMeshCache {
+        &self.plan.coarse
+    }
+
+    /// CSR offsets of each coarse interior face into its `(fine interior slot, orientation)` members.
+    pub(super) fn coarse_face_members(&self) -> (&[usize], &[(usize, f64)]) {
+        (&self.plan.cif_ptr, &self.plan.cif_fine)
+    }
+
+    /// Node-level scratch shaped like the state's own node buffers.
+    pub(super) fn new_node_scratch(&self, gc: usize) -> CellCollapseBuffers {
+        CellCollapseBuffers::new(self.plan.coarse.n_cells, gc, gc, TransportMode::DiffusionP1)
+    }
+
+    /// Host restriction of `phi` (fine cells already collapsed in `fine_bufs`) into `node` and `j0`,
+    /// exactly the arithmetic of [`restrict_into_state`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "host restriction into caller-owned node and face buffers"
+    )]
+    pub(super) fn restrict_host(
+        &self,
+        fine: &CmfdMeshCache,
+        fine_bufs: &CellCollapseBuffers,
+        group_map: &CoarseGroupMap,
+        flux_floor: f64,
+        phi: &[f64],
+        node: &mut CellCollapseBuffers,
+        j0: &mut [f64],
+    ) {
+        let gc = group_map.n_coarse;
+        aggregate_cells(&self.plan, fine, fine_bufs, gc, flux_floor, node);
+        aggregate_currents(&self.plan, fine, fine_bufs, phi, group_map, j0);
+    }
+
+    /// Loads a `1G` node restriction (computed elsewhere, e.g. on a GPU) into the state's buffers.
+    pub(super) fn load_restriction(&mut self, r: &super::resident::CoarseRestriction) {
+        let b = &mut self.bufs.bufs;
+        b.phi_c_raw.copy_from_slice(&r.raw);
+        b.phi_c_pos.copy_from_slice(&r.pos);
+        b.sig_r_coarse.copy_from_slice(&r.sig_r);
+        b.sig_bz_coarse.copy_from_slice(&r.sig_bz);
+        b.d_coarse.copy_from_slice(&r.d);
+        b.nu_sig_f.copy_from_slice(&r.nsf);
+        b.chi.copy_from_slice(&r.chi);
+        b.has_upscatter = false;
+        self.bufs.j0.copy_from_slice(&r.j0);
+    }
+
+    /// `(restricted node flux, node flux of the last coarse solve)` (`1G`).
+    pub(super) fn node_fluxes(&self) -> (&[f64], &[f64]) {
+        let n = self.plan.coarse.n_cells;
+        (
+            &self.bufs.bufs.phi_c_raw[..n],
+            &self.bufs.coarse_ws.c_phi[..n],
+        )
+    }
+}
+
 /// Condenses the energy-collapsed fine cells into node flux, rates, scattering and spectrum.
 fn aggregate_cells(
     plan: &AggPlan,
@@ -522,34 +588,40 @@ fn aggregate_currents(
     }
 }
 
-/// One aggregated coarse step: condense, solve the node eigenproblem, prolong into `phi_work`.
-/// Returns the coarse eigenvalue and whether the prolongation was applied.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal aggregated CMFD step mirroring the cell-wise coarse step"
-)]
-pub(super) fn apply_agg_coarse_step(
+/// Fine-level restriction of `phi` onto the nodes: collapsed node cross sections in the state's
+/// node buffers and coarse-face currents in its `j0` (interior faces, then boundary faces).
+pub(super) fn restrict_into_state(
     state: &mut AggState,
     fine: &CmfdMeshCache,
     fine_bufs: &CellCollapseBuffers,
-    op: &MultiGroupOperator,
+    group_map: &CoarseGroupMap,
+    flux_floor: f64,
+    phi: &[f64],
+) {
+    let AggState { plan, bufs: ab } = state;
+    let gc = group_map.n_coarse;
+    aggregate_cells(plan, fine, fine_bufs, gc, flux_floor, &mut ab.bufs);
+    aggregate_currents(plan, fine, fine_bufs, phi, group_map, &mut ab.j0);
+}
+
+/// Assembles the node problem from the restricted state (`face_j0` supplied, so the fine flux is
+/// never read) and solves its eigenproblem; `Some(k_c)` leaves the node flux in the coarse
+/// workspace (`coarse_ws.c_phi`), next to the restricted node flux (`bufs.phi_c_raw`).
+pub(super) fn coarse_solve_state(
+    state: &mut AggState,
     group_map: &CoarseGroupMap,
     cmfd_cfg: &CmfdConfig,
     (coarse_tol, coarse_max_outer): (f64, usize),
-    (omega, k): (f64, f64),
-    phi: &[f64],
-    phi_work: &mut [f64],
-) -> (f64, bool) {
+    k: f64,
+) -> Option<f64> {
     let AggState { plan, bufs: ab } = state;
     let gc = group_map.n_coarse;
     let n_agg = plan.coarse.n_cells;
-    aggregate_cells(plan, fine, fine_bufs, gc, cmfd_cfg.flux_floor, &mut ab.bufs);
-    aggregate_currents(plan, fine, fine_bufs, phi, group_map, &mut ab.j0);
     for c in 0..gc {
         assemble_coarse_group_within_into(
             &plan.coarse,
             &ab.bufs,
-            phi,
+            &[],
             c,
             (c, c + 1),
             gc,
@@ -574,7 +646,7 @@ pub(super) fn apply_agg_coarse_step(
         nu_sig_f: &ab.bufs.nu_sig_f,
         chi: &ab.bufs.chi,
     };
-    let Ok((k_c, _)) = solve_coarse_eigenvalue_ws(
+    solve_coarse_eigenvalue_ws(
         &view,
         k,
         &ab.bufs.phi_c_raw,
@@ -584,9 +656,36 @@ pub(super) fn apply_agg_coarse_step(
         cmfd_cfg.coarse_max_inner,
         cmfd_cfg.coarse_gmres_restart,
         &mut ab.coarse_ws,
-    ) else {
+    )
+    .ok()
+    .map(|(k_c, _)| k_c)
+}
+
+/// One aggregated coarse step: condense, solve the node eigenproblem, prolong into `phi_work`.
+/// Returns the coarse eigenvalue and whether the prolongation was applied.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal aggregated CMFD step mirroring the cell-wise coarse step"
+)]
+pub(super) fn apply_agg_coarse_step(
+    state: &mut AggState,
+    fine: &CmfdMeshCache,
+    fine_bufs: &CellCollapseBuffers,
+    op: &MultiGroupOperator,
+    group_map: &CoarseGroupMap,
+    cmfd_cfg: &CmfdConfig,
+    coarse_sched: (f64, usize),
+    (omega, k): (f64, f64),
+    phi: &[f64],
+    phi_work: &mut [f64],
+) -> (f64, bool) {
+    restrict_into_state(state, fine, fine_bufs, group_map, cmfd_cfg.flux_floor, phi);
+    let Some(k_c) = coarse_solve_state(state, group_map, cmfd_cfg, coarse_sched, k) else {
         return (k, false);
     };
+    let AggState { plan, bufs: ab } = state;
+    let gc = group_map.n_coarse;
+    let n_agg = plan.coarse.n_cells;
     let nc = fine.n_cells;
     let b = plan.block;
     for c in 0..gc {

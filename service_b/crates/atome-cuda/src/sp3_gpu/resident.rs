@@ -1,0 +1,880 @@
+//! Device-resident GPU backend of `atome_neutronics::solve_eigenvalue_cmfd_resident`
+//! (`--features cuda`).
+//!
+//! The fine flux pair, its work copy and the best iterate stay on the device for the whole solve.
+//! Per CMFD cycle the device restricts the flux onto the aggregation nodes (`cmfd_resident.cu`),
+//! the host downloads the node data and coarse-face currents (`7 n_nodes + n_faces` doubles),
+//! solves the node problem with the CPU code and uploads one prolongation ratio per node; the
+//! sweeps, fission sources, deltas and residual run on the device. Every new kernel launch goes
+//! through [`crate::launch::CheckedLaunch`] with Creusot-`C30`-checked extents.
+
+use std::sync::Arc;
+
+use atome_data::SolverErr;
+use atome_kernel::launch::{checked_extent2, i32_count, i64_count, reduce_launch_grid};
+use atome_neutronics::{
+    CoarseRestriction, HostRestrict, MultiGroupOperator, ResidentCmfdBackend, ResidentTables,
+};
+use cudarc::driver::{CudaSlice, CudaStream};
+
+use super::{GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS};
+use crate::kernels::GpuKernelLibrary;
+use crate::launch::CheckedLaunch;
+
+/// Threads per block of every resident kernel launch.
+const BLOCK: u32 = 256;
+
+/// Cumulative timings and traffic of one resident solve (filled while the backend lives).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ResidentGpuStats {
+    /// Backend construction: tables upload and operator preparation `[ns]`.
+    pub setup_ns: u64,
+    /// Host-to-device uploads (warm start, prolongation ratios) `[ns]`.
+    pub h2d_ns: u64,
+    /// Device restriction kernels plus node-data download `[ns]`.
+    pub restrict_ns: u64,
+    /// Device fine sweeps `[ns]`.
+    pub sweep_ns: u64,
+    /// Bytes moved between host and device after setup.
+    pub bytes_moved: usize,
+}
+
+fn dev_err(what: &str, e: impl std::fmt::Debug) -> SolverErr {
+    SolverErr::InvalidInput(format!("resident CMFD {what}: {e:?}"))
+}
+
+fn elapsed_ns(t0: std::time::Instant) -> u64 {
+    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn to_i32_vec(src: &[u32], what: &str) -> Result<Vec<i32>, SolverErr> {
+    src.iter()
+        .map(|&v| {
+            i32::try_from(v).map_err(|_| {
+                SolverErr::InvalidInput(format!("resident CMFD {what} index {v} exceeds i32"))
+            })
+        })
+        .collect()
+}
+
+/// Kernel counts of one problem, checked to fit the kernels' `int` / `long long` parameters.
+struct Counts {
+    n_cells: usize,
+    n_groups: usize,
+    total: usize,
+    n_nodes: usize,
+    n_cif: usize,
+    n_bnd: usize,
+    nc: i32,
+    ng: i32,
+    block: i32,
+    nn: i32,
+    ncif: i32,
+    nbnd: i32,
+    total_l: i64,
+}
+
+impl Counts {
+    fn new(t: &ResidentTables<'_>) -> Result<Self, SolverErr> {
+        let fit = |v: usize, what: &str| {
+            i32_count(v).ok_or_else(|| {
+                SolverErr::InvalidInput(format!("resident CMFD {what}={v} exceeds a kernel int"))
+            })
+        };
+        let cells_groups = checked_extent2(t.n_cells, t.n_groups)
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD extent overflow".to_owned()))?;
+        let total = checked_extent2(cells_groups, 2)
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD extent overflow".to_owned()))?;
+        if t.n_nodes.checked_mul(t.block) != Some(t.n_cells) {
+            return Err(SolverErr::InvalidInput(
+                "resident CMFD nodes do not tile the cells (C27)".to_owned(),
+            ));
+        }
+        Ok(Self {
+            n_cells: t.n_cells,
+            n_groups: t.n_groups,
+            total,
+            n_nodes: t.n_nodes,
+            n_cif: t.cif_area.len(),
+            n_bnd: t.bnd_area.len(),
+            nc: fit(t.n_cells, "n_cells")?,
+            ng: fit(t.n_groups, "n_groups")?,
+            block: fit(t.block, "block")?,
+            nn: fit(t.n_nodes, "n_nodes")?,
+            ncif: fit(t.cif_area.len(), "n_cif")?,
+            nbnd: fit(t.bnd_area.len(), "n_bnd")?,
+            total_l: i64_count(total).ok_or_else(|| {
+                SolverErr::InvalidInput("resident CMFD extent exceeds long long".to_owned())
+            })?,
+        })
+    }
+}
+
+/// Static device tables of the restriction and fission kernels.
+struct DevTables {
+    vol: CudaSlice<f64>,
+    node_vol: CudaSlice<f64>,
+    sig_t: CudaSlice<f64>,
+    scat_col: CudaSlice<f64>,
+    d0: CudaSlice<f64>,
+    prod: CudaSlice<f64>,
+    sum_s_unw: CudaSlice<f64>,
+    chi_cell: CudaSlice<f64>,
+    f_prod: CudaSlice<f64>,
+    f_emit: CudaSlice<f64>,
+    cif_ptr: CudaSlice<i32>,
+    cif_owner: CudaSlice<i32>,
+    cif_neighbor: CudaSlice<i32>,
+    cif_sign: CudaSlice<f64>,
+    cif_tau: CudaSlice<f64>,
+    cif_area: CudaSlice<f64>,
+    bnd_owner: CudaSlice<i32>,
+    bnd_area: CudaSlice<f64>,
+    bnd_h: CudaSlice<f64>,
+    cif_members: usize,
+    flux_floor: f64,
+    bz2: f64,
+}
+
+/// Uploads `src`, or a single zero when empty (zero-length device buffers are not allocated).
+fn up<T: cudarc::driver::DeviceRepr + Default + Copy>(
+    stream: &Arc<CudaStream>,
+    src: &[T],
+    what: &str,
+) -> Result<CudaSlice<T>, SolverErr> {
+    let one = [T::default()];
+    let host = if src.is_empty() { &one[..] } else { src };
+    stream.clone_htod(host).map_err(|e| dev_err(what, e))
+}
+
+impl DevTables {
+    fn upload(stream: &Arc<CudaStream>, t: &ResidentTables<'_>) -> Result<Self, SolverErr> {
+        let (f_prod, f_emit) = if t.adjoint {
+            (t.chi, t.nu_sig_f)
+        } else {
+            (t.nu_sig_f, t.chi)
+        };
+        let bnd_h: Vec<f64> = t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect();
+        Ok(Self {
+            vol: up(stream, t.cell_volumes, "volumes")?,
+            node_vol: up(stream, t.node_volumes, "node volumes")?,
+            sig_t: up(stream, t.sig_t, "sig_t")?,
+            scat_col: up(stream, t.scat_col, "scat_col")?,
+            d0: up(stream, t.d0, "d0")?,
+            prod: up(stream, t.prod, "prod")?,
+            sum_s_unw: up(stream, t.sum_s_unw, "sum_s_unw")?,
+            chi_cell: up(stream, t.chi_cell, "chi_cell")?,
+            f_prod: up(stream, f_prod, "fission production")?,
+            f_emit: up(stream, f_emit, "fission spectrum")?,
+            cif_ptr: up(stream, &to_i32_vec(&t.cif_ptr, "cif_ptr")?, "cif_ptr")?,
+            cif_owner: up(stream, &to_i32_vec(&t.cif_owner, "cif_owner")?, "cif_owner")?,
+            cif_neighbor: up(
+                stream,
+                &to_i32_vec(&t.cif_neighbor, "cif_neighbor")?,
+                "cif_nei",
+            )?,
+            cif_sign: up(stream, &t.cif_sign, "cif_sign")?,
+            cif_tau: up(stream, &t.cif_tau, "cif_tau")?,
+            cif_area: up(stream, &t.cif_area, "cif_area")?,
+            bnd_owner: up(stream, &to_i32_vec(&t.bnd_owner, "bnd_owner")?, "bnd_owner")?,
+            bnd_area: up(stream, &t.bnd_area, "bnd_area")?,
+            bnd_h: up(stream, &bnd_h, "bnd_h")?,
+            cif_members: t.cif_owner.len(),
+            flux_floor: t.flux_floor,
+            bz2: t.bz2,
+        })
+    }
+}
+
+/// Borrowed launch context of the resident kernels (disjoint from the resident vectors).
+struct Kern<'k> {
+    lib: &'k GpuKernelLibrary,
+    stream: &'k Arc<CudaStream>,
+    c: &'k Counts,
+    t: &'k DevTables,
+}
+
+impl Kern<'_> {
+    fn grid(n: usize) -> Result<u32, SolverErr> {
+        crate::kernels::checked_grid_1d(n, BLOCK)
+    }
+
+    fn reduce_grid(n: usize) -> Result<(u32, usize), SolverErr> {
+        let cap = u32::try_from(PCG_REDUCE_MAX_BLOCKS)
+            .map_err(|_| SolverErr::InvalidInput("reduction cap exceeds u32".to_owned()))?;
+        let grid = reduce_launch_grid(n, cap)
+            .ok_or_else(|| SolverErr::InvalidInput("empty reduction cap".to_owned()))?;
+        let g = usize::try_from(grid)
+            .map_err(|_| SolverErr::InvalidInput("reduction grid exceeds usize".to_owned()))?;
+        Ok((grid, g))
+    }
+
+    /// `dst = alpha src` over the full flux extent.
+    fn scale_copy(
+        &self,
+        alpha: f64,
+        src: &CudaSlice<f64>,
+        dst: &mut CudaSlice<f64>,
+    ) -> Result<(), SolverErr> {
+        let n = self.c.total;
+        CheckedLaunch::new(
+            self.stream,
+            &self.lib.cmfd_scale_copy_f64,
+            "cmfd_scale_copy_f64",
+        )?
+        .long(&self.c.total_l)
+        .real(&alpha)
+        .src_f64(src, n)
+        .dst_f64(dst, n)
+        .launch(Self::grid(n)?, BLOCK)
+    }
+
+    /// `x *= alpha` over the full flux extent.
+    fn scale(&self, alpha: f64, x: &mut CudaSlice<f64>) -> Result<(), SolverErr> {
+        let n = self.c.total;
+        CheckedLaunch::new(self.stream, &self.lib.cmfd_scale_f64, "cmfd_scale_f64")?
+            .long(&self.c.total_l)
+            .real(&alpha)
+            .dst_f64(x, n)
+            .launch(Self::grid(n)?, BLOCK)
+    }
+
+    /// `y = F x` (`F^T x` for the adjoint: the tables swap production and spectrum).
+    fn fission(&self, x: &CudaSlice<f64>, y: &mut CudaSlice<f64>) -> Result<(), SolverErr> {
+        let (nc, ng) = (self.c.n_cells, self.c.n_groups);
+        CheckedLaunch::new(self.stream, &self.lib.cmfd_fission_f64, "cmfd_fission_f64")?
+            .int(&self.c.nc)
+            .int(&self.c.ng)
+            .src_f64(&self.t.vol, nc)
+            .src_f64(&self.t.f_prod, nc * ng)
+            .src_f64(&self.t.f_emit, nc * ng)
+            .src_f64(x, self.c.total)
+            .dst_f64(y, self.c.total)
+            .launch(Self::grid(nc)?, BLOCK)
+    }
+
+    /// `(a.a, a.b, b.b)`: block partials summed on the host in block order.
+    fn dot3(
+        &self,
+        a: &CudaSlice<f64>,
+        b: &CudaSlice<f64>,
+        part: &mut CudaSlice<f64>,
+        host_part: &mut [f64],
+        stats: &mut ResidentGpuStats,
+    ) -> Result<[f64; 3], SolverErr> {
+        let n = self.c.total;
+        let (grid, g) = Self::reduce_grid(n)?;
+        CheckedLaunch::new(
+            self.stream,
+            &self.lib.cmfd_dot3_partials_f64,
+            "cmfd_dot3_partials_f64",
+        )?
+        .long(&self.c.total_l)
+        .src_f64(a, n)
+        .src_f64(b, n)
+        .dst_f64(part, 3 * g)
+        .launch(grid, BLOCK)?;
+        self.read(part, &mut host_part[..3 * g], stats)?;
+        let mut s = [0.0_f64; 3];
+        for blk in host_part[..3 * g].as_chunks::<3>().0 {
+            s[0] += blk[0];
+            s[1] += blk[1];
+            s[2] += blk[2];
+        }
+        Ok(s)
+    }
+
+    fn read(
+        &self,
+        part: &CudaSlice<f64>,
+        out: &mut [f64],
+        stats: &mut ResidentGpuStats,
+    ) -> Result<(), SolverErr> {
+        let len = out.len();
+        self.stream
+            .memcpy_dtoh(&part.slice(..len), out)
+            .map_err(|e| dev_err("partials download", e))?;
+        stats.bytes_moved = stats.bytes_moved.saturating_add(len * 8);
+        Ok(())
+    }
+}
+
+/// Device-resident [`ResidentCmfdBackend`] (`--features cuda`).
+pub struct GpuResidentCmfd<'a> {
+    sp3: GpuSp3Solver<'a>,
+    lib: &'a GpuKernelLibrary,
+    stream: Arc<CudaStream>,
+    cache: &'a mut GpuSp3SessionCache,
+    adjoint: bool,
+    c: Counts,
+    t: DevTables,
+    phi: CudaSlice<f64>,
+    q: CudaSlice<f64>,
+    phi_w: CudaSlice<f64>,
+    q_w: CudaSlice<f64>,
+    best: CudaSlice<f64>,
+    cell_out: CudaSlice<f64>,
+    node_out: CudaSlice<f64>,
+    j0: CudaSlice<f64>,
+    ratio: CudaSlice<f64>,
+    part: CudaSlice<f64>,
+    host_node: Vec<f64>,
+    host_part: Vec<f64>,
+    stats: &'a mut ResidentGpuStats,
+}
+
+impl<'a> GpuResidentCmfd<'a> {
+    /// Prepares the session operator for `op` (direction from `tables`), uploads the restriction
+    /// and fission tables and allocates the resident vectors.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if a count does not fit the kernels, the operator has no
+    /// deduplicated device scatter, or a CUDA allocation / upload fails.
+    pub fn new(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        cache: &'a mut GpuSp3SessionCache,
+        op: &MultiGroupOperator,
+        tables: &ResidentTables<'_>,
+        stats: &'a mut ResidentGpuStats,
+    ) -> Result<Self, SolverErr> {
+        let t0 = std::time::Instant::now();
+        let stream = rt.context().default_stream();
+        let c = Counts::new(tables)?;
+        if c.total != op.total_dof() {
+            return Err(SolverErr::InvalidInput(
+                "resident CMFD tables do not match the operator".to_owned(),
+            ));
+        }
+        let _ = cache.prepare_for_multigroup(lib, &stream, op, tables.adjoint)?;
+        if cache.dedup.is_none() {
+            return Err(SolverErr::InvalidInput(
+                "resident CMFD needs the deduplicated device scatter".to_owned(),
+            ));
+        }
+        let t = DevTables::upload(&stream, tables)?;
+        let alloc = |n: usize, what: &str| {
+            stream
+                .alloc_zeros::<f64>(n.max(1))
+                .map_err(|e| dev_err(what, e))
+        };
+        let n_faces = c.n_cif + c.n_bnd;
+        let me = Self {
+            sp3: GpuSp3Solver::new(rt, lib),
+            lib,
+            phi: alloc(c.total, "phi")?,
+            q: alloc(c.total, "q")?,
+            phi_w: alloc(c.total, "phi_w")?,
+            q_w: alloc(c.total, "q_w")?,
+            best: alloc(c.total, "best")?,
+            cell_out: alloc(6 * c.n_cells, "cell_out")?,
+            node_out: alloc(7 * c.n_nodes, "node_out")?,
+            j0: alloc(n_faces, "j0")?,
+            ratio: alloc(c.n_nodes, "ratio")?,
+            part: alloc(3 * PCG_REDUCE_MAX_BLOCKS, "partials")?,
+            host_node: vec![0.0_f64; 7 * c.n_nodes],
+            host_part: vec![0.0_f64; 3 * PCG_REDUCE_MAX_BLOCKS],
+            stream,
+            cache,
+            adjoint: tables.adjoint,
+            c,
+            t,
+            stats,
+        };
+        me.stats.setup_ns = me.stats.setup_ns.saturating_add(elapsed_ns(t0));
+        Ok(me)
+    }
+
+    /// One device multigroup sweep `x = M^{-1}(scale * src)` warm from `start` into the session
+    /// buffer `d_x_all`, then `F x` into `d_rhs_all`; returns `(src.src, src.Fx, Fx.Fx)`.
+    fn sweep_and_dots(
+        &mut self,
+        work: bool,
+        scale: f64,
+        inner_cfg: (f64, bool, usize),
+    ) -> Result<[f64; 3], SolverErr> {
+        let t0 = std::time::Instant::now();
+        let (within_tol, _, max_inner) = inner_cfg;
+        let (nc, ng) = (self.c.n_cells, self.c.n_groups);
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        let GpuSp3SessionCache {
+            cached,
+            ws,
+            dedup,
+            cmfd_bufs,
+            ..
+        } = &mut *self.cache;
+        let bufs = cmfd_bufs
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD session buffers".to_owned()))?;
+        let cached = cached
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD cached BSR".to_owned()))?;
+        let ws = ws
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD PCG workspace".to_owned()))?;
+        let dedup = dedup
+            .as_ref()
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD scatter".to_owned()))?;
+        let (src, start) = if work {
+            (&self.q_w, &self.phi_w)
+        } else {
+            (&self.q, &self.phi)
+        };
+        k.scale_copy(scale, src, &mut bufs.d_rhs_all)?;
+        self.stream
+            .memcpy_dtod(start, &mut bufs.d_x_all)
+            .map_err(|e| dev_err("sweep start copy", e))?;
+        self.sp3.launch_init_phi0_cell_all(
+            &self.stream,
+            nc,
+            ng,
+            &bufs.d_x_all,
+            &mut bufs.d_phi0_cell,
+        )?;
+        let mut moved = 0_usize;
+        for step in 0..ng {
+            let g = if self.adjoint { ng - 1 - step } else { step };
+            let _ = self.sp3.solve_within_group_device_pcg_f64(
+                &self.stream,
+                cached,
+                g,
+                &bufs.d_rhs_all,
+                dedup,
+                &mut bufs.d_phi0_cell,
+                &mut bufs.d_x_all,
+                true,
+                within_tol,
+                max_inner,
+                ws,
+                &mut moved,
+            )?;
+        }
+        k.fission(&bufs.d_x_all, &mut bufs.d_rhs_all)?;
+        let dots = k.dot3(
+            src,
+            &bufs.d_rhs_all,
+            &mut self.part,
+            &mut self.host_part,
+            self.stats,
+        )?;
+        self.stats.sweep_ns = self.stats.sweep_ns.saturating_add(elapsed_ns(t0));
+        Ok(dots)
+    }
+
+    /// `(phi, q)` (or the work pair) `= (x, F x) * inv` from the session sweep buffers.
+    fn take_sweep(&mut self, work: bool, inv: f64) -> Result<(), SolverErr> {
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        let bufs =
+            self.cache.cmfd_bufs.as_ref().ok_or_else(|| {
+                SolverErr::InvalidInput("resident CMFD session buffers".to_owned())
+            })?;
+        let (phi, q) = if work {
+            (&mut self.phi_w, &mut self.q_w)
+        } else {
+            (&mut self.phi, &mut self.q)
+        };
+        k.scale_copy(inv, &bufs.d_x_all, phi)?;
+        k.scale_copy(inv, &bufs.d_rhs_all, q)
+    }
+
+    /// `q = F phi` (or the work pair) and `||q||`.
+    fn fission_norm(&mut self, work: bool) -> Result<f64, SolverErr> {
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        let (phi, q) = if work {
+            (&self.phi_w, &mut self.q_w)
+        } else {
+            (&self.phi, &mut self.q)
+        };
+        k.fission(phi, q)?;
+        let [qq, _, _] = k.dot3(q, q, &mut self.part, &mut self.host_part, self.stats)?;
+        Ok(qq.sqrt())
+    }
+
+    /// Scales the pair (`phi`, `q`) or the work pair by `inv`.
+    fn scale_pair(&mut self, work: bool, inv: f64) -> Result<(), SolverErr> {
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        let (phi, q) = if work {
+            (&mut self.phi_w, &mut self.q_w)
+        } else {
+            (&mut self.phi, &mut self.q)
+        };
+        k.scale(inv, phi)?;
+        k.scale(inv, q)
+    }
+}
+
+impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
+    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, SolverErr> {
+        if phi.len() != self.c.total {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        self.stream
+            .memcpy_htod(phi, &mut self.phi)
+            .map_err(|e| dev_err("warm start upload", e))?;
+        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(phi.len() * 8);
+        self.stats.h2d_ns = self.stats.h2d_ns.saturating_add(elapsed_ns(t0));
+        let q_norm = self.fission_norm(false)?;
+        if q_norm > 1.0e-30 && q_norm.is_finite() {
+            self.scale_pair(false, 1.0 / q_norm)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn init_flat(&mut self) -> Result<(), SolverErr> {
+        let n_pairs = self.c.n_cells * self.c.n_groups;
+        CheckedLaunch::new(
+            &self.stream,
+            &self.lib.cmfd_flat_init_f64,
+            "cmfd_flat_init_f64",
+        )?
+        .int(&self.c.nc)
+        .int(&self.c.ng)
+        .dst_f64(&mut self.phi, self.c.total)
+        .launch(Kern::grid(n_pairs)?, BLOCK)?;
+        let q0_norm = self.fission_norm(false)?;
+        if q0_norm <= 1.0e-30 || !q0_norm.is_finite() {
+            return Err(SolverErr::InvalidInput(
+                "initial fission source is zero (non-fissile core)".to_owned(),
+            ));
+        }
+        self.scale_pair(false, 1.0 / q0_norm)
+    }
+
+    fn init_sweep(
+        &mut self,
+        inner_cfg: (f64, bool, usize),
+        rayleigh: bool,
+    ) -> Result<f64, SolverErr> {
+        let [qq, qq_t, bb] = self.sweep_and_dots(false, 1.0, inner_cfg)?;
+        let mut k0 = 0.0_f64;
+        if rayleigh {
+            if qq_t <= 0.0 || !qq_t.is_finite() {
+                return Err(SolverErr::NonConverged(
+                    "initial fine sweep produced non-positive Rayleigh quotient".to_owned(),
+                ));
+            }
+            k0 = qq_t / qq;
+        }
+        let qn = bb.sqrt();
+        if !rayleigh && (qn <= 1.0e-30 || !qn.is_finite()) {
+            return Err(SolverErr::NonConverged(
+                "fission source vanished during a CMFD start sweep".to_owned(),
+            ));
+        }
+        self.take_sweep(false, 1.0 / qn)?;
+        Ok(k0)
+    }
+
+    fn restrict(
+        &mut self,
+        _host: &HostRestrict<'_>,
+        out: &mut CoarseRestriction,
+    ) -> Result<(), SolverErr> {
+        let t0 = std::time::Instant::now();
+        let (nc, ng, nn) = (self.c.n_cells, self.c.n_groups, self.c.n_nodes);
+        let xs_len = nc * ng;
+        CheckedLaunch::new(
+            &self.stream,
+            &self.lib.cmfd_collapse_cells_1g_f64,
+            "cmfd_collapse_cells_1g_f64",
+        )?
+        .int(&self.c.nc)
+        .int(&self.c.ng)
+        .real(&self.t.flux_floor)
+        .real(&self.t.bz2)
+        .src_f64(&self.t.sig_t, xs_len)
+        .src_f64(&self.t.scat_col, xs_len)
+        .src_f64(&self.t.d0, xs_len)
+        .src_f64(&self.t.prod, xs_len)
+        .src_f64(&self.t.sum_s_unw, nc)
+        .src_f64(&self.phi, self.c.total)
+        .dst_f64(&mut self.cell_out, 6 * nc)
+        .launch(Kern::grid(nc)?, BLOCK)?;
+        CheckedLaunch::new(
+            &self.stream,
+            &self.lib.cmfd_aggregate_nodes_1g_f64,
+            "cmfd_aggregate_nodes_1g_f64",
+        )?
+        .int(&self.c.nn)
+        .int(&self.c.block)
+        .int(&self.c.nc)
+        .real(&self.t.flux_floor)
+        .src_f64(&self.t.vol, nc)
+        .src_f64(&self.t.node_vol, nn)
+        .src_f64(&self.t.chi_cell, nc)
+        .src_f64(&self.cell_out, 6 * nc)
+        .dst_f64(&mut self.node_out, 7 * nn)
+        .launch(Kern::grid(nn)?, BLOCK)?;
+        let n_faces = self.c.n_cif + self.c.n_bnd;
+        let members = self.t.cif_members;
+        CheckedLaunch::new(
+            &self.stream,
+            &self.lib.cmfd_restrict_faces_f64,
+            "cmfd_restrict_faces_f64",
+        )?
+        .int(&self.c.ncif)
+        .int(&self.c.nbnd)
+        .int(&self.c.nc)
+        .int(&self.c.ng)
+        .src_i32(&self.t.cif_ptr, self.c.n_cif + 1)
+        .src_i32(&self.t.cif_owner, members)
+        .src_i32(&self.t.cif_neighbor, members)
+        .src_f64(&self.t.cif_sign, members)
+        .src_f64(&self.t.cif_tau, members * ng)
+        .src_f64(&self.t.cif_area, self.c.n_cif)
+        .src_i32(&self.t.bnd_owner, self.c.n_bnd)
+        .src_f64(&self.t.bnd_area, self.c.n_bnd)
+        .src_f64(&self.t.bnd_h, 2 * self.c.n_bnd * ng)
+        .src_f64(&self.phi, self.c.total)
+        .dst_f64(&mut self.j0, n_faces)
+        .launch(Kern::grid(n_faces)?, BLOCK)?;
+        self.stream
+            .memcpy_dtoh(&self.node_out.slice(..7 * nn), &mut self.host_node)
+            .map_err(|e| dev_err("node download", e))?;
+        self.stream
+            .memcpy_dtoh(&self.j0.slice(..n_faces), &mut out.j0[..n_faces])
+            .map_err(|e| dev_err("face current download", e))?;
+        for (k, dst) in [
+            &mut out.raw,
+            &mut out.pos,
+            &mut out.sig_r,
+            &mut out.sig_bz,
+            &mut out.d,
+            &mut out.nsf,
+            &mut out.chi,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            dst[..nn].copy_from_slice(&self.host_node[k * nn..(k + 1) * nn]);
+        }
+        self.stats.bytes_moved = self
+            .stats
+            .bytes_moved
+            .saturating_add((7 * nn + n_faces) * 8);
+        self.stats.restrict_ns = self.stats.restrict_ns.saturating_add(elapsed_ns(t0));
+        Ok(())
+    }
+
+    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, SolverErr> {
+        if let Some(ratio) = ratio {
+            let t0 = std::time::Instant::now();
+            self.stream
+                .memcpy_htod(ratio, &mut self.ratio)
+                .map_err(|e| dev_err("ratio upload", e))?;
+            self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(ratio.len() * 8);
+            self.stats.h2d_ns = self.stats.h2d_ns.saturating_add(elapsed_ns(t0));
+            let n_pairs = self.c.n_cells * self.c.n_groups;
+            CheckedLaunch::new(&self.stream, &self.lib.cmfd_prolong_f64, "cmfd_prolong_f64")?
+                .int(&self.c.nc)
+                .int(&self.c.ng)
+                .int(&self.c.block)
+                .src_f64(&self.ratio, self.c.n_nodes)
+                .src_f64(&self.phi, self.c.total)
+                .dst_f64(&mut self.phi_w, self.c.total)
+                .launch(Kern::grid(n_pairs)?, BLOCK)?;
+            let qn = self.fission_norm(true)?;
+            if qn > 1.0e-30 && qn.is_finite() {
+                self.scale_pair(true, 1.0 / qn)?;
+                return Ok(true);
+            }
+        }
+        self.stream
+            .memcpy_dtod(&self.phi, &mut self.phi_w)
+            .map_err(|e| dev_err("work copy", e))?;
+        self.stream
+            .memcpy_dtod(&self.q, &mut self.q_w)
+            .map_err(|e| dev_err("work copy", e))?;
+        Ok(false)
+    }
+
+    fn sweep_work(&mut self, k: &mut f64, inner_cfg: (f64, bool, usize)) -> Result<(), SolverErr> {
+        let [qq, qq_t, bb] = self.sweep_and_dots(true, 1.0 / *k, inner_cfg)?;
+        if qq_t <= 0.0 || !qq_t.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "fine-group sweep produced non-positive Rayleigh quotient".to_owned(),
+            ));
+        }
+        *k *= qq_t / qq;
+        let qn = bb.sqrt();
+        if qn <= 1.0e-30 || !qn.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "fission source norm collapsed during CMFD fine sweep".to_owned(),
+            ));
+        }
+        self.take_sweep(true, 1.0 / qn)
+    }
+
+    fn deltas(&mut self) -> Result<(f64, f64), SolverErr> {
+        let n = self.c.total;
+        let (grid, g) = Kern::reduce_grid(n)?;
+        CheckedLaunch::new(
+            &self.stream,
+            &self.lib.cmfd_delta_partials_f64,
+            "cmfd_delta_partials_f64",
+        )?
+        .long(&self.c.total_l)
+        .src_f64(&self.phi_w, n)
+        .src_f64(&self.phi, n)
+        .src_f64(&self.q_w, n)
+        .src_f64(&self.q, n)
+        .dst_f64(&mut self.part, 3 * g)
+        .launch(grid, BLOCK)?;
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        k.read(&self.part, &mut self.host_part[..3 * g], self.stats)?;
+        let (mut md, mut ma, mut sq) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for blk in self.host_part[..3 * g].as_chunks::<3>().0 {
+            md = md.max(blk[0]);
+            ma = ma.max(blk[1]);
+            sq += blk[2];
+        }
+        Ok((md / ma.max(1.0e-30), sq.sqrt()))
+    }
+
+    fn commit(&mut self) {
+        std::mem::swap(&mut self.phi, &mut self.phi_w);
+        std::mem::swap(&mut self.q, &mut self.q_w);
+    }
+
+    fn save_best(&mut self) -> Result<(), SolverErr> {
+        self.stream
+            .memcpy_dtod(&self.phi, &mut self.best)
+            .map_err(|e| dev_err("best copy", e))
+    }
+
+    fn residual(&mut self, k_eig: f64) -> Result<f64, SolverErr> {
+        let (nc, ng) = (self.c.n_cells, self.c.n_groups);
+        let dof_g = 2 * nc;
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        let [qq, _, _] = k.dot3(
+            &self.q,
+            &self.q,
+            &mut self.part,
+            &mut self.host_part,
+            self.stats,
+        )?;
+        let f_norm = qq.sqrt();
+        if f_norm <= 1.0e-30 || !f_norm.is_finite() {
+            return Err(SolverErr::NonConverged(
+                "fission source F * Phi vanished".to_owned(),
+            ));
+        }
+        let GpuSp3SessionCache {
+            cached,
+            ws,
+            dedup,
+            cmfd_bufs,
+            ..
+        } = &mut *self.cache;
+        let bufs = cmfd_bufs
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD session buffers".to_owned()))?;
+        let cached = cached
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD cached BSR".to_owned()))?;
+        let ws = ws
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD PCG workspace".to_owned()))?;
+        let dedup = dedup
+            .as_ref()
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD scatter".to_owned()))?;
+        k.scale_copy(1.0 / k_eig, &self.q, &mut bufs.d_rhs_all)?;
+        self.sp3.launch_init_phi0_cell_all(
+            &self.stream,
+            nc,
+            ng,
+            &self.phi,
+            &mut bufs.d_phi0_cell,
+        )?;
+        let dof_l = i64_count(dof_g)
+            .ok_or_else(|| SolverErr::InvalidInput("group extent exceeds long long".to_owned()))?;
+        let (grid, gsz) = Kern::reduce_grid(dof_g)?;
+        let mut sum = 0.0_f64;
+        let mut moved = 0_usize;
+        for g in 0..ng {
+            self.sp3.launch_group_scatter_rhs(
+                &self.stream,
+                nc,
+                ng,
+                g,
+                &bufs.d_rhs_all,
+                dedup,
+                &bufs.d_phi0_cell,
+                &mut ws.b,
+            )?;
+            self.stream
+                .memcpy_dtod(&self.phi.slice(g * dof_g..(g + 1) * dof_g), &mut ws.x)
+                .map_err(|e| dev_err("residual group copy", e))?;
+            let bsr = cached.prepare_group(self.lib, &self.stream, g, &mut moved)?;
+            self.sp3.launch_bsr_spmv(
+                &self.stream,
+                nc,
+                (bsr.rp, bsr.ci, bsr.vals),
+                &ws.x,
+                &mut ws.ap,
+            )?;
+            CheckedLaunch::new(
+                &self.stream,
+                &self.lib.cmfd_sub_sq_partials_f64,
+                "cmfd_sub_sq_partials_f64",
+            )?
+            .long(&dof_l)
+            .src_f64(&ws.ap, dof_g)
+            .src_f64(&ws.b, dof_g)
+            .dst_f64(&mut self.part, gsz)
+            .launch(grid, BLOCK)?;
+            k.read(&self.part, &mut self.host_part[..gsz], self.stats)?;
+            for v in &self.host_part[..gsz] {
+                sum += v;
+            }
+        }
+        Ok(sum.sqrt() / f_norm)
+    }
+
+    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+        if out.len() != self.c.total {
+            return Err(SolverErr::InvalidInput(
+                "resident CMFD download length mismatch".to_owned(),
+            ));
+        }
+        let src = if best { &self.best } else { &self.phi };
+        self.stream
+            .memcpy_dtoh(src, out)
+            .map_err(|e| dev_err("flux download", e))?;
+        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(out.len() * 8);
+        Ok(())
+    }
+}

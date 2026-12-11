@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_i32_count": { "prover": "alt-ergo", "time": 0.014 } }
+  }
+}

@@ -14,6 +14,10 @@ pub const CRAM16_BATCHED_KERNEL_SRC: &str = include_str!("../kernels/cram16_batc
 /// Embedded self-contained CUDA C++17 source for wire-wrapped subchannel fluid & pin `TDMA` TH.
 pub const SUBCHANNEL_TH_KERNEL_SRC: &str = include_str!("../kernels/subchannel_th.cu");
 
+/// Embedded self-contained CUDA C++17 source of the device-resident `odCMFD` cycle (fission
+/// sources, node/face restriction, prolongation, deterministic partial reductions).
+pub const CMFD_RESIDENT_KERNEL_SRC: &str = include_str!("../kernels/cmfd_resident.cu");
+
 /// Returns Creusot-proved (`C29`) 1D CUDA grid dimension covering `n_items` with `block_size`.
 ///
 /// # Errors
@@ -34,6 +38,7 @@ pub fn validate_embedded_kernels_metadata() -> bool {
         SP3_BSR_KERNEL_SRC,
         CRAM16_BATCHED_KERNEL_SRC,
         SUBCHANNEL_TH_KERNEL_SRC,
+        CMFD_RESIDENT_KERNEL_SRC,
     ];
     srcs.iter().all(|s| {
         !s.contains("#include")
@@ -98,6 +103,28 @@ pub struct GpuKernelLibrary {
     pub subchannel_axial_march_block_f64: cudarc::driver::CudaFunction,
     /// Per-pin radial `TDMA` + Picard conduction kernel (1 thread / physical pin).
     pub subchannel_pin_tdma_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: unit leading moment initial flux.
+    pub cmfd_flat_init_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: fission source `F x` / `F^T x`.
+    pub cmfd_fission_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: `dst = alpha src`.
+    pub cmfd_scale_copy_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: `x *= alpha` (64-bit length).
+    pub cmfd_scale_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: multiplicative node prolongation.
+    pub cmfd_prolong_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: per-cell `1G` energy collapse.
+    pub cmfd_collapse_cells_1g_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: per-node aggregation of collapsed cells.
+    pub cmfd_aggregate_nodes_1g_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: coarse-face currents.
+    pub cmfd_restrict_faces_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: `(a.a, a.b, b.b)` block partials.
+    pub cmfd_dot3_partials_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: `(max|dphi|, max|phi|, sum dq^2)` block partials.
+    pub cmfd_delta_partials_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: `sum (a - b)^2` block partials.
+    pub cmfd_sub_sq_partials_f64: cudarc::driver::CudaFunction,
     /// Total time spent compiling/loading NVRTC PTX modules during initialization `[s]`.
     pub nvrtc_init_s: f64,
     /// Number of NVRTC modules served from SHA-256 disk PTX cache.
@@ -133,7 +160,7 @@ fn load_fn(
 
 #[cfg(feature = "cuda")]
 impl GpuKernelLibrary {
-    /// Compiles (or loads from SHA-256 [`crate::PtxDiskCache`]) and loads all three M8b `.cu` modules
+    /// Compiles (or loads from SHA-256 [`crate::PtxDiskCache`]) and loads all four M8b `.cu` modules
     /// targeting the active GPU compute capability (`compute_120` on Blackwell RTX).
     ///
     /// # Errors
@@ -150,9 +177,11 @@ impl GpuKernelLibrary {
             compile_and_load_module(rt, cache, "cram16_batched", CRAM16_BATCHED_KERNEL_SRC)?;
         let (m_sub, h_sub) =
             compile_and_load_module(rt, cache, "subchannel_th", SUBCHANNEL_TH_KERNEL_SRC)?;
+        let (m_res, h_res) =
+            compile_and_load_module(rt, cache, "cmfd_resident", CMFD_RESIDENT_KERNEL_SRC)?;
         let mut hits = 0_usize;
         let mut misses = 0_usize;
-        for hit in [h_sp3, h_cram, h_sub] {
+        for hit in [h_sp3, h_cram, h_sub, h_res] {
             if hit {
                 hits += 1;
             } else {
@@ -189,6 +218,17 @@ impl GpuKernelLibrary {
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
             subchannel_axial_march_block_f64: load_fn(&m_sub, "subchannel_axial_march_block_f64")?,
             subchannel_pin_tdma_f64: load_fn(&m_sub, "subchannel_pin_tdma_f64")?,
+            cmfd_flat_init_f64: load_fn(&m_res, "cmfd_flat_init_f64")?,
+            cmfd_fission_f64: load_fn(&m_res, "cmfd_fission_f64")?,
+            cmfd_scale_copy_f64: load_fn(&m_res, "cmfd_scale_copy_f64")?,
+            cmfd_scale_f64: load_fn(&m_res, "cmfd_scale_f64")?,
+            cmfd_prolong_f64: load_fn(&m_res, "cmfd_prolong_f64")?,
+            cmfd_collapse_cells_1g_f64: load_fn(&m_res, "cmfd_collapse_cells_1g_f64")?,
+            cmfd_aggregate_nodes_1g_f64: load_fn(&m_res, "cmfd_aggregate_nodes_1g_f64")?,
+            cmfd_restrict_faces_f64: load_fn(&m_res, "cmfd_restrict_faces_f64")?,
+            cmfd_dot3_partials_f64: load_fn(&m_res, "cmfd_dot3_partials_f64")?,
+            cmfd_delta_partials_f64: load_fn(&m_res, "cmfd_delta_partials_f64")?,
+            cmfd_sub_sq_partials_f64: load_fn(&m_res, "cmfd_sub_sq_partials_f64")?,
             nvrtc_init_s: t_init.elapsed().as_secs_f64(),
             ptx_cache_hits: hits,
             ptx_cache_misses: misses,

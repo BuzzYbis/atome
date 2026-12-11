@@ -12,7 +12,9 @@ Arguments:
   auto|l4|a100|g4|h100   Target GPU slot (default: auto via nvidia-smi)
 
 Options:
-  --mode <mode>          micro (default) | timeline (nsys) | counters (ncu)
+  --mode <mode>          micro (default) | timeline (nsys) | counters (ncu) |
+                         sanitize (compute-sanitizer memcheck, racecheck, synccheck, initcheck
+                         on reduced sizes; fails on the first reported error)
   --label <name>         Output label under export/gpu_bench/<slot>/<label>/ (default: latest)
   --compare <dir>        Compare against baseline run directory containing gpu_micro_bench.csv
   --kernels <list>       all | spmv,spmv_dot,pcg,scatter,pin_recon,cram,th,pcie,spx33g (default: all)
@@ -140,9 +142,9 @@ case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
 esac
 
 case "${MODE}" in
-  micro|timeline|counters) ;;
+  micro|timeline|counters|sanitize) ;;
   *)
-    echo "error: invalid --mode '${MODE}' (expected micro | timeline | counters)" >&2
+    echo "error: invalid --mode '${MODE}' (expected micro | timeline | counters | sanitize)" >&2
     exit 2
     ;;
 esac
@@ -242,6 +244,15 @@ if [[ "${MODE}" == "counters" ]]; then
   EFFECTIVE_WARMUP=1
 fi
 
+if [[ "${MODE}" == "sanitize" ]]; then
+  # compute-sanitizer slows kernels 10-100x: shrink the default problems (explicit sizes are kept).
+  [[ "${SPX_NZ}" == "40" ]] && SPX_NZ="4"
+  [[ "${TH_NZ}" == "40" ]] && TH_NZ="4"
+  [[ "${CRAM_ZONES}" == "2048" ]] && CRAM_ZONES="64"
+  EFFECTIVE_ITERS=1
+  EFFECTIVE_WARMUP=0
+fi
+
 CLI_ARGS=(
   profile-gpu "${OUT_DIR}"
   --kernels "${EFFECTIVE_KERNELS}"
@@ -283,6 +294,22 @@ case "${MODE}" in
       --force-overwrite \
       -o "${OUT_DIR}/ncu_counters" \
       -- "${ATOME_BIN}" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
+    ;;
+  sanitize)
+    if [[ "${DRY_RUN}" -eq 0 ]] && ! command -v compute-sanitizer >/dev/null 2>&1; then
+      echo "error: 'compute-sanitizer' (CUDA toolkit) not found on PATH" >&2
+      exit 1
+    fi
+    # Out-of-bounds / misaligned accesses, shared-memory races, illegal barriers, and reads of
+    # uninitialized device memory, over every kernel the micro bench launches (resident CMFD included).
+    for tool in memcheck racecheck synccheck initcheck; do
+      run_cmd compute-sanitizer --tool "${tool}" --error-exitcode 1 \
+        --log-file "${OUT_DIR}/sanitize_${tool}.log" \
+        -- "${ATOME_BIN}" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
+      if [[ "${DRY_RUN}" -eq 0 ]]; then
+        echo "[gpu_bench] compute-sanitizer ${tool}: clean (${OUT_DIR}/sanitize_${tool}.log)"
+      fi
+    done
     ;;
 esac
 

@@ -87,6 +87,23 @@ pub fn estimate_tier2b_th_vram_bytes(
     Ok(fluid_bytes.saturating_add(pin_bytes))
 }
 
+/// Subchannels per assembly the axial-march kernel stages in shared memory
+/// (`ATOME_MAX_SUB_SHMEM` in `subchannel_th.cu`).
+pub const MAX_SHMEM_SUBCHANNELS: usize = 600;
+
+/// `n_sub` as the kernels' `int`, refused above [`MAX_SHMEM_SUBCHANNELS`]: the axial-march kernel
+/// returns without writing anything for larger assemblies, which would leave stale outputs.
+#[cfg(feature = "cuda")]
+fn shmem_subchannels(n_sub: usize) -> Result<i32, SolverErr> {
+    if n_sub == 0 || n_sub > MAX_SHMEM_SUBCHANNELS {
+        return Err(SolverErr::InvalidInput(format!(
+            "subchannel GPU kernels support 1..={MAX_SHMEM_SUBCHANNELS} subchannels per assembly, got {n_sub}"
+        )));
+    }
+    atome_kernel::launch::i32_count(n_sub)
+        .ok_or_else(|| SolverErr::InvalidInput("n_sub exceeds a kernel int".to_owned()))
+}
+
 /// Batched homogeneous-bundle GPU solve output for M8a parity & M8b full-core Tier 2b TH.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuSubchannelBatchOut {
@@ -303,7 +320,7 @@ impl<'a> GpuSubchannelEngine<'a> {
 
         let (n_sa_i, n_sub_i, nz_i, n_pins_i) = (
             i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?,
-            i32::try_from(g.n_sub).map_err(|_| SolverErr::InvalidInput("n_sub".to_owned()))?,
+            shmem_subchannels(g.n_sub)?,
             i32::try_from(nz).map_err(|_| SolverErr::InvalidInput("nz".to_owned()))?,
             i32::try_from(g.n_pins).map_err(|_| SolverErr::InvalidInput("n_pins".to_owned()))?,
         );
@@ -427,7 +444,7 @@ impl<'a> GpuSubchannelEngine<'a> {
 
         let (n_sa_i, n_sub_i, nz_i, n_pins_i) = (
             i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?,
-            i32::try_from(g.n_sub).map_err(|_| SolverErr::InvalidInput("n_sub".to_owned()))?,
+            shmem_subchannels(g.n_sub)?,
             i32::try_from(nz).map_err(|_| SolverErr::InvalidInput("nz".to_owned()))?,
             i32::try_from(g.n_pins).map_err(|_| SolverErr::InvalidInput("n_pins".to_owned()))?,
         );
@@ -555,7 +572,7 @@ impl<'a> GpuSubchannelEngine<'a> {
 
         let (n_sa_i, n_sub_i, nz_i, n_pins_i) = (
             i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?,
-            i32::try_from(g.n_sub).map_err(|_| SolverErr::InvalidInput("n_sub".to_owned()))?,
+            shmem_subchannels(g.n_sub)?,
             i32::try_from(nz).map_err(|_| SolverErr::InvalidInput("nz".to_owned()))?,
             i32::try_from(g.n_pins).map_err(|_| SolverErr::InvalidInput("n_pins".to_owned()))?,
         );

@@ -11,6 +11,7 @@ pub mod context;
 pub mod cram_gpu;
 pub mod gpu_bench;
 pub mod kernels;
+pub mod launch;
 pub mod nvrtc_cache;
 pub mod operators;
 pub mod oracle_verify;
@@ -37,9 +38,10 @@ pub use gpu_bench::{query_device_peak_spec, sample_used_vram_mib, time_cuda_even
 #[cfg(feature = "cuda")]
 pub use kernels::GpuKernelLibrary;
 pub use kernels::{
-    CRAM16_BATCHED_KERNEL_SRC, SP3_BSR_KERNEL_SRC, SUBCHANNEL_TH_KERNEL_SRC, checked_grid_1d,
-    validate_embedded_kernels_metadata,
+    CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC, SP3_BSR_KERNEL_SRC,
+    SUBCHANNEL_TH_KERNEL_SRC, checked_grid_1d, validate_embedded_kernels_metadata,
 };
+pub use launch::{BlockRule, KERNEL_SIGS, KernelSig, ParamKind, kernel_sig, parse_cu_signatures};
 pub use nvrtc_cache::PtxDiskCache;
 pub use operators::{CudaDepletionEngine, CudaNeutronicsOperator, CudaSubchannelTh};
 pub use oracle_verify::GpuOracleParityReport;
@@ -50,7 +52,9 @@ pub use sp3_gpu::{
     canonicalize_flux_sign, deduplicate_flat_scatter, uniform_positive_flux_seed,
 };
 #[cfg(feature = "cuda")]
-pub use sp3_gpu::{GpuCmfdSweeper, GpuSp3SessionCache, GpuSp3Solver};
+pub use sp3_gpu::{
+    GpuCmfdSweeper, GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver, ResidentGpuStats,
+};
 #[cfg(feature = "cuda")]
 pub use subchannel_gpu::GpuSubchannelEngine;
 pub use subchannel_gpu::{GpuSubchannelBatchOut, estimate_tier2b_th_vram_bytes};
