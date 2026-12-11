@@ -1,0 +1,9 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_len_i32": { "prover": "alt-ergo", "time": 0.013 },
+      "vc_validate_pin_subchannel_map_i32": { "prover": "z3", "time": 0.018 }
+    }
+  }
+}

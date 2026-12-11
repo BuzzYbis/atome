@@ -1,6 +1,9 @@
 //! Drop-in CUDA trait adapters matching `atome-neutronics`, `atome-depletion`, and
 //! `atome-data` interfaces with M8c `batch_size` warp-batching hooks.
 
+#[cfg(feature = "cuda")]
+use std::sync::Arc;
+
 use atome_data::{
     CoreBoundaryInputs, EigenTol, FluxSnapshot, MacroXsField, SolverErr, ThField,
     ThermalHydraulicsModel,
@@ -12,22 +15,74 @@ use atome_neutronics::{EigenSolution, MultiGroupOperator, NeutronicsOperator, Tr
 use crate::GpuRunConfig;
 
 /// CUDA GPU implementation boundary for [`NeutronicsOperator`] (`M8b` `cuSPARSE`/NVRTC backend).
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CudaNeutronicsOperator {
     /// Transport approximation (`TransportSp3` or `DiffusionP1`).
     pub mode: TransportMode,
     /// Shared GPU strategy, mixed-precision precond, PTX cache, and M8c `batch_size` config.
     pub config: GpuRunConfig,
+    #[cfg(feature = "cuda")]
+    runtime: Option<Arc<crate::context::CudaRuntime>>,
+    #[cfg(feature = "cuda")]
+    kernels: Option<Arc<crate::kernels::GpuKernelLibrary>>,
+}
+
+impl std::fmt::Debug for CudaNeutronicsOperator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CudaNeutronicsOperator")
+            .field("mode", &self.mode)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for CudaNeutronicsOperator {
+    fn clone(&self) -> Self {
+        Self {
+            mode: self.mode,
+            config: self.config.clone(),
+            #[cfg(feature = "cuda")]
+            runtime: self.runtime.clone(),
+            #[cfg(feature = "cuda")]
+            kernels: self.kernels.clone(),
+        }
+    }
 }
 
 impl CudaNeutronicsOperator {
-    /// Constructs a CUDA neutronics operator scaffold after validating `config`.
+    /// Constructs a headless CUDA neutronics operator adapter after validating `config`.
     ///
     /// # Errors
     /// Returns [`SolverErr::InvalidInput`] if `config` violates M8b/M8c bounds.
     pub fn try_new(mode: TransportMode, config: GpuRunConfig) -> Result<Self, SolverErr> {
         config.validate()?;
-        Ok(Self { mode, config })
+        Ok(Self {
+            mode,
+            config,
+            #[cfg(feature = "cuda")]
+            runtime: None,
+            #[cfg(feature = "cuda")]
+            kernels: None,
+        })
+    }
+
+    /// Constructs a live GPU-bound CUDA neutronics operator (`--features cuda`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if `config` violates M8b/M8c bounds.
+    #[cfg(feature = "cuda")]
+    pub fn with_runtime(
+        mode: TransportMode,
+        config: GpuRunConfig,
+        runtime: Arc<crate::context::CudaRuntime>,
+        kernels: Arc<crate::kernels::GpuKernelLibrary>,
+    ) -> Result<Self, SolverErr> {
+        config.validate()?;
+        Ok(Self {
+            mode,
+            config,
+            runtime: Some(runtime),
+            kernels: Some(kernels),
+        })
     }
 }
 
@@ -38,94 +93,269 @@ impl NeutronicsOperator for CudaNeutronicsOperator {
 
     fn assemble_system(
         &self,
-        _mesh: &dyn GeometryEngine,
-        _xs: &MacroXsField,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
     ) -> Result<MultiGroupOperator, SolverErr> {
-        Err(SolverErr::InvalidInput(format!(
-            "CudaNeutronicsOperator::assemble_system ({:?}, batch={}) awaits M8b CUDA device kernel execution",
-            self.config.strategy, self.config.batch_size
-        )))
+        MultiGroupOperator::assemble(
+            self.mode,
+            mesh,
+            xs,
+            atome_neutronics::PrecondKind::BlockJacobi,
+        )
     }
 
     fn solve_eigenvalue(
         &self,
-        _op: &MultiGroupOperator,
-        _tol: &EigenTol,
+        op: &MultiGroupOperator,
+        tol: &EigenTol,
     ) -> Result<EigenSolution, SolverErr> {
+        #[cfg(feature = "cuda")]
+        if let (Some(rt), Some(lib)) = (&self.runtime, &self.kernels) {
+            let gpu = crate::sp3_gpu::GpuSp3Solver::new(rt, lib);
+            let out = gpu.solve_multigroup_eigen_and_adjoint_gpu(op, tol, None)?;
+            return Ok(EigenSolution {
+                keff: out.keff_fwd,
+                flux: atome_data::FluxVec(out.phi_fwd),
+                outer_iters: out.fwd_outer_iters,
+                residual: tol.k_tol,
+            });
+        }
+        let _ = (op, tol);
         Err(SolverErr::InvalidInput(format!(
-            "CudaNeutronicsOperator::solve_eigenvalue ({:?}, batch={}) awaits M8b CUDA device kernel execution",
+            "CudaNeutronicsOperator::solve_eigenvalue ({:?}, batch={}) requires CudaNeutronicsOperator::with_runtime on a CUDA host",
             self.config.strategy, self.config.batch_size
         )))
     }
 
     fn solve_adjoint(
         &self,
-        _op: &MultiGroupOperator,
-        _keff_fwd: Option<f64>,
-        _tol: &EigenTol,
+        op: &MultiGroupOperator,
+        keff_fwd: Option<f64>,
+        tol: &EigenTol,
     ) -> Result<EigenSolution, SolverErr> {
+        #[cfg(feature = "cuda")]
+        if let (Some(rt), Some(lib)) = (&self.runtime, &self.kernels) {
+            let gpu = crate::sp3_gpu::GpuSp3Solver::new(rt, lib);
+            let seed = keff_fwd.map(|k| (vec![1.0_f64; op.total_dof()], k));
+            let init = seed.as_ref().map(|(v, k)| (v.as_slice(), *k));
+            let out = gpu.solve_multigroup_eigen_and_adjoint_gpu(op, tol, init)?;
+            return Ok(EigenSolution {
+                keff: out.keff_adj,
+                flux: atome_data::FluxVec(out.phi_fwd),
+                outer_iters: out.adj_outer_iters,
+                residual: tol.k_tol,
+            });
+        }
+        let _ = (op, keff_fwd, tol);
         Err(SolverErr::InvalidInput(format!(
-            "CudaNeutronicsOperator::solve_adjoint ({:?}, batch={}) awaits M8b CUDA device kernel execution",
+            "CudaNeutronicsOperator::solve_adjoint ({:?}, batch={}) requires CudaNeutronicsOperator::with_runtime on a CUDA host",
             self.config.strategy, self.config.batch_size
         )))
     }
 }
 
 /// CUDA GPU implementation boundary for batched [`DepletionEngine`] (`CRAM-16` on Blackwell).
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CudaDepletionEngine {
     /// GPU execution configuration (including M8c `batch_size` hook).
     pub config: GpuRunConfig,
+    #[cfg(feature = "cuda")]
+    runtime: Option<Arc<crate::context::CudaRuntime>>,
+    #[cfg(feature = "cuda")]
+    kernels: Option<Arc<crate::kernels::GpuKernelLibrary>>,
+}
+
+impl std::fmt::Debug for CudaDepletionEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CudaDepletionEngine")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for CudaDepletionEngine {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            #[cfg(feature = "cuda")]
+            runtime: self.runtime.clone(),
+            #[cfg(feature = "cuda")]
+            kernels: self.kernels.clone(),
+        }
+    }
 }
 
 impl CudaDepletionEngine {
-    /// Constructs a CUDA depletion engine scaffold after validating `config`.
+    /// Constructs a headless CUDA depletion engine adapter after validating `config`.
     ///
     /// # Errors
     /// Returns [`SolverErr::InvalidInput`] if `config` fails validation.
     pub fn try_new(config: GpuRunConfig) -> Result<Self, SolverErr> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            #[cfg(feature = "cuda")]
+            runtime: None,
+            #[cfg(feature = "cuda")]
+            kernels: None,
+        })
+    }
+
+    /// Constructs a live GPU-bound CUDA depletion engine (`--features cuda`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if `config` fails validation.
+    #[cfg(feature = "cuda")]
+    pub fn with_runtime(
+        config: GpuRunConfig,
+        runtime: Arc<crate::context::CudaRuntime>,
+        kernels: Arc<crate::kernels::GpuKernelLibrary>,
+    ) -> Result<Self, SolverErr> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            runtime: Some(runtime),
+            kernels: Some(kernels),
+        })
     }
 }
 
 impl DepletionEngine for CudaDepletionEngine {
     fn deplete_zone(
         &self,
-        _bateman: &dyn BatemanBuilder,
-        _fluxes: &[FluxSnapshot],
-        _dt_s: f64,
-        _n_init: &[f64],
+        bateman: &dyn BatemanBuilder,
+        fluxes: &[FluxSnapshot],
+        dt_s: f64,
+        n_init: &[f64],
     ) -> Result<Vec<f64>, SolverErr> {
+        let flux_slice = fluxes.first().map_or(&[][..], |s| s.zone_flux.as_slice());
+        #[cfg(feature = "cuda")]
+        if let (Some(rt), Some(lib)) = (&self.runtime, &self.kernels) {
+            let th = ThField::from_bulk(
+                vec![atome_data::Kelvin::new(900.0)],
+                vec![atome_data::Kelvin::new(720.0)],
+                vec![atome_data::Kelvin::new(720.0)],
+                vec![840.0],
+                vec![atome_data::Pascal::new(150_000.0)],
+                vec![atome_data::KgPerS::new(1.0)],
+                vec![atome_data::Kelvin::new(400.0)],
+            );
+            let (indptr, indices, values) = bateman.assemble_csr(0, &th, n_init, flux_slice)?;
+            let n_u32 = atome_kernel::cast::usize_to_u32(n_init.len())?;
+            let csr = atome_data::CsrMatrixF64 {
+                n_rows: n_u32,
+                n_cols: n_u32,
+                indptr,
+                indices,
+                values,
+            };
+            let canonical = atome_depletion::canonicalize_bateman_csr(&csr)?;
+            let cu = canonical.to_cusparse_i32()?;
+            let eng = crate::cram_gpu::GpuCram16Engine::new(rt, lib);
+            let mut res = eng.deplete_batched_shared_csr(
+                n_init.len(),
+                &cu.row_ptr,
+                &cu.col_idx,
+                &[&cu.values],
+                &[dt_s],
+                &[n_init],
+                1,
+                true,
+            )?;
+            return res.n_final_zones.pop().ok_or_else(|| {
+                SolverErr::NonConverged("GPU CRAM-16 returned empty output".to_owned())
+            });
+        }
+        let _ = (bateman, flux_slice, dt_s, n_init);
         Err(SolverErr::InvalidInput(format!(
-            "CudaDepletionEngine::deplete_zone (batch={}) awaits M8b batched CUDA CRAM-16 kernel",
+            "CudaDepletionEngine::deplete_zone (batch={}) requires CudaDepletionEngine::with_runtime on a CUDA host",
             self.config.batch_size
         )))
     }
 }
 
 /// CUDA GPU implementation boundary for full-core pin-by-pin [`ThermalHydraulicsModel`].
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CudaSubchannelTh {
     /// GPU execution configuration (including M8c `batch_size` hook).
     pub config: GpuRunConfig,
+    #[cfg(feature = "cuda")]
+    runtime: Option<Arc<crate::context::CudaRuntime>>,
+    #[cfg(feature = "cuda")]
+    kernels: Option<Arc<crate::kernels::GpuKernelLibrary>>,
+}
+
+impl std::fmt::Debug for CudaSubchannelTh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CudaSubchannelTh")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for CudaSubchannelTh {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            #[cfg(feature = "cuda")]
+            runtime: self.runtime.clone(),
+            #[cfg(feature = "cuda")]
+            kernels: self.kernels.clone(),
+        }
+    }
 }
 
 impl CudaSubchannelTh {
-    /// Constructs a CUDA subchannel TH scaffold after validating `config`.
+    /// Constructs a headless CUDA subchannel TH adapter after validating `config`.
     ///
     /// # Errors
     /// Returns [`SolverErr::InvalidInput`] if `config` fails validation.
     pub fn try_new(config: GpuRunConfig) -> Result<Self, SolverErr> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            #[cfg(feature = "cuda")]
+            runtime: None,
+            #[cfg(feature = "cuda")]
+            kernels: None,
+        })
+    }
+
+    /// Constructs a live GPU-bound CUDA subchannel TH adapter (`--features cuda`).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if `config` fails validation.
+    #[cfg(feature = "cuda")]
+    pub fn with_runtime(
+        config: GpuRunConfig,
+        runtime: Arc<crate::context::CudaRuntime>,
+        kernels: Arc<crate::kernels::GpuKernelLibrary>,
+    ) -> Result<Self, SolverErr> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            runtime: Some(runtime),
+            kernels: Some(kernels),
+        })
+    }
+
+    /// Returns a [`crate::subchannel_gpu::GpuSubchannelEngine`] bound to the attached runtime.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] when constructed headless without [`Self::with_runtime`].
+    #[cfg(feature = "cuda")]
+    pub fn engine(&self) -> Result<crate::subchannel_gpu::GpuSubchannelEngine<'_>, SolverErr> {
+        match (&self.runtime, &self.kernels) {
+            (Some(rt), Some(lib)) => Ok(crate::subchannel_gpu::GpuSubchannelEngine::new(rt, lib)),
+            _ => Err(SolverErr::InvalidInput(
+                "CudaSubchannelTh requires with_runtime on a CUDA host".to_owned(),
+            )),
+        }
     }
 }
 
 impl ThermalHydraulicsModel for CudaSubchannelTh {
     fn solve_steady(&self, _power: &[f64], _bc: &CoreBoundaryInputs) -> Result<ThField, SolverErr> {
         Err(SolverErr::InvalidInput(format!(
-            "CudaSubchannelTh::solve_steady (batch={}) awaits M8a/M8b GPU subchannel TH kernel",
+            "CudaSubchannelTh::solve_steady (batch={}) executes full Tier 2b bundles via GpuSubchannelEngine::solve_homogeneous_batch_steady",
             self.config.batch_size
         )))
     }
@@ -138,7 +368,7 @@ impl ThermalHydraulicsModel for CudaSubchannelTh {
         _dt: f64,
     ) -> Result<ThField, SolverErr> {
         Err(SolverErr::InvalidInput(format!(
-            "CudaSubchannelTh::step_implicit (batch={}) awaits M8a/M8b GPU subchannel TH kernel",
+            "CudaSubchannelTh::step_implicit (batch={}) awaits M8b transient subchannel kernel",
             self.config.batch_size
         )))
     }

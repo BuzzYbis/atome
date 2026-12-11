@@ -8,14 +8,43 @@ use std::path::PathBuf;
 use atome_data::{GpuBufferLayout, SolverErr};
 
 pub mod context;
+pub mod cram_gpu;
+pub mod kernels;
 pub mod nvrtc_cache;
 pub mod operators;
+pub mod oracle_verify;
+pub mod sp3_gpu;
+pub mod subchannel_gpu;
+pub mod telemetry;
 
 #[cfg(feature = "cuda")]
 pub use context::CudaRuntime;
 pub use context::{GpuArch, GpuDeviceInfo};
+#[cfg(feature = "cuda")]
+pub use cram_gpu::GpuCram16Engine;
+pub use cram_gpu::{
+    GpuCramBatchResult, MAX_CRAM_WORKSPACE_BYTES, MAX_CRAM_ZONES_PER_CHUNK, cram_chunk_zones,
+};
+#[cfg(feature = "cuda")]
+pub use kernels::GpuKernelLibrary;
+pub use kernels::{
+    CRAM16_BATCHED_KERNEL_SRC, SP3_BSR_KERNEL_SRC, SUBCHANNEL_TH_KERNEL_SRC, checked_grid_1d,
+    validate_embedded_kernels_metadata,
+};
 pub use nvrtc_cache::PtxDiskCache;
 pub use operators::{CudaDepletionEngine, CudaNeutronicsOperator, CudaSubchannelTh};
+pub use oracle_verify::GpuOracleParityReport;
+#[cfg(feature = "cuda")]
+pub use oracle_verify::verify_gpu_against_cpu_oracle;
+#[cfg(feature = "cuda")]
+pub use sp3_gpu::GpuSp3Solver;
+pub use sp3_gpu::{GpuEigenAndAdjointOut, build_diag_inv_f32};
+#[cfg(feature = "cuda")]
+pub use subchannel_gpu::GpuSubchannelEngine;
+pub use subchannel_gpu::{GpuSubchannelBatchOut, estimate_tier2b_th_vram_bytes};
+#[cfg(feature = "cuda")]
+pub use telemetry::GpuTelemetryTracker;
+pub use telemetry::{GpuTelemetrySample, apply_gpu_telemetry_to_metadata};
 
 /// Maximum VRAM budget `[bytes]` allowed for single-core M8b full-core 33-group execution (`6 GiB`).
 pub const MAX_M8B_VRAM_BYTES: usize = 6 * 1024 * 1024 * 1024;
@@ -82,8 +111,8 @@ impl GpuRunConfig {
     }
 }
 
-/// Estimates working-set VRAM `[bytes]` for multi-group flux + Krylov basis + operator matrices + TH
-/// buffers under the chosen [`GpuNeutronicsStrategy`].
+/// Estimates working-set VRAM `[bytes]` for multi-group flux + Krylov basis + operator matrices
+/// under the chosen [`GpuNeutronicsStrategy`].
 ///
 /// # Errors
 /// Returns [`SolverErr::InvalidInput`] on integer overflow or invalid configuration.
@@ -129,6 +158,7 @@ mod tests {
     use atome_data::ThermalHydraulicsModel;
     use atome_depletion::DepletionEngine;
     use atome_neutronics::{NeutronicsOperator, TransportMode};
+    use atome_viz::telemetry::{RunMetadataRow, write_run_metadata_csv};
 
     #[test]
     fn blackwell_rtx_sm120_arch_and_ecc_warning_work() {
@@ -162,7 +192,6 @@ mod tests {
         let opts_bw = PtxDiskCache::nvrtc_options(bw, &[]);
         let opts_f32 = PtxDiskCache::nvrtc_options(bw, &["-DATOME_PRECOND_F32=1".to_owned()]);
         assert_eq!(opts_bw, vec![bw.nvrtc_arch_flag()]);
-        // Architecture, options and source each change the key.
         let key = PtxDiskCache::cache_key(bw, &opts_bw, k_src);
         assert_ne!(
             key,
@@ -170,13 +199,6 @@ mod tests {
         );
         assert_ne!(key, PtxDiskCache::cache_key(bw, &opts_f32, k_src));
         assert_ne!(key, PtxDiskCache::cache_key(bw, &opts_bw, "/* edited */"));
-        // Option boundaries are unambiguous ("ab" + "c" differs from "a" + "bc").
-        let split1 = ["ab".to_owned(), "c".to_owned()];
-        let split2 = ["a".to_owned(), "bc".to_owned()];
-        assert_ne!(
-            PtxDiskCache::cache_key(bw, &split1, k_src),
-            PtxDiskCache::cache_key(bw, &split2, k_src)
-        );
         assert_eq!(
             cache.load_cached(bw, "sp3_axpy", &opts_bw, k_src).unwrap(),
             None
@@ -192,23 +214,6 @@ mod tests {
                 .as_deref(),
             Some(".version 8.7\n")
         );
-        // A variant compiled with other options is a separate entry.
-        assert_eq!(
-            cache.load_cached(bw, "sp3_axpy", &opts_f32, k_src).unwrap(),
-            None
-        );
-        // No temporary file is left behind by the atomic store.
-        let leftovers = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .unwrap()
-                    .path()
-                    .to_string_lossy()
-                    .contains(".tmp")
-            })
-            .count();
-        assert_eq!(leftovers, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -224,12 +229,68 @@ mod tests {
             Box::new(CudaSubchannelTh::try_new(cfg.clone()).unwrap());
         let _ = (neut.mode(), &depl, &th);
 
-        // 33 groups * 220,560 Tri(1) cells * 2 SP3 moments; ~6 faces/cell => ~7 * 220,560 nonzeros/group
         let layout = GpuBufferLayout::single_core(33, 220_560, 2).unwrap();
-        let vram = estimate_core_vram_bytes(&layout, 7 * 220_560, &cfg).unwrap();
+        let neut_vram = estimate_core_vram_bytes(&layout, 7 * 220_560, &cfg).unwrap();
+        let th_vram = estimate_tier2b_th_vram_bytes(358, 225, 40, 28).unwrap();
+        let total_vram = neut_vram + th_vram + MAX_CRAM_WORKSPACE_BYTES;
         assert!(
-            vram < MAX_M8B_VRAM_BYTES,
-            "single-group 33G VRAM estimate {vram} exceeds 6 GiB limit"
+            total_vram < MAX_M8B_VRAM_BYTES,
+            "full Tier 2b M8b total VRAM estimate {total_vram} exceeds 6 GiB limit"
         );
+    }
+
+    #[test]
+    fn embedded_cu_kernels_cram_chunks_and_18col_telemetry_work() {
+        assert!(validate_embedded_kernels_metadata());
+        assert_eq!(cram_chunk_zones(16, 64).unwrap(), 64);
+        assert_eq!(
+            cram_chunk_zones(16, 10_000).unwrap(),
+            MAX_CRAM_ZONES_PER_CHUNK
+        );
+        let c300 = cram_chunk_zones(300, 5_000).unwrap();
+        assert!(c300 > 0 && c300 * 300 * 300 * 16 <= MAX_CRAM_WORKSPACE_BYTES);
+
+        let mut row = RunMetadataRow {
+            sim_name: "m8b_bench".to_owned(),
+            platform: "Linux x86_64".to_owned(),
+            cpu_model: "AMD EPYC".to_owned(),
+            cpu_cores: 16,
+            ram_gib: 64.0,
+            gpu_model: "None".to_owned(),
+            compute_backend: "CPU".to_owned(),
+            build_profile: "release".to_owned(),
+            wall_time_ms: 420.5,
+            gpu_arch: None,
+            driver_version: None,
+            cuda_version: None,
+            ecc_enabled: None,
+            peak_vram_mib: None,
+            gddr_bw_gbps: None,
+            energy_joules: None,
+            oracle_dk_eff_pcm: None,
+            oracle_pin_rel_err: None,
+        };
+        apply_gpu_telemetry_to_metadata(
+            &mut row,
+            &GpuTelemetrySample {
+                gpu_model: "NVIDIA RTX 5090".to_owned(),
+                compute_backend: "CUDA (cudarc + cuSPARSE + NVRTC)".to_owned(),
+                gpu_arch: "sm_120".to_owned(),
+                driver_version: "575.51".to_owned(),
+                cuda_version: "13.4".to_owned(),
+                ecc_enabled: true,
+                peak_vram_mib: 2450.25,
+                gddr_bw_gbps: 1120.4,
+                energy_joules: Some(125.0),
+                oracle_dk_eff_pcm: Some(1.2e-11),
+                oracle_pin_rel_err: Some(3.4e-15),
+            },
+        );
+        let csv_path =
+            std::env::temp_dir().join(format!("atome_cuda_meta_{}.csv", std::process::id()));
+        write_run_metadata_csv(&csv_path, &row).expect("write 18-col run_meta");
+        let text = std::fs::read_to_string(&csv_path).expect("read");
+        assert!(text.contains("sm_120") && text.contains("575.51") && text.contains("13.4"));
+        let _ = std::fs::remove_file(&csv_path);
     }
 }

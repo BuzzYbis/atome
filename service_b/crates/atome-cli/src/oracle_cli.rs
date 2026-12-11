@@ -4,10 +4,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use atome_data::{
-    CoreBoundaryInputs, CsrMatrixF64, Kelvin, KgPerS, MacroXsField, Pascal, SolverErr,
-    ThermalHydraulicsModel,
-};
+use atome_data::{CsrMatrixF64, MacroXsField, SolverErr};
 use atome_depletion::{
     CramConfig, CramForm, CramOrder, check_closed_chain_column_balance, cram_expm_vec,
 };
@@ -22,8 +19,8 @@ use atome_mesh::{
 };
 use atome_neutronics::{Block2x2Precond, PrecondKind, assemble_within_group_sp3, sp3_matvec};
 use atome_th::{
-    BundleGeometry, ChannelSpec, Clad316TiSpec, GapModel, MoxFuelSpec, MultiChannelThModel,
-    NusseltModel, PinGeometry, ThModelConfig,
+    Clad316TiSpec, GapModel, MoxFuelSpec, NusseltModel, PinGeometry, RadialMesh,
+    SubchannelAssemblySpec, SubchannelConfig, SubchannelGraph, solve_subchannel_assembly_steady,
 };
 
 use crate::detect_host_hardware;
@@ -222,7 +219,7 @@ fn build_spx_suite(fast: bool) -> Result<Spx919OracleSuiteJson, String> {
     })
 }
 
-fn closed_chain_csr(n_nuc: usize, zone_id: usize) -> Result<CsrMatrixF64, String> {
+pub(crate) fn closed_chain_csr(n_nuc: usize, zone_id: usize) -> Result<CsrMatrixF64, String> {
     let mut cols_in_row: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nuc];
     let zf = 1.0 + 0.03 * usize_to_f64(zone_id);
     for j in 0..n_nuc {
@@ -315,59 +312,171 @@ fn build_cram16_suite() -> Result<Cram16OracleSuiteJson, String> {
     })
 }
 
+fn hash_subchannel_csr_sha256(g: &SubchannelGraph) -> String {
+    let total = g.adj_row_ptr.len()
+        + g.adj_col_idx.len()
+        + g.pin_sub_row_ptr.len()
+        + g.pin_sub_col_idx.len();
+    let mut bytes = Vec::with_capacity(total * 4);
+    for slice in [
+        &g.adj_row_ptr,
+        &g.adj_col_idx,
+        &g.pin_sub_row_ptr,
+        &g.pin_sub_col_idx,
+    ] {
+        for &v in slice {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    sha256_hex_bytes(&bytes)
+}
+
+fn build_tilted_mox_pin_power(
+    g: &SubchannelGraph,
+    nz: usize,
+    total_power_w: f64,
+    tilt_slope: f64,
+) -> Vec<f64> {
+    let mut power = vec![0.0_f64; g.n_pins * nz];
+    let half_flat = 0.5 * g.bundle.d_flat_in_m;
+    let mut sum_w = 0.0_f64;
+    for p in 0..g.n_pins {
+        let tilt = (1.0 + tilt_slope * (g.pin_x_m[p] / half_flat)).max(0.5);
+        for iz in 0..nz {
+            let zf = (usize_to_f64(iz) + 0.5) / usize_to_f64(nz);
+            let w = tilt * (0.5 + (std::f64::consts::PI * zf).sin());
+            power[p * nz + iz] = w;
+            sum_w += w;
+        }
+    }
+    for v in &mut power {
+        *v *= total_power_w / sum_w;
+    }
+    power
+}
+
+fn layer_pin_aggregates(
+    sol: &atome_th::SubchannelAssemblySolution,
+    iz: usize,
+) -> (f64, f64, f64, f64, f64) {
+    let nz = sol.n_axial;
+    let np = usize_to_f64(sol.n_pins);
+    let mut t_favg = 0.0_f64;
+    let mut t_fmax = f64::NEG_INFINITY;
+    let mut t_ci = f64::NEG_INFINITY;
+    let mut t_co = f64::NEG_INFINITY;
+    for pin in 0..sol.n_pins {
+        let idx = pin * nz + iz;
+        t_favg += sol.t_fuel_avg_pin_k[idx];
+        t_fmax = t_fmax.max(sol.t_fuel_max_pin_k[idx]);
+        t_ci = t_ci.max(sol.t_clad_in_pin_k[idx]);
+        t_co = t_co.max(sol.t_clad_out_pin_k[idx]);
+    }
+    let mut t_na_mean = 0.0_f64;
+    for sc in 0..sol.n_sub {
+        t_na_mean += (sol.mdot_sub_kg_s[sc] / sol.mdot_sa_kg_s) * sol.t_na_sub_k[sc * nz + iz];
+    }
+    (t_favg / np, t_fmax, t_ci, t_co, t_na_mean)
+}
+
 fn build_m8a_slot_suite() -> Result<M8aSingleSaOracleSuiteJson, String> {
     let nz = 10_usize;
-    let dz_m = vec![0.10_f64; nz];
-    let spec = ChannelSpec::try_fuel_pin(
-        BundleGeometry::superphenix_fissile(),
-        dz_m,
-        16.5,
-        None,
-        10.0,
-        PinGeometry::superphenix_mox(20, 8),
-        MoxFuelSpec::superphenix_ic(),
-        Clad316TiSpec::default(),
-        GapModel::default(),
-        NusseltModel::SchadModified,
-        1.0,
-        1.0,
-    )
-    .map_err(|e| format!("oracle m8a channel: {e:?}"))?;
-    let th_model = MultiChannelThModel::try_new(vec![spec], vec![], ThModelConfig::default())
-        .map_err(|e| format!("oracle m8a th_model: {e:?}"))?;
-    let total_power_w = 8.5e6_f64;
-    let mut node_power = Vec::with_capacity(nz);
-    for iz in 0..nz {
-        let zf = (usize_to_f64(iz) + 0.5) / usize_to_f64(nz);
-        node_power.push(0.5 + (std::f64::consts::PI * zf).sin());
-    }
-    let p_sum: f64 = node_power.iter().sum();
-    for p in &mut node_power {
-        *p = *p * total_power_w / p_sum;
-    }
-    let mdot_kg_s = 42.7_f64;
-    let bc = CoreBoundaryInputs {
-        t_in: vec![Kelvin::new(668.15)],
-        mdot_core: KgPerS::new(mdot_kg_s),
-        p_out: Pascal::new(2.0e5),
-        z_cr: vec![0.0],
+    let graph =
+        SubchannelGraph::superphenix_mox_271().map_err(|e| format!("oracle m8a graph: {e:?}"))?;
+    let spec = SubchannelAssemblySpec {
+        graph,
+        dz_m: vec![0.10_f64; nz],
+        k_orif_inlet: 16.5,
+        boiling_margin_k: 10.0,
+        pin_mesh: RadialMesh::try_new(PinGeometry::superphenix_mox(20, 8))
+            .map_err(|e| format!("oracle m8a pin mesh: {e:?}"))?,
+        fuel: MoxFuelSpec::superphenix_ic(),
+        clad: Clad316TiSpec::default(),
+        gap: GapModel::default(),
+        nusselt: NusseltModel::SchadModified,
     };
-    let th = th_model
-        .solve_steady(&node_power, &bc)
-        .map_err(|e| format!("oracle m8a solve: {e:?}"))?;
+    let total_power_w = 8.5e6_f64;
+    let pin_tilt_slope = 0.20_f64;
+    let mdot_kg_s = 42.7_f64;
+    let pin_power_w = build_tilted_mox_pin_power(&spec.graph, nz, total_power_w, pin_tilt_slope);
+    let sol = solve_subchannel_assembly_steady(
+        &spec,
+        &pin_power_w,
+        mdot_kg_s,
+        668.15,
+        2.0e5,
+        &SubchannelConfig::default(),
+    )
+    .map_err(|e| format!("oracle m8a 546-subchannel solve: {e:?}"))?;
+    if sol.energy_balance_rel_err >= 1.0e-12 {
+        return Err(format!(
+            "oracle m8a energy balance err {:.3e} >= 1e-12",
+            sol.energy_balance_rel_err
+        ));
+    }
+
+    let graph_csr_sha256 = hash_subchannel_csr_sha256(&spec.graph);
+    let (mut t_fuel_avg_k, mut t_fuel_max_k, mut t_clad_in_k, mut t_clad_out_k, mut t_na_k) = (
+        Vec::with_capacity(nz),
+        Vec::with_capacity(nz),
+        Vec::with_capacity(nz),
+        Vec::with_capacity(nz),
+        Vec::with_capacity(nz),
+    );
+    for iz in 0..nz {
+        let (fa, fm, ci, co, na) = layer_pin_aggregates(&sol, iz);
+        t_fuel_avg_k.push(fa);
+        t_fuel_max_k.push(fm);
+        t_clad_in_k.push(ci);
+        t_clad_out_k.push(co);
+        t_na_k.push(na);
+    }
+    let t_na_sub_out_k: Vec<f64> = (0..sol.n_sub)
+        .map(|sc| sol.t_na_sub_k[sc * nz + (nz - 1)])
+        .collect();
+    let t_fuel_max_pin_k: Vec<f64> = (0..sol.n_pins)
+        .map(|pin| {
+            sol.t_fuel_max_pin_k[pin * nz..(pin + 1) * nz]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max)
+        })
+        .collect();
+    let t_clad_in_max_pin_k: Vec<f64> = (0..sol.n_pins)
+        .map(|pin| {
+            sol.t_clad_in_pin_k[pin * nz..(pin + 1) * nz]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max)
+        })
+        .collect();
+
     Ok(M8aSingleSaOracleSuiteJson {
         suite: "m8a_subchannel_slot".to_owned(),
-        n_pins_bundle: 271,
+        n_pins_bundle: sol.n_pins,
+        n_subchannels: sol.n_sub,
         n_axial: nz,
         mdot_kg_s,
         total_power_w,
-        delta_p_pa: th.delta_p_core.get(),
-        t_fuel_avg_k: th.t_eff.iter().map(|v| v.get()).collect(),
-        t_fuel_max_k: th.t_fuel_max.iter().map(|v| v.get()).collect(),
-        t_clad_in_k: th.t_clad_inner.iter().map(|v| v.get()).collect(),
-        t_clad_out_k: th.t_clad_outer.iter().map(|v| v.get()).collect(),
-        t_na_k: th.t_na.iter().map(|v| v.get()).collect(),
-        subchannel_546_status: "pending_m8a_subchannel_model".to_owned(),
+        pin_tilt_slope,
+        graph_csr_sha256,
+        delta_p_pa: sol.delta_p_pa,
+        flow_split_x: sol.flow_split_x,
+        eps_1_star: sol.eps_1_star,
+        c_1l: sol.c_1l,
+        kappa_s: sol.kappa_s,
+        mdot_sub_kg_s: sol.mdot_sub_kg_s,
+        t_na_sub_out_k,
+        t_fuel_avg_k,
+        t_fuel_max_k,
+        t_clad_in_k,
+        t_clad_out_k,
+        t_na_k,
+        t_fuel_max_pin_k,
+        t_clad_in_max_pin_k,
+        intra_bundle_dt_out_k: sol.intra_bundle_dt_out_k,
+        energy_balance_rel_err: sol.energy_balance_rel_err,
+        subchannel_546_status: "verified_m8a_546_subchannel".to_owned(),
         tol_temp_k: 1.0e-8,
     })
 }
@@ -448,7 +557,8 @@ mod tests {
         let cram = fs::read_to_string(dir.join("cram16_batched_64zones.json")).unwrap();
         assert!(cram.contains("\"n_zones\": 64"));
         let m8a = fs::read_to_string(dir.join("m8a_subchannel_slot.json")).unwrap();
-        assert!(m8a.contains("pending_m8a_subchannel_model"));
+        assert!(m8a.contains("\"n_subchannels\": 546"));
+        assert!(m8a.contains("verified_m8a_546_subchannel"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

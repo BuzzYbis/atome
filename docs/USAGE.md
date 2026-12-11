@@ -90,20 +90,27 @@ All simulation, inspection, and benchmark commands below run directly from the r
 | `make phenix-crw-bench` | **M7a (`phenix-crw-bench`):** Superphénix `-25 pcm` NRI relaxation + Phénix EOL CRW (`w_pad = 0.5` vs `0.0`, optional `FAST=1`) into `$(OUT_DIR)/phenix_crw_bench` |
 | `make m7a-scorecard` | **M7a (`m7a-scorecard`):** Runs `spx-bench` + `oecd-sfr-bench` + `phenix-crw-bench` and writes SHA-256 `scorecard.json` into `$(OUT_DIR)/m7a_scorecard` (accepts `BUNDLE`, `SUBDIVISION`, `NZ`, `SECTOR120`, `FAST`) |
 | `make m7b-bench` | **M7b (`m7b-bench`):** Trigonal-$Z$ NEM $h$-convergence, `1G`/`2G` `odCMFD` on 33-group ECCO-33, 919-SA `Tri(2)` / `60L Tri(1)` validation, and `AxialRodWeights` rod-cusping sweep into `$(OUT_DIR)/m7b_validation` (`FAST=1` optional) |
+| `make m8a-bench` | **M8a (`m8a-bench`):** 546-/186-subchannel Cheng–Todreas wire-wrap `DASSH` mixing verification & full 919-SA Superphénix Tier 2a hot-assembly zoom (`941 + N_hot * 271` explicit pins) into `$(OUT_DIR)/m8a_bench` (optional `NHOT=1..7`, `FAST=1`) |
 | `make report-assets` | (`report-assets`) Runs the complete full-precision M2–M7b suite (including 919-SA `Tri(1) × 40L` `m7a-scorecard` and full `m7b-bench`) staged cleanly into `$(RESULTS_DIR)` (`docs/results` by default), stripping heavy `.vtu`/`.pvd` files |
 | `make inspect-bundle BUNDLE=<dir>` | (`inspect-bundle`) Validates `manifest.json` + `bundle.h5` SHA-256 checksums and prints energy groups, temperatures, and nuclide counts |
 | `make verify-2g-kinf BUNDLE=<dir>` | (`verify-2g-kinf`) Checks analytic infinite-medium 2-group $k_\infty$ consistency on a `NuclearDataBundle` |
 | `make dump-oracle` | (`dump-oracle`) Exports SHA-256-sealed FP64 CPU-oracle parity fixtures into `$(ORACLE_DIR)` (`export/cpu_oracle` by default; `FAST=1` optional) |
+| `make cuda-verify-oracle` | (`cuda-verify-oracle`) Verifies all 4 Blackwell GPU kernel suites (`SpMV`, `SP3` + `117,493` pins, `CRAM-16`, `M8a` subchannel) against `$(ORACLE_DIR)` (`--features cuda`) |
+| `make m8b-bench` | **M8b (`m8b-bench`):** Blackwell GPU `SP3` forward+adjoint + `117,493`-pin reconstruction + `2,048`-zone `CRAM-16` + full-core Tier 2b subchannel/pin `TDMA` into `$(OUT_DIR)/m8b_bench` (`FAST=1`, `FULL_117K=1` optional) |
+| `make colab-jeff33-dry-run` | Previews zero-Python Colab High-RAM CPU `JEFF-3.3` ECCO-33 + OpenMC Tier 1 bundle build (`scripts/colab_jeff33_pipeline.sh`) |
 
 #### Make Variables for `spx-bench`, `m7a-scorecard` & Output Paths
 
 - `OUT_DIR=<dir>`: Destination root for demos and benchmarks (defaults to `export/demos`).
 - `RESULTS_DIR=<dir>`: Destination root for `make report-assets` (defaults to `docs/results`).
-- `ORACLE_DIR=<dir>`: Destination root for `make dump-oracle` (defaults to `export/cpu_oracle`).
+- `ORACLE_DIR=<dir>`: Destination root for `make dump-oracle` and `make cuda-verify-oracle` (defaults to `export/cpu_oracle`).
+- `PTX_CACHE_DIR=<dir>`: Persistent SHA-256-keyed NVRTC `.ptx` cache directory for `--features cuda` runs (defaults to `export/ptx_cache`).
+- `FULL_117K=1`: Enable both `358` MOX (`97,018` pins) and `225` radial blanket (`20,475` pins) assemblies in `make m8b-bench` (`117,493` total explicit `TDMA` pins / `237,318` subchannels).
 - `BUNDLE=<bundle_dir>`: Load an external HDF5/JSON `NuclearDataBundle` (such as a 33-group `JEFF-3.3` bundle) instead of the built-in 2-group Superphénix v1.5 test deck.
 - `SUBDIVISION=hex1|tri1`: Planar assembly discretization (`hex1` = 1 cell/assembly, `tri1` = 6 triangles/assembly).
 - `NZ=<N>`: Total axial layers distributed across the 5 axial core/blanket/plenum zones (`5 <= N <= 64`; defaults to `18`, or `8` with `FAST=1`).
 - `SECTOR120=1`: Solve the exact $120^\circ$ rotational $C_3$ sector (`307` assemblies); requires `SUBDIVISION=hex1` for coupled full-core TH.
+- `NHOT=<1..7>`: Number of limiting hot fissile MOX assemblies zoomed to 546 subchannels / 271 explicit pins in `make m8a-bench` (defaults to `7`).
 - `FAST=1`: Fast smoke configuration (`8` axial layers, compact control-rod S-curve, coarse OECD/Phénix smoke run).
 
 ### 4. Copy-Paste Simulation Recipes
@@ -155,8 +162,8 @@ The contributor workflow covers **Service A** (`OxCaml 5.4.0+ox` nuclear data pi
 | **Rust** | `nightly-2026-08-03` (`rustfmt`, `clippy`) | Workspace build, strict lints, `cargo test` | [`service_b/rust-toolchain.toml`](../service_b/rust-toolchain.toml) |
 | **Native HDF5 & Fonts** | `libhdf5` + `pkg-config` (+ `libfontconfig1`, `fonts-dejavu-core` on Linux) | `service_a` C stubs, `atome-io` bundle IO, `plotters` SVGs | [`service_b/crates/atome-io/Cargo.toml`](../service_b/crates/atome-io/Cargo.toml) |
 | **OxCaml (`service_a`)** | `5.4.0+ox` local opam switch, `dune >= 3.22`, `ocamlformat.0.29.0+ox` | Evaluated nuclear data ingestion, phantom units, `bundle.h5` export | [`service_a/atome_service_a.opam`](../service_a/atome_service_a.opam) |
-| **Creusot + Why3 + SMT** | Pinned rev `c2dea58cfa425ad22c7382872720216c6093ae61`, Why3 / `why3find`, Z3, Alt-Ergo, CVC5 | Deductive proof verification & replay on `atome-kernel` (`190` `.coma` modules) | [`service_b/crates/atome-kernel/Cargo.toml`](../service_b/crates/atome-kernel/Cargo.toml) |
-| **Kani** | `cargo-kani` | Bounded `f64` model checking (`atome-data` + `atome-kernel`, `65` harnesses) | [`scripts/ci.sh`](../scripts/ci.sh) |
+| **Creusot + Why3 + SMT** | Pinned rev `c2dea58cfa425ad22c7382872720216c6093ae61`, Why3 / `why3find`, Z3, Alt-Ergo, CVC5 | Deductive proof verification & replay on `atome-kernel` (`202` `.coma` modules) | [`service_b/crates/atome-kernel/Cargo.toml`](../service_b/crates/atome-kernel/Cargo.toml) |
+| **Kani** | `cargo-kani` | Bounded `f64` model checking (`atome-data` + `atome-kernel`, `70` harnesses) | [`scripts/ci.sh`](../scripts/ci.sh) |
 | **Typst** | `0.15.1` (`@preview/lovelace:0.3.1`) | Compiles specs, verification report & novice guide into `export/` | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
 | **CUDA (Optional GPU)** | CUDA `12.8+` (`13.x` recommended), Driver `>= 570`, `sm_120` | Isolated `atome-cuda` crate via `cudarc` dynamic loading | [`scripts/blackwell_bootstrap.sh`](../scripts/blackwell_bootstrap.sh) |
 
@@ -272,6 +279,7 @@ The four generated PDFs inside gitignored `export/` are:
 - `export/main_physics.pdf` — **ATOME-SPEC-01** ([`docs/main_physics.typ`](../docs/main_physics.typ))
 - `export/main_numerics.pdf` — **ATOME-SPEC-02** ([`docs/main_numerics.typ`](../docs/main_numerics.typ))
 - `export/main_results.pdf` — **ATOME-REPORT-01** ([`docs/main_results.typ`](../docs/main_results.typ))
+- `export/main_result_gpu.pdf` — **ATOME-REPORT-01-GPU** ([`docs/main_result_gpu.typ`](../docs/main_result_gpu.typ), CPU vs. Colab G4 Blackwell vs. H100 Hopper comparison)
 - `export/main_guide.pdf` — **ATOME-GUIDE-01** ([`docs/main_guide.typ`](../docs/main_guide.typ), novice guide to every schematic & table)
 
 ### 6. Performance Profiling & Hardware Counters
@@ -318,15 +326,36 @@ make bootstrap BOOTSTRAP_FLAGS="--with-service-a --verify"
 
 Persistent build caches default to `/content/drive/MyDrive/atome_cache` (when Google Drive is mounted) or `${HOME}/.cache/atome`, overridable via `ATOME_CACHE_DIR`, `CARGO_TARGET_DIR`, and `SCCACHE_DIR`.
 
-Feature-isolated GPU & parity commands:
+Feature-isolated GPU, `JEFF-3.3` Colab bundle & parity commands:
 
 ```bash
-make portable-check   # Check & Clippy without macOS or CUDA features
-make cuda-check       # Check, Clippy & unit tests for --features cuda and crates/atome-cuda
-make release-cuda     # Release build of atome-cli with --no-default-features --features cuda
-make cuda-probe       # Probe attached NVIDIA GPU, CUDA driver/NVRTC & ECC status
-make dump-oracle      # Freeze SHA-256 CPU-oracle parity fixtures into $(ORACLE_DIR)
+make portable-check      # Check & Clippy without macOS or CUDA features
+make cuda-check          # Check, Clippy & unit tests for --features cuda and crates/atome-cuda
+make release-cuda        # Release build of atome-cli with --no-default-features --features cuda
+make cuda-probe          # Probe attached NVIDIA GPU, CUDA driver/NVRTC & ECC status
+make dump-oracle         # Freeze SHA-256 CPU-oracle parity fixtures into $(ORACLE_DIR)
+make cuda-verify-oracle  # Verify GPU SpMV, SP3/117k-pins, CRAM-16 & Tier 2b TH against $(ORACLE_DIR)
+make m8b-bench FAST=1    # Run full Blackwell M8b suite (add FULL_117K=1 for MOX+RB 117,493 pins)
+make report-gpu GPU_SLOT=g4 FULL_117K=1   # Populate docs/results_gpu/g4 & compile export/main_result_gpu.pdf
+make report-gpu GPU_SLOT=h100 FULL_117K=1 # Populate docs/results_gpu/h100 & compile export/main_result_gpu.pdf
+make docs-gpu            # Recompile export/main_result_gpu.pdf from docs/results_gpu/* CSVs/SVGs
+make colab-jeff33-dry-run # Preview zero-Python NJOY2016 + headless OpenMC JEFF-3.3 bundle pipeline
 ```
+
+#### Two-Stage Colab Workflow (High-RAM CPU `JEFF-3.3` $\to$ Blackwell RTX `sm_120`)
+
+1. **Stage A (Colab High-RAM CPU — generate real `JEFF-3.3` Schema v1.5 bundle once):**
+   ```bash
+   make bootstrap BOOTSTRAP_FLAGS="--with-service-a"
+   ./scripts/colab_jeff33_pipeline.sh --threads 16
+   ```
+   This emits `NJOY2016` ECCO-33 `GENDF` tapes (10 nuclides incl. `Fe56`/`Cr52`/`Ni58`), runs headless `openmc` on all 5 Tier 1 pin/color-set decks, builds a SHA-256-sealed Schema v1.5 `bundle.h5`, and validates it with `atome-cli inspect-bundle`.
+2. **Stage B (Colab / Workstation Blackwell RTX `sm_120` — run M8b verification & benchmarks):**
+   ```bash
+   make bootstrap BOOTSTRAP_FLAGS="--verify"
+   make cuda-verify-oracle BUNDLE=/content/drive/MyDrive/atome_cache/bundles/spx_jeff33_ecco33_v15
+   make m8b-bench BUNDLE=/content/drive/MyDrive/atome_cache/bundles/spx_jeff33_ecco33_v15 FULL_117K=1
+   ```
 
 ### 8. Cleanup Targets & Pre-PR Checklist
 

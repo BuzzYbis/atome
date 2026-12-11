@@ -44,11 +44,13 @@ fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CACHE_BASE}/cargo_target}"
 export SCCACHE_DIR="${SCCACHE_DIR:-${CACHE_BASE}/sccache}"
+export ATOME_PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR:-${CACHE_BASE}/ptx_cache}"
 
 echo "[atome-bootstrap] root=${ROOT_DIR}"
 echo "[atome-bootstrap] rust_toolchain=${PINNED_TOOLCHAIN}"
 echo "[atome-bootstrap] CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
 echo "[atome-bootstrap] SCCACHE_DIR=${SCCACHE_DIR}"
+echo "[atome-bootstrap] ATOME_PTX_CACHE_DIR=${ATOME_PTX_CACHE_DIR}"
 
 run_cmd() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -67,7 +69,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
       APT_PREFIX=(sudo)
     fi
     run_cmd "${APT_PREFIX[@]}" apt-get update
-    APT_PKGS=(build-essential pkg-config libhdf5-dev curl ca-certificates git)
+    APT_PKGS=(build-essential pkg-config libhdf5-dev libfontconfig1-dev fonts-dejavu-core curl ca-certificates git xz-utils)
     if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
       APT_PKGS+=(opam bubblewrap unzip m4)
     fi
@@ -97,6 +99,19 @@ if command -v sccache >/dev/null 2>&1; then
   echo "[atome-bootstrap] sccache enabled (${SCCACHE_DIR})"
 else
   echo "[atome-bootstrap] tip: install sccache for faster cross-session rebuilds"
+fi
+
+# Zero-Python Typst 0.15.1 static Linux binary cached into ${CACHE_BASE}/bin for `make report-gpu`.
+TYPST_BIN_DIR="${CACHE_BASE}/bin"
+export PATH="${TYPST_BIN_DIR}:${PATH}"
+if [[ "$(uname -s)" == "Linux" ]] && ! command -v typst >/dev/null 2>&1; then
+  run_cmd mkdir -p "${TYPST_BIN_DIR}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] curl -fsSL https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz | tar -xJ --strip-components=1 -C %s typst-x86_64-unknown-linux-musl/typst\n' "${TYPST_BIN_DIR}"
+  else
+    curl -fsSL https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz \
+      | tar -xJ --strip-components=1 -C "${TYPST_BIN_DIR}" typst-x86_64-unknown-linux-musl/typst
+  fi
 fi
 
 # version_ge A B: true when dotted version A >= B.
@@ -162,8 +177,11 @@ if [[ "${VERIFY}" -eq 1 ]]; then
   (cd "${ROOT_DIR}/service_b" && run_cmd cargo test --workspace --release --locked)
   (cd "${ROOT_DIR}/service_b" && run_cmd cargo build --release -p atome-cli --locked "${FEATURES[@]}")
   (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- dump-oracle "${ORACLE_DIR}")
+  run_cmd mkdir -p "${ATOME_PTX_CACHE_DIR}"
   if [[ "${HAS_GPU}" -eq 1 ]]; then
     (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- cuda-probe)
+    (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- cuda-verify-oracle "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}")
+    (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- m8b-bench "${CACHE_BASE}/m8b_verify" --oracle-dir "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}" --fast)
   fi
   if [[ -d "${ROOT_DIR}/service_a/_opam" ]]; then
     run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune build --root "${ROOT_DIR}/service_a"
@@ -178,10 +196,15 @@ cat <<EOF
   # Portable Linux CPU (Colab High-RAM CPU / JEFF-3.3 Service A + Service B, no macOS/CUDA):
   (cd "${ROOT_DIR}/service_b" && cargo build --release -p atome-cli --no-default-features --locked)
 
-  # Blackwell RTX GPU (--features cuda isolated in atome-cuda; dynamic compute_{major}{minor} -> sm_120):
+  # Blackwell G4 (sm_120) / Hopper H100 (sm_90) GPU (--features cuda isolated in atome-cuda):
   (cd "${ROOT_DIR}/service_b" && cargo build --release -p atome-cli --no-default-features --features cuda --locked)
-  (cd "${ROOT_DIR}/service_b" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- cuda-probe)
+  make -C "${ROOT_DIR}" cuda-probe
+  make -C "${ROOT_DIR}" cuda-verify-oracle
+  make -C "${ROOT_DIR}" m8b-bench FAST=1
+  make -C "${ROOT_DIR}" report-gpu GPU_SLOT=g4 FULL_117K=1
+  make -C "${ROOT_DIR}" report-gpu GPU_SLOT=h100 FULL_117K=1
 
-  # Service A JEFF-3.3 OpenMC Tier 1 decks & bundle build:
+  # Zero-Python JEFF-3.3 ECCO-33 + OpenMC Tier 1 bundle build (High-RAM CPU host):
+  "${ROOT_DIR}/scripts/colab_jeff33_pipeline.sh" --dry-run
   make -C "${ROOT_DIR}" openmc-tier1-decks OUT_DIR="${CACHE_BASE}/openmc_tier1_decks"
 EOF

@@ -61,6 +61,7 @@ mod profile_kernels;
 mod profile_os;
 mod sfr_bench;
 mod sfr_bench_m7b;
+mod sfr_bench_m8a;
 mod sfr_bench_suite;
 mod transient_cli;
 
@@ -69,6 +70,7 @@ pub use oracle_cli::run_dump_oracle;
 pub(crate) use profile::build_deplete_prof_mesh as build_deplete_rz_mesh;
 pub use sfr_bench::{SpxBenchOpts, run_spx_bench};
 pub use sfr_bench_m7b::{M7bBenchSummary, run_m7b_bench};
+pub use sfr_bench_m8a::{M8aBenchSummary, run_m8a_bench};
 pub use sfr_bench_suite::{run_m7a_scorecard, run_oecd_sfr_bench, run_phenix_crw_bench};
 pub use transient_cli::{run_kgh_bench, run_transient_demo};
 
@@ -3100,6 +3102,7 @@ pub fn run() -> ExitCode {
                 }
             }
         }
+        "m8a-bench" => sfr_bench_m8a::dispatch_m8a_bench(&args),
         "dump-oracle" => oracle_cli::dispatch_dump_oracle(&args),
         "cuda-probe" => {
             #[cfg(feature = "cuda")]
@@ -3112,9 +3115,33 @@ pub fn run() -> ExitCode {
                 ExitCode::from(2)
             }
         }
+        "cuda-verify-oracle" => {
+            #[cfg(feature = "cuda")]
+            return cuda_cli::dispatch_cuda_verify_oracle(&args);
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = &args;
+                eprintln!(
+                    "cuda-verify-oracle requires building atome-cli with --no-default-features --features cuda"
+                );
+                ExitCode::from(2)
+            }
+        }
+        "m8b-bench" => {
+            #[cfg(feature = "cuda")]
+            return cuda_cli::dispatch_m8b_bench(&args);
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = &args;
+                eprintln!(
+                    "m8b-bench requires building atome-cli with --no-default-features --features cuda"
+                );
+                ExitCode::from(2)
+            }
+        }
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | dump-oracle | cuda-probe)"
+                "unknown command '{other}' (expected: inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench)"
             );
             ExitCode::from(2)
         }

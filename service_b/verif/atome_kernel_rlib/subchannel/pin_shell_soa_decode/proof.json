@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_pin_shell_soa_decode": { "prover": "z3", "time": 0.02 } }
+  }
+}

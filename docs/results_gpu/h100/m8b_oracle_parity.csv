@@ -1,0 +1,11 @@
+suite,metric,value,gate,passed
+suite1_spmv,spmv_max_rel_inf,N/A,<=1.0e-13,PENDING
+suite1_precond,precond_f32_max_rel_inf,N/A,<=1.0e-5,PENDING
+suite2_spx,spx_dk_eff,N/A,<=1.0e-10,PENDING
+suite2_spx,spx_adj_mismatch_pcm,N/A,<=1.0e-5,PENDING
+suite2_spx,spx_pin_max_rel_err,N/A,<=1.0e-8,PENDING
+suite3_cram16,cram_max_rel_err,N/A,<=1.0e-12,PENDING
+suite3_cram16,cram_max_atom_err,N/A,<1.0e-13,PENDING
+suite4_m8a,m8a_max_dt_na_k,N/A,<=1.0e-8,PENDING
+suite4_m8a,m8a_max_dt_pin_k,N/A,<=1.0e-8,PENDING
+suite4_m8a,m8a_energy_bal_err,N/A,<1.0e-12,PENDING

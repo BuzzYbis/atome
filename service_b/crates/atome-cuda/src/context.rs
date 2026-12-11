@@ -108,13 +108,29 @@ impl CudaRuntime {
         let ecc_flag = ctx
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_ECC_ENABLED)
             .map_err(|e| SolverErr::InvalidInput(format!("CUDA ecc attribute: {e:?}")))?;
+        let mut cuda_ver_int = 0_i32;
+        #[allow(
+            unsafe_code,
+            reason = "read-only CUDA driver API version query via dynamically loaded libcuda"
+        )]
+        let ver_res = unsafe {
+            cudarc::driver::sys::cuDriverGetVersion(std::ptr::addr_of_mut!(cuda_ver_int))
+        };
+        let cuda_version =
+            if ver_res == cudarc::driver::sys::CUresult::CUDA_SUCCESS && cuda_ver_int > 0 {
+                format!("{}.{}", cuda_ver_int / 1000, (cuda_ver_int % 1000) / 10)
+            } else {
+                "dynamic-loading".to_owned()
+            };
+        let (smi_driver, _) = crate::telemetry::query_nvidia_smi_driver_and_power(ordinal);
+        let driver_version = smi_driver.unwrap_or_else(|| "dynamic-loading".to_owned());
         let info = GpuDeviceInfo {
             ordinal,
             name,
             arch: GpuArch { major, minor },
             ecc_enabled: ecc_flag != 0,
-            driver_version: "dynamic-loading".to_owned(),
-            cuda_version: "dynamic-loading".to_owned(),
+            driver_version,
+            cuda_version,
             total_vram_bytes,
         };
         Ok(Self { ctx, info })

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
+use atome_data::{Bsr2x2MatrixF64, CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
 use atome_kernel::bsr::find_bsr_entry;
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
@@ -1778,6 +1778,84 @@ impl MultiGroupOperator {
             x_init,
             None,
         )
+    }
+
+    /// Read-only access to the within-group `SP3` 2x2 BSR operator for energy group `g`.
+    #[must_use]
+    pub fn within_group_sp3_bsr(&self, g: usize) -> Option<&Bsr2x2MatrixF64> {
+        match self.within_group.get(g)? {
+            WithinGroupOperator::Sp3(m) => Some(m),
+            WithinGroupOperator::P1(_) => None,
+        }
+    }
+
+    /// Read-only access to the `C7`-transposed within-group `SP3` 2x2 BSR operator for group `g`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if lazy adjoint transpose assembly fails.
+    pub fn within_group_sp3_bsr_transpose(
+        &self,
+        g: usize,
+    ) -> Result<Option<&Bsr2x2MatrixF64>, SolverErr> {
+        let adj = self.adjoint_parts()?;
+        Ok(match adj.within_group.get(g) {
+            Some(WithinGroupOperator::Sp3(m)) => Some(m),
+            _ => None,
+        })
+    }
+
+    /// Accumulates off-diagonal forward in-scatter RHS contribution `+S_0(g'!=g -> g) phi(g')`
+    /// (with `-2` moment weighting on `phi2` in `SP3` mode) into `out`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] on group or slice dimension mismatch.
+    pub fn apply_offdiag_scatter_group(
+        &self,
+        flux: &[f64],
+        g: usize,
+        out: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        self.accumulate_offdiag_scatter_impl(false, flux, g, out)
+    }
+
+    /// Accumulates off-diagonal transposed adjoint in-scatter RHS contribution `+S_0^T` into `out`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on dimension mismatch or lazy adjoint assembly failure.
+    pub fn apply_offdiag_scatter_group_transpose(
+        &self,
+        adj: &[f64],
+        g: usize,
+        out: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        self.accumulate_offdiag_scatter_impl(true, adj, g, out)
+    }
+
+    fn accumulate_offdiag_scatter_impl(
+        &self,
+        adjoint: bool,
+        flux: &[f64],
+        g: usize,
+        out: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let dof_g = self.dof_per_group();
+        if g >= self.n_groups || flux.len() != self.total_dof() || out.len() != dof_g {
+            return Err(SolverErr::InvalidInput(
+                "off-diagonal scatter group or buffer dimension mismatch".to_owned(),
+            ));
+        }
+        let flat = if adjoint {
+            &self.adjoint_parts()?.scat_flat
+        } else {
+            &self.scat_flat
+        };
+        if flat.other.is_empty() {
+            return Ok(());
+        }
+        let mut phi0_cell = vec![0.0_f64; self.n_cells * self.n_groups];
+        self.init_phi0_cell_all(flux, &mut phi0_cell);
+        self.accumulate_in_scatter_rhs_cell_cache(flat, g, &phi0_cell, out);
+        Ok(())
     }
 
     /// Evaluates `y = (gamma_t V_ref^{-1} + M) x` for time-shifted implicit neutron solves.

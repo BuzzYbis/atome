@@ -10,6 +10,8 @@ pub mod eos;
 pub mod feedback;
 pub mod materials;
 pub mod pin;
+pub mod subchannel;
+pub mod subchannel_graph;
 
 pub use channel::{
     ChannelEnergySolution, ChannelHydraulics, FlowSplitMode, GRAVITY_G0,
@@ -38,6 +40,12 @@ pub use pin::{
     PinGeometry, PinSolution, PinSolverConfig, RadialMesh, solve_pin_steady,
     solve_pin_steady_shell_sources, solve_pin_step, solve_pin_step_shell_sources,
 };
+pub use subchannel::{
+    SubchannelAssemblySolution, SubchannelAssemblySpec, SubchannelConfig, SubchannelThModel,
+    compute_subchannel_flow_split, solve_subchannel_assembly_steady,
+    solve_subchannel_assembly_step,
+};
+pub use subchannel_graph::{SUB_KIND_CORNER, SUB_KIND_EDGE, SUB_KIND_INTERIOR, SubchannelGraph};
 
 /// Thermophysical equation of state for single-phase liquid reactor coolants.
 pub trait CoolantEos: Send + Sync {

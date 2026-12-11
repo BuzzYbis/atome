@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_cuda_grid_dim_1d": { "prover": "alt-ergo", "time": 0.085 }
+    }
+  }
+}

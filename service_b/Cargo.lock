@@ -30,8 +30,12 @@ version = "0.1.0"
 dependencies = [
  "atome-data",
  "atome-depletion",
+ "atome-io",
+ "atome-kernel",
  "atome-mesh",
  "atome-neutronics",
+ "atome-th",
+ "atome-viz",
  "cudarc",
  "sha2",
 ]

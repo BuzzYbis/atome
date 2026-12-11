@@ -19,8 +19,12 @@ cuda = ["dep:cudarc"]
 [dependencies]
 atome-data = { path = "../atome-data" }
 atome-depletion = { path = "../atome-depletion" }
+atome-io = { path = "../atome-io" }
+atome-kernel = { path = "../atome-kernel" }
 atome-mesh = { path = "../atome-mesh" }
 atome-neutronics = { path = "../atome-neutronics" }
+atome-th = { path = "../atome-th" }
+atome-viz = { path = "../atome-viz" }
 sha2 = "0.10"
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = [
   "std",

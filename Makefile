@@ -12,6 +12,9 @@ RESULTS_DIR ?= $(DOCS_DIR)/results
 OUT_DIR ?= $(EXPORT_DIR)/demos
 PERF_OUT_DIR ?= $(EXPORT_DIR)/profile
 ORACLE_DIR ?= $(EXPORT_DIR)/cpu_oracle
+PTX_CACHE_DIR ?= $(EXPORT_DIR)/ptx_cache
+GPU_RESULTS_DIR ?= $(DOCS_DIR)/results_gpu
+GPU_SLOT ?= g4
 CASE ?= eigen
 SCALE ?= --fine
 KERNEL ?= all
@@ -25,6 +28,8 @@ SUBDIVISION ?=
 NZ ?=
 SECTOR120 ?=
 FAST ?=
+FULL_117K ?=
+NHOT ?= 7
 CRATE ?= atome-kernel
 HARNESS ?=
 CMD ?=
@@ -41,6 +46,8 @@ PROF_BIN := $(SERVICE_B_DIR)/target/profiling/atome-cli
 ABS_OUT_DIR := $(abspath $(OUT_DIR))
 ABS_RESULTS_DIR := $(abspath $(RESULTS_DIR))
 ABS_ORACLE_DIR := $(abspath $(ORACLE_DIR))
+ABS_PTX_CACHE_DIR := $(abspath $(PTX_CACHE_DIR))
+ABS_GPU_RESULTS_DIR := $(abspath $(GPU_RESULTS_DIR))
 ABS_PERF_OUT_DIR := $(abspath $(PERF_OUT_DIR))
 ABS_BUNDLE := $(if $(BUNDLE),$(abspath $(BUNDLE)),)
 SPX_CLI_FLAGS := $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
@@ -48,7 +55,12 @@ SPX_CLI_FLAGS := $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
 	$(if $(NZ),--nz "$(NZ)",) \
 	$(if $(filter 1 true yes,$(SECTOR120)),--sector120,) \
 	$(if $(filter 1 true yes,$(FAST)),--fast,)
+M8B_FLAGS := $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
+	$(if $(SUBDIVISION),--subdivision "$(SUBDIVISION)",) \
+	$(if $(filter 1 true yes,$(FAST)),--fast,) \
+	$(if $(filter 1 true yes,$(FULL_117K)),--full-117k,)
 FAST_FLAG := $(if $(filter 1 true yes,$(FAST)),--fast,)
+NHOT_FLAG := $(if $(NHOT),--nhot "$(NHOT)",)
 
 # Long gates (Kani, Creusot, benchmark suites, report assets) hold a macOS
 # no-sleep assertion while they run: an idle Mac otherwise suspends them
@@ -67,10 +79,10 @@ endif
 .PHONY: help all service-a service-a-setup service-a-cli build release release-portable \
 	fmt fmt-check clippy lint \
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify \
-	portable-check cuda-check release-cuda cuda-probe bootstrap-dry-run bootstrap \
+	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench docs-gpu report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run \
 	docs inspect-bundle verify-2g-kinf \
 	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos \
-	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench dump-oracle \
+	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
 	report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
 	profile-viz profile-eigen profile-deplete profile-th \
@@ -80,7 +92,7 @@ endif
 help: ## Show available Atome targets
 	@printf "Atome build, verification, and simulation targets:\n"
 	@awk 'BEGIN {FS = ":.*## "} /^##@ / {printf "\n%s:\n", substr($$0, 5)} /^[a-zA-Z0-9_.-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-	@printf "\nVariables:\n  OUT_DIR=%s\n  RESULTS_DIR=%s\n  ORACLE_DIR=%s\n  BUNDLE=<dir>  SUBDIVISION=hex1|tri1  NZ=<N>  SECTOR120=1  FAST=1\n" "$(OUT_DIR)" "$(RESULTS_DIR)" "$(ORACLE_DIR)"
+	@printf "\nVariables:\n  OUT_DIR=%s\n  RESULTS_DIR=%s\n  GPU_RESULTS_DIR=%s\n  GPU_SLOT=%s\n  ORACLE_DIR=%s\n  PTX_CACHE_DIR=%s\n  BUNDLE=<dir>  SUBDIVISION=hex1|tri1  NZ=<N>  SECTOR120=1  NHOT=%s  FAST=1  FULL_117K=1\n" "$(OUT_DIR)" "$(RESULTS_DIR)" "$(GPU_RESULTS_DIR)" "$(GPU_SLOT)" "$(ORACLE_DIR)" "$(PTX_CACHE_DIR)" "$(NHOT)"
 
 ##@ Build & Environment
 all: build docs ## Build Service A, Service B, and Typst PDFs
@@ -157,12 +169,17 @@ kani-harness: ## Run a single Kani harness (HARNESS=<name> [CRATE=atome-kernel])
 verify: creusot kani ## Run Creusot replay and Kani bounded model checking
 
 ##@ Docs, Demos & Bundles
-docs: ## Compile ATOME-SPEC-01/02, ATOME-REPORT-01, and ATOME-GUIDE-01 PDFs to export/
+docs: ## Compile ATOME-SPEC-01/02, ATOME-REPORT-01, ATOME-REPORT-01-GPU & ATOME-GUIDE-01 PDFs to export/
 	mkdir -p "$(EXPORT_DIR)"
 	typst compile "$(DOCS_DIR)/main_physics.typ" "$(EXPORT_DIR)/main_physics.pdf"
 	typst compile "$(DOCS_DIR)/main_numerics.typ" "$(EXPORT_DIR)/main_numerics.pdf"
 	typst compile "$(DOCS_DIR)/main_results.typ" "$(EXPORT_DIR)/main_results.pdf"
+	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"
 	typst compile "$(DOCS_DIR)/main_guide.typ" "$(EXPORT_DIR)/main_guide.pdf"
+
+docs-gpu: ## Compile export/main_result_gpu.pdf from docs/results_gpu/{m8a_bench,g4,h100}
+	mkdir -p "$(EXPORT_DIR)"
+	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"
 
 inspect-bundle: ## Inspect & SHA-256 verify a NuclearDataBundle (BUNDLE=<dir>)
 	@test -n "$(strip $(ABS_BUNDLE))" || { echo "usage: make inspect-bundle BUNDLE=<bundle_dir>"; exit 2; }
@@ -216,6 +233,9 @@ m7a-scorecard: core-map ## Run full M7a benchmark matrix + SHA-256 scorecard (op
 m7b-bench: core-map ## Run M7b Trigonal-Z NEM, 1G/2G odCMFD, 919-SA re-validation & rod-cusping suite (optional FAST=1)
 	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m7b-bench "$(ABS_OUT_DIR)/m7b_validation" $(FAST_FLAG)
 
+m8a-bench: core-map ## Run M8a 546/186-subchannel DASSH mixing & 919-SA Tier 2a hot-SA zoom (optional NHOT=1..7, FAST=1)
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m8a-bench "$(ABS_OUT_DIR)/m8a_bench" $(NHOT_FLAG) $(FAST_FLAG)
+
 dump-oracle: core-map ## Export SHA-256-sealed CPU-oracle golden parity fixtures into $(ORACLE_DIR) (optional FAST=1)
 	mkdir -p "$(ABS_ORACLE_DIR)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- dump-oracle "$(ABS_ORACLE_DIR)" $(FAST_FLAG)
@@ -237,11 +257,27 @@ release-cuda: ## Build release CLI with isolated CUDA backend (--no-default-feat
 cuda-probe: ## Probe attached NVIDIA GPU, CUDA driver/NVRTC & ECC status (--features cuda)
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- cuda-probe
 
+cuda-verify-oracle: ## Verify GPU SP3/CRAM-16/Tier-2b kernels against SHA-256 CPU oracle in $(ORACLE_DIR) (--features cuda)
+	mkdir -p "$(ABS_PTX_CACHE_DIR)"
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- cuda-verify-oracle "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) --out "$(ABS_OUT_DIR)/cuda_oracle"
+
+m8b-bench: ## Run M8b Blackwell GPU SP3 + CRAM-16 (2,048 zones) + full-core Tier 2b TH into $(OUT_DIR)/m8b_bench (optional FAST=1, FULL_117K=1)
+	mkdir -p "$(ABS_PTX_CACHE_DIR)"
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_OUT_DIR)/m8b_bench" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
+
+report-gpu: ## Run M8b into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=g4|h100, FULL_117K=1) and compile export/main_result_gpu.pdf
+	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" "$(EXPORT_DIR)"
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
+	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"
+
 bootstrap-dry-run: ## Preview Linux x86_64 Blackwell bootstrap script (optional BOOTSTRAP_FLAGS=...)
 	"$(ROOT_DIR)/scripts/blackwell_bootstrap.sh" --dry-run $(BOOTSTRAP_FLAGS)
 
 bootstrap: ## Run Linux x86_64 Blackwell bootstrap script (optional BOOTSTRAP_FLAGS="--with-service-a --verify")
 	"$(ROOT_DIR)/scripts/blackwell_bootstrap.sh" $(BOOTSTRAP_FLAGS)
+
+colab-jeff33-dry-run: ## Preview zero-Python Colab High-RAM CPU JEFF-3.3 ECCO-33 + OpenMC pipeline
+	"$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" --dry-run
 
 report-assets: ## Regenerate $(RESULTS_DIR) SVG/CSV assets for ATOME-REPORT-01 (staged cleanly)
 	rm -rf "$(EXPORT_DIR)/.report_assets_staging"

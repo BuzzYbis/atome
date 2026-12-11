@@ -828,6 +828,14 @@ struct SpxCoupledOut {
     pk: PeakPinSummary,
 }
 
+struct SpxCoupledBundle {
+    out: SpxCoupledOut,
+    dz_m: Vec<f64>,
+    th_model: MultiChannelThModel,
+    bc: CoreBoundaryInputs,
+    p_nodes_w: Vec<f64>,
+}
+
 fn run_spx_coupled_th(
     ctx: &SpxSolveCtx<'_>,
     map: &CoreMap,
@@ -837,6 +845,27 @@ fn run_spx_coupled_th(
     keff_conf2: f64,
     fast: bool,
 ) -> Result<SpxCoupledOut, String> {
+    run_spx_coupled_th_full(
+        ctx,
+        map,
+        regs_conf2,
+        op_conf2,
+        phi_conf2_eig,
+        keff_conf2,
+        fast,
+    )
+    .map(|b| b.out)
+}
+
+fn run_spx_coupled_th_full(
+    ctx: &SpxSolveCtx<'_>,
+    map: &CoreMap,
+    regs_conf2: &[usize],
+    op_conf2: &MultiGroupOperator,
+    phi_conf2_eig: &FluxVec,
+    keff_conf2: f64,
+    fast: bool,
+) -> Result<SpxCoupledBundle, String> {
     let n_hex = map.assemblies.len();
     let nz = ctx.mesh.nz();
     let p_th_core = if map.sector_120 { 1.0e9_f64 } else { 3.0e9_f64 };
@@ -935,7 +964,14 @@ fn run_spx_coupled_th(
         })
         .map_err(|e| format!("spx anderson: {e:?}"))?;
 
-    finalize_spx_coupled_th(ctx, map, &th_model, &mapper, aa_sol)
+    let (out, p_nodes_w) = finalize_spx_coupled_th(ctx, map, &th_model, &mapper, aa_sol)?;
+    Ok(SpxCoupledBundle {
+        out,
+        dz_m,
+        th_model,
+        bc,
+        p_nodes_w,
+    })
 }
 
 fn finalize_spx_coupled_th(
@@ -944,7 +980,7 @@ fn finalize_spx_coupled_th(
     th_model: &MultiChannelThModel,
     mapper: &ThSpatialMapper,
     aa_sol: CoupledSteadySolution,
-) -> Result<SpxCoupledOut, String> {
+) -> Result<(SpxCoupledOut, Vec<f64>), String> {
     let n_hex = map.assemblies.len();
     let nz = ctx.mesh.nz();
     let p_final_nodes = mapper
@@ -1008,17 +1044,20 @@ fn finalize_spx_coupled_th(
         .map(|c| aa_sol.th.t_na[c * nz + nz - 1].get())
         .fold(0.0_f64, f64::max);
 
-    Ok(SpxCoupledOut {
-        k_hot: aa_sol.k_eff,
-        q_w_cm3: aa_sol.q_w_cm3,
-        sa_power_w,
-        th: aa_sol.th,
-        th_energy_bal_rel_err,
-        rb_flow_frac_pct: 100.0 * mdot_rb / mdot_tot,
-        t_na_out_max_k,
-        recon,
-        pk,
-    })
+    Ok((
+        SpxCoupledOut {
+            k_hot: aa_sol.k_eff,
+            q_w_cm3: aa_sol.q_w_cm3,
+            sa_power_w,
+            th: aa_sol.th,
+            th_energy_bal_rel_err,
+            rb_flow_frac_pct: 100.0 * mdot_rb / mdot_tot,
+            t_na_out_max_k,
+            recon,
+            pk,
+        },
+        p_final_nodes,
+    ))
 }
 
 fn build_spx_plot_hex1_mesh(map: &CoreMap) -> Result<Hex2dMesh, String> {
@@ -1722,6 +1761,197 @@ pub(crate) fn solve_spx_oracle_snapshot(fast: bool) -> Result<SpxOracleSnapshot,
         n_groups: ng,
         library_id: bundle.manifest().library_id.clone(),
         core_map_sha256,
+    })
+}
+
+/// Converged 919-SA Superphénix Tier 1 baseline passed directly into M8a `SubchannelThModel`.
+pub(crate) struct SpxM8aBaseState {
+    pub(crate) map: CoreMap,
+    pub(crate) dz_m: Vec<f64>,
+    pub(crate) th_model: MultiChannelThModel,
+    pub(crate) bc: CoreBoundaryInputs,
+    pub(crate) p_nodes_w: Vec<f64>,
+    pub(crate) sa_power_w: Vec<f64>,
+    pub(crate) recon: PinReconResult,
+    pub(crate) pk: PeakPinSummary,
+    pub(crate) th: ThField,
+}
+
+/// Solves full 919-SA Superphénix `Conf1` coupled equilibrium (`Hex1 × 18L` or `8L` fast) for
+/// Tier 2a hot-assembly 546-subchannel zooming (`m8a-bench`).
+pub(crate) fn solve_spx_m8a_base_state(fast: bool) -> Result<SpxM8aBaseState, String> {
+    let opts = SpxBenchOpts {
+        fast,
+        ..SpxBenchOpts::default()
+    };
+    let SpxSetup {
+        bundle,
+        map,
+        nz_segs,
+        ..
+    } = load_spx_bundle_and_map(&opts)?;
+    let lut = resolve_spx_region_indices(&bundle)?;
+    let ng = bundle.manifest().num_groups;
+    let (mesh, _, regs_conf1) =
+        build_spx_hex_z_mesh(&map, opts.subdivision, nz_segs, ng, lut, (0.0, 0.0, 0.0))?;
+    let pattern = MeshSparsityPattern::build(&mesh).map_err(|e| format!("m8a pattern: {e:?}"))?;
+    let neut = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond: PrecondKind::Ic0,
+            ..EigenConfig::default()
+        },
+    );
+    let tol = spx_solve_tol(fast);
+    let ctx = SpxSolveCtx {
+        bundle: &bundle,
+        lut,
+        mesh: &mesh,
+        pattern: &pattern,
+        neut: &neut,
+        tol: &tol,
+        cmfd: Some(CmfdConfig {
+            spatial_block: mesh.base_2d().cells_per_hex(),
+            ..CmfdConfig::default()
+        }),
+    };
+    let n_nodes = map.assemblies.len() * mesh.nz();
+    let t_eff_iso = vec![900.0_f64; n_nodes];
+    let t_na_iso = vec![720.0_f64; n_nodes];
+    let rho_na_nom = SodiumFinkLeibowitz
+        .density(Kelvin::new(720.0), Pascal::new(2.0e5))
+        .map_err(|e| format!("m8a na density: {e:?}"))?;
+    let rho_na_iso = vec![rho_na_nom; n_nodes];
+    let (op_conf1, phi_conf1, keff_conf1) =
+        solve_spx_eig_state(&ctx, &regs_conf1, &t_eff_iso, &t_na_iso, &rho_na_iso, None)?;
+    let coupled = run_spx_coupled_th_full(
+        &ctx,
+        &map,
+        &regs_conf1,
+        &op_conf1,
+        &phi_conf1,
+        keff_conf1,
+        fast,
+    )?;
+    Ok(SpxM8aBaseState {
+        map,
+        dz_m: coupled.dz_m,
+        th_model: coupled.th_model,
+        bc: coupled.bc,
+        p_nodes_w: coupled.p_nodes_w,
+        sa_power_w: coupled.out.sa_power_w,
+        recon: coupled.out.recon,
+        pk: coupled.out.pk,
+        th: coupled.out.th,
+    })
+}
+
+/// Deterministic `Conf1` operator + `117,493`-pin form-factor bundle consumed by M8b `--features cuda`
+/// verification (`cuda-verify-oracle` and `m8b-bench`).
+#[cfg(feature = "cuda")]
+pub(crate) struct SpxCudaConf1Setup {
+    pub(crate) map: CoreMap,
+    pub(crate) op: MultiGroupOperator,
+    pub(crate) sa_pin_offsets: Vec<u32>,
+    pub(crate) pin_form_factors: Vec<f64>,
+    pub(crate) n_groups: usize,
+    pub(crate) n_cells: usize,
+    pub(crate) library_id: String,
+}
+
+#[cfg(feature = "cuda")]
+fn parse_spx_subdivision(label: &str) -> Result<HexSubdivision, String> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "hex1" => Ok(HexSubdivision::Hex1),
+        "tri1" => Ok(HexSubdivision::Tri(1)),
+        "tri2" => Ok(HexSubdivision::Tri(2)),
+        other => Err(format!(
+            "unsupported SPX subdivision '{other}' (expected hex1 | tri1 | tri2)"
+        )),
+    }
+}
+
+/// Assembles the exact Superphénix `Conf1` isothermal (`900 K` fuel, `720 K` Na) `SP3` operator and
+/// `117,493`-pin form-factor table matching `solve_spx_oracle_snapshot`.
+#[cfg(feature = "cuda")]
+pub(crate) fn build_spx_oracle_conf1_op(
+    subdivision_label: &str,
+    fast: bool,
+    bundle_dir: Option<&Path>,
+) -> Result<SpxCudaConf1Setup, String> {
+    let opts = SpxBenchOpts {
+        bundle_dir: bundle_dir.map(Path::to_path_buf),
+        subdivision: parse_spx_subdivision(subdivision_label)?,
+        fast,
+        ..SpxBenchOpts::default()
+    };
+    let SpxSetup {
+        bundle,
+        map,
+        nz_segs,
+        ..
+    } = load_spx_bundle_and_map(&opts)?;
+    let lut = resolve_spx_region_indices(&bundle)?;
+    let ng = bundle.manifest().num_groups;
+    let (mesh, _, regs_conf1) =
+        build_spx_hex_z_mesh(&map, opts.subdivision, nz_segs, ng, lut, (0.0, 0.0, 0.0))?;
+    let pattern =
+        MeshSparsityPattern::build(&mesh).map_err(|e| format!("cuda spx pattern: {e:?}"))?;
+    let neut = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond: PrecondKind::Ic0,
+            ..EigenConfig::default()
+        },
+    );
+    let tol = EigenTol::verification();
+    let ctx = SpxSolveCtx {
+        bundle: &bundle,
+        lut,
+        mesh: &mesh,
+        pattern: &pattern,
+        neut: &neut,
+        tol: &tol,
+        cmfd: None,
+    };
+    let n_nodes = map.assemblies.len() * mesh.nz();
+    let t_eff_iso = vec![900.0_f64; n_nodes];
+    let t_na_iso = vec![720.0_f64; n_nodes];
+    let rho_na_nom = SodiumFinkLeibowitz
+        .density(Kelvin::new(720.0), Pascal::new(2.0e5))
+        .map_err(|e| format!("cuda spx na density: {e:?}"))?;
+    let rho_na_iso = vec![rho_na_nom; n_nodes];
+    let xs = pack_spx_macro_xs(&ctx, &regs_conf1, &t_eff_iso, &t_na_iso, &rho_na_iso)?;
+    let op = MultiGroupOperator::assemble_with_pattern(
+        neut.mode,
+        &mesh,
+        &xs,
+        neut.config.precond,
+        &pattern,
+    )
+    .map_err(|e| format!("cuda spx assemble: {e:?}"))?;
+
+    let unit_sa_powers: Vec<f64> = map
+        .assemblies
+        .iter()
+        .map(|sa| match sa.zone {
+            AssemblyZone::InnerCoreMox
+            | AssemblyZone::OuterCoreMox
+            | AssemblyZone::RadialBlanket => usize_to_f64(sa.n_pins),
+            _ => 0.0,
+        })
+        .collect();
+    let recon = reconstruct_core_pin_powers(&map, &unit_sa_powers, None, &bundle)
+        .map_err(|e| format!("cuda spx pin form factors: {e:?}"))?;
+
+    Ok(SpxCudaConf1Setup {
+        library_id: bundle.manifest().library_id.clone(),
+        n_groups: ng,
+        n_cells: mesh.num_cells(),
+        map,
+        op,
+        sa_pin_offsets: recon.sa_pin_offsets,
+        pin_form_factors: recon.pin_powers_w,
     })
 }
 

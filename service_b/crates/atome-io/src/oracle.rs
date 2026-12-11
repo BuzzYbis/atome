@@ -4,11 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use atome_data::SolverErr;
-use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Single golden parity suite entry recorded inside `manifest.json`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OracleSuiteManifestEntry {
     /// Suite identifier (`spmv_1g_33g_tri1`, `spx_919_steady_pins`, etc.).
     pub suite: String,
@@ -21,7 +22,7 @@ pub struct OracleSuiteManifestEntry {
 }
 
 /// Top-level SHA-256-sealed manifest for CPU-vs-GPU parity verification.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CpuOracleManifest {
     /// Oracle fixture schema version (`"1.0.0"`).
     pub schema_version: String,
@@ -34,7 +35,7 @@ pub struct CpuOracleManifest {
 }
 
 /// One `FVM-SP3` BSR matrix-vector and diagonal-preconditioner parity case (`i32` indices).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SpmvCaseJson {
     /// Case identifier (`1g_tri1_hexz` or `33g_ecco33_tri1_hexz`).
     pub name: String,
@@ -61,7 +62,7 @@ pub struct SpmvCaseJson {
 }
 
 /// Suite 1: `1G` & `33G` `Tri(1)` `FVM-SP3` `SpMV` + preconditioner parity fixtures.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SpmvOracleSuiteJson {
     /// Suite name.
     pub suite: String,
@@ -70,7 +71,7 @@ pub struct SpmvOracleSuiteJson {
 }
 
 /// Suite 2: Full 919-SA Superphénix steady `k_eff`, discrete adjoint `k_eff^+`, and 117,493 pins.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Spx919OracleSuiteJson {
     /// Suite name.
     pub suite: String,
@@ -118,7 +119,7 @@ pub struct Spx919OracleSuiteJson {
 }
 
 /// One burnup zone inside the 64-zone batched `CRAM-16` parity fixture.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CramZoneOracleJson {
     /// Zone index (`0..64`).
     pub zone_id: usize,
@@ -143,7 +144,7 @@ pub struct CramZoneOracleJson {
 }
 
 /// Suite 3: Batched 64-zone `CRAM-16` `IPF` golden parity fixtures.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Cram16OracleSuiteJson {
     /// Suite name.
     pub suite: String,
@@ -161,32 +162,58 @@ pub struct Cram16OracleSuiteJson {
     pub zones: Vec<CramZoneOracleJson>,
 }
 
-/// Suite 4: Single 271-pin MOX assembly thermal reference + M8a 546-subchannel parity slot.
-#[derive(Clone, Debug, Serialize)]
+/// Suite 4: Single 271-pin MOX assembly thermal reference (`546` subchannels + `271` explicit pins).
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct M8aSingleSaOracleSuiteJson {
     /// Suite name.
     pub suite: String,
     /// Pins in a fissile MOX bundle (`271`).
     pub n_pins_bundle: usize,
+    /// Subchannels in a fissile MOX wire-wrapped bundle (`546`).
+    pub n_subchannels: usize,
     /// Active axial layers solved (`10`).
     pub n_axial: usize,
     /// Subassembly sodium mass flow rate `[kg/s]`.
     pub mdot_kg_s: f64,
     /// Total assembly thermal power `[W]`.
     pub total_power_w: f64,
+    /// Linear radial power tilt slope applied across flat-to-flat hexcan.
+    pub pin_tilt_slope: f64,
+    /// Cryptographic SHA-256 hex digest of the flat `i32` CSR subchannel & pin adjacency graphs.
+    pub graph_csr_sha256: String,
     /// Total axial pressure drop `[Pa]`.
     pub delta_p_pa: f64,
-    /// Axial average MOX fuel temperatures `[K]`.
+    /// Cheng–Todreas subchannel velocity flow-split factors `[X_1, X_2, X_3]`.
+    pub flow_split_x: [f64; 3],
+    /// Turbulent wire-sweep mixing parameter `eps_1_star`.
+    pub eps_1_star: f64,
+    /// Directional perimeter wire-swirl parameter `C_1L`.
+    pub c_1l: f64,
+    /// Molecular sodium conduction shape factor `kappa_s`.
+    pub kappa_s: f64,
+    /// Per-subchannel sodium mass flow rates `[kg/s]` (`len == 546`).
+    pub mdot_sub_kg_s: Vec<f64>,
+    /// Outlet-plane sodium temperatures across all 546 subchannels `[K]` (`len == 546`).
+    pub t_na_sub_out_k: Vec<f64>,
+    /// Axial average MOX fuel temperatures across the 271 pins `[K]`.
     pub t_fuel_avg_k: Vec<f64>,
-    /// Axial centerline peak MOX fuel temperatures `[K]`.
+    /// Axial centerline peak MOX fuel temperatures across the 271 pins `[K]`.
     pub t_fuel_max_k: Vec<f64>,
-    /// Axial inner cladding surface temperatures `[K]`.
+    /// Axial peak inner cladding surface temperatures `[K]`.
     pub t_clad_in_k: Vec<f64>,
-    /// Axial outer cladding surface temperatures `[K]`.
+    /// Axial peak outer cladding surface temperatures `[K]`.
     pub t_clad_out_k: Vec<f64>,
-    /// Axial bulk liquid-sodium temperatures `[K]`.
+    /// Axial mass-flow-weighted sodium temperatures across the 546 subchannels `[K]`.
     pub t_na_k: Vec<f64>,
-    /// Schema status for M8a 546-subchannel expansion (`"pending_m8a_subchannel_model"`).
+    /// Per-pin peak fuel centerline temperature `[K]` (`len == 271`).
+    pub t_fuel_max_pin_k: Vec<f64>,
+    /// Per-pin peak inner cladding wall temperature `[K]` (`len == 271`).
+    pub t_clad_in_max_pin_k: Vec<f64>,
+    /// Outlet subchannel temperature spread `T_max - T_min` `[K]`.
+    pub intra_bundle_dt_out_k: f64,
+    /// Relative enthalpy conservation error across the 546-subchannel bundle.
+    pub energy_balance_rel_err: f64,
+    /// Schema status for M8a 546-subchannel expansion (`"verified_m8a_546_subchannel"`).
     pub subchannel_546_status: String,
     /// Maximum temperature parity tolerance `[K]`.
     pub tol_temp_k: f64,
@@ -279,7 +306,9 @@ pub fn write_cpu_oracle_dir(
                 suite: artifacts.m8a_slot.suite.clone(),
                 file: m8a_file.to_owned(),
                 sha256: m8a_sha,
-                tolerance_note: "max |dT| <= 1e-8 K; await M8a 546-subchannel expansion".to_owned(),
+                tolerance_note:
+                    "max |dT| <= 1e-8 K across 546 subchannels & 271 pins; energy bal < 1e-12"
+                        .to_owned(),
             },
         ],
     };
@@ -287,4 +316,161 @@ pub fn write_cpu_oracle_dir(
     let manifest_path = dir.join("manifest.json");
     let _ = write_json_and_hash(&manifest_path, &manifest)?;
     Ok(manifest_path)
+}
+
+/// Complete verified CPU-oracle fixture set loaded and SHA-256-checked from disk.
+#[derive(Clone, Debug)]
+pub struct LoadedCpuOracle {
+    /// Parsed `manifest.json`.
+    pub manifest: CpuOracleManifest,
+    /// Suite 1: `1G` & `33G` `Tri(1)` `SpMV` + preconditioner cases.
+    pub spmv: SpmvOracleSuiteJson,
+    /// Suite 2: 919-SA Superphénix steady `k_eff`, discrete adjoint, and 117,493 pins.
+    pub spx: Spx919OracleSuiteJson,
+    /// Suite 3: 64-zone batched `CRAM-16` IPF fixtures.
+    pub cram16: Cram16OracleSuiteJson,
+    /// Suite 4: Single 271-pin MOX 546-subchannel thermal fixture.
+    pub m8a_slot: M8aSingleSaOracleSuiteJson,
+}
+
+fn read_verified_suite<T: DeserializeOwned>(
+    dir: &Path,
+    manifest: &CpuOracleManifest,
+    expected_suite: &str,
+) -> Result<T, SolverErr> {
+    let entry = manifest
+        .suites
+        .iter()
+        .find(|s| s.suite == expected_suite)
+        .ok_or_else(|| {
+            SolverErr::InvalidInput(format!("oracle manifest missing suite '{expected_suite}'"))
+        })?;
+    let path = dir.join(&entry.file);
+    let bytes = fs::read(&path)
+        .map_err(|e| SolverErr::InvalidInput(format!("oracle read {}: {e}", path.display())))?;
+    let actual_sha = sha256_hex_bytes(&bytes);
+    if actual_sha != entry.sha256 {
+        return Err(SolverErr::InvalidInput(format!(
+            "oracle SHA-256 mismatch for {}: expected {}, got {actual_sha}",
+            entry.file, entry.sha256
+        )));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| SolverErr::InvalidInput(format!("oracle json parse {}: {e}", path.display())))
+}
+
+/// Reads and SHA-256 verifies all 4 CPU-oracle suites from `dir/manifest.json`.
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] if any file is missing, unreadable, malformed, or fails
+/// SHA-256 verification against `manifest.json`.
+pub fn read_cpu_oracle_dir(dir: &Path) -> Result<LoadedCpuOracle, SolverErr> {
+    let manifest_bytes = fs::read(dir.join("manifest.json")).map_err(|e| {
+        SolverErr::InvalidInput(format!(
+            "oracle read {}: {e}",
+            dir.join("manifest.json").display()
+        ))
+    })?;
+    let manifest: CpuOracleManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| SolverErr::InvalidInput(format!("oracle parse manifest.json: {e}")))?;
+    let spmv = read_verified_suite(dir, &manifest, "spmv_1g_33g_tri1")?;
+    let spx = read_verified_suite(dir, &manifest, "spx_919_steady_pins")?;
+    let cram16 = read_verified_suite(dir, &manifest, "cram16_batched_64zones")?;
+    let m8a_slot = read_verified_suite(dir, &manifest, "m8a_subchannel_slot")?;
+    Ok(LoadedCpuOracle {
+        manifest,
+        spmv,
+        spx,
+        cram16,
+        m8a_slot,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn oracle_manifest_roundtrip_detects_tampering() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("atome_io_oracle_test_{nanos}"));
+        let art = CpuOracleArtifacts {
+            manifest_generator: "test".to_owned(),
+            host_hardware: "test-cpu".to_owned(),
+            spmv: SpmvOracleSuiteJson {
+                suite: "spmv_1g_33g_tri1".to_owned(),
+                cases: Vec::new(),
+            },
+            spx: Spx919OracleSuiteJson {
+                suite: "spx_919_steady_pins".to_owned(),
+                n_assemblies: 1,
+                n_pins: 1,
+                k_eff_conf1: 1.0,
+                k_adj_conf1: 1.0,
+                adjoint_mismatch_pcm: 0.0,
+                beta_eff_pcm: 350.0,
+                lambda_gen_s: 4.0e-7,
+                sa_powers_w: vec![1.0],
+                pin_powers_w: vec![1.0],
+                pin_powers_sha256: "00".to_owned(),
+                pin_recon_cons_err: 0.0,
+                tol_dk_eff: 1.0e-10,
+                tol_pin_rel: 1.0e-8,
+                mesh_subdivision: "hex1".to_owned(),
+                cells_per_hex: 1,
+                n_axial: 1,
+                n_cells: 1,
+                n_groups: 2,
+                library_id: "test".to_owned(),
+                core_map_sha256: "00".to_owned(),
+            },
+            cram16: Cram16OracleSuiteJson {
+                suite: "cram16_batched_64zones".to_owned(),
+                order: 16,
+                form: "IPF".to_owned(),
+                n_zones: 0,
+                max_closed_chain_atom_err: 0.0,
+                tol_rel_diff: 1.0e-12,
+                zones: Vec::new(),
+            },
+            m8a_slot: M8aSingleSaOracleSuiteJson {
+                suite: "m8a_subchannel_slot".to_owned(),
+                n_pins_bundle: 271,
+                n_subchannels: 546,
+                n_axial: 1,
+                mdot_kg_s: 42.7,
+                total_power_w: 1.0,
+                pin_tilt_slope: 0.2,
+                graph_csr_sha256: "00".to_owned(),
+                delta_p_pa: 1.0,
+                flow_split_x: [1.0, 1.0, 1.0],
+                eps_1_star: 0.02,
+                c_1l: 0.1,
+                kappa_s: 1.3,
+                mdot_sub_kg_s: vec![42.7],
+                t_na_sub_out_k: vec![700.0],
+                t_fuel_avg_k: vec![1000.0],
+                t_fuel_max_k: vec![1200.0],
+                t_clad_in_k: vec![720.0],
+                t_clad_out_k: vec![710.0],
+                t_na_k: vec![700.0],
+                t_fuel_max_pin_k: vec![1200.0],
+                t_clad_in_max_pin_k: vec![720.0],
+                intra_bundle_dt_out_k: 0.0,
+                energy_balance_rel_err: 0.0,
+                subchannel_546_status: "verified_m8a_546_subchannel".to_owned(),
+                tol_temp_k: 1.0e-8,
+            },
+        };
+        write_cpu_oracle_dir(&dir, &art).expect("write");
+        let loaded = read_cpu_oracle_dir(&dir).expect("read verified");
+        assert_eq!(loaded.spmv.suite, "spmv_1g_33g_tri1");
+
+        fs::write(dir.join("spmv_1g_33g_tri1.json"), b"{\"tampered\":true}").expect("tamper");
+        assert!(read_cpu_oracle_dir(&dir).is_err());
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
 }

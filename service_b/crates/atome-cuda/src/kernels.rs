@@ -1,0 +1,123 @@
+//! Embedded CUDA C++17 kernel sources, NVRTC disk-cached module loading (`compute_{major}{minor}`
+//! -> `sm_120` on Blackwell RTX), and Creusot `C29`-checked grid dimension helpers.
+
+use atome_data::SolverErr;
+use atome_kernel::subchannel::cuda_grid_dim_1d;
+
+/// Embedded self-contained CUDA C++17 source for `SP3` `2x2` BSR `SpMV`, `f32` preconditioning,
+/// deterministic partial reductions, and `117,493`-pin reconstruction.
+pub const SP3_BSR_KERNEL_SRC: &str = include_str!("../kernels/sp3_bsr_kernels.cu");
+
+/// Embedded self-contained CUDA C++17 source for chunked batched `CRAM-16` `IPF` depletion.
+pub const CRAM16_BATCHED_KERNEL_SRC: &str = include_str!("../kernels/cram16_batched.cu");
+
+/// Embedded self-contained CUDA C++17 source for wire-wrapped subchannel fluid & pin `TDMA` TH.
+pub const SUBCHANNEL_TH_KERNEL_SRC: &str = include_str!("../kernels/subchannel_th.cu");
+
+/// Returns Creusot-proved (`C29`) 1D CUDA grid dimension covering `n_items` with `block_size`.
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] if `block_size == 0` or the grid count overflows `u32`.
+pub fn checked_grid_1d(n_items: usize, block_size: u32) -> Result<u32, SolverErr> {
+    cuda_grid_dim_1d(n_items, block_size).ok_or_else(|| {
+        SolverErr::InvalidInput(format!(
+            "CUDA grid dimension overflow for n_items={n_items}, block_size={block_size}"
+        ))
+    })
+}
+
+/// Validates that all embedded `.cu` kernel sources are header-free (NVRTC-safe) and carry
+/// documented Faial/VerCors race-freedom annotations.
+#[must_use]
+pub fn validate_embedded_kernels_metadata() -> bool {
+    let srcs = [
+        SP3_BSR_KERNEL_SRC,
+        CRAM16_BATCHED_KERNEL_SRC,
+        SUBCHANNEL_TH_KERNEL_SRC,
+    ];
+    srcs.iter().all(|s| {
+        !s.contains("#include")
+            && s.contains("__global__ void")
+            && s.contains("/*@")
+            && s.contains("@*/")
+    })
+}
+
+/// Compiled and dynamically loaded `cudarc` function table for all M8b GPU modules (`--features cuda`).
+#[cfg(feature = "cuda")]
+pub struct GpuKernelLibrary {
+    /// FP64 row-major 2x2 BSR within-group `SP3` `SpMV` kernel.
+    pub sp3_bsr2x2_spmv_f64: cudarc::driver::CudaFunction,
+    /// FP32 2x2 block-diagonal inverse preconditioner kernel widened to FP64.
+    pub sp3_bsr2x2_diag_precond_f32_f64: cudarc::driver::CudaFunction,
+    /// FP64 vector `y += alpha * x`.
+    pub sp3_vec_axpy_f64: cudarc::driver::CudaFunction,
+    /// FP64 vector `y = x + beta * y`.
+    pub sp3_vec_xpby_f64: cudarc::driver::CudaFunction,
+    /// FP64 in-place vector scaling `x *= alpha`.
+    pub sp3_vec_scale_f64: cudarc::driver::CudaFunction,
+    /// Deterministic shared-memory block partial dot product `block_partials[bid]`.
+    pub sp3_vec_dot_partial_f64: cudarc::driver::CudaFunction,
+    /// Core-wide 117,493-pin power reconstruction kernel.
+    pub sp3_reconstruct_pins_f64: cudarc::driver::CudaFunction,
+    /// Chunked batched `CRAM-16` `IPF` depletion kernel.
+    pub cram16_batched_ipf_f64: cudarc::driver::CudaFunction,
+    /// Per-subassembly wire-wrapped subchannel axial enthalpy marcher (1 block / SA).
+    pub subchannel_axial_march_block_f64: cudarc::driver::CudaFunction,
+    /// Per-pin radial `TDMA` + Picard conduction kernel (1 thread / physical pin).
+    pub subchannel_pin_tdma_f64: cudarc::driver::CudaFunction,
+}
+
+#[cfg(feature = "cuda")]
+fn compile_and_load_module(
+    rt: &crate::context::CudaRuntime,
+    cache: &crate::PtxDiskCache,
+    name: &str,
+    src: &str,
+) -> Result<std::sync::Arc<cudarc::driver::CudaModule>, SolverErr> {
+    let ptx_src = cache.compile_or_load_ptx(rt.info.arch, name, src, &[])?;
+    rt.context()
+        .load_module(cudarc::nvrtc::Ptx::from_src(ptx_src))
+        .map_err(|e| SolverErr::InvalidInput(format!("load CUDA module {name}: {e:?}")))
+}
+
+#[cfg(feature = "cuda")]
+fn load_fn(
+    module: &std::sync::Arc<cudarc::driver::CudaModule>,
+    fn_name: &str,
+) -> Result<cudarc::driver::CudaFunction, SolverErr> {
+    module
+        .load_function(fn_name)
+        .map_err(|e| SolverErr::InvalidInput(format!("load CUDA function {fn_name}: {e:?}")))
+}
+
+#[cfg(feature = "cuda")]
+impl GpuKernelLibrary {
+    /// Compiles (or loads from SHA-256 [`crate::PtxDiskCache`]) and loads all three M8b `.cu` modules
+    /// targeting the active GPU compute capability (`compute_120` on Blackwell RTX).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if NVRTC compilation, PTX cache I/O, or driver module
+    /// loading fails.
+    pub fn compile_and_load(
+        rt: &crate::context::CudaRuntime,
+        cache: &crate::PtxDiskCache,
+    ) -> Result<Self, SolverErr> {
+        let m_sp3 = compile_and_load_module(rt, cache, "sp3_bsr_kernels", SP3_BSR_KERNEL_SRC)?;
+        let m_cram =
+            compile_and_load_module(rt, cache, "cram16_batched", CRAM16_BATCHED_KERNEL_SRC)?;
+        let m_sub = compile_and_load_module(rt, cache, "subchannel_th", SUBCHANNEL_TH_KERNEL_SRC)?;
+        Ok(Self {
+            sp3_bsr2x2_spmv_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_f64")?,
+            sp3_bsr2x2_diag_precond_f32_f64: load_fn(&m_sp3, "sp3_bsr2x2_diag_precond_f32_f64")?,
+            sp3_vec_axpy_f64: load_fn(&m_sp3, "sp3_vec_axpy_f64")?,
+            sp3_vec_xpby_f64: load_fn(&m_sp3, "sp3_vec_xpby_f64")?,
+            sp3_vec_scale_f64: load_fn(&m_sp3, "sp3_vec_scale_f64")?,
+            sp3_vec_dot_partial_f64: load_fn(&m_sp3, "sp3_vec_dot_partial_f64")?,
+            sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
+            cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
+            subchannel_axial_march_block_f64: load_fn(&m_sub, "subchannel_axial_march_block_f64")?,
+            subchannel_pin_tdma_f64: load_fn(&m_sub, "subchannel_pin_tdma_f64")?,
+        })
+    }
+}
