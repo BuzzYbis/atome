@@ -4,7 +4,7 @@
     <linearGradient id="cbgrad_poly" x1="0" y1="1" x2="0" y2="0">
       <stop offset="0.00%" stop-color="#0d0887"/>
       <stop offset="3.12%" stop-color="#20068f"/>
-      <stop offset="6.25%" stop-color="#330497"/>
+      <stop offset="6.25%" stop-color="#320497"/>
       <stop offset="9.38%" stop-color="#42039c"/>
       <stop offset="12.50%" stop-color="#5002a2"/>
       <stop offset="15.62%" stop-color="#5f02a5"/>
@@ -16,9 +16,9 @@
       <stop offset="34.38%" stop-color="#af2891"/>
       <stop offset="37.50%" stop-color="#b93388"/>
       <stop offset="40.62%" stop-color="#c43e7f"/>
-      <stop offset="43.75%" stop-color="#cd4a76"/>
+      <stop offset="43.75%" stop-color="#cd4976"/>
       <stop offset="46.88%" stop-color="#d6556d"/>
-      <stop offset="50.00%" stop-color="#dd6066"/>
+      <stop offset="50.00%" stop-color="#dd5f66"/>
       <stop offset="53.12%" stop-color="#e46a5e"/>
       <stop offset="56.25%" stop-color="#eb7655"/>
       <stop offset="59.38%" stop-color="#f1824d"/>

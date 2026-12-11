@@ -1258,7 +1258,7 @@ fn solve_deplete_state(
         let (k, f, _) = ctx
             .backend
             .borrow_mut()
-            .solve_eigen_op(&op, ctx.neut, ctx.tol, guess)?;
+            .solve_eigen_mesh_op(ctx.mesh, &xs, &op, ctx.neut, ctx.tol, guess, 1)?;
         (k, f)
     };
     *last_eig.borrow_mut() = Some((flux.clone(), keff));

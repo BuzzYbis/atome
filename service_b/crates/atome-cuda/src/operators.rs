@@ -136,7 +136,12 @@ impl NeutronicsOperator for CudaNeutronicsOperator {
         #[cfg(feature = "cuda")]
         if let (Some(rt), Some(lib)) = (&self.runtime, &self.kernels) {
             let gpu = crate::sp3_gpu::GpuSp3Solver::new(rt, lib);
-            let seed = keff_fwd.map(|k| (vec![1.0_f64; op.total_dof()], k));
+            let seed = keff_fwd.map(|k| {
+                (
+                    crate::sp3_gpu::uniform_positive_flux_seed(op.mode, op.total_dof()),
+                    k,
+                )
+            });
             let init = seed.as_ref().map(|(v, k)| (v.as_slice(), *k));
             let (keff, phi, outer_iters, _) = gpu.solve_single_eigen_gpu(op, true, tol, init)?;
             return Ok(EigenSolution {

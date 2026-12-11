@@ -1723,7 +1723,7 @@ fn solve_spx_fvm_and_cmfd(
         1,
     )?;
     let (adj_fvm_k, adj_fvm_flux, _) =
-        backend.solve_adjoint_op(&op_c2, &fvm, Some(k_fvm_c2), tol)?;
+        backend.solve_adjoint_mesh_op(mesh, xs_conf2, &op_c2, &fvm, Some(k_fvm_c2), tol, 1)?;
     let fvm_ms = t_fvm.elapsed().as_secs_f64() * 1.0e3;
     let fvm_adj_pcm = (adj_fvm_k - k_fvm_c2).abs() * 1.0e5;
     let kin_fvm = compute_kinetics_params(&op_c2, &phi_fvm_c2, &adj_fvm_flux)
@@ -2433,7 +2433,8 @@ fn run_m7b_cusping_scurve(
         .map_err(|e| format!("cusping asm unrod: {e:?}"))?;
     let (k_ref, flux_ref, _) =
         backend.solve_eigen_mesh_op(&mesh, &xs_unrod, &op_unrod, &fvm, &tol, None, 1)?;
-    let (_, adj_flux, _) = backend.solve_adjoint_op(&op_unrod, &fvm, Some(k_ref), &tol)?;
+    let (_, adj_flux, _) =
+        backend.solve_adjoint_mesh_op(&mesh, &xs_unrod, &op_unrod, &fvm, Some(k_ref), &tol, 1)?;
 
     let step = prec.m7b_cusp_step_pct.clamp(1, 50);
     let mut steps_pct: Vec<usize> = (0..=100).step_by(step).collect();

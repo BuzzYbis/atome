@@ -43,7 +43,7 @@
   <rect x="0" y="0" width="720" height="635" fill="#ffffff"/>
   <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
     <text x="360.00" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Hex-Z Midplane Fast Adjoint Importance (g = 1)</text>
-    <text x="360.00" y="53" text-anchor="middle" font-size="17.5" font-weight="500" fill="#1e293b">Discrete transposed adjoint (Tri-8 × 120, |Δk| &lt; 10<tspan font-size="12.6" baseline-shift="super">−11</tspan>)</text>
+    <text x="360.00" y="53" text-anchor="middle" font-size="17.5" font-weight="500" fill="#1e293b">Discrete transposed adjoint (Tri-8 × 120, |Δk| &lt; 1e-12)</text>
     <g clip-path="url(#clip_poly)" stroke-width="0.55" stroke-linejoin="round">
       <polygon points="200.90,401.62 212.24,401.62 206.57,391.79" fill="#7f06a6" stroke="#7f06a6"/>
       <polygon points="212.24,401.62 217.92,391.79 206.57,391.79" fill="#8a0aa5" stroke="#8a0aa5"/>

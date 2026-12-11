@@ -557,7 +557,8 @@ pub(crate) fn solve_coupled_steady_with_backend(
         .map_err(|e| format!("final op: {e:?}"))?;
     let (k_fwd, flux_fwd, _) =
         backend_ref.solve_eigen_mesh_op(mesh, &xs, &op0, &neut, tol, None, 1)?;
-    let (_, adj_flux, _) = backend_ref.solve_adjoint_op(&op0, &neut, Some(k_fwd), tol)?;
+    let (_, adj_flux, _) =
+        backend_ref.solve_adjoint_mesh_op(mesh, &xs, &op0, &neut, Some(k_fwd), tol, 1)?;
     let phi0 = normalize_power(&op0, &flux_fwd, p_th_w).map_err(|e| format!("norm: {e:?}"))?;
     Ok((op0, phi0, adj_flux, k_fwd, coupled.th))
 }

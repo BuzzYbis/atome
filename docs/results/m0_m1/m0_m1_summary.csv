@@ -1,0 +1,12 @@
+metric,value
+creusot_proofs,169
+kani_harnesses,70
+library_id,BUILTIN-SPX-V15-2G
+schema_version,1.5.0
+n_groups,2
+n_nuclides,10
+kinf_parity_err,0.000000e0
+u238_doppler_ratio,1.235318
+fe56_doppler_ratio,1.074657
+pin_ff_mean_err,9.992007e-16
+wall_time_s,0.0020

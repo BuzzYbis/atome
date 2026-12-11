@@ -22,7 +22,7 @@ use crate::detect_host_hardware;
 #[cfg(feature = "cuda")]
 use atome_cuda::{
     CudaRuntime, GpuCram16Engine, GpuKernelLibrary, GpuSp3Solver, GpuTelemetrySample, PtxDiskCache,
-    apply_gpu_telemetry_to_metadata, cram_chunk_zones,
+    apply_gpu_telemetry_to_metadata, cram_chunk_zones, uniform_positive_flux_seed,
 };
 #[cfg(feature = "cuda")]
 use atome_depletion::{CramConfig, CramForm, CramOrder, cram_expm_vec};
@@ -371,6 +371,38 @@ impl ComputeBackend {
             .map_err(|e| format!("cpu adjoint cmfd: {e:?}"))
     }
 
+    /// Solves discrete adjoint criticality on `op`, automatically upgrading to `1G-odCMFD` on CUDA
+    /// for medium/large meshes (`op.n_cells >= 512` and `TransportSp3`).
+    ///
+    /// # Errors
+    /// Returns an error string if adjoint solver fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "routes medium/large GPU adjoint solves through 1G-odCMFD while preserving CPU behavior"
+    )]
+    pub(crate) fn solve_adjoint_mesh_op(
+        &mut self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        neut: &FvmNeutronicsSolver,
+        keff_fwd: Option<f64>,
+        tol: &EigenTol,
+        spatial_block: usize,
+    ) -> Result<(f64, FluxVec, usize), String> {
+        if self.is_cuda() && op.n_cells >= 512 && op.mode == TransportMode::TransportSp3 {
+            let cmfd_cfg = CmfdConfig {
+                spatial_block: spatial_block.max(1),
+                ..CmfdConfig::default()
+            };
+            let sol = self
+                .solve_adjoint_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, keff_fwd, None)?
+                .solution;
+            return Ok((sol.keff, sol.flux, sol.outer_iters));
+        }
+        self.solve_adjoint_op(op, neut, keff_fwd, tol)
+    }
+
     /// Solves forward criticality on [`MultiGroupOperator`] (with optional warm-start guess).
     ///
     /// # Errors
@@ -416,7 +448,7 @@ impl ComputeBackend {
             && op.mode == TransportMode::TransportSp3
         {
             let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
-            let seed = keff_fwd.map(|k| (vec![1.0_f64; op.total_dof()], k));
+            let seed = keff_fwd.map(|k| (uniform_positive_flux_seed(op.mode, op.total_dof()), k));
             let init = seed.as_ref().map(|(v, k)| (v.as_slice(), *k));
             let (k, phi, iters, bytes) = sp3
                 .solve_single_eigen_gpu(op, true, tol, init)

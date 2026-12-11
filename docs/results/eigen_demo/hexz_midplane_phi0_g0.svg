@@ -43,7 +43,7 @@
   <rect x="0" y="0" width="732" height="635" fill="#ffffff"/>
   <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
     <text x="366.00" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Hex-Z Midplane Fast Scalar Flux (g = 1)</text>
-    <text x="366.00" y="53" text-anchor="middle" font-size="17.5" font-weight="500" fill="#1e293b">3.0 GW<tspan font-size="12.6" baseline-shift="sub">th</tspan> SP<tspan font-size="12.6" baseline-shift="sub">3</tspan> eigenmode (Tri-8 × 120, 322,560 cells)</text>
+    <text x="366.00" y="53" text-anchor="middle" font-size="17.5" font-weight="500" fill="#1e293b">3.0 GW<tspan font-size="12.6" baseline-shift="sub">th</tspan> SP<tspan font-size="12.6" baseline-shift="sub">3</tspan> eigenmode (Tri-8 × 120, 322560 cells)</text>
     <g clip-path="url(#clip_poly)" stroke-width="0.55" stroke-linejoin="round">
       <polygon points="186.40,401.62 197.74,401.62 192.07,391.79" fill="#423f84" stroke="#423f84"/>
       <polygon points="197.74,401.62 203.42,391.79 192.07,391.79" fill="#3f4787" stroke="#3f4787"/>

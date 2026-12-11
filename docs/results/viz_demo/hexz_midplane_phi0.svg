@@ -43,7 +43,7 @@
   <rect x="0" y="0" width="720" height="635" fill="#ffffff"/>
   <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
     <text x="360.00" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Hex-Z Midplane SP<tspan font-size="15.8" baseline-shift="sub">3</tspan> Scalar Flux</text>
-    <text x="360.00" y="53" text-anchor="middle" font-size="17.5" font-weight="500" fill="#1e293b">7-hex MOX / blanket (Tri-8 × 120, 322,560 cells)</text>
+    <text x="360.00" y="53" text-anchor="middle" font-size="17.5" font-weight="500" fill="#1e293b">7-hex MOX / blanket (Tri-8 × 120, 322560 cells)</text>
     <g clip-path="url(#clip_poly)" stroke-width="0.55" stroke-linejoin="round">
       <polygon points="200.90,401.62 212.24,401.62 206.57,391.79" fill="#3f4888" stroke="#3f4888"/>
       <polygon points="212.24,401.62 217.92,391.79 206.57,391.79" fill="#3d4d8a" stroke="#3d4d8a"/>

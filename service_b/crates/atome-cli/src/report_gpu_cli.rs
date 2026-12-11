@@ -130,6 +130,9 @@ fn push_stage_row(
     wall_time_s: f64,
     backend_tag: &str,
 ) {
+    println!(
+        "[report-assets-gpu] {stage} ({milestone}) OK in {wall_time_s:.2}s | {primary_metric}"
+    );
     let (vram, bw, energy) = backend.snapshot_stage_metrics();
     rows.push(SuiteRow {
         stage,
@@ -155,8 +158,8 @@ fn run_m0_to_m6_stages(
     let prec = &opts.prec;
 
     let t = Instant::now();
-    let m0 =
-        run_m0_m1_verify_with_backend(&out.join("m0_m1"), opts.bundle_dir.as_deref(), backend)?;
+    let m0 = run_m0_m1_verify_with_backend(&out.join("m0_m1"), opts.bundle_dir.as_deref(), backend)
+        .map_err(|e| format!("m0_m1: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -172,7 +175,8 @@ fn run_m0_to_m6_stages(
     );
 
     let t = Instant::now();
-    run_viz_demo_with_config(&out.join("viz_demo"), prec, backend)?;
+    run_viz_demo_with_config(&out.join("viz_demo"), prec, backend)
+        .map_err(|e| format!("viz_demo: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -189,7 +193,8 @@ fn run_m0_to_m6_stages(
 
     let t = Instant::now();
     let (k_eig, adj_pcm, beta_pcm, _) =
-        run_solve_eigen_demo_with_config(&out.join("eigen_demo"), prec, backend)?;
+        run_solve_eigen_demo_with_config(&out.join("eigen_demo"), prec, backend)
+            .map_err(|e| format!("eigen_demo: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -203,7 +208,8 @@ fn run_m0_to_m6_stages(
 
     let t = Instant::now();
     let (k_boc, k_eoc, d_rho) =
-        run_deplete_demo_with_config(&out.join("deplete_demo"), prec, backend)?;
+        run_deplete_demo_with_config(&out.join("deplete_demo"), prec, backend)
+            .map_err(|e| format!("deplete_demo: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -219,7 +225,8 @@ fn run_m0_to_m6_stages(
     );
 
     let t = Instant::now();
-    let (k_th, _, tf_max) = run_th_demo_with_config(&out.join("th_demo"), prec, backend)?;
+    let (k_th, _, tf_max) = run_th_demo_with_config(&out.join("th_demo"), prec, backend)
+        .map_err(|e| format!("th_demo: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -241,7 +248,8 @@ fn run_m0_to_m6_stages(
 
     let t = Instant::now();
     let (p_pk, _, rel_err) =
-        run_transient_demo_with_config(&out.join("transient_demo"), prec, backend)?;
+        run_transient_demo_with_config(&out.join("transient_demo"), prec, backend)
+            .map_err(|e| format!("transient_demo: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -257,7 +265,8 @@ fn run_m0_to_m6_stages(
     );
 
     let t = Instant::now();
-    let (k_kgh, g_kgh, h_kgh) = run_kgh_bench_with_config(&out.join("kgh_bench"), prec, backend)?;
+    let (k_kgh, g_kgh, h_kgh) = run_kgh_bench_with_config(&out.join("kgh_bench"), prec, backend)
+        .map_err(|e| format!("kgh_bench: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -287,7 +296,8 @@ fn run_m7_to_m8_stages(
     let t = Instant::now();
     let mut spx_opts = SpxBenchOpts::from_precision(prec.clone());
     spx_opts.bundle_dir.clone_from(&opts.bundle_dir);
-    let card = run_m7a_scorecard_with_backend(&out.join("m7a_scorecard"), &spx_opts, backend)?;
+    let card = run_m7a_scorecard_with_backend(&out.join("m7a_scorecard"), &spx_opts, backend)
+        .map_err(|e| format!("m7a_scorecard: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -310,7 +320,8 @@ fn run_m7_to_m8_stages(
     );
 
     let t = Instant::now();
-    let m7b = run_m7b_bench_with_config(&out.join("m7b_bench"), prec, backend)?;
+    let m7b = run_m7b_bench_with_config(&out.join("m7b_bench"), prec, backend)
+        .map_err(|e| format!("m7b_bench: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -329,7 +340,8 @@ fn run_m7_to_m8_stages(
     );
 
     let t = Instant::now();
-    let m8a = run_m8a_bench_with_config(&out.join("m8a_bench"), prec, backend)?;
+    let m8a = run_m8a_bench_with_config(&out.join("m8a_bench"), prec, backend)
+        .map_err(|e| format!("m8a_bench: {e}"))?;
     push_stage_row(
         rows,
         backend,
@@ -353,7 +365,16 @@ fn run_m7_to_m8_stages(
         opts.bundle_dir.as_deref(),
         Some(oracle_dir),
         backend,
-    )?;
+    )
+    .map_err(|e| format!("m8b_bench: {e}"))?;
+    let m8b_metric = format!(
+        "k={:.6} adj={:.2e}pcm bal={:.1e} CRAM={} recon={}",
+        m8b.keff_fwd, m8b.adj_mismatch_pcm, m8b.th_bal_err, m8b.cram_zones, m8b.n_pins_recon
+    );
+    println!(
+        "[report-assets-gpu] m8b_bench (M8b) OK in {:.2}s | {m8b_metric}",
+        m8b.wall_time_s
+    );
     rows.push(SuiteRow {
         stage: "m8b_bench",
         milestone: "M8b",
@@ -362,10 +383,7 @@ fn run_m7_to_m8_stages(
             "919-SA {} ({} cells) + {} pins / {} sc",
             m8b.mesh_label, m8b.n_cells_3d, m8b.th_pins, m8b.th_subchannels
         ),
-        primary_metric: format!(
-            "k={:.6} adj={:.2e}pcm bal={:.1e} CRAM={} recon={}",
-            m8b.keff_fwd, m8b.adj_mismatch_pcm, m8b.th_bal_err, m8b.cram_zones, m8b.n_pins_recon
-        ),
+        primary_metric: m8b_metric,
         wall_time_s: m8b.wall_time_s,
         peak_vram_mib: Some(m8b.peak_vram_mib),
         gddr_bw_gbps: Some(m8b.gddr_bw_gbps),

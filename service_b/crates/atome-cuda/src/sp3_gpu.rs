@@ -9,11 +9,51 @@ use atome_mesh::GeometryEngine;
 #[cfg(feature = "cuda")]
 use atome_neutronics::{
     CmfdConfig, CmfdEigenSolution, CpuFineGroupSweeper, EigenConfig, FineGroupSweeper,
-    MultiGroupOperator, TransportMode, solve_adjoint_cmfd_with_sweeper,
-    solve_eigenvalue_cmfd_with_sweeper,
+    solve_adjoint_cmfd_with_sweeper, solve_eigenvalue_cmfd_with_sweeper,
 };
+use atome_neutronics::{MultiGroupOperator, TransportMode};
 #[cfg(feature = "cuda")]
 use cudarc::driver::PushKernelArg as _;
+
+/// Constructs a unit-scalar-flux seed vector with positive physical scalar flux (`phi_0 = 1.0`,
+/// `phi_2 = 0.0` in `SP3` mode where `phi_0 = vec[2*i] - 2*vec[2*i+1]`).
+#[must_use]
+pub fn uniform_positive_flux_seed(mode: TransportMode, total_dof: usize) -> Vec<f64> {
+    let mut phi = vec![0.0_f64; total_dof];
+    match mode {
+        TransportMode::TransportSp3 => {
+            for idx in (0..total_dof).step_by(2) {
+                phi[idx] = 1.0;
+            }
+        }
+        TransportMode::DiffusionP1 => phi.fill(1.0),
+    }
+    phi
+}
+
+/// Canonicalizes eigenvector orientation by flipping `phi -> -phi` if the dominant-magnitude
+/// physical scalar flux (`op.scalar_flux_at`) is negative.
+pub fn canonicalize_flux_sign(op: &MultiGroupOperator, phi: &mut [f64]) {
+    if phi.len() != op.total_dof() {
+        return;
+    }
+    let mut best_abs = 0.0_f64;
+    let mut best_val = 1.0_f64;
+    for g in 0..op.n_groups {
+        for c in 0..op.n_cells {
+            let s = op.scalar_flux_at(phi, g, c);
+            if s.abs() > best_abs {
+                best_abs = s.abs();
+                best_val = s;
+            }
+        }
+    }
+    if best_val < 0.0 {
+        for v in phi.iter_mut() {
+            *v = -*v;
+        }
+    }
+}
 
 /// Cache all group BSR matrices simultaneously on device up to `1.5 GiB`, then stream one
 /// group at a time into a single reusable buffer so multi-group 33G VRAM stays well under `6 GiB`.
@@ -850,9 +890,10 @@ impl<'a> GpuSp3Solver<'a> {
 
         let mut phi = match init {
             Some((v, _)) if v.len() == total => v.to_vec(),
-            _ => vec![1.0_f64; total],
+            _ => uniform_positive_flux_seed(op.mode, total),
         };
-        let norm0 = phi.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
+        canonicalize_flux_sign(op, &mut phi);
+        let norm0 = phi.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0e-30);
         for v in &mut phi {
             *v /= norm0;
         }
@@ -872,7 +913,8 @@ impl<'a> GpuSp3Solver<'a> {
             let inv_k = 1.0 / keff;
             let mut phi_next = phi.clone();
             op.init_phi0_cell_cache(&phi_next, &mut phi0_cell)?;
-            let inner_tol = (tol.inner_floor).max(1.0e-12).min(tol.flux_tol * 0.05);
+            let floor = tol.inner_floor.max(1.0e-14);
+            let inner_tol = (tol.flux_tol * 0.05).max(floor).min(1.0e-9_f64.max(floor));
 
             for step in 0..ng {
                 let g = if adjoint { ng - 1 - step } else { step };
@@ -903,6 +945,12 @@ impl<'a> GpuSp3Solver<'a> {
             let num: f64 = f_next.iter().zip(&f_next).map(|(a, b)| a * b).sum();
             let den: f64 = f_next.iter().zip(&f_phi).map(|(a, b)| a * b).sum();
             let k_new = keff * (num / den);
+            if !den.is_finite() || den.abs() <= 1.0e-30 || !k_new.is_finite() || k_new <= 0.0 {
+                return Err(SolverErr::NonConverged(format!(
+                    "GPU power iteration (adjoint={adjoint}) Rayleigh quotient collapsed (den={den:.3e}, k_new={k_new:.3e})"
+                )));
+            }
+            canonicalize_flux_sign(op, &mut phi_next);
             let next_norm = phi_next
                 .iter()
                 .map(|v| v * v)
@@ -931,6 +979,7 @@ impl<'a> GpuSp3Solver<'a> {
                 "GPU power iteration (adjoint={adjoint}) did not converge within 1500 outer sweeps"
             )));
         }
+        canonicalize_flux_sign(op, &mut phi);
         Ok((keff, phi, out_iters, bytes_moved))
     }
 
@@ -1270,5 +1319,81 @@ impl FineGroupSweeper for GpuCmfdSweeper<'_> {
         Err(SolverErr::NonConverged(
             "GpuCmfdSweeper upscatter Gauss-Seidel sweep did not converge".to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atome_data::CsrMatrixF64;
+    use atome_mesh::{BoundaryCond, RzMesh};
+    use atome_neutronics::{PrecondKind, normalize_power};
+
+    #[test]
+    fn uniform_positive_flux_seed_sp3_has_positive_scalar_flux() {
+        let n_cells = 16_usize;
+        let phi = uniform_positive_flux_seed(TransportMode::TransportSp3, n_cells * 4);
+        assert_eq!(phi.len(), n_cells * 4);
+        for k in 0..(n_cells * 2) {
+            let scalar = phi[2 * k] - 2.0 * phi[2 * k + 1];
+            assert!((scalar - 1.0).abs() <= 1.0e-15);
+        }
+        let all_ones = vec![1.0_f64; n_cells * 4];
+        assert!((all_ones[0] - 2.0 * all_ones[1] + 1.0).abs() <= 1.0e-15);
+    }
+
+    #[test]
+    fn canonicalize_flux_sign_flips_negative_sp3_eigenvector() -> Result<(), SolverErr> {
+        let mesh = RzMesh::new(
+            vec![0.0, 5.0, 10.0],
+            vec![0.0, 10.0],
+            vec![0, 0],
+            BoundaryCond::Albedo(vec![0.0]),
+        )?;
+        let xs = MacroXsField {
+            n_cells: 2,
+            n_groups: 1,
+            delayed_groups: 1,
+            sig_t: vec![0.3; 2],
+            sig_tr: vec![0.25; 2],
+            sig_t2: vec![0.4; 2],
+            d0: vec![1.3; 2],
+            d2: vec![0.6; 2],
+            sig_a: vec![0.05; 2],
+            nu_sig_f: vec![0.08; 2],
+            kappa_prompt_sig_f: vec![1.2e-12; 2],
+            kappa_decay_sig_f: vec![0.5e-13; 2],
+            chi: vec![1.0; 2],
+            chi_p: vec![1.0; 2],
+            chi_d: vec![1.0; 2],
+            beta_i: vec![0.0035; 2],
+            inv_vel: vec![1.0e-7; 2],
+            sig_s0_cells: vec![
+                CsrMatrixF64 {
+                    n_rows: 1,
+                    n_cols: 1,
+                    indptr: vec![0, 1],
+                    indices: vec![0],
+                    values: vec![0.25],
+                };
+                2
+            ],
+        };
+        let op = MultiGroupOperator::assemble(
+            TransportMode::TransportSp3,
+            &mesh,
+            &xs,
+            PrecondKind::Ic0,
+        )?;
+        let mut phi = FluxVec(vec![-2.0, 0.2, -1.5, 0.1]);
+        assert!(normalize_power(&op, &phi, 1.0e6).is_err());
+
+        canonicalize_flux_sign(&op, &mut phi.0);
+        for c in 0..op.n_cells {
+            assert!(op.scalar_flux_at(&phi.0, 0, c) > 0.0);
+        }
+        let norm = normalize_power(&op, &phi, 1.0e6)?;
+        assert!(op.scalar_flux_at(&norm.0, 0, 0) > 0.0);
+        Ok(())
     }
 }
