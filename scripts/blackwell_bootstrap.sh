@@ -91,7 +91,7 @@ fi
 # service_b/rust-toolchain.toml selects the pinned nightly inside service_b/, so the user's
 # global default toolchain is left alone.
 if command -v rustup >/dev/null 2>&1; then
-  run_cmd rustup toolchain install "${PINNED_TOOLCHAIN}" --component rustfmt clippy
+  run_cmd rustup toolchain install "${PINNED_TOOLCHAIN}" --component rustfmt --component clippy
 fi
 
 if command -v sccache >/dev/null 2>&1; then
