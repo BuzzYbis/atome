@@ -1243,7 +1243,7 @@ fn solve_deplete_state(
     last_eig: &RefCell<Option<(FluxVec, f64)>>,
 ) -> Result<DepleteState, String> {
     let xs = pack_zone_macro_xs(ctx.provider, ctx.mesh, ctx.chain, d, ctx.temps)?;
-    let precond = ctx.backend.borrow().precond_kind();
+    let precond = ctx.backend.borrow().precond_for_rz();
     let op = MultiGroupOperator::assemble_with_pattern(
         ctx.neut.mode,
         ctx.mesh,
@@ -1258,7 +1258,7 @@ fn solve_deplete_state(
         let (k, f, _) = ctx
             .backend
             .borrow_mut()
-            .solve_eigen_mesh_op(ctx.mesh, &xs, &op, ctx.neut, ctx.tol, guess, 1)?;
+            .solve_eigen_rz_op(&op, ctx.neut, ctx.tol, guess)?;
         (k, f)
     };
     *last_eig.borrow_mut() = Some((flux.clone(), keff));
@@ -1287,6 +1287,27 @@ fn solve_deplete_state(
         }
     }
     Ok((keff, zf, cell_power))
+}
+
+fn log_deplete_progress(
+    step: usize,
+    n_steps: usize,
+    t_days: f64,
+    keff: f64,
+    solve_dur: std::time::Duration,
+) {
+    if n_steps >= 40 {
+        let q = (n_steps / 4).max(1);
+        if (step + 1).is_multiple_of(q) || step + 1 == n_steps {
+            println!(
+                "[deplete_demo] step {}/{} ({t_days:.1} EFPD) k={keff:.6} elapsed={:.1}s",
+                step + 1,
+                n_steps,
+                solve_dur.as_secs_f64()
+            );
+            let _ = std::io::stdout().flush();
+        }
+    }
 }
 
 fn run_deplete_burnup_cycle(
@@ -1412,6 +1433,7 @@ fn run_deplete_burnup_cycle(
                     stats.max_rel_clamped, stats.clamp_warning_count
                 );
             }
+            log_deplete_progress(step, n_steps, t_days, keff, solve_dur);
         }
     }
     out.solve_dur = solve_dur;
@@ -1596,7 +1618,7 @@ pub(crate) fn run_deplete_demo_with_config(
     let neut = FvmNeutronicsSolver::new(
         TransportMode::TransportSp3,
         EigenConfig {
-            precond: backend.precond_kind(),
+            precond: backend.precond_for_rz(),
             ..EigenConfig::default()
         },
     );
@@ -2316,7 +2338,7 @@ fn run_th_coupler(
             )?;
             let xs = pack_th_cell_macro_xs(ctx.provider, &work_mesh, ctx.zais, &dens, &temps)
                 .map_err(atome_data::SolverErr::InvalidInput)?;
-            let precond = ctx.backend.borrow().precond_kind();
+            let precond = ctx.backend.borrow().precond_for_rz();
             let op = MultiGroupOperator::assemble_with_pattern(
                 ctx.neut.mode,
                 &work_mesh,
@@ -2328,7 +2350,7 @@ fn run_th_coupler(
             let (keff, flux, _) = ctx
                 .backend
                 .borrow_mut()
-                .solve_eigen_mesh_op(&work_mesh, &xs, &op, ctx.neut, ctx.tol, guess, 1)
+                .solve_eigen_rz_op(&op, ctx.neut, ctx.tol, guess)
                 .map_err(atome_data::SolverErr::NonConverged)?;
             last_eig = Some((flux.clone(), keff));
             let phi = normalize_power(&op, &flux, ctx.p_th_w)?;
@@ -2758,14 +2780,14 @@ fn eval_th_state_keff(
         build_th_cell_state(ctx.regions, t_eff, t_na, rho_na, ctx.f_na_cold, strains)
             .map_err(|e| format!("th state cell build: {e:?}"))?;
     let xs = pack_th_cell_macro_xs(ctx.provider, mesh, ctx.zais, &dens, &temps)?;
-    let precond = ctx.backend.borrow().precond_kind();
+    let precond = ctx.backend.borrow().precond_for_rz();
     let op =
         MultiGroupOperator::assemble_with_pattern(ctx.neut.mode, mesh, &xs, precond, ctx.pattern)
             .map_err(|e| format!("th state assemble: {e:?}"))?;
     let (keff, _, _) = ctx
         .backend
         .borrow_mut()
-        .solve_eigen_mesh_op(mesh, &xs, &op, ctx.neut, ctx.tol, None, 1)?;
+        .solve_eigen_rz_op(&op, ctx.neut, ctx.tol, None)?;
     Ok(keff)
 }
 
@@ -2931,7 +2953,7 @@ pub(crate) fn run_th_demo_with_config(
     let neut = FvmNeutronicsSolver::new(
         TransportMode::TransportSp3,
         EigenConfig {
-            precond: backend.precond_kind(),
+            precond: backend.precond_for_rz(),
             ..EigenConfig::default()
         },
     );

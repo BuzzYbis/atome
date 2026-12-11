@@ -156,7 +156,7 @@ make report-assets PRECISION=standard SKIP_VTK=1 RESULTS_DIR=export/sim_out/all_
 # 4. Complete Colab GPU M0-M8b run via one-shot script (auto-detects or pins l4|a100|g4|h100)
 ./scripts/colab g4 --precision ultra
 # After transferring atome_gpu_g4.tar.gz back to your Mac:
-tar -xzf atome_gpu_g4.tar.gz -C docs/results_gpu && make docs-gpu
+tar -xzf atome_gpu_g4.tar.gz -C docs/results_gpu && make docs-bench
 ```
 
 ### 5. Inspecting Outputs & Multi-Core CPU Scaling
@@ -298,11 +298,11 @@ make report          # Run report-assets + compile export/main_results.pdf & exp
 make all             # Build Service A, Service B (debug), and all four Typst PDFs
 ```
 
-The four generated PDFs inside gitignored `export/` are:
+The five generated PDFs inside gitignored `export/` are:
 - `export/main_physics.pdf` — **ATOME-SPEC-01** ([`docs/main_physics.typ`](../docs/main_physics.typ))
 - `export/main_numerics.pdf` — **ATOME-SPEC-02** ([`docs/main_numerics.typ`](../docs/main_numerics.typ))
-- `export/main_results.pdf` — **ATOME-REPORT-01** ([`docs/main_results.typ`](../docs/main_results.typ))
-- `export/main_result_gpu.pdf` — **ATOME-REPORT-01-GPU** ([`docs/main_result_gpu.typ`](../docs/main_result_gpu.typ), CPU vs. Colab L4 Ada / G4 Blackwell / H100 Hopper comparison)
+- `export/main_results.pdf` — **ATOME-REPORT-01** ([`docs/main_results.typ`](../docs/main_results.typ), best verified M0–M8b physics runs across CPU & GPU)
+- `export/main_benchmarks.pdf` — **ATOME-BENCH-01** ([`docs/main_benchmarks.typ`](../docs/main_benchmarks.typ), cross-hardware CPU vs. Colab L4 / A100 / G4 Blackwell / H100 Hopper comparison)
 - `export/main_guide.pdf` — **ATOME-GUIDE-01** ([`docs/main_guide.typ`](../docs/main_guide.typ), novice guide to every schematic & table)
 
 ### 6. Performance Profiling & Hardware Counters
@@ -374,8 +374,8 @@ make cuda-verify-oracle  # Verify GPU SpMV, SP3/117k-pins, CRAM-16 & Tier 2b TH 
 make m8b-bench GPU_PRECISION=ultra   # Run high-precision M8b GPU benchmark (Tri(2) x 40L, 8,192 CRAM zones, 117k TH)
 make report-assets-gpu GPU_SLOT=g4 GPU_PRECISION=ultra # Run full M0-M8b GPU suite into docs/results_gpu/g4
 make pack-gpu-results GPU_SLOT=g4                      # Archive docs/results_gpu/g4 -> export/atome_gpu_g4.tar.gz
-make report-gpu GPU_SLOT=l4                            # Run M0-M8b GPU suite + compile export/main_result_gpu.pdf
-make docs-gpu                                          # Recompile export/main_result_gpu.pdf from docs/results_gpu/*
+make report-gpu GPU_SLOT=l4                            # Run M0-M8b GPU suite + compile main_results.pdf & main_benchmarks.pdf
+make docs-bench                                        # Recompile main_results.pdf & main_benchmarks.pdf from docs/results{,_gpu}/*
 make colab-jeff33-dry-run # Preview zero-Python NJOY2016 + headless OpenMC JEFF-3.3 bundle pipeline
 ```
 

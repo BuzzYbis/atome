@@ -499,10 +499,11 @@ pub(crate) fn solve_coupled_steady_with_backend(
     tol: &EigenTol,
     backend: &mut ComputeBackend,
 ) -> Result<(MultiGroupOperator, FluxVec, FluxVec, f64, ThField), String> {
+    let precond = backend.precond_for_rz();
     let neut = FvmNeutronicsSolver::new(
         TransportMode::TransportSp3,
         EigenConfig {
-            precond: backend.precond_kind(),
+            precond,
             ..EigenConfig::default()
         },
     );
@@ -521,8 +522,14 @@ pub(crate) fn solve_coupled_steady_with_backend(
         t_na_tol_k: 1.0e-8,
         ..AndersonPicardConfig::default()
     });
+    let steady_tol = EigenTol {
+        k_tol: tol.k_tol.min(1.0e-12),
+        flux_tol: tol.flux_tol.min(1.0e-11),
+        fiss_tol: tol.fiss_tol.min(1.0e-11),
+        inner_floor: tol.inner_floor.min(1.0e-13),
+    };
     let mut coupler_th = th_init;
-    let precond = backend.precond_kind();
+    let mut last_eig: Option<(FluxVec, f64)> = None;
     let backend_cell = RefCell::new(backend);
     let coupled = aa
         .solve(&t_eff_init, &t_na_init, |t_eff_th, t_na_th| {
@@ -533,10 +540,12 @@ pub(crate) fn solve_coupled_steady_with_backend(
             }
             let xs = xs_prov.evaluate_macro_xs(mesh, &dummy_th, cold_dens, &bc.z_cr)?;
             let op = MultiGroupOperator::assemble(neut.mode, mesh, &xs, precond)?;
+            let guess = last_eig.as_ref().map(|(f, k)| (f, *k));
             let (keff, flux, _) = backend_cell
                 .borrow_mut()
-                .solve_eigen_mesh_op(mesh, &xs, &op, &neut, tol, None, 1)
+                .solve_eigen_rz_op(&op, &neut, &steady_tol, guess)
                 .map_err(SolverErr::NonConverged)?;
+            last_eig = Some((flux.clone(), keff));
             let phi = normalize_power(&op, &flux, p_th_w)?;
             let (q_p, q_d) = op.cell_prompt_and_decay_power(&phi.0)?;
             let q_cells: Vec<f64> = q_p.iter().zip(&q_d).map(|(&a, &b)| a + b).collect();
@@ -553,12 +562,11 @@ pub(crate) fn solve_coupled_steady_with_backend(
     let xs = xs_prov
         .evaluate_macro_xs(mesh, &coupled.th, cold_dens, &bc.z_cr)
         .map_err(|e| format!("final xs: {e:?}"))?;
-    let op0 = MultiGroupOperator::assemble(neut.mode, mesh, &xs, backend_ref.precond_kind())
+    let op0 = MultiGroupOperator::assemble(neut.mode, mesh, &xs, backend_ref.precond_for_rz())
         .map_err(|e| format!("final op: {e:?}"))?;
-    let (k_fwd, flux_fwd, _) =
-        backend_ref.solve_eigen_mesh_op(mesh, &xs, &op0, &neut, tol, None, 1)?;
+    let (k_fwd, flux_fwd, _) = backend_ref.solve_eigen_rz_op(&op0, &neut, &steady_tol, None)?;
     let (_, adj_flux, _) =
-        backend_ref.solve_adjoint_mesh_op(mesh, &xs, &op0, &neut, Some(k_fwd), tol, 1)?;
+        backend_ref.solve_adjoint_rz_op(&op0, &neut, Some(k_fwd), &steady_tol)?;
     let phi0 = normalize_power(&op0, &flux_fwd, p_th_w).map_err(|e| format!("norm: {e:?}"))?;
     Ok((op0, phi0, adj_flux, k_fwd, coupled.th))
 }
@@ -1436,7 +1444,7 @@ fn run_kgh_point(
             let (keff, flux) = if let Some(b) = backend {
                 let (k, f, _) = b
                     .borrow_mut()
-                    .solve_eigen_mesh_op(&work_mesh, &xs, &op, ctx.neut, ctx.tol, guess, 1)
+                    .solve_eigen_rz_op(&op, ctx.neut, ctx.tol, guess)
                     .map_err(SolverErr::NonConverged)?;
                 (k, f)
             } else {
@@ -1544,7 +1552,7 @@ pub(crate) fn run_kgh_bench_with_config(
     let neut = FvmNeutronicsSolver::new(
         TransportMode::TransportSp3,
         EigenConfig {
-            precond: backend.precond_kind(),
+            precond: backend.precond_for_rz(),
             ..EigenConfig::default()
         },
     );

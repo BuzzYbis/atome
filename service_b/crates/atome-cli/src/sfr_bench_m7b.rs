@@ -351,15 +351,23 @@ fn solve_conv_point(
     backend: &mut ComputeBackend,
 ) -> Result<ConvRow, String> {
     let (mesh, xs) = build_7hex_heterogeneous_core(nz_act, nz_blk, HexSubdivision::Tri(1))?;
+    let precond = backend.precond_for_3d(mesh.num_cells().saturating_mul(xs.n_groups * 2));
+    let fvm_local = FvmNeutronicsSolver::new(
+        fvm.mode,
+        EigenConfig {
+            precond,
+            ..fvm.config
+        },
+    );
     let t_f = Instant::now();
-    let op = fvm
+    let op = fvm_local
         .assemble_system(&mesh, &xs)
         .map_err(|e| format!("conv fvm asm {nz_act}: {e:?}"))?;
     let (k_fvm, _, _) = backend.solve_eigen_mesh_op(
         &mesh,
         &xs,
         &op,
-        fvm,
+        &fvm_local,
         tol_prod,
         None,
         mesh.base_2d().cells_per_hex(),
@@ -457,14 +465,25 @@ fn run_m7b_convergence(
     let has_tri3 = !fast && prec.m7b_conv_ref_tri >= 2;
     let (mesh_ax_ref, xs_ax_ref) =
         build_7hex_heterogeneous_core(ref_act, ref_blk, HexSubdivision::Tri(1))?;
-    let op_ax_ref = fvm
+    let fvm_ax_ref = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond: backend.precond_for_3d(
+                mesh_ax_ref
+                    .num_cells()
+                    .saturating_mul(xs_ax_ref.n_groups * 2),
+            ),
+            ..Default::default()
+        },
+    );
+    let op_ax_ref = fvm_ax_ref
         .assemble_system(&mesh_ax_ref, &xs_ax_ref)
         .map_err(|e| format!("conv ax ref asm: {e:?}"))?;
     let (k_fvm_ax_ref, _, _) = backend.solve_eigen_mesh_op(
         &mesh_ax_ref,
         &xs_ax_ref,
         &op_ax_ref,
-        &fvm,
+        &fvm_ax_ref,
         &tol_fvm,
         None,
         mesh_ax_ref.base_2d().cells_per_hex(),
@@ -480,7 +499,15 @@ fn run_m7b_convergence(
             ref_blk,
             HexSubdivision::Tri(prec.m7b_conv_ref_tri),
         )?;
-        let op_tri3 = fvm
+        let fvm_tri3 = FvmNeutronicsSolver::new(
+            TransportMode::TransportSp3,
+            EigenConfig {
+                precond: backend
+                    .precond_for_3d(mesh_tri3.num_cells().saturating_mul(xs_tri3.n_groups * 2)),
+                ..Default::default()
+            },
+        );
+        let op_tri3 = fvm_tri3
             .assemble_system(&mesh_tri3, &xs_tri3)
             .map_err(|e| format!("conv tri3 asm: {e:?}"))?;
         backend
@@ -488,7 +515,7 @@ fn run_m7b_convergence(
                 &mesh_tri3,
                 &xs_tri3,
                 &op_tri3,
-                &fvm,
+                &fvm_tri3,
                 &tol_fvm,
                 None,
                 mesh_tri3.base_2d().cells_per_hex(),
@@ -1700,7 +1727,7 @@ fn solve_spx_fvm_and_cmfd(
     backend: &mut ComputeBackend,
 ) -> Result<SpxFvmCmfdOut, String> {
     let eigen_cfg = EigenConfig {
-        precond: backend.precond_kind(),
+        precond: backend.precond_for_3d(mesh.num_cells().saturating_mul(xs_conf1.n_groups * 2)),
         ..EigenConfig::default()
     };
     let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
@@ -1845,7 +1872,7 @@ fn solve_sector_conf1_fvm(
     let fvm = FvmNeutronicsSolver::new(
         TransportMode::TransportSp3,
         EigenConfig {
-            precond: backend.precond_kind(),
+            precond: backend.precond_for_3d(mesh.num_cells().saturating_mul(xs.n_groups * 2)),
             ..EigenConfig::default()
         },
     );
@@ -2424,7 +2451,7 @@ fn run_m7b_cusping_scurve(
     let fvm = FvmNeutronicsSolver::new(
         TransportMode::TransportSp3,
         EigenConfig {
-            precond: backend.precond_kind(),
+            precond: backend.precond_for_3d(mesh.num_cells().saturating_mul(xs_unrod.n_groups * 2)),
             ..Default::default()
         },
     );
@@ -2531,10 +2558,31 @@ pub(crate) fn run_m7b_bench_with_config(
 
     let (_, conv_fvm_8_pcm, conv_nem_8_pcm, min_axial_err_reduction_x) =
         run_m7b_convergence(out_dir, prec, backend)?;
+    println!(
+        "[m7b_bench] (1/4) convergence OK red={min_axial_err_reduction_x:.2}x elapsed={:.1}s",
+        t_start.elapsed().as_secs_f64()
+    );
+    let _ = std::io::stdout().flush();
     let cmfd_rows = run_m7b_cmfd_bench(out_dir, prec, backend)?;
+    println!(
+        "[m7b_bench] (2/4) CMFD matrix OK elapsed={:.1}s",
+        t_start.elapsed().as_secs_f64()
+    );
+    let _ = std::io::stdout().flush();
     let spx = run_m7b_spx_revalidation(out_dir, prec, backend)?;
+    println!(
+        "[m7b_bench] (3/4) SPX NEM revalidation OK k1={:.6} elapsed={:.1}s",
+        spx.k_nem_conf1,
+        t_start.elapsed().as_secs_f64()
+    );
+    let _ = std::io::stdout().flush();
     let (cusping_total_worth_pcm, cusping_max_artifact_pcm) =
         run_m7b_cusping_scurve(out_dir, prec, backend)?;
+    println!(
+        "[m7b_bench] (4/4) cusping S-curve OK worth={cusping_total_worth_pcm:.1}pcm elapsed={:.1}s",
+        t_start.elapsed().as_secs_f64()
+    );
+    let _ = std::io::stdout().flush();
 
     let find_cmfd = |solver: &str| -> (f64, f64) {
         cmfd_rows

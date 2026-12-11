@@ -1103,18 +1103,10 @@ struct M8bGpuPassOut {
     solver_bytes: usize,
 }
 
-fn execute_m8b_gpu_stages(
-    ctx: &mut CudaBackendCtx,
-    out_dir: &Path,
+fn prepare_m8b_conf1_setup(
     prec: &SimPrecision,
     bundle_dir: Option<&Path>,
-    oracle_dir: Option<&Path>,
-) -> Result<M8bGpuPassOut, String> {
-    let t_orac = Instant::now();
-    let (oracle_report, _) =
-        run_m8b_oracle_stage(&ctx.rt, &ctx.lib, out_dir, oracle_dir, bundle_dir)?;
-    let oracle_wall_s = t_orac.elapsed().as_secs_f64();
-
+) -> Result<(crate::sfr_bench::SpxCudaConf1Setup, String, usize, f64), String> {
     let t_host = Instant::now();
     let (eff_subdiv, eff_nz) = prec.effective_m8b_grid(2);
     let mesh_label = subdiv_label(eff_subdiv);
@@ -1137,7 +1129,24 @@ fn execute_m8b_gpu_stages(
     } else {
         (conf1, mesh_label, eff_nz)
     };
-    let mut host_setup_s = t_host.elapsed().as_secs_f64();
+    Ok((conf1, mesh_label, eff_nz, t_host.elapsed().as_secs_f64()))
+}
+
+fn execute_m8b_gpu_stages(
+    ctx: &mut CudaBackendCtx,
+    out_dir: &Path,
+    prec: &SimPrecision,
+    bundle_dir: Option<&Path>,
+    oracle_dir: Option<&Path>,
+) -> Result<M8bGpuPassOut, String> {
+    let t_orac = Instant::now();
+    let (oracle_report, _) =
+        run_m8b_oracle_stage(&ctx.rt, &ctx.lib, out_dir, oracle_dir, bundle_dir)?;
+    let oracle_wall_s = t_orac.elapsed().as_secs_f64();
+    println!("[m8b_bench] oracle OK in {oracle_wall_s:.2}s");
+    let _ = std::io::stdout().flush();
+
+    let (conf1, mesh_label, eff_nz, mut host_setup_s) = prepare_m8b_conf1_setup(prec, bundle_dir)?;
 
     let t_sp3 = Instant::now();
     let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
@@ -1191,15 +1200,27 @@ fn execute_m8b_gpu_stages(
     let b_sp3 = b_fwd.saturating_add(b_adj).saturating_add(b_pins);
     ctx.record_bytes(b_sp3);
     ctx.sp3_cache.clear();
+    println!(
+        "[m8b_bench] Conf1+Adj+Pins ({mesh_label}x{eff_nz}L) OK in {sp3_s:.2}s k={:.7}",
+        fwd.solution.keff
+    );
+    let _ = std::io::stdout().flush();
 
     let spx33g = run_spx_33g_tier2b_scale_bench(ctx, prec)?;
     host_setup_s += spx33g.host_setup_s;
+    println!(
+        "[m8b_bench] 33G Tier2b ({}x33G) OK in {:.2}s k={:.7}",
+        spx33g.cells, spx33g.wall_s, spx33g.keff
+    );
+    let _ = std::io::stdout().flush();
 
     let t_cram = Instant::now();
     let (cram_zones, cram_chunks, cram_atom_err, b_cram) =
         run_gpu_cram_bench(&ctx.rt, &ctx.lib, prec.m8b_cram_zones)?;
     let cram_s = t_cram.elapsed().as_secs_f64();
     ctx.record_bytes(b_cram);
+    println!("[m8b_bench] CRAM-16 ({cram_zones} zones) OK in {cram_s:.3}s");
+    let _ = std::io::stdout().flush();
 
     let t_th = Instant::now();
     let sub = GpuSubchannelEngine::new(&ctx.rt, &ctx.lib);
@@ -1212,6 +1233,11 @@ fn execute_m8b_gpu_stages(
     )?;
     let tier2b_th_s = t_th.elapsed().as_secs_f64();
     ctx.record_bytes(th_m.bytes_moved);
+    println!(
+        "[m8b_bench] Tier2b TH ({} pins) OK in {tier2b_th_s:.2}s",
+        th_m.n_pins
+    );
+    let _ = std::io::stdout().flush();
 
     let solver_bytes = b_sp3
         .saturating_add(spx33g.bytes_moved)
@@ -1490,6 +1516,28 @@ mod tests {
             assert!(viz.t_fuel_avg_z[iz].1 > viz.t_clad_in_z[iz].1);
             assert!(viz.t_clad_in_z[iz].1 > viz.t_clad_out_z[iz].1);
             assert!(viz.t_clad_out_z[iz].1 > viz.t_na_adj_z[iz].1);
+        }
+    }
+
+    #[test]
+    fn cuda_feature_gate_all_precision_tiers_parse_spx_subdivision() {
+        use crate::precision::{PrecisionTier, SimPrecision, subdiv_label};
+
+        for tier in [
+            PrecisionTier::Fast,
+            PrecisionTier::Standard,
+            PrecisionTier::Fine,
+            PrecisionTier::Ultra,
+            PrecisionTier::Extreme,
+        ] {
+            let prec = SimPrecision::from_tier(tier);
+            for ng in [2_usize, 33_usize] {
+                let (subdiv, _) = prec.effective_m8b_grid(ng);
+                let label = subdiv_label(subdiv).to_ascii_lowercase();
+                let parsed = crate::sfr_bench::parse_spx_subdivision(&label)
+                    .expect("parse effective_m8b_grid subdiv label");
+                assert_eq!(parsed, subdiv);
+            }
         }
     }
 }

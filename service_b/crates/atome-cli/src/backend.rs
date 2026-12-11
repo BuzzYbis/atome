@@ -26,9 +26,9 @@ use atome_cuda::{
     uniform_positive_flux_seed,
 };
 
-/// Minimum problem unknown count required to dispatch an eigensolve onto the GPU instead of fast
-/// in-L2 CPU solvers (avoids `PCIe` / kernel-launch overhead on small sub-16k-DoF meshes).
-const GPU_MIN_TOTAL_DOF: usize = 16_384;
+/// Minimum 3D problem unknown count required to dispatch an eigensolve onto the GPU instead of fast
+/// in-L2 CPU solvers (keeps `< 65k` `DoF` 3D sweeps like `m7b` cusping on CPU `IC(0)`).
+const GPU_MIN_TOTAL_DOF: usize = 65_536;
 #[cfg(feature = "cuda")]
 use atome_depletion::{CramConfig, CramForm, CramOrder, cram_expm_vec};
 #[cfg(feature = "cuda")]
@@ -186,6 +186,22 @@ impl ComputeBackend {
     #[must_use]
     pub(crate) const fn precond_kind(&self) -> PrecondKind {
         if self.is_cuda() {
+            PrecondKind::BlockJacobi
+        } else {
+            PrecondKind::Ic0
+        }
+    }
+
+    /// Returns the 2D `RZ` solver preconditioner (`Auto` selects exact multifrontal/envelope Cholesky).
+    #[must_use]
+    pub(crate) const fn precond_for_rz(&self) -> PrecondKind {
+        PrecondKind::Auto
+    }
+
+    /// Returns the 3D FVM preconditioner (`BlockJacobi` when offloaded to CUDA, `Ic0` on CPU).
+    #[must_use]
+    pub(crate) const fn precond_for_3d(&self, expected_total_dof: usize) -> PrecondKind {
+        if self.is_cuda() && expected_total_dof >= GPU_MIN_TOTAL_DOF {
             PrecondKind::BlockJacobi
         } else {
             PrecondKind::Ic0
@@ -443,6 +459,41 @@ impl ComputeBackend {
             return Ok((sol.keff, sol.flux, sol.outer_iters));
         }
         self.solve_adjoint_op(op, neut, keff_fwd, tol)
+    }
+
+    /// Solves a 2D `RZ` forward criticality operator directly on CPU using exact `Auto` Cholesky
+    /// (avoids sending compact `RZ` meshes through GPU `BlockJacobi` or serial `CMFD`).
+    ///
+    /// # Errors
+    /// Returns an error string if the CPU eigensolver fails.
+    pub(crate) fn solve_eigen_rz_op(
+        &mut self,
+        op: &MultiGroupOperator,
+        neut: &FvmNeutronicsSolver,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+    ) -> Result<(f64, FluxVec, usize), String> {
+        let sol = neut
+            .solve_eigenvalue_with_guess(op, tol, guess)
+            .map_err(|e| format!("cpu rz eigen: {e:?}"))?;
+        Ok((sol.keff, sol.flux, sol.outer_iters))
+    }
+
+    /// Solves a 2D `RZ` discrete adjoint operator directly on CPU using exact `Auto` Cholesky.
+    ///
+    /// # Errors
+    /// Returns an error string if the CPU adjoint solver fails.
+    pub(crate) fn solve_adjoint_rz_op(
+        &mut self,
+        op: &MultiGroupOperator,
+        neut: &FvmNeutronicsSolver,
+        keff_fwd: Option<f64>,
+        tol: &EigenTol,
+    ) -> Result<(f64, FluxVec, usize), String> {
+        let sol = neut
+            .solve_adjoint(op, keff_fwd, tol)
+            .map_err(|e| format!("cpu rz adjoint: {e:?}"))?;
+        Ok((sol.keff, sol.flux, sol.outer_iters))
     }
 
     /// Solves forward criticality on [`MultiGroupOperator`] (with optional warm-start guess).

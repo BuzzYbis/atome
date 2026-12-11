@@ -1,0 +1,4 @@
+zone,n_sas,n_pins,max_fq,peak_pin_kw,total_zone_mw,max_conservation_rel_err
+IC_MOX,190,51490,1.059102,43.2762,1700.0519,2.3467e-15
+OC_MOX,168,45528,1.089551,40.6125,1222.7722,2.3467e-15
+RB_UO2,225,20475,1.139556,10.2061,77.1760,2.3467e-15

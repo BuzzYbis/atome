@@ -1,2 +1,12 @@
 stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,gddr_bw_gbps,energy_j,backend
-m0_m8_suite,M0-M8b,PENDING,Awaiting report-assets-gpu,N/A,N/A,N/A,N/A,N/A,PENDING_A100_SUITE
+m0_m1,M0-M1,OK,"C01-C28 + BUILTIN-SPX-V15-2G XS","proofs=202+70 kinf_err=0.00e0 dopp_u=1.235",0.3509,429.94,0.00,28.64,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+viz_demo,M2,OK,"Hex Tri(8)x120 + RZ 80x160","SP3+SVG+VTK OK",1.5267,557.94,22.55,120.27,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+eigen_demo,M3,OK,"7-Hex Tri(8)x120","k=0.262682 adj=1.25e-8pcm beta=394.6pcm",6.8573,685.94,80.59,534.70,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+deplete_demo,M4,OK,"100x100 RZ x 120 steps","k_boc=0.77694 k_eoc=0.74710 BR0=1.0481",184.9770,685.94,3.96,14923.02,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+th_demo,M5,OK,"(10+5+5)x400 TH (80+24sh)","k_hot=1.312410 AA=7it bal=2.26e-15",13.0208,685.94,18.32,1077.66,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+transient_demo,M6,OK,"8x20 RZ x 2400 BDF2","pk_err=0.0001% E_err=0.0000% null=1.73e-13",29.2915,685.94,0.00,2335.56,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+kgh_bench,M6,OK,"(10+5+5)x400 KGH","k=-2.423 g=-0.714 h=-9.603",18.7129,685.94,14.69,1506.30,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+m7a_scorecard,M7a,OK,"919-SA tri1x40L (117493 pins)","k1=0.988780 Kd=-4024.7pcm dt_NRI=500ms",169.2404,685.94,0.00,800.01,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+m7b_bench,M7b,OK,"NEM 80L/Tri(3) + CMFD","red=3.1x dk_cmfd=3.65e-13",207.4218,685.94,2.14,15717.39,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+m8a_bench,M8a,OK,"7x546=3822sc (16L)","dT_full=126.17K T_f_max=2643.8K",3.4738,1549.94,1.83,268.54,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"
+m8b_bench,M8b,OK,"919-SA Hex1 (16542 cells) + 117493 pins / 237318 sc","k=0.997653 adj=1.27e-9pcm bal=3.8e-13 CRAM=2048 recon=117493",64.5798,3053.94,7.77,5394.03,"CUDA (NVIDIA A100-SXM4-80GB sm_80)"

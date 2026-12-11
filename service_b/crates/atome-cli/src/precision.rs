@@ -399,7 +399,7 @@ impl SimPrecision {
             eigen_tol: EigenTol {
                 k_tol: 1.0e-13,
                 flux_tol: 1.0e-12,
-                fiss_tol: 1.0e-13,
+                fiss_tol: 1.0e-12,
                 inner_floor: 1.0e-14,
             },
             th_tol: 1.0e-8,
@@ -454,8 +454,8 @@ impl SimPrecision {
             tier: PrecisionTier::Extreme,
             eigen_tol: EigenTol {
                 k_tol: 1.0e-14,
-                flux_tol: 1.0e-13,
-                fiss_tol: 1.0e-13,
+                flux_tol: 1.0e-12,
+                fiss_tol: 1.0e-12,
                 inner_floor: 1.0e-14,
             },
             th_tol: 1.0e-9,

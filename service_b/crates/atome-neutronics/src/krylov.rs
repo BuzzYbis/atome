@@ -1846,6 +1846,7 @@ trait PcgSystem {
     fn matvec_dot(&self, v: &[f64], out: &mut [f64]) -> f64;
     fn precond_dot(&self, r: &[f64], z: &mut [f64]) -> f64;
     fn precond_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64);
+    fn abs_matvec_norm(&self, x: &[f64]) -> f64;
 }
 
 impl PcgSystem for (&Bsr2x2MatrixF64, &Block2x2Precond) {
@@ -1886,6 +1887,26 @@ impl PcgSystem for (&Bsr2x2MatrixF64, &Block2x2Precond) {
 
     fn precond_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64) {
         self.1.apply_profiled_dot(r, z)
+    }
+
+    fn abs_matvec_norm(&self, x: &[f64]) -> f64 {
+        let nc = u32_to_usize(self.0.n_cells);
+        let mut sum_sq = 0.0_f64;
+        for i in 0..nc {
+            let (s, e) = csr_row_range(&self.0.indptr, i);
+            let mut a0 = 0.0_f64;
+            let mut a1 = 0.0_f64;
+            for k in s..e {
+                let col = u32_to_usize(self.0.indices[k]);
+                let x0 = x[2 * col].abs();
+                let x1 = x[2 * col + 1].abs();
+                let b = self.0.blocks[k];
+                a0 += b[0].abs() * x0 + b[1].abs() * x1;
+                a1 += b[2].abs() * x0 + b[3].abs() * x1;
+            }
+            sum_sq += a0 * a0 + a1 * a1;
+        }
+        sum_sq.sqrt()
     }
 }
 
@@ -1930,6 +1951,10 @@ impl PcgSystem for CompactSp3System<'_> {
     fn precond_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64) {
         self.precond.apply_profiled_dot(r, z)
     }
+
+    fn abs_matvec_norm(&self, x: &[f64]) -> f64 {
+        (self.bsr, self.precond).abs_matvec_norm(x)
+    }
 }
 
 impl PcgSystem for (&CsrMatrixF64, &ScalarPrecond) {
@@ -1970,6 +1995,21 @@ impl PcgSystem for (&CsrMatrixF64, &ScalarPrecond) {
 
     fn precond_profiled_dot(&self, r: &[f64], z: &mut [f64]) -> (u64, u64, f64) {
         self.1.apply_profiled_dot(r, z)
+    }
+
+    fn abs_matvec_norm(&self, x: &[f64]) -> f64 {
+        let n = u32_to_usize(self.0.n_rows);
+        let mut sum_sq = 0.0_f64;
+        for i in 0..n {
+            let (s, e) = csr_row_range(&self.0.indptr, i);
+            let mut row_abs = 0.0_f64;
+            for k in s..e {
+                let col = u32_to_usize(self.0.indices[k]);
+                row_abs += self.0.values[k].abs() * x[col].abs();
+            }
+            sum_sq += row_abs * row_abs;
+        }
+        sum_sq.sqrt()
     }
 }
 
@@ -2160,7 +2200,7 @@ enum RefreshOutcome {
 fn pcg_check_and_refresh<S: PcgSystem>(
     sys: &S,
     rhs: &[f64],
-    abs_tol: f64,
+    (abs_tol, b_norm): (f64, f64),
     x: &[f64],
     ap_r_z_p: (&mut [f64], &mut [f64], &mut [f64], &mut [f64]),
     refreshes: &mut u32,
@@ -2175,15 +2215,20 @@ fn pcg_check_and_refresh<S: PcgSystem>(
         r[k] = rk;
         r_ex += rk * rk;
     }
-    if r_ex.sqrt() <= abs_tol {
+    let true_res = r_ex.sqrt();
+    if true_res <= abs_tol {
         if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t_ref) {
             pr.refresh_ns = pr.refresh_ns.saturating_add(elapsed_ns(start));
         }
         return Ok(RefreshOutcome::Converged);
     }
     if *refreshes >= 2 {
+        let roundoff_floor = 64.0 * f64::EPSILON * (b_norm + sys.abs_matvec_norm(x));
         if let (Some(pr), Some(start)) = (prof.as_deref_mut(), t_ref) {
             pr.refresh_ns = pr.refresh_ns.saturating_add(elapsed_ns(start));
+        }
+        if true_res <= roundoff_floor {
+            return Ok(RefreshOutcome::Converged);
         }
         return Ok(RefreshOutcome::MaxRefreshes);
     }
@@ -2343,7 +2388,7 @@ fn solve_pcg_generic_into_slice<S: PcgSystem>(
             match pcg_check_and_refresh(
                 sys,
                 rhs,
-                abs_tol,
+                (abs_tol, b_norm),
                 x_out,
                 (ap, r, z, p_dir),
                 &mut residual_refreshes,

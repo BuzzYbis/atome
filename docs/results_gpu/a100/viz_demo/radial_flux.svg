@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
+  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="408.00" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Midplane SP<tspan font-size="15.8" baseline-shift="sub">3</tspan> Scalar Flux</text>
+    <line x1="206.28" y1="46.00" x2="206.28" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="206.28" y1="428.00" x2="206.28" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="206.28" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">10</text>
+    <line x1="340.76" y1="46.00" x2="340.76" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="340.76" y1="428.00" x2="340.76" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="340.76" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="475.24" y1="46.00" x2="475.24" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="475.24" y1="428.00" x2="475.24" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="475.24" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">30</text>
+    <line x1="609.72" y1="46.00" x2="609.72" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="609.72" y1="428.00" x2="609.72" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="609.72" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">40</text>
+    <line x1="76.00" y1="353.19" x2="740.00" y2="353.19" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="353.19" x2="76.00" y2="353.19" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="353.19" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">5</text>
+    <line x1="76.00" y1="276.51" x2="740.00" y2="276.51" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="276.51" x2="76.00" y2="276.51" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="276.51" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">10</text>
+    <line x1="76.00" y1="199.83" x2="740.00" y2="199.83" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="199.83" x2="76.00" y2="199.83" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="199.83" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">15</text>
+    <line x1="76.00" y1="123.15" x2="740.00" y2="123.15" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="123.15" x2="76.00" y2="123.15" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="123.15" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="76.00" y1="46.48" x2="740.00" y2="46.48" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="46.48" x2="76.00" y2="46.48" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="46.48" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">25</text>
+    <polygon points="76.00,428.00 76.00,63.36 84.41,63.43 92.81,63.56 101.22,63.76 109.62,64.02 118.03,64.36 126.43,64.77 134.84,65.25 143.24,65.82 151.65,66.47 160.05,67.21 168.46,68.04 176.86,68.98 185.27,70.03 193.67,71.20 202.08,72.50 210.48,73.93 218.89,75.52 227.29,77.27 235.70,79.20 244.10,81.33 252.51,83.67 260.91,86.24 269.32,89.08 277.72,92.19 286.13,95.62 294.53,99.39 302.94,103.54 311.34,108.12 319.75,113.18 328.15,118.76 336.56,124.96 344.96,131.85 353.37,139.53 361.77,148.15 370.18,157.87 378.58,168.91 386.99,181.57 395.39,196.22 403.80,213.38 412.20,235.49 420.61,254.76 429.01,270.65 437.42,283.95 445.82,295.24 454.23,304.93 462.63,313.30 471.04,320.60 479.44,327.00 487.85,332.63 496.25,337.61 504.66,342.03 513.06,345.97 521.47,349.49 529.87,352.65 538.28,355.50 546.68,358.08 555.09,360.44 563.49,362.60 571.90,364.60 580.30,366.47 588.71,368.24 597.11,369.92 605.52,371.54 613.92,373.12 622.33,374.69 630.73,376.26 639.14,377.85 647.54,379.50 655.95,381.21 664.35,383.01 672.76,384.94 681.16,387.01 689.57,389.27 697.97,391.77 706.38,394.55 714.78,397.71 723.19,401.33 731.59,405.57 740.00,410.64 740.00,428.00" fill="#1d4ed8" fill-opacity="0.09" stroke="none"/>
+    <polyline points="76.00,63.36 84.41,63.43 92.81,63.56 101.22,63.76 109.62,64.02 118.03,64.36 126.43,64.77 134.84,65.25 143.24,65.82 151.65,66.47 160.05,67.21 168.46,68.04 176.86,68.98 185.27,70.03 193.67,71.20 202.08,72.50 210.48,73.93 218.89,75.52 227.29,77.27 235.70,79.20 244.10,81.33 252.51,83.67 260.91,86.24 269.32,89.08 277.72,92.19 286.13,95.62 294.53,99.39 302.94,103.54 311.34,108.12 319.75,113.18 328.15,118.76 336.56,124.96 344.96,131.85 353.37,139.53 361.77,148.15 370.18,157.87 378.58,168.91 386.99,181.57 395.39,196.22 403.80,213.38 412.20,235.49 420.61,254.76 429.01,270.65 437.42,283.95 445.82,295.24 454.23,304.93 462.63,313.30 471.04,320.60 479.44,327.00 487.85,332.63 496.25,337.61 504.66,342.03 513.06,345.97 521.47,349.49 529.87,352.65 538.28,355.50 546.68,358.08 555.09,360.44 563.49,362.60 571.90,364.60 580.30,366.47 588.71,368.24 597.11,369.92 605.52,371.54 613.92,373.12 622.33,374.69 630.73,376.26 639.14,377.85 647.54,379.50 655.95,381.21 664.35,383.01 672.76,384.94 681.16,387.01 689.57,389.27 697.97,391.77 706.38,394.55 714.78,397.71 723.19,401.33 731.59,405.57 740.00,410.64" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="76.00" y="46.00" width="664.00" height="382.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <text x="408.00" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">r [cm]</text>
+    <text x="26.00" y="237.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.00 237.00)">φ<tspan font-size="13.3" baseline-shift="sub">0</tspan>(r, z<tspan font-size="13.3" baseline-shift="sub">mid</tspan>) [a.u.]</text>
+  </g>
+</svg>

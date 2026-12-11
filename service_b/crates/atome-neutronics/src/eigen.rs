@@ -827,6 +827,49 @@ impl MultiGroupOperator {
         })
     }
 
+    /// Computes `sqrt(sum_g || |A_g| |phi_g| ||_2^2)` across all within-group matrices for
+    /// Oettli--Prager backward-error floor evaluation on ill-conditioned high-aspect grids.
+    #[must_use]
+    pub(crate) fn abs_within_group_norm(&self, phi: &[f64]) -> f64 {
+        let dof_g = self.dof_per_group();
+        if phi.len() != self.total_dof() {
+            return 0.0;
+        }
+        let mut sum_sq = 0.0_f64;
+        for (g, wg) in self.within_group.iter().enumerate() {
+            let pg = &phi[g * dof_g..(g + 1) * dof_g];
+            match wg {
+                WithinGroupOperator::Sp3(m) => {
+                    for i in 0..self.n_cells {
+                        let (s, e) = csr_row_range(&m.indptr, i);
+                        let (mut a0, mut a1) = (0.0_f64, 0.0_f64);
+                        for k in s..e {
+                            let col = u32_to_usize(m.indices[k]);
+                            let x0 = pg[2 * col].abs();
+                            let x1 = pg[2 * col + 1].abs();
+                            let b = m.blocks[k];
+                            a0 += b[0].abs() * x0 + b[1].abs() * x1;
+                            a1 += b[2].abs() * x0 + b[3].abs() * x1;
+                        }
+                        sum_sq += a0 * a0 + a1 * a1;
+                    }
+                }
+                WithinGroupOperator::P1(m) => {
+                    for i in 0..self.n_cells {
+                        let (s, e) = csr_row_range(&m.indptr, i);
+                        let mut a0 = 0.0_f64;
+                        for k in s..e {
+                            let col = u32_to_usize(m.indices[k]);
+                            a0 += m.values[k].abs() * pg[col].abs();
+                        }
+                        sum_sq += a0 * a0;
+                    }
+                }
+            }
+        }
+        sum_sq.sqrt()
+    }
+
     /// Assembles all `G` within-group blocks, `C7`-verified transposed blocks and per-cell scattering
     /// transposes, and builds `IC(0)` / Block-Jacobi preconditioners.
     ///
@@ -2927,7 +2970,10 @@ impl FvmNeutronicsSolver {
                     &mut ws.q_t,
                     &mut prof,
                 )?;
-                if res <= tol.fiss_tol.max(1.0e-12) * 10.0 {
+                let f_norm = dot(&ws.q_t[..n], &ws.q_t[..n]).sqrt().max(1.0e-30);
+                let res_floor =
+                    64.0 * f64::EPSILON * (op.abs_within_group_norm(&phi) / f_norm + 1.0 / k);
+                if res <= (tol.fiss_tol.max(1.0e-12) * 10.0).max(res_floor) {
                     Self::canonicalize_sign(op, &mut phi, &mut q);
                     return Ok(EigenSolution {
                         keff: k,

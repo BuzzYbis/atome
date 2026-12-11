@@ -67,7 +67,7 @@ fn solve_oecd_step_state(
     let (keff, flux, _) = {
         let b = last_eig.borrow();
         let guess = b.as_ref().map(|(f, k)| (f, *k));
-        backend.solve_eigen_mesh_op(ctx.mesh, &xs, &op, ctx.neut, ctx.tol, guess, 1)?
+        backend.solve_eigen_rz_op(&op, ctx.neut, ctx.tol, guess)?
     };
     *last_eig.borrow_mut() = Some((flux.clone(), keff));
     let phi = normalize_power(&op, &flux, ctx.p_th).map_err(|e| format!("oecd norm: {e:?}"))?;
@@ -288,7 +288,7 @@ pub(crate) fn run_oecd_sfr_bench_with_config(
     let neut = FvmNeutronicsSolver::new(
         TransportMode::TransportSp3,
         EigenConfig {
-            precond: backend.precond_kind(),
+            precond: backend.precond_for_rz(),
             ..EigenConfig::default()
         },
     );
@@ -338,6 +338,14 @@ pub(crate) fn run_oecd_sfr_bench_with_config(
             n_steps,
             backend,
         )?);
+        println!(
+            "[oecd_sfr_bench] finished {} ({}/{}) elapsed={:.1}s",
+            spec.label,
+            idx + 1,
+            specs.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        let _ = std::io::stdout().flush();
     }
 
     export_oecd_cores_summary_and_svg(out_dir, &mesh_tag, &summaries)?;
@@ -492,11 +500,11 @@ fn transient_suite_th_cfg(fast: bool, th_tol: f64) -> ThModelConfig {
         ThModelConfig::default()
     } else {
         let mut pin_cfg = PinSolverConfig::verification();
-        pin_cfg.picard_tol_k = pin_cfg.picard_tol_k.min(th_tol);
+        pin_cfg.picard_tol_k = pin_cfg.picard_tol_k.min(th_tol).max(1.0e-11);
         ThModelConfig {
             pin_cfg,
-            channel_tol_rel: 1.0e-12_f64.min(th_tol * 1.0e-6),
-            outer_temp_tol_k: 1.0e-6_f64.min(th_tol * 0.1),
+            channel_tol_rel: (1.0e-12_f64.min(th_tol * 1.0e-6)).max(1.0e-14),
+            outer_temp_tol_k: (1.0e-6_f64.min(th_tol * 0.1)).max(1.0e-11),
             max_outer_iters: 64,
             ..ThModelConfig::default()
         }

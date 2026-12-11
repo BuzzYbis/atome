@@ -3833,8 +3833,8 @@ fn run_one_cmfd_cycle(
     // full step exposes is not (`919`-hexagon `Hex1`: flux `L2` error `1.9e-8` vs `5e-9`).
     if damping_accepts_convergence(st.omega_level)
         && dk < tol.k_tol
-        && dphi < tol.flux_tol
-        && dq < tol.fiss_tol
+        && dphi < tol.flux_tol.max(1.0e-12)
+        && dq < tol.fiss_tol.max(1.0e-12)
     {
         let res = fine_eigen_residual_ws(
             op,

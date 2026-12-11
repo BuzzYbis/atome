@@ -932,8 +932,8 @@ fn run_spx_coupled_th_full(
         ThModelConfig::default()
     } else {
         let mut cfg = ThModelConfig::verification();
-        cfg.channel_tol_rel = cfg.channel_tol_rel.min(th_tol * 1.0e-8);
-        cfg.outer_temp_tol_k = cfg.outer_temp_tol_k.min(th_tol);
+        cfg.channel_tol_rel = cfg.channel_tol_rel.min(th_tol * 1.0e-6).max(1.0e-14);
+        cfg.outer_temp_tol_k = cfg.outer_temp_tol_k.min(th_tol).max(1.0e-11);
         cfg
     };
     let th_model = build_spx_core_channels(
@@ -2003,13 +2003,13 @@ pub(crate) struct SpxCudaConf1Setup {
 }
 
 #[cfg(feature = "cuda")]
-fn parse_spx_subdivision(label: &str) -> Result<HexSubdivision, String> {
+pub(crate) fn parse_spx_subdivision(label: &str) -> Result<HexSubdivision, String> {
     match label.trim().to_ascii_lowercase().as_str() {
         "hex1" => Ok(HexSubdivision::Hex1),
-        "tri1" => Ok(HexSubdivision::Tri(1)),
-        "tri2" => Ok(HexSubdivision::Tri(2)),
+        "tri1" | "tri(1)" => Ok(HexSubdivision::Tri(1)),
+        "tri2" | "tri(2)" => Ok(HexSubdivision::Tri(2)),
         other => Err(format!(
-            "unsupported SPX subdivision '{other}' (expected hex1 | tri1 | tri2)"
+            "unsupported SPX subdivision '{other}' (expected hex1 | tri1 | tri(1) | tri2 | tri(2))"
         )),
     }
 }
@@ -2252,6 +2252,14 @@ struct SpxStagesOutput {
     coupled: SpxCoupledOut,
 }
 
+fn log_spx_stage(msg: &str, t_start: Instant) {
+    println!(
+        "[spx_bench] {msg} elapsed={:.1}s",
+        t_start.elapsed().as_secs_f64()
+    );
+    let _ = std::io::stdout().flush();
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "runs Conf1, Conf2, adjoint/kinetics, Doppler/void, S-curve, TH, and parity stages"
@@ -2286,6 +2294,7 @@ fn execute_spx_bench_stages(
         None,
         backend,
     )?;
+    log_spx_stage(&format!("Conf1 OK k={keff_conf1:.7}"), t_start);
     let (op_conf2, phi_conf2_eig, keff_conf2, xs_conf2) = solve_spx_eig_state_xs(
         ctx,
         regs_conf2,
@@ -2302,6 +2311,10 @@ fn execute_spx_bench_stages(
         backend,
     )?;
     drop(xs_conf2);
+    log_spx_stage(
+        &format!("Conf2+Adjoint OK k={keff_conf2:.7} adj_pcm={adjoint_mismatch_pcm:.2e}"),
+        t_start,
+    );
 
     let coeffs = eval_spx_reactivity_coeffs(
         ctx,
@@ -2329,6 +2342,10 @@ fn execute_spx_bench_stages(
         n_scurve,
         backend,
     )?;
+    log_spx_stage(
+        &format!("S-curve ({n_scurve} pts) + Doppler/void OK"),
+        t_start,
+    );
     let (pin_shells, th_tol) = match &opts.precision {
         Some(p) => (p.spx_pin_shells, p.th_tol),
         None if opts.fast => ((10, 3), 0.2),
@@ -2341,6 +2358,10 @@ fn execute_spx_bench_stages(
     if !coupled.k_hot.is_finite() || coupled.k_hot <= 0.0 {
         return Err("invalid coupled HFP k_eff".to_string());
     }
+    log_spx_stage(
+        &format!("Coupled HFP TH OK k_hot={:.7}", coupled.k_hot),
+        t_start,
+    );
     let sector120_mismatch_pcm = eval_sector120_parity_pcm(
         ctx,
         map,
@@ -2351,16 +2372,59 @@ fn execute_spx_bench_stages(
         keff_conf1,
         backend,
     )?;
-    let solve_dur = t_start.elapsed();
+    log_spx_stage(
+        &format!("Sector120 parity OK dk_pcm={sector120_mismatch_pcm:.2e}"),
+        t_start,
+    );
+    Ok(build_spx_stages_output(
+        ctx,
+        map,
+        subdivision,
+        ng,
+        (core_map_source, core_map_sha256, t_start),
+        op_conf1,
+        phi_conf1,
+        keff_conf1,
+        keff_conf2,
+        adjoint_mismatch_pcm,
+        &kin,
+        coeffs,
+        csd_pts,
+        coupled,
+        sector120_mismatch_pcm,
+    ))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "packages SPX diagnostic summary and descriptors into SpxStagesOutput"
+)]
+fn build_spx_stages_output(
+    ctx: &SpxSolveCtx<'_>,
+    map: &CoreMap,
+    subdivision: HexSubdivision,
+    ng: usize,
+    (core_map_source, core_map_sha256, t_start): (&str, &str, Instant),
+    op_conf1: MultiGroupOperator,
+    phi_conf1: FluxVec,
+    keff_conf1: f64,
+    keff_conf2: f64,
+    adjoint_mismatch_pcm: f64,
+    kin: &KineticsParams,
+    coeffs: (f64, f64, f64),
+    csd_pts: Vec<(f64, f64, f64)>,
+    coupled: SpxCoupledOut,
+    sector120_mismatch_pcm: f64,
+) -> SpxStagesOutput {
     let diag = SpxDiagSummary {
         keff_conf1,
         keff_conf2,
         adjoint_mismatch_pcm,
         sector120_mismatch_pcm,
-        kin: &kin,
+        kin,
         coeffs,
         csd_total_worth_pcm: csd_pts.last().map_or(0.0, |p| p.2),
-        solve_dur,
+        solve_dur: t_start.elapsed(),
     };
     let desc = SpxRunDescriptors::new(
         subdivision,
@@ -2370,13 +2434,13 @@ fn execute_spx_bench_stages(
         core_map_sha256.to_owned(),
     );
     let res = assemble_spx_startup_result(map, ctx.mesh, &diag, &coupled, desc);
-    Ok(SpxStagesOutput {
+    SpxStagesOutput {
         res,
         csd_pts,
         op_conf1,
         phi_conf1,
         coupled,
-    })
+    }
 }
 
 #[allow(

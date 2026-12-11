@@ -16,7 +16,7 @@ Options:
   --bundle <dir>       Optional external Schema v1.5 NuclearDataBundle directory
   --refresh-oracle     Force regeneration of export/cpu_oracle fixtures
   --skip-pull          Skip git pull --ff-only if repository already exists
-  --with-pdf           Compile export/main_result_gpu.pdf on Colab if typst exists (default: skip, compile on Mac)
+  --with-pdf           Compile main_results.pdf & main_benchmarks.pdf on Colab if typst exists (default: skip, compile on Mac)
   --skip-pdf           Skip Colab PDF compile (default)
   --allow-mismatch     Allow GPU slot override even if nvidia-smi compute_cap differs
   --dry-run            Print commands without executing them
@@ -274,7 +274,8 @@ fi
 run_cmd make -C "${ROOT_DIR}" pack-gpu-results "GPU_SLOT=${GPU_SLOT}"
 
 ARCHIVE_SRC="${ROOT_DIR}/export/atome_gpu_${GPU_SLOT}.tar.gz"
-PDF_SRC="${ROOT_DIR}/export/main_result_gpu.pdf"
+RESULTS_PDF_SRC="${ROOT_DIR}/export/main_results.pdf"
+BENCH_PDF_SRC="${ROOT_DIR}/export/main_benchmarks.pdf"
 
 if [[ -d "/content" && "${ARCHIVE_SRC}" != "/content/atome_gpu_${GPU_SLOT}.tar.gz" ]]; then
   run_cmd cp "${ARCHIVE_SRC}" "/content/atome_gpu_${GPU_SLOT}.tar.gz"
@@ -289,9 +290,10 @@ fi
 
 if [[ "${SKIP_PDF}" -eq 0 ]]; then
   if command -v typst >/dev/null 2>&1 || [[ "${DRY_RUN}" -eq 1 ]]; then
-    run_cmd make -C "${ROOT_DIR}" docs-gpu
+    run_cmd make -C "${ROOT_DIR}" docs-bench
     if [[ -n "${EXPORT_DEST}" ]]; then
-      run_cmd cp "${PDF_SRC}" "${EXPORT_DEST}/main_result_gpu_${GPU_SLOT}.pdf"
+      run_cmd cp "${RESULTS_PDF_SRC}" "${EXPORT_DEST}/main_results_${GPU_SLOT}.pdf"
+      run_cmd cp "${BENCH_PDF_SRC}" "${EXPORT_DEST}/main_benchmarks_${GPU_SLOT}.pdf"
     fi
   else
     echo "[atome-colab] typst not found on PATH; skipping PDF compile (macOS compiles from archive)"
@@ -303,5 +305,5 @@ cat <<EOF
 [atome-colab] COMPLETE (slot=${GPU_SLOT}, precision=${PRECISION}, mode=${MODE}).
   Archive: ${ARCHIVE_SRC}
   Unpack locally on Mac:
-    rm -rf docs/results_gpu/${GPU_SLOT} && tar -xzf atome_gpu_${GPU_SLOT}.tar.gz -C docs/results_gpu && make docs-gpu
+    rm -rf docs/results_gpu/${GPU_SLOT} && tar -xzf atome_gpu_${GPU_SLOT}.tar.gz -C docs/results_gpu && make docs-bench
 EOF

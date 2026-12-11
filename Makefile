@@ -111,7 +111,7 @@ endif
 .PHONY: help all service-a service-a-setup service-a-cli build release release-portable \
 	fmt fmt-check clippy lint \
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify \
-	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-gpu report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run \
+	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-bench report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run \
 	docs m0-m1-verify inspect-bundle verify-2g-kinf \
 	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos \
 	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
@@ -201,17 +201,18 @@ kani-harness: ## Run a single Kani harness (HARNESS=<name> [CRATE=atome-kernel])
 verify: creusot kani ## Run Creusot replay and Kani bounded model checking
 
 ##@ Docs, Demos & Bundles
-docs: ## Compile ATOME-SPEC-01/02, ATOME-REPORT-01, ATOME-REPORT-01-GPU & ATOME-GUIDE-01 PDFs to export/
+docs: ## Compile ATOME-SPEC-01/02, ATOME-REPORT-01, ATOME-BENCH-01 & ATOME-GUIDE-01 PDFs to export/
 	mkdir -p "$(EXPORT_DIR)"
 	typst compile "$(DOCS_DIR)/main_physics.typ" "$(EXPORT_DIR)/main_physics.pdf"
 	typst compile "$(DOCS_DIR)/main_numerics.typ" "$(EXPORT_DIR)/main_numerics.pdf"
 	typst compile "$(DOCS_DIR)/main_results.typ" "$(EXPORT_DIR)/main_results.pdf"
-	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"
+	typst compile "$(DOCS_DIR)/main_benchmarks.typ" "$(EXPORT_DIR)/main_benchmarks.pdf"
 	typst compile "$(DOCS_DIR)/main_guide.typ" "$(EXPORT_DIR)/main_guide.pdf"
 
-docs-gpu: ## Compile export/main_result_gpu.pdf from docs/results_gpu/{m8a_bench,l4,a100,g4,h100}
+docs-bench: ## Compile export/main_results.pdf & export/main_benchmarks.pdf from docs/results{,_gpu}/
 	mkdir -p "$(EXPORT_DIR)"
-	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"
+	typst compile "$(DOCS_DIR)/main_results.typ" "$(EXPORT_DIR)/main_results.pdf"
+	typst compile "$(DOCS_DIR)/main_benchmarks.typ" "$(EXPORT_DIR)/main_benchmarks.pdf"
 
 m0-m1-verify: ## Verify M0 Creusot/Kani contracts + M1 bundle/Doppler checks into $(OUT_DIR)/m0_m1 (optional BUNDLE)
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m0-m1-verify "$(ABS_OUT_DIR)/m0_m1" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
@@ -307,9 +308,9 @@ report-assets-gpu: ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SL
 pack-gpu-results: ## Archive $(GPU_RESULTS_DIR)/$(GPU_SLOT) into export/atome_gpu_$(GPU_SLOT).tar.gz for Colab transfer
 	mkdir -p "$(EXPORT_DIR)"
 	tar -czf "$(EXPORT_DIR)/atome_gpu_$(GPU_SLOT).tar.gz" -C "$(ABS_GPU_RESULTS_DIR)" "$(GPU_SLOT)"
-	@printf "Packed %s -> export/atome_gpu_%s.tar.gz\nLocal unpack: tar -xzf atome_gpu_%s.tar.gz -C docs/results_gpu && make docs-gpu\n" "$(GPU_RESULTS_DIR)/$(GPU_SLOT)" "$(GPU_SLOT)" "$(GPU_SLOT)"
+	@printf "Packed %s -> export/atome_gpu_%s.tar.gz\nLocal unpack: tar -xzf atome_gpu_%s.tar.gz -C docs/results_gpu && make docs-bench\n" "$(GPU_RESULTS_DIR)/$(GPU_SLOT)" "$(GPU_SLOT)" "$(GPU_SLOT)"
 
-report-gpu: report-assets-gpu docs-gpu ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) and compile export/main_result_gpu.pdf
+report-gpu: report-assets-gpu docs-bench ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) and compile main_results.pdf & main_benchmarks.pdf
 
 bootstrap-dry-run: ## Preview Linux x86_64 Blackwell bootstrap script (optional BOOTSTRAP_FLAGS=...)
 	"$(ROOT_DIR)/scripts/blackwell_bootstrap.sh" --dry-run $(BOOTSTRAP_FLAGS)
@@ -333,6 +334,9 @@ report-assets: ## Regenerate $(RESULTS_DIR) SVG/CSV assets for ATOME-REPORT-01 (
 		rm -rf "$(ABS_RESULTS_DIR)/$$name"; \
 		cp -R "$$d" "$(ABS_RESULTS_DIR)/$$name"; \
 	done
+	if [ -f "$(EXPORT_DIR)/.report_assets_staging/precision_config.csv" ]; then \
+		cp "$(EXPORT_DIR)/.report_assets_staging/precision_config.csv" "$(ABS_RESULTS_DIR)/precision_config.csv"; \
+	fi
 	rm -rf "$(EXPORT_DIR)/.report_assets_staging"
 
 report: report-assets ## Regenerate report assets and compile export/main_results.pdf & main_guide.pdf
