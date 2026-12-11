@@ -427,6 +427,17 @@ impl FlatScatter {
     }
 }
 
+/// Borrowed read-only view over flattened inter-group off-diagonal scattering CSR tables.
+#[derive(Clone, Copy, Debug)]
+pub struct FlatScatterView<'a> {
+    /// Row pointers of length `n_cells * n_groups + 1`.
+    pub indptr: &'a [u32],
+    /// Source/destination group indices per off-diagonal entry.
+    pub other: &'a [u32],
+    /// Microscopic/macroscopic scattering cross-section values `[1/cm]`.
+    pub values: &'a [f64],
+}
+
 impl FlatScatter {
     /// Per-cell transpose over rows `(cell, src)`: row `(cell, src)` lists `(dst, S_0[dst][src])`
     /// in ascending `dst`, the entry order a CSR transpose of each cell matrix produces, so the
@@ -793,6 +804,29 @@ impl MultiGroupOperator {
         }
     }
 
+    /// Cell volumes (`cm^3`) in canonical cell index order.
+    #[must_use]
+    pub fn cell_volumes(&self) -> &[f64] {
+        &self.cell_volumes
+    }
+
+    /// Flattened CSR scatter slices `(indptr, other, values)` returned by [`Self::flat_scatter_parts`].
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if lazy adjoint assembly fails.
+    pub fn flat_scatter_parts(&self, adjoint: bool) -> Result<FlatScatterView<'_>, SolverErr> {
+        let flat = if adjoint {
+            &self.adjoint_parts()?.scat_flat
+        } else {
+            &self.scat_flat
+        };
+        Ok(FlatScatterView {
+            indptr: &flat.indptr,
+            other: &flat.other,
+            values: &flat.values,
+        })
+    }
+
     /// Assembles all `G` within-group blocks, `C7`-verified transposed blocks and per-cell scattering
     /// transposes, and builds `IC(0)` / Block-Jacobi preconditioners.
     ///
@@ -1093,38 +1127,87 @@ impl MultiGroupOperator {
         Ok(y)
     }
 
+    fn apply_f_impl(
+        &self,
+        x: &[f64],
+        prod_xs: &[f64],
+        emit_xs: &[f64],
+        cell_rate_buf: &mut Vec<f64>,
+        y: &mut [f64],
+    ) {
+        let (nc, ng, dof_g) = (self.n_cells, self.n_groups, self.dof_per_group());
+        let is_sp3 = self.mode == TransportMode::TransportSp3;
+        cell_rate_buf.resize(nc, 0.0);
+
+        let eval_rate = |i0: usize, rates: &mut [f64]| {
+            for (loc, rate) in rates.iter_mut().enumerate() {
+                let i = i0 + loc;
+                let base = i * ng;
+                let mut r = 0.0_f64;
+                for g_src in 0..ng {
+                    let g_off = g_src * dof_g;
+                    let phi0 = if is_sp3 {
+                        x[g_off + 2 * i] - 2.0 * x[g_off + 2 * i + 1]
+                    } else {
+                        x[g_off + i]
+                    };
+                    r += prod_xs[base + g_src] * phi0;
+                }
+                *rate = r * self.cell_volumes[i];
+            }
+        };
+
+        if nc.saturating_mul(ng) >= 65_536 {
+            const FISS_CELL_BLK: usize = 1_024;
+            cell_rate_buf[..nc]
+                .par_chunks_mut(FISS_CELL_BLK)
+                .enumerate()
+                .for_each(|(b, rates)| eval_rate(b * FISS_CELL_BLK, rates));
+        } else {
+            eval_rate(0, &mut cell_rate_buf[..nc]);
+        }
+
+        let cell_rates = &cell_rate_buf[..nc];
+        let write_group = |g_dst: usize, yg: &mut [f64]| {
+            for (i, &r) in cell_rates.iter().enumerate() {
+                let q = if r == 0.0 {
+                    0.0
+                } else {
+                    emit_xs[i * ng + g_dst] * r
+                };
+                if is_sp3 {
+                    yg[2 * i] = q;
+                    yg[2 * i + 1] = -2.0 * q;
+                } else {
+                    yg[i] = q;
+                }
+            }
+        };
+
+        if nc.saturating_mul(ng) >= 65_536 {
+            y.par_chunks_mut(dof_g)
+                .enumerate()
+                .for_each(|(g_dst, yg)| write_group(g_dst, yg));
+        } else {
+            for (g_dst, yg) in y.chunks_mut(dof_g).enumerate() {
+                write_group(g_dst, yg);
+            }
+        }
+    }
+
     pub(crate) fn apply_f_into(
         &self,
         x: &[f64],
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
     ) -> Result<(), SolverErr> {
-        let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if x.len() != total || y.len() != total {
             return Err(SolverErr::InvalidInput(
                 "apply_f vector length mismatch".to_string(),
             ));
         }
-        y.fill(0.0);
-        let (nc, ng) = (self.n_cells, self.n_groups);
-        self.scalar_flux_all_into(x, phi_scratch);
-        for (i, &vol) in self.cell_volumes.iter().enumerate() {
-            let base = i * ng;
-            let mut fiss_rate = 0.0_f64;
-            for g_src in 0..ng {
-                fiss_rate += self.nu_sig_f[base + g_src] * phi_scratch[g_src * nc + i];
-            }
-            fiss_rate *= vol;
-            if fiss_rate != 0.0 {
-                for g_dst in 0..ng {
-                    let c = self.chi[base + g_dst];
-                    if c != 0.0 {
-                        self.add_source_at(y, g_dst * dof_g, i, c * fiss_rate);
-                    }
-                }
-            }
-        }
+        self.apply_f_impl(x, &self.nu_sig_f, &self.chi, phi_scratch, y);
         Ok(())
     }
 
@@ -1146,32 +1229,13 @@ impl MultiGroupOperator {
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
     ) -> Result<(), SolverErr> {
-        let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if x.len() != total || y.len() != total {
             return Err(SolverErr::InvalidInput(
                 "apply_f_transpose vector length mismatch".to_string(),
             ));
         }
-        y.fill(0.0);
-        let (nc, ng) = (self.n_cells, self.n_groups);
-        self.scalar_flux_all_into(x, phi_scratch);
-        for (i, &vol) in self.cell_volumes.iter().enumerate() {
-            let base = i * ng;
-            let mut adj_fiss = 0.0_f64;
-            for g_dst in 0..ng {
-                adj_fiss += self.chi[base + g_dst] * phi_scratch[g_dst * nc + i];
-            }
-            adj_fiss *= vol;
-            if adj_fiss != 0.0 {
-                for g_src in 0..ng {
-                    let nsf = self.nu_sig_f[base + g_src];
-                    if nsf != 0.0 {
-                        self.add_source_at(y, g_src * dof_g, i, nsf * adj_fiss);
-                    }
-                }
-            }
-        }
+        self.apply_f_impl(x, &self.chi, &self.nu_sig_f, phi_scratch, y);
         Ok(())
     }
 

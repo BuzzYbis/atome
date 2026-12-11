@@ -1,2 +1,12 @@
 stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,gddr_bw_gbps,energy_j,backend
-m0_m8_suite,M0-M8b,PENDING,Awaiting report-assets-gpu,N/A,N/A,N/A,N/A,N/A,PENDING_L4_SUITE
+m0_m1,M0-M1,OK,"C01-C28 + BUILTIN-SPX-V15-2G XS","proofs=202+70 kinf_err=0.00e0 dopp_u=1.235",0.2656,196.00,0.00,9.12,"CUDA (NVIDIA L4 sm_89)"
+viz_demo,M2,OK,"Hex Tri(8)x120 + RZ 80x160","SP3+SVG+VTK OK",1.5519,324.00,22.19,58.17,"CUDA (NVIDIA L4 sm_89)"
+eigen_demo,M3,OK,"7-Hex Tri(8)x120","k=0.262682 adj=2.63e-1pcm beta=0.0pcm",9.4398,356.00,58.32,434.23,"CUDA (NVIDIA L4 sm_89)"
+deplete_demo,M4,OK,"100x100 RZ x 120 steps","k_boc=0.77694 k_eoc=0.74710 d_rho=1.0pcm",179.4318,356.00,4.07,7809.77,"CUDA (NVIDIA L4 sm_89)"
+th_demo,M5,OK,"(10+5+5)x400 TH (80+24sh)","k_hot=1.312410 T_f_max=0.0K",12.6787,356.00,18.79,456.81,"CUDA (NVIDIA L4 sm_89)"
+transient_demo,M6,OK,"8x20 RZ x 2400 BDF2","P_pk=7.834e-5W rel_err=0.0000%",29.4378,356.00,0.07,1047.10,"CUDA (NVIDIA L4 sm_89)"
+kgh_bench,M6,OK,"(10+5+5)x400 KGH","k=-2.423 g=-0.714 h=-9.603",18.3849,356.00,14.93,637.77,"CUDA (NVIDIA L4 sm_89)"
+m7a_scorecard,M7a,OK,"919-SA tri1x40L (117493 pins)","k1=0.988780 Kd=-4024.7pcm dt_NRI=500ms",124.3073,356.00,0.46,459.21,"CUDA (NVIDIA L4 sm_89)"
+m7b_bench,M7b,OK,"NEM 80L/Tri(3) + CMFD","red=3.1x dk_cmfd=3.65e-13",203.1942,420.00,2.15,7219.49,"CUDA (NVIDIA L4 sm_89)"
+m8a_bench,M8a,OK,"7x546=3822sc (16L)","dT_full=126.17K T_f_max=2643.8K",3.4279,768.00,1.79,123.52,"CUDA (NVIDIA L4 sm_89)"
+m8b_bench,M8b,OK,"919-SA Hex1 (16542 cells) + 117493 pins / 237318 sc","k=0.997653 adj=1.27e-9pcm bal=3.8e-13 CRAM=2048 recon=117493",110.4282,2016.00,4.31,4604.85,"CUDA (NVIDIA L4 sm_89)"

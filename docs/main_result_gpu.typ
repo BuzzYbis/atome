@@ -3,14 +3,14 @@
 
 #show: spec-doc.with(
   title: [GPU Acceleration & Tier 2 #linebreak() Verification Report],
-  subtitle: [Milestones M8a--M8b · M2 CPU Reference vs. Colab L4 Ada (`sm_89`), G4 Blackwell (`sm_120`) & H100 Hopper (`sm_90`)],
+  subtitle: [Milestones M8a--M8b · M2 CPU Reference vs. Colab L4 (`sm_89`), A100 (`sm_80`), G4 (`sm_120`) & H100 (`sm_90`)],
   doc-id: "ATOME-REPORT-01-GPU",
   short-title: "GPU & Tier 2 Verification Report",
   version: "v1.0",
   metadata-line: [ATOME-REPORT-01-GPU (v1.0) · Live CPU Oracle & CUDA M8b Telemetry (`make report-gpu`)],
   authors: ("BuzzY_",),
   abstract: [
-    This companion verification report isolates the Milestone `M8a` Tier 2a CPU subchannel reference (`SubchannelThModel`, `546`-subchannel / `271`-pin `MOX` wire-wrap mixing + `7`-SA hot-assembly zoom) alongside the isolated Milestone `M8b` `--features cuda` (`cudarc >= 0.19.10`) multi-architecture GPU scorecard comparing *Google Colab L4* (NVIDIA L4 Ada Lovelace, `sm_89`, `24 GB GDDR6`, ECC), *Google Colab G4* (NVIDIA RTX PRO 6000 Blackwell, `sm_120`, `96 GB GDDR7`, ECC, 1:64 throttled FP64 bypassed via narrowed `f32` within-group preconditioning), and *Google Colab H100* (NVIDIA H100 SXM5, `sm_90`, `80 GB HBM3`, `3.35 TB/s`, native 1:2 FP64) against the Apple M2 CPU reference baseline from `ATOME-REPORT-01` (`main_results.pdf`). Every GPU slot auto-updates directly from `docs/results_gpu/{l4,g4,h100}/{m8b_summary,m8b_oracle_parity,run_meta}.csv` while pending slots degrade gracefully before execution.
+    This companion verification report isolates the Milestone `M8a` Tier 2a CPU subchannel reference (`SubchannelThModel`, `546`-subchannel / `271`-pin `MOX` wire-wrap mixing + `7`-SA hot-assembly zoom) alongside the isolated Milestone `M8b` `--features cuda` (`cudarc >= 0.19.10`) multi-architecture GPU scorecard comparing *Google Colab L4* (NVIDIA L4 Ada Lovelace, `sm_89`, `24 GB GDDR6`, ECC), *Google Colab A100* (NVIDIA A100-SXM4 Ampere, `sm_80`, `40/80 GB HBM2e`, `1.55-2.0 TB/s`, native 1:2 FP64, ECC), *Google Colab G4* (NVIDIA RTX PRO 6000 Blackwell, `sm_120`, `96 GB GDDR7`, ECC, 1:64 throttled FP64 bypassed via narrowed `f32` within-group preconditioning), and *Google Colab H100* (NVIDIA H100 SXM5, `sm_90`, `80 GB HBM3`, `3.35 TB/s`, native 1:2 FP64) against the Apple M2 CPU reference baseline from `ATOME-REPORT-01` (`main_results.pdf`). Every GPU slot auto-updates directly from `docs/results_gpu/{l4,a100,g4,h100}/{m8b_summary,m8b_oracle_parity,run_meta}.csv` while pending slots degrade gracefully before execution.
   ],
   nomenclature: none,
   compact-layout: true,
@@ -21,6 +21,7 @@
 #let m7b-meta = csv("results/m7b_validation/run_meta.csv").at(1)
 #let m8a-meta = csv("results_gpu/m8a_bench/run_meta.csv").at(1)
 #let l4-meta = csv("results_gpu/l4/run_meta.csv").at(1)
+#let a100-meta = csv("results_gpu/a100/run_meta.csv").at(1)
 #let g4-meta = csv("results_gpu/g4/run_meta.csv").at(1)
 #let h100-meta = csv("results_gpu/h100/run_meta.csv").at(1)
 
@@ -28,6 +29,7 @@
 #let m8a-zoom-rows = csv("results_gpu/m8a_bench/m8a_zoom_assemblies.csv")
 
 #let l4-parity-rows = csv("results_gpu/l4/m8b_oracle_parity.csv")
+#let a100-parity-rows = csv("results_gpu/a100/m8b_oracle_parity.csv")
 #let g4-parity-rows = csv("results_gpu/g4/m8b_oracle_parity.csv")
 #let h100-parity-rows = csv("results_gpu/h100/m8b_oracle_parity.csv")
 
@@ -41,14 +43,17 @@
 }
 
 #let l4-kv = kv-map(csv("results_gpu/l4/m8b_summary.csv"))
+#let a100-kv = kv-map(csv("results_gpu/a100/m8b_summary.csv"))
 #let g4-kv = kv-map(csv("results_gpu/g4/m8b_summary.csv"))
 #let h100-kv = kv-map(csv("results_gpu/h100/m8b_summary.csv"))
 
 #let l4-prec = kv-map(csv("results_gpu/l4/precision_config.csv"))
+#let a100-prec = kv-map(csv("results_gpu/a100/precision_config.csv"))
 #let g4-prec = kv-map(csv("results_gpu/g4/precision_config.csv"))
 #let h100-prec = kv-map(csv("results_gpu/h100/precision_config.csv"))
 
 #let l4-suite = csv("results_gpu/l4/m0_m8_suite.csv")
+#let a100-suite = csv("results_gpu/a100/m0_m8_suite.csv")
 #let g4-suite = csv("results_gpu/g4/m0_m8_suite.csv")
 #let h100-suite = csv("results_gpu/h100/m0_m8_suite.csv")
 
@@ -113,7 +118,7 @@
 
 = Hardware Provenance & Multi-GPU Scorecard
 
-Milestone `M8b` compiles identical self-contained CUDA C++17 NVRTC kernels (`sp3_bsr_kernels.cu`, `cram16_batched.cu`, `subchannel_th.cu`) dynamically to `compute_{major}{minor}` (`sm_89` on Colab L4 Ada, `sm_120` on Colab G4 Blackwell, `sm_90` on Colab H100 Hopper) behind `--no-default-features --features cuda`, ensuring strict feature isolation from the verified pure-Rust CPU baseline. Continuous observables are formatted in normalized scientific notation with coherent significant figures while discrete counts (threads, cells, pins, zones) and pass/fail flags remain exact integers or text.
+Milestone `M8b` compiles identical self-contained CUDA C++17 NVRTC kernels (`sp3_bsr_kernels.cu`, `cram16_batched.cu`, `subchannel_th.cu`) dynamically to `compute_{major}{minor}` (`sm_89` on Colab L4 Ada, `sm_80` on Colab A100 Ampere, `sm_120` on Colab G4 Blackwell, `sm_90` on Colab H100 Hopper) behind `--no-default-features --features cuda`, ensuring strict feature isolation from the verified pure-Rust CPU baseline. Continuous observables are formatted in normalized scientific notation with coherent significant figures while discrete counts (threads, cells, pins, zones) and pass/fail flags remain exact integers or text.
 
 #figure(
   block[
@@ -130,6 +135,7 @@ Milestone `M8b` compiles identical self-contained CUDA C++17 NVRTC kernels (`sp3
         ("M7b CPU NEM", m7b-meta),
         ("M8a CPU Tier 2a", m8a-meta),
         ("M8b Colab L4", l4-meta),
+        ("M8b Colab A100", a100-meta),
         ("M8b Colab G4", g4-meta),
         ("M8b Colab H100", h100-meta),
       ) {
@@ -147,41 +153,46 @@ Milestone `M8b` compiles identical self-contained CUDA C++17 NVRTC kernels (`sp3
       },
     )
   ],
-  caption: [Cross-architecture hardware provenance comparing M2 CPU baselines (`docs/results/` and `docs/results_gpu/m8a_bench/run_meta.csv`) against Colab L4 (`sm_89`), G4 Blackwell (`sm_120`), and H100 Hopper (`sm_90`) `M8b` runs.],
+  caption: [Cross-architecture hardware provenance comparing M2 CPU baselines (`docs/results/` and `docs/results_gpu/m8a_bench/run_meta.csv`) against Colab L4 (`sm_89`), A100 (`sm_80`), G4 Blackwell (`sm_120`), and H100 Hopper (`sm_90`) `M8b` runs.],
 ) <tab:gpu-hw-provenance>
 
 #v(4pt)
 #hw-strip(l4-meta)
 #v(4pt)
+#hw-strip(a100-meta)
+#v(4pt)
 #hw-strip(g4-meta)
 #v(4pt)
 #hw-strip(h100-meta)
 
-= 4-Suite CPU-Oracle Parity Gates (L4, G4 & H100)
+= 4-Suite CPU-Oracle Parity Gates (L4, A100, G4 & H100)
 
 Before any full-core `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-oracle` and `make report-gpu` verify all four mathematical parity suites against SHA-256-sealed FP64 CPU fixtures (`export/cpu_oracle/`): Suite 1 (`1G`/`33G` `Tri(1)` `2x2` BSR `SpMV` + narrowed `f32` diagonal preconditioner), Suite 2 (`919`-SA Superphénix `Conf1` forward #keff & discrete adjoint #keffAdj plus `117,493`-pin reconstruction), Suite 3 (`64`-zone `CRAM-16` `IPF` depletion), and Suite 4 (`M8a` `546`-subchannel / `271`-pin MOX bundle).
 
 #figure(
   block[
-    #set text(size: 7.9pt)
-    #set table(inset: (x: 4.0pt, y: 3.6pt))
+    #set text(size: 7.3pt)
+    #set table(inset: (x: 3.2pt, y: 3.4pt))
     #table(
-      columns: (0.85fr, 1.25fr, 0.92fr, 0.92fr, 0.92fr, 0.84fr),
-      align: (left, left, right, right, right, left),
+      columns: (0.78fr, 1.15fr, 0.78fr, 0.78fr, 0.78fr, 0.78fr, 0.75fr),
+      align: (left, left, right, right, right, right, left),
       table.header(
-        [*Suite*], [*Observable*], [*L4 (`sm_89`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*], [*Gate*],
+        [*Suite*], [*Observable*], [*L4 (`sm_89`)*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*], [*Gate*],
       ),
       ..for i in range(1, l4-parity-rows.len()) {
         let l = l4-parity-rows.at(i)
+        let a = a100-parity-rows.at(i)
         let g = g4-parity-rows.at(i)
         let h = h100-parity-rows.at(i)
         let l-pend = l.at(4) == "PENDING" or l.at(2) == "N/A"
+        let a-pend = a.at(4) == "PENDING" or a.at(2) == "N/A"
         let g-pend = g.at(4) == "PENDING" or g.at(2) == "N/A"
         let h-pend = h.at(4) == "PENDING" or h.at(2) == "N/A"
         (
           [#raw(l.at(0))],
           [#raw(l.at(1))],
           if l-pend { [_Pending_] } else { [#sci(l.at(2), sig: 3) (#l.at(4))] },
+          if a-pend { [_Pending_] } else { [#sci(a.at(2), sig: 3) (#a.at(4))] },
           if g-pend { [_Pending_] } else { [#sci(g.at(2), sig: 3) (#g.at(4))] },
           if h-pend { [_Pending_] } else { [#sci(h.at(2), sig: 3) (#h.at(4))] },
           [#raw(l.at(3))],
@@ -189,7 +200,7 @@ Before any full-core `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-orac
       },
     )
   ],
-  caption: [Side-by-side 4-suite CPU-oracle parity gates across Colab L4 (`sm_89`), G4 Blackwell (`sm_120`), and H100 Hopper (`sm_90`) read from `docs/results_gpu/{l4,g4,h100}/m8b_oracle_parity.csv`.],
+  caption: [Side-by-side 4-suite CPU-oracle parity gates across Colab L4 (`sm_89`), A100 (`sm_80`), G4 Blackwell (`sm_120`), and H100 Hopper (`sm_90`) read from `docs/results_gpu/{l4,a100,g4,h100}/m8b_oracle_parity.csv`.],
 ) <tab:gpu-oracle-parity>
 
 = M8a Tier 2a CPU Reference (`SubchannelThModel`, 546-Subchannel Mixing & 7-SA Zoom)
@@ -238,122 +249,146 @@ The pure-Rust flat-`SoA` + signed `i32` CSR subchannel solver (`atome-th::subcha
   caption: [Limiting MOX assembly (`#459`) `546`-subchannel outlet sodium temperature map (left) and axial Cheng--Todreas wire-wrap attenuation of intra-bundle $Delta T_"out"(z)$ across mixing/swirl toggles (right).],
 ) <fig:m8a-subchannel>
 
-= M8b Full-Core GPU Benchmark: L4 (`sm_89`) vs. G4 (`sm_120`) vs. H100 (`sm_90`)
+= M8b Full-Core GPU Benchmark: L4 (`sm_89`) vs. A100 (`sm_80`) vs. G4 (`sm_120`) vs. H100 (`sm_90`)
 
-Executing `make report-gpu GPU_SLOT=l4 FULL_117K=1` (and identically for `g4` / `h100`) populates @tab:m8b-gpu-compare and renders the live GPU Tier 2b subchannel and axial pin temperature figures directly from CUDA device outputs (`m8b_summary.csv`), comparing `SP3` (`< 6 GiB` single-group reusable BSR + `f32` preconditioning + `117,493`-pin reconstruction), chunked `2,048`-zone batched `CRAM-16`, and Tier 2b GPU full-core wire-wrapped subchannel + radial pin `TDMA` (`1` block/SA fluid march + `1` thread/pin `TDMA`).
+Executing `make report-gpu GPU_SLOT=a100 FULL_117K=1` (and identically for `l4` / `g4` / `h100`) populates @tab:m8b-gpu-compare and renders the live GPU Tier 2b subchannel and axial pin temperature figures directly from CUDA device outputs (`m8b_summary.csv`), comparing `SP3` (`< 6 GiB` single-group reusable BSR + `f32` preconditioning + `117,493`-pin reconstruction), chunked `2,048`-zone batched `CRAM-16`, and Tier 2b GPU full-core wire-wrapped subchannel + radial pin `TDMA` (`1` block/SA fluid march + `1` thread/pin `TDMA`).
 
 #figure(
   block[
-    #set text(size: 7.9pt)
-    #set table(inset: (x: 4.0pt, y: 3.5pt))
+    #set text(size: 7.4pt)
+    #set table(inset: (x: 3.4pt, y: 3.4pt))
     #table(
-      columns: (1.50fr, 0.90fr, 0.90fr, 0.90fr),
-      align: (left, right, right, right),
+      columns: (1.40fr, 0.78fr, 0.78fr, 0.78fr, 0.78fr),
+      align: (left, right, right, right, right),
       table.header(
-        [*Observable (`m8b_summary.csv`)*], [*L4 (`sm_89`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
+        [*Observable (`m8b_summary.csv`)*], [*L4 (`sm_89`)*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
       ),
       ..{
         let lp = is-kv-pending(l4-kv)
+        let ap = is-kv-pending(a100-kv)
         let gp = is-kv-pending(g4-kv)
         let hp = is-kv-pending(h100-kv)
         (
           [Nuclear data library ID],
           num-or-pending(l4-kv.at("library_id", default: "N/A"), lp),
+          num-or-pending(a100-kv.at("library_id", default: "N/A"), ap),
           num-or-pending(g4-kv.at("library_id", default: "N/A"), gp),
           num-or-pending(h100-kv.at("library_id", default: "N/A"), hp),
           [Energy groups $G$ / 3D cells],
           if lp { [_Pending_] } else { [#l4-kv.at("n_groups") / #l4-kv.at("n_cells_3d")] },
+          if ap { [_Pending_] } else { [#a100-kv.at("n_groups") / #a100-kv.at("n_cells_3d")] },
           if gp { [_Pending_] } else { [#g4-kv.at("n_groups") / #g4-kv.at("n_cells_3d")] },
           if hp { [_Pending_] } else { [#h100-kv.at("n_groups") / #h100-kv.at("n_cells_3d")] },
           [Forward criticality #keff (`Conf1`)],
           sci-or-pending(l4-kv.at("keff_fwd", default: "N/A"), lp, sig: 7),
+          sci-or-pending(a100-kv.at("keff_fwd", default: "N/A"), ap, sig: 7),
           sci-or-pending(g4-kv.at("keff_fwd", default: "N/A"), gp, sig: 7),
           sci-or-pending(h100-kv.at("keff_fwd", default: "N/A"), hp, sig: 7),
           [Discrete adjoint #keffAdj (`Conf1`)],
           sci-or-pending(l4-kv.at("keff_adj", default: "N/A"), lp, sig: 7),
+          sci-or-pending(a100-kv.at("keff_adj", default: "N/A"), ap, sig: 7),
           sci-or-pending(g4-kv.at("keff_adj", default: "N/A"), gp, sig: 7),
           sci-or-pending(h100-kv.at("keff_adj", default: "N/A"), hp, sig: 7),
           [Adjoint mismatch $abs(#keffAdj - #keff)$ (pcm)],
           sci-or-pending(l4-kv.at("adj_mismatch_pcm", default: "N/A"), lp, sig: 3),
+          sci-or-pending(a100-kv.at("adj_mismatch_pcm", default: "N/A"), ap, sig: 3),
           sci-or-pending(g4-kv.at("adj_mismatch_pcm", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("adj_mismatch_pcm", default: "N/A"), hp, sig: 3),
           [Reconstructed core pins (`SP3`)],
           num-or-pending(l4-kv.at("reconstructed_pins", default: "N/A"), lp),
+          num-or-pending(a100-kv.at("reconstructed_pins", default: "N/A"), ap),
           num-or-pending(g4-kv.at("reconstructed_pins", default: "N/A"), gp),
           num-or-pending(h100-kv.at("reconstructed_pins", default: "N/A"), hp),
           [Tier 2b 33G scale (cells / unknowns)],
           if lp or l4-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#l4-kv.at("spx33g_cells") / #l4-kv.at("spx33g_unknowns")] },
+          if ap or a100-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#a100-kv.at("spx33g_cells") / #a100-kv.at("spx33g_unknowns")] },
           if gp or g4-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#g4-kv.at("spx33g_cells") / #g4-kv.at("spx33g_unknowns")] },
           if hp or h100-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#h100-kv.at("spx33g_cells") / #h100-kv.at("spx33g_unknowns")] },
           [Tier 2b 33G `SP3` `CMFD` time / BW (s / GB/s)],
           if lp or l4-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(l4-kv.at("spx33g_wall_s"), sig: 3) / #sci(l4-kv.at("spx33g_bw_gbps"), sig: 3)] },
+          if ap or a100-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(a100-kv.at("spx33g_wall_s"), sig: 3) / #sci(a100-kv.at("spx33g_bw_gbps"), sig: 3)] },
           if gp or g4-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(g4-kv.at("spx33g_wall_s"), sig: 3) / #sci(g4-kv.at("spx33g_bw_gbps"), sig: 3)] },
           if hp or h100-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(h100-kv.at("spx33g_wall_s"), sig: 3) / #sci(h100-kv.at("spx33g_bw_gbps"), sig: 3)] },
           [Batched `CRAM-16` zones / chunks],
           if lp { [_Pending_] } else { [#l4-kv.at("cram_zones") / #l4-kv.at("cram_chunks")] },
+          if ap { [_Pending_] } else { [#a100-kv.at("cram_zones") / #a100-kv.at("cram_chunks")] },
           if gp { [_Pending_] } else { [#g4-kv.at("cram_zones") / #g4-kv.at("cram_chunks")] },
           if hp { [_Pending_] } else { [#h100-kv.at("cram_zones") / #h100-kv.at("cram_chunks")] },
           [`CRAM-16` max atom conservation error],
           sci-or-pending(l4-kv.at("cram_atom_err", default: "N/A"), lp, sig: 3),
+          sci-or-pending(a100-kv.at("cram_atom_err", default: "N/A"), ap, sig: 3),
           sci-or-pending(g4-kv.at("cram_atom_err", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("cram_atom_err", default: "N/A"), hp, sig: 3),
           [Tier 2b TH pins / subchannels solved],
           if lp { [_Pending_] } else { [#l4-kv.at("tier2b_th_pins") / #l4-kv.at("tier2b_th_subchannels")] },
+          if ap { [_Pending_] } else { [#a100-kv.at("tier2b_th_pins") / #a100-kv.at("tier2b_th_subchannels")] },
           if gp { [_Pending_] } else { [#g4-kv.at("tier2b_th_pins") / #g4-kv.at("tier2b_th_subchannels")] },
           if hp { [_Pending_] } else { [#h100-kv.at("tier2b_th_pins") / #h100-kv.at("tier2b_th_subchannels")] },
           [Tier 2b peak fuel / inner-clad temp (K)],
           if lp { [_Pending_] } else { [#sci(l4-kv.at("tier2b_t_fuel_max_k"), sig: 4) / #sci(l4-kv.at("tier2b_t_clad_in_max_k"), sig: 4)] },
+          if ap { [_Pending_] } else { [#sci(a100-kv.at("tier2b_t_fuel_max_k"), sig: 4) / #sci(a100-kv.at("tier2b_t_clad_in_max_k"), sig: 4)] },
           if gp { [_Pending_] } else { [#sci(g4-kv.at("tier2b_t_fuel_max_k"), sig: 4) / #sci(g4-kv.at("tier2b_t_clad_in_max_k"), sig: 4)] },
           if hp { [_Pending_] } else { [#sci(h100-kv.at("tier2b_t_fuel_max_k"), sig: 4) / #sci(h100-kv.at("tier2b_t_clad_in_max_k"), sig: 4)] },
           [Tier 2b peak outlet sodium temp (K)],
           sci-or-pending(l4-kv.at("tier2b_t_na_out_max_k", default: "N/A"), lp, sig: 4),
+          sci-or-pending(a100-kv.at("tier2b_t_na_out_max_k", default: "N/A"), ap, sig: 4),
           sci-or-pending(g4-kv.at("tier2b_t_na_out_max_k", default: "N/A"), gp, sig: 4),
           sci-or-pending(h100-kv.at("tier2b_t_na_out_max_k", default: "N/A"), hp, sig: 4),
           [Tier 2b TH enthalpy balance rel. err.],
           sci-or-pending(l4-kv.at("tier2b_energy_bal_err", default: "N/A"), lp, sig: 3),
+          sci-or-pending(a100-kv.at("tier2b_energy_bal_err", default: "N/A"), ap, sig: 3),
           sci-or-pending(g4-kv.at("tier2b_energy_bal_err", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("tier2b_energy_bal_err", default: "N/A"), hp, sig: 3),
           [`SP3` + pin-recon stage time (s)],
           sci-or-pending(l4-kv.at("sp3_wall_s", default: "N/A"), lp, sig: 3),
+          sci-or-pending(a100-kv.at("sp3_wall_s", default: "N/A"), ap, sig: 3),
           sci-or-pending(g4-kv.at("sp3_wall_s", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("sp3_wall_s", default: "N/A"), hp, sig: 3),
           [Batched `CRAM-16` stage time (s)],
           sci-or-pending(l4-kv.at("cram_wall_s", default: "N/A"), lp, sig: 3),
+          sci-or-pending(a100-kv.at("cram_wall_s", default: "N/A"), ap, sig: 3),
           sci-or-pending(g4-kv.at("cram_wall_s", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("cram_wall_s", default: "N/A"), hp, sig: 3),
           [Tier 2b subchannel + pin `TDMA` time (s)],
           sci-or-pending(l4-kv.at("tier2b_th_wall_s", default: "N/A"), lp, sig: 3),
+          sci-or-pending(a100-kv.at("tier2b_th_wall_s", default: "N/A"), ap, sig: 3),
           sci-or-pending(g4-kv.at("tier2b_th_wall_s", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("tier2b_th_wall_s", default: "N/A"), hp, sig: 3),
           [Pure GPU solver wall time (s)],
           sci-or-pending(l4-kv.at("solver_wall_s", default: "N/A"), lp, sig: 3),
+          sci-or-pending(a100-kv.at("solver_wall_s", default: "N/A"), ap, sig: 3),
           sci-or-pending(g4-kv.at("solver_wall_s", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("solver_wall_s", default: "N/A"), hp, sig: 3),
           [Oracle / CPU setup / NVRTC init (s)],
           if lp or l4-kv.at("oracle_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(l4-kv.at("oracle_wall_s"), sig: 2) / #sci(l4-kv.at("host_setup_s"), sig: 2) / #sci(l4-kv.at("nvrtc_init_s"), sig: 2)] },
+          if ap or a100-kv.at("oracle_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(a100-kv.at("oracle_wall_s"), sig: 2) / #sci(a100-kv.at("host_setup_s"), sig: 2) / #sci(a100-kv.at("nvrtc_init_s"), sig: 2)] },
           if gp or g4-kv.at("oracle_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(g4-kv.at("oracle_wall_s"), sig: 2) / #sci(g4-kv.at("host_setup_s"), sig: 2) / #sci(g4-kv.at("nvrtc_init_s"), sig: 2)] },
           if hp or h100-kv.at("oracle_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(h100-kv.at("oracle_wall_s"), sig: 2) / #sci(h100-kv.at("host_setup_s"), sig: 2) / #sci(h100-kv.at("nvrtc_init_s"), sig: 2)] },
           [Total end-to-end GPU suite wall time (s)],
           sci-or-pending(l4-kv.at("wall_time_s", default: "N/A"), lp, sig: 3),
+          sci-or-pending(a100-kv.at("wall_time_s", default: "N/A"), ap, sig: 3),
           sci-or-pending(g4-kv.at("wall_time_s", default: "N/A"), gp, sig: 3),
           sci-or-pending(h100-kv.at("wall_time_s", default: "N/A"), hp, sig: 3),
           [Peak resident VRAM (MiB, gate $< 6144$)],
           sci-or-pending(l4-kv.at("peak_vram_mib", default: "N/A"), lp, sig: 4),
+          sci-or-pending(a100-kv.at("peak_vram_mib", default: "N/A"), ap, sig: 4),
           sci-or-pending(g4-kv.at("peak_vram_mib", default: "N/A"), gp, sig: 4),
           sci-or-pending(h100-kv.at("peak_vram_mib", default: "N/A"), hp, sig: 4),
           [Effective memory throughput (GB/s)],
           sci-or-pending(l4-kv.at("gddr_bw_gbps", default: "N/A"), lp, sig: 4),
+          sci-or-pending(a100-kv.at("gddr_bw_gbps", default: "N/A"), ap, sig: 4),
           sci-or-pending(g4-kv.at("gddr_bw_gbps", default: "N/A"), gp, sig: 4),
           sci-or-pending(h100-kv.at("gddr_bw_gbps", default: "N/A"), hp, sig: 4),
         )
       },
     )
   ],
-  caption: [Full-core `M8b` GPU benchmark comparison across Google Colab L4 (`sm_89`), G4 Blackwell (`sm_120`), and H100 Hopper (`sm_90`) populated from `docs/results_gpu/{l4,g4,h100}/m8b_summary.csv`.],
+  caption: [Full-core `M8b` GPU benchmark comparison across Google Colab L4 (`sm_89`), A100 (`sm_80`), G4 Blackwell (`sm_120`), and H100 Hopper (`sm_90`) populated from `docs/results_gpu/{l4,a100,g4,h100}/m8b_summary.csv`.],
 ) <tab:m8b-gpu-compare>
 
 #for (slot, label, kv) in (
   ("l4", "Colab L4 (sm_89)", l4-kv),
+  ("a100", "Colab A100 Ampere (sm_80)", a100-kv),
   ("g4", "Colab G4 Blackwell (sm_120)", g4-kv),
   ("h100", "Colab H100 Hopper (sm_90)", h100-kv),
 ) {
@@ -373,7 +408,7 @@ Executing `make report-gpu GPU_SLOT=l4 FULL_117K=1` (and identically for `g4` / 
 
 = Full M0--M8b CPU vs. GPU Precision & Performance Suite
 
-Executing `make report-assets-gpu GPU_SLOT=<l4|g4|h100> GPU_PRECISION=ultra` (or `make report-gpu`) runs the entire M0--M8b software stack sequentially atop one shared CUDA session, dramatically increasing mesh resolution, shell counts, time steps, and criticality tolerances relative to the CPU `Standard` baseline while logging hardware telemetry and `precision_config.csv` into `docs/results_gpu/<slot>/`.
+Executing `make report-assets-gpu GPU_SLOT=<l4|a100|g4|h100> GPU_PRECISION=ultra` (or `make report-gpu`) runs the entire M0--M8b software stack sequentially atop one shared CUDA session, dramatically increasing mesh resolution, shell counts, time steps, and criticality tolerances relative to the CPU `Standard` baseline while logging hardware telemetry and `precision_config.csv` into `docs/results_gpu/<slot>/`.
 
 #let cpu-prec-cell(key) = {
   if key == "tier" { [`standard`] }
@@ -383,29 +418,35 @@ Executing `make report-assets-gpu GPU_SLOT=<l4|g4|h100> GPU_PRECISION=ultra` (or
   else if key == "m2_viz_rz" { [`80x160`] }
   else if key == "m3_eigen_hexz" { [`Tri(8)x120`] }
   else if key == "m4_deplete" { [`100x100x120_LEQI`] }
-  else if key == "m5_th_rz" { [`(10+5+5)x400_(80,24)`] }
+  else if key == "m5_th_rz" { [`(10+5+5)x400_(80+24)`] }
   else if key == "m6_transient" { [`8x20_2400`] }
   else if key == "m7a_spx" { [`Tri(1)x40_sc=11`] }
   else if key == "m7a_oecd" { [`60x60x48`] }
   else if key == "m7b_nem" { [`Tri(3) 18L/60L 2%`] }
-  else if key == "m8a_subchannel" { [`nhot=7 nz=16 (20,8)`] }
+  else if key == "m8a_subchannel" { [`nhot=7 nz=16 (20+8)`] }
   else { [`Hex1x18 cram=2048`] }
 }
 
 #let prec-val(pkv, key) = {
   let v = pkv.at(key, default: "PENDING")
-  if v == "PENDING" or v == "N/A" { [_Pending_] } else { raw(v) }
+  if v == "PENDING" or v == "N/A" {
+    [_Pending_]
+  } else if key == "k_tol" or key == "flux_tol" {
+    sci(v, sig: 2)
+  } else {
+    raw(v)
+  }
 }
 
 #figure(
   block[
-    #set text(size: 7.5pt)
-    #set table(inset: (x: 3.6pt, y: 3.2pt))
+    #set text(size: 6.3pt)
+    #set table(inset: (x: 2.5pt, y: 2.8pt))
     #table(
-      columns: (1.10fr, 1.05fr, 1.05fr, 1.05fr, 1.05fr),
-      align: (left, left, left, left, left),
+      columns: (0.94fr, 1.02fr, 1.12fr, 0.72fr, 0.72fr, 0.72fr),
+      align: (left, left, left, left, left, left),
       table.header(
-        [*Precision Parameter*], [*CPU (`Standard`)*], [*L4 (`sm_89`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
+        [*Precision Parameter*], [*CPU (`Standard`)*], [*L4 (`sm_89`)*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
       ),
       ..for (label, key) in (
         ([Preset tier], "tier"),
@@ -427,13 +468,14 @@ Executing `make report-assets-gpu GPU_SLOT=<l4|g4|h100> GPU_PRECISION=ultra` (or
           label,
           cpu-prec-cell(key),
           prec-val(l4-prec, key),
+          prec-val(a100-prec, key),
           prec-val(g4-prec, key),
           prec-val(h100-prec, key),
         )
       },
     )
   ],
-  caption: [CPU `Standard` preset vs. GPU parameterized precision configurations read from `docs/results_gpu/{l4,g4,h100}/precision_config.csv`.],
+  caption: [CPU `Standard` preset vs. GPU parameterized precision configurations read from `docs/results_gpu/{l4,a100,g4,h100}/precision_config.csv`.],
 ) <tab:gpu-precision-config>
 
 #let cpu-viz-meta = csv("results/viz_demo/run_meta.csv").at(1)
@@ -457,13 +499,13 @@ Executing `make report-assets-gpu GPU_SLOT=<l4|g4|h100> GPU_PRECISION=ultra` (or
 
 #figure(
   block[
-    #set text(size: 7.4pt)
-    #set table(inset: (x: 3.4pt, y: 3.2pt))
+    #set text(size: 6.7pt)
+    #set table(inset: (x: 2.8pt, y: 3.0pt))
     #table(
-      columns: (0.85fr, 0.55fr, 0.90fr, 1.35fr, 1.35fr, 1.35fr),
-      align: (left, center, right, left, left, left),
+      columns: (0.76fr, 0.46fr, 0.76fr, 1.12fr, 0.96fr, 0.96fr, 0.96fr),
+      align: (left, center, right, left, left, left, left),
       table.header(
-        [*Stage*], [*Mile.*], [*CPU Wall (s)*], [*L4 (`sm_89`) Wall (s) & Scale*], [*G4 (`sm_120`) Wall (s) & Scale*], [*H100 (`sm_90`) Wall (s) & Scale*],
+        [*Stage*], [*Mile.*], [*CPU (s)*], [*L4 (`sm_89`) Wall & Scale*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
       ),
       ..for (stage, mile, cpu-cell) in (
         ("m0_m1", "M0-M1", [Contract + XS]),
@@ -483,37 +525,47 @@ Executing `make report-assets-gpu GPU_SLOT=<l4|g4|h100> GPU_PRECISION=ultra` (or
           [#mile],
           cpu-cell,
           suite-wall-cell(l4-suite, stage),
+          suite-wall-cell(a100-suite, stage),
           suite-wall-cell(g4-suite, stage),
           suite-wall-cell(h100-suite, stage),
         )
       },
     )
   ],
-  caption: [Full `M0`--`M8b` pipeline comparison between CPU baselines (`docs/results/*/run_meta.csv` & `docs/results_gpu/m8a_bench/run_meta.csv`) and complete CUDA suite runs (`docs/results_gpu/{l4,g4,h100}/m0_m8_suite.csv`).],
+  caption: [Full `M0`--`M8b` pipeline comparison between CPU baselines (`docs/results/*/run_meta.csv` & `docs/results_gpu/m8a_bench/run_meta.csv`) and complete CUDA suite runs (`docs/results_gpu/{l4,a100,g4,h100}/m0_m8_suite.csv`).],
 ) <tab:m0-m8-gpu-suite>
 
 #for (slot, label, suite-rows) in (
   ("l4", "Colab L4 (sm_89)", l4-suite),
+  ("a100", "Colab A100 Ampere (sm_80)", a100-suite),
   ("g4", "Colab G4 Blackwell (sm_120)", g4-suite),
   ("h100", "Colab H100 Hopper (sm_90)", h100-suite),
 ) {
   if has-full-suite(suite-rows) [
-    #heading(level: 2, [Full M0--M8b Visual Artifacts on #label])
+    == Full M0--M8b Visual Artifacts on #label
     #figure(
       kind: image,
       grid(
         columns: (1fr, 1fr),
         gutter: 6pt,
-        image("results_gpu/" + slot + "/viz_demo/rz_phi0_heatmap.svg", width: 100%),
-        image("results_gpu/" + slot + "/eigen_demo/midplane_phi0.svg", width: 100%),
-        image("results_gpu/" + slot + "/deplete_demo/burnup_keff.svg", width: 100%),
-        image("results_gpu/" + slot + "/th_demo/th_t_na_heatmap.svg", width: 100%),
-        image("results_gpu/" + slot + "/transient_demo/transient_power_comparison.svg", width: 100%),
-        image("results_gpu/" + slot + "/m7a_scorecard/spx_startup/spx_assembly_power.svg", width: 100%),
-        image("results_gpu/" + slot + "/m7b_bench/m7b_cmfd_speedup.svg", width: 100%),
-        image("results_gpu/" + slot + "/m8a_bench/m8a_hot_sa_subchannels.svg", width: 100%),
+        image("results_gpu/" + slot + "/viz_demo/rz_phi0_heatmap.svg", width: 96%),
+        image("results_gpu/" + slot + "/eigen_demo/hexz_midplane_phi0_g0.svg", width: 96%),
+        image("results_gpu/" + slot + "/deplete_demo/burnup_keff.svg", width: 96%),
+        image("results_gpu/" + slot + "/th_demo/rz_t_na_heatmap.svg", width: 96%),
       ),
-      caption: [High-precision `M2`--`M8a` visual verification gallery generated during `make report-assets-gpu` on #label.],
+      caption: [High-precision `M2`--`M5` visual verification artifacts generated during `make report-assets-gpu` on #label.],
+    )
+    #figure(
+      kind: image,
+      grid(
+        columns: (1fr, 1fr),
+        gutter: 6pt,
+        image("results_gpu/" + slot + "/transient_demo/power_pcqm_vs_bdf2.svg", width: 96%),
+        image("results_gpu/" + slot + "/m7a_scorecard/spx_startup/spx_assembly_power.svg", width: 96%),
+        image("results_gpu/" + slot + "/m7b_bench/m7b_cmfd_speedup.svg", width: 96%),
+        image("results_gpu/" + slot + "/m8a_bench/m8a_hot_sa_subchannels.svg", width: 96%),
+      ),
+      caption: [High-precision `M6`--`M8a` visual verification artifacts generated during `make report-assets-gpu` on #label.],
     )
   ]
 }

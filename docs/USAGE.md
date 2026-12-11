@@ -123,7 +123,7 @@ Both CPU targets (`PRECISION ?= standard`) and CUDA targets (`GPU_PRECISION ?= u
 - `PTX_CACHE_DIR=<dir>`: Persistent SHA-256-keyed NVRTC `.ptx` cache directory for `--features cuda` runs (defaults to `export/ptx_cache`).
 - `PRECISION=fast|standard|fine|ultra|extreme`: CPU preset across M2–M8a (defaults to `standard`).
 - `GPU_PRECISION=fast|standard|fine|ultra|extreme`: GPU preset for `m8b-bench` / `report-assets-gpu` / `report-gpu` (defaults to `ultra`).
-- `GPU_SLOT=l4|g4|h100` / `GPU_DEVICE=<N>`: Target GPU report directory and CUDA ordinal (`0`).
+- `GPU_SLOT=l4|a100|g4|h100` / `GPU_DEVICE=<N>`: Target GPU report directory and CUDA ordinal (`0`).
 - `HEX_SUBDIV=<N>` / `SUBDIVISION=hex1|tri1|tri2`: Planar assembly discretization (`hex1` = 1 cell/hex, `tri1` = 6 triangles/hex, `tri2` = 24 triangles/hex).
 - `NZ=<N>`, `RZ_NR=<N>`, `RZ_NZ=<N>`: Axial planes across 3D Hex/TH stacks and RZ mesh resolution.
 - `PIN_SHELLS=NF,NC`: Pin radial fuel + cladding shell counts.
@@ -153,7 +153,7 @@ make m7b-bench PRECISION=fine OUT_DIR=export/sim_out
 # 3. Single-command full M0-M7b CPU regeneration into a custom directory (without heavy VTU exports)
 make report-assets PRECISION=standard SKIP_VTK=1 RESULTS_DIR=export/sim_out/all_results
 
-# 4. Complete Colab GPU M0-M8b run via one-shot script (auto-detects or pins l4|g4|h100)
+# 4. Complete Colab GPU M0-M8b run via one-shot script (auto-detects or pins l4|a100|g4|h100)
 ./scripts/colab g4 --precision ultra
 # After transferring atome_gpu_g4.tar.gz back to your Mac:
 tar -xzf atome_gpu_g4.tar.gz -C docs/results_gpu && make docs-gpu
@@ -337,14 +337,15 @@ make profile-xctrace CASE=eigen SCALE=--fine  # macOS Instruments GUI trace
 
 [`service_b/crates/atome-cuda`](../service_b/crates/atome-cuda) is excluded from default workspace builds and wired into `atome-cli` strictly through `--no-default-features --features cuda` so macOS and CPU-only Linux builds never touch CUDA headers or symbols.
 
-On a Linux x86_64 host (or Google Colab High-RAM CPU / L4 / G4 Blackwell / H100 instance), you can execute the complete workflow (Drive cache detection, bootstrap, `--features cuda` release build, `cpu_oracle` v2 generation, 4-suite parity check, full M0–M8b GPU suite + `Tri(1) x 40L x 33G`, archive, and Typst PDF) in **one command**:
+On a Linux x86_64 host (or Google Colab High-RAM CPU / L4 / A100 / G4 Blackwell / H100 instance), you can execute the complete workflow (Drive cache detection, bootstrap, `--features cuda` release build, `cpu_oracle` v2 generation, 4-suite parity check, full M0–M8b GPU suite + `Tri(1) x 40L x 33G`, archive, and Typst PDF) in **one command**:
 
 ```bash
 # Preview the one-command Colab execution trace locally without modifying anything
 make colab-dry-run GPU_SLOT=g4 GPU_PRECISION=ultra
 
-# On Colab (auto-detect GPU via nvidia-smi, or pass l4 | g4 | h100 explicitly):
+# On Colab (auto-detect GPU via nvidia-smi, or pass l4 | a100 | g4 | h100 explicitly):
 ./scripts/colab auto --precision ultra
+./scripts/colab a100 --precision ultra
 ./scripts/colab g4 --precision ultra
 ./scripts/colab l4 --precision ultra --mode m8b-only
 ```

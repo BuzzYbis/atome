@@ -192,9 +192,11 @@ fn run_m0_to_m6_stages(
     );
 
     let t = Instant::now();
-    let (k_eig, adj_pcm, beta_pcm, _) =
+    let (k_eig, k_adj, beta_eff, _) =
         run_solve_eigen_demo_with_config(&out.join("eigen_demo"), prec, backend)
             .map_err(|e| format!("eigen_demo: {e}"))?;
+    let adj_pcm = (k_adj - k_eig).abs() * 1.0e5;
+    let beta_pcm = beta_eff * 1.0e5;
     push_stage_row(
         rows,
         backend,
@@ -207,7 +209,7 @@ fn run_m0_to_m6_stages(
     );
 
     let t = Instant::now();
-    let (k_boc, k_eoc, d_rho) =
+    let (k_boc, k_eoc, br_boc) =
         run_deplete_demo_with_config(&out.join("deplete_demo"), prec, backend)
             .map_err(|e| format!("deplete_demo: {e}"))?;
     push_stage_row(
@@ -219,13 +221,23 @@ fn run_m0_to_m6_stages(
             "{}x{} RZ x {} steps",
             prec.deplete_nr, prec.deplete_nz, prec.deplete_steps
         ),
-        format!("k_boc={k_boc:.5} k_eoc={k_eoc:.5} d_rho={d_rho:.1}pcm"),
+        format!("k_boc={k_boc:.5} k_eoc={k_eoc:.5} BR0={br_boc:.4}"),
         t.elapsed().as_secs_f64(),
         tag,
     );
 
+    run_m5_m6_stages(out, prec, backend, tag, rows)
+}
+
+fn run_m5_m6_stages(
+    out: &Path,
+    prec: &SimPrecision,
+    backend: &mut ComputeBackend,
+    tag: &str,
+    rows: &mut Vec<SuiteRow>,
+) -> Result<(), String> {
     let t = Instant::now();
-    let (k_th, _, tf_max) = run_th_demo_with_config(&out.join("th_demo"), prec, backend)
+    let (k_th, aa_iters, bal_err) = run_th_demo_with_config(&out.join("th_demo"), prec, backend)
         .map_err(|e| format!("th_demo: {e}"))?;
     push_stage_row(
         rows,
@@ -241,13 +253,13 @@ fn run_m0_to_m6_stages(
             prec.th_pin_shells.0,
             prec.th_pin_shells.1
         ),
-        format!("k_hot={k_th:.6} T_f_max={tf_max:.1}K"),
+        format!("k_hot={k_th:.6} AA={aa_iters}it bal={bal_err:.2e}"),
         t.elapsed().as_secs_f64(),
         tag,
     );
 
     let t = Instant::now();
-    let (p_pk, _, rel_err) =
+    let (peak_err_pct, energy_err_pct, null_pcqm) =
         run_transient_demo_with_config(&out.join("transient_demo"), prec, backend)
             .map_err(|e| format!("transient_demo: {e}"))?;
     push_stage_row(
@@ -259,7 +271,7 @@ fn run_m0_to_m6_stages(
             "{}x{} RZ x {} BDF2",
             prec.trans_nr, prec.trans_nz, prec.trans_bdf2_steps
         ),
-        format!("P_pk={p_pk:.3e}W rel_err={rel_err:.4}%"),
+        format!("pk_err={peak_err_pct:.4}% E_err={energy_err_pct:.4}% null={null_pcqm:.2e}"),
         t.elapsed().as_secs_f64(),
         tag,
     );

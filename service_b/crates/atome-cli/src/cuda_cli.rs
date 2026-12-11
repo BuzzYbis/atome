@@ -15,7 +15,7 @@ use atome_cuda::{
 };
 use atome_data::{AssemblyZone, EigenTol, GpuBufferLayout, Kelvin, Pascal};
 use atome_io::oracle::read_cpu_oracle_dir;
-use atome_kernel::cast::usize_to_f64;
+use atome_kernel::cast::{u64_to_f64, usize_to_f64};
 use atome_mesh::{GeometryEngine, HexSubdivision, SpxRegionIndices};
 use atome_neutronics::{
     CmfdConfig, EigenConfig, MeshSparsityPattern, MultiGroupOperator, PrecondKind, TransportMode,
@@ -876,6 +876,8 @@ struct Spx33gScaleMetrics {
     cmfd_cycles: usize,
     fine_sweeps: usize,
     wall_s: f64,
+    cmfd_wall_s: f64,
+    fine_wall_s: f64,
     bw_gbps: f64,
     vram_mib: f64,
     bytes_moved: usize,
@@ -939,9 +941,20 @@ fn run_spx_33g_tier2b_scale_bench(
     let t_gpu = Instant::now();
     let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
     let (sol, bytes_moved) = sp3
-        .solve_eigen_cmfd_gpu(&mesh, &xs, &op, &eigen_cfg, &cmfd_cfg, &tol_33, None)
+        .solve_eigen_cmfd_gpu_cached(
+            &mesh,
+            &xs,
+            &op,
+            &eigen_cfg,
+            &cmfd_cfg,
+            &tol_33,
+            None,
+            &mut ctx.sp3_cache,
+        )
         .map_err(|e| format!("m8b 33g cmfd: {e:?}"))?;
     let wall_s = t_gpu.elapsed().as_secs_f64().max(1.0e-6);
+    let cmfd_wall_s = u64_to_f64(sol.cmfd_wall_ns) * 1.0e-9;
+    let fine_wall_s = u64_to_f64(sol.fine_wall_ns) * 1.0e-9;
     ctx.record_bytes(bytes_moved);
     let vram_mib = ctx
         .rt
@@ -950,6 +963,7 @@ fn run_spx_33g_tier2b_scale_bench(
         .map_or(0.0, |(free, total)| {
             usize_to_f64(total.saturating_sub(free)) / (1024.0 * 1024.0)
         });
+    ctx.sp3_cache.clear();
     let bw_gbps = (usize_to_f64(bytes_moved) / 1.0e9) / wall_s;
     drop(op);
     drop(xs);
@@ -964,6 +978,8 @@ fn run_spx_33g_tier2b_scale_bench(
         cmfd_cycles: sol.cmfd_cycles,
         fine_sweeps: sol.fine_sweeps,
         wall_s,
+        cmfd_wall_s,
+        fine_wall_s,
         bw_gbps,
         vram_mib,
         bytes_moved,
@@ -1026,6 +1042,8 @@ fn build_m8b_summary_rows(
         ("spx33g_cmfd_cycles", spx33g.cmfd_cycles.to_string()),
         ("spx33g_fine_sweeps", spx33g.fine_sweeps.to_string()),
         ("spx33g_wall_s", format!("{:.4}", spx33g.wall_s)),
+        ("spx33g_cmfd_wall_s", format!("{:.4}", spx33g.cmfd_wall_s)),
+        ("spx33g_fine_wall_s", format!("{:.4}", spx33g.fine_wall_s)),
         ("spx33g_bw_gbps", format!("{:.2}", spx33g.bw_gbps)),
         ("spx33g_vram_mib", format!("{:.2}", spx33g.vram_mib)),
         ("cram_zones", cram_zones.to_string()),
@@ -1132,7 +1150,7 @@ fn execute_m8b_gpu_stages(
         ..CmfdConfig::default()
     };
     let (fwd, b_fwd) = sp3
-        .solve_eigen_cmfd_gpu(
+        .solve_eigen_cmfd_gpu_cached(
             &conf1.mesh,
             &conf1.xs,
             &conf1.op,
@@ -1140,10 +1158,11 @@ fn execute_m8b_gpu_stages(
             &cmfd_cfg,
             &prec.eigen_tol,
             None,
+            &mut ctx.sp3_cache,
         )
         .map_err(|e| format!("m8b sp3 cmfd eigen: {e:?}"))?;
     let (adj, b_adj) = sp3
-        .solve_adjoint_cmfd_gpu(
+        .solve_adjoint_cmfd_gpu_cached(
             &conf1.mesh,
             &conf1.xs,
             &conf1.op,
@@ -1152,6 +1171,7 @@ fn execute_m8b_gpu_stages(
             &prec.eigen_tol,
             Some(fwd.solution.keff),
             Some((&fwd.solution.flux, fwd.solution.keff)),
+            &mut ctx.sp3_cache,
         )
         .map_err(|e| format!("m8b sp3 cmfd adjoint: {e:?}"))?;
     let sa_powers: Vec<f64> = conf1
@@ -1170,6 +1190,7 @@ fn execute_m8b_gpu_stages(
     let sp3_s = t_sp3.elapsed().as_secs_f64();
     let b_sp3 = b_fwd.saturating_add(b_adj).saturating_add(b_pins);
     ctx.record_bytes(b_sp3);
+    ctx.sp3_cache.clear();
 
     let spx33g = run_spx_33g_tier2b_scale_bench(ctx, prec)?;
     host_setup_s += spx33g.host_setup_s;
@@ -1296,7 +1317,7 @@ pub(crate) fn run_m8b_bench_with_backend(
     )?;
 
     println!(
-        "m8b-bench COMPLETE [{} {} | {}]: mesh={}x{}L k_fwd={:.7} |k_adj-k_fwd|={:.3e} pcm pins={} sp3={:.3}s 33g({}x{}G)={:.3}s({:.1}GB/s) cram={:.3}s ({}/{} {:.3e}) th={:.3}s (pins={} sub={} bal={:.3e}) vram={:.1} MiB bw={:.1} GB/s solver={:.3}s oracle={:.2}s setup={:.2}s nvrtc={:.3}s(hits={}/{}) total={:.3}s",
+        "m8b-bench COMPLETE [{} {} | {}]: mesh={}x{}L k_fwd={:.7} |k_adj-k_fwd|={:.3e} pcm pins={} sp3={:.3}s 33g({}x{}G)={:.3}s(cmfd={:.3}s/fine={:.3}s,{:.1}GB/s) cram={:.3}s ({}/{} {:.3e}) th={:.3}s (pins={} sub={} bal={:.3e}) vram={:.1} MiB bw={:.1} GB/s solver={:.3}s oracle={:.2}s setup={:.2}s nvrtc={:.3}s(hits={}/{}) total={:.3}s",
         sample.gpu_model,
         sample.gpu_arch,
         prec.tier.as_str(),
@@ -1309,6 +1330,8 @@ pub(crate) fn run_m8b_bench_with_backend(
         pass.spx33g.cells,
         pass.spx33g.groups,
         pass.spx33g.wall_s,
+        pass.spx33g.cmfd_wall_s,
+        pass.spx33g.fine_wall_s,
         pass.spx33g.bw_gbps,
         pass.cram_s,
         pass.cram.0,

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# One-command self-contained Google Colab GPU runner for Atome (L4 / G4 Blackwell / H100).
+# One-command self-contained Google Colab GPU runner for Atome (L4 / A100 / G4 Blackwell / H100).
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/colab <l4|g4|h100|auto> [options]
+  scripts/colab <l4|a100|g4|h100|auto> [options]
 
 Arguments:
-  l4|g4|h100|auto   Target GPU slot (aliases: ada->l4, blackwell->g4, hopper->h100)
+  l4|a100|g4|h100|auto   Target GPU slot (aliases: ada->l4, ampere->a100, blackwell->g4, hopper->h100)
 
 Options:
   --precision <tier>   fast | standard | fine | ultra | extreme (default: ultra)
@@ -16,7 +16,8 @@ Options:
   --bundle <dir>       Optional external Schema v1.5 NuclearDataBundle directory
   --refresh-oracle     Force regeneration of export/cpu_oracle fixtures
   --skip-pull          Skip git pull --ff-only if repository already exists
-  --skip-pdf           Skip compiling export/main_result_gpu.pdf even if typst exists
+  --with-pdf           Compile export/main_result_gpu.pdf on Colab if typst exists (default: skip, compile on Mac)
+  --skip-pdf           Skip Colab PDF compile (default)
   --allow-mismatch     Allow GPU slot override even if nvidia-smi compute_cap differs
   --dry-run            Print commands without executing them
   -h, --help           Show this help message
@@ -34,7 +35,7 @@ MODE="full"
 BUNDLE_DIR=""
 REFRESH_ORACLE=0
 SKIP_PULL=0
-SKIP_PDF=0
+SKIP_PDF=1
 ALLOW_MISMATCH=0
 DRY_RUN=0
 
@@ -71,6 +72,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_PDF=1
       shift
       ;;
+    --with-pdf)
+      SKIP_PDF=0
+      shift
+      ;;
     --allow-mismatch)
       ALLOW_MISMATCH=1
       shift
@@ -99,11 +104,12 @@ done
 
 case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
   l4|ada) GPU_PARAM="l4" ;;
+  a100|ampere) GPU_PARAM="a100" ;;
   g4|blackwell|rtx) GPU_PARAM="g4" ;;
   h100|hopper) GPU_PARAM="h100" ;;
   auto) GPU_PARAM="auto" ;;
   *)
-    echo "error: invalid GPU parameter '${GPU_RAW}' (expected l4 | g4 | h100 | auto)" >&2
+    echo "error: invalid GPU parameter '${GPU_RAW}' (expected l4 | a100 | g4 | h100 | auto)" >&2
     exit 2
     ;;
 esac
@@ -174,6 +180,7 @@ resolve_slot_from_cc() {
     12.*) echo "g4" ;;
     9.*) echo "h100" ;;
     8.9) echo "l4" ;;
+    8.0) echo "a100" ;;
     *) return 1 ;;
   esac
 }
@@ -181,7 +188,7 @@ resolve_slot_from_cc() {
 if [[ "${GPU_PARAM}" == "auto" ]]; then
   if [[ -n "${DETECTED_CC}" ]]; then
     if ! GPU_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
-      echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass l4|g4|h100 explicitly with --allow-mismatch" >&2
+      echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass l4|a100|g4|h100 explicitly with --allow-mismatch" >&2
       exit 1
     fi
   elif [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -266,25 +273,29 @@ fi
 
 run_cmd make -C "${ROOT_DIR}" pack-gpu-results "GPU_SLOT=${GPU_SLOT}"
 
-BUILT_PDF=0
-if [[ "${SKIP_PDF}" -eq 0 ]]; then
-  if command -v typst >/dev/null 2>&1 || [[ "${DRY_RUN}" -eq 1 ]]; then
-    run_cmd make -C "${ROOT_DIR}" docs-gpu
-    BUILT_PDF=1
-  else
-    echo "[atome-colab] typst not found on PATH; skipping PDF compile (macOS can compile from archive)"
-  fi
-fi
-
 ARCHIVE_SRC="${ROOT_DIR}/export/atome_gpu_${GPU_SLOT}.tar.gz"
 PDF_SRC="${ROOT_DIR}/export/main_result_gpu.pdf"
+
+if [[ -d "/content" && "${ARCHIVE_SRC}" != "/content/atome_gpu_${GPU_SLOT}.tar.gz" ]]; then
+  run_cmd cp "${ARCHIVE_SRC}" "/content/atome_gpu_${GPU_SLOT}.tar.gz"
+  echo "[atome-colab] copied archive for direct Colab download: /content/atome_gpu_${GPU_SLOT}.tar.gz"
+fi
+
 if [[ -n "${EXPORT_DEST}" ]]; then
   run_cmd mkdir -p "${EXPORT_DEST}"
   run_cmd cp "${ARCHIVE_SRC}" "${EXPORT_DEST}/"
-  if [[ "${BUILT_PDF}" -eq 1 ]]; then
-    run_cmd cp "${PDF_SRC}" "${EXPORT_DEST}/main_result_gpu_${GPU_SLOT}.pdf"
+  echo "[atome-colab] copied archive to Google Drive: ${EXPORT_DEST}/"
+fi
+
+if [[ "${SKIP_PDF}" -eq 0 ]]; then
+  if command -v typst >/dev/null 2>&1 || [[ "${DRY_RUN}" -eq 1 ]]; then
+    run_cmd make -C "${ROOT_DIR}" docs-gpu
+    if [[ -n "${EXPORT_DEST}" ]]; then
+      run_cmd cp "${PDF_SRC}" "${EXPORT_DEST}/main_result_gpu_${GPU_SLOT}.pdf"
+    fi
+  else
+    echo "[atome-colab] typst not found on PATH; skipping PDF compile (macOS compiles from archive)"
   fi
-  echo "[atome-colab] copied artifacts to Google Drive: ${EXPORT_DEST}/"
 fi
 
 cat <<EOF
@@ -292,5 +303,5 @@ cat <<EOF
 [atome-colab] COMPLETE (slot=${GPU_SLOT}, precision=${PRECISION}, mode=${MODE}).
   Archive: ${ARCHIVE_SRC}
   Unpack locally on Mac:
-    tar -xzf atome_gpu_${GPU_SLOT}.tar.gz -C docs/results_gpu && make docs-gpu
+    rm -rf docs/results_gpu/${GPU_SLOT} && tar -xzf atome_gpu_${GPU_SLOT}.tar.gz -C docs/results_gpu && make docs-gpu
 EOF

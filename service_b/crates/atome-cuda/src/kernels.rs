@@ -76,6 +76,20 @@ pub struct GpuKernelLibrary {
     pub sp3_pcg_finalize_beta_f64: cudarc::driver::CudaFunction,
     /// Updates `p = z + beta p` guarded by device `done_flag`.
     pub sp3_pcg_update_p_dev_f64: cudarc::driver::CudaFunction,
+    /// Extracts narrowed FP32 `2x2` diagonal-block inverse preconditioner directly on GPU.
+    pub sp3_extract_diag_inv_f32: cudarc::driver::CudaFunction,
+    /// Populates device cell-major scalar flux `phi0_cell` from full multi-group flux `x_all`.
+    pub sp3_init_phi0_cell_all_f64: cudarc::driver::CudaFunction,
+    /// Fused device off-diagonal inter-group scatter accumulation into group RHS `b_g`.
+    pub sp3_group_scatter_rhs_f64: cudarc::driver::CudaFunction,
+    /// Updates device `phi0_cell[i,g]` and copies group solution `x_g` into `x_all[g]`.
+    pub sp3_update_phi0_group_f64: cudarc::driver::CudaFunction,
+    /// Fused PCG residual/preconditioner initialization with `(bb, rr, rz)` partial reductions.
+    pub sp3_pcg_init_res_precond_f32_f64: cudarc::driver::CudaFunction,
+    /// Device scalar & tolerance threshold initialization from `(bb, rr, rz)` block partials.
+    pub sp3_pcg_init_scalars_tol_f64: cudarc::driver::CudaFunction,
+    /// Reduces `<r,r>`/`<r,z>` against device-stored `scalars[2]` tolerance without host scalars.
+    pub sp3_pcg_finalize_beta_devtol_f64: cudarc::driver::CudaFunction,
     /// Core-wide 117,493-pin power reconstruction kernel.
     pub sp3_reconstruct_pins_f64: cudarc::driver::CudaFunction,
     /// Chunked batched `CRAM-16` `IPF` depletion kernel.
@@ -164,6 +178,13 @@ impl GpuKernelLibrary {
             )?,
             sp3_pcg_finalize_beta_f64: load_fn(&m_sp3, "sp3_pcg_finalize_beta_f64")?,
             sp3_pcg_update_p_dev_f64: load_fn(&m_sp3, "sp3_pcg_update_p_dev_f64")?,
+            sp3_extract_diag_inv_f32: load_fn(&m_sp3, "sp3_extract_diag_inv_f32")?,
+            sp3_init_phi0_cell_all_f64: load_fn(&m_sp3, "sp3_init_phi0_cell_all_f64")?,
+            sp3_group_scatter_rhs_f64: load_fn(&m_sp3, "sp3_group_scatter_rhs_f64")?,
+            sp3_update_phi0_group_f64: load_fn(&m_sp3, "sp3_update_phi0_group_f64")?,
+            sp3_pcg_init_res_precond_f32_f64: load_fn(&m_sp3, "sp3_pcg_init_res_precond_f32_f64")?,
+            sp3_pcg_init_scalars_tol_f64: load_fn(&m_sp3, "sp3_pcg_init_scalars_tol_f64")?,
+            sp3_pcg_finalize_beta_devtol_f64: load_fn(&m_sp3, "sp3_pcg_finalize_beta_devtol_f64")?,
             sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
             subchannel_axial_march_block_f64: load_fn(&m_sub, "subchannel_axial_march_block_f64")?,

@@ -1,9 +1,9 @@
 suite,metric,value,gate,passed
 suite1_spmv,spmv_max_rel_inf,6.557096e-16,<=1.0e-13,true
 suite1_precond,precond_f32_max_rel_inf,3.725646e-8,<=1.0e-5,true
-suite2_spx,spx_dk_eff,6.590473e-11,<=1.0e-10,true
-suite2_spx,spx_adj_mismatch_pcm,1.446299e-6,<=1.0e-5,true
-suite2_spx,spx_pin_max_rel_err,2.193984e-16,<=1.0e-8,true
+suite2_spx,spx_dk_eff,8.881784e-16,<=1.0e-10,true
+suite2_spx,spx_adj_mismatch_pcm,1.265654e-9,<=1.0e-5,true
+suite2_spx,spx_pin_max_rel_err,2.204327e-16,<=1.0e-8,true
 suite3_cram16,cram_max_rel_err,4.031188e-15,<=1.0e-12,true
 suite3_cram16,cram_max_atom_err,5.033395e-15,<1.0e-13,true
 suite4_m8a,m8a_max_dt_na_k,2.526122e-10,<=1.0e-8,true

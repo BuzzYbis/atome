@@ -18,7 +18,7 @@ pub use cmfd::{
     solve_adjoint_cmfd_with_sweeper, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_with_sweeper,
 };
 pub use eigen::{
-    AssembleProfile, EigenConfig, EigenProfile, EigenSolution, EigenSolverKind,
+    AssembleProfile, EigenConfig, EigenProfile, EigenSolution, EigenSolverKind, FlatScatterView,
     FvmNeutronicsSolver, KineticsParams, MultiGroupOperator, NeutronicsOperator,
     compute_kinetics_params, exact_perturbation_rho, normalize_power,
 };

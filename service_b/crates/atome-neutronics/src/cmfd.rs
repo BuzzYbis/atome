@@ -3579,24 +3579,54 @@ fn wielandt_fallback_solution(
 }
 
 fn step_deltas(phi_new: &[f64], phi_old: &[f64], q_new: &[f64], q_old: &[f64]) -> (f64, f64) {
-    let phi_max = phi_new
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max)
-        .max(1.0e-30);
-    let dphi = phi_new
-        .iter()
-        .zip(phi_old)
-        .map(|(&a, &b)| (a - b).abs())
-        .fold(0.0_f64, f64::max)
-        / phi_max;
-    let dq = q_new
-        .iter()
-        .zip(q_old)
-        .map(|(&a, &b)| (a - b).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    (dphi, dq)
+    const DELTA_BLK: usize = 16_384;
+    let (phi_max_raw, diff_max) = if phi_new.len() >= 65_536 {
+        phi_new
+            .par_chunks(DELTA_BLK)
+            .zip(phi_old.par_chunks(DELTA_BLK))
+            .map(|(a, b)| {
+                let mut pm = 0.0_f64;
+                let mut dm = 0.0_f64;
+                for (&x, &y) in a.iter().zip(b) {
+                    pm = pm.max(x.abs());
+                    dm = dm.max((x - y).abs());
+                }
+                (pm, dm)
+            })
+            .reduce(|| (0.0_f64, 0.0_f64), |u, v| (u.0.max(v.0), u.1.max(v.1)))
+    } else {
+        let mut pm = 0.0_f64;
+        let mut dm = 0.0_f64;
+        for (&x, &y) in phi_new.iter().zip(phi_old) {
+            pm = pm.max(x.abs());
+            dm = dm.max((x - y).abs());
+        }
+        (pm, dm)
+    };
+    let dphi = diff_max / phi_max_raw.max(1.0e-30);
+    let dq_sq = if q_new.len() >= 65_536 {
+        let partial: Vec<f64> = q_new
+            .par_chunks(DELTA_BLK)
+            .zip(q_old.par_chunks(DELTA_BLK))
+            .map(|(a, b)| {
+                a.iter()
+                    .zip(b)
+                    .map(|(&x, &y)| {
+                        let d = x - y;
+                        d * d
+                    })
+                    .sum::<f64>()
+            })
+            .collect();
+        partial.into_iter().sum::<f64>()
+    } else {
+        q_new
+            .iter()
+            .zip(q_old)
+            .map(|(&a, &b)| (a - b).powi(2))
+            .sum::<f64>()
+    };
+    (dphi, dq_sq.sqrt())
 }
 
 fn validate_cmfd_inputs(
@@ -3686,11 +3716,27 @@ fn update_prolonged_fission_source(
         let qn = dot(&ws.q_buf, &ws.q_buf).sqrt();
         if qn > 1.0e-30 && qn.is_finite() {
             let inv_qn = 1.0 / qn;
-            for v in &mut ws.phi_work {
-                *v *= inv_qn;
-            }
-            for (dst, &src) in ws.q_work.iter_mut().zip(&ws.q_buf) {
-                *dst = src * inv_qn;
+            if ws.phi_work.len() >= 65_536 {
+                ws.phi_work.par_chunks_mut(16_384).for_each(|c| {
+                    for v in c {
+                        *v *= inv_qn;
+                    }
+                });
+                ws.q_work
+                    .par_chunks_mut(16_384)
+                    .zip(ws.q_buf.par_chunks(16_384))
+                    .for_each(|(dst_c, src_c)| {
+                        for (dst, &src) in dst_c.iter_mut().zip(src_c) {
+                            *dst = src * inv_qn;
+                        }
+                    });
+            } else {
+                for v in &mut ws.phi_work {
+                    *v *= inv_qn;
+                }
+                for (dst, &src) in ws.q_work.iter_mut().zip(&ws.q_buf) {
+                    *dst = src * inv_qn;
+                }
             }
             return Ok(());
         }

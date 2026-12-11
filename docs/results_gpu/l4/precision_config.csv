@@ -1,2 +1,18 @@
 parameter,value
-tier,PENDING
+tier,standard
+k_tol,1.000e-12
+flux_tol,1.000e-11
+fiss_tol,1.000e-12
+inner_floor,1.000e-13
+th_tol_k,1.000e-7
+m2_viz_hexz,Tri(8)x120
+m2_viz_rz,80x160
+m3_eigen_hexz,Tri(8)x120
+m4_deplete,100x100x120_LEQI
+m5_th_rz,(10+5+5)x400_shells(80+24)
+m6_transient,8x20_steps=2400
+m7a_spx,Tri(1)x40_scurve=11
+m7a_oecd,60x60x48
+m7b_nem,ref_tri=3 sector=18L/60L cusp=2%
+m8a_subchannel,nhot=7 nz=16 shells(20+8)
+m8b_gpu,Hex1x18 cram=2048 th_nz=20 shells(20+8) full117k=true

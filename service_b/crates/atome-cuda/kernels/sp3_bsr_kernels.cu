@@ -573,3 +573,342 @@ extern "C" __global__ void sp3_pcg_update_p_dev_f64(
     }
     p[i] = z[i] + scalars[5] * p[i];
 }
+
+/*@
+  context_everywhere n_cells >= 0;
+  requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
+        && \pointer(vals, 4 * row_ptr[n_cells], read) && \pointer(diag_inv_f32, 4 * n_cells, write);
+  ensures (\forall int i; 0 <= i && i < n_cells;
+      diag_inv_f32[4*i..+4] contains the inverse of diagonal block i narrowed to FP32);
+@*/
+extern "C" __global__ void sp3_extract_diag_inv_f32(
+    int n_cells,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const double* __restrict__ vals,
+    float* __restrict__ diag_inv_f32) {
+    int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n_cells) {
+        return;
+    }
+    int start = row_ptr[i];
+    int end = row_ptr[i + 1];
+    double b0 = 1.0;
+    double b1 = 0.0;
+    double b2 = 0.0;
+    double b3 = 1.0;
+    for (int k = start; k < end; ++k) {
+        if (col_idx[k] == i) {
+            long long off = static_cast<long long>(k) * 4;
+            b0 = vals[off];
+            b1 = vals[off + 1];
+            b2 = vals[off + 2];
+            b3 = vals[off + 3];
+            break;
+        }
+    }
+    double det = b0 * b3 - b1 * b2;
+    long long dst = static_cast<long long>(i) * 4;
+    if (!dev_is_finite(det) || (det > -1.0e-30 && det < 1.0e-30)) {
+        diag_inv_f32[dst] = 1.0f;
+        diag_inv_f32[dst + 1] = 0.0f;
+        diag_inv_f32[dst + 2] = 0.0f;
+        diag_inv_f32[dst + 3] = 1.0f;
+        return;
+    }
+    double inv_det = 1.0 / det;
+    diag_inv_f32[dst] = static_cast<float>(b3 * inv_det);
+    diag_inv_f32[dst + 1] = static_cast<float>(-b1 * inv_det);
+    diag_inv_f32[dst + 2] = static_cast<float>(-b2 * inv_det);
+    diag_inv_f32[dst + 3] = static_cast<float>(b0 * inv_det);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && n_groups > 0;
+  requires \pointer(x_all, 2 * n_cells * n_groups, read)
+        && \pointer(phi0_cell, n_cells * n_groups, write);
+  ensures (\forall int idx; 0 <= idx && idx < n_cells * n_groups;
+      phi0_cell[idx] == phi0_hat - 2.0 * phi2 for cell idx / n_groups, group idx % n_groups);
+@*/
+extern "C" __global__ void sp3_init_phi0_cell_all_f64(
+    int n_cells,
+    int n_groups,
+    const double* __restrict__ x_all,
+    double* __restrict__ phi0_cell) {
+    int total = n_cells * n_groups;
+    int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    int i = idx / n_groups;
+    int g = idx - i * n_groups;
+    long long off = (static_cast<long long>(g) * n_cells + i) * 2;
+    phi0_cell[idx] = x_all[off] - 2.0 * x_all[off + 1];
+}
+
+/*@
+  context_everywhere n_cells >= 0 && n_groups > 0 && 0 <= g && g < n_groups;
+  requires \pointer(rhs_all, 2 * n_cells * n_groups, read) && \pointer(cell_volumes, n_cells, read)
+        && \pointer(cell_mat_id, n_cells, read) && \pointer(phi0_cell, n_cells * n_groups, read)
+        && \pointer(b_g, 2 * n_cells, write);
+  ensures (\forall int i; 0 <= i && i < n_cells;
+      b_g[2*i..+2] equals rhs_all[g,i] plus isotropic off-diagonal scatter contribution);
+@*/
+extern "C" __global__ void sp3_group_scatter_rhs_f64(
+    int n_cells,
+    int n_groups,
+    int g,
+    const double* __restrict__ rhs_all,
+    const double* __restrict__ cell_volumes,
+    const int* __restrict__ cell_mat_id,
+    const int* __restrict__ mat_indptr,
+    const int* __restrict__ mat_other,
+    const double* __restrict__ mat_vals,
+    const double* __restrict__ phi0_cell,
+    double* __restrict__ b_g) {
+    int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n_cells) {
+        return;
+    }
+    long long off = (static_cast<long long>(g) * n_cells + i) * 2;
+    double r0 = rhs_all[off];
+    double r1 = rhs_all[off + 1];
+    int m = cell_mat_id[i];
+    int row = m * n_groups + g;
+    int rs = mat_indptr[row];
+    int re = mat_indptr[row + 1];
+    double scat = 0.0;
+    const double* p0 = phi0_cell + static_cast<long long>(i) * n_groups;
+    for (int k = rs; k < re; ++k) {
+        scat += mat_vals[k] * p0[mat_other[k]];
+    }
+    if (scat != 0.0) {
+        double q = cell_volumes[i] * scat;
+        r0 += q;
+        r1 += -2.0 * q;
+    }
+    b_g[static_cast<long long>(i) * 2] = r0;
+    b_g[static_cast<long long>(i) * 2 + 1] = r1;
+}
+
+/*@
+  context_everywhere n_cells >= 0 && n_groups > 0 && 0 <= g && g < n_groups;
+  requires \pointer(x_g, 2 * n_cells, read)
+        && \pointer(phi0_cell, n_cells * n_groups, write)
+        && \pointer(x_all, 2 * n_cells * n_groups, write);
+  ensures (\forall int i; 0 <= i && i < n_cells;
+      phi0_cell[i * n_groups + g] and x_all[g,i] updated exclusively by thread i);
+@*/
+extern "C" __global__ void sp3_update_phi0_group_f64(
+    int n_cells,
+    int n_groups,
+    int g,
+    const double* __restrict__ x_g,
+    double* __restrict__ phi0_cell,
+    double* __restrict__ x_all) {
+    int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n_cells) {
+        return;
+    }
+    long long src = static_cast<long long>(i) * 2;
+    double x0 = x_g[src];
+    double x1 = x_g[src + 1];
+    phi0_cell[static_cast<long long>(i) * n_groups + g] = x0 - 2.0 * x1;
+    long long dst = (static_cast<long long>(g) * n_cells + i) * 2;
+    x_all[dst] = x0;
+    x_all[dst + 1] = x1;
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
+        && \pointer(vals, 4 * row_ptr[n_cells], read) && \pointer(diag_inv_f32, 4 * n_cells, read)
+        && \pointer(b, 2 * n_cells, read) && \pointer(x, 2 * n_cells, write)
+        && \pointer(r, 2 * n_cells, write) && \pointer(z, 2 * n_cells, write)
+        && \pointer(p, 2 * n_cells, write) && \pointer(block_partials_bb_rr_rz, 3 * gridDim.x, write);
+  ensures block_partials_bb_rr_rz holds per-block sums for <b,b>, <r,r>, and <r,z>;
+@*/
+extern "C" __global__ void sp3_pcg_init_res_precond_f32_f64(
+    int n_cells,
+    int cold_start,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const double* __restrict__ vals,
+    const float* __restrict__ diag_inv_f32,
+    const double* __restrict__ b,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ p,
+    double* __restrict__ block_partials_bb_rr_rz) {
+    __shared__ double s_bb[256];
+    __shared__ double s_rr[256];
+    __shared__ double s_rz[256];
+    int tid = static_cast<int>(threadIdx.x);
+    int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    int stride = static_cast<int>(gridDim.x * blockDim.x);
+    double local_bb = 0.0;
+    double local_rr = 0.0;
+    double local_rz = 0.0;
+    for (int i = idx; i < n_cells; i += stride) {
+        double b0 = b[2 * i];
+        double b1 = b[2 * i + 1];
+        local_bb += b0 * b0 + b1 * b1;
+        double r0 = b0;
+        double r1 = b1;
+        if (cold_start != 0) {
+            x[2 * i] = 0.0;
+            x[2 * i + 1] = 0.0;
+        } else {
+            int start = row_ptr[i];
+            int end = row_ptr[i + 1];
+            double s0 = 0.0;
+            double s1 = 0.0;
+            for (int k = start; k < end; ++k) {
+                int col = col_idx[k];
+                const double* blk = vals + static_cast<long long>(k) * 4;
+                double x0 = x[2 * col];
+                double x1 = x[2 * col + 1];
+                s0 += blk[0] * x0 + blk[1] * x1;
+                s1 += blk[2] * x0 + blk[3] * x1;
+            }
+            r0 = b0 - s0;
+            r1 = b1 - s1;
+        }
+        r[2 * i] = r0;
+        r[2 * i + 1] = r1;
+
+        long long off = static_cast<long long>(i) * 4;
+        double a00 = static_cast<double>(diag_inv_f32[off]);
+        double a01 = static_cast<double>(diag_inv_f32[off + 1]);
+        double a10 = static_cast<double>(diag_inv_f32[off + 2]);
+        double a11 = static_cast<double>(diag_inv_f32[off + 3]);
+        double z0 = a00 * r0 + a01 * r1;
+        double z1 = a10 * r0 + a11 * r1;
+        z[2 * i] = z0;
+        z[2 * i + 1] = z1;
+        p[2 * i] = z0;
+        p[2 * i + 1] = z1;
+        local_rr += r0 * r0 + r1 * r1;
+        local_rz += r0 * z0 + r1 * z1;
+    }
+    s_bb[tid] = local_bb;
+    s_rr[tid] = local_rr;
+    s_rz[tid] = local_rz;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_bb[tid] += s_bb[tid + s];
+            s_rr[tid] += s_rr[tid + s];
+            s_rz[tid] += s_rz[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        block_partials_bb_rr_rz[blockIdx.x] = s_bb[0];
+        block_partials_bb_rr_rz[gridDim.x + blockIdx.x] = s_rr[0];
+        block_partials_bb_rr_rz[2 * gridDim.x + blockIdx.x] = s_rz[0];
+    }
+}
+
+/*@
+  context_everywhere n_blocks > 0 && blockDim.x == 256;
+  requires \pointer(block_partials_bb_rr_rz, 3 * n_blocks, read) && \pointer(scalars, 8, write);
+  ensures scalars[2] stores squared residual threshold and scalars[7] flags early stop;
+@*/
+extern "C" __global__ void sp3_pcg_init_scalars_tol_f64(
+    int n_blocks,
+    double tol,
+    const double* __restrict__ block_partials_bb_rr_rz,
+    double* __restrict__ scalars) {
+    __shared__ double s_bb[256];
+    __shared__ double s_rr[256];
+    __shared__ double s_rz[256];
+    int tid = static_cast<int>(threadIdx.x);
+    double local_bb = 0.0;
+    double local_rr = 0.0;
+    double local_rz = 0.0;
+    for (int i = tid; i < n_blocks; i += 256) {
+        local_bb += block_partials_bb_rr_rz[i];
+        local_rr += block_partials_bb_rr_rz[n_blocks + i];
+        local_rz += block_partials_bb_rr_rz[2 * n_blocks + i];
+    }
+    s_bb[tid] = local_bb;
+    s_rr[tid] = local_rr;
+    s_rz[tid] = local_rz;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_bb[tid] += s_bb[tid + s];
+            s_rr[tid] += s_rr[tid + s];
+            s_rz[tid] += s_rz[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double bb = s_bb[0];
+        double rr = s_rr[0];
+        double rz = s_rz[0];
+        double bn = sqrt(bb > 0.0 ? bb : 0.0);
+        double thr = tol * bn;
+        if (thr < 1.0e-30) {
+            thr = 1.0e-30;
+        }
+        double tsq = thr * thr;
+        scalars[0] = rr;
+        scalars[1] = rz;
+        scalars[2] = tsq;
+        scalars[3] = 0.0;
+        scalars[4] = 0.0;
+        scalars[5] = 0.0;
+        scalars[6] = 0.0;
+        scalars[7] = (bb <= 0.0 || rr <= tsq || !dev_is_finite(rz) || rz == 0.0) ? 1.0 : 0.0;
+    }
+}
+
+/*@
+  context_everywhere n_blocks > 0 && blockDim.x == 256;
+  requires \pointer(block_partials_rr_rz, 2 * n_blocks, read) && \pointer(scalars, 8, write);
+  ensures scalars[7] == 1.0 when converged below scalars[2] or rz invalid, else scalars[5] == rz_new / rz_prev;
+@*/
+extern "C" __global__ void sp3_pcg_finalize_beta_devtol_f64(
+    int n_blocks,
+    const double* __restrict__ block_partials_rr_rz,
+    double* __restrict__ scalars) {
+    if (scalars[7] != 0.0) {
+        return;
+    }
+    __shared__ double s_rr[256];
+    __shared__ double s_rz[256];
+    int tid = static_cast<int>(threadIdx.x);
+    double local_rr = 0.0;
+    double local_rz = 0.0;
+    for (int i = tid; i < n_blocks; i += 256) {
+        local_rr += block_partials_rr_rz[i];
+        local_rz += block_partials_rr_rz[n_blocks + i];
+    }
+    s_rr[tid] = local_rr;
+    s_rz[tid] = local_rz;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_rr[tid] += s_rr[tid + s];
+            s_rz[tid] += s_rz[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double rr = s_rr[0];
+        double rz_new = s_rz[0];
+        double rz_prev = scalars[1];
+        double tsq = scalars[2];
+        scalars[0] = rr;
+        if (rr <= tsq || !dev_is_finite(rz_new) || rz_prev == 0.0) {
+            scalars[5] = 0.0;
+            scalars[7] = 1.0;
+        } else {
+            scalars[5] = rz_new / rz_prev;
+            scalars[1] = rz_new;
+        }
+    }
+}

@@ -21,9 +21,14 @@ use crate::detect_host_hardware;
 
 #[cfg(feature = "cuda")]
 use atome_cuda::{
-    CudaRuntime, GpuCram16Engine, GpuKernelLibrary, GpuSp3Solver, GpuTelemetrySample, PtxDiskCache,
-    apply_gpu_telemetry_to_metadata, cram_chunk_zones, uniform_positive_flux_seed,
+    CudaRuntime, GpuCram16Engine, GpuKernelLibrary, GpuSp3SessionCache, GpuSp3Solver,
+    GpuTelemetrySample, PtxDiskCache, apply_gpu_telemetry_to_metadata, cram_chunk_zones,
+    uniform_positive_flux_seed,
 };
+
+/// Minimum problem unknown count required to dispatch an eigensolve onto the GPU instead of fast
+/// in-L2 CPU solvers (avoids `PCIe` / kernel-launch overhead on small sub-16k-DoF meshes).
+const GPU_MIN_TOTAL_DOF: usize = 16_384;
 #[cfg(feature = "cuda")]
 use atome_depletion::{CramConfig, CramForm, CramOrder, cram_expm_vec};
 #[cfg(feature = "cuda")]
@@ -34,6 +39,7 @@ use atome_kernel::cast::usize_to_u32;
 pub(crate) struct CudaBackendCtx {
     pub(crate) rt: CudaRuntime,
     pub(crate) lib: GpuKernelLibrary,
+    pub(crate) sp3_cache: GpuSp3SessionCache,
     stage_bytes: usize,
     stage_peak_vram_bytes: usize,
     stage_power_start_w: Option<f64>,
@@ -52,6 +58,7 @@ impl CudaBackendCtx {
         let mut ctx = Self {
             rt,
             lib,
+            sp3_cache: GpuSp3SessionCache::new(),
             stage_bytes: 0,
             stage_peak_vram_bytes: 0,
             stage_power_start_w: None,
@@ -82,6 +89,7 @@ impl CudaBackendCtx {
     }
 
     pub(crate) fn reset_stage(&mut self) {
+        self.sp3_cache.clear();
         self.stage_bytes = 0;
         self.stage_peak_vram_bytes = 0;
         self.stage_start = Instant::now();
@@ -192,6 +200,14 @@ impl ComputeBackend {
         }
     }
 
+    /// Releases cached GPU operator/workspace device allocations between unrelated solves.
+    pub(crate) fn release_sp3_cache(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            ctx.sp3_cache.clear();
+        }
+    }
+
     /// Captures finished GPU stage metrics `(peak_vram_mib, gddr_bw_gbps, energy_joules)` when on CUDA.
     #[cfg_attr(
         not(feature = "cuda"),
@@ -233,6 +249,7 @@ impl ComputeBackend {
         }
         #[cfg(not(feature = "cuda"))]
         let _ = (oracle_dk_pcm, oracle_pin_rel);
+        self.release_sp3_cache();
         write_run_metadata_csv(path, &row).map_err(|e| format!("write run_meta.csv: {e}"))
     }
 
@@ -298,7 +315,16 @@ impl ComputeBackend {
         if let Self::Cuda(ctx) = self {
             let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
             let (sol, bytes) = sp3
-                .solve_eigen_cmfd_gpu(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess)
+                .solve_eigen_cmfd_gpu_cached(
+                    mesh,
+                    xs,
+                    op,
+                    eigen_cfg,
+                    cmfd_cfg,
+                    tol,
+                    guess,
+                    &mut ctx.sp3_cache,
+                )
                 .map_err(|e| format!("gpu eigen cmfd: {e:?}"))?;
             ctx.record_bytes(bytes);
             return Ok(sol);
@@ -326,7 +352,10 @@ impl ComputeBackend {
         guess: Option<(&FluxVec, f64)>,
         spatial_block: usize,
     ) -> Result<(f64, FluxVec, usize), String> {
-        if self.is_cuda() && op.n_cells >= 512 && op.mode == TransportMode::TransportSp3 {
+        if self.is_cuda()
+            && op.total_dof() >= GPU_MIN_TOTAL_DOF
+            && op.mode == TransportMode::TransportSp3
+        {
             let cmfd_cfg = CmfdConfig {
                 spatial_block: spatial_block.max(1),
                 ..CmfdConfig::default()
@@ -362,7 +391,17 @@ impl ComputeBackend {
         if let Self::Cuda(ctx) = self {
             let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
             let (sol, bytes) = sp3
-                .solve_adjoint_cmfd_gpu(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess)
+                .solve_adjoint_cmfd_gpu_cached(
+                    mesh,
+                    xs,
+                    op,
+                    eigen_cfg,
+                    cmfd_cfg,
+                    tol,
+                    keff_fwd,
+                    guess,
+                    &mut ctx.sp3_cache,
+                )
                 .map_err(|e| format!("gpu adjoint cmfd: {e:?}"))?;
             ctx.record_bytes(bytes);
             return Ok(sol);
@@ -372,7 +411,7 @@ impl ComputeBackend {
     }
 
     /// Solves discrete adjoint criticality on `op`, automatically upgrading to `1G-odCMFD` on CUDA
-    /// for medium/large meshes (`op.n_cells >= 512` and `TransportSp3`).
+    /// for medium/large meshes (`op.total_dof() >= GPU_MIN_TOTAL_DOF` and `TransportSp3`).
     ///
     /// # Errors
     /// Returns an error string if adjoint solver fails.
@@ -390,7 +429,10 @@ impl ComputeBackend {
         tol: &EigenTol,
         spatial_block: usize,
     ) -> Result<(f64, FluxVec, usize), String> {
-        if self.is_cuda() && op.n_cells >= 512 && op.mode == TransportMode::TransportSp3 {
+        if self.is_cuda()
+            && op.total_dof() >= GPU_MIN_TOTAL_DOF
+            && op.mode == TransportMode::TransportSp3
+        {
             let cmfd_cfg = CmfdConfig {
                 spatial_block: spatial_block.max(1),
                 ..CmfdConfig::default()
@@ -417,6 +459,7 @@ impl ComputeBackend {
         #[cfg(feature = "cuda")]
         if let Self::Cuda(ctx) = self
             && op.mode == TransportMode::TransportSp3
+            && op.total_dof() >= GPU_MIN_TOTAL_DOF
         {
             let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
             let init = guess.map(|(f, k)| (f.0.as_slice(), k));
@@ -446,6 +489,7 @@ impl ComputeBackend {
         #[cfg(feature = "cuda")]
         if let Self::Cuda(ctx) = self
             && op.mode == TransportMode::TransportSp3
+            && op.total_dof() >= GPU_MIN_TOTAL_DOF
         {
             let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
             let seed = keff_fwd.map(|k| (uniform_positive_flux_seed(op.mode, op.total_dof()), k));

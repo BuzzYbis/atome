@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
+  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="417.00" y="28" text-anchor="middle" font-size="22.0" font-weight="700">21-SCP Control Rod Bank Integral Reactivity Worth</text>
+    <line x1="101.00" y1="46.00" x2="101.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="101.00" y1="428.00" x2="101.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="101.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="227.40" y1="46.00" x2="227.40" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="227.40" y1="428.00" x2="227.40" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="227.40" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="353.80" y1="46.00" x2="353.80" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="353.80" y1="428.00" x2="353.80" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="353.80" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">40</text>
+    <line x1="480.20" y1="46.00" x2="480.20" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="480.20" y1="428.00" x2="480.20" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="480.20" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">60</text>
+    <line x1="606.60" y1="46.00" x2="606.60" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="606.60" y1="428.00" x2="606.60" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="606.60" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">80</text>
+    <line x1="733.00" y1="46.00" x2="733.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="733.00" y1="428.00" x2="733.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="733.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
+    <line x1="101.00" y1="405.43" x2="733.00" y2="405.43" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="405.43" x2="101.00" y2="405.43" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="405.43" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-3000</text>
+    <line x1="101.00" y1="348.42" x2="733.00" y2="348.42" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="348.42" x2="101.00" y2="348.42" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="348.42" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-2500</text>
+    <line x1="101.00" y1="291.40" x2="733.00" y2="291.40" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="291.40" x2="101.00" y2="291.40" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="291.40" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-2000</text>
+    <line x1="101.00" y1="234.39" x2="733.00" y2="234.39" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="234.39" x2="101.00" y2="234.39" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="234.39" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-1500</text>
+    <line x1="101.00" y1="177.38" x2="733.00" y2="177.38" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="177.38" x2="101.00" y2="177.38" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="177.38" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-1000</text>
+    <line x1="101.00" y1="120.37" x2="733.00" y2="120.37" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="120.37" x2="101.00" y2="120.37" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="120.37" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-500</text>
+    <line x1="101.00" y1="63.36" x2="733.00" y2="63.36" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="63.36" x2="101.00" y2="63.36" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="63.36" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <polygon points="101.00,428.00 101.00,63.36 164.20,79.88 227.40,107.14 290.60,144.84 353.80,190.79 417.00,241.29 480.20,291.59 543.40,336.68 606.60,372.47 669.80,396.92 733.00,410.64 733.00,428.00" fill="#1d4ed8" fill-opacity="0.09" stroke="none"/>
+    <polyline points="101.00,63.36 164.20,79.88 227.40,107.14 290.60,144.84 353.80,190.79 417.00,241.29 480.20,291.59 543.40,336.68 606.60,372.47 669.80,396.92 733.00,410.64" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="101.00" y="46.00" width="632.00" height="382.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <circle cx="101.00" cy="63.36" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="164.20" cy="79.88" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="227.40" cy="107.14" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="290.60" cy="144.84" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="353.80" cy="190.79" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="417.00" cy="241.29" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="480.20" cy="291.59" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="543.40" cy="336.68" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="606.60" cy="372.47" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="669.80" cy="396.92" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="733.00" cy="410.64" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <text x="417.00" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Bank Insertion [%]</text>
+    <text x="26.32" y="237.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.32 237.00)">Δρ [pcm]</text>
+  </g>
+</svg>

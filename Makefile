@@ -209,7 +209,7 @@ docs: ## Compile ATOME-SPEC-01/02, ATOME-REPORT-01, ATOME-REPORT-01-GPU & ATOME-
 	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"
 	typst compile "$(DOCS_DIR)/main_guide.typ" "$(EXPORT_DIR)/main_guide.pdf"
 
-docs-gpu: ## Compile export/main_result_gpu.pdf from docs/results_gpu/{m8a_bench,g4,h100}
+docs-gpu: ## Compile export/main_result_gpu.pdf from docs/results_gpu/{m8a_bench,l4,a100,g4,h100}
 	mkdir -p "$(EXPORT_DIR)"
 	typst compile "$(DOCS_DIR)/main_result_gpu.typ" "$(EXPORT_DIR)/main_result_gpu.pdf"
 
@@ -300,7 +300,7 @@ m8b-bench: ## Run M8b GPU SP3 CMFD + batched CRAM-16 + full-core Tier 2b TH into
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_OUT_DIR)/m8b_bench" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
 
-report-assets-gpu: ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=l4|g4|h100 GPU_PRECISION=ultra)
+report-assets-gpu: ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=l4|a100|g4|h100 GPU_PRECISION=ultra)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
 	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- report-assets-gpu "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" $(if $(ORACLE_DIR),--oracle-dir "$(ABS_ORACLE_DIR)",) --ptx-cache "$(ABS_PTX_CACHE_DIR)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(GPU_PRECISION_ARGS)
 
@@ -317,7 +317,7 @@ bootstrap-dry-run: ## Preview Linux x86_64 Blackwell bootstrap script (optional 
 bootstrap: ## Run Linux x86_64 Blackwell bootstrap script (optional BOOTSTRAP_FLAGS="--with-service-a --verify")
 	"$(ROOT_DIR)/scripts/blackwell_bootstrap.sh" $(BOOTSTRAP_FLAGS)
 
-colab-dry-run: ## Preview one-shot Colab GPU runner script (GPU_SLOT=l4|g4|h100 GPU_PRECISION=ultra)
+colab-dry-run: ## Preview one-shot Colab GPU runner script (GPU_SLOT=l4|a100|g4|h100 GPU_PRECISION=ultra)
 	"$(ROOT_DIR)/scripts/colab" "$(GPU_SLOT)" --precision "$(GPU_PRECISION)" --dry-run
 
 colab-jeff33-dry-run: ## Preview zero-Python Colab High-RAM CPU JEFF-3.3 ECCO-33 + OpenMC pipeline

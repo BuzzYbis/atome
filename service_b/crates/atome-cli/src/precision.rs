@@ -856,7 +856,7 @@ pub(crate) fn write_precision_config_csv(path: &Path, prec: &SimPrecision) -> Re
         (
             "m5_th_rz",
             format!(
-                "({}+{}+{})x{}_shells({},{})",
+                "({}+{}+{})x{}_shells({}+{})",
                 prec.th_rings.0,
                 prec.th_rings.1,
                 prec.th_rings.2,
@@ -898,14 +898,14 @@ pub(crate) fn write_precision_config_csv(path: &Path, prec: &SimPrecision) -> Re
         (
             "m8a_subchannel",
             format!(
-                "nhot={} nz={} shells({},{})",
+                "nhot={} nz={} shells({}+{})",
                 prec.m8a_nhot, prec.m8a_nz, prec.m8a_pin_shells.0, prec.m8a_pin_shells.1
             ),
         ),
         (
             "m8b_gpu",
             format!(
-                "{}x{} cram={} th_nz={} shells({},{}) full117k={}",
+                "{}x{} cram={} th_nz={} shells({}+{}) full117k={}",
                 subdiv_label(prec.m8b_subdiv),
                 prec.m8b_nz,
                 prec.m8b_cram_zones,
@@ -918,7 +918,8 @@ pub(crate) fn write_precision_config_csv(path: &Path, prec: &SimPrecision) -> Re
     ];
     writeln!(f, "parameter,value").map_err(|e| format!("write precision hdr: {e}"))?;
     for (k, v) in rows {
-        writeln!(f, "{k},{v}").map_err(|e| format!("write precision row: {e}"))?;
+        writeln!(f, "{k},\"{}\"", v.replace('"', "\"\""))
+            .map_err(|e| format!("write precision row: {e}"))?;
     }
     Ok(())
 }
@@ -988,5 +989,42 @@ mod tests {
         assert_eq!(prec.m8a_nhot, 19);
         assert_eq!(prec.m8b_cram_zones, 4096);
         assert!((prec.eigen_tol.k_tol - 1.0e-13).abs() < 1.0e-18);
+    }
+
+    #[test]
+    fn precision_config_csv_is_valid_two_column_csv() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("atome_prec_csv_{}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+        for tier in [
+            PrecisionTier::Fast,
+            PrecisionTier::Standard,
+            PrecisionTier::Fine,
+            PrecisionTier::Ultra,
+            PrecisionTier::Extreme,
+        ] {
+            let p = dir.join(format!("{}.csv", tier.as_str()));
+            let prec = SimPrecision::from_tier(tier);
+            write_precision_config_csv(&p, &prec)?;
+            let text = fs::read_to_string(&p).map_err(|e| format!("read: {e}"))?;
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some("parameter,value"));
+            for line in lines {
+                let (key, val) = line
+                    .split_once(',')
+                    .ok_or_else(|| format!("missing delimiter in '{line}'"))?;
+                assert!(!key.is_empty() && !key.contains(','));
+                assert!(
+                    val.starts_with('"') && val.ends_with('"'),
+                    "value column must be RFC-4180 quoted in '{line}'"
+                );
+                let inner = &val[1..val.len() - 1];
+                assert!(
+                    !inner.contains(','),
+                    "unexpected comma in precision value '{line}'"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
