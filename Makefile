@@ -319,7 +319,7 @@ m8b-bench: ## Run M8b GPU SP3 CMFD + batched CRAM-16 + full-core Tier 2b TH into
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_OUT_DIR)/m8b_bench" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
 
-report-assets-gpu: ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=l4|a100|g4|h100 GPU_PRECISION=ultra)
+report-assets-gpu: ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=t4|l4|a100|g4|h100 GPU_PRECISION=ultra; standard on t4)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
 	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- report-assets-gpu "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" $(if $(ORACLE_DIR),--oracle-dir "$(ABS_ORACLE_DIR)",) --ptx-cache "$(ABS_PTX_CACHE_DIR)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(GPU_PRECISION_ARGS)
 
@@ -336,7 +336,7 @@ bootstrap-dry-run: ## Preview Linux x86_64 Blackwell bootstrap script (optional 
 bootstrap: ## Run Linux x86_64 Blackwell bootstrap script (optional BOOTSTRAP_FLAGS="--with-service-a --verify")
 	"$(ROOT_DIR)/scripts/blackwell_bootstrap.sh" $(BOOTSTRAP_FLAGS)
 
-colab-dry-run: ## Preview one-shot Colab GPU runner script (GPU_SLOT=l4|a100|g4|h100 GPU_PRECISION=ultra)
+colab-dry-run: ## Preview one-shot Colab GPU runner script (GPU_SLOT=t4|l4|a100|g4|h100 GPU_PRECISION=ultra)
 	"$(ROOT_DIR)/scripts/colab" "$(GPU_SLOT)" --precision "$(GPU_PRECISION)" --dry-run
 
 colab-jeff33-dry-run: ## Preview zero-Python Colab High-RAM CPU JEFF-3.3 ECCO-33 + OpenMC pipeline
@@ -475,7 +475,7 @@ profile-gpu: ## Run GPU micro-benchmarks & 33G CMFD stage breakdown into $(GPU_B
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_BENCH_DIR)/$(GPU_SLOT)/$(GPU_BENCH_LABEL)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- profile-gpu "$(ABS_GPU_BENCH_DIR)/$(GPU_SLOT)/$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(if $(GPU_BENCH_COMPARE),--compare "$(abspath $(GPU_BENCH_COMPARE))",)
 
-gpu-bench: ## Run scripts/gpu_bench micro-kernel harness (GPU_SLOT=auto|l4|a100|g4|h100 GPU_BENCH_LABEL=latest)
+gpu-bench: ## Run scripts/gpu_bench micro-kernel harness (GPU_SLOT=auto|t4|l4|a100|g4|h100 GPU_BENCH_LABEL=latest)
 	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode micro --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" $(if $(GPU_BENCH_COMPARE),--compare "$(GPU_BENCH_COMPARE)",)
 
 gpu-bench-dry-run: ## Preview scripts/gpu_bench command sequence without executing

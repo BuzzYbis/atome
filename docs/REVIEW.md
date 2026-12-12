@@ -1681,6 +1681,13 @@ make report-assets-gpu GPU_SLOT=a100 GPU_PRECISION=standard     # against the 23
 
 Expected: no device Wielandt fallback in the coupled HFP TH stage, and less host time in the `other` column of both `spx-bench` GPU lines.
 
+**On a T4 (the only Colab GPU available as of 2026-12-12).** `t4` is now a GPU slot: compute capability 7.5 auto-detects as `t4` in `scripts/gpu_bench` (so `make cuda-test-gpu` runs) and in `scripts/colab`, with `turing` as an alias. The kernels need nothing beyond plain CUDA C (no warp intrinsics, atomics or inline PTX; at most 6 KB of shared memory and 256 threads per block), and NVRTC compiles them for the device's own `compute_75`. The T4 has 16 GB and runs FP64 at 1/32 of its FP32 rate, so it validates the GPU tests and the CPU-oracle gates; its timings are not representative and do not replace the A100/H100 rows. `scripts/colab t4` defaults to `--precision standard`, and results land in `docs/results_gpu/t4` (the benchmark report's four slot columns do not include it).
+
+```sh
+make bootstrap && make cuda-test-gpu                 # GPU test suite, log in export/gpu_bench/t4/tests/
+scripts/colab t4                                     # tests, oracle, standard-tier report -> export/atome_gpu_t4.tar.gz
+```
+
 ## 20. M8c Start (Design Note, `C19`–`C20`, Phase 1 CPU Ensemble)
 
 The design is [M8C_DESIGN.md](M8C_DESIGN.md): an ensemble of one core with perturbed inputs, run first as independent single-core solves (Phase 1, the exact oracle) and then as warp-batched `[group][cell][comp][replica]` kernels (Phase 2). No GPU was available, so this start covers what the CPU can carry: the two missing proof obligations and the Phase 1 driver.

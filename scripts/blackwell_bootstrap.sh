@@ -140,10 +140,12 @@ if command -v nvidia-smi >/dev/null 2>&1; then
     [[ -z "${gpu_cc}" ]] && continue
     if [[ "${gpu_cc}" == "8.0" || "${gpu_cc}" == "8.9" || "${gpu_cc}" == "9.0" ]]; then
       echo "[atome-bootstrap] ${gpu_name} (${gpu_cc}): non-Blackwell GPU detected cleanly (targeting sm_${gpu_cc//./})."
+    elif [[ "${gpu_cc}" == "7.5" ]]; then
+      echo "[atome-bootstrap] ${gpu_name} (${gpu_cc}): T4 validation slot (targeting sm_75; 16 GB, FP64 at 1/32 of FP32: tests and oracle gates run, timings are not representative)."
     elif [[ "${gpu_cc%%.*}" != "12" ]]; then
-      echo "WARNING:${gpu_name} has compute capability ${gpu_cc}; primary targets are A100 (8.0), L4 (8.9), H100 (9.0), and Blackwell RTX (12.0)." >&2
+      echo "WARNING:${gpu_name} has compute capability ${gpu_cc}; supported slots are T4 (7.5, validation), A100 (8.0), L4 (8.9), H100 (9.0), and Blackwell RTX (12.0)." >&2
     fi
-    if [[ -n "${gpu_drv}" ]] && ! version_ge "${gpu_drv}" "570"; then
+    if [[ "${gpu_cc%%.*}" == "12" && -n "${gpu_drv}" ]] && ! version_ge "${gpu_drv}" "570"; then
       echo "WARNING:${gpu_name} driver ${gpu_drv} < 570 does not support Blackwell; upgrade the NVIDIA driver." >&2
     fi
     if [[ "${gpu_ecc}" == "Disabled" ]]; then
@@ -198,11 +200,13 @@ cat <<EOF
   # Portable Linux CPU (Colab High-RAM CPU / JEFF-3.3 Service A + Service B, no macOS/CUDA):
   (cd "${ROOT_DIR}/service_b" && cargo build --release -p atome-cli --no-default-features --locked)
 
-  # Ampere A100 (sm_80) / Ada L4 (sm_89) / Blackwell G4 (sm_120) / Hopper H100 (sm_90) GPU (--features cuda isolated in atome-cuda):
+  # Turing T4 (sm_75, validation) / Ampere A100 (sm_80) / Ada L4 (sm_89) / Blackwell G4 (sm_120) / Hopper H100 (sm_90) GPU (--features cuda isolated in atome-cuda):
   (cd "${ROOT_DIR}/service_b" && cargo build --release -p atome-cli --no-default-features --features cuda --locked)
   make -C "${ROOT_DIR}" cuda-probe
   make -C "${ROOT_DIR}" cuda-verify-oracle
   make -C "${ROOT_DIR}" m8b-bench FAST=1
+  make -C "${ROOT_DIR}" cuda-test-gpu
+  make -C "${ROOT_DIR}" report-assets-gpu GPU_SLOT=t4 GPU_PRECISION=standard
   make -C "${ROOT_DIR}" report-gpu GPU_SLOT=a100 FULL_117K=1
   make -C "${ROOT_DIR}" report-gpu GPU_SLOT=g4 FULL_117K=1
   make -C "${ROOT_DIR}" report-gpu GPU_SLOT=h100 FULL_117K=1

@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# One-command self-contained Google Colab GPU runner for Atome (L4 / A100 / G4 Blackwell / H100).
+# One-command self-contained Google Colab GPU runner for Atome (T4 / L4 / A100 / G4 Blackwell / H100).
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/colab <l4|a100|g4|h100|auto> [options]
+  scripts/colab <t4|l4|a100|g4|h100|auto> [options]
 
 Arguments:
-  l4|a100|g4|h100|auto   Target GPU slot (aliases: ada->l4, ampere->a100, blackwell->g4, hopper->h100)
+  t4|l4|a100|g4|h100|auto   Target GPU slot (aliases: turing->t4, ada->l4, ampere->a100,
+                            blackwell->g4, hopper->h100). The T4 (sm_75, 16 GB, FP64 at 1/32 of
+                            FP32) is a validation slot: same tests and oracle gates, slower.
 
 Options:
-  --precision <tier>   fast | standard | fine | ultra | extreme (default: ultra)
+  --precision <tier>   fast | standard | fine | ultra | extreme (default: ultra; standard on t4)
   --mode <mode>        full (M0-M8b suite + M8b) | m8b-only (default: full)
   --bundle <dir>       Optional external Schema v1.5 NuclearDataBundle directory
   --refresh-oracle     Force regeneration of export/cpu_oracle fixtures
@@ -31,6 +33,7 @@ fi
 
 GPU_RAW=""
 PRECISION="ultra"
+PRECISION_SET=0
 MODE="full"
 BUNDLE_DIR=""
 REFRESH_ORACLE=0
@@ -48,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --precision)
       [[ $# -ge 2 ]] || { echo "error: --precision requires a value" >&2; exit 2; }
       PRECISION="$2"
+      PRECISION_SET=1
       shift 2
       ;;
     --mode)
@@ -103,13 +107,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
+  t4|turing) GPU_PARAM="t4" ;;
   l4|ada) GPU_PARAM="l4" ;;
   a100|ampere) GPU_PARAM="a100" ;;
   g4|blackwell|rtx) GPU_PARAM="g4" ;;
   h100|hopper) GPU_PARAM="h100" ;;
   auto) GPU_PARAM="auto" ;;
   *)
-    echo "error: invalid GPU parameter '${GPU_RAW}' (expected l4 | a100 | g4 | h100 | auto)" >&2
+    echo "error: invalid GPU parameter '${GPU_RAW}' (expected t4 | l4 | a100 | g4 | h100 | auto)" >&2
     exit 2
     ;;
 esac
@@ -181,6 +186,7 @@ resolve_slot_from_cc() {
     9.*) echo "h100" ;;
     8.9) echo "l4" ;;
     8.0) echo "a100" ;;
+    7.5) echo "t4" ;;
     *) return 1 ;;
   esac
 }
@@ -188,7 +194,7 @@ resolve_slot_from_cc() {
 if [[ "${GPU_PARAM}" == "auto" ]]; then
   if [[ -n "${DETECTED_CC}" ]]; then
     if ! GPU_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
-      echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass l4|a100|g4|h100 explicitly with --allow-mismatch" >&2
+      echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass t4|l4|a100|g4|h100 explicitly with --allow-mismatch" >&2
       exit 1
     fi
   elif [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -206,6 +212,13 @@ else
       exit 1
     fi
   fi
+fi
+
+# The T4 has 16 GB and FP64 at 1/32 of FP32: default it to the standard tier, which fits and
+# keeps the full run to minutes (an explicit --precision still wins).
+if [[ "${GPU_SLOT}" == "t4" && "${PRECISION_SET}" -eq 0 ]]; then
+  PRECISION="standard"
+  echo "[atome-colab] t4: defaulting to --precision standard (pass --precision to override)"
 fi
 
 echo "[atome-colab] repo=${ROOT_DIR}"

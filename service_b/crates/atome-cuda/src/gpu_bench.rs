@@ -729,6 +729,10 @@ mod tests {
             lookup_known_peak_bw_gbps("NVIDIA H100 80GB HBM3 SXM", GpuArch { major: 9, minor: 0 }),
             Some(3350.0)
         );
+        assert_eq!(
+            lookup_known_peak_bw_gbps("Tesla T4", GpuArch { major: 7, minor: 5 }),
+            Some(320.0)
+        );
     }
 
     #[test]

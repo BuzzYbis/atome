@@ -6,10 +6,10 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/gpu_bench [auto|l4|a100|g4|h100] [options]
+  scripts/gpu_bench [auto|t4|l4|a100|g4|h100] [options]
 
 Arguments:
-  auto|l4|a100|g4|h100   Target GPU slot (default: auto via nvidia-smi)
+  auto|t4|l4|a100|g4|h100   Target GPU slot (default: auto via nvidia-smi)
 
 Options:
   --mode <mode>          micro (default) | timeline (nsys) | counters (ncu) |
@@ -134,12 +134,13 @@ done
 
 case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
   auto) GPU_PARAM="auto" ;;
+  t4|turing) GPU_PARAM="t4" ;;
   l4|ada) GPU_PARAM="l4" ;;
   a100|ampere) GPU_PARAM="a100" ;;
   g4|blackwell|rtx) GPU_PARAM="g4" ;;
   h100|hopper) GPU_PARAM="h100" ;;
   *)
-    echo "error: invalid GPU parameter '${GPU_RAW}' (expected auto | l4 | a100 | g4 | h100)" >&2
+    echo "error: invalid GPU parameter '${GPU_RAW}' (expected auto | t4 | l4 | a100 | g4 | h100)" >&2
     exit 2
     ;;
 esac
@@ -201,6 +202,7 @@ resolve_slot_from_cc() {
     9.*) echo "h100" ;;
     8.9) echo "l4" ;;
     8.0) echo "a100" ;;
+    7.5) echo "t4" ;;
     *) return 1 ;;
   esac
 }
@@ -208,7 +210,7 @@ resolve_slot_from_cc() {
 if [[ "${GPU_PARAM}" == "auto" ]]; then
   if [[ -n "${DETECTED_CC}" ]]; then
     if ! GPU_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
-      echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass l4|a100|g4|h100 explicitly" >&2
+      echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass t4|l4|a100|g4|h100 explicitly" >&2
       exit 1
     fi
   elif [[ "${DRY_RUN}" -eq 1 ]]; then
