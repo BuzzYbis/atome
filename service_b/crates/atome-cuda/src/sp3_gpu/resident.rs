@@ -11,15 +11,17 @@
 
 use std::sync::Arc;
 
-use atome_data::SolverErr;
+use atome_data::{EigenTol, FluxVec, SolverErr};
 use atome_kernel::launch::{checked_extent2, i32_count, i64_count, reduce_launch_grid};
 use atome_neutronics::{
-    CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSystem, HostRestrict,
-    MultiGroupOperator, ResidentCmfdBackend, ResidentTables, coarse_eigen_iterate,
+    CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSystem, EigenConfig, EigenSolution,
+    HostRestrict, MultiGroupOperator, ResidentCmfdBackend, ResidentTables, coarse_eigen_iterate,
+    wielandt_solve,
 };
 use cudarc::driver::{CudaSlice, CudaStream};
 
 use super::coarse::{DeviceCoarseBuffers, DeviceCoarseLinAlg};
+use super::wielandt::GpuWielandt;
 use super::{GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS, gpu_device_coarse_enabled};
 use crate::kernels::GpuKernelLibrary;
 use crate::launch::CheckedLaunch;
@@ -46,6 +48,10 @@ pub struct ResidentGpuStats {
     pub coarse_inner_iters: usize,
     /// Device coarse solves that broke down (the cycle skipped its prolongation).
     pub coarse_failed: usize,
+    /// Stalled solves finished by the device Wielandt solve instead of the CPU fallback.
+    pub wielandt_fallbacks: usize,
+    /// Time in those device Wielandt fallbacks `[ns]`.
+    pub fallback_ns: u64,
     /// Bytes moved between host and device after setup.
     pub bytes_moved: usize,
 }
@@ -361,6 +367,8 @@ fn device_residual_sq(
 /// Device-resident [`ResidentCmfdBackend`] (`--features cuda`).
 pub struct GpuResidentCmfd<'a> {
     sp3: GpuSp3Solver<'a>,
+    rt: &'a crate::context::CudaRuntime,
+    op: &'a MultiGroupOperator,
     lib: &'a GpuKernelLibrary,
     stream: Arc<CudaStream>,
     cache: &'a mut GpuSp3SessionCache,
@@ -396,7 +404,7 @@ impl<'a> GpuResidentCmfd<'a> {
         rt: &'a crate::context::CudaRuntime,
         lib: &'a GpuKernelLibrary,
         cache: &'a mut GpuSp3SessionCache,
-        op: &MultiGroupOperator,
+        op: &'a MultiGroupOperator,
         tables: &ResidentTables<'_>,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, SolverErr> {
@@ -423,6 +431,8 @@ impl<'a> GpuResidentCmfd<'a> {
         let n_faces = c.n_cif + c.n_bnd;
         let me = Self {
             sp3: GpuSp3Solver::new(rt, lib),
+            rt,
+            op,
             lib,
             phi: alloc(c.total, "phi")?,
             q: alloc(c.total, "q")?,
@@ -986,6 +996,43 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
 
     fn offers_coarse_eigen(&self) -> bool {
         self.device_coarse
+    }
+
+    fn wielandt_fallback(
+        &mut self,
+        cfg: &EigenConfig,
+        tol: &EigenTol,
+        guess: (&FluxVec, f64),
+        keff_fwd: Option<f64>,
+    ) -> Result<Option<EigenSolution>, SolverErr> {
+        if !super::gpu_wielandt_enabled() {
+            return Ok(None);
+        }
+        let t0 = std::time::Instant::now();
+        // The session already holds this operator and direction. Any device failure (memory, a
+        // breakdown) hands the solve back to the driver's CPU fallback, never failing it here.
+        let Ok(mut dev) = GpuWielandt::in_prepared_session(
+            self.rt,
+            self.lib,
+            &mut *self.cache,
+            self.op,
+            self.adjoint,
+            cfg,
+        ) else {
+            return Ok(None);
+        };
+        let out = wielandt_solve(&mut dev, cfg, self.adjoint, tol, Some(guess), keff_fwd);
+        let bytes = dev.stats.bytes_moved;
+        drop(dev);
+        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(bytes);
+        self.stats.fallback_ns = self.stats.fallback_ns.saturating_add(elapsed_ns(t0));
+        match out {
+            Ok((sol, _)) => {
+                self.stats.wielandt_fallbacks += 1;
+                Ok(Some(sol))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     fn coarse_eigen(

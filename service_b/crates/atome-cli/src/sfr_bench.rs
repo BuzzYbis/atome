@@ -2299,16 +2299,18 @@ fn log_spx_stage(msg: &str, t_start: Instant) {
     let g = crate::backend::take_gpu_eigen_stats();
     if g.solves > 0 {
         println!(
-            "[spx_bench]   gpu: {} CMFD solves ({} resident), {} cycles, {} sweeps, {} coarse breakdowns | setup {:.2}s restrict {:.2}s sweeps {:.2}s coarse {:.2}s other {:.2}s",
+            "[spx_bench]   gpu: {} CMFD solves ({} resident), {} cycles, {} sweeps, {} coarse breakdowns, {} device Wielandt fallbacks | setup {:.2}s restrict {:.2}s sweeps {:.2}s coarse {:.2}s fallback {:.2}s other {:.2}s",
             g.solves,
             g.resident,
             g.cycles,
             g.sweeps,
             g.coarse_failed,
+            g.fallbacks,
             g.setup_s,
             g.restrict_s,
             g.sweep_s,
             g.coarse_s,
+            g.fallback_s,
             g.other_s()
         );
     }

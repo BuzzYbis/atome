@@ -39,7 +39,7 @@ use super::{
     collapse_cell_xs_into, fine_eigen_residual_ws, step_deltas, validate_cmfd_inputs,
     validate_eigen_tol, wielandt_fallback_solution,
 };
-use crate::eigen::{EigenConfig, EigenSolution, MultiGroupOperator};
+use crate::eigen::{EigenConfig, EigenSolution, EigenSolverKind, MultiGroupOperator};
 use crate::krylov::{dot, eisenstat_walker_tol, elapsed_ns};
 use crate::sp3::TransportMode;
 
@@ -320,6 +320,25 @@ pub trait ResidentCmfdBackend {
         let _ = (sys, req, phi_out);
         Ok(CoarseOutcome::NotOffered)
     }
+
+    /// Offers to finish a stalled solve itself: the Wielandt solve of `cfg` (direction of the
+    /// backend) from `guess`, which must equal `FvmNeutronicsSolver::solve_eigenvalue_with_guess`
+    /// (forward) or `solve_adjoint_with_guess` with `keff_fwd` (adjoint) within the outer
+    /// tolerances. `None` (the default) lets the driver run that CPU solve.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] only for failures the CPU solve would report as well; a backend that
+    /// cannot run the solve returns `Ok(None)`.
+    fn wielandt_fallback(
+        &mut self,
+        cfg: &EigenConfig,
+        tol: &EigenTol,
+        guess: (&FluxVec, f64),
+        keff_fwd: Option<f64>,
+    ) -> Result<Option<EigenSolution>, SolverErr> {
+        let _ = (cfg, tol, guess, keff_fwd);
+        Ok(None)
+    }
 }
 
 /// CPU [`ResidentCmfdBackend`] in the CPU driver's exact arithmetic (reference for device backends).
@@ -340,6 +359,7 @@ pub struct HostResidentBackend<'a> {
     m_buf: Vec<f64>,
     scratch: Option<HostRestrictScratch>,
     coarse: Option<HostCoarseLinAlg>,
+    generic_fallback: Option<&'a std::sync::atomic::AtomicUsize>,
 }
 
 impl<'a> HostResidentBackend<'a> {
@@ -368,7 +388,22 @@ impl<'a> HostResidentBackend<'a> {
             m_buf: vec![0.0_f64; n],
             scratch: None,
             coarse: None,
+            generic_fallback: None,
         }
+    }
+
+    /// Finishes stalled solves with the generic Wielandt solve on [`HostWielandtLinAlg`] (the
+    /// algorithm the GPU backend runs on the device; bit for bit the CPU fallback) instead of
+    /// letting the driver run it, counting each one in `calls`.
+    ///
+    /// [`HostWielandtLinAlg`]: crate::HostWielandtLinAlg
+    #[must_use]
+    pub fn with_generic_wielandt_fallback(
+        mut self,
+        calls: &'a std::sync::atomic::AtomicUsize,
+    ) -> Self {
+        self.generic_fallback = Some(calls);
+        self
     }
 
     /// Runs the node eigenproblems with the device algorithm on the host ([`HostCoarseLinAlg`],
@@ -612,6 +647,23 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
             None => Ok(CoarseOutcome::NotOffered),
         }
     }
+
+    fn wielandt_fallback(
+        &mut self,
+        cfg: &EigenConfig,
+        tol: &EigenTol,
+        guess: (&FluxVec, f64),
+        keff_fwd: Option<f64>,
+    ) -> Result<Option<EigenSolution>, SolverErr> {
+        let Some(calls) = self.generic_fallback else {
+            return Ok(None);
+        };
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let adjoint = self.dir.is_adjoint();
+        let mut la = crate::HostWielandtLinAlg::new(self.op, adjoint, cfg);
+        let (sol, _) = crate::wielandt_solve(&mut la, cfg, adjoint, tol, Some(guess), keff_fwd)?;
+        Ok(Some(sol))
+    }
 }
 
 /// Node-level multiplicative prolongation ratios of the `1G` aggregated step: exactly the per-cell
@@ -833,6 +885,22 @@ fn resident_fallback<B: ResidentCmfdBackend>(
 ) -> Result<CmfdEigenSolution, SolverErr> {
     let mut best = vec![0.0_f64; p.op.total_dof()];
     backend.download(true, &mut best)?;
+    if eigen_cfg.solver == EigenSolverKind::Wielandt {
+        let t_fb = Instant::now();
+        let guess = FluxVec(best);
+        if let Some(solution) =
+            backend.wielandt_fallback(eigen_cfg, tol, (&guess, st.best_k), p.keff_fwd)?
+        {
+            return Ok(CmfdEigenSolution {
+                solution,
+                cmfd_cycles: st.cmfd_cycles,
+                fine_sweeps: st.fine_sweeps,
+                cmfd_wall_ns: st.cmfd_wall_ns,
+                fine_wall_ns: st.fine_wall_ns.saturating_add(elapsed_ns(t_fb)),
+            });
+        }
+        best = guess.0;
+    }
     wielandt_fallback_solution(
         p.op,
         (p.dir, p.keff_fwd),

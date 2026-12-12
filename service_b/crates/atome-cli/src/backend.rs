@@ -163,8 +163,9 @@ impl CudaBackendCtx {
 
 /// Counters of the GPU CMFD eigensolves since the last [`take_gpu_eigen_stats`]: solves, resident
 /// solves, CMFD cycles, fine sweeps, device coarse breakdowns, then wall, setup, restriction,
-/// sweep and coarse times `[ns]` (the last four from the resident path's stage timers).
-static GPU_EIGEN_COUNTERS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// sweep and coarse times `[ns]` (the last four from the resident path's stage timers), then the
+/// stalled solves finished by the device Wielandt solve and their time `[ns]`.
+static GPU_EIGEN_COUNTERS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// GPU CMFD eigensolve counters taken by [`take_gpu_eigen_stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -189,13 +190,23 @@ pub(crate) struct GpuEigenStats {
     pub sweep_s: f64,
     /// Device coarse eigensolves `[s]`.
     pub coarse_s: f64,
+    /// Stalled solves finished by the device Wielandt solve.
+    pub fallbacks: u64,
+    /// Time in those device Wielandt fallbacks `[s]`.
+    pub fallback_s: f64,
 }
 
 impl GpuEigenStats {
     /// Wall time not covered by the resident stage timers (host tables, driver, fission, deltas).
     #[must_use]
     pub(crate) fn other_s(&self) -> f64 {
-        (self.wall_s - self.setup_s - self.restrict_s - self.sweep_s - self.coarse_s).max(0.0)
+        (self.wall_s
+            - self.setup_s
+            - self.restrict_s
+            - self.sweep_s
+            - self.coarse_s
+            - self.fallback_s)
+            .max(0.0)
     }
 }
 
@@ -214,6 +225,8 @@ pub(crate) fn take_gpu_eigen_stats() -> GpuEigenStats {
         restrict_s: secs(7),
         sweep_s: secs(8),
         coarse_s: secs(9),
+        fallbacks: take(10),
+        fallback_s: secs(11),
     }
 }
 
@@ -235,6 +248,8 @@ fn record_gpu_eigen(sol: &CmfdEigenSolution, wall: Duration, resident: Option<Re
         add(7, r.restrict_ns);
         add(8, r.sweep_ns);
         add(9, r.coarse_ns);
+        add(10, n(r.wielandt_fallbacks));
+        add(11, r.fallback_ns);
     }
 }
 

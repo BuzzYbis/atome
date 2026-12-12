@@ -16,6 +16,8 @@
 //!   primitives).
 //! - The NEM accelerator's 1G eigensolves on the device (`GpuCoarseEigen`): whole NEM solves equal
 //!   to the host-mirror offload bit for bit and to the CPU nodal eigenpair.
+//! - Stalled resident solves finished by the device Wielandt solve on the backend's own session
+//!   (CMFD capped at two cycles): the CPU fallback's eigenpair, forward and adjoint.
 //!
 //! Without a CUDA driver each test prints a skip line and passes, unless `ATOME_REQUIRE_GPU=1`
 //! (`make cuda-test-gpu`), where a skip fails the test.
@@ -1831,5 +1833,78 @@ fn gpu_nem_coarse_offload_matches_host_mirror_bitwise() {
         assert!(host.solved > 0, "{label}: offload unused");
         assert!(dk <= 1.0e-9, "{label}: |dk| {dk:e}");
         assert!(df <= 1.0e-7, "{label}: flux rel L2 {df:e}");
+    }
+}
+
+/// A stalled resident solve (CMFD capped at two cycles) finishes with the device Wielandt solve
+/// on the backend's own session instead of the CPU fallback, and lands on the CPU fallback's
+/// eigenpair: forward and adjoint, with upscatter and a cell-level core.
+#[test]
+fn gpu_resident_wielandt_fallback_matches_cpu_fallback() {
+    let Some(g) = gpu("gpu_resident_wielandt_fallback_matches_cpu_fallback") else {
+        return;
+    };
+    let tol = test_tol();
+    for (label, mesh, xs, op, cfg, ecfg) in small_cores() {
+        let capped = CmfdConfig {
+            max_cycles: 2,
+            allow_wielandt_fallback: true,
+            ..cfg
+        };
+        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &capped, &tol, None).unwrap();
+        let k = cpu.solution.keff;
+        let guess = Some((&cpu.solution.flux, k));
+        let cpu_adj =
+            solve_adjoint_cmfd(&mesh, &xs, &op, &ecfg, &capped, &tol, Some(k), guess).unwrap();
+        let mut cache = GpuSp3SessionCache::new();
+        let mut gst = ResidentGpuStats::default();
+        let (g_ref, op_ref) = (&g, &op);
+        let (cache_ref, gst_ref) = (&mut cache, &mut gst);
+        let dev =
+            solve_eigenvalue_cmfd_resident(&mesh, &xs, &op, &ecfg, &capped, &tol, None, move |t| {
+                GpuResidentCmfd::new(&g_ref.rt, &g_ref.lib, cache_ref, op_ref, t, gst_ref)
+            })
+            .unwrap();
+        let mut gst_adj = ResidentGpuStats::default();
+        let (cache_ref, gst_ref) = (&mut cache, &mut gst_adj);
+        let dev_adj = solve_adjoint_cmfd_resident(
+            &mesh,
+            &xs,
+            &op,
+            &ecfg,
+            &capped,
+            &tol,
+            Some(k),
+            guess,
+            move |t| GpuResidentCmfd::new(&g_ref.rt, &g_ref.lib, cache_ref, op_ref, t, gst_ref),
+        )
+        .unwrap();
+        let dk = (dev.solution.keff - k).abs();
+        let df = flux_rel_l2(&dev.solution.flux.0, &cpu.solution.flux.0);
+        let dk_a = (dev_adj.solution.keff - cpu_adj.solution.keff).abs();
+        let df_a = flux_rel_l2(&dev_adj.solution.flux.0, &cpu_adj.solution.flux.0);
+        eprintln!(
+            "[gpu-test] resident fallback {label}: device fallbacks {}+{} ({:.1} ms) |dk| {dk:.2e} flux {df:.2e} adjoint |dk| {dk_a:.2e} flux {df_a:.2e}",
+            gst.wielandt_fallbacks,
+            gst_adj.wielandt_fallbacks,
+            atome_kernel::cast::u64_to_f64(gst.fallback_ns + gst_adj.fallback_ns) * 1.0e-6
+        );
+        assert_eq!(
+            gst.wielandt_fallbacks, 1,
+            "{label}: forward device fallback"
+        );
+        assert_eq!(
+            gst_adj.wielandt_fallbacks, 1,
+            "{label}: adjoint device fallback"
+        );
+        assert_eq!(dev.cmfd_cycles, 2, "{label}: cycles before the fallback");
+        assert!(
+            dk <= 1.0e-10 && df <= 1.0e-8,
+            "{label}: |dk| {dk:e} flux {df:e}"
+        );
+        assert!(
+            dk_a <= 1.0e-9 && df_a <= 1.0e-7,
+            "{label}: adjoint |dk| {dk_a:e} flux {df_a:e}"
+        );
     }
 }

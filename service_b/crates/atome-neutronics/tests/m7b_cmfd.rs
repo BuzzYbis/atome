@@ -2239,3 +2239,77 @@ fn generic_wielandt_rejects_what_the_cpu_rejects() {
     let got = host_wielandt(&op, &cfg, true, &tol, None, Some(cold.keff * 1.01)).unwrap_err();
     assert_eq!(format!("{got:?}"), format!("{want:?}"));
 }
+
+/// A stalled resident solve finished by the backend with the generic Wielandt solve (what the GPU
+/// backend runs on the device) equals the CPU driver's own Wielandt fallback bit for bit, forward
+/// and adjoint. The CMFD is capped at two cycles so that every solve ends in the fallback.
+#[test]
+fn resident_cmfd_backend_wielandt_fallback_matches_cpu_fallback() {
+    let (tol, eigen_cfg) = resident_test_settings();
+    for (label, mesh, xs, op, cfg) in resident_test_cores() {
+        let capped = CmfdConfig {
+            max_cycles: 2,
+            allow_wielandt_fallback: true,
+            ..cfg
+        };
+        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &capped, &tol, None).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let res =
+            solve_eigenvalue_cmfd_resident(&mesh, &xs, &op, &eigen_cfg, &capped, &tol, None, |t| {
+                Ok(HostResidentBackend::new(&op, t).with_generic_wielandt_fallback(&calls))
+            })
+            .unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "{label}: fallback"
+        );
+        assert_eq!(res.cmfd_cycles, 2, "{label}: cycles");
+        assert_eq!(
+            res.solution.keff.to_bits(),
+            cpu.solution.keff.to_bits(),
+            "{label}: k"
+        );
+        assert_eq!(res.solution.flux.0, cpu.solution.flux.0, "{label}: flux");
+        assert_eq!(
+            res.solution.outer_iters, cpu.solution.outer_iters,
+            "{label}: outers"
+        );
+
+        let k = cpu.solution.keff;
+        let guess = Some((&cpu.solution.flux, k));
+        let cpu_adj =
+            solve_adjoint_cmfd(&mesh, &xs, &op, &eigen_cfg, &capped, &tol, Some(k), guess).unwrap();
+        let calls_adj = std::sync::atomic::AtomicUsize::new(0);
+        let res_adj = solve_adjoint_cmfd_resident(
+            &mesh,
+            &xs,
+            &op,
+            &eigen_cfg,
+            &capped,
+            &tol,
+            Some(k),
+            guess,
+            |t| Ok(HostResidentBackend::new(&op, t).with_generic_wielandt_fallback(&calls_adj)),
+        )
+        .unwrap();
+        assert_eq!(
+            calls_adj.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "{label}: adjoint fallback"
+        );
+        assert_eq!(
+            res_adj.solution.keff.to_bits(),
+            cpu_adj.solution.keff.to_bits(),
+            "{label}: adjoint k"
+        );
+        assert_eq!(
+            res_adj.solution.flux.0, cpu_adj.solution.flux.0,
+            "{label}: adjoint flux"
+        );
+        eprintln!(
+            "[resident fallback {label}] fwd k {:.15} after {} cycles + {} Wielandt outers; adj k {:.15}",
+            res.solution.keff, res.cmfd_cycles, res.solution.outer_iters, res_adj.solution.keff
+        );
+    }
+}

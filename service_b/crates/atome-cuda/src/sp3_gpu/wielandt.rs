@@ -126,6 +126,31 @@ impl<'a> GpuWielandt<'a> {
         adjoint: bool,
         cfg: &atome_neutronics::EigenConfig,
     ) -> Result<Self, SolverErr> {
+        Self::build(rt, lib, cache, op, adjoint, cfg, true)
+    }
+
+    /// [`Self::new`] on a session the caller has already prepared for `op` and `adjoint` (the
+    /// resident CMFD backend's), skipping the BSR value upload and the scatter deduplication.
+    pub(crate) fn in_prepared_session(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        cache: &'a mut GpuSp3SessionCache,
+        op: &'a MultiGroupOperator,
+        adjoint: bool,
+        cfg: &atome_neutronics::EigenConfig,
+    ) -> Result<Self, SolverErr> {
+        Self::build(rt, lib, cache, op, adjoint, cfg, false)
+    }
+
+    fn build(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        cache: &'a mut GpuSp3SessionCache,
+        op: &'a MultiGroupOperator,
+        adjoint: bool,
+        cfg: &atome_neutronics::EigenConfig,
+        prepare: bool,
+    ) -> Result<Self, SolverErr> {
         let t0 = std::time::Instant::now();
         if op.mode != TransportMode::TransportSp3 {
             return Err(SolverErr::InvalidInput(
@@ -154,7 +179,16 @@ impl<'a> GpuWielandt<'a> {
             ));
         }
         let stream = rt.context().default_stream();
-        let mut bytes = cache.prepare_for_multigroup(lib, &stream, op, adjoint)?;
+        let mut bytes = if prepare {
+            cache.prepare_for_multigroup(lib, &stream, op, adjoint)?
+        } else {
+            0
+        };
+        if cache.cached.is_none() || cache.ws.is_none() || cache.cmfd_bufs.is_none() {
+            return Err(SolverErr::InvalidInput(
+                "device Wielandt session is not prepared".to_owned(),
+            ));
+        }
         if cache.dedup.is_none() {
             return Err(SolverErr::InvalidInput(
                 "device Wielandt needs the deduplicated device scatter".to_owned(),
