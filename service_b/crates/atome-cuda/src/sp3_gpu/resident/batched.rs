@@ -3,13 +3,14 @@
 //! [`GpuBatchedResidentCmfd`] implements `atome_neutronics::BatchedResidentBackend` with one
 //! single-lane [`GpuResidentCmfd`] per lane, each with its own session cache (operator, PCG
 //! workspace, sweep buffers). The fine sweep, where the time goes, runs batched: for each group,
-//! every lane's within-group PCG advances in one launch per step for the whole batch
+//! the warm start, right-hand side, PCG start and flux update of every lane take one launch each,
+//! and every lane's within-group PCG advances in one launch per step for the whole batch
 //! (`sp3_*_lanes_*` kernels, lane `blockIdx.y`, buffers addressed through device pointer tables),
-//! and one blocking read per PCG batch returns every lane's convergence state. The lane-batched
-//! kernels share their bodies with the single-lane fused kernels, so each lane's iterates are its
-//! single-lane iterates bit for bit (`emulated_lane_batched_pcg_matches_single_lanes_bitwise`).
-//! Every other operation (restriction, prolongation, deltas, residuals, start-up) is the lane's
-//! own single-lane call.
+//! with one blocking read per PCG batch for every lane's convergence state. The lane-batched
+//! kernels share their bodies with the single-lane kernels, so each lane's iterates are its
+//! single-lane iterates bit for bit (`emulated_lane_batched_*` tests). Every other operation
+//! (restriction, prolongation, deltas, residuals, start-up, the sweep's own prologue and dot
+//! products) is the lane's own single-lane call.
 //!
 //! The lanes share the mesh and therefore the sparsity pattern; the batch pointer tables of the
 //! per-lane vectors are built once, those of the per-group matrices once per group solve.
@@ -29,10 +30,25 @@ use super::{GpuResidentCmfd, Kern, ResidentGpuStats, dev_err, elapsed_ns};
 use crate::kernels::GpuKernelLibrary;
 use crate::sp3_gpu::{GpuSp3SessionCache, PCG_REDUCE_MAX_BLOCKS, WARM_PCG_BATCH_CAP};
 
-/// Stride of a lane's block partials in the batch array (`<x,y>` pairs of up to 512 blocks).
-const PART_STRIDE: usize = 2 * PCG_REDUCE_MAX_BLOCKS;
-/// Per-lane vectors in the vector pointer table: `p`, `ap`, `x`, `r`, `z`.
-const VEC_TABLES: usize = 5;
+/// Stride of a lane's block partials in the batch array (the PCG start's `<b,b>`, `<r,r>`,
+/// `<r,z>` triples of up to 512 blocks).
+const PART_STRIDE: usize = 3 * PCG_REDUCE_MAX_BLOCKS;
+/// Rows of the per-lane pointer table: the PCG vectors, the sweep buffers and the scatter tables.
+const T_P: usize = 0;
+const T_AP: usize = 1;
+const T_X: usize = 2;
+const T_R: usize = 3;
+const T_Z: usize = 4;
+const T_B: usize = 5;
+const T_RHS: usize = 6;
+const T_XALL: usize = 7;
+const T_PHI0: usize = 8;
+const T_VOL: usize = 9;
+const T_MATID: usize = 10;
+const T_INDPTR: usize = 11;
+const T_OTHER: usize = 12;
+const T_MATVALS: usize = 13;
+const VEC_TABLES: usize = 14;
 
 /// Whether sweeps run the lane-batched PCG (`ATOME_GPU_BATCHED_PCG=0`: lane by lane).
 fn batched_pcg_enabled() -> bool {
@@ -63,8 +79,10 @@ pub struct GpuBatchedResidentCmfd<'a> {
     tickets: CudaSlice<i32>,
     /// `[lane]` lanes taking part in the current sweep.
     lane_on: CudaSlice<i32>,
-    /// `[VEC_TABLES][lane]` device addresses of every lane's PCG vectors.
+    /// `[VEC_TABLES][lane]` device addresses of every lane's vectors and tables (`T_*` rows).
     vec_table: CudaSlice<i64>,
+    /// `[lane]` within-group tolerances of the current sweep.
+    tols: CudaSlice<f64>,
     /// `[2][lane]` device addresses of every lane's group matrix and preconditioner.
     mat_table: CudaSlice<i64>,
     /// PCG iterations run by the batched sweeps (all lanes), for the logs.
@@ -120,12 +138,40 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         }
         let mut vec_ptrs = vec![0_i64; VEC_TABLES * n];
         for (l, lane) in lanes.iter().enumerate() {
-            let ws =
-                lane.cache.ws.as_ref().ok_or_else(|| {
-                    SolverErr::InvalidInput("batched lane PCG workspace".to_owned())
-                })?;
-            for (t, v) in [&ws.p, &ws.ap, &ws.x, &ws.r, &ws.z].into_iter().enumerate() {
-                vec_ptrs[slot(table_slot(VEC_TABLES, n, t, l))?] = dptr(v, &stream)?;
+            let missing = |what: &str| SolverErr::InvalidInput(format!("batched lane {what}"));
+            let ws = lane
+                .cache
+                .ws
+                .as_ref()
+                .ok_or_else(|| missing("PCG workspace"))?;
+            let bufs = lane
+                .cache
+                .cmfd_bufs
+                .as_ref()
+                .ok_or_else(|| missing("sweep buffers"))?;
+            let dd = lane
+                .cache
+                .dedup
+                .as_ref()
+                .ok_or_else(|| missing("scatter tables"))?;
+            let rows = [
+                (T_P, dptr(&ws.p, &stream)?),
+                (T_AP, dptr(&ws.ap, &stream)?),
+                (T_X, dptr(&ws.x, &stream)?),
+                (T_R, dptr(&ws.r, &stream)?),
+                (T_Z, dptr(&ws.z, &stream)?),
+                (T_B, dptr(&ws.b, &stream)?),
+                (T_RHS, dptr(&bufs.d_rhs_all, &stream)?),
+                (T_XALL, dptr(&bufs.d_x_all, &stream)?),
+                (T_PHI0, dptr(&bufs.d_phi0_cell, &stream)?),
+                (T_VOL, dptr(&dd.d_cell_volumes, &stream)?),
+                (T_MATID, dptr(&dd.d_cell_mat_id, &stream)?),
+                (T_INDPTR, dptr(&dd.d_mat_indptr, &stream)?),
+                (T_OTHER, dptr(&dd.d_mat_other, &stream)?),
+                (T_MATVALS, dptr(&dd.d_mat_vals, &stream)?),
+            ];
+            for (t, ptr) in rows {
+                vec_ptrs[slot(table_slot(VEC_TABLES, n, t, l))?] = ptr;
             }
         }
         let alloc_f64 =
@@ -146,6 +192,7 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             mat_table: stream
                 .alloc_zeros::<i64>(2 * n)
                 .map_err(|e| dev_err("batched matrix table", e))?,
+            tols: alloc_f64(n, "batched tolerances")?,
             vec_table,
             lanes,
             lib,
@@ -230,8 +277,12 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         self.stream
             .memcpy_htod(&on, &mut self.lane_on)
             .map_err(|e| dev_err("batched lane mask upload", e))?;
+        let tols: Vec<f64> = inner.iter().map(|cfg| cfg.0).collect();
+        self.stream
+            .memcpy_htod(&tols, &mut self.tols)
+            .map_err(|e| dev_err("batched tolerance upload", e))?;
         for g in 0..ng {
-            self.group_lanes(mask, g, inner, max_iters)?;
+            self.group_lanes(mask, g, max_iters)?;
         }
         // Epilogue: `F x` and the sweep's dot products, lane by lane.
         for (l, lane) in self.lanes.iter_mut().enumerate() {
@@ -261,114 +312,195 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         Ok(dots)
     }
 
-    /// The within-group solves of group `g` for every masked lane: each lane's right-hand side,
-    /// matrix and PCG start as in `solve_within_group_device_pcg_f64` (warm), then the batched
-    /// iterations, then each lane's group flux update.
-    fn group_lanes(
-        &mut self,
-        mask: &[bool],
-        g: usize,
-        inner: &[InnerCfg],
-        max_iters: usize,
-    ) -> Result<(), SolverErr> {
+    /// The within-group solves of group `g` for every masked lane, as
+    /// `solve_within_group_device_pcg_f64` (warm) does them one lane at a time: warm start,
+    /// right-hand side and PCG start in one launch each for the batch, the batched iterations,
+    /// then the group flux update in one launch.
+    fn group_lanes(&mut self, mask: &[bool], g: usize, max_iters: usize) -> Result<(), SolverErr> {
         let n = self.lanes.len();
         let mut mat_ptrs = vec![0_i64; 2 * n];
-        let mut grid_red = 1_u32;
         for (l, lane) in self.lanes.iter_mut().enumerate() {
             if !mask[l] {
                 continue;
             }
-            let (nc, ng) = (lane.c.n_cells, lane.c.n_groups);
-            let GpuSp3SessionCache {
-                cached,
-                ws,
-                dedup,
-                cmfd_bufs,
-                ..
-            } = &mut *lane.cache;
-            let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
-                SolverErr::InvalidInput("resident CMFD session buffers".to_owned())
-            })?;
-            let cached = cached
-                .as_mut()
-                .ok_or_else(|| SolverErr::InvalidInput("resident CMFD cached BSR".to_owned()))?;
-            let ws = ws
-                .as_mut()
-                .ok_or_else(|| SolverErr::InvalidInput("resident CMFD PCG workspace".to_owned()))?;
-            let dedup = dedup
-                .as_ref()
-                .ok_or_else(|| SolverErr::InvalidInput("resident CMFD scatter".to_owned()))?;
-            let ndof = 2 * nc;
-            let g_off = g * ndof;
-            lane.stream
-                .memcpy_dtod(&bufs.d_x_all.slice(g_off..g_off + ndof), &mut ws.x)
-                .map_err(|e| dev_err("batched warm x", e))?;
-            lane.sp3.launch_group_scatter_rhs(
-                &lane.stream,
-                nc,
-                ng,
-                g,
-                &bufs.d_rhs_all,
-                dedup,
-                &bufs.d_phi0_cell,
-                &mut ws.b,
-            )?;
+            let cached =
+                lane.cache.cached.as_mut().ok_or_else(|| {
+                    SolverErr::InvalidInput("resident CMFD cached BSR".to_owned())
+                })?;
             let mut moved = 0_usize;
             let bsr = cached.prepare_group(lane.lib, &lane.stream, g, &mut moved)?;
-            grid_red = lane.sp3.launch_init_res_precond_tol_async(
-                &lane.stream,
-                nc,
-                false,
-                inner[l].0,
-                &bsr,
-                ws,
-            )?;
             mat_ptrs[slot(table_slot(2, n, 0, l))?] = dptr(bsr.vals, &lane.stream)?;
             mat_ptrs[slot(table_slot(2, n, 1, l))?] = dptr(bsr.inv_f32, &lane.stream)?;
-            let (s0, s7) = (slot(lane_slot(n, 8, l, 0))?, slot(lane_slot(n, 8, l, 7))?);
-            let mut seed = self.scalars.slice_mut(s0..=s7);
-            lane.stream
-                .memcpy_dtod(&ws.d_scalars, &mut seed)
-                .map_err(|e| dev_err("batched scalars seed", e))?;
         }
         self.stream
             .memcpy_htod(&mat_ptrs, &mut self.mat_table)
             .map_err(|e| dev_err("batched matrix table upload", e))?;
+        let grid_red = self.setup_lanes(g)?;
         self.stream
             .memset_zeros(&mut self.tickets)
             .map_err(|e| dev_err("batched tickets reset", e))?;
         self.iterate_lanes(mask, grid_red, max_iters)?;
-        // Epilogue of every masked lane.
+        // A lane that ran no iteration from a start above its tolerance restarts from zero, as
+        // the single-lane solve does.
         for (l, lane) in self.lanes.iter_mut().enumerate() {
             if !mask[l] {
                 continue;
             }
-            let (nc, ng) = (lane.c.n_cells, lane.c.n_groups);
-            let GpuSp3SessionCache { ws, cmfd_bufs, .. } = &mut *lane.cache;
-            let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
-                SolverErr::InvalidInput("resident CMFD session buffers".to_owned())
-            })?;
-            let ws = ws
-                .as_mut()
-                .ok_or_else(|| SolverErr::InvalidInput("resident CMFD PCG workspace".to_owned()))?;
             let (s0, s7) = (slot(lane_slot(n, 8, l, 0))?, slot(lane_slot(n, 8, l, 7))?);
             let s = &self.host_scalars[s0..=s7];
-            let max_it_f = atome_kernel::cast::usize_to_f64(max_iters);
-            let active = s[6].clamp(0.0, max_it_f);
+            let active = s[6].clamp(0.0, atome_kernel::cast::usize_to_f64(max_iters));
             if active < 0.5 && s[0] > s[2] {
+                let ws = lane.cache.ws.as_mut().ok_or_else(|| {
+                    SolverErr::InvalidInput("resident CMFD PCG workspace".to_owned())
+                })?;
                 lane.stream
                     .memset_zeros(&mut ws.x)
                     .map_err(|e| dev_err("batched zero x", e))?;
             }
-            lane.sp3.launch_update_phi0_group(
-                &lane.stream,
-                nc,
-                ng,
-                g,
-                &ws.x,
-                &mut bufs.d_phi0_cell,
-                &mut bufs.d_x_all,
-            )?;
+        }
+        self.update_lanes(g)
+    }
+
+    /// Warm start, right-hand side and PCG start of group `g` for the enabled lanes: one launch
+    /// each. Returns the reduction grid.
+    fn setup_lanes(&mut self, g: usize) -> Result<u32, SolverErr> {
+        let n = self.lanes.len();
+        let lanes_u32 =
+            u32::try_from(n).map_err(|_| SolverErr::InvalidInput("lanes".to_owned()))?;
+        let (nc, ng) = (self.lanes[0].c.n_cells, self.lanes[0].c.n_groups);
+        let ndof = 2 * nc;
+        let i32_of = |v: usize, what: &str| {
+            i32::try_from(v).map_err(|_| SolverErr::InvalidInput(format!("{what} exceeds i32")))
+        };
+        let (nc_i, ng_i, g_i, ndof_i) = (
+            i32_of(nc, "n_cells")?,
+            i32_of(ng, "n_groups")?,
+            i32_of(g, "group")?,
+            i32_of(ndof, "ndof")?,
+        );
+        let stride_i = i32_of(PART_STRIDE, "partial stride")?;
+        let g_off = i64::try_from(g * ndof)
+            .map_err(|_| SolverErr::InvalidInput("group offset".to_owned()))?;
+        let max_g = u32::try_from(PCG_REDUCE_MAX_BLOCKS).unwrap_or(512);
+        let grid_red = crate::kernels::checked_grid_1d(nc, 256)?.clamp(1, max_g);
+        let grid_red_i = i32::try_from(grid_red)
+            .map_err(|_| SolverErr::InvalidInput("reduction grid".to_owned()))?;
+        let (grid_dof, grid_cells) = (
+            crate::kernels::checked_grid_1d(ndof, 256)?,
+            crate::kernels::checked_grid_1d(nc, 256)?,
+        );
+        let cfg = |gx: u32| cudarc::driver::LaunchConfig {
+            grid_dim: (gx, lanes_u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let cached0 = self.lanes[0]
+            .cache
+            .cached
+            .as_ref()
+            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD cached BSR".to_owned()))?;
+        let (rp, ci) = (&cached0.d_rp, &cached0.d_ci);
+        let vt = |t: usize| self.vec_table.slice(t * n..(t + 1) * n);
+        let (t_vals, t_inv) = (self.mat_table.slice(0..n), self.mat_table.slice(n..2 * n));
+        #[allow(
+            unsafe_code,
+            reason = "lane-batched group set-up: pointer tables of live per-lane buffers"
+        )]
+        // SAFETY: every table entry is the address of a live buffer of the lane's session, sized
+        // for the shared pattern and group count; `lane_on`, `tols`, `partials` and `scalars` are
+        // batch arrays of `lanes` entries (`PART_STRIDE` >= 3 * grid_red partials each); the
+        // launch grids cover exactly those lanes.
+        unsafe {
+            self.stream
+                .launch_builder(&self.lib.sp3_copy_lanes_f64)
+                .arg(&ndof_i)
+                .arg(&g_off)
+                .arg(&vt(T_XALL))
+                .arg(&vt(T_X))
+                .arg(&self.lane_on)
+                .launch(cfg(grid_dof))
+                .map_err(|e| dev_err("copy_lanes launch", e))?;
+            self.stream
+                .launch_builder(&self.lib.sp3_group_scatter_rhs_lanes_f64)
+                .arg(&nc_i)
+                .arg(&ng_i)
+                .arg(&g_i)
+                .arg(&vt(T_RHS))
+                .arg(&vt(T_VOL))
+                .arg(&vt(T_MATID))
+                .arg(&vt(T_INDPTR))
+                .arg(&vt(T_OTHER))
+                .arg(&vt(T_MATVALS))
+                .arg(&vt(T_PHI0))
+                .arg(&vt(T_B))
+                .arg(&self.lane_on)
+                .launch(cfg(grid_cells))
+                .map_err(|e| dev_err("scatter_rhs_lanes launch", e))?;
+            self.stream
+                .launch_builder(&self.lib.sp3_pcg_init_res_precond_lanes_f32_f64)
+                .arg(&nc_i)
+                .arg(&stride_i)
+                .arg(rp)
+                .arg(ci)
+                .arg(&t_vals)
+                .arg(&t_inv)
+                .arg(&vt(T_B))
+                .arg(&vt(T_X))
+                .arg(&vt(T_R))
+                .arg(&vt(T_Z))
+                .arg(&vt(T_P))
+                .arg(&self.lane_on)
+                .arg(&mut self.partials)
+                .launch(cfg(grid_red))
+                .map_err(|e| dev_err("init_res_precond_lanes launch", e))?;
+            self.stream
+                .launch_builder(&self.lib.sp3_pcg_init_scalars_tol_lanes_f64)
+                .arg(&grid_red_i)
+                .arg(&stride_i)
+                .arg(&self.tols)
+                .arg(&self.lane_on)
+                .arg(&self.partials)
+                .arg(&mut self.scalars)
+                .launch(cfg(1))
+                .map_err(|e| dev_err("init_scalars_tol_lanes launch", e))?;
+        }
+        Ok(grid_red)
+    }
+
+    /// Group flux update of group `g` for the enabled lanes, one launch.
+    fn update_lanes(&mut self, g: usize) -> Result<(), SolverErr> {
+        let n = self.lanes.len();
+        let lanes_u32 =
+            u32::try_from(n).map_err(|_| SolverErr::InvalidInput("lanes".to_owned()))?;
+        let (nc, ng) = (self.lanes[0].c.n_cells, self.lanes[0].c.n_groups);
+        let i32_of = |v: usize| {
+            i32::try_from(v).map_err(|_| SolverErr::InvalidInput("flux update extent".to_owned()))
+        };
+        let (nc_i, ng_i, g_i) = (i32_of(nc)?, i32_of(ng)?, i32_of(g)?);
+        let vt = |t: usize| self.vec_table.slice(t * n..(t + 1) * n);
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (crate::kernels::checked_grid_1d(nc, 256)?, lanes_u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        #[allow(
+            unsafe_code,
+            reason = "lane-batched group flux update: pointer tables of live per-lane buffers"
+        )]
+        // SAFETY: the tables hold live per-lane buffers sized for the pattern and group count;
+        // the grid covers exactly the batch's lanes.
+        unsafe {
+            self.stream
+                .launch_builder(&self.lib.sp3_update_phi0_group_lanes_f64)
+                .arg(&nc_i)
+                .arg(&ng_i)
+                .arg(&g_i)
+                .arg(&vt(T_X))
+                .arg(&vt(T_PHI0))
+                .arg(&vt(T_XALL))
+                .arg(&self.lane_on)
+                .launch(cfg)
+                .map_err(|e| dev_err("update_phi0_lanes launch", e))?;
         }
         Ok(())
     }
@@ -406,7 +538,7 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             .ok_or_else(|| SolverErr::InvalidInput("resident CMFD cached BSR".to_owned()))?;
         let (rp, ci) = (&cached0.d_rp, &cached0.d_ci);
         let vt = |t: usize| self.vec_table.slice(t * n..(t + 1) * n);
-        let (t_p, t_ap, t_x, t_r, t_z) = (vt(0), vt(1), vt(2), vt(3), vt(4));
+        let (t_p, t_ap, t_x, t_r, t_z) = (vt(T_P), vt(T_AP), vt(T_X), vt(T_R), vt(T_Z));
         let (t_vals, t_inv) = (self.mat_table.slice(0..n), self.mat_table.slice(n..2 * n));
         let mut batch_start = 0_usize;
         let mut step_len = 3_usize;

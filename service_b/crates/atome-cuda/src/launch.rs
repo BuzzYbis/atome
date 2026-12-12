@@ -113,6 +113,11 @@ pub const KERNEL_SIGS: &[KernelSig] = &[
     KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_dot_alpha_lanes_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI32, ConstI32, ConstI64, ConstI64, ConstI64, ConstI32, MutF64, MutF64, MutI32] },
     KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI32, MutF64, MutF64, MutI32] },
     KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_update_p_lanes_f64", block: BlockRule::Any, params: &[I32, ConstI64, ConstI64, ConstI32, ConstF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_copy_lanes_f64", block: BlockRule::Any, params: &[I32, I64, ConstI64, ConstI64, ConstI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_group_scatter_rhs_lanes_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_update_phi0_group_lanes_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstI64, ConstI64, ConstI64, ConstI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_res_precond_lanes_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI32, ConstI32, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI32, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_scalars_tol_lanes_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstF64, ConstI32, ConstF64, MutF64] },
     KernelSig { module: "cram16_batched", name: "cram16_batched_ipf_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstI32, ConstI32, ConstF64, ConstF64, I32, I32, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
     KernelSig { module: "subchannel_th", name: "subchannel_axial_march_block_f64", block: BlockRule::Pow2AtMost(256), params: &[I32, I32, I32, F64, F64, F64, F64, I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstI8, ConstI32, ConstI32, ConstF64, I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, I32, I32, I32, F64, MutF64, MutF64, MutF64] },
     KernelSig { module: "subchannel_th", name: "subchannel_pin_tdma_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, I32, I32, F64, F64, F64, F64, F64, F64, F64, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64] },
@@ -211,10 +216,23 @@ pub fn parse_cu_signatures(src: &str) -> Result<Vec<(String, Vec<ParamKind>, Blo
                     .ok_or_else(|| format!("kernel {name}: unsupported type {ty:?}"))?,
             );
         }
-        let body_start = close + 1;
-        let body_end = after[body_start..]
-            .find(MARK)
-            .map_or(after.len(), |e| body_start + e);
+        // The kernel body runs from its opening brace to the matching closing one.
+        let body_start = after[close..].find('{').map_or(after.len(), |o| close + o);
+        let mut depth = 0_i32;
+        let mut body_end = after.len();
+        for (off, ch) in after[body_start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = body_start + off + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
         // A kernel inherits the reduction trees of the `__device__` helpers it calls.
         let mut body = after[body_start..body_end].to_owned();
         for (helper, helper_body) in &helpers {

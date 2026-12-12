@@ -111,6 +111,16 @@ pub struct GpuKernelLibrary {
     pub sp3_pcg_xr_precond_dots_beta_lanes_f32_f64: cudarc::driver::CudaFunction,
     /// Lane-batched `sp3_pcg_update_p_dev_f64`.
     pub sp3_pcg_update_p_lanes_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched copy `dst_l[i] = src_l[off + i]` (warm starts of the batched group solves).
+    pub sp3_copy_lanes_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched `sp3_group_scatter_rhs_f64`.
+    pub sp3_group_scatter_rhs_lanes_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched `sp3_update_phi0_group_f64`.
+    pub sp3_update_phi0_group_lanes_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched `sp3_pcg_init_res_precond_f32_f64` (warm start).
+    pub sp3_pcg_init_res_precond_lanes_f32_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched `sp3_pcg_init_scalars_tol_f64` with per-lane tolerances.
+    pub sp3_pcg_init_scalars_tol_lanes_f64: cudarc::driver::CudaFunction,
     /// Core-wide 117,493-pin power reconstruction kernel.
     pub sp3_reconstruct_pins_f64: cudarc::driver::CudaFunction,
     /// Chunked batched `CRAM-16` `IPF` depletion kernel.
@@ -267,6 +277,17 @@ impl GpuKernelLibrary {
                 "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64",
             )?,
             sp3_pcg_update_p_lanes_f64: load_fn(&m_sp3, "sp3_pcg_update_p_lanes_f64")?,
+            sp3_copy_lanes_f64: load_fn(&m_sp3, "sp3_copy_lanes_f64")?,
+            sp3_group_scatter_rhs_lanes_f64: load_fn(&m_sp3, "sp3_group_scatter_rhs_lanes_f64")?,
+            sp3_update_phi0_group_lanes_f64: load_fn(&m_sp3, "sp3_update_phi0_group_lanes_f64")?,
+            sp3_pcg_init_res_precond_lanes_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_init_res_precond_lanes_f32_f64",
+            )?,
+            sp3_pcg_init_scalars_tol_lanes_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_init_scalars_tol_lanes_f64",
+            )?,
             sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
             subchannel_axial_march_block_f64: load_fn(&m_sub, "subchannel_axial_march_block_f64")?,

@@ -1977,3 +1977,33 @@ make uq-ensemble-gpu UQ_MODE=sweep                  # 21-point S-curve as one ba
 Results go to `$(OUT_DIR)/uq_<mode>_<backend>`; `make uq-ensemble UQ_MODE=...` runs the same ensembles on the CPU.
 
 The GPU test logs, for six `RZ` lanes, whether each lane is bit-identical to its single-lane device solve, and the batched time against one by one.
+
+### 21.9 Measured on a T4 (Colab, `b2ec485`), and the batched group set-up
+
+**Correctness on the device.** The 24 GPU tests and the emulation tests pass on the T4.
+
+- `gpu_batched_lanes_match_single_lane_device_solves`: the six batched `RZ` lanes (three cold, three warm) are **bit-identical** to their single-lane device solves (|Δk| = 0, flux difference 0, same cycles), and within 2.2e-15 of the CPU batched reference.
+- `uq-ensemble` on the T4 reproduces the M2 CPU ensembles to the 12 printed digits:
+  - fixed configuration, 59 replicas: `gpu` and `gpu-batched` agree bit for bit (`k` and cycles);
+  - critical search, 59 replicas: the same rod insertions (to 5e-13) and the same number of solves per replica.
+
+**Speed** (the T4 is a validation slot; its timings only compare paths on one machine):
+
+| Run | One device session, replicas in turn | Batched (lanes) |
+| :--- | ---: | ---: |
+| Fixed ensemble, 59 replicas, 33G `Hex1` core | 5.59 s | **3.87 s** (2 batches) |
+| Critical search, 59 replicas | — | 36.0 s |
+| GPU test, 6 `RZ` lanes (2G, 4,000 cells) | 355.5 ms | 358.3 ms |
+
+The `RZ` depletion test also ran 2.5 times faster on the device than on the T4 host CPU (43 ms against 109 ms per warm step).
+
+**Why batching gained little.** Only the within-group PCG was batched at `b2ec485`. Per group, every lane still launched its own warm-start copy, right-hand side, two PCG-start kernels and flux update. On the 33G core that is about 6,300 launches per sweep for 32 lanes, against about 1,500 for the batched PCG. Each lane's CPU node solve also ran one after another.
+
+**Since then** (not yet measured on a GPU):
+
+- **The group set-up is batched too.** `sp3_copy_lanes_f64`, `sp3_group_scatter_rhs_lanes_f64`, `sp3_pcg_init_res_precond_lanes_f32_f64`, `sp3_pcg_init_scalars_tol_lanes_f64` (per-lane tolerances) and `sp3_update_phi0_group_lanes_f64` make a group solve five launches for the whole batch, plus the batched PCG.
+  - The single-lane kernels now call the same `__device__` bodies, so the lanes stay bit-identical. `emulated_lane_batched_group_setup_matches_single_lanes_bitwise` and the extended `emulated_lane_batched_pcg_matches_single_lanes_bitwise` (PCG started by the lane kernels, per-lane tolerances) check this.
+  - The signature parser now reads kernel bodies by brace matching, so a wrapper does not inherit the next helper's block rule.
+- **The lanes' node solves run in parallel** on the host (`rayon`, one lane per task). Every lane stays bit-identical to its single-lane solve (`m8c_batched`).
+- **What still runs lane by lane:** the restriction, prolongation, deltas and residual reductions, each a blocking read per lane per cycle, and the sweep's own prologue and dot products.
+- **Verification:** `fmt-check`, `cuda-check` (24 unit plus 7 emulation tests in `atome-cuda`), the `m8c_batched` parity test.

@@ -13,6 +13,8 @@
 //! independent single-lane solve bit for bit: that is the parity gate the device batched backend
 //! is held to.
 
+use rayon::prelude::*;
+
 use super::{
     AggState, CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CmfdConfig, CmfdEigenSolution,
     CmfdMeshCache, CoarseGroupMap, CoarseRestriction, Direction, EigenConfig, EigenSolution,
@@ -482,14 +484,18 @@ fn batched_coarse_half<B: BatchedResidentBackend>(
         lane.bufs.restriction = out;
     }
     res?;
-    let n_lanes = lanes.len();
-    let mut k_est = vec![0.0_f64; n_lanes];
-    let mut prolonged = vec![false; n_lanes];
-    for (l, lane) in lanes.iter_mut().enumerate() {
-        if active[l] {
-            (k_est[l], prolonged[l]) = lane_coarse_half(lane, cmfd_cfg, tol);
-        }
-    }
+    // The lanes' node solves are independent: they run in parallel on the host.
+    let (k_est, prolonged): (Vec<f64>, Vec<bool>) = lanes
+        .par_iter_mut()
+        .zip(active.par_iter())
+        .map(|(lane, &on)| {
+            if on {
+                lane_coarse_half(lane, cmfd_cfg, tol)
+            } else {
+                (0.0, false)
+            }
+        })
+        .unzip();
     let cmfd_ns = elapsed_ns(t_cmfd);
     for (lane, _) in lanes.iter_mut().zip(active).filter(|(_, a)| **a) {
         lane.st.cmfd_wall_ns = lane.st.cmfd_wall_ns.saturating_add(cmfd_ns);

@@ -654,7 +654,7 @@ extern "C" __global__ void sp3_init_phi0_cell_all_f64(
   ensures (\forall int i; 0 <= i && i < n_cells;
       b_g[2*i..+2] equals rhs_all[g,i] plus isotropic off-diagonal scatter contribution);
 @*/
-extern "C" __global__ void sp3_group_scatter_rhs_f64(
+__device__ __forceinline__ void sp3_group_scatter_rhs_f64_body(
     int n_cells,
     int n_groups,
     int g,
@@ -691,6 +691,21 @@ extern "C" __global__ void sp3_group_scatter_rhs_f64(
     b_g[static_cast<long long>(i) * 2 + 1] = r1;
 }
 
+extern "C" __global__ void sp3_group_scatter_rhs_f64(
+    int n_cells,
+    int n_groups,
+    int g,
+    const double* __restrict__ rhs_all,
+    const double* __restrict__ cell_volumes,
+    const int* __restrict__ cell_mat_id,
+    const int* __restrict__ mat_indptr,
+    const int* __restrict__ mat_other,
+    const double* __restrict__ mat_vals,
+    const double* __restrict__ phi0_cell,
+    double* __restrict__ b_g) {
+    sp3_group_scatter_rhs_f64_body(n_cells, n_groups, g, rhs_all, cell_volumes, cell_mat_id, mat_indptr, mat_other, mat_vals, phi0_cell, b_g);
+}
+
 /*@
   context_everywhere n_cells >= 0 && n_groups > 0 && 0 <= g && g < n_groups;
   requires \pointer(x_g, 2 * n_cells, read)
@@ -699,7 +714,7 @@ extern "C" __global__ void sp3_group_scatter_rhs_f64(
   ensures (\forall int i; 0 <= i && i < n_cells;
       phi0_cell[i * n_groups + g] and x_all[g,i] updated exclusively by thread i);
 @*/
-extern "C" __global__ void sp3_update_phi0_group_f64(
+__device__ __forceinline__ void sp3_update_phi0_group_f64_body(
     int n_cells,
     int n_groups,
     int g,
@@ -719,6 +734,16 @@ extern "C" __global__ void sp3_update_phi0_group_f64(
     x_all[dst + 1] = x1;
 }
 
+extern "C" __global__ void sp3_update_phi0_group_f64(
+    int n_cells,
+    int n_groups,
+    int g,
+    const double* __restrict__ x_g,
+    double* __restrict__ phi0_cell,
+    double* __restrict__ x_all) {
+    sp3_update_phi0_group_f64_body(n_cells, n_groups, g, x_g, phi0_cell, x_all);
+}
+
 /*@
   context_everywhere n_cells >= 0 && blockDim.x == 256;
   requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
@@ -728,7 +753,7 @@ extern "C" __global__ void sp3_update_phi0_group_f64(
         && \pointer(p, 2 * n_cells, write) && \pointer(block_partials_bb_rr_rz, 3 * gridDim.x, write);
   ensures block_partials_bb_rr_rz holds per-block sums for <b,b>, <r,r>, and <r,z>;
 @*/
-extern "C" __global__ void sp3_pcg_init_res_precond_f32_f64(
+__device__ __forceinline__ void sp3_pcg_init_res_precond_f32_f64_body(
     int n_cells,
     int cold_start,
     const int* __restrict__ row_ptr,
@@ -811,12 +836,28 @@ extern "C" __global__ void sp3_pcg_init_res_precond_f32_f64(
     }
 }
 
+extern "C" __global__ void sp3_pcg_init_res_precond_f32_f64(
+    int n_cells,
+    int cold_start,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const double* __restrict__ vals,
+    const float* __restrict__ diag_inv_f32,
+    const double* __restrict__ b,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ p,
+    double* __restrict__ block_partials_bb_rr_rz) {
+    sp3_pcg_init_res_precond_f32_f64_body(n_cells, cold_start, row_ptr, col_idx, vals, diag_inv_f32, b, x, r, z, p, block_partials_bb_rr_rz);
+}
+
 /*@
   context_everywhere n_blocks > 0 && blockDim.x == 256;
   requires \pointer(block_partials_bb_rr_rz, 3 * n_blocks, read) && \pointer(scalars, 8, write);
   ensures scalars[2] stores squared residual threshold and scalars[7] flags early stop;
 @*/
-extern "C" __global__ void sp3_pcg_init_scalars_tol_f64(
+__device__ __forceinline__ void sp3_pcg_init_scalars_tol_f64_body(
     int n_blocks,
     double tol,
     const double* __restrict__ block_partials_bb_rr_rz,
@@ -864,6 +905,14 @@ extern "C" __global__ void sp3_pcg_init_scalars_tol_f64(
         scalars[6] = 0.0;
         scalars[7] = (bb <= 0.0 || rr <= tsq || !dev_is_finite(rz) || rz == 0.0) ? 1.0 : 0.0;
     }
+}
+
+extern "C" __global__ void sp3_pcg_init_scalars_tol_f64(
+    int n_blocks,
+    double tol,
+    const double* __restrict__ block_partials_bb_rr_rz,
+    double* __restrict__ scalars) {
+    sp3_pcg_init_scalars_tol_f64_body(n_blocks, tol, block_partials_bb_rr_rz, scalars);
 }
 
 /*@
@@ -1262,3 +1311,158 @@ extern "C" __global__ void sp3_pcg_update_p_lanes_f64(
     double* p = reinterpret_cast<double*>(p_ptrs[lane]);
     p[i] = z[i] + scalars[8 * lane + 5] * p[i];
 }
+
+// Lane-batched group set-up (M8c Phase 2): the warm start, right-hand side, PCG start and group
+// flux update of every lane of a batch in one launch each, lane `blockIdx.y`, through the same
+// bodies as the single-lane kernels (bit for bit the single-lane results).
+
+/*@
+  context_everywhere n >= 0;
+  requires \pointer(lane_on, gridDim.y, read);
+  ensures enabled lane l: dst_l[i] == src_l[src_off + i] for 0 <= i < n;
+@*/
+extern "C" __global__ void sp3_copy_lanes_f64(
+    int n,
+    long long src_off,
+    const long long* __restrict__ src_ptrs,
+    const long long* __restrict__ dst_ptrs,
+    const int* __restrict__ lane_on) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0) {
+        return;
+    }
+    int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) {
+        return;
+    }
+    const double* src = reinterpret_cast<const double*>(src_ptrs[lane]) + src_off;
+    double* dst = reinterpret_cast<double*>(dst_ptrs[lane]);
+    dst[i] = src[i];
+}
+
+/*@
+  context_everywhere n_cells >= 0 && n_groups > 0 && 0 <= g && g < n_groups;
+  requires \pointer(lane_on, gridDim.y, read);
+  ensures enabled lane l: sp3_group_scatter_rhs_f64 on its buffers, bit for bit;
+@*/
+extern "C" __global__ void sp3_group_scatter_rhs_lanes_f64(
+    int n_cells,
+    int n_groups,
+    int g,
+    const long long* __restrict__ rhs_ptrs,
+    const long long* __restrict__ vol_ptrs,
+    const long long* __restrict__ mat_id_ptrs,
+    const long long* __restrict__ mat_indptr_ptrs,
+    const long long* __restrict__ mat_other_ptrs,
+    const long long* __restrict__ mat_vals_ptrs,
+    const long long* __restrict__ phi0_ptrs,
+    const long long* __restrict__ b_ptrs,
+    const int* __restrict__ lane_on) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0) {
+        return;
+    }
+    sp3_group_scatter_rhs_f64_body(
+        n_cells,
+        n_groups,
+        g,
+        reinterpret_cast<const double*>(rhs_ptrs[lane]),
+        reinterpret_cast<const double*>(vol_ptrs[lane]),
+        reinterpret_cast<const int*>(mat_id_ptrs[lane]),
+        reinterpret_cast<const int*>(mat_indptr_ptrs[lane]),
+        reinterpret_cast<const int*>(mat_other_ptrs[lane]),
+        reinterpret_cast<const double*>(mat_vals_ptrs[lane]),
+        reinterpret_cast<const double*>(phi0_ptrs[lane]),
+        reinterpret_cast<double*>(b_ptrs[lane]));
+}
+
+/*@
+  context_everywhere n_cells >= 0 && n_groups > 0 && 0 <= g && g < n_groups;
+  requires \pointer(lane_on, gridDim.y, read);
+  ensures enabled lane l: sp3_update_phi0_group_f64 on its buffers, bit for bit;
+@*/
+extern "C" __global__ void sp3_update_phi0_group_lanes_f64(
+    int n_cells,
+    int n_groups,
+    int g,
+    const long long* __restrict__ x_ptrs,
+    const long long* __restrict__ phi0_ptrs,
+    const long long* __restrict__ x_all_ptrs,
+    const int* __restrict__ lane_on) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0) {
+        return;
+    }
+    sp3_update_phi0_group_f64_body(
+        n_cells,
+        n_groups,
+        g,
+        reinterpret_cast<const double*>(x_ptrs[lane]),
+        reinterpret_cast<double*>(phi0_ptrs[lane]),
+        reinterpret_cast<double*>(x_all_ptrs[lane]));
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256 && part_stride >= 3 * gridDim.x;
+  requires \pointer(lane_on, gridDim.y, read) && \pointer(partials, part_stride * gridDim.y, write);
+  ensures enabled lane l: sp3_pcg_init_res_precond_f32_f64 (warm) on its buffers, bit for bit,
+      its block partials at partials[l * part_stride ..];
+@*/
+extern "C" __global__ void sp3_pcg_init_res_precond_lanes_f32_f64(
+    int n_cells,
+    int part_stride,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const long long* __restrict__ vals_ptrs,
+    const long long* __restrict__ inv_ptrs,
+    const long long* __restrict__ b_ptrs,
+    const long long* __restrict__ x_ptrs,
+    const long long* __restrict__ r_ptrs,
+    const long long* __restrict__ z_ptrs,
+    const long long* __restrict__ p_ptrs,
+    const int* __restrict__ lane_on,
+    double* __restrict__ partials) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0) {
+        return;
+    }
+    sp3_pcg_init_res_precond_f32_f64_body(
+        n_cells,
+        0,
+        row_ptr,
+        col_idx,
+        reinterpret_cast<const double*>(vals_ptrs[lane]),
+        reinterpret_cast<const float*>(inv_ptrs[lane]),
+        reinterpret_cast<const double*>(b_ptrs[lane]),
+        reinterpret_cast<double*>(x_ptrs[lane]),
+        reinterpret_cast<double*>(r_ptrs[lane]),
+        reinterpret_cast<double*>(z_ptrs[lane]),
+        reinterpret_cast<double*>(p_ptrs[lane]),
+        partials + static_cast<long long>(lane) * part_stride);
+}
+
+/*@
+  context_everywhere n_blocks > 0 && blockDim.x == 256 && gridDim.x == 1;
+  requires \pointer(tols, gridDim.y, read) && \pointer(lane_on, gridDim.y, read)
+        && \pointer(partials, part_stride * gridDim.y, read)
+        && \pointer(scalars, 8 * gridDim.y, write);
+  ensures enabled lane l: sp3_pcg_init_scalars_tol_f64(n_blocks, tols[l]) into scalars[8 l ..];
+@*/
+extern "C" __global__ void sp3_pcg_init_scalars_tol_lanes_f64(
+    int n_blocks,
+    int part_stride,
+    const double* __restrict__ tols,
+    const int* __restrict__ lane_on,
+    const double* __restrict__ partials,
+    double* __restrict__ scalars) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0) {
+        return;
+    }
+    sp3_pcg_init_scalars_tol_f64_body(
+        n_blocks,
+        tols[lane],
+        partials + static_cast<long long>(lane) * part_stride,
+        scalars + 8 * lane);
+}
+

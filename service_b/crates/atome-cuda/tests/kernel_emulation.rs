@@ -1863,9 +1863,10 @@ fn run_pcg_lanes(
     bsrs: &[atome_data::Bsr2x2MatrixF64],
     bs: &[Vec<f64>],
     x0s: &[Vec<f64>],
-    tol: f64,
+    tols: &[f64],
     iters: usize,
     lane_on: &[i32],
+    lane_init: bool,
 ) -> HashMap<String, Vec<f64>> {
     let lanes = bsrs.len();
     let n = usize::try_from(bsrs[0].n_cells).unwrap();
@@ -1875,13 +1876,13 @@ fn run_pcg_lanes(
     let rp = sc.i32s(emu, &to_i32(&bsrs[0].indptr));
     let ci = sc.i32s(emu, &to_i32(&bsrs[0].indices));
     let rg = pcg_grid(n);
-    let part_stride = 2 * 512;
+    let part_stride = 3 * 512;
     let (nc, nd) = (Arg::I(i32_of(n)), Arg::I(i32_of(ndof)));
     let batch_scalars = sc.zeros(8 * lanes);
     let batch_part = sc.zeros(part_stride * lanes);
     let tickets = sc.i32s(emu, &vec![0; lanes]);
     let on = sc.i32s(emu, lane_on);
-    let mut ids: Vec<[usize; 7]> = Vec::with_capacity(lanes);
+    let mut ids: Vec<[usize; 8]> = Vec::with_capacity(lanes);
     for l in 0..lanes {
         let vals: Vec<f64> = bsrs[l].blocks.iter().flatten().copied().collect();
         let bv = sc.f64s(emu, &vals);
@@ -1898,38 +1899,40 @@ fn run_pcg_lanes(
             256,
             &[nc, Arg::B(rp), Arg::B(ci), Arg::B(bv), Arg::B(inv)],
         );
-        sc.launch(
-            "sp3_pcg_init_res_precond_f32_f64",
-            rg,
-            256,
-            &[
-                nc,
-                Arg::I(0),
-                Arg::B(rp),
-                Arg::B(ci),
-                Arg::B(bv),
-                Arg::B(inv),
-                Arg::B(bb),
-                Arg::B(x),
-                Arg::B(r),
-                Arg::B(z),
-                Arg::B(p),
-                Arg::B(part),
-            ],
-        );
-        sc.launch(
-            "sp3_pcg_init_scalars_tol_f64",
-            1,
-            256,
-            &[
-                Arg::I(i32_of(rg)),
-                Arg::D(tol),
-                Arg::B(part),
-                Arg::B(scalars),
-            ],
-        );
-        sc.copy(batch_scalars, 8 * l, scalars, 0, 8);
-        ids.push([bv, inv, x, r, z, p, ap]);
+        if !lane_init {
+            sc.launch(
+                "sp3_pcg_init_res_precond_f32_f64",
+                rg,
+                256,
+                &[
+                    nc,
+                    Arg::I(0),
+                    Arg::B(rp),
+                    Arg::B(ci),
+                    Arg::B(bv),
+                    Arg::B(inv),
+                    Arg::B(bb),
+                    Arg::B(x),
+                    Arg::B(r),
+                    Arg::B(z),
+                    Arg::B(p),
+                    Arg::B(part),
+                ],
+            );
+            sc.launch(
+                "sp3_pcg_init_scalars_tol_f64",
+                1,
+                256,
+                &[
+                    Arg::I(i32_of(rg)),
+                    Arg::D(tols[l]),
+                    Arg::B(part),
+                    Arg::B(scalars),
+                ],
+            );
+            sc.copy(batch_scalars, 8 * l, scalars, 0, 8);
+        }
+        ids.push([bv, inv, x, r, z, p, ap, bb]);
     }
     let table = |sc: &mut Script, k: usize| -> usize {
         let v: Vec<usize> = ids.iter().map(|i| i[k]).collect();
@@ -1944,6 +1947,44 @@ fn run_pcg_lanes(
         table(&mut sc, 5),
         table(&mut sc, 6),
     );
+    if lane_init {
+        // The PCG start of every lane in two launches, with per-lane tolerances.
+        let t_b = table(&mut sc, 7);
+        let tol_buf = sc.f64s(emu, tols);
+        sc.launch_2d(
+            "sp3_pcg_init_res_precond_lanes_f32_f64",
+            (rg, lanes),
+            256,
+            &[
+                nc,
+                Arg::I(i32_of(part_stride)),
+                Arg::B(rp),
+                Arg::B(ci),
+                Arg::B(t_vals),
+                Arg::B(t_inv),
+                Arg::B(t_b),
+                Arg::B(t_x),
+                Arg::B(t_r),
+                Arg::B(t_z),
+                Arg::B(t_p),
+                Arg::B(on),
+                Arg::B(batch_part),
+            ],
+        );
+        sc.launch_2d(
+            "sp3_pcg_init_scalars_tol_lanes_f64",
+            (1, lanes),
+            256,
+            &[
+                Arg::I(i32_of(rg)),
+                Arg::I(i32_of(part_stride)),
+                Arg::B(tol_buf),
+                Arg::B(on),
+                Arg::B(batch_part),
+                Arg::B(batch_scalars),
+            ],
+        );
+    }
     for _ in 0..iters {
         sc.launch_2d(
             "sp3_bsr2x2_spmv_dot_alpha_lanes_f64",
@@ -2036,8 +2077,29 @@ fn emulated_lane_batched_pcg_matches_single_lanes_bitwise() {
     let x0s: Vec<Vec<f64>> = (0..3)
         .map(|_| (0..2 * n).map(|_| 0.5 * rng.next()).collect())
         .collect();
-    let (tol, iters) = (1.0e-2, 22);
-    let lanes = run_pcg_lanes(emu, "all", &bsrs, &bs, &x0s, tol, iters, &[1, 1, 1]);
+    let (tols, iters) = ([1.0e-2, 3.0e-3, 2.0e-2], 22);
+    let lanes = run_pcg_lanes(
+        emu,
+        "all",
+        &bsrs,
+        &bs,
+        &x0s,
+        &tols,
+        iters,
+        &[1, 1, 1],
+        false,
+    );
+    let started = run_pcg_lanes(
+        emu,
+        "start",
+        &bsrs,
+        &bs,
+        &x0s,
+        &tols,
+        iters,
+        &[1, 1, 1],
+        true,
+    );
     for l in 0..3 {
         let single = run_pcg(
             emu,
@@ -2045,7 +2107,7 @@ fn emulated_lane_batched_pcg_matches_single_lanes_bitwise() {
             &bsrs[l],
             &bs[l],
             &x0s[l],
-            Some(tol),
+            Some(tols[l]),
             iters,
             true,
         );
@@ -2055,6 +2117,11 @@ fn emulated_lane_batched_pcg_matches_single_lanes_bitwise() {
                 &lanes[&format!("{key}{l}")],
                 &single[key],
             );
+            assert_bits(
+                &format!("lane-started lane {l} {key}"),
+                &started[&format!("{key}{l}")],
+                &single[key],
+            );
         }
         eprintln!(
             "[emu] lane-batched PCG lane {l}: {} iterations active of {iters}, bit-identical to the single lane",
@@ -2062,8 +2129,18 @@ fn emulated_lane_batched_pcg_matches_single_lanes_bitwise() {
         );
     }
     // A disabled lane keeps its post-initialization state (no iteration counted).
-    let masked = run_pcg_lanes(emu, "masked", &bsrs, &bs, &x0s, tol, iters, &[1, 0, 1]);
-    let fresh = run_pcg_lanes(emu, "fresh", &bsrs, &bs, &x0s, tol, 0, &[1, 1, 1]);
+    let masked = run_pcg_lanes(
+        emu,
+        "masked",
+        &bsrs,
+        &bs,
+        &x0s,
+        &tols,
+        iters,
+        &[1, 0, 1],
+        false,
+    );
+    let fresh = run_pcg_lanes(emu, "fresh", &bsrs, &bs, &x0s, &tols, 0, &[1, 1, 1], false);
     for key in ["x", "r", "z", "p", "scalars"] {
         assert_bits(
             &format!("masked lane {key}"),
@@ -2078,4 +2155,162 @@ fn emulated_lane_batched_pcg_matches_single_lanes_bitwise() {
             &lanes[&format!("{key}0")],
         );
     }
+}
+
+/// The lane-batched group set-up kernels (warm-start copy, scatter right-hand side, group flux
+/// update) reproduce the single-lane kernels bit for bit on lanes with distinct data, and leave a
+/// disabled lane alone.
+#[test]
+fn emulated_lane_batched_group_setup_matches_single_lanes_bitwise() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    let (nc, ng, n_mat, g) = (300_usize, 3_usize, 4_usize, 1_usize);
+    let lanes = 3_usize;
+    let mut rng = Lcg(31_337);
+    let mut f64s = |n: usize, lo: f64| -> Vec<f64> { (0..n).map(|_| lo + rng.next()).collect() };
+    let rhs: Vec<Vec<f64>> = (0..lanes).map(|_| f64s(ng * nc * 2, -0.5)).collect();
+    let vol: Vec<Vec<f64>> = (0..lanes).map(|_| f64s(nc, 0.5)).collect();
+    let phi0: Vec<Vec<f64>> = (0..lanes).map(|_| f64s(nc * ng, 0.1)).collect();
+    let xg: Vec<Vec<f64>> = (0..lanes).map(|_| f64s(2 * nc, -0.3)).collect();
+    let mat_id: Vec<i32> = (0..nc).map(|i| i32_of(i % n_mat)).collect();
+    let mut indptr = vec![0_i32];
+    let mut other = Vec::new();
+    for m in 0..n_mat {
+        for gg in 0..ng {
+            for src in 0..ng {
+                if src != gg && (m + gg + src) % 2 == 0 {
+                    other.push(i32_of(src));
+                }
+            }
+            indptr.push(i32_of(other.len()));
+        }
+    }
+    let vals: Vec<Vec<f64>> = (0..lanes).map(|_| f64s(other.len().max(1), 0.01)).collect();
+    let on = [1_i32, 0, 1];
+    let mut sc = Script::new("lanes_setup");
+    let id = sc.i32s(emu, &mat_id);
+    let ip = sc.i32s(emu, &indptr);
+    let ot = sc.i32s(emu, &other);
+    let on_b = sc.i32s(emu, &on);
+    let (nc_a, ng_a, g_a) = (Arg::I(i32_of(nc)), Arg::I(i32_of(ng)), Arg::I(i32_of(g)));
+    // Two copies of every lane, `[rhs, vol, vals, phi0, b, x_g, x_all, copy target]`: one for the
+    // single-lane kernels, one for the lane-batched ones.
+    let mut copies: Vec<Vec<[usize; 8]>> = vec![Vec::new(), Vec::new()];
+    for set in &mut copies {
+        for l in 0..lanes {
+            set.push([
+                sc.f64s(emu, &rhs[l]),
+                sc.f64s(emu, &vol[l]),
+                sc.f64s(emu, &vals[l]),
+                sc.f64s(emu, &phi0[l]),
+                sc.zeros(2 * nc),
+                sc.f64s(emu, &xg[l]),
+                sc.f64s(emu, &rhs[l]),
+                sc.zeros(2 * nc),
+            ]);
+        }
+    }
+    let (single, batched) = (copies[0].clone(), copies[1].clone());
+    for (l, s) in single.iter().enumerate() {
+        if on[l] == 0 {
+            continue;
+        }
+        sc.launch(
+            "sp3_group_scatter_rhs_f64",
+            grid(nc),
+            256,
+            &[
+                nc_a,
+                ng_a,
+                g_a,
+                Arg::B(s[0]),
+                Arg::B(s[1]),
+                Arg::B(id),
+                Arg::B(ip),
+                Arg::B(ot),
+                Arg::B(s[2]),
+                Arg::B(s[3]),
+                Arg::B(s[4]),
+            ],
+        );
+        sc.copy(s[7], 0, s[6], g * 2 * nc, 2 * nc);
+        sc.launch(
+            "sp3_update_phi0_group_f64",
+            grid(nc),
+            256,
+            &[nc_a, ng_a, g_a, Arg::B(s[5]), Arg::B(s[3]), Arg::B(s[6])],
+        );
+    }
+    let t: Vec<usize> = (0..8)
+        .map(|k| {
+            let v: Vec<usize> = batched.iter().map(|i| i[k]).collect();
+            sc.ptrs(&v)
+        })
+        .collect();
+    let (t_id, t_ip, t_ot) = (sc.ptrs(&[id; 3]), sc.ptrs(&[ip; 3]), sc.ptrs(&[ot; 3]));
+    sc.launch_2d(
+        "sp3_group_scatter_rhs_lanes_f64",
+        (grid(nc), lanes),
+        256,
+        &[
+            nc_a,
+            ng_a,
+            g_a,
+            Arg::B(t[0]),
+            Arg::B(t[1]),
+            Arg::B(t_id),
+            Arg::B(t_ip),
+            Arg::B(t_ot),
+            Arg::B(t[2]),
+            Arg::B(t[3]),
+            Arg::B(t[4]),
+            Arg::B(on_b),
+        ],
+    );
+    sc.launch_2d(
+        "sp3_copy_lanes_f64",
+        (grid(2 * nc), lanes),
+        256,
+        &[
+            Arg::I(i32_of(2 * nc)),
+            Arg::L(i64_of(g * 2 * nc)),
+            Arg::B(t[6]),
+            Arg::B(t[7]),
+            Arg::B(on_b),
+        ],
+    );
+    sc.launch_2d(
+        "sp3_update_phi0_group_lanes_f64",
+        (grid(nc), lanes),
+        256,
+        &[
+            nc_a,
+            ng_a,
+            g_a,
+            Arg::B(t[5]),
+            Arg::B(t[3]),
+            Arg::B(t[6]),
+            Arg::B(on_b),
+        ],
+    );
+    let names = [(4_usize, "b"), (3, "phi0"), (6, "x_all"), (7, "copied")];
+    for l in 0..lanes {
+        for (k, name) in names {
+            sc.dump(emu, &format!("single_{name}{l}"), single[l][k]);
+            sc.dump(emu, &format!("batched_{name}{l}"), batched[l][k]);
+        }
+    }
+    let out = sc.run(emu);
+    for (l, &lane_on) in on.iter().enumerate() {
+        for (_, name) in names {
+            let got = &out[&format!("batched_{name}{l}")];
+            let want = &out[&format!("single_{name}{l}")];
+            // A disabled lane is untouched in both runs, so its buffers still agree.
+            assert_bits(&format!("lane {l} (on {lane_on}) {name}"), got, want);
+        }
+    }
+    eprintln!(
+        "[emu] lane-batched group set-up ({lanes} lanes, one disabled): bit-identical to the single lanes"
+    );
 }
