@@ -1340,3 +1340,155 @@ Expected impact, from the CPU measurements and §17.4: 35 sweeps at ~16 ms; abou
 4. **Subchannel march `T(h)`.** Warm-start the sodium Newton from the subchannel's current temperature (one or two iterations instead of up to 16 per sweep) to recover the 2× of the `779714e` accuracy fix. It changes TH results at round-off level, so it needs `cuda-verify-oracle` Suite 4.
 5. **`th_mox_tdma` local-memory spill** (188 ms) and the 42 legacy `unsafe` launch sites, plus 64-bit offsets in the legacy kernels before M8c batch sizes.
 6. **VRAM.** The resident work pair could swap with the session sweep buffers (−0.23 GB), and the collapse production table is the same data as the fission production table (−58 MB).
+
+## 18. M8b GPU Pass 15 (Host-Bound Report Stages: Device Wielandt Reference, NEM 1G CMFD on the Device, Stage Timings)
+
+The standard-tier GPU report took 369 s after Pass 14 (485 s at the M8b baseline, 426 s at `a23ffad`). Most of what remains runs on the Colab host, a 2.2 GHz Xeon that is about 2.5× slower per Wielandt sweep than the M2. This pass moves the two largest host-bound pieces to the device and instruments the third.
+
+### 18.1 Findings
+
+From `sample` profiles of the standard `m7b-bench` and `spx-bench` on the M2 (command thread, so wall time), and the committed A100 and L4 CSVs:
+
+- **The `m7b` CMFD matrix is mostly its Wielandt reference.** The `SPX-919-33G` reference takes 96.0 s on the A100 host: 137 outers and 636 sweeps at the tier tolerance, which the CUDA path does not clamp. On the M2 it takes 19.8 s with 88 outers at the CPU-clamped tolerance. The `1G-CMFD` and `2G-CMFD` rows took 9.1 s and 15.3 s on the A100.
+- **NEM takes about 51 s of the standard report** (L4 host), 25.9 s on the M2. On the M2, its wall time splits into:
+  - 47 % in the NLI cycles' cell-level 1G CMFD eigensolves: serial `ILU(0)` `BiCGSTAB`, refactored for every shift;
+  - 28 % in the `D_hat` two-node updates, already parallel;
+  - 9 % in the nodal sweeps.
+
+  The `Tri(1)` sector-oracle solves (99,252 cells) are 75 % of it.
+- **The `spx-bench` "TH coupling" stage is neutronics, not TH.** On the M2 the TH model takes 0.29 s of the stage, and the six Anderson iterations' eigen re-solves take 9.0 s. The S-curve is 15 eigen states and 18.5 s. On the A100 the same 21 GPU solves took about 50 s, more than the M2 CPU needs, which points at per-solve host setup. The new phase lines (§18.2) will show where.
+- **The `2G-CMFD` rows still use the legacy sweeper**, with a host coarse step and full-flux copies every cycle.
+
+### 18.2 Changes
+
+- **Generic Wielandt solve** (`atome-neutronics` `wielandt_iter.rs`). `wielandt_solve` is the CPU Wielandt algorithm written once over `WielandtLinAlg`, 18 vector primitives over named slots:
+  - start from the warm guess or the flat fission source, then unshifted warm-up;
+  - adaptive shift with backoff;
+  - flexible restarted GMRES (two Gram–Schmidt passes) right-preconditioned by one loss sweep;
+  - normalization, convergence tests and the final residual gate;
+  - the adjoint's tightened tolerances and eigenvalue gates.
+
+  `HostWielandtLinAlg` runs each primitive with the CPU operator's own routines in the CPU order.
+- **Device Wielandt** (`atome-cuda` `sp3_gpu/wielandt.rs`, `GpuWielandt`, `GpuSp3Solver::solve_wielandt_gpu_cached`). Every flux vector stays on the device:
+  - the loss sweep is the resident group sweep (device-side PCG tolerance, upscatter passes);
+  - `M x` is the group scatter plus the BSR product;
+  - fission, dots, deltas and residual norms use the existing `cmfd_resident.cu` kernels.
+
+  No kernel is new, so the emulation tests still cover every launch. Only the within-group preconditioner differs from the CPU (device block-Jacobi PCG instead of `IC(0)`).
+- **The `m7b` Wielandt reference runs on the backend** (`ComputeBackend::solve_wielandt_profiled`): on the device for `SP3` operators of at least 65,536 unknowns, the `SPX-919-33G` case. `ATOME_GPU_WIELANDT=0` keeps it on the CPU. The speedup column now compares CMFD and Wielandt on the same device.
+- **NEM accelerator on the device.**
+  - `CoarseEigenSolver` (`cmfd/coarse_iter.rs`) offers a coarse eigensolve to a CPU driver; `HostCoarseEigen` is its host mirror.
+  - `TrigonalNemSolver::solve_eigenvalue_offload` sends each NLI cycle's 1G eigensolve to it. A declined, broken-down or failing offloaded solve falls back to that cycle's CPU `ILU(0)` solve.
+  - `GpuCoarseEigen` runs `coarse_eigen_iterate` on the Pass 14 device primitives, so it equals `HostCoarseEigen` bit for bit. Buffers and the CSR pattern stay on the device across cycles.
+  - `ComputeBackend::solve_nem_eigen` offloads on CUDA for meshes of at least 32,768 cells, which covers the `Tri(1)` oracle solves. `ATOME_GPU_COARSE=0` keeps them on the CPU.
+  - The accelerator only steers the NLI iteration, so the nodal eigenpair is the CPU one within the outer tolerances.
+- **`spx-bench` phase lines.** After every stage line, the number of eigen states and the wall times of cross-section packing, assembly, eigensolve and the TH solve.
+
+### 18.3 Verification (macOS, no GPU)
+
+- **`generic_wielandt_host_matches_cpu_wielandt_bitwise`.** k, flux, residual, outer iterations, group sweeps and backoff counts are identical to the CPU solve, for cold, warm and adjoint solves, over 20 configurations:
+  - the 19-hex full core and the periodic sector, `Tri(1)` and `Tri(2)`, with and without upscatter;
+  - `P1`;
+  - a 33-group ECCO core;
+  - both the default settings and forced backoffs (`delta_min = 1e-6`, no warm-up: up to 12 backoffs per solve).
+- **`generic_wielandt_rejects_what_the_cpu_rejects`.** The same errors as the CPU for an invalid tolerance, a zero GMRES restart, the outer cap, a non-fissile core and the adjoint gate. Non-finite or non-positive guesses fall back to the flat start.
+- **`nem_coarse_offload_converges_to_the_cpu_nodal_eigenpair`.** On the 7-hex `Tri(1)`, `Hex1` and `Tri(2)` cores, the host-mirror offload gives |Δk| ≤ 6e-15 and flux ≤ 2.1e-13, with the same NLI outer count and no failed coarse solve. Declined, broken-down and erroring offloads reproduce the CPU solve bit for bit.
+- **GPU suite additions** (skipped without a driver; `make cuda-test-gpu` runs them):
+  - `gpu_wielandt_lockstep_matches_host_backend`: every primitive inside whole solves, synced to the host after each operation.
+    - Element-wise primitives must match bit for bit, except `div` (one rounding).
+    - Products must match to `1e-12`, and reductions to `1e-12` of their operand norms.
+    - Sweeps must reach their inner tolerance.
+    - The lockstep solve itself equals the CPU solve bit for bit.
+  - `gpu_wielandt_solves_match_cpu_wielandt`: forward (cold and warm), adjoint, upscatter, and a grid-stride core.
+  - `gpu_wielandt_rejects_bad_inputs`: a `P1` operator; the CPU's failure modes message for message; misused primitives; the NaN-guess fallback, bit for bit the cold solve.
+  - `gpu_nem_coarse_offload_matches_host_mirror_bitwise`.
+- **`spx_tri1_nem_coarse_offload_converges_at_scale`** (ignored; run with `--ignored`). The standard-tier `Tri(1)` sector-oracle NEM (99,252 cells), with the offload on its host mirror:
+  - all 45 offloaded 1G eigensolves converged within their caps, at 173 `BiCGSTAB` iterations per solve;
+  - |Δk| = 3.3e-15, with 47 NLI outers against 45.
+
+  On the device, those 7,787 iterations (three reductions and about ten small launches each) should cost well under a second, against about half of this solve's 7.2 s on the M2 CPU.
+- **CPU outputs unchanged.** The standard `spx-bench` gives the same `k1`, `k2`, `Kd` and CSD worth, and the `m7b` CPU path only changes routing.
+- **Gates:** `fmt-check`, `clippy`, `portable-check`, `cuda-check`, `test-b` (218 passed, 2 ignored), and the `atome-cuda` tests (21 plus 4 emulation; the GPU tests skip without a driver).
+
+### 18.4 Measured on the A100 at `4ccf137` (before this pass)
+
+The Colab runs of 2026-12-12 checked out `4ccf137`, which is Pass 14 with its post-A100 changes. This pass's changes were not committed, so they are not in these numbers.
+
+- **GPU suite:** 17 unit tests and 4 emulation tests green, the same results as at `38733e3`. The four new device tests (§18.3) need this pass committed.
+- **`profile-gpu` (`export/gpu_bench/a100/pass16`):** `spx33g` (220,560 × 33G) runs in 2.846 s, 1.34× faster than 3.806 s at `38733e3`, with 3,182 MiB of VRAM. The `M10_33G <= 1.00 s` gate fails.
+
+  | Stage | Time | Share | What it is |
+  | :--- | ---: | ---: | :--- |
+  | `setup_upload` | 0.845 s | 29.7 % | BSR build and upload, scatter dedup, device tables: host work |
+  | `other_overhead` | 0.926 s | 32.5 % | Host restriction tables and CMFD driver, plus device fission, deltas and residual |
+  | `gpu_fine_pcg` | 0.549 s | 19.3 % | 35 sweeps |
+  | `host_cmfd_coarse` | 0.439 s | 15.4 % | Host node assembly 0.19 s; device coarse solves 0.250 s |
+  | `d2h_copy` | 0.085 s | 3.0 % | Node data downloads |
+
+  About 1.6 s is host work that every cold solve repeats; the device part is about 1.2 s. Kernel bandwidth is 49.6 % of the 2,039 GB/s peak for SpMV and 43.9 % for the group PCG; the M8c gate is ≥ 65 %.
+- **`report-assets-gpu`, standard tier: 368.2 s** (426.0 s at `a23ffad`, 484.9 s at the M8b baseline):
+
+  | Stage | A100 (s) | Composition |
+  | :--- | ---: | :--- |
+  | `m7b_bench` | 190.1 | CMFD matrix 112.6 (the CPU Wielandt reference ≈ 96; `2G-CMFD` on the legacy path), NEM revalidation and sector oracle 60.0, cusping S-curve 12.7, convergence 4.4 |
+  | `m7a_scorecard` | 73.0 | `spx-bench` 44.5 (S-curve 18.1 for 15 eigen states, coupled HFP TH 21.6, Conf1/Conf2 4.2), OECD/NEA 17.1, Phénix and the rest 11.4 |
+  | `deplete_demo` (M4) | 30.6 | 120 depletion steps on a 2-group `RZ` demo core, CPU |
+  | `transient_demo` (M6) | 29.1 | CPU |
+  | `kgh_bench` (M6) | 16.8 | CPU |
+  | `th_demo` (M5) | 11.1 | CPU |
+  | `eigen_demo`, `viz_demo`, `m0_m1` | 6.2 | |
+  | `m8b_bench` | 3.5 | was 28.9 at `a23ffad`; its 33G Tier 2b solve takes 2.86 s |
+  | `m8a_bench` | 2.2 | |
+
+  Since `a23ffad`, `m8b` lost 25.4 s, `m7a` 14.3 s and `m7b` 13.9 s. This pass targets about 105 s of what is left: the device Wielandt reference saves about 90 s, and the NEM 1G CMFD on the device about 15 s. That puts the standard report at roughly 260 s.
+
+To measure this pass, commit it, then on Colab:
+
+```sh
+make cuda-test-gpu                                                  # 21 unit tests + 4 emulation tests
+make report-assets-gpu GPU_SLOT=a100 GPU_PRECISION=standard         # against the 368.2 s run above
+ATOME_GPU_WIELANDT=0 make report-assets-gpu GPU_SLOT=a100 GPU_PRECISION=standard   # A/B: CPU Wielandt reference
+```
+
+The `[spx_bench]   N eigen states: ...` lines will split the S-curve and coupled-TH time between host packing and assembly and the GPU eigensolve calls.
+
+### 18.5 Plan after the 368 s run
+
+| # | Item | Report time it addresses (A100) | M10 relevance | Status |
+| :--- | :--- | ---: | :--- | :--- |
+| 1 | Device Wielandt reference | ≈ 96 s | — | done, not yet run on the A100 |
+| 2 | NEM 1G CMFD on the device | ≈ 15 s | Feat 2 proxy | done, not yet run on the A100 |
+| 3 | **Per-solve host setup of the GPU eigensolves.** Reuse the device session and tables when only the cross sections change (S-curve, Anderson iterations, oracle rows), and build the BSR blocks and restriction tables on the device from cell and face data for cold solves | ≈ 40 s `spx-bench` + ≈ 15 s `m7b` FVM rows + 3.8 s `m8b` setup | **Feat 4:** about 1.6 s of the 2.85 s flagship solve | next |
+| 4 | **Device node assembly and fewer host syncs** (fuse the fission, delta and residual reductions; one sync per cycle) | — | **Feat 4:** about 0.5 s of the flagship | after 3 |
+| 5 | `2G-CMFD` on the resident path | ≈ 11 s | — | open |
+| 6 | Profile the CPU M4–M6 demos | 87.6 s (24 % of the report) | proxies for the Feat 2 depletion and transient rows | open |
+| 7 | Kernel bandwidth (2×2 BSR SpMV and group PCG, 44–50 % → ≥ 65 %): block layout, vector loads, warp-per-row | — | M8c gate | open |
+
+Items 3 and 4 serve both goals: they are the next 60 s of the report and the gap between 2.85 s and 1 s on the flagship solve.
+
+### 18.6 Distance to M10 (2026-12-12)
+
+M10 needs all four feats at once, on real `JEFF-3.3` data. Today the benches and reports run on the builtin synthetic bundles (2-group SPX, synthetic ECCO-33). No `JEFF-3.3` bundle and no OpenMC reference result exist in the repository.
+
+| Feat | Target | Where we are | Gap |
+| :--- | :--- | :--- | :--- |
+| **1. Accuracy** (continuous-energy OpenMC on `JEFF-3.3`, experiments) | k ±100 pcm, assembly power ±1 % RMS, pins ±2–3 %, coefficients ±5 % | Data chain and OpenMC deck emitters exist (Service A, `scripts/colab_jeff33_pipeline.sh`, `emit-openmc-tier1-decks`); nothing is measured | **Not measurable yet**: needs a `JEFF-3.3` 33-group bundle and continuous-energy OpenMC references |
+| **2. CPU speed** (M2) | 33G full-core NEM steady state ≤ 10 s | Does not converge at full core (synthetic ECCO-33, standard tolerances). `Tri(1)` at 18 planes (99,252 cells) stalls with a `D_hat` residual of 1.7e-3 after 80 nodal updates: about 590 s for 200 outers, ≈ 3 s per outer. `Hex1` at 18 planes fails in an inner GMRES (relative residual 6.7e-12 after 1,025 iterations, 85 s). A 546-cell 33G core converges in 1.3 s | **Convergence first**, then about an order of magnitude in speed |
+| | Depletion cycle with TH (20–40 steps) ≤ 5 min | Only the 2-group `RZ` demo exists (120 steps, 30.6 s on the Colab CPU) | Workload not built at full-core 33G |
+| | 100 s transients faster than real time | PCQM / BDF-2 demos only | Workload not built at full core |
+| | Scorecard ≤ 1 h | Synthetic-data suite: about 55 min of stage time on the M2 at the extreme tier, 6.1 min on the A100 at standard | Must be re-measured on real 33G data |
+| **3. Proofs** | `C1`–`C21`, hot-path kernels proven or bounded, `unsafe` isolated | `C1`–`C18` and `C21`–`C31` proved (Creusot 211 files), 75 Kani harnesses, `unsafe` confined to `atome-cuda` and the HDF5 boundary of `atome-io`, GPU parity with the CPU oracle at 8.9e-11 pcm and 2.2e-16 on pins | `C19`–`C20` (M8c) and a hot-path coverage audit: the closest feat |
+| **4. GPU** (RTX 5090 reference; measured on the A100) | 33G full-core steady state with pin reconstruction ≤ 1 s | 2.85 s (§18.4) | **2.85×**, mostly host work (items 3–4) |
+| | Coupled pin-resolved steady state ≤ 10 s | Not run at 33G. The 2-group channel-TH proxy (`spx-bench` coupled HFP, 6 Anderson iterations on the M2) takes 21.6 s on the A100 | About 2–3× once item 3 lands; the 33G coupled workload still has to be assembled |
+| | Pin-resolved depletion ≤ 2 min, GPU transients faster than real time | Batched CRAM-16 runs 2,048 zones in 3.9 ms; the coupled cycle and the GPU transient are not built | Workloads to build |
+| | ≥ 10× over the M2 CPU on the same Tier 1 problem | `spx33g` on the M2 CPU: 29.6 s solve (52 cycles, 55 sweeps) after 0.84 s assembly, the same k as the A100's 2.85 s | 10.4×: met on the A100, barely |
+| | M8c: ≥ 65 % bandwidth, 21-point S-curve ≤ 5 s, 59-run BEPU ≤ 60 s / ≤ 5 min | Not started; kernels at 44–50 % of peak | M8c milestone |
+| | VRAM ≤ 6 GB, CPU-oracle parity | 3.2–4.0 GB; parity met | met |
+
+**How aggressive.**
+
+- **GPU (Feat 4).** The flagship solve needs about 3×. The device work, 35 sweeps and the coarse solves, already fits in about 1 s, so this is host-overhead removal (items 3–4), not new numerics. Two caveats:
+  - The reference card, the RTX 5090, has 1/64-rate FP64, so the f64 group PCG will need the `f32` within-group preconditioning the M10 spec allows.
+  - The coupled steady state then needs the warm, setup-free re-solves of item 3.
+- **CPU (Feat 2).** This is the furthest feat. The 33-group full-core NEM, the Feat 2 workload itself, does not converge yet, with two different failure modes, and costs about 3 s per NLI outer on the M2 at `Tri(1)`. Even converging in 40 outers it would take about 2 min, 12× the target. It needs robustness work first (`D_hat` damping at 33 groups, inner-tolerance floors), then algorithmic and parallel speed: the `D_hat` updates and nodal sweeps scale with the group count. The ignored tests `m10_cpu_reference_*` (`atome-cli`) reproduce these numbers.
+- **The critical path is not speed.** It is accuracy (Feat 1: real data and OpenMC references) and the full-scale workloads that do not exist yet (33G coupled steady state, depletion cycle, 100 s transients, M8c batching). Optimization should therefore aim at the shapes those workloads will have: warm re-solves of one mesh with changing cross sections, batched cores, f32/f64 mixed precision. Further shaving of the synthetic-data report is a lower priority.

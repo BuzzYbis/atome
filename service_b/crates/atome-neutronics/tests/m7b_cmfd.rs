@@ -24,9 +24,10 @@ use atome_mesh::{
 };
 use atome_neutronics::{
     CmfdConfig, CmfdGroupMode, CoarseGroupMap, EigenConfig, EigenSolverKind, FvmNeutronicsSolver,
-    HostResidentBackend, MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode,
-    condense_cmfd_operator, solve_adjoint_cmfd, solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd,
-    solve_eigenvalue_cmfd_resident,
+    HostResidentBackend, HostWielandtLinAlg, MultiGroupOperator, NeutronicsOperator, PrecondKind,
+    TransportMode, WielandtStats, condense_cmfd_operator, solve_adjoint_cmfd,
+    solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_resident,
+    wielandt_solve,
 };
 
 fn dense_to_csr(ng: usize, dense: &[f64]) -> CsrMatrixF64 {
@@ -2014,4 +2015,227 @@ fn resident_cmfd_cell_level_matches_cpu_cmfd() {
             );
         }
     }
+}
+
+// ---- Generic Wielandt solve (the algorithm the GPU backend runs) --------------------------------
+
+/// The Wielandt test operators: the resident cores (with and without upscatter), the 19-hex core
+/// in `P1` and a 33-group ECCO-33 core, each with its eigen configuration.
+fn wielandt_test_ops() -> Vec<(String, MultiGroupOperator, EigenConfig)> {
+    let (_, base_cfg) = resident_test_settings();
+    let mut ops = Vec::new();
+    for upscatter in [false, true] {
+        let cfg = EigenConfig {
+            allow_upscatter: upscatter,
+            ..base_cfg
+        };
+        for (label, _, _, op, _) in resident_test_cores_with(upscatter) {
+            ops.push((label, op, cfg));
+        }
+    }
+    let (_, mesh, xs, _, _) = resident_test_cores_with(false).swap_remove(0);
+    let p1 = FvmNeutronicsSolver::new(TransportMode::DiffusionP1, base_cfg);
+    ops.push((
+        "19-hex P1".to_owned(),
+        p1.assemble_system(&mesh, &xs).unwrap(),
+        base_cfg,
+    ));
+
+    let coords = hex_ring_coords(2);
+    let nz = 4_usize;
+    let reg = build_hexz_core_regions(&coords, nz, 1, 2);
+    let base = Hex2dMesh::new(
+        &coords,
+        &reg[..coords.len()],
+        21.0,
+        HexSubdivision::Hex1,
+        None,
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let z: Vec<f64> = (0..=nz).map(|i| 40.0 * usize_to_f64(i)).collect();
+    let mesh33 = HexZMesh::new(
+        base,
+        z,
+        Some(reg.clone()),
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let xs33 = build_ecco33_xs(&reg);
+    let sp3 = FvmNeutronicsSolver::new(TransportMode::TransportSp3, base_cfg);
+    ops.push((
+        "ECCO-33 7-hex".to_owned(),
+        sp3.assemble_system(&mesh33, &xs33).unwrap(),
+        base_cfg,
+    ));
+    ops
+}
+
+/// Generic Wielandt solve on the host backend.
+fn host_wielandt(
+    op: &MultiGroupOperator,
+    cfg: &EigenConfig,
+    adjoint: bool,
+    tol: &EigenTol,
+    guess: Option<(&atome_data::FluxVec, f64)>,
+    keff_fwd: Option<f64>,
+) -> Result<(atome_neutronics::EigenSolution, WielandtStats, u64), atome_data::SolverErr> {
+    let mut b = HostWielandtLinAlg::new(op, adjoint, cfg);
+    let (sol, st) = wielandt_solve(&mut b, cfg, adjoint, tol, guess, keff_fwd)?;
+    Ok((sol, st, b.group_sweeps))
+}
+
+fn assert_same_solution(
+    label: &str,
+    a: &atome_neutronics::EigenSolution,
+    b: &atome_neutronics::EigenSolution,
+) {
+    assert_eq!(a.keff.to_bits(), b.keff.to_bits(), "{label}: keff");
+    assert_eq!(a.flux.0, b.flux.0, "{label}: flux");
+    assert_eq!(a.outer_iters, b.outer_iters, "{label}: outer iterations");
+    assert_eq!(
+        a.residual.to_bits(),
+        b.residual.to_bits(),
+        "{label}: residual"
+    );
+}
+
+/// The generic Wielandt driver on the host backend is the CPU Wielandt solve bit for bit:
+/// forward (cold and warm), adjoint, upscatter, `P1`, 33 groups and forced shift backoffs, with the
+/// same group-sweep count as the CPU profile.
+#[test]
+fn generic_wielandt_host_matches_cpu_wielandt_bitwise() {
+    let (tol, _) = resident_test_settings();
+    for (label, op, cfg) in wielandt_test_ops() {
+        for cfg in [
+            cfg,
+            EigenConfig {
+                wielandt_warm: 0,
+                wielandt_delta_min: 1.0e-6,
+                ..cfg
+            },
+        ] {
+            let tag = format!(
+                "{label} warm={} dmin={:e}",
+                cfg.wielandt_warm, cfg.wielandt_delta_min
+            );
+            let cpu = FvmNeutronicsSolver::new(op.mode, cfg);
+            let (fwd, prof) = cpu.solve_eigenvalue_profiled(&op, &tol).unwrap();
+            let (gen_fwd, st, sweeps) = host_wielandt(&op, &cfg, false, &tol, None, None).unwrap();
+            eprintln!(
+                "[generic wielandt {tag}] outers {} (warm {} shifted {} backoffs {} gmres {}) sweeps {sweeps} vs cpu {}",
+                st.outer_iters,
+                st.warm_iters,
+                st.shifted_iters,
+                st.shift_backoffs,
+                st.gmres_iters,
+                prof.group_sweeps
+            );
+            assert_same_solution(&tag, &gen_fwd, &fwd);
+            assert_eq!(sweeps, prof.group_sweeps, "{tag}: group sweeps");
+            assert_eq!(
+                u64::try_from(st.shift_backoffs).unwrap(),
+                prof.shift_backoffs,
+                "{tag}: backoffs"
+            );
+
+            // Warm start from a perturbed eigenvector (the CPU decides warm-up from its residual).
+            let mut guess = fwd.flux.clone();
+            for (i, v) in guess.0.iter_mut().enumerate() {
+                *v *= 1.0 + 0.01 * f64::from(u32::try_from(i % 7).unwrap());
+            }
+            let warm_cpu = cpu
+                .solve_eigenvalue_with_guess(&op, &tol, Some((&guess, fwd.keff * 1.001)))
+                .unwrap();
+            let (warm_gen, _, _) = host_wielandt(
+                &op,
+                &cfg,
+                false,
+                &tol,
+                Some((&guess, fwd.keff * 1.001)),
+                None,
+            )
+            .unwrap();
+            assert_same_solution(&format!("{tag} warm"), &warm_gen, &warm_cpu);
+
+            let adj = cpu
+                .solve_adjoint_with_guess(&op, Some(fwd.keff), &tol, Some((&fwd.flux, fwd.keff)))
+                .unwrap();
+            let (gen_adj, _, _) = host_wielandt(
+                &op,
+                &cfg,
+                true,
+                &tol,
+                Some((&fwd.flux, fwd.keff)),
+                Some(fwd.keff),
+            )
+            .unwrap();
+            assert_same_solution(&format!("{tag} adjoint"), &gen_adj, &adj);
+        }
+    }
+}
+
+/// Bad inputs fail the generic solve exactly as they fail the CPU solve.
+#[test]
+fn generic_wielandt_rejects_what_the_cpu_rejects() {
+    let (tol, cfg) = resident_test_settings();
+    let (_, _, _, op, _) = resident_test_cores().swap_remove(0);
+    let cpu_err = |cfg: &EigenConfig, tol: &EigenTol| {
+        FvmNeutronicsSolver::new(op.mode, *cfg)
+            .solve_eigenvalue(&op, tol)
+            .unwrap_err()
+    };
+    let bad_tol = EigenTol {
+        k_tol: f64::NAN,
+        ..tol
+    };
+    let no_restart = EigenConfig {
+        gmres_restart: 0,
+        wielandt_warm: 0,
+        ..cfg
+    };
+    let one_outer = EigenConfig {
+        max_outer: 1,
+        ..cfg
+    };
+    for (what, c, t) in [
+        ("invalid tolerance", cfg, bad_tol),
+        ("zero GMRES restart", no_restart, tol),
+        ("one outer iteration", one_outer, tol),
+    ] {
+        let want = cpu_err(&c, &t);
+        let got = host_wielandt(&op, &c, false, &t, None, None).unwrap_err();
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{what}");
+    }
+
+    // A non-finite or non-positive guess falls back to the flat start, like the CPU.
+    let cold = host_wielandt(&op, &cfg, false, &tol, None, None).unwrap().0;
+    let mut nan_flux = cold.flux.clone();
+    nan_flux.0[3] = f64::NAN;
+    for guess in [
+        (&nan_flux, cold.keff),
+        (&cold.flux, -1.0),
+        (&cold.flux, f64::INFINITY),
+    ] {
+        let got = host_wielandt(&op, &cfg, false, &tol, Some(guess), None)
+            .unwrap()
+            .0;
+        assert_same_solution("fallback start", &got, &cold);
+    }
+
+    // A non-fissile core has no fission source to start from.
+    let mut dead = op.clone();
+    dead.nu_sig_f.fill(0.0);
+    let want = FvmNeutronicsSolver::new(dead.mode, cfg)
+        .solve_eigenvalue(&dead, &tol)
+        .unwrap_err();
+    let got = host_wielandt(&dead, &cfg, false, &tol, None, None).unwrap_err();
+    assert_eq!(format!("{got:?}"), format!("{want:?}"));
+
+    // An adjoint eigenvalue far from the forward one fails the CPU's adjoint gate.
+    let want = FvmNeutronicsSolver::new(op.mode, cfg)
+        .solve_adjoint(&op, Some(cold.keff * 1.01), &tol)
+        .unwrap_err();
+    let got = host_wielandt(&op, &cfg, true, &tol, None, Some(cold.keff * 1.01)).unwrap_err();
+    assert_eq!(format!("{got:?}"), format!("{want:?}"));
 }

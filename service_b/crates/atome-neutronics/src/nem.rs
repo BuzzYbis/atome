@@ -24,6 +24,7 @@ use atome_kernel::wielandt::{
 };
 use atome_mesh::{BoundaryCond, FaceDescriptor, FaceKind, GeometryEngine};
 
+use crate::cmfd::coarse_iter::{CoarseEigenSolver, CoarseOutcome, CoarseRequest, CoarseSystem};
 use crate::eigen::{EigenSolution, KineticsParams};
 use crate::krylov::{
     Block2x2Precond, PrecondKind, ScalarPrecond, dot, eisenstat_walker_tol, gmres_matrix_free,
@@ -3628,8 +3629,13 @@ struct Nem1gCmfdAccel {
     c_q_t: Vec<f64>,
     c_rhs: Vec<f64>,
     c_mv: Vec<f64>,
+    c_diag: Vec<f64>,
     krylov: NemKrylovScratch,
 }
+
+/// `BiCGSTAB` cap of an offloaded 1G eigensolve (the CMFD default `coarse_max_inner`: Jacobi
+/// preconditioning needs more iterations than the CPU path's `ILU(0)`).
+const NEM_OFFLOAD_MAX_INNER: usize = 500;
 
 fn csr_1g_matvec(
     n: usize,
@@ -3896,6 +3902,7 @@ impl Nem1gCmfdAccel {
             c_q_t: vec![0.0_f64; nc],
             c_rhs: vec![0.0_f64; nc],
             c_mv: vec![0.0_f64; nc],
+            c_diag: vec![0.0_f64; nc],
             krylov: NemKrylovScratch::new(nc),
         }
     }
@@ -4386,15 +4393,51 @@ impl Nem1gCmfdAccel {
         omega: f64,
         max_inner: usize,
         gmres_restart: usize,
+        offload: Option<&mut (dyn CoarseEigenSolver + '_)>,
     ) -> (f64, bool) {
         self.collapse_cells(xs, mode, phi, 1.0e-30);
         self.assemble_matrix(mesh, slots, face_j0, 0.05);
-        match self.solve_eigen_1g(k_cur, coarse_tol, max_outer, max_inner, gmres_restart) {
+        let offloaded =
+            offload.and_then(|o| self.offload_eigen_1g(o, k_cur, coarse_tol, max_outer));
+        let solved = match offloaded {
+            Some(k_cmfd) => Ok(k_cmfd),
+            None => self.solve_eigen_1g(k_cur, coarse_tol, max_outer, max_inner, gmres_restart),
+        };
+        match solved {
             Ok(k_cmfd) => {
                 let prolonged = self.prolong_into(mode, omega, phi);
                 (if prolonged { k_cmfd } else { k_cur }, prolonged)
             }
             Err(_) => (k_cur, false),
+        }
+    }
+
+    /// The 1G eigensolve of [`Self::solve_eigen_1g`] offered to `offload` (the coarse algorithm
+    /// with Jacobi `BiCGSTAB`, e.g. on the device): the eigenvalue with `c_phi` set, or `None`
+    /// (declined, broke down or failed: the CPU `ILU(0)` solve runs instead).
+    fn offload_eigen_1g(
+        &mut self,
+        offload: &mut (dyn CoarseEigenSolver + '_),
+        k_cur: f64,
+        tol: f64,
+        max_outer: usize,
+    ) -> Option<f64> {
+        for (d, &slot) in self.c_diag.iter_mut().zip(&self.diag_slots) {
+            *d = self.values[slot];
+        }
+        let sys = CoarseSystem {
+            n: self.n_cells,
+            indptr: &self.indptr,
+            indices: &self.indices,
+            values: &self.values,
+            diag: &self.c_diag,
+            diag_f: &self.diag_f,
+            phi_init: &self.phi_pos,
+        };
+        let req = CoarseRequest::new(k_cur, tol, max_outer, NEM_OFFLOAD_MAX_INNER);
+        match offload.coarse_eigen(&sys, &req, &mut self.c_phi) {
+            Ok(CoarseOutcome::Solved { k, .. }) if k.is_finite() && k > 0.0 => Some(k),
+            _ => None,
         }
     }
 }
@@ -4503,6 +4546,25 @@ impl TrigonalNemSolver {
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
     ) -> Result<NodalEigenSolution, SolverErr> {
+        self.solve_eigenvalue_offload(mesh, xs, tol, guess, None)
+    }
+
+    /// [`Self::solve_eigenvalue_with_guess`] with the cell-level 1G CMFD eigensolves of the NLI
+    /// cycles offered to `offload` (a device coarse solver: the coarse algorithm with Jacobi
+    /// `BiCGSTAB`); a declined, failed or broken-down offloaded solve falls back to the CPU
+    /// `ILU(0)` solve of that cycle. The accelerator only steers the NLI iteration: the converged
+    /// nodal eigenpair is the CPU one within the outer tolerances.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if validation fails or NLI / Wielandt iterations do not converge.
+    pub fn solve_eigenvalue_offload(
+        &self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+        offload: Option<&mut (dyn CoarseEigenSolver + '_)>,
+    ) -> Result<NodalEigenSolution, SolverErr> {
         self.validate_inputs(mesh, xs, tol)?;
         let pattern = MeshSparsityPattern::build(mesh)?;
         let slots = NemSparsitySlots::from_pattern(&pattern, mesh.faces())?;
@@ -4591,6 +4653,7 @@ impl TrigonalNemSolver {
                 &mut sweep_ws,
                 &mut face_evals,
                 state,
+                offload,
             )
         } else {
             self.run_nli_wielandt_loop(
@@ -4679,6 +4742,7 @@ impl TrigonalNemSolver {
             &mut f64,
             &mut usize,
         ),
+        offload: Option<&mut (dyn CoarseEigenSolver + '_)>,
     ) -> Result<(f64, f64, f64), SolverErr> {
         let (rhs_work, phi_work) = work_vecs;
         let (cycle, dhat_frozen, cmfd_omega, max_d_hat_residual, nodal_updates) = ctrl;
@@ -4735,6 +4799,7 @@ impl TrigonalNemSolver {
             cmfd_omega,
             self.config.max_inner,
             self.config.gmres_restart,
+            offload,
         );
         let q_t = nem_op.apply_f(phi_work)?;
         let k_next = if prolonged {
@@ -4785,6 +4850,7 @@ impl TrigonalNemSolver {
             &mut f64,
             &mut usize,
         ),
+        mut offload: Option<&mut (dyn CoarseEigenSolver + '_)>,
     ) -> Result<NodalEigenSolution, SolverErr> {
         let (phi, q, k, k_prev, outer_rel, total_outer) = state;
         let mut nodal_updates = 0_usize;
@@ -4821,6 +4887,7 @@ impl TrigonalNemSolver {
                     &mut nodal_updates,
                 ),
                 (phi, q, k, k_prev, outer_rel, total_outer),
+                offload.as_deref_mut(),
             )?;
             if cycle >= 1 && dq > 2.5 * prev_dq {
                 cmfd_omega = (cmfd_omega * 0.5).max(0.125);

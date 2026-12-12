@@ -421,3 +421,95 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         Ok(())
     }
 }
+
+/// Counters of a [`GpuCoarseEigen`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuCoarseEigenStats {
+    /// Solves requested.
+    pub solves: usize,
+    /// Solves that converged or stopped at their outer cap.
+    pub solved: usize,
+    /// Solves that broke down.
+    pub failed: usize,
+    /// Outer iterations of the solved problems.
+    pub outers: usize,
+    /// `BiCGSTAB` iterations of the solved problems.
+    pub inner_iters: usize,
+    /// Time in the device solves `[ns]`.
+    pub solve_ns: u64,
+    /// Host-device bytes moved.
+    pub bytes_moved: usize,
+}
+
+/// Device [`CoarseEigenSolver`] for the CPU drivers (the NEM accelerator's cell-level 1G
+/// eigensolves): [`atome_neutronics::coarse_eigen_iterate`] on the device primitives, bit for bit
+/// what the host mirror `HostCoarseEigen` computes, with buffers (and the uploaded CSR pattern)
+/// kept across solves of equal size.
+pub struct GpuCoarseEigen<'a> {
+    lib: &'a GpuKernelLibrary,
+    stream: Arc<CudaStream>,
+    buffers: Option<DeviceCoarseBuffers>,
+    /// Counters of the solves so far.
+    pub stats: GpuCoarseEigenStats,
+}
+
+impl<'a> GpuCoarseEigen<'a> {
+    /// Device coarse eigensolver on the default stream of `rt`.
+    #[must_use]
+    pub fn new(rt: &'a crate::context::CudaRuntime, lib: &'a GpuKernelLibrary) -> Self {
+        Self {
+            lib,
+            stream: rt.context().default_stream(),
+            buffers: None,
+            stats: GpuCoarseEigenStats::default(),
+        }
+    }
+}
+
+impl atome_neutronics::CoarseEigenSolver for GpuCoarseEigen<'_> {
+    fn coarse_eigen(
+        &mut self,
+        sys: &CoarseSystem<'_>,
+        req: &atome_neutronics::CoarseRequest,
+        phi_out: &mut [f64],
+    ) -> Result<atome_neutronics::CoarseOutcome, SolverErr> {
+        let t0 = std::time::Instant::now();
+        self.stats.solves += 1;
+        let nnz = sys.indices.len();
+        if !self.buffers.as_ref().is_some_and(|b| b.fits(sys.n, nnz)) {
+            self.buffers = None;
+            self.buffers = Some(DeviceCoarseBuffers::new(&self.stream, sys.n, nnz)?);
+        }
+        let b = self
+            .buffers
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("device coarse buffers".to_owned()))?;
+        let mut bytes = 0_usize;
+        let mut la = DeviceCoarseLinAlg {
+            lib: self.lib,
+            stream: &self.stream,
+            b,
+            bytes: &mut bytes,
+        };
+        let out = atome_neutronics::coarse_eigen_iterate(&mut la, sys, req, phi_out)?;
+        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(bytes);
+        self.stats.solve_ns = self
+            .stats
+            .solve_ns
+            .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        match out {
+            atome_neutronics::CoarseOutcome::Solved {
+                outers,
+                inner_iters,
+                ..
+            } => {
+                self.stats.solved += 1;
+                self.stats.outers += outers;
+                self.stats.inner_iters += inner_iters;
+            }
+            atome_neutronics::CoarseOutcome::Failed => self.stats.failed += 1,
+            atome_neutronics::CoarseOutcome::NotOffered => {}
+        }
+        Ok(out)
+    }
+}

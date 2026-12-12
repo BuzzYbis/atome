@@ -10,10 +10,13 @@ use std::time::Instant;
 use atome_data::{Bsr2x2MatrixF64, EigenTol, FluxVec, MacroXsField};
 use atome_kernel::cast::usize_to_f64;
 use atome_mesh::GeometryEngine;
+#[cfg(feature = "cuda")]
+use atome_neutronics::EigenSolverKind;
 use atome_neutronics::{
-    Block2x2Precond, CmfdConfig, CmfdEigenSolution, EigenConfig, FvmNeutronicsSolver,
-    MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode, solve_adjoint_cmfd,
-    solve_eigenvalue_cmfd, solve_sp3_pcg_precond,
+    Block2x2Precond, CmfdConfig, CmfdEigenSolution, EigenConfig, EigenSolution,
+    FvmNeutronicsSolver, MultiGroupOperator, NeutronicsOperator, NodalEigenSolution, PrecondKind,
+    TransportMode, TrigonalNemSolver, solve_adjoint_cmfd, solve_eigenvalue_cmfd,
+    solve_sp3_pcg_precond,
 };
 use atome_viz::telemetry::write_run_metadata_csv;
 
@@ -21,14 +24,19 @@ use crate::detect_host_hardware;
 
 #[cfg(feature = "cuda")]
 use atome_cuda::{
-    CudaRuntime, GpuCram16Engine, GpuKernelLibrary, GpuSp3SessionCache, GpuSp3Solver,
-    GpuTelemetrySample, PtxDiskCache, apply_gpu_telemetry_to_metadata, cram_chunk_zones,
-    uniform_positive_flux_seed,
+    CudaRuntime, GpuCoarseEigen, GpuCram16Engine, GpuKernelLibrary, GpuSp3SessionCache,
+    GpuSp3Solver, GpuTelemetrySample, PtxDiskCache, apply_gpu_telemetry_to_metadata,
+    cram_chunk_zones, gpu_device_coarse_enabled, gpu_wielandt_enabled, uniform_positive_flux_seed,
 };
 
 /// Minimum 3D problem unknown count required to dispatch an eigensolve onto the GPU instead of fast
 /// in-L2 CPU solvers (keeps `< 65k` `DoF` 3D sweeps like `m7b` cusping on CPU `IC(0)`).
 const GPU_MIN_TOTAL_DOF: usize = 65_536;
+
+/// Smallest nodal mesh whose NEM accelerator solves its cell-level 1G CMFD eigenproblems on the
+/// device (below it kernel launches cost more than the CPU `ILU(0)` solve saves).
+#[cfg(feature = "cuda")]
+const NEM_DEVICE_COARSE_MIN_CELLS: usize = 32_768;
 #[cfg(feature = "cuda")]
 use atome_depletion::{CramConfig, CramForm, CramOrder, cram_expm_vec};
 #[cfg(feature = "cuda")]
@@ -149,6 +157,19 @@ impl CudaBackendCtx {
             oracle_pin_rel_err: pin_rel,
         }
     }
+}
+
+/// Reports NEM accelerator cycles whose device 1G eigensolve broke down (each fell back to the
+/// CPU `ILU(0)` solve of that cycle).
+#[cfg(feature = "cuda")]
+#[allow(
+    clippy::print_stderr,
+    reason = "a silent CPU fallback would hide a slower path in GPU benchmark logs"
+)]
+fn warn_nem_coarse_fallbacks(failed: usize, solves: usize) {
+    eprintln!(
+        "atome-cuda: {failed}/{solves} NEM 1G CMFD device eigensolves broke down; those cycles used the CPU solve"
+    );
 }
 
 /// Execution backend selector shared by all M0–M8b CLI drivers.
@@ -347,6 +368,83 @@ impl ComputeBackend {
         }
         solve_eigenvalue_cmfd(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess)
             .map_err(|e| format!("cpu eigen cmfd: {e:?}"))
+    }
+
+    /// Solves the Level-2 nodal (`TrigonalNemSolver`) forward eigenproblem from an optional warm
+    /// start. On CUDA, meshes of at least `NEM_DEVICE_COARSE_MIN_CELLS` cells solve the NLI cycles'
+    /// cell-level 1G CMFD eigenproblems on the device (`GpuCoarseEigen`; `ATOME_GPU_COARSE=0`
+    /// keeps them on the CPU); the nodal sweeps and `D_hat` updates stay on the CPU.
+    ///
+    /// # Errors
+    /// Returns an error string if the nodal solve fails.
+    pub(crate) fn solve_nem_eigen(
+        &mut self,
+        nem: &TrigonalNemSolver,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+    ) -> Result<NodalEigenSolution, String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self
+            && mesh.num_cells() >= NEM_DEVICE_COARSE_MIN_CELLS
+            && gpu_device_coarse_enabled()
+        {
+            let mut dev = GpuCoarseEigen::new(&ctx.rt, &ctx.lib);
+            let sol = nem
+                .solve_eigenvalue_offload(mesh, xs, tol, guess, Some(&mut dev))
+                .map_err(|e| format!("nem (device 1G CMFD): {e:?}"))?;
+            let stats = dev.stats;
+            ctx.record_bytes(stats.bytes_moved);
+            if stats.failed > 0 {
+                warn_nem_coarse_fallbacks(stats.failed, stats.solves);
+            }
+            return Ok(sol);
+        }
+        nem.solve_eigenvalue_with_guess(mesh, xs, tol, guess)
+            .map_err(|e| format!("nem: {e:?}"))
+    }
+
+    /// Solves the forward fundamental mode of `op` with the unaccelerated Wielandt algorithm of
+    /// `neut.config` (the reference solve of the CMFD benchmarks) and returns the solution with
+    /// its multigroup loss-sweep count. On CUDA, medium/large `SP3` operators run the same
+    /// algorithm on the device (`GpuSp3Solver::solve_wielandt_gpu_cached`; `ATOME_GPU_WIELANDT=0`
+    /// keeps the CPU solve), so CMFD speedups compare like with like.
+    ///
+    /// # Errors
+    /// Returns an error string if the solve fails.
+    pub(crate) fn solve_wielandt_profiled(
+        &mut self,
+        op: &MultiGroupOperator,
+        neut: &FvmNeutronicsSolver,
+        tol: &EigenTol,
+    ) -> Result<(EigenSolution, u64), String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self
+            && op.mode == TransportMode::TransportSp3
+            && op.total_dof() >= GPU_MIN_TOTAL_DOF
+            && neut.config.solver == EigenSolverKind::Wielandt
+            && gpu_wielandt_enabled()
+        {
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let (sol, _, gst) = sp3
+                .solve_wielandt_gpu_cached(
+                    op,
+                    &neut.config,
+                    false,
+                    tol,
+                    None,
+                    None,
+                    &mut ctx.sp3_cache,
+                )
+                .map_err(|e| format!("gpu wielandt: {e:?}"))?;
+            ctx.record_bytes(gst.bytes_moved);
+            return Ok((sol, gst.group_sweeps));
+        }
+        let (sol, prof) = neut
+            .solve_eigenvalue_profiled(op, tol)
+            .map_err(|e| format!("cpu wielandt: {e:?}"))?;
+        Ok((sol, prof.group_sweeps))
     }
 
     /// Solves forward criticality on `op`, automatically upgrading to `1G-odCMFD` on CUDA

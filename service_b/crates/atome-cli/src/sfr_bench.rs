@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -17,7 +18,7 @@ use atome_data::{
     encode_strictly_ascending_f64_keys, reconstruct_core_pin_powers,
 };
 use atome_kernel::axial::{AXIAL_MAX_LAYERS, axial_zone_layers};
-use atome_kernel::cast::usize_to_f64;
+use atome_kernel::cast::{u64_to_f64, usize_to_f64};
 use atome_kernel::hexgeom::prism_cell_index;
 use atome_kernel::perm::validate_index_map;
 use atome_mesh::{
@@ -586,6 +587,26 @@ fn pack_spx_macro_xs(
     Ok(xs)
 }
 
+/// Phases of the spx-bench solves timed per stage (cross-section packing, operator assembly,
+/// eigensolve, steady TH solve): on CUDA the host phases are what the device does not hide.
+const SPX_PHASES: [&str; 4] = ["xs", "assembly", "eigensolve", "TH"];
+/// Cumulative wall time `[ns]` of each [`SPX_PHASES`] entry since the last stage line.
+static SPX_PHASE_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Eigen-state solves since the last stage line.
+static SPX_EIG_STATES: AtomicU64 = AtomicU64::new(0);
+
+fn spx_phase_add(phase: usize, t0: Instant) {
+    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    SPX_PHASE_NS[phase].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// Takes (and resets) the phase times `[s]` and eigen-state count accumulated so far.
+fn take_spx_phases() -> ([f64; 4], u64) {
+    let secs =
+        std::array::from_fn(|i| u64_to_f64(SPX_PHASE_NS[i].swap(0, Ordering::Relaxed)) * 1.0e-9);
+    (secs, SPX_EIG_STATES.swap(0, Ordering::Relaxed))
+}
+
 fn solve_spx_eig_state(
     ctx: &SpxSolveCtx<'_>,
     regions_3d: &[usize],
@@ -614,7 +635,11 @@ fn solve_spx_eig_state_xs(
     guess: Option<(&FluxVec, f64)>,
     backend: &mut ComputeBackend,
 ) -> Result<(MultiGroupOperator, FluxVec, f64, MacroXsField), String> {
+    SPX_EIG_STATES.fetch_add(1, Ordering::Relaxed);
+    let t_xs = Instant::now();
     let xs = pack_spx_macro_xs(ctx, regions_3d, t_eff_node, t_na_node, rho_na_node)?;
+    spx_phase_add(0, t_xs);
+    let t_asm = Instant::now();
     let op = MultiGroupOperator::assemble_with_pattern(
         ctx.neut.mode,
         ctx.mesh,
@@ -623,6 +648,8 @@ fn solve_spx_eig_state_xs(
         ctx.pattern,
     )
     .map_err(|e| format!("spx assemble: {e:?}"))?;
+    spx_phase_add(1, t_asm);
+    let t_solve = Instant::now();
     let (flux, keff) = if let Some(cfg) = ctx.cmfd {
         let sol = backend
             .solve_eigen_cmfd(ctx.mesh, &xs, &op, &ctx.neut.config, &cfg, ctx.tol, guess)?
@@ -632,6 +659,7 @@ fn solve_spx_eig_state_xs(
         let (k, f, _) = backend.solve_eigen_op(&op, ctx.neut, ctx.tol, guess)?;
         (f, k)
     };
+    spx_phase_add(2, t_solve);
     Ok((op, flux, keff, xs))
 }
 
@@ -1016,7 +1044,9 @@ fn run_spx_coupled_th_full(
             let (qp, qd) = op.cell_prompt_and_decay_power(&phi_p.0)?;
             let qc: Vec<f64> = qp.iter().zip(&qd).map(|(&a, &b)| a + b).collect();
             let pn = mapper.neutronics_power_to_th(&qc, ctx.mesh.cell_volumes())?;
+            let t_th = Instant::now();
             let th_next = th_model.solve_steady_with_guess(&pn, &bc, Some(&coupler_th))?;
+            spx_phase_add(3, t_th);
             coupler_th = th_next.clone();
             Ok((ke, qc, th_next))
         })
@@ -2257,6 +2287,15 @@ fn log_spx_stage(msg: &str, t_start: Instant) {
         "[spx_bench] {msg} elapsed={:.1}s",
         t_start.elapsed().as_secs_f64()
     );
+    let (secs, states) = take_spx_phases();
+    if states > 0 || secs[3] > 0.0 {
+        let phases: Vec<String> = SPX_PHASES
+            .iter()
+            .zip(secs)
+            .map(|(name, t)| format!("{name} {t:.2}s"))
+            .collect();
+        println!("[spx_bench]   {states} eigen states: {}", phases.join(" "));
+    }
     let _ = std::io::stdout().flush();
 }
 
@@ -2284,6 +2323,7 @@ fn execute_spx_bench_stages(
         .density(Kelvin::new(720.0), Pascal::new(2.0e5))
         .map_err(|e| format!("na density: {e:?}"))?;
     let rho_na_iso = vec![rho_na_nom; n_nodes];
+    let _ = take_spx_phases();
 
     let (op_conf1, phi_conf1, keff_conf1) = solve_spx_eig_state(
         ctx,

@@ -2344,7 +2344,7 @@ impl FvmNeutronicsSolver {
         Self { mode, config }
     }
 
-    fn apply_loss_into(
+    pub(crate) fn apply_loss_into(
         op: &MultiGroupOperator,
         adjoint: bool,
         x: &[f64],
@@ -2370,7 +2370,7 @@ impl FvmNeutronicsSolver {
         }
     }
 
-    fn apply_fiss_into(
+    pub(crate) fn apply_fiss_into(
         op: &MultiGroupOperator,
         adjoint: bool,
         x: &[f64],
@@ -2534,7 +2534,7 @@ impl FvmNeutronicsSolver {
         Ok(res_sq.sqrt() / f_norm)
     }
 
-    fn canonicalize_sign(op: &MultiGroupOperator, phi: &mut [f64], q: &mut [f64]) {
+    pub(crate) fn canonicalize_sign(op: &MultiGroupOperator, phi: &mut [f64], q: &mut [f64]) {
         let mut best_abs = 0.0_f64;
         let mut best_val = 1.0_f64;
         for g in 0..op.n_groups {
@@ -2556,7 +2556,7 @@ impl FvmNeutronicsSolver {
         }
     }
 
-    fn validate_eigen_tol(tol: &EigenTol) -> Result<(), SolverErr> {
+    pub(crate) fn validate_eigen_tol(tol: &EigenTol) -> Result<(), SolverErr> {
         if !tol.k_tol.is_finite()
             || tol.k_tol <= 0.0
             || !tol.flux_tol.is_finite()

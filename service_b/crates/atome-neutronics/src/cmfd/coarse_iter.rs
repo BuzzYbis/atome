@@ -318,6 +318,64 @@ fn distinct(slots: &[CoarseSlot]) -> Result<(), SolverErr> {
     Ok(())
 }
 
+/// A solver of coarse eigenproblems offered to the CPU drivers (a device backend): the same
+/// contract as [`coarse_eigen_iterate`] on its own vector primitives.
+pub trait CoarseEigenSolver {
+    /// Solves `sys` per `req` into `phi_out` (`NotOffered` declines, `Failed` broke down).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on invalid input or a backend failure.
+    fn coarse_eigen(
+        &mut self,
+        sys: &CoarseSystem<'_>,
+        req: &CoarseRequest,
+        phi_out: &mut [f64],
+    ) -> Result<CoarseOutcome, SolverErr>;
+}
+
+/// [`CoarseEigenSolver`] running [`coarse_eigen_iterate`] on the host mirror [`HostCoarseLinAlg`]
+/// (bit for bit what the device solver computes), with counters.
+#[derive(Debug, Default)]
+pub struct HostCoarseEigen {
+    la: HostCoarseLinAlg,
+    /// Solves requested.
+    pub solves: usize,
+    /// Solves that converged or stopped at their outer cap.
+    pub solved: usize,
+    /// Solves that broke down.
+    pub failed: usize,
+    /// Outer iterations of the solved problems.
+    pub outers: usize,
+    /// `BiCGSTAB` iterations of the solved problems.
+    pub inner_iters: usize,
+}
+
+impl CoarseEigenSolver for HostCoarseEigen {
+    fn coarse_eigen(
+        &mut self,
+        sys: &CoarseSystem<'_>,
+        req: &CoarseRequest,
+        phi_out: &mut [f64],
+    ) -> Result<CoarseOutcome, SolverErr> {
+        self.solves += 1;
+        let out = coarse_eigen_iterate(&mut self.la, sys, req, phi_out)?;
+        match out {
+            CoarseOutcome::Solved {
+                outers,
+                inner_iters,
+                ..
+            } => {
+                self.solved += 1;
+                self.outers += outers;
+                self.inner_iters += inner_iters;
+            }
+            CoarseOutcome::Failed => self.failed += 1,
+            CoarseOutcome::NotOffered => {}
+        }
+        Ok(out)
+    }
+}
+
 /// Validates the shape of a coarse system (CSR monotone and in range, lengths consistent).
 ///
 /// # Errors

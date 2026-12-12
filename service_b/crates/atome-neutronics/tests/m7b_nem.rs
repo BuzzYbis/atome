@@ -1515,3 +1515,95 @@ fn cmfd_accelerated_nli_timing_and_split_mode_parity() {
         );
     }
 }
+
+/// Offload double of a coarse solver that declines, breaks down or errors on every request.
+struct RefusingOffload(atome_neutronics::CoarseOutcome, bool);
+
+impl atome_neutronics::CoarseEigenSolver for RefusingOffload {
+    fn coarse_eigen(
+        &mut self,
+        _sys: &atome_neutronics::CoarseSystem<'_>,
+        _req: &atome_neutronics::CoarseRequest,
+        _phi_out: &mut [f64],
+    ) -> Result<atome_neutronics::CoarseOutcome, atome_data::SolverErr> {
+        if self.1 {
+            return Err(atome_data::SolverErr::InvalidInput(
+                "injected offload failure".to_owned(),
+            ));
+        }
+        Ok(self.0)
+    }
+}
+
+/// The NLI cycles' cell-level 1G CMFD eigensolves offloaded to the coarse algorithm (Jacobi
+/// `BiCGSTAB`, here on its bit-exact host mirror: what the GPU runs) steer the iteration to the
+/// CPU nodal eigenpair; a declined, broken-down or failing offload leaves the CPU solve unchanged
+/// bit for bit (each cycle falls back to the `ILU(0)` solve).
+#[test]
+fn nem_coarse_offload_converges_to_the_cpu_nodal_eigenpair() {
+    let tol = EigenTol::verification();
+    let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+        mode: TransportMode::TransportSp3,
+        tl_order: TransverseLeakageOrder::Quadratic,
+        d_hat_tol: 1.0e-10,
+        ..Default::default()
+    });
+    for (layers, blanket, sub) in [
+        (10, 2, HexSubdivision::Tri(1)),
+        (6, 2, HexSubdivision::Hex1),
+        (8, 2, HexSubdivision::Tri(2)),
+    ] {
+        let (mesh, xs) = build_7hex_heterogeneous_core(layers, blanket, sub);
+        let cpu = nem.solve_eigenvalue(&mesh, &xs, &tol).unwrap();
+
+        let mut host = atome_neutronics::HostCoarseEigen::default();
+        let off = nem
+            .solve_eigenvalue_offload(&mesh, &xs, &tol, None, Some(&mut host))
+            .unwrap();
+        let na = cpu.flux.0.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let nb = off.flux.0.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let df = cpu
+            .flux
+            .0
+            .iter()
+            .zip(&off.flux.0)
+            .map(|(a, b)| (a / na - b / nb).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let dk = (off.keff - cpu.keff).abs();
+        println!(
+            "[nem offload {sub:?} {layers}L] k {:.12} vs {:.12} |dk| {dk:.2e} flux {df:.2e} outers {} vs {} | coarse solves {} solved {} failed {} outers {} bicgstab {}",
+            off.keff,
+            cpu.keff,
+            off.outer_iters,
+            cpu.outer_iters,
+            host.solves,
+            host.solved,
+            host.failed,
+            host.outers,
+            host.inner_iters
+        );
+        assert!(host.solved > 0, "{sub:?}: the offload was never used");
+        assert!(dk <= 1.0e-9, "{sub:?}: |dk| {dk:e}");
+        assert!(df <= 1.0e-7, "{sub:?}: flux rel L2 {df:e}");
+        assert!(off.max_d_hat_residual <= 1.0e-9);
+        let adj = nem
+            .solve_adjoint(&off.nem_operator, Some(off.keff), &tol)
+            .unwrap();
+        assert!((adj.keff - off.keff).abs() * 1.0e5 < 1.0e-6);
+
+        for refusing in [
+            RefusingOffload(atome_neutronics::CoarseOutcome::NotOffered, false),
+            RefusingOffload(atome_neutronics::CoarseOutcome::Failed, false),
+            RefusingOffload(atome_neutronics::CoarseOutcome::Failed, true),
+        ] {
+            let mut r = refusing;
+            let fb = nem
+                .solve_eigenvalue_offload(&mesh, &xs, &tol, None, Some(&mut r))
+                .unwrap();
+            assert_eq!(fb.keff.to_bits(), cpu.keff.to_bits(), "{sub:?}: fallback k");
+            assert_eq!(fb.flux.0, cpu.flux.0, "{sub:?}: fallback flux");
+            assert_eq!(fb.outer_iters, cpu.outer_iters);
+        }
+    }
+}

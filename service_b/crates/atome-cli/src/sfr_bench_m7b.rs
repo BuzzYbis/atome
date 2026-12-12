@@ -1002,12 +1002,14 @@ fn eval_cmfd_case(
         .assemble_system(mesh, xs)
         .map_err(|e| format!("cmfd {case_label} asm: {e:?}"))?;
 
+    // The Wielandt reference runs on the same backend as the CMFD rows (device on CUDA for the
+    // full-core case), so the speedup column compares algorithms on one machine.
     let t_w = Instant::now();
-    let (w_sol, w_prof) = fvm
-        .solve_eigenvalue_profiled(&op, tol)
-        .map_err(|e| format!("cmfd {case_label} wielandt: {e:?}"))?;
+    let (w_sol, w_group_sweeps) = backend
+        .solve_wielandt_profiled(&op, &fvm, tol)
+        .map_err(|e| format!("cmfd {case_label} wielandt: {e}"))?;
     let w_ms = t_w.elapsed().as_secs_f64() * 1.0e3;
-    let w_sweeps = usize::try_from(w_prof.group_sweeps).unwrap_or(usize::MAX);
+    let w_sweeps = usize::try_from(w_group_sweeps).unwrap_or(usize::MAX);
 
     let mut out = vec![CmfdBenchRow {
         case_label,
@@ -1901,8 +1903,8 @@ fn solve_sector_conf1_nem_mode(
     ctx: &SectorOracleCtx<'_>,
     mesh: &HexZMesh,
     xs: &MacroXsField,
-    sub: HexSubdivision,
-    axis_mode: NodalAxisMode,
+    (sub, axis_mode): (HexSubdivision, NodalAxisMode),
+    backend: &mut ComputeBackend,
 ) -> Result<(f64, Vec<f64>, f64), String> {
     let nem = TrigonalNemSolver::new(TrigonalNemConfig {
         mode: TransportMode::TransportSp3,
@@ -1913,9 +1915,9 @@ fn solve_sector_conf1_nem_mode(
         ..Default::default()
     });
     let t0 = Instant::now();
-    let sol = nem
-        .solve_eigenvalue(mesh, xs, ctx.tol)
-        .map_err(|e| format!("sector nem {sub:?} {axis_mode:?}: {e:?}"))?;
+    let sol = backend
+        .solve_nem_eigen(&nem, mesh, xs, ctx.tol, None)
+        .map_err(|e| format!("sector nem {sub:?} {axis_mode:?}: {e}"))?;
     let ms = t0.elapsed().as_secs_f64() * 1.0e3;
     let p_th_w = if ctx.sec_map.sector_120 { 1.0e9 } else { 3.0e9 };
     let sa_w = assembly_powers_nem(
@@ -1932,14 +1934,17 @@ fn solve_sector_conf1_nem_mode(
 fn solve_sector_conf1_nem_modes(
     ctx: &SectorOracleCtx<'_>,
     sub: HexSubdivision,
+    backend: &mut ComputeBackend,
 ) -> Result<[(f64, Vec<f64>, f64); 3], String> {
     let ng = ctx.bundle.manifest().num_groups;
     let (mesh, _, regs) =
         build_spx_hex_z_mesh(ctx.sec_map, sub, ctx.nz_segs, ng, ctx.lut, (0.0, 0.0, 0.0))?;
     let xs = pack_iso_spx_xs(ctx.bundle, ctx.lut, &mesh, &regs, 900.0, 720.0, ctx.rho_na)?;
-    let full = solve_sector_conf1_nem_mode(ctx, &mesh, &xs, sub, NodalAxisMode::Full3d)?;
-    let axial = solve_sector_conf1_nem_mode(ctx, &mesh, &xs, sub, NodalAxisMode::AxialOnly)?;
-    let radial = solve_sector_conf1_nem_mode(ctx, &mesh, &xs, sub, NodalAxisMode::RadialOnly)?;
+    let full = solve_sector_conf1_nem_mode(ctx, &mesh, &xs, (sub, NodalAxisMode::Full3d), backend)?;
+    let axial =
+        solve_sector_conf1_nem_mode(ctx, &mesh, &xs, (sub, NodalAxisMode::AxialOnly), backend)?;
+    let radial =
+        solve_sector_conf1_nem_mode(ctx, &mesh, &xs, (sub, NodalAxisMode::RadialOnly), backend)?;
     Ok([full, axial, radial])
 }
 
@@ -2007,8 +2012,8 @@ fn run_spx_sector_oracle(
             &ctx,
             &mesh_h1,
             &xs_h1,
-            HexSubdivision::Hex1,
-            NodalAxisMode::Full3d,
+            (HexSubdivision::Hex1, NodalAxisMode::Full3d),
+            backend,
         )?;
         return Ok(SpxSectorOracleResult {
             n_sas: sec_map.assemblies.len(),
@@ -2026,11 +2031,11 @@ fn run_spx_sector_oracle(
     }
 
     let [nem_h1_full, nem_h1_ax, nem_h1_rad] =
-        solve_sector_conf1_nem_modes(&ctx, HexSubdivision::Hex1)?;
+        solve_sector_conf1_nem_modes(&ctx, HexSubdivision::Hex1, backend)?;
     let (_, k_t1_fvm, pd_t1_fvm, ms_t1_fvm) =
         solve_sector_conf1_fvm(&ctx, HexSubdivision::Tri(1), ctx.nz_segs, backend)?;
     let [nem_t1_full, nem_t1_ax, nem_t1_rad] =
-        solve_sector_conf1_nem_modes(&ctx, HexSubdivision::Tri(1))?;
+        solve_sector_conf1_nem_modes(&ctx, HexSubdivision::Tri(1), backend)?;
     let (tri2_cells, k_tri2, pd_tri2, ms_tri2) =
         solve_sector_conf1_fvm(&ctx, HexSubdivision::Tri(2), ctx.nz_segs, backend)?;
     let nz_ref =
@@ -2134,17 +2139,18 @@ fn run_m7b_spx_revalidation(
         ..Default::default()
     });
     let t_nem = Instant::now();
-    let sol_nem_c1 = nem
-        .solve_eigenvalue(&mesh, &xs_conf1, &tol)
-        .map_err(|e| format!("spx nem c1: {e:?}"))?;
-    let sol_nem_c2 = nem
-        .solve_eigenvalue_with_guess(
+    let sol_nem_c1 = backend
+        .solve_nem_eigen(&nem, &mesh, &xs_conf1, &tol, None)
+        .map_err(|e| format!("spx nem c1: {e}"))?;
+    let sol_nem_c2 = backend
+        .solve_nem_eigen(
+            &nem,
             &mesh,
             &xs_conf2,
             &tol,
             Some((&sol_nem_c1.flux, sol_nem_c1.keff)),
         )
-        .map_err(|e| format!("spx nem c2: {e:?}"))?;
+        .map_err(|e| format!("spx nem c2: {e}"))?;
     let adj_nem_c2 = nem
         .solve_adjoint(&sol_nem_c2.nem_operator, Some(sol_nem_c2.keff), &tol)
         .map_err(|e| format!("spx nem adj: {e:?}"))?;
@@ -2651,6 +2657,233 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    /// The standard-tier `Tri(1)` sector-oracle NEM (99,252 cells) with its NLI cycles' 1G CMFD
+    /// eigensolves offloaded to the coarse algorithm on its host mirror (bit for bit what the GPU
+    /// runs): every offloaded solve converges within its `BiCGSTAB` caps (no silent CPU fallback)
+    /// and the nodal eigenpair matches the CPU one. Run with `--ignored` (about a minute).
+    #[test]
+    #[ignore = "standard-tier 99,252-cell NEM solved twice; run explicitly with --ignored"]
+    fn spx_tri1_nem_coarse_offload_converges_at_scale() {
+        use atome_neutronics::HostCoarseEigen;
+        let (bundle, map, lut, _, _, _, rho_na) = prepare_spx_core(false).unwrap();
+        let ng = bundle.manifest().num_groups;
+        let (mesh, _, regs) = build_spx_hex_z_mesh(
+            &map,
+            HexSubdivision::Tri(1),
+            (2, 2, 10, 2, 2),
+            ng,
+            lut,
+            (0.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let xs = pack_iso_spx_xs(&bundle, lut, &mesh, &regs, 900.0, 720.0, rho_na).unwrap();
+        let tol = SimPrecision::from_tier(PrecisionTier::Standard).eigen_tol;
+        let tol = EigenTol {
+            k_tol: tol.k_tol.min(1.0e-9),
+            flux_tol: tol.flux_tol.min(1.0e-7),
+            fiss_tol: tol.fiss_tol.min(1.0e-9),
+            inner_floor: tol.inner_floor.min(1.0e-10),
+        };
+        let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+            mode: TransportMode::TransportSp3,
+            tl_order: TransverseLeakageOrder::Quadratic,
+            precond: PrecondKind::Ic0,
+            d_hat_tol: 1.0e-9,
+            ..Default::default()
+        });
+        let t_cpu = Instant::now();
+        let cpu = nem.solve_eigenvalue(&mesh, &xs, &tol).unwrap();
+        let cpu_s = t_cpu.elapsed().as_secs_f64();
+        let mut host = HostCoarseEigen::default();
+        let t_off = Instant::now();
+        let off = nem
+            .solve_eigenvalue_offload(&mesh, &xs, &tol, None, Some(&mut host))
+            .unwrap();
+        let off_s = t_off.elapsed().as_secs_f64();
+        let dk = (off.keff - cpu.keff).abs();
+        println!(
+            "[nem offload SPX Tri(1) {} cells] k {:.10} vs {:.10} |dk| {dk:.2e} outers {} vs {} | coarse solves {} solved {} failed {} outers {} bicgstab {} ({:.1}/solve) | {cpu_s:.1}s cpu vs {off_s:.1}s host mirror",
+            mesh.num_cells(),
+            off.keff,
+            cpu.keff,
+            off.outer_iters,
+            cpu.outer_iters,
+            host.solves,
+            host.solved,
+            host.failed,
+            host.outers,
+            host.inner_iters,
+            usize_to_f64(host.inner_iters) / usize_to_f64(host.solved.max(1)),
+        );
+        assert_eq!(host.failed, 0, "offloaded coarse solves broke down");
+        assert!(host.solved > 0);
+        assert!(dk <= 1.0e-8, "|dk| {dk:e}");
+    }
+
+    /// The full-core `919`-SA Superphénix core, `Tri(1)` cells, `nz` planes, 33-group ECCO-33
+    /// cross sections (the `profile-gpu` `spx33g` problem at `nz = 40`).
+    fn spx_ecco33_tri1(nz: usize) -> (HexZMesh, MacroXsField) {
+        let map = load_canonical_spx_map().unwrap();
+        let lut = SpxRegionIndices {
+            ic_mox: 0,
+            oc_mox: 1,
+            rad_blanket: 2,
+            ax_blanket: 3,
+            scp_abs: 4,
+            scp_foll: 5,
+            sac_abs: 6,
+            dimep_dil: 7,
+            steel_refl: 8,
+            na_plenum: 9,
+        };
+        let (mesh, _, regs) = build_spx_hex_z_mesh(
+            &map,
+            HexSubdivision::Tri(1),
+            axial_zone_layers(nz).unwrap(),
+            33,
+            lut,
+            (0.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let xs = build_spx_ecco33_xs(&regs, lut).unwrap();
+        (mesh, xs)
+    }
+
+    /// M10 reference timings on this machine's CPU: the `profile-gpu` `spx33g` problem
+    /// (`220,560 x 33G` FVM-`SP3`, `1G-odCMFD` on hexagon nodes, its tolerances) with the CPU
+    /// preconditioner. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "M10 CPU reference timing (220,560 x 33G); run explicitly with --ignored"]
+    fn m10_cpu_reference_spx33g_fvm_cmfd() {
+        let (mesh, xs) = spx_ecco33_tri1(40);
+        let t_asm = Instant::now();
+        let eigen_cfg = EigenConfig {
+            precond: PrecondKind::Ic0,
+            ..EigenConfig::default()
+        };
+        let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+        let op = fvm.assemble_system(&mesh, &xs).unwrap();
+        let asm_s = t_asm.elapsed().as_secs_f64();
+        let cmfd_cfg = CmfdConfig {
+            spatial_block: mesh.base_2d().cells_per_hex(),
+            ..CmfdConfig::default()
+        };
+        let tol = EigenTol {
+            k_tol: 1.0e-10,
+            flux_tol: 1.0e-9,
+            fiss_tol: 1.0e-9,
+            inner_floor: 1.0e-11,
+        };
+        let t = Instant::now();
+        let sol = atome_neutronics::solve_eigenvalue_cmfd(
+            &mesh, &xs, &op, &eigen_cfg, &cmfd_cfg, &tol, None,
+        )
+        .unwrap();
+        println!(
+            "[m10 cpu] spx33g {} cells x 33G FVM-SP3 1G-odCMFD: assembly {asm_s:.2}s solve {:.2}s k={:.9} cycles {} sweeps {}",
+            mesh.num_cells(),
+            t.elapsed().as_secs_f64(),
+            sol.solution.keff,
+            sol.cmfd_cycles,
+            sol.fine_sweeps
+        );
+    }
+
+    /// One 33-group NEM solve on `mesh` (standard-tier tolerances), printed whether it converges
+    /// or not (the M10 Feat 2 workload is not known to converge at 33 groups).
+    fn nem33g_report(label: &str, mesh: &HexZMesh, xs: &MacroXsField, d_hat_tol: f64) -> bool {
+        let tol = SimPrecision::from_tier(PrecisionTier::Standard).eigen_tol;
+        let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+            mode: TransportMode::TransportSp3,
+            tl_order: TransverseLeakageOrder::Quadratic,
+            precond: PrecondKind::Ic0,
+            d_hat_tol,
+            ..Default::default()
+        });
+        let t = Instant::now();
+        let res = nem.solve_eigenvalue(mesh, xs, &tol);
+        let secs = t.elapsed().as_secs_f64();
+        match res {
+            Ok(sol) => {
+                println!(
+                    "[m10 cpu] NEM {label} {} cells x 33G (d_hat_tol {d_hat_tol:e}): converged in {secs:.2}s k={:.9} outers {} nodal updates {}",
+                    mesh.num_cells(),
+                    sol.keff,
+                    sol.outer_iters,
+                    sol.nodal_updates
+                );
+                true
+            }
+            Err(e) => {
+                println!(
+                    "[m10 cpu] NEM {label} {} cells x 33G (d_hat_tol {d_hat_tol:e}): NOT converged after {secs:.2}s: {e:?}",
+                    mesh.num_cells()
+                );
+                false
+            }
+        }
+    }
+
+    /// M10 Feat 2 proxy on this machine's CPU: the full-core 33-group Trigonal-Z NEM at 18
+    /// planes (synthetic ECCO-33 data, standard-tier tolerances), `Tri(1)` and `Hex1`, plus the
+    /// small 33-group ECCO-33 core of the CMFD matrix. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "M10 CPU reference timing (33-group full-core NEM); run explicitly with --ignored"]
+    fn m10_cpu_reference_nem33g_tri1() {
+        let coords = hex_ring_coords(5);
+        let reg = build_hexz_core_regions(&coords, 6, 3, 4);
+        let base = Hex2dMesh::new(
+            &coords,
+            &reg[..coords.len()],
+            21.0,
+            HexSubdivision::Hex1,
+            None,
+            BoundaryCond::Albedo(vec![0.0; 33]),
+        )
+        .unwrap();
+        let z: Vec<f64> = (0..=6).map(|i| 160.0 * usize_to_f64(i) / 6.0).collect();
+        let small = HexZMesh::new(
+            base,
+            z,
+            Some(reg.clone()),
+            BoundaryCond::Albedo(vec![0.0; 33]),
+        )
+        .unwrap();
+        let xs_small = build_ecco33_xs(&reg).unwrap();
+        nem33g_report("ECCO-33-HexZ (61 hex x 6L)", &small, &xs_small, 1.0e-9);
+        let map = load_canonical_spx_map().unwrap();
+        let lut = SpxRegionIndices {
+            ic_mox: 0,
+            oc_mox: 1,
+            rad_blanket: 2,
+            ax_blanket: 3,
+            scp_abs: 4,
+            scp_foll: 5,
+            sac_abs: 6,
+            dimep_dil: 7,
+            steel_refl: 8,
+            na_plenum: 9,
+        };
+        let (mesh_hex, _, regs_hex) = build_spx_hex_z_mesh(
+            &map,
+            HexSubdivision::Hex1,
+            (2, 2, 10, 2, 2),
+            33,
+            lut,
+            (0.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let xs_hex = build_spx_ecco33_xs(&regs_hex, lut).unwrap();
+        nem33g_report("SPX Hex1 18L", &mesh_hex, &xs_hex, 1.0e-9);
+        // The full-core `Tri(1)` case (99,252 cells) last ran 2026-12-12 on the M2: no convergence
+        // after 200 outers / 80 nodal updates (~590 s; `d_hat` residual 1.7e-3, k 0.97890837).
+        // Set `ATOME_M10_NEM_TRI1=1` to rerun it.
+        if std::env::var("ATOME_M10_NEM_TRI1").is_ok_and(|v| v.trim() == "1") {
+            let (mesh_tri, xs_tri) = spx_ecco33_tri1(18);
+            nem33g_report("SPX Tri(1) 18L", &mesh_tri, &xs_tri, 1.0e-9);
+        }
+    }
 
     #[test]
     fn m7b_bench_fast_smoke_passes_gates() {

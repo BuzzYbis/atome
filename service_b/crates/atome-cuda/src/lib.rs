@@ -53,7 +53,9 @@ pub use sp3_gpu::{
 };
 #[cfg(feature = "cuda")]
 pub use sp3_gpu::{
-    GpuCmfdSweeper, GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver, ResidentGpuStats,
+    GpuCmfdSweeper, GpuCoarseEigen, GpuCoarseEigenStats, GpuResidentCmfd, GpuSp3SessionCache,
+    GpuSp3Solver, GpuWielandt, GpuWielandtStats, ResidentGpuStats, gpu_device_coarse_enabled,
+    gpu_wielandt_enabled,
 };
 #[cfg(feature = "cuda")]
 pub use subchannel_gpu::GpuSubchannelEngine;

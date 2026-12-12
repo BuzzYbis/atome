@@ -10,6 +10,12 @@
 //!   adjoint, including a core large enough for grid-stride reductions.
 //! - Fault injection: aliased slots, short buffers, wrong argument kinds, block-size violations,
 //!   malformed coarse systems, NaN and non-fissile inputs.
+//! - The device Wielandt solve (`GpuWielandt`): every primitive in lockstep with the host backend
+//!   inside whole solves, end-to-end solves against the CPU Wielandt solve (forward, warm,
+//!   adjoint, upscatter), and its refusals (non-`SP3` operator, the CPU's failure modes, misused
+//!   primitives).
+//! - The NEM accelerator's 1G eigensolves on the device (`GpuCoarseEigen`): whole NEM solves equal
+//!   to the host-mirror offload bit for bit and to the CPU nodal eigenpair.
 //!
 //! Without a CUDA driver each test prints a skip line and passes, unless `ATOME_REQUIRE_GPU=1`
 //! (`make cuda-test-gpu`), where a skip fails the test.
@@ -33,8 +39,9 @@ use atome_neutronics::{
     CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSlot,
     CoarseSystem, EigenConfig, EigenSolverKind, FvmNeutronicsSolver, HostCoarseLinAlg,
     HostResidentBackend, HostRestrict, MultiGroupOperator, NeutronicsOperator, PrecondKind,
-    ResidentCmfdBackend, ResidentTables, TransportMode, coarse_eigen_iterate, solve_adjoint_cmfd,
-    solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_resident,
+    ResidentCmfdBackend, ResidentTables, TransportMode, WielandtLinAlg, WielandtSlot,
+    coarse_eigen_iterate, solve_adjoint_cmfd, solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd,
+    solve_eigenvalue_cmfd_resident,
 };
 use cudarc::driver::CudaStream;
 
@@ -1248,4 +1255,565 @@ fn gpu_coarse_solver_rejects_bad_inputs() {
     let bad_req = CoarseRequest::new(-1.0, 1.0e-6, 20, 200);
     let mut host = HostCoarseLinAlg::new();
     assert!(coarse_eigen_iterate(&mut host, &sys.view(), &bad_req, &mut phi).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device Wielandt solve (the M7b reference eigensolve on the GPU)
+// ---------------------------------------------------------------------------------------------
+
+/// Worst deviations of the device primitives from the host ones seen by the Wielandt lockstep.
+#[derive(Debug, Default)]
+struct WielandtLockstepStats {
+    /// Element-wise vector primitives and products (`loss`, `fission`, `shifted`, scalings).
+    vector: f64,
+    /// Reductions, relative to the norms of their operands.
+    reduction: f64,
+    /// Device sweep relative residual over `max(host relative residual, inner tolerance)`.
+    sweep_ratio: f64,
+    ops: usize,
+    sweeps: usize,
+}
+
+/// Runs each primitive of a host-driven generic Wielandt solve on the host backend and on the
+/// device, checks the device result, then copies the host result into the device slot so both
+/// backends always start the next primitive from the same state. The driver only ever sees host
+/// values, so the lockstep solve is the CPU solve bit for bit.
+struct WielandtLockstep<'h, 'd> {
+    host: atome_neutronics::HostWielandtLinAlg<'h>,
+    dev: crate::GpuWielandt<'d>,
+    calc: atome_neutronics::HostWielandtLinAlg<'h>,
+    n: usize,
+    st: WielandtLockstepStats,
+}
+
+impl WielandtLockstep<'_, '_> {
+    fn pull(&mut self, s: WielandtSlot) -> (Vec<f64>, Vec<f64>) {
+        let mut h = vec![0.0_f64; self.n];
+        let mut d = vec![0.0_f64; self.n];
+        self.host.read(s, &mut h).unwrap();
+        self.dev.read(s, &mut d).unwrap();
+        (h, d)
+    }
+
+    /// Checks slot `s` element-wise against `bound`, then syncs the device to the host.
+    fn check_vector(&mut self, what: &str, s: WielandtSlot, bound: f64) {
+        let (h, d) = self.pull(s);
+        let dev_rel = rel_diff(&d, &h);
+        assert!(
+            dev_rel <= bound,
+            "{what} {s:?}: device deviates by {dev_rel:e} > {bound:e}"
+        );
+        self.st.vector = self.st.vector.max(dev_rel);
+        self.st.ops += 1;
+        self.dev.load(s, &h).unwrap();
+    }
+
+    fn norm(&mut self, s: WielandtSlot) -> f64 {
+        self.host.dot(s, s).unwrap().sqrt()
+    }
+
+    fn check_scalar(&mut self, what: &str, host: f64, dev: f64, scale: f64) -> f64 {
+        let dev_abs = (host - dev).abs();
+        let bound = 1.0e-12 * scale.max(1.0e-300);
+        assert!(
+            dev_abs <= bound || (host.is_nan() && dev.is_nan()),
+            "{what}: device {dev:e} vs host {host:e} (|diff| {dev_abs:e} > {bound:e})"
+        );
+        self.st.reduction = self.st.reduction.max(dev_abs / scale.max(1.0e-300));
+        self.st.ops += 1;
+        host
+    }
+
+    /// `||rhs - M x|| / ||rhs||` of `x` in slot `x_slot` of `which` (host or device state).
+    fn sweep_residual(&mut self, rhs: &[f64], x: &[f64]) -> f64 {
+        self.calc.load(WielandtSlot::Phi, x).unwrap();
+        self.calc.load(WielandtSlot::Q, rhs).unwrap();
+        self.calc
+            .loss(WielandtSlot::Phi, WielandtSlot::PhiT)
+            .unwrap();
+        let r = self
+            .calc
+            .diff_norm(WielandtSlot::Q, 1.0, WielandtSlot::PhiT)
+            .unwrap();
+        let b = self
+            .calc
+            .dot(WielandtSlot::Q, WielandtSlot::Q)
+            .unwrap()
+            .sqrt();
+        r / b.max(1.0e-300)
+    }
+}
+
+impl WielandtLinAlg for WielandtLockstep<'_, '_> {
+    fn operator(&self) -> &MultiGroupOperator {
+        self.host.operator()
+    }
+
+    fn flat_start(&mut self, dst: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.flat_start(dst)?;
+        self.dev.flat_start(dst)?;
+        self.check_vector("flat_start", dst, 0.0);
+        Ok(())
+    }
+
+    fn load(&mut self, dst: WielandtSlot, data: &[f64]) -> Result<(), SolverErr> {
+        self.host.load(dst, data)?;
+        self.dev.load(dst, data)?;
+        self.check_vector("load", dst, 0.0);
+        Ok(())
+    }
+
+    fn read(&mut self, src: WielandtSlot, out: &mut [f64]) -> Result<(), SolverErr> {
+        let mut d = vec![0.0_f64; out.len()];
+        self.dev.read(src, &mut d)?;
+        self.host.read(src, out)?;
+        assert_bits("read", &d, out);
+        Ok(())
+    }
+
+    fn copy(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.copy(src, dst)?;
+        self.dev.copy(src, dst)?;
+        self.check_vector("copy", dst, 0.0);
+        Ok(())
+    }
+
+    fn zero(&mut self, dst: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.zero(dst)?;
+        self.dev.zero(dst)?;
+        self.check_vector("zero", dst, 0.0);
+        Ok(())
+    }
+
+    fn loss(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.loss(src, dst)?;
+        self.dev.loss(src, dst)?;
+        self.check_vector("loss", dst, 1.0e-12);
+        Ok(())
+    }
+
+    fn fission(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.fission(src, dst)?;
+        self.dev.fission(src, dst)?;
+        self.check_vector("fission", dst, 1.0e-13);
+        Ok(())
+    }
+
+    fn shifted(
+        &mut self,
+        inv_ks: f64,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), SolverErr> {
+        self.host.shifted(inv_ks, src, dst)?;
+        self.dev.shifted(inv_ks, src, dst)?;
+        // M src - F src / k_s cancels near the eigenvalue: bound against the unshifted scale.
+        let (h, d) = self.pull(dst);
+        self.calc.load(WielandtSlot::Phi, &{
+            let mut v = vec![0.0_f64; self.n];
+            self.host.read(src, &mut v)?;
+            v
+        })?;
+        self.calc.loss(WielandtSlot::Phi, WielandtSlot::PhiT)?;
+        let mut m_src = vec![0.0_f64; self.n];
+        self.calc.read(WielandtSlot::PhiT, &mut m_src)?;
+        let scale = m_src
+            .iter()
+            .fold(0.0_f64, |m, v| m.max(v.abs()))
+            .max(1.0e-300);
+        let dev_abs = d
+            .iter()
+            .zip(&h)
+            .fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()));
+        assert!(
+            dev_abs <= 1.0e-12 * scale,
+            "shifted: device deviates by {dev_abs:e} (scale {scale:e})"
+        );
+        self.st.vector = self.st.vector.max(dev_abs / scale);
+        self.st.ops += 1;
+        self.dev.load(dst, &h)?;
+        Ok(())
+    }
+
+    fn sweep(
+        &mut self,
+        rhs: WielandtSlot,
+        start: Option<WielandtSlot>,
+        dst: WielandtSlot,
+        inner_tol: f64,
+    ) -> Result<(), SolverErr> {
+        self.host.sweep(rhs, start, dst, inner_tol)?;
+        self.dev.sweep(rhs, start, dst, inner_tol)?;
+        let (h, d) = self.pull(dst);
+        let mut b = vec![0.0_f64; self.n];
+        self.host.read(rhs, &mut b)?;
+        let res_h = self.sweep_residual(&b, &h);
+        let res_d = self.sweep_residual(&b, &d);
+        let ratio = res_d / res_h.max(inner_tol);
+        assert!(
+            ratio <= 20.0,
+            "sweep (tol {inner_tol:e}): device relative residual {res_d:e} vs host {res_h:e}"
+        );
+        self.st.sweep_ratio = self.st.sweep_ratio.max(ratio);
+        self.st.sweeps += 1;
+        self.dev.load(dst, &h)?;
+        Ok(())
+    }
+
+    fn dot(&mut self, a: WielandtSlot, b: WielandtSlot) -> Result<f64, SolverErr> {
+        let h = self.host.dot(a, b)?;
+        let d = self.dev.dot(a, b)?;
+        let scale = self.norm(a) * self.norm(b);
+        Ok(self.check_scalar("dot", h, d, scale))
+    }
+
+    fn sub_scaled(&mut self, a: f64, x: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.sub_scaled(a, x, y)?;
+        self.dev.sub_scaled(a, x, y)?;
+        self.check_vector("sub_scaled", y, 0.0);
+        Ok(())
+    }
+
+    fn add_scaled(&mut self, a: f64, x: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.add_scaled(a, x, y)?;
+        self.dev.add_scaled(a, x, y)?;
+        self.check_vector("add_scaled", y, 0.0);
+        Ok(())
+    }
+
+    fn rsub(&mut self, b: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.rsub(b, y)?;
+        self.dev.rsub(b, y)?;
+        self.check_vector("rsub", y, 0.0);
+        Ok(())
+    }
+
+    fn div(&mut self, d: f64, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.div(d, src, dst)?;
+        self.dev.div(d, src, dst)?;
+        // The device multiplies by 1/d: one rounding apart.
+        self.check_vector("div", dst, 4.0 * f64::EPSILON);
+        Ok(())
+    }
+
+    fn scale(&mut self, a: f64, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+        self.host.scale(a, src, dst)?;
+        self.dev.scale(a, src, dst)?;
+        self.check_vector("scale", dst, 0.0);
+        Ok(())
+    }
+
+    fn diff_norm(&mut self, a: WielandtSlot, c: f64, b: WielandtSlot) -> Result<f64, SolverErr> {
+        let h = self.host.diff_norm(a, c, b)?;
+        let d = self.dev.diff_norm(a, c, b)?;
+        let scale = self.norm(a) + c.abs() * self.norm(b);
+        Ok(self.check_scalar("diff_norm", h, d, scale))
+    }
+
+    fn normalize(&mut self, inv: f64) -> Result<(f64, f64), SolverErr> {
+        let (dphi_h, dq_h) = self.host.normalize(inv)?;
+        let (dphi_d, dq_d) = self.dev.normalize(inv)?;
+        self.check_vector("normalize phi", WielandtSlot::PhiNext, 0.0);
+        self.check_vector("normalize q", WielandtSlot::QNext, 0.0);
+        let dphi = self.check_scalar("normalize dphi", dphi_h, dphi_d, 1.0);
+        let q_scale = self.norm(WielandtSlot::QNext) + self.norm(WielandtSlot::Q);
+        let dq = self.check_scalar("normalize dq", dq_h, dq_d, q_scale);
+        Ok((dphi, dq))
+    }
+
+    fn swap_next(&mut self) {
+        self.host.swap_next();
+        self.dev.swap_next();
+    }
+}
+
+/// The device Wielandt primitives, op by op inside whole solves, against the host backend
+/// (forward and adjoint, upscatter, cold and warm): element-wise primitives bit for bit except
+/// `div` (one rounding) and the products (`1e-12`), reductions to `1e-12` of their operand norms,
+/// sweeps to their inner tolerance; the lockstep solve itself is the CPU solve bit for bit.
+#[test]
+fn gpu_wielandt_lockstep_matches_host_backend() {
+    let Some(g) = gpu("gpu_wielandt_lockstep_matches_host_backend") else {
+        return;
+    };
+    let tol = test_tol();
+    for (label, _, _, op, _, ecfg) in small_cores() {
+        let cpu = FvmNeutronicsSolver::new(op.mode, ecfg);
+        let fwd = cpu.solve_eigenvalue_with_guess(&op, &tol, None).unwrap();
+        for (adjoint, guess) in [(false, None), (false, Some(&fwd)), (true, Some(&fwd))] {
+            let mut cache = GpuSp3SessionCache::new();
+            let mut ls = WielandtLockstep {
+                host: atome_neutronics::HostWielandtLinAlg::new(&op, adjoint, &ecfg),
+                dev: crate::GpuWielandt::new(&g.rt, &g.lib, &mut cache, &op, adjoint, &ecfg)
+                    .unwrap(),
+                calc: atome_neutronics::HostWielandtLinAlg::new(&op, adjoint, &ecfg),
+                n: op.total_dof(),
+                st: WielandtLockstepStats::default(),
+            };
+            let g_arg = guess.map(|s| (&s.flux, s.keff));
+            let k_fwd = adjoint.then_some(fwd.keff);
+            let (sol, _) =
+                atome_neutronics::wielandt_solve(&mut ls, &ecfg, adjoint, &tol, g_arg, k_fwd)
+                    .unwrap();
+            let want = if adjoint {
+                cpu.solve_adjoint_with_guess(&op, k_fwd, &tol, g_arg)
+                    .unwrap()
+            } else {
+                cpu.solve_eigenvalue_with_guess(&op, &tol, g_arg).unwrap()
+            };
+            eprintln!(
+                "[gpu-test] wielandt lockstep {label} adjoint={adjoint} warm={}: {} ops, {} sweeps, worst vector {:.2e} reduction {:.2e} sweep ratio {:.2}",
+                guess.is_some(),
+                ls.st.ops,
+                ls.st.sweeps,
+                ls.st.vector,
+                ls.st.reduction,
+                ls.st.sweep_ratio
+            );
+            assert_eq!(sol.keff.to_bits(), want.keff.to_bits(), "{label}: keff");
+            assert_eq!(sol.flux.0, want.flux.0, "{label}: flux");
+            assert!(ls.st.sweeps > 0 && ls.st.ops > ls.st.sweeps);
+        }
+    }
+}
+
+/// `(label, adjoint, guess, keff_fwd)` of one end-to-end device Wielandt case.
+type WielandtCase<'a> = (
+    &'a str,
+    bool,
+    Option<(&'a atome_data::FluxVec, f64)>,
+    Option<f64>,
+);
+
+/// End-to-end device Wielandt solves against the CPU Wielandt solve: forward (cold and warm) and
+/// adjoint, with upscatter, and a core large enough for grid-stride reductions.
+#[test]
+fn gpu_wielandt_solves_match_cpu_wielandt() {
+    let Some(g) = gpu("gpu_wielandt_solves_match_cpu_wielandt") else {
+        return;
+    };
+    let mut cores = small_cores();
+    cores.push(core(false, 9, 1, 16, 5, false));
+    let tol = test_tol();
+    let sp3 = GpuSp3Solver::new(&g.rt, &g.lib);
+    for (label, _, _, op, _, ecfg) in cores {
+        let cpu = FvmNeutronicsSolver::new(op.mode, ecfg);
+        let (fwd, prof) = cpu.solve_eigenvalue_profiled(&op, &tol).unwrap();
+        let adj = cpu
+            .solve_adjoint_with_guess(&op, Some(fwd.keff), &tol, Some((&fwd.flux, fwd.keff)))
+            .unwrap();
+        let mut warm_guess = fwd.flux.clone();
+        for (i, v) in warm_guess.0.iter_mut().enumerate() {
+            *v *= 1.0 + 0.01 * f64::from(u32::try_from(i % 5).unwrap());
+        }
+        let mut cache = GpuSp3SessionCache::new();
+        let cases: [WielandtCase<'_>; 3] = [
+            ("forward", false, None, None),
+            ("warm", false, Some((&warm_guess, fwd.keff * 1.002)), None),
+            ("adjoint", true, Some((&fwd.flux, fwd.keff)), Some(fwd.keff)),
+        ];
+        for (what, adjoint, guess, k_fwd) in cases {
+            let (sol, st, gst) = sp3
+                .solve_wielandt_gpu_cached(&op, &ecfg, adjoint, &tol, guess, k_fwd, &mut cache)
+                .unwrap();
+            let want = if adjoint { &adj } else { &fwd };
+            let dk = (sol.keff - want.keff).abs();
+            let df = flux_rel_l2(&sol.flux.0, &want.flux.0);
+            eprintln!(
+                "[gpu-test] wielandt e2e {label} {what}: outers {} vs {} (gmres {}, backoffs {}) sweeps {} vs {} |dk| {dk:.2e} flux {df:.2e} residual {:.2e}",
+                sol.outer_iters,
+                want.outer_iters,
+                st.gmres_iters,
+                st.shift_backoffs,
+                gst.group_sweeps,
+                prof.group_sweeps,
+                sol.residual
+            );
+            let (k_bound, f_bound) = if adjoint {
+                (1.0e-9, 1.0e-7)
+            } else {
+                (1.0e-10, 1.0e-8)
+            };
+            assert!(dk <= k_bound, "{label} {what}: |dk| {dk:e}");
+            assert!(df <= f_bound, "{label} {what}: flux rel L2 {df:e}");
+            assert!(
+                sol.residual <= 10.0 * tol.fiss_tol,
+                "{label} {what}: residual"
+            );
+            assert!(gst.group_sweeps > 0 && gst.bytes_moved > 0);
+        }
+    }
+}
+
+/// Inputs the device Wielandt solve must refuse, and the CPU's failure modes reproduced.
+#[test]
+fn gpu_wielandt_rejects_bad_inputs() {
+    let Some(g) = gpu("gpu_wielandt_rejects_bad_inputs") else {
+        return;
+    };
+    let tol = test_tol();
+    let sp3 = GpuSp3Solver::new(&g.rt, &g.lib);
+    let (_, mesh, xs, op, _, ecfg) = core(false, 2, 1, 4, 2, false);
+    let cpu_err = |op: &MultiGroupOperator, cfg: &EigenConfig, tol: &EigenTol| {
+        FvmNeutronicsSolver::new(op.mode, *cfg)
+            .solve_eigenvalue(op, tol)
+            .unwrap_err()
+    };
+    let dev_err = |op: &MultiGroupOperator, cfg: &EigenConfig, tol: &EigenTol| {
+        let mut cache = GpuSp3SessionCache::new();
+        sp3.solve_wielandt_gpu_cached(op, cfg, false, tol, None, None, &mut cache)
+            .unwrap_err()
+    };
+
+    // A P1 operator is not a device operator.
+    let p1 = FvmNeutronicsSolver::new(TransportMode::DiffusionP1, ecfg)
+        .assemble_system(&mesh, &xs)
+        .unwrap();
+    let e = dev_err(&p1, &ecfg, &tol);
+    assert!(format!("{e:?}").contains("SP3 operators only"), "{e:?}");
+
+    // The CPU's failures, message for message.
+    let bad_tol = EigenTol {
+        fiss_tol: -1.0,
+        ..tol
+    };
+    let one_outer = EigenConfig {
+        max_outer: 1,
+        ..ecfg
+    };
+    let mut dead = op.clone();
+    dead.nu_sig_f.fill(0.0);
+    let (_, _, _, up_op, _, up_cfg) = core(false, 3, 1, 6, 4, true);
+    let no_up = EigenConfig {
+        allow_upscatter: false,
+        ..up_cfg
+    };
+    for (what, o, c, t) in [
+        ("invalid tolerance", &op, ecfg, bad_tol),
+        ("one outer iteration", &op, one_outer, tol),
+        ("non-fissile core", &dead, ecfg, tol),
+        ("disallowed upscatter", &up_op, no_up, tol),
+    ] {
+        let want = cpu_err(o, &c, &t);
+        let got = dev_err(o, &c, &t);
+        eprintln!("[gpu-test] wielandt refuses {what}: {got:?}");
+        // Same variant and message; the non-convergence message ends with the device's own last
+        // k, which differs from the CPU's in the last digits (different inner preconditioner).
+        let stem = |e: &SolverErr| {
+            let m = format!("{e:?}");
+            m.split(" (last k=").next().unwrap_or_default().to_owned()
+        };
+        assert_eq!(stem(&got), stem(&want), "{what}");
+    }
+
+    // A non-finite or non-positive guess falls back to the flat start: the cold solve exactly.
+    let mut cache = GpuSp3SessionCache::new();
+    let (cold, _, _) = sp3
+        .solve_wielandt_gpu_cached(&op, &ecfg, false, &tol, None, None, &mut cache)
+        .unwrap();
+    let mut nan_flux = cold.flux.clone();
+    nan_flux.0[1] = f64::NAN;
+    for guess in [(&nan_flux, cold.keff), (&cold.flux, 0.0)] {
+        let (sol, _, _) = sp3
+            .solve_wielandt_gpu_cached(&op, &ecfg, false, &tol, Some(guess), None, &mut cache)
+            .unwrap();
+        assert_eq!(sol.keff.to_bits(), cold.keff.to_bits());
+        assert_eq!(sol.flux.0, cold.flux.0);
+    }
+
+    // Misused primitives: aliased slots, wrong lengths, a NaN right-hand side.
+    let mut cache = GpuSp3SessionCache::new();
+    let mut dev = crate::GpuWielandt::new(&g.rt, &g.lib, &mut cache, &op, false, &ecfg).unwrap();
+    let n = op.total_dof();
+    assert!(dev.loss(WielandtSlot::Phi, WielandtSlot::Phi).is_err());
+    assert!(dev.fission(WielandtSlot::Q, WielandtSlot::Q).is_err());
+    assert!(dev.load(WielandtSlot::Phi, &vec![1.0; n - 1]).is_err());
+    assert!(dev.read(WielandtSlot::Phi, &mut vec![0.0; n + 1]).is_err());
+    let mut rhs = vec![1.0_f64; n];
+    rhs[n / 2] = f64::NAN;
+    dev.load(WielandtSlot::Rhs, &rhs).unwrap();
+    let e = dev
+        .sweep(WielandtSlot::Rhs, None, WielandtSlot::PhiT, 1.0e-8)
+        .unwrap_err();
+    assert!(format!("{e:?}").contains("non-finite"), "{e:?}");
+    // A zero right-hand side gives a zero sweep without touching the device solver.
+    dev.zero(WielandtSlot::Rhs).unwrap();
+    dev.load(WielandtSlot::PhiT, &vec![3.0; n]).unwrap();
+    dev.sweep(WielandtSlot::Rhs, None, WielandtSlot::PhiT, 1.0e-8)
+        .unwrap();
+    let mut out = vec![1.0_f64; n];
+    dev.read(WielandtSlot::PhiT, &mut out).unwrap();
+    assert!(out.iter().all(|&v| v == 0.0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// NEM accelerator 1G eigensolves on the device
+// ---------------------------------------------------------------------------------------------
+
+/// The NEM NLI cycles' cell-level 1G CMFD eigensolves on the device give the NEM solve of the host
+/// mirror bit for bit (the device coarse primitives equal `HostCoarseLinAlg`), hence the CPU
+/// nodal eigenpair; the device solver keeps its buffers across cycles and meshes.
+#[test]
+fn gpu_nem_coarse_offload_matches_host_mirror_bitwise() {
+    use atome_neutronics::{
+        HostCoarseEigen, TransverseLeakageOrder, TrigonalNemConfig, TrigonalNemSolver,
+    };
+    let Some(g) = gpu("gpu_nem_coarse_offload_matches_host_mirror_bitwise") else {
+        return;
+    };
+    let tol = EigenTol::verification();
+    let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+        mode: TransportMode::TransportSp3,
+        tl_order: TransverseLeakageOrder::Quadratic,
+        d_hat_tol: 1.0e-10,
+        ..Default::default()
+    });
+    let mut dev = crate::GpuCoarseEigen::new(&g.rt, &g.lib);
+    for (label, mesh, xs, _, _, _) in [
+        core(false, 2, 1, 6, 2, false),
+        core(false, 3, 2, 8, 2, false),
+        core(false, 4, 1, 10, 3, false),
+    ] {
+        let mut host = HostCoarseEigen::default();
+        let h = nem
+            .solve_eigenvalue_offload(&mesh, &xs, &tol, None, Some(&mut host))
+            .unwrap();
+        let before = dev.stats;
+        let d = nem
+            .solve_eigenvalue_offload(&mesh, &xs, &tol, None, Some(&mut dev))
+            .unwrap();
+        let cpu = nem.solve_eigenvalue(&mesh, &xs, &tol).unwrap();
+        let dk = (d.keff - cpu.keff).abs();
+        let df = flux_rel_l2(&d.flux.0, &cpu.flux.0);
+        eprintln!(
+            "[gpu-test] nem offload {label}: k {:.12} |dk| vs cpu {dk:.2e} flux {df:.2e} outers {} | device solves {} solved {} failed {} bicgstab {}",
+            d.keff,
+            d.outer_iters,
+            dev.stats.solves - before.solves,
+            dev.stats.solved - before.solved,
+            dev.stats.failed - before.failed,
+            dev.stats.inner_iters - before.inner_iters
+        );
+        assert_eq!(d.keff.to_bits(), h.keff.to_bits(), "{label}: k");
+        assert_eq!(d.flux.0, h.flux.0, "{label}: flux");
+        assert_eq!(d.outer_iters, h.outer_iters, "{label}: outers");
+        assert_eq!(
+            dev.stats.solved - before.solved,
+            host.solved,
+            "{label}: solved"
+        );
+        assert_eq!(
+            dev.stats.failed - before.failed,
+            host.failed,
+            "{label}: failed"
+        );
+        assert_eq!(
+            dev.stats.inner_iters - before.inner_iters,
+            host.inner_iters,
+            "{label}: BiCGSTAB iterations"
+        );
+        assert!(host.solved > 0, "{label}: offload unused");
+        assert!(dk <= 1.0e-9, "{label}: |dk| {dk:e}");
+        assert!(df <= 1.0e-7, "{label}: flux rel L2 {df:e}");
+    }
 }

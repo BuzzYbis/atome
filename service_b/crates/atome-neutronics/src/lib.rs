@@ -9,12 +9,13 @@ mod ndchol;
 pub mod nem;
 pub mod sp3;
 pub mod transient;
+pub mod wielandt_iter;
 pub mod xs;
 
 pub use cmfd::coarse_iter::{
-    COARSE_REDUCE_BLOCK, COARSE_REDUCE_MAX_BLOCKS, CoarseLinAlg, CoarseOutcome, CoarseRequest,
-    CoarseSlot, CoarseSystem, HostCoarseLinAlg, blocked_dot3, coarse_eigen_iterate,
-    coarse_reduce_grid, validate_coarse_system,
+    COARSE_REDUCE_BLOCK, COARSE_REDUCE_MAX_BLOCKS, CoarseEigenSolver, CoarseLinAlg, CoarseOutcome,
+    CoarseRequest, CoarseSlot, CoarseSystem, HostCoarseEigen, HostCoarseLinAlg, blocked_dot3,
+    coarse_eigen_iterate, coarse_reduce_grid, validate_coarse_system,
 };
 pub use cmfd::resident::{
     CoarseRestriction, HostResidentBackend, HostRestrict, HostRestrictScratch, ResidentCmfdBackend,
@@ -58,6 +59,9 @@ pub use transient::{
     compute_dynamic_prk_params, decay_heat_power_from_precursors, exp_diff_weights,
     init_decay_heat_precursors, init_delayed_precursors, integrate_prk_radau_iia,
     radau_iia_prk_step,
+};
+pub use wielandt_iter::{
+    HostWielandtLinAlg, WielandtLinAlg, WielandtSlot, WielandtStats, wielandt_solve,
 };
 pub use xs::{BondarenkoXsProvider, ShieldedMicroXs, two_group_kinf};
 

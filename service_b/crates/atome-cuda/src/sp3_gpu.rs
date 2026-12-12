@@ -323,6 +323,8 @@ pub fn canonicalize_flux_sign(op: &MultiGroupOperator, phi: &mut [f64]) {
 pub(crate) mod coarse;
 #[cfg(feature = "cuda")]
 mod resident;
+#[cfg(feature = "cuda")]
+mod wielandt;
 
 /// Whether eigensolves try the device-resident CMFD path first (`ATOME_GPU_RESIDENT=0` disables it
 /// for A/B comparisons with the host-coarse sweeper path).
@@ -340,6 +342,15 @@ pub fn gpu_device_coarse_enabled() -> bool {
     std::env::var("ATOME_GPU_COARSE").map_or(true, |v| v.trim() != "0")
 }
 
+/// Whether reference Wielandt eigensolves of large `SP3` operators run on the device
+/// ([`GpuSp3Solver::solve_wielandt_gpu_cached`]); `ATOME_GPU_WIELANDT=0` keeps them on the CPU,
+/// for A/B comparisons.
+#[cfg(feature = "cuda")]
+#[must_use]
+pub fn gpu_wielandt_enabled() -> bool {
+    std::env::var("ATOME_GPU_WIELANDT").map_or(true, |v| v.trim() != "0")
+}
+
 /// Reports a resident-path failure before the solve falls back to the host-coarse sweeper path.
 #[cfg(feature = "cuda")]
 #[allow(
@@ -350,7 +361,11 @@ fn warn_resident_fallback(what: &str, e: &SolverErr) {
     eprintln!("atome-cuda: resident {what} CMFD unavailable ({e:?}); using the host-coarse path");
 }
 #[cfg(feature = "cuda")]
+pub use coarse::{GpuCoarseEigen, GpuCoarseEigenStats};
+#[cfg(feature = "cuda")]
 pub use resident::{GpuResidentCmfd, ResidentGpuStats};
+#[cfg(feature = "cuda")]
+pub use wielandt::{GpuWielandt, GpuWielandtStats};
 
 #[cfg(feature = "cuda")]
 const MAX_RESIDENT_BSR_BYTES: usize = 2_560 * 1024 * 1024;
@@ -2060,6 +2075,41 @@ impl<'a> GpuSp3Solver<'a> {
     ) -> Result<(CmfdEigenSolution, usize), SolverErr> {
         let mut cache = GpuSp3SessionCache::new();
         self.solve_eigen_cmfd_gpu_cached(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, &mut cache)
+    }
+
+    /// Solves the fundamental forward (`adjoint == false`) or discrete adjoint mode of the `SP3`
+    /// operator `op` with the CPU Wielandt algorithm (`atome_neutronics::wielandt_solve`: warm-up,
+    /// adaptive shift and backoff, flexible GMRES right-preconditioned by one loss sweep) with every
+    /// flux vector resident on the device, reusing the session operator in `cache`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if `op` is not `SP3`, a device call fails, or the solve fails as the
+    /// CPU solve would (invalid tolerance, non-fissile core, no convergence, adjoint gates).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors FvmNeutronicsSolver forward/adjoint Wielandt entry points on the device"
+    )]
+    pub fn solve_wielandt_gpu_cached(
+        &self,
+        op: &MultiGroupOperator,
+        cfg: &atome_neutronics::EigenConfig,
+        adjoint: bool,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+        keff_fwd: Option<f64>,
+        cache: &mut GpuSp3SessionCache,
+    ) -> Result<
+        (
+            atome_neutronics::EigenSolution,
+            atome_neutronics::WielandtStats,
+            GpuWielandtStats,
+        ),
+        SolverErr,
+    > {
+        let mut dev = GpuWielandt::new(self.rt, self.lib, cache, op, adjoint, cfg)?;
+        let (sol, st) =
+            atome_neutronics::wielandt_solve(&mut dev, cfg, adjoint, tol, guess, keff_fwd)?;
+        Ok((sol, st, dev.stats))
     }
 
     /// Solves the multi-group `SP3` forward eigenvalue problem with `1G`/`2G` `odCMFD`
