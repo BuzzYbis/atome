@@ -1733,21 +1733,33 @@ The T4 run left `deplete_demo` (29.6 s) as the largest stage with no GPU work. I
 - **Results.**
   - M2, interleaved: `deplete-demo` 11.4 → 6.1 s (20-cell nodes, 8.1 cycles per solve) and the OECD burnup 6.6 → 3.6 s (12-cell nodes on its 60-cell rows, 10.6 cycles per solve). Neither falls back.
   - The OECD outputs are identical; the depletion time series differs in k by at most 1.3e-13 (tolerance 1e-12) and `breeding.csv` is identical.
-- **On CUDA it runs on the device.** The solve goes through the resident GPU CMFD (`solve_eigen_cmfd_gpu_cached`, one session cache for the whole run). The device fine sweeps use block-Jacobi PCG; on the CPU those sweeps need 9.2 cycles per solve, against 8.1 with exact Cholesky, but take more inner iterations.
-  - Expected on the T4: roughly 13 s on the device against roughly 16 s for the CPU CMFD on its host, both down from 29.6 s. This is an estimate to be measured.
-  - `ATOME_GPU_RZ=0` keeps the solve on the CPU (the A/B), and `ATOME_RZ_CMFD=0` restores the Wielandt solve.
+- **On CUDA it stays on the CPU** (since `a1466c6`, after the L4 measurement below). The device path, the resident GPU CMFD with one session cache for the whole run, is correct but slower on these meshes:
+  - On the L4 at `a1466c6` the device took 69.7 s for `deplete_demo` against 17.5 s on the CPU, and 54.3 s for the OECD burnup against 9.6 s. That is about 30 ms per CMFD cycle.
+  - At 40,000 unknowns the device is latency-bound. Its block-Jacobi fine sweeps need the same cycles as the CPU (9.2 against 8.1 per solve) but tens of PCG iterations per sweep, and every iteration launches kernels and synchronizes with the host.
+  - My estimate of about 13 s on the device was five times too optimistic.
+  - `ATOME_GPU_RZ=1` opts into the device, and `ATOME_RZ_CMFD=0` restores the Wielandt solve.
 - **Tests.**
   - `resident_cmfd_host_backend_matches_cpu_cmfd_on_rz_segments`: the resident driver's host mirror equals the CPU CMFD bit for bit over a sequence of warm `RZ` solves, with 10- and 20-cell nodes.
-  - `gpu_rz_depletion_sequence_matches_cpu_cmfd` (T4 or any GPU): five warm device solves on the `deplete-demo` node layout through one session cache. Each takes the resident path with no Wielandt fallback and matches the CPU eigenpair (|Δk| ≤ 1e-10, flux ≤ 1e-9).
+  - `gpu_rz_depletion_sequence_matches_cpu_cmfd` (any GPU): five warm device solves on the `deplete-demo` node layout through one session cache. Each takes the resident path with no Wielandt fallback and matches the CPU eigenpair (|Δk| ≤ 1e-10, flux ≤ 1e-9). It passes on the L4: 20 cycles per warm step on device and CPU alike, |Δk| ≤ 1.2e-13, flux ≤ 4.3e-13.
   - `rz_cmfd_nodes_are_radial_segments_of_4_to_20_cells_five_per_row`: the node rule.
 
-On the T4:
+### 19.10 Measured on an L4 (Colab, `a1466c6`)
 
-```sh
-make cuda-test-gpu                                                       # includes gpu_rz_depletion_sequence_matches_cpu_cmfd
-make report-assets-gpu GPU_SLOT=t4 GPU_PRECISION=standard                # deplete on the device
-ATOME_GPU_RZ=0 make report-assets-gpu GPU_SLOT=t4 GPU_PRECISION=standard # A/B: deplete CMFD on the CPU
-```
+All 23 GPU tests and the 4 emulation tests pass on the L4, the new `RZ` device test included. The standard report, with the `RZ` depletion on the CPU, took **204.2 s**: the fastest standard GPU report so far.
+
+| Stage | A100, `20b5b66` | T4, `50edb68` | L4, `a1466c6` |
+| :--- | ---: | ---: | ---: |
+| `deplete_demo` | 29.01 s | 29.56 s | **17.51 s** (`RZ` CMFD, §19.9) |
+| `th_demo` | 10.85 s | 6.11 s | 6.32 s |
+| `transient_demo` | 28.86 s | 27.39 s | 24.84 s |
+| `kgh_bench` | 16.34 s | 8.88 s | 8.80 s |
+| `m7a_scorecard` | 57.64 s | 57.43 s | **44.75 s** (OECD burnup 9.6 s instead of 16.5 s) |
+| `m7b_bench` | 74.27 s | 84.37 s | 75.19 s |
+| `m8b_bench` | 3.39 s | 8.15 s | 5.72 s |
+| Other stages | 7.94 s | 10.08 s | 8.93 s |
+| **Total** | **233.9 s** | **237.3 s** | **204.2 s** |
+
+Run again with the `RZ` solves on the device (`a1466c6`'s default at the time), the same report took 293.7 s, because of `deplete_demo` (69.7 s) and the OECD burnup (54.3 s).
 
 ## 20. M8c Start (Design Note, `C19`–`C20`, Phase 1 CPU Ensemble)
 

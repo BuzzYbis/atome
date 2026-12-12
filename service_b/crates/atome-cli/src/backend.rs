@@ -658,10 +658,15 @@ impl ComputeBackend {
     }
 
     /// Solves an `RZ` forward criticality problem with `1G-odCMFD` on radial-segment nodes
-    /// ([`rz_cmfd_block`]): on the device on CUDA (`ATOME_GPU_RZ=0` keeps it on the CPU), with
-    /// exact-Cholesky fine sweeps on the CPU. Meshes whose radial count has no divisor between 4
-    /// and 20, and `ATOME_RZ_CMFD=0`, keep the exact-Cholesky Wielandt solve
-    /// ([`Self::solve_eigen_rz_op`]).
+    /// ([`rz_cmfd_block`]) and exact-Cholesky fine sweeps, on the CPU. Meshes whose radial count
+    /// has no divisor between 4 and 20, and `ATOME_RZ_CMFD=0`, keep the exact-Cholesky Wielandt
+    /// solve ([`Self::solve_eigen_rz_op`]).
+    ///
+    /// The CPU is also the default on CUDA: on these `RZ` meshes (`40,000` unknowns) the resident
+    /// device solve is latency-bound, with its block-Jacobi fine sweeps taking tens of PCG
+    /// iterations and each iteration launching kernels and synchronizing. On an L4 the standard
+    /// `deplete-demo` took 69.7 s on the device against 17.5 s on the CPU. `ATOME_GPU_RZ=1` opts
+    /// into the device.
     ///
     /// Depletion runs re-solve one `RZ` mesh with slowly changing cross sections: on the standard
     /// `deplete-demo` (`100 x 100` cells, 241 warm solves) the 20-cell nodes take 8 CMFD cycles per
@@ -691,11 +696,11 @@ impl ComputeBackend {
             spatial_block: block,
             ..CmfdConfig::default()
         };
-        let sol = if self.is_cuda() && !env_switch_on("ATOME_GPU_RZ") {
+        let sol = if self.is_cuda() && env_opt_in("ATOME_GPU_RZ") {
+            self.solve_eigen_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, guess)?
+        } else {
             solve_eigenvalue_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, guess)
                 .map_err(|e| format!("cpu rz cmfd: {e:?}"))?
-        } else {
-            self.solve_eigen_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, guess)?
         };
         Ok((sol.solution.keff, sol.solution.flux, sol.cmfd_cycles))
     }
@@ -954,6 +959,11 @@ pub(crate) fn rz_cmfd_block(nr: usize) -> Option<usize> {
 /// Whether the environment switch `name` is on (anything but `0`; on when unset).
 fn env_switch_on(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
+
+/// Whether the opt-in environment switch `name` is set to `1` (off when unset).
+fn env_opt_in(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.trim() == "1")
 }
 
 #[cfg(test)]
