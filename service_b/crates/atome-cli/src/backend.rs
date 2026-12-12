@@ -3,6 +3,7 @@
 //! checks, and 18-column `run_meta.csv` GPU telemetry across Milestones M0–M8b.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 #[cfg(feature = "cuda")]
 use std::time::Instant;
@@ -25,8 +26,9 @@ use crate::detect_host_hardware;
 #[cfg(feature = "cuda")]
 use atome_cuda::{
     CudaRuntime, GpuCoarseEigen, GpuCram16Engine, GpuKernelLibrary, GpuSp3SessionCache,
-    GpuSp3Solver, GpuTelemetrySample, PtxDiskCache, apply_gpu_telemetry_to_metadata,
-    cram_chunk_zones, gpu_device_coarse_enabled, gpu_wielandt_enabled, uniform_positive_flux_seed,
+    GpuSp3Solver, GpuTelemetrySample, PtxDiskCache, ResidentGpuStats,
+    apply_gpu_telemetry_to_metadata, cram_chunk_zones, gpu_device_coarse_enabled,
+    gpu_wielandt_enabled, uniform_positive_flux_seed,
 };
 
 /// Minimum 3D problem unknown count required to dispatch an eigensolve onto the GPU instead of fast
@@ -156,6 +158,83 @@ impl CudaBackendCtx {
             oracle_dk_eff_pcm: dk_pcm,
             oracle_pin_rel_err: pin_rel,
         }
+    }
+}
+
+/// Counters of the GPU CMFD eigensolves since the last [`take_gpu_eigen_stats`]: solves, resident
+/// solves, CMFD cycles, fine sweeps, device coarse breakdowns, then wall, setup, restriction,
+/// sweep and coarse times `[ns]` (the last four from the resident path's stage timers).
+static GPU_EIGEN_COUNTERS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// GPU CMFD eigensolve counters taken by [`take_gpu_eigen_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GpuEigenStats {
+    /// Forward and adjoint CMFD eigensolves on the GPU.
+    pub solves: u64,
+    /// Of which ran on the device-resident path.
+    pub resident: u64,
+    /// CMFD cycles.
+    pub cycles: u64,
+    /// Fine multigroup sweeps.
+    pub sweeps: u64,
+    /// Device coarse solves that broke down.
+    pub coarse_failed: u64,
+    /// Wall time of the calls `[s]`.
+    pub wall_s: f64,
+    /// Backend construction: operator preparation and table uploads `[s]`.
+    pub setup_s: f64,
+    /// Device restriction plus node-data download `[s]`.
+    pub restrict_s: f64,
+    /// Device fine sweeps `[s]`.
+    pub sweep_s: f64,
+    /// Device coarse eigensolves `[s]`.
+    pub coarse_s: f64,
+}
+
+impl GpuEigenStats {
+    /// Wall time not covered by the resident stage timers (host tables, driver, fission, deltas).
+    #[must_use]
+    pub(crate) fn other_s(&self) -> f64 {
+        (self.wall_s - self.setup_s - self.restrict_s - self.sweep_s - self.coarse_s).max(0.0)
+    }
+}
+
+/// Takes (and resets) the GPU CMFD eigensolve counters accumulated by the CUDA backend.
+pub(crate) fn take_gpu_eigen_stats() -> GpuEigenStats {
+    let take = |i: usize| GPU_EIGEN_COUNTERS[i].swap(0, Ordering::Relaxed);
+    let secs = |i: usize| atome_kernel::cast::u64_to_f64(take(i)) * 1.0e-9;
+    GpuEigenStats {
+        solves: take(0),
+        resident: take(1),
+        cycles: take(2),
+        sweeps: take(3),
+        coarse_failed: take(4),
+        wall_s: secs(5),
+        setup_s: secs(6),
+        restrict_s: secs(7),
+        sweep_s: secs(8),
+        coarse_s: secs(9),
+    }
+}
+
+/// Adds one GPU CMFD eigensolve to [`GPU_EIGEN_COUNTERS`].
+#[cfg(feature = "cuda")]
+fn record_gpu_eigen(sol: &CmfdEigenSolution, wall: Duration, resident: Option<ResidentGpuStats>) {
+    let add = |i: usize, v: u64| {
+        GPU_EIGEN_COUNTERS[i].fetch_add(v, Ordering::Relaxed);
+    };
+    let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+    add(0, 1);
+    add(2, n(sol.cmfd_cycles));
+    add(3, n(sol.fine_sweeps));
+    add(5, u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX));
+    if let Some(r) = resident {
+        add(1, 1);
+        add(4, n(r.coarse_failed));
+        add(6, r.setup_ns);
+        add(7, r.restrict_ns);
+        add(8, r.sweep_ns);
+        add(9, r.coarse_ns);
     }
 }
 
@@ -350,6 +429,7 @@ impl ComputeBackend {
     ) -> Result<CmfdEigenSolution, String> {
         #[cfg(feature = "cuda")]
         if let Self::Cuda(ctx) = self {
+            let t0 = Instant::now();
             let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
             let (sol, bytes) = sp3
                 .solve_eigen_cmfd_gpu_cached(
@@ -363,6 +443,7 @@ impl ComputeBackend {
                     &mut ctx.sp3_cache,
                 )
                 .map_err(|e| format!("gpu eigen cmfd: {e:?}"))?;
+            record_gpu_eigen(&sol, t0.elapsed(), ctx.sp3_cache.last_resident_stats());
             ctx.record_bytes(bytes);
             return Ok(sol);
         }
@@ -504,6 +585,7 @@ impl ComputeBackend {
         #[cfg(feature = "cuda")]
         if let Self::Cuda(ctx) = self {
             let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let t0 = Instant::now();
             let (sol, bytes) = sp3
                 .solve_adjoint_cmfd_gpu_cached(
                     mesh,
@@ -517,6 +599,7 @@ impl ComputeBackend {
                     &mut ctx.sp3_cache,
                 )
                 .map_err(|e| format!("gpu adjoint cmfd: {e:?}"))?;
+            record_gpu_eigen(&sol, t0.elapsed(), ctx.sp3_cache.last_resident_stats());
             ctx.record_bytes(bytes);
             return Ok(sol);
         }

@@ -2296,6 +2296,22 @@ fn log_spx_stage(msg: &str, t_start: Instant) {
             .collect();
         println!("[spx_bench]   {states} eigen states: {}", phases.join(" "));
     }
+    let g = crate::backend::take_gpu_eigen_stats();
+    if g.solves > 0 {
+        println!(
+            "[spx_bench]   gpu: {} CMFD solves ({} resident), {} cycles, {} sweeps, {} coarse breakdowns | setup {:.2}s restrict {:.2}s sweeps {:.2}s coarse {:.2}s other {:.2}s",
+            g.solves,
+            g.resident,
+            g.cycles,
+            g.sweeps,
+            g.coarse_failed,
+            g.setup_s,
+            g.restrict_s,
+            g.sweep_s,
+            g.coarse_s,
+            g.other_s()
+        );
+    }
     let _ = std::io::stdout().flush();
 }
 
@@ -2324,6 +2340,7 @@ fn execute_spx_bench_stages(
         .map_err(|e| format!("na density: {e:?}"))?;
     let rho_na_iso = vec![rho_na_nom; n_nodes];
     let _ = take_spx_phases();
+    let _ = crate::backend::take_gpu_eigen_stats();
 
     let (op_conf1, phi_conf1, keff_conf1) = solve_spx_eig_state(
         ctx,

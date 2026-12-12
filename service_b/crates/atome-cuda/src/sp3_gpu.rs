@@ -967,6 +967,7 @@ pub struct GpuSp3SessionCache {
     cmfd_bufs: Option<GpuCmfdBuffers>,
     group_rhs: Vec<f64>,
     phi0_cell: Vec<f64>,
+    last_resident: Option<ResidentGpuStats>,
 }
 
 #[cfg(feature = "cuda")]
@@ -975,6 +976,13 @@ impl GpuSp3SessionCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Stage timings of the last CMFD solve through this cache when it ran on the resident path
+    /// (`None` after a legacy-path solve or before any solve).
+    #[must_use]
+    pub fn last_resident_stats(&self) -> Option<ResidentGpuStats> {
+        self.last_resident
     }
 
     /// Drops all cached device BSR/vector buffers immediately, freeing GPU VRAM cleanly.
@@ -2139,6 +2147,7 @@ impl<'a> GpuSp3Solver<'a> {
             )?;
             return Ok((sol, 0));
         }
+        cache.last_resident = None;
         if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
             let mut stats = ResidentGpuStats::default();
             let res = solve_eigenvalue_cmfd_resident(
@@ -2152,7 +2161,10 @@ impl<'a> GpuSp3Solver<'a> {
                 |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
             );
             match res {
-                Ok(sol) => return Ok((sol, stats.bytes_moved)),
+                Ok(sol) => {
+                    cache.last_resident = Some(stats);
+                    return Ok((sol, stats.bytes_moved));
+                }
                 Err(e) => warn_resident_fallback("forward", &e),
             }
         }
@@ -2224,6 +2236,7 @@ impl<'a> GpuSp3Solver<'a> {
             )?;
             return Ok((sol, 0));
         }
+        cache.last_resident = None;
         if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
             let mut stats = ResidentGpuStats::default();
             let res = solve_adjoint_cmfd_resident(
@@ -2238,7 +2251,10 @@ impl<'a> GpuSp3Solver<'a> {
                 |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
             );
             match res {
-                Ok(sol) => return Ok((sol, stats.bytes_moved)),
+                Ok(sol) => {
+                    cache.last_resident = Some(stats);
+                    return Ok((sol, stats.bytes_moved));
+                }
                 Err(e) => warn_resident_fallback("adjoint", &e),
             }
         }

@@ -1411,7 +1411,8 @@ From `sample` profiles of the standard `m7b-bench` and `spx-bench` on the M2 (co
   - `gpu_wielandt_solves_match_cpu_wielandt`: |Δk| ≤ 1.3e-12, flux ≤ 6.2e-12 and residual ≤ 6.1e-12 over 18 solves, with about the CPU's outer-iteration and sweep counts.
   - `gpu_nem_coarse_offload_matches_host_mirror_bitwise`: bit for bit the host mirror, |Δk| ≤ 1.1e-15 from the CPU NEM, no failed device solve.
   - `gpu_wielandt_rejects_bad_inputs`: the CPU's messages.
-  - The failure was the lockstep test's own assertion. Its warm case started from the converged CPU eigenvector, where the shifted GMRES legitimately stops before its first iteration, so no sweep ran; device and host still agreed to 7.6e-16. The test now warm-starts from a perturbed guess and keeps the converged start as a separate case with no sweep requirement. It is to be rerun on a GPU.
+  - The failure was the lockstep test's own assertion. Its warm case started from the converged CPU eigenvector, where the shifted GMRES legitimately stops before its first iteration, so no sweep ran; device and host still agreed to 7.6e-16. The test now warm-starts from a perturbed guess and keeps the converged start as a separate case with no sweep requirement.
+- **On the A100 40 GB (Colab, `e6feddc`): all 21 GPU tests and 4 emulation tests pass.** In the reworked lockstep test the device stays within 4.4e-15 of the host on vectors and 5.8e-14 on reductions over all 20 cases. The converged start runs 26 primitives and no sweep on every core.
 - **CPU outputs unchanged.** The standard `spx-bench` gives the same `k1`, `k2`, `Kd` and CSD worth, and the `m7b` CPU path only changes routing.
 - **Gates:** `fmt-check`, `clippy`, `portable-check`, `cuda-check`, `test-b` (218 passed, 2 ignored), and the `atome-cuda` tests (21 plus 4 emulation; the GPU tests skip without a driver).
 
@@ -1447,6 +1448,27 @@ The Colab runs of 2026-12-12 checked out `4ccf137`, which is Pass 14 with its po
 
   Since `a23ffad`, `m8b` lost 25.4 s, `m7a` 14.3 s and `m7b` 13.9 s. This pass targets about 105 s of what is left: the device Wielandt reference saves about 90 s, and the NEM 1G CMFD on the device about 15 s. That puts the standard report at roughly 260 s.
 
+**After this pass (A100 40 GB, `e6feddc`): 255.8 s** (368.2 s before; about 260 s expected):
+
+| Stage | Before (s) | After (s) | Change |
+| :--- | ---: | ---: | :--- |
+| `m7b` CMFD matrix | 112.6 | 17.2 | the Wielandt reference runs on the device |
+| `m7b` NEM revalidation and sector oracle | 60.0 | 41.5 | the NEM 1G CMFD runs on the device |
+| `m7b_bench` total | 190.1 | 76.9 | |
+| `m7a_scorecard` | 73.0 | 69.1 | |
+| CPU demos (M4–M6) | 87.6 | 86.0 | untouched; now 34 % of the report |
+
+The new `spx-bench` lines (`[spx_bench]   N eigen states: ...`) split the GPU solves:
+
+| Stage | States | Eigensolve per state | Host assembly per state |
+| :--- | ---: | ---: | ---: |
+| S-curve | 15 | 0.85 s | 0.17 s |
+| Coupled HFP TH | 6 | **2.76 s** | 0.18 s |
+
+The coupled-TH stage also spent 0.70 s on cross sections and 0.62 s on the TH model. Its GPU eigensolves cost 3× an S-curve point, and more than the M2 CPU spends on the same solves (1.5 s each). A follow-up adds a `[spx_bench]   gpu: ...` line, which splits the GPU solves of each stage into CMFD cycles, sweeps and the resident stage timers (setup, restriction, sweeps, coarse, other), to tell whether they take more cycles or more setup.
+
+This run was written to `docs/results_gpu/l4` (`GPU_SLOT=l4`) although it ran on an A100 40 GB, so those files must not be committed as L4 results.
+
 To measure this pass, commit it, then on Colab:
 
 ```sh
@@ -1461,8 +1483,8 @@ The `[spx_bench]   N eigen states: ...` lines will split the S-curve and coupled
 
 | # | Item | Report time it addresses (A100) | M10 relevance | Status |
 | :--- | :--- | ---: | :--- | :--- |
-| 1 | Device Wielandt reference | ≈ 96 s | — | done, not yet run on the A100 |
-| 2 | NEM 1G CMFD on the device | ≈ 15 s | Feat 2 proxy | done, not yet run on the A100 |
+| 1 | Device Wielandt reference | ≈ 96 s | — | **done: CMFD matrix 112.6 → 17.2 s** |
+| 2 | NEM 1G CMFD on the device | ≈ 15 s | Feat 2 proxy | **done: NEM revalidation 60.0 → 41.5 s** |
 | 3 | **Per-solve host setup of the GPU eigensolves.** Reuse the device session and tables when only the cross sections change (S-curve, Anderson iterations, oracle rows), and build the BSR blocks and restriction tables on the device from cell and face data for cold solves | ≈ 40 s `spx-bench` + ≈ 15 s `m7b` FVM rows + 3.8 s `m8b` setup | **Feat 4:** about 1.6 s of the 2.85 s flagship solve | next |
 | 4 | **Device node assembly and fewer host syncs** (fuse the fission, delta and residual reductions; one sync per cycle) | — | **Feat 4:** about 0.5 s of the flagship | after 3 |
 | 5 | `2G-CMFD` on the resident path | ≈ 11 s | — | open |
