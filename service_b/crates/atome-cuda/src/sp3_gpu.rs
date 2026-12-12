@@ -66,19 +66,36 @@ fn cell_scatter_eq(
     true
 }
 
+/// Hash of one cell's scatter rows: four independent multiply-xor lanes (`FxHash` mixing) over the
+/// row lengths, source groups and value bits. It only proposes materials: every grouping is checked
+/// with [`cell_scatter_eq`] and a collision sends [`deduplicate_flat_scatter`] to the serial
+/// algorithm, so the hash decides the speed, never the table. (`SipHash` over the 116 M entries of
+/// the `220,560 x 33G` flagship took most of the dedup's 67 ms per solve on the M2.)
 fn hash_cell_scatter(indptr: &[u32], other: &[u32], values: &[f64], ng: usize, cell: usize) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(K);
+    let mut lanes = [0_u64, 1, 2, 3];
     let base = cell * ng;
     for g in 0..ng {
         let rs = atome_kernel::cast::u32_to_usize(indptr[base + g]);
         let re = atome_kernel::cast::u32_to_usize(indptr[base + g + 1]);
-        (re - rs).hash(&mut h);
-        other[rs..re].hash(&mut h);
-        for &v in &values[rs..re] {
-            v.to_bits().hash(&mut h);
+        lanes[0] = mix(
+            lanes[0],
+            u64::from(indptr[base + g + 1].wrapping_sub(indptr[base + g])),
+        );
+        let (o2, o_tail) = other[rs..re].as_chunks::<2>();
+        let (v2, v_tail) = values[rs..re].as_chunks::<2>();
+        for (op, vp) in o2.iter().zip(v2) {
+            lanes[1] = mix(lanes[1], u64::from(op[0]) | (u64::from(op[1]) << 32));
+            lanes[2] = mix(lanes[2], vp[0].to_bits());
+            lanes[3] = mix(lanes[3], vp[1].to_bits());
+        }
+        for (&oi, &vi) in o_tail.iter().zip(v_tail) {
+            lanes[1] = mix(lanes[1], u64::from(oi));
+            lanes[2] = mix(lanes[2], vi.to_bits());
         }
     }
-    h.finish()
+    lanes.iter().fold(0_u64, |h, &l| mix(h, l ^ (l >> 29)))
 }
 
 /// Applies `f` to every cell index in parallel chunks (scoped threads; serial below 8,192 cells)

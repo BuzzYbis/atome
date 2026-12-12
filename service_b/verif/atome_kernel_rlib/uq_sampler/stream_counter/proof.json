@@ -1,0 +1,13 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_branch_Option_u64": { "prover": "alt-ergo", "time": 0.013 },
+      "vc_checked_mul": { "prover": "alt-ergo", "time": 0.017 },
+      "vc_elim_Break": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_elim_Continue": { "prover": "alt-ergo", "time": 0.016 },
+      "vc_from_residual_Option_u64": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_stream_counter": { "prover": "cvc5", "time": 0.156 }
+    }
+  }
+}

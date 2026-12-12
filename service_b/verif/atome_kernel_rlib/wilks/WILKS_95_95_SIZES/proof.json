@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_const_WILKS_95_95_SIZES_def": {
+        "prover": "alt-ergo",
+        "time": 0.014
+      }
+    }
+  }
+}

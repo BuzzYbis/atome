@@ -318,34 +318,96 @@ impl CrossSectionProvider for TransientXsProv<'_> {
         let (t_eff_cells, t_na_cells, rho_na_cells) = self.mapper.th_to_neutronics_cells(th)?;
         let stroke = self.rod_stroke_cm.max(1.0e-12);
         let rod_frac = (z_cr_eff.first().copied().unwrap_or(0.0) / stroke).clamp(0.0, 2.0);
-        let mut xs = empty_macro_xs(nc, ng, idel);
-        let mut dens_c = [0.0_f64; 5];
-        let mut temps_c = [0.0_f64; 5];
         let rod_rings = (self.n_r / 4).max(1);
-        for c in 0..nc {
-            let ir = c % self.n_r;
-            let reg = mesh.cell_regions()[c];
-            let base = c * n_nuc;
-            let n_na = SodiumFinkLeibowitz::atom_density_b_cm(rho_na_cells[c])?;
-            dens_c[0] = atome_th::diluted_fuel_density(n_dens[base], eps_z, eps_r);
-            dens_c[1] = atome_th::diluted_fuel_density(n_dens[base + 1], eps_z, eps_r);
-            dens_c[2] = atome_th::homogenized_sodium_density(n_na, 0.36, eps_r);
-            dens_c[3] = atome_th::diluted_solid_density(n_dens[base + 3], eps_r);
-            dens_c[4] = if ir < rod_rings {
-                atome_th::diluted_solid_density(rod_frac * self.rod_b10_density, eps_r)
-            } else {
-                0.0
-            };
-            temps_c[0] = t_eff_cells[c];
-            temps_c[1] = t_eff_cells[c];
-            temps_c[2] = t_na_cells[c];
-            temps_c[3] = t_na_cells[c];
-            temps_c[4] = t_na_cells[c];
-            self.provider
-                .append_cell_macro_xs(reg, &self.zais, &dens_c, &temps_c, None, None, &mut xs)?;
+        let regions = mesh.cell_regions();
+        let pack = |cells: std::ops::Range<usize>| -> Result<MacroXsField, SolverErr> {
+            let mut xs = empty_macro_xs(cells.len(), ng, idel);
+            let mut dens_c = [0.0_f64; 5];
+            let mut temps_c = [0.0_f64; 5];
+            for c in cells {
+                let ir = c % self.n_r;
+                let base = c * n_nuc;
+                let n_na = SodiumFinkLeibowitz::atom_density_b_cm(rho_na_cells[c])?;
+                dens_c[0] = atome_th::diluted_fuel_density(n_dens[base], eps_z, eps_r);
+                dens_c[1] = atome_th::diluted_fuel_density(n_dens[base + 1], eps_z, eps_r);
+                dens_c[2] = atome_th::homogenized_sodium_density(n_na, 0.36, eps_r);
+                dens_c[3] = atome_th::diluted_solid_density(n_dens[base + 3], eps_r);
+                dens_c[4] = if ir < rod_rings {
+                    atome_th::diluted_solid_density(rod_frac * self.rod_b10_density, eps_r)
+                } else {
+                    0.0
+                };
+                temps_c[0] = t_eff_cells[c];
+                temps_c[1] = t_eff_cells[c];
+                temps_c[2] = t_na_cells[c];
+                temps_c[3] = t_na_cells[c];
+                temps_c[4] = t_na_cells[c];
+                self.provider.append_cell_macro_xs(
+                    regions[c], &self.zais, &dens_c, &temps_c, None, None, &mut xs,
+                )?;
+            }
+            Ok(xs)
+        };
+        // Every cell is evaluated alone, so contiguous chunks packed in parallel and appended in
+        // cell order are the serial field bit for bit (and report the serial path's first error).
+        if nc <= XS_PACK_CHUNK_CELLS {
+            let mut xs = pack(0..nc)?;
+            xs.n_cells = nc;
+            return Ok(xs);
+        }
+        let parts: Vec<Result<MacroXsField, SolverErr>> = (0..nc.div_ceil(XS_PACK_CHUNK_CELLS))
+            .into_par_iter()
+            .map(|i| pack(i * XS_PACK_CHUNK_CELLS..((i + 1) * XS_PACK_CHUNK_CELLS).min(nc)))
+            .collect();
+        let mut xs = empty_macro_xs(nc, ng, idel);
+        for part in parts {
+            append_macro_xs_cells(&mut xs, part?);
         }
         Ok(xs)
     }
+}
+
+/// Cells per parallel task when packing transient cross sections.
+const XS_PACK_CHUNK_CELLS: usize = 16;
+
+/// Appends the per-cell entries of `src` (cells packed after those already in `dst`). The
+/// exhaustive destructuring makes a field added to `MacroXsField` a compile error here.
+fn append_macro_xs_cells(dst: &mut MacroXsField, src: MacroXsField) {
+    let MacroXsField {
+        n_cells: _,
+        n_groups: _,
+        delayed_groups: _,
+        sig_t,
+        sig_tr,
+        sig_t2,
+        d0,
+        d2,
+        sig_a,
+        nu_sig_f,
+        kappa_prompt_sig_f,
+        kappa_decay_sig_f,
+        chi,
+        chi_p,
+        chi_d,
+        beta_i,
+        inv_vel,
+        sig_s0_cells,
+    } = src;
+    dst.sig_t.extend(sig_t);
+    dst.sig_tr.extend(sig_tr);
+    dst.sig_t2.extend(sig_t2);
+    dst.d0.extend(d0);
+    dst.d2.extend(d2);
+    dst.sig_a.extend(sig_a);
+    dst.nu_sig_f.extend(nu_sig_f);
+    dst.kappa_prompt_sig_f.extend(kappa_prompt_sig_f);
+    dst.kappa_decay_sig_f.extend(kappa_decay_sig_f);
+    dst.chi.extend(chi);
+    dst.chi_p.extend(chi_p);
+    dst.chi_d.extend(chi_d);
+    dst.beta_i.extend(beta_i);
+    dst.inv_vel.extend(inv_vel);
+    dst.sig_s0_cells.extend(sig_s0_cells);
 }
 
 fn empty_macro_xs(nc: usize, ng: usize, idel: usize) -> MacroXsField {

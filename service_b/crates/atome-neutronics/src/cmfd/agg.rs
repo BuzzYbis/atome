@@ -170,7 +170,12 @@ fn group_coarse_faces(
             entries.push((lo, hi, int_idx, sign));
         }
     }
-    entries.sort_unstable_by_key(|e| (e.0, e.1, e.2));
+    // The keys are unique (one entry per fine face), so both sorts give the same order.
+    if entries.len() >= super::PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+        entries.par_sort_unstable_by_key(|e| (e.0, e.1, e.2));
+    } else {
+        entries.sort_unstable_by_key(|e| (e.0, e.1, e.2));
+    }
     let mut acc: Vec<CoarseFaceAcc> = Vec::new();
     let mut ptr = vec![0_usize];
     let mut members = Vec::with_capacity(entries.len());

@@ -1,4 +1,4 @@
-//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C18`, `C21`–`C31`; `C19`–`C20` are reserved for M8c).
+//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C32`).
 
 #![cfg_attr(
     creusot,
@@ -36,11 +36,14 @@ pub mod prefix;
 pub mod rat;
 pub mod slab;
 pub mod split;
+pub mod stall;
 pub mod subchannel;
 pub mod tdma;
 pub mod transpose;
 pub mod units;
+pub mod uq_sampler;
 pub mod wielandt;
+pub mod wilks;
 pub mod zai;
 
 #[cfg_attr(

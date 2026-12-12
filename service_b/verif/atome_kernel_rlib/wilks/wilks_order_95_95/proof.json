@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_wilks_order_95_95": { "prover": "alt-ergo", "time": 0.015 }
+    }
+  }
+}

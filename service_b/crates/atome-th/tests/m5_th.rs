@@ -295,6 +295,40 @@ impl MmsPinSystem {
     }
 }
 
+/// The verification Picard tolerance (`1e-11 K`) lies below the round-off floor of a `104`-shell
+/// pin at `2,400 K`, whose updates settle between `4e-11` and `1.7e-10 K`. The iteration must stop
+/// once it stalls there (it used to run to the 64-iteration cap), at the profile a reachable
+/// tolerance converges to.
+#[test]
+fn pin_picard_stops_at_the_tdma_round_off_floor() {
+    let mesh = RadialMesh::try_new(PinGeometry::superphenix_mox(80, 24)).unwrap();
+    let (fuel, clad, gap) = (
+        MoxFuelSpec::superphenix_ic(),
+        Clad316TiSpec::default(),
+        GapModel::default(),
+    );
+    let verif = PinSolverConfig::verification();
+    let reachable = PinSolverConfig {
+        picard_tol_k: 1.0e-8,
+        ..verif
+    };
+    for q in [3.0e8_f64, 1.1e9] {
+        let sol =
+            solve_pin_steady(&mesh, q, 760.0, 1.1e5, None, &fuel, &clad, &gap, &verif).unwrap();
+        let reference =
+            solve_pin_steady(&mesh, q, 760.0, 1.1e5, None, &fuel, &clad, &gap, &reachable).unwrap();
+        assert!(
+            sol.picard_iters < verif.max_picard_iters / 2,
+            "q {q:e}: {} iterations ({} to 1e-8 K)",
+            sol.picard_iters,
+            reference.picard_iters
+        );
+        for (a, b) in sol.t_shells.iter().zip(&reference.t_shells) {
+            assert!((a - b).abs() < 1.0e-7, "q {q:e}: {a} vs {b}");
+        }
+    }
+}
+
 #[test]
 fn piecewise_pellet_gap_clad_mms_spatial_and_temporal_o2() {
     let mms = MmsPinSystem::new();

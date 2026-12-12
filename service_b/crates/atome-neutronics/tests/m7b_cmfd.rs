@@ -2313,3 +2313,106 @@ fn resident_cmfd_backend_wielandt_fallback_matches_cpu_fallback() {
         );
     }
 }
+
+/// A near-converged warm start converges in CMFD instead of tripping the no-progress fallback.
+///
+/// A `3e-7` fission perturbation of the fuel (one coupled-TH feedback step) leaves the warm start's
+/// first cycle on inner solves too loose to move the iterate: round-off deltas at a residual of
+/// `1.5e-7`. Kept as the best fission-source change, that round-off was never beaten by the
+/// converging cycles that follow (`dq ~ 1e-12`), and this slowly contracting core
+/// (`od_damping = 0.5`) handed over to Wielandt at cycle 13; it now converges in CMFD at cycle 15.
+/// The resident driver takes the same decisions, bitwise.
+#[test]
+fn near_converged_warm_start_converges_without_wielandt_fallback() {
+    let coords = hex_ring_coords(4); // 37 hexes x Tri(1) x 6 layers = 1,332 cells x 33G
+    let nz = 6_usize;
+    let reg_hex = build_hexz_core_regions(&coords, nz, 2, 3);
+    let reg: Vec<usize> = reg_hex
+        .iter()
+        .flat_map(|&r| std::iter::repeat_n(r, 6))
+        .collect();
+    let base = Hex2dMesh::new(
+        &coords,
+        &reg_hex[..coords.len()],
+        21.0,
+        HexSubdivision::Tri(1),
+        None,
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let z_edges: Vec<f64> = (0..=nz)
+        .map(|i| 160.0 * usize_to_f64(i) / usize_to_f64(nz))
+        .collect();
+    let mesh = HexZMesh::new(
+        base,
+        z_edges,
+        Some(reg.clone()),
+        BoundaryCond::Albedo(vec![0.0; 33]),
+    )
+    .unwrap();
+    let xs = build_ecco33_xs(&reg);
+    let eigen_cfg = EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::Ic0,
+        ..Default::default()
+    };
+    let tol = EigenTol {
+        k_tol: 1.0e-12,
+        flux_tol: 1.0e-11,
+        fiss_tol: 1.0e-12,
+        inner_floor: 1.0e-13,
+    };
+    let cfg = CmfdConfig {
+        spatial_block: 6,
+        od_damping: 0.5,
+        allow_wielandt_fallback: true,
+        ..Default::default()
+    };
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+    let op = fvm.assemble_system(&mesh, &xs).unwrap();
+    let cold = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None).unwrap();
+
+    let mut xs_hot = xs.clone();
+    let ng = xs_hot.n_groups;
+    for (c, _) in reg.iter().enumerate().filter(|&(_, &r)| r == 0) {
+        for v in &mut xs_hot.nu_sig_f[c * ng..(c + 1) * ng] {
+            *v *= 1.0 + 3.0e-7;
+        }
+    }
+    let op_hot = fvm.assemble_system(&mesh, &xs_hot).unwrap();
+    let guess = Some((&cold.solution.flux, cold.solution.keff));
+    let warm =
+        solve_eigenvalue_cmfd(&mesh, &xs_hot, &op_hot, &eigen_cfg, &cfg, &tol, guess).unwrap();
+    eprintln!(
+        "[warm start] k {:.12} -> {:.12} in {} cycles, residual {:.2e}",
+        cold.solution.keff, warm.solution.keff, warm.cmfd_cycles, warm.solution.residual
+    );
+    // A fallback reports its Wielandt outers in `outer_iters`.
+    assert_eq!(
+        warm.solution.outer_iters, warm.cmfd_cycles,
+        "Wielandt fallback"
+    );
+    assert!(
+        warm.cmfd_cycles > 13,
+        "{} cycles no longer span the no-progress window after the first",
+        warm.cmfd_cycles
+    );
+    assert!(warm.solution.residual < 1.0e-11);
+
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let res = solve_eigenvalue_cmfd_resident(
+        &mesh,
+        &xs_hot,
+        &op_hot,
+        &eigen_cfg,
+        &cfg,
+        &tol,
+        guess,
+        |t| Ok(HostResidentBackend::new(&op_hot, t).with_generic_wielandt_fallback(&calls)),
+    )
+    .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(res.cmfd_cycles, warm.cmfd_cycles);
+    assert_eq!(res.solution.keff.to_bits(), warm.solution.keff.to_bits());
+    assert_eq!(res.solution.flux.0, warm.solution.flux.0);
+}

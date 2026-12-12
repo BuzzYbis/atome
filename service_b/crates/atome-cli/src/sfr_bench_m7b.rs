@@ -631,7 +631,7 @@ fn write_convergence_artifacts(
     .map_err(|e| format!("conv svg: {e}"))
 }
 
-fn build_hexz_core_regions(
+pub(crate) fn build_hexz_core_regions(
     coords: &[AxialCoord],
     n_z: usize,
     core_ring_max: u32,
@@ -690,9 +690,9 @@ fn build_2g_cmfd_xs(regions: &[usize]) -> Result<MacroXsField, String> {
     build_2g_macro_xs(regions, &mats)
 }
 
-type Ecco33RegionData = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, CsrMatrixF64);
+pub(crate) type Ecco33RegionData = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, CsrMatrixF64);
 
-fn build_ecco33_region_data(reg: usize) -> Result<Ecco33RegionData, String> {
+pub(crate) fn build_ecco33_region_data(reg: usize) -> Result<Ecco33RegionData, String> {
     let ng = 33_usize;
     let mut sig_t = vec![0.0_f64; ng];
     let mut sig_a = vec![0.0_f64; ng];
@@ -760,7 +760,7 @@ fn build_ecco33_region_data(reg: usize) -> Result<Ecco33RegionData, String> {
     Ok((sig_t, sig_a, nu_sig_f, chi, csr))
 }
 
-fn pack_ecco33_from_table(
+pub(crate) fn pack_ecco33_from_table(
     regions: &[usize],
     table: &[Ecco33RegionData],
     default_idx: usize,
@@ -2790,13 +2790,123 @@ mod tests {
         );
     }
 
-    /// One 33-group NEM solve on `mesh` (standard-tier tolerances), printed whether it converges
-    /// or not (the M10 Feat 2 workload is not known to converge at 33 groups).
-    fn nem33g_report(label: &str, mesh: &HexZMesh, xs: &MacroXsField, d_hat_tol: f64) -> bool {
-        let tol = SimPrecision::from_tier(PrecisionTier::Standard).eigen_tol;
+    /// Host setup of one resident CMFD solve at flagship size (`spx33g`, `220,560 x 33G`): the
+    /// tables every GPU solve builds on the host before its first kernel (CMFD mesh cache,
+    /// aggregation, resident tables), and with `--features cuda` the scatter dedup it uploads.
+    /// Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "host setup profile (220,560 x 33G); run explicitly with --ignored"]
+    fn host_setup_profile_spx33g() {
+        let (mesh, xs) = spx_ecco33_tri1(40);
+        let pattern = atome_neutronics::MeshSparsityPattern::build(&mesh).unwrap();
+        let t_asm = Instant::now();
+        let op = MultiGroupOperator::assemble_with_pattern(
+            TransportMode::TransportSp3,
+            &mesh,
+            &xs,
+            PrecondKind::BlockJacobi,
+            &pattern,
+        )
+        .unwrap();
+        let asm_s = t_asm.elapsed().as_secs_f64();
+        let eigen_cfg = EigenConfig {
+            precond: PrecondKind::BlockJacobi,
+            ..EigenConfig::default()
+        };
+        let cmfd_cfg = CmfdConfig {
+            spatial_block: mesh.base_2d().cells_per_hex(),
+            ..CmfdConfig::default()
+        };
+        let tol = EigenTol {
+            k_tol: 1.0e-10,
+            flux_tol: 1.0e-9,
+            fiss_tol: 1.0e-9,
+            inner_floor: 1.0e-11,
+        };
+        let mut setup = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let mut setup_s = 0.0;
+            let stop = atome_neutronics::solve_eigenvalue_cmfd_resident(
+                &mesh,
+                &xs,
+                &op,
+                &eigen_cfg,
+                &cmfd_cfg,
+                &tol,
+                None,
+                |_| -> Result<atome_neutronics::HostResidentBackend<'_>, atome_data::SolverErr> {
+                    setup_s = t0.elapsed().as_secs_f64();
+                    Err(atome_data::SolverErr::InvalidInput(
+                        "profile stop".to_string(),
+                    ))
+                },
+            );
+            assert!(stop.is_err());
+            setup.push(setup_s);
+        }
+        setup.sort_by(f64::total_cmp);
+        println!(
+            "[host setup spx33g] {} cells x 33G: assembly {asm_s:.3}s | resident tables before the backend: min {:.4}s median {:.4}s",
+            mesh.num_cells(),
+            setup[0],
+            setup[setup.len() / 2]
+        );
+        #[cfg(feature = "cuda")]
+        {
+            let view = op.flat_scatter_parts(false).unwrap();
+            let mut dedup = Vec::new();
+            for _ in 0..3 {
+                let t = Instant::now();
+                let table = atome_cuda::deduplicate_flat_scatter(
+                    op.n_cells,
+                    op.n_groups,
+                    view.indptr,
+                    view.other,
+                    view.values,
+                    usize::MAX,
+                )
+                .unwrap();
+                dedup.push(t.elapsed().as_secs_f64());
+                assert!(table.is_some());
+            }
+            dedup.sort_by(f64::total_cmp);
+            println!("[host setup spx33g] scatter dedup: min {:.4}s", dedup[0]);
+        }
+    }
+
+    /// One 33-group NEM solve on `mesh`, printed whether it converges or not (the M10 Feat 2
+    /// workload does not converge at 33 groups yet, `docs/REVIEW.md` §19.3). Production
+    /// tolerances (the criteria M10 Feat 2 is defined at) when `production` is set, else the
+    /// standard tier; `ATOME_M10_NEM_TOL=production|standard` overrides.
+    fn nem33g_report(
+        label: &str,
+        mesh: &HexZMesh,
+        xs: &MacroXsField,
+        d_hat_tol: f64,
+        production: bool,
+    ) -> bool {
+        let production = match std::env::var("ATOME_M10_NEM_TOL").as_deref().map(str::trim) {
+            Ok("production") => true,
+            Ok("standard") => false,
+            _ => production,
+        };
+        let tol = if production {
+            EigenTol::production()
+        } else {
+            SimPrecision::from_tier(PrecisionTier::Standard).eigen_tol
+        };
+        let label = format!(
+            "{label} [{}]",
+            if production { "production" } else { "standard" }
+        );
+        let tl_order = match std::env::var("ATOME_NEM_TL").as_deref() {
+            Ok("flat") => TransverseLeakageOrder::Flat,
+            _ => TransverseLeakageOrder::Quadratic,
+        };
         let nem = TrigonalNemSolver::new(TrigonalNemConfig {
             mode: TransportMode::TransportSp3,
-            tl_order: TransverseLeakageOrder::Quadratic,
+            tl_order,
             precond: PrecondKind::Ic0,
             d_hat_tol,
             ..Default::default()
@@ -2826,8 +2936,10 @@ mod tests {
     }
 
     /// M10 Feat 2 proxy on this machine's CPU: the full-core 33-group Trigonal-Z NEM at 18
-    /// planes (synthetic ECCO-33 data, standard-tier tolerances), `Tri(1)` and `Hex1`, plus the
-    /// small 33-group ECCO-33 core of the CMFD matrix. Run with `--ignored --nocapture`.
+    /// planes (synthetic ECCO-33 data, the production tolerances M10 Feat 2 is defined at;
+    /// `ATOME_M10_NEM_TOL=standard` for the standard tier), `Hex1` and with `ATOME_M10_NEM_TRI1=1`
+    /// `Tri(1)`, plus the small 33-group ECCO-33 core of the CMFD matrix. Run with
+    /// `--ignored --nocapture`.
     #[test]
     #[ignore = "M10 CPU reference timing (33-group full-core NEM); run explicitly with --ignored"]
     fn m10_cpu_reference_nem33g_tri1() {
@@ -2851,7 +2963,13 @@ mod tests {
         )
         .unwrap();
         let xs_small = build_ecco33_xs(&reg).unwrap();
-        nem33g_report("ECCO-33-HexZ (61 hex x 6L)", &small, &xs_small, 1.0e-9);
+        nem33g_report(
+            "ECCO-33-HexZ (61 hex x 6L)",
+            &small,
+            &xs_small,
+            1.0e-9,
+            true,
+        );
         let map = load_canonical_spx_map().unwrap();
         let lut = SpxRegionIndices {
             ic_mox: 0,
@@ -2875,14 +2993,79 @@ mod tests {
         )
         .unwrap();
         let xs_hex = build_spx_ecco33_xs(&regs_hex, lut).unwrap();
-        nem33g_report("SPX Hex1 18L", &mesh_hex, &xs_hex, 1.0e-9);
+        nem33g_report("SPX Hex1 18L", &mesh_hex, &xs_hex, 1.0e-9, true);
         // The full-core `Tri(1)` case (99,252 cells) last ran 2026-12-12 on the M2: no convergence
         // after 200 outers / 80 nodal updates (~590 s; `d_hat` residual 1.7e-3, k 0.97890837).
         // Set `ATOME_M10_NEM_TRI1=1` to rerun it.
         if std::env::var("ATOME_M10_NEM_TRI1").is_ok_and(|v| v.trim() == "1") {
             let (mesh_tri, xs_tri) = spx_ecco33_tri1(18);
-            nem33g_report("SPX Tri(1) 18L", &mesh_tri, &xs_tri, 1.0e-9);
+            nem33g_report("SPX Tri(1) 18L", &mesh_tri, &xs_tri, 1.0e-9, true);
         }
+    }
+
+    /// 33-group NEM convergence reproducer (`docs/REVIEW.md` §19.3): the SPX core on
+    /// `ATOME_NEM_DIAG=<hex1|tri1>:<nz>[:sector]` (default `hex1:6`) at production tolerances
+    /// (`ATOME_M10_NEM_TOL=standard` for the standard tier), `ATOME_NEM_TL=flat` for flat transverse
+    /// leakage, `ATOME_NEM_FACE=<i>` to print a face's cells and regions. `hex1:6` stalls after 200
+    /// outers in 19 s on the M2 (`D_hat` residual 1.8e-2, set by the near-void plenum faces); the
+    /// sector variant's vacuum sector cuts add stalls of their own.
+    #[test]
+    #[ignore = "diagnostic; run explicitly with --ignored"]
+    fn m10_nem33g_diag() {
+        let spec = std::env::var("ATOME_NEM_DIAG").unwrap_or_else(|_| "hex1:6".to_owned());
+        let parts: Vec<&str> = spec.split(':').collect();
+        let sub = if parts[0] == "tri1" {
+            HexSubdivision::Tri(1)
+        } else {
+            HexSubdivision::Hex1
+        };
+        let nz: usize = parts.get(1).map_or(6, |v| v.parse().unwrap());
+        let sector = parts.get(2).is_some_and(|v| *v == "sector");
+        let mut map = load_canonical_spx_map().unwrap();
+        if sector {
+            map = map.to_sector_120().unwrap();
+        }
+        let lut = SpxRegionIndices {
+            ic_mox: 0,
+            oc_mox: 1,
+            rad_blanket: 2,
+            ax_blanket: 3,
+            scp_abs: 4,
+            scp_foll: 5,
+            sac_abs: 6,
+            dimep_dil: 7,
+            steel_refl: 8,
+            na_plenum: 9,
+        };
+        let (mesh, _, regs) = build_spx_hex_z_mesh(
+            &map,
+            sub,
+            axial_zone_layers(nz).unwrap(),
+            33,
+            lut,
+            (0.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let xs = build_spx_ecco33_xs(&regs, lut).unwrap();
+        if let Ok(fs) = std::env::var("ATOME_NEM_FACE") {
+            let f_idx: usize = fs.parse().unwrap();
+            let f = &mesh.faces()[f_idx];
+            let nb = match f.kind {
+                atome_mesh::FaceKind::Interior { neighbor, .. } => neighbor,
+                atome_mesh::FaceKind::Boundary { .. } => usize::MAX,
+            };
+            println!("[diag] face {f_idx} kind {:?}", f.kind);
+            println!(
+                "[diag] face {f_idx}: owner {} region {} | neighbor {} region {} | area {:.3} cm2 | center {:?}",
+                f.owner,
+                regs[f.owner],
+                nb,
+                regs.get(nb).copied().unwrap_or(usize::MAX),
+                f.area_cm2,
+                f.center_cm
+            );
+        }
+        nem33g_report(&spec, &mesh, &xs, 1.0e-9, true);
     }
 
     #[test]

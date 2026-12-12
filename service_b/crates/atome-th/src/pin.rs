@@ -5,6 +5,7 @@
 use atome_data::SolverErr;
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::channel::check_melt_alarm_f64;
+use atome_kernel::stall::picard_stop;
 use atome_kernel::tdma::solve_tdma_f64;
 
 use crate::materials::{Clad316TiSpec, GapModel, MoxFuelSpec};
@@ -193,6 +194,16 @@ impl RadialMesh {
             area_fuel,
         })
     }
+}
+
+/// Largest temperature update and hottest new temperature of one Picard iteration.
+fn picard_update_norms(t_cur: &[f64], t_next: &[f64]) -> (f64, f64) {
+    t_cur
+        .iter()
+        .zip(t_next)
+        .fold((0.0_f64, 0.0_f64), |(d, m), (&o, &n)| {
+            (d.max((n - o).abs()), m.max(n.abs()))
+        })
 }
 
 /// Configuration for the 1D radial pin TDMA + Picard solver.
@@ -694,6 +705,7 @@ fn solve_pin_steady_shell_sources_with_ws(
     )?;
 
     let mut iters_done = 0;
+    let mut prev_diff = f64::INFINITY;
     for iter in 0..config.max_picard_iters {
         iters_done = iter + 1;
         for (k, &q_k) in q_shells_w_m3.iter().enumerate().take(nr) {
@@ -715,10 +727,7 @@ fn solve_pin_steady_shell_sources_with_ws(
             &mut ws.cp_ws,
             &mut ws.dp_ws,
         )?;
-        let max_diff = t_cur
-            .iter()
-            .zip(ws.t_next.iter())
-            .fold(0.0_f64, |acc, (&o, &n)| acc.max((n - o).abs()));
+        let (max_diff, t_max) = picard_update_norms(&t_cur, &ws.t_next);
         t_cur.copy_from_slice(&ws.t_next);
         check_shell_melt(&t_cur, nf, t_sol_fuel, clad.solidus_k)?;
         cond = evaluate_conductances_into(
@@ -731,9 +740,10 @@ fn solve_pin_steady_shell_sources_with_ws(
             &mut ws.k_shell,
             &mut ws.g_face,
         )?;
-        if max_diff < config.picard_tol_k {
+        if picard_stop(max_diff, prev_diff, config.picard_tol_k, nr, t_max) {
             break;
         }
+        prev_diff = max_diff;
     }
 
     summarize_pin_solution(
@@ -1022,6 +1032,7 @@ fn pin_step_picard(
 
     let mut t_cur = t_prev.to_vec();
     let mut iters_done = 0;
+    let mut prev_diff = f64::INFINITY;
 
     let t_sol_fuel = if config.check_melt {
         Some(fuel.solidus_temp()?.get())
@@ -1079,10 +1090,7 @@ fn pin_step_picard(
             &mut ws.cp_ws,
             &mut ws.dp_ws,
         )?;
-        let max_diff = t_cur
-            .iter()
-            .zip(ws.t_next.iter())
-            .fold(0.0_f64, |acc, (&o, &n)| acc.max((n - o).abs()));
+        let (max_diff, t_max) = picard_update_norms(&t_cur, &ws.t_next);
         t_cur.copy_from_slice(&ws.t_next);
         check_shell_melt(&t_cur, nf, t_sol_fuel, clad.solidus_k)?;
         cond_next = evaluate_conductances_into(
@@ -1095,9 +1103,10 @@ fn pin_step_picard(
             &mut ws.k_shell,
             g_face_cur,
         )?;
-        if max_diff < config.picard_tol_k {
+        if picard_stop(max_diff, prev_diff, config.picard_tol_k, nr, t_max) {
             break;
         }
+        prev_diff = max_diff;
     }
 
     let dq_wall_dt_na_w_mk = compute_dq_wall_dt_na(ws, nr, theta, cond_next.g_conv);

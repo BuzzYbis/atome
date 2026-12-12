@@ -717,6 +717,16 @@ impl GroupSweepWorkspace {
 }
 
 impl MultiGroupOperator {
+    /// Cell-level sparsity pattern `(indptr, indices)` the operator was assembled on: a verbatim
+    /// copy of the mesh's [`crate::sp3::MeshSparsityPattern`], shared by every group (`None` for an
+    /// operator without groups).
+    pub(crate) fn cell_pattern(&self) -> Option<(&[u32], &[u32])> {
+        self.within_group.first().map(|w| match w {
+            WithinGroupOperator::Sp3(m) => (m.indptr.as_slice(), m.indices.as_slice()),
+            WithinGroupOperator::P1(m) => (m.indptr.as_slice(), m.indices.as_slice()),
+        })
+    }
+
     /// Forward within-group preconditioners, factored on first use (thread-safe; a racing
     /// duplicate build is discarded).
     fn forward_preconds(&self) -> Result<&[WithinGroupPrecond], SolverErr> {

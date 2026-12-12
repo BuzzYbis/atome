@@ -1485,6 +1485,19 @@ The M2 sample of the same stage finds 2.69 s of its 8.05 s of CMFD solves inside
 
 This run was written to `docs/results_gpu/l4` (`GPU_SLOT=l4`) although it ran on an A100 40 GB, so those files must not be committed as L4 results.
 
+**After the device Wielandt fallback (A100 40 GB): 233.9 s.**
+- **Coupled HFP TH:** 19.4 → 7.9 s. Its GPU solves went from 16.6 to 4.9 s; one stalled solve finished on the device in 0.41 s; `other` went from 15.0 to 3.0 s.
+- **`m8b` at the extreme tier,** against the committed run at `e4e339d` (A100 80 GB, before the resident path):
+
+  | `m8b` item | `e4e339d` | Now |
+  | :--- | ---: | ---: |
+  | `spx33g` | 58.4 s | 2.79 s (21×) |
+  | Conf1 + adjoint + pins (`Tri(2)` × 60 planes) | 24.3 s | 9.8 s |
+  | Solver | 83.5 s | 13.4 s |
+  | **Total** | **97.1 s** | **23.5 s** |
+
+  The host setup did not move (9.0 → 9.2 s) and is now the largest item: item 3b.
+
 To measure this pass, commit it, then on Colab:
 
 ```sh
@@ -1502,11 +1515,11 @@ The `[spx_bench]   N eigen states: ...` lines will split the S-curve and coupled
 | 1 | Device Wielandt reference | ≈ 96 s | — | **done: CMFD matrix 112.6 → 17.2 s** |
 | 2 | NEM 1G CMFD on the device | ≈ 15 s | Feat 2 proxy | **done: NEM revalidation 60.0 → 41.5 s** |
 | 3a | **Stalled warm solves end on the device**, not in the CPU Wielandt fallback | ≈ 12 s of the coupled-TH stage | the coupled steady state of Feat 4 is a sequence of warm re-solves | done, not yet run on the A100 |
-| 3b | **Per-solve host setup of the GPU eigensolves** (CMFD mesh cache, aggregation and tables: 0.53 s per S-curve solve). Reuse them when only the cross sections change, and build the BSR blocks and tables on the device for cold solves | ≈ 8 s `spx-bench` + the `m7b` FVM rows + 3.5 s `m8b` setup | **Feat 4:** about 1.6 s of the 2.85 s flagship solve | next |
-| 3c | **Why CMFD stalls on near-converged warm starts.** Accept a start that already meets the outer gates instead of running 12 cycles without progress | removes the fallbacks altogether, on CPU and GPU | warm re-solves are the M10 workload shape | open |
+| 3b | **Per-solve host setup of the GPU eigensolves** (CMFD mesh cache, aggregation and tables: 0.53 s per S-curve solve). Reuse them when only the cross sections change, and build the BSR blocks and tables on the device for cold solves | ≈ 8 s `spx-bench` + the `m7b` FVM rows + 3.5 s `m8b` setup | **Feat 4:** about 1.6 s of the 2.85 s flagship solve | first part done (§19.2) |
+| 3c | **Why CMFD stalls on near-converged warm starts.** Accept a start that already meets the outer gates instead of running 12 cycles without progress | removes the fallbacks altogether, on CPU and GPU | warm re-solves are the M10 workload shape | **done (§19.1)** |
 | 4 | **Device node assembly and fewer host syncs** (fuse the fission, delta and residual reductions; one sync per cycle) | — | **Feat 4:** about 0.5 s of the flagship | after 3 |
 | 5 | `2G-CMFD` on the resident path | ≈ 11 s | — | open |
-| 6 | Profile the CPU M4–M6 demos | 87.6 s (24 % of the report) | proxies for the Feat 2 depletion and transient rows | open |
+| 6 | Profile the CPU M4–M6 demos | 87.6 s (24 % of the report) | proxies for the Feat 2 depletion and transient rows | done (§19.4: 39.2 → 30.9 s on the M2) |
 | 7 | Kernel bandwidth (2×2 BSR SpMV and group PCG, 44–50 % → ≥ 65 %): block layout, vector loads, warp-per-row | — | M8c gate | open |
 
 Items 3 and 4 serve both goals: they are the next 60 s of the report and the gap between 2.85 s and 1 s on the flagship solve.
@@ -1522,11 +1535,11 @@ M10 needs all four feats at once, on real `JEFF-3.3` data. Today the benches and
 | Feat | Target | Where we are | Gap |
 | :--- | :--- | :--- | :--- |
 | **1. Accuracy** (continuous-energy OpenMC on `JEFF-3.3`, experiments) | k ±100 pcm, assembly power ±1 % RMS, pins ±2–3 %, coefficients ±5 % | Data chain and OpenMC deck emitters exist (Service A, `scripts/colab_jeff33_pipeline.sh`, `emit-openmc-tier1-decks`); nothing is measured | **Not measurable yet**: needs a `JEFF-3.3` 33-group bundle and continuous-energy OpenMC references |
-| **2. CPU speed** (M2) | 33G full-core NEM steady state ≤ 10 s | Does not converge at full core (synthetic ECCO-33, standard tolerances). `Tri(1)` at 18 planes (99,252 cells) stalls with a `D_hat` residual of 1.7e-3 after 80 nodal updates: about 590 s for 200 outers, ≈ 3 s per outer. `Hex1` at 18 planes fails in an inner GMRES (relative residual 6.7e-12 after 1,025 iterations, 85 s). A 546-cell 33G core converges in 1.3 s | **Convergence first**, then about an order of magnitude in speed |
+| **2. CPU speed** (M2) | 33G full-core NEM steady state ≤ 10 s | Does not converge at full core (synthetic ECCO-33, standard tolerances). `Tri(1)` at 18 planes (99,252 cells) stalls with a `D_hat` residual of 1.7e-3 after 80 nodal updates: about 590 s for 200 outers, ≈ 3 s per outer. `Hex1` at 18 planes fails in an inner GMRES (relative residual 6.7e-12 after 1,025 iterations, 85 s). A 546-cell 33G core converges in 1.3 s | **Convergence first** (diagnosed in §19.3: the NLI iteration needs a redesign), then about an order of magnitude in speed |
 | | Depletion cycle with TH (20–40 steps) ≤ 5 min | Only the 2-group `RZ` demo exists (120 steps, 30.6 s on the Colab CPU) | Workload not built at full-core 33G |
 | | 100 s transients faster than real time | PCQM / BDF-2 demos only | Workload not built at full core |
 | | Scorecard ≤ 1 h | Synthetic-data suite: about 55 min of stage time on the M2 at the extreme tier, 6.1 min on the A100 at standard | Must be re-measured on real 33G data |
-| **3. Proofs** | `C1`–`C21`, hot-path kernels proven or bounded, `unsafe` isolated | `C1`–`C18` and `C21`–`C31` proved (Creusot 211 files), 75 Kani harnesses, `unsafe` confined to `atome-cuda` and the HDF5 boundary of `atome-io`, GPU parity with the CPU oracle at 8.9e-11 pcm and 2.2e-16 on pins | `C19`–`C20` (M8c) and a hot-path coverage audit: the closest feat |
+| **3. Proofs** | `C1`–`C21`, hot-path kernels proven or bounded, `unsafe` isolated | `C1`–`C32` proved (Creusot 224 files; `C19`–`C20` in §20), 81 Kani harnesses, hot-path coverage audited (§19.5), `unsafe` confined to `atome-cuda` and the HDF5 boundary of `atome-io`, GPU parity with the CPU oracle at 8.9e-11 pcm and 2.2e-16 on pins | Proofs for the reductions and dedup listed in §19.5: the closest feat |
 | **4. GPU** (final speed runs on the H100, M8c on the 96 GB RTX PRO 6000; measured on the A100) | 33G full-core steady state with pin reconstruction ≤ 1 s | 2.85 s (§18.4) | **2.85×**, mostly host work (items 3–4) |
 | | Coupled pin-resolved steady state ≤ 10 s | Not run at 33G. The 2-group channel-TH proxy (`spx-bench` coupled HFP, 6 Anderson iterations on the M2) takes 21.6 s on the A100 | About 2–3× once item 3 lands; the 33G coupled workload still has to be assembled |
 | | Pin-resolved depletion ≤ 2 min, GPU transients faster than real time | Batched CRAM-16 runs 2,048 zones in 3.9 ms; the coupled cycle and the GPU transient are not built | Workloads to build |
@@ -1539,3 +1552,183 @@ M10 needs all four feats at once, on real `JEFF-3.3` data. Today the benches and
 - **GPU (Feat 4).** The flagship solve needs about 3× on the A100, somewhat less on the H100 of the final speed runs. The device work, 35 sweeps and the coarse solves, already fits in about 1 s, so this is host-overhead removal (items 3–4), not new numerics. The coupled steady state then needs the warm, setup-free re-solves of item 3. The M8c batched runs on the 96 GB RTX PRO 6000 have 1/64-rate FP64, so they will additionally need the `f32` within-group preconditioning the M10 spec allows.
 - **CPU (Feat 2).** This is the furthest feat. The 33-group full-core NEM, the Feat 2 workload itself, does not converge yet, with two different failure modes, and costs about 3 s per NLI outer on the M2 at `Tri(1)`. Even converging in 40 outers it would take about 2 min, 12× the target. It needs robustness work first (`D_hat` damping at 33 groups, inner-tolerance floors), then algorithmic and parallel speed: the `D_hat` updates and nodal sweeps scale with the group count. The ignored tests `m10_cpu_reference_*` (`atome-cli`) reproduce these numbers.
 - **The critical path is not speed.** It is accuracy (Feat 1: real data and OpenMC references) and the full-scale workloads that do not exist yet (33G coupled steady state, depletion cycle, 100 s transients, M8c batching). Optimization should therefore aim at the shapes those workloads will have: warm re-solves of one mesh with changing cross sections, batched cores, f32/f64 mixed precision. Further shaving of the synthetic-data report is a lower priority.
+
+## 19. M8b Pass 16 (Warm-Start CMFD Stall, Per-Solve Host Setup, 33-Group NEM Diagnosis, Pin TH Round-Off Stall, `C32`)
+
+No GPU was available for this pass. It works on what the M2 can measure: items 3c and 3b of the §18.5 plan, the M10 Feat 2 blocker of §18.6, the CPU demos (item 6) and the hot-path proof coverage of M10 Feat 3. Device code changed only where a CPU oracle checks it.
+
+### 19.1 CMFD stall on near-converged warm starts (item 3c): fixed
+
+- **The mechanism** (CPU trace of the standard `spx-bench` coupled HFP TH stage). A residual floor above the gate is not the cause: converged solves accept at residuals of about 1e-13, under both the 1e-11 gate and the 64ε round-off estimate (7.3e-13). The stalled solve was a warm start:
+  - Its first cycle runs the inner solves at the cold-start tolerance (5e-3). The near-converged guess already meets it, so the iterate does not move: dk 1.1e-16, dφ 2.8e-16, dq 2.4e-16.
+  - Those round-off deltas pass the delta gates, and the residual check that follows fails (4.5e-7).
+  - The 2.4e-16 became the best fission-source change. The cycles that followed converged (dq from 1.1e-6 down to 1.8e-12) but never beat it. After 12 cycles without a new best, the no-progress test sent the solve to the Wielandt fallback at cycle 13, one cycle before CMFD would have converged.
+- **The fix** (`cmfd.rs` `restart_progress_on_failed_check`, in both the CPU and the resident drivers). A failed convergence check that reaches a new lowest residual restarts the no-progress record. A residual stuck at a floor above the gate sets no new low, so that case still falls back, at cycle 14 instead of 13.
+- **Result** (M2, standard `spx-bench`). The coupled HFP TH solve converges in CMFD at cycle 14, with no fallback. k_hot is unchanged (0.9710163), and every output file matches except the balance residual (3.2e-15 → 1.9e-15). The stage's six eigensolves take 5.2 s instead of 8.6 s (interleaved runs against `20b5b66`; about 0.4 s of that is §19.2). On the A100 this removes the coupled-TH stage's device fallback (0.41 s at `20b5b66`).
+- **Tests.**
+  - `near_converged_warm_start_converges_without_wielandt_fallback` (`m7b_cmfd`): a 37-hex `Tri(1)` ECCO-33 core with `od_damping = 0.5`, warm-started after a 3e-7 step in the fuel `nu_sig_f`. Before the fix it fell back at cycle 13. Now CMFD converges at cycle 15, the resident driver takes the same decisions bit for bit, and its Wielandt hook never runs.
+  - `cmfd::tests`: the stagnant warm-start sequence never falls back, and a residual stuck at 3e-11 still does, at cycle 14.
+
+### 19.2 Per-solve host setup (item 3b): first part
+
+`host_setup_profile_spx33g` (`atome-cli`, ignored) times the host work one resident solve does before its backend exists, on the flagship problem (220,560 cells × 33G, hexagon nodes): the CMFD mesh cache, the aggregation plan and the resident tables. With `--features cuda` it also times the scatter dedup that the GPU session uploads. M2, release build, best of five:
+
+| Host setup per solve | Pass 15 | Pattern reuse | Parallel tables |
+| :--- | ---: | ---: | ---: |
+| CMFD mesh cache | ≈ 142 ms | 79 ms | 50 ms |
+| Aggregation plan | 34 ms | 34 ms | 26 ms |
+| Resident tables | 18 ms | 18 ms | 12 ms |
+| **Before the backend** | **197 ms** | **133 ms** | **89 ms** |
+| Scatter dedup (GPU path) | 67 ms | 67 ms | 29 ms |
+
+- **The mesh cache takes the operator's cell pattern** (`MultiGroupOperator::cell_pattern`) instead of rebuilding a `MeshSparsityPattern` every solve. The mesh topology validation inside that rebuild was most of its cost (114 of its 176 profile samples). The operator stores a verbatim copy of the same pattern, so the tables do not change. Every face is still range-checked and looked up in the pattern.
+- **Four table builds run in parallel:** the 33-group face conductances, the boundary Marshak table, the aggregation plan's coarse-face sort (its keys are unique, so the order is the same), and the resident tables' conductance gather. Each entry is computed on its own, so the tables are bit for bit the same at any thread count.
+- **Scatter dedup hash.** The per-cell hash that proposes materials was `SipHash`; it is now four multiply-xor lanes. Every grouping is still checked for exact equality, and a hash collision still sends the dedup to the serial algorithm, so the hash decides the speed and never the table (`deduplicate_flat_scatter_parallel_matches_serial`).
+- **What is left.**
+  - The scatter precompute (33 ms) reads every cell's 33 × 33 scatter matrix, about 1.5 GB. It is bandwidth-bound and depends on the cross sections.
+  - The aggregation plan and the face topology (about 35 ms) depend only on the mesh. Reusing them across warm solves needs a mesh-scoped setup object passed by the caller: the next step of item 3b.
+  - The BSR and table uploads and the per-cycle host work need the GPU to measure.
+- **End to end** (M2, standard `spx-bench`, two interleaved runs each against `20b5b66`): the S-curve's 15 eigensolves take 16.9–17.0 s instead of 17.9–18.1 s, about 70 ms less per solve. The whole bench takes 28.9 s instead of 33.6–33.8 s, with §19.1. Every output file is identical to the post-§19.1 run.
+
+The Colab host is about 2.5× slower than the M2 (§18), so the saving there should be roughly 0.3 s per GPU solve: about 6 s over `spx-bench`'s 21 solves, and 0.3 s of the 2.85 s flagship solve. This has not been measured yet.
+
+### 19.3 33-group full-core NEM (M10 Feat 2): diagnosed, not fixed
+
+M10 Feat 2 is defined at the production tolerances (`EigenTol::production()`: k 1e-8, flux 1e-6, fission source 1e-7, inner 1e-9).
+
+- **Measured on the M2** (the SPX core with ECCO-33 cross sections):
+  - `Hex1`, 18 planes: stalls at a `D_hat` residual of 4.9e-4 (103 s). At the standard tier it fails earlier, in the within-group GMRES (relative residual 6.7e-12 against the 1e-13 floor after 1,025 iterations).
+  - `Tri(1)`, 18 planes (99,252 cells): stalls at 1.73e-3 after 80 nodal updates (658 s), with the same k as at the standard tier.
+- **Reproducer:** `ATOME_NEM_DIAG=hex1:6 cargo test --release -p atome-cli m10_nem33g_diag -- --ignored --nocapture`. This is the full core at 6 planes; it stalls at a `D_hat` residual of 1.8e-2 after 200 outers and 80 nodal updates (19 s on the M2), set by the class-1 faces below. `ATOME_NEM_FACE=<i>` prints a face's cells, regions and geometry. The 120° sector variant (`hex1:6:sector`) runs in 6 s, but its sector cuts are vacuum, which adds stalls of their own.
+- **What stalls.** The worst faces of the NLI `D_hat` update fall into four classes:
+  1. **Interior faces whose upwind nodal flux moment is not positive.** Example: the sodium plenum (region 9) against the radial blanket (region 2), group 0. The owner's φ̂₀ is −2.8e-8 (the `SP3` −2Σ_r φ₂ coupling), the current flows uphill, and the face would need `D_hat` = −136 against a clamp of 2 t₀ = 55. No `D_hat` can represent it.
+  2. **Representable faces whose `D_hat` exceeds the clamp.** A bounded `C31` upwind coupling (t_eff ≤ 10 t₀) represents them. Unbounded, it made the within-group GMRES fail (1.6e-4 after 1,025 iterations): t_eff = J/(2φ) is huge where φ is tiny.
+  3. **Boundary faces at the top of the B4C rod columns** (region 4, group 11): φ̂₀ = 3.6e-9, with a target of −6.87 against a bound of −0.49.
+  4. **Significant faces with a tiny flux ratio** (group 19: 1.3e-6 against 3.5e-8). The target moves at every update, so the residual stays at 2.2e-3 even with classes 1–3 excluded and negligible-flux faces gated out.
+
+  Flat transverse leakage gives the same stall, so the leakage model is not the cause.
+- **Conclusion.** Clamps and exclusions do not converge it, so the trials stay out of the tree. The NLI iteration needs a redesign: per-face adaptive damping of the `D_hat` updates, and a positivity-preserving coupling (partial currents, pCMFD-style) near voids and absorbers. This is now the M10 Feat 2 critical path, scheduled as its own task.
+
+### 19.4 CPU demos (M4–M6, 86 s of the A100 report)
+
+`sample` profiles of the four standard-tier CPU demos on the M2 (16.5, 11.8, 6.0 and 4.9 s), then interleaved A/B against `20b5b66`:
+
+- **Pin TH ran its Picard iteration on round-off.** The TH demos use `ThModelConfig::verification()`, whose pin Picard tolerance is 1e-11 K. A 104-shell pin at 2,400 K converges to about 1e-10 K in a dozen iterations and then stalls: its TDMA reproduces the profile only to a few ulps per shell of the hottest shell, so the updates wander between 4e-11 and 1.7e-10 K until a lucky one passes or the iteration hits its 64-iteration cap. `profile th --fine` averaged 44.4 iterations per pin, and the pin TDMA was 99 % of the channel CPU time.
+  - **Fix** (`atome_kernel::stall::picard_stop`, `C32`): the iteration also stops once an update below the round-off floor (8 ulps per shell of the hottest shell, 4.4e-10 K for 104 shells at 2,400 K) has stopped shrinking. A shrinking update above the tolerance never stops it.
+  - **Result:** 8.9 Picard iterations per pin; the `profile th --fine` TH stage goes from 1,922 to 814 ms.
+  - **Outputs:** `kgh-bench` and the `th-demo` channel and summary files are identical; the `th-demo` time series moves by 4e-13 relative at most. The transient's power and reactivity move by at most 2e-12 and 1.3e-10 relative (values near zero excluded); its summary (rod worth, peak powers and their errors) is identical.
+  - **Test:** `pin_picard_stops_at_the_tdma_round_off_floor` (`m5_th`): the hot 104-shell pin stops in 16 iterations (it used to reach the cap) within 1e-7 K of the profile a reachable 1e-8 K tolerance gives.
+- **The transient's cross sections were packed serially.** The transient demo's provider evaluated the Bondarenko self-shielding of its 160 cells one by one on the critical thread, about a quarter of the demo. Contiguous 16-cell chunks are now packed in parallel and appended in cell order, so the field is the serial one bit for bit (identical time series).
+- **The transient pin steps are not on round-off**: 2.86 Picard iterations per step on average, never capped. What is left of the transient's TH is 2.6 million well-converged pin steps.
+- **The depletion demo** is 241 warm Wielandt solves; in `profile deplete --fine` they take 3.5 outers and 15 sweeps each, and the sweeps run the exact nested-dissection Cholesky. Its PCG overhead and refactorizations are specific to the 2-group `RZ` demo, not to the 33-group depletion of M10, so it is left as is.
+
+| Demo (M2, standard) | `20b5b66` | Now |
+| :--- | ---: | ---: |
+| `th-demo` | 4.86–5.00 s | 2.17 s |
+| `kgh-bench` | 6.01–6.02 s | 1.94–1.96 s |
+| `transient-demo` | 11.76–11.79 s | 10.22–10.28 s |
+| `deplete-demo` | 16.5 s | unchanged |
+| **Total** | **39.2 s** | **30.9 s** |
+
+The pin solver also runs in the `spx-bench` and OECD/NEA coupled stages, at fewer shells.
+
+### 19.5 Hot-path proof coverage (M10 Feat 3) and `C32`
+
+M10 Feat 3 asks that every hot-path kernel be Creusot-proven for its indexing, termination and structural invariants, or Kani-bounded with explicit `f64` guards. The kernels themselves live in `atome-neutronics`, `atome-th` and `atome-depletion`; what is proven is the structure they index through, which they check or build with `atome-kernel` functions. From the M2 profiles of `spx-bench`, `m7b`, `deplete`, `transient`, `kgh` and `th`:
+
+| Hot kernel (share of its profile) | What its indexing relies on | Coverage |
+| :--- | :--- | :--- |
+| `SP3` compact product (`CompactSp3::rows_matvec_dot`, 6.5 % of `spx-bench`) | rows split into columns below and above the diagonal | `C18` `validate_strict_split`, checked at build |
+| Block `IC(0)` sweeps (7.3 %) | strictly lower factor pattern | `C18` (`ensure_strictly_lower`) |
+| Slab `ILU(0)` coarse sweeps (3.3 %) | disjoint sorted row windows per slab | `C26` (Creusot + Kani) |
+| Node restriction and currents (1.9 %) | block aggregation index map | `C27` (Creusot + Kani) |
+| 1G coarse products, CSR loops | row ranges | `C3` `csr_row_range` |
+| Nested-dissection Cholesky (deplete) | postordered elimination forest, supernodal rows | `C22`, `C15` permutations, `C16` prefix sums |
+| Pin TDMA, MOX and gap closures (TH) | TDMA indexing; closure domains | `tdma`, `closures` (Creusot) |
+| Cross-section interpolation | sorted-axis brackets | `C2` |
+| CRAM / Bateman | CSR chain validation, substep control | `C9`, `cram_ctrl` |
+| Coupling control loops | Anderson ring (`C13`), PCQM control, damping ladder (`C28`), Wielandt shifts | Creusot |
+| CMFD coarse couplings | M-matrix signs | `C31` (Creusot + Kani) |
+| GPU launches | grid and buffer bounds | `C30` (Creusot + Kani) |
+| **CMFD no-progress record** (this pass) | record bookkeeping, NaN-safe renewals | **`C32`** (Creusot + Kani) |
+| **Pin Picard stop** (this pass) | stop rule against tolerance and floor | **`C32`** (Kani) |
+
+**`C32` (`atome_kernel::stall`).** The two stopping rules this pass added are now kernel functions, and the drivers call them:
+- `progress_best_cycle` and `no_progress` (Creusot): the record keeps `best_cycle <= cycle`, and without a renewal the fallback trigger is off for exactly `window` cycles and on afterwards (lemma `no_progress_latency`), so a solve stuck at a residual floor still reaches the fallback.
+- `failed_check_restarts` (Kani `check_failed_check_restarts`): a renewal needs a strictly lower residual, so the stored low only decreases, and a NaN residual never renews.
+- `picard_stop` (Kani `check_picard_stop` for any non-negative floor, `check_picard_round_off_floor` for the floor of pins up to 4,096 shells at up to 1e5 K): it stops at the tolerance, never stops a shrinking update above it, never stops above the floor, never stops on a NaN update, and the floor it uses is finite and non-negative.
+
+**Not covered, by design or not yet:**
+- the fixed-chunk parallel reductions (dot products and norms): deterministic by construction and by test, not proven;
+- this pass's parallel table builds (bit for bit by construction, checked end to end) and the GPU scatter dedup (checked against its serial oracle);
+- the CUDA kernels themselves: launch bounds are `C30`, and the arithmetic is checked by emulation and by parity with the CPU oracle;
+- the M8c obligations `C19` (`uq_sampler`) and `C20` (`wilks_stats`): M8c work.
+
+### 19.6 Verification (macOS, no GPU)
+
+- **Gates:** `fmt-check`, `clippy`, `portable-check`, `cuda-check`, `test-b` (225 passed, 7 ignored) and the `atome-cuda` tests (22 plus 4 emulation; the GPU tests skip without a driver).
+- **Proofs:** `make creusot-prove` reports `Proved (214 files)` (the three `C32` goals added), and `make kani` verifies 76 of 76 harnesses in `atome-kernel` and 2 of 2 in `atome-data`; the three `C32` harnesses take under a second each.
+- **Outputs:** every `spx-bench` output file is identical before and after §19.2. The resident drivers equal the CPU drivers bit for bit on all `m7b_cmfd` cores (5 tests), which share the new mesh-cache code.
+
+### 19.7 To measure on Colab
+
+Commit this pass, then:
+
+```sh
+make cuda-test-gpu                                              # 22 unit tests + 4 emulation tests
+make report-assets-gpu GPU_SLOT=a100 GPU_PRECISION=standard     # against the 233.9 s run (§18.4)
+```
+
+Expected: no device Wielandt fallback in the coupled HFP TH stage, and less host time in the `other` column of both `spx-bench` GPU lines.
+
+## 20. M8c Start (Design Note, `C19`–`C20`, Phase 1 CPU Ensemble)
+
+The design is [M8C_DESIGN.md](M8C_DESIGN.md): an ensemble of one core with perturbed inputs, run first as independent single-core solves (Phase 1, the exact oracle) and then as warp-batched `[group][cell][comp][replica]` kernels (Phase 2). No GPU was available, so this start covers what the CPU can carry: the two missing proof obligations and the Phase 1 driver.
+
+### 20.1 `C19` and `C20`
+
+- **`C19` (`atome_kernel::uq_sampler`).** Every random number of an ensemble is a pure function of `(seed, replica, parameter, draw)`: `SplitMix64` of the seed mixed with a mixed-radix counter.
+  - Creusot proves the counter exact and in range for every in-range coordinate whenever its extents fit in `u64`, and `None` otherwise. It also proves the counter invertible (`stream_decode`) and injective (lemma `stream_counter_injective`), so no two draws share a counter. `SplitMix64` is a bijection of `u64`, so no two draws share a random word either.
+  - The Fisher–Yates swap index stays `<= i` (Creusot). Each strata permutation is then checked with `C15`'s proved `invert_permutation`.
+  - Kani bounds the `f64` parts. The stratum uniform lands in `(0, 1)`. The rounded numerator `s + v` stays in `[s, s + 1]`, so with IEEE-754's monotone division the uniform lies between its rounded stratum bounds. A direct harness for that last step did not finish within 15 minutes of CBMC and was dropped. Every multiplier, NaN included, is clamped into `[lo, hi]` with `lo > 0`, so every perturbed cross section stays positive. Each of the three harnesses verifies in under a second.
+- **`C20` (`atome_kernel::wilks`).** The one-sided 95/95 order for `n` runs (`0`, `1`, `2` or `3` at the minimal sizes 59, 93, 124), and the upper and lower order-statistic indices, are proven in range for every `1 <= order <= n`, so the bounds cannot index out of the sample. A unit test checks the sizes exactly: 59, 93 and 124 reach confidences 0.951505, 0.950024 and 0.950470, and one run fewer falls below 0.95.
+- **Proofs:** `make creusot-prove` reports `Proved (224 files)`; `C1`–`C32` are now all proved, which completes the `C1`–`C21` list of M10 Feat 3. Kani: 79 harnesses in `atome-kernel` (the 76 of the full `make kani` run plus the three `C19` harnesses, each verified) and 2 in `atome-data`.
+
+### 20.2 Phase 1 driver (`atome-cli uq-ensemble`)
+
+- **What it runs.** A Latin-hypercube ensemble (default 59 replicas, the first-order Wilks size) on the 546-cell `Hex1` ECCO-33 core. Five synthetic parameters: fuel `nu Sigma_f` (1.5 %) and `Sigma_a` (2 %), blanket `nu Sigma_f` and `Sigma_a` (3 %), reflector `Sigma_a` (5 %). Absorption multipliers shift `Sigma_t` by the same amount, so scattering is unchanged.
+- **How.** Each replica is a cold-started CPU `1G-odCMFD` solve of its own cross sections, so its result does not depend on the other replicas. The replicas run in parallel; every solve is deterministic, so the results are bit for bit those of the replicas solved one by one.
+- **Outputs.** `uq_replicas.csv` (seed, multipliers, k, cycles per replica) and `uq_summary.csv` (mean, standard deviation, Wilks 95/95 bounds, Spearman rank correlation of k with each parameter).
+- **M2, standard tier.** 59 replicas in 0.8–0.9 s (2.1 s one by one): k = 1.904143 ± 3,240 pcm, Wilks 95/95 bounds [1.842445, 1.980491]. Spearman: fuel production +0.76, fuel absorption −0.48. The blanket and reflector terms (|ρ| ≤ 0.16) are within the ±0.13 sampling noise of 59 runs.
+- **Tests:**
+  - the Acklam normal quantile against reference values (1e-8);
+  - draws replay bit for bit, each parameter fills every stratum exactly once, the multipliers stay in range, and another seed gives other draws;
+  - a 59-replica ensemble on a 37-hex core: Wilks bounds equal the sample extremes at order 1, the rank correlations have the physical signs, and replica 17 solved alone equals its ensemble result bit for bit.
+
+### 20.3 Linear versus nonlinear cross-check
+
+M8c asks that, in the small-perturbation limit, the ensemble variance reproduce the adjoint sandwich `Sᵀ C S` within 1 %. `uq-ensemble --linear-check <scale>` runs this check:
+
+- **Sensitivities.** First-order relative sensitivities of k from the exact discrete adjoint, `S_p = <φ†, (∂F/∂m_p − k ∂M/∂m_p) φ> / <φ†, F φ>`. The operator derivatives are central differences of the assembled operators; they are exact for the production multipliers, on which `F` is linear.
+- **Comparison.** Every replica's `dk/k` is compared with `Σ_p S_p (m_p − 1)` on the same samples, so the sampling noise cancels and the ratio of the two variances measures the linearization itself.
+
+On the 546-cell ECCO-33 core, with every standard deviation scaled by 1e-3:
+
+- the variance ratio (nonlinear over adjoint) is **1.000004**;
+- no replica deviates from its linear prediction by more than 8.1e-5 standard deviations;
+- the forward and adjoint eigen-residuals are 1.2e-13 and 8.9e-14;
+- the sensitivities are fuel production +0.9997, fuel absorption −0.548, blanket production +2.9e-4, blanket absorption −3.2e-3, reflector absorption −3.1e-5.
+
+The blanket production sensitivity is negligible, so its −0.14 rank correlation in §20.2 is sampling noise.
+
+The test `small_perturbation_ensemble_reproduces_the_adjoint_sandwich` (37-hex core) requires residuals below 1e-9, a variance ratio within 1 %, replica deviations below 1 % of a standard deviation, and the physical signs of the fuel sensitivities.
+
+### 20.4 Verification (macOS, no GPU)
+
+`fmt-check`, `clippy`, `portable-check`, `cuda-check`, `test-b` (234 passed, 7 ignored, with the nine new `C19`/`C20`/`uq-ensemble` tests) and the `atome-cuda` tests (22 plus 4 emulation). `make creusot-prove`: `Proved (224 files)`.
+
+### 20.5 Next
+
+- Phase 1 on the GPU (one device session per replica) on Colab.
+- The Phase 2 batched kernels with emulation tests, and the per-replica parity gate against Phase 1.
+- The `atome-uq` crate, once a new workspace member (a `Cargo.lock` change) is approved.

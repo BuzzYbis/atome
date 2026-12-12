@@ -10,8 +10,9 @@ use atome_kernel::csr::csr_row_range;
 use atome_kernel::damping::{damping_accepts_convergence, damping_level_next, damping_omega};
 use atome_kernel::marshak::{marshak_p1_robin_f64, marshak_surface_matrix_f64};
 use atome_kernel::nodal::validate_coarse_group_map;
+use atome_kernel::stall::{failed_check_restarts, no_progress, progress_best_cycle};
 use atome_kernel::wielandt::{wielandt_shift_f64, wielandt_shift_raise_f64};
-use atome_mesh::{BoundaryCond, FaceKind, GeometryEngine};
+use atome_mesh::{BoundaryCond, FaceDescriptor, FaceKind, GeometryEngine};
 
 use rayon::prelude::*;
 
@@ -475,6 +476,74 @@ fn scatter_and_chi_cell_transposed(
     }
 }
 
+/// Fine-group conductances `tau0[f * ng + g] = A_f / (d_own / D0_i + d_nei / D0_j)` of the
+/// interior faces. Each entry is computed alone (in parallel on large meshes), so the table is the
+/// same at any thread count.
+fn interior_face_conductances(
+    faces: &[InteriorFaceSlot],
+    xs: &MacroXsField,
+) -> Result<Vec<f64>, SolverErr> {
+    let ng = xs.n_groups;
+    let mut tau0 = vec![0.0_f64; faces.len() * ng];
+    let face = |(out, f): (&mut [f64], &InteriorFaceSlot)| -> bool {
+        let d0_i = &xs.d0[f.owner * ng..(f.owner + 1) * ng];
+        let d0_j = &xs.d0[f.neighbor * ng..(f.neighbor + 1) * ng];
+        let mut valid = true;
+        for ((t, &di), &dj) in out.iter_mut().zip(d0_i).zip(d0_j) {
+            valid &= !(di <= 0.0 || dj <= 0.0);
+            *t = f.area / (f.d_own / di + f.d_nei / dj);
+        }
+        valid
+    };
+    let valid = if tau0.len() >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+        tau0.par_chunks_mut(ng).zip(faces.par_iter()).all(face)
+    } else {
+        tau0.chunks_mut(ng).zip(faces).all(face)
+    };
+    if !valid {
+        return Err(SolverErr::InvalidInput(
+            "non-positive diffusion coefficient d0".to_string(),
+        ));
+    }
+    Ok(tau0)
+}
+
+/// The cell pattern of a CMFD solve: the operator's when given (see [`CmfdMeshCache::build`]),
+/// otherwise built from `mesh`.
+fn cell_pattern_for(
+    mesh: &dyn GeometryEngine,
+    op_pattern: Option<(&[u32], &[u32])>,
+) -> Result<(Vec<u32>, Vec<u32>), SolverErr> {
+    let (indptr, indices) = if let Some((p, i)) = op_pattern {
+        (p.to_vec(), i.to_vec())
+    } else {
+        let pattern = MeshSparsityPattern::build(mesh)?;
+        (pattern.indptr().to_vec(), pattern.indices().to_vec())
+    };
+    let end = indptr.last().map(|&e| u32_to_usize(e));
+    if indptr.len() != mesh.num_cells() + 1 || end != Some(indices.len()) {
+        return Err(SolverErr::InvalidInput(
+            "CMFD cell pattern does not match the mesh".to_string(),
+        ));
+    }
+    Ok((indptr, indices))
+}
+
+/// Rejects a face whose cells lie outside the `nc`-cell mesh (the topology check the operator's
+/// pattern was validated with, repeated for the faces the CMFD tables index directly).
+fn check_face_cells(f_idx: usize, f: &FaceDescriptor, nc: usize) -> Result<(), SolverErr> {
+    let out_of_range = match &f.kind {
+        FaceKind::Interior { neighbor, .. } => f.owner >= nc || *neighbor >= nc,
+        FaceKind::Boundary(_) => f.owner >= nc,
+    };
+    if out_of_range {
+        return Err(SolverErr::InvalidInput(format!(
+            "face {f_idx} references a cell outside the {nc}-cell mesh"
+        )));
+    }
+    Ok(())
+}
+
 impl CmfdMeshCache {
     /// Production cross section of the solved problem: `nu_sig_f` (forward) or `chi` (adjoint).
     fn production<'x>(&self, xs: &'x MacroXsField) -> &'x [f64] {
@@ -489,21 +558,27 @@ impl CmfdMeshCache {
         }
     }
 
+    /// Builds the fine-mesh tables of a CMFD solve.
+    ///
+    /// `op_pattern` is the cell pattern of the operator assembled on `mesh`
+    /// ([`MultiGroupOperator::cell_pattern`]): it is the pattern [`MeshSparsityPattern::build`]
+    /// returns, so passing it skips that per-solve rebuild and its mesh topology validation (about
+    /// 60 ms per solve on the `220,560`-cell `spx-bench` mesh, M2). Every face is still range-checked
+    /// and looked up in it.
     fn build(
         mesh: &dyn GeometryEngine,
         xs: &MacroXsField,
         mode: TransportMode,
         group_map: &CoarseGroupMap,
         dir: Direction,
+        op_pattern: Option<(&[u32], &[u32])>,
     ) -> Result<Self, SolverErr> {
         validate_xs_dims(mesh, xs)?;
-        let pattern = MeshSparsityPattern::build(mesh)?;
-        let nc = pattern.n_cells();
+        let nc = mesh.num_cells();
+        let (indptr, indices) = cell_pattern_for(mesh, op_pattern)?;
         let ng = xs.n_groups;
         let faces_desc = mesh.faces();
         let n_faces = faces_desc.len();
-        let indptr = pattern.indptr().to_vec();
-        let indices = pattern.indices().to_vec();
         let mut diag_slots = Vec::with_capacity(nc);
         for i in 0..nc {
             diag_slots.push(find_csr_slot(&indptr, &indices, i, i)?);
@@ -524,13 +599,13 @@ impl CmfdMeshCache {
 
         let mut interior_faces = Vec::with_capacity(n_faces);
         let mut boundary_faces = Vec::new();
-        let mut fine_tau0_fm = Vec::with_capacity(n_faces * ng);
         let mut bnd_entries: Vec<(usize, f64, &BoundaryCond)> = Vec::new();
 
         for (f_idx, f) in faces_desc.iter().enumerate() {
             if f.area_cm2 <= 0.0 {
                 continue;
             }
+            check_face_cells(f_idx, f, nc)?;
             match &f.kind {
                 FaceKind::Interior {
                     neighbor,
@@ -548,16 +623,6 @@ impl CmfdMeshCache {
                     let k_jj = diag_slots[j];
                     let k_ij = find_csr_slot(&indptr, &indices, i, j)?;
                     let k_ji = find_csr_slot(&indptr, &indices, j, i)?;
-                    for g in 0..ng {
-                        let d0_i = xs.d0[i * ng + g];
-                        let d0_j = xs.d0[j * ng + g];
-                        if d0_i <= 0.0 || d0_j <= 0.0 {
-                            return Err(SolverErr::InvalidInput(
-                                "non-positive diffusion coefficient d0".to_string(),
-                            ));
-                        }
-                        fine_tau0_fm.push(f.area_cm2 / (f.d_owner_cm / d0_i + d_nei / d0_j));
-                    }
                     interior_faces.push(InteriorFaceSlot {
                         f_idx,
                         owner: i,
@@ -586,6 +651,7 @@ impl CmfdMeshCache {
             }
         }
 
+        let fine_tau0_fm = interior_face_conductances(&interior_faces, xs)?;
         let fine_bnd_h_fm = Self::build_boundary_table(&bnd_entries, mode, xs)?;
         let (scat_col, sum_s_unw, chi_coarse) =
             precompute_scatter_and_chi(xs, group_map, dir.is_adjoint());
@@ -620,9 +686,10 @@ impl CmfdMeshCache {
         let ng = xs.n_groups;
         let n_bnd = bnd_entries.len();
         let mut out = vec![[0.0_f64; 2]; n_bnd * ng];
-        for (bnd_idx, &(i, d_own, bc)) in bnd_entries.iter().enumerate() {
-            let b_off = bnd_idx * ng;
-            for g in 0..ng {
+        let face = |&(i, d_own, bc): &(usize, f64, &BoundaryCond),
+                    h_out: &mut [[f64; 2]]|
+         -> Result<(), SolverErr> {
+            for (g, slot) in h_out.iter_mut().enumerate() {
                 let idx = i * ng + g;
                 let d0 = xs.d0[idx];
                 let d2 = xs.d2[idx];
@@ -647,7 +714,21 @@ impl CmfdMeshCache {
                         [m[0][0], m[0][1]]
                     }
                 };
-                out[b_off + g] = h;
+                *slot = h;
+            }
+            Ok(())
+        };
+        if n_bnd * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+            // Every face is computed alone; the first error in face order is reported.
+            let faces: Vec<Result<(), SolverErr>> = out
+                .par_chunks_mut(ng)
+                .zip(bnd_entries.par_iter())
+                .map(|(h_out, e)| face(e, h_out))
+                .collect();
+            faces.into_iter().collect::<Result<(), SolverErr>>()?;
+        } else {
+            for (h_out, e) in out.chunks_mut(ng).zip(bnd_entries) {
+                face(e, h_out)?;
             }
         }
         Ok(out)
@@ -3108,7 +3189,7 @@ pub fn condense_cmfd_operator_with_mode(
             group_map.n_fine, xs.n_groups
         )));
     }
-    let cache = CmfdMeshCache::build(mesh, xs, mode, group_map, Direction::Forward)?;
+    let cache = CmfdMeshCache::build(mesh, xs, mode, group_map, Direction::Forward, None)?;
     condense_with_cache(&cache, phi, xs, group_map, od_damping, flux_floor, face_j0)
 }
 
@@ -3716,6 +3797,8 @@ struct CmfdCycleState {
     best_dq: f64,
     /// `cmfd_cycles` at the last `best_dq` improvement (no-progress fallback trigger).
     best_cycle: usize,
+    /// Lowest residual of a failed convergence check (see `restart_progress_on_failed_check`).
+    best_check_res: f64,
     cmfd_cycles: usize,
     fine_sweeps: usize,
     cmfd_wall_ns: u64,
@@ -3870,7 +3953,7 @@ fn run_one_cmfd_cycle(
         st.best_dq = dq;
         st.best_k = st.k;
         st.best_phi.copy_from_slice(&st.phi);
-        st.best_cycle = st.cmfd_cycles;
+        st.best_cycle = progress_best_cycle(st.best_cycle, st.cmfd_cycles, true);
     }
 
     // Converged only on a cycle that applied the full prolongation (`C28`): right after a damped
@@ -3908,6 +3991,13 @@ fn run_one_cmfd_cycle(
         }
         st.inner_tighten = (st.inner_tighten * 0.1).max(1.0e-3);
         st.outer_rel = res.min(st.outer_rel);
+        restart_progress_on_failed_check(
+            res,
+            &mut st.best_check_res,
+            &mut st.best_dq,
+            &mut st.best_cycle,
+            st.cmfd_cycles,
+        );
     } else {
         st.fine_wall_ns = st.fine_wall_ns.saturating_add(elapsed_ns(t_fine));
     }
@@ -3935,6 +4025,31 @@ const CMFD_RESIDUAL_FLOOR: f64 = 1.0e-11;
 /// Cycles without a new best fission-source change after which a CMFD solve hands over to the
 /// Wielandt fallback (restored prolongation can alternate without ever reaching 3 stalls in a row).
 const CMFD_NO_PROGRESS_CYCLES: usize = 12;
+
+/// Restarts the no-progress record after a failed convergence check that reached a new lowest
+/// residual.
+///
+/// The deltas that admitted the check measured how far the iterate moved, not how far it is from
+/// the solution: the first cycle of a near-converged warm start runs inner solves loose enough to
+/// leave the iterate in place (`dq = 2.4e-16` at a residual of `4.5e-7`, `spx-bench` coupled
+/// steady state). Kept as the best fission-source change, that round-off would never be beaten by
+/// the converging cycles that follow (`dq ~ 1e-12`), and the solve would hand over to the Wielandt
+/// fallback after `CMFD_NO_PROGRESS_CYCLES`. A falling check residual is progress in its own right;
+/// a residual stuck at a floor above the gate sets no new low, so the record is left alone and the
+/// fallback still fires.
+fn restart_progress_on_failed_check(
+    res: f64,
+    best_check_res: &mut f64,
+    best_dq: &mut f64,
+    best_cycle: &mut usize,
+    cmfd_cycles: usize,
+) {
+    if failed_check_restarts(res, *best_check_res) {
+        *best_check_res = res;
+        *best_dq = f64::INFINITY;
+        *best_cycle = progress_best_cycle(*best_cycle, cmfd_cycles, true);
+    }
+}
 
 /// Solves the multi-group `SP3` or `P1` forward eigenvalue problem using 1-group or 2-group `odCMFD`
 /// acceleration alternating with `1..2` fine-group Gauss-Seidel transport sweeps.
@@ -4106,7 +4221,7 @@ fn solve_cmfd_impl(
     } = problem;
     validate_cmfd_inputs(xs, op, eigen_cfg, cmfd_cfg, tol)?;
     let group_map = CoarseGroupMap::build(op.n_groups, cmfd_cfg.group_mode)?;
-    let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir)?;
+    let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir, op.cell_pattern())?;
     let mut ws = CmfdWorkspace::new(
         &cache,
         op.total_dof(),
@@ -4151,6 +4266,7 @@ fn solve_cmfd_impl(
         stall_count: 0,
         best_dq: f64::INFINITY,
         best_cycle: 0,
+        best_check_res: f64::INFINITY,
         cmfd_cycles: 0,
         fine_sweeps,
         cmfd_wall_ns: 0,
@@ -4163,8 +4279,8 @@ fn solve_cmfd_impl(
         )? {
             return Ok(sol);
         }
-        let no_progress = st.cmfd_cycles >= st.best_cycle + CMFD_NO_PROGRESS_CYCLES;
-        if cmfd_cfg.allow_wielandt_fallback && (st.stall_count >= 3 || no_progress) {
+        let stalled = no_progress(st.cmfd_cycles, st.best_cycle, CMFD_NO_PROGRESS_CYCLES);
+        if cmfd_cfg.allow_wielandt_fallback && (st.stall_count >= 3 || stalled) {
             return wielandt_fallback_solution(
                 op,
                 (dir, keff_fwd),
@@ -4203,4 +4319,51 @@ fn solve_cmfd_impl(
         "CMFD eigensolver did not converge in {} cycles (last k={})",
         cmfd_cfg.max_cycles, st.k
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Replays the progress record over `(dq, failed check residual)` cycles and returns the cycle
+    /// at which the no-progress fallback fires.
+    fn fallback_cycle(cycles: &[(f64, Option<f64>)]) -> Option<usize> {
+        let (mut best_dq, mut best_cycle, mut best_check_res) = (f64::INFINITY, 0, f64::INFINITY);
+        for (i, &(dq, failed_check)) in cycles.iter().enumerate() {
+            let n = i + 1;
+            if dq < best_dq {
+                best_dq = dq;
+                best_cycle = n;
+            }
+            if let Some(res) = failed_check {
+                restart_progress_on_failed_check(
+                    res,
+                    &mut best_check_res,
+                    &mut best_dq,
+                    &mut best_cycle,
+                    n,
+                );
+            }
+            if n >= best_cycle + CMFD_NO_PROGRESS_CYCLES {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_stagnant_warm_start_check_does_not_latch_the_progress_record() {
+        // Round-off first cycle (failed check), then a geometric decay to the gate.
+        let mut cycles = vec![(2.4e-16, Some(4.5e-7))];
+        cycles.extend((1..=13_i32).map(|i| (1.1e-6 * 0.35_f64.powi(i), None)));
+        assert_eq!(fallback_cycle(&cycles), None);
+    }
+
+    #[test]
+    fn a_residual_stuck_above_the_gate_still_falls_back() {
+        // Every cycle a failed check at the same floor, with round-off deltas that set no new best:
+        // only the first check restarts the record, which the second cycle's `dq` then holds.
+        let cycles = vec![(1.0e-16, Some(3.0e-11)); 40];
+        assert_eq!(fallback_cycle(&cycles), Some(2 + CMFD_NO_PROGRESS_CYCLES));
+    }
 }

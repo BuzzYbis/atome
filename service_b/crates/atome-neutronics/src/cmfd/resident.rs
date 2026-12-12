@@ -26,18 +26,22 @@ use std::time::Instant;
 
 use atome_data::{EigenTol, FluxVec, MacroXsField, SolverErr};
 use atome_kernel::damping::{damping_accepts_convergence, damping_level_next, damping_omega};
+use atome_kernel::stall::{no_progress, progress_best_cycle};
 use atome_mesh::GeometryEngine;
 
 use super::agg::{AggState, assemble_coarse_state, coarse_solve_state, solve_assembled_state};
 use super::coarse_iter::{
     CoarseOutcome, CoarseRequest, CoarseSystem, HostCoarseLinAlg, coarse_eigen_iterate,
 };
+use rayon::prelude::*;
+
 use super::{
     CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CellCollapseBuffers, CmfdConfig,
     CmfdEigenSolution, CmfdGroupMode, CmfdMeshCache, CoarseGroupMap, CpuFineGroupSweeper,
-    Direction, FineGroupSweeper, canonicalize_sign, coarse_adaptive_schedule,
-    collapse_cell_xs_into, fine_eigen_residual_ws, step_deltas, validate_cmfd_inputs,
-    validate_eigen_tol, wielandt_fallback_solution,
+    Direction, FineGroupSweeper, PRECOMPUTE_PAR_MIN_CELL_GROUPS, canonicalize_sign,
+    coarse_adaptive_schedule, collapse_cell_xs_into, fine_eigen_residual_ws,
+    restart_progress_on_failed_check, step_deltas, validate_cmfd_inputs, validate_eigen_tol,
+    wielandt_fallback_solution,
 };
 use crate::eigen::{EigenConfig, EigenSolution, EigenSolverKind, MultiGroupOperator};
 use crate::krylov::{dot, eisenstat_walker_tol, elapsed_ns};
@@ -753,6 +757,7 @@ struct ResidentState {
     best_dq: f64,
     best_k: f64,
     best_cycle: usize,
+    best_check_res: f64,
     cmfd_cycles: usize,
     fine_sweeps: usize,
     cmfd_wall_ns: u64,
@@ -788,13 +793,22 @@ fn build_tables<'a>(
     let mut owner = Vec::with_capacity(cif_fine.len());
     let mut neighbor = Vec::with_capacity(cif_fine.len());
     let mut sign = Vec::with_capacity(cif_fine.len());
-    let mut tau = Vec::with_capacity(cif_fine.len() * ng);
     for &(int_idx, s) in cif_fine {
         let f = &cache.interior_faces[int_idx];
         owner.push(to_u32(f.owner)?);
         neighbor.push(to_u32(f.neighbor)?);
         sign.push(s);
-        tau.extend_from_slice(&cache.fine_tau0_fm[int_idx * ng..(int_idx + 1) * ng]);
+    }
+    let mut tau = vec![0.0_f64; cif_fine.len() * ng];
+    let gather = |(t, &(int_idx, _)): (&mut [f64], &(usize, f64))| {
+        t.copy_from_slice(&cache.fine_tau0_fm[int_idx * ng..(int_idx + 1) * ng]);
+    };
+    if tau.len() >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+        tau.par_chunks_mut(ng)
+            .zip(cif_fine.par_iter())
+            .for_each(gather);
+    } else {
+        tau.chunks_mut(ng).zip(cif_fine).for_each(gather);
     }
     let coarse = agg.coarse();
     let cif_area = coarse.interior_faces.iter().map(|f| f.area).collect();
@@ -1033,7 +1047,7 @@ fn resident_cycle<B: ResidentCmfdBackend>(
         st.best_dq = dq;
         st.best_k = st.k;
         backend.save_best()?;
-        st.best_cycle = st.cmfd_cycles;
+        st.best_cycle = progress_best_cycle(st.best_cycle, st.cmfd_cycles, true);
     }
 
     if damping_accepts_convergence(st.omega_level)
@@ -1062,6 +1076,13 @@ fn resident_cycle<B: ResidentCmfdBackend>(
         }
         st.inner_tighten = (st.inner_tighten * 0.1).max(1.0e-3);
         st.outer_rel = res.min(st.outer_rel);
+        restart_progress_on_failed_check(
+            res,
+            &mut st.best_check_res,
+            &mut st.best_dq,
+            &mut st.best_cycle,
+            st.cmfd_cycles,
+        );
     } else {
         st.fine_wall_ns = st.fine_wall_ns.saturating_add(elapsed_ns(t_fine));
     }
@@ -1101,7 +1122,7 @@ where
         return Err(SolverErr::InvalidInput(why.to_string()));
     }
     let group_map = CoarseGroupMap::build(op.n_groups, cmfd_cfg.group_mode)?;
-    let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir)?;
+    let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir, op.cell_pattern())?;
     let mut agg = AggState::build(
         mesh,
         &cache,
@@ -1136,6 +1157,7 @@ where
         best_dq: f64::INFINITY,
         best_k: 1.0,
         best_cycle: 0,
+        best_check_res: f64::INFINITY,
         cmfd_cycles: 0,
         fine_sweeps: 0,
         cmfd_wall_ns: 0,
@@ -1159,8 +1181,8 @@ where
         )? {
             return Ok(sol);
         }
-        let no_progress = st.cmfd_cycles >= st.best_cycle + CMFD_NO_PROGRESS_CYCLES;
-        if cmfd_cfg.allow_wielandt_fallback && (st.stall_count >= 3 || no_progress) {
+        let stalled = no_progress(st.cmfd_cycles, st.best_cycle, CMFD_NO_PROGRESS_CYCLES);
+        if cmfd_cfg.allow_wielandt_fallback && (st.stall_count >= 3 || stalled) {
             return resident_fallback(&p, eigen_cfg, tol, &mut backend, &st);
         }
     }

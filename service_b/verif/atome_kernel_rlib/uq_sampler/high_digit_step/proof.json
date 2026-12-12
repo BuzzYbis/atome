@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_high_digit_step": { "prover": "z3", "time": 0.011 } }
+  }
+}
