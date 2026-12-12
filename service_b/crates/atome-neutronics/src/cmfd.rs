@@ -370,77 +370,109 @@ fn validate_xs_dims(mesh: &dyn GeometryEngine, xs: &MacroXsField) -> Result<(), 
     Ok(())
 }
 
+/// Cells per problem above which the per-cell scattering precompute runs in parallel (each cell's
+/// sums are unchanged, so the tables are bit-identical either way).
+const PRECOMPUTE_PAR_MIN_CELL_GROUPS: usize = 65_536;
+
+/// Per-cell scattering column sums `scat_col[c_dst][g_src]`, unweighted coarse block sums
+/// `sum_s_unw[c_dst][c_src]` and summed spectrum `chi_coarse[c]` of the solved problem.
 fn precompute_scatter_and_chi(
     xs: &MacroXsField,
     group_map: &CoarseGroupMap,
     adjoint: bool,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    if adjoint {
-        return precompute_scatter_and_chi_transposed(xs, group_map);
-    }
     let nc = xs.n_cells;
     let ng = xs.n_groups;
     let gc = group_map.n_coarse;
     let mut scat_col = vec![0.0_f64; nc * gc * ng];
     let mut sum_s_unw = vec![0.0_f64; nc * gc * gc];
     let mut chi_coarse = vec![0.0_f64; nc * gc];
-
-    for (i, s0_i) in xs.sig_s0_cells.iter().enumerate() {
-        let cell_off = i * gc * ng;
-        let unw_off = i * gc * gc;
-        let xs_base = i * ng;
-        for (c_dst, &(gs_d, ge_d)) in group_map.coarse_bounds.iter().enumerate() {
-            let dst_off = cell_off + c_dst * ng;
-            let mut sum_chi = 0.0_f64;
-            for g_dst in gs_d..ge_d {
-                sum_chi += xs.chi[xs_base + g_dst];
-                let (rs, re) = csr_row_range(&s0_i.indptr, g_dst);
-                for (&col_u32, &s_val) in s0_i.indices[rs..re].iter().zip(&s0_i.values[rs..re]) {
-                    let g_src = u32_to_usize(col_u32);
-                    let c_src = group_map.fine_to_coarse[g_src];
-                    scat_col[dst_off + g_src] += s_val;
-                    sum_s_unw[unw_off + c_dst * gc + c_src] += s_val;
-                }
-            }
-            chi_coarse[i * gc + c_dst] = sum_chi;
+    let cell = |i: usize, sc: &mut [f64], su: &mut [f64], ch: &mut [f64]| {
+        if adjoint {
+            scatter_and_chi_cell_transposed(xs, group_map, i, sc, su, ch);
+        } else {
+            scatter_and_chi_cell(xs, group_map, i, sc, su, ch);
+        }
+    };
+    if nc * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+        scat_col
+            .par_chunks_mut(gc * ng)
+            .zip(sum_s_unw.par_chunks_mut(gc * gc))
+            .zip(chi_coarse.par_chunks_mut(gc))
+            .enumerate()
+            .for_each(|(i, ((sc, su), ch))| cell(i, sc, su, ch));
+    } else {
+        for (i, ((sc, su), ch)) in scat_col
+            .chunks_mut(gc * ng)
+            .zip(sum_s_unw.chunks_mut(gc * gc))
+            .zip(chi_coarse.chunks_mut(gc))
+            .enumerate()
+        {
+            cell(i, sc, su, ch);
         }
     }
     (scat_col, sum_s_unw, chi_coarse)
 }
 
-/// [`precompute_scatter_and_chi`] of the transposed problem: the forward entry
-/// `S(g_dst <- g_src)` is the adjoint entry `S^T(g_src <- g_dst)`, and the adjoint spectrum is
-/// `nu_sig_f` (`F^T = nu_sig_f chi^T`).
-fn precompute_scatter_and_chi_transposed(
+/// One cell of [`precompute_scatter_and_chi`] (forward problem).
+fn scatter_and_chi_cell(
     xs: &MacroXsField,
     group_map: &CoarseGroupMap,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let nc = xs.n_cells;
+    i: usize,
+    scat_col: &mut [f64],
+    sum_s_unw: &mut [f64],
+    chi_coarse: &mut [f64],
+) {
     let ng = xs.n_groups;
     let gc = group_map.n_coarse;
-    let mut scat_col = vec![0.0_f64; nc * gc * ng];
-    let mut sum_s_unw = vec![0.0_f64; nc * gc * gc];
-    let mut chi_coarse = vec![0.0_f64; nc * gc];
-    for (i, s0_i) in xs.sig_s0_cells.iter().enumerate() {
-        let cell_off = i * gc * ng;
-        let unw_off = i * gc * gc;
-        let xs_base = i * ng;
-        for g_row in 0..ng {
-            let c_row = group_map.fine_to_coarse[g_row];
-            let (rs, re) = csr_row_range(&s0_i.indptr, g_row);
+    let s0_i = &xs.sig_s0_cells[i];
+    let xs_base = i * ng;
+    for (c_dst, &(gs_d, ge_d)) in group_map.coarse_bounds.iter().enumerate() {
+        let dst_off = c_dst * ng;
+        let mut sum_chi = 0.0_f64;
+        for g_dst in gs_d..ge_d {
+            sum_chi += xs.chi[xs_base + g_dst];
+            let (rs, re) = csr_row_range(&s0_i.indptr, g_dst);
             for (&col_u32, &s_val) in s0_i.indices[rs..re].iter().zip(&s0_i.values[rs..re]) {
-                let g_col = u32_to_usize(col_u32);
-                let c_col = group_map.fine_to_coarse[g_col];
-                // Adjoint destination `g_col`, adjoint source `g_row`.
-                scat_col[cell_off + c_col * ng + g_row] += s_val;
-                sum_s_unw[unw_off + c_col * gc + c_row] += s_val;
+                let g_src = u32_to_usize(col_u32);
+                let c_src = group_map.fine_to_coarse[g_src];
+                scat_col[dst_off + g_src] += s_val;
+                sum_s_unw[c_dst * gc + c_src] += s_val;
             }
         }
-        for (c, &(gs, ge)) in group_map.coarse_bounds.iter().enumerate() {
-            chi_coarse[i * gc + c] = xs.nu_sig_f[xs_base + gs..xs_base + ge].iter().sum();
+        chi_coarse[c_dst] = sum_chi;
+    }
+}
+
+/// One cell of [`precompute_scatter_and_chi`] for the transposed problem: the forward entry
+/// `S(g_dst <- g_src)` is the adjoint entry `S^T(g_src <- g_dst)`, and the adjoint spectrum is
+/// `nu_sig_f` (`F^T = nu_sig_f chi^T`).
+fn scatter_and_chi_cell_transposed(
+    xs: &MacroXsField,
+    group_map: &CoarseGroupMap,
+    i: usize,
+    scat_col: &mut [f64],
+    sum_s_unw: &mut [f64],
+    chi_coarse: &mut [f64],
+) {
+    let ng = xs.n_groups;
+    let gc = group_map.n_coarse;
+    let s0_i = &xs.sig_s0_cells[i];
+    let xs_base = i * ng;
+    for g_row in 0..ng {
+        let c_row = group_map.fine_to_coarse[g_row];
+        let (rs, re) = csr_row_range(&s0_i.indptr, g_row);
+        for (&col_u32, &s_val) in s0_i.indices[rs..re].iter().zip(&s0_i.values[rs..re]) {
+            let g_col = u32_to_usize(col_u32);
+            let c_col = group_map.fine_to_coarse[g_col];
+            // Adjoint destination `g_col`, adjoint source `g_row`.
+            scat_col[c_col * ng + g_row] += s_val;
+            sum_s_unw[c_col * gc + c_row] += s_val;
         }
     }
-    (scat_col, sum_s_unw, chi_coarse)
+    for (c, &(gs, ge)) in group_map.coarse_bounds.iter().enumerate() {
+        chi_coarse[c] = xs.nu_sig_f[xs_base + gs..xs_base + ge].iter().sum();
+    }
 }
 
 impl CmfdMeshCache {

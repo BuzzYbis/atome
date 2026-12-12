@@ -1240,7 +1240,13 @@ Inputs: the A100 baseline in `export/gpu_bench/a100/baseline` (Colab `A100-SXM4-
   - the 3 reductions against `blocked_dot3` (up to the 512-block grid-stride case);
   - restriction, fission, prolongation and flat start against the CPU, on restrictions captured from forward and adjoint solves of three cores (2, 3 and 5 groups, sector, `Tri(2)`);
   - a coverage test: every resident kernel in `KERNEL_SIGS` has an emulation test.
-- **GPU suite** (`atome-cuda/src/gpu_tests.rs`, 6 tests; they skip without a driver, and `ATOME_REQUIRE_GPU=1` turns a skip into a failure):
+- **GPU suite** (`atome-cuda/src/gpu_tests.rs`, 6 tests; they skip without a driver, and `ATOME_REQUIRE_GPU=1` turns a skip into a failure). **It passed on the A100 at `38733e3`**, together with the 4 emulation tests built with Colab's g++:
+  - Device primitives and coarse solves were bit-identical to their mirrors, including 58 node systems captured from real solves.
+  - Lockstep held over 20 configurations; the worst sweep difference used 2.3e-7 of the then-allowed bound.
+  - End-to-end solves agreed with the CPU CMFD to `|dk| <= 1.3e-12` and flux `<= 3.1e-11`, with no coarse breakdowns.
+  - The sweep and forward end-to-end tolerances have since been tightened 100× and 10–100× from those measurements, keeping margins of 30× or more; the adjoint bounds stay as they were until the test's new log lines measure them.
+
+  What the suite checks:
   - every coarse primitive, and whole coarse eigensolves (synthetic systems and node systems captured from real solves), bit for bit against the mirror;
   - the resident backend in lockstep with the CPU backend: restriction and device coarse solve bit for bit, prolongation and deltas to `1e-13`, sweeps to their inner tolerance, on four cores including upscatter, coarse solve on and off, forward and adjoint;
   - end-to-end solves against the CPU CMFD (five cores, including a grid-stride size, forward and adjoint, plus the public entry point);
@@ -1252,20 +1258,30 @@ Inputs: the A100 baseline in `export/gpu_bench/a100/baseline` (Colab `A100-SXM4-
 - **Proofs.** Creusot `Proved (211 files)` (+9: `C30` launch, `C31` coupling lemmas; the `f64` selector is `cfg(not(creusot))` like the other runtime helpers). Kani `73/73` in `atome-kernel` (+5: four `C30` harnesses and `check_consistent_face_coupling_signs`) and `2/2` in `atome-data`.
 - **Gates.** `make test-b`, `make clippy`, `make portable-check`, `make cuda-check` (`atome-cuda` clippy and tests with `--features cuda`) and `cargo fmt --check` in both workspaces are clean; see the final report for counts.
 
-### 17.4 Measured on the A100 (commit `a23ffad`: resident path with the coarse solve still on the CPU)
+### 17.4 Measured on the A100 (`a23ffad`: coarse solve on the CPU; `38733e3`: this pass, coarse solve on the device)
 
-| `spx33g` stage (`profile-gpu`) | Baseline | `a23ffad` | Legacy A/B (`ATOME_GPU_RESIDENT=0`) |
-|---|---:|---:|---:|
-| `setup_upload` | 1.72 s | 1.74 s | 1.61 s |
-| `h2d_copy` | 2.44 s | 0.005 s | 2.44 s |
-| `gpu_fine_pcg` | 0.74 s (46 sweeps) | 0.79 s (47 sweeps) | 0.73 s |
-| `d2h_copy` | 1.26 s | 0.12 s (44 restrictions) | 1.25 s |
-| `host_cmfd_coarse` | 42.01 s | **20.57 s** (84 %) | 40.61 s |
-| `other_overhead` | 12.16 s | 1.22 s | 11.94 s |
-| **total** | **60.33 s** | **24.44 s (2.47×)** | 58.60 s |
-| peak VRAM | 2,190 MiB | 3,182 MiB | 2,190 MiB |
+| `spx33g` stage (`profile-gpu`) | Baseline | `a23ffad` | Legacy A/B (`ATOME_GPU_RESIDENT=0`) | **`38733e3`** |
+|---|---:|---:|---:|---:|
+| `setup_upload` | 1.72 s | 1.74 s | 1.61 s | 1.51 s |
+| `h2d_copy` | 2.44 s | 0.005 s | 2.44 s | 0.003 s |
+| `gpu_fine_pcg` | 0.74 s (46 sweeps) | 0.79 s (47 sweeps) | 0.73 s | 0.55 s (35 sweeps) |
+| `d2h_copy` | 1.26 s | 0.12 s (44 restrictions) | 1.25 s | 0.09 s (32 restrictions) |
+| `host_cmfd_coarse` | 42.01 s | **20.57 s** (84 %) | 40.61 s | **0.44 s** (device coarse 0.246 s) |
+| `other_overhead` | 12.16 s | 1.22 s | 11.94 s | 1.21 s |
+| **total** | **60.33 s** | **24.44 s (2.47×)** | 58.60 s | **3.81 s (15.9× vs. baseline)** |
+| peak VRAM | 2,190 MiB | 3,182 MiB | 2,190 MiB | 3,182 MiB |
 
 - **The prediction held.** The copies, restriction, prolongation and host bookkeeping left the host, and the CPU coarse solve, now 84 % of the time, became the bottleneck. That is the stage this pass removes: C31 cuts its CPU cost, and the device coarse solve takes it off the host. From the M2 measurements (§17.2), `spx33g` should drop to roughly 3–4 s: about 1.7 s of setup, ~0.6 s of sweeps for 35 sweeps, ~0.3 s of coarse solves, and ~1 s of device bookkeeping over fewer cycles.
+- **This pass measured** (`38733e3`): `spx33g` takes 3.81 s, inside the projection.
+  - The device coarse solve takes 0.246 s over 32 cycles.
+  - The device computes for only ~0.8 s (sweeps plus coarse solves).
+  - What remains is host preprocessing, measured on the M2 for `spx33g`:
+    - scatter deduplication 0.37 s, in `setup_upload`;
+    - CMFD mesh cache 0.41 s (0.27 s of it the per-cell scattering precompute), in `other_overhead`;
+    - aggregation plan and restriction tables 0.09 s.
+
+    The Colab Xeon runs host code roughly 2–2.5× slower, which accounts for most of `setup_upload` (1.51 s) and `other_overhead` (1.21 s).
+  - Both hot loops now run in parallel with bit-identical output (§17.6).
 - **`report-assets-gpu`:**
 
   | Tier / suite | Before | `a23ffad` |
@@ -1294,7 +1310,7 @@ Inputs: the A100 baseline in `export/gpu_bench/a100/baseline` (Colab `A100-SXM4-
 ### 17.5 Pending on the A100 (Colab)
 
 ```sh
-make cuda-test-gpu                           # = scripts/gpu_bench auto --mode tests (cargo env + caches; run first by scripts/colab)
+make cuda-test-gpu                           # = scripts/gpu_bench auto --mode tests (passed on the A100 at 38733e3)
 make cuda-verify-oracle                      # GPU vs. the sealed CPU oracle
 scripts/gpu_bench a100 --mode sanitize       # memcheck / racecheck / synccheck / initcheck
 scripts/gpu_bench a100 --mode micro --label pass14 --compare export/gpu_bench/a100/baseline
@@ -1309,6 +1325,10 @@ Expected impact, from the CPU measurements and §17.4: 35 sweeps at ~16 ms; abou
 - **`spatial_block = 1` on the resident path** (trivial aggregation).
 - **The `m0_m1` proof counter** reads the tracked `proof.json` files; the baselines are now 211 Creusot files and 75 Kani harnesses.
 - **A cell-level core** was added to the emulation test (bit for bit) and to the GPU suite (lockstep and end to end).
+- **Host setup in parallel, bit-identical:**
+  - **Scatter deduplication** (`deduplicate_flat_scatter`): cell hashes and equality checks run on scoped threads; materials are still numbered by first occurrence, and a hash collision falls back to the serial algorithm, which is kept as `deduplicate_flat_scatter_serial`. A unit test requires both to give identical tables.
+  - **Scattering precompute** of the CMFD mesh cache: per-cell rayon chunks with each cell's sums unchanged. It is used by every CPU and GPU CMFD solve; the eigen demo and `spx-bench` outputs are byte-identical to the previous binary.
+  - **Effect on the M2 (`spx33g`):** deduplication 0.37 → 0.10 s, scattering precompute 0.27 → 0.09 s, whole mesh cache 0.41 → 0.25 s. That should take roughly 1 s off the A100's 3.8 s.
 
 ### 17.7 Next ROI
 

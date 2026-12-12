@@ -812,9 +812,10 @@ impl ResidentCmfdBackend for Lockstep<'_, '_> {
         self.gpu.sweep_work(&mut kd, cfg)?;
         self.host.sweep_work(k, cfg)?;
         // Two different inner solvers (device f32-preconditioned PCG, CPU sweep) stopped at the same
-        // relative residual: they agree to about cond * inner_tol, so the bound only catches gross
-        // errors (wrong group order, scatter or source), never vacuous above 50 %.
-        let bound = (1.0e3 * cfg.0 + 1.0e-9).min(0.5);
+        // relative residual. On the A100 (`38733e3`) the worst sweep used 2.3e-7 of the former bound
+        // `min(1000 tol + 1e-9, 0.5)`; this one is 100x tighter and still leaves a ~4e4 margin, so
+        // a single wrong group, scatter entry or source term fails the test.
+        let bound = (10.0 * cfg.0 + 1.0e-11).min(5.0e-3);
         let dk = (kd - *k).abs() / k.abs();
         let df = flux_rel_l2(&self.device(2), self.host.debug_state()[2]);
         assert!(dk <= bound, "sweep k: {kd} vs {k} (inner tol {:e})", cfg.0);
@@ -1053,8 +1054,9 @@ fn gpu_resident_solves_match_cpu_cmfd() {
                 gst.coarse_inner_iters,
                 gst.coarse_failed
             );
-            assert!(dk <= 1.0e-9, "{label}: |dk| {dk:e}");
-            assert!(df <= 1.0e-7, "{label}: flux rel L2 {df:e}");
+            // A100 (`38733e3`): |dk| <= 1.3e-12 and flux <= 3.1e-11 over all cores; ~30x margins.
+            assert!(dk <= 1.0e-10, "{label}: |dk| {dk:e}");
+            assert!(df <= 1.0e-9, "{label}: flux rel L2 {df:e}");
             assert_eq!(gst.coarse_failed, 0, "{label}: device coarse breakdowns");
 
             let mut gst_adj = ResidentGpuStats::default();
@@ -1078,6 +1080,10 @@ fn gpu_resident_solves_match_cpu_cmfd() {
             .unwrap();
             let dk_a = (dev_adj.solution.keff - cpu_adj.solution.keff).abs();
             let df_a = flux_rel_l2(&dev_adj.solution.flux.0, &cpu_adj.solution.flux.0);
+            eprintln!(
+                "[gpu-test] e2e {label} device_coarse={device_coarse}: adjoint cycles {} vs {} |dk| {dk_a:.2e} flux {df_a:.2e}",
+                dev_adj.cmfd_cycles, cpu_adj.cmfd_cycles
+            );
             assert!(dk_a <= 1.0e-9, "{label}: adjoint |dk| {dk_a:e}");
             assert!(df_a <= 1.0e-7, "{label}: adjoint flux rel L2 {df_a:e}");
         }

@@ -81,12 +81,131 @@ fn hash_cell_scatter(indptr: &[u32], other: &[u32], values: &[f64], ng: usize, c
     h.finish()
 }
 
+/// Applies `f` to every cell index in parallel chunks (scoped threads; serial below 8,192 cells)
+/// and collects the results in cell order.
+fn par_cells<T: Send, F: Fn(usize) -> T + Sync>(n_cells: usize, f: F) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if n_cells < 8_192 || threads < 2 {
+        return (0..n_cells).map(f).collect();
+    }
+    let chunk = n_cells.div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..n_cells)
+            .step_by(chunk)
+            .map(|start| {
+                let end = (start + chunk).min(n_cells);
+                scope.spawn(move || (start..end).map(f).collect::<Vec<T>>())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 /// Deduplicates per-cell off-diagonal inter-group scattering tables by unique material composition.
 /// Returns `Ok(None)` cleanly if the compressed table exceeds `max_bytes`.
+///
+/// The cell hashes and the equality checks run in parallel: every cell is assigned to the first
+/// cell with its hash and verified equal to it; on a hash collision (a cell differing from that
+/// representative) the serial algorithm runs instead. Either way the table is the one of the
+/// serial algorithm (materials numbered by first occurrence, unit-tested).
 ///
 /// # Errors
 /// Returns [`SolverErr::InvalidInput`] on length mismatch or `i32` overflow.
 pub fn deduplicate_flat_scatter(
+    n_cells: usize,
+    n_groups: usize,
+    indptr: &[u32],
+    other: &[u32],
+    values: &[f64],
+    max_bytes: usize,
+) -> Result<Option<DedupScatterTable>, SolverErr> {
+    if indptr.len() != n_cells.saturating_mul(n_groups) + 1 || other.len() != values.len() {
+        return Err(SolverErr::InvalidInput(
+            "deduplicate_flat_scatter input dimension mismatch".to_owned(),
+        ));
+    }
+    let hashes = par_cells(n_cells, |i| {
+        hash_cell_scatter(indptr, other, values, n_groups, i)
+    });
+    let mut first_of: HashMap<u64, usize> = HashMap::new();
+    let mut rep_cells: Vec<usize> = Vec::new();
+    let mut provisional = Vec::with_capacity(n_cells);
+    for (i, &h) in hashes.iter().enumerate() {
+        let m = *first_of.entry(h).or_insert_with(|| {
+            rep_cells.push(i);
+            rep_cells.len() - 1
+        });
+        provisional.push(m);
+    }
+    let consistent = par_cells(n_cells, |i| {
+        cell_scatter_eq(
+            indptr,
+            other,
+            values,
+            n_groups,
+            rep_cells[provisional[i]],
+            i,
+        )
+    })
+    .into_iter()
+    .all(|ok| ok);
+    if !consistent {
+        return deduplicate_flat_scatter_serial(
+            n_cells, n_groups, indptr, other, values, max_bytes,
+        );
+    }
+    let mut mat_indptr = vec![0_i32];
+    let mut mat_other = Vec::new();
+    let mut mat_vals = Vec::new();
+    for &i in &rep_cells {
+        let base = i * n_groups;
+        for g in 0..n_groups {
+            let rs = atome_kernel::cast::u32_to_usize(indptr[base + g]);
+            let re = atome_kernel::cast::u32_to_usize(indptr[base + g + 1]);
+            for &o in &other[rs..re] {
+                let o_i = i32::try_from(o).map_err(|_| {
+                    SolverErr::InvalidInput("scatter group index exceeds i32::MAX".to_owned())
+                })?;
+                mat_other.push(o_i);
+            }
+            mat_vals.extend_from_slice(&values[rs..re]);
+            let ptr_i = i32::try_from(mat_other.len()).map_err(|_| {
+                SolverErr::InvalidInput("dedup scatter nnz exceeds i32::MAX".to_owned())
+            })?;
+            mat_indptr.push(ptr_i);
+        }
+        // The serial algorithm checks the size after every new material; sizes only grow, so a
+        // check after each material refuses exactly the same inputs.
+        let bytes = n_cells * 4 + mat_indptr.len() * 4 + mat_other.len() * 4 + mat_vals.len() * 8;
+        if bytes > max_bytes {
+            return Ok(None);
+        }
+    }
+    let cell_mat_id = provisional
+        .into_iter()
+        .map(|m| {
+            i32::try_from(m).map_err(|_| {
+                SolverErr::InvalidInput("dedup scatter material id exceeds i32::MAX".to_owned())
+            })
+        })
+        .collect::<Result<Vec<i32>, SolverErr>>()?;
+    Ok(Some(DedupScatterTable {
+        cell_mat_id,
+        mat_indptr,
+        mat_other,
+        mat_vals,
+    }))
+}
+
+/// Serial reference of [`deduplicate_flat_scatter`] (hash-collision fallback and test oracle).
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] on length mismatch or `i32` overflow.
+pub fn deduplicate_flat_scatter_serial(
     n_cells: usize,
     n_groups: usize,
     indptr: &[u32],
@@ -3066,6 +3185,53 @@ mod tests {
         }
         let norm = normalize_power(&op, &phi, 1.0e6)?;
         assert!(op.scalar_flux_at(&norm.0, 0, 0) > 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicate_flat_scatter_parallel_matches_serial() -> Result<(), SolverErr> {
+        // `n_mats` materials spread over the cells in a scrambled order, `ng` groups, a sparse
+        // pattern that depends on the material (so materials differ in structure and values).
+        let synth = |n_cells: usize, ng: usize, n_mats: usize| {
+            let (mut indptr, mut other, mut values) = (vec![0_u32], Vec::new(), Vec::new());
+            for i in 0..n_cells {
+                let mat = (i * 7_919) % n_mats;
+                for g in 0..ng {
+                    for src in 0..ng {
+                        if !(src + mat + g).is_multiple_of(3) {
+                            other.push(u32::try_from(src).unwrap_or(0));
+                            values.push(
+                                0.01 * atome_kernel::cast::usize_to_f64(1 + mat)
+                                    + 0.001 * atome_kernel::cast::usize_to_f64(src)
+                                    + 0.0001 * atome_kernel::cast::usize_to_f64(g),
+                            );
+                        }
+                    }
+                    indptr.push(u32::try_from(other.len()).unwrap_or(0));
+                }
+            }
+            (indptr, other, values)
+        };
+        for &(n_cells, n_mats) in &[
+            (10_usize, 3_usize),
+            (9_000, 1),
+            (20_000, 7),
+            (12_000, 12_000),
+        ] {
+            let ng = 5_usize;
+            let (indptr, other, values) = synth(n_cells, ng, n_mats);
+            for max_bytes in [usize::MAX, 200_000] {
+                let par =
+                    deduplicate_flat_scatter(n_cells, ng, &indptr, &other, &values, max_bytes)?;
+                let ser = deduplicate_flat_scatter_serial(
+                    n_cells, ng, &indptr, &other, &values, max_bytes,
+                )?;
+                assert_eq!(
+                    par, ser,
+                    "n_cells={n_cells} n_mats={n_mats} max_bytes={max_bytes}"
+                );
+            }
+        }
         Ok(())
     }
 
