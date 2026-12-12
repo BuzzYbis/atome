@@ -913,18 +913,11 @@ extern "C" __global__ void sp3_pcg_finalize_beta_devtol_f64(
     }
 }
 
-/*@
-  context_everywhere n_cells >= 0 && blockDim.x == 256;
-  requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
-        && \pointer(vals, 4 * row_ptr[n_cells], read) && \pointer(x, 2 * n_cells, read)
-        && \pointer(scalars, 8, write) && \pointer(y, 2 * n_cells, write)
-        && \pointer(block_partials, gridDim.x, write) && \pointer(ticket, 1, write) && *ticket == 0;
-  ensures scalars[7] != 0.0 on entry ==> no writes;
-  ensures sp3_bsr2x2_spmv_and_dot_dev_f64 followed by sp3_pcg_finalize_alpha_f64(gridDim.x), bit for
-      bit: the last block to finish reduces the block partials in the same order and tree, and
-      resets *ticket to 0;
-@*/
-extern "C" __global__ void sp3_bsr2x2_spmv_dot_alpha_f64(
+// Bodies of the fused PCG step, shared by the single-lane kernels and the lane-batched ones (M8c):
+// a lane-batched launch runs, for lane `blockIdx.y`, the very arithmetic of the single-lane launch
+// on that lane's buffers, so every lane reproduces its single-lane iterates bit for bit.
+
+__device__ __forceinline__ void pcg_spmv_dot_alpha_body(
     int n_cells,
     const int* __restrict__ row_ptr,
     const int* __restrict__ col_idx,
@@ -1005,21 +998,7 @@ extern "C" __global__ void sp3_bsr2x2_spmv_dot_alpha_f64(
     }
 }
 
-/*@
-  context_everywhere n_cells >= 0 && blockDim.x == 256;
-  requires \pointer(diag_inv_f32, 4 * n_cells, read)
-        && \pointer(p, 2 * n_cells, read) && \pointer(ap, 2 * n_cells, read)
-        && \pointer(scalars, 8, write)
-        && \pointer(x, 2 * n_cells, write) && \pointer(r, 2 * n_cells, write)
-        && \pointer(z, 2 * n_cells, write) && \pointer(block_partials_rr_rz, 2 * gridDim.x, write)
-        && \pointer(ticket, 1, write) && *ticket == 0;
-  ensures scalars[7] != 0.0 on entry ==> no writes;
-  ensures sp3_pcg_xr_precond_dots_dev_f32_f64 followed by sp3_pcg_finalize_beta_devtol_f64
-      (devtol != 0) or sp3_pcg_finalize_beta_f64(thresh_sq) (devtol == 0) over gridDim.x blocks,
-      bit for bit: the last block to finish reduces the block partials in the same order and
-      tree, and resets *ticket to 0;
-@*/
-extern "C" __global__ void sp3_pcg_xr_precond_dots_beta_f32_f64(
+__device__ __forceinline__ void pcg_xr_precond_dots_beta_body(
     int n_cells,
     int devtol,
     double thresh_sq,
@@ -1122,4 +1101,164 @@ extern "C" __global__ void sp3_pcg_xr_precond_dots_beta_f32_f64(
         }
         *ticket = 0;
     }
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
+        && \pointer(vals, 4 * row_ptr[n_cells], read) && \pointer(x, 2 * n_cells, read)
+        && \pointer(scalars, 8, write) && \pointer(y, 2 * n_cells, write)
+        && \pointer(block_partials, gridDim.x, write) && \pointer(ticket, 1, write) && *ticket == 0;
+  ensures scalars[7] != 0.0 on entry ==> no writes;
+  ensures sp3_bsr2x2_spmv_and_dot_dev_f64 followed by sp3_pcg_finalize_alpha_f64(gridDim.x), bit for
+      bit: the last block to finish reduces the block partials in the same order and tree, and
+      resets *ticket to 0;
+@*/
+extern "C" __global__ void sp3_bsr2x2_spmv_dot_alpha_f64(
+    int n_cells,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const double* __restrict__ vals,
+    const double* __restrict__ x,
+    double* __restrict__ scalars,
+    double* __restrict__ y,
+    double* __restrict__ block_partials,
+    int* __restrict__ ticket) {
+    pcg_spmv_dot_alpha_body(n_cells, row_ptr, col_idx, vals, x, scalars, y, block_partials, ticket);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(diag_inv_f32, 4 * n_cells, read)
+        && \pointer(p, 2 * n_cells, read) && \pointer(ap, 2 * n_cells, read)
+        && \pointer(scalars, 8, write)
+        && \pointer(x, 2 * n_cells, write) && \pointer(r, 2 * n_cells, write)
+        && \pointer(z, 2 * n_cells, write) && \pointer(block_partials_rr_rz, 2 * gridDim.x, write)
+        && \pointer(ticket, 1, write) && *ticket == 0;
+  ensures scalars[7] != 0.0 on entry ==> no writes;
+  ensures sp3_pcg_xr_precond_dots_dev_f32_f64 followed by sp3_pcg_finalize_beta_devtol_f64
+      (devtol != 0) or sp3_pcg_finalize_beta_f64(thresh_sq) (devtol == 0) over gridDim.x blocks,
+      bit for bit: the last block to finish reduces the block partials in the same order and
+      tree, and resets *ticket to 0;
+@*/
+extern "C" __global__ void sp3_pcg_xr_precond_dots_beta_f32_f64(
+    int n_cells,
+    int devtol,
+    double thresh_sq,
+    const float* __restrict__ diag_inv_f32,
+    const double* __restrict__ p,
+    const double* __restrict__ ap,
+    double* __restrict__ scalars,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ block_partials_rr_rz,
+    int* __restrict__ ticket) {
+    pcg_xr_precond_dots_beta_body(
+        n_cells, devtol, thresh_sq, diag_inv_f32, p, ap, scalars, x, r, z, block_partials_rr_rz,
+        ticket);
+}
+
+// Lane-batched PCG step (M8c Phase 2): one launch for every lane of a batch. Lane `blockIdx.y`
+// works on its own buffers, whose device addresses come from the pointer tables `*_ptrs`
+// (`[lane]`); `lane_on[lane] == 0` skips a lane. The scalars, block partials and tickets are
+// batch arrays: lane `l` owns `scalars[8 l ..]`, `partials[l * part_stride ..]`, `tickets[l]`.
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256 && part_stride >= 2 * gridDim.x;
+  requires \pointer(lane_on, gridDim.y, read) && \pointer(scalars, 8 * gridDim.y, write)
+        && \pointer(partials, part_stride * gridDim.y, write) && \pointer(tickets, gridDim.y, write);
+  requires every table entry of an enabled lane points to that lane's single-lane buffer;
+  ensures enabled lane l: sp3_bsr2x2_spmv_dot_alpha_f64 on its buffers, bit for bit;
+@*/
+extern "C" __global__ void sp3_bsr2x2_spmv_dot_alpha_lanes_f64(
+    int n_cells,
+    int part_stride,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const long long* __restrict__ vals_ptrs,
+    const long long* __restrict__ p_ptrs,
+    const long long* __restrict__ ap_ptrs,
+    const int* __restrict__ lane_on,
+    double* __restrict__ scalars,
+    double* __restrict__ partials,
+    int* __restrict__ tickets) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0) {
+        return;
+    }
+    pcg_spmv_dot_alpha_body(
+        n_cells,
+        row_ptr,
+        col_idx,
+        reinterpret_cast<const double*>(vals_ptrs[lane]),
+        reinterpret_cast<const double*>(p_ptrs[lane]),
+        scalars + 8 * lane,
+        reinterpret_cast<double*>(ap_ptrs[lane]),
+        partials + static_cast<long long>(lane) * part_stride,
+        tickets + lane);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256 && part_stride >= 2 * gridDim.x;
+  requires \pointer(lane_on, gridDim.y, read) && \pointer(scalars, 8 * gridDim.y, write)
+        && \pointer(partials, part_stride * gridDim.y, write) && \pointer(tickets, gridDim.y, write);
+  requires every table entry of an enabled lane points to that lane's single-lane buffer;
+  ensures enabled lane l: sp3_pcg_xr_precond_dots_beta_f32_f64(devtol = 1) on its buffers, bit
+      for bit;
+@*/
+extern "C" __global__ void sp3_pcg_xr_precond_dots_beta_lanes_f32_f64(
+    int n_cells,
+    int part_stride,
+    const long long* __restrict__ inv_ptrs,
+    const long long* __restrict__ p_ptrs,
+    const long long* __restrict__ ap_ptrs,
+    const long long* __restrict__ x_ptrs,
+    const long long* __restrict__ r_ptrs,
+    const long long* __restrict__ z_ptrs,
+    const int* __restrict__ lane_on,
+    double* __restrict__ scalars,
+    double* __restrict__ partials,
+    int* __restrict__ tickets) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0) {
+        return;
+    }
+    pcg_xr_precond_dots_beta_body(
+        n_cells,
+        1,
+        0.0,
+        reinterpret_cast<const float*>(inv_ptrs[lane]),
+        reinterpret_cast<const double*>(p_ptrs[lane]),
+        reinterpret_cast<const double*>(ap_ptrs[lane]),
+        scalars + 8 * lane,
+        reinterpret_cast<double*>(x_ptrs[lane]),
+        reinterpret_cast<double*>(r_ptrs[lane]),
+        reinterpret_cast<double*>(z_ptrs[lane]),
+        partials + static_cast<long long>(lane) * part_stride,
+        tickets + lane);
+}
+
+/*@
+  context_everywhere n >= 0;
+  requires \pointer(lane_on, gridDim.y, read) && \pointer(scalars, 8 * gridDim.y, read);
+  ensures enabled lane l with scalars[8 l + 7] == 0: p_l[i] == z_l[i] + scalars[8 l + 5] p_l[i];
+@*/
+extern "C" __global__ void sp3_pcg_update_p_lanes_f64(
+    int n,
+    const long long* __restrict__ z_ptrs,
+    const long long* __restrict__ p_ptrs,
+    const int* __restrict__ lane_on,
+    const double* __restrict__ scalars) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0 || scalars[8 * lane + 7] != 0.0) {
+        return;
+    }
+    int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) {
+        return;
+    }
+    const double* z = reinterpret_cast<const double*>(z_ptrs[lane]);
+    double* p = reinterpret_cast<double*>(p_ptrs[lane]);
+    p[i] = z[i] + scalars[8 * lane + 5] * p[i];
 }

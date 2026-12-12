@@ -1725,6 +1725,31 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    fn check_c21_lane_slots_stay_in_range() {
+        let lanes: usize = kani::any();
+        let width: usize = kani::any();
+        let lane: usize = kani::any();
+        let slot: usize = kani::any();
+        kani::assume(lanes <= 70 && width <= 2048 && lane <= 70 && slot <= 2048);
+        match super::batch_layout::lane_slot(lanes, width, lane, slot) {
+            Some(v) => {
+                assert!(lanes <= super::batch_layout::MAX_BATCH);
+                assert!(lane < lanes && slot < width);
+                assert!(v == lane * width + slot && v < lanes * width);
+            }
+            None => {
+                assert!(lanes > super::batch_layout::MAX_BATCH || lane >= lanes || slot >= width);
+            }
+        }
+        match super::batch_layout::table_slot(width, lanes, slot, lane) {
+            Some(v) => assert!(v == slot * lanes + lane && v < width * lanes),
+            None => {
+                assert!(lanes > super::batch_layout::MAX_BATCH || slot >= width || lane >= lanes);
+            }
+        }
+    }
+
+    #[kani::proof]
     fn check_c21_batch_overflow_guard() {
         let huge: usize = kani::any();
         kani::assume(huge > usize::MAX / 2);

@@ -20,6 +20,7 @@ dependencies = [
  "atome-mesh",
  "atome-neutronics",
  "atome-th",
+ "atome-uq",
  "atome-viz",
  "rayon",
 ]
@@ -104,6 +105,14 @@ dependencies = [
  "atome-kernel",
  "atome-mesh",
  "atome-neutronics",
+ "rayon",
+]
+
+[[package]]
+name = "atome-uq"
+version = "0.1.0"
+dependencies = [
+ "atome-kernel",
  "rayon",
 ]
 

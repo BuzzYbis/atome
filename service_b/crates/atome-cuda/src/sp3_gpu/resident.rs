@@ -29,6 +29,9 @@ use super::{
 use crate::kernels::GpuKernelLibrary;
 use crate::launch::CheckedLaunch;
 
+mod batched;
+pub use batched::GpuBatchedResidentCmfd;
+
 /// Threads per block of every resident kernel launch.
 const BLOCK: u32 = 256;
 

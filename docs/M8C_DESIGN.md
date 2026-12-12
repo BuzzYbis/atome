@@ -64,5 +64,7 @@ Status: design for the first M8c work (2026-12-12). Scope and acceptance come fr
 1. `C19` and `C20` in `atome-kernel` (Creusot and Kani), with unit tests (exact Wilks sizes, seed replay, LHS strata) (done, [REVIEW.md](REVIEW.md) §20.1).
 2. The Phase 1 CPU driver on the synthetic data: a 59-replica steady-state ensemble on a small 33G core, with Wilks bounds, Spearman ranks and the single-replica replay test (done: `atome-cli uq-ensemble`, §20.2).
 3. The linear-versus-nonlinear cross-check against the adjoint sandwich (done: variance ratio 1.000004 at σ × 1e-3, [REVIEW.md](REVIEW.md) §20.3).
-4. Phase 1 on the GPU (one session per replica) on Colab; then the Phase 2 kernels with emulation tests, and the parity gate against Phase 1.
+4. Phase 1 on the GPU (one session per replica) on Colab; then the Phase 2 kernels with emulation tests, and the parity gate against Phase 1 (code done: `uq-ensemble --backend gpu` and `gpu-batched`, the lockstep batched driver, the lane-batched PCG kernels, [REVIEW.md](REVIEW.md) §21; the device run is pending).
 5. Regime A/B runs on the RTX PRO 6000 when Colab offers it.
+
+**Layout as built (§21.4).** Phase 2 keeps each lane in the single-lane layout and addresses the lanes through device pointer tables, with lane = `blockIdx.y`, instead of the `[group][cell][comp][replica]` layout of §6. The lane-batched kernels then share their bodies with the single-lane kernels, so every lane is bit-identical to its single-lane solve, and the shared pattern stays resident in L2 across lanes. `C21` covers both: the strides of §6 and the lane-batched slots and mask.

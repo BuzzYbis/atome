@@ -9,6 +9,7 @@ members = [
   "crates/atome-depletion",
   "crates/atome-th",
   "crates/atome-viz",
+  "crates/atome-uq",
   "crates/atome-cli",
 ]
 exclude = [

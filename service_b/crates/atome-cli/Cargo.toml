@@ -24,6 +24,7 @@ atome-neutronics = { path = "../atome-neutronics" }
 atome-depletion = { path = "../atome-depletion" }
 atome-th = { path = "../atome-th" }
 atome-viz = { path = "../atome-viz" }
+atome-uq = { path = "../atome-uq" }
 atome-cuda = { path = "../atome-cuda", optional = true }
 rayon = "1.12"
 

@@ -1,0 +1,18 @@
+[package]
+name = "atome-uq"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "M8c ensemble engine for Atome: seeded sampling (C19), correlated covariance factors, Wilks 95/95 statistics (C20), batched critical searches"
+
+[dependencies]
+atome-kernel = { path = "../atome-kernel" }
+rayon = "1.12"
+
+[lints]
+workspace = true

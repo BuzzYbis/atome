@@ -18,9 +18,10 @@ pub use cmfd::coarse_iter::{
     coarse_eigen_iterate, coarse_reduce_grid, validate_coarse_system,
 };
 pub use cmfd::resident::{
-    CoarseRestriction, HostResidentBackend, HostRestrict, HostRestrictScratch, ResidentCmfdBackend,
+    BatchMember, BatchedResidentBackend, CoarseRestriction, HostBatchedBackend,
+    HostResidentBackend, HostRestrict, HostRestrictScratch, InnerCfg, ResidentCmfdBackend,
     ResidentTables, resident_cmfd_unsupported, solve_adjoint_cmfd_resident,
-    solve_eigenvalue_cmfd_resident,
+    solve_eigenvalue_cmfd_resident, solve_eigenvalue_cmfd_resident_batched,
 };
 pub use cmfd::{
     CmfdConfig, CmfdEigenSolution, CmfdGroupMode, CoarseCmfdOperator, CoarseGroupMap,

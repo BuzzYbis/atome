@@ -8,7 +8,10 @@
 //!    dimension, `B > 64`, or `usize` overflow);
 //! 2. [`batch_offset`] returns `((g * N + c) * K + k) * B + r`, strictly below the total, for
 //!    every in-range coordinate, so no address computation can overflow or leave the buffer;
-//! 3. [`batch_decode`] inverts it (mixed-radix bijection between coordinates and offsets).
+//! 3. [`batch_decode`] inverts it (mixed-radix bijection between coordinates and offsets);
+//! 4. the lane-batched PCG's batch arrays (M8c Phase 2): [`lane_slot`] and [`table_slot`] stay
+//!    below their array sizes for at most [`MAX_BATCH`] lanes, and [`lane_mask`] has one `0`/`1`
+//!    flag per lane, `1` exactly for the active lanes.
 
 use creusot_std::prelude::*;
 
@@ -114,6 +117,74 @@ pub fn batch_decode(
     (g, c, k, r)
 }
 
+/// Slot `lane * width + slot` of a lane-major `[lane][width]` batch array (the lane-batched PCG's
+/// scalars and block partials), or `None` when `lane >= lanes`, `slot >= width`,
+/// `lanes > MAX_BATCH` or `lanes * width` overflows `usize`.
+#[ensures(match result {
+    Some(v) => lane@ < lanes@ && slot@ < width@ && lanes@ <= MAX_BATCH@
+        && v@ == lane@ * width@ + slot@ && v@ < lanes@ * width@,
+    None => true,
+})]
+#[must_use]
+pub fn lane_slot(lanes: usize, width: usize, lane: usize, slot: usize) -> Option<usize> {
+    if lanes > MAX_BATCH || lane >= lanes || slot >= width {
+        return None;
+    }
+    let _total = lanes.checked_mul(width)?;
+    let _ = snapshot! { radix_step_bound(lane@, lanes@, slot@, width@) };
+    Some(lane * width + slot)
+}
+
+/// Slot `table * lanes + lane` of a table-major `[table][lane]` pointer table (one table per
+/// lane-batched vector), or `None` when `table >= tables`, `lane >= lanes`, `lanes > MAX_BATCH`
+/// or `tables * lanes` overflows `usize`.
+#[ensures(match result {
+    Some(v) => table@ < tables@ && lane@ < lanes@ && lanes@ <= MAX_BATCH@
+        && v@ == table@ * lanes@ + lane@ && v@ < tables@ * lanes@,
+    None => true,
+})]
+#[must_use]
+pub fn table_slot(tables: usize, lanes: usize, table: usize, lane: usize) -> Option<usize> {
+    if lanes > MAX_BATCH || table >= tables || lane >= lanes {
+        return None;
+    }
+    let _total = tables.checked_mul(lanes)?;
+    let _ = snapshot! { radix_step_bound(table@, tables@, lane@, lanes@) };
+    Some(table * lanes + lane)
+}
+
+/// The device lane mask of `active`: one entry per lane, `1` for an active lane and `0`
+/// otherwise, so a lane-batched launch over `active.len()` lanes reads only `0`/`1` flags within
+/// the array; `None` above [`MAX_BATCH`] lanes.
+#[ensures(match result {
+    Some(m) => active@.len() <= MAX_BATCH@ && m@.len() == active@.len()
+        && forall<i: Int> 0 <= i && i < m@.len() ==>
+            (m@[i]@ == 0 || m@[i]@ == 1) && (m@[i]@ == 1) == active@[i],
+    None => active@.len() > MAX_BATCH@,
+})]
+#[must_use]
+pub fn lane_mask(active: &[bool]) -> Option<Vec<i32>> {
+    if active.len() > MAX_BATCH {
+        return None;
+    }
+    let mut out: Vec<i32> = Vec::new();
+    let mut i: usize = 0;
+    #[invariant(i@ <= active@.len())]
+    #[invariant(out@.len() == i@)]
+    #[invariant(forall<j: Int> 0 <= j && j < i@ ==>
+        (out@[j]@ == 0 || out@[j]@ == 1) && (out@[j]@ == 1) == active@[j])]
+    #[variant(active@.len() - i@)]
+    while i < active.len() {
+        if active[i] {
+            out.push(1);
+        } else {
+            out.push(0);
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::*;
@@ -142,5 +213,19 @@ mod tests {
         assert_eq!(batch_offset(usize::MAX, 2, 1, 1, 0, 0, 0, 0), None);
         // 33 groups x 220,560 Tri(1) cells x 2 SP3 moments x 64 replicas fits easily.
         assert_eq!(batch_total(33, 220_560, 2, 64), Some(33 * 220_560 * 2 * 64));
+    }
+
+    #[test]
+    fn lane_batched_slots_and_masks_stay_in_range() {
+        // Lane-batched PCG arrays: scalars [lane][8], pointer tables [table][lane], lane mask.
+        assert_eq!(lane_slot(4, 8, 3, 7), Some(31));
+        assert_eq!(lane_slot(4, 8, 4, 0), None);
+        assert_eq!(lane_slot(4, 8, 0, 8), None);
+        assert_eq!(lane_slot(MAX_BATCH + 1, 8, 0, 0), None);
+        assert_eq!(lane_slot(2, usize::MAX, 1, 0), None);
+        assert_eq!(table_slot(5, 6, 4, 5), Some(29));
+        assert_eq!(table_slot(5, 6, 5, 0), None);
+        assert_eq!(lane_mask(&[true, false, true]), Some(std::vec![1, 0, 1]));
+        assert_eq!(lane_mask(&[false; MAX_BATCH + 1]), None);
     }
 }

@@ -400,7 +400,7 @@ fn warn_resident_fallback(what: &str, e: &SolverErr) {
 #[cfg(feature = "cuda")]
 pub use coarse::{GpuCoarseEigen, GpuCoarseEigenStats};
 #[cfg(feature = "cuda")]
-pub use resident::{GpuResidentCmfd, ResidentGpuStats};
+pub use resident::{GpuBatchedResidentCmfd, GpuResidentCmfd, ResidentGpuStats};
 #[cfg(feature = "cuda")]
 pub use wielandt::{GpuWielandt, GpuWielandtStats};
 

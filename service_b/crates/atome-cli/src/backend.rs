@@ -658,17 +658,15 @@ impl ComputeBackend {
     }
 
     /// Solves an `RZ` forward criticality problem with `1G-odCMFD` on radial-segment nodes
-    /// ([`rz_cmfd_block`]) and exact-Cholesky fine sweeps, on the CPU. Meshes whose radial count
-    /// has no divisor between 4 and 20, and `ATOME_RZ_CMFD=0`, keep the exact-Cholesky Wielandt
-    /// solve ([`Self::solve_eigen_rz_op`]).
+    /// ([`rz_cmfd_block`]): exact-Cholesky fine sweeps on the CPU, the resident device solve on
+    /// CUDA (`ATOME_GPU_RZ=0` keeps CUDA runs on the CPU). Meshes whose radial count has no
+    /// divisor between 4 and 20, and `ATOME_RZ_CMFD=0`, keep the exact-Cholesky Wielandt solve
+    /// ([`Self::solve_eigen_rz_op`]).
     ///
-    /// The CPU is also the default on CUDA; `ATOME_GPU_RZ=1` opts into the resident device solve.
-    /// On an L4 the standard `deplete-demo` took 69.7 s on the device against 17.5 s on the CPU,
-    /// almost all of it the device coarse solve: on the 500 nodes it ran about 200 `BiCGSTAB`
-    /// iterations per CMFD cycle, each waiting on three dot products read back from the device.
-    /// Coarse systems below `DEVICE_COARSE_MIN_NODES` now stay on the CPU and the device PCG
-    /// iterations take three launches instead of five; the default moves to the device once an L4
-    /// run shows it ahead.
+    /// The device solve keeps coarse systems below `DEVICE_COARSE_MIN_NODES` on the CPU and runs
+    /// its PCG iterations in three launches. On the G4 at the `extreme` tier it took 57.8 s for
+    /// `deplete-demo` (`200 x 200`) against 75.1 s on the CPU, and 60.6 s for the OECD burnup
+    /// (`140 x 140`) against 54.2 s; the full report 333.7 s against 340.8 s.
     ///
     /// Depletion runs re-solve one `RZ` mesh with slowly changing cross sections: on the standard
     /// `deplete-demo` (`100 x 100` cells, 241 warm solves) the 20-cell nodes take 8 CMFD cycles per
@@ -698,7 +696,7 @@ impl ComputeBackend {
             spatial_block: block,
             ..CmfdConfig::default()
         };
-        let sol = if self.is_cuda() && env_opt_in("ATOME_GPU_RZ") {
+        let sol = if self.is_cuda() && env_switch_on("ATOME_GPU_RZ") {
             self.solve_eigen_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, guess)?
         } else {
             solve_eigenvalue_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, guess)
@@ -961,11 +959,6 @@ pub(crate) fn rz_cmfd_block(nr: usize) -> Option<usize> {
 /// Whether the environment switch `name` is on (anything but `0`; on when unset).
 fn env_switch_on(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| v.trim() != "0")
-}
-
-/// Whether the opt-in environment switch `name` is set to `1` (off when unset).
-fn env_opt_in(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v.trim() == "1")
 }
 
 #[cfg(test)]

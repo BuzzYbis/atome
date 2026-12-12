@@ -104,6 +104,13 @@ pub struct GpuKernelLibrary {
     /// `sp3_pcg_xr_precond_dots_dev_f32_f64` and `sp3_pcg_finalize_beta(_devtol)_f64` in one
     /// launch: the last block to finish reduces the `<r,r>`/`<r,z>` partials (bit for bit).
     pub sp3_pcg_xr_precond_dots_beta_f32_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched `sp3_bsr2x2_spmv_dot_alpha_f64` (lane `blockIdx.y`, buffers from pointer
+    /// tables; M8c Phase 2).
+    pub sp3_bsr2x2_spmv_dot_alpha_lanes_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched `sp3_pcg_xr_precond_dots_beta_f32_f64` with the device tolerance.
+    pub sp3_pcg_xr_precond_dots_beta_lanes_f32_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched `sp3_pcg_update_p_dev_f64`.
+    pub sp3_pcg_update_p_lanes_f64: cudarc::driver::CudaFunction,
     /// Core-wide 117,493-pin power reconstruction kernel.
     pub sp3_reconstruct_pins_f64: cudarc::driver::CudaFunction,
     /// Chunked batched `CRAM-16` `IPF` depletion kernel.
@@ -251,6 +258,15 @@ impl GpuKernelLibrary {
                 &m_sp3,
                 "sp3_pcg_xr_precond_dots_beta_f32_f64",
             )?,
+            sp3_bsr2x2_spmv_dot_alpha_lanes_f64: load_fn(
+                &m_sp3,
+                "sp3_bsr2x2_spmv_dot_alpha_lanes_f64",
+            )?,
+            sp3_pcg_xr_precond_dots_beta_lanes_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64",
+            )?,
+            sp3_pcg_update_p_lanes_f64: load_fn(&m_sp3, "sp3_pcg_update_p_lanes_f64")?,
             sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
             subchannel_axial_march_block_f64: load_fn(&m_sub, "subchannel_axial_march_block_f64")?,

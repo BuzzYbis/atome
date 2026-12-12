@@ -39,12 +39,13 @@ use atome_mesh::{
     hex_sector120_coords,
 };
 use atome_neutronics::{
-    CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSlot,
-    CoarseSystem, EigenConfig, EigenSolverKind, FvmNeutronicsSolver, HostCoarseLinAlg,
-    HostResidentBackend, HostRestrict, MultiGroupOperator, NeutronicsOperator, PrecondKind,
-    ResidentCmfdBackend, ResidentTables, TransportMode, WielandtLinAlg, WielandtSlot,
-    coarse_eigen_iterate, solve_adjoint_cmfd, solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd,
-    solve_eigenvalue_cmfd_resident,
+    BatchMember, CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest, CoarseRestriction,
+    CoarseSlot, CoarseSystem, EigenConfig, EigenSolverKind, FvmNeutronicsSolver,
+    HostBatchedBackend, HostCoarseLinAlg, HostResidentBackend, HostRestrict, MultiGroupOperator,
+    NeutronicsOperator, PrecondKind, ResidentCmfdBackend, ResidentTables, TransportMode,
+    WielandtLinAlg, WielandtSlot, coarse_eigen_iterate, solve_adjoint_cmfd,
+    solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_resident,
+    solve_eigenvalue_cmfd_resident_batched,
 };
 use cudarc::driver::CudaStream;
 
@@ -52,7 +53,10 @@ use crate::context::{CudaRuntime, cuda_libraries_present};
 use crate::kernels::GpuKernelLibrary;
 use crate::launch::CheckedLaunch;
 use crate::sp3_gpu::coarse::{DeviceCoarseBuffers, DeviceCoarseLinAlg};
-use crate::{GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver, PtxDiskCache, ResidentGpuStats};
+use crate::{
+    GpuBatchedResidentCmfd, GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver, PtxDiskCache,
+    ResidentGpuStats,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -2002,4 +2006,125 @@ fn gpu_resident_wielandt_fallback_matches_cpu_fallback() {
             "{label}: adjoint |dk| {dk_a:e} flux {df_a:e}"
         );
     }
+}
+
+/// M8c Phase 2 on the device: a batch of perturbed `RZ` replicas (cold and warm lanes) solved by
+/// the lockstep batched driver on `GpuBatchedResidentCmfd` (lane-batched PCG). Every lane matches
+/// its single-lane device resident solve (same cycles, |Δk| <= 1e-12; reported bit for bit) and
+/// the CPU batched reference (the M8c parity gate, |Δk| <= 1e-10).
+#[test]
+fn gpu_batched_lanes_match_single_lane_device_solves() {
+    let Some(g) = gpu("gpu_batched_lanes_match_single_lane_device_solves") else {
+        return;
+    };
+    let (nr, nz, ng) = (100_usize, 40_usize, 2_usize);
+    let edges = |n: usize| -> Vec<f64> {
+        (0..=n)
+            .map(|i| 100.0 * usize_to_f64(i) / usize_to_f64(n))
+            .collect()
+    };
+    let (r_edges, z_edges) = (edges(nr), edges(nz));
+    let mut regions = Vec::with_capacity(nr * nz);
+    for iz in 0..nz {
+        for ir in 0..nr {
+            let r = f64::midpoint(r_edges[ir], r_edges[ir + 1]);
+            let z = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
+            regions.push(usize::from(!(r < 60.0 && (12.5..87.5).contains(&z))));
+        }
+    }
+    let mesh = RzMesh::new(
+        r_edges,
+        z_edges,
+        regions.clone(),
+        BoundaryCond::Albedo(vec![0.0; ng]),
+    )
+    .unwrap();
+    let ecfg = eigen_cfg();
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, ecfg);
+    let cfg = CmfdConfig {
+        spatial_block: 20,
+        ..Default::default()
+    };
+    let tol = test_tol();
+    let base = build_xs(&regions, ng, false);
+    let lanes = 6_usize;
+    let xs: Vec<MacroXsField> = (0..lanes)
+        .map(|l| {
+            let mut x = base.clone();
+            for (c, _) in regions.iter().enumerate().filter(|&(_, &r)| r == 0) {
+                for v in &mut x.nu_sig_f[c * ng..(c + 1) * ng] {
+                    *v *= 1.0 - 0.004 * usize_to_f64(l);
+                }
+            }
+            x
+        })
+        .collect();
+    let ops: Vec<MultiGroupOperator> = xs
+        .iter()
+        .map(|x| fvm.assemble_system(&mesh, x).unwrap())
+        .collect();
+    let warm = solve_eigenvalue_cmfd(&mesh, &xs[0], &ops[0], &ecfg, &cfg, &tol, None).unwrap();
+    let guess: Option<(&FluxVec, f64)> = Some((&warm.solution.flux, warm.solution.keff));
+    let members: Vec<BatchMember<'_>> = (0..lanes)
+        .map(|l| BatchMember {
+            xs: &xs[l],
+            op: &ops[l],
+            guess: if l % 2 == 1 { guess } else { None },
+        })
+        .collect();
+    let mut caches: Vec<GpuSp3SessionCache> =
+        (0..lanes).map(|_| GpuSp3SessionCache::new()).collect();
+    let mut stats = vec![ResidentGpuStats::default(); lanes];
+    let t0 = std::time::Instant::now();
+    let batched =
+        solve_eigenvalue_cmfd_resident_batched(&mesh, &members, &ecfg, &cfg, &tol, |o, t| {
+            GpuBatchedResidentCmfd::new(&g.rt, &g.lib, &mut caches, &mut stats, o, t)
+        })
+        .unwrap();
+    let t_batched = t0.elapsed().as_secs_f64();
+    let host =
+        solve_eigenvalue_cmfd_resident_batched(&mesh, &members, &ecfg, &cfg, &tol, |o, t| {
+            Ok(HostBatchedBackend::new(o, t))
+        })
+        .unwrap();
+    let mut t_single = 0.0_f64;
+    for (l, m) in members.iter().enumerate() {
+        let got = batched[l].as_ref().unwrap();
+        let mut cache = GpuSp3SessionCache::new();
+        let mut st = ResidentGpuStats::default();
+        let t1 = std::time::Instant::now();
+        let single =
+            solve_eigenvalue_cmfd_resident(&mesh, m.xs, m.op, &ecfg, &cfg, &tol, m.guess, |t| {
+                Ok(
+                    GpuResidentCmfd::new(&g.rt, &g.lib, &mut cache, m.op, t, &mut st)?
+                        .with_device_coarse(false),
+                )
+            })
+            .unwrap();
+        t_single += t1.elapsed().as_secs_f64();
+        let cpu = host[l].as_ref().unwrap();
+        let dk = (got.solution.keff - single.solution.keff).abs();
+        let df = flux_rel_l2(&got.solution.flux.0, &single.solution.flux.0);
+        let dk_cpu = (got.solution.keff - cpu.solution.keff).abs();
+        let bits = got.solution.keff.to_bits() == single.solution.keff.to_bits()
+            && got.solution.flux.0 == single.solution.flux.0;
+        eprintln!(
+            "[gpu-test] batched lane {l} ({}): k {:.12} cycles {} vs {} | vs single device |dk| {dk:.2e} flux {df:.2e} bit-identical {bits} | vs CPU batched |dk| {dk_cpu:.2e}",
+            if m.guess.is_some() { "warm" } else { "cold" },
+            got.solution.keff,
+            got.cmfd_cycles,
+            single.cmfd_cycles
+        );
+        assert_eq!(got.cmfd_cycles, single.cmfd_cycles, "lane {l} cycles");
+        assert!(
+            dk <= 1.0e-12 && df <= 1.0e-10,
+            "lane {l}: |dk| {dk:e} flux {df:e}"
+        );
+        assert!(dk_cpu <= 1.0e-10, "lane {l}: parity gate |dk| {dk_cpu:e}");
+    }
+    eprintln!(
+        "[gpu-test] batched {lanes} lanes in {:.1} ms vs {:.1} ms one by one",
+        1.0e3 * t_batched,
+        1.0e3 * t_single
+    );
 }

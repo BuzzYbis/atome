@@ -124,7 +124,7 @@ endif
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify \
 	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-bench report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run \
 	docs-lint docs m0-m1-verify inspect-bundle verify-2g-kinf \
-	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos \
+	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos uq-ensemble uq-ensemble-gpu \
 	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
 	report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
@@ -245,6 +245,16 @@ viz-demo: ## Run M2 viz-demo into $(OUT_DIR)/viz_demo (supports PRECISION & gran
 
 eigen-demo: ## Run M3 solve-eigen-demo into $(OUT_DIR)/eigen_demo (supports PRECISION & granular overrides)
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- solve-eigen-demo "$(ABS_OUT_DIR)/eigen_demo" $(PRECISION_ARGS)
+
+UQ_MODE ?= fixed
+UQ_BACKEND ?= gpu-batched
+UQ_LANES ?= 32
+
+uq-ensemble: ## M8c ensemble on the CPU into $(OUT_DIR)/uq_$(UQ_MODE) (UQ_MODE=fixed|critical|sweep)
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- uq-ensemble "$(ABS_OUT_DIR)/uq_$(UQ_MODE)" --mode $(UQ_MODE) --backend cpu $(PRECISION_ARGS)
+
+uq-ensemble-gpu: ## M8c ensemble on CUDA into $(OUT_DIR)/uq_$(UQ_MODE)_$(UQ_BACKEND) (UQ_BACKEND=gpu|gpu-batched, UQ_LANES<=64)
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- uq-ensemble "$(ABS_OUT_DIR)/uq_$(UQ_MODE)_$(UQ_BACKEND)" --mode $(UQ_MODE) --backend $(UQ_BACKEND) --lanes $(UQ_LANES) $(PRECISION_ARGS)
 
 deplete-demo: ## Run M4 deplete-demo into $(OUT_DIR)/deplete_demo (supports PRECISION & granular overrides)
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- deplete-demo "$(ABS_OUT_DIR)/deplete_demo" $(PRECISION_ARGS)

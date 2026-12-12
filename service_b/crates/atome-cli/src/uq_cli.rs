@@ -1,42 +1,56 @@
-//! M8c Phase 1: Latin-hypercube ensembles of independent single-core solves
-//! (`docs/M8C_DESIGN.md`).
+//! M8c ensembles (`docs/M8C_DESIGN.md`): `atome-cli uq-ensemble`.
 //!
-//! Every replica is the cold-started CPU solve of its own perturbed cross sections, so a replica
-//! replays alone bit for bit and the ensemble is the exact oracle of the M8c batched kernels.
-//! Draws come from `atome_kernel::uq_sampler` (`C19`), strata permutations are checked with
-//! `C15`, and the tolerance bounds come from `atome_kernel::wilks` (`C20`). The cross sections are
-//! the synthetic ECCO-33 tables until the `JEFF-3.3` covariances exist.
+//! The engine (seeded sampling `C19`, correlated covariance factors, Wilks bounds `C20`, Brent
+//! searches) is `atome-uq`. This module holds the physics of the synthetic ECCO-33 core and the
+//! replica backends:
+//! - **the problem**: a `Hex1` ECCO-33 core with a six-assembly control bank. Sampled multipliers
+//!   scale region cross sections; the bank's rodded planes mix the base cross sections with an
+//!   absorber by their rodded fraction;
+//! - **the point backends** ([`PointBackend`]): independent CPU solves in parallel, or one GPU
+//!   device session solving the replicas in turn (Phase 1), or the warp-batched device engine
+//!   (Phase 2);
+//! - **three modes**: fixed configuration (`k`, power peaking), operational critical search (each
+//!   replica trims its bank to `k = 1`, all replicas advancing one Brent step per batched round)
+//!   and a parametric sweep (an S-curve of the bank solved as one batch).
+//!
+//! The cross sections are the synthetic ECCO-33 tables until the `JEFF-3.3` covariances exist.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
 
-use atome_data::MacroXsField;
-use atome_kernel::cast::{u64_to_usize, usize_to_f64, usize_to_u32, usize_to_u64};
-use atome_kernel::perm::invert_permutation;
-use atome_kernel::uq_sampler::{
-    clamp_multiplier, draw_word, lhs_swap_index, lhs_uniform, stream_counter, uniform_draw,
+use atome_data::{FluxVec, MacroXsField, SolverErr};
+use atome_kernel::cast::usize_to_f64;
+use atome_mesh::{
+    BoundaryCond, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh, hex_ring_coords,
 };
-use atome_kernel::wilks::{wilks_lower_95_95, wilks_order_95_95, wilks_upper_95_95};
-use atome_mesh::{BoundaryCond, Hex2dMesh, HexSubdivision, HexZMesh, hex_ring_coords};
 use atome_neutronics::{
-    CmfdConfig, EigenConfig, EigenSolverKind, FvmNeutronicsSolver, MultiGroupOperator,
-    NeutronicsOperator, PrecondKind, TransportMode,
+    BatchMember, CmfdConfig, CmfdEigenSolution, EigenConfig, EigenSolverKind, FvmNeutronicsSolver,
+    HostBatchedBackend, MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode,
+    solve_eigenvalue_cmfd_resident_batched,
 };
+use atome_uq::{
+    BatchSolver, BrentSearch, CovarianceFactor, Design, EnsembleRun, Parameter, Scheme, UqError,
+    run_ensemble,
+};
+use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
 use rayon::prelude::*;
 
+#[cfg(feature = "cuda")]
+use crate::backend::ComputeBackend;
 use crate::precision::{SimPrecision, parse_precision_flag};
 use crate::sfr_bench_m7b::{
     Ecco33RegionData, build_ecco33_region_data, build_hexz_core_regions, pack_ecco33_from_table,
 };
 
-/// Smallest and largest sampled cross-section multiplier (strictly positive, `C19`).
-const MULT_LO: f64 = 0.5;
-const MULT_HI: f64 = 1.5;
-/// Random draws per `(replica, parameter)`: the in-stratum offset and the Fisher–Yates swap.
-const DRAWS: u64 = 2;
+/// Rods-out `k` of the unperturbed core in the control modes (the fuel production is scaled to
+/// it): the bank then holds down some 7,400 pcm of excess.
+const K_OUT: f64 = 1.08;
+/// Brent tolerances of the critical search: rod insertion and `k - 1`.
+const SEARCH_TOL_X: f64 = 1.0e-7;
+const SEARCH_TOL_K: f64 = 1.0e-7;
+/// Brent evaluation budget per replica.
+const SEARCH_MAX_EVALS: usize = 60;
 
 /// Which cross section of a region a sampled multiplier scales.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +69,37 @@ pub(crate) struct UqParam {
     pub(crate) rel_std: f64,
 }
 
-/// A Latin-hypercube ensemble on the ECCO-33 `Hex1` core of `rings` hexagon rings and `nz` planes.
+impl UqParam {
+    fn label(&self) -> String {
+        let kind = match self.kind {
+            UqKind::Production => "nusf",
+            UqKind::Absorption => "sa",
+        };
+        let region = match self.region {
+            0 => "fuel",
+            1 => "blanket",
+            2 => "reflector",
+            _ => "region",
+        };
+        format!("{region}_{kind}")
+    }
+}
+
+/// What an ensemble computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UqMode {
+    /// Fixed configuration (rods out): `k`, power peaking.
+    Fixed,
+    /// Operational critical search: each replica trims its bank to `k = 1`.
+    Critical,
+    /// Parametric sweep of the bank insertion (an S-curve), `points` deterministic replicas.
+    Sweep {
+        /// Insertion points from `0` (out) to `1` (in).
+        points: usize,
+    },
+}
+
+/// An ensemble on the ECCO-33 `Hex1` core of `rings` hexagon rings and `nz` planes.
 #[derive(Clone, Debug)]
 pub(crate) struct UqEnsembleConfig {
     pub(crate) n_replicas: usize,
@@ -63,11 +107,14 @@ pub(crate) struct UqEnsembleConfig {
     pub(crate) rings: usize,
     pub(crate) nz: usize,
     pub(crate) params: Vec<UqParam>,
+    pub(crate) scheme: Scheme,
+    pub(crate) mode: UqMode,
+    pub(crate) covariance: Option<CovarianceFactor>,
 }
 
 impl UqEnsembleConfig {
-    /// The default 59-replica (first-order Wilks) ensemble on the 546-cell ECCO-33 core, with
-    /// synthetic uncertainties on the fuel, blanket and reflector cross sections.
+    /// The default 59-replica (first-order Wilks) fixed-configuration ensemble on the 546-cell
+    /// ECCO-33 core, with synthetic uncertainties on the fuel, blanket and reflector cross sections.
     pub(crate) fn default_ecco33() -> Self {
         let p = |region, kind, rel_std| UqParam {
             region,
@@ -86,136 +133,29 @@ impl UqEnsembleConfig {
                 p(1, UqKind::Absorption, 0.03),
                 p(2, UqKind::Absorption, 0.05),
             ],
+            scheme: Scheme::Random,
+            mode: UqMode::Fixed,
+            covariance: None,
         }
     }
-}
 
-/// One solved replica.
-#[derive(Clone, Debug)]
-pub(crate) struct UqReplica {
-    pub(crate) multipliers: Vec<f64>,
-    pub(crate) keff: f64,
-    pub(crate) cycles: usize,
-}
-
-/// Ensemble statistics.
-#[derive(Clone, Debug)]
-pub(crate) struct UqSummary {
-    pub(crate) mean_k: f64,
-    pub(crate) std_k: f64,
-    pub(crate) wilks_order: usize,
-    pub(crate) k_lower: Option<f64>,
-    pub(crate) k_upper: Option<f64>,
-    pub(crate) spearman: Vec<f64>,
-    pub(crate) wall_s: f64,
-}
-
-/// Acklam's rational approximation of the standard normal quantile (relative error below
-/// `1.2e-9` on `(0, 1)`).
-pub(crate) fn inverse_normal_cdf(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_69e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838,
-        -2.549_732_539_343_734,
-        4.374_664_141_464_968,
-        2.938_163_982_698_783,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996,
-        3.754_408_661_907_416,
-    ];
-    const P_LOW: f64 = 0.024_25;
-    let tail = |q: f64| {
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    };
-    if p < P_LOW {
-        tail((-2.0 * p.ln()).sqrt())
-    } else if p <= 1.0 - P_LOW {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        -tail((-2.0 * (1.0 - p).ln()).sqrt())
-    }
-}
-
-fn to_u64(x: usize) -> Result<u64, String> {
-    usize_to_u64(x).map_err(|e| format!("{e:?}"))
-}
-
-/// Strata permutation of parameter `p` (Fisher–Yates on its own draws), checked to be a bijection
-/// of `0..n` by `C15`'s proved `invert_permutation`.
-fn lhs_permutation(cfg: &UqEnsembleConfig, p: usize) -> Result<Vec<usize>, String> {
-    let (n, n_params) = (to_u64(cfg.n_replicas)?, to_u64(cfg.params.len())?);
-    let mut perm: Vec<usize> = (0..cfg.n_replicas).collect();
-    for i in (1..cfg.n_replicas).rev() {
-        let iu = to_u64(i)?;
-        let c = stream_counter(iu, to_u64(p)?, 1, n, n_params, DRAWS)
-            .ok_or_else(|| "LHS swap counter out of range".to_string())?;
-        let j = u64_to_usize(lhs_swap_index(draw_word(cfg.seed, c), iu))
-            .map_err(|e| format!("{e:?}"))?;
-        perm.swap(i, j);
-    }
-    invert_permutation(&perm).map_err(|e| format!("LHS permutation: {e:?}"))?;
-    Ok(perm)
-}
-
-/// The Latin-hypercube uniforms of every replica, `[replica][parameter]`: a pure function of the
-/// seed, with exactly one replica per stratum of each parameter.
-pub(crate) fn ensemble_uniforms(cfg: &UqEnsembleConfig) -> Result<Vec<Vec<f64>>, String> {
-    let (n, n_params) = (to_u64(cfg.n_replicas)?, to_u64(cfg.params.len())?);
-    let n_u32 = usize_to_u32(cfg.n_replicas).map_err(|e| format!("{e:?}"))?;
-    let mut out = vec![Vec::with_capacity(cfg.params.len()); cfg.n_replicas];
-    for p in 0..cfg.params.len() {
-        let perm = lhs_permutation(cfg, p)?;
-        for (r, row) in out.iter_mut().enumerate() {
-            let c = stream_counter(to_u64(r)?, to_u64(p)?, 0, n, n_params, DRAWS)
-                .ok_or_else(|| "LHS offset counter out of range".to_string())?;
-            let stratum = usize_to_u32(perm[r]).map_err(|e| format!("{e:?}"))?;
-            row.push(lhs_uniform(stratum, n_u32, uniform_draw(cfg.seed, c)));
+    /// The sampling design of the uncertain parameters.
+    pub(crate) fn design(&self) -> Design {
+        let params = self
+            .params
+            .iter()
+            .map(|p| Parameter::new(&p.label(), p.rel_std))
+            .collect();
+        let d = Design::new(self.seed, self.n_replicas, params, self.scheme);
+        match &self.covariance {
+            Some(f) => d.with_correlation(f.clone()),
+            None => d,
         }
     }
-    Ok(out)
-}
 
-/// The cross-section multipliers of every replica, `[replica][parameter]`: `1 + sigma z` with `z`
-/// the normal quantile of the replica's uniform, clamped into `[MULT_LO, MULT_HI]`.
-pub(crate) fn ensemble_multipliers(cfg: &UqEnsembleConfig) -> Result<Vec<Vec<f64>>, String> {
-    Ok(ensemble_uniforms(cfg)?
-        .into_iter()
-        .map(|row| {
-            row.iter()
-                .zip(&cfg.params)
-                .map(|(&u, param)| {
-                    clamp_multiplier(
-                        1.0 + param.rel_std * inverse_normal_cdf(u),
-                        MULT_LO,
-                        MULT_HI,
-                    )
-                })
-                .collect()
-        })
-        .collect())
+    fn normalized(&self) -> bool {
+        self.mode != UqMode::Fixed
+    }
 }
 
 /// ECCO-33 region tables with replica multipliers applied.
@@ -243,24 +183,85 @@ fn perturbed_tables(
     t
 }
 
-/// The ensemble's shared problem: mesh, regions and unperturbed ECCO-33 tables.
+/// The bank absorber (a synthetic `B4C`, absorption rising towards low energies) over `base`.
+fn absorber(base: &Ecco33RegionData) -> Ecco33RegionData {
+    let (st, sa, nsf, chi, s0) = base;
+    let n = st.len().max(2);
+    let delta: Vec<f64> = (0..st.len())
+        .map(|g| {
+            let x = usize_to_f64(g) / usize_to_f64(n - 1);
+            0.01 + 0.04 * x * x
+        })
+        .collect();
+    (
+        st.iter().zip(&delta).map(|(a, d)| a + d).collect(),
+        sa.iter().zip(&delta).map(|(a, d)| a + d).collect(),
+        vec![0.0; nsf.len()],
+        chi.clone(),
+        s0.clone(),
+    )
+}
+
+/// `(1 - x) a + x b` (spectrum and scattering of `a`).
+fn mix(a: &Ecco33RegionData, b: &Ecco33RegionData, x: f64) -> Ecco33RegionData {
+    let lerp = |u: &[f64], v: &[f64]| -> Vec<f64> {
+        u.iter()
+            .zip(v)
+            .map(|(p, q)| (1.0 - x) * p + x * q)
+            .collect()
+    };
+    (
+        lerp(&a.0, &b.0),
+        lerp(&a.1, &b.1),
+        lerp(&a.2, &b.2),
+        a.3.clone(),
+        a.4.clone(),
+    )
+}
+
+/// Rodded fraction of active plane `j` (`0` at the bottom of the `n` fissile planes) for a bank
+/// inserted from the top of the fissile height by the fraction `insertion` of it.
+fn rodded_fraction(insertion: f64, j: usize, n: usize) -> f64 {
+    let depth = insertion.clamp(0.0, 1.0) * usize_to_f64(n);
+    (depth - usize_to_f64(n - 1 - j)).clamp(0.0, 1.0)
+}
+
+/// The ensemble's shared problem: mesh, regions, unperturbed ECCO-33 tables and control bank.
 pub(crate) struct UqProblem {
     mesh: HexZMesh,
     regions: Vec<usize>,
     base: Vec<Ecco33RegionData>,
     params: Vec<UqParam>,
+    /// Bank cells `(cell, active plane, active planes of its column)`: the fissile planes of the
+    /// bank assemblies (the rods travel over the fissile height).
+    control: Vec<(usize, usize, usize)>,
+    /// Scale of every `nu Sigma_f` (`1` in the fixed mode, `K_OUT / k` in the control modes).
+    fuel_scale: f64,
+}
+
+/// One replica state to solve: multipliers, bank insertion and optional warm start.
+pub(crate) struct PointJob<'a> {
+    pub(crate) mult: &'a [f64],
+    pub(crate) insertion: f64,
+    pub(crate) guess: Option<(&'a FluxVec, f64)>,
+}
+
+/// A solved replica state.
+#[derive(Clone, Debug)]
+pub(crate) struct PointState {
+    pub(crate) k: f64,
+    pub(crate) flux: FluxVec,
+    pub(crate) cycles: usize,
+    pub(crate) peak: f64,
 }
 
 impl UqProblem {
-    pub(crate) fn new(cfg: &UqEnsembleConfig) -> Result<Self, String> {
+    pub(crate) fn new(cfg: &UqEnsembleConfig, prec: &SimPrecision) -> Result<Self, String> {
         let coords = hex_ring_coords(cfg.rings);
         let ring_max = u32::try_from(cfg.rings).map_err(|e| format!("rings: {e}"))?;
-        let regions = build_hexz_core_regions(
-            &coords,
-            cfg.nz,
-            ring_max.saturating_sub(2),
-            ring_max.saturating_sub(1),
-        );
+        let core_ring = ring_max.saturating_sub(2);
+        let regions =
+            build_hexz_core_regions(&coords, cfg.nz, core_ring, ring_max.saturating_sub(1));
         let base_mesh = Hex2dMesh::new(
             &coords,
             &regions[..coords.len()],
@@ -283,27 +284,95 @@ impl UqProblem {
         let base = (0..3)
             .map(build_ecco33_region_data)
             .collect::<Result<_, _>>()?;
-        Ok(Self {
+        // The bank: every assembly of the ring inside the outermost fuel ring.
+        let bank_ring = i32::try_from(core_ring.saturating_sub(1).max(1))
+            .map_err(|e| format!("bank ring: {e}"))?;
+        let n2d = coords.len();
+        let mut control = Vec::new();
+        for (h, c) in coords.iter().enumerate() {
+            if c.q.abs().max(c.r.abs()).max((c.q + c.r).abs()) != bank_ring {
+                continue;
+            }
+            let active: Vec<usize> = (0..cfg.nz)
+                .map(|iz| iz * n2d + h)
+                .filter(|&cell| regions[cell] == 0)
+                .collect();
+            for (j, &cell) in active.iter().enumerate() {
+                control.push((cell, j, active.len()));
+            }
+        }
+        let mut problem = Self {
             mesh,
             regions,
             base,
             params: cfg.params.clone(),
-        })
+            control,
+            fuel_scale: 1.0,
+        };
+        if cfg.normalized() {
+            // `k` is the eigenvalue of `M^-1 F`: scaling every production scales it exactly.
+            let ones = vec![1.0_f64; problem.params.len()];
+            let k0 = problem.solve_cpu(&ones, 0.0, None, prec)?.k;
+            problem.fuel_scale = K_OUT / k0;
+        }
+        Ok(problem)
     }
 
-    /// Cross sections and assembled operator of one set of multipliers.
-    fn assemble(&self, mult: &[f64]) -> Result<(MacroXsField, MultiGroupOperator), String> {
-        let tables = perturbed_tables(&self.base, &self.params, mult);
-        let xs = pack_ecco33_from_table(&self.regions, &tables, 2);
+    /// Cross sections and assembled operator of one set of multipliers and bank insertion.
+    fn assemble(
+        &self,
+        mult: &[f64],
+        insertion: f64,
+    ) -> Result<(MacroXsField, MultiGroupOperator), String> {
+        let mut tables = perturbed_tables(&self.base, &self.params, mult);
+        if (self.fuel_scale - 1.0).abs() > 0.0 {
+            for t in &mut tables {
+                t.2.iter_mut().for_each(|v| *v *= self.fuel_scale);
+            }
+        }
+        let mut regions = self.regions.clone();
+        for &(cell, j, n_active) in &self.control {
+            let x = rodded_fraction(insertion, j, n_active);
+            if x > 0.0 {
+                let mixed = mix(&tables[0], &absorber(&tables[0]), x);
+                regions[cell] = tables.len();
+                tables.push(mixed);
+            }
+        }
+        let xs = pack_ecco33_from_table(&regions, &tables, 2);
         let op = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_config())
             .assemble_system(&self.mesh, &xs)
             .map_err(|e| format!("assemble: {e:?}"))?;
         Ok((xs, op))
     }
 
-    /// Cold-started CPU solve of one replica's perturbed cross sections.
-    pub(crate) fn solve(&self, mult: &[f64], prec: &SimPrecision) -> Result<UqReplica, String> {
-        let (xs, op) = self.assemble(mult)?;
+    /// Fission-density peaking factor: largest cell density over the volume-weighted mean of the
+    /// fissile cells.
+    fn peaking(&self, op: &MultiGroupOperator, flux: &FluxVec) -> Result<f64, String> {
+        let rate = op
+            .cell_fission_source_rate(&flux.0)
+            .map_err(|e| format!("fission rate: {e:?}"))?;
+        let vol = self.mesh.cell_volumes();
+        let (mut num, mut den, mut peak) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (r, v) in rate.iter().zip(vol) {
+            if *r > 0.0 {
+                num += r * v;
+                den += v;
+                peak = peak.max(*r);
+            }
+        }
+        Ok(if num > 0.0 { peak / (num / den) } else { 0.0 })
+    }
+
+    /// CPU solve of one replica state (`1G-odCMFD`, cold or warm).
+    pub(crate) fn solve_cpu(
+        &self,
+        mult: &[f64],
+        insertion: f64,
+        guess: Option<(&FluxVec, f64)>,
+        prec: &SimPrecision,
+    ) -> Result<PointState, String> {
+        let (xs, op) = self.assemble(mult, insertion)?;
         let sol = atome_neutronics::solve_eigenvalue_cmfd(
             &self.mesh,
             &xs,
@@ -311,13 +380,15 @@ impl UqProblem {
             &eigen_config(),
             &CmfdConfig::default(),
             &prec.eigen_tol,
-            None,
+            guess,
         )
         .map_err(|e| format!("replica solve: {e:?}"))?;
-        Ok(UqReplica {
-            multipliers: mult.to_vec(),
-            keff: sol.solution.keff,
+        let peak = self.peaking(&op, &sol.solution.flux)?;
+        Ok(PointState {
+            k: sol.solution.keff,
+            flux: sol.solution.flux,
             cycles: sol.cmfd_cycles,
+            peak,
         })
     }
 
@@ -332,7 +403,7 @@ impl UqProblem {
         prec: &SimPrecision,
     ) -> Result<(f64, Vec<f64>, [f64; 2]), String> {
         let ones = vec![1.0_f64; self.params.len()];
-        let (xs, op) = self.assemble(&ones)?;
+        let (xs, op) = self.assemble(&ones, 0.0)?;
         let (cfg, cmfd, tol) = (eigen_config(), CmfdConfig::default(), &prec.eigen_tol);
         let fwd =
             atome_neutronics::solve_eigenvalue_cmfd(&self.mesh, &xs, &op, &cfg, &cmfd, tol, None)
@@ -373,8 +444,8 @@ impl UqProblem {
             let (mut up, mut down) = (ones.clone(), ones.clone());
             up[p] += eps;
             down[p] -= eps;
-            let (_, op_up) = self.assemble(&up)?;
-            let (_, op_down) = self.assemble(&down)?;
+            let (_, op_up) = self.assemble(&up, 0.0)?;
+            let (_, op_down) = self.assemble(&down, 0.0)?;
             let diff = |a: Vec<f64>, b: Vec<f64>| -> Vec<f64> {
                 a.iter()
                     .zip(&b)
@@ -412,6 +483,386 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// Solves batches of replica states.
+pub(crate) trait PointBackend {
+    /// Largest batch one call accepts.
+    fn max_batch(&self) -> usize;
+    /// Solves every job, in order.
+    fn solve_many(
+        &mut self,
+        problem: &UqProblem,
+        prec: &SimPrecision,
+        jobs: &[PointJob<'_>],
+    ) -> Result<Vec<PointState>, String>;
+}
+
+/// Independent CPU solves, in parallel or one by one (identical results).
+pub(crate) struct CpuPoints {
+    pub(crate) parallel: bool,
+}
+
+impl PointBackend for CpuPoints {
+    fn max_batch(&self) -> usize {
+        usize::MAX
+    }
+
+    fn solve_many(
+        &mut self,
+        problem: &UqProblem,
+        prec: &SimPrecision,
+        jobs: &[PointJob<'_>],
+    ) -> Result<Vec<PointState>, String> {
+        let one = |j: &PointJob<'_>| problem.solve_cpu(j.mult, j.insertion, j.guess, prec);
+        if self.parallel {
+            jobs.par_iter().map(one).collect()
+        } else {
+            jobs.iter().map(one).collect()
+        }
+    }
+}
+
+/// Phase 1 on the GPU: one device session solving the replica states in turn (resident
+/// `1G-odCMFD`; the session cache keeps the shared pattern, each replica uploads its values).
+#[cfg(feature = "cuda")]
+pub(crate) struct GpuPoints<'b> {
+    pub(crate) backend: &'b mut ComputeBackend,
+}
+
+#[cfg(feature = "cuda")]
+impl PointBackend for GpuPoints<'_> {
+    fn max_batch(&self) -> usize {
+        usize::MAX
+    }
+
+    fn solve_many(
+        &mut self,
+        problem: &UqProblem,
+        prec: &SimPrecision,
+        jobs: &[PointJob<'_>],
+    ) -> Result<Vec<PointState>, String> {
+        jobs.iter()
+            .map(|j| {
+                let (xs, op) = problem.assemble(j.mult, j.insertion)?;
+                let sol = self.backend.solve_eigen_cmfd(
+                    &problem.mesh,
+                    &xs,
+                    &op,
+                    &eigen_config(),
+                    &CmfdConfig::default(),
+                    &prec.eigen_tol,
+                    j.guess,
+                )?;
+                let peak = problem.peaking(&op, &sol.solution.flux)?;
+                Ok(PointState {
+                    k: sol.solution.keff,
+                    flux: sol.solution.flux,
+                    cycles: sol.cmfd_cycles,
+                    peak,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Solves `jobs` in batches of at most `lanes` through the lockstep batched resident driver:
+/// every batch's operators are assembled in parallel on the CPU, then `solve_chunk` runs them.
+fn solve_jobs_batched<F>(
+    problem: &UqProblem,
+    jobs: &[PointJob<'_>],
+    lanes: usize,
+    mut solve_chunk: F,
+) -> Result<Vec<PointState>, String>
+where
+    F: for<'m> FnMut(
+        &[BatchMember<'m>],
+    ) -> Result<Vec<Result<CmfdEigenSolution, SolverErr>>, SolverErr>,
+{
+    let mut out = Vec::with_capacity(jobs.len());
+    for chunk in jobs.chunks(lanes.max(1)) {
+        let assembled = chunk
+            .par_iter()
+            .map(|j| problem.assemble(j.mult, j.insertion))
+            .collect::<Result<Vec<_>, _>>()?;
+        let members: Vec<BatchMember<'_>> = chunk
+            .iter()
+            .zip(&assembled)
+            .map(|(j, (xs, op))| BatchMember {
+                xs,
+                op,
+                guess: j.guess,
+            })
+            .collect();
+        let sols = solve_chunk(&members).map_err(|e| format!("batched solve: {e:?}"))?;
+        for (sol, (_, op)) in sols.into_iter().zip(&assembled) {
+            let sol = sol.map_err(|e| format!("batched lane: {e:?}"))?;
+            let peak = problem.peaking(op, &sol.solution.flux)?;
+            out.push(PointState {
+                k: sol.solution.keff,
+                flux: sol.solution.flux,
+                cycles: sol.cmfd_cycles,
+                peak,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// M8c Phase 2 on the CPU: the lockstep batched driver over host lanes (the reference of the
+/// device batched engine; every lane equals its independent CPU solve bit for bit).
+pub(crate) struct CpuBatchedPoints {
+    pub(crate) lanes: usize,
+}
+
+impl PointBackend for CpuBatchedPoints {
+    fn max_batch(&self) -> usize {
+        self.lanes.max(1)
+    }
+
+    fn solve_many(
+        &mut self,
+        problem: &UqProblem,
+        prec: &SimPrecision,
+        jobs: &[PointJob<'_>],
+    ) -> Result<Vec<PointState>, String> {
+        solve_jobs_batched(problem, jobs, self.lanes, |members| {
+            solve_eigenvalue_cmfd_resident_batched(
+                &problem.mesh,
+                members,
+                &eigen_config(),
+                &CmfdConfig::default(),
+                &prec.eigen_tol,
+                |o, t| Ok(HostBatchedBackend::new(o, t)),
+            )
+        })
+    }
+}
+
+/// M8c Phase 2 on the GPU: the lockstep batched driver over device lanes, the within-group PCG
+/// of all lanes batched (`GpuBatchedResidentCmfd`).
+#[cfg(feature = "cuda")]
+pub(crate) struct GpuBatchedPoints<'c> {
+    pub(crate) ctx: &'c crate::backend::CudaBackendCtx,
+    pub(crate) lanes: usize,
+}
+
+/// Device bytes of one batched lane of `problem`: the resident and sweep vectors (about 24 per
+/// unknown), the PCG workspace of a group, and every group's `2x2` BSR values (`f64`) and
+/// diagonal inverse (`f32`) on a `Hex1` stencil of at most nine blocks per row, with a 1.5
+/// margin for the restriction tables and the scatter.
+#[cfg(feature = "cuda")]
+fn lane_bytes(problem: &UqProblem) -> f64 {
+    let (nc, ng) = (usize_to_f64(problem.mesh.num_cells()), 33.0);
+    let dof = 2.0 * nc * ng;
+    let vectors = 8.0 * 24.0 * dof;
+    let pcg = 8.0 * 8.0 * 2.0 * nc;
+    let bsr = ng * (9.0 * nc * 4.0 * 8.0 + nc * 4.0 * 4.0);
+    1.5 * (vectors + pcg + bsr)
+}
+
+#[cfg(feature = "cuda")]
+impl PointBackend for GpuBatchedPoints<'_> {
+    fn max_batch(&self) -> usize {
+        self.lanes.max(1)
+    }
+
+    fn solve_many(
+        &mut self,
+        problem: &UqProblem,
+        prec: &SimPrecision,
+        jobs: &[PointJob<'_>],
+    ) -> Result<Vec<PointState>, String> {
+        let (rt, lib) = (&self.ctx.rt, &self.ctx.lib);
+        // The memory plan (M8c): as many lanes as fit in 80 % of the free device memory.
+        let (free, _) = rt
+            .context()
+            .mem_get_info()
+            .map_err(|e| format!("device memory query: {e:?}"))?;
+        let fit = atome_kernel::cast::f64_to_usize_trunc(
+            0.8 * atome_kernel::cast::u64_to_f64(u64::try_from(free).unwrap_or(u64::MAX))
+                / lane_bytes(problem),
+        )
+        .unwrap_or(0);
+        if fit == 0 {
+            return Err(format!(
+                "one batched lane needs about {:.0} MiB, the device has {} MiB free",
+                lane_bytes(problem) / 1_048_576.0,
+                free / 1_048_576
+            ));
+        }
+        let lanes = self.lanes.min(fit);
+        solve_jobs_batched(problem, jobs, lanes, |members| {
+            let mut caches: Vec<atome_cuda::GpuSp3SessionCache> = (0..members.len())
+                .map(|_| atome_cuda::GpuSp3SessionCache::new())
+                .collect();
+            let mut stats = vec![atome_cuda::ResidentGpuStats::default(); members.len()];
+            solve_eigenvalue_cmfd_resident_batched(
+                &problem.mesh,
+                members,
+                &eigen_config(),
+                &CmfdConfig::default(),
+                &prec.eigen_tol,
+                |o, t| {
+                    atome_cuda::GpuBatchedResidentCmfd::new(rt, lib, &mut caches, &mut stats, o, t)
+                },
+            )
+        })
+    }
+}
+
+/// The ensemble's [`BatchSolver`]: one mode on one point backend.
+pub(crate) struct ModeSolver<'p, 'b> {
+    pub(crate) problem: &'p UqProblem,
+    pub(crate) prec: &'p SimPrecision,
+    pub(crate) points: &'b mut dyn PointBackend,
+    pub(crate) mode: UqMode,
+}
+
+fn uq_err(e: String) -> UqError {
+    UqError::Solver(e)
+}
+
+impl ModeSolver<'_, '_> {
+    /// One lockstep Brent search per replica: every round solves the pending replicas' next
+    /// points as one batch (warm-started from their previous point), then the roots once more.
+    fn critical(&mut self, inputs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, UqError> {
+        let n = inputs.len();
+        let mut searches = (0..n)
+            .map(|_| BrentSearch::new(0.0, 1.0, SEARCH_TOL_X, SEARCH_TOL_K, SEARCH_MAX_EVALS))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut last: Vec<Option<PointState>> = vec![None; n];
+        let mut cycles = vec![0_usize; n];
+        loop {
+            let pending: Vec<usize> = (0..n).filter(|&i| !searches[i].is_done()).collect();
+            if pending.is_empty() {
+                break;
+            }
+            let states = {
+                let jobs: Vec<PointJob<'_>> = pending
+                    .iter()
+                    .map(|&i| PointJob {
+                        mult: &inputs[i],
+                        insertion: searches[i].next_point().unwrap_or(0.0),
+                        guess: last[i].as_ref().map(|s| (&s.flux, s.k)),
+                    })
+                    .collect();
+                self.points
+                    .solve_many(self.problem, self.prec, &jobs)
+                    .map_err(uq_err)?
+            };
+            for (&i, st) in pending.iter().zip(states) {
+                cycles[i] += st.cycles;
+                searches[i].observe(st.k - 1.0)?;
+                last[i] = Some(st);
+            }
+        }
+        let roots: Vec<f64> = searches
+            .iter()
+            .map(|s| s.result().map_or(f64::NAN, |r| r.position))
+            .collect();
+        let finals = {
+            let jobs: Vec<PointJob<'_>> = (0..n)
+                .map(|i| PointJob {
+                    mult: &inputs[i],
+                    insertion: roots[i],
+                    guess: last[i].as_ref().map(|s| (&s.flux, s.k)),
+                })
+                .collect();
+            self.points
+                .solve_many(self.problem, self.prec, &jobs)
+                .map_err(uq_err)?
+        };
+        Ok(finals
+            .into_iter()
+            .enumerate()
+            .map(|(i, st)| {
+                let evals = searches[i].result().map_or(0, |r| r.evaluations) + 1;
+                vec![
+                    roots[i],
+                    st.k,
+                    st.peak,
+                    usize_to_f64(evals),
+                    usize_to_f64(cycles[i] + st.cycles),
+                ]
+            })
+            .collect())
+    }
+}
+
+impl BatchSolver for ModeSolver<'_, '_> {
+    fn output_names(&self) -> Vec<String> {
+        let names: &[&str] = match self.mode {
+            UqMode::Fixed => &["k_eff", "peak_power", "cmfd_cycles"],
+            UqMode::Critical => &[
+                "rod_insertion",
+                "k_eff",
+                "peak_power",
+                "solves",
+                "cmfd_cycles",
+            ],
+            UqMode::Sweep { .. } => &["k_eff", "rho_pcm", "peak_power", "cmfd_cycles"],
+        };
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn max_batch(&self) -> usize {
+        self.points.max_batch()
+    }
+
+    fn solve_batch(
+        &mut self,
+        _first: usize,
+        inputs: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f64>>, UqError> {
+        match self.mode {
+            UqMode::Fixed => {
+                let jobs: Vec<PointJob<'_>> = inputs
+                    .iter()
+                    .map(|m| PointJob {
+                        mult: m,
+                        insertion: 0.0,
+                        guess: None,
+                    })
+                    .collect();
+                let states = self
+                    .points
+                    .solve_many(self.problem, self.prec, &jobs)
+                    .map_err(uq_err)?;
+                Ok(states
+                    .into_iter()
+                    .map(|s| vec![s.k, s.peak, usize_to_f64(s.cycles)])
+                    .collect())
+            }
+            UqMode::Critical => self.critical(inputs),
+            UqMode::Sweep { .. } => {
+                let ones = vec![1.0_f64; self.problem.params.len()];
+                let jobs: Vec<PointJob<'_>> = inputs
+                    .iter()
+                    .map(|x| PointJob {
+                        mult: &ones,
+                        insertion: x.first().copied().unwrap_or(0.0),
+                        guess: None,
+                    })
+                    .collect();
+                let states = self
+                    .points
+                    .solve_many(self.problem, self.prec, &jobs)
+                    .map_err(uq_err)?;
+                Ok(states
+                    .into_iter()
+                    .map(|s| {
+                        vec![
+                            s.k,
+                            (1.0 - 1.0 / s.k) * 1.0e5,
+                            s.peak,
+                            usize_to_f64(s.cycles),
+                        ]
+                    })
+                    .collect())
+            }
+        }
+    }
+}
+
 /// Nonlinear ensemble against its adjoint linearization on the same samples.
 #[derive(Clone, Debug)]
 pub(crate) struct UqLinearCheck {
@@ -429,31 +880,43 @@ pub(crate) struct UqLinearCheck {
     pub(crate) residuals: [f64; 2],
 }
 
-/// Runs the ensemble with every standard deviation scaled by `scale` and compares each replica's
-/// `dk / k` with the first-order adjoint prediction (M8c: in the small-perturbation limit the
-/// ensemble variance must reproduce the sandwich `S^T C S` within 1 %).
+/// Runs the fixed ensemble with every standard deviation scaled by `scale` and compares each
+/// replica's `dk / k` with the first-order adjoint prediction (M8c: in the small-perturbation
+/// limit the ensemble variance must reproduce the sandwich `S^T C S` within 1 %).
 pub(crate) fn linear_cross_check(
     cfg: &UqEnsembleConfig,
     prec: &SimPrecision,
     scale: f64,
 ) -> Result<UqLinearCheck, String> {
     let mut small = cfg.clone();
+    small.mode = UqMode::Fixed;
     for p in &mut small.params {
         p.rel_std *= scale;
     }
-    let problem = UqProblem::new(&small)?;
-    let (k0, sens, residuals) = problem.adjoint_sensitivities(prec)?;
-    let mut nonlinear = Vec::with_capacity(small.n_replicas);
-    let mut linear = Vec::with_capacity(small.n_replicas);
-    for mult in ensemble_multipliers(&small)? {
-        nonlinear.push(problem.solve(&mult, prec)?.keff / k0 - 1.0);
-        linear.push(
-            sens.iter()
-                .zip(&mult)
-                .map(|(s, m)| s * (m - 1.0))
-                .sum::<f64>(),
+    if let Some(f) = &small.covariance {
+        let c: Vec<f64> = f.covariance().iter().map(|v| v * scale * scale).collect();
+        small.covariance = Some(
+            CovarianceFactor::from_relative_covariance(f.names(), &c).map_err(|e| e.to_string())?,
         );
     }
+    let problem = UqProblem::new(&small, prec)?;
+    let (k0, sens, residuals) = problem.adjoint_sensitivities(prec)?;
+    let mult = small.design().multipliers().map_err(|e| e.to_string())?;
+    let mut cpu = CpuPoints { parallel: true };
+    let jobs: Vec<PointJob<'_>> = mult
+        .iter()
+        .map(|m| PointJob {
+            mult: m,
+            insertion: 0.0,
+            guess: None,
+        })
+        .collect();
+    let states = cpu.solve_many(&problem, prec, &jobs)?;
+    let nonlinear: Vec<f64> = states.iter().map(|s| s.k / k0 - 1.0).collect();
+    let linear: Vec<f64> = mult
+        .iter()
+        .map(|m| sens.iter().zip(m).map(|(s, x)| s * (x - 1.0)).sum::<f64>())
+        .collect();
     let var = |v: &[f64]| {
         let n = usize_to_f64(v.len());
         let mean = v.iter().sum::<f64>() / n;
@@ -475,121 +938,79 @@ pub(crate) fn linear_cross_check(
     })
 }
 
-/// Solves every replica on its own (cold start). Replicas run in parallel: each solve is
-/// deterministic, so the results are those of the replicas solved one by one, in replica order.
+/// The replica inputs of `cfg`: sampled multipliers, or the sweep's insertion points.
+pub(crate) fn ensemble_inputs(
+    cfg: &UqEnsembleConfig,
+) -> Result<(Vec<String>, Vec<Vec<f64>>), String> {
+    match cfg.mode {
+        UqMode::Sweep { points } => {
+            let n = points.max(2);
+            Ok((
+                vec!["rod_insertion".to_owned()],
+                (0..n)
+                    .map(|i| vec![usize_to_f64(i) / usize_to_f64(n - 1)])
+                    .collect(),
+            ))
+        }
+        UqMode::Fixed | UqMode::Critical => {
+            let d = cfg.design();
+            Ok((d.names(), d.multipliers().map_err(|e| e.to_string())?))
+        }
+    }
+}
+
+/// Runs the ensemble of `cfg` on `points`.
 pub(crate) fn run_uq_ensemble(
     cfg: &UqEnsembleConfig,
     prec: &SimPrecision,
-) -> Result<(Vec<UqReplica>, UqSummary), String> {
-    let t0 = Instant::now();
-    let problem = UqProblem::new(cfg)?;
-    let replicas = ensemble_multipliers(cfg)?
-        .par_iter()
-        .map(|mult| problem.solve(mult, prec))
-        .collect::<Result<Vec<_>, _>>()?;
-    let summary = summarize(cfg, &replicas, t0.elapsed().as_secs_f64());
-    Ok((replicas, summary))
+    points: &mut dyn PointBackend,
+) -> Result<EnsembleRun, String> {
+    let problem = UqProblem::new(cfg, prec)?;
+    let (names, inputs) = ensemble_inputs(cfg)?;
+    let mut solver = ModeSolver {
+        problem: &problem,
+        prec,
+        points,
+        mode: cfg.mode,
+    };
+    run_ensemble(&names, inputs, &mut solver).map_err(|e| e.to_string())
 }
 
-/// Ranks `1..=n` of `v` (ties broken by position: continuous samples have none).
-fn ranks(v: &[f64]) -> Vec<f64> {
-    let mut idx: Vec<usize> = (0..v.len()).collect();
-    idx.sort_by(|&a, &b| v[a].total_cmp(&v[b]).then(a.cmp(&b)));
-    let mut r = vec![0.0; v.len()];
-    for (rank, &i) in idx.iter().enumerate() {
-        r[i] = usize_to_f64(rank + 1);
-    }
-    r
-}
-
-/// Pearson correlation of two equal-length samples (`0` for a constant sample).
-fn pearson(a: &[f64], b: &[f64]) -> f64 {
-    let n = usize_to_f64(a.len().max(1));
-    let (ma, mb) = (a.iter().sum::<f64>() / n, b.iter().sum::<f64>() / n);
-    let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
-    for (&x, &y) in a.iter().zip(b) {
-        sab += (x - ma) * (y - mb);
-        saa += (x - ma) * (x - ma);
-        sbb += (y - mb) * (y - mb);
-    }
-    if saa <= 0.0 || sbb <= 0.0 {
-        0.0
-    } else {
-        sab / (saa * sbb).sqrt()
-    }
-}
-
-fn summarize(cfg: &UqEnsembleConfig, replicas: &[UqReplica], wall_s: f64) -> UqSummary {
-    let k: Vec<f64> = replicas.iter().map(|r| r.keff).collect();
-    let n = usize_to_f64(k.len().max(1));
-    let mean_k = k.iter().sum::<f64>() / n;
-    let var = k.iter().map(|x| (x - mean_k) * (x - mean_k)).sum::<f64>() / (n - 1.0).max(1.0);
-    let mut sorted = k.clone();
-    sorted.sort_by(f64::total_cmp);
-    let k_ranks = ranks(&k);
-    let spearman = (0..cfg.params.len())
-        .map(|p| {
-            let m: Vec<f64> = replicas.iter().map(|r| r.multipliers[p]).collect();
-            pearson(&ranks(&m), &k_ranks)
-        })
-        .collect();
-    UqSummary {
-        mean_k,
-        std_k: var.sqrt(),
-        wilks_order: wilks_order_95_95(sorted.len()),
-        k_lower: wilks_lower_95_95(&sorted),
-        k_upper: wilks_upper_95_95(&sorted),
-        spearman,
-        wall_s,
-    }
-}
-
-fn write_outputs(
-    out_dir: &Path,
-    cfg: &UqEnsembleConfig,
-    replicas: &[UqReplica],
-    s: &UqSummary,
-) -> Result<(), String> {
+fn write_outputs(out_dir: &Path, cfg: &UqEnsembleConfig, run: &EnsembleRun) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("create out_dir: {e}"))?;
-    let mut csv = String::from("replica,seed");
-    for (p, param) in cfg.params.iter().enumerate() {
-        let _ = write!(csv, ",m{p}_region{}_{:?}", param.region, param.kind);
+    let w = |name: &str, text: String| {
+        fs::write(out_dir.join(name), text).map_err(|e| format!("write {name}: {e}"))
+    };
+    w("uq_replicas.csv", run.replicas_csv(cfg.seed))?;
+    w("uq_summary.csv", run.summary_csv(cfg.seed))?;
+    if let Some(f) = &cfg.covariance {
+        w("uq_covariance_factor.csv", f.to_csv())?;
     }
-    csv.push_str(",k_eff,cmfd_cycles\n");
-    for (r, rep) in replicas.iter().enumerate() {
-        let _ = write!(csv, "{r},{}", cfg.seed);
-        for m in &rep.multipliers {
-            let _ = write!(csv, ",{m:.12e}");
-        }
-        let _ = writeln!(csv, ",{:.12e},{}", rep.keff, rep.cycles);
+    if let (UqMode::Sweep { .. }, Some(rho)) = (cfg.mode, run.output("rho_pcm")) {
+        let pts: Vec<(f64, f64)> = run
+            .inputs
+            .iter()
+            .zip(&rho)
+            .map(|(x, r)| (x.first().copied().unwrap_or(0.0), *r))
+            .collect();
+        write_multi_line_chart_svg(
+            &out_dir.join("uq_scurve.svg"),
+            "Control-bank S-curve (one batch)",
+            "Bank insertion (fraction of height)",
+            "Reactivity [pcm]",
+            &[LineSeriesSpec {
+                label: "rho(insertion)",
+                color: "#2563eb",
+                points: &pts,
+            }],
+        )
+        .map_err(|e| format!("S-curve svg: {e:?}"))?;
     }
-    fs::write(out_dir.join("uq_replicas.csv"), csv).map_err(|e| format!("write: {e}"))?;
-    let bound = |b: Option<f64>| b.map_or_else(|| "NA".to_string(), |v| format!("{v:.10}"));
-    let mut sum =
-        String::from("n_replicas,seed,mean_k,std_pcm,wilks_order,k_lower_95_95,k_upper_95_95");
-    for p in 0..cfg.params.len() {
-        let _ = write!(sum, ",spearman_m{p}");
-    }
-    sum.push_str(",wall_s\n");
-    let _ = write!(
-        sum,
-        "{},{},{:.10},{:.3},{},{},{}",
-        replicas.len(),
-        cfg.seed,
-        s.mean_k,
-        s.std_k * 1.0e5,
-        s.wilks_order,
-        bound(s.k_lower),
-        bound(s.k_upper)
-    );
-    for r in &s.spearman {
-        let _ = write!(sum, ",{r:.4}");
-    }
-    let _ = writeln!(sum, ",{:.3}", s.wall_s);
-    fs::write(out_dir.join("uq_summary.csv"), sum).map_err(|e| format!("write: {e}"))
+    Ok(())
 }
 
 fn write_linear_check(out_dir: &Path, scale: f64, chk: &UqLinearCheck) -> Result<(), String> {
+    use std::fmt::Write as _;
     fs::create_dir_all(out_dir).map_err(|e| format!("create out_dir: {e}"))?;
     let mut csv = String::from(
         "scale,k0,var_nonlinear,var_linear,variance_ratio,max_dev_over_std,fwd_residual,adj_residual",
@@ -615,62 +1036,170 @@ fn write_linear_check(out_dir: &Path, scale: f64, chk: &UqLinearCheck) -> Result
     fs::write(out_dir.join("uq_linear_check.csv"), csv).map_err(|e| format!("write: {e}"))
 }
 
-/// `atome-cli uq-ensemble <out_dir> [--precision <tier>] [--replicas N] [--seed S]
-/// [--linear-check <scale>]`.
-pub(crate) fn dispatch_uq_ensemble(args: &[String]) -> ExitCode {
-    let Some(dir) = args.get(2) else {
-        eprintln!(
-            "usage: atome-cli uq-ensemble <out_dir> [--precision fast|standard|fine|ultra|extreme] [--replicas N] [--seed S] [--linear-check <scale>]"
-        );
-        return ExitCode::from(2);
+/// Parsed `uq-ensemble` options.
+struct UqOpts {
+    dir: String,
+    prec: SimPrecision,
+    cfg: UqEnsembleConfig,
+    linear_scale: Option<f64>,
+    backend: String,
+    lanes: usize,
+}
+
+const USAGE: &str = "usage: atome-cli uq-ensemble <out_dir> [--precision fast|standard|fine|ultra|extreme] [--replicas N] [--seed S] [--sampling srs|lhs] [--covariance <csv>] [--mode fixed|critical|sweep] [--points N] [--rings R] [--nz NZ] [--backend cpu|cpu-serial|cpu-batched|gpu|gpu-batched] [--lanes 1..64] [--linear-check <scale>]";
+
+fn parse_value<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String> {
+    v.parse::<T>()
+        .map_err(|_| format!("bad value '{v}' for {flag}"))
+}
+
+fn parse_uq_args(args: &[String]) -> Result<UqOpts, String> {
+    let dir = args.get(2).ok_or_else(|| USAGE.to_owned())?.clone();
+    let mut o = UqOpts {
+        dir,
+        prec: SimPrecision::standard(),
+        cfg: UqEnsembleConfig::default_ecco33(),
+        linear_scale: None,
+        backend: "cpu".to_owned(),
+        lanes: 32,
     };
-    let mut prec = SimPrecision::standard();
-    let mut cfg = UqEnsembleConfig::default_ecco33();
-    let mut linear_scale: Option<f64> = None;
+    let mut points = 21_usize;
+    let mut mode = "fixed".to_owned();
     let mut i = 3_usize;
     while i < args.len() {
-        let parsed = match args[i].as_str() {
-            "--replicas" | "--seed" | "--linear-check" => {
-                let flag = args[i].clone();
-                let Some(v) = args.get(i + 1) else {
-                    eprintln!("uq-ensemble: {flag} needs a value");
-                    return ExitCode::from(2);
-                };
-                let ok = match flag.as_str() {
-                    "--replicas" => v.parse().map(|n| cfg.n_replicas = n).is_ok(),
-                    "--seed" => v.parse().map(|s| cfg.seed = s).is_ok(),
-                    _ => v
-                        .parse::<f64>()
-                        .map(|x| linear_scale = Some(x))
-                        .is_ok_and(|()| linear_scale.is_some_and(|x| x > 0.0)),
-                };
-                if !ok {
-                    eprintln!("uq-ensemble: bad value '{v}' for {flag}");
-                    return ExitCode::from(2);
+        let flag = args[i].as_str();
+        let takes_value = matches!(
+            flag,
+            "--replicas"
+                | "--seed"
+                | "--sampling"
+                | "--covariance"
+                | "--mode"
+                | "--points"
+                | "--rings"
+                | "--nz"
+                | "--backend"
+                | "--lanes"
+                | "--linear-check"
+        );
+        if takes_value {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{flag} needs a value"))?;
+            match flag {
+                "--replicas" => o.cfg.n_replicas = parse_value(flag, v)?,
+                "--seed" => o.cfg.seed = parse_value(flag, v)?,
+                "--sampling" => o.cfg.scheme = Scheme::parse(v).map_err(|e| e.to_string())?,
+                "--covariance" => {
+                    let text = fs::read_to_string(v).map_err(|e| format!("{v}: {e}"))?;
+                    let f = CovarianceFactor::from_csv(&text).map_err(|e| e.to_string())?;
+                    if f.len() != o.cfg.params.len() {
+                        return Err(format!(
+                            "covariance of {} parameters, the ensemble has {}",
+                            f.len(),
+                            o.cfg.params.len()
+                        ));
+                    }
+                    o.cfg.covariance = Some(f);
                 }
-                i += 2;
-                Ok(true)
+                "--mode" => v.clone_into(&mut mode),
+                "--points" => points = parse_value(flag, v)?,
+                "--rings" => o.cfg.rings = parse_value(flag, v)?,
+                "--nz" => o.cfg.nz = parse_value(flag, v)?,
+                "--backend" => v.clone_into(&mut o.backend),
+                "--lanes" => {
+                    o.lanes = parse_value(flag, v)?;
+                    if !(1..=64).contains(&o.lanes) {
+                        return Err(format!("--lanes must be in 1..=64, got {}", o.lanes));
+                    }
+                }
+                _ => {
+                    let s: f64 = parse_value(flag, v)?;
+                    if s <= 0.0 || !s.is_finite() {
+                        return Err(format!("--linear-check needs a positive scale, got {s}"));
+                    }
+                    o.linear_scale = Some(s);
+                }
             }
-            _ => parse_precision_flag(args, &mut i, &mut prec),
-        };
-        match parsed {
+            i += 2;
+            continue;
+        }
+        match parse_precision_flag(args, &mut i, &mut o.prec) {
             Ok(true) => {}
-            Ok(false) => {
-                eprintln!("uq-ensemble: unknown flag '{}'", args[i]);
-                return ExitCode::from(2);
-            }
-            Err(msg) => {
-                eprintln!("uq-ensemble option error: {msg}");
-                return ExitCode::from(2);
-            }
+            Ok(false) => return Err(format!("unknown flag '{flag}'\n{USAGE}")),
+            Err(msg) => return Err(msg),
         }
     }
-    if cfg.n_replicas < 2 {
-        eprintln!("uq-ensemble: at least 2 replicas are needed");
-        return ExitCode::from(2);
+    o.cfg.mode = match mode.as_str() {
+        "fixed" => UqMode::Fixed,
+        "critical" => UqMode::Critical,
+        "sweep" => UqMode::Sweep { points },
+        other => return Err(format!("unknown mode '{other}' (fixed, critical or sweep)")),
+    };
+    if o.cfg.n_replicas < 2 || o.cfg.rings < 3 || o.cfg.nz < 2 {
+        return Err("need at least 2 replicas, 3 rings and 2 planes".to_owned());
     }
-    if let Some(scale) = linear_scale {
-        let chk = linear_cross_check(&cfg, &prec, scale)
+    Ok(o)
+}
+
+fn run_on_backend(o: &UqOpts) -> Result<EnsembleRun, String> {
+    match o.backend.as_str() {
+        "cpu" | "cpu-serial" => {
+            let mut cpu = CpuPoints {
+                parallel: o.backend == "cpu",
+            };
+            run_uq_ensemble(&o.cfg, &o.prec, &mut cpu)
+        }
+        "cpu-batched" => {
+            let mut cpu = CpuBatchedPoints { lanes: o.lanes };
+            run_uq_ensemble(&o.cfg, &o.prec, &mut cpu)
+        }
+        #[cfg(feature = "cuda")]
+        "gpu" => {
+            let mut backend = ComputeBackend::Cuda(crate::backend::CudaBackendCtx::init(
+                0,
+                &crate::cuda_cli::ptx_cache_dir_from_opt(None),
+            )?);
+            let mut gpu = GpuPoints {
+                backend: &mut backend,
+            };
+            run_uq_ensemble(&o.cfg, &o.prec, &mut gpu)
+        }
+        #[cfg(feature = "cuda")]
+        "gpu-batched" => {
+            let ctx = crate::backend::CudaBackendCtx::init(
+                0,
+                &crate::cuda_cli::ptx_cache_dir_from_opt(None),
+            )?;
+            let mut gpu = GpuBatchedPoints {
+                ctx: &ctx,
+                lanes: o.lanes,
+            };
+            run_uq_ensemble(&o.cfg, &o.prec, &mut gpu)
+        }
+        other => Err(format!(
+            "backend '{other}' is not available in this build (cpu, cpu-serial, cpu-batched{})",
+            if cfg!(feature = "cuda") {
+                ", gpu, gpu-batched"
+            } else {
+                "; rebuild with --features cuda for gpu"
+            }
+        )),
+    }
+}
+
+/// `atome-cli uq-ensemble <out_dir> [options]` (see [`USAGE`]).
+pub(crate) fn dispatch_uq_ensemble(args: &[String]) -> ExitCode {
+    let o = match parse_uq_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("uq-ensemble: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let dir = o.dir.as_str();
+    if let Some(scale) = o.linear_scale {
+        let chk = linear_cross_check(&o.cfg, &o.prec, scale)
             .and_then(|c| write_linear_check(Path::new(dir), scale, &c).map(|()| c));
         return match chk {
             Ok(c) => {
@@ -690,20 +1219,26 @@ pub(crate) fn dispatch_uq_ensemble(args: &[String]) -> ExitCode {
             }
         };
     }
-    let run = run_uq_ensemble(&cfg, &prec)
-        .and_then(|(reps, s)| write_outputs(Path::new(dir), &cfg, &reps, &s).map(|()| s));
+    let run =
+        run_on_backend(&o).and_then(|r| write_outputs(Path::new(dir), &o.cfg, &r).map(|()| r));
     match run {
-        Ok(s) => {
-            let bound = |b: Option<f64>| b.map_or_else(|| "n/a".to_string(), |v| format!("{v:.6}"));
+        Ok(r) => {
+            let bound = |b: Option<f64>| b.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.6}"));
+            let head = r.summaries.first();
             println!(
-                "uq-ensemble ok: {} replicas, k mean {:.6} std {:.1} pcm, Wilks 95/95 (order {}) [{}, {}] ({:.1}s) -> {dir}",
-                cfg.n_replicas,
-                s.mean_k,
-                s.std_k * 1.0e5,
-                s.wilks_order,
-                bound(s.k_lower),
-                bound(s.k_upper),
-                s.wall_s
+                "uq-ensemble ok: mode {:?}, backend {}, sampling {}, {} replicas in {} batch(es), {}: mean {:.6} std {:.3e}, Wilks 95/95 (order {}) [{}, {}] ({:.2}s) -> {dir}",
+                o.cfg.mode,
+                o.backend,
+                o.cfg.scheme.name(),
+                r.inputs.len(),
+                r.batches,
+                head.map_or("-", |s| s.name.as_str()),
+                head.map_or(f64::NAN, |s| s.moments.mean),
+                head.map_or(f64::NAN, |s| s.moments.std),
+                head.map_or(0, |s| s.wilks.order),
+                bound(head.and_then(|s| s.wilks.lower)),
+                bound(head.and_then(|s| s.wilks.upper)),
+                r.wall_s
             );
             ExitCode::SUCCESS
         }
@@ -718,65 +1253,18 @@ pub(crate) fn dispatch_uq_ensemble(args: &[String]) -> ExitCode {
 mod tests {
     use super::*;
 
-    #[test]
-    fn inverse_normal_cdf_matches_reference_quantiles() {
-        for (p, z) in [
-            (0.5, 0.0),
-            (0.975, 1.959_963_984_540_054),
-            (0.025, -1.959_963_984_540_054),
-            (0.841_344_746_068_542_9, 1.0),
-            (0.001, -3.090_232_306_167_813),
-            (0.999_999, 4.753_424_308_822_899),
-        ] {
-            let got = inverse_normal_cdf(p);
-            assert!(
-                (got - z).abs() <= 1.0e-8 * z.abs().max(1.0),
-                "p {p}: {got} vs {z}"
-            );
+    fn small(mode: UqMode) -> UqEnsembleConfig {
+        UqEnsembleConfig {
+            rings: 3,
+            nz: 4,
+            mode,
+            ..UqEnsembleConfig::default_ecco33()
         }
-    }
-
-    #[test]
-    fn draws_replay_and_fill_every_stratum_once() {
-        let cfg = UqEnsembleConfig::default_ecco33();
-        let u = ensemble_uniforms(&cfg).unwrap();
-        let again = ensemble_uniforms(&cfg).unwrap();
-        for (a, b) in u.iter().zip(&again) {
-            for (x, y) in a.iter().zip(b) {
-                assert_eq!(x.to_bits(), y.to_bits());
-            }
-        }
-        let n = usize_to_f64(cfg.n_replicas);
-        for p in 0..cfg.params.len() {
-            let perm = lhs_permutation(&cfg, p).unwrap();
-            let mut sorted = perm.clone();
-            sorted.sort_unstable();
-            assert_eq!(sorted, (0..cfg.n_replicas).collect::<Vec<_>>());
-            for (r, row) in u.iter().enumerate() {
-                let s = usize_to_f64(perm[r]);
-                assert!(row[p] * n >= s - 1.0e-9 && row[p] * n <= s + 1.0 + 1.0e-9);
-            }
-        }
-        for row in ensemble_multipliers(&cfg).unwrap() {
-            assert!(row.iter().all(|&m| (MULT_LO..=MULT_HI).contains(&m)));
-        }
-        let other = UqEnsembleConfig {
-            seed: cfg.seed + 1,
-            ..cfg
-        };
-        assert_ne!(
-            ensemble_uniforms(&other).unwrap()[0][0].to_bits(),
-            u[0][0].to_bits()
-        );
     }
 
     #[test]
     fn small_perturbation_ensemble_reproduces_the_adjoint_sandwich() {
-        let cfg = UqEnsembleConfig {
-            rings: 3,
-            nz: 4,
-            ..UqEnsembleConfig::default_ecco33()
-        };
+        let cfg = small(UqMode::Fixed);
         let chk = linear_cross_check(&cfg, &SimPrecision::standard(), 1.0e-3).unwrap();
         let ratio = chk.var_nonlinear / chk.var_linear;
         assert!(
@@ -796,29 +1284,109 @@ mod tests {
 
     #[test]
     fn small_ensemble_solves_and_bounds_k() {
-        let cfg = UqEnsembleConfig {
-            rings: 3,
-            nz: 4,
-            ..UqEnsembleConfig::default_ecco33()
-        };
+        let cfg = small(UqMode::Fixed);
         let prec = SimPrecision::standard();
-        let (reps, s) = run_uq_ensemble(&cfg, &prec).unwrap();
-        assert_eq!(reps.len(), 59);
-        assert_eq!(s.wilks_order, 1);
-        let k_min = reps.iter().map(|r| r.keff).fold(f64::INFINITY, f64::min);
-        let k_max = reps.iter().map(|r| r.keff).fold(0.0, f64::max);
-        assert_eq!(s.k_upper, Some(k_max));
-        assert_eq!(s.k_lower, Some(k_min));
-        assert!(s.std_k > 0.0);
+        let run = run_uq_ensemble(&cfg, &prec, &mut CpuPoints { parallel: true }).unwrap();
+        assert_eq!(run.outputs.len(), 59);
+        let k = run.output("k_eff").unwrap();
+        let s = run.summary("k_eff").unwrap();
+        assert_eq!(s.wilks.order, 1);
+        let k_min = k.iter().copied().fold(f64::INFINITY, f64::min);
+        let k_max = k.iter().copied().fold(0.0, f64::max);
+        assert_eq!(s.wilks.upper, Some(k_max));
+        assert_eq!(s.wilks.lower, Some(k_min));
+        assert!(s.moments.std > 0.0);
         // Fuel production drives k up, fuel absorption down.
         assert!(s.spearman[0] > 0.0, "spearman {:?}", s.spearman);
         assert!(s.spearman[1] < 0.0, "spearman {:?}", s.spearman);
-        // A replica replays alone, bit for bit.
-        let mult = ensemble_multipliers(&cfg).unwrap();
-        let alone = UqProblem::new(&cfg)
-            .unwrap()
-            .solve(&mult[17], &prec)
-            .unwrap();
-        assert_eq!(alone.keff.to_bits(), reps[17].keff.to_bits());
+        assert!(run.summary("peak_power").unwrap().moments.mean > 1.0);
+        // A replica replays alone, bit for bit, and the serial loop equals the parallel one.
+        let mult = cfg.design().multipliers().unwrap();
+        let problem = UqProblem::new(&cfg, &prec).unwrap();
+        let alone = problem.solve_cpu(&mult[17], 0.0, None, &prec).unwrap();
+        assert_eq!(alone.k.to_bits(), k[17].to_bits());
+        let serial = run_uq_ensemble(&cfg, &prec, &mut CpuPoints { parallel: false }).unwrap();
+        assert_eq!(serial.outputs, run.outputs);
+    }
+
+    #[test]
+    fn critical_search_trims_every_replica_to_k_one() {
+        let mut cfg = small(UqMode::Critical);
+        cfg.n_replicas = 12;
+        let prec = SimPrecision::standard();
+        let run = run_uq_ensemble(&cfg, &prec, &mut CpuPoints { parallel: true }).unwrap();
+        let z = run.output("rod_insertion").unwrap();
+        for (r, row) in run.outputs.iter().enumerate() {
+            assert!(
+                (row[1] - 1.0).abs() <= 2.0 * SEARCH_TOL_K,
+                "replica {r}: k {}",
+                row[1]
+            );
+            assert!(z[r] > 0.0 && z[r] < 1.0, "replica {r}: insertion {}", z[r]);
+        }
+        // More fuel production needs a deeper bank.
+        let s = run.summary("rod_insertion").unwrap();
+        assert!(s.spearman[0] > 0.5, "spearman {:?}", s.spearman);
+    }
+
+    #[test]
+    fn sweep_is_a_monotone_s_curve() {
+        let cfg = small(UqMode::Sweep { points: 9 });
+        let prec = SimPrecision::standard();
+        let run = run_uq_ensemble(&cfg, &prec, &mut CpuPoints { parallel: true }).unwrap();
+        let rho = run.output("rho_pcm").unwrap();
+        assert_eq!(rho.len(), 9);
+        // The rods-out core is normalized to K_OUT.
+        assert!(
+            ((1.0 / (1.0 - rho[0] * 1.0e-5)) - K_OUT).abs() < 1.0e-9,
+            "{rho:?}"
+        );
+        for w in rho.windows(2) {
+            assert!(w[1] < w[0], "rho must fall with insertion: {rho:?}");
+        }
+        assert!(
+            rho[8] < 0.0,
+            "a fully inserted bank must hold the core subcritical: {rho:?}"
+        );
+    }
+
+    #[test]
+    fn batched_backend_reproduces_the_replica_loop() {
+        let mut cfg = small(UqMode::Fixed);
+        cfg.n_replicas = 9;
+        let prec = SimPrecision::standard();
+        let loop_run = run_uq_ensemble(&cfg, &prec, &mut CpuPoints { parallel: true }).unwrap();
+        let batched = run_uq_ensemble(&cfg, &prec, &mut CpuBatchedPoints { lanes: 4 }).unwrap();
+        assert_eq!(batched.batches, 3);
+        // The batched lanes are the resident driver's solves bit for bit (`m8c_batched`); the CPU
+        // CMFD loop rounds differently on this cell-level core, within 1e-12.
+        let close = |a: &[Vec<f64>], b: &[Vec<f64>], col: usize, tol: f64| {
+            a.iter()
+                .zip(b)
+                .all(|(x, y)| (x[col] - y[col]).abs() <= tol * x[col].abs().max(1.0))
+        };
+        assert!(close(&batched.outputs, &loop_run.outputs, 0, 1.0e-12));
+        assert!(close(&batched.outputs, &loop_run.outputs, 1, 1.0e-10));
+        // The critical search drives warm lanes through the batched driver too.
+        let mut crit = small(UqMode::Critical);
+        crit.n_replicas = 5;
+        let a = run_uq_ensemble(&crit, &prec, &mut CpuPoints { parallel: true }).unwrap();
+        let b = run_uq_ensemble(&crit, &prec, &mut CpuBatchedPoints { lanes: 5 }).unwrap();
+        assert!(
+            close(&a.outputs, &b.outputs, 0, 1.0e-6),
+            "{:?} vs {:?}",
+            a.outputs,
+            b.outputs
+        );
+        assert!(close(&a.outputs, &b.outputs, 1, 2.0e-7));
+    }
+
+    #[test]
+    fn rodded_fractions_fill_from_the_top() {
+        assert_eq!(rodded_fraction(0.0, 3, 4).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(rodded_fraction(1.0, 0, 4).to_bits(), 1.0_f64.to_bits());
+        assert!((rodded_fraction(0.375, 3, 4) - 1.0).abs() < 1.0e-15);
+        assert!((rodded_fraction(0.375, 2, 4) - 0.5).abs() < 1.0e-15);
+        assert!(rodded_fraction(0.375, 1, 4).abs() < 1.0e-15);
     }
 }

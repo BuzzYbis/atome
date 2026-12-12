@@ -47,6 +47,12 @@ use crate::eigen::{EigenConfig, EigenSolution, EigenSolverKind, MultiGroupOperat
 use crate::krylov::{dot, eisenstat_walker_tol, elapsed_ns};
 use crate::sp3::TransportMode;
 
+mod batched;
+pub use batched::{
+    BatchMember, BatchedResidentBackend, HostBatchedBackend, InnerCfg,
+    solve_eigenvalue_cmfd_resident_batched,
+};
+
 /// `1G` restriction of the fine flux onto the aggregation nodes: node flux and collapsed cross
 /// sections (one entry per node) and coarse-face currents `j0` (coarse interior faces, then the
 /// fine boundary faces, which the coarse problem keeps one to one).

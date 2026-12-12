@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
-use atome_cuda::{CMFD_RESIDENT_KERNEL_SRC, KERNEL_SIGS, ParamKind, SP3_BSR_KERNEL_SRC};
+use atome_cuda::{BlockRule, CMFD_RESIDENT_KERNEL_SRC, KERNEL_SIGS, ParamKind, SP3_BSR_KERNEL_SRC};
 use atome_data::{CsrMatrixF64, EigenTol, MacroXsField, SolverErr};
 use atome_kernel::cast::{usize_to_f64, usize_to_u32};
 use atome_mesh::{
@@ -85,27 +85,30 @@ template <class T> static inline T __ldcg(const T* p) { return *p; }
 #include "cmfd_resident.cu"
 #include "sp3_bsr_kernels.cu"
 
-template <class F> static void launch_serial(unsigned grid, unsigned block, F f) {
-    gridDim = {grid, 1, 1};
+template <class F> static void launch_serial(unsigned grid, unsigned grid_y, unsigned block, F f) {
+    gridDim = {grid, grid_y, 1};
     blockDim = {block, 1, 1};
-    for (unsigned b = 0; b < grid; ++b) {
-        blockIdx = {b, 0, 0};
-        for (unsigned t = 0; t < block; ++t) {
-            threadIdx = {t, 0, 0};
-            f();
+    for (unsigned by = 0; by < grid_y; ++by) {
+        for (unsigned b = 0; b < grid; ++b) {
+            blockIdx = {b, by, 0};
+            for (unsigned t = 0; t < block; ++t) {
+                threadIdx = {t, 0, 0};
+                f();
+            }
         }
     }
 }
 
 // One OS thread per CUDA thread of a block, reused across blocks; __syncthreads is a barrier.
-template <class F> static void launch_pool(unsigned grid, unsigned block, F f) {
-    gridDim = {grid, 1, 1};
+template <class F> static void launch_pool(unsigned grid, unsigned grid_y, unsigned block, F f) {
+    gridDim = {grid, grid_y, 1};
     blockDim = {block, 1, 1};
     std::barrier<> bar(static_cast<std::ptrdiff_t>(block));
     std::barrier<> start(static_cast<std::ptrdiff_t>(block) + 1);
     std::barrier<> done(static_cast<std::ptrdiff_t>(block) + 1);
     g_bar = &bar;
     unsigned cur = 0;
+    unsigned cur_y = 0;
     bool quit = false;
     std::vector<std::thread> ts;
     for (unsigned t = 0; t < block; ++t) {
@@ -114,16 +117,19 @@ template <class F> static void launch_pool(unsigned grid, unsigned block, F f) {
             for (;;) {
                 start.arrive_and_wait();
                 if (quit) return;
-                blockIdx = {cur, 0, 0};
+                blockIdx = {cur, cur_y, 0};
                 f();
                 done.arrive_and_wait();
             }
         });
     }
-    for (unsigned b = 0; b < grid; ++b) {
-        cur = b;
-        start.arrive_and_wait();
-        done.arrive_and_wait();
+    for (unsigned by = 0; by < grid_y; ++by) {
+        for (unsigned b = 0; b < grid; ++b) {
+            cur = b;
+            cur_y = by;
+            start.arrive_and_wait();
+            done.arrive_and_wait();
+        }
     }
     quit = true;
     start.arrive_and_wait();
@@ -132,10 +138,16 @@ template <class F> static void launch_pool(unsigned grid, unsigned block, F f) {
 }
 
 struct Arg { int32_t i = 0; long long l = 0; double d = 0.0; void* p = nullptr; };
-struct Buf { std::vector<double> f; std::vector<int32_t> i; std::vector<float> s; bool is_i = false; bool is_s = false; };
+struct Buf { std::vector<double> f; std::vector<int32_t> i; std::vector<float> s; std::vector<long long> l; bool is_i = false; bool is_s = false; bool is_l = false; };
 static std::vector<Buf> bufs;
 
-static void dispatch(const std::string& name, unsigned grid, unsigned block, const std::vector<Arg>& a);
+static void dispatch(const std::string& name, unsigned grid, unsigned grid_y, unsigned block, const std::vector<Arg>& a);
+static void* buf_ptr(Buf& b) {
+    if (b.is_i) return static_cast<void*>(b.i.data());
+    if (b.is_s) return static_cast<void*>(b.s.data());
+    if (b.is_l) return static_cast<void*>(b.l.data());
+    return static_cast<void*>(b.f.data());
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
@@ -160,9 +172,32 @@ int main(int argc, char** argv) {
                 else f.read(reinterpret_cast<char*>(b.f.data()), static_cast<std::streamsize>(n * 8));
                 if (!f) { fprintf(stderr, "short buffer file %s\n", path.c_str()); return 3; }
             }
+        } else if (op == "copy") {
+            // copy <dst> <dst_off> <src> <src_off> <n>: f64 elements.
+            size_t d, doff, sidx, soff, n;
+            in >> d >> doff >> sidx >> soff >> n;
+            std::memcpy(bufs[d].f.data() + doff, bufs[sidx].f.data() + soff, n * sizeof(double));
+        } else if (op == "ptrs") {
+            // ptrs <id> <buf ids...>: a long long table of the listed buffers' addresses.
+            size_t id; in >> id;
+            if (bufs.size() <= id) bufs.resize(id + 1);
+            std::vector<long long> table;
+            size_t src;
+            while (in >> src) table.push_back(reinterpret_cast<long long>(buf_ptr(bufs[src])));
+            Buf& b = bufs[id];
+            b.is_l = true;
+            b.l = table;
         } else if (op == "launch") {
-            std::string name; unsigned grid, block;
-            in >> name >> grid >> block;
+            std::string name, grid_s; unsigned block;
+            in >> name >> grid_s >> block;
+            unsigned grid = 0, grid_y = 1;
+            size_t xpos = grid_s.find('x');
+            if (xpos == std::string::npos) {
+                grid = static_cast<unsigned>(std::stoul(grid_s));
+            } else {
+                grid = static_cast<unsigned>(std::stoul(grid_s.substr(0, xpos)));
+                grid_y = static_cast<unsigned>(std::stoul(grid_s.substr(xpos + 1)));
+            }
             std::vector<Arg> args;
             std::string tok;
             while (in >> tok) {
@@ -172,15 +207,10 @@ int main(int argc, char** argv) {
                 if (k == 'i') a.i = static_cast<int32_t>(std::stol(v));
                 else if (k == 'l') a.l = std::stoll(v);
                 else if (k == 'd') { uint64_t bits = std::stoull(v, nullptr, 16); std::memcpy(&a.d, &bits, 8); }
-                else if (k == 'b') {
-                    Buf& b = bufs[std::stoul(v)];
-                    a.p = b.is_i ? static_cast<void*>(b.i.data())
-                        : b.is_s ? static_cast<void*>(b.s.data())
-                                 : static_cast<void*>(b.f.data());
-                }
+                else if (k == 'b') a.p = buf_ptr(bufs[std::stoul(v)]);
                 args.push_back(a);
             }
-            dispatch(name, grid, block, args);
+            dispatch(name, grid, grid_y, block, args);
         } else if (op == "dump") {
             size_t id; std::string path;
             in >> id >> path;
@@ -243,7 +273,7 @@ const EMULATED: [(&str, &str); 2] = [
 /// Generated dispatcher over every kernel of the [`EMULATED`] modules in `KERNEL_SIGS`.
 fn dispatcher() -> String {
     let mut out = String::from(
-        "static void dispatch(const std::string& name, unsigned grid, unsigned block, const std::vector<Arg>& a) {\n",
+        "static void dispatch(const std::string& name, unsigned grid, unsigned grid_y, unsigned block, const std::vector<Arg>& a) {\n",
     );
     for sig in KERNEL_SIGS {
         let Some(&(_, src)) = EMULATED.iter().find(|(m, _)| *m == sig.module) else {
@@ -255,7 +285,10 @@ fn dispatcher() -> String {
             .enumerate()
             .map(|(k, &kind)| cxx_arg(kind, k))
             .collect();
-        let launcher = if kernel_body(src, sig.name).contains("__syncthreads") {
+        // Block-tree reductions (their barriers may sit in shared device helpers) run on the pool.
+        let launcher = if sig.block == BlockRule::Exact(256)
+            || kernel_body(src, sig.name).contains("__syncthreads")
+        {
             "launch_pool"
         } else {
             "launch_serial"
@@ -263,7 +296,7 @@ fn dispatcher() -> String {
         writeln!(
             out,
             "    if (name == \"{n}\") {{ if (a.size() != {c}) {{ fprintf(stderr, \"{n}: argc\\n\"); exit(4); }} \
-             {launcher}(grid, block, [&] {{ {n}({args}); }}); return; }}",
+             {launcher}(grid, grid_y, block, [&] {{ {n}({args}); }}); return; }}",
             n = sig.name,
             c = sig.params.len(),
             args = args.join(", ")
@@ -418,6 +451,21 @@ impl Script {
         id
     }
 
+    /// Copies `n` doubles from `src[src_off..]` to `dst[dst_off..]`.
+    fn copy(&mut self, dst: usize, dst_off: usize, src: usize, src_off: usize, n: usize) {
+        self.lines
+            .push(format!("copy {dst} {dst_off} {src} {src_off} {n}"));
+    }
+
+    /// A table of the device (here host) addresses of buffers `ids`, as `const long long*`.
+    fn ptrs(&mut self, ids: &[usize]) -> usize {
+        let id = self.bufs;
+        self.bufs += 1;
+        let list: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        self.lines.push(format!("ptrs {id} {}", list.join(" ")));
+        id
+    }
+
     fn zeros(&mut self, n: usize) -> usize {
         let id = self.bufs;
         self.bufs += 1;
@@ -426,7 +474,16 @@ impl Script {
     }
 
     fn launch(&mut self, name: &str, grid: usize, block: usize, args: &[Arg]) {
-        let mut l = format!("launch {name} {grid} {block}");
+        self.launch_2d(name, (grid, 1), block, args);
+    }
+
+    /// A launch on a `grid.0 x grid.1` grid (`blockIdx.y` = lane for the lane-batched kernels).
+    fn launch_2d(&mut self, name: &str, grid: (usize, usize), block: usize, args: &[Arg]) {
+        let mut l = if grid.1 == 1 {
+            format!("launch {name} {} {block}", grid.0)
+        } else {
+            format!("launch {name} {}x{} {block}", grid.0, grid.1)
+        };
         for a in args {
             match a {
                 Arg::I(v) => write!(l, " i{v}").unwrap(),
@@ -1766,6 +1823,259 @@ fn emulated_fused_pcg_matches_five_launch_sequence_bitwise() {
             pcg_grid(n),
             sc[6],
             t1.elapsed().as_secs_f64()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lane-batched PCG kernels against single-lane runs
+// ---------------------------------------------------------------------------------------------
+
+/// The BSR matrix of `base` with `shift` added to the diagonal entries of its diagonal blocks
+/// (still SPD), for lanes with distinct operators on one pattern.
+fn shifted(base: &atome_data::Bsr2x2MatrixF64, shift: f64) -> atome_data::Bsr2x2MatrixF64 {
+    let mut m = base.clone();
+    for row in 0..usize::try_from(m.n_cells).unwrap() {
+        let (a, b) = (
+            usize::try_from(m.indptr[row]).unwrap(),
+            usize::try_from(m.indptr[row + 1]).unwrap(),
+        );
+        for k in a..b {
+            if usize::try_from(m.indices[k]).unwrap() == row {
+                m.blocks[k][0] += shift;
+                m.blocks[k][3] += shift;
+            }
+        }
+    }
+    m
+}
+
+/// `iters` lane-batched PCG iterations of every lane (device tolerance, warm starts), each lane
+/// first initialized by the single-lane kernels; `lane_on[l] == 0` keeps lane `l` out. Dumps
+/// every lane's iterates (`x{l}`, ...) and its slot of the batch scalars (`scalars{l}`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one emulated lane-batched PCG run and its options"
+)]
+fn run_pcg_lanes(
+    emu: &Emu,
+    label: &str,
+    bsrs: &[atome_data::Bsr2x2MatrixF64],
+    bs: &[Vec<f64>],
+    x0s: &[Vec<f64>],
+    tol: f64,
+    iters: usize,
+    lane_on: &[i32],
+) -> HashMap<String, Vec<f64>> {
+    let lanes = bsrs.len();
+    let n = usize::try_from(bsrs[0].n_cells).unwrap();
+    let ndof = 2 * n;
+    let to_i32 = |v: &[u32]| -> Vec<i32> { v.iter().map(|&u| i32::try_from(u).unwrap()).collect() };
+    let mut sc = Script::new(&format!("lanes_{label}"));
+    let rp = sc.i32s(emu, &to_i32(&bsrs[0].indptr));
+    let ci = sc.i32s(emu, &to_i32(&bsrs[0].indices));
+    let rg = pcg_grid(n);
+    let part_stride = 2 * 512;
+    let (nc, nd) = (Arg::I(i32_of(n)), Arg::I(i32_of(ndof)));
+    let batch_scalars = sc.zeros(8 * lanes);
+    let batch_part = sc.zeros(part_stride * lanes);
+    let tickets = sc.i32s(emu, &vec![0; lanes]);
+    let on = sc.i32s(emu, lane_on);
+    let mut ids: Vec<[usize; 7]> = Vec::with_capacity(lanes);
+    for l in 0..lanes {
+        let vals: Vec<f64> = bsrs[l].blocks.iter().flatten().copied().collect();
+        let bv = sc.f64s(emu, &vals);
+        let inv = sc.f32s(emu, &vec![0.0_f32; 4 * n]);
+        let bb = sc.f64s(emu, &bs[l]);
+        let x = sc.f64s(emu, &x0s[l]);
+        let r = sc.f64s(emu, &x0s[l]);
+        let (z, p, ap) = (sc.zeros(ndof), sc.zeros(ndof), sc.zeros(ndof));
+        let part = sc.zeros(3 * 512);
+        let scalars = sc.zeros(8);
+        sc.launch(
+            "sp3_extract_diag_inv_f32",
+            grid(n),
+            256,
+            &[nc, Arg::B(rp), Arg::B(ci), Arg::B(bv), Arg::B(inv)],
+        );
+        sc.launch(
+            "sp3_pcg_init_res_precond_f32_f64",
+            rg,
+            256,
+            &[
+                nc,
+                Arg::I(0),
+                Arg::B(rp),
+                Arg::B(ci),
+                Arg::B(bv),
+                Arg::B(inv),
+                Arg::B(bb),
+                Arg::B(x),
+                Arg::B(r),
+                Arg::B(z),
+                Arg::B(p),
+                Arg::B(part),
+            ],
+        );
+        sc.launch(
+            "sp3_pcg_init_scalars_tol_f64",
+            1,
+            256,
+            &[
+                Arg::I(i32_of(rg)),
+                Arg::D(tol),
+                Arg::B(part),
+                Arg::B(scalars),
+            ],
+        );
+        sc.copy(batch_scalars, 8 * l, scalars, 0, 8);
+        ids.push([bv, inv, x, r, z, p, ap]);
+    }
+    let table = |sc: &mut Script, k: usize| -> usize {
+        let v: Vec<usize> = ids.iter().map(|i| i[k]).collect();
+        sc.ptrs(&v)
+    };
+    let (t_vals, t_inv, t_x, t_r, t_z, t_p, t_ap) = (
+        table(&mut sc, 0),
+        table(&mut sc, 1),
+        table(&mut sc, 2),
+        table(&mut sc, 3),
+        table(&mut sc, 4),
+        table(&mut sc, 5),
+        table(&mut sc, 6),
+    );
+    for _ in 0..iters {
+        sc.launch_2d(
+            "sp3_bsr2x2_spmv_dot_alpha_lanes_f64",
+            (rg, lanes),
+            256,
+            &[
+                nc,
+                Arg::I(i32_of(part_stride)),
+                Arg::B(rp),
+                Arg::B(ci),
+                Arg::B(t_vals),
+                Arg::B(t_p),
+                Arg::B(t_ap),
+                Arg::B(on),
+                Arg::B(batch_scalars),
+                Arg::B(batch_part),
+                Arg::B(tickets),
+            ],
+        );
+        sc.launch_2d(
+            "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64",
+            (rg, lanes),
+            256,
+            &[
+                nc,
+                Arg::I(i32_of(part_stride)),
+                Arg::B(t_inv),
+                Arg::B(t_p),
+                Arg::B(t_ap),
+                Arg::B(t_x),
+                Arg::B(t_r),
+                Arg::B(t_z),
+                Arg::B(on),
+                Arg::B(batch_scalars),
+                Arg::B(batch_part),
+                Arg::B(tickets),
+            ],
+        );
+        sc.launch_2d(
+            "sp3_pcg_update_p_lanes_f64",
+            (grid(ndof), lanes),
+            256,
+            &[
+                nd,
+                Arg::B(t_z),
+                Arg::B(t_p),
+                Arg::B(on),
+                Arg::B(batch_scalars),
+            ],
+        );
+    }
+    for (l, i) in ids.iter().enumerate() {
+        for (key, id) in [
+            ("x", i[2]),
+            ("r", i[3]),
+            ("z", i[4]),
+            ("p", i[5]),
+            ("ap", i[6]),
+        ] {
+            sc.dump(emu, &format!("{key}{l}"), id);
+        }
+    }
+    sc.dump(emu, "batch_scalars", batch_scalars);
+    let mut out = sc.run(emu);
+    let all = out.remove("batch_scalars").unwrap();
+    for l in 0..lanes {
+        out.insert(format!("scalars{l}"), all[8 * l..8 * l + 8].to_vec());
+    }
+    out
+}
+
+/// The lane-batched PCG kernels reproduce, lane by lane, the single-lane fused kernels bit for
+/// bit on lanes with distinct matrices and right-hand sides, and leave a disabled lane alone.
+#[test]
+fn emulated_lane_batched_pcg_matches_single_lanes_bitwise() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    let (_, _, op, _) = core(false, 4, 1, 6, 2);
+    let base = op.within_group_sp3_bsr(1).unwrap();
+    let n = usize::try_from(base.n_cells).unwrap();
+    let bsrs: Vec<_> = [0.0, 0.002, 0.005]
+        .iter()
+        .map(|&d| shifted(base, d))
+        .collect();
+    let mut rng = Lcg(4242);
+    let bs: Vec<Vec<f64>> = (0..3)
+        .map(|_| (0..2 * n).map(|_| 0.2 + rng.next()).collect())
+        .collect();
+    let x0s: Vec<Vec<f64>> = (0..3)
+        .map(|_| (0..2 * n).map(|_| 0.5 * rng.next()).collect())
+        .collect();
+    let (tol, iters) = (1.0e-2, 22);
+    let lanes = run_pcg_lanes(emu, "all", &bsrs, &bs, &x0s, tol, iters, &[1, 1, 1]);
+    for l in 0..3 {
+        let single = run_pcg(
+            emu,
+            &format!("lane{l}"),
+            &bsrs[l],
+            &bs[l],
+            &x0s[l],
+            Some(tol),
+            iters,
+            true,
+        );
+        for key in ["x", "r", "z", "p", "ap", "scalars"] {
+            assert_bits(
+                &format!("lane {l} {key}"),
+                &lanes[&format!("{key}{l}")],
+                &single[key],
+            );
+        }
+        eprintln!(
+            "[emu] lane-batched PCG lane {l}: {} iterations active of {iters}, bit-identical to the single lane",
+            single["scalars"][6]
+        );
+    }
+    // A disabled lane keeps its post-initialization state (no iteration counted).
+    let masked = run_pcg_lanes(emu, "masked", &bsrs, &bs, &x0s, tol, iters, &[1, 0, 1]);
+    let fresh = run_pcg_lanes(emu, "fresh", &bsrs, &bs, &x0s, tol, 0, &[1, 1, 1]);
+    for key in ["x", "r", "z", "p", "scalars"] {
+        assert_bits(
+            &format!("masked lane {key}"),
+            &masked[&format!("{key}1")],
+            &fresh[&format!("{key}1")],
+        );
+    }
+    for key in ["x", "scalars"] {
+        assert_bits(
+            &format!("lane 0 with lane 1 off {key}"),
+            &masked[&format!("{key}0")],
+            &lanes[&format!("{key}0")],
         );
     }
 }

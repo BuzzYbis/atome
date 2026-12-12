@@ -78,7 +78,9 @@ pub struct KernelSig {
     pub params: &'static [ParamKind],
 }
 
-use ParamKind::{ConstF32, ConstF64, ConstI8, ConstI32, F64, I32, I64, MutF32, MutF64, MutI32};
+use ParamKind::{
+    ConstF32, ConstF64, ConstI8, ConstI32, ConstI64, F64, I32, I64, MutF32, MutF64, MutI32,
+};
 
 /// Signatures of every embedded kernel (verified against the sources by a unit test).
 #[rustfmt::skip]
@@ -108,6 +110,9 @@ pub const KERNEL_SIGS: &[KernelSig] = &[
     KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_finalize_beta_devtol_f64", block: BlockRule::Exact(256), params: &[I32, ConstF64, MutF64] },
     KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_dot_alpha_f64", block: BlockRule::Exact(256), params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutI32] },
     KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_beta_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, F64, ConstF32, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_dot_alpha_lanes_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI32, ConstI32, ConstI64, ConstI64, ConstI64, ConstI32, MutF64, MutF64, MutI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI32, MutF64, MutF64, MutI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_update_p_lanes_f64", block: BlockRule::Any, params: &[I32, ConstI64, ConstI64, ConstI32, ConstF64] },
     KernelSig { module: "cram16_batched", name: "cram16_batched_ipf_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstI32, ConstI32, ConstF64, ConstF64, I32, I32, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
     KernelSig { module: "subchannel_th", name: "subchannel_axial_march_block_f64", block: BlockRule::Pow2AtMost(256), params: &[I32, I32, I32, F64, F64, F64, F64, I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstI8, ConstI32, ConstI32, ConstF64, I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, I32, I32, I32, F64, MutF64, MutF64, MutF64] },
     KernelSig { module: "subchannel_th", name: "subchannel_pin_tdma_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, I32, I32, F64, F64, F64, F64, F64, F64, F64, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64] },
@@ -185,6 +190,7 @@ fn c_param_type(decl: &str) -> String {
 /// Returns a message naming the kernel and type when a parameter type is not a [`ParamKind`].
 pub fn parse_cu_signatures(src: &str) -> Result<Vec<(String, Vec<ParamKind>, BlockRule)>, String> {
     const MARK: &str = "extern \"C\" __global__ void ";
+    let helpers = device_helper_bodies(src);
     let mut out = Vec::new();
     let mut rest = src;
     while let Some(pos) = rest.find(MARK) {
@@ -209,7 +215,13 @@ pub fn parse_cu_signatures(src: &str) -> Result<Vec<(String, Vec<ParamKind>, Blo
         let body_end = after[body_start..]
             .find(MARK)
             .map_or(after.len(), |e| body_start + e);
-        let body = &after[body_start..body_end];
+        // A kernel inherits the reduction trees of the `__device__` helpers it calls.
+        let mut body = after[body_start..body_end].to_owned();
+        for (helper, helper_body) in &helpers {
+            if body.contains(&format!("{helper}(")) {
+                body.push_str(helper_body);
+            }
+        }
         let has256 = body.contains("[256];");
         let block = if has256 && body.contains("for (int s = 128;") {
             BlockRule::Exact(256)
@@ -222,6 +234,42 @@ pub fn parse_cu_signatures(src: &str) -> Result<Vec<(String, Vec<ParamKind>, Blo
         rest = &after[close..];
     }
     Ok(out)
+}
+
+/// `(name, body)` of every `__device__ __forceinline__ void` helper of `src` (body from its
+/// opening brace to the matching closing one).
+fn device_helper_bodies(src: &str) -> Vec<(String, String)> {
+    const HELPER: &str = "__device__ __forceinline__ void ";
+    let mut out = Vec::new();
+    let mut rest = src;
+    while let Some(pos) = rest.find(HELPER) {
+        let after = &rest[pos + HELPER.len()..];
+        let Some(open_paren) = after.find('(') else {
+            break;
+        };
+        let name = after[..open_paren].trim().to_owned();
+        let Some(open) = after.find('{') else {
+            break;
+        };
+        let mut depth = 0_i32;
+        let mut end = after.len();
+        for (off, ch) in after[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + off + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push((name, after[open..end].to_owned()));
+        rest = &after[end..];
+    }
+    out
 }
 
 /// One pushed argument's requirement violated before launch.

@@ -1872,3 +1872,108 @@ The test `small_perturbation_ensemble_reproduces_the_adjoint_sandwich` (37-hex c
 - Phase 1 on the GPU (one device session per replica) on Colab.
 - The Phase 2 batched kernels with emulation tests, and the per-replica parity gate against Phase 1.
 - The `atome-uq` crate, once a new workspace member (a `Cargo.lock` change) is approved.
+
+## 21. M8c: the Ensemble Engine (`atome-uq`), Phase 1 on the GPU, the Batched Phase 2
+
+This pass takes M8c past its start (§20). The ensemble engine becomes its own crate, the operational modes (critical search, parametric sweep, correlated sampling) arrive, Phase 1 runs on the GPU, and the Phase 2 batched engine exists end to end: a lockstep batched CMFD driver, its CPU reference, and a device backend whose within-group PCG advances all replicas in one launch per step. The `RZ` depletion solve also moves to the device by default.
+
+### 21.1 Depletion on the device by default
+
+`ComputeBackend::solve_eigen_rz` now takes the resident device solve on CUDA (`ATOME_GPU_RZ=0` keeps CUDA runs on the CPU). Measured on the G4 at the `extreme` tier with §19.11's fixes:
+
+| Stage | Device | CPU |
+| :--- | ---: | ---: |
+| `deplete_demo` (`200 x 200`, 360 steps) | **57.8 s** | 75.1 s |
+| OECD burnup (`140 x 140`) | 60.6 s | **54.2 s** |
+| Full report | **333.7 s** | 340.8 s |
+
+The device wins on the largest mesh and loses 12 % on the OECD burnup; the report as a whole is 7 s faster.
+
+### 21.2 The `atome-uq` crate
+
+A new workspace member (it depends only on `atome-kernel` and `rayon`; `Cargo.lock` gains its own entry and no external package). It holds everything of M8c that does not depend on the physics:
+
+- **`sampling`.** Replayable draws from `C19`'s streams, turned into standard normals (Acklam) and strictly positive clamped multipliers.
+  - **Simple random sampling is now the default.** Wilks' 95/95 theorem assumes independent, identically distributed runs; Latin-hypercube order statistics are not covered by it. The Latin hypercube stays available (`--sampling lhs`) for means and rank sensitivities.
+- **`covariance`.** The Service B side of `/uq/covariances/`: a relative covariance matrix is symmetrized, clipped to the nearest PSD matrix (cyclic Jacobi, negative eigenvalues set to zero, the Frobenius change reported), split into standard deviations and a correlation matrix, and factored (semi-definite Cholesky). Replica normals become `L z`. Input is a CSV matrix for now (`--covariance`).
+- **`stats`.** Moments, one-sided 95/95 Wilks bounds (`C20`), Spearman ranks, and pointwise fan-chart envelopes of time series.
+- **`ensemble`.** The runner over a `BatchSolver` (the CPU replica loop, the GPU sessions and the batched engines all implement it), in replica order, with CSV outputs.
+- **`search`.** Brent's method as a steppable state machine, so a whole batch advances one solve per round.
+
+Tests: 16 (normal quantiles, replay, strata, PSD clipping, correlated sample covariance, Wilks orders, Spearman signs, fan charts, batching order, Brent on curved and lockstep problems).
+
+### 21.3 `uq-ensemble` modes
+
+`atome-cli uq-ensemble <dir> [--mode fixed|critical|sweep] [--sampling srs|lhs] [--covariance <csv>] [--backend cpu|cpu-serial|cpu-batched|gpu|gpu-batched] [--lanes N]` on the synthetic ECCO-33 `Hex1` core:
+
+- **Fixed configuration** (rods out, as in §20): `k`, power peaking, cycles.
+- **Operational critical search.** The core gets a control bank: every assembly of the ring inside the outermost fuel ring, travelling over the fissile height (a synthetic `B4C` with absorption rising from 0.01 to 0.05 cm⁻¹ towards low energies). The rods-out core is normalized to `k = 1.08` by scaling every production (exact, since `k` is the eigenvalue of `M⁻¹F`). Each replica trims its bank to `k = 1` with its own Brent search; the searches advance in lockstep, one batched solve per round, warm-started from the previous point.
+- **Parametric sweep.** An S-curve of the bank, every point a replica of one batch (`uq_scurve.csv` and `.svg`).
+- **First attempt, fixed.** The first absorber was nearly black (0.06–0.31 cm⁻¹ added to Σa and Σt): in diffusion theory a fully rodded cell then shields itself, so a half-rodded plane absorbed more than a fully rodded one and the S-curve came out non-monotone. The CMFD and the exact Wielandt solve agreed to every digit, which located the fault in the model, not the solver.
+
+M2, CPU, the default 546-cell core (gates idle):
+
+| Mode | Replicas | `cpu` (parallel) | `cpu-serial` | `cpu-batched` | Result |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Fixed | 59 | 0.82 s | 1.9–2.3 s | 2.3 s | `k` = 1.90172 ± 3,455 pcm, Wilks [1.82891, 1.99937]; peaking 5.274 ± 0.004 |
+| Critical | 59 | 7.6–9.9 s | — | 19.8–20.5 s | insertion 0.4998 ± 0.0673, Wilks [0.2845, 0.6335], every `k` = 1 ± 2.3e-8; Spearman: fuel production +0.78, fuel absorption −0.52 |
+| Sweep | 21 | 0.29 s | — | 0.8 s | S-curve from +7,407 pcm (out) through +2,131 pcm (half) to −11,992 pcm (in); peaking 5.27 → 15.6 |
+
+- The three backends give the same summaries to every printed digit (the batched lanes are the resident driver's solves, §21.4).
+- `cpu-batched` runs its host lanes one after another, so it costs what the serial loop costs: it is the reference of the device lanes, not a CPU speedup. On the CPU the parallel loop is the fast path.
+- The fixed-mode numbers differ from §20.2's (1.904143 ± 3,240 pcm) because the default sampling is now simple random instead of the Latin hypercube.
+
+### 21.4 Phase 2: the batched engine
+
+- **The driver** (`atome_neutronics::solve_eigenvalue_cmfd_resident_batched`). `B` replicas of one mesh in lockstep: every lane keeps its own cycle state, aggregation and CPU node solve; the backend does the fine-level work of all active lanes at once (one restriction, prolongation, sweep and delta call per cycle, with an active-lane mask). Converged lanes leave the batch with their flux; stalled lanes finish with the CPU Wielandt fallback.
+  - The per-lane decisions are the single-lane cycle's, operation for operation. With `HostBatchedBackend` (one host resident backend per lane), every lane reproduces its independent single-lane solve **bit for bit**: `k`, flux, residual, cycles and sweeps, for 10 lanes on two `RZ` meshes, cold and warm (`tests/m8c_batched.rs`).
+- **The device backend** (`atome_cuda::GpuBatchedResidentCmfd`). One single-lane resident backend per lane, each with its own session cache. The fine sweep, where the time goes, runs batched: per group, every lane's within-group PCG advances in **three launches per iteration for the whole batch** (`sp3_*_lanes_*`, lane = `blockIdx.y`, buffers addressed through device pointer tables), and one blocking read per PCG batch returns every lane's state.
+  - The batched kernels and the single-lane fused kernels share their bodies (`__device__` helpers), so each lane's iterates are its single-lane iterates bit for bit (`emulated_lane_batched_pcg_matches_single_lanes_bitwise`, three lanes with distinct matrices; a disabled lane stays untouched).
+  - Restriction, prolongation, deltas, residuals and start-up are each lane's own single-lane calls for now.
+  - `ATOME_GPU_BATCHED_PCG=0` runs the sweeps lane by lane (same results).
+  - **Memory plan.** `gpu-batched` caps its lanes to what fits in 80 % of the device's free memory (a per-lane estimate of the resident vectors, PCG workspace and operator).
+- **Layout, a deviation from the design note.** The lanes keep the single-lane layout and are addressed through pointer tables, rather than the `[group][cell][comp][replica]` layout of `C21`. This reuses the verified single-lane kernels and buffers (bit-for-bit parity by construction), and the shared pattern (row pointers, column indices) stays resident in L2 across lanes. The replica-innermost layout remains available if measurements show the index traffic matters.
+- **CLI.** `--backend cpu-batched` (the host reference) and `--backend gpu-batched`. On the cell-level hex core, the batched lanes (resident driver) and the CPU-loop backend (CPU CMFD driver) agree within 1e-12; the two drivers round differently there.
+
+### 21.5 `C21` extended
+
+`C21` asked for the batch stride arithmetic and the active-replica mask bounds. The second half is now proved: `lane_slot` (`[lane][width]` arrays), `table_slot` (`[table][lane]` pointer tables) and `lane_mask` (one `0`/`1` flag per lane, `1` exactly for the active lanes), each for at most 64 lanes. The device batched backend computes every batch offset and its lane mask through them.
+
+- Creusot: `make creusot-prove` reports **`Proved (227 files)`** (224 before).
+- Kani: `check_c21_lane_slots_stay_in_range` verifies (80 harnesses in `atome-kernel`, 82 in all).
+
+### 21.6 Not done yet
+
+- **Transient BEPU** (59 coupled 100 s transients, fan charts): the fan-chart statistics exist, but the transient leg writes its outputs inside its time loop and needs splitting before replicas can run it.
+- **Coupled Tier 2b steady-state BEPU** (TH closure multipliers `k_MOX`, `h_gap`, `f_b`, `Nu`).
+- **The Superphénix 33G S-curve as one batch** and the M8c time targets (5 s, 60 s, 5 min on the RTX PRO 6000).
+- **Batched device restriction, prolongation, deltas and coarse solves.**
+- **Service A's covariance writer** (`MF=31/33/35` → `/uq/covariances/`) and the bundle reader: no `JEFF-3.3` covariance data is available here; the CSV input covers the Service B side.
+
+### 21.7 Verification (macOS, no GPU)
+
+- `fmt-check`, `clippy`, `portable-check`, `cuda-check`, `test-b` (**257 passed**, 7 ignored) and the `atome-cuda` tests (24 plus 6 emulation).
+- `make creusot-prove`: **`Proved (227 files)`**; `make kani`: **80/80** in `atome-kernel` and **2/2** in `atome-data`.
+- New tests:
+  - `atome-uq`: 16;
+  - `atome-neutronics`: `batched_lanes_reproduce_their_single_lane_solves_bit_for_bit`, `empty_and_mismatched_batches`;
+  - `atome-cli`: the critical search, the S-curve, batched against the loop, the rodded fractions;
+  - `atome-kernel`: `lane_batched_slots_and_masks_stay_in_range` and the Kani harness above;
+  - `atome-cuda`: `emulated_lane_batched_pcg_matches_single_lanes_bitwise` and the GPU test `gpu_batched_lanes_match_single_lane_device_solves`.
+- The emulation suite now takes about 60 s (40 s of it the two PCG bit-for-bit tests).
+
+### 21.8 To measure on Colab (`g4`)
+
+Commit first, then:
+
+```sh
+make cuda-test-gpu                                  # includes gpu_batched_lanes_match_single_lane_device_solves
+make uq-ensemble-gpu UQ_BACKEND=gpu                 # Phase 1: one device session, replicas in turn
+make uq-ensemble-gpu UQ_BACKEND=gpu-batched         # Phase 2: lane-batched PCG, up to UQ_LANES=32 lanes
+make uq-ensemble-gpu UQ_MODE=critical               # operational critical search, batched rounds
+make uq-ensemble-gpu UQ_MODE=sweep                  # 21-point S-curve as one batch
+```
+
+Results go to `$(OUT_DIR)/uq_<mode>_<backend>`; `make uq-ensemble UQ_MODE=...` runs the same ensembles on the CPU.
+
+The GPU test logs, for six `RZ` lanes, whether each lane is bit-identical to its single-lane device solve, and the batched time against one by one.
