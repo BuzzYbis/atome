@@ -358,15 +358,15 @@ bootstrap: ## Run Linux x86_64 Blackwell bootstrap script (optional BOOTSTRAP_FL
 
 COLAB_MODE ?= full
 
-colab-dry-run: ## Preview one-shot Colab GPU runner script (GPU_SLOT=t4|l4|a100|g4|h100 GPU_PRECISION=ultra COLAB_MODE=full|m8b-only|gpu)
+colab-dry-run: ## Preview one-shot Colab runner script (GPU_SLOT=t4|l4|a100|g4|h100|cpu GPU_PRECISION=ultra COLAB_MODE=full|m8b-only|gpu|jeff)
 	"$(ROOT_DIR)/scripts/colab" "$(GPU_SLOT)" --precision "$(GPU_PRECISION)" --mode "$(COLAB_MODE)" --dry-run
 
 colab-jeff33-dry-run: ## Preview zero-Python Colab High-RAM CPU JEFF-3.3 ECCO-33 + OpenMC pipeline
 	"$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" --dry-run
 
-JEFF33_FLAGS ?= --fetch-endf --install-njoy --with-covariances
+JEFF33_FLAGS ?= --fetch-endf --install-njoy --with-covariances --skip-openmc
 
-colab-jeff33: ## Run the JEFF-3.3 ECCO-33 bundle pipeline on a Colab High-RAM CPU host (JEFF33_FLAGS="--fetch-endf --install-njoy --with-covariances [--skip-openmc]")
+colab-jeff33: ## Run the JEFF-3.3 ECCO-33 bundle pipeline on any Linux/Colab runtime, no GPU needed (needs Service A; add --install-openmc to JEFF33_FLAGS for the OpenMC Tier 1 decks; scripts/colab cpu --mode jeff does all of it)
 	$(KEEP_AWAKE) "$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" $(JEFF33_FLAGS)
 
 report-assets: ## Regenerate $(RESULTS_DIR) SVG/CSV assets for ATOME-REPORT-01 (staged cleanly, supports PRECISION)

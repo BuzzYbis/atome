@@ -1256,8 +1256,8 @@ fn draw_grouped_bar_panel(
     let n_ticks = log_ticks.unwrap_or(4).max(1);
     let _ = writeln!(
         svg,
-        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">{title}</text>"##,
-        py - 12.0
+        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">{title}</text>"##,
+        py - 14.0
     );
     for step in 0..=n_ticks {
         let tick_val = usize_to_f64(step);
@@ -1284,22 +1284,22 @@ fn draw_grouped_bar_panel(
         let _ = writeln!(
             svg,
             r##"    <line x1="{px:.1}" y1="{sy:.1}" x2="{:.1}" y2="{sy:.1}" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="{:.1}" y="{sy:.1}" dy="0.35em" text-anchor="end" font-size="11" fill="#334155">{tick_txt}</text>"##,
+    <text x="{:.1}" y="{sy:.1}" dy="0.35em" text-anchor="end" font-size="13" fill="#334155">{tick_txt}</text>"##,
             px + pw,
-            px - 6.0
+            px - 7.0
         );
     }
     let y_mid = py + 0.5 * ph;
-    let yl_x = px - 48.0;
+    let yl_x = px - 56.0;
     let _ = writeln!(
         svg,
-        r##"    <text x="{yl_x:.1}" y="{y_mid:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a" transform="rotate(-90 {yl_x:.1} {y_mid:.1})">{y_label}</text>"##
+        r##"    <text x="{yl_x:.1}" y="{y_mid:.1}" text-anchor="middle" font-size="14.5" font-weight="600" fill="#0f172a" transform="rotate(-90 {yl_x:.1} {y_mid:.1})">{y_label}</text>"##
     );
 
     let n_grp = usize_to_f64(groups.len().max(1));
     let slot_w = pw / n_grp;
-    let bar_w = (slot_w * 0.68) / 3.0;
-    let gap = 4.0_f64;
+    let bar_w = (slot_w * 0.72) / 3.0;
+    let gap = 5.0_f64;
     for (gi, (g_lbl, bars)) in groups.iter().enumerate() {
         let g_cx = px + (usize_to_f64(gi) + 0.5) * slot_w;
         let total_w = 3.0 * bar_w + 2.0 * gap;
@@ -1320,25 +1320,25 @@ fn draw_grouped_bar_panel(
             };
             if bi > 0 {
                 let mult = bars[0].2.max(1.0e-6) / raw_val.max(1.0e-3);
-                let ty1 = (by - 15.0).max(py + 10.0);
-                let ty2 = (by - 4.0).max(py + 21.0);
+                let ty1 = (by - 20.0).max(py + 13.0);
+                let ty2 = (by - 5.0).max(py + 27.0);
                 let _ = writeln!(
                     svg,
-                    r##"    <text x="{tx:.1}" y="{ty1:.1}" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">{top_lbl}</text>
-    <text x="{tx:.1}" y="{ty2:.1}" text-anchor="middle" font-size="8.8" font-weight="600" fill="#334155">({mult:.1}x)</text>"##
+                    r##"    <text x="{tx:.1}" y="{ty1:.1}" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">{top_lbl}</text>
+    <text x="{tx:.1}" y="{ty2:.1}" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">({mult:.1}x)</text>"##
                 );
             } else {
-                let ty = (by - 5.0).max(py + 10.0);
+                let ty = (by - 6.0).max(py + 13.0);
                 let _ = writeln!(
                     svg,
-                    r##"    <text x="{tx:.1}" y="{ty:.1}" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">{top_lbl}</text>"##
+                    r##"    <text x="{tx:.1}" y="{ty:.1}" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">{top_lbl}</text>"##
                 );
             }
         }
         let _ = writeln!(
             svg,
-            r##"    <text x="{g_cx:.1}" y="{:.1}" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">{g_lbl}</text>"##,
-            y_bot + 20.0
+            r##"    <text x="{g_cx:.1}" y="{:.1}" text-anchor="middle" font-size="14" font-weight="600" fill="#0f172a">{g_lbl}</text>"##,
+            y_bot + 24.0
         );
     }
     let _ = writeln!(
@@ -1397,7 +1397,7 @@ fn write_cmfd_speedup_svg(path: &Path, rows: &[CmfdBenchRow]) -> Result<(), Stri
         .iter()
         .flat_map(|g| g.1.iter().map(|b| b.1))
         .fold(10.0_f64, f64::max)
-        * 1.24;
+        * 1.28;
     let max_log_raw = time_groups
         .iter()
         .flat_map(|g| g.1.iter().map(|b| b.1))
@@ -1406,20 +1406,20 @@ fn write_cmfd_speedup_svg(path: &Path, rows: &[CmfdBenchRow]) -> Result<(), Stri
         .into_iter()
         .find(|&p| usize_to_f64(p) >= max_log_raw)
         .unwrap_or(6);
-    let max_log_ms = usize_to_f64(log_top_step) + 0.45;
+    let max_log_ms = usize_to_f64(log_top_step) + 0.55;
 
     let mut svg = String::with_capacity(6144);
     let _ = writeln!(
         svg,
         r##"<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 440" width="940" height="440">
-  <rect x="0" y="0" width="940" height="440" fill="#ffffff"/>
-  <g font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" fill="#0f172a">
-    <text x="470" y="28" text-anchor="middle" font-size="18.5" font-weight="700">1G &amp; 2G odCMFD Acceleration on 2G, 33G 91-SA &amp; 33G 919-SA Superphénix Cores</text>"##
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 468" width="940" height="468">
+  <rect x="0" y="0" width="940" height="468" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="470" y="30" text-anchor="middle" font-size="20.5" font-weight="700">1G &amp; 2G odCMFD Acceleration on 2G, 33G 91-SA &amp; 33G 919-SA Superphénix Cores</text>"##
     );
     draw_grouped_bar_panel(
         &mut svg,
-        (76.0, 76.0, 380.0, 270.0),
+        (84.0, 82.0, 368.0, 272.0),
         "Fine-Group Transport Sweeps",
         "Group Sweeps [-]",
         &sweep_groups,
@@ -1428,7 +1428,7 @@ fn write_cmfd_speedup_svg(path: &Path, rows: &[CmfdBenchRow]) -> Result<(), Stri
     );
     draw_grouped_bar_panel(
         &mut svg,
-        (534.0, 76.0, 380.0, 270.0),
+        (554.0, 82.0, 368.0, 272.0),
         "Pure-Solver Wall Time (log10)",
         "Wall Time (log10 scale)",
         &time_groups,
@@ -1437,13 +1437,13 @@ fn write_cmfd_speedup_svg(path: &Path, rows: &[CmfdBenchRow]) -> Result<(), Stri
     );
     let _ = writeln!(
         svg,
-        r##"    <rect x="235" y="384" width="470" height="34" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-    <rect x="255" y="395" width="16" height="12" rx="2" fill="#64748b"/>
-    <text x="277" y="405" font-size="13" font-weight="600">Wielandt Baseline</text>
-    <rect x="418" y="395" width="16" height="12" rx="2" fill="#1d4ed8"/>
-    <text x="440" y="405" font-size="13" font-weight="600">1G-CMFD</text>
-    <rect x="538" y="395" width="16" height="12" rx="2" fill="#059669"/>
-    <text x="560" y="405" font-size="13" font-weight="600">2G-CMFD</text>
+        r##"    <rect x="210" y="406" width="520" height="38" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <rect x="230" y="419" width="16" height="12" rx="2" fill="#64748b"/>
+    <text x="252" y="430" font-size="14.5" font-weight="600">Wielandt Baseline</text>
+    <rect x="422" y="419" width="16" height="12" rx="2" fill="#1d4ed8"/>
+    <text x="444" y="430" font-size="14.5" font-weight="600">1G-CMFD</text>
+    <rect x="562" y="419" width="16" height="12" rx="2" fill="#059669"/>
+    <text x="584" y="430" font-size="14.5" font-weight="600">2G-CMFD</text>
   </g>
 </svg>"##
     );

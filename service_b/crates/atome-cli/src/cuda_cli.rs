@@ -1024,7 +1024,7 @@ fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Resu
         .export_viz_polygons_cm()
         .map_err(|e| format!("m8b viz polys: {e:?}"))?;
     let sub_subtitle = format!(
-        "Tier 2b on {gpu_tag}: SA #{} (q={}, r={}), 546-subchannel MOX outlet Na",
+        "SA #{} (q={}, r={}) · 546-subchannel MOX · {gpu_tag}",
         viz.sa_index, viz.q, viz.r
     );
     write_polygon_heatmap_svg(
@@ -1047,7 +1047,7 @@ fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Resu
     .map_err(|e| format!("m8b subchannel svg: {e}"))?;
 
     let pin_title = format!(
-        "Clad-Limiting Pin #{}, SA #{} (q={}, r={}) — {gpu_tag}",
+        "Pin #{}, SA #{} (q={}, r={}) — {gpu_tag}",
         viz.pin_index, viz.sa_index, viz.q, viz.r
     );
     write_multi_line_chart_svg(

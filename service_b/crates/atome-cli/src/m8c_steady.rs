@@ -426,13 +426,14 @@ pub(crate) fn run_steady_bepu(
 ) -> Result<SteadyBepuResult, String> {
     let t0 = Instant::now();
     fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
-    let setup = SpxBepuSetup::new(prec, bundle_dir, backend)?;
-    let g = setup.bundle.manifest().num_groups;
+    // The setup solves the nominal coupled state (cold start); every replica starts from it.
     let t = Instant::now();
-    let nominal = setup.solve_replica(&setup.bundle, ClosureScales::NOMINAL, backend)?;
+    let setup = SpxBepuSetup::new(prec, bundle_dir, backend)?;
     let nominal_s = t.elapsed().as_secs_f64();
+    let nominal = setup.nominal;
+    let g = setup.bundle.manifest().num_groups;
     println!(
-        "[m8c_bench] steady nominal ({}, {} cells): k_hot={:.6} T_f,peak={:.1}K in {nominal_s:.1}s",
+        "[m8c_bench] steady nominal ({}, {} cells): k_hot={:.6} T_f,peak={:.1}K in {nominal_s:.1}s (setup included)",
         setup.label,
         setup.n_cells(),
         nominal.k_hot,

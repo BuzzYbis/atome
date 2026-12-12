@@ -156,6 +156,8 @@
   compact-layout: false,
   list-of-figures: false,
   chapter-pagebreaks: true,
+  compact-frontmatter: false,
+  chapter-banners: false,
   body,
 ) = {
   let doc-date = if date == auto { datetime.today().display("[year]-[month]-[day]") } else { date }
@@ -197,11 +199,19 @@
   set par(justify: true)
   set heading(numbering: "1.1.1")
   show heading: it => {
-    if it.numbering != none {
-      block(sticky: true)[
-        #set par(justify: false)
-        #counter(heading).display(it.numbering)~--- #it.body
-      ]
+    if it.numbering != none and not (chapter-banners and it.level == 1) {
+      if chapter-banners and it.level == 2 {
+        block(sticky: true, above: 1.05em, below: 0.42em)[
+          #set par(justify: false)
+          #set text(font: title-font, size: 10.6pt, weight: "bold", fill: luma(25))
+          #text(fill: luma(90))[#counter(heading).display(it.numbering)]~--- #it.body
+        ]
+      } else {
+        block(sticky: true)[
+          #set par(justify: false)
+          #counter(heading).display(it.numbering)~--- #it.body
+        ]
+      }
     } else {
       it
     }
@@ -258,18 +268,21 @@
   })
 
   // Colophon: CC-BY-4.0 license (docs/non-code), MIT (code), contact & AI generation/review notice
-  page(numbering: none, header: none, footer: none, margin: (x: 2.5cm, y: 2.5cm), {
-    align(left + horizon, text(font: title-font, size: 10.5pt)[
-      This document is part of the *Atome* project and is available freely at #link("https://github.com/BuzzYbis/atome") under the *CC-BY-4.0 license* (documentation and non-code components), while project source code is licensed under the *MIT license*. \
-      It is updated regularly with new information, corrections, and improvements; to find the latest version, please check the repository releases. \
+  let colophon-body = [
+    This document is part of the *Atome* project and is available freely at #link("https://github.com/BuzzYbis/atome") under the *CC-BY-4.0 license* (documentation and non-code components), while project source code is licensed under the *MIT license*. \
+    It is updated regularly with new information, corrections, and improvements; to find the latest version, please check the repository releases. \
 
-      If you have a comment, an observation, or find an error, please reach out via the project GitHub or send a mail to \[contact at buzzybis.com\]. \
-      As this project is open to contributions, you are encouraged to propose fixes for observed issues or suggest additional content relevant to a chapter. Contributions are encouraged but shall be justified using logical or mathematical arguments or by referring to existing literature.
+    If you have a comment, an observation, or find an error, please reach out via the project GitHub or send a mail to \[contact at buzzybis.com\]. \
+    As this project is open to contributions, you are encouraged to propose fixes for observed issues or suggest additional content relevant to a chapter. Contributions are encouraged but shall be justified using logical or mathematical arguments or by referring to existing literature.
 
-      This project uses AI tools to assist with parts of the generation, formatting, and review of its documentation and code. All physical models, equations, and verification checks remain under the author's direction and are validated against primary literature and automated tests.
-    ])
-    align(right, line(length: 60%, stroke: 1pt + luma(17)))
-  })
+    This project uses AI tools to assist with parts of the generation, formatting, and review of its documentation and code. All physical models, equations, and verification checks remain under the author's direction and are validated against primary literature and automated tests.
+  ]
+  if not compact-frontmatter {
+    page(numbering: none, header: none, footer: none, margin: (x: 2.5cm, y: 2.5cm), {
+      align(left + horizon, text(font: title-font, size: 10.5pt)[#colophon-body])
+      align(right, line(length: 60%, stroke: 1pt + luma(17)))
+    })
+  }
 
   // Roman-numeral front matter
   set page(numbering: "i")
@@ -286,12 +299,58 @@
         it
       }
     }
-    #outline(title: [Contents], indent: auto, depth: 2)
+    #if compact-frontmatter [
+      #show heading: set block(above: 0.8em, below: 0.8em)
+      #set par(leading: 0.85em)
+      #set text(size: 10pt)
+      #show outline.entry: it => {
+        if it.level == 1 {
+          block(above: 0.95em, below: 0.45em, strong(it))
+        } else {
+          block(above: 0.40em, below: 0.40em, it)
+        }
+      }
+      #outline(title: [Contents], indent: auto, depth: 2)
+    ] else [
+      #outline(title: [Contents], indent: auto, depth: 2)
+    ]
   ]
 
   if list-of-figures {
-    pagebreak(weak: true)
-    outline(title: [List of Figures], target: figure.where(kind: image))
+    if compact-frontmatter {
+      v(1.4em)
+      line(length: 100%, stroke: 0.5pt + luma(180))
+      v(0.7em)
+      [
+        #show heading: set block(above: 0.6em, below: 0.8em)
+        #set par(leading: 0.82em, spacing: 0.50em)
+        #set text(size: 9pt)
+        #show outline.entry: it => block(above: 0.58em, below: 0.58em, it)
+        #outline(title: [List of Figures], target: figure.where(kind: image))
+      ]
+    } else {
+      pagebreak(weak: true)
+      outline(title: [List of Figures], target: figure.where(kind: image))
+    }
+  }
+
+  if compact-frontmatter {
+    v(1.1em)
+    block(
+      width: 100%,
+      breakable: false,
+      fill: luma(248),
+      stroke: (left: 2pt + luma(90), rest: 0.4pt + luma(205)),
+      inset: (x: 10pt, y: 8pt),
+      radius: (right: 3pt),
+      [
+        #set par(leading: 0.72em, spacing: 0.65em)
+        #text(font: title-font, size: 9pt)[
+          *License, Attribution & Review Note* #linebreak()
+          #colophon-body
+        ]
+      ],
+    )
   }
 
   if nomenclature != none {
@@ -313,6 +372,25 @@
     if chapter-pagebreaks {
       pagebreak(weak: true)
       block(above: if compact-layout { 0.8em } else { 1.8em }, below: if compact-layout { 0.65em } else { 0.9em }, it)
+    } else if chapter-banners and it.numbering != none {
+      let num = counter(heading).display(it.numbering)
+      block(
+        width: 100%,
+        breakable: false,
+        sticky: true,
+        above: 1.45em,
+        below: 0.65em,
+        fill: luma(245),
+        stroke: (top: 1.6pt + luma(35), bottom: 0.5pt + luma(180)),
+        inset: (x: 9pt, y: 6.5pt),
+      )[
+        #set par(justify: false)
+        #stack(
+          spacing: 3.5pt,
+          text(font: title-font, size: 7.5pt, weight: "bold", tracking: 0.08em, fill: luma(85))[CHAPTER #num],
+          text(font: title-font, size: 12.2pt, weight: "bold", fill: luma(15))[#it.body],
+        )
+      ]
     } else {
       block(above: 1.4em, below: 0.6em, it)
     }

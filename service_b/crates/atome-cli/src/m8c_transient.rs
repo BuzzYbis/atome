@@ -48,6 +48,12 @@ use crate::transient_cli::{
 const T_END_S: f64 = 100.0;
 /// Output (fan-chart) time grid spacing `[s]`.
 const GRID_DT_S: f64 = 1.0;
+/// Largest macro step once the fast part of the transient is over `[s]`: after
+/// [`FAST_PHASE_S`] the rod is out (CRW) and only the expansion lags (10–20 s) and the flow
+/// coast-down drive the state.
+const SLOW_DT_CAP_S: f64 = 0.5;
+/// Length of the fast part (rod ramp, prompt response, early coast-down) `[s]`.
+const FAST_PHASE_S: f64 = 10.0;
 /// Phénix end-of-life thermal power `[W]`.
 const P_TH_W: f64 = 1.6e8;
 /// Nominal core flow `[kg/s]`.
@@ -278,6 +284,8 @@ fn run_replica(sh: &Shared<'_>, m: &[f64]) -> Result<ReplicaOut, String> {
     )
     .map_err(|e| format!("m8c transient state: {e:?}"))?;
     let mut cfg = build_phenix_transient_cfg(W_PAD, t_fuel_0, t_in_0, t_out_0, leg);
+    // Longer steps are allowed after the fast part (the loop below caps them per phase).
+    cfg.dt_max_s = cfg.dt_max_s.max(SLOW_DT_CAP_S);
     if let Some(e) = cfg.expansion.as_mut() {
         e.alpha_fuel_k_inv *= sh.mult(m, "fuel_expansion");
     }
@@ -308,7 +316,12 @@ fn run_replica(sh: &Shared<'_>, m: &[f64]) -> Result<ReplicaOut, String> {
         // Steps land on the grid; a remainder below twice the minimum step is left out.
         while t_grid - st.t_s > 2.0e-4 {
             let remaining = t_grid - st.t_s;
-            let mut dt = dt_next.min(dt_cap);
+            let cap = if st.t_s < FAST_PHASE_S {
+                dt_cap
+            } else {
+                SLOW_DT_CAP_S.max(dt_cap)
+            };
+            let mut dt = dt_next.min(cap);
             if remaining - dt < 1.0e-3 {
                 dt = remaining;
             }
@@ -441,16 +454,23 @@ pub(crate) struct TransientBepuResult {
     pub(crate) failed: usize,
 }
 
-/// The `PhenixLegPrec` of the tier (the M7a Phénix CRW mesh and tolerances).
+/// The `PhenixLegPrec` of the tier (the M7a Phénix CRW mesh and tolerances). Above the
+/// `standard` tier the replicas keep the `standard` mesh and pin shells (with the tier's
+/// tolerances): the ensemble propagates uncertainties, and the deterministic M7a CRW carries the
+/// mesh convergence (59 replicas of 100 s on the `extreme` mesh take about an hour).
 fn leg_prec(prec: &SimPrecision) -> PhenixLegPrec<'_> {
     let fast = matches!(prec.tier, PrecisionTier::Fast);
+    let std = SimPrecision::standard();
+    let capped = !matches!(prec.tier, PrecisionTier::Fast | PrecisionTier::Standard);
+    let (nr, nz, shells) = if capped {
+        (std.phenix_nr, std.phenix_nz, std.phenix_pin_shells)
+    } else {
+        (prec.phenix_nr, prec.phenix_nz, prec.phenix_pin_shells)
+    };
     PhenixLegPrec {
-        n_r: prec.phenix_nr.max(4),
-        n_z: prec.phenix_nz.max(6),
-        pin_shells: (
-            prec.phenix_pin_shells.0.max(4),
-            prec.phenix_pin_shells.1.max(2),
-        ),
+        n_r: nr.max(4),
+        n_z: nz.max(6),
+        pin_shells: (shells.0.max(4), shells.1.max(2)),
         eigen_tol: &prec.eigen_tol,
         th_tol: prec.th_tol,
         fast,

@@ -24,12 +24,19 @@ fi
 JEFF33_URL="https://data.oecd-nea.org/api/records/bh7jn-rm903/files/JEFF33-n.tgz/content"
 JEFF33_TGZ_MD5="e540bbf95179257280c61acfa75c83de"
 NJOY2016_GIT="https://github.com/njoy/NJOY2016.git"
+# OpenMC (conda-forge, through the standalone micromamba executable) and the official OpenMC
+# JEFF-3.3 HDF5 library (openmc.org/data: NJOY 2016.68, 250-2500 K, jeff33.tar.xz).
+MICROMAMBA_URL="https://micro.mamba.pm/api/micromamba/linux-64/latest"
+OPENMC_SPEC="openmc=0.15.*=*nompi*"
+OPENMC_LIB_URL="https://anl.box.com/shared/static/4jwkvrr9pxlruuihcrgti75zde6g7bum.xz"
+OPENMC_LIB_BYTES=2706223740
 
 DRY_RUN=0
 SKIP_NJOY=0
 SKIP_OPENMC=0
 FETCH_ENDF=0
 INSTALL_NJOY=0
+INSTALL_OPENMC=0
 WITH_COV=0
 THREADS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 8)"
 DATA_DIR="${ATOME_JEFF33_DATA_DIR:-${DEFAULT_CACHE}/jeff33_endf}"
@@ -39,6 +46,13 @@ NJOY_SRC_DIR="${ATOME_NJOY_DIR:-}"
 NJOY_BIN="${NJOY_BIN:-njoy}"
 OPENMC_BIN="${OPENMC_BIN:-openmc}"
 OPENMC_CROSS_SECTIONS_PATH="${OPENMC_CROSS_SECTIONS:-${DATA_DIR}/openmc_jeff33/cross_sections.xml}"
+# Runtime-local disk for the OpenMC environment and the extracted library (conda environments
+# use symlinks, which Google Drive does not keep; the 2.7 GB archive itself is cached on Drive).
+if [[ -d "/content" ]]; then
+  LOCAL_BASE="${ATOME_LOCAL_DIR:-/content/atome_local}"
+else
+  LOCAL_BASE="${ATOME_LOCAL_DIR:-${HOME}/.cache/atome_local}"
+fi
 
 usage() {
   cat <<'EOF'
@@ -58,6 +72,10 @@ Options:
                         built, and run NJOY from there (gfortran/cmake come from apt-get, only
                         when missing; gfortran 11.3 is known to crash on NJOY2016)
   --njoy-dir <dir>      NJOY2016 source/build cache (default: <data-dir>/../njoy2016)
+  --install-openmc      Install OpenMC 0.15 from conda-forge with the standalone micromamba
+                        executable (no Python in this pipeline) and the official OpenMC JEFF-3.3
+                        HDF5 library (openmc.org/data, 2.7 GB, cached in <data-dir>, extracted
+                        to runtime-local disk), then run the five Tier 1 decks with them
   --with-covariances    Also run NJOY ERRORR after GROUPR (tape31 MF33 cross sections, tape32
                         MF31 nubar, tape33 MF35 fission spectrum, each only when the ENDF tape
                         has the data), keep the tapes next to the GENDF and build a Schema v2.0
@@ -71,7 +89,8 @@ Options:
   -h, --help            Show this help message
 
 Environment: NJOY_BIN, OPENMC_BIN, OPENMC_CROSS_SECTIONS, ATOME_JEFF33_DATA_DIR,
-ATOME_JEFF33_WORK_DIR, ATOME_JEFF33_BUNDLE_DIR, ATOME_NJOY_DIR.
+ATOME_JEFF33_WORK_DIR, ATOME_JEFF33_BUNDLE_DIR, ATOME_NJOY_DIR, ATOME_LOCAL_DIR (runtime-local
+OpenMC environment and library), ATOME_SERVICE_A_BIN (prebuilt Service A executable).
 EOF
 }
 
@@ -82,6 +101,7 @@ while [[ $# -gt 0 ]]; do
     --skip-openmc) SKIP_OPENMC=1; shift ;;
     --fetch-endf) FETCH_ENDF=1; shift ;;
     --install-njoy) INSTALL_NJOY=1; shift ;;
+    --install-openmc) INSTALL_OPENMC=1; shift ;;
     --with-covariances) WITH_COV=1; shift ;;
     --threads)
       [[ $# -ge 2 ]] || { echo "error: --threads requires <N>" >&2; exit 2; }
@@ -296,6 +316,72 @@ if [[ "${INSTALL_NJOY}" -eq 1 ]]; then
 fi
 
 run_cmd mkdir -p "${NJOY_DIR}" "${GENDF_DIR}" "${OPENMC_DIR}" "${JSON_DIR}" "${OUT_BUNDLE}"
+
+# Stage 0c: OpenMC (micromamba + conda-forge) and its JEFF-3.3 HDF5 library.
+install_openmc() {
+  local mamba_dir="${LOCAL_BASE}/micromamba"
+  local mamba="${mamba_dir}/bin/micromamba"
+  local env_dir="${LOCAL_BASE}/openmc_env"
+  local archive="${DATA_DIR}/jeff33_openmc_hdf5.tar.xz"
+  local lib_dir="${LOCAL_BASE}/openmc_jeff33"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] (unless %s exists) curl -fsSL %s | tar -xj -C %s bin/micromamba\n' "${mamba}" "${MICROMAMBA_URL}" "${mamba_dir}"
+    printf '[dry-run] (unless %s/bin/openmc runs) MAMBA_ROOT_PREFIX=%s/mamba_root %s create -y -p %s -c conda-forge "%s"\n' \
+      "${env_dir}" "${LOCAL_BASE}" "${mamba}" "${env_dir}" "${OPENMC_SPEC}"
+    printf '[dry-run] (unless %s exists) curl -fL --retry 3 -C - -o %s.part %s, check %s bytes\n' \
+      "${archive}" "${archive}" "${OPENMC_LIB_URL}" "${OPENMC_LIB_BYTES}"
+    printf '[dry-run] (unless extracted) tar -xJf %s -C %s; OPENMC_CROSS_SECTIONS=<its cross_sections.xml>\n' "${archive}" "${lib_dir}"
+    OPENMC_BIN="${env_dir}/bin/openmc"
+    OPENMC_CROSS_SECTIONS_PATH="${lib_dir}/cross_sections.xml"
+    return 0
+  fi
+  command -v curl >/dev/null 2>&1 || { echo "error: curl is required for --install-openmc" >&2; exit 1; }
+  if [[ ! -x "${mamba}" ]]; then
+    mkdir -p "${mamba_dir}"
+    echo "[colab-jeff33] fetching micromamba into ${mamba_dir}"
+    curl -fsSL --retry 3 "${MICROMAMBA_URL}" | tar -xj -C "${mamba_dir}" bin/micromamba
+  fi
+  if ! "${env_dir}/bin/openmc" --version >/dev/null 2>&1; then
+    echo "[colab-jeff33] creating the OpenMC environment ${env_dir} (conda-forge ${OPENMC_SPEC})"
+    if ! MAMBA_ROOT_PREFIX="${LOCAL_BASE}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "${OPENMC_SPEC}"; then
+      echo "[colab-jeff33] no no-MPI build matched; taking conda-forge's default OpenMC 0.15 build"
+      MAMBA_ROOT_PREFIX="${LOCAL_BASE}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "openmc=0.15.*"
+    fi
+  fi
+  OPENMC_BIN="${env_dir}/bin/openmc"
+  "${OPENMC_BIN}" --version | head -n 3 || { echo "error: ${OPENMC_BIN} does not run" >&2; exit 1; }
+  if [[ -n "${OPENMC_CROSS_SECTIONS:-}" ]]; then
+    echo "[colab-jeff33] using OPENMC_CROSS_SECTIONS=${OPENMC_CROSS_SECTIONS} as given"
+    return 0
+  fi
+  mkdir -p "${DATA_DIR}"
+  if [[ ! -s "${archive}" ]]; then
+    echo "[colab-jeff33] downloading the OpenMC JEFF-3.3 HDF5 library (${OPENMC_LIB_BYTES} bytes) into ${archive}"
+    curl -fL --retry 3 -C - -o "${archive}.part" "${OPENMC_LIB_URL}"
+    local got
+    got="$(wc -c < "${archive}.part" | tr -d ' ')"
+    if [[ "${got}" != "${OPENMC_LIB_BYTES}" ]]; then
+      echo "error: ${archive}.part has ${got} bytes, expected ${OPENMC_LIB_BYTES} (rerun to resume)" >&2
+      exit 1
+    fi
+    mv "${archive}.part" "${archive}"
+  fi
+  local xs
+  xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml 2>/dev/null | head -n 1 || true)"
+  if [[ -z "${xs}" ]]; then
+    echo "[colab-jeff33] extracting ${archive} into ${lib_dir} (runtime-local disk)"
+    mkdir -p "${lib_dir}"
+    tar -xJf "${archive}" -C "${lib_dir}"
+    xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml | head -n 1 || true)"
+  fi
+  [[ -n "${xs}" ]] || { echo "error: no cross_sections.xml in ${archive}" >&2; exit 1; }
+  OPENMC_CROSS_SECTIONS_PATH="${xs}"
+  echo "[colab-jeff33] OPENMC_CROSS_SECTIONS=${OPENMC_CROSS_SECTIONS_PATH}"
+}
+
+if [[ "${INSTALL_OPENMC}" -eq 1 && "${SKIP_OPENMC}" -eq 0 ]]; then
+  install_openmc
+fi
 
 # Stage 1: Emit NJOY2016 ECCO-33 decks via OxCaml Service A and produce GENDF (+ ERRORR) tapes.
 GENDF_FILES=()

@@ -357,7 +357,8 @@ make colab-dry-run GPU_SLOT=g4 GPU_PRECISION=ultra
 
 # Everything the Mac cannot run, in one archive (GPU tests, CPU-oracle parity, M8c pre-flight,
 # the M0-M8c suite, the JEFF-3.3 covariance bundle via NJOY2016 and the M8c BEPU on it):
-./scripts/colab auto --precision ultra --mode gpu          # add --skip-jeff to leave out JEFF-3.3
+./scripts/colab cpu --mode jeff                            # CPU runtime: JEFF-3.3 bundle (NJOY + OpenMC), cached on Drive
+./scripts/colab auto --precision ultra --mode gpu          # reuses that bundle; --skip-jeff / --rebuild-jeff / --no-openmc
 # Back on the Mac, from the repository root:
 rm -rf docs/results_gpu/<slot> export/colab_<slot> && tar -xzf atome_colab_<slot>.tar.gz && make docs-bench
 # export/colab_<slot>/SUMMARY.txt lists the key results; export/colab_<slot>/jeff33_bundle is the

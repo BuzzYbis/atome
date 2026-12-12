@@ -893,6 +893,25 @@ struct SpxCoupledBundle {
     th_model: MultiChannelThModel,
     bc: CoreBoundaryInputs,
     p_nodes_w: Vec<f64>,
+    /// Flux and `k` of the last eigen solve of the coupled loop.
+    eig: (FluxVec, f64),
+}
+
+/// Where the coupled hot-full-power loop starts.
+#[derive(Clone, Copy)]
+pub(crate) enum CoupledStart<'a> {
+    /// From an isothermal eigen state: its power seeds the first TH solve.
+    Cold {
+        op: &'a MultiGroupOperator,
+        phi: &'a FluxVec,
+        k: f64,
+    },
+    /// From a converged coupled state (M8c replicas): its TH field and flux seed the loop.
+    Warm {
+        th: &'a ThField,
+        phi: &'a FluxVec,
+        k: f64,
+    },
 }
 
 #[allow(
@@ -915,9 +934,11 @@ fn run_spx_coupled_th(
         ctx,
         map,
         regs_conf2,
-        op_conf2,
-        phi_conf2_eig,
-        keff_conf2,
+        CoupledStart::Cold {
+            op: op_conf2,
+            phi: phi_conf2_eig,
+            k: keff_conf2,
+        },
         pin_shells,
         th_tol,
         fast,
@@ -936,9 +957,7 @@ fn run_spx_coupled_th_full(
     ctx: &SpxSolveCtx<'_>,
     map: &CoreMap,
     regs_conf2: &[usize],
-    op_conf2: &MultiGroupOperator,
-    phi_conf2_eig: &FluxVec,
-    keff_conf2: f64,
+    start: CoupledStart<'_>,
     (pin_fuel_shells, pin_clad_shells): (usize, usize),
     th_tol: f64,
     fast: bool,
@@ -996,25 +1015,31 @@ fn run_spx_coupled_th_full(
         z_cr: vec![0.0; 2],
     };
 
-    let phi_init =
-        normalize_power(op_conf2, phi_conf2_eig, p_th_core).map_err(|e| format!("norm0: {e:?}"))?;
-    let (qp0, qd0) = op_conf2
-        .cell_prompt_and_decay_power(&phi_init.0)
-        .map_err(|e| format!("q0: {e:?}"))?;
-    let q0_cells: Vec<f64> = qp0.iter().zip(&qd0).map(|(&a, &b)| a + b).collect();
-    let p0_nodes = mapper
-        .neutronics_power_to_th(&q0_cells, ctx.mesh.cell_volumes())
-        .map_err(|e| format!("p0: {e:?}"))?;
-    let th_init = th_model
-        .solve_steady(&p0_nodes, &bc)
-        .map_err(|e| format!("th0: {e:?}"))?;
+    let (th_init, start_eig) = match start {
+        CoupledStart::Cold { op, phi, k } => {
+            let phi_init =
+                normalize_power(op, phi, p_th_core).map_err(|e| format!("norm0: {e:?}"))?;
+            let (qp0, qd0) = op
+                .cell_prompt_and_decay_power(&phi_init.0)
+                .map_err(|e| format!("q0: {e:?}"))?;
+            let q0_cells: Vec<f64> = qp0.iter().zip(&qd0).map(|(&a, &b)| a + b).collect();
+            let p0_nodes = mapper
+                .neutronics_power_to_th(&q0_cells, ctx.mesh.cell_volumes())
+                .map_err(|e| format!("p0: {e:?}"))?;
+            let th_init = th_model
+                .solve_steady(&p0_nodes, &bc)
+                .map_err(|e| format!("th0: {e:?}"))?;
+            (th_init, (phi.clone(), k))
+        }
+        CoupledStart::Warm { th, phi, k } => (th.clone(), (phi.clone(), k)),
+    };
     let t_eff_init: Vec<f64> = th_init.t_eff.iter().map(|v| v.get()).collect();
     let t_na_init: Vec<f64> = th_init.t_na.iter().map(|v| v.get()).collect();
     let mut coupler_th = th_init;
     let aa = AndersonPicardCoupler::new(if fast {
         AndersonPicardConfig {
             m_aa: 3,
-            max_iters: 8,
+            max_iters: 20,
             k_tol: 1.0e-6,
             power_rel_tol: 1.0e-4,
             t_eff_tol_k: 0.2,
@@ -1032,7 +1057,7 @@ fn run_spx_coupled_th_full(
             ..AndersonPicardConfig::default()
         }
     });
-    let mut last_eig = (phi_conf2_eig.clone(), keff_conf2);
+    let mut last_eig = start_eig;
     let aa_sol = aa
         .solve(&t_eff_init, &t_na_init, |t_e, t_n| {
             let rho_n: Vec<f64> = t_n
@@ -1073,6 +1098,7 @@ fn run_spx_coupled_th_full(
         th_model,
         bc,
         p_nodes_w,
+        eig: last_eig,
     })
 }
 
@@ -2009,9 +2035,11 @@ pub(crate) fn solve_spx_m8a_base_state_with_config(
         &ctx,
         &map,
         &regs_conf1,
-        &op_conf1,
-        &phi_conf1,
-        keff_conf1,
+        CoupledStart::Cold {
+            op: &op_conf1,
+            phi: &phi_conf1,
+            k: keff_conf1,
+        },
         pin_shells,
         th_tol,
         fast,
@@ -2584,13 +2612,16 @@ pub(crate) struct SpxBepuSetup {
     lut: SpxRegionIndices,
     regs_conf1: Vec<usize>,
     neut: FvmNeutronicsSolver,
-    tol: EigenTol,
+    /// Eigen tolerances of the replicas (statistics grade: `k` 1e-9, flux 1e-8; the outputs
+    /// spread by percents), looser than the nominal state's.
+    replica_tol: EigenTol,
     cmfd: CmfdConfig,
     pin_shells: (usize, usize),
     th_tol: f64,
-    fast: bool,
-    iso: (Vec<f64>, Vec<f64>, Vec<f64>),
-    nominal: (FluxVec, f64),
+    /// The nominal coupled state every replica starts from: TH field, flux and `k`.
+    hot: (ThField, FluxVec, f64),
+    /// Outputs of the nominal coupled state.
+    pub(crate) nominal: SpxBepuOut,
     /// `subdivision x layers` and group count of the core.
     pub(crate) label: String,
 }
@@ -2649,6 +2680,7 @@ impl SpxBepuSetup {
         let rho_na_nom = SodiumFinkLeibowitz
             .density(Kelvin::new(720.0), Pascal::new(2.0e5))
             .map_err(|e| format!("na density: {e:?}"))?;
+        // The isothermal state seeds the nominal coupled solve only.
         let iso = (
             vec![900.0_f64; n_nodes],
             vec![720.0_f64; n_nodes],
@@ -2660,7 +2692,45 @@ impl SpxBepuSetup {
             mesh.nz(),
             ng
         );
-        let mut setup = Self {
+        let regs_conf1_for_ctx = regs_conf1.clone();
+        let (hot, nominal) = {
+            let ctx = SpxSolveCtx {
+                bundle: &bundle,
+                lut,
+                mesh: &mesh,
+                pattern: &pattern,
+                neut: &neut,
+                tol: &prec.eigen_tol,
+                cmfd: Some(cmfd),
+            };
+            let (op1, phi1, k1) = solve_spx_eig_state(
+                &ctx,
+                &regs_conf1_for_ctx,
+                &iso.0,
+                &iso.1,
+                &iso.2,
+                None,
+                backend,
+            )?;
+            let coupled = run_spx_coupled_th_full(
+                &ctx,
+                &map,
+                &regs_conf1_for_ctx,
+                CoupledStart::Cold {
+                    op: &op1,
+                    phi: &phi1,
+                    k: k1,
+                },
+                prec.spx_pin_shells,
+                prec.th_tol,
+                matches!(prec.tier, PrecisionTier::Fast),
+                ClosureScales::NOMINAL,
+                backend,
+            )?;
+            let nominal = bepu_out(&coupled.out)?;
+            ((coupled.out.th, coupled.eig.0, coupled.eig.1), nominal)
+        };
+        Ok(Self {
             bundle,
             map,
             mesh,
@@ -2668,29 +2738,19 @@ impl SpxBepuSetup {
             lut,
             regs_conf1,
             neut,
-            tol: prec.eigen_tol,
+            replica_tol: EigenTol {
+                k_tol: prec.eigen_tol.k_tol.max(1.0e-9),
+                flux_tol: prec.eigen_tol.flux_tol.max(1.0e-8),
+                fiss_tol: prec.eigen_tol.fiss_tol.max(1.0e-8),
+                inner_floor: prec.eigen_tol.inner_floor.max(1.0e-10),
+            },
             cmfd,
             pin_shells: prec.spx_pin_shells,
             th_tol: prec.th_tol,
-            fast: matches!(prec.tier, PrecisionTier::Fast),
-            iso,
-            nominal: (FluxVec(Vec::new()), 1.0),
+            hot,
+            nominal,
             label,
-        };
-        let (_, phi, k) = {
-            let ctx = setup.ctx(&setup.bundle);
-            solve_spx_eig_state(
-                &ctx,
-                &setup.regs_conf1,
-                &setup.iso.0,
-                &setup.iso.1,
-                &setup.iso.2,
-                None,
-                backend,
-            )?
-        };
-        setup.nominal = (phi, k);
-        Ok(setup)
+        })
     }
 
     fn ctx<'a>(&'a self, bundle: &'a NuclearDataBundle) -> SpxSolveCtx<'a> {
@@ -2700,7 +2760,7 @@ impl SpxBepuSetup {
             mesh: &self.mesh,
             pattern: &self.pattern,
             neut: &self.neut,
-            tol: &self.tol,
+            tol: &self.replica_tol,
             cmfd: Some(self.cmfd),
         }
     }
@@ -2723,53 +2783,61 @@ impl SpxBepuSetup {
         backend: &mut ComputeBackend,
     ) -> Result<SpxBepuOut, String> {
         let ctx = self.ctx(bundle);
-        let (op1, phi1, k1) = solve_spx_eig_state(
-            &ctx,
-            &self.regs_conf1,
-            &self.iso.0,
-            &self.iso.1,
-            &self.iso.2,
-            Some((&self.nominal.0, self.nominal.1)),
-            backend,
-        )?;
+        let (th, phi, k) = &self.hot;
+        let t0 = Instant::now();
+        let _ = take_spx_phases();
         let coupled = run_spx_coupled_th_full(
             &ctx,
             &self.map,
             &self.regs_conf1,
-            &op1,
-            &phi1,
-            k1,
+            CoupledStart::Warm { th, phi, k: *k },
             self.pin_shells,
             self.th_tol,
-            self.fast,
+            // Statistics-grade coupling: k 1e-6, power 1e-4, 0.2 K fuel and 0.1 K sodium.
+            true,
             closures,
             backend,
         )?
         .out;
-        let min_boil_margin_k = coupled
-            .th
-            .boiling_margin
-            .iter()
-            .map(|v| v.get())
-            .fold(f64::INFINITY, f64::min);
-        let peak_pin_w = coupled
-            .recon
-            .pin_powers_w
-            .iter()
-            .copied()
-            .fold(0.0_f64, f64::max);
-        let solidus = atome_th::MoxFuelSpec::superphenix_ic()
-            .solidus_temp()
-            .map_err(|e| format!("MOX solidus: {e:?}"))?
-            .get();
-        Ok(SpxBepuOut {
-            melt_margin_k: solidus - coupled.pk.global_t_fuel_peak_k,
-            k_hot: coupled.k_hot,
-            t_fuel_peak_k: coupled.pk.global_t_fuel_peak_k,
-            t_clad_inner_peak_k: coupled.pk.global_t_clad_inner_peak_k,
-            t_na_out_max_k: coupled.t_na_out_max_k,
-            min_boil_margin_k,
-            peak_pin_w,
-        })
+        let (secs, states) = take_spx_phases();
+        let total = t0.elapsed().as_secs_f64();
+        println!(
+            "[m8c_bench]   replica phases: {states} eigen states, xs {:.2}s assembly {:.2}s eigensolve {:.2}s TH {:.2}s, rest (pins, peak pins) {:.2}s of {total:.2}s",
+            secs[0],
+            secs[1],
+            secs[2],
+            secs[3],
+            total - secs.iter().sum::<f64>()
+        );
+        bepu_out(&coupled)
     }
+}
+
+/// The BEPU outputs of a coupled state.
+fn bepu_out(coupled: &SpxCoupledOut) -> Result<SpxBepuOut, String> {
+    let min_boil_margin_k = coupled
+        .th
+        .boiling_margin
+        .iter()
+        .map(|v| v.get())
+        .fold(f64::INFINITY, f64::min);
+    let peak_pin_w = coupled
+        .recon
+        .pin_powers_w
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let solidus = atome_th::MoxFuelSpec::superphenix_ic()
+        .solidus_temp()
+        .map_err(|e| format!("MOX solidus: {e:?}"))?
+        .get();
+    Ok(SpxBepuOut {
+        melt_margin_k: solidus - coupled.pk.global_t_fuel_peak_k,
+        k_hot: coupled.k_hot,
+        t_fuel_peak_k: coupled.pk.global_t_fuel_peak_k,
+        t_clad_inner_peak_k: coupled.pk.global_t_clad_inner_peak_k,
+        t_na_out_max_k: coupled.t_na_out_max_k,
+        min_boil_margin_k,
+        peak_pin_w,
+    })
 }

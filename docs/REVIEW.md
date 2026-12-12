@@ -2257,6 +2257,8 @@ They all use `ign=1` with the bundle's group bounds, so the 1e-9 grid check pass
 
 ### 22.8 To run on Colab
 
+The full-scale session on a G4, with the `JEFF-3.3` bundle built beforehand on a CPU runtime, is planned in [G4_RUN_PLAN.md](G4_RUN_PLAN.md).
+
 Commit first. One command runs everything the Mac cannot, and packs it into one archive:
 
 ```sh
@@ -2279,3 +2281,26 @@ make colab-jeff33                                      # fetch + NJOY2016 build 
 # with Drive mounted, else ~/.cache/atome)
 make m8c-bench-gpu BUNDLE=/content/drive/MyDrive/atome_cache/bundles/spx_jeff33_ecco33_v20 M8C_STAGES=steady
 ```
+
+### 22.9 First GPU run (L4, `extreme` tier, `3309c43`) and the fixes it led to
+
+**Measured.** `make m8c-bench-gpu GPU_PRECISION=fast`, then the M8c stage of `report-assets-gpu` at `extreme` (the transients were still running when these fixes started):
+
+| Stage | Result |
+| :--- | :--- |
+| `fast` check, all stages | 43.4 s in total. S-curve parity \|Δk\| 8.9e-11, within the 1e-10 gate. 59 steady replicas, none failed. 59 + 59 transients. |
+| S-curve, 21 points, 220,560 cells × 33G | Independent 145.3 s, batched 203.4 s (3 lanes fit in the L4's 24 GB, 7 batches). Parity \|Δk\| 1.2e-11. SCP worth 4,184.7 pcm. |
+| Steady BEPU, 59 replicas (`standard` mesh, two groups) | 409.7 s, about 7 s per replica, against the 60 s target. One replica failed. The others gave σ(k) = 1,671 pcm. |
+
+**The failed replica (21).** It failed in the first TH pass of a cold start (`th0`), past the 3,100 K limit of the fuel conductivity correlation. One failure leaves 58 replicas, too few for the Wilks bounds.
+
+**Fixes:**
+- **Replicas start from the converged nominal coupled state** (`CoupledStart::Warm`), not from the isothermal `Conf1` state. They skip its eigen solve and its uncoupled first TH pass.
+- **Replica tolerances are statistics-grade:** eigen solves to `k` 1e-9 and flux 1e-8, coupling to `k` 1e-6, power 1e-4, 0.2 K fuel and 0.1 K sodium. The nominal state keeps the tier's tolerances.
+  - Replicas now take 4 eigen states instead of 6, about 3 s instead of 7.5 s on the M2 (2.5×).
+  - The outputs are unchanged at every printed digit: `k_hot` 0.963609, 0.973376, 0.992071 and peak fuel 2,665.4, 2,733.0, 2,793.3 K for the first three replicas, the same as on the L4.
+  - The replica log prints each replica's phases. Before the fix the eigen solves took 85 % of the time.
+- **Fuel property temperature hold.** With the melt alarm off (the replicas), the pin solver evaluates the fuel conductivity and heat capacity at no more than 3,100 K, the correlations' limit. Replica 21 failed again later, in the paired peak-pin solve, when an intermediate Picard iterate overshot 3,100 K. It now converges to 3,029.3 K, just below the 3,043 K solidus. A replica that truly passes the solidus completes with a negative melt margin instead of failing.
+- **Transient BEPU above `standard`:** the replicas keep the `standard` mesh (8 × 18 `RZ`), like the steady BEPU. The 16 × 36 mesh made 59 replicas of 100 s take about an hour on the host CPU. Steps may grow to 0.5 s after the first 10 s, when only the expansion lags (10–20 s) and the coast-down act. Three standard CRW replicas take 13.7 s instead of 21.7 s on the M2, with the same final power (1.15×) and the same ULOF boiling time (about 22 s).
+
+**Still open: the batched S-curve is slower than the independent one.** On the L4 the 33G lanes solve their coarse systems on the CPU, while the independent solves use the device coarse solver. Only 3 lanes fit in memory, and they recreate their sessions at each batch. A device coarse solve inside the lanes and session reuse across batches are the next speed items, with the G4's 17 lanes as the real test.

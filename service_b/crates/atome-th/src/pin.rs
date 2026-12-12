@@ -331,6 +331,20 @@ impl PinSteadyWorkspace {
     }
 }
 
+/// Upper temperature of the fuel property correlations (Lucuta conductivity factors) `[K]`.
+const FUEL_PROPERTY_T_MAX_K: f64 = 3100.0;
+
+/// Temperature at which the fuel properties are evaluated: `t` itself, or, when the melt alarm is
+/// off (M8c BEPU replicas), `t` held at the correlations' 3,100 K limit, so a replica past the
+/// solidus still completes and reports its (negative) margin to melting.
+fn fuel_property_t(t: f64, config: &PinSolverConfig) -> f64 {
+    if config.check_melt {
+        t
+    } else {
+        t.min(FUEL_PROPERTY_T_MAX_K)
+    }
+}
+
 /// Series cladding-to-coolant conductance `G_conv` of the outer shell `[W/(m*K)]`.
 fn conv_conductance(mesh: &RadialMesh, h_conv_w_m2k: f64, k_last: f64) -> f64 {
     let nr = mesh.geom.n_radial();
@@ -351,12 +365,13 @@ fn evaluate_conductances_into(
     h_conv_w_m2k: f64,
     k_shell: &mut [f64],
     g_face: &mut [f64],
+    config: &PinSolverConfig,
 ) -> Result<PinScalarConductances, SolverErr> {
     let nr = mesh.geom.n_radial();
     let nf = mesh.geom.n_fuel;
     for (idx, &t) in t_state.iter().enumerate() {
         k_shell[idx] = if idx < nf {
-            fuel.conductivity(t)?
+            fuel.conductivity(fuel_property_t(t, config))?
         } else {
             clad.conductivity(t)?
         };
@@ -702,6 +717,7 @@ fn solve_pin_steady_shell_sources_with_ws(
         h_conv_w_m2k,
         &mut ws.k_shell,
         &mut ws.g_face,
+        config,
     )?;
 
     let mut iters_done = 0;
@@ -739,6 +755,7 @@ fn solve_pin_steady_shell_sources_with_ws(
             h_conv_w_m2k,
             &mut ws.k_shell,
             &mut ws.g_face,
+            config,
         )?;
         if picard_stop(max_diff, prev_diff, config.picard_tol_k, nr, t_max) {
             break;
@@ -813,6 +830,10 @@ pub fn solve_pin_step(
 /// Explicit `(1 - theta)` part of the conduction and wall fluxes at `t_prev`, written into
 /// `explicit_flux`. Returns the `t_prev` conductances (`ws.k_shell`, `ws.g_face` hold their fields)
 /// when they were evaluated, i.e. when `one_m_theta > 0`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit flux of the previous step needs the mesh, state, boundary, weights, materials, workspace, output and solver settings"
+)]
 fn compute_explicit_pin_flux(
     mesh: &RadialMesh,
     t_prev: &[f64],
@@ -821,6 +842,7 @@ fn compute_explicit_pin_flux(
     mats: (&MoxFuelSpec, &Clad316TiSpec, &GapModel),
     ws: &mut PinSteadyWorkspace,
     explicit_flux: &mut [f64],
+    config: &PinSolverConfig,
 ) -> Result<Option<PinScalarConductances>, SolverErr> {
     let (fuel, clad, gap) = mats;
     let (t_na_prev_k, h_conv_prev_w_m2k) = prev_bc;
@@ -836,6 +858,7 @@ fn compute_explicit_pin_flux(
             h_conv_prev_w_m2k,
             &mut ws.k_shell,
             &mut ws.g_face,
+            config,
         )?;
         for k in 0..nr {
             let l_in = if k == 0 {
@@ -874,6 +897,7 @@ fn assemble_transient_pin_tridiagonal(
     fuel: &MoxFuelSpec,
     clad: &Clad316TiSpec,
     ws: &mut PinSteadyWorkspace,
+    config: &PinSolverConfig,
 ) -> Result<(), SolverErr> {
     let nr = mesh.geom.n_radial();
     let nf = mesh.geom.n_fuel;
@@ -886,7 +910,8 @@ fn assemble_transient_pin_tridiagonal(
             t_cur[k]
         };
         let cap_k = if k < nf {
-            fuel.rho_kg_m3 * fuel.specific_heat(t_cap)? * mesh.area[k] / dt_s
+            fuel.rho_kg_m3 * fuel.specific_heat(fuel_property_t(t_cap, config))? * mesh.area[k]
+                / dt_s
         } else {
             clad.rho_kg_m3 * clad.specific_heat(t_cap)? * mesh.area[k] / dt_s
         };
@@ -1028,6 +1053,7 @@ fn pin_step_picard(
         (fuel, clad, gap),
         ws,
         explicit_flux,
+        config,
     )?;
 
     let mut t_cur = t_prev.to_vec();
@@ -1059,6 +1085,7 @@ fn pin_step_picard(
             h_conv_next_w_m2k,
             &mut ws.k_shell,
             g_face_cur,
+            config,
         )?,
     };
 
@@ -1079,6 +1106,7 @@ fn pin_step_picard(
             fuel,
             clad,
             ws,
+            config,
         )?;
 
         solve_tdma_f64(
@@ -1102,6 +1130,7 @@ fn pin_step_picard(
             h_conv_next_w_m2k,
             &mut ws.k_shell,
             g_face_cur,
+            config,
         )?;
         if picard_stop(max_diff, prev_diff, config.picard_tol_k, nr, t_max) {
             break;

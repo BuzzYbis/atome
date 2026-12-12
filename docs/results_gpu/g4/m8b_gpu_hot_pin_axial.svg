@@ -2,7 +2,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 518" width="760" height="518">
   <rect x="0" y="0" width="760" height="518" fill="#ffffff"/>
   <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
-    <text x="380.00" y="28" text-anchor="middle" font-size="16.0" font-weight="700">GPU Tier 2b Clad-Limiting MOX Pin #228 — SA #327 (q=-4, r=2) (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)</text>
+    <text x="380.00" y="28" text-anchor="middle" font-size="17.5" font-weight="700">Pin #228, SA #327 (q=-4, r=2) — RTX PRO 6000 Blackwell (sm_120)</text>
     <line x1="252.76" y1="114.00" x2="252.76" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
     <line x1="252.76" y1="456.00" x2="252.76" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
     <text x="252.76" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">50</text>
