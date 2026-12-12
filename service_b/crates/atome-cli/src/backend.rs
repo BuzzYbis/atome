@@ -51,6 +51,8 @@ pub(crate) struct CudaBackendCtx {
     pub(crate) lib: GpuKernelLibrary,
     pub(crate) sp3_cache: GpuSp3SessionCache,
     stage_bytes: usize,
+    stage_device_bytes: usize,
+    stage_device_ns: u64,
     stage_peak_vram_bytes: usize,
     stage_power_start_w: Option<f64>,
     stage_start: Instant,
@@ -70,6 +72,8 @@ impl CudaBackendCtx {
             lib,
             sp3_cache: GpuSp3SessionCache::new(),
             stage_bytes: 0,
+            stage_device_bytes: 0,
+            stage_device_ns: 0,
             stage_peak_vram_bytes: 0,
             stage_power_start_w: None,
             stage_start: Instant::now(),
@@ -98,6 +102,13 @@ impl CudaBackendCtx {
         self.sample_vram();
     }
 
+    pub(crate) fn record_kernel_traffic(&mut self, device_bytes: usize, kernel_ns: u64) {
+        if device_bytes > 0 && kernel_ns > 0 {
+            self.stage_device_bytes = self.stage_device_bytes.saturating_add(device_bytes);
+            self.stage_device_ns = self.stage_device_ns.saturating_add(kernel_ns);
+        }
+    }
+
     /// Records device memory in use measured outside this context's own calls (the M8c batched
     /// lanes allocate their own sessions) into the stage and suite peaks.
     pub(crate) fn note_used_vram(&mut self, used: usize) {
@@ -108,6 +119,8 @@ impl CudaBackendCtx {
     pub(crate) fn reset_stage(&mut self) {
         self.sp3_cache.clear();
         self.stage_bytes = 0;
+        self.stage_device_bytes = 0;
+        self.stage_device_ns = 0;
         self.stage_peak_vram_bytes = 0;
         self.stage_start = Instant::now();
         let (_, p0) =
@@ -151,7 +164,13 @@ impl CudaBackendCtx {
             (None, None) => None,
         };
         let peak_vram_mib = usize_to_f64(self.stage_peak_vram_bytes) / (1024.0 * 1024.0);
-        let gddr_bw_gbps = (usize_to_f64(bytes_moved) / 1.0e9) / dt_s;
+        let pcie_xfer_mib = usize_to_f64(bytes_moved) / (1024.0 * 1024.0);
+        let pcie_bw_gbps = (usize_to_f64(bytes_moved) / 1.0e9) / dt_s;
+        let kernel_mem_bw_gbps = (self.stage_device_bytes > 0 && self.stage_device_ns > 0)
+            .then(|| {
+                usize_to_f64(self.stage_device_bytes)
+                    / atome_kernel::cast::u64_to_f64(self.stage_device_ns)
+            });
         GpuTelemetrySample {
             gpu_model: self.rt.info.name.clone(),
             compute_backend: "CUDA (cudarc + cached BSR + f32 PCG + odCMFD + NVRTC)".to_owned(),
@@ -160,10 +179,12 @@ impl CudaBackendCtx {
             cuda_version: self.rt.info.cuda_version.clone(),
             ecc_enabled: self.rt.info.ecc_enabled,
             peak_vram_mib,
-            gddr_bw_gbps,
+            kernel_mem_bw_gbps,
             energy_joules,
             oracle_dk_eff_pcm: dk_pcm,
             oracle_pin_rel_err: pin_rel,
+            pcie_xfer_mib,
+            pcie_bw_gbps,
         }
     }
 }
@@ -346,7 +367,7 @@ impl ComputeBackend {
         }
     }
 
-    /// Captures finished GPU stage metrics `(peak_vram_mib, gddr_bw_gbps, energy_joules)` when on CUDA.
+    /// Captures finished GPU stage metrics `(peak_vram_mib, kernel_mem_bw_gbps, energy_joules)` when on CUDA.
     #[cfg_attr(
         not(feature = "cuda"),
         allow(
@@ -358,7 +379,7 @@ impl ComputeBackend {
         #[cfg(feature = "cuda")]
         if let Self::Cuda(ctx) = self {
             let s = ctx.finish_stage_sample(None, None);
-            return (Some(s.peak_vram_mib), Some(s.gddr_bw_gbps), s.energy_joules);
+            return (Some(s.peak_vram_mib), s.kernel_mem_bw_gbps, s.energy_joules);
         }
         (None, None, None)
     }
@@ -465,7 +486,11 @@ impl ComputeBackend {
                     &mut ctx.sp3_cache,
                 )
                 .map_err(|e| format!("gpu eigen cmfd: {e:?}"))?;
-            record_gpu_eigen(&sol, t0.elapsed(), ctx.sp3_cache.last_resident_stats());
+            let stats = ctx.sp3_cache.last_resident_stats();
+            record_gpu_eigen(&sol, t0.elapsed(), stats);
+            if let Some(st) = stats {
+                ctx.record_kernel_traffic(st.device_bytes, st.sweep_ns);
+            }
             ctx.record_bytes(bytes);
             return Ok(sol);
         }
@@ -621,7 +646,11 @@ impl ComputeBackend {
                     &mut ctx.sp3_cache,
                 )
                 .map_err(|e| format!("gpu adjoint cmfd: {e:?}"))?;
-            record_gpu_eigen(&sol, t0.elapsed(), ctx.sp3_cache.last_resident_stats());
+            let stats = ctx.sp3_cache.last_resident_stats();
+            record_gpu_eigen(&sol, t0.elapsed(), stats);
+            if let Some(st) = stats {
+                ctx.record_kernel_traffic(st.device_bytes, st.sweep_ns);
+            }
             ctx.record_bytes(bytes);
             return Ok(sol);
         }

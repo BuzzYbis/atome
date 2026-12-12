@@ -75,7 +75,7 @@ pub(crate) struct M8bBenchResult {
     pub(crate) th_bal_err: f64,
     pub(crate) wall_time_s: f64,
     pub(crate) peak_vram_mib: f64,
-    pub(crate) gddr_bw_gbps: f64,
+    pub(crate) kernel_mem_bw_gbps: Option<f64>,
     pub(crate) energy_joules: Option<f64>,
 }
 
@@ -332,7 +332,7 @@ fn run_cuda_verify_oracle_impl(opts: &OracleVerifyOpts) -> Result<bool, String> 
     };
 
     println!(
-        "cuda-verify-oracle [{} {}]: passed={} spmv={:.3e} prec_f32={:.3e} dk_eff={:.3e} adj_pcm={:.3e} pin_rel={:.3e} cram_rel={:.3e} cram_atom={:.3e} m8a_na_k={:.3e} m8a_pin_k={:.3e} m8a_bal={:.3e} vram_mib={:.2} bw_gbps={:.2} energy_j={}",
+        "cuda-verify-oracle [{} {}]: passed={} spmv={:.3e} prec_f32={:.3e} dk_eff={:.3e} adj_pcm={:.3e} pin_rel={:.3e} cram_rel={:.3e} cram_atom={:.3e} m8a_na_k={:.3e} m8a_pin_k={:.3e} m8a_bal={:.3e} vram_mib={:.2} kernel_bw={} pcie={:.1}MiB({:.3}GB/s) energy_j={}",
         sample.gpu_model,
         sample.gpu_arch,
         report.all_passed,
@@ -347,7 +347,11 @@ fn run_cuda_verify_oracle_impl(opts: &OracleVerifyOpts) -> Result<bool, String> 
         report.m8a_max_dt_pin_k,
         report.m8a_energy_bal_err,
         sample.peak_vram_mib,
-        sample.gddr_bw_gbps,
+        sample
+            .kernel_mem_bw_gbps
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.1}GB/s")),
+        sample.pcie_xfer_mib,
+        sample.pcie_bw_gbps,
         sample
             .energy_joules
             .map_or_else(|| "N/A".to_owned(), |e| format!("{e:.2}")),
@@ -1186,6 +1190,7 @@ fn run_spx_33g_tier2b_scale_bench(
         scp_foll: 5,
         sac_abs: 6,
         dimep_dil: 7,
+        neutron_guide: 7,
         steel_refl: 8,
         na_plenum: 9,
     };
@@ -1249,6 +1254,9 @@ fn run_spx_33g_tier2b_scale_bench(
         .sp3_cache
         .last_resident_stats()
         .filter(|st| st.sweep_ns > 0 && st.device_bytes > 0);
+    if let Some(st) = resident {
+        ctx.record_kernel_traffic(st.device_bytes, st.sweep_ns);
+    }
     let kernel_bw_gbps = resident
         .map(|st| usize_to_f64(st.device_bytes) / 1.0e9 / (u64_to_f64(st.sweep_ns) * 1.0e-9));
     let device_gib = resident.map(|st| usize_to_f64(st.device_bytes) / f64::from(1_u32 << 30));
@@ -1335,10 +1343,6 @@ fn build_m8b_summary_rows(
         ("spx33g_wall_s", format!("{:.4}", spx33g.wall_s)),
         ("spx33g_cmfd_wall_s", format!("{:.4}", spx33g.cmfd_wall_s)),
         ("spx33g_fine_wall_s", format!("{:.4}", spx33g.fine_wall_s)),
-        // `spx33g_bw_gbps` and `gddr_bw_gbps` are host <-> device (PCIe) traffic over the wall
-        // time, kept under their old names for the report; `*_pcie_*` name them correctly and
-        // `*kernel*_bw_gbps` is the device memory throughput of the fine sweeps.
-        ("spx33g_bw_gbps", format!("{:.2}", spx33g.bw_gbps)),
         ("spx33g_pcie_gbps", format!("{:.3}", spx33g.bw_gbps)),
         (
             "spx33g_pcie_mib",
@@ -1390,12 +1394,13 @@ fn build_m8b_summary_rows(
         ("ptx_cache_hits", times.ptx_cache_hits.to_string()),
         ("ptx_cache_misses", times.ptx_cache_misses.to_string()),
         ("peak_vram_mib", format!("{:.2}", sample.peak_vram_mib)),
-        ("gddr_bw_gbps", format!("{:.2}", sample.gddr_bw_gbps)),
-        ("pcie_bw_gbps", format!("{:.3}", sample.gddr_bw_gbps)),
+        ("pcie_xfer_mib", format!("{:.2}", sample.pcie_xfer_mib)),
+        ("pcie_bw_gbps", format!("{:.3}", sample.pcie_bw_gbps)),
         (
             "kernel_mem_bw_gbps",
-            spx33g
-                .kernel_bw_gbps
+            sample
+                .kernel_mem_bw_gbps
+                .or(spx33g.kernel_bw_gbps)
                 .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.1}")),
         ),
         (
@@ -1453,6 +1458,16 @@ fn prepare_m8b_conf1_setup(
     Ok((conf1, mesh_label, eff_nz, t_host.elapsed().as_secs_f64()))
 }
 
+fn record_resident_kernel_stats(
+    ctx: &mut CudaBackendCtx,
+    fwd: Option<atome_cuda::ResidentGpuStats>,
+    adj: Option<atome_cuda::ResidentGpuStats>,
+) {
+    for st in [fwd, adj].into_iter().flatten() {
+        ctx.record_kernel_traffic(st.device_bytes, st.sweep_ns);
+    }
+}
+
 fn execute_m8b_gpu_stages(
     ctx: &mut CudaBackendCtx,
     out_dir: &Path,
@@ -1491,6 +1506,7 @@ fn execute_m8b_gpu_stages(
             &mut ctx.sp3_cache,
         )
         .map_err(|e| format!("m8b sp3 cmfd eigen: {e:?}"))?;
+    let fwd_stats = ctx.sp3_cache.last_resident_stats();
     let (adj, b_adj) = sp3
         .solve_adjoint_cmfd_gpu_cached(
             &conf1.mesh,
@@ -1504,6 +1520,7 @@ fn execute_m8b_gpu_stages(
             &mut ctx.sp3_cache,
         )
         .map_err(|e| format!("m8b sp3 cmfd adjoint: {e:?}"))?;
+    let adj_stats = ctx.sp3_cache.last_resident_stats();
     let t_prep = Instant::now();
     let real_pf = compute_spx_real_m8b_powers_and_flows(&conf1, &fwd.solution.flux)?;
     let prep_s = t_prep.elapsed().as_secs_f64();
@@ -1515,6 +1532,7 @@ fn execute_m8b_gpu_stages(
             &conf1.pin_form_factors,
         )
         .map_err(|e| format!("m8b pin recon: {e:?}"))?;
+    record_resident_kernel_stats(ctx, fwd_stats, adj_stats);
     let sp3_s = (t_sp3.elapsed().as_secs_f64() - prep_s).max(0.0);
     let b_sp3 = b_fwd.saturating_add(b_adj).saturating_add(b_pins);
     ctx.record_bytes(b_sp3);
@@ -1586,6 +1604,59 @@ fn execute_m8b_gpu_stages(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prints compact one-line summary of M8b GPU benchmark stage metrics and telemetry"
+)]
+fn print_m8b_complete_summary(
+    sample: &GpuTelemetrySample,
+    prec: &SimPrecision,
+    pass: &M8bGpuPassOut,
+    times: &M8bStageTimes,
+) {
+    println!(
+        "m8b-bench COMPLETE [{} {} | {}]: mesh={}x{}L k_fwd={:.7} |k_adj-k_fwd|={:.3e} pcm pins={} sp3={:.3}s 33g({}x{}G)={:.3}s(cmfd={:.3}s/fine={:.3}s,kern={}) cram={:.3}s ({}/{} {:.3e}) th={:.3}s (pins={} sub={} bal={:.3e}) vram={:.1} MiB kernel_bw={} pcie={:.1} MiB ({:.3} GB/s) solver={:.3}s oracle={:.2}s setup={:.2}s nvrtc={:.3}s(hits={}/{}) total={:.3}s",
+        sample.gpu_model,
+        sample.gpu_arch,
+        prec.tier.as_str(),
+        pass.mesh_label,
+        pass.nz_3d,
+        pass.keff_fwd,
+        (pass.keff_adj - pass.keff_fwd).abs() * 1.0e5,
+        pass.n_pins_recon,
+        pass.sp3_s,
+        pass.spx33g.cells,
+        pass.spx33g.groups,
+        pass.spx33g.wall_s,
+        pass.spx33g.cmfd_wall_s,
+        pass.spx33g.fine_wall_s,
+        pass.spx33g
+            .kernel_bw_gbps
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.1}GB/s")),
+        pass.cram_s,
+        pass.cram.0,
+        pass.cram.1,
+        pass.cram.2,
+        pass.tier2b_th_s,
+        pass.th_m.n_pins,
+        pass.th_m.n_sub,
+        pass.th_m.max_energy_bal_err,
+        sample.peak_vram_mib,
+        sample
+            .kernel_mem_bw_gbps
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.1} GB/s")),
+        sample.pcie_xfer_mib,
+        sample.pcie_bw_gbps,
+        times.solver_wall_s,
+        times.oracle_wall_s,
+        times.host_setup_s,
+        times.nvrtc_init_s,
+        times.ptx_cache_hits,
+        times.ptx_cache_hits + times.ptx_cache_misses,
+        times.total_dur.as_secs_f64()
+    );
+}
+
 /// Executes Milestone 8b GPU full-core benchmark on an active `ComputeBackend::Cuda` session.
 ///
 /// # Errors
@@ -1610,7 +1681,7 @@ pub(crate) fn run_m8b_bench_with_backend(
     let pin_rel = pass.oracle_report.as_ref().map(|r| r.spx_pin_max_rel_err);
     let solver_wall_s = pass.sp3_s + pass.spx33g.wall_s + pass.cram_s + pass.tier2b_th_s;
     let total_dur = t_start.elapsed();
-    let (sample, (nvrtc_init_s, ptx_cache_hits, ptx_cache_misses)) = {
+    let (mut sample, (nvrtc_init_s, ptx_cache_hits, ptx_cache_misses)) = {
         let ComputeBackend::Cuda(ctx) = backend else {
             return Err("m8b-bench requires ComputeBackend::Cuda".to_owned());
         };
@@ -1619,6 +1690,9 @@ pub(crate) fn run_m8b_bench_with_backend(
         let nv = ctx.nvrtc_telemetry();
         (s, nv)
     };
+    if sample.kernel_mem_bw_gbps.is_none() {
+        sample.kernel_mem_bw_gbps = pass.spx33g.kernel_bw_gbps;
+    }
     let vram_bytes = sample.peak_vram_mib * 1024.0 * 1024.0;
     if vram_bytes > usize_to_f64(MAX_M8B_VRAM_BYTES) {
         return Err(format!(
@@ -1664,41 +1738,7 @@ pub(crate) fn run_m8b_bench_with_backend(
         &sample,
     )?;
 
-    println!(
-        "m8b-bench COMPLETE [{} {} | {}]: mesh={}x{}L k_fwd={:.7} |k_adj-k_fwd|={:.3e} pcm pins={} sp3={:.3}s 33g({}x{}G)={:.3}s(cmfd={:.3}s/fine={:.3}s,{:.1}GB/s) cram={:.3}s ({}/{} {:.3e}) th={:.3}s (pins={} sub={} bal={:.3e}) vram={:.1} MiB bw={:.1} GB/s solver={:.3}s oracle={:.2}s setup={:.2}s nvrtc={:.3}s(hits={}/{}) total={:.3}s",
-        sample.gpu_model,
-        sample.gpu_arch,
-        prec.tier.as_str(),
-        pass.mesh_label,
-        pass.nz_3d,
-        pass.keff_fwd,
-        (pass.keff_adj - pass.keff_fwd).abs() * 1.0e5,
-        pass.n_pins_recon,
-        pass.sp3_s,
-        pass.spx33g.cells,
-        pass.spx33g.groups,
-        pass.spx33g.wall_s,
-        pass.spx33g.cmfd_wall_s,
-        pass.spx33g.fine_wall_s,
-        pass.spx33g.bw_gbps,
-        pass.cram_s,
-        pass.cram.0,
-        pass.cram.1,
-        pass.cram.2,
-        pass.tier2b_th_s,
-        pass.th_m.n_pins,
-        pass.th_m.n_sub,
-        pass.th_m.max_energy_bal_err,
-        sample.peak_vram_mib,
-        sample.gddr_bw_gbps,
-        solver_wall_s,
-        pass.oracle_wall_s,
-        pass.host_setup_s,
-        nvrtc_init_s,
-        ptx_cache_hits,
-        ptx_cache_hits + ptx_cache_misses,
-        total_dur.as_secs_f64()
-    );
+    print_m8b_complete_summary(&sample, prec, &pass, &times);
 
     Ok(M8bBenchResult {
         gpu_name: sample.gpu_model,
@@ -1714,7 +1754,7 @@ pub(crate) fn run_m8b_bench_with_backend(
         th_bal_err: pass.th_m.max_energy_bal_err,
         wall_time_s: solver_wall_s,
         peak_vram_mib: sample.peak_vram_mib,
-        gddr_bw_gbps: sample.gddr_bw_gbps,
+        kernel_mem_bw_gbps: sample.kernel_mem_bw_gbps,
         energy_joules: sample.energy_joules,
     })
 }

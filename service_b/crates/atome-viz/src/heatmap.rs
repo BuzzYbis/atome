@@ -430,42 +430,103 @@ fn write_axes_and_colorbar(
     );
 }
 
-const RZ_MAX_RENDER_R: usize = 160;
-const RZ_MAX_RENDER_Z: usize = 240;
+const RZ_PNG_W: usize = 320;
+const RZ_PNG_H: usize = 240;
 
-fn downsample_rz_for_svg(
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let trip = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(B64_TABLE[usize::try_from((trip >> 18) & 0x3f).unwrap_or(0)]));
+        out.push(char::from(B64_TABLE[usize::try_from((trip >> 12) & 0x3f).unwrap_or(0)]));
+        out.push(if chunk.len() > 1 {
+            char::from(B64_TABLE[usize::try_from((trip >> 6) & 0x3f).unwrap_or(0)])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(B64_TABLE[usize::try_from(trip & 0x3f).unwrap_or(0)])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn encode_png_base64(
+    width: usize,
+    height: usize,
+    color_type: png::ColorType,
+    pixels: &[u8],
+) -> Result<String, VizError> {
+    let w_u32 =
+        u32::try_from(width).map_err(|_| VizError::Render("PNG width overflow".to_owned()))?;
+    let h_u32 =
+        u32::try_from(height).map_err(|_| VizError::Render("PNG height overflow".to_owned()))?;
+    let mut buf = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut buf, w_u32, h_u32);
+        encoder.set_color(color_type);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Best);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| VizError::Render(format!("PNG header: {e}")))?;
+        writer
+            .write_image_data(pixels)
+            .map_err(|e| VizError::Render(format!("PNG encode: {e}")))?;
+    }
+    Ok(encode_base64(&buf))
+}
+
+fn render_rz_png_base64(
     r_edges: &[f64],
     z_edges: &[f64],
     values: &[f64],
-) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    layout: &HeatmapLayout,
+    colormap: ColorMap,
+) -> Result<String, VizError> {
     let nr = r_edges.len() - 1;
     let nz = z_edges.len() - 1;
-    let out_nr = nr.min(RZ_MAX_RENDER_R);
-    let out_nz = nz.min(RZ_MAX_RENDER_Z);
-    let r_bounds: Vec<usize> = (0..=out_nr).map(|i| i * nr / out_nr).collect();
-    let z_bounds: Vec<usize> = (0..=out_nz).map(|i| i * nz / out_nz).collect();
-    let out_r: Vec<f64> = r_bounds.iter().map(|&idx| r_edges[idx]).collect();
-    let out_z: Vec<f64> = z_bounds.iter().map(|&idx| z_edges[idx]).collect();
-    let mut out_vals = Vec::with_capacity(out_nr * out_nz);
+    let r_lo = layout.x_lo;
+    let r_span = layout.x_hi - r_lo;
+    let z_lo = layout.y_lo;
+    let z_hi = layout.y_hi;
+    let z_span = z_hi - z_lo;
 
-    for oz in 0..out_nz {
-        let (iz0, iz1) = (z_bounds[oz], z_bounds[oz + 1]);
-        for or in 0..out_nr {
-            let (ir0, ir1) = (r_bounds[or], r_bounds[or + 1]);
-            let mut w_val = 0.0_f64;
-            let mut w_tot = 0.0_f64;
-            for iz in iz0..iz1 {
-                let dz = z_edges[iz + 1] - z_edges[iz];
-                for ir in ir0..ir1 {
-                    let w = dz * (r_edges[ir + 1] * r_edges[ir + 1] - r_edges[ir] * r_edges[ir]);
-                    w_val += w * values[iz * nr + ir];
-                    w_tot += w;
-                }
-            }
-            out_vals.push(if w_tot > 0.0 { w_val / w_tot } else { 0.0 });
+    let ir_cols: Vec<usize> = (0..RZ_PNG_W)
+        .map(|ix| {
+            let r_phys = r_lo + ((cast::usize_to_f64(ix) + 0.5) / cast::usize_to_f64(RZ_PNG_W)) * r_span;
+            r_edges
+                .partition_point(|&e| e <= r_phys)
+                .saturating_sub(1)
+                .min(nr - 1)
+        })
+        .collect();
+    let iz_rows: Vec<usize> = (0..RZ_PNG_H)
+        .map(|iy| {
+            let z_phys = z_hi - ((cast::usize_to_f64(iy) + 0.5) / cast::usize_to_f64(RZ_PNG_H)) * z_span;
+            z_edges
+                .partition_point(|&e| e <= z_phys)
+                .saturating_sub(1)
+                .min(nz - 1)
+        })
+        .collect();
+
+    let mut pixels = Vec::with_capacity(RZ_PNG_W * RZ_PNG_H * 3);
+    for &iz in &iz_rows {
+        let row_off = iz * nr;
+        for &ir in &ir_cols {
+            let rgb = sample_rgb(colormap, values[row_off + ir], layout.v_lo, layout.v_hi);
+            pixels.extend_from_slice(&rgb);
         }
     }
-    (out_r, out_z, out_vals)
+    encode_png_base64(RZ_PNG_W, RZ_PNG_H, png::ColorType::Rgb, &pixels)
 }
 
 fn write_rz_rle_rows(
@@ -577,16 +638,8 @@ pub fn write_rz_heatmap_svg(
         max_cb_tick_w,
     };
 
-    let (down_r, down_z, down_v);
-    let (draw_r, draw_z, draw_v) = if !spec.show_cell_edges && nr * nz > 20_000 {
-        (down_r, down_z, down_v) = downsample_rz_for_svg(r_edges, z_edges, values);
-        (down_r.as_slice(), down_z.as_slice(), down_v.as_slice())
-    } else {
-        (r_edges, z_edges, values)
-    };
-    let draw_nr = draw_r.len() - 1;
-    let draw_nz = draw_z.len() - 1;
-    let mut svg = String::with_capacity(draw_v.len() * 64 + 4096);
+    let use_png = !spec.show_cell_edges && nr * nz > 2_500;
+    let mut svg = String::with_capacity(if use_png { 8192 } else { values.len() * 64 + 4096 });
     write_svg_header_and_title(&mut svg, &layout, spec, "cbgrad_rz", "clip_rz");
 
     if spec.show_cell_edges {
@@ -599,36 +652,42 @@ pub fn write_rz_heatmap_svg(
             svg,
             r##"    <g clip-path="url(#clip_rz)" stroke="#1e293b" stroke-opacity="{edge_op}" stroke-width="{edge_w}">"##
         );
-        for iz in 0..draw_nz {
-            let z0 = draw_z[iz];
-            let z1 = draw_z[iz + 1];
+        for iz in 0..nz {
+            let z0 = z_edges[iz];
+            let z1 = z_edges[iz + 1];
             let y_top = layout.py + layout.ph * (1.0 - (z1 - z_lo) / (z_hi - z_lo));
             let y_bot = layout.py + layout.ph * (1.0 - (z0 - z_lo) / (z_hi - z_lo));
             let rect_h = (y_bot - y_top).max(0.2);
-            for ir in 0..draw_nr {
-                let r0 = draw_r[ir];
-                let r1 = draw_r[ir + 1];
+            for ir in 0..nr {
+                let r0 = r_edges[ir];
+                let r1 = r_edges[ir + 1];
                 let x0 = layout.px + layout.pw * ((r0 - r_lo) / (r_hi - r_lo));
                 let x1 = layout.px + layout.pw * ((r1 - r_lo) / (r_hi - r_lo));
                 let rect_w = (x1 - x0).max(0.2);
-                let fill = hex_color(sample_rgb(
-                    spec.colormap,
-                    draw_v[iz * draw_nr + ir],
-                    v_lo,
-                    v_hi,
-                ));
+                let fill = hex_color(sample_rgb(spec.colormap, values[iz * nr + ir], v_lo, v_hi));
                 let _ = writeln!(
                     svg,
                     r#"      <rect x="{x0:.2}" y="{y_top:.2}" width="{rect_w:.2}" height="{rect_h:.2}" fill="{fill}"/>"#
                 );
             }
         }
+    } else if use_png {
+        let b64 = render_rz_png_base64(r_edges, z_edges, values, &layout, spec.colormap)?;
+        let _ = writeln!(svg, r#"    <g clip-path="url(#clip_rz)">"#);
+        let _ = writeln!(
+            svg,
+            r#"      <image x="{px:.2}" y="{py:.2}" width="{pw:.2}" height="{ph:.2}" preserveAspectRatio="none" href="data:image/png;base64,{b64}"/>"#,
+            px = layout.px,
+            py = layout.py,
+            pw = layout.pw,
+            ph = layout.ph,
+        );
     } else {
         let _ = writeln!(
             svg,
             r#"    <g clip-path="url(#clip_rz)" shape-rendering="crispEdges" stroke="none">"#
         );
-        write_rz_rle_rows(&mut svg, &layout, draw_r, draw_z, draw_v, spec.colormap);
+        write_rz_rle_rows(&mut svg, &layout, r_edges, z_edges, values, spec.colormap);
     }
     let _ = writeln!(svg, "    </g>");
 
@@ -740,6 +799,184 @@ fn write_polygon_region_interfaces(
     }
 }
 
+#[inline]
+fn tri_edge(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+fn rasterize_triangle_ss2(
+    ss_buf: &mut [u8],
+    ss_w: usize,
+    ss_h: usize,
+    tri: [[f64; 2]; 3],
+    fill: [u8; 3],
+) {
+    let [p0, p1, p2] = tri;
+    let area2 = tri_edge(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]).abs();
+    let eps = -1.0e-4 * area2.max(1.0);
+    let min_x = p0[0].min(p1[0]).min(p2[0]).floor();
+    let max_x = p0[0].max(p1[0]).max(p2[0]).ceil();
+    let min_y = p0[1].min(p1[1]).min(p2[1]).floor();
+    let max_y = p0[1].max(p1[1]).max(p2[1]).ceil();
+    let ix0 = cast::f64_to_usize_nonneg(min_x).min(ss_w);
+    let ix1 = cast::f64_to_usize_nonneg(max_x).min(ss_w);
+    let iy0 = cast::f64_to_usize_nonneg(min_y).min(ss_h);
+    let iy1 = cast::f64_to_usize_nonneg(max_y).min(ss_h);
+    for iy in iy0..iy1 {
+        let py = cast::usize_to_f64(iy) + 0.5;
+        let row_off = iy * ss_w;
+        for ix in ix0..ix1 {
+            let px = cast::usize_to_f64(ix) + 0.5;
+            let e0 = tri_edge(p0[0], p0[1], p1[0], p1[1], px, py);
+            let e1 = tri_edge(p1[0], p1[1], p2[0], p2[1], px, py);
+            let e2 = tri_edge(p2[0], p2[1], p0[0], p0[1], px, py);
+            let inside = (e0 >= eps && e1 >= eps && e2 >= eps)
+                || (e0 <= -eps && e1 <= -eps && e2 <= -eps);
+            if inside {
+                let dst = (row_off + ix) * 4;
+                ss_buf[dst] = fill[0];
+                ss_buf[dst + 1] = fill[1];
+                ss_buf[dst + 2] = fill[2];
+                ss_buf[dst + 3] = 255;
+            }
+        }
+    }
+}
+
+fn downsample_ss2_rgba(ss_buf: &[u8], out_w: usize, out_h: usize) -> Vec<u8> {
+    let ss_w = out_w * 2;
+    let mut out = vec![0_u8; out_w * out_h * 4];
+    for oy in 0..out_h {
+        let sy0 = oy * 2;
+        for ox in 0..out_w {
+            let sx0 = ox * 2;
+            let mut r_sum = 0_u16;
+            let mut g_sum = 0_u16;
+            let mut b_sum = 0_u16;
+            let mut cov = 0_u16;
+            for dy in 0..2 {
+                let row = (sy0 + dy) * ss_w;
+                for dx in 0..2 {
+                    let src = (row + sx0 + dx) * 4;
+                    if ss_buf[src + 3] > 0 {
+                        r_sum += u16::from(ss_buf[src]);
+                        g_sum += u16::from(ss_buf[src + 1]);
+                        b_sum += u16::from(ss_buf[src + 2]);
+                        cov += 1;
+                    }
+                }
+            }
+            if let (Some(r), Some(g), Some(b)) = (
+                r_sum.checked_div(cov),
+                g_sum.checked_div(cov),
+                b_sum.checked_div(cov),
+            ) {
+                let dst = (oy * out_w + ox) * 4;
+                out[dst] = u8::try_from(r).unwrap_or(255);
+                out[dst + 1] = u8::try_from(g).unwrap_or(255);
+                out[dst + 2] = u8::try_from(b).unwrap_or(255);
+                out[dst + 3] = u8::try_from((cov * 255 + 2) / 4).unwrap_or(255);
+            }
+        }
+    }
+    out
+}
+
+struct PolygonCells<'a> {
+    points_2d: &'a [[f64; 2]],
+    verts_per_cell: usize,
+    cell_vertices: &'a [u32],
+    values: &'a [f64],
+}
+
+fn render_polygon_png_base64(
+    cells: &PolygonCells<'_>,
+    layout: &HeatmapLayout,
+    scale: f64,
+    colormap: ColorMap,
+) -> Result<String, VizError> {
+    let out_w = cast::f64_to_usize_nonneg(layout.pw.ceil()).max(1);
+    let out_h = cast::f64_to_usize_nonneg(layout.ph.ceil()).max(1);
+    let ss_w = out_w * 2;
+    let ss_h = out_h * 2;
+    let sx_scale = cast::usize_to_f64(ss_w) * scale / layout.pw;
+    let sy_scale = cast::usize_to_f64(ss_h) / layout.ph;
+    let map_ss = |p: [f64; 2]| -> [f64; 2] {
+        [
+            (p[0] - layout.x_lo) * sx_scale,
+            (layout.ph - (p[1] - layout.y_lo) * scale) * sy_scale,
+        ]
+    };
+
+    let mut ss_buf = vec![0_u8; ss_w * ss_h * 4];
+    for (cell_i, &val) in cells.values.iter().enumerate() {
+        let base = cell_i * cells.verts_per_cell;
+        let fill = sample_rgb(colormap, val, layout.v_lo, layout.v_hi);
+        let a = map_ss(cells.points_2d[cast::u32_to_usize(cells.cell_vertices[base])]);
+        for k in 1..(cells.verts_per_cell - 1) {
+            let b = map_ss(cells.points_2d[cast::u32_to_usize(cells.cell_vertices[base + k])]);
+            let c =
+                map_ss(cells.points_2d[cast::u32_to_usize(cells.cell_vertices[base + k + 1])]);
+            rasterize_triangle_ss2(&mut ss_buf, ss_w, ss_h, [a, b, c], fill);
+        }
+    }
+    let rgba = downsample_ss2_rgba(&ss_buf, out_w, out_h);
+    encode_png_base64(out_w, out_h, png::ColorType::Rgba, &rgba)
+}
+
+fn write_vector_polygons(
+    svg: &mut String,
+    cells: &PolygonCells<'_>,
+    layout: &HeatmapLayout,
+    scale: f64,
+    spec: &HeatmapSpec<'_>,
+) {
+    let map_x = |x: f64| -> f64 { layout.px + (x - layout.x_lo) * scale };
+    let map_y = |y: f64| -> f64 { layout.py + layout.ph - (y - layout.y_lo) * scale };
+
+    if spec.show_cell_edges {
+        let (edge_w, edge_op) = if cells.values.len() >= 300 {
+            ("0.35", "0.18")
+        } else {
+            ("0.55", "0.24")
+        };
+        let _ = writeln!(
+            svg,
+            r##"    <g clip-path="url(#clip_poly)" stroke="#1e293b" stroke-opacity="{edge_op}" stroke-width="{edge_w}" stroke-linejoin="round">"##
+        );
+    } else {
+        let _ = writeln!(
+            svg,
+            r#"    <g clip-path="url(#clip_poly)" stroke-width="0.55" stroke-linejoin="round">"#
+        );
+    }
+
+    let mut pts_buf = String::with_capacity(96);
+    for (cell_i, &val) in cells.values.iter().enumerate() {
+        pts_buf.clear();
+        let base = cell_i * cells.verts_per_cell;
+        for (vi, &v_idx) in cells.cell_vertices[base..base + cells.verts_per_cell]
+            .iter()
+            .enumerate()
+        {
+            let [x, y] = cells.points_2d[cast::u32_to_usize(v_idx)];
+            if vi > 0 {
+                pts_buf.push(' ');
+            }
+            let _ = write!(pts_buf, "{:.2},{:.2}", map_x(x), map_y(y));
+        }
+        let fill = hex_color(sample_rgb(spec.colormap, val, layout.v_lo, layout.v_hi));
+        if spec.show_cell_edges {
+            let _ = writeln!(svg, r#"      <polygon points="{pts_buf}" fill="{fill}"/>"#);
+        } else {
+            let _ = writeln!(
+                svg,
+                r#"      <polygon points="{pts_buf}" fill="{fill}" stroke="{fill}"/>"#
+            );
+        }
+    }
+}
+
 /// Renders an isotropic 1:1 polygonal 2D core map (hexagons `verts_per_cell = 6` or sub-triangles
 /// `verts_per_cell = 3`) to a publication-grade vector SVG heatmap.
 ///
@@ -804,52 +1041,29 @@ pub fn write_polygon_heatmap_svg(
         max_cb_tick_w,
     };
 
-    let map_x = |x: f64| -> f64 { layout.px + (x - dom_x0) * scale };
-    let map_y = |y: f64| -> f64 { layout.py + layout.ph - (y - dom_y0) * scale };
-
-    let mut svg = String::with_capacity(values.len() * 110 + 4096);
+    let use_png = !spec.show_cell_edges && values.len() > 2_000;
+    let mut svg = String::with_capacity(if use_png { 8192 } else { values.len() * 110 + 4096 });
     write_svg_header_and_title(&mut svg, &layout, spec, "cbgrad_poly", "clip_poly");
 
-    if spec.show_cell_edges {
-        let (edge_w, edge_op) = if values.len() >= 300 {
-            ("0.35", "0.18")
-        } else {
-            ("0.55", "0.24")
-        };
+    let cells = PolygonCells {
+        points_2d,
+        verts_per_cell,
+        cell_vertices,
+        values,
+    };
+    if use_png {
+        let b64 = render_polygon_png_base64(&cells, &layout, scale, spec.colormap)?;
+        let _ = writeln!(svg, r#"    <g clip-path="url(#clip_poly)">"#);
         let _ = writeln!(
             svg,
-            r##"    <g clip-path="url(#clip_poly)" stroke="#1e293b" stroke-opacity="{edge_op}" stroke-width="{edge_w}" stroke-linejoin="round">"##
+            r#"      <image x="{px:.2}" y="{py:.2}" width="{pw:.2}" height="{ph:.2}" preserveAspectRatio="none" href="data:image/png;base64,{b64}"/>"#,
+            px = layout.px,
+            py = layout.py,
+            pw = layout.pw,
+            ph = layout.ph,
         );
     } else {
-        let _ = writeln!(
-            svg,
-            r#"    <g clip-path="url(#clip_poly)" stroke-width="0.55" stroke-linejoin="round">"#
-        );
-    }
-
-    let mut pts_buf = String::with_capacity(96);
-    for (cell_i, &val) in values.iter().enumerate() {
-        pts_buf.clear();
-        let base = cell_i * verts_per_cell;
-        for (vi, &v_idx) in cell_vertices[base..base + verts_per_cell]
-            .iter()
-            .enumerate()
-        {
-            let [x, y] = points_2d[cast::u32_to_usize(v_idx)];
-            if vi > 0 {
-                pts_buf.push(' ');
-            }
-            let _ = write!(pts_buf, "{:.2},{:.2}", map_x(x), map_y(y));
-        }
-        let fill = hex_color(sample_rgb(spec.colormap, val, v_lo, v_hi));
-        if spec.show_cell_edges {
-            let _ = writeln!(svg, r#"      <polygon points="{pts_buf}" fill="{fill}"/>"#);
-        } else {
-            let _ = writeln!(
-                svg,
-                r#"      <polygon points="{pts_buf}" fill="{fill}" stroke="{fill}"/>"#
-            );
-        }
+        write_vector_polygons(&mut svg, &cells, &layout, scale, spec);
     }
     let _ = writeln!(svg, "    </g>");
 
@@ -1289,7 +1503,7 @@ mod tests {
         assert!(!cat_svg.contains("<linearGradient"));
         assert!(cat_svg.contains("IC MOX") && cat_svg.contains("OC MOX"));
 
-        // Ultra-fine 200x400 RZ heatmap stays compact (< 1.5 MiB) and preserves exact color extrema
+        // Ultra-fine 200x400 RZ heatmap stays compact (< 100 KiB embedded PNG) and preserves extrema
         let ultra_r: Vec<f64> = (0..=200).map(|i| 0.5 * cast::usize_to_f64(i)).collect();
         let ultra_z: Vec<f64> = (0..=400).map(|i| 0.25 * cast::usize_to_f64(i)).collect();
         let mut ultra_vals = vec![500.0_f64; 200 * 400];
@@ -1300,12 +1514,72 @@ mod tests {
             .expect("ultra 200x400 rz svg");
         let ultra_svg = fs::read_to_string(&ultra_path).expect("read ultra svg");
         assert!(ultra_svg.contains("<svg") && ultra_svg.contains("</svg>"));
+        assert!(ultra_svg.contains("data:image/png;base64,"));
         assert!(
-            ultra_svg.len() < 1_500_000,
-            "ultra SVG size {} should stay < 1.5 MB",
+            ultra_svg.len() < 100_000,
+            "ultra SVG size {} should stay < 100 KB",
             ultra_svg.len()
         );
 
         fs::remove_dir_all(&dir).expect("cleanup fine heatmap temp dir");
+    }
+
+    #[test]
+    fn dense_tri_grid_embeds_compact_png_with_vector_interfaces() {
+        let dir = crate::unique_temp_dir("heatmap_dense_poly");
+        let (nx, ny) = (40_usize, 30_usize);
+        let mut g_pts = Vec::with_capacity((nx + 1) * (ny + 1));
+        for iy in 0..=ny {
+            for ix in 0..=nx {
+                g_pts.push([cast::usize_to_f64(ix), cast::usize_to_f64(iy)]);
+            }
+        }
+        let n_tris = nx * ny * 2;
+        let mut g_verts = Vec::with_capacity(n_tris * 3);
+        let mut g_vals = Vec::with_capacity(n_tris);
+        let mut g_regs = Vec::with_capacity(n_tris);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let v00 = u32::try_from(iy * (nx + 1) + ix).expect("v00");
+                let v10 = v00 + 1;
+                let v01 = v00 + u32::try_from(nx + 1).expect("row stride");
+                let v11 = v01 + 1;
+                g_verts.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+                let val = cast::usize_to_f64(ix + iy);
+                g_vals.extend_from_slice(&[val, val + 0.5]);
+                let reg = usize::from(ix >= nx / 2);
+                g_regs.extend_from_slice(&[reg, reg]);
+            }
+        }
+        let dense_poly_path = dir.join("poly_dense.svg");
+        let spec_dense_poly = HeatmapSpec {
+            title: "Dense Tri Grid",
+            subtitle: "2,400 triangles",
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "val [-]",
+            colormap: ColorMap::Viridis,
+            show_cell_edges: false,
+        };
+        write_polygon_heatmap_svg(
+            &dense_poly_path,
+            &g_pts,
+            3,
+            &g_verts,
+            &g_vals,
+            Some(&g_regs),
+            &spec_dense_poly,
+        )
+        .expect("dense poly svg");
+        let dense_svg = fs::read_to_string(&dense_poly_path).expect("read dense poly");
+        assert!(dense_svg.contains("data:image/png;base64,"));
+        assert!(dense_svg.contains("<line"));
+        assert!(
+            dense_svg.len() < 120_000,
+            "dense poly SVG size {} should stay < 120 KB",
+            dense_svg.len()
+        );
+
+        fs::remove_dir_all(&dir).expect("cleanup dense poly temp dir");
     }
 }

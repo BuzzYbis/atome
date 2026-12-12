@@ -281,9 +281,11 @@ kgh-bench: ## Run M6 Superphenix KGH stationary feedback benchmark into $(OUT_DI
 demos: viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench ## Run all M2-M6 CLI demos into $(OUT_DIR)
 
 ##@ Full-Core SFR Validation, CUDA & Report
-core-map: ## Export canonical 919-SA Superphenix JSON core map to data/core_maps/superphenix_919.json
+core-map: ## Export canonical 919-SA Superphenix CMP, nominal, and C1D JSON core maps to data/core_maps/
 	mkdir -p "$(ROOT_DIR)/data/core_maps"
-	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919.json"
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919.json" --preset cmp
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919_nominal.json" --preset nominal
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919_c1d.json" --preset c1d
 
 openmc-tier1-decks: ## Emit headless OpenMC Tier 1 XML decks (271/91/31-pin + Fig 6.20 + Fig 6.27C)
 	mkdir -p "$(ABS_OUT_DIR)/openmc_tier1_decks"
@@ -343,8 +345,12 @@ report-assets-gpu: ## Run full M0-M8c GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SL
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
 	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- report-assets-gpu "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" $(if $(ORACLE_DIR),--oracle-dir "$(ABS_ORACLE_DIR)",) --ptx-cache "$(ABS_PTX_CACHE_DIR)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(GPU_PRECISION_ARGS) $(if $(M8C_REPORT_STAGES),--m8c-stages $(M8C_REPORT_STAGES),) $(if $(M8C_REPORT_REPLICAS),--m8c-replicas $(M8C_REPORT_REPLICAS),)
 
+prune-results: ## Prune VTUs, duplicate GPU SVGs, and unreferenced raw CSVs from docs/results*
+	"$(ROOT_DIR)/scripts/prune_results.sh"
+
 pack-gpu-results: ## Archive $(GPU_RESULTS_DIR)/$(GPU_SLOT) into export/atome_gpu_$(GPU_SLOT).tar.gz for Colab transfer
 	mkdir -p "$(EXPORT_DIR)"
+	"$(ROOT_DIR)/scripts/prune_results.sh" --gpu-slot "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
 	tar -czf "$(EXPORT_DIR)/atome_gpu_$(GPU_SLOT).tar.gz" -C "$(ABS_GPU_RESULTS_DIR)" "$(GPU_SLOT)"
 	@printf "Packed %s -> export/atome_gpu_%s.tar.gz\nLocal unpack: tar -xzf atome_gpu_%s.tar.gz -C docs/results_gpu && make docs-bench\n" "$(GPU_RESULTS_DIR)/$(GPU_SLOT)" "$(GPU_SLOT)" "$(GPU_SLOT)"
 
@@ -360,6 +366,9 @@ COLAB_MODE ?= full
 
 colab-dry-run: ## Preview one-shot Colab runner script (GPU_SLOT=t4|l4|a100|g4|h100|cpu GPU_PRECISION=ultra COLAB_MODE=full|m8b-only|gpu|jeff)
 	"$(ROOT_DIR)/scripts/colab" "$(GPU_SLOT)" --precision "$(GPU_PRECISION)" --mode "$(COLAB_MODE)" --dry-run
+
+bench-multi-gpu: ## Run apples-to-apples multi-GPU benchmark into docs/results_gpu/$(GPU_SLOT) (GPU_SLOT=l4|a100|g4|h100|auto GPU_PRECISION=standard)
+	"$(ROOT_DIR)/scripts/bench_multi_gpu" "$(GPU_SLOT)" --precision "$(GPU_PRECISION)" $(BENCH_FLAGS)
 
 colab-jeff33-dry-run: ## Preview zero-Python Colab High-RAM CPU JEFF-3.3 ECCO-33 + OpenMC pipeline
 	"$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" --dry-run

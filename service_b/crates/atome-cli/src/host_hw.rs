@@ -37,10 +37,12 @@ impl HostHardware {
             cuda_version: self.cuda_version.clone(),
             ecc_enabled: self.ecc_enabled,
             peak_vram_mib: None,
-            gddr_bw_gbps: None,
+            kernel_mem_bw_gbps: None,
             energy_joules: None,
             oracle_dk_eff_pcm: None,
             oracle_pin_rel_err: None,
+            pcie_xfer_mib: None,
+            pcie_bw_gbps: None,
         }
     }
 }

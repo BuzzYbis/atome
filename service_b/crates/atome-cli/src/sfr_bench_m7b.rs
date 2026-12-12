@@ -1082,6 +1082,7 @@ fn eval_spx_919_33g_cmfd_case(
         scp_foll: 5,
         sac_abs: 6,
         dimep_dil: 7,
+        neutron_guide: 7,
         steel_refl: 8,
         na_plenum: 9,
     };
@@ -1459,6 +1460,8 @@ fn spx_density(reg: usize, lut: SpxRegionIndices, zai: u32, n_na: f64) -> f64 {
         (0.00003, 0.01080, 0.00008, 0.00001, 0.0, 0.34, 0.20, 0.0)
     } else if reg == lut.scp_abs || reg == lut.sac_abs {
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.38, 0.26, 0.0042)
+    } else if reg == lut.neutron_guide {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 0.45, 0.0)
     } else if reg == lut.dimep_dil {
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.28, 0.72, 0.0)
     } else if reg == lut.steel_refl {
@@ -2734,6 +2737,7 @@ mod tests {
             scp_foll: 5,
             sac_abs: 6,
             dimep_dil: 7,
+            neutron_guide: 7,
             steel_refl: 8,
             na_plenum: 9,
         };
@@ -2980,6 +2984,7 @@ mod tests {
             scp_foll: 5,
             sac_abs: 6,
             dimep_dil: 7,
+            neutron_guide: 7,
             steel_refl: 8,
             na_plenum: 9,
         };
@@ -3034,6 +3039,7 @@ mod tests {
             scp_foll: 5,
             sac_abs: 6,
             dimep_dil: 7,
+            neutron_guide: 7,
             steel_refl: 8,
             na_plenum: 9,
         };

@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+# Clean, apples-to-apples multi-GPU benchmark runner for Atome (L4 / A100 / G4 Blackwell / H100).
+# Locks the exact git commit, SHA-256 CMP core map, CPU oracle fixtures, precision tier, and
+# single device-resident 1G-odCMFD CUDA binary across all GPUs for ATOME-BENCH-01 Table 3.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/bench_multi_gpu <l4|a100|g4|h100|auto> [options]
+
+Arguments:
+  l4|a100|g4|h100|auto   Target GPU slot (default: auto via nvidia-smi)
+
+Options:
+  --precision <tier>     fast | standard | fine | ultra | extreme (default: standard)
+  --mode <mode>          m8b-only (default, fast Table 3 parity+M8b) | full (M0-M8b suite)
+  --device <ID>          CUDA device ordinal (default: 0)
+  --bundle <dir>         Optional external Schema v1.5/v2.0 NuclearDataBundle directory
+  --refresh-oracle       Force regeneration of CPU-oracle fixtures in $ORACLE_DIR
+  --allow-dirty          Allow uncommitted local repository changes (logged in provenance)
+  --allow-mismatch       Allow GPU slot override even if nvidia-smi compute_cap differs
+  --skip-pull            Skip git pull --ff-only if repository already exists
+  --dry-run              Print commands without executing them
+  -h, --help             Show this help message
+EOF
+}
+
+GPU_RAW=""
+PRECISION="standard"
+MODE="m8b-only"
+DEVICE="0"
+BUNDLE_DIR=""
+REFRESH_ORACLE=0
+ALLOW_DIRTY=0
+ALLOW_MISMATCH=0
+SKIP_PULL=0
+DRY_RUN=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --precision)
+      [[ $# -ge 2 ]] || { echo "error: --precision requires a value" >&2; exit 2; }
+      PRECISION="$2"
+      shift 2
+      ;;
+    --mode)
+      [[ $# -ge 2 ]] || { echo "error: --mode requires m8b-only|full" >&2; exit 2; }
+      MODE="$2"
+      shift 2
+      ;;
+    --device)
+      [[ $# -ge 2 ]] || { echo "error: --device requires an integer" >&2; exit 2; }
+      DEVICE="$2"
+      shift 2
+      ;;
+    --bundle)
+      [[ $# -ge 2 ]] || { echo "error: --bundle requires a path" >&2; exit 2; }
+      BUNDLE_DIR="$2"
+      shift 2
+      ;;
+    --refresh-oracle)
+      REFRESH_ORACLE=1
+      shift
+      ;;
+    --allow-dirty)
+      ALLOW_DIRTY=1
+      shift
+      ;;
+    --allow-mismatch)
+      ALLOW_MISMATCH=1
+      shift
+      ;;
+    --skip-pull)
+      SKIP_PULL=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -*)
+      echo "error: unknown flag '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -z "${GPU_RAW}" ]]; then
+        GPU_RAW="$1"
+        shift
+      else
+        echo "error: unexpected positional argument '$1'" >&2
+        usage >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+[[ -n "${GPU_RAW}" ]] || GPU_RAW="auto"
+
+case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
+  l4|ada) GPU_PARAM="l4" ;;
+  a100|ampere) GPU_PARAM="a100" ;;
+  g4|blackwell|rtx) GPU_PARAM="g4" ;;
+  h100|hopper) GPU_PARAM="h100" ;;
+  auto) GPU_PARAM="auto" ;;
+  *)
+    echo "error: invalid GPU parameter '${GPU_RAW}' (expected l4 | a100 | g4 | h100 | auto)" >&2
+    exit 2
+    ;;
+esac
+
+case "${PRECISION}" in
+  fast|standard|fine|ultra|extreme) ;;
+  *)
+    echo "error: invalid --precision '${PRECISION}' (expected fast|standard|fine|ultra|extreme)" >&2
+    exit 2
+    ;;
+esac
+
+case "${MODE}" in
+  m8b-only|full) ;;
+  *)
+    echo "error: invalid --mode '${MODE}' (expected m8b-only|full)" >&2
+    exit 2
+    ;;
+esac
+
+run_cmd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/../Makefile" && -f "${SCRIPT_DIR}/../service_b/Cargo.toml" ]]; then
+  ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+elif [[ -f "${PWD}/Makefile" && -f "${PWD}/service_b/Cargo.toml" ]]; then
+  ROOT_DIR="${PWD}"
+else
+  ROOT_DIR="${ATOME_REPO_DIR:-/content/atome}"
+fi
+
+if [[ -d "/content/drive/MyDrive" ]]; then
+  CACHE_BASE="${ATOME_CACHE_DIR:-/content/drive/MyDrive/atome_cache}"
+  EXPORT_DEST="${ATOME_EXPORT_DIR:-/content/drive/MyDrive/atome_exports}"
+else
+  CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
+  EXPORT_DEST=""
+fi
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CACHE_BASE}/cargo_target}"
+export SCCACHE_DIR="${SCCACHE_DIR:-${CACHE_BASE}/sccache}"
+export ATOME_PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR:-${CACHE_BASE}/ptx_cache}"
+export PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR}"
+export ORACLE_DIR="${ORACLE_DIR:-${CACHE_BASE}/cpu_oracle}"
+export PATH="${CACHE_BASE}/bin:${HOME}/.cargo/bin:${PATH}"
+
+if [[ ! -d "${ROOT_DIR}/.git" ]]; then
+  echo "[atome-bench] cloning repository into ${ROOT_DIR}"
+  run_cmd git clone https://github.com/BuzzYbis/atome.git "${ROOT_DIR}"
+elif [[ "${SKIP_PULL}" -eq 0 && "${DRY_RUN}" -eq 0 ]]; then
+  if git -C "${ROOT_DIR}" diff --quiet && git -C "${ROOT_DIR}" diff --cached --quiet; then
+    echo "[atome-bench] pulling clean repository in ${ROOT_DIR}"
+    run_cmd git -C "${ROOT_DIR}" pull --ff-only || true
+  fi
+fi
+
+TREE_DIRTY=0
+if [[ -d "${ROOT_DIR}/.git" ]]; then
+  if ! git -C "${ROOT_DIR}" diff --quiet || ! git -C "${ROOT_DIR}" diff --cached --quiet; then
+    TREE_DIRTY=1
+    if [[ "${ALLOW_DIRTY}" -eq 0 && "${DRY_RUN}" -eq 0 ]]; then
+      echo "error: uncommitted git changes in ${ROOT_DIR}; commit/stash or pass --allow-dirty for apples-to-apples provenance" >&2
+      exit 1
+    fi
+  fi
+fi
+
+DETECTED_NAME=""
+DETECTED_CC=""
+if command -v nvidia-smi >/dev/null 2>&1; then
+  FIRST_GPU="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader -i "${DEVICE}" 2>/dev/null | head -n 1 || true)"
+  DETECTED_NAME="$(printf '%s' "${FIRST_GPU}" | cut -d',' -f1 | sed 's/^ *//;s/ *$//')"
+  DETECTED_CC="$(printf '%s' "${FIRST_GPU}" | cut -d',' -f2 | tr -d '[:space:]')"
+fi
+
+resolve_slot_from_cc() {
+  case "$1" in
+    12.*) echo "g4" ;;
+    9.*) echo "h100" ;;
+    8.9) echo "l4" ;;
+    8.0) echo "a100" ;;
+    *) return 1 ;;
+  esac
+}
+
+if [[ "${GPU_PARAM}" == "auto" ]]; then
+  if [[ -n "${DETECTED_CC}" ]]; then
+    if ! GPU_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
+      echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass l4|a100|g4|h100 explicitly with --allow-mismatch" >&2
+      exit 1
+    fi
+  elif [[ "${DRY_RUN}" -eq 1 ]]; then
+    GPU_SLOT="g4"
+    echo "[atome-bench] dry-run without nvidia-smi: previewing slot 'g4' for 'auto'"
+  else
+    echo "error: nvidia-smi not found; cannot auto-detect GPU slot" >&2
+    exit 1
+  fi
+else
+  GPU_SLOT="${GPU_PARAM}"
+  if [[ -n "${DETECTED_CC}" ]] && EXPECTED_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
+    if [[ "${EXPECTED_SLOT}" != "${GPU_SLOT}" && "${ALLOW_MISMATCH}" -eq 0 ]]; then
+      echo "error: attached GPU '${DETECTED_NAME}' (${DETECTED_CC} -> ${EXPECTED_SLOT}) mismatches requested slot '${GPU_SLOT}'. Pass --allow-mismatch to override." >&2
+      exit 1
+    fi
+  fi
+fi
+
+GIT_COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+[[ "${TREE_DIRTY}" -eq 1 ]] && GIT_COMMIT="${GIT_COMMIT}-dirty"
+ARCH_TAG="sm_${DETECTED_CC//./}"
+[[ -z "${DETECTED_CC}" ]] && ARCH_TAG="dry-run"
+
+echo "[atome-bench] slot=${GPU_SLOT} gpu='${DETECTED_NAME:-unknown}' (${ARCH_TAG}) commit=${GIT_COMMIT} precision=${PRECISION} mode=${MODE}"
+
+run_cmd mkdir -p "${CARGO_TARGET_DIR}" "${SCCACHE_DIR}" "${ATOME_PTX_CACHE_DIR}" "${ORACLE_DIR}"
+
+BOOTSTRAP_ARGS=()
+[[ "${DRY_RUN}" -eq 1 ]] && BOOTSTRAP_ARGS+=(--dry-run)
+"${ROOT_DIR}/scripts/blackwell_bootstrap.sh" ${BOOTSTRAP_ARGS[@]+"${BOOTSTRAP_ARGS[@]}"}
+
+if [[ "${DRY_RUN}" -eq 0 && -f "${HOME}/.cargo/env" ]]; then
+  # shellcheck disable=SC1091
+  source "${HOME}/.cargo/env"
+fi
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if ! pkg-config --exists hdf5 >/dev/null 2>&1; then
+    if [[ -f "/usr/include/hdf5/serial/hdf5.h" ]]; then
+      export CPATH="/usr/include/hdf5/serial${CPATH:+:${CPATH}}"
+      export LIBRARY_PATH="/usr/lib/x86_64-linux-gnu/hdf5/serial${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+    fi
+  fi
+fi
+
+# 1. Regenerate CMP/nominal/C1D core maps & build identical CUDA release binary once.
+run_cmd make -C "${ROOT_DIR}" release-cuda
+run_cmd make -C "${ROOT_DIR}" core-map "CLI_FEATURES=--no-default-features --features cuda"
+CORE_MAP_JSON="${ROOT_DIR}/data/core_maps/superphenix_919.json"
+CORE_MAP_SHA="dry-run"
+if [[ -f "${CORE_MAP_JSON}" ]]; then
+  CORE_MAP_SHA="$(sha256_file "${CORE_MAP_JSON}")"
+fi
+
+# 2. Refresh CPU-oracle fixtures whenever core_map_sha256 changes or --refresh-oracle is passed.
+ORACLE_MAP_STAMP="${ORACLE_DIR}/.core_map_sha256"
+NEED_ORACLE=0
+if [[ "${REFRESH_ORACLE}" -eq 1 || ! -f "${ORACLE_DIR}/manifest.json" || ! -f "${ORACLE_MAP_STAMP}" ]]; then
+  NEED_ORACLE=1
+elif [[ "$(cat "${ORACLE_MAP_STAMP}" 2>/dev/null || true)" != "${CORE_MAP_SHA}" ]]; then
+  NEED_ORACLE=1
+fi
+if [[ "${NEED_ORACLE}" -eq 1 ]]; then
+  echo "[atome-bench] generating SHA-256 CPU-oracle fixtures for core_map=${CORE_MAP_SHA} in ${ORACLE_DIR}"
+  run_cmd make -C "${ROOT_DIR}" dump-oracle "ORACLE_DIR=${ORACLE_DIR}" "CLI_FEATURES=--no-default-features --features cuda"
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    printf '%s\n' "${CORE_MAP_SHA}" > "${ORACLE_MAP_STAMP}"
+  fi
+else
+  echo "[atome-bench] reusing SHA-256 CPU-oracle fixtures matching core_map=${CORE_MAP_SHA}"
+fi
+
+# 3. Probe GPU, verify 4-suite CPU-oracle parity, and run target benchmark mode.
+MAKE_BUNDLE=()
+[[ -n "${BUNDLE_DIR}" ]] && MAKE_BUNDLE+=("BUNDLE=${BUNDLE_DIR}")
+STAGE_OUT="${CACHE_BASE}/m8b_runs/${GPU_SLOT}"
+SLOT_DIR="${ROOT_DIR}/docs/results_gpu/${GPU_SLOT}"
+
+run_cmd make -C "${ROOT_DIR}" cuda-probe
+run_cmd make -C "${ROOT_DIR}" cuda-verify-oracle \
+  "ORACLE_DIR=${ORACLE_DIR}" "OUT_DIR=${STAGE_OUT}" ${MAKE_BUNDLE[@]+"${MAKE_BUNDLE[@]}"}
+
+if [[ "${MODE}" == "full" ]]; then
+  run_cmd make -C "${ROOT_DIR}" report-assets-gpu \
+    "GPU_SLOT=${GPU_SLOT}" \
+    "GPU_PRECISION=${PRECISION}" \
+    "ORACLE_DIR=${ORACLE_DIR}" \
+    "GPU_DEVICE=${DEVICE}" \
+    M8C_REPORT_STAGES=none \
+    ${MAKE_BUNDLE[@]+"${MAKE_BUNDLE[@]}"}
+else
+  run_cmd make -C "${ROOT_DIR}" m8b-bench \
+    "OUT_DIR=${STAGE_OUT}" \
+    "GPU_PRECISION=${PRECISION}" \
+    "ORACLE_DIR=${ORACLE_DIR}" \
+    "GPU_DEVICE=${DEVICE}" \
+    FULL_117K=1 \
+    ${MAKE_BUNDLE[@]+"${MAKE_BUNDLE[@]}"}
+  run_cmd mkdir -p "${SLOT_DIR}"
+  run_cmd cp -R "${STAGE_OUT}/m8b_bench/." "${SLOT_DIR}/"
+fi
+
+# 4. Record apples-to-apples provenance and pack clean tarball.
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  printf '[dry-run] write %s/bench_provenance.csv (commit=%s, core_map_sha256=%s, tier=%s, mode=%s, slot=%s)\n' \
+    "${SLOT_DIR}" "${GIT_COMMIT}" "${CORE_MAP_SHA}" "${PRECISION}" "${MODE}" "${GPU_SLOT}"
+else
+  {
+    echo "git_commit,core_map_sha256,precision_tier,mode,gpu_slot,gpu_arch,timestamp_utc"
+    echo "${GIT_COMMIT},${CORE_MAP_SHA},${PRECISION},${MODE},${GPU_SLOT},${ARCH_TAG},$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  } > "${SLOT_DIR}/bench_provenance.csv"
+fi
+
+run_cmd make -C "${ROOT_DIR}" pack-gpu-results "GPU_SLOT=${GPU_SLOT}"
+ARCHIVE_SRC="${ROOT_DIR}/export/atome_gpu_${GPU_SLOT}.tar.gz"
+BENCH_ARCHIVE="${ROOT_DIR}/export/atome_bench_${GPU_SLOT}.tar.gz"
+run_cmd cp "${ARCHIVE_SRC}" "${BENCH_ARCHIVE}"
+
+if [[ -d "/content" ]]; then
+  run_cmd cp "${BENCH_ARCHIVE}" "/content/atome_bench_${GPU_SLOT}.tar.gz"
+fi
+if [[ -n "${EXPORT_DEST}" ]]; then
+  run_cmd mkdir -p "${EXPORT_DEST}"
+  run_cmd cp "${BENCH_ARCHIVE}" "${EXPORT_DEST}/"
+fi
+
+cat <<EOF
+
+[atome-bench] COMPLETE (slot=${GPU_SLOT}, arch=${ARCH_TAG}, precision=${PRECISION}, mode=${MODE}, commit=${GIT_COMMIT}).
+  Archive: ${BENCH_ARCHIVE}
+  Local Mac unpack & compile ATOME-BENCH-01:
+    rm -rf docs/results_gpu/${GPU_SLOT} && tar -xzf atome_bench_${GPU_SLOT}.tar.gz -C docs/results_gpu && make docs-bench
+EOF

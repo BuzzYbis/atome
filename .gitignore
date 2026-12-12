@@ -30,3 +30,8 @@ _creusot_erasure/
 *.swp
 /export/*
 /runs/
+
+# ParaView 3D exports (generated on demand, never tracked in docs/results*)
+*.vtu
+*.pvd
+*.vtk

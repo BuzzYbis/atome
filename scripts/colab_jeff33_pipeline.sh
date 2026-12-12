@@ -14,10 +14,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVICE_A_DIR="${ROOT_DIR}/service_a"
 SERVICE_B_DIR="${ROOT_DIR}/service_b"
 
-if [[ -d "/content/drive/MyDrive" ]]; then
-  DEFAULT_CACHE="/content/drive/MyDrive/atome_cache"
+# Everything runs on the runtime's local disk (Google Drive's FUSE mount is slow for the many
+# small files of NJOY, OpenMC and the extracted libraries); ATOME_JEFF33_ROOT overrides it.
+if [[ -d "/content" ]]; then
+  DEFAULT_CACHE="${ATOME_JEFF33_ROOT:-/content/atome_local}"
 else
-  DEFAULT_CACHE="${HOME}/.cache/atome"
+  DEFAULT_CACHE="${ATOME_JEFF33_ROOT:-${HOME}/.cache/atome_local}"
 fi
 
 # JEFF-3.3 incident-neutron sublibrary (OECD/NEA, CC-BY-4.0) and NJOY2016 (BSD-style licence).
@@ -46,13 +48,8 @@ NJOY_SRC_DIR="${ATOME_NJOY_DIR:-}"
 NJOY_BIN="${NJOY_BIN:-njoy}"
 OPENMC_BIN="${OPENMC_BIN:-openmc}"
 OPENMC_CROSS_SECTIONS_PATH="${OPENMC_CROSS_SECTIONS:-${DATA_DIR}/openmc_jeff33/cross_sections.xml}"
-# Runtime-local disk for the OpenMC environment and the extracted library (conda environments
-# use symlinks, which Google Drive does not keep; the 2.7 GB archive itself is cached on Drive).
-if [[ -d "/content" ]]; then
-  LOCAL_BASE="${ATOME_LOCAL_DIR:-/content/atome_local}"
-else
-  LOCAL_BASE="${ATOME_LOCAL_DIR:-${HOME}/.cache/atome_local}"
-fi
+# The OpenMC environment and the extracted library (same local disk as everything else).
+LOCAL_BASE="${ATOME_LOCAL_DIR:-${DEFAULT_CACHE}}"
 
 usage() {
   cat <<'EOF'
@@ -74,8 +71,8 @@ Options:
   --njoy-dir <dir>      NJOY2016 source/build cache (default: <data-dir>/../njoy2016)
   --install-openmc      Install OpenMC 0.15 from conda-forge with the standalone micromamba
                         executable (no Python in this pipeline) and the official OpenMC JEFF-3.3
-                        HDF5 library (openmc.org/data, 2.7 GB, cached in <data-dir>, extracted
-                        to runtime-local disk), then run the five Tier 1 decks with them
+                        HDF5 library (openmc.org/data, 2.7 GB, kept in <data-dir>, extracted
+                        next to it), then run the five Tier 1 decks with them
   --with-covariances    Also run NJOY ERRORR after GROUPR (tape31 MF33 cross sections, tape32
                         MF31 nubar, tape33 MF35 fission spectrum, each only when the ENDF tape
                         has the data), keep the tapes next to the GENDF and build a Schema v2.0
@@ -89,8 +86,9 @@ Options:
   -h, --help            Show this help message
 
 Environment: NJOY_BIN, OPENMC_BIN, OPENMC_CROSS_SECTIONS, ATOME_JEFF33_DATA_DIR,
-ATOME_JEFF33_WORK_DIR, ATOME_JEFF33_BUNDLE_DIR, ATOME_NJOY_DIR, ATOME_LOCAL_DIR (runtime-local
-OpenMC environment and library), ATOME_SERVICE_A_BIN (prebuilt Service A executable).
+ATOME_JEFF33_WORK_DIR, ATOME_JEFF33_BUNDLE_DIR, ATOME_NJOY_DIR, ATOME_JEFF33_ROOT (root of all of
+the above; default /content/atome_local on Colab, the runtime's local disk), ATOME_LOCAL_DIR
+(OpenMC environment and library), ATOME_SERVICE_A_BIN (prebuilt Service A executable).
 EOF
 }
 
@@ -142,7 +140,7 @@ run_cmd() {
 }
 
 service_a_cmd() {
-  # A prebuilt Service A executable (e.g. cached on Drive by `scripts/colab --mode gpu`) skips
+  # A prebuilt Service A executable (e.g. the one `scripts/colab --mode gpu|jeff` keeps on local disk) skips
   # the OxCaml switch entirely.
   if [[ -n "${ATOME_SERVICE_A_BIN:-}" ]]; then
     run_cmd "${ATOME_SERVICE_A_BIN}" "$@"
@@ -328,9 +326,9 @@ install_openmc() {
     printf '[dry-run] (unless %s exists) curl -fsSL %s | tar -xj -C %s bin/micromamba\n' "${mamba}" "${MICROMAMBA_URL}" "${mamba_dir}"
     printf '[dry-run] (unless %s/bin/openmc runs) MAMBA_ROOT_PREFIX=%s/mamba_root %s create -y -p %s -c conda-forge "%s"\n' \
       "${env_dir}" "${LOCAL_BASE}" "${mamba}" "${env_dir}" "${OPENMC_SPEC}"
-    printf '[dry-run] (unless %s exists) curl -fL --retry 3 -C - -o %s.part %s, check %s bytes\n' \
-      "${archive}" "${archive}" "${OPENMC_LIB_URL}" "${OPENMC_LIB_BYTES}"
-    printf '[dry-run] (unless extracted) tar -xJf %s -C %s; OPENMC_CROSS_SECTIONS=<its cross_sections.xml>\n' "${archive}" "${lib_dir}"
+    printf '[dry-run] (unless %s holds an extracted library) df -h %s; curl -fL --retry 3 -C - -o %s.part %s, check %s bytes\n' \
+      "${lib_dir}" "${LOCAL_BASE}" "${archive}" "${OPENMC_LIB_URL}" "${OPENMC_LIB_BYTES}"
+    printf '[dry-run]   tar -xJf %s -C %s, then rm %s; OPENMC_CROSS_SECTIONS=<its cross_sections.xml>\n' "${archive}" "${lib_dir}" "${archive}"
     OPENMC_BIN="${env_dir}/bin/openmc"
     OPENMC_CROSS_SECTIONS_PATH="${lib_dir}/cross_sections.xml"
     return 0
@@ -354,25 +352,31 @@ install_openmc() {
     echo "[colab-jeff33] using OPENMC_CROSS_SECTIONS=${OPENMC_CROSS_SECTIONS} as given"
     return 0
   fi
-  mkdir -p "${DATA_DIR}"
-  if [[ ! -s "${archive}" ]]; then
-    echo "[colab-jeff33] downloading the OpenMC JEFF-3.3 HDF5 library (${OPENMC_LIB_BYTES} bytes) into ${archive}"
-    curl -fL --retry 3 -C - -o "${archive}.part" "${OPENMC_LIB_URL}"
-    local got
-    got="$(wc -c < "${archive}.part" | tr -d ' ')"
-    if [[ "${got}" != "${OPENMC_LIB_BYTES}" ]]; then
-      echo "error: ${archive}.part has ${got} bytes, expected ${OPENMC_LIB_BYTES} (rerun to resume)" >&2
-      exit 1
-    fi
-    mv "${archive}.part" "${archive}"
-  fi
+  # An extracted library is reused as is; the archive is only fetched when there is none, and is
+  # deleted once extracted (everything is on the runtime's local disk, nothing is cached elsewhere).
   local xs
   xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml 2>/dev/null | head -n 1 || true)"
   if [[ -z "${xs}" ]]; then
+    mkdir -p "${DATA_DIR}" "${lib_dir}"
+    echo "[colab-jeff33] free space on the local disk (the archive is 2.7 GB, several GB extracted):"
+    df -h "${LOCAL_BASE}" | tail -n 1 || true
+    if [[ ! -s "${archive}" ]]; then
+      echo "[colab-jeff33] downloading the OpenMC JEFF-3.3 HDF5 library (${OPENMC_LIB_BYTES} bytes) into ${archive}"
+      curl -fL --retry 3 -C - -o "${archive}.part" "${OPENMC_LIB_URL}"
+      local got
+      got="$(wc -c < "${archive}.part" | tr -d ' ')"
+      if [[ "${got}" != "${OPENMC_LIB_BYTES}" ]]; then
+        echo "error: ${archive}.part has ${got} bytes, expected ${OPENMC_LIB_BYTES} (rerun to resume)" >&2
+        exit 1
+      fi
+      mv "${archive}.part" "${archive}"
+    fi
     echo "[colab-jeff33] extracting ${archive} into ${lib_dir} (runtime-local disk)"
-    mkdir -p "${lib_dir}"
     tar -xJf "${archive}" -C "${lib_dir}"
     xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml | head -n 1 || true)"
+    if [[ -n "${xs}" ]]; then
+      rm -f "${archive}"
+    fi
   fi
   [[ -n "${xs}" ]] || { echo "error: no cross_sections.xml in ${archive}" >&2; exit 1; }
   OPENMC_CROSS_SECTIONS_PATH="${xs}"

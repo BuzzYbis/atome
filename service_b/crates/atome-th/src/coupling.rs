@@ -1697,7 +1697,7 @@ impl ThSpatialMapper {
 }
 
 /// Returns canonical Superphénix inlet orifice pressure-loss coefficient `K_orif` for
-/// orifice zone `0..=9`, implementing 4-zone graded fissile MOX (`0..=3`, `ASS1--ASS4`) plus
+/// orifice zone `0..=10`, implementing 4-zone graded fissile MOX (`0..=3`, `ASS1--ASS4`) plus
 /// 3-zone graded radial blanket gagging (`4..=6`) matching Garcia-Cervantes Table 8.1.
 #[must_use]
 pub const fn spx_orifice_loss_k(orifice_zone: usize) -> f64 {
@@ -1711,7 +1711,8 @@ pub const fn spx_orifice_loss_k(orifice_zone: usize) -> f64 {
         6 => 3_400.0, // Radial Blanket outer ring (ring 14)
         7 => 1_800.0, // Control rod follower bypass (SCP / SAC)
         8 => 3_000.0, // Steel diluent bypass (DIMEP)
-        _ => 7_500.0, // Peripheral 316Ti steel reflector bypass
+        10 => 3_500.0, // Neutron guide channel bypass (GDN)
+        _ => 7_500.0, // Peripheral 316Ti steel reflector bypass (zone 9)
     }
 }
 
@@ -1974,6 +1975,7 @@ pub fn build_spx_core_channels(
             AssemblyZone::MainControlRod
             | AssemblyZone::BackupShutdown
             | AssemblyZone::SteelDiluent
+            | AssemblyZone::NeutronGuide
             | AssemblyZone::SteelReflector => ChannelSpec::try_bypass(
                 blanket_b,
                 dz_m.to_vec(),

@@ -94,6 +94,7 @@ name = "atome-viz"
 version = "0.1.0"
 dependencies = [
  "plotters",
+ "png",
  "rayon",
 ]
 

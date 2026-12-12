@@ -23,6 +23,7 @@ plotters = { version = "0.3.7", default-features = false, features = [
   "full_palette",
   "colormaps",
 ] }
+png = "0.17"
 rayon = "1.12"
 
 [lints]

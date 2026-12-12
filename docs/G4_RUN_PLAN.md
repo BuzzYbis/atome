@@ -17,16 +17,16 @@ One session on a Colab G4 (RTX PRO 6000 Blackwell, 96 GB) that produces everythi
 4. **The M8c steady-state BEPU on the `JEFF-3.3` covariance bundle.** This bundle carries the pin form factors and SPH factors computed with OpenMC from the same `JEFF-3.3` data.
 5. **One archive with everything**, for the Typst reports and the next decision: performance passes on M0–M8, or M9 first.
 
-The G4 is hard to get, so everything that does not need it is built **before**, on cheaper runtimes, and cached on Drive. The G4 session only runs GPU work, reads those caches, and packs.
+The G4 is hard to get, so everything that does not need it is built **before**, on a cheaper runtime. The `JEFF-3.3` work runs on each runtime's local disk (`/content/atome_local`), never on Drive, whose FUSE mount is slow (REVIEW §22.11). The bundle built in Phase 1 travels in its archive and goes back to the G4 through `--jeff-bundle`. The G4 session only runs GPU work and packs.
 
 ## 2. Phase 0: preparation on the Mac (code), done 2026-12-12
 
 | # | Work | State |
 | :--- | :--- | :--- |
-| 0.1 | `--install-openmc` in `scripts/colab_jeff33_pipeline.sh` | Done. It fetches micromamba (one static executable, no Python) and creates an OpenMC 0.15 environment from conda-forge (`openmc=0.15.*=*nompi*`, falling back to the default build). It downloads the official `JEFF-3.3` HDF5 library and points `OPENMC_CROSS_SECTIONS` at it. The environment and the extracted library live on the runtime's local disk (`/content/atome_local`): conda environments use symlinks, which Drive does not keep. The 2.7 GB archive stays cached in `atome_cache/jeff33_endf/`; the download resumes and checks the byte count. |
-| 0.2 | CPU-only `scripts/colab cpu --mode jeff` | Done. No GPU needed. It caches the Service A executable, then builds the bundle with OpenMC (`--no-openmc` to skip it), runs a `fast` CPU M8c steady run on it and packs `export/atome_colab_jeff.tar.gz`. |
-| 0.3 | `--mode gpu` reuses the cached bundle | Done. A cached schema `2.0.0` bundle is reused (`--rebuild-jeff` forces a rebuild), and only the M8c steady BEPU runs on it. |
-| 0.4 | Library size | 2,706,223,740 bytes (`jeff33.tar.xz`, from a one-byte ranged request). It extracts to several GB of runtime-local disk; only the archive counts against Drive. |
+| 0.1 | `--install-openmc` in `scripts/colab_jeff33_pipeline.sh` | Done. It fetches micromamba (one static executable, no Python) and creates an OpenMC 0.15 environment from conda-forge (`openmc=0.15.*=*nompi*`, falling back to the default build). It downloads the official `JEFF-3.3` HDF5 library and points `OPENMC_CROSS_SECTIONS` at it. The environment, the 2.7 GB archive and the extracted library live on the runtime's local disk (`/content/atome_local`). The download resumes and checks the byte count. |
+| 0.2 | CPU-only `scripts/colab cpu --mode jeff` | Done. No GPU needed. It takes the Service A executable from the build cache, or builds the OxCaml switch once and caches the executable. Then it builds the bundle with OpenMC (`--no-openmc` to skip it), runs a `fast` CPU M8c steady run on it and packs `export/atome_colab_jeff.tar.gz`. |
+| 0.3 | `--mode gpu` reuses a bundle | Done. `--jeff-bundle <dir>` copies a schema `2.0.0` bundle to the local disk and uses it. Without it, a bundle already built in the same runtime is reused (`--rebuild-jeff` forces a rebuild); otherwise the bundle is built there. Only the M8c steady BEPU then runs on it. |
+| 0.4 | Library size | 2,706,223,740 bytes (`jeff33.tar.xz`, from a one-byte ranged request). It extracts to several GB of runtime-local disk; nothing goes to Drive. |
 | 0.5 | Dry runs of every mode (`jeff`, `gpu`, `full`, `m8b-only`), the cached-bundle reuse and `--rebuild-jeff`/`--no-openmc` | Done. The packing and its exit trap were tested on a mock repository. Nothing has run on Colab yet. |
 
 **Sources:**
@@ -43,14 +43,16 @@ The G4 is hard to get, so everything that does not need it is built **before**, 
 ./scripts/colab cpu --mode jeff        # High-RAM CPU runtime; result export/atome_colab_jeff.tar.gz
 ```
 
-**Steps.** Each is cached on Drive under `atome_cache/` and skipped when already there:
+**Steps.** Everything is under `/content/atome_local`; a step already done in the same runtime is skipped:
 1. Service A executable (OxCaml switch, the slowest step);
 2. `JEFF33-n.tgz` (469 MB, md5-checked);
 3. the `NJOY2016` build;
 4. `GROUPR` + `ERRORR` per nuclide;
 5. OpenMC and its `JEFF-3.3` library;
 6. the five OpenMC Tier 1 runs;
-7. the bundle `atome_cache/bundles/spx_jeff33_ecco33_v20`.
+7. the bundle `/content/atome_local/bundles/spx_jeff33_ecco33_v20`.
+
+**Keep the bundle.** The archive `export/atome_colab_jeff.tar.gz` (copied to `/content` and to Drive) holds it in `export/colab_jeff/jeff33_bundle`. Keep it: Phases 2 and 3 upload it back with `--jeff-bundle`.
 
 **Checks before going further:**
 - `inspect-bundle`: schema `2.0.0`, 33 groups, the 10 Superphénix region ids, `uq_covariance_zais` listing U-235/238 and Pu-239/240/241 at least.
@@ -65,8 +67,10 @@ The G4 is hard to get, so everything that does not need it is built **before**, 
 ## 4. Phase 2: rehearsal on an L4 (recommended)
 
 ```sh
-./scripts/colab l4 --precision standard --mode gpu
+./scripts/colab l4 --precision standard --mode gpu --jeff-bundle /content/jeff33_bundle
 ```
+
+`/content/jeff33_bundle` is the `export/colab_jeff/jeff33_bundle` folder from the Phase 1 archive, uploaded to the runtime. Without `--jeff-bundle`, the run builds the bundle itself.
 
 This is the same path as the G4 at a lower cost: it finds script, memory or CUDA problems before the G4 session.
 
@@ -81,7 +85,7 @@ What to read in `export/colab_l4/SUMMARY.txt`:
 ## 5. Phase 3: the G4 session
 
 ```sh
-./scripts/colab g4 --precision extreme --mode gpu
+./scripts/colab g4 --precision extreme --mode gpu --jeff-bundle /content/jeff33_bundle
 ```
 
 **Expected content and time.** These are estimates from the earlier G4 runs and the M2 measurements of §22; the real figures are what this run is for.
@@ -96,7 +100,7 @@ What to read in `export/colab_l4/SUMMARY.txt`:
 | M8c transients, 2 × 59 runs of 100 s on the host CPU | ~5–10 min, depending on the host cores | `m8c_bench/transient_*/` against the 5 min target |
 | M8c steady BEPU on the `JEFF-3.3` bundle, 33 groups | ~5–10 min | `m8c_jeff33/` |
 
-**Total:** about 30–45 minutes once Phase 1 has filled the caches. Without them, add the Service A build, `NJOY` and OpenMC.
+**Total:** about 30–45 minutes with `--jeff-bundle`. Without it, add the Service A build, `NJOY` and OpenMC on the G4.
 
 **Optional, if the session allows:** the whole suite on the `JEFF-3.3` bundle:
 ```sh
@@ -128,10 +132,10 @@ rm -rf docs/results_gpu/g4 export/colab_g4 && tar -xzf atome_colab_g4.tar.gz && 
 
 | Risk | Effect | Mitigation |
 | :--- | :--- | :--- |
-| OxCaml switch build fails or is slow on Colab | No Service A, no bundle | Phase 1 on a CPU runtime; the executable is cached on Drive after the first success |
+| OxCaml switch build fails or is slow on Colab | No Service A, no bundle | Built once in Phase 1 and its executable cached with the build caches; the G4 takes the finished bundle through `--jeff-bundle` and needs no Service A |
 | `NJOY2016` and the Colab compiler (the README flags gcc 11.3) | No GENDF / `ERRORR` tapes | Build in Phase 1, print `gfortran --version`; fall back to `conda-forge::njoy2016` through the same micromamba |
 | `ERRORR` MF35 needs a usable MF6/MT18 block | No χ covariance for a nuclide | Its MF33 and MF31 covariances still go in; the log names the nuclide |
-| OpenMC library size against the Drive quota | Download fails | 0.4: check the size first; keep only the extracted library |
+| OpenMC library size against the runtime's local disk | Download or extraction fails | 0.4: check the size first (2.7 GB archive, several GB extracted); the pipeline prints the free space |
 | Host RAM on the G4 VM for the S-curve lanes | Fewer lanes, more batches | The lanes are capped by half the host RAM automatically; the stage logs the lanes chosen |
 | Colab session time limit | Run cut | `--mode gpu` packs whatever exists on exit, with the failing step in `SUMMARY.txt`; cached steps are skipped on rerun |
 | GPU memory estimate too optimistic | Device out of memory | The lanes halve and the batch retries |

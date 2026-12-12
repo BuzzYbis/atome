@@ -193,14 +193,18 @@ pub struct RunMetadataRow {
     pub ecc_enabled: Option<bool>,
     /// Peak resident device memory `[MiB]`, or `None` on CPU runs.
     pub peak_vram_mib: Option<f64>,
-    /// Sustained GDDR/HBM memory bandwidth `[GB/s]` from CUPTI, or `None` on CPU runs.
-    pub gddr_bw_gbps: Option<f64>,
+    /// Sustained on-device kernel memory bandwidth `[GB/s]`, or `None` on CPU / unmeasured runs.
+    pub kernel_mem_bw_gbps: Option<f64>,
     /// Measured GPU package energy `[J]` via NVML, or `None` on CPU runs.
     pub energy_joules: Option<f64>,
     /// GPU vs. CPU-oracle `k_eff` discrepancy `[pcm]`, or `None` on CPU runs.
     pub oracle_dk_eff_pcm: Option<f64>,
     /// GPU vs. CPU-oracle pin-power max relative error, or `None` on CPU runs.
     pub oracle_pin_rel_err: Option<f64>,
+    /// Total host-device `PCIe` transfer volume `[MiB]`, or `None` on CPU runs.
+    pub pcie_xfer_mib: Option<f64>,
+    /// Host-device `PCIe` transfer rate over the solver window `[GB/s]`, or `None` on CPU runs.
+    pub pcie_bw_gbps: Option<f64>,
 }
 
 fn csv_escape(field: &str) -> String {
@@ -256,10 +260,12 @@ pub fn write_run_metadata_csv(path: &Path, row: &RunMetadataRow) -> Result<(), V
         ));
     }
     validate_opt_f64(row.peak_vram_mib, true, "peak_vram_mib")?;
-    validate_opt_f64(row.gddr_bw_gbps, true, "gddr_bw_gbps")?;
+    validate_opt_f64(row.kernel_mem_bw_gbps, true, "kernel_mem_bw_gbps")?;
     validate_opt_f64(row.energy_joules, true, "energy_joules")?;
     validate_opt_f64(row.oracle_dk_eff_pcm, false, "oracle_dk_eff_pcm")?;
     validate_opt_f64(row.oracle_pin_rel_err, true, "oracle_pin_rel_err")?;
+    validate_opt_f64(row.pcie_xfer_mib, true, "pcie_xfer_mib")?;
+    validate_opt_f64(row.pcie_bw_gbps, true, "pcie_bw_gbps")?;
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -267,11 +273,11 @@ pub fn write_run_metadata_csv(path: &Path, row: &RunMetadataRow) -> Result<(), V
     let mut writer = BufWriter::new(File::create(path)?);
     writeln!(
         writer,
-        "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms,gpu_arch,driver_version,cuda_version,ecc_enabled,peak_vram_mib,gddr_bw_gbps,energy_joules,oracle_dk_eff_pcm,oracle_pin_rel_err"
+        "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms,gpu_arch,driver_version,cuda_version,ecc_enabled,peak_vram_mib,kernel_mem_bw_gbps,energy_joules,oracle_dk_eff_pcm,oracle_pin_rel_err,pcie_xfer_mib,pcie_bw_gbps"
     )?;
     writeln!(
         writer,
-        "{},{},{},{},{:.2},{},{},{},{:.3},{},{},{},{},{},{},{},{},{}",
+        "{},{},{},{},{:.2},{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{}",
         csv_escape(&row.sim_name),
         csv_escape(&row.platform),
         csv_escape(&row.cpu_model),
@@ -287,12 +293,16 @@ pub fn write_run_metadata_csv(path: &Path, row: &RunMetadataRow) -> Result<(), V
         fmt_opt_bool(row.ecc_enabled),
         row.peak_vram_mib
             .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}")),
-        row.gddr_bw_gbps
+        row.kernel_mem_bw_gbps
             .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}")),
         row.energy_joules
             .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}")),
         fmt_opt_sci(row.oracle_dk_eff_pcm, 4),
         fmt_opt_sci(row.oracle_pin_rel_err, 4),
+        row.pcie_xfer_mib
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}")),
+        row.pcie_bw_gbps
+            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.3}")),
     )?;
     writer.flush()?;
     Ok(())
@@ -415,10 +425,12 @@ mod tests {
                 cuda_version: Some("13.4".to_owned()),
                 ecc_enabled: Some(true),
                 peak_vram_mib: Some(4120.50),
-                gddr_bw_gbps: Some(1180.25),
+                kernel_mem_bw_gbps: Some(1180.25),
                 energy_joules: Some(3.85),
                 oracle_dk_eff_pcm: Some(-1.2e-11),
                 oracle_pin_rel_err: Some(2.4e-10),
+                pcie_xfer_mib: Some(18.50),
+                pcie_bw_gbps: Some(1.571),
             },
         )
         .expect("write run_meta.csv");
@@ -427,10 +439,11 @@ mod tests {
         assert_eq!(meta_lines.len(), 2);
         assert_eq!(
             meta_lines[0],
-            "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms,gpu_arch,driver_version,cuda_version,ecc_enabled,peak_vram_mib,gddr_bw_gbps,energy_joules,oracle_dk_eff_pcm,oracle_pin_rel_err"
+            "sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms,gpu_arch,driver_version,cuda_version,ecc_enabled,peak_vram_mib,kernel_mem_bw_gbps,energy_joules,oracle_dk_eff_pcm,oracle_pin_rel_err,pcie_xfer_mib,pcie_bw_gbps"
         );
         assert!(meta_lines[1].contains("\"NVIDIA RTX PRO 6000 Blackwell, 96 GiB\""));
         assert!(meta_lines[1].contains(",sm_120,575.51,13.4,true,4120.50,1180.25,3.85,"));
+        assert!(meta_lines[1].ends_with(",18.50,1.571"));
         verify_cpu_and_invalid_meta_rows(dir);
     }
 
@@ -454,10 +467,12 @@ mod tests {
                 cuda_version: None,
                 ecc_enabled: None,
                 peak_vram_mib: None,
-                gddr_bw_gbps: None,
+                kernel_mem_bw_gbps: None,
                 energy_joules: None,
                 oracle_dk_eff_pcm: None,
                 oracle_pin_rel_err: None,
+                pcie_xfer_mib: None,
+                pcie_bw_gbps: None,
             },
         )
         .expect("write cpu run_meta.csv");
@@ -467,7 +482,7 @@ mod tests {
                 .lines()
                 .nth(1)
                 .unwrap()
-                .ends_with(",N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A")
+                .ends_with(",N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A")
         );
 
         assert!(
@@ -488,10 +503,12 @@ mod tests {
                     cuda_version: None,
                     ecc_enabled: None,
                     peak_vram_mib: None,
-                    gddr_bw_gbps: None,
+                    kernel_mem_bw_gbps: None,
                     energy_joules: None,
                     oracle_dk_eff_pcm: None,
                     oracle_pin_rel_err: None,
+                    pcie_xfer_mib: None,
+                    pcie_bw_gbps: None,
                 },
             )
             .is_err()
@@ -514,10 +531,12 @@ mod tests {
                     cuda_version: None,
                     ecc_enabled: None,
                     peak_vram_mib: None,
-                    gddr_bw_gbps: None,
+                    kernel_mem_bw_gbps: None,
                     energy_joules: None,
                     oracle_dk_eff_pcm: None,
                     oracle_pin_rel_err: None,
+                    pcie_xfer_mib: None,
+                    pcie_bw_gbps: None,
                 },
             )
             .is_err()

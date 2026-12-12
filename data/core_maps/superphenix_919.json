@@ -1,6 +1,6 @@
 {
   "schema_version": "1.5.0",
-  "name": "Superphenix-919-Clean",
+  "name": "Superphenix-919-CMP",
   "outer_ring": 17,
   "pitch_cold_cm": 17.9,
   "sector_120": false,
@@ -670,11 +670,11 @@
       "q": -14,
       "r": 0,
       "ring": 14,
-      "zone": "SteelReflector",
-      "region_id": "steel_refl",
-      "orifice_zone": 9,
+      "zone": "RadialBlanket",
+      "region_id": "rad_blanket",
+      "orifice_zone": 6,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 91
     },
     {
       "index": 61,
@@ -1220,33 +1220,33 @@
       "q": -12,
       "r": 5,
       "ring": 12,
-      "zone": "RadialBlanket",
-      "region_id": "rad_blanket",
-      "orifice_zone": 4,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 3,
       "cr_bank": "None",
-      "n_pins": 91
+      "n_pins": 271
     },
     {
       "index": 111,
       "q": -12,
       "r": 6,
       "ring": 12,
-      "zone": "RadialBlanket",
-      "region_id": "rad_blanket",
-      "orifice_zone": 4,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 3,
       "cr_bank": "None",
-      "n_pins": 91
+      "n_pins": 271
     },
     {
       "index": 112,
       "q": -12,
       "r": 7,
       "ring": 12,
-      "zone": "RadialBlanket",
-      "region_id": "rad_blanket",
-      "orifice_zone": 4,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 3,
       "cr_bank": "None",
-      "n_pins": 91
+      "n_pins": 271
     },
     {
       "index": 113,
@@ -1429,11 +1429,11 @@
       "q": -11,
       "r": 0,
       "ring": 11,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 3,
+      "zone": "RadialBlanket",
+      "region_id": "rad_blanket",
+      "orifice_zone": 4,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 91
     },
     {
       "index": 130,
@@ -1550,11 +1550,11 @@
       "q": -11,
       "r": 11,
       "ring": 11,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 3,
+      "zone": "RadialBlanket",
+      "region_id": "rad_blanket",
+      "orifice_zone": 4,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 91
     },
     {
       "index": 141,
@@ -2012,11 +2012,11 @@
       "q": -9,
       "r": 2,
       "ring": 9,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpOuter",
-      "n_pins": 31
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 183,
@@ -2034,20 +2034,20 @@
       "q": -9,
       "r": 4,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpOuter",
+      "n_pins": 31
     },
     {
       "index": 185,
       "q": -9,
       "r": 5,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
       "n_pins": 271
     },
@@ -2056,22 +2056,22 @@
       "q": -9,
       "r": 6,
       "ring": 9,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpOuter",
-      "n_pins": 31
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 187,
       "q": -9,
       "r": 7,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpOuter",
+      "n_pins": 31
     },
     {
       "index": 188,
@@ -2276,22 +2276,22 @@
       "q": -8,
       "r": -1,
       "ring": 9,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpOuter",
-      "n_pins": 31
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 207,
       "q": -8,
       "r": 0,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpOuter",
+      "n_pins": 31
     },
     {
       "index": 208,
@@ -2309,22 +2309,22 @@
       "q": -8,
       "r": 2,
       "ring": 8,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 210,
       "q": -8,
       "r": 3,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 211,
@@ -2353,11 +2353,11 @@
       "q": -8,
       "r": 6,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 214,
@@ -2375,9 +2375,9 @@
       "q": -8,
       "r": 8,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
       "cr_bank": "None",
       "n_pins": 271
     },
@@ -2584,22 +2584,22 @@
       "q": -7,
       "r": -1,
       "ring": 8,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 235,
       "q": -7,
       "r": 0,
       "ring": 7,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 236,
@@ -2639,11 +2639,11 @@
       "q": -7,
       "r": 4,
       "ring": 7,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 240,
@@ -2848,11 +2848,11 @@
       "q": -6,
       "r": -6,
       "ring": 12,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 3,
+      "zone": "NeutronGuide",
+      "region_id": "neutron_guide",
+      "orifice_zone": 10,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 259,
@@ -3002,11 +3002,11 @@
       "q": -6,
       "r": 8,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 273,
@@ -3046,11 +3046,11 @@
       "q": -6,
       "r": 12,
       "ring": 12,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 3,
+      "zone": "NeutronGuide",
+      "region_id": "neutron_guide",
+      "orifice_zone": 10,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 277,
@@ -3211,11 +3211,11 @@
       "q": -5,
       "r": -3,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 292,
@@ -3233,11 +3233,11 @@
       "q": -5,
       "r": -1,
       "ring": 6,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 294,
@@ -3277,11 +3277,11 @@
       "q": -5,
       "r": 3,
       "ring": 5,
-      "zone": "BackupShutdown",
-      "region_id": "sac_abs",
-      "orifice_zone": 7,
-      "cr_bank": "Sac",
-      "n_pins": 31
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 298,
@@ -3299,11 +3299,11 @@
       "q": -5,
       "r": 5,
       "ring": 5,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "BackupShutdown",
+      "region_id": "sac_abs",
+      "orifice_zone": 7,
+      "cr_bank": "Sac",
+      "n_pins": 31
     },
     {
       "index": 300,
@@ -3343,9 +3343,9 @@
       "q": -5,
       "r": 9,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
       "n_pins": 271
     },
@@ -3530,9 +3530,9 @@
       "q": -4,
       "r": -5,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
       "n_pins": 271
     },
@@ -3574,11 +3574,11 @@
       "q": -4,
       "r": -1,
       "ring": 5,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpInner",
-      "n_pins": 31
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 325,
@@ -3607,11 +3607,11 @@
       "q": -4,
       "r": 2,
       "ring": 4,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpInner",
+      "n_pins": 31
     },
     {
       "index": 328,
@@ -3640,22 +3640,22 @@
       "q": -4,
       "r": 5,
       "ring": 5,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpInner",
-      "n_pins": 31
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 331,
       "q": -4,
       "r": 6,
       "ring": 6,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 332,
@@ -4025,11 +4025,11 @@
       "q": -3,
       "r": 8,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 366,
@@ -4234,11 +4234,11 @@
       "q": -2,
       "r": -6,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 385,
@@ -4256,11 +4256,11 @@
       "q": -2,
       "r": -4,
       "ring": 6,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 387,
@@ -4278,11 +4278,11 @@
       "q": -2,
       "r": -2,
       "ring": 4,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
-      "cr_bank": "None",
-      "n_pins": 0
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpInner",
+      "n_pins": 31
     },
     {
       "index": 389,
@@ -4300,11 +4300,11 @@
       "q": -2,
       "r": 0,
       "ring": 2,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 0,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 391,
@@ -4344,11 +4344,11 @@
       "q": -2,
       "r": 4,
       "ring": 4,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
-      "cr_bank": "None",
-      "n_pins": 0
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpInner",
+      "n_pins": 31
     },
     {
       "index": 395,
@@ -4630,11 +4630,11 @@
       "q": -1,
       "r": -4,
       "ring": 5,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpInner",
-      "n_pins": 31
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 421,
@@ -4729,22 +4729,22 @@
       "q": -1,
       "r": 5,
       "ring": 5,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpInner",
-      "n_pins": 31
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 430,
       "q": -1,
       "r": 6,
       "ring": 6,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 431,
@@ -4762,22 +4762,22 @@
       "q": -1,
       "r": 8,
       "ring": 8,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 433,
       "q": -1,
       "r": 9,
       "ring": 9,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpOuter",
-      "n_pins": 31
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 434,
@@ -4938,11 +4938,11 @@
       "q": 0,
       "r": -11,
       "ring": 11,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 3,
+      "zone": "RadialBlanket",
+      "region_id": "rad_blanket",
+      "orifice_zone": 4,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 91
     },
     {
       "index": 449,
@@ -4971,9 +4971,9 @@
       "q": 0,
       "r": -8,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
       "cr_bank": "None",
       "n_pins": 271
     },
@@ -5004,11 +5004,11 @@
       "q": 0,
       "r": -5,
       "ring": 5,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "BackupShutdown",
+      "region_id": "sac_abs",
+      "orifice_zone": 7,
+      "cr_bank": "Sac",
+      "n_pins": 31
     },
     {
       "index": 455,
@@ -5081,11 +5081,11 @@
       "q": 0,
       "r": 2,
       "ring": 2,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 0,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 462,
@@ -5136,22 +5136,22 @@
       "q": 0,
       "r": 7,
       "ring": 7,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 467,
       "q": 0,
       "r": 8,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpOuter",
+      "n_pins": 31
     },
     {
       "index": 468,
@@ -5180,11 +5180,11 @@
       "q": 0,
       "r": 11,
       "ring": 11,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 3,
+      "zone": "RadialBlanket",
+      "region_id": "rad_blanket",
+      "orifice_zone": 4,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 91
     },
     {
       "index": 471,
@@ -5213,11 +5213,11 @@
       "q": 0,
       "r": 14,
       "ring": 14,
-      "zone": "SteelReflector",
-      "region_id": "steel_refl",
-      "orifice_zone": 9,
+      "zone": "RadialBlanket",
+      "region_id": "rad_blanket",
+      "orifice_zone": 6,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 91
     },
     {
       "index": 474,
@@ -5719,22 +5719,22 @@
       "q": 2,
       "r": -9,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpOuter",
+      "n_pins": 31
     },
     {
       "index": 520,
       "q": 2,
       "r": -8,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 521,
@@ -5763,22 +5763,22 @@
       "q": 2,
       "r": -5,
       "ring": 5,
-      "zone": "BackupShutdown",
-      "region_id": "sac_abs",
-      "orifice_zone": 7,
-      "cr_bank": "Sac",
-      "n_pins": 31
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 524,
       "q": 2,
       "r": -4,
       "ring": 4,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpInner",
+      "n_pins": 31
     },
     {
       "index": 525,
@@ -5796,11 +5796,11 @@
       "q": 2,
       "r": -2,
       "ring": 2,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 0,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 527,
@@ -5840,11 +5840,11 @@
       "q": 2,
       "r": 2,
       "ring": 4,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpInner",
+      "n_pins": 31
     },
     {
       "index": 531,
@@ -5884,22 +5884,22 @@
       "q": 2,
       "r": 6,
       "ring": 8,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 535,
       "q": 2,
       "r": 7,
       "ring": 9,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpOuter",
-      "n_pins": 31
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 536,
@@ -6082,11 +6082,11 @@
       "q": 3,
       "r": -9,
       "ring": 9,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpOuter",
-      "n_pins": 31
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 553,
@@ -6104,11 +6104,11 @@
       "q": 3,
       "r": -7,
       "ring": 7,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 555,
@@ -6203,11 +6203,11 @@
       "q": 3,
       "r": 2,
       "ring": 5,
-      "zone": "BackupShutdown",
-      "region_id": "sac_abs",
-      "orifice_zone": 7,
-      "cr_bank": "Sac",
-      "n_pins": 31
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 564,
@@ -6236,11 +6236,11 @@
       "q": 3,
       "r": 5,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 567,
@@ -6434,9 +6434,9 @@
       "q": 4,
       "r": -9,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
       "n_pins": 271
     },
@@ -6511,11 +6511,11 @@
       "q": 4,
       "r": -2,
       "ring": 4,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
-      "cr_bank": "None",
-      "n_pins": 0
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpInner",
+      "n_pins": 31
     },
     {
       "index": 592,
@@ -6566,11 +6566,11 @@
       "q": 4,
       "r": 3,
       "ring": 7,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 597,
@@ -6588,11 +6588,11 @@
       "q": 4,
       "r": 5,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpOuter",
+      "n_pins": 31
     },
     {
       "index": 599,
@@ -6742,11 +6742,11 @@
       "q": 5,
       "r": -12,
       "ring": 12,
-      "zone": "RadialBlanket",
-      "region_id": "rad_blanket",
-      "orifice_zone": 4,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 3,
       "cr_bank": "None",
-      "n_pins": 91
+      "n_pins": 271
     },
     {
       "index": 613,
@@ -6775,22 +6775,22 @@
       "q": 5,
       "r": -9,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpOuter",
+      "n_pins": 31
     },
     {
       "index": 616,
       "q": 5,
       "r": -8,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 617,
@@ -6830,11 +6830,11 @@
       "q": 5,
       "r": -4,
       "ring": 5,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpInner",
-      "n_pins": 31
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 621,
@@ -6863,22 +6863,22 @@
       "q": 5,
       "r": -1,
       "ring": 5,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpInner",
-      "n_pins": 31
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 624,
       "q": 5,
       "r": 0,
       "ring": 5,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "BackupShutdown",
+      "region_id": "sac_abs",
+      "orifice_zone": 7,
+      "cr_bank": "Sac",
+      "n_pins": 31
     },
     {
       "index": 625,
@@ -6918,9 +6918,9 @@
       "q": 5,
       "r": 4,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
       "n_pins": 271
     },
@@ -6951,11 +6951,11 @@
       "q": 5,
       "r": 7,
       "ring": 12,
-      "zone": "RadialBlanket",
-      "region_id": "rad_blanket",
-      "orifice_zone": 4,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 3,
       "cr_bank": "None",
-      "n_pins": 91
+      "n_pins": 271
     },
     {
       "index": 632,
@@ -7072,11 +7072,11 @@
       "q": 6,
       "r": -12,
       "ring": 12,
-      "zone": "RadialBlanket",
-      "region_id": "rad_blanket",
-      "orifice_zone": 4,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 3,
       "cr_bank": "None",
-      "n_pins": 91
+      "n_pins": 271
     },
     {
       "index": 643,
@@ -7116,11 +7116,11 @@
       "q": 6,
       "r": -8,
       "ring": 8,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 647,
@@ -7149,11 +7149,11 @@
       "q": 6,
       "r": -5,
       "ring": 6,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 650,
@@ -7182,11 +7182,11 @@
       "q": 6,
       "r": -2,
       "ring": 6,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 653,
@@ -7226,22 +7226,22 @@
       "q": 6,
       "r": 2,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 657,
       "q": 6,
       "r": 3,
       "ring": 9,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpOuter",
-      "n_pins": 31
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 658,
@@ -7270,11 +7270,11 @@
       "q": 6,
       "r": 6,
       "ring": 12,
-      "zone": "RadialBlanket",
-      "region_id": "rad_blanket",
-      "orifice_zone": 4,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 3,
       "cr_bank": "None",
-      "n_pins": 91
+      "n_pins": 271
     },
     {
       "index": 661,
@@ -7391,11 +7391,11 @@
       "q": 7,
       "r": -12,
       "ring": 12,
-      "zone": "RadialBlanket",
-      "region_id": "rad_blanket",
-      "orifice_zone": 4,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 3,
       "cr_bank": "None",
-      "n_pins": 91
+      "n_pins": 271
     },
     {
       "index": 672,
@@ -7424,11 +7424,11 @@
       "q": 7,
       "r": -9,
       "ring": 9,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpOuter",
-      "n_pins": 31
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 675,
@@ -7446,11 +7446,11 @@
       "q": 7,
       "r": -7,
       "ring": 7,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 677,
@@ -7545,11 +7545,11 @@
       "q": 7,
       "r": 2,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpOuter",
+      "n_pins": 31
     },
     {
       "index": 686,
@@ -7578,11 +7578,11 @@
       "q": 7,
       "r": 5,
       "ring": 12,
-      "zone": "RadialBlanket",
-      "region_id": "rad_blanket",
-      "orifice_zone": 4,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 3,
       "cr_bank": "None",
-      "n_pins": 91
+      "n_pins": 271
     },
     {
       "index": 689,
@@ -7743,22 +7743,22 @@
       "q": 8,
       "r": -8,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
-      "cr_bank": "None",
-      "n_pins": 271
+      "zone": "MainControlRod",
+      "region_id": "scp_abs",
+      "orifice_zone": 7,
+      "cr_bank": "ScpOuter",
+      "n_pins": 31
     },
     {
       "index": 704,
       "q": 8,
       "r": -7,
       "ring": 8,
-      "zone": "SteelDiluent",
-      "region_id": "dimep_dil",
-      "orifice_zone": 8,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 271
     },
     {
       "index": 705,
@@ -7776,11 +7776,11 @@
       "q": 8,
       "r": -5,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 707,
@@ -7809,11 +7809,11 @@
       "q": 8,
       "r": -2,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "SteelDiluent",
+      "region_id": "dimep_dil",
+      "orifice_zone": 8,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 710,
@@ -7831,9 +7831,9 @@
       "q": 8,
       "r": 0,
       "ring": 8,
-      "zone": "InnerCoreMox",
-      "region_id": "ic_mox",
-      "orifice_zone": 1,
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
       "cr_bank": "None",
       "n_pins": 271
     },
@@ -8040,11 +8040,11 @@
       "q": 9,
       "r": -8,
       "ring": 9,
-      "zone": "MainControlRod",
-      "region_id": "scp_abs",
-      "orifice_zone": 7,
-      "cr_bank": "ScpOuter",
-      "n_pins": 31
+      "zone": "OuterCoreMox",
+      "region_id": "oc_mox",
+      "orifice_zone": 2,
+      "cr_bank": "None",
+      "n_pins": 271
     },
     {
       "index": 731,
@@ -8084,9 +8084,9 @@
       "q": 9,
       "r": -4,
       "ring": 9,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 2,
+      "zone": "InnerCoreMox",
+      "region_id": "ic_mox",
+      "orifice_zone": 1,
       "cr_bank": "None",
       "n_pins": 271
     },
@@ -8568,11 +8568,11 @@
       "q": 11,
       "r": -11,
       "ring": 11,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 3,
+      "zone": "RadialBlanket",
+      "region_id": "rad_blanket",
+      "orifice_zone": 4,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 91
     },
     {
       "index": 779,
@@ -8689,11 +8689,11 @@
       "q": 11,
       "r": 0,
       "ring": 11,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 3,
+      "zone": "RadialBlanket",
+      "region_id": "rad_blanket",
+      "orifice_zone": 4,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 91
     },
     {
       "index": 790,
@@ -8887,11 +8887,11 @@
       "q": 12,
       "r": -6,
       "ring": 12,
-      "zone": "OuterCoreMox",
-      "region_id": "oc_mox",
-      "orifice_zone": 3,
+      "zone": "NeutronGuide",
+      "region_id": "neutron_guide",
+      "orifice_zone": 10,
       "cr_bank": "None",
-      "n_pins": 271
+      "n_pins": 0
     },
     {
       "index": 808,
@@ -9294,11 +9294,11 @@
       "q": 14,
       "r": -14,
       "ring": 14,
-      "zone": "SteelReflector",
-      "region_id": "steel_refl",
-      "orifice_zone": 9,
+      "zone": "RadialBlanket",
+      "region_id": "rad_blanket",
+      "orifice_zone": 6,
       "cr_bank": "None",
-      "n_pins": 0
+      "n_pins": 91
     },
     {
       "index": 845,

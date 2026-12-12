@@ -261,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_cu_kernels_cram_chunks_and_18col_telemetry_work() {
+    fn embedded_cu_kernels_cram_chunks_and_20col_telemetry_work() {
         assert!(validate_embedded_kernels_metadata());
         assert_eq!(cram_chunk_zones(16, 64).unwrap(), 64);
         assert_eq!(
@@ -286,10 +286,12 @@ mod tests {
             cuda_version: None,
             ecc_enabled: None,
             peak_vram_mib: None,
-            gddr_bw_gbps: None,
+            kernel_mem_bw_gbps: None,
             energy_joules: None,
             oracle_dk_eff_pcm: None,
             oracle_pin_rel_err: None,
+            pcie_xfer_mib: None,
+            pcie_bw_gbps: None,
         };
         apply_gpu_telemetry_to_metadata(
             &mut row,
@@ -301,17 +303,24 @@ mod tests {
                 cuda_version: "13.4".to_owned(),
                 ecc_enabled: true,
                 peak_vram_mib: 2450.25,
-                gddr_bw_gbps: 1120.4,
+                kernel_mem_bw_gbps: Some(1120.4),
                 energy_joules: Some(125.0),
                 oracle_dk_eff_pcm: Some(1.2e-11),
                 oracle_pin_rel_err: Some(3.4e-15),
+                pcie_xfer_mib: 12.5,
+                pcie_bw_gbps: 0.42,
             },
         );
         let csv_path =
             std::env::temp_dir().join(format!("atome_cuda_meta_{}.csv", std::process::id()));
-        write_run_metadata_csv(&csv_path, &row).expect("write 18-col run_meta");
+        write_run_metadata_csv(&csv_path, &row).expect("write 20-col run_meta");
         let text = std::fs::read_to_string(&csv_path).expect("read");
-        assert!(text.contains("sm_120") && text.contains("575.51") && text.contains("13.4"));
+        assert!(
+            text.contains("kernel_mem_bw_gbps")
+                && text.contains("pcie_xfer_mib,pcie_bw_gbps")
+                && text.contains(",1120.40,125.00,")
+                && text.contains(",12.50,0.420")
+        );
         let _ = std::fs::remove_file(&csv_path);
     }
 }

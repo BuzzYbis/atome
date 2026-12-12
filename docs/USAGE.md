@@ -357,15 +357,17 @@ make colab-dry-run GPU_SLOT=g4 GPU_PRECISION=ultra
 
 # Everything the Mac cannot run, in one archive (GPU tests, CPU-oracle parity, M8c pre-flight,
 # the M0-M8c suite, the JEFF-3.3 covariance bundle via NJOY2016 and the M8c BEPU on it):
-./scripts/colab cpu --mode jeff                            # CPU runtime: JEFF-3.3 bundle (NJOY + OpenMC), cached on Drive
-./scripts/colab auto --precision ultra --mode gpu          # reuses that bundle; --skip-jeff / --rebuild-jeff / --no-openmc
+./scripts/colab cpu --mode jeff                            # CPU runtime: JEFF-3.3 bundle (NJOY + OpenMC) on the local disk
+./scripts/colab auto --precision ultra --mode gpu          # builds the bundle in this runtime, or:
+./scripts/colab auto --precision ultra --mode gpu --jeff-bundle /content/jeff33_bundle   # reuse an uploaded one
+#   other flags: --skip-jeff / --rebuild-jeff / --no-openmc
 # Back on the Mac, from the repository root:
 rm -rf docs/results_gpu/<slot> export/colab_<slot> && tar -xzf atome_colab_<slot>.tar.gz && make docs-bench
 # export/colab_<slot>/SUMMARY.txt lists the key results; export/colab_<slot>/jeff33_bundle is the
 # JEFF-3.3 bundle (BUNDLE=export/colab_<slot>/jeff33_bundle for local CPU runs).
 ```
 
-`--mode gpu` builds Service A once (OxCaml switch, the slow part) and caches its executable on Drive (`atome_cache/bin/atome_service_a`), as it does the `JEFF-3.3` download and the `NJOY2016` build. A failure in the `JEFF-3.3` part is recorded in `SUMMARY.txt` and does not lose the GPU results.
+The `JEFF-3.3` work runs on the runtime's local disk (`/content/atome_local`, `~/.cache/atome_local` off Colab; `ATOME_JEFF33_ROOT` overrides it), never on Drive. Its parts are the download, `NJOY2016`, OpenMC and the bundle. Service A's executable is the exception. Making it needs the OxCaml switch, the slow part, so the one file is kept with the build caches (`atome_cache/bin/atome_service_a-<tree>` on Drive) and the switch is built only when `service_a/` changes. `--mode gpu` builds them in its own runtime unless `--jeff-bundle <dir>` gives it a schema `2.0.0` bundle, such as `export/colab_jeff/jeff33_bundle` from a `--mode jeff` archive uploaded to `/content`. A failure in the `JEFF-3.3` part is recorded in `SUMMARY.txt` and does not lose the GPU results.
 
 For manual setup or High-RAM CPU provisioning without running simulations, invoke [`scripts/blackwell_bootstrap.sh`](../scripts/blackwell_bootstrap.sh) through the Makefile:
 
@@ -377,7 +379,7 @@ make bootstrap-dry-run
 make bootstrap BOOTSTRAP_FLAGS="--with-service-a --verify"
 ```
 
-Persistent build caches default to `/content/drive/MyDrive/atome_cache` (when Google Drive is mounted) or `${HOME}/.cache/atome`, overridable via `ATOME_CACHE_DIR`, `CARGO_TARGET_DIR`, and `SCCACHE_DIR`.
+Persistent build caches default to `/content/drive/MyDrive/atome_cache` (when Google Drive is mounted) or `${HOME}/.cache/atome`, overridable via `ATOME_CACHE_DIR`, `CARGO_TARGET_DIR`, and `SCCACHE_DIR`. The `JEFF-3.3` data, tapes and bundles are not among them: they stay on the runtime's local disk (`ATOME_JEFF33_ROOT`, default `/content/atome_local`).
 
 Feature-isolated GPU, `JEFF-3.3` Colab bundle & parity commands:
 
@@ -407,9 +409,10 @@ make colab-jeff33-dry-run # Preview zero-Python NJOY2016 + headless OpenMC JEFF-
 2. **Stage B (Colab / Workstation Blackwell RTX `sm_120` — run M8b verification & benchmarks):**
    ```bash
    make bootstrap BOOTSTRAP_FLAGS="--verify"
-   make cuda-verify-oracle BUNDLE=/content/drive/MyDrive/atome_cache/bundles/spx_jeff33_ecco33_v15
-   make m8b-bench BUNDLE=/content/drive/MyDrive/atome_cache/bundles/spx_jeff33_ecco33_v15 FULL_117K=1
+   make cuda-verify-oracle BUNDLE=/content/atome_local/bundles/spx_jeff33_ecco33_v15
+   make m8b-bench BUNDLE=/content/atome_local/bundles/spx_jeff33_ecco33_v15 FULL_117K=1
    ```
+   The bundle is on Stage A's local disk (`/content/atome_local`, not Drive). Run Stage B in the same runtime, or copy the bundle folder to the GPU runtime first.
 
 #### Developer GPU Performance Tuning (`export/gpu_bench/`)
 

@@ -43,7 +43,7 @@
   <rect x="0" y="0" width="736" height="603" fill="#ffffff"/>
   <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
     <text x="368.00" y="28" text-anchor="middle" font-size="22.0" font-weight="700">GPU 546-Subchannel Outlet Sodium Temperature</text>
-    <text x="368.00" y="53" text-anchor="middle" font-size="13.0" font-weight="500" fill="#1e293b">Tier 2b GPU (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120): SA #327 (q=-4, r=2), 546-Subchannel MOX Outlet Na</text>
+    <text x="368.00" y="53" text-anchor="middle" font-size="13.0" font-weight="500" fill="#1e293b">Tier 2b GPU (RTX PRO 6000 Blackwell (sm_120)): SA #327 (q=-4, r=2), 546-Subchannel MOX Outlet Na</text>
     <g clip-path="url(#clip_poly)" stroke="#1e293b" stroke-opacity="0.18" stroke-width="0.35" stroke-linejoin="round">
       <polygon points="106.73,306.83 119.91,284.00 133.09,306.83 133.09,306.83" fill="#7b1d6c"/>
       <polygon points="119.91,284.00 133.09,261.16 146.27,284.00 146.27,284.00" fill="#a22c61"/>

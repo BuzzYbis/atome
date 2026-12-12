@@ -1085,8 +1085,8 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("atome_m8a_c3_{nanos}"));
-        let summary = run_m8a_bench(&dir, 7, true).expect("m8a-bench fast 7-SA succeeds");
-        assert_eq!(summary.n_hot_zoomed, 7);
+        let summary = run_m8a_bench(&dir, 13, true).expect("m8a-bench fast 13-SA succeeds");
+        assert_eq!(summary.n_hot_zoomed, 13);
 
         let zoom_csv = fs::read_to_string(dir.join("m8a_zoom_assemblies.csv")).expect("zoom csv");
         let mut by_qr = std::collections::HashMap::<(i32, i32), [f64; 4]>::new();
@@ -1103,22 +1103,32 @@ mod tests {
             by_qr.insert((q, r), vals);
         }
 
-        for orbit in [[(-1, 1), (1, 0), (0, -1)], [(0, 1), (-1, 0), (1, -1)]] {
-            let ref_v = by_qr[&orbit[0]];
-            for qr in &orbit[1..] {
-                let v = by_qr[qr];
-                for k in 0..4 {
-                    assert!(
-                        (v[k] - ref_v[k]).abs() < 1.0e-3,
-                        "Ring-1 C3 orbit {:?} vs {:?} metric {k}: {} != {}",
-                        orbit[0],
-                        qr,
-                        ref_v[k],
-                        v[k]
-                    );
+        let mut orbits_checked = 0_usize;
+        for &(q, r) in by_qr.keys() {
+            if q == 0 && r == 0 {
+                continue;
+            }
+            let p2 = (-q - r, q);
+            let p3 = (-p2.0 - p2.1, p2.0);
+            if let (Some(&v2), Some(&v3)) = (by_qr.get(&p2), by_qr.get(&p3)) {
+                orbits_checked += 1;
+                let v1 = by_qr[&(q, r)];
+                for (name, other, vo) in [(p2, v2, "rot120"), (p3, v3, "rot240")] {
+                    for k in 0..4 {
+                        assert!(
+                            (other[k] - v1[k]).abs() < 1.0e-3,
+                            "M8a C3 orbit ({q},{r}) vs {name:?} ({vo}) metric {k}: {} != {}",
+                            v1[k],
+                            other[k]
+                        );
+                    }
                 }
             }
         }
+        assert!(
+            orbits_checked >= 6,
+            "expected at least 2 complete 3-member C3 orbits in zoomed SAs (got {orbits_checked} entries)"
+        );
         fs::remove_dir_all(&dir).expect("cleanup m8a c3 dir");
     }
 }

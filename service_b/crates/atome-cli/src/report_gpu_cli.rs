@@ -45,7 +45,7 @@ struct SuiteRow {
     primary_metric: String,
     wall_time_s: f64,
     peak_vram_mib: Option<f64>,
-    gddr_bw_gbps: Option<f64>,
+    kernel_mem_bw_gbps: Option<f64>,
     energy_j: Option<f64>,
     backend_tag: String,
 }
@@ -172,7 +172,7 @@ fn push_stage_row(
         primary_metric,
         wall_time_s,
         peak_vram_mib: vram,
-        gddr_bw_gbps: bw,
+        kernel_mem_bw_gbps: bw,
         energy_j: energy,
         backend_tag: backend_tag.to_owned(),
     });
@@ -428,7 +428,7 @@ fn run_m7_to_m8_stages(
         primary_metric: m8b_metric,
         wall_time_s: m8b.wall_time_s,
         peak_vram_mib: Some(m8b.peak_vram_mib),
-        gddr_bw_gbps: Some(m8b.gddr_bw_gbps),
+        kernel_mem_bw_gbps: m8b.kernel_mem_bw_gbps,
         energy_j: m8b.energy_joules,
         backend_tag: format!("CUDA ({} {})", m8b.gpu_name, m8b.gpu_arch),
     });
@@ -477,7 +477,7 @@ fn write_suite_csv(path: &Path, rows: &[SuiteRow]) -> Result<(), String> {
     let mut f = fs::File::create(path).map_err(|e| format!("create m0_m8_suite.csv: {e}"))?;
     writeln!(
         f,
-        "stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,gddr_bw_gbps,energy_j,backend"
+        "stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,kernel_mem_bw_gbps,energy_j,backend"
     )
     .map_err(|e| format!("hdr m0_m8_suite.csv: {e}"))?;
     for r in rows {
@@ -485,7 +485,7 @@ fn write_suite_csv(path: &Path, rows: &[SuiteRow]) -> Result<(), String> {
             .peak_vram_mib
             .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
         let bw = r
-            .gddr_bw_gbps
+            .kernel_mem_bw_gbps
             .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
         let en = r
             .energy_j
@@ -532,6 +532,7 @@ fn run_report_assets_gpu_impl(opts: &ReportGpuOpts) -> Result<(), String> {
 
     write_precision_config_csv(&opts.out_dir.join("precision_config.csv"), &opts.prec)?;
     write_suite_csv(&opts.out_dir.join("m0_m8_suite.csv"), &rows)?;
+    prune_gpu_report_dir(&opts.out_dir)?;
     println!(
         "report-assets-gpu COMPLETE [{gpu_tag} | tier={}]: {} stages written to {} in {:.2}s",
         opts.prec.tier.as_str(),
@@ -539,6 +540,74 @@ fn run_report_assets_gpu_impl(opts: &ReportGpuOpts) -> Result<(), String> {
         opts.out_dir.display(),
         t_total.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+fn should_keep_gpu_report_rel(rel: &str) -> bool {
+    if matches!(
+        rel,
+        "run_meta.csv"
+            | "m8b_oracle_parity.csv"
+            | "m8b_summary.csv"
+            | "precision_config.csv"
+            | "m0_m8_suite.csv"
+            | "bench_provenance.csv"
+            | "eigen_demo/kinetics.csv"
+            | "deplete_demo/breeding.csv"
+            | "deplete_demo/timeseries.csv"
+            | "th_demo/th_summary.csv"
+            | "transient_demo/transient_summary.csv"
+            | "m7a_scorecard/spx_startup/spx_startup_summary.csv"
+            | "m8a_bench/m8a_summary.csv"
+    ) {
+        return true;
+    }
+    let ext = Path::new(rel).extension().and_then(|s| s.to_str());
+    if !rel.contains('/')
+        && rel.starts_with("m8b_gpu_")
+        && ext.is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
+        return true;
+    }
+    rel.starts_with("m8c_bench/")
+        && ext.is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("svg"))
+}
+
+fn prune_gpu_dir_walk(root: &Path, cur: &Path) -> Result<bool, String> {
+    let mut keep_any = false;
+    for entry in fs::read_dir(cur).map_err(|e| format!("read {}: {e}", cur.display()))? {
+        let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+        let p = entry.path();
+        if p.is_dir() {
+            if prune_gpu_dir_walk(root, &p)? {
+                keep_any = true;
+            } else {
+                fs::remove_dir(&p).map_err(|e| format!("rmdir {}: {e}", p.display()))?;
+            }
+            continue;
+        }
+        let rel = p
+            .strip_prefix(root)
+            .map_err(|e| format!("strip prefix {}: {e}", p.display()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if should_keep_gpu_report_rel(&rel) {
+            keep_any = true;
+        } else {
+            fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+        }
+    }
+    Ok(keep_any)
+}
+
+/// Removes duplicate M2–M8a SVGs, `.vtu`/`.pvd` snapshots, and unreferenced raw time-series CSVs
+/// from a GPU report slot directory while keeping every file referenced by `ATOME-REPORT-01`,
+/// `ATOME-BENCH-01`, `ATOME-GUIDE-01`, and `m8c_bench/` UQ outputs.
+pub(crate) fn prune_gpu_report_dir(out_dir: &Path) -> Result<(), String> {
+    if !out_dir.exists() {
+        return Ok(());
+    }
+    let _ = prune_gpu_dir_walk(out_dir, out_dir)?;
     Ok(())
 }
 
@@ -556,5 +625,66 @@ pub(crate) fn dispatch_report_assets_gpu(args: &[String]) -> ExitCode {
             eprintln!("report-assets-gpu error: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prune_gpu_report_dir;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("atome_{tag}_{}_{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn prune_gpu_report_dir_keeps_allowlist_and_drops_bloat() {
+        let dir = unique_tmp("prune_gpu");
+        let keep_rels = [
+            "run_meta.csv",
+            "m8b_oracle_parity.csv",
+            "m8b_summary.csv",
+            "precision_config.csv",
+            "m0_m8_suite.csv",
+            "bench_provenance.csv",
+            "m8b_gpu_subchannel_outlet.svg",
+            "m8b_gpu_hot_pin_axial.svg",
+            "eigen_demo/kinetics.csv",
+            "deplete_demo/breeding.csv",
+            "deplete_demo/timeseries.csv",
+            "th_demo/th_summary.csv",
+            "transient_demo/transient_summary.csv",
+            "m7a_scorecard/spx_startup/spx_startup_summary.csv",
+            "m8a_bench/m8a_summary.csv",
+            "m8c_bench/m8c_summary.csv",
+            "m8c_bench/steady/replicas.csv",
+            "m8c_bench/steady/cdf_t_fuel_peak_k.svg",
+        ];
+        let drop_rels = [
+            "viz_demo/rz_phi2_heatmap.svg",
+            "transient_demo/timeseries_bdf2.csv",
+            "transient_demo/timeseries.csv",
+            "m7a_scorecard/spx_startup/spx_3d/core.pvd",
+            "m7a_scorecard/spx_startup/spx_3d/step_0000.vtu",
+            "m8c_bench/steady/step_0000.vtu",
+        ];
+        for rel in keep_rels.iter().chain(drop_rels.iter()) {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            fs::write(&p, "x").expect("write");
+        }
+        prune_gpu_report_dir(&dir).expect("prune");
+        for rel in keep_rels {
+            assert!(dir.join(rel).is_file(), "expected keep: {rel}");
+        }
+        for rel in drop_rels {
+            assert!(!dir.join(rel).exists(), "expected drop: {rel}");
+        }
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

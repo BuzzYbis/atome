@@ -8,8 +8,9 @@ pub use atome_kernel::units::*;
 pub mod core_map;
 pub use core_map::{
     AssemblyEntry, AssemblyZone, BenchmarkScorecard, ControlRodBank, CoreInventory, CoreMap,
-    CrwTransientResult, OecdBurnupResult, PinReconResult, ScorecardProvenance, SpxStartupResult,
-    canonical_sector120_coord, hex_ring_of, in_sector120_fundamental, reconstruct_core_pin_powers,
+    CrwTransientResult, OecdBurnupResult, PinReconResult, ScorecardProvenance, SpxCorePreset,
+    SpxStartupResult, canonical_sector120_coord, hex_ring_of, in_sector120_fundamental,
+    reconstruct_core_pin_powers,
 };
 
 use atome_kernel::bsr::{find_bsr_entry, validate_bsr_symmetric_with_diag};

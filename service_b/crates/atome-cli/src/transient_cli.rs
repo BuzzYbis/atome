@@ -1036,6 +1036,7 @@ fn run_rod_ejection_comparison(
     state0: &TransientState,
     bdf_steps: usize,
     fast: bool,
+    skip_vtk: bool,
 ) -> Result<TransientRunCurves, String> {
     let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
     let mut cfg = TransientConfig::production();
@@ -1060,15 +1061,20 @@ fn run_rod_ejection_comparison(
 
     let mut pcqm_writer = TelemetryWriter::create(out_dir.join("timeseries.csv"))
         .map_err(|e| format!("pcqm csv: {e}"))?;
-    let mut pvd =
-        PvdSeriesWriter::new(out_dir.join("rz"), "transient").map_err(|e| format!("pvd: {e}"))?;
+    let mut pvd = if skip_vtk {
+        None
+    } else {
+        Some(PvdSeriesWriter::new(out_dir.join("rz"), "transient").map_err(|e| format!("pvd: {e}"))?)
+    };
     let mut st_p = state0.clone();
     let mut bc_p = bc_init.clone();
     let row0 = telemetry_row_from_state(&st_p, bc_p.z_cr[0]);
     pcqm_writer
         .write_row(&row0)
         .map_err(|e| format!("pcqm row0: {e}"))?;
-    export_rz_vtu_snap(&mut pvd, mesh, mapper, xs_prov, &st_p, &bc_p.z_cr)?;
+    if let Some(pvd_w) = pvd.as_mut() {
+        export_rz_vtu_snap(pvd_w, mesh, mapper, xs_prov, &st_p, &bc_p.z_cr)?;
+    }
 
     let (mut peak_p, mut energy_p) = (st_p.power_w, 0.0_f64);
     let (mut pcqm_steps, mut pcqm_rejects) = (0_usize, 0_usize);
@@ -1122,7 +1128,9 @@ fn run_rod_ejection_comparison(
         tna_pts.push((t_ms, tna));
 
         if st_p.t_s >= next_snap_t || st_p.t_s >= t_end - 1.0e-12 {
-            export_rz_vtu_snap(&mut pvd, mesh, mapper, xs_prov, &st_p, &bc_p.z_cr)?;
+            if let Some(pvd_w) = pvd.as_mut() {
+                export_rz_vtu_snap(pvd_w, mesh, mapper, xs_prov, &st_p, &bc_p.z_cr)?;
+            }
             next_snap_t += 1.0e-3;
         }
     }
@@ -1402,7 +1410,16 @@ pub(crate) fn run_transient_demo_with_config(
 
     let bdf_steps = prec.trans_bdf2_steps;
     let curves = run_rod_ejection_comparison(
-        out_dir, &mut mesh, &th_model, &bc, &mapper, &xp, &state0, bdf_steps, fast,
+        out_dir,
+        &mut mesh,
+        &th_model,
+        &bc,
+        &mapper,
+        &xp,
+        &state0,
+        bdf_steps,
+        fast,
+        prec.skip_vtk,
     )?;
     let wall_dur = t0.elapsed();
     let (peak_err_pct, energy_err_pct) = export_transient_charts_and_summary(

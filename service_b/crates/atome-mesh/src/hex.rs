@@ -119,6 +119,8 @@ pub struct SpxRegionIndices {
     pub sac_abs: usize,
     /// Steel diluent DIMEP region index.
     pub dimep_dil: usize,
+    /// Peripheral neutron guide channel `GDN` region index.
+    pub neutron_guide: usize,
     /// 316Ti steel reflector region index.
     pub steel_refl: usize,
     /// Upper/lower sodium plenum region index.
@@ -259,6 +261,7 @@ pub fn build_core_regions_3d(
                     }
                 }
                 (AssemblyZone::SteelDiluent, _) => regs.dimep_dil,
+                (AssemblyZone::NeutronGuide, _) => regs.neutron_guide,
                 (AssemblyZone::SteelReflector, _) => regs.steel_refl,
             };
             for sub in 0..cells_per_hex {
@@ -1895,6 +1898,7 @@ mod tests {
             scp_foll: 5,
             sac_abs: 6,
             dimep_dil: 7,
+            neutron_guide: 7,
             steel_refl: 8,
             na_plenum: 9,
         };
@@ -2020,6 +2024,7 @@ mod tests {
             scp_foll: 5,
             sac_abs: 6,
             dimep_dil: 7,
+            neutron_guide: 7,
             steel_refl: 8,
             na_plenum: 9,
         };

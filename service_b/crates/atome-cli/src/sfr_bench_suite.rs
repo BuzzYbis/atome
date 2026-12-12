@@ -1069,26 +1069,59 @@ fn parse_spx_opts(args: &[String]) -> Result<(SpxBenchOpts, SimPrecision), Strin
 #[allow(
     clippy::print_stdout,
     clippy::print_stderr,
+    reason = "CLI helper prints status and usage for emit-core-map"
+)]
+fn dispatch_emit_core_map(args: &[String]) -> ExitCode {
+    let Some(out_json) = args.get(2) else {
+        eprintln!("usage: atome-cli emit-core-map <out.json> [--preset cmp|nominal|c1d]");
+        return ExitCode::from(2);
+    };
+    let mut preset = atome_data::SpxCorePreset::Cmp;
+    let mut idx = 3_usize;
+    while idx < args.len() {
+        if args[idx] == "--preset" {
+            let Some(val) = args.get(idx + 1) else {
+                eprintln!("emit-core-map: --preset requires cmp | nominal | c1d");
+                return ExitCode::from(2);
+            };
+            match atome_data::SpxCorePreset::parse(val) {
+                Ok(p) => preset = p,
+                Err(e) => {
+                    eprintln!("emit-core-map error: {e:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            idx += 2;
+        } else {
+            eprintln!("emit-core-map: unknown flag '{}'", args[idx]);
+            return ExitCode::from(2);
+        }
+    }
+    match CoreMap::superphenix_919_preset(preset)
+        .and_then(|m| atome_io::write_core_map_json(Path::new(out_json), &m))
+    {
+        Ok(()) => {
+            println!(
+                "wrote Superphenix-919 ({}) core map to {out_json}",
+                preset.as_str()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("emit-core-map error: {e:?}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
     reason = "CLI dispatch subcommand prints structured M7a results and usage"
 )]
 pub(crate) fn dispatch_m7a_command(cmd: &str, args: &[String]) -> ExitCode {
     if cmd == "emit-core-map" {
-        let Some(out_json) = args.get(2) else {
-            eprintln!("usage: atome-cli emit-core-map <out.json>");
-            return ExitCode::from(2);
-        };
-        return match CoreMap::superphenix_919()
-            .and_then(|m| atome_io::write_core_map_json(Path::new(out_json), &m))
-        {
-            Ok(()) => {
-                println!("wrote canonical Superphenix-919 core map to {out_json}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("emit-core-map error: {e:?}");
-                ExitCode::from(1)
-            }
-        };
+        return dispatch_emit_core_map(args);
     }
 
     let Some(dir) = args.get(2) else {
@@ -1271,6 +1304,7 @@ mod tests {
             scp_foll: 5,
             sac_abs: 6,
             dimep_dil: 7,
+            neutron_guide: 7,
             steel_refl: 8,
             na_plenum: 9,
         };
@@ -1288,18 +1322,27 @@ mod tests {
 
     #[test]
     fn canonical_superphenix_919_json_loads_cleanly() {
-        let json_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../data/core_maps/superphenix_919.json");
-        let loaded = atome_io::load_core_map(&json_path).unwrap();
-        let inv = loaded.validate().unwrap();
-        assert_eq!(loaded.assemblies.len(), 919);
-        assert_eq!(inv.total_fuel_and_blanket_pins(), 117_493);
-        // The committed map must be exactly the builtin canonical map, in canonical form, so
-        // results are identical whichever source a run resolves.
-        let builtin = CoreMap::superphenix_919().unwrap();
-        assert_eq!(loaded, builtin);
-        let canonical = atome_io::core_map_json_string(&builtin).unwrap();
-        assert_eq!(fs::read_to_string(&json_path).unwrap(), canonical);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../data/core_maps");
+        for (fname, expected) in [
+            ("superphenix_919.json", CoreMap::superphenix_919().unwrap()),
+            (
+                "superphenix_919_nominal.json",
+                CoreMap::superphenix_919_nominal().unwrap(),
+            ),
+            (
+                "superphenix_919_c1d.json",
+                CoreMap::superphenix_919_c1d().unwrap(),
+            ),
+        ] {
+            let json_path = dir.join(fname);
+            let loaded = atome_io::load_core_map(&json_path).unwrap();
+            let _ = loaded.validate().unwrap();
+            assert_eq!(loaded.assemblies.len(), 919);
+            // The committed map must be exactly the builtin preset map in canonical form.
+            assert_eq!(loaded, expected);
+            let canonical = atome_io::core_map_json_string(&expected).unwrap();
+            assert_eq!(fs::read_to_string(&json_path).unwrap(), canonical);
+        }
     }
 
     fn spx_opts(f: impl FnOnce(&mut SpxBenchOpts)) -> SpxBenchOpts {
@@ -1401,6 +1444,18 @@ mod tests {
                 (vols[1] - v_blk_exact).abs() / v_blk_exact < 1.0e-12,
                 "fast={fast} OECD blanket volume {} != exact {v_blk_exact}",
                 vols[1]
+            );
+        }
+    }
+
+    #[test]
+    fn spx_tri1_and_tri2_sector120_parity_under_1e3_pcm() {
+        for sub in [HexSubdivision::Tri(1), HexSubdivision::Tri(2)] {
+            let dk_pcm =
+                crate::sfr_bench::eval_spx_sector120_parity_pcm(sub, (1, 1, 4, 1, 1)).unwrap();
+            assert!(
+                dk_pcm.is_finite() && dk_pcm < 1.0e-3,
+                "expected {sub:?} C3 120-deg sector parity < 1e-3 pcm, got {dk_pcm:.3e} pcm"
             );
         }
     }

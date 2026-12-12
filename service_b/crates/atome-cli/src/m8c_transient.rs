@@ -27,7 +27,7 @@ use atome_data::{DecayHeatMetadata, KgPerS, SolverErr, ThField};
 use atome_kernel::cast::usize_to_f64;
 use atome_neutronics::{
     BondarenkoXsProvider, EigenConfig, FvmNeutronicsSolver, FvmTransientSolver, IrradiationHistory,
-    TransientSolver, TransientState, TransportMode,
+    TransientConfig, TransientSolver, TransientState, TransportMode,
 };
 use atome_th::{ClosureScales, ThermalHydraulicsModel};
 use atome_uq::stats::fan_chart;
@@ -198,7 +198,9 @@ fn grid_row(st: &TransientState, n_r: usize, n_z: usize) -> [f64; 6] {
 /// Calibrates the rod absorber density of `ROD_DOLLARS` on the nominal data and fixture.
 fn calibrate_nominal_rod(leg: &PhenixLegPrec<'_>) -> Result<f64, String> {
     let (bundle, zais) = build_m6_bundle_scaled("M8C-TRANSIENT", M6Scales::NOMINAL)?;
-    let th_cfg = transient_suite_th_cfg(leg.fast, leg.th_tol);
+    // Statistics-grade TH (production pin and channel tolerances, not the M7a verification
+    // ones): the outputs spread by tens of kelvin.
+    let th_cfg = transient_suite_th_cfg(true, leg.th_tol);
     let (mesh, th_model, mut bc, cold_dens, mapper) =
         build_transient_fixture_scaled(leg.n_r, leg.n_z, leg.pin_shells, th_cfg, None)?;
     bc.mdot_core = KgPerS::new(MDOT0_KG_S);
@@ -241,7 +243,9 @@ fn run_replica(sh: &Shared<'_>, m: &[f64]) -> Result<ReplicaOut, String> {
         h_conv: sh.mult(m, "wall_heat_transfer"),
         friction: sh.mult(m, "bundle_friction"),
     };
-    let th_cfg = transient_suite_th_cfg(leg.fast, leg.th_tol);
+    // Statistics-grade TH (production pin and channel tolerances, not the M7a verification
+    // ones): the outputs spread by tens of kelvin.
+    let th_cfg = transient_suite_th_cfg(true, leg.th_tol);
     let (mut mesh, th_model, mut bc, cold_dens, mapper) =
         build_transient_fixture_scaled(n_r, n_z, leg.pin_shells, th_cfg, Some(closures))?;
     bc.mdot_core = KgPerS::new(MDOT0_KG_S);
@@ -286,6 +290,10 @@ fn run_replica(sh: &Shared<'_>, m: &[f64]) -> Result<ReplicaOut, String> {
     let mut cfg = build_phenix_transient_cfg(W_PAD, t_fuel_0, t_in_0, t_out_0, leg);
     // Longer steps are allowed after the fast part (the loop below caps them per phase).
     cfg.dt_max_s = cfg.dt_max_s.max(SLOW_DT_CAP_S);
+    // Statistics-grade coupling: the production TH Picard and linear tolerances.
+    let prod = TransientConfig::production();
+    cfg.th_picard_tol_k = cfg.th_picard_tol_k.max(prod.th_picard_tol_k);
+    cfg.linear_tol = cfg.linear_tol.max(prod.linear_tol);
     if let Some(e) = cfg.expansion.as_mut() {
         e.alpha_fuel_k_inv *= sh.mult(m, "fuel_expansion");
     }

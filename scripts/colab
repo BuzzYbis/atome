@@ -22,13 +22,19 @@ Options:
                          (download + NJOY2016 + Service A) and the M8c steady BEPU on it.
                          Result: export/atome_colab_<slot>.tar.gz (also copied to /content
                          and to Drive); unpack it at the repository root.
-                       The JEFF-3.3 bundle is reused from the Drive cache when present.
+                       The JEFF-3.3 work runs on the runtime's local disk (/content/atome_local),
+                       never on Drive: a bundle already built in this runtime is reused, else it
+                       is built here (Service A, NJOY2016, OpenMC), unless --jeff-bundle is given.
   --mode jeff          CPU only (no GPU needed; slot argument `cpu`): build the JEFF-3.3 bundle
                        (Service A, JEFF-3.3 download, NJOY2016 GROUPR+ERRORR, OpenMC Tier 1
-                       decks, schema 2.0.0 covariances), cache it on Drive, check it with a
-                       fast CPU M8c run. Result: export/atome_colab_jeff.tar.gz
+                       decks, schema 2.0.0 covariances) on the local disk, check it with a
+                       fast CPU M8c run. Result: export/atome_colab_jeff.tar.gz (the bundle is in
+                       export/colab_jeff/jeff33_bundle)
   --skip-jeff          gpu mode: skip the JEFF-3.3 bundle and its M8c run
-  --rebuild-jeff       gpu mode: rebuild the JEFF-3.3 bundle even if it is cached
+  --rebuild-jeff       gpu mode: rebuild the JEFF-3.3 bundle even if this runtime has one
+  --jeff-bundle <dir>  gpu mode: copy this schema 2.0.0 bundle (e.g. jeff33_bundle from a
+                       --mode jeff archive, uploaded to /content) to the local disk and use it:
+                       no Service A, NJOY2016 or OpenMC in this runtime
   --no-openmc          jeff/gpu modes: build the bundle without OpenMC (no pin form factors)
   --bundle <dir>       Optional external Schema v1.5 NuclearDataBundle directory
   --refresh-oracle     Force regeneration of export/cpu_oracle fixtures
@@ -59,6 +65,7 @@ DRY_RUN=0
 SKIP_JEFF=0
 REBUILD_JEFF=0
 NO_OPENMC=0
+JEFF_BUNDLE_SRC=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -114,6 +121,11 @@ while [[ $# -gt 0 ]]; do
       NO_OPENMC=1
       shift
       ;;
+    --jeff-bundle)
+      [[ $# -ge 2 ]] || { echo "error: --jeff-bundle requires a path" >&2; exit 2; }
+      JEFF_BUNDLE_SRC="$2"
+      shift 2
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -135,6 +147,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# --jeff-bundle is read after the script changes into the repository: make it absolute now.
+if [[ -n "${JEFF_BUNDLE_SRC}" && "${JEFF_BUNDLE_SRC}" != /* ]]; then
+  JEFF_BUNDLE_SRC="${PWD}/${JEFF_BUNDLE_SRC}"
+fi
 
 case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
   t4|turing) GPU_PARAM="t4" ;;
@@ -262,7 +279,14 @@ fi
 # gpu mode: one staging folder in the repository and one log of the whole run.
 STAGE_DIR="${ROOT_DIR}/export/colab_${GPU_SLOT}"
 RUN_LOG="${STAGE_DIR}/logs/colab_run.log"
-JEFF_BUNDLE="${CACHE_BASE}/bundles/spx_jeff33_ecco33_v20"
+# The JEFF-3.3 work (downloads, NJOY, OpenMC, tapes, bundle, Service A executable) stays on the
+# runtime's local disk, not on Drive: it is rebuilt in each runtime that needs it.
+if [[ -d "/content" ]]; then
+  JEFF_ROOT="${ATOME_JEFF33_ROOT:-/content/atome_local}"
+else
+  JEFF_ROOT="${ATOME_JEFF33_ROOT:-${HOME}/.cache/atome_local}"
+fi
+JEFF_BUNDLE="${JEFF_ROOT}/bundles/spx_jeff33_ecco33_v20"
 JEFF_STATUS="skipped"
 PREFLIGHT_STATUS="not run"
 GPU_STEP="setup"
@@ -291,13 +315,13 @@ pack_gpu_mode() {
         cp "${JEFF_BUNDLE}/${f}" "${STAGE_DIR}/jeff33_bundle/"
       fi
     done
-    if [[ -f "${CACHE_BASE}/jeff33_work/json/build_config.json" ]]; then
-      cp "${CACHE_BASE}/jeff33_work/json/build_config.json" "${STAGE_DIR}/jeff33_bundle/"
+    if [[ -f "${JEFF_ROOT}/jeff33_work/json/build_config.json" ]]; then
+      cp "${JEFF_ROOT}/jeff33_work/json/build_config.json" "${STAGE_DIR}/jeff33_bundle/"
     fi
   fi
-  if [[ -d "${CACHE_BASE}/jeff33_work/json" ]]; then
+  if [[ -d "${JEFF_ROOT}/jeff33_work/json" ]]; then
     mkdir -p "${STAGE_DIR}/jeff33_bundle/json"
-    cp "${CACHE_BASE}/jeff33_work/json/"*.json "${STAGE_DIR}/jeff33_bundle/json/" 2>/dev/null || true
+    cp "${JEFF_ROOT}/jeff33_work/json/"*.json "${STAGE_DIR}/jeff33_bundle/json/" 2>/dev/null || true
   fi
   {
     echo "Atome Colab run (--mode ${MODE})"
@@ -315,6 +339,7 @@ pack_gpu_mode() {
   } > "${STAGE_DIR}/SUMMARY.txt"
   local paths=("export/colab_${GPU_SLOT}")
   if [[ "${MODE}" == "gpu" && -d "${ROOT_DIR}/docs/results_gpu/${GPU_SLOT}" ]]; then
+    "${ROOT_DIR}/scripts/prune_results.sh" --gpu-slot "${ROOT_DIR}/docs/results_gpu/${GPU_SLOT}"
     paths=("docs/results_gpu/${GPU_SLOT}" "export/colab_${GPU_SLOT}")
   fi
   tar -czf "${archive}" -C "${ROOT_DIR}" "${paths[@]}"
@@ -436,18 +461,33 @@ elif [[ "${MODE}" == "m8b-only" ]]; then
 fi
 
 # gpu mode: the JEFF-3.3 covariance bundle (download, NJOY2016, Service A) and the M8c steady
-# BEPU on it. Service A is built once (OxCaml switch, slow) and its executable cached on Drive.
-# A failure here is reported in SUMMARY.txt and does not lose the GPU results above.
+# BEPU on it. A failure here is reported in SUMMARY.txt and does not lose the GPU results above.
+# Service A needs the OxCaml switch (opam, compiled from source: the slow part). Its executable is a
+# single file, so it is kept with the build caches (Drive when mounted, like the cargo target) and
+# copied to the local disk: the switch is built once, not in every runtime. The name carries the git
+# tree hash of service_a/, so a commit that changes Service A forces one rebuild.
 ensure_service_a() {
-  local sa_bin="${CACHE_BASE}/bin/atome_service_a"
+  local tree
+  tree="$(git -C "${ROOT_DIR}" rev-parse --short=12 HEAD:service_a 2>/dev/null || echo unversioned)"
+  local sa_bin="${JEFF_ROOT}/bin/atome_service_a-${tree}"
+  local sa_cached="${CACHE_BASE}/bin/atome_service_a-${tree}"
+  if [[ "${DRY_RUN}" -eq 0 && ! -x "${sa_bin}" && -x "${sa_cached}" ]]; then
+    echo "[atome-colab] copying the cached Service A executable ${sa_cached} to the local disk"
+    mkdir -p "${JEFF_ROOT}/bin" && cp "${sa_cached}" "${sa_bin}" && chmod +x "${sa_bin}" || true
+  fi
   if [[ "${DRY_RUN}" -eq 0 && -x "${sa_bin}" ]] && "${sa_bin}" version >/dev/null 2>&1; then
-    echo "[atome-colab] reusing the cached Service A executable ${sa_bin}"
+    echo "[atome-colab] reusing the Service A executable ${sa_bin} (no OxCaml switch needed)"
   else
-    echo "[atome-colab] building Service A once (OxCaml switch; cached as ${sa_bin})"
+    echo "[atome-colab] no Service A executable for service_a@${tree}: building the OxCaml switch (slow, once)"
     run_cmd "${ROOT_DIR}/scripts/blackwell_bootstrap.sh" --with-service-a || return 1
     run_cmd make -C "${ROOT_DIR}" service-a || return 1
-    run_cmd mkdir -p "${CACHE_BASE}/bin" || return 1
+    run_cmd mkdir -p "${JEFF_ROOT}/bin" || return 1
     run_cmd cp "${ROOT_DIR}/service_a/_build/default/bin/main.exe" "${sa_bin}" || return 1
+    if run_cmd mkdir -p "${CACHE_BASE}/bin" && run_cmd cp "${sa_bin}" "${sa_cached}"; then
+      echo "[atome-colab] Service A executable cached as ${sa_cached}"
+    else
+      echo "[atome-colab] warning: could not cache ${sa_cached}; the next runtime rebuilds Service A" >&2
+    fi
   fi
   export ATOME_SERVICE_A_BIN="${sa_bin}"
 }
@@ -460,17 +500,26 @@ build_jeff_bundle() {
   ensure_service_a || return 1
   run_cmd "${ROOT_DIR}/scripts/colab_jeff33_pipeline.sh" --fetch-endf --install-njoy --with-covariances \
     "${openmc_flag}" \
-    --data-dir "${CACHE_BASE}/jeff33_endf" \
-    --work-dir "${CACHE_BASE}/jeff33_work" \
+    --data-dir "${JEFF_ROOT}/jeff33_endf" \
+    --work-dir "${JEFF_ROOT}/jeff33_work" \
     --out-bundle "${JEFF_BUNDLE}" || return 1
 }
 
-# gpu mode: reuse the cached bundle (built by --mode jeff on a CPU runtime) unless asked to
-# rebuild, then the M8c steady BEPU on it.
+# gpu mode: the bundle given by --jeff-bundle (copied to the local disk), else the one already
+# built in this runtime (unless --rebuild-jeff), else a fresh build; then the M8c steady BEPU on it.
 run_jeff33() {
-  if [[ "${REBUILD_JEFF}" -eq 0 && -f "${JEFF_BUNDLE}/manifest.json" ]] \
+  if [[ -n "${JEFF_BUNDLE_SRC}" ]]; then
+    if [[ "${DRY_RUN}" -eq 0 ]] && ! grep -q '"2.0.0"' "${JEFF_BUNDLE_SRC}/manifest.json" 2>/dev/null; then
+      echo "[atome-colab] --jeff-bundle ${JEFF_BUNDLE_SRC}: no schema 2.0.0 manifest.json there" >&2
+      return 1
+    fi
+    echo "[atome-colab] copying the JEFF-3.3 bundle ${JEFF_BUNDLE_SRC} to ${JEFF_BUNDLE}"
+    run_cmd rm -rf "${JEFF_BUNDLE}" || return 1
+    run_cmd mkdir -p "${JEFF_BUNDLE}" || return 1
+    run_cmd cp -R "${JEFF_BUNDLE_SRC}/." "${JEFF_BUNDLE}/" || return 1
+  elif [[ "${REBUILD_JEFF}" -eq 0 && -f "${JEFF_BUNDLE}/manifest.json" ]] \
     && grep -q '"2.0.0"' "${JEFF_BUNDLE}/manifest.json"; then
-    echo "[atome-colab] reusing the cached JEFF-3.3 bundle ${JEFF_BUNDLE}"
+    echo "[atome-colab] reusing the JEFF-3.3 bundle already built in this runtime: ${JEFF_BUNDLE}"
   else
     build_jeff_bundle || return 1
   fi
@@ -557,7 +606,7 @@ if [[ "${MODE}" == "jeff" ]]; then
   cat <<EOF
 
 [atome-colab] COMPLETE (mode=jeff, jeff33=${JEFF_STATUS}).
-  Bundle (cached on Drive for --mode gpu): ${JEFF_BUNDLE}
+  Bundle (local disk of this runtime): ${JEFF_BUNDLE}
   Archive: ${ARCHIVE_SRC}
   Unpack locally on Mac, from the repository root:
     rm -rf export/colab_jeff && tar -xzf ${ARCHIVE_NAME}

@@ -247,6 +247,7 @@ pub(crate) fn build_builtin_spx_v15_bundle() -> Result<NuclearDataBundle, String
         "dimep_dil".to_string(),
         "steel_refl".to_string(),
         "na_plenum".to_string(),
+        "neutron_guide".to_string(),
     ];
     let n_reg = region_ids.len();
     let nuclides = builtin_spx_nuclides();
@@ -373,6 +374,10 @@ pub(crate) fn resolve_spx_region_indices(
         steel_refl,
         na_plenum,
     ] = idx;
+    let neutron_guide = regs
+        .iter()
+        .position(|r| r == "neutron_guide")
+        .unwrap_or(dimep_dil);
     Ok(SpxRegionIndices {
         ic_mox,
         oc_mox,
@@ -382,6 +387,7 @@ pub(crate) fn resolve_spx_region_indices(
         scp_foll,
         sac_abs,
         dimep_dil,
+        neutron_guide,
         steel_refl,
         na_plenum,
     })
@@ -402,6 +408,8 @@ fn density_for_spx_region(
         (0.00003, 0.01080, 0.00008, 0.00001, 0.0, 0.34, 0.20, 0.0)
     } else if reg_idx == lut.scp_abs || reg_idx == lut.sac_abs {
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.38, 0.26, 0.0042)
+    } else if reg_idx == lut.neutron_guide {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 0.45, 0.0)
     } else if reg_idx == lut.dimep_dil {
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.28, 0.72, 0.0)
     } else if reg_idx == lut.steel_refl {
@@ -690,6 +698,7 @@ pub(crate) fn build_spx_hex_z_mesh(
             AssemblyZone::MainControlRod => lut.scp_abs,
             AssemblyZone::BackupShutdown => lut.sac_abs,
             AssemblyZone::SteelDiluent => lut.dimep_dil,
+            AssemblyZone::NeutronGuide => lut.neutron_guide,
             AssemblyZone::SteelReflector => lut.steel_refl,
         })
         .collect();
@@ -1233,19 +1242,20 @@ fn write_spx_zone_map_svg(
     cell_zone_ids: &[usize],
     show_edges: bool,
 ) -> Result<(), String> {
-    let cat_legend: [([u8; 3], &str); 7] = [
+    let cat_legend: [([u8; 3], &str); 8] = [
         ([185, 28, 28], "IC MOX (190)"),
         ([245, 158, 11], "OC MOX (168)"),
         ([101, 163, 13], "RB UO_{2} (225)"),
         ([30, 41, 59], "SCP (21)"),
         ([124, 58, 237], "SAC (3)"),
         ([253, 230, 138], "DIMEP (18)"),
-        ([203, 213, 225], "Refl (294)"),
+        ([6, 182, 212], "NG (3)"),
+        ([203, 213, 225], "Refl (291)"),
     ];
     let cat_spec = CategoricalMapSpec {
         heatmap: HeatmapSpec {
-            title: "Superphénix Core Zone Map (919 SAs)",
-            subtitle: "IC/OC MOX (271-pin), RB UO_{2} (91-pin), SCP/SAC (31-pin), DIMEP & Refl",
+            title: "Superphénix CMP Core Zone Map (919 SAs)",
+            subtitle: "IC/OC MOX (271-pin), RB UO_{2} (91-pin), SCP (6+15), SAC (3), DIMEP (18), NG (3) & Refl",
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "Core Zone",
@@ -1750,6 +1760,74 @@ fn eval_sector120_parity_pcm(
         .map_err(|e| format!("parity sector120: {e:?}"))?;
     let k_sec = solve_map_conf1_k(ctx, &sec_map, subdivision, nz_segs, ng, rho_na_nom, backend)?;
     Ok((k_sec - keff_conf1).abs() * 1.0e5)
+}
+
+/// Evaluates `|k_eff(307-SA sector) - k_eff(919-SA full core)| * 1e5` `[pcm]` on the canonical
+/// CMP core map at arbitrary `subdivision` (`Tri(1)`, `Tri(2)`, etc.) and `nz_segs`.
+///
+/// # Errors
+/// Returns `Err(String)` if mesh assembly, eigensolve, or sector extraction fails.
+#[cfg(test)]
+pub(crate) fn eval_spx_sector120_parity_pcm(
+    subdivision: HexSubdivision,
+    nz_segs: (usize, usize, usize, usize, usize),
+) -> Result<f64, String> {
+    let bundle = build_builtin_spx_v15_bundle()?;
+    let lut = resolve_spx_region_indices(&bundle)?;
+    let full_map = load_spx_core_map()?.map;
+    let ng = bundle.manifest().num_groups;
+    let rho_na_nom = SodiumFinkLeibowitz
+        .density(Kelvin::new(720.0), Pascal::new(2.0e5))
+        .map_err(|e| format!("na density: {e:?}"))?;
+    let (mesh, _, _) =
+        build_spx_hex_z_mesh(&full_map, subdivision, nz_segs, ng, lut, (0.0, 0.0, 0.0))?;
+    let pattern = MeshSparsityPattern::build(&mesh).map_err(|e| format!("pattern: {e:?}"))?;
+    let mut backend = ComputeBackend::Cpu;
+    let neut = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond: backend.precond_kind(),
+            ..EigenConfig::default()
+        },
+    );
+    let tol = EigenTol {
+        k_tol: 1.0e-10,
+        flux_tol: 1.0e-9,
+        fiss_tol: 1.0e-9,
+        inner_floor: 1.0e-11,
+    };
+    let cmfd = Some(CmfdConfig {
+        spatial_block: mesh.base_2d().cells_per_hex(),
+        ..CmfdConfig::default()
+    });
+    let ctx = SpxSolveCtx {
+        bundle: &bundle,
+        lut,
+        mesh: &mesh,
+        pattern: &pattern,
+        neut: &neut,
+        tol: &tol,
+        cmfd,
+    };
+    let k_full = solve_map_conf1_k(
+        &ctx,
+        &full_map,
+        subdivision,
+        nz_segs,
+        ng,
+        rho_na_nom,
+        &mut backend,
+    )?;
+    eval_sector120_parity_pcm(
+        &ctx,
+        &full_map,
+        subdivision,
+        nz_segs,
+        ng,
+        rho_na_nom,
+        k_full,
+        &mut backend,
+    )
 }
 
 struct SpxDiagSummary<'a> {

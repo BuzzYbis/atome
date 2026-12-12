@@ -1710,7 +1710,10 @@ pub fn run_deplete_demo(out_dir: &Path) -> Result<(f64, f64, f64), String> {
     run_deplete_demo_with_scale(out_dir, DemoScale::Fine)
 }
 
-fn strip_non_report_artifacts(dir: &Path) -> Result<(), String> {
+fn strip_vtk_and_raw_in_dir(dir: &Path, in_transient_demo: bool) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
     for sub in ["hexz", "rz", "spx_3d"] {
         let p = dir.join(sub);
         if p.exists() {
@@ -1720,11 +1723,27 @@ fn strip_non_report_artifacts(dir: &Path) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
         let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
         let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("png") {
+        if p.is_dir() {
+            let sub_is_transient =
+                p.file_name().and_then(|s| s.to_str()) == Some("transient_demo");
+            strip_vtk_and_raw_in_dir(&p, in_transient_demo || sub_is_transient)?;
+            continue;
+        }
+        let ext = p.extension().and_then(|s| s.to_str());
+        let name = p.file_name().and_then(|s| s.to_str());
+        let drop_ext = matches!(ext, Some("png" | "vtu" | "pvd" | "vtk"));
+        let drop_raw = matches!(name, Some("timeseries_bdf2.csv" | "spx_assembly_summary.csv"))
+            || (in_transient_demo && name == Some("timeseries.csv"));
+        if drop_ext || drop_raw {
             fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
         }
     }
     Ok(())
+}
+
+fn strip_non_report_artifacts(dir: &Path) -> Result<(), String> {
+    let in_transient_demo = dir.file_name().and_then(|s| s.to_str()) == Some("transient_demo");
+    strip_vtk_and_raw_in_dir(dir, in_transient_demo)
 }
 
 #[derive(Clone, Copy)]
@@ -3140,7 +3159,7 @@ pub fn run_report_assets_with_config(out_dir: &Path, prec_in: &SimPrecision) -> 
         &th_dir,
         &trans_dir,
         &kgh_dir,
-        &m7a_dir.join("spx_startup"),
+        &m7a_dir,
         &m7b_dir,
     ] {
         strip_non_report_artifacts(d)?;

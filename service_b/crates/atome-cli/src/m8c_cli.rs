@@ -46,6 +46,7 @@ pub(crate) const SPX33_LUT: SpxRegionIndices = SpxRegionIndices {
     scp_foll: 5,
     sac_abs: 6,
     dimep_dil: 7,
+    neutron_guide: 7,
     steel_refl: 8,
     na_plenum: 9,
 };

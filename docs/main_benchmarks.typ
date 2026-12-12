@@ -10,7 +10,7 @@
   metadata-line: [ATOME-BENCH-01 (v1.1) · Multi-Architecture Performance, Oracle Parity & 5-Tier Precision Pareto (`make docs-bench`)],
   authors: ("BuzzY_",),
   abstract: [
-    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision-vs-speed scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) targets: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (`sm_120`, `96 GB GDDR7`, 1:64 throttled FP64 bypassed via narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`). Cross-GPU tables auto-populate from `docs/results_gpu/{l4,a100,g4,h100}/`, while Section 4 presents the first complete 5-tier Pareto analysis (`fast` $arrow.r$ `standard` $arrow.r$ `fine` $arrow.r$ `ultra` $arrow.r$ `extreme`) on G4 Blackwell from `docs/results_gpu/g4_tiers/`, quantifying wall-clock speedups alongside discretization accuracy gains relative to `extreme`. Authoritative physics derivations and primary M0--M8b verification results live in `ATOME-REPORT-01` (`main_results.pdf`), and novice schematic walkthroughs live in `ATOME-GUIDE-01` (`main_guide.pdf`).
+    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision-vs-speed scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) targets: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (`sm_120`, `96 GB GDDR7`, 1:64 throttled FP64 bypassed via narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`). Cross-GPU tables auto-populate from `docs/results_gpu/{l4,a100,g4,h100}/`, while Section 5 presents the first complete 5-tier Pareto analysis (`fast` $arrow.r$ `standard` $arrow.r$ `fine` $arrow.r$ `ultra` $arrow.r$ `extreme`) on G4 Blackwell from `docs/results_gpu/g4_tiers/`, quantifying wall-clock speedups alongside discretization accuracy gains relative to `extreme`. Authoritative physics derivations and primary M0--M8b verification results live in `ATOME-REPORT-01` (`main_results.pdf`), and novice schematic walkthroughs live in `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -20,10 +20,14 @@
 #let m7a-spx-meta = csv("results/m7a_scorecard/spx_startup/run_meta.csv").at(1)
 #let m7b-meta = csv("results/m7b_validation/run_meta.csv").at(1)
 #let m8a-meta = csv("results_gpu/m8a_bench/run_meta.csv").at(1)
-#let l4-meta = csv("results_gpu/l4/run_meta.csv").at(1)
-#let a100-meta = csv("results_gpu/a100/run_meta.csv").at(1)
-#let g4-meta = csv("results_gpu/g4/run_meta.csv").at(1)
-#let h100-meta = csv("results_gpu/h100/run_meta.csv").at(1)
+#let l4-meta-rows = csv("results_gpu/l4/run_meta.csv")
+#let a100-meta-rows = csv("results_gpu/a100/run_meta.csv")
+#let g4-meta-rows = csv("results_gpu/g4/run_meta.csv")
+#let h100-meta-rows = csv("results_gpu/h100/run_meta.csv")
+#let l4-meta = l4-meta-rows.at(1)
+#let a100-meta = a100-meta-rows.at(1)
+#let g4-meta = g4-meta-rows.at(1)
+#let h100-meta = h100-meta-rows.at(1)
 
 #let l4-parity-rows = csv("results_gpu/l4/m8b_oracle_parity.csv")
 #let a100-parity-rows = csv("results_gpu/a100/m8b_oracle_parity.csv")
@@ -94,24 +98,29 @@
   }
 }
 
-#let hw-strip(m) = block(
-  width: 100%,
-  inset: (x: 9pt, y: 6pt),
-  radius: 3pt,
-  fill: luma(248),
-  stroke: (left: 2.5pt + luma(90), rest: 0.5pt + luma(210)),
-  text(size: 8.4pt)[
-    #if is-meta-pending(m) [
-      *Execution Hardware (`run_meta.csv`):* #raw(m.at(0)) — #m.at(1) · *Target GPU:* #m.at(5) (#m.at(9)) · *Status:* _Awaiting Colab execution (`./scripts/colab`)_
-    ] else [
-      *Execution Hardware (`run_meta.csv`):* #m.at(1) · *CPU:* #m.at(2) (#m.at(3) threads, #sci(m.at(4), sig: 3) GiB) · *GPU:* #m.at(5) · *Backend:* #m.at(6) (#m.at(7)) · *Solver Wall Time:* #sci(m.at(8), sig: 3) ms
-      #if m.len() >= 18 and m.at(9) != "N/A" [
-        #linebreak()
-        *GPU Telemetry (`M8b`):* Arch #m.at(9) · Driver #m.at(10) / CUDA #m.at(11) · ECC #m.at(12) · Peak VRAM #if m.at(13) == "N/A" [N/A] else [#sci(m.at(13), sig: 3) MiB] · Memory BW #if m.at(14) == "N/A" [N/A] else [#sci(m.at(14), sig: 3) GB/s] · Energy #if m.at(15) == "N/A" [N/A] else [#sci(m.at(15), sig: 3) J] · Oracle $Delta k$ #if m.at(16) == "N/A" [N/A] else [#sci(m.at(16), sig: 3) pcm]
+#let hw-strip(rows) = {
+  let hdr = rows.at(0)
+  let m = rows.at(1)
+  let has-split = hdr.len() >= 15 and hdr.at(14) == "kernel_mem_bw_gbps"
+  block(
+    width: 100%,
+    inset: (x: 9pt, y: 6pt),
+    radius: 3pt,
+    fill: luma(248),
+    stroke: (left: 2.5pt + luma(90), rest: 0.5pt + luma(210)),
+    text(size: 8.4pt)[
+      #if is-meta-pending(m) [
+        *Execution Hardware (`run_meta.csv`):* #raw(m.at(0)) — #m.at(1) · *Target GPU:* #m.at(5) (#m.at(9)) · *Status:* _Awaiting Colab execution (`./scripts/colab`)_
+      ] else [
+        *Execution Hardware (`run_meta.csv`):* #m.at(1) · *CPU:* #m.at(2) (#m.at(3) threads, #sci(m.at(4), sig: 3) GiB) · *GPU:* #m.at(5) · *Backend:* #m.at(6) (#m.at(7)) · *Solver Wall Time:* #sci(m.at(8), sig: 3) ms
+        #if m.len() >= 18 and m.at(9) != "N/A" [
+          #linebreak()
+          *GPU Telemetry (`M8b`):* Arch #m.at(9) · Driver #m.at(10) / CUDA #m.at(11) · ECC #m.at(12) · Peak VRAM #if m.at(13) == "N/A" [N/A] else [#sci(m.at(13), sig: 3) MiB] · #if has-split [Kernel BW #if m.at(14) == "N/A" [N/A] else [#sci(m.at(14), sig: 3) GB/s]#if m.len() >= 20 and m.at(19) != "N/A" [ · PCIe #sci(m.at(18), sig: 3) MiB (#sci(m.at(19), sig: 3) GB/s)]] else [PCIe BW #if m.at(14) == "N/A" [N/A] else [#sci(m.at(14), sig: 3) GB/s] (pre-split)] · Energy #if m.at(15) == "N/A" [N/A] else [#sci(m.at(15), sig: 3) J] · Oracle $Delta k$ #if m.at(16) == "N/A" [N/A] else [#sci(m.at(16), sig: 3) pcm]
+        ]
       ]
-    ]
-  ],
-)
+    ],
+  )
+}
 
 = Hardware Provenance & Architecture Matrix
 
@@ -154,13 +163,13 @@ Milestone `M8b` compiles identical self-contained CUDA C++17 NVRTC kernels (`sp3
 ) <tab:bench-hw-provenance>
 
 #v(4pt)
-#hw-strip(l4-meta)
+#hw-strip(l4-meta-rows)
 #v(4pt)
-#hw-strip(a100-meta)
+#hw-strip(a100-meta-rows)
 #v(4pt)
-#hw-strip(g4-meta)
+#hw-strip(g4-meta-rows)
 #v(4pt)
-#hw-strip(h100-meta)
+#hw-strip(h100-meta-rows)
 
 = 4-Suite CPU-Oracle Parity Matrix Across GPUs
 
@@ -202,8 +211,8 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
 
 = M8b Multi-GPU Performance, Memory & Throughput Scorecard
 
-#guide-box([Benchmark Scope, Device-Resident `odCMFD` & Precision-Tier Comparison], [
-  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. On *G4 Blackwell (`sm_120`)*, keeping `1G-odCMFD` and the 33G outer loop resident on GPU slashes the fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark from `105.5 s` (`L4`) / `58.4 s` (`A100`) down to `0.966 s` ($<= 1.00 thin "s"$ `M10` target, a *$60.5 times$ speedup over pre-optimization `A100`*). Note also that host-instrumented `gddr_bw_gbps` in `m8b_summary.csv` drops to `~0.4 GB/s` once per-sweep `111 MiB` PCIe copies are eliminated; raw GDDR7 kernel memory throughput (`>= 65%` peak) is measured directly on-device via `profile-gpu`.
+#guide-box([Benchmark Scope, Device-Resident `odCMFD` & Bandwidth Separation], [
+  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. On *G4 Blackwell (`sm_120`)*, keeping `1G-odCMFD` and the 33G outer loop resident on GPU slashes the fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark from `105.5 s` (`L4`) / `58.4 s` (`A100`) down to `0.966 s` ($<= 1.00 thin "s"$ `M10` target). Separating host--device PCIe traffic (`pcie_xfer_mib` / `pcie_bw_gbps`, which drops to `~0.39 GB/s` once per-sweep `111 MiB` copies are eliminated) from on-device fine-sweep throughput (`kernel_mem_bw_gbps` / `spx33g_kernel_bw_gbps`) prevents host-sync metrics from masquerading as GDDR/HBM bandwidth. Use `./scripts/bench_multi_gpu <slot>` (`make bench-multi-gpu`) for apples-to-apples multi-GPU updates across the identical device-resident binary.
 ])
 
 #figure(
@@ -221,6 +230,45 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
         let ap = is-kv-pending(a100-kv)
         let gp = is-kv-pending(g4-kv)
         let hp = is-kv-pending(h100-kv)
+        let spx33g-bw-cell(kv, pend) = {
+          let w = kv.at("spx33g_wall_s", default: "N/A")
+          if pend or w == "N/A" {
+            [_Pending_]
+          } else {
+            let kbw = kv.at("spx33g_kernel_bw_gbps", default: "N/A")
+            let pbw = kv.at("spx33g_pcie_gbps", default: kv.at("spx33g_bw_gbps", default: "N/A"))
+            if kbw != "N/A" {
+              [#sci(w, sig: 3) / #sci(kbw, sig: 3)]
+            } else if pbw != "N/A" {
+              [#sci(w, sig: 3) / #sci(pbw, sig: 2) (PCIe)]
+            } else {
+              [#sci(w, sig: 3) / N/A]
+            }
+          }
+        }
+        let kernel-bw-cell(kv, pend) = {
+          if pend {
+            [_Pending_]
+          } else {
+            let kbw = kv.at("kernel_mem_bw_gbps", default: kv.at("spx33g_kernel_bw_gbps", default: "N/A"))
+            if kbw == "N/A" { [_Re-run_] } else { [#sci(kbw, sig: 4)] }
+          }
+        }
+        let pcie-cell(kv, pend) = {
+          if pend {
+            [_Pending_]
+          } else {
+            let pmib = kv.at("pcie_xfer_mib", default: "N/A")
+            let pbw = kv.at("pcie_bw_gbps", default: kv.at("gddr_bw_gbps", default: "N/A"))
+            if pmib != "N/A" and pbw != "N/A" {
+              [#sci(pmib, sig: 3) / #sci(pbw, sig: 3)]
+            } else if pbw != "N/A" {
+              [#sci(pbw, sig: 3) GB/s]
+            } else {
+              [N/A]
+            }
+          }
+        }
         let split-cell(kv, pend) = {
           let c = kv.at("spx33g_cmfd_wall_s", default: "N/A")
           let f = kv.at("spx33g_fine_wall_s", default: "N/A")
@@ -247,11 +295,11 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
           if ap or a100-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#a100-kv.at("spx33g_cells") / #a100-kv.at("spx33g_unknowns")] },
           if gp or g4-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#g4-kv.at("spx33g_cells") / #g4-kv.at("spx33g_unknowns")] },
           if hp or h100-kv.at("spx33g_cells", default: "N/A") == "N/A" { [_Pending_] } else { [#h100-kv.at("spx33g_cells") / #h100-kv.at("spx33g_unknowns")] },
-          [Tier 2b 33G `SP3` `CMFD` time / BW (s / GB/s)],
-          if lp or l4-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(l4-kv.at("spx33g_wall_s"), sig: 3) / #sci(l4-kv.at("spx33g_bw_gbps"), sig: 3)] },
-          if ap or a100-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(a100-kv.at("spx33g_wall_s"), sig: 3) / #sci(a100-kv.at("spx33g_bw_gbps"), sig: 3)] },
-          if gp or g4-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(g4-kv.at("spx33g_wall_s"), sig: 3) / #sci(g4-kv.at("spx33g_bw_gbps"), sig: 3)] },
-          if hp or h100-kv.at("spx33g_wall_s", default: "N/A") == "N/A" { [_Pending_] } else { [#sci(h100-kv.at("spx33g_wall_s"), sig: 3) / #sci(h100-kv.at("spx33g_bw_gbps"), sig: 3)] },
+          [Tier 2b 33G `SP3` `CMFD` time / kern. BW (s / GB/s)],
+          spx33g-bw-cell(l4-kv, lp),
+          spx33g-bw-cell(a100-kv, ap),
+          spx33g-bw-cell(g4-kv, gp),
+          spx33g-bw-cell(h100-kv, hp),
           [Tier 2b 33G coarse CMFD / GPU fine split (s)],
           split-cell(l4-kv, lp),
           split-cell(a100-kv, ap),
@@ -297,11 +345,16 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
           sci-or-pending(a100-kv.at("peak_vram_mib", default: "N/A"), ap, sig: 4),
           sci-or-pending(g4-kv.at("peak_vram_mib", default: "N/A"), gp, sig: 4),
           sci-or-pending(h100-kv.at("peak_vram_mib", default: "N/A"), hp, sig: 4),
-          [Effective memory throughput (GB/s)],
-          sci-or-pending(l4-kv.at("gddr_bw_gbps", default: "N/A"), lp, sig: 4),
-          sci-or-pending(a100-kv.at("gddr_bw_gbps", default: "N/A"), ap, sig: 4),
-          sci-or-pending(g4-kv.at("gddr_bw_gbps", default: "N/A"), gp, sig: 4),
-          sci-or-pending(h100-kv.at("gddr_bw_gbps", default: "N/A"), hp, sig: 4),
+          [On-device kernel throughput (GB/s)],
+          kernel-bw-cell(l4-kv, lp),
+          kernel-bw-cell(a100-kv, ap),
+          kernel-bw-cell(g4-kv, gp),
+          kernel-bw-cell(h100-kv, hp),
+          [Host--device PCIe transfer (MiB / GB/s)],
+          pcie-cell(l4-kv, lp),
+          pcie-cell(a100-kv, ap),
+          pcie-cell(g4-kv, gp),
+          pcie-cell(h100-kv, hp),
         )
       },
     )
@@ -323,7 +376,11 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
   } else if key == "k_tol" or key == "flux_tol" {
     sci(v, sig: 2)
   } else {
-    raw(v)
+    text(
+      font: "DejaVu Sans Mono",
+      size: 5.5pt,
+      v.replace("_", "_\u{200b}").replace("/", "/\u{200b}").replace(",", ",\u{200b}"),
+    )
   }
 }
 
@@ -332,7 +389,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
     #set text(size: 6.3pt)
     #set table(inset: (x: 2.5pt, y: 2.8pt))
     #table(
-      columns: (0.86fr, 0.94fr, 0.88fr, 0.94fr, 0.94fr, 0.56fr),
+      columns: (0.82fr, 0.96fr, 0.90fr, 0.96fr, 0.96fr, 0.58fr),
       align: (left, left, left, left, left, left),
       table.header(
         [*Precision Parameter*], [*CPU (#raw(cpu-tier))*], [*L4 (`sm_89`)*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
@@ -619,6 +676,7 @@ To quantify what each precision tier buys in physical accuracy and what it costs
 ) <tab:bench-pareto-stages>
 
 #figure(
+  kind: image,
   grid(
     columns: (1fr, 1fr),
     gutter: 8pt,
@@ -698,7 +756,7 @@ To quantify what each precision tier buys in physical accuracy and what it costs
         #text(size: 6.6pt, weight: "bold", fill: rgb("#0f172a"))[33G 1G-odCMFD stays sub-second:]
         #linebreak()
         #text(size: 6.2pt, fill: luma(70))[
-          `standard`: #sci(g4t-m8b.at("standard").at("spx33g_wall_s"), sig: 3) s · `fine`: #sci(g4t-m8b.at("fine").at("spx33g_wall_s"), sig: 3) s · `ultra`: #sci(g4t-m8b.at("ultra").at("spx33g_wall_s"), sig: 3) s · `extreme`: #sci(g4t-m8b.at("extreme").at("spx33g_wall_s"), sig: 3) s ($< 1.00$ s M10 target).
+          `standard`: #sci(g4t-m8b.at("standard").at("spx33g_wall_s"), sig: 3) s · `fine`: #sci(g4t-m8b.at("fine").at("spx33g_wall_s"), sig: 3) s#linebreak()`ultra`: #sci(g4t-m8b.at("ultra").at("spx33g_wall_s"), sig: 3) s · `extreme`: #sci(g4t-m8b.at("extreme").at("spx33g_wall_s"), sig: 3) s ($< 1.00$ s M10 target).
         ]
       ]
     ],
@@ -709,7 +767,7 @@ To quantify what each precision tier buys in physical accuracy and what it costs
 #guide-box([Tier-Selection Guidance From the G4 Pareto Curve], [
   - *`fast` (#sci(suite-total-s(g4t-suite.at("fast")), sig: 3) s suite / #sci(g4t-m8b.at("fast").at("solver_wall_s"), sig: 3) s `M8b`):* Instant CI regression and wiring check (`Hex1 × 8L`, `+2233 pcm` / `-164.3 K` coarse bias).
   - *`standard` (#sci(suite-total-s(g4t-suite.at("standard")), sig: 3) s suite / #sci(g4t-m8b.at("standard").at("solver_wall_s"), sig: 3) s `M8b`):* Quick baseline check (`Hex1 × 18L`, `+1024 pcm` / `-102.8 K` bias, already runs the full `220,560 × 33G` core in #sci(g4t-m8b.at("standard").at("spx33g_wall_s"), sig: 3) s).
-  - *`fine` (#sci(suite-total-s(g4t-suite.at("fine")), sig: 3) s suite / #sci(g4t-m8b.at("fine").at("solver_wall_s"), sig: 3) s `M8b`) --- Design-Sweep Knee:* Upgrading `Hex1 -> Tri(1)` and `18L -> 40L` slashes `Conf1` error $8.3 times$ (`+124.0 pcm`) and `T_f,max` error $7.1 times$ (`-14.56 K`) for only `+0.53 s` in `M8b`.
+  - *`fine` (#sci(suite-total-s(g4t-suite.at("fine")), sig: 3) s suite / #sci(g4t-m8b.at("fine").at("solver_wall_s"), sig: 3) s `M8b`) --- Design-Sweep Knee:* Upgrading `Hex1 -> Tri(1)` and `18L -> 40L` slashes `Conf1` error $8.3 times$ (`+124.0 pcm`) and $T_"f,max"$ error $7.1 times$ (`-14.56 K`) for only `+0.53 s` in `M8b`.
   - *`ultra` (#sci(suite-total-s(g4t-suite.at("ultra")), sig: 3) s suite / #sci(g4t-m8b.at("ultra").at("solver_wall_s"), sig: 3) s `M8b`) --- Production V&V Sweet Spot:* `Tri(2) × 40L` + `48+16` pin shells reaches `+34.2 pcm` on `Conf1`, `+0.07 K` on Tier 2b fuel peak (`+0.94 K` on inner clad, `-0.09 K` on Na outlet), `<= 0.0007%` `PCQM` transient error, and exact `160 × 160` breeding metrics at $#sci(ext-suite-s / suite-total-s(g4t-suite.at("ultra")), sig: 2) times$ lower full-suite wall time than `extreme`.
   - *`extreme` (#sci(suite-total-s(g4t-suite.at("extreme")), sig: 3) s suite / #sci(g4t-m8b.at("extreme").at("solver_wall_s"), sig: 3) s `M8b`):* Authoritative archival baseline (`Tri(2) × 60L` `1,323,360` cells, `200 × 200 × 360` depletion, `4,800`-step BDF-2), still achieving up to $14.5 times$ speedup over `M2 CPU (extreme)` across shared stages.
 ])

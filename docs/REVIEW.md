@@ -2267,7 +2267,7 @@ Commit first. One command runs everything the Mac cannot, and packs it into one 
 rm -rf docs/results_gpu/<slot> export/colab_<slot> && tar -xzf atome_colab_<slot>.tar.gz && make docs-bench
 ```
 
-`--mode gpu` runs the GPU tests, the CPU-oracle parity, an M8c pre-flight on the `fast` tier, the M0–M8c suite, then the `JEFF-3.3` bundle and the M8c steady BEPU on it. It logs the whole run and writes `export/colab_<slot>/SUMMARY.txt`. Service A's executable, the `JEFF-3.3` download and the `NJOY2016` build are cached on Drive, so only the first run pays for them; a `JEFF-3.3` failure does not lose the GPU results.
+`--mode gpu` runs the GPU tests, the CPU-oracle parity, an M8c pre-flight on the `fast` tier, the M0–M8c suite, then the `JEFF-3.3` bundle and the M8c steady BEPU on it. It logs the whole run and writes `export/colab_<slot>/SUMMARY.txt`. The `JEFF-3.3` work (Service A's executable, the download, `NJOY2016`, OpenMC, the bundle) runs on the runtime's local disk under `/content/atome_local`, never on Drive (§22.11). `--jeff-bundle <dir>` reuses a bundle built in another runtime. A `JEFF-3.3` failure does not lose the GPU results.
 
 The same steps one by one:
 
@@ -2277,9 +2277,9 @@ make m8c-bench-gpu GPU_PRECISION=fast                  # quick check of every M8
 make report-assets-gpu GPU_SLOT=g4 GPU_PRECISION=extreme   # now includes the m8c_bench stage
 # JEFF-3.3 bundle with covariances, on a High-RAM CPU runtime:
 make colab-jeff33                                      # fetch + NJOY2016 build + GROUPR/ERRORR + bundle
-# the bundle lands in <cache>/bundles/spx_jeff33_ecco33_v20 (<cache> = /content/drive/MyDrive/atome_cache
-# with Drive mounted, else ~/.cache/atome)
-make m8c-bench-gpu BUNDLE=/content/drive/MyDrive/atome_cache/bundles/spx_jeff33_ecco33_v20 M8C_STAGES=steady
+# the bundle lands on the local disk: /content/atome_local/bundles/spx_jeff33_ecco33_v20 on Colab,
+# ~/.cache/atome_local/... elsewhere (ATOME_JEFF33_ROOT overrides the root)
+make m8c-bench-gpu BUNDLE=/content/atome_local/bundles/spx_jeff33_ecco33_v20 M8C_STAGES=steady
 ```
 
 ### 22.9 First GPU run (L4, `extreme` tier, `3309c43`) and the fixes it led to
@@ -2304,3 +2304,51 @@ make m8c-bench-gpu BUNDLE=/content/drive/MyDrive/atome_cache/bundles/spx_jeff33_
 - **Transient BEPU above `standard`:** the replicas keep the `standard` mesh (8 × 18 `RZ`), like the steady BEPU. The 16 × 36 mesh made 59 replicas of 100 s take about an hour on the host CPU. Steps may grow to 0.5 s after the first 10 s, when only the expansion lags (10–20 s) and the coast-down act. Three standard CRW replicas take 13.7 s instead of 21.7 s on the M2, with the same final power (1.15×) and the same ULOF boiling time (about 22 s).
 
 **Still open: the batched S-curve is slower than the independent one.** On the L4 the 33G lanes solve their coarse systems on the CPU, while the independent solves use the device coarse solver. Only 3 lanes fit in memory, and they recreate their sessions at each batch. A device coarse solve inside the lanes and session reuse across batches are the next speed items, with the G4's 17 lanes as the real test.
+
+### 22.10 A100 run at `ultra` (with the §22.9 fixes) and the transient TH tolerances
+
+**Measured on an A100** (`m8c-bench-gpu`, `ultra`): all of M8c in 1,044 s, no replica failed.
+
+| Stage | A100 | Earlier L4 run |
+| :--- | :--- | :--- |
+| S-curve, 21 points × 220,560 cells × 33G | Independent 104.7 s, batched 120.1 s (7 lanes, 3 batches). Parity \|Δk\| 1.2e-11. Worth 4,185 pcm. | 145.3 s / 203.4 s (3 lanes) |
+| Steady BEPU, 59 replicas | 173 s (2.9 s per replica, 0 failed). σ(k) = 1,670 pcm. Wilks upper bound of the peak fuel temperature 3,029 K (replica 21), so a positive 95/95 melt margin of about 14 K. | 410 s, 1 failed, no bounds |
+| CRW, 59 × 100 s (8 × 18 `RZ`, host CPU) | 453 s. Upper bounds 1.448 on the peak power, 2,448 K on the peak fuel. | — |
+| ULOF, 59 × 100 s | Every replica reaches the boiling margin. Upper bound 2,126 K on the peak fuel. | — |
+
+**Per-replica phases of the steady state on the A100:** xs 0.44 s, assembly 0.48 s, eigen solves 1.55 s (4 states), TH 0.27 s, pins 0.17 s. The host work is now about half of each replica.
+
+**The transients were now the long pole.** A profile of a replica on the M2 shows almost all of its time in the pin conduction:
+- the pin Picard iteration and the TDMA solves;
+- the MOX conductivity and heat capacity correlations and their `exp` calls.
+
+The replicas had inherited the M7a verification TH settings: pin Picard to 1e-11 K, coupled Picard to 1e-5 to 1e-7 K. They now use the production settings: pin and channel tolerances of `ThModelConfig::default()`, coupled TH Picard 0.05 K, linear tolerance 1e-10.
+
+Three standard replicas on the M2:
+- CRW in 6.1 s instead of 13.7 s;
+- ULOF in 2.7 s instead of 6.9 s;
+- final power within 1e-8, peak fuel within 3e-5 K, the same boiling times.
+
+### 22.11 The `JEFF-3.3` work moves off Drive
+
+The `JEFF-3.3` pipeline read and wrote everything through Drive's FUSE mount:
+- the 469 MB ENDF archive and its extraction;
+- the `NJOY2016` build;
+- the GENDF and `ERRORR` tapes;
+- the OpenMC runs;
+- the bundle.
+
+That mount is slow for many small files. All of it now runs on the runtime's local disk:
+- **Root:** `/content/atome_local` on Colab, `~/.cache/atome_local` elsewhere; `ATOME_JEFF33_ROOT` overrides it. This applies to both `scripts/colab_jeff33_pipeline.sh` and `scripts/colab`.
+- **What still uses Drive:**
+  - the `cargo`/`sccache` build caches;
+  - the Service A executable (one file, `atome_cache/bin/atome_service_a-<tree>`);
+  - the copy of the final archive.
+- **The Service A executable:** making it means building the OxCaml switch from source with opam, which is slow. The executable is a single file, so it stays with the build caches and is copied to the local disk. The switch is then built once, not in every runtime.
+  - `<tree>` is the git tree hash of `service_a/`, so a commit that changes Service A forces one rebuild.
+  - Before this, the first version of this section had moved the executable to the local disk too, so every new `--mode gpu` runtime rebuilt the switch.
+- **Cost:** a new runtime still rebuilds the bundle itself: `NJOY2016`, OpenMC with its 2.7 GB library, and the five Tier 1 runs.
+- **The OpenMC library:** an extracted library is reused without a download. The 2.7 GB archive is deleted once extracted, and the free space is printed before the download.
+- **To skip that rebuild on an expensive GPU,** pass `--jeff-bundle <dir>` to `--mode gpu`. It copies a schema `2.0.0` bundle onto the local disk once and uses it. A typical source is `export/colab_jeff/jeff33_bundle` from a `--mode jeff` archive, uploaded to `/content`. The script checks the manifest's schema version first.
+
+**Checked:** `bash -n` on both scripts, and dry runs of `--mode jeff`, `--mode gpu` (with and without `--jeff-bundle`) and the pipeline with every install flag. Every `JEFF-3.3` path is under the local root. Nothing has run on Colab yet.

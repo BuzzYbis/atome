@@ -20,17 +20,21 @@ pub struct GpuTelemetrySample {
     pub ecc_enabled: bool,
     /// Peak resident VRAM `[MiB]`.
     pub peak_vram_mib: f64,
-    /// Sustained GDDR/HBM memory bandwidth `[GB/s]`.
-    pub gddr_bw_gbps: f64,
+    /// On-device kernel memory throughput `[GB/s]`, or `None` when not instrumented on device.
+    pub kernel_mem_bw_gbps: Option<f64>,
     /// GPU board energy consumed over the solve window `[J]`.
     pub energy_joules: Option<f64>,
     /// Optional GPU-vs-CPU `|k_gpu - k_cpu|` `[pcm]` if checked.
     pub oracle_dk_eff_pcm: Option<f64>,
     /// Optional GPU-vs-CPU max pin power relative error if checked.
     pub oracle_pin_rel_err: Option<f64>,
+    /// Total host-device `PCIe` transfer volume `[MiB]`.
+    pub pcie_xfer_mib: f64,
+    /// Host-device `PCIe` transfer rate over the solve window `[GB/s]`.
+    pub pcie_bw_gbps: f64,
 }
 
-/// Applies captured [`GpuTelemetrySample`] fields onto an existing 18-column [`RunMetadataRow`].
+/// Applies captured [`GpuTelemetrySample`] fields onto an existing 20-column [`RunMetadataRow`].
 pub fn apply_gpu_telemetry_to_metadata(row: &mut RunMetadataRow, sample: &GpuTelemetrySample) {
     row.gpu_model.clone_from(&sample.gpu_model);
     row.compute_backend.clone_from(&sample.compute_backend);
@@ -39,10 +43,12 @@ pub fn apply_gpu_telemetry_to_metadata(row: &mut RunMetadataRow, sample: &GpuTel
     row.cuda_version = Some(sample.cuda_version.clone());
     row.ecc_enabled = Some(sample.ecc_enabled);
     row.peak_vram_mib = Some(sample.peak_vram_mib);
-    row.gddr_bw_gbps = Some(sample.gddr_bw_gbps);
+    row.kernel_mem_bw_gbps = sample.kernel_mem_bw_gbps;
     row.energy_joules = sample.energy_joules;
     row.oracle_dk_eff_pcm = sample.oracle_dk_eff_pcm;
     row.oracle_pin_rel_err = sample.oracle_pin_rel_err;
+    row.pcie_xfer_mib = Some(sample.pcie_xfer_mib);
+    row.pcie_bw_gbps = Some(sample.pcie_bw_gbps);
 }
 
 /// Samples NVIDIA GPU driver version and board power `[W]` via `nvidia-smi` when available.
@@ -85,6 +91,8 @@ pub struct GpuTelemetryTracker<'a> {
     power_start_w: Option<f64>,
     peak_used_bytes: usize,
     total_bytes_moved: usize,
+    kernel_device_bytes: usize,
+    kernel_ns: u64,
 }
 
 #[cfg(feature = "cuda")]
@@ -99,14 +107,25 @@ impl<'a> GpuTelemetryTracker<'a> {
             power_start_w,
             peak_used_bytes: 0,
             total_bytes_moved: 0,
+            kernel_device_bytes: 0,
+            kernel_ns: 0,
         };
         tracker.sample_vram();
         tracker
     }
 
-    /// Records the current allocated device memory high-water mark and adds transferred bytes.
+    /// Records the current allocated device memory high-water mark and adds `PCIe` transferred bytes.
     pub fn record_bytes_and_vram(&mut self, bytes_moved: usize) {
         self.total_bytes_moved = self.total_bytes_moved.saturating_add(bytes_moved);
+        self.sample_vram();
+    }
+
+    /// Accumulates on-device kernel memory traffic `[bytes]` and elapsed kernel time `[ns]`.
+    pub fn record_kernel_traffic(&mut self, device_bytes: usize, kernel_ns: u64) {
+        if device_bytes > 0 && kernel_ns > 0 {
+            self.kernel_device_bytes = self.kernel_device_bytes.saturating_add(device_bytes);
+            self.kernel_ns = self.kernel_ns.saturating_add(kernel_ns);
+        }
         self.sample_vram();
     }
 
@@ -120,7 +139,7 @@ impl<'a> GpuTelemetryTracker<'a> {
         }
     }
 
-    /// Finalizes the [`GpuTelemetrySample`] with measured wall time, bandwidth, and NVML energy.
+    /// Finalizes the [`GpuTelemetrySample`] with measured wall time, PCIe/kernel BW, and NVML energy.
     #[must_use]
     pub fn finish(
         mut self,
@@ -137,8 +156,14 @@ impl<'a> GpuTelemetryTracker<'a> {
         };
         let peak_vram_mib =
             atome_kernel::cast::usize_to_f64(self.peak_used_bytes) / (1024.0 * 1024.0);
-        let gddr_bw_gbps =
+        let pcie_xfer_mib =
+            atome_kernel::cast::usize_to_f64(self.total_bytes_moved) / (1024.0 * 1024.0);
+        let pcie_bw_gbps =
             atome_kernel::cast::usize_to_f64(self.total_bytes_moved) / (secs * 1.0e9);
+        let kernel_mem_bw_gbps = (self.kernel_device_bytes > 0 && self.kernel_ns > 0).then(|| {
+            atome_kernel::cast::usize_to_f64(self.kernel_device_bytes)
+                / (atome_kernel::cast::u64_to_f64(self.kernel_ns))
+        });
         GpuTelemetrySample {
             gpu_model: self.rt.info.name.clone(),
             compute_backend: "CUDA (cudarc + cuSPARSE + NVRTC)".to_owned(),
@@ -147,10 +172,12 @@ impl<'a> GpuTelemetryTracker<'a> {
             cuda_version: self.rt.info.cuda_version.clone(),
             ecc_enabled: self.rt.info.ecc_enabled,
             peak_vram_mib,
-            gddr_bw_gbps,
+            kernel_mem_bw_gbps,
             energy_joules,
             oracle_dk_eff_pcm,
             oracle_pin_rel_err,
+            pcie_xfer_mib,
+            pcie_bw_gbps,
         }
     }
 }

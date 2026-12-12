@@ -25,6 +25,8 @@ pub enum AssemblyZone {
     BackupShutdown,
     /// Steel/sodium flux-flattening diluent `DIMEP` (`region_id = "dimep_dil"`).
     SteelDiluent,
+    /// Peripheral helium/steel neutron guide channel `GDN` (`region_id = "neutron_guide"`).
+    NeutronGuide,
     /// Outer 316Ti stainless steel shielding/reflector subassembly (`region_id = "steel_refl"`).
     SteelReflector,
 }
@@ -40,6 +42,7 @@ impl AssemblyZone {
             Self::MainControlRod => "scp_abs",
             Self::BackupShutdown => "sac_abs",
             Self::SteelDiluent => "dimep_dil",
+            Self::NeutronGuide => "neutron_guide",
             Self::SteelReflector => "steel_refl",
         }
     }
@@ -51,11 +54,11 @@ impl AssemblyZone {
             Self::InnerCoreMox | Self::OuterCoreMox => 271,
             Self::RadialBlanket => 91,
             Self::MainControlRod | Self::BackupShutdown => 31,
-            Self::SteelDiluent | Self::SteelReflector => 0,
+            Self::SteelDiluent | Self::NeutronGuide | Self::SteelReflector => 0,
         }
     }
 
-    /// Integer tag `0..=6` for categorical heatmap visualization.
+    /// Integer tag `0..=7` for categorical heatmap visualization.
     #[must_use]
     pub const fn category_id(self) -> usize {
         match self {
@@ -65,7 +68,8 @@ impl AssemblyZone {
             Self::MainControlRod => 3,
             Self::BackupShutdown => 4,
             Self::SteelDiluent => 5,
-            Self::SteelReflector => 6,
+            Self::NeutronGuide => 6,
+            Self::SteelReflector => 7,
         }
     }
 
@@ -81,6 +85,7 @@ impl AssemblyZone {
             "MainControlRod" | "scp" => Ok(Self::MainControlRod),
             "BackupShutdown" | "sac" => Ok(Self::BackupShutdown),
             "SteelDiluent" | "dimep" => Ok(Self::SteelDiluent),
+            "NeutronGuide" | "neutron_guide" | "NEUTRON_GUIDE" | "ng" => Ok(Self::NeutronGuide),
             "SteelReflector" | "steel_refl" => Ok(Self::SteelReflector),
             _ => Err(SolverErr::InvalidInput(format!(
                 "unknown AssemblyZone '{tag}'"
@@ -98,7 +103,46 @@ impl AssemblyZone {
             Self::MainControlRod => "MainControlRod",
             Self::BackupShutdown => "BackupShutdown",
             Self::SteelDiluent => "SteelDiluent",
+            Self::NeutronGuide => "NeutronGuide",
             Self::SteelReflector => "SteelReflector",
+        }
+    }
+}
+
+/// Superphénix 919-SA core commissioning configuration preset (Garcia, Sciora & Rimpault 2019).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpxCorePreset {
+    /// *Cœur de Montée en Puissance* (`358` MOX = `190` IC + `168` OC, `18` DIMEP dummies, `3` NG).
+    Cmp,
+    /// Nominal design core (`376` MOX = `208` IC + `168` OC with the `18` CMP dummies replaced by MOX).
+    Nominal,
+    /// *Cœur de Première Divergence* (`325` MOX = `157` IC + `168` OC, `18` CMP + `33` checkerboard IC dummies).
+    C1d,
+}
+
+impl SpxCorePreset {
+    /// Parses a preset string (`cmp`, `nominal`, or `c1d`).
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if unrecognized.
+    pub fn parse(tag: &str) -> Result<Self, SolverErr> {
+        match tag.to_ascii_lowercase().as_str() {
+            "cmp" => Ok(Self::Cmp),
+            "nominal" | "nom" => Ok(Self::Nominal),
+            "c1d" => Ok(Self::C1d),
+            _ => Err(SolverErr::InvalidInput(format!(
+                "unknown SpxCorePreset '{tag}' (expected cmp | nominal | c1d)"
+            ))),
+        }
+    }
+
+    /// Canonical serialized preset name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cmp => "cmp",
+            Self::Nominal => "nominal",
+            Self::C1d => "c1d",
         }
     }
 }
@@ -187,9 +231,11 @@ pub struct CoreInventory {
     pub n_scp_outer: usize,
     /// Backup SAC shutdown subassemblies (`3` full / `1` sector).
     pub n_sac: usize,
-    /// Steel diluent DIMEP subassemblies (`18` full / `6` sector).
+    /// Steel diluent DIMEP subassemblies (`18` full / `6` sector in `CMP`).
     pub n_dimep: usize,
-    /// 316Ti steel reflector subassemblies (`294` full / `98` sector).
+    /// Neutron guide subassemblies (`3` full / `1` sector).
+    pub n_neutron_guide: usize,
+    /// 316Ti steel reflector subassemblies (`291` full / `97` sector).
     pub n_refl: usize,
     /// Total physical MOX fuel pins (`97,018` full / `32,520` sector).
     pub total_mox_pins: usize,
@@ -246,61 +292,132 @@ pub fn canonical_sector120_coord(q: i32, r: i32) -> Option<(i32, i32)> {
     hex_sector120_canonical(q, r)
 }
 
-const SPX_SCP_INNER_SECTOR: [(i32, i32); 2] = [(-1, 5), (-4, 5)];
-const SPX_SCP_OUTER_SECTOR: [(i32, i32); 5] = [(-1, 9), (-4, 9), (-7, 9), (2, 7), (6, 3)];
-const SPX_SAC_SECTOR: [(i32, i32); 1] = [(3, 2)];
-const SPX_DIMEP_SECTOR: [(i32, i32); 6] = [(-1, 8), (2, 6), (-1, 6), (-4, 6), (-2, 4), (4, 3)];
-const SPX_OC_RING12_SECTOR: [(i32, i32); 1] = [(-6, 12)];
+/// Inner-core MOX Ring-9 flat extensions completing the circularized 217-hex IC envelope (`6` full).
+const SPX_IC_RING9_SECTOR: [(i32, i32); 2] = [(5, 4), (-5, 9)];
+/// Ring-8 corners excluded from the circularized Inner Core (`6` full; become OC/SCP/RB).
+const SPX_IC_EXCL_RING8_SECTOR: [(i32, i32); 2] = [(0, 8), (-8, 8)];
+/// Ring-11 corners excluded from the circularized Outer Core (`6` full; become inner RB).
+const SPX_OC_EXCL_RING11_SECTOR: [(i32, i32); 2] = [(0, 11), (-11, 11)];
+/// Smooth 3-hex Ring-12 flat strips completing the 183-hex OC envelope (`9` full, `400` core total).
+const SPX_OC_RING12_SECTOR: [(i32, i32); 3] = [(5, 7), (6, 6), (7, 5)];
+/// `3` protruding Neutron Guides on Ring 12 (`0°, 120°, 240°`), each poking 1 hex into RB (`2` OC + `4` RB nbrs).
+const SPX_NEUTRON_GUIDE_SECTOR: [(i32, i32); 1] = [(-6, 12)];
+/// `6` inner-curtain SCP rods (B1--B6): regular 6-fold hexagon on Ring 4 (`0°,60°,120°,180°,240°,300°`).
+const SPX_SCP_INNER_SECTOR: [(i32, i32); 2] = [(2, 2), (-2, 4)];
+/// `15` outer-curtain SCP rods (B7--B21): `5` per 120° sector along the IC/OC interface (pairwise dist `>= 3`).
+const SPX_SCP_OUTER_SECTOR: [(i32, i32); 5] = [(7, 2), (4, 5), (0, 8), (-4, 9), (-7, 9)];
+/// `3` backup SAC shutdown rods on Ring 5 (`30°, 150°, 270°`), strictly inside IC between SCP curtains.
+const SPX_SAC_SECTOR: [(i32, i32); 1] = [(-5, 5)];
+/// `3` central start-up DIMEP dummies on Ring 2 (`90°, 210°, 330°`), inside the Ring-4 inner SCP curtain.
+const SPX_DIMEP_CENTRAL_SECTOR: [(i32, i32); 1] = [(0, 2)];
+/// `15` outer DIMEP dummies directly face-adjacent (`1`-for-`1`, `hex_dist == 1`) to the `15` outer SCPs on IC side.
+const SPX_DIMEP_OUTER_SECTOR: [(i32, i32); 5] = [(6, 2), (3, 5), (0, 7), (-3, 8), (-6, 8)];
+/// `3` Ring-14 corners assigned to `SteelReflector` to preserve exact `225` RB / `291` Refl inventory.
+const SPX_RB_EXCL_RING14_SECTOR: [(i32, i32); 1] = [(-14, 14)];
+/// `33` C1D checkerboard inner-core dummies (`11` per sector, pairwise dist `>= 2` across the full core).
+const SPX_C1D_EXTRA_DUMMY_SECTOR: [(i32, i32); 11] = [
+    (-3, 3),
+    (4, 1),
+    (-4, 5),
+    (1, 4),
+    (-1, 5),
+    (3, 3),
+    (-3, 6),
+    (5, 2),
+    (-5, 7),
+    (2, 5),
+    (-2, 7),
+];
 
 fn classify_spx_sector_coord(
     fq: i32,
     fr: i32,
     ring: usize,
+    preset: SpxCorePreset,
 ) -> (AssemblyZone, ControlRodBank, usize) {
-    if ring <= 8 {
-        if SPX_SCP_INNER_SECTOR.contains(&(fq, fr)) {
-            return (AssemblyZone::MainControlRod, ControlRodBank::ScpInner, 7);
+    if SPX_SCP_INNER_SECTOR.contains(&(fq, fr)) {
+        return (AssemblyZone::MainControlRod, ControlRodBank::ScpInner, 7);
+    }
+    if SPX_SCP_OUTER_SECTOR.contains(&(fq, fr)) {
+        return (AssemblyZone::MainControlRod, ControlRodBank::ScpOuter, 7);
+    }
+    if SPX_SAC_SECTOR.contains(&(fq, fr)) {
+        return (AssemblyZone::BackupShutdown, ControlRodBank::Sac, 7);
+    }
+    if SPX_NEUTRON_GUIDE_SECTOR.contains(&(fq, fr)) {
+        return (AssemblyZone::NeutronGuide, ControlRodBank::None, 10);
+    }
+    if SPX_DIMEP_CENTRAL_SECTOR.contains(&(fq, fr)) || SPX_DIMEP_OUTER_SECTOR.contains(&(fq, fr)) {
+        if preset == SpxCorePreset::Nominal {
+            let orif = usize::from(ring > 3);
+            return (AssemblyZone::InnerCoreMox, ControlRodBank::None, orif);
         }
-        if SPX_SAC_SECTOR.contains(&(fq, fr)) {
-            return (AssemblyZone::BackupShutdown, ControlRodBank::Sac, 7);
-        }
-        if SPX_DIMEP_SECTOR.contains(&(fq, fr)) {
+        return (AssemblyZone::SteelDiluent, ControlRodBank::None, 8);
+    }
+    if ring <= 7
+        || (ring == 8 && !SPX_IC_EXCL_RING8_SECTOR.contains(&(fq, fr)))
+        || SPX_IC_RING9_SECTOR.contains(&(fq, fr))
+    {
+        if preset == SpxCorePreset::C1d && SPX_C1D_EXTRA_DUMMY_SECTOR.contains(&(fq, fr)) {
             return (AssemblyZone::SteelDiluent, ControlRodBank::None, 8);
         }
         let orif = usize::from(ring > 3);
         return (AssemblyZone::InnerCoreMox, ControlRodBank::None, orif);
     }
-    if ring <= 11 || (ring == 12 && SPX_OC_RING12_SECTOR.contains(&(fq, fr))) {
-        if SPX_SCP_OUTER_SECTOR.contains(&(fq, fr)) {
-            return (AssemblyZone::MainControlRod, ControlRodBank::ScpOuter, 7);
-        }
+    if ring <= 10
+        || (ring == 11 && !SPX_OC_EXCL_RING11_SECTOR.contains(&(fq, fr)))
+        || SPX_OC_RING12_SECTOR.contains(&(fq, fr))
+    {
         let orif = if ring <= 10 { 2 } else { 3 };
         return (AssemblyZone::OuterCoreMox, ControlRodBank::None, orif);
     }
-    if ring == 12 {
-        return (AssemblyZone::RadialBlanket, ControlRodBank::None, 4);
-    }
-    if ring == 13 {
-        return (AssemblyZone::RadialBlanket, ControlRodBank::None, 5);
-    }
-    if ring == 14 {
-        let is_corner = (fq == -14 || fq == 0) && fr == 14;
-        if is_corner {
-            return (AssemblyZone::SteelReflector, ControlRodBank::None, 9);
-        }
-        return (AssemblyZone::RadialBlanket, ControlRodBank::None, 6);
+    if ring <= 13 || (ring == 14 && !SPX_RB_EXCL_RING14_SECTOR.contains(&(fq, fr))) {
+        let orif = if ring <= 12 {
+            4
+        } else if ring == 13 {
+            5
+        } else {
+            6
+        };
+        return (AssemblyZone::RadialBlanket, ControlRodBank::None, orif);
     }
     (AssemblyZone::SteelReflector, ControlRodBank::None, 9)
 }
 
 impl CoreMap {
-    /// Builds the canonical 919-assembly Superphénix core map (`R = 17`, `P_SA = 17.90 cm`) with
-    /// exact 3-fold rotational symmetry (`190 IC, 168 OC, 225 RB, 21 SCP, 3 SAC, 18 DIMEP, 294 Refl`,
-    /// `117,493` fuel+blanket pins and `744` B4C pins).
+    /// Builds the canonical 919-assembly Superphénix CMP core map (`R = 17`, `P_SA = 17.90 cm`)
+    /// matching Garcia, Sciora & Rimpault (2019) Figs. 1--4 (`190 IC, 168 OC, 225 RB, 21 SCP,
+    /// 3 SAC, 18 DIMEP, 3 NG, 291 Refl`, `117,493` fuel+blanket pins and `744` B4C pins).
     ///
     /// # Errors
     /// Returns `SolverErr::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
     pub fn superphenix_919() -> Result<Self, SolverErr> {
+        Self::superphenix_919_preset(SpxCorePreset::Cmp)
+    }
+
+    /// Builds the Superphénix nominal 919-assembly core map with all `18` start-up `DIMEP`
+    /// diluents replaced by `IC_MOX` fuel (`208 IC, 168 OC = 376 MOX, 0 DIMEP`).
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
+    pub fn superphenix_919_nominal() -> Result<Self, SolverErr> {
+        Self::superphenix_919_preset(SpxCorePreset::Nominal)
+    }
+
+    /// Builds the Superphénix *Cœur de Première Divergence* (`C1D`) 919-assembly core map
+    /// (`325` MOX = `157 IC + 168 OC`, `51 DIMEP` = `18 CMP + 33 checkerboard IC dummies`).
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
+    pub fn superphenix_919_c1d() -> Result<Self, SolverErr> {
+        Self::superphenix_919_preset(SpxCorePreset::C1d)
+    }
+
+    /// Builds the 919-assembly Superphénix core map for the given [`SpxCorePreset`].
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
+    pub fn superphenix_919_preset(preset: SpxCorePreset) -> Result<Self, SolverErr> {
         let outer_ring = 17_usize;
         let expected_total = hex_patch_count(outer_ring);
         let n_i32 = i32::try_from(outer_ring)
@@ -314,7 +431,8 @@ impl CoreMap {
                 let (fq, fr) = canonical_sector120_coord(q, r).ok_or_else(|| {
                     SolverErr::InvalidInput(format!("coordinate ({q}, {r}) outside C23 domain"))
                 })?;
-                let (zone, cr_bank, orifice_zone) = classify_spx_sector_coord(fq, fr, ring);
+                let (zone, cr_bank, orifice_zone) =
+                    classify_spx_sector_coord(fq, fr, ring, preset);
                 assemblies.push(AssemblyEntry {
                     index: assemblies.len(),
                     q,
@@ -328,28 +446,40 @@ impl CoreMap {
                 });
             }
         }
+        let name = match preset {
+            SpxCorePreset::Cmp => "Superphenix-919-CMP",
+            SpxCorePreset::Nominal => "Superphenix-919-Nominal",
+            SpxCorePreset::C1d => "Superphenix-919-C1D",
+        };
         let map = Self {
-            name: "Superphenix-919-Clean".to_string(),
+            name: name.to_string(),
             outer_ring,
             pitch_cold_cm: 17.90,
             sector_120: false,
             assemblies,
         };
         let inv = map.validate()?;
+        let (exp_ic, exp_oc, exp_dimep, exp_pins) = match preset {
+            SpxCorePreset::Cmp => (190, 168, 18, 117_493),
+            SpxCorePreset::Nominal => (208, 168, 0, 122_371),
+            SpxCorePreset::C1d => (157, 168, 51, 108_550),
+        };
         if inv.n_total != 919
-            || inv.n_ic_mox != 190
-            || inv.n_oc_mox != 168
+            || inv.n_ic_mox != exp_ic
+            || inv.n_oc_mox != exp_oc
             || inv.n_rb != 225
             || inv.n_scp != 21
             || inv.n_scp_inner != 6
             || inv.n_scp_outer != 15
             || inv.n_sac != 3
-            || inv.n_dimep != 18
-            || inv.n_refl != 294
-            || inv.total_fuel_and_blanket_pins() != 117_493
+            || inv.n_dimep != exp_dimep
+            || inv.n_neutron_guide != 3
+            || inv.n_refl != 291
+            || inv.total_fuel_and_blanket_pins() != exp_pins
         {
             return Err(SolverErr::InvalidInput(format!(
-                "canonical Superphenix-919 inventory mismatch: {inv:?}"
+                "canonical Superphenix-919 ({}) inventory mismatch: {inv:?}",
+                preset.as_str()
             )));
         }
         Ok(map)
@@ -430,6 +560,7 @@ impl CoreMap {
             n_scp_outer: 0,
             n_sac: 0,
             n_dimep: 0,
+            n_neutron_guide: 0,
             n_refl: 0,
             total_mox_pins: 0,
             total_rb_pins: 0,
@@ -496,6 +627,7 @@ impl CoreMap {
                     inv.total_absorber_pins += sa.n_pins;
                 }
                 AssemblyZone::SteelDiluent => inv.n_dimep += 1,
+                AssemblyZone::NeutronGuide => inv.n_neutron_guide += 1,
                 AssemblyZone::SteelReflector => inv.n_refl += 1,
             }
         }
@@ -842,9 +974,10 @@ mod tests {
                 inv.n_scp_outer,
                 inv.n_sac,
                 inv.n_dimep,
+                inv.n_neutron_guide,
                 inv.n_refl
             ),
-            (21, 6, 15, 3, 18, 294)
+            (21, 6, 15, 3, 18, 3, 291)
         );
         assert_eq!(
             (
@@ -873,13 +1006,284 @@ mod tests {
         assert_eq!(
             (
                 sec_inv.n_scp,
+                sec_inv.n_scp_inner,
+                sec_inv.n_scp_outer,
                 sec_inv.n_sac,
                 sec_inv.n_dimep,
+                sec_inv.n_neutron_guide,
                 sec_inv.n_refl
             ),
-            (7, 1, 6, 98)
+            (7, 2, 5, 1, 6, 1, 97)
         );
         assert_eq!(sec_inv.total_fuel_and_blanket_pins(), 39_345);
+    }
+
+    fn hex_dist(a: (i32, i32), b: (i32, i32)) -> i32 {
+        let dq = a.0 - b.0;
+        let dr = a.1 - b.1;
+        dq.abs().max(dr.abs()).max((dq + dr).abs())
+    }
+
+    fn hex_xy_unit(q: i32, r: i32) -> (f64, f64) {
+        let qf = f64::from(q);
+        let rf = f64::from(r);
+        (0.5 * 3.0_f64.sqrt() * qf, rf + 0.5 * qf)
+    }
+
+    #[test]
+    fn superphenix_cmp_topological_and_c3_invariants() {
+        use std::collections::BTreeMap;
+
+        let map = CoreMap::superphenix_919().unwrap();
+        let by_qr: BTreeMap<(i32, i32), &AssemblyEntry> =
+            map.assemblies.iter().map(|a| ((a.q, a.r), a)).collect();
+
+        // 1. Exact C3 (120°) rotational symmetry across every zone, bank, orifice, region, and pin count.
+        for sa in &map.assemblies {
+            let rot = (-sa.q - sa.r, sa.q);
+            let partner = by_qr[&rot];
+            assert_eq!(
+                (
+                    partner.zone,
+                    partner.cr_bank,
+                    partner.orifice_zone,
+                    &partner.region_id,
+                    partner.n_pins
+                ),
+                (sa.zone, sa.cr_bank, sa.orifice_zone, &sa.region_id, sa.n_pins),
+                "C3 symmetry broken between ({}, {}) and {:?}",
+                sa.q,
+                sa.r,
+                rot
+            );
+        }
+
+        // 2. 6 inner SCP rods form a regular 6-fold hexagon on Ring 4.
+        let scp_in: Vec<&AssemblyEntry> = map
+            .assemblies
+            .iter()
+            .filter(|a| a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner)
+            .collect();
+        assert_eq!(scp_in.len(), 6);
+        let mut in_angles: Vec<f64> = scp_in
+            .iter()
+            .map(|a| {
+                assert_eq!(a.ring, 4);
+                let (x, y) = hex_xy_unit(a.q, a.r);
+                let rad = x.hypot(y);
+                assert!((rad - 2.0 * 3.0_f64.sqrt()).abs() < 1.0e-12);
+                y.atan2(x).to_degrees().rem_euclid(360.0)
+            })
+            .collect();
+        in_angles.sort_by(f64::total_cmp);
+        for (k, &deg) in in_angles.iter().enumerate() {
+            assert!((deg - f64::from(u32::try_from(k).unwrap()) * 60.0).abs() < 1.0e-9);
+        }
+
+        // 3. 15 outer SCP rods along IC/OC interface with no adjacent double-rod pairs.
+        let scp_out: Vec<&AssemblyEntry> = map
+            .assemblies
+            .iter()
+            .filter(|a| a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter)
+            .collect();
+        assert_eq!(scp_out.len(), 15);
+        let all_scp: Vec<(i32, i32)> = scp_in
+            .iter()
+            .chain(scp_out.iter())
+            .map(|a| (a.q, a.r))
+            .collect();
+        for (i, &a) in all_scp.iter().enumerate() {
+            for &b in &all_scp[i + 1..] {
+                assert!(hex_dist(a, b) >= 2, "stacked SCP pair {a:?} and {b:?}");
+            }
+        }
+        let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1)];
+        for s in &scp_out {
+            let oc_nbrs = dirs
+                .iter()
+                .filter(|&&(dq, dr)| {
+                    by_qr
+                        .get(&(s.q + dq, s.r + dr))
+                        .is_some_and(|n| n.zone == AssemblyZone::OuterCoreMox)
+                })
+                .count();
+            assert!(oc_nbrs >= 1, "outer SCP ({}, {}) not on OC interface", s.q, s.r);
+        }
+    }
+
+    #[test]
+    fn superphenix_cmp_dimep_sac_ng_topology() {
+        use std::collections::BTreeMap;
+
+        let map = CoreMap::superphenix_919().unwrap();
+        let by_qr: BTreeMap<(i32, i32), &AssemblyEntry> =
+            map.assemblies.iter().map(|a| ((a.q, a.r), a)).collect();
+        let scp_in: Vec<&AssemblyEntry> = map
+            .assemblies
+            .iter()
+            .filter(|a| a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner)
+            .collect();
+        let scp_out: Vec<&AssemblyEntry> = map
+            .assemblies
+            .iter()
+            .filter(|a| a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter)
+            .collect();
+        let all_scp: Vec<(i32, i32)> = scp_in
+            .iter()
+            .chain(scp_out.iter())
+            .map(|a| (a.q, a.r))
+            .collect();
+
+        // 4. 18 DIMEP diluents: 3 central on Ring 2 + 15 outer 1-for-1 face-adjacent to outer SCPs.
+        let dimep_central: Vec<&AssemblyEntry> = map
+            .assemblies
+            .iter()
+            .filter(|a| a.zone == AssemblyZone::SteelDiluent && a.ring <= 4)
+            .collect();
+        let dimep_outer: Vec<&AssemblyEntry> = map
+            .assemblies
+            .iter()
+            .filter(|a| a.zone == AssemblyZone::SteelDiluent && a.ring > 4)
+            .collect();
+        assert_eq!(dimep_central.len(), 3);
+        for a in &dimep_central {
+            assert_eq!(a.ring, 2);
+        }
+        assert_eq!(dimep_outer.len(), 15);
+        let mut matched_scp_out = BTreeSet::new();
+        for d in &dimep_outer {
+            let adj_scps: Vec<(i32, i32)> = scp_out
+                .iter()
+                .filter(|s| hex_dist((d.q, d.r), (s.q, s.r)) == 1)
+                .map(|s| (s.q, s.r))
+                .collect();
+            assert_eq!(
+                adj_scps.len(),
+                1,
+                "outer DIMEP ({}, {}) must share a hex face with exactly 1 outer SCP, got {adj_scps:?}",
+                d.q,
+                d.r
+            );
+            assert!(matched_scp_out.insert(adj_scps[0]));
+        }
+        assert_eq!(matched_scp_out.len(), 15);
+
+        // 5. 3 SAC rods sit strictly inside IC between inner (Ring 4) and outer SCP curtains.
+        let sacs: Vec<&AssemblyEntry> = map
+            .assemblies
+            .iter()
+            .filter(|a| a.zone == AssemblyZone::BackupShutdown)
+            .collect();
+        assert_eq!(sacs.len(), 3);
+        let r_in = hex_xy_unit(scp_in[0].q, scp_in[0].r);
+        let r_in_norm = r_in.0.hypot(r_in.1);
+        let r_out_min = scp_out
+            .iter()
+            .map(|a| {
+                let (x, y) = hex_xy_unit(a.q, a.r);
+                x.hypot(y)
+            })
+            .fold(f64::INFINITY, f64::min);
+        for s in &sacs {
+            let (x, y) = hex_xy_unit(s.q, s.r);
+            let rs = x.hypot(y);
+            assert!(rs > r_in_norm && rs < r_out_min);
+            for a in &all_scp {
+                assert!(hex_dist((s.q, s.r), *a) >= 2);
+            }
+        }
+
+        // 6. 3 Neutron Guides on Ring 12 protrude 1 hex into RB (2 OC + 4 RB face neighbors each).
+        let ngs: Vec<&AssemblyEntry> = map
+            .assemblies
+            .iter()
+            .filter(|a| a.zone == AssemblyZone::NeutronGuide)
+            .collect();
+        assert_eq!(ngs.len(), 3);
+        let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1)];
+        for g in &ngs {
+            assert_eq!(g.ring, 12);
+            let oc_nbrs = dirs
+                .iter()
+                .filter(|&&(dq, dr)| {
+                    by_qr
+                        .get(&(g.q + dq, g.r + dr))
+                        .is_some_and(|n| n.zone == AssemblyZone::OuterCoreMox)
+                })
+                .count();
+            let rb_nbrs = dirs
+                .iter()
+                .filter(|&&(dq, dr)| {
+                    by_qr
+                        .get(&(g.q + dq, g.r + dr))
+                        .is_some_and(|n| n.zone == AssemblyZone::RadialBlanket)
+                })
+                .count();
+            assert_eq!((oc_nbrs, rb_nbrs), (2, 4));
+        }
+    }
+
+    #[test]
+    fn superphenix_nominal_and_c1d_presets_are_exact() {
+        use std::collections::BTreeMap;
+
+        let nom = CoreMap::superphenix_919_nominal().unwrap();
+        let nom_inv = nom.validate().unwrap();
+        assert_eq!(
+            (
+                nom_inv.n_ic_mox,
+                nom_inv.n_oc_mox,
+                nom_inv.n_dimep,
+                nom_inv.n_neutron_guide,
+                nom_inv.n_rb,
+                nom_inv.n_refl,
+                nom_inv.total_fuel_and_blanket_pins()
+            ),
+            (208, 168, 0, 3, 225, 291, 122_371)
+        );
+        let nom_sec = nom.to_sector_120().unwrap().validate().unwrap();
+        assert_eq!((nom_sec.n_ic_mox, nom_sec.n_oc_mox, nom_sec.n_dimep), (70, 56, 0));
+
+        let c1d = CoreMap::superphenix_919_c1d().unwrap();
+        let c1d_inv = c1d.validate().unwrap();
+        assert_eq!(
+            (
+                c1d_inv.n_ic_mox,
+                c1d_inv.n_oc_mox,
+                c1d_inv.n_dimep,
+                c1d_inv.n_neutron_guide,
+                c1d_inv.n_rb,
+                c1d_inv.n_refl,
+                c1d_inv.total_fuel_and_blanket_pins()
+            ),
+            (157, 168, 51, 3, 225, 291, 108_550)
+        );
+
+        let cmp = CoreMap::superphenix_919().unwrap();
+        let cmp_by_qr: BTreeMap<(i32, i32), AssemblyZone> =
+            cmp.assemblies.iter().map(|a| ((a.q, a.r), a.zone)).collect();
+        let c1d_by_qr: BTreeMap<(i32, i32), &AssemblyEntry> =
+            c1d.assemblies.iter().map(|a| ((a.q, a.r), a)).collect();
+
+        let extra_dummies: Vec<(i32, i32)> = c1d
+            .assemblies
+            .iter()
+            .filter(|a| {
+                a.zone == AssemblyZone::SteelDiluent && cmp_by_qr[&(a.q, a.r)] == AssemblyZone::InnerCoreMox
+            })
+            .map(|a| (a.q, a.r))
+            .collect();
+        assert_eq!(extra_dummies.len(), 33);
+        for (i, &a) in extra_dummies.iter().enumerate() {
+            for &b in &extra_dummies[i + 1..] {
+                assert!(
+                    hex_dist(a, b) >= 2,
+                    "C1D checkerboard dummies {a:?} and {b:?} must be non-adjacent"
+                );
+            }
+            let rot = (-a.0 - a.1, a.0);
+            assert_eq!(c1d_by_qr[&rot].zone, AssemblyZone::SteelDiluent);
+        }
     }
 
     #[test]
