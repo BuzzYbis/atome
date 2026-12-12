@@ -67,7 +67,7 @@ fn solve_oecd_step_state(
     let (keff, flux, _) = {
         let b = last_eig.borrow();
         let guess = b.as_ref().map(|(f, k)| (f, *k));
-        backend.solve_eigen_rz_op(&op, ctx.neut, ctx.tol, guess)?
+        backend.solve_eigen_rz(ctx.mesh, &xs, &op, ctx.neut, ctx.tol, guess)?
     };
     *last_eig.borrow_mut() = Some((flux.clone(), keff));
     let phi = normalize_power(&op, &flux, ctx.p_th).map_err(|e| format!("oecd norm: {e:?}"))?;

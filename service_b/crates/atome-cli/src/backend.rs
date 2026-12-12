@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use atome_data::{Bsr2x2MatrixF64, EigenTol, FluxVec, MacroXsField};
 use atome_kernel::cast::usize_to_f64;
-use atome_mesh::GeometryEngine;
+use atome_mesh::{GeometryEngine, RzMesh};
 #[cfg(feature = "cuda")]
 use atome_neutronics::EigenSolverKind;
 use atome_neutronics::{
@@ -657,6 +657,49 @@ impl ComputeBackend {
         self.solve_adjoint_op(op, neut, keff_fwd, tol)
     }
 
+    /// Solves an `RZ` forward criticality problem with `1G-odCMFD` on radial-segment nodes
+    /// ([`rz_cmfd_block`]): on the device on CUDA (`ATOME_GPU_RZ=0` keeps it on the CPU), with
+    /// exact-Cholesky fine sweeps on the CPU. Meshes whose radial count has no divisor between 4
+    /// and 20, and `ATOME_RZ_CMFD=0`, keep the exact-Cholesky Wielandt solve
+    /// ([`Self::solve_eigen_rz_op`]).
+    ///
+    /// Depletion runs re-solve one `RZ` mesh with slowly changing cross sections: on the standard
+    /// `deplete-demo` (`100 x 100` cells, 241 warm solves) the 20-cell nodes take 8 CMFD cycles per
+    /// solve and halve the M2 time of the Wielandt solve (6.1 s against 11.3 s), with `k` within
+    /// `1.3e-13`.
+    ///
+    /// # Errors
+    /// Returns an error string if the solve fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors solve_eigen_cmfd plus the solver the fallback needs"
+    )]
+    pub(crate) fn solve_eigen_rz(
+        &mut self,
+        mesh: &RzMesh,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        neut: &FvmNeutronicsSolver,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+    ) -> Result<(f64, FluxVec, usize), String> {
+        let Some(block) = rz_cmfd_block(mesh.nr()).filter(|_| env_switch_on("ATOME_RZ_CMFD"))
+        else {
+            return self.solve_eigen_rz_op(op, neut, tol, guess);
+        };
+        let cmfd_cfg = CmfdConfig {
+            spatial_block: block,
+            ..CmfdConfig::default()
+        };
+        let sol = if self.is_cuda() && !env_switch_on("ATOME_GPU_RZ") {
+            solve_eigenvalue_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, guess)
+                .map_err(|e| format!("cpu rz cmfd: {e:?}"))?
+        } else {
+            self.solve_eigen_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, guess)?
+        };
+        Ok((sol.solution.keff, sol.solution.flux, sol.cmfd_cycles))
+    }
+
     /// Solves a 2D `RZ` forward criticality operator directly on CPU using exact `Auto` Cholesky
     /// (avoids sending compact `RZ` meshes through GPU `BlockJacobi` or serial `CMFD`).
     ///
@@ -887,5 +930,52 @@ impl ComputeBackend {
         #[cfg(not(feature = "cuda"))]
         let _ = (n_zones, n_nuc);
         Ok(None)
+    }
+}
+
+/// Largest radial segment of an `RZ` CMFD node, in cells.
+const RZ_CMFD_NODE_CELLS: usize = 20;
+
+/// Fewest CMFD nodes per radial row. With five or more the warm `RZ` solves converge in 10 to 30
+/// cycles; with three (20-cell nodes on 60-cell rows) the CMFD stalled into its Wielandt fallback
+/// on every solve.
+const RZ_CMFD_MIN_NODES_PER_ROW: usize = 5;
+
+/// CMFD node size of an `RZ` mesh with `nr` radial cells: the largest divisor of `nr` between 4
+/// and [`RZ_CMFD_NODE_CELLS`] that leaves at least [`RZ_CMFD_MIN_NODES_PER_ROW`] nodes per row.
+/// Every node is then a radial segment of one axial row (cells are numbered `iz * nr + ir`).
+/// `None` when there is no such divisor: smaller nodes make the coarse solve as costly as the
+/// fine one (cell-level CMFD took 10x the Wielandt time on the standard `deplete-demo`).
+pub(crate) fn rz_cmfd_block(nr: usize) -> Option<usize> {
+    let largest = RZ_CMFD_NODE_CELLS.min(nr / RZ_CMFD_MIN_NODES_PER_ROW);
+    (4..=largest).rev().find(|b| nr.is_multiple_of(*b))
+}
+
+/// Whether the environment switch `name` is on (anything but `0`; on when unset).
+fn env_switch_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rz_cmfd_nodes_are_radial_segments_of_4_to_20_cells_five_per_row() {
+        assert_eq!(rz_cmfd_block(100), Some(20));
+        assert_eq!(rz_cmfd_block(160), Some(20));
+        assert_eq!(rz_cmfd_block(60), Some(12));
+        assert_eq!(rz_cmfd_block(40), Some(8));
+        assert_eq!(rz_cmfd_block(42), Some(7));
+        assert_eq!(rz_cmfd_block(10), None);
+        assert_eq!(rz_cmfd_block(23), None);
+        for nr in 1..=400 {
+            if let Some(b) = rz_cmfd_block(nr) {
+                assert!(
+                    (4..=20).contains(&b) && nr % b == 0 && nr / b >= 5,
+                    "nr {nr}: {b}"
+                );
+            }
+        }
     }
 }

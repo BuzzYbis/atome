@@ -16,11 +16,11 @@
 
 use std::time::Instant;
 
-use atome_data::{CsrMatrixF64, EigenTol, MacroXsField};
+use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField};
 use atome_kernel::cast::{usize_to_f64, usize_to_u32};
 use atome_mesh::{
     AxialCoord, BoundaryCond, FaceKind, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh,
-    hex_ring_coords, hex_sector120_coords,
+    RzMesh, hex_ring_coords, hex_sector120_coords,
 };
 use atome_neutronics::{
     CmfdConfig, CmfdGroupMode, CoarseGroupMap, EigenConfig, EigenSolverKind, FvmNeutronicsSolver,
@@ -1852,6 +1852,78 @@ fn resident_cmfd_host_backend_matches_cpu_cmfd_bitwise() {
         );
         assert_eq!(res_adj.solution.flux.0, cpu_adj.solution.flux.0);
         assert_eq!(res_adj.cmfd_cycles, cpu_adj.cmfd_cycles);
+    }
+}
+
+/// `RZ` depletion meshes (cells `iz * nr + ir`) run the resident driver on radial-segment nodes
+/// of `block` consecutive cells of one axial row. Over a depletion-like sequence of warm solves
+/// with a falling fuel `nu Sigma_f`, the host mirror equals the CPU CMFD bit for bit.
+#[test]
+fn resident_cmfd_host_backend_matches_cpu_cmfd_on_rz_segments() {
+    let (tol, eigen_cfg) = resident_test_settings();
+    let (nr, nz) = (40_usize, 30_usize);
+    let edges = |n: usize| -> Vec<f64> {
+        (0..=n)
+            .map(|i| 100.0 * usize_to_f64(i) / usize_to_f64(n))
+            .collect()
+    };
+    let (r_edges, z_edges) = (edges(nr), edges(nz));
+    let mut regions = Vec::with_capacity(nr * nz);
+    for iz in 0..nz {
+        for ir in 0..nr {
+            let r = f64::midpoint(r_edges[ir], r_edges[ir + 1]);
+            let z = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
+            regions.push(usize::from(!(r < 60.0 && (12.5..87.5).contains(&z))));
+        }
+    }
+    let mesh = RzMesh::new(
+        r_edges,
+        z_edges,
+        regions.clone(),
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+    let base = build_2g_heterogeneous_xs(&regions);
+    let mut prev: Option<(FluxVec, f64)> = None;
+    for step in 0..4_usize {
+        let mut xs = base.clone();
+        for (c, _) in regions.iter().enumerate().filter(|&(_, &r)| r == 0) {
+            for v in &mut xs.nu_sig_f[c * 2..c * 2 + 2] {
+                *v *= 1.0 - 0.003 * usize_to_f64(step);
+            }
+        }
+        let op = fvm.assemble_system(&mesh, &xs).unwrap();
+        let guess = prev.as_ref().map(|(f, k)| (f, *k));
+        let mut next = None;
+        for block in [10_usize, 20] {
+            let cfg = CmfdConfig {
+                spatial_block: block,
+                ..Default::default()
+            };
+            let cpu =
+                solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, guess).unwrap();
+            let res = solve_eigenvalue_cmfd_resident(
+                &mesh,
+                &xs,
+                &op,
+                &eigen_cfg,
+                &cfg,
+                &tol,
+                guess,
+                |t| Ok(HostResidentBackend::new(&op, t)),
+            )
+            .unwrap();
+            eprintln!(
+                "[resident host RZ step {step} block {block}] cycles {} vs {} k {:.15}",
+                res.cmfd_cycles, cpu.cmfd_cycles, res.solution.keff
+            );
+            assert_eq!(res.solution.keff.to_bits(), cpu.solution.keff.to_bits());
+            assert_eq!(res.solution.flux.0, cpu.solution.flux.0);
+            assert_eq!(res.cmfd_cycles, cpu.cmfd_cycles);
+            next = Some((cpu.solution.flux, cpu.solution.keff));
+        }
+        prev = next;
     }
 }
 

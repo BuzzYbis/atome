@@ -32,10 +32,11 @@
 
 use std::sync::Arc;
 
-use atome_data::{CsrMatrixF64, EigenTol, MacroXsField, SolverErr};
+use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
 use atome_kernel::cast::{usize_to_f64, usize_to_u32};
 use atome_mesh::{
-    BoundaryCond, Hex2dMesh, HexSubdivision, HexZMesh, hex_ring_coords, hex_sector120_coords,
+    BoundaryCond, Hex2dMesh, HexSubdivision, HexZMesh, RzMesh, hex_ring_coords,
+    hex_sector120_coords,
 };
 use atome_neutronics::{
     CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSlot,
@@ -1008,6 +1009,84 @@ fn gpu_resident_lockstep_matches_cpu_backend() {
 // ---------------------------------------------------------------------------------------------
 // End to end: device solves against the CPU CMFD
 // ---------------------------------------------------------------------------------------------
+
+/// `RZ` depletion on the device: a sequence of warm solves with a falling fuel `nu Sigma_f`
+/// through one session cache (the `deplete-demo` path of `ComputeBackend::solve_eigen_rz`), on
+/// the `deplete-demo` node layout (100-cell rows, five 20-cell nodes per row). Every step takes
+/// the resident path without a Wielandt fallback and matches the CPU CMFD eigenpair (20 warm
+/// cycles per solve on the CPU).
+#[test]
+fn gpu_rz_depletion_sequence_matches_cpu_cmfd() {
+    let Some(g) = gpu("gpu_rz_depletion_sequence_matches_cpu_cmfd") else {
+        return;
+    };
+    let (nr, nz, ng) = (100_usize, 40_usize, 2_usize);
+    let edges = |n: usize| -> Vec<f64> {
+        (0..=n)
+            .map(|i| 100.0 * usize_to_f64(i) / usize_to_f64(n))
+            .collect()
+    };
+    let (r_edges, z_edges) = (edges(nr), edges(nz));
+    let mut regions = Vec::with_capacity(nr * nz);
+    for iz in 0..nz {
+        for ir in 0..nr {
+            let r = f64::midpoint(r_edges[ir], r_edges[ir + 1]);
+            let z = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
+            regions.push(usize::from(!(r < 60.0 && (12.5..87.5).contains(&z))));
+        }
+    }
+    let mesh = RzMesh::new(
+        r_edges,
+        z_edges,
+        regions.clone(),
+        BoundaryCond::Albedo(vec![0.0; ng]),
+    )
+    .unwrap();
+    let ecfg = eigen_cfg();
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, ecfg);
+    let cfg = CmfdConfig {
+        spatial_block: 20,
+        ..Default::default()
+    };
+    let tol = test_tol();
+    let base = build_xs(&regions, ng, false);
+    let sp3 = GpuSp3Solver::new(&g.rt, &g.lib);
+    let mut cache = GpuSp3SessionCache::new();
+    let mut prev_cpu: Option<(FluxVec, f64)> = None;
+    let mut prev_dev: Option<(FluxVec, f64)> = None;
+    for step in 0..5_usize {
+        let mut xs = base.clone();
+        for (c, _) in regions.iter().enumerate().filter(|&(_, &r)| r == 0) {
+            for v in &mut xs.nu_sig_f[c * ng..(c + 1) * ng] {
+                *v *= 1.0 - 0.002 * usize_to_f64(step);
+            }
+        }
+        let op = fvm.assemble_system(&mesh, &xs).unwrap();
+        let guess_cpu = prev_cpu.as_ref().map(|(f, k)| (f, *k));
+        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &cfg, &tol, guess_cpu).unwrap();
+        let guess_dev = prev_dev.as_ref().map(|(f, k)| (f, *k));
+        let (dev, _) = sp3
+            .solve_eigen_cmfd_gpu_cached(&mesh, &xs, &op, &ecfg, &cfg, &tol, guess_dev, &mut cache)
+            .unwrap();
+        let stats = cache
+            .last_resident_stats()
+            .expect("the RZ solve took the resident path");
+        let dk = (dev.solution.keff - cpu.solution.keff).abs();
+        let df = flux_rel_l2(&dev.solution.flux.0, &cpu.solution.flux.0);
+        eprintln!(
+            "[gpu-test] rz step {step}: k {:.12} cycles {} vs {} |dk| {dk:.2e} flux {df:.2e} fallbacks {}",
+            dev.solution.keff, dev.cmfd_cycles, cpu.cmfd_cycles, stats.wielandt_fallbacks
+        );
+        assert!(dk <= 1.0e-10, "step {step}: |dk| {dk:e}");
+        assert!(df <= 1.0e-9, "step {step}: flux rel L2 {df:e}");
+        assert_eq!(
+            stats.wielandt_fallbacks, 0,
+            "step {step}: device Wielandt fallback"
+        );
+        prev_cpu = Some((cpu.solution.flux, cpu.solution.keff));
+        prev_dev = Some((dev.solution.flux, dev.solution.keff));
+    }
+}
 
 #[test]
 fn gpu_resident_solves_match_cpu_cmfd() {

@@ -20,15 +20,15 @@ use atome_neutronics::{BondarenkoXsProvider, two_group_kinf};
 use crate::backend::ComputeBackend;
 use crate::sfr_bench::build_builtin_spx_v15_bundle;
 
-const CREUSOT_PROVED_BASELINE: usize = 211;
-const KANI_HARNESS_BASELINE: usize = 75;
+const CREUSOT_PROVED_BASELINE: usize = 224;
+const KANI_HARNESS_BASELINE: usize = 81;
 
 /// Verified summary metrics produced by `atome-cli m0-m1-verify`.
 #[derive(Clone, Debug)]
 pub struct M0M1Summary {
-    /// Creusot proof files discovered under `service_b/verif` (or baseline `211`).
+    /// Creusot proof files discovered under `service_b/verif` (or baseline `224`).
     pub creusot_proofs: usize,
-    /// Kani harness baseline (`75`: `73` `atome-kernel` + `2` `atome-data`).
+    /// Kani harnesses discovered in `atome-kernel` and `atome-data` (or baseline `81`: `79` + `2`).
     pub kani_harnesses: usize,
     /// Library identifier from bundle manifest.
     pub library_id: String,
@@ -83,6 +83,41 @@ fn count_creusot_proof_files() -> usize {
         }
     }
     CREUSOT_PROVED_BASELINE
+}
+
+/// Kani harnesses: `#[kani::proof]` items in the `atome-kernel` and `atome-data` sources (the
+/// crates `make kani` checks); falls back to the last recorded total outside a checkout.
+fn count_kani_harnesses() -> usize {
+    fn walk(dir: &Path, depth: usize) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .map(|p| {
+                if p.is_dir() && depth < 4 {
+                    walk(&p, depth + 1)
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    fs::read_to_string(&p).map_or(0, |src| {
+                        src.lines().filter(|l| l.trim() == "#[kani::proof]").count()
+                    })
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+    for root in ["crates", "service_b/crates"] {
+        let total: usize = ["atome-kernel/src", "atome-data/src"]
+            .iter()
+            .map(|c| walk(&Path::new(root).join(c), 0))
+            .sum();
+        if total > 0 {
+            return total;
+        }
+    }
+    KANI_HARNESS_BASELINE
 }
 
 fn verify_m0_kernel_contracts() -> Result<(), String> {
@@ -199,6 +234,7 @@ pub(crate) fn run_m0_m1_verify_with_backend(
 
     verify_m0_kernel_contracts()?;
     let creusot_proofs = count_creusot_proof_files();
+    let kani_harnesses = count_kani_harnesses();
 
     let bundle = match bundle_dir {
         Some(dir) => atome_io::load_bundle(dir).map_err(|e| format!("load_bundle: {e:?}"))?,
@@ -226,7 +262,7 @@ pub(crate) fn run_m0_m1_verify_with_backend(
     writeln!(f, "metric,value").map_err(|e| format!("hdr: {e}"))?;
     for (k, v) in [
         ("creusot_proofs", creusot_proofs.to_string()),
-        ("kani_harnesses", KANI_HARNESS_BASELINE.to_string()),
+        ("kani_harnesses", kani_harnesses.to_string()),
         ("library_id", manifest.library_id.clone()),
         ("schema_version", manifest.schema_version.clone()),
         ("n_groups", manifest.num_groups.to_string()),
@@ -250,7 +286,7 @@ pub(crate) fn run_m0_m1_verify_with_backend(
 
     Ok(M0M1Summary {
         creusot_proofs,
-        kani_harnesses: KANI_HARNESS_BASELINE,
+        kani_harnesses,
         library_id: manifest.library_id.clone(),
         schema_version: manifest.schema_version.clone(),
         n_groups: manifest.num_groups,
@@ -331,6 +367,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("atome_m0_m1_{nanos}"));
         let summary = run_m0_m1_verify(&dir, None).expect("m0-m1-verify succeeds");
         assert!(summary.creusot_proofs >= CREUSOT_PROVED_BASELINE);
+        assert!(summary.kani_harnesses >= KANI_HARNESS_BASELINE);
         assert!(summary.u238_doppler_ratio > 1.0);
         assert!(summary.fe56_doppler_ratio >= 1.0);
         assert!(summary.kinf_parity_err < 1.0e-13);

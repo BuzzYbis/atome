@@ -1688,6 +1688,67 @@ make bootstrap && make cuda-test-gpu                 # GPU test suite, log in ex
 scripts/colab t4                                     # tests, oracle, standard-tier report -> export/atome_gpu_t4.tar.gz
 ```
 
+### 19.8 Measured on a T4 (Colab, `50edb68`)
+
+The first GPU run of this pass was on a Tesla T4 (`sm_75`, 16 GB, 320 GB/s, FP64 at 1/32 of FP32), the only Colab GPU available. All 22 GPU tests pass on it, including the device Wielandt fallback, the lockstep and end-to-end parity tests, and the NEM offload.
+
+The standard report took **237.3 s**, against **233.9 s** on the A100 40 GB at `20b5b66`. The equal totals do not make the T4 as fast as an A100. Every device-bound stage is slower on the T4, as its bandwidth and FP64 rate predict; this pass's CPU and host savings make up the difference:
+
+| Stage | A100, `20b5b66` | T4, `50edb68` | Why |
+| :--- | ---: | ---: | :--- |
+| `th_demo` | 10.85 s | 6.11 s | pin Picard round-off stall (§19.4) |
+| `kgh_bench` | 16.34 s | 8.88 s | same |
+| `transient_demo` | 28.86 s | 27.39 s | parallel cross sections (§19.4) |
+| `deplete_demo` (CPU) | 29.01 s | 29.56 s | unchanged: the two hosts compare |
+| `m7a_scorecard` | 57.64 s | 57.43 s | slower device, less host work (below) |
+| `m7b_bench` | 74.27 s | 84.37 s | device-bound: the T4 is slower |
+| `m8b_bench` | 3.39 s | 8.15 s | the 33G solve takes 5.96 s against 2.77 s |
+| Other stages | 7.94 s | 10.08 s | `eigen_demo` 4.01 → 6.17 s on the device |
+| **Total** | **233.9 s** | **237.3 s** | |
+
+The `spx-bench` GPU lines separate the two effects:
+- **Device time is slower on the T4.** S-curve sweeps take 3.30 s instead of 0.65 s, and coarse solves 5.01 s instead of 3.26 s.
+- **Host time is lower (§19.2).** The `other` column falls from 8.14 s to 4.23 s over the 15 S-curve solves, and from 3.00 s to 1.56 s over the six coupled solves.
+- **The device Wielandt fallback is gone (§19.1).** The coupled stage records no fallback, where `20b5b66` had one (0.41 s).
+
+On an A100 the same commit should therefore land near 200–205 s: the A100's device times plus the CPU and host times measured here. This is an estimate until the A100 run.
+
+The report's first line now counts the Kani harnesses (`81`) instead of printing the stale constant `75`.
+
+### 19.9 Depletion re-solves on aggregated CMFD, CPU and device
+
+The T4 run left `deplete_demo` (29.6 s) as the largest stage with no GPU work. It is 241 warm eigensolves of one `100 x 100` `RZ` mesh (2 groups, `SP3`), done by the CPU Wielandt solve with an exact sparse Cholesky preconditioner: 3.5 outers per solve.
+
+- **Cell-level CMFD is the wrong tool here.** On the CPU it took 115.8 s against 11.4 s: at one node per cell, the coarse problem is as large as the fine one.
+- **Aggregated CMFD is the right one.** `RZ` cells are numbered `iz * nr + ir`, so nodes of `b` consecutive cells with `b | nr` are radial segments of one axial row, which the existing block aggregation (`C27`) handles. On the CPU, with exact-Cholesky fine sweeps (M2, all 241 solves):
+
+  | Cells per node | 4 | 5 | 10 | **20** | 25 | 50 | 100 |
+  | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | Time | 10.5 s | 8.9 s | 7.1 s | **6.0 s** | 6.3 s | 7.8 s | 8.6 s |
+  | Cycles per solve | 8.0 | 8.0 | 8.6 | 8.1 | 9.1 | 12.8 | 14.8 |
+
+- **What decides convergence is nodes per row.** With five or more, the warm solves of 40-, 60- and 100-cell rows converge in 10–30 cycles. With three (20-cell nodes on 60-cell rows), the CMFD stalled into its Wielandt fallback on every solve.
+- **The rule** (`rz_cmfd_block`) is the largest divisor of `nr` up to 20 cells that leaves at least five nodes per row and at least four cells per node. Meshes with no such divisor keep the Wielandt solve.
+- **Where it is used.** `ComputeBackend::solve_eigen_rz` now serves the two depletion loops, `deplete-demo` and the OECD/NEA burnup of `m7a_scorecard`.
+- **Results.**
+  - M2, interleaved: `deplete-demo` 11.4 → 6.1 s (20-cell nodes, 8.1 cycles per solve) and the OECD burnup 6.6 → 3.6 s (12-cell nodes on its 60-cell rows, 10.6 cycles per solve). Neither falls back.
+  - The OECD outputs are identical; the depletion time series differs in k by at most 1.3e-13 (tolerance 1e-12) and `breeding.csv` is identical.
+- **On CUDA it runs on the device.** The solve goes through the resident GPU CMFD (`solve_eigen_cmfd_gpu_cached`, one session cache for the whole run). The device fine sweeps use block-Jacobi PCG; on the CPU those sweeps need 9.2 cycles per solve, against 8.1 with exact Cholesky, but take more inner iterations.
+  - Expected on the T4: roughly 13 s on the device against roughly 16 s for the CPU CMFD on its host, both down from 29.6 s. This is an estimate to be measured.
+  - `ATOME_GPU_RZ=0` keeps the solve on the CPU (the A/B), and `ATOME_RZ_CMFD=0` restores the Wielandt solve.
+- **Tests.**
+  - `resident_cmfd_host_backend_matches_cpu_cmfd_on_rz_segments`: the resident driver's host mirror equals the CPU CMFD bit for bit over a sequence of warm `RZ` solves, with 10- and 20-cell nodes.
+  - `gpu_rz_depletion_sequence_matches_cpu_cmfd` (T4 or any GPU): five warm device solves on the `deplete-demo` node layout through one session cache. Each takes the resident path with no Wielandt fallback and matches the CPU eigenpair (|Δk| ≤ 1e-10, flux ≤ 1e-9).
+  - `rz_cmfd_nodes_are_radial_segments_of_4_to_20_cells_five_per_row`: the node rule.
+
+On the T4:
+
+```sh
+make cuda-test-gpu                                                       # includes gpu_rz_depletion_sequence_matches_cpu_cmfd
+make report-assets-gpu GPU_SLOT=t4 GPU_PRECISION=standard                # deplete on the device
+ATOME_GPU_RZ=0 make report-assets-gpu GPU_SLOT=t4 GPU_PRECISION=standard # A/B: deplete CMFD on the CPU
+```
+
 ## 20. M8c Start (Design Note, `C19`–`C20`, Phase 1 CPU Ensemble)
 
 The design is [M8C_DESIGN.md](M8C_DESIGN.md): an ensemble of one core with perturbed inputs, run first as independent single-core solves (Phase 1, the exact oracle) and then as warp-batched `[group][cell][comp][replica]` kernels (Phase 2). No GPU was available, so this start covers what the CPU can carry: the two missing proof obligations and the Phase 1 driver.
