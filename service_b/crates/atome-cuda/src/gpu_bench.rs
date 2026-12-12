@@ -251,6 +251,8 @@ pub struct GpuCmfdStageProfile {
     pub peak_vram_mib: f64,
     /// Whether the device-resident `odCMFD` path ran (same stages, resident meanings in the notes).
     pub resident: bool,
+    /// Device coarse node eigensolves inside `host_cmfd_coarse_s` (resident path) `[s]`.
+    pub device_coarse_s: f64,
 }
 
 /// Converts [`GpuCmfdStageProfile`] into ordered [`GpuStageBreakdownRow`] entries summing to `100%`.
@@ -267,7 +269,10 @@ pub fn stage_rows_from_spx33g(p: &GpuCmfdStageProfile) -> Vec<GpuStageBreakdownR
             format!("{cycles} prolongation ratio uploads (+ warm start)"),
             format!("33G device sweeps: scatter + PCG + F x ({sweeps} sweeps)"),
             format!("{cycles} device restrictions + node data D2H"),
-            format!("{cycles} host 1G node eigensolves (keff={:.7})", p.keff),
+            format!(
+                "{cycles} node assemblies (host) + coarse eigensolves (device {:.3} s) (keff={:.7})",
+                p.device_coarse_s, p.keff
+            ),
             "Device fission/deltas/residual + host driver".to_owned(),
         ]
     } else {
@@ -794,6 +799,7 @@ mod tests {
             bytes_moved: 500_000_000,
             peak_vram_mib: 3053.94,
             resident: false,
+            device_coarse_s: 0.0,
         });
         let sum_pct: f64 = stages
             .iter()

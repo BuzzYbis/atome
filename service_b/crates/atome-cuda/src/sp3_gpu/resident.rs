@@ -3,21 +3,24 @@
 //!
 //! The fine flux pair, its work copy and the best iterate stay on the device for the whole solve.
 //! Per CMFD cycle the device restricts the flux onto the aggregation nodes (`cmfd_resident.cu`),
-//! the host downloads the node data and coarse-face currents (`7 n_nodes + n_faces` doubles),
-//! solves the node problem with the CPU code and uploads one prolongation ratio per node; the
-//! sweeps, fission sources, deltas and residual run on the device. Every new kernel launch goes
-//! through [`crate::launch::CheckedLaunch`] with Creusot-`C30`-checked extents.
+//! the host downloads the node data and coarse-face currents (`7 n_nodes + n_faces` doubles) and
+//! assembles the node operator, the device solves the node eigenproblem ([`super::coarse`], the
+//! algorithm of `atome_neutronics::coarse_eigen_iterate`), and the host uploads one prolongation
+//! ratio per node; the sweeps, fission sources, deltas and residual run on the device. Every new
+//! kernel launch goes through [`crate::launch::CheckedLaunch`] with Creusot-`C30`-checked extents.
 
 use std::sync::Arc;
 
 use atome_data::SolverErr;
 use atome_kernel::launch::{checked_extent2, i32_count, i64_count, reduce_launch_grid};
 use atome_neutronics::{
-    CoarseRestriction, HostRestrict, MultiGroupOperator, ResidentCmfdBackend, ResidentTables,
+    CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSystem, HostRestrict,
+    MultiGroupOperator, ResidentCmfdBackend, ResidentTables, coarse_eigen_iterate,
 };
 use cudarc::driver::{CudaSlice, CudaStream};
 
-use super::{GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS};
+use super::coarse::{DeviceCoarseBuffers, DeviceCoarseLinAlg};
+use super::{GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS, gpu_device_coarse_enabled};
 use crate::kernels::GpuKernelLibrary;
 use crate::launch::CheckedLaunch;
 
@@ -35,6 +38,14 @@ pub struct ResidentGpuStats {
     pub restrict_ns: u64,
     /// Device fine sweeps `[ns]`.
     pub sweep_ns: u64,
+    /// Device coarse node eigensolves (uploads, kernels, reductions) `[ns]`.
+    pub coarse_ns: u64,
+    /// Coarse outer iterations over all device coarse solves.
+    pub coarse_outers: usize,
+    /// Coarse `BiCGSTAB` iterations over all device coarse solves.
+    pub coarse_inner_iters: usize,
+    /// Device coarse solves that broke down (the cycle skipped its prolongation).
+    pub coarse_failed: usize,
     /// Bytes moved between host and device after setup.
     pub bytes_moved: usize,
 }
@@ -299,6 +310,54 @@ impl Kern<'_> {
     }
 }
 
+/// `sum_g ||A_g x_g - (rhs_g + S phi0)||^2` with `phi0` rebuilt from `x`: the residual of the
+/// multigroup system `M x = rhs` (in-scatter included), group by group on the device, summed in
+/// block order (`phi0_cell` is left consistent with `x`).
+fn device_residual_sq(
+    sp3: &GpuSp3Solver<'_>,
+    k: &Kern<'_>,
+    (cached, ws, dedup): (
+        &mut super::CachedBsrOperator,
+        &mut super::GpuGroupPcgWorkspace,
+        &super::GpuDedupScatter,
+    ),
+    (rhs, x, phi0_cell): (&CudaSlice<f64>, &CudaSlice<f64>, &mut CudaSlice<f64>),
+    (part, host_part): (&mut CudaSlice<f64>, &mut [f64]),
+    stats: &mut ResidentGpuStats,
+) -> Result<f64, SolverErr> {
+    let (nc, ng) = (k.c.n_cells, k.c.n_groups);
+    let dof_g = 2 * nc;
+    sp3.launch_init_phi0_cell_all(k.stream, nc, ng, x, phi0_cell)?;
+    let dof_l = i64_count(dof_g)
+        .ok_or_else(|| SolverErr::InvalidInput("group extent exceeds long long".to_owned()))?;
+    let (grid, gsz) = Kern::reduce_grid(dof_g)?;
+    let mut sum = 0.0_f64;
+    let mut moved = 0_usize;
+    for g in 0..ng {
+        sp3.launch_group_scatter_rhs(k.stream, nc, ng, g, rhs, dedup, phi0_cell, &mut ws.b)?;
+        k.stream
+            .memcpy_dtod(&x.slice(g * dof_g..(g + 1) * dof_g), &mut ws.x)
+            .map_err(|e| dev_err("residual group copy", e))?;
+        let bsr = cached.prepare_group(k.lib, k.stream, g, &mut moved)?;
+        sp3.launch_bsr_spmv(k.stream, nc, (bsr.rp, bsr.ci, bsr.vals), &ws.x, &mut ws.ap)?;
+        CheckedLaunch::new(
+            k.stream,
+            &k.lib.cmfd_sub_sq_partials_f64,
+            "cmfd_sub_sq_partials_f64",
+        )?
+        .long(&dof_l)
+        .src_f64(&ws.ap, dof_g)
+        .src_f64(&ws.b, dof_g)
+        .dst_f64(part, gsz)
+        .launch(grid, BLOCK)?;
+        k.read(part, &mut host_part[..gsz], stats)?;
+        for v in &host_part[..gsz] {
+            sum += v;
+        }
+    }
+    Ok(sum)
+}
+
 /// Device-resident [`ResidentCmfdBackend`] (`--features cuda`).
 pub struct GpuResidentCmfd<'a> {
     sp3: GpuSp3Solver<'a>,
@@ -320,6 +379,9 @@ pub struct GpuResidentCmfd<'a> {
     part: CudaSlice<f64>,
     host_node: Vec<f64>,
     host_part: Vec<f64>,
+    coarse: Option<DeviceCoarseBuffers>,
+    device_coarse: bool,
+    has_upscatter: bool,
     stats: &'a mut ResidentGpuStats,
 }
 
@@ -379,10 +441,48 @@ impl<'a> GpuResidentCmfd<'a> {
             adjoint: tables.adjoint,
             c,
             t,
+            coarse: None,
+            device_coarse: gpu_device_coarse_enabled(),
+            has_upscatter: op.has_upscatter,
             stats,
         };
         me.stats.setup_ns = me.stats.setup_ns.saturating_add(elapsed_ns(t0));
         Ok(me)
+    }
+
+    /// Enables or disables the device coarse eigensolve (`false`: the CPU coarse solve runs).
+    #[must_use]
+    pub fn with_device_coarse(mut self, on: bool) -> Self {
+        self.device_coarse = on;
+        self
+    }
+
+    /// Overwrites one resident vector (`0` `phi`, `1` `q`, `2` `phi_w`, `3` `q_w`) from the host.
+    #[cfg(test)]
+    pub(crate) fn debug_upload(&mut self, which: usize, data: &[f64]) -> Result<(), SolverErr> {
+        let dst = match which {
+            0 => &mut self.phi,
+            1 => &mut self.q,
+            2 => &mut self.phi_w,
+            _ => &mut self.q_w,
+        };
+        self.stream
+            .memcpy_htod(data, dst)
+            .map_err(|e| dev_err("debug upload", e))
+    }
+
+    /// Copies one resident vector (`0` `phi`, `1` `q`, `2` `phi_w`, `3` `q_w`) to the host.
+    #[cfg(test)]
+    pub(crate) fn debug_download(&self, which: usize, out: &mut [f64]) -> Result<(), SolverErr> {
+        let src = match which {
+            0 => &self.phi,
+            1 => &self.q,
+            2 => &self.phi_w,
+            _ => &self.q_w,
+        };
+        self.stream
+            .memcpy_dtoh(src, out)
+            .map_err(|e| dev_err("debug download", e))
     }
 
     /// One device multigroup sweep `x = M^{-1}(scale * src)` warm from `start` into the session
@@ -394,7 +494,22 @@ impl<'a> GpuResidentCmfd<'a> {
         inner_cfg: (f64, bool, usize),
     ) -> Result<[f64; 3], SolverErr> {
         let t0 = std::time::Instant::now();
-        let (within_tol, _, max_inner) = inner_cfg;
+        let (inner_tol, allow_upscatter, max_inner) = inner_cfg;
+        // The CPU sweep's rules (`solve_group_sweep_into`): with upscatter, Gauss-Seidel passes over
+        // the groups with a tightened within-group tolerance until `||rhs - M x|| <= 4 tol ||rhs||`.
+        if self.has_upscatter && !allow_upscatter {
+            return Err(SolverErr::InvalidInput(
+                "nonzero thermal upscatter present while allow_upscatter=false".to_owned(),
+            ));
+        }
+        let upscat = allow_upscatter;
+        let upscat_tol = inner_tol.min(1.0e-8);
+        let within_tol = if upscat {
+            (upscat_tol * 0.25).max(1.0e-14)
+        } else {
+            inner_tol
+        };
+        let max_passes = if upscat { 300 } else { 1 };
         let (nc, ng) = (self.c.n_cells, self.c.n_groups);
         let k = Kern {
             lib: self.lib,
@@ -438,22 +553,56 @@ impl<'a> GpuResidentCmfd<'a> {
             &mut bufs.d_phi0_cell,
         )?;
         let mut moved = 0_usize;
-        for step in 0..ng {
-            let g = if self.adjoint { ng - 1 - step } else { step };
-            let _ = self.sp3.solve_within_group_device_pcg_f64(
-                &self.stream,
-                cached,
-                g,
+        let b_norm = if upscat {
+            let [bb, _, _] = k.dot3(
                 &bufs.d_rhs_all,
-                dedup,
-                &mut bufs.d_phi0_cell,
-                &mut bufs.d_x_all,
-                true,
-                within_tol,
-                max_inner,
-                ws,
-                &mut moved,
+                &bufs.d_rhs_all,
+                &mut self.part,
+                &mut self.host_part,
+                self.stats,
             )?;
+            bb.sqrt()
+        } else {
+            0.0
+        };
+        for pass in 0..max_passes {
+            for step in 0..ng {
+                let g = if self.adjoint { ng - 1 - step } else { step };
+                let _ = self.sp3.solve_within_group_device_pcg_f64(
+                    &self.stream,
+                    cached,
+                    g,
+                    &bufs.d_rhs_all,
+                    dedup,
+                    &mut bufs.d_phi0_cell,
+                    &mut bufs.d_x_all,
+                    true,
+                    within_tol,
+                    max_inner,
+                    ws,
+                    &mut moved,
+                )?;
+            }
+            if !upscat || b_norm == 0.0 {
+                break;
+            }
+            let res = device_residual_sq(
+                &self.sp3,
+                &k,
+                (cached, ws, dedup),
+                (&bufs.d_rhs_all, &bufs.d_x_all, &mut bufs.d_phi0_cell),
+                (&mut self.part, &mut self.host_part),
+                self.stats,
+            )?
+            .sqrt();
+            if res <= upscat_tol * 4.0 * b_norm {
+                break;
+            }
+            if pass + 1 == max_passes {
+                return Err(SolverErr::NonConverged(
+                    "device upscatter Gauss-Seidel sweep did not converge".to_owned(),
+                ));
+            }
         }
         k.fission(&bufs.d_x_all, &mut bufs.d_rhs_all)?;
         let dots = k.dot3(
@@ -771,8 +920,6 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
     }
 
     fn residual(&mut self, k_eig: f64) -> Result<f64, SolverErr> {
-        let (nc, ng) = (self.c.n_cells, self.c.n_groups);
-        let dof_g = 2 * nc;
         let k = Kern {
             lib: self.lib,
             stream: &self.stream,
@@ -812,55 +959,14 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
             .as_ref()
             .ok_or_else(|| SolverErr::InvalidInput("resident CMFD scatter".to_owned()))?;
         k.scale_copy(1.0 / k_eig, &self.q, &mut bufs.d_rhs_all)?;
-        self.sp3.launch_init_phi0_cell_all(
-            &self.stream,
-            nc,
-            ng,
-            &self.phi,
-            &mut bufs.d_phi0_cell,
+        let sum = device_residual_sq(
+            &self.sp3,
+            &k,
+            (cached, ws, dedup),
+            (&bufs.d_rhs_all, &self.phi, &mut bufs.d_phi0_cell),
+            (&mut self.part, &mut self.host_part),
+            self.stats,
         )?;
-        let dof_l = i64_count(dof_g)
-            .ok_or_else(|| SolverErr::InvalidInput("group extent exceeds long long".to_owned()))?;
-        let (grid, gsz) = Kern::reduce_grid(dof_g)?;
-        let mut sum = 0.0_f64;
-        let mut moved = 0_usize;
-        for g in 0..ng {
-            self.sp3.launch_group_scatter_rhs(
-                &self.stream,
-                nc,
-                ng,
-                g,
-                &bufs.d_rhs_all,
-                dedup,
-                &bufs.d_phi0_cell,
-                &mut ws.b,
-            )?;
-            self.stream
-                .memcpy_dtod(&self.phi.slice(g * dof_g..(g + 1) * dof_g), &mut ws.x)
-                .map_err(|e| dev_err("residual group copy", e))?;
-            let bsr = cached.prepare_group(self.lib, &self.stream, g, &mut moved)?;
-            self.sp3.launch_bsr_spmv(
-                &self.stream,
-                nc,
-                (bsr.rp, bsr.ci, bsr.vals),
-                &ws.x,
-                &mut ws.ap,
-            )?;
-            CheckedLaunch::new(
-                &self.stream,
-                &self.lib.cmfd_sub_sq_partials_f64,
-                "cmfd_sub_sq_partials_f64",
-            )?
-            .long(&dof_l)
-            .src_f64(&ws.ap, dof_g)
-            .src_f64(&ws.b, dof_g)
-            .dst_f64(&mut self.part, gsz)
-            .launch(grid, BLOCK)?;
-            k.read(&self.part, &mut self.host_part[..gsz], self.stats)?;
-            for v in &self.host_part[..gsz] {
-                sum += v;
-            }
-        }
         Ok(sum.sqrt() / f_norm)
     }
 
@@ -876,5 +982,55 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
             .map_err(|e| dev_err("flux download", e))?;
         self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(out.len() * 8);
         Ok(())
+    }
+
+    fn offers_coarse_eigen(&self) -> bool {
+        self.device_coarse
+    }
+
+    fn coarse_eigen(
+        &mut self,
+        sys: &CoarseSystem<'_>,
+        req: &CoarseRequest,
+        phi_out: &mut [f64],
+    ) -> Result<CoarseOutcome, SolverErr> {
+        if !self.device_coarse {
+            return Ok(CoarseOutcome::NotOffered);
+        }
+        let t0 = std::time::Instant::now();
+        let nnz = sys.indices.len();
+        if !self.coarse.as_ref().is_some_and(|b| b.fits(sys.n, nnz)) {
+            self.coarse = Some(DeviceCoarseBuffers::new(&self.stream, sys.n, nnz)?);
+        }
+        let buffers = self
+            .coarse
+            .as_mut()
+            .ok_or_else(|| SolverErr::InvalidInput("device coarse buffers".to_owned()))?;
+        let mut bytes = 0_usize;
+        let mut la = DeviceCoarseLinAlg {
+            lib: self.lib,
+            stream: &self.stream,
+            b: buffers,
+            bytes: &mut bytes,
+        };
+        let outcome = coarse_eigen_iterate(&mut la, sys, req, phi_out)?;
+        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(bytes);
+        self.stats.coarse_ns = self.stats.coarse_ns.saturating_add(elapsed_ns(t0));
+        match outcome {
+            CoarseOutcome::Solved {
+                outers,
+                inner_iters,
+                ..
+            } => {
+                self.stats.coarse_outers = self.stats.coarse_outers.saturating_add(outers);
+                self.stats.coarse_inner_iters =
+                    self.stats.coarse_inner_iters.saturating_add(inner_iters);
+            }
+            CoarseOutcome::Failed => {
+                self.stats.coarse_failed = self.stats.coarse_failed.saturating_add(1);
+            }
+            CoarseOutcome::NotOffered => {}
+        }
+        Ok(outcome)
     }
 }

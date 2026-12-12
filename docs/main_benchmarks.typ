@@ -203,7 +203,7 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
 = M8b Multi-GPU Performance, Memory & Throughput Scorecard
 
 #guide-box([Benchmark Scope & Precision-Tier Comparison], [
-  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. When `m8b-only` is re-run at a higher tier (for example `extreme` on `A100`), @tab:bench-m8b-compare reflects the latest `m8b_summary.csv` while @tab:bench-m0-m8-suite preserves the last full `M0--M8b` suite run until re-run at that tier. By contrast, the *Tier 2b `220,560 × 33G` (`14.56M` unknowns) `odCMFD` benchmark* keeps identical mesh size and tolerances across `standard`--`extreme`, directly measuring architectural and solver optimizations across GPUs (`2.5 GiB` device-resident BSR, zero-host-sync scatter, adaptive PCG batching, and session caching).
+  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. When `m8b-only` is re-run at a higher tier without re-running the full suite, @tab:bench-m8b-compare reflects the latest `m8b_summary.csv` while @tab:bench-m0-m8-suite preserves the last full `M0--M8b` suite run until re-run at that tier. By contrast, the *Tier 2b `220,560 × 33G` (`14.56M` unknowns) `odCMFD` benchmark* keeps identical mesh size and tolerances across `standard`--`extreme`, directly measuring architectural and solver optimizations across GPUs (`2.5 GiB` device-resident BSR, zero-host-sync scatter, adaptive PCG batching, and session caching).
 ])
 
 #figure(
@@ -332,7 +332,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
     #set text(size: 6.3pt)
     #set table(inset: (x: 2.5pt, y: 2.8pt))
     #table(
-      columns: (0.94fr, 1.02fr, 1.12fr, 0.72fr, 0.72fr, 0.72fr),
+      columns: (0.90fr, 1.00fr, 0.96fr, 1.00fr, 0.62fr, 0.62fr),
       align: (left, left, left, left, left, left),
       table.header(
         [*Precision Parameter*], [*CPU (#raw(cpu-tier))*], [*L4 (`sm_89`)*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
@@ -391,7 +391,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
     #set text(size: 6.7pt)
     #set table(inset: (x: 2.8pt, y: 3.0pt))
     #table(
-      columns: (0.76fr, 0.46fr, 0.76fr, 1.12fr, 0.96fr, 0.96fr, 0.96fr),
+      columns: (0.74fr, 0.44fr, 0.72fr, 1.08fr, 1.10fr, 0.72fr, 0.72fr),
       align: (left, center, right, left, left, left, left),
       table.header(
         [*Stage*], [*Mile.*], [*CPU (#raw(cpu-tier), s)*], [*L4 (`sm_89`) Wall & Scale*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],

@@ -457,3 +457,151 @@ extern "C" __global__ void cmfd_sub_sq_partials_f64(
         partials[blockIdx.x] = sdata[0];
     }
 }
+
+// ---- Coarse node eigensolver (atome-neutronics `cmfd/coarse_iter.rs`) ----------------------------
+// One kernel per `CoarseLinAlg` primitive, in the exact arithmetic of `HostCoarseLinAlg` (this
+// module is compiled with --fmad=false, so device and host mirror agree bit for bit). Vectors have
+// n entries; the CSR pattern of the node operator is int (n and nnz are checked to fit on the host).
+
+/*@
+  context_everywhere n >= 0;
+  context \pointer(indptr, n + 1, read) && \pointer(x, n, read) && \pointer(y, n, write);
+  ensures thread i writes only y[i];
+@*/
+// y = (M - inv_ks F) x with F = diag(diag_f); row sums in CSR order.
+extern "C" __global__ void coarse_spmv_f64(
+    int n,
+    const int* __restrict__ indptr,
+    const int* __restrict__ indices,
+    const double* __restrict__ vals,
+    const double* __restrict__ diag_f,
+    double inv_ks,
+    const double* __restrict__ x,
+    double* __restrict__ y) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    double acc = 0.0;
+    int p_end = indptr[i + 1];
+    for (int p = indptr[i]; p < p_end; ++p) {
+        acc += vals[p] * x[indices[p]];
+    }
+    y[i] = acc - inv_ks * diag_f[i] * x[i];
+}
+
+/*@
+  context_everywhere n >= 0;
+  ensures thread i writes only z[i];
+@*/
+// Jacobi of the shifted operator: z = r / (diag - inv_ks diag_f), z = r where that divisor is zero
+// or not finite.
+extern "C" __global__ void coarse_jacobi_f64(
+    int n,
+    const double* __restrict__ diag,
+    const double* __restrict__ diag_f,
+    double inv_ks,
+    const double* __restrict__ r,
+    double* __restrict__ z) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    double dd = diag[i] - inv_ks * diag_f[i];
+    z[i] = (dd != 0.0 && isfinite(dd)) ? r[i] / dd : r[i];
+}
+
+/*@
+  context_everywhere n >= 0;
+  ensures thread i writes only y[i];
+@*/
+// y = d x (diagonal fission operator).
+extern "C" __global__ void coarse_diag_mul_f64(
+    int n,
+    const double* __restrict__ d,
+    const double* __restrict__ x,
+    double* __restrict__ y) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    y[i] = d[i] * x[i];
+}
+
+/*@
+  context_everywhere n >= 0;
+  ensures thread i writes only out[i];
+@*/
+// out = a x + b y.
+extern "C" __global__ void coarse_axpby_f64(
+    int n,
+    double a,
+    const double* __restrict__ x,
+    double b,
+    const double* __restrict__ y,
+    double* __restrict__ out) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    out[i] = a * x[i] + b * y[i];
+}
+
+/*@
+  context_everywhere n >= 0;
+  ensures thread i writes only x[i];
+@*/
+// x = x + a y.
+extern "C" __global__ void coarse_axpy_f64(
+    int n,
+    double a,
+    const double* __restrict__ y,
+    double* __restrict__ x) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    x[i] = x[i] + a * y[i];
+}
+
+/*@
+  context_everywhere n >= 0;
+  ensures thread i writes only x[i] and r[i];
+@*/
+// BiCGSTAB update: x = (x + alpha y) + omega z, r = s - omega t.
+extern "C" __global__ void coarse_bicg_xr_f64(
+    int n,
+    double alpha,
+    double omega,
+    const double* __restrict__ y,
+    const double* __restrict__ z,
+    const double* __restrict__ s,
+    const double* __restrict__ t,
+    double* __restrict__ x,
+    double* __restrict__ r) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    x[i] = (x[i] + alpha * y[i]) + omega * z[i];
+    r[i] = s[i] - omega * t[i];
+}
+
+/*@
+  context_everywhere n >= 0;
+  ensures thread i writes only p[i];
+@*/
+// BiCGSTAB direction: p = r + beta (p - omega v).
+extern "C" __global__ void coarse_bicg_p_f64(
+    int n,
+    double beta,
+    double omega,
+    const double* __restrict__ r,
+    const double* __restrict__ v,
+    double* __restrict__ p) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    p[i] = r[i] + beta * (p[i] - omega * v[i]);
+}

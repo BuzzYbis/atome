@@ -4,7 +4,7 @@
     <linearGradient id="cbgrad_poly" x1="0" y1="1" x2="0" y2="0">
       <stop offset="0.00%" stop-color="#053061"/>
       <stop offset="3.12%" stop-color="#0e4178"/>
-      <stop offset="6.25%" stop-color="#165290"/>
+      <stop offset="6.25%" stop-color="#175290"/>
       <stop offset="9.38%" stop-color="#1f63a7"/>
       <stop offset="12.50%" stop-color="#2a71b2"/>
       <stop offset="15.62%" stop-color="#347fb9"/>

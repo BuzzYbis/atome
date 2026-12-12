@@ -4,12 +4,15 @@
 //! aggregated `1G` coarse problem (`CmfdConfig::spatial_block` cells per node, Creusot `C27`), but
 //! every operation on fine-mesh vectors goes through a [`ResidentCmfdBackend`] that owns them: on a
 //! GPU they never leave the device. Per cycle only the node restriction (`~3 MB` for `Tri(1) × 40`)
-//! goes down and one prolongation ratio per node goes up; the node assembly and eigensolve run on
-//! the host with the CPU code unchanged.
+//! goes down and one prolongation ratio per node goes up; the node assembly runs on the host, the
+//! node eigensolve on the host (CPU code) or on the device ([`ResidentCmfdBackend::coarse_eigen`]).
+//! `spatial_block = 1` uses the trivial aggregation (one node per cell).
 //!
 //! [`HostResidentBackend`] implements the backend with the CPU kernels in the CPU driver's exact
-//! arithmetic order, so the resident driver reproduces [`super::solve_eigenvalue_cmfd`] bitwise
-//! (`tests/m7b_cmfd.rs`). Its operations define what a device backend computes:
+//! arithmetic order, so for `spatial_block >= 2` the resident driver reproduces
+//! [`super::solve_eigenvalue_cmfd`] bitwise (`tests/m7b_cmfd.rs`); for `spatial_block = 1` the CPU
+//! driver keeps its cell-level path and the two agree to the solve tolerance (same fixed point).
+//! Its operations define what a device backend computes:
 //! - **restriction** of `phi` (fine `SP3`, group-major `[g][2 cell + m]`): per cell the scalar flux
 //!   `p0_g = x0 - 2 x1` and `p0h_g = x0`; the cell collapse of `collapse_cell_1g_item`; then per
 //!   node the volume- and flux-weighted sums of `aggregate_cells` (`chi` weighted by the cell
@@ -25,7 +28,10 @@ use atome_data::{EigenTol, FluxVec, MacroXsField, SolverErr};
 use atome_kernel::damping::{damping_accepts_convergence, damping_level_next, damping_omega};
 use atome_mesh::GeometryEngine;
 
-use super::agg::{AggState, coarse_solve_state};
+use super::agg::{AggState, assemble_coarse_state, coarse_solve_state, solve_assembled_state};
+use super::coarse_iter::{
+    CoarseOutcome, CoarseRequest, CoarseSystem, HostCoarseLinAlg, coarse_eigen_iterate,
+};
 use super::{
     CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CellCollapseBuffers, CmfdConfig,
     CmfdEigenSolution, CmfdGroupMode, CmfdMeshCache, CoarseGroupMap, CpuFineGroupSweeper,
@@ -293,6 +299,27 @@ pub trait ResidentCmfdBackend {
     /// # Errors
     /// Returns [`SolverErr`] on a length mismatch or transfer failure.
     fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), SolverErr>;
+
+    /// Whether [`Self::coarse_eigen`] solves the node problems (otherwise the driver runs the CPU
+    /// coarse solve, which keeps the host backend bit-identical to the CPU CMFD driver).
+    fn offers_coarse_eigen(&self) -> bool {
+        false
+    }
+
+    /// Device-shaped eigensolve of the assembled node problem (`coarse_eigen_iterate`); the node
+    /// flux goes to `phi_out`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a kernel or transfer failure.
+    fn coarse_eigen(
+        &mut self,
+        sys: &CoarseSystem<'_>,
+        req: &CoarseRequest,
+        phi_out: &mut [f64],
+    ) -> Result<CoarseOutcome, SolverErr> {
+        let _ = (sys, req, phi_out);
+        Ok(CoarseOutcome::NotOffered)
+    }
 }
 
 /// CPU [`ResidentCmfdBackend`] in the CPU driver's exact arithmetic (reference for device backends).
@@ -312,6 +339,7 @@ pub struct HostResidentBackend<'a> {
     scalar_scratch: Vec<f64>,
     m_buf: Vec<f64>,
     scratch: Option<HostRestrictScratch>,
+    coarse: Option<HostCoarseLinAlg>,
 }
 
 impl<'a> HostResidentBackend<'a> {
@@ -339,7 +367,23 @@ impl<'a> HostResidentBackend<'a> {
             scalar_scratch: Vec::with_capacity(op.n_cells * op.n_groups),
             m_buf: vec![0.0_f64; n],
             scratch: None,
+            coarse: None,
         }
+    }
+
+    /// Runs the node eigenproblems with the device algorithm on the host ([`HostCoarseLinAlg`],
+    /// the bit-exact reference of the device coarse solver) instead of the CPU coarse solve.
+    #[must_use]
+    pub fn with_device_coarse(mut self) -> Self {
+        self.coarse = Some(HostCoarseLinAlg::new());
+        self
+    }
+
+    /// `(phi, q, phi_w, q_w)` of the host iterate (lockstep tests of device backends).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_state(&self) -> [&[f64]; 4] {
+        [&self.phi, &self.q, &self.phi_w, &self.q_w]
     }
 }
 
@@ -552,6 +596,22 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         out.copy_from_slice(src);
         Ok(())
     }
+
+    fn offers_coarse_eigen(&self) -> bool {
+        self.coarse.is_some()
+    }
+
+    fn coarse_eigen(
+        &mut self,
+        sys: &CoarseSystem<'_>,
+        req: &CoarseRequest,
+        phi_out: &mut [f64],
+    ) -> Result<CoarseOutcome, SolverErr> {
+        match self.coarse.as_mut() {
+            Some(la) => coarse_eigen_iterate(la, sys, req, phi_out),
+            None => Ok(CoarseOutcome::NotOffered),
+        }
+    }
 }
 
 /// Node-level multiplicative prolongation ratios of the `1G` aggregated step: exactly the per-cell
@@ -607,8 +667,8 @@ fn node_prolong_ratios(
     true
 }
 
-/// Why a problem cannot take the resident path (`None` = supported): `SP3`, `1G` coarse groups and
-/// no upscatter (the resident sweep is a single Gauss-Seidel pass).
+/// Why a problem cannot take the resident path (`None` = supported): `SP3` and `1G` coarse groups.
+/// Upscatter is supported: the sweeps repeat Gauss-Seidel passes exactly as the CPU sweep does.
 #[must_use]
 pub fn resident_cmfd_unsupported(
     op: &MultiGroupOperator,
@@ -620,10 +680,14 @@ pub fn resident_cmfd_unsupported(
     if cmfd_cfg.group_mode != CmfdGroupMode::OneGroup {
         return Some("resident CMFD needs 1G coarse groups");
     }
-    if op.has_upscatter {
-        return Some("resident CMFD needs a downscatter-only operator");
-    }
     None
+}
+
+/// Per-cycle host buffers of the resident driver.
+struct ResidentBuffers {
+    restriction: CoarseRestriction,
+    ratio: Vec<f64>,
+    node_phi: Vec<f64>,
 }
 
 /// Mutable cycle state of the resident driver (mirror of `CmfdCycleState` without flux vectors).
@@ -798,9 +862,13 @@ fn resident_coarse_half<B: ResidentCmfdBackend>(
     tol: &EigenTol,
     st: &ResidentState,
     backend: &mut B,
-    restriction: &mut CoarseRestriction,
-    ratio: &mut [f64],
+    bufs: &mut ResidentBuffers,
 ) -> Result<(f64, bool), SolverErr> {
+    let ResidentBuffers {
+        restriction,
+        ratio,
+        node_phi,
+    } = bufs;
     let sched = coarse_adaptive_schedule(st.outer_rel, tol.fiss_tol, cmfd_cfg.coarse_max_outer);
     {
         let host = HostRestrict {
@@ -813,7 +881,25 @@ fn resident_coarse_half<B: ResidentCmfdBackend>(
         backend.restrict(&host, restriction)?;
     }
     agg.load_restriction(restriction);
-    let Some(k_c) = coarse_solve_state(agg, p.group_map, cmfd_cfg, sched, st.k) else {
+    let solved = if backend.offers_coarse_eigen() {
+        assemble_coarse_state(agg, p.group_map, cmfd_cfg);
+        agg.prepare_coarse_system();
+        let req = CoarseRequest::new(st.k, sched.0, sched.1, cmfd_cfg.coarse_max_inner);
+        let outcome = backend.coarse_eigen(&agg.coarse_system(), &req, node_phi)?;
+        match outcome {
+            CoarseOutcome::Solved { k, .. } => {
+                agg.store_coarse_solution(node_phi);
+                Some(k)
+            }
+            CoarseOutcome::Failed => None,
+            CoarseOutcome::NotOffered => {
+                solve_assembled_state(agg, p.group_map, cmfd_cfg, sched, st.k)
+            }
+        }
+    } else {
+        coarse_solve_state(agg, p.group_map, cmfd_cfg, sched, st.k)
+    };
+    let Some(k_c) = solved else {
         return Ok((st.k, false));
     };
     let omega = damping_omega(st.omega_level);
@@ -844,18 +930,17 @@ fn resident_cycle<B: ResidentCmfdBackend>(
     tol: &EigenTol,
     cycle: usize,
     backend: &mut B,
-    bufs: (&mut CoarseRestriction, &mut [f64]),
+    bufs: &mut ResidentBuffers,
     st: &mut ResidentState,
 ) -> Result<Option<CmfdEigenSolution>, SolverErr> {
-    let (restriction, ratio) = bufs;
     let t_cmfd = Instant::now();
-    let (mut k_est, prolonged) =
-        resident_coarse_half(p, agg, cmfd_cfg, tol, st, backend, restriction, ratio)?;
+    let (mut k_est, prolonged) = resident_coarse_half(p, agg, cmfd_cfg, tol, st, backend, bufs)?;
+    let ratio: &[f64] = &bufs.ratio;
     st.cmfd_wall_ns = st.cmfd_wall_ns.saturating_add(elapsed_ns(t_cmfd));
     st.cmfd_cycles += 1;
 
     let t_fine = Instant::now();
-    let normalized = backend.prolong_work(prolonged.then_some(&*ratio))?;
+    let normalized = backend.prolong_work(prolonged.then_some(ratio))?;
     if prolonged && !normalized {
         k_est = st.k;
     }
@@ -968,8 +1053,11 @@ where
         let tables = build_tables(&p, &agg, cmfd_cfg)?;
         make_backend(&tables)?
     };
-    let mut restriction = CoarseRestriction::zeros(agg.coarse().n_cells, agg.coarse().n_faces);
-    let mut ratio = vec![1.0_f64; agg.coarse().n_cells];
+    let mut bufs = ResidentBuffers {
+        restriction: CoarseRestriction::zeros(agg.coarse().n_cells, agg.coarse().n_faces),
+        ratio: vec![1.0_f64; agg.coarse().n_cells],
+        node_phi: vec![0.0_f64; agg.n_nodes()],
+    };
     let mut st = ResidentState {
         k: 1.0,
         outer_rel: 1.0,
@@ -998,7 +1086,7 @@ where
             tol,
             cycle,
             &mut backend,
-            (&mut restriction, &mut ratio),
+            &mut bufs,
             &mut st,
         )? {
             return Ok(sol);

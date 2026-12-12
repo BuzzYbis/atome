@@ -120,6 +120,13 @@ pub const KERNEL_SIGS: &[KernelSig] = &[
     KernelSig { module: "cmfd_resident", name: "cmfd_dot3_partials_f64", block: BlockRule::Exact(256), params: &[I64, ConstF64, ConstF64, MutF64] },
     KernelSig { module: "cmfd_resident", name: "cmfd_delta_partials_f64", block: BlockRule::Exact(256), params: &[I64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
     KernelSig { module: "cmfd_resident", name: "cmfd_sub_sq_partials_f64", block: BlockRule::Exact(256), params: &[I64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_spmv_f64", block: BlockRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, F64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_jacobi_f64", block: BlockRule::Any, params: &[I32, ConstF64, ConstF64, F64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_diag_mul_f64", block: BlockRule::Any, params: &[I32, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_axpby_f64", block: BlockRule::Any, params: &[I32, F64, ConstF64, F64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_axpy_f64", block: BlockRule::Any, params: &[I32, F64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_bicg_xr_f64", block: BlockRule::Any, params: &[I32, F64, F64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_bicg_p_f64", block: BlockRule::Any, params: &[I32, F64, F64, ConstF64, ConstF64, MutF64] },
 ];
 
 /// Signature of kernel `name`.

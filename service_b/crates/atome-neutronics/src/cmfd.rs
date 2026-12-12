@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
+use atome_kernel::coupling::consistent_face_coupling_f64;
 use atome_kernel::csr::csr_row_range;
 use atome_kernel::damping::{damping_accepts_convergence, damping_level_next, damping_omega};
 use atome_kernel::marshak::{marshak_p1_robin_f64, marshak_surface_matrix_f64};
@@ -24,6 +25,7 @@ use crate::eigen::{
 use crate::krylov::{PAR_CELL_THRESHOLD, dot, eisenstat_walker_tol, elapsed_ns};
 
 mod agg;
+pub(crate) mod coarse_iter;
 pub(crate) mod resident;
 use crate::sp3::{MeshSparsityPattern, TransportMode};
 
@@ -2862,7 +2864,11 @@ fn assemble_coarse_group_within_into(
 
     for (i, (&vol, &ds)) in cache.cell_volumes.iter().zip(&cache.diag_slots).enumerate() {
         let idx = i * gc + c;
-        values[ds] += vol * (bufs.sig_r_coarse[idx] + bufs.sig_bz_coarse[idx]);
+        // `C31`: a negative collapsed removal (the fine scalar flux can still have negative
+        // entries early in the iteration) is clamped to zero so the coarse diagonal stays
+        // non-negative; NaN propagates. Inactive at convergence.
+        let removal = bufs.sig_r_coarse[idx] + bufs.sig_bz_coarse[idx];
+        values[ds] += vol * if removal < 0.0 { 0.0 } else { removal };
     }
     let phi_c_slice = &bufs.phi_c_pos[c_cell_off..c_cell_off + nc];
     let phi_max = phi_c_slice.iter().copied().fold(0.0_f64, f64::max);
@@ -2913,12 +2919,14 @@ fn assemble_coarse_group_within_into(
         } else {
             d_j
         };
-        let tau_c = iface.area / (iface.d_own / d_od_i + iface.d_nei / d_od_j);
-        let raw_d_hat = (tau_c * (phi_i - phi_j) - aj) / (phi_i + phi_j);
-        let d_hat = if phi_i < safe_phi_floor || phi_j < safe_phi_floor {
-            raw_d_hat.clamp(-0.95 * tau_c, 0.95 * tau_c)
+        let tau_raw = iface.area / (iface.d_own / d_od_i + iface.d_nei / d_od_j);
+        let raw_d_hat = (tau_raw * (phi_i - phi_j) - aj) / (phi_i + phi_j);
+        // `C31`: beyond `|d_hat| <= tau` switch to the current-consistent upwind pair so the coarse
+        // operator stays an M-matrix (the floor-guarded clamp keeps its own band).
+        let (tau_c, d_hat) = if phi_i < safe_phi_floor || phi_j < safe_phi_floor {
+            (tau_raw, raw_d_hat.clamp(-0.95 * tau_raw, 0.95 * tau_raw))
         } else {
-            raw_d_hat
+            consistent_face_coupling_f64(tau_raw, raw_d_hat, aj, phi_i, phi_j)
         };
 
         if let Some((tau_faces, d_hat_faces, _)) = &mut face_diag_out {
@@ -2941,6 +2949,10 @@ fn assemble_coarse_group_within_into(
         } else {
             aj / phi_i
         };
+        // `C31`: an inward net boundary current (inconsistent early iterates) would make the
+        // coefficient negative; it is clamped to zero (inactive at convergence, where boundary
+        // currents leave the core). NaN propagates.
+        let ah_b = if ah_b < 0.0 { 0.0 } else { ah_b };
         if let Some((_, _, h_bnd_faces)) = &mut face_diag_out {
             h_bnd_faces[c_face_off + bface.f_idx] = ah_b / bface.area;
         }

@@ -1675,12 +1675,17 @@ fn custom_fine_group_sweeper_matches_cmfd_forward_and_adjoint() {
     assert_eq!(got_adj.cmfd_cycles, ref_adj.cmfd_cycles);
 }
 
-/// The resident `odCMFD` driver with the host backend is the CPU driver re-plumbed: same eigenpair
-/// bit for bit, same cycle and sweep counts (forward and adjoint, full core and periodic sector).
-#[test]
-fn resident_cmfd_host_backend_matches_cpu_cmfd_bitwise() {
-    let z_edges = vec![0.0, 20.0, 50.0, 80.0, 100.0];
-    let nz = z_edges.len() - 1;
+/// One resident-CMFD test core: label, mesh, cross sections, operator and CMFD configuration.
+type ResidentCore = (
+    String,
+    HexZMesh,
+    MacroXsField,
+    MultiGroupOperator,
+    CmfdConfig,
+);
+
+/// Tolerances and eigen configuration of the resident-CMFD tests.
+fn resident_test_settings() -> (EigenTol, EigenConfig) {
     let tol = EigenTol {
         k_tol: 1.0e-12,
         flux_tol: 1.0e-11,
@@ -1692,7 +1697,43 @@ fn resident_cmfd_host_backend_matches_cpu_cmfd_bitwise() {
         precond: PrecondKind::Ic0,
         ..Default::default()
     };
+    (tol, eigen_cfg)
+}
+
+/// Adds a thermal-to-fast upscatter entry (2 % of the thermal self-scatter) to every cell.
+fn add_upscatter(xs: &mut MacroXsField) {
+    let ng = xs.n_groups;
+    for m in &mut xs.sig_s0_cells {
+        let mut dense = vec![0.0_f64; ng * ng];
+        for r in 0..ng {
+            let (a, b) = (
+                usize::try_from(m.indptr[r]).unwrap(),
+                usize::try_from(m.indptr[r + 1]).unwrap(),
+            );
+            for p in a..b {
+                dense[r * ng + usize::try_from(m.indices[p]).unwrap()] = m.values[p];
+            }
+        }
+        let up = 0.02 * dense[(ng - 1) * ng + (ng - 1)];
+        dense[(ng - 1) * ng + (ng - 1)] -= up;
+        dense[(ng - 2) * ng + (ng - 1)] += up;
+        *m = dense_to_csr(ng, &dense);
+    }
+}
+
+/// The resident-CMFD test cores: 19-hex full core and 120° periodic sector, `Tri(1)` and
+/// `Tri(2)`, hexagon-aggregated nodes (`spatial_block = cells_per_hex`), 2-group heterogeneous.
+fn resident_test_cores() -> Vec<ResidentCore> {
+    resident_test_cores_with(false)
+}
+
+/// [`resident_test_cores`], optionally with thermal-to-fast upscatter in every cell.
+fn resident_test_cores_with(upscatter: bool) -> Vec<ResidentCore> {
+    let z_edges = vec![0.0, 20.0, 50.0, 80.0, 100.0];
+    let nz = z_edges.len() - 1;
+    let (_, eigen_cfg) = resident_test_settings();
     let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+    let mut cores = Vec::new();
     for (sector, coords) in [(false, hex_ring_coords(2)), (true, hex_sector120_coords(2))] {
         for k_sub in [1_usize, 2_usize] {
             let cph = 6 * k_sub * k_sub;
@@ -1730,59 +1771,247 @@ fn resident_cmfd_host_backend_matches_cpu_cmfd_bitwise() {
                 BoundaryCond::Albedo(vec![0.0; 2]),
             )
             .unwrap();
-            let xs = build_2g_heterogeneous_xs(&reg_3d);
+            let mut xs = build_2g_heterogeneous_xs(&reg_3d);
+            if upscatter {
+                add_upscatter(&mut xs);
+            }
             let op = fvm.assemble_system(&mesh, &xs).unwrap();
+            assert_eq!(op.has_upscatter, upscatter);
             let cfg = CmfdConfig {
                 spatial_block: cph,
                 ..Default::default()
             };
-            let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None).unwrap();
-            let res = solve_eigenvalue_cmfd_resident(
-                &mesh,
-                &xs,
-                &op,
-                &eigen_cfg,
-                &cfg,
-                &tol,
-                None,
-                |t| Ok(HostResidentBackend::new(&op, t)),
-            )
-            .unwrap();
-            eprintln!(
-                "[resident host sector={sector} Tri({k_sub})] fwd cycles {} vs {} k {:.15} vs {:.15}",
-                res.cmfd_cycles, cpu.cmfd_cycles, res.solution.keff, cpu.solution.keff
-            );
-            assert_eq!(res.solution.keff.to_bits(), cpu.solution.keff.to_bits());
-            assert_eq!(res.solution.flux.0, cpu.solution.flux.0);
-            assert_eq!(res.cmfd_cycles, cpu.cmfd_cycles);
-            assert_eq!(res.fine_sweeps, cpu.fine_sweeps);
-            assert_eq!(
-                res.solution.residual.to_bits(),
-                cpu.solution.residual.to_bits()
-            );
+            cores.push((
+                format!("sector={sector} Tri({k_sub}) up={upscatter}"),
+                mesh,
+                xs,
+                op,
+                cfg,
+            ));
+        }
+    }
+    cores
+}
 
-            let guess = Some((&cpu.solution.flux, cpu.solution.keff));
-            let k_fwd = Some(cpu.solution.keff);
-            let cpu_adj =
-                solve_adjoint_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, k_fwd, guess).unwrap();
-            let res_adj = solve_adjoint_cmfd_resident(
+/// Relative L2 distance of two flux vectors after normalizing each to unit L2 norm.
+fn flux_rel_l2(a: &[f64], b: &[f64]) -> f64 {
+    let na = a.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let nb = b.iter().map(|v| v * v).sum::<f64>().sqrt();
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x / na - y / nb).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// The resident `odCMFD` driver with the host backend is the CPU driver re-plumbed: same eigenpair
+/// bit for bit, same cycle and sweep counts (forward and adjoint, full core and periodic sector).
+#[test]
+fn resident_cmfd_host_backend_matches_cpu_cmfd_bitwise() {
+    let (tol, eigen_cfg) = resident_test_settings();
+    for (label, mesh, xs, op, cfg) in resident_test_cores() {
+        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None).unwrap();
+        let res =
+            solve_eigenvalue_cmfd_resident(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None, |t| {
+                Ok(HostResidentBackend::new(&op, t))
+            })
+            .unwrap();
+        eprintln!(
+            "[resident host {label}] fwd cycles {} vs {} k {:.15} vs {:.15}",
+            res.cmfd_cycles, cpu.cmfd_cycles, res.solution.keff, cpu.solution.keff
+        );
+        assert_eq!(res.solution.keff.to_bits(), cpu.solution.keff.to_bits());
+        assert_eq!(res.solution.flux.0, cpu.solution.flux.0);
+        assert_eq!(res.cmfd_cycles, cpu.cmfd_cycles);
+        assert_eq!(res.fine_sweeps, cpu.fine_sweeps);
+        assert_eq!(
+            res.solution.residual.to_bits(),
+            cpu.solution.residual.to_bits()
+        );
+
+        let guess = Some((&cpu.solution.flux, cpu.solution.keff));
+        let k_fwd = Some(cpu.solution.keff);
+        let cpu_adj =
+            solve_adjoint_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, k_fwd, guess).unwrap();
+        let res_adj = solve_adjoint_cmfd_resident(
+            &mesh,
+            &xs,
+            &op,
+            &eigen_cfg,
+            &cfg,
+            &tol,
+            k_fwd,
+            guess,
+            |t| Ok(HostResidentBackend::new(&op, t)),
+        )
+        .unwrap();
+        assert_eq!(
+            res_adj.solution.keff.to_bits(),
+            cpu_adj.solution.keff.to_bits()
+        );
+        assert_eq!(res_adj.solution.flux.0, cpu_adj.solution.flux.0);
+        assert_eq!(res_adj.cmfd_cycles, cpu_adj.cmfd_cycles);
+    }
+}
+
+/// The device coarse algorithm (Jacobi `BiCGSTAB` node eigensolve, run here by its bit-exact host
+/// mirror) converges to the CPU CMFD eigenpair: forward and adjoint, full core and sector.
+#[test]
+fn resident_cmfd_device_coarse_mirror_matches_cpu_cmfd() {
+    let (tol, eigen_cfg) = resident_test_settings();
+    for (label, mesh, xs, op, cfg) in resident_test_cores() {
+        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None).unwrap();
+        let dev =
+            solve_eigenvalue_cmfd_resident(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None, |t| {
+                Ok(HostResidentBackend::new(&op, t).with_device_coarse())
+            })
+            .unwrap();
+        let dk = (dev.solution.keff - cpu.solution.keff).abs();
+        let df = flux_rel_l2(&dev.solution.flux.0, &cpu.solution.flux.0);
+        eprintln!(
+            "[resident device-coarse {label}] fwd cycles {} vs {} |dk| {dk:.2e} flux {df:.2e}",
+            dev.cmfd_cycles, cpu.cmfd_cycles
+        );
+        assert!(dk <= 1.0e-10, "{label}: |dk| = {dk:e}");
+        assert!(df <= 1.0e-8, "{label}: flux rel L2 = {df:e}");
+        assert!(dev.cmfd_cycles <= cpu.cmfd_cycles + cpu.cmfd_cycles / 2 + 3);
+
+        let guess = Some((&cpu.solution.flux, cpu.solution.keff));
+        let k_fwd = Some(cpu.solution.keff);
+        let cpu_adj =
+            solve_adjoint_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, k_fwd, guess).unwrap();
+        let dev_adj = solve_adjoint_cmfd_resident(
+            &mesh,
+            &xs,
+            &op,
+            &eigen_cfg,
+            &cfg,
+            &tol,
+            k_fwd,
+            guess,
+            |t| Ok(HostResidentBackend::new(&op, t).with_device_coarse()),
+        )
+        .unwrap();
+        let dk_adj = (dev_adj.solution.keff - cpu_adj.solution.keff).abs();
+        let df_adj = flux_rel_l2(&dev_adj.solution.flux.0, &cpu_adj.solution.flux.0);
+        eprintln!(
+            "[resident device-coarse {label}] adj cycles {} vs {} |dk| {dk_adj:.2e} flux {df_adj:.2e}",
+            dev_adj.cmfd_cycles, cpu_adj.cmfd_cycles
+        );
+        assert!(dk_adj <= 1.0e-10, "{label}: adjoint |dk| = {dk_adj:e}");
+        assert!(
+            df_adj <= 1.0e-8,
+            "{label}: adjoint flux rel L2 = {df_adj:e}"
+        );
+    }
+}
+
+/// Upscatter operators take the resident path too: the host backend stays bit-identical to the CPU
+/// CMFD (multi-pass Gauss-Seidel sweeps), and the device coarse algorithm agrees to tolerance.
+#[test]
+fn resident_cmfd_with_upscatter_matches_cpu_cmfd() {
+    let (tol, eigen_cfg) = resident_test_settings();
+    let eigen_cfg = EigenConfig {
+        allow_upscatter: true,
+        ..eigen_cfg
+    };
+    for (label, mesh, xs, op, cfg) in resident_test_cores_with(true) {
+        assert!(atome_neutronics::resident_cmfd_unsupported(&op, &cfg).is_none());
+        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None).unwrap();
+        let res =
+            solve_eigenvalue_cmfd_resident(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None, |t| {
+                Ok(HostResidentBackend::new(&op, t))
+            })
+            .unwrap();
+        assert_eq!(
+            res.solution.keff.to_bits(),
+            cpu.solution.keff.to_bits(),
+            "{label}"
+        );
+        assert_eq!(res.solution.flux.0, cpu.solution.flux.0, "{label}");
+        assert_eq!(res.cmfd_cycles, cpu.cmfd_cycles, "{label}");
+        let dev =
+            solve_eigenvalue_cmfd_resident(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None, |t| {
+                Ok(HostResidentBackend::new(&op, t).with_device_coarse())
+            })
+            .unwrap();
+        let dk = (dev.solution.keff - cpu.solution.keff).abs();
+        let df = flux_rel_l2(&dev.solution.flux.0, &cpu.solution.flux.0);
+        eprintln!(
+            "[resident upscatter {label}] cycles {} (device coarse {}) |dk| {dk:.2e} flux {df:.2e}",
+            cpu.cmfd_cycles, dev.cmfd_cycles
+        );
+        assert!(
+            dk <= 1.0e-10 && df <= 1.0e-8,
+            "{label}: |dk| {dk:e} flux {df:e}"
+        );
+    }
+}
+
+/// `spatial_block = 1` (cell-level CMFD) takes the resident path through the trivial aggregation
+/// (one node per cell); the CPU driver keeps its cell-level path, so the two agree to the solve
+/// tolerance (same fixed point), with the CPU or the device coarse solve, forward and adjoint.
+#[test]
+fn resident_cmfd_cell_level_matches_cpu_cmfd() {
+    let (tol, eigen_cfg) = resident_test_settings();
+    for (label, mesh, xs, op, cfg) in resident_test_cores() {
+        let cfg = CmfdConfig {
+            spatial_block: 1,
+            ..cfg
+        };
+        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None).unwrap();
+        let k = cpu.solution.keff;
+        let guess = Some((&cpu.solution.flux, k));
+        let cpu_adj =
+            solve_adjoint_cmfd(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, Some(k), guess).unwrap();
+        for device_coarse in [false, true] {
+            let make = |t: &atome_neutronics::ResidentTables<'_>| {
+                let b = HostResidentBackend::new(&op, t);
+                Ok(if device_coarse {
+                    b.with_device_coarse()
+                } else {
+                    b
+                })
+            };
+            let res =
+                solve_eigenvalue_cmfd_resident(&mesh, &xs, &op, &eigen_cfg, &cfg, &tol, None, make)
+                    .unwrap();
+            let dk = (res.solution.keff - k).abs();
+            let df = flux_rel_l2(&res.solution.flux.0, &cpu.solution.flux.0);
+            let make_adj = |t: &atome_neutronics::ResidentTables<'_>| {
+                let b = HostResidentBackend::new(&op, t);
+                Ok(if device_coarse {
+                    b.with_device_coarse()
+                } else {
+                    b
+                })
+            };
+            let adj = solve_adjoint_cmfd_resident(
                 &mesh,
                 &xs,
                 &op,
                 &eigen_cfg,
                 &cfg,
                 &tol,
-                k_fwd,
+                Some(k),
                 guess,
-                |t| Ok(HostResidentBackend::new(&op, t)),
+                make_adj,
             )
             .unwrap();
-            assert_eq!(
-                res_adj.solution.keff.to_bits(),
-                cpu_adj.solution.keff.to_bits()
+            let dk_a = (adj.solution.keff - cpu_adj.solution.keff).abs();
+            let df_a = flux_rel_l2(&adj.solution.flux.0, &cpu_adj.solution.flux.0);
+            eprintln!(
+                "[resident cell-level {label} device_coarse={device_coarse}] cycles {} vs {} |dk| {dk:.2e} flux {df:.2e} adj |dk| {dk_a:.2e} flux {df_a:.2e}",
+                res.cmfd_cycles, cpu.cmfd_cycles
             );
-            assert_eq!(res_adj.solution.flux.0, cpu_adj.solution.flux.0);
-            assert_eq!(res_adj.cmfd_cycles, cpu_adj.cmfd_cycles);
+            assert!(
+                dk <= 1.0e-10 && df <= 1.0e-8,
+                "{label}: |dk| {dk:e} flux {df:e}"
+            );
+            assert!(
+                dk_a <= 1.0e-10 && df_a <= 1.0e-8,
+                "{label}: adjoint |dk| {dk_a:e} flux {df_a:e}"
+            );
         }
     }
 }

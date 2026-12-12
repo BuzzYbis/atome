@@ -11,6 +11,11 @@ pub mod sp3;
 pub mod transient;
 pub mod xs;
 
+pub use cmfd::coarse_iter::{
+    COARSE_REDUCE_BLOCK, COARSE_REDUCE_MAX_BLOCKS, CoarseLinAlg, CoarseOutcome, CoarseRequest,
+    CoarseSlot, CoarseSystem, HostCoarseLinAlg, blocked_dot3, coarse_eigen_iterate,
+    coarse_reduce_grid, validate_coarse_system,
+};
 pub use cmfd::resident::{
     CoarseRestriction, HostResidentBackend, HostRestrict, HostRestrictScratch, ResidentCmfdBackend,
     ResidentTables, resident_cmfd_unsupported, solve_adjoint_cmfd_resident,

@@ -20,15 +20,15 @@ use atome_neutronics::{BondarenkoXsProvider, two_group_kinf};
 use crate::backend::ComputeBackend;
 use crate::sfr_bench::build_builtin_spx_v15_bundle;
 
-const CREUSOT_PROVED_BASELINE: usize = 202;
-const KANI_HARNESS_BASELINE: usize = 70;
+const CREUSOT_PROVED_BASELINE: usize = 211;
+const KANI_HARNESS_BASELINE: usize = 75;
 
 /// Verified summary metrics produced by `atome-cli m0-m1-verify`.
 #[derive(Clone, Debug)]
 pub struct M0M1Summary {
-    /// Creusot proof files discovered under `service_b/verif` (or baseline `202`).
+    /// Creusot proof files discovered under `service_b/verif` (or baseline `211`).
     pub creusot_proofs: usize,
-    /// Kani harness baseline (`70`).
+    /// Kani harness baseline (`75`: `73` `atome-kernel` + `2` `atome-data`).
     pub kani_harnesses: usize,
     /// Library identifier from bundle manifest.
     pub library_id: String,
@@ -50,31 +50,33 @@ pub struct M0M1Summary {
     pub wall_time_s: f64,
 }
 
-fn count_creusot_coma_files() -> usize {
+/// Proved Creusot goals: one tracked `proof.json` per proved function under
+/// `verif/atome_kernel_rlib` (the `.coma` files are build outputs ignored by git, so a fresh
+/// checkout has none); falls back to the last recorded total.
+fn count_creusot_proof_files() -> usize {
+    fn walk(dir: &Path, depth: usize) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .map(|p| {
+                if p.is_dir() && depth < 4 {
+                    walk(&p, depth + 1)
+                } else {
+                    usize::from(p.file_name().and_then(|n| n.to_str()) == Some("proof.json"))
+                }
+            })
+            .sum()
+    }
     for rel in [
         "verif/atome_kernel_rlib",
         "service_b/verif/atome_kernel_rlib",
     ] {
         let p = Path::new(rel);
         if p.is_dir() {
-            let mut total = 0_usize;
-            if let Ok(entries) = fs::read_dir(p) {
-                for ent in entries.flatten() {
-                    let ep = ent.path();
-                    if ep.extension().and_then(|e| e.to_str()) == Some("coma") {
-                        total += 1;
-                    } else if ep.is_dir()
-                        && let Ok(sub) = fs::read_dir(&ep)
-                    {
-                        total += sub
-                            .flatten()
-                            .filter(|s| {
-                                s.path().extension().and_then(|e| e.to_str()) == Some("coma")
-                            })
-                            .count();
-                    }
-                }
-            }
+            let total = walk(p, 0);
             if total > 0 {
                 return total;
             }
@@ -196,7 +198,7 @@ pub(crate) fn run_m0_m1_verify_with_backend(
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir m0_m1: {e}"))?;
 
     verify_m0_kernel_contracts()?;
-    let creusot_proofs = count_creusot_coma_files();
+    let creusot_proofs = count_creusot_proof_files();
 
     let bundle = match bundle_dir {
         Some(dir) => atome_io::load_bundle(dir).map_err(|e| format!("load_bundle: {e:?}"))?,

@@ -1156,9 +1156,12 @@ Per-solve detail (standalone runs): `SPX-919-33G` `1G-CMFD` 82 cycles / 7.9 s ->
 3. **`2G-CMFD` cold start.** The first four `2G` coarse solves still cost ~2 s of 7.6 s (`BiCGSTAB` breakdowns -> `GMRES`).
 4. **Pin Picard start.** An extrapolated initial iterate would save Picard iterations (MOX `k`/`c_p` closures and `TDMA` are ~45 % of the transient) but changes results within the Picard tolerance.
 
-## 17. M8b GPU Performance & Safety Pass 14 (Device-Resident odCMFD, `C30` Launch Contracts, Sanitizer Mode)
+## 17. M8b GPU Performance & Safety Pass 14 (Device-Resident odCMFD with a Device Coarse Solve, M-Matrix Coarse Operator, `C30`–`C31`, GPU Test Suite)
 
-Inputs: the A100 baseline in `export/gpu_bench/a100/baseline` (Colab `A100-SXM4-80GB`, `sm_80`, CUDA 13.0) and the Pass 14 GPU/proof diagnostic. **No GPU was available for this pass.** The device code is compile-checked, and its algorithm is verified bit for bit through a CPU implementation of the same backend interface. GPU correctness and timings are pending the Colab rerun (§17.4).
+Inputs: the A100 baseline in `export/gpu_bench/a100/baseline` (Colab `A100-SXM4-80GB`, `sm_80`, CUDA 13.0) and the Pass 14 GPU/proof diagnostic. **No GPU was available for this pass.**
+- The device code is compile-checked, and its kernels are run on the host by an emulator built from the very `.cu` source, bit-identical to their Rust mirrors.
+- The algorithms are verified on the CPU through those mirrors.
+- A GPU test suite (`make cuda-test-gpu`) is in place for the Colab run (§17.4).
 
 ### 17.1 Findings
 
@@ -1168,80 +1171,152 @@ Inputs: the A100 baseline in `export/gpu_bench/a100/baseline` (Colab `A100-SXM4-
   - PCIe copies: 3.70 s (the full 33-group flux both ways every sweep, 111 MiB per copy at ~4.4 GB/s);
   - `setup_upload`: 1.72 s;
   - device PCG: 0.74 s (1.2 %).
-- **Forced synchronizations.** `solve_eigen_cmfd_gpu_cached` is the production path, also behind `cuda-verify-oracle` and `m8b-bench`. It enabled the profiler's per-stage device synchronizations unconditionally.
-- **Host CMFD split.** The same problem on the M2 gives the same 43 cycles, 46 sweeps and `k = 0.9816407`. The CMFD step splits into:
+
+  The production path also forced a device synchronization after every profiled stage.
+- **Host CMFD split** (the same problem on the M2: 43 cycles, 46 sweeps, `k = 0.9816407`):
   - restriction: 3.2 s;
   - prolongation: 1.5 s;
   - coarse node eigensolve: 5.5 s.
 
-  Most of the coarse time is in four calls. The cold first call takes 1.7 s (8 outer iterations). Three calls fail in the unshifted warm-up solve, at about 0.73 s each: BiCGSTAB stalls at its 500-iteration cap, GMRES then fails after 180 iterations, and the cycle runs without acceleration. The other 39 calls take 1.8 s together. Successful warm-up solves need 12–129 BiCGSTAB iterations.
+  In the coarse solve, the cold first call took 1.7 s, and three calls failed after 500 BiCGSTAB and 180 GMRES iterations each (~0.73 s apiece; those cycles ran unaccelerated).
+- **Root cause: the coarse operator was not an M-matrix in the early cycles.** It had up to 63 negative diagonals (down to −2e4), 2,533 positive off-diagonals, and ~3,000 rows without diagonal dominance. Three sources, none of them active at convergence:
+  - faces with `|d_hat| > tau`, where the nonlinear CMFD correction flips a coupling coefficient's sign (up to ~2,000 faces);
+  - inward net currents at vacuum boundaries (up to 2,232 faces, coefficients down to −5.5e4);
+  - negative collapsed removal while the fine scalar flux still has negative entries (up to 30 nodes).
+- **Setup.** Each of the 33 group BSR matrices received the full structural symmetry validation, although they all share one pattern.
 - **Kernels** (A100 micro-benchmarks):
   - `spmv_bsr` reaches 49 % of peak bandwidth, `scatter_33g` 11.7 %;
-  - `th_mox_tdma` takes 188 ms (0.06 % of peak bandwidth): ten `double[64]` arrays per thread (5 KB) spill to local memory;
-  - `cram16` takes 4.7 ms.
+  - `th_mox_tdma` takes 188 ms (ten `double[64]` per-thread arrays spill to local memory).
 - **Safety.**
-  - 42 hand-written `unsafe` launch sites each build their own argument list.
-  - `cuda_grid_dim_1d(0)` returns `Some(0)`, an invalid grid.
-  - The shared-memory subchannel march (`subchannel_th.cu`, arrays sized 600) returns silently for `n_sub > 600`, leaving its outputs unwritten.
-  - The `/*@ ... @*/` Faial/VerCors annotations were described as if checked, but no tool runs them.
+  - 42 hand-written `unsafe` launch sites.
+  - `cuda_grid_dim_1d(0)` returns `Some(0)`.
+  - The shared-memory subchannel march returns silently for `n_sub > 600`.
+  - `CudaRuntime::try_init` promised a clean failure without a driver, but `cudarc` panics when `libcuda` is missing.
+  - The `/*@ ... @*/` Faial/VerCors annotations were described as if checked.
 
 ### 17.2 Changes
 
-1. **Device-resident `1G-odCMFD`.**
-   - **Driver:** `atome-neutronics` `cmfd/resident.rs`, generic over `ResidentCmfdBackend`. It mirrors `run_one_cmfd_cycle`, including the `C28` ladder, the residual floor, the no-progress guard and the Wielandt fallback. `HostResidentBackend` is its CPU reference.
-   - **Device backend:** `atome-cuda` `sp3_gpu/resident.rs` (`GpuResidentCmfd`) plus 11 kernels in `kernels/cmfd_resident.cu`: fission source, scale/copy, prolongation, cell collapse, node aggregation, coarse-face currents, and three block-partial reductions.
-   - **Data movement:** the iterate pair, work pair and best iterate stay in VRAM. Per cycle the host receives `7 n_nodes + n_faces` doubles (a few MB here, against 111 MiB) and sends back one ratio per node. The coarse node eigensolve stays on the host.
-   - **`agg.rs`** exposes the restriction / coarse-solve split this needs (bitwise neutral).
-2. **Wiring.**
-   - `solve_eigen_cmfd_gpu_cached`, `solve_adjoint_cmfd_gpu_cached` and `solve_eigen_cmfd_gpu_profiled` take the resident path for `SP3`, `1G`, upscatter-free operators. Otherwise they fall back to the legacy sweeper with a warning; `ATOME_GPU_RESIDENT=0` forces the legacy path.
-   - The production path no longer forces per-stage synchronizations.
-   - `profile-gpu` keeps its stage names, so `--compare` still lines up with the baseline; in resident mode the notes describe the resident meaning of each stage.
-3. **`C30` launch contracts** (`atome_kernel::launch`: 7 proof files, 4 Kani harnesses) and **`CheckedLaunch`** (`atome-cuda` `launch.rs`). Every resident launch goes through one builder, which checks:
-   - argument kinds against `KERNEL_SIGS` (37 kernels; a unit test parses the four `.cu` sources and compares);
-   - slice extents;
-   - `int` / `long long` counts;
-   - the kernel's block-size rule.
+1. **M-matrix coarse operator (`C31`, `atome_kernel::coupling`, CPU and GPU).** For faces with `|d_hat| > tau`, the coarse assembly now uses the upwind pair: `(J / 2 phi_i, -J / 2 phi_i)` for `J >= 0`, else `(-J / 2 phi_j, -J / 2 phi_j)`. It reproduces the same face current `J` with both coefficients non-negative. Inward boundary coefficients and negative collapsed removals are clamped at zero (NaN still propagates). All three corrections are inactive at convergence, so the CMFD fixed point is unchanged; the coarse operator is now an M-matrix on every cycle.
+   - **`spx33g` on the M2:** coarse solve 5.5 → 1.7 s, no failed solves, cold first call 1.7 s → 36 ms, `k` identical to 10 digits, 43 cycles.
+   - **`SPX-919-33G` `2G-CMFD`:** 42 → 34 cycles, 7.7 → 5.4 s (1.4×).
+2. **Device-resident `1G-odCMFD`, coarse solve included.**
+   - **Driver:** `cmfd/resident.rs`, generic over `ResidentCmfdBackend`. It mirrors `run_one_cmfd_cycle`, including the `C28` ladder, residual floor, no-progress guard and Wielandt fallback. The iterate, work pair and best iterate stay in VRAM.
+   - **Restriction, prolongation, fission sources, deltas and residual:** 11 kernels in `cmfd_resident.cu`.
+   - **Coarse node eigensolve** (`cmfd/coarse_iter.rs`): the CPU coarse solve's warm-up plus shifted-Wielandt iteration, with a right-preconditioned Jacobi BiCGSTAB (three reductions per iteration). It is written once, generic over `CoarseLinAlg`:
+     - the device runs it with 7 new kernels (`coarse_*`);
+     - `HostCoarseLinAlg` reproduces those kernels' arithmetic bit for bit, including the block order of the device reductions (`blocked_dot3`).
+   - **No FMA contraction:** the resident module is compiled with `--fmad=false`, so device and mirrors agree bit for bit.
+   - **Per cycle:** about 3 MB of node data goes to the host for assembly; the node operator (about 3 MB) and one ratio per node come back.
+   - **Spx33g with the device coarse algorithm (via its mirror):** 32 cycles and 35 sweeps instead of 43 and 46, 2,055 BiCGSTAB iterations in total, no breakdown, `|dk| = 1.2e-11` and flux `1.7e-9` against the CPU CMFD.
+   - **`ATOME_GPU_COARSE=0`** keeps the coarse solve on the CPU.
+3. **Upscatter on the resident path.** The device sweep repeats Gauss-Seidel passes exactly as the CPU sweep does:
+   - `allow_upscatter` triggers them;
+   - the within-group tolerance is `max(0.25 min(tol, 1e-8), 1e-14)`;
+   - a pass stops at `||rhs - M x|| <= 4 tol ||rhs||` (device residual);
+   - at most 300 passes.
 
-   A grid of 0 is a no-op. The builder's only `unsafe` is the final launch call.
-4. **Subchannel guard.** With `MAX_SHMEM_SUBCHANNELS = 600`, the host refuses a launch the kernel would silently skip.
-5. **Sanitizer mode.** `scripts/gpu_bench --mode sanitize` runs `compute-sanitizer` (`memcheck`, `racecheck`, `synccheck`, `initcheck`) over a shrunken `profile-gpu`.
-6. **Docs.** Proof counts and ranges are corrected: `main_results.typ` now gives `C24`–`C28` for M7b and `C1`–`C18` + `C21`–`C30` overall, and `07_verification.typ` gains the `C29` and `C30` rows. The Faial/VerCors annotations are now described as documentation.
+   `resident_cmfd_unsupported` now refuses only P1 and `2G` coarse groups.
+4. **Wiring.**
+   - `solve_eigen_cmfd_gpu_cached`, `solve_adjoint_cmfd_gpu_cached` and `profile-gpu` take the resident path; `ATOME_GPU_RESIDENT=0` restores the legacy path.
+   - Per-stage synchronizations are removed from the production path.
+   - `profile-gpu` keeps its stage names and labels the resident meanings, so `--compare` lines up with the baseline.
+5. **Launch safety.**
+   - **`C30` (`atome_kernel::launch`) and `CheckedLaunch`:** argument kinds are checked against `KERNEL_SIGS` (44 kernels; a unit test compares the table with the four `.cu` sources), plus slice extents, `int` / `long long` counts and block rules. A grid of 0 is a no-op, and the builder's single `unsafe` is the launch call.
+   - **`CudaRuntime::try_init`** now checks for the driver and NVRTC libraries first (`cuda_libraries_present`), so it returns an error instead of panicking.
+6. **Setup.** Group 0's BSR gets the full structural validation. Groups 1..G must carry the identical pattern (memory comparison) and finite values, which gives the same guarantees without 32 symmetry searches. On the M2 this takes the `spx33g` validation (33 × 41.7 MB) from 0.17–0.25 s to 0.08 s.
+7. **Other.**
+   - Subchannel guard: `MAX_SHMEM_SUBCHANNELS = 600` makes the host refuse such launches.
+   - `scripts/gpu_bench --mode sanitize` runs `compute-sanitizer`.
+   - Docs: proof claims are corrected and the Faial/VerCors annotations are described as documentation.
+8. **No GPU-mode solve reaches the host-driven `solve_single_eigen_gpu` in production.** spx-bench, `m7b`, `m8a` and `m8b` all pass a CMFD config. The configs without one are the CPU oracle snapshot (pinned to `ComputeBackend::Cpu`) and operator builders.
 
 ### 17.3 Verification (macOS, no GPU)
 
-- **Bitwise CPU parity of the resident algorithm.**
-  - `resident_cmfd_host_backend_matches_cpu_cmfd_bitwise` (19-hex full core and 120° sector, `Tri(1)`/`Tri(2)`, forward and adjoint): `k` bits, flux, residual bits, cycle and sweep counts are identical.
-  - A scratch probe ran the full A100 problem (220,560 cells × 33 groups, 43 cycles) three times: `k` bits, flux, cycles and sweeps were identical each time.
-- **The `agg.rs` split is bitwise neutral** (HEAD vs. working tree): the eigen demo (`kinetics.csv` and 4 SVGs) and `spx-bench` at the standard tier (4 CSVs, 12,946 cells) are identical.
-- **Kernels.** `cmfd_resident.cu` compiles with clang's NVPTX backend for `sm_80` and `sm_120` (11 entry points, no local-memory spill), and `kernel_sigs_match_cu_sources` passes.
-- **Kernels emulated on the host.** The same `cmfd_resident.cu` was built as C++ with `-ffp-contract=off` and a small CUDA shim. Independent kernels run serially over (block, thread); the reductions run with one OS thread per CUDA thread and a barrier for each `__syncthreads`. Inputs were tables dumped from a 55,140-cell × 33-group SPX core (`Tri(1) × 10`, block 6).
-  - Cell collapse, node aggregation and coarse-face currents reproduce the CPU restriction bit for bit: forward and adjoint, at two iterate states, 9,190 nodes × 7 fields plus 47,919 face currents.
-  - Fission and prolongation match the CPU formulas bit for bit.
-  - The block reductions match compensated sums to `2e-15`; the max reductions match exactly.
-  - The device build contracts multiply-adds (the NVRTC default), so device results will differ from these in the last bits.
-- **Proofs.** Creusot `Proved (209 files)` (+7, `C30`). Kani: `72/72` in `atome-kernel` (+4) and `2/2` in `atome-data` (`make kani` 2 min 10 s).
-- **Gates.**
-  - `make test-b`: 208 passed, 0 failed, 2 ignored.
-  - Clean: `make clippy`, `make portable-check`, `make cuda-check` (CLI plus `atome-cuda` clippy, and the 10 `atome-cuda` tests with `--features cuda`), `cargo fmt --check` in both workspaces.
-  - The Typst documents compile.
+- **CPU parity and equivalence.**
+  - With its default (CPU) coarse solve, the resident driver is bit-identical to `solve_eigenvalue_cmfd` / `solve_adjoint_cmfd`: on the four test cores, with upscatter too, and at full `spx33g` size in a scratch probe.
+  - With the device coarse algorithm, the mirror agrees to `|dk| <= 8e-14` and flux `<= 6e-12` on the four cores, forward, adjoint and upscatter (`m7b_cmfd`: `resident_cmfd_*`, 3 tests).
+- **Kernel emulation** (`atome-cuda/tests/kernel_emulation.rs`, part of every `cargo test` with a C++ compiler). The embedded `cmfd_resident.cu` is built as C++20 with `-ffp-contract=off`, using a CUDA shim with a 256-thread barrier pool for the reductions and a dispatcher generated from `KERNEL_SIGS`. Bit for bit:
+  - the 7 coarse kernels against `HostCoarseLinAlg` (`n` = 1, 257, 4,097, 140,000);
+  - the 3 reductions against `blocked_dot3` (up to the 512-block grid-stride case);
+  - restriction, fission, prolongation and flat start against the CPU, on restrictions captured from forward and adjoint solves of three cores (2, 3 and 5 groups, sector, `Tri(2)`);
+  - a coverage test: every resident kernel in `KERNEL_SIGS` has an emulation test.
+- **GPU suite** (`atome-cuda/src/gpu_tests.rs`, 6 tests; they skip without a driver, and `ATOME_REQUIRE_GPU=1` turns a skip into a failure):
+  - every coarse primitive, and whole coarse eigensolves (synthetic systems and node systems captured from real solves), bit for bit against the mirror;
+  - the resident backend in lockstep with the CPU backend: restriction and device coarse solve bit for bit, prolongation and deltas to `1e-13`, sweeps to their inner tolerance, on four cores including upscatter, coarse solve on and off, forward and adjoint;
+  - end-to-end solves against the CPU CMFD (five cores, including a grid-stride size, forward and adjoint, plus the public entry point);
+  - fault injection: short buffers, wrong argument kinds, missing arguments, block-size violations, unknown kernels, aliased slots, size mismatches, malformed CSR, NaN and non-fissile inputs.
+- **CPU suites, old (HEAD) vs. new binaries:**
+  - eigen demo and transient demo: identical;
+  - `spx-bench` (standard tier): identical except `adjoint_mismatch_pcm` `1.9e-10 -> 2.0e-9`;
+  - `m7b-bench`: identical except the `SPX-919-33G` CMFD rows (cycles, timings and residual-level `delta_keff_abs` / `flux_l2_rel_diff`); ABBA timings are in item 1 of §17.2.
+- **Proofs.** Creusot `Proved (211 files)` (+9: `C30` launch, `C31` coupling lemmas; the `f64` selector is `cfg(not(creusot))` like the other runtime helpers). Kani `73/73` in `atome-kernel` (+5: four `C30` harnesses and `check_consistent_face_coupling_signs`) and `2/2` in `atome-data`.
+- **Gates.** `make test-b`, `make clippy`, `make portable-check`, `make cuda-check` (`atome-cuda` clippy and tests with `--features cuda`) and `cargo fmt --check` in both workspaces are clean; see the final report for counts.
 
-### 17.4 Pending on the A100 (Colab)
+### 17.4 Measured on the A100 (commit `a23ffad`: resident path with the coarse solve still on the CPU)
+
+| `spx33g` stage (`profile-gpu`) | Baseline | `a23ffad` | Legacy A/B (`ATOME_GPU_RESIDENT=0`) |
+|---|---:|---:|---:|
+| `setup_upload` | 1.72 s | 1.74 s | 1.61 s |
+| `h2d_copy` | 2.44 s | 0.005 s | 2.44 s |
+| `gpu_fine_pcg` | 0.74 s (46 sweeps) | 0.79 s (47 sweeps) | 0.73 s |
+| `d2h_copy` | 1.26 s | 0.12 s (44 restrictions) | 1.25 s |
+| `host_cmfd_coarse` | 42.01 s | **20.57 s** (84 %) | 40.61 s |
+| `other_overhead` | 12.16 s | 1.22 s | 11.94 s |
+| **total** | **60.33 s** | **24.44 s (2.47×)** | 58.60 s |
+| peak VRAM | 2,190 MiB | 3,182 MiB | 2,190 MiB |
+
+- **The prediction held.** The copies, restriction, prolongation and host bookkeeping left the host, and the CPU coarse solve, now 84 % of the time, became the bottleneck. That is the stage this pass removes: C31 cuts its CPU cost, and the device coarse solve takes it off the host. From the M2 measurements (§17.2), `spx33g` should drop to roughly 3–4 s: about 1.7 s of setup, ~0.6 s of sweeps for 35 sweeps, ~0.3 s of coarse solves, and ~1 s of device bookkeeping over fewer cycles.
+- **`report-assets-gpu`:**
+
+  | Tier / suite | Before | `a23ffad` |
+  |---|---:|---:|
+  | standard, total | 484.9 s | 426.0 s |
+  | standard, `m8b` 33G | 58.9 s | 24.4 s |
+  | standard, `m7a` scorecard | 103.4 s | 87.3 s |
+  | standard, eigen demo | 6.8 s | 4.1 s |
+  | fine, total | 718.3 s | 641.3 s |
+  | fine, `m8b` 33G | 58.5 s | 24.4 s |
+  | fine, `m7a` scorecard | 214.3 s | 180.2 s |
+  | fine, eigen demo | 14.3 s | 8.7 s |
+
+  Every printed physics result is unchanged.
+- **Fallbacks.** The run printed "resident CMFD unavailable: spatial_block must be >= 2" for every cell-level CMFD solve: the `m8b` oracle, standard-tier `Conf1` (Hex1, one cell per hexagon), `m8a`, and the `m7b` CMFD-matrix and NEM-revalidation rows. They all ran the legacy path. This pass accepts `spatial_block = 1` as the trivial aggregation (one node per cell). It agrees with the CPU cell-level CMFD to `2e-16` in `k` with the CPU coarse solve and to `7e-14` with the device one (`resident_cmfd_cell_level_matches_cpu_cmfd`), and a cell-level core is in the emulation and GPU tests.
+- **`th_mox_fluid` 29.4 → 58.7 ms, `th_rb_fluid` 8.7 → 13.8 ms.** This is not from the resident path: the legacy A/B run shows the same times. It comes from commit `779714e` (after the baseline), which made the subchannel march more accurate:
+  - sweep cap 1,024 → 4,096;
+  - sodium `T(h)` Newton 12 → 16 iterations at `1e-13`;
+  - a reformulated swirl residual;
+  - a per-level energy-balance correction (an extra block reduction and `T(h)` solve).
+
+  The full `Tier2b TH` solve stays at 0.18 s. `T(h)` restarts from `371 + h / 1280` for every subchannel on every sweep; warm-starting it from the subchannel's current temperature should recover most of the cost (§17.7).
+- **VRAM +992 MiB** (3.2 GiB `profile-gpu`, 4.0 GiB `m8b`; within the 6 GiB budget). It is held by the five resident flux vectors (~0.58 GB) and the per-cell restriction tables (~0.45 GB).
+- **Stale proof counts.** The `m0_m1` line printed `proofs=202+70`: the report counted gitignored `.coma` files and fell back to a constant. It now counts the tracked `proof.json` files (211) and records 75 Kani harnesses.
+
+### 17.5 Pending on the A100 (Colab)
 
 ```sh
-make cuda-verify-oracle                      # GPU vs. the sealed CPU oracle (now on the resident path)
+make cuda-test-gpu                           # GPU suite (now run first by scripts/colab)
+make cuda-verify-oracle                      # GPU vs. the sealed CPU oracle
 scripts/gpu_bench a100 --mode sanitize       # memcheck / racecheck / synccheck / initcheck
 scripts/gpu_bench a100 --mode micro --label pass14 --compare export/gpu_bench/a100/baseline
-ATOME_GPU_RESIDENT=0 scripts/gpu_bench a100 --mode micro --label pass14_legacy   # A/B
+ATOME_GPU_COARSE=0 scripts/gpu_bench a100 --mode micro --label pass14_cpu_coarse   # A/B
+ATOME_GPU_RESIDENT=0 scripts/gpu_bench a100 --mode micro --label pass14_legacy     # A/B
 ```
 
-Expected impact, from the M2 split:
-- **Leaves the host:** the copies, the restriction and prolongation, and the host bookkeeping, about 20 s of the 60 s.
-- **Stays on the host:** the coarse node eigensolve, about 58 % of the host CMFD step on the M2, so roughly 20–25 s on the Colab host.
-- **Result:** `spx33g` should drop to roughly 25–30 s, with the coarse eigensolve as the dominant stage.
+Expected impact, from the CPU measurements and §17.4: 35 sweeps at ~16 ms; about 2,000 coarse BiCGSTAB iterations at ~0.1 ms (three syncs and ten small launches each); a few MB of transfers per cycle; and a shorter setup. That puts `spx33g` at roughly 3–4 s, against 24.4 s at `a23ffad` and 60.3 s at baseline, with setup and device bookkeeping as the main remaining costs. The cell-level solves (`m8b` oracle and standard-tier `Conf1`, `m8a`, `m7b` rows) should no longer print fallback warnings.
 
-### 17.5 Next ROI
+### 17.6 Changes after the A100 run
 
-1. **Coarse node eigensolve** (shared by the CPU and GPU paths). A failed warm-up should fail fast or reshift instead of running 500 BiCGSTAB and 180 GMRES iterations; the three failures plus the cold first call are about 70 % of the coarse time on `spx33g`. If the solve still dominates after that, move the 36,760-node solve to the device (Jacobi / block-Jacobi BiCGSTAB). Both change iterates, so they need a CPU-suite equivalence check like §16.3.
-2. **`th_mox_tdma` local-memory spill** (188 ms): tile the ten per-thread `double[64]` arrays through registers or shared memory (Task 3B).
-3. **`setup_upload`** (1.7 s of host BSR assembly) and PCG tuning (Task 3C).
-4. **Legacy launches.** Migrate the 42 `unsafe` launch sites to `CheckedLaunch`, and move the legacy kernels to 64-bit offsets (`n_cells * n_groups` and `2 * i` are computed in `int`) before M8c batch sizes.
+- **`spatial_block = 1` on the resident path** (trivial aggregation).
+- **The `m0_m1` proof counter** reads the tracked `proof.json` files; the baselines are now 211 Creusot files and 75 Kani harnesses.
+- **A cell-level core** was added to the emulation test (bit for bit) and to the GPU suite (lockstep and end to end).
+
+### 17.7 Next ROI
+
+1. **`2G-CMFD` on the resident path.** It needs restriction kernels for two coarse groups (coarse scattering, spectrum, per-group face currents) and a 2-group coarse solve; today it uses the legacy sweeper (host coarse step, full-flux copies).
+2. **P1 on the GPU.** No device P1 solver exists (the PCG is 2×2 SP3 BSR), so P1 runs on the CPU in GPU mode.
+3. **Setup.** Two costs remain:
+   - **Adjoint transposes.** The adjoint setup builds the transposed BSRs on the host: 1.16 s for `spx33g` on the M2, paid by every `m8b` adjoint. The SP3 within-group blocks are symmetric to round-off (§16.2 checked this to `1e-12`), so a device adjoint could reuse the forward matrices already in VRAM, at the price of round-off-level differences from the exact transpose.
+   - **Uploads.** 1.4 GB of BSR values go up from pageable memory; pinned staging, or assembling the BSR on the device from face and cell data, would cut this.
+4. **Subchannel march `T(h)`.** Warm-start the sodium Newton from the subchannel's current temperature (one or two iterations instead of up to 16 per sweep) to recover the 2× of the `779714e` accuracy fix. It changes TH results at round-off level, so it needs `cuda-verify-oracle` Suite 4.
+5. **`th_mox_tdma` local-memory spill** (188 ms) and the 42 legacy `unsafe` launch sites, plus 64-bit offsets in the legacy kernels before M8c batch sizes.
+6. **VRAM.** The resident work pair could swap with the session sweep buffers (−0.23 GB), and the collapse production table is the same data as the fission production table (−58 MB).

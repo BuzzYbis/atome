@@ -77,6 +77,20 @@ impl GpuDeviceInfo {
     }
 }
 
+/// Whether the dynamically loaded CUDA driver and NVRTC libraries can be found. `cudarc` panics on
+/// first use when a library is missing, so callers check this before touching the driver.
+#[cfg(feature = "cuda")]
+#[must_use]
+#[allow(
+    unsafe_code,
+    reason = "cudarc exposes its library probes as unsafe fns; they only try dlopen candidates"
+)]
+pub fn cuda_libraries_present() -> bool {
+    // SAFETY: both probes only attempt to `dlopen` the library candidates and report success;
+    // they dereference nothing and have no preconditions.
+    unsafe { cudarc::driver::sys::is_culib_present() && cudarc::nvrtc::sys::is_culib_present() }
+}
+
 /// Live `cudarc` driver runtime handle initialized via dynamic loading (`--features cuda`).
 #[cfg(feature = "cuda")]
 #[derive(Clone, Debug)]
@@ -94,6 +108,11 @@ impl CudaRuntime {
     /// # Errors
     /// Returns [`SolverErr::InvalidInput`] if dynamic CUDA initialization or queries fail.
     pub fn try_init(ordinal: usize) -> Result<Self, SolverErr> {
+        if !cuda_libraries_present() {
+            return Err(SolverErr::InvalidInput(
+                "CUDA driver (libcuda) or NVRTC library not found".to_owned(),
+            ));
+        }
         let ctx = cudarc::driver::CudaContext::new(ordinal)
             .map_err(|e| SolverErr::InvalidInput(format!("CUDA init ordinal {ordinal}: {e:?}")))?;
         let (major, minor) = ctx

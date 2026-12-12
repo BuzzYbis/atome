@@ -240,6 +240,9 @@ MAKE_EXTRA=()
 run_cmd make -C "${ROOT_DIR}" release-cuda
 run_cmd make -C "${ROOT_DIR}" core-map "CLI_FEATURES=--no-default-features --features cuda"
 run_cmd make -C "${ROOT_DIR}" cuda-probe
+# GPU test suite first: device kernels against their bit-exact host mirrors, the resident backend in
+# lockstep with the CPU backend, end-to-end solves, fault injection (fails fast on broken kernels).
+run_cmd make -C "${ROOT_DIR}" cuda-test-gpu
 
 ORACLE_STAMP="${ORACLE_DIR}/.atome_oracle_v2_1e12"
 if [[ "${REFRESH_ORACLE}" -eq 1 || ! -f "${ORACLE_DIR}/manifest.json" || ! -f "${ORACLE_STAMP}" ]]; then

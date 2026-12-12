@@ -60,6 +60,10 @@ pub(super) struct AggBuffers {
     old_fine: Vec<f64>,
     new_fine: Vec<f64>,
     coarse_ws: CoarseSolveWorkspace,
+    /// Diagonal of the assembled `1G` node operator (device coarse solve).
+    sys_diag: Vec<f64>,
+    /// Diagonal fission operator `vol chi nsf` of the nodes (device coarse solve).
+    sys_diag_f: Vec<f64>,
 }
 
 /// Aggregation plan and its reusable buffers, owned by the CMFD workspace.
@@ -275,7 +279,9 @@ fn coarse_pattern(n_agg: usize, acc: &[CoarseFaceAcc]) -> Result<CoarseCsr, Solv
 }
 
 impl AggPlan {
-    /// Builds the aggregation of `block` consecutive fine cells into coarse nodes.
+    /// Builds the aggregation of `block` consecutive fine cells into coarse nodes. `block = 1` is the
+    /// trivial aggregation (one node per cell, one fine member per coarse face): the CPU driver keeps
+    /// its own cell-level path for it, the resident driver uses this one (same fixed point).
     fn build(
         mesh: &dyn GeometryEngine,
         fine: &CmfdMeshCache,
@@ -283,8 +289,7 @@ impl AggPlan {
         block: usize,
     ) -> Result<Self, SolverErr> {
         let n_agg = block_aggregate_count(fine.n_cells, block)
-            .filter(|_| block >= 2)
-            .ok_or_else(|| agg_err("spatial_block must be >= 2 and divide the cell count"))?;
+            .ok_or_else(|| agg_err("spatial_block must be >= 1 and divide the cell count"))?;
         let (vol, cen) = node_volumes_centroids(mesh, fine, block, n_agg)?;
         let (acc, cif_ptr, cif_fine) = group_coarse_faces(mesh, fine, (block, n_agg), &cen)?;
         let (indptr, indices, diag_slots) = coarse_pattern(n_agg, &acc)?;
@@ -377,6 +382,8 @@ impl AggState {
             old_fine: vec![0.0_f64; gc * fine.n_cells],
             new_fine: vec![0.0_f64; gc * fine.n_cells],
             coarse_ws: CoarseSolveWorkspace::new(n_agg, gc, nnz, gmres_restart),
+            sys_diag: vec![0.0_f64; n_agg],
+            sys_diag_f: vec![0.0_f64; n_agg],
         };
         Ok(Self { plan, bufs })
     }
@@ -436,6 +443,49 @@ impl AggState {
         b.chi.copy_from_slice(&r.chi);
         b.has_upscatter = false;
         self.bufs.j0.copy_from_slice(&r.j0);
+    }
+
+    /// Fills the diagonal and the diagonal fission operator of the assembled `1G` node operator
+    /// (call after [`assemble_coarse_state`], before [`Self::coarse_system`]).
+    pub(super) fn prepare_coarse_system(&mut self) {
+        let coarse = &self.plan.coarse;
+        let ab = &mut self.bufs;
+        let values = &ab.within_values[0];
+        for (i, (&ds, &vol)) in coarse
+            .diag_slots
+            .iter()
+            .zip(&coarse.cell_volumes)
+            .enumerate()
+        {
+            ab.sys_diag[i] = values[ds];
+            ab.sys_diag_f[i] = vol * ab.bufs.chi[i] * ab.bufs.nu_sig_f[i];
+        }
+    }
+
+    /// The assembled `1G` node problem with the restricted node flux as start.
+    pub(super) fn coarse_system(&self) -> super::coarse_iter::CoarseSystem<'_> {
+        let coarse = &self.plan.coarse;
+        let n = coarse.n_cells;
+        super::coarse_iter::CoarseSystem {
+            n,
+            indptr: &coarse.indptr,
+            indices: &coarse.indices,
+            values: &self.bufs.within_values[0],
+            diag: &self.bufs.sys_diag,
+            diag_f: &self.bufs.sys_diag_f,
+            phi_init: &self.bufs.bufs.phi_c_raw[..n],
+        }
+    }
+
+    /// Stores a node flux solved outside the CPU coarse solve (device) as the coarse solution.
+    pub(super) fn store_coarse_solution(&mut self, phi: &[f64]) {
+        let n = self.plan.coarse.n_cells;
+        self.bufs.coarse_ws.c_phi[..n].copy_from_slice(&phi[..n]);
+    }
+
+    /// Node count.
+    pub(super) fn n_nodes(&self) -> usize {
+        self.plan.coarse.n_cells
     }
 
     /// `(restricted node flux, node flux of the last coarse solve)` (`1G`).
@@ -611,12 +661,21 @@ pub(super) fn coarse_solve_state(
     state: &mut AggState,
     group_map: &CoarseGroupMap,
     cmfd_cfg: &CmfdConfig,
-    (coarse_tol, coarse_max_outer): (f64, usize),
+    sched: (f64, usize),
     k: f64,
 ) -> Option<f64> {
+    assemble_coarse_state(state, group_map, cmfd_cfg);
+    solve_assembled_state(state, group_map, cmfd_cfg, sched, k)
+}
+
+/// Assembles the node operators of every coarse group from the restricted state.
+pub(super) fn assemble_coarse_state(
+    state: &mut AggState,
+    group_map: &CoarseGroupMap,
+    cmfd_cfg: &CmfdConfig,
+) {
     let AggState { plan, bufs: ab } = state;
     let gc = group_map.n_coarse;
-    let n_agg = plan.coarse.n_cells;
     for c in 0..gc {
         assemble_coarse_group_within_into(
             &plan.coarse,
@@ -632,6 +691,19 @@ pub(super) fn coarse_solve_state(
             None,
         );
     }
+}
+
+/// CPU eigensolve of the assembled node problem (see [`coarse_solve_state`]).
+pub(super) fn solve_assembled_state(
+    state: &mut AggState,
+    group_map: &CoarseGroupMap,
+    cmfd_cfg: &CmfdConfig,
+    (coarse_tol, coarse_max_outer): (f64, usize),
+    k: f64,
+) -> Option<f64> {
+    let AggState { plan, bufs: ab } = state;
+    let gc = group_map.n_coarse;
+    let n_agg = plan.coarse.n_cells;
     let view = CoarseOpView {
         n_cells: n_agg,
         n_coarse: gc,

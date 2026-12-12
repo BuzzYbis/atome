@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_upwind_coupling_consistent": { "prover": "z3", "time": 0.008 }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_standard_coupling_nonnegative": {
+        "prover": "alt-ergo",
+        "time": 0.02
+      }
+    }
+  }
+}

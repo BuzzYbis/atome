@@ -201,6 +201,8 @@ pub fn canonicalize_flux_sign(op: &MultiGroupOperator, phi: &mut [f64]) {
 /// `6 GiB` M8b VRAM gate so 33G `Tri(1) x 40L` stays resident without per-group `PCIe` streaming),
 /// falling back to single-group streaming only on even larger extreme grids.
 #[cfg(feature = "cuda")]
+pub(crate) mod coarse;
+#[cfg(feature = "cuda")]
 mod resident;
 
 /// Whether eigensolves try the device-resident CMFD path first (`ATOME_GPU_RESIDENT=0` disables it
@@ -209,6 +211,14 @@ mod resident;
 #[must_use]
 pub fn gpu_resident_cmfd_enabled() -> bool {
     std::env::var("ATOME_GPU_RESIDENT").map_or(true, |v| v.trim() != "0")
+}
+
+/// Whether the resident path solves the coarse node problems on the device (`ATOME_GPU_COARSE=0`
+/// keeps them on the CPU, for A/B comparisons).
+#[cfg(feature = "cuda")]
+#[must_use]
+pub fn gpu_device_coarse_enabled() -> bool {
+    std::env::var("ATOME_GPU_COARSE").map_or(true, |v| v.trim() != "0")
 }
 
 /// Reports a resident-path failure before the solve falls back to the host-coarse sweeper path.
@@ -467,7 +477,7 @@ impl CachedBsrOperator {
         adjoint: bool,
     ) -> Result<Self, SolverErr> {
         let ng = op.n_groups;
-        let mut group_bsrs = Vec::with_capacity(ng);
+        let mut group_bsrs: Vec<&atome_data::Bsr2x2MatrixF64> = Vec::with_capacity(ng);
         for g in 0..ng {
             let bsr = if adjoint {
                 op.within_group_sp3_bsr_transpose(g)?
@@ -475,7 +485,29 @@ impl CachedBsrOperator {
                 op.within_group_sp3_bsr(g)
             }
             .ok_or_else(|| SolverErr::InvalidInput(format!("group {g} missing SP3 BSR matrix")))?;
-            bsr.validate("CachedBsrOperator::from_multigroup")?;
+            match group_bsrs.first() {
+                // Group 0 gets the full structural validation (symmetric pattern with diagonal).
+                None => bsr.validate("CachedBsrOperator::from_multigroup")?,
+                // Every other group must carry the identical pattern (so it is valid too, and the
+                // device may apply group 0's row pointer / column indices to its values) and
+                // finite values; this replaces 32 redundant symmetry searches on 33 groups.
+                Some(b0) => {
+                    if bsr.n_cells != b0.n_cells
+                        || bsr.indptr != b0.indptr
+                        || bsr.indices != b0.indices
+                        || bsr.blocks.len() != bsr.indices.len()
+                    {
+                        return Err(SolverErr::InvalidInput(format!(
+                            "group {g} BSR pattern differs from group 0"
+                        )));
+                    }
+                    if bsr.blocks.as_flattened().iter().any(|v| !v.is_finite()) {
+                        return Err(SolverErr::InvalidInput(format!(
+                            "group {g} BSR contains a non-finite block entry"
+                        )));
+                    }
+                }
+            }
             group_bsrs.push(bsr);
         }
         let n_cells = op.n_cells;
@@ -2176,6 +2208,7 @@ impl<'a> GpuSp3Solver<'a> {
                         bytes_moved: stats.bytes_moved,
                         peak_vram_mib: crate::gpu_bench::sample_used_vram_mib(self.rt),
                         resident: true,
+                        device_coarse_s: s(stats.coarse_ns),
                     });
                 }
                 Err(e) => warn_resident_fallback("profiled forward", &e),
@@ -2210,6 +2243,7 @@ impl<'a> GpuSp3Solver<'a> {
             bytes_moved: sweeper.bytes_moved(),
             peak_vram_mib: crate::gpu_bench::sample_used_vram_mib(self.rt),
             resident: false,
+            device_coarse_s: 0.0,
         })
     }
 

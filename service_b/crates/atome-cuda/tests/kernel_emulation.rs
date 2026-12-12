@@ -1,0 +1,1432 @@
+//! Host emulation of the device-resident CUDA kernels (`kernels/cmfd_resident.cu`), checked bit for
+//! bit against their Rust mirrors on any machine with a C++ compiler (no GPU needed).
+//!
+//! The embedded kernel source (`CMFD_RESIDENT_KERNEL_SRC`) is compiled as C++20 with
+//! `-ffp-contract=off` (the device module is compiled with `--fmad=false`) and a small CUDA shim:
+//! thread-independent kernels run serially over `(block, thread)`, kernels with `__syncthreads`
+//! run on a 256-thread pool with a `std::barrier` per block. The kernel dispatcher is generated
+//! from [`atome_cuda::KERNEL_SIGS`], so a signature drift breaks the build of the emulator.
+//!
+//! Checked bit for bit: the restriction kernels against the CPU restriction captured from real
+//! CMFD solves (forward and adjoint), fission against `MultiGroupOperator::apply_f(_transpose)`,
+//! prolongation and flat start against their formulas, every coarse-solver primitive against
+//! `HostCoarseLinAlg`, and the three block reductions against the device-order mirror
+//! `blocked_dot3`. Without a C++ compiler the tests print a skip line (`ATOME_REQUIRE_CXX=1`
+//! turns that into a failure).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stderr,
+    clippy::too_many_lines,
+    clippy::panic,
+    reason = "emulation test fixtures unwrap, compare exact bits and log the checks made"
+)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+
+use atome_cuda::{CMFD_RESIDENT_KERNEL_SRC, KERNEL_SIGS, ParamKind};
+use atome_data::{CsrMatrixF64, EigenTol, MacroXsField, SolverErr};
+use atome_kernel::cast::{usize_to_f64, usize_to_u32};
+use atome_mesh::{
+    BoundaryCond, Hex2dMesh, HexSubdivision, HexZMesh, hex_ring_coords, hex_sector120_coords,
+};
+use atome_neutronics::{
+    CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSlot,
+    CoarseSystem, EigenConfig, EigenSolverKind, FvmNeutronicsSolver, HostCoarseLinAlg,
+    HostResidentBackend, HostRestrict, MultiGroupOperator, NeutronicsOperator, PrecondKind,
+    ResidentCmfdBackend, ResidentTables, TransportMode, blocked_dot3, coarse_reduce_grid,
+    solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_resident,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Emulator: C++ build of the kernel source + a script runner
+// ---------------------------------------------------------------------------------------------
+
+const SHIM: &str = r#"
+#include <math.h>
+#include <barrier>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct Dim3 { unsigned x, y, z; };
+thread_local Dim3 threadIdx;
+thread_local Dim3 blockIdx;
+static Dim3 blockDim;
+static Dim3 gridDim;
+static std::barrier<>* g_bar = nullptr;
+
+#define __global__
+#define __restrict__
+#define __shared__ static
+#define __syncthreads() (g_bar->arrive_and_wait())
+
+#include "cmfd_resident.cu"
+
+template <class F> static void launch_serial(unsigned grid, unsigned block, F f) {
+    gridDim = {grid, 1, 1};
+    blockDim = {block, 1, 1};
+    for (unsigned b = 0; b < grid; ++b) {
+        blockIdx = {b, 0, 0};
+        for (unsigned t = 0; t < block; ++t) {
+            threadIdx = {t, 0, 0};
+            f();
+        }
+    }
+}
+
+// One OS thread per CUDA thread of a block, reused across blocks; __syncthreads is a barrier.
+template <class F> static void launch_pool(unsigned grid, unsigned block, F f) {
+    gridDim = {grid, 1, 1};
+    blockDim = {block, 1, 1};
+    std::barrier<> bar(static_cast<std::ptrdiff_t>(block));
+    std::barrier<> start(static_cast<std::ptrdiff_t>(block) + 1);
+    std::barrier<> done(static_cast<std::ptrdiff_t>(block) + 1);
+    g_bar = &bar;
+    unsigned cur = 0;
+    bool quit = false;
+    std::vector<std::thread> ts;
+    for (unsigned t = 0; t < block; ++t) {
+        ts.emplace_back([&, t] {
+            threadIdx = {t, 0, 0};
+            for (;;) {
+                start.arrive_and_wait();
+                if (quit) return;
+                blockIdx = {cur, 0, 0};
+                f();
+                done.arrive_and_wait();
+            }
+        });
+    }
+    for (unsigned b = 0; b < grid; ++b) {
+        cur = b;
+        start.arrive_and_wait();
+        done.arrive_and_wait();
+    }
+    quit = true;
+    start.arrive_and_wait();
+    for (auto& th : ts) th.join();
+    g_bar = nullptr;
+}
+
+struct Arg { int32_t i = 0; long long l = 0; double d = 0.0; void* p = nullptr; };
+struct Buf { std::vector<double> f; std::vector<int32_t> i; bool is_i = false; };
+static std::vector<Buf> bufs;
+
+static void dispatch(const std::string& name, unsigned grid, unsigned block, const std::vector<Arg>& a);
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    std::ifstream script(argv[1]);
+    std::string line;
+    while (std::getline(script, line)) {
+        std::istringstream in(line);
+        std::string op;
+        in >> op;
+        if (op == "buf") {
+            size_t id, n; std::string ty, path;
+            in >> id >> ty >> n >> path;
+            if (bufs.size() <= id) bufs.resize(id + 1);
+            Buf& b = bufs[id];
+            b.is_i = (ty == "i");
+            if (b.is_i) b.i.assign(n, 0); else b.f.assign(n, 0.0);
+            if (path != "-") {
+                std::ifstream f(path, std::ios::binary);
+                if (b.is_i) f.read(reinterpret_cast<char*>(b.i.data()), static_cast<std::streamsize>(n * 4));
+                else f.read(reinterpret_cast<char*>(b.f.data()), static_cast<std::streamsize>(n * 8));
+                if (!f) { fprintf(stderr, "short buffer file %s\n", path.c_str()); return 3; }
+            }
+        } else if (op == "launch") {
+            std::string name; unsigned grid, block;
+            in >> name >> grid >> block;
+            std::vector<Arg> args;
+            std::string tok;
+            while (in >> tok) {
+                Arg a;
+                char k = tok[0];
+                std::string v = tok.substr(1);
+                if (k == 'i') a.i = static_cast<int32_t>(std::stol(v));
+                else if (k == 'l') a.l = std::stoll(v);
+                else if (k == 'd') { uint64_t bits = std::stoull(v, nullptr, 16); std::memcpy(&a.d, &bits, 8); }
+                else if (k == 'b') {
+                    Buf& b = bufs[std::stoul(v)];
+                    a.p = b.is_i ? static_cast<void*>(b.i.data()) : static_cast<void*>(b.f.data());
+                }
+                args.push_back(a);
+            }
+            dispatch(name, grid, block, args);
+        } else if (op == "dump") {
+            size_t id; std::string path;
+            in >> id >> path;
+            std::ofstream f(path, std::ios::binary);
+            const Buf& b = bufs[id];
+            f.write(reinterpret_cast<const char*>(b.f.data()), static_cast<std::streamsize>(b.f.size() * 8));
+        }
+    }
+    return 0;
+}
+"#;
+
+/// C++ expression of argument `k` of kind `kind`.
+fn cxx_arg(kind: ParamKind, k: usize) -> String {
+    match kind {
+        ParamKind::I32 => format!("a[{k}].i"),
+        ParamKind::I64 => format!("a[{k}].l"),
+        ParamKind::F64 => format!("a[{k}].d"),
+        ParamKind::ConstI32 => format!("static_cast<const int*>(a[{k}].p)"),
+        ParamKind::MutI32 => format!("static_cast<int*>(a[{k}].p)"),
+        ParamKind::ConstF64 => format!("static_cast<const double*>(a[{k}].p)"),
+        ParamKind::MutF64 => format!("static_cast<double*>(a[{k}].p)"),
+        other => panic!("kind {other:?} is not used by the resident kernels"),
+    }
+}
+
+/// Body of the kernel `name` in `src` (from its signature to the matching brace).
+fn kernel_body<'s>(src: &'s str, name: &str) -> &'s str {
+    let start = src
+        .find(&format!("void {name}("))
+        .unwrap_or_else(|| panic!("kernel {name} not in the source"));
+    let open = start + src[start..].find('{').unwrap();
+    let mut depth = 0_i32;
+    for (off, ch) in src[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[open..=open + off];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated kernel {name}");
+}
+
+/// Generated dispatcher over every `cmfd_resident` kernel of `KERNEL_SIGS`.
+fn dispatcher() -> String {
+    let mut out = String::from(
+        "static void dispatch(const std::string& name, unsigned grid, unsigned block, const std::vector<Arg>& a) {\n",
+    );
+    for sig in KERNEL_SIGS.iter().filter(|s| s.module == "cmfd_resident") {
+        let args: Vec<String> = sig
+            .params
+            .iter()
+            .enumerate()
+            .map(|(k, &kind)| cxx_arg(kind, k))
+            .collect();
+        let launcher = if kernel_body(CMFD_RESIDENT_KERNEL_SRC, sig.name).contains("__syncthreads")
+        {
+            "launch_pool"
+        } else {
+            "launch_serial"
+        };
+        writeln!(
+            out,
+            "    if (name == \"{n}\") {{ if (a.size() != {c}) {{ fprintf(stderr, \"{n}: argc\\n\"); exit(4); }} \
+             {launcher}(grid, block, [&] {{ {n}({args}); }}); return; }}",
+            n = sig.name,
+            c = sig.params.len(),
+            args = args.join(", ")
+        )
+        .unwrap();
+    }
+    out.push_str("    fprintf(stderr, \"unknown kernel %s\\n\", name.c_str());\n    exit(5);\n}\n");
+    out
+}
+
+struct Emu {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+fn find_cxx() -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(c) = std::env::var("CXX") {
+        candidates.push(c);
+    }
+    candidates.extend(
+        [
+            "/opt/homebrew/opt/llvm/bin/clang++",
+            "clang++",
+            "c++",
+            "g++",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned()),
+    );
+    candidates.into_iter().find(|c| {
+        Command::new(c)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+fn emulator() -> Option<&'static Emu> {
+    static EMU: OnceLock<Option<Emu>> = OnceLock::new();
+    EMU.get_or_init(|| {
+        let require = std::env::var("ATOME_REQUIRE_CXX").is_ok_and(|v| v.trim() == "1");
+        let Some(cxx) = find_cxx() else {
+            assert!(
+                !require,
+                "ATOME_REQUIRE_CXX=1 but no C++ compiler was found"
+            );
+            eprintln!("[emu] skipped: no C++ compiler");
+            return None;
+        };
+        let dir = std::env::temp_dir().join(format!("atome_kernel_emu_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cmfd_resident.cu"), CMFD_RESIDENT_KERNEL_SRC).unwrap();
+        let src = format!("{SHIM}\n{}", dispatcher());
+        std::fs::write(dir.join("emu.cpp"), src).unwrap();
+        let exe = dir.join("emu");
+        let mut cmd = Command::new(&cxx);
+        cmd.args([
+            "-std=c++20",
+            "-O2",
+            "-ffp-contract=off",
+            "-pthread",
+            "-x",
+            "c++",
+        ])
+        .arg(dir.join("emu.cpp"))
+        .arg("-I")
+        .arg(&dir)
+        .arg("-o")
+        .arg(&exe);
+        if cxx.contains("/opt/homebrew/opt/llvm") {
+            cmd.args([
+                "-L/opt/homebrew/opt/llvm/lib/c++",
+                "-Wl,-rpath,/opt/homebrew/opt/llvm/lib/c++",
+            ]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "emulator build failed with {cxx}:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        eprintln!("[emu] kernels built with {cxx}");
+        Some(Emu { dir, exe })
+    })
+    .as_ref()
+}
+
+/// A kernel argument of the script.
+#[derive(Clone, Copy)]
+enum Arg {
+    I(i32),
+    L(i64),
+    D(f64),
+    B(usize),
+}
+
+/// A script of buffer uploads, kernel launches and dumps for the emulator.
+struct Script {
+    name: String,
+    lines: Vec<String>,
+    bufs: usize,
+    dumps: Vec<(String, PathBuf)>,
+}
+
+impl Script {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            lines: Vec::new(),
+            bufs: 0,
+            dumps: Vec::new(),
+        }
+    }
+
+    fn path(&self, emu: &Emu, what: &str) -> PathBuf {
+        emu.dir.join(format!("{}_{what}.bin", self.name))
+    }
+
+    fn f64s(&mut self, emu: &Emu, v: &[f64]) -> usize {
+        let id = self.bufs;
+        self.bufs += 1;
+        let p = self.path(emu, &format!("buf{id}"));
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(&p, bytes).unwrap();
+        self.lines
+            .push(format!("buf {id} f {} {}", v.len(), p.display()));
+        id
+    }
+
+    fn i32s(&mut self, emu: &Emu, v: &[i32]) -> usize {
+        let id = self.bufs;
+        self.bufs += 1;
+        let p = self.path(emu, &format!("buf{id}"));
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(&p, bytes).unwrap();
+        self.lines
+            .push(format!("buf {id} i {} {}", v.len(), p.display()));
+        id
+    }
+
+    fn zeros(&mut self, n: usize) -> usize {
+        let id = self.bufs;
+        self.bufs += 1;
+        self.lines.push(format!("buf {id} f {} -", n.max(1)));
+        id
+    }
+
+    fn launch(&mut self, name: &str, grid: usize, block: usize, args: &[Arg]) {
+        let mut l = format!("launch {name} {grid} {block}");
+        for a in args {
+            match a {
+                Arg::I(v) => write!(l, " i{v}").unwrap(),
+                Arg::L(v) => write!(l, " l{v}").unwrap(),
+                Arg::D(v) => write!(l, " d{:x}", v.to_bits()).unwrap(),
+                Arg::B(id) => write!(l, " b{id}").unwrap(),
+            }
+        }
+        self.lines.push(l);
+    }
+
+    fn dump(&mut self, emu: &Emu, key: &str, id: usize) {
+        let p = self.path(emu, &format!("dump_{key}"));
+        self.lines.push(format!("dump {id} {}", p.display()));
+        self.dumps.push((key.to_owned(), p));
+    }
+
+    fn run(self, emu: &Emu) -> HashMap<String, Vec<f64>> {
+        let sp = emu.dir.join(format!("{}.script", self.name));
+        std::fs::write(&sp, self.lines.join("\n") + "\n").unwrap();
+        let out = Command::new(&emu.exe).arg(&sp).output().unwrap();
+        assert!(
+            out.status.success(),
+            "emulator run {} failed:\n{}",
+            self.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.dumps
+            .into_iter()
+            .map(|(k, p)| {
+                let bytes = std::fs::read(&p).unwrap();
+                let v = bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| f64::from_le_bytes(*c))
+                    .collect();
+                (k, v)
+            })
+            .collect()
+    }
+}
+
+fn grid(n: usize) -> usize {
+    n.div_ceil(256).max(1)
+}
+
+fn i32_of(n: usize) -> i32 {
+    i32::try_from(n).unwrap()
+}
+
+fn i64_of(n: usize) -> i64 {
+    i64::try_from(n).unwrap()
+}
+
+fn assert_bits(what: &str, got: &[f64], want: &[f64]) {
+    assert_eq!(got.len(), want.len(), "{what}: length");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            g.to_bits() == w.to_bits(),
+            "{what}[{i}]: emulated {g:e} vs mirror {w:e}"
+        );
+    }
+}
+
+/// Sum of the first `3 g` partials in block order.
+fn sum_partials3(p: &[f64], n: usize) -> [f64; 3] {
+    let g = coarse_reduce_grid(n);
+    let mut s = [0.0_f64; 3];
+    for b in 0..g {
+        s[0] += p[3 * b];
+        s[1] += p[3 * b + 1];
+        s[2] += p[3 * b + 2];
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        f64::from(u32::try_from(self.0 >> 40).unwrap()) / 16_777_216.0
+    }
+}
+
+/// `(indptr, indices, values, diag, diag_f, phi)` of a 5-point M-matrix on `n` nodes.
+type Synth = (Vec<u32>, Vec<u32>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+
+fn synthetic(n: usize, seed: u64) -> Synth {
+    let mut rng = Lcg(seed);
+    let mut m = 1_usize;
+    while m * m < n {
+        m += 1;
+    }
+    let (mut ptr, mut idx, mut val, mut diag) = (vec![0_u32], vec![], vec![], vec![]);
+    for i in 0..n {
+        let cols: Vec<usize> = [
+            i.checked_sub(m),
+            i.checked_sub(1),
+            Some(i),
+            Some(i + 1),
+            Some(i + m),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&c| c < n)
+        .collect();
+        let (mut off, mut ds) = (0.0_f64, 0);
+        for &c in &cols {
+            idx.push(usize_to_u32(c).unwrap());
+            if c == i {
+                ds = val.len();
+                val.push(0.0);
+            } else {
+                let v = -(0.5 + rng.next());
+                off += v.abs();
+                val.push(v);
+            }
+        }
+        let d = off + 0.05 + 0.3 * rng.next();
+        val[ds] = d;
+        diag.push(d);
+        ptr.push(usize_to_u32(val.len()).unwrap());
+    }
+    let df = (0..n)
+        .map(|i| {
+            if i % 7 == 3 {
+                0.0
+            } else {
+                0.1 + 0.4 * rng.next()
+            }
+        })
+        .collect();
+    let phi = (0..n).map(|_| 0.5 + rng.next()).collect();
+    (ptr, idx, val, diag, df, phi)
+}
+
+fn dense_to_csr(ng: usize, dense: &[f64]) -> CsrMatrixF64 {
+    let (mut indptr, mut indices, mut values) = (vec![0_u32], vec![], vec![]);
+    for r in 0..ng {
+        for c in 0..ng {
+            let v = dense[r * ng + c];
+            if v != 0.0 {
+                indices.push(usize_to_u32(c).unwrap());
+                values.push(v);
+            }
+        }
+        indptr.push(usize_to_u32(indices.len()).unwrap());
+    }
+    let n = usize_to_u32(ng).unwrap();
+    CsrMatrixF64 {
+        n_rows: n,
+        n_cols: n,
+        indptr,
+        indices,
+        values,
+    }
+}
+
+fn build_xs(regions: &[usize], ng: usize) -> MacroXsField {
+    let nc = regions.len();
+    let mut xs = MacroXsField {
+        n_cells: nc,
+        n_groups: ng,
+        delayed_groups: 1,
+        sig_t: vec![],
+        sig_tr: vec![],
+        sig_t2: vec![],
+        d0: vec![],
+        d2: vec![],
+        sig_a: vec![],
+        nu_sig_f: vec![],
+        kappa_prompt_sig_f: vec![],
+        kappa_decay_sig_f: vec![],
+        chi: vec![],
+        chi_p: vec![],
+        chi_d: vec![],
+        beta_i: vec![],
+        inv_vel: vec![],
+        sig_s0_cells: vec![],
+    };
+    let raw: Vec<f64> = (0..ng)
+        .map(|g| 0.5_f64.powi(i32::try_from(g).unwrap()))
+        .collect();
+    let total: f64 = raw.iter().sum();
+    for &reg in regions {
+        let mut dense = vec![0.0_f64; ng * ng];
+        for g in 0..ng {
+            let gf = usize_to_f64(g);
+            let (st, sa, nsf) = match reg {
+                0 => (0.18 + 0.03 * gf, 0.008 + 0.005 * gf, 0.014 + 0.004 * gf),
+                1 => (0.20 + 0.04 * gf, 0.006 + 0.006 * gf, 0.0025 + 0.0004 * gf),
+                _ => (0.17 + 0.035 * gf, 0.002 + 0.001 * gf, 0.0),
+            };
+            let down = if g + 1 < ng { 0.02 } else { 0.0 };
+            dense[g * ng + g] = st - sa - down;
+            if g + 1 < ng {
+                dense[(g + 1) * ng + g] = down;
+            }
+            let c = if reg == 2 { 0.0 } else { raw[g] / total };
+            xs.sig_t.push(st);
+            xs.sig_tr.push(st);
+            xs.sig_t2.push(st);
+            xs.d0.push(1.0 / (3.0 * st));
+            xs.d2.push(9.0 / (35.0 * st));
+            xs.sig_a.push(sa);
+            xs.nu_sig_f.push(nsf);
+            xs.chi.push(c);
+            xs.chi_p.push(c);
+            xs.chi_d.push(c);
+            xs.kappa_prompt_sig_f.push(1.0e-12);
+            xs.kappa_decay_sig_f.push(1.0e-13);
+            xs.inv_vel.push(5.0e-9);
+        }
+        xs.beta_i.push(0.0037);
+        xs.sig_s0_cells.push(dense_to_csr(ng, &dense));
+    }
+    xs
+}
+
+fn eigen_cfg() -> EigenConfig {
+    EigenConfig {
+        solver: EigenSolverKind::Wielandt,
+        precond: PrecondKind::BlockJacobi,
+        ..Default::default()
+    }
+}
+
+fn tol() -> EigenTol {
+    EigenTol {
+        k_tol: 1.0e-11,
+        flux_tol: 1.0e-10,
+        fiss_tol: 1.0e-10,
+        inner_floor: 1.0e-12,
+    }
+}
+
+fn core(
+    sector: bool,
+    rings: usize,
+    k_sub: usize,
+    nz: usize,
+    ng: usize,
+) -> (HexZMesh, MacroXsField, MultiGroupOperator, CmfdConfig) {
+    let coords = if sector {
+        hex_sector120_coords(rings)
+    } else {
+        hex_ring_coords(rings)
+    };
+    let cph = 6 * k_sub * k_sub;
+    let reg_2d: Vec<usize> = coords
+        .iter()
+        .map(|c| {
+            let ring =
+                c.q.unsigned_abs()
+                    .max(c.r.unsigned_abs())
+                    .max((c.q + c.r).unsigned_abs());
+            usize::from(usize::try_from(ring).unwrap() == rings)
+        })
+        .collect();
+    let z: Vec<f64> = (0..=nz)
+        .map(|k| 100.0 * usize_to_f64(k) / usize_to_f64(nz))
+        .collect();
+    let mut reg_3d = Vec::new();
+    for iz in 0..nz {
+        for &r in &reg_2d {
+            reg_3d.extend(std::iter::repeat_n(
+                if iz == 0 || iz + 1 == nz { 2 } else { r },
+                cph,
+            ));
+        }
+    }
+    let mut base = Hex2dMesh::new(
+        &coords,
+        &reg_2d,
+        17.90,
+        HexSubdivision::Tri(k_sub),
+        None,
+        BoundaryCond::Albedo(vec![0.0; ng]),
+    )
+    .unwrap();
+    if sector {
+        base.apply_sector120_symmetry_bcs(rings, ng).unwrap();
+    }
+    let mesh = HexZMesh::new(
+        base,
+        z,
+        Some(reg_3d.clone()),
+        BoundaryCond::Albedo(vec![0.0; ng]),
+    )
+    .unwrap();
+    let xs = build_xs(&reg_3d, ng);
+    let op = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg())
+        .assemble_system(&mesh, &xs)
+        .unwrap();
+    let cfg = CmfdConfig {
+        spatial_block: cph,
+        ..Default::default()
+    };
+    (mesh, xs, op, cfg)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coarse-solver kernels against `HostCoarseLinAlg`
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn emulated_coarse_kernels_match_host_mirror_bitwise() {
+    use CoarseSlot::{P, Phi, PhiT, Q, QT, R, R0, S, T, V, Y, Z};
+    let Some(emu) = emulator() else {
+        return;
+    };
+    for (case, &n) in [1_usize, 257, 4_097, 140_000].iter().enumerate() {
+        let (ptr, idx, val, diag, df, phi) = synthetic(n, 31 + u64::try_from(case).unwrap());
+        let nnz = idx.len();
+        let mut host = HostCoarseLinAlg::new();
+        host.load(&CoarseSystem {
+            n,
+            indptr: &ptr,
+            indices: &idx,
+            values: &val,
+            diag: &diag,
+            diag_f: &df,
+            phi_init: &phi,
+        })
+        .unwrap();
+        let mut sc = Script::new(&format!("coarse_n{n}"));
+        let ptr_i: Vec<i32> = ptr.iter().map(|&v| i32::try_from(v).unwrap()).collect();
+        let idx_i: Vec<i32> = idx.iter().map(|&v| i32::try_from(v).unwrap()).collect();
+        let b_ptr = sc.i32s(emu, &ptr_i);
+        let b_idx = sc.i32s(emu, &idx_i);
+        let b_val = sc.f64s(emu, &val);
+        let b_diag = sc.f64s(emu, &diag);
+        let b_df = sc.f64s(emu, &df);
+        let mut slot = [0_usize; CoarseSlot::COUNT];
+        for (k, s) in slot.iter_mut().enumerate() {
+            *s = if k == Phi.index() {
+                sc.f64s(emu, &phi)
+            } else {
+                sc.zeros(n)
+            };
+        }
+        let part = sc.zeros(3 * 512);
+        let s = |x: CoarseSlot| Arg::B(slot[x.index()]);
+        let (ni, nl, g) = (i32_of(n), i64_of(n), grid(n));
+        let rg = coarse_reduce_grid(n);
+        let mut dots: Vec<(&str, [f64; 3])> = Vec::new();
+        // apply_f, spmv, spmv shifted
+        sc.launch(
+            "coarse_diag_mul_f64",
+            g,
+            256,
+            &[Arg::I(ni), Arg::B(b_df), s(Phi), s(Q)],
+        );
+        host.apply_f(Phi, Q).unwrap();
+        for (inv_ks, y) in [(0.0, V), (0.37, T)] {
+            sc.launch(
+                "coarse_spmv_f64",
+                g,
+                256,
+                &[
+                    Arg::I(ni),
+                    Arg::B(b_ptr),
+                    Arg::B(b_idx),
+                    Arg::B(b_val),
+                    Arg::B(b_df),
+                    Arg::D(inv_ks),
+                    s(Phi),
+                    s(y),
+                ],
+            );
+            host.spmv(inv_ks, Phi, y).unwrap();
+        }
+        for (a, x, b, y, out) in [(1.0, V, -1.3, Q, R), (0.5, Q, 0.25, Q, S)] {
+            sc.launch(
+                "coarse_axpby_f64",
+                g,
+                256,
+                &[Arg::I(ni), Arg::D(a), s(x), Arg::D(b), s(y), s(out)],
+            );
+            host.axpby(a, x, b, y, out).unwrap();
+        }
+        for (inv_ks, z) in [(0.0, Y), (0.9, Z)] {
+            sc.launch(
+                "coarse_jacobi_f64",
+                g,
+                256,
+                &[
+                    Arg::I(ni),
+                    Arg::B(b_diag),
+                    Arg::B(b_df),
+                    Arg::D(inv_ks),
+                    s(R),
+                    s(z),
+                ],
+            );
+            host.jacobi(inv_ks, R, z).unwrap();
+        }
+        for (alpha, src, dst) in [(1.0, R, R0), (-0.25, R, P)] {
+            sc.launch(
+                "cmfd_scale_copy_f64",
+                g,
+                256,
+                &[Arg::L(nl), Arg::D(alpha), s(src), s(dst)],
+            );
+            host.scale_copy(alpha, src, dst).unwrap();
+        }
+        sc.launch(
+            "coarse_axpy_f64",
+            g,
+            256,
+            &[Arg::I(ni), Arg::D(0.6), s(Y), s(P)],
+        );
+        host.axpy(0.6, Y, P).unwrap();
+        for (k, (a, b)) in [(R, R0), (V, T), (Phi, Phi)].into_iter().enumerate() {
+            sc.launch(
+                "cmfd_dot3_partials_f64",
+                rg,
+                256,
+                &[Arg::L(nl), s(a), s(b), Arg::B(part)],
+            );
+            sc.dump(emu, &format!("dot{k}"), part);
+            dots.push(("dot", host.dot3(a, b).unwrap()));
+        }
+        sc.launch(
+            "coarse_bicg_xr_f64",
+            g,
+            256,
+            &[
+                Arg::I(ni),
+                Arg::D(0.3),
+                Arg::D(-0.7),
+                s(Y),
+                s(Z),
+                s(S),
+                s(T),
+                s(PhiT),
+                s(R),
+            ],
+        );
+        host.bicg_xr(0.3, -0.7).unwrap();
+        sc.launch(
+            "coarse_bicg_p_f64",
+            g,
+            256,
+            &[Arg::I(ni), Arg::D(1.1), Arg::D(0.2), s(R), s(V), s(P)],
+        );
+        host.bicg_p(1.1, 0.2).unwrap();
+        sc.launch("cmfd_scale_f64", g, 256, &[Arg::L(nl), Arg::D(3.0), s(Q)]);
+        host.scale(3.0, Q).unwrap();
+        sc.launch(
+            "cmfd_scale_copy_f64",
+            g,
+            256,
+            &[Arg::L(nl), Arg::D(2.0), s(Q), s(QT)],
+        );
+        host.scale_copy(2.0, Q, QT).unwrap();
+        for (k, slot_id) in slot.iter().enumerate() {
+            sc.dump(emu, &format!("slot{k}"), *slot_id);
+        }
+        let out = sc.run(emu);
+        for (k, (_, want)) in dots.iter().enumerate() {
+            let got = sum_partials3(&out[&format!("dot{k}")], n);
+            assert_bits(&format!("n={n} dot3 #{k}"), &got, want);
+        }
+        let all = [Phi, Q, PhiT, QT, CoarseSlot::Rhs, R, R0, P, V, S, T, Y, Z];
+        let mut buf = vec![0.0_f64; n];
+        for sl in all {
+            host.read(sl, &mut buf).unwrap();
+            assert_bits(
+                &format!("n={n} slot {sl:?}"),
+                &out[&format!("slot{}", sl.index())][..n],
+                &buf,
+            );
+        }
+        eprintln!("[emu] coarse kernels n={n} (nnz {nnz}): bit-identical to HostCoarseLinAlg");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reductions against the device-order mirror
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn emulated_reductions_match_blocked_mirror_bitwise() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    for (case, &n) in [1_usize, 300, 70_000, 140_000].iter().enumerate() {
+        let mut rng = Lcg(77 + u64::try_from(case).unwrap());
+        let mk = |rng: &mut Lcg| -> Vec<f64> { (0..n).map(|_| rng.next() - 0.4).collect() };
+        let (a, b, c, d) = (mk(&mut rng), mk(&mut rng), mk(&mut rng), mk(&mut rng));
+        let mut sc = Script::new(&format!("red_n{n}"));
+        let (ba, bb, bc, bd) = (
+            sc.f64s(emu, &a),
+            sc.f64s(emu, &b),
+            sc.f64s(emu, &c),
+            sc.f64s(emu, &d),
+        );
+        let part = sc.zeros(3 * 512);
+        let rg = coarse_reduce_grid(n);
+        let nl = i64_of(n);
+        sc.launch(
+            "cmfd_dot3_partials_f64",
+            rg,
+            256,
+            &[Arg::L(nl), Arg::B(ba), Arg::B(bb), Arg::B(part)],
+        );
+        sc.dump(emu, "dot3", part);
+        sc.launch(
+            "cmfd_delta_partials_f64",
+            rg,
+            256,
+            &[
+                Arg::L(nl),
+                Arg::B(ba),
+                Arg::B(bb),
+                Arg::B(bc),
+                Arg::B(bd),
+                Arg::B(part),
+            ],
+        );
+        sc.dump(emu, "delta", part);
+        sc.launch(
+            "cmfd_sub_sq_partials_f64",
+            rg,
+            256,
+            &[Arg::L(nl), Arg::B(ba), Arg::B(bc), Arg::B(part)],
+        );
+        sc.dump(emu, "subsq", part);
+        let out = sc.run(emu);
+        assert_bits(
+            &format!("n={n} dot3"),
+            &sum_partials3(&out["dot3"], n),
+            &blocked_dot3(&a, &b),
+        );
+        // delta: (max |a - b|, max |a|, sum (c - d)^2) per block; maxima are order-free, the sum
+        // follows the blocked order of `blocked_dot3` on the differences.
+        let p = &out["delta"];
+        let (mut md, mut ma, mut sq) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for blk in 0..rg {
+            md = md.max(p[3 * blk]);
+            ma = ma.max(p[3 * blk + 1]);
+            sq += p[3 * blk + 2];
+        }
+        let want_md = a
+            .iter()
+            .zip(&b)
+            .fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()));
+        let want_ma = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let dq: Vec<f64> = c.iter().zip(&d).map(|(x, y)| x - y).collect();
+        assert_bits(&format!("n={n} delta max"), &[md, ma], &[want_md, want_ma]);
+        assert_bits(
+            &format!("n={n} delta sum"),
+            &[sq],
+            &[blocked_dot3(&dq, &dq)[0]],
+        );
+        let p = &out["subsq"];
+        let ss: f64 = p[..rg].iter().sum();
+        let diff: Vec<f64> = a.iter().zip(&c).map(|(x, y)| x - y).collect();
+        assert_bits(
+            &format!("n={n} sub_sq"),
+            &[ss],
+            &[blocked_dot3(&diff, &diff)[0]],
+        );
+        eprintln!("[emu] reductions n={n} (grid {rg}): bit-identical to the blocked mirror");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Restriction, fission, prolongation and flat start against the CPU
+// ---------------------------------------------------------------------------------------------
+
+/// Owned copy of the restriction tables of a resident solve.
+#[derive(Default, Clone)]
+struct Tables {
+    adjoint: bool,
+    n_cells: usize,
+    n_groups: usize,
+    block: usize,
+    n_nodes: usize,
+    flux_floor: f64,
+    bz2: f64,
+    cell_volumes: Vec<f64>,
+    node_volumes: Vec<f64>,
+    sig_t: Vec<f64>,
+    d0: Vec<f64>,
+    scat_col: Vec<f64>,
+    prod: Vec<f64>,
+    sum_s_unw: Vec<f64>,
+    chi_cell: Vec<f64>,
+    cif_ptr: Vec<i32>,
+    cif_owner: Vec<i32>,
+    cif_neighbor: Vec<i32>,
+    cif_sign: Vec<f64>,
+    cif_tau: Vec<f64>,
+    cif_area: Vec<f64>,
+    bnd_owner: Vec<i32>,
+    bnd_area: Vec<f64>,
+    bnd_h: Vec<f64>,
+}
+
+impl Tables {
+    fn from(t: &ResidentTables<'_>) -> Self {
+        let i = |v: &[u32]| v.iter().map(|&x| i32::try_from(x).unwrap()).collect();
+        Self {
+            adjoint: t.adjoint,
+            n_cells: t.n_cells,
+            n_groups: t.n_groups,
+            block: t.block,
+            n_nodes: t.n_nodes,
+            flux_floor: t.flux_floor,
+            bz2: t.bz2,
+            cell_volumes: t.cell_volumes.to_vec(),
+            node_volumes: t.node_volumes.to_vec(),
+            sig_t: t.sig_t.to_vec(),
+            d0: t.d0.to_vec(),
+            scat_col: t.scat_col.to_vec(),
+            prod: t.prod.to_vec(),
+            sum_s_unw: t.sum_s_unw.to_vec(),
+            chi_cell: t.chi_cell.to_vec(),
+            cif_ptr: i(&t.cif_ptr),
+            cif_owner: i(&t.cif_owner),
+            cif_neighbor: i(&t.cif_neighbor),
+            cif_sign: t.cif_sign.clone(),
+            cif_tau: t.cif_tau.clone(),
+            cif_area: t.cif_area.clone(),
+            bnd_owner: i(&t.bnd_owner),
+            bnd_area: t.bnd_area.clone(),
+            bnd_h: t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect(),
+        }
+    }
+}
+
+/// Captured `(phi, restriction)` pairs of a CPU-driven resident solve.
+#[derive(Default)]
+struct Capture {
+    tables: Option<Tables>,
+    restrictions: Vec<(Vec<f64>, CoarseRestriction)>,
+}
+
+struct Tap<'c, B> {
+    inner: B,
+    n: usize,
+    cap: &'c RefCell<Capture>,
+}
+
+impl<B: ResidentCmfdBackend> ResidentCmfdBackend for Tap<'_, B> {
+    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, SolverErr> {
+        self.inner.init_warm(phi)
+    }
+    fn init_flat(&mut self) -> Result<(), SolverErr> {
+        self.inner.init_flat()
+    }
+    fn init_sweep(&mut self, cfg: (f64, bool, usize), r: bool) -> Result<f64, SolverErr> {
+        self.inner.init_sweep(cfg, r)
+    }
+    fn restrict(
+        &mut self,
+        host: &HostRestrict<'_>,
+        out: &mut CoarseRestriction,
+    ) -> Result<(), SolverErr> {
+        self.inner.restrict(host, out)?;
+        let mut cap = self.cap.borrow_mut();
+        if cap.restrictions.len() < 3 {
+            let mut phi = vec![0.0_f64; self.n];
+            self.inner.download(false, &mut phi)?;
+            cap.restrictions.push((phi, out.clone()));
+        }
+        Ok(())
+    }
+    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, SolverErr> {
+        self.inner.prolong_work(ratio)
+    }
+    fn sweep_work(&mut self, k: &mut f64, cfg: (f64, bool, usize)) -> Result<(), SolverErr> {
+        self.inner.sweep_work(k, cfg)
+    }
+    fn deltas(&mut self) -> Result<(f64, f64), SolverErr> {
+        self.inner.deltas()
+    }
+    fn commit(&mut self) {
+        self.inner.commit();
+    }
+    fn save_best(&mut self) -> Result<(), SolverErr> {
+        self.inner.save_best()
+    }
+    fn residual(&mut self, k: f64) -> Result<f64, SolverErr> {
+        self.inner.residual(k)
+    }
+    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+        self.inner.download(best, out)
+    }
+    fn offers_coarse_eigen(&self) -> bool {
+        self.inner.offers_coarse_eigen()
+    }
+    fn coarse_eigen(
+        &mut self,
+        sys: &CoarseSystem<'_>,
+        req: &CoarseRequest,
+        phi_out: &mut [f64],
+    ) -> Result<CoarseOutcome, SolverErr> {
+        self.inner.coarse_eigen(sys, req, phi_out)
+    }
+}
+
+/// Runs the restriction, fission, prolongation and flat-start kernels on the captured states and
+/// compares them with the CPU.
+fn check_captured(emu: &Emu, label: &str, op: &MultiGroupOperator, cap: &Capture) {
+    let t = cap.tables.as_ref().unwrap();
+    let (nc, ng, nn) = (t.n_cells, t.n_groups, t.n_nodes);
+    let (n_cif, n_bnd) = (t.cif_area.len(), t.bnd_area.len());
+    let total = 2 * nc * ng;
+    let (f_prod, f_emit) = if t.adjoint {
+        (&op.chi, &op.nu_sig_f)
+    } else {
+        (&op.nu_sig_f, &op.chi)
+    };
+    for (case, (phi, want)) in cap.restrictions.iter().enumerate() {
+        let mut sc = Script::new(&format!(
+            "restrict_{}_{case}",
+            label.replace([' ', '=', '(', ')'], "_")
+        ));
+        let bufs: Vec<usize> = [
+            &t.sig_t,
+            &t.scat_col,
+            &t.d0,
+            &t.prod,
+            &t.sum_s_unw,
+            &t.cell_volumes,
+            &t.node_volumes,
+            &t.chi_cell,
+            &t.cif_sign,
+            &t.cif_tau,
+            &t.cif_area,
+            &t.bnd_area,
+            &t.bnd_h,
+            phi,
+        ]
+        .iter()
+        .map(|v| sc.f64s(emu, v))
+        .collect();
+        let [
+            b_st,
+            b_sc,
+            b_d0,
+            b_pr,
+            b_su,
+            b_vol,
+            b_nvol,
+            b_chi,
+            b_sign,
+            b_tau,
+            b_area,
+            b_barea,
+            b_bh,
+            b_phi,
+        ] = bufs[..]
+        else {
+            unreachable!()
+        };
+        let b_ptr = sc.i32s(emu, &t.cif_ptr);
+        let b_own = sc.i32s(emu, &t.cif_owner);
+        let b_nei = sc.i32s(emu, &t.cif_neighbor);
+        let b_bown = sc.i32s(emu, &t.bnd_owner);
+        let cell_out = sc.zeros(6 * nc);
+        let node_out = sc.zeros(7 * nn);
+        let j0 = sc.zeros(n_cif + n_bnd);
+        let (nci, ngi, nni) = (i32_of(nc), i32_of(ng), i32_of(nn));
+        sc.launch(
+            "cmfd_collapse_cells_1g_f64",
+            grid(nc),
+            256,
+            &[
+                Arg::I(nci),
+                Arg::I(ngi),
+                Arg::D(t.flux_floor),
+                Arg::D(t.bz2),
+                Arg::B(b_st),
+                Arg::B(b_sc),
+                Arg::B(b_d0),
+                Arg::B(b_pr),
+                Arg::B(b_su),
+                Arg::B(b_phi),
+                Arg::B(cell_out),
+            ],
+        );
+        sc.launch(
+            "cmfd_aggregate_nodes_1g_f64",
+            grid(nn),
+            256,
+            &[
+                Arg::I(nni),
+                Arg::I(i32_of(t.block)),
+                Arg::I(nci),
+                Arg::D(t.flux_floor),
+                Arg::B(b_vol),
+                Arg::B(b_nvol),
+                Arg::B(b_chi),
+                Arg::B(cell_out),
+                Arg::B(node_out),
+            ],
+        );
+        sc.launch(
+            "cmfd_restrict_faces_f64",
+            grid(n_cif + n_bnd),
+            256,
+            &[
+                Arg::I(i32_of(n_cif)),
+                Arg::I(i32_of(n_bnd)),
+                Arg::I(nci),
+                Arg::I(ngi),
+                Arg::B(b_ptr),
+                Arg::B(b_own),
+                Arg::B(b_nei),
+                Arg::B(b_sign),
+                Arg::B(b_tau),
+                Arg::B(b_area),
+                Arg::B(b_bown),
+                Arg::B(b_barea),
+                Arg::B(b_bh),
+                Arg::B(b_phi),
+                Arg::B(j0),
+            ],
+        );
+        sc.dump(emu, "node", node_out);
+        sc.dump(emu, "j0", j0);
+        // Fission with the direction's production / spectrum.
+        let b_fp = sc.f64s(emu, f_prod);
+        let b_fe = sc.f64s(emu, f_emit);
+        let y = sc.zeros(total);
+        sc.launch(
+            "cmfd_fission_f64",
+            grid(nc),
+            256,
+            &[
+                Arg::I(nci),
+                Arg::I(ngi),
+                Arg::B(b_vol),
+                Arg::B(b_fp),
+                Arg::B(b_fe),
+                Arg::B(b_phi),
+                Arg::B(y),
+            ],
+        );
+        sc.dump(emu, "fission", y);
+        // Prolongation with an arbitrary ratio per node, and the flat start.
+        let ratio: Vec<f64> = (0..nn)
+            .map(|a| 1.0 + 0.001 * usize_to_f64(a % 97))
+            .collect();
+        let b_ratio = sc.f64s(emu, &ratio);
+        let pw = sc.zeros(total);
+        sc.launch(
+            "cmfd_prolong_f64",
+            grid(nc * ng),
+            256,
+            &[
+                Arg::I(nci),
+                Arg::I(ngi),
+                Arg::I(i32_of(t.block)),
+                Arg::B(b_ratio),
+                Arg::B(b_phi),
+                Arg::B(pw),
+            ],
+        );
+        sc.dump(emu, "prolong", pw);
+        let flat = sc.zeros(total);
+        sc.launch(
+            "cmfd_flat_init_f64",
+            grid(nc * ng),
+            256,
+            &[Arg::I(nci), Arg::I(ngi), Arg::B(flat)],
+        );
+        sc.dump(emu, "flat", flat);
+        let out = sc.run(emu);
+        let node = &out["node"];
+        for (k, (name, w)) in [
+            ("raw", &want.raw),
+            ("pos", &want.pos),
+            ("sig_r", &want.sig_r),
+            ("sig_bz", &want.sig_bz),
+            ("d", &want.d),
+            ("nsf", &want.nsf),
+            ("chi", &want.chi),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_bits(
+                &format!("{label} #{case} {name}"),
+                &node[k * nn..(k + 1) * nn],
+                &w[..nn],
+            );
+        }
+        assert_bits(
+            &format!("{label} #{case} j0"),
+            &out["j0"],
+            &want.j0[..n_cif + n_bnd],
+        );
+        let f_cpu = if t.adjoint {
+            op.apply_f_transpose(phi).unwrap()
+        } else {
+            op.apply_f(phi).unwrap()
+        };
+        assert_bits(&format!("{label} #{case} fission"), &out["fission"], &f_cpu);
+        let mut p_cpu = vec![0.0_f64; total];
+        for g in 0..ng {
+            for i in 0..nc {
+                let off = 2 * (g * nc + i);
+                let r = ratio[i / t.block];
+                p_cpu[off] = phi[off] * r;
+                p_cpu[off + 1] = phi[off + 1] * r;
+            }
+        }
+        assert_bits(&format!("{label} #{case} prolong"), &out["prolong"], &p_cpu);
+        let flat_cpu: Vec<f64> = (0..total)
+            .map(|k| if k % 2 == 0 { 1.0 } else { 0.0 })
+            .collect();
+        assert_bits(&format!("{label} #{case} flat"), &out["flat"], &flat_cpu);
+    }
+}
+
+#[test]
+fn emulated_restriction_kernels_match_cpu_bitwise() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    for (sector, rings, k_sub, nz, ng, cell_level) in [
+        (false, 2, 1, 4, 2, false),
+        (true, 2, 2, 4, 3, false),
+        (false, 3, 1, 6, 5, false),
+        (false, 2, 1, 4, 3, true),
+    ] {
+        let (mesh, xs, op, cfg) = core(sector, rings, k_sub, nz, ng);
+        // `cell_level`: `spatial_block = 1`, the trivial aggregation (one node per cell).
+        let cfg = if cell_level {
+            CmfdConfig {
+                spatial_block: 1,
+                ..cfg
+            }
+        } else {
+            cfg
+        };
+        let label = format!("sector={sector} rings={rings} Tri({k_sub}) ng={ng} cell={cell_level}");
+        // Forward.
+        let cap = RefCell::new(Capture::default());
+        let fwd = solve_eigenvalue_cmfd_resident(
+            &mesh,
+            &xs,
+            &op,
+            &eigen_cfg(),
+            &cfg,
+            &tol(),
+            None,
+            |t| {
+                cap.borrow_mut().tables = Some(Tables::from(t));
+                Ok(Tap {
+                    inner: HostResidentBackend::new(&op, t),
+                    n: op.total_dof(),
+                    cap: &cap,
+                })
+            },
+        )
+        .unwrap();
+        check_captured(emu, &format!("{label} fwd"), &op, &cap.borrow());
+        // Adjoint (transposed tables: S_0^T columns, production chi, spectrum nu_sig_f).
+        let cap_adj = RefCell::new(Capture::default());
+        let k = fwd.solution.keff;
+        solve_adjoint_cmfd_resident(
+            &mesh,
+            &xs,
+            &op,
+            &eigen_cfg(),
+            &cfg,
+            &tol(),
+            Some(k),
+            Some((&fwd.solution.flux, k)),
+            |t| {
+                cap_adj.borrow_mut().tables = Some(Tables::from(t));
+                Ok(Tap {
+                    inner: HostResidentBackend::new(&op, t),
+                    n: op.total_dof(),
+                    cap: &cap_adj,
+                })
+            },
+        )
+        .unwrap();
+        check_captured(emu, &format!("{label} adj"), &op, &cap_adj.borrow());
+        if !cell_level {
+            let cpu =
+                solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg(), &cfg, &tol(), None).unwrap();
+            assert_eq!(cpu.solution.keff.to_bits(), fwd.solution.keff.to_bits());
+        }
+        eprintln!(
+            "[emu] restriction/fission/prolong/flat {label}: bit-identical to the CPU (fwd + adj)"
+        );
+    }
+}
+
+/// Every resident kernel of the signature table is exercised by the tests above.
+#[test]
+fn emulation_covers_every_resident_kernel() {
+    let tested = [
+        "cmfd_flat_init_f64",
+        "cmfd_fission_f64",
+        "cmfd_scale_copy_f64",
+        "cmfd_scale_f64",
+        "cmfd_prolong_f64",
+        "cmfd_collapse_cells_1g_f64",
+        "cmfd_aggregate_nodes_1g_f64",
+        "cmfd_restrict_faces_f64",
+        "cmfd_dot3_partials_f64",
+        "cmfd_delta_partials_f64",
+        "cmfd_sub_sq_partials_f64",
+        "coarse_spmv_f64",
+        "coarse_jacobi_f64",
+        "coarse_diag_mul_f64",
+        "coarse_axpby_f64",
+        "coarse_axpy_f64",
+        "coarse_bicg_xr_f64",
+        "coarse_bicg_p_f64",
+    ];
+    let resident: Vec<&str> = KERNEL_SIGS
+        .iter()
+        .filter(|s| s.module == "cmfd_resident")
+        .map(|s| s.name)
+        .collect();
+    for name in &resident {
+        assert!(
+            tested.contains(name),
+            "resident kernel {name} has no emulation test"
+        );
+    }
+    assert_eq!(resident.len(), tested.len());
+}

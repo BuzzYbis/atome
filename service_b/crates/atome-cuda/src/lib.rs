@@ -168,6 +168,9 @@ pub fn estimate_core_vram_bytes(
         .ok_or_else(|| SolverErr::InvalidInput("GPU total VRAM estimate overflow".to_owned()))
 }
 
+#[cfg(all(test, feature = "cuda"))]
+mod gpu_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

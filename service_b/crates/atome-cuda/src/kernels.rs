@@ -17,6 +17,9 @@ pub const SUBCHANNEL_TH_KERNEL_SRC: &str = include_str!("../kernels/subchannel_t
 /// Embedded self-contained CUDA C++17 source of the device-resident `odCMFD` cycle (fission
 /// sources, node/face restriction, prolongation, deterministic partial reductions).
 pub const CMFD_RESIDENT_KERNEL_SRC: &str = include_str!("../kernels/cmfd_resident.cu");
+/// NVRTC option of the resident module: no multiply-add contraction, so the device arithmetic
+/// equals the host mirrors of `atome-neutronics` bit for bit.
+pub const CMFD_RESIDENT_NVRTC_FMAD: &str = "--fmad=false";
 
 /// Returns Creusot-proved (`C29`) 1D CUDA grid dimension covering `n_items` with `block_size`.
 ///
@@ -125,6 +128,20 @@ pub struct GpuKernelLibrary {
     pub cmfd_delta_partials_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: `sum (a - b)^2` block partials.
     pub cmfd_sub_sq_partials_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver: `y = (M - inv_ks F) x` (CSR node operator).
+    pub coarse_spmv_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver: Jacobi of the shifted node operator.
+    pub coarse_jacobi_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver: diagonal fission operator `y = d x`.
+    pub coarse_diag_mul_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver: `out = a x + b y`.
+    pub coarse_axpby_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver: `x = x + a y`.
+    pub coarse_axpy_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver: `BiCGSTAB` iterate and residual update.
+    pub coarse_bicg_xr_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver: `BiCGSTAB` search-direction update.
+    pub coarse_bicg_p_f64: cudarc::driver::CudaFunction,
     /// Total time spent compiling/loading NVRTC PTX modules during initialization `[s]`.
     pub nvrtc_init_s: f64,
     /// Number of NVRTC modules served from SHA-256 disk PTX cache.
@@ -139,8 +156,10 @@ fn compile_and_load_module(
     cache: &crate::PtxDiskCache,
     name: &str,
     src: &str,
+    extra_options: &[String],
 ) -> Result<(std::sync::Arc<cudarc::driver::CudaModule>, bool), SolverErr> {
-    let (ptx_src, cache_hit) = cache.compile_or_load_ptx_with_hit(rt.info.arch, name, src, &[])?;
+    let (ptx_src, cache_hit) =
+        cache.compile_or_load_ptx_with_hit(rt.info.arch, name, src, extra_options)?;
     let module = rt
         .context()
         .load_module(cudarc::nvrtc::Ptx::from_src(ptx_src))
@@ -172,13 +191,20 @@ impl GpuKernelLibrary {
     ) -> Result<Self, SolverErr> {
         let t_init = std::time::Instant::now();
         let (m_sp3, h_sp3) =
-            compile_and_load_module(rt, cache, "sp3_bsr_kernels", SP3_BSR_KERNEL_SRC)?;
+            compile_and_load_module(rt, cache, "sp3_bsr_kernels", SP3_BSR_KERNEL_SRC, &[])?;
         let (m_cram, h_cram) =
-            compile_and_load_module(rt, cache, "cram16_batched", CRAM16_BATCHED_KERNEL_SRC)?;
+            compile_and_load_module(rt, cache, "cram16_batched", CRAM16_BATCHED_KERNEL_SRC, &[])?;
         let (m_sub, h_sub) =
-            compile_and_load_module(rt, cache, "subchannel_th", SUBCHANNEL_TH_KERNEL_SRC)?;
-        let (m_res, h_res) =
-            compile_and_load_module(rt, cache, "cmfd_resident", CMFD_RESIDENT_KERNEL_SRC)?;
+            compile_and_load_module(rt, cache, "subchannel_th", SUBCHANNEL_TH_KERNEL_SRC, &[])?;
+        // No FMA contraction: the resident kernels then match their host mirrors bit for bit
+        // (`HostResidentBackend` restriction, `HostCoarseLinAlg`), which the GPU tests check.
+        let (m_res, h_res) = compile_and_load_module(
+            rt,
+            cache,
+            "cmfd_resident",
+            CMFD_RESIDENT_KERNEL_SRC,
+            &[CMFD_RESIDENT_NVRTC_FMAD.to_owned()],
+        )?;
         let mut hits = 0_usize;
         let mut misses = 0_usize;
         for hit in [h_sp3, h_cram, h_sub, h_res] {
@@ -229,6 +255,13 @@ impl GpuKernelLibrary {
             cmfd_dot3_partials_f64: load_fn(&m_res, "cmfd_dot3_partials_f64")?,
             cmfd_delta_partials_f64: load_fn(&m_res, "cmfd_delta_partials_f64")?,
             cmfd_sub_sq_partials_f64: load_fn(&m_res, "cmfd_sub_sq_partials_f64")?,
+            coarse_spmv_f64: load_fn(&m_res, "coarse_spmv_f64")?,
+            coarse_jacobi_f64: load_fn(&m_res, "coarse_jacobi_f64")?,
+            coarse_diag_mul_f64: load_fn(&m_res, "coarse_diag_mul_f64")?,
+            coarse_axpby_f64: load_fn(&m_res, "coarse_axpby_f64")?,
+            coarse_axpy_f64: load_fn(&m_res, "coarse_axpy_f64")?,
+            coarse_bicg_xr_f64: load_fn(&m_res, "coarse_bicg_xr_f64")?,
+            coarse_bicg_p_f64: load_fn(&m_res, "coarse_bicg_p_f64")?,
             nvrtc_init_s: t_init.elapsed().as_secs_f64(),
             ptx_cache_hits: hits,
             ptx_cache_misses: misses,

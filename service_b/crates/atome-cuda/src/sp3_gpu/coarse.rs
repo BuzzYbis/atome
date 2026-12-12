@@ -1,0 +1,423 @@
+//! Device primitives of the coarse node eigensolver ([`CoarseLinAlg`], `cmfd_resident.cu`).
+//!
+//! One kernel per primitive, launched through [`CheckedLaunch`]; the module is compiled without
+//! FMA contraction, so every primitive equals [`atome_neutronics::HostCoarseLinAlg`] bit for bit
+//! and a whole device coarse solve equals its host mirror (checked by the GPU tests).
+
+use std::sync::Arc;
+
+use atome_data::SolverErr;
+use atome_kernel::launch::{i32_count, i64_count, reduce_launch_grid};
+use atome_neutronics::{
+    COARSE_REDUCE_MAX_BLOCKS, CoarseLinAlg, CoarseSlot, CoarseSystem, validate_coarse_system,
+};
+use cudarc::driver::{CudaSlice, CudaStream};
+
+use crate::kernels::{GpuKernelLibrary, checked_grid_1d};
+use crate::launch::CheckedLaunch;
+
+const BLOCK: u32 = 256;
+
+fn dev_err(what: &str, e: impl std::fmt::Debug) -> SolverErr {
+    SolverErr::InvalidInput(format!("device coarse solver {what}: {e:?}"))
+}
+
+fn to_i32(src: &[u32], what: &str) -> Result<Vec<i32>, SolverErr> {
+    src.iter()
+        .map(|&v| {
+            i32::try_from(v).map_err(|_| {
+                SolverErr::InvalidInput(format!("device coarse {what} index {v} exceeds int"))
+            })
+        })
+        .collect()
+}
+
+/// Device buffers of the coarse solver for `n` nodes and `nnz` operator entries.
+pub(crate) struct DeviceCoarseBuffers {
+    n: usize,
+    nnz: usize,
+    n_i: i32,
+    n_l: i64,
+    host_indptr: Vec<u32>,
+    host_indices: Vec<u32>,
+    indptr: CudaSlice<i32>,
+    indices: CudaSlice<i32>,
+    values: CudaSlice<f64>,
+    diag: CudaSlice<f64>,
+    diag_f: CudaSlice<f64>,
+    slots: Vec<CudaSlice<f64>>,
+    part: CudaSlice<f64>,
+    host_part: Vec<f64>,
+}
+
+impl DeviceCoarseBuffers {
+    /// Allocates the buffers (the CSR pattern is uploaded by the first load).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if a count does not fit a kernel `int` or an allocation
+    /// fails.
+    pub(crate) fn new(stream: &Arc<CudaStream>, n: usize, nnz: usize) -> Result<Self, SolverErr> {
+        let n_i = i32_count(n)
+            .ok_or_else(|| SolverErr::InvalidInput("coarse node count exceeds int".into()))?;
+        let _ = i32_count(nnz)
+            .ok_or_else(|| SolverErr::InvalidInput("coarse nnz exceeds int".into()))?;
+        let n_l = i64_count(n)
+            .ok_or_else(|| SolverErr::InvalidInput("coarse node count exceeds long".into()))?;
+        let f = |len: usize, what: &str| {
+            stream
+                .alloc_zeros::<f64>(len.max(1))
+                .map_err(|e| dev_err(what, e))
+        };
+        let i = |len: usize, what: &str| {
+            stream
+                .alloc_zeros::<i32>(len.max(1))
+                .map_err(|e| dev_err(what, e))
+        };
+        let mut slots = Vec::with_capacity(CoarseSlot::COUNT);
+        for _ in 0..CoarseSlot::COUNT {
+            slots.push(f(n, "slot")?);
+        }
+        Ok(Self {
+            n,
+            nnz,
+            n_i,
+            n_l,
+            host_indptr: Vec::new(),
+            host_indices: Vec::new(),
+            indptr: i(n + 1, "indptr")?,
+            indices: i(nnz, "indices")?,
+            values: f(nnz, "values")?,
+            diag: f(n, "diag")?,
+            diag_f: f(n, "diag_f")?,
+            slots,
+            part: f(3 * COARSE_REDUCE_MAX_BLOCKS, "partials")?,
+            host_part: vec![0.0_f64; 3 * COARSE_REDUCE_MAX_BLOCKS],
+        })
+    }
+
+    /// Whether the buffers hold a problem of this size.
+    pub(crate) fn fits(&self, n: usize, nnz: usize) -> bool {
+        self.n == n && self.nnz == nnz
+    }
+}
+
+/// [`CoarseLinAlg`] on the device for the duration of one coarse solve.
+pub(crate) struct DeviceCoarseLinAlg<'a> {
+    pub(crate) lib: &'a GpuKernelLibrary,
+    pub(crate) stream: &'a Arc<CudaStream>,
+    pub(crate) b: &'a mut DeviceCoarseBuffers,
+    /// Host-device bytes moved (statistics).
+    pub(crate) bytes: &'a mut usize,
+}
+
+impl DeviceCoarseLinAlg<'_> {
+    fn grid(&self) -> Result<u32, SolverErr> {
+        checked_grid_1d(self.b.n, BLOCK)
+    }
+
+    fn alias(e: impl std::fmt::Debug) -> SolverErr {
+        SolverErr::InvalidInput(format!("device coarse slots aliased: {e:?}"))
+    }
+}
+
+impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
+    fn load(&mut self, sys: &CoarseSystem<'_>) -> Result<(), SolverErr> {
+        validate_coarse_system(sys)?;
+        if !self.b.fits(sys.n, sys.indices.len()) {
+            return Err(SolverErr::InvalidInput(
+                "device coarse buffers do not match the system size".into(),
+            ));
+        }
+        let b = &mut *self.b;
+        if b.host_indptr != sys.indptr || b.host_indices != sys.indices {
+            self.stream
+                .memcpy_htod(&to_i32(sys.indptr, "indptr")?, &mut b.indptr)
+                .map_err(|e| dev_err("indptr upload", e))?;
+            self.stream
+                .memcpy_htod(&to_i32(sys.indices, "indices")?, &mut b.indices)
+                .map_err(|e| dev_err("indices upload", e))?;
+            b.host_indptr = sys.indptr.to_vec();
+            b.host_indices = sys.indices.to_vec();
+            *self.bytes = self
+                .bytes
+                .saturating_add(4 * (sys.indptr.len() + sys.indices.len()));
+        }
+        for (src, dst, what) in [
+            (sys.values, &mut b.values, "values upload"),
+            (sys.diag, &mut b.diag, "diag upload"),
+            (sys.diag_f, &mut b.diag_f, "diag_f upload"),
+        ] {
+            self.stream
+                .memcpy_htod(src, dst)
+                .map_err(|e| dev_err(what, e))?;
+        }
+        self.stream
+            .memcpy_htod(sys.phi_init, &mut b.slots[CoarseSlot::Phi.index()])
+            .map_err(|e| dev_err("phi upload", e))?;
+        *self.bytes = self
+            .bytes
+            .saturating_add(8 * (sys.values.len() + 3 * sys.n));
+        Ok(())
+    }
+
+    fn spmv(&mut self, inv_ks: f64, x: CoarseSlot, y: CoarseSlot) -> Result<(), SolverErr> {
+        let grid = self.grid()?;
+        let b = &mut *self.b;
+        let (n, nnz) = (b.n, b.nnz);
+        let [xs, ys] = b
+            .slots
+            .get_disjoint_mut([x.index(), y.index()])
+            .map_err(Self::alias)?;
+        CheckedLaunch::new(self.stream, &self.lib.coarse_spmv_f64, "coarse_spmv_f64")?
+            .int(&b.n_i)
+            .src_i32(&b.indptr, n + 1)
+            .src_i32(&b.indices, nnz)
+            .src_f64(&b.values, nnz)
+            .src_f64(&b.diag_f, n)
+            .real(&inv_ks)
+            .src_f64(xs, n)
+            .dst_f64(ys, n)
+            .launch(grid, BLOCK)
+    }
+
+    fn jacobi(&mut self, inv_ks: f64, r: CoarseSlot, z: CoarseSlot) -> Result<(), SolverErr> {
+        let grid = self.grid()?;
+        let b = &mut *self.b;
+        let n = b.n;
+        let [rs, zs] = b
+            .slots
+            .get_disjoint_mut([r.index(), z.index()])
+            .map_err(Self::alias)?;
+        CheckedLaunch::new(
+            self.stream,
+            &self.lib.coarse_jacobi_f64,
+            "coarse_jacobi_f64",
+        )?
+        .int(&b.n_i)
+        .src_f64(&b.diag, n)
+        .src_f64(&b.diag_f, n)
+        .real(&inv_ks)
+        .src_f64(rs, n)
+        .dst_f64(zs, n)
+        .launch(grid, BLOCK)
+    }
+
+    fn apply_f(&mut self, x: CoarseSlot, y: CoarseSlot) -> Result<(), SolverErr> {
+        let grid = self.grid()?;
+        let b = &mut *self.b;
+        let n = b.n;
+        let [xs, ys] = b
+            .slots
+            .get_disjoint_mut([x.index(), y.index()])
+            .map_err(Self::alias)?;
+        CheckedLaunch::new(
+            self.stream,
+            &self.lib.coarse_diag_mul_f64,
+            "coarse_diag_mul_f64",
+        )?
+        .int(&b.n_i)
+        .src_f64(&b.diag_f, n)
+        .src_f64(xs, n)
+        .dst_f64(ys, n)
+        .launch(grid, BLOCK)
+    }
+
+    fn axpby(
+        &mut self,
+        a: f64,
+        x: CoarseSlot,
+        bcoef: f64,
+        y: CoarseSlot,
+        out: CoarseSlot,
+    ) -> Result<(), SolverErr> {
+        let grid = self.grid()?;
+        let b = &mut *self.b;
+        let n = b.n;
+        if x == out || y == out {
+            return Err(Self::alias("axpby output aliases an input"));
+        }
+        let launch =
+            CheckedLaunch::new(self.stream, &self.lib.coarse_axpby_f64, "coarse_axpby_f64")?;
+        if x == y {
+            let [xs, os] = b
+                .slots
+                .get_disjoint_mut([x.index(), out.index()])
+                .map_err(Self::alias)?;
+            let xs: &CudaSlice<f64> = xs;
+            launch
+                .int(&b.n_i)
+                .real(&a)
+                .src_f64(xs, n)
+                .real(&bcoef)
+                .src_f64(xs, n)
+                .dst_f64(os, n)
+                .launch(grid, BLOCK)
+        } else {
+            let [xs, ys, os] = b
+                .slots
+                .get_disjoint_mut([x.index(), y.index(), out.index()])
+                .map_err(Self::alias)?;
+            launch
+                .int(&b.n_i)
+                .real(&a)
+                .src_f64(xs, n)
+                .real(&bcoef)
+                .src_f64(ys, n)
+                .dst_f64(os, n)
+                .launch(grid, BLOCK)
+        }
+    }
+
+    fn axpy(&mut self, a: f64, y: CoarseSlot, x: CoarseSlot) -> Result<(), SolverErr> {
+        let grid = self.grid()?;
+        let b = &mut *self.b;
+        let n = b.n;
+        let [ys, xs] = b
+            .slots
+            .get_disjoint_mut([y.index(), x.index()])
+            .map_err(Self::alias)?;
+        CheckedLaunch::new(self.stream, &self.lib.coarse_axpy_f64, "coarse_axpy_f64")?
+            .int(&b.n_i)
+            .real(&a)
+            .src_f64(ys, n)
+            .dst_f64(xs, n)
+            .launch(grid, BLOCK)
+    }
+
+    fn bicg_xr(&mut self, alpha: f64, omega: f64) -> Result<(), SolverErr> {
+        use CoarseSlot::{PhiT, R, S, T, Y, Z};
+        let grid = self.grid()?;
+        let b = &mut *self.b;
+        let n = b.n;
+        let [ys, zs, ss, ts, xs, rs] = b
+            .slots
+            .get_disjoint_mut([
+                Y.index(),
+                Z.index(),
+                S.index(),
+                T.index(),
+                PhiT.index(),
+                R.index(),
+            ])
+            .map_err(Self::alias)?;
+        CheckedLaunch::new(
+            self.stream,
+            &self.lib.coarse_bicg_xr_f64,
+            "coarse_bicg_xr_f64",
+        )?
+        .int(&b.n_i)
+        .real(&alpha)
+        .real(&omega)
+        .src_f64(ys, n)
+        .src_f64(zs, n)
+        .src_f64(ss, n)
+        .src_f64(ts, n)
+        .dst_f64(xs, n)
+        .dst_f64(rs, n)
+        .launch(grid, BLOCK)
+    }
+
+    fn bicg_p(&mut self, beta: f64, omega: f64) -> Result<(), SolverErr> {
+        use CoarseSlot::{P, R, V};
+        let grid = self.grid()?;
+        let b = &mut *self.b;
+        let n = b.n;
+        let [rs, vs, ps] = b
+            .slots
+            .get_disjoint_mut([R.index(), V.index(), P.index()])
+            .map_err(Self::alias)?;
+        CheckedLaunch::new(
+            self.stream,
+            &self.lib.coarse_bicg_p_f64,
+            "coarse_bicg_p_f64",
+        )?
+        .int(&b.n_i)
+        .real(&beta)
+        .real(&omega)
+        .src_f64(rs, n)
+        .src_f64(vs, n)
+        .dst_f64(ps, n)
+        .launch(grid, BLOCK)
+    }
+
+    fn dot3(&mut self, a: CoarseSlot, bslot: CoarseSlot) -> Result<[f64; 3], SolverErr> {
+        let b = &mut *self.b;
+        let n = b.n;
+        let cap = u32::try_from(COARSE_REDUCE_MAX_BLOCKS)
+            .map_err(|_| SolverErr::InvalidInput("reduction cap exceeds u32".into()))?;
+        let grid = reduce_launch_grid(n, cap)
+            .ok_or_else(|| SolverErr::InvalidInput("empty reduction cap".into()))?;
+        let g = usize::try_from(grid)
+            .map_err(|_| SolverErr::InvalidInput("reduction grid exceeds usize".into()))?;
+        CheckedLaunch::new(
+            self.stream,
+            &self.lib.cmfd_dot3_partials_f64,
+            "cmfd_dot3_partials_f64",
+        )?
+        .long(&b.n_l)
+        .src_f64(&b.slots[a.index()], n)
+        .src_f64(&b.slots[bslot.index()], n)
+        .dst_f64(&mut b.part, 3 * g)
+        .launch(grid, BLOCK)?;
+        self.stream
+            .memcpy_dtoh(&b.part.slice(..3 * g), &mut b.host_part[..3 * g])
+            .map_err(|e| dev_err("partials download", e))?;
+        *self.bytes = self.bytes.saturating_add(24 * g);
+        let mut s = [0.0_f64; 3];
+        for blk in b.host_part[..3 * g].as_chunks::<3>().0 {
+            s[0] += blk[0];
+            s[1] += blk[1];
+            s[2] += blk[2];
+        }
+        Ok(s)
+    }
+
+    fn scale_copy(
+        &mut self,
+        alpha: f64,
+        src: CoarseSlot,
+        dst: CoarseSlot,
+    ) -> Result<(), SolverErr> {
+        let grid = self.grid()?;
+        let b = &mut *self.b;
+        let n = b.n;
+        let [ss, ds] = b
+            .slots
+            .get_disjoint_mut([src.index(), dst.index()])
+            .map_err(Self::alias)?;
+        CheckedLaunch::new(
+            self.stream,
+            &self.lib.cmfd_scale_copy_f64,
+            "cmfd_scale_copy_f64",
+        )?
+        .long(&b.n_l)
+        .real(&alpha)
+        .src_f64(ss, n)
+        .dst_f64(ds, n)
+        .launch(grid, BLOCK)
+    }
+
+    fn scale(&mut self, alpha: f64, x: CoarseSlot) -> Result<(), SolverErr> {
+        let grid = self.grid()?;
+        let b = &mut *self.b;
+        let n = b.n;
+        CheckedLaunch::new(self.stream, &self.lib.cmfd_scale_f64, "cmfd_scale_f64")?
+            .long(&b.n_l)
+            .real(&alpha)
+            .dst_f64(&mut b.slots[x.index()], n)
+            .launch(grid, BLOCK)
+    }
+
+    fn read(&mut self, slot: CoarseSlot, out: &mut [f64]) -> Result<(), SolverErr> {
+        if out.len() != self.b.n {
+            return Err(SolverErr::InvalidInput(
+                "device coarse read length mismatch".into(),
+            ));
+        }
+        self.stream
+            .memcpy_dtoh(&self.b.slots[slot.index()], out)
+            .map_err(|e| dev_err("slot download", e))?;
+        *self.bytes = self.bytes.saturating_add(8 * out.len());
+        Ok(())
+    }
+}
