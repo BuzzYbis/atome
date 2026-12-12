@@ -297,8 +297,8 @@ cuda-check: ## Verify isolated Blackwell CUDA feature build, Clippy & unit tests
 	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo clippy --all-targets --features cuda -- -D warnings
 	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo test --features cuda
 
-cuda-test-gpu: ## Run the GPU test suite on the attached CUDA device (device kernels vs bit-exact host mirrors, lockstep vs CPU, end-to-end, fault injection); fails without a GPU
-	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && ATOME_REQUIRE_GPU=1 $(KEEP_AWAKE) cargo test --release --features cuda -- --nocapture --test-threads=1
+cuda-test-gpu: ## Run the GPU test suite on the attached CUDA device via scripts/gpu_bench --mode tests (cargo env, cache dirs); fails without a GPU
+	$(KEEP_AWAKE) "$(ROOT_DIR)/scripts/gpu_bench" auto --mode tests
 
 release-cuda: ## Build release CLI with isolated CUDA backend (--no-default-features --features cuda)
 	cd "$(SERVICE_B_DIR)" && cargo build --release -p atome-cli --no-default-features --features cuda --locked

@@ -77,7 +77,12 @@ fn gpu(test: &str) -> Option<Gpu> {
         Ok(rt) => rt,
         Err(e) => return skip(&format!("no usable device: {e:?}")),
     };
-    let dir = std::env::temp_dir().join(format!("atome_gpu_tests_{}", std::process::id()));
+    // The PTX cache of `scripts/gpu_bench` when set (keys include source and options), else a
+    // per-process temporary directory.
+    let dir = std::env::var_os("ATOME_PTX_CACHE_DIR").map_or_else(
+        || std::env::temp_dir().join(format!("atome_gpu_tests_{}", std::process::id())),
+        std::path::PathBuf::from,
+    );
     let cache = PtxDiskCache::new(&dir);
     let lib = GpuKernelLibrary::compile_and_load(&rt, &cache)
         .expect("the kernel library must compile and load on a CUDA device");

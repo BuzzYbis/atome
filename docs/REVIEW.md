@@ -1294,7 +1294,7 @@ Inputs: the A100 baseline in `export/gpu_bench/a100/baseline` (Colab `A100-SXM4-
 ### 17.5 Pending on the A100 (Colab)
 
 ```sh
-make cuda-test-gpu                           # GPU suite (now run first by scripts/colab)
+make cuda-test-gpu                           # = scripts/gpu_bench auto --mode tests (cargo env + caches; run first by scripts/colab)
 make cuda-verify-oracle                      # GPU vs. the sealed CPU oracle
 scripts/gpu_bench a100 --mode sanitize       # memcheck / racecheck / synccheck / initcheck
 scripts/gpu_bench a100 --mode micro --label pass14 --compare export/gpu_bench/a100/baseline

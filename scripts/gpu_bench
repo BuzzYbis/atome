@@ -14,7 +14,10 @@ Arguments:
 Options:
   --mode <mode>          micro (default) | timeline (nsys) | counters (ncu) |
                          sanitize (compute-sanitizer memcheck, racecheck, synccheck, initcheck
-                         on reduced sizes; fails on the first reported error)
+                         on reduced sizes; fails on the first reported error) |
+                         tests (atome-cuda GPU test suite with ATOME_REQUIRE_GPU=1: device kernels
+                         vs bit-exact host mirrors, lockstep vs the CPU backend, end-to-end solves,
+                         fault injection, kernel emulation; log in <out>/gpu_tests.log)
   --label <name>         Output label under export/gpu_bench/<slot>/<label>/ (default: latest)
   --compare <dir>        Compare against baseline run directory containing gpu_micro_bench.csv
   --kernels <list>       all | spmv,spmv_dot,pcg,scatter,pin_recon,cram,th,pcie,spx33g (default: all)
@@ -142,12 +145,15 @@ case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
 esac
 
 case "${MODE}" in
-  micro|timeline|counters|sanitize) ;;
+  micro|timeline|counters|sanitize|tests) ;;
   *)
-    echo "error: invalid --mode '${MODE}' (expected micro | timeline | counters | sanitize)" >&2
+    echo "error: invalid --mode '${MODE}' (expected micro | timeline | counters | sanitize | tests)" >&2
     exit 2
     ;;
 esac
+if [[ "${MODE}" == "tests" && "${LABEL}" == "latest" ]]; then
+  LABEL="tests"
+fi
 
 run_cmd() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -227,6 +233,26 @@ echo "[gpu_bench] slot=${GPU_SLOT} detected='${DETECTED_NAME:-none} (${DETECTED_
 echo "[gpu_bench] out=${OUT_DIR} ptx=${ATOME_PTX_CACHE_DIR}"
 
 run_cmd mkdir -p "${CARGO_TARGET_DIR}" "${OUT_DIR}" "${ATOME_PTX_CACHE_DIR}"
+
+if [[ "${MODE}" == "tests" ]]; then
+  # The GPU test suite needs neither the CLI binary nor the core map. A skipped GPU test is a
+  # failure here (ATOME_REQUIRE_GPU=1), so a run without a usable device cannot pass silently.
+  TEST_LOG="${OUT_DIR}/gpu_tests.log"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] (cd %s && ATOME_REQUIRE_GPU=1 cargo test --release --features cuda -- --nocapture --test-threads=1) | tee %s\n' \
+      "${ROOT_DIR}/service_b/crates/atome-cuda" "${TEST_LOG}"
+  else
+    (
+      cd "${ROOT_DIR}/service_b/crates/atome-cuda"
+      ATOME_REQUIRE_GPU=1 cargo test --release --features cuda -- --nocapture --test-threads=1
+    ) 2>&1 | tee "${TEST_LOG}"
+    echo "[gpu_bench] GPU test suite passed:"
+    grep -E '^test result:' "${TEST_LOG}" || true
+  fi
+  echo "[gpu_bench] COMPLETE -> ${OUT_DIR}/"
+  exit 0
+fi
+
 run_cmd make -C "${ROOT_DIR}" release-cuda
 if [[ ! -f "${ROOT_DIR}/data/core_maps/superphenix_919.json" ]]; then
   run_cmd make -C "${ROOT_DIR}" core-map "CLI_FEATURES=--no-default-features --features cuda"
