@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Zero-Python Google Colab High-RAM CPU JEFF-3.3 -> NJOY2016 ECCO-33 -> Headless OpenMC
-# -> Service A Schema v1.5 NuclearDataBundle Pipeline (pre-M8b real 33-group bundle builder).
+# Zero-Python Google Colab High-RAM CPU JEFF-3.3 -> NJOY2016 ECCO-33 (GROUPR, optional ERRORR)
+# -> Headless OpenMC -> Service A NuclearDataBundle pipeline (Schema v1.5; v2.0 with the ERRORR
+# covariances of --with-covariances).
 #
 # Strict rules:
 # - Zero Python scripts, wrappers, or packages anywhere.
-# - Safe dry-run by default via --dry-run (verifies script logic without running NJOY/OpenMC).
+# - Safe dry-run via --dry-run (prints every step without network access, NJOY or OpenMC).
 # - Supports checkpointed reuse (--skip-njoy / --skip-openmc) over persistent Google Drive caches.
 
 set -euo pipefail
@@ -19,13 +20,22 @@ else
   DEFAULT_CACHE="${HOME}/.cache/atome"
 fi
 
+# JEFF-3.3 incident-neutron sublibrary (OECD/NEA, CC-BY-4.0) and NJOY2016 (BSD-style licence).
+JEFF33_URL="https://data.oecd-nea.org/api/records/bh7jn-rm903/files/JEFF33-n.tgz/content"
+JEFF33_TGZ_MD5="e540bbf95179257280c61acfa75c83de"
+NJOY2016_GIT="https://github.com/njoy/NJOY2016.git"
+
 DRY_RUN=0
 SKIP_NJOY=0
 SKIP_OPENMC=0
+FETCH_ENDF=0
+INSTALL_NJOY=0
+WITH_COV=0
 THREADS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 8)"
 DATA_DIR="${ATOME_JEFF33_DATA_DIR:-${DEFAULT_CACHE}/jeff33_endf}"
 WORK_DIR="${ATOME_JEFF33_WORK_DIR:-${DEFAULT_CACHE}/jeff33_work}"
-OUT_BUNDLE="${ATOME_JEFF33_BUNDLE_DIR:-${DEFAULT_CACHE}/bundles/spx_jeff33_ecco33_v15}"
+OUT_BUNDLE="${ATOME_JEFF33_BUNDLE_DIR:-}"
+NJOY_SRC_DIR="${ATOME_NJOY_DIR:-}"
 NJOY_BIN="${NJOY_BIN:-njoy}"
 OPENMC_BIN="${OPENMC_BIN:-openmc}"
 OPENMC_CROSS_SECTIONS_PATH="${OPENMC_CROSS_SECTIONS:-${DATA_DIR}/openmc_jeff33/cross_sections.xml}"
@@ -34,18 +44,34 @@ usage() {
   cat <<'EOF'
 Usage: scripts/colab_jeff33_pipeline.sh [OPTIONS]
 
-Zero-Python pipeline generating a SHA-256-locked Schema v1.5 33-group JEFF-3.3
-Superphenix NuclearDataBundle using NJOY2016 + headless OpenMC + OxCaml Service A.
+Zero-Python pipeline generating a SHA-256-locked 33-group JEFF-3.3 Superphenix
+NuclearDataBundle (Schema v1.5, or v2.0 with --with-covariances) using NJOY2016 +
+headless OpenMC + OxCaml Service A.
 
 Options:
-  --dry-run             Print every step without executing external binaries
-  --skip-njoy           Reuse cached GENDF tapes inside <work-dir>/gendf/
+  --dry-run             Print every step without network access or external binaries
+  --fetch-endf          Download JEFF33-n.tgz (OECD/NEA, CC-BY-4.0, ~470 MB) into <data-dir>
+                        unless present, check its MD5, and extract the needed
+                        endf6/*.jeff33 tapes into <data-dir>/endf/
+  --install-njoy        Clone and build NJOY2016 (git, cmake >= 3.15, gfortran; its CMake also
+                        looks for Python 3, present on Colab) into <njoy-dir> unless already
+                        built, and run NJOY from there (gfortran/cmake come from apt-get, only
+                        when missing; gfortran 11.3 is known to crash on NJOY2016)
+  --njoy-dir <dir>      NJOY2016 source/build cache (default: <data-dir>/../njoy2016)
+  --with-covariances    Also run NJOY ERRORR after GROUPR (tape31 MF33 cross sections, tape32
+                        MF31 nubar, tape33 MF35 fission spectrum, each only when the ENDF tape
+                        has the data), keep the tapes next to the GENDF and build a Schema v2.0
+                        bundle with /uq/covariances (default bundle dir: ..._v20)
+  --skip-njoy           Reuse cached GENDF (and ERRORR) tapes inside <work-dir>/gendf/
   --skip-openmc         Reuse cached OpenMC statepoint.*.h5 files inside <work-dir>/openmc_tier1/
-  --threads <N>         OpenMC/Rayon thread count (default: logical cores)
-  --data-dir <dir>      JEFF-3.3 ENDF-6 tapes & OpenMC HDF5 library root
-  --work-dir <dir>      Checkpointed intermediate NJOY GENDF & OpenMC decks directory
-  --out-bundle <dir>    Destination Schema v1.5 NuclearDataBundle directory
+  --threads <N>         OpenMC/Rayon/make thread count (default: logical cores)
+  --data-dir <dir>      JEFF-3.3 ENDF-6 tapes (<dir>/endf/*.jeff33) & OpenMC HDF5 library root
+  --work-dir <dir>      Checkpointed intermediate NJOY GENDF/ERRORR & OpenMC decks directory
+  --out-bundle <dir>    Destination NuclearDataBundle directory
   -h, --help            Show this help message
+
+Environment: NJOY_BIN, OPENMC_BIN, OPENMC_CROSS_SECTIONS, ATOME_JEFF33_DATA_DIR,
+ATOME_JEFF33_WORK_DIR, ATOME_JEFF33_BUNDLE_DIR, ATOME_NJOY_DIR.
 EOF
 }
 
@@ -54,6 +80,9 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --skip-njoy) SKIP_NJOY=1; shift ;;
     --skip-openmc) SKIP_OPENMC=1; shift ;;
+    --fetch-endf) FETCH_ENDF=1; shift ;;
+    --install-njoy) INSTALL_NJOY=1; shift ;;
+    --with-covariances) WITH_COV=1; shift ;;
     --threads)
       [[ $# -ge 2 ]] || { echo "error: --threads requires <N>" >&2; exit 2; }
       THREADS="$2"; shift 2 ;;
@@ -66,10 +95,22 @@ while [[ $# -gt 0 ]]; do
     --out-bundle)
       [[ $# -ge 2 ]] || { echo "error: --out-bundle requires <dir>" >&2; exit 2; }
       OUT_BUNDLE="$2"; shift 2 ;;
+    --njoy-dir)
+      [[ $# -ge 2 ]] || { echo "error: --njoy-dir requires <dir>" >&2; exit 2; }
+      NJOY_SRC_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ -z "${OUT_BUNDLE}" ]]; then
+  if [[ "${WITH_COV}" -eq 1 ]]; then
+    OUT_BUNDLE="${DEFAULT_CACHE}/bundles/spx_jeff33_ecco33_v20"
+  else
+    OUT_BUNDLE="${DEFAULT_CACHE}/bundles/spx_jeff33_ecco33_v15"
+  fi
+fi
+NJOY_SRC_DIR="${NJOY_SRC_DIR:-$(dirname "${DATA_DIR}")/njoy2016}"
 
 run_cmd() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -81,7 +122,11 @@ run_cmd() {
 }
 
 service_a_cmd() {
-  if [[ -d "${SERVICE_A_DIR}/_opam" ]]; then
+  # A prebuilt Service A executable (e.g. cached on Drive by `scripts/colab --mode gpu`) skips
+  # the OxCaml switch entirely.
+  if [[ -n "${ATOME_SERVICE_A_BIN:-}" ]]; then
+    run_cmd "${ATOME_SERVICE_A_BIN}" "$@"
+  elif [[ -d "${SERVICE_A_DIR}/_opam" ]]; then
     run_cmd opam exec --switch="${SERVICE_A_DIR}" -- dune exec --root "${SERVICE_A_DIR}" atome_service_a -- "$@"
   else
     run_cmd dune exec --root "${SERVICE_A_DIR}" atome_service_a -- "$@"
@@ -89,55 +134,257 @@ service_a_cmd() {
 }
 
 # 10 Superphenix core + blanket + coolant + structural steel (Fe56/Cr52/Ni58) + B10 absorber nuclides.
-# Pairs: <ZA>:<ENDF_MAT>:<TAPE_NAME>
+# Triplets: <ZA>:<ENDF_MAT>:<JEFF-3.3 tape, member endf6/<tape> of JEFF33-n.tgz>
 NUCLIDES=(
-  "92235:9228:n-092_U_235.endf"
-  "92238:9237:n-092_U_238.endf"
-  "94239:9437:n-094_Pu_239.endf"
-  "94240:9440:n-094_Pu_240.endf"
-  "94241:9443:n-094_Pu_241.endf"
-  "11023:1125:n-011_Na_023.endf"
-  "26056:2631:n-026_Fe_056.endf"
-  "24052:2431:n-024_Cr_052.endf"
-  "28058:2825:n-028_Ni_058.endf"
-  "5010:525:n-005_B_010.endf"
+  "92235:9228:92-U-235g.jeff33"
+  "92238:9237:92-U-238g.jeff33"
+  "94239:9437:94-Pu-239g.jeff33"
+  "94240:9440:94-Pu-240g.jeff33"
+  "94241:9443:94-Pu-241g.jeff33"
+  "11023:1125:11-Na-23g.jeff33"
+  "26056:2631:26-Fe-56g.jeff33"
+  "24052:2431:24-Cr-52g.jeff33"
+  "28058:2825:28-Ni-58g.jeff33"
+  "5010:525:5-B-10g.jeff33"
 )
 
+ENDF_DIR="${DATA_DIR}/endf"
 NJOY_DIR="${WORK_DIR}/njoy"
 GENDF_DIR="${WORK_DIR}/gendf"
 OPENMC_DIR="${WORK_DIR}/openmc_tier1"
 JSON_DIR="${WORK_DIR}/json"
 
+md5_of() {
+  if command -v md5sum >/dev/null 2>&1; then
+    md5sum "$1" | awk '{print $1}'
+  elif command -v md5 >/dev/null 2>&1; then
+    md5 -q "$1"
+  else
+    echo "error: neither md5sum nor md5 is available" >&2
+    return 1
+  fi
+}
+
+# Stage 0a: JEFF-3.3 ENDF-6 tapes (only the members listed in NUCLIDES are extracted).
+fetch_endf() {
+  local tgz="${DATA_DIR}/JEFF33-n.tgz"
+  local members=() spec name missing=0
+  for spec in "${NUCLIDES[@]}"; do
+    IFS=':' read -r _ _ name <<< "${spec}"
+    members+=("endf6/${name}")
+    [[ -s "${ENDF_DIR}/${name}" ]] || missing=1
+  done
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] mkdir -p %s\n' "${ENDF_DIR}"
+    printf '[dry-run] (unless %s exists) curl -fL --retry 3 -o %s.part %s && mv %s.part %s\n' \
+      "${tgz}" "${tgz}" "${JEFF33_URL}" "${tgz}" "${tgz}"
+    printf '[dry-run] check md5(%s) = %s\n' "${tgz}" "${JEFF33_TGZ_MD5}"
+    printf '[dry-run] tar -xzf %s -C %s --strip-components=1 %s\n' "${tgz}" "${ENDF_DIR}" "${members[*]}"
+    return 0
+  fi
+  if [[ "${missing}" -eq 0 ]]; then
+    echo "[colab-jeff33] JEFF-3.3 tapes already present in ${ENDF_DIR}"
+    return 0
+  fi
+  mkdir -p "${ENDF_DIR}"
+  if [[ ! -s "${tgz}" ]]; then
+    command -v curl >/dev/null 2>&1 || { echo "error: curl not found (needed by --fetch-endf)" >&2; exit 1; }
+    run_cmd curl -fL --retry 3 --retry-delay 5 -o "${tgz}.part" "${JEFF33_URL}"
+    run_cmd mv "${tgz}.part" "${tgz}"
+  fi
+  local sum
+  sum="$(md5_of "${tgz}")"
+  if [[ "${sum}" != "${JEFF33_TGZ_MD5}" ]]; then
+    echo "error: ${tgz} has MD5 ${sum}, expected ${JEFF33_TGZ_MD5} (delete it and retry)" >&2
+    exit 1
+  fi
+  echo "[colab-jeff33] ${tgz}: MD5 ${sum} OK"
+  run_cmd tar -xzf "${tgz}" -C "${ENDF_DIR}" --strip-components=1 "${members[@]}"
+}
+
+# Stage 0b: NJOY2016 from source (cached; the toolchain is installed only when missing).
+install_njoy() {
+  local bin="${NJOY_SRC_DIR}/build/njoy"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] (unless %s exists) apt-get install -y gfortran cmake (only the missing ones)\n' "${bin}"
+    printf '[dry-run] gfortran --version (warn on 11.3)\n'
+    printf '[dry-run] git clone --depth 1 %s %s\n' "${NJOY2016_GIT}" "${NJOY_SRC_DIR}"
+    printf '[dry-run] (cd %s/build && cmake -DCMAKE_BUILD_TYPE=Release .. && make -j%s)\n' "${NJOY_SRC_DIR}" "${THREADS}"
+    NJOY_BIN="${bin}"
+    return 0
+  fi
+  if [[ -x "${bin}" ]]; then
+    echo "[colab-jeff33] reusing NJOY2016 build ${bin}"
+    NJOY_BIN="${bin}"
+    return 0
+  fi
+  local pkgs=()
+  command -v gfortran >/dev/null 2>&1 || pkgs+=(gfortran)
+  command -v cmake >/dev/null 2>&1 || pkgs+=(cmake)
+  if [[ ${#pkgs[@]} -gt 0 ]]; then
+    command -v apt-get >/dev/null 2>&1 || { echo "error: missing ${pkgs[*]} and no apt-get to install them" >&2; exit 1; }
+    local sudo_cmd=()
+    if [[ "$(id -u)" -ne 0 ]]; then sudo_cmd=(sudo); fi
+    run_cmd ${sudo_cmd[@]+"${sudo_cmd[@]}"} apt-get update -qq
+    run_cmd ${sudo_cmd[@]+"${sudo_cmd[@]}"} apt-get install -y "${pkgs[@]}"
+  fi
+  command -v git >/dev/null 2>&1 || { echo "error: git not found (needed by --install-njoy)" >&2; exit 1; }
+  gfortran --version | head -n 1
+  local gfv
+  gfv="$(gfortran -dumpfullversion 2>/dev/null || gfortran -dumpversion)"
+  if [[ "${gfv}" == 11.3* ]]; then
+    echo "[colab-jeff33] warning: gfortran ${gfv}: gcc 11.3 has an internal compiler error on NJOY2016; install another gfortran if the build fails" >&2
+  fi
+  if [[ ! -d "${NJOY_SRC_DIR}/.git" ]]; then
+    run_cmd git clone --depth 1 "${NJOY2016_GIT}" "${NJOY_SRC_DIR}"
+  fi
+  mkdir -p "${NJOY_SRC_DIR}/build"
+  (cd "${NJOY_SRC_DIR}/build" && run_cmd cmake -DCMAKE_BUILD_TYPE=Release .. && run_cmd make -j"${THREADS}")
+  [[ -x "${bin}" ]] || { echo "error: NJOY2016 build did not produce ${bin}" >&2; exit 1; }
+  NJOY_BIN="${bin}"
+}
+
+# True when the ENDF-6 tape holds a section of file <mf> (and MT <mt> when given).
+endf_has_section() {
+  awk -v mf="$2" -v mt="${3:-0}" '
+    substr($0, 71, 2) + 0 == mf && substr($0, 73, 3) + 0 > 0 && (mt == 0 || substr($0, 73, 3) + 0 == mt) { found = 1; exit }
+    END { exit !found }' "$1"
+}
+
+# ERRORR covariance files to process for one ENDF tape: MF33 (cross sections), MF31 (nubar)
+# and MF35/MT18 (fission spectrum: ERRORR aborts without it) when present.
+errorr_mfcovs() {
+  local f="$1" list=""
+  if [[ ! -r "${f}" ]]; then
+    echo "33,31,35"
+    return 0
+  fi
+  if endf_has_section "${f}" 33; then list="33"; fi
+  if endf_has_section "${f}" 31; then list="${list:+${list},}31"; fi
+  if endf_has_section "${f}" 35 18; then list="${list:+${list},}35"; fi
+  echo "${list}"
+}
+
+# ERRORR output unit of a covariance file (see Service A emit-njoy-errorr-deck).
+errorr_unit() {
+  case "$1" in
+    33) echo 31 ;;
+    31) echo 32 ;;
+    35) echo 33 ;;
+  esac
+}
+
+json_list() {
+  local out="" p
+  for p in "$@"; do
+    out="${out:+${out}, }\"${p}\""
+  done
+  printf '%s' "${out}"
+}
+
+njoy_version() {
+  local v=""
+  v="$(cd "${NJOY_DIR}" && printf 'stop\n' | "${NJOY_BIN}" 2>/dev/null | grep -Eo '20[0-9]{2}\.[0-9]+' | head -n 1 || true)"
+  if [[ -n "${v}" ]]; then echo "NJOY${v}"; else echo "NJOY2016"; fi
+}
+
+if [[ "${FETCH_ENDF}" -eq 1 ]]; then
+  fetch_endf
+fi
+if [[ "${INSTALL_NJOY}" -eq 1 ]]; then
+  install_njoy
+fi
+
 run_cmd mkdir -p "${NJOY_DIR}" "${GENDF_DIR}" "${OPENMC_DIR}" "${JSON_DIR}" "${OUT_BUNDLE}"
 
-# Stage 1: Emit NJOY2016 ECCO-33 input decks via OxCaml Service A and produce GENDF tapes.
+# Stage 1: Emit NJOY2016 ECCO-33 decks via OxCaml Service A and produce GENDF (+ ERRORR) tapes.
 GENDF_FILES=()
+MF1_MT458_FILES=()
+ERRORR_FILES=()
 for spec in "${NUCLIDES[@]}"; do
   IFS=':' read -r za mat endf_name <<< "${spec}"
   deck_path="${NJOY_DIR}/njoy_${za}.inp"
   gendf_path="${GENDF_DIR}/gendf_${za}.dat"
-  endf_path="${DATA_DIR}/endf/${endf_name}"
+  endf_path="${ENDF_DIR}/${endf_name}"
+  run_dir="${NJOY_DIR}/run_${za}"
   GENDF_FILES+=("${gendf_path}")
+  # Actinides carry MF1/MT458 (fission energy release), which build-from-endf requires.
+  if [[ "${za}" -ge 90000 ]]; then
+    MF1_MT458_FILES+=("${endf_path}")
+  fi
 
-  service_a_cmd emit-njoy-deck "${za}" "${mat}" "${deck_path}"
+  mfcovs=""
+  if [[ "${WITH_COV}" -eq 1 ]]; then
+    mfcovs="$(errorr_mfcovs "${endf_path}")"
+    if [[ ! -r "${endf_path}" ]]; then
+      echo "[colab-jeff33] ${endf_name} not readable yet: assuming ERRORR mfcov ${mfcovs}"
+    fi
+  fi
+  errorr_outputs=()
+  if [[ -n "${mfcovs}" ]]; then
+    service_a_cmd emit-njoy-errorr-deck "${za}" "${mat}" "${deck_path}" "${mfcovs}"
+    IFS=',' read -r -a mfcov_list <<< "${mfcovs}"
+    for mfcov in "${mfcov_list[@]}"; do
+      errorr_outputs+=("${mfcov}:$(errorr_unit "${mfcov}"):${GENDF_DIR}/errorr_${za}_mf${mfcov}.tape")
+    done
+  else
+    if [[ "${WITH_COV}" -eq 1 ]]; then
+      echo "[colab-jeff33] ${endf_name}: no MF31/MF33/MF35 covariance data, GROUPR only"
+    fi
+    service_a_cmd emit-njoy-deck "${za}" "${mat}" "${deck_path}"
+  fi
 
   if [[ "${SKIP_NJOY}" -eq 0 ]]; then
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      printf '[dry-run] (cd %s && ln -sf %s tape20 && %s < %s && cp tape25 %s)\n' \
-        "${NJOY_DIR}/run_${za}" "${endf_path}" "${NJOY_BIN}" "${deck_path}" "${gendf_path}"
+      printf '[dry-run] (cd %s && ln -sf %s tape20 && %s < %s > njoy.log 2> njoy_listing.txt && cp tape25 %s)\n' \
+        "${run_dir}" "${endf_path}" "${NJOY_BIN}" "${deck_path}" "${gendf_path}"
+      for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
+        IFS=':' read -r mfcov unit tape_path <<< "${out}"
+        printf '[dry-run] cp %s/tape%s %s (ERRORR mfcov=%s, if non-empty)\n' "${run_dir}" "${unit}" "${tape_path}" "${mfcov}"
+      done
     else
+      cached=0
       if [[ -s "${gendf_path}" ]]; then
-        echo "[colab-jeff33] reusing cached ${gendf_path}"
+        cached=1
+        for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
+          IFS=':' read -r _ _ tape_path <<< "${out}"
+          [[ -e "${tape_path}" ]] || cached=0
+        done
+      fi
+      if [[ "${cached}" -eq 1 ]]; then
+        echo "[colab-jeff33] reusing cached ${gendf_path}${errorr_outputs[0]+ and its ERRORR tapes}"
       else
-        command -v "${NJOY_BIN}" >/dev/null 2>&1 || { echo "error: ${NJOY_BIN} not found (or pass --skip-njoy)" >&2; exit 1; }
-        [[ -r "${endf_path}" ]] || { echo "error: missing JEFF-3.3 ENDF tape ${endf_path}" >&2; exit 1; }
-        mkdir -p "${NJOY_DIR}/run_${za}"
-        ln -sf "${endf_path}" "${NJOY_DIR}/run_${za}/tape20"
-        (cd "${NJOY_DIR}/run_${za}" && "${NJOY_BIN}" < "${deck_path}" > njoy.log)
-        cp "${NJOY_DIR}/run_${za}/tape25" "${gendf_path}"
+        command -v "${NJOY_BIN}" >/dev/null 2>&1 || { echo "error: ${NJOY_BIN} not found (pass --install-njoy or --skip-njoy)" >&2; exit 1; }
+        [[ -r "${endf_path}" ]] || { echo "error: missing JEFF-3.3 ENDF tape ${endf_path} (pass --fetch-endf)" >&2; exit 1; }
+        rm -rf "${run_dir}"
+        mkdir -p "${run_dir}"
+        ln -sf "${endf_path}" "${run_dir}/tape20"
+        echo "[colab-jeff33] NJOY2016 ${za} (${endf_name})${mfcovs:+ GROUPR + ERRORR mfcov ${mfcovs}}"
+        if ! (cd "${run_dir}" && "${NJOY_BIN}" < "${deck_path}" > njoy.log 2> njoy_listing.txt); then
+          echo "error: NJOY2016 failed for ${za}; tail of ${run_dir}/njoy.log and njoy_listing.txt:" >&2
+          tail -n 20 "${run_dir}/njoy.log" >&2 || true
+          tail -n 40 "${run_dir}/njoy_listing.txt" >&2 || true
+          exit 1
+        fi
+        cp "${run_dir}/tape25" "${gendf_path}"
+        for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
+          IFS=':' read -r mfcov unit tape_path <<< "${out}"
+          if [[ -s "${run_dir}/tape${unit}" ]]; then
+            cp "${run_dir}/tape${unit}" "${tape_path}"
+          else
+            echo "[colab-jeff33] warning: ERRORR mfcov=${mfcov} wrote no covariances for ${za}" >&2
+            : > "${tape_path}"
+          fi
+        done
       fi
     fi
   fi
+  for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
+    IFS=':' read -r _ _ tape_path <<< "${out}"
+    if [[ "${DRY_RUN}" -eq 1 || -s "${tape_path}" ]]; then
+      ERRORR_FILES+=("${tape_path}")
+    fi
+  done
 done
 
 # Stage 2: Emit 5 headless OpenMC Tier 1 exact-pin & color-set XML decks and run OpenMC.
@@ -167,7 +414,8 @@ latest_sp() {
   ls -t "$1"/statepoint.*.h5 2>/dev/null | head -n 1 || true
 }
 
-# Stage 3: Extract Schema v1.5 pin form factors & Fig 6.27C SCP+DIMEP SPH via OxCaml Service A.
+# Stage 3: Extract Schema v1.5 pin form factors & Fig 6.27C SCP+DIMEP SPH via OxCaml Service A,
+# then build the bundle (Schema v2.0 when ERRORR covariances are given).
 IC_PR_JSON="${JSON_DIR}/pin_recon_ic.json"
 OC_PR_JSON="${JSON_DIR}/pin_recon_oc.json"
 RB_PR_JSON="${JSON_DIR}/pin_recon_rb.json"
@@ -180,6 +428,10 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] service_a pin-recon-from-openmc <mox_271/statepoint.h5> 1 oc_mox 271 %s\n' "${OC_PR_JSON}"
   printf '[dry-run] service_a pin-recon-from-openmc <rb_91/statepoint.h5> 1 rad_blanket 91 %s\n' "${RB_PR_JSON}"
   printf '[dry-run] merge %s + %s + %s -> %s (pure bash/sed)\n' "${IC_PR_JSON}" "${OC_PR_JSON}" "${RB_PR_JSON}" "${MERGED_PR_JSON}"
+  printf '[dry-run] config mf1_mt458_files: %s\n' "$(json_list "${MF1_MT458_FILES[@]}")"
+  if [[ "${WITH_COV}" -eq 1 ]]; then
+    printf '[dry-run] config errorr_files (non-empty tapes only): %s\n' "$(json_list "${ERRORR_FILES[@]+"${ERRORR_FILES[@]}"}")"
+  fi
   printf '[dry-run] write %s -> service_a build-from-endf %s %s\n' "${CFG_JSON}" "${CFG_JSON}" "${OUT_BUNDLE}"
   printf '[dry-run] (cd %s && cargo run --release -p atome-cli --no-default-features --locked -- inspect-bundle %s)\n' "${SERVICE_B_DIR}" "${OUT_BUNDLE}"
   exit 0
@@ -218,16 +470,9 @@ if [[ -s "${IC_PR_JSON}" && -s "${OC_PR_JSON}" && -s "${RB_PR_JSON}" ]]; then
   PIN_RECON_FIELD="\"${MERGED_PR_JSON}\""
 fi
 
-NJOY_VER="$("${NJOY_BIN}" --version 2>/dev/null | head -n 1 || echo "NJOY2016")"
+# NJOY2016 ignores command-line options: feed it a bare 'stop' and read the version banner.
+NJOY_VER="$(njoy_version)"
 OPENMC_VER="$("${OPENMC_BIN}" --version 2>/dev/null | head -n 1 || echo "OpenMC-0.15+")"
-
-GENDF_JSON_LIST=""
-for gp in "${GENDF_FILES[@]}"; do
-  if [[ -n "${GENDF_JSON_LIST}" ]]; then
-    GENDF_JSON_LIST="${GENDF_JSON_LIST}, "
-  fi
-  GENDF_JSON_LIST="${GENDF_JSON_LIST}\"${gp}\""
-done
 
 SPH_OPENMC_JSON="null"
 if [[ -n "${SP_SCP}" && -r "${SPH_JSON}" ]]; then
@@ -240,20 +485,40 @@ if [[ -s "${SPH_JSON}" ]]; then
   SPH_JSON_FIELD="\"${SPH_JSON}\""
 fi
 
+for endf_tape in "${MF1_MT458_FILES[@]}"; do
+  [[ -r "${endf_tape}" ]] || { echo "error: missing ${endf_tape}: build-from-endf reads the actinide fission energies (MF1/MT458) from it (pass --fetch-endf)" >&2; exit 1; }
+done
+
+LIBRARY_ID="JEFF-3.3-ECCO33-SPX-V15"
+ERRORR_JSON_FIELD="[]"
+if [[ "${WITH_COV}" -eq 1 ]]; then
+  if [[ ${#ERRORR_FILES[@]} -eq 0 ]]; then
+    echo "error: --with-covariances but no ERRORR tape holds covariances" >&2
+    exit 1
+  fi
+  LIBRARY_ID="JEFF-3.3-ECCO33-SPX-V20-COV"
+  ERRORR_JSON_FIELD="[$(json_list "${ERRORR_FILES[@]}")]"
+fi
+
+# Region IDs, mean chords and Dancoff factors: exactly the 10 regions of Service B's
+# Superphenix model (SPX_REGION_IDS), in its order; the SCP follower (sodium-filled, steel
+# guide) takes the sodium-plenum values.
 cat > "${CFG_JSON}" <<EOF
 {
-  "library_id": "JEFF-3.3-ECCO33-SPX-V15",
+  "library_id": "${LIBRARY_ID}",
   "njoy_version": "${NJOY_VER}",
   "openmc_version": "${OPENMC_VER}",
   "allow_upscatter": false,
-  "region_ids": ["ic_mox", "oc_mox", "rad_blanket", "axial_blanket", "scp_absorber", "sac_absorber", "dimep_diluent", "steel_reflector", "na_plenum"],
-  "gendf_files": [${GENDF_JSON_LIST}],
+  "region_ids": ["ic_mox", "oc_mox", "rad_blanket", "ax_blanket", "scp_abs", "scp_foll", "sac_abs", "dimep_dil", "steel_refl", "na_plenum"],
+  "gendf_files": [$(json_list "${GENDF_FILES[@]}")],
+  "mf1_mt458_files": [$(json_list "${MF1_MT458_FILES[@]}")],
+  "errorr_files": ${ERRORR_JSON_FIELD},
   "sph_json": ${SPH_JSON_FIELD},
   "sph_openmc": ${SPH_OPENMC_JSON},
   "pin_recon_json": ${PIN_RECON_FIELD},
   "bell_factor": 1.20,
-  "mean_chord_cm": [0.60, 0.60, 1.12, 0.72, 1.40, 1.40, 0.85, 2.50, 3.00],
-  "dancoff": [0.30, 0.30, 0.22, 0.28, 0.15, 0.15, 0.20, 0.10, 0.05]
+  "mean_chord_cm": [0.60, 0.60, 1.12, 0.72, 1.40, 3.00, 1.40, 0.85, 2.50, 3.00],
+  "dancoff": [0.30, 0.30, 0.22, 0.28, 0.15, 0.05, 0.15, 0.20, 0.10, 0.05]
 }
 EOF
 
@@ -266,4 +531,8 @@ elif command -v shasum >/dev/null 2>&1; then
   (cd "${OUT_BUNDLE}" && shasum -a 256 bundle.h5 manifest.json > SHA256SUMS)
 fi
 
-echo "[colab-jeff33] Schema v1.5 JEFF-3.3 bundle ready at ${OUT_BUNDLE}"
+if [[ "${WITH_COV}" -eq 1 ]]; then
+  echo "[colab-jeff33] Schema v2.0 JEFF-3.3 bundle (with ERRORR covariances) ready at ${OUT_BUNDLE}"
+else
+  echo "[colab-jeff33] Schema v1.5 JEFF-3.3 bundle ready at ${OUT_BUNDLE}"
+fi

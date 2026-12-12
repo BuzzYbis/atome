@@ -61,6 +61,29 @@ pub(crate) struct M6NucSpec {
 }
 
 pub(crate) fn make_m6_2g_nuclide(spec: M6NucSpec) -> NuclideData {
+    make_m6_2g_nuclide_scaled(spec, 1.0)
+}
+
+/// Multipliers of the M6 two-group data (the M8c transient BEPU; all `1.0` nominal, which
+/// reproduces [`build_m6_bundle`] bit for bit): the delayed-neutron fraction, the Doppler
+/// broadening (the departure of the resonance self-shielding factors from one) and the inverse
+/// neutron speeds (the prompt generation time).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct M6Scales {
+    pub(crate) beta: f64,
+    pub(crate) doppler: f64,
+    pub(crate) inv_vel: f64,
+}
+
+impl M6Scales {
+    pub(crate) const NOMINAL: Self = Self {
+        beta: 1.0,
+        doppler: 1.0,
+        inv_vel: 1.0,
+    };
+}
+
+fn make_m6_2g_nuclide_scaled(spec: M6NucSpec, beta_scale: f64) -> NuclideData {
     let (n_rx, n_ss, g, idel) = (9_usize, 5_usize, 2_usize, 8_usize);
     let mut f_factors = Vec::with_capacity(n_ss * 2 * 2 * g);
     for _rx in 0..n_ss {
@@ -105,7 +128,7 @@ pub(crate) fn make_m6_2g_nuclide(spec: M6NucSpec) -> NuclideData {
         indices: vec![0, 1],
         values: vec![0.15 * s0_diag[0], 0.10 * s0_diag[1]],
     };
-    let beta_tot = 0.003_707_f64;
+    let beta_tot = 0.003_707_f64 * beta_scale;
     let beta_weights = [0.032, 0.166, 0.161, 0.219, 0.180, 0.130, 0.082, 0.030];
     let mut chi_delayed = Vec::with_capacity(idel * g);
     let mut nu_delayed = Vec::with_capacity(idel * g);
@@ -149,9 +172,27 @@ pub(crate) fn make_m6_2g_nuclide(spec: M6NucSpec) -> NuclideData {
     }
 }
 
-fn build_m6_nuclides() -> Vec<NuclideData> {
+fn build_m6_nuclides(scales: M6Scales) -> Vec<NuclideData> {
+    // The Doppler multiplier scales the departure of every self-shielding factor from one
+    // (exactly the nominal grid when it is one).
+    let dop = |f: [f64; 4]| -> [f64; 4] {
+        if (scales.doppler - 1.0).abs() > 0.0 {
+            f.map(|v| 1.0 + scales.doppler * (v - 1.0))
+        } else {
+            f
+        }
+    };
+    let make = |spec: M6NucSpec| {
+        make_m6_2g_nuclide_scaled(
+            M6NucSpec {
+                capt_f_grid: dop(spec.capt_f_grid),
+                ..spec
+            },
+            scales.beta,
+        )
+    };
     vec![
-        make_m6_2g_nuclide(M6NucSpec {
+        make(M6NucSpec {
             zai: 922_380,
             mass: 238.05,
             sig_c: [0.05, 0.36],
@@ -162,7 +203,7 @@ fn build_m6_nuclides() -> Vec<NuclideData> {
             kappa_tot_j: 3.25e-11,
             capt_f_grid: [1.00, 1.02, 1.32, 1.26],
         }),
-        make_m6_2g_nuclide(M6NucSpec {
+        make(M6NucSpec {
             zai: 942_390,
             mass: 239.05,
             sig_c: [0.04, 0.38],
@@ -173,7 +214,7 @@ fn build_m6_nuclides() -> Vec<NuclideData> {
             kappa_tot_j: 3.32e-11,
             capt_f_grid: [1.0, 1.0, 1.0, 1.0],
         }),
-        make_m6_2g_nuclide(M6NucSpec {
+        make(M6NucSpec {
             zai: 110_230,
             mass: 22.99,
             sig_c: [0.0005, 0.0018],
@@ -184,7 +225,7 @@ fn build_m6_nuclides() -> Vec<NuclideData> {
             kappa_tot_j: 0.0,
             capt_f_grid: [1.0, 1.0, 1.0, 1.0],
         }),
-        make_m6_2g_nuclide(M6NucSpec {
+        make(M6NucSpec {
             zai: 260_560,
             mass: 55.93,
             sig_c: [0.004, 0.012],
@@ -195,7 +236,7 @@ fn build_m6_nuclides() -> Vec<NuclideData> {
             kappa_tot_j: 0.0,
             capt_f_grid: [1.00, 1.01, 1.08, 1.06],
         }),
-        make_m6_2g_nuclide(M6NucSpec {
+        make(M6NucSpec {
             zai: 50_100,
             mass: 10.01,
             sig_c: [0.40, 2.80],
@@ -210,6 +251,17 @@ fn build_m6_nuclides() -> Vec<NuclideData> {
 }
 
 pub(crate) fn build_m6_bundle(lib_id: &str) -> Result<(NuclearDataBundle, Vec<u32>), String> {
+    build_m6_bundle_scaled(lib_id, M6Scales::NOMINAL)
+}
+
+/// [`build_m6_bundle`] with the kinetics and Doppler data scaled by `scales` (M8c replicas).
+///
+/// # Errors
+/// Returns an error if the bundle fails validation.
+pub(crate) fn build_m6_bundle_scaled(
+    lib_id: &str,
+    scales: M6Scales,
+) -> Result<(NuclearDataBundle, Vec<u32>), String> {
     let temps = vec![600.0_f64, 1500.0];
     let sqrt_t: Vec<f64> = temps.iter().map(|t| t.sqrt()).collect();
     let sqrt_t_keys = encode_strictly_ascending_f64_keys(&sqrt_t, "sqrt_t")
@@ -237,7 +289,7 @@ pub(crate) fn build_m6_bundle(lib_id: &str) -> Result<(NuclearDataBundle, Vec<u3
         "elastic".to_string(),
         "p1_transport".to_string(),
     ];
-    let nuclides = build_m6_nuclides();
+    let nuclides = build_m6_nuclides(scales);
     let zais = vec![922_380, 942_390, 110_230, 260_560, 50_100];
     let delayed_lambda_s_inv = jeff8_lambdas();
     let manifest = Manifest {
@@ -269,7 +321,10 @@ pub(crate) fn build_m6_bundle(lib_id: &str) -> Result<(NuclearDataBundle, Vec<u3
     };
     let bundle = NuclearDataBundle::try_new(
         manifest,
-        vec![1.2e-9, 1.2e-8, 1.2e-9, 1.2e-8, 1.2e-9, 1.2e-8],
+        [1.2e-9, 1.2e-8, 1.2e-9, 1.2e-8, 1.2e-9, 1.2e-8]
+            .iter()
+            .map(|v| v * scales.inv_vel)
+            .collect(),
         EscapeXsMetadata {
             bell_factor: 1.2,
             mean_chord_cm: vec![0.6, 0.6, 0.9],
@@ -454,6 +509,30 @@ pub(crate) fn build_transient_fixture_with_shells(
     ),
     String,
 > {
+    build_transient_fixture_scaled(n_r, n_z, pin_shells, th_cfg, None)
+}
+
+/// [`build_transient_fixture_with_shells`] whose channels carry the closure multipliers
+/// `scales` (M8c replicas; `None` builds the nominal channels).
+///
+/// # Errors
+/// Returns an error if the mesh, a channel or the TH model cannot be built.
+pub(crate) fn build_transient_fixture_scaled(
+    n_r: usize,
+    n_z: usize,
+    pin_shells: (usize, usize),
+    th_cfg: ThModelConfig,
+    scales: Option<atome_th::ClosureScales>,
+) -> Result<
+    (
+        RzMesh,
+        MultiChannelThModel,
+        CoreBoundaryInputs,
+        Vec<f64>,
+        ThSpatialMapper,
+    ),
+    String,
+> {
     let r_edges = uniform_edges(88.0, n_r);
     let z_edges = uniform_edges(100.0, n_z);
     let dz_m: Vec<f64> = z_edges.windows(2).map(|w| (w[1] - w[0]) * 1.0e-2).collect();
@@ -510,7 +589,19 @@ pub(crate) fn build_transient_fixture_with_shells(
             )
         }
         .map_err(|e| format!("transient ch {ir}: {e:?}"))?;
+        let spec = match scales {
+            Some(s) => spec
+                .with_closure_scales(s)
+                .map_err(|e| format!("transient ch {ir} closures: {e:?}"))?,
+            None => spec,
+        };
         ch_specs.push(spec);
+    }
+    // M8c replicas (closure multipliers given) compute temperatures past the solidus instead of
+    // stopping on the melt alarm; the nominal fixtures keep the alarm.
+    let mut th_cfg = th_cfg;
+    if scales.is_some() {
+        th_cfg.pin_cfg.check_melt = false;
     }
     let th_model = MultiChannelThModel::try_new(ch_specs, vec![], th_cfg)
         .map_err(|e| format!("transient TH model: {e:?}"))?;

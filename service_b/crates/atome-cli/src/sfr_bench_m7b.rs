@@ -853,7 +853,7 @@ fn build_ecco33_scattering_csr(sig_t: &[f64], sig_a: &[f64]) -> Result<CsrMatrix
     dense_to_csr(ng, &s0_dense)
 }
 
-fn build_spx_ecco33_region_data(
+pub(crate) fn build_spx_ecco33_region_data(
     reg: usize,
     lut: SpxRegionIndices,
 ) -> Result<Ecco33RegionData, String> {

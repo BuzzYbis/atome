@@ -56,6 +56,9 @@ mod cuda_cli;
 mod gpu_profile_cli;
 mod host_hw;
 mod m0_m1_cli;
+mod m8c_cli;
+mod m8c_steady;
+mod m8c_transient;
 mod oracle_cli;
 mod precision;
 mod profile;
@@ -3383,6 +3386,7 @@ pub fn run() -> ExitCode {
         "m7b-bench" => dispatch_m7b_command(&args),
         "m8a-bench" => sfr_bench_m8a::dispatch_m8a_bench(&args),
         "uq-ensemble" => uq_cli::dispatch_uq_ensemble(&args),
+        "m8c-bench" => m8c_cli::dispatch_m8c_bench(&args),
         "dump-oracle" => oracle_cli::dispatch_dump_oracle(&args),
         "cuda-probe" => dispatch_cuda_only_cmd("cuda-probe", &args),
         "cuda-verify-oracle" => dispatch_cuda_only_cmd("cuda-verify-oracle", &args),
@@ -3391,7 +3395,7 @@ pub fn run() -> ExitCode {
         "report-assets-gpu" => dispatch_cuda_only_cmd("report-assets-gpu", &args),
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | uq-ensemble | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
+                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | uq-ensemble | m8c-bench | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
             );
             ExitCode::from(2)
         }

@@ -1320,6 +1320,600 @@ let test_schema_v15_pin_recon_and_tier1_decks () =
        && contains_substring ~needle:"Fig. 6.20" tr_geom)
 ;;
 
+(* ---- M8c: NJOY ERRORR covariances (schema 2.0.0) ---- *)
+
+let count_lines_equal deck target =
+  List.fold_left
+    (fun acc l -> if String.trim l = target then acc + 1 else acc)
+    0
+    (String.split_on_char '\n' deck)
+;;
+
+let test_errorr_deck () =
+  let open Atome_bundle in
+  let bounds = [| 1.0e7; 1.0e5; 1.0e3; 1.0; 1.0e-5 |] in
+  let temps = [| 600.0; 1200.0 |] in
+  let s0 = [| 1.0e10; 1.0e2; 10.0 |] in
+  let plain =
+    External_decks.emit_njoy2016_deck
+      ~za:92235
+      ~mat:9228
+      ~library_name:"JEFF-3.3"
+      ~temp_grid_k:temps
+      ~sigma0_grid_b:s0
+      ~energy_bounds_ev:bounds
+  in
+  (* G+1 = 5 bounds fill a line: the closing '/' must stay on that line, otherwise it
+     would end the next list-directed read (the iwt=4 weight card). *)
+  Alcotest.(check int)
+    "no lone '/' line in the GROUPR deck"
+    0
+    (count_lines_equal plain "/");
+  let errorr mfcovs =
+    External_decks.emit_njoy2016_errorr_deck
+      ~za:92235
+      ~mat:9228
+      ~library_name:"JEFF-3.3"
+      ~temp_grid_k:temps
+      ~sigma0_grid_b:s0
+      ~energy_bounds_ev:bounds
+      ~mfcovs
+  in
+  match errorr [ 33; 31; 35 ] with
+  | Error msg -> Alcotest.fail msg
+  | Ok deck ->
+    let groupr_part = String.sub plain 0 (String.length plain - String.length "stop\n") in
+    Alcotest.(check bool)
+      "ERRORR deck starts with the unchanged GROUPR deck"
+      true
+      (String.length deck > String.length groupr_part
+       && String.sub deck 0 (String.length groupr_part) = groupr_part);
+    Alcotest.(check int) "three errorr runs" 3 (count_lines_equal deck "errorr");
+    Alcotest.(check int) "one stop" 1 (count_lines_equal deck "stop");
+    Alcotest.(check bool)
+      "deck ends with stop"
+      true
+      (String.ends_with ~suffix:"\nstop\n" deck);
+    List.iter
+      (fun card -> Alcotest.(check int) ("card " ^ card) 1 (count_lines_equal deck card))
+      [ "-21 0 25 31 0 0 /"
+      ; "-21 0 25 32 0 0 /"
+      ; "-21 0 25 33 0 0 /"
+      ; "0 33 /"
+      ; "0 31 /"
+      ; "0 35 1 1 -1 2.0e6 /"
+      ];
+    Alcotest.(check int)
+      "matd ign=1 iwt=4 relative"
+      3
+      (count_lines_equal deck "9228 1 4 1 1 /");
+    Alcotest.(check int)
+      "tempin = first GROUPR temperature"
+      3
+      (count_lines_equal deck "0 600 /");
+    Alcotest.(check int) "ngn card per run (+ GROUPR)" 4 (count_lines_equal deck "4 /");
+    Alcotest.(check int)
+      "iwt=4 weight card per run (+ GROUPR)"
+      4
+      (count_lines_equal deck "0.10 0.0253 8.2085e5 1.40e6 /");
+    Alcotest.(check int)
+      "no lone '/' line in the ERRORR deck"
+      0
+      (count_lines_equal deck "/");
+    (match errorr [ 33 ] with
+     | Ok d -> Alcotest.(check int) "mfcov subset" 1 (count_lines_equal d "errorr")
+     | Error msg -> Alcotest.fail msg);
+    List.iter
+      (fun (label, mfcovs) ->
+        Alcotest.(check bool) label true (Result.is_error (errorr mfcovs)))
+      [ "no mfcov rejected", []
+      ; "mfcov 34 rejected", [ 34 ]
+      ; "duplicate rejected", [ 33; 33 ]
+      ]
+;;
+
+let test_errorr_parser_fixture () =
+  match Errorr.parse_file (find_fixture "errorr_mini_4g.tape") with
+  | Error msg -> Alcotest.fail msg
+  | Ok (t : Errorr.tape) ->
+    Alcotest.(check int) "ZA" 92235 t.za;
+    Alcotest.(check int) "MAT" 9228 t.mat;
+    Alcotest.(check (float 1e-9)) "AWR" 233.025 t.awr;
+    Alcotest.(check (float 1e-9)) "TEMPIN" 600.0 t.temp_k;
+    Alcotest.(check int) "NGN" 4 t.num_groups;
+    Alcotest.(check (array (float 1e-12)))
+      "bounds reversed to descending"
+      [| 1.0e7; 1.0e5; 1.0e3; 1.0; 1.0e-5 |]
+      t.energy_bounds_ev;
+    Alcotest.(check (list int)) "MF3 MTs" [ 2; 18; 102; 456 ] (List.map fst t.xs_by_mt);
+    Alcotest.(check (array (float 1e-12)))
+      "MF3/MT2 reversed (group 0 = highest energy)"
+      [| 4.0; 11.0; 11.8; 15.0 |]
+      (List.assoc 2 t.xs_by_mt);
+    Alcotest.(check (option (array (float 1e-12))))
+      "MF5/MT18 chi reversed"
+      (Some [| 0.75; 0.25; 1.0e-3; 1.0e-6 |])
+      t.chi;
+    Alcotest.(check (list (pair int int)))
+      "blocks (MF35/MT18 -> 1018), other-material partner dropped"
+      [ 2, 2; 2, 18; 2, 102; 18, 18; 18, 102; 102, 102; 456, 456; 1018, 1018 ]
+      (List.map (fun (b : Errorr.cov_block) -> b.mt, b.mt1) t.blocks);
+    Alcotest.(check int) "other-material partners counted" 1 t.other_material_blocks;
+    Alcotest.(check int) "one warning" 1 (List.length t.warnings);
+    let block mt mt1 =
+      (List.find (fun (b : Errorr.cov_block) -> b.mt = mt && b.mt1 = mt1) t.blocks).matrix
+    in
+    let at m g g' = m.((g * 4) + g') in
+    let b2 = block 2 2 in
+    Alcotest.(check (float 1e-15)) "NJOY (4,4) -> Atome (0,0)" 1.6e-3 (at b2 0 0);
+    Alcotest.(check (float 1e-15)) "NJOY (2,4) -> Atome (2,0)" 5.0e-5 (at b2 2 0);
+    Alcotest.(check (float 1e-15)) "NJOY (4,2) -> Atome (0,2)" 5.0e-5 (at b2 0 2);
+    Alcotest.(check (array (float 0.0)))
+      "omitted row IG=1 (Atome group 3) is zero"
+      (Array.make 4 0.0)
+      (Array.sub b2 12 4);
+    let b18_102 = block 18 102 in
+    Alcotest.(check (float 1e-15)) "cross (18 g0, 102 g1)" 5.0e-5 (at b18_102 0 1);
+    Alcotest.(check (float 1e-15)) "cross (18 g1, 102 g1)" 1.5e-4 (at b18_102 1 1);
+    Alcotest.(check (float 0.0)) "cross (18 g1, 102 g0) absent" 0.0 (at b18_102 1 0);
+    let chi = block 1018 1018 in
+    Alcotest.(check (float 1e-15)) "chi row IG=2, column IG2=1" 2.0e-3 (at chi 2 3);
+    Alcotest.(check (float 0.0)) "chi row IG=1 omitted (asymmetric)" 0.0 (at chi 3 2);
+    (* Negative cases *)
+    Alcotest.(check bool)
+      "empty tape rejected"
+      true
+      (Result.is_error (Errorr.parse_string ""));
+    Alcotest.(check bool)
+      "GENDF tape rejected (MF1/MT451 layout differs)"
+      true
+      (Result.is_error (Errorr.parse_file (find_fixture "mini_4g.gendf")));
+    let text = read_all_file (find_fixture "errorr_mini_4g.tape") in
+    let lines = String.split_on_char '\n' text in
+    let keep n = String.concat "\n" (List.filteri (fun i _ -> i < n) lines) in
+    Alcotest.(check bool)
+      "matrix not closed by row IG=NGN rejected"
+      true
+      (Result.is_error (Errorr.parse_string (keep 29)));
+    let swap_ngn =
+      String.concat
+        "\n"
+        (List.map
+           (fun l ->
+             if String.length l = 80
+                && String.sub l 66 9 = "922833  2"
+                && String.sub l 33 11 = "          2"
+             then String.sub l 0 55 ^ "          5" ^ String.sub l 66 14
+             else l)
+           lines)
+    in
+    Alcotest.(check bool)
+      "partner NGN != MF1 NGN rejected"
+      true
+      (Result.is_error (Errorr.parse_string swap_ngn))
+;;
+
+let parse_fixture_tape () =
+  match Errorr.parse_file (find_fixture "errorr_mini_4g.tape") with
+  | Ok t -> t
+  | Error msg -> Alcotest.fail msg
+;;
+
+let test_covariance_assembly () =
+  let open Atome_bundle in
+  let t = parse_fixture_tape () in
+  let bounds = [| 1.0e7; 1.0e5; 1.0e3; 1.0; 1.0e-5 |] in
+  (match
+     Covariance.covariances_of_tapes
+       ~energy_bounds_ev:bounds
+       ~nuclide_zais:[ 110230; 922350 ]
+       [ "fixture", t ]
+   with
+   | Error msg -> Alcotest.fail msg
+   | Ok (covs, logs) ->
+     Alcotest.(check int) "one nuclide" 1 (Array.length covs);
+     Alcotest.(check bool) "logs report the clip" true (List.length logs >= 2);
+     let c = covs.(0) in
+     Alcotest.(check int) "ZAI 922350" 922350 (Nuclide_id.to_int c.zai);
+     Alcotest.(check (array int))
+       "reaction order 2, 18, 102, nubar 456 (no 452), chi"
+       [| 2; 18; 102; 456; 1018 |]
+       c.reactions;
+     let g = 4 in
+     let n = 20 in
+     Alcotest.(check int) "N*N rel_cov" (n * n) (Array.length c.rel_cov);
+     let cov r g1 r' g2 = c.rel_cov.((((r * g) + g1) * n) + (r' * g) + g2) in
+     (* the non-chi blocks are PSD and stay unchanged by the clip *)
+     Alcotest.(check (float 1e-15)) "MT2 g0 variance" 1.6e-3 (cov 0 0 0 0);
+     Alcotest.(check (float 1e-15)) "cross MT18 g0 x MT102 g1" 5.0e-5 (cov 1 0 2 1);
+     Alcotest.(check (float 1e-15)) "mirror MT102 g1 x MT18 g0" 5.0e-5 (cov 2 1 1 0);
+     Alcotest.(check (float 1e-15)) "cross MT2 g0 x MT102 g0" (-2.0e-5) (cov 0 0 2 0);
+     Alcotest.(check (float 1e-15)) "rank-1 nubar block" 1.0e-4 (cov 3 0 3 3);
+     Alcotest.(check (float 0.0)) "no MT2 x chi correlation" 0.0 (cov 0 0 4 1);
+     Alcotest.(check bool)
+       "non-PSD chi block was clipped"
+       true
+       (c.clip_frobenius_rel > 1e-4 && c.clip_frobenius_rel < 1.0);
+     let max_diag = ref 0.0 in
+     for i = 0 to n - 1 do
+       max_diag := Float.max !max_diag c.rel_cov.((i * n) + i);
+       Alcotest.(check bool) "diag >= 0" true (c.rel_cov.((i * n) + i) >= 0.0);
+       for j = 0 to n - 1 do
+         Alcotest.(check (float 0.0))
+           "exactly symmetric"
+           c.rel_cov.((i * n) + j)
+           c.rel_cov.((j * n) + i);
+         if j > i
+         then
+           Alcotest.(check (float 0.0))
+             "factor lower-triangular"
+             0.0
+             c.factor.((i * n) + j)
+       done
+     done;
+     Alcotest.(check bool)
+       "L L^T = rel_cov"
+       true
+       (Covariance.max_abs_llt_error c.factor c.rel_cov n <= 1e-12 *. !max_diag);
+     let w, _ = Covariance.jacobi_eigen c.rel_cov n in
+     Alcotest.(check bool)
+       "clipped matrix PSD"
+       true
+       (Array.for_all (fun x -> x >= -1e-15) w));
+  (* tape ZAI must be a bundle nuclide; NGN and bounds must match the bundle *)
+  Alcotest.(check bool)
+    "ZAI outside the bundle rejected"
+    true
+    (Result.is_error
+       (Covariance.covariances_of_tapes
+          ~energy_bounds_ev:bounds
+          ~nuclide_zais:[ 110230 ]
+          [ "fixture", t ]));
+  Alcotest.(check bool)
+    "bound mismatch rejected"
+    true
+    (Result.is_error
+       (Covariance.covariances_of_tapes
+          ~energy_bounds_ev:[| 1.0e7; 1.0e5; 2.0e3; 1.0; 1.0e-5 |]
+          ~nuclide_zais:[ 922350 ]
+          [ "fixture", t ]));
+  Alcotest.(check bool)
+    "group count mismatch rejected"
+    true
+    (Result.is_error
+       (Covariance.covariances_of_tapes
+          ~energy_bounds_ev:[| 1.0e7; 1.0e3; 1.0e-5 |]
+          ~nuclide_zais:[ 922350 ]
+          [ "fixture", t ]));
+  Alcotest.(check bool)
+    "duplicate block across tapes rejected"
+    true
+    (Result.is_error
+       (Covariance.covariances_of_tapes
+          ~energy_bounds_ev:bounds
+          ~nuclide_zais:[ 922350 ]
+          [ "a", t; "b", t ]));
+  let neg_var =
+    { t with
+      blocks =
+        List.map
+          (fun (b : Errorr.cov_block) ->
+            if b.mt = 2 && b.mt1 = 2
+            then
+              { b with
+                matrix = Array.mapi (fun k v -> if k = 0 then -1.0e-3 else v) b.matrix
+              }
+            else b)
+          t.blocks
+    }
+  in
+  Alcotest.(check bool)
+    "negative variance rejected"
+    true
+    (Result.is_error
+       (Covariance.covariances_of_tapes
+          ~energy_bounds_ev:bounds
+          ~nuclide_zais:[ 922350 ]
+          [ "neg", neg_var ]))
+;;
+
+let test_covariance_bundle_v20_round_trip () =
+  let open Atome_bundle in
+  let cfg_path = find_fixture "build_config_cov.json" in
+  match Pipeline.load_build_config_json cfg_path with
+  | Error msg -> Alcotest.fail msg
+  | Ok cfg ->
+    Alcotest.(check int) "errorr_files loaded" 1 (List.length cfg.errorr_files);
+    let tmp_dir = Filename.concat (Filename.get_temp_dir_name ()) "atome_cov_v20_test" in
+    cleanup_bundle_dir tmp_dir;
+    (match Pipeline.build_bundle ~out_dir:tmp_dir cfg with
+     | Error msg -> Alcotest.fail msg
+     | Ok _ ->
+       let mj = Yojson.Safe.from_file (Filename.concat tmp_dir "manifest.json") in
+       Alcotest.(check string)
+         "schema_version 2.0.0"
+         "2.0.0"
+         Yojson.Safe.Util.(member "schema_version" mj |> to_string);
+       Alcotest.(check (list int))
+         "manifest uq_covariance_zais"
+         [ 922350 ]
+         Yojson.Safe.Util.(member "uq_covariance_zais" mj |> to_list |> List.map to_int);
+       let prov = Yojson.Safe.Util.(member "sha256_provenance" mj |> to_string) in
+       Hdf5.with_readonly_file (Filename.concat tmp_dir "bundle.h5") (fun fid ->
+         let p = "/uq/covariances/92_235_0" in
+         List.iter
+           (fun d ->
+             Alcotest.(check bool) (p ^ d ^ " exists") true (Hdf5.exists fid (p ^ d)))
+           [ "/zai"; "/reactions"; "/rel_cov"; "/factor"; "/clip_frobenius_rel" ];
+         Alcotest.(check (array int64))
+           "zai"
+           [| 922350L |]
+           (Hdf5.read_i64_flat fid (p ^ "/zai"));
+         Alcotest.(check (array int64))
+           "reactions"
+           [| 2L; 18L; 102L; 456L; 1018L |]
+           (Hdf5.read_i64_flat fid (p ^ "/reactions"));
+         let dims, rel_cov = Hdf5.read_f64_shaped fid (p ^ "/rel_cov") in
+         Alcotest.(check (array int)) "rel_cov dims N x N" [| 20; 20 |] dims;
+         let fdims, factor = Hdf5.read_f64_shaped fid (p ^ "/factor") in
+         Alcotest.(check (array int)) "factor dims N x N" [| 20; 20 |] fdims;
+         let cdims, clip = Hdf5.read_f64_shaped fid (p ^ "/clip_frobenius_rel") in
+         Alcotest.(check (array int)) "clip dims [1]" [| 1 |] cdims;
+         Alcotest.(check (float 1e-15)) "rel_cov MT2 g0 variance" 1.6e-3 rel_cov.(0);
+         Alcotest.(check bool) "clip > 0" true (clip.(0) > 0.0);
+         Alcotest.(check bool)
+           "stored L L^T = stored rel_cov"
+           true
+           (Covariance.max_abs_llt_error factor rel_cov 20 <= 1e-15));
+       (* the ERRORR tapes are hashed into the provenance (role "errorr") *)
+       let tmp_dir2 = tmp_dir ^ "_noerrorr" in
+       cleanup_bundle_dir tmp_dir2;
+       (match Pipeline.build_bundle ~out_dir:tmp_dir2 { cfg with errorr_files = [] } with
+        | Error msg -> Alcotest.fail msg
+        | Ok _ ->
+          let mj2 = Yojson.Safe.from_file (Filename.concat tmp_dir2 "manifest.json") in
+          Alcotest.(check string)
+            "without covariances the schema stays 1.0.0"
+            "1.0.0"
+            Yojson.Safe.Util.(member "schema_version" mj2 |> to_string);
+          Alcotest.(check bool)
+            "no uq_covariance_zais without covariances"
+            true
+            (Yojson.Safe.Util.member "uq_covariance_zais" mj2 = `Null);
+          Alcotest.(check bool)
+            "provenance includes the ERRORR tapes"
+            true
+            (prov <> Yojson.Safe.Util.(member "sha256_provenance" mj2 |> to_string));
+          cleanup_bundle_dir tmp_dir2);
+       cleanup_bundle_dir tmp_dir);
+    (* covariances live on the GENDF grid: a collapsing configuration is rejected *)
+    let tmp_bad =
+      Filename.concat (Filename.get_temp_dir_name ()) "atome_cov_collapse_test"
+    in
+    cleanup_bundle_dir tmp_bad;
+    Alcotest.(check bool)
+      "errorr_files + collapse rejected"
+      true
+      (Result.is_error
+         (Pipeline.build_bundle
+            ~out_dir:tmp_bad
+            { cfg with
+              target_bounds_ev = Some (Array.map Units.ev [| 1.0e7; 1.0e5; 1.0e-5 |])
+            ; flux_spectrum = Some [| 0.45; 0.30; 0.15; 0.10 |]
+            }));
+    Alcotest.(check bool) "no bundle left behind" false (Sys.file_exists tmp_bad)
+;;
+
+let test_covariance_validation_and_collapse () =
+  let open Atome_bundle in
+  let b = Synthetic.make_two_group_analytic () in
+  let g = 2 in
+  let u235 = b.nuclides.(0).zai in
+  (* 1 reaction x 2 groups: C = [[4e-4, 1e-4]; [1e-4, 9e-4]] *)
+  let rel_cov = [| 4.0e-4; 1.0e-4; 1.0e-4; 9.0e-4 |] in
+  let l11 = Float.sqrt 4.0e-4 in
+  let l21 = 1.0e-4 /. l11 in
+  let factor = [| l11; 0.0; l21; Float.sqrt (9.0e-4 -. (l21 *. l21)) |] in
+  let cov : Types.nuclide_covariance =
+    { zai = u235
+    ; reactions = [| 18 |]
+    ; n_groups = g
+    ; rel_cov
+    ; factor
+    ; clip_frobenius_rel = 0.0
+    }
+  in
+  let with_cov c = { b with covariances = [| c |] } in
+  Alcotest.(check bool)
+    "valid covariance bundle"
+    true
+    (Result.is_ok (Validate.validate_bundle (with_cov cov)));
+  let rejected label c =
+    Alcotest.(check bool)
+      label
+      true
+      (Result.is_error (Validate.validate_bundle (with_cov c)))
+  in
+  rejected
+    "asymmetric rel_cov"
+    { cov with rel_cov = [| 4.0e-4; 1.0e-4; 2.0e-4; 9.0e-4 |] };
+  rejected
+    "negative variance"
+    { cov with rel_cov = [| -4.0e-4; 1.0e-4; 1.0e-4; 9.0e-4 |] };
+  rejected
+    "upper-triangular entry in factor"
+    { cov with factor = [| l11; 1.0e-6; l21; 0.03 |] };
+  rejected "non-finite factor" { cov with factor = [| l11; 0.0; Float.nan; 0.03 |] };
+  rejected "wrong group count" { cov with n_groups = 3 };
+  rejected "shape mismatch" { cov with reactions = [| 18; 102 |] };
+  rejected "duplicate reactions" { cov with reactions = [| 18; 18 |]; n_groups = 1 };
+  rejected "negative clip" { cov with clip_frobenius_rel = -1.0 };
+  rejected "ZAI not in the bundle" { cov with zai = Synthetic.must_zai 94 239 0 };
+  Alcotest.(check bool)
+    "duplicate ZAI rejected"
+    true
+    (Result.is_error (Validate.validate_bundle { b with covariances = [| cov; cov |] }));
+  Alcotest.(check bool)
+    "collapse refuses covariances"
+    true
+    (Result.is_error
+       (Collapse.collapse_bundle
+          ~target_bounds_ev:(Array.map Units.ev [| 1.964e7; 1.0e-5 |])
+          ~flux_spectrum:[| 1.0; 1.0 |]
+          (with_cov cov)));
+  (* writer: schema 2.0.0 for this bundle, 1.0.0 for the plain one *)
+  let tmp = Filename.concat (Filename.get_temp_dir_name ()) "atome_cov_writer_test" in
+  cleanup_bundle_dir tmp;
+  (match Writer.write_bundle ~out_dir:tmp (with_cov cov) with
+   | Error msg -> Alcotest.fail msg
+   | Ok _ ->
+     let mj = Yojson.Safe.from_file (Filename.concat tmp "manifest.json") in
+     Alcotest.(check string)
+       "schema 2.0.0"
+       "2.0.0"
+       Yojson.Safe.Util.(member "schema_version" mj |> to_string);
+     Hdf5.with_readonly_file (Filename.concat tmp "bundle.h5") (fun fid ->
+       let dims, f = Hdf5.read_f64_shaped fid "/uq/covariances/92_235_0/factor" in
+       Alcotest.(check (array int)) "factor dims" [| 2; 2 |] dims;
+       Alcotest.(check (array (float 0.0))) "factor values" factor f));
+  cleanup_bundle_dir tmp;
+  match Writer.write_bundle ~out_dir:tmp b with
+  | Error msg -> Alcotest.fail msg
+  | Ok _ ->
+    let mj = Yojson.Safe.from_file (Filename.concat tmp "manifest.json") in
+    Alcotest.(check string)
+      "plain bundle stays 1.0.0"
+      "1.0.0"
+      Yojson.Safe.Util.(member "schema_version" mj |> to_string);
+    cleanup_bundle_dir tmp
+;;
+
+(* Random symmetric matrices of order 1..12 with entries in [-1, 1]. *)
+let gen_sym_matrix =
+  let open QCheck.Gen in
+  let* n = int_range 1 12 in
+  let* a = array_size (return (n * n)) (float_range (-1.0) 1.0) in
+  return
+    ( n
+    , Array.init (n * n) (fun k ->
+        let i = k / n in
+        let j = k mod n in
+        if i <= j then a.(k) else a.((j * n) + i)) )
+;;
+
+(* PSD matrices B B^T with B of order n x k, k in 1..n (rank-deficient when k < n). *)
+let gen_psd_matrix =
+  let open QCheck.Gen in
+  let* n = int_range 1 12 in
+  let* k = int_range 1 n in
+  let* b = array_size (return (n * k)) (float_range (-1.0) 1.0) in
+  return
+    ( n
+    , Array.init (n * n) (fun idx ->
+        let i = idx / n in
+        let j = idx mod n in
+        let s = ref 0.0 in
+        for m = 0 to k - 1 do
+          s := !s +. (b.((i * k) + m) *. b.((j * k) + m))
+        done;
+        !s) )
+;;
+
+let print_matrix (n, a) =
+  Printf.sprintf
+    "n=%d [%s]"
+    n
+    (String.concat "; " (Array.to_list (Array.map (Printf.sprintf "%.17g") a)))
+;;
+
+let max_abs a = Array.fold_left (fun m x -> Float.max m (Float.abs x)) 0.0 a
+
+let qcheck_jacobi_eigen_reconstructs =
+  QCheck.Test.make
+    ~count:300
+    ~name:"Jacobi eigen-decomposition: V diag(w) V^T = A, V^T V = I"
+    (QCheck.make ~print:print_matrix gen_sym_matrix)
+    (fun (n, a) ->
+       let w, v = Atome_bundle.Covariance.jacobi_eigen a n in
+       let ok = ref true in
+       for i = 0 to n - 1 do
+         for j = 0 to n - 1 do
+           let r = ref 0.0 in
+           let o = ref 0.0 in
+           for k = 0 to n - 1 do
+             r := !r +. (v.((i * n) + k) *. w.(k) *. v.((j * n) + k));
+             o := !o +. (v.((k * n) + i) *. v.((k * n) + j))
+           done;
+           if Float.abs (!r -. a.((i * n) + j)) > 1e-12 *. Float.max 1.0 (max_abs a)
+              || Float.abs (!o -. if i = j then 1.0 else 0.0) > 1e-12
+           then ok := false
+         done
+       done;
+       !ok)
+;;
+
+let qcheck_psd_clip_is_psd =
+  QCheck.Test.make
+    ~count:300
+    ~name:"PSD clip: symmetric PSD result, non-negative diagonal, Frobenius delta >= 0"
+    (QCheck.make ~print:print_matrix gen_sym_matrix)
+    (fun (n, a) ->
+       let module C = Atome_bundle.Covariance in
+       let cl = C.psd_clip a n in
+       let w, _ = C.jacobi_eigen cl.clipped n in
+       let scale = Float.max 1.0 (C.frobenius a) in
+       let sym = ref true in
+       for i = 0 to n - 1 do
+         if cl.clipped.((i * n) + i) < 0.0 then sym := false;
+         for j = 0 to n - 1 do
+           if cl.clipped.((i * n) + j) <> cl.clipped.((j * n) + i) then sym := false
+         done
+       done;
+       !sym
+       && Array.for_all (fun x -> x >= -1e-12 *. scale) w
+       && Float.is_finite cl.frobenius_rel
+       && cl.frobenius_rel >= 0.0
+       && (cl.n_negative > 0 || cl.frobenius_rel < 1e-12))
+;;
+
+let qcheck_psd_clip_keeps_psd =
+  QCheck.Test.make
+    ~count:300
+    ~name:"PSD clip leaves PSD inputs unchanged within 1e-12"
+    (QCheck.make ~print:print_matrix gen_psd_matrix)
+    (fun (n, a) ->
+       let cl = Atome_bundle.Covariance.psd_clip a n in
+       let d = ref 0.0 in
+       Array.iteri (fun k x -> d := Float.max !d (Float.abs (x -. a.(k)))) cl.clipped;
+       !d <= 1e-12 *. Float.max 1.0 (max_abs a) && cl.frobenius_rel <= 1e-12)
+;;
+
+let qcheck_factor_reproduces_clip =
+  QCheck.Test.make
+    ~count:300
+    ~name:"lower-triangular factor: L L^T = C_clip (clipped random and PSD inputs)"
+    (QCheck.make
+       ~print:print_matrix
+       (QCheck.Gen.oneof [ gen_sym_matrix; gen_psd_matrix ]))
+    (fun (n, a) ->
+      let module C = Atome_bundle.Covariance in
+      let cl = C.psd_clip a n in
+      let f = C.factor_of_clip cl n in
+      let lower = ref true in
+      for i = 0 to n - 1 do
+        for j = i + 1 to n - 1 do
+          if f.l.((i * n) + j) <> 0.0 then lower := false
+        done
+      done;
+      let err = C.max_abs_llt_error f.l cl.clipped n in
+      let qr = C.lower_factor_of_square_root cl.sqrt_factor n in
+      let tol = 1e-12 *. Float.max 1.0 (C.max_diagonal cl.clipped n) in
+      !lower
+      && err = f.llt_max_abs_err
+      && err <= tol
+      && C.max_abs_llt_error qr cl.clipped n <= tol)
+;;
+
 (* Portable worker functions for the [Par] tests (top level, no captured mutable state). *)
 let par_busy_square (x : string) =
   let n = int_of_string x in
@@ -1432,6 +2026,17 @@ let () =
             "schema_v15_pin_recon_and_tier1_decks"
             `Quick
             test_schema_v15_pin_recon_and_tier1_decks
+        ; Alcotest.test_case "errorr_deck" `Quick test_errorr_deck
+        ; Alcotest.test_case "errorr_parser_fixture" `Quick test_errorr_parser_fixture
+        ; Alcotest.test_case "covariance_assembly" `Quick test_covariance_assembly
+        ; Alcotest.test_case
+            "covariance_bundle_v20_round_trip"
+            `Quick
+            test_covariance_bundle_v20_round_trip
+        ; Alcotest.test_case
+            "covariance_validation_and_collapse"
+            `Quick
+            test_covariance_validation_and_collapse
         ] )
     ; ( "properties"
       , [ QCheck_alcotest.to_alcotest qcheck_units_scaling_bilinear
@@ -1441,6 +2046,10 @@ let () =
         ; QCheck_alcotest.to_alcotest qcheck_endf_float_fast_path_matches_reference
         ; QCheck_alcotest.to_alcotest qcheck_read_cards_matches_line_reference
         ; QCheck_alcotest.to_alcotest qcheck_endf_float_store_matches_parse
+        ; QCheck_alcotest.to_alcotest qcheck_jacobi_eigen_reconstructs
+        ; QCheck_alcotest.to_alcotest qcheck_psd_clip_is_psd
+        ; QCheck_alcotest.to_alcotest qcheck_psd_clip_keeps_psd
+        ; QCheck_alcotest.to_alcotest qcheck_factor_reproduces_clip
         ] )
     ; ( "oxcaml_parallel"
       , [ Alcotest.test_case

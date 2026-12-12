@@ -255,6 +255,91 @@ pub(crate) struct PointState {
     pub(crate) peak: f64,
 }
 
+/// A core whose replica states the point backends solve: the shared mesh, the cross sections
+/// and operator of one set of multipliers and bank insertion, and the power peaking of a
+/// solution. The synthetic ECCO-33 core ([`UqProblem`]) and the Superphénix core of the M8c
+/// showcases implement it.
+pub(crate) trait PointProblem: Sync {
+    /// The mesh shared by every replica.
+    fn mesh(&self) -> &dyn GeometryEngine;
+    /// Number of sampled multipliers.
+    fn n_params(&self) -> usize;
+    /// Cross sections and assembled operator of one replica state.
+    ///
+    /// # Errors
+    /// Returns an error if the cross sections or the operator cannot be built.
+    fn assemble(
+        &self,
+        mult: &[f64],
+        insertion: f64,
+    ) -> Result<(MacroXsField, MultiGroupOperator), String>;
+    /// Power peaking of a solved state.
+    ///
+    /// # Errors
+    /// Returns an error if the fission rates cannot be evaluated.
+    fn peaking(&self, op: &MultiGroupOperator, flux: &FluxVec) -> Result<f64, String>;
+    /// Eigen configuration of the replica solves.
+    fn eigen_config(&self) -> EigenConfig;
+    /// CMFD configuration of the replica solves.
+    fn cmfd_config(&self) -> CmfdConfig {
+        CmfdConfig::default()
+    }
+    /// Device bytes of one batched lane (the memory plan of `gpu-batched`).
+    #[cfg(feature = "cuda")]
+    fn lane_bytes(&self) -> f64;
+    /// Host bytes of one replica state held at once (cross sections and operator), `0` when
+    /// negligible: the batched and parallel passes keep at most half the host memory in flight.
+    fn host_lane_bytes(&self) -> f64 {
+        0.0
+    }
+}
+
+/// Replica states of `problem` that fit at once in half the host memory (at least one).
+fn host_lane_cap(problem: &dyn PointProblem) -> usize {
+    let per = problem.host_lane_bytes();
+    if per <= 0.0 {
+        return usize::MAX;
+    }
+    let ram = crate::detect_host_hardware().ram_gib * 1_073_741_824.0;
+    if ram <= 0.0 {
+        return usize::MAX;
+    }
+    atome_kernel::cast::f64_to_usize_trunc(0.5 * ram / per)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// CPU solve of one replica state of `problem` (`1G-odCMFD`, cold or warm).
+///
+/// # Errors
+/// Returns an error if the assembly or the eigen solve fails.
+pub(crate) fn solve_point_cpu(
+    problem: &dyn PointProblem,
+    mult: &[f64],
+    insertion: f64,
+    guess: Option<(&FluxVec, f64)>,
+    prec: &SimPrecision,
+) -> Result<PointState, String> {
+    let (xs, op) = problem.assemble(mult, insertion)?;
+    let sol = atome_neutronics::solve_eigenvalue_cmfd(
+        problem.mesh(),
+        &xs,
+        &op,
+        &problem.eigen_config(),
+        &problem.cmfd_config(),
+        &prec.eigen_tol,
+        guess,
+    )
+    .map_err(|e| format!("replica solve: {e:?}"))?;
+    let peak = problem.peaking(&op, &sol.solution.flux)?;
+    Ok(PointState {
+        k: sol.solution.keff,
+        flux: sol.solution.flux,
+        cycles: sol.cmfd_cycles,
+        peak,
+    })
+}
+
 impl UqProblem {
     pub(crate) fn new(cfg: &UqEnsembleConfig, prec: &SimPrecision) -> Result<Self, String> {
         let coords = hex_ring_coords(cfg.rings);
@@ -318,52 +403,6 @@ impl UqProblem {
         Ok(problem)
     }
 
-    /// Cross sections and assembled operator of one set of multipliers and bank insertion.
-    fn assemble(
-        &self,
-        mult: &[f64],
-        insertion: f64,
-    ) -> Result<(MacroXsField, MultiGroupOperator), String> {
-        let mut tables = perturbed_tables(&self.base, &self.params, mult);
-        if (self.fuel_scale - 1.0).abs() > 0.0 {
-            for t in &mut tables {
-                t.2.iter_mut().for_each(|v| *v *= self.fuel_scale);
-            }
-        }
-        let mut regions = self.regions.clone();
-        for &(cell, j, n_active) in &self.control {
-            let x = rodded_fraction(insertion, j, n_active);
-            if x > 0.0 {
-                let mixed = mix(&tables[0], &absorber(&tables[0]), x);
-                regions[cell] = tables.len();
-                tables.push(mixed);
-            }
-        }
-        let xs = pack_ecco33_from_table(&regions, &tables, 2);
-        let op = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_config())
-            .assemble_system(&self.mesh, &xs)
-            .map_err(|e| format!("assemble: {e:?}"))?;
-        Ok((xs, op))
-    }
-
-    /// Fission-density peaking factor: largest cell density over the volume-weighted mean of the
-    /// fissile cells.
-    fn peaking(&self, op: &MultiGroupOperator, flux: &FluxVec) -> Result<f64, String> {
-        let rate = op
-            .cell_fission_source_rate(&flux.0)
-            .map_err(|e| format!("fission rate: {e:?}"))?;
-        let vol = self.mesh.cell_volumes();
-        let (mut num, mut den, mut peak) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for (r, v) in rate.iter().zip(vol) {
-            if *r > 0.0 {
-                num += r * v;
-                den += v;
-                peak = peak.max(*r);
-            }
-        }
-        Ok(if num > 0.0 { peak / (num / den) } else { 0.0 })
-    }
-
     /// CPU solve of one replica state (`1G-odCMFD`, cold or warm).
     pub(crate) fn solve_cpu(
         &self,
@@ -372,24 +411,7 @@ impl UqProblem {
         guess: Option<(&FluxVec, f64)>,
         prec: &SimPrecision,
     ) -> Result<PointState, String> {
-        let (xs, op) = self.assemble(mult, insertion)?;
-        let sol = atome_neutronics::solve_eigenvalue_cmfd(
-            &self.mesh,
-            &xs,
-            &op,
-            &eigen_config(),
-            &CmfdConfig::default(),
-            &prec.eigen_tol,
-            guess,
-        )
-        .map_err(|e| format!("replica solve: {e:?}"))?;
-        let peak = self.peaking(&op, &sol.solution.flux)?;
-        Ok(PointState {
-            k: sol.solution.keff,
-            flux: sol.solution.flux,
-            cycles: sol.cmfd_cycles,
-            peak,
-        })
+        solve_point_cpu(self, mult, insertion, guess, prec)
     }
 
     /// First-order sensitivities `S_p = (dk / k) / dm_p` of the unperturbed core from the exact
@@ -471,6 +493,75 @@ impl UqProblem {
     }
 }
 
+impl PointProblem for UqProblem {
+    fn mesh(&self) -> &dyn GeometryEngine {
+        &self.mesh
+    }
+
+    fn n_params(&self) -> usize {
+        self.params.len()
+    }
+
+    /// Cross sections and assembled operator of one set of multipliers and bank insertion.
+    fn assemble(
+        &self,
+        mult: &[f64],
+        insertion: f64,
+    ) -> Result<(MacroXsField, MultiGroupOperator), String> {
+        let mut tables = perturbed_tables(&self.base, &self.params, mult);
+        if (self.fuel_scale - 1.0).abs() > 0.0 {
+            for t in &mut tables {
+                t.2.iter_mut().for_each(|v| *v *= self.fuel_scale);
+            }
+        }
+        let mut regions = self.regions.clone();
+        for &(cell, j, n_active) in &self.control {
+            let x = rodded_fraction(insertion, j, n_active);
+            if x > 0.0 {
+                let mixed = mix(&tables[0], &absorber(&tables[0]), x);
+                regions[cell] = tables.len();
+                tables.push(mixed);
+            }
+        }
+        let xs = pack_ecco33_from_table(&regions, &tables, 2);
+        let op = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_config())
+            .assemble_system(&self.mesh, &xs)
+            .map_err(|e| format!("assemble: {e:?}"))?;
+        Ok((xs, op))
+    }
+
+    /// Fission-density peaking factor: largest cell density over the volume-weighted mean of the
+    /// fissile cells.
+    fn peaking(&self, op: &MultiGroupOperator, flux: &FluxVec) -> Result<f64, String> {
+        let rate = op
+            .cell_fission_source_rate(&flux.0)
+            .map_err(|e| format!("fission rate: {e:?}"))?;
+        let vol = self.mesh.cell_volumes();
+        let (mut num, mut den, mut peak) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (r, v) in rate.iter().zip(vol) {
+            if *r > 0.0 {
+                num += r * v;
+                den += v;
+                peak = peak.max(*r);
+            }
+        }
+        Ok(if num > 0.0 { peak / (num / den) } else { 0.0 })
+    }
+
+    fn eigen_config(&self) -> EigenConfig {
+        eigen_config()
+    }
+
+    /// Device bytes of one batched lane of `problem`: the resident and sweep vectors (about 24
+    /// per unknown), the PCG workspace of a group, and every group's `2x2` BSR values (`f64`) and
+    /// diagonal inverse (`f32`) on a `Hex1` stencil of at most nine blocks per row, with a 1.5
+    /// margin for the restriction tables and the scatter.
+    #[cfg(feature = "cuda")]
+    fn lane_bytes(&self) -> f64 {
+        lane_bytes_estimate(self.mesh.num_cells(), 33, 9)
+    }
+}
+
 fn eigen_config() -> EigenConfig {
     EigenConfig {
         solver: EigenSolverKind::Wielandt,
@@ -490,10 +581,14 @@ pub(crate) trait PointBackend {
     /// Solves every job, in order.
     fn solve_many(
         &mut self,
-        problem: &UqProblem,
+        problem: &dyn PointProblem,
         prec: &SimPrecision,
         jobs: &[PointJob<'_>],
     ) -> Result<Vec<PointState>, String>;
+    /// Lanes of the last batched call (`0` for the independent backends).
+    fn last_lanes(&self) -> usize {
+        0
+    }
 }
 
 /// Independent CPU solves, in parallel or one by one (identical results).
@@ -508,13 +603,17 @@ impl PointBackend for CpuPoints {
 
     fn solve_many(
         &mut self,
-        problem: &UqProblem,
+        problem: &dyn PointProblem,
         prec: &SimPrecision,
         jobs: &[PointJob<'_>],
     ) -> Result<Vec<PointState>, String> {
-        let one = |j: &PointJob<'_>| problem.solve_cpu(j.mult, j.insertion, j.guess, prec);
+        let one = |j: &PointJob<'_>| solve_point_cpu(problem, j.mult, j.insertion, j.guess, prec);
         if self.parallel {
-            jobs.par_iter().map(one).collect()
+            let mut out = Vec::with_capacity(jobs.len());
+            for chunk in jobs.chunks(host_lane_cap(problem)) {
+                out.extend(chunk.par_iter().map(one).collect::<Result<Vec<_>, _>>()?);
+            }
+            Ok(out)
         } else {
             jobs.iter().map(one).collect()
         }
@@ -536,7 +635,7 @@ impl PointBackend for GpuPoints<'_> {
 
     fn solve_many(
         &mut self,
-        problem: &UqProblem,
+        problem: &dyn PointProblem,
         prec: &SimPrecision,
         jobs: &[PointJob<'_>],
     ) -> Result<Vec<PointState>, String> {
@@ -544,11 +643,11 @@ impl PointBackend for GpuPoints<'_> {
             .map(|j| {
                 let (xs, op) = problem.assemble(j.mult, j.insertion)?;
                 let sol = self.backend.solve_eigen_cmfd(
-                    &problem.mesh,
+                    problem.mesh(),
                     &xs,
                     &op,
-                    &eigen_config(),
-                    &CmfdConfig::default(),
+                    &problem.eigen_config(),
+                    &problem.cmfd_config(),
                     &prec.eigen_tol,
                     j.guess,
                 )?;
@@ -567,7 +666,7 @@ impl PointBackend for GpuPoints<'_> {
 /// Solves `jobs` in batches of at most `lanes` through the lockstep batched resident driver:
 /// every batch's operators are assembled in parallel on the CPU, then `solve_chunk` runs them.
 fn solve_jobs_batched<F>(
-    problem: &UqProblem,
+    problem: &dyn PointProblem,
     jobs: &[PointJob<'_>],
     lanes: usize,
     mut solve_chunk: F,
@@ -611,6 +710,7 @@ where
 /// device batched engine; every lane equals its independent CPU solve bit for bit).
 pub(crate) struct CpuBatchedPoints {
     pub(crate) lanes: usize,
+    pub(crate) last_lanes: usize,
 }
 
 impl PointBackend for CpuBatchedPoints {
@@ -620,20 +720,26 @@ impl PointBackend for CpuBatchedPoints {
 
     fn solve_many(
         &mut self,
-        problem: &UqProblem,
+        problem: &dyn PointProblem,
         prec: &SimPrecision,
         jobs: &[PointJob<'_>],
     ) -> Result<Vec<PointState>, String> {
-        solve_jobs_batched(problem, jobs, self.lanes, |members| {
+        let lanes = self.lanes.max(1).min(host_lane_cap(problem));
+        self.last_lanes = lanes.min(jobs.len());
+        solve_jobs_batched(problem, jobs, lanes, |members| {
             solve_eigenvalue_cmfd_resident_batched(
-                &problem.mesh,
+                problem.mesh(),
                 members,
-                &eigen_config(),
-                &CmfdConfig::default(),
+                &problem.eigen_config(),
+                &problem.cmfd_config(),
                 &prec.eigen_tol,
                 |o, t| Ok(HostBatchedBackend::new(o, t)),
             )
         })
+    }
+
+    fn last_lanes(&self) -> usize {
+        self.last_lanes
     }
 }
 
@@ -643,19 +749,22 @@ impl PointBackend for CpuBatchedPoints {
 pub(crate) struct GpuBatchedPoints<'c> {
     pub(crate) ctx: &'c crate::backend::CudaBackendCtx,
     pub(crate) lanes: usize,
+    pub(crate) last_lanes: usize,
+    /// Largest device memory in use seen at the end of a batch, lanes allocated `[bytes]`.
+    pub(crate) peak_used_bytes: usize,
 }
 
-/// Device bytes of one batched lane of `problem`: the resident and sweep vectors (about 24 per
-/// unknown), the PCG workspace of a group, and every group's `2x2` BSR values (`f64`) and
-/// diagonal inverse (`f32`) on a `Hex1` stencil of at most nine blocks per row, with a 1.5
-/// margin for the restriction tables and the scatter.
+/// Device bytes of one batched lane on `n_cells` cells, `n_groups` groups and at most
+/// `blocks_per_row` `2x2` BSR blocks per row: the resident and sweep vectors (about 24 per
+/// unknown), the PCG workspace of a group, and every group's BSR values (`f64`) and diagonal
+/// inverse (`f32`), with a 1.5 margin for the restriction tables and the scatter.
 #[cfg(feature = "cuda")]
-fn lane_bytes(problem: &UqProblem) -> f64 {
-    let (nc, ng) = (usize_to_f64(problem.mesh.num_cells()), 33.0);
+pub(crate) fn lane_bytes_estimate(n_cells: usize, n_groups: usize, blocks_per_row: usize) -> f64 {
+    let (nc, ng) = (usize_to_f64(n_cells), usize_to_f64(n_groups));
     let dof = 2.0 * nc * ng;
     let vectors = 8.0 * 24.0 * dof;
     let pcg = 8.0 * 8.0 * 2.0 * nc;
-    let bsr = ng * (9.0 * nc * 4.0 * 8.0 + nc * 4.0 * 4.0);
+    let bsr = ng * (usize_to_f64(blocks_per_row) * nc * 4.0 * 8.0 + nc * 4.0 * 4.0);
     1.5 * (vectors + pcg + bsr)
 }
 
@@ -667,7 +776,7 @@ impl PointBackend for GpuBatchedPoints<'_> {
 
     fn solve_many(
         &mut self,
-        problem: &UqProblem,
+        problem: &dyn PointProblem,
         prec: &SimPrecision,
         jobs: &[PointJob<'_>],
     ) -> Result<Vec<PointState>, String> {
@@ -679,39 +788,78 @@ impl PointBackend for GpuBatchedPoints<'_> {
             .map_err(|e| format!("device memory query: {e:?}"))?;
         let fit = atome_kernel::cast::f64_to_usize_trunc(
             0.8 * atome_kernel::cast::u64_to_f64(u64::try_from(free).unwrap_or(u64::MAX))
-                / lane_bytes(problem),
+                / problem.lane_bytes(),
         )
         .unwrap_or(0);
         if fit == 0 {
             return Err(format!(
                 "one batched lane needs about {:.0} MiB, the device has {} MiB free",
-                lane_bytes(problem) / 1_048_576.0,
+                problem.lane_bytes() / 1_048_576.0,
                 free / 1_048_576
             ));
         }
-        let lanes = self.lanes.min(fit);
-        solve_jobs_batched(problem, jobs, lanes, |members| {
-            let mut caches: Vec<atome_cuda::GpuSp3SessionCache> = (0..members.len())
-                .map(|_| atome_cuda::GpuSp3SessionCache::new())
-                .collect();
-            let mut stats = vec![atome_cuda::ResidentGpuStats::default(); members.len()];
-            solve_eigenvalue_cmfd_resident_batched(
-                &problem.mesh,
-                members,
-                &eigen_config(),
-                &CmfdConfig::default(),
-                &prec.eigen_tol,
-                |o, t| {
-                    atome_cuda::GpuBatchedResidentCmfd::new(rt, lib, &mut caches, &mut stats, o, t)
-                },
-            )
-        })
+        let mut lanes = self
+            .lanes
+            .min(fit)
+            .min(host_lane_cap(problem))
+            .min(jobs.len())
+            .max(1);
+        let mut peak = 0_usize;
+        loop {
+            self.last_lanes = lanes;
+            let run = solve_jobs_batched(problem, jobs, lanes, |members| {
+                let mut caches: Vec<atome_cuda::GpuSp3SessionCache> = (0..members.len())
+                    .map(|_| atome_cuda::GpuSp3SessionCache::new())
+                    .collect();
+                let mut stats = vec![atome_cuda::ResidentGpuStats::default(); members.len()];
+                let out = solve_eigenvalue_cmfd_resident_batched(
+                    problem.mesh(),
+                    members,
+                    &problem.eigen_config(),
+                    &problem.cmfd_config(),
+                    &prec.eigen_tol,
+                    |o, t| {
+                        atome_cuda::GpuBatchedResidentCmfd::new(
+                            rt,
+                            lib,
+                            &mut caches,
+                            &mut stats,
+                            o,
+                            t,
+                        )
+                    },
+                );
+                // The lane sessions are still allocated here: sample the device memory in use.
+                if let Ok((free, total)) = rt.context().mem_get_info() {
+                    peak = peak.max(total.saturating_sub(free));
+                }
+                out
+            });
+            match run {
+                // The plan is an estimate: when the device runs out of memory, halve the lanes.
+                Err(e) if lanes > 1 && e.contains("OUT_OF_MEMORY") => {
+                    eprintln!(
+                        "[gpu-batched] {lanes} lanes ran out of device memory; retrying with {}",
+                        lanes / 2
+                    );
+                    lanes /= 2;
+                }
+                other => {
+                    self.peak_used_bytes = self.peak_used_bytes.max(peak);
+                    return other;
+                }
+            }
+        }
+    }
+
+    fn last_lanes(&self) -> usize {
+        self.last_lanes
     }
 }
 
 /// The ensemble's [`BatchSolver`]: one mode on one point backend.
 pub(crate) struct ModeSolver<'p, 'b> {
-    pub(crate) problem: &'p UqProblem,
+    pub(crate) problem: &'p dyn PointProblem,
     pub(crate) prec: &'p SimPrecision,
     pub(crate) points: &'b mut dyn PointBackend,
     pub(crate) mode: UqMode,
@@ -834,7 +982,7 @@ impl BatchSolver for ModeSolver<'_, '_> {
             }
             UqMode::Critical => self.critical(inputs),
             UqMode::Sweep { .. } => {
-                let ones = vec![1.0_f64; self.problem.params.len()];
+                let ones = vec![1.0_f64; self.problem.n_params()];
                 let jobs: Vec<PointJob<'_>> = inputs
                     .iter()
                     .map(|x| PointJob {
@@ -1151,7 +1299,10 @@ fn run_on_backend(o: &UqOpts) -> Result<EnsembleRun, String> {
             run_uq_ensemble(&o.cfg, &o.prec, &mut cpu)
         }
         "cpu-batched" => {
-            let mut cpu = CpuBatchedPoints { lanes: o.lanes };
+            let mut cpu = CpuBatchedPoints {
+                lanes: o.lanes,
+                last_lanes: 0,
+            };
             run_uq_ensemble(&o.cfg, &o.prec, &mut cpu)
         }
         #[cfg(feature = "cuda")]
@@ -1174,6 +1325,8 @@ fn run_on_backend(o: &UqOpts) -> Result<EnsembleRun, String> {
             let mut gpu = GpuBatchedPoints {
                 ctx: &ctx,
                 lanes: o.lanes,
+                last_lanes: 0,
+                peak_used_bytes: 0,
             };
             run_uq_ensemble(&o.cfg, &o.prec, &mut gpu)
         }
@@ -1356,7 +1509,15 @@ mod tests {
         cfg.n_replicas = 9;
         let prec = SimPrecision::standard();
         let loop_run = run_uq_ensemble(&cfg, &prec, &mut CpuPoints { parallel: true }).unwrap();
-        let batched = run_uq_ensemble(&cfg, &prec, &mut CpuBatchedPoints { lanes: 4 }).unwrap();
+        let batched = run_uq_ensemble(
+            &cfg,
+            &prec,
+            &mut CpuBatchedPoints {
+                lanes: 4,
+                last_lanes: 0,
+            },
+        )
+        .unwrap();
         assert_eq!(batched.batches, 3);
         // The batched lanes are the resident driver's solves bit for bit (`m8c_batched`); the CPU
         // CMFD loop rounds differently on this cell-level core, within 1e-12.
@@ -1371,7 +1532,15 @@ mod tests {
         let mut crit = small(UqMode::Critical);
         crit.n_replicas = 5;
         let a = run_uq_ensemble(&crit, &prec, &mut CpuPoints { parallel: true }).unwrap();
-        let b = run_uq_ensemble(&crit, &prec, &mut CpuBatchedPoints { lanes: 5 }).unwrap();
+        let b = run_uq_ensemble(
+            &crit,
+            &prec,
+            &mut CpuBatchedPoints {
+                lanes: 5,
+                last_lanes: 0,
+            },
+        )
+        .unwrap();
         assert!(
             close(&a.outputs, &b.outputs, 0, 1.0e-6),
             "{:?} vs {:?}",

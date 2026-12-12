@@ -1,0 +1,980 @@
+//! M8c showcases (`docs/M8C_DESIGN.md` §1, ROADMAP Milestone 8c): `atome-cli m8c-bench`.
+//!
+//! The simulations run on the Superphénix 919-assembly core of the M8b flagship (the
+//! ECCO-33 tables on the `Tri(1)` × 40-layer mesh, 220,560 cells; `Hex1` × 8 layers in the
+//! `fast` tier):
+//! - **the SCP S-curve as one batch** (`scurve`): every insertion point is one lane of the
+//!   lockstep batched engine. The same points are also solved independently, so the stage
+//!   reports the batched and the independent wall times and the parity between them;
+//! - further stages (coupled steady-state BEPU, transient BEPU) are added by the modules that
+//!   own their physics.
+//!
+//! Performance is not tuned here: the stages are the M8c deliverables, the speed work comes
+//! after (`docs/REVIEW.md` §22).
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use atome_data::{CoreMap, EigenTol, FluxVec, MacroXsField};
+use atome_kernel::cast::usize_to_f64;
+use atome_mesh::{AxialZoneKind, GeometryEngine, HexSubdivision, HexZMesh, SpxRegionIndices};
+use atome_neutronics::{
+    CmfdConfig, EigenConfig, MeshSparsityPattern, MultiGroupOperator, PrecondKind, TransportMode,
+};
+use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
+
+use crate::backend::ComputeBackend;
+use crate::precision::{PrecisionTier, SimPrecision, parse_precision_flag};
+use crate::sfr_bench::{build_spx_hex_z_mesh, load_spx_core_map, spx_regions_3d};
+use crate::sfr_bench_m7b::{
+    Ecco33RegionData, build_spx_ecco33_region_data, pack_ecco33_from_table,
+};
+use crate::uq_cli::{
+    CpuBatchedPoints, CpuPoints, PointBackend, PointJob, PointProblem, PointState, UqKind,
+};
+
+/// Region indices of the ECCO-33 Superphénix tables (the M8b 33G flagship numbering).
+pub(crate) const SPX33_LUT: SpxRegionIndices = SpxRegionIndices {
+    ic_mox: 0,
+    oc_mox: 1,
+    rad_blanket: 2,
+    ax_blanket: 3,
+    scp_abs: 4,
+    scp_foll: 5,
+    sac_abs: 6,
+    dimep_dil: 7,
+    steel_refl: 8,
+    na_plenum: 9,
+};
+
+/// Number of ECCO-33 region tables.
+const SPX33_REGIONS: usize = 10;
+/// Region whose table fills cells without a region (the steel reflector).
+const SPX33_DEFAULT_REGION: usize = 8;
+/// Energy groups of the ECCO-33 tables.
+pub(crate) const SPX33_GROUPS: usize = 33;
+
+/// The planar subdivision, the axial segments `(lower reflector, lower blanket, fissile, upper
+/// blanket, plenum)` and the CMFD spatial block of the 33G Superphénix core in `tier` (the
+/// M8b flagship grid: `Hex1` × 8 layers in `fast`, `Tri(1)` × 40 layers otherwise).
+#[must_use]
+pub(crate) const fn spx33_grid(
+    tier: PrecisionTier,
+) -> (HexSubdivision, (usize, usize, usize, usize, usize), usize) {
+    if matches!(tier, PrecisionTier::Fast) {
+        (HexSubdivision::Hex1, (1, 1, 4, 1, 1), 1)
+    } else {
+        (HexSubdivision::Tri(1), (4, 6, 20, 6, 4), 6)
+    }
+}
+
+/// The eigen tolerances of the 33G solves: the tier's, floored as in the M8b flagship.
+#[must_use]
+pub(crate) fn spx33_tol(prec: &SimPrecision) -> EigenTol {
+    EigenTol {
+        k_tol: prec.eigen_tol.k_tol.max(1.0e-10),
+        flux_tol: prec.eigen_tol.flux_tol.max(1.0e-9),
+        fiss_tol: prec.eigen_tol.fiss_tol.max(1.0e-9),
+        inner_floor: prec.eigen_tol.inner_floor.max(1.0e-11),
+    }
+}
+
+/// One uncertain cross section of the Superphénix core: a relative standard deviation applied
+/// coherently to every region of `regions` (the same nuclide data feed them).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpxParam {
+    pub(crate) label: &'static str,
+    pub(crate) regions: Vec<usize>,
+    pub(crate) kind: UqKind,
+    pub(crate) rel_std: f64,
+}
+
+/// ECCO-33 region tables with the multipliers of `params` applied.
+#[must_use]
+pub(crate) fn spx_perturbed_tables(
+    base: &[Ecco33RegionData],
+    params: &[SpxParam],
+    mult: &[f64],
+) -> Vec<Ecco33RegionData> {
+    let mut t = base.to_vec();
+    for (param, &m) in params.iter().zip(mult) {
+        for &r in &param.regions {
+            let Some((st, sa, nsf, _, _)) = t.get_mut(r) else {
+                continue;
+            };
+            match param.kind {
+                UqKind::Production => nsf.iter_mut().for_each(|v| *v *= m),
+                UqKind::Absorption => {
+                    for (t_g, a_g) in st.iter_mut().zip(sa.iter_mut()) {
+                        let d = *a_g * (m - 1.0);
+                        *a_g += d;
+                        *t_g += d;
+                    }
+                }
+            }
+        }
+    }
+    t
+}
+
+/// The 33G Superphénix core as a [`PointProblem`]: one mesh and sparsity pattern for every
+/// replica; a replica state is a set of cross-section multipliers and the insertion of the two
+/// SCP banks (as a fraction of the fissile height, the SAC bank withdrawn).
+pub(crate) struct SpxCoreProblem {
+    map: CoreMap,
+    mesh: HexZMesh,
+    ax_kinds: Vec<AxialZoneKind>,
+    pattern: MeshSparsityPattern,
+    base: Vec<Ecco33RegionData>,
+    params: Vec<SpxParam>,
+    block: usize,
+    #[cfg_attr(
+        not(feature = "cuda"),
+        allow(dead_code, reason = "device memory plan only")
+    )]
+    blocks_per_row: usize,
+    /// `subdivision x layers` label of the mesh.
+    pub(crate) label: String,
+}
+
+impl SpxCoreProblem {
+    /// Builds the core of `tier` with the uncertain parameters `params`.
+    ///
+    /// # Errors
+    /// Returns an error if the core map, the mesh, its pattern or the tables cannot be built.
+    pub(crate) fn new(tier: PrecisionTier, params: Vec<SpxParam>) -> Result<Self, String> {
+        let (subdiv, nz_segs, block) = spx33_grid(tier);
+        let map = load_spx_core_map()?.map;
+        let (mesh, ax_kinds, _) = build_spx_hex_z_mesh(
+            &map,
+            subdiv,
+            nz_segs,
+            SPX33_GROUPS,
+            SPX33_LUT,
+            (0.0, 0.0, 0.0),
+        )?;
+        let pattern =
+            MeshSparsityPattern::build(&mesh).map_err(|e| format!("spx33 pattern: {e:?}"))?;
+        let base = (0..SPX33_REGIONS)
+            .map(|r| build_spx_ecco33_region_data(r, SPX33_LUT))
+            .collect::<Result<Vec<_>, _>>()?;
+        let layers = ax_kinds.len();
+        let (label, blocks_per_row) = match subdiv {
+            HexSubdivision::Hex1 => (format!("Hex1x{layers}L"), 9),
+            other @ HexSubdivision::Tri(_) => (format!("{other:?}x{layers}L"), 6),
+        };
+        Ok(Self {
+            map,
+            mesh,
+            ax_kinds,
+            pattern,
+            base,
+            params,
+            block,
+            blocks_per_row,
+            label,
+        })
+    }
+
+    /// Number of mesh cells.
+    #[must_use]
+    pub(crate) fn n_cells(&self) -> usize {
+        self.mesh.num_cells()
+    }
+
+    /// The 3D regions of the SCP banks inserted by `insertion` (SAC withdrawn).
+    ///
+    /// # Errors
+    /// Returns an error if the region construction fails.
+    pub(crate) fn regions_at(&self, insertion: f64) -> Result<Vec<usize>, String> {
+        let x = insertion.clamp(0.0, 1.0);
+        spx_regions_3d(
+            &self.map,
+            &self.mesh,
+            &self.ax_kinds,
+            SPX33_LUT,
+            (x, x, 0.0),
+        )
+    }
+}
+
+impl PointProblem for SpxCoreProblem {
+    fn mesh(&self) -> &dyn GeometryEngine {
+        &self.mesh
+    }
+
+    fn n_params(&self) -> usize {
+        self.params.len()
+    }
+
+    fn assemble(
+        &self,
+        mult: &[f64],
+        insertion: f64,
+    ) -> Result<(MacroXsField, MultiGroupOperator), String> {
+        let regs = self.regions_at(insertion)?;
+        let tables = spx_perturbed_tables(&self.base, &self.params, mult);
+        let xs = pack_ecco33_from_table(&regs, &tables, SPX33_DEFAULT_REGION);
+        let op = MultiGroupOperator::assemble_with_pattern(
+            TransportMode::TransportSp3,
+            &self.mesh,
+            &xs,
+            PrecondKind::BlockJacobi,
+            &self.pattern,
+        )
+        .map_err(|e| format!("spx33 assemble: {e:?}"))?;
+        Ok((xs, op))
+    }
+
+    fn peaking(&self, op: &MultiGroupOperator, flux: &FluxVec) -> Result<f64, String> {
+        fission_peaking(&self.mesh, op, flux)
+    }
+
+    fn eigen_config(&self) -> EigenConfig {
+        EigenConfig {
+            precond: PrecondKind::BlockJacobi,
+            ..EigenConfig::default()
+        }
+    }
+
+    fn cmfd_config(&self) -> CmfdConfig {
+        CmfdConfig {
+            spatial_block: self.block,
+            ..CmfdConfig::default()
+        }
+    }
+
+    fn host_lane_bytes(&self) -> f64 {
+        // Packed cross sections (a `G x G` scattering block per cell dominates) and the
+        // assembled operator: about 3 GB per 220,560-cell 33G lane, taken with a margin.
+        let g = usize_to_f64(SPX33_GROUPS);
+        usize_to_f64(self.n_cells()) * (12.0 * g * g + 200.0 * g)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn lane_bytes(&self) -> f64 {
+        // No 1.5 margin here: the batched device backend halves its lanes and retries when the
+        // device runs out of memory.
+        crate::uq_cli::lane_bytes_estimate(self.n_cells(), SPX33_GROUPS, self.blocks_per_row) / 1.5
+    }
+}
+
+/// Fission-density peaking factor: the largest cell density over the volume-weighted mean of
+/// the fissile cells.
+///
+/// # Errors
+/// Returns an error if the fission rates cannot be evaluated.
+pub(crate) fn fission_peaking(
+    mesh: &dyn GeometryEngine,
+    op: &MultiGroupOperator,
+    flux: &FluxVec,
+) -> Result<f64, String> {
+    let rate = op
+        .cell_fission_source_rate(&flux.0)
+        .map_err(|e| format!("fission rate: {e:?}"))?;
+    let (mut num, mut den, mut peak) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (r, v) in rate.iter().zip(mesh.cell_volumes()) {
+        if *r > 0.0 {
+            num += r * v;
+            den += v;
+            peak = peak.max(*r);
+        }
+    }
+    Ok(if num > 0.0 { peak / (num / den) } else { 0.0 })
+}
+
+/// Reactivity `(1 - 1/k)` in pcm.
+fn rho_pcm(k: f64) -> f64 {
+    (1.0 - 1.0 / k) * 1.0e5
+}
+
+/// Largest relative `L2` difference of two scalar-flux shapes (each normalized to unit norm).
+fn flux_shape_diff(a: &FluxVec, b: &FluxVec) -> f64 {
+    let na = a.0.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let nb = b.0.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if na <= 0.0 || nb <= 0.0 {
+        return f64::INFINITY;
+    }
+    let d =
+        a.0.iter()
+            .zip(&b.0)
+            .map(|(x, y)| (x / na - y / nb).powi(2))
+            .sum::<f64>();
+    d.sqrt()
+}
+
+/// One S-curve point solved twice: independently and as a lane of the batch.
+#[derive(Clone, Debug)]
+pub(crate) struct ScurvePoint {
+    pub(crate) insertion: f64,
+    pub(crate) k_independent: f64,
+    pub(crate) k_batched: f64,
+    pub(crate) peak: f64,
+    pub(crate) cycles_independent: usize,
+    pub(crate) cycles_batched: usize,
+}
+
+/// The S-curve stage: points, wall times and parity.
+#[derive(Clone, Debug)]
+pub(crate) struct ScurveResult {
+    pub(crate) mesh_label: String,
+    pub(crate) cells: usize,
+    pub(crate) points: Vec<ScurvePoint>,
+    pub(crate) independent_s: f64,
+    pub(crate) batched_s: f64,
+    pub(crate) batches: usize,
+    pub(crate) max_dk: f64,
+    pub(crate) max_dflux: f64,
+    /// Total SCP worth `rho(out) - rho(in)` [pcm] from the batched points.
+    pub(crate) worth_pcm: f64,
+    /// Lanes of the batched pass.
+    pub(crate) lanes: usize,
+    /// Device memory in use with the lanes allocated `[GiB]` (`0` on the CPU).
+    pub(crate) lanes_vram_gib: f64,
+}
+
+/// Jobs solved twice on `backend`: independently (the CPU in parallel, or one device session
+/// solving them in turn) and as lockstep batches of at most `lanes` (the host or device batched
+/// engine).
+pub(crate) struct TwoPasses {
+    pub(crate) independent: Vec<PointState>,
+    pub(crate) independent_s: f64,
+    pub(crate) batched: Vec<PointState>,
+    pub(crate) batched_s: f64,
+    /// Lanes of the batched pass.
+    pub(crate) lanes: usize,
+    /// Device memory in use with the lanes allocated (`0` on the CPU) `[bytes]`.
+    pub(crate) peak_vram_bytes: usize,
+}
+
+/// Solves `jobs` of `problem` independently, then batched, on `backend`.
+///
+/// # Errors
+/// Returns an error if a solve fails.
+pub(crate) fn solve_two_passes(
+    problem: &dyn PointProblem,
+    prec: &SimPrecision,
+    jobs: &[PointJob<'_>],
+    backend: &mut ComputeBackend,
+    lanes: usize,
+) -> Result<TwoPasses, String> {
+    #[cfg(feature = "cuda")]
+    if matches!(backend, ComputeBackend::Cuda(_)) {
+        let t = Instant::now();
+        let independent = crate::uq_cli::GpuPoints {
+            backend: &mut *backend,
+        }
+        .solve_many(problem, prec, jobs)?;
+        let independent_s = t.elapsed().as_secs_f64();
+        let ComputeBackend::Cuda(ctx) = backend else {
+            return Err("CUDA backend expected".to_owned());
+        };
+        // Free the session of the independent pass before the lanes allocate theirs.
+        ctx.sp3_cache.clear();
+        let mut gpu = crate::uq_cli::GpuBatchedPoints {
+            ctx: &*ctx,
+            lanes,
+            last_lanes: 0,
+            peak_used_bytes: 0,
+        };
+        let t = Instant::now();
+        let batched = gpu.solve_many(problem, prec, jobs)?;
+        let batched_s = t.elapsed().as_secs_f64();
+        let (lanes, peak) = (gpu.last_lanes(), gpu.peak_used_bytes);
+        ctx.note_used_vram(peak);
+        return Ok(TwoPasses {
+            independent,
+            independent_s,
+            batched,
+            batched_s,
+            lanes,
+            peak_vram_bytes: peak,
+        });
+    }
+    let _ = &backend;
+    let t = Instant::now();
+    let independent = CpuPoints { parallel: true }.solve_many(problem, prec, jobs)?;
+    let independent_s = t.elapsed().as_secs_f64();
+    let mut cpu = CpuBatchedPoints {
+        lanes,
+        last_lanes: 0,
+    };
+    let t = Instant::now();
+    let batched = cpu.solve_many(problem, prec, jobs)?;
+    Ok(TwoPasses {
+        independent,
+        independent_s,
+        batched,
+        batched_s: t.elapsed().as_secs_f64(),
+        lanes: cpu.last_lanes(),
+        peak_vram_bytes: 0,
+    })
+}
+
+/// Solves the S-curve of `problem` on `n_points` insertions twice on `backend` (independently,
+/// then as batches of at most `lanes`), and writes `scurve.csv`, `scurve_summary.csv` and
+/// `scurve.svg` into `out_dir`.
+///
+/// # Errors
+/// Returns an error if a solve or an output fails.
+pub(crate) fn run_scurve_stage(
+    out_dir: &Path,
+    problem: &SpxCoreProblem,
+    prec: &SimPrecision,
+    n_points: usize,
+    backend: &mut ComputeBackend,
+    lanes: usize,
+) -> Result<ScurveResult, String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    let n = n_points.max(2);
+    let ones = vec![1.0_f64; problem.n_params()];
+    let insertions: Vec<f64> = (0..n)
+        .map(|i| usize_to_f64(i) / usize_to_f64(n - 1))
+        .collect();
+    let jobs: Vec<PointJob<'_>> = insertions
+        .iter()
+        .map(|&x| PointJob {
+            mult: &ones,
+            insertion: x,
+            guess: None,
+        })
+        .collect();
+    let mut prec33 = prec.clone();
+    prec33.eigen_tol = spx33_tol(prec);
+    let two = solve_two_passes(problem, &prec33, &jobs, backend, lanes)?;
+    let (ind, bat) = (&two.independent, &two.batched);
+    let (independent_s, batched_s) = (two.independent_s, two.batched_s);
+    let lanes = two.lanes.max(1);
+    let batches = n.div_ceil(lanes);
+    println!(
+        "[m8c_bench] S-curve {n} pts ({}x33G): independent {independent_s:.2}s, batched {batched_s:.2}s ({lanes} lanes, {batches} batches)",
+        problem.n_cells()
+    );
+
+    let mut points = Vec::with_capacity(n);
+    let (mut max_dk, mut max_dflux) = (0.0_f64, 0.0_f64);
+    for ((x, a), b) in insertions.iter().zip(ind).zip(bat) {
+        max_dk = max_dk.max((a.k - b.k).abs());
+        max_dflux = max_dflux.max(flux_shape_diff(&a.flux, &b.flux));
+        points.push(ScurvePoint {
+            insertion: *x,
+            k_independent: a.k,
+            k_batched: b.k,
+            peak: b.peak,
+            cycles_independent: a.cycles,
+            cycles_batched: b.cycles,
+        });
+    }
+    let worth_pcm = match (points.first(), points.last()) {
+        (Some(out), Some(inn)) => rho_pcm(out.k_batched) - rho_pcm(inn.k_batched),
+        _ => 0.0,
+    };
+    let res = ScurveResult {
+        mesh_label: problem.label.clone(),
+        cells: problem.n_cells(),
+        points,
+        independent_s,
+        batched_s,
+        batches,
+        max_dk,
+        max_dflux,
+        worth_pcm,
+        lanes,
+        lanes_vram_gib: usize_to_f64(two.peak_vram_bytes) / f64::from(1_u32 << 30),
+    };
+    write_scurve_outputs(out_dir, &res)?;
+    Ok(res)
+}
+
+fn write_scurve_outputs(out_dir: &Path, res: &ScurveResult) -> Result<(), String> {
+    let k_out = res.points.first().map_or(1.0, |p| p.k_batched);
+    let mut csv = String::from(
+        "insertion,k_independent,k_batched,dk,rho_pcm,inserted_worth_pcm,peaking,cycles_independent,cycles_batched\n",
+    );
+    for p in &res.points {
+        let _ = writeln!(
+            csv,
+            "{:.4},{:.10},{:.10},{:.3e},{:.3},{:.3},{:.5},{},{}",
+            p.insertion,
+            p.k_independent,
+            p.k_batched,
+            (p.k_independent - p.k_batched).abs(),
+            rho_pcm(p.k_batched),
+            rho_pcm(k_out) - rho_pcm(p.k_batched),
+            p.peak,
+            p.cycles_independent,
+            p.cycles_batched
+        );
+    }
+    fs::write(out_dir.join("scurve.csv"), csv).map_err(|e| format!("write scurve.csv: {e}"))?;
+    let summary = format!(
+        "mesh,cells,groups,points,lanes,batches,independent_s,batched_s,speedup,max_dk,max_dflux,worth_pcm,lanes_vram_gib\n{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3e},{:.3e},{:.2},{:.2}\n",
+        res.mesh_label,
+        res.cells,
+        SPX33_GROUPS,
+        res.points.len(),
+        res.lanes,
+        res.batches,
+        res.independent_s,
+        res.batched_s,
+        res.independent_s / res.batched_s.max(1.0e-9),
+        res.max_dk,
+        res.max_dflux,
+        res.worth_pcm,
+        res.lanes_vram_gib
+    );
+    fs::write(out_dir.join("scurve_summary.csv"), summary)
+        .map_err(|e| format!("write scurve_summary.csv: {e}"))?;
+    let pts: Vec<(f64, f64)> = res
+        .points
+        .iter()
+        .map(|p| (p.insertion, rho_pcm(k_out) - rho_pcm(p.k_batched)))
+        .collect();
+    write_multi_line_chart_svg(
+        &out_dir.join("scurve.svg"),
+        &format!(
+            "SCP S-curve, {} points as one batch ({}x33G)",
+            res.points.len(),
+            res.cells
+        ),
+        "SCP insertion (fraction of the fissile height)",
+        "Inserted worth [pcm]",
+        &[LineSeriesSpec {
+            label: "worth(insertion)",
+            color: "#2563eb",
+            points: &pts,
+        }],
+    )
+    .map_err(|e| format!("S-curve svg: {e:?}"))
+}
+
+/// Options of `atome-cli m8c-bench`.
+#[derive(Clone, Debug)]
+pub(crate) struct M8cOpts {
+    pub(crate) out_dir: PathBuf,
+    pub(crate) prec: SimPrecision,
+    /// Stages to run (`scurve`, `steady`, `transient`).
+    pub(crate) stages: Vec<String>,
+    /// S-curve points (default: the tier's `spx_scurve_pts`).
+    pub(crate) points: Option<usize>,
+    /// Lanes of the batched passes.
+    pub(crate) lanes: usize,
+    /// Replicas of the BEPU stages (first-order Wilks: 59).
+    pub(crate) replicas: usize,
+    pub(crate) seed: u64,
+    /// Relative covariance CSV of the nuclear-data parameters (`atome-uq` format).
+    pub(crate) covariance: Option<PathBuf>,
+    /// Bundle whose `/uq/covariances/` factors replace the synthetic uncertainties.
+    pub(crate) bundle: Option<PathBuf>,
+    /// `gpu` (CUDA builds) or `cpu`.
+    pub(crate) backend: String,
+}
+
+impl M8cOpts {
+    /// The defaults of `out_dir` and `prec`: every stage, the tier's S-curve points, 32 lanes,
+    /// 59 replicas.
+    #[must_use]
+    pub(crate) fn new(out_dir: &Path, prec: &SimPrecision) -> Self {
+        Self {
+            out_dir: out_dir.to_path_buf(),
+            prec: prec.clone(),
+            stages: vec![
+                "scurve".to_owned(),
+                "steady".to_owned(),
+                "transient".to_owned(),
+            ],
+            points: None,
+            lanes: 32,
+            replicas: 59,
+            seed: 0x5EED_0812,
+            covariance: None,
+            bundle: None,
+            backend: if cfg!(feature = "cuda") { "gpu" } else { "cpu" }.to_owned(),
+        }
+    }
+
+    fn runs(&self, stage: &str) -> bool {
+        self.stages.iter().any(|s| s == stage)
+    }
+}
+
+/// What `m8c-bench` measured.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct M8cSummary {
+    pub(crate) scurve: Option<ScurveResult>,
+    pub(crate) steady: Option<crate::m8c_steady::SteadyBepuResult>,
+    pub(crate) transients: Vec<crate::m8c_transient::TransientBepuResult>,
+    pub(crate) wall_s: f64,
+}
+
+impl M8cSummary {
+    /// The mesh label and the one-line metric of the suite table.
+    #[must_use]
+    pub(crate) fn suite_metric(&self) -> (String, String) {
+        let mut scale = Vec::new();
+        let mut metric = Vec::new();
+        if let Some(s) = &self.scurve {
+            scale.push(format!("SPX {}x33G S{}", s.mesh_label, s.points.len()));
+            metric.push(format!(
+                "S{} {:.1}s/{:.1}s dk={:.1e} W={:.0}pcm",
+                s.points.len(),
+                s.batched_s,
+                s.independent_s,
+                s.max_dk,
+                s.worth_pcm
+            ));
+        }
+        if let Some(st) = &self.steady {
+            scale.push(format!("SPX {} x{} coupled", st.mesh_label, st.replicas));
+            metric.push(format!(
+                "BEPU sk={:.0}pcm Tf95={}",
+                st.k_std_pcm,
+                st.t_fuel_upper_k
+                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.0}K"))
+            ));
+        }
+        for tr in &self.transients {
+            scale.push(format!(
+                "{}x{} {}x{}RZ {:.0}s",
+                tr.scenario.as_str().to_uppercase(),
+                tr.replicas,
+                tr.mesh.0,
+                tr.mesh.1,
+                tr.t_end_s
+            ));
+            metric.push(format!(
+                "{} Pmax95={} Tf95={} boil={}/{}",
+                tr.scenario.as_str().to_uppercase(),
+                tr.peak_power_upper
+                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3}")),
+                tr.peak_t_fuel_upper_k
+                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.0}K")),
+                tr.boiled,
+                tr.replicas
+            ));
+        }
+        (scale.join(" + "), metric.join(" "))
+    }
+}
+
+/// Runs the stages of `opts` on `backend` into `opts.out_dir`.
+///
+/// # Errors
+/// Returns an error if a stage fails.
+pub(crate) fn run_m8c_bench_with_backend(
+    opts: &M8cOpts,
+    backend: &mut ComputeBackend,
+) -> Result<M8cSummary, String> {
+    let t0 = Instant::now();
+    backend.begin_stage();
+    fs::create_dir_all(&opts.out_dir)
+        .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
+    let mut summary = M8cSummary::default();
+    if opts.runs("scurve") {
+        let t = Instant::now();
+        let problem = SpxCoreProblem::new(opts.prec.tier, Vec::new())?;
+        let n = opts.points.unwrap_or(opts.prec.spx_scurve_pts);
+        let res = run_scurve_stage(
+            &opts.out_dir.join("scurve"),
+            &problem,
+            &opts.prec,
+            n,
+            backend,
+            opts.lanes,
+        )?;
+        println!(
+            "[m8c_bench] scurve OK in {:.2}s | {} pts W={:.1}pcm max|dk|={:.2e} speedup={:.2}x | parity {}",
+            t.elapsed().as_secs_f64(),
+            res.points.len(),
+            res.worth_pcm,
+            res.max_dk,
+            res.independent_s / res.batched_s.max(1.0e-9),
+            // The M8c replica parity gate (ROADMAP M8c): |dk| <= 1e-10 against independent solves.
+            if res.max_dk <= 1.0e-10 {
+                "OK (|dk| <= 1e-10)"
+            } else {
+                "ABOVE the 1e-10 gate"
+            }
+        );
+        summary.scurve = Some(res);
+    }
+    if opts.runs("steady") {
+        let res = crate::m8c_steady::run_steady_bepu(
+            &opts.out_dir.join("steady"),
+            &opts.prec,
+            opts.bundle.as_deref(),
+            opts.replicas,
+            opts.seed,
+            backend,
+        )?;
+        summary.steady = Some(res);
+    }
+    if opts.runs("transient") {
+        for scenario in [
+            crate::m8c_transient::Scenario::Crw,
+            crate::m8c_transient::Scenario::Ulof,
+        ] {
+            let res = crate::m8c_transient::run_transient_bepu(
+                &opts
+                    .out_dir
+                    .join(format!("transient_{}", scenario.as_str())),
+                &opts.prec,
+                scenario,
+                opts.replicas,
+                opts.seed,
+            )?;
+            summary.transients.push(res);
+        }
+    }
+    summary.wall_s = t0.elapsed().as_secs_f64();
+    write_m8c_summary(&opts.out_dir, &summary)?;
+    Ok(summary)
+}
+
+/// Writes `m8c_summary.csv`: one row per stage with its scale, wall time and key results.
+fn write_m8c_summary(out_dir: &Path, s: &M8cSummary) -> Result<(), String> {
+    let opt = |v: Option<f64>| v.map_or_else(|| "NA".to_owned(), |x| format!("{x:.6e}"));
+    let mut csv = String::from(
+        "stage,scale,replicas,wall_s,metric_1,value_1,metric_2,value_2,metric_3,value_3\n",
+    );
+    if let Some(r) = &s.scurve {
+        let _ = writeln!(
+            csv,
+            "scurve,{}x33G {} cells,{},{:.3},batched_s,{:.6e},independent_s,{:.6e},max_dk,{:.3e}",
+            r.mesh_label,
+            r.cells,
+            r.points.len(),
+            r.batched_s + r.independent_s,
+            r.batched_s,
+            r.independent_s,
+            r.max_dk
+        );
+    }
+    if let Some(r) = &s.steady {
+        let _ = writeln!(
+            csv,
+            "steady,{} {} cells ({}; failed {}),{},{:.3},k_std_pcm,{:.6e},t_fuel_peak_upper_k,{},nominal_t_fuel_peak_k,{:.6e}",
+            r.mesh_label,
+            r.cells,
+            if r.covariances {
+                "covariances"
+            } else {
+                "synthetic"
+            },
+            r.failed,
+            r.replicas,
+            r.wall_s,
+            r.k_std_pcm,
+            opt(r.t_fuel_upper_k),
+            r.nominal.t_fuel_peak_k
+        );
+    }
+    for r in &s.transients {
+        let _ = writeln!(
+            csv,
+            "transient_{},{}x{} RZ {:.0} s (boiled {}; failed {}; fan window {:.0} s),{},{:.3},peak_power_upper,{},peak_t_fuel_upper_k,{},t_boil_lower_s,{}",
+            r.scenario.as_str(),
+            r.mesh.0,
+            r.mesh.1,
+            r.t_end_s,
+            r.boiled,
+            r.failed,
+            r.fan_window_s,
+            r.replicas,
+            r.wall_s,
+            opt(r.peak_power_upper),
+            opt(r.peak_t_fuel_upper_k),
+            opt(r.t_boil_lower_s)
+        );
+    }
+    fs::write(out_dir.join("m8c_summary.csv"), csv)
+        .map_err(|e| format!("write m8c_summary.csv: {e}"))
+}
+
+const M8C_USAGE: &str = "usage: atome-cli m8c-bench <out_dir> [--precision fast|standard|fine|ultra|extreme] [--stages scurve,steady,transient] [--points N] [--lanes 1..64] [--replicas N] [--seed S] [--covariance <csv>] [--bundle <dir>] [--backend cpu|gpu]";
+
+fn m8c_value<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str, String> {
+    args.get(i + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} needs a value\n{M8C_USAGE}"))
+}
+
+fn parse_m8c_args(args: &[String]) -> Result<M8cOpts, String> {
+    let out = args.get(2).ok_or_else(|| M8C_USAGE.to_owned())?;
+    let mut prec = SimPrecision::standard();
+    let mut i = 3;
+    let mut rest = Vec::new();
+    while i < args.len() {
+        if parse_precision_flag(args, &mut i, &mut prec)? {
+            continue;
+        }
+        rest.push(i);
+        i += 1;
+    }
+    let mut o = M8cOpts::new(Path::new(out), &prec);
+    let mut k = 0;
+    while k < rest.len() {
+        let j = rest[k];
+        let flag = args[j].as_str();
+        let parse_usize = |v: &str| {
+            v.parse::<usize>()
+                .map_err(|e| format!("{flag} {v}: {e}\n{M8C_USAGE}"))
+        };
+        match flag {
+            "--stages" => {
+                o.stages = m8c_value(args, j, flag)?
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "--points" => o.points = Some(parse_usize(m8c_value(args, j, flag)?)?.max(2)),
+            "--lanes" => o.lanes = parse_usize(m8c_value(args, j, flag)?)?.clamp(1, 64),
+            "--replicas" => o.replicas = parse_usize(m8c_value(args, j, flag)?)?.max(2),
+            "--seed" => {
+                let v = m8c_value(args, j, flag)?;
+                o.seed = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("--seed {v}: {e}\n{M8C_USAGE}"))?;
+            }
+            "--covariance" => o.covariance = Some(PathBuf::from(m8c_value(args, j, flag)?)),
+            "--bundle" => o.bundle = Some(PathBuf::from(m8c_value(args, j, flag)?)),
+            "--backend" => m8c_value(args, j, flag)?.clone_into(&mut o.backend),
+            other => return Err(format!("unknown m8c-bench option '{other}'\n{M8C_USAGE}")),
+        }
+        // Every option above takes one value: skip it.
+        k += 2;
+    }
+    for s in &o.stages {
+        if !matches!(s.as_str(), "scurve" | "steady" | "transient") {
+            return Err(format!("unknown stage '{s}'\n{M8C_USAGE}"));
+        }
+    }
+    Ok(o)
+}
+
+/// `atome-cli m8c-bench <out_dir> [options]` (see [`M8C_USAGE`]).
+pub(crate) fn dispatch_m8c_bench(args: &[String]) -> ExitCode {
+    let opts = match parse_m8c_args(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let backend = match opts.backend.as_str() {
+        "cpu" => Ok(ComputeBackend::Cpu),
+        #[cfg(feature = "cuda")]
+        "gpu" => crate::backend::CudaBackendCtx::init(
+            0,
+            &crate::cuda_cli::ptx_cache_dir_from_opt(
+                std::env::var_os("ATOME_PTX_CACHE_DIR").map(PathBuf::from),
+            ),
+        )
+        .map(ComputeBackend::Cuda),
+        other => Err(format!(
+            "backend '{other}' is not available in this build (cpu{})",
+            if cfg!(feature = "cuda") {
+                ", gpu"
+            } else {
+                "; rebuild with --features cuda for gpu"
+            }
+        )),
+    };
+    let mut backend = match backend {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("m8c-bench error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match run_m8c_bench_with_backend(&opts, &mut backend) {
+        Ok(s) => {
+            let (scale, metric) = s.suite_metric();
+            println!(
+                "m8c-bench COMPLETE [{} | {}]: {scale} | {metric} | total={:.2}s",
+                opts.backend,
+                opts.prec.tier.as_str(),
+                s.wall_s
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("m8c-bench error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perturbed_tables_scale_every_listed_region() {
+        let base: Vec<Ecco33RegionData> = (0..SPX33_REGIONS)
+            .map(|r| build_spx_ecco33_region_data(r, SPX33_LUT).unwrap())
+            .collect();
+        let params = vec![SpxParam {
+            label: "mox_nusf",
+            regions: vec![SPX33_LUT.ic_mox, SPX33_LUT.oc_mox],
+            kind: UqKind::Production,
+            rel_std: 0.01,
+        }];
+        let t = spx_perturbed_tables(&base, &params, &[1.02]);
+        for r in [SPX33_LUT.ic_mox, SPX33_LUT.oc_mox] {
+            for (a, b) in base[r].2.iter().zip(&t[r].2) {
+                assert!((b - 1.02 * a).abs() <= 1.0e-15 * a.abs().max(1.0));
+            }
+        }
+        assert_eq!(t[SPX33_LUT.rad_blanket], base[SPX33_LUT.rad_blanket]);
+    }
+
+    #[test]
+    fn m8c_args_parse_stages_and_reject_unknown_ones() {
+        let args: Vec<String> = [
+            "atome-cli",
+            "m8c-bench",
+            "/tmp/x",
+            "--precision",
+            "fast",
+            "--stages",
+            "scurve,transient",
+            "--lanes",
+            "8",
+            "--replicas",
+            "12",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let o = parse_m8c_args(&args).unwrap();
+        assert_eq!(o.stages, vec!["scurve".to_owned(), "transient".to_owned()]);
+        assert_eq!((o.lanes, o.replicas), (8, 12));
+        assert!(matches!(o.prec.tier, PrecisionTier::Fast));
+        let mut bad = args.clone();
+        bad[6] = "scurve,warp".to_owned();
+        assert!(parse_m8c_args(&bad).is_err());
+    }
+
+    /// The fast S-curve on the CPU: the batched lanes reproduce the independent solves and the
+    /// curve falls monotonically (about a minute in a debug build).
+    #[test]
+    #[ignore = "33G S-curve solves; run with cargo test --release -- --ignored"]
+    fn fast_scurve_batched_lanes_match_independent_solves() {
+        let dir = std::env::temp_dir().join(format!("atome_m8c_scurve_{}", std::process::id()));
+        let prec = SimPrecision::fast();
+        let problem = SpxCoreProblem::new(prec.tier, Vec::new()).unwrap();
+        let mut cpu = ComputeBackend::Cpu;
+        let res = run_scurve_stage(&dir, &problem, &prec, 3, &mut cpu, 3).unwrap();
+        assert!(res.max_dk <= 1.0e-12, "max |dk| {}", res.max_dk);
+        assert!(res.worth_pcm > 0.0);
+        for w in res.points.windows(2) {
+            assert!(w[1].k_batched < w[0].k_batched);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

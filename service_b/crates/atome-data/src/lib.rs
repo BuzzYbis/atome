@@ -823,7 +823,89 @@ impl DecayHeatMetadata {
     }
 }
 
-/// Immutable, validated in-memory `NuclearDataBundle` (Schema v1.0 / v1.5).
+/// Multigroup relative covariance of one nuclide's reactions (bundle schema `2.0.0`,
+/// `/uq/covariances/{Z}_{A}_{M}`), written by Service A from `NJOY` `ERRORR` output: the
+/// PSD-clipped matrix and a factor `L` with `L L^T = rel_cov`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NuclideCovariance {
+    /// Nuclide `ZAI`.
+    pub zai: u32,
+    /// Reaction codes in matrix order (`ENDF` `MT`; `1018` = prompt fission spectrum).
+    pub reactions: Vec<u32>,
+    /// Energy groups `G` (the bundle's).
+    pub n_groups: usize,
+    /// Relative covariance, row-major `[N * N]` with `N = reactions.len() * n_groups` and index
+    /// `r * G + g` (group `0` = highest energy).
+    pub rel_cov: Vec<f64>,
+    /// Lower-triangular factor `L`, row-major `[N * N]`.
+    pub factor: Vec<f64>,
+    /// Relative Frobenius change of the PSD clip, `||C - C_clip||_F / ||C||_F`.
+    pub clip_frobenius_rel: f64,
+}
+
+impl NuclideCovariance {
+    /// Matrix order `N`.
+    #[must_use]
+    pub fn dim(&self) -> usize {
+        self.reactions.len() * self.n_groups
+    }
+
+    /// Checks shapes, finiteness, symmetry (`1e-9` relative to the largest entry) and the
+    /// non-negative diagonal.
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` naming the first violated condition.
+    pub fn validate(&self, n_groups: usize) -> Result<(), SolverErr> {
+        let bad = |why: &str| {
+            Err(SolverErr::InvalidInput(format!(
+                "covariance of ZAI {}: {why}",
+                self.zai
+            )))
+        };
+        if self.n_groups != n_groups {
+            return bad("group count differs from the bundle's");
+        }
+        if self.reactions.is_empty() {
+            return bad("no reactions");
+        }
+        let n = self.dim();
+        let Some(nn) = n.checked_mul(n) else {
+            return bad("matrix order overflows");
+        };
+        if self.rel_cov.len() != nn || self.factor.len() != nn {
+            return bad("matrix lengths differ from N * N");
+        }
+        if !self.clip_frobenius_rel.is_finite() || self.clip_frobenius_rel < 0.0 {
+            return bad("invalid clip Frobenius change");
+        }
+        if self
+            .rel_cov
+            .iter()
+            .chain(&self.factor)
+            .any(|v| !v.is_finite())
+        {
+            return bad("non-finite entry");
+        }
+        let scale = self
+            .rel_cov
+            .iter()
+            .fold(0.0_f64, |m, v| m.max(v.abs()))
+            .max(f64::MIN_POSITIVE);
+        for i in 0..n {
+            if self.rel_cov[i * n + i] < -1.0e-12 * scale {
+                return bad("negative variance");
+            }
+            for j in (i + 1)..n {
+                if (self.rel_cov[i * n + j] - self.rel_cov[j * n + i]).abs() > 1.0e-9 * scale {
+                    return bad("matrix is not symmetric");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Immutable, validated in-memory `NuclearDataBundle` (Schema v1.0 / v1.5 / v2.0).
 ///
 /// All fields are private and can only be constructed via [`NuclearDataBundle::try_new`] or
 /// [`NuclearDataBundle::try_new_with_pin_recon`], guaranteeing at the type level that all
@@ -841,6 +923,8 @@ pub struct NuclearDataBundle {
     /// Flat per-region pin power form factors (`mean == 1.0` per populated region).
     pin_recon_factors: Vec<f64>,
     nuclides: Vec<NuclideData>,
+    /// Schema `2.0.0` multigroup covariances (empty for `1.0.0` / `1.5.0`).
+    covariances: Vec<NuclideCovariance>,
 }
 
 impl NuclearDataBundle {
@@ -926,7 +1010,67 @@ impl NuclearDataBundle {
             pin_recon_offsets,
             pin_recon_factors,
             nuclides,
+            covariances: Vec::new(),
         };
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    /// This bundle with the multigroup covariances `covariances` (schema `2.0.0`): each must
+    /// belong to a nuclide of the bundle, once, and pass [`NuclideCovariance::validate`].
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if a covariance is invalid, duplicated or of an unknown
+    /// nuclide.
+    pub fn with_covariances(
+        mut self,
+        covariances: Vec<NuclideCovariance>,
+    ) -> Result<Self, SolverErr> {
+        let g = self.manifest.num_groups;
+        for (i, c) in covariances.iter().enumerate() {
+            if self.nuclide_by_zai(c.zai).is_none() {
+                return Err(SolverErr::InvalidInput(format!(
+                    "covariance of ZAI {} has no nuclide in the bundle",
+                    c.zai
+                )));
+            }
+            if covariances[..i].iter().any(|d| d.zai == c.zai) {
+                return Err(SolverErr::InvalidInput(format!(
+                    "duplicate covariance of ZAI {}",
+                    c.zai
+                )));
+            }
+            c.validate(g)?;
+        }
+        self.covariances = covariances;
+        Ok(self)
+    }
+
+    /// The schema `2.0.0` multigroup covariances (empty without them).
+    #[must_use]
+    pub fn covariances(&self) -> &[NuclideCovariance] {
+        &self.covariances
+    }
+
+    /// A copy whose nuclide data are replaced by `nuclides` (the same nuclides in the same
+    /// order), revalidated: the M8c replicas carry perturbed nuclide data.
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if the nuclide list changes identity or order, or the
+    /// copy fails [`NuclearDataBundle::validate`].
+    pub fn with_nuclides(&self, nuclides: Vec<NuclideData>) -> Result<Self, SolverErr> {
+        if nuclides.len() != self.nuclides.len()
+            || nuclides
+                .iter()
+                .zip(&self.nuclides)
+                .any(|(a, b)| a.zai != b.zai)
+        {
+            return Err(SolverErr::InvalidInput(
+                "with_nuclides: the nuclides must keep their identity and order".to_string(),
+            ));
+        }
+        let mut bundle = self.clone();
+        bundle.nuclides = nuclides;
         bundle.validate()?;
         Ok(bundle)
     }
@@ -1081,7 +1225,7 @@ impl NuclearDataBundle {
 
     fn validate_manifest_axes_and_regions(&self) -> Result<(usize, usize), SolverErr> {
         let m = &self.manifest;
-        if m.schema_version != "1.0.0" && m.schema_version != "1.5.0" {
+        if !matches!(m.schema_version.as_str(), "1.0.0" | "1.5.0" | "2.0.0") {
             return Err(SolverErr::InvalidInput(format!(
                 "unsupported schema_version '{}'",
                 m.schema_version

@@ -8,6 +8,7 @@ module Collapse = Collapse
 module Sph = Sph
 module External_decks = External_decks
 module Par = Par
+module Covariance = Covariance
 module Pipeline = Pipeline
 module Cli = Cli
 

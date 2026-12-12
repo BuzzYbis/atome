@@ -443,3 +443,49 @@ fn cross_language_schema_v15_spx_and_117k_pin_recon() {
 
     let _ = fs::remove_dir_all(&dir_v15);
 }
+
+/// Schema `2.0.0`: Service A builds a bundle with `/uq/covariances/` from an `ERRORR` fixture,
+/// and Service B reads the covariances back: the factor reproduces the clipped matrix and every
+/// covariance belongs to a nuclide of the bundle.
+#[test]
+fn cross_language_schema_v20_covariances_roundtrip() {
+    let dir = unique_temp_dir("cov_v20");
+    let cfg_path = service_a_dir().join("test/fixtures/build_config_cov.json");
+    let cfg_str = cfg_path.to_str().expect("UTF-8 config path");
+    let out_str = dir.to_str().expect("UTF-8 out dir");
+    run_service_a(&["build-from-endf", cfg_str, out_str]);
+
+    let bundle = load_bundle(&dir).expect("load schema 2.0.0 bundle");
+    let m = bundle.manifest();
+    assert_eq!(m.schema_version, "2.0.0");
+    let covs = bundle.covariances();
+    assert!(!covs.is_empty(), "expected /uq/covariances/ entries");
+    for c in covs {
+        assert!(bundle.nuclide_by_zai(c.zai).is_some());
+        assert_eq!(c.n_groups, m.num_groups);
+        let n = c.dim();
+        let mut worst = 0.0_f64;
+        let scale = c
+            .rel_cov
+            .iter()
+            .fold(0.0_f64, |a, v| a.max(v.abs()))
+            .max(f64::MIN_POSITIVE);
+        for i in 0..n {
+            for j in 0..n {
+                let llt: f64 = (0..n)
+                    .map(|k| c.factor[i * n + k] * c.factor[j * n + k])
+                    .sum();
+                worst = worst.max((llt - c.rel_cov[i * n + j]).abs() / scale);
+            }
+            for k in (i + 1)..n {
+                assert!(
+                    c.factor[i * n + k].abs() <= 0.0,
+                    "factor not lower-triangular"
+                );
+            }
+        }
+        assert!(worst < 1.0e-9, "L L^T differs from rel_cov by {worst:e}");
+        assert!(c.clip_frobenius_rel >= 0.0);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

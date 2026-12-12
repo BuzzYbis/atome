@@ -9,6 +9,7 @@ use std::time::Instant;
 use crate::backend::{ComputeBackend, CudaBackendCtx};
 use crate::cuda_cli::run_m8b_bench_with_backend;
 use crate::m0_m1_cli::run_m0_m1_verify_with_backend;
+use crate::m8c_cli::{M8cOpts, run_m8c_bench_with_backend};
 use crate::oracle_cli::run_dump_oracle;
 use crate::precision::{
     PrecisionTier, SimPrecision, parse_precision_flag, write_precision_config_csv,
@@ -30,6 +31,10 @@ struct ReportGpuOpts {
     ptx_cache_dir: Option<PathBuf>,
     device: usize,
     prec: SimPrecision,
+    /// M8c stages (`scurve`, `steady`, `transient`; empty skips the M8c stage).
+    m8c_stages: Option<Vec<String>>,
+    /// M8c BEPU replicas (default 59).
+    m8c_replicas: Option<usize>,
 }
 
 struct SuiteRow {
@@ -56,7 +61,7 @@ fn next_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, St
 fn parse_report_gpu_args(args: &[String]) -> Result<ReportGpuOpts, String> {
     let Some(dir) = args.get(2) else {
         return Err(
-            "usage: atome-cli report-assets-gpu <out_dir> [--precision fast|standard|fine|ultra|extreme] [--bundle <dir>] [--oracle-dir <dir>] [--ptx-cache <dir>] [--device <N>]"
+            "usage: atome-cli report-assets-gpu <out_dir> [--precision fast|standard|fine|ultra|extreme] [--bundle <dir>] [--oracle-dir <dir>] [--ptx-cache <dir>] [--device <N>] [--m8c-stages scurve,steady,transient|none] [--m8c-replicas N]"
                 .to_owned(),
         );
     };
@@ -70,6 +75,8 @@ fn parse_report_gpu_args(args: &[String]) -> Result<ReportGpuOpts, String> {
         ptx_cache_dir: std::env::var_os("ATOME_PTX_CACHE_DIR").map(PathBuf::from),
         device: 0,
         prec,
+        m8c_stages: None,
+        m8c_replicas: None,
     };
     let mut i = 3_usize;
     while i < args.len() {
@@ -87,6 +94,29 @@ fn parse_report_gpu_args(args: &[String]) -> Result<ReportGpuOpts, String> {
                 opts.device = val
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --device '{val}'"))?;
+                i += 2;
+            }
+            "--m8c-stages" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--m8c-stages requires a comma-separated list (or none)".to_owned());
+                };
+                opts.m8c_stages = Some(
+                    val.split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty() && s != "none")
+                        .collect(),
+                );
+                i += 2;
+            }
+            "--m8c-replicas" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--m8c-replicas requires a count".to_owned());
+                };
+                opts.m8c_replicas = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --m8c-replicas '{val}'"))?
+                        .max(2),
+                );
                 i += 2;
             }
             other => return Err(format!("report-assets-gpu: unknown flag '{other}'")),
@@ -402,6 +432,44 @@ fn run_m7_to_m8_stages(
         energy_j: m8b.energy_joules,
         backend_tag: format!("CUDA ({} {})", m8b.gpu_name, m8b.gpu_arch),
     });
+
+    run_m8c_stage(out, opts, backend, tag, rows)
+}
+
+/// The M8c stage (`m8c-bench` on the suite's backend), unless `--m8c-stages none`.
+fn run_m8c_stage(
+    out: &Path,
+    opts: &ReportGpuOpts,
+    backend: &mut ComputeBackend,
+    tag: &str,
+    rows: &mut Vec<SuiteRow>,
+) -> Result<(), String> {
+    let prec = &opts.prec;
+    let t = Instant::now();
+    let mut m8c_opts = M8cOpts::new(&out.join("m8c_bench"), prec);
+    m8c_opts.bundle.clone_from(&opts.bundle_dir);
+    if let Some(stages) = &opts.m8c_stages {
+        m8c_opts.stages.clone_from(stages);
+    }
+    if let Some(n) = opts.m8c_replicas {
+        m8c_opts.replicas = n;
+    }
+    if m8c_opts.stages.is_empty() {
+        return Ok(());
+    }
+    let m8c =
+        run_m8c_bench_with_backend(&m8c_opts, backend).map_err(|e| format!("m8c_bench: {e}"))?;
+    let (m8c_scale, m8c_metric) = m8c.suite_metric();
+    push_stage_row(
+        rows,
+        backend,
+        "m8c_bench",
+        "M8c",
+        m8c_scale,
+        m8c_metric,
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
     Ok(())
 }
 
@@ -450,7 +518,7 @@ fn run_report_assets_gpu_impl(opts: &ReportGpuOpts) -> Result<(), String> {
     let ctx = CudaBackendCtx::init(opts.device, &ptx_cache)?;
     let gpu_tag = format!("CUDA ({} {})", ctx.rt.info.name, ctx.rt.info.arch.sm_tag());
     let mut backend = ComputeBackend::Cuda(ctx);
-    let mut rows = Vec::with_capacity(11);
+    let mut rows = Vec::with_capacity(12);
 
     run_m0_to_m6_stages(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
     run_m7_to_m8_stages(
@@ -465,8 +533,9 @@ fn run_report_assets_gpu_impl(opts: &ReportGpuOpts) -> Result<(), String> {
     write_precision_config_csv(&opts.out_dir.join("precision_config.csv"), &opts.prec)?;
     write_suite_csv(&opts.out_dir.join("m0_m8_suite.csv"), &rows)?;
     println!(
-        "report-assets-gpu COMPLETE [{gpu_tag} | tier={}]: 11 stages written to {} in {:.2}s",
+        "report-assets-gpu COMPLETE [{gpu_tag} | tier={}]: {} stages written to {} in {:.2}s",
         opts.prec.tier.as_str(),
+        rows.len(),
         opts.out_dir.display(),
         t_total.elapsed().as_secs_f64()
     );

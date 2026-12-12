@@ -495,7 +495,7 @@ fn execute_oecd_cycle(
     Ok((k_boc, k_eoc, br_boc, br_eoc, k_pts))
 }
 
-fn transient_suite_th_cfg(fast: bool, th_tol: f64) -> ThModelConfig {
+pub(crate) fn transient_suite_th_cfg(fast: bool, th_tol: f64) -> ThModelConfig {
     if fast {
         ThModelConfig::default()
     } else {
@@ -511,13 +511,13 @@ fn transient_suite_th_cfg(fast: bool, th_tol: f64) -> ThModelConfig {
     }
 }
 
-struct PhenixLegPrec<'a> {
-    n_r: usize,
-    n_z: usize,
-    pin_shells: (usize, usize),
-    eigen_tol: &'a EigenTol,
-    th_tol: f64,
-    fast: bool,
+pub(crate) struct PhenixLegPrec<'a> {
+    pub(crate) n_r: usize,
+    pub(crate) n_z: usize,
+    pub(crate) pin_shells: (usize, usize),
+    pub(crate) eigen_tol: &'a EigenTol,
+    pub(crate) th_tol: f64,
+    pub(crate) fast: bool,
 }
 
 fn run_spx_nri_leg(
@@ -632,7 +632,7 @@ struct PhenixAclpLegOut {
     pts: Vec<(f64, f64)>,
 }
 
-fn build_phenix_transient_cfg(
+pub(crate) fn build_phenix_transient_cfg(
     w_pad: f64,
     t_fuel_0: f64,
     t_in_0: f64,

@@ -141,9 +141,76 @@ pub struct ChannelSpec {
     pub nusselt: NusseltModel,
     /// Optional hot-channel power peaking factor `F_q >= 1.0` applied to local fuel heat flux.
     pub hot_channel_factor: f64,
+    /// Multiplier on the wall heat-transfer coefficient of the Nusselt correlation (the M8c BEPU
+    /// closure uncertainty; `1.0` nominal, which leaves every result bit-identical).
+    pub h_conv_scale: f64,
+}
+
+/// Multipliers on the thermal-hydraulic closures of a channel (M8c BEPU; all `1.0` nominal):
+/// fuel thermal conductivity, gap conductance, wall heat-transfer coefficient (Nusselt) and
+/// bundle friction factor (Cheng–Todreas).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosureScales {
+    /// Fuel thermal conductivity multiplier.
+    pub k_fuel: f64,
+    /// Fuel–cladding gap conductance multiplier.
+    pub h_gap: f64,
+    /// Wall heat-transfer coefficient multiplier.
+    pub h_conv: f64,
+    /// Bundle friction factor multiplier.
+    pub friction: f64,
+}
+
+impl ClosureScales {
+    /// Every multiplier `1.0`.
+    pub const NOMINAL: Self = Self {
+        k_fuel: 1.0,
+        h_gap: 1.0,
+        h_conv: 1.0,
+        friction: 1.0,
+    };
+}
+
+impl Default for ClosureScales {
+    fn default() -> Self {
+        Self::NOMINAL
+    }
 }
 
 impl ChannelSpec {
+    /// This channel with the closure multipliers `s` (fuel conductivity and gap conductance of a
+    /// fuel-pin channel, wall heat transfer and friction of any channel).
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if a multiplier is non-finite or `<= 0`.
+    pub fn with_closure_scales(mut self, s: ClosureScales) -> Result<Self, SolverErr> {
+        for (name, v) in [
+            ("k_fuel", s.k_fuel),
+            ("h_gap", s.h_gap),
+            ("h_conv", s.h_conv),
+            ("friction", s.friction),
+        ] {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "closure multiplier {name}={v} must be finite and > 0"
+                )));
+            }
+        }
+        if let ChannelKind::FuelPin { fuel, gap, .. } = &mut self.kind {
+            fuel.k_scale *= s.k_fuel;
+            *gap = match *gap {
+                GapModel::Constant(h) => GapModel::Constant(h * s.h_gap),
+                GapModel::RossStoute(mut p) => {
+                    p.h_scale *= s.h_gap;
+                    GapModel::RossStoute(p)
+                }
+            };
+        }
+        self.h_conv_scale *= s.h_conv;
+        self.hyd.friction_scale *= s.friction;
+        Ok(self)
+    }
+
     /// Creates a fuel-pin channel from unscaled single-SA bundle hydraulics plus `assembly_mult`.
     ///
     /// # Errors
@@ -200,6 +267,7 @@ impl ChannelSpec {
             },
             nusselt,
             hot_channel_factor,
+            h_conv_scale: 1.0,
         })
     }
 
@@ -231,6 +299,7 @@ impl ChannelSpec {
             kind: ChannelKind::Bypass { assembly_mult },
             nusselt: NusseltModel::SchadModified,
             hot_channel_factor: 1.0,
+            h_conv_scale: 1.0,
         })
     }
 
@@ -332,6 +401,21 @@ pub struct MultiChannelThModel {
 }
 
 impl MultiChannelThModel {
+    /// This model with the closure multipliers `s` applied to every channel (M8c BEPU), rebuilt
+    /// and revalidated.
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if a multiplier is invalid or the rebuilt model fails
+    /// validation.
+    pub fn with_closure_scales(self, s: ClosureScales) -> Result<Self, SolverErr> {
+        let channels = self
+            .channels
+            .into_iter()
+            .map(|c| c.with_closure_scales(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::try_new(channels, self.iwf_links, self.cfg)
+    }
+
     /// Constructs a validated multi-channel TH model with shared axial layer count `N_z`.
     ///
     /// # Errors
@@ -449,7 +533,7 @@ impl MultiChannelThModel {
         let (h_conv, _) =
             ch.nusselt
                 .eval_h_conv(ch.hyd.bundle.p_over_d, pe, k_na_w_mk, ch.hyd.bundle.d_h_m)?;
-        Ok(h_conv)
+        Ok(h_conv * ch.h_conv_scale)
     }
 
     fn solve_steady_channel_enthalpy_row(
@@ -2482,6 +2566,7 @@ mod tests {
                     },
                     nusselt,
                     hot_channel_factor: 1.0,
+                    h_conv_scale: 1.0,
                 }
             })
             .collect();

@@ -32,7 +32,13 @@ let collapse_bundle
   let fine_bounds = b.meta.energy_bounds_ev in
   let g_fine = Array.length fine_bounds - 1 in
   let g_coarse = Array.length target_bounds_ev - 1 in
-  if g_coarse <= 0
+  if Array.length b.covariances > 0
+  then
+    Error
+      "cannot collapse a bundle carrying multigroup covariances (schema 2.0.0): ERRORR \
+       covariances belong to the fine group structure; run ERRORR on the target grid \
+       instead"
+  else if g_coarse <= 0
   then Error "target_bounds_ev must define at least 1 coarse group"
   else if Array.length flux_spectrum <> g_fine
   then
@@ -463,6 +469,7 @@ let collapse_bundle
                      ; sph_factors
                      ; pin_form_factors = b.pin_form_factors
                      ; nuclides = Array.map collapse_nuc b.nuclides
+                     ; covariances = [||]
                      }
                    in
                    (match Validate.validate_bundle collapsed with

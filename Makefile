@@ -122,9 +122,9 @@ endif
 .PHONY: help all service-a service-a-setup service-a-cli build release release-portable \
 	fmt fmt-check clippy lint \
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify \
-	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-bench report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run \
+	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-bench report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run colab-jeff33 \
 	docs-lint docs m0-m1-verify inspect-bundle verify-2g-kinf \
-	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos uq-ensemble uq-ensemble-gpu \
+	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos uq-ensemble uq-ensemble-gpu m8c-bench m8c-bench-gpu \
 	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
 	report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
@@ -256,6 +256,16 @@ uq-ensemble: ## M8c ensemble on the CPU into $(OUT_DIR)/uq_$(UQ_MODE) (UQ_MODE=f
 uq-ensemble-gpu: ## M8c ensemble on CUDA into $(OUT_DIR)/uq_$(UQ_MODE)_$(UQ_BACKEND) (UQ_BACKEND=gpu|gpu-batched, UQ_LANES<=64)
 	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- uq-ensemble "$(ABS_OUT_DIR)/uq_$(UQ_MODE)_$(UQ_BACKEND)" --mode $(UQ_MODE) --backend $(UQ_BACKEND) --lanes $(UQ_LANES) $(PRECISION_ARGS)
 
+M8C_STAGES ?= scurve,steady,transient
+M8C_LANES ?= 32
+
+m8c-bench: ## M8c showcases on the CPU into $(OUT_DIR)/m8c_bench (M8C_STAGES=scurve,steady,transient; PRECISION=fast for a quick run; optional BUNDLE)
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m8c-bench "$(ABS_OUT_DIR)/m8c_bench" --backend cpu --stages $(M8C_STAGES) --lanes $(M8C_LANES) $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+
+m8c-bench-gpu: ## M8c showcases on CUDA into $(OUT_DIR)/m8c_bench_gpu (GPU_PRECISION tier, M8C_STAGES, M8C_LANES<=64; optional BUNDLE)
+	mkdir -p "$(ABS_PTX_CACHE_DIR)"
+	cd "$(SERVICE_B_DIR)" && ATOME_PTX_CACHE_DIR="$(ABS_PTX_CACHE_DIR)" $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8c-bench "$(ABS_OUT_DIR)/m8c_bench_gpu" --backend gpu --stages $(M8C_STAGES) --lanes $(M8C_LANES) $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+
 deplete-demo: ## Run M4 deplete-demo into $(OUT_DIR)/deplete_demo (supports PRECISION & granular overrides)
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- deplete-demo "$(ABS_OUT_DIR)/deplete_demo" $(PRECISION_ARGS)
 
@@ -329,9 +339,9 @@ m8b-bench: ## Run M8b GPU SP3 CMFD + batched CRAM-16 + full-core Tier 2b TH into
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_OUT_DIR)/m8b_bench" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
 
-report-assets-gpu: ## Run full M0-M8b GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=t4|l4|a100|g4|h100 GPU_PRECISION=ultra; standard on t4)
+report-assets-gpu: ## Run full M0-M8c GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=t4|l4|a100|g4|h100 GPU_PRECISION=ultra; standard on t4; M8C_REPORT_STAGES=scurve,steady,transient|none, M8C_REPORT_REPLICAS=59)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
-	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- report-assets-gpu "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" $(if $(ORACLE_DIR),--oracle-dir "$(ABS_ORACLE_DIR)",) --ptx-cache "$(ABS_PTX_CACHE_DIR)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(GPU_PRECISION_ARGS)
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- report-assets-gpu "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" $(if $(ORACLE_DIR),--oracle-dir "$(ABS_ORACLE_DIR)",) --ptx-cache "$(ABS_PTX_CACHE_DIR)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(GPU_PRECISION_ARGS) $(if $(M8C_REPORT_STAGES),--m8c-stages $(M8C_REPORT_STAGES),) $(if $(M8C_REPORT_REPLICAS),--m8c-replicas $(M8C_REPORT_REPLICAS),)
 
 pack-gpu-results: ## Archive $(GPU_RESULTS_DIR)/$(GPU_SLOT) into export/atome_gpu_$(GPU_SLOT).tar.gz for Colab transfer
 	mkdir -p "$(EXPORT_DIR)"
@@ -346,11 +356,18 @@ bootstrap-dry-run: ## Preview Linux x86_64 Blackwell bootstrap script (optional 
 bootstrap: ## Run Linux x86_64 Blackwell bootstrap script (optional BOOTSTRAP_FLAGS="--with-service-a --verify")
 	"$(ROOT_DIR)/scripts/blackwell_bootstrap.sh" $(BOOTSTRAP_FLAGS)
 
-colab-dry-run: ## Preview one-shot Colab GPU runner script (GPU_SLOT=t4|l4|a100|g4|h100 GPU_PRECISION=ultra)
-	"$(ROOT_DIR)/scripts/colab" "$(GPU_SLOT)" --precision "$(GPU_PRECISION)" --dry-run
+COLAB_MODE ?= full
+
+colab-dry-run: ## Preview one-shot Colab GPU runner script (GPU_SLOT=t4|l4|a100|g4|h100 GPU_PRECISION=ultra COLAB_MODE=full|m8b-only|gpu)
+	"$(ROOT_DIR)/scripts/colab" "$(GPU_SLOT)" --precision "$(GPU_PRECISION)" --mode "$(COLAB_MODE)" --dry-run
 
 colab-jeff33-dry-run: ## Preview zero-Python Colab High-RAM CPU JEFF-3.3 ECCO-33 + OpenMC pipeline
 	"$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" --dry-run
+
+JEFF33_FLAGS ?= --fetch-endf --install-njoy --with-covariances
+
+colab-jeff33: ## Run the JEFF-3.3 ECCO-33 bundle pipeline on a Colab High-RAM CPU host (JEFF33_FLAGS="--fetch-endf --install-njoy --with-covariances [--skip-openmc]")
+	$(KEEP_AWAKE) "$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" $(JEFF33_FLAGS)
 
 report-assets: ## Regenerate $(RESULTS_DIR) SVG/CSV assets for ATOME-REPORT-01 (staged cleanly, supports PRECISION)
 	rm -rf "$(EXPORT_DIR)/.report_assets_staging"

@@ -47,6 +47,9 @@ pub struct ChannelHydraulics {
     pub k_orif_inlet: f64,
     /// Minimum subcooling margin `Delta T_margin` `[K]` before triggering `BoilingAlarm` (default `10 K`).
     pub boiling_margin_k: f64,
+    /// Multiplier on the Cheng–Todreas bundle friction factor (the M8c BEPU closure uncertainty;
+    /// `1.0` nominal, which leaves every result bit-identical).
+    pub friction_scale: f64,
 }
 
 impl ChannelHydraulics {
@@ -93,6 +96,7 @@ impl ChannelHydraulics {
             k_grid: k_grid_vec,
             k_orif_inlet,
             boiling_margin_k,
+            friction_scale: 1.0,
         })
     }
 
@@ -634,6 +638,7 @@ impl<'a> ChannelDpCache<'a> {
         let rho_in = eos.density(Kelvin::new(t_in_k), Pascal::new(p_out_pa))?;
         let (re_bl, re_bt) = ct_regime_bounds_f64(hyd.bundle.p_over_d)?;
         let (c_fl, c_ft) = ct_coeffs_f64(hyd.bundle.p_over_d, hyd.bundle.hw_over_d)?;
+        let (c_fl, c_ft) = (c_fl * hyd.friction_scale, c_ft * hyd.friction_scale);
         let turb_exp = ct_turb_re_exp_f64();
         let inv_ln_re_ratio = 1.0 / (re_bt / re_bl).ln();
 
@@ -839,6 +844,7 @@ pub fn channel_pressure_and_boiling(
     let rho_in = eos.density(Kelvin::new(t_in_k), p_ref)?;
     let (re_bl, re_bt) = ct_regime_bounds_f64(hyd.bundle.p_over_d)?;
     let (c_fl, c_ft) = ct_coeffs_f64(hyd.bundle.p_over_d, hyd.bundle.hw_over_d)?;
+    let (c_fl, c_ft) = (c_fl * hyd.friction_scale, c_ft * hyd.friction_scale);
     let turb_exp = ct_turb_re_exp_f64();
     let a_c = hyd.bundle.a_flow_m2;
 

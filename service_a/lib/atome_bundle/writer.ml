@@ -294,7 +294,23 @@ let write_bundle ~out_dir (b : bundle) =
               (fun (reg_id, ff) ->
                 let path = Printf.sprintf "/pin_recon/%s/form_factors" reg_id in
                 Hdf5.write_f64 fid path [| Array.length ff |] ff)
-              b.pin_form_factors);
+              b.pin_form_factors;
+            (* Schema 2.0.0: /uq/covariances/Z_A_M/ holds zai u32[1], reactions u32[R],
+               rel_cov f64[N,N], factor f64[N,N] and clip_frobenius_rel f64[1] *)
+            Array.iter
+              (fun (c : nuclide_covariance) ->
+                let prefix = "/uq/covariances/" ^ Nuclide_id.to_hdf5_group c.zai in
+                let r = Array.length c.reactions in
+                let n = r * c.n_groups in
+                Hdf5.write_u32_scalar fid (prefix ^ "/zai") (Nuclide_id.to_int c.zai);
+                Hdf5.write_u32 fid (prefix ^ "/reactions") [| r |] c.reactions;
+                Hdf5.write_f64 fid (prefix ^ "/rel_cov") [| n; n |] c.rel_cov;
+                Hdf5.write_f64 fid (prefix ^ "/factor") [| n; n |] c.factor;
+                Hdf5.write_f64_scalar
+                  fid
+                  (prefix ^ "/clip_frobenius_rel")
+                  c.clip_frobenius_rel)
+              b.covariances);
           let h5_sha256 = sha256_file_streaming stage_h5 in
           let json_floats arr =
             `List (Array.to_list (Array.map (fun q -> `Float (Units.to_float q)) arr))
@@ -307,30 +323,47 @@ let write_bundle ~out_dir (b : bundle) =
               (Array.to_list (Array.map (fun n -> `Int (Nuclide_id.to_int n.zai)) arr))
           in
           let schema_ver =
-            if Array.length b.pin_form_factors > 0 then "1.5.0" else "1.0.0"
+            if Array.length b.covariances > 0
+            then "2.0.0"
+            else if Array.length b.pin_form_factors > 0
+            then "1.5.0"
+            else "1.0.0"
+          in
+          let covariance_fields =
+            if Array.length b.covariances = 0
+            then []
+            else
+              [ ( "uq_covariance_zais"
+                , `List
+                    (Array.to_list b.covariances
+                     |> List.map (fun (c : nuclide_covariance) -> Nuclide_id.to_int c.zai)
+                     |> List.sort compare
+                     |> List.map (fun z -> `Int z)) )
+              ]
           in
           let manifest_json =
             `Assoc
-              [ "schema_version", `String schema_ver
-              ; "library_id", `String b.meta.library_id
-              ; "sha256_provenance", `String b.meta.sha256_provenance
-              ; "bundle_sha256", `String h5_sha256
-              ; "njoy_version", `String b.meta.njoy_version
-              ; "openmc_version", `String b.meta.openmc_version
-              ; "hdf5_version", `String b.meta.hdf5_version
-              ; "energy_bounds_ev", json_floats b.meta.energy_bounds_ev
-              ; "num_groups", `Int g
-              ; "delayed_group_count", `Int i_del
-              ; "delayed_lambda_s_inv", json_floats b.meta.delayed_lambda_s_inv
-              ; "legendre_order_max", `Int b.meta.legendre_order_max
-              ; "allow_upscatter", `Bool b.meta.allow_upscatter
-              ; "temperature_grid_k", json_floats b.meta.temperature_grid_k
-              ; "sigma0_grid_b", json_floats b.meta.sigma0_grid_b
-              ; "region_ids", json_strings b.meta.region_ids
-              ; "rx_names", json_strings b.meta.rx_names
-              ; "rx_ss_names", json_strings b.meta.rx_ss_names
-              ; "nuclide_zais", json_zais b.nuclides
-              ]
+              ([ "schema_version", `String schema_ver
+               ; "library_id", `String b.meta.library_id
+               ; "sha256_provenance", `String b.meta.sha256_provenance
+               ; "bundle_sha256", `String h5_sha256
+               ; "njoy_version", `String b.meta.njoy_version
+               ; "openmc_version", `String b.meta.openmc_version
+               ; "hdf5_version", `String b.meta.hdf5_version
+               ; "energy_bounds_ev", json_floats b.meta.energy_bounds_ev
+               ; "num_groups", `Int g
+               ; "delayed_group_count", `Int i_del
+               ; "delayed_lambda_s_inv", json_floats b.meta.delayed_lambda_s_inv
+               ; "legendre_order_max", `Int b.meta.legendre_order_max
+               ; "allow_upscatter", `Bool b.meta.allow_upscatter
+               ; "temperature_grid_k", json_floats b.meta.temperature_grid_k
+               ; "sigma0_grid_b", json_floats b.meta.sigma0_grid_b
+               ; "region_ids", json_strings b.meta.region_ids
+               ; "rx_names", json_strings b.meta.rx_names
+               ; "rx_ss_names", json_strings b.meta.rx_ss_names
+               ; "nuclide_zais", json_zais b.nuclides
+               ]
+               @ covariance_fields)
           in
           let json_str = Yojson.Safe.pretty_to_string manifest_json ^ "\n" in
           if String.length json_str > 65_536

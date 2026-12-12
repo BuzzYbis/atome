@@ -140,6 +140,75 @@ let off_diag_column_sum (m : csr_matrix) src_g =
 
 let diag_entry (m : csr_matrix) g = F.to_float (diag_entry_u m g)
 
+(** Schema 2.0.0 covariances: one per bundle nuclide at most, [G] groups, distinct
+    positive u32 reaction codes, [N * N] finite matrices ([N = R * G]), [rel_cov]
+    symmetric within [1e-12] of its largest entry with a non-negative diagonal, [factor]
+    lower-triangular, and a finite non-negative [clip_frobenius_rel]. *)
+let validate_covariances (b : bundle) g =
+  let nuclide_zais = Hashtbl.create (max 4 (Array.length b.nuclides)) in
+  Array.iter
+    (fun (nuc : nuclide_data) ->
+      Hashtbl.replace nuclide_zais (Nuclide_id.to_int nuc.zai) ())
+    b.nuclides;
+  let seen = Hashtbl.create (max 4 (Array.length b.covariances)) in
+  let check (c : nuclide_covariance) =
+    let zai = Nuclide_id.to_int c.zai in
+    let bad msg = Error (Printf.sprintf "covariance of ZAI %d: %s" zai msg) in
+    let r = Array.length c.reactions in
+    let n = r * c.n_groups in
+    if Hashtbl.mem seen zai
+    then bad "duplicate ZAI"
+    else if not (Hashtbl.mem nuclide_zais zai)
+    then bad "ZAI is not a nuclide of the bundle"
+    else if c.n_groups <> g
+    then bad (Printf.sprintf "n_groups %d != G=%d" c.n_groups g)
+    else if r = 0
+    then bad "no reactions"
+    else if Array.exists (fun mt -> mt <= 0 || mt > 0xffff_ffff) c.reactions
+    then bad "reaction codes must be positive u32 values"
+    else if List.length (List.sort_uniq compare (Array.to_list c.reactions)) <> r
+    then bad "duplicate reaction code"
+    else if Array.length c.rel_cov <> n * n || Array.length c.factor <> n * n
+    then bad (Printf.sprintf "rel_cov/factor length != N*N with N=%d" n)
+    else if (not (Float.is_finite c.clip_frobenius_rel)) || c.clip_frobenius_rel < 0.0
+    then bad "clip_frobenius_rel must be finite and >= 0"
+    else if Array.exists (fun v -> not (Float.is_finite v)) c.rel_cov
+            || Array.exists (fun v -> not (Float.is_finite v)) c.factor
+    then bad "non-finite rel_cov or factor entry"
+    else (
+      let scale = Array.fold_left (fun m v -> Float.max m (Float.abs v)) 0.0 c.rel_cov in
+      let err = ref None in
+      for i = 0 to n - 1 do
+        if Option.is_none !err && c.rel_cov.((i * n) + i) < 0.0
+        then err := Some (Printf.sprintf "negative variance at index %d" i);
+        for j = i + 1 to n - 1 do
+          if Option.is_none !err
+          then
+            if Float.abs (c.rel_cov.((i * n) + j) -. c.rel_cov.((j * n) + i))
+               > 1e-12 *. scale
+            then err := Some (Printf.sprintf "rel_cov not symmetric at (%d, %d)" i j)
+            else if c.factor.((i * n) + j) <> 0.0
+            then
+              err := Some (Printf.sprintf "factor not lower-triangular at (%d, %d)" i j)
+        done
+      done;
+      match !err with
+      | Some msg -> bad msg
+      | None ->
+        Hashtbl.add seen zai ();
+        Ok ())
+  in
+  let rec loop idx =
+    if idx >= Array.length b.covariances
+    then Ok ()
+    else (
+      match check b.covariances.(idx) with
+      | Error _ as e -> e
+      | Ok () -> loop (idx + 1))
+  in
+  loop 0
+;;
+
 let validate_bundle (b : bundle) =
   let eb = b.meta.energy_bounds_ev in
   let g = Array.length eb - 1 in
@@ -635,6 +704,9 @@ let validate_bundle (b : bundle) =
          | Ok () ->
            (match check_pin_recon 0 with
             | Error _ as e -> e
-            | Ok () -> loop_nucs 0))
+            | Ok () ->
+              (match loop_nucs 0 with
+               | Error _ as e -> e
+               | Ok () -> validate_covariances b g)))
       | _ -> Error "rx_names must contain 'total', 'absorption', 'fission', and 'n2n'"))
 ;;

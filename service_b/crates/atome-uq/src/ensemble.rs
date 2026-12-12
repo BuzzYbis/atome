@@ -98,6 +98,9 @@ pub struct EnsembleRun {
     pub batches: usize,
     /// Wall time of the solves `[s]`.
     pub wall_s: f64,
+    /// Replicas the summaries cover (every replica, or the finite ones after
+    /// [`EnsembleRun::summarize_finite`]).
+    pub summarized: usize,
 }
 
 /// Runs the ensemble of `inputs` through `solver`, in batches of at most its `max_batch`.
@@ -136,6 +139,7 @@ pub fn run_ensemble(
     }
     let wall_s = t0.elapsed().as_secs_f64();
     let summaries = summarize(&output_names, &inputs, &outputs);
+    let summarized = inputs.len();
     Ok(EnsembleRun {
         param_names: param_names.to_vec(),
         output_names,
@@ -144,6 +148,7 @@ pub fn run_ensemble(
         summaries,
         batches,
         wall_s,
+        summarized,
     })
 }
 
@@ -185,7 +190,7 @@ impl EnsembleRun {
                 csv,
                 "{},{},{seed},{:.10e},{:.6e},{},{},{}",
                 s.name,
-                self.inputs.len(),
+                self.summarized,
                 s.moments.mean,
                 s.moments.std,
                 s.wilks.order,
@@ -198,6 +203,25 @@ impl EnsembleRun {
             let _ = writeln!(csv, ",{:.3},{}", self.wall_s, self.batches);
         }
         csv
+    }
+
+    /// Replicas whose outputs are all finite (a failed replica carries `NaN` outputs).
+    #[must_use]
+    pub fn finite_replicas(&self) -> Vec<usize> {
+        (0..self.outputs.len())
+            .filter(|&r| self.outputs[r].iter().all(|v| v.is_finite()))
+            .collect()
+    }
+
+    /// Recomputes the summaries over the replicas whose outputs are all finite; the failed
+    /// replicas stay in the replica table. Returns how many replicas were left out.
+    pub fn summarize_finite(&mut self) -> usize {
+        let keep = self.finite_replicas();
+        let inputs: Vec<Vec<f64>> = keep.iter().map(|&r| self.inputs[r].clone()).collect();
+        let outputs: Vec<Vec<f64>> = keep.iter().map(|&r| self.outputs[r].clone()).collect();
+        self.summaries = summarize(&self.output_names, &inputs, &outputs);
+        self.summarized = keep.len();
+        self.outputs.len() - keep.len()
     }
 
     /// Summary of the output `name`.
@@ -295,6 +319,40 @@ mod tests {
         assert!(s.spearman[0] > 0.99 && s.spearman[1] < -0.99);
         assert_eq!(par.replicas_csv(3).lines().count(), 62);
         assert!(par.summary_csv(3).contains("spearman_a"));
+    }
+
+    #[test]
+    fn failed_replicas_stay_in_the_table_and_leave_the_statistics() {
+        let names = vec!["a".to_owned(), "b".to_owned()];
+        let inputs: Vec<Vec<f64>> = (0..62)
+            .map(|i| vec![1.0 + 0.01 * atome_kernel::cast::usize_to_f64(i), 0.0])
+            .collect();
+        let mut run = run_ensemble(
+            &names,
+            inputs,
+            &mut ReplicaLoop {
+                solver: &Square,
+                parallel: false,
+            },
+        )
+        .unwrap();
+        run.outputs[5] = vec![f64::NAN; 2];
+        run.outputs[40][0] = f64::INFINITY;
+        assert_eq!(run.summarize_finite(), 2);
+        assert_eq!(run.summarized, 60);
+        assert_eq!(run.finite_replicas().len(), 60);
+        let s = run.summary("y").unwrap();
+        assert!(s.moments.mean.is_finite());
+        assert_eq!(s.wilks.order, 1);
+        // The failed replicas stay in the replica table; the summary counts the solved ones.
+        assert_eq!(run.replicas_csv(1).lines().count(), 63);
+        assert!(
+            run.summary_csv(1)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("y,60,")
+        );
     }
 
     #[test]

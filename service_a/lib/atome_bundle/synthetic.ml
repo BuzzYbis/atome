@@ -255,6 +255,7 @@ let make_two_group_analytic () : bundle =
   ; sph_factors = [||]
   ; pin_form_factors = [||]
   ; nuclides = [| u235; na23 |]
+  ; covariances = [||]
   }
 ;;
 
@@ -427,6 +428,7 @@ let make_ecco33_smoke () : bundle =
        ; make_nuc ~steel:true 24 52 0 51.9405 false
        ; make_nuc ~steel:true 28 58 0 57.9353 false
       |]
+  ; covariances = [||]
   }
 ;;
 

@@ -34,6 +34,9 @@ pub struct MoxFuelSpec {
     pub k_override_w_mk: Option<f64>,
     /// Optional constant specific heat override `[J/(kg*K)]` for analytical/MMS tests.
     pub cp_override_j_kgk: Option<f64>,
+    /// Multiplier on the evaluated thermal conductivity (the M8c BEPU closure uncertainty;
+    /// `1.0` nominal, which leaves every result bit-identical).
+    pub k_scale: f64,
 }
 
 impl Default for MoxFuelSpec {
@@ -46,6 +49,7 @@ impl Default for MoxFuelSpec {
             rho_kg_m3: 10_420.0,
             k_override_w_mk: None,
             cp_override_j_kgk: None,
+            k_scale: 1.0,
         }
     }
 }
@@ -68,6 +72,7 @@ impl MoxFuelSpec {
             rho_kg_m3: 10_420.0,
             k_override_w_mk: None,
             cp_override_j_kgk: None,
+            k_scale: 1.0,
         }
     }
 
@@ -76,16 +81,22 @@ impl MoxFuelSpec {
     /// # Errors
     /// Returns `SolverErr` if an override is non-positive/non-finite or `t_k` is out of range.
     pub fn conductivity(&self, t_k: f64) -> Result<f64, SolverErr> {
+        if !self.k_scale.is_finite() || self.k_scale <= 0.0 {
+            return Err(SolverErr::InvalidInput(format!(
+                "fuel k_scale={} must be finite and > 0",
+                self.k_scale
+            )));
+        }
         if let Some(k) = self.k_override_w_mk {
             if !k.is_finite() || k <= 0.0 {
                 return Err(SolverErr::InvalidInput(format!(
                     "fuel k_override={k} must be finite and > 0"
                 )));
             }
-            return Ok(k);
+            return Ok(k * self.k_scale);
         }
         let x_stoich = 2.0 - self.om_ratio;
-        mox_k_f64(t_k, x_stoich, self.porosity, self.burnup_gwd_thm)
+        Ok(mox_k_f64(t_k, x_stoich, self.porosity, self.burnup_gwd_thm)? * self.k_scale)
     }
 
     /// Evaluates specific heat `[J/(kg*K)]` using `atome_kernel::closures::mox_cp_f64`.
@@ -209,6 +220,9 @@ pub struct RossStouteParams {
     pub eps_fuel: f64,
     /// Cladding inner surface emissivity `eps_c` (`~ 0.30`).
     pub eps_clad: f64,
+    /// Multiplier on the evaluated conductance (the M8c BEPU closure uncertainty; `1.0`
+    /// nominal, which leaves every result bit-identical).
+    pub h_scale: f64,
 }
 
 impl Default for RossStouteParams {
@@ -225,6 +239,7 @@ impl Default for RossStouteParams {
             k_gas_override_w_mk: None,
             eps_fuel: 0.80,
             eps_clad: 0.30,
+            h_scale: 1.0,
         }
     }
 }
@@ -289,6 +304,8 @@ impl GapModel {
                     || p.eps_fuel > 1.0
                     || p.eps_clad <= 0.0
                     || p.eps_clad > 1.0
+                    || !p.h_scale.is_finite()
+                    || p.h_scale <= 0.0
                 {
                     return Err(SolverErr::InvalidInput(
                         "invalid Ross-Stoute gap parameters or temperatures".to_string(),
@@ -327,7 +344,7 @@ impl GapModel {
                     STEFAN_BOLTZMANN * (t_fo_k * t_fo_k + t_ci_k * t_ci_k) * (t_fo_k + t_ci_k)
                         / view_denom;
 
-                let h_tot = h_f + h_s + h_r;
+                let h_tot = (h_f + h_s + h_r) * p.h_scale;
                 if !h_tot.is_finite() || h_tot <= 0.0 {
                     return Err(SolverErr::NonConverged(
                         "Ross-Stoute gap conductance non-finite or <= 0".to_string(),

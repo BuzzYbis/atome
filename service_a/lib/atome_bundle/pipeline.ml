@@ -34,6 +34,8 @@ type build_config =
   ; mf8_mt454_files : string list
   ; mf8_mt459_files : string list
   ; sf_yield_files : string list
+  ; errorr_files : string list
+  (** NJOY ERRORR output tapes (schema 2.0.0 covariances), any order *)
   ; sph_json : string option
   ; sph_openmc : openmc_sph_config option
   ; pin_recon_json : string option
@@ -514,6 +516,38 @@ let check_gnuc_grid_compatibility
   loop gnucs
 ;;
 
+(** Schema 2.0.0 covariances of the bundle [nuclides] from the configured ERRORR tapes
+    (none without [errorr_files]); their log lines go to stderr. ERRORR covariances live
+    on the GENDF group structure, so a collapsing configuration is rejected. *)
+let build_covariances
+  (cfg : build_config)
+  ~(mat_liso : (int * int) list)
+  ~(energy_bounds_ev : Units.ev Units.qty array)
+  ~(nuclides : nuclide_data array)
+  : (nuclide_covariance array, string) result
+  =
+  match cfg.errorr_files with
+  | [] -> Ok [||]
+  | _ when Option.is_some cfg.target_bounds_ev || Option.is_some cfg.flux_spectrum ->
+    Error
+      "errorr_files cannot be combined with a group collapse (target_bounds_ev / \
+       flux_spectrum): ERRORR covariances belong to the GENDF group structure"
+  | paths ->
+    (match
+       Covariance.covariances_of_files
+         ~energy_bounds_ev:(Array.map Units.to_float energy_bounds_ev)
+         ~nuclide_zais:
+           (Array.to_list
+              (Array.map (fun (n : nuclide_data) -> Nuclide_id.to_int n.zai) nuclides))
+         ~mat_liso
+         paths
+     with
+     | Error _ as e -> e
+     | Ok (covariances, logs) ->
+       List.iter (fun line -> Printf.eprintf "Info [M8c]: %s\n%!" line) logs;
+       Ok covariances)
+;;
+
 let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) result =
   try
     let role_inputs =
@@ -526,6 +560,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
       @ List.map (fun p -> "mf8_mt454", p) cfg.mf8_mt454_files
       @ List.map (fun p -> "mf8_mt459", p) cfg.mf8_mt459_files
       @ List.map (fun p -> "sf_yield", p) cfg.sf_yield_files
+      @ List.map (fun p -> "errorr", p) cfg.errorr_files
       @ (match cfg.sph_json with
          | Some p -> [ "sph_json", p ]
          | None -> [])
@@ -922,9 +957,18 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                           | Ok x :: rest -> seq_results (x :: acc) rest
                           | Error msg :: _ -> Error msg
                         in
-                        (match seq_results [] nuclides_res with
+                        (match
+                           Result.bind (seq_results [] nuclides_res) (fun nuclides ->
+                             Result.map
+                               (fun covariances -> nuclides, covariances)
+                               (build_covariances
+                                  cfg
+                                  ~mat_liso
+                                  ~energy_bounds_ev:g0.energy_bounds_ev
+                                  ~nuclides))
+                         with
                          | Error _ as e -> e
-                         | Ok nuclides ->
+                         | Ok (nuclides, covariances) ->
                            let raw_bundle =
                              { meta =
                                  { library_id = cfg.library_id
@@ -948,6 +992,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                              ; sph_factors
                              ; pin_form_factors
                              ; nuclides
+                             ; covariances
                              }
                            in
                            let final_res =
@@ -1225,6 +1270,7 @@ let load_build_config_json path : (build_config, string) result =
       ; mf8_mt454_files = str_list "mf8_mt454_files"
       ; mf8_mt459_files = str_list "mf8_mt459_files"
       ; sf_yield_files = str_list "sf_yield_files"
+      ; errorr_files = str_list "errorr_files"
       ; sph_json = opt_str "sph_json"
       ; sph_openmc
       ; pin_recon_json = opt_str "pin_recon_json"

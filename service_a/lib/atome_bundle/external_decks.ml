@@ -14,13 +14,27 @@ let write_file path s =
   Fun.protect ~finally:(fun () -> close_out oc) (fun () -> output_string oc s)
 ;;
 
-(** Emits a standards-compliant NJOY2016 input deck
-    (`moder`/`reconr`/`broadr`/`unresr`/`groupr`/`stop`) with ascending custom group
-    bounds `ign=1` matching `energy_bounds_ev`. Uses `iwt=4` (Maxwellian + 1/E + fission)
-    with complete Card 8c (`eb tb ec tc /`), repeats the full Card 9 reaction list (`3/`,
-    `6/`, `3 259`, `3 452`, `3 455`, `3 456`, `5 455 'delayed chi'/`, terminated by `0/`)
-    for each of the `ntemp` temperatures, and terminates Card 10 with `0/`. *)
-let emit_njoy2016_deck
+(** GROUPR Card 8c / ERRORR Card 13 for [iwt=4]: thermal break and temperature, fission
+    break and temperature [eV]. *)
+let iwt4_weight_card = " 0.10 0.0253 8.2085e5 1.40e6 /\n"
+
+(** Ascending group bounds as one NJOY list-directed card, five per line, with the closing
+    [/] on the line of the last value: a [/] alone on the next line would end the next
+    list-directed read (the weight-function card) before it reads anything. *)
+let add_bounds_card buf (eb_asc : float array) =
+  let last = Array.length eb_asc - 1 in
+  Array.iteri
+    (fun idx e ->
+      Buffer.add_string buf (Printf.sprintf " %.10e" e);
+      if idx = last
+      then Buffer.add_string buf " /\n"
+      else if (idx + 1) mod 5 = 0
+      then Buffer.add_char buf '\n')
+    eb_asc
+;;
+
+(** The [moder] .. [groupr] part of [emit_njoy2016_deck] (everything but [stop]). *)
+let groupr_deck_buffer
   ~za
   ~mat
   ~library_name
@@ -69,14 +83,9 @@ let emit_njoy2016_deck
   Buffer.add_string buf "/\n ";
   Array.iter (fun s -> Buffer.add_string buf (Printf.sprintf "%.6g " s)) sigma0_grid_b;
   Buffer.add_string buf (Printf.sprintf "/\n %d /\n" g);
-  Array.iteri
-    (fun idx e ->
-      Buffer.add_string buf (Printf.sprintf " %.10e" e);
-      if (idx + 1) mod 5 = 0 then Buffer.add_char buf '\n')
-    eb_asc;
-  Buffer.add_string buf " /\n";
+  add_bounds_card buf eb_asc;
   (* Card 8c required by NJOY2016 GROUPR for iwt=4: eb, tb, ec, tc [eV] *)
-  Buffer.add_string buf " 0.10 0.0253 8.2085e5 1.40e6 /\n";
+  Buffer.add_string buf iwt4_weight_card;
   (* Card 9: reaction list for EACH temperature, each terminated by mfd=0/ *)
   for _t = 0 to nt - 1 do
     Buffer.add_string buf " 3/\n";
@@ -90,8 +99,110 @@ let emit_njoy2016_deck
   done;
   (* Card 10: terminate GROUPR material loop *)
   Buffer.add_string buf " 0/\n";
+  buf
+;;
+
+(** Emits a standards-compliant NJOY2016 input deck
+    (`moder`/`reconr`/`broadr`/`unresr`/`groupr`/`stop`) with ascending custom group
+    bounds `ign=1` matching `energy_bounds_ev`. Uses `iwt=4` (Maxwellian + 1/E + fission)
+    with complete Card 8c (`eb tb ec tc /`), repeats the full Card 9 reaction list (`3/`,
+    `6/`, `3 259`, `3 452`, `3 455`, `3 456`, `5 455 'delayed chi'/`, terminated by `0/`)
+    for each of the `ntemp` temperatures, and terminates Card 10 with `0/`. *)
+let emit_njoy2016_deck
+  ~za
+  ~mat
+  ~library_name
+  ~(temp_grid_k : float array)
+  ~(sigma0_grid_b : float array)
+  ~(energy_bounds_ev : float array)
+  =
+  let buf =
+    groupr_deck_buffer
+      ~za
+      ~mat
+      ~library_name
+      ~temp_grid_k
+      ~sigma0_grid_b
+      ~energy_bounds_ev
+  in
   Buffer.add_string buf "stop\n";
   Buffer.contents buf
+;;
+
+(** ERRORR covariance files and the output tape unit of each: [33] (MF33 cross sections)
+    on tape31, [31] (MF31 nubar, written as MF33/MT452..456) on tape32, [35] (MF35/MT18
+    prompt fission spectrum) on tape33. *)
+let errorr_mfcov_tapes = [ 33, 31; 31, 32; 35, 33 ]
+
+(** [emit_njoy2016_deck] followed by one NJOY2016 [errorr] run per covariance file of
+    [mfcovs] (a non-empty subset of [33; 31; 35], see [errorr_mfcov_tapes]), each reading
+    the ENDF tape (-21) and the ASCII GENDF tape 25 (required by mfcov 31 and 35, which
+    use its MF3/MT452..456 and MF6/MT18 data), writing relative covariances ([irelco=1])
+    on the GENDF group structure ([ign=1] with the same bounds, as the bundle grid check
+    needs them exactly), [iwt=4] with the GROUPR weight card, at the first GROUPR
+    temperature (ERRORR's [tempin] must be on the GENDF tape). Cards per run: 1
+    [nendf npend ngout nout nin nstan], 2 [matd ign iwt iprint irelco], 3 [mprint tempin],
+    7 [iread mfcov irespr legord ifissp efmean dap] (mfcov=35: the incident-energy block
+    holding 2 MeV), 12a [ngn], 12b [ngn+1 bounds], 13 [eb tb ec tc]. mfcov=35 aborts NJOY
+    when the ENDF tape has no MF35/MT18 (or the GENDF no MT18 spectrum), so ask for it
+    only for such nuclides; mfcov=31 or 33 without data only leaves an empty tape. *)
+let emit_njoy2016_errorr_deck
+  ~za
+  ~mat
+  ~library_name
+  ~(temp_grid_k : float array)
+  ~(sigma0_grid_b : float array)
+  ~(energy_bounds_ev : float array)
+  ~(mfcovs : int list)
+  =
+  let unknown = List.filter (fun m -> not (List.mem_assoc m errorr_mfcov_tapes)) mfcovs in
+  if mfcovs = []
+  then Error "ERRORR deck needs at least one covariance file (33, 31 or 35)"
+  else if unknown <> []
+  then
+    Error
+      (Printf.sprintf
+         "unsupported ERRORR covariance file(s) %s (expected 33, 31 or 35)"
+         (String.concat ", " (List.map string_of_int unknown)))
+  else if List.length (List.sort_uniq compare mfcovs) <> List.length mfcovs
+  then Error "duplicate ERRORR covariance file"
+  else if Array.length temp_grid_k = 0
+  then Error "ERRORR deck needs a GROUPR temperature"
+  else (
+    let buf =
+      groupr_deck_buffer
+        ~za
+        ~mat
+        ~library_name
+        ~temp_grid_k
+        ~sigma0_grid_b
+        ~energy_bounds_ev
+    in
+    let g = Array.length energy_bounds_ev - 1 in
+    let eb_asc = Array.init (g + 1) (fun k -> energy_bounds_ev.(g - k)) in
+    let tempin = Printf.sprintf "%.6g" temp_grid_k.(0) in
+    Buffer.add_string
+      buf
+      "-- ERRORR relative covariances on the GENDF grid: tape31 MF33 xs; tape32 MF31 \
+       nubar; tape33 MF35 chi\n";
+    List.iter
+      (fun mfcov ->
+        let nout = List.assoc mfcov errorr_mfcov_tapes in
+        Buffer.add_string buf "errorr\n";
+        Buffer.add_string buf (Printf.sprintf " -21 0 25 %d 0 0 /\n" nout);
+        Buffer.add_string buf (Printf.sprintf " %d 1 4 1 1 /\n" mat);
+        Buffer.add_string buf (Printf.sprintf " 0 %s /\n" tempin);
+        Buffer.add_string
+          buf
+          (if mfcov = 35
+           then " 0 35 1 1 -1 2.0e6 /\n"
+           else Printf.sprintf " 0 %d /\n" mfcov);
+        Buffer.add_string buf (Printf.sprintf " %d /\n" g);
+        add_bounds_card buf eb_asc;
+        Buffer.add_string buf iwt4_weight_card)
+      mfcovs;
+    Buffer.add_string buf "stop\n";
+    Ok (Buffer.contents buf))
 ;;
 
 (** Emits OpenMC XML inputs (`materials.xml`, `geometry.xml`, `settings.xml`,

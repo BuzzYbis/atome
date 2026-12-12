@@ -92,15 +92,18 @@ All simulation, inspection, and benchmark commands below run directly from the r
 | `make m7b-bench` | **M7b (`m7b-bench`):** Trigonal-$Z$ NEM $h$-convergence, `1G`/`2G` `odCMFD` on 33-group ECCO-33, 919-SA `Tri(2)` / `60L Tri(1)` validation, and `AxialRodWeights` rod-cusping sweep into `$(OUT_DIR)/m7b_validation` (`FAST=1` optional) |
 | `make m8a-bench` | **M8a (`m8a-bench`):** 546-/186-subchannel Cheng–Todreas wire-wrap `DASSH` mixing verification & full 919-SA Superphénix Tier 2a hot-assembly zoom (`941 + N_hot * 271` explicit pins) into `$(OUT_DIR)/m8a_bench` (optional `NHOT=1..7`, `FAST=1`) |
 | `make report-assets` | (`report-assets`) Runs the complete M0–M7b CPU suite (`PRECISION=standard` by default, or `fine`/`ultra`/`extreme`) staged cleanly into `$(RESULTS_DIR)` (`docs/results`), writing `precision_config.csv` and stripping heavy `.vtu`/`.pvd` files |
-| `make report-assets-gpu` | (`report-assets-gpu`, `--features cuda`) Runs the complete **M0–M8b** suite sequentially on CUDA (`GPU_PRECISION=ultra` by default) into `$(GPU_RESULTS_DIR)/$(GPU_SLOT)`, writing `m0_m8_suite.csv`, `precision_config.csv`, per-stage SVGs/CSVs & `m8b_summary.csv` |
+| `make report-assets-gpu` | (`report-assets-gpu`, `--features cuda`) Runs the complete **M0–M8c** suite sequentially on CUDA (`GPU_PRECISION=ultra` by default) into `$(GPU_RESULTS_DIR)/$(GPU_SLOT)`, writing `m0_m8_suite.csv`, `precision_config.csv`, per-stage SVGs/CSVs, `m8b_summary.csv` and `m8c_bench/m8c_summary.csv` (`M8C_REPORT_STAGES=none` skips M8c) |
 | `make m0-m1-verify` | **M0–M1 (`m0-m1-verify`):** Verifies Creusot/Kani contract baseline, `JEFF`/bundle SHA-256 checksums, Bondarenko Doppler monotonicity, and 2-group $k_\infty$ parity into `$(OUT_DIR)/m0_m1` |
 | `make inspect-bundle BUNDLE=<dir>` | (`inspect-bundle`) Validates `manifest.json` + `bundle.h5` SHA-256 checksums and prints energy groups, temperatures, and nuclide counts |
 | `make verify-2g-kinf BUNDLE=<dir>` | (`verify-2g-kinf`) Checks analytic infinite-medium 2-group $k_\infty$ consistency on a `NuclearDataBundle` |
 | `make dump-oracle` | (`dump-oracle`) Exports SHA-256-sealed FP64 CPU-oracle parity fixtures into `$(ORACLE_DIR)` (`export/cpu_oracle` by default; `FAST=1` optional) |
 | `make cuda-verify-oracle` | (`cuda-verify-oracle`) Verifies all 4 Blackwell GPU kernel suites (`SpMV`, `SP3` + `117,493` pins, `CRAM-16`, `M8a` subchannel) against `$(ORACLE_DIR)` (`--features cuda`) |
+| `make uq-ensemble` / `make uq-ensemble-gpu` | **M8c (`uq-ensemble`):** 59-replica ensembles on the synthetic ECCO-33 `Hex1` core (`UQ_MODE=fixed\|critical\|sweep`; GPU `UQ_BACKEND=gpu\|gpu-batched`, `UQ_LANES`) into `$(OUT_DIR)/uq_<mode>[_<backend>]` (`uq_replicas.csv`, `uq_summary.csv` with Wilks 95/95 bounds and Spearman ranks) |
+| `make m8c-bench` / `make m8c-bench-gpu` | **M8c (`m8c-bench`):** the Superphénix 33G SCP S-curve as one batch (independent vs batched, parity), the 59-run coupled steady-state BEPU (nuclear data + TH closures; `BUNDLE` with `/uq/covariances/` uses the `JEFF-3.3` covariances) and the 59-run 100 s CRW + ULOF transient BEPU (fan charts) into `$(OUT_DIR)/m8c_bench[_gpu]` (`M8C_STAGES=scurve,steady,transient`, `M8C_LANES`; `PRECISION=fast` for a quick CPU run) |
 | `make m8b-bench` | **M8b (`m8b-bench`):** GPU `SP3` CMFD forward+adjoint + `117,493`-pin reconstruction + batched `CRAM-16` + full-core Tier 2b subchannel/pin `TDMA` into `$(OUT_DIR)/m8b_bench` (`GPU_PRECISION=ultra` default, `FULL_117K=1`, `FAST=1`) |
 | `make pack-gpu-results` | Archives `$(GPU_RESULTS_DIR)/$(GPU_SLOT)` cleanly into `export/atome_gpu_$(GPU_SLOT).tar.gz` for transferring Colab GPU results back to macOS |
 | `make colab-jeff33-dry-run` | Previews zero-Python Colab High-RAM CPU `JEFF-3.3` ECCO-33 + OpenMC Tier 1 bundle build (`scripts/colab_jeff33_pipeline.sh`) |
+| `make colab-jeff33` | Runs that pipeline (`JEFF33_FLAGS="--fetch-endf --install-njoy --with-covariances"` by default: downloads `JEFF33-n.tgz` from the OECD NEA data repository (CC-BY-4.0), builds `NJOY2016`, runs `GROUPR` + `ERRORR`, and writes a schema `2.0.0` bundle with `/uq/covariances/`) |
 
 #### Precision Presets & Granular Make Variables (`PRECISION`, `GPU_PRECISION`)
 
@@ -134,6 +137,9 @@ Both CPU targets (`PRECISION ?= standard`) and CUDA targets (`GPU_PRECISION ?= u
 - `BUNDLE=<bundle_dir>`: Load an external HDF5/JSON `NuclearDataBundle` (such as a 33-group `JEFF-3.3` bundle) instead of the built-in 2-group Superphénix v1.5 test deck.
 - `SECTOR120=1`: Solve the exact $120^\circ$ rotational $C_3$ sector (`307` assemblies); requires `SUBDIVISION=hex1` for coupled full-core TH.
 - `FAST=1`: Shorthand for `PRECISION=fast` / `GPU_PRECISION=fast`.
+- `M8C_STAGES=scurve,steady,transient` / `M8C_LANES=<1..64>`: Stages and batched lanes of `make m8c-bench[-gpu]`.
+- `M8C_REPORT_STAGES=scurve,steady,transient|none` / `M8C_REPORT_REPLICAS=<N>`: Trim the M8c stage of `make report-assets-gpu` (default: every stage, 59 replicas).
+- `JEFF33_FLAGS="..."`: Options of `make colab-jeff33` (`--fetch-endf`, `--install-njoy`, `--with-covariances`, `--skip-njoy`, `--skip-openmc`).
 
 ### 4. Copy-Paste Simulation Recipes
 
@@ -348,7 +354,17 @@ make colab-dry-run GPU_SLOT=g4 GPU_PRECISION=ultra
 ./scripts/colab a100 --precision ultra
 ./scripts/colab g4 --precision ultra
 ./scripts/colab l4 --precision ultra --mode m8b-only
+
+# Everything the Mac cannot run, in one archive (GPU tests, CPU-oracle parity, M8c pre-flight,
+# the M0-M8c suite, the JEFF-3.3 covariance bundle via NJOY2016 and the M8c BEPU on it):
+./scripts/colab auto --precision ultra --mode gpu          # add --skip-jeff to leave out JEFF-3.3
+# Back on the Mac, from the repository root:
+rm -rf docs/results_gpu/<slot> export/colab_<slot> && tar -xzf atome_colab_<slot>.tar.gz && make docs-bench
+# export/colab_<slot>/SUMMARY.txt lists the key results; export/colab_<slot>/jeff33_bundle is the
+# JEFF-3.3 bundle (BUNDLE=export/colab_<slot>/jeff33_bundle for local CPU runs).
 ```
+
+`--mode gpu` builds Service A once (OxCaml switch, the slow part) and caches its executable on Drive (`atome_cache/bin/atome_service_a`), as it does the `JEFF-3.3` download and the `NJOY2016` build. A failure in the `JEFF-3.3` part is recorded in `SUMMARY.txt` and does not lose the GPU results.
 
 For manual setup or High-RAM CPU provisioning without running simulations, invoke [`scripts/blackwell_bootstrap.sh`](../scripts/blackwell_bootstrap.sh) through the Makefile:
 

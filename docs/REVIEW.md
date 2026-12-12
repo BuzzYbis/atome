@@ -2007,3 +2007,275 @@ The `RZ` depletion test also ran 2.5 times faster on the device than on the T4 h
 - **The lanes' node solves run in parallel** on the host (`rayon`, one lane per task). Every lane stays bit-identical to its single-lane solve (`m8c_batched`).
 - **What still runs lane by lane:** the restriction, prolongation, deltas and residual reductions, each a blocking read per lane per cycle, and the sweep's own prologue and dot products.
 - **Verification:** `fmt-check`, `cuda-check` (24 unit plus 7 emulation tests in `atome-cuda`), the `m8c_batched` parity test.
+
+### 21.10 Measured on an L4 (Colab, `a818d69`)
+
+**Correctness.** The 24 GPU tests and the 7 emulation tests pass, `emulated_lane_batched_group_setup_matches_single_lanes_bitwise` included.
+
+- The six batched `RZ` lanes are again **bit-identical** to their single-lane device solves (|Δk| = 0, flux difference 0, same cycles), and within 2.2e-15 of the CPU batched reference. The batched group set-up kernels keep the lanes exact on a GPU.
+- The `gpu` and `gpu-batched` fixed ensembles write the same replica table: all 59 rows, to every printed digit.
+
+**Speed.** Each pair ran on the same L4:
+
+| Run | One by one | Batched | Gain | Gain on the T4 (`b2ec485`) |
+| :--- | ---: | ---: | ---: | ---: |
+| GPU test, 6 `RZ` lanes (2G, 4,000 cells) | 275.4 ms | **135.2 ms** | 2.0× | 1.0× |
+| Fixed ensemble, 59 replicas, 33G `Hex1` core (91 hexagons × 6 planes) | 5.01 s | **1.35 s** (2 batches) | 3.7× | 1.4× |
+
+- The gain comes from the batched group set-up and the parallel node solves (§21.9). From the T4 to the L4 the one-by-one ensemble went from 5.59 to 5.01 s, the batched one from 3.87 to 1.35 s.
+- On this small core (546 cells × 33 groups per replica) the M2's CPU cores still run the same ensemble in 0.82 s (`--backend cpu`). The lanes are meant for the large meshes of the M8c targets, which have not run yet.
+
+**Depletion on the device by default (§21.1): the first standard run.** The L4 `standard` report takes 192.9 s, against 204.2 s in the previous L4 run, which solved the `RZ` loops on the CPU (§19.9):
+
+| Stage | `RZ` on the CPU | `RZ` on the device |
+| :--- | ---: | ---: |
+| `deplete-demo` (100 × 100 `RZ`, 120 steps) | 17.5 s | **11.8 s** |
+| OECD/NEA burnup (three fuels, inside `m7a`) | 9.6 s | **8.5 s** |
+| Whole report | 204.2 s | **192.9 s** |
+
+- The other stages ran 0–5 % faster than in the previous run. The `RZ` depletion GPU test takes 38 ms per warm step on the device, against 118 ms on the L4 host.
+- On the G4 at `extreme`, the OECD/NEA burnup was the one loss (60.6 s against 54.2 s), while `deplete-demo` gained 23 %. The report gains on both machines, so the device stays the default, with no mesh-size threshold.
+
+## 22. M8c Wrap-up: the Three Simulations and the `JEFF-3.3` Covariance Pipeline
+
+This pass finishes the M8c simulations so that they run from the Makefile and inside the GPU report. Their speed against the M8c targets is the next pass (§22.7).
+
+### 22.1 What runs
+
+| Command | What it runs |
+| :--- | :--- |
+| `make m8c-bench [PRECISION=fast]` | Every M8c stage on the CPU into `export/demos/m8c_bench` (`M8C_STAGES=scurve,steady,transient`, `M8C_LANES`). `fast` takes about 30 s on the M2 (59 replicas). |
+| `make m8c-bench-gpu [GPU_PRECISION=...]` | The same on CUDA into `export/demos/m8c_bench_gpu`. |
+| `make report-assets-gpu` | The suite now has 12 stages: `m8c_bench` follows `m8b_bench`. `M8C_REPORT_STAGES=none` skips it, and `M8C_REPORT_REPLICAS` changes the 59 replicas. |
+| `make colab-jeff33` | `JEFF-3.3` → `NJOY2016` → a schema `2.0.0` bundle with `/uq/covariances/` (§22.5). |
+
+Each stage writes its own folder:
+- `scurve/`: `scurve.csv`, `scurve_summary.csv`, `scurve.svg`;
+- `steady/`: `nominal.csv`, `replicas.csv`, `summary.csv`, `cdf_t_fuel_peak_k.svg`, `cdf_k_hot.svg`;
+- `transient_crw/` and `transient_ulof/`: `replicas.csv`, `summary.csv`, `fan_<quantity>.csv` and `fan_<quantity>.svg`.
+
+`m8c_summary.csv` holds one row per stage. The `summary.csv` tables give the mean, standard deviation, one-sided Wilks 95/95 bounds and Spearman ranks of every output.
+
+### 22.2 The 33G S-curve as one batch
+
+**Problem** (`SpxCoreProblem`, `m8c_cli.rs`). The M8b 33G flagship core:
+- the ECCO-33 tables on `Tri(1)` × 40 layers, 220,560 cells (`Hex1` × 8 layers in `fast`);
+- the two SCP banks (6 + 15 assemblies) inserted together by whole active layers. Twenty active layers make the 21 points one layer apart.
+
+**Two passes.** The points are solved twice:
+1. independently: in parallel on the CPU, or by one device session in turn;
+2. as lockstep lanes of the batched engine: host lanes, or `GpuBatchedResidentCmfd`.
+
+The stage reports both wall times, the largest |Δk| and flux-shape difference between them, and the verdict against the 1e-10 replica parity gate.
+
+**Engine changes.** The `uq_cli` point backends now take any `PointProblem`, the synthetic core or this one.
+
+**Memory plan.** The batched lanes are capped three ways:
+- by 80 % of the free device memory;
+- by half the host memory: the packed cross sections and operator take about 4.3 GB per 220,560-cell lane;
+- on a device out-of-memory error, the lanes halve and the batch retries.
+
+The device memory in use with the lanes allocated goes into the stage's peak VRAM.
+
+**Measured on the M2** (`fast`: 3 points, 7,352 cells × 33G):
+- independent 1.56 s, batched 2.62 s (3 lanes);
+- |Δk| = 8.9e-16;
+- SCP worth 2,421 pcm, monotone.
+
+### 22.3 The coupled steady-state BEPU
+
+**Model** (`m8c_steady.rs`, `SpxBepuSetup` in `sfr_bench.rs`). A replica is the coupled hot-full-power state of `spx-bench`:
+- Anderson–Picard between the `SP3` core on the bundle's Bondarenko cross sections (Doppler and sodium feedback) and the Tier-1 multi-channel TH;
+- then the 117,493-pin reconstruction and the paired peak pins.
+
+The 33G ECCO-33 tables have no temperature or density dependence, so this state runs on the bundle path:
+- the builtin two-group Superphénix bundle;
+- or `BUNDLE`, e.g. the `JEFF-3.3` bundle.
+
+Above the `standard` tier the replicas keep the `standard` mesh and pin shells, with the tier's tolerances. The 59 replicas propagate uncertainties; the deterministic M7a runs carry the mesh convergence.
+
+**Outputs:** `k_hot`, peak fuel temperature, peak inner-clad temperature, maximum sodium outlet temperature, minimum boiling margin, peak pin power and the margin to fuel melting, plus the nominal state.
+
+**Nuclear data.** Each replica solves on a perturbed copy of the bundle (`NuclearDataBundle::with_nuclides`).
+- *Synthetic, without covariances:* 12 energy-flat relative uncertainties:
+  - U-238 capture 3 %, fission 5 %;
+  - Pu-239 fission 2 %, capture 8 %, ν̄ 0.5 %;
+  - Pu-240 capture 10 %, fission 5 %;
+  - Pu-241 fission 3 %;
+  - Na-23 elastic 4 %, capture 10 %;
+  - Fe-56 elastic 4 %, capture 8 %.
+- *With a schema `2.0.0` bundle:* per nuclide, `1 + L z` over every reaction and group of its `/uq/covariances/` entry, one seeded `atome-uq` design per nuclide.
+
+The multipliers act on the infinite-dilution data:
+- capture, fission and `(n,2n)` move absorption, removal and total by the same amount;
+- ν̄ scales production and the prompt and delayed yields;
+- the scattering matrices scale by source group (elastic; the inelastic covariance applies only to a nuclide without an elastic one);
+- the prompt fission spectrum is renormalized.
+
+The self-shielding factors are unchanged. Unit multipliers reproduce the bundle bit for bit.
+
+**TH closures.** New multipliers in `atome-th`, all exactly 1.0 nominally, so every earlier result is bit-identical:
+- `MoxFuelSpec.k_scale`, `RossStouteParams.h_scale`, `ChannelSpec.h_conv_scale`, `ChannelHydraulics.friction_scale`;
+- set together through `ClosureScales` (`ChannelSpec` and `MultiChannelThModel::with_closure_scales`).
+
+The BEPU samples fuel conductivity 5 %, gap conductance 15 %, wall heat transfer 10 % and bundle friction 10 % (one standard deviation; about ±10 % and ±30 % at two sigma for the first two, the usual SFR BEPU ranges). A first try at 10 % and 20 % pushed 2 of 59 `fast` replicas past 3,100 K at the first TH pass, beyond the fuel conductivity correlation's domain.
+
+**Limits.** The replicas compute temperatures past the fuel solidus instead of stopping on the melt alarm, and report the margin to melting (`melt_margin_k`, solidus minus peak fuel temperature; negative means the hot pin melts). A replica that still fails, for example beyond the 3,100 K correlation domain, is recorded in `failed.csv` with `NaN` outputs. The statistics then cover the replicas that solved (`EnsembleRun::summarize_finite`), so the Wilks bounds need 59 solved replicas.
+
+**Measured on the M2:**
+- `fast` (`Hex1` × 8 layers, two groups): nominal `k_hot` = 0.991212 and peak fuel 2,624.7 K. 59 replicas in 15.2 s: σ(k) = 1,689 pcm (synthetic data), Wilks 95/95 upper bound of the peak fuel temperature 2,888 K, lower bound of the melt margin +136 K;
+- `standard` (`Tri(1)` × 40 layers, 220,560 cells): the nominal state reproduces the `spx-bench` coupled `k_hot` = 0.971016 in 6.4 s; a replica takes about 8 s, so 59 take about 8 minutes on the CPU.
+
+### 22.4 The transient BEPU
+
+**Fixture** (`m8c_transient.rs`). The Phénix end-of-life CRW leg of M7a, at 160 MW and 900 kg/s with the ACLP on:
+- `RZ` `SP3` PCQM;
+- multi-channel TH with pin conduction;
+- Doppler, sodium density, axial and radial expansion;
+- the driveline and vessel lags (10, 12 and 20 s).
+
+**Scenarios**, both 100 s (20 s in `fast`):
+- **CRW:** the 0.50 $ withdrawal over 2 s, held to the end. The rod absorber is calibrated once on the nominal data.
+- **ULOF:** an unprotected pump coast-down `m(t) = m0 / (1 + t / τ)` with τ = 10 s, down to a 6 % natural-circulation floor, rods fixed. The code had no coast-down before.
+
+**Parameters:**
+- β_eff 3 %, Doppler 10 %, neutron speed 5 %, fuel expansion 10 %;
+- the four TH closures of §22.3 (the replicas also run without the melt alarm, and a replica that fails is recorded in `failed.csv` and left out of the statistics and fan charts);
+- rod worth 5 % (CRW) or flow halving time 10 % (ULOF).
+
+The data multipliers rebuild the M6 two-group bundle (`build_m6_bundle_scaled`) and the closures the fixture's channels (`build_transient_fixture_scaled`). The nominal builders are unchanged bit for bit. The replicas run in parallel on the CPU (the transient time loop is CPU-only).
+
+**Outputs.** Steps land on a 1 s grid. The fan charts give the ensemble mean and the Wilks 95/95 bounds at each time (the sample range below 59 replicas) for:
+- relative power, reactivity;
+- peak fuel and inner-clad temperatures;
+- mixed outlet temperature, minimum boiling margin.
+
+Each replica also writes its peaks.
+
+**Sodium boiling ends a replica.** The `BoilingAlarm` (subcooling below the 10 K channel margin) stops it and records its time to boiling. The fan charts then cover the window every replica completed, and the time to boiling has its own Wilks bounds.
+
+**Measured on the M2** (`fast`, 4 × 6 `RZ`, 20 s, 59 replicas): CRW in 3.4 s, Wilks 95/95 upper bounds 1.418 on the peak relative power and 2,288 K on the peak fuel temperature; ULOF in 4.2 s, no boiling within 20 s.
+
+**Measured on the M2** (`standard`, 8 × 18 `RZ`, 3 replicas):
+- **CRW:** the three 100 s runs take 21.7 s in parallel; no boiling; the power settles at 1.15× nominal.
+- **ULOF:** all three reach the boiling margin between 21.7 and 22.6 s, at about 978 K mixed outlet.
+
+### 22.5 The `JEFF-3.3` covariances
+
+**Data.**
+- Source: the OECD NEA data repository, record `bh7jn-rm903`:
+  `https://data.oecd-nea.org/api/records/bh7jn-rm903/files/JEFF33-n.tgz/content`
+  (`JEFF33-n.tgz`, 469,316,540 bytes, md5 `e540bbf95179257280c61acfa75c83de`, CC-BY-4.0).
+- The IAEA mirror and the old NEA pages refuse scripted downloads.
+- The tarball holds 562 single-material ENDF-6 tapes, `endf6/<Z>-<Sym>-<A>g.jeff33`.
+- The MAT numbers of the pipeline (U-235 9228 to B-10 525) match the files.
+
+**Covariance content** (read from the files):
+- MF33 in every nuclide used;
+- MF31 (ν̄) in U-235, U-238, Pu-239 and Pu-241;
+- MF35 (prompt fission spectrum) in the same four.
+
+**Processing.** `NJOY2016` (2016.80, built from its GitHub sources) runs `GROUPR` on the bundle's ECCO-33 grid as before, then the `ERRORR` runs each nuclide's file supports:
+- MF33;
+- MF31, which `ERRORR` writes as MF33 `MT452/455/456`;
+- MF35, one incident-energy block at 2 MeV.
+
+They all use `ign=1` with the bundle's group bounds, so the 1e-9 grid check passes. `NJOY`'s built-in ECCO-33 grid (`ign=19`) differs by about 1e-5 from the bundle's 5-digit bounds.
+
+**Service A.**
+- **The deck.** `emit-njoy-errorr-deck <za> <mat> <out> [mfcovs]` writes the plain deck's `GROUPR` part, then the `ERRORR` runs: tape 31 = MF33, 32 = MF31, 33 = MF35. The pipeline reads each ENDF tape's MF list to pick the runs, because `ERRORR` aborts on a requested MF35 that is absent:
+  - `33,31,35` for U-235, U-238, Pu-239 and Pu-241;
+  - `33` for the other nuclides.
+- **The reader** (`atome_endf/errorr.ml`) parses the `ERRORR` output tapes:
+  - MF1/MT451 group bounds;
+  - MF3 group values;
+  - MF33 and MF35 covariance rows, cross-reaction blocks included.
+
+  It skips MF34 with a warning and reverses the group order to Atome's. It reads `NJOY2016`'s own reference tapes (test 15 tapes 25 and 26, test 27 tape 56); `inspect-errorr <tape>` prints a summary of one.
+- **The matrix** (`atome_bundle/covariance.ml`), per nuclide:
+  1. It is assembled over the reactions 2, 4, 16, 18, 102, ν̄ (452, else 456) and χ (1018).
+  2. It is symmetrized: `NJOY` omits all-zero rows, so the raw matrix can be asymmetric.
+  3. Its negative eigenvalues are clipped (cyclic Jacobi), and the relative Frobenius change is stored.
+  4. It is factored. The semi-definite Cholesky goes first. It is unstable on the rank-deficient clipped matrices: on NJOY's U-238 test tapes it misses by 2.2e-5 of variances near 1e-3. When it misses by more than 1e-12 of the largest variance, a Householder QR of `(V Λ₊^½)ᵀ` gives the lower-triangular factor instead (5e-16 there).
+- **The bundle.** The config key `errorr_files` feeds the tapes to `build-from-endf` (provenance role `errorr`). A bundle with covariances refuses the group collapse.
+
+**Colab pipeline** (`scripts/colab_jeff33_pipeline.sh`).
+- **New options:**
+  - `--fetch-endf`: download, md5 check, extract the needed members;
+  - `--install-njoy`: clone and build `NJOY2016`; `--njoy-dir` names its location;
+  - `--with-covariances`: the `ERRORR` deck, the tapes into `errorr_files`, and a bundle named `..._v20`.
+- **Real JEFF-3.3 member names** throughout.
+- **Two existing bugs fixed:**
+  - the config lists the actinide tapes in `mf1_mt458_files`; `build-from-endf` refused fissile nuclides without them;
+  - it uses the ten Superphénix region ids Service B requires.
+- **Dry runs:** both (`make colab-jeff33-dry-run`, and with every option) pass without network.
+
+**Schema `2.0.0` layout:**
+- `/uq/covariances/{Z}_{A}_{M}/zai` (`u32`);
+- `reactions` (`u32 [R]`, `MT` codes, 1018 = prompt fission spectrum);
+- `rel_cov` and `factor` (`f64 [N, N]`, `N = R·G`, index `r·G + g`, group 0 = highest energy, `factor` lower-triangular with `L Lᵀ = rel_cov`);
+- `clip_frobenius_rel` (`f64`);
+- `manifest.json` lists the nuclides in `uq_covariance_zais`.
+
+**Service B.**
+- `atome-io` accepts schema `2.0.0` and reads the listed covariances.
+- `NuclearDataBundle::with_covariances` checks them: the nuclide is present, groups, shapes, finiteness, symmetry, non-negative variances.
+- `m8c-bench --bundle <dir>` (or `BUNDLE=`) then samples them in the steady-state BEPU.
+
+### 22.6 Verification (macOS)
+
+- **New tests:**
+  - perturbation bit-identity and consistency (capture with absorption, removal and total; ν̄ and χ);
+  - covariance sampling (an elastic covariance excludes the inelastic one; correlated groups move together; the spread matches);
+  - `fast` runs of the three stages, the S-curve parity test (ignored: run with `--release -- --ignored`), the CLI parser, the 33G table perturbation.
+- **`test-b`:** 268 passed, 0 failed, 8 ignored (257 / 7 before).
+- **Clippy** clean on the CPU and CUDA builds.
+- `atome-kernel` is unchanged, so Creusot and Kani were not rerun.
+- **Service A:** `dune build @fmt` and `dune runtest` pass, 33 tests (24 before):
+  - the `ERRORR` parser on a hand-written 4-group tape, and the deck;
+  - properties of the Jacobi clip and the factor;
+  - the schema `2.0.0` round trip.
+- **Cross-language:** `cross_language_schema_v20_covariances_roundtrip` builds a bundle from the `ERRORR` fixture with Service A and reads it in Service B. It covers U-235, reactions 2, 18, 102, 456 and 1018 on 4 groups; `L Lᵀ` reproduces the matrix to 3.5e-18.
+- **Final gates:** `fmt-check`, `clippy`, `portable-check`, `test-b` (268 passed, 0 failed, 8 ignored) and `cuda-check` (24 unit plus 7 emulation tests in `atome-cuda`).
+- **Not run on this machine:**
+  - `NJOY`, which is not installed here. The deck follows `errorr.f90` and NJOY's test decks; the parser reads NJOY's reference tapes.
+  - The fetch and the NJOY build, which ran only as dry runs.
+  - Anything on a GPU.
+
+### 22.7 Not done yet
+
+- **The M8c time targets** on the RTX PRO 6000: the S-curve in 5 s, the steady BEPU in 60 s, the transient BEPU in 5 min. This needs:
+  - the coupled and transient replicas batched on the device: today they run in turn on the backend, and in parallel on the CPU;
+  - the batched restriction, prolongation and device coarse solves of §21.9.
+- **The operational critical search on the Superphénix core.** Every replica trims its SCP bank to `k = 1` (lockstep Brent, `uq-ensemble --mode critical`); this runs on the synthetic core only. On the 220,560-cell 33G core it costs about 12 solves per replica, so it belongs with the batched speed work.
+- **Closure multipliers in the GPU Tier 2b kernels.** The steady BEPU takes its pin peaks from the CPU paired peak pins.
+- **Remaining model gaps:**
+  - a separate inelastic scattering matrix;
+  - thermal expansion in the steady state;
+  - temperature-dependent 33G data, which the `JEFF-3.3` bundle brings.
+- **The M8c sections of the Typst reports**, for their owners: `m8c_bench/` in `docs/results_gpu/<slot>/` and its `m8c_summary.csv`.
+
+### 22.8 To run on Colab
+
+Commit first. One command runs everything the Mac cannot, and packs it into one archive:
+
+```sh
+./scripts/colab auto --precision ultra --mode gpu    # add --skip-jeff to leave out JEFF-3.3
+# back on the Mac, from the repository root:
+rm -rf docs/results_gpu/<slot> export/colab_<slot> && tar -xzf atome_colab_<slot>.tar.gz && make docs-bench
+```
+
+`--mode gpu` runs the GPU tests, the CPU-oracle parity, an M8c pre-flight on the `fast` tier, the M0–M8c suite, then the `JEFF-3.3` bundle and the M8c steady BEPU on it. It logs the whole run and writes `export/colab_<slot>/SUMMARY.txt`. Service A's executable, the `JEFF-3.3` download and the `NJOY2016` build are cached on Drive, so only the first run pays for them; a `JEFF-3.3` failure does not lose the GPU results.
+
+The same steps one by one:
+
+```sh
+make cuda-test-gpu                                     # unchanged GPU suite
+make m8c-bench-gpu GPU_PRECISION=fast                  # quick check of every M8c stage on the device
+make report-assets-gpu GPU_SLOT=g4 GPU_PRECISION=extreme   # now includes the m8c_bench stage
+# JEFF-3.3 bundle with covariances, on a High-RAM CPU runtime:
+make colab-jeff33                                      # fetch + NJOY2016 build + GROUPR/ERRORR + bundle
+# the bundle lands in <cache>/bundles/spx_jeff33_ecco33_v20 (<cache> = /content/drive/MyDrive/atome_cache
+# with Drive mounted, else ~/.cache/atome)
+make m8c-bench-gpu BUNDLE=/content/drive/MyDrive/atome_cache/bundles/spx_jeff33_ecco33_v20 M8C_STAGES=steady
+```

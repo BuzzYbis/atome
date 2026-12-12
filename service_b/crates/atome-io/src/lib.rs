@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use atome_data::{
     AssemblyEntry, AssemblyZone, BenchmarkScorecard, ControlRodBank, CoreMap, CsrMatrixF64,
     DecayBranching, DecayHeatMetadata, EV_TO_JOULE, EscapeXsMetadata, FissionYields, Manifest,
-    NuclearDataBundle, NuclideData, SolverErr, TransmutationBranching,
+    NuclearDataBundle, NuclideCovariance, NuclideData, SolverErr, TransmutationBranching,
     encode_strictly_ascending_f64_keys,
 };
 use atome_kernel::cast::{usize_to_u32, usize_to_u64};
@@ -50,6 +50,9 @@ struct ManifestJson {
     rx_names: Vec<String>,
     rx_ss_names: Vec<String>,
     nuclide_zais: Vec<u32>,
+    /// Schema `2.0.0`: the nuclides with `/uq/covariances/` entries.
+    #[serde(default)]
+    uq_covariance_zais: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,11 +169,16 @@ fn flip_s0_axis(
 }
 
 fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
-    if raw.schema_version != "1.0.0" && raw.schema_version != "1.5.0" {
+    if !matches!(raw.schema_version.as_str(), "1.0.0" | "1.5.0" | "2.0.0") {
         return Err(SolverErr::InvalidInput(format!(
-            "unsupported NuclearDataBundle schema_version '{}' (expected '1.0.0' or '1.5.0')",
+            "unsupported NuclearDataBundle schema_version '{}' (expected '1.0.0', '1.5.0' or '2.0.0')",
             raw.schema_version
         )));
+    }
+    if raw.schema_version != "2.0.0" && !raw.uq_covariance_zais.is_empty() {
+        return Err(SolverErr::InvalidInput(
+            "uq_covariance_zais requires schema_version '2.0.0'".to_string(),
+        ));
     }
     if raw.legendre_order_max > MAX_LEGENDRE_ORDER {
         return Err(SolverErr::InvalidInput(format!(
@@ -264,7 +272,7 @@ fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
     })
 }
 
-fn load_and_verify_manifest(manifest_path: &Path) -> Result<Manifest, SolverErr> {
+fn load_and_verify_manifest(manifest_path: &Path) -> Result<(Manifest, Vec<u32>), SolverErr> {
     let mut manifest_bytes = Vec::new();
     let manifest_file = File::open(manifest_path).map_err(|e| {
         SolverErr::InvalidInput(format!(
@@ -289,7 +297,44 @@ fn load_and_verify_manifest(manifest_path: &Path) -> Result<Manifest, SolverErr>
     }
     let raw_manifest: ManifestJson = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| SolverErr::InvalidInput(format!("failed to parse manifest.json: {e}")))?;
-    normalize_manifest(raw_manifest)
+    let cov_zais = raw_manifest.uq_covariance_zais.clone();
+    Ok((normalize_manifest(raw_manifest)?, cov_zais))
+}
+
+/// Reads one schema `2.0.0` nuclide covariance (`/uq/covariances/{Z}_{A}_{M}/...`).
+fn load_nuclide_covariance(
+    h5: &Hdf5File,
+    zai: u32,
+    n_groups: usize,
+) -> Result<NuclideCovariance, SolverErr> {
+    let Some((z, a, m)) = zai_decode_checked(zai) else {
+        return Err(SolverErr::InvalidInput(format!(
+            "invalid covariance ZAI key {zai}"
+        )));
+    };
+    let prefix = format!("/uq/covariances/{z}_{a}_{m}");
+    let stored = h5.read_u32_scalar(&format!("{prefix}/zai"))?;
+    if stored != zai {
+        return Err(SolverErr::InvalidInput(format!(
+            "{prefix}/zai holds {stored}, expected {zai}"
+        )));
+    }
+    let (_, reactions) = h5.read_u32_vec(&format!("{prefix}/reactions"))?;
+    let n = reactions
+        .len()
+        .checked_mul(n_groups)
+        .ok_or_else(|| SolverErr::InvalidInput(format!("{prefix}: covariance order overflows")))?;
+    let rel_cov = h5.read_f64_shaped(&format!("{prefix}/rel_cov"), &[n, n])?;
+    let factor = h5.read_f64_shaped(&format!("{prefix}/factor"), &[n, n])?;
+    let clip_frobenius_rel = h5.read_f64_scalar(&format!("{prefix}/clip_frobenius_rel"))?;
+    Ok(NuclideCovariance {
+        zai,
+        reactions,
+        n_groups,
+        rel_cov,
+        factor,
+        clip_frobenius_rel,
+    })
 }
 
 fn open_verified_hdf5(h5_path: &Path, expected_sha: &str) -> Result<Hdf5File, SolverErr> {
@@ -608,7 +653,7 @@ fn load_pin_form_factors(
 pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
     let manifest_path = bundle_dir.join("manifest.json");
     let h5_path = bundle_dir.join("bundle.h5");
-    let manifest = load_and_verify_manifest(&manifest_path)?;
+    let (manifest, cov_zais) = load_and_verify_manifest(&manifest_path)?;
     let h5 = open_verified_hdf5(&h5_path, &manifest.bundle_sha256)?;
 
     let g = manifest.num_groups;
@@ -621,6 +666,10 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
     }
     let sph_factors = load_sph_factors(&h5, &manifest, n_reg, g)?;
     let pin_recon = load_pin_form_factors(&h5, &manifest)?;
+    let covariances = cov_zais
+        .iter()
+        .map(|&zai| load_nuclide_covariance(&h5, zai, g))
+        .collect::<Result<Vec<_>, _>>()?;
 
     NuclearDataBundle::try_new_with_pin_recon(
         manifest,
@@ -630,7 +679,8 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
         sph_factors,
         pin_recon,
         nuclides,
-    )
+    )?
+    .with_covariances(covariances)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -937,6 +987,7 @@ mod tests {
             rx_names: vec!["total".to_string()],
             rx_ss_names: vec!["total".to_string()],
             nuclide_zais: vec![922_350],
+            uq_covariance_zais: Vec::new(),
         }
     }
 

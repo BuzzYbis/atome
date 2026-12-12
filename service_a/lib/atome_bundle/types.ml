@@ -29,6 +29,22 @@ type fission_yields =
   ; sf_yields : float array
   }
 
+(** Multigroup relative covariance of one nuclide (bundle schema 2.0.0,
+    [/uq/covariances/{Z}_{A}_{M}]), assembled from NJOY ERRORR tapes and PSD-clipped.
+    Declared before [nuclide_data] so that an unannotated [x.zai] keeps meaning a
+    [nuclide_data] field. *)
+type nuclide_covariance =
+  { zai : Nuclide_id.t
+  ; reactions : int array
+  (** ENDF MT codes in matrix order; 1018 = prompt fission spectrum (MF35/MT18) *)
+  ; n_groups : int (** G, the bundle's group count *)
+  ; rel_cov : float array
+  (** [N * N] row-major, N = R * G, index [r * G + g] (g = 0 highest energy), after the
+      PSD clip *)
+  ; factor : float array (** [N * N] row-major lower-triangular L, L L^T = rel_cov *)
+  ; clip_frobenius_rel : float (** ||C - C_clip||_F / ||C||_F, 0 when nothing clipped *)
+  }
+
 type nuclide_data =
   { zai : Nuclide_id.t
   ; atomic_mass_amu : float
@@ -87,4 +103,6 @@ type bundle =
   ; pin_form_factors : (string * float array) array
   (** optional (region_id, f_pin[N_pin]), mean = 1.0 (Schema v1.5) *)
   ; nuclides : nuclide_data array
+  ; covariances : nuclide_covariance array
+  (** optional multigroup covariances, ascending ZAI (Schema v2.0) *)
   }

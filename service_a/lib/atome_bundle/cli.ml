@@ -16,6 +16,90 @@ let parse_csv_floats s =
   |> Array.of_list
 ;;
 
+let jeff33_temp_grid_k = [| 293.6; 600.0; 900.0; 1200.0; 1500.0; 1800.0; 2500.0 |]
+let jeff33_sigma0_grid_b = [| 1.0e10; 1.0e4; 1.0e3; 3.0e2; 1.0e2; 3.0e1; 1.0e1; 1.0 |]
+
+let emit_errorr_deck za_s mat_s out_file mfcovs_s =
+  let mfcovs =
+    String.split_on_char ',' mfcovs_s
+    |> List.map (fun s -> int_of_string_opt (String.trim s))
+  in
+  match int_of_string_opt za_s, int_of_string_opt mat_s with
+  | Some za, Some mat when List.for_all Option.is_some mfcovs ->
+    (match
+       External_decks.emit_njoy2016_errorr_deck
+         ~za
+         ~mat
+         ~library_name:"JEFF-3.3"
+         ~temp_grid_k:jeff33_temp_grid_k
+         ~sigma0_grid_b:jeff33_sigma0_grid_b
+         ~energy_bounds_ev:Synthetic.ecco33_bounds_ev
+         ~mfcovs:(List.filter_map Fun.id mfcovs)
+     with
+     | Error msg ->
+       Printf.eprintf "errorr deck error: %s\n" msg;
+       exit 2
+     | Ok deck ->
+       Writer.write_file_string out_file deck;
+       Printf.printf
+         "wrote NJOY2016 GROUPR+ERRORR (mfcov %s) deck to %s\n"
+         mfcovs_s
+         out_file)
+  | _ ->
+    Printf.eprintf
+      "usage: atome_service_a emit-njoy-errorr-deck <za> <mat> <out_file> [33,31,35]\n";
+    exit 2
+;;
+
+(** Summary of one NJOY ERRORR output tape (what [build-from-endf] will read from it). *)
+let inspect_errorr path =
+  match Atome_endf.Errorr.parse_file path with
+  | Error msg ->
+    Printf.eprintf "errorr tape error (%s): %s\n" path msg;
+    exit 1
+  | Ok t ->
+    let g = t.num_groups in
+    Printf.printf
+      "%s: MAT %d ZA %d AWR %.6g TEMPIN %.6g K NGN %d (%.6g .. %.6g eV)\n"
+      path
+      t.mat
+      t.za
+      t.awr
+      t.temp_k
+      g
+      t.energy_bounds_ev.(g)
+      t.energy_bounds_ev.(0);
+    Printf.printf
+      "  MF3 MTs: %s%s\n"
+      (String.concat " " (List.map (fun (mt, _) -> string_of_int mt) t.xs_by_mt))
+      (if Option.is_some t.chi then "; MF5/MT18 chi" else "");
+    List.iter
+      (fun (b : Atome_endf.Errorr.cov_block) ->
+        let diag_max = ref 0.0 in
+        let abs_max = ref 0.0 in
+        Array.iteri
+          (fun k v ->
+            abs_max := Float.max !abs_max (Float.abs v);
+            if b.mt = b.mt1 && k / g = k mod g then diag_max := Float.max !diag_max v)
+          b.matrix;
+        if b.mt = b.mt1
+        then
+          Printf.printf
+            "  block MT %d x MT %d: max |cov| %.4g, max rel. std. dev. %.4g\n"
+            b.mt
+            b.mt1
+            !abs_max
+            (Float.sqrt !diag_max)
+        else Printf.printf "  block MT %d x MT %d: max |cov| %.4g\n" b.mt b.mt1 !abs_max)
+      t.blocks;
+    if t.other_material_blocks > 0
+    then
+      Printf.printf
+        "  %d other-material partner block(s) ignored\n"
+        t.other_material_blocks;
+    List.iter (fun w -> Printf.printf "  warning: %s\n" w) t.warnings
+;;
+
 let run () =
   match Array.to_list Sys.argv with
   | [ _; "version" ] -> Printf.printf "atome_service_a %s\n" Atome_endf.version
@@ -86,8 +170,8 @@ let run () =
            ~za
            ~mat
            ~library_name:"JEFF-3.3"
-           ~temp_grid_k:[| 293.6; 600.0; 900.0; 1200.0; 1500.0; 1800.0; 2500.0 |]
-           ~sigma0_grid_b:[| 1.0e10; 1.0e4; 1.0e3; 3.0e2; 1.0e2; 3.0e1; 1.0e1; 1.0 |]
+           ~temp_grid_k:jeff33_temp_grid_k
+           ~sigma0_grid_b:jeff33_sigma0_grid_b
            ~energy_bounds_ev:Synthetic.ecco33_bounds_ev
        in
        Writer.write_file_string out_file deck;
@@ -95,6 +179,11 @@ let run () =
      | _ ->
        Printf.eprintf "usage: atome_service_a emit-njoy-deck <za> <mat> <out_file>\n";
        exit 2)
+  | [ _; "emit-njoy-errorr-deck"; za_s; mat_s; out_file ] ->
+    emit_errorr_deck za_s mat_s out_file "33,31,35"
+  | [ _; "emit-njoy-errorr-deck"; za_s; mat_s; out_file; mfcovs_s ] ->
+    emit_errorr_deck za_s mat_s out_file mfcovs_s
+  | [ _; "inspect-errorr"; path ] -> inspect_errorr path
   | [ _; "emit-openmc-supercell"; out_dir ] ->
     (match
        External_decks.emit_openmc_supercell_xml
@@ -153,7 +242,8 @@ let run () =
        <dir> | emit-synthetic-b10 <dir> | emit-synthetic-spx-v15 <dir> | build-from-endf \
        <cfg.json> <dir> | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> \
        <out.json> | pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | \
-       emit-njoy-deck <za> <mat> <file> | emit-openmc-supercell <dir> | \
+       emit-njoy-deck <za> <mat> <file> | emit-njoy-errorr-deck <za> <mat> <file> \
+       [33,31,35] | inspect-errorr <tape> | emit-openmc-supercell <dir> | \
        emit-openmc-tier1-decks <dir>>\n";
     exit 2
 ;;

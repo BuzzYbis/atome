@@ -98,6 +98,13 @@ impl CudaBackendCtx {
         self.sample_vram();
     }
 
+    /// Records device memory in use measured outside this context's own calls (the M8c batched
+    /// lanes allocate their own sessions) into the stage and suite peaks.
+    pub(crate) fn note_used_vram(&mut self, used: usize) {
+        self.stage_peak_vram_bytes = self.stage_peak_vram_bytes.max(used);
+        self.suite_peak_vram_bytes = self.suite_peak_vram_bytes.max(used);
+    }
+
     pub(crate) fn reset_stage(&mut self) {
         self.sp3_cache.clear();
         self.stage_bytes = 0;
