@@ -1,0 +1,2 @@
+null_max_p_drift_pcqm,null_max_p_drift_bdf2,rod_worth_dollars,peak_power_pcqm_w,peak_power_bdf2_w,peak_power_rel_err_pct,energy_pcqm_mj,energy_bdf2_mj,energy_rel_err_pct,pcqm_steps,pcqm_rejections,bdf2_steps,t_fuel_max_k,t_clad_max_k,t_na_max_k,min_boil_margin_k,wall_time_s,beta_eff_pcm,rho_peak_pcm,rho_end_pcm
+1.800e-12,1.730e-12,1.1500,1.700593e10,1.700592e10,0.0001,3.543224e1,3.543224e1,0.0000,1422,5,2400,971.70,708.16,707.87,527.90,8.541,353.29,399.23,298.17

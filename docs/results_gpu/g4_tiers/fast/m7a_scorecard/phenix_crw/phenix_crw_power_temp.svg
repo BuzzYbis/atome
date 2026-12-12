@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
+  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="388.13" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Phénix EOL CRW (TECDOC-1742): ACLP w<tspan font-size="15.8" baseline-shift="sub">pad</tspan>=0.5 vs w<tspan font-size="15.8" baseline-shift="sub">pad</tspan>=0</text>
+    <line x1="81.00" y1="86.00" x2="81.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="81.00" y1="428.00" x2="81.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="81.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="162.75" y1="86.00" x2="162.75" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="162.75" y1="428.00" x2="162.75" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="162.75" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.5</text>
+    <line x1="244.50" y1="86.00" x2="244.50" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="244.50" y1="428.00" x2="244.50" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="244.50" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">1.0</text>
+    <line x1="326.25" y1="86.00" x2="326.25" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="326.25" y1="428.00" x2="326.25" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="326.25" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">1.5</text>
+    <line x1="408.00" y1="86.00" x2="408.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="408.00" y1="428.00" x2="408.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="408.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">2.0</text>
+    <line x1="489.75" y1="86.00" x2="489.75" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="489.75" y1="428.00" x2="489.75" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="489.75" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">2.5</text>
+    <line x1="571.50" y1="86.00" x2="571.50" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="571.50" y1="428.00" x2="571.50" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="571.50" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">3.0</text>
+    <line x1="653.25" y1="86.00" x2="653.25" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="653.25" y1="428.00" x2="653.25" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="653.25" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">3.5</text>
+    <line x1="735.00" y1="86.00" x2="735.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="735.00" y1="428.00" x2="735.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="735.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">4.0</text>
+    <line x1="81.00" y1="412.45" x2="735.00" y2="412.45" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="412.45" x2="81.00" y2="412.45" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="412.45" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1.0</text>
+    <line x1="81.00" y1="332.21" x2="735.00" y2="332.21" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="332.21" x2="81.00" y2="332.21" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="332.21" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1.1</text>
+    <line x1="81.00" y1="251.96" x2="735.00" y2="251.96" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="251.96" x2="81.00" y2="251.96" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="251.96" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1.2</text>
+    <line x1="81.00" y1="171.71" x2="735.00" y2="171.71" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="171.71" x2="81.00" y2="171.71" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="171.71" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1.3</text>
+    <line x1="81.00" y1="91.46" x2="735.00" y2="91.46" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="91.46" x2="81.00" y2="91.46" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="91.46" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1.4</text>
+    <polyline points="81.00,412.45 89.17,407.89 100.21,397.15 115.11,382.69 135.22,363.18 162.38,337.39 195.08,305.57 227.78,271.45 260.48,239.43 293.18,209.78 325.88,182.58 358.58,157.74 391.28,135.06 423.98,109.50 456.68,144.62 489.38,173.41 522.08,196.79 554.78,215.91 587.48,231.61 620.18,244.51 652.88,255.14 685.58,263.88 718.28,271.08 735.00,274.26" fill="none" stroke="#dc2626" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="81.00,412.45 89.17,407.89 100.21,397.15 115.11,382.68 135.22,363.15 162.38,337.25 195.08,305.16 227.78,270.59 260.48,237.90 293.18,207.38 325.88,179.13 358.58,153.09 391.28,129.11 423.98,101.55 456.68,135.94 489.38,164.07 522.08,186.95 554.78,205.77 587.48,221.33 620.18,234.26 652.88,245.03 685.58,254.01 718.28,261.50 735.00,264.84" fill="none" stroke="#2563eb" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10,6"/>
+    <rect x="81.00" y="86.00" width="654.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <circle cx="81.00" cy="412.45" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="89.17" cy="407.89" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="100.21" cy="397.15" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="115.11" cy="382.69" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="135.22" cy="363.18" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="162.38" cy="337.39" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="195.08" cy="305.57" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="227.78" cy="271.45" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="260.48" cy="239.43" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="293.18" cy="209.78" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="325.88" cy="182.58" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="358.58" cy="157.74" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="391.28" cy="135.06" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="423.98" cy="109.50" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="456.68" cy="144.62" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="489.38" cy="173.41" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="522.08" cy="196.79" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="554.78" cy="215.91" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="587.48" cy="231.61" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="620.18" cy="244.51" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="652.88" cy="255.14" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="685.58" cy="263.88" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="718.28" cy="271.08" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <circle cx="735.00" cy="274.26" r="2.8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/>
+    <rect x="81.00" y="40.00" width="654.00" height="36.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <line x1="147.49" y1="58.00" x2="173.49" y2="58.00" stroke="#dc2626" stroke-width="3"/>
+    <circle cx="160.49" cy="58.00" r="3.8" fill="#ffffff" stroke="#dc2626" stroke-width="2.1"/>
+    <text x="181.49" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Phénix ACLP (w<tspan font-size="12.2" baseline-shift="sub">pad</tspan> = 0.5)</text>
+    <line x1="438.92" y1="58.00" x2="464.92" y2="58.00" stroke="#2563eb" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="6,4"/>
+    <text x="472.92" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">No ACLP (w<tspan font-size="12.2" baseline-shift="sub">pad</tspan> = 0.0)</text>
+    <text x="408.00" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Time [s]</text>
+    <text x="26.83" y="257.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.83 257.00)">Relative Power P(t)/P<tspan font-size="13.3" baseline-shift="sub">0</tspan> [-]</text>
+  </g>
+</svg>

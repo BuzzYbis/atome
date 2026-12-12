@@ -1,0 +1,2 @@
+spx_nri_max_dt_ms,spx_nri_final_rel_power,aclp_peak_rel_power,no_aclp_peak_rel_power,aclp_dt_out_k,no_aclp_dt_out_k,peak_fuel_k,peak_clad_inner_k
+500.0000,0.97395543,1.37752199,1.38743346,16.6178,17.1656,2024.753,949.443

@@ -434,7 +434,8 @@ fn render_svg_line_chart(
 ) -> String {
     let layout = build_chart_layout(bounds, series, show_legend);
     let w_f = cast::usize_to_f64(layout.width);
-    let title_fs = fit_font_size(title, TITLE_FONT, 16.0, w_f - 28.0, true);
+    // Long titles shrink down to 13 px instead of running off the 760 px canvas.
+    let title_fs = fit_font_size(title, TITLE_FONT, 13.0, w_f - 28.0, true);
     let half_tw = 0.5 * estimate_text_width(title, title_fs, true);
     let plot_cx = layout.px + 0.5 * layout.pw;
     let min_cx = (14.0 + half_tw).min(0.5 * w_f);

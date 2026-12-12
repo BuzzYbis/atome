@@ -1,0 +1,2 @@
+x1,x2,x3,eps_1_star,c_1l,kappa_s,dt_out_unmixed_k,dt_out_mix_only_k,dt_out_full_k,swirl_perim_shift_k,rb_dt_out_full_k,n_hot_zoomed,total_explicit_pins,total_explicit_subchannels,max_energy_balance_rel_err,tier1_zoom_t_fuel_max_k,tier2a_zoom_t_fuel_max_k,tier1_zoom_t_clad_in_k,tier2a_zoom_t_clad_in_k,tier2a_zoom_t_na_out_max_k,tier2a_min_boil_margin_k,wall_time_s
+0.97179389,1.12655266,0.90264464,2.92957601e-2,1.25840059e-1,1.33657630,157.381884,131.367511,126.902705,8.930368,30.949773,37,10968,20202,2.3886e-14,2690.2014,2702.9292,882.7471,913.1937,886.5699,348.4198,3.8980

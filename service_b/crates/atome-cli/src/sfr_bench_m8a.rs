@@ -454,7 +454,16 @@ fn write_m8a_csvs(
         "rank,sa_index,q,r,zone,power_mw,fq_sa,mdot_kg_s,tier1_t_fuel_max_k,tier2a_t_fuel_max_k,tier1_t_clad_in_k,tier2a_t_clad_in_k,t_na_out_mean_k,t_na_out_max_k,intra_dt_out_k,energy_balance_rel_err"
     )
     .map_err(|e| format!("{e}"))?;
-    for r in zoom_rows {
+    // Limiting first: the hottest Tier 2a pin need not sit in the highest-power assembly (an
+    // outer-core edge assembly with a steep intra-assembly tilt can top them), so the rows are
+    // sorted by Tier 2a peak fuel temperature, ties by power `rank`, which the rows keep.
+    let mut limiting: Vec<&ZoomSaRow> = zoom_rows.iter().collect();
+    limiting.sort_by(|a, b| {
+        b.tier2a_tf_max_k
+            .total_cmp(&a.tier2a_tf_max_k)
+            .then(a.rank.cmp(&b.rank))
+    });
+    for r in limiting {
         writeln!(
             f_zoom,
             "{},{},{},{},{},{:.4},{:.6},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4e}",

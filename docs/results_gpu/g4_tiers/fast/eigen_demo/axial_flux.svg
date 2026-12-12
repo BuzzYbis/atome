@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
+  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="424.50" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Hex-Z SP<tspan font-size="15.8" baseline-shift="sub">3</tspan> Fast Scalar Flux (3.0 GW<tspan font-size="15.8" baseline-shift="sub">th</tspan>)</text>
+    <line x1="172.10" y1="46.00" x2="172.10" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="172.10" y1="428.00" x2="172.10" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="172.10" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="298.30" y1="46.00" x2="298.30" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="298.30" y1="428.00" x2="298.30" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="298.30" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">40</text>
+    <line x1="424.50" y1="46.00" x2="424.50" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="424.50" y1="428.00" x2="424.50" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="424.50" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">60</text>
+    <line x1="550.70" y1="46.00" x2="550.70" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="550.70" y1="428.00" x2="550.70" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="550.70" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">80</text>
+    <line x1="676.90" y1="46.00" x2="676.90" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="676.90" y1="428.00" x2="676.90" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="676.90" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
+    <line x1="109.00" y1="392.68" x2="740.00" y2="392.68" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="103.00" y1="392.68" x2="109.00" y2="392.68" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="97.00" y="392.68" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">3×10<tspan font-size="10.8" baseline-shift="super">15</tspan></text>
+    <line x1="109.00" y1="327.66" x2="740.00" y2="327.66" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="103.00" y1="327.66" x2="109.00" y2="327.66" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="97.00" y="327.66" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">4×10<tspan font-size="10.8" baseline-shift="super">15</tspan></text>
+    <line x1="109.00" y1="262.63" x2="740.00" y2="262.63" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="103.00" y1="262.63" x2="109.00" y2="262.63" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="97.00" y="262.63" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">5×10<tspan font-size="10.8" baseline-shift="super">15</tspan></text>
+    <line x1="109.00" y1="197.60" x2="740.00" y2="197.60" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="103.00" y1="197.60" x2="109.00" y2="197.60" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="97.00" y="197.60" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">6×10<tspan font-size="10.8" baseline-shift="super">15</tspan></text>
+    <line x1="109.00" y1="132.58" x2="740.00" y2="132.58" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="103.00" y1="132.58" x2="109.00" y2="132.58" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="97.00" y="132.58" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">7×10<tspan font-size="10.8" baseline-shift="super">15</tspan></text>
+    <line x1="109.00" y1="67.55" x2="740.00" y2="67.55" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="103.00" y1="67.55" x2="109.00" y2="67.55" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="97.00" y="67.55" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">8×10<tspan font-size="10.8" baseline-shift="super">15</tspan></text>
+    <polygon points="109.00,428.00 109.00,410.64 235.20,189.25 361.40,63.36 487.60,63.36 613.80,189.25 740.00,410.64 740.00,428.00" fill="#1d4ed8" fill-opacity="0.09" stroke="none"/>
+    <polyline points="109.00,410.64 235.20,189.25 361.40,63.36 487.60,63.36 613.80,189.25 740.00,410.64" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="109.00" y="46.00" width="631.00" height="382.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <circle cx="109.00" cy="410.64" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="235.20" cy="189.25" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="361.40" cy="63.36" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="487.60" cy="63.36" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="613.80" cy="189.25" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="740.00" cy="410.64" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <text x="424.50" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">z [cm]</text>
+    <text x="26.78" y="237.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.78 237.00)">&lt;φ<tspan font-size="13.3" baseline-shift="sub">0,1</tspan>&gt; [n/(cm<tspan font-size="13.3" baseline-shift="super">2</tspan>·s)]</text>
+  </g>
+</svg>

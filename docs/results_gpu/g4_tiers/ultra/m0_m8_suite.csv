@@ -1,0 +1,12 @@
+stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,gddr_bw_gbps,energy_j,backend
+m0_m1,M0-M1,OK,"C01-C28 + BUILTIN-SPX-V15-2G XS","proofs=224+81 kinf_err=0.00e0 dopp_u=1.235",0.0977,562.19,0.00,8.60,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+viz_demo,M2,OK,"Hex Tri(12)x180 + RZ 200x400","SP3+SVG+VTK OK",1.6312,914.19,117.49,173.39,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+eigen_demo,M3,OK,"7-Hex Tri(12)x180","k=0.262521 adj=7.83e-10pcm beta=394.7pcm",5.0294,1650.19,0.03,974.60,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+deplete_demo,M4,OK,"160x160 RZ x 240 steps","k_boc=0.77691 k_eoc=0.74708 BR0=1.0481",25.6233,1650.19,0.00,4494.84,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+th_demo,M5,OK,"(20+10+10)x800 TH (128+32sh)","k_hot=1.311537 AA=7it bal=3.22e-15",6.0051,1650.19,0.00,510.20,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+transient_demo,M6,OK,"12x32 RZ x 3600 BDF2","pk_err=0.0007% E_err=0.0000% null=4.44e-13",21.9360,1650.19,0.00,1864.56,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+kgh_bench,M6,OK,"(20+10+10)x800 KGH","k=-2.385 g=-0.689 h=-9.476",8.4047,1650.19,0.00,714.57,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+m7a_scorecard,M7a,OK,"919-SA tri2x40L (117493 pins)","k1=0.987902 Kd=-4035.6pcm dt_NRI=500ms",64.0083,1650.19,0.00,526.63,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+m7b_bench,M7b,OK,"NEM 100L/Tri(3) + CMFD","red=12.4x dk_cmfd=3.72e-13",32.4422,1650.19,8.57,2783.54,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+m8a_bench,M8a,OK,"19x546=10374sc (40L)","dT_full=126.77K T_f_max=2654.6K",2.2837,2778.19,0.45,211.67,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+m8b_bench,M8b,OK,"919-SA Tri(2) (882240 cells) + 117493 pins / 237318 sc","k=0.987902 adj=1.10e-9pcm bal=7.0e-15 CRAM=8192 recon=117493",3.0754,4442.19,0.40,449.13,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"

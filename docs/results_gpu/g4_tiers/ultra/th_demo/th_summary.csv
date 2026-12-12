@@ -1,0 +1,2 @@
+k_cold,k_hot,delta_rho_pcm,aa_iters,picard_iters,energy_bal_rel_err,t_fuel_max_k,t_clad_max_k,t_na_out_mean_k,t_na_max_k,min_boil_margin_k,delta_p_core_kpa,eps_z_pct,eps_r_pct,delta_z_cr_cm,t_clad_inner_max_k,rb_flow_frac_pct,delta_rho_dopp_pcm,delta_rho_na_pcm,delta_rho_na_ic_pcm,delta_rho_exp_pcm
+1.33513253,1.31153737,-1347.47,7,8,3.219e-15,2028.29,855.54,816.82,854.07,380.94,176.318,0.4693,0.0000,2.0085,864.68,8.94,-1321.04,-0.11,6.66,-29.21

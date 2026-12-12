@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
+  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="408.00" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Multiphysics Steady Convergence (Anderson vs. Picard)</text>
+    <line x1="76.00" y1="86.00" x2="76.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="76.00" y1="428.00" x2="76.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="76.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="170.86" y1="86.00" x2="170.86" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="170.86" y1="428.00" x2="170.86" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="170.86" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">1</text>
+    <line x1="265.71" y1="86.00" x2="265.71" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="265.71" y1="428.00" x2="265.71" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="265.71" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">2</text>
+    <line x1="360.57" y1="86.00" x2="360.57" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="360.57" y1="428.00" x2="360.57" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="360.57" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">3</text>
+    <line x1="455.43" y1="86.00" x2="455.43" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="455.43" y1="428.00" x2="455.43" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="455.43" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">4</text>
+    <line x1="550.29" y1="86.00" x2="550.29" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="550.29" y1="428.00" x2="550.29" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="550.29" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">5</text>
+    <line x1="645.14" y1="86.00" x2="645.14" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="645.14" y1="428.00" x2="645.14" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="645.14" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">6</text>
+    <line x1="740.00" y1="86.00" x2="740.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="740.00" y1="428.00" x2="740.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="740.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">7</text>
+    <line x1="76.00" y1="386.81" x2="740.00" y2="386.81" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="386.81" x2="76.00" y2="386.81" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="386.81" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-8</text>
+    <line x1="76.00" y1="334.68" x2="740.00" y2="334.68" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="334.68" x2="76.00" y2="334.68" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="334.68" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-6</text>
+    <line x1="76.00" y1="282.54" x2="740.00" y2="282.54" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="282.54" x2="76.00" y2="282.54" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="282.54" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-4</text>
+    <line x1="76.00" y1="230.40" x2="740.00" y2="230.40" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="230.40" x2="76.00" y2="230.40" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="230.40" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-2</text>
+    <line x1="76.00" y1="178.27" x2="740.00" y2="178.27" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="178.27" x2="76.00" y2="178.27" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="178.27" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="76.00" y1="126.13" x2="740.00" y2="126.13" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="126.13" x2="76.00" y2="126.13" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="126.13" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">2</text>
+    <polyline points="76.00,101.55 170.86,142.12 265.71,177.04 360.57,226.20 455.43,280.21 550.29,317.66" fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="76.00,101.55 170.86,142.12 265.71,174.80 360.57,204.62 455.43,234.71 550.29,265.21 645.14,304.71 740.00,412.45" fill="none" stroke="#dc2626" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="76.00" y="86.00" width="664.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <circle cx="76.00" cy="101.55" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="170.86" cy="142.12" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="265.71" cy="177.04" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="360.57" cy="226.20" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="455.43" cy="280.21" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="550.29" cy="317.66" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="76.00" cy="101.55" r="4.0" fill="#ffffff" stroke="#dc2626" stroke-width="2.2"/>
+    <circle cx="170.86" cy="142.12" r="4.0" fill="#ffffff" stroke="#dc2626" stroke-width="2.2"/>
+    <circle cx="265.71" cy="174.80" r="4.0" fill="#ffffff" stroke="#dc2626" stroke-width="2.2"/>
+    <circle cx="360.57" cy="204.62" r="4.0" fill="#ffffff" stroke="#dc2626" stroke-width="2.2"/>
+    <circle cx="455.43" cy="234.71" r="4.0" fill="#ffffff" stroke="#dc2626" stroke-width="2.2"/>
+    <circle cx="550.29" cy="265.21" r="4.0" fill="#ffffff" stroke="#dc2626" stroke-width="2.2"/>
+    <circle cx="645.14" cy="304.71" r="4.0" fill="#ffffff" stroke="#dc2626" stroke-width="2.2"/>
+    <circle cx="740.00" cy="412.45" r="4.0" fill="#ffffff" stroke="#dc2626" stroke-width="2.2"/>
+    <rect x="76.00" y="40.00" width="664.00" height="36.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <line x1="155.78" y1="58.00" x2="181.78" y2="58.00" stroke="#2563eb" stroke-width="3"/>
+    <circle cx="168.78" cy="58.00" r="3.8" fill="#ffffff" stroke="#2563eb" stroke-width="2.1"/>
+    <text x="189.78" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Anderson AA (m<tspan font-size="12.2" baseline-shift="sub">AA</tspan> = 4)</text>
+    <line x1="422.55" y1="58.00" x2="448.55" y2="58.00" stroke="#dc2626" stroke-width="3"/>
+    <circle cx="435.55" cy="58.00" r="3.8" fill="#ffffff" stroke="#dc2626" stroke-width="2.1"/>
+    <text x="456.55" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Plain Picard (m<tspan font-size="12.2" baseline-shift="sub">AA</tspan> = 0)</text>
+    <text x="408.00" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Outer Iteration k</text>
+    <text x="26.00" y="257.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.00 257.00)">log<tspan font-size="13.3" baseline-shift="sub">10</tspan>(max |ΔT| [K])</text>
+  </g>
+</svg>

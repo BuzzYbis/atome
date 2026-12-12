@@ -78,7 +78,7 @@ pub struct KernelSig {
     pub params: &'static [ParamKind],
 }
 
-use ParamKind::{ConstF32, ConstF64, ConstI8, ConstI32, F64, I32, I64, MutF32, MutF64};
+use ParamKind::{ConstF32, ConstF64, ConstI8, ConstI32, F64, I32, I64, MutF32, MutF64, MutI32};
 
 /// Signatures of every embedded kernel (verified against the sources by a unit test).
 #[rustfmt::skip]
@@ -106,6 +106,8 @@ pub const KERNEL_SIGS: &[KernelSig] = &[
     KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_res_precond_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI32, ConstI32, ConstF64, ConstF32, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
     KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_scalars_tol_f64", block: BlockRule::Exact(256), params: &[I32, F64, ConstF64, MutF64] },
     KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_finalize_beta_devtol_f64", block: BlockRule::Exact(256), params: &[I32, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_dot_alpha_f64", block: BlockRule::Exact(256), params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_beta_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, F64, ConstF32, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
     KernelSig { module: "cram16_batched", name: "cram16_batched_ipf_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstI32, ConstI32, ConstF64, ConstF64, I32, I32, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
     KernelSig { module: "subchannel_th", name: "subchannel_axial_march_block_f64", block: BlockRule::Pow2AtMost(256), params: &[I32, I32, I32, F64, F64, F64, F64, I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstI8, ConstI32, ConstI32, ConstF64, I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, I32, I32, I32, F64, MutF64, MutF64, MutF64] },
     KernelSig { module: "subchannel_th", name: "subchannel_pin_tdma_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, I32, I32, F64, F64, F64, F64, F64, F64, F64, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64] },

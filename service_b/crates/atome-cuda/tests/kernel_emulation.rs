@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
-use atome_cuda::{CMFD_RESIDENT_KERNEL_SRC, KERNEL_SIGS, ParamKind};
+use atome_cuda::{CMFD_RESIDENT_KERNEL_SRC, KERNEL_SIGS, ParamKind, SP3_BSR_KERNEL_SRC};
 use atome_data::{CsrMatrixF64, EigenTol, MacroXsField, SolverErr};
 use atome_kernel::cast::{usize_to_f64, usize_to_u32};
 use atome_mesh::{
@@ -49,6 +49,7 @@ use atome_neutronics::{
 
 const SHIM: &str = r#"
 #include <math.h>
+#include <atomic>
 #include <barrier>
 #include <cmath>
 #include <cstdint>
@@ -73,8 +74,16 @@ static std::barrier<>* g_bar = nullptr;
 #define __restrict__
 #define __shared__ static
 #define __syncthreads() (g_bar->arrive_and_wait())
+#define __device__
+#define __forceinline__ inline
+
+// Blocks run one after another, so the last block to take a ticket is the last block launched.
+static inline void __threadfence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+static inline int atomicAdd(int* p, int v) { return std::atomic_ref<int>(*p).fetch_add(v); }
+template <class T> static inline T __ldcg(const T* p) { return *p; }
 
 #include "cmfd_resident.cu"
+#include "sp3_bsr_kernels.cu"
 
 template <class F> static void launch_serial(unsigned grid, unsigned block, F f) {
     gridDim = {grid, 1, 1};
@@ -123,7 +132,7 @@ template <class F> static void launch_pool(unsigned grid, unsigned block, F f) {
 }
 
 struct Arg { int32_t i = 0; long long l = 0; double d = 0.0; void* p = nullptr; };
-struct Buf { std::vector<double> f; std::vector<int32_t> i; bool is_i = false; };
+struct Buf { std::vector<double> f; std::vector<int32_t> i; std::vector<float> s; bool is_i = false; bool is_s = false; };
 static std::vector<Buf> bufs;
 
 static void dispatch(const std::string& name, unsigned grid, unsigned block, const std::vector<Arg>& a);
@@ -142,10 +151,12 @@ int main(int argc, char** argv) {
             if (bufs.size() <= id) bufs.resize(id + 1);
             Buf& b = bufs[id];
             b.is_i = (ty == "i");
-            if (b.is_i) b.i.assign(n, 0); else b.f.assign(n, 0.0);
+            b.is_s = (ty == "s");
+            if (b.is_i) b.i.assign(n, 0); else if (b.is_s) b.s.assign(n, 0.0f); else b.f.assign(n, 0.0);
             if (path != "-") {
                 std::ifstream f(path, std::ios::binary);
                 if (b.is_i) f.read(reinterpret_cast<char*>(b.i.data()), static_cast<std::streamsize>(n * 4));
+                else if (b.is_s) f.read(reinterpret_cast<char*>(b.s.data()), static_cast<std::streamsize>(n * 4));
                 else f.read(reinterpret_cast<char*>(b.f.data()), static_cast<std::streamsize>(n * 8));
                 if (!f) { fprintf(stderr, "short buffer file %s\n", path.c_str()); return 3; }
             }
@@ -163,7 +174,9 @@ int main(int argc, char** argv) {
                 else if (k == 'd') { uint64_t bits = std::stoull(v, nullptr, 16); std::memcpy(&a.d, &bits, 8); }
                 else if (k == 'b') {
                     Buf& b = bufs[std::stoul(v)];
-                    a.p = b.is_i ? static_cast<void*>(b.i.data()) : static_cast<void*>(b.f.data());
+                    a.p = b.is_i ? static_cast<void*>(b.i.data())
+                        : b.is_s ? static_cast<void*>(b.s.data())
+                                 : static_cast<void*>(b.f.data());
                 }
                 args.push_back(a);
             }
@@ -190,7 +203,12 @@ fn cxx_arg(kind: ParamKind, k: usize) -> String {
         ParamKind::MutI32 => format!("static_cast<int*>(a[{k}].p)"),
         ParamKind::ConstF64 => format!("static_cast<const double*>(a[{k}].p)"),
         ParamKind::MutF64 => format!("static_cast<double*>(a[{k}].p)"),
-        other => panic!("kind {other:?} is not used by the resident kernels"),
+        ParamKind::F32 => format!("static_cast<float>(a[{k}].d)"),
+        ParamKind::ConstF32 => format!("static_cast<const float*>(a[{k}].p)"),
+        ParamKind::MutF32 => format!("static_cast<float*>(a[{k}].p)"),
+        ParamKind::ConstI64 => format!("static_cast<const long long*>(a[{k}].p)"),
+        ParamKind::ConstI8 => format!("static_cast<const signed char*>(a[{k}].p)"),
+        ParamKind::MutI8 => format!("static_cast<signed char*>(a[{k}].p)"),
     }
 }
 
@@ -216,20 +234,28 @@ fn kernel_body<'s>(src: &'s str, name: &str) -> &'s str {
     panic!("unterminated kernel {name}");
 }
 
-/// Generated dispatcher over every `cmfd_resident` kernel of `KERNEL_SIGS`.
+/// Emulated modules and their sources.
+const EMULATED: [(&str, &str); 2] = [
+    ("cmfd_resident", CMFD_RESIDENT_KERNEL_SRC),
+    ("sp3_bsr_kernels", SP3_BSR_KERNEL_SRC),
+];
+
+/// Generated dispatcher over every kernel of the [`EMULATED`] modules in `KERNEL_SIGS`.
 fn dispatcher() -> String {
     let mut out = String::from(
         "static void dispatch(const std::string& name, unsigned grid, unsigned block, const std::vector<Arg>& a) {\n",
     );
-    for sig in KERNEL_SIGS.iter().filter(|s| s.module == "cmfd_resident") {
+    for sig in KERNEL_SIGS {
+        let Some(&(_, src)) = EMULATED.iter().find(|(m, _)| *m == sig.module) else {
+            continue;
+        };
         let args: Vec<String> = sig
             .params
             .iter()
             .enumerate()
             .map(|(k, &kind)| cxx_arg(kind, k))
             .collect();
-        let launcher = if kernel_body(CMFD_RESIDENT_KERNEL_SRC, sig.name).contains("__syncthreads")
-        {
+        let launcher = if kernel_body(src, sig.name).contains("__syncthreads") {
             "launch_pool"
         } else {
             "launch_serial"
@@ -290,7 +316,9 @@ fn emulator() -> Option<&'static Emu> {
         };
         let dir = std::env::temp_dir().join(format!("atome_kernel_emu_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("cmfd_resident.cu"), CMFD_RESIDENT_KERNEL_SRC).unwrap();
+        for (module, src) in EMULATED {
+            std::fs::write(dir.join(format!("{module}.cu")), src).unwrap();
+        }
         let src = format!("{SHIM}\n{}", dispatcher());
         std::fs::write(dir.join("emu.cpp"), src).unwrap();
         let exe = dir.join("emu");
@@ -376,6 +404,17 @@ impl Script {
         std::fs::write(&p, bytes).unwrap();
         self.lines
             .push(format!("buf {id} i {} {}", v.len(), p.display()));
+        id
+    }
+
+    fn f32s(&mut self, emu: &Emu, v: &[f32]) -> usize {
+        let id = self.bufs;
+        self.bufs += 1;
+        let p = self.path(emu, &format!("buf{id}"));
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(&p, bytes).unwrap();
+        self.lines
+            .push(format!("buf {id} s {} {}", v.len(), p.display()));
         id
     }
 
@@ -1429,4 +1468,304 @@ fn emulation_covers_every_resident_kernel() {
         );
     }
     assert_eq!(resident.len(), tested.len());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fused PCG kernels against the five-launch sequence
+// ---------------------------------------------------------------------------------------------
+
+/// Reduction grid of the device PCG (`checked_grid_1d(n_cells, 256)` clamped to 512 blocks).
+fn pcg_grid(n_cells: usize) -> usize {
+    grid(n_cells).clamp(1, 512)
+}
+
+/// Runs `iters` PCG iterations on `A x = b` from the warm start `x0`, five launches per
+/// iteration (`fused == false`) or three (`fused == true`), with the device tolerance (`tol`
+/// relative to `|b|`) or an explicit `thresh_sq` (cold start), and dumps the iterates.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one emulated PCG run and its options"
+)]
+fn run_pcg(
+    emu: &Emu,
+    label: &str,
+    bsr: &atome_data::Bsr2x2MatrixF64,
+    b: &[f64],
+    x0: &[f64],
+    devtol: Option<f64>,
+    iters: usize,
+    fused: bool,
+) -> HashMap<String, Vec<f64>> {
+    let n = usize::try_from(bsr.n_cells).unwrap();
+    let ndof = 2 * n;
+    let to_i32 = |v: &[u32]| -> Vec<i32> { v.iter().map(|&u| i32::try_from(u).unwrap()).collect() };
+    let vals: Vec<f64> = bsr.blocks.iter().flatten().copied().collect();
+    let mut sc = Script::new(&format!(
+        "pcg_{label}_{}",
+        if fused { "fused" } else { "five" }
+    ));
+    let rp = sc.i32s(emu, &to_i32(&bsr.indptr));
+    let ci = sc.i32s(emu, &to_i32(&bsr.indices));
+    let bv = sc.f64s(emu, &vals);
+    let inv = sc.f32s(emu, &vec![0.0_f32; 4 * n]);
+    let bb = sc.f64s(emu, b);
+    let x = sc.f64s(emu, x0);
+    let r = sc.f64s(emu, if devtol.is_some() { x0 } else { b });
+    let (z, p, ap) = (sc.zeros(ndof), sc.zeros(ndof), sc.zeros(ndof));
+    let part = sc.zeros(3 * 512);
+    let scalars = sc.zeros(8);
+    let ticket = sc.i32s(emu, &[0]);
+    let (nc, nd) = (Arg::I(i32_of(n)), Arg::I(i32_of(ndof)));
+    let rg = pcg_grid(n);
+    let nb = Arg::I(i32_of(rg));
+    sc.launch(
+        "sp3_extract_diag_inv_f32",
+        grid(n),
+        256,
+        &[nc, Arg::B(rp), Arg::B(ci), Arg::B(bv), Arg::B(inv)],
+    );
+    let b_norm = b.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let thresh_sq = (1.0e-2 * b_norm).max(1.0e-30).powi(2);
+    if let Some(tol) = devtol {
+        sc.launch(
+            "sp3_pcg_init_res_precond_f32_f64",
+            rg,
+            256,
+            &[
+                nc,
+                Arg::I(0),
+                Arg::B(rp),
+                Arg::B(ci),
+                Arg::B(bv),
+                Arg::B(inv),
+                Arg::B(bb),
+                Arg::B(x),
+                Arg::B(r),
+                Arg::B(z),
+                Arg::B(p),
+                Arg::B(part),
+            ],
+        );
+        sc.launch(
+            "sp3_pcg_init_scalars_tol_f64",
+            1,
+            256,
+            &[nb, Arg::D(tol), Arg::B(part), Arg::B(scalars)],
+        );
+    } else {
+        // Cold start: x = 0, r = b, z = M^-1 r, p = z (beta is zero after the init).
+        sc.launch(
+            "sp3_precond_and_dots_f32_f64",
+            rg,
+            256,
+            &[nc, Arg::B(inv), Arg::B(r), Arg::B(z), Arg::B(part)],
+        );
+        sc.launch(
+            "sp3_pcg_init_scalars_f64",
+            1,
+            256,
+            &[nb, Arg::D(thresh_sq), Arg::B(part), Arg::B(scalars)],
+        );
+        sc.launch(
+            "sp3_pcg_update_p_dev_f64",
+            grid(ndof),
+            256,
+            &[nd, Arg::B(scalars), Arg::B(z), Arg::B(p)],
+        );
+    }
+    for _ in 0..iters {
+        if fused {
+            sc.launch(
+                "sp3_bsr2x2_spmv_dot_alpha_f64",
+                rg,
+                256,
+                &[
+                    nc,
+                    Arg::B(rp),
+                    Arg::B(ci),
+                    Arg::B(bv),
+                    Arg::B(p),
+                    Arg::B(scalars),
+                    Arg::B(ap),
+                    Arg::B(part),
+                    Arg::B(ticket),
+                ],
+            );
+            sc.launch(
+                "sp3_pcg_xr_precond_dots_beta_f32_f64",
+                rg,
+                256,
+                &[
+                    nc,
+                    Arg::I(i32::from(devtol.is_some())),
+                    Arg::D(if devtol.is_some() { 0.0 } else { thresh_sq }),
+                    Arg::B(inv),
+                    Arg::B(p),
+                    Arg::B(ap),
+                    Arg::B(scalars),
+                    Arg::B(x),
+                    Arg::B(r),
+                    Arg::B(z),
+                    Arg::B(part),
+                    Arg::B(ticket),
+                ],
+            );
+        } else {
+            sc.launch(
+                "sp3_bsr2x2_spmv_and_dot_dev_f64",
+                rg,
+                256,
+                &[
+                    nc,
+                    Arg::B(rp),
+                    Arg::B(ci),
+                    Arg::B(bv),
+                    Arg::B(p),
+                    Arg::B(scalars),
+                    Arg::B(ap),
+                    Arg::B(part),
+                ],
+            );
+            sc.launch(
+                "sp3_pcg_finalize_alpha_f64",
+                1,
+                256,
+                &[nb, Arg::B(part), Arg::B(scalars)],
+            );
+            sc.launch(
+                "sp3_pcg_xr_precond_dots_dev_f32_f64",
+                rg,
+                256,
+                &[
+                    nc,
+                    Arg::B(inv),
+                    Arg::B(p),
+                    Arg::B(ap),
+                    Arg::B(scalars),
+                    Arg::B(x),
+                    Arg::B(r),
+                    Arg::B(z),
+                    Arg::B(part),
+                ],
+            );
+            if devtol.is_some() {
+                sc.launch(
+                    "sp3_pcg_finalize_beta_devtol_f64",
+                    1,
+                    256,
+                    &[nb, Arg::B(part), Arg::B(scalars)],
+                );
+            } else {
+                sc.launch(
+                    "sp3_pcg_finalize_beta_f64",
+                    1,
+                    256,
+                    &[nb, Arg::D(thresh_sq), Arg::B(part), Arg::B(scalars)],
+                );
+            }
+        }
+        sc.launch(
+            "sp3_pcg_update_p_dev_f64",
+            grid(ndof),
+            256,
+            &[nd, Arg::B(scalars), Arg::B(z), Arg::B(p)],
+        );
+    }
+    for (key, id) in [
+        ("x", x),
+        ("r", r),
+        ("z", z),
+        ("p", p),
+        ("ap", ap),
+        ("scalars", scalars),
+    ] {
+        sc.dump(emu, key, id);
+    }
+    sc.run(emu)
+}
+
+/// One fused-PCG emulation case: `(rings, k_sub, nz)` of the hexagonal core, the group, the
+/// device tolerance (`None`: an explicit threshold), the iterations and whether they converge.
+struct PcgCase {
+    label: &'static str,
+    core: (usize, usize, usize),
+    group: usize,
+    devtol: Option<f64>,
+    iters: usize,
+    converges: bool,
+}
+
+/// The fused PCG step (`sp3_bsr2x2_spmv_dot_alpha_f64`, `sp3_pcg_xr_precond_dots_beta_f32_f64`,
+/// `sp3_pcg_update_p_dev_f64`) reproduces the five-launch step bit for bit, with the device
+/// tolerance (warm start) and with an explicit threshold (cold start), through convergence (the
+/// converged iterations must stay no-ops) and on a grid of more than 256 reduction blocks.
+#[test]
+fn emulated_fused_pcg_matches_five_launch_sequence_bitwise() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    let cases = [
+        PcgCase {
+            label: "small_devtol_g1",
+            core: (4, 1, 6),
+            group: 1,
+            devtol: Some(1.0e-2),
+            iters: 22,
+            converges: true,
+        },
+        PcgCase {
+            label: "small_thresh_g1",
+            core: (4, 1, 6),
+            group: 1,
+            devtol: None,
+            iters: 22,
+            converges: true,
+        },
+        PcgCase {
+            label: "large_devtol_g0",
+            core: (9, 2, 11),
+            group: 0,
+            devtol: Some(1.0e-12),
+            iters: 1,
+            converges: false,
+        },
+    ];
+    for PcgCase {
+        label,
+        core: (rings, k_sub, nz),
+        group,
+        devtol,
+        iters,
+        converges,
+    } in cases
+    {
+        let t0 = std::time::Instant::now();
+        let (_, _, op, _) = core(false, rings, k_sub, nz, 2);
+        let t_core = t0.elapsed().as_secs_f64();
+        let bsr = op.within_group_sp3_bsr(group).unwrap();
+        let n = usize::try_from(bsr.n_cells).unwrap();
+        let mut rng = Lcg(901 + u64::try_from(n).unwrap());
+        let b: Vec<f64> = (0..2 * n).map(|_| 0.2 + rng.next()).collect();
+        let x0: Vec<f64> = (0..2 * n).map(|_| 0.5 * rng.next()).collect();
+        let t1 = std::time::Instant::now();
+        let five = run_pcg(emu, label, bsr, &b, &x0, devtol, iters, false);
+        let fused = run_pcg(emu, label, bsr, &b, &x0, devtol, iters, true);
+        for key in ["x", "r", "z", "p", "ap", "scalars"] {
+            assert_bits(&format!("{label} {key}"), &fused[key], &five[key]);
+        }
+        let sc = &five["scalars"];
+        assert_eq!(
+            sc[7] != 0.0,
+            converges,
+            "{label}: converged flag {} after {} iterations",
+            sc[7],
+            sc[6]
+        );
+        eprintln!(
+            "[emu] fused PCG {label}: {n} cells, {} reduction blocks, {} iterations active of {iters}, bit-identical (core {t_core:.1}s, runs {:.1}s)",
+            pcg_grid(n),
+            sc[6],
+            t1.elapsed().as_secs_f64()
+        );
+    }
 }

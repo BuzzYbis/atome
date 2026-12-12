@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 574" width="760" height="574">
+  <rect x="0" y="0" width="760" height="574" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="380.65" y="28" text-anchor="middle" font-size="20.2" font-weight="700">7-Hex Tri(1) SP<tspan font-size="14.5" baseline-shift="sub">3</tspan>: Trigonal-Z NEM vs FVM Proportional Refinement</text>
+    <line x1="81.00" y1="170.00" x2="81.00" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="81.00" y1="512.00" x2="81.00" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="81.00" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">6</text>
+    <line x1="190.50" y1="170.00" x2="190.50" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="190.50" y1="512.00" x2="190.50" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="190.50" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">7</text>
+    <line x1="300.00" y1="170.00" x2="300.00" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="300.00" y1="512.00" x2="300.00" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="300.00" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">8</text>
+    <line x1="409.50" y1="170.00" x2="409.50" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="409.50" y1="512.00" x2="409.50" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="409.50" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">9</text>
+    <line x1="519.00" y1="170.00" x2="519.00" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="519.00" y1="512.00" x2="519.00" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="519.00" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">10</text>
+    <line x1="628.50" y1="170.00" x2="628.50" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="628.50" y1="512.00" x2="628.50" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="628.50" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">11</text>
+    <line x1="738.00" y1="170.00" x2="738.00" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="738.00" y1="512.00" x2="738.00" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="738.00" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">12</text>
+    <line x1="81.00" y1="501.93" x2="738.00" y2="501.93" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="501.93" x2="81.00" y2="501.93" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="501.93" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.5</text>
+    <line x1="81.00" y1="435.80" x2="738.00" y2="435.80" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="435.80" x2="81.00" y2="435.80" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="435.80" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1.0</text>
+    <line x1="81.00" y1="369.67" x2="738.00" y2="369.67" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="369.67" x2="81.00" y2="369.67" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="369.67" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1.5</text>
+    <line x1="81.00" y1="303.54" x2="738.00" y2="303.54" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="303.54" x2="81.00" y2="303.54" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="303.54" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">2.0</text>
+    <line x1="81.00" y1="237.40" x2="738.00" y2="237.40" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="237.40" x2="81.00" y2="237.40" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="237.40" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">2.5</text>
+    <line x1="81.00" y1="171.27" x2="738.00" y2="171.27" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="171.27" x2="81.00" y2="171.27" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="171.27" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">3.0</text>
+    <polyline points="81.00,285.83 738.00,381.38" fill="none" stroke="#dc2626" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10,6"/>
+    <polyline points="81.00,359.75 738.00,496.45" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="81.00,285.83 738.00,381.38" fill="none" stroke="#d97706" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10,6"/>
+    <polyline points="81.00,185.55 738.00,188.11" fill="none" stroke="#059669" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="81.00" y="170.00" width="657.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <circle cx="81.00" cy="359.75" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="738.00" cy="496.45" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="81.00" cy="185.55" r="4.0" fill="#ffffff" stroke="#059669" stroke-width="2.2"/>
+    <circle cx="738.00" cy="188.11" r="4.0" fill="#ffffff" stroke="#059669" stroke-width="2.2"/>
+    <rect x="81.00" y="40.00" width="657.00" height="120.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <line x1="254.74" y1="58.00" x2="280.74" y2="58.00" stroke="#dc2626" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="6,4"/>
+    <text x="288.74" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">FVM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (axial vs 36p Tri(1))</text>
+    <line x1="203.27" y1="86.00" x2="229.27" y2="86.00" stroke="#1d4ed8" stroke-width="3"/>
+    <circle cx="216.27" cy="86.00" r="3.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.1"/>
+    <text x="237.27" y="86.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Trigonal-Z NEM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (axial vs 36p Tri(1))</text>
+    <line x1="255.11" y1="114.00" x2="281.11" y2="114.00" stroke="#d97706" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="6,4"/>
+    <text x="289.11" y="114.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">FVM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (total vs 36p Tri(1))</text>
+    <line x1="203.63" y1="142.00" x2="229.63" y2="142.00" stroke="#059669" stroke-width="3"/>
+    <circle cx="216.63" cy="142.00" r="3.8" fill="#ffffff" stroke="#059669" stroke-width="2.1"/>
+    <text x="237.63" y="142.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Trigonal-Z NEM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (total vs 36p Tri(1))</text>
+    <text x="409.50" y="561.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Active Axial Planes [-]</text>
+    <text x="26.83" y="341.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.83 341.00)">log<tspan font-size="13.3" baseline-shift="sub">10</tspan>(|Δk| [pcm])</text>
+  </g>
+</svg>

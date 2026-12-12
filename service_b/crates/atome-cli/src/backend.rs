@@ -662,11 +662,13 @@ impl ComputeBackend {
     /// has no divisor between 4 and 20, and `ATOME_RZ_CMFD=0`, keep the exact-Cholesky Wielandt
     /// solve ([`Self::solve_eigen_rz_op`]).
     ///
-    /// The CPU is also the default on CUDA: on these `RZ` meshes (`40,000` unknowns) the resident
-    /// device solve is latency-bound, with its block-Jacobi fine sweeps taking tens of PCG
-    /// iterations and each iteration launching kernels and synchronizing. On an L4 the standard
-    /// `deplete-demo` took 69.7 s on the device against 17.5 s on the CPU. `ATOME_GPU_RZ=1` opts
-    /// into the device.
+    /// The CPU is also the default on CUDA; `ATOME_GPU_RZ=1` opts into the resident device solve.
+    /// On an L4 the standard `deplete-demo` took 69.7 s on the device against 17.5 s on the CPU,
+    /// almost all of it the device coarse solve: on the 500 nodes it ran about 200 `BiCGSTAB`
+    /// iterations per CMFD cycle, each waiting on three dot products read back from the device.
+    /// Coarse systems below `DEVICE_COARSE_MIN_NODES` now stay on the CPU and the device PCG
+    /// iterations take three launches instead of five; the default moves to the device once an L4
+    /// run shows it ahead.
     ///
     /// Depletion runs re-solve one `RZ` mesh with slowly changing cross sections: on the standard
     /// `deplete-demo` (`100 x 100` cells, 241 warm solves) the 20-cell nodes take 8 CMFD cycles per

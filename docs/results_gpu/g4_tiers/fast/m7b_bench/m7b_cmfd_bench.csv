@@ -1,0 +1,7 @@
+case,n_groups,n_cells,solver,keff,delta_keff_abs,flux_l2_rel_diff,outer_or_cycles,fine_sweeps,sweep_reduction_x,wall_ms,speedup_x
+2G-HexZ,2,76,Wielandt,0.9164644869,0.000e0,0.000e0,10,43,1.00,0.346,1.00
+2G-HexZ,2,76,1G-CMFD,0.9164644884,1.494e-9,6.909e-9,9,12,3.58,7.731,0.04
+2G-HexZ,2,76,2G-CMFD,0.9164644869,1.718e-11,2.923e-9,10,13,3.31,2.471,0.14
+ECCO-33-HexZ,33,76,Wielandt,1.5848676092,0.000e0,0.000e0,9,39,1.00,5.219,1.00
+ECCO-33-HexZ,33,76,1G-CMFD,1.5848676050,4.126e-9,5.408e-9,11,14,2.79,41.104,0.13
+ECCO-33-HexZ,33,76,2G-CMFD,1.5848676079,1.255e-9,5.597e-9,10,13,3.00,31.477,0.17

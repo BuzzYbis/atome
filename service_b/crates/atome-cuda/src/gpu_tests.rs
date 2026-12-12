@@ -1013,8 +1013,9 @@ fn gpu_resident_lockstep_matches_cpu_backend() {
 /// `RZ` depletion on the device: a sequence of warm solves with a falling fuel `nu Sigma_f`
 /// through one session cache (the `deplete-demo` path of `ComputeBackend::solve_eigen_rz`), on
 /// the `deplete-demo` node layout (100-cell rows, five 20-cell nodes per row). Every step takes
-/// the resident path without a Wielandt fallback and matches the CPU CMFD eigenpair (20 warm
-/// cycles per solve on the CPU).
+/// the resident path without a Wielandt fallback, solves its 200-node coarse systems on the CPU
+/// (below `DEVICE_COARSE_MIN_NODES`) and matches the CPU CMFD eigenpair (20 warm cycles per solve
+/// on the CPU).
 #[test]
 fn gpu_rz_depletion_sequence_matches_cpu_cmfd() {
     let Some(g) = gpu("gpu_rz_depletion_sequence_matches_cpu_cmfd") else {
@@ -1063,19 +1064,34 @@ fn gpu_rz_depletion_sequence_matches_cpu_cmfd() {
         }
         let op = fvm.assemble_system(&mesh, &xs).unwrap();
         let guess_cpu = prev_cpu.as_ref().map(|(f, k)| (f, *k));
+        let t_cpu = std::time::Instant::now();
         let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &cfg, &tol, guess_cpu).unwrap();
+        let t_cpu = t_cpu.elapsed().as_secs_f64();
         let guess_dev = prev_dev.as_ref().map(|(f, k)| (f, *k));
+        let t_dev = std::time::Instant::now();
         let (dev, _) = sp3
             .solve_eigen_cmfd_gpu_cached(&mesh, &xs, &op, &ecfg, &cfg, &tol, guess_dev, &mut cache)
             .unwrap();
+        let t_dev = t_dev.elapsed().as_secs_f64();
         let stats = cache
             .last_resident_stats()
             .expect("the RZ solve took the resident path");
         let dk = (dev.solution.keff - cpu.solution.keff).abs();
         let df = flux_rel_l2(&dev.solution.flux.0, &cpu.solution.flux.0);
         eprintln!(
-            "[gpu-test] rz step {step}: k {:.12} cycles {} vs {} |dk| {dk:.2e} flux {df:.2e} fallbacks {}",
-            dev.solution.keff, dev.cmfd_cycles, cpu.cmfd_cycles, stats.wielandt_fallbacks
+            "[gpu-test] rz step {step}: k {:.12} cycles {} vs {} |dk| {dk:.2e} flux {df:.2e} fallbacks {} | device {:.1} ms vs cpu {:.1} ms",
+            dev.solution.keff,
+            dev.cmfd_cycles,
+            cpu.cmfd_cycles,
+            stats.wielandt_fallbacks,
+            1.0e3 * t_dev,
+            1.0e3 * t_cpu
+        );
+        assert_eq!(
+            stats.coarse_outers,
+            0,
+            "step {step}: the {}-node coarse system belongs on the CPU",
+            (nr / 20) * nz
         );
         assert!(dk <= 1.0e-10, "step {step}: |dk| {dk:e}");
         assert!(df <= 1.0e-9, "step {step}: flux rel L2 {df:e}");

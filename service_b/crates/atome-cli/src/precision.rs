@@ -856,7 +856,7 @@ pub(crate) fn write_precision_config_csv(path: &Path, prec: &SimPrecision) -> Re
         (
             "m5_th_rz",
             format!(
-                "({}+{}+{})x{}_shells({}+{})",
+                "({}+{}+{})x{} ({}+{}sh)",
                 prec.th_rings.0,
                 prec.th_rings.1,
                 prec.th_rings.2,

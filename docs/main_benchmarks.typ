@@ -6,11 +6,11 @@
   subtitle: [M2 CPU Baseline vs. Colab L4 (`sm_89`), A100 (`sm_80`), G4 Blackwell (`sm_120`) & H100 Hopper (`sm_90`)],
   doc-id: "ATOME-BENCH-01",
   short-title: "Cross-Hardware Benchmark Report",
-  version: "v1.0",
-  metadata-line: [ATOME-BENCH-01 (v1.0) · Multi-Architecture Performance, Oracle Parity & Scaling (`make docs-bench`)],
+  version: "v1.1",
+  metadata-line: [ATOME-BENCH-01 (v1.1) · Multi-Architecture Performance, Oracle Parity & 5-Tier Precision Pareto (`make docs-bench`)],
   authors: ("BuzzY_",),
   abstract: [
-    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) targets: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (`sm_120`, `96 GB GDDR7`, 1:64 throttled FP64 bypassed via narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`). Authoritative physics derivations and primary M0--M8b verification results are reported in `ATOME-REPORT-01` (`main_results.pdf`). Every GPU slot auto-populates from `docs/results_gpu/{l4,a100,g4,h100}/{m8b_summary,m8b_oracle_parity,precision_config,m0_m8_suite,run_meta}.csv` while unpopulated targets degrade cleanly to `_Pending_`.
+    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision-vs-speed scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) targets: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (`sm_120`, `96 GB GDDR7`, 1:64 throttled FP64 bypassed via narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`). Cross-GPU tables auto-populate from `docs/results_gpu/{l4,a100,g4,h100}/`, while Section 4 presents the first complete 5-tier Pareto analysis (`fast` $arrow.r$ `standard` $arrow.r$ `fine` $arrow.r$ `ultra` $arrow.r$ `extreme`) on G4 Blackwell from `docs/results_gpu/g4_tiers/`, quantifying wall-clock speedups alongside discretization accuracy gains relative to `extreme`. Authoritative physics derivations and primary M0--M8b verification results live in `ATOME-REPORT-01` (`main_results.pdf`), and novice schematic walkthroughs live in `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -202,8 +202,8 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
 
 = M8b Multi-GPU Performance, Memory & Throughput Scorecard
 
-#guide-box([Benchmark Scope & Precision-Tier Comparison], [
-  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. When `m8b-only` is re-run at a higher tier without re-running the full suite, @tab:bench-m8b-compare reflects the latest `m8b_summary.csv` while @tab:bench-m0-m8-suite preserves the last full `M0--M8b` suite run until re-run at that tier. By contrast, the *Tier 2b `220,560 × 33G` (`14.56M` unknowns) `odCMFD` benchmark* keeps identical mesh size and tolerances across `standard`--`extreme`, directly measuring architectural and solver optimizations across GPUs (`2.5 GiB` device-resident BSR, zero-host-sync scatter, adaptive PCG batching, and session caching).
+#guide-box([Benchmark Scope, Device-Resident `odCMFD` & Precision-Tier Comparison], [
+  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. On *G4 Blackwell (`sm_120`)*, keeping `1G-odCMFD` and the 33G outer loop resident on GPU slashes the fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark from `105.5 s` (`L4`) / `58.4 s` (`A100`) down to `0.966 s` ($<= 1.00 thin "s"$ `M10` target, a *$60.5 times$ speedup over pre-optimization `A100`*). Note also that host-instrumented `gddr_bw_gbps` in `m8b_summary.csv` drops to `~0.4 GB/s` once per-sweep `111 MiB` PCIe copies are eliminated; raw GDDR7 kernel memory throughput (`>= 65%` peak) is measured directly on-device via `profile-gpu`.
 ])
 
 #figure(
@@ -332,7 +332,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
     #set text(size: 6.3pt)
     #set table(inset: (x: 2.5pt, y: 2.8pt))
     #table(
-      columns: (0.90fr, 1.00fr, 0.96fr, 1.00fr, 0.62fr, 0.62fr),
+      columns: (0.86fr, 0.94fr, 0.88fr, 0.94fr, 0.94fr, 0.56fr),
       align: (left, left, left, left, left, left),
       table.header(
         [*Precision Parameter*], [*CPU (#raw(cpu-tier))*], [*L4 (`sm_89`)*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
@@ -391,7 +391,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
     #set text(size: 6.7pt)
     #set table(inset: (x: 2.8pt, y: 3.0pt))
     #table(
-      columns: (0.74fr, 0.44fr, 0.72fr, 1.08fr, 1.10fr, 0.72fr, 0.72fr),
+      columns: (0.72fr, 0.42fr, 0.68fr, 0.98fr, 0.98fr, 0.98fr, 0.56fr),
       align: (left, center, right, left, left, left, left),
       table.header(
         [*Stage*], [*Mile.*], [*CPU (#raw(cpu-tier), s)*], [*L4 (`sm_89`) Wall & Scale*], [*A100 (`sm_80`)*], [*G4 (`sm_120`)*], [*H100 (`sm_90`)*],
@@ -423,6 +423,298 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
   ],
   caption: [Full `M0`--`M8b` pipeline timing comparison between M2 CPU baselines (`docs/results/*/run_meta.csv` & `docs/results_gpu/m8a_bench/run_meta.csv`) and complete CUDA suite runs (`docs/results_gpu/{l4,a100,g4,h100}/m0_m8_suite.csv`).],
 ) <tab:bench-m0-m8-suite>
+
+= Precision-Tier Pareto Study: Speed vs. Accuracy (`fast` $arrow.r$ `extreme` on G4 Blackwell)
+
+To quantify what each precision tier buys in physical accuracy and what it costs in runtime and energy, all five preset tiers (`fast`, `standard`, `fine`, `ultra`, `extreme`) were executed end-to-end across all `11` stages (`M0`--`M8b`) on the identical *NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `96 GB GDDR7`)* runtime (`docs/results_gpu/g4_tiers/`). Below we measure discretization convergence relative to the `extreme` reference across criticality, Doppler feedback, fuel/cladding peak temperatures, depletion, kinetics, and transient time-integration error.
+
+#let g4t-list = (
+  ("fast", "Fast"),
+  ("standard", "Standard"),
+  ("fine", "Fine"),
+  ("ultra", "Ultra"),
+  ("extreme", "Extreme"),
+)
+
+#let g4t-m8b = (:)
+#let g4t-prec = (:)
+#let g4t-suite = (:)
+#let g4t-eig = (:)
+#let g4t-dep-br = (:)
+#let g4t-dep-ts = (:)
+#let g4t-th = (:)
+#let g4t-tr = (:)
+#let g4t-spx = (:)
+#let g4t-m8a = (:)
+
+#for (t, _) in g4t-list {
+  let p = "results_gpu/g4_tiers/" + t + "/"
+  g4t-m8b.insert(t, kv-map(csv(p + "m8b_summary.csv")))
+  g4t-prec.insert(t, kv-map(csv(p + "precision_config.csv")))
+  g4t-suite.insert(t, csv(p + "m0_m8_suite.csv"))
+  g4t-eig.insert(t, csv(p + "eigen_demo/kinetics.csv").at(1))
+  g4t-dep-br.insert(t, csv(p + "deplete_demo/breeding.csv").at(1))
+  g4t-dep-ts.insert(t, csv(p + "deplete_demo/timeseries.csv").at(1))
+  g4t-th.insert(t, csv(p + "th_demo/th_summary.csv").at(1))
+  g4t-tr.insert(t, csv(p + "transient_demo/transient_summary.csv").at(1))
+  g4t-spx.insert(t, csv(p + "m7a_scorecard/spx_startup/spx_startup_summary.csv").at(1))
+  g4t-m8a.insert(t, csv(p + "m8a_bench/m8a_summary.csv").at(1))
+}
+
+#let suite-total-s(rows) = {
+  let s = 0.0
+  for i in range(1, rows.len()) {
+    let r = rows.at(i)
+    if r.at(2) == "OK" { s += float(r.at(5)) }
+  }
+  s
+}
+
+#let suite-total-j(rows) = {
+  let s = 0.0
+  for i in range(1, rows.len()) {
+    let r = rows.at(i)
+    if r.at(2) == "OK" { s += float(r.at(8)) }
+  }
+  s
+}
+
+#let drho-pcm(k-val, k-ref) = {
+  (1.0 / float(k-ref) - 1.0 / float(k-val)) * 1.0e5
+}
+
+#let ref-kv = g4t-m8b.at("extreme")
+#let ref-spx = g4t-spx.at("extreme")
+#let ref-eig = g4t-eig.at("extreme")
+#let ref-th = g4t-th.at("extreme")
+#let ref-dep-k = g4t-dep-ts.at("extreme").at(1)
+#let fast-suite-s = suite-total-s(g4t-suite.at("fast"))
+#let ext-suite-s = suite-total-s(g4t-suite.at("extreme"))
+
+#figure(
+  block[
+    #set text(size: 7.0pt)
+    #set table(inset: (x: 2.8pt, y: 3.1pt))
+    #table(
+      columns: (0.72fr, 0.64fr, 1.08fr, 0.78fr, 0.60fr, 1.18fr, 0.90fr, 0.68fr, 0.70fr),
+      align: (left, right, left, left, right, left, right, right, right),
+      table.header(
+        [*Tier*], [*$k_"tol"$*], [*`Conf1` Mesh (Cells)*], [*TH (`nz` / Sh)*], [*`CRAM`*], [*`M8b` `SP3`/`33G`/`TH` (s)*], [*Suite Wall / vs Fast*], [*Energy (kJ)*], [*VRAM (MiB)*],
+      ),
+      ..for (t, label) in g4t-list {
+        let kv = g4t-m8b.at(t)
+        let pr = g4t-prec.at(t)
+        let st = g4t-suite.at(t)
+        let tot-s = suite-total-s(st)
+        let tot-kj = suite-total-j(st) / 1000.0
+        let mult = tot-s / fast-suite-s
+        (
+          [*#label*],
+          sci(pr.at("k_tol"), sig: 1),
+          [#kv.at("mesh_subdivision")×#kv.at("n_axial") (#kv.at("n_cells_3d"))],
+          [#raw(kv.at("th_nz") + "L") / #raw(kv.at("th_pin_shells"))],
+          [#kv.at("cram_zones")],
+          [#sci(kv.at("sp3_wall_s"), sig: 3) / #sci(kv.at("spx33g_wall_s"), sig: 3) / #sci(kv.at("tier2b_th_wall_s"), sig: 3)],
+          [#sci(tot-s, sig: 3) s (#sci(mult, sig: 3)×)],
+          [#sci(tot-kj, sig: 3)],
+          [#sci(kv.at("peak_vram_mib"), sig: 4)],
+        )
+      },
+    )
+  ],
+  caption: [Five-tier `G4 Blackwell` (`sm_120`) mesh/tolerance scaling, `M8b` sub-stage breakdown (`SP3 Conf1+Adj+Pins` / `33G 1G-odCMFD` / `117,493`-pin Tier 2b TH), full `11`-stage suite wall time, GPU energy, and peak VRAM (`docs/results_gpu/g4_tiers/`).],
+) <tab:bench-pareto-scale>
+
+#figure(
+  block[
+    #set text(size: 6.5pt)
+    #set table(inset: (x: 2.3pt, y: 2.8pt))
+    #table(
+      columns: (0.64fr, 1.06fr, 0.88fr, 1.14fr, 0.88fr, 0.86fr, 0.78fr, 0.80fr, 0.74fr),
+      align: (left, right, right, right, right, right, right, right, right),
+      table.header(
+        [*Tier*], [*`Conf1` #keff ($Delta rho$)*], [*`SPX` $K_D$ / `SCP` (pcm)*], [*Tier 2b $T_"f,max"$ ($Delta T$ K)*], [*Tier 2b $T_"ci"$ / $T_"Na"$ (K)*], [*`M3` #keff ($Delta rho$)*], [*`M4` $k_"BOC"$ / `BR0`*], [*`M5` `TH` #keff ($Delta rho$)*], [*`M6` PkErr / `M8a` $T_"f"$*],
+      ),
+      ..for (t, label) in g4t-list {
+        let kv = g4t-m8b.at(t)
+        let spx = g4t-spx.at(t)
+        let eig = g4t-eig.at(t)
+        let depk = g4t-dep-ts.at(t).at(1)
+        let depbr = g4t-dep-br.at(t).at(4)
+        let th = g4t-th.at(t)
+        let tr = g4t-tr.at(t)
+        let m8a = g4t-m8a.at(t)
+        let dr-spx = drho-pcm(kv.at("keff_fwd"), ref-kv.at("keff_fwd"))
+        let dt-tf = float(kv.at("tier2b_t_fuel_max_k")) - float(ref-kv.at("tier2b_t_fuel_max_k"))
+        let dr-eig = drho-pcm(eig.at(0), ref-eig.at(0))
+        let dr-th = drho-pcm(th.at(1), ref-th.at(1))
+        (
+          [*#label*],
+          if t == "extreme" [#sci(kv.at("keff_fwd"), sig: 7) (ref)] else [#sci(kv.at("keff_fwd"), sig: 7) (#sci(dr-spx, sig: 3, plus: true))],
+          [#sci(spx.at(10), sig: 4) / #sci(spx.at(13), sig: 4)],
+          if t == "extreme" [#sci(kv.at("tier2b_t_fuel_max_k"), sig: 5) (ref)] else [#sci(kv.at("tier2b_t_fuel_max_k"), sig: 5) (#sci(dt-tf, sig: 3, plus: true))],
+          [#sci(kv.at("tier2b_t_clad_in_max_k"), sig: 4) / #sci(kv.at("tier2b_t_na_out_max_k"), sig: 4)],
+          if t == "extreme" [#sci(eig.at(0), sig: 6) (ref)] else [#sci(eig.at(0), sig: 6) (#sci(dr-eig, sig: 3, plus: true))],
+          [#sci(depk, sig: 5) / #sci(depbr, sig: 5)],
+          if t == "extreme" [#sci(th.at(1), sig: 6) (ref)] else [#sci(th.at(1), sig: 6) (#sci(dr-th, sig: 3, plus: true))],
+          [#sci(tr.at(5), sig: 2)% / #sci(m8a.at(16), sig: 4) K],
+        )
+      },
+    )
+  ],
+  caption: [Discretization convergence of key multiphysics observables across all five tiers on `G4 Blackwell` (`sm_120`), reporting signed reactivity shifts $Delta rho = (1\/k_"extreme" - 1\/k) times 10^5 thin "pcm"$ and temperature deltas $Delta T = T - T_"extreme" thin "K"$ against the archival `extreme` solution.],
+) <tab:bench-pareto-accuracy>
+
+#figure(
+  block[
+    #set text(size: 6.8pt)
+    #set table(inset: (x: 2.8pt, y: 2.9pt))
+    #table(
+      columns: (0.86fr, 0.48fr, 0.72fr, 0.72fr, 0.72fr, 0.72fr, 0.72fr, 0.72fr, 0.78fr),
+      align: (left, center, right, right, right, right, right, right, right),
+      table.header(
+        [*Stage*], [*Mile.*], [*`fast` (s)*], [*`standard` (s)*], [*`fine` (s)*], [*`ultra` (s)*], [*`extreme` (s)*], [*`ext/fast`*], [*`M2/G4 ext`*],
+      ),
+      ..for (stage, mile, cpu-s) in (
+        ("m0_m1", "M0-M1", none),
+        ("viz_demo", "M2", cpu-stage-s(cpu-viz-meta)),
+        ("eigen_demo", "M3", cpu-stage-s(cpu-eig-meta)),
+        ("deplete_demo", "M4", cpu-stage-s(cpu-dep-meta)),
+        ("th_demo", "M5", cpu-stage-s(cpu-th-meta)),
+        ("transient_demo", "M6", cpu-stage-s(cpu-tr-meta)),
+        ("kgh_bench", "M6", cpu-stage-s(cpu-kgh-meta)),
+        ("m7a_scorecard", "M7a", cpu-stage-s(cpu-m7a-meta)),
+        ("m7b_bench", "M7b", cpu-stage-s(m7b-meta)),
+        ("m8a_bench", "M8a", cpu-stage-s(m8a-meta)),
+        ("m8b_bench", "M8b", none),
+      ) {
+        let tf = float(find-suite-row(g4t-suite.at("fast"), stage).at(5))
+        let ts = float(find-suite-row(g4t-suite.at("standard"), stage).at(5))
+        let ti = float(find-suite-row(g4t-suite.at("fine"), stage).at(5))
+        let tu = float(find-suite-row(g4t-suite.at("ultra"), stage).at(5))
+        let te = float(find-suite-row(g4t-suite.at("extreme"), stage).at(5))
+        (
+          [#raw(stage)],
+          [#mile],
+          sci(tf, sig: 3),
+          sci(ts, sig: 3),
+          sci(ti, sig: 3),
+          sci(tu, sig: 3),
+          sci(te, sig: 3),
+          [#sci(te / tf, sig: 3)×],
+          if cpu-s == none [---] else [#sci(float(cpu-s) / te, sig: 3)×],
+        )
+      },
+      [*Total Suite*], [*M0--M8b*],
+      [*#sci(suite-total-s(g4t-suite.at("fast")), sig: 3) s*],
+      [*#sci(suite-total-s(g4t-suite.at("standard")), sig: 3) s*],
+      [*#sci(suite-total-s(g4t-suite.at("fine")), sig: 3) s*],
+      [*#sci(suite-total-s(g4t-suite.at("ultra")), sig: 3) s*],
+      [*#sci(suite-total-s(g4t-suite.at("extreme")), sig: 3) s*],
+      [*#sci(ext-suite-s / fast-suite-s, sig: 3)×*],
+      [*---*],
+    )
+  ],
+  caption: [Full `11`-stage `M0`--`M8b` wall-clock scaling matrix (in seconds) across all five precision tiers on `G4 Blackwell`, with `extreme / fast` growth ratios and `M2 CPU (extreme) / G4 (extreme)` speedup factors on shared stages (`M2`--`M8a`).],
+) <tab:bench-pareto-stages>
+
+#figure(
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 8pt,
+    box(width: 100%, height: 158pt, stroke: 0.6pt + luma(185), radius: 3pt, fill: rgb("#fcfcfd"))[
+      #let px0 = 36pt
+      #let px1 = 222pt
+      #let py0 = 26pt
+      #let py1 = 128pt
+      #let xmin = -0.45
+      #let xmax = 0.72
+      #let ymin = -1.4
+      #let ymax = 3.6
+      #let mx(v) = px0 + (px1 - px0) * ((calc.log(v, base: 10) - xmin) / (xmax - xmin))
+      #let my(v) = py1 - (py1 - py0) * ((calc.log(calc.max(calc.abs(v), 0.04), base: 10) - ymin) / (ymax - ymin))
+
+      #place(top + left, dx: 8pt, dy: 6pt)[
+        #text(size: 7.4pt, weight: "bold", fill: rgb("#0f172a"))[Pareto Frontier: Error vs. M8b Time]
+      ]
+      #for (yv, lbl) in ((-1.0, [10⁻¹]), (0.0, [1]), (1.0, [10]), (2.0, [10²]), (3.0, [10³])) {
+        let yy = py1 - (py1 - py0) * ((yv - ymin) / (ymax - ymin))
+        place(top + left, line(start: (px0, yy), end: (px1, yy), stroke: (paint: luma(230), thickness: 0.5pt)))
+        place(top + left, dx: 6pt, dy: yy - 4pt)[#text(size: 6.2pt, fill: luma(95))[#lbl]]
+      }
+      #for (xv, lbl) in ((0.5, [0.5s]), (1.0, [1s]), (2.0, [2s]), (4.0, [4s])) {
+        let xx = mx(xv)
+        place(top + left, line(start: (xx, py0), end: (xx, py1), stroke: (paint: luma(232), thickness: 0.5pt)))
+        place(top + left, dx: xx - 7pt, dy: py1 + 3pt)[#text(size: 6.2pt, fill: luma(95))[#lbl]]
+      }
+      #place(top + left, line(start: (px0, py0), end: (px0, py1), stroke: 0.8pt + luma(90)))
+      #place(top + left, line(start: (px0, py1), end: (px1, py1), stroke: 0.8pt + luma(90)))
+      #let ext-x = mx(float(ref-kv.at("solver_wall_s")))
+      #place(top + left, line(start: (ext-x, py0), end: (ext-x, py1), stroke: (paint: rgb("#0f766e"), thickness: 0.8pt, dash: "dashed")))
+      #place(top + left, dx: ext-x - 36pt, dy: py0 + 2pt)[#text(size: 5.8pt, fill: rgb("#0f766e"), weight: "bold")[extreme ref]]
+
+      #let non-ext = ("fast", "standard", "fine", "ultra")
+      #for i in range(0, non-ext.len()) {
+        let t = non-ext.at(i)
+        let kv = g4t-m8b.at(t)
+        let xx = mx(float(kv.at("solver_wall_s")))
+        let y-rho = my(drho-pcm(kv.at("keff_fwd"), ref-kv.at("keff_fwd")))
+        let y-tf = my(float(kv.at("tier2b_t_fuel_max_k")) - float(ref-kv.at("tier2b_t_fuel_max_k")))
+        if i + 1 < non-ext.len() {
+          let tn = non-ext.at(i + 1)
+          let kvn = g4t-m8b.at(tn)
+          let xxn = mx(float(kvn.at("solver_wall_s")))
+          let yn-rho = my(drho-pcm(kvn.at("keff_fwd"), ref-kv.at("keff_fwd")))
+          let yn-tf = my(float(kvn.at("tier2b_t_fuel_max_k")) - float(ref-kv.at("tier2b_t_fuel_max_k")))
+          place(top + left, line(start: (xx, y-rho), end: (xxn, yn-rho), stroke: 1.3pt + rgb("#2563eb")))
+          place(top + left, line(start: (xx, y-tf), end: (xxn, yn-tf), stroke: 1.3pt + rgb("#dc2626")))
+        }
+        place(top + left, dx: xx - 2.3pt, dy: y-rho - 2.3pt)[#circle(radius: 2.3pt, fill: rgb("#2563eb"))]
+        place(top + left, dx: xx - 2.3pt, dy: y-tf - 2.3pt)[#circle(radius: 2.3pt, fill: rgb("#dc2626"))]
+        place(top + left, dx: xx - 9pt, dy: y-rho - 10pt)[#text(size: 5.8pt, fill: rgb("#1e3a8a"))[#t]]
+      }
+      #place(top + left, dx: 64pt, dy: 141pt)[#text(size: 6.3pt, fill: luma(70))[Pure M8b GPU Solver Time (s, log10)]]
+      #place(top + left, dx: 42pt, dy: 112pt)[
+        #text(size: 6.0pt, fill: rgb("#2563eb"))[● |$Delta rho$| (pcm)] #h(6pt)
+        #text(size: 6.0pt, fill: rgb("#dc2626"))[● |$Delta T_"f,max"$| (K)]
+      ]
+    ],
+    box(width: 100%, height: 158pt, stroke: 0.6pt + luma(185), radius: 3pt, fill: rgb("#fcfcfd"))[
+      #place(top + left, dx: 8pt, dy: 6pt)[
+        #text(size: 7.4pt, weight: "bold", fill: rgb("#0f172a"))[Full 11-Stage Wall Time Scaling (G4)]
+      ]
+      #let max-tot = suite-total-s(g4t-suite.at("extreme"))
+      #let ycur = 25pt
+      #for (t, label) in g4t-list {
+        let tot = suite-total-s(g4t-suite.at(t))
+        let w = 132pt * (tot / max-tot)
+        let col = if t == "fast" { rgb("#64748b") } else if t == "standard" { rgb("#0284c7") } else if t == "fine" { rgb("#2563eb") } else if t == "ultra" { rgb("#7c3aed") } else { rgb("#0f766e") }
+        place(top + left, dx: 8pt, dy: ycur + 2pt)[#text(size: 6.6pt, weight: "bold")[#label]]
+        place(top + left, dx: 52pt, dy: ycur + 2pt)[#rect(width: calc.max(w, 2pt), height: 10pt, fill: col, radius: 1.5pt)]
+        place(top + left, dx: 56pt + calc.max(w, 2pt), dy: ycur + 2pt)[#text(size: 6.3pt)[#sci(tot, sig: 3) s]]
+        ycur += 16pt
+      }
+      #place(top + left, dx: 8pt, dy: 111pt)[
+        #text(size: 6.6pt, weight: "bold", fill: rgb("#0f172a"))[33G 1G-odCMFD stays sub-second:]
+        #linebreak()
+        #text(size: 6.2pt, fill: luma(70))[
+          `standard`: #sci(g4t-m8b.at("standard").at("spx33g_wall_s"), sig: 3) s · `fine`: #sci(g4t-m8b.at("fine").at("spx33g_wall_s"), sig: 3) s · `ultra`: #sci(g4t-m8b.at("ultra").at("spx33g_wall_s"), sig: 3) s · `extreme`: #sci(g4t-m8b.at("extreme").at("spx33g_wall_s"), sig: 3) s ($< 1.00$ s M10 target).
+        ]
+      ]
+    ],
+  ),
+  caption: [Five-tier Pareto frontier on `G4 Blackwell` (`sm_120`): discretization error vs. `M8b` pure GPU solver time (left) and total `11`-stage suite scaling vs. constant sub-second `220,560 × 33G` `1G-odCMFD` runtime (right).],
+) <fig:bench-pareto-charts>
+
+#guide-box([Tier-Selection Guidance From the G4 Pareto Curve], [
+  - *`fast` (#sci(suite-total-s(g4t-suite.at("fast")), sig: 3) s suite / #sci(g4t-m8b.at("fast").at("solver_wall_s"), sig: 3) s `M8b`):* Instant CI regression and wiring check (`Hex1 × 8L`, `+2233 pcm` / `-164.3 K` coarse bias).
+  - *`standard` (#sci(suite-total-s(g4t-suite.at("standard")), sig: 3) s suite / #sci(g4t-m8b.at("standard").at("solver_wall_s"), sig: 3) s `M8b`):* Quick baseline check (`Hex1 × 18L`, `+1024 pcm` / `-102.8 K` bias, already runs the full `220,560 × 33G` core in #sci(g4t-m8b.at("standard").at("spx33g_wall_s"), sig: 3) s).
+  - *`fine` (#sci(suite-total-s(g4t-suite.at("fine")), sig: 3) s suite / #sci(g4t-m8b.at("fine").at("solver_wall_s"), sig: 3) s `M8b`) --- Design-Sweep Knee:* Upgrading `Hex1 -> Tri(1)` and `18L -> 40L` slashes `Conf1` error $8.3 times$ (`+124.0 pcm`) and `T_f,max` error $7.1 times$ (`-14.56 K`) for only `+0.53 s` in `M8b`.
+  - *`ultra` (#sci(suite-total-s(g4t-suite.at("ultra")), sig: 3) s suite / #sci(g4t-m8b.at("ultra").at("solver_wall_s"), sig: 3) s `M8b`) --- Production V&V Sweet Spot:* `Tri(2) × 40L` + `48+16` pin shells reaches `+34.2 pcm` on `Conf1`, `+0.07 K` on Tier 2b fuel peak (`+0.94 K` on inner clad, `-0.09 K` on Na outlet), `<= 0.0007%` `PCQM` transient error, and exact `160 × 160` breeding metrics at $#sci(ext-suite-s / suite-total-s(g4t-suite.at("ultra")), sig: 2) times$ lower full-suite wall time than `extreme`.
+  - *`extreme` (#sci(suite-total-s(g4t-suite.at("extreme")), sig: 3) s suite / #sci(g4t-m8b.at("extreme").at("solver_wall_s"), sig: 3) s `M8b`):* Authoritative archival baseline (`Tri(2) × 60L` `1,323,360` cells, `200 × 200 × 360` depletion, `4,800`-step BDF-2), still achieving up to $14.5 times$ speedup over `M2 CPU (extreme)` across shared stages.
+])
+
+= Live Tier 2b GPU Benchmark Visualizations
 
 #for (slot, label, kv) in (
   ("l4", "Colab L4 (sm_89)", l4-kv),

@@ -352,12 +352,32 @@ pub fn gpu_resident_cmfd_enabled() -> bool {
 }
 
 /// Whether the resident path solves the coarse node problems on the device (`ATOME_GPU_COARSE=0`
-/// keeps them on the CPU, for A/B comparisons).
+/// keeps them on the CPU, for A/B comparisons). Systems below [`DEVICE_COARSE_MIN_NODES`] nodes
+/// stay on the CPU either way.
 #[cfg(feature = "cuda")]
 #[must_use]
 pub fn gpu_device_coarse_enabled() -> bool {
     std::env::var("ATOME_GPU_COARSE").map_or(true, |v| v.trim() != "0")
 }
+
+/// Whether device PCG iterations use the fused kernels (`ATOME_GPU_PCG_FUSED=0` keeps the
+/// five-launch sequence, for A/B comparisons): three launches per iteration instead of five, the
+/// `alpha` and `beta` reductions finished by the last block of the kernel before them, with the
+/// same partial sums in the same order (bit for bit the same iterates).
+#[cfg(feature = "cuda")]
+#[must_use]
+pub fn gpu_pcg_fused_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATOME_GPU_PCG_FUSED").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Coarse systems with fewer nodes than this are solved on the CPU by the resident path. The
+/// device coarse solve is a host-driven `BiCGSTAB` whose every iteration waits on three dot
+/// products read back from the device, so its cost is latency, whatever the size: on a 100 x 100
+/// `RZ` depletion mesh with 20-cell nodes (500 nodes) it takes about 200 iterations, 2,000 launches
+/// and 600 blocking reads per CMFD cycle, about 30 ms on an L4, while the CPU solves those nodes in
+/// a fraction of a millisecond. The hexagonal cores it was built for have several thousand nodes.
+pub const DEVICE_COARSE_MIN_NODES: usize = 2_048;
 
 /// Whether reference Wielandt eigensolves of large `SP3` operators run on the device
 /// ([`GpuSp3Solver::solve_wielandt_gpu_cached`]); `ATOME_GPU_WIELANDT=0` keeps them on the CPU,
@@ -460,6 +480,8 @@ struct GpuGroupPcgWorkspace {
     ap: cudarc::driver::CudaSlice<f64>,
     part: cudarc::driver::CudaSlice<f64>,
     d_scalars: cudarc::driver::CudaSlice<f64>,
+    /// Arrival counter of the fused PCG kernels' last-block reductions (zero between launches).
+    ticket: cudarc::driver::CudaSlice<i32>,
     host_scalars: [f64; 8],
 }
 
@@ -484,6 +506,9 @@ impl GpuGroupPcgWorkspace {
             ap: alloc(ndof, "ap")?,
             part: alloc(part_len, "part")?,
             d_scalars: alloc(8, "scalars")?,
+            ticket: stream
+                .alloc_zeros::<i32>(1)
+                .map_err(|e| SolverErr::InvalidInput(format!("pcg alloc ticket: {e:?}")))?,
             host_scalars: [0.0_f64; 8],
         })
     }
@@ -1478,6 +1503,17 @@ impl<'a> GpuSp3Solver<'a> {
         Ok(())
     }
 
+    /// Zeroes the fused kernels' arrival counter before a solve's iterations: every launch leaves
+    /// it at zero, and this keeps a launch aborted by an earlier error from poisoning later solves.
+    fn reset_pcg_ticket(
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        ws: &mut GpuGroupPcgWorkspace,
+    ) -> Result<(), SolverErr> {
+        stream
+            .memset_zeros(&mut ws.ticket)
+            .map_err(|e| SolverErr::InvalidInput(format!("pcg ticket reset: {e:?}")))
+    }
+
     fn launch_pcg_batch_step(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1501,6 +1537,108 @@ impl<'a> GpuSp3Solver<'a> {
         self.launch_pcg_batch_step_inner(stream, n_cells, grid_red, None, bsr_dev, ws)
     }
 
+    /// One PCG iteration in three launches ([`gpu_pcg_fused_enabled`]): `SpMV` with `<p, A p>` and
+    /// `alpha`, then the `x`/`r` update with the preconditioner, `<r,r>`/`<r,z>` and `beta` (device
+    /// tolerance when `thresh_sq` is `None`), then `p = z + beta p`.
+    fn launch_pcg_fused_step(
+        &self,
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        n_cells: usize,
+        grid_red: u32,
+        thresh_sq: Option<f64>,
+        bsr_dev: &DevGroupBsrRef<'_>,
+        ws: &mut GpuGroupPcgWorkspace,
+    ) -> Result<(), SolverErr> {
+        let ndof = n_cells * 2;
+        let nc_i = i32::try_from(n_cells)
+            .map_err(|_| SolverErr::InvalidInput("pcg step n_cells".to_owned()))?;
+        let ndof_i =
+            i32::try_from(ndof).map_err(|_| SolverErr::InvalidInput("pcg step ndof".to_owned()))?;
+        let cfg_red = cudarc::driver::LaunchConfig {
+            grid_dim: (grid_red, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let cfg_vec = cudarc::driver::LaunchConfig {
+            grid_dim: (crate::kernels::checked_grid_1d(ndof, 256)?, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let devtol_i = i32::from(thresh_sq.is_none());
+        let tsq = thresh_sq.unwrap_or(0.0);
+        #[allow(
+            unsafe_code,
+            reason = "fused PCG step: last-block reductions keyed on the workspace ticket, which \
+                      every launch leaves at zero"
+        )]
+        unsafe {
+            cudarc::driver::PushKernelArg::arg(
+                cudarc::driver::PushKernelArg::arg(
+                    cudarc::driver::PushKernelArg::arg(
+                        cudarc::driver::PushKernelArg::arg(
+                            stream
+                                .launch_builder(&self.lib.sp3_bsr2x2_spmv_dot_alpha_f64)
+                                .arg(&nc_i)
+                                .arg(bsr_dev.rp)
+                                .arg(bsr_dev.ci)
+                                .arg(bsr_dev.vals)
+                                .arg(&ws.p),
+                            &mut ws.d_scalars,
+                        ),
+                        &mut ws.ap,
+                    ),
+                    &mut ws.part,
+                ),
+                &mut ws.ticket,
+            )
+            .launch(cfg_red)
+            .map_err(|e| SolverErr::InvalidInput(format!("spmv_dot_alpha launch: {e:?}")))?;
+
+            cudarc::driver::PushKernelArg::arg(
+                cudarc::driver::PushKernelArg::arg(
+                    cudarc::driver::PushKernelArg::arg(
+                        cudarc::driver::PushKernelArg::arg(
+                            cudarc::driver::PushKernelArg::arg(
+                                cudarc::driver::PushKernelArg::arg(
+                                    stream
+                                        .launch_builder(
+                                            &self.lib.sp3_pcg_xr_precond_dots_beta_f32_f64,
+                                        )
+                                        .arg(&nc_i)
+                                        .arg(&devtol_i)
+                                        .arg(&tsq)
+                                        .arg(bsr_dev.inv_f32)
+                                        .arg(&ws.p)
+                                        .arg(&ws.ap),
+                                    &mut ws.d_scalars,
+                                ),
+                                &mut ws.x,
+                            ),
+                            &mut ws.r,
+                        ),
+                        &mut ws.z,
+                    ),
+                    &mut ws.part,
+                ),
+                &mut ws.ticket,
+            )
+            .launch(cfg_red)
+            .map_err(|e| SolverErr::InvalidInput(format!("xr_precond_dots_beta launch: {e:?}")))?;
+
+            cudarc::driver::PushKernelArg::arg(
+                stream
+                    .launch_builder(&self.lib.sp3_pcg_update_p_dev_f64)
+                    .arg(&ndof_i)
+                    .arg(&ws.d_scalars)
+                    .arg(&ws.z),
+                &mut ws.p,
+            )
+            .launch(cfg_vec)
+            .map_err(|e| SolverErr::InvalidInput(format!("update_p_dev launch: {e:?}")))?;
+        }
+        Ok(())
+    }
+
     fn launch_pcg_batch_step_inner(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1510,6 +1648,9 @@ impl<'a> GpuSp3Solver<'a> {
         bsr_dev: &DevGroupBsrRef<'_>,
         ws: &mut GpuGroupPcgWorkspace,
     ) -> Result<(), SolverErr> {
+        if gpu_pcg_fused_enabled() {
+            return self.launch_pcg_fused_step(stream, n_cells, grid_red, thresh_sq, bsr_dev, ws);
+        }
         let ndof = n_cells * 2;
         let nc_i = i32::try_from(n_cells)
             .map_err(|_| SolverErr::InvalidInput("pcg step n_cells".to_owned()))?;
@@ -1759,6 +1900,7 @@ impl<'a> GpuSp3Solver<'a> {
             .memcpy_dtod(&ws.z, &mut ws.p)
             .map_err(|e| SolverErr::InvalidInput(format!("pcg dtod p: {e:?}")))?;
 
+        Self::reset_pcg_ticket(stream, ws)?;
         let mut batch_start = 0_usize;
         let mut active_iters = 0_usize;
         while batch_start < max_iters {
@@ -1845,6 +1987,7 @@ impl<'a> GpuSp3Solver<'a> {
         let grid_red =
             self.launch_init_res_precond_tol_async(stream, n_cells, !warm_init, tol, &bsr_dev, ws)?;
 
+        Self::reset_pcg_ticket(stream, ws)?;
         let mut batch_start = 0_usize;
         let mut step_len = if warm_init { 3_usize } else { PCG_BATCH_ITERS };
         let mut active_iters = 0_usize;

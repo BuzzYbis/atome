@@ -98,6 +98,12 @@ pub struct GpuKernelLibrary {
     pub sp3_pcg_init_scalars_tol_f64: cudarc::driver::CudaFunction,
     /// Reduces `<r,r>`/`<r,z>` against device-stored `scalars[2]` tolerance without host scalars.
     pub sp3_pcg_finalize_beta_devtol_f64: cudarc::driver::CudaFunction,
+    /// `sp3_bsr2x2_spmv_and_dot_dev_f64` and `sp3_pcg_finalize_alpha_f64` in one launch: the last
+    /// block to finish reduces the `<p, A p>` partials (same order, bit for bit).
+    pub sp3_bsr2x2_spmv_dot_alpha_f64: cudarc::driver::CudaFunction,
+    /// `sp3_pcg_xr_precond_dots_dev_f32_f64` and `sp3_pcg_finalize_beta(_devtol)_f64` in one
+    /// launch: the last block to finish reduces the `<r,r>`/`<r,z>` partials (bit for bit).
+    pub sp3_pcg_xr_precond_dots_beta_f32_f64: cudarc::driver::CudaFunction,
     /// Core-wide 117,493-pin power reconstruction kernel.
     pub sp3_reconstruct_pins_f64: cudarc::driver::CudaFunction,
     /// Chunked batched `CRAM-16` `IPF` depletion kernel.
@@ -240,6 +246,11 @@ impl GpuKernelLibrary {
             sp3_pcg_init_res_precond_f32_f64: load_fn(&m_sp3, "sp3_pcg_init_res_precond_f32_f64")?,
             sp3_pcg_init_scalars_tol_f64: load_fn(&m_sp3, "sp3_pcg_init_scalars_tol_f64")?,
             sp3_pcg_finalize_beta_devtol_f64: load_fn(&m_sp3, "sp3_pcg_finalize_beta_devtol_f64")?,
+            sp3_bsr2x2_spmv_dot_alpha_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_dot_alpha_f64")?,
+            sp3_pcg_xr_precond_dots_beta_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_xr_precond_dots_beta_f32_f64",
+            )?,
             sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
             subchannel_axial_march_block_f64: load_fn(&m_sub, "subchannel_axial_march_block_f64")?,

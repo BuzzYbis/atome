@@ -1002,13 +1002,29 @@ fn run_tier2b_full_core_th(
     Ok(agg)
 }
 
+/// Plot label of a GPU: its name without the vendor prefix or edition suffix, then the
+/// architecture (`RTX PRO 6000 Blackwell (sm_120)`), short enough for the 760 px chart titles.
+fn gpu_plot_tag(model: &str, arch: &str) -> String {
+    let name = model.trim();
+    let name = name.strip_prefix("NVIDIA ").unwrap_or(name);
+    let name = [
+        " Max-Q Workstation Edition",
+        " Workstation Edition",
+        " Server Edition",
+    ]
+    .iter()
+    .find_map(|suffix| name.strip_suffix(suffix))
+    .unwrap_or(name);
+    format!("{name} ({arch})")
+}
+
 fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Result<(), String> {
     let (pts, vpc, cv) = viz
         .graph
         .export_viz_polygons_cm()
         .map_err(|e| format!("m8b viz polys: {e:?}"))?;
     let sub_subtitle = format!(
-        "Tier 2b GPU ({gpu_tag}): SA #{} (q={}, r={}), 546-Subchannel MOX Outlet Na",
+        "Tier 2b on {gpu_tag}: SA #{} (q={}, r={}), 546-subchannel MOX outlet Na",
         viz.sa_index, viz.q, viz.r
     );
     write_polygon_heatmap_svg(
@@ -1031,7 +1047,7 @@ fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Resu
     .map_err(|e| format!("m8b subchannel svg: {e}"))?;
 
     let pin_title = format!(
-        "GPU Tier 2b Clad-Limiting MOX Pin #{} — SA #{} (q={}, r={}) ({gpu_tag})",
+        "Clad-Limiting Pin #{}, SA #{} (q={}, r={}) — {gpu_tag}",
         viz.pin_index, viz.sa_index, viz.q, viz.r
     );
     write_multi_line_chart_svg(
@@ -1138,7 +1154,13 @@ struct Spx33gScaleMetrics {
     wall_s: f64,
     cmfd_wall_s: f64,
     fine_wall_s: f64,
+    /// Host <-> device bytes over the solve wall (`PCIe` traffic; lower is better).
     bw_gbps: f64,
+    /// Analytical device memory traffic of the fine sweeps over their wall time (`None` off the
+    /// resident path).
+    kernel_bw_gbps: Option<f64>,
+    /// That device traffic `[GiB]`.
+    device_gib: Option<f64>,
     vram_mib: f64,
     bytes_moved: usize,
     host_setup_s: f64,
@@ -1223,6 +1245,13 @@ fn run_spx_33g_tier2b_scale_bench(
         .map_or(0.0, |(free, total)| {
             usize_to_f64(total.saturating_sub(free)) / (1024.0 * 1024.0)
         });
+    let resident = ctx
+        .sp3_cache
+        .last_resident_stats()
+        .filter(|st| st.sweep_ns > 0 && st.device_bytes > 0);
+    let kernel_bw_gbps = resident
+        .map(|st| usize_to_f64(st.device_bytes) / 1.0e9 / (u64_to_f64(st.sweep_ns) * 1.0e-9));
+    let device_gib = resident.map(|st| usize_to_f64(st.device_bytes) / f64::from(1_u32 << 30));
     ctx.sp3_cache.clear();
     let bw_gbps = (usize_to_f64(bytes_moved) / 1.0e9) / wall_s;
     drop(op);
@@ -1241,6 +1270,8 @@ fn run_spx_33g_tier2b_scale_bench(
         cmfd_wall_s,
         fine_wall_s,
         bw_gbps,
+        kernel_bw_gbps,
+        device_gib,
         vram_mib,
         bytes_moved,
         host_setup_s,
@@ -1304,7 +1335,30 @@ fn build_m8b_summary_rows(
         ("spx33g_wall_s", format!("{:.4}", spx33g.wall_s)),
         ("spx33g_cmfd_wall_s", format!("{:.4}", spx33g.cmfd_wall_s)),
         ("spx33g_fine_wall_s", format!("{:.4}", spx33g.fine_wall_s)),
+        // `spx33g_bw_gbps` and `gddr_bw_gbps` are host <-> device (PCIe) traffic over the wall
+        // time, kept under their old names for the report; `*_pcie_*` name them correctly and
+        // `*kernel*_bw_gbps` is the device memory throughput of the fine sweeps.
         ("spx33g_bw_gbps", format!("{:.2}", spx33g.bw_gbps)),
+        ("spx33g_pcie_gbps", format!("{:.3}", spx33g.bw_gbps)),
+        (
+            "spx33g_pcie_mib",
+            format!(
+                "{:.1}",
+                usize_to_f64(spx33g.bytes_moved) / (1024.0 * 1024.0)
+            ),
+        ),
+        (
+            "spx33g_kernel_bw_gbps",
+            spx33g
+                .kernel_bw_gbps
+                .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.1}")),
+        ),
+        (
+            "spx33g_device_gib",
+            spx33g
+                .device_gib
+                .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}")),
+        ),
         ("spx33g_vram_mib", format!("{:.2}", spx33g.vram_mib)),
         ("cram_zones", cram_zones.to_string()),
         ("cram_chunks", cram_chunks.to_string()),
@@ -1337,6 +1391,13 @@ fn build_m8b_summary_rows(
         ("ptx_cache_misses", times.ptx_cache_misses.to_string()),
         ("peak_vram_mib", format!("{:.2}", sample.peak_vram_mib)),
         ("gddr_bw_gbps", format!("{:.2}", sample.gddr_bw_gbps)),
+        ("pcie_bw_gbps", format!("{:.3}", sample.gddr_bw_gbps)),
+        (
+            "kernel_mem_bw_gbps",
+            spx33g
+                .kernel_bw_gbps
+                .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.1}")),
+        ),
         (
             "wall_time_s",
             format!("{:.4}", times.total_dur.as_secs_f64()),
@@ -1593,7 +1654,7 @@ pub(crate) fn run_m8b_bench_with_backend(
     );
     write_m8b_summary_csv(&out_dir.join("m8b_summary.csv"), &rows)?;
     if let Some(viz) = &pass.th_m.viz {
-        let gpu_tag = format!("{} {}", sample.gpu_model, sample.gpu_arch);
+        let gpu_tag = gpu_plot_tag(&sample.gpu_model, &sample.gpu_arch);
         write_m8b_svgs(out_dir, &gpu_tag, viz)?;
     }
     ComputeBackend::write_run_meta_with_sample(
@@ -1698,6 +1759,20 @@ mod tests {
         estimate_tier2b_th_vram_bytes, validate_embedded_kernels_metadata,
     };
     use atome_data::GpuBufferLayout;
+
+    #[test]
+    fn gpu_plot_tags_drop_vendor_and_edition() {
+        assert_eq!(
+            super::gpu_plot_tag("NVIDIA RTX PRO 6000 Blackwell Server Edition", "sm_120"),
+            "RTX PRO 6000 Blackwell (sm_120)"
+        );
+        assert_eq!(
+            super::gpu_plot_tag("NVIDIA A100-SXM4-80GB", "sm_80"),
+            "A100-SXM4-80GB (sm_80)"
+        );
+        assert_eq!(super::gpu_plot_tag("NVIDIA L4", "sm_89"), "L4 (sm_89)");
+        assert_eq!(super::gpu_plot_tag("Tesla T4", "sm_75"), "Tesla T4 (sm_75)");
+    }
 
     #[test]
     fn cuda_feature_gate_preserves_sm120_and_vram_contract() {

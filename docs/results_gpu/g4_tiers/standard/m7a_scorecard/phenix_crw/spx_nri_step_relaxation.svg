@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
+  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="381.06" y="28" text-anchor="middle" font-size="21.6" font-weight="700">Superphénix Part II (-25 pcm NRI): Adaptive PCQM Macro-Step</text>
+    <line x1="248.23" y1="46.00" x2="248.23" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="248.23" y1="428.00" x2="248.23" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="248.23" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">5</text>
+    <line x1="411.48" y1="46.00" x2="411.48" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="411.48" y1="428.00" x2="411.48" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="411.48" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">10</text>
+    <line x1="574.74" y1="46.00" x2="574.74" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="574.74" y1="428.00" x2="574.74" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="574.74" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">15</text>
+    <line x1="738.00" y1="46.00" x2="738.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="738.00" y1="428.00" x2="738.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="738.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="85.00" y1="428.00" x2="738.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="428.00" x2="85.00" y2="428.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="428.00" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="85.00" y1="355.23" x2="738.00" y2="355.23" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="355.23" x2="85.00" y2="355.23" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="355.23" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
+    <line x1="85.00" y1="282.46" x2="738.00" y2="282.46" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="282.46" x2="85.00" y2="282.46" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="282.46" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">200</text>
+    <line x1="85.00" y1="209.69" x2="738.00" y2="209.69" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="209.69" x2="85.00" y2="209.69" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="209.69" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">300</text>
+    <line x1="85.00" y1="136.92" x2="738.00" y2="136.92" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="136.92" x2="85.00" y2="136.92" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="136.92" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">400</text>
+    <line x1="85.00" y1="64.16" x2="738.00" y2="64.16" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="64.16" x2="85.00" y2="64.16" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="64.16" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">500</text>
+    <polygon points="85.00,428.00 85.00,427.27 85.04,427.02 85.10,426.67 85.18,426.21 85.29,425.58 85.44,424.74 85.64,423.59 85.90,422.05 86.26,419.97 86.75,417.16 87.41,413.37 88.29,408.25 89.49,401.33 91.10,392.00 93.28,379.40 96.23,362.39 100.20,339.43 105.57,308.43 112.81,266.58 122.59,210.09 135.79,133.81 152.11,64.16 168.44,64.16 184.77,64.16 201.09,64.16 217.42,64.16 233.74,64.16 250.07,64.16 266.40,64.16 282.72,64.16 299.05,64.16 315.37,64.16 331.70,64.16 348.02,64.16 364.35,64.16 380.68,64.16 397.00,64.16 413.33,64.16 429.65,64.16 445.98,64.16 462.31,64.16 478.63,64.16 494.96,64.16 511.28,64.16 527.61,64.16 543.93,64.16 560.26,64.16 576.59,64.16 592.91,64.16 609.24,64.16 625.56,64.16 641.89,64.16 658.22,64.16 674.54,64.16 690.87,64.16 707.19,64.16 723.52,64.16 738.00,105.26 738.00,428.00" fill="#1d4ed8" fill-opacity="0.09" stroke="none"/>
+    <polyline points="85.00,427.27 85.04,427.02 85.10,426.67 85.18,426.21 85.29,425.58 85.44,424.74 85.64,423.59 85.90,422.05 86.26,419.97 86.75,417.16 87.41,413.37 88.29,408.25 89.49,401.33 91.10,392.00 93.28,379.40 96.23,362.39 100.20,339.43 105.57,308.43 112.81,266.58 122.59,210.09 135.79,133.81 152.11,64.16 168.44,64.16 184.77,64.16 201.09,64.16 217.42,64.16 233.74,64.16 250.07,64.16 266.40,64.16 282.72,64.16 299.05,64.16 315.37,64.16 331.70,64.16 348.02,64.16 364.35,64.16 380.68,64.16 397.00,64.16 413.33,64.16 429.65,64.16 445.98,64.16 462.31,64.16 478.63,64.16 494.96,64.16 511.28,64.16 527.61,64.16 543.93,64.16 560.26,64.16 576.59,64.16 592.91,64.16 609.24,64.16 625.56,64.16 641.89,64.16 658.22,64.16 674.54,64.16 690.87,64.16 707.19,64.16 723.52,64.16 738.00,105.26" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="85.00" y="46.00" width="653.00" height="382.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <text x="411.50" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Time [s]</text>
+    <text x="26.54" y="237.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.54 237.00)">Macro Step Δt<tspan font-size="13.3" baseline-shift="sub">shape</tspan> [ms]</text>
+  </g>
+</svg>

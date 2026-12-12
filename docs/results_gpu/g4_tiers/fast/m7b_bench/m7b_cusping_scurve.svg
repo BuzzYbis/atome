@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 518" width="760" height="518">
+  <rect x="0" y="0" width="760" height="518" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="381.71" y="28" text-anchor="middle" font-size="17.9" font-weight="700">21-SCP Rod-Cusping Mitigation: Bilinear AxialRodWeights vs Stair-Stepped</text>
+    <line x1="101.00" y1="114.00" x2="101.00" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="101.00" y1="456.00" x2="101.00" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="101.00" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="227.40" y1="114.00" x2="227.40" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="227.40" y1="456.00" x2="227.40" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="227.40" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="353.80" y1="114.00" x2="353.80" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="353.80" y1="456.00" x2="353.80" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="353.80" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">40</text>
+    <line x1="480.20" y1="114.00" x2="480.20" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="480.20" y1="456.00" x2="480.20" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="480.20" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">60</text>
+    <line x1="606.60" y1="114.00" x2="606.60" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="606.60" y1="456.00" x2="606.60" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="606.60" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">80</text>
+    <line x1="733.00" y1="114.00" x2="733.00" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="733.00" y1="456.00" x2="733.00" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="733.00" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
+    <line x1="101.00" y1="415.24" x2="733.00" y2="415.24" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="415.24" x2="101.00" y2="415.24" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="415.24" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-2500</text>
+    <line x1="101.00" y1="358.10" x2="733.00" y2="358.10" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="358.10" x2="101.00" y2="358.10" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="358.10" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-2000</text>
+    <line x1="101.00" y1="300.96" x2="733.00" y2="300.96" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="300.96" x2="101.00" y2="300.96" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="300.96" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-1500</text>
+    <line x1="101.00" y1="243.82" x2="733.00" y2="243.82" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="243.82" x2="101.00" y2="243.82" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="243.82" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-1000</text>
+    <line x1="101.00" y1="186.68" x2="733.00" y2="186.68" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="186.68" x2="101.00" y2="186.68" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="186.68" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-500</text>
+    <line x1="101.00" y1="129.55" x2="733.00" y2="129.55" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="95.00" y1="129.55" x2="101.00" y2="129.55" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="89.00" y="129.55" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <polyline points="101.00,129.55 259.00,186.11 417.00,288.38 575.00,389.82 733.00,440.45" fill="none" stroke="#dc2626" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10,6"/>
+    <polyline points="101.00,129.55 259.00,186.11 417.00,288.38 575.00,389.82 733.00,440.45" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="101.00" y="114.00" width="632.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <circle cx="101.00" cy="129.55" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="259.00" cy="186.11" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="417.00" cy="288.38" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="575.00" cy="389.82" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="733.00" cy="440.45" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <rect x="101.00" y="40.00" width="632.00" height="64.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <line x1="262.30" y1="58.00" x2="288.30" y2="58.00" stroke="#dc2626" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="6,4"/>
+    <text x="296.30" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Stair-Stepped Layer Snapping</text>
+    <line x1="208.64" y1="86.00" x2="234.64" y2="86.00" stroke="#1d4ed8" stroke-width="3"/>
+    <circle cx="221.64" cy="86.00" r="3.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.1"/>
+    <text x="242.64" y="86.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Bilinear Flux-Weighted (AxialRodWeights)</text>
+    <text x="417.00" y="505.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">21-SCP Bank Insertion [%]</text>
+    <text x="26.32" y="285.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.32 285.00)">Δρ [pcm]</text>
+  </g>
+</svg>

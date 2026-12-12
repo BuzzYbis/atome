@@ -912,3 +912,214 @@ extern "C" __global__ void sp3_pcg_finalize_beta_devtol_f64(
         }
     }
 }
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
+        && \pointer(vals, 4 * row_ptr[n_cells], read) && \pointer(x, 2 * n_cells, read)
+        && \pointer(scalars, 8, write) && \pointer(y, 2 * n_cells, write)
+        && \pointer(block_partials, gridDim.x, write) && \pointer(ticket, 1, write) && *ticket == 0;
+  ensures scalars[7] != 0.0 on entry ==> no writes;
+  ensures sp3_bsr2x2_spmv_and_dot_dev_f64 followed by sp3_pcg_finalize_alpha_f64(gridDim.x), bit for
+      bit: the last block to finish reduces the block partials in the same order and tree, and
+      resets *ticket to 0;
+@*/
+extern "C" __global__ void sp3_bsr2x2_spmv_dot_alpha_f64(
+    int n_cells,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const double* __restrict__ vals,
+    const double* __restrict__ x,
+    double* __restrict__ scalars,
+    double* __restrict__ y,
+    double* __restrict__ block_partials,
+    int* __restrict__ ticket) {
+    if (scalars[7] != 0.0) {
+        return;
+    }
+    __shared__ double sdata[256];
+    __shared__ int s_last;
+    int tid = static_cast<int>(threadIdx.x);
+    int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    int stride = static_cast<int>(gridDim.x * blockDim.x);
+    double local_dot = 0.0;
+    for (int i = idx; i < n_cells; i += stride) {
+        int start = row_ptr[i];
+        int end = row_ptr[i + 1];
+        double s0 = 0.0;
+        double s1 = 0.0;
+        for (int k = start; k < end; ++k) {
+            int col = col_idx[k];
+            const double* b = vals + static_cast<long long>(k) * 4;
+            double x0 = x[2 * col];
+            double x1 = x[2 * col + 1];
+            s0 += b[0] * x0 + b[1] * x1;
+            s1 += b[2] * x0 + b[3] * x1;
+        }
+        y[2 * i] = s0;
+        y[2 * i + 1] = s1;
+        local_dot += x[2 * i] * s0 + x[2 * i + 1] * s1;
+    }
+    sdata[tid] = local_dot;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        block_partials[blockIdx.x] = sdata[0];
+        __threadfence();
+        s_last = (atomicAdd(ticket, 1) == static_cast<int>(gridDim.x) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (s_last == 0) {
+        return;
+    }
+    __threadfence();
+    int n_blocks = static_cast<int>(gridDim.x);
+    double local_sum = 0.0;
+    for (int i = tid; i < n_blocks; i += 256) {
+        local_sum += __ldcg(block_partials + i);
+    }
+    sdata[tid] = local_sum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double pap = sdata[0];
+        scalars[3] = pap;
+        if (dev_is_finite(pap) && pap > 0.0) {
+            scalars[4] = scalars[1] / pap;
+            scalars[6] += 1.0;
+        } else {
+            scalars[4] = 0.0;
+            scalars[7] = 1.0;
+        }
+        *ticket = 0;
+    }
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(diag_inv_f32, 4 * n_cells, read)
+        && \pointer(p, 2 * n_cells, read) && \pointer(ap, 2 * n_cells, read)
+        && \pointer(scalars, 8, write)
+        && \pointer(x, 2 * n_cells, write) && \pointer(r, 2 * n_cells, write)
+        && \pointer(z, 2 * n_cells, write) && \pointer(block_partials_rr_rz, 2 * gridDim.x, write)
+        && \pointer(ticket, 1, write) && *ticket == 0;
+  ensures scalars[7] != 0.0 on entry ==> no writes;
+  ensures sp3_pcg_xr_precond_dots_dev_f32_f64 followed by sp3_pcg_finalize_beta_devtol_f64
+      (devtol != 0) or sp3_pcg_finalize_beta_f64(thresh_sq) (devtol == 0) over gridDim.x blocks,
+      bit for bit: the last block to finish reduces the block partials in the same order and
+      tree, and resets *ticket to 0;
+@*/
+extern "C" __global__ void sp3_pcg_xr_precond_dots_beta_f32_f64(
+    int n_cells,
+    int devtol,
+    double thresh_sq,
+    const float* __restrict__ diag_inv_f32,
+    const double* __restrict__ p,
+    const double* __restrict__ ap,
+    double* __restrict__ scalars,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ block_partials_rr_rz,
+    int* __restrict__ ticket) {
+    if (scalars[7] != 0.0) {
+        return;
+    }
+    double alpha = scalars[4];
+    __shared__ double s_rr[256];
+    __shared__ double s_rz[256];
+    __shared__ int s_last;
+    int tid = static_cast<int>(threadIdx.x);
+    int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    int stride = static_cast<int>(gridDim.x * blockDim.x);
+    double local_rr = 0.0;
+    double local_rz = 0.0;
+    for (int i = idx; i < n_cells; i += stride) {
+        double p0 = p[2 * i];
+        double p1 = p[2 * i + 1];
+        x[2 * i] += alpha * p0;
+        x[2 * i + 1] += alpha * p1;
+        double r0 = r[2 * i] - alpha * ap[2 * i];
+        double r1 = r[2 * i + 1] - alpha * ap[2 * i + 1];
+        r[2 * i] = r0;
+        r[2 * i + 1] = r1;
+
+        long long off = static_cast<long long>(i) * 4;
+        double a00 = static_cast<double>(diag_inv_f32[off]);
+        double a01 = static_cast<double>(diag_inv_f32[off + 1]);
+        double a10 = static_cast<double>(diag_inv_f32[off + 2]);
+        double a11 = static_cast<double>(diag_inv_f32[off + 3]);
+        double z0 = a00 * r0 + a01 * r1;
+        double z1 = a10 * r0 + a11 * r1;
+        z[2 * i] = z0;
+        z[2 * i + 1] = z1;
+        local_rr += r0 * r0 + r1 * r1;
+        local_rz += r0 * z0 + r1 * z1;
+    }
+    s_rr[tid] = local_rr;
+    s_rz[tid] = local_rz;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_rr[tid] += s_rr[tid + s];
+            s_rz[tid] += s_rz[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        block_partials_rr_rz[blockIdx.x] = s_rr[0];
+        block_partials_rr_rz[gridDim.x + blockIdx.x] = s_rz[0];
+        __threadfence();
+        s_last = (atomicAdd(ticket, 1) == static_cast<int>(gridDim.x) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (s_last == 0) {
+        return;
+    }
+    __threadfence();
+    int n_blocks = static_cast<int>(gridDim.x);
+    double sum_rr = 0.0;
+    double sum_rz = 0.0;
+    for (int i = tid; i < n_blocks; i += 256) {
+        sum_rr += __ldcg(block_partials_rr_rz + i);
+        sum_rz += __ldcg(block_partials_rr_rz + n_blocks + i);
+    }
+    s_rr[tid] = sum_rr;
+    s_rz[tid] = sum_rz;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_rr[tid] += s_rr[tid + s];
+            s_rz[tid] += s_rz[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double rr = s_rr[0];
+        double rz_new = s_rz[0];
+        double rz_prev = scalars[1];
+        double tsq = (devtol != 0) ? scalars[2] : thresh_sq;
+        scalars[0] = rr;
+        if (rr <= tsq || !dev_is_finite(rz_new) || rz_prev == 0.0) {
+            scalars[5] = 0.0;
+            scalars[7] = 1.0;
+        } else {
+            scalars[5] = rz_new / rz_prev;
+            if (devtol == 0) {
+                scalars[2] = rz_prev;
+            }
+            scalars[1] = rz_new;
+        }
+        *ticket = 0;
+    }
+}

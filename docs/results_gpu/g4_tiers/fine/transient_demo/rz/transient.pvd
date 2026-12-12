@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<VTKFile type="Collection" version="0.1" byte_order="LittleEndian">
+  <Collection>
+    <DataSet timestep="0.000000000000e0" group="" part="0" file="step_0000.vtu"/>
+    <DataSet timestep="1.001000578820e-3" group="" part="0" file="step_0001.vtu"/>
+    <DataSet timestep="2.003476468326e-3" group="" part="0" file="step_0002.vtu"/>
+    <DataSet timestep="3.003476468326e-3" group="" part="0" file="step_0003.vtu"/>
+    <DataSet timestep="4.003476468326e-3" group="" part="0" file="step_0004.vtu"/>
+    <DataSet timestep="5.003476468326e-3" group="" part="0" file="step_0005.vtu"/>
+    <DataSet timestep="6.003476468326e-3" group="" part="0" file="step_0006.vtu"/>
+    <DataSet timestep="7.003476468326e-3" group="" part="0" file="step_0007.vtu"/>
+    <DataSet timestep="8.003476468326e-3" group="" part="0" file="step_0008.vtu"/>
+    <DataSet timestep="9.003476468326e-3" group="" part="0" file="step_0009.vtu"/>
+    <DataSet timestep="1.000347646833e-2" group="" part="0" file="step_0010.vtu"/>
+    <DataSet timestep="1.100347646833e-2" group="" part="0" file="step_0011.vtu"/>
+    <DataSet timestep="1.200000000000e-2" group="" part="0" file="step_0012.vtu"/>
+  </Collection>
+</VTKFile>

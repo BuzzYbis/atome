@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 518" width="760" height="518">
+  <rect x="0" y="0" width="760" height="518" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="380.00" y="28" text-anchor="middle" font-size="16.0" font-weight="700">GPU Tier 2b Clad-Limiting MOX Pin #228 — SA #327 (q=-4, r=2) (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)</text>
+    <line x1="251.36" y1="114.00" x2="251.36" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="251.36" y1="456.00" x2="251.36" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="251.36" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">50</text>
+    <line x1="417.00" y1="114.00" x2="417.00" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="417.00" y1="456.00" x2="417.00" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="417.00" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
+    <line x1="582.64" y1="114.00" x2="582.64" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="582.64" y1="456.00" x2="582.64" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="582.64" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">150</text>
+    <line x1="94.00" y1="387.30" x2="740.00" y2="387.30" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="88.00" y1="387.30" x2="94.00" y2="387.30" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="82.00" y="387.30" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1000</text>
+    <line x1="94.00" y1="307.21" x2="740.00" y2="307.21" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="88.00" y1="307.21" x2="94.00" y2="307.21" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="82.00" y="307.21" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1500</text>
+    <line x1="94.00" y1="227.12" x2="740.00" y2="227.12" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="88.00" y1="227.12" x2="94.00" y2="227.12" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="82.00" y="227.12" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">2000</text>
+    <line x1="94.00" y1="147.03" x2="740.00" y2="147.03" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="88.00" y1="147.03" x2="94.00" y2="147.03" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="82.00" y="147.03" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">2500</text>
+    <polyline points="94.00,440.45 110.56,440.45 127.13,440.45 143.69,440.45 160.26,435.11 176.82,433.28 193.38,431.04 209.95,428.23 226.51,424.63 243.08,419.88 259.64,298.01 276.21,266.10 292.77,236.42 309.33,210.04 325.90,187.56 342.46,169.08 359.03,154.43 375.59,143.34 392.15,135.61 408.72,131.04 425.28,129.55 441.85,131.06 458.41,135.61 474.97,143.26 491.54,154.14 508.10,168.42 524.67,186.29 541.23,207.90 557.79,233.20 574.36,261.90 590.92,383.13 607.49,387.82 624.05,391.35 640.62,394.10 657.18,396.30 673.74,398.09 690.31,403.41 706.87,403.44 723.44,403.48 740.00,403.52" fill="none" stroke="#dc2626" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="94.00,440.45 110.56,440.45 127.13,440.45 143.69,440.45 160.26,436.54 176.82,435.19 193.38,433.55 209.95,431.50 226.51,428.89 243.08,425.47 259.64,346.23 276.21,326.36 292.77,307.58 309.33,290.30 325.90,274.91 342.46,261.70 359.03,250.76 375.59,242.14 392.15,235.82 408.72,231.78 425.28,230.00 441.85,230.45 458.41,233.14 474.97,238.06 491.54,245.23 508.10,254.65 524.67,266.29 541.23,280.05 557.79,295.76 574.36,313.23 590.92,389.69 607.49,392.80 624.05,395.17 640.62,397.02 657.18,398.51 673.74,399.73 690.31,403.41 706.87,403.44 723.44,403.48 740.00,403.52" fill="none" stroke="#ea580c" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="94.00,440.45 110.56,440.45 127.13,440.45 143.69,440.45 160.26,440.15 176.82,439.99 193.38,439.80 209.95,439.55 226.51,439.24 243.08,438.84 259.64,433.32 276.21,431.11 292.77,428.81 309.33,426.45 325.90,424.04 342.46,421.61 359.03,419.18 375.59,416.79 392.15,414.46 408.72,412.21 425.28,410.07 441.85,408.07 458.41,406.22 474.97,404.55 491.54,403.08 508.10,401.82 524.67,400.79 541.23,400.01 557.79,399.48 574.36,399.23 590.92,402.91 607.49,402.97 624.05,403.01 640.62,403.06 657.18,403.11 673.74,403.16 690.31,403.41 706.87,403.44 723.44,403.48 740.00,403.52" fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="94.00,440.45 110.56,440.45 127.13,440.45 143.69,440.45 160.26,440.35 176.82,440.27 193.38,440.16 209.95,440.02 226.51,439.84 243.08,439.60 259.64,437.65 276.21,436.14 292.77,434.47 309.33,432.65 325.90,430.69 342.46,428.63 359.03,426.49 375.59,424.28 392.15,422.05 408.72,419.81 425.28,417.59 441.85,415.43 458.41,413.34 474.97,411.35 491.54,409.49 508.10,407.78 524.67,406.24 541.23,404.89 557.79,403.75 574.36,402.83 590.92,403.54 607.49,403.45 624.05,403.39 640.62,403.35 657.18,403.33 673.74,403.33 690.31,403.41 706.87,403.44 723.44,403.48 740.00,403.52" fill="none" stroke="#0891b2" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="94.00,440.45 110.56,440.45 127.13,440.45 143.69,440.45 160.26,440.40 176.82,440.33 193.38,440.24 209.95,440.12 226.51,439.97 243.08,439.77 259.64,438.64 276.21,437.31 292.77,435.80 309.33,434.13 325.90,432.31 342.46,430.36 359.03,428.32 375.59,426.19 392.15,424.02 408.72,421.82 425.28,419.61 441.85,417.43 458.41,415.31 474.97,413.26 491.54,411.31 508.10,409.50 524.67,407.83 541.23,406.32 557.79,405.01 574.36,403.90 590.92,403.73 607.49,403.60 624.05,403.50 640.62,403.44 657.18,403.40 673.74,403.37 690.31,403.41 706.87,403.44 723.44,403.48 740.00,403.52" fill="none" stroke="#059669" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="94.00" y="114.00" width="646.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <rect x="94.00" y="40.00" width="646.00" height="64.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <line x1="121.19" y1="58.00" x2="147.19" y2="58.00" stroke="#dc2626" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="155.19" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Peak Fuel T<tspan font-size="12.2" baseline-shift="sub">f,max</tspan></text>
+    <line x1="326.19" y1="58.00" x2="352.19" y2="58.00" stroke="#ea580c" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="360.19" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Vol-Avg Fuel T<tspan font-size="12.2" baseline-shift="sub">f,avg</tspan></text>
+    <line x1="555.08" y1="58.00" x2="581.08" y2="58.00" stroke="#2563eb" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="589.08" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Inner Clad T<tspan font-size="12.2" baseline-shift="sub">ci</tspan></text>
+    <line x1="218.68" y1="86.00" x2="244.68" y2="86.00" stroke="#0891b2" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="252.68" y="86.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Outer Clad T<tspan font-size="12.2" baseline-shift="sub">co</tspan></text>
+    <line x1="407.92" y1="86.00" x2="433.92" y2="86.00" stroke="#059669" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="441.92" y="86.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Adjacent Na T<tspan font-size="12.2" baseline-shift="sub">Na,adj</tspan></text>
+    <text x="417.00" y="505.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Axial Height z [cm]</text>
+    <text x="26.06" y="285.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.06 285.00)">Temperature T [K]</text>
+  </g>
+</svg>

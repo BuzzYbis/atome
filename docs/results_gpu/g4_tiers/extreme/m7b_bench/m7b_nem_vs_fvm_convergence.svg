@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 574" width="760" height="574">
+  <rect x="0" y="0" width="760" height="574" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="380.65" y="28" text-anchor="middle" font-size="20.2" font-weight="700">7-Hex Tri(1) SP<tspan font-size="14.5" baseline-shift="sub">3</tspan>: Trigonal-Z NEM vs FVM Proportional Refinement</text>
+    <line x1="186.33" y1="170.00" x2="186.33" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="186.33" y1="512.00" x2="186.33" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="186.33" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">10</text>
+    <line x1="324.25" y1="170.00" x2="324.25" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="324.25" y1="512.00" x2="324.25" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="324.25" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">15</text>
+    <line x1="462.17" y1="170.00" x2="462.17" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="462.17" y1="512.00" x2="462.17" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="462.17" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="600.08" y1="170.00" x2="600.08" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="600.08" y1="512.00" x2="600.08" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="600.08" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">25</text>
+    <line x1="738.00" y1="170.00" x2="738.00" y2="512.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="738.00" y1="512.00" x2="738.00" y2="518.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="738.00" y="535.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">30</text>
+    <line x1="76.00" y1="467.91" x2="738.00" y2="467.91" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="467.91" x2="76.00" y2="467.91" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="467.91" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-2</text>
+    <line x1="76.00" y1="413.37" x2="738.00" y2="413.37" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="413.37" x2="76.00" y2="413.37" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="413.37" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-1</text>
+    <line x1="76.00" y1="358.83" x2="738.00" y2="358.83" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="358.83" x2="76.00" y2="358.83" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="358.83" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="76.00" y1="304.28" x2="738.00" y2="304.28" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="304.28" x2="76.00" y2="304.28" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="304.28" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1</text>
+    <line x1="76.00" y1="249.74" x2="738.00" y2="249.74" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="249.74" x2="76.00" y2="249.74" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="249.74" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">2</text>
+    <line x1="76.00" y1="195.19" x2="738.00" y2="195.19" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="70.00" y1="195.19" x2="76.00" y2="195.19" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="64.00" y="195.19" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">3</text>
+    <polyline points="76.00,219.56 241.50,257.50 407.00,270.63 572.50,288.96 738.00,296.56" fill="none" stroke="#dc2626" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10,6"/>
+    <polyline points="76.00,288.45 241.50,350.68 407.00,385.58 572.50,412.46 738.00,496.45" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="76.00,185.55 241.50,190.53 407.00,191.14 572.50,191.59 738.00,191.70" fill="none" stroke="#d97706" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10,6"/>
+    <polyline points="76.00,214.56 241.50,215.71 407.00,215.61 572.50,215.63 738.00,215.63" fill="none" stroke="#059669" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="76.00" y="170.00" width="662.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <circle cx="76.00" cy="288.45" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="241.50" cy="350.68" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="407.00" cy="385.58" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="572.50" cy="412.46" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="738.00" cy="496.45" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="76.00" cy="214.56" r="4.0" fill="#ffffff" stroke="#059669" stroke-width="2.2"/>
+    <circle cx="241.50" cy="215.71" r="4.0" fill="#ffffff" stroke="#059669" stroke-width="2.2"/>
+    <circle cx="407.00" cy="215.61" r="4.0" fill="#ffffff" stroke="#059669" stroke-width="2.2"/>
+    <circle cx="572.50" cy="215.63" r="4.0" fill="#ffffff" stroke="#059669" stroke-width="2.2"/>
+    <circle cx="738.00" cy="215.63" r="4.0" fill="#ffffff" stroke="#059669" stroke-width="2.2"/>
+    <rect x="76.00" y="40.00" width="662.00" height="120.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <line x1="246.60" y1="58.00" x2="272.60" y2="58.00" stroke="#dc2626" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="6,4"/>
+    <text x="280.60" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">FVM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (axial vs 180p Tri(1))</text>
+    <line x1="195.13" y1="86.00" x2="221.13" y2="86.00" stroke="#1d4ed8" stroke-width="3"/>
+    <circle cx="208.13" cy="86.00" r="3.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.1"/>
+    <text x="229.13" y="86.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Trigonal-Z NEM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (axial vs 180p Tri(1))</text>
+    <line x1="246.97" y1="114.00" x2="272.97" y2="114.00" stroke="#d97706" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="6,4"/>
+    <text x="280.97" y="114.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">FVM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (total vs 180p Tri(4))</text>
+    <line x1="195.49" y1="142.00" x2="221.49" y2="142.00" stroke="#059669" stroke-width="3"/>
+    <circle cx="208.49" cy="142.00" r="3.8" fill="#ffffff" stroke="#059669" stroke-width="2.1"/>
+    <text x="229.49" y="142.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Trigonal-Z NEM SP<tspan font-size="12.2" baseline-shift="sub">3</tspan> (total vs 180p Tri(4))</text>
+    <text x="407.00" y="561.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Active Axial Planes [-]</text>
+    <text x="26.00" y="341.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.00 341.00)">log<tspan font-size="13.3" baseline-shift="sub">10</tspan>(|Δk| [pcm])</text>
+  </g>
+</svg>

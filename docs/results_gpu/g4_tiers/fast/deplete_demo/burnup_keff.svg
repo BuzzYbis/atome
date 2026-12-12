@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
+  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="416.50" y="28" text-anchor="middle" font-size="22.0" font-weight="700">MOX + Blanket SFR Depletion k<tspan font-size="15.8" baseline-shift="sub">eff</tspan>(t)</text>
+    <line x1="100.00" y1="46.00" x2="100.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="100.00" y1="428.00" x2="100.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="100.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="205.50" y1="46.00" x2="205.50" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="205.50" y1="428.00" x2="205.50" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="205.50" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="311.00" y1="46.00" x2="311.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="311.00" y1="428.00" x2="311.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="311.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">40</text>
+    <line x1="416.50" y1="46.00" x2="416.50" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="416.50" y1="428.00" x2="416.50" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="416.50" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">60</text>
+    <line x1="522.00" y1="46.00" x2="522.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="522.00" y1="428.00" x2="522.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="522.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">80</text>
+    <line x1="627.50" y1="46.00" x2="627.50" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="627.50" y1="428.00" x2="627.50" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="627.50" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
+    <line x1="733.00" y1="46.00" x2="733.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="733.00" y1="428.00" x2="733.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="733.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">120</text>
+    <line x1="100.00" y1="403.67" x2="733.00" y2="403.67" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="94.00" y1="403.67" x2="100.00" y2="403.67" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="88.00" y="403.67" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.755</text>
+    <line x1="100.00" y1="346.40" x2="733.00" y2="346.40" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="94.00" y1="346.40" x2="100.00" y2="346.40" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="88.00" y="346.40" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.760</text>
+    <line x1="100.00" y1="289.13" x2="733.00" y2="289.13" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="94.00" y1="289.13" x2="100.00" y2="289.13" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="88.00" y="289.13" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.765</text>
+    <line x1="100.00" y1="231.86" x2="733.00" y2="231.86" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="94.00" y1="231.86" x2="100.00" y2="231.86" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="88.00" y="231.86" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.770</text>
+    <line x1="100.00" y1="174.59" x2="733.00" y2="174.59" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="94.00" y1="174.59" x2="100.00" y2="174.59" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="88.00" y="174.59" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.775</text>
+    <line x1="100.00" y1="117.32" x2="733.00" y2="117.32" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="94.00" y1="117.32" x2="100.00" y2="117.32" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="88.00" y="117.32" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.780</text>
+    <line x1="100.00" y1="60.05" x2="733.00" y2="60.05" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="94.00" y1="60.05" x2="100.00" y2="60.05" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="88.00" y="60.05" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.785</text>
+    <polygon points="100.00,428.00 100.00,63.36 258.25,152.36 416.50,239.93 574.75,326.03 733.00,410.64 733.00,428.00" fill="#1d4ed8" fill-opacity="0.09" stroke="none"/>
+    <polyline points="100.00,63.36 258.25,152.36 416.50,239.93 574.75,326.03 733.00,410.64" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="100.00" y="46.00" width="633.00" height="382.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <circle cx="100.00" cy="63.36" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="258.25" cy="152.36" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="416.50" cy="239.93" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="574.75" cy="326.03" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <circle cx="733.00" cy="410.64" r="4.0" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.2"/>
+    <text x="416.50" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Time [EFPD]</text>
+    <text x="26.85" y="237.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.85 237.00)">k<tspan font-size="13.3" baseline-shift="sub">eff</tspan></text>
+  </g>
+</svg>

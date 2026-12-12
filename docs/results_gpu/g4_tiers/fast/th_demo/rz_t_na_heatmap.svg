@@ -1,0 +1,149 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 540" width="760" height="540">
+  <defs>
+    <linearGradient id="cbgrad_rz" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0.00%" stop-color="#440154"/>
+      <stop offset="3.12%" stop-color="#460d60"/>
+      <stop offset="6.25%" stop-color="#48196b"/>
+      <stop offset="9.38%" stop-color="#472474"/>
+      <stop offset="12.50%" stop-color="#462f7c"/>
+      <stop offset="15.62%" stop-color="#433a82"/>
+      <stop offset="18.75%" stop-color="#404587"/>
+      <stop offset="21.88%" stop-color="#3c4f8a"/>
+      <stop offset="25.00%" stop-color="#38588c"/>
+      <stop offset="28.12%" stop-color="#34608d"/>
+      <stop offset="31.25%" stop-color="#30688e"/>
+      <stop offset="34.38%" stop-color="#2d718e"/>
+      <stop offset="37.50%" stop-color="#2a798e"/>
+      <stop offset="40.62%" stop-color="#26818e"/>
+      <stop offset="43.75%" stop-color="#24898d"/>
+      <stop offset="46.88%" stop-color="#21918d"/>
+      <stop offset="50.00%" stop-color="#20998a"/>
+      <stop offset="53.12%" stop-color="#1fa087"/>
+      <stop offset="56.25%" stop-color="#26a982"/>
+      <stop offset="59.38%" stop-color="#2db17d"/>
+      <stop offset="62.50%" stop-color="#38b876"/>
+      <stop offset="65.62%" stop-color="#46bf6f"/>
+      <stop offset="68.75%" stop-color="#57c666"/>
+      <stop offset="71.88%" stop-color="#6acd5b"/>
+      <stop offset="75.00%" stop-color="#7ed24f"/>
+      <stop offset="78.12%" stop-color="#93d741"/>
+      <stop offset="81.25%" stop-color="#a9db34"/>
+      <stop offset="84.38%" stop-color="#c0df26"/>
+      <stop offset="87.50%" stop-color="#d5e21c"/>
+      <stop offset="90.62%" stop-color="#e5e41d"/>
+      <stop offset="93.75%" stop-color="#f5e61e"/>
+      <stop offset="96.88%" stop-color="#f9e722"/>
+      <stop offset="100.00%" stop-color="#fde725"/>
+    </linearGradient>
+    <clipPath id="clip_rz">
+      <rect x="85.00" y="73.00" width="553.00" height="405.00"/>
+    </clipPath>
+  </defs>
+  <rect x="0" y="0" width="760" height="540" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="380.00" y="28" text-anchor="middle" font-size="22.0" font-weight="700">RZ Liquid-Sodium Temperature T<tspan font-size="15.8" baseline-shift="sub">Na</tspan>(r, z)</text>
+    <text x="380.00" y="53" text-anchor="middle" font-size="17.5" font-weight="500" fill="#1e293b">8 rings × 8 axial (Δz = 12.500 cm, T<tspan font-size="12.6" baseline-shift="sub">in</tspan> = 668.15 K)</text>
+    <g clip-path="url(#clip_rz)" stroke="#1e293b" stroke-opacity="0.24" stroke-width="0.6">
+      <rect x="85.00" y="427.38" width="68.35" height="50.62" fill="#461063"/>
+      <rect x="153.35" y="427.38" width="68.35" height="50.62" fill="#461163"/>
+      <rect x="221.70" y="427.38" width="68.35" height="50.62" fill="#461163"/>
+      <rect x="290.04" y="427.38" width="68.35" height="50.62" fill="#461063"/>
+      <rect x="358.39" y="427.38" width="62.13" height="50.62" fill="#471365"/>
+      <rect x="420.53" y="427.38" width="62.13" height="50.62" fill="#460c5f"/>
+      <rect x="482.66" y="427.38" width="74.56" height="50.62" fill="#450658"/>
+      <rect x="557.22" y="427.38" width="80.78" height="50.62" fill="#440154"/>
+      <rect x="85.00" y="376.75" width="68.35" height="50.62" fill="#45357f"/>
+      <rect x="153.35" y="376.75" width="68.35" height="50.62" fill="#453680"/>
+      <rect x="221.70" y="376.75" width="68.35" height="50.62" fill="#453680"/>
+      <rect x="290.04" y="376.75" width="68.35" height="50.62" fill="#45357f"/>
+      <rect x="358.39" y="376.75" width="62.13" height="50.62" fill="#433b82"/>
+      <rect x="420.53" y="376.75" width="62.13" height="50.62" fill="#472a78"/>
+      <rect x="482.66" y="376.75" width="74.56" height="50.62" fill="#48196b"/>
+      <rect x="557.22" y="376.75" width="80.78" height="50.62" fill="#460b5e"/>
+      <rect x="85.00" y="326.12" width="68.35" height="50.62" fill="#355f8d"/>
+      <rect x="153.35" y="326.12" width="68.35" height="50.62" fill="#34618d"/>
+      <rect x="221.70" y="326.12" width="68.35" height="50.62" fill="#34618d"/>
+      <rect x="290.04" y="326.12" width="68.35" height="50.62" fill="#345f8d"/>
+      <rect x="358.39" y="326.12" width="62.13" height="50.62" fill="#30698e"/>
+      <rect x="420.53" y="326.12" width="62.13" height="50.62" fill="#3b508a"/>
+      <rect x="482.66" y="326.12" width="74.56" height="50.62" fill="#46307c"/>
+      <rect x="557.22" y="326.12" width="80.78" height="50.62" fill="#48196b"/>
+      <rect x="85.00" y="275.50" width="68.35" height="50.62" fill="#24888d"/>
+      <rect x="153.35" y="275.50" width="68.35" height="50.62" fill="#238b8d"/>
+      <rect x="221.70" y="275.50" width="68.35" height="50.62" fill="#238b8d"/>
+      <rect x="290.04" y="275.50" width="68.35" height="50.62" fill="#24888d"/>
+      <rect x="358.39" y="275.50" width="62.13" height="50.62" fill="#20968b"/>
+      <rect x="420.53" y="275.50" width="62.13" height="50.62" fill="#2c728e"/>
+      <rect x="482.66" y="275.50" width="74.56" height="50.62" fill="#3e4b89"/>
+      <rect x="557.22" y="275.50" width="80.78" height="50.62" fill="#472776"/>
+      <rect x="85.00" y="224.88" width="68.35" height="50.62" fill="#2db17d"/>
+      <rect x="153.35" y="224.88" width="68.35" height="50.62" fill="#31b47b"/>
+      <rect x="221.70" y="224.88" width="68.35" height="50.62" fill="#31b47a"/>
+      <rect x="290.04" y="224.88" width="68.35" height="50.62" fill="#2db27d"/>
+      <rect x="358.39" y="224.88" width="62.13" height="50.62" fill="#4bc16c"/>
+      <rect x="420.53" y="224.88" width="62.13" height="50.62" fill="#21938c"/>
+      <rect x="482.66" y="224.88" width="74.56" height="50.62" fill="#355f8d"/>
+      <rect x="557.22" y="224.88" width="80.78" height="50.62" fill="#453680"/>
+      <rect x="85.00" y="174.25" width="68.35" height="50.62" fill="#73d056"/>
+      <rect x="153.35" y="174.25" width="68.35" height="50.62" fill="#7dd250"/>
+      <rect x="221.70" y="174.25" width="68.35" height="50.62" fill="#7dd24f"/>
+      <rect x="290.04" y="174.25" width="68.35" height="50.62" fill="#73d056"/>
+      <rect x="358.39" y="174.25" width="62.13" height="50.62" fill="#b2dd2e"/>
+      <rect x="420.53" y="174.25" width="62.13" height="50.62" fill="#2cb07e"/>
+      <rect x="482.66" y="174.25" width="74.56" height="50.62" fill="#2d718e"/>
+      <rect x="557.22" y="174.25" width="80.78" height="50.62" fill="#404386"/>
+      <rect x="85.00" y="123.62" width="68.35" height="50.63" fill="#bade29"/>
+      <rect x="153.35" y="123.62" width="68.35" height="50.63" fill="#c6e022"/>
+      <rect x="221.70" y="123.62" width="68.35" height="50.63" fill="#c7e022"/>
+      <rect x="290.04" y="123.62" width="68.35" height="50.63" fill="#bbde29"/>
+      <rect x="358.39" y="123.62" width="62.13" height="50.63" fill="#f5e61f"/>
+      <rect x="420.53" y="123.62" width="62.13" height="50.63" fill="#4ec26b"/>
+      <rect x="482.66" y="123.62" width="74.56" height="50.63" fill="#287e8e"/>
+      <rect x="557.22" y="123.62" width="80.78" height="50.63" fill="#3d4c89"/>
+      <rect x="85.00" y="73.00" width="68.35" height="50.62" fill="#dce31d"/>
+      <rect x="153.35" y="73.00" width="68.35" height="50.62" fill="#e6e41d"/>
+      <rect x="221.70" y="73.00" width="68.35" height="50.62" fill="#e7e41d"/>
+      <rect x="290.04" y="73.00" width="68.35" height="50.62" fill="#dde31d"/>
+      <rect x="358.39" y="73.00" width="62.13" height="50.62" fill="#fde725"/>
+      <rect x="420.53" y="73.00" width="62.13" height="50.62" fill="#68cc5c"/>
+      <rect x="482.66" y="73.00" width="74.56" height="50.62" fill="#25848e"/>
+      <rect x="557.22" y="73.00" width="80.78" height="50.62" fill="#3c4f8a"/>
+    </g>
+    <rect x="85.00" y="73.00" width="553.00" height="405.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <line x1="85.00" y1="478.00" x2="85.00" y2="484.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="85.00" y="501.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="240.34" y1="478.00" x2="240.34" y2="484.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="240.34" y="501.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">50</text>
+    <line x1="395.67" y1="478.00" x2="395.67" y2="484.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="395.67" y="501.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
+    <line x1="551.01" y1="478.00" x2="551.01" y2="484.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="551.01" y="501.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">150</text>
+    <line x1="79.00" y1="478.00" x2="85.00" y2="478.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="478.00" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="79.00" y1="397.38" x2="85.00" y2="397.38" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="397.38" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="79.00" y1="316.75" x2="85.00" y2="316.75" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="316.75" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">40</text>
+    <line x1="79.00" y1="236.13" x2="85.00" y2="236.13" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="236.13" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">60</text>
+    <line x1="79.00" y1="155.51" x2="85.00" y2="155.51" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="155.51" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">80</text>
+    <line x1="79.00" y1="74.88" x2="85.00" y2="74.88" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="74.88" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
+    <text x="361.50" y="527.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">r [cm]</text>
+    <text x="26.54" y="275.50" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.54 275.50)">z [cm]</text>
+    <rect x="654.00" y="73.00" width="20.00" height="405.00" fill="url(#cbgrad_rz)" stroke="#0f172a" stroke-width="1.2"/>
+    <line x1="674.00" y1="478.00" x2="679.00" y2="478.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="684.00" y="478.00" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">671</text>
+    <line x1="674.00" y1="376.75" x2="679.00" y2="376.75" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="684.00" y="376.75" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">716</text>
+    <line x1="674.00" y1="275.50" x2="679.00" y2="275.50" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="684.00" y="275.50" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">761</text>
+    <line x1="674.00" y1="174.25" x2="679.00" y2="174.25" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="684.00" y="174.25" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">806</text>
+    <line x1="674.00" y1="73.00" x2="679.00" y2="73.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="684.00" y="73.00" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">851</text>
+    <text x="737.51" y="275.50" text-anchor="middle" font-size="18.0" font-weight="600" fill="#0f172a" transform="rotate(-90 737.51 275.50)">T<tspan font-size="13.0" baseline-shift="sub">Na</tspan> [K]</text>
+  </g>
+</svg>

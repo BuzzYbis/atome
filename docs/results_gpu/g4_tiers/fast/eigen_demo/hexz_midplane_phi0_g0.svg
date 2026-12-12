@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 732 635" width="732" height="635">
+  <defs>
+    <linearGradient id="cbgrad_poly" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0.00%" stop-color="#440154"/>
+      <stop offset="3.12%" stop-color="#460d60"/>
+      <stop offset="6.25%" stop-color="#48196b"/>
+      <stop offset="9.38%" stop-color="#472474"/>
+      <stop offset="12.50%" stop-color="#462f7c"/>
+      <stop offset="15.62%" stop-color="#433a82"/>
+      <stop offset="18.75%" stop-color="#404687"/>
+      <stop offset="21.88%" stop-color="#3c4f8a"/>
+      <stop offset="25.00%" stop-color="#38588c"/>
+      <stop offset="28.12%" stop-color="#34608d"/>
+      <stop offset="31.25%" stop-color="#31688e"/>
+      <stop offset="34.38%" stop-color="#2d718e"/>
+      <stop offset="37.50%" stop-color="#2a798e"/>
+      <stop offset="40.62%" stop-color="#26818e"/>
+      <stop offset="43.75%" stop-color="#24898d"/>
+      <stop offset="46.88%" stop-color="#21918d"/>
+      <stop offset="50.00%" stop-color="#20998a"/>
+      <stop offset="53.12%" stop-color="#1fa087"/>
+      <stop offset="56.25%" stop-color="#26a982"/>
+      <stop offset="59.38%" stop-color="#2db17d"/>
+      <stop offset="62.50%" stop-color="#39b876"/>
+      <stop offset="65.62%" stop-color="#46bf6f"/>
+      <stop offset="68.75%" stop-color="#57c666"/>
+      <stop offset="71.88%" stop-color="#6acd5b"/>
+      <stop offset="75.00%" stop-color="#7ed24f"/>
+      <stop offset="78.12%" stop-color="#93d741"/>
+      <stop offset="81.25%" stop-color="#a9db34"/>
+      <stop offset="84.38%" stop-color="#c0df26"/>
+      <stop offset="87.50%" stop-color="#d5e21c"/>
+      <stop offset="90.62%" stop-color="#e5e41d"/>
+      <stop offset="93.75%" stop-color="#f5e61e"/>
+      <stop offset="96.88%" stop-color="#f9e722"/>
+      <stop offset="100.00%" stop-color="#fde725"/>
+    </linearGradient>
+    <clipPath id="clip_poly">
+      <rect x="82.00" y="73.00" width="481.13" height="500.00"/>
+    </clipPath>
+  </defs>
+  <rect x="0" y="0" width="732" height="635" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="366.00" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Hex-Z Midplane Fast Scalar Flux (g = 1)</text>
+    <text x="366.00" y="53" text-anchor="middle" font-size="17.5" font-weight="500" fill="#1e293b">3.0 GW<tspan font-size="12.6" baseline-shift="sub">th</tspan> SP<tspan font-size="12.6" baseline-shift="sub">3</tspan> eigenmode (Tri-1 × 6, 252 cells)</text>
+    <g clip-path="url(#clip_poly)" stroke="#1e293b" stroke-opacity="0.24" stroke-width="0.55" stroke-linejoin="round">
+      <polygon points="186.40,401.62 277.17,401.62 231.78,323.00" fill="#277f8e"/>
+      <polygon points="186.40,401.62 231.78,323.00 141.01,323.00" fill="#3e4988"/>
+      <polygon points="186.40,401.62 141.01,323.00 95.62,401.62" fill="#461062"/>
+      <polygon points="186.40,401.62 95.62,401.62 141.01,480.23" fill="#440154"/>
+      <polygon points="186.40,401.62 141.01,480.23 231.78,480.23" fill="#461062"/>
+      <polygon points="186.40,401.62 231.78,480.23 277.17,401.62" fill="#3e4988"/>
+      <polygon points="186.40,244.38 277.17,244.38 231.78,165.77" fill="#3e4988"/>
+      <polygon points="186.40,244.38 231.78,165.77 141.01,165.77" fill="#461062"/>
+      <polygon points="186.40,244.38 141.01,165.77 95.62,244.38" fill="#440154"/>
+      <polygon points="186.40,244.38 95.62,244.38 141.01,323.00" fill="#461062"/>
+      <polygon points="186.40,244.38 141.01,323.00 231.78,323.00" fill="#3e4988"/>
+      <polygon points="186.40,244.38 231.78,323.00 277.17,244.38" fill="#277f8e"/>
+      <polygon points="322.56,480.23 413.34,480.23 367.95,401.62" fill="#3e4988"/>
+      <polygon points="322.56,480.23 367.95,401.62 277.17,401.62" fill="#277f8e"/>
+      <polygon points="322.56,480.23 277.17,401.62 231.78,480.23" fill="#3e4988"/>
+      <polygon points="322.56,480.23 231.78,480.23 277.17,558.85" fill="#461062"/>
+      <polygon points="322.56,480.23 277.17,558.85 367.95,558.85" fill="#440154"/>
+      <polygon points="322.56,480.23 367.95,558.85 413.34,480.23" fill="#461062"/>
+      <polygon points="322.56,323.00 413.34,323.00 367.95,244.38" fill="#fde725"/>
+      <polygon points="322.56,323.00 367.95,244.38 277.17,244.38" fill="#fde725"/>
+      <polygon points="322.56,323.00 277.17,244.38 231.78,323.00" fill="#fde725"/>
+      <polygon points="322.56,323.00 231.78,323.00 277.17,401.62" fill="#fde725"/>
+      <polygon points="322.56,323.00 277.17,401.62 367.95,401.62" fill="#fde725"/>
+      <polygon points="322.56,323.00 367.95,401.62 413.34,323.00" fill="#fde725"/>
+      <polygon points="322.56,165.77 413.34,165.77 367.95,87.15" fill="#461062"/>
+      <polygon points="322.56,165.77 367.95,87.15 277.17,87.15" fill="#440154"/>
+      <polygon points="322.56,165.77 277.17,87.15 231.78,165.77" fill="#461062"/>
+      <polygon points="322.56,165.77 231.78,165.77 277.17,244.38" fill="#3e4988"/>
+      <polygon points="322.56,165.77 277.17,244.38 367.95,244.38" fill="#277f8e"/>
+      <polygon points="322.56,165.77 367.95,244.38 413.34,165.77" fill="#3e4988"/>
+      <polygon points="458.73,401.62 549.51,401.62 504.12,323.00" fill="#461062"/>
+      <polygon points="458.73,401.62 504.12,323.00 413.34,323.00" fill="#3e4988"/>
+      <polygon points="458.73,401.62 413.34,323.00 367.95,401.62" fill="#277f8e"/>
+      <polygon points="458.73,401.62 367.95,401.62 413.34,480.23" fill="#3e4988"/>
+      <polygon points="458.73,401.62 413.34,480.23 504.12,480.23" fill="#461062"/>
+      <polygon points="458.73,401.62 504.12,480.23 549.51,401.62" fill="#440154"/>
+      <polygon points="458.73,244.38 549.51,244.38 504.12,165.77" fill="#440154"/>
+      <polygon points="458.73,244.38 504.12,165.77 413.34,165.77" fill="#461062"/>
+      <polygon points="458.73,244.38 413.34,165.77 367.95,244.38" fill="#3e4988"/>
+      <polygon points="458.73,244.38 367.95,244.38 413.34,323.00" fill="#277f8e"/>
+      <polygon points="458.73,244.38 413.34,323.00 504.12,323.00" fill="#3e4988"/>
+      <polygon points="458.73,244.38 504.12,323.00 549.51,244.38" fill="#461062"/>
+    </g>
+    <line x1="231.78" y1="323.00" x2="277.17" y2="401.62" stroke="#0f172a" stroke-opacity="0.82" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="231.78" y1="323.00" x2="277.17" y2="244.38" stroke="#0f172a" stroke-opacity="0.82" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="277.17" y1="401.62" x2="367.95" y2="401.62" stroke="#0f172a" stroke-opacity="0.82" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="277.17" y1="244.38" x2="367.95" y2="244.38" stroke="#0f172a" stroke-opacity="0.82" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="367.95" y1="401.62" x2="413.34" y2="323.00" stroke="#0f172a" stroke-opacity="0.82" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="367.95" y1="244.38" x2="413.34" y2="323.00" stroke="#0f172a" stroke-opacity="0.82" stroke-width="1.5" stroke-linecap="round"/>
+    <rect x="82.00" y="73.00" width="481.13" height="500.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <line x1="147.86" y1="573.00" x2="147.86" y2="579.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="147.86" y="596.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">-20</text>
+    <line x1="235.21" y1="573.00" x2="235.21" y2="579.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="235.21" y="596.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">-10</text>
+    <line x1="322.56" y1="573.00" x2="322.56" y2="579.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="322.56" y="596.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="409.91" y1="573.00" x2="409.91" y2="579.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="409.91" y="596.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">10</text>
+    <line x1="497.27" y1="573.00" x2="497.27" y2="579.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="497.27" y="596.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="76.00" y1="497.70" x2="82.00" y2="497.70" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="70.00" y="497.70" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-20</text>
+    <line x1="76.00" y1="410.35" x2="82.00" y2="410.35" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="70.00" y="410.35" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">-10</text>
+    <line x1="76.00" y1="323.00" x2="82.00" y2="323.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="70.00" y="323.00" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="76.00" y1="235.65" x2="82.00" y2="235.65" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="70.00" y="235.65" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">10</text>
+    <line x1="76.00" y1="148.30" x2="82.00" y2="148.30" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="70.00" y="148.30" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <text x="322.56" y="622.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">x [cm]</text>
+    <text x="26.30" y="323.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.30 323.00)">y [cm]</text>
+    <rect x="579.13" y="73.00" width="20.00" height="500.00" fill="url(#cbgrad_poly)" stroke="#0f172a" stroke-width="1.2"/>
+    <line x1="599.13" y1="573.00" x2="604.13" y2="573.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="609.13" y="573.00" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">1.69×10<tspan font-size="10.4" baseline-shift="super">15</tspan></text>
+    <line x1="599.13" y1="448.00" x2="604.13" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="609.13" y="448.00" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">7.65×10<tspan font-size="10.4" baseline-shift="super">15</tspan></text>
+    <line x1="599.13" y1="323.00" x2="604.13" y2="323.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="609.13" y="323.00" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">1.36×10<tspan font-size="10.4" baseline-shift="super">16</tspan></text>
+    <line x1="599.13" y1="198.00" x2="604.13" y2="198.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="609.13" y="198.00" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">1.96×10<tspan font-size="10.4" baseline-shift="super">16</tspan></text>
+    <line x1="599.13" y1="73.00" x2="604.13" y2="73.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="609.13" y="73.00" dy="0.35em" text-anchor="start" font-size="14.5" font-weight="500" fill="#1e293b">2.56×10<tspan font-size="10.4" baseline-shift="super">16</tspan></text>
+    <text x="708.97" y="323.00" text-anchor="middle" font-size="18.0" font-weight="600" fill="#0f172a" transform="rotate(-90 708.97 323.00)">φ<tspan font-size="13.0" baseline-shift="sub">0,1</tspan> [n/(cm<tspan font-size="13.0" baseline-shift="super">2</tspan>·s)]</text>
+  </g>
+</svg>

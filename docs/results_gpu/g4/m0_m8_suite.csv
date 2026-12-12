@@ -1,2 +1,12 @@
 stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,gddr_bw_gbps,energy_j,backend
-m0_m8_suite,M0-M8b,PENDING,Awaiting report-assets-gpu,N/A,N/A,N/A,N/A,N/A,PENDING_G4_SUITE
+m0_m1,M0-M1,OK,"C01-C28 + BUILTIN-SPX-V15-2G XS","proofs=224+81 kinf_err=0.00e0 dopp_u=1.235",0.0983,562.19,0.00,8.64,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+viz_demo,M2,OK,"Hex Tri(14)x200 + RZ 250x500","SP3+SVG+VTK OK",2.6116,1106.19,129.70,313.88,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+eigen_demo,M3,OK,"7-Hex Tri(14)x200","k=0.262487 adj=1.39e-10pcm beta=394.7pcm",8.2807,2226.19,0.02,1637.71,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+deplete_demo,M4,OK,"200x200 RZ x 360 steps","k_boc=0.77690 k_eoc=0.74707 BR0=1.0481",77.9796,2226.19,0.00,12644.39,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+th_demo,M5,OK,"(24+12+12)x1000 TH (160+40sh)","k_hot=1.311447 AA=7it bal=7.87e-15",12.8267,2226.19,0.00,1089.63,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+transient_demo,M6,OK,"16x40 RZ x 4800 BDF2","pk_err=0.0012% E_err=0.0000% null=5.51e-13",43.8978,2226.19,0.00,3724.07,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+kgh_bench,M6,OK,"(24+12+12)x1000 KGH","k=-2.387 g=-0.691 h=-9.449",16.3914,2226.19,0.00,1394.34,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+m7a_scorecard,M7a,OK,"919-SA tri2x60L (117493 pins)","k1=0.987569 Kd=-4038.3pcm dt_NRI=500ms",131.2337,2226.19,0.00,888.62,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+m7b_bench,M7b,OK,"NEM 120L/Tri(4) + CMFD","red=18.3x dk_cmfd=3.72e-13",42.6854,2226.19,8.96,3656.43,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+m8a_bench,M8a,OK,"37x546=20202sc (60L)","dT_full=126.90K T_f_max=2702.9K",4.0006,3354.19,0.46,380.76,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"
+m8b_bench,M8b,OK,"919-SA Tri(2) (1323360 cells) + 117493 pins / 237318 sc","k=0.987569 adj=2.22e-10pcm bal=1.6e-14 CRAM=16384 recon=117493",4.3704,4442.19,0.39,617.32,"CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)"

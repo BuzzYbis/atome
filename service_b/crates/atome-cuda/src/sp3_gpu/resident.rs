@@ -22,7 +22,10 @@ use cudarc::driver::{CudaSlice, CudaStream};
 
 use super::coarse::{DeviceCoarseBuffers, DeviceCoarseLinAlg};
 use super::wielandt::GpuWielandt;
-use super::{GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS, gpu_device_coarse_enabled};
+use super::{
+    DEVICE_COARSE_MIN_NODES, GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS,
+    gpu_device_coarse_enabled,
+};
 use crate::kernels::GpuKernelLibrary;
 use crate::launch::CheckedLaunch;
 
@@ -54,6 +57,9 @@ pub struct ResidentGpuStats {
     pub fallback_ns: u64,
     /// Bytes moved between host and device after setup.
     pub bytes_moved: usize,
+    /// Device memory traffic of the fine sweeps' PCG solves (analytical: matrix, vectors and
+    /// preconditioner bytes per iteration), for the kernel-side bandwidth `device_bytes / sweep_ns`.
+    pub device_bytes: usize,
 }
 
 fn dev_err(what: &str, e: impl std::fmt::Debug) -> SolverErr {
@@ -429,6 +435,7 @@ impl<'a> GpuResidentCmfd<'a> {
                 .map_err(|e| dev_err(what, e))
         };
         let n_faces = c.n_cif + c.n_bnd;
+        let device_coarse = gpu_device_coarse_enabled() && c.n_nodes >= DEVICE_COARSE_MIN_NODES;
         let me = Self {
             sp3: GpuSp3Solver::new(rt, lib),
             rt,
@@ -452,7 +459,7 @@ impl<'a> GpuResidentCmfd<'a> {
             c,
             t,
             coarse: None,
-            device_coarse: gpu_device_coarse_enabled(),
+            device_coarse,
             has_upscatter: op.has_upscatter,
             stats,
         };
@@ -622,6 +629,7 @@ impl<'a> GpuResidentCmfd<'a> {
             &mut self.host_part,
             self.stats,
         )?;
+        self.stats.device_bytes = self.stats.device_bytes.saturating_add(moved);
         self.stats.sweep_ns = self.stats.sweep_ns.saturating_add(elapsed_ns(t0));
         Ok(dots)
     }

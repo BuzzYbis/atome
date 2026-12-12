@@ -1735,7 +1735,7 @@ The T4 run left `deplete_demo` (29.6 s) as the largest stage with no GPU work. I
   - The OECD outputs are identical; the depletion time series differs in k by at most 1.3e-13 (tolerance 1e-12) and `breeding.csv` is identical.
 - **On CUDA it stays on the CPU** (since `a1466c6`, after the L4 measurement below). The device path, the resident GPU CMFD with one session cache for the whole run, is correct but slower on these meshes:
   - On the L4 at `a1466c6` the device took 69.7 s for `deplete_demo` against 17.5 s on the CPU, and 54.3 s for the OECD burnup against 9.6 s. That is about 30 ms per CMFD cycle.
-  - At 40,000 unknowns the device is latency-bound. Its block-Jacobi fine sweeps need the same cycles as the CPU (9.2 against 8.1 per solve) but tens of PCG iterations per sweep, and every iteration launches kernels and synchronizes with the host.
+  - Almost all of it was the device coarse solve, counted on its bit-exact host mirror. On the 500 nodes (5 × 100), its host-driven Jacobi `BiCGSTAB` ran about 200 iterations per CMFD cycle: about 2,000 kernel launches and 600 blocking reads back to the host, where the CPU solves those nodes in well under a millisecond. The fine sweeps were the smaller part. §19.11 moves such systems to the CPU.
   - My estimate of about 13 s on the device was five times too optimistic.
   - `ATOME_GPU_RZ=1` opts into the device, and `ATOME_RZ_CMFD=0` restores the Wielandt solve.
 - **Tests.**
@@ -1760,6 +1760,66 @@ All 23 GPU tests and the 4 emulation tests pass on the L4, the new `RZ` device t
 | **Total** | **233.9 s** | **237.3 s** | **204.2 s** |
 
 Run again with the `RZ` solves on the device (`a1466c6`'s default at the time), the same report took 293.7 s, because of `deplete_demo` (69.7 s) and the OECD burnup (54.3 s).
+
+### 19.11 Device `RZ` solves: coarse systems on the CPU, three-launch PCG iterations
+
+The device path of §19.9 lost to its coarse solve, not to its fine sweeps. Two changes, which apply to every device CMFD solve:
+
+- **Small coarse systems stay on the CPU** (`DEVICE_COARSE_MIN_NODES = 2048`).
+  - The device coarse solve is a host-driven `BiCGSTAB`. Each iteration waits on three dot products read back from the device, so it costs latency whatever the size.
+  - That pays on the hexagonal cores it was built for, with thousands of nodes (§17.4). It does not pay on the 500-node `deplete-demo` system (200 iterations and 600 blocking reads per cycle), nor on the OECD burnup's.
+  - Below the threshold, the resident path assembles and solves the node problem on the CPU, from the restriction data it downloads anyway. `ATOME_GPU_COARSE=0` still keeps every coarse solve on the CPU.
+- **Device PCG iterations take three launches instead of five.**
+  - `sp3_bsr2x2_spmv_dot_alpha_f64` and `sp3_pcg_xr_precond_dots_beta_f32_f64` finish the `alpha` and `beta` reductions in the last block of the kernel before them, so the two one-block finalize launches disappear. Each block takes a ticket with one 32-bit `atomicAdd`, and the last block reads the partials with `__ldcg`.
+  - The partial sums and their order are unchanged, so the iterates are the same bit for bit.
+  - This covers every device PCG solve: resident sweeps, the sweeper path and fixed-source solves. `ATOME_GPU_PCG_FUSED=0` restores the five-launch step.
+  - The kernels now use atomics, which every supported GPU has (§19.7's "no atomics" no longer holds).
+- **What remains per CMFD cycle on `deplete-demo`:** about 330 launches and 15 blocking reads (two groups of 40–60 PCG iterations, the restriction, the prolongation and the deltas). At 4–6 µs per launch and 20–40 µs per read, that is 2–4 ms per cycle, against about 30 ms before. This is an estimate; the L4 run checks it before the default moves.
+- **Tests.**
+  - `emulated_fused_pcg_matches_five_launch_sequence_bitwise` (emulation, any machine with a C++ compiler; the emulator now also builds `sp3_bsr_kernels.cu`). The fused and five-launch steps agree bit for bit on `x`, `r`, `z`, `p`, `A p` and the scalars:
+    - with the device tolerance from a warm start, and with an explicit threshold from a cold start;
+    - through convergence, where the later iterations stay no-ops;
+    - on a 280-block grid.
+  - `gpu_rz_depletion_sequence_matches_cpu_cmfd` now asserts that the coarse solves stay on the CPU, and prints device and CPU times per step.
+- **Verification (macOS, no GPU):** `fmt-check`, `cuda-check` (23 unit tests, 5 emulation tests) and `portable-check`.
+- **To measure on Colab.** Commit first, then:
+
+  ```sh
+  make cuda-test-gpu                                                         # 23 GPU tests + 5 emulation tests
+  ATOME_GPU_RZ=1 make report-assets-gpu GPU_SLOT=l4 GPU_PRECISION=standard   # RZ depletion on the device
+  make report-assets-gpu GPU_SLOT=l4 GPU_PRECISION=standard                  # RZ on the CPU (default), 204.2 s at a1466c6
+  ```
+
+  The device should come in well under its 69.7 s for `deplete_demo` and 54.3 s for the OECD burnup. If it beats the CPU's 17.5 s and 9.6 s, the default moves to the device. The default run measures the three-launch PCG on the hexagonal stages.
+
+### 19.12 Before the next Colab runs: the G4 audit's code-side catches
+
+An external read of `ATOME-BENCH-01` v1.1 and `ATOME-REPORT-01` v1.4 after the G4 runs raised catches. The ones the next run's outputs depend on are fixed in the producers. The report-text ones are listed for the `.typ` owner.
+
+- **Bandwidth telemetry.** `gddr_bw_gbps` and `spx33g_bw_gbps` are host ↔ device (PCIe) traffic over the wall time, about 0.4 GB/s once the resident path stopped copying per sweep. They keep their names so the reports still compile.
+  - `m8b_summary.csv` adds `pcie_bw_gbps`, `spx33g_pcie_gbps` and `spx33g_pcie_mib`, which name the same traffic correctly; lower is better.
+  - It also adds `spx33g_kernel_bw_gbps` and `kernel_mem_bw_gbps`: the 33G fine sweeps' device memory throughput. This is the analytical PCG traffic, which the resident sweep already computed but dropped and now keeps in `ResidentGpuStats::device_bytes` (`spx33g_device_gib`), divided by the sweep wall time.
+  - The tables should switch their "Memory BW" labels to these keys.
+- **Clipped G4 plot titles.** The chart titles carried the full device name (`NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120`) and could not shrink below 16 px.
+  - The M8b SVGs now use `RTX PRO 6000 Blackwell (sm_120)` (`gpu_plot_tag`, tested on the four Colab names).
+  - The pin chart title is `Clad-Limiting Pin #…, SA #… (q, r) — <GPU>`.
+  - Long line-chart titles now shrink to 13 px instead of running off the canvas.
+- **M5 label.** `precision_config.csv` writes `(24+12+12)x1000 (160+40sh)` instead of `(24+12+12)x1000_shells(160+40)`, which overflowed its table cell.
+- **M8a's +48 K between `ultra` and `extreme` is physical, not stale data.**
+  - `extreme` zooms 37 assemblies against 19 for `ultra`. Its hottest Tier 2a pin, 2,702.9 K, is in the rank-20/22 outer-core edge assemblies (SA #187 at (q=−9, r=7) and its symmetric copies, 10.24 MW). There a steep tilt across the assembly (88.5 K outlet spread against 75.7 K) tops the rank-1 SA (0,0), at 2,654.4 K on the G4 and 2,654 K on the M2.
+  - So the M2 table and the G4 headline agree. The table listed rows by power rank, which hid the limiting assembly. `m8a_zoom_assemblies.csv` is now written limiting first (Tier 2a peak fuel, ties by power rank; the `rank` column stays).
+  - Selecting zoomed assemblies by assembly power is not conservative for the peak pin; an `nhot` of 19 misses this one.
+- **Kani count.** `atome-cli` has no Kani harnesses. The "2 in `atome-cli`" in `ATOME-REPORT-01` §1 counts two text lines of `m0_m1_cli.rs` (a doc comment and the counter's own search string). The total is 81, as `m0_m1` reports.
+- **Left for the `.typ` owner:**
+  - Table 8 caption: M2, 8 threads, against EPYC 9B45, 48 threads.
+  - Fig. 20 / Bench Fig. 3 caption: clad-limiting pin, against the core peak-fuel pin.
+  - Table 4's M5 cell, once regenerated.
+  - Abstract "Section 4" → 5.
+  - The Pareto listing → figure, and the raw underscores in `T_f, max`.
+  - `tri22.00 m`, and the duplicated "On the the 101-point".
+  - The "Memory BW" labels → the new keys.
+  - The Table 14 caption: rows are now limiting first and include `OC_MOX` assemblies.
+- **Verification (macOS, no GPU):** `fmt-check`, workspace `clippy`, `cuda-check` and `portable-check`; `atome-cli` and `atome-viz` tests, including the M8a pair and `gpu_plot_tags_drop_vendor_and_edition`.
 
 ## 20. M8c Start (Design Note, `C19`–`C20`, Phase 1 CPU Ensemble)
 
