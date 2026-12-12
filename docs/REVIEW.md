@@ -1407,6 +1407,11 @@ From `sample` profiles of the standard `m7b-bench` and `spx-bench` on the M2 (co
   - |Δk| = 3.3e-15, with 47 NLI outers against 45.
 
   On the device, those 7,787 iterations (three reductions and about ten small launches each) should cost well under a second, against about half of this solve's 7.2 s on the M2 CPU.
+- **On the L4 (Colab, `1a52e12`):** 20 of 21 GPU tests passed, plus the 4 emulation tests.
+  - `gpu_wielandt_solves_match_cpu_wielandt`: |Δk| ≤ 1.3e-12, flux ≤ 6.2e-12 and residual ≤ 6.1e-12 over 18 solves, with about the CPU's outer-iteration and sweep counts.
+  - `gpu_nem_coarse_offload_matches_host_mirror_bitwise`: bit for bit the host mirror, |Δk| ≤ 1.1e-15 from the CPU NEM, no failed device solve.
+  - `gpu_wielandt_rejects_bad_inputs`: the CPU's messages.
+  - The failure was the lockstep test's own assertion. Its warm case started from the converged CPU eigenvector, where the shifted GMRES legitimately stops before its first iteration, so no sweep ran; device and host still agreed to 7.6e-16. The test now warm-starts from a perturbed guess and keeps the converged start as a separate case with no sweep requirement. It is to be rerun on a GPU.
 - **CPU outputs unchanged.** The standard `spx-bench` gives the same `k1`, `k2`, `Kd` and CSD worth, and the `m7b` CPU path only changes routing.
 - **Gates:** `fmt-check`, `clippy`, `portable-check`, `cuda-check`, `test-b` (218 passed, 2 ignored), and the `atome-cuda` tests (21 plus 4 emulation; the GPU tests skip without a driver).
 
@@ -1470,6 +1475,10 @@ Items 3 and 4 serve both goals: they are the next 60 s of the report and the gap
 
 M10 needs all four feats at once, on real `JEFF-3.3` data. Today the benches and reports run on the builtin synthetic bundles (2-group SPX, synthetic ECCO-33). No `JEFF-3.3` bundle and no OpenMC reference result exist in the repository.
 
+**Platforms of the final runs** (decided 2026-12-12). Each kind of row runs on the card suited to it:
+- **Raw speed (Feat 4 single-core rows): the H100 SXM5** (the `h100` slot: 80 GB HBM3, about 3.35 TB/s, full-rate FP64). The timings below, measured on the A100, should improve there. No H100 run exists yet (`docs/results_gpu/h100` holds a placeholder), so an early shakedown run is due.
+- **Maximum memory (M8c batched BEPU): the RTX PRO 6000 Blackwell, 96 GB** (the `g4` slot). Regime A (`B = 32` Tier 2b cores, about 87.5 GB) and Regime B (`B = 59` Tier 1 cores, about 82.6 GB) fit within its 90 GB budget. Its FP64 runs at 1/64 of the FP32 rate, as on the L4, so the batched kernels will need the `f32` within-group preconditioning the M10 spec allows.
+
 | Feat | Target | Where we are | Gap |
 | :--- | :--- | :--- | :--- |
 | **1. Accuracy** (continuous-energy OpenMC on `JEFF-3.3`, experiments) | k ±100 pcm, assembly power ±1 % RMS, pins ±2–3 %, coefficients ±5 % | Data chain and OpenMC deck emitters exist (Service A, `scripts/colab_jeff33_pipeline.sh`, `emit-openmc-tier1-decks`); nothing is measured | **Not measurable yet**: needs a `JEFF-3.3` 33-group bundle and continuous-energy OpenMC references |
@@ -1478,7 +1487,7 @@ M10 needs all four feats at once, on real `JEFF-3.3` data. Today the benches and
 | | 100 s transients faster than real time | PCQM / BDF-2 demos only | Workload not built at full core |
 | | Scorecard ≤ 1 h | Synthetic-data suite: about 55 min of stage time on the M2 at the extreme tier, 6.1 min on the A100 at standard | Must be re-measured on real 33G data |
 | **3. Proofs** | `C1`–`C21`, hot-path kernels proven or bounded, `unsafe` isolated | `C1`–`C18` and `C21`–`C31` proved (Creusot 211 files), 75 Kani harnesses, `unsafe` confined to `atome-cuda` and the HDF5 boundary of `atome-io`, GPU parity with the CPU oracle at 8.9e-11 pcm and 2.2e-16 on pins | `C19`–`C20` (M8c) and a hot-path coverage audit: the closest feat |
-| **4. GPU** (RTX 5090 reference; measured on the A100) | 33G full-core steady state with pin reconstruction ≤ 1 s | 2.85 s (§18.4) | **2.85×**, mostly host work (items 3–4) |
+| **4. GPU** (final speed runs on the H100, M8c on the 96 GB RTX PRO 6000; measured on the A100) | 33G full-core steady state with pin reconstruction ≤ 1 s | 2.85 s (§18.4) | **2.85×**, mostly host work (items 3–4) |
 | | Coupled pin-resolved steady state ≤ 10 s | Not run at 33G. The 2-group channel-TH proxy (`spx-bench` coupled HFP, 6 Anderson iterations on the M2) takes 21.6 s on the A100 | About 2–3× once item 3 lands; the 33G coupled workload still has to be assembled |
 | | Pin-resolved depletion ≤ 2 min, GPU transients faster than real time | Batched CRAM-16 runs 2,048 zones in 3.9 ms; the coupled cycle and the GPU transient are not built | Workloads to build |
 | | ≥ 10× over the M2 CPU on the same Tier 1 problem | `spx33g` on the M2 CPU: 29.6 s solve (52 cycles, 55 sweeps) after 0.84 s assembly, the same k as the A100's 2.85 s | 10.4×: met on the A100, barely |
@@ -1487,8 +1496,6 @@ M10 needs all four feats at once, on real `JEFF-3.3` data. Today the benches and
 
 **How aggressive.**
 
-- **GPU (Feat 4).** The flagship solve needs about 3×. The device work, 35 sweeps and the coarse solves, already fits in about 1 s, so this is host-overhead removal (items 3–4), not new numerics. Two caveats:
-  - The reference card, the RTX 5090, has 1/64-rate FP64, so the f64 group PCG will need the `f32` within-group preconditioning the M10 spec allows.
-  - The coupled steady state then needs the warm, setup-free re-solves of item 3.
+- **GPU (Feat 4).** The flagship solve needs about 3× on the A100, somewhat less on the H100 of the final speed runs. The device work, 35 sweeps and the coarse solves, already fits in about 1 s, so this is host-overhead removal (items 3–4), not new numerics. The coupled steady state then needs the warm, setup-free re-solves of item 3. The M8c batched runs on the 96 GB RTX PRO 6000 have 1/64-rate FP64, so they will additionally need the `f32` within-group preconditioning the M10 spec allows.
 - **CPU (Feat 2).** This is the furthest feat. The 33-group full-core NEM, the Feat 2 workload itself, does not converge yet, with two different failure modes, and costs about 3 s per NLI outer on the M2 at `Tri(1)`. Even converging in 40 outers it would take about 2 min, 12× the target. It needs robustness work first (`D_hat` damping at 33 groups, inner-tolerance floors), then algorithmic and parallel speed: the `D_hat` updates and nodal sweeps scale with the group count. The ignored tests `m10_cpu_reference_*` (`atome-cli`) reproduce these numbers.
 - **The critical path is not speed.** It is accuracy (Feat 1: real data and OpenMC references) and the full-scale workloads that do not exist yet (33G coupled steady state, depletion cycle, 100 s transients, M8c batching). Optimization should therefore aim at the shapes those workloads will have: warm re-solves of one mesh with changing cross sections, batched cores, f32/f64 mixed precision. Further shaving of the synthetic-data report is a lower priority.

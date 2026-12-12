@@ -1540,7 +1540,20 @@ fn gpu_wielandt_lockstep_matches_host_backend() {
     for (label, _, _, op, _, ecfg) in small_cores() {
         let cpu = FvmNeutronicsSolver::new(op.mode, ecfg);
         let fwd = cpu.solve_eigenvalue_with_guess(&op, &tol, None).unwrap();
-        for (adjoint, guess) in [(false, None), (false, Some(&fwd)), (true, Some(&fwd))] {
+        // A perturbed warm start runs sweeps; the converged start legitimately needs none (its
+        // shifted GMRES meets the tolerance before the first iteration), so only the others are
+        // required to sweep.
+        let mut warm = fwd.flux.clone();
+        for (i, v) in warm.0.iter_mut().enumerate() {
+            *v *= 1.0 + 0.01 * f64::from(u32::try_from(i % 5).unwrap());
+        }
+        let cases: [WielandtCase<'_>; 4] = [
+            ("cold", false, None, None),
+            ("warm", false, Some((&warm, fwd.keff * 1.002)), None),
+            ("converged start", false, Some((&fwd.flux, fwd.keff)), None),
+            ("adjoint", true, Some((&fwd.flux, fwd.keff)), Some(fwd.keff)),
+        ];
+        for (what, adjoint, g_arg, k_fwd) in cases {
             let mut cache = GpuSp3SessionCache::new();
             let mut ls = WielandtLockstep {
                 host: atome_neutronics::HostWielandtLinAlg::new(&op, adjoint, &ecfg),
@@ -1550,8 +1563,6 @@ fn gpu_wielandt_lockstep_matches_host_backend() {
                 n: op.total_dof(),
                 st: WielandtLockstepStats::default(),
             };
-            let g_arg = guess.map(|s| (&s.flux, s.keff));
-            let k_fwd = adjoint.then_some(fwd.keff);
             let (sol, _) =
                 atome_neutronics::wielandt_solve(&mut ls, &ecfg, adjoint, &tol, g_arg, k_fwd)
                     .unwrap();
@@ -1562,17 +1573,22 @@ fn gpu_wielandt_lockstep_matches_host_backend() {
                 cpu.solve_eigenvalue_with_guess(&op, &tol, g_arg).unwrap()
             };
             eprintln!(
-                "[gpu-test] wielandt lockstep {label} adjoint={adjoint} warm={}: {} ops, {} sweeps, worst vector {:.2e} reduction {:.2e} sweep ratio {:.2}",
-                guess.is_some(),
-                ls.st.ops,
-                ls.st.sweeps,
-                ls.st.vector,
-                ls.st.reduction,
-                ls.st.sweep_ratio
+                "[gpu-test] wielandt lockstep {label} {what}: {} ops, {} sweeps, worst vector {:.2e} reduction {:.2e} sweep ratio {:.2}",
+                ls.st.ops, ls.st.sweeps, ls.st.vector, ls.st.reduction, ls.st.sweep_ratio
             );
-            assert_eq!(sol.keff.to_bits(), want.keff.to_bits(), "{label}: keff");
-            assert_eq!(sol.flux.0, want.flux.0, "{label}: flux");
-            assert!(ls.st.sweeps > 0 && ls.st.ops > ls.st.sweeps);
+            assert_eq!(
+                sol.keff.to_bits(),
+                want.keff.to_bits(),
+                "{label} {what}: keff"
+            );
+            assert_eq!(sol.flux.0, want.flux.0, "{label} {what}: flux");
+            assert!(
+                ls.st.ops > ls.st.sweeps,
+                "{label} {what}: no primitive compared"
+            );
+            if what != "converged start" {
+                assert!(ls.st.sweeps > 0, "{label} {what}: no sweep compared");
+            }
         }
     }
 }

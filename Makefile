@@ -3,6 +3,11 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
+# rustup installs cargo in $(CARGO_HOME)/bin (default ~/.cargo/bin). `make bootstrap` puts it there
+# but cannot change the calling shell's PATH (a fresh Colab cell never has it), so every recipe
+# gets that directory first.
+export PATH := $(or $(CARGO_HOME),$(HOME)/.cargo)/bin:$(PATH)
+
 ROOT_DIR := $(CURDIR)
 SERVICE_A_DIR := $(ROOT_DIR)/service_a
 SERVICE_B_DIR := $(ROOT_DIR)/service_b

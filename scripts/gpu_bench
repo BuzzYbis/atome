@@ -232,6 +232,17 @@ fi
 echo "[gpu_bench] slot=${GPU_SLOT} detected='${DETECTED_NAME:-none} (${DETECTED_CC:-n/a})' mode=${MODE} label=${LABEL}"
 echo "[gpu_bench] out=${OUT_DIR} ptx=${ATOME_PTX_CACHE_DIR}"
 
+# Every mode builds or tests with cargo. A fresh Colab runtime has no Rust toolchain until the
+# bootstrap has run, which `make cuda-test-gpu` alone does not do: say so instead of failing with
+# "cargo: command not found" deep inside a mode.
+if [[ "${DRY_RUN}" -eq 0 ]] && ! command -v cargo >/dev/null 2>&1; then
+  echo "error: cargo not found (PATH includes ${CACHE_BASE}/bin and ${HOME}/.cargo/bin)." >&2
+  echo "       This runtime has no Rust toolchain yet. Run 'make bootstrap' once per fresh runtime," >&2
+  echo "       or the one-shot runner 'scripts/colab <slot> --precision standard' (bootstrap, build," >&2
+  echo "       GPU tests, oracle, report)." >&2
+  exit 127
+fi
+
 run_cmd mkdir -p "${CARGO_TARGET_DIR}" "${OUT_DIR}" "${ATOME_PTX_CACHE_DIR}"
 
 if [[ "${MODE}" == "tests" ]]; then
