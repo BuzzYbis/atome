@@ -527,6 +527,17 @@ fn run_m8c_stage(
         stage_wall_s,
         tag,
     );
+    if stage_id == "m8c_scurve"
+        && let Some(sc) = m8c.scurve.as_ref()
+    {
+        let tot_s = sc.batched_s + sc.independent_s;
+        if tot_s > 0.0
+            && let Some(last) = rows.last_mut()
+            && let Some(e) = last.energy_j.as_mut()
+        {
+            *e *= (sc.batched_s / tot_s).clamp(0.0, 1.0);
+        }
+    }
     Ok(())
 }
 

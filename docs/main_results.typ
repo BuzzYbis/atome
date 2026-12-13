@@ -139,18 +139,27 @@
 #let oecd-meta-rows = csv("results/m7a_scorecard/oecd_burnup/run_meta.csv")
 #let phenix-meta-rows = csv("results/m7a_scorecard/phenix_crw/run_meta.csv")
 
-#let kinetics-rows = csv(if eigen-pick.slot != none { "results_gpu/" + eigen-pick.slot + "/eigen_demo/kinetics.csv" } else { "results/eigen_demo/kinetics.csv" })
-#let breeding-rows = csv(if deplete-pick.slot != none { "results_gpu/" + deplete-pick.slot + "/deplete_demo/breeding.csv" } else { "results/deplete_demo/breeding.csv" })
-#let ts-rows = csv(if deplete-pick.slot != none { "results_gpu/" + deplete-pick.slot + "/deplete_demo/timeseries.csv" } else { "results/deplete_demo/timeseries.csv" })
-#let th-summary = csv(if th-pick.slot != none { "results_gpu/" + th-pick.slot + "/th_demo/th_summary.csv" } else { "results/th_demo/th_summary.csv" }).at(1)
-#let th-channels = csv("results/th_demo/channels.csv")
-#let trans-summary = csv(if trans-pick.slot != none { "results_gpu/" + trans-pick.slot + "/transient_demo/transient_summary.csv" } else { "results/transient_demo/transient_summary.csv" }).at(1)
-#let kgh-summary = csv(if kgh-pick.slot != none { "results_gpu/" + kgh-pick.slot + "/kgh_bench/kgh_summary.csv" } else { "results/kgh_bench/kgh_summary.csv" }).at(1)
-#let m7a-card = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/scorecard.csv" } else { "results/m7a_scorecard/scorecard.csv" }).at(1)
-#let spx-summary = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/spx_startup/spx_startup_summary.csv" } else { "results/m7a_scorecard/spx_startup/spx_startup_summary.csv" }).at(1)
-#let spx-pin-recon = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv" } else { "results/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv" })
-#let oecd-cores = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv" } else { "results/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv" })
-#let phenix-summary = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/phenix_crw/phenix_crw_summary.csv" } else { "results/m7a_scorecard/phenix_crw/phenix_crw_summary.csv" }).at(1)
+#let eigen-dir = if eigen-pick.slot != none { "results_gpu/" + eigen-pick.slot + "/eigen_demo/" } else { "results/eigen_demo/" }
+#let deplete-dir = if deplete-pick.slot != none { "results_gpu/" + deplete-pick.slot + "/deplete_demo/" } else { "results/deplete_demo/" }
+#let th-dir = if th-pick.slot != none { "results_gpu/" + th-pick.slot + "/th_demo/" } else { "results/th_demo/" }
+#let trans-dir = if trans-pick.slot != none { "results_gpu/" + trans-pick.slot + "/transient_demo/" } else { "results/transient_demo/" }
+#let oecd-dir = "results/m7a_scorecard/"
+
+#let kinetics-rows = csv(eigen-dir + "kinetics.csv")
+#let breeding-rows = csv(deplete-dir + "breeding.csv")
+#let ts-rows = csv(deplete-dir + "timeseries.csv")
+#let th-summary = csv(th-dir + "th_summary.csv").at(1)
+#let th-channels = csv(th-dir + "channels.csv")
+#let trans-summary = csv(trans-dir + "transient_summary.csv").at(1)
+#let kgh-dir = if kgh-pick.slot != none { "results_gpu/" + kgh-pick.slot + "/kgh_bench/" } else { "results/kgh_bench/" }
+#let kgh-summary = csv(kgh-dir + "kgh_summary.csv").at(1)
+#let spx-dir = if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/" } else { "results/m7a_scorecard/" }
+#let m7a-card = csv(spx-dir + "scorecard.csv").at(1)
+#let m7a-cpu-card = csv(oecd-dir + "scorecard.csv").at(1)
+#let spx-summary = csv(spx-dir + "spx_startup/spx_startup_summary.csv").at(1)
+#let spx-pin-recon = csv(spx-dir + "spx_startup/spx_pin_recon_summary.csv")
+#let oecd-cores = csv(oecd-dir + "oecd_burnup/oecd_cores_summary.csv")
+#let phenix-summary = csv(oecd-dir + "phenix_crw/phenix_crw_summary.csv").at(1)
 
 #let viz-meta = viz-meta-rows.at(1)
 #let eigen-meta = eigen-meta-rows.at(1)
@@ -197,10 +206,20 @@
 #let m8b-pending = is-kv-pending(m8b-kv)
 
 #let m8c-scurve-row = csv("results_gpu/" + best-m8b-slot + "/m8c_bench/scurve/scurve_summary.csv").at(1)
+#let m8c-scurve-raw-energy = gpu-stage-meta(best-m8b-slot, "m8c_scurve").at(1).at(15)
 #let m8c-scurve-meta-rows = {
   let raw-meta = gpu-stage-meta(best-m8b-slot, "m8c_scurve")
   let row = raw-meta.at(1)
-  row.at(8) = str(float(m8c-scurve-row.at(7)) * 1000.0)
+  let b-s = float(m8c-scurve-row.at(7))
+  let i-s = float(m8c-scurve-row.at(6))
+  row.at(8) = str(b-s * 1000.0)
+  // Older suites integrated NVML energy across both batched + independent parity passes.
+  if row.at(15) != "N/A" and (b-s + i-s) > 0.0 and b-s > 0.0 {
+    let e-tot = float(row.at(15))
+    if e-tot / b-s > 150.0 {
+      row.at(15) = str(e-tot * b-s / (b-s + i-s))
+    }
+  }
   (raw-meta.at(0), row)
 }
 #let m8c-steady-meta-rows = gpu-stage-meta(best-m8b-slot, "m8c_steady")
@@ -282,10 +301,16 @@
   idxs
 }
 
+#let sym-gpu = text(fill: rgb("#1d4ed8"), weight: "bold")[◆]
+#let sym-cpu = text(fill: rgb("#d97706"), weight: "bold")[●]
+#let gpu-profile-tag = upper(best-m8b-slot) + "-CUDA"
+
 #let hw-strip(rows) = {
   let hdr = rows.at(0)
   let m = rows.at(1)
   let has-split = hdr.len() >= 15 and hdr.at(14) == "kernel_mem_bw_gbps"
+  let is-gpu = m.len() >= 18 and m.at(9) != "N/A"
+  let accent = if is-gpu { rgb("#1d4ed8") } else { rgb("#d97706") }
   block(
     width: 100%,
     inset: (x: 8pt, y: 4.5pt),
@@ -293,12 +318,16 @@
     below: 5pt,
     radius: 3pt,
     fill: luma(248),
-    stroke: (left: 2.5pt + luma(90), rest: 0.5pt + luma(210)),
+    stroke: (left: 2.5pt + accent, rest: 0.5pt + luma(210)),
     text(size: 7.9pt)[
-      *Execution Hardware:* #m.at(1) · *CPU:* #m.at(2) (#m.at(3) threads, #sci(m.at(4), sig: 3) GiB) · *GPU:* #m.at(5) · *Backend:* #m.at(6) (#m.at(7)) · *Solver Wall Time:* #sci(m.at(8), sig: 3) ms
-      #if m.len() >= 18 and m.at(9) != "N/A" [
-        #linebreak()
-        *GPU Telemetry:* Arch #m.at(9) · Driver #m.at(10) / CUDA #m.at(11) · ECC #m.at(12) · Peak VRAM #if m.at(13) == "N/A" [N/A] else [#sci(m.at(13), sig: 3) MiB] · #if has-split [Kernel BW #if m.at(14) == "N/A" [N/A] else [#sci(m.at(14), sig: 3) GB/s]#if m.len() >= 20 and m.at(19) != "N/A" [ · PCIe #sci(m.at(18), sig: 3) MiB (#sci(m.at(19), sig: 3) GB/s)]] else [PCIe BW #if m.at(14) == "N/A" [N/A] else [#sci(m.at(14), sig: 3) GB/s] (pre-split)] · Energy #if m.at(15) == "N/A" [N/A] else [#sci(m.at(15), sig: 3) J] · Oracle $Delta k$ #if m.at(16) == "N/A" [N/A] else [#sci(m.at(16), sig: 3) pcm]
+      #if is-gpu [#sym-gpu *#gpu-profile-tag*] else [#sym-cpu *M2-CPU*]
+      · *Solver:* #sci(str(float(m.at(8)) / 1000.0), sig: 3) s
+      #if is-gpu [
+        #if m.at(13) != "N/A" [ · *VRAM:* #sci(m.at(13), sig: 3) MiB]
+        #if m.at(14) != "N/A" [ · *#if has-split [Kernel BW] else [PCIe BW]:* #sci(m.at(14), sig: 3) GB/s]
+        #if has-split and m.len() >= 20 and m.at(19) != "N/A" [ · *PCIe:* #sci(m.at(18), sig: 3) MiB (#sci(m.at(19), sig: 3) GB/s)]
+        #if m.at(15) != "N/A" [ · *Energy:* #sci(m.at(15), sig: 3) J]
+        #if m.at(16) != "N/A" [ · *Oracle* $Delta k$: #sci(m.at(16), sig: 3) pcm]
       ]
     ],
   )
@@ -335,22 +364,40 @@ make docs-bench
   - *Cross-Architecture Verification (Chapter 8):* 4-suite SHA-256 FP64 CPU-oracle equivalence (`SpMV`, `f32` preconditioning, 919-SA `Conf1` + `117,493`-pin reconstruction, batched `CRAM-16`, and whole-core subchannel TH) and quantitative monograph synthesis.
 ]
 
+#let cpu-ref-meta = csv("results/th_demo/run_meta.csv").at(1)
+
+#block(
+  width: 100%,
+  breakable: false,
+  inset: (x: 8pt, y: 5pt),
+  above: 4pt,
+  below: 6pt,
+  radius: 3pt,
+  fill: luma(248),
+  stroke: (left: 2.5pt + luma(90), rest: 0.5pt + luma(210)),
+  text(size: 8.1pt)[
+    *Execution Hardware Legend (Referenced Throughout Monograph):*
+    - #sym-gpu *GPU* (#raw(gpu-profile-tag)): #m8b-meta.at(1) · #m8b-meta.at(2) (#m8b-meta.at(3) threads, #sci(m8b-meta.at(4), sig: 3) GiB RAM) · #m8b-meta.at(5) (Arch #m8b-meta.at(9), Driver #m8b-meta.at(10) / CUDA #m8b-meta.at(11), ECC #m8b-meta.at(12)) · CUDA (`release`).
+    - #sym-cpu *CPU* (`M2-CPU`): #cpu-ref-meta.at(1) · #cpu-ref-meta.at(2) (#cpu-ref-meta.at(3) threads, #sci(cpu-ref-meta.at(4), sig: 3) GiB RAM) · #cpu-ref-meta.at(6) (`release`).
+  ],
+)
+
 #let provenance-studies = (
-  ([Fixed-Source Spatial #SP3], viz-meta),
-  ([3D Criticality & Discrete Adjoint], eigen-meta),
-  ([120-EFPD MOX & Blanket Depletion], deplete-meta),
-  ([Core-Wide Multi-Channel TH], th-meta),
-  ([Prompt-Critical Rod Ejection], trans-meta),
-  ([Stationary KGH Feedbacks], kgh-meta),
-  ([Superphénix 3D Start-Up Core], spx-meta),
-  ([OECD/NEA 3-Core Fuel Cycles], oecd-meta),
-  ([Superphénix NRI & Phénix CRW], phenix-meta),
-  ([Nodal #SP3 & odCMFD Study], m7b-meta),
-  ([546-Subchannel Limiting Zoom], m8a-meta),
-  ([Full-Core GPU 117k-Pin Suite], m8b-meta),
-  ([33G Warp-Batched SCP S-Curve], m8c-scurve-meta),
-  ([59-Replica Coupled Steady BEPU], m8c-steady-meta),
-  ([59-Replica CRW & ULOF Transient BEPU], m8c-trans-meta),
+  ([Fixed-Source Spatial #SP3], viz-pick.slot, viz-meta),
+  ([3D Criticality & Discrete Adjoint], eigen-pick.slot, eigen-meta),
+  ([120-EFPD MOX & Blanket Depletion], deplete-pick.slot, deplete-meta),
+  ([Core-Wide Multi-Channel TH], th-pick.slot, th-meta),
+  ([Prompt-Critical Rod Ejection], trans-pick.slot, trans-meta),
+  ([Stationary KGH Feedbacks], kgh-pick.slot, kgh-meta),
+  ([Superphénix 3D Start-Up Core], spx-pick.slot, spx-meta),
+  ([OECD/NEA 3-Core Fuel Cycles], none, oecd-meta),
+  ([Superphénix NRI & Phénix CRW], none, phenix-meta),
+  ([Nodal #SP3 & odCMFD Study], m7b-pick.slot, m7b-meta),
+  ([546-Subchannel Limiting Zoom], m8a-pick.slot, m8a-meta),
+  ([Full-Core GPU 117k-Pin Suite], best-m8b-slot, m8b-meta),
+  ([33G Warp-Batched SCP S-Curve], best-m8b-slot, m8c-scurve-meta),
+  ([59-Replica Coupled Steady BEPU], best-m8b-slot, m8c-steady-meta),
+  ([59-Replica CRW & ULOF Transient BEPU], best-m8b-slot, m8c-trans-meta),
 )
 
 #[
@@ -358,31 +405,31 @@ make docs-bench
   #figure(
     kind: table,
     block[
-      #set text(size: 8.2pt)
-      #set table(inset: (x: 4.5pt, y: 3.6pt))
+      #set text(size: 8.0pt)
+      #set table(inset: (x: 5pt, y: 2.7pt))
       #table(
-        columns: (1.28fr, 0.96fr, 1.00fr, 0.64fr, 0.92fr, 1.15fr, 0.72fr),
-        align: (left, left, left, right, left, left, right),
+        columns: (0.30fr, 1.95fr, 0.82fr, 0.88fr, 0.66fr),
+        align: (center, left, right, right, right),
         table.header(
-          [*Physics Study*], [*Platform*], [*CPU (Threads)*], [*RAM (GiB)*], [*GPU*], [*Backend*], [*Solver (ms)*],
+          [*HW*], [*Physics Study*], [*Peak VRAM (MiB)*], [*Kernel BW (GB/s)*], [*Solver (s)*],
         ),
-        ..for pair in provenance-studies {
-          let label = pair.at(0)
-          let m = pair.at(1)
+        ..for item in provenance-studies {
+          let label = item.at(0)
+          let slot = item.at(1)
+          let m = item.at(2)
           let pend = m.at(0).starts-with("PENDING_")
+          let sym = if slot == none { sym-cpu } else { sym-gpu }
           (
+            sym,
             label,
-            [#m.at(1)],
-            if pend { [_Pending_] } else { [#m.at(2) (#m.at(3))] },
-            if pend { [_Pending_] } else { [#sci(m.at(4), sig: 3)] },
-            [#m.at(5)],
-            [#m.at(6) (#m.at(7))],
-            if pend { [_Pending_] } else { [#sci(m.at(8), sig: 3)] },
+            if m.len() >= 14 and m.at(13) != "N/A" { [#sci(m.at(13), sig: 3)] } else { [—] },
+            if m.len() >= 15 and m.at(14) != "N/A" { [#sci(m.at(14), sig: 3)] } else { [—] },
+            if pend { [_Pending_] } else { [#sci(str(float(m.at(8)) / 1000.0), sig: 3)] },
           )
         },
       )
     ],
-    caption: [Fastest verified real-CMP execution at matching precision tier (`Extreme`) per study across Apple M2 CPU (`docs/results/`) and CUDA GPU (`docs/results_gpu/`; currently active slot #raw(best-m8b-slot) where faster). CPU thread counts are exact discrete integers; `Kernel BW N/A` in telemetry banners denotes host-orchestrated or non-bandwidth-instrumented stages. Formal assurance gate: Creusot `Proved (227 files)` and `82` Kani harnesses (`80` `atome-kernel` + `2` `atome-data`).],
+    caption: [Fastest verified real-CMP execution at matching precision tier (`Extreme`) per study: #sym-gpu denotes #raw(gpu-profile-tag) (`docs/results_gpu/`) and #sym-cpu denotes `M2-CPU` (`docs/results/`) as defined in the hardware legend above. A dash (`—`) denotes CPU execution or host-orchestrated / non-bandwidth-instrumented GPU stages. Formal assurance gate: Creusot `Proved (227 files)` and `82` Kani harnesses (`80` `atome-kernel` + `2` `atome-data`).],
   ) <tab:provenance>
 ]
 
@@ -443,7 +490,7 @@ A 2-group `TransportSP3` forward and transposed discrete adjoint solve is execut
       [Normalized thermal power $P_"th"$ (W)], [#sci(kr.at(5), sig: 4)], [Superphénix thermal scale],
     )
   ],
-  caption: [Forward criticality, discrete adjoint, and point-kinetics observables from `docs/results/eigen_demo/kinetics.csv`.],
+  caption: [Forward criticality, discrete adjoint, and point-kinetics observables from #raw("docs/" + eigen-dir + "kinetics.csv").],
 ) <tab:kinetics>
 
 #figure(
@@ -548,8 +595,8 @@ Pairing fine-group #SP3 transport sweeps with `1G-CMFD` or `2G-CMFD` (`fast_spli
 ) <tab:cmfd>
 
 #figure(
-  image("results/m7b_validation/m7b_cmfd_speedup.svg", width: 100%),
-  caption: [Fine-group transport sweep reduction (left) and `log10`-scale pure-solver wall-clock speedup (right) of `1G-CMFD` and `2G-CMFD` relative to `Wielandt` baseline across `2G` (`307`-hex), `33G` `91-SA`, and full `33G` `919-SA` Superphénix cores (`results/m7b_validation/m7b_cmfd_speedup.svg`).],
+  image(m7b-dir + "m7b_cmfd_speedup.svg", width: 100%),
+  caption: [Fine-group transport sweep reduction (left) and `log10`-scale pure-solver wall-clock speedup (right) of `1G-CMFD` and `2G-CMFD` relative to `Wielandt` baseline across `2G` (`307`-hex), `33G` `91-SA`, and full `33G` `919-SA` Superphénix cores (#raw("docs/" + m7b-dir + "m7b_cmfd_speedup.svg")).],
 ) <fig:cmfd-speedup>
 
 = Full-Core 3D Superphénix Neutronics, Pin Reconstruction & Control-Rod Physics
@@ -579,7 +626,7 @@ Full-core Superphénix validation scales the neutronic and thermal-hydraulic for
     [Peak inner clad / max Na outlet temp. (K)], [#sci(spx-summary.at(18), sig: 4) / #sci(spx-summary.at(19), sig: 4)], [Well within 316Ti / Na limits],
     [TH energy balance / Pin-recon rel. err.], [#sci(spx-summary.at(14), sig: 3) / #sci(spx-summary.at(20), sig: 3)], [Both $< 1.0 times 10^(-12)$],
   ),
-  caption: [Full-core 919-assembly Superphénix Start-Up Part I (#raw(spx-summary.at(23) + " × " + spx-summary.at(2) + "L") = #spx-summary.at(1) cells) and coupled 3D ARO Hot Full Power (`3.00 GWth`, 64-shell `TDMA` pins) observables from `docs/results/m7a_scorecard/spx_startup/spx_startup_summary.csv`. Discrete assembly, cell, layer, and pin counts are exact integers.],
+  caption: [Full-core 919-assembly Superphénix Start-Up Part I (#raw(spx-summary.at(23) + " × " + spx-summary.at(2) + "L") = #spx-summary.at(1) cells) and coupled 3D ARO Hot Full Power (`3.00 GWth`, 64-shell `TDMA` pins) observables from #raw("docs/" + spx-dir + "spx_startup/spx_startup_summary.csv"). Discrete assembly, cell, layer, and pin counts are exact integers.],
 ) <tab:spx-core>
 
 #figure(
@@ -620,7 +667,7 @@ Individual pin powers across all `117,493` fuel and blanket pins (`51,490` `IC M
       },
     )
   ],
-  caption: [Schema `1.5.0` pin-power reconstruction inventory, intra-assembly peaking, zone power split, and per-assembly energy conservation across all `117,493` pins from `docs/results/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv`. Assembly and pin counts are exact discrete integers.],
+  caption: [Schema `1.5.0` pin-power reconstruction inventory, intra-assembly peaking, zone power split, and per-assembly energy conservation across all `117,493` pins from #raw("docs/" + spx-dir + "spx_startup/spx_pin_recon_summary.csv"). Assembly and pin counts are exact discrete integers.],
 ) <tab:spx-pins>
 
 #figure(
@@ -674,7 +721,7 @@ Control-rod bank physics is characterized both across the full-core `21`-point `
         [919-SA solve time (`FVM` / `1G-CMFD` / `NEM`, ms)], [#sci(m7b-summary.at(14), sig: 3) / #sci(m7b-summary.at(15), sig: 3) / #sci(m7b-summary.at(16), sig: 3)], [`Conf1` + `Conf2` + adjoint (`919` SAs)],
       )
     ],
-    caption: [Full-core 18-layer 919-SA Superphénix Start-Up comparison (`FVM-SP3` vs. `1G-CMFD` vs. Level 2 `TrigonalNemSolver`), full `919`-SA oracle comparison against #raw(str(sec-nz) + "L") `Tri(2)` `FVM` (#m7b-summary.at(20) cells) and #raw(str(cont-nz) + "L") `Tri(1)` `FVM` (#cont-cells cells, signed reactivity $Delta rho = (1\/k_"ref" - 1\/k) times 10^5$ [pcm]) with `Full3d`/`AxialOnly`/`RadialOnly` nodal splits, and `101`-point (`1%` step) `21-SCP` rod-cusping summary from `docs/results/m7b_validation/m7b_summary.csv` and `m7b_cusping_scurve.csv`.],
+    caption: [Full-core 18-layer 919-SA Superphénix Start-Up comparison (`FVM-SP3` vs. `1G-CMFD` vs. Level 2 `TrigonalNemSolver`), full `919`-SA oracle comparison against #raw(str(sec-nz) + "L") `Tri(2)` `FVM` (#m7b-summary.at(20) cells) and #raw(str(cont-nz) + "L") `Tri(1)` `FVM` (#cont-cells cells, signed reactivity $Delta rho = (1\/k_"ref" - 1\/k) times 10^5$ [pcm]) with `Full3d`/`AxialOnly`/`RadialOnly` nodal splits, and `101`-point (`1%` step) `21-SCP` rod-cusping summary from #raw("docs/" + m7b-dir + "m7b_summary.csv") and `m7b_cusping_scurve.csv`.],
   ) <tab:spx-nodal>
 ]
 
@@ -731,7 +778,7 @@ A $200 times 200$ axisymmetric `RZ` fast core (`40,000` cells at isotropic $0.50
         },
       )
     ],
-    caption: [Burnup, reactivity, breeding decomposition ($BR = 1 + IBG + EBG$), and heavy-metal mass trajectory from `docs/results/deplete_demo/`. #if deplete-stride > 1 [Showing #deplete-indices.len() evenly spaced checkpoint states sampled from #deplete-n-states fine depletion states (the curves below plot all #deplete-n-states states).] else [All #deplete-n-states depletion states shown.]],
+    caption: [Burnup, reactivity, breeding decomposition ($BR = 1 + IBG + EBG$), and heavy-metal mass trajectory from #raw("docs/" + deplete-dir). #if deplete-stride > 1 [Showing #deplete-indices.len() evenly spaced checkpoint states sampled from #deplete-n-states fine depletion states (the curves below plot all #deplete-n-states states).] else [All #deplete-n-states depletion states shown.]],
   ) <tab:deplete-cycle>
 ]
 
@@ -786,10 +833,10 @@ Beyond single-cycle MOX depletion, the `OECD/NEA` fast-reactor fuel-cycle compar
           [#sci(r.at(6), sig: 4) / #sci(r.at(7), sig: 4)],
         )
       },
-      [`Oxide` Final Burnup], [`365 EFPD`, `180` steps], [#sci(m7a-card.at(13), sig: 4) GWd/tHM], [Core discharge burnup], [`LE/QI` + `CRAM-16`],
+      [`Oxide` Final Burnup], [`365 EFPD`, `180` steps], [#sci(m7a-cpu-card.at(13), sig: 4) GWd/tHM], [Core discharge burnup], [`LE/QI` + `CRAM-16`],
     )
   ],
-  caption: [`OECD/NEA` 3-core SFR fuel-cycle comparison (`Oxide`, `Carbide`, `Metallic`, commensurate `140 × 140 RZ`, `180` `LE/QI` steps) from `docs/results/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv` and `scorecard.csv`.],
+  caption: [`OECD/NEA` 3-core SFR fuel-cycle comparison (`Oxide`, `Carbide`, `Metallic`, commensurate `140 × 140 RZ`, `180` `LE/QI` steps) from #raw("docs/" + oecd-dir + "oecd_burnup/oecd_cores_summary.csv") and `scorecard.csv`.],
 ) <tab:oecd-burnup>
 
 #figure(
@@ -825,7 +872,7 @@ A $48 times 1000$ axisymmetric `RZ` Superphénix-scale fast core (`48,000` cells
     [Axial / radial thermal strain ($epsilon_z, epsilon_r$, %)], [#sci(th-summary.at(12), sig: 4) / #sci(th-summary.at(13), sig: 4)], [Mass-conserving mesh dilation],
     [Fuel-relative control rod shift $Delta z_"CR"$ (cm)], [#sci(th-summary.at(14), sig: 4, plus: true)], [Diagnostic driveline shift (rods out)],
   ),
-  caption: [Coupled multiphysics steady-state equilibrium and individual single-perturbation reactivity observables from `docs/results/th_demo/th_summary.csv`. Outer iteration counts are exact discrete integers.],
+  caption: [Coupled multiphysics steady-state equilibrium and individual single-perturbation reactivity observables from #raw("docs/" + th-dir + "th_summary.csv"). Outer iteration counts are exact discrete integers.],
 ) <tab:th-summary>
 
 #[
@@ -929,7 +976,7 @@ Pin-resolved intra-assembly sodium temperature gradients require capturing inter
     image(m8a-dir + "m8a_hot_sa_subchannels.svg", width: 100%),
     image(m8a-dir + "m8a_mixing_comparison.svg", width: 100%),
   ),
-  caption: [Tier 2a thermal-limiting MOX assembly (`SA` `#`#m8a-hot-row.at(1), `(`#m8a-hot-row.at(2)`,`#m8a-hot-row.at(3)`)`) `546`-subchannel outlet sodium temperature map (left, high-contrast `Turbo` scale) and axial Cheng--Todreas wire-wrap attenuation of intra-bundle $Delta T_"out" (z)$ across mixing/swirl toggles (right).],
+  caption: [Tier 2a thermal-limiting MOX assembly (`SA` `#`#m8a-hot-row.at(1), `(`#m8a-hot-row.at(2)`,`#m8a-hot-row.at(3)`)`) `546`-subchannel outlet sodium temperature map (left, high-contrast `Turbo` `p20`--`max` scale clamping cold edge/corner wrapper subchannels at `<= p20`) and axial Cheng--Todreas wire-wrap attenuation of intra-bundle $Delta T_"out" (z)$ across mixing/swirl toggles (right).],
 ) <fig:subchannel-mixing>
 
 == Whole-Core `117,493`-Pin / `237,318`-Subchannel GPU-Accelerated Coupling
@@ -974,7 +1021,7 @@ GPU acceleration (`atome-cuda`, `cudarc >= 0.19.10`, `--features cuda`) eliminat
       image("results_gpu/" + best-m8b-slot + "/m8b_gpu_subchannel_outlet.svg", width: 100%),
       image("results_gpu/" + best-m8b-slot + "/m8b_gpu_hot_pin_axial.svg", width: 100%),
     ),
-    caption: [Whole-core GPU Tier 2b results on #raw(best-m8b-slot) (#m8b-kv.at("gpu_name", default: "GPU")): clad-limiting MOX assembly `546`-subchannel outlet sodium temperature map (left) and hot MOX pin axial thermal profile from GPU `TDMA` (`subchannel_pin_tdma_f64`) across #m8b-kv.at("tier2b_th_pins") explicit pins (right).],
+    caption: [Whole-core GPU Tier 2b results on #raw(best-m8b-slot) (#m8b-kv.at("gpu_name", default: "GPU")): clad-limiting MOX assembly `546`-subchannel outlet sodium temperature map (left, matching `Turbo` `p20`--`max` scale with `<= p20` cold-perimeter clamp) and hot MOX pin axial thermal profile from GPU `TDMA` (`subchannel_pin_tdma_f64`) across #m8b-kv.at("tier2b_th_pins") explicit pins (right).],
   ) <fig:gpu-tier2b>
 ]
 
@@ -1002,7 +1049,7 @@ Four coupled Anderson--Picard steady states on the $48 times 1000$ (`200`-shell 
       [$Delta rho(+5\% thin P, +5\% thin mdot)$ (pcm)], [#sci(kgh-summary.at(11), sig: 4)], [Doppler + $epsilon_z$ + prompt $+H_0 epsilon_z$ `CRDL` ($h = "FC"_"Dop" + "FC"_"Fuel" + "FC"_"Cr"$)],
     )
   ],
-  caption: [Three-perturbation `KGH` stationary reactivity feedback coefficients and perturbation shifts from `docs/results/kgh_bench/kgh_summary.csv` compared with Superphénix start-up measurements (Garcia-Cervantes Table 9.7).],
+  caption: [Three-perturbation `KGH` stationary reactivity feedback coefficients and perturbation shifts from #raw("docs/" + kgh-dir + "kgh_summary.csv") compared with Superphénix start-up measurements (Garcia-Cervantes Table 9.7).],
 ) <tab:kgh>
 
 == Super-Prompt-Critical Rod-Ejection Excursion (`+1.15 $` `PCQM` vs. `Direct BDF-2`)
@@ -1026,7 +1073,7 @@ Coupled multiphysics time-domain dynamics are verified on two complementary tran
     [Peak fuel / outer clad / sodium temp. (K)], [#sci(trans-summary.at(12), sig: 4) / #sci(trans-summary.at(13), sig: 4) / #sci(trans-summary.at(14), sig: 4)], [Within solidus limits],
     [Minimum sodium boiling margin $Delta T_"sub"$ (K)], [#sci(trans-summary.at(15), sig: 4)], [Well above boiling alarm],
   ),
-  caption: [Null-transient conservation and calibrated $+1.15 thin #beff$ rod-ejection cross-check observables from `docs/results/transient_demo/transient_summary.csv`. Step and rejection counts are exact discrete integers.],
+  caption: [Null-transient conservation and calibrated $+1.15 thin #beff$ rod-ejection cross-check observables from #raw("docs/" + trans-dir + "transient_summary.csv"). Step and rejection counts are exact discrete integers.],
 ) <tab:transient>
 
 #figure(
@@ -1055,7 +1102,7 @@ Coupled multiphysics time-domain dynamics are verified on two complementary tran
 
 #hw-strip(phenix-meta-rows)
 
-Longer plant transients test both macro-step adaptivity once prompt-jump dynamics decay and structural reactivity feedback mechanisms present in Phénix-class cores (`IAEA-TECDOC-1742`). Following a `-25 pcm` Superphénix negative reactivity insertion (`NRI`), the Creusot `C14` `pcqm_ctrl` controller smoothly relaxes the spatial shape step $Delta t_"shape"$ up to #sci(m7a-card.at(16), sig: 4) ms (`500 ms` cap), enabling faster-than-real-time multi-second transients without loss of accuracy (@fig:nri-aclp left). On the Phénix End-of-Life `CRW` control-rod withdrawal benchmark (`160 MW` scaled `16 × 36 RZ`, `80`-shell pins, `100 cm` bank), enabling above-core load-pad (`ACLP`) flowering ($w_"pad" = 0.5$) attenuates the asymptotic relative power rise and core $Delta T_"out"$ excursion relative to the unflowered case ($w_"pad" = 0.0$) (@tab:nri-aclp, @fig:nri-aclp right).
+Longer plant transients test both macro-step adaptivity once prompt-jump dynamics decay and structural reactivity feedback mechanisms present in Phénix-class cores (`IAEA-TECDOC-1742`). Following a `-25 pcm` Superphénix negative reactivity insertion (`NRI`), the Creusot `C14` `pcqm_ctrl` controller smoothly relaxes the spatial shape step $Delta t_"shape"$ up to #sci(m7a-cpu-card.at(16), sig: 4) ms (`500 ms` cap), enabling faster-than-real-time multi-second transients without loss of accuracy (@fig:nri-aclp left). On the Phénix End-of-Life `CRW` control-rod withdrawal benchmark (`160 MW` scaled `16 × 36 RZ`, `80`-shell pins, `100 cm` bank), enabling above-core load-pad (`ACLP`) flowering ($w_"pad" = 0.5$) attenuates the asymptotic relative power rise and core $Delta T_"out"$ excursion relative to the unflowered case ($w_"pad" = 0.0$) (@tab:nri-aclp, @fig:nri-aclp right).
 
 #figure(
   kind: table,
@@ -1064,12 +1111,12 @@ Longer plant transients test both macro-step adaptivity once prompt-jump dynamic
       columns: (1.50fr, 1.22fr, 1.28fr),
       align: (left, right, left),
       table.header([*Transient Observable*], [*Value*], [*Model / Gate*]),
-      [Superphénix `-25 pcm` `NRI` max $Delta t_"shape"$ (ms)], [#sci(m7a-card.at(16), sig: 4)], [Gate $>= 5.00 times 10^1 thin "ms"$ (`pcqm_ctrl` C14)],
+      [Superphénix `-25 pcm` `NRI` max $Delta t_"shape"$ (ms)], [#sci(m7a-cpu-card.at(16), sig: 4)], [Gate $>= 5.00 times 10^1 thin "ms"$ (`pcqm_ctrl` C14)],
       [Phénix `CRW` ($w_"pad" = 0.5$ `ACLP` on)], [#sci(phenix-summary.at(2), sig: 5) $P\/P_0$], [$Delta T_"out" = #sci(phenix-summary.at(4), sig: 4) thin "K"$ · $T_"fuel" = #sci(phenix-summary.at(6), sig: 4) thin "K"$],
       [Phénix `CRW` ($w_"pad" = 0.0$ `ACLP` off)], [#sci(phenix-summary.at(3), sig: 5) $P\/P_0$], [$Delta T_"out" = #sci(phenix-summary.at(5), sig: 4) thin "K"$ (flowering off)],
     )
   ],
-  caption: [Superphénix `-25 pcm` `NRI` macro-step relaxation and Phénix End-of-Life `CRW` (`160 MW` scaled `16 × 36 RZ` model, `100 cm` bank) observables comparing active vs. disabled `ACLP` flowering from `docs/results/m7a_scorecard/scorecard.csv` and `phenix_crw/phenix_crw_summary.csv`.],
+  caption: [Superphénix `-25 pcm` `NRI` macro-step relaxation and Phénix End-of-Life `CRW` (`160 MW` scaled `16 × 36 RZ` model, `100 cm` bank) observables comparing active vs. disabled `ACLP` flowering from #raw("docs/" + oecd-dir + "scorecard.csv") and `phenix_crw/phenix_crw_summary.csv`.],
 ) <tab:nri-aclp>
 
 #figure(
@@ -1089,7 +1136,7 @@ Longer plant transients test both macro-step adaptivity once prompt-jump dynamic
 
 #hw-strip(m8c-scurve-meta-rows)
 
-Evaluating a full #m8c-scurve-row.at(3)-point `21-SCP` control-rod worth S-curve directly on the full `919`-assembly `Tri(1) × 40L` (#m8c-scurve-row.at(1) cells, #m8c-scurve-row.at(2) energy groups) core exercises the warp-coalesced batched GPU engine across #m8c-scurve-row.at(4) simultaneous device replicas in #m8c-scurve-row.at(5) batches (#sci(m8c-scurve-row.at(12), sig: 4) GiB active lane memory; #sci(m8c-scurve-meta.at(14), sig: 4) GB/s on-device kernel throughput). Across all `21` insertion positions, batched execution recovers the independent single-core solve eigenvalues within `max` $|Delta k_"eff"| = #sci(m8c-scurve-row.at(9), sig: 3)$ (well inside the $1.0 times 10^(-10)$ parity gate) and `max` relative flux norm difference #sci(m8c-scurve-row.at(10), sig: 3), yielding a smooth total bank worth of #sci(m8c-scurve-row.at(11), sig: 5) pcm in #sci(m8c-scurve-row.at(7), sig: 3) s batched production runtime (with the independent #sci(m8c-scurve-row.at(6), sig: 3) s parity verification pass reported separately from production timing). Because a single `220,560 × 33G` solve already saturates GPU memory bandwidth ($~1.07 thin "TB/s"$ on G4 Blackwell), replicating full BSR coefficients across #m8c-scurve-row.at(4) independent lanes limits multi-lane speedup to #sci(m8c-scurve-row.at(8), sig: 4)$times$ until CSR sparsity and unperturbed assembly blocks are shared across lanes (@tab:m8c-scurve, @fig:m8c-scurve).
+Evaluating a full #m8c-scurve-row.at(3)-point `21-SCP` control-rod worth S-curve directly on the full `919`-assembly `Tri(1) × 40L` (#m8c-scurve-row.at(1) cells, #m8c-scurve-row.at(2) energy groups) core exercises the warp-coalesced batched GPU engine across #m8c-scurve-row.at(4) simultaneous device replicas in #m8c-scurve-row.at(5) batches (#sci(m8c-scurve-row.at(12), sig: 4) GiB active lane memory; #sci(m8c-scurve-meta.at(14), sig: 4) GB/s on-device kernel throughput). Across all `21` insertion positions, batched execution recovers the independent single-core solve eigenvalues within `max` $|Delta k_"eff"| = #sci(m8c-scurve-row.at(9), sig: 3)$ (well inside the $1.0 times 10^(-10)$ parity gate) and `max` relative flux norm difference #sci(m8c-scurve-row.at(10), sig: 3), yielding a smooth total bank worth of #sci(m8c-scurve-row.at(11), sig: 5) pcm in #sci(m8c-scurve-row.at(7), sig: 3) s batched production runtime (#sci(m8c-scurve-meta.at(15), sig: 3) J prorated energy vs. #sci(m8c-scurve-raw-energy, sig: 3) J integrated across both the batched pass and the #sci(m8c-scurve-row.at(6), sig: 3) s independent parity verification pass). Because a single `220,560 × 33G` solve already saturates GPU memory bandwidth ($~1.07 thin "TB/s"$ on G4 Blackwell), replicating full BSR coefficients across #m8c-scurve-row.at(4) independent lanes limits multi-lane speedup to #sci(m8c-scurve-row.at(8), sig: 4)$times$ until CSR sparsity and unperturbed assembly blocks are shared across lanes (@tab:m8c-scurve, @fig:m8c-scurve).
 
 #figure(
   kind: table,
@@ -1118,7 +1165,7 @@ Evaluating a full #m8c-scurve-row.at(3)-point `21-SCP` control-rod worth S-curve
 
 #hw-strip(m8c-steady-meta-rows)
 
-Applying Latin Hypercube Sampling (`LHS`) across coupled nuclear-data (`238U`, `239-241Pu`, `23Na`, `56Fe`) and thermal-hydraulic closure uncertainties (`fuel_conductivity`, `gap_conductance`, `wall_heat_transfer`, `bundle_friction`) over `59` full-core `Tri(1) × 40L` coupled SP3 + multi-channel equilibrium replicas evaluates first-order non-parametric Wilks `95/95` tolerance limits in a single pass (`0` failed replicas, #sci(m8c-steady-meta.at(14), sig: 4) GB/s on-device kernel throughput in #sci(m8c-steady-meta.at(13), sig: 3) MiB VRAM). Criticality uncertainty is dominated by `239Pu` fission ($r_s = #sci(spearman-of(m8c-steady-rows, "k_hot", "pu239_fission"), sig: 3, plus: true)$) and `238U` capture ($r_s = #sci(spearman-of(m8c-steady-rows, "k_hot", "u238_capture"), sig: 3, plus: true)$, $sigma(k) = #sci(m8c-steady-rows.at(1).at(4), sig: 4)$), whereas peak MOX fuel centerline temperature and solidus melt margin remain strictly bounded by pellet thermal conductivity and Ross--Stoute gap conductance (`95/95` upper peak fuel #sci(find-output-row(m8c-steady-rows, "t_fuel_peak_k").at(7), sig: 4) K, `95/95` lower melt margin #sci(find-output-row(m8c-steady-rows, "melt_margin_k").at(6), sig: 4) K). On thermal-hydraulic redistribution (@tab:m8c-steady, @fig:m8c-steady-cdfs), higher `bundle_friction` correlates negatively with outer-core `T_Na,out` ($r_s = #sci(spearman-of(m8c-steady-rows, "t_na_out_max_k", "bundle_friction"), sig: 3)$) and positively with `min_boil_margin_k` ($r_s = #sci(spearman-of(m8c-steady-rows, "min_boil_margin_k", "bundle_friction"), sig: 3, plus: true)$): under fixed `16,400 kg/s` total core flow, elevating Cheng--Todreas bundle friction increases resistance proportionally more in lightly orificed `ASS1` (`K_orif = 10`) IC MOX channels than in orifice-dominated `ASS4` (`K_orif = 38`) limiting OC MOX bundles, shifting coolant into the hottest outer assemblies while higher core pressure drop $Delta P_"core"$ raises $Tsat (P)$.
+Applying Latin Hypercube Sampling (`LHS`) across coupled nuclear-data (`238U`, `239-241Pu`, `23Na`, `56Fe`) and thermal-hydraulic closure uncertainties (`fuel_conductivity`, `gap_conductance`, `wall_heat_transfer`, `bundle_friction`) over `59` full-core `Tri(1) × 40L` coupled SP3 + multi-channel equilibrium replicas evaluates first-order non-parametric Wilks `95/95` tolerance limits in a single pass (`0` failed replicas, #sci(m8c-steady-meta.at(14), sig: 4) GB/s on-device kernel throughput in #sci(m8c-steady-meta.at(13), sig: 3) MiB VRAM). Criticality uncertainty is dominated by `239Pu` fission ($r_s = #sci(spearman-of(m8c-steady-rows, "k_hot", "pu239_fission"), sig: 3, plus: true)$) and `238U` capture ($r_s = #sci(spearman-of(m8c-steady-rows, "k_hot", "u238_capture"), sig: 3, plus: true)$, $sigma(k) = #sci(m8c-steady-rows.at(1).at(4), sig: 4)$), whereas peak MOX fuel centerline temperature and solidus melt margin remain strictly bounded by pellet thermal conductivity and Ross--Stoute gap conductance (`95/95` upper peak fuel #sci(find-output-row(m8c-steady-rows, "t_fuel_peak_k").at(7), sig: 4) K, `95/95` lower melt margin #sci(find-output-row(m8c-steady-rows, "melt_margin_k").at(6), sig: 4) K). On thermal-hydraulic redistribution (@tab:m8c-steady, @fig:m8c-steady-cdfs), higher `bundle_friction` correlates negatively with outer-core $T_"Na,out"$ ($r_s = #sci(spearman-of(m8c-steady-rows, "t_na_out_max_k", "bundle_friction"), sig: 3)$) and positively with minimum sodium boiling margin $Delta T_"sub,min"$ ($r_s = #sci(spearman-of(m8c-steady-rows, "min_boil_margin_k", "bundle_friction"), sig: 3, plus: true)$): under fixed `16,400 kg/s` total core flow, elevating Cheng--Todreas bundle friction increases resistance proportionally more in lightly orificed `ASS1` ($K_"orif" = 10$) IC MOX channels than in orifice-dominated `ASS4` ($K_"orif" = 38$) limiting OC MOX bundles, shifting coolant into the hottest outer assemblies while higher core pressure drop $Delta P_"core"$ raises $Tsat (P)$.
 
 #[
   #show figure.where(kind: table): set block(breakable: true)

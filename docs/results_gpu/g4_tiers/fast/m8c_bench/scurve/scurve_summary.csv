@@ -1,0 +1,2 @@
+mesh,cells,groups,points,lanes,batches,independent_s,batched_s,speedup,max_dk,max_dflux,worth_pcm,lanes_vram_gib
+Hex1x8L,7352,33,3,3,1,0.541,0.657,0.823,2.368e-11,1.278e-7,2427.40,0.92

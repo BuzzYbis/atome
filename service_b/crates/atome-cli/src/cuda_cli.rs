@@ -31,7 +31,9 @@ use atome_th::{
     ThSpatialMapper, build_spx_core_channels, compute_subchannel_flow_split,
 };
 use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
-use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg};
+use atome_viz::heatmap::{
+    ColorMap, HeatmapSpec, PolygonMesh2d, quantile_lower_range, write_polygon_heatmap_svg_range,
+};
 
 use crate::backend::{ComputeBackend, CudaBackendCtx};
 use crate::oracle_cli::closed_chain_csr;
@@ -1027,17 +1029,33 @@ fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Resu
         .graph
         .export_viz_polygons_cm()
         .map_err(|e| format!("m8b viz polys: {e:?}"))?;
+    let t_min = viz
+        .t_na_sub_out_k
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let t_max = viz
+        .t_na_sub_out_k
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let v_range = quantile_lower_range(&viz.t_na_sub_out_k, 0.20)
+        .map_err(|e| format!("m8b subchannel range: {e}"))?;
     let sub_subtitle = format!(
-        "SA #{} (q={}, r={}) · 546-subchannel MOX · {gpu_tag}",
+        "SA #{} (q={}, r={}) · T = {t_min:.1}–{t_max:.1} K · {gpu_tag}",
         viz.sa_index, viz.q, viz.r
     );
-    write_polygon_heatmap_svg(
+    let mesh_2d = PolygonMesh2d {
+        points_2d: &pts,
+        verts_per_cell: vpc,
+        cell_vertices: &cv,
+    };
+    write_polygon_heatmap_svg_range(
         &out_dir.join("m8b_gpu_subchannel_outlet.svg"),
-        &pts,
-        vpc,
-        &cv,
+        &mesh_2d,
         &viz.t_na_sub_out_k,
         None,
+        Some(v_range),
         &HeatmapSpec {
             title: "GPU 546-Subchannel Outlet Sodium Temperature",
             subtitle: &sub_subtitle,

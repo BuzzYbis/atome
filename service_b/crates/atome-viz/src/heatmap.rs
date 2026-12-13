@@ -999,26 +999,98 @@ fn write_vector_polygons(
     }
 }
 
-/// Renders an isotropic 1:1 polygonal 2D core map (hexagons `verts_per_cell = 6` or sub-triangles
-/// `verts_per_cell = 3`) to a publication-grade vector SVG heatmap.
-///
-/// Optionally highlights material/region boundaries when `region_ids` (`len == values.len()`) is supplied.
+/// 2D polygonal mesh descriptor passed to [`write_polygon_heatmap_svg_range`].
+#[derive(Clone, Copy, Debug)]
+pub struct PolygonMesh2d<'a> {
+    /// Vertex 2D coordinates `[x, y]`.
+    pub points_2d: &'a [[f64; 2]],
+    /// Fixed number of vertices per polygon cell (`3` for triangles, `6` for hexagons).
+    pub verts_per_cell: usize,
+    /// Flat cell-vertex index array (`values.len() * verts_per_cell`).
+    pub cell_vertices: &'a [u32],
+}
+
+/// Computes `(p_lo, vmax)` where `p_lo` is the `lower_q` empirical quantile (`0.0 <= lower_q < 1.0`),
+/// preventing a small subset of cold boundary cells from compressing bulk interior contrast.
+/// Falls back to `(vmin, vmax)` if the clamped range would collapse.
 ///
 /// # Errors
-/// Returns `VizError::InvalidData` on mismatched vertex/cell arrays, out-of-bounds indices, or
-/// non-finite values, or `VizError::Io` on write failure.
-pub fn write_polygon_heatmap_svg(
+/// Returns [`VizError::InvalidData`] if `values` is empty, contains non-finite values, or `lower_q` is out of `[0, 1)`.
+pub fn quantile_lower_range(values: &[f64], lower_q: f64) -> Result<(f64, f64), VizError> {
+    if values.is_empty() {
+        return Err(VizError::InvalidData(
+            "quantile range requires non-empty values".to_owned(),
+        ));
+    }
+    if !lower_q.is_finite() || !(0.0..1.0).contains(&lower_q) {
+        return Err(VizError::InvalidData(format!(
+            "lower_q ({lower_q}) must lie in [0, 1)"
+        )));
+    }
+    for &v in values {
+        if !v.is_finite() {
+            return Err(VizError::InvalidData(format!(
+                "non-finite value in quantile range: {v}"
+            )));
+        }
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let max_i = sorted.len() - 1;
+    let idx = cast::f64_to_usize_nonneg((lower_q * cast::usize_to_f64(max_i)).floor()).min(max_i);
+    let (v_min, v_lo, v_hi) = (sorted[0], sorted[idx], sorted[max_i]);
+    if (v_hi - v_lo).abs() <= 1.0e-12 * v_hi.abs().max(1.0) {
+        Ok((v_min, v_hi))
+    } else {
+        Ok((v_lo, v_hi))
+    }
+}
+
+fn resolve_polygon_color_bounds(
+    values: &[f64],
+    value_range: Option<(f64, f64)>,
+    colormap: ColorMap,
+) -> Result<(f64, f64, [String; 5]), VizError> {
+    let (data_min, data_max) = compute_color_range(values, colormap)?;
+    let (v_lo, v_hi) = match value_range {
+        Some((r_lo, r_hi)) => {
+            if !r_lo.is_finite() || !r_hi.is_finite() || r_lo >= r_hi {
+                return Err(VizError::InvalidData(format!(
+                    "explicit value_range ({r_lo}, {r_hi}) must be finite with r_lo < r_hi"
+                )));
+            }
+            (r_lo, r_hi)
+        }
+        None => (data_min, data_max),
+    };
+    let mut cb_labels = format_colorbar_ticks(v_lo, v_hi);
+    if v_lo > data_min + 1.0e-9 * (data_max - data_min).max(1.0) {
+        cb_labels[0] = format!("≤{}", cb_labels[0]);
+    }
+    Ok((v_lo, v_hi, cb_labels))
+}
+
+/// Renders an isotropic 1:1 polygonal 2D core map (hexagons `verts_per_cell = 6` or sub-triangles
+/// `verts_per_cell = 3`) to a publication-grade vector SVG heatmap, with optional explicit
+/// `(v_lo, v_hi)` colorbar clamping and optional `region_ids` boundary overlays.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` on mismatched vertex/cell arrays, invalid `value_range`,
+/// out-of-bounds indices, or non-finite values, or `VizError::Io` on write failure.
+pub fn write_polygon_heatmap_svg_range(
     path: &Path,
-    points_2d: &[[f64; 2]],
-    verts_per_cell: usize,
-    cell_vertices: &[u32],
+    mesh: &PolygonMesh2d<'_>,
     values: &[f64],
     region_ids: Option<&[usize]>,
+    value_range: Option<(f64, f64)>,
     spec: &HeatmapSpec<'_>,
 ) -> Result<(), VizError> {
+    let (points_2d, verts_per_cell, cell_vertices) =
+        (mesh.points_2d, mesh.verts_per_cell, mesh.cell_vertices);
     let (dom_x0, dom_x1, dom_y0, dom_y1) =
         compute_polygon_bounds(points_2d, verts_per_cell, cell_vertices, values, region_ids)?;
-    let (v_lo, v_hi) = compute_color_range(values, spec.colormap)?;
+    let (v_lo, v_hi, cb_labels) =
+        resolve_polygon_color_bounds(values, value_range, spec.colormap)?;
     ensure_parent_dir(path)?;
 
     let (y_ticks, y_step) = nice_ticks(dom_y0, dom_y1, 6);
@@ -1026,7 +1098,6 @@ pub fn write_polygon_heatmap_svg(
         .iter()
         .map(|&y| format_tick_label(y, y_step))
         .collect();
-    let cb_labels = format_colorbar_ticks(v_lo, v_hi);
     let (left_margin, right_margin, max_y_tick_w, max_cb_tick_w) =
         compute_horizontal_margins(&y_labels, &cb_labels);
     let top_margin = if spec.subtitle.is_empty() {
@@ -1105,6 +1176,31 @@ pub fn write_polygon_heatmap_svg(
 
     fs::write(path, svg)?;
     Ok(())
+}
+
+/// Renders an isotropic 1:1 polygonal 2D core map (hexagons `verts_per_cell = 6` or sub-triangles
+/// `verts_per_cell = 3`) to a publication-grade vector SVG heatmap.
+///
+/// Optionally highlights material/region boundaries when `region_ids` (`len == values.len()`) is supplied.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` on mismatched vertex/cell arrays, out-of-bounds indices, or
+/// non-finite values, or `VizError::Io` on write failure.
+pub fn write_polygon_heatmap_svg(
+    path: &Path,
+    points_2d: &[[f64; 2]],
+    verts_per_cell: usize,
+    cell_vertices: &[u32],
+    values: &[f64],
+    region_ids: Option<&[usize]>,
+    spec: &HeatmapSpec<'_>,
+) -> Result<(), VizError> {
+    let mesh = PolygonMesh2d {
+        points_2d,
+        verts_per_cell,
+        cell_vertices,
+    };
+    write_polygon_heatmap_svg_range(path, &mesh, values, region_ids, None, spec)
 }
 
 fn write_categorical_axes_and_legend(
@@ -1616,5 +1712,59 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).expect("cleanup dense poly temp dir");
+    }
+
+    #[test]
+    fn quantile_lower_range_clamps_cold_outliers_with_le_tick() {
+        let dir = crate::unique_temp_dir("heatmap_quantile_clamp");
+        let pts = [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [3.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 1.0],
+            [2.0, 1.0],
+            [3.0, 1.0],
+            [0.0, 2.0],
+            [1.0, 2.0],
+        ];
+        let verts = [
+            0_u32, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 4, 5, 9, 8, 5, 6, 9, 8,
+        ];
+        let vals = [790.0, 845.0, 860.0, 875.0, 890.0];
+        let (v_lo, v_hi) = quantile_lower_range(&vals, 0.20).expect("quantile range");
+        assert!((v_lo - 790.0).abs() < 1.0e-12);
+        assert!((v_hi - 890.0).abs() < 1.0e-12);
+        // 11-cell distribution with 2 cold outliers -> p20 (idx floor(0.20*10)=2) hits 845 K
+        let vals11 = [
+            790.0, 795.0, 845.0, 850.0, 855.0, 860.0, 865.0, 870.0, 875.0, 880.0, 890.0,
+        ];
+        let (q_lo, q_hi) = quantile_lower_range(&vals11, 0.20).expect("p20 range");
+        assert!((q_lo - 845.0).abs() < 1.0e-12);
+        assert!((q_hi - 890.0).abs() < 1.0e-12);
+
+        let path = dir.join("clamped_poly.svg");
+        let mesh = PolygonMesh2d {
+            points_2d: &pts,
+            verts_per_cell: 4,
+            cell_vertices: &verts,
+        };
+        let spec = HeatmapSpec {
+            title: "Quantile Clamped Turbo",
+            subtitle: "p20-max spread",
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "T [K]",
+            colormap: ColorMap::Turbo,
+            show_cell_edges: true,
+        };
+        write_polygon_heatmap_svg_range(&path, &mesh, &vals, None, Some((845.0, 890.0)), &spec)
+            .expect("clamped svg");
+        let svg = fs::read_to_string(&path).expect("read clamped svg");
+        assert!(svg.contains("≤845"));
+        assert!(svg.contains("#30123b"));
+        assert!(svg.contains("#7a0403"));
+        fs::remove_dir_all(&dir).expect("cleanup quantile clamp dir");
     }
 }

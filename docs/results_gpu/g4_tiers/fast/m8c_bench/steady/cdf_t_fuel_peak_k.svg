@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
+  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="395.02" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Steady-state BEPU, 59 replicas: Peak fuel temperature [K]</text>
+    <line x1="197.57" y1="86.00" x2="197.57" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="197.57" y1="428.00" x2="197.57" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="197.57" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">2500</text>
+    <line x1="346.91" y1="86.00" x2="346.91" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="346.91" y1="428.00" x2="346.91" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="346.91" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">2600</text>
+    <line x1="496.24" y1="86.00" x2="496.24" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="496.24" y1="428.00" x2="496.24" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="496.24" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">2700</text>
+    <line x1="645.57" y1="86.00" x2="645.57" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="645.57" y1="428.00" x2="645.57" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="645.57" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">2800</text>
+    <line x1="81.00" y1="428.00" x2="740.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="428.00" x2="81.00" y2="428.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="428.00" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="81.00" y1="362.80" x2="740.00" y2="362.80" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="362.80" x2="81.00" y2="362.80" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="362.80" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.2</text>
+    <line x1="81.00" y1="297.61" x2="740.00" y2="297.61" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="297.61" x2="81.00" y2="297.61" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="297.61" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.4</text>
+    <line x1="81.00" y1="232.41" x2="740.00" y2="232.41" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="232.41" x2="81.00" y2="232.41" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="232.41" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.6</text>
+    <line x1="81.00" y1="167.22" x2="740.00" y2="167.22" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="167.22" x2="81.00" y2="167.22" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="167.22" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.8</text>
+    <line x1="81.00" y1="102.02" x2="740.00" y2="102.02" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="75.00" y1="102.02" x2="81.00" y2="102.02" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="69.00" y="102.02" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1.0</text>
+    <polyline points="81.00,422.47 168.24,416.95 173.69,411.42 180.41,405.90 180.71,400.37 180.86,394.85 204.99,389.32 210.94,383.80 223.77,378.27 233.10,372.75 237.81,367.22 248.92,361.70 255.80,356.17 255.85,350.65 261.02,345.12 261.88,339.60 268.33,334.07 274.50,328.55 277.13,323.02 284.16,317.50 285.52,311.97 288.51,306.45 296.37,300.92 298.26,295.40 299.46,289.87 299.76,284.35 300.64,278.82 301.10,273.30 306.31,267.77 313.54,262.25 314.79,256.72 326.66,251.20 332.28,245.67 341.07,240.15 353.96,234.62 356.82,229.10 363.06,223.57 368.78,218.05 368.93,212.52 375.03,207.00 383.01,201.47 387.37,195.95 395.57,190.42 402.96,184.90 436.89,179.37 443.10,173.85 450.76,168.32 453.61,162.80 453.96,157.27 469.92,151.75 485.26,146.22 494.56,140.70 533.80,135.17 537.18,129.65 565.44,124.12 579.71,118.60 590.92,113.07 644.66,107.55 740.00,102.02" fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="81.00" y="86.00" width="659.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <rect x="81.00" y="40.00" width="659.00" height="36.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <line x1="356.94" y1="58.00" x2="382.94" y2="58.00" stroke="#2563eb" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="390.94" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">replicas</text>
+    <text x="410.50" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Peak fuel temperature [K]</text>
+    <text x="26.83" y="257.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.83 257.00)">Empirical cumulative probability</text>
+  </g>
+</svg>

@@ -1,0 +1,5 @@
+stage,scale,replicas,wall_s,metric_1,value_1,metric_2,value_2,metric_3,value_3
+scurve,Hex1x8Lx33G 7352 cells,3,1.197,batched_s,6.566345e-1,independent_s,5.406190e-1,max_dk,2.368e-11
+steady,Hex1x8L 2G 7352 cells (synthetic; failed 0),59,9.898,k_std_pcm,1.690166e3,t_fuel_peak_upper_k,2.863235e3,nominal_t_fuel_peak_k,2.600691e3
+transient_crw,4x6 RZ 20 s (boiled 0; failed 0; fan window 20 s),59,0.948,peak_power_upper,1.417968e0,peak_t_fuel_upper_k,2.287873e3,t_boil_lower_s,2.000000e1
+transient_ulof,4x6 RZ 20 s (boiled 0; failed 0; fan window 20 s),59,1.096,peak_power_upper,1.000144e0,peak_t_fuel_upper_k,2.015947e3,t_boil_lower_s,2.000000e1

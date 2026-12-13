@@ -16,3 +16,4 @@ m7a_oecd,"140x140x180"
 m7b_nem,"ref_tri=4 sector=40L/80L cusp=1%"
 m8a_subchannel,"nhot=37 nz=60 shells(48+16)"
 m8b_gpu,"Tri(2)x60 cram=16384 th_nz=60 shells(48+16) full117k=true"
+preserved_sub_csvs,true

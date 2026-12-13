@@ -277,12 +277,10 @@
 
     This project uses AI tools to assist with parts of the generation, formatting, and review of its documentation and code. All physical models, equations, and verification checks remain under the author's direction and are validated against primary literature and automated tests.
   ]
-  if not compact-frontmatter {
-    page(numbering: none, header: none, footer: none, margin: (x: 2.5cm, y: 2.5cm), {
-      align(left + horizon, text(font: title-font, size: 10.5pt)[#colophon-body])
-      align(right, line(length: 60%, stroke: 1pt + luma(17)))
-    })
-  }
+  page(numbering: none, header: none, footer: none, margin: (x: 2.5cm, y: 2.5cm), {
+    align(left + horizon, text(font: title-font, size: 10.5pt)[#colophon-body])
+    align(right, line(length: 60%, stroke: 1pt + luma(17)))
+  })
 
   // Roman-numeral front matter
   set page(numbering: "i")
@@ -332,25 +330,6 @@
       pagebreak(weak: true)
       outline(title: [List of Figures], target: figure.where(kind: image))
     }
-  }
-
-  if compact-frontmatter {
-    v(1.1em)
-    block(
-      width: 100%,
-      breakable: false,
-      fill: luma(248),
-      stroke: (left: 2pt + luma(90), rest: 0.4pt + luma(205)),
-      inset: (x: 10pt, y: 8pt),
-      radius: (right: 3pt),
-      [
-        #set par(leading: 0.72em, spacing: 0.65em)
-        #text(font: title-font, size: 9pt)[
-          *License, Attribution & Review Note* #linebreak()
-          #colophon-body
-        ]
-      ],
-    )
   }
 
   if nomenclature != none {

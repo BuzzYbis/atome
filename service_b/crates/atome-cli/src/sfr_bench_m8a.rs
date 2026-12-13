@@ -16,7 +16,9 @@ use atome_th::{
     SubchannelThModel, solve_subchannel_assembly_steady, spx_orifice_loss_k,
 };
 use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
-use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg};
+use atome_viz::heatmap::{
+    ColorMap, HeatmapSpec, PolygonMesh2d, quantile_lower_range, write_polygon_heatmap_svg_range,
+};
 
 use crate::backend::ComputeBackend;
 use crate::precision::{PrecisionTier, SimPrecision, clamp_gpu_shells, parse_precision_flag};
@@ -527,17 +529,24 @@ fn write_m8a_svgs(
     let (pts, vpc, cv) = hot_graph
         .export_viz_polygons_cm()
         .map_err(|e| format!("m8a viz polys: {e:?}"))?;
+    let t_min = t_out_sub.iter().copied().fold(f64::INFINITY, f64::min);
+    let v_range =
+        quantile_lower_range(t_out_sub, 0.20).map_err(|e| format!("m8a subchannel range: {e}"))?;
     let sub_subtitle = format!(
-        "Hot MOX SA #{} (q={}, r={}), 271 Pins, T_{{max}} = {:.1} K, ΔT_{{out}} = {:.1} K",
-        sa0.sa_index, sa0.q, sa0.r, sa0.t_na_out_max_k, sa0.intra_dt_out_k
+        "Hot MOX SA #{} (q={}, r={}) · T = {:.1}–{:.1} K (ΔT_{{out}} = {:.1} K)",
+        sa0.sa_index, sa0.q, sa0.r, t_min, sa0.t_na_out_max_k, sa0.intra_dt_out_k
     );
-    write_polygon_heatmap_svg(
+    let mesh_2d = PolygonMesh2d {
+        points_2d: &pts,
+        verts_per_cell: vpc,
+        cell_vertices: &cv,
+    };
+    write_polygon_heatmap_svg_range(
         &out_dir.join("m8a_hot_sa_subchannels.svg"),
-        &pts,
-        vpc,
-        &cv,
+        &mesh_2d,
         t_out_sub,
         None,
+        Some(v_range),
         &HeatmapSpec {
             title: "546-Subchannel Outlet Sodium Temperature",
             subtitle: &sub_subtitle,

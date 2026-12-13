@@ -1,0 +1,3 @@
+rank,sa_index,q,r,zone,power_mw,fq_sa,mdot_kg_s,tier1_t_fuel_max_k,tier2a_t_fuel_max_k,tier1_t_clad_in_k,tier2a_t_clad_in_k,t_na_out_mean_k,t_na_out_max_k,intra_dt_out_k,energy_balance_rel_err
+1,182,-9,2,OC_MOX,10.1718,1.080265,43.5807,2600.4389,2555.1848,892.3065,915.5321,852.3892,877.8961,76.4905,1.8312e-16
+2,674,7,-9,OC_MOX,10.1718,1.080265,43.5807,2600.4389,2555.1848,892.3065,915.5321,852.3892,877.8961,76.4905,1.2818e-15

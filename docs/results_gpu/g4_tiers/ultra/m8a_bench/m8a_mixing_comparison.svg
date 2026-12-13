@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 518" width="760" height="518">
+  <rect x="0" y="0" width="760" height="518" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="381.37" y="28" text-anchor="middle" font-size="20.2" font-weight="700">Cheng–Todreas Wire-Wrap Attenuation Across 271-Pin MOX Bundle</text>
+    <line x1="210.96" y1="114.00" x2="210.96" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="210.96" y1="456.00" x2="210.96" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="210.96" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="345.32" y1="114.00" x2="345.32" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="345.32" y1="456.00" x2="345.32" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="345.32" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">40</text>
+    <line x1="479.68" y1="114.00" x2="479.68" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="479.68" y1="456.00" x2="479.68" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="479.68" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">60</text>
+    <line x1="614.04" y1="114.00" x2="614.04" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="614.04" y1="456.00" x2="614.04" y2="462.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="614.04" y="479.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">80</text>
+    <line x1="85.00" y1="456.00" x2="740.00" y2="456.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="456.00" x2="85.00" y2="456.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="456.00" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="85.00" y1="352.48" x2="740.00" y2="352.48" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="352.48" x2="85.00" y2="352.48" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="352.48" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">50</text>
+    <line x1="85.00" y1="248.96" x2="740.00" y2="248.96" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="248.96" x2="85.00" y2="248.96" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="248.96" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
+    <line x1="85.00" y1="145.45" x2="740.00" y2="145.45" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="79.00" y1="145.45" x2="85.00" y2="145.45" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="73.00" y="145.45" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">150</text>
+    <polyline points="85.00,452.03 101.79,447.52 118.59,442.50 135.38,436.95 152.18,430.89 168.97,424.33 185.77,417.30 202.56,409.80 219.36,401.86 236.15,393.51 252.95,384.78 269.74,375.68 286.54,366.26 303.33,356.55 320.13,346.59 336.92,336.40 353.72,326.04 370.51,315.55 387.31,304.95 404.10,294.31 420.90,283.65 437.69,273.03 454.49,262.48 471.28,252.05 488.08,241.77 504.87,231.70 521.67,221.87 538.46,212.31 555.26,203.07 572.05,194.18 588.85,185.67 605.64,177.57 622.44,169.90 639.23,162.70 656.03,155.98 672.82,149.76 689.62,144.06 706.41,138.89 723.21,134.25 740.00,130.16" fill="none" stroke="#dc2626" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="85.00,452.14 101.79,447.83 118.59,443.09 135.38,437.93 152.18,432.36 168.97,426.32 185.77,419.89 202.56,413.08 219.36,405.92 236.15,398.43 252.95,390.65 269.74,382.60 286.54,374.33 303.33,365.86 320.13,357.23 336.92,348.47 353.72,339.63 370.51,330.75 387.31,321.87 404.10,313.02 420.90,304.24 437.69,295.58 454.49,287.06 471.28,278.38 488.08,269.80 504.87,261.45 521.67,253.37 538.46,245.58 555.26,238.14 572.05,231.05 588.85,224.36 605.64,218.09 622.44,212.26 639.23,206.89 656.03,202.01 672.82,197.63 689.62,193.63 706.41,190.00 723.21,186.88 740.00,184.27" fill="none" stroke="#d97706" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="85.00,452.14 101.79,447.84 118.59,443.10 135.38,437.94 152.18,432.38 168.97,426.36 185.77,419.94 202.56,413.16 219.36,406.03 236.15,398.58 252.95,390.85 269.74,382.86 286.54,374.60 303.33,366.14 320.13,357.52 336.92,348.79 353.72,339.98 370.51,331.13 387.31,322.28 404.10,313.47 420.90,304.75 437.69,296.15 454.49,287.70 471.28,279.28 488.08,271.07 504.87,263.12 521.67,255.47 538.46,248.13 555.26,241.16 572.05,234.56 588.85,228.39 605.64,222.64 622.44,217.36 639.23,212.56 656.03,208.26 672.82,204.46 689.62,201.07 706.41,198.05 723.21,195.54 740.00,193.55" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="85.00,453.40 101.79,450.51 118.59,447.32 135.38,443.85 152.18,440.11 168.97,436.11 185.77,431.85 202.56,427.37 219.36,422.67 236.15,417.77 252.95,412.69 269.74,407.44 286.54,402.05 303.33,396.55 320.13,390.95 336.92,385.29 353.72,379.58 370.51,373.85 387.31,368.13 404.10,362.44 420.90,356.78 437.69,351.15 454.49,345.62 471.28,340.22 488.08,334.97 504.87,329.90 521.67,325.03 538.46,320.38 555.26,315.97 572.05,311.82 588.85,307.95 605.64,304.37 622.44,301.10 639.23,298.14 656.03,295.50 672.82,293.20 689.62,291.24 706.41,289.62 723.21,288.35 740.00,287.40" fill="none" stroke="#059669" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="85.00" y="114.00" width="655.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <rect x="85.00" y="40.00" width="655.00" height="64.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <line x1="177.14" y1="58.00" x2="203.14" y2="58.00" stroke="#dc2626" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="211.14" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">20% Tilt — Unmixed</text>
+    <line x1="412.31" y1="58.00" x2="438.31" y2="58.00" stroke="#d97706" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="446.31" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">20% Tilt — Mix + Cond</text>
+    <line x1="132.03" y1="86.00" x2="158.03" y2="86.00" stroke="#1d4ed8" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="166.03" y="86.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">20% Tilt — Mix + Cond + Swirl</text>
+    <line x1="464.70" y1="86.00" x2="490.70" y2="86.00" stroke="#059669" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="498.70" y="86.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">Uniform Power — Full</text>
+    <text x="412.50" y="505.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Axial Height z [cm]</text>
+    <text x="26.54" y="285.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.54 285.00)">Intra-Bundle Spread ΔT<tspan font-size="13.3" baseline-shift="sub">Na</tspan>(z) [K]</text>
+  </g>
+</svg>

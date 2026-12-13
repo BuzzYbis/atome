@@ -20,13 +20,15 @@ Options:
                        and write numbered stage tarballs live to export/, /content/, and Drive
                        after each phase finishes so you can download and unpack them mid-run:
                          01_oracle, 02_m0_m6, 03_m7_m8a, 04_m8b, 05_m8c_scurve, 06_m8c_steady,
-                         07_m8c_transient, plus the final rollup archive.
+                         07_m8c_transient, 08_jeff33 (gpu mode), plus the final rollup archive.
                        gpu = GPU tests, CPU-oracle parity, M8c pre-flight, phased M0-M8c suite,
                        then optional JEFF-3.3 bundle + M8c steady BEPU. Unpack tarballs at your
                        Mac repo root and compile PDFs there (`make docs` / `make docs-bench`).
   --mode jeff          CPU only (no GPU needed; slot argument `cpu`): build the JEFF-3.3 bundle
                        (Service A, JEFF-3.3 download, NJOY2016 GROUPR+ERRORR, OpenMC Tier 1
-                       decks, schema 2.0.0 covariances) on local disk, check with fast M8c.
+                       decks, schema 2.0.0 covariances) on local disk, emit
+                       `atome_jeff_01_bundle.tar.gz`, `atome_jeff_02_check.tar.gz`, and the
+                       final rollup `atome_colab_jeff.tar.gz`.
   --skip-jeff          gpu mode: skip the JEFF-3.3 bundle and its M8c run
   --rebuild-jeff       gpu mode: rebuild the JEFF-3.3 bundle even if this runtime has one
   --jeff-bundle <dir>  gpu mode: copy this schema 2.0.0 bundle (from --mode jeff archive)
@@ -329,21 +331,8 @@ GPU_STEP="setup"
 GPU_PACKED=0
 ARCHIVE_NAME="atome_colab_${GPU_SLOT}.tar.gz"
 
-# gpu mode: collect the logs, the GPU-test log, the oracle parity, the JEFF-3.3 bundle and a
-# SUMMARY.txt into the staging folder, then pack it with the suite's results into one archive.
-pack_gpu_mode() {
-  local status="$1"
-  local archive="${ROOT_DIR}/export/${ARCHIVE_NAME}"
-  local gpu_tests_log="${ROOT_DIR}/export/gpu_bench/${GPU_SLOT}/tests/gpu_tests.log"
-  local oracle_out="${CACHE_BASE}/m8b_runs/${GPU_SLOT}/cuda_oracle"
+stage_jeff_bundle_artifacts() {
   local f
-  if [[ -f "${gpu_tests_log}" ]]; then
-    cp "${gpu_tests_log}" "${STAGE_DIR}/logs/"
-  fi
-  if [[ -d "${oracle_out}" ]]; then
-    rm -rf "${STAGE_DIR}/cuda_oracle"
-    cp -R "${oracle_out}" "${STAGE_DIR}/cuda_oracle"
-  fi
   if [[ -f "${JEFF_BUNDLE}/manifest.json" ]]; then
     mkdir -p "${STAGE_DIR}/jeff33_bundle"
     for f in manifest.json bundle.h5 SHA256SUMS; do
@@ -359,6 +348,23 @@ pack_gpu_mode() {
     mkdir -p "${STAGE_DIR}/jeff33_bundle/json"
     cp "${JEFF_ROOT}/jeff33_work/json/"*.json "${STAGE_DIR}/jeff33_bundle/json/" 2>/dev/null || true
   fi
+}
+
+# gpu mode: collect the logs, the GPU-test log, the oracle parity, the JEFF-3.3 bundle and a
+# SUMMARY.txt into the staging folder, then pack it with the suite's results into one archive.
+pack_gpu_mode() {
+  local status="$1"
+  local archive="${ROOT_DIR}/export/${ARCHIVE_NAME}"
+  local gpu_tests_log="${ROOT_DIR}/export/gpu_bench/${GPU_SLOT}/tests/gpu_tests.log"
+  local oracle_out="${CACHE_BASE}/m8b_runs/${GPU_SLOT}/cuda_oracle"
+  if [[ -f "${gpu_tests_log}" ]]; then
+    cp "${gpu_tests_log}" "${STAGE_DIR}/logs/"
+  fi
+  if [[ -d "${oracle_out}" ]]; then
+    rm -rf "${STAGE_DIR}/cuda_oracle"
+    cp -R "${oracle_out}" "${STAGE_DIR}/cuda_oracle"
+  fi
+  stage_jeff_bundle_artifacts
   {
     echo "Atome Colab run (--mode ${MODE})"
     echo "run:        ${status}"
@@ -647,10 +653,13 @@ if [[ "${MODE}" == "jeff" ]]; then
   GPU_STEP="the JEFF-3.3 bundle"
   if build_jeff_bundle; then
     JEFF_STATUS="built"
+    [[ "${DRY_RUN}" -eq 0 ]] && stage_jeff_bundle_artifacts
+    publish_tar "atome_jeff_01_bundle.tar.gz" "export/colab_jeff/jeff33_bundle"
     GPU_STEP="the fast CPU check of the bundle"
     if run_cmd make -C "${ROOT_DIR}" m8c-bench "BUNDLE=${JEFF_BUNDLE}" M8C_STAGES=steady PRECISION=fast \
       M8C_LANES=4 "OUT_DIR=${STAGE_DIR}/m8c_jeff33_fast"; then
       JEFF_STATUS="built and checked (fast CPU M8c steady run)"
+      publish_tar "atome_jeff_02_check.tar.gz" "export/colab_jeff/m8c_jeff33_fast"
     else
       JEFF_STATUS="built; the fast CPU check FAILED (see logs/colab_run.log)"
     fi
@@ -663,11 +672,19 @@ if [[ "${MODE}" == "gpu" ]]; then
   GPU_STEP="the JEFF-3.3 bundle"
   if [[ "${SKIP_JEFF}" -eq 1 ]]; then
     echo "[atome-colab] --skip-jeff: no JEFF-3.3 bundle this run"
-  elif run_jeff33; then
-    JEFF_STATUS="ok"
   else
-    JEFF_STATUS="FAILED (see logs/colab_run.log)"
-    echo "[atome-colab] JEFF-3.3 step failed; the GPU results are still packed"
+    if run_jeff33; then
+      JEFF_STATUS="ok"
+    else
+      JEFF_STATUS="FAILED (see logs/colab_run.log)"
+      echo "[atome-colab] JEFF-3.3 step failed; the GPU results are still packed"
+    fi
+    if [[ "${DRY_RUN}" -eq 1 || -f "${JEFF_BUNDLE}/manifest.json" || -d "${STAGE_DIR}/m8c_jeff33" ]]; then
+      [[ "${DRY_RUN}" -eq 0 ]] && stage_jeff_bundle_artifacts
+      publish_tar "atome_${GPU_SLOT}_08_jeff33.tar.gz" \
+        "export/colab_${GPU_SLOT}/jeff33_bundle" \
+        "export/colab_${GPU_SLOT}/m8c_jeff33"
+    fi
   fi
 fi
 
@@ -707,7 +724,8 @@ if [[ "${MODE}" == "jeff" ]]; then
 
 [atome-colab] COMPLETE (mode=jeff, jeff33=${JEFF_STATUS}).
   Bundle (local disk of this runtime): ${JEFF_BUNDLE}
-  Archive: ${ARCHIVE_SRC}
+  Stage tarballs emitted live: ${EMITTED_TARS[*]}
+  Final rollup archive: ${ARCHIVE_SRC}
   Unpack locally on Mac, from the repository root:
     rm -rf export/colab_jeff && tar -xzf ${ARCHIVE_NAME}
   Then read export/colab_jeff/SUMMARY.txt; the bundle is in export/colab_jeff/jeff33_bundle.

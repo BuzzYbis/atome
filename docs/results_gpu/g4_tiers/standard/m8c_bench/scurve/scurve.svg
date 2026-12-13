@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
+  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+  <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
+    <text x="414.50" y="28" text-anchor="middle" font-size="22.0" font-weight="700">SCP S-curve, 11 points as one batch (220560x33G)</text>
+    <line x1="94.00" y1="86.00" x2="94.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="94.00" y1="428.00" x2="94.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="94.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="222.20" y1="86.00" x2="222.20" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="222.20" y1="428.00" x2="222.20" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="222.20" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.2</text>
+    <line x1="350.40" y1="86.00" x2="350.40" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="350.40" y1="428.00" x2="350.40" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="350.40" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.4</text>
+    <line x1="478.60" y1="86.00" x2="478.60" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="478.60" y1="428.00" x2="478.60" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="478.60" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.6</text>
+    <line x1="606.80" y1="86.00" x2="606.80" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="606.80" y1="428.00" x2="606.80" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="606.80" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.8</text>
+    <line x1="735.00" y1="86.00" x2="735.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="735.00" y1="428.00" x2="735.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="735.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">1.0</text>
+    <line x1="94.00" y1="428.00" x2="735.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="88.00" y1="428.00" x2="94.00" y2="428.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="82.00" y="428.00" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="94.00" y1="359.34" x2="735.00" y2="359.34" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="88.00" y1="359.34" x2="94.00" y2="359.34" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="82.00" y="359.34" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1000</text>
+    <line x1="94.00" y1="290.67" x2="735.00" y2="290.67" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="88.00" y1="290.67" x2="94.00" y2="290.67" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="82.00" y="290.67" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">2000</text>
+    <line x1="94.00" y1="222.01" x2="735.00" y2="222.01" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="88.00" y1="222.01" x2="94.00" y2="222.01" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="82.00" y="222.01" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">3000</text>
+    <line x1="94.00" y1="153.34" x2="735.00" y2="153.34" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="88.00" y1="153.34" x2="94.00" y2="153.34" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="82.00" y="153.34" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">4000</text>
+    <polyline points="94.00,428.00 158.10,416.70 222.20,392.71 286.30,355.90 350.40,308.10 414.50,253.35 478.60,198.60 542.70,152.66 606.80,122.03 670.90,106.96 735.00,102.29" fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="94.00" y="86.00" width="641.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <circle cx="94.00" cy="428.00" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="158.10" cy="416.70" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="222.20" cy="392.71" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="286.30" cy="355.90" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="350.40" cy="308.10" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="414.50" cy="253.35" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="478.60" cy="198.60" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="542.70" cy="152.66" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="606.80" cy="122.03" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="670.90" cy="106.96" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <circle cx="735.00" cy="102.29" r="4.0" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+    <rect x="94.00" y="40.00" width="641.00" height="36.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <line x1="322.74" y1="58.00" x2="348.74" y2="58.00" stroke="#2563eb" stroke-width="3"/>
+    <circle cx="335.74" cy="58.00" r="3.8" fill="#ffffff" stroke="#2563eb" stroke-width="2.1"/>
+    <text x="356.74" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">worth(insertion)</text>
+    <text x="414.50" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">SCP insertion (fraction of the fissile height)</text>
+    <text x="26.06" y="257.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.06 257.00)">Inserted worth [pcm]</text>
+  </g>
+</svg>
