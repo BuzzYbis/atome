@@ -23,8 +23,9 @@ use atome_neutronics::{MultiGroupOperator, TransportMode};
 #[cfg(feature = "cuda")]
 use cudarc::driver::PushKernelArg as _;
 
-/// Maximum GPU buffer budget (`64 MiB`) for material-deduplicated inter-group scatter tables.
-pub const MAX_DEDUP_SCATTER_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum GPU buffer budget (`512 MiB`) for material-deduplicated inter-group scatter tables
+/// (sufficient for per-assembly coupled 33-group Bondarenko states without host-coarse fallback).
+pub const MAX_DEDUP_SCATTER_BYTES: usize = 512 * 1024 * 1024;
 
 /// Material-deduplicated off-diagonal scattering table for zero-host-sync GPU group sweeps.
 #[derive(Clone, Debug, PartialEq)]
