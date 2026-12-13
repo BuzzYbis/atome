@@ -1,4 +1,4 @@
-s//! Pure Bondarenko self-shielding, `(sqrt(T), ln(sigma0))` interpolation, and isotopic
+//! Pure Bondarenko self-shielding, `(sqrt(T), ln(sigma0))` interpolation, and isotopic
 //! macroscopic condensation (`ATOME-SPEC-01` Ch. 3 & `ATOME-SPEC-02` Sec. 6.4.1).
 //!
 //! ## Bundle Reaction-Slot Contract (`Manifest::rx_names` & `Manifest::rx_ss_names`)
