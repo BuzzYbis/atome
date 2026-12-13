@@ -24,6 +24,30 @@ use crate::{
     run_viz_demo_with_config,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportGpuPhase {
+    All,
+    M0M6,
+    M7M8a,
+    M8b,
+    M8c,
+}
+
+impl ReportGpuPhase {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "all" => Ok(Self::All),
+            "m0-m6" => Ok(Self::M0M6),
+            "m7-m8a" => Ok(Self::M7M8a),
+            "m8b" => Ok(Self::M8b),
+            "m8c" => Ok(Self::M8c),
+            other => Err(format!(
+                "invalid --phase '{other}' (expected all|m0-m6|m7-m8a|m8b|m8c)"
+            )),
+        }
+    }
+}
+
 struct ReportGpuOpts {
     out_dir: PathBuf,
     bundle_dir: Option<PathBuf>,
@@ -31,6 +55,7 @@ struct ReportGpuOpts {
     ptx_cache_dir: Option<PathBuf>,
     device: usize,
     prec: SimPrecision,
+    phase: ReportGpuPhase,
     /// M8c stages (`scurve`, `steady`, `transient`; empty skips the M8c stage).
     m8c_stages: Option<Vec<String>>,
     /// M8c BEPU replicas (default 59).
@@ -61,7 +86,7 @@ fn next_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, St
 fn parse_report_gpu_args(args: &[String]) -> Result<ReportGpuOpts, String> {
     let Some(dir) = args.get(2) else {
         return Err(
-            "usage: atome-cli report-assets-gpu <out_dir> [--precision fast|standard|fine|ultra|extreme] [--bundle <dir>] [--oracle-dir <dir>] [--ptx-cache <dir>] [--device <N>] [--m8c-stages scurve,steady,transient|none] [--m8c-replicas N]"
+            "usage: atome-cli report-assets-gpu <out_dir> [--precision fast|standard|fine|ultra|extreme] [--phase all|m0-m6|m7-m8a|m8b|m8c] [--bundle <dir>] [--oracle-dir <dir>] [--ptx-cache <dir>] [--device <N>] [--m8c-stages scurve,steady,transient|none] [--m8c-replicas N]"
                 .to_owned(),
         );
     };
@@ -75,6 +100,7 @@ fn parse_report_gpu_args(args: &[String]) -> Result<ReportGpuOpts, String> {
         ptx_cache_dir: std::env::var_os("ATOME_PTX_CACHE_DIR").map(PathBuf::from),
         device: 0,
         prec,
+        phase: ReportGpuPhase::All,
         m8c_stages: None,
         m8c_replicas: None,
     };
@@ -84,6 +110,13 @@ fn parse_report_gpu_args(args: &[String]) -> Result<ReportGpuOpts, String> {
             continue;
         }
         match args[i].as_str() {
+            "--phase" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--phase requires all|m0-m6|m7-m8a|m8b|m8c".to_owned());
+                };
+                opts.phase = ReportGpuPhase::parse(val)?;
+                i += 2;
+            }
             "--bundle" => opts.bundle_dir = Some(next_path(args, &mut i, "--bundle")?),
             "--oracle-dir" => opts.oracle_dir = Some(next_path(args, &mut i, "--oracle-dir")?),
             "--ptx-cache" => opts.ptx_cache_dir = Some(next_path(args, &mut i, "--ptx-cache")?),
@@ -325,10 +358,9 @@ fn run_m5_m6_stages(
     Ok(())
 }
 
-fn run_m7_to_m8_stages(
+fn run_m7_to_m8a_stages(
     out: &Path,
     opts: &ReportGpuOpts,
-    oracle_dir: &Path,
     backend: &mut ComputeBackend,
     tag: &str,
     rows: &mut Vec<SuiteRow>,
@@ -400,10 +432,19 @@ fn run_m7_to_m8_stages(
         t.elapsed().as_secs_f64(),
         tag,
     );
+    Ok(())
+}
 
+fn run_m8b_stage(
+    out: &Path,
+    opts: &ReportGpuOpts,
+    oracle_dir: &Path,
+    backend: &mut ComputeBackend,
+    rows: &mut Vec<SuiteRow>,
+) -> Result<(), String> {
     let m8b = run_m8b_bench_with_backend(
         out,
-        prec,
+        &opts.prec,
         opts.bundle_dir.as_deref(),
         Some(oracle_dir),
         backend,
@@ -432,8 +473,16 @@ fn run_m7_to_m8_stages(
         energy_j: m8b.energy_joules,
         backend_tag: format!("CUDA ({} {})", m8b.gpu_name, m8b.gpu_arch),
     });
+    Ok(())
+}
 
-    run_m8c_stage(out, opts, backend, tag, rows)
+fn m8c_stage_label(stages: Option<&Vec<String>>) -> &'static str {
+    match stages.map(Vec::as_slice) {
+        Some([s]) if s == "scurve" => "m8c_scurve",
+        Some([s]) if s == "steady" => "m8c_steady",
+        Some([s]) if s == "transient" => "m8c_transient",
+        _ => "m8c_bench",
+    }
 }
 
 /// The M8c stage (`m8c-bench` on the suite's backend), unless `--m8c-stages none`.
@@ -457,13 +506,14 @@ fn run_m8c_stage(
     if m8c_opts.stages.is_empty() {
         return Ok(());
     }
+    let stage_id = m8c_stage_label(opts.m8c_stages.as_ref());
     let m8c =
         run_m8c_bench_with_backend(&m8c_opts, backend).map_err(|e| format!("m8c_bench: {e}"))?;
     let (m8c_scale, m8c_metric) = m8c.suite_metric();
     push_stage_row(
         rows,
         backend,
-        "m8c_bench",
+        stage_id,
         "M8c",
         m8c_scale,
         m8c_metric,
@@ -473,35 +523,73 @@ fn run_m8c_stage(
     Ok(())
 }
 
-fn write_suite_csv(path: &Path, rows: &[SuiteRow]) -> Result<(), String> {
-    let mut f = fs::File::create(path).map_err(|e| format!("create m0_m8_suite.csv: {e}"))?;
-    writeln!(
-        f,
-        "stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,kernel_mem_bw_gbps,energy_j,backend"
+fn format_suite_row(r: &SuiteRow) -> String {
+    let vram = r
+        .peak_vram_mib
+        .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
+    let bw = r
+        .kernel_mem_bw_gbps
+        .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
+    let en = r
+        .energy_j
+        .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
+    format!(
+        "{},{},{},\"{}\",\"{}\",{:.4},{vram},{bw},{en},\"{}\"",
+        r.stage,
+        r.milestone,
+        r.status,
+        r.mesh_or_scale.replace('"', "'"),
+        r.primary_metric.replace('"', "'"),
+        r.wall_time_s,
+        r.backend_tag.replace('"', "'")
     )
-    .map_err(|e| format!("hdr m0_m8_suite.csv: {e}"))?;
+}
+
+fn write_suite_csv(path: &Path, rows: &[SuiteRow], replace_existing: bool) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    const HDR: &str = "stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,kernel_mem_bw_gbps,energy_j,backend";
+    const ORDER: [&str; 15] = [
+        "m0_m1",
+        "viz_demo",
+        "eigen_demo",
+        "deplete_demo",
+        "th_demo",
+        "transient_demo",
+        "kgh_bench",
+        "m7a_scorecard",
+        "m7b_bench",
+        "m8a_bench",
+        "m8b_bench",
+        "m8c_scurve",
+        "m8c_steady",
+        "m8c_transient",
+        "m8c_bench",
+    ];
+    let mut by_stage: BTreeMap<String, String> = BTreeMap::new();
+    if !replace_existing && path.is_file() {
+        let prev = fs::read_to_string(path).map_err(|e| format!("read m0_m8_suite.csv: {e}"))?;
+        for line in prev.lines().skip(1) {
+            let trimmed = line.trim();
+            if let Some((stage, _)) = trimmed.split_once(',')
+                && !trimmed.is_empty()
+            {
+                by_stage.insert(stage.to_owned(), trimmed.to_owned());
+            }
+        }
+    }
     for r in rows {
-        let vram = r
-            .peak_vram_mib
-            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
-        let bw = r
-            .kernel_mem_bw_gbps
-            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
-        let en = r
-            .energy_j
-            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}"));
-        writeln!(
-            f,
-            "{},{},{},\"{}\",\"{}\",{:.4},{vram},{bw},{en},\"{}\"",
-            r.stage,
-            r.milestone,
-            r.status,
-            r.mesh_or_scale.replace('"', "'"),
-            r.primary_metric.replace('"', "'"),
-            r.wall_time_s,
-            r.backend_tag.replace('"', "'")
-        )
-        .map_err(|e| format!("row m0_m8_suite.csv: {e}"))?;
+        by_stage.insert(r.stage.to_owned(), format_suite_row(r));
+    }
+    let mut f = fs::File::create(path).map_err(|e| format!("create m0_m8_suite.csv: {e}"))?;
+    writeln!(f, "{HDR}").map_err(|e| format!("hdr m0_m8_suite.csv: {e}"))?;
+    for key in ORDER {
+        if let Some(line) = by_stage.remove(key) {
+            writeln!(f, "{line}").map_err(|e| format!("row m0_m8_suite.csv: {e}"))?;
+        }
+    }
+    for line in by_stage.into_values() {
+        writeln!(f, "{line}").map_err(|e| format!("row m0_m8_suite.csv: {e}"))?;
     }
     Ok(())
 }
@@ -509,7 +597,6 @@ fn write_suite_csv(path: &Path, rows: &[SuiteRow]) -> Result<(), String> {
 fn run_report_assets_gpu_impl(opts: &ReportGpuOpts) -> Result<(), String> {
     let t_total = Instant::now();
     fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir out_dir: {e}"))?;
-    let oracle_dir = ensure_oracle_dir(opts.oracle_dir.as_deref())?;
     let ptx_cache = opts
         .ptx_cache_dir
         .clone()
@@ -520,22 +607,37 @@ fn run_report_assets_gpu_impl(opts: &ReportGpuOpts) -> Result<(), String> {
     let mut backend = ComputeBackend::Cuda(ctx);
     let mut rows = Vec::with_capacity(12);
 
-    run_m0_to_m6_stages(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
-    run_m7_to_m8_stages(
-        &opts.out_dir,
-        opts,
-        &oracle_dir,
-        &mut backend,
-        &gpu_tag,
-        &mut rows,
-    )?;
+    match opts.phase {
+        ReportGpuPhase::All => {
+            let oracle_dir = ensure_oracle_dir(opts.oracle_dir.as_deref())?;
+            run_m0_to_m6_stages(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
+            run_m7_to_m8a_stages(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
+            run_m8b_stage(&opts.out_dir, opts, &oracle_dir, &mut backend, &mut rows)?;
+            run_m8c_stage(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
+        }
+        ReportGpuPhase::M0M6 => {
+            run_m0_to_m6_stages(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
+        }
+        ReportGpuPhase::M7M8a => {
+            run_m7_to_m8a_stages(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
+        }
+        ReportGpuPhase::M8b => {
+            let oracle_dir = ensure_oracle_dir(opts.oracle_dir.as_deref())?;
+            run_m8b_stage(&opts.out_dir, opts, &oracle_dir, &mut backend, &mut rows)?;
+        }
+        ReportGpuPhase::M8c => {
+            run_m8c_stage(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
+        }
+    }
 
     write_precision_config_csv(&opts.out_dir.join("precision_config.csv"), &opts.prec)?;
-    write_suite_csv(&opts.out_dir.join("m0_m8_suite.csv"), &rows)?;
+    let replace = matches!(opts.phase, ReportGpuPhase::All | ReportGpuPhase::M0M6);
+    write_suite_csv(&opts.out_dir.join("m0_m8_suite.csv"), &rows, replace)?;
     prune_gpu_report_dir(&opts.out_dir)?;
     println!(
-        "report-assets-gpu COMPLETE [{gpu_tag} | tier={}]: {} stages written to {} in {:.2}s",
+        "report-assets-gpu COMPLETE [{gpu_tag} | tier={} | phase={:?}]: {} stages written to {} in {:.2}s",
         opts.prec.tier.as_str(),
+        opts.phase,
         rows.len(),
         opts.out_dir.display(),
         t_total.elapsed().as_secs_f64()
@@ -630,7 +732,10 @@ pub(crate) fn dispatch_report_assets_gpu(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::prune_gpu_report_dir;
+    use super::{
+        ReportGpuPhase, SuiteRow, m8c_stage_label, parse_report_gpu_args, prune_gpu_report_dir,
+        write_suite_csv,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -643,8 +748,43 @@ mod tests {
     }
 
     #[test]
-    fn prune_gpu_report_dir_keeps_allowlist_and_drops_bloat() {
-        let dir = unique_tmp("prune_gpu");
+    fn cuda_feature_gate_report_gpu_phase_parsing() {
+        for (flag, exp) in [
+            ("m0-m6", ReportGpuPhase::M0M6),
+            ("m7-m8a", ReportGpuPhase::M7M8a),
+            ("m8b", ReportGpuPhase::M8b),
+            ("m8c", ReportGpuPhase::M8c),
+            ("all", ReportGpuPhase::All),
+        ] {
+            let args: Vec<String> = ["atome-cli", "report-assets-gpu", "/tmp/out", "--phase", flag]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let opts = parse_report_gpu_args(&args).expect("parse phase");
+            assert_eq!(opts.phase, exp);
+        }
+        let bad: Vec<String> = ["atome-cli", "report-assets-gpu", "/tmp/out", "--phase", "m9"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(parse_report_gpu_args(&bad).is_err());
+        assert_eq!(
+            m8c_stage_label(Some(&vec!["scurve".to_owned()])),
+            "m8c_scurve"
+        );
+        assert_eq!(
+            m8c_stage_label(Some(&vec!["steady".to_owned()])),
+            "m8c_steady"
+        );
+        assert_eq!(
+            m8c_stage_label(Some(&vec!["transient".to_owned()])),
+            "m8c_transient"
+        );
+    }
+
+    #[test]
+    fn cuda_feature_gate_suite_csv_incremental_merge_and_prune() {
+        let dir = unique_tmp("suite_merge");
         let keep_rels = [
             "run_meta.csv",
             "m8b_oracle_parity.csv",
@@ -678,6 +818,43 @@ mod tests {
             fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
             fs::write(&p, "x").expect("write");
         }
+
+        let mk = |stage: &'static str, ms: &'static str| SuiteRow {
+            stage,
+            milestone: ms,
+            status: "OK",
+            mesh_or_scale: "scale".to_owned(),
+            primary_metric: "ok".to_owned(),
+            wall_time_s: 1.0,
+            peak_vram_mib: Some(100.0),
+            kernel_mem_bw_gbps: Some(500.0),
+            energy_j: Some(10.0),
+            backend_tag: "CUDA".to_owned(),
+        };
+        let suite = dir.join("m0_m8_suite.csv");
+        write_suite_csv(&suite, &[mk("m0_m1", "M0-M1")], true).expect("m0");
+        write_suite_csv(&suite, &[mk("m7a_scorecard", "M7a")], false).expect("m7a");
+        write_suite_csv(&suite, &[mk("m8b_bench", "M8b")], false).expect("m8b");
+        write_suite_csv(&suite, &[mk("m8c_scurve", "M8c")], false).expect("m8c_s");
+        write_suite_csv(&suite, &[mk("m8c_steady", "M8c")], false).expect("m8c_st");
+
+        let csv = fs::read_to_string(&suite).expect("read suite");
+        let stages: Vec<&str> = csv
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split(',').next())
+            .collect();
+        assert_eq!(
+            stages,
+            vec![
+                "m0_m1",
+                "m7a_scorecard",
+                "m8b_bench",
+                "m8c_scurve",
+                "m8c_steady"
+            ]
+        );
+
         prune_gpu_report_dir(&dir).expect("prune");
         for rel in keep_rels {
             assert!(dir.join(rel).is_file(), "expected keep: {rel}");

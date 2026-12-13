@@ -735,64 +735,69 @@ pub(crate) fn run_m8c_bench_with_backend(
     Ok(summary)
 }
 
-/// Writes `m8c_summary.csv`: one row per stage with its scale, wall time and key results.
+/// Writes `m8c_summary.csv` (merging with existing stages if present): one row per stage in
+/// canonical order (`scurve`, `steady`, `transient_crw`, `transient_ulof`).
 fn write_m8c_summary(out_dir: &Path, s: &M8cSummary) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    const HDR: &str = "stage,scale,replicas,wall_s,metric_1,value_1,metric_2,value_2,metric_3,value_3";
     let opt = |v: Option<f64>| v.map_or_else(|| "NA".to_owned(), |x| format!("{x:.6e}"));
-    let mut csv = String::from(
-        "stage,scale,replicas,wall_s,metric_1,value_1,metric_2,value_2,metric_3,value_3\n",
-    );
+    let path = out_dir.join("m8c_summary.csv");
+    let mut by_stage: BTreeMap<String, String> = BTreeMap::new();
+    if path.is_file() {
+        let prev = fs::read_to_string(&path).map_err(|e| format!("read m8c_summary.csv: {e}"))?;
+        for line in prev.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((stage, _)) = trimmed.split_once(',') {
+                by_stage.insert(stage.to_owned(), trimmed.to_owned());
+            }
+        }
+    }
     if let Some(r) = &s.scurve {
-        let _ = writeln!(
-            csv,
-            "scurve,{}x33G {} cells,{},{:.3},batched_s,{:.6e},independent_s,{:.6e},max_dk,{:.3e}",
-            r.mesh_label,
-            r.cells,
-            r.points.len(),
-            r.batched_s + r.independent_s,
-            r.batched_s,
-            r.independent_s,
-            r.max_dk
+        by_stage.insert(
+            "scurve".to_owned(),
+            format!(
+                "scurve,{}x33G {} cells,{},{:.3},batched_s,{:.6e},independent_s,{:.6e},max_dk,{:.3e}",
+                r.mesh_label, r.cells, r.points.len(), r.batched_s + r.independent_s, r.batched_s, r.independent_s, r.max_dk
+            ),
         );
     }
     if let Some(r) = &s.steady {
-        let _ = writeln!(
-            csv,
-            "steady,{} {} cells ({}; failed {}),{},{:.3},k_std_pcm,{:.6e},t_fuel_peak_upper_k,{},nominal_t_fuel_peak_k,{:.6e}",
-            r.mesh_label,
-            r.cells,
-            if r.covariances {
-                "covariances"
-            } else {
-                "synthetic"
-            },
-            r.failed,
-            r.replicas,
-            r.wall_s,
-            r.k_std_pcm,
-            opt(r.t_fuel_upper_k),
-            r.nominal.t_fuel_peak_k
+        let cov = if r.covariances { "covariances" } else { "synthetic" };
+        by_stage.insert(
+            "steady".to_owned(),
+            format!(
+                "steady,{} {} cells ({cov}; failed {}),{},{:.3},k_std_pcm,{:.6e},t_fuel_peak_upper_k,{},nominal_t_fuel_peak_k,{:.6e}",
+                r.mesh_label, r.cells, r.failed, r.replicas, r.wall_s, r.k_std_pcm, opt(r.t_fuel_upper_k), r.nominal.t_fuel_peak_k
+            ),
         );
     }
     for r in &s.transients {
-        let _ = writeln!(
-            csv,
-            "transient_{},{}x{} RZ {:.0} s (boiled {}; failed {}; fan window {:.0} s),{},{:.3},peak_power_upper,{},peak_t_fuel_upper_k,{},t_boil_lower_s,{}",
-            r.scenario.as_str(),
-            r.mesh.0,
-            r.mesh.1,
-            r.t_end_s,
-            r.boiled,
-            r.failed,
-            r.fan_window_s,
-            r.replicas,
-            r.wall_s,
-            opt(r.peak_power_upper),
-            opt(r.peak_t_fuel_upper_k),
-            opt(r.t_boil_lower_s)
+        let key = format!("transient_{}", r.scenario.as_str());
+        by_stage.insert(
+            key.clone(),
+            format!(
+                "{key},{}x{} RZ {:.0} s (boiled {}; failed {}; fan window {:.0} s),{},{:.3},peak_power_upper,{},peak_t_fuel_upper_k,{},t_boil_lower_s,{}",
+                r.mesh.0, r.mesh.1, r.t_end_s, r.boiled, r.failed, r.fan_window_s, r.replicas, r.wall_s, opt(r.peak_power_upper), opt(r.peak_t_fuel_upper_k), opt(r.t_boil_lower_s)
+            ),
         );
     }
-    fs::write(out_dir.join("m8c_summary.csv"), csv)
-        .map_err(|e| format!("write m8c_summary.csv: {e}"))
+    let mut csv = String::from(HDR);
+    csv.push('\n');
+    for key in ["scurve", "steady", "transient_crw", "transient_ulof"] {
+        if let Some(row) = by_stage.remove(key) {
+            csv.push_str(&row);
+            csv.push('\n');
+        }
+    }
+    for row in by_stage.into_values() {
+        csv.push_str(&row);
+        csv.push('\n');
+    }
+    fs::write(&path, csv).map_err(|e| format!("write m8c_summary.csv: {e}"))
 }
 
 const M8C_USAGE: &str = "usage: atome-cli m8c-bench <out_dir> [--precision fast|standard|fine|ultra|extreme] [--stages scurve,steady,transient] [--points N] [--lanes 1..64] [--replicas N] [--seed S] [--covariance <csv>] [--bundle <dir>] [--backend cpu|gpu]";
@@ -976,6 +981,67 @@ mod tests {
         for w in res.points.windows(2) {
             assert!(w[1].k_batched < w[0].k_batched);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m8c_summary_merges_sequential_stages_in_canonical_order() {
+        let dir = std::env::temp_dir().join(format!("atome_m8c_merge_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let s1 = M8cSummary {
+            steady: Some(crate::m8c_steady::SteadyBepuResult {
+                replicas: 59,
+                failed: 0,
+                covariances: false,
+                mesh_label: "tri1".to_owned(),
+                cells: 220_560,
+                wall_s: 12.5,
+                k_std_pcm: 100.0,
+                t_fuel_upper_k: Some(2850.0),
+                nominal: crate::sfr_bench::SpxBepuOut {
+                    k_hot: 0.99,
+                    t_fuel_peak_k: 2650.0,
+                    t_clad_inner_peak_k: 900.0,
+                    t_na_out_max_k: 850.0,
+                    min_boil_margin_k: 300.0,
+                    peak_pin_w: 40_000.0,
+                    melt_margin_k: 370.0,
+                },
+            }),
+            ..M8cSummary::default()
+        };
+        write_m8c_summary(&dir, &s1).expect("write steady");
+        let s2 = M8cSummary {
+            scurve: Some(ScurveResult {
+                mesh_label: "hex1".to_owned(),
+                cells: 16_542,
+                points: vec![ScurvePoint {
+                    insertion: 0.0,
+                    k_batched: 1.01,
+                    k_independent: 1.01,
+                    peak: 1.4,
+                    cycles_independent: 10,
+                    cycles_batched: 10,
+                }],
+                worth_pcm: 3200.0,
+                max_dk: 1.0e-12,
+                max_dflux: 1.0e-12,
+                batched_s: 1.2,
+                independent_s: 6.4,
+                batches: 1,
+                lanes: 21,
+                lanes_vram_gib: 1.5,
+            }),
+            ..M8cSummary::default()
+        };
+        write_m8c_summary(&dir, &s2).expect("merge scurve");
+        let txt = std::fs::read_to_string(dir.join("m8c_summary.csv")).expect("read summary");
+        let stages: Vec<&str> = txt
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split(',').next())
+            .collect();
+        assert_eq!(stages, vec!["scurve", "steady"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

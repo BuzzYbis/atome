@@ -27,6 +27,7 @@ GPU_BENCH_COMPARE ?=
 GPU_SLOT ?= g4
 PRECISION ?= standard
 GPU_PRECISION ?= ultra
+GPU_PHASE ?= all
 GPU_DEVICE ?= 0
 HEX_SUBDIV ?=
 RZ_NR ?=
@@ -341,9 +342,9 @@ m8b-bench: ## Run M8b GPU SP3 CMFD + batched CRAM-16 + full-core Tier 2b TH into
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8b-bench "$(ABS_OUT_DIR)/m8b_bench" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
 
-report-assets-gpu: ## Run full M0-M8c GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_SLOT=t4|l4|a100|g4|h100 GPU_PRECISION=ultra; standard on t4; M8C_REPORT_STAGES=scurve,steady,transient|none, M8C_REPORT_REPLICAS=59)
+report-assets-gpu: ## Run M0-M8c GPU suite or a phase into $(GPU_RESULTS_DIR)/$(GPU_SLOT) (GPU_PHASE=all|m0-m6|m7-m8a|m8b|m8c)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
-	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- report-assets-gpu "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" $(if $(ORACLE_DIR),--oracle-dir "$(ABS_ORACLE_DIR)",) --ptx-cache "$(ABS_PTX_CACHE_DIR)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(GPU_PRECISION_ARGS) $(if $(M8C_REPORT_STAGES),--m8c-stages $(M8C_REPORT_STAGES),) $(if $(M8C_REPORT_REPLICAS),--m8c-replicas $(M8C_REPORT_REPLICAS),)
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- report-assets-gpu "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" $(if $(ORACLE_DIR),--oracle-dir "$(ABS_ORACLE_DIR)",) --ptx-cache "$(ABS_PTX_CACHE_DIR)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(GPU_PRECISION_ARGS) $(if $(filter-out all,$(GPU_PHASE)),--phase $(GPU_PHASE),) $(if $(M8C_REPORT_STAGES),--m8c-stages $(M8C_REPORT_STAGES),) $(if $(M8C_REPORT_REPLICAS),--m8c-replicas $(M8C_REPORT_REPLICAS),)
 
 prune-results: ## Prune VTUs, duplicate GPU SVGs, and unreferenced raw CSVs from docs/results*
 	"$(ROOT_DIR)/scripts/prune_results.sh"
