@@ -887,11 +887,11 @@ let test_escape_xs_and_external_decks () =
         | Ok () ->
           let mat_xml = read_all_file (Filename.concat tmp_xml "materials.xml") in
           Alcotest.(check bool)
-            "materials.xml uses C12 & C13 (no C0)"
+            "materials.xml uses JEFF-3.3 C0 (no C12/C13)"
             true
-            (contains_substring ~needle:"\"C12\"" mat_xml
-             && contains_substring ~needle:"\"C13\"" mat_xml
-             && not (contains_substring ~needle:"\"C0\"" mat_xml));
+            (contains_substring ~needle:"\"C0\"" mat_xml
+             && (not (contains_substring ~needle:"\"C12\"" mat_xml))
+             && not (contains_substring ~needle:"\"C13\"" mat_xml));
           List.iter
             (fun f ->
               try Sys.remove (Filename.concat tmp_xml f) with
@@ -1301,8 +1301,10 @@ let test_schema_v15_pin_recon_and_tier1_decks () =
   | Error msg -> Alcotest.fail msg
   | Ok () ->
     let mox_geom = read_all_file (Filename.concat t1_dir "mox_271/geometry.xml") in
+    let mox_mat = read_all_file (Filename.concat t1_dir "mox_271/materials.xml") in
     let mox_tal = read_all_file (Filename.concat t1_dir "mox_271/tallies.xml") in
     let scp_geom = read_all_file (Filename.concat t1_dir "scp_31/geometry.xml") in
+    let scp_set = read_all_file (Filename.concat t1_dir "scp_31/settings.xml") in
     let cs_geom =
       read_all_file (Filename.concat t1_dir "scp_dimep_colorset/geometry.xml")
     in
@@ -1310,12 +1312,17 @@ let test_schema_v15_pin_recon_and_tier1_decks () =
       read_all_file (Filename.concat t1_dir "transversal_column/geometry.xml")
     in
     Alcotest.(check bool)
-      "Tier 1 OpenMC XMLs contain hex_lattice, distribcell, DIMEP color-set, transversal \
-       column"
+      "Tier 1 OpenMC XMLs contain hex_lattice, distribcell, 9.35 duct, C0, fixed-source \
+       scp_31, DIMEP color-set, transversal column"
       true
       (contains_substring ~needle:"<hex_lattice" mox_geom
+       && contains_substring ~needle:"coeffs=\"0.0 0.0 9.35\"" mox_geom
+       && contains_substring ~needle:"\"C0\"" mox_mat
+       && (not (contains_substring ~needle:"\"C12\"" mox_mat))
        && contains_substring ~needle:"type=\"distribcell\"" mox_tal
        && contains_substring ~needle:"n_rings=\"4\"" scp_geom
+       && contains_substring ~needle:"<run_mode>fixed source</run_mode>" scp_set
+       && (not (contains_substring ~needle:"<inactive>" scp_set))
        && contains_substring ~needle:"DIMEP" cs_geom
        && contains_substring ~needle:"Fig. 6.20" tr_geom)
 ;;

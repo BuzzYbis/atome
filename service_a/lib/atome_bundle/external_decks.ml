@@ -214,8 +214,8 @@ let emit_njoy2016_errorr_deck
 
 (** Emits OpenMC XML inputs (`materials.xml`, `geometry.xml`, `settings.xml`,
     `tallies.xml`) for a Superphenix MOX + B4C CSD supercell ready for headless `openmc`
-    CLI execution (zero Python). Uses explicit carbon isotopes (`C12` + `C13`) since
-    JEFF-3.3 has no elemental `C0`. *)
+    CLI execution (zero Python). Uses natural carbon (`C0`) to match OpenMC's JEFF-3.3
+    HDF5 library. *)
 let emit_openmc_supercell_xml ~out_dir ~(energy_bounds_ev : float array) =
   try
     mkdir_p_dir out_dir;
@@ -243,8 +243,7 @@ let emit_openmc_supercell_xml ~out_dir ~(energy_bounds_ev : float array) =
     <density units="g/cm3" value="2.38"/>
     <nuclide name="B10" wo="0.703"/>
     <nuclide name="B11" wo="0.080"/>
-    <nuclide name="C12" wo="0.2145"/>
-    <nuclide name="C13" wo="0.0025"/>
+    <nuclide name="C0" wo="0.2170"/>
   </material>
   <material id="4" name="clad_316ti">
     <density units="g/cm3" value="7.95"/>
@@ -369,8 +368,7 @@ let tier1_spx_materials_xml =
     <density units="g/cm3" value="2.38"/>
     <nuclide name="B10" wo="0.703"/>
     <nuclide name="B11" wo="0.080"/>
-    <nuclide name="C12" wo="0.2145"/>
-    <nuclide name="C13" wo="0.0025"/>
+    <nuclide name="C0" wo="0.2170"/>
   </material>
   <material id="7" name="dimep_steel">
     <density units="g/cm3" value="7.85"/>
@@ -419,6 +417,7 @@ let write_openmc_pin_lattice_decks ~out_dir ~(energy_bounds_ev : float array) =
     ~fuel_mat_id
     ~score
     ~trim_outer_corners
+    ~fixed_source
     =
     let dir = Filename.concat out_dir sub_dir in
     mkdir_p_dir dir;
@@ -447,9 +446,9 @@ let write_openmc_pin_lattice_decks ~out_dir ~(energy_bounds_ev : float array) =
 %s  <surface id="2" type="z-cylinder" coeffs="0.0 0.0 %.6f"/>
   <surface id="3" type="z-cylinder" coeffs="0.0 0.0 %.6f"/>
   <surface id="4" type="z-cylinder" coeffs="0.0 0.0 %.6f"/>
-  <surface id="10" type="z-cylinder" coeffs="0.0 0.0 8.20"/>
-  <surface id="11" type="z-cylinder" coeffs="0.0 0.0 8.65"/>
-  <surface id="20" type="z-cylinder" coeffs="0.0 0.0 8.95" boundary="reflective"/>
+  <surface id="10" type="z-cylinder" coeffs="0.0 0.0 9.35"/>
+  <surface id="11" type="z-cylinder" coeffs="0.0 0.0 9.75"/>
+  <surface id="20" type="z-cylinder" coeffs="0.0 0.0 10.05" boundary="reflective"/>
 %s  <cell id="2" universe="10" material="%d" region="%s"/>
   <cell id="3" universe="10" material="void" region="2 -3"/>
   <cell id="4" universe="10" material="5" region="3 -4"/>
@@ -479,7 +478,22 @@ let write_openmc_pin_lattice_decks ~out_dir ~(energy_bounds_ev : float array) =
         ulist
     in
     let settings_xml =
-      {|<?xml version="1.0"?>
+      if fixed_source
+      then
+        {|<?xml version="1.0"?>
+<settings>
+  <run_mode>fixed source</run_mode>
+  <batches>50</batches>
+  <particles>100000</particles>
+  <source>
+    <space type="box">
+      <parameters>-9.0 -9.0 -1.0 9.0 9.0 1.0</parameters>
+    </space>
+  </source>
+</settings>
+|}
+      else
+        {|<?xml version="1.0"?>
 <settings>
   <run_mode>eigenvalue</run_mode>
   <batches>150</batches>
@@ -487,7 +501,7 @@ let write_openmc_pin_lattice_decks ~out_dir ~(energy_bounds_ev : float array) =
   <particles>100000</particles>
   <source>
     <space type="box">
-      <parameters>-8.0 -8.0 -1.0 8.0 8.0 1.0</parameters>
+      <parameters>-9.0 -9.0 -1.0 9.0 9.0 1.0</parameters>
     </space>
   </source>
 </settings>
@@ -530,7 +544,8 @@ let write_openmc_pin_lattice_decks ~out_dir ~(energy_bounds_ev : float array) =
     ~r_co:0.425
     ~fuel_mat_id:1
     ~score:"fission"
-    ~trim_outer_corners:false;
+    ~trim_outer_corners:false
+    ~fixed_source:false;
   emit_pin_bundle
     ~sub_dir:"rb_91"
     ~pitch_pin:1.690
@@ -541,7 +556,8 @@ let write_openmc_pin_lattice_decks ~out_dir ~(energy_bounds_ev : float array) =
     ~r_co:0.79175
     ~fuel_mat_id:3
     ~score:"fission"
-    ~trim_outer_corners:false;
+    ~trim_outer_corners:false
+    ~fixed_source:false;
   emit_pin_bundle
     ~sub_dir:"scp_31"
     ~pitch_pin:2.450
@@ -553,6 +569,7 @@ let write_openmc_pin_lattice_decks ~out_dir ~(energy_bounds_ev : float array) =
     ~fuel_mat_id:6
     ~score:"absorption"
     ~trim_outer_corners:true
+    ~fixed_source:true
 ;;
 
 (** Emits Garcia-Cervantes Fig. 6.20 transversal core-blanket-reflector column OpenMC deck

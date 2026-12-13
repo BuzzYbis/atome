@@ -543,7 +543,20 @@ fi
 # Merge single-region pin_recon JSON files without Python using POSIX awk array-block extraction.
 extract_reg_array() {
   local file="$1"
-  awk '/"regions"/{in_reg=1; next} in_reg && /"/{line=$0; gsub(/^[ \t]+/,"",line); print line; if(/\]/) exit}' "${file}"
+  awk '
+    /"regions"/ { in_reg = 1; next }
+    in_reg {
+      line = $0
+      gsub(/^[ \t]+/, "", line)
+      if (!started) {
+        if (line ~ /^"/) { started = 1; print line }
+        if (line ~ /\]/) exit
+      } else {
+        print line
+        if (line ~ /\]/) exit
+      }
+    }
+  ' "${file}"
 }
 
 PIN_RECON_FIELD="null"
