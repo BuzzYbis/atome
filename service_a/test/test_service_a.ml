@@ -508,6 +508,59 @@ let test_mf8_decay_and_yields () =
   | _ -> Alcotest.fail "MF1/MT458 LISO=1 test failed"
 ;;
 
+let test_gendf_subthreshold_nubar_no_sigf_division () =
+  let open Atome_endf in
+  let card f1 f2 f3 f4 f5 f6 mat mf mt seq =
+    Printf.sprintf "%11s%11s%11s%11s%11s%11s%4d%2d%3d%5d" f1 f2 f3 f4 f5 f6 mat mf mt seq
+  in
+  let i11 n = Printf.sprintf "%11d" n in
+  let z = " 0.000000+0" in
+  let lines =
+    [ Printf.sprintf "%-66s%4d%2d%3d%5d" "Sub-threshold nubar GENDF fixture" 1 0 0 1
+    ; card " 9.223800+4" " 2.360000+2" (i11 0) (i11 1) (i11 (-1)) (i11 0) 9237 1 451 1
+    ; card " 3.000000+2" z (i11 1) (i11 0) (i11 3) (i11 0) 9237 1 451 2
+    ; card " 1.00000+10" " 1.000000+5" " 1.000000+7" z z z 9237 1 451 3
+    ; card z z (i11 0) (i11 0) (i11 0) (i11 0) 9237 1 0 4
+    ; card " 9.223800+4" " 2.360000+2" (i11 1) (i11 1) (i11 0) (i11 1) 9237 3 1 5
+    ; card z z (i11 2) (i11 0) (i11 2) (i11 1) 9237 3 1 6
+    ; card " 1.000000+0" " 1.000000+1" z z z z 9237 3 1 7
+    ; card z z (i11 0) (i11 0) (i11 0) (i11 0) 9237 3 0 8
+    ; card " 9.223800+4" " 2.360000+2" (i11 1) (i11 1) (i11 0) (i11 1) 9237 3 18 9
+    ; card z z (i11 2) (i11 0) (i11 2) (i11 1) 9237 3 18 10
+    ; card " 1.000000+0" " 1.000000-8" z z z z 9237 3 18 11
+    ; card z z (i11 0) (i11 0) (i11 0) (i11 0) 9237 3 0 12
+    ; card " 9.223800+4" " 2.360000+2" (i11 1) (i11 1) (i11 0) (i11 1) 9237 3 102 13
+    ; card z z (i11 2) (i11 0) (i11 2) (i11 1) 9237 3 102 14
+    ; card " 1.000000+0" " 1.000000+0" z z z z 9237 3 102 15
+    ; card z z (i11 0) (i11 0) (i11 0) (i11 0) 9237 3 0 16
+    ; card " 9.223800+4" " 2.360000+2" (i11 1) (i11 1) (i11 0) (i11 1) 9237 3 452 17
+    ; card z z (i11 3) (i11 0) (i11 3) (i11 1) 9237 3 452 18
+    ; card " 1.000000+0" " 2.390000+0" " 1.000000-8" z z z 9237 3 452 19
+    ; card z z (i11 0) (i11 0) (i11 0) (i11 0) 9237 3 0 20
+    ; card " 9.223800+4" " 2.360000+2" (i11 1) (i11 1) (i11 0) (i11 1) 9237 3 455 21
+    ; card z z (i11 3) (i11 0) (i11 3) (i11 1) 9237 3 455 22
+    ; card " 8.000000-2" " 4.000000-2" " 1.000000-8" z z z 9237 3 455 23
+    ; card z z (i11 0) (i11 0) (i11 0) (i11 0) 9237 3 0 24
+    ; card " 9.223800+4" " 2.360000+2" (i11 1) (i11 1) (i11 0) (i11 1) 9237 3 456 25
+    ; card z z (i11 3) (i11 0) (i11 3) (i11 1) 9237 3 456 26
+    ; card " 1.000000+0" " 2.350000+0" " 1.000000-8" z z z 9237 3 456 27
+    ; card z z (i11 0) (i11 0) (i11 0) (i11 0) 9237 3 0 28
+    ; card z z (i11 0) (i11 0) (i11 0) (i11 0) 9237 0 0 29
+    ]
+  in
+  let s = String.concat "\n" lines ^ "\n" in
+  match Gendf.parse_string ~warn:ignore s with
+  | Error msg -> Alcotest.fail msg
+  | Ok [ nuc ] ->
+    Alcotest.(check (float 1e-12)) "nu_prompt not divided by sig_f" 2.35 nuc.nu_prompt.(0);
+    Alcotest.(check (float 1e-12)) "nu_delayed not divided by sig_f" 0.04 nuc.nu_delayed.(0);
+    Alcotest.(check (float 1e-15))
+      "sigma_inf[nu_fission] = nu_tot * sig_f"
+      2.39e-8
+      nuc.sigma_inf.(7)
+  | Ok _ -> Alcotest.fail "expected single U-238 nuclide"
+;;
+
 let test_gendf_awr_and_n3n () =
   let open Atome_endf in
   match Gendf.parse_file (find_fixture "mini_4g.gendf") with
@@ -614,6 +667,23 @@ let test_gendf_parse_collapse_and_pipeline () =
       "U235 inv_vel_s_per_cm converted (0.01 * s/m)"
       true
       (Option.is_some u235.inv_vel_s_per_cm);
+    let expected_nu_p = [| 2.52; 2.46; 2.43; 2.414 |] in
+    let expected_nu_d = [| 0.0165; 0.0162; 0.0160; 0.0158 |] in
+    let expected_nuf = [| 2.5365 *. 1.3; 2.4762 *. 1.8; 2.4460 *. 3.5; 2.4298 *. 8.0 |] in
+    for grp = 0 to 3 do
+      Alcotest.(check (float 1e-9))
+        (Printf.sprintf "U235 nu_prompt[%d]" grp)
+        expected_nu_p.(grp)
+        u235.nu_prompt.(grp);
+      Alcotest.(check (float 1e-9))
+        (Printf.sprintf "U235 nu_delayed[%d]" grp)
+        expected_nu_d.(grp)
+        u235.nu_delayed.(grp);
+      Alcotest.(check (float 1e-6))
+        (Printf.sprintf "U235 sigma_inf nu_fission[%d]" grp)
+        expected_nuf.(grp)
+        u235.sigma_inf.((7 * 4) + grp)
+    done;
     (* Test full Pipeline.build_bundle with 4g->2g collapse + ENDF MF=1/8 + SPH + HDF5
        emit *)
     let cfg_path = find_fixture "build_config.json" in
@@ -2052,6 +2122,10 @@ let () =
             test_escape_xs_and_external_decks
         ; Alcotest.test_case "openmc_v18_2_sph" `Quick test_openmc_v18_2_sph
         ; Alcotest.test_case "gendf_awr_and_n3n" `Quick test_gendf_awr_and_n3n
+        ; Alcotest.test_case
+            "gendf_subthreshold_nubar_no_sigf_division"
+            `Quick
+            test_gendf_subthreshold_nubar_no_sigf_division
         ; Alcotest.test_case
             "sph_fixed_point_absorbing_supercell"
             `Quick

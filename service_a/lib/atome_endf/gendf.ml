@@ -281,14 +281,15 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                              then
                                if mt = 452 || mt = 455 || mt = 456
                                then
-                                 (* NJOY MT452/455/456 write 3 slots:
-                                    [flux/dntc, numerator, denominator] *)
+                                 (* NJOY2016 GROUPR MT452/455/456 write 3 slots:
+                                    [flux/dntc, nu, sig_f] where slot 1 is already
+                                    group-averaged nubar and slot 2 is sig_f. *)
                                  if ng2 < 3
                                  then
                                    Error
                                      (Printf.sprintf
-                                        "MF=3/MT=%d expected >= 3 slots (flux, num, \
-                                         denom), got NG2=%d"
+                                        "MF=3/MT=%d expected >= 3 slots (flux/dntc, \
+                                         nu, sig_f), got NG2=%d"
                                         mt
                                         ng2)
                                  else (
@@ -309,7 +310,7 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                                             if dntc > 0.0 then larr.(il) <- dntc
                                           done
                                         | None -> ());
-                                       let den0 =
+                                       let sig_f0 =
                                          lr.values.(idx_flat
                                                       ~nl
                                                       ~nz_sec:nz3
@@ -319,27 +320,13 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                                        in
                                        let nu_tot = ref 0.0 in
                                        for il = 0 to nl - 1 do
-                                         let num =
+                                         let nu_il =
                                            lr.values.(idx_flat
                                                         ~nl
                                                         ~nz_sec:nz3
                                                         ~il
                                                         ~iz
                                                         ~slot:1)
-                                         in
-                                         let den_il =
-                                           lr.values.(idx_flat
-                                                        ~nl
-                                                        ~nz_sec:nz3
-                                                        ~il
-                                                        ~iz
-                                                        ~slot:2)
-                                         in
-                                         let den =
-                                           if Float.abs den_il > 0.0 then den_il else den0
-                                         in
-                                         let nu_il =
-                                           if Float.abs den > 0.0 then num /. den else 0.0
                                          in
                                          nu_tot := !nu_tot +. nu_il;
                                          match nu_fam_tmp with
@@ -358,7 +345,7 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                                              <- nu_il
                                          | None -> ()
                                        done;
-                                       fill_iz_group ~nz_sec:nz3 fl_arr iz at_g den0;
+                                       fill_iz_group ~nz_sec:nz3 fl_arr iz at_g sig_f0;
                                        fill_iz_group ~nz_sec:nz3 rx_arr iz at_g !nu_tot)
                                      else (
                                        let flux =
@@ -369,24 +356,13 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                                                       ~iz
                                                       ~slot:0)
                                        in
-                                       let num =
+                                       let nu =
                                          lr.values.(idx_flat
                                                       ~nl
                                                       ~nz_sec:nz3
                                                       ~il:0
                                                       ~iz
                                                       ~slot:1)
-                                       in
-                                       let den =
-                                         lr.values.(idx_flat
-                                                      ~nl
-                                                      ~nz_sec:nz3
-                                                      ~il:0
-                                                      ~iz
-                                                      ~slot:2)
-                                       in
-                                       let nu =
-                                         if Float.abs den > 0.0 then num /. den else 0.0
                                        in
                                        fill_iz_group ~nz_sec:nz3 fl_arr iz at_g flux;
                                        fill_iz_group ~nz_sec:nz3 rx_arr iz at_g nu)

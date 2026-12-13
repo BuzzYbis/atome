@@ -308,6 +308,7 @@ let validate_bundle (b : bundle) =
         , find_index b.meta.rx_names "n2n" )
       with
       | Some idx_t, Some idx_a, Some idx_f, Some idx_n2n ->
+        let idx_nu_f = find_index b.meta.rx_names "nu_fission" in
         let check_nuclide (nuc : nuclide_data) =
           let zai = Nuclide_id.to_int nuc.zai in
           if (not (Float.is_finite nuc.atomic_mass_amu)) || nuc.atomic_mass_amu <= 0.0
@@ -376,9 +377,13 @@ let validate_bundle (b : bundle) =
                  (Array.length nuc.nu_prompt)
                  g)
           else if Array.exists
-                    (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                    (fun v -> (not (Float.is_finite v)) || v < 0.0 || v > 20.0)
                     nuc.nu_prompt
-          then Error (Printf.sprintf "nuclide %d: negative or non-finite nu_prompt" zai)
+          then
+            Error
+              (Printf.sprintf
+                 "nuclide %d: negative, non-finite, or unphysical (> 20) nu_prompt"
+                 zai)
           else if Array.length nuc.nu_delayed <> i_del * g
           then
             Error
@@ -391,9 +396,50 @@ let validate_bundle (b : bundle) =
                     (fun v -> (not (Float.is_finite v)) || v < 0.0)
                     nuc.nu_delayed
           then Error (Printf.sprintf "nuclide %d: negative or non-finite nu_delayed" zai)
-          else if Array.length nuc.scatter_l <> b.meta.legendre_order_max + 1
-          then Error (Printf.sprintf "nuclide %d: scatter_l length mismatch" zai)
           else (
+            let rec bad_nu_group grp =
+              if grp >= g
+              then None
+              else (
+                let nu_p = nuc.nu_prompt.(grp) in
+                let nu_d_sum = ref 0.0 in
+                for d = 0 to i_del - 1 do
+                  nu_d_sum := !nu_d_sum +. nuc.nu_delayed.((d * g) + grp)
+                done;
+                if !nu_d_sum > 1.0
+                then
+                  Some
+                    (Printf.sprintf
+                       "nuclide %d g=%d unphysical nu_delayed sum %.12g > 1.0"
+                       zai
+                       grp
+                       !nu_d_sum)
+                else (
+                  match idx_nu_f with
+                  | Some idx_nf ->
+                    let sig_f = nuc.sigma_inf.((idx_f * g) + grp) in
+                    let nu_sig_f = nuc.sigma_inf.((idx_nf * g) + grp) in
+                    let expected = (nu_p +. !nu_d_sum) *. sig_f in
+                    let tol = (1e-2 *. Float.max nu_sig_f expected) +. 1e-9 in
+                    if Float.abs (nu_sig_f -. expected) > tol
+                    then
+                      Some
+                        (Printf.sprintf
+                           "nuclide %d g=%d nu_fission=%.12g disagrees with \
+                            (nu_p+nu_d)*sig_f=%.12g"
+                           zai
+                           grp
+                           nu_sig_f
+                           expected)
+                    else bad_nu_group (grp + 1)
+                  | None -> bad_nu_group (grp + 1)))
+            in
+            match bad_nu_group 0 with
+            | Some msg -> Error msg
+            | None ->
+              if Array.length nuc.scatter_l <> b.meta.legendre_order_max + 1
+              then Error (Printf.sprintf "nuclide %d: scatter_l length mismatch" zai)
+              else (
             let rec check_l l =
               if l >= Array.length nuc.scatter_l
               then Ok ()
@@ -619,7 +665,7 @@ let validate_bundle (b : bundle) =
                                     expected)
                              else check_g (src_g + 1))
                          in
-                         check_g 0)))))
+                         check_g 0))))))
         in
         let seen_zais = Hashtbl.create (Array.length b.nuclides) in
         let rec loop_nucs i =
