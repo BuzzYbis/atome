@@ -510,6 +510,13 @@ fn run_m8c_stage(
     let m8c =
         run_m8c_bench_with_backend(&m8c_opts, backend).map_err(|e| format!("m8c_bench: {e}"))?;
     let (m8c_scale, m8c_metric) = m8c.suite_metric();
+    let stage_wall_s = if stage_id == "m8c_scurve" {
+        m8c.scurve
+            .as_ref()
+            .map_or_else(|| t.elapsed().as_secs_f64(), |s| s.batched_s)
+    } else {
+        t.elapsed().as_secs_f64()
+    };
     push_stage_row(
         rows,
         backend,
@@ -517,7 +524,7 @@ fn run_m8c_stage(
         "M8c",
         m8c_scale,
         m8c_metric,
-        t.elapsed().as_secs_f64(),
+        stage_wall_s,
         tag,
     );
     Ok(())
@@ -630,7 +637,14 @@ fn run_report_assets_gpu_impl(opts: &ReportGpuOpts) -> Result<(), String> {
         }
     }
 
-    write_precision_config_csv(&opts.out_dir.join("precision_config.csv"), &opts.prec)?;
+    let prec_csv = opts.out_dir.join("precision_config.csv");
+    write_precision_config_csv(&prec_csv, &opts.prec)?;
+    let mut prec_file = fs::OpenOptions::new()
+        .append(true)
+        .open(&prec_csv)
+        .map_err(|e| format!("append precision_config.csv: {e}"))?;
+    writeln!(prec_file, "preserved_sub_csvs,true")
+        .map_err(|e| format!("write preserved_sub_csvs: {e}"))?;
     let replace = matches!(opts.phase, ReportGpuPhase::All | ReportGpuPhase::M0M6);
     write_suite_csv(&opts.out_dir.join("m0_m8_suite.csv"), &rows, replace)?;
     prune_gpu_report_dir(&opts.out_dir)?;
@@ -659,8 +673,20 @@ fn should_keep_gpu_report_rel(rel: &str) -> bool {
             | "deplete_demo/timeseries.csv"
             | "th_demo/th_summary.csv"
             | "transient_demo/transient_summary.csv"
+            | "kgh_bench/kgh_summary.csv"
+            | "m7a_scorecard/scorecard.csv"
             | "m7a_scorecard/spx_startup/spx_startup_summary.csv"
+            | "m7a_scorecard/spx_startup/spx_pin_recon_summary.csv"
+            | "m7a_scorecard/oecd_burnup/oecd_cores_summary.csv"
+            | "m7a_scorecard/phenix_crw/phenix_crw_summary.csv"
+            | "m7b_bench/m7b_convergence.csv"
+            | "m7b_bench/m7b_cmfd_bench.csv"
+            | "m7b_bench/m7b_summary.csv"
+            | "m7b_bench/m7b_cusping_scurve.csv"
             | "m8a_bench/m8a_summary.csv"
+            | "m8a_bench/m8a_zoom_assemblies.csv"
+            | "m8a_bench/m8a_hot_sa_subchannels.svg"
+            | "m8a_bench/m8a_mixing_comparison.svg"
     ) {
         return true;
     }

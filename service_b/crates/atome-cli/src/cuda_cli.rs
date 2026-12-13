@@ -1044,7 +1044,7 @@ fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Resu
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "T_{Na,out} [K]",
-            colormap: ColorMap::Inferno,
+            colormap: ColorMap::Turbo,
             show_cell_edges: true,
         },
     )

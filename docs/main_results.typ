@@ -10,7 +10,7 @@
   metadata-line: [ATOME-REPORT-01 (v2.0) · Multiphysics Simulation Results Monograph (`docs/results/` & `docs/results_gpu/`)],
   authors: ("BuzzY_",),
   abstract: [
-    This monograph presents a unified, machine-verified multiphysics simulation study of large MOX-fueled Sodium-Cooled Fast Reactors (SFRs) typified by the $3.0 thin "GW"_"th"$ 919-assembly Superphénix core, executed on the pure-Rust and CUDA (`--features cuda`) *Atome* computational platform (`224` Creusot deductive proof files in `atome-kernel` and `83` Kani bounded model-checking harnesses across the solver workspace). Organized along the physical modeling hierarchy rather than software development phases, Chapters 1--7 establish: (1) formal assurance and hardware provenance across `Extreme`-precision Apple M2 CPU and NVIDIA GPU runs; (2) fixed-source 3D Hex-Z (`Tri(14) × 200`, `1,646,400` cells) and `RZ` (`250 × 500`) #SP3 transport, exact discrete adjoint criticality ($k_"tol" = 1.0 times 10^(-14)$), Level 2 Trigonal-$Z$ Nodal #SP3 convergence, and `1G`/`2G` `odCMFD` acceleration; (3) canonical 919-assembly Superphénix start-up neutronics (`Tri(2) × 60`, `1,323,360` cells), `117,493`-pin power reconstruction, 4-zone MOX / 3-zone radial blanket orificing, and continuous partial-rod cusping elimination; (4) `120-EFPD` MOX + blanket depletion and comparative `365-EFPD` OECD/NEA Oxide, Carbide, and Metallic fuel cycles; (5) multi-scale liquid-sodium thermal-hydraulics spanning 48-ring radial `TDMA` equilibrium, Cheng--Todreas `546`-subchannel wire-wrap mixing, and whole-core GPU-accelerated `117,493`-pin / `237,318`-subchannel coupling; (6) stationary `KGH` reactivity balances, $+1.15 thin #beff$ super-prompt-critical rod-ejection kinetics (`PCQM` `Radau IIA` vs. `4,800`-step `Direct BDF-2`), and multi-second Phénix above-core load-pad (`ACLP`) excursions; and (7) cross-architecture GPU vs. FP64 CPU-oracle equivalence. Present quantitative results employ synthetic 1-, 2-, and 33-group fast-reactor cross sections prior to substituting full 33-group `JEFF-3.3` + OpenMC `SPH` libraries via `--bundle <dir>`. Cross-hardware performance scaling and 5-tier GPU precision-Pareto studies appear in `ATOME-BENCH-01` (`main_benchmarks.pdf`), while pedagogical schematics appear in `ATOME-GUIDE-01` (`main_guide.pdf`).
+    This monograph presents a unified, machine-verified multiphysics simulation study of large MOX-fueled Sodium-Cooled Fast Reactors (SFRs) typified by the $3.0 thin "GW"_"th"$ 919-assembly Superphénix core, executed on the pure-Rust and CUDA (`--features cuda`) *Atome* computational platform (`227` Creusot deductive proof files in `atome-kernel` and `82` Kani bounded model-checking harnesses across the solver workspace). Organized along the physical modeling hierarchy rather than software development phases, Chapters 1--8 establish: (1) formal assurance and hardware provenance across `Extreme`-precision Apple M2 CPU and NVIDIA GPU runs; (2) fixed-source 3D Hex-Z (`Tri(14) × 200`, `1,646,400` cells) and `RZ` (`250 × 500`) #SP3 transport, exact discrete adjoint criticality ($k_"tol" = 1.0 times 10^(-14)$), Level 2 Trigonal-$Z$ Nodal #SP3 convergence, and `1G`/`2G` `odCMFD` acceleration; (3) canonical 919-assembly Superphénix start-up neutronics (`Tri(2) × 60`, `1,323,360` cells), `117,493`-pin power reconstruction, 4-zone MOX / 3-zone radial blanket orificing, and continuous partial-rod cusping elimination; (4) `120-EFPD` MOX + blanket depletion and comparative `365-EFPD` OECD/NEA Oxide, Carbide, and Metallic fuel cycles; (5) multi-scale liquid-sodium thermal-hydraulics spanning 48-ring radial `TDMA` equilibrium, Cheng--Todreas `546`-subchannel wire-wrap mixing, and whole-core GPU-accelerated `117,493`-pin / `237,318`-subchannel coupling; (6) stationary `KGH` reactivity balances, $+1.15 thin #beff$ super-prompt-critical rod-ejection kinetics (`PCQM` `Radau IIA` vs. `4,800`-step `Direct BDF-2`), and multi-second Phénix above-core load-pad (`ACLP`) excursions; (7) warp-batched 33-group `SCP` S-curves and 59-replica Wilks `95/95` coupled steady-state and `CRW`/`ULOF` transient Best-Estimate Plus Uncertainty (`BEPU`) safety envelopes; and (8) cross-architecture GPU vs. FP64 CPU-oracle equivalence. Present quantitative results employ synthetic 1-, 2-, and 33-group fast-reactor cross sections prior to substituting full 33-group `JEFF-3.3` + OpenMC `SPH` libraries via `--bundle <dir>`. Cross-hardware performance scaling and 5-tier GPU precision-Pareto studies appear in `ATOME-BENCH-01` (`main_benchmarks.pdf`), while pedagogical schematics appear in `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -19,44 +19,6 @@
   compact-frontmatter: true,
   chapter-banners: true,
 )
-
-#let kinetics-rows = csv("results/eigen_demo/kinetics.csv")
-#let breeding-rows = csv("results/deplete_demo/breeding.csv")
-#let ts-rows = csv("results/deplete_demo/timeseries.csv")
-#let th-summary = csv("results/th_demo/th_summary.csv").at(1)
-#let th-channels = csv("results/th_demo/channels.csv")
-#let trans-summary = csv("results/transient_demo/transient_summary.csv").at(1)
-#let kgh-summary = csv("results/kgh_bench/kgh_summary.csv").at(1)
-#let m7a-card = csv("results/m7a_scorecard/scorecard.csv").at(1)
-#let spx-summary = csv("results/m7a_scorecard/spx_startup/spx_startup_summary.csv").at(1)
-#let spx-pin-recon = csv("results/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv")
-#let oecd-cores = csv("results/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv")
-#let phenix-summary = csv("results/m7a_scorecard/phenix_crw/phenix_crw_summary.csv").at(1)
-#let viz-meta-rows = csv("results/viz_demo/run_meta.csv")
-#let eigen-meta-rows = csv("results/eigen_demo/run_meta.csv")
-#let deplete-meta-rows = csv("results/deplete_demo/run_meta.csv")
-#let th-meta-rows = csv("results/th_demo/run_meta.csv")
-#let trans-meta-rows = csv("results/transient_demo/run_meta.csv")
-#let kgh-meta-rows = csv("results/kgh_bench/run_meta.csv")
-#let spx-meta-rows = csv("results/m7a_scorecard/spx_startup/run_meta.csv")
-#let oecd-meta-rows = csv("results/m7a_scorecard/oecd_burnup/run_meta.csv")
-#let phenix-meta-rows = csv("results/m7a_scorecard/phenix_crw/run_meta.csv")
-#let viz-meta = viz-meta-rows.at(1)
-#let eigen-meta = eigen-meta-rows.at(1)
-#let deplete-meta = deplete-meta-rows.at(1)
-#let th-meta = th-meta-rows.at(1)
-#let trans-meta = trans-meta-rows.at(1)
-#let kgh-meta = kgh-meta-rows.at(1)
-#let spx-meta = spx-meta-rows.at(1)
-#let oecd-meta = oecd-meta-rows.at(1)
-#let phenix-meta = phenix-meta-rows.at(1)
-#let m7b-conv-rows = csv("results/m7b_validation/m7b_convergence.csv")
-#let m7b-cmfd-rows = csv("results/m7b_validation/m7b_cmfd_bench.csv")
-#let m7b-summary = csv("results/m7b_validation/m7b_summary.csv").at(1)
-#let m7b-cusp-rows = csv("results/m7b_validation/m7b_cusping_scurve.csv")
-#let m7b-meta-rows = csv("results/m7b_validation/run_meta.csv")
-#let m7b-meta = m7b-meta-rows.at(1)
-#let m7b-cusp-max-art = calc.max(..range(1, m7b-cusp-rows.len()).map(i => float(m7b-cusp-rows.at(i).at(5))))
 
 #let kv-map(rows) = {
   let d = (:)
@@ -68,18 +30,6 @@
 }
 #let is-kv-pending(kv) = kv.at("gpu_name", default: "PENDING_").starts-with("PENDING_")
 
-#let m8a-meta-rows = csv("results_gpu/m8a_bench/run_meta.csv")
-#let m8a-meta = m8a-meta-rows.at(1)
-#let m8a-summary = csv("results_gpu/m8a_bench/m8a_summary.csv").at(1)
-#let m8a-zoom-rows = csv("results_gpu/m8a_bench/m8a_zoom_assemblies.csv")
-#let m8a-hot-row = {
-  let picked = m8a-zoom-rows.at(1)
-  for i in range(1, m8a-zoom-rows.len()) {
-    if m8a-zoom-rows.at(i).at(0) == "1" { picked = m8a-zoom-rows.at(i) }
-  }
-  picked
-}
-
 #let tier-rank(t) = {
   if t == "extreme" { 5 }
   else if t == "ultra" { 4 }
@@ -88,6 +38,142 @@
   else if t == "fast" { 1 }
   else { 0 }
 }
+
+#let cpu-prec = kv-map(csv("results/precision_config.csv"))
+#let cpu-tier = cpu-prec.at("tier", default: "extreme")
+
+#let gpu-hdr20 = (
+  "sim_name", "platform", "cpu_model", "cpu_cores", "ram_gib",
+  "gpu_model", "compute_backend", "build_profile", "wall_time_ms",
+  "gpu_arch", "driver_version", "cuda_version", "ecc_enabled",
+  "peak_vram_mib", "kernel_mem_bw_gbps", "energy_joules",
+  "oracle_dk_eff_pcm", "oracle_pin_rel_err", "pcie_xfer_mib", "pcie_bw_gbps",
+)
+
+#let synth-gpu-meta(stage-name, suite-row, slot-meta) = {
+  let row20 = (
+    stage-name,
+    slot-meta.at(1),
+    slot-meta.at(2),
+    slot-meta.at(3),
+    slot-meta.at(4),
+    slot-meta.at(5),
+    suite-row.at(9),
+    "release",
+    str(float(suite-row.at(5)) * 1000.0),
+    slot-meta.at(9),
+    slot-meta.at(10),
+    slot-meta.at(11),
+    slot-meta.at(12),
+    suite-row.at(6),
+    suite-row.at(7),
+    suite-row.at(8),
+    "N/A",
+    "N/A",
+    "N/A",
+    "N/A",
+  )
+  (gpu-hdr20, row20)
+}
+
+#let pick-fastest(stage-name, cpu-meta-rows, require-sub-csvs: false) = {
+  let cpu-m = cpu-meta-rows.at(1)
+  let best-ms = float(cpu-m.at(8))
+  let best-slot = none
+  let best-rows = cpu-meta-rows
+  for s in ("h100", "g4", "a100", "l4") {
+    let suite = csv("results_gpu/" + s + "/m0_m8_suite.csv")
+    let prec = kv-map(csv("results_gpu/" + s + "/precision_config.csv"))
+    let sub-ok = not require-sub-csvs or prec.at("preserved_sub_csvs", default: "false") == "true"
+    // Restrict auto-selection to real-CMP runs (post-split schema) at >= matching precision tier.
+    if suite.at(0).len() >= 8 and suite.at(0).at(7) == "kernel_mem_bw_gbps" and sub-ok and tier-rank(prec.at("tier", default: "standard")) >= tier-rank(cpu-tier) {
+      let slot-meta = csv("results_gpu/" + s + "/run_meta.csv").at(1)
+      for i in range(1, suite.len()) {
+        let r = suite.at(i)
+        if r.at(0) == stage-name and r.at(2) == "OK" {
+          let gpu-ms = float(r.at(5)) * 1000.0
+          if gpu-ms < best-ms and not slot-meta.at(0).starts-with("PENDING_") {
+            best-ms = gpu-ms
+            best-slot = s
+            best-rows = synth-gpu-meta(stage-name, r, slot-meta)
+          }
+        }
+      }
+    }
+  }
+  (slot: best-slot, rows: best-rows)
+}
+
+#let gpu-stage-meta(slot, stage-name) = {
+  let suite = csv("results_gpu/" + slot + "/m0_m8_suite.csv")
+  let slot-meta = csv("results_gpu/" + slot + "/run_meta.csv").at(1)
+  let picked = (gpu-hdr20, ("PENDING_" + slot, "N/A", "N/A", "0", "0", "N/A", "N/A", "release", "0", "N/A", "N/A", "N/A", "false", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A"))
+  for i in range(1, suite.len()) {
+    let r = suite.at(i)
+    if r.at(0) == stage-name and r.at(2) == "OK" {
+      picked = synth-gpu-meta(stage-name, r, slot-meta)
+    }
+  }
+  picked
+}
+
+#let viz-pick = pick-fastest("viz_demo", csv("results/viz_demo/run_meta.csv"))
+#let eigen-pick = pick-fastest("eigen_demo", csv("results/eigen_demo/run_meta.csv"))
+#let deplete-pick = pick-fastest("deplete_demo", csv("results/deplete_demo/run_meta.csv"))
+#let th-pick = pick-fastest("th_demo", csv("results/th_demo/run_meta.csv"))
+#let trans-pick = pick-fastest("transient_demo", csv("results/transient_demo/run_meta.csv"))
+#let kgh-pick = pick-fastest("kgh_bench", csv("results/kgh_bench/run_meta.csv"), require-sub-csvs: true)
+#let spx-pick = pick-fastest("m7a_scorecard", csv("results/m7a_scorecard/spx_startup/run_meta.csv"), require-sub-csvs: true)
+#let m7b-pick = pick-fastest("m7b_bench", csv("results/m7b_validation/run_meta.csv"), require-sub-csvs: true)
+#let m8a-pick = pick-fastest("m8a_bench", csv("results_gpu/m8a_bench/run_meta.csv"), require-sub-csvs: true)
+
+#let viz-meta-rows = viz-pick.rows
+#let eigen-meta-rows = eigen-pick.rows
+#let deplete-meta-rows = deplete-pick.rows
+#let th-meta-rows = th-pick.rows
+#let trans-meta-rows = trans-pick.rows
+#let kgh-meta-rows = kgh-pick.rows
+#let spx-meta-rows = spx-pick.rows
+#let m7b-meta-rows = m7b-pick.rows
+#let m8a-meta-rows = m8a-pick.rows
+#let oecd-meta-rows = csv("results/m7a_scorecard/oecd_burnup/run_meta.csv")
+#let phenix-meta-rows = csv("results/m7a_scorecard/phenix_crw/run_meta.csv")
+
+#let kinetics-rows = csv(if eigen-pick.slot != none { "results_gpu/" + eigen-pick.slot + "/eigen_demo/kinetics.csv" } else { "results/eigen_demo/kinetics.csv" })
+#let breeding-rows = csv(if deplete-pick.slot != none { "results_gpu/" + deplete-pick.slot + "/deplete_demo/breeding.csv" } else { "results/deplete_demo/breeding.csv" })
+#let ts-rows = csv(if deplete-pick.slot != none { "results_gpu/" + deplete-pick.slot + "/deplete_demo/timeseries.csv" } else { "results/deplete_demo/timeseries.csv" })
+#let th-summary = csv(if th-pick.slot != none { "results_gpu/" + th-pick.slot + "/th_demo/th_summary.csv" } else { "results/th_demo/th_summary.csv" }).at(1)
+#let th-channels = csv("results/th_demo/channels.csv")
+#let trans-summary = csv(if trans-pick.slot != none { "results_gpu/" + trans-pick.slot + "/transient_demo/transient_summary.csv" } else { "results/transient_demo/transient_summary.csv" }).at(1)
+#let kgh-summary = csv(if kgh-pick.slot != none { "results_gpu/" + kgh-pick.slot + "/kgh_bench/kgh_summary.csv" } else { "results/kgh_bench/kgh_summary.csv" }).at(1)
+#let m7a-card = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/scorecard.csv" } else { "results/m7a_scorecard/scorecard.csv" }).at(1)
+#let spx-summary = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/spx_startup/spx_startup_summary.csv" } else { "results/m7a_scorecard/spx_startup/spx_startup_summary.csv" }).at(1)
+#let spx-pin-recon = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv" } else { "results/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv" })
+#let oecd-cores = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv" } else { "results/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv" })
+#let phenix-summary = csv(if spx-pick.slot != none { "results_gpu/" + spx-pick.slot + "/m7a_scorecard/phenix_crw/phenix_crw_summary.csv" } else { "results/m7a_scorecard/phenix_crw/phenix_crw_summary.csv" }).at(1)
+
+#let viz-meta = viz-meta-rows.at(1)
+#let eigen-meta = eigen-meta-rows.at(1)
+#let deplete-meta = deplete-meta-rows.at(1)
+#let th-meta = th-meta-rows.at(1)
+#let trans-meta = trans-meta-rows.at(1)
+#let kgh-meta = kgh-meta-rows.at(1)
+#let spx-meta = spx-meta-rows.at(1)
+#let oecd-meta = oecd-meta-rows.at(1)
+#let phenix-meta = phenix-meta-rows.at(1)
+#let m7b-dir = if m7b-pick.slot != none { "results_gpu/" + m7b-pick.slot + "/m7b_bench/" } else { "results/m7b_validation/" }
+#let m7b-conv-rows = csv(m7b-dir + "m7b_convergence.csv")
+#let m7b-cmfd-rows = csv(m7b-dir + "m7b_cmfd_bench.csv")
+#let m7b-summary = csv(m7b-dir + "m7b_summary.csv").at(1)
+#let m7b-cusp-rows = csv(m7b-dir + "m7b_cusping_scurve.csv")
+#let m7b-meta = m7b-meta-rows.at(1)
+#let m7b-cusp-max-art = calc.max(..range(1, m7b-cusp-rows.len()).map(i => float(m7b-cusp-rows.at(i).at(5))))
+
+#let m8a-dir = if m8a-pick.slot != none { "results_gpu/" + m8a-pick.slot + "/m8a_bench/" } else { "results_gpu/m8a_bench/" }
+#let m8a-meta = m8a-meta-rows.at(1)
+#let m8a-summary = csv(m8a-dir + "m8a_summary.csv").at(1)
+#let m8a-zoom-rows = csv(m8a-dir + "m8a_zoom_assemblies.csv")
+#let m8a-hot-row = m8a-zoom-rows.at(1)
 
 #let best-m8b-slot = {
   let picked = none
@@ -109,6 +195,67 @@
 #let m8b-kv = kv-map(csv("results_gpu/" + best-m8b-slot + "/m8b_summary.csv"))
 #let m8b-parity-rows = csv("results_gpu/" + best-m8b-slot + "/m8b_oracle_parity.csv")
 #let m8b-pending = is-kv-pending(m8b-kv)
+
+#let m8c-scurve-row = csv("results_gpu/" + best-m8b-slot + "/m8c_bench/scurve/scurve_summary.csv").at(1)
+#let m8c-scurve-meta-rows = {
+  let raw-meta = gpu-stage-meta(best-m8b-slot, "m8c_scurve")
+  let row = raw-meta.at(1)
+  row.at(8) = str(float(m8c-scurve-row.at(7)) * 1000.0)
+  (raw-meta.at(0), row)
+}
+#let m8c-steady-meta-rows = gpu-stage-meta(best-m8b-slot, "m8c_steady")
+#let m8c-trans-meta-rows = gpu-stage-meta(best-m8b-slot, "m8c_transient")
+#let m8c-scurve-meta = m8c-scurve-meta-rows.at(1)
+#let m8c-steady-meta = m8c-steady-meta-rows.at(1)
+#let m8c-trans-meta = m8c-trans-meta-rows.at(1)
+#let m8c-steady-rows = csv("results_gpu/" + best-m8b-slot + "/m8c_bench/steady/summary.csv")
+#let m8c-steady-nom = csv("results_gpu/" + best-m8b-slot + "/m8c_bench/steady/nominal.csv").at(1)
+#let m8c-crw-rows = csv("results_gpu/" + best-m8b-slot + "/m8c_bench/transient_crw/summary.csv")
+#let m8c-ulof-rows = csv("results_gpu/" + best-m8b-slot + "/m8c_bench/transient_ulof/summary.csv")
+
+#let has-output-row(rows, key) = {
+  let found = false
+  for i in range(1, rows.len()) {
+    if rows.at(i).at(0) == key { found = true }
+  }
+  found
+}
+
+#let find-output-row(rows, key) = {
+  let out = rows.at(1)
+  for i in range(1, rows.len()) {
+    if rows.at(i).at(0) == key { out = rows.at(i) }
+  }
+  out
+}
+
+#let spearman-of(rows, output-key, param-name) = {
+  let hdr = rows.at(0)
+  let row = find-output-row(rows, output-key)
+  let col = "spearman_" + param-name
+  let val = "0.0"
+  for j in range(hdr.len()) {
+    if hdr.at(j) == col { val = row.at(j) }
+  }
+  val
+}
+
+#let top-spearman(rows, row) = {
+  let hdr = rows.at(0)
+  let best-name = "none"
+  let best-val = 0.0
+  for j in range(hdr.len()) {
+    let h = hdr.at(j)
+    if h.starts-with("spearman_") {
+      let v = float(row.at(j))
+      if calc.abs(v) >= calc.abs(best-val) {
+        best-val = v
+        best-name = h.trim("spearman_", at: start)
+      }
+    }
+  }
+  [#raw(best-name) (#sci(str(best-val), sig: 3))]
+}
 
 #let sec-nz = int(int(m7b-summary.at(20)) / (int(m7b-summary.at(19)) * 24))
 #let sec-hex1-cells = int(m7b-summary.at(19)) * sec-nz
@@ -166,9 +313,9 @@
 
 = Computational Methodology, Formal Assurance & Provenance
 
-Rigorous simulation of a $3.0 thin "GW"_"th"$-class Sodium-Cooled Fast Reactor requires coupling steep fast-spectrum leakage gradients, heterogeneous blanket plutonium breeding, wire-wrapped subassembly thermal-hydraulics, and nonlinear reactivity feedback over timescales spanning milliseconds to years. This monograph documents the physical behavior, numerical convergence, and conservation accuracy obtained by *Atome* (`service_b/`), selecting the highest-fidelity verified simulation available for each physical regime across `Extreme`-precision Apple M2 CPU runs (`docs/results/` and `docs/results_gpu/m8a_bench/`) and CUDA (`--features cuda`) whole-core execution (`docs/results_gpu/`, auto-selecting the highest-tier completed GPU run: currently #raw(best-m8b-slot)).
+Rigorous simulation of a $3.0 thin "GW"_"th"$-class Sodium-Cooled Fast Reactor requires coupling steep fast-spectrum leakage gradients, heterogeneous blanket plutonium breeding, wire-wrapped subassembly thermal-hydraulics, and nonlinear reactivity feedback over timescales spanning milliseconds to years. This monograph documents the physical behavior, numerical convergence, and conservation accuracy obtained by *Atome* (`service_b/`), automatically selecting the fastest verified real-CMP execution at matching precision tier (`Extreme`) per study across Apple M2 CPU (`docs/results/` and `docs/results_gpu/m8a_bench/`) and NVIDIA CUDA (`--features cuda`) runs (`docs/results_gpu/`, currently pairing #raw(best-m8b-slot) GPU where faster and Apple M2 CPU on host-bound studies).
 
-Every core numerical kernel satisfies formal software assurance prior to physical validation: Creusot deductive verification passes across `Proved (224 files)` in `atome-kernel` (`C1`--`C18` and `C21`--`C31`), complemented by `83` Kani bounded model-checking harnesses (`79` in `atome-kernel`, `2` in `atome-data`, and `2` in `atome-cli`, with `81` kernel/data harnesses recorded in `m0_m1_summary.csv`). Present quantitative inputs employ synthetic 1-, 2-, and 33-group fast-reactor cross sections prior to substituting full 33-group `JEFF-3.3` + OpenMC `SPH` and pin form-factor libraries (`--bundle <dir>`). Continuous physical observables in tables use normalized scientific notation with coherent precision: `7` significant figures for multiplication factors #keff (resolving sub-pcm reactivity), `5` significant figures for breeding ratio #BR, heavy-metal mass, and reactivity defects, `4` significant figures for kinetics, fluxes, temperatures, pressures, strains, and feedback/transient observables, and `3` significant figures for wall-clock timings, memory capacity, and machine-precision residuals; discrete counts remain exact integers.
+Every core numerical kernel satisfies formal software assurance prior to physical validation: Creusot deductive verification passes across `Proved (227 files)` in `atome-kernel` (`C1`--`C32`, including `C19`/`C20` `LHS`/Wilks UQ and `C32` stall-aware stopping), complemented by `82` Kani bounded model-checking harnesses (`80` in `atome-kernel` and `2` in `atome-data` recorded in `m0_m1_summary.csv`). Present quantitative inputs employ synthetic 1-, 2-, and 33-group fast-reactor cross sections prior to substituting full 33-group `JEFF-3.3` + OpenMC `SPH` and pin form-factor libraries (`--bundle <dir>`). Continuous physical observables in tables use normalized scientific notation with coherent precision: `7` significant figures for multiplication factors #keff (resolving sub-pcm reactivity), `5` significant figures for breeding ratio #BR, heavy-metal mass, and reactivity defects, `4` significant figures for kinetics, fluxes, temperatures, pressures, strains, and feedback/transient observables, and `3` significant figures for wall-clock timings, memory capacity, and machine-precision residuals; discrete counts remain exact integers.
 
 To regenerate all local baseline assets and compile the monograph suite from the repository root:
 
@@ -184,7 +331,8 @@ make docs-bench
   - *Fuel-Cycle Depletion & Breeding (Chapter 4):* Coupled $200 times 200$ `RZ` 120-EFPD MOX core plus depleted-$attach("U", tl: 238)$ blanket cycle (`360` third-order `LE/QI` + `CRAM-16` `IPF` steps) and comparative 365-EFPD OECD/NEA Oxide, Carbide, and Metallic SFR fuel cycles on a commensurate `140 × 140 RZ` mesh (`180` steps).
   - *Multi-Scale Liquid-Sodium Thermal-Hydraulics (Chapter 5):* Core-wide $48 times 1000$ `RZ` common-plenum flow splitting with 200-shell radial `TDMA` pins ($1.0 thin "GW"_"th"$, Anderson vs. Picard); standalone `546`-subchannel Cheng--Todreas wire-wrap mixing and #m8a-summary.at(11)-assembly limiting zoom (#m8a-summary.at(13) subchannels, #m8a-summary.at(12) explicit pins); and whole-core GPU-accelerated `220,560 × 33G` `1G-odCMFD`, batched `CRAM-16`, and full `117,493`-pin / `237,318`-subchannel coupled thermal-hydraulics.
   - *Reactivity Feedbacks & Coupled Transients (Chapter 6):* Stationary 4-state `KGH` perturbation balance on the 48-ring `RZ` core (`w_pad = 0.0` for Superphénix); 100-step null transient plus calibrated $+1.15 thin #beff$ super-prompt-critical rod ejection (`16 × 40 RZ`, `80`-shell pins, `PCQM` `Radau IIA` + `23`-group `ANSI/ANS-5.1` decay heat vs. `4,800`-step `Direct BDF-2` with Schur-complement Robin TH); and multi-second Superphénix `-25 pcm` `NRI` macro-step relaxation plus Phénix EOL `CRW` transients comparing active vs. disabled `ACLP` flowering.
-  - *Cross-Architecture Verification (Chapter 7):* 4-suite SHA-256 FP64 CPU-oracle equivalence (`SpMV`, `f32` preconditioning, 919-SA `Conf1` + `117,493`-pin reconstruction, batched `CRAM-16`, and whole-core subchannel TH) and quantitative monograph synthesis.
+  - *Uncertainty Quantification & BEPU Safety Envelopes (Chapter 7):* Warp-batched 21-point `Tri(1) × 40L × 33G` `SCP` control-rod S-curve, 59-replica Wilks `95/95` coupled steady-state BEPU across nuclear data and thermal-hydraulic uncertainties, and 59-replica `100 s` `CRW` / `ULOF` transient fan charts with Spearman rank-correlation drivers.
+  - *Cross-Architecture Verification (Chapter 8):* 4-suite SHA-256 FP64 CPU-oracle equivalence (`SpMV`, `f32` preconditioning, 919-SA `Conf1` + `117,493`-pin reconstruction, batched `CRAM-16`, and whole-core subchannel TH) and quantitative monograph synthesis.
 ]
 
 #let provenance-studies = (
@@ -200,6 +348,9 @@ make docs-bench
   ([Nodal #SP3 & odCMFD Study], m7b-meta),
   ([546-Subchannel Limiting Zoom], m8a-meta),
   ([Full-Core GPU 117k-Pin Suite], m8b-meta),
+  ([33G Warp-Batched SCP S-Curve], m8c-scurve-meta),
+  ([59-Replica Coupled Steady BEPU], m8c-steady-meta),
+  ([59-Replica CRW & ULOF Transient BEPU], m8c-trans-meta),
 )
 
 #[
@@ -231,7 +382,7 @@ make docs-bench
         },
       )
     ],
-    caption: [Measured hardware environment and pure-solver wall-clock times from each study's `run_meta.csv` (CPU studies on Apple M2; whole-core `117,493`-pin GPU suite on active highest-tier GPU slot #raw(best-m8b-slot)). CPU thread counts are exact discrete integers. Formal assurance gate: Creusot `Proved (224 files)` and `81` kernel/data Kani harnesses (`79` `atome-kernel` + `2` `atome-data`; plus `2` `atome-cli` harnesses).],
+    caption: [Fastest verified real-CMP execution at matching precision tier (`Extreme`) per study across Apple M2 CPU (`docs/results/`) and CUDA GPU (`docs/results_gpu/`; currently active slot #raw(best-m8b-slot) where faster). CPU thread counts are exact discrete integers; `Kernel BW N/A` in telemetry banners denotes host-orchestrated or non-bandwidth-instrumented stages. Formal assurance gate: Creusot `Proved (227 files)` and `82` Kani harnesses (`80` `atome-kernel` + `2` `atome-data`).],
   ) <tab:provenance>
 ]
 
@@ -393,7 +544,7 @@ Pairing fine-group #SP3 transport sweeps with `1G-CMFD` or `2G-CMFD` (`fast_spli
       },
     )
   ],
-  caption: [Baseline `Wielandt` vs. `1G-CMFD` and `2G-CMFD` #SP3 eigenvalue convergence, sweep reduction, and wall-clock speedup on `2G` (`307`-hex $times 6$), `33G` `ECCO-33` (`91`-hex $times 6$), and full `919`-SA `SPX-919-33G` (`16,542` cells $times$ `33` groups) 3D Hex-Z cores (`docs/results/m7b_validation/m7b_cmfd_bench.csv`).],
+  caption: [Baseline `Wielandt` vs. `1G-CMFD` and `2G-CMFD` #SP3 eigenvalue convergence, sweep reduction, and wall-clock speedup on `2G` (`307`-hex $times 6$), `33G` `ECCO-33` (`91`-hex $times 6$), and full `919`-SA `SPX-919-33G` (`16,542` cells $times$ `33` groups) 3D Hex-Z cores (#raw("docs/" + m7b-dir + "m7b_cmfd_bench.csv")).],
 ) <tab:cmfd>
 
 #figure(
@@ -738,7 +889,7 @@ A $48 times 1000$ axisymmetric `RZ` Superphénix-scale fast core (`48,000` cells
 
 #hw-strip(m8a-meta-rows)
 
-Pin-resolved intra-assembly sodium temperature gradients require capturing inter-channel diversion and helical wire-wrap swirl inside hexagonal wrapper ducts. The flat-`SoA` + signed `i32` CSR subchannel solver (`atome-th::subchannel`) solves `546` coupled interior/edge/corner subchannels (`486` + `54` + `6`) per `271`-pin MOX bundle and `186` subchannels (`150` + `30` + `6`) per `91`-pin radial blanket bundle. Across the standalone `20%` tilted MOX verification bundle (`60` axial layers, `48+16` shells), Cheng--Todreas turbulent wire-wrap mixing ($x_1, x_2, x_3$ flow split, $epsilon_1^*$, edge swirl $C_(1L)$, conduction shape factor $kappa_s$) reduces intra-bundle outlet $Delta T_"out"$ from #sci(m8a-summary.at(6), sig: 4) K (unmixed) down to #sci(m8a-summary.at(7), sig: 4) K (mix + conduction) and #sci(m8a-summary.at(8), sig: 4) K (full mix + conduction + edge swirl), while shifting peripheral outlet sodium by #sci(m8a-summary.at(9), sig: 4) K (@fig:subchannel-mixing). Coupling the top #m8a-summary.at(11) limiting MOX assemblies (#m8a-summary.at(13) subchannels, #m8a-summary.at(12) total explicit radial `TDMA` pins) atop the 919-SA full-core solution completes in #sci(m8a-summary.at(21), sig: 3) s on Apple M2 with maximum enthalpy balance error #sci(m8a-summary.at(14), sig: 3) ($< 1.0 times 10^(-12)$), elevating local hot-pin cladding and centerline estimates over single-channel homogenized assembly averages (@tab:subchannel-zoom).
+Pin-resolved intra-assembly sodium temperature gradients require capturing inter-channel diversion and helical wire-wrap swirl inside hexagonal wrapper ducts. The flat-`SoA` + signed `i32` CSR subchannel solver (`atome-th::subchannel`) solves `546` coupled interior/edge/corner subchannels (`486` + `54` + `6`) per `271`-pin MOX bundle and `186` subchannels (`150` + `30` + `6`) per `91`-pin radial blanket bundle. Across the standalone `20%` tilted MOX verification bundle (`60` axial layers, `48+16` shells), Cheng--Todreas turbulent wire-wrap mixing ($x_1, x_2, x_3$ flow split, $epsilon_1^*$, edge swirl $C_(1L)$, conduction shape factor $kappa_s$) reduces intra-bundle outlet $Delta T_"out"$ from #sci(m8a-summary.at(6), sig: 4) K (unmixed) down to #sci(m8a-summary.at(7), sig: 4) K (mix + conduction) and #sci(m8a-summary.at(8), sig: 4) K (full mix + conduction + edge swirl), while shifting peripheral outlet sodium by #sci(m8a-summary.at(9), sig: 4) K (@fig:subchannel-mixing). Coupling the top #m8a-summary.at(11) limiting MOX assemblies (#m8a-summary.at(13) subchannels, #m8a-summary.at(12) total explicit radial `TDMA` pins) atop the 919-SA full-core solution completes in #sci(m8a-summary.at(21), sig: 3) s on #if m8a-pick.slot != none [#m8a-meta.at(5) (#raw(m8a-pick.slot))] else [Apple M2] with maximum enthalpy balance error #sci(m8a-summary.at(14), sig: 3) ($< 1.0 times 10^(-12)$), elevating local hot-pin cladding and centerline estimates over single-channel homogenized assembly averages (@tab:subchannel-zoom).
 
 #figure(
   kind: table,
@@ -767,7 +918,7 @@ Pin-resolved intra-assembly sodium temperature gradients require capturing inter
       },
     )
   ],
-  caption: [#if m8a-zoom-rows.len() > 16 [Top 15 of #(m8a-zoom-rows.len() - 1) limiting] else [Top #(m8a-zoom-rows.len() - 1) limiting] MOX (`IC_MOX` / `OC_MOX`) assemblies zoomed from core-wide assembly channels (Tier 1) to `546`-subchannel / `271`-pin Tier 2a resolution (`docs/results_gpu/m8a_bench/m8a_zoom_assemblies.csv`).],
+  caption: [#if m8a-zoom-rows.len() > 16 [Top 15 of #(m8a-zoom-rows.len() - 1) limiting] else [Top #(m8a-zoom-rows.len() - 1) limiting] MOX (`IC_MOX` / `OC_MOX`) assemblies zoomed from core-wide assembly channels (Tier 1) to `546`-subchannel / `271`-pin Tier 2a resolution (#raw("docs/" + m8a-dir + "m8a_zoom_assemblies.csv")).],
 ) <tab:subchannel-zoom>
 
 #figure(
@@ -775,10 +926,10 @@ Pin-resolved intra-assembly sodium temperature gradients require capturing inter
   grid(
     columns: (1fr, 1fr),
     gutter: 6pt,
-    image("results_gpu/m8a_bench/m8a_hot_sa_subchannels.svg", width: 100%),
-    image("results_gpu/m8a_bench/m8a_mixing_comparison.svg", width: 100%),
+    image(m8a-dir + "m8a_hot_sa_subchannels.svg", width: 100%),
+    image(m8a-dir + "m8a_mixing_comparison.svg", width: 100%),
   ),
-  caption: [Limiting MOX assembly (`SA` `#`#m8a-hot-row.at(1), `(`#m8a-hot-row.at(2)`,`#m8a-hot-row.at(3)`)`) `546`-subchannel outlet sodium temperature map (left) and axial Cheng--Todreas wire-wrap attenuation of intra-bundle $Delta T_"out" (z)$ across mixing/swirl toggles (right).],
+  caption: [Tier 2a thermal-limiting MOX assembly (`SA` `#`#m8a-hot-row.at(1), `(`#m8a-hot-row.at(2)`,`#m8a-hot-row.at(3)`)`) `546`-subchannel outlet sodium temperature map (left, high-contrast `Turbo` scale) and axial Cheng--Todreas wire-wrap attenuation of intra-bundle $Delta T_"out" (z)$ across mixing/swirl toggles (right).],
 ) <fig:subchannel-mixing>
 
 == Whole-Core `117,493`-Pin / `237,318`-Subchannel GPU-Accelerated Coupling
@@ -932,11 +1083,165 @@ Longer plant transients test both macro-step adaptivity once prompt-jump dynamic
   caption: [Adaptive `PCQM` macro-step relaxation $Delta t_"shape"$ up to `500 ms` after a `-25 pcm` Superphénix negative reactivity insertion (left) and Phénix EOL control-rod withdrawal relative power with `ACLP` flowering ($w_"pad" = 0.5$, red) vs. disabled `ACLP` ($w_"pad" = 0.0$, dashed blue) (right).],
 ) <fig:nri-aclp>
 
+= Uncertainty Quantification, Parametric Sweeps & BEPU Safety Envelopes
+
+== Warp-Batched 33-Group Control-Rod Parametric Sweep
+
+#hw-strip(m8c-scurve-meta-rows)
+
+Evaluating a full #m8c-scurve-row.at(3)-point `21-SCP` control-rod worth S-curve directly on the full `919`-assembly `Tri(1) × 40L` (#m8c-scurve-row.at(1) cells, #m8c-scurve-row.at(2) energy groups) core exercises the warp-coalesced batched GPU engine across #m8c-scurve-row.at(4) simultaneous device replicas in #m8c-scurve-row.at(5) batches (#sci(m8c-scurve-row.at(12), sig: 4) GiB active lane memory; #sci(m8c-scurve-meta.at(14), sig: 4) GB/s on-device kernel throughput). Across all `21` insertion positions, batched execution recovers the independent single-core solve eigenvalues within `max` $|Delta k_"eff"| = #sci(m8c-scurve-row.at(9), sig: 3)$ (well inside the $1.0 times 10^(-10)$ parity gate) and `max` relative flux norm difference #sci(m8c-scurve-row.at(10), sig: 3), yielding a smooth total bank worth of #sci(m8c-scurve-row.at(11), sig: 5) pcm in #sci(m8c-scurve-row.at(7), sig: 3) s batched production runtime (with the independent #sci(m8c-scurve-row.at(6), sig: 3) s parity verification pass reported separately from production timing). Because a single `220,560 × 33G` solve already saturates GPU memory bandwidth ($~1.07 thin "TB/s"$ on G4 Blackwell), replicating full BSR coefficients across #m8c-scurve-row.at(4) independent lanes limits multi-lane speedup to #sci(m8c-scurve-row.at(8), sig: 4)$times$ until CSR sparsity and unperturbed assembly blocks are shared across lanes (@tab:m8c-scurve, @fig:m8c-scurve).
+
+#figure(
+  kind: table,
+  block(breakable: false)[
+    #table(
+      columns: (1.42fr, 1.05fr, 1.48fr),
+      align: (left, right, left),
+      table.header([*Parametric Sweep Observable*], [*Value*], [*Configuration / Gate*]),
+      [Full-core mesh / energy groups], [#raw(m8c-scurve-row.at(0)) (#m8c-scurve-row.at(1) cells)], [#m8c-scurve-row.at(2) groups (`919` SAs)],
+      [Sweep points / concurrent lanes / batches], [#m8c-scurve-row.at(3) / #m8c-scurve-row.at(4) / #m8c-scurve-row.at(5)], [Device lane footprint: #sci(m8c-scurve-row.at(12), sig: 4) GiB],
+      [Batched vs. independent solve (s)], [#sci(m8c-scurve-row.at(7), sig: 4) / #sci(m8c-scurve-row.at(6), sig: 4)], [Speedup: #sci(m8c-scurve-row.at(8), sig: 4)$times$],
+      [Eigenvalue / flux parity vs. independent], [#sci(m8c-scurve-row.at(9), sig: 3) / #sci(m8c-scurve-row.at(10), sig: 3)], [Gate $|Delta k| <= 1.0 times 10^(-10)$],
+      [21-SCP total integral worth (pcm)], [#sci(m8c-scurve-row.at(11), sig: 5)], [Smooth 0%--100% insertion curve],
+    )
+  ],
+  caption: [Full-core `Tri(1) × 40L × 33G` 21-point `21-SCP` warp-batched S-curve verification from `scurve_summary.csv` on GPU slot #raw(best-m8b-slot). Discrete mesh, group, point, lane, and batch counts are exact integers.],
+) <tab:m8c-scurve>
+
+#figure(
+  kind: image,
+  image("results_gpu/" + best-m8b-slot + "/m8c_bench/scurve/scurve.svg", width: 68%),
+  caption: [Warp-batched `220,560 × 33G` 21-point `21-SCP` integral reactivity worth curve on #raw(best-m8b-slot) (`max` $|Delta k_"eff"| = #sci(m8c-scurve-row.at(9), sig: 3)$ against independent solves).],
+) <fig:m8c-scurve>
+
+== 59-Replica Wilks 95/95 Nonlinear Coupled Steady-State BEPU
+
+#hw-strip(m8c-steady-meta-rows)
+
+Applying Latin Hypercube Sampling (`LHS`) across coupled nuclear-data (`238U`, `239-241Pu`, `23Na`, `56Fe`) and thermal-hydraulic closure uncertainties (`fuel_conductivity`, `gap_conductance`, `wall_heat_transfer`, `bundle_friction`) over `59` full-core `Tri(1) × 40L` coupled SP3 + multi-channel equilibrium replicas evaluates first-order non-parametric Wilks `95/95` tolerance limits in a single pass (`0` failed replicas, #sci(m8c-steady-meta.at(14), sig: 4) GB/s on-device kernel throughput in #sci(m8c-steady-meta.at(13), sig: 3) MiB VRAM). Criticality uncertainty is dominated by `239Pu` fission ($r_s = #sci(spearman-of(m8c-steady-rows, "k_hot", "pu239_fission"), sig: 3, plus: true)$) and `238U` capture ($r_s = #sci(spearman-of(m8c-steady-rows, "k_hot", "u238_capture"), sig: 3, plus: true)$, $sigma(k) = #sci(m8c-steady-rows.at(1).at(4), sig: 4)$), whereas peak MOX fuel centerline temperature and solidus melt margin remain strictly bounded by pellet thermal conductivity and Ross--Stoute gap conductance (`95/95` upper peak fuel #sci(find-output-row(m8c-steady-rows, "t_fuel_peak_k").at(7), sig: 4) K, `95/95` lower melt margin #sci(find-output-row(m8c-steady-rows, "melt_margin_k").at(6), sig: 4) K). On thermal-hydraulic redistribution (@tab:m8c-steady, @fig:m8c-steady-cdfs), higher `bundle_friction` correlates negatively with outer-core `T_Na,out` ($r_s = #sci(spearman-of(m8c-steady-rows, "t_na_out_max_k", "bundle_friction"), sig: 3)$) and positively with `min_boil_margin_k` ($r_s = #sci(spearman-of(m8c-steady-rows, "min_boil_margin_k", "bundle_friction"), sig: 3, plus: true)$): under fixed `16,400 kg/s` total core flow, elevating Cheng--Todreas bundle friction increases resistance proportionally more in lightly orificed `ASS1` (`K_orif = 10`) IC MOX channels than in orifice-dominated `ASS4` (`K_orif = 38`) limiting OC MOX bundles, shifting coolant into the hottest outer assemblies while higher core pressure drop $Delta P_"core"$ raises $Tsat (P)$.
+
+#[
+  #show figure.where(kind: table): set block(breakable: true)
+  #figure(
+    kind: table,
+    block[
+      #set text(size: 7.7pt)
+      #set table(inset: (x: 3.4pt, y: 3.2pt))
+      #table(
+        columns: (1.18fr, 0.72fr, 0.96fr, 1.18fr, 1.06fr),
+        align: (left, right, right, right, left),
+        table.header(
+          [*Steady BEPU Output*], [*Nominal*], [*Mean $plus.minus$ Std*], [*Wilks 95/95 Bounds*], [*Top Spearman Driver*],
+        ),
+        ..for (key, lbl, nom-idx, sig-n) in (
+          ("k_hot", [Hot criticality #keff], 0, 5),
+          ("t_fuel_peak_k", [Peak MOX fuel $T_"f,max"$ (K)], 1, 4),
+          ("t_clad_inner_peak_k", [Inner clad $T_"ci,max"$ (K)], 2, 4),
+          ("t_na_out_max_k", [Max Na outlet $T_"Na,out"$ (K)], 3, 4),
+          ("min_boil_margin_k", [Min boiling margin (K)], 4, 4),
+          ("peak_pin_w", [Peak pin power (W)], 5, 4),
+          ("melt_margin_k", [Fuel solidus melt margin (K)], 6, 4),
+        ) {
+          let r = find-output-row(m8c-steady-rows, key)
+          (
+            lbl,
+            [#sci(m8c-steady-nom.at(nom-idx), sig: sig-n)],
+            [#sci(r.at(3), sig: 4) $plus.minus$ #sci(r.at(4), sig: 3)],
+            [\[#sci(r.at(6), sig: 4), #sci(r.at(7), sig: 4)\]],
+            top-spearman(m8c-steady-rows, r),
+          )
+        },
+      )
+    ],
+    caption: [59-replica Latin Hypercube coupled steady-state BEPU tolerance limits (Wilks rank `1`: 95%/95% two-sided empirical extrema) and top Spearman rank sensitivity drivers from `m8c_bench/steady/summary.csv` and `nominal.csv` (`Tri(1) × 40L` core on #raw(best-m8b-slot)).],
+  ) <tab:m8c-steady>
+]
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results_gpu/" + best-m8b-slot + "/m8c_bench/steady/cdf_k_hot.svg", width: 100%),
+    image("results_gpu/" + best-m8b-slot + "/m8c_bench/steady/cdf_t_fuel_peak_k.svg", width: 100%),
+  ),
+  caption: [59-replica empirical CDFs for hot coupled multiplication factor #keff (left) and peak MOX fuel centerline temperature $T_"f,max"$ (right) showing Wilks 95/95 tolerance bounds.],
+) <fig:m8c-steady-cdfs>
+
+== 59-Replica Wilks 95/95 Coupled Transient BEPU (`100 s` `CRW` & `ULOF`)
+
+#hw-strip(m8c-trans-meta-rows)
+
+Dynamic BEPU envelopes propagate 59 coupled parameter realizations through `100 s` transients on an `8 × 18` `RZ` Superphénix-scale core with exact Wilks 95/95 order-statistic fan bands (`0` failed replicas): under unprotected `100 s` Control-Rod Withdrawal (`CRW`), Doppler and gap/pellet thermal properties limit peak relative power to `95/95` upper #sci(find-output-row(m8c-crw-rows, "peak_power_rel").at(7), sig: 4) and peak fuel temperature to #sci(find-output-row(m8c-crw-rows, "peak_t_fuel_k").at(7), sig: 4) K with zero boiling replicas (`0/59`, minimum boiling margin `95/95` lower #sci(find-output-row(m8c-crw-rows, "min_boil_margin_k").at(6), sig: 4) K). Conversely, under Unprotected Loss of Flow (`ULOF`) with exponential primary-pump coastdown, all `59/59` replicas reach coolant boiling saturation starting at mean #sci(find-output-row(m8c-ulof-rows, "t_boil_s").at(3), sig: 4) s (`95/95` window #sci(find-output-row(m8c-ulof-rows, "t_boil_s").at(6), sig: 4)--#sci(find-output-row(m8c-ulof-rows, "t_boil_s").at(7), sig: 4) s), governed almost linearly by primary pump flow halving time ($r_s = #sci(spearman-of(m8c-ulof-rows, "t_boil_s", "flow_halving_time"), sig: 3, plus: true)$; @tab:m8c-transient, @fig:m8c-crw-fans, @fig:m8c-ulof-fans). Note that @fig:m8c-ulof-fans spans the common pre-boiling window ($0$--$16 thin "s"$) because single-phase liquid-sodium integration halts upon `BoilingAlarm` at the earliest boiling onset (#sci(find-output-row(m8c-ulof-rows, "t_boil_s").at(6), sig: 3) s), and `peak_t_na_out_k` in `transient_ulof/summary.csv` records the core-mixed sodium outlet temperature $T_"Na,mix"$ (diluted by cooler blanket channels, distinct from local hot-channel saturation near $1,235 thin "K"$).
+
+#figure(
+  kind: table,
+  block(breakable: false)[
+    #set text(size: 7.7pt)
+    #set table(inset: (x: 3.4pt, y: 3.2pt))
+    #table(
+      columns: (0.72fr, 1.15fr, 0.96fr, 1.15fr, 1.06fr),
+      align: (left, left, right, right, left),
+      table.header(
+        [*Scenario*], [*Transient Observable*], [*Mean $plus.minus$ Std*], [*Wilks 95/95 Bounds*], [*Top Spearman Driver*],
+      ),
+      ..for (scen, rows, key, lbl) in {
+        let items = (
+          ([`CRW` (100 s)], m8c-crw-rows, "peak_power_rel", [Peak power $P\/P_0$ (-)]),
+          ([`CRW` (100 s)], m8c-crw-rows, "peak_t_fuel_k", [Peak fuel $T_"f,max"$ (K)]),
+          ([`CRW` (100 s)], m8c-crw-rows, "peak_t_clad_inner_k", [Inner clad $T_"ci,max"$ (K)]),
+          ([`CRW` (100 s)], m8c-crw-rows, "min_boil_margin_k", [Min boiling margin (K)]),
+          ([`ULOF` (100 s)], m8c-ulof-rows, "peak_t_fuel_k", [Peak fuel $T_"f,max"$ (K)]),
+          ([`ULOF` (100 s)], m8c-ulof-rows, "peak_t_clad_inner_k", [Inner clad $T_"ci,max"$ (K)]),
+          ([`ULOF` (100 s)], m8c-ulof-rows, "peak_t_na_out_k", [Mixed Na outlet $T_"Na,mix"$ (K)]),
+        )
+        if has-output-row(m8c-ulof-rows, "peak_t_na_max_k") {
+          items.push(([`ULOF` (100 s)], m8c-ulof-rows, "peak_t_na_max_k", [Peak hot-ch. Na $T_"Na,max"$ (K)]))
+        }
+        items.push(([`ULOF` (100 s)], m8c-ulof-rows, "t_boil_s", [Sodium boiling onset (s)]))
+        items
+      } {
+        let r = find-output-row(rows, key)
+        (
+          scen,
+          lbl,
+          [#sci(r.at(3), sig: 4) $plus.minus$ #sci(r.at(4), sig: 3)],
+          [\[#sci(r.at(6), sig: 4), #sci(r.at(7), sig: 4)\]],
+          top-spearman(rows, r),
+        )
+      },
+    )
+  ],
+  caption: [59-replica transient BEPU 95/95 Wilks safety bounds and dominant Spearman rank sensitivity drivers across unprotected `100 s` `CRW` (`0/59` boiling) and `ULOF` (`59/59` boiling) from `transient_crw/summary.csv` and `transient_ulof/summary.csv`.],
+) <tab:m8c-transient>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results_gpu/" + best-m8b-slot + "/m8c_bench/transient_crw/fan_power_rel.svg", width: 100%),
+    image("results_gpu/" + best-m8b-slot + "/m8c_bench/transient_crw/fan_t_fuel_max_k.svg", width: 100%),
+  ),
+  caption: [59-replica `100 s` `CRW` Wilks 95/95 fan envelopes for relative power $P(t) \/ P_0$ (left) and peak MOX fuel centerline temperature $T_"f,max" (t)$ (right, `0/59` boiling).],
+) <fig:m8c-crw-fans>
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results_gpu/" + best-m8b-slot + "/m8c_bench/transient_ulof/fan_t_clad_inner_max_k.svg", width: 100%),
+    image("results_gpu/" + best-m8b-slot + "/m8c_bench/transient_ulof/fan_min_boil_margin_k.svg", width: 100%),
+  ),
+  caption: [59-replica `100 s` `ULOF` Wilks 95/95 fan envelopes for peak inner-cladding temperature $T_"ci,max" (t)$ (left) and minimum sodium boiling margin $Delta T_"sub,min" (t)$ (right, `59/59` boiling between #sci(find-output-row(m8c-ulof-rows, "t_boil_s").at(6), sig: 3) s and #sci(find-output-row(m8c-ulof-rows, "t_boil_s").at(7), sig: 3) s; plotted across the common $0$--$16 thin "s"$ pre-boiling integration window before the first `BoilingAlarm`).],
+) <fig:m8c-ulof-fans>
+
 = Cross-Architecture Numerical Verification & Synthesis
 
 == GPU vs. FP64 CPU-Oracle Numerical Equivalence
 
-Because parallel GPU reductions (`cublasDdot`, warp shuffles) re-associate IEEE-754 additions relative to sequential host accumulation, CUDA correctness is enforced continuously through a four-suite SHA-256-locked FP64 CPU-oracle equivalence battery covering: (1) #SP3 sparse matrix-vector operator parity and narrowed `f32` preconditioning; (2) full `919`-assembly Superphénix `Conf1` forward criticality, discrete adjoint #keffAdj, and `117,493`-pin power reconstruction; (3) batched `CRAM-16` depletion matrix exponential conservation and nuclide parity; and (4) whole-core wire-wrapped `546`-/`186`-subchannel thermal-hydraulics (@tab:gpu-oracle). On the active GPU configuration (#raw(best-m8b-slot)), all ten equivalence gates clear cleanly, achieving `<= 1.0e-15` agreement on `k_eff` and pin power reconstruction, `<= 1.0e-14` closed-chain atom conservation in `CRAM-16`, and `<= 5.0e-11 K` subchannel coolant/pin agreement against CPU fixtures.
+Because parallel GPU reductions (`cublasDdot`, warp shuffles) re-associate IEEE-754 additions relative to sequential host accumulation, CUDA correctness is enforced continuously through a four-suite SHA-256-locked FP64 CPU-oracle equivalence battery covering: (1) #SP3 sparse matrix-vector operator parity and narrowed `f32` preconditioning; (2) full `919`-assembly Superphénix `Conf1` forward criticality, discrete adjoint #keffAdj, and `117,493`-pin power reconstruction; (3) batched `CRAM-16` depletion matrix exponential conservation and nuclide parity; and (4) whole-core wire-wrapped `546`-/`186`-subchannel thermal-hydraulics (@tab:gpu-oracle). On the active GPU configuration (#raw(best-m8b-slot)), all ten equivalence gates clear cleanly, achieving `<= 1.0e-13` agreement on #keff (#sci(m8b-parity-rows.at(3).at(2), sig: 3)), `<= 1.0e-15` on `117,493`-pin power reconstruction (#sci(m8b-parity-rows.at(5).at(2), sig: 3)), `<= 1.0e-14` closed-chain atom conservation in `CRAM-16`, and `<= 5.0e-11 K` subchannel coolant/pin agreement against CPU fixtures.
 
 #figure(
   kind: table,
@@ -966,11 +1271,12 @@ Because parallel GPU reductions (`cublasDdot`, warp shuffles) re-associate IEEE-
 
 == Synthesis of Quantitative Findings & Companion Volumes
 
-Across all six physical regimes examined in Chapters 2--7, the formally verified pure-Rust and CUDA *Atome* solvers establish consistent multi-scale conservation, numerical convergence, and cross-architecture equivalence:
+Across all seven physical regimes examined in Chapters 2--8, the formally verified pure-Rust and CUDA *Atome* solvers establish consistent multi-scale conservation, numerical convergence, and cross-architecture equivalence:
 
 - *Transport, Adjoint & Acceleration (Chapter 2):* Forward--adjoint eigenvalue duality holds to #sci(kr.at(2), sig: 4) pcm on `1,646,400`-cell 3D Hex-Z `TransportSP3`, Level 2 Trigonal-$Z$ `NEM` reaches bare-core Richardson order $p = 3.54$--$3.84$ (`4.30x` axial error reduction at 8 planes), and `1G-CMFD` cuts `33G` `SPX-919-33G` transport sweeps by #sci(m7b-cmfd-rows.at(8).at(9), sig: 3)-fold to within $#sci(m7b-cmfd-rows.at(8).at(5), sig: 3)$ eigenvalue parity.
 - *Full-Core 3D Superphénix Physics (Chapter 3):* At `1,323,360` cells (`Tri(2) × 60L`), exact $C_3$ $120 degree$ sector parity holds to #sci(spx-summary.at(22), sig: 3) pcm, two-zone MOX loading equalizes `IC`/`OC` peak pin powers (#sci(spx-pin-recon.at(1).at(4), sig: 4) vs. #sci(spx-pin-recon.at(2).at(4), sig: 4) kW) across `117,493` reconstructed pins (`< 1e-12` error), `101`-point `AxialRodWeights` removes up to $#sci(m7b-cusp-max-art, sig: 4) thin "pcm"$ of rod-cusping bias, and `Tri(1)` `Full3d` `NEM` reduces assembly power `RMS` error to $#sci(m7b-summary.at(41), sig: 3)%$.
 - *Fuel-Cycle Depletion & Breeding (Chapter 4):* Over `120 EFPD` (`200 × 200 RZ`), blanket plutonium breeding maintains $#BR > 1.0$ despite negative internal gain, while `365-EFPD` OECD/NEA comparisons confirm progressively higher breeding gain and smaller reactivity swing from Oxide to Carbide and Metallic fast cores (@tab:oecd-burnup).
 - *Multi-Scale Liquid-Sodium TH (Chapter 5):* Steady core energy conservation holds to #sci(th-summary.at(5), sig: 3) (`RZ` 48-ring `200`-shell `TDMA`), standalone Cheng--Todreas `546`-subchannel wire-wrap mixing reduces $20\%$-tilted outlet $Delta T_"out"$ from #sci(m8a-summary.at(6), sig: 4) K to #sci(m8a-summary.at(8), sig: 4) K, and GPU Tier 2b coupling solves all #m8b-kv.at("tier2b_th_pins", default: "0") pins and #m8b-kv.at("tier2b_th_subchannels", default: "0") subchannels in #sci(m8b-kv.at("tier2b_th_wall_s", default: "0"), sig: 3) s alongside `220,560 × 33G` `1G-odCMFD` (#sci(m8b-kv.at("spx33g_wall_s", default: "0"), sig: 3) s) inside #sci(m8b-kv.at("peak_vram_mib", default: "0"), sig: 4) MiB VRAM.
-- *Feedbacks & Coupled Transients (Chapter 6):* Stationary `KGH` coefficients preserve stabilizing negative signs ($k, g, h < 0$); $+1.15 thin #beff$ `PCQM` (`Radau IIA`) reproduces `4,800`-step `Direct BDF-2` peak burst power within #sci(trans-summary.at(5), sig: 3)% and total energy within #sci(trans-summary.at(8), sig: 3)% with zero rejected macro-steps; and `-25 pcm` `NRI` adapts cleanly to `500 ms` macro-steps while `ACLP` flowering ($w_"pad" = 0.5$) measurably damps the Phénix `CRW` excursion.
-- *Cross-Architecture Parity & Nuclear Data Readiness (Chapter 7):* Every GPU kernel matches SHA-256 FP64 CPU fixtures well inside tolerance (@tab:gpu-oracle), leaving the computational engine ready for drop-in 33-group `JEFF-3.3` + OpenMC `SPH` libraries (`--bundle <dir>`). Multi-hardware GPU comparisons and 5-tier precision-Pareto trade-offs are documented in `ATOME-BENCH-01` (`main_benchmarks.pdf`), and physical methodology schematics appear in `ATOME-GUIDE-01` (`main_guide.pdf`).
+- *Feedbacks & Coupled Transients (Chapter 6):* Stationary `KGH` coefficients preserve stabilizing negative signs ($k, g, h < 0$); $+1.15 thin #beff$ `PCQM` (`Radau IIA`) reproduces `4,800`-step `Direct BDF-2` peak burst power within #sci(trans-summary.at(5), sig: 3)% and total energy within #sci(trans-summary.at(8), sig: 3)% across #trans-summary.at(10) rejected macro-steps; and `-25 pcm` `NRI` adapts cleanly to `500 ms` macro-steps while `ACLP` flowering ($w_"pad" = 0.5$) measurably damps the Phénix `CRW` excursion.
+- *Uncertainty Quantification & BEPU Envelopes (Chapter 7):* On #raw(best-m8b-slot), warp-batched `220,560 × 33G` `SCP` sweeps maintain `max` $|Delta k| = #sci(m8c-scurve-row.at(9), sig: 3)$ across `21` points (#sci(m8c-scurve-row.at(11), sig: 4) pcm worth in #sci(m8c-scurve-row.at(7), sig: 3) s), `59`-replica steady BEPU hits #sci(m8c-steady-meta.at(14), sig: 4) GB/s kernel BW (`0/59` failures, positive melt margin), and `100 s` transient BEPU cleanly resolves `0/59` (`CRW`) vs. `59/59` (`ULOF`) sodium boiling boundaries and Spearman rank drivers.
+- *Cross-Architecture Parity & Nuclear Data Readiness (Chapter 8):* Every GPU kernel matches SHA-256 FP64 CPU fixtures well inside tolerance (@tab:gpu-oracle), leaving the computational engine ready for drop-in 33-group `JEFF-3.3` + OpenMC `SPH` libraries (`--bundle <dir>`). Multi-hardware GPU comparisons and 5-tier precision-Pareto trade-offs are documented in `ATOME-BENCH-01` (`main_benchmarks.pdf`), and physical methodology schematics appear in `ATOME-GUIDE-01` (`main_guide.pdf`).

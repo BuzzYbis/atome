@@ -113,23 +113,25 @@ impl Scenario {
 }
 
 /// Quantities recorded on the time grid.
-const SERIES: [(&str, &str); 6] = [
+const SERIES: [(&str, &str); 7] = [
     ("power_rel", "Relative power"),
     ("rho_pcm", "Reactivity [pcm]"),
     ("t_fuel_max_k", "Peak fuel temperature [K]"),
     ("t_clad_inner_max_k", "Peak inner clad temperature [K]"),
     ("t_na_out_k", "Mixed sodium outlet temperature [K]"),
+    ("t_na_max_k", "Peak hot-channel sodium temperature [K]"),
     ("min_boil_margin_k", "Minimum boiling margin [K]"),
 ];
 
 /// Scalar outputs of a replica.
-const OUTPUTS: [&str; 9] = [
+const OUTPUTS: [&str; 10] = [
     "k0",
     "peak_power_rel",
     "final_power_rel",
     "peak_t_fuel_k",
     "peak_t_clad_inner_k",
     "peak_t_na_out_k",
+    "peak_t_na_max_k",
     "min_boil_margin_k",
     "t_boil_s",
     "boiled",
@@ -183,7 +185,7 @@ fn fold_min(v: impl Iterator<Item = f64>) -> f64 {
 }
 
 /// The grid quantities of `st` (see [`SERIES`]).
-fn grid_row(st: &TransientState, n_r: usize, n_z: usize) -> [f64; 6] {
+fn grid_row(st: &TransientState, n_r: usize, n_z: usize) -> [f64; 7] {
     let th = &st.th_field;
     [
         st.power_w / st.power_w_0,
@@ -191,6 +193,7 @@ fn grid_row(st: &TransientState, n_r: usize, n_z: usize) -> [f64; 6] {
         fold_max(th.t_fuel_max.iter().map(|v| v.get())),
         fold_max(th.t_clad_inner.iter().map(|v| v.get())),
         mixed_t_na(th, n_r, n_z, n_z - 1),
+        fold_max(th.t_na.iter().map(|v| v.get())),
         fold_min(th.boiling_margin.iter().map(|v| v.get())),
     ]
 }
@@ -309,12 +312,14 @@ fn run_replica(sh: &Shared<'_>, m: &[f64]) -> Result<ReplicaOut, String> {
         }
     };
     push(&mut series, &st);
-    let (mut p_pk, mut tf_pk, mut tci_pk, mut tout_pk, mut bm_min) = (
+    let [_, _, tf_0, tci_0, tout_0, tna_0, bm_0] = grid_row(&st, n_r, n_z);
+    let (mut p_pk, mut tf_pk, mut tci_pk, mut tout_pk, mut tna_max_pk, mut bm_min) = (
         st.power_w / st.power_w_0,
-        0.0_f64,
-        0.0_f64,
-        t_out_0,
-        f64::INFINITY,
+        tf_0,
+        tci_0,
+        tout_0.max(t_out_0),
+        tna_0,
+        bm_0,
     );
     let dt_cap = if leg.fast { 0.20 } else { 0.10 };
     let mut dt_next = 0.05_f64;
@@ -353,11 +358,12 @@ fn run_replica(sh: &Shared<'_>, m: &[f64]) -> Result<ReplicaOut, String> {
                 Err(e) => return Err(format!("m8c transient step at t={:.3}s: {e:?}", st.t_s)),
             };
             dt_next = stats.dt_next;
-            let [p, _, tf, tci, tout, bm] = grid_row(&st, n_r, n_z);
+            let [p, _, tf, tci, tout, tna_max, bm] = grid_row(&st, n_r, n_z);
             p_pk = p_pk.max(p);
             tf_pk = tf_pk.max(tf);
             tci_pk = tci_pk.max(tci);
             tout_pk = tout_pk.max(tout);
+            tna_max_pk = tna_max_pk.max(tna_max);
             bm_min = bm_min.min(bm);
         }
         push(&mut series, &st);
@@ -372,6 +378,7 @@ fn run_replica(sh: &Shared<'_>, m: &[f64]) -> Result<ReplicaOut, String> {
             tf_pk,
             tci_pk,
             tout_pk,
+            tna_max_pk,
             bm_min,
             t_boil.unwrap_or(sh.t_end),
             boiled,
@@ -683,6 +690,9 @@ mod tests {
         let rows = fan.lines().count() - 1;
         assert!((usize_to_f64(rows - 1) - res.fan_window_s).abs() < 1.0e-9);
         assert!(dir.join("fan_t_fuel_max_k.svg").is_file());
+        assert!(dir.join("fan_t_na_max_k.svg").is_file());
+        let summary_txt = std::fs::read_to_string(dir.join("summary.csv")).unwrap();
+        assert!(summary_txt.contains("peak_t_na_max_k"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

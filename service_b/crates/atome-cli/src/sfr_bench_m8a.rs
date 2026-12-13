@@ -544,7 +544,7 @@ fn write_m8a_svgs(
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "T_{Na,out} [K]",
-            colormap: ColorMap::Inferno,
+            colormap: ColorMap::Turbo,
             show_cell_edges: true,
         },
     )
@@ -594,6 +594,7 @@ fn export_m8a_artifacts(
     summary: &M8aBenchSummary,
     dassh: &StandaloneDasshOut,
     zoom_rows: &[ZoomSaRow],
+    hot_row: &ZoomSaRow,
     hot_graph: &SubchannelGraph,
     hot_sol: &SubchannelAssemblySolution,
     solve_dur: Duration,
@@ -601,7 +602,7 @@ fn export_m8a_artifacts(
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir m8a: {e}"))?;
     let t_out_sub = write_m8a_csvs(out_dir, summary, zoom_rows, hot_graph, hot_sol)?;
-    write_m8a_svgs(out_dir, dassh, &zoom_rows[0], hot_graph, &t_out_sub)?;
+    write_m8a_svgs(out_dir, dassh, hot_row, hot_graph, &t_out_sub)?;
     backend.write_stage_run_meta(
         &out_dir.join("run_meta.csv"),
         "m8a_bench",
@@ -975,9 +976,28 @@ fn finish_m8a_summary_and_export(
     };
 
     let solve_dur = t_start.elapsed();
-    let (_, hot_sol) = &zoom_sols[0];
+    // Plot the actual Tier 2a thermal-limiting assembly (matching Row 1 of m8a_zoom_assemblies.csv),
+    // which may sit on a tilted outer-core gradient rather than the highest-power assembly.
+    let lim_idx = zoom_rows
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            b.tier2a_tf_max_k
+                .total_cmp(&a.tier2a_tf_max_k)
+                .then(a.rank.cmp(&b.rank))
+        })
+        .map_or(0, |(idx, _)| idx);
+    let (_, hot_sol) = &zoom_sols[lim_idx];
     export_m8a_artifacts(
-        out_dir, &summary, dassh, &zoom_rows, hot_graph, hot_sol, solve_dur, backend,
+        out_dir,
+        &summary,
+        dassh,
+        &zoom_rows,
+        &zoom_rows[lim_idx],
+        hot_graph,
+        hot_sol,
+        solve_dur,
+        backend,
     )?;
     Ok(summary)
 }

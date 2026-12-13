@@ -212,7 +212,7 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
 = M8b Multi-GPU Performance, Memory & Throughput Scorecard
 
 #guide-box([Benchmark Scope, Device-Resident `odCMFD` & Bandwidth Separation], [
-  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. On *G4 Blackwell (`sm_120`)*, keeping `1G-odCMFD` and the 33G outer loop resident on GPU slashes the fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark from `105.5 s` (`L4`) / `58.4 s` (`A100`) down to `0.966 s` ($<= 1.00 thin "s"$ `M10` target). Separating host--device PCIe traffic (`pcie_xfer_mib` / `pcie_bw_gbps`, which drops to `~0.39 GB/s` once per-sweep `111 MiB` copies are eliminated) from on-device fine-sweep throughput (`kernel_mem_bw_gbps` / `spx33g_kernel_bw_gbps`) prevents host-sync metrics from masquerading as GDDR/HBM bandwidth. Use `./scripts/bench_multi_gpu <slot>` (`make bench-multi-gpu`) for apples-to-apples multi-GPU updates across the identical device-resident binary.
+  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. On *G4 Blackwell (`sm_120`)*, keeping `1G-odCMFD` and the 33G outer loop resident on GPU slashes the fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark from `105.5 s` (`L4`) / `58.4 s` (`A100`) down to `0.937 s` ($<= 1.00 thin "s"$ `M10` target; `1,071 GB/s` 33G kernel BW, `1,280 GB/s` overall M8b, and `1,381 GB/s` on 59-core steady BEPU). Separating host--device PCIe traffic (`pcie_xfer_mib` / `pcie_bw_gbps`, which drops to `~0.39 GB/s` once per-sweep `111 MiB` copies are eliminated) from on-device fine-sweep throughput (`kernel_mem_bw_gbps` / `spx33g_kernel_bw_gbps`) prevents host-sync metrics from masquerading as GDDR/HBM bandwidth. Use `./scripts/bench_multi_gpu <slot>` (`make bench-multi-gpu`) for apples-to-apples multi-GPU updates across the identical device-resident binary.
 ])
 
 #figure(
@@ -465,6 +465,9 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
         ("m7b_bench", "M7b", sci(cpu-stage-s(m7b-meta), sig: 3)),
         ("m8a_bench", "M8a", sci(cpu-stage-s(m8a-meta), sig: 3)),
         ("m8b_bench", "M8b", [CPU Oracle]),
+        ("m8c_scurve", "M8c", [GPU Batched]),
+        ("m8c_steady", "M8c", [GPU BEPU]),
+        ("m8c_transient", "M8c", [GPU BEPU]),
       ) {
         (
           [#raw(stage)],
@@ -478,7 +481,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
       },
     )
   ],
-  caption: [Full `M0`--`M8b` pipeline timing comparison between M2 CPU baselines (`docs/results/*/run_meta.csv` & `docs/results_gpu/m8a_bench/run_meta.csv`) and complete CUDA suite runs (`docs/results_gpu/{l4,a100,g4,h100}/m0_m8_suite.csv`).],
+  caption: [Full `M0`--`M8c` pipeline timing comparison between M2 CPU baselines (`docs/results/*/run_meta.csv` & `docs/results_gpu/m8a_bench/run_meta.csv`) and complete CUDA suite runs (`docs/results_gpu/{l4,a100,g4,h100}/m0_m8_suite.csv`).],
 ) <tab:bench-m0-m8-suite>
 
 = Precision-Tier Pareto Study: Speed vs. Accuracy (`fast` $arrow.r$ `extreme` on G4 Blackwell)

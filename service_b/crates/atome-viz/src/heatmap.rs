@@ -22,6 +22,8 @@ pub enum ColorMap {
     Plasma,
     /// Diverging blue–white–red centered at `0.0` when data spans zero (`phi_2`, reactivity).
     RdBu,
+    /// High-contrast blue–cyan–green–yellow–orange–crimson ramp avoiding bright-yellow saturation.
+    Turbo,
     /// Distinct high-contrast Okabe–Ito categorical palette for material/zone maps.
     Categorical,
 }
@@ -127,6 +129,25 @@ const RDBU_STOPS: [[u8; 3]; 11] = [
     [103, 0, 31],
 ];
 
+const TURBO_STOPS: [[u8; 3]; 16] = [
+    [48, 18, 59],
+    [65, 69, 171],
+    [70, 117, 237],
+    [57, 162, 252],
+    [27, 207, 212],
+    [36, 236, 166],
+    [97, 252, 108],
+    [164, 252, 60],
+    [209, 232, 52],
+    [243, 198, 58],
+    [254, 155, 45],
+    [243, 99, 21],
+    [217, 56, 6],
+    [177, 25, 1],
+    [145, 11, 2],
+    [122, 4, 3],
+];
+
 const CATEGORICAL_PALETTE: [[u8; 3]; 8] = [
     [30, 136, 229], // core fuel blue
     [230, 159, 0],  // blanket amber
@@ -170,6 +191,7 @@ fn sample_rgb(cmap: ColorMap, value: f64, lo: f64, hi: f64) -> [u8; 3] {
         ColorMap::Inferno => lerp_lut(&INFERNO_STOPS, normalized()),
         ColorMap::Plasma => lerp_lut(&PLASMA_STOPS, normalized()),
         ColorMap::RdBu => lerp_lut(&RDBU_STOPS, normalized()),
+        ColorMap::Turbo => lerp_lut(&TURBO_STOPS, normalized()),
     }
 }
 
@@ -1409,6 +1431,19 @@ mod tests {
         let _ = sample_rgb(ColorMap::Viridis, 0.5, 0.0, 1.0);
         let _ = sample_rgb(ColorMap::Plasma, 0.5, 0.0, 1.0);
         let _ = sample_rgb(ColorMap::Categorical, 2.0, 0.0, 5.0);
+        assert_eq!(sample_rgb(ColorMap::Turbo, 0.0, 0.0, 1.0), [48, 18, 59]);
+        assert_eq!(sample_rgb(ColorMap::Turbo, 1.0, 0.0, 1.0), [122, 4, 3]);
+        let c70 = sample_rgb(ColorMap::Turbo, 0.70, 0.0, 1.0);
+        let c85 = sample_rgb(ColorMap::Turbo, 0.85, 0.0, 1.0);
+        let c100 = sample_rgb(ColorMap::Turbo, 1.00, 0.0, 1.0);
+        let rgb_dist2 = |a: [u8; 3], b: [u8; 3]| -> i32 {
+            let dr = i32::from(a[0]) - i32::from(b[0]);
+            let dg = i32::from(a[1]) - i32::from(b[1]);
+            let db = i32::from(a[2]) - i32::from(b[2]);
+            dr * dr + dg * dg + db * db
+        };
+        assert!(rgb_dist2(c70, c85) > 2_500);
+        assert!(rgb_dist2(c85, c100) > 2_500);
 
         // Negative validation must fail before creating files
         let bad_path = dir.join("must_not_exist.svg");

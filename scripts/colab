@@ -506,7 +506,8 @@ if [[ "${MODE}" == "full" || "${MODE}" == "gpu" ]]; then
     "docs/results_gpu/${GPU_SLOT}/eigen_demo" \
     "docs/results_gpu/${GPU_SLOT}/deplete_demo" \
     "docs/results_gpu/${GPU_SLOT}/th_demo" \
-    "docs/results_gpu/${GPU_SLOT}/transient_demo"
+    "docs/results_gpu/${GPU_SLOT}/transient_demo" \
+    "docs/results_gpu/${GPU_SLOT}/kgh_bench"
 
   GPU_STEP="M7-M8a suite"
   run_cmd make -C "${ROOT_DIR}" report-assets-gpu \
@@ -515,6 +516,7 @@ if [[ "${MODE}" == "full" || "${MODE}" == "gpu" ]]; then
   publish_tar "atome_${GPU_SLOT}_03_m7_m8a.tar.gz" \
     "docs/results_gpu/${GPU_SLOT}/m0_m8_suite.csv" \
     "docs/results_gpu/${GPU_SLOT}/m7a_scorecard" \
+    "docs/results_gpu/${GPU_SLOT}/m7b_bench" \
     "docs/results_gpu/${GPU_SLOT}/m8a_bench"
 
   GPU_STEP="M8b full-core GPU"
