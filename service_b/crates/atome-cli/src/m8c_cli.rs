@@ -24,7 +24,6 @@ use atome_mesh::{AxialZoneKind, GeometryEngine, HexSubdivision, HexZMesh, SpxReg
 use atome_neutronics::{
     CmfdConfig, EigenConfig, MeshSparsityPattern, MultiGroupOperator, PrecondKind, TransportMode,
 };
-use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
 
 use crate::backend::ComputeBackend;
 use crate::precision::{PrecisionTier, SimPrecision, parse_precision_flag};
@@ -534,22 +533,7 @@ fn write_scurve_outputs(out_dir: &Path, res: &ScurveResult) -> Result<(), String
         .iter()
         .map(|p| (p.insertion, rho_pcm(k_out) - rho_pcm(p.k_batched)))
         .collect();
-    write_multi_line_chart_svg(
-        &out_dir.join("scurve.svg"),
-        &format!(
-            "SCP S-curve, {} points as one batch ({}x33G)",
-            res.points.len(),
-            res.cells
-        ),
-        "SCP insertion (fraction of the fissile height)",
-        "Inserted worth [pcm]",
-        &[LineSeriesSpec {
-            label: "worth(insertion)",
-            color: "#2563eb",
-            points: &pts,
-        }],
-    )
-    .map_err(|e| format!("S-curve svg: {e:?}"))
+    crate::m8c_figures::write_scurve_svg(&out_dir.join("scurve.svg"), &pts, res.cells)
 }
 
 /// Options of `atome-cli m8c-bench`.
@@ -740,7 +724,8 @@ pub(crate) fn run_m8c_bench_with_backend(
 fn write_m8c_summary(out_dir: &Path, s: &M8cSummary) -> Result<(), String> {
     use std::collections::BTreeMap;
 
-    const HDR: &str = "stage,scale,replicas,wall_s,metric_1,value_1,metric_2,value_2,metric_3,value_3";
+    const HDR: &str =
+        "stage,scale,replicas,wall_s,metric_1,value_1,metric_2,value_2,metric_3,value_3";
     let opt = |v: Option<f64>| v.map_or_else(|| "NA".to_owned(), |x| format!("{x:.6e}"));
     let path = out_dir.join("m8c_summary.csv");
     let mut by_stage: BTreeMap<String, String> = BTreeMap::new();
@@ -766,7 +751,11 @@ fn write_m8c_summary(out_dir: &Path, s: &M8cSummary) -> Result<(), String> {
         );
     }
     if let Some(r) = &s.steady {
-        let cov = if r.covariances { "covariances" } else { "synthetic" };
+        let cov = if r.covariances {
+            "covariances"
+        } else {
+            "synthetic"
+        };
         by_stage.insert(
             "steady".to_owned(),
             format!(

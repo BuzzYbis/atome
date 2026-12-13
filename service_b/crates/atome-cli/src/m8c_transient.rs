@@ -32,7 +32,6 @@ use atome_neutronics::{
 use atome_th::{ClosureScales, ThermalHydraulicsModel};
 use atome_uq::stats::fan_chart;
 use atome_uq::{BatchSolver, Design, EnsembleRun, Parameter, Scheme, UqError, run_ensemble};
-use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
 use rayon::prelude::*;
 
 use crate::backend::ComputeBackend;
@@ -113,7 +112,7 @@ impl Scenario {
 }
 
 /// Quantities recorded on the time grid.
-const SERIES: [(&str, &str); 7] = [
+pub(crate) const SERIES: [(&str, &str); 7] = [
     ("power_rel", "Relative power"),
     ("rho_pcm", "Reactivity [pcm]"),
     ("t_fuel_max_k", "Peak fuel temperature [K]"),
@@ -622,7 +621,6 @@ fn write_transient_outputs(
         let hi: Vec<f64> = (0..n_t)
             .map(|i| fan.upper[i].unwrap_or_else(|| fold_max(per_replica.iter().map(|s| s[i]))))
             .collect();
-        let wilks = fan.upper.first().is_some_and(Option::is_some);
         let mut csv = String::from("time_s,mean,lower,upper\n");
         for i in 0..n_t {
             let _ = writeln!(
@@ -632,44 +630,18 @@ fn write_transient_outputs(
             );
         }
         w(&format!("fan_{key}.csv"), csv)?;
-        let pts = |v: &[f64]| -> Vec<(f64, f64)> {
-            time.iter().copied().zip(v.iter().copied()).collect()
-        };
-        let (mean_pts, lo_pts, hi_pts) = (pts(&fan.mean), pts(&lo), pts(&hi));
-        let (lo_label, hi_label) = if wilks {
-            ("lower 95/95 (Wilks)", "upper 95/95 (Wilks)")
-        } else {
-            ("sample minimum", "sample maximum")
-        };
-        write_multi_line_chart_svg(
+        crate::m8c_figures::write_fan_svg(
             &out_dir.join(format!("fan_{key}.svg")),
-            &format!(
-                "{} BEPU fan chart, {} replicas: {}",
-                scenario.as_str().to_uppercase(),
-                series.len(),
-                label
-            ),
-            "Time [s]",
-            label,
-            &[
-                LineSeriesSpec {
-                    label: hi_label,
-                    color: "#dc2626",
-                    points: &hi_pts,
-                },
-                LineSeriesSpec {
-                    label: "mean",
-                    color: "#2563eb",
-                    points: &mean_pts,
-                },
-                LineSeriesSpec {
-                    label: lo_label,
-                    color: "#16a34a",
-                    points: &lo_pts,
-                },
-            ],
-        )
-        .map_err(|e| format!("fan chart svg: {e:?}"))?;
+            &crate::m8c_figures::Fan {
+                scenario: scenario.as_str(),
+                label,
+                replicas: series.len(),
+                time: &time,
+                mean: &fan.mean,
+                lower: &lo,
+                upper: &hi,
+            },
+        )?;
     }
     Ok(time.last().copied().unwrap_or(0.0))
 }

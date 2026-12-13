@@ -29,6 +29,7 @@ use atome_th::{
     PinGeometry, SodiumFinkLeibowitz, StructuralLagState, ThModelConfig, ThSpatialMapper,
     ThermalExpansionParams,
 };
+use atome_viz::SERIES_COLORS;
 use atome_viz::charts::{LineSeriesSpec, write_line_chart_png, write_multi_line_chart_styled_svg};
 use atome_viz::telemetry::{TelemetryRow, TelemetryWriter};
 use atome_viz::vtk::{CellFieldView, PvdSeriesWriter};
@@ -1064,7 +1065,10 @@ fn run_rod_ejection_comparison(
     let mut pvd = if skip_vtk {
         None
     } else {
-        Some(PvdSeriesWriter::new(out_dir.join("rz"), "transient").map_err(|e| format!("pvd: {e}"))?)
+        Some(
+            PvdSeriesWriter::new(out_dir.join("rz"), "transient")
+                .map_err(|e| format!("pvd: {e}"))?,
+        )
     };
     let mut st_p = state0.clone();
     let mut bc_p = bc_init.clone();
@@ -1170,12 +1174,12 @@ fn export_transient_charts(
         &[
             LineSeriesSpec {
                 label: "PCQM (Radau IIA)",
-                color: "#1d4ed8",
+                color: SERIES_COLORS[0],
                 points: &c.pcqm_pts,
             },
             LineSeriesSpec {
                 label: "Direct BDF-2",
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: &c.bdf2_pts,
             },
         ],
@@ -1201,12 +1205,12 @@ fn export_transient_charts(
         &[
             LineSeriesSpec {
                 label: "PCQM (Radau IIA)",
-                color: "#1d4ed8",
+                color: SERIES_COLORS[0],
                 points: &pcqm_log_pts,
             },
             LineSeriesSpec {
                 label: "Direct BDF-2",
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: &bdf2_log_pts,
             },
         ],
@@ -1235,12 +1239,12 @@ fn export_transient_charts(
         &[
             LineSeriesSpec {
                 label: "ρ(t)",
-                color: "#1d4ed8",
+                color: SERIES_COLORS[0],
                 points: &c.rho_pts,
             },
             LineSeriesSpec {
                 label: "1.00 β_{eff} (prompt critical)",
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: &beta_ref_pts,
             },
         ],
@@ -1256,17 +1260,17 @@ fn export_transient_charts(
         &[
             LineSeriesSpec {
                 label: "T_{fuel,max}",
-                color: "#b91c1c",
+                color: SERIES_COLORS[1],
                 points: &c.tf_pts,
             },
             LineSeriesSpec {
                 label: "T_{clad,max}",
-                color: "#d97706",
+                color: SERIES_COLORS[2],
                 points: &c.tc_pts,
             },
             LineSeriesSpec {
                 label: "T_{Na,max}",
-                color: "#0284c7",
+                color: SERIES_COLORS[0],
                 points: &c.tna_pts,
             },
         ],

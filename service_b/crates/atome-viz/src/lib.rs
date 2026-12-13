@@ -122,6 +122,47 @@ pub(crate) mod cast {
 pub(crate) const SVG_FONT_STACK: &str =
     "Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif";
 
+// Report-figure typography, in SVG px. The reports print a ~760 px chart canvas at about half the
+// 160 mm text width (two panels side by side), so 1 px prints at ~0.29 pt: tick and legend labels
+// land near 7 pt, axis titles near 7.8 pt and chart titles near 8.6 pt, next to 8.8 pt captions.
+// Every chart and heatmap takes its sizes from here so all figures of all documents match.
+/// Chart title size.
+pub(crate) const FONT_TITLE: f64 = 30.0;
+/// Chart subtitle size.
+pub(crate) const FONT_SUBTITLE: f64 = 23.0;
+/// Axis and colorbar title size.
+pub(crate) const FONT_AXIS_TITLE: f64 = 27.0;
+/// Tick label size (axes and colorbars).
+pub(crate) const FONT_TICK: f64 = 25.0;
+/// Legend label size.
+pub(crate) const FONT_LEGEND: f64 = 24.0;
+/// Floor for labels shrunk to fit their space (about 6 pt printed).
+pub(crate) const FONT_MIN: f64 = 21.0;
+/// Gridlines: solid hairlines one shade off white (dashed grids read as thresholds).
+pub(crate) const GRID_STROKE: &str = "#e2e8f0";
+/// Fill of cells that carry no value (e.g. non-fuel assemblies in a power map).
+pub(crate) const NO_DATA_RGB: [u8; 3] = [212, 212, 216];
+
+/// Categorical series colors for print charts. Series take slots in this order unless a chart's
+/// meaning fixes a colour (e.g. red for the hottest quantity); either way the sequence a chart
+/// shows must pass the report's colour-vision check.
+///
+/// Validated on a white surface: every slot inside the OKLCH lightness band with chroma >= 0.1
+/// and at >= 3:1 contrast (thin lines stay visible in print); adjacent slots separated under
+/// protanopia and deuteranopia (worst ΔE 8.6, red–green) and for normal vision; the first three
+/// slots (blue, red, green) also pairwise, so any three-series chart may use them in any order.
+/// Red is never placed next to amber (normal-vision ΔE 14.4, below the floor of 15).
+pub const SERIES_COLORS: [&str; 8] = [
+    "#2563eb", // 0 blue
+    "#dc2626", // 1 red
+    "#059669", // 2 green
+    "#9333ea", // 3 purple
+    "#d97706", // 4 amber
+    "#0891b2", // 5 cyan
+    "#db2777", // 6 pink
+    "#65a30d", // 7 lime
+];
+
 /// Errors returned by visualization and file export backends.
 #[derive(Debug)]
 pub enum VizError {
@@ -443,65 +484,47 @@ pub(crate) fn format_tick_label(val: f64, step: f64) -> String {
         return "0".to_owned();
     }
     let mag = val.abs();
-    if !(1.0e-3..1.0e4).contains(&mag) {
-        return format_sci_compact(val, 2, true);
-    }
-    let dec = step_decimals(step);
-    let s = format!("{val:.dec$}");
-    if s == "-0" || s.starts_with("-0.") && s[3..].chars().all(|c| c == '0') {
-        "0".to_owned()
-    } else {
+    let s = if (1.0e-3..1.0e4).contains(&mag) {
+        let dec = step_decimals(step);
+        let s = format!("{val:.dec$}");
+        if s == "-0" || s.starts_with("-0.") && s[3..].chars().all(|c| c == '0') {
+            return "0".to_owned();
+        }
         s
-    }
-}
-
-fn colorbar_decimal_places(vals: &[f64; 5], step: f64) -> usize {
-    let all_near_int = vals.iter().all(|&v| (v - v.round()).abs() <= 1.0e-4);
-    if step >= 20.0 || (step >= 2.0 && all_near_int) {
-        0
-    } else if step >= 2.0 {
-        1
-    } else if step >= 0.2 {
-        let tenths = step * 10.0;
-        if (tenths - tenths.round()).abs() <= 0.05 {
-            1
-        } else {
-            2
-        }
-    } else if step >= 0.02 {
-        2
     } else {
-        3
+        format_sci_compact(val, 2, true)
+    };
+    // Typeset negative values with a true minus sign, as in the document text.
+    match s.strip_prefix('-') {
+        Some(rest) => format!("−{rest}"),
+        None => s,
     }
 }
 
-pub(crate) fn format_colorbar_ticks(v_lo: f64, v_hi: f64) -> [String; 5] {
-    let span = (v_hi - v_lo).abs();
-    let tol = 1.0e-12 * span.max(1.0e-30);
-    let vals = [
-        v_lo,
-        v_lo + 0.25 * (v_hi - v_lo),
-        v_lo + 0.5 * (v_hi - v_lo),
-        v_lo + 0.75 * (v_hi - v_lo),
-        v_hi,
-    ];
-    let max_mag = v_lo.abs().max(v_hi.abs());
-    let use_sci = max_mag > tol && !(1.0e-2..1.0e4).contains(&max_mag);
-    let dec = colorbar_decimal_places(&vals, span / 4.0);
-    vals.map(|v| {
-        if v.abs() < tol {
-            "0".to_owned()
-        } else if use_sci {
-            format_sci_compact(v, 2, false)
-        } else {
-            let s = format!("{v:.dec$}");
-            if s == "-0" || s.starts_with("-0.") && s[3..].chars().all(|c| c == '0') {
-                "0".to_owned()
-            } else {
-                s
-            }
+/// Colorbar ticks: round values inside `[v_lo, v_hi]`, each as `(fraction along the bar, label)`.
+///
+/// Picks 4 to 6 ticks when the range allows it. The ends of the bar are labelled only when they
+/// fall on a round value, so every label is a number a reader can quote.
+pub(crate) fn colorbar_ticks(v_lo: f64, v_hi: f64) -> Vec<(f64, String)> {
+    let span = v_hi - v_lo;
+    if !span.is_finite() || span <= 0.0 {
+        return vec![(0.5, format_tick_label(v_lo, v_lo.abs().max(1.0)))];
+    }
+    let mut chosen = nice_ticks(v_lo, v_hi, 5);
+    for max_t in [6, 4, 7] {
+        if (4..=6).contains(&chosen.0.len()) {
+            break;
         }
-    })
+        let cand = nice_ticks(v_lo, v_hi, max_t);
+        if (4..=7).contains(&cand.0.len()) {
+            chosen = cand;
+        }
+    }
+    let (ticks, step) = chosen;
+    ticks
+        .into_iter()
+        .map(|t| ((t - v_lo) / span, format_tick_label(t, step)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -531,18 +554,21 @@ mod tests {
         assert_eq!(format_tick_label(3.0e15, 1.0e15), "3×10^{15}");
         assert_eq!(format_tick_label(1.25e-4, 1.0e-5), "1.25×10^{−4}");
 
-        // Scientific colorbar stays uniform across full range
-        let cb_sci = format_colorbar_ticks(1809.0, 9.54e4);
-        assert_eq!(cb_sci[0], "1.81×10^{3}");
-        assert_eq!(cb_sci[4], "9.54×10^{4}");
+        assert_eq!(format_tick_label(-0.4, 0.2), "−0.4");
 
-        // Diverging [-0.5, 0.5] keeps exact quarter-steps with clean 0 center
-        let cb_div = format_colorbar_ticks(-0.5, 0.5);
-        assert_eq!(cb_div, ["-0.50", "-0.25", "0", "0.25", "0.50"]);
-
-        // Wide integer range uses compact integers
-        let cb_temp = format_colorbar_ticks(669.0, 901.0);
-        assert_eq!(cb_temp, ["669", "727", "785", "843", "901"]);
+        // Colorbar ticks are round values placed at their true position along the bar.
+        let labels = |v: &[(f64, String)]| v.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>();
+        let cb_sci = colorbar_ticks(1809.0, 9.54e4);
+        assert_eq!(
+            labels(&cb_sci),
+            ["2×10^{4}", "4×10^{4}", "6×10^{4}", "8×10^{4}"]
+        );
+        let cb_div = colorbar_ticks(-0.5, 0.5);
+        assert_eq!(labels(&cb_div), ["−0.4", "−0.2", "0", "0.2", "0.4"]);
+        assert!((cb_div[2].0 - 0.5).abs() < 1.0e-12);
+        let cb_temp = colorbar_ticks(669.0, 901.0);
+        assert_eq!(labels(&cb_temp), ["700", "750", "800", "850", "900"]);
+        assert!(cb_temp.iter().all(|(f, _)| (0.0..=1.0).contains(f)));
 
         // Rich text renderer + plain stripper + width scaling
         let rich = render_svg_rich_text("φ_{0,0}^{†} [n/(cm^{2}·s)]", 18.0);
@@ -573,5 +599,83 @@ mod tests {
                 false
             ) <= 605.0
         );
+    }
+
+    /// Report-figure floor: on the 760 px canvas printed at half the text width, 19 px is about
+    /// 5.5 pt and 13.5 px (sub/superscripts) about 3.9 pt. Long labels shrink, never below these.
+    #[test]
+    fn report_figures_keep_the_typography_floor() {
+        use crate::charts::{LineSeriesSpec, write_multi_line_chart_svg};
+        use crate::heatmap::{ColorMap, HeatmapSpec, write_rz_heatmap_svg};
+
+        let dir = unique_temp_dir("typography_floor");
+        let pts: Vec<(f64, f64)> = (0..12)
+            .map(|i| (cast::usize_to_f64(i), 0.1 * cast::usize_to_f64(i)))
+            .collect();
+        let chart = dir.join("chart.svg");
+        write_multi_line_chart_svg(
+            &chart,
+            "A deliberately long chart title that must shrink to fit the canvas width somehow",
+            "A long horizontal axis title with a unit and a subscript T_{fuel,max} [K]",
+            "A long vertical axis title that has to shrink a lot [W/cm^{3}]",
+            &[
+                LineSeriesSpec {
+                    label: "first series with a long legend label",
+                    color: SERIES_COLORS[0],
+                    points: &pts,
+                },
+                LineSeriesSpec {
+                    label: "second series with a long legend label",
+                    color: SERIES_COLORS[1],
+                    points: &pts,
+                },
+                LineSeriesSpec {
+                    label: "third",
+                    color: SERIES_COLORS[2],
+                    points: &pts,
+                },
+            ],
+        )
+        .expect("chart");
+        let map = dir.join("map.svg");
+        let (r, z) = ([0.0, 1.0, 2.0, 3.0], [0.0, 1.0, 2.0]);
+        write_rz_heatmap_svg(
+            &map,
+            &r,
+            &z,
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            &HeatmapSpec {
+                title: "A deliberately long heatmap title that must shrink to fit the canvas",
+                subtitle: "and a long subtitle with sub- and superscripts: ^{239}Pu buildup in W/cm^{3}",
+                x_label: "r [cm]",
+                y_label: "z [cm]",
+                colorbar_label: "Power density P_{fission} [W/cm^{3}]",
+                colormap: ColorMap::Inferno,
+                show_cell_edges: true,
+            },
+        )
+        .expect("map");
+        for path in [&chart, &map] {
+            let svg = fs::read_to_string(path).expect("read");
+            assert!(
+                !svg.contains("stroke-dasharray=\"3,3\""),
+                "gridlines are solid"
+            );
+            let mut rest = svg.as_str();
+            while let Some(i) = rest.find("font-size=\"") {
+                rest = &rest[i + 11..];
+                let end = rest.find('"').expect("closing quote");
+                let size: f64 = rest[..end].parse().expect("numeric font size");
+                // Sub/superscript tspans carry baseline-shift; everything else is a full label.
+                let is_script = rest[end..].starts_with("\" baseline-shift");
+                let floor = if is_script { 13.5 } else { FONT_MIN - 2.0 };
+                assert!(
+                    size >= floor,
+                    "{} has font-size {size} < {floor}",
+                    path.display()
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

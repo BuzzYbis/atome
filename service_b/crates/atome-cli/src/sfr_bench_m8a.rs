@@ -15,6 +15,7 @@ use atome_th::{
     SubchannelAssemblySolution, SubchannelAssemblySpec, SubchannelConfig, SubchannelGraph,
     SubchannelThModel, solve_subchannel_assembly_steady, spx_orifice_loss_k,
 };
+use atome_viz::SERIES_COLORS;
 use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
 use atome_viz::heatmap::{
     ColorMap, HeatmapSpec, PolygonMesh2d, quantile_lower_range, write_polygon_heatmap_svg_range,
@@ -553,7 +554,7 @@ fn write_m8a_svgs(
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "T_{Na,out} [K]",
-            colormap: ColorMap::Turbo,
+            colormap: ColorMap::Inferno,
             show_cell_edges: true,
         },
     )
@@ -571,22 +572,22 @@ fn write_m8a_svgs(
         &[
             LineSeriesSpec {
                 label: "20% Tilt — Unmixed",
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: &c_unmix,
             },
             LineSeriesSpec {
                 label: "20% Tilt — Mix + Cond",
-                color: "#d97706",
+                color: SERIES_COLORS[2],
                 points: &c_mix,
             },
             LineSeriesSpec {
                 label: "20% Tilt — Mix + Cond + Swirl",
-                color: "#1d4ed8",
+                color: SERIES_COLORS[0],
                 points: &c_full,
             },
             LineSeriesSpec {
                 label: "Uniform Power — Full",
-                color: "#059669",
+                color: SERIES_COLORS[4],
                 points: &c_unif,
             },
         ],

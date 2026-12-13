@@ -33,6 +33,7 @@ use atome_uq::{
     BatchSolver, BrentSearch, CovarianceFactor, Design, EnsembleRun, Parameter, Scheme, UqError,
     run_ensemble,
 };
+use atome_viz::SERIES_COLORS;
 use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
 use rayon::prelude::*;
 
@@ -1148,7 +1149,7 @@ fn write_outputs(out_dir: &Path, cfg: &UqEnsembleConfig, run: &EnsembleRun) -> R
             "Reactivity [pcm]",
             &[LineSeriesSpec {
                 label: "rho(insertion)",
-                color: "#2563eb",
+                color: SERIES_COLORS[0],
                 points: &pts,
             }],
         )

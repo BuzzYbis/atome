@@ -41,10 +41,14 @@ use atome_th::{
     diluted_fuel_density, diluted_solid_density, homogenized_sodium_density,
     steady_energy_balance_rel_error,
 };
+use atome_viz::SERIES_COLORS;
 use atome_viz::charts::{
     LineSeriesSpec, write_line_chart_png, write_line_chart_svg, write_multi_line_chart_svg,
 };
-use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg, write_rz_heatmap_svg};
+use atome_viz::heatmap::{
+    ColorMap, HeatmapSpec, write_polygon_heatmap_svg, write_rz_heatmap_svg,
+    write_rz_heatmap_svg_range,
+};
 use atome_viz::telemetry::{KineticsCsvRow, TelemetryRow, TelemetryWriter, write_kinetics_csv};
 use atome_viz::vtk::{CellFieldView, PvdSeriesWriter, UnstructuredMeshView, VtkCellType};
 use rayon::prelude::*;
@@ -57,6 +61,7 @@ mod gpu_profile_cli;
 mod host_hw;
 mod m0_m1_cli;
 mod m8c_cli;
+mod m8c_figures;
 mod m8c_steady;
 mod m8c_transient;
 mod oracle_cli;
@@ -1446,6 +1451,18 @@ fn run_deplete_burnup_cycle(
     Ok(out)
 }
 
+/// Smallest interval holding every finite value of the given fields (`None` if none differ).
+fn shared_finite_range(fields: &[Option<&[f64]>]) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in fields.iter().flatten().flat_map(|f| f.iter()) {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    (lo < hi).then_some((lo, hi))
+}
+
 fn export_deplete_charts(
     out_dir: &Path,
     mesh: &RzMesh,
@@ -1469,17 +1486,17 @@ fn export_deplete_charts(
         &[
             LineSeriesSpec {
                 label: "BR = 1 + IBG + EBG",
-                color: "#1d4ed8",
+                color: SERIES_COLORS[0],
                 points: &out.br_pts,
             },
             LineSeriesSpec {
                 label: "EBG (Blanket)",
-                color: "#059669",
+                color: SERIES_COLORS[2],
                 points: &out.ebg_pts,
             },
             LineSeriesSpec {
                 label: "IBG (Core)",
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: &out.ibg_pts,
             },
         ],
@@ -1508,12 +1525,15 @@ fn export_deplete_charts(
     let sub_delta = format!(
         "{nr} × {nz} RZ ({n_steps} {scheme} steps): Red blanket ^{{239}}Pu gain vs. Blue core depletion"
     );
+    // Beginning- and end-of-cycle maps share one colour scale so they compare by eye.
+    let shared_range = shared_finite_range(&[out.boc_power.as_deref(), out.eoc_power.as_deref()]);
     if let Some(ref p_boc) = out.boc_power {
-        write_rz_heatmap_svg(
+        write_rz_heatmap_svg_range(
             &out_dir.join("rz_boc_power_heatmap.svg"),
             mesh.r_edges(),
             mesh.z_edges(),
             p_boc,
+            shared_range,
             &HeatmapSpec {
                 title: "RZ Power Density at BOC (0 EFPD)",
                 subtitle: &sub_boc,
@@ -1527,11 +1547,12 @@ fn export_deplete_charts(
         .map_err(|e| format!("BOC heatmap SVG error: {e}"))?;
     }
     if let Some(ref p_eoc) = out.eoc_power {
-        write_rz_heatmap_svg(
+        write_rz_heatmap_svg_range(
             &out_dir.join("rz_eoc_power_heatmap.svg"),
             mesh.r_edges(),
             mesh.z_edges(),
             p_eoc,
+            shared_range,
             &HeatmapSpec {
                 title: "RZ Power Density at EOC (120 EFPD)",
                 subtitle: &sub_eoc,
@@ -1724,16 +1745,17 @@ fn strip_vtk_and_raw_in_dir(dir: &Path, in_transient_demo: bool) -> Result<(), S
         let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
         let p = entry.path();
         if p.is_dir() {
-            let sub_is_transient =
-                p.file_name().and_then(|s| s.to_str()) == Some("transient_demo");
+            let sub_is_transient = p.file_name().and_then(|s| s.to_str()) == Some("transient_demo");
             strip_vtk_and_raw_in_dir(&p, in_transient_demo || sub_is_transient)?;
             continue;
         }
         let ext = p.extension().and_then(|s| s.to_str());
         let name = p.file_name().and_then(|s| s.to_str());
         let drop_ext = matches!(ext, Some("png" | "vtu" | "pvd" | "vtk"));
-        let drop_raw = matches!(name, Some("timeseries_bdf2.csv" | "spx_assembly_summary.csv"))
-            || (in_transient_demo && name == Some("timeseries.csv"));
+        let drop_raw = matches!(
+            name,
+            Some("timeseries_bdf2.csv" | "spx_assembly_summary.csv")
+        ) || (in_transient_demo && name == Some("timeseries.csv"));
         if drop_ext || drop_raw {
             fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
         }
@@ -2448,12 +2470,12 @@ fn export_th_telemetry_and_charts(
         &[
             LineSeriesSpec {
                 label: "Anderson AA (m_{AA} = 4)",
-                color: "#2563eb",
+                color: SERIES_COLORS[0],
                 points: &aa_conv_pts,
             },
             LineSeriesSpec {
                 label: "Plain Picard (m_{AA} = 0)",
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: &picard_conv_pts,
             },
         ],
@@ -3153,14 +3175,7 @@ pub fn run_report_assets_with_config(out_dir: &Path, prec_in: &SimPrecision) -> 
     precision::write_precision_config_csv(&out_dir.join("precision_config.csv"), &prec)?;
 
     for d in [
-        &viz_dir,
-        &eig_dir,
-        &dep_dir,
-        &th_dir,
-        &trans_dir,
-        &kgh_dir,
-        &m7a_dir,
-        &m7b_dir,
+        &viz_dir, &eig_dir, &dep_dir, &th_dir, &trans_dir, &kgh_dir, &m7a_dir, &m7b_dir,
     ] {
         strip_non_report_artifacts(d)?;
     }
@@ -3406,6 +3421,7 @@ pub fn run() -> ExitCode {
         "m8a-bench" => sfr_bench_m8a::dispatch_m8a_bench(&args),
         "uq-ensemble" => uq_cli::dispatch_uq_ensemble(&args),
         "m8c-bench" => m8c_cli::dispatch_m8c_bench(&args),
+        "m8c-replot" => m8c_figures::dispatch_m8c_replot(&args),
         "dump-oracle" => oracle_cli::dispatch_dump_oracle(&args),
         "cuda-probe" => dispatch_cuda_only_cmd("cuda-probe", &args),
         "cuda-verify-oracle" => dispatch_cuda_only_cmd("cuda-verify-oracle", &args),
@@ -3414,7 +3430,7 @@ pub fn run() -> ExitCode {
         "report-assets-gpu" => dispatch_cuda_only_cmd("report-assets-gpu", &args),
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | uq-ensemble | m8c-bench | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
+                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | uq-ensemble | m8c-bench | m8c-replot | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
             );
             ExitCode::from(2)
         }

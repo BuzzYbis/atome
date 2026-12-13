@@ -26,6 +26,7 @@ use atome_neutronics::{
     TransientSolver, TransientState, TransportMode, normalize_power,
 };
 use atome_th::{PinSolverConfig, ThModelConfig, ThermalExpansionParams};
+use atome_viz::SERIES_COLORS;
 use atome_viz::charts::{LineSeriesSpec, write_line_chart_svg, write_multi_line_chart_styled_svg};
 
 use crate::backend::ComputeBackend;
@@ -219,17 +220,17 @@ fn export_oecd_cores_summary_and_svg(
     let series: [LineSeriesSpec<'_>; 3] = [
         LineSeriesSpec {
             label: summaries[0].label,
-            color: "#2563eb",
+            color: SERIES_COLORS[0],
             points: &summaries[0].k_pts,
         },
         LineSeriesSpec {
             label: summaries[1].label,
-            color: "#16a34a",
+            color: SERIES_COLORS[2],
             points: &summaries[1].k_pts,
         },
         LineSeriesSpec {
             label: summaries[2].label,
-            color: "#dc2626",
+            color: SERIES_COLORS[1],
             points: &summaries[2].k_pts,
         },
     ];
@@ -847,12 +848,12 @@ pub(crate) fn run_phenix_crw_bench_with_config(
         &[
             LineSeriesSpec {
                 label: "Phénix ACLP (w_{pad} = 0.5)",
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: &aclp.pts,
             },
             LineSeriesSpec {
                 label: "No ACLP (w_{pad} = 0.0)",
-                color: "#2563eb",
+                color: SERIES_COLORS[0],
                 points: &no_aclp.pts,
             },
         ],

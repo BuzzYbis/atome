@@ -1303,8 +1303,19 @@ fn export_spx_svgs(
     let mut t_na_out_vals = Vec::with_capacity(n_hex);
     for (c, sa) in map.assemblies.iter().enumerate() {
         cell_zone_ids.push(sa.zone.category_id());
-        p_mw_vals.push(sa_power_w[c] * 1.0e-6);
-        fq_vals.push(recon.fq_per_sa[c]);
+        // Assemblies without fission power (reflectors, absorbers, diluents) are drawn as
+        // no-data grey, so the colour scale spans the fuelled assemblies only.
+        let fuelled = sa_power_w[c] > 0.0;
+        p_mw_vals.push(if fuelled {
+            sa_power_w[c] * 1.0e-6
+        } else {
+            f64::NAN
+        });
+        fq_vals.push(if fuelled {
+            recon.fq_per_sa[c]
+        } else {
+            f64::NAN
+        });
         t_na_out_vals.push(th.t_na[c * nz + nz - 1].get());
     }
 
@@ -1331,7 +1342,7 @@ fn export_spx_svgs(
                 x_label: "x [cm]",
                 y_label: "y [cm]",
                 colorbar_label: "P_{SA} [MW]",
-                colormap: ColorMap::Turbo,
+                colormap: ColorMap::Inferno,
                 show_cell_edges: show_edges,
             },
         ),
@@ -1357,7 +1368,7 @@ fn export_spx_svgs(
                 x_label: "x [cm]",
                 y_label: "y [cm]",
                 colorbar_label: "T_{Na,out} [K]",
-                colormap: ColorMap::Turbo,
+                colormap: ColorMap::Inferno,
                 show_cell_edges: show_edges,
             },
         ),

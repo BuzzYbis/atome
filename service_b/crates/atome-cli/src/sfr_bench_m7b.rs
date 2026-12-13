@@ -33,6 +33,7 @@ use atome_neutronics::{
     normalize_power,
 };
 use atome_th::{CoolantEos, SodiumFinkLeibowitz};
+use atome_viz::SERIES_COLORS;
 use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_styled_svg};
 use atome_viz::heatmap::{ColorMap, HeatmapSpec, write_polygon_heatmap_svg};
 
@@ -607,22 +608,22 @@ fn write_convergence_artifacts(
         &[
             LineSeriesSpec {
                 label: &lbl_fvm_ax,
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: &fvm_ax_pts,
             },
             LineSeriesSpec {
                 label: &lbl_nem_ax,
-                color: "#1d4ed8",
+                color: SERIES_COLORS[0],
                 points: &nem_ax_pts,
             },
             LineSeriesSpec {
                 label: &lbl_fvm_t3,
-                color: "#d97706",
+                color: SERIES_COLORS[4],
                 points: &fvm_t3_pts,
             },
             LineSeriesSpec {
                 label: &lbl_nem_t3,
-                color: "#059669",
+                color: SERIES_COLORS[2],
                 points: &nem_t3_pts,
             },
         ],
@@ -1257,7 +1258,7 @@ fn draw_grouped_bar_panel(
     let n_ticks = log_ticks.unwrap_or(4).max(1);
     let _ = writeln!(
         svg,
-        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">{title}</text>"##,
+        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="17" font-weight="700" fill="#0f172a">{title}</text>"##,
         py - 14.0
     );
     for step in 0..=n_ticks {
@@ -1284,8 +1285,8 @@ fn draw_grouped_bar_panel(
         };
         let _ = writeln!(
             svg,
-            r##"    <line x1="{px:.1}" y1="{sy:.1}" x2="{:.1}" y2="{sy:.1}" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1"/>
-    <text x="{:.1}" y="{sy:.1}" dy="0.35em" text-anchor="end" font-size="13" fill="#334155">{tick_txt}</text>"##,
+            r##"    <line x1="{px:.1}" y1="{sy:.1}" x2="{:.1}" y2="{sy:.1}" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="{:.1}" y="{sy:.1}" dy="0.35em" text-anchor="end" font-size="15" fill="#334155">{tick_txt}</text>"##,
             px + pw,
             px - 7.0
         );
@@ -1294,7 +1295,7 @@ fn draw_grouped_bar_panel(
     let yl_x = px - 56.0;
     let _ = writeln!(
         svg,
-        r##"    <text x="{yl_x:.1}" y="{y_mid:.1}" text-anchor="middle" font-size="14.5" font-weight="600" fill="#0f172a" transform="rotate(-90 {yl_x:.1} {y_mid:.1})">{y_label}</text>"##
+        r##"    <text x="{yl_x:.1}" y="{y_mid:.1}" text-anchor="middle" font-size="16" font-weight="600" fill="#0f172a" transform="rotate(-90 {yl_x:.1} {y_mid:.1})">{y_label}</text>"##
     );
 
     let n_grp = usize_to_f64(groups.len().max(1));
@@ -1321,25 +1322,25 @@ fn draw_grouped_bar_panel(
             };
             if bi > 0 {
                 let mult = bars[0].2.max(1.0e-6) / raw_val.max(1.0e-3);
-                let ty1 = (by - 20.0).max(py + 13.0);
-                let ty2 = (by - 5.0).max(py + 27.0);
+                let ty1 = (by - 22.0).max(py + 15.0);
+                let ty2 = (by - 6.0).max(py + 31.0);
                 let _ = writeln!(
                     svg,
-                    r##"    <text x="{tx:.1}" y="{ty1:.1}" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">{top_lbl}</text>
-    <text x="{tx:.1}" y="{ty2:.1}" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">({mult:.1}x)</text>"##
+                    r##"    <text x="{tx:.1}" y="{ty1:.1}" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f172a">{top_lbl}</text>
+    <text x="{tx:.1}" y="{ty2:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#334155">({mult:.1}×)</text>"##
                 );
             } else {
-                let ty = (by - 6.0).max(py + 13.0);
+                let ty = (by - 6.0).max(py + 15.0);
                 let _ = writeln!(
                     svg,
-                    r##"    <text x="{tx:.1}" y="{ty:.1}" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">{top_lbl}</text>"##
+                    r##"    <text x="{tx:.1}" y="{ty:.1}" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f172a">{top_lbl}</text>"##
                 );
             }
         }
         let _ = writeln!(
             svg,
-            r##"    <text x="{g_cx:.1}" y="{:.1}" text-anchor="middle" font-size="14" font-weight="600" fill="#0f172a">{g_lbl}</text>"##,
-            y_bot + 24.0
+            r##"    <text x="{g_cx:.1}" y="{:.1}" text-anchor="middle" font-size="15.5" font-weight="600" fill="#0f172a">{g_lbl}</text>"##,
+            y_bot + 25.0
         );
     }
     let _ = writeln!(
@@ -1440,11 +1441,11 @@ fn write_cmfd_speedup_svg(path: &Path, rows: &[CmfdBenchRow]) -> Result<(), Stri
         svg,
         r##"    <rect x="210" y="406" width="520" height="38" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
     <rect x="230" y="419" width="16" height="12" rx="2" fill="#64748b"/>
-    <text x="252" y="430" font-size="14.5" font-weight="600">Wielandt Baseline</text>
+    <text x="252" y="430" font-size="15.5" font-weight="600">Wielandt Baseline</text>
     <rect x="422" y="419" width="16" height="12" rx="2" fill="#1d4ed8"/>
-    <text x="444" y="430" font-size="14.5" font-weight="600">1G-CMFD</text>
+    <text x="444" y="430" font-size="15.5" font-weight="600">1G-CMFD</text>
     <rect x="562" y="419" width="16" height="12" rx="2" fill="#059669"/>
-    <text x="584" y="430" font-size="14.5" font-weight="600">2G-CMFD</text>
+    <text x="584" y="430" font-size="15.5" font-weight="600">2G-CMFD</text>
   </g>
 </svg>"##
     );
@@ -2538,12 +2539,12 @@ fn write_cusping_artifacts(
         &[
             LineSeriesSpec {
                 label: "Stair-Stepped Layer Snapping",
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: stair_pts,
             },
             LineSeriesSpec {
                 label: "Bilinear Flux-Weighted (AxialRodWeights)",
-                color: "#1d4ed8",
+                color: SERIES_COLORS[0],
                 points: smooth_pts,
             },
         ],

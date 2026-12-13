@@ -166,8 +166,8 @@ impl CudaBackendCtx {
         let peak_vram_mib = usize_to_f64(self.stage_peak_vram_bytes) / (1024.0 * 1024.0);
         let pcie_xfer_mib = usize_to_f64(bytes_moved) / (1024.0 * 1024.0);
         let pcie_bw_gbps = (usize_to_f64(bytes_moved) / 1.0e9) / dt_s;
-        let kernel_mem_bw_gbps = (self.stage_device_bytes > 0 && self.stage_device_ns > 0)
-            .then(|| {
+        let kernel_mem_bw_gbps =
+            (self.stage_device_bytes > 0 && self.stage_device_ns > 0).then(|| {
                 usize_to_f64(self.stage_device_bytes)
                     / atome_kernel::cast::u64_to_f64(self.stage_device_ns)
             });

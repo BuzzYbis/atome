@@ -33,7 +33,6 @@ use atome_th::ClosureScales;
 use atome_uq::{
     BatchSolver, CovarianceFactor, Design, EnsembleRun, Parameter, Scheme, UqError, run_ensemble,
 };
-use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
 
 use crate::backend::ComputeBackend;
 use crate::precision::SimPrecision;
@@ -129,11 +128,11 @@ fn add_row(sigma: &mut [f64], row: Option<usize>, g: usize, delta: &[f64]) {
 fn apply_edit(nd: &mut NuclideData, rows: &RxRows, g: usize, mt: u32, mult: &[f64]) {
     let m = |k: usize| mult.get(k).copied().unwrap_or(1.0);
     match mt {
-        102 | 18 | 16 => {
-            let row = match mt {
-                102 => rows.capture,
-                18 => rows.fission,
-                _ => rows.n2n,
+        102 | 18 => {
+            let row = if mt == 102 {
+                rows.capture
+            } else {
+                rows.fission
             };
             let Some(r) = row else { return };
             let delta: Vec<f64> = (0..g)
@@ -142,14 +141,48 @@ fn apply_edit(nd: &mut NuclideData, rows: &RxRows, g: usize, mt: u32, mult: &[f6
             add_row(&mut nd.sigma_inf, Some(r), g, &delta);
             add_row(&mut nd.sigma_inf, rows.total, g, &delta);
             add_row(&mut nd.sigma_inf, rows.dest, g, &delta);
-            if mt != 16 {
-                add_row(&mut nd.sigma_inf, rows.absorption, g, &delta);
-            }
+            add_row(&mut nd.sigma_inf, rows.absorption, g, &delta);
             if mt == 18
                 && let Some(nf) = rows.nu_fission
             {
                 for k in 0..g {
                     nd.sigma_inf[nf * g + k] *= m(k);
+                }
+            }
+        }
+        16 => {
+            let Some(r) = rows.n2n else { return };
+            let mut col_sum = vec![0.0_f64; g];
+            for (&col, &val) in nd.scatter_l[0].indices.iter().zip(&nd.scatter_l[0].values) {
+                let src = usize::try_from(col).unwrap_or(usize::MAX);
+                if src < g {
+                    col_sum[src] += val;
+                }
+            }
+            let delta: Vec<f64> = (0..g)
+                .map(|k| (nd.sigma_inf[r * g + k] * (m(k) - 1.0)).max(-0.5 * col_sum[k]))
+                .collect();
+            add_row(&mut nd.sigma_inf, Some(r), g, &delta);
+            add_row(&mut nd.sigma_inf, rows.total, g, &delta);
+            add_row(&mut nd.sigma_inf, rows.dest, g, &delta);
+            // NJOY GROUPR closure: P0 column sum equals sig_t - sig_a + sig_n2n + 2*sig_n3n;
+            // changing n2n by delta[k] moves both sig_t and sig_n2n, shifting the sum by 2*delta[k].
+            let s0 = &mut nd.scatter_l[0];
+            for (idx, &col) in s0.indices.iter().enumerate() {
+                let src = usize::try_from(col).unwrap_or(usize::MAX);
+                if src < g && delta[src] != 0.0 && col_sum[src] > 0.0 {
+                    s0.values[idx] *= (col_sum[src] + 2.0 * delta[src]) / col_sum[src];
+                }
+            }
+            for k in 0..g {
+                if delta[k] > 0.0 && col_sum[k] == 0.0 {
+                    let start = usize::try_from(s0.indptr[k]).unwrap_or(0);
+                    let end = usize::try_from(s0.indptr[k + 1]).unwrap_or(start);
+                    for idx in start..end {
+                        if usize::try_from(s0.indices[idx]).unwrap_or(usize::MAX) == k {
+                            s0.values[idx] += 2.0 * delta[k];
+                        }
+                    }
                 }
             }
         }
@@ -541,33 +574,23 @@ fn write_steady_outputs(
         .collect();
     let _ = writeln!(csv, "{}", row.join(","));
     w("nominal.csv", csv)?;
-    for (name, label) in [
-        ("t_fuel_peak_k", "Peak fuel temperature [K]"),
-        ("k_hot", "k_eff (hot full power)"),
-    ] {
-        let Some(v) = run.output(name) else {
+    let nominal_row = out_row(nominal);
+    for (name, label) in crate::m8c_figures::STEADY_CDFS {
+        let Some(values) = run.output(name) else {
             continue;
         };
-        let mut v: Vec<f64> = v.into_iter().filter(|x| x.is_finite()).collect();
-        v.sort_by(f64::total_cmp);
-        let n = usize_to_f64(v.len());
-        let pts: Vec<(f64, f64)> = v
-            .iter()
-            .enumerate()
-            .map(|(i, x)| (*x, (usize_to_f64(i) + 1.0) / n))
-            .collect();
-        write_multi_line_chart_svg(
+        let col = OUTPUTS.iter().position(|o| *o == name);
+        crate::m8c_figures::write_steady_cdf_svg(
             &out_dir.join(format!("cdf_{name}.svg")),
-            &format!("Steady-state BEPU, {} replicas: {label}", v.len()),
-            label,
-            "Empirical cumulative probability",
-            &[LineSeriesSpec {
-                label: "replicas",
-                color: "#2563eb",
-                points: &pts,
-            }],
-        )
-        .map_err(|e| format!("cdf svg: {e:?}"))?;
+            &crate::m8c_figures::SteadyCdf {
+                label,
+                values: &values,
+                nominal: col.and_then(|c| nominal_row.get(c).copied()),
+                bounds: run
+                    .summary(name)
+                    .and_then(|s| Some((s.wilks.lower?, s.wilks.upper?))),
+            },
+        )?;
     }
     Ok(())
 }
@@ -619,6 +642,45 @@ mod tests {
                 row(b, rows.fission, k).to_bits(),
                 row(a, rows.fission, k).to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn n2n_multiplier_preserves_groupr_scatter_closure() {
+        let base = build_builtin_spx_v15_bundle().unwrap();
+        let g = base.manifest().num_groups;
+        let rows = RxRows::of(&base);
+        let n2n_row = rows.n2n.unwrap();
+        // Inject non-zero (n,2n) consistent with GROUPR P0 column closure on U-235.
+        let mut nuclides = base.nuclides().to_vec();
+        let u235 = nuclides.iter_mut().find(|n| n.zai == 922_350).unwrap();
+        u235.sigma_inf[n2n_row * g] += 0.25;
+        u235.sigma_inf[rows.total.unwrap() * g] += 0.25;
+        u235.sigma_inf[rows.dest.unwrap() * g] += 0.25;
+        let s0 = &mut u235.scatter_l[0];
+        let end0 = usize::try_from(s0.indptr[1]).unwrap();
+        for idx in 0..end0 {
+            if s0.indices[idx] == 0 {
+                s0.values[idx] += 0.5;
+            }
+        }
+        let with_n2n = base.with_nuclides(nuclides).unwrap();
+        let col0_sum = |bundle: &NuclearDataBundle| -> f64 {
+            let s = &bundle.nuclide_by_zai(922_350).unwrap().scatter_l[0];
+            s.indices
+                .iter()
+                .zip(&s.values)
+                .filter(|&(&c, _)| c == 0)
+                .map(|(_, &v)| v)
+                .sum()
+        };
+        let base_n2n = with_n2n.nuclide_by_zai(922_350).unwrap().sigma_inf[n2n_row * g];
+        let base_s0 = col0_sum(&with_n2n);
+        for mult in [1.15_f64, 0.5_f64] {
+            let pert = perturbed_bundle(&with_n2n, &[edit(922_350, 16, mult, g)]).unwrap();
+            let d = base_n2n * (mult - 1.0);
+            let pert_s0 = col0_sum(&pert);
+            assert!((pert_s0 - (base_s0 + 2.0 * d)).abs() < 1.0e-12);
         }
     }
 

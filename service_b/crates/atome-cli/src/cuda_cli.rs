@@ -30,6 +30,7 @@ use atome_th::{
     SodiumFinkLeibowitz, SubchannelAssemblySpec, SubchannelConfig, SubchannelGraph, ThModelConfig,
     ThSpatialMapper, build_spx_core_channels, compute_subchannel_flow_split,
 };
+use atome_viz::SERIES_COLORS;
 use atome_viz::charts::{LineSeriesSpec, write_multi_line_chart_svg};
 use atome_viz::heatmap::{
     ColorMap, HeatmapSpec, PolygonMesh2d, quantile_lower_range, write_polygon_heatmap_svg_range,
@@ -1062,7 +1063,7 @@ fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Resu
             x_label: "x [cm]",
             y_label: "y [cm]",
             colorbar_label: "T_{Na,out} [K]",
-            colormap: ColorMap::Turbo,
+            colormap: ColorMap::Inferno,
             show_cell_edges: true,
         },
     )
@@ -1080,27 +1081,27 @@ fn write_m8b_svgs(out_dir: &Path, gpu_tag: &str, viz: &GpuTier2bVizData) -> Resu
         &[
             LineSeriesSpec {
                 label: "Peak Fuel T_{f,max}",
-                color: "#dc2626",
+                color: SERIES_COLORS[1],
                 points: &viz.t_fuel_max_z,
             },
             LineSeriesSpec {
                 label: "Vol-Avg Fuel T_{f,avg}",
-                color: "#ea580c",
+                color: SERIES_COLORS[0],
                 points: &viz.t_fuel_avg_z,
             },
             LineSeriesSpec {
                 label: "Inner Clad T_{ci}",
-                color: "#2563eb",
+                color: SERIES_COLORS[2],
                 points: &viz.t_clad_in_z,
             },
             LineSeriesSpec {
                 label: "Outer Clad T_{co}",
-                color: "#0891b2",
+                color: SERIES_COLORS[3],
                 points: &viz.t_clad_out_z,
             },
             LineSeriesSpec {
                 label: "Adjacent Na T_{Na,adj}",
-                color: "#059669",
+                color: SERIES_COLORS[4],
                 points: &viz.t_na_adj_z,
             },
         ],

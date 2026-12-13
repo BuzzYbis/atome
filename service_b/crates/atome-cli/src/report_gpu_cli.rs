@@ -793,17 +793,29 @@ mod tests {
             ("m8c", ReportGpuPhase::M8c),
             ("all", ReportGpuPhase::All),
         ] {
-            let args: Vec<String> = ["atome-cli", "report-assets-gpu", "/tmp/out", "--phase", flag]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            let opts = parse_report_gpu_args(&args).expect("parse phase");
-            assert_eq!(opts.phase, exp);
-        }
-        let bad: Vec<String> = ["atome-cli", "report-assets-gpu", "/tmp/out", "--phase", "m9"]
+            let args: Vec<String> = [
+                "atome-cli",
+                "report-assets-gpu",
+                "/tmp/out",
+                "--phase",
+                flag,
+            ]
             .into_iter()
             .map(str::to_owned)
             .collect();
+            let opts = parse_report_gpu_args(&args).expect("parse phase");
+            assert_eq!(opts.phase, exp);
+        }
+        let bad: Vec<String> = [
+            "atome-cli",
+            "report-assets-gpu",
+            "/tmp/out",
+            "--phase",
+            "m9",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         assert!(parse_report_gpu_args(&bad).is_err());
         assert_eq!(
             m8c_stage_label(Some(&vec!["scurve".to_owned()])),
