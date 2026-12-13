@@ -1,4 +1,4 @@
-//! Pure Bondarenko self-shielding, `(sqrt(T), ln(sigma0))` interpolation, and isotopic
+s//! Pure Bondarenko self-shielding, `(sqrt(T), ln(sigma0))` interpolation, and isotopic
 //! macroscopic condensation (`ATOME-SPEC-01` Ch. 3 & `ATOME-SPEC-02` Sec. 6.4.1).
 //!
 //! ## Bundle Reaction-Slot Contract (`Manifest::rx_names` & `Manifest::rx_ss_names`)
@@ -731,7 +731,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         let st_k = ft * st_inf_k;
         let sc_k = fc * sc_inf_k;
         let sf_k = ff * sf_inf_k;
-        let sa_k = sc_k + sf_k + snp_inf_k + sna_inf_k + other_abs_inf;
+        let sa_k = sc_k + sf_k + ft * (snp_inf_k + sna_inf_k + other_abs_inf);
         let sn2n_k = nuc.sigma_inf[idx_n2n * ng + g];
         let sn3n_k = idx.n3n.map_or(0.0, |i| nuc.sigma_inf[i * ng + g]);
 
@@ -1195,6 +1195,7 @@ impl<'a> BondarenkoXsProvider<'a> {
                 let d_base = Some(mx.base);
                 let ss = self.s0_stencil(s0_vec[k])?;
 
+                let ft = self.interp_f_stencil(nuc, d_base, idx_ss_t, g, mx.ts, ss)?;
                 let fc = self.interp_f_stencil(nuc, d_base, idx_ss_c, g, mx.ts, ss)?;
                 let ff = self.interp_f_stencil(nuc, d_base, idx_ss_f, g, mx.ts, ss)?;
 
@@ -1218,10 +1219,10 @@ impl<'a> BondarenkoXsProvider<'a> {
                 let sf_k = ff * sf_inf_k * mu_g;
                 let sn2n_k = sn2n_inf_k * mu_g;
                 let sn3n_k = sn3n_inf_k * mu_g;
-                let snp_k = snp_inf_k * mu_g;
-                let sna_k = sna_inf_k * mu_g;
+                let snp_k = ft * snp_inf_k * mu_g;
+                let sna_k = ft * sna_inf_k * mu_g;
                 let snnp_k = snnp_inf_k * mu_g;
-                let other_abs_k = other_abs_inf * mu_g;
+                let other_abs_k = ft * other_abs_inf * mu_g;
                 let other_dest_k = other_dest_inf * mu_g;
 
                 let off = k * ng + g;
@@ -1841,5 +1842,83 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn nalpha_dominant_nuclide_self_shields_absorption_with_total_factor() {
+        let base = synthetic_test_bundle();
+        let mut m = base.manifest().clone();
+        m.nuclide_zais = vec![50_100];
+        let ng = m.num_groups;
+        let n_t = m.temperature_grid_k.len();
+        let n_s0 = m.sigma0_grid_b_asc.len();
+        let idx_t = m.rx_index("total").unwrap();
+        let idx_a = m.rx_index("absorption").unwrap();
+        let idx_c = m.rx_index("capture").unwrap();
+        let idx_f = m.rx_index("fission").unwrap();
+        let idx_n2n = m.rx_index("n2n").unwrap();
+        let idx_np = m.rx_index("np").unwrap();
+        let idx_na = m.rx_index("nalpha").unwrap();
+        let idx_nu_f = m.rx_index("nu_fission").unwrap();
+        let idx_dest = m.rx_index("dest").unwrap();
+        let idx_ss_t = m.rx_ss_index("total").unwrap();
+
+        let mut nuc = base.nuclides()[0].clone();
+        nuc.zai = 50_100;
+        nuc.nu_prompt.fill(0.0);
+        nuc.nu_delayed.fill(0.0);
+        let n_rx = nuc.sigma_inf.len() / ng;
+        nuc.sigma_inf.fill(0.0);
+        nuc.sigma_inf.resize(n_rx * ng, 0.0);
+        for g in 0..ng {
+            nuc.sigma_inf[idx_t * ng + g] = 902.0;
+            nuc.sigma_inf[idx_a * ng + g] = 900.0;
+            nuc.sigma_inf[idx_na * ng + g] = 900.0;
+            nuc.sigma_inf[idx_dest * ng + g] = 900.0;
+            nuc.sigma_inf[idx_c * ng + g] = 0.0;
+            nuc.sigma_inf[idx_f * ng + g] = 0.0;
+            nuc.sigma_inf[idx_n2n * ng + g] = 0.0;
+            nuc.sigma_inf[idx_np * ng + g] = 0.0;
+            nuc.sigma_inf[idx_nu_f * ng + g] = 0.0;
+        }
+        let ng_u32 = usize_to_u32(ng).unwrap();
+        nuc.scatter_l[0] = CsrMatrixF64 {
+            n_rows: ng_u32,
+            n_cols: ng_u32,
+            indptr: (0..=ng_u32).collect(),
+            indices: (0..ng_u32).collect(),
+            values: vec![2.0; ng],
+        };
+        let ft = 0.95_f64;
+        for it in 0..n_t {
+            for is in 0..n_s0 {
+                for g in 0..ng {
+                    let off = (((idx_ss_t * n_t) + it) * n_s0 + is) * ng + g;
+                    nuc.f_factors[off] = ft;
+                }
+            }
+        }
+        let bundle = NuclearDataBundle::try_new(
+            m,
+            base.inv_velocity_s_per_cm().to_vec(),
+            base.escape_xs().clone(),
+            base.decay_heat().clone(),
+            None,
+            vec![nuc],
+        )
+        .unwrap();
+        let prov = BondarenkoXsProvider::new(&bundle);
+        let dens = 0.01_f64;
+        let xs = prov
+            .evaluate_cell_macro_xs(0, &[50_100], &[dens], &[700.0], None)
+            .unwrap();
+        assert!((xs.sig_t[0] - dens * ft * 902.0).abs() < 1e-12);
+        assert!((xs.sig_a[0] - dens * ft * 900.0).abs() < 1e-12);
+        assert!(xs.sig_s0_cells[0].diag_entry(0) >= 0.0);
+
+        let micro = prov
+            .evaluate_cell_shielded_micro_xs(0, &[50_100], &[dens], &[700.0], None)
+            .unwrap();
+        assert!((micro.sigma_nalpha[0] - ft * 900.0).abs() < 1e-12);
     }
 }

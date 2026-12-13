@@ -1515,6 +1515,36 @@ impl NuclearDataBundle {
                 nuc.zai
             )));
         }
+        let idx_nu_f = m.rx_index("nu_fission");
+        for grp in 0..g {
+            let nu_p = nuc.nu_prompt[grp];
+            if nu_p > 20.0 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "nuclide {} g={grp} unphysical nu_prompt={nu_p} > 20",
+                    nuc.zai
+                )));
+            }
+            let nu_d_sum: f64 = (0..i_del).map(|d| nuc.nu_delayed[d * g + grp]).sum();
+            if nu_d_sum > 1.0 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "nuclide {} g={grp} unphysical nu_delayed sum={nu_d_sum} > 1",
+                    nuc.zai
+                )));
+            }
+            if let Some(idx_nf) = idx_nu_f {
+                let sig_f = nuc.sigma_inf[idx_f * g + grp];
+                let nu_sig_f = nuc.sigma_inf[idx_nf * g + grp];
+                let expected = (nu_p + nu_d_sum) * sig_f;
+                let tol = 1.0e-2 * nu_sig_f.max(expected) + 1.0e-9;
+                if (nu_sig_f - expected).abs() > tol {
+                    return Err(SolverErr::InvalidInput(format!(
+                        "nuclide {} g={grp} nu_fission={nu_sig_f} disagrees with \
+                         (nu_p+nu_d)*sig_f={expected}",
+                        nuc.zai
+                    )));
+                }
+            }
+        }
         if is_fissile {
             let chi_p_sum: f64 = nuc.chi_prompt.iter().sum();
             if (chi_p_sum - 1.0).abs() > 1e-10 {
@@ -2148,6 +2178,15 @@ mod tests {
         // Mismatched sf_yields length rejected
         let mut p = minimal_valid_bundle_parts();
         p.nucs[0].fission_yields.sf_product_zais = vec![541_350];
+        assert!(
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+        );
+
+        // Unphysical nu_prompt > 20 (simulating old nu / sig_f GENDF bug) rejected
+        let mut p = minimal_valid_bundle_parts();
+        p.nucs[0].nu_prompt = vec![1.0e8];
+        p.nucs[0].chi_prompt = vec![1.0];
+        p.nucs[0].chi_delayed = vec![1.0];
         assert!(
             NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
         );
