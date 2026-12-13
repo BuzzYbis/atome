@@ -10,11 +10,16 @@ use atome_kernel::graph::{
 };
 
 pub mod hex;
+pub mod pin_cutout;
 pub mod rz;
 
 pub use hex::{
     AxialCoord, AxialZoneKind, Hex2dMesh, HexSubdivision, HexZMesh, SpxRegionIndices,
     build_core_regions_3d, build_superphenix_axial_z_edges, hex_ring_coords, hex_sector120_coords,
+};
+pub use pin_cutout::{
+    CutoutCellRole, CutoutClusterPreset, CutoutKind, CutoutSaInfo, CutoutZoneRegionIds,
+    PinCutoutHex2dMesh, PinCutoutHexZMesh, build_cutout_regions_3d, build_spx_cutout_cluster,
 };
 pub use rz::RzMesh;
 

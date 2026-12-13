@@ -29,7 +29,9 @@ use atome_kernel::damping::{damping_accepts_convergence, damping_level_next, dam
 use atome_kernel::stall::{no_progress, progress_best_cycle};
 use atome_mesh::GeometryEngine;
 
-use super::agg::{AggState, assemble_coarse_state, coarse_solve_state, solve_assembled_state};
+use super::agg::{
+    AggState, SpatialAgg, assemble_coarse_state, coarse_solve_state, solve_assembled_state,
+};
 use super::coarse_iter::{
     CoarseOutcome, CoarseRequest, CoarseSystem, HostCoarseLinAlg, coarse_eigen_iterate,
 };
@@ -38,8 +40,8 @@ use rayon::prelude::*;
 use super::{
     CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CellCollapseBuffers, CmfdConfig,
     CmfdEigenSolution, CmfdGroupMode, CmfdMeshCache, CoarseGroupMap, CpuFineGroupSweeper,
-    Direction, FineGroupSweeper, PRECOMPUTE_PAR_MIN_CELL_GROUPS, canonicalize_sign,
-    coarse_adaptive_schedule, collapse_cell_xs_into, fine_eigen_residual_ws,
+    Direction, FineGroupSweeper, PRECOMPUTE_PAR_MIN_CELL_GROUPS, SpatialPartition,
+    canonicalize_sign, coarse_adaptive_schedule, collapse_cell_xs_into, fine_eigen_residual_ws,
     restart_progress_on_failed_check, step_deltas, validate_cmfd_inputs, validate_eigen_tol,
     wielandt_fallback_solution,
 };
@@ -151,6 +153,12 @@ pub struct ResidentTables<'a> {
     pub bnd_area: Vec<f64>,
     /// Marshak `[h00, h02]` of each boundary face and group, `[face * n_groups + g]`.
     pub bnd_h: Vec<[f64; 2]>,
+    /// Variable-partition node CSR offsets (`len == n_nodes + 1`, Creusot `C33`), empty when
+    /// using uniform `block` aggregation (`C27`).
+    pub node_indptr: Vec<u32>,
+    /// Variable-partition inverse `cell_to_node` lookup (`len == n_cells`, Creusot `C33`), empty
+    /// when using uniform `block` aggregation (`C27`).
+    pub cell_to_node: Vec<u32>,
 }
 
 impl ResidentTables<'_> {
@@ -356,6 +364,7 @@ pub struct HostResidentBackend<'a> {
     op: &'a MultiGroupOperator,
     dir: Direction,
     block: usize,
+    cell_to_node: Vec<usize>,
     sweeper: CpuFineGroupSweeper,
     phi: Vec<f64>,
     q: Vec<f64>,
@@ -377,6 +386,11 @@ impl<'a> HostResidentBackend<'a> {
     #[must_use]
     pub fn new(op: &'a MultiGroupOperator, tables: &ResidentTables<'_>) -> Self {
         let n = op.total_dof();
+        let cell_to_node: Vec<usize> = tables
+            .cell_to_node
+            .iter()
+            .map(|&v| atome_kernel::cast::u32_to_usize(v))
+            .collect();
         Self {
             op,
             dir: if tables.adjoint {
@@ -385,6 +399,7 @@ impl<'a> HostResidentBackend<'a> {
                 Direction::Forward
             },
             block: tables.block.max(1),
+            cell_to_node,
             sweeper: CpuFineGroupSweeper::new(),
             phi: vec![0.0_f64; n],
             q: vec![0.0_f64; n],
@@ -534,8 +549,14 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         if let Some(ratio) = ratio {
             let (nc, ng, dof_g) = (self.op.n_cells, self.op.n_groups, self.op.dof_per_group());
             self.phi_w.copy_from_slice(&self.phi);
+            let use_c2n = self.cell_to_node.len() == nc;
             for i in 0..nc {
-                let r = ratio[i / self.block];
+                let a = if use_c2n {
+                    self.cell_to_node[i]
+                } else {
+                    i / self.block
+                };
+                let r = ratio[a];
                 for g in 0..ng {
                     let g_off = g * dof_g;
                     match self.op.mode {
@@ -681,7 +702,7 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
 /// volume-sum order, same sign/scale guards, same clamps). `false` rejects the prolongation.
 fn node_prolong_ratios(
     cell_volumes: &[f64],
-    block: usize,
+    agg: &SpatialAgg,
     (old_node, new_node): (&[f64], &[f64]),
     cfg: &CmfdConfig,
     omega: f64,
@@ -691,7 +712,9 @@ fn node_prolong_ratios(
     let mut vol_sum_new = 0.0_f64;
     let mut vol_sum_old = 0.0_f64;
     for (i, &vol) in cell_volumes.iter().enumerate() {
-        let a = i / block;
+        let Some(a) = agg.node_of(i) else {
+            return false;
+        };
         vol_sum_new += vol * new_node[a];
         vol_sum_old += vol * old_node[a];
     }
@@ -708,9 +731,9 @@ fn node_prolong_ratios(
         return false;
     }
     let mut nonpos_count = 0_usize;
-    for &val in new_node {
+    for (a, &val) in new_node.iter().enumerate() {
         if !(val * sign).is_finite() || (val * sign) <= 0.0 {
-            nonpos_count += block;
+            nonpos_count += agg.node_cell_count(a);
         }
     }
     if nonpos_count * 4 > nc {
@@ -826,6 +849,19 @@ fn build_tables<'a>(
         bnd_area.push(bf.area);
         bnd_h.extend_from_slice(&cache.fine_bnd_h_fm[bf.bnd_idx * ng..(bf.bnd_idx + 1) * ng]);
     }
+    let (node_indptr, cell_to_node) = if let Some(part) = agg.spatial_agg().partition() {
+        let mut ni = Vec::with_capacity(part.node_indptr().len());
+        for &v in part.node_indptr() {
+            ni.push(to_u32(v)?);
+        }
+        let mut c2n = Vec::with_capacity(part.cell_to_node().len());
+        for &v in part.cell_to_node() {
+            c2n.push(to_u32(v)?);
+        }
+        (ni, c2n)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(ResidentTables {
         adjoint: p.dir.is_adjoint(),
         n_cells: cache.n_cells,
@@ -853,6 +889,8 @@ fn build_tables<'a>(
         bnd_owner,
         bnd_area,
         bnd_h,
+        node_indptr,
+        cell_to_node,
     })
 }
 
@@ -993,7 +1031,7 @@ fn resident_coarse_half<B: ResidentCmfdBackend>(
     let omega = damping_omega(st.omega_level);
     if node_prolong_ratios(
         &p.cache.cell_volumes,
-        agg.block(),
+        agg.spatial_agg(),
         agg.node_fluxes(),
         cmfd_cfg,
         omega,
@@ -1117,6 +1155,7 @@ fn solve_resident_impl<B, F>(
     cmfd_cfg: &CmfdConfig,
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
+    partition: Option<&SpatialPartition>,
     make_backend: F,
 ) -> Result<CmfdEigenSolution, SolverErr>
 where
@@ -1129,11 +1168,15 @@ where
     }
     let group_map = CoarseGroupMap::build(op.n_groups, cmfd_cfg.group_mode)?;
     let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir, op.cell_pattern())?;
+    let spatial_agg = match partition {
+        Some(part) => SpatialAgg::from_partition(part.clone(), cache.n_cells)?,
+        None => SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
+    };
     let mut agg = AggState::build(
         mesh,
         &cache,
         group_map.n_coarse,
-        cmfd_cfg.spatial_block.max(1),
+        spatial_agg,
         cmfd_cfg.coarse_gmres_restart,
     )?;
     let p = ResidentProblem {
@@ -1235,6 +1278,44 @@ where
         cmfd_cfg,
         tol,
         guess,
+        None,
+        make_backend,
+    )
+}
+
+/// Forward eigenpair by resident `odCMFD` over a `C33` [`SpatialPartition`].
+///
+/// # Errors
+/// Returns [`SolverErr`] on invalid or unsupported inputs, a backend failure, or non-convergence.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors solve_eigenvalue_cmfd_resident with C33 SpatialPartition"
+)]
+pub fn solve_eigenvalue_cmfd_resident_partitioned<B, F>(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    guess: Option<(&FluxVec, f64)>,
+    partition: &SpatialPartition,
+    make_backend: F,
+) -> Result<CmfdEigenSolution, SolverErr>
+where
+    B: ResidentCmfdBackend,
+    F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
+{
+    solve_resident_impl(
+        mesh,
+        xs,
+        op,
+        (Direction::Forward, None),
+        eigen_cfg,
+        cmfd_cfg,
+        tol,
+        guess,
+        Some(partition),
         make_backend,
     )
 }
@@ -1264,6 +1345,78 @@ where
     B: ResidentCmfdBackend,
     F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
 {
+    solve_adjoint_resident_inner(
+        mesh,
+        xs,
+        op,
+        eigen_cfg,
+        cmfd_cfg,
+        tol,
+        keff_fwd,
+        guess,
+        None,
+        make_backend,
+    )
+}
+
+/// Discrete adjoint by resident `odCMFD` over a `C33` [`SpatialPartition`].
+///
+/// # Errors
+/// Returns [`SolverErr`] on invalid or unsupported inputs, non-convergence, or a `k` mismatch.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors solve_adjoint_cmfd_resident with C33 SpatialPartition"
+)]
+pub fn solve_adjoint_cmfd_resident_partitioned<B, F>(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    keff_fwd: Option<f64>,
+    guess: Option<(&FluxVec, f64)>,
+    partition: &SpatialPartition,
+    make_backend: F,
+) -> Result<CmfdEigenSolution, SolverErr>
+where
+    B: ResidentCmfdBackend,
+    F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
+{
+    solve_adjoint_resident_inner(
+        mesh,
+        xs,
+        op,
+        eigen_cfg,
+        cmfd_cfg,
+        tol,
+        keff_fwd,
+        guess,
+        Some(partition),
+        make_backend,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared resident adjoint driver supporting optional C33 SpatialPartition"
+)]
+fn solve_adjoint_resident_inner<B, F>(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    keff_fwd: Option<f64>,
+    guess: Option<(&FluxVec, f64)>,
+    partition: Option<&SpatialPartition>,
+    make_backend: F,
+) -> Result<CmfdEigenSolution, SolverErr>
+where
+    B: ResidentCmfdBackend,
+    F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
+{
     validate_eigen_tol(tol)?;
     if !op.within_group_self_adjoint()? {
         return Err(SolverErr::InvalidInput(
@@ -1285,6 +1438,7 @@ where
         cmfd_cfg,
         &eff_tol,
         guess,
+        partition,
         make_backend,
     )?;
     let k_gate = (tol.k_tol * 10.0).min(1.0e-7);

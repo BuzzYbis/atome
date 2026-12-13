@@ -1287,6 +1287,451 @@ pub fn write_polygon_heatmap_svg(
     write_polygon_heatmap_svg_range(path, &mesh, values, region_ids, None, spec)
 }
 
+/// Optional text label placed inside a mixed-polygon region (e.g., `SCP` or `DIMEP`).
+#[derive(Clone, Copy, Debug)]
+pub struct PolygonLabel<'a> {
+    /// Label anchor x coordinate in data units (`[cm]`).
+    pub x: f64,
+    /// Label anchor y coordinate in data units (`[cm]`).
+    pub y: f64,
+    /// Text string rendered centered at `(x, y)`.
+    pub text: &'a str,
+}
+
+/// 2D variable-arity polygonal mesh descriptor passed to [`write_mixed_polygon_heatmap_svg_range`].
+#[derive(Clone, Copy, Debug)]
+pub struct MixedPolygonMesh2d<'a> {
+    /// Vertex 2D coordinates `[x, y]`.
+    pub points_2d: &'a [[f64; 2]],
+    /// CSR offsets into `cell_vertices` (`len == n_cells + 1`, `cell_vert_offsets[0] == 0`).
+    pub cell_vert_offsets: &'a [u32],
+    /// Flat cell-vertex index array (`len == *cell_vert_offsets.last().unwrap()`).
+    pub cell_vertices: &'a [u32],
+}
+
+fn compute_mixed_polygon_bounds(
+    mesh: &MixedPolygonMesh2d<'_>,
+    values: &[f64],
+    region_ids: Option<&[usize]>,
+) -> Result<(f64, f64, f64, f64), VizError> {
+    if mesh.points_2d.is_empty() || values.is_empty() {
+        return Err(VizError::InvalidData(
+            "mixed polygon heatmap requires non-empty points_2d and values".to_owned(),
+        ));
+    }
+    let n_cells = values.len();
+    if mesh.cell_vert_offsets.len() != n_cells + 1 {
+        return Err(VizError::InvalidData(format!(
+            "cell_vert_offsets len ({}) != values len + 1 ({})",
+            mesh.cell_vert_offsets.len(),
+            n_cells + 1
+        )));
+    }
+    if mesh.cell_vert_offsets[0] != 0 {
+        return Err(VizError::InvalidData(
+            "cell_vert_offsets[0] must be 0".to_owned(),
+        ));
+    }
+    if let Some(regs) = region_ids
+        && regs.len() != n_cells
+    {
+        return Err(VizError::InvalidData(format!(
+            "region_ids len ({}) != values len ({n_cells})",
+            regs.len()
+        )));
+    }
+    for w in mesh.cell_vert_offsets.windows(2) {
+        if w[1] < w[0] || (w[1] - w[0]) < 3 {
+            return Err(VizError::InvalidData(
+                "every mixed polygon cell must have >= 3 vertices".to_owned(),
+            ));
+        }
+    }
+    let last_off = cast::u32_to_usize(*mesh.cell_vert_offsets.last().unwrap_or(&0));
+    if last_off != mesh.cell_vertices.len() {
+        return Err(VizError::InvalidData(format!(
+            "cell_vert_offsets tail ({last_off}) != cell_vertices len ({})",
+            mesh.cell_vertices.len()
+        )));
+    }
+    for &p in mesh.points_2d {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return Err(VizError::InvalidData(
+                "mixed polygon points_2d contains non-finite coordinate".to_owned(),
+            ));
+        }
+    }
+    let (mut x_lo, mut x_hi, mut y_lo, mut y_hi) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &v_idx in mesh.cell_vertices {
+        let i = cast::u32_to_usize(v_idx);
+        if i >= mesh.points_2d.len() {
+            return Err(VizError::InvalidData(format!(
+                "mixed polygon vertex index {i} >= points_2d len {}",
+                mesh.points_2d.len()
+            )));
+        }
+        let [x, y] = mesh.points_2d[i];
+        x_lo = x_lo.min(x);
+        x_hi = x_hi.max(x);
+        y_lo = y_lo.min(y);
+        y_hi = y_hi.max(y);
+    }
+    let pad_x = 0.03 * (x_hi - x_lo).max(1.0e-12);
+    let pad_y = 0.03 * (y_hi - y_lo).max(1.0e-12);
+    Ok((x_lo - pad_x, x_hi + pad_x, y_lo - pad_y, y_hi + pad_y))
+}
+
+fn write_vector_mixed_polygons(
+    svg: &mut String,
+    mesh: &MixedPolygonMesh2d<'_>,
+    values: &[f64],
+    layout: &HeatmapLayout,
+    scale: f64,
+    spec: &HeatmapSpec<'_>,
+) {
+    let map_x = |x: f64| -> f64 { layout.px + (x - layout.x_lo) * scale };
+    let map_y = |y: f64| -> f64 { layout.py + layout.ph - (y - layout.y_lo) * scale };
+    if spec.show_cell_edges {
+        let _ = writeln!(
+            svg,
+            r##"    <g clip-path="url(#clip_poly)" stroke="#1e293b" stroke-opacity="0.22" stroke-width="0.35" stroke-linejoin="round">"##
+        );
+    } else {
+        let _ = writeln!(
+            svg,
+            r#"    <g clip-path="url(#clip_poly)" stroke-width="0.45" stroke-linejoin="round">"#
+        );
+    }
+    let mut pts_buf = String::with_capacity(128);
+    for (cell_i, &val) in values.iter().enumerate() {
+        pts_buf.clear();
+        let s = cast::u32_to_usize(mesh.cell_vert_offsets[cell_i]);
+        let e = cast::u32_to_usize(mesh.cell_vert_offsets[cell_i + 1]);
+        for (vi, &v_idx) in mesh.cell_vertices[s..e].iter().enumerate() {
+            let [x, y] = mesh.points_2d[cast::u32_to_usize(v_idx)];
+            if vi > 0 {
+                pts_buf.push(' ');
+            }
+            let _ = write!(pts_buf, "{:.2},{:.2}", map_x(x), map_y(y));
+        }
+        let fill = hex_color(sample_rgb(spec.colormap, val, layout.v_lo, layout.v_hi));
+        if spec.show_cell_edges {
+            let _ = writeln!(svg, r#"      <polygon points="{pts_buf}" fill="{fill}"/>"#);
+        } else {
+            let _ = writeln!(
+                svg,
+                r#"      <polygon points="{pts_buf}" fill="{fill}" stroke="{fill}"/>"#
+            );
+        }
+    }
+    let _ = writeln!(svg, "    </g>");
+}
+
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "quantizing normalized directions and line offsets in [cm] fits comfortably in i64"
+)]
+fn quantize_line_coord(v: f64, scale: f64) -> i64 {
+    (v * scale).round() as i64
+}
+
+fn polygon_signed_double_area(points_2d: &[[f64; 2]], verts: &[u32]) -> f64 {
+    let nv = verts.len();
+    let mut sum = 0.0_f64;
+    for k in 0..nv {
+        let p0 = points_2d[cast::u32_to_usize(verts[k])];
+        let p1 = points_2d[cast::u32_to_usize(verts[(k + 1) % nv])];
+        sum += p0[0] * p1[1] - p1[0] * p0[1];
+    }
+    sum
+}
+
+struct LineSegmentProj {
+    ux: f64,
+    uy: f64,
+    d: f64,
+    sign: i32,
+    t_lo: f64,
+    t_hi: f64,
+}
+
+fn canonical_line_frame(p0: [f64; 2], p1: [f64; 2]) -> Option<LineSegmentProj> {
+    let dx_raw = p1[0] - p0[0];
+    let dy_raw = p1[1] - p0[1];
+    let len = dx_raw.hypot(dy_raw);
+    if len <= 1.0e-12 {
+        return None;
+    }
+    let dx = dx_raw / len;
+    let dy = dy_raw / len;
+    let (ux, uy, sign) = if dx.abs() <= 1.0e-9 {
+        (0.0, 1.0, if dy >= 0.0 { 1_i32 } else { -1_i32 })
+    } else if dx > 0.0 {
+        (dx, dy, 1_i32)
+    } else {
+        (-dx, -dy, -1_i32)
+    };
+    let d0 = -uy * p0[0] + ux * p0[1];
+    let d1 = -uy * p1[0] + ux * p1[1];
+    let d = f64::midpoint(d0, d1);
+    let t0 = ux * p0[0] + uy * p0[1];
+    let t1 = ux * p1[0] + uy * p1[1];
+    Some(LineSegmentProj {
+        ux,
+        uy,
+        d,
+        sign,
+        t_lo: t0.min(t1),
+        t_hi: t0.max(t1),
+    })
+}
+
+type LineKey = (i64, i64, i64);
+type DirectedSegs = Vec<(f64, f64, i32)>;
+
+fn write_mixed_polygon_region_interfaces(
+    svg: &mut String,
+    mesh: &MixedPolygonMesh2d<'_>,
+    regs: &[usize],
+    layout: &HeatmapLayout,
+    scale: f64,
+) {
+    // Accumulate CCW-directed edges per `(region_id, canonical_line)` so shared internal edges
+    // (including T-junctions where a pin edge splits across two rim segments) cancel to zero.
+    let mut reg_lines: BTreeMap<(usize, LineKey), DirectedSegs> = BTreeMap::new();
+    let mut line_frames: BTreeMap<LineKey, (f64, f64, f64)> = BTreeMap::new();
+
+    for (cell_i, &reg) in regs.iter().enumerate() {
+        let s = cast::u32_to_usize(mesh.cell_vert_offsets[cell_i]);
+        let e = cast::u32_to_usize(mesh.cell_vert_offsets[cell_i + 1]);
+        let verts = &mesh.cell_vertices[s..e];
+        let nv = verts.len();
+        let ccw = polygon_signed_double_area(mesh.points_2d, verts) >= 0.0;
+        for k in 0..nv {
+            let (u_idx, v_idx) = if ccw {
+                (verts[k], verts[(k + 1) % nv])
+            } else {
+                (verts[(k + 1) % nv], verts[k])
+            };
+            let p0 = mesh.points_2d[cast::u32_to_usize(u_idx)];
+            let p1 = mesh.points_2d[cast::u32_to_usize(v_idx)];
+            if let Some(proj) = canonical_line_frame(p0, p1) {
+                let key = (
+                    quantize_line_coord(proj.ux, 1.0e6),
+                    quantize_line_coord(proj.uy, 1.0e6),
+                    quantize_line_coord(proj.d, 1.0e4),
+                );
+                line_frames.entry(key).or_insert((proj.ux, proj.uy, proj.d));
+                reg_lines
+                    .entry((reg, key))
+                    .or_default()
+                    .push((proj.t_lo, proj.t_hi, proj.sign));
+            }
+        }
+    }
+
+    let eps = 1.0e-4_f64;
+    let mut surviving: BTreeMap<LineKey, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut events: Vec<(f64, i32)> = Vec::new();
+    for ((_reg, key), segs) in reg_lines {
+        events.clear();
+        for (t_lo, t_hi, sign) in segs {
+            events.push((t_lo, sign));
+            events.push((t_hi, -sign));
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut idx = 0_usize;
+        let mut bal = 0_i32;
+        let mut prev_t = 0.0_f64;
+        while idx < events.len() {
+            let t0 = events[idx].0;
+            let mut delta = events[idx].1;
+            idx += 1;
+            while idx < events.len() && (events[idx].0 - t0) <= eps {
+                delta += events[idx].1;
+                idx += 1;
+            }
+            if bal != 0 && (t0 - prev_t) > eps {
+                surviving.entry(key).or_default().push((prev_t, t0));
+            }
+            bal += delta;
+            prev_t = t0;
+        }
+    }
+
+    let map_x = |x: f64| -> f64 { layout.px + (x - layout.x_lo) * scale };
+    let map_y = |y: f64| -> f64 { layout.py + layout.ph - (y - layout.y_lo) * scale };
+    for (key, mut segs) in surviving {
+        let Some(&(ux, uy, d)) = line_frames.get(&key) else {
+            continue;
+        };
+        segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(segs.len());
+        for (ta, tb) in segs {
+            if let Some(last) = merged.last_mut()
+                && ta <= last.1 + eps
+            {
+                last.1 = last.1.max(tb);
+            } else {
+                merged.push((ta, tb));
+            }
+        }
+        for (ta, tb) in merged {
+            let p0 = [ux * ta - uy * d, uy * ta + ux * d];
+            let p1 = [ux * tb - uy * d, uy * tb + ux * d];
+            let _ = writeln!(
+                svg,
+                r##"    <line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f172a" stroke-opacity="0.88" stroke-width="1.4" stroke-linecap="round"/>"##,
+                map_x(p0[0]),
+                map_y(p0[1]),
+                map_x(p1[0]),
+                map_y(p1[1])
+            );
+        }
+    }
+}
+
+fn write_mixed_polygon_labels(
+    svg: &mut String,
+    annotations: &[PolygonLabel<'_>],
+    layout: &HeatmapLayout,
+    scale: f64,
+) {
+    if annotations.is_empty() {
+        return;
+    }
+    let map_x = |x: f64| -> f64 { layout.px + (x - layout.x_lo) * scale };
+    let map_y = |y: f64| -> f64 { layout.py + layout.ph - (y - layout.y_lo) * scale };
+    let _ = writeln!(svg, r#"    <g clip-path="url(#clip_poly)">"#);
+    for lbl in annotations {
+        let sx = map_x(lbl.x);
+        let sy = map_y(lbl.y);
+        let esc = crate::escape_xml(lbl.text);
+        let _ = writeln!(
+            svg,
+            r##"      <text x="{sx:.2}" y="{sy:.2}" text-anchor="middle" dominant-baseline="central" font-size="18.0" font-weight="700" fill="#334155" paint-order="stroke" stroke="#f8fafc" stroke-width="3.0" stroke-linejoin="round">{esc}</text>"##
+        );
+    }
+    let _ = writeln!(svg, "    </g>");
+}
+
+/// Renders an isotropic 1:1 variable-arity polygonal 2D map (hexagons, pentagons, quads,
+/// triangles) to a publication-grade vector SVG heatmap, with `f64::NAN` rendered as no-data
+/// grey, optional `region_ids` boundary outlines, explicit `value_range`, and region `annotations`.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` on mismatched CSR arrays, invalid `value_range`, out-of-bounds
+/// indices, or non-finite coordinate values, or `VizError::Io` on write failure.
+pub fn write_mixed_polygon_heatmap_svg_annotated(
+    path: &Path,
+    mesh: &MixedPolygonMesh2d<'_>,
+    values: &[f64],
+    region_ids: Option<&[usize]>,
+    value_range: Option<(f64, f64)>,
+    annotations: &[PolygonLabel<'_>],
+    spec: &HeatmapSpec<'_>,
+) -> Result<(), VizError> {
+    let (dom_x0, dom_x1, dom_y0, dom_y1) = compute_mixed_polygon_bounds(mesh, values, region_ids)?;
+    let (v_lo, v_hi, cb_ticks) = resolve_polygon_color_bounds(values, value_range, spec.colormap)?;
+    ensure_parent_dir(path)?;
+
+    let (y_ticks, y_step) = nice_ticks(dom_y0, dom_y1, 6);
+    let y_labels: Vec<String> = y_ticks
+        .iter()
+        .map(|&y| format_tick_label(y, y_step))
+        .collect();
+    let (left_margin, right_margin, max_y_tick_w, max_cb_tick_w) =
+        compute_horizontal_margins(&y_labels, &cb_ticks);
+    let top_margin = if spec.subtitle.is_empty() {
+        TOP_MARGIN_NO_SUB
+    } else {
+        TOP_MARGIN_WITH_SUB
+    };
+    let (max_pw, max_ph) = (540.0_f64, 500.0_f64);
+    let scale = (max_pw / (dom_x1 - dom_x0)).min(max_ph / (dom_y1 - dom_y0));
+    let pw = (dom_x1 - dom_x0) * scale;
+    let ph = (dom_y1 - dom_y0) * scale;
+    let natural_w = (left_margin + pw + right_margin).ceil();
+    let canvas_w = natural_w.max(720.0);
+    let extra_x = 0.5 * (canvas_w - natural_w);
+    let layout = HeatmapLayout {
+        width: cast::f64_to_usize_nonneg(canvas_w),
+        height: cast::f64_to_usize_nonneg((top_margin + ph + BOTTOM_MARGIN).ceil()),
+        px: left_margin + extra_x,
+        py: top_margin,
+        pw,
+        ph,
+        x_lo: dom_x0,
+        x_hi: dom_x1,
+        y_lo: dom_y0,
+        y_hi: dom_y1,
+        v_lo,
+        v_hi,
+        y_ticks,
+        y_labels,
+        cb_ticks,
+        max_y_tick_w,
+        max_cb_tick_w,
+    };
+
+    let mut svg = String::with_capacity(values.len() * 120 + 4096);
+    write_svg_header_and_title(&mut svg, &layout, spec, "cbgrad_poly", "clip_poly");
+    write_vector_mixed_polygons(&mut svg, mesh, values, &layout, scale, spec);
+    if let Some(regs) = region_ids {
+        write_mixed_polygon_region_interfaces(&mut svg, mesh, regs, &layout, scale);
+    }
+    write_mixed_polygon_labels(&mut svg, annotations, &layout, scale);
+    write_axes_and_colorbar(&mut svg, &layout, "cbgrad_poly", spec);
+    fs::write(path, svg)?;
+    Ok(())
+}
+
+/// Renders an isotropic 1:1 variable-arity polygonal 2D map (hexagons, pentagons, quads,
+/// triangles) to a publication-grade vector SVG heatmap, with `f64::NAN` rendered as no-data
+/// grey and optional `region_ids` boundary outlines.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` on mismatched CSR arrays, invalid `value_range`, out-of-bounds
+/// indices, or non-finite coordinate values, or `VizError::Io` on write failure.
+pub fn write_mixed_polygon_heatmap_svg_range(
+    path: &Path,
+    mesh: &MixedPolygonMesh2d<'_>,
+    values: &[f64],
+    region_ids: Option<&[usize]>,
+    value_range: Option<(f64, f64)>,
+    spec: &HeatmapSpec<'_>,
+) -> Result<(), VizError> {
+    write_mixed_polygon_heatmap_svg_annotated(
+        path,
+        mesh,
+        values,
+        region_ids,
+        value_range,
+        &[],
+        spec,
+    )
+}
+
+/// Renders an isotropic 1:1 variable-arity polygonal 2D map to a vector SVG heatmap.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` or `VizError::Io` on invalid inputs or write errors.
+pub fn write_mixed_polygon_heatmap_svg(
+    path: &Path,
+    mesh: &MixedPolygonMesh2d<'_>,
+    values: &[f64],
+    region_ids: Option<&[usize]>,
+    spec: &HeatmapSpec<'_>,
+) -> Result<(), VizError> {
+    write_mixed_polygon_heatmap_svg_range(path, mesh, values, region_ids, None, spec)
+}
+
 fn write_categorical_axes_and_legend(
     svg: &mut String,
     layout: &HeatmapLayout,
@@ -1865,5 +2310,163 @@ mod tests {
         assert!(svg.contains("#000004"));
         assert!(svg.contains("#fcffa4"));
         fs::remove_dir_all(&dir).expect("cleanup quantile clamp dir");
+    }
+
+    #[test]
+    fn mixed_polygon_heatmap_renders_hex_pentagon_quad_and_nan_mask() {
+        let dir = crate::unique_temp_dir("heatmap_mixed");
+        let pts = [
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [3.0, 1.0],
+            [2.0, 2.0],
+            [0.0, 2.0],
+            [-1.0, 1.0],
+            [4.0, 0.0],
+            [4.0, 2.0],
+            [2.0, 3.0],
+            [0.0, 3.0],
+        ];
+        // Cell 0: 6-gon, Cell 1: 5-gon (2-3-7-6-1), Cell 2: 4-gon (4-3-8-9), Cell 3: 3-gon (3-7-8)
+        let offsets = [0_u32, 6, 11, 15, 18];
+        let verts = [
+            0_u32, 1, 2, 3, 4, 5, // hex
+            1, 6, 7, 3, 2, // pentagon
+            4, 3, 8, 9, // quad
+            3, 7, 8, // triangle
+        ];
+        let mesh = MixedPolygonMesh2d {
+            points_2d: &pts,
+            cell_vert_offsets: &offsets,
+            cell_vertices: &verts,
+        };
+        let regs = [0_usize, 1, 1, 2];
+
+        let rdbu_path = dir.join("mixed_rdbu.svg");
+        let rdbu_spec = HeatmapSpec {
+            title: "Mixed Polygons RdBu",
+            subtitle: "Hex, pentagon, quad, tri + NaN mask",
+            x_label: "x [cm]",
+            y_label: "y [cm]",
+            colorbar_label: "Residual [%]",
+            colormap: ColorMap::RdBu,
+            show_cell_edges: true,
+        };
+        write_mixed_polygon_heatmap_svg(
+            &rdbu_path,
+            &mesh,
+            &[-2.5, f64::NAN, 1.5, 4.0],
+            Some(&regs),
+            &rdbu_spec,
+        )
+        .expect("mixed rdbu svg");
+        let rdbu_svg = fs::read_to_string(&rdbu_path).expect("read mixed rdbu svg");
+        assert!(rdbu_svg.contains("<polygon"));
+        assert!(rdbu_svg.contains(&hex_color(NO_DATA_RGB)));
+        assert!(rdbu_svg.contains("stroke=\"#0f172a\""));
+        assert!(rdbu_svg.contains("−4") || rdbu_svg.contains("−2"));
+
+        let inf_path = dir.join("mixed_inferno.svg");
+        let inf_spec = HeatmapSpec {
+            colormap: ColorMap::Inferno,
+            show_cell_edges: false,
+            ..rdbu_spec
+        };
+        write_mixed_polygon_heatmap_svg_range(
+            &inf_path,
+            &mesh,
+            &[10.0, f64::NAN, 25.0, 40.0],
+            None,
+            Some((15.0, 40.0)),
+            &inf_spec,
+        )
+        .expect("mixed inferno range svg");
+        let inf_svg = fs::read_to_string(&inf_path).expect("read mixed inferno svg");
+        assert!(inf_svg.contains(">≤15<"));
+
+        // Invalid CSR offsets must fail cleanly
+        let bad_offsets = [0_u32, 2, 11, 15, 18];
+        let bad_mesh = MixedPolygonMesh2d {
+            points_2d: &pts,
+            cell_vert_offsets: &bad_offsets,
+            cell_vertices: &verts,
+        };
+        let bad_path = dir.join("bad.svg");
+        assert!(
+            write_mixed_polygon_heatmap_svg(
+                &bad_path,
+                &bad_mesh,
+                &[1.0, 2.0, 3.0, 4.0],
+                None,
+                &inf_spec
+            )
+            .is_err()
+        );
+        assert!(!bad_path.exists());
+
+        fs::remove_dir_all(&dir).expect("cleanup mixed heatmap dir");
+    }
+
+    #[test]
+    fn mixed_polygon_region_interfaces_cancel_internal_t_junctions() {
+        let dir = crate::unique_temp_dir("heatmap_tjunc");
+        // [0, 2] x [0, 2] tiled by 3 cells all in region 0 with an internal T-junction at (1, 1):
+        // Cell A: [0, 1] x [0, 2], Cell B: [1, 2] x [0, 1], Cell C: [1, 2] x [1, 2]
+        let pts = [
+            [0.0, 0.0], // 0
+            [1.0, 0.0], // 1
+            [1.0, 2.0], // 2
+            [0.0, 2.0], // 3
+            [2.0, 0.0], // 4
+            [2.0, 1.0], // 5
+            [1.0, 1.0], // 6
+            [2.0, 2.0], // 7
+        ];
+        let offsets = [0_u32, 4, 8, 12];
+        let verts = [
+            0, 1, 2, 3, // A (CCW)
+            1, 4, 5, 6, // B (CCW)
+            6, 5, 7, 2, // C (CCW)
+        ];
+        let mesh = MixedPolygonMesh2d {
+            points_2d: &pts,
+            cell_vert_offsets: &offsets,
+            cell_vertices: &verts,
+        };
+        let regs = [0_usize, 0, 0];
+        let out = dir.join("tjunc.svg");
+        let spec = HeatmapSpec {
+            title: "T-Junction Cancellation",
+            subtitle: "Outer boundary only",
+            x_label: "x",
+            y_label: "y",
+            colorbar_label: "Val",
+            colormap: ColorMap::Viridis,
+            show_cell_edges: false,
+        };
+        write_mixed_polygon_heatmap_svg_annotated(
+            &out,
+            &mesh,
+            &[1.0, 2.0, 3.0],
+            Some(&regs),
+            None,
+            &[PolygonLabel {
+                x: 1.0,
+                y: 1.0,
+                text: "SCP",
+            }],
+            &spec,
+        )
+        .expect("tjunc svg");
+        let svg = fs::read_to_string(&out).expect("read tjunc svg");
+        let boundary_lines = svg
+            .lines()
+            .filter(|l| {
+                l.contains("<line ") && l.contains(r##"stroke="#0f172a" stroke-opacity="0.88""##)
+            })
+            .count();
+        assert_eq!(boundary_lines, 4);
+        assert!(svg.contains(">SCP<"));
+        fs::remove_dir_all(&dir).expect("cleanup tjunc dir");
     }
 }

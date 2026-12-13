@@ -20,15 +20,15 @@ use atome_neutronics::{BondarenkoXsProvider, two_group_kinf};
 use crate::backend::ComputeBackend;
 use crate::sfr_bench::build_builtin_spx_v15_bundle;
 
-const CREUSOT_PROVED_BASELINE: usize = 224;
-const KANI_HARNESS_BASELINE: usize = 81;
+const CREUSOT_PROVED_BASELINE: usize = 250;
+const KANI_HARNESS_BASELINE: usize = 86;
 
 /// Verified summary metrics produced by `atome-cli m0-m1-verify`.
 #[derive(Clone, Debug)]
 pub struct M0M1Summary {
-    /// Creusot proof files discovered under `service_b/verif` (or baseline `224`).
+    /// Creusot proof files discovered under `service_b/verif` (or baseline `250`).
     pub creusot_proofs: usize,
-    /// Kani harnesses discovered in `atome-kernel` and `atome-data` (or baseline `81`: `79` + `2`).
+    /// Kani harnesses discovered in `atome-kernel` and `atome-data` (or baseline `86`: `84` + `2`).
     pub kani_harnesses: usize,
     /// Library identifier from bundle manifest.
     pub library_id: String,

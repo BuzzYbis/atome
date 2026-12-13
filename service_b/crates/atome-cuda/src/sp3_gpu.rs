@@ -4,6 +4,7 @@
 //! `117,493`-pin reconstruction.
 
 use std::collections::HashMap;
+#[cfg(feature = "cuda")]
 use std::hash::{Hash as _, Hasher as _};
 
 #[cfg(feature = "cuda")]
@@ -2429,6 +2430,139 @@ impl<'a> GpuSp3Solver<'a> {
             tol,
             keff_fwd,
             guess,
+            &mut sweeper,
+        )?;
+        Ok((sol, sweeper.bytes_moved()))
+    }
+
+    /// Solves the multi-group `SP3` forward eigenvalue problem with `odCMFD` over a `C33`
+    /// [`atome_neutronics::SpatialPartition`] reusing persistent device allocations in `cache`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors solve_eigen_cmfd_gpu_cached with C33 SpatialPartition"
+    )]
+    pub fn solve_eigen_cmfd_partitioned_gpu_cached(
+        &self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        eigen_cfg: &EigenConfig,
+        cmfd_cfg: &CmfdConfig,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+        partition: &atome_neutronics::SpatialPartition,
+        cache: &mut GpuSp3SessionCache,
+    ) -> Result<(CmfdEigenSolution, usize), SolverErr> {
+        if op.mode == TransportMode::DiffusionP1 {
+            let mut cpu = CpuFineGroupSweeper::new();
+            let sol = atome_neutronics::solve_eigenvalue_cmfd_partitioned_with_sweeper(
+                mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, partition, &mut cpu,
+            )?;
+            return Ok((sol, 0));
+        }
+        cache.last_resident = None;
+        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+            let mut stats = ResidentGpuStats::default();
+            let res = atome_neutronics::solve_eigenvalue_cmfd_resident_partitioned(
+                mesh,
+                xs,
+                op,
+                eigen_cfg,
+                cmfd_cfg,
+                tol,
+                guess,
+                partition,
+                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+            );
+            match res {
+                Ok(sol) => {
+                    cache.last_resident = Some(stats);
+                    return Ok((sol, stats.bytes_moved));
+                }
+                Err(e) => warn_resident_fallback("forward partitioned", &e),
+            }
+        }
+        let mut sweeper = GpuCmfdSweeper::new(self.rt, self.lib, cache, op, false)?;
+        let sol = atome_neutronics::solve_eigenvalue_cmfd_partitioned_with_sweeper(
+            mesh,
+            xs,
+            op,
+            eigen_cfg,
+            cmfd_cfg,
+            tol,
+            guess,
+            partition,
+            &mut sweeper,
+        )?;
+        Ok((sol, sweeper.bytes_moved()))
+    }
+
+    /// Solves the discrete algebraic adjoint with `odCMFD` over a `C33`
+    /// [`atome_neutronics::SpatialPartition`] reusing persistent device allocations in `cache`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors solve_adjoint_cmfd_gpu_cached with C33 SpatialPartition"
+    )]
+    pub fn solve_adjoint_cmfd_partitioned_gpu_cached(
+        &self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        eigen_cfg: &EigenConfig,
+        cmfd_cfg: &CmfdConfig,
+        tol: &EigenTol,
+        keff_fwd: Option<f64>,
+        guess: Option<(&FluxVec, f64)>,
+        partition: &atome_neutronics::SpatialPartition,
+        cache: &mut GpuSp3SessionCache,
+    ) -> Result<(CmfdEigenSolution, usize), SolverErr> {
+        if op.mode == TransportMode::DiffusionP1 {
+            let mut cpu = CpuFineGroupSweeper::new();
+            let sol = atome_neutronics::solve_adjoint_cmfd_partitioned_with_sweeper(
+                mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, partition, &mut cpu,
+            )?;
+            return Ok((sol, 0));
+        }
+        cache.last_resident = None;
+        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+            let mut stats = ResidentGpuStats::default();
+            let res = atome_neutronics::solve_adjoint_cmfd_resident_partitioned(
+                mesh,
+                xs,
+                op,
+                eigen_cfg,
+                cmfd_cfg,
+                tol,
+                keff_fwd,
+                guess,
+                partition,
+                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+            );
+            match res {
+                Ok(sol) => {
+                    cache.last_resident = Some(stats);
+                    return Ok((sol, stats.bytes_moved));
+                }
+                Err(e) => warn_resident_fallback("adjoint partitioned", &e),
+            }
+        }
+        let mut sweeper = GpuCmfdSweeper::new(self.rt, self.lib, cache, op, true)?;
+        let sol = atome_neutronics::solve_adjoint_cmfd_partitioned_with_sweeper(
+            mesh,
+            xs,
+            op,
+            eigen_cfg,
+            cmfd_cfg,
+            tol,
+            keff_fwd,
+            guess,
+            partition,
             &mut sweeper,
         )?;
         Ok((sol, sweeper.bytes_moved()))

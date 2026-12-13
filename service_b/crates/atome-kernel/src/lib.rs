@@ -1,4 +1,4 @@
-//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C32`).
+//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C35`).
 
 #![cfg_attr(
     creusot,
@@ -21,6 +21,7 @@ pub mod closures;
 pub mod coupling;
 pub mod cram_ctrl;
 pub mod csr;
+pub mod cutout;
 pub mod damping;
 pub mod etree;
 pub mod graph;

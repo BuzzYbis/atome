@@ -653,8 +653,8 @@ mod tests {
         let mut blocks = a.blocks.clone();
         let off = u32::try_from(na).unwrap();
         let base = *indptr.last().unwrap();
-        for k in 1..b.indptr.len() {
-            indptr.push(base + b.indptr[k]);
+        for &ptr in &b.indptr[1..] {
+            indptr.push(base + ptr);
         }
         indices.extend(b.indices.iter().map(|&c| c + off));
         blocks.extend_from_slice(&b.blocks);

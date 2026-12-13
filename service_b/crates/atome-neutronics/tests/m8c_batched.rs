@@ -256,7 +256,7 @@ fn empty_and_mismatched_batches() {
             Ok(HostBatchedBackend::new(o, t))
         })
         .unwrap();
-    assert!(out.is_empty());
+    assert_eq!(out.len(), 0);
     let (mesh2, regions2) = rz_mesh(30, 24);
     let xa = xs_2g(&regions, 1.0, 1.0);
     let xb = xs_2g(&regions2, 1.0, 1.0);

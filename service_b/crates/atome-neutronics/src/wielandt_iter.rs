@@ -560,8 +560,8 @@ fn arnoldi_cycle<B: WielandtLinAlg>(
         }
         hs.y[i] = sum / hs.h[i * m + i];
     }
-    for j in 0..k_done {
-        b.add_scaled(hs.y[j], Slot::Dir(j), Slot::PhiT)?;
+    for (j, &yj) in hs.y.iter().enumerate().take(k_done) {
+        b.add_scaled(yj, Slot::Dir(j), Slot::PhiT)?;
     }
     Ok(hs.g[k_done].abs() <= abs_tol)
 }

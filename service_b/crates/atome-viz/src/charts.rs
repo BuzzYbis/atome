@@ -473,6 +473,33 @@ fn write_chart_grid_and_ticks(svg: &mut String, layout: &ChartLayout) {
     }
 }
 
+/// Appends the path data of a × cross centred on `(cx, cy)` with half-arm `h` to `d`.
+fn push_cross(d: &mut String, cx: f64, cy: f64, h: f64) {
+    let _ = write!(
+        d,
+        "M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}",
+        cx - h,
+        cy - h,
+        cx + h,
+        cy + h,
+        cx - h,
+        cy + h,
+        cx + h,
+        cy - h
+    );
+}
+
+/// Draws × point markers: a white halo under each cross keeps it readable where its own line
+/// runs through it, then the cross in the series colour. One path per layer per series.
+fn write_cross_markers(svg: &mut String, d: &str, col: &str, sw: f64) {
+    let _ = writeln!(
+        svg,
+        r##"    <path class="pt" d="{d}" fill="none" stroke="#ffffff" stroke-width="{halo:.1}" stroke-linecap="round"/>
+    <path class="pt" d="{d}" fill="none" stroke="{col}" stroke-width="{sw:.1}" stroke-linecap="round"/>"##,
+        halo = sw + 2.6,
+    );
+}
+
 fn write_legend_swatch(svg: &mut String, entry: &LegendEntry<'_>, x0: f64, ry: f64) {
     let col = escape_xml(entry.color);
     let x1 = x0 + LEGEND_SWATCH_W;
@@ -495,11 +522,9 @@ fn write_legend_swatch(svg: &mut String, entry: &LegendEntry<'_>, x0: f64, ry: f
                 r#"    <line x1="{x0:.2}" y1="{ry:.2}" x2="{x1:.2}" y2="{ry:.2}" stroke="{col}" stroke-width="3.2" stroke-linecap="round"{dash_attr}/>"#,
             );
             if marker {
-                let _ = writeln!(
-                    svg,
-                    r##"    <circle cx="{xm:.2}" cy="{ry:.2}" r="4.6" fill="#ffffff" stroke="{col}" stroke-width="2.2"/>"##,
-                    xm = x0 + 0.5 * LEGEND_SWATCH_W,
-                );
+                let mut d = String::with_capacity(64);
+                push_cross(&mut d, x0 + 0.5 * LEGEND_SWATCH_W, ry, 6.0);
+                write_cross_markers(svg, &d, &col, 2.6);
             }
         }
     }
@@ -683,20 +708,16 @@ fn write_marks(svg: &mut String, layout: &ChartLayout, marks: &[Mark<'_>]) {
         if dashed || spec.points.len() > MARKER_MAX_POINTS {
             continue;
         }
-        let (r, sw) = if spec.points.len() <= 20 {
-            ("5.0", "2.4")
+        let (h, sw) = if spec.points.len() <= 20 {
+            (6.5, 2.6)
         } else {
-            ("3.8", "2.0")
+            (5.0, 2.2)
         };
-        let col = escape_xml(spec.color);
+        let mut d = String::with_capacity(spec.points.len() * 48);
         for &(x, y) in spec.points {
-            let _ = writeln!(
-                svg,
-                r##"    <circle cx="{:.2}" cy="{:.2}" r="{r}" fill="#ffffff" stroke="{col}" stroke-width="{sw}"/>"##,
-                map.x(x),
-                map.y(y),
-            );
+            push_cross(&mut d, map.x(x), map.y(y), h);
         }
+        write_cross_markers(svg, &d, &escape_xml(spec.color), sw);
     }
 }
 
@@ -1036,8 +1057,12 @@ fn draw_line_chart_hidpi_png(
             .draw_series(
                 series
                     .iter()
-                    .map(|&(x, y)| Circle::new((x, y), 5, WHITE.filled().stroke_width(2)))
-                    .chain(series.iter().map(|&(x, y)| Circle::new((x, y), 5, accent))),
+                    .map(|&(x, y)| Cross::new((x, y), 6, WHITE.stroke_width(5)))
+                    .chain(
+                        series
+                            .iter()
+                            .map(|&(x, y)| Cross::new((x, y), 6, accent.stroke_width(2))),
+                    ),
             )
             .map_err(|e| VizError::Render(format!("{e:?}")))?;
     }
@@ -1236,7 +1261,7 @@ mod tests {
             "5 long series should wrap beyond 1 legend row"
         );
         // Dense (>35 pts) curves render smoothly without dot clutter
-        assert!(!svg.contains("<circle"));
+        assert!(!svg.contains(r#"class="pt""#));
         assert!(svg.contains(&format!(r#"font-size="{FONT_AXIS_TITLE:.1}""#)));
         assert!(svg.contains(&format!(r#"font-size="{FONT_TICK:.1}""#)));
         // Gridlines are solid hairlines, never dashed
@@ -1307,7 +1332,7 @@ mod tests {
         let styled_ref = fs::read_to_string(&ref_path).expect("read styled ref svg");
         assert!(styled_ref.contains(r#"stroke-dasharray="10,6""#));
         assert!(styled_ref.contains(r#"stroke-dasharray="7,4""#));
-        assert!(!styled_ref.contains("<circle"));
+        assert!(!styled_ref.contains(r#"class="pt""#));
         fs::remove_dir_all(&dir).expect("cleanup ref temp dir");
     }
 
@@ -1330,6 +1355,8 @@ mod tests {
         .expect("single render");
         let svg = fs::read_to_string(&path).expect("read single");
         assert!(!svg.contains(">only<"), "a lone series carries no legend");
+        // Sparse series get × cross markers, never circles.
+        assert!(svg.contains(r#"class="pt""#) && !svg.contains("<circle"));
         // The y axis runs from -0.5 to 1.5: the lowest data point sits above a labelled tick.
         assert!(svg.contains(">−0.5<") && svg.contains(">1.5<"));
         fs::remove_dir_all(&dir).expect("cleanup");

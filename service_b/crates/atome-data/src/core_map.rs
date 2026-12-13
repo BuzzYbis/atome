@@ -431,8 +431,7 @@ impl CoreMap {
                 let (fq, fr) = canonical_sector120_coord(q, r).ok_or_else(|| {
                     SolverErr::InvalidInput(format!("coordinate ({q}, {r}) outside C23 domain"))
                 })?;
-                let (zone, cr_bank, orifice_zone) =
-                    classify_spx_sector_coord(fq, fr, ring, preset);
+                let (zone, cr_bank, orifice_zone) = classify_spx_sector_coord(fq, fr, ring, preset);
                 assemblies.push(AssemblyEntry {
                     index: assemblies.len(),
                     q,
@@ -1050,7 +1049,13 @@ mod tests {
                     &partner.region_id,
                     partner.n_pins
                 ),
-                (sa.zone, sa.cr_bank, sa.orifice_zone, &sa.region_id, sa.n_pins),
+                (
+                    sa.zone,
+                    sa.cr_bank,
+                    sa.orifice_zone,
+                    &sa.region_id,
+                    sa.n_pins
+                ),
                 "C3 symmetry broken between ({}, {}) and {:?}",
                 sa.q,
                 sa.r,
@@ -1062,7 +1067,9 @@ mod tests {
         let scp_in: Vec<&AssemblyEntry> = map
             .assemblies
             .iter()
-            .filter(|a| a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner)
+            .filter(|a| {
+                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner
+            })
             .collect();
         assert_eq!(scp_in.len(), 6);
         let mut in_angles: Vec<f64> = scp_in
@@ -1084,7 +1091,9 @@ mod tests {
         let scp_out: Vec<&AssemblyEntry> = map
             .assemblies
             .iter()
-            .filter(|a| a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter)
+            .filter(|a| {
+                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter
+            })
             .collect();
         assert_eq!(scp_out.len(), 15);
         let all_scp: Vec<(i32, i32)> = scp_in
@@ -1107,7 +1116,12 @@ mod tests {
                         .is_some_and(|n| n.zone == AssemblyZone::OuterCoreMox)
                 })
                 .count();
-            assert!(oc_nbrs >= 1, "outer SCP ({}, {}) not on OC interface", s.q, s.r);
+            assert!(
+                oc_nbrs >= 1,
+                "outer SCP ({}, {}) not on OC interface",
+                s.q,
+                s.r
+            );
         }
     }
 
@@ -1121,12 +1135,16 @@ mod tests {
         let scp_in: Vec<&AssemblyEntry> = map
             .assemblies
             .iter()
-            .filter(|a| a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner)
+            .filter(|a| {
+                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner
+            })
             .collect();
         let scp_out: Vec<&AssemblyEntry> = map
             .assemblies
             .iter()
-            .filter(|a| a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter)
+            .filter(|a| {
+                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter
+            })
             .collect();
         let all_scp: Vec<(i32, i32)> = scp_in
             .iter()
@@ -1242,7 +1260,10 @@ mod tests {
             (208, 168, 0, 3, 225, 291, 122_371)
         );
         let nom_sec = nom.to_sector_120().unwrap().validate().unwrap();
-        assert_eq!((nom_sec.n_ic_mox, nom_sec.n_oc_mox, nom_sec.n_dimep), (70, 56, 0));
+        assert_eq!(
+            (nom_sec.n_ic_mox, nom_sec.n_oc_mox, nom_sec.n_dimep),
+            (70, 56, 0)
+        );
 
         let c1d = CoreMap::superphenix_919_c1d().unwrap();
         let c1d_inv = c1d.validate().unwrap();
@@ -1260,8 +1281,11 @@ mod tests {
         );
 
         let cmp = CoreMap::superphenix_919().unwrap();
-        let cmp_by_qr: BTreeMap<(i32, i32), AssemblyZone> =
-            cmp.assemblies.iter().map(|a| ((a.q, a.r), a.zone)).collect();
+        let cmp_by_qr: BTreeMap<(i32, i32), AssemblyZone> = cmp
+            .assemblies
+            .iter()
+            .map(|a| ((a.q, a.r), a.zone))
+            .collect();
         let c1d_by_qr: BTreeMap<(i32, i32), &AssemblyEntry> =
             c1d.assemblies.iter().map(|a| ((a.q, a.r), a)).collect();
 
@@ -1269,7 +1293,8 @@ mod tests {
             .assemblies
             .iter()
             .filter(|a| {
-                a.zone == AssemblyZone::SteelDiluent && cmp_by_qr[&(a.q, a.r)] == AssemblyZone::InnerCoreMox
+                a.zone == AssemblyZone::SteelDiluent
+                    && cmp_by_qr[&(a.q, a.r)] == AssemblyZone::InnerCoreMox
             })
             .map(|a| (a.q, a.r))
             .collect();

@@ -20,11 +20,11 @@ use super::{
     CmfdMeshCache, CoarseGroupMap, CoarseRestriction, Direction, EigenConfig, EigenSolution,
     EigenTol, FluxVec, GeometryEngine, HostResidentBackend, HostRestrict, Instant, MacroXsField,
     MultiGroupOperator, ResidentBuffers, ResidentCmfdBackend, ResidentProblem, ResidentState,
-    ResidentTables, SolverErr, build_tables, canonicalize_sign, coarse_adaptive_schedule,
-    coarse_solve_state, damping_accepts_convergence, damping_level_next, damping_omega,
-    eisenstat_walker_tol, elapsed_ns, no_progress, node_prolong_ratios, progress_best_cycle,
-    resident_cmfd_unsupported, restart_progress_on_failed_check, validate_cmfd_inputs,
-    wielandt_fallback_solution,
+    ResidentTables, SolverErr, SpatialAgg, build_tables, canonicalize_sign,
+    coarse_adaptive_schedule, coarse_solve_state, damping_accepts_convergence, damping_level_next,
+    damping_omega, eisenstat_walker_tol, elapsed_ns, no_progress, node_prolong_ratios,
+    progress_best_cycle, resident_cmfd_unsupported, restart_progress_on_failed_check,
+    validate_cmfd_inputs, wielandt_fallback_solution,
 };
 
 /// Inner-solve settings of one lane: relative tolerance, upscatter allowed, inner iteration cap.
@@ -314,7 +314,7 @@ fn lane_coarse_half(lane: &mut Lane<'_>, cmfd_cfg: &CmfdConfig, tol: &EigenTol) 
     let omega = damping_omega(st.omega_level);
     if node_prolong_ratios(
         &p.cache.cell_volumes,
-        agg.block(),
+        agg.spatial_agg(),
         agg.node_fluxes(),
         cmfd_cfg,
         omega,
@@ -367,7 +367,7 @@ fn build_lanes<'a>(
             mesh,
             cache,
             group_map.n_coarse,
-            cmfd_cfg.spatial_block.max(1),
+            SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
             cmfd_cfg.coarse_gmres_restart,
         )?;
         let bufs = ResidentBuffers {

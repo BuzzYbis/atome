@@ -33,7 +33,7 @@ prune_gpu_slot() {
         ;;
       m8a_bench/m8a_summary.csv|m8a_bench/m8a_zoom_assemblies.csv|m8a_bench/m8a_hot_sa_subchannels.svg|m8a_bench/m8a_mixing_comparison.svg)
         ;;
-      m8c_bench/*.csv|m8c_bench/*.svg)
+      m8c_bench/*.csv|m8c_bench/*.svg|m9_bench/*.csv|m9_bench/*.svg)
         ;;
       *)
         rm -f "${f}"

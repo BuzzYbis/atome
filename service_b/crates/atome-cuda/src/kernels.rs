@@ -139,10 +139,14 @@ pub struct GpuKernelLibrary {
     pub cmfd_scale_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: multiplicative node prolongation.
     pub cmfd_prolong_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: variable-partition (`C33`) multiplicative node prolongation.
+    pub cmfd_prolong_var_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: per-cell `1G` energy collapse.
     pub cmfd_collapse_cells_1g_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: per-node aggregation of collapsed cells.
     pub cmfd_aggregate_nodes_1g_f64: cudarc::driver::CudaFunction,
+    /// Resident CMFD: variable-partition (`C33`) per-node aggregation of collapsed cells.
+    pub cmfd_aggregate_nodes_1g_var_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: coarse-face currents.
     pub cmfd_restrict_faces_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: `(a.a, a.b, b.b)` block partials.
@@ -297,8 +301,10 @@ impl GpuKernelLibrary {
             cmfd_scale_copy_f64: load_fn(&m_res, "cmfd_scale_copy_f64")?,
             cmfd_scale_f64: load_fn(&m_res, "cmfd_scale_f64")?,
             cmfd_prolong_f64: load_fn(&m_res, "cmfd_prolong_f64")?,
+            cmfd_prolong_var_f64: load_fn(&m_res, "cmfd_prolong_var_f64")?,
             cmfd_collapse_cells_1g_f64: load_fn(&m_res, "cmfd_collapse_cells_1g_f64")?,
             cmfd_aggregate_nodes_1g_f64: load_fn(&m_res, "cmfd_aggregate_nodes_1g_f64")?,
+            cmfd_aggregate_nodes_1g_var_f64: load_fn(&m_res, "cmfd_aggregate_nodes_1g_var_f64")?,
             cmfd_restrict_faces_f64: load_fn(&m_res, "cmfd_restrict_faces_f64")?,
             cmfd_dot3_partials_f64: load_fn(&m_res, "cmfd_dot3_partials_f64")?,
             cmfd_delta_partials_f64: load_fn(&m_res, "cmfd_delta_partials_f64")?,

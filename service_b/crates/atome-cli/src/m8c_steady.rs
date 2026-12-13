@@ -125,6 +125,10 @@ fn add_row(sigma: &mut [f64], row: Option<usize>, g: usize, delta: &[f64]) {
 }
 
 /// Applies the per-group multipliers `mult` of reaction `mt` to `nd` (see the module docs).
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "dispatches capture/fission vs n2n NJOY GROUPR closure edits per MT number"
+)]
 fn apply_edit(nd: &mut NuclideData, rows: &RxRows, g: usize, mt: u32, mult: &[f64]) {
     let m = |k: usize| mult.get(k).copied().unwrap_or(1.0);
     match mt {

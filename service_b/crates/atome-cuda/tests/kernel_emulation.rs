@@ -33,14 +33,17 @@ use atome_cuda::{BlockRule, CMFD_RESIDENT_KERNEL_SRC, KERNEL_SIGS, ParamKind, SP
 use atome_data::{CsrMatrixF64, EigenTol, MacroXsField, SolverErr};
 use atome_kernel::cast::{usize_to_f64, usize_to_u32};
 use atome_mesh::{
-    BoundaryCond, Hex2dMesh, HexSubdivision, HexZMesh, hex_ring_coords, hex_sector120_coords,
+    BoundaryCond, CutoutKind, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh,
+    PinCutoutHex2dMesh, PinCutoutHexZMesh, hex_ring_coords, hex_sector120_coords,
 };
 use atome_neutronics::{
     CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSlot,
     CoarseSystem, EigenConfig, EigenSolverKind, FvmNeutronicsSolver, HostCoarseLinAlg,
     HostResidentBackend, HostRestrict, MultiGroupOperator, NeutronicsOperator, PrecondKind,
-    ResidentCmfdBackend, ResidentTables, TransportMode, blocked_dot3, coarse_reduce_grid,
-    solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_resident,
+    ResidentCmfdBackend, ResidentTables, SpatialPartition, TransportMode, blocked_dot3,
+    coarse_reduce_grid, solve_adjoint_cmfd_resident, solve_adjoint_cmfd_resident_partitioned,
+    solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_resident,
+    solve_eigenvalue_cmfd_resident_partitioned,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1092,6 +1095,8 @@ struct Tables {
     bnd_owner: Vec<i32>,
     bnd_area: Vec<f64>,
     bnd_h: Vec<f64>,
+    node_indptr: Vec<i32>,
+    cell_to_node: Vec<i32>,
 }
 
 impl Tables {
@@ -1122,6 +1127,8 @@ impl Tables {
             bnd_owner: i(&t.bnd_owner),
             bnd_area: t.bnd_area.clone(),
             bnd_h: t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect(),
+            node_indptr: i(&t.node_indptr),
+            cell_to_node: i(&t.cell_to_node),
         }
     }
 }
@@ -1256,6 +1263,9 @@ fn check_captured(emu: &Emu, label: &str, op: &MultiGroupOperator, cap: &Capture
         let b_own = sc.i32s(emu, &t.cif_owner);
         let b_nei = sc.i32s(emu, &t.cif_neighbor);
         let b_bown = sc.i32s(emu, &t.bnd_owner);
+        let var_part = !t.node_indptr.is_empty();
+        let b_node_ptr = sc.i32s(emu, &t.node_indptr);
+        let b_c2n = sc.i32s(emu, &t.cell_to_node);
         let cell_out = sc.zeros(6 * nc);
         let node_out = sc.zeros(7 * nn);
         let j0 = sc.zeros(n_cif + n_bnd);
@@ -1278,22 +1288,41 @@ fn check_captured(emu: &Emu, label: &str, op: &MultiGroupOperator, cap: &Capture
                 Arg::B(cell_out),
             ],
         );
-        sc.launch(
-            "cmfd_aggregate_nodes_1g_f64",
-            grid(nn),
-            256,
-            &[
-                Arg::I(nni),
-                Arg::I(i32_of(t.block)),
-                Arg::I(nci),
-                Arg::D(t.flux_floor),
-                Arg::B(b_vol),
-                Arg::B(b_nvol),
-                Arg::B(b_chi),
-                Arg::B(cell_out),
-                Arg::B(node_out),
-            ],
-        );
+        if var_part {
+            sc.launch(
+                "cmfd_aggregate_nodes_1g_var_f64",
+                grid(nn),
+                256,
+                &[
+                    Arg::I(nni),
+                    Arg::I(nci),
+                    Arg::D(t.flux_floor),
+                    Arg::B(b_node_ptr),
+                    Arg::B(b_vol),
+                    Arg::B(b_nvol),
+                    Arg::B(b_chi),
+                    Arg::B(cell_out),
+                    Arg::B(node_out),
+                ],
+            );
+        } else {
+            sc.launch(
+                "cmfd_aggregate_nodes_1g_f64",
+                grid(nn),
+                256,
+                &[
+                    Arg::I(nni),
+                    Arg::I(i32_of(t.block)),
+                    Arg::I(nci),
+                    Arg::D(t.flux_floor),
+                    Arg::B(b_vol),
+                    Arg::B(b_nvol),
+                    Arg::B(b_chi),
+                    Arg::B(cell_out),
+                    Arg::B(node_out),
+                ],
+            );
+        }
         sc.launch(
             "cmfd_restrict_faces_f64",
             grid(n_cif + n_bnd),
@@ -1343,19 +1372,35 @@ fn check_captured(emu: &Emu, label: &str, op: &MultiGroupOperator, cap: &Capture
             .collect();
         let b_ratio = sc.f64s(emu, &ratio);
         let pw = sc.zeros(total);
-        sc.launch(
-            "cmfd_prolong_f64",
-            grid(nc * ng),
-            256,
-            &[
-                Arg::I(nci),
-                Arg::I(ngi),
-                Arg::I(i32_of(t.block)),
-                Arg::B(b_ratio),
-                Arg::B(b_phi),
-                Arg::B(pw),
-            ],
-        );
+        if var_part {
+            sc.launch(
+                "cmfd_prolong_var_f64",
+                grid(nc * ng),
+                256,
+                &[
+                    Arg::I(nci),
+                    Arg::I(ngi),
+                    Arg::B(b_c2n),
+                    Arg::B(b_ratio),
+                    Arg::B(b_phi),
+                    Arg::B(pw),
+                ],
+            );
+        } else {
+            sc.launch(
+                "cmfd_prolong_f64",
+                grid(nc * ng),
+                256,
+                &[
+                    Arg::I(nci),
+                    Arg::I(ngi),
+                    Arg::I(i32_of(t.block)),
+                    Arg::B(b_ratio),
+                    Arg::B(b_phi),
+                    Arg::B(pw),
+                ],
+            );
+        }
         sc.dump(emu, "prolong", pw);
         let flat = sc.zeros(total);
         sc.launch(
@@ -1400,7 +1445,12 @@ fn check_captured(emu: &Emu, label: &str, op: &MultiGroupOperator, cap: &Capture
         for g in 0..ng {
             for i in 0..nc {
                 let off = 2 * (g * nc + i);
-                let r = ratio[i / t.block];
+                let a = if var_part {
+                    usize::try_from(t.cell_to_node[i]).unwrap()
+                } else {
+                    i / t.block
+                };
+                let r = ratio[a];
                 p_cpu[off] = phi[off] * r;
                 p_cpu[off + 1] = phi[off + 1] * r;
             }
@@ -1499,8 +1549,10 @@ fn emulation_covers_every_resident_kernel() {
         "cmfd_scale_copy_f64",
         "cmfd_scale_f64",
         "cmfd_prolong_f64",
+        "cmfd_prolong_var_f64",
         "cmfd_collapse_cells_1g_f64",
         "cmfd_aggregate_nodes_1g_f64",
+        "cmfd_aggregate_nodes_1g_var_f64",
         "cmfd_restrict_faces_f64",
         "cmfd_dot3_partials_f64",
         "cmfd_delta_partials_f64",
@@ -2313,4 +2365,101 @@ fn emulated_lane_batched_group_setup_matches_single_lanes_bitwise() {
     eprintln!(
         "[emu] lane-batched group set-up ({lanes} lanes, one disabled): bit-identical to the single lanes"
     );
+}
+
+#[test]
+fn emulate_var_partition_cmfd_bit_exact() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    let coords = hex_ring_coords(1);
+    let center_sa = coords.iter().position(|c| c.q == 0 && c.r == 0).unwrap();
+    let hex_regs: Vec<usize> = coords
+        .iter()
+        .enumerate()
+        .map(|(i, _)| usize::from(i == center_sa))
+        .collect();
+    let cutouts = vec![
+        (center_sa, CutoutKind::Scp31),
+        (0_usize, CutoutKind::Mox271),
+    ];
+    let base = PinCutoutHex2dMesh::new(
+        &coords,
+        &hex_regs,
+        17.90,
+        HexSubdivision::Tri(1),
+        &cutouts,
+        None,
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    let nz = 3_usize;
+    let z: Vec<f64> = (0..=nz).map(|k| 100.0 * usize_to_f64(k) / 3.0).collect();
+    let mut reg_3d = Vec::with_capacity(nz * base.num_cells());
+    for iz in 0..nz {
+        if iz == 0 || iz + 1 == nz {
+            reg_3d.extend(std::iter::repeat_n(2_usize, base.num_cells()));
+        } else {
+            reg_3d.extend_from_slice(base.cell_regions());
+        }
+    }
+    let mesh = PinCutoutHexZMesh::new(
+        base,
+        z,
+        Some(reg_3d.clone()),
+        BoundaryCond::Albedo(vec![0.0; 2]),
+    )
+    .unwrap();
+    let (_, indptr) = mesh.sa_assembly_partition_3d().unwrap();
+    let partition = SpatialPartition::try_new(mesh.num_cells(), indptr).unwrap();
+    let xs = build_xs(&reg_3d, 2);
+    let op = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg())
+        .assemble_system(&mesh, &xs)
+        .unwrap();
+    let cfg = CmfdConfig::default();
+
+    let cap_fwd = RefCell::new(Capture::default());
+    let fwd = solve_eigenvalue_cmfd_resident_partitioned(
+        &mesh,
+        &xs,
+        &op,
+        &eigen_cfg(),
+        &cfg,
+        &tol(),
+        None,
+        &partition,
+        |t| {
+            cap_fwd.borrow_mut().tables = Some(Tables::from(t));
+            Ok(Tap {
+                inner: HostResidentBackend::new(&op, t),
+                n: op.total_dof(),
+                cap: &cap_fwd,
+            })
+        },
+    )
+    .unwrap();
+    check_captured(emu, "m9_var_part_fwd", &op, &cap_fwd.borrow());
+
+    let cap_adj = RefCell::new(Capture::default());
+    let _adj = solve_adjoint_cmfd_resident_partitioned(
+        &mesh,
+        &xs,
+        &op,
+        &eigen_cfg(),
+        &cfg,
+        &tol(),
+        Some(fwd.solution.keff),
+        None,
+        &partition,
+        |t| {
+            cap_adj.borrow_mut().tables = Some(Tables::from(t));
+            Ok(Tap {
+                inner: HostResidentBackend::new(&op, t),
+                n: op.total_dof(),
+                cap: &cap_adj,
+            })
+        },
+    )
+    .unwrap();
+    check_captured(emu, "m9_var_part_adj", &op, &cap_adj.borrow());
 }

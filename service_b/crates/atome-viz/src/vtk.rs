@@ -49,8 +49,12 @@ pub enum VtkCellType {
     Polygon = 7,
     /// VTK linear quadrilateral (`code = 9`).
     Quad = 9,
+    /// VTK 8-node hexahedron (`code = 12`).
+    Hexahedron = 12,
     /// VTK 6-node triangular prism / wedge (`code = 13`).
     Wedge = 13,
+    /// VTK 10-node pentagonal prism (`code = 15`).
+    PentagonalPrism = 15,
     /// VTK 12-node hexagonal prism (`code = 16`).
     HexagonalPrism = 16,
 }
@@ -63,7 +67,9 @@ impl VtkCellType {
             Self::Triangle => 5,
             Self::Polygon => 7,
             Self::Quad => 9,
+            Self::Hexahedron => 12,
             Self::Wedge => 13,
+            Self::PentagonalPrism => 15,
             Self::HexagonalPrism => 16,
         }
     }
@@ -77,7 +83,9 @@ impl VtkCellType {
             5 => Ok(Self::Triangle),
             7 => Ok(Self::Polygon),
             9 => Ok(Self::Quad),
+            12 => Ok(Self::Hexahedron),
             13 => Ok(Self::Wedge),
+            15 => Ok(Self::PentagonalPrism),
             16 => Ok(Self::HexagonalPrism),
             other => Err(VizError::InvalidData(format!(
                 "unsupported VTK cell type code {other}"
@@ -171,7 +179,9 @@ fn validate_vtu_inputs(
             VtkCellType::Triangle => n_verts == 3,
             VtkCellType::Polygon => n_verts >= 3,
             VtkCellType::Quad => n_verts == 4,
+            VtkCellType::Hexahedron => n_verts == 8,
             VtkCellType::Wedge => n_verts == 6,
+            VtkCellType::PentagonalPrism => n_verts == 10,
             VtkCellType::HexagonalPrism => n_verts == 12,
         };
         if !arity_ok {

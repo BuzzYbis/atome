@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_cutout_decode_local_cell": { "prover": "alt-ergo", "time": 0.127 }
+    }
+  }
+}

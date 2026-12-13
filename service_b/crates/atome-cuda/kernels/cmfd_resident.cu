@@ -115,6 +115,31 @@ extern "C" __global__ void cmfd_prolong_f64(
 }
 
 /*@
+  context_everywhere n_cells >= 0 && n_groups >= 0;
+  context \pointer(cell_to_node, n_cells, read) && \pointer(src, 2 * n_cells * n_groups, read)
+       && \pointer(dst, 2 * n_cells * n_groups, write);
+  ensures thread idx writes only dst[2 idx] and dst[2 idx + 1];
+@*/
+// Variable-partition prolongation (C33): node ratio indexed via cell_to_node[i].
+extern "C" __global__ void cmfd_prolong_var_f64(
+    int n_cells,
+    int n_groups,
+    const int* __restrict__ cell_to_node,
+    const double* __restrict__ ratio,
+    const double* __restrict__ src,
+    double* __restrict__ dst) {
+    long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    long long total = static_cast<long long>(n_cells) * n_groups;
+    if (idx >= total) {
+        return;
+    }
+    long long i = idx % n_cells;
+    double r = ratio[cell_to_node[i]];
+    dst[2 * idx] = src[2 * idx] * r;
+    dst[2 * idx + 1] = src[2 * idx + 1] * r;
+}
+
+/*@
   context_everywhere n_cells >= 0 && n_groups >= 1;
   context \pointer(x, 2 * n_cells * n_groups, read) && \pointer(cell_out, 6 * n_cells, write);
   ensures thread i writes only cell_out[k n_cells + i], k < 6;
@@ -256,6 +281,66 @@ extern "C" __global__ void cmfd_aggregate_nodes_1g_f64(
     double den = 0.0;
     for (int k = 0; k < block; ++k) {
         long long i = first + k;
+        double f_i = cell_out[5 * nc + i] * cell_out[nc + i];
+        double wi = (fiss > 0.0) ? cell_volumes[i] * f_i : cell_volumes[i];
+        num += wi * chi_cell[i];
+        den += wi;
+    }
+    node_out[6 * nn + a] = (den > 0.0) ? num / den : chi_cell[first];
+}
+
+/*@
+  context_everywhere n_nodes >= 0 && n_cells >= 0;
+  context \pointer(node_indptr, n_nodes + 1, read) && \pointer(cell_out, 6 * n_cells, read)
+       && \pointer(node_out, 7 * n_nodes, write);
+  ensures thread a writes only node_out[k n_nodes + a], k < 7;
+@*/
+// Variable-partition node aggregation of collapsed cells node_indptr[a] .. node_indptr[a + 1] (C33).
+extern "C" __global__ void cmfd_aggregate_nodes_1g_var_f64(
+    int n_nodes,
+    int n_cells,
+    double flux_floor,
+    const int* __restrict__ node_indptr,
+    const double* __restrict__ cell_volumes,
+    const double* __restrict__ node_volumes,
+    const double* __restrict__ chi_cell,
+    const double* __restrict__ cell_out,
+    double* __restrict__ node_out) {
+    long long a = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (a >= n_nodes) {
+        return;
+    }
+    long long nc = n_cells;
+    long long nn = n_nodes;
+    int first = node_indptr[a];
+    int end = node_indptr[a + 1];
+    double s_raw = 0.0;
+    double w = 0.0;
+    double s_r = 0.0;
+    double s_bz = 0.0;
+    double s_d = 0.0;
+    double s_f = 0.0;
+    for (int i = first; i < end; ++i) {
+        double v = cell_volumes[i];
+        double wi = v * cell_out[nc + i];
+        s_raw += v * cell_out[i];
+        w += wi;
+        s_r += wi * cell_out[2 * nc + i];
+        s_bz += wi * cell_out[3 * nc + i];
+        s_d += wi * cell_out[4 * nc + i];
+        s_f += wi * cell_out[5 * nc + i];
+    }
+    double raw = s_raw / node_volumes[a];
+    node_out[a] = raw;
+    node_out[nn + a] = (raw > flux_floor) ? raw : flux_floor;
+    node_out[2 * nn + a] = s_r / w;
+    node_out[3 * nn + a] = s_bz / w;
+    node_out[4 * nn + a] = s_d / w;
+    node_out[5 * nn + a] = s_f / w;
+    double fiss = s_f;
+    double num = 0.0;
+    double den = 0.0;
+    for (int i = first; i < end; ++i) {
         double f_i = cell_out[5 * nc + i] * cell_out[nc + i];
         double wi = (fiss > 0.0) ? cell_volumes[i] * f_i : cell_volumes[i];
         num += wi * chi_cell[i];

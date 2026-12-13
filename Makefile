@@ -125,7 +125,7 @@ endif
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify \
 	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-bench report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run colab-jeff33 \
 	docs-lint docs m0-m1-verify inspect-bundle verify-2g-kinf \
-	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos uq-ensemble uq-ensemble-gpu m8c-bench m8c-bench-gpu m8c-replot \
+	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos uq-ensemble uq-ensemble-gpu m8c-bench m8c-bench-gpu m8c-replot m9-bench m9-bench-gpu \
 	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
 	report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
@@ -259,6 +259,14 @@ uq-ensemble-gpu: ## M8c ensemble on CUDA into $(OUT_DIR)/uq_$(UQ_MODE)_$(UQ_BACK
 
 M8C_STAGES ?= scurve,steady,transient
 M8C_LANES ?= 32
+M9_CLUSTER ?= both
+
+m9-bench: core-map ## Run M9 Tier 3 local explicit pin-mesh cutout benchmark into $(OUT_DIR)/m9_bench (M9_CLUSTER=ring4-scp-7sa|outer-scp-dimep-7sa|both)
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m9-bench "$(ABS_OUT_DIR)/m9_bench" --cluster $(M9_CLUSTER) --backend cpu $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+
+m9-bench-gpu: core-map ## Run M9 Tier 3 local explicit pin-mesh cutout benchmark on CUDA into $(OUT_DIR)/m9_bench
+	mkdir -p "$(ABS_PTX_CACHE_DIR)"
+	cd "$(SERVICE_B_DIR)" && ATOME_PTX_CACHE_DIR="$(ABS_PTX_CACHE_DIR)" $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m9-bench "$(ABS_OUT_DIR)/m9_bench" --cluster $(M9_CLUSTER) --backend gpu --device "$(GPU_DEVICE)" $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
 m8c-bench: ## M8c showcases on the CPU into $(OUT_DIR)/m8c_bench (M8C_STAGES=scurve,steady,transient; PRECISION=fast for a quick run; optional BUNDLE)
 	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m8c-bench "$(ABS_OUT_DIR)/m8c_bench" --backend cpu --stages $(M8C_STAGES) --lanes $(M8C_LANES) $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)

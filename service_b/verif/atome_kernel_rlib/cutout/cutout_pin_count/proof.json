@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_cutout_pin_count": { "prover": "z3", "time": 0.023 } }
+  }
+}

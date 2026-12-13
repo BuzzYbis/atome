@@ -16,7 +16,8 @@ use atome_neutronics::EigenSolverKind;
 use atome_neutronics::{
     Block2x2Precond, CmfdConfig, CmfdEigenSolution, EigenConfig, EigenSolution,
     FvmNeutronicsSolver, MultiGroupOperator, NeutronicsOperator, NodalEigenSolution, PrecondKind,
-    TransportMode, TrigonalNemSolver, solve_adjoint_cmfd, solve_eigenvalue_cmfd,
+    SpatialPartition, TransportMode, TrigonalNemSolver, solve_adjoint_cmfd,
+    solve_adjoint_cmfd_partitioned, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_partitioned,
     solve_sp3_pcg_precond,
 };
 use atome_viz::telemetry::write_run_metadata_csv;
@@ -498,6 +499,54 @@ impl ComputeBackend {
             .map_err(|e| format!("cpu eigen cmfd: {e:?}"))
     }
 
+    /// Solves multi-group forward eigenvalue via variable-partition `1G-odCMFD` (`C33`) on CPU or GPU.
+    ///
+    /// # Errors
+    /// Returns an error string if CMFD fails to converge or CUDA dispatch fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors solve_eigenvalue_cmfd_partitioned across CPU/CUDA backends"
+    )]
+    pub(crate) fn solve_eigen_cmfd_partitioned(
+        &mut self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        eigen_cfg: &EigenConfig,
+        cmfd_cfg: &CmfdConfig,
+        tol: &EigenTol,
+        guess: Option<(&FluxVec, f64)>,
+        partition: &SpatialPartition,
+    ) -> Result<CmfdEigenSolution, String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            let t0 = Instant::now();
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let (sol, bytes) = sp3
+                .solve_eigen_cmfd_partitioned_gpu_cached(
+                    mesh,
+                    xs,
+                    op,
+                    eigen_cfg,
+                    cmfd_cfg,
+                    tol,
+                    guess,
+                    partition,
+                    &mut ctx.sp3_cache,
+                )
+                .map_err(|e| format!("gpu eigen cmfd partitioned: {e:?}"))?;
+            let stats = ctx.sp3_cache.last_resident_stats();
+            record_gpu_eigen(&sol, t0.elapsed(), stats);
+            if let Some(st) = stats {
+                ctx.record_kernel_traffic(st.device_bytes, st.sweep_ns);
+            }
+            ctx.record_bytes(bytes);
+            return Ok(sol);
+        }
+        solve_eigenvalue_cmfd_partitioned(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, partition)
+            .map_err(|e| format!("cpu eigen cmfd partitioned: {e:?}"))
+    }
+
     /// Solves the Level-2 nodal (`TrigonalNemSolver`) forward eigenproblem from an optional warm
     /// start. On CUDA, meshes of at least `NEM_DEVICE_COARSE_MIN_CELLS` cells solve the NLI cycles'
     /// cell-level 1G CMFD eigenproblems on the device (`GpuCoarseEigen`; `ATOME_GPU_COARSE=0`
@@ -656,6 +705,58 @@ impl ComputeBackend {
         }
         solve_adjoint_cmfd(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess)
             .map_err(|e| format!("cpu adjoint cmfd: {e:?}"))
+    }
+
+    /// Solves multi-group discrete adjoint eigenvalue via variable-partition `1G-odCMFD` (`C33`) on CPU or GPU.
+    ///
+    /// # Errors
+    /// Returns an error string if CMFD adjoint fails to converge or CUDA dispatch fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors solve_adjoint_cmfd_partitioned across CPU/CUDA backends"
+    )]
+    pub(crate) fn solve_adjoint_cmfd_partitioned(
+        &mut self,
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        op: &MultiGroupOperator,
+        eigen_cfg: &EigenConfig,
+        cmfd_cfg: &CmfdConfig,
+        tol: &EigenTol,
+        keff_fwd: Option<f64>,
+        guess: Option<(&FluxVec, f64)>,
+        partition: &SpatialPartition,
+    ) -> Result<CmfdEigenSolution, String> {
+        #[cfg(feature = "cuda")]
+        if let Self::Cuda(ctx) = self {
+            let t0 = Instant::now();
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            let (sol, bytes) = sp3
+                .solve_adjoint_cmfd_partitioned_gpu_cached(
+                    mesh,
+                    xs,
+                    op,
+                    eigen_cfg,
+                    cmfd_cfg,
+                    tol,
+                    keff_fwd,
+                    guess,
+                    partition,
+                    &mut ctx.sp3_cache,
+                )
+                .map_err(|e| format!("gpu adjoint cmfd partitioned: {e:?}"))?;
+            let stats = ctx.sp3_cache.last_resident_stats();
+            record_gpu_eigen(&sol, t0.elapsed(), stats);
+            if let Some(st) = stats {
+                ctx.record_kernel_traffic(st.device_bytes, st.sweep_ns);
+            }
+            ctx.record_bytes(bytes);
+            return Ok(sol);
+        }
+        solve_adjoint_cmfd_partitioned(
+            mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, partition,
+        )
+        .map_err(|e| format!("cpu adjoint cmfd partitioned: {e:?}"))
     }
 
     /// Solves discrete adjoint criticality on `op`, automatically upgrading to `1G-odCMFD` on CUDA

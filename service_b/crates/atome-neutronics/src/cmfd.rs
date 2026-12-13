@@ -99,6 +99,74 @@ impl Default for CmfdConfig {
     }
 }
 
+/// Variable-size contiguous cell-to-node spatial partition (`C33`) for `1G-odCMFD` on hybrid
+/// meshes (e.g. `PinCutoutHexZMesh` grouping homogenized and cutout assemblies into `919 x N_z`
+/// assembly-level coarse nodes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpatialPartition {
+    n_cells: usize,
+    n_nodes: usize,
+    node_indptr: Vec<usize>,
+    cell_to_node: Vec<usize>,
+}
+
+impl SpatialPartition {
+    /// Builds and validates a `C33` CSR node partition covering `0..n_cells`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if `node_indptr` violates strict monotonicity, empty
+    /// nodes, or `n_cells` endpoint matching.
+    pub fn try_new(n_cells: usize, node_indptr: Vec<usize>) -> Result<Self, SolverErr> {
+        let n_nodes = node_indptr.len().saturating_sub(1);
+        if !atome_kernel::aggregate::validate_node_indptr(n_cells, n_nodes, &node_indptr) {
+            return Err(SolverErr::InvalidInput(format!(
+                "SpatialPartition failed Creusot C33 validate_node_indptr (n_cells={n_cells}, n_nodes={n_nodes})"
+            )));
+        }
+        let mut cell_to_node = vec![0_usize; n_cells];
+        if !atome_kernel::aggregate::build_cell_to_node(
+            n_cells,
+            n_nodes,
+            &node_indptr,
+            &mut cell_to_node,
+        ) {
+            return Err(SolverErr::InvalidInput(
+                "SpatialPartition failed Creusot C33 build_cell_to_node".to_string(),
+            ));
+        }
+        Ok(Self {
+            n_cells,
+            n_nodes,
+            node_indptr,
+            cell_to_node,
+        })
+    }
+
+    /// Fine cell count `n_cells`.
+    #[must_use]
+    pub fn n_cells(&self) -> usize {
+        self.n_cells
+    }
+
+    /// Coarse node count `n_nodes`.
+    #[must_use]
+    pub fn n_nodes(&self) -> usize {
+        self.n_nodes
+    }
+
+    /// Strictly ascending CSR offsets (`len == n_nodes + 1`, `node_indptr[n_nodes] == n_cells`).
+    #[must_use]
+    pub fn node_indptr(&self) -> &[usize] {
+        &self.node_indptr
+    }
+
+    /// Owning coarse node `a < n_nodes` for each fine cell `0..n_cells`.
+    #[must_use]
+    pub fn cell_to_node(&self) -> &[usize] {
+        &self.cell_to_node
+    }
+}
+
 /// Output of a CMFD-accelerated multi-group eigenvalue solve.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CmfdEigenSolution {
@@ -4100,7 +4168,72 @@ pub fn solve_eigenvalue_cmfd_with_sweeper(
         dir: Direction::Forward,
         keff_fwd: None,
     };
-    solve_cmfd_impl(&problem, eigen_cfg, cmfd_cfg, tol, guess, sweeper)
+    solve_cmfd_impl(&problem, eigen_cfg, cmfd_cfg, tol, guess, None, sweeper)
+}
+
+/// Solves the multi-group `SP3` or `P1` forward eigenvalue problem with `1G`/`2G` `odCMFD` over
+/// an explicit [`SpatialPartition`] (`C33`, e.g. assembly-level coarse nodes on
+/// [`atome_mesh::PinCutoutHexZMesh`]).
+///
+/// # Errors
+/// Returns [`SolverErr`] if inputs fail validation, partition mismatches `op.n_cells`, or solve
+/// does not converge.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors solve_eigenvalue_cmfd with a C33 SpatialPartition"
+)]
+pub fn solve_eigenvalue_cmfd_partitioned(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    guess: Option<(&FluxVec, f64)>,
+    partition: &SpatialPartition,
+) -> Result<CmfdEigenSolution, SolverErr> {
+    let mut cpu = CpuFineGroupSweeper::new();
+    solve_eigenvalue_cmfd_partitioned_with_sweeper(
+        mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, partition, &mut cpu,
+    )
+}
+
+/// Solves the multi-group `SP3` or `P1` forward eigenvalue problem with `odCMFD` over a `C33`
+/// [`SpatialPartition`] using a pluggable [`FineGroupSweeper`].
+///
+/// # Errors
+/// Returns [`SolverErr`] if inputs fail validation or convergence is not achieved.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors solve_eigenvalue_cmfd_with_sweeper with a C33 SpatialPartition"
+)]
+pub fn solve_eigenvalue_cmfd_partitioned_with_sweeper(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    guess: Option<(&FluxVec, f64)>,
+    partition: &SpatialPartition,
+    sweeper: &mut dyn FineGroupSweeper,
+) -> Result<CmfdEigenSolution, SolverErr> {
+    let problem = CmfdProblem {
+        mesh,
+        xs,
+        op,
+        dir: Direction::Forward,
+        keff_fwd: None,
+    };
+    solve_cmfd_impl(
+        &problem,
+        eigen_cfg,
+        cmfd_cfg,
+        tol,
+        guess,
+        Some(partition),
+        sweeper,
+    )
 }
 
 /// Solves the discrete algebraic adjoint `M^T phi* = (1/k) F^T phi*` with the same `odCMFD`
@@ -4155,6 +4288,88 @@ pub fn solve_adjoint_cmfd_with_sweeper(
     guess: Option<(&FluxVec, f64)>,
     sweeper: &mut dyn FineGroupSweeper,
 ) -> Result<CmfdEigenSolution, SolverErr> {
+    solve_adjoint_cmfd_inner(
+        mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, None, sweeper,
+    )
+}
+
+/// Solves the discrete algebraic adjoint `M^T phi* = (1/k) F^T phi*` using `odCMFD` over a `C33`
+/// [`SpatialPartition`].
+///
+/// # Errors
+/// Returns [`SolverErr`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors solve_adjoint_cmfd with a C33 SpatialPartition"
+)]
+pub fn solve_adjoint_cmfd_partitioned(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    keff_fwd: Option<f64>,
+    guess: Option<(&FluxVec, f64)>,
+    partition: &SpatialPartition,
+) -> Result<CmfdEigenSolution, SolverErr> {
+    let mut cpu = CpuFineGroupSweeper::new();
+    solve_adjoint_cmfd_partitioned_with_sweeper(
+        mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, partition, &mut cpu,
+    )
+}
+
+/// Solves the discrete algebraic adjoint using `odCMFD` over a `C33` [`SpatialPartition`] with
+/// a pluggable [`FineGroupSweeper`].
+///
+/// # Errors
+/// Returns [`SolverErr`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors solve_adjoint_cmfd_with_sweeper with a C33 SpatialPartition"
+)]
+pub fn solve_adjoint_cmfd_partitioned_with_sweeper(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    keff_fwd: Option<f64>,
+    guess: Option<(&FluxVec, f64)>,
+    partition: &SpatialPartition,
+    sweeper: &mut dyn FineGroupSweeper,
+) -> Result<CmfdEigenSolution, SolverErr> {
+    solve_adjoint_cmfd_inner(
+        mesh,
+        xs,
+        op,
+        eigen_cfg,
+        cmfd_cfg,
+        tol,
+        keff_fwd,
+        guess,
+        Some(partition),
+        sweeper,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared adjoint CMFD driver supporting optional C33 SpatialPartition"
+)]
+fn solve_adjoint_cmfd_inner(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    op: &MultiGroupOperator,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    keff_fwd: Option<f64>,
+    guess: Option<(&FluxVec, f64)>,
+    partition: Option<&SpatialPartition>,
+    sweeper: &mut dyn FineGroupSweeper,
+) -> Result<CmfdEigenSolution, SolverErr> {
     validate_eigen_tol(tol)?;
     let eff_tol = EigenTol {
         k_tol: tol.k_tol.min(1.0e-9),
@@ -4181,7 +4396,9 @@ pub fn solve_adjoint_cmfd_with_sweeper(
         dir: Direction::Adjoint,
         keff_fwd,
     };
-    let sol = solve_cmfd_impl(&problem, eigen_cfg, cmfd_cfg, &eff_tol, guess, sweeper)?;
+    let sol = solve_cmfd_impl(
+        &problem, eigen_cfg, cmfd_cfg, &eff_tol, guess, partition, sweeper,
+    )?;
     let k_gate = (tol.k_tol * 10.0).min(1.0e-7);
     if let Some(kf) = keff_fwd
         && (sol.solution.keff - kf).abs() >= k_gate
@@ -4210,6 +4427,7 @@ fn solve_cmfd_impl(
     cmfd_cfg: &CmfdConfig,
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
+    partition: Option<&SpatialPartition>,
     sweeper: &mut dyn FineGroupSweeper,
 ) -> Result<CmfdEigenSolution, SolverErr> {
     let &CmfdProblem {
@@ -4228,12 +4446,20 @@ fn solve_cmfd_impl(
         group_map.n_coarse,
         cmfd_cfg.coarse_gmres_restart,
     );
-    if cmfd_cfg.spatial_block > 1 {
+    if let Some(part) = partition {
         ws.agg = Some(agg::AggState::build(
             mesh,
             &cache,
             group_map.n_coarse,
-            cmfd_cfg.spatial_block,
+            agg::SpatialAgg::from_partition(part.clone(), cache.n_cells)?,
+            cmfd_cfg.coarse_gmres_restart,
+        )?);
+    } else if cmfd_cfg.spatial_block > 1 {
+        ws.agg = Some(agg::AggState::build(
+            mesh,
+            &cache,
+            group_map.n_coarse,
+            agg::SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block)?,
             cmfd_cfg.coarse_gmres_restart,
         )?);
     }

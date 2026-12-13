@@ -22,9 +22,9 @@ use rayon::prelude::*;
 
 use super::{
     BoundaryFaceSlot, CellCollapseBuffers, CmfdConfig, CmfdMeshCache, CoarseGroupMap, CoarseOpView,
-    CoarseSolveWorkspace, CoarseWithin, InteriorFaceSlot, assemble_coarse_group_within_into,
-    compute_boundary_aj, compute_interior_aj, find_csr_slot, prolong_multiplicative,
-    solve_coarse_eigenvalue_ws,
+    CoarseSolveWorkspace, CoarseWithin, InteriorFaceSlot, SpatialPartition,
+    assemble_coarse_group_within_into, compute_boundary_aj, compute_interior_aj, find_csr_slot,
+    prolong_multiplicative, solve_coarse_eigenvalue_ws,
 };
 use crate::coarse_krylov::{CsrPattern, SlabIluPlan};
 use crate::eigen::MultiGroupOperator;
@@ -34,9 +34,92 @@ use crate::sp3::TransportMode;
 /// accumulated in the serial order, so the result is bitwise independent of the thread count).
 const PAR_FACES: usize = 16_384;
 
-/// Coarse-node topology of a block aggregation and the fine faces composing each coarse face.
+/// Spatial aggregation mapping: uniform `C27` contiguous block size or `C33` variable CSR
+/// partition.
+#[derive(Clone, Debug)]
+pub(super) enum SpatialAgg {
+    Uniform { block: usize, n_agg: usize },
+    Partition(SpatialPartition),
+}
+
+impl SpatialAgg {
+    pub(super) fn uniform(n_cells: usize, block: usize) -> Result<Self, SolverErr> {
+        let n_agg = block_aggregate_count(n_cells, block)
+            .ok_or_else(|| agg_err("spatial_block must be >= 1 and divide the cell count"))?;
+        Ok(Self::Uniform { block, n_agg })
+    }
+
+    pub(super) fn from_partition(
+        part: SpatialPartition,
+        expected_cells: usize,
+    ) -> Result<Self, SolverErr> {
+        if part.n_cells() != expected_cells {
+            return Err(agg_err(&format!(
+                "SpatialPartition n_cells ({}) != fine n_cells ({expected_cells})",
+                part.n_cells()
+            )));
+        }
+        Ok(Self::Partition(part))
+    }
+
+    pub(super) fn n_nodes(&self) -> usize {
+        match self {
+            Self::Uniform { n_agg, .. } => *n_agg,
+            Self::Partition(p) => p.n_nodes(),
+        }
+    }
+
+    pub(super) fn node_of(&self, cell: usize) -> Option<usize> {
+        match self {
+            Self::Uniform { block, n_agg } => block_aggregate_of(cell, *block, *n_agg),
+            Self::Partition(p) => atome_kernel::aggregate::partition_node_of(
+                p.cell_to_node(),
+                p.node_indptr(),
+                p.n_cells(),
+                p.n_nodes(),
+                cell,
+            ),
+        }
+    }
+
+    pub(super) fn node_range(&self, node: usize) -> std::ops::Range<usize> {
+        match self {
+            Self::Uniform { block, .. } => (node * *block)..((node + 1) * *block),
+            Self::Partition(p) => {
+                let ptr = p.node_indptr();
+                ptr[node]..ptr[node + 1]
+            }
+        }
+    }
+
+    pub(super) fn node_cell_count(&self, node: usize) -> usize {
+        match self {
+            Self::Uniform { block, .. } => *block,
+            Self::Partition(p) => {
+                let ptr = p.node_indptr();
+                ptr[node + 1] - ptr[node]
+            }
+        }
+    }
+
+    pub(super) fn uniform_block(&self) -> Option<usize> {
+        match self {
+            Self::Uniform { block, .. } => Some(*block),
+            Self::Partition(_) => None,
+        }
+    }
+
+    pub(super) fn partition(&self) -> Option<&SpatialPartition> {
+        match self {
+            Self::Uniform { .. } => None,
+            Self::Partition(p) => Some(p),
+        }
+    }
+}
+
+/// Coarse-node topology of a spatial aggregation and the fine faces composing each coarse face.
 pub(super) struct AggPlan {
-    block: usize,
+    agg: SpatialAgg,
     /// Coarse "mesh cache": nodes as cells, coarse faces, coarse CSR pattern and slab plan.
     coarse: CmfdMeshCache,
     /// CSR offsets of each coarse interior face into `cif_fine`.
@@ -88,9 +171,9 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 fn node_volumes_centroids(
     mesh: &dyn GeometryEngine,
     fine: &CmfdMeshCache,
-    block: usize,
-    n_agg: usize,
+    agg: &SpatialAgg,
 ) -> Result<(Vec<f64>, Vec<[f64; 3]>), SolverErr> {
+    let n_agg = agg.n_nodes();
     let cents = mesh.cell_centroids();
     if cents.len() != fine.n_cells {
         return Err(agg_err("centroid count mismatch"));
@@ -98,7 +181,9 @@ fn node_volumes_centroids(
     let mut vol = vec![0.0_f64; n_agg];
     let mut cen = vec![[0.0_f64; 3]; n_agg];
     for (i, (&v, c)) in fine.cell_volumes.iter().zip(cents).enumerate() {
-        let a = block_aggregate_of(i, block, n_agg).ok_or_else(|| agg_err("cell outside nodes"))?;
+        let a = agg
+            .node_of(i)
+            .ok_or_else(|| agg_err("cell outside nodes"))?;
         vol[a] += v;
         for (ca, &x) in cen[a].iter_mut().zip(c) {
             *ca += v * x;
@@ -156,15 +241,15 @@ fn owner_frame_face_h(
 fn group_coarse_faces(
     mesh: &dyn GeometryEngine,
     fine: &CmfdMeshCache,
-    (block, n_agg): (usize, usize),
+    agg: &SpatialAgg,
     cen: &[[f64; 3]],
 ) -> Result<CoarseFaceGroups, SolverErr> {
     let faces = mesh.faces();
     let cents = mesh.cell_centroids();
     let mut entries: Vec<(usize, usize, usize, f64)> = Vec::new();
     for (int_idx, f) in fine.interior_faces.iter().enumerate() {
-        let a = block_aggregate_of(f.owner, block, n_agg).ok_or_else(|| agg_err("owner"))?;
-        let b = block_aggregate_of(f.neighbor, block, n_agg).ok_or_else(|| agg_err("neighbor"))?;
+        let a = agg.node_of(f.owner).ok_or_else(|| agg_err("owner"))?;
+        let b = agg.node_of(f.neighbor).ok_or_else(|| agg_err("neighbor"))?;
         if a != b {
             let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
             entries.push((lo, hi, int_idx, sign));
@@ -291,12 +376,11 @@ impl AggPlan {
         mesh: &dyn GeometryEngine,
         fine: &CmfdMeshCache,
         gc: usize,
-        block: usize,
+        agg: SpatialAgg,
     ) -> Result<Self, SolverErr> {
-        let n_agg = block_aggregate_count(fine.n_cells, block)
-            .ok_or_else(|| agg_err("spatial_block must be >= 1 and divide the cell count"))?;
-        let (vol, cen) = node_volumes_centroids(mesh, fine, block, n_agg)?;
-        let (acc, cif_ptr, cif_fine) = group_coarse_faces(mesh, fine, (block, n_agg), &cen)?;
+        let n_agg = agg.n_nodes();
+        let (vol, cen) = node_volumes_centroids(mesh, fine, &agg)?;
+        let (acc, cif_ptr, cif_fine) = group_coarse_faces(mesh, fine, &agg, &cen)?;
         let (indptr, indices, diag_slots) = coarse_pattern(n_agg, &acc)?;
         let mut interior_faces = Vec::with_capacity(acc.len());
         for (cf, f) in acc.iter().enumerate() {
@@ -317,7 +401,7 @@ impl AggPlan {
         let n_cif = interior_faces.len();
         let mut boundary_faces = Vec::with_capacity(fine.boundary_faces.len());
         for (b, bf) in fine.boundary_faces.iter().enumerate() {
-            let a = block_aggregate_of(bf.owner, block, n_agg).ok_or_else(|| agg_err("bnd"))?;
+            let a = agg.node_of(bf.owner).ok_or_else(|| agg_err("bnd"))?;
             boundary_faces.push(BoundaryFaceSlot {
                 f_idx: n_cif + b,
                 owner: a,
@@ -358,7 +442,7 @@ impl AggPlan {
             adjoint: fine.adjoint,
         };
         Ok(Self {
-            block,
+            agg,
             coarse,
             cif_ptr,
             cif_fine,
@@ -372,10 +456,10 @@ impl AggState {
         mesh: &dyn GeometryEngine,
         fine: &CmfdMeshCache,
         gc: usize,
-        block: usize,
+        agg: SpatialAgg,
         gmres_restart: usize,
     ) -> Result<Self, SolverErr> {
-        let plan = AggPlan::build(mesh, fine, gc, block)?;
+        let plan = AggPlan::build(mesh, fine, gc, agg)?;
         let n_agg = plan.coarse.n_cells;
         let nnz = plan.coarse.indices.len();
         let nf = plan.coarse.n_faces;
@@ -395,9 +479,14 @@ impl AggState {
 }
 
 impl AggState {
-    /// Fine cells per node.
+    /// Spatial aggregation rule (uniform `C27` block or `C33` variable partition).
+    pub(super) fn spatial_agg(&self) -> &SpatialAgg {
+        &self.plan.agg
+    }
+
+    /// Fine cells per node (`1` when variable-partitioned; uniform block size otherwise).
     pub(super) fn block(&self) -> usize {
-        self.plan.block
+        self.plan.agg.uniform_block().unwrap_or(1)
     }
 
     /// Node "mesh cache" (node volumes, coarse faces with their areas, boundary faces).
@@ -514,10 +603,9 @@ fn aggregate_cells(
 ) {
     let nc = fine.n_cells;
     let n_agg = plan.coarse.n_cells;
-    let b = plan.block;
     cb.has_upscatter = fb.has_upscatter;
     for a in 0..n_agg {
-        let cells = a * b..(a + 1) * b;
+        let cells = plan.agg.node_range(a);
         let mut fiss = 0.0_f64;
         for c in 0..gc {
             let (mut s_raw, mut w, mut s_r, mut s_bz, mut s_d, mut s_f) =
@@ -558,8 +646,8 @@ fn aggregate_scatter_chi(
     cb: &mut CellCollapseBuffers,
 ) {
     let nc = fine.n_cells;
-    let b = plan.block;
-    let cells = a * b..(a + 1) * b;
+    let cells = plan.agg.node_range(a);
+    let first_cell = cells.start;
     if gc > 1 {
         for dst in 0..gc {
             for src in 0..gc {
@@ -594,7 +682,7 @@ fn aggregate_scatter_chi(
         cb.chi[a * gc + c] = if den > 0.0 {
             num / den
         } else {
-            fb.chi[a * b * gc + c]
+            fb.chi[first_cell * gc + c]
         };
     }
 }
@@ -764,12 +852,14 @@ pub(super) fn apply_agg_coarse_step(
     let gc = group_map.n_coarse;
     let n_agg = plan.coarse.n_cells;
     let nc = fine.n_cells;
-    let b = plan.block;
     for c in 0..gc {
-        for i in 0..nc {
-            let a = i / b;
-            ab.old_fine[c * nc + i] = ab.bufs.phi_c_raw[c * n_agg + a];
-            ab.new_fine[c * nc + i] = ab.coarse_ws.c_phi[c * n_agg + a];
+        for a in 0..n_agg {
+            let old_v = ab.bufs.phi_c_raw[c * n_agg + a];
+            let new_v = ab.coarse_ws.c_phi[c * n_agg + a];
+            for i in plan.agg.node_range(a) {
+                ab.old_fine[c * nc + i] = old_v;
+                ab.new_fine[c * nc + i] = new_v;
+            }
         }
     }
     if prolong_multiplicative(

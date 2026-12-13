@@ -85,6 +85,7 @@ fn to_i32_vec(src: &[u32], what: &str) -> Result<Vec<i32>, SolverErr> {
 
 /// Kernel counts of one problem, checked to fit the kernels' `int` / `long long` parameters.
 struct Counts {
+    var_partition: bool,
     n_cells: usize,
     n_groups: usize,
     total: usize,
@@ -111,12 +112,31 @@ impl Counts {
             .ok_or_else(|| SolverErr::InvalidInput("resident CMFD extent overflow".to_owned()))?;
         let total = checked_extent2(cells_groups, 2)
             .ok_or_else(|| SolverErr::InvalidInput("resident CMFD extent overflow".to_owned()))?;
-        if t.n_nodes.checked_mul(t.block) != Some(t.n_cells) {
+        let var_partition = !t.node_indptr.is_empty();
+        if var_partition {
+            if t.node_indptr.len() != t.n_nodes + 1
+                || t.cell_to_node.len() != t.n_cells
+                || t.node_indptr.first().copied() != Some(0)
+                || t.node_indptr
+                    .last()
+                    .copied()
+                    .map(usize::try_from)
+                    .transpose()
+                    .ok()
+                    .flatten()
+                    != Some(t.n_cells)
+            {
+                return Err(SolverErr::InvalidInput(
+                    "resident CMFD variable partition tables invalid (C33)".to_owned(),
+                ));
+            }
+        } else if t.n_nodes.checked_mul(t.block) != Some(t.n_cells) {
             return Err(SolverErr::InvalidInput(
                 "resident CMFD nodes do not tile the cells (C27)".to_owned(),
             ));
         }
         Ok(Self {
+            var_partition,
             n_cells: t.n_cells,
             n_groups: t.n_groups,
             total,
@@ -157,6 +177,8 @@ struct DevTables {
     bnd_owner: CudaSlice<i32>,
     bnd_area: CudaSlice<f64>,
     bnd_h: CudaSlice<f64>,
+    node_indptr: CudaSlice<i32>,
+    cell_to_node: CudaSlice<i32>,
     cif_members: usize,
     flux_floor: f64,
     bz2: f64,
@@ -205,6 +227,16 @@ impl DevTables {
             bnd_owner: up(stream, &to_i32_vec(&t.bnd_owner, "bnd_owner")?, "bnd_owner")?,
             bnd_area: up(stream, &t.bnd_area, "bnd_area")?,
             bnd_h: up(stream, &bnd_h, "bnd_h")?,
+            node_indptr: up(
+                stream,
+                &to_i32_vec(&t.node_indptr, "node_indptr")?,
+                "node_indptr",
+            )?,
+            cell_to_node: up(
+                stream,
+                &to_i32_vec(&t.cell_to_node, "cell_to_node")?,
+                "cell_to_node",
+            )?,
             cif_members: t.cif_owner.len(),
             flux_floor: t.flux_floor,
             bz2: t.bz2,
@@ -783,21 +815,39 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         .src_f64(&self.phi, self.c.total)
         .dst_f64(&mut self.cell_out, 6 * nc)
         .launch(Kern::grid(nc)?, BLOCK)?;
-        CheckedLaunch::new(
-            &self.stream,
-            &self.lib.cmfd_aggregate_nodes_1g_f64,
-            "cmfd_aggregate_nodes_1g_f64",
-        )?
-        .int(&self.c.nn)
-        .int(&self.c.block)
-        .int(&self.c.nc)
-        .real(&self.t.flux_floor)
-        .src_f64(&self.t.vol, nc)
-        .src_f64(&self.t.node_vol, nn)
-        .src_f64(&self.t.chi_cell, nc)
-        .src_f64(&self.cell_out, 6 * nc)
-        .dst_f64(&mut self.node_out, 7 * nn)
-        .launch(Kern::grid(nn)?, BLOCK)?;
+        if self.c.var_partition {
+            CheckedLaunch::new(
+                &self.stream,
+                &self.lib.cmfd_aggregate_nodes_1g_var_f64,
+                "cmfd_aggregate_nodes_1g_var_f64",
+            )?
+            .int(&self.c.nn)
+            .int(&self.c.nc)
+            .real(&self.t.flux_floor)
+            .src_i32(&self.t.node_indptr, nn + 1)
+            .src_f64(&self.t.vol, nc)
+            .src_f64(&self.t.node_vol, nn)
+            .src_f64(&self.t.chi_cell, nc)
+            .src_f64(&self.cell_out, 6 * nc)
+            .dst_f64(&mut self.node_out, 7 * nn)
+            .launch(Kern::grid(nn)?, BLOCK)?;
+        } else {
+            CheckedLaunch::new(
+                &self.stream,
+                &self.lib.cmfd_aggregate_nodes_1g_f64,
+                "cmfd_aggregate_nodes_1g_f64",
+            )?
+            .int(&self.c.nn)
+            .int(&self.c.block)
+            .int(&self.c.nc)
+            .real(&self.t.flux_floor)
+            .src_f64(&self.t.vol, nc)
+            .src_f64(&self.t.node_vol, nn)
+            .src_f64(&self.t.chi_cell, nc)
+            .src_f64(&self.cell_out, 6 * nc)
+            .dst_f64(&mut self.node_out, 7 * nn)
+            .launch(Kern::grid(nn)?, BLOCK)?;
+        }
         let n_faces = self.c.n_cif + self.c.n_bnd;
         let members = self.t.cif_members;
         CheckedLaunch::new(
@@ -858,14 +908,29 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
             self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(ratio.len() * 8);
             self.stats.h2d_ns = self.stats.h2d_ns.saturating_add(elapsed_ns(t0));
             let n_pairs = self.c.n_cells * self.c.n_groups;
-            CheckedLaunch::new(&self.stream, &self.lib.cmfd_prolong_f64, "cmfd_prolong_f64")?
+            if self.c.var_partition {
+                CheckedLaunch::new(
+                    &self.stream,
+                    &self.lib.cmfd_prolong_var_f64,
+                    "cmfd_prolong_var_f64",
+                )?
                 .int(&self.c.nc)
                 .int(&self.c.ng)
-                .int(&self.c.block)
+                .src_i32(&self.t.cell_to_node, self.c.n_cells)
                 .src_f64(&self.ratio, self.c.n_nodes)
                 .src_f64(&self.phi, self.c.total)
                 .dst_f64(&mut self.phi_w, self.c.total)
                 .launch(Kern::grid(n_pairs)?, BLOCK)?;
+            } else {
+                CheckedLaunch::new(&self.stream, &self.lib.cmfd_prolong_f64, "cmfd_prolong_f64")?
+                    .int(&self.c.nc)
+                    .int(&self.c.ng)
+                    .int(&self.c.block)
+                    .src_f64(&self.ratio, self.c.n_nodes)
+                    .src_f64(&self.phi, self.c.total)
+                    .dst_f64(&mut self.phi_w, self.c.total)
+                    .launch(Kern::grid(n_pairs)?, BLOCK)?;
+            }
             let qn = self.fission_norm(true)?;
             if qn > 1.0e-30 && qn.is_finite() {
                 self.scale_pair(true, 1.0 / qn)?;

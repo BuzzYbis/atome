@@ -75,6 +75,7 @@ mod report_gpu_cli;
 mod sfr_bench;
 mod sfr_bench_m7b;
 mod sfr_bench_m8a;
+mod sfr_bench_m9;
 mod sfr_bench_suite;
 mod transient_cli;
 mod uq_cli;
@@ -88,6 +89,7 @@ pub(crate) use profile::build_deplete_prof_mesh as build_deplete_rz_mesh;
 pub use sfr_bench::{SpxBenchOpts, run_spx_bench};
 pub use sfr_bench_m7b::{M7bBenchSummary, run_m7b_bench};
 pub use sfr_bench_m8a::{M8aBenchSummary, run_m8a_bench};
+pub use sfr_bench_m9::{M9BenchOpts, M9BenchSummary, M9ClusterSel, M9ClusterSummary, run_m9_bench};
 pub use sfr_bench_suite::{run_m7a_scorecard, run_oecd_sfr_bench, run_phenix_crw_bench};
 pub use transient_cli::{run_kgh_bench, run_transient_demo};
 
@@ -3419,6 +3421,7 @@ pub fn run() -> ExitCode {
         }
         "m7b-bench" => dispatch_m7b_command(&args),
         "m8a-bench" => sfr_bench_m8a::dispatch_m8a_bench(&args),
+        "m9-bench" => sfr_bench_m9::dispatch_m9_bench(&args),
         "uq-ensemble" => uq_cli::dispatch_uq_ensemble(&args),
         "m8c-bench" => m8c_cli::dispatch_m8c_bench(&args),
         "m8c-replot" => m8c_figures::dispatch_m8c_replot(&args),
@@ -3430,7 +3433,7 @@ pub fn run() -> ExitCode {
         "report-assets-gpu" => dispatch_cuda_only_cmd("report-assets-gpu", &args),
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | uq-ensemble | m8c-bench | m8c-replot | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
+                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | m9-bench | uq-ensemble | m8c-bench | m8c-replot | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
             );
             ExitCode::from(2)
         }

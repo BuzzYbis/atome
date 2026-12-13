@@ -568,21 +568,18 @@ impl SimPrecision {
                 self.m8b_subdiv = HexSubdivision::Hex1;
                 self.viz_hex_subdiv = 1;
                 self.eigen_hex_subdiv = 1;
-                Ok(())
             }
             "tri1" => {
                 self.spx_subdiv = HexSubdivision::Tri(1);
                 self.m8b_subdiv = HexSubdivision::Tri(1);
                 self.viz_hex_subdiv = 1;
                 self.eigen_hex_subdiv = 1;
-                Ok(())
             }
             "tri2" => {
                 self.spx_subdiv = HexSubdivision::Tri(2);
                 self.m8b_subdiv = HexSubdivision::Tri(2);
                 self.viz_hex_subdiv = 2;
                 self.eigen_hex_subdiv = 2;
-                Ok(())
             }
             _ => {
                 let k = low.parse::<usize>().map_err(|_| {
@@ -595,9 +592,9 @@ impl SimPrecision {
                 self.m8b_subdiv = HexSubdivision::Tri(k);
                 self.viz_hex_subdiv = k;
                 self.eigen_hex_subdiv = k;
-                Ok(())
             }
         }
+        Ok(())
     }
 
     /// Applies a pin radial shell override `(n_fuel, n_clad)`.

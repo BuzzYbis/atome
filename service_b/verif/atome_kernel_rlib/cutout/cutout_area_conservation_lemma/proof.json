@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_cutout_area_conservation_lemma": {
+        "prover": "alt-ergo",
+        "time": 0.02
+      }
+    }
+  }
+}

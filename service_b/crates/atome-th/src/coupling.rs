@@ -1702,17 +1702,17 @@ impl ThSpatialMapper {
 #[must_use]
 pub const fn spx_orifice_loss_k(orifice_zone: usize) -> f64 {
     match orifice_zone {
-        0 => 10.0,    // Inner Core MOX zone 1 (ASS1, rings 0..=3)
-        1 => 16.5,    // Inner Core MOX zone 2 (ASS2, rings 4..=8)
-        2 => 13.5,    // Outer Core MOX zone 3 (ASS3, rings 9..=10, enrichment peak)
-        3 => 38.0,    // Outer Core MOX zone 4 (ASS4, ring 11 + ring-12 flat edge)
-        4 => 280.0,   // Radial Blanket inner ring (ring 12)
-        5 => 660.0,   // Radial Blanket middle ring (ring 13)
-        6 => 3_400.0, // Radial Blanket outer ring (ring 14)
-        7 => 1_800.0, // Control rod follower bypass (SCP / SAC)
-        8 => 3_000.0, // Steel diluent bypass (DIMEP)
+        0 => 10.0,     // Inner Core MOX zone 1 (ASS1, rings 0..=3)
+        1 => 16.5,     // Inner Core MOX zone 2 (ASS2, rings 4..=8)
+        2 => 13.5,     // Outer Core MOX zone 3 (ASS3, rings 9..=10, enrichment peak)
+        3 => 38.0,     // Outer Core MOX zone 4 (ASS4, ring 11 + ring-12 flat edge)
+        4 => 280.0,    // Radial Blanket inner ring (ring 12)
+        5 => 660.0,    // Radial Blanket middle ring (ring 13)
+        6 => 3_400.0,  // Radial Blanket outer ring (ring 14)
+        7 => 1_800.0,  // Control rod follower bypass (SCP / SAC)
+        8 => 3_000.0,  // Steel diluent bypass (DIMEP)
         10 => 3_500.0, // Neutron guide channel bypass (GDN)
-        _ => 7_500.0, // Peripheral 316Ti steel reflector bypass (zone 9)
+        _ => 7_500.0,  // Peripheral 316Ti steel reflector bypass (zone 9)
     }
 }
 

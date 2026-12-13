@@ -1,0 +1,15 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_debug_struct_field2_finish": {
+        "prover": "alt-ergo",
+        "time": 0.019
+      },
+      "vc_debug_tuple_field1_finish": { "prover": "alt-ergo", "time": 0.017 },
+      "vc_elim_Pin": { "prover": "alt-ergo", "time": 0.017 },
+      "vc_elim_Rim": { "prover": "alt-ergo", "time": 0.019 },
+      "vc_fmt_CutoutLocalCell": { "prover": "alt-ergo", "time": 0.025 }
+    }
+  }
+}

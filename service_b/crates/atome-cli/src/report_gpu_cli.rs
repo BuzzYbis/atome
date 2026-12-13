@@ -17,6 +17,7 @@ use crate::precision::{
 use crate::sfr_bench::SpxBenchOpts;
 use crate::sfr_bench_m7b::run_m7b_bench_with_config;
 use crate::sfr_bench_m8a::run_m8a_bench_with_config;
+use crate::sfr_bench_m9::{M9BenchOpts, run_m9_bench_with_backend};
 use crate::sfr_bench_suite::run_m7a_scorecard_with_backend;
 use crate::transient_cli::{run_kgh_bench_with_config, run_transient_demo_with_config};
 use crate::{
@@ -31,6 +32,7 @@ enum ReportGpuPhase {
     M7M8a,
     M8b,
     M8c,
+    M9,
 }
 
 impl ReportGpuPhase {
@@ -41,8 +43,9 @@ impl ReportGpuPhase {
             "m7-m8a" => Ok(Self::M7M8a),
             "m8b" => Ok(Self::M8b),
             "m8c" => Ok(Self::M8c),
+            "m9" => Ok(Self::M9),
             other => Err(format!(
-                "invalid --phase '{other}' (expected all|m0-m6|m7-m8a|m8b|m8c)"
+                "invalid --phase '{other}' (expected all|m0-m6|m7-m8a|m8b|m8c|m9)"
             )),
         }
     }
@@ -86,7 +89,7 @@ fn next_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, St
 fn parse_report_gpu_args(args: &[String]) -> Result<ReportGpuOpts, String> {
     let Some(dir) = args.get(2) else {
         return Err(
-            "usage: atome-cli report-assets-gpu <out_dir> [--precision fast|standard|fine|ultra|extreme] [--phase all|m0-m6|m7-m8a|m8b|m8c] [--bundle <dir>] [--oracle-dir <dir>] [--ptx-cache <dir>] [--device <N>] [--m8c-stages scurve,steady,transient|none] [--m8c-replicas N]"
+            "usage: atome-cli report-assets-gpu <out_dir> [--precision fast|standard|fine|ultra|extreme] [--phase all|m0-m6|m7-m8a|m8b|m8c|m9] [--bundle <dir>] [--oracle-dir <dir>] [--ptx-cache <dir>] [--device <N>] [--m8c-stages scurve,steady,transient|none] [--m8c-replicas N]"
                 .to_owned(),
         );
     };
@@ -112,7 +115,7 @@ fn parse_report_gpu_args(args: &[String]) -> Result<ReportGpuOpts, String> {
         match args[i].as_str() {
             "--phase" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err("--phase requires all|m0-m6|m7-m8a|m8b|m8c".to_owned());
+                    return Err("--phase requires all|m0-m6|m7-m8a|m8b|m8c|m9".to_owned());
                 };
                 opts.phase = ReportGpuPhase::parse(val)?;
                 i += 2;
@@ -476,6 +479,37 @@ fn run_m8b_stage(
     Ok(())
 }
 
+/// Optional Milestone M9 Tier 3 explicit pin-mesh cutout stage (`--phase m9`).
+fn run_m9_stage(
+    out: &Path,
+    opts: &ReportGpuOpts,
+    backend: &mut ComputeBackend,
+    tag: &str,
+    rows: &mut Vec<SuiteRow>,
+) -> Result<(), String> {
+    let t = Instant::now();
+    let mut m9_opts = M9BenchOpts::from_precision(opts.prec.clone());
+    m9_opts.bundle_dir.clone_from(&opts.bundle_dir);
+    let m9 = run_m9_bench_with_backend(&m9_opts, &out.join("m9_bench"), backend)
+        .map_err(|e| format!("m9_bench: {e}"))?;
+    let total_pins: usize = m9.clusters.iter().map(|c| c.explicit_cutout_pins).sum();
+    let k_str = m9.clusters.first().map_or_else(
+        || "N/A".to_owned(),
+        |c| format!("k={:.6}", c.k_tier3_coupled),
+    );
+    push_stage_row(
+        rows,
+        backend,
+        "m9_bench",
+        "M9",
+        format!("2x 7-SA Tier 3 ({total_pins} pins)"),
+        k_str,
+        t.elapsed().as_secs_f64(),
+        tag,
+    );
+    Ok(())
+}
+
 fn m8c_stage_label(stages: Option<&Vec<String>>) -> &'static str {
     match stages.map(Vec::as_slice) {
         Some([s]) if s == "scurve" => "m8c_scurve",
@@ -567,7 +601,7 @@ fn write_suite_csv(path: &Path, rows: &[SuiteRow], replace_existing: bool) -> Re
     use std::collections::BTreeMap;
 
     const HDR: &str = "stage,milestone,status,mesh_or_scale,primary_metric,wall_time_s,peak_vram_mib,kernel_mem_bw_gbps,energy_j,backend";
-    const ORDER: [&str; 15] = [
+    const ORDER: [&str; 16] = [
         "m0_m1",
         "viz_demo",
         "eigen_demo",
@@ -583,6 +617,7 @@ fn write_suite_csv(path: &Path, rows: &[SuiteRow], replace_existing: bool) -> Re
         "m8c_steady",
         "m8c_transient",
         "m8c_bench",
+        "m9_bench",
     ];
     let mut by_stage: BTreeMap<String, String> = BTreeMap::new();
     if !replace_existing && path.is_file() {
@@ -646,6 +681,9 @@ fn run_report_assets_gpu_impl(opts: &ReportGpuOpts) -> Result<(), String> {
         ReportGpuPhase::M8c => {
             run_m8c_stage(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
         }
+        ReportGpuPhase::M9 => {
+            run_m9_stage(&opts.out_dir, opts, &mut backend, &gpu_tag, &mut rows)?;
+        }
     }
 
     let prec_csv = opts.out_dir.join("precision_config.csv");
@@ -708,7 +746,7 @@ fn should_keep_gpu_report_rel(rel: &str) -> bool {
     {
         return true;
     }
-    rel.starts_with("m8c_bench/")
+    (rel.starts_with("m8c_bench/") || rel.starts_with("m9_bench/"))
         && ext.is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("svg"))
 }
 
@@ -791,6 +829,7 @@ mod tests {
             ("m7-m8a", ReportGpuPhase::M7M8a),
             ("m8b", ReportGpuPhase::M8b),
             ("m8c", ReportGpuPhase::M8c),
+            ("m9", ReportGpuPhase::M9),
             ("all", ReportGpuPhase::All),
         ] {
             let args: Vec<String> = [
@@ -811,7 +850,7 @@ mod tests {
             "report-assets-gpu",
             "/tmp/out",
             "--phase",
-            "m9",
+            "m99",
         ]
         .into_iter()
         .map(str::to_owned)

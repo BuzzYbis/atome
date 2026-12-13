@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_partition_node_slice": { "prover": "alt-ergo", "time": 0.044 }
+    }
+  }
+}

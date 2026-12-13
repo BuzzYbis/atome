@@ -21,13 +21,16 @@ pub use cmfd::resident::{
     BatchMember, BatchedResidentBackend, CoarseRestriction, HostBatchedBackend,
     HostResidentBackend, HostRestrict, HostRestrictScratch, InnerCfg, ResidentCmfdBackend,
     ResidentTables, resident_cmfd_unsupported, solve_adjoint_cmfd_resident,
-    solve_eigenvalue_cmfd_resident, solve_eigenvalue_cmfd_resident_batched,
+    solve_adjoint_cmfd_resident_partitioned, solve_eigenvalue_cmfd_resident,
+    solve_eigenvalue_cmfd_resident_batched, solve_eigenvalue_cmfd_resident_partitioned,
 };
 pub use cmfd::{
     CmfdConfig, CmfdEigenSolution, CmfdGroupMode, CoarseCmfdOperator, CoarseGroupMap,
-    CpuFineGroupSweeper, FineGroupSweeper, condense_cmfd_operator,
+    CpuFineGroupSweeper, FineGroupSweeper, SpatialPartition, condense_cmfd_operator,
     condense_cmfd_operator_with_mode, condense_coarse_flux, solve_adjoint_cmfd,
-    solve_adjoint_cmfd_with_sweeper, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_with_sweeper,
+    solve_adjoint_cmfd_partitioned, solve_adjoint_cmfd_partitioned_with_sweeper,
+    solve_adjoint_cmfd_with_sweeper, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_partitioned,
+    solve_eigenvalue_cmfd_partitioned_with_sweeper, solve_eigenvalue_cmfd_with_sweeper,
 };
 pub use eigen::{
     AssembleProfile, EigenConfig, EigenProfile, EigenSolution, EigenSolverKind, FlatScatterView,

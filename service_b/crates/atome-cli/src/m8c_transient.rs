@@ -611,7 +611,7 @@ fn write_transient_outputs(
     for (q, (key, label)) in SERIES.iter().enumerate() {
         let per_replica: Vec<Vec<f64>> = series
             .iter()
-            .map(|s| s.get(q).map(|v| v[..n_t].to_vec()).unwrap_or_default())
+            .map(|s| s.get(q).map_or_default(|v| v[..n_t].to_vec()))
             .collect();
         let fan = fan_chart(&time, &per_replica);
         // Below 59 replicas the Wilks bounds do not exist: the envelope is then the sample range.

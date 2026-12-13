@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_partition_node_of": { "prover": "z3", "time": 0.011 } }
+  }
+}

@@ -393,7 +393,7 @@ pub(crate) fn resolve_spx_region_indices(
     })
 }
 
-fn density_for_spx_region(
+pub(crate) fn density_for_spx_region(
     reg_idx: usize,
     lut: SpxRegionIndices,
     zai: u32,
@@ -433,7 +433,7 @@ fn density_for_spx_region(
     }
 }
 
-fn empty_macro_xs_g(nc: usize, ng: usize, idel: usize) -> MacroXsField {
+pub(crate) fn empty_macro_xs_g(nc: usize, ng: usize, idel: usize) -> MacroXsField {
     MacroXsField {
         n_cells: nc,
         n_groups: ng,
@@ -456,7 +456,12 @@ fn empty_macro_xs_g(nc: usize, ng: usize, idel: usize) -> MacroXsField {
     }
 }
 
-fn append_cell_slice(dst: &mut MacroXsField, src: &MacroXsField, ng: usize, idel: usize) {
+pub(crate) fn append_cell_slice(
+    dst: &mut MacroXsField,
+    src: &MacroXsField,
+    ng: usize,
+    idel: usize,
+) {
     dst.sig_t.extend_from_slice(&src.sig_t[..ng]);
     dst.sig_tr.extend_from_slice(&src.sig_tr[..ng]);
     dst.sig_t2.extend_from_slice(&src.sig_t2[..ng]);
