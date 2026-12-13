@@ -50,14 +50,25 @@ pub fn wilks_95_95(v: &[f64]) -> WilksBounds {
     }
 }
 
-/// Ranks `1..=n` of `v` (ties broken by position; continuous samples have none).
+/// Mid-ranks `1..=n` of `v` (exact average rank across tied values so constant slices yield uniform ranks).
 #[must_use]
 pub fn ranks(v: &[f64]) -> Vec<f64> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
     idx.sort_by(|&a, &b| v[a].total_cmp(&v[b]).then(a.cmp(&b)));
     let mut r = vec![0.0; v.len()];
-    for (rank, &i) in idx.iter().enumerate() {
-        r[i] = usize_to_f64(rank + 1);
+    let mut start = 0usize;
+    while start < idx.len() {
+        let val = v[idx[start]];
+        let mut end = start + 1;
+        while end < idx.len() && v[idx[end]].total_cmp(&val).is_eq() {
+            end += 1;
+        }
+        // Average of 1-based ranks `(start + 1)..=end` is `(start + 1 + end) / 2.0`.
+        let mid_rank = 0.5 * usize_to_f64(start + 1 + end);
+        for &i in &idx[start..end] {
+            r[i] = mid_rank;
+        }
+        start = end;
     }
     r
 }
@@ -189,6 +200,16 @@ mod tests {
         assert!((spearman(&x, &up) - 1.0).abs() < 1.0e-12);
         assert!((spearman(&x, &down) + 1.0).abs() < 1.0e-12);
         assert_eq!(pearson(&x, &[1.0; 20]), 0.0);
+    }
+
+    #[test]
+    fn spearman_averages_ties_and_is_zero_on_constants() {
+        assert_eq!(ranks(&[5.0, 5.0, 5.0, 5.0]), vec![2.5; 4]);
+        assert_eq!(ranks(&[10.0, 20.0, 20.0, 30.0]), vec![1.0, 2.5, 2.5, 4.0]);
+        let x = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let c = [42.0; 5];
+        assert_eq!(spearman(&x, &c), 0.0);
+        assert_eq!(spearman(&c, &x), 0.0);
     }
 
     #[test]

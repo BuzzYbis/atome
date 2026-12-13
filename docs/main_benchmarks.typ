@@ -10,7 +10,7 @@
   metadata-line: [ATOME-BENCH-01 (v1.2) · Multi-Architecture Performance, Oracle Parity & 5-Tier Precision Pareto (`make docs-bench`)],
   authors: ("BuzzY_",),
   abstract: [
-    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision-vs-speed scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) targets: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (`sm_120`, `96 GB GDDR7`, 1:64 throttled FP64 bypassed via narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`). Cross-GPU tables auto-populate from `docs/results_gpu/{l4,a100,g4,h100}/`, while Section 5 presents the complete 5-tier Pareto analysis (`fast` $arrow.r$ `standard` $arrow.r$ `fine` $arrow.r$ `ultra` $arrow.r$ `extreme`) on G4 Blackwell across all `14` stages (`M0`--`M8c`) from `docs/results_gpu/g4_tiers/`, quantifying wall-clock speedups alongside discretization accuracy gains relative to `extreme`. Authoritative physics derivations and primary `M0`--`M8c` verification results live in `ATOME-REPORT-01` (`main_results.pdf`), and novice schematic walkthroughs live in `ATOME-GUIDE-01` (`main_guide.pdf`).
+    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision-vs-speed scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) slots of `scripts/colab`: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (RTX PRO 6000, `sm_120`, `96 GB GDDR7`, FP64 at 1:64 of the FP32 rate, partly offset by narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`), which has not run yet: its columns read _Pending_. The `t4` slot (`sm_75`) only validates and has no column. Cross-GPU tables auto-populate from `docs/results_gpu/{l4,a100,g4,h100}/`, whose slots ran different code versions (Section 1), while Section 5 presents the complete 5-tier Pareto analysis (`fast` $arrow.r$ `standard` $arrow.r$ `fine` $arrow.r$ `ultra` $arrow.r$ `extreme`) on G4 Blackwell across all `14` stages (`M0`--`M8c`) from `docs/results_gpu/g4_tiers/`, quantifying wall-clock speedups alongside discretization accuracy gains relative to `extreme`. Authoritative physics derivations and primary `M0`--`M8c` verification results live in `ATOME-REPORT-01` (`main_results.pdf`), and novice schematic walkthroughs live in `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -124,7 +124,7 @@
 
 = Hardware Provenance & Architecture Matrix
 
-Milestone `M8b` compiles identical self-contained CUDA C++17 NVRTC kernels (`sp3_bsr_kernels.cu`, `cram16_batched.cu`, `subchannel_th.cu`) dynamically to `compute_{major}{minor}` (`sm_89` on Colab L4 Ada, `sm_80` on Colab A100 Ampere, `sm_120` on Colab G4 Blackwell, `sm_90` on Colab H100 Hopper) behind `--no-default-features --features cuda`, ensuring strict feature isolation from the verified pure-Rust CPU baseline. Continuous observables are formatted in normalized scientific notation with coherent significant figures while discrete counts and pass/fail flags remain exact integers or text.
+The CUDA backend compiles four self-contained CUDA C++17 kernel sources (`sp3_bsr_kernels.cu`, `cmfd_resident.cu`, `cram16_batched.cu`, `subchannel_th.cu`) at run time with NVRTC for `compute_{major}{minor}` (`sm_89` on Colab L4 Ada, `sm_80` on Colab A100 Ampere, `sm_120` on Colab G4 Blackwell, `sm_90` on Colab H100 Hopper) behind `--no-default-features --features cuda`, isolated from the pure-Rust CPU build. The slots are not one code version: the L4 slot was committed on 2026-12-11 and the A100 slot at `e4e339d` (2026-12-12), both before the device-resident `odCMFD` of REVIEW §17--§18, while the G4 slot and `docs/results_gpu/g4_tiers/` come from the 2026-12-13 runs that include the `M8c` stages. The `h100` slot holds placeholders until its first run, and the `t4` validation slot (`sm_75`, 16 GB; REVIEW §19.8, §21.9) is not tabulated. Continuous observables are formatted in normalized scientific notation with coherent significant figures while discrete counts and pass/fail flags remain exact integers or text.
 
 #figure(
   block[
@@ -173,7 +173,7 @@ Milestone `M8b` compiles identical self-contained CUDA C++17 NVRTC kernels (`sp3
 
 = 4-Suite CPU-Oracle Parity Matrix Across GPUs
 
-Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-oracle` and `make report-assets-gpu` verify all four mathematical parity suites against SHA-256-sealed FP64 CPU fixtures (`export/cpu_oracle/`): Suite 1 (`1G`/`33G` `Tri(1)` `2x2` BSR `SpMV` + narrowed `f32` diagonal preconditioner), Suite 2 (`919`-SA Superphénix `Conf1` forward #keff & discrete adjoint #keffAdj plus `117,493`-pin reconstruction), Suite 3 (`64`-zone `CRAM-16` `IPF` depletion), and Suite 4 (`M8a` `546`-subchannel / `271`-pin MOX bundle).
+Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-oracle` and `make report-assets-gpu` verify all four mathematical parity suites against SHA-256-sealed FP64 CPU fixtures (`$(ORACLE_DIR)`, `export/cpu_oracle/` by default; `scripts/colab` keeps them in its build cache): Suite 1 (`1G`/`33G` `Tri(1)` `2x2` BSR `SpMV` + narrowed `f32` diagonal preconditioner), Suite 2 (`919`-SA Superphénix `Conf1` forward #keff & discrete adjoint #keffAdj plus `117,493`-pin reconstruction), Suite 3 (`64`-zone `CRAM-16` `IPF` depletion), and Suite 4 (`M8a` `546`-subchannel / `271`-pin MOX bundle).
 
 #figure(
   block[
@@ -212,7 +212,7 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
 = M8b Multi-GPU Performance, Memory & Throughput Scorecard
 
 #guide-box([Benchmark Scope, Device-Resident `odCMFD` & Bandwidth Separation], [
-  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. On *G4 Blackwell (`sm_120`)*, keeping `1G-odCMFD` and the 33G outer loop resident on GPU slashes the fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark from `105.5 s` (`L4`) / `58.4 s` (`A100`) down to #sci(g4-kv.at("spx33g_wall_s"), sig: 3) s ($<= 1.00 thin "s"$ `M10` target; #sci(g4-kv.at("spx33g_kernel_bw_gbps"), sig: 4) GB/s 33G kernel BW, #sci(g4-kv.at("kernel_mem_bw_gbps"), sig: 4) GB/s overall M8b, and #sci(find-suite-row(g4-suite, "m8c_steady").at(7), sig: 4) GB/s on 59-core steady BEPU). Separating host--device PCIe traffic (`pcie_xfer_mib` / `pcie_bw_gbps`, #sci(g4-kv.at("pcie_bw_gbps"), sig: 2) GB/s on G4 once per-sweep `111 MiB` copies are eliminated) from on-device fine-sweep throughput (`kernel_mem_bw_gbps` / `spx33g_kernel_bw_gbps`) prevents host-sync metrics from masquerading as GDDR/HBM bandwidth. Use `./scripts/bench_multi_gpu <slot>` (`make bench-multi-gpu`) for apples-to-apples multi-GPU updates across the identical device-resident binary.
+  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. The fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark takes `105.5 s` in the L4 slot and `58.4 s` in the A100 slot, both run before `1G-odCMFD` and the 33G outer loop became resident on the GPU (on the A100 that change alone took it from `58.4 s` to `2.79 s`, REVIEW §18.4). The *G4 Blackwell (`sm_120`)* slot, run with it, solves it in #sci(g4-kv.at("spx33g_wall_s"), sig: 3) s (`M10` target $<= 1.00 thin "s"$; #sci(g4-kv.at("spx33g_kernel_bw_gbps"), sig: 4) GB/s 33G kernel BW, #sci(g4-kv.at("kernel_mem_bw_gbps"), sig: 4) GB/s over the whole M8b stage, and #sci(find-suite-row(g4-suite, "m8c_steady").at(7), sig: 4) GB/s in the 59-replica steady BEPU). Separating host--device PCIe traffic (`pcie_xfer_mib` / `pcie_bw_gbps`, #sci(g4-kv.at("pcie_bw_gbps"), sig: 2) GB/s on G4 once per-sweep `111 MiB` copies are eliminated) from on-device fine-sweep throughput (`kernel_mem_bw_gbps` / `spx33g_kernel_bw_gbps`) prevents host-sync metrics from masquerading as GDDR/HBM bandwidth. Use `./scripts/bench_multi_gpu <slot>` (`make bench-multi-gpu`) for apples-to-apples multi-GPU updates across the identical device-resident binary.
 ])
 
 #figure(
@@ -364,7 +364,7 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
 
 = Precision Scaling & Full M0--M8c Suite Wall Times
 
-Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make report-assets-gpu`) runs the full `M0`--`M8c` suite sequentially on a single CUDA context while recording exact precision presets (`precision_config.csv`) and stage timings (`m0_m8_suite.csv`).
+`make report-assets-gpu GPU_SLOT=<slot> GPU_PRECISION=<tier>` runs the full `M0`--`M8c` suite in one process on one CUDA context, recording the precision preset (`precision_config.csv`) and one row per stage (`m0_m8_suite.csv`). `./scripts/colab <t4|l4|a100|g4|h100|auto> --precision <tier>` (modes `full` and `gpu`, default tier `ultra`) runs the same suite as six `report-assets-gpu` phases (`GPU_PHASE=m0-m6`, `m7-m8a`, `m8b`, then `m8c` once per stage through `M8C_REPORT_STAGES`), each merging its rows into the slot's `m0_m8_suite.csv`. Two `M8c` rows are not plain stage times: `m8c_scurve` records only the batched pass (the stage also solves every point independently for the parity check, and its energy is prorated to the batched share), and `m8c_transient` runs its 59 CRW and 59 ULOF replicas on the host CPU, where the transient time loop runs (REVIEW §22.4).
 
 #let cpu-prec = kv-map(csv("results/precision_config.csv"))
 #let cpu-tier = cpu-prec.at("tier", default: "standard")
@@ -467,7 +467,7 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
         ("m8b_bench", "M8b", [CPU Oracle]),
         ("m8c_scurve", "M8c", [GPU Batched]),
         ("m8c_steady", "M8c", [GPU BEPU]),
-        ("m8c_transient", "M8c", [GPU BEPU]),
+        ("m8c_transient", "M8c", [Host-CPU BEPU]),
       ) {
         (
           [#raw(stage)],
@@ -481,12 +481,30 @@ Executing `./scripts/colab <l4|a100|g4|h100|auto> --precision ultra` (or `make r
       },
     )
   ],
-  caption: [Full `M0`--`M8c` pipeline timing comparison between M2 CPU baselines (`docs/results/*/run_meta.csv` & `docs/results_gpu/m8a_bench/run_meta.csv`) and complete CUDA suite runs (`docs/results_gpu/{l4,a100,g4,h100}/m0_m8_suite.csv`).],
+  caption: [Full `M0`--`M8c` pipeline timing comparison between M2 CPU baselines (`docs/results/*/run_meta.csv` & `docs/results_gpu/m8a_bench/run_meta.csv`) and complete CUDA suite runs (`docs/results_gpu/{l4,a100,g4,h100}/m0_m8_suite.csv`; the L4 and A100 slots predate the `M8c` stages). `m8c_scurve` is the batched pass only; `m8c_transient` runs on the host CPU.],
 ) <tab:bench-m0-m8-suite>
+
+#let g4-m8c-cell(stage, target-s, target-label) = {
+  let r = find-suite-row(g4-suite, stage)
+  if r == none {
+    [_Pending_]
+  } else {
+    let verdict = if float(r.at(5)) <= target-s [within] else [above]
+    [#sci(r.at(5), sig: 3) s, #verdict the #target-label target (#raw(r.at(3)); #raw(r.at(4)))]
+  }
+}
+
+#guide-box([`M8c` on the G4 Against Its Time Targets], [
+  The `M8c` time targets on the 96 GB RTX PRO 6000 are `5 s` for the S-curve, `60 s` for the 59-run steady BEPU and `5 min` for the 59-run `100 s` transient BEPU (REVIEW §22.7, ROADMAP `M10`). The G4 suite rows:
+  - *S-curve as one batch* (lanes of the batched engine): #g4-m8c-cell("m8c_scurve", 5.0, [`5 s`])#if find-suite-row(g4-suite, "m8c_scurve") != none [, with #sci(find-suite-row(g4-suite, "m8c_scurve").at(6), sig: 3) MiB of device memory in use with the lanes allocated].
+  - *Steady BEPU* (59 coupled replicas, which keep the `standard` mesh above `standard`): #g4-m8c-cell("m8c_steady", 60.0, [`60 s`]).
+  - *Transient BEPU* (59 CRW and 59 ULOF replicas on the host CPU; a replica stops when its sodium reaches the boiling margin): #g4-m8c-cell("m8c_transient", 300.0, [`5 min`]).
+  All three run on synthetic data: the ECCO-33 tables for the S-curve and the builtin two-group bundles, with the synthetic uncertainties of REVIEW §22.3--§22.4, for the BEPU stages. `scripts/colab --mode gpu` runs the steady BEPU on the `JEFF-3.3` covariance bundle separately, into `export/colab_<slot>/m8c_jeff33/` (`docs/G4_RUN_PLAN.md`).
+])
 
 = Precision-Tier Pareto Study: Speed vs. Accuracy (`fast` $arrow.r$ `extreme` on G4 Blackwell)
 
-To quantify what each precision tier buys in physical accuracy and what it costs in runtime and energy on the verified `Garcia et al. (2019)` Superphénix CMP layout, all five preset tiers (`fast`, `standard`, `fine`, `ultra`, `extreme`) were executed end-to-end across all `14` stages (`M0`--`M8c`: `11` deterministic `M0`--`M8b` stages plus `3` `M8c` warp-batched/BEPU stages) on the identical *NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `96 GB GDDR7`)* runtime (`docs/results_gpu/g4_tiers/`). Below we measure discretization convergence relative to the `extreme` reference across criticality, Doppler feedback, fuel/cladding peak temperatures, depletion, kinetics, transient time-integration error, and uncertainty-quantification envelopes.
+To quantify what each precision tier buys in physical accuracy and what it costs in runtime and energy on the Superphénix `CMP` core layout (`data/core_maps/superphenix_919.json`, after Garcia, Sciora & Rimpault 2019), all five preset tiers (`fast`, `standard`, `fine`, `ultra`, `extreme`) were executed end-to-end across all `14` stages (`M0`--`M8c`: `11` deterministic `M0`--`M8b` stages plus the `3` `M8c` stages, the batched S-curve and the steady and transient BEPU) on the same *NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `96 GB GDDR7`)* runtime (`docs/results_gpu/g4_tiers/`). Below we measure discretization convergence relative to the `extreme` reference across criticality, Doppler feedback, fuel/cladding peak temperatures, depletion, kinetics, and transient time-integration error.
 
 #let g4t-list = (
   ("fast", "Fast"),
@@ -561,6 +579,8 @@ To quantify what each precision tier buys in physical accuracy and what it costs
 #let ext-m08b-s = suite-m0-m8b-s(g4t-suite.at("extreme"))
 #let fast-suite-s = suite-total-s(g4t-suite.at("fast"))
 #let ext-suite-s = suite-total-s(g4t-suite.at("extreme"))
+
+The `M8c` stages are not part of that convergence study. From `standard` up they run the S-curve on the same `Tri(1) × 40L` `33G` core, and the BEPU replicas keep the `standard` mesh (`Tri(1) × 40L` steady, `8 × 18` `RZ` transients; REVIEW §22.3, §22.9), so `standard` to `extreme` report the same envelopes (`extreme`: #raw(find-suite-row(g4t-suite.at("extreme"), "m8c_steady").at(4)); #raw(find-suite-row(g4t-suite.at("extreme"), "m8c_transient").at(4))). Only `fast` differs (`Hex1 × 8L`, `4 × 6` `RZ`, `20 s` transients). The S-curve has 3 points at `fast`, 11 at `standard` and 21 from `fine` up: its wall time follows the point count from `standard` to `fine` and stays flat from `fine` to `extreme`.
 
 #figure(
   block[
@@ -716,7 +736,7 @@ To quantify what each precision tier buys in physical accuracy and what it costs
       [*---*],
     )
   ],
-  caption: [Full `14`-stage `M0`--`M8c` wall-clock scaling matrix (in seconds) across all five precision tiers on `G4 Blackwell`, including the `11`-stage deterministic subtotal (`M0`--`M8b`), `M8c` warp-batched/BEPU stages, `extreme / fast` growth ratios, and `M2 CPU (extreme) / G4 (extreme)` speedup factors on shared stages (`M2`--`M8a`).],
+  caption: [Full `14`-stage `M0`--`M8c` wall-clock scaling matrix (in seconds) across all five precision tiers on `G4 Blackwell`, including the `11`-stage deterministic subtotal (`M0`--`M8b`), the `M8c` batched S-curve and BEPU stages, `extreme / fast` growth ratios, and `M2 CPU (extreme) / G4 (extreme)` speedup factors on shared stages (`M2`--`M8a`).],
 ) <tab:bench-pareto-stages>
 
 #figure(
@@ -771,16 +791,22 @@ To quantify what each precision tier buys in physical accuracy and what it costs
           place(top + left, line(start: (xx, y-rho), end: (xxn, yn-rho), stroke: 1.3pt + rgb("#2563eb")))
           place(top + left, line(start: (xx, y-tf), end: (xxn, yn-tf), stroke: 1.3pt + rgb("#dc2626")))
         }
-        place(top + left, dx: xx - 2.3pt, dy: y-rho - 2.3pt)[#circle(radius: 2.3pt, fill: rgb("#2563eb"))]
-        place(top + left, dx: xx - 2.3pt, dy: y-tf - 2.3pt)[#circle(radius: 2.3pt, fill: rgb("#dc2626"))]
+        // Points are marked with × crosses, as in every report chart.
+        let cross(cx, cy, col) = {
+          let h = 2.6pt
+          place(top + left, line(start: (cx - h, cy - h), end: (cx + h, cy + h), stroke: 1.2pt + col))
+          place(top + left, line(start: (cx - h, cy + h), end: (cx + h, cy - h), stroke: 1.2pt + col))
+        }
+        cross(xx, y-rho, rgb("#2563eb"))
+        cross(xx, y-tf, rgb("#dc2626"))
         let lx = if t == "fine" { xx + 2pt } else { xx - 9pt }
         let ly = if t == "fine" { y-rho - 11pt } else { y-rho - 10pt }
         place(top + left, dx: lx, dy: ly)[#text(size: 5.8pt, fill: rgb("#1e3a8a"))[#t]]
       }
       #place(top + left, dx: 64pt, dy: 141pt)[#text(size: 6.3pt, fill: luma(70))[Pure M8b GPU Solver Time (s, log10)]]
       #place(top + left, dx: 42pt, dy: 112pt)[
-        #text(size: 6.0pt, fill: rgb("#2563eb"))[● |$Delta rho$| (pcm)] #h(6pt)
-        #text(size: 6.0pt, fill: rgb("#dc2626"))[● |$Delta T_"f,max"$| (K)]
+        #text(size: 6.0pt, fill: rgb("#2563eb"))[× |$Delta rho$| (pcm)] #h(6pt)
+        #text(size: 6.0pt, fill: rgb("#dc2626"))[× |$Delta T_"f,max"$| (K)]
       ]
     ],
     box(width: 100%, height: 158pt, stroke: 0.6pt + luma(185), radius: 3pt, fill: rgb("#fcfcfd"))[
@@ -842,11 +868,11 @@ To quantify what each precision tier buys in physical accuracy and what it costs
 }
 
 #guide-box([Tier-Selection Guidance From the G4 Pareto Curve], [
-  - *`fast` (#sci(suite-total-s(g4t-suite.at("fast")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("fast").at("solver_wall_s"), sig: 3) s `M8b`):* Instant CI regression and wiring check (`Hex1 × 8L`, $#sci(dr-fast, sig: 4, plus: true) thin "pcm"$ / $#sci(dt-fast, sig: 3, plus: true) thin "K"$ coarse bias, `M8c` `S3` / `20 s` truncated BEPU).
-  - *`standard` (#sci(suite-total-s(g4t-suite.at("standard")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("standard").at("solver_wall_s"), sig: 3) s `M8b`):* Quick baseline check (`Hex1 × 18L`, $#sci(dr-std, sig: 4, plus: true) thin "pcm"$ / $#sci(dt-std, sig: 3, plus: true) thin "K"$ bias, already runs the full `220,560 × 33G` core in #sci(g4t-m8b.at("standard").at("spx33g_wall_s"), sig: 3) s and full `100 s` `ULOF` `59/59` boiling BEPU).
-  - *`fine` (#sci(suite-total-s(g4t-suite.at("fine")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("fine").at("solver_wall_s"), sig: 3) s `M8b`) --- Design-Sweep Knee:* Upgrading `Hex1 -> Tri(1)` and `18L` $arrow.r$ `40L` slashes `Conf1` error $#sci(calc.abs(dr-std / dr-fine), sig: 2) times$ ($#sci(dr-fine, sig: 4, plus: true) thin "pcm"$) and $T_"f,max"$ error $#sci(calc.abs(dt-std / dt-fine), sig: 2) times$ ($#sci(dt-fine, sig: 3, plus: true) thin "K"$) for only $#sci(dt-m8b-std-fine, sig: 2, plus: true) thin "s"$ in `M8b`, and locks onto the production `S21` (`Tri(1) × 40L`) `M8c` BEPU/S-curve operator.
-  - *`ultra` (#sci(suite-total-s(g4t-suite.at("ultra")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("ultra").at("solver_wall_s"), sig: 3) s `M8b`) --- Production V&V Sweet Spot:* `Tri(2) × 40L` + `48+16` pin shells reaches $#sci(dr-ultra, sig: 3, plus: true) thin "pcm"$ on `Conf1`, $#sci(dt-ultra-f, sig: 2, plus: true) thin "K"$ on Tier 2b fuel peak ($#sci(dt-ultra-ci, sig: 2, plus: true) thin "K"$ on inner clad, $#sci(dt-ultra-na, sig: 2, plus: true) thin "K"$ on Na outlet), `<=` #sci(g4t-tr.at("ultra").at(5), sig: 1)% `PCQM` transient error, and exact `M4` breeding metrics at $#sci(ext-m08b-s / suite-m0-m8b-s(g4t-suite.at("ultra")), sig: 2) times$ lower deterministic `M0`--`M8b` wall time ($#sci(ext-suite-s / suite-total-s(g4t-suite.at("ultra")), sig: 2) times$ lower `14`-stage time) than `extreme`.
-  - *`extreme` (#sci(suite-total-s(g4t-suite.at("extreme")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("extreme").at("solver_wall_s"), sig: 3) s `M8b`):* Authoritative archival baseline (`Tri(2) × 60L` `1,323,360` cells, `200 × 200 × 360` depletion, `4,800`-step BDF-2), still achieving up to $#sci(max-cpu-g4-ratio, sig: 3) times$ speedup over `M2 CPU (extreme)` across shared stages.
+  - *`fast` (#sci(suite-total-s(g4t-suite.at("fast")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("fast").at("solver_wall_s"), sig: 3) s `M8b`):* CI regression and wiring check (`Hex1 × 8L`, $#sci(dr-fast, sig: 4, plus: true) thin "pcm"$ / $#sci(dt-fast, sig: 3, plus: true) thin "K"$ coarse bias; `M8c` runs a 3-point S-curve and `20 s` transients).
+  - *`standard` (#sci(suite-total-s(g4t-suite.at("standard")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("standard").at("solver_wall_s"), sig: 3) s `M8b`):* Quick baseline check (`Hex1 × 18L`, $#sci(dr-std, sig: 4, plus: true) thin "pcm"$ / $#sci(dt-std, sig: 3, plus: true) thin "K"$ bias). It already runs the full `220,560 × 33G` core in #sci(g4t-m8b.at("standard").at("spx33g_wall_s"), sig: 3) s, an 11-point `M8c` S-curve and the full `100 s` CRW and ULOF BEPU (#raw(find-suite-row(g4t-suite.at("standard"), "m8c_transient").at(4))).
+  - *`fine` (#sci(suite-total-s(g4t-suite.at("fine")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("fine").at("solver_wall_s"), sig: 3) s `M8b`) --- Design-Sweep Knee:* Upgrading `Hex1 -> Tri(1)` and `18L` $arrow.r$ `40L` slashes `Conf1` error $#sci(calc.abs(dr-std / dr-fine), sig: 2) times$ ($#sci(dr-fine, sig: 4, plus: true) thin "pcm"$) and $T_"f,max"$ error $#sci(calc.abs(dt-std / dt-fine), sig: 2) times$ ($#sci(dt-fine, sig: 3, plus: true) thin "K"$) for only $#sci(dt-m8b-std-fine, sig: 2, plus: true) thin "s"$ in `M8b`. It is also the first tier with the 21-point `M8c` S-curve, on the same `Tri(1) × 40L` `33G` core as `standard`.
+  - *`ultra` (#sci(suite-total-s(g4t-suite.at("ultra")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("ultra").at("solver_wall_s"), sig: 3) s `M8b`) --- Production V&V Sweet Spot:* `Tri(2) × 40L` + `48+16` pin shells reaches $#sci(dr-ultra, sig: 3, plus: true) thin "pcm"$ on `Conf1`, $#sci(dt-ultra-f, sig: 2, plus: true) thin "K"$ on Tier 2b fuel peak ($#sci(dt-ultra-ci, sig: 2, plus: true) thin "K"$ on inner clad, $#sci(dt-ultra-na, sig: 2, plus: true) thin "K"$ on Na outlet), `<=` #sci(g4t-tr.at("ultra").at(5), sig: 1)% `PCQM` transient error, and an `M4` beginning-of-cycle breeding ratio within $#sci(calc.abs(float(g4t-dep-br.at("ultra").at(4)) - float(g4t-dep-br.at("extreme").at(4))), sig: 2)$ of `extreme`, at $#sci(ext-m08b-s / suite-m0-m8b-s(g4t-suite.at("ultra")), sig: 2) times$ lower deterministic `M0`--`M8b` wall time ($#sci(ext-suite-s / suite-total-s(g4t-suite.at("ultra")), sig: 2) times$ lower `14`-stage time) than `extreme`.
+  - *`extreme` (#sci(suite-total-s(g4t-suite.at("extreme")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("extreme").at("solver_wall_s"), sig: 3) s `M8b`):* Reference tier of every $Delta$ above (`Tri(2) × 60L` `1,323,360` cells, `200 × 200 × 360` depletion, `4,800`-step BDF-2), still achieving up to $#sci(max-cpu-g4-ratio, sig: 3) times$ speedup over `M2 CPU (extreme)` across shared stages.
 ])
 
 = Live Tier 2b GPU Benchmark Visualizations
@@ -866,7 +892,7 @@ To quantify what each precision tier buys in physical accuracy and what it costs
         image("results_gpu/" + slot + "/m8b_gpu_subchannel_outlet.svg", width: 100%),
         image("results_gpu/" + slot + "/m8b_gpu_hot_pin_axial.svg", width: 100%),
       ),
-      caption: [Benchmark verification maps on #label (#raw("tier=" + kv.at("precision_tier", default: "standard"))): `546`-subchannel MOX outlet temperature (left) and hot MOX pin axial thermal profile from GPU `TDMA` (#kv.at("tier2b_th_pins") pins, right).],
+      caption: [Benchmark verification maps on #label (#raw("tier=" + kv.at("precision_tier", default: "standard"))): `546`-subchannel MOX outlet temperature (left) and the axial thermal profile of the cladding-limiting pin named in the chart title, from the GPU `TDMA` over #kv.at("tier2b_th_pins") pins (right; the core-wide peak-fuel pin can be elsewhere).],
     )
   ]
 }

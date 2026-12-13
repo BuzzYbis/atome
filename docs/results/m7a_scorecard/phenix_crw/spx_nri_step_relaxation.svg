@@ -1,42 +1,45 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
-  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 520" width="760" height="520">
+  <rect x="0" y="0" width="760" height="520" fill="#ffffff"/>
   <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
-    <text x="381.06" y="28" text-anchor="middle" font-size="21.6" font-weight="700">Superphénix Part II (-25 pcm NRI): Adaptive PCQM Macro-Step</text>
-    <line x1="248.23" y1="46.00" x2="248.23" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="248.23" y1="428.00" x2="248.23" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="248.23" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">5</text>
-    <line x1="411.48" y1="46.00" x2="411.48" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="411.48" y1="428.00" x2="411.48" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="411.48" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">10</text>
-    <line x1="574.74" y1="46.00" x2="574.74" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="574.74" y1="428.00" x2="574.74" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="574.74" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">15</text>
-    <line x1="738.00" y1="46.00" x2="738.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="738.00" y1="428.00" x2="738.00" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="738.00" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">20</text>
-    <line x1="85.00" y1="428.00" x2="738.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="79.00" y1="428.00" x2="85.00" y2="428.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="73.00" y="428.00" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
-    <line x1="85.00" y1="355.23" x2="738.00" y2="355.23" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="79.00" y1="355.23" x2="85.00" y2="355.23" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="73.00" y="355.23" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">100</text>
-    <line x1="85.00" y1="282.46" x2="738.00" y2="282.46" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="79.00" y1="282.46" x2="85.00" y2="282.46" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="73.00" y="282.46" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">200</text>
-    <line x1="85.00" y1="209.69" x2="738.00" y2="209.69" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="79.00" y1="209.69" x2="85.00" y2="209.69" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="73.00" y="209.69" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">300</text>
-    <line x1="85.00" y1="136.92" x2="738.00" y2="136.92" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="79.00" y1="136.92" x2="85.00" y2="136.92" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="73.00" y="136.92" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">400</text>
-    <line x1="85.00" y1="64.16" x2="738.00" y2="64.16" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="79.00" y1="64.16" x2="85.00" y2="64.16" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="73.00" y="64.16" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">500</text>
-    <polygon points="85.00,428.00 85.00,427.27 85.04,427.02 85.10,426.67 85.18,426.21 85.29,425.58 85.44,424.74 85.64,423.59 85.90,422.05 86.26,419.97 86.75,417.16 87.41,413.37 88.29,408.25 89.49,401.33 91.10,392.00 93.28,379.40 96.23,362.39 100.20,339.43 105.57,308.43 112.81,266.58 122.59,210.09 135.79,133.81 152.11,64.16 168.44,64.16 184.77,64.16 201.09,64.16 217.42,64.16 233.74,64.16 250.07,64.16 266.40,64.16 282.72,64.16 299.05,64.16 315.37,64.16 331.70,64.16 348.02,64.16 364.35,64.16 380.68,64.16 397.00,64.16 413.33,64.16 429.65,64.16 445.98,64.16 462.31,64.16 478.63,64.16 494.96,64.16 511.28,64.16 527.61,64.16 543.93,64.16 560.26,64.16 576.59,64.16 592.91,64.16 609.24,64.16 625.56,64.16 641.89,64.16 658.22,64.16 674.54,64.16 690.87,64.16 707.19,64.16 723.52,64.16 738.00,105.26 738.00,428.00" fill="#1d4ed8" fill-opacity="0.09" stroke="none"/>
-    <polyline points="85.00,427.27 85.04,427.02 85.10,426.67 85.18,426.21 85.29,425.58 85.44,424.74 85.64,423.59 85.90,422.05 86.26,419.97 86.75,417.16 87.41,413.37 88.29,408.25 89.49,401.33 91.10,392.00 93.28,379.40 96.23,362.39 100.20,339.43 105.57,308.43 112.81,266.58 122.59,210.09 135.79,133.81 152.11,64.16 168.44,64.16 184.77,64.16 201.09,64.16 217.42,64.16 233.74,64.16 250.07,64.16 266.40,64.16 282.72,64.16 299.05,64.16 315.37,64.16 331.70,64.16 348.02,64.16 364.35,64.16 380.68,64.16 397.00,64.16 413.33,64.16 429.65,64.16 445.98,64.16 462.31,64.16 478.63,64.16 494.96,64.16 511.28,64.16 527.61,64.16 543.93,64.16 560.26,64.16 576.59,64.16 592.91,64.16 609.24,64.16 625.56,64.16 641.89,64.16 658.22,64.16 674.54,64.16 690.87,64.16 707.19,64.16 723.52,64.16 738.00,105.26" fill="none" stroke="#1d4ed8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
-    <rect x="85.00" y="46.00" width="653.00" height="382.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
-    <text x="411.50" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">Time [s]</text>
-    <text x="26.54" y="237.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.54 237.00)">Macro Step Δt<tspan font-size="13.3" baseline-shift="sub">shape</tspan> [ms]</text>
+    <text x="381.06" y="36.0" text-anchor="middle" font-size="21.6" font-weight="700">Superphénix Part II (-25 pcm NRI): Adaptive PCQM Macro-Step</text>
+    <line x1="269.98" y1="58.00" x2="269.98" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="269.98" y1="440.00" x2="269.98" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="269.98" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">5</text>
+    <line x1="423.98" y1="58.00" x2="423.98" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="423.98" y1="440.00" x2="423.98" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="423.98" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">10</text>
+    <line x1="577.99" y1="58.00" x2="577.99" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="577.99" y1="440.00" x2="577.99" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="577.99" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">15</text>
+    <line x1="732.00" y1="58.00" x2="732.00" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="732.00" y1="440.00" x2="732.00" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="732.00" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">20</text>
+    <line x1="116.00" y1="440.00" x2="732.00" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="108.00" y1="440.00" x2="116.00" y2="440.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="102.00" y="440.00" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="116.00" y1="376.33" x2="732.00" y2="376.33" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="108.00" y1="376.33" x2="116.00" y2="376.33" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="102.00" y="376.33" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">100</text>
+    <line x1="116.00" y1="312.67" x2="732.00" y2="312.67" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="108.00" y1="312.67" x2="116.00" y2="312.67" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="102.00" y="312.67" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">200</text>
+    <line x1="116.00" y1="249.00" x2="732.00" y2="249.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="108.00" y1="249.00" x2="116.00" y2="249.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="102.00" y="249.00" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">300</text>
+    <line x1="116.00" y1="185.33" x2="732.00" y2="185.33" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="108.00" y1="185.33" x2="116.00" y2="185.33" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="102.00" y="185.33" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">400</text>
+    <line x1="116.00" y1="121.67" x2="732.00" y2="121.67" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="108.00" y1="121.67" x2="116.00" y2="121.67" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="102.00" y="121.67" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">500</text>
+    <line x1="116.00" y1="58.00" x2="732.00" y2="58.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="108.00" y1="58.00" x2="116.00" y2="58.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="102.00" y="58.00" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">600</text>
+    <polygon points="116.00,440.00 116.00,439.36 116.04,439.14 116.10,438.84 116.17,438.43 116.28,437.89 116.41,437.15 116.60,436.15 116.85,434.80 117.19,432.98 117.65,430.52 118.27,427.20 119.11,422.72 120.23,416.67 121.76,408.50 123.82,397.48 126.59,382.60 130.34,362.51 135.40,335.39 142.24,298.77 151.46,249.34 163.91,182.61 179.31,121.67 194.71,121.67 210.11,121.67 225.51,121.67 240.92,121.67 256.32,121.67 271.72,121.67 287.12,121.67 302.52,121.67 317.92,121.67 333.32,121.67 348.72,121.67 364.12,121.67 379.52,121.67 394.92,121.67 410.32,121.67 425.72,121.67 441.13,121.67 456.53,121.67 471.93,121.67 487.33,121.67 502.73,121.67 518.13,121.67 533.53,121.67 548.93,121.67 564.33,121.67 579.73,121.67 595.13,121.67 610.53,121.67 625.93,121.67 641.34,121.67 656.74,121.67 672.14,121.67 687.54,121.67 702.94,121.67 718.34,121.67 732.00,157.63 732.00,440.00" fill="#2563eb" fill-opacity="0.09" stroke="none"/>
+    <polyline points="116.00,439.36 116.04,439.14 116.10,438.84 116.17,438.43 116.28,437.89 116.41,437.15 116.60,436.15 116.85,434.80 117.19,432.98 117.65,430.52 118.27,427.20 119.11,422.72 120.23,416.67 121.76,408.50 123.82,397.48 126.59,382.60 130.34,362.51 135.40,335.39 142.24,298.77 151.46,249.34 163.91,182.61 179.31,121.67 194.71,121.67 210.11,121.67 225.51,121.67 240.92,121.67 256.32,121.67 271.72,121.67 287.12,121.67 302.52,121.67 317.92,121.67 333.32,121.67 348.72,121.67 364.12,121.67 379.52,121.67 394.92,121.67 410.32,121.67 425.72,121.67 441.13,121.67 456.53,121.67 471.93,121.67 487.33,121.67 502.73,121.67 518.13,121.67 533.53,121.67 548.93,121.67 564.33,121.67 579.73,121.67 595.13,121.67 610.53,121.67 625.93,121.67 641.34,121.67 656.74,121.67 672.14,121.67 687.54,121.67 702.94,121.67 718.34,121.67 732.00,157.63" fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="116.00" y="58.00" width="616.00" height="382.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <text x="424.00" y="505.00" text-anchor="middle" font-size="27.0" font-weight="600" fill="#0f172a">Time [s]</text>
+    <text x="34.57" y="249.00" text-anchor="middle" font-size="27.0" font-weight="600" fill="#0f172a" transform="rotate(-90 34.57 249.00)">Macro Step Δt<tspan font-size="19.4" baseline-shift="sub">shape</tspan> [ms]</text>
   </g>
 </svg>

@@ -1,115 +1,156 @@
-# Atome
+<p align="center">
+  <img src="docs/assets/logo_atome_readme.svg" alt="Atome project logo" width="500">
+</p>
 
-> **A formally specified, verification-driven nuclear reactor core simulation suite (`OxCaml → HDF5/JSON → Rust`).**
 
-Atome is under active development. Milestones `M0`–`M5` are implemented and verified (continuous physics spec `ATOME-SPEC-01`, numerical/software API spec `ATOME-SPEC-02`, simulation results report `ATOME-REPORT-01`, closed spec ledger [`docs/REVIEW_SPEC.md`](docs/REVIEW_SPEC.md), OxCaml pipeline [`service_a/`](service_a) with `17` unit/QCheck tests, Rust core workspace [`service_b/`](service_b) with `77` tests across `atome-kernel`, `atome-data`, `atome-io`, `atome-mesh`, `atome-neutronics`, `atome-depletion`, `atome-th`, `atome-viz`, and `atome-cli`, `111` Creusot proof files, and `28` Kani bounded model-checking harnesses), with `M6`–`M7b` proceeding along [`docs/ROADMAP.md`](docs/ROADMAP.md).
+> **A formally specified, verification-driven nuclear reactor core simulation suite (`OxCaml → HDF5/JSON → Rust/CUDA`).**
 
----
+Atome simulates the core of a sodium-cooled fast reactor: neutron transport, isotopic depletion, liquid-sodium thermal-hydraulics, reactivity feedbacks, stiff transients and uncertainty propagation, from one pin to the whole 919-assembly Superphénix core. Milestones `M0`–`M8c` are implemented and documented. `M9` (optional local pin-mesh neutronics) and `M10` (accuracy × speed × proof scorecard) come next; see [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-## Objective & Physics Scope
-
-Atome simulates coupled neutron transport, isotopic depletion, liquid-metal thermal-hydraulics, reactivity feedbacks, and stiff fast-reactor transients across a reactor's life cycle.
-
-- **Primary Validation Baseline:** French **Superphénix 1** ($3000\;\text{MW}_{\text{th}}$ pool-type MOX Sodium-cooled Fast Reactor), alongside the OECD/NEA SFR benchmark and IAEA PHÉNIX End-of-Life experiments.
-- **Modular Multi-Reactor Extensibility:** Core abstractions (`GeometryEngine`, `CoolantEos`, `NeutronicsOperator`, `DepletionEngine`) are structured so thermal-spectrum and fluid-fuel architectures (PWR, BWR, CANDU, MSR) plug in cleanly.
-- **Core Capabilities:**
-  - Multi-group Simplified $\mathrm{P}_3$ ($\mathrm{SP}_3$) transport with exact Diffusion ($\mathrm{P}_1$) recovery and Marshak boundary conditions on `RZ`, `Hex2D`, and 3D `HexZ` meshes (plus Level 2 Trigonal-$Z$ NEM).
-  - Bondarenko resonance self-shielding ($\sqrt{T}$ Doppler, $\ln\sigma_0$), Superhomogenization (SPH) for control rods, and general Bateman depletion via substepped `CRAM-14/16` (`IPF`/`PFD`) with `CE/LI`–`LE/QI` flux coupling.
-  - Multi-channel 1D liquid-sodium thermal-hydraulics (Fink–Leibowitz EOS, Cheng–Todreas wire-wrapped bundle friction, Schad-Modified / Mikityuk liquid-metal heat transfer, Carbajo/Lucuta MOX fuel pin conduction).
-  - Stiff fast-reactor transient integration ($\Lambda \approx 4.94 \times 10^{-7}\;\text{s}$) via Predictor-Corrector Quasi-Static Method (`PCQM` + Radau IIA) and `DirectImplicit` BDF-1/BDF-2 fallback.
+> **Nuclear data:** every result published so far uses synthetic cross sections (two-group and analytic 33-group bundles). The `JEFF-3.3` pipeline (NJOY2016 + OpenMC, with `MF31/33/35` covariances) builds the real 33-group bundle, and every solver accepts it through `--bundle`.
 
 ---
 
-## Architecture & Verification Strategy
+## What Atome Solves
 
-Atome decouples nuclear data processing from numerical linear algebra across an immutable, SHA-256-verified HDF5/JSON contract (`NuclearDataBundle` v1.0, where `manifest.json` holds compact metadata only and 100% of numerical bulk lives in binary `bundle.h5`):
+- **Neutronics:** multigroup Simplified $\mathrm{P}_3$ ($\mathrm{SP}_3$) and diffusion ($\mathrm{P}_1$) with Marshak boundaries on `RZ`, `Hex2D` and 3D `HexZ` meshes.
+  - Level 1: finite volumes.
+  - Level 2: Trigonal-$Z$ nodal expansion (NEM).
+  - Eigenvalues by Wielandt-shifted power iteration with 1-/2-group `odCMFD` acceleration, plus the discrete adjoint.
+  - Control-rod cusping mitigation and 117,493-pin power reconstruction.
+- **Nuclear data:** Bondarenko self-shielding with $\sqrt{T}$ Doppler interpolation, SPH equivalence for absorbers, ECCO-33 group structure and pin form factors (bundle schema `2.0.0`).
+- **Depletion:** substepped `CRAM-16`/`CRAM-14` (`IPF`/`PFD`) on general Bateman chains, with `CE/LI` and `LE/QI` predictor–corrector flux coupling.
+- **Thermal-hydraulics:**
+  - multi-channel liquid sodium (Fink–Leibowitz properties, Cheng–Todreas friction, Schad-Modified / Mikityuk heat transfer);
+  - radial MOX pin conduction with Ross–Stoute gap conductance;
+  - the wire-wrapped 546/186-subchannel model of the hottest assemblies;
+  - Anderson-accelerated neutronics–TH coupling.
+- **Transients:** the Predictor-Corrector Quasi-Static method (`PCQM` with Radau IIA point kinetics) and direct `BDF-2`, with ANS-5.1 decay heat, Doppler, sodium-density, expansion and load-pad feedback. Cases: control-rod withdrawal, rod ejection and unprotected loss of flow.
+- **Uncertainty (`M8c`, `atome-uq`):** seeded Monte Carlo ensembles over nuclear-data and closure uncertainties, with Wilks 95/95 bounds, Spearman sensitivities, CDFs and transient envelopes. Replicas run in lockstep lanes on the GPU.
+- **GPU (`M8b`, `atome-cuda`):** device-resident 33-group `odCMFD` eigen solves, batched `CRAM-16` and the full-core pin-by-pin subchannel solve, all checked against a SHA-256-sealed CPU oracle.
 
-```text
-JEFF-3.3 / ENDF-6 ──▶ service_a/ (OxCaml 5.4.0+ox) ──▶ NuclearDataBundle v1.0 ──▶ atome-io ──▶ pure Rust + Creusot solvers
-```
+**Measured on the 96 GB RTX PRO 6000 Blackwell (Colab `g4`, `extreme` tier, synthetic data):**
+- a 33-group full-core eigen solve (220,560 cells, 14.6 M unknowns) in 0.93 s and 4.4 GB of device memory;
+- the full-core pin-resolved thermal-hydraulics (117,493 pins, 237,318 subchannels) in 0.86 s;
+- the 21-point 33-group S-curve in 41 s;
+- the 59-replica coupled steady-state BEPU in 75 s.
 
-- **Strict Pure / IO Separation:** Inside [`service_b/`](service_b), `atome-io` is the sole crate performing nuclear-data bundle filesystem, HDF5, JSON, and SHA-256 I/O (with `atome-viz` handling `.vtu`/`.pvd` ParaView, `plotters`, and CSV output export). `atome-kernel`, `atome-data`, and all physics crates (`atome-mesh`, `atome-neutronics`, `atome-depletion`, `atome-th`) are 100% pure.
-- **Thin Entry Points:** Both `service_a/bin/main.ml` and `service_b/crates/atome-cli/src/main.rs` are single-line delegators into library code.
-- **GPU-Ready FP64 Data Layouts:** `atome-data` stores contiguous flat `Vec<f64>` SoA and `u32`-indexed CSR buffers ready for zero-transformation upload to large-GPU simulation backends.
-- **Three-Layer Verification:**
-  1. **Layer 0:** Single-source Creusot `Real` closure proofs (`atome-kernel::{closures, marshak}`) + exact rational (`i128`) & primary literature table tests (`ORNL/TM-2000/351`, `IAEA-TECDOC-1496`, `ANL/RE-95/2`, `DASSH`).
-  2. **Layer 1:** Analytical specification proofs `P1`–`P5` (SPD, exact perturbation, Bateman positivity/conservation, Marshak invertibility, discrete adjoint, TDMA & enthalpy conservation).
-  3. **Layer 2:** Compile-time OxCaml phantom units & QCheck properties ([`service_a/`](service_a)), deductive `cargo creusot` proofs `C1`–`C14` on [`atome-kernel`](service_b/crates/atome-kernel), MMS $O(h^2, \Delta t^2)$ sweeps, and international SFR benchmarks.
+Sources: [`docs/results_gpu/g4/`](docs/results_gpu/g4).
 
 ---
 
-## Repository & Documentation Index
+## Documentation
+
+The reports are Typst documents compiled into `export/` by `make docs` (CI also uploads the PDFs as artifacts).
+
+| Document | Source | Content |
+| :--- | :--- | :--- |
+| **ATOME-SPEC-01** (v2.0) | [`docs/main_physics.typ`](docs/main_physics.typ) | Continuous physical model: neutronics, nuclear data and covariances, depletion, thermal-hydraulics, feedbacks, validation cases |
+| **ATOME-SPEC-02** (v2.0) | [`docs/main_numerics.typ`](docs/main_numerics.typ) | Numerical methods as built: discretizations, eigen and adjoint solvers with `odCMFD` and GPU execution, transients, depletion, TH coupling, the `M8c` ensemble engine, the data–solver API and the verification matrix |
+| **ATOME-REPORT-01** (v2.0) | [`docs/main_results.typ`](docs/main_results.typ) | Simulation results: figures and tables from [`docs/results/`](docs/results) (Apple M2) and [`docs/results_gpu/`](docs/results_gpu) (CUDA slots) |
+| **ATOME-BENCH-01** (v1.2) | [`docs/main_benchmarks.typ`](docs/main_benchmarks.typ) | Cross-hardware performance, precision tiers and the GPU Pareto study |
+| **ATOME-GUIDE-01** (v1.5) | [`docs/main_guide.typ`](docs/main_guide.typ) | Plain-language walkthrough of every figure, and how to run each milestone |
 
 | Path | Description |
 | :--- | :--- |
-| [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | Repository architecture, crate/module layout & layering boundaries |
-| [`docs/USAGE.md`](docs/USAGE.md) | Step-by-step usage guide: running simulations only (Linux/macOS) and full contributor setup (Service A, proofs, docs, profiling, CUDA) |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Engineering milestones (`M0`–`M7b`), proof gates & execution strategy |
-| [`docs/REVIEW_SPEC.md`](docs/REVIEW_SPEC.md) | Closed technical specification review ledger (`REV-001`–`REV-055`, Status: Closed) |
-| [`docs/REVIEW.md`](docs/REVIEW.md) | M0–M3 implementation audit findings & gate tracker |
-| [`docs/main_physics.typ`](docs/main_physics.typ) | **ATOME-SPEC-01:** Continuous Physical & Mathematical Model Specification (PDF built via `typst compile` or CI `atome-spec-pdfs` artifact) |
-| [`docs/main_numerics.typ`](docs/main_numerics.typ) | **ATOME-SPEC-02:** Numerical Methods, Solver Architecture & Data–Solver API (PDF built via `typst compile` or CI `atome-spec-pdfs` artifact) |
-| [`docs/main_results.typ`](docs/main_results.typ) | **ATOME-REPORT-01:** Reproducible Simulation Verification Report embedding SVG heatmaps, charts & CSV tables from [`docs/results/`](docs/results) |
-| [`docs/references.yml`](docs/references.yml) | Hayagriva bibliography of primary physics and numerical literature |
-| [`service_a/`](service_a) | OxCaml Nuclear Data Pipeline (`atome_units`, `atome_endf`, `atome_bundle`) |
-| [`service_b/`](service_b) | Rust Core Physics Solver workspace (`atome-kernel`, `atome-data`, `atome-io`, `atome-{mesh,neutronics,depletion,th,viz,cli}`) |
-| [`Makefile`](Makefile) | Unified root build, lint, test, Creusot/Kani proof, demo & report shortcuts (`make help`) |
-| [`scripts/ci.sh`](scripts/ci.sh) | Unified zero-Python CI script (Typst PDFs, Service A, Service B + Creusot, Z3 SMT2) |
-| [`service_b/.clippy.toml`](service_b/.clippy.toml) | Strict workspace Clippy complexity, line-length, and panic-free production rules |
+| [`docs/USAGE.md`](docs/USAGE.md) | Step-by-step usage: running simulations only (Linux/macOS), full contributor setup, Colab GPU runs |
+| [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | Repository architecture, crate/module layout and layering boundaries |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Milestones `M0`–`M10`, proof obligations and test gates |
+| [`docs/REVIEW.md`](docs/REVIEW.md) | Implementation log: findings, fixes and measurements per milestone |
+| [`docs/M8C_DESIGN.md`](docs/M8C_DESIGN.md) | Design note of the `M8c` uncertainty engine |
+| [`docs/G4_RUN_PLAN.md`](docs/G4_RUN_PLAN.md) | Plan of the full-scale run on the 96 GB Blackwell GPU |
+| [`docs/references.yml`](docs/references.yml) | Bibliography (Hayagriva), DOIs checked against Crossref |
 
 ---
 
-## Building & Verification Commands
+## Architecture & Verification
 
-For step-by-step instructions — starting with **running simulations only** (safe Rust CLI on Linux/macOS, no OCaml/Creusot/Typst required) and continuing to the **full contributor setup** (Service A, Creusot/Kani proofs, Typst PDFs, profiling, and CUDA) — see [`docs/USAGE.md`](docs/USAGE.md).
+Nuclear-data processing and the solvers are separated by an immutable, SHA-256-sealed contract, the `NuclearDataBundle`. Its `manifest.json` holds the metadata and `bundle.h5` holds every number. Schema `2.0.0` adds per-nuclide covariances under `/uq/covariances/` to the `1.5` pin form factors.
+
+```text
+JEFF-3.3 / ENDF-6 ──▶ NJOY2016 + OpenMC ──▶ service_a/ (OxCaml 5.4.0+ox) ──▶ NuclearDataBundle 2.0.0 ──▶ atome-io ──▶ Rust solvers (CPU) / atome-cuda (GPU)
+```
+
+- **[`service_a/`](service_a) (OxCaml):** reads ENDF-6, GENDF and `ERRORR` tapes, writes the NJOY2016 and OpenMC decks, condenses to the bundle's groups, applies SPH, and assembles the covariance factors. Units and group directions are checked at compile time.
+- **[`service_b/`](service_b) (Rust workspace):**
+  - pure crates: `atome-kernel` (proved indexing and control logic), `atome-data`, `atome-mesh`, `atome-neutronics`, `atome-depletion`, `atome-th` and `atome-uq`;
+  - I/O confined to `atome-io` (bundles) and `atome-viz` (figures, VTK, CSV);
+  - `atome-cli` as the entry point;
+  - `atome-cuda` (CUDA C++ kernels compiled at run time with NVRTC) outside the workspace, behind `--features cuda`.
+- **Verification:**
+  1. **Formal proofs:** deductive Creusot proofs of the obligations `C1`–`C32` on `atome-kernel` (Why3 with Alt-Ergo, Z3 and CVC5), replayed in CI, and Kani bounded model checking of the floating-point rules.
+  2. **Analytical proofs:** the specification proofs `P1`–`P5` (SPD operators, Bateman positivity and conservation, Marshak invertibility, discrete adjoint, TDMA and enthalpy conservation).
+  3. **Tests:** manufactured-solution convergence orders, solver invariants (SP3→P1 limit, adjoint biorthogonality, null transients, closed-chain conservation, energy balance), and Service A ↔ Service B cross-language bundle tests.
+  4. **GPU parity:** four CPU-oracle suites recomputed on the device.
+  5. **Validation:** Superphénix start-up and transient benchmarks, OECD/NEA SFR cores, Phénix end-of-life control-rod withdrawal, the KGH feedback balance and the DASSH subchannel comparison.
+- **Status on 2026-12-13:** the Service B workspace passes 280 tests (8 long full-core cases run on demand), Service A passes 34, and `cargo clippy -D warnings` and `cargo fmt --check` are the lint gates.
+
+---
+
+## Running Atome
+
+Step-by-step instructions are in [`docs/USAGE.md`](docs/USAGE.md). They cover:
+- **running simulations only**, with the Rust CLI on Linux or macOS and no OCaml, Creusot or Typst;
+- the **full contributor setup**: Service A, proofs, PDFs, profiling and CUDA.
 
 > **Pinned Toolchain & System Dependencies:**
 > - **OxCaml (`service_a/`):** Pinned local switch `5.4.0+ox` (via `service_a/_opam`). Currently uses boxed `private float` units without `float#` syntax extensions yet, so standard OCaml 5.4+ or OxCaml `5.4.0+ox` builds cleanly until `float#` hot loops are enabled.
 > - **Rust & Creusot (`service_b/`):** Pinned via [`service_b/rust-toolchain.toml`](service_b/rust-toolchain.toml) (`nightly-2026-08-03`) with `cargo-creusot 0.14.0-dev` (`creusot-std` pinned via git rev in [`service_b/crates/atome-kernel/Cargo.toml`](service_b/crates/atome-kernel/Cargo.toml)), `Why3 1.8.2+git`, `why3find v1.3.0+dev`, `Z3`, `Alt-Ergo 2.6.2`, `CVC5 1.3.1` (excluding `cvc4` on Apple Silicon), plus optional `cargo-kani` for bounded `f64` model checking.
 > - **Typst:** `0.15.1` using `@preview/lovelace:0.3.1` (auto-cached by Typst on first online compile; not vendored in-repo, so offline builds require a populated Typst package cache).
 > - **System HDF5 (`hdf5`):** Native `libhdf5` + `pkg-config` (`brew install hdf5` on macOS; `libhdf5-dev pkg-config` on Debian/Ubuntu) is required by both `service_a` (`hdf5_stubs.c`) and `service_b` (`atome-io`).
+> - **CUDA (optional):** an NVIDIA GPU with a recent driver; kernels are compiled at run time with NVRTC for the detected architecture (`sm_75`–`sm_120`).
 
 ```zsh
-# Discover all root Make targets (zero Python)
-make help
+make help            # every root target (zero Python)
 
-# Fast pre-push gate (fmt-check, strict workspace Clippy, Service A/B tests, Creusot replay)
-make check
-
-# Run the full zero-Python CI suite (PDFs, Service A, Service B fmt/clippy/tests + Creusot replay + Kani if installed)
-make ci
-
-# Common individual targets:
-make clippy          # cargo clippy --workspace --all-targets -- -D warnings
+# Gates
+make check           # fmt-check, strict Clippy, Service A/B tests, Creusot replay
+make ci              # full CI script (PDFs, Service A, Service B, Creusot, Kani if installed)
 make test            # Service A (dune runtest) + Service B (cargo test --workspace --locked)
-make verify          # Creusot proof replay (atome-kernel) + Kani bounded model checking
-make demos           # Run all M2-M5 CLI demos into export/demos (override via OUT_DIR=...)
-make report          # Regenerate docs/results SVG/CSV assets and compile export/main_results.pdf
-make docs            # Compile ATOME-SPEC-01, ATOME-SPEC-02, ATOME-REPORT-01, and ATOME-GUIDE-01 into export/
-make profile         # Profile all fine M2-M5 cases (`profile-detail CASE=eigen|deplete|th|viz` for branch splits)
-make profile-kernels # Benchmark isolated kernels (`spmv`, `ic0`, `pcg`, `tdma`, `bondarenko`, `cram`)
-make perf-hotspots   # OS callstack + source-line hotspot table (`xctrace`/`atos` on macOS, `perf` on Linux)
-make perf-counters        # Hardware PMU Top-Down, IPC, CPU load & stalls (xctrace / Linux perf stat)
-make perf-kernel-counters # Micro-kernel hardware counters & CPU load (KERNEL=spmv|ic0|pcg|tdma|bondarenko|cram)
-make perf-asm             # Disassemble hot symbol `SYM=...` with source lines via `llvm-objdump`
-make clean                # Clean dune, cargo, and all files/subdirectories inside export/
-make clean-opam           # Run non-destructive opam clean (caches/logs/build dirs; keeps switch)
-make clean-all            # Clean build artifacts, export/ contents, and opam caches
+make verify          # Creusot replay (atome-kernel) + Kani bounded model checking
 
-# Or invoke the underlying tools directly:
-# 1. Compile Typst specifications and simulation report to PDF (export/ is gitignored)
-mkdir -p export && typst compile docs/main_physics.typ export/main_physics.pdf && typst compile docs/main_numerics.typ export/main_numerics.pdf && typst compile docs/main_results.typ export/main_results.pdf
+# Simulations on the CPU (outputs in export/ unless OUT_DIR=... is given)
+make demos           # M2–M6 demos: fixed source, eigen + adjoint, depletion, coupled TH, transients, KGH feedback
+make spx-bench       # M7a: 919-assembly Superphénix start-up (Part I)
+make m7b-bench       # M7b: Trigonal-Z NEM, 1G/2G odCMFD, rod cusping
+make m8a-bench       # M8a: hot-assembly 546/186-subchannel zoom
+make m8c-bench PRECISION=fast    # M8c: S-curve, steady BEPU, CRW/ULOF transient BEPU
 
-# 2. Build, test, and check formatting of Service A (OxCaml Nuclear Data Pipeline)
-#    Subcommands: build-from-endf, emit-synthetic-{2g,ecco33,b10}, sph-from-openmc, emit-njoy-deck, emit-openmc-supercell
-(cd service_a && opam exec --switch="$PWD" -- dune build && opam exec --switch="$PWD" -- dune runtest && opam exec --switch="$PWD" -- dune build @fmt)
+# GPU (CUDA, --features cuda)
+make cuda-check      # isolated CUDA build, Clippy and unit tests
+make m8b-bench       # M8b: 33G resident odCMFD + batched CRAM-16 + full-core subchannel TH
+make m8c-bench-gpu   # M8c on the device (lockstep replica lanes)
+./scripts/colab auto --precision ultra --mode gpu   # everything the Mac cannot run, on Google Colab, in one archive
+./scripts/colab cpu --mode jeff                     # JEFF-3.3 bundle with covariances (NJOY2016 + OpenMC), no GPU
 
-# 3. Check formatting, lint, test, and run Creusot/Kani on Service B
-#    CLI subcommands: inspect-bundle, verify-2g-kinf, viz-demo, solve-eigen-demo, deplete-demo, th-demo, report-assets
-(cd service_b && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked)
-(cd service_b && cargo creusot --replay -p atome-kernel)
-(cd service_b && cargo kani -p atome-data && cargo kani -p atome-kernel)
+# Reports
+make report-assets PRECISION=extreme   # regenerate docs/results/ (CPU figures and CSVs)
+make m8c-replot      # redraw the M8c figures of every GPU slot from their CSVs
+make docs            # compile the five reports into export/
+
+# Profiling
+make profile         # stage profiler on the M2–M5 cases (profile-detail CASE=eigen|deplete|th|viz)
+make profile-kernels # isolated kernels (spmv, ic0, pcg, tdma, bondarenko, cram)
+make profile-gpu     # GPU micro-benchmarks and the 33G CMFD stage breakdown
+make perf-hotspots   # callstack and source-line hotspots (xctrace/atos on macOS, perf on Linux)
+
+# Cleaning
+make clean           # dune, cargo and export/ contents
+make clean-all       # also the opam caches (keeps the switch)
 ```
+
+The tools can also be called directly:
+- **Service A** (`dune exec atome_service_a -- <command>`):
+  - bundles: `build-from-endf`, `emit-synthetic-{2g,ecco33,b10,spx-v15}`;
+  - decks: `emit-njoy-deck`, `emit-njoy-errorr-deck`, `emit-openmc-supercell`, `emit-openmc-tier1-decks`;
+  - other: `sph-from-openmc`, `inspect-errorr`, `version`.
+- **`atome-cli`** (`cargo run --release -p atome-cli -- <command>`):
+  - bundles: `inspect-bundle`, `verify-2g-kinf`;
+  - demos: `viz-demo`, `solve-eigen-demo`, `deplete-demo`, `th-demo`, `transient-demo`, `kgh-bench`;
+  - validation: `spx-bench`, `oecd-sfr-bench`, `phenix-crw-bench`, `m7a-scorecard`, `m7b-bench`, `m8a-bench`;
+  - uncertainty: `uq-ensemble`, `m8c-bench`, `m8c-replot`;
+  - reports: `report-assets`;
+  - GPU, with `--features cuda`: `m8b-bench`, `cuda-verify-oracle`, `report-assets-gpu`, `profile-gpu`.
 
 ---
 

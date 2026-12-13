@@ -1,56 +1,63 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490">
-  <rect x="0" y="0" width="760" height="490" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 520" width="760" height="520">
+  <rect x="0" y="0" width="760" height="520" fill="#ffffff"/>
   <g font-family="Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif" fill="#0f172a">
-    <text x="410.50" y="28" text-anchor="middle" font-size="22.0" font-weight="700">Steady-state BEPU, 59 replicas: k_eff (hot full power)</text>
-    <line x1="129.07" y1="86.00" x2="129.07" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="129.07" y1="428.00" x2="129.07" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="129.07" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.94</text>
-    <line x1="214.06" y1="86.00" x2="214.06" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="214.06" y1="428.00" x2="214.06" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="214.06" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.95</text>
-    <line x1="299.06" y1="86.00" x2="299.06" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="299.06" y1="428.00" x2="299.06" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="299.06" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.96</text>
-    <line x1="384.05" y1="86.00" x2="384.05" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="384.05" y1="428.00" x2="384.05" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="384.05" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.97</text>
-    <line x1="469.05" y1="86.00" x2="469.05" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="469.05" y1="428.00" x2="469.05" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="469.05" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.98</text>
-    <line x1="554.05" y1="86.00" x2="554.05" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="554.05" y1="428.00" x2="554.05" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="554.05" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">0.99</text>
-    <line x1="639.04" y1="86.00" x2="639.04" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="639.04" y1="428.00" x2="639.04" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="639.04" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">1.00</text>
-    <line x1="724.04" y1="86.00" x2="724.04" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="724.04" y1="428.00" x2="724.04" y2="434.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="724.04" y="451.00" text-anchor="middle" font-size="15.0" font-weight="500" fill="#1e293b">1.01</text>
-    <line x1="81.00" y1="428.00" x2="740.00" y2="428.00" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="75.00" y1="428.00" x2="81.00" y2="428.00" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="69.00" y="428.00" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0</text>
-    <line x1="81.00" y1="362.80" x2="740.00" y2="362.80" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="75.00" y1="362.80" x2="81.00" y2="362.80" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="69.00" y="362.80" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.2</text>
-    <line x1="81.00" y1="297.61" x2="740.00" y2="297.61" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="75.00" y1="297.61" x2="81.00" y2="297.61" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="69.00" y="297.61" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.4</text>
-    <line x1="81.00" y1="232.41" x2="740.00" y2="232.41" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="75.00" y1="232.41" x2="81.00" y2="232.41" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="69.00" y="232.41" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.6</text>
-    <line x1="81.00" y1="167.22" x2="740.00" y2="167.22" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="75.00" y1="167.22" x2="81.00" y2="167.22" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="69.00" y="167.22" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">0.8</text>
-    <line x1="81.00" y1="102.02" x2="740.00" y2="102.02" stroke="#cbd5e1" stroke-opacity="0.75" stroke-width="1" stroke-dasharray="3,3"/>
-    <line x1="75.00" y1="102.02" x2="81.00" y2="102.02" stroke="#0f172a" stroke-width="1.2"/>
-    <text x="69.00" y="102.02" dy="0.35em" text-anchor="end" font-size="15.0" font-weight="500" fill="#1e293b">1.0</text>
-    <polyline points="81.00,422.47 86.50,416.95 108.95,411.42 137.53,405.90 191.85,400.37 199.99,394.85 242.07,389.32 242.88,383.80 250.21,378.27 269.31,372.75 270.20,367.22 278.30,361.70 280.24,356.17 284.28,350.65 294.47,345.12 304.07,339.60 310.10,334.07 325.73,328.55 327.13,323.02 327.75,317.50 328.13,311.97 352.24,306.45 363.43,300.92 368.06,295.40 375.80,289.87 377.88,284.35 378.10,278.82 387.34,273.30 390.12,267.77 392.64,262.25 411.31,256.72 413.19,251.20 431.55,245.67 438.66,240.15 442.50,234.62 442.85,229.10 454.75,223.57 461.01,218.05 461.55,212.52 461.77,207.00 470.70,201.47 472.50,195.95 477.58,190.42 478.34,184.90 490.83,179.37 499.29,173.85 501.67,168.32 509.12,162.80 528.41,157.27 539.48,151.75 540.55,146.22 552.03,140.70 567.64,135.17 570.16,129.65 580.82,124.12 590.39,118.60 594.82,113.07 696.86,107.55 740.00,102.02" fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
-    <rect x="81.00" y="86.00" width="659.00" height="342.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
-    <rect x="81.00" y="40.00" width="659.00" height="36.00" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-    <line x1="356.94" y1="58.00" x2="382.94" y2="58.00" stroke="#2563eb" stroke-width="3.2" stroke-linecap="round"/>
-    <text x="390.94" y="58.00" dy="0.35em" font-size="17.0" font-weight="600" fill="#0f172a">replicas</text>
-    <text x="410.50" y="477.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a">k_eff (hot full power)</text>
-    <text x="26.83" y="257.00" text-anchor="middle" font-size="18.5" font-weight="600" fill="#0f172a" transform="rotate(-90 26.83 257.00)">Empirical cumulative probability</text>
+    <text x="380.35" y="36.0" text-anchor="middle" font-size="28.8" font-weight="700">Steady state, 59 replicas: k<tspan font-size="20.7" baseline-shift="sub">eff</tspan> at hot full power</text>
+    <line x1="179.52" y1="106.00" x2="179.52" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="179.52" y1="440.00" x2="179.52" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="179.52" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">0.94</text>
+    <line x1="253.51" y1="106.00" x2="253.51" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="253.51" y1="440.00" x2="253.51" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="253.51" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">0.95</text>
+    <line x1="327.49" y1="106.00" x2="327.49" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="327.49" y1="440.00" x2="327.49" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="327.49" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">0.96</text>
+    <line x1="401.48" y1="106.00" x2="401.48" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="401.48" y1="440.00" x2="401.48" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="401.48" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">0.97</text>
+    <line x1="475.47" y1="106.00" x2="475.47" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="475.47" y1="440.00" x2="475.47" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="475.47" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">0.98</text>
+    <line x1="549.45" y1="106.00" x2="549.45" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="549.45" y1="440.00" x2="549.45" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="549.45" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">0.99</text>
+    <line x1="623.44" y1="106.00" x2="623.44" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="623.44" y1="440.00" x2="623.44" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="623.44" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">1.00</text>
+    <line x1="697.42" y1="106.00" x2="697.42" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="697.42" y1="440.00" x2="697.42" y2="448.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="697.42" y="471.00" text-anchor="middle" font-size="25.0" font-weight="500" fill="#1e293b">1.01</text>
+    <line x1="109.00" y1="440.00" x2="740.00" y2="440.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="101.00" y1="440.00" x2="109.00" y2="440.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="95.00" y="440.00" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">0</text>
+    <line x1="109.00" y1="373.20" x2="740.00" y2="373.20" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="101.00" y1="373.20" x2="109.00" y2="373.20" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="95.00" y="373.20" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">0.2</text>
+    <line x1="109.00" y1="306.40" x2="740.00" y2="306.40" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="101.00" y1="306.40" x2="109.00" y2="306.40" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="95.00" y="306.40" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">0.4</text>
+    <line x1="109.00" y1="239.60" x2="740.00" y2="239.60" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="101.00" y1="239.60" x2="109.00" y2="239.60" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="95.00" y="239.60" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">0.6</text>
+    <line x1="109.00" y1="172.80" x2="740.00" y2="172.80" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="101.00" y1="172.80" x2="109.00" y2="172.80" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="95.00" y="172.80" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">0.8</text>
+    <line x1="109.00" y1="106.00" x2="740.00" y2="106.00" stroke="#e2e8f0" stroke-width="1"/>
+    <line x1="101.00" y1="106.00" x2="109.00" y2="106.00" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="95.00" y="106.00" dy="0.35em" text-anchor="end" font-size="25.0" font-weight="500" fill="#1e293b">1.0</text>
+    <path d="M109.00,440.00 L137.68,440.00 L137.68,434.34 L142.47,434.34 L142.47,428.68 L162.01,428.68 L162.01,423.02 L186.89,423.02 L186.89,417.36 L234.17,417.36 L234.17,411.69 L241.26,411.69 L241.26,406.03 L277.89,406.03 L277.89,400.37 L278.59,400.37 L278.59,394.71 L284.98,394.71 L284.98,389.05 L301.60,389.05 L301.60,383.39 L302.37,383.39 L302.37,377.73 L309.43,377.73 L309.43,372.07 L311.11,372.07 L311.11,366.41 L314.63,366.41 L314.63,360.75 L323.50,360.75 L323.50,355.08 L331.86,355.08 L331.86,349.42 L337.10,349.42 L337.10,343.76 L350.71,343.76 L350.71,338.10 L351.93,338.10 L351.93,332.44 L352.47,332.44 L352.47,326.78 L352.80,326.78 L352.80,321.12 L373.78,321.12 L373.78,315.46 L383.53,315.46 L383.53,309.80 L387.56,309.80 L387.56,304.14 L394.29,304.14 L394.29,298.47 L396.11,298.47 L396.11,292.81 L396.30,292.81 L396.30,287.15 L404.34,287.15 L404.34,281.49 L406.76,281.49 L406.76,275.83 L408.95,275.83 L408.95,270.17 L425.20,270.17 L425.20,264.51 L426.84,264.51 L426.84,258.85 L442.82,258.85 L442.82,253.19 L449.01,253.19 L449.01,247.53 L452.35,247.53 L452.35,241.86 L452.66,241.86 L452.66,236.20 L463.02,236.20 L463.02,230.54 L468.47,230.54 L468.47,224.88 L468.93,224.88 L468.93,219.22 L469.13,219.22 L469.13,213.56 L476.90,213.56 L476.90,207.90 L478.47,207.90 L478.47,202.24 L482.89,202.24 L482.89,196.58 L483.55,196.58 L483.55,190.92 L494.42,190.92 L494.42,185.25 L501.79,185.25 L501.79,179.59 L503.86,179.59 L503.86,173.93 L510.34,173.93 L510.34,168.27 L527.13,168.27 L527.13,162.61 L536.77,162.61 L536.77,156.95 L537.71,156.95 L537.71,151.29 L547.70,151.29 L547.70,145.63 L561.29,145.63 L561.29,139.97 L563.48,139.97 L563.48,134.31 L572.76,134.31 L572.76,128.64 L581.09,128.64 L581.09,122.98 L584.94,122.98 L584.94,117.32 L673.77,117.32 L673.77,111.66 L711.32,111.66 L711.32,106.00 L740.00,106.00" fill="none" stroke="#2563eb" stroke-width="3.0" stroke-linejoin="miter"/>
+    <line x1="407.88" y1="106.00" x2="407.88" y2="440.00" stroke="#0f172a" stroke-width="2.6" stroke-dasharray="9,6"/>
+    <line x1="137.68" y1="106.00" x2="137.68" y2="440.00" stroke="#dc2626" stroke-width="2.6"/>
+    <line x1="711.32" y1="106.00" x2="711.32" y2="440.00" stroke="#dc2626" stroke-width="2.6"/>
+    <rect x="109.00" y="106.00" width="631.00" height="334.00" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+    <rect x="109.00" y="50.00" width="631.00" height="44.00" rx="4" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2"/>
+    <line x1="141.04" y1="72.00" x2="175.04" y2="72.00" stroke="#2563eb" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="185.04" y="72.00" dy="0.35em" font-size="24.0" font-weight="600" fill="#0f172a">replicas</text>
+    <line x1="318.27" y1="72.00" x2="352.27" y2="72.00" stroke="#0f172a" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="7,4"/>
+    <text x="362.27" y="72.00" dy="0.35em" font-size="24.0" font-weight="600" fill="#0f172a">nominal</text>
+    <line x1="490.88" y1="72.00" x2="524.88" y2="72.00" stroke="#dc2626" stroke-width="3.2" stroke-linecap="round"/>
+    <text x="534.88" y="72.00" dy="0.35em" font-size="24.0" font-weight="600" fill="#0f172a">95/95 bounds</text>
+    <text x="424.50" y="505.00" text-anchor="middle" font-size="27.0" font-weight="600" fill="#0f172a">k<tspan font-size="19.4" baseline-shift="sub">eff</tspan> at hot full power [-]</text>
+    <text x="34.71" y="273.00" text-anchor="middle" font-size="27.0" font-weight="600" fill="#0f172a" transform="rotate(-90 34.71 273.00)">Cumulative probability</text>
   </g>
 </svg>

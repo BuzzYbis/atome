@@ -74,6 +74,7 @@ let rx_names =
    ; "nu_fission"
    ; "dest"
    ; "n3n"
+   ; "inelastic"
   |]
 ;;
 
@@ -288,8 +289,8 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                                  then
                                    Error
                                      (Printf.sprintf
-                                        "MF=3/MT=%d expected >= 3 slots (flux/dntc, \
-                                         nu, sig_f), got NG2=%d"
+                                        "MF=3/MT=%d expected >= 3 slots (flux/dntc, nu, \
+                                         sig_f), got NG2=%d"
                                         mt
                                         ng2)
                                  else (
@@ -845,6 +846,17 @@ let merge_temp_blocks
             in
             let nu_sig_f = nu_tot *. sig_f in
             let sig_dest = sig_a +. sig_n2n +. sig_n3n in
+            let sig_inel =
+              let s4 = get_inf_g 4 g in
+              if s4 > 0.0
+              then s4
+              else (
+                let acc = ref 0.0 in
+                for mt = 51 to 91 do
+                  acc := !acc +. get_inf_g mt g
+                done;
+                !acc)
+            in
             sigma_inf.((0 * ng) + g) <- Float.max 0.0 sig_t;
             sigma_inf.((1 * ng) + g) <- Float.max 0.0 sig_a;
             sigma_inf.((2 * ng) + g) <- Float.max 0.0 sig_c;
@@ -854,7 +866,8 @@ let merge_temp_blocks
             sigma_inf.((6 * ng) + g) <- Float.max 0.0 sig_na;
             sigma_inf.((7 * ng) + g) <- Float.max 0.0 nu_sig_f;
             sigma_inf.((8 * ng) + g) <- Float.max 0.0 sig_dest;
-            sigma_inf.((9 * ng) + g) <- Float.max 0.0 sig_n3n
+            sigma_inf.((9 * ng) + g) <- Float.max 0.0 sig_n3n;
+            sigma_inf.((10 * ng) + g) <- Float.max 0.0 sig_inel
           done;
           (* 2. Out-scatter P1 sums [iz * G + g] of one block for p1_transport
              self-shielding, accumulated in a single pass over its non-fission P1 entries.

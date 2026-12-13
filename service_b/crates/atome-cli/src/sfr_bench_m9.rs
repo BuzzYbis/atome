@@ -43,8 +43,9 @@ use rayon::prelude::*;
 use crate::backend::ComputeBackend;
 use crate::precision::{PrecisionTier, SimPrecision, parse_precision_flag};
 use crate::sfr_bench::{
-    SpxBenchOpts, SpxSetup, append_cell_slice, build_spx_hex_z_mesh, density_for_spx_region,
-    empty_macro_xs_g, load_spx_bundle_and_map, resolve_spx_region_indices,
+    SpxBenchOpts, SpxSetup, append_cell_slice, build_spx_hex_z_mesh,
+    density_for_spx_region_in_bundle, empty_macro_xs_g, load_spx_bundle_and_map,
+    resolve_spx_region_indices,
 };
 
 /// Selectable canonical 7-SA Superphénix CMP cutout clusters (`Tier 3`).
@@ -478,7 +479,14 @@ fn verify_atom_conservation_for_kind(
         .map_err(|e| format!("na atom density: {e:?}"))?;
     let mut max_err = 0.0_f64;
     for &zai in &bundle.manifest().nuclide_zais {
-        let n_hom = density_for_spx_region(reg, lut, zai, n_na, 1.0);
+        let n_hom = density_for_spx_region_in_bundle(
+            reg,
+            lut,
+            zai,
+            &bundle.manifest().nuclide_zais,
+            n_na,
+            1.0,
+        );
         if n_hom <= 0.0 {
             continue;
         }
@@ -550,7 +558,7 @@ fn build_pin_rim_densities(
     };
     let mut dens = Vec::with_capacity(zais.len());
     for &zai in zais {
-        let n_hom = density_for_spx_region(reg, lut, zai, n_na_pure, 1.0);
+        let n_hom = density_for_spx_region_in_bundle(reg, lut, zai, zais, n_na_pure, 1.0);
         let frac = if tag == HetCellTag::Homog {
             1.0
         } else {
@@ -576,9 +584,10 @@ fn eval_m9_cell_state_xs(
     let dens = build_pin_rim_densities(bundle, lut, infos, reg, tag, rho_na)?;
     let mut temps = Vec::with_capacity(zais.len());
     for &z in zais {
-        let t = match z {
-            922_350 | 922_380 | 942_390 | 942_400 | 942_410 => t_eff,
-            _ => t_na,
+        let t = if z >= 900_000 || z == 80_160 {
+            t_eff
+        } else {
+            t_na
         };
         temps.push(t);
     }
@@ -1197,6 +1206,117 @@ struct ClusterParityFields {
     max_diff_pct: f64,
 }
 
+const TRANSECT_BINS: usize = 28;
+const TRANSECT_R_MAX_CM: f64 = 30.0;
+const MOX271_HOMOG_AREA_SCALE: f64 = (17.90 * 17.90) / (271.0 * 0.980 * 0.980);
+
+/// Accumulate `[tier1, tier3_homog, tier3_het]` pin linear powers (`W/cm`) into a radial bin.
+fn accumulate_transect_bin(
+    bin_sum: &mut [[f64; 3]],
+    bin_cnt: &mut [usize],
+    dist_cm: f64,
+    lin_t1: f64,
+    lin_hom: f64,
+    lin_het: f64,
+) {
+    let n_bins = bin_cnt.len();
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "non-negative radial bin fraction floor clamped by if bi < n_bins"
+    )]
+    let bi = ((dist_cm / TRANSECT_R_MAX_CM) * usize_to_f64(n_bins)).floor() as usize;
+    if bi < n_bins {
+        bin_sum[bi][0] += lin_t1;
+        bin_sum[bi][1] += lin_hom;
+        bin_sum[bi][2] += lin_het;
+        bin_cnt[bi] += 1;
+    }
+}
+
+/// Per-SA multiplier folding homogenized MOX rim power (`60` non-pin cells) onto `271` pins so SA power is conserved.
+fn compute_hom_sa_pin_scale(
+    base: &PinCutoutHex2dMesh,
+    orig_cells: &[usize],
+    t3_hom_pwr: &[f64],
+    iz_plot: usize,
+) -> HashMap<usize, f64> {
+    let n2d = base.num_cells();
+    let mut totals: HashMap<usize, (f64, f64)> = HashMap::new();
+    for &c2 in orig_cells {
+        let c3 = iz_plot * n2d + c2;
+        match base.cell_roles()[c2] {
+            CutoutCellRole::Pin {
+                sa_idx,
+                kind: CutoutKind::Mox271,
+                ..
+            } => {
+                let entry = totals.entry(sa_idx).or_insert((0.0, 0.0));
+                entry.0 += t3_hom_pwr[c3];
+                entry.1 += t3_hom_pwr[c3];
+            }
+            CutoutCellRole::Rim { sa_idx, .. } => {
+                let entry = totals.entry(sa_idx).or_insert((0.0, 0.0));
+                entry.1 += t3_hom_pwr[c3];
+            }
+            CutoutCellRole::Pin { .. } | CutoutCellRole::BackgroundHomog => {}
+        }
+    }
+    totals
+        .into_iter()
+        .filter_map(|(sa_idx, (pin_sum, sa_sum))| {
+            (pin_sum > 0.0).then_some((sa_idx, sa_sum / pin_sum))
+        })
+        .collect()
+}
+
+/// Write `m9_<cid>_radial_transect.svg` from binned azimuthal-mean pin linear power curves.
+fn write_radial_transect_svg(
+    out_path: &Path,
+    bin_sum: &[[f64; 3]],
+    bin_cnt: &[usize],
+) -> Result<(), String> {
+    let n_bins = bin_cnt.len();
+    let mut s_t1 = Vec::with_capacity(n_bins);
+    let mut s_hom = Vec::with_capacity(n_bins);
+    let mut s_het = Vec::with_capacity(n_bins);
+    for b in 0..n_bins {
+        if bin_cnt[b] == 0 {
+            continue;
+        }
+        let r = (usize_to_f64(b) + 0.5) * (TRANSECT_R_MAX_CM / usize_to_f64(n_bins));
+        let cnt = usize_to_f64(bin_cnt[b]);
+        s_t1.push((r, bin_sum[b][0] / cnt));
+        s_hom.push((r, bin_sum[b][1] / cnt));
+        s_het.push((r, bin_sum[b][2] / cnt));
+    }
+    write_multi_line_chart_svg(
+        out_path,
+        "Azimuthal-Mean MOX Pin Linear Power vs. Distance from SCP Axis",
+        "Radial Distance from Central SCP Axis r [cm]",
+        "Mean Pin Linear Power q' [W/cm]",
+        &[
+            LineSeriesSpec {
+                label: "Tier 1 Reconstructed",
+                color: SERIES_COLORS[2],
+                points: &s_t1,
+            },
+            LineSeriesSpec {
+                label: "Tier 3 Homog. XS",
+                color: SERIES_COLORS[1],
+                points: &s_hom,
+            },
+            LineSeriesSpec {
+                label: "Tier 3 Het. + Direct TH",
+                color: SERIES_COLORS[0],
+                points: &s_het,
+            },
+        ],
+    )
+    .map_err(|e| format!("svg transect: {e}"))
+}
+
 fn collect_cluster_parity_fields(
     sctx: &M9SvgsCtx<'_>,
     orig_cells: &[usize],
@@ -1206,6 +1326,7 @@ fn collect_cluster_parity_fields(
     let nz = sctx.mesh.nz();
     let dz_plot_cm = sctx.mesh.z_edges()[sctx.iz_plot + 1] - sctx.mesh.z_edges()[sctx.iz_plot];
     let n_sub = orig_cells.len();
+    let hom_sa_scale = compute_hom_sa_pin_scale(base, orig_cells, sctx.t3_hom_pwr, sctx.iz_plot);
     let (mut reg_outline, mut flux_vals, mut pin_pwr_vals, mut pin_res_vals) = (
         Vec::with_capacity(n_sub),
         Vec::with_capacity(n_sub),
@@ -1220,9 +1341,8 @@ fn collect_cluster_parity_fields(
     let side = sctx.map.pitch_cold_cm / 3.0_f64.sqrt();
     let cx0 = 1.5 * side * f64::from(center_sa.q);
     let cy0 = sctx.map.pitch_cold_cm * (f64::from(center_sa.r) + 0.5 * f64::from(center_sa.q));
-    let n_bins = 28_usize;
-    let mut bin_sum = vec![[0.0_f64; 3]; n_bins];
-    let mut bin_cnt = vec![0_usize; n_bins];
+    let mut bin_sum = vec![[0.0_f64; 3]; TRANSECT_BINS];
+    let mut bin_cnt = vec![0_usize; TRANSECT_BINS];
     let (mut sq_diff_sum, mut max_diff_pct, mut n_cmp_pins) = (0.0_f64, 0.0_f64, 0_usize);
     let mut f_parity =
         fs::File::create(sctx.out_dir.join(format!("m9_{}_pin_parity.csv", sctx.cid)))
@@ -1250,7 +1370,8 @@ fn collect_cluster_parity_fields(
                 reg_outline.push(sa_idx);
                 if kind == CutoutKind::Mox271 {
                     let p_t3 = sctx.t3_het_pwr[c3];
-                    let p_hom = sctx.t3_hom_pwr[c3];
+                    let p_hom =
+                        sctx.t3_hom_pwr[c3] * hom_sa_scale.get(&sa_idx).copied().unwrap_or(1.0);
                     let p_t1 = sctx
                         .t1_ref
                         .t1_pin_pwrs
@@ -1270,19 +1391,14 @@ fn collect_cluster_parity_fields(
 
                     let cen = base.cell_centroids()[c2];
                     let dist = (cen[0] - cx0).hypot(cen[1] - cy0);
-                    #[allow(
-                        clippy::as_conversions,
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "non-negative radial bin fraction floor clamped by if bi < n_bins"
-                    )]
-                    let bi = ((dist / 30.0) * usize_to_f64(n_bins)).floor() as usize;
-                    if bi < n_bins {
-                        bin_sum[bi][0] += p_t1 / dz_plot_cm;
-                        bin_sum[bi][1] += p_hom / dz_plot_cm;
-                        bin_sum[bi][2] += lin_w_cm;
-                        bin_cnt[bi] += 1;
-                    }
+                    accumulate_transect_bin(
+                        &mut bin_sum,
+                        &mut bin_cnt,
+                        dist,
+                        p_t1 / dz_plot_cm,
+                        p_hom / dz_plot_cm,
+                        lin_w_cm,
+                    );
                     writeln!(
                         f_parity,
                         "{sa_idx},{pin_idx},{},{dist:.4},{p_t1:.6},{p_hom:.6},{p_t3:.6},{diff_pct:.5}",
@@ -1469,46 +1585,13 @@ fn write_cluster_svgs(
     )
     .map_err(|e| format!("svg pin_res: {e}"))?;
 
-    let mut s_t1 = Vec::new();
-    let mut s_hom = Vec::new();
-    let mut s_het = Vec::new();
-    let n_bins = bin_cnt.len();
-    for b in 0..n_bins {
-        if bin_cnt[b] == 0 {
-            continue;
-        }
-        let r = (usize_to_f64(b) + 0.5) * (30.0 / usize_to_f64(n_bins));
-        let cnt = usize_to_f64(bin_cnt[b]);
-        s_t1.push((r, bin_sum[b][0] / cnt));
-        s_hom.push((r, bin_sum[b][1] / cnt));
-        s_het.push((r, bin_sum[b][2] / cnt));
-    }
-    write_multi_line_chart_svg(
+    write_radial_transect_svg(
         &sctx
             .out_dir
             .join(format!("m9_{}_radial_transect.svg", sctx.cid)),
-        "Azimuthal-Mean MOX Pin Linear Power vs. Distance from SCP Axis",
-        "Radial Distance from Central SCP Axis r [cm]",
-        "Mean Pin Linear Power q' [W/cm]",
-        &[
-            LineSeriesSpec {
-                label: "Tier 1 Reconstructed",
-                color: SERIES_COLORS[2],
-                points: &s_t1,
-            },
-            LineSeriesSpec {
-                label: "Tier 3 Homog. XS",
-                color: SERIES_COLORS[1],
-                points: &s_hom,
-            },
-            LineSeriesSpec {
-                label: "Tier 3 Het. + Direct TH",
-                color: SERIES_COLORS[0],
-                points: &s_het,
-            },
-        ],
+        bin_sum,
+        bin_cnt,
     )
-    .map_err(|e| format!("svg transect: {e}"))
 }
 
 #[allow(
@@ -2224,6 +2307,130 @@ pub(crate) fn dispatch_m9_bench(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn replot_cluster_transect(dir: &Path, cid: &str, nz: usize) -> Result<(), String> {
+    let nz_segs = atome_kernel::axial::axial_zone_layers(nz)
+        .ok_or_else(|| format!("invalid nz={nz} for cluster '{cid}'"))?;
+    let (z_edges, _) =
+        build_superphenix_axial_z_edges(nz_segs.0, nz_segs.1, nz_segs.2, nz_segs.3, nz_segs.4);
+    let parity_path = dir.join(format!("m9_{cid}_pin_parity.csv"));
+    let text = fs::read_to_string(&parity_path)
+        .map_err(|e| format!("read {}: {e}", parity_path.display()))?;
+    let mut rows: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+    let (mut sum_hom, mut sum_het) = (0.0_f64, 0.0_f64);
+    for (idx, line) in text.lines().enumerate() {
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 7 {
+            return Err(format!(
+                "{}:{}: expected >= 7 cols",
+                parity_path.display(),
+                idx + 1
+            ));
+        }
+        let iz: usize = cols[2]
+            .trim()
+            .parse()
+            .map_err(|e| format!("iz parse: {e}"))?;
+        let dist: f64 = cols[3]
+            .trim()
+            .parse()
+            .map_err(|e| format!("dist parse: {e}"))?;
+        let p_t1: f64 = cols[4]
+            .trim()
+            .parse()
+            .map_err(|e| format!("t1 parse: {e}"))?;
+        let p_hom: f64 = cols[5]
+            .trim()
+            .parse()
+            .map_err(|e| format!("hom parse: {e}"))?;
+        let p_het: f64 = cols[6]
+            .trim()
+            .parse()
+            .map_err(|e| format!("het parse: {e}"))?;
+        sum_hom += p_hom;
+        sum_het += p_het;
+        rows.push((iz, dist, p_t1, p_hom, p_het));
+    }
+    let hom_scale = if sum_hom > 0.0 && sum_het > 0.0 && (sum_hom / sum_het) < 0.90 {
+        MOX271_HOMOG_AREA_SCALE
+    } else {
+        1.0
+    };
+    let mut bin_sum = vec![[0.0_f64; 3]; TRANSECT_BINS];
+    let mut bin_cnt = vec![0_usize; TRANSECT_BINS];
+    for (iz, dist, p_t1, p_hom, p_het) in rows {
+        let dz_cm = z_edges
+            .get(iz + 1)
+            .and_then(|&top| z_edges.get(iz).map(|&bot| top - bot))
+            .ok_or_else(|| format!("iz={iz} out of bounds for nz={nz}"))?;
+        accumulate_transect_bin(
+            &mut bin_sum,
+            &mut bin_cnt,
+            dist,
+            p_t1 / dz_cm,
+            (p_hom * hom_scale) / dz_cm,
+            p_het / dz_cm,
+        );
+    }
+    write_radial_transect_svg(
+        &dir.join(format!("m9_{cid}_radial_transect.svg")),
+        &bin_sum,
+        &bin_cnt,
+    )
+}
+
+fn replot_m9_dir(dir: &Path) -> Result<usize, String> {
+    let summary_path = dir.join("m9_summary.csv");
+    let text = fs::read_to_string(&summary_path)
+        .map_err(|e| format!("read {}: {e}", summary_path.display()))?;
+    let mut count = 0_usize;
+    for (idx, line) in text.lines().enumerate() {
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let cid = line
+            .split(',')
+            .next()
+            .ok_or_else(|| format!("missing cluster_id on line {}", idx + 1))?
+            .trim();
+        let after_quote = line
+            .rsplit_once('"')
+            .map_or(line, |(_, tail)| tail.trim_start_matches(','));
+        let tail_cols: Vec<&str> = after_quote.split(',').collect();
+        let nz_str = tail_cols
+            .get(3)
+            .ok_or_else(|| format!("missing nz col on line {}", idx + 1))?
+            .trim();
+        let nz: usize = nz_str
+            .parse()
+            .map_err(|e| format!("nz parse '{nz_str}': {e}"))?;
+        replot_cluster_transect(dir, cid, nz)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Regenerate `m9_<cid>_radial_transect.svg` from existing `m9_summary.csv` and `m9_<cid>_pin_parity.csv`.
+pub(crate) fn run_m9_replot(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("Usage: atome-cli m9-replot <m9-bench-dir> [<m9-bench-dir> ...]");
+        return ExitCode::from(2);
+    }
+    for dir in args {
+        let p = Path::new(dir);
+        match replot_m9_dir(p) {
+            Ok(n) => println!("[m9-replot] replotted {n} transect SVGs in {}", p.display()),
+            Err(e) => {
+                eprintln!("[m9-replot] {} error: {e}", p.display());
+                return ExitCode::from(1);
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]

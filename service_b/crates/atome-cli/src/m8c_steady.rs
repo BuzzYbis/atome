@@ -15,9 +15,9 @@
 //!
 //! The reaction multipliers act on the infinite-dilution data: capture, fission, `(n,2n)` (with
 //! absorption, removal and total moved by the same amount), `nu` (production, prompt and
-//! delayed), the scattering matrices by source group (elastic; the inelastic covariance is
-//! folded into it only when there is no elastic one) and the prompt fission spectrum
-//! (renormalized). The self-shielding factors are unchanged.
+//! delayed), elastic (`MT=2`) and inelastic (`MT=4`) scattering matrices by source group
+//! (partitioned cleanly via the `inelastic` `sigma_inf` row when present), and the prompt fission
+//! spectrum (renormalized). The self-shielding factors are unchanged.
 //!
 //! **TH closures** (`atome_th::ClosureScales`): fuel conductivity, gap conductance, wall heat
 //! transfer (Nusselt) and bundle friction.
@@ -95,6 +95,7 @@ struct RxRows {
     capture: Option<usize>,
     fission: Option<usize>,
     n2n: Option<usize>,
+    inelastic: Option<usize>,
     nu_fission: Option<usize>,
     dest: Option<usize>,
 }
@@ -109,6 +110,7 @@ impl RxRows {
             capture: find("capture"),
             fission: find("fission"),
             n2n: find("n2n"),
+            inelastic: find("inelastic"),
             nu_fission: find("nu_fission"),
             dest: find("dest"),
         }
@@ -235,6 +237,81 @@ fn apply_edit(nd: &mut NuclideData, rows: &RxRows, g: usize, mt: u32, mult: &[f6
     }
 }
 
+/// Computes `(s0_diag[src], col_offdiag[src])` from the P0 scattering CSR matrix.
+fn scatter_p0_diag_and_offdiag(nd: &NuclideData, g: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut diag = vec![0.0_f64; g];
+    let mut off = vec![0.0_f64; g];
+    let s0 = &nd.scatter_l[0];
+    for dst in 0..g {
+        let start = usize::try_from(s0.indptr[dst]).unwrap_or(0);
+        let end = usize::try_from(s0.indptr[dst + 1]).unwrap_or(start);
+        for idx in start..end {
+            let src = usize::try_from(s0.indices[idx]).unwrap_or(usize::MAX);
+            if src >= g {
+                continue;
+            }
+            if dst == src {
+                diag[src] += s0.values[idx];
+            } else {
+                off[src] += s0.values[idx];
+            }
+        }
+    }
+    (diag, off)
+}
+
+/// Applies joint elastic (`MT=2`) and inelastic (`MT=4`) source-group multipliers when
+/// `sigma_inf` provides an `inelastic` row, partitioning off-diagonal and remainder diagonal
+/// scattering fractions while conserving `P0` column totals.
+fn apply_scatter_el_inel(nd: &mut NuclideData, rows: &RxRows, g: usize, m2: &[f64], m4: &[f64]) {
+    let (s0_diag, col_offdiag) = scatter_p0_diag_and_offdiag(nd, g);
+    let sig_inel: Vec<f64> = (0..g)
+        .map(|src| rows.inelastic.map_or(0.0, |r| nd.sigma_inf[r * g + src]))
+        .collect();
+    let inel_frac = |dst: usize, src: usize| -> f64 {
+        if dst == src {
+            let rem_inel = (sig_inel[src] - col_offdiag[src]).max(0.0);
+            if s0_diag[src] > 0.0 {
+                (rem_inel / s0_diag[src]).min(1.0)
+            } else {
+                0.0
+            }
+        } else if col_offdiag[src] > 0.0 {
+            (sig_inel[src] / col_offdiag[src]).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let mut d_out = vec![0.0_f64; g];
+    for (l, s) in nd.scatter_l.iter_mut().enumerate() {
+        for dst in 0..g {
+            let start = usize::try_from(s.indptr[dst]).unwrap_or(0);
+            let end = usize::try_from(s.indptr[dst + 1]).unwrap_or(start);
+            for idx in start..end {
+                let src = usize::try_from(s.indices[idx]).unwrap_or(usize::MAX);
+                if src >= g {
+                    continue;
+                }
+                let f_inel = inel_frac(dst, src);
+                let m2_v = m2.get(src).copied().unwrap_or(1.0);
+                let m4_v = m4.get(src).copied().unwrap_or(1.0);
+                let eff = (1.0 - f_inel) * m2_v + f_inel * m4_v;
+                let old = s.values[idx];
+                s.values[idx] = old * eff;
+                if l == 0 {
+                    d_out[src] += old * (eff - 1.0);
+                }
+            }
+        }
+    }
+    add_row(&mut nd.sigma_inf, rows.total, g, &d_out);
+    if let Some(r_in) = rows.inelastic {
+        for src in 0..g {
+            nd.sigma_inf[r_in * g + src] *= m4.get(src).copied().unwrap_or(1.0);
+        }
+    }
+}
+
 /// A copy of `base` with the reaction multipliers `edits` applied.
 ///
 /// # Errors
@@ -246,9 +323,27 @@ pub(crate) fn perturbed_bundle(
     let g = base.manifest().num_groups;
     let rows = RxRows::of(base);
     let mut nuclides = base.nuclides().to_vec();
-    for e in edits {
-        if let Some(nd) = nuclides.iter_mut().find(|n| n.zai == e.zai) {
-            apply_edit(nd, &rows, g, e.mt, &e.mult);
+    let ones = vec![1.0_f64; g];
+    if rows.inelastic.is_some() {
+        for nd in &mut nuclides {
+            let zai = nd.zai;
+            let (mut m2, mut m4): (Option<&[f64]>, Option<&[f64]>) = (None, None);
+            for e in edits.iter().filter(|e| e.zai == zai) {
+                match e.mt {
+                    2 => m2 = Some(&e.mult),
+                    4 => m4 = Some(&e.mult),
+                    _ => apply_edit(nd, &rows, g, e.mt, &e.mult),
+                }
+            }
+            if m2.is_some() || m4.is_some() {
+                apply_scatter_el_inel(nd, &rows, g, m2.unwrap_or(&ones), m4.unwrap_or(&ones));
+            }
+        }
+    } else {
+        for e in edits {
+            if let Some(nd) = nuclides.iter_mut().find(|n| n.zai == e.zai) {
+                apply_edit(nd, &rows, g, e.mt, &e.mult);
+            }
         }
     }
     base.with_nuclides(nuclides)
@@ -297,11 +392,85 @@ fn nd_model(bundle: &NuclearDataBundle, replicas: usize, seed: u64) -> Result<Nd
     Ok(NdModel::Covariance(per))
 }
 
+/// Computes fast-core reaction-rate weights `phi_g * sigma_{x,g}` for collapsing a
+/// multi-group perturbation vector into a physical Spearman sensitivity scalar.
+fn channel_group_weights(
+    nd: &NuclideData,
+    rows: &RxRows,
+    g: usize,
+    mt: u32,
+    phi_g: &[f64],
+) -> Vec<f64> {
+    let phi_at = |k: usize| phi_g.get(k).copied().unwrap_or(0.0).max(0.0);
+    let rx_at =
+        |row: Option<usize>, k: usize| row.map_or(0.0, |r| nd.sigma_inf[r * g + k].max(0.0));
+    match mt {
+        102 => (0..g).map(|k| phi_at(k) * rx_at(rows.capture, k)).collect(),
+        18 => (0..g).map(|k| phi_at(k) * rx_at(rows.fission, k)).collect(),
+        16 => (0..g).map(|k| phi_at(k) * rx_at(rows.n2n, k)).collect(),
+        452 | 456 => (0..g)
+            .map(|k| phi_at(k) * rx_at(rows.nu_fission, k))
+            .collect(),
+        MT_CHI => (0..g)
+            .map(|k| phi_at(k) * nd.chi_prompt.get(k).copied().unwrap_or(0.0).max(0.0))
+            .collect(),
+        4 => {
+            let (s0_diag, col_off) = scatter_p0_diag_and_offdiag(nd, g);
+            (0..g)
+                .map(|k| {
+                    let sig = rows.inelastic.map_or_else(
+                        || col_off[k] + s0_diag[k].min(0.0),
+                        |r| nd.sigma_inf[r * g + k],
+                    );
+                    phi_at(k) * sig.max(0.0)
+                })
+                .collect()
+        }
+        2 => {
+            let (s0_diag, col_off) = scatter_p0_diag_and_offdiag(nd, g);
+            (0..g)
+                .map(|k| {
+                    let s_tot = (s0_diag[k] + col_off[k]).max(0.0);
+                    let s_inel = rx_at(rows.inelastic, k);
+                    let s_n2n = rx_at(rows.n2n, k);
+                    phi_at(k) * (s_tot - s_inel - 2.0 * s_n2n).max(0.0)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Collapses `mult` using reaction-rate weights, falling back to `phi_g` or uniform mean.
+fn weighted_group_mean(mult: &[f64], weights: &[f64], phi_g: &[f64]) -> f64 {
+    let sum_w: f64 = weights.iter().copied().sum();
+    if sum_w > 0.0 && weights.len() == mult.len() {
+        return weights.iter().zip(mult).map(|(&w, &m)| w * m).sum::<f64>() / sum_w;
+    }
+    let sum_phi: f64 = phi_g
+        .iter()
+        .take(mult.len())
+        .copied()
+        .map(|v| v.max(0.0))
+        .sum();
+    if sum_phi > 0.0 && phi_g.len() >= mult.len() {
+        return phi_g
+            .iter()
+            .zip(mult)
+            .map(|(&p, &m)| p.max(0.0) * m)
+            .sum::<f64>()
+            / sum_phi;
+    }
+    mult.iter().sum::<f64>() / usize_to_f64(mult.len().max(1))
+}
+
 /// The design inputs of the ensemble table (synthetic: the sampled multipliers; covariance: the
-/// group-averaged multiplier of each nuclide reaction) and the edits of each replica.
+/// fast-core reaction-rate-weighted multiplier of each nuclide reaction) and the edits of each replica.
 fn nd_inputs(
+    bundle: &NuclearDataBundle,
     model: &NdModel,
     g: usize,
+    phi_g: &[f64],
     sampled: &[Vec<f64>],
 ) -> (Vec<String>, Vec<Vec<f64>>, Vec<Vec<NdEdit>>) {
     match model {
@@ -324,34 +493,46 @@ fn nd_inputs(
             (names, inputs, edits)
         }
         NdModel::Covariance(per) => {
-            // The bundle has one scattering matrix: the inelastic covariance applies to it only
-            // when the nuclide has no elastic one.
-            let applied = |c: &NuclideCovariance, mt: u32| mt != 4 || !c.reactions.contains(&2);
+            // When the bundle provides an `inelastic` row, elastic (MT=2) and inelastic (MT=4)
+            // covariances are both applied with P0 fraction splitting; otherwise MT=4 is skipped if MT=2 is present.
+            let rows = RxRows::of(bundle);
+            let has_inelastic_row = rows.inelastic.is_some();
+            let applied = |c: &NuclideCovariance, mt: u32| {
+                mt != 4 || has_inelastic_row || !c.reactions.contains(&2)
+            };
             let mut names = Vec::new();
+            let mut channel_weights = Vec::new();
             for (c, _) in per {
+                let nd_opt = bundle.nuclide_by_zai(c.zai);
                 for &mt in &c.reactions {
                     if applied(c, mt) {
                         names.push(format!("{}_mt{mt}", c.zai));
+                        channel_weights.push(nd_opt.map_or_else(Vec::new, |nd| {
+                            channel_group_weights(nd, &rows, g, mt, phi_g)
+                        }));
                     }
                 }
             }
             let n_rep = sampled.len();
             let mut inputs = vec![Vec::new(); n_rep];
             let mut edits = vec![Vec::new(); n_rep];
+            let mut ch_idx = 0_usize;
             for (c, mult) in per {
-                for (rep, row) in mult.iter().enumerate().take(n_rep) {
-                    for (r, mt) in c.reactions.iter().enumerate() {
-                        if !applied(c, *mt) {
-                            continue;
-                        }
+                for (r, mt) in c.reactions.iter().enumerate() {
+                    if !applied(c, *mt) {
+                        continue;
+                    }
+                    let w = &channel_weights[ch_idx];
+                    for (rep, row) in mult.iter().enumerate().take(n_rep) {
                         let m = row[r * g..(r + 1) * g].to_vec();
-                        inputs[rep].push(m.iter().sum::<f64>() / usize_to_f64(g.max(1)));
+                        inputs[rep].push(weighted_group_mean(&m, w, phi_g));
                         edits[rep].push(NdEdit {
                             zai: c.zai,
                             mt: *mt,
                             mult: m,
                         });
                     }
+                    ch_idx += 1;
                 }
             }
             (names, inputs, edits)
@@ -499,7 +680,8 @@ pub(crate) fn run_steady_bepu(
     params.extend(closure_params());
     let design = Design::new(seed, replicas, params, Scheme::Random);
     let sampled = design.multipliers().map_err(|e| e.to_string())?;
-    let (mut names, mut inputs, edits) = nd_inputs(&model, g, &sampled);
+    let phi_g = setup.core_group_flux();
+    let (mut names, mut inputs, edits) = nd_inputs(&setup.bundle, &model, g, &phi_g, &sampled);
     let closures: Vec<ClosureScales> = sampled
         .iter()
         .map(|m| {
@@ -747,7 +929,8 @@ mod tests {
             .unwrap();
         let reps = 200;
         let model = nd_model(&bundle, reps, 5).unwrap();
-        let (names, inputs, edits) = nd_inputs(&model, g, &vec![Vec::new(); reps]);
+        let (names, inputs, edits) =
+            nd_inputs(&bundle, &model, g, &vec![1.0; g], &vec![Vec::new(); reps]);
         // The inelastic covariance is not applied next to an elastic one.
         assert_eq!(
             names,
@@ -771,6 +954,93 @@ mod tests {
         assert!((var.sqrt() - 0.1).abs() < 0.02, "std {}", var.sqrt());
         // A perturbed copy of the bundle validates.
         assert!(perturbed_bundle(&bundle, &edits[0]).is_ok());
+    }
+
+    #[test]
+    fn joint_elastic_and_inelastic_perturbation_preserves_p0_closure() {
+        let base = build_builtin_spx_v15_bundle().unwrap();
+        let mut m = base.manifest().clone();
+        let g = m.num_groups;
+        let old_nrx = m.rx_names.len();
+        m.rx_names.push("inelastic".to_owned());
+        let mut nuclides = base.nuclides().to_vec();
+        for nd in &mut nuclides {
+            let s0_off = if nd.zai == 922_380 { 0.40 } else { 0.0 };
+            nd.sigma_inf.extend_from_slice(&[s0_off, 0.0][..g]);
+        }
+        let mut base_ext = NuclearDataBundle::try_new(
+            m,
+            base.inv_velocity_s_per_cm().to_vec(),
+            base.escape_xs().clone(),
+            base.decay_heat().clone(),
+            base.sph_factors().map(<[f64]>::to_vec),
+            nuclides,
+        )
+        .unwrap();
+        let reactions = vec![2, 4];
+        let n = reactions.len() * g;
+        let cov = vec![0.0_f64; n * n];
+        base_ext = base_ext
+            .with_covariances(vec![NuclideCovariance {
+                zai: 922_380,
+                reactions,
+                n_groups: g,
+                rel_cov: cov,
+                factor: vec![0.0; n * n],
+                clip_frobenius_rel: 0.0,
+            }])
+            .unwrap();
+        let model = nd_model(&base_ext, 2, 11).unwrap();
+        let (names, _, _) = nd_inputs(&base_ext, &model, g, &vec![1.0; g], &vec![Vec::new(); 2]);
+        assert_eq!(
+            names,
+            vec!["922380_mt2".to_owned(), "922380_mt4".to_owned()]
+        );
+
+        let unit = perturbed_bundle(
+            &base_ext,
+            &[edit(922_380, 2, 1.0, g), edit(922_380, 4, 1.0, g)],
+        )
+        .unwrap();
+        assert_eq!(
+            unit.nuclide_by_zai(922_380).unwrap().scatter_l[0].values,
+            base_ext.nuclide_by_zai(922_380).unwrap().scatter_l[0].values
+        );
+
+        let pert = perturbed_bundle(
+            &base_ext,
+            &[edit(922_380, 2, 1.1, g), edit(922_380, 4, 1.25, g)],
+        )
+        .unwrap();
+        let nd_b = base_ext.nuclide_by_zai(922_380).unwrap();
+        let nd_p = pert.nuclide_by_zai(922_380).unwrap();
+        assert!((nd_p.sigma_inf[old_nrx * g] - 1.25 * 0.40).abs() < 1.0e-12);
+        let col0_sum = |nd: &NuclideData| -> f64 {
+            nd.scatter_l[0]
+                .indices
+                .iter()
+                .zip(&nd.scatter_l[0].values)
+                .filter(|&(&c, _)| c == 0)
+                .map(|(_, &v)| v)
+                .sum()
+        };
+        let d_col0 = col0_sum(nd_p) - col0_sum(nd_b);
+        let d_tot0 = nd_p.sigma_inf[0] - nd_b.sigma_inf[0];
+        assert!((d_col0 - d_tot0).abs() < 1.0e-12);
+        assert!(nd_p.scatter_l[0].values.iter().all(|&v| v >= 0.0));
+    }
+
+    #[test]
+    fn reaction_rate_weighted_summary_ignores_empty_thermal_groups() {
+        let base = build_builtin_spx_v15_bundle().unwrap();
+        let g = base.manifest().num_groups;
+        let rows = RxRows::of(&base);
+        let nd = base.nuclide_by_zai(942_390).unwrap();
+        // Fast-only flux (phi[0] = 1.0, phi[1] = 0.0) zeros out the empty thermal group.
+        let weights = channel_group_weights(nd, &rows, g, 18, &[1.0, 0.0]);
+        let mult = [1.04_f64, 0.50_f64];
+        let summary = weighted_group_mean(&mult, &weights, &[1.0, 0.0]);
+        assert!((summary - 1.04).abs() < 1.0e-12, "summary={summary}");
     }
 
     #[test]

@@ -1,256 +1,324 @@
 #import "../common/template.typ": *
 #import "../common/notation.typ": *
 
-= Nuclear Data Pipeline & Formal Data--Solver API <sec:num-api>
+= Nuclear Data Pipeline & Data--Solver API <sec:num-api>
 
-This chapter locks down the decoupled two-service software architecture separating *Service A --- Nuclear Data Pipeline (OxCaml)* from *Service B --- Core Physics Solver (Rust)* via a versioned, schema-validated binary/HDF5 contract (`NuclearDataBundle`).
+This chapter specifies the two-service architecture as built. *Service A* (OCaml on the OxCaml `5.4.0+ox` toolchain) turns evaluated nuclear data into a versioned, SHA-256-sealed `NuclearDataBundle` (`manifest.json` + `bundle.h5`, schema `2.0.0`). *Service B* (the Rust workspace `service_b/crates/*`) verifies, re-validates and solves on it. The bundle is the only nuclear-data channel between the two services; Service B's other main input is the core-map JSON of the Superphénix lattice (@sec:num-bundle-schema).
 
-== Decoupled Two-Service Pipeline Architecture <sec:num-arch-split>
+== Two-Service Architecture <sec:num-arch-split>
 
-Separating nuclear data processing from numerical PDE solving isolates ENDF-6 parsing complexity, unit verification, and resonance condensation from high-performance sparse linear algebra (@fig:api-pipeline).
+Separating nuclear-data processing from the solver isolates ENDF-6/GENDF parsing, unit checking and covariance processing from the sparse linear algebra (@fig:api-pipeline). Service B re-runs Service A's structural and physical checks when it loads a bundle, with the same tolerances for invariants (i)--(v) of @sec:num-oxcaml, so a bundle that violates them is rejected even if Service A did not write it.
 
 #figure(
   table(
-    columns: (1.2fr, 1.3fr, 1.3fr),
-    [*Service A: Nuclear Data Pipeline (OxCaml)*], [*Formal Data--Solver API (`NuclearDataBundle` v1.0)*], [*Service B: Core Physics Solver (Rust)*],
+    columns: (1.2fr, 1.25fr, 1.35fr),
+    [*Service A: data pipeline (OxCaml)*], [*`NuclearDataBundle` (schema `2.0.0`)*], [*Service B: core solver (Rust)*],
     [
-      - Ingests pre-processed *JEFF-3.3* @plompen2020 (v1 baseline) / *ENDF/B-VIII.1* @nobre2026_endf81 (NJOY GENDF default; *JEFF-4.0* @jeff40_2025 & ACE/OpenMC integration post-v1) @macfarlane2017
-      - Parses raw ENDF-6 MF=8 (MT=454/457/459) & MF=1/MT=458 @trkov2018
-      - Unboxed phantom-typed units (`barn`, `cm_inv`, `kelvin`, `ev`, `s_inv`) & distinct group-index types
-      - Bondarenko $f$-factors, group collapsing, external SPH import & Bateman graph
+      - Reads NJOY2016 @macfarlane2017 GROUPR (GENDF) and ERRORR tapes of *JEFF-3.3* @plompen2020, raw ENDF-6 @trkov2018 MF1/MT458 and MF8/MT454/457/459 records, and OpenMC statepoints
+      - Phantom-typed units, `src`/`dst` group indices, canonical ZAI keys
+      - Bondarenko $f$-factors, optional nested group collapse, covariance PSD clip and factor, validation, SHA-256 sealing
+      - Emits the NJOY2016 GROUPR/ERRORR decks and the OpenMC Tier 1 XML decks
     ],
     [
-      - Immutable versioned artifact (`manifest.json` + `bundle.h5`)
-      - SHA-256 provenance hash & schema version lock
-      - Canonical ZAI nuclide encoding ($10000 Z + 10 A + M$)
-      - CSR Legendre scattering, Bondarenko $(T, sigZero)$ tensors, per-family delayed data, isomeric branching
-      - Optional pre-homogenized `macro_tables` + SPH factors
+      - `manifest.json` ($<= 64$ KiB) + `bundle.h5` (little-endian `f64`, `u32`, `u8`)
+      - `sha256_provenance` of the inputs, `bundle_sha256` of `bundle.h5`
+      - ZAI $= 10000 Z + 10 A + M$; lumped fission products in $9900000..9909999$
+      - $sigma^infinity$, $f(T, sigZero)$ tensors, CSR $P_L$ scattering, prompt and per-family delayed spectra, decay and transmutation branching, fission yields
+      - Optional SPH factors, pin form factors (`1.5.0`) and covariances (`2.0.0`)
     ],
     [
-      - Startup deserialization from `bundle.h5` into aligned SoA & CSR/BSR buffers (`Vec<f64>`, `Vec<u32>`; future M4--M7a `faer`, SIMD, `rayon`)
-      - Unit-safe boundary newtypes (`#[repr(transparent)]` wrappers)
-      - Runtime-selectable `GeometryEngine` (`RZ`, `Hex2D`, `HexZ`, future `Cartesian3D`)
-      - Implemented M3--M4 `FvmNeutronicsSolver` / `MultiGroupOperator` (`TransportSP3` $arrow.l.r$ `DiffusionP1`) & `CramDepletionEngine` / `BurnupStepper` (`CRAM-14/16` `IPF`/`PFD`, `CE/LI`--`LE/QI`)
-      - Planned M5--M6 multi-channel TH & PCQM / Direct BDF-2 transients
+      - `atome-io`: hash and file-identity checks, `libhdf5` reads, axis normalization $arrow.r$ immutable `atome-data::NuclearDataBundle`
+      - Flat SoA and CSR/BSR buffers (`Vec<f64>`, `Vec<u32>`), `rayon` parallelism, `#[repr(transparent)]` unit newtypes
+      - `RZ` / `Hex2D` / `HexZ` meshes; FVM-#SP3/#P1, Trigonal-$Z$ NEM, `odCMFD`; CRAM-14/16; multi-channel and subchannel TH; PCQM / BDF-2
+      - `atome-uq` ensembles (@sec:num-uq); optional CUDA backend `atome-cuda`
     ],
   ),
-  caption: [Decoupled OxCaml $arrow.r$ Data--Solver API $arrow.r$ Rust system architecture.],
+  caption: [Service A $arrow.r$ `NuclearDataBundle` $arrow.r$ Service B, as implemented (milestones M0--M8c).],
 ) <fig:api-pipeline>
 
 == Service A: OxCaml Nuclear Data Pipeline <sec:num-oxcaml>
 
-Service A exploits OCaml/OxCaml algebraic data types, exhaustive pattern matching over ENDF-6 MF/MT records, and *zero-overhead phantom-typed physical dimensions* (`type 'u qty = private float` with Flambda2 unboxing at call sites and optional unboxed `float#` [`float64` layout] arrays inside hot inner loops) plus distinct `src_group`/`dst_group` index types so that unit mismatches or transposed energy-group indices fail at compile time rather than silently corrupting cross-sections.
+Service A encodes physical dimensions as phantom types: a quantity is a `'u qty = private float` built by one constructor per unit, with no public `of_float`, and energy-group indices come in distinct `src` and `dst` types. Adding barns to $"cm"^(-1)$, or passing a destination group where a source group is expected, therefore fails to compile; a compile-fail test checks both cases. The interfaces of the units, the ENDF-6/GENDF/ERRORR parsers and the parallel map are declared `portable`: the OxCaml mode checker proves that none of their values captures shared mutable state. This is what lets `Par.map_with_main` parse the GENDF and ENDF-6 tapes on parallel domains while the main domain computes the provenance digest; results are placed by index, so the bundle does not depend on scheduling. Six kernels (four ENDF field-parsing kernels, two CSR column-sum and diagonal lookups) are checked allocation-free (`[@zero_alloc]`) and return unboxed values (`float#`, unboxed pairs).
 
 ```ocaml
-(* Service A - OxCaml Phantom-Typed Units & Pipeline Signatures *)
-module Units : sig
+(* atome_units.mli and par.mli (excerpts) *)
+module Units : sig @@ portable
   type barn and cm_inv and atom_per_b_cm and kelvin and ev and s_inv
-  (* Exposed as private float for Flambda2 unboxing; hot loops use explicit float# kernels *)
-  type 'u qty = private float
-
-  val barn : float -> barn qty
-  val cm_inv : float -> cm_inv qty
-  val atom_per_b_cm : float -> atom_per_b_cm qty
-  val kelvin : float -> kelvin qty
-  val ev : float -> ev qty
-  val s_inv : float -> s_inv qty
+  type 'u qty = private float                (* constructors only, no of_float *)
+  val barn : float -> barn qty               (* likewise cm_inv, ..., s_inv *)
   val to_float : 'u qty -> float
-  val add : 'u qty -> 'u qty -> 'u qty
+  val add : 'u qty -> 'u qty -> 'u qty       (* also sub, scale *)
   val mul_density_xs : atom_per_b_cm qty -> barn qty -> cm_inv qty
   val sqrt_kelvin : kelvin qty -> float
 end
-
-module Group_idx : sig
+module Group_idx : sig @@ portable
   type src = private int
   type dst = private int
-  val of_int_src : int -> src
-  val of_int_dst : int -> dst
 end
-
-module Nuclide_id : sig
-  (* Canonical ZAI integer encoding: z * 10000 + a * 10 + isomer (isomer in 0..9) *)
-  type t = private int
+module Nuclide_id : sig @@ portable
+  type t = private int              (* 10000 Z + 10 A + M, or LFP 9900000..9909999 *)
   val make : z:int -> a:int -> isomer:int -> (t, string) result
-  val z_a_m : t -> int * int * int
-  val to_hdf5_group : t -> string (* e.g. "92_235_0" *)
+  val to_hdf5_group : t -> string   (* "92_235_0", or "lfp/<zai>" *)
 end
 
-module Pipeline : sig
-  type raw_endf_sources = {
-    decay_mf8_mt457 : string list;
-    indep_yield_mf8_mt454 : string list;
-    cum_yield_mf8_mt459 : string list;
-    fission_energy_mf1_mt458 : string list;
-  }
-
-  type processed_xs_source =
-    | Njoy_gendf of string
-    | Openmc_hdf5 of { path : string; fine_groups_ev : Units.ev Units.qty array;
-                       weighting_spectrum : float array }
-    | Ace_directory of { dir : string; fine_groups_ev : Units.ev Units.qty array;
-                         weighting_spectrum : float array }
-
-  type external_sph_source = {
-    region_ids : string array;
-    sph_factors_by_state : float array array; (* imported from reference lattice code *)
-  }
-
-  val build_bundle :
-    library_id:string ->
-    target_groups_ev:Units.ev Units.qty array ->
-    temp_grid_k:Units.kelvin Units.qty array ->
-    sigma0_grid_b:Units.barn Units.qty array ->
-    delayed_families:int ->
-    region_spectra:(string * float array) list ->
-    depletion_chain_zaids:Nuclide_id.t array ->
-    xs_source:processed_xs_source ->
-    endf_sublibs:raw_endf_sources ->
-    sph_inputs:external_sph_source option ->
-    out_dir:string ->
-    (unit, string) result
-end
+val map_with_main : ('a : value mod contended portable) 'b 'c.
+  ?domains:int -> ('a -> 'b) @ portable -> 'a iarray -> main:(unit -> 'c)
+  -> ('b, exn) result array * 'c
 ```
 
-Service A validates five invariants before emitting `NuclearDataBundle`: (i) strict monotonicity of energy bounds $E_0 > E_1 > dots > E_G > 0$, (ii) normalized fission spectra $sum_(g=1)^G chiPg(g) = 1$ and $sum_(g=1)^G chiDg(i, g) = 1$, (iii) non-negativity of all total/capture/fission cross-sections and Bondarenko factors $f_(x,k,g) > 0$, (iv) per-decay-mode branching sum $sum_k b_(j -> k)^"mode" = 1$ for every active decay channel of unstable nuclides (accounting separately for $alpha$-emitted $attach("He", tl: 4)$, $beta^- n$ neutrons, and spontaneous-fission fragments), and (v) SHA-256 cryptographic checksum of all input evaluated files.
+=== Commands and the JEFF-3.3 Processing Chain
 
-== Formal Interface Contract (`NuclearDataBundle` Schema v1.0) <sec:num-bundle-schema>
+The executable `atome_service_a` exposes the commands of @tab:service-a-cmds.
 
-The canonical on-disk exchange format consists of a self-describing JSON manifest (`manifest.json`) paired with an HDF5 binary archive (`bundle.h5`) using IEEE-754 little-endian `f64` arrays. Every physical nuclide record uses the single canonical $"ZAI" = 10000 Z + 10 A + M$ integer key (`u32`, $M in 0..9$), while lumped pseudo-fission products (`LFP_U235`, `LFP_U238`, `LFP_Pu239`, `LFP_Pu241`) occupy the reserved synthetic key block $9900000..9909999$, mapped deterministically to HDF5 group paths `{Z}_{A}_{M}` (or `lfp/{zai}`) via `Nuclide_id.to_hdf5_group`.
+#figure(
+  table(
+    columns: (1.45fr, 2fr),
+    [*Command*], [*Function*],
+    [`build-from-endf <cfg.json> <dir>`], [Builds a bundle from the GENDF, ERRORR and ENDF-6 files listed in a JSON configuration (regions, escape data, SPH and pin-factor sources)],
+    [`emit-njoy-deck <za> <mat> <file>`], [NJOY2016 `MODER`--`RECONR`--`BROADR`--`UNRESR`--`GROUPR` deck on the ECCO-33 bounds],
+    [`emit-njoy-errorr-deck <za> <mat> <file> [33,31,35]`], [The same deck followed by one `ERRORR` run per requested covariance file],
+    [`inspect-errorr <tape>`], [Summary of one `ERRORR` output tape (groups, reactions, largest relative standard deviation)],
+    [`emit-openmc-supercell <dir>`, `emit-openmc-tier1-decks <dir>`], [OpenMC XML inputs: a MOX + B#sub[4]C supercell; the five Tier 1 decks],
+    [`sph-from-openmc ...`, `pin-recon-from-openmc ...`], [SPH factors from a reference and a homogenized statepoint; pin power form factors from a statepoint tally],
+    [`emit-synthetic-{2g,ecco33,b10,spx-v15} <dir>`], [Synthetic test bundles (analytic 2-group, ECCO-33 smoke, B-10 absorber, 33-group Superphénix schema `1.5.0`)],
+  ),
+  caption: [Service A commands (`service_a/lib/atome_bundle/cli.ml`).],
+) <tab:service-a-cmds>
+
+`scripts/colab_jeff33_pipeline.sh` chains them for the ten nuclides of the Superphénix model ($attach("U", tl: 235)$, $attach("U", tl: 238)$, $attach("Pu", tl: 239..241)$, $attach("Na", tl: 23)$, $attach("Fe", tl: 56)$, $attach("Cr", tl: 52)$, $attach("Ni", tl: 58)$, $attach("B", tl: 10)$):
+
+1. *Data.* The JEFF-3.3 incident-neutron archive is downloaded from the OECD/NEA data repository and checked against its MD5 digest; only the ten tapes are extracted.
+2. *GROUPR.* Each tape goes through `RECONR`, `BROADR` at seven temperatures ($293.6$ to $2500 thin "K"$), `UNRESR` at eight background cross sections ($10^(10)$ to $1 thin "b"$) and `GROUPR` with the ECCO-33 bounds given explicitly (`ign=1`), the `iwt=4` weight function (thermal Maxwellian, $1/E$, fission spectrum) and Legendre order 3. The reactions are all of MF3 and MF6, MT259 ($1 slash v$), the $nu$ data MT452/455/456 and the delayed spectra MF5/MT455.
+3. *ERRORR* (`--with-covariances`). Relative covariances (`irelco=1`) on the same explicit bounds, at the first GROUPR temperature: `mfcov=33` (cross sections, tape 31), `31` ($macron(nu)$, written as MF33/MT452--456, tape 32) and `35` (prompt fission spectrum, one incident-energy block at $2 thin "MeV"$, tape 33). The script requests MF31 and MF35 only where the ENDF tape holds them ($attach("U", tl: 235)$, $attach("U", tl: 238)$, $attach("Pu", tl: 239)$, $attach("Pu", tl: 241)$), because `ERRORR` aborts on a missing MF35. NJOY's built-in ECCO-33 structure (`ign=19`) differs from the bundle bounds by about $10^(-5)$ and would fail the $10^(-9)$ grid check.
+4. *OpenMC.* OpenMC 0.15 with the official JEFF-3.3 HDF5 library runs the five Tier 1 decks: 271-pin MOX, 91-pin radial blanket and 31-pin SCP absorber lattices, a transversal core--blanket--reflector column, and an SCP + DIMEP colour set. The pin form factors of `ic_mox` and `oc_mox` come from the 271-pin statepoint, those of `rad_blanket` from the 91-pin one. The script does not call `sph-from-openmc` yet: a bundle carries SPH factors only when an `sph_factors.json` is supplied.
+5. *Bundle.* `build-from-endf` runs on the ten region ids of Service B's model with a Bell factor of $1.20$ and per-region mean chords and Dancoff factors, giving `JEFF-3.3-ECCO33-SPX-V20-COV`, schema `2.0.0` (`...-V15` without `ERRORR`), which `atome-cli inspect-bundle` then verifies.
+
+As of 2026-12-13 this chain has run only as dry runs. The `ERRORR` reader was checked by hand on NJOY2016's reference tapes (tests 15 and 27) and is unit-tested on a hand-written 4-group tape. No JEFF-3.3 bundle exists yet, so every benchmark result of ATOME-REPORT-01 is computed on synthetic data (@sec:num-acceptance). Service A ingests NJOY GENDF tapes only: the ENDF/B-VIII.1 @nobre2026_endf81 cross-check planned in M1 has not been run, and the direct ingestion of OpenMC HDF5 or ACE libraries and of JEFF-4.0 @jeff40_2025, deferred beyond v1, is not implemented.
+
+GENDF ingestion keeps $sigma^infinity$ at the lowest temperature and the largest $sigZero$ of the tape, so $f(T > T_0, infinity) != 1$ carries the infinite-dilution Doppler change. `capture` is MT102 alone, and absorption is MT101 + MT18 (or MT102 + MT103 + MT107 + MT18 without MT101). The optional collapse onto a strictly nested coarser grid (`target_bounds_ev` + `flux_spectrum`, Document 1, Eq. (3.3)) uses one weighting spectrum for every nuclide and region; a configuration with `errorr_files` refuses it, since the `ERRORR` covariances live on the GENDF grid.
+
+=== Covariance Processing (Schema `2.0.0`)
+
+For every bundle nuclide with `ERRORR` data, Service A assembles, clips and factors one relative covariance matrix (@alg:cov-psd).
+
+#algorithm-box([Service A covariance assembly, PSD clip and factor (per nuclide)])[
+  + Keep the reactions whose diagonal block is on a tape, in the order MT 2, 4, 16, 18, 102, then $macron(nu)$ (MT452, else MT456), then $chi_p$ (code 1018, from MF35/MT18); report every other block as dropped.
+  + Assemble $C in RR^(N times N)$, $N = R G$, index $r G + g$ ($g = 0$ the highest-energy group), from the diagonal blocks and the cross blocks between kept reactions (a block with $"MT"_1 > "MT"$ also fills its mirror).
+  + $C <- (C + C^T) slash 2$ (NJOY omits all-zero rows, so the raw matrix can be asymmetric); *fail* if some $C_(k k) < -10^(-9) max_j abs(C_(j j))$.
+  + Cyclic Jacobi eigendecomposition $C = V Lambda V^T$, stopped when the off-diagonal Frobenius norm falls below $10^(-15) norm(C)_F$ (at most 100 sweeps).
+  + *if* some $lambda_k < -N epsilon max_j abs(lambda_j)$ or some $C_(k k) < 0$ *then* $C_"clip" <- V max(Lambda, 0) V^T$ *else* $C_"clip" <- C$; store $delta = norm(C - C_"clip")_F slash norm(C)_F$ as `clip_frobenius_rel`.
+  + $L <-$ semi-definite Cholesky of $C_"clip"$ (a pivot below $10^(-12) max_k C_(k k)$ gives a zero column).
+  + *if* $max abs(L L^T - C_"clip") > 10^(-12) max_k C_(k k)$ *then* $L <- R^T$ from a Householder QR of $(V max(Lambda, 0)^(1 slash 2))^T$, kept when its error is smaller.
+  + *fail* if $max abs(L L^T - C_"clip") > 10^(-10) max_k (C_"clip")_(k k)$; otherwise write `rel_cov` $= C_"clip"$ and `factor` $= L$.
+]  <alg:cov-psd>
+
+The QR fallback matters on the rank-deficient clipped matrices: on NJOY's $attach("U", tl: 238)$ test tapes the semi-definite Cholesky reproduces variances near $10^(-3)$ only to $2.2 times 10^(-5)$, the QR factor to $5 times 10^(-16)$. Service B samples these matrices in the M8c ensembles (@sec:num-uq).
+
+=== Validation and Sealing
+
+`Validate.validate_bundle` runs before any byte is written and enforces:
+(i) strictly decreasing, positive energy bounds $E_0 > E_1 > dots > E_G > 0$;
+(ii) for fissile nuclides, $abs(sum_g chiPg(g) - 1) <= 10^(-10)$ and $abs(sum_g chiDg(i, g) - 1) <= 10^(-10)$ for every family $i$;
+(iii) finite non-negative $sigma^infinity$, $chi$ and $nu$, and finite, strictly positive $f$-factors;
+(iv) decay mode ids in $0..7$, branching ratios in $[0, 1]$ summing to $1$ within $10^(-10)$ for every unstable nuclide with branching data, valid target ZAIs, isomeric ratios in $[0, 1]$;
+(v) the GROUPR closure of the within-group $P_0$ term (@eq:groupr-closure) within $10^(-9) max(1, abs(sigma_(t,g)))$.
+It also checks array shapes, unique path-safe region ids, strictly monotonic temperature and $sigZero$ grids, $abs(sum_j alpha_(H,j) - 1) <= 10^(-5)$ for the ANS-5.1 decay-heat groups, positive SPH factors on known regions, pin form factors with mean $1$ within $10^(-9)$, and the covariances (one per bundle nuclide at most, $G$ groups, distinct reaction codes, symmetric within $10^(-12)$ of the largest entry, non-negative variances, lower-triangular factor).
+
+Sealing then records two digests. `sha256_provenance` hashes the configuration and every input file, each preceded by its role and base name and sorted, so the digest does not depend on the directory layout. `bundle_sha256` hashes the bytes of `bundle.h5`, which `libhdf5` writes with object time tracking disabled so that identical inputs give byte-identical files. Both files are written to a staging directory and renamed into place, and a manifest above 64 KiB is refused. The writer stamps the lowest schema version that holds the content.
+
+*Implementation:* `service_a/lib/atome_bundle/` (`pipeline.ml`, `covariance.ml`, `validate.ml`, `writer.ml`, `external_decks.ml`, `sph.ml`) and `service_a/lib/atome_endf/` (`gendf.ml`, `errorr.ml`, `mf1_mt458.ml`, `mf8_*.ml`).
+
+== Interface Contract (`NuclearDataBundle` Schema `2.0.0`) <sec:num-bundle-schema>
+
+A bundle is a directory holding a JSON manifest and an HDF5 archive of uncompressed little-endian datasets (`f64`, `u32`, `u8`), in cm, b, eV, K and s. Groups are indexed from $0$ (highest energy). Each physical nuclide has the single `u32` key $"ZAI" = 10000 Z + 10 A + M$ ($M in 0..9$), stored under `/nuclides/{Z}_{A}_{M}`; lumped pseudo-fission products use the reserved block $9900000..9909999$ under `/nuclides/lfp/{zai}`. @tab:schema-history gives the version history.
+
+#figure(
+  table(
+    columns: (0.55fr, 2.2fr, 1.25fr),
+    [*Version*], [*Content added*], [*Written when*],
+    [`1.0.0` (M1)], [`/metadata`, `/nuclides`, optional `/macro_tables/{region_id}/sph_factors`], [no pin factors, no covariances],
+    [`1.5.0` (M7a)], [`/pin_recon/{region_id}/form_factors`], [pin factors, no covariances],
+    [`2.0.0` (M8c)], [`/uq/covariances/{Z}_{A}_{M}/`, manifest key `uq_covariance_zais`], [covariances present],
+  ),
+  caption: [Schema versions. Service B accepts all three; it rejects `uq_covariance_zais` under any version but `2.0.0` and reads `/pin_recon` whenever it is present.],
+) <tab:schema-history>
+
+The manifest of the JEFF-3.3 bundle that the pipeline configures reads as follows (digests and tool versions elided; the 33 ECCO-33 bounds shortened):
 
 ```json
 {
-  "schema_version": "1.0.0",
-  "library_id": "JEFF-3.3",
-  "sha256_provenance": "<example_sha256_of_evaluated_input_files>",
-  "bundle_sha256": "<example_sha256_of_bundle_h5>",
-  "njoy_version": "2016.78",
-  "openmc_version": "0.15.0",
-  "hdf5_version": "1.14.5",
-  "energy_bounds_ev": [1.964e7, 1.0e7, 6.0653e6, 8.3153, 4.0, 0.54, 0.1, 1.0e-5],
-  "num_groups": 7,
+  "schema_version": "2.0.0",
+  "library_id": "JEFF-3.3-ECCO33-SPX-V20-COV",
+  "sha256_provenance": "<64 hex digits>",
+  "bundle_sha256": "<64 hex digits>",
+  "njoy_version": "<NJOY2016 banner>", "openmc_version": "<openmc --version>",
+  "hdf5_version": "<runtime libhdf5>",
+  "energy_bounds_ev": [1.964e7, 1.0e7, 6.0653e6, "...", 0.54, 0.1, 1.0e-5],
+  "num_groups": 33,
   "delayed_group_count": 8,
   "delayed_lambda_s_inv": [0.01246, 0.02829, 0.04252, 0.13304, 0.29247, 0.66649, 1.63478, 3.55460],
   "legendre_order_max": 3,
   "allow_upscatter": false,
   "temperature_grid_k": [293.6, 600.0, 900.0, 1200.0, 1500.0, 1800.0, 2500.0],
   "sigma0_grid_b": [1.0e10, 1.0e4, 1.0e3, 3.0e2, 1.0e2, 3.0e1, 1.0e1, 1.0],
-  "region_ids": ["ic_mox", "oc_mox", "rad_blanket", "ax_blanket", "csd_rod"],
-  "rx_names": ["total", "absorption", "capture", "fission", "n2n", "np", "nalpha", "nu_fission", "dest", "n3n"],
+  "region_ids": ["ic_mox", "oc_mox", "rad_blanket", "ax_blanket", "scp_abs",
+                 "scp_foll", "sac_abs", "dimep_dil", "steel_refl", "na_plenum"],
+  "rx_names": ["total", "absorption", "capture", "fission", "n2n", "np", "nalpha",
+               "nu_fission", "dest", "n3n"],
   "rx_ss_names": ["total", "capture", "fission", "elastic", "p1_transport"],
-  "nuclide_zais": [922350, 922380, 942390, 942400, 110230]
+  "nuclide_zais": [922350, 922380, 942390, 942400, 942410,
+                   110230, 260560, 240520, 280580, 50100],
+  "uq_covariance_zais": [50100, 110230, 240520, 260560, 280580,
+                         922350, 922380, 942390, 942400, 942410]
 }
 ```
 
-#contract-box([HDF5 Dataset Layout Inside `bundle.h5`])[
-  All datasets follow the locked unit conventions (cm, b, eV, K, s):
-  - `/metadata/inv_velocity_s_per_cm`: `f64[N_reg, G]` (region-spectrum-weighted $1 / vg$ indexed by `region_ids`);
-  - `/metadata/escape_xs`: `bell_factor: f64`, `mean_chord_cm: f64[N_reg]`, `dancoff: f64[N_reg, G]`, `sigma_e_cm_inv: f64[N_reg, G]` (for runtime Bondarenko $sigZero$ updates per Document 1, Eq. (3.6));
-  - `/metadata/decay_heat_ans51`: `alpha_h: f64[J]`, `lambda_h_s_inv: f64[J]` ($J = 23$ ANSI/ANS-5.1 decay-heat groups);
-  - `/nuclides/{Z}_{A}_{M}/scalars`: `zai: u32`, `atomic_mass_amu: f64`, `decay_lambda_s_inv: f64`, `lambda_sf_s_inv: f64`, `kappa_prompt_ev: f64`, `kappa_decay_ev: f64`, `kappa_capture_ev: f64` (aligned with Document 1, Eqs. (2.14)--(2.15) & (3.2); converted to J on load via exact $1.602176634 times 10^(-19) thin "J/eV"$; `kappa_capture_j` is stored in `NuclideData` for future capture-gamma heating);
-  - `/nuclides/{Z}_{A}_{M}/decay_branching`: `mode_id: u8[K_d]` (`0:beta-`, `1:EC/beta+`, `2:alpha`, `3:IT`, `4:beta-n`, `5:SF`, `6:n`, `7:p`), `target_zais: u32[K_d]`, `branching_ratios: f64[K_d]`;
-  - `/nuclides/{Z}_{A}_{M}/transmutation_branching`: `rx_id: u8[K_t]` (`0:(n,g)`, `1:(n,2n)`, `2:(n,p)`, `3:(n,alpha)`, `4:(n,n')`, `5:(n,3n)`), `target_zais: u32[K_t]`, `isomeric_ratios: f64[K_t, G]` (resolving e.g. $attach("Am", tl: 241)(n,gamma)attach("Am", tl: 242) / attach("Am", tl: "242m")$);
-  - `/nuclides/{Z}_{A}_{M}/fission_yields`: `incident_energies_ev: f64[N_E]`, `product_zais: u32[K_y]`, `indep_yields: f64[N_E, K_y]`, `cum_yields: f64[N_E, K_y]`, `sf_product_zais: u32[K_sf]`, `sf_yields: f64[K_sf]` (interpolated piecewise-linearly in $ln E$ / $E$ using the local spectrum mean fission energy);
-  - `/nuclides/{Z}_{A}_{M}/sigma_inf`: `f64[N_rx, G]` in barn ordered by `rx_names`;
-  - `/nuclides/{Z}_{A}_{M}/f_factors`: `f64[N_rx_ss, N_T, N_s0, G]` dimensionless Bondarenko self-shielding tensors ordered by `rx_ss_names` (`p1_transport` scales the full infinite-dilution transport XS $(sigma_t^infinity - sigma_(s 1,"out")^infinity)$, while $P_2$/$P_3$ within-group scattering diagonals are self-shielded by `elastic`);
-  - `/nuclides/{Z}_{A}_{M}/scatter_l{0..3}`: sparse CSR matrices with *row = destination group $g$* and *column = source group $g'$* (`indptr: u32[G+1]`, `indices: u32[nnz]`, `values: f64[nnz]` in barn, following the standard NJOY `GROUPR` neutron-production convention where $2 times "MT=16"$ $(n,2n)$ and $3 times "MT=17"$ $(n,3n)$ emissions are folded into `scatter_l0` and $sigma_a$ excludes $(n,2n)$/$(n,3n)$), with within-group diagonal closure over outgoing groups $g'$ (column sum for fixed source group $g$) enforced via $sigma_(s 0, g -> g) = sigma_(t,g) - sigma_(a,g) + sigma_((n,2n),g) + 2 thin sigma_((n,3n),g) - sum_(g' != g) sigma_(s 0, g -> g')$;
-  - `/nuclides/{Z}_{A}_{M}/fission_spectra`: `chi_prompt: f64[G]`, `chi_delayed: f64[I, G]`, `nu_prompt: f64[G]`, `nu_delayed: f64[I, G]` (per-family delayed yields enabling $beta_i$ and $Fmat_(d,i)$);
-  - `/macro_tables/{region_id}/` *(optional SPH/pre-homogenized mode; `manifest.json <= 64 KiB`)*: currently emits 1D `sph_factors: f64[G]` ($mu_(m,g)$ per Document 1, Eq. (3.8)), with full multi-state tables (`state_axes`, `macro_sigma[N_state, N_rx, G]`, `sig_t2[N_state, G]`, `diff_coeff[N_state, 2, G]`, `macro_scatter_l0_csr[N_state, nnz]`, `chi_p`, `chi_d`, `beta_i`, `inv_vel`, `sph_factors[N_state, G]`) reserved for future pre-homogenized lookup tables.
+#contract-box([HDF5 dataset layout of `bundle.h5`])[
+  Scalars are one-element datasets; groups of an absent feature are omitted.
+  - `/metadata/inv_velocity_s_per_cm`: `f64[N_reg, G]` (GENDF MT259, converted from s/m; region-spectrum-weighted when the configuration gives region spectra);
+  - `/metadata/escape_xs`: `bell_factor`, `mean_chord_cm: f64[N_reg]`, `dancoff: f64[N_reg, G]`, `sigma_e_cm_inv: f64[N_reg, G]`, the Wigner--Bell--Dancoff escape term $Sigma_e = a (1 - C) slash (macron(ell) (1 + (a - 1) C))$ of Document 1, Eq. (3.6), computed once by Service A;
+  - `/metadata/decay_heat_ans51`: `alpha_h: f64[J]`, `lambda_h_s_inv: f64[J]` ($J = 23$; by default the ANS-5.1 $attach("U", tl: 235)$ constants, normalized to $sum_j alpha_(H,j) = 1$);
+  - `/nuclides/{Z}_{A}_{M}/scalars/`: `zai: u32`, `atomic_mass_amu`, `decay_lambda_s_inv`, `lambda_sf_s_inv`, `kappa_prompt_ev`, `kappa_decay_ev`, `kappa_capture_ev` (`f64`; Document 1, Eqs. (2.14)--(2.15) and (3.2)). Service B converts the $kappa$ values to J with $1.602176634 times 10^(-19) thin "J/eV"$; `kappa_capture` is stored and validated but not yet used in any power balance;
+  - `/nuclides/{Z}_{A}_{M}/decay_branching/`: `mode_id: u8[K_d]` (`0` $beta^-$, `1` EC/$beta^+$, `2` $alpha$, `3` IT, `4` $beta^- n$, `5` SF, `6` n, `7` p), `target_zais: u32[K_d]`, `branching_ratios: f64[K_d]`;
+  - `/nuclides/{Z}_{A}_{M}/transmutation_branching/`: `rx_id: u8[K_t]` (`0` $(n,gamma)$, `1` $(n,2n)$, `2` $(n,p)$, `3` $(n,alpha)$, `4` $(n,n')$, `5` $(n,3n)$), `target_zais: u32[K_t]`, `isomeric_ratios: f64[K_t, G]` (e.g. $attach("Am", tl: 241)(n,gamma)$ to $attach("Am", tl: 242)$ and $attach("Am", tl: "242m")$);
+  - `/nuclides/{Z}_{A}_{M}/fission_yields/`: `incident_energies_ev: f64[N_E]`, `product_zais: u32[K_y]`, `indep_yields`, `cum_yields: f64[N_E, K_y]`, `sf_product_zais: u32[K_sf]`, `sf_yields: f64[K_sf]`. Depletion splits each group's fission rate between the two tabulated energies that bracket the group's geometric mid-energy, linearly in $ln E$;
+  - `/nuclides/{Z}_{A}_{M}/sigma_inf`: `f64[N_rx, G]` in barn, ordered by `rx_names`;
+  - `/nuclides/{Z}_{A}_{M}/f_factors`: `f64[N_rx_ss, N_T, N_s0, G]`, ordered by `rx_ss_names`, with the $sigZero$ axis in manifest order. `p1_transport` shields $sigma_t^infinity - sigma_(s 1,"out")^infinity$; `elastic` shields the off-diagonal $P_0$ terms and the $P_2$ / $P_3$ within-group terms;
+  - `/nuclides/{Z}_{A}_{M}/scatter_l{0..L}` ($L$ = `legendre_order_max`): CSR with *row = destination group* and *column = source group* (`indptr: u32[G+1]`, `indices: u32[nnz]`, `values: f64[nnz]`, barn), in the GROUPR neutron-production convention: $2 times$MT16 and $3 times$MT17 emissions are folded into `scatter_l0`, and $sigma_a$ excludes $(n,2n)$ / $(n,3n)$. The within-group term closes each source-group column:
+    $ sigma_(s 0, g -> g) = sigma_(t,g) - sigma_(a,g) + sigma_((n,2n),g) + 2 sigma_((n,3n),g) - sum_(g' != g) sigma_(s 0, g -> g') >= 0 ; $ <eq:groupr-closure>
+  - `/nuclides/{Z}_{A}_{M}/fission_spectra/`: `chi_prompt: f64[G]`, `chi_delayed: f64[I, G]`, `nu_prompt: f64[G]`, `nu_delayed: f64[I, G]` (per-family yields for $beta_i$ and $Fmat_(d,i)$);
+  - `/macro_tables/{region_id}/sph_factors`: `f64[G]`, the factors $mu_(m,g)$ of Document 1, Eq. (3.8). The multi-state pre-homogenized tables that schema `1.0.0` reserved under `/macro_tables` were never implemented, and no milestone schedules them;
+  - `/pin_recon/{region_id}/form_factors` (`1.5.0`): `f64[N_pin]`, positive with mean $1$ (271 for the MOX regions, 91 for the radial blanket);
+  - `/uq/covariances/{Z}_{A}_{M}/` (`2.0.0`): `zai: u32`, `reactions: u32[R]` (ENDF MT codes, 1018 = prompt fission spectrum), `rel_cov: f64[N, N]` and `factor: f64[N, N]` with $N = R G$ (@alg:cov-psd), `clip_frobenius_rel: f64`.
 ]
 
-== Service B: Rust Core Physics Solver Architecture <sec:num-rust>
+*Reader contract.* `atome_io::load_bundle` reads at most 64 KiB of manifest and normalizes it: schema `1.0.0`, `1.5.0` or `2.0.0`; `legendre_order_max` $<= 16$; positive temperatures; at least two strictly monotonic positive $sigZero$ values, a descending axis being reversed together with the `f_factors` axis; non-empty, path-safe region ids. It then streams the SHA-256 of `bundle.h5` and refuses a mismatch with `bundle_sha256` (`IntegrityError`). It opens the file with `libhdf5` and compares the device, inode and size of the opened handle with those of the hashed file, so the file cannot be swapped between hashing and reading. Every dataset is read with its expected shape and at most $64 times 2^20$ elements, and every `libhdf5` call runs under one process-wide mutex. `NuclearDataBundle::try_new_with_pin_recon` then re-runs invariants (i)--(v), and `with_covariances` checks each covariance (a bundle nuclide, once; $G$ groups; finite entries; symmetry within $10^(-9)$ of the largest entry; non-negative variances). The result is immutable: its fields are private, and its $sqrt(T)$ and $ln sigZero$ axes carry order-preserving `u64` keys for the proved bracket search (C2). Service B reads `factor` but does not use it: the M8c driver re-factors `rel_cov` itself (@sec:num-uq).
 
-Service B deserializes `NuclearDataBundle` once at startup into cache-aligned, contiguous Structure-of-Arrays (SoA) and CSR/BSR buffers (`Vec<f64>`, `Vec<u32>`; with `BondarenkoXsProvider`, `MultiGroupOperator`, `FvmNeutronicsSolver`, `CramDepletionEngine`/`BurnupStepper`, and `rayon` parallel zone depletion implemented for M1--M4, and the generic `CrossSectionProvider` SoA refactor, `ThermalHydraulicsModel`/`TransientSolver` implementations, and `faer` sparse/dense BLAS planned across M5--M7a). Boundary interfaces wrap physical quantities in `#[repr(transparent)]` zero-cost Rust newtypes (`CmInv(f64)`, `Kelvin(f64)`, `Pascal(f64)`) to preserve type-safe units across the API boundary.
+*Core map.* `data/core_maps/superphenix_919.json` (and its `nominal` and `c1d` variants) list the 919 assemblies with their axial coordinates $(q, r)$, ring, zone, `region_id`, orifice zone, control bank and pin count, together with the cold pitch ($17.9 thin "cm"$) and a 120° sector flag. `CoreMap::validate` checks the C17 lattice count, the ring of every assembly, the uniqueness of the coordinates and each assembly's pin count against its zone; the full map holds 117,493 fuel and blanket pins.
+
+*Implementation:* `service_b/crates/atome-io/src/lib.rs` (`load_bundle`, `load_core_map`), `hdf5.rs` (FFI to the C shim `c/hdf5_shim.c`, the only `unsafe` code outside `atome-cuda`), `atome-data/src/lib.rs` (`NuclearDataBundle::validate`, `NuclideCovariance::validate`).
+
+== Service B: Rust Core Solver Architecture <sec:num-rust>
+
+Service B is the Cargo workspace `service_b/crates/*` (edition 2024, toolchain `nightly-2026-08-03`); @tab:crates lists its crates. The physics crates (`atome-kernel`, `atome-data`, `atome-mesh`, `atome-neutronics`, `atome-depletion`, `atome-th`, `atome-uq`) perform no I/O and do not print: inputs are read by `atome-io`, outputs written by `atome-viz` and `atome-cli`. `unsafe` code is confined to the `libhdf5` shim of `atome-io` and to `atome-cuda`. Every profile, release included, keeps integer overflow checks, and Clippy runs with the `all`, `pedantic` and `cargo` groups plus restriction lints such as `unwrap_used` and `as_conversions`, all as errors. The external dependencies are `rayon`, `serde`/`serde_json`, `sha2`, `plotters`/`png` and `creusot-std`, plus `cudarc` behind the `cuda` feature; every sparse and dense linear-algebra routine is written in the workspace.
+
+#figure(
+  table(
+    columns: (0.95fr, 2.6fr),
+    [*Crate*], [*Role (main modules or types)*],
+    [`atome-kernel`], [Pure kernels proved with Creusot or bounded with Kani (C1--C32, @sec:num-creusot), exact-rational closure constants, unit newtypes and `SolverErr`],
+    [`atome-data`], [Zero-IO domain types: `NuclearDataBundle`, `Manifest`, `MacroXsField`, `ThField`, `EigenTol`, CSR/BSR matrices with `i32` exports, `GpuBufferLayout`, `CoreMap` and pin reconstruction],
+    [`atome-io`], [Bundle and core-map loading, `libhdf5` shim, scorecard JSON, SHA-256-sealed CPU-oracle fixtures (`oracle.rs`)],
+    [`atome-mesh`], [`GeometryEngine` for `RzMesh`, `Hex2dMesh`, `HexZMesh` (`Hex1` / `Tri(k)` subdivisions; there is no Cartesian mesh), thermal expansion],
+    [`atome-neutronics`], [FVM #SP3/#P1 assembly (`sp3`), Krylov solvers, Wielandt and Krylov--Schur eigensolvers with the discrete adjoint (`eigen`, `wielandt_iter`), `odCMFD` (`cmfd`, CPU and device-resident drivers), Trigonal-$Z$ NEM (`nem`), Bondarenko cross sections (`xs`), PCQM / BDF transients (`transient`)],
+    [`atome-depletion`], [Bateman assembly from the bundle, CRAM-14/16 (IPF/PFD) with sparse LU, CE/LI and LE/QI coupling, breeding metrics],
+    [`atome-th`], [Sodium EOS, MOX and cladding properties, radial pin TDMA, multi-channel and subchannel TH, Anderson--Picard coupling and feedback],
+    [`atome-uq`], [M8c ensemble engine: seeded sampling, covariance factors, Wilks and Spearman statistics, Brent searches (@sec:num-uq)],
+    [`atome-viz`], [SVG/PNG charts and heat maps, VTU/PVD export, CSV telemetry],
+    [`atome-cli`], [Command-line drivers (demos, M7a--M8c benches, report assets, `dump-oracle`, profiling), the compute backend and the precision tiers],
+    [`atome-cuda`], [CUDA backend, outside the workspace, built with `--no-default-features --features cuda` (@sec:num-backends)],
+  ),
+  caption: [Service B crates.],
+) <tab:crates>
+
+The solver contracts are the traits below; `atome-kernel::units` supplies the `#[repr(transparent)]` newtypes `CmInv`, `Kelvin`, `Pascal`, `JPerKg`, `KgPerS`, `JPerMolK` and `JPerKgK` (`new` / `get`).
 
 ```rust
-#[derive(Clone, Copy, Debug, PartialEq)] pub struct CmInv(f64);
-#[derive(Clone, Copy, Debug, PartialEq)] pub struct Kelvin(f64);
-#[derive(Clone, Copy, Debug, PartialEq)] pub struct Pascal(f64);
-#[derive(Clone, Copy, Debug, PartialEq)] pub struct JPerKg(f64);
-#[derive(Clone, Copy, Debug, PartialEq)] pub struct KgPerS(f64);
-impl CmInv  { pub fn new(v: f64) -> Self { Self(v) } pub fn get(self) -> f64 { self.0 } }
-impl Kelvin { pub fn new(v: f64) -> Self { Self(v) } pub fn get(self) -> f64 { self.0 } }
-impl Pascal { pub fn new(v: f64) -> Self { Self(v) } pub fn get(self) -> f64 { self.0 } }
-impl JPerKg { pub fn new(v: f64) -> Self { Self(v) } pub fn get(self) -> f64 { self.0 } }
-impl KgPerS { pub fn new(v: f64) -> Self { Self(v) } pub fn get(self) -> f64 { self.0 } }
-
-pub enum SolverErr { NonConverged(String), InvalidInput(String), BoilingAlarm(Kelvin), MeltAlarm(Kelvin) }
-pub enum TransportMode { DiffusionP1, TransportSP3 }
+pub enum SolverErr { NonConverged(String), InvalidInput(String), BoilingAlarm(Kelvin),
+                     MeltAlarm(Kelvin), MinStepExceeded(f64), IntegrityError(String) }
+pub enum TransportMode { TransportSp3, DiffusionP1 }
 pub enum BoundaryCond { Albedo(Vec<f64>), DirichletZero, MmsFlux(Vec<f64>) }
 pub enum FaceKind { Interior { neighbor: usize, d_neighbor_cm: f64 }, Boundary(BoundaryCond) }
-pub struct FaceDescriptor { pub owner: usize, pub kind: FaceKind, pub area_cm2: f64, pub d_owner_cm: f64 }
-pub struct MacroXsField { /* SoA: sig_t, sig_tr, sig_t2, d0, d2, nu_sig_f, sig_s0_csr, chi, chi_p, chi_d, beta_i, inv_vel, kappa_prompt_sig_f, kappa_decay_sig_f */ }
-pub struct BlockLinearOp { /* BSR 2x2 (SP3) or CSR 1x1 (P1) loss+scatter and fission operators */ }
+pub struct FaceDescriptor { pub owner: usize, pub kind: FaceKind, pub area_cm2: f64,
+                            pub d_owner_cm: f64, pub center_cm: [f64; 3] }
 pub struct EigenTol { pub k_tol: f64, pub flux_tol: f64, pub fiss_tol: f64, pub inner_floor: f64 }
-pub struct FluxVec(pub Vec<f64>);
-pub struct FluxSnapshot { pub t_s: f64, pub zone_flux: Vec<f64> }
-pub struct TransientState { /* flux, shape, p_amp, precursors_c, decay_heat_h, th_field */ }
-pub struct StepStats { pub dt_shape: f64, pub shape_err: f64, pub picard_iters: usize }
-pub struct ThField { /* t_eff, t_clad, t_na, rho_na, p_na, mdot_ch, boiling_margin */ }
-pub struct CoreBoundaryInputs { pub t_in: Vec<Kelvin>, pub mdot_core: KgPerS, pub p_out: Pascal, pub z_cr: Vec<f64> }
+pub struct StepStats { pub dt_used: f64, pub dt_next: f64, pub shape_err: f64,
+                       pub picard_iters: usize, pub rejections: usize, pub krylov_iters: usize }
 
-pub trait GeometryEngine: Send + Sync {
+pub trait GeometryEngine: Send + Sync {                    // RzMesh, Hex2dMesh, HexZMesh
     fn num_cells(&self) -> usize;
     fn cell_volumes(&self) -> &[f64];
+    fn cell_centroids(&self) -> &[[f64; 3]];
+    fn cell_regions(&self) -> &[usize];                     // indices into region_ids
     fn faces(&self) -> &[FaceDescriptor];
-    fn axial_buckling_sq(&self) -> Option<f64>; // active only in Hex2D
-    /// Idempotent update relative to immutable cold reference geometry (never compounds across Picard steps).
-    fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]);
+    fn faces_mut(&mut self) -> &mut [FaceDescriptor];
+    fn axial_buckling_sq(&self) -> Option<f64>;             // Hex2D only
+    /// Idempotent: relative to the immutable cold geometry.
+    fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), SolverErr>;
+    fn export_vtk_geometry(&self) -> VtkGeometryData;
+    fn validate_topology(&self) -> Result<(), SolverErr> { /* C4 graph checks */ }
 }
-
 pub trait CrossSectionProvider: Send + Sync {
-    fn evaluate_macro_xs(
-        &self, mesh: &dyn GeometryEngine, th: &ThField, n_dens: &[f64], z_cr_eff: &[f64],
-    ) -> Result<MacroXsField, SolverErr>;
+    fn evaluate_macro_xs(&self, mesh: &dyn GeometryEngine, th: &ThField, n_dens: &[f64],
+                         z_cr_eff: &[f64]) -> Result<MacroXsField, SolverErr>;
+    fn evaluate_macro_xs_with_strains(&self, mesh: &dyn GeometryEngine, th: &ThField,
+        n_dens: &[f64], z_cr_eff: &[f64], eps_r: f64, eps_z: f64) -> Result<MacroXsField, SolverErr>;
 }
-
-pub trait NeutronicsOperator: Send + Sync {
+pub trait NeutronicsOperator: Send + Sync {   // FvmNeutronicsSolver, CudaNeutronicsOperator
     fn mode(&self) -> TransportMode;
-    fn assemble_system(&self, mesh: &dyn GeometryEngine, xs: &MacroXsField) -> BlockLinearOp;
-    fn solve_eigenvalue(&self, op: &BlockLinearOp, tol: &EigenTol) -> Result<(f64, FluxVec), SolverErr>;
-    fn solve_adjoint(&self, op: &BlockLinearOp, keff: f64, tol: &EigenTol) -> Result<(f64, FluxVec), SolverErr>;
+    fn assemble_system(&self, mesh: &dyn GeometryEngine, xs: &MacroXsField)
+        -> Result<MultiGroupOperator, SolverErr>;
+    fn solve_eigenvalue(&self, op: &MultiGroupOperator, tol: &EigenTol)
+        -> Result<EigenSolution, SolverErr>;
+    fn solve_adjoint(&self, op: &MultiGroupOperator, keff_fwd: Option<f64>, tol: &EigenTol)
+        -> Result<EigenSolution, SolverErr>;  // fails if |k_adj - k_fwd| > min(10 k_tol, 1e-7)
 }
-
-pub trait TransientSolver: Send + Sync {
-    fn step_pcqm(
-        &self, neut: &dyn NeutronicsOperator, mesh: &mut dyn GeometryEngine,
+pub trait TransientSolver: Send + Sync {      // FvmTransientSolver
+    fn step_pcqm(&self, neut: &dyn NeutronicsOperator, mesh: &mut dyn GeometryEngine,
         xs: &dyn CrossSectionProvider, th: &dyn ThermalHydraulicsModel,
-        bc: &CoreBoundaryInputs, state: &mut TransientState, dt_shape: f64,
-    ) -> Result<StepStats, SolverErr>;
-    fn step_direct_bdf(
-        &self, neut: &dyn NeutronicsOperator, mesh: &mut dyn GeometryEngine,
+        bc: &CoreBoundaryInputs, state: &mut TransientState, dt_shape: f64)
+        -> Result<StepStats, SolverErr>;
+    fn step_direct_bdf(&self, neut: &dyn NeutronicsOperator, mesh: &mut dyn GeometryEngine,
         xs: &dyn CrossSectionProvider, th: &dyn ThermalHydraulicsModel,
-        bc: &CoreBoundaryInputs, state: &mut TransientState, dt: f64, order: u8,
-    ) -> Result<StepStats, SolverErr>;
+        bc: &CoreBoundaryInputs, state: &mut TransientState, dt: f64, order: u8)
+        -> Result<StepStats, SolverErr>;
 }
-
-/// Keyed on (enthalpy, pressure) to support both single-phase liquid Na and future two-phase BWR
-pub trait CoolantEos: Send + Sync {
-    fn temp_from_hp(&self, h: JPerKg, press: Pascal) -> Result<Kelvin, SolverErr>;
-    fn enthalpy_from_tp(&self, temp: Kelvin, press: Pascal) -> Result<JPerKg, SolverErr>;
-    fn density(&self, h: JPerKg, press: Pascal) -> Result<f64, SolverErr>;
-    fn thermal_conductivity(&self, h: JPerKg, press: Pascal) -> Result<f64, SolverErr>;
-    fn viscosity(&self, h: JPerKg, press: Pascal) -> Result<f64, SolverErr>;
-    fn saturation_temp(&self, press: Pascal) -> Result<Option<Kelvin>, SolverErr>;
-}
-
-/// Pure/rollback-safe TH stepper: consumes `prev: &ThField` cleanly so PCQM retries never corrupt t_n state.
+/// MultiChannelThModel, SubchannelThModel, CudaSubchannelTh. Pure: `prev` is never
+/// modified, so a rejected PCQM step restarts from it.
 pub trait ThermalHydraulicsModel: Send + Sync {
-    fn solve_steady(&self, power: &[f64], bc: &CoreBoundaryInputs) -> Result<ThField, SolverErr>;
-    fn step_implicit(&self, prev: &ThField, power: &[f64], bc: &CoreBoundaryInputs, dt: f64) -> Result<ThField, SolverErr>;
+    fn solve_steady(&self, power: &[f64], bc: &CoreBoundaryInputs)
+        -> Result<ThField, SolverErr>;
+    fn step_implicit(&self, prev: &ThField, power: &[f64], bc: &CoreBoundaryInputs, dt: f64)
+        -> Result<ThField, SolverErr>;
 }
-
-pub trait BatemanBuilder: Send + Sync {
-    fn assemble_csr(
-        &self, zone_id: usize, th: &ThField, zone_densities: &[f64], zone_flux: &[f64],
-    ) -> Result<(Vec<u32>, Vec<u32>, Vec<f64>), SolverErr>;
+pub trait CoolantEos: Send + Sync {           // SodiumFinkLeibowitz
+    fn temp_from_hp(&self, h: JPerKg, p: Pascal) -> Result<Kelvin, SolverErr>;
+    fn enthalpy_from_tp(&self, t: Kelvin, p: Pascal) -> Result<JPerKg, SolverErr>;
+    // density, thermal_conductivity and viscosity share this signature
+    fn density(&self, t: Kelvin, p: Pascal) -> Result<f64, SolverErr>;
+    fn saturation_temp(&self, p: Pascal) -> Result<Kelvin, SolverErr>;
 }
-
-pub trait DepletionEngine: Send + Sync {
-    fn deplete_zone(&self, bateman: &dyn BatemanBuilder, fluxes: &[FluxSnapshot], dt_s: f64, n_init: &[f64])
-        -> Result<Vec<f64>, SolverErr>;
+pub trait BatemanBuilder: Send + Sync {       // BundleBatemanBuilder
+    fn assemble_csr(&self, zone_id: usize, th: &ThField, zone_densities: &[f64],
+                    zone_flux: &[f64]) -> Result<(Vec<u32>, Vec<u32>, Vec<f64>), SolverErr>;
+}
+pub trait DepletionEngine: Send + Sync {      // CramDepletionEngine, CudaDepletionEngine
+    fn deplete_zone(&self, bateman: &dyn BatemanBuilder, fluxes: &[FluxSnapshot], dt_s: f64,
+                    n_init: &[f64]) -> Result<Vec<f64>, SolverErr>;
 }
 ```
 
-=== Runtime Self-Shielding & State Interpolation Loop <sec:num-xs-eval>
+The steady-state drivers call `BondarenkoXsProvider` directly (@sec:num-xs-eval); outside the tests, the only `CrossSectionProvider` implementation is the transient drivers' adapter `TransientXsProv` in `atome-cli`. The CMFD and nodal solvers are exposed as functions and structs (`solve_eigenvalue_cmfd`, `TrigonalNemSolver`) rather than through `NeutronicsOperator`.
 
-Inside `BondarenkoXsProvider` (future M4--M6 `CrossSectionProvider::evaluate_macro_xs`), each spatial cell evaluates Bondarenko background cross-sections via Document 1, Eq. (3.5) and Eq. (3.6) using `/metadata/escape_xs` and a fixed-point loop ($3$--$6$ iterations to $abs(Delta sigZero) / abs(sigZero) < 10^(-5)$), interpolating tabulated `f_factors` linearly in $sqrt(T)$ (clamped at grid bounds) and by PCHIP ($C^1$ monotonicity-preserving cubic Hermite) in $ln sigZero$, scaling off-diagonal `scatter_l0` and $P_2$/$P_3$ diagonals by `elastic` while shielding $(sigma_t^infinity - sigma_(s 1,"out")^infinity)$ by `p1_transport` before isotopic summation (Eqs. (3.1)--(3.2)) and applying optional SPH equivalence factors $mu_(m,g)$.
+=== Compute Backends and Precision Tiers <sec:num-backends>
+
+`atome-cli` dispatches through `ComputeBackend`: `Cpu` (multi-threaded Rust, `rayon`) or, in builds with `--no-default-features --features cuda`, `Cuda`, which holds the CUDA runtime, the compiled kernel library and an #SP3 session cache, and records per-stage telemetry in `run_meta.csv`. On CUDA builds the `odCMFD` eigensolves run on the device; the Wielandt and fixed-source #SP3 solves do so from 65,536 unknowns (smaller ones keep the CPU `IC(0)` solvers), device coarse solves start at 2,048 coarse nodes, and NEM's cell-level 1G CMFD offload at 32,768 cells. `ATOME_GPU_RESIDENT=0`, `ATOME_GPU_COARSE=0`, `ATOME_GPU_WIELANDT=0` and `ATOME_GPU_RZ=0` select the CPU paths for A/B runs. The crate `atome-cuda` (`cudarc` 0.19.10, loading the CUDA driver and NVRTC at run time) is organized as follows:
+- `context` (device, compute capability, ECC state) and `nvrtc_cache` (PTX cached on disk under the SHA-256 of architecture, options and source; compiled for the device's `compute_{major}{minor}`, `compute_120` on Blackwell);
+- `kernels`: four embedded CUDA C++ sources, `sp3_bsr_kernels`, `cmfd_resident` (compiled with `--fmad=false` so that the host mirror of the coarse solve agrees bit for bit), `cram16_batched` and `subchannel_th`. `launch` (`CheckedLaunch`) checks argument kinds, slice extents, counts and block-size rules against a signature table that a unit test keeps equal to the `.cu` sources (C30); the launch sites written before C30 are covered by that test but do not yet go through the builder;
+- `operators`: `CudaNeutronicsOperator`, `CudaDepletionEngine` and `CudaSubchannelTh` implement the traits above;
+- `sp3_gpu`: #SP3 BSR PCG with an `f32` diagonal-block preconditioner, the device-resident `odCMFD` loop and its lane-batched variant, the device coarse eigensolve and the device Wielandt reference; `cram_gpu`: CRAM-16 in chunks of at most 2,048 zones and 300 MiB; `subchannel_gpu`: Tier 2b TH;
+- `oracle_verify` (the CPU-oracle parity suites, @sec:num-gpu-parity), `gpu_tests`, `telemetry`, `gpu_bench`, and `tests/kernel_emulation.rs`, which compiles the kernel sources as C++ on any host.
+`m8b-bench` fails when its peak VRAM exceeds the 6 GiB single-core budget (`MAX_M8B_VRAM_BYTES`).
+
+The precision tiers `fast`, `standard`, `fine`, `ultra` and `extreme` (`precision.rs`) set the meshes, solver tolerances and problem sizes of every driver on both backends. The M8c drivers solve replica states through the `PointProblem` trait (shared mesh, `assemble(mult, insertion)`, power peaking) and four `PointBackend`s: `CpuPoints` (independent CPU solves in parallel), `CpuBatchedPoints` (the lockstep batched driver over host lanes, the reference of the device engine), `GpuPoints` (one device session solving the replicas in turn) and `GpuBatchedPoints` (device lanes with a batched within-group PCG). @sec:num-uq specifies them.
+
+=== Runtime Self-Shielding & State Interpolation <sec:num-xs-eval>
+
+`BondarenkoXsProvider::new` precomputes the Fritsch--Carlson PCHIP slopes in $ln sigZero$ of every tabulated $f$-factor of the bundle. For one material state (region $m$, nuclide densities $N_k$ and temperatures $T_k$), it then evaluates each group $g$ as follows:
+1. *Background cross sections* (Document 1, Eqs. (3.5)--(3.6)): fixed point $sigma_(0,k) = (Sigma_(e,m,g) + sum_(j != k) N_j f_(t,j) sigma_(t,j)^infinity) slash N_k$, started at the largest tabulated $sigZero$, floored at $10^(-3) thin "b"$, converged to $max_k abs(Delta sigma_(0,k)) slash sigma_(0,k) < 10^(-5)$ in at most 32 iterations (else `NonConverged`). $Sigma_(e,m,g)$ is read from `/metadata/escape_xs`; Dancoff factors are not recomputed at run time.
+2. *Interpolation:* linear in $sqrt(T)$ between the bracketing temperatures and monotone cubic Hermite in $ln sigZero$, both clamped at the grid ends; the brackets come from the C2 search.
+3. *Isotopic summation* (Document 1, Eqs. (3.1)--(3.2)): $Sigma_t = sum_k N_k f_t sigma_t^infinity$; absorption $f_c sigma_c^infinity + f_f sigma_f^infinity + sigma_(n p)^infinity + sigma_(n alpha)^infinity$ plus any other tabulated absorption, each counted once; $(n,2n)$, $(n,3n)$, $(n,p)$ and $(n,alpha)$ are not shielded; off-diagonal $P_0$ scattering is scaled by $f_"el"$ and the within-group term follows from @eq:groupr-closure with shielded values (a negative result is an error); $Sigma_"tr" = sum_k N_k f_"p1" (sigma_t^infinity - sigma_(s 1,"out")^infinity)$; $Sigma_(t 2)$ and $Sigma_(t 3)$ subtract the $f_"el"$-scaled $P_2$ and $P_3$ diagonals; $chi_p$, $chi_(d,i)$ and $beta_i$ are condensed with the fission rates, weighted by a group flux when one is given and uniformly otherwise.
+4. *SPH* (Document 1, Eq. (3.8)): $mu_(m,g)$, given explicitly or read from the bundle's `/macro_tables`, multiplies $Sigma_t$, $Sigma_a$, $nu Sigma_f$, $kappa Sigma_f$, the source-group column of $Sigma_(s 0)$ and $1 slash v_g$; $D_0 = mu slash (3 Sigma_"tr")$ and $D_2 = 9 mu slash (35 Sigma_(t 3))$.
+In the full-core drivers the material state is that of an (assembly, layer) column: region, fuel and sodium temperatures and sodium density. States whose `f64` bit patterns coincide are evaluated once, through a column-to-state map checked against the proved total index map (C15), in parallel with `rayon`, and copied to the prism cells of the column. The number densities come from each driver's region compositions and the sodium equation of state; the bundle carries microscopic data only. The 33-group full-core cases of M7b--M8c do not use this path: they run on synthetic macroscopic ECCO-33 tables built in `atome-cli` (`build_ecco33_region_data`), which do not depend on temperature.
+
+*Implementation:* `atome-neutronics::xs` (`BondarenkoXsProvider`); column packing in `atome-cli/src/sfr_bench.rs` (`pack_spx_macro_xs`); depletion reads shielded microscopic data through `evaluate_cell_shielded_micro_xs`.

@@ -393,6 +393,123 @@ pub(crate) fn resolve_spx_region_indices(
     })
 }
 
+#[cfg(test)]
+const STARTER_SPX_ZAIS: [u32; 10] = [
+    922_350, 922_380, 942_390, 942_400, 942_410, 110_230, 260_560, 240_520, 280_580, 50_100,
+];
+
+fn isotopic_split(zai: u32, bundle_zais: &[u32], weights: &[(u32, f64)]) -> f64 {
+    let Some((_, w)) = weights.iter().find(|&&(z, _)| z == zai) else {
+        return 0.0;
+    };
+    let present_sum: f64 = weights
+        .iter()
+        .filter(|&&(z, _)| bundle_zais.contains(&z))
+        .map(|&(_, weight)| weight)
+        .sum();
+    if present_sum > 0.0 {
+        w / present_sum
+    } else {
+        0.0
+    }
+}
+
+/// Region atom density `[at/b-cm]` for `zai`, conserving total elemental Fe/Cr/Ni/Mo and MOX/blanket
+/// O/M stoichiometry across whichever isotopes `bundle_zais` contains.
+#[must_use]
+pub(crate) fn density_for_spx_region_in_bundle(
+    reg_idx: usize,
+    lut: SpxRegionIndices,
+    zai: u32,
+    bundle_zais: &[u32],
+    n_na_pure: f64,
+    fuel_exp_factor: f64,
+) -> f64 {
+    if !bundle_zais.contains(&zai) {
+        return 0.0;
+    }
+    let (u235, u238, pu238, pu239, pu240, pu241, pu242, am241, na_f, steel_f, b10, om_ratio) =
+        if reg_idx == lut.ic_mox {
+            (
+                0.00003, 0.00734, 0.000_020, 0.00116, 0.00032, 0.00007, 0.000_045, 0.000_014, 0.40,
+                0.22, 0.0, 1.98,
+            )
+        } else if reg_idx == lut.oc_mox {
+            (
+                0.00003, 0.00697, 0.000_025, 0.00145, 0.00038, 0.00009, 0.000_056, 0.000_018, 0.40,
+                0.22, 0.0, 1.98,
+            )
+        } else if reg_idx == lut.rad_blanket || reg_idx == lut.ax_blanket {
+            (
+                0.00003, 0.01080, 0.0, 0.00008, 0.00001, 0.0, 0.0, 0.0, 0.34, 0.20, 0.0, 2.00,
+            )
+        } else if reg_idx == lut.scp_abs || reg_idx == lut.sac_abs {
+            (
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.38, 0.26, 0.0042, 0.0,
+            )
+        } else if reg_idx == lut.neutron_guide {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 0.45, 0.0, 0.0)
+        } else if reg_idx == lut.dimep_dil {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.28, 0.72, 0.0, 0.0)
+        } else if reg_idx == lut.steel_refl {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.16, 0.84, 0.0, 0.0)
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.82, 0.18, 0.0, 0.0)
+        };
+    let s = fuel_exp_factor;
+    let hm_for = |z: u32| -> f64 {
+        match z {
+            922_350 => u235,
+            922_380 => u238,
+            942_380 => pu238,
+            942_390 => pu239,
+            942_400 => pu240,
+            942_410 => pu241,
+            942_420 => pu242,
+            952_410 => am241,
+            _ => 0.0,
+        }
+    };
+    match zai {
+        922_350 | 922_380 | 942_380 | 942_390 | 942_400 | 942_410 | 942_420 | 952_410 => {
+            hm_for(zai) * s
+        }
+        80_160 => {
+            let hm_tot: f64 = bundle_zais.iter().map(|&z| hm_for(z)).sum();
+            om_ratio * hm_tot * s
+        }
+        110_230 => na_f * n_na_pure,
+        260_540 | 260_560 | 260_570 => {
+            steel_f
+                * 0.052
+                * isotopic_split(
+                    zai,
+                    bundle_zais,
+                    &[(260_540, 0.0585), (260_560, 0.9175), (260_570, 0.0240)],
+                )
+        }
+        240_520 | 240_530 => {
+            steel_f
+                * 0.015
+                * isotopic_split(zai, bundle_zais, &[(240_520, 0.880), (240_530, 0.120)])
+        }
+        280_580 | 280_600 => {
+            steel_f
+                * 0.009
+                * isotopic_split(zai, bundle_zais, &[(280_580, 0.722), (280_600, 0.278)])
+        }
+        250_550 => steel_f * 0.0015,
+        420_950 | 420_980 => {
+            steel_f * 0.0012 * isotopic_split(zai, bundle_zais, &[(420_950, 0.40), (420_980, 0.60)])
+        }
+        50_100 => b10,
+        50_110 => b10 * (1.0 / 9.0),
+        60_120 | 60_000 => (b10 / 0.90) * 0.25,
+        _ => 0.0,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn density_for_spx_region(
     reg_idx: usize,
     lut: SpxRegionIndices,
@@ -400,37 +517,14 @@ pub(crate) fn density_for_spx_region(
     n_na_pure: f64,
     fuel_exp_factor: f64,
 ) -> f64 {
-    let (u235, u238, pu239, pu240, pu241, na_f, steel_f, b10) = if reg_idx == lut.ic_mox {
-        (0.00003, 0.00734, 0.00116, 0.00032, 0.00007, 0.40, 0.22, 0.0)
-    } else if reg_idx == lut.oc_mox {
-        (0.00003, 0.00697, 0.00145, 0.00038, 0.00009, 0.40, 0.22, 0.0)
-    } else if reg_idx == lut.rad_blanket || reg_idx == lut.ax_blanket {
-        (0.00003, 0.01080, 0.00008, 0.00001, 0.0, 0.34, 0.20, 0.0)
-    } else if reg_idx == lut.scp_abs || reg_idx == lut.sac_abs {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.38, 0.26, 0.0042)
-    } else if reg_idx == lut.neutron_guide {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 0.45, 0.0)
-    } else if reg_idx == lut.dimep_dil {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.28, 0.72, 0.0)
-    } else if reg_idx == lut.steel_refl {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.16, 0.84, 0.0)
-    } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.82, 0.18, 0.0)
-    };
-    let s = fuel_exp_factor;
-    match zai {
-        922_350 => u235 * s,
-        922_380 => u238 * s,
-        942_390 => pu239 * s,
-        942_400 => pu240 * s,
-        942_410 => pu241 * s,
-        110_230 => na_f * n_na_pure,
-        260_560 => steel_f * 0.052,
-        240_520 => steel_f * 0.015,
-        280_580 => steel_f * 0.009,
-        50_100 => b10,
-        _ => 0.0,
-    }
+    density_for_spx_region_in_bundle(
+        reg_idx,
+        lut,
+        zai,
+        &STARTER_SPX_ZAIS,
+        n_na_pure,
+        fuel_exp_factor,
+    )
 }
 
 pub(crate) fn empty_macro_xs_g(nc: usize, ng: usize, idel: usize) -> MacroXsField {
@@ -513,10 +607,13 @@ fn eval_spx_column_xs(
     let mut dens = Vec::with_capacity(zais.len());
     let mut temps = Vec::with_capacity(zais.len());
     for &z in zais {
-        dens.push(density_for_spx_region(reg, ctx.lut, z, n_na_pure, 1.0));
-        let t = match z {
-            922_350 | 922_380 | 942_390 | 942_400 | 942_410 => t_eff,
-            _ => t_na,
+        dens.push(density_for_spx_region_in_bundle(
+            reg, ctx.lut, z, zais, n_na_pure, 1.0,
+        ));
+        let t = if z >= 900_000 || z == 80_160 {
+            t_eff
+        } else {
+            t_na
         };
         temps.push(t);
     }
@@ -2865,6 +2962,26 @@ impl SpxBepuSetup {
         self.mesh.num_cells()
     }
 
+    /// Core-volume-integrated nominal scalar flux spectrum `Phi_g` (`g = 0..G`).
+    #[must_use]
+    pub(crate) fn core_group_flux(&self) -> Vec<f64> {
+        let ng = self.bundle.manifest().num_groups;
+        let n_cells = self.mesh.num_cells();
+        let vols = self.mesh.cell_volumes();
+        let flux = &self.hot.1.0;
+        (0..ng)
+            .map(|g| {
+                (0..n_cells)
+                    .map(|c| {
+                        let row = (g * n_cells + c) * 2;
+                        let phi0 = (flux[row] - 2.0 * flux[row + 1]).max(0.0);
+                        vols[c] * phi0
+                    })
+                    .sum()
+            })
+            .collect()
+    }
+
     /// One replica: the coupled hot-full-power state with the nuclide data of `bundle` (a
     /// perturbed copy of [`Self::bundle`]) and the closure multipliers `closures`.
     ///
@@ -2934,4 +3051,100 @@ fn bepu_out(coupled: &SpxCoupledOut) -> Result<SpxBepuOut, String> {
         min_boil_margin_k,
         peak_pin_w,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_lut() -> SpxRegionIndices {
+        SpxRegionIndices {
+            ic_mox: 0,
+            oc_mox: 1,
+            rad_blanket: 2,
+            ax_blanket: 3,
+            scp_abs: 4,
+            scp_foll: 5,
+            sac_abs: 6,
+            dimep_dil: 7,
+            neutron_guide: 8,
+            steel_refl: 9,
+            na_plenum: 10,
+        }
+    }
+
+    #[test]
+    fn spx_density_starter_zais_match_legacy_exact() {
+        let lut = test_lut();
+        let n_na = 0.022_f64;
+        for reg in 0..=10 {
+            let mut sum_fe = 0.0;
+            for &z in &STARTER_SPX_ZAIS {
+                let d_wrap = density_for_spx_region(reg, lut, z, n_na, 1.0);
+                let d_in =
+                    density_for_spx_region_in_bundle(reg, lut, z, &STARTER_SPX_ZAIS, n_na, 1.0);
+                assert!((d_wrap - d_in).abs() < 1.0e-15);
+                if z == 260_560 {
+                    sum_fe = d_in;
+                }
+            }
+            assert!((density_for_spx_region(reg, lut, 80_160, n_na, 1.0)).abs() < 1.0e-15);
+            assert!(sum_fe > 0.0);
+        }
+    }
+
+    #[test]
+    fn spx_density_full_23_zais_conserves_elements_and_stoichiometry() {
+        let full_zais: [u32; 23] = [
+            922_350, 922_380, 942_380, 942_390, 942_400, 942_410, 942_420, 952_410, 80_160,
+            110_230, 260_540, 260_560, 260_570, 240_520, 240_530, 280_580, 280_600, 250_550,
+            420_950, 420_980, 50_100, 50_110, 60_000,
+        ];
+        let lut = test_lut();
+        let n_na = 0.022_f64;
+        // Elemental Fe/Cr/Ni conservation in IC MOX and DIMEP
+        for reg in [lut.ic_mox, lut.dimep_dil] {
+            let fe_starter = density_for_spx_region(reg, lut, 260_560, n_na, 1.0);
+            let fe_full: f64 = [260_540, 260_560, 260_570]
+                .into_iter()
+                .map(|z| density_for_spx_region_in_bundle(reg, lut, z, &full_zais, n_na, 1.0))
+                .sum();
+            assert!((fe_full - fe_starter).abs() < 1.0e-14);
+            let cr_starter = density_for_spx_region(reg, lut, 240_520, n_na, 1.0);
+            let cr_full: f64 = [240_520, 240_530]
+                .into_iter()
+                .map(|z| density_for_spx_region_in_bundle(reg, lut, z, &full_zais, n_na, 1.0))
+                .sum();
+            assert!((cr_full - cr_starter).abs() < 1.0e-14);
+            let ni_starter = density_for_spx_region(reg, lut, 280_580, n_na, 1.0);
+            let ni_full: f64 = [280_580, 280_600]
+                .into_iter()
+                .map(|z| density_for_spx_region_in_bundle(reg, lut, z, &full_zais, n_na, 1.0))
+                .sum();
+            assert!((ni_full - ni_starter).abs() < 1.0e-14);
+        }
+        // MOX O/M = 1.98 and RB O/M = 2.00
+        let hm_ic: f64 = [
+            922_350, 922_380, 942_380, 942_390, 942_400, 942_410, 942_420, 952_410,
+        ]
+        .into_iter()
+        .map(|z| density_for_spx_region_in_bundle(lut.ic_mox, lut, z, &full_zais, n_na, 1.0))
+        .sum();
+        let o16_ic =
+            density_for_spx_region_in_bundle(lut.ic_mox, lut, 80_160, &full_zais, n_na, 1.0);
+        assert!((o16_ic / hm_ic - 1.98).abs() < 1.0e-14);
+        let hm_rb: f64 = [922_350, 922_380, 942_390, 942_400]
+            .into_iter()
+            .map(|z| {
+                density_for_spx_region_in_bundle(lut.rad_blanket, lut, z, &full_zais, n_na, 1.0)
+            })
+            .sum();
+        let o16_rb =
+            density_for_spx_region_in_bundle(lut.rad_blanket, lut, 80_160, &full_zais, n_na, 1.0);
+        assert!((o16_rb / hm_rb - 2.00).abs() < 1.0e-14);
+        // 90% enriched B10 -> B11 = b10 / 9
+        let b10 = density_for_spx_region_in_bundle(lut.scp_abs, lut, 50_100, &full_zais, n_na, 1.0);
+        let b11 = density_for_spx_region_in_bundle(lut.scp_abs, lut, 50_110, &full_zais, n_na, 1.0);
+        assert!((b11 * 9.0 - b10).abs() < 1.0e-15);
+    }
 }

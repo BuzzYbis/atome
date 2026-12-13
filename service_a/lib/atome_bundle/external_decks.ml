@@ -87,9 +87,9 @@ let groupr_deck_buffer
   (* Card 8c required by NJOY2016 GROUPR for iwt=4: eb, tb, ec, tc [eV] *)
   Buffer.add_string buf iwt4_weight_card;
   (* Card 9: reaction list for EACH temperature, each terminated by mfd=0/.
-     Fission/nubar/delayed-chi cards (MT452/455/456) only apply to actinides (za >= 90000);
-     requesting them on structural/coolant nuclides aborts GROUPR with
-     'mf 3 mt 18 not on tape 24'. *)
+     Fission/nubar/delayed-chi cards (MT452/455/456) only apply to actinides (za >=
+     90000); requesting them on structural/coolant nuclides aborts GROUPR with 'mf 3 mt 18
+     not on tape 24'. *)
   let is_actinide = za >= 90000 in
   for _t = 0 to nt - 1 do
     Buffer.add_string buf " 3/\n";
@@ -111,10 +111,10 @@ let groupr_deck_buffer
 (** Emits a standards-compliant NJOY2016 input deck
     (`moder`/`reconr`/`broadr`/`unresr`/`groupr`/`stop`) with ascending custom group
     bounds `ign=1` matching `energy_bounds_ev`. Uses `iwt=4` (Maxwellian + 1/E + fission)
-    with complete Card 8c (`eb tb ec tc /`), repeats the Card 9 reaction list (`3/`,
-    `6/`, `3 259`, plus `3 452`, `3 455`, `3 456`, `5 455 'delayed chi'/` for actinides
-    with `za >= 90000`, terminated by `0/`) for each of the `ntemp` temperatures, and
-    terminates Card 10 with `0/`. *)
+    with complete Card 8c (`eb tb ec tc /`), repeats the Card 9 reaction list (`3/`, `6/`,
+    `3 259`, plus `3 452`, `3 455`, `3 456`, `5 455 'delayed chi'/` for actinides with `za
+    >= 90000`, terminated by `0/`) for each of the `ntemp` temperatures, and terminates
+    Card 10 with `0/`. *)
 let emit_njoy2016_deck
   ~za
   ~mat
@@ -377,6 +377,46 @@ let tier1_spx_materials_xml =
     <nuclide name="Ni58" wo="0.120"/>
     <nuclide name="Na23" wo="0.070"/>
   </material>
+  <material id="8" name="ic_mox_hom">
+    <density units="g/cm3" value="6.0414"/>
+    <nuclide name="U235" wo="0.00131"/>
+    <nuclide name="U238" wo="0.47717"/>
+    <nuclide name="Pu239" wo="0.07734"/>
+    <nuclide name="Pu240" wo="0.02097"/>
+    <nuclide name="Pu241" wo="0.00524"/>
+    <nuclide name="O16" wo="0.07341"/>
+    <nuclide name="Fe56" wo="0.17661"/>
+    <nuclide name="Fe54" wo="0.01100"/>
+    <nuclide name="Fe57" wo="0.00434"/>
+    <nuclide name="Cr52" wo="0.04227"/>
+    <nuclide name="Cr53" wo="0.00492"/>
+    <nuclide name="Ni58" wo="0.02751"/>
+    <nuclide name="Ni60" wo="0.01071"/>
+    <nuclide name="Mo98" wo="0.01216"/>
+    <nuclide name="Na23" wo="0.05509"/>
+  </material>
+  <material id="9" name="dimep_hom">
+    <density units="g/cm3" value="5.9570"/>
+    <nuclide name="Fe56" wo="0.61529"/>
+    <nuclide name="Cr52" wo="0.16344"/>
+    <nuclide name="Ni58" wo="0.11537"/>
+    <nuclide name="Na23" wo="0.10590"/>
+  </material>
+  <material id="10" name="scp_abs_hom">
+    <density units="g/cm3" value="2.3724"/>
+    <nuclide name="B10" wo="0.22339"/>
+    <nuclide name="B11" wo="0.02542"/>
+    <nuclide name="C0" wo="0.06896"/>
+    <nuclide name="Fe56" wo="0.30315"/>
+    <nuclide name="Fe54" wo="0.01888"/>
+    <nuclide name="Fe57" wo="0.00745"/>
+    <nuclide name="Cr52" wo="0.07256"/>
+    <nuclide name="Cr53" wo="0.00845"/>
+    <nuclide name="Ni58" wo="0.04721"/>
+    <nuclide name="Ni60" wo="0.01839"/>
+    <nuclide name="Mo98" wo="0.02087"/>
+    <nuclide name="Na23" wo="0.18527"/>
+  </material>
 </materials>
 |}
 ;;
@@ -635,34 +675,15 @@ let write_openmc_transversal_column_deck ~out_dir ~(energy_bounds_ev : float arr
   write_file (Filename.concat dir "tallies.xml") tallies_xml
 ;;
 
-(** Emits Garcia-Cervantes Fig. 6.27C 7-hex multi-assembly color-set deck for outer
-    curtain SCP (B4C) adjacent to MOX driver fuel and a DIMEP steel diluent assembly. *)
+(** Emits Garcia-Cervantes Fig. 6.27C 7-hex multi-assembly color-set twin decks for outer
+    curtain SCP (B4C) adjacent to MOX driver fuel and a DIMEP steel diluent assembly:
+    - [scp_dimep_colorset]: heterogeneous 31-pin SCP bundle + wrapper + homogenized
+      MOX/DIMEP
+    - [scp_dimep_colorset_hom]: identical 7-hex geometry with homogenized [scp_abs_hom] *)
 let write_openmc_scp_dimep_colorset_deck ~out_dir ~(energy_bounds_ev : float array) =
-  let dir = Filename.concat out_dir "scp_dimep_colorset" in
-  mkdir_p_dir dir;
   let eb_str = ascending_bounds_str energy_bounds_ev in
-  write_file (Filename.concat dir "materials.xml") tier1_spx_materials_xml;
-  let geometry_xml =
-    {|<?xml version="1.0"?>
-<geometry>
-  <!-- 7-hex color-set (Fig. 6.27C): central SCP B4C surrounded by 5 MOX + 1 DIMEP diluent -->
-  <cell id="10" universe="1" material="6"/>
-  <cell id="20" universe="2" material="1"/>
-  <cell id="30" universe="3" material="7"/>
-  <cell id="40" universe="4" material="4"/>
-  <hex_lattice id="200" n_rings="2" orientation="y">
-    <center>0.0 0.0</center>
-    <pitch>17.90</pitch>
-    <outer>4</outer>
-    <universes>
-      2 2 3 2 2 2
-      1
-    </universes>
-  </hex_lattice>
-  <surface id="1" type="z-cylinder" coeffs="0.0 0.0 27.5" boundary="reflective"/>
-  <cell id="201" fill="200" region="-1"/>
-</geometry>
-|}
+  let ulist_scp =
+    hex_lattice_universes ~n_rings:3 ~univ_id:10 ~corner_na_uid:(Some 11) ()
   in
   let settings_xml =
     {|<?xml version="1.0"?>
@@ -697,9 +718,84 @@ let write_openmc_scp_dimep_colorset_deck ~out_dir ~(energy_bounds_ev : float arr
 |}
       eb_str
   in
-  write_file (Filename.concat dir "geometry.xml") geometry_xml;
-  write_file (Filename.concat dir "settings.xml") settings_xml;
-  write_file (Filename.concat dir "tallies.xml") tallies_xml
+  let dir_het = Filename.concat out_dir "scp_dimep_colorset" in
+  mkdir_p_dir dir_het;
+  write_file (Filename.concat dir_het "materials.xml") tier1_spx_materials_xml;
+  let geom_het =
+    Printf.sprintf
+      {|<?xml version="1.0"?>
+<geometry>
+  <!-- 7-hex color-set (Fig. 6.27C, heterogeneous SCP 31-pin): SCP + 5 MOX + 1 DIMEP diluent -->
+  <surface id="1" type="z-cylinder" coeffs="0.0 0.0 27.5" boundary="reflective"/>
+  <surface id="10" type="z-cylinder" coeffs="0.0 0.0 8.10"/>
+  <surface id="11" type="z-cylinder" coeffs="0.0 0.0 8.55"/>
+  <surface id="12" type="z-cylinder" coeffs="0.0 0.0 0.950"/>
+  <surface id="13" type="z-cylinder" coeffs="0.0 0.0 0.960"/>
+  <surface id="14" type="z-cylinder" coeffs="0.0 0.0 1.050"/>
+  <cell id="110" universe="10" material="6" region="-12"/>
+  <cell id="111" universe="10" material="void" region="12 -13"/>
+  <cell id="112" universe="10" material="5" region="13 -14"/>
+  <cell id="113" universe="10" material="4" region="14"/>
+  <cell id="114" universe="11" material="4"/>
+  <hex_lattice id="150" n_rings="4" orientation="y">
+    <center>0.0 0.0</center>
+    <pitch>2.450000</pitch>
+    <outer>11</outer>
+    <universes>
+%s    </universes>
+  </hex_lattice>
+  <cell id="101" universe="100" fill="150" region="-10"/>
+  <cell id="102" universe="100" material="5" region="10 -11"/>
+  <cell id="103" universe="100" material="4" region="11"/>
+  <cell id="10" universe="1" fill="100"/>
+  <cell id="20" universe="2" material="8"/>
+  <cell id="30" universe="3" material="9"/>
+  <cell id="40" universe="4" material="4"/>
+  <hex_lattice id="200" n_rings="2" orientation="y">
+    <center>0.0 0.0</center>
+    <pitch>17.90</pitch>
+    <outer>4</outer>
+    <universes>
+      2 2 3 2 2 2
+      1
+    </universes>
+  </hex_lattice>
+  <cell id="201" fill="200" region="-1"/>
+</geometry>
+|}
+      ulist_scp
+  in
+  write_file (Filename.concat dir_het "geometry.xml") geom_het;
+  write_file (Filename.concat dir_het "settings.xml") settings_xml;
+  write_file (Filename.concat dir_het "tallies.xml") tallies_xml;
+  let dir_hom = Filename.concat out_dir "scp_dimep_colorset_hom" in
+  mkdir_p_dir dir_hom;
+  write_file (Filename.concat dir_hom "materials.xml") tier1_spx_materials_xml;
+  let geom_hom =
+    {|<?xml version="1.0"?>
+<geometry>
+  <!-- 7-hex color-set twin (Fig. 6.27C, homogenized SCP) for Selengut SPH equivalence -->
+  <surface id="1" type="z-cylinder" coeffs="0.0 0.0 27.5" boundary="reflective"/>
+  <cell id="10" universe="1" material="10"/>
+  <cell id="20" universe="2" material="8"/>
+  <cell id="30" universe="3" material="9"/>
+  <cell id="40" universe="4" material="4"/>
+  <hex_lattice id="200" n_rings="2" orientation="y">
+    <center>0.0 0.0</center>
+    <pitch>17.90</pitch>
+    <outer>4</outer>
+    <universes>
+      2 2 3 2 2 2
+      1
+    </universes>
+  </hex_lattice>
+  <cell id="201" fill="200" region="-1"/>
+</geometry>
+|}
+  in
+  write_file (Filename.concat dir_hom "geometry.xml") geom_hom;
+  write_file (Filename.concat dir_hom "settings.xml") settings_xml;
+  write_file (Filename.concat dir_hom "tallies.xml") tallies_xml
 ;;
 
 let emit_openmc_tier1_decks ~out_dir ~(energy_bounds_ev : float array) =

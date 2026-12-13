@@ -40,6 +40,7 @@ FETCH_ENDF=0
 INSTALL_NJOY=0
 INSTALL_OPENMC=0
 WITH_COV=0
+NUCLIDE_SET="full"
 THREADS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 8)"
 DATA_DIR="${ATOME_JEFF33_DATA_DIR:-${DEFAULT_CACHE}/jeff33_endf}"
 WORK_DIR="${ATOME_JEFF33_WORK_DIR:-${DEFAULT_CACHE}/jeff33_work}"
@@ -77,6 +78,8 @@ Options:
                         MF31 nubar, tape33 MF35 fission spectrum, each only when the ENDF tape
                         has the data), keep the tapes next to the GENDF and build a Schema v2.0
                         bundle with /uq/covariances (default bundle dir: ..._v20)
+  --starter             Use the original 10-nuclide starter set instead of the 23-nuclide
+                        full Superphenix core + steel + B4C inventory
   --skip-njoy           Reuse cached GENDF (and ERRORR) tapes inside <work-dir>/gendf/
   --skip-openmc         Reuse cached OpenMC statepoint.*.h5 files inside <work-dir>/openmc_tier1/
   --threads <N>         OpenMC/Rayon/make thread count (default: logical cores)
@@ -101,6 +104,7 @@ while [[ $# -gt 0 ]]; do
     --install-njoy) INSTALL_NJOY=1; shift ;;
     --install-openmc) INSTALL_OPENMC=1; shift ;;
     --with-covariances) WITH_COV=1; shift ;;
+    --starter) NUCLIDE_SET="starter"; shift ;;
     --threads)
       [[ $# -ge 2 ]] || { echo "error: --threads requires <N>" >&2; exit 2; }
       THREADS="$2"; shift 2 ;;
@@ -151,9 +155,9 @@ service_a_cmd() {
   fi
 }
 
-# 10 Superphenix core + blanket + coolant + structural steel (Fe56/Cr52/Ni58) + B10 absorber nuclides.
-# Triplets: <ZA>:<ENDF_MAT>:<JEFF-3.3 tape, member endf6/<tape> of JEFF33-n.tgz>
-NUCLIDES=(
+# Full 23-nuclide Superphenix inventory (8 actinides + O16 + Na23 + 10 316Ti steel + 3 B4C),
+# or --starter 10-nuclide baseline. Carbon selects C12 when available, else natural C0.
+STARTER_NUCLIDES=(
   "92235:9228:92-U-235g.jeff33"
   "92238:9237:92-U-238g.jeff33"
   "94239:9437:94-Pu-239g.jeff33"
@@ -165,6 +169,42 @@ NUCLIDES=(
   "28058:2825:28-Ni-58g.jeff33"
   "5010:525:5-B-10g.jeff33"
 )
+
+FULL_BASE_NUCLIDES=(
+  "92235:9228:92-U-235g.jeff33"
+  "92238:9237:92-U-238g.jeff33"
+  "94238:9434:94-Pu-238g.jeff33"
+  "94239:9437:94-Pu-239g.jeff33"
+  "94240:9440:94-Pu-240g.jeff33"
+  "94241:9443:94-Pu-241g.jeff33"
+  "94242:9446:94-Pu-242g.jeff33"
+  "95241:9543:95-Am-241g.jeff33"
+  "8016:825:8-O-16g.jeff33"
+  "11023:1125:11-Na-23g.jeff33"
+  "26054:2625:26-Fe-54g.jeff33"
+  "26056:2631:26-Fe-56g.jeff33"
+  "26057:2634:26-Fe-57g.jeff33"
+  "24052:2431:24-Cr-52g.jeff33"
+  "24053:2434:24-Cr-53g.jeff33"
+  "28058:2825:28-Ni-58g.jeff33"
+  "28060:2831:28-Ni-60g.jeff33"
+  "25055:2525:25-Mn-55g.jeff33"
+  "42095:4234:42-Mo-95g.jeff33"
+  "42098:4243:42-Mo-98g.jeff33"
+  "5010:525:5-B-10g.jeff33"
+  "5011:528:5-B-11g.jeff33"
+)
+
+if [[ "${NUCLIDE_SET}" == "starter" ]]; then
+  NUCLIDES=("${STARTER_NUCLIDES[@]}")
+else
+  NUCLIDES=("${FULL_BASE_NUCLIDES[@]}")
+  if [[ "${DRY_RUN}" -eq 0 && -s "${DATA_DIR}/endf/6-C-12g.jeff33" ]]; then
+    NUCLIDES+=("6012:625:6-C-12g.jeff33")
+  else
+    NUCLIDES+=("6000:600:6-C-0g.jeff33")
+  fi
+fi
 
 ENDF_DIR="${DATA_DIR}/endf"
 NJOY_DIR="${WORK_DIR}/njoy"
@@ -187,6 +227,23 @@ md5_of() {
 fetch_endf() {
   local tgz="${DATA_DIR}/JEFF33-n.tgz"
   local members=() spec name missing=0
+  if [[ "${DRY_RUN}" -eq 0 && "${NUCLIDE_SET}" == "full" ]]; then
+    if [[ ! -s "${tgz}" ]]; then
+      mkdir -p "${ENDF_DIR}"
+      command -v curl >/dev/null 2>&1 || { echo "error: curl not found (needed by --fetch-endf)" >&2; exit 1; }
+      run_cmd curl -fL --retry 3 --retry-delay 5 -o "${tgz}.part" "${JEFF33_URL}"
+      run_cmd mv "${tgz}.part" "${tgz}"
+    fi
+    if [[ ! -s "${ENDF_DIR}/6-C-12g.jeff33" && ! -s "${ENDF_DIR}/6-C-0g.jeff33" ]]; then
+      local c_list
+      c_list="$(tar -tzf "${tgz}" 2>/dev/null | grep -E '^(\./)?endf6/6-C-(12|0)g\.jeff33$' || true)"
+      if echo "${c_list}" | grep -q '6-C-12g\.jeff33'; then
+        NUCLIDES=("${FULL_BASE_NUCLIDES[@]}" "6012:625:6-C-12g.jeff33")
+      else
+        NUCLIDES=("${FULL_BASE_NUCLIDES[@]}" "6000:600:6-C-0g.jeff33")
+      fi
+    fi
+  fi
   for spec in "${NUCLIDES[@]}"; do
     IFS=':' read -r _ _ name <<< "${spec}"
     members+=("endf6/${name}")
@@ -400,7 +457,9 @@ for spec in "${NUCLIDES[@]}"; do
   GENDF_FILES+=("${gendf_path}")
   # Actinides carry MF1/MT458 (fission energy release), which build-from-endf requires.
   if [[ "${za}" -ge 90000 ]]; then
-    MF1_MT458_FILES+=("${endf_path}")
+    if [[ "${DRY_RUN}" -eq 1 ]] || { [[ -r "${endf_path}" ]] && endf_has_section "${endf_path}" 1 458; }; then
+      MF1_MT458_FILES+=("${endf_path}")
+    fi
   fi
 
   mfcovs=""
@@ -480,7 +539,7 @@ done
 # Stage 2: Emit 5 headless OpenMC Tier 1 exact-pin & color-set XML decks and run OpenMC.
 service_a_cmd emit-openmc-tier1-decks "${OPENMC_DIR}"
 
-OPENMC_CASES=("mox_271" "rb_91" "scp_31" "transversal_column" "scp_dimep_colorset")
+OPENMC_CASES=("mox_271" "rb_91" "scp_31" "transversal_column" "scp_dimep_colorset" "scp_dimep_colorset_hom")
 for sub in "${OPENMC_CASES[@]}"; do
   case_dir="${OPENMC_DIR}/${sub}"
   if [[ "${SKIP_OPENMC}" -eq 0 ]]; then
@@ -518,6 +577,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] service_a pin-recon-from-openmc <mox_271/statepoint.h5> 1 oc_mox 271 %s\n' "${OC_PR_JSON}"
   printf '[dry-run] service_a pin-recon-from-openmc <rb_91/statepoint.h5> 1 rad_blanket 91 %s\n' "${RB_PR_JSON}"
   printf '[dry-run] merge %s + %s + %s -> %s (pure bash/sed)\n' "${IC_PR_JSON}" "${OC_PR_JSON}" "${RB_PR_JSON}" "${MERGED_PR_JSON}"
+  printf '[dry-run] service_a sph-from-openmc <scp_dimep_colorset/statepoint.h5> 1 <scp_dimep_colorset_hom/statepoint.h5> scp_abs,ic_mox,dimep_dil 1.0,5.0,1.0 33 %s\n' "${SPH_JSON}"
   printf '[dry-run] config mf1_mt458_files: %s\n' "$(json_list "${MF1_MT458_FILES[@]}")"
   if [[ "${WITH_COV}" -eq 1 ]]; then
     printf '[dry-run] config errorr_files (non-empty tapes only): %s\n' "$(json_list "${ERRORR_FILES[@]+"${ERRORR_FILES[@]}"}")"
@@ -531,6 +591,7 @@ SP_MOX="$(latest_sp "${OPENMC_DIR}/mox_271")"
 SP_RB="$(latest_sp "${OPENMC_DIR}/rb_91")"
 SP_COL="$(latest_sp "${OPENMC_DIR}/transversal_column")"
 SP_SCP="$(latest_sp "${OPENMC_DIR}/scp_dimep_colorset")"
+SP_SCP_HOM="$(latest_sp "${OPENMC_DIR}/scp_dimep_colorset_hom")"
 
 if [[ -n "${SP_MOX}" ]]; then
   service_a_cmd pin-recon-from-openmc "${SP_MOX}" 1 ic_mox 271 "${IC_PR_JSON}"
@@ -578,8 +639,35 @@ NJOY_VER="$(njoy_version)"
 OPENMC_VER="$("${OPENMC_BIN}" --version 2>/dev/null | head -n 1 || echo "OpenMC-0.15+")"
 
 SPH_OPENMC_JSON="null"
-if [[ -n "${SP_SCP}" && -r "${SPH_JSON}" ]]; then
-  SPH_OPENMC_JSON="null"
+SPH_COLORS_JSON="${JSON_DIR}/sph_colorset.json"
+if [[ -n "${SP_SCP}" && -n "${SP_SCP_HOM}" ]]; then
+  service_a_cmd sph-from-openmc "${SP_SCP}" 1 "${SP_SCP_HOM}" scp_abs,ic_mox,dimep_dil 1.0,5.0,1.0 33 "${SPH_COLORS_JSON}"
+  awk '
+    /"scp_abs":/ { in_scp = 1 }
+    in_scp {
+      scp_block = (scp_block == "" ? $0 : scp_block "\n" $0)
+      if ($0 ~ /\]/) { in_scp = 0 }
+    }
+    /^  \}/ && !added && scp_block != "" {
+      sub(/,$/, "", prev)
+      print prev ","
+      sac = scp_block
+      sub(/"scp_abs":/, "\"sac_abs\":", sac)
+      sub(/,$/, "", sac)
+      print sac
+      added = 1
+      print $0
+      prev = ""
+      has_prev = 0
+      next
+    }
+    {
+      if (has_prev) print prev
+      prev = $0
+      has_prev = 1
+    }
+    END { if (has_prev) print prev }
+  ' "${SPH_COLORS_JSON}" > "${SPH_JSON}"
 elif [[ -n "${SP_COL}" ]]; then
   echo "[colab-jeff33] transversal column statepoint archived at ${SP_COL}"
 fi

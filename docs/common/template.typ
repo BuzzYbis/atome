@@ -10,6 +10,11 @@
 #let base-style(doc) = {
   set text(font: "STIX Two Text", size: 10pt, lang: "en")
   show math.equation: set text(font: "STIX Two Math")
+  // Inline math stays on the text line: fractions are set horizontally (a/b, with parentheses
+  // added only where needed) and delimiters keep the text height, so an inline formula never
+  // pushes its line away from its neighbours. Display equations keep stacked fractions.
+  show math.equation.where(block: false): set math.frac(style: "horizontal")
+  show math.equation.where(block: false): set math.lr(size: 1em)
   show sym.lt.eq: sym.lt.eq.slant
   show sym.gt.eq: sym.gt.eq.slant
   show raw: set text(font: "JuliaMono", size: 7.2pt)
@@ -234,43 +239,42 @@
   show figure.where(kind: "algorithm"): set figure.caption(position: top)
   show figure.where(kind: "algorithm"): set block(breakable: false)
 
-  let meta = if metadata-line != none {
-    metadata-line
-  } else {
-    [#doc-id (#version)]
-  }
-
-  // Cover page
+  // Page 1: title page: title and subtitle, the project logo under them, authors and date.
   page(numbering: none, header: none, footer: none, margin: (x: 2.5cm, y: 2.5cm), {
-    v(7em)
+    v(0.6fr)
     rule
-    v(1em)
-    align(center, text(weight: "bold", size: 22pt, font: title-font)[
+    v(1.1em)
+    align(center, text(weight: "bold", size: 24pt, font: title-font)[
       #title
     ])
-    v(0.5em)
-    align(center, text(size: 12pt, font: title-font, fill: luma(70))[
+    v(0.6em)
+    align(center, text(size: 12.5pt, font: title-font, fill: luma(70))[
       #subtitle
     ])
-    v(1em)
+    v(1.1em)
     rule
-    v(1em)
-    align(center, text(size: 11pt)[
-      #meta
-    ])
-    v(0.8em)
-    align(center, block(width: 92%, text(size: 9.8pt)[#abstract]))
-    v(1em)
-    rule
+    v(1fr)
+    // docs/assets/logo_atome.svg: its square canvas leaves an empty band under the
+    // "Nuclear Simulation" line; the box trims only that band.
+    let logo-w = 15cm
+    align(center, box(width: logo-w, height: 0.93 * logo-w, clip: true, image(
+      "../assets/logo_atome.svg",
+      width: logo-w,
+      alt: "Atome project logo",
+    )))
     v(1fr)
     align(center, text(size: 11.5pt, font: title-font)[#authors.join(", ") · #doc-date])
     rule
   })
 
-  // Colophon: CC-BY-4.0 license (docs/non-code), MIT (code), contact & AI generation/review notice
+  // Page 2: copyright and licence (docs CC-BY-4.0, code MIT), contact, AI generation/review notice.
+  let copyright-year = if date == auto { str(datetime.today().year()) } else { str(date).slice(0, 4) }
   let colophon-body = [
+    *#doc-id (#version)* --- #short-title \
+    Copyright © #copyright-year #authors.join(", ").
+
     This document is part of the *Atome* project and is available freely at #link("https://github.com/BuzzYbis/atome") under the *CC-BY-4.0 license* (documentation and non-code components), while project source code is licensed under the *MIT license*. \
-    It is updated regularly with new information, corrections, and improvements; to find the latest version, please check the repository releases. \
+    It is updated regularly with new information, corrections, and improvements; to find the latest version, please check the repository releases.
 
     If you have a comment, an observation, or find an error, please reach out via the project GitHub or send a mail to \[contact at buzzybis.com\]. \
     As this project is open to contributions, you are encouraged to propose fixes for observed issues or suggest additional content relevant to a chapter. Contributions are encouraged but shall be justified using logical or mathematical arguments or by referring to existing literature.
@@ -280,6 +284,19 @@
   page(numbering: none, header: none, footer: none, margin: (x: 2.5cm, y: 2.5cm), {
     align(left + horizon, text(font: title-font, size: 10.5pt)[#colophon-body])
     align(right, line(length: 60%, stroke: 1pt + luma(17)))
+  })
+
+  // Page 3: abstract.
+  page(numbering: none, header: none, footer: none, margin: (x: 2.5cm, y: 2.5cm), {
+    v(0.5fr)
+    rule
+    v(1.2em)
+    align(center, text(weight: "bold", size: 15pt, font: title-font)[Abstract])
+    v(0.9em)
+    align(center, block(width: 94%, align(left, text(size: 10.5pt)[#abstract])))
+    v(1.2em)
+    rule
+    v(1fr)
   })
 
   // Roman-numeral front matter

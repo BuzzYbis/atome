@@ -2312,7 +2312,7 @@ make m8c-bench-gpu BUNDLE=/content/atome_local/bundles/spx_jeff33_ecco33_v20 M8C
 | Stage | A100 | Earlier L4 run |
 | :--- | :--- | :--- |
 | S-curve, 21 points × 220,560 cells × 33G | Independent 104.7 s, batched 120.1 s (7 lanes, 3 batches). Parity \|Δk\| 1.2e-11. Worth 4,185 pcm. | 145.3 s / 203.4 s (3 lanes) |
-| Steady BEPU, 59 replicas | 173 s (2.9 s per replica, 0 failed). σ(k) = 1,670 pcm. Wilks upper bound of the peak fuel temperature 3,029 K (replica 21), so a positive 95/95 melt margin of about 14 K. | 410 s, 1 failed, no bounds |
+| Steady BEPU, 59 replicas | 173 s (2.9 s per replica, 0 failed). σ(k) = 1,670 pcm. Wilks upper bound of the peak fuel temperature 3,029 K (replica 21). Against the 3,023.4 K solidus of the code (MOX with 16 % Pu, fresh fuel; the G4 `nominal.csv` gives 2,631.6 K peak + 391.8 K margin), that bound is about 6 K above the solidus: the 95/95 melt margin is negative on this synthetic data. An earlier version of this row said +14 K against a 3,043 K solidus, which the code does not use. | 410 s, 1 failed, no bounds |
 | CRW, 59 × 100 s (8 × 18 `RZ`, host CPU) | 453 s. Upper bounds 1.448 on the peak power, 2,448 K on the peak fuel. | — |
 | ULOF, 59 × 100 s | Every replica reaches the boiling margin. Upper bound 2,126 K on the peak fuel. | — |
 
@@ -2352,3 +2352,58 @@ That mount is slow for many small files. All of it now runs on the runtime's loc
 - **To skip that rebuild on an expensive GPU,** pass `--jeff-bundle <dir>` to `--mode gpu`. It copies a schema `2.0.0` bundle onto the local disk once and uses it. A typical source is `export/colab_jeff/jeff33_bundle` from a `--mode jeff` archive, uploaded to `/content`. The script checks the manifest's schema version first.
 
 **Checked:** `bash -n` on both scripts, and dry runs of `--mode jeff`, `--mode gpu` (with and without `--jeff-bundle`) and the pipeline with every install flag. Every `JEFF-3.3` path is under the local root. Nothing has run on Colab yet.
+
+### 22.12 Documentation pass and report-figure style
+
+**Specifications brought to the code as built.**
+- ATOME-SPEC-02 (numerics):
+  - chapters 1–5 and 6–7 rewritten against the code;
+  - a new chapter on the M8c ensemble engine (`sections_numerics/05b_uq_bepu.typ`);
+  - odCMFD, GPU-resident and batched execution sections;
+  - the stopping-rule and precision-tier tables;
+  - what was never built is marked as such: no AMG, IRAM, JFNK or BDF-4.
+- ATOME-SPEC-01 (physics): nuclear-data covariances (§3.6), the subchannel model (§5.4), the closure multipliers (§5.5) and the current validation results. Existing equation numbers are unchanged, so every "Document 1, Eq. (x.y)" in SPEC-02 still points at the right equation (checked by label).
+- The guide gained the M8c figures, a "Running Atome" chapter and the Colab GPU and `JEFF-3.3` workflows.
+- Bibliography: every DOI was checked against Crossref (all resolve to the cited work; JEFF-4.0 is a DataCite DOI). 14 verified entries were added and cited: Eisenstat–Walker, odCMFD, OpenMC, pin-by-pin SPH, Creusot, Kani, Wilks, GRS, LHS, SplitMix64, Higham, Brent, CF4 Magnus, Gilbert–Peierls.
+
+**Equation layout.** The template now sets inline fractions horizontally and keeps inline delimiters at text height (display equations are unchanged). Tall inline formulas, which pushed their lines apart, went from 112 to 24 in SPEC-02 and from 136 to 30 in SPEC-01, and from 3 to 0 in the results report; what remains are inline sums with limits. One display equation ran into its number and is now split over two lines. An inline column vector became a transpose.
+
+**Figures.** All charts come from `atome-viz` with one typography and colour scheme. Text is sized for a half-width panel (ticks about 7 pt in print), with a floor enforced by a test. The rest of the scheme:
+- a print palette checked for colour-vision deficiencies;
+- solid hairline grids;
+- y axes snapped to round ticks;
+- no legend for a single series;
+- round colour-bar ticks at their true position;
+- no rainbow map (Turbo removed; Inferno for temperatures and power);
+- grey no-data cells for assemblies without fission power;
+- one shared scale for the BOC/EOC power maps.
+
+The M8c figures are now a shaded Wilks 95/95 envelope with the mean, and staircase CDFs with the nominal value and the bounds. `make m8c-replot` redraws them from CSV for any GPU slot; the committed `g4` and `g4_tiers` figures were redrawn this way, CSVs untouched. GPU-only figures of other milestones (M8b subchannel map) take the new style at the next GPU run.
+
+### 22.13 First Real `JEFF-3.3` Schema `2.0.0` Bundle & A100 `Extreme` BEPU
+
+Built the live 33-group `JEFF-3.3` nuclear-data and covariance bundle on Colab (`--mode jeff`) and executed the first 59-replica `Extreme` GPU BEPU campaign on `NVIDIA A100-SXM4-80GB` (`docs/results_gpu/a100/m8c_jeff33/`):
+
+- **Bundle (`JEFF-3.3-ECCO33-SPX-V20-COV`, Schema `2.0.0`, `bundle_sha256 = b5cc5651fa027e973e470873b5be6d71644ecfd1d4e3ebece4a8cded5d9b8090`):** Processed `10` nuclides (`922350`, `922380`, `942390`, `942400`, `942410`, `110230`, `260560`, `240520`, `280580`, `50100`) through `NJOY2016.80` (`10` `GENDF` + `18` `ERRORR` `MF=31/33/35` covariance tapes) and `OpenMC 0.15.3` (`pin_recon_all.json`, `HDF5 1.10.10`, `sph_openmc = null`), archived in `export/colab_jeff/jeff33_bundle/bundle.h5`.
+- **Fast CPU verification (`--mode jeff`, `Hex1 × 8L × 33G`, `192.89 s`):** `59/59` replicas converged (`0` failed) with `k_std = 739 pcm` and Wilks 95/95 upper `T_f,peak = 2,669.5 K`.
+- **A100 `Extreme` GPU steady BEPU (`Tri(1) × 40L × 33G`, `220,560` cells, `1,383.759 s`):** `0/59` failures, nominal `k_hot = 1.1805640`, mean `1.1809024 ± 0.0073324` (`σ(k_hot) = 733.24 pcm`, corresponding at `k_hot = 1.1806` to reactivity spread `σ(ρ_hot) = σ(k_hot)/k_hot² = 526.1 pcm`, consistent with the 10-nuclide ¹⁶O-absent starter library vs. CEA `COMAC-V2` `±756 pcm`), Wilks `95/95` `[1.165305, 1.199075]`; `T_f,peak` nominal `2,645.78 K` (mean `2,630.62 K`, Wilks upper `2,773.30 K`), `melt_margin` lower 95/95 `+250.06 K`, `T_ci,peak` upper `894.37 K`, `T_Na,out` upper `865.17 K` (peak inside lightly orificed Ring-4 `IC_MOX` `ASS1`, flipping `bundle_friction` Spearman to `+0.685`), `min_boil_margin` lower `+371.72 K`, `peak_pin` `40.45 kW` (`[40.10, 40.71] kW`). Note that `mt456`/`mt452` (`-0.2627`) in that frozen A100 CSV were tie-break index artifacts on zero-variance columns; `atome-uq::stats::ranks` now uses exact mid-rank averaging so constant slices yield `spearman == 0.0`, and `942390_mt16` (`r_s = -0.412`) reflects positive `ERRORR` covariance correlation with `942390_mt102` (`Pearson = +0.605`) while `apply_edit` preserves exact `GROUPR` `(n,2n)` P0 scatter closure.
+
+---
+
+## 23. Milestone M9 — Tier 3 Local Explicit Pin-Mesh Neutronics Cutout
+
+Implemented across `atome-kernel`, `atome-mesh`, `atome-viz`, `atome-neutronics`, `atome-cuda`, `atome-cli`, `Makefile`, `scripts/prune_results.sh`, `scripts/colab`, and `docs/main_results.typ`:
+
+- **Formal Assurance (`C33`–`C35`):** `service_b/crates/atome-kernel/src/{aggregate,cutout,lib}.rs` extends the formal kernel contract suite with `C33` (variable-partition CSR aggregation), `C34` (pin-cutout cell/rim counts, 3D extrusion bijections & area/nuclide conservation lemmas), and `C35` (1D flat-interface interval overlay). `make creusot` passes `Proved (250 files)` and `make kani` passes `86` harnesses (`84` in `atome-kernel` + `2` in `atome-data`, `0` failures).
+- **Conformal Hybrid Mesh & Visualization:** `atome-mesh::pin_cutout` (`PinCutoutHex2dMesh`, `PinCutoutHexZMesh`) embeds explicit 271-pin MOX Voronoi polygons (`+ 60` pin-matched hexcan/coolant rim polygons = `331`), 31-pin `SCP` absorber bundles (`+ 24` rim polygons = `55`), and 85-rod `DIMEP` steel diluents (`+ 36` rim polygons = `121`) stitched conformally into `Hex1` (`Fast`–`Fine`) or `Tri(1)` (`Ultra`/`Extreme`) background assemblies without hanging nodes. `atome-viz::{heatmap,vtk}` adds `MixedPolygonMesh2d`, `write_mixed_polygon_heatmap_svg[_range]`, and `Hexahedron` / `PentagonalPrism` VTK cell support.
+- **Variable-Partition `1G-odCMFD` (CPU & CUDA):** `atome-neutronics::cmfd` (`agg.rs`, `resident.rs`) and `atome-cuda` (`kernels/cmfd_resident.cu`, `sp3_gpu/resident.rs`, `tests/kernel_emulation.rs`) add `cmfd_prolong_var_f64` and `cmfd_aggregate_nodes_1g_var_f64`, validated bit-exact via `emulate_var_partition_cmfd_bit_exact` (`kernel_emulation` `8/8` + `atome-cuda` lib `11/11` with `--no-default-features`) and executed live via `make m9-bench-gpu`.
+- **Live Tier 3 Verification (`m9-bench --cluster both --precision standard` on `M2-CPU`, `Hex1` background vs. `Tri(1)` Tier 1 reference, `nz = 18`, `n_groups = 2`, `docs/results/m9_bench/`):**
+  - **Cluster A (`ring4_scp_7sa`, `2,953` 2D / `53,154` 3D cells, `1,657` pins):** `k_tier1 = 0.9751329`, `k_tier3_hom = 0.9823912` (`+725.826 pcm`), `k_tier3_het = 0.9823197` (`-7.142 pcm`), coupled `k = 0.9653051`, adjoint parity `1.881e-7 pcm`, `6` Picard iters, pin RMS `9.1319%` (max `18.4619%`), `T_f,max: 2586.803 -> 2336.857 K`, `T_ci,max: 912.954 -> 889.360 K`, atom cons `2.084e-16`, pin power parity `5.042e-15`, TH energy balance `4.624e-15`, wall time `16.612 s` (`13.410 s` after SVG T-junction cleanup).
+  - **Cluster B (`outer_scp_dimep_7sa`, `2,743` 2D / `49,374` 3D cells, `1,471` pins/rods):** `k_tier1 = 0.9751329`, `k_tier3_hom = 0.9823337` (`+720.077 pcm`), `k_tier3_het = 0.9822934` (`-4.028 pcm`), coupled `k = 0.9652549`, adjoint parity `2.938e-8 pcm`, `6` Picard iters, pin RMS `5.8943%` (max `17.7302%`), `T_f,max: 2652.113 -> 2456.806 K`, `T_ci,max: 906.267 -> 892.522 K`, atom cons `2.052e-16`, pin power parity `3.711e-15`, TH energy balance `5.228e-15`, wall time `23.099 s` (`18.326 s` after SVG T-junction cleanup).
+- **Live `A100-CUDA` `Extreme` `33G` `JEFF-3.3` Execution (`make m9-bench-gpu GPU_PRECISION=extreme BUNDLE=...`, `Tri(1)` background, `nz = 40`, `n_groups = 33`, `885.93 GB/s` kernel BW, `13,581.94 MiB` peak VRAM, `464.47 s` total, `31,542.68 J`, `docs/results_gpu/a100/m9_bench/`):**
+  - **Cluster A (`ring4_scp_7sa`, `7,513` 2D / `300,520` 3D cells, `1,657` pins):** `k_tier1 = 1.1573920`, `k_tier3_hom = 1.1573104` (`-8.162 pcm`), `k_tier3_het = 1.1574671` (`+15.670 pcm`), coupled `k = 1.1568065`, adjoint parity `1.221e-9 pcm`, `6` Picard iters, pin RMS `2.4869%` (max `9.2033%`), `T_f,max: 2626.413 K` (`#529`) `-> 2605.890 K` (`#496 (1,2)`, `+46.37 K` vs Tier 2a `2559.525 K`), `T_ci,max: 921.219 -> 918.342 K`, atom cons `2.084e-16`, pin power parity `9.032e-15`, TH energy balance `5.715e-15`, wall time `206.545 s`.
+  - **Cluster B (`outer_scp_dimep_7sa`, `7,303` 2D / `292,120` 3D cells, `1,471` pins/rods):** `k_tier1 = 1.1573920`, `k_tier3_hom = 1.1573117` (`-8.036 pcm`), `k_tier3_het = 1.1574148` (`+10.315 pcm`), coupled `k = 1.1567586`, adjoint parity `4.663e-10 pcm`, `6` Picard iters, pin RMS `3.5142%` (max `16.2872%`), `+1.21%` cluster MOX power (`42.728 -> 43.244 MW`), `T_f,max: 2579.638 -> 2546.553 K` at `(-9,3)` while `(-10,4)`/`(-10,5)` gain `+58.4 K` / `+42.9 K`, `T_ci,max: 902.538 -> 902.216 K`, atom cons `2.052e-16`, pin power parity `8.776e-15`, TH energy balance `5.791e-15`, wall time `257.764 s`.
+- **Report Synthesis & Post-Run Radial-Transect Conservation:** Upgraded Chapter 8 (`Local Explicit Pin-Mesh Neutronics Cutout (Tier 3)`) in `ATOME-REPORT-01` (`docs/main_results.typ` -> `export/main_results.pdf`) to the live `A100-CUDA` `Extreme` `33G` `JEFF-3.3` results, clarified why the `-66 pcm` coupled HFP shift across all `919` live `MultiChannelThModel` assemblies reflects the `10`-nuclide ¹⁶O-absent `JEFF-3.3` bundle (`-73.8 pcm` even in unrefined `spx-bench` Tier 2b), and fixed `collect_cluster_parity_fields` + added `atome-cli m9-replot` so homogenized `Mox271` rim fission power (`60` wrapper/coolant cells) folds onto the `271` pins without the `~20%` radial-transect drop (redrawn for `docs/results_gpu/a100/m9_bench` and `docs/results/m9_bench` with CSVs untouched).
+- **Full-Inventory 23-Nuclide `JEFF-3.3` + OpenMC `SPH` & UQ Prep:** Fixed the remaining `v2.0` prose nits in `docs/main_results.typ` (abstract $\sigma(\rho) = 526\;\text{pcm}$, `$K_D = -161.4\;\text{pcm}$` math mode), added `"inelastic"` (`slot 10`) to `Gendf.rx_names`, full-inventory capture Q-values, zero-flux-safe Selengut normalization in `Sph`, and twin `scp_dimep_colorset`/`scp_dimep_colorset_hom` OpenMC decks in `Service A`; added elemental/stoichiometry-conserving `density_for_spx_region_in_bundle` (10-nuclide starter bit-exact, 23-nuclide full core/316Ti/`B₄C`), fast-core reaction-rate-weighted Spearman collapsing, and joint `MT=2`/`MT=4` scattering partition in `Service B`; and upgraded `scripts/colab_jeff33_pipeline.sh` to default to all 23 nuclides + OpenMC color-set `SPH` (`--starter` retains the 10-nuclide baseline).
+
+

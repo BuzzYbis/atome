@@ -553,7 +553,10 @@ let test_gendf_subthreshold_nubar_no_sigf_division () =
   | Error msg -> Alcotest.fail msg
   | Ok [ nuc ] ->
     Alcotest.(check (float 1e-12)) "nu_prompt not divided by sig_f" 2.35 nuc.nu_prompt.(0);
-    Alcotest.(check (float 1e-12)) "nu_delayed not divided by sig_f" 0.04 nuc.nu_delayed.(0);
+    Alcotest.(check (float 1e-12))
+      "nu_delayed not divided by sig_f"
+      0.04
+      nuc.nu_delayed.(0);
     Alcotest.(check (float 1e-15))
       "sigma_inf[nu_fission] = nu_tot * sig_f"
       2.39e-8
@@ -575,9 +578,10 @@ let test_gendf_awr_and_n3n () =
       expected_amu
       u235.atomic_mass_amu;
     Alcotest.(check int)
-      "rx_names includes n3n (10 slots)"
-      10
-      (Array.length Gendf.rx_names)
+      "rx_names includes n3n and inelastic (11 slots)"
+      11
+      (Array.length Gendf.rx_names);
+    Alcotest.(check string) "slot 10 is inelastic" "inelastic" Gendf.rx_names.(10)
 ;;
 
 let test_sph_fixed_point_absorbing_supercell () =
@@ -1128,7 +1132,35 @@ let test_openmc_v18_2_sph () =
            let _, mu0 = tbl2.(0) in
            let _, mu1 = tbl2.(1) in
            Alcotest.(check (float 1e-12)) "mixed slow mu0" (12.0 /. 11.0) mu0.(1);
-           Alcotest.(check (float 1e-12)) "mixed slow mu1" (6.0 /. 11.0) mu1.(1)))
+           Alcotest.(check (float 1e-12)) "mixed slow mu1" (6.0 /. 11.0) mu1.(1)));
+  (* Empty thermal group leaves mu = 1.0 while fast group uses Selengut norm; negative
+     flux fails. *)
+  (match
+     Sph.compute_sph_from_flux_ratios
+       ~ref_flux:[| 2.0; 0.0; 1.0; 0.0 |]
+       ~hom_flux:[| 4.0; 1.0; 3.0; 0.0 |]
+       ~region_vols:[| 10.0; 2.0 |]
+       ~n_groups:2
+   with
+   | Error msg -> Alcotest.fail ("empty group SPH failed: " ^ msg)
+   | Ok mu ->
+     let expected_norm = 46.0 /. 22.0 in
+     Alcotest.(check (float 1e-12)) "populated g0 reg0" (0.5 *. expected_norm) mu.(0);
+     Alcotest.(check (float 1e-12)) "empty g1 reg0 = 1.0" 1.0 mu.(1);
+     Alcotest.(check (float 1e-12))
+       "populated g0 reg1"
+       (1.0 /. 3.0 *. expected_norm)
+       mu.(2);
+     Alcotest.(check (float 1e-12)) "empty g1 reg1 = 1.0" 1.0 mu.(3));
+  Alcotest.(check bool)
+    "negative flux rejected"
+    true
+    (Result.is_error
+       (Sph.compute_sph_from_flux_ratios
+          ~ref_flux:[| -1.0; 1.0 |]
+          ~hom_flux:[| 1.0; 1.0 |]
+          ~region_vols:[| 1.0 |]
+          ~n_groups:2))
 ;;
 
 let qcheck_five_service_a_invariants =
@@ -1378,12 +1410,15 @@ let test_schema_v15_pin_recon_and_tier1_decks () =
     let cs_geom =
       read_all_file (Filename.concat t1_dir "scp_dimep_colorset/geometry.xml")
     in
+    let cs_hom_geom =
+      read_all_file (Filename.concat t1_dir "scp_dimep_colorset_hom/geometry.xml")
+    in
     let tr_geom =
       read_all_file (Filename.concat t1_dir "transversal_column/geometry.xml")
     in
     Alcotest.(check bool)
       "Tier 1 OpenMC XMLs contain hex_lattice, distribcell, 9.35 duct, C0, fixed-source \
-       scp_31, DIMEP color-set, transversal column"
+       scp_31, het+hom DIMEP color-set, transversal column"
       true
       (contains_substring ~needle:"<hex_lattice" mox_geom
        && contains_substring ~needle:"coeffs=\"0.0 0.0 9.35\"" mox_geom
@@ -1393,7 +1428,8 @@ let test_schema_v15_pin_recon_and_tier1_decks () =
        && contains_substring ~needle:"n_rings=\"4\"" scp_geom
        && contains_substring ~needle:"<run_mode>fixed source</run_mode>" scp_set
        && (not (contains_substring ~needle:"<inactive>" scp_set))
-       && contains_substring ~needle:"DIMEP" cs_geom
+       && contains_substring ~needle:"id=\"150\"" cs_geom
+       && contains_substring ~needle:"material=\"10\"" cs_hom_geom
        && contains_substring ~needle:"Fig. 6.20" tr_geom)
 ;;
 

@@ -440,232 +440,248 @@ let validate_bundle (b : bundle) =
               if Array.length nuc.scatter_l <> b.meta.legendre_order_max + 1
               then Error (Printf.sprintf "nuclide %d: scatter_l length mismatch" zai)
               else (
-            let rec check_l l =
-              if l >= Array.length nuc.scatter_l
-              then Ok ()
-              else (
-                match
-                  validate_csr
-                    (Printf.sprintf "nuclide %d l=%d" zai l)
-                    g
-                    nuc.scatter_l.(l)
-                with
-                | Error _ as e -> e
-                | Ok () -> check_l (l + 1))
-            in
-            match check_l 0 with
-            | Error _ as e -> e
-            | Ok () ->
-              let is_fissile =
-                Array.exists (fun v -> v > 0.0) nuc.nu_prompt
-                ||
-                let found = ref false in
-                for grp = 0 to g - 1 do
-                  if nuc.sigma_inf.((idx_f * g) + grp) > 0.0 then found := true
-                done;
-                !found
-              in
-              let spectra_ok =
-                if not is_fissile
-                then Ok ()
-                else (
-                  let sum_p = Array.fold_left ( +. ) 0.0 nuc.chi_prompt in
-                  if Float.abs (sum_p -. 1.0) > 1e-10
-                  then
-                    Error
-                      (Printf.sprintf
-                         "Invariant (ii): nuclide %d chi_prompt sum = %.12g != 1"
-                         zai
-                         sum_p)
+                let rec check_l l =
+                  if l >= Array.length nuc.scatter_l
+                  then Ok ()
                   else (
-                    let rec check_del d =
-                      if d >= i_del
-                      then Ok ()
+                    match
+                      validate_csr
+                        (Printf.sprintf "nuclide %d l=%d" zai l)
+                        g
+                        nuc.scatter_l.(l)
+                    with
+                    | Error _ as e -> e
+                    | Ok () -> check_l (l + 1))
+                in
+                match check_l 0 with
+                | Error _ as e -> e
+                | Ok () ->
+                  let is_fissile =
+                    Array.exists (fun v -> v > 0.0) nuc.nu_prompt
+                    ||
+                    let found = ref false in
+                    for grp = 0 to g - 1 do
+                      if nuc.sigma_inf.((idx_f * g) + grp) > 0.0 then found := true
+                    done;
+                    !found
+                  in
+                  let spectra_ok =
+                    if not is_fissile
+                    then Ok ()
+                    else (
+                      let sum_p = Array.fold_left ( +. ) 0.0 nuc.chi_prompt in
+                      if Float.abs (sum_p -. 1.0) > 1e-10
+                      then
+                        Error
+                          (Printf.sprintf
+                             "Invariant (ii): nuclide %d chi_prompt sum = %.12g != 1"
+                             zai
+                             sum_p)
                       else (
-                        let sum_d = ref 0.0 in
-                        for grp = 0 to g - 1 do
-                          sum_d := !sum_d +. nuc.chi_delayed.((d * g) + grp)
-                        done;
-                        if Float.abs (!sum_d -. 1.0) > 1e-10
-                        then
-                          Error
-                            (Printf.sprintf
-                               "Invariant (ii): nuclide %d chi_delayed[%d] sum != 1"
-                               zai
-                               d)
-                        else check_del (d + 1))
-                    in
-                    check_del 0))
-              in
-              (match spectra_ok with
-               | Error _ as e -> e
-               | Ok () ->
-                 let db = nuc.decay_branching in
-                 let kd = Array.length db.mode_id in
-                 if Array.length db.target_zais <> kd
-                    || Array.length db.branching_ratios <> kd
-                 then
-                   Error
-                     (Printf.sprintf
-                        "nuclide %d: decay_branching array length mismatch"
-                        zai)
-                 else if Array.exists (fun m -> m < 0 || m > 7) db.mode_id
-                 then
-                   Error
-                     (Printf.sprintf
-                        "nuclide %d: decay_branching mode_id outside documented 0..7 \
-                         range"
-                        zai)
-                 else if Array.exists (fun tz -> not (is_valid_zai tz)) db.target_zais
-                 then Error (Printf.sprintf "nuclide %d: invalid decay target ZAI" zai)
-                 else if Array.exists
-                           (fun br -> (not (Float.is_finite br)) || br < 0.0 || br > 1.0)
-                           db.branching_ratios
-                 then
-                   Error
-                     (Printf.sprintf
-                        "nuclide %d: decay branching ratio outside [0, 1]"
-                        zai)
-                 else (
-                   let decay_ok =
-                     if Units.to_float nuc.decay_lambda_s_inv > 0.0 && kd > 0
-                     then (
-                       let s = Array.fold_left ( +. ) 0.0 db.branching_ratios in
-                       if Float.abs (s -. 1.0) > 1e-10
-                       then
-                         Error
-                           (Printf.sprintf
-                              "Invariant (iv): nuclide %d decay branching sum = %.12g != \
-                               1"
-                              zai
-                              s)
-                       else Ok ())
-                     else Ok ()
-                   in
-                   match decay_ok with
+                        let rec check_del d =
+                          if d >= i_del
+                          then Ok ()
+                          else (
+                            let sum_d = ref 0.0 in
+                            for grp = 0 to g - 1 do
+                              sum_d := !sum_d +. nuc.chi_delayed.((d * g) + grp)
+                            done;
+                            if Float.abs (!sum_d -. 1.0) > 1e-10
+                            then
+                              Error
+                                (Printf.sprintf
+                                   "Invariant (ii): nuclide %d chi_delayed[%d] sum != 1"
+                                   zai
+                                   d)
+                            else check_del (d + 1))
+                        in
+                        check_del 0))
+                  in
+                  (match spectra_ok with
                    | Error _ as e -> e
                    | Ok () ->
-                     let tb = nuc.transmutation_branching in
-                     let kt = Array.length tb.rx_id in
-                     if Array.length tb.target_zais <> kt
-                        || Array.length tb.isomeric_ratios <> kt * g
+                     let db = nuc.decay_branching in
+                     let kd = Array.length db.mode_id in
+                     if Array.length db.target_zais <> kd
+                        || Array.length db.branching_ratios <> kd
                      then
                        Error
                          (Printf.sprintf
-                            "nuclide %d: transmutation_branching shape mismatch"
+                            "nuclide %d: decay_branching array length mismatch"
                             zai)
-                     else if Array.exists (fun r -> r < 0 || r > 255) tb.rx_id
+                     else if Array.exists (fun m -> m < 0 || m > 7) db.mode_id
                      then
                        Error
                          (Printf.sprintf
-                            "nuclide %d: transmutation_branching rx_id out of u8 range"
+                            "nuclide %d: decay_branching mode_id outside documented 0..7 \
+                             range"
                             zai)
-                     else if Array.exists (fun tz -> not (is_valid_zai tz)) tb.target_zais
+                     else if Array.exists (fun tz -> not (is_valid_zai tz)) db.target_zais
                      then
-                       Error
-                         (Printf.sprintf
-                            "nuclide %d: invalid transmutation target ZAI"
-                            zai)
+                       Error (Printf.sprintf "nuclide %d: invalid decay target ZAI" zai)
                      else if Array.exists
-                               (fun v -> (not (Float.is_finite v)) || v < 0.0 || v > 1.0)
-                               tb.isomeric_ratios
+                               (fun br ->
+                                 (not (Float.is_finite br)) || br < 0.0 || br > 1.0)
+                               db.branching_ratios
                      then
                        Error
-                         (Printf.sprintf "nuclide %d: isomeric_ratios outside [0, 1]" zai)
+                         (Printf.sprintf
+                            "nuclide %d: decay branching ratio outside [0, 1]"
+                            zai)
                      else (
-                       let fy = nuc.fission_yields in
-                       let ne = Array.length fy.incident_energies_ev in
-                       let ky = Array.length fy.product_zais in
-                       let ksf = Array.length fy.sf_product_zais in
-                       if ne = 0 <> (ky = 0)
-                          || Array.length fy.indep_yields <> ne * ky
-                          || Array.length fy.cum_yields <> ne * ky
-                          || Array.length fy.sf_yields <> ksf
-                       then
-                         Error
-                           (Printf.sprintf
-                              "nuclide %d: fission_yields shape mismatch"
-                              zai)
-                       else if Array.exists
-                                 (fun v -> (not (Float.is_finite v)) || v < 0.0)
-                                 fy.incident_energies_ev
-                               || (ne >= 2
-                                   && not
-                                        (is_strictly_ascending_pos
-                                           fy.incident_energies_ev))
-                       then
-                         Error
-                           (Printf.sprintf
-                              "nuclide %d: invalid fission_yields incident_energies_ev"
-                              zai)
-                       else if Array.exists
-                                 (fun pz -> not (is_valid_zai pz))
-                                 fy.product_zais
-                       then
-                         Error
-                           (Printf.sprintf "nuclide %d: invalid fission product ZAI" zai)
-                       else if Array.exists
-                                 (fun pz -> not (is_valid_zai pz))
-                                 fy.sf_product_zais
-                       then
-                         Error (Printf.sprintf "nuclide %d: invalid SF product ZAI" zai)
-                       else if Array.exists
-                                 (fun v -> (not (Float.is_finite v)) || v < 0.0)
-                                 fy.indep_yields
-                               || Array.exists
-                                    (fun v -> (not (Float.is_finite v)) || v < 0.0)
-                                    fy.cum_yields
-                               || Array.exists
-                                    (fun v -> (not (Float.is_finite v)) || v < 0.0)
-                                    fy.sf_yields
-                       then
-                         Error
-                           (Printf.sprintf
-                              "nuclide %d: negative or non-finite fission yield"
-                              zai)
-                       else (
-                         (* NJOY GROUPR neutron-production closure check *)
-                         let s0 = nuc.scatter_l.(0) in
-                         let rec check_g src_g =
-                           if src_g >= g
-                           then Ok ()
+                       let decay_ok =
+                         if Units.to_float nuc.decay_lambda_s_inv > 0.0 && kd > 0
+                         then (
+                           let s = Array.fold_left ( +. ) 0.0 db.branching_ratios in
+                           if Float.abs (s -. 1.0) > 1e-10
+                           then
+                             Error
+                               (Printf.sprintf
+                                  "Invariant (iv): nuclide %d decay branching sum = \
+                                   %.12g != 1"
+                                  zai
+                                  s)
+                           else Ok ())
+                         else Ok ()
+                       in
+                       match decay_ok with
+                       | Error _ as e -> e
+                       | Ok () ->
+                         let tb = nuc.transmutation_branching in
+                         let kt = Array.length tb.rx_id in
+                         if Array.length tb.target_zais <> kt
+                            || Array.length tb.isomeric_ratios <> kt * g
+                         then
+                           Error
+                             (Printf.sprintf
+                                "nuclide %d: transmutation_branching shape mismatch"
+                                zai)
+                         else if Array.exists (fun r -> r < 0 || r > 255) tb.rx_id
+                         then
+                           Error
+                             (Printf.sprintf
+                                "nuclide %d: transmutation_branching rx_id out of u8 \
+                                 range"
+                                zai)
+                         else if Array.exists
+                                   (fun tz -> not (is_valid_zai tz))
+                                   tb.target_zais
+                         then
+                           Error
+                             (Printf.sprintf
+                                "nuclide %d: invalid transmutation target ZAI"
+                                zai)
+                         else if Array.exists
+                                   (fun v ->
+                                     (not (Float.is_finite v)) || v < 0.0 || v > 1.0)
+                                   tb.isomeric_ratios
+                         then
+                           Error
+                             (Printf.sprintf
+                                "nuclide %d: isomeric_ratios outside [0, 1]"
+                                zai)
+                         else (
+                           let fy = nuc.fission_yields in
+                           let ne = Array.length fy.incident_energies_ev in
+                           let ky = Array.length fy.product_zais in
+                           let ksf = Array.length fy.sf_product_zais in
+                           if ne = 0 <> (ky = 0)
+                              || Array.length fy.indep_yields <> ne * ky
+                              || Array.length fy.cum_yields <> ne * ky
+                              || Array.length fy.sf_yields <> ksf
+                           then
+                             Error
+                               (Printf.sprintf
+                                  "nuclide %d: fission_yields shape mismatch"
+                                  zai)
+                           else if Array.exists
+                                     (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                                     fy.incident_energies_ev
+                                   || (ne >= 2
+                                       && not
+                                            (is_strictly_ascending_pos
+                                               fy.incident_energies_ev))
+                           then
+                             Error
+                               (Printf.sprintf
+                                  "nuclide %d: invalid fission_yields \
+                                   incident_energies_ev"
+                                  zai)
+                           else if Array.exists
+                                     (fun pz -> not (is_valid_zai pz))
+                                     fy.product_zais
+                           then
+                             Error
+                               (Printf.sprintf
+                                  "nuclide %d: invalid fission product ZAI"
+                                  zai)
+                           else if Array.exists
+                                     (fun pz -> not (is_valid_zai pz))
+                                     fy.sf_product_zais
+                           then
+                             Error
+                               (Printf.sprintf "nuclide %d: invalid SF product ZAI" zai)
+                           else if Array.exists
+                                     (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                                     fy.indep_yields
+                                   || Array.exists
+                                        (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                                        fy.cum_yields
+                                   || Array.exists
+                                        (fun v -> (not (Float.is_finite v)) || v < 0.0)
+                                        fy.sf_yields
+                           then
+                             Error
+                               (Printf.sprintf
+                                  "nuclide %d: negative or non-finite fission yield"
+                                  zai)
                            else (
-                             let sig_t = nuc.sigma_inf.((idx_t * g) + src_g) in
-                             let sig_a = nuc.sigma_inf.((idx_a * g) + src_g) in
-                             let sig_n2n = nuc.sigma_inf.((idx_n2n * g) + src_g) in
-                             let sig_n3n =
-                               match find_index b.meta.rx_names "n3n" with
-                               | Some idx_n3n -> nuc.sigma_inf.((idx_n3n * g) + src_g)
-                               | None -> 0.0
+                             (* NJOY GROUPR neutron-production closure check *)
+                             let s0 = nuc.scatter_l.(0) in
+                             let rec check_g src_g =
+                               if src_g >= g
+                               then Ok ()
+                               else (
+                                 let sig_t = nuc.sigma_inf.((idx_t * g) + src_g) in
+                                 let sig_a = nuc.sigma_inf.((idx_a * g) + src_g) in
+                                 let sig_n2n = nuc.sigma_inf.((idx_n2n * g) + src_g) in
+                                 let sig_n3n =
+                                   match find_index b.meta.rx_names "n3n" with
+                                   | Some idx_n3n -> nuc.sigma_inf.((idx_n3n * g) + src_g)
+                                   | None -> 0.0
+                                 in
+                                 let off_diag = off_diag_column_sum s0 src_g in
+                                 let expected =
+                                   sig_t
+                                   -. sig_a
+                                   +. sig_n2n
+                                   +. (2.0 *. sig_n3n)
+                                   -. off_diag
+                                 in
+                                 let actual = diag_entry s0 src_g in
+                                 let tol = 1e-9 *. Float.max 1.0 (Float.abs sig_t) in
+                                 if expected < -1e-11
+                                 then
+                                   Error
+                                     (Printf.sprintf
+                                        "NJOY GROUPR closure: nuclide %d g=%d implied \
+                                         diagonal %.12g < 0"
+                                        zai
+                                        src_g
+                                        expected)
+                                 else if Float.abs (actual -. expected) > tol
+                                 then
+                                   Error
+                                     (Printf.sprintf
+                                        "NJOY GROUPR closure: nuclide %d g=%d \
+                                         actual=%.12g != expected=%.12g"
+                                        zai
+                                        src_g
+                                        actual
+                                        expected)
+                                 else check_g (src_g + 1))
                              in
-                             let off_diag = off_diag_column_sum s0 src_g in
-                             let expected =
-                               sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. off_diag
-                             in
-                             let actual = diag_entry s0 src_g in
-                             let tol = 1e-9 *. Float.max 1.0 (Float.abs sig_t) in
-                             if expected < -1e-11
-                             then
-                               Error
-                                 (Printf.sprintf
-                                    "NJOY GROUPR closure: nuclide %d g=%d implied \
-                                     diagonal %.12g < 0"
-                                    zai
-                                    src_g
-                                    expected)
-                             else if Float.abs (actual -. expected) > tol
-                             then
-                               Error
-                                 (Printf.sprintf
-                                    "NJOY GROUPR closure: nuclide %d g=%d actual=%.12g \
-                                     != expected=%.12g"
-                                    zai
-                                    src_g
-                                    actual
-                                    expected)
-                             else check_g (src_g + 1))
-                         in
-                         check_g 0))))))
+                             check_g 0))))))
         in
         let seen_zais = Hashtbl.create (Array.length b.nuclides) in
         let rec loop_nucs i =

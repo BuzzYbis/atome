@@ -1,0 +1,2 @@
+sim_name,platform,cpu_model,cpu_cores,ram_gib,gpu_model,compute_backend,build_profile,wall_time_ms,gpu_arch,driver_version,cuda_version,ecc_enabled,peak_vram_mib,kernel_mem_bw_gbps,energy_joules,oracle_dk_eff_pcm,oracle_pin_rel_err,pcie_xfer_mib,pcie_bw_gbps
+m9_bench,Google Colab (Linux x86_64),Intel(R) Xeon(R) CPU @ 2.20GHz,12,167.05,NVIDIA A100-SXM4-80GB,CUDA (cudarc + cached BSR + f32 PCG + odCMFD + NVRTC),release,464470.369,sm_80,580.82.07,13.0,true,13581.94,885.93,31542.68,1.2212e-9,9.0315e-15,172446292.30,389.017

@@ -669,3 +669,223 @@ hairer1996:
     name: Springer
     location: Berlin
   date: 1996
+
+# --- Added 2026-12-13 (DOIs checked against Crossref on that date) ---
+
+eisenstat1996:
+  type: article
+  author:
+    - Eisenstat, Stanley C.
+    - Walker, Homer F.
+  title: Choosing the Forcing Terms in an Inexact Newton Method
+  date: 1996
+  page-range: "16-32"
+  serial-number:
+    doi: "10.1137/0917003"
+  parent:
+    type: periodical
+    title: SIAM Journal on Scientific Computing
+    volume: "17"
+    issue: "1"
+
+zhu2016:
+  type: article
+  author:
+    - Zhu, Ang
+    - Jarrett, Michael
+    - Xu, Yunlin
+    - Kochunas, Brendan
+    - Larsen, Edward
+    - Downar, Thomas
+  title: An optimally diffusive Coarse Mesh Finite Difference method to accelerate neutron transport calculations
+  date: 2016
+  page-range: "116-124"
+  serial-number:
+    doi: "10.1016/j.anucene.2016.05.004"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "95"
+
+romano2015:
+  type: article
+  author:
+    - Romano, Paul K.
+    - Horelik, Nicholas E.
+    - Herman, Bryan R.
+    - Nelson, Adam G.
+    - Forget, Benoit
+    - Smith, Kord
+  title: "OpenMC: A state-of-the-art Monte Carlo code for research and development"
+  date: 2015
+  page-range: "90-97"
+  serial-number:
+    doi: "10.1016/j.anucene.2014.07.048"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "82"
+
+hebert1993:
+  type: article
+  author:
+    - Hébert, Alain
+  title: A Consistent Technique for the Pin-by-Pin Homogenization of a Pressurized Water Reactor Assembly
+  date: 1993
+  page-range: "227-238"
+  serial-number:
+    doi: "10.13182/NSE92-10"
+  parent:
+    type: periodical
+    title: Nuclear Science and Engineering
+    volume: "113"
+    issue: "3"
+
+denis2022:
+  type: article
+  author:
+    - Denis, Xavier
+    - Jourdan, Jacques-Henri
+    - Marché, Claude
+  title: "Creusot: A Foundry for the Deductive Verification of Rust Programs"
+  date: 2022
+  page-range: "90-105"
+  serial-number:
+    doi: "10.1007/978-3-031-17244-1_6"
+  parent:
+    type: proceedings
+    title: "Formal Methods and Software Engineering (ICFEM 2022), Lecture Notes in Computer Science 13478"
+    publisher: Springer
+
+vanhattum2022:
+  type: article
+  author:
+    - VanHattum, Alexa
+    - Schwartz-Narbonne, Daniel
+    - Chong, Nathan
+    - Sampson, Adrian
+  title: Verifying Dynamic Trait Objects in Rust
+  date: 2022
+  page-range: "321-330"
+  serial-number:
+    doi: "10.1109/ICSE-SEIP55303.2022.9794041"
+  parent:
+    type: proceedings
+    title: "2022 IEEE/ACM 44th International Conference on Software Engineering: Software Engineering in Practice (ICSE-SEIP)"
+
+wilks1941:
+  type: article
+  author:
+    - Wilks, Samuel S.
+  title: Determination of Sample Sizes for Setting Tolerance Limits
+  date: 1941
+  page-range: "91-96"
+  serial-number:
+    doi: "10.1214/aoms/1177731788"
+  parent:
+    type: periodical
+    title: The Annals of Mathematical Statistics
+    volume: "12"
+    issue: "1"
+
+glaeser2008:
+  type: article
+  author:
+    - Glaeser, Horst
+  title: GRS Method for Uncertainty and Sensitivity Evaluation of Code Results and Applications
+  date: 2008
+  page-range: "1-7"
+  serial-number:
+    doi: "10.1155/2008/798901"
+  parent:
+    type: periodical
+    title: Science and Technology of Nuclear Installations
+    volume: "2008"
+
+mckay1979:
+  type: article
+  author:
+    - McKay, Michael D.
+    - Beckman, Richard J.
+    - Conover, William J.
+  title: Comparison of Three Methods for Selecting Values of Input Variables in the Analysis of Output from a Computer Code
+  date: 1979
+  page-range: "239-245"
+  serial-number:
+    doi: "10.1080/00401706.1979.10489755"
+  parent:
+    type: periodical
+    title: Technometrics
+    volume: "21"
+    issue: "2"
+
+steele2014:
+  type: article
+  author:
+    - Steele, Guy L.
+    - Lea, Doug
+    - Flood, Christine H.
+  title: Fast Splittable Pseudorandom Number Generators
+  date: 2014
+  page-range: "453-472"
+  serial-number:
+    doi: "10.1145/2660193.2660195"
+  parent:
+    type: proceedings
+    title: "Proceedings of the 2014 ACM International Conference on Object Oriented Programming Systems Languages & Applications (OOPSLA '14)"
+
+higham1988:
+  type: article
+  author:
+    - Higham, Nicholas J.
+  title: Computing a Nearest Symmetric Positive Semidefinite Matrix
+  date: 1988
+  page-range: "103-118"
+  serial-number:
+    doi: "10.1016/0024-3795(88)90223-6"
+  parent:
+    type: periodical
+    title: Linear Algebra and its Applications
+    volume: "103"
+
+brent1973:
+  type: book
+  author:
+    - Brent, Richard P.
+  title: Algorithms for Minimization without Derivatives
+  publisher:
+    name: Prentice-Hall
+    location: Englewood Cliffs, NJ
+  date: 1973
+
+blanes2006:
+  type: article
+  author:
+    - Blanes, Sergio
+    - Moan, Per Christian
+  title: Fourth- and sixth-order commutator-free Magnus integrators for linear and non-linear dynamical systems
+  date: 2006
+  page-range: "1519-1537"
+  serial-number:
+    doi: "10.1016/j.apnum.2005.11.004"
+  parent:
+    type: periodical
+    title: Applied Numerical Mathematics
+    volume: "56"
+    issue: "12"
+
+gilbert1988:
+  type: article
+  author:
+    - Gilbert, John R.
+    - Peierls, Tim
+  title: Sparse Partial Pivoting in Time Proportional to Arithmetic Operations
+  date: 1988
+  page-range: "862-874"
+  serial-number:
+    doi: "10.1137/0909058"
+  parent:
+    type: periodical
+    title: SIAM Journal on Scientific and Statistical Computing
+    volume: "9"
+    issue: "5"

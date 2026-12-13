@@ -363,26 +363,26 @@ let compute_sph_from_flux_ratios ~ref_flux ~hom_flux ~region_vols ~n_groups =
       then (
         let phi_vol_ref = ref 0.0 in
         let phi_vol_hom = ref 0.0 in
+        let any_zero = ref false in
         for m = 0 to n_reg - 1 do
           let rf = ref_flux.((m * n_groups) + g) in
           let hf = hom_flux.((m * n_groups) + g) in
-          if (not (Float.is_finite rf && Float.is_finite hf)) || rf <= 0.0 || hf <= 0.0
+          if (not (Float.is_finite rf && Float.is_finite hf)) || rf < 0.0 || hf < 0.0
           then
             err
             := Some
-                 (Printf.sprintf
-                    "non-positive or non-finite flux in region %d group %d"
-                    m
-                    g)
+                 (Printf.sprintf "negative or non-finite flux in region %d group %d" m g)
+          else if rf = 0.0 || hf = 0.0
+          then any_zero := true
           else (
             let v = region_vols.(m) in
             phi_vol_ref := !phi_vol_ref +. (v *. rf);
             phi_vol_hom := !phi_vol_hom +. (v *. hf))
         done;
-        if !err = None
+        if !err = None && not !any_zero
         then
           if !phi_vol_ref <= 0.0 || !phi_vol_hom <= 0.0
-          then err := Some (Printf.sprintf "zero volume-integrated flux in group %d" g)
+          then any_zero := true
           else (
             let norm = !phi_vol_hom /. !phi_vol_ref in
             for m = 0 to n_reg - 1 do
