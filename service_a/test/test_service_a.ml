@@ -1409,7 +1409,34 @@ let test_errorr_deck () =
       [ "no mfcov rejected", []
       ; "mfcov 34 rejected", [ 34 ]
       ; "duplicate rejected", [ 33; 33 ]
-      ]
+      ];
+    (* Non-actinides (za < 90000) have no MF3/MT18 on tape 24: GROUPR must not request
+       nubar / delayed-chi cards 452/455/456 for Na-23. *)
+    (match
+       External_decks.emit_njoy2016_errorr_deck
+         ~za:11023
+         ~mat:1125
+         ~library_name:"JEFF-3.3"
+         ~temp_grid_k:temps
+         ~sigma0_grid_b:s0
+         ~energy_bounds_ev:bounds
+         ~mfcovs:[ 33 ]
+     with
+     | Error msg -> Alcotest.fail msg
+     | Ok na_deck ->
+       Alcotest.(check bool)
+         "Na-23 keeps 3/, 6/, 3 259"
+         true
+         (contains_substring ~needle:" 3/\n" na_deck
+          && contains_substring ~needle:" 6/\n" na_deck
+          && contains_substring ~needle:" 3 259 '1/v'/\n" na_deck);
+       List.iter
+         (fun forbidden ->
+           Alcotest.(check bool)
+             ("Na-23 omits " ^ forbidden)
+             false
+             (contains_substring ~needle:forbidden na_deck))
+         [ "3 452"; "3 455"; "3 456"; "5 455" ])
 ;;
 
 let test_errorr_parser_fixture () =

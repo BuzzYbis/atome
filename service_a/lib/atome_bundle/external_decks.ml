@@ -86,15 +86,21 @@ let groupr_deck_buffer
   add_bounds_card buf eb_asc;
   (* Card 8c required by NJOY2016 GROUPR for iwt=4: eb, tb, ec, tc [eV] *)
   Buffer.add_string buf iwt4_weight_card;
-  (* Card 9: reaction list for EACH temperature, each terminated by mfd=0/ *)
+  (* Card 9: reaction list for EACH temperature, each terminated by mfd=0/.
+     Fission/nubar/delayed-chi cards (MT452/455/456) only apply to actinides (za >= 90000);
+     requesting them on structural/coolant nuclides aborts GROUPR with
+     'mf 3 mt 18 not on tape 24'. *)
+  let is_actinide = za >= 90000 in
   for _t = 0 to nt - 1 do
     Buffer.add_string buf " 3/\n";
     Buffer.add_string buf " 6/\n";
     Buffer.add_string buf " 3 259 '1/v'/\n";
-    Buffer.add_string buf " 3 452 'nubar total'/\n";
-    Buffer.add_string buf " 3 455 'nubar delayed'/\n";
-    Buffer.add_string buf " 3 456 'nubar prompt'/\n";
-    Buffer.add_string buf " 5 455 'delayed chi'/\n";
+    if is_actinide
+    then (
+      Buffer.add_string buf " 3 452 'nubar total'/\n";
+      Buffer.add_string buf " 3 455 'nubar delayed'/\n";
+      Buffer.add_string buf " 3 456 'nubar prompt'/\n";
+      Buffer.add_string buf " 5 455 'delayed chi'/\n");
     Buffer.add_string buf " 0/\n"
   done;
   (* Card 10: terminate GROUPR material loop *)
@@ -105,9 +111,10 @@ let groupr_deck_buffer
 (** Emits a standards-compliant NJOY2016 input deck
     (`moder`/`reconr`/`broadr`/`unresr`/`groupr`/`stop`) with ascending custom group
     bounds `ign=1` matching `energy_bounds_ev`. Uses `iwt=4` (Maxwellian + 1/E + fission)
-    with complete Card 8c (`eb tb ec tc /`), repeats the full Card 9 reaction list (`3/`,
-    `6/`, `3 259`, `3 452`, `3 455`, `3 456`, `5 455 'delayed chi'/`, terminated by `0/`)
-    for each of the `ntemp` temperatures, and terminates Card 10 with `0/`. *)
+    with complete Card 8c (`eb tb ec tc /`), repeats the Card 9 reaction list (`3/`,
+    `6/`, `3 259`, plus `3 452`, `3 455`, `3 456`, `5 455 'delayed chi'/` for actinides
+    with `za >= 90000`, terminated by `0/`) for each of the `ntemp` temperatures, and
+    terminates Card 10 with `0/`. *)
 let emit_njoy2016_deck
   ~za
   ~mat

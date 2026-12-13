@@ -125,7 +125,7 @@ endif
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify \
 	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-bench report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run colab-jeff33 \
 	docs-lint docs m0-m1-verify inspect-bundle verify-2g-kinf \
-	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos uq-ensemble uq-ensemble-gpu m8c-bench m8c-bench-gpu \
+	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos uq-ensemble uq-ensemble-gpu m8c-bench m8c-bench-gpu m8c-replot \
 	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
 	report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
@@ -151,7 +151,7 @@ service-a-setup: ## Create/sync local OxCaml 5.4.0+ox opam switch in service_a/ 
 		opam repository add --dont-select ox git+https://github.com/oxcaml/opam-repository.git; \
 	fi
 	@if [ ! -d "$(SERVICE_A_DIR)/_opam" ]; then \
-		opam switch create "$(SERVICE_A_DIR)" ocaml-variants.5.4.0+ox --repositories=ox,default --yes; \
+		opam switch create "$(SERVICE_A_DIR)" ocaml-variants.5.4.0+ox --no-install --repositories=ox,default --yes; \
 	fi
 	opam install --switch="$(SERVICE_A_DIR)" --yes --deps-only --with-test "$(SERVICE_A_DIR)"
 	opam install --switch="$(SERVICE_A_DIR)" --yes ocamlformat.0.29.0+ox
@@ -266,6 +266,9 @@ m8c-bench: ## M8c showcases on the CPU into $(OUT_DIR)/m8c_bench (M8C_STAGES=scu
 m8c-bench-gpu: ## M8c showcases on CUDA into $(OUT_DIR)/m8c_bench_gpu (GPU_PRECISION tier, M8C_STAGES, M8C_LANES<=64; optional BUNDLE)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	cd "$(SERVICE_B_DIR)" && ATOME_PTX_CACHE_DIR="$(ABS_PTX_CACHE_DIR)" $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8c-bench "$(ABS_OUT_DIR)/m8c_bench_gpu" --backend gpu --stages $(M8C_STAGES) --lanes $(M8C_LANES) $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+
+m8c-replot: ## Redraw every M8c figure under $(GPU_RESULTS_DIR) (all slots and tiers) from its CSVs, e.g. after unpacking a GPU archive
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --locked -- m8c-replot $(wildcard $(ABS_GPU_RESULTS_DIR)/*/m8c_bench $(ABS_GPU_RESULTS_DIR)/*/*/m8c_bench)
 
 deplete-demo: ## Run M4 deplete-demo into $(OUT_DIR)/deplete_demo (supports PRECISION & granular overrides)
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- deplete-demo "$(ABS_OUT_DIR)/deplete_demo" $(PRECISION_ARGS)

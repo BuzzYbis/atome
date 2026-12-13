@@ -167,9 +167,13 @@ if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
   fi
   if [[ ! -d "${ROOT_DIR}/service_a/_opam" ]]; then
     run_cmd opam repository add --dont-select ox git+https://github.com/oxcaml/opam-repository.git
-    run_cmd opam switch create "${ROOT_DIR}/service_a" ocaml-variants.5.4.0+ox --repositories=ox,default --yes
+    run_cmd opam switch create "${ROOT_DIR}/service_a" ocaml-variants.5.4.0+ox --no-install --repositories=ox,default --yes
   fi
-  run_cmd opam install --switch="${ROOT_DIR}/service_a" --yes --deps-only --with-test "${ROOT_DIR}/service_a"
+  if [[ "${VERIFY}" -eq 1 ]]; then
+    run_cmd opam install --switch="${ROOT_DIR}/service_a" --yes --deps-only --with-test "${ROOT_DIR}/service_a"
+  else
+    run_cmd opam install --switch="${ROOT_DIR}/service_a" --yes --deps-only "${ROOT_DIR}/service_a"
+  fi
 fi
 
 if [[ "${VERIFY}" -eq 1 ]]; then

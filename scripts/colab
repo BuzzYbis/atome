@@ -601,7 +601,7 @@ ensure_service_a() {
   else
     echo "[atome-colab] no Service A executable for service_a@${tree}: building the OxCaml switch (slow, once)"
     run_cmd "${ROOT_DIR}/scripts/blackwell_bootstrap.sh" --with-service-a || return 1
-    run_cmd make -C "${ROOT_DIR}" service-a || return 1
+    run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune build --root "${ROOT_DIR}/service_a" bin/main.exe || return 1
     run_cmd mkdir -p "${JEFF_ROOT}/bin" || return 1
     run_cmd cp "${ROOT_DIR}/service_a/_build/default/bin/main.exe" "${sa_bin}" || return 1
     if run_cmd mkdir -p "${CACHE_BASE}/bin" && run_cmd cp "${sa_bin}" "${sa_cached}"; then
