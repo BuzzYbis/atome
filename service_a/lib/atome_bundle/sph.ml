@@ -396,6 +396,81 @@ let compute_sph_from_flux_ratios ~ref_flux ~hom_flux ~region_vols ~n_groups =
     | None -> Ok mu)
 ;;
 
+(** Computes volume-weighted reaction-rate SPH equivalence factors
+    [mu_vw[{m,g}] = (R_ref[{m,g}] / R_hom[{m,g}]) * (sum_k Phi_hom[{k,g}] / sum_k Phi_ref[{k,g}])],
+    preserving heterogeneous supercell reaction rates when applied to volume-weighted
+    Bondarenko cross sections [(mu * Sigma_vw) * phi_hom = R_ref * norm]. Falls back to
+    [1.0] when flux sums vanish or a region-group reaction rate is below [1e-9] of that
+    region's peak group rate (e.g. black resonance / empty thermal bins). *)
+let compute_sph_from_rate_ratios ~ref_rate ~hom_rate ~ref_flux ~hom_flux ~n_groups =
+  let len = Array.length ref_rate in
+  if n_groups <= 0 || len = 0 || len mod n_groups <> 0
+  then Error "invalid n_groups or array length for volume-weighted SPH"
+  else if Array.length hom_rate <> len
+          || Array.length ref_flux <> len
+          || Array.length hom_flux <> len
+  then Error "ref_rate, hom_rate, ref_flux, and hom_flux lengths must equal n_reg * n_groups"
+  else (
+    let n_reg = len / n_groups in
+    let err = ref None in
+    let check_nonneg label arr =
+      for i = 0 to len - 1 do
+        if !err = None
+        then (
+          let v = arr.(i) in
+          if (not (Float.is_finite v)) || v < 0.0
+          then
+            err
+            := Some
+                 (Printf.sprintf
+                    "negative or non-finite %s at region %d group %d"
+                    label
+                    (i / n_groups)
+                    (i mod n_groups)))
+      done
+    in
+    check_nonneg "ref_rate" ref_rate;
+    check_nonneg "hom_rate" hom_rate;
+    check_nonneg "ref_flux" ref_flux;
+    check_nonneg "hom_flux" hom_flux;
+    match !err with
+    | Some msg -> Error msg
+    | None ->
+      let max_ref = Array.make n_reg 0.0 in
+      let max_hom = Array.make n_reg 0.0 in
+      for m = 0 to n_reg - 1 do
+        for g = 0 to n_groups - 1 do
+          let rr = ref_rate.((m * n_groups) + g) in
+          let hr = hom_rate.((m * n_groups) + g) in
+          if rr > max_ref.(m) then max_ref.(m) <- rr;
+          if hr > max_hom.(m) then max_hom.(m) <- hr
+        done
+      done;
+      let mu = Array.make len 1.0 in
+      for g = 0 to n_groups - 1 do
+        let phi_ref_sum = ref 0.0 in
+        let phi_hom_sum = ref 0.0 in
+        for m = 0 to n_reg - 1 do
+          phi_ref_sum := !phi_ref_sum +. ref_flux.((m * n_groups) + g);
+          phi_hom_sum := !phi_hom_sum +. hom_flux.((m * n_groups) + g)
+        done;
+        if !phi_ref_sum > 0.0 && !phi_hom_sum > 0.0
+        then (
+          let norm = !phi_hom_sum /. !phi_ref_sum in
+          for m = 0 to n_reg - 1 do
+            let idx = (m * n_groups) + g in
+            let rr = ref_rate.(idx) in
+            let hr = hom_rate.(idx) in
+            if max_ref.(m) > 0.0
+               && max_hom.(m) > 0.0
+               && rr > 1e-9 *. max_ref.(m)
+               && hr > 1e-9 *. max_hom.(m)
+            then mu.(idx) <- rr /. hr *. norm
+          done)
+      done;
+      Ok mu)
+;;
+
 (** Fixed-point SPH iteration (ATOME-SPEC-01 Eq. 3.9): starting from mu^(0) = 1.0,
     repeatedly evaluates homogenized supercell flux [eval_hom_flux mu] and updates
     mu^(k+1) via Selengut flux-volume normalization until max_i |mu_new[i] - mu[i]| /
@@ -516,6 +591,50 @@ let sph_from_openmc_statepoint
                    region_ids.(m), Array.sub mu (m * n_groups) n_groups)
                in
                Ok tbl))))
+;;
+
+(** Computes volume-weighted Bondarenko SPH equivalence factors directly from
+    heterogeneous and homogenized OpenMC v18.2 statepoints using tally [rate_score]
+    (default ["absorption"]) and ["flux"] with no region volume inputs needed. *)
+let sph_vw_from_openmc_statepoint
+  ~ref_h5_path
+  ~tally_id
+  ?(rate_score = Score_name "absorption")
+  ~hom_h5_path
+  ~region_ids
+  ~n_groups
+  ()
+  : (sph_table, string) result
+  =
+  let n_reg = Array.length region_ids in
+  if n_reg = 0 || n_groups <= 0
+  then Error "invalid region_ids length or n_groups for volume-weighted SPH"
+  else (
+    let read_pair h5_path =
+      match read_openmc_tally_mean ~h5_path ~tally_id ~score:(Score_name "flux") () with
+      | Error _ as e -> e
+      | Ok flux ->
+        (match read_openmc_tally_mean ~h5_path ~tally_id ~score:rate_score () with
+         | Error _ as e -> e
+         | Ok rate ->
+           if Array.length flux <> n_reg * n_groups || Array.length rate <> n_reg * n_groups
+           then Error "OpenMC tally length mismatch against n_reg * n_groups"
+           else Ok (flux, rate))
+    in
+    match read_pair ref_h5_path with
+    | Error _ as e -> e
+    | Ok (ref_flux, ref_rate) ->
+      (match read_pair hom_h5_path with
+       | Error _ as e -> e
+       | Ok (hom_flux, hom_rate) ->
+         (match
+            compute_sph_from_rate_ratios ~ref_rate ~hom_rate ~ref_flux ~hom_flux ~n_groups
+          with
+          | Error _ as e -> e
+          | Ok mu ->
+            Ok
+              (Array.init n_reg (fun m ->
+                 region_ids.(m), Array.sub mu (m * n_groups) n_groups)))))
 ;;
 
 type pin_recon_table = (string * float array) array

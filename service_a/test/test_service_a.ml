@@ -1160,7 +1160,93 @@ let test_openmc_v18_2_sph () =
           ~ref_flux:[| -1.0; 1.0 |]
           ~hom_flux:[| 1.0; 1.0 |]
           ~region_vols:[| 1.0 |]
-          ~n_groups:2))
+          ~n_groups:2));
+  (* Volume-weighted reaction-rate SPH: absorber flux rises via sodium gap streaming
+     while absorption rate drops via spatial self-shielding -> mu_vw < 1.0, scale
+     invariant, small rates < 1e-9*max fallback to 1.0, negatives rejected. *)
+  let ref_rate = [| 0.30; 1.0e-12; 1.98; 1.0e-11 |] in
+  let hom_rate = [| 0.90; 0.50; 2.00; 0.80 |] in
+  let vw_ref_flux = [| 4.0; 2.0; 6.0; 8.0 |] in
+  let vw_hom_flux = [| 2.0; 1.0; 8.0; 9.0 |] in
+  (match
+     Sph.compute_sph_from_rate_ratios
+       ~ref_rate
+       ~hom_rate
+       ~ref_flux:vw_ref_flux
+       ~hom_flux:vw_hom_flux
+       ~n_groups:2
+   with
+   | Error msg -> Alcotest.fail ("rate-ratio SPH failed: " ^ msg)
+   | Ok mu_vw ->
+     let norm0 = (2.0 +. 8.0) /. (4.0 +. 6.0) in
+     let exp0 = 0.30 /. 0.90 *. norm0 in
+     let exp2 = 1.98 /. 2.00 *. norm0 in
+     Alcotest.(check bool) "abs vw SPH in (0,1)" true (mu_vw.(0) > 0.0 && mu_vw.(0) < 1.0);
+     Alcotest.(check (float 1e-12)) "abs vw SPH exact" exp0 mu_vw.(0);
+     Alcotest.(check (float 1e-12)) "small thermal fallback reg0" 1.0 mu_vw.(1);
+     Alcotest.(check (float 1e-12)) "fuel vw SPH near 1" exp2 mu_vw.(2);
+     Alcotest.(check (float 1e-12)) "small thermal fallback reg1" 1.0 mu_vw.(3);
+     (match
+        Sph.compute_sph_from_rate_ratios
+          ~ref_rate:(Array.map (fun v -> v *. 7.5) ref_rate)
+          ~hom_rate:(Array.map (fun v -> v *. 0.3) hom_rate)
+          ~ref_flux:(Array.map (fun v -> v *. 7.5) vw_ref_flux)
+          ~hom_flux:(Array.map (fun v -> v *. 0.3) vw_hom_flux)
+          ~n_groups:2
+      with
+      | Error msg -> Alcotest.fail ("scaled rate-ratio SPH failed: " ^ msg)
+      | Ok mu_scaled ->
+        for i = 0 to 3 do
+          Alcotest.(check (float 1e-12)) "scale invariance" mu_vw.(i) mu_scaled.(i)
+        done));
+  Alcotest.(check bool)
+    "negative rate rejected"
+    true
+    (Result.is_error
+       (Sph.compute_sph_from_rate_ratios
+          ~ref_rate:[| -0.1; 1.0 |]
+          ~hom_rate:[| 1.0; 1.0 |]
+          ~ref_flux:[| 1.0; 1.0 |]
+          ~hom_flux:[| 1.0; 1.0 |]
+          ~n_groups:2));
+  (* End-to-end HDF5 check for sph_vw_from_openmc_statepoint using synthetic tallies. *)
+  Fun.protect
+    ~finally:(fun () ->
+      (try Sys.remove tmp_ref with
+       | _ -> ());
+      try Sys.remove tmp_hom with
+      | _ -> ())
+    (fun () ->
+      write_synthetic_openmc_v182
+        ~h5_path:tmp_ref
+        ~n_realizations:100
+        ~flux_cell0_asc:[| 20.0; 40.0 |]
+        ~flux_cell1_asc:[| 2.0; 6.0 |]
+        ();
+      write_synthetic_openmc_v182
+        ~h5_path:tmp_hom
+        ~n_realizations:50
+        ~flux_cell0_asc:[| 20.0; 40.0 |]
+        ~flux_cell1_asc:[| 4.0; 6.0 |]
+        ();
+      match
+        Sph.sph_vw_from_openmc_statepoint
+          ~ref_h5_path:tmp_ref
+          ~tally_id:1
+          ~rate_score:(Sph.Score_name "total")
+          ~hom_h5_path:tmp_hom
+          ~region_ids:[| "ic_mox"; "csd_rod" |]
+          ~n_groups:2
+          ()
+      with
+      | Error msg -> Alcotest.fail ("sph_vw_from_openmc_statepoint failed: " ^ msg)
+      | Ok tbl ->
+        let _, mu0 = tbl.(0) in
+        let _, mu1 = tbl.(1) in
+        Alcotest.(check (float 1e-12)) "hdf5 vw g0 reg0" 1.0 mu0.(0);
+        Alcotest.(check (float 1e-12)) "hdf5 vw g1 reg0" (24.0 /. 22.0) mu0.(1);
+        Alcotest.(check (float 1e-12)) "hdf5 vw g0 reg1" 1.0 mu1.(0);
+        Alcotest.(check (float 1e-12)) "hdf5 vw g1 reg1" (24.0 /. 22.0) mu1.(1))
 ;;
 
 let qcheck_five_service_a_invariants =

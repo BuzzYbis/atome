@@ -578,7 +578,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] service_a pin-recon-from-openmc <mox_271/statepoint.h5> 1 oc_mox 271 %s\n' "${OC_PR_JSON}"
   printf '[dry-run] service_a pin-recon-from-openmc <rb_91/statepoint.h5> 1 rad_blanket 91 %s\n' "${RB_PR_JSON}"
   printf '[dry-run] merge %s + %s + %s -> %s (pure bash/sed)\n' "${IC_PR_JSON}" "${OC_PR_JSON}" "${RB_PR_JSON}" "${MERGED_PR_JSON}"
-  printf '[dry-run] service_a sph-from-openmc <scp_dimep_colorset/statepoint.h5> 1 <scp_dimep_colorset_hom/statepoint.h5> scp_abs,ic_mox,dimep_dil 1.0,5.0,1.0 33 %s\n' "${SPH_JSON}"
+  printf '[dry-run] service_a sph-vw-from-openmc <scp_dimep_colorset/statepoint.h5> 1 <scp_dimep_colorset_hom/statepoint.h5> scp_abs,ic_mox,dimep_dil 33 %s\n' "${SPH_JSON}"
   printf '[dry-run] config mf1_mt458_files: %s\n' "$(json_list "${MF1_MT458_FILES[@]}")"
   if [[ "${WITH_COV}" -eq 1 ]]; then
     printf '[dry-run] config errorr_files (non-empty tapes only): %s\n' "$(json_list "${ERRORR_FILES[@]+"${ERRORR_FILES[@]}"}")"
@@ -642,7 +642,7 @@ OPENMC_VER="$("${OPENMC_BIN}" --version 2>/dev/null | head -n 1 || echo "OpenMC-
 SPH_OPENMC_JSON="null"
 SPH_COLORS_JSON="${JSON_DIR}/sph_colorset.json"
 if [[ -n "${SP_SCP}" && -n "${SP_SCP_HOM}" ]]; then
-  service_a_cmd sph-from-openmc "${SP_SCP}" 1 "${SP_SCP_HOM}" scp_abs,ic_mox,dimep_dil 1.0,5.0,1.0 33 "${SPH_COLORS_JSON}"
+  service_a_cmd sph-vw-from-openmc "${SP_SCP}" 1 "${SP_SCP_HOM}" scp_abs,ic_mox,dimep_dil 33 "${SPH_COLORS_JSON}"
   awk '
     /"scp_abs":/ { in_scp = 1 }
     in_scp {
