@@ -1,6 +1,7 @@
 //! Multi-preset (`CMP`, `C1D`, `Nominal`) Superphénix start-up and continuous-energy (`CE`)
 //! `OpenMC` `C - E` validation driver (`spx-ce-bench`).
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use atome_data::{AssemblyZone, CoreMap, FluxVec, Kelvin, MacroXsField, Pascal, S
 use atome_io::{OpenMcCoreStatepoint, load_openmc_core_statepoint};
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::hexgeom::prism_cell_index;
+use atome_kernel::hexsym::hex_rotate120;
 use atome_mesh::{
     AxialCoord, AxialZoneKind, BoundaryCond, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh,
     SpxRegionIndices, hex::build_core_rod_weights_3d,
@@ -122,8 +124,28 @@ pub(crate) struct PresetCeSummary {
     pub ic_power_rms_pct: f64,
     /// Outer-core MOX subassembly power RMS difference `[%]` (`NaN` if absent).
     pub oc_power_rms_pct: f64,
+    /// Internal `C3` 120-degree sector asymmetry RMS `[%]` on Atome MOX powers (`NaN` if absent).
+    pub atome_c3_asym_rms_pct: f64,
+    /// Internal `C3` 120-degree sector asymmetry RMS `[%]` on `OpenMC` MOX powers (`NaN` if absent).
+    pub openmc_c3_asym_rms_pct: f64,
+    /// Maximum internal `C3` 120-degree sector asymmetry `[%]` on `OpenMC` MOX powers (`NaN` if absent).
+    pub openmc_c3_asym_max_pct: f64,
+    /// `C3`-folded MOX subassembly power `C - E` RMS `[%]` after averaging 120-degree `OpenMC` sectors (`NaN` if absent).
+    pub c3_folded_mox_rms_pct: f64,
+    /// Maximum `C3`-folded MOX subassembly power `C - E` difference `[%]` (`NaN` if absent).
+    pub c3_folded_mox_max_pct: f64,
     /// Preset wall time `[s]`.
     pub wall_time_s: f64,
+}
+
+/// `C3` rotational symmetry folding diagnostics (`[%]`) over active MOX assemblies.
+#[derive(Clone, Copy, Debug)]
+struct C3FoldingMetrics {
+    atome_asym_rms: f64,
+    openmc_asym_rms: f64,
+    openmc_asym_max: f64,
+    folded_mox_rms: f64,
+    folded_mox_max: f64,
 }
 
 /// Relative assembly power comparison metrics between Atome and `OpenMC`.
@@ -133,6 +155,11 @@ pub(crate) struct SaPowerComparison {
     pub mox_max_pct: f64,
     pub ic_rms_pct: f64,
     pub oc_rms_pct: f64,
+    pub atome_c3_asym_rms_pct: f64,
+    pub openmc_c3_asym_rms_pct: f64,
+    pub openmc_c3_asym_max_pct: f64,
+    pub c3_folded_mox_rms_pct: f64,
+    pub c3_folded_mox_max_pct: f64,
     pub atome_norm: Vec<f64>,
     pub openmc_norm: Vec<f64>,
     pub diff_pct: Vec<f64>,
@@ -258,15 +285,87 @@ pub(crate) fn compare_mox_sa_powers(
     } else {
         0.0
     };
+    let c3 = compute_c3_folding_metrics(map, &atome_norm, &openmc_norm);
     Ok(SaPowerComparison {
         mox_rms_pct,
         mox_max_pct: max_pct,
         ic_rms_pct,
         oc_rms_pct,
+        atome_c3_asym_rms_pct: c3.atome_asym_rms,
+        openmc_c3_asym_rms_pct: c3.openmc_asym_rms,
+        openmc_c3_asym_max_pct: c3.openmc_asym_max,
+        c3_folded_mox_rms_pct: c3.folded_mox_rms,
+        c3_folded_mox_max_pct: c3.folded_mox_max,
         atome_norm,
         openmc_norm,
         diff_pct,
     })
+}
+
+fn compute_c3_folding_metrics(
+    map: &CoreMap,
+    atome_norm: &[f64],
+    openmc_norm: &[f64],
+) -> C3FoldingMetrics {
+    let is_mox =
+        |z: AssemblyZone| matches!(z, AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox);
+    let qr_map: HashMap<(i32, i32), usize> = map
+        .assemblies
+        .iter()
+        .map(|sa| ((sa.q, sa.r), sa.index))
+        .collect();
+    let (mut sq_a, mut sq_e, mut sq_fold) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut max_e, mut max_fold, mut count_mox) = (0.0_f64, 0.0_f64, 0_usize);
+
+    for (i, sa) in map.assemblies.iter().enumerate() {
+        if !is_mox(sa.zone) || openmc_norm[i] <= 0.0 {
+            continue;
+        }
+        let rot1 = hex_rotate120(sa.q, sa.r).and_then(|c| qr_map.get(&c).copied());
+        let rot2 = hex_rotate120(sa.q, sa.r)
+            .and_then(|(q1, r1)| hex_rotate120(q1, r1))
+            .and_then(|c| qr_map.get(&c).copied());
+        let (a_avg, e_avg) = match (rot1, rot2) {
+            (Some(i1), Some(i2))
+                if is_mox(map.assemblies[i1].zone) && is_mox(map.assemblies[i2].zone) =>
+            {
+                (
+                    (atome_norm[i] + atome_norm[i1] + atome_norm[i2]) / 3.0,
+                    (openmc_norm[i] + openmc_norm[i1] + openmc_norm[i2]) / 3.0,
+                )
+            }
+            _ => (atome_norm[i], openmc_norm[i]),
+        };
+        if a_avg > 0.0 {
+            sq_a += (100.0 * (atome_norm[i] - a_avg) / a_avg).powi(2);
+        }
+        if e_avg > 0.0 {
+            let e_pct = 100.0 * (openmc_norm[i] - e_avg) / e_avg;
+            let f_pct = 100.0 * (atome_norm[i] - e_avg) / e_avg;
+            sq_e += e_pct.powi(2);
+            sq_fold += f_pct.powi(2);
+            max_e = max_e.max(e_pct.abs());
+            max_fold = max_fold.max(f_pct.abs());
+            count_mox += 1;
+        }
+    }
+    if count_mox == 0 {
+        return C3FoldingMetrics {
+            atome_asym_rms: 0.0,
+            openmc_asym_rms: 0.0,
+            openmc_asym_max: 0.0,
+            folded_mox_rms: 0.0,
+            folded_mox_max: 0.0,
+        };
+    }
+    let inv_n = 1.0 / usize_to_f64(count_mox);
+    C3FoldingMetrics {
+        atome_asym_rms: (sq_a * inv_n).sqrt(),
+        openmc_asym_rms: (sq_e * inv_n).sqrt(),
+        openmc_asym_max: max_e,
+        folded_mox_rms: (sq_fold * inv_n).sqrt(),
+        folded_mox_max: max_fold,
+    }
 }
 
 fn find_statepoint_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -480,6 +579,11 @@ struct OpenMcEvalMetrics {
     mox_max_pct: f64,
     ic_rms_pct: f64,
     oc_rms_pct: f64,
+    atome_c3_asym_rms_pct: f64,
+    openmc_c3_asym_rms_pct: f64,
+    openmc_c3_asym_max_pct: f64,
+    c3_folded_mox_rms_pct: f64,
+    c3_folded_mox_max_pct: f64,
 }
 
 impl OpenMcEvalMetrics {
@@ -494,6 +598,11 @@ impl OpenMcEvalMetrics {
             mox_max_pct: f64::NAN,
             ic_rms_pct: f64::NAN,
             oc_rms_pct: f64::NAN,
+            atome_c3_asym_rms_pct: f64::NAN,
+            openmc_c3_asym_rms_pct: f64::NAN,
+            openmc_c3_asym_max_pct: f64::NAN,
+            c3_folded_mox_rms_pct: f64::NAN,
+            c3_folded_mox_max_pct: f64::NAN,
         }
     }
 }
@@ -521,10 +630,7 @@ fn evaluate_openmc_comparison(
         k_std_pcm: sp.k_std * 1.0e5,
         dk_pcm: (k_aro - sp.k_combined) * 1.0e5,
         drho_pcm: reactivity_diff_pcm(sp.k_combined, k_aro),
-        mox_rms_pct: f64::NAN,
-        mox_max_pct: f64::NAN,
-        ic_rms_pct: f64::NAN,
-        oc_rms_pct: f64::NAN,
+        ..OpenMcEvalMetrics::absent()
     };
     if sp.bin_means.len() == map.assemblies.len() {
         let p_cmp = compare_mox_sa_powers(map, sa_w, &sp.bin_means)?;
@@ -533,6 +639,11 @@ fn evaluate_openmc_comparison(
         metrics.mox_max_pct = p_cmp.mox_max_pct;
         metrics.ic_rms_pct = p_cmp.ic_rms_pct;
         metrics.oc_rms_pct = p_cmp.oc_rms_pct;
+        metrics.atome_c3_asym_rms_pct = p_cmp.atome_c3_asym_rms_pct;
+        metrics.openmc_c3_asym_rms_pct = p_cmp.openmc_c3_asym_rms_pct;
+        metrics.openmc_c3_asym_max_pct = p_cmp.openmc_c3_asym_max_pct;
+        metrics.c3_folded_mox_rms_pct = p_cmp.c3_folded_mox_rms_pct;
+        metrics.c3_folded_mox_max_pct = p_cmp.c3_folded_mox_max_pct;
     }
     Ok(metrics)
 }
@@ -724,6 +835,11 @@ fn run_preset_ce_eval(
         mox_power_max_pct: ce.mox_max_pct,
         ic_power_rms_pct: ce.ic_rms_pct,
         oc_power_rms_pct: ce.oc_rms_pct,
+        atome_c3_asym_rms_pct: ce.atome_c3_asym_rms_pct,
+        openmc_c3_asym_rms_pct: ce.openmc_c3_asym_rms_pct,
+        openmc_c3_asym_max_pct: ce.openmc_c3_asym_max_pct,
+        c3_folded_mox_rms_pct: ce.c3_folded_mox_rms_pct,
+        c3_folded_mox_max_pct: ce.c3_folded_mox_max_pct,
         wall_time_s: t0.elapsed().as_secs_f64(),
     })
 }
@@ -768,7 +884,7 @@ fn write_ce_summary_files(out_dir: &Path, summary: &SpxCeBenchSummary) -> Result
         );
         let _ = writeln!(
             report,
-            "[{}] MOX={} DIMEP={} k_ARO={:.6} k_ARI={:.6} 21-SCP={:+.1}pcm (in6={:+.1}, out15={:+.1}, shadow={:+.1}) SAC3={:+.1}pcm | {} ins={:.4} (H={:.1}cm, k={:.6}) | OpenMC={} dk={:+.1}pcm RMS={:.3}% ({:.1}s)",
+            "[{}] MOX={} DIMEP={} k_ARO={:.6} k_ARI={:.6} 21-SCP={:+.1}pcm (in6={:+.1}, out15={:+.1}, shadow={:+.1}) SAC3={:+.1}pcm | {} ins={:.4} (H={:.1}cm, k={:.6}) | OpenMC={} dk={:+.1}pcm RMS={:.3}% C3-asym(A={:.4}%, E={:.3}%/max={:.3}%) C3-fold={:.3}% (max={:.3}%) ({:.1}s)",
             p.preset,
             p.n_mox_sas,
             p.n_dimep_sas,
@@ -786,6 +902,11 @@ fn write_ce_summary_files(out_dir: &Path, summary: &SpxCeBenchSummary) -> Result
             p.openmc_statepoint,
             p.ce_dk_pcm,
             p.mox_power_rms_pct,
+            p.atome_c3_asym_rms_pct,
+            p.openmc_c3_asym_rms_pct,
+            p.openmc_c3_asym_max_pct,
+            p.c3_folded_mox_rms_pct,
+            p.c3_folded_mox_max_pct,
             p.wall_time_s
         );
     }
@@ -1062,6 +1183,31 @@ mod tests {
     }
 
     #[test]
+    fn compare_mox_sa_powers_c3_folding_cancels_azimuthal_dipole() {
+        let map = CoreMap::superphenix_919().unwrap();
+        let mut p_a = vec![0.0_f64; 919];
+        let mut p_e = vec![0.0_f64; 919];
+        let r_max = usize_to_f64(map.outer_ring.max(1));
+        for (i, sa) in map.assemblies.iter().enumerate() {
+            if matches!(
+                sa.zone,
+                AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox
+            ) {
+                let radial = 1.0 - 0.15 * (usize_to_f64(sa.ring) / r_max);
+                let x_norm = (f64::from(sa.q) + 0.5 * f64::from(sa.r)) / r_max;
+                p_a[i] = radial;
+                p_e[i] = radial * (1.0 + 0.10 * x_norm);
+            }
+        }
+        let cmp = compare_mox_sa_powers(&map, &p_a, &p_e).unwrap();
+        assert!(cmp.atome_c3_asym_rms_pct < 1.0e-12);
+        assert!(cmp.openmc_c3_asym_rms_pct > 2.0);
+        assert!(cmp.mox_rms_pct > 2.0);
+        assert!(cmp.c3_folded_mox_rms_pct < 1.0e-12);
+        assert!(cmp.c3_folded_mox_max_pct < 1.0e-12);
+    }
+
+    #[test]
     fn spx_ce_bench_fast_runs_cmp_c1d_nominal_and_orders_reactivities() {
         let dir = std::env::temp_dir().join("atome_cli_spx_ce_fast_test");
         let _ = fs::remove_dir_all(&dir);
@@ -1126,8 +1272,10 @@ mod tests {
             hom_ce: true,
             ..SpxCeBenchOpts::default()
         };
-        let s_het = run_spx_ce_bench_with_backend(&dir.join("het"), &opts_het, &mut backend).unwrap();
-        let s_hom = run_spx_ce_bench_with_backend(&dir.join("hom"), &opts_hom, &mut backend).unwrap();
+        let s_het =
+            run_spx_ce_bench_with_backend(&dir.join("het"), &opts_het, &mut backend).unwrap();
+        let s_hom =
+            run_spx_ce_bench_with_backend(&dir.join("hom"), &opts_hom, &mut backend).unwrap();
         assert!(s_het.presets[0].k_aro.is_finite() && s_het.presets[0].k_aro > 0.0);
         assert!(s_hom.presets[0].k_aro.is_finite() && s_hom.presets[0].k_aro > 0.0);
         let rep = fs::read_to_string(dir.join("hom").join("spx_ce_report.txt")).unwrap();

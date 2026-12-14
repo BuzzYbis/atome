@@ -1,0 +1,15 @@
+{
+  "preset": "cmp",
+  "mode": "hom",
+  "library_id": "JEFF-3.3-ECCO33-SPX-V20-COV",
+  "n_nuclides": 22,
+  "n_assemblies": 919,
+  "t_fuel_k": 900.00,
+  "t_na_k": 720.00,
+  "scp_inner_ins": 0.0000,
+  "scp_outer_ins": 0.0000,
+  "sac_ins": 0.0000,
+  "particles": 100000,
+  "batches": 200,
+  "inactive": 50
+}

@@ -942,14 +942,7 @@ fn eval_spx_column_xs_opts(
         let ones = vec![1.0_f64; ng];
         let zeros = vec![0.0_f64; ng];
         provider
-            .evaluate_cell_macro_xs_with_escape(
-                reg,
-                zais,
-                &dens,
-                &temps,
-                Some(&ones),
-                Some(&zeros),
-            )
+            .evaluate_cell_macro_xs_with_escape(reg, zais, &dens, &temps, Some(&ones), Some(&zeros))
             .map_err(|e| format!("eval macro xs (hom_ce): {e:?}"))
     } else {
         provider

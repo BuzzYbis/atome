@@ -16,8 +16,8 @@ Options:
   --t-fuel <K>        Fuel temperature in Kelvin (default: 900.0)
   --t-na <K>          Coolant/structure temperature in Kelvin (default: 720.0)
   --particles <N>     OpenMC particles per batch (default: 100000)
-  --batches <N>       OpenMC total batches (default: 200)
-  --inactive <N>      OpenMC inactive batches (default: 50)
+  --batches <N>       OpenMC total batches (default: 600)
+  --inactive <N>      OpenMC inactive batches (default: 200)
   --out-dir <dir>     Output staging directory (default: export/colab_m10_ce)
   --skip-openmc       Reuse existing statepoint.*.h5 files under <out-dir>/openmc/<preset>/
   --dry-run           Print planned commands without executing
@@ -33,8 +33,8 @@ BACKEND="gpu"
 T_FUEL="900.0"
 T_NA="720.0"
 PARTICLES="100000"
-BATCHES="200"
-INACTIVE="50"
+BATCHES="600"
+INACTIVE="200"
 OUT_DIR=""
 SKIP_OPENMC=0
 DRY_RUN=0

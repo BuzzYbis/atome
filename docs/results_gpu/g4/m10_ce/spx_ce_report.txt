@@ -1,0 +1,6 @@
+Superphenix Multi-Preset & OpenMC CE C - E Summary
+==================================================
+[cmp] MOX=358 DIMEP=18 k_ARO=1.117634 k_ARI=1.074441 21-SCP=-3597.0pcm (in6=-858.5, out15=-2077.5, shadow=-661.0) SAC3=-466.1pcm | SUPERCRITICAL_ARI ins=1.0000 (H=0.0cm, k=1.074441) | OpenMC=statepoint.200.h5 dk=-4079.4pcm RMS=3.632% (46.6s)
+[c1d] MOX=325 DIMEP=51 k_ARO=1.089107 k_ARI=1.045464 21-SCP=-3833.0pcm (in6=-435.2, out15=-3051.1, shadow=-346.7) SAC3=-279.0pcm | SUPERCRITICAL_ARI ins=1.0000 (H=0.0cm, k=1.045464) | OpenMC=statepoint.200.h5 dk=-3771.3pcm RMS=2.525% (45.1s)
+[nominal] MOX=376 DIMEP=0 k_ARO=1.134868 k_ARI=1.092442 21-SCP=-3422.0pcm (in6=-813.3, out15=-1969.6, shadow=-639.1) SAC3=-428.3pcm | SUPERCRITICAL_ARI ins=1.0000 (H=0.0cm, k=1.092442) | OpenMC=statepoint.200.h5 dk=-4229.6pcm RMS=2.986% (44.0s)
+Cross-preset: C1D->CMP=2343.6 pcm | CMP->Nominal=1358.7 pcm | xs_mode=hom_ce | total=135.8s
