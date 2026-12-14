@@ -423,22 +423,50 @@ let tier1_spx_materials_xml =
 
 let hex_lattice_universes ~n_rings ~univ_id ?(corner_na_uid = None) () =
   let buf = Buffer.create 512 in
-  (* OpenMC flat-topped hex_lattice outer rings down to center *)
-  for ring = n_rings downto 1 do
+  (* OpenMC v0.15.3 HexLattice::fill_lattice_y (orientation="y") scanline order *)
+  let n_rings_lat = n_rings + 1 in
+  let is_corner q r =
+    n_rings > 0
+    && ((q = 0 && abs r = n_rings)
+        || (r = 0 && abs q = n_rings)
+        || (q = -r && abs q = n_rings))
+  in
+  let i_x = ref 1 in
+  let i_a = ref n_rings in
+  let emit_row row_len =
     Buffer.add_string buf "      ";
-    let n_pos = 6 * ring in
-    for p = 0 to n_pos - 1 do
+    for j = 0 to row_len - 1 do
       let u =
         match corner_na_uid with
-        | Some na_id when ring = n_rings && p mod ring = 0 -> na_id
+        | Some na_id when is_corner !i_x !i_a -> na_id
         | _ -> univ_id
       in
       Buffer.add_string buf (Printf.sprintf "%d" u);
-      if p + 1 < n_pos then Buffer.add_char buf ' '
+      if j + 1 < row_len then Buffer.add_char buf ' ';
+      i_x := !i_x + 2;
+      i_a := !i_a - 1
     done;
-    Buffer.add_char buf '\n'
+    Buffer.add_char buf '\n';
+    i_x := !i_x - (2 * row_len);
+    i_a := !i_a + row_len
+  in
+  for k = 0 to n_rings - 1 do
+    i_x := !i_x - 1;
+    emit_row (k + 1)
   done;
-  Buffer.add_string buf (Printf.sprintf "      %d\n" univ_id);
+  for k = 0 to (2 * n_rings_lat) - 2 do
+    if k mod 2 = 0
+    then i_x := !i_x - 1
+    else (
+      i_x := !i_x + 1;
+      i_a := !i_a - 1);
+    emit_row (n_rings_lat - (k mod 2))
+  done;
+  for k = 0 to n_rings - 1 do
+    i_x := !i_x + 1;
+    i_a := !i_a - 1;
+    emit_row (n_rings - k)
+  done;
   Buffer.contents buf
 ;;
 
@@ -756,8 +784,11 @@ let write_openmc_scp_dimep_colorset_deck ~out_dir ~(energy_bounds_ev : float arr
     <pitch>17.90</pitch>
     <outer>4</outer>
     <universes>
-      2 2 3 2 2 2
+      2
+      2 2
       1
+      3 2
+      2
     </universes>
   </hex_lattice>
   <cell id="201" fill="200" region="-1"/>
@@ -785,8 +816,11 @@ let write_openmc_scp_dimep_colorset_deck ~out_dir ~(energy_bounds_ev : float arr
     <pitch>17.90</pitch>
     <outer>4</outer>
     <universes>
-      2 2 3 2 2 2
+      2
+      2 2
       1
+      3 2
+      2
     </universes>
   </hex_lattice>
   <cell id="201" fill="200" region="-1"/>

@@ -2,7 +2,7 @@
 //! supporting homogeneous (`hom`) and explicit pin/lattice heterogeneous (`het`) geometries
 //! across `CMP`, `C1D`, and `Nominal` commissioning presets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 use std::fs;
@@ -94,8 +94,8 @@ impl Default for OpenMcCoreOpts {
             scp_outer_ins: 0.0,
             sac_ins: 0.0,
             particles: 100_000,
-            batches: 150,
-            inactive: 30,
+            batches: 200,
+            inactive: 50,
         }
     }
 }
@@ -153,30 +153,78 @@ fn zai_to_openmc_name(zai: u32) -> Result<String, String> {
     }
 }
 
+fn emit_scanline_row(i_x: &mut i32, i_a: &mut i32, row_len: usize) -> Option<Vec<(i32, i32)>> {
+    let rl_i32 = i32::try_from(row_len).ok()?;
+    let mut row = Vec::with_capacity(row_len);
+    for _ in 0..row_len {
+        row.push((*i_x, *i_a));
+        *i_x += 2;
+        *i_a -= 1;
+    }
+    *i_x -= 2 * rl_i32;
+    *i_a += rl_i32;
+    Some(row)
+}
+
+/// Returns flat-topped `(q, r)` lattice rows in `OpenMC` `HexLattice::fill_lattice_y`
+/// (`<hex_lattice orientation="y">`) XML scanline order: top-to-bottom horizontal rows
+/// where `i_x == q` and `i_a == r`.
+#[must_use]
+pub(crate) fn openmc_hex_lattice_xml_rows(outer_ring: usize) -> Vec<Vec<(i32, i32)>> {
+    let Ok(r_i32) = i32::try_from(outer_ring) else {
+        return Vec::new();
+    };
+    let n_rings = outer_ring + 1;
+    let mut rows = Vec::with_capacity(4 * outer_ring + 1);
+    let mut i_x = 1_i32;
+    let mut i_a = r_i32;
+
+    for k in 0..outer_ring {
+        i_x -= 1;
+        let Some(row) = emit_scanline_row(&mut i_x, &mut i_a, k + 1) else {
+            return rows;
+        };
+        rows.push(row);
+    }
+    for k in 0..(2 * n_rings - 1) {
+        if k % 2 == 0 {
+            i_x -= 1;
+        } else {
+            i_x += 1;
+            i_a -= 1;
+        }
+        let Some(row) = emit_scanline_row(&mut i_x, &mut i_a, n_rings - (k % 2)) else {
+            return rows;
+        };
+        rows.push(row);
+    }
+    for k in 0..outer_ring {
+        i_x += 1;
+        i_a -= 1;
+        let Some(row) = emit_scanline_row(&mut i_x, &mut i_a, outer_ring - k) else {
+            return rows;
+        };
+        rows.push(row);
+    }
+    rows
+}
+
 /// Returns flat-topped `(q, r)` lattice coordinates in `OpenMC` `<hex_lattice orientation="y">`
-/// order: outermost ring `outer_ring` down to `1`, starting from top `(0, +ring)` clockwise,
-/// ending at the central `(0, 0)` hexagon.
+/// XML scanline order (`fill_lattice_y`, `i_x == q` and `i_a == r`).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn openmc_hex_lattice_coords(outer_ring: usize) -> Vec<(i32, i32)> {
-    const DIRS: [(i32, i32); 6] = [(1, -1), (0, -1), (-1, 0), (-1, 1), (0, 1), (1, 0)];
-    let total = 3 * outer_ring * (outer_ring + 1) + 1;
-    let mut out = Vec::with_capacity(total);
-    for ring in (1..=outer_ring).rev() {
-        let Ok(r_i32) = i32::try_from(ring) else {
-            return out;
-        };
-        let mut q = 0_i32;
-        let mut r = r_i32;
-        for (dq, dr) in DIRS {
-            for _ in 0..ring {
-                out.push((q, r));
-                q += dq;
-                r += dr;
-            }
-        }
-    }
-    out.push((0, 0));
-    out
+    openmc_hex_lattice_xml_rows(outer_ring)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn is_hex_ring_corner(q: i32, r: i32, outer_ring: i32) -> bool {
+    outer_ring > 0
+        && ((q == 0 && r.abs() == outer_ring)
+            || (r == 0 && q.abs() == outer_ring)
+            || (q == -r && q.abs() == outer_ring))
 }
 
 fn format_material_xml(
@@ -355,22 +403,22 @@ fn pin_lattice_universes_str(
     corner_u: Option<usize>,
 ) -> String {
     let mut s = String::new();
-    for ring in (1..=n_rings_radial).rev() {
+    let r_i32 = i32::try_from(n_rings_radial).unwrap_or(0);
+    for row in openmc_hex_lattice_xml_rows(n_rings_radial) {
         s.push_str("      ");
-        let n_pos = 6 * ring;
-        for p in 0..n_pos {
+        let n_cols = row.len();
+        for (idx, (q, r)) in row.into_iter().enumerate() {
             let u = match corner_u {
-                Some(cu) if ring == n_rings_radial && p % ring == 0 => cu,
+                Some(cu) if is_hex_ring_corner(q, r, r_i32) => cu,
                 _ => pin_u,
             };
-            if p + 1 < n_pos {
+            if idx + 1 < n_cols {
                 let _ = write!(s, "{u} ");
             } else {
                 let _ = writeln!(s, "{u}");
             }
         }
     }
-    let _ = writeln!(s, "      {pin_u}");
     s
 }
 
@@ -545,6 +593,61 @@ fn stack_universe_for_sa(zone: AssemblyZone, cr_bank: ControlRodBank) -> usize {
     }
 }
 
+fn append_used_stack_universes(
+    xml: &mut String,
+    cid: &mut usize,
+    used: &HashSet<usize>,
+    opts: &OpenMcCoreOpts,
+) {
+    let (ic_fill, oc_fill, rb_fill, scp_fill) = match opts.mode {
+        OpenMcCoreMode::Hom => (
+            "material=\"1\"",
+            "material=\"2\"",
+            "material=\"3\"",
+            "material=\"5\"",
+        ),
+        OpenMcCoreMode::Het => ("fill=\"51\"", "fill=\"52\"", "fill=\"53\"", "fill=\"54\""),
+    };
+
+    for (u, fill) in [(101, ic_fill), (102, oc_fill)] {
+        if used.contains(&u) {
+            push_geom_cell(xml, cid, u, "material=\"11\"", "1 -2");
+            push_geom_cell(xml, cid, u, "material=\"4\"", "2 -3");
+            push_geom_cell(xml, cid, u, fill, "3 -4");
+            push_geom_cell(xml, cid, u, "material=\"4\"", "4 -5");
+            push_geom_cell(xml, cid, u, "material=\"11\"", "5 -6");
+        }
+    }
+    if used.contains(&103) {
+        push_geom_cell(xml, cid, 103, "material=\"11\"", "1 -2");
+        push_geom_cell(xml, cid, 103, rb_fill, "2 -5");
+        push_geom_cell(xml, cid, 103, "material=\"11\"", "5 -6");
+    }
+    if used.contains(&104) {
+        append_rod_stack_cells(xml, cid, 104, opts.scp_inner_ins, 11, scp_fill);
+    }
+    if used.contains(&105) {
+        append_rod_stack_cells(xml, cid, 105, opts.scp_outer_ins, 12, scp_fill);
+    }
+    if used.contains(&106) {
+        let sac_fill = if opts.mode == OpenMcCoreMode::Het {
+            "fill=\"54\""
+        } else {
+            "material=\"7\""
+        };
+        append_rod_stack_cells(xml, cid, 106, opts.sac_ins, 13, sac_fill);
+    }
+    for (u, mat) in [
+        (107, "material=\"8\""),
+        (108, "material=\"9\""),
+        (109, "material=\"10\""),
+    ] {
+        if used.contains(&u) {
+            push_geom_cell(xml, cid, u, mat, "1 -6");
+        }
+    }
+}
+
 fn build_geometry_xml(map: &CoreMap, opts: &OpenMcCoreOpts) -> Result<String, String> {
     let mut xml = String::from("<?xml version=\"1.0\"?>\n<geometry>\n");
     xml.push_str("  <surface id=\"1\" type=\"z-plane\" coeffs=\"0.0\" boundary=\"vacuum\"/>\n");
@@ -554,7 +657,7 @@ fn build_geometry_xml(map: &CoreMap, opts: &OpenMcCoreOpts) -> Result<String, St
     xml.push_str("  <surface id=\"5\" type=\"z-plane\" coeffs=\"180.0\"/>\n");
     xml.push_str("  <surface id=\"6\" type=\"z-plane\" coeffs=\"200.0\" boundary=\"vacuum\"/>\n");
     xml.push_str(
-        "  <surface id=\"10\" type=\"z-cylinder\" coeffs=\"0.0 0.0 315.0\" boundary=\"vacuum\"/>\n",
+        "  <surface id=\"10\" type=\"z-cylinder\" coeffs=\"0.0 0.0 320.0\" boundary=\"vacuum\"/>\n",
     );
 
     let z_cut = |f: f64| 150.0 - 100.0 * f.clamp(0.0, 1.0);
@@ -578,40 +681,13 @@ fn build_geometry_xml(map: &CoreMap, opts: &OpenMcCoreOpts) -> Result<String, St
         append_het_pin_universes(&mut xml);
     }
 
-    let (ic_fill, oc_fill, rb_fill, scp_fill) = match opts.mode {
-        OpenMcCoreMode::Hom => (
-            "material=\"1\"",
-            "material=\"2\"",
-            "material=\"3\"",
-            "material=\"5\"",
-        ),
-        OpenMcCoreMode::Het => ("fill=\"51\"", "fill=\"52\"", "fill=\"53\"", "fill=\"54\""),
-    };
-
+    let used_stacks: HashSet<usize> = map
+        .assemblies
+        .iter()
+        .map(|sa| stack_universe_for_sa(sa.zone, sa.cr_bank))
+        .collect();
     let mut cid = 100_usize;
-    for (u, fill) in [(101, ic_fill), (102, oc_fill)] {
-        push_geom_cell(&mut xml, &mut cid, u, "material=\"11\"", "1 -2");
-        push_geom_cell(&mut xml, &mut cid, u, "material=\"4\"", "2 -3");
-        push_geom_cell(&mut xml, &mut cid, u, fill, "3 -4");
-        push_geom_cell(&mut xml, &mut cid, u, "material=\"4\"", "4 -5");
-        push_geom_cell(&mut xml, &mut cid, u, "material=\"11\"", "5 -6");
-    }
-    push_geom_cell(&mut xml, &mut cid, 103, "material=\"11\"", "1 -2");
-    push_geom_cell(&mut xml, &mut cid, 103, rb_fill, "2 -5");
-    push_geom_cell(&mut xml, &mut cid, 103, "material=\"11\"", "5 -6");
-
-    append_rod_stack_cells(&mut xml, &mut cid, 104, opts.scp_inner_ins, 11, scp_fill);
-    append_rod_stack_cells(&mut xml, &mut cid, 105, opts.scp_outer_ins, 12, scp_fill);
-    let sac_fill = if opts.mode == OpenMcCoreMode::Het {
-        "fill=\"54\""
-    } else {
-        "material=\"7\""
-    };
-    append_rod_stack_cells(&mut xml, &mut cid, 106, opts.sac_ins, 13, sac_fill);
-
-    push_geom_cell(&mut xml, &mut cid, 107, "material=\"8\"", "1 -6");
-    push_geom_cell(&mut xml, &mut cid, 108, "material=\"9\"", "1 -6");
-    push_geom_cell(&mut xml, &mut cid, 109, "material=\"10\"", "1 -6");
+    append_used_stack_universes(&mut xml, &mut cid, &used_stacks, opts);
 
     xml.push_str("  <cell id=\"999\" universe=\"9999\" material=\"void\"/>\n");
     for (sa_idx, sa) in map.assemblies.iter().enumerate() {
@@ -629,37 +705,30 @@ fn build_geometry_xml(map: &CoreMap, opts: &OpenMcCoreOpts) -> Result<String, St
         .iter()
         .map(|sa| ((sa.q, sa.r), sa.index))
         .collect();
-    let lattice_coords = openmc_hex_lattice_coords(map.outer_ring);
-    if lattice_coords.len() != map.assemblies.len() {
+    let rows = openmc_hex_lattice_xml_rows(map.outer_ring);
+    let total_cells: usize = rows.iter().map(Vec::len).sum();
+    if total_cells != map.assemblies.len() {
         return Err(format!(
-            "lattice size mismatch: expected {}, got {}",
-            map.assemblies.len(),
-            lattice_coords.len()
+            "lattice size mismatch: expected {}, got {total_cells}",
+            map.assemblies.len()
         ));
     }
 
     let mut univ_grid = String::new();
-    let mut ring_breaks = Vec::new();
-    for ring in (1..=map.outer_ring).rev() {
-        ring_breaks.push(6 * ring);
-    }
-    ring_breaks.push(1);
-    let mut cursor = 0_usize;
-    for ring_len in ring_breaks {
+    for row in rows {
         univ_grid.push_str("      ");
-        for k in 0..ring_len {
-            let coord = lattice_coords[cursor];
+        let row_len = row.len();
+        for (k, coord) in row.into_iter().enumerate() {
             let sa_idx = coord_to_idx
                 .get(&coord)
                 .copied()
                 .ok_or_else(|| format!("missing core map coordinate {coord:?}"))?;
             let u = 2000 + sa_idx;
-            if k + 1 < ring_len {
+            if k + 1 < row_len {
                 let _ = write!(univ_grid, "{u} ");
             } else {
                 let _ = writeln!(univ_grid, "{u}");
             }
-            cursor += 1;
         }
     }
 
@@ -674,7 +743,7 @@ fn build_geometry_xml(map: &CoreMap, opts: &OpenMcCoreOpts) -> Result<String, St
 
 fn build_settings_xml(opts: &OpenMcCoreOpts) -> String {
     format!(
-        "<?xml version=\"1.0\"?>\n<settings>\n  <run_mode>eigenvalue</run_mode>\n  <batches>{}</batches>\n  <inactive>{}</inactive>\n  <particles>{}</particles>\n  <temperature_method>interpolation</temperature_method>\n  <temperature_tolerance>1000.0</temperature_tolerance>\n  <source>\n    <space type=\"box\">\n      <parameters>-185.0 -185.0 52.0 185.0 185.0 148.0</parameters>\n      <only_fissionable>true</only_fissionable>\n    </space>\n  </source>\n</settings>\n",
+        "<?xml version=\"1.0\"?>\n<settings>\n  <run_mode>eigenvalue</run_mode>\n  <batches>{}</batches>\n  <inactive>{}</inactive>\n  <particles>{}</particles>\n  <temperature_method>interpolation</temperature_method>\n  <temperature_tolerance>1000.0</temperature_tolerance>\n  <source>\n    <space type=\"box\">\n      <parameters>-220.0 -220.0 52.0 220.0 220.0 148.0</parameters>\n      <only_fissionable>true</only_fissionable>\n    </space>\n  </source>\n</settings>\n",
         opts.batches, opts.inactive, opts.particles
     )
 }
@@ -931,20 +1000,156 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    fn assert_matches_fill_lattice_y(univ_tokens: &[usize], map: &CoreMap) {
+        let r_i32 = 17_i32;
+        let n_rings = 18_i32;
+        let mut input_idx = 0_usize;
+        let mut i_x = 1_i32;
+        let mut i_a = r_i32;
+        let check_cell = |ix: i32, ia: i32, u: usize| {
+            let sa_idx = u - 2000;
+            let sa = &map.assemblies[sa_idx];
+            assert_eq!(
+                (sa.q, sa.r),
+                (ix, ia),
+                "mismatch at OpenMC ({ix}, {ia}) vs sa {sa_idx}"
+            );
+        };
+        for k in 0..(n_rings - 1) {
+            i_x -= 1;
+            for _ in 0..=k {
+                check_cell(i_x, i_a, univ_tokens[input_idx]);
+                input_idx += 1;
+                i_x += 2;
+                i_a -= 1;
+            }
+            i_x -= 2 * (k + 1);
+            i_a += k + 1;
+        }
+        for k in 0..(2 * n_rings - 1) {
+            if k % 2 == 0 {
+                i_x -= 1;
+            } else {
+                i_x += 1;
+                i_a -= 1;
+            }
+            let rl = n_rings - (k % 2);
+            for _ in 0..rl {
+                check_cell(i_x, i_a, univ_tokens[input_idx]);
+                input_idx += 1;
+                i_x += 2;
+                i_a -= 1;
+            }
+            i_x -= 2 * rl;
+            i_a += rl;
+        }
+        for k in 0..(n_rings - 1) {
+            i_x += 1;
+            i_a -= 1;
+            let rl = n_rings - 1 - k;
+            for _ in 0..rl {
+                check_cell(i_x, i_a, univ_tokens[input_idx]);
+                input_idx += 1;
+                i_x += 2;
+                i_a -= 1;
+            }
+            i_x -= 2 * rl;
+            i_a += rl;
+        }
+        assert_eq!(input_idx, 919);
+    }
+
+    fn parse_xml_universe_tokens(geom: &str) -> Vec<usize> {
+        let mut tokens = Vec::new();
+        let mut in_univs = false;
+        for line in geom.lines() {
+            let t = line.trim();
+            if t == "<universes>" {
+                in_univs = true;
+            } else if t == "</universes>" {
+                break;
+            } else if in_univs {
+                for tok in t.split_whitespace() {
+                    tokens.push(tok.parse::<usize>().unwrap());
+                }
+            }
+        }
+        tokens
+    }
+
     #[test]
-    fn openmc_hex_lattice_coords_cover_919_unique_assemblies_clockwise() {
-        let coords = openmc_hex_lattice_coords(17);
+    fn openmc_hex_lattice_xml_rows_match_fill_lattice_y_exact() {
+        let rows = openmc_hex_lattice_xml_rows(17);
+        let coords: Vec<(i32, i32)> = rows.iter().flatten().copied().collect();
         assert_eq!(coords.len(), 919);
         let uniq: BTreeSet<(i32, i32)> = coords.iter().copied().collect();
         assert_eq!(uniq.len(), 919);
         assert_eq!(coords[0], (0, 17));
-        assert_eq!(coords[1], (1, 16));
-        assert_eq!(coords[17], (17, 0));
-        assert_eq!(*coords.last().unwrap(), (0, 0));
+        assert_eq!(coords[459], (0, 0));
+        assert_eq!(coords[918], (0, -17));
         for &(q, r) in &coords {
             let ring = q.abs().max(r.abs()).max((q + r).abs());
             assert!(ring <= 17);
         }
+        let mut prev_y2 = i32::MAX;
+        for row in &rows {
+            assert!(!row.is_empty());
+            let row_y2 = 2 * row[0].1 + row[0].0;
+            assert!(
+                row_y2 < prev_y2,
+                "row y2 must decrease: {row_y2} vs {prev_y2}"
+            );
+            prev_y2 = row_y2;
+            for w in row.windows(2) {
+                assert_eq!(2 * w[1].1 + w[1].0, row_y2);
+                assert_eq!(w[1].0 - w[0].0, 2);
+                assert_eq!(w[1].1 - w[0].1, -1);
+            }
+        }
+
+        // Simulate OpenMC v0.15.3 HexLattice::fill_lattice_y on emitted CMP geometry.xml
+        let dir = std::env::temp_dir().join("atome_cli_openmc_fill_lattice_y_test");
+        let _ = fs::remove_dir_all(&dir);
+        let opts = OpenMcCoreOpts {
+            presets: vec![SpxCorePreset::Cmp],
+            mode: OpenMcCoreMode::Hom,
+            ..OpenMcCoreOpts::default()
+        };
+        let dirs = emit_openmc_core_decks(&dir, &opts).unwrap();
+        let geom = fs::read_to_string(dirs[0].join("geometry.xml")).unwrap();
+        let map = load_spx_core_map_for_preset(Some(SpxCorePreset::Cmp))
+            .unwrap()
+            .map;
+
+        let univ_tokens = parse_xml_universe_tokens(&geom);
+        assert_eq!(univ_tokens.len(), 919);
+        assert_matches_fill_lattice_y(&univ_tokens, &map);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_lattice_universes_str_places_corners_in_scanline_order() {
+        let grid = pin_lattice_universes_str(3, 34, Some(29));
+        let coords = openmc_hex_lattice_coords(3);
+        let tokens: Vec<usize> = grid
+            .split_whitespace()
+            .map(|t| t.parse::<usize>().unwrap())
+            .collect();
+        assert_eq!(tokens.len(), 37);
+        assert_eq!(coords.len(), 37);
+        let corners: BTreeSet<(i32, i32)> = [(0, 3), (-3, 3), (3, 0), (-3, 0), (3, -3), (0, -3)]
+            .into_iter()
+            .collect();
+        let mut corner_count = 0_usize;
+        for (coord, &tok) in coords.iter().zip(&tokens) {
+            if corners.contains(coord) {
+                assert_eq!(tok, 29, "expected corner 29 at {coord:?}");
+                corner_count += 1;
+            } else {
+                assert_eq!(tok, 34, "expected pin 34 at {coord:?}");
+            }
+        }
+        assert_eq!(corner_count, 6);
     }
 
     #[test]
@@ -994,6 +1199,74 @@ mod tests {
         assert!(het_geom.contains("<hex_lattice id=\"43\" n_rings=\"6\""));
         assert!(het_geom.contains("<hex_lattice id=\"44\" n_rings=\"4\""));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openmc_geometry_has_unique_root_universe_across_all_presets() {
+        let dir = std::env::temp_dir().join("atome_cli_openmc_root_univ_test");
+        let _ = fs::remove_dir_all(&dir);
+        for (tag, mode) in [("hom", OpenMcCoreMode::Hom), ("het", OpenMcCoreMode::Het)] {
+            let opts = OpenMcCoreOpts {
+                presets: vec![
+                    SpxCorePreset::Cmp,
+                    SpxCorePreset::C1d,
+                    SpxCorePreset::Nominal,
+                ],
+                mode,
+                ..OpenMcCoreOpts::default()
+            };
+            let dirs = emit_openmc_core_decks(&dir.join(tag), &opts).unwrap();
+            let cmp_geom = fs::read_to_string(dirs[0].join("geometry.xml")).unwrap();
+            let nom_geom = fs::read_to_string(dirs[2].join("geometry.xml")).unwrap();
+            assert!(cmp_geom.contains("universe=\"107\""));
+            assert!(!nom_geom.contains("universe=\"107\""));
+
+            for (idx, pdir) in dirs.iter().enumerate() {
+                let geom = fs::read_to_string(pdir.join("geometry.xml")).unwrap();
+                let mut declared = BTreeSet::new();
+                let mut filled = BTreeSet::new();
+                let mut in_univs = false;
+                for line in geom.lines() {
+                    let t = line.trim();
+                    if t == "<universes>" {
+                        in_univs = true;
+                        continue;
+                    }
+                    if t == "</universes>" {
+                        in_univs = false;
+                        continue;
+                    }
+                    if in_univs {
+                        for tok in t.split_whitespace() {
+                            filled.insert(tok.to_owned());
+                        }
+                        continue;
+                    }
+                    if let Some(u) = t
+                        .split("universe=\"")
+                        .nth(1)
+                        .and_then(|s| s.split('"').next())
+                    {
+                        declared.insert(u.to_owned());
+                    }
+                    if let Some(f) = t.split("fill=\"").nth(1).and_then(|s| s.split('"').next()) {
+                        filled.insert(f.to_owned());
+                    }
+                    if let Some(o) = t
+                        .strip_prefix("<outer>")
+                        .and_then(|s| s.strip_suffix("</outer>"))
+                    {
+                        filled.insert(o.to_owned());
+                    }
+                }
+                let orphans: Vec<_> = declared.difference(&filled).collect();
+                assert!(
+                    orphans.is_empty(),
+                    "{tag} preset #{idx} has unused universes (ambiguous OpenMC root): {orphans:?}"
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

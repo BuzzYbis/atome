@@ -16,8 +16,8 @@ Options:
   --t-fuel <K>        Fuel temperature in Kelvin (default: 900.0)
   --t-na <K>          Coolant/structure temperature in Kelvin (default: 720.0)
   --particles <N>     OpenMC particles per batch (default: 100000)
-  --batches <N>       OpenMC total batches (default: 150)
-  --inactive <N>      OpenMC inactive batches (default: 30)
+  --batches <N>       OpenMC total batches (default: 200)
+  --inactive <N>      OpenMC inactive batches (default: 50)
   --out-dir <dir>     Output staging directory (default: export/colab_m10_ce)
   --skip-openmc       Reuse existing statepoint.*.h5 files under <out-dir>/openmc/<preset>/
   --dry-run           Print planned commands without executing
@@ -33,8 +33,8 @@ BACKEND="gpu"
 T_FUEL="900.0"
 T_NA="720.0"
 PARTICLES="100000"
-BATCHES="150"
-INACTIVE="30"
+BATCHES="200"
+INACTIVE="50"
 OUT_DIR=""
 SKIP_OPENMC=0
 DRY_RUN=0
@@ -101,14 +101,6 @@ elif [[ "$(uname -s)" == "Linux" ]]; then
 fi
 
 ATOME_BIN="${ATOME_BIN:-}"
-if [[ -z "${ATOME_BIN}" ]]; then
-  if [[ -n "${CARGO_TARGET_DIR:-}" && -x "${CARGO_TARGET_DIR}/release/atome-cli" ]]; then
-    ATOME_BIN="${CARGO_TARGET_DIR}/release/atome-cli"
-  elif [[ -x "${ROOT_DIR}/service_b/target/release/atome-cli" ]]; then
-    ATOME_BIN="${ROOT_DIR}/service_b/target/release/atome-cli"
-  fi
-fi
-
 if [[ -z "${ATOME_BIN}" ]]; then
   echo "[m10-ce] building atome-cli (${BACKEND})..."
   if [[ "${BACKEND}" == "gpu" ]]; then

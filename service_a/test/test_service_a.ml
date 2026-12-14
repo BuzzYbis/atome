@@ -972,7 +972,32 @@ let test_escape_xs_and_external_decks () =
               | _ -> ())
             [ "materials.xml"; "geometry.xml"; "settings.xml"; "tallies.xml" ];
           (try Unix.rmdir tmp_xml with
-           | _ -> ())))
+           | _ -> ());
+          let ulist =
+            Atome_bundle.External_decks.hex_lattice_universes
+              ~n_rings:3
+              ~univ_id:10
+              ~corner_na_uid:(Some 11)
+              ()
+          in
+          let toks =
+            ulist
+            |> String.split_on_char '\n'
+            |> List.concat_map (String.split_on_char ' ')
+            |> List.filter (fun s -> String.trim s <> "")
+            |> Array.of_list
+          in
+          Alcotest.(check int) "R=3 hex_lattice has 37 tokens" 37 (Array.length toks);
+          Alcotest.(check string) "center (0,0) at index 18" "10" toks.(18);
+          let expected_corners = [ 0; 6; 9; 27; 30; 36 ] in
+          let actual_corners =
+            List.init (Array.length toks) Fun.id
+            |> List.filter (fun i -> toks.(i) = "11")
+          in
+          Alcotest.(check (list int))
+            "6 corners match OpenMC fill_lattice_y scanline indices"
+            expected_corners
+            actual_corners))
 ;;
 
 let write_synthetic_openmc_v182
