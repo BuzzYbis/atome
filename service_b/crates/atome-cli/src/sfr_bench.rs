@@ -907,11 +907,16 @@ pub(crate) struct SpxSolveCtx<'a> {
 type SpxXsKey = (usize, u64, u64, u64);
 
 /// Evaluates the homogenized macroscopic cross sections of one column state.
-fn eval_spx_column_xs(
+///
+/// When `hom_ce` is `true`, zeroes escape cross sections (`sigma_e = 0`) and forces unit
+/// `SPH = 1.0` so results match an idealized assembly-homogenized `OpenMC` model without
+/// pin-scale Bell--Wigner--Dancoff Dancoff/SPH bias.
+fn eval_spx_column_xs_opts(
     ctx: &SpxSolveCtx<'_>,
     provider: &BondarenkoXsProvider<'_>,
     reg: usize,
     (t_eff, t_na, rho_na): (f64, f64, f64),
+    hom_ce: bool,
 ) -> Result<MacroXsField, String> {
     let zais = &ctx.bundle.manifest().nuclide_zais;
     let n_na_pure = if rho_na <= 0.0 {
@@ -932,23 +937,36 @@ fn eval_spx_column_xs(
         };
         temps.push(t);
     }
-    provider
-        .evaluate_cell_macro_xs(reg, zais, &dens, &temps, None)
-        .map_err(|e| format!("eval macro xs: {e:?}"))
+    if hom_ce {
+        let ng = ctx.bundle.manifest().num_groups;
+        let ones = vec![1.0_f64; ng];
+        let zeros = vec![0.0_f64; ng];
+        provider
+            .evaluate_cell_macro_xs_with_escape(
+                reg,
+                zais,
+                &dens,
+                &temps,
+                Some(&ones),
+                Some(&zeros),
+            )
+            .map_err(|e| format!("eval macro xs (hom_ce): {e:?}"))
+    } else {
+        provider
+            .evaluate_cell_macro_xs(reg, zais, &dens, &temps, None)
+            .map_err(|e| format!("eval macro xs: {e:?}"))
+    }
 }
 
-/// Packs the per-cell macroscopic cross sections of one core state.
-///
-/// Columns whose state is bit-identical receive bit-identical cross sections, so each distinct
-/// state is evaluated once: the isothermal solves (configurations, Doppler, Na void, S-curve)
-/// collapse the `14,704` full-core columns to a handful of states. The column-to-state map is
-/// checked against the Creusot-proved `C15` total index map before it is used.
-pub(crate) fn pack_spx_macro_xs(
+/// Packs the per-cell macroscopic cross sections of one core state, optionally forcing pure
+/// homogeneous dilution (`hom_ce = true`: `sigma_e = 0`, `SPH = 1.0`).
+pub(crate) fn pack_spx_macro_xs_opts(
     ctx: &SpxSolveCtx<'_>,
     cell_regions: &[usize],
     t_eff_node: &[f64],
     t_na_node: &[f64],
     rho_na_node: &[f64],
+    hom_ce: bool,
 ) -> Result<MacroXsField, String> {
     let provider = BondarenkoXsProvider::new(ctx.bundle);
     let m = ctx.bundle.manifest();
@@ -994,7 +1012,7 @@ pub(crate) fn pack_spx_macro_xs(
 
     let state_xs_res: Vec<Result<MacroXsField, String>> = states
         .par_iter()
-        .map(|&(reg, state)| eval_spx_column_xs(ctx, &provider, reg, state))
+        .map(|&(reg, state)| eval_spx_column_xs_opts(ctx, &provider, reg, state, hom_ce))
         .collect();
     let mut state_xs = Vec::with_capacity(states.len());
     for r in state_xs_res {
@@ -1010,6 +1028,22 @@ pub(crate) fn pack_spx_macro_xs(
         }
     }
     Ok(xs)
+}
+
+/// Packs the per-cell macroscopic cross sections of one core state.
+///
+/// Columns whose state is bit-identical receive bit-identical cross sections, so each distinct
+/// state is evaluated once: the isothermal solves (configurations, Doppler, Na void, S-curve)
+/// collapse the `14,704` full-core columns to a handful of states. The column-to-state map is
+/// checked against the Creusot-proved `C15` total index map before it is used.
+pub(crate) fn pack_spx_macro_xs(
+    ctx: &SpxSolveCtx<'_>,
+    cell_regions: &[usize],
+    t_eff_node: &[f64],
+    t_na_node: &[f64],
+    rho_na_node: &[f64],
+) -> Result<MacroXsField, String> {
+    pack_spx_macro_xs_opts(ctx, cell_regions, t_eff_node, t_na_node, rho_na_node, false)
 }
 
 /// Phases of the spx-bench solves timed per stage (cross-section packing, operator assembly,
@@ -1060,9 +1094,28 @@ pub(crate) fn solve_spx_eig_state_xs(
     guess: Option<(&FluxVec, f64)>,
     backend: &mut ComputeBackend,
 ) -> Result<(MultiGroupOperator, FluxVec, f64, MacroXsField), String> {
+    solve_spx_eig_state_xs_with_mode(
+        ctx,
+        regions_3d,
+        (t_eff_node, t_na_node, rho_na_node),
+        guess,
+        false,
+        backend,
+    )
+}
+
+/// [`solve_spx_eig_state_xs`] with optional pure homogeneous dilution (`hom_ce = true`).
+pub(crate) fn solve_spx_eig_state_xs_with_mode(
+    ctx: &SpxSolveCtx<'_>,
+    regions_3d: &[usize],
+    (t_eff_node, t_na_node, rho_na_node): (&[f64], &[f64], &[f64]),
+    guess: Option<(&FluxVec, f64)>,
+    hom_ce: bool,
+    backend: &mut ComputeBackend,
+) -> Result<(MultiGroupOperator, FluxVec, f64, MacroXsField), String> {
     SPX_EIG_STATES.fetch_add(1, Ordering::Relaxed);
     let t_xs = Instant::now();
-    let xs = pack_spx_macro_xs(ctx, regions_3d, t_eff_node, t_na_node, rho_na_node)?;
+    let xs = pack_spx_macro_xs_opts(ctx, regions_3d, t_eff_node, t_na_node, rho_na_node, hom_ce)?;
     spx_phase_add(0, t_xs);
     let t_asm = Instant::now();
     let op = MultiGroupOperator::assemble_with_pattern(

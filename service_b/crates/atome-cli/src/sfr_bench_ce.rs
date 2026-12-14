@@ -26,7 +26,7 @@ use crate::backend::ComputeBackend;
 use crate::precision::{SimPrecision, parse_precision_flag};
 use crate::sfr_bench::{
     SpxSolveCtx, build_builtin_spx_v15_bundle, build_spx_hex_z_mesh, load_spx_core_map_for_preset,
-    resolve_spx_region_indices, solve_spx_eig_state, solve_spx_eig_state_xs, spx_regions_3d,
+    resolve_spx_region_indices, solve_spx_eig_state_xs_with_mode, spx_regions_3d,
 };
 
 /// Options for running [`run_spx_ce_bench_with_backend`].
@@ -46,6 +46,8 @@ pub(crate) struct SpxCeBenchOpts {
     pub openmc_dir: Option<PathBuf>,
     /// Whether to perform continuous partial-rod critical `SCP` insertion search per preset.
     pub critical_search: bool,
+    /// Force homogeneous zero escape XS (`sigma_e = 0`) and unit `SPH = 1.0` (for `--mode hom` CE).
+    pub hom_ce: bool,
 }
 
 impl Default for SpxCeBenchOpts {
@@ -62,6 +64,7 @@ impl Default for SpxCeBenchOpts {
             t_na_k: 720.0,
             openmc_dir: None,
             critical_search: true,
+            hom_ce: false,
         }
     }
 }
@@ -144,6 +147,8 @@ pub(crate) struct SpxCeBenchSummary {
     pub drho_c1d_to_cmp_pcm: f64,
     /// `CMP -> Nominal` reactivity swing `[pcm]` if both presets ran (`NaN` otherwise).
     pub drho_cmp_to_nominal_pcm: f64,
+    /// Active XS evaluation mode label (`hom_ce` or `bundle_het`).
+    pub xs_mode: String,
     /// Total wall time `[s]`.
     pub wall_time_s: f64,
 }
@@ -570,47 +575,46 @@ fn solve_preset_rods_and_crit(
     let t_n_vec = vec![opts.t_na_k; n_cols];
     let rho_vec = vec![rho_na; n_cols];
 
-    let (op_aro, phi_aro, k_aro, xs_aro) = solve_spx_eig_state_xs(
+    let (op_aro, phi_aro, k_aro, xs_aro) = solve_spx_eig_state_xs_with_mode(
         ctx,
         &regs_aro,
         (&t_f_vec, &t_n_vec, &rho_vec),
         None,
+        opts.hom_ce,
         backend,
     )?;
     let sa_w = compute_sa_fission_power(&op_aro, &phi_aro, ctx.mesh, map.assemblies.len())?;
 
-    let (_, phi_ari, k_ari, xs_ari) = solve_spx_eig_state_xs(
+    let (_, phi_ari, k_ari, xs_ari) = solve_spx_eig_state_xs_with_mode(
         ctx,
         &regs_ari,
         (&t_f_vec, &t_n_vec, &rho_vec),
         Some((&phi_aro, k_aro)),
+        opts.hom_ce,
         backend,
     )?;
-    let (_, _, k_in6) = solve_spx_eig_state(
+    let (_, _, k_in6, _) = solve_spx_eig_state_xs_with_mode(
         ctx,
         &regs_in6,
-        &t_f_vec,
-        &t_n_vec,
-        &rho_vec,
+        (&t_f_vec, &t_n_vec, &rho_vec),
         Some((&phi_aro, k_aro)),
+        opts.hom_ce,
         backend,
     )?;
-    let (_, _, k_out15) = solve_spx_eig_state(
+    let (_, _, k_out15, _) = solve_spx_eig_state_xs_with_mode(
         ctx,
         &regs_out15,
-        &t_f_vec,
-        &t_n_vec,
-        &rho_vec,
+        (&t_f_vec, &t_n_vec, &rho_vec),
         Some((&phi_ari, k_ari)),
+        opts.hom_ce,
         backend,
     )?;
-    let (_, _, k_sac3) = solve_spx_eig_state(
+    let (_, _, k_sac3, _) = solve_spx_eig_state_xs_with_mode(
         ctx,
         &regs_sac3,
-        &t_f_vec,
-        &t_n_vec,
-        &rho_vec,
+        (&t_f_vec, &t_n_vec, &rho_vec),
         Some((&phi_aro, k_aro)),
+        opts.hom_ce,
         backend,
     )?;
 
@@ -810,8 +814,11 @@ fn write_ce_summary_files(out_dir: &Path, summary: &SpxCeBenchSummary) -> Result
         .map_err(|e| format!("write spx_ce_cross_presets.csv: {e}"))?;
     let _ = writeln!(
         report,
-        "Cross-preset: C1D->CMP={:.1} pcm | CMP->Nominal={:.1} pcm | total={:.1}s",
-        summary.drho_c1d_to_cmp_pcm, summary.drho_cmp_to_nominal_pcm, summary.wall_time_s
+        "Cross-preset: C1D->CMP={:.1} pcm | CMP->Nominal={:.1} pcm | xs_mode={} | total={:.1}s",
+        summary.drho_c1d_to_cmp_pcm,
+        summary.drho_cmp_to_nominal_pcm,
+        summary.xs_mode,
+        summary.wall_time_s
     );
     fs::write(out_dir.join("spx_ce_report.txt"), report)
         .map_err(|e| format!("write spx_ce_report.txt: {e}"))?;
@@ -864,13 +871,18 @@ pub(crate) fn run_spx_ce_bench_with_backend(
         presets: results,
         drho_c1d_to_cmp_pcm,
         drho_cmp_to_nominal_pcm,
+        xs_mode: if opts.hom_ce {
+            "hom_ce".to_string()
+        } else {
+            "bundle_het".to_string()
+        },
         wall_time_s: t_total.elapsed().as_secs_f64(),
     };
     write_ce_summary_files(out_dir, &summary)?;
     Ok(summary)
 }
 
-const SPX_CE_USAGE: &str = "usage: atome-cli spx-ce-bench <out_dir> [--presets cmp,c1d,nominal|all] [--bundle <dir>] [--openmc-dir <dir>] [--precision fast|standard|fine|ultra|extreme] [--t-fuel <K>] [--t-na <K>] [--no-crit] [--backend cpu|gpu] [--device N] [--ptx-cache <dir>]";
+const SPX_CE_USAGE: &str = "usage: atome-cli spx-ce-bench <out_dir> [--presets cmp,c1d,nominal|all] [--bundle <dir>] [--openmc-dir <dir>] [--precision fast|standard|fine|ultra|extreme] [--t-fuel <K>] [--t-na <K>] [--hom-ce] [--no-crit] [--backend cpu|gpu] [--device N] [--ptx-cache <dir>]";
 
 fn parse_spx_ce_args(
     args: &[String],
@@ -899,6 +911,11 @@ fn parse_spx_ce_args(
         let flag = args[j].as_str();
         if flag == "--no-crit" {
             opts.critical_search = false;
+            k += 1;
+            continue;
+        }
+        if flag == "--hom-ce" {
+            opts.hom_ce = true;
             k += 1;
             continue;
         }
@@ -1065,6 +1082,56 @@ mod tests {
         assert!(dir.join("spx_ce_summary.csv").is_file());
         assert!(dir.join("spx_ce_cross_presets.csv").is_file());
         assert!(dir.join("spx_ce_report.txt").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_spx_ce_args_accepts_hom_ce_flag() {
+        let base_args: Vec<String> = ["atome-cli", "spx-ce-bench", "out_dir"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let (_, opts_default, _, _, _) = parse_spx_ce_args(&base_args).unwrap();
+        assert!(!opts_default.hom_ce);
+
+        let hom_args: Vec<String> = [
+            "atome-cli",
+            "spx-ce-bench",
+            "out_dir",
+            "--presets",
+            "cmp",
+            "--hom-ce",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let (_, opts_hom, _, _, _) = parse_spx_ce_args(&hom_args).unwrap();
+        assert!(opts_hom.hom_ce);
+    }
+
+    #[test]
+    fn spx_ce_bench_hom_ce_zeroes_escape_xs_and_runs_cleanly() {
+        let dir = std::env::temp_dir().join("atome_cli_spx_ce_hom_flag_test");
+        let _ = fs::remove_dir_all(&dir);
+        let mut backend = ComputeBackend::Cpu;
+        let opts_het = SpxCeBenchOpts {
+            presets: vec![SpxCorePreset::Cmp],
+            precision: SimPrecision::fast(),
+            hom_ce: false,
+            ..SpxCeBenchOpts::default()
+        };
+        let opts_hom = SpxCeBenchOpts {
+            presets: vec![SpxCorePreset::Cmp],
+            precision: SimPrecision::fast(),
+            hom_ce: true,
+            ..SpxCeBenchOpts::default()
+        };
+        let s_het = run_spx_ce_bench_with_backend(&dir.join("het"), &opts_het, &mut backend).unwrap();
+        let s_hom = run_spx_ce_bench_with_backend(&dir.join("hom"), &opts_hom, &mut backend).unwrap();
+        assert!(s_het.presets[0].k_aro.is_finite() && s_het.presets[0].k_aro > 0.0);
+        assert!(s_hom.presets[0].k_aro.is_finite() && s_hom.presets[0].k_aro > 0.0);
+        let rep = fs::read_to_string(dir.join("hom").join("spx_ce_report.txt")).unwrap();
+        assert!(rep.contains("xs_mode=hom_ce"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

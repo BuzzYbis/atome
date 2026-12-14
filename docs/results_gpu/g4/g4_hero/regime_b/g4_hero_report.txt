@@ -1,0 +1,8 @@
+Atome M8c G4-Hero Simulation Report
+regime: regime_b
+mesh: Tri(1)x20L (110280 cells x 33 groups)
+backend: gpu | th_tier: tier1_parallel
+replicas: 59 (failed: 0) | lanes: 59 | batches: 1
+vram: total=94.97 GiB | before=89.28 GiB | during=89.28 GiB | after=89.28 GiB | peak=89.28 GiB (95.86 GB) | th_chunk_cores=0
+physics: nominal k_hot=1.095923 (k_std=813.7 pcm) | nominal T_fuel,peak=2873.5 K | T_f95=3026.0 K
+timing: wall=202.20 s (neutronics=185.92 s, th=3.09 s) | picard_iters_total=3 | parity_abs_dk=6.362024e-9 | strict_g4=true

@@ -10,7 +10,7 @@
   metadata-line: [ATOME-BENCH-01 (v1.2) · Multi-Architecture Performance, Oracle Parity & 5-Tier Precision Pareto (`make docs-bench`)],
   authors: ("BuzzY_",),
   abstract: [
-    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision-vs-speed scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) slots of `scripts/colab`: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (RTX PRO 6000, `sm_120`, `96 GB GDDR7`, FP64 at 1:64 of the FP32 rate, partly offset by narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`), which has not run yet: its columns read _Pending_. The `t4` slot (`sm_75`) only validates and has no column. Cross-GPU tables auto-populate from `docs/results_gpu/{l4,a100,g4,h100}/`, whose slots ran different code versions (Section 1), while Section 5 presents the complete 5-tier Pareto analysis (`fast` $arrow.r$ `standard` $arrow.r$ `fine` $arrow.r$ `ultra` $arrow.r$ `extreme`) on G4 Blackwell across all `14` stages (`M0`--`M8c`) from `docs/results_gpu/g4_tiers/`, quantifying wall-clock speedups alongside discretization accuracy gains relative to `extreme`. Authoritative physics derivations and primary `M0`--`M8c` verification results live in `ATOME-REPORT-01` (`main_results.pdf`), and novice schematic walkthroughs live in `ATOME-GUIDE-01` (`main_guide.pdf`).
+    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision-vs-speed scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) slots of `scripts/colab`: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (RTX PRO 6000, `sm_120`, `96 GB GDDR7`, FP64 at 1:64 of the FP32 rate, partly offset by narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`), which has not run yet: its columns read _Pending_. The `t4` slot (`sm_75`) only validates and has no column. Cross-GPU tables auto-populate from `docs/results_gpu/{l4,a100,g4,h100}/`, whose slots ran different code versions (Section 1), Section 5 presents the complete 5-tier Pareto analysis (`fast` $arrow.r$ `standard` $arrow.r$ `fine` $arrow.r$ `ultra` $arrow.r$ `extreme`) on G4 Blackwell across all `14` stages (`M0`--`M8c`) from `docs/results_gpu/g4_tiers/`, quantifying wall-clock speedups alongside discretization accuracy gains relative to `extreme`, and Section 6 documents G4-exclusive `> 80 GiB` VRAM (`89.28 GiB` / `95.86 GB`) multi-lane `22`-nuclide `JEFF-3.3` BEPU scaling across Regime A (`32`-lane Tier 2b GPU TH) and Regime B (`59`-lane single-launch SP3). Authoritative physics derivations and primary `M0`--`M8c` verification results live in `ATOME-REPORT-01` (`main_results.pdf`), and novice schematic walkthroughs live in `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -57,6 +57,11 @@
 #let a100-suite = csv("results_gpu/a100/m0_m8_suite.csv")
 #let g4-suite = csv("results_gpu/g4/m0_m8_suite.csv")
 #let h100-suite = csv("results_gpu/h100/m0_m8_suite.csv")
+#let hero-a-tel = csv("results_gpu/g4/g4_hero/regime_a/g4_hero_telemetry.csv").at(1)
+#let hero-b-tel = csv("results_gpu/g4/g4_hero/regime_b/g4_hero_telemetry.csv").at(1)
+#let hero-a-par = csv("results_gpu/g4/g4_hero/regime_a/parity_check.csv").at(1)
+#let hero-b-par = csv("results_gpu/g4/g4_hero/regime_b/parity_check.csv").at(1)
+#let jeff33-summary = csv("results_gpu/g4/m8c_jeff33/m8c_summary.csv").at(1)
 
 #let has-full-suite(suite-rows) = {
   let ok = false
@@ -874,6 +879,49 @@ The `M8c` stages are not part of that convergence study. From `standard` up they
   - *`ultra` (#sci(suite-total-s(g4t-suite.at("ultra")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("ultra").at("solver_wall_s"), sig: 3) s `M8b`) --- Production V&V Sweet Spot:* `Tri(2) × 40L` + `48+16` pin shells reaches $#sci(dr-ultra, sig: 3, plus: true) thin "pcm"$ on `Conf1`, $#sci(dt-ultra-f, sig: 2, plus: true) thin "K"$ on Tier 2b fuel peak ($#sci(dt-ultra-ci, sig: 2, plus: true) thin "K"$ on inner clad, $#sci(dt-ultra-na, sig: 2, plus: true) thin "K"$ on Na outlet), `<=` #sci(g4t-tr.at("ultra").at(5), sig: 1)% `PCQM` transient error, and an `M4` beginning-of-cycle breeding ratio within $#sci(calc.abs(float(g4t-dep-br.at("ultra").at(4)) - float(g4t-dep-br.at("extreme").at(4))), sig: 2)$ of `extreme`, at $#sci(ext-m08b-s / suite-m0-m8b-s(g4t-suite.at("ultra")), sig: 2) times$ lower deterministic `M0`--`M8b` wall time ($#sci(ext-suite-s / suite-total-s(g4t-suite.at("ultra")), sig: 2) times$ lower `14`-stage time) than `extreme`.
   - *`extreme` (#sci(suite-total-s(g4t-suite.at("extreme")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("extreme").at("solver_wall_s"), sig: 3) s `M8b`):* Reference tier of every $Delta$ above (`Tri(2) × 60L` `1,323,360` cells, `200 × 200 × 360` depletion, `4,800`-step BDF-2), still achieving up to $#sci(max-cpu-g4-ratio, sig: 3) times$ speedup over `M2 CPU (extreme)` across shared stages.
 ])
+
+= G4-Exclusive >80 GiB VRAM Multi-Lane Scaling (96 GB Blackwell)
+
+With `94.97 GiB` (`101.97 GB`) GDDR7 VRAM, Colab G4 (`NVIDIA RTX PRO 6000 Blackwell`, `sm_120`) clears two `59`-replica `22`-nuclide `JEFF-3.3` `33G` coupled BEPU workloads at `89.28 GiB` (`95.86 GB`, `94.0%` utilization, `strict_g4 = true`) that strictly exceed the `80 GB` hardware ceiling of `A100` (`sm_80`) and `H100` (`sm_90`), without host swapping (@tab:g4-hero-scaling):
+
+- *Single-Pass 59-Replica Launch (Regime B):* Packing all `59` coupled `Tri(1) × 20L × 33G` replicas (`110,280 × 33G × 2` moments = `429.4M` live SP3 unknowns) into `1` concurrent launch completes in #sci(hero-b-tel.at(18), sig: 4) s (#sci(str(float(hero-b-tel.at(18)) / 59.0), sig: 3) s/replica; `185.9 s` neutronics, `3.09 s` Tier 1 TH, $|Delta k| = #sci(hero-b-par.at(4), sig: 3)$).
+- *Full `237,318`-Subchannel Tier 2b BEPU (Regime A):* Scaling up to `Tri(1) × 40L × 33G` (`220,560` SP3 cells/replica across `32` concurrent lanes $times$ `2` batches) paired with `11`-core/chunk GPU Tier 2b wire-wrapped subchannel TH (`237,318` subchannels & `117,493` pins per replica) finishes in #sci(hero-a-tel.at(18), sig: 4) s (#sci(str(float(hero-a-tel.at(18)) / 59.0), sig: 3) s/replica; only `1.19x` the Tier 1 `JEFF-3.3` baseline wall time of #sci(jeff33-summary.at(3), sig: 4) s despite resolving every subchannel across all `59` replicas, with $|Delta k| = #sci(hero-a-par.at(4), sig: 3)$).
+
+#figure(
+  block[
+    #set text(size: 7.3pt)
+    #set table(inset: (x: 3.1pt, y: 3.3pt))
+    #table(
+      columns: (1.35fr, 0.90fr, 0.62fr, 0.92fr, 0.92fr, 0.58fr, 0.72fr),
+      align: (left, left, right, right, right, right, right),
+      table.header(
+        [*Configuration (`59` Replicas, `JEFF-3.3`)*], [*Mesh*], [*Lanes $times$ B*], [*Peak VRAM*], [*Neut. / TH / Total (s)*], [*s/rep*], [*$|Delta k|$ (pcm)*],
+      ),
+      [`M8c JEFF-3.3` (Tier 1 baseline)],
+      [`Tri(1) × 40L × 33G`],
+      [`Tier 1`],
+      [—],
+      [— / — / #sci(jeff33-summary.at(3), sig: 4)],
+      [#sci(str(float(jeff33-summary.at(3)) / 59.0), sig: 3)],
+      [—],
+      [`G4 Hero Regime A` (`Tier 2b` GPU TH)],
+      [`Tri(1) × 40L × 33G`],
+      [#hero-a-tel.at(6) $times$ #hero-a-tel.at(7)],
+      [#sci(hero-a-tel.at(14), sig: 4) GiB (#sci(hero-a-tel.at(15), sig: 4) GB)],
+      [#sci(hero-a-tel.at(19), sig: 4) / #sci(hero-a-tel.at(20), sig: 4) / #sci(hero-a-tel.at(18), sig: 4)],
+      [#sci(str(float(hero-a-tel.at(18)) / 59.0), sig: 3)],
+      [#sci(hero-a-par.at(5), sig: 3)],
+      [`G4 Hero Regime B` (`Single-Launch`)],
+      [`Tri(1) × 20L × 33G`],
+      [#hero-b-tel.at(6) $times$ #hero-b-tel.at(7)],
+      [#sci(hero-b-tel.at(14), sig: 4) GiB (#sci(hero-b-tel.at(15), sig: 4) GB)],
+      [#sci(hero-b-tel.at(19), sig: 4) / #sci(hero-b-tel.at(20), sig: 3) / #sci(hero-b-tel.at(18), sig: 4)],
+      [#sci(str(float(hero-b-tel.at(18)) / 59.0), sig: 3)],
+      [#sci(hero-b-par.at(5), sig: 3)],
+    )
+  ],
+  caption: [G4-exclusive `> 80 GiB` VRAM multi-lane scaling (`docs/results_gpu/g4/g4_hero/`) vs. the standard-lane `M8c JEFF-3.3` Tier 1 baseline on `NVIDIA RTX PRO 6000 Blackwell` (`94.97 GiB` GDDR7). Note: when `--regime both` runs sequentially, Regime B inherits the `89.28 GiB` CUDA memory-pool high-water mark from Regime A.],
+) <tab:g4-hero-scaling>
 
 = Live Tier 2b GPU Benchmark Visualizations
 

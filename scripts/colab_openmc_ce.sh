@@ -115,17 +115,18 @@ fi
 BUNDLE_ARGS=()
 [[ -n "${BUNDLE_DIR}" ]] && BUNDLE_ARGS=(--bundle "${BUNDLE_DIR}")
 
-run_cmd mkdir -p "${OPENMC_DECK_DIR}" "${CE_OUT_DIR}"
-run_cmd "${ATOME_BIN}" emit-openmc-core "${OPENMC_DECK_DIR}" \
-  --preset "${PRESETS}" --mode "${MODE}" \
-  --t-fuel "${T_FUEL}" --t-na "${T_NA}" \
-  --particles "${PARTICLES}" --batches "${BATCHES}" --inactive "${INACTIVE}" \
-  ${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"}
-
 PRESET_LIST="${PRESETS}"
 [[ "${PRESETS}" == "all" ]] && PRESET_LIST="cmp,c1d,nominal"
 
+run_cmd mkdir -p "${OPENMC_DECK_DIR}" "${CE_OUT_DIR}"
+
 if [[ "${SKIP_OPENMC}" -eq 0 ]]; then
+  run_cmd "${ATOME_BIN}" emit-openmc-core "${OPENMC_DECK_DIR}" \
+    --preset "${PRESETS}" --mode "${MODE}" \
+    --t-fuel "${T_FUEL}" --t-na "${T_NA}" \
+    --particles "${PARTICLES}" --batches "${BATCHES}" --inactive "${INACTIVE}" \
+    ${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"}
+
   if [[ "${DRY_RUN}" -eq 0 ]]; then
     command -v "${OPENMC_BIN}" >/dev/null 2>&1 || {
       echo "error: openmc binary not found at '${OPENMC_BIN}'; run colab_jeff33_pipeline.sh first or pass --skip-openmc" >&2
@@ -155,11 +156,14 @@ if [[ "${BACKEND}" == "gpu" ]]; then
   PTX_DIR="${ATOME_PTX_CACHE_DIR:-${HOME}/.cache/atome/ptx_cache}"
   BACKEND_ARGS+=(--ptx-cache "${PTX_DIR}")
 fi
+CE_MODE_ARGS=()
+[[ "${MODE}" == "hom" ]] && CE_MODE_ARGS=(--hom-ce)
 
 run_cmd "${ATOME_BIN}" spx-ce-bench "${CE_OUT_DIR}" \
   --presets "${PRESET_LIST}" --precision "${PRECISION}" \
   --t-fuel "${T_FUEL}" --t-na "${T_NA}" \
   --openmc-dir "${OPENMC_DECK_DIR}" \
+  ${CE_MODE_ARGS[@]+"${CE_MODE_ARGS[@]}"} \
   ${BACKEND_ARGS[@]+"${BACKEND_ARGS[@]}"} \
   ${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"}
 

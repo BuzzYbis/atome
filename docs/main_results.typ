@@ -10,7 +10,7 @@
   metadata-line: [ATOME-REPORT-01 (v2.0) · Multiphysics Simulation Results Monograph (`docs/results/` & `docs/results_gpu/`)],
   authors: ("BuzzY_",),
   abstract: [
-    This monograph presents a unified, machine-verified multiphysics simulation study of large MOX-fueled Sodium-Cooled Fast Reactors (SFRs) typified by the $3.0 thin "GW"_"th"$ 919-assembly Superphénix core, executed on the pure-Rust and CUDA (`--features cuda`) *Atome* computational platform (`250` Creusot deductive proof files in `atome-kernel` and `86` Kani bounded model-checking harnesses across the solver workspace). Organized along the physical modeling hierarchy rather than software development phases, Chapters 1--9 establish: (1) formal assurance and hardware provenance across `Extreme`-precision Apple M2 CPU and NVIDIA GPU runs; (2) fixed-source 3D Hex-Z (`Tri(14) × 200`, `1,646,400` cells) and `RZ` (`250 × 500`) #SP3 transport, exact discrete adjoint criticality ($k_"tol" = 1.0 times 10^(-14)$), Level 2 Trigonal-$Z$ Nodal #SP3 convergence, and `1G`/`2G` `odCMFD` acceleration; (3) canonical 919-assembly Superphénix start-up neutronics (`Tri(2) × 60`, `1,323,360` cells), `117,493`-pin power reconstruction, 4-zone MOX / 3-zone radial blanket orificing, and continuous partial-rod cusping elimination; (4) `120-EFPD` MOX + blanket depletion and comparative `365-EFPD` OECD/NEA Oxide, Carbide, and Metallic fuel cycles; (5) multi-scale liquid-sodium thermal-hydraulics spanning 48-ring radial `TDMA` equilibrium, Cheng--Todreas `546`-subchannel wire-wrap mixing, and whole-core GPU-accelerated `117,493`-pin / `237,318`-subchannel coupling; (6) stationary `KGH` reactivity balances, $+1.15 thin #beff$ super-prompt-critical rod-ejection kinetics (`PCQM` `Radau IIA` vs. `4,800`-step `Direct BDF-2`), and multi-second Phénix above-core load-pad (`ACLP`) excursions; (7) warp-batched 33-group `SCP` S-curves, 59-replica Wilks `95/95` coupled steady-state and `CRW`/`ULOF` transient Best-Estimate Plus Uncertainty (`BEPU`) safety envelopes, and live 22-nuclide 33-group `JEFF-3.3` (`NJOY2016.80` `ERRORR` + `OpenMC 0.15.3` pin recon & volume-weighted `SPH`) G4 `Extreme` BEPU ($sigma(k) = 813 thin "pcm"$, $sigma(rho) = 679 thin "pcm"$ vs. `COMAC-V2` $plus.minus 756 thin "pcm"$); (8) Tier 3 `Extreme` `33G` `JEFF-3.3` local explicit pin-mesh neutronics cutouts (`Tri(1) × 40L × 33G`: `300,520` and `292,120` 3D cells across `1,657`- and `1,471`-pin conformally tessellated 7-SA clusters around `SCP` and `DIMEP` heterogeneities coupled directly to subchannel TH); and (9) cross-architecture GPU vs. FP64 CPU-oracle equivalence. Quantitative results in Chapters 2--6 employ built-in 1-, 2-, and 33-group fast-reactor cross sections, while Chapters 7 and 8 feature our live `22`-nuclide Schema `2.0.0` `JEFF-3.3` + `OpenMC` pin-reconstruction & volume-weighted `SPH` equivalence GPU campaigns on `G4-CUDA`. Cross-hardware performance scaling and 5-tier GPU precision-Pareto studies appear in `ATOME-BENCH-01` (`main_benchmarks.pdf`), while pedagogical schematics appear in `ATOME-GUIDE-01` (`main_guide.pdf`).
+    This monograph presents a unified, machine-verified multiphysics simulation study of large MOX-fueled Sodium-Cooled Fast Reactors (SFRs) typified by the $3.0 thin "GW"_"th"$ 919-assembly Superphénix core, executed on the pure-Rust and CUDA (`--features cuda`) *Atome* computational platform (`250` Creusot deductive proof files in `atome-kernel` and `86` Kani bounded model-checking harnesses across the solver workspace). Organized along the physical modeling hierarchy rather than software development phases, Chapters 1--9 establish: (1) formal assurance and hardware provenance across `Extreme`-precision Apple M2 CPU and NVIDIA GPU runs; (2) fixed-source 3D Hex-Z (`Tri(14) × 200`, `1,646,400` cells) and `RZ` (`250 × 500`) #SP3 transport, exact discrete adjoint criticality ($k_"tol" = 1.0 times 10^(-14)$), Level 2 Trigonal-$Z$ Nodal #SP3 convergence, and `1G`/`2G` `odCMFD` acceleration; (3) canonical 919-assembly Superphénix start-up neutronics (`Tri(2) × 60`, `1,323,360` cells), `117,493`-pin power reconstruction, 4-zone MOX / 3-zone radial blanket orificing, and continuous partial-rod cusping elimination; (4) `120-EFPD` MOX + blanket depletion and comparative `365-EFPD` OECD/NEA Oxide, Carbide, and Metallic fuel cycles; (5) multi-scale liquid-sodium thermal-hydraulics spanning 48-ring radial `TDMA` equilibrium, Cheng--Todreas `546`-subchannel wire-wrap mixing, and whole-core GPU-accelerated `117,493`-pin / `237,318`-subchannel coupling; (6) stationary `KGH` reactivity balances, $+1.15 thin #beff$ super-prompt-critical rod-ejection kinetics (`PCQM` `Radau IIA` vs. `4,800`-step `Direct BDF-2`), and multi-second Phénix above-core load-pad (`ACLP`) excursions; (7) warp-batched 33-group `SCP` S-curves, 59-replica Wilks `95/95` coupled steady-state and `CRW`/`ULOF` transient Best-Estimate Plus Uncertainty (`BEPU`) safety envelopes, live 22-nuclide 33-group `JEFF-3.3` (`NJOY2016.80` `ERRORR` + `OpenMC 0.15.3` pin recon & volume-weighted `SPH`) G4 `Extreme` BEPU ($sigma(k) = 813 thin "pcm"$, $sigma(rho) = 679 thin "pcm"$ vs. `COMAC-V2` $plus.minus 756 thin "pcm"$), and G4-exclusive `> 80 GiB` VRAM (`89.28 GiB` / `95.86 GB`) `22`-nuclide `JEFF-3.3` Tier 2b (`237,318`-subchannel / `117,493`-pin) 59-replica BEPU (`550.0 s`) and single-launch 59-lane BEPU (`202.2 s`); (8) Tier 3 `Extreme` `33G` `JEFF-3.3` local explicit pin-mesh neutronics cutouts (`Tri(1) × 40L × 33G`: `300,520` and `292,120` 3D cells across `1,657`- and `1,471`-pin conformally tessellated 7-SA clusters around `SCP` and `DIMEP` heterogeneities coupled directly to subchannel TH); and (9) cross-architecture GPU vs. FP64 CPU-oracle equivalence. Quantitative results in Chapters 2--6 employ built-in 1-, 2-, and 33-group fast-reactor cross sections, while Chapters 7 and 8 feature our live `22`-nuclide Schema `2.0.0` `JEFF-3.3` + `OpenMC` pin-reconstruction & volume-weighted `SPH` equivalence GPU campaigns on `G4-CUDA`. Cross-hardware performance scaling and 5-tier GPU precision-Pareto studies appear in `ATOME-BENCH-01` (`main_benchmarks.pdf`), while pedagogical schematics appear in `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -279,6 +279,43 @@
     "N/A",
   ),
 )
+#let hero-a-tel = csv("results_gpu/g4/g4_hero/regime_a/g4_hero_telemetry.csv").at(1)
+#let hero-b-tel = csv("results_gpu/g4/g4_hero/regime_b/g4_hero_telemetry.csv").at(1)
+#let hero-a-par = csv("results_gpu/g4/g4_hero/regime_a/parity_check.csv").at(1)
+#let hero-b-par = csv("results_gpu/g4/g4_hero/regime_b/parity_check.csv").at(1)
+#let hero-a-rows = csv("results_gpu/g4/g4_hero/regime_a/summary.csv")
+#let hero-b-rows = csv("results_gpu/g4/g4_hero/regime_b/summary.csv")
+#let hero-a-nom = csv("results_gpu/g4/g4_hero/regime_a/nominal.csv").at(1)
+#let hero-b-nom = csv("results_gpu/g4/g4_hero/regime_b/nominal.csv").at(1)
+#let hero-a-vram-mib = str(float(hero-a-tel.at(14)) * 1024.0)
+#let hero-b-vram-mib = str(float(hero-b-tel.at(14)) * 1024.0)
+#let synth-hero-meta(stage-name, tel, vram-mib) = (
+  gpu-hdr20,
+  (
+    stage-name,
+    g4-slot-meta.at(1),
+    g4-slot-meta.at(2),
+    g4-slot-meta.at(3),
+    g4-slot-meta.at(4),
+    g4-slot-meta.at(5),
+    "CUDA (NVIDIA RTX PRO 6000 Blackwell Server Edition sm_120)",
+    "release",
+    str(float(tel.at(18)) * 1000.0),
+    g4-slot-meta.at(9),
+    g4-slot-meta.at(10),
+    g4-slot-meta.at(11),
+    g4-slot-meta.at(12),
+    vram-mib,
+    "N/A",
+    "N/A",
+    "N/A",
+    "N/A",
+    "N/A",
+    "N/A",
+  ),
+)
+#let hero-a-meta-rows = synth-hero-meta("m8c_g4_hero_regime_a", hero-a-tel, hero-a-vram-mib)
+#let hero-b-meta-rows = synth-hero-meta("m8c_g4_hero_regime_b", hero-b-tel, hero-b-vram-mib)
 
 #let has-output-row(rows, key) = {
   let found = false
@@ -295,6 +332,15 @@
   }
   out
 }
+
+#let hero-a-k-row = find-output-row(hero-a-rows, "k_hot")
+#let hero-b-k-row = find-output-row(hero-b-rows, "k_hot")
+#let hero-a-k-nom = float(hero-a-nom.at(0))
+#let hero-b-k-nom = float(hero-b-nom.at(0))
+#let hero-a-sigma-k-pcm = float(hero-a-k-row.at(4)) * 1.0e5
+#let hero-b-sigma-k-pcm = float(hero-b-k-row.at(4)) * 1.0e5
+#let hero-a-sigma-rho-pcm = hero-a-sigma-k-pcm / (hero-a-k-nom * hero-a-k-nom)
+#let hero-b-sigma-rho-pcm = hero-b-sigma-k-pcm / (hero-b-k-nom * hero-b-k-nom)
 
 #let spearman-of(rows, output-key, param-name) = {
   let hdr = rows.at(0)
@@ -448,6 +494,8 @@ make docs-bench
   ([33G Warp-Batched SCP S-Curve], best-m8b-slot, m8c-scurve-meta),
   ([59-Replica Coupled Steady BEPU], best-m8b-slot, m8c-steady-meta),
   ([59-Replica JEFF-3.3 33G BEPU (G4)], "g4", jeff33-meta-rows.at(1)),
+  ([G4 Hero Tier 2b 33G BEPU (>80 GiB)], "g4", hero-a-meta-rows.at(1)),
+  ([G4 Hero 59-Lane Single-Launch BEPU], "g4", hero-b-meta-rows.at(1)),
   ([59-Replica CRW & ULOF Transient BEPU], best-m8b-slot, m8c-trans-meta),
   ([Tier 3 JEFF-3.3 33G Pin Cutout (G4)], "g4", m9-meta),
 )
@@ -1321,6 +1369,67 @@ Substituting the live Schema #raw(jeff33-manifest.at("schema_version")) full-inv
   caption: [Live `22`-nuclide `JEFF-3.3` Schema `2.0.0` 59-replica empirical CDFs on `G4-CUDA` (`Extreme` tier) for hot coupled #keff (left, $sigma(k_"hot") = #sci(jeff33-summary.at(5), sig: 4) thin "pcm"$, $sigma(rho_"hot") = #sci(str(jeff33-sigma-rho-pcm), sig: 4) thin "pcm"$) and peak MOX fuel centerline temperature $T_"f,max"$ (right).],
 ) <fig:m8c-jeff33-cdfs>
 
+== G4-Exclusive >80 GiB VRAM Whole-Core Tier 2b & Single-Launch 33G BEPU
+
+#hw-strip(hero-a-meta-rows, tag: "G4-CUDA")
+
+Operating exclusively inside the `94.97 GiB` GDDR7 envelope of `NVIDIA RTX PRO 6000 Blackwell` (`89.28 GiB` / `95.86 GB` peak resident VRAM, `94.0%` utilization, enforcing `strict_g4 = true` above the `80 GB` A100/H100 ceiling without host swapping; when `--regime both` runs sequentially, the CUDA primary context retains that `89.28 GiB` memory-pool watermark across Regime B), `m8c-g4-hero` pushes the live `22`-nuclide `JEFF-3.3` + volume-weighted `SPH` BEPU campaign across two distinct hardware regimes (@tab:m8c-g4-hero, @fig:m8c-g4-hero-cdfs):
+
+- *Regime A (`32` concurrent lanes $times$ `2` batches, `Tri(1) × 40L × 33G`, `tier2b_gpu_scaled`):* Solves all `59/59` coupled 33-group replicas (`220,560` SP3 cells each) paired directly with explicit `11`-core/chunk GPU Tier 2b wire-wrapped subchannel thermal-hydraulics (`237,318` subchannels and `117,493` pins per replica) in #sci(hero-a-tel.at(18), sig: 4) s (`9.32 s/replica`; `414.4 s` neutronics, `105.9 s` Tier 2b TH, `6` Picard iterations total, $|Delta k| = #sci(hero-a-par.at(4), sig: 3)$ vs. single-lane resident GPU). Crucially, while $k_"hot"$ (#sci(hero-a-nom.at(0), sig: 5) nominal, $sigma(k_"hot") = #sci(str(hero-a-sigma-k-pcm), sig: 4) thin "pcm"$, $sigma(rho_"hot") = #sci(str(hero-a-sigma-rho-pcm), sig: 4) thin "pcm"$, top Spearman driver `922380_mt102` $= #sci(spearman-of(hero-a-rows, "k_hot", "922380_mt102"), sig: 3)$) agrees tightly with Section 7.3's Tier 1 baseline, resolving intra-assembly subchannel mixing across all `59` replicas quantifies the true hot-spot penalty masked by assembly-homogenized TH: `+45.6 K` on `T_Na,out,max` (#sci(find-output-row(hero-a-rows, "t_na_out_max_k").at(3), sig: 4) vs. #sci(find-output-row(jeff33-rows, "t_na_out_max_k").at(3), sig: 4) K), `+43.1 K` on `T_clad,in,max` (#sci(find-output-row(hero-a-rows, "t_clad_inner_peak_k").at(3), sig: 4) vs. #sci(find-output-row(jeff33-rows, "t_clad_inner_peak_k").at(3), sig: 4) K), and `+64.5 K` on the `95/95` upper fuel centerline temperature (#sci(find-output-row(hero-a-rows, "t_fuel_peak_k").at(7), sig: 4) vs. #sci(find-output-row(jeff33-rows, "t_fuel_peak_k").at(7), sig: 4) K, lower `95/95` melt margin $#sci(find-output-row(hero-a-rows, "melt_margin_k").at(6), sig: 3) thin "K"$).
+- *Regime B (`59` simultaneous lanes $times$ `1` batch, `Tri(1) × 20L × 33G`, `tier1_parallel`):* Packs the entire `59`-replica Wilks ensemble into a single concurrent GPU launch (`429.4M` live SP3 unknowns across `110,280 × 33G × 2` moments per replica), completing all `59/59` replicas in #sci(hero-b-tel.at(18), sig: 4) s (`3.43 s/replica`; `185.9 s` neutronics, `3.09 s` TH, `3` Picard iterations total, $|Delta k| = #sci(hero-b-par.at(4), sig: 3)$).
+
+#[
+  #show figure.where(kind: table): set block(breakable: true)
+  #figure(
+    kind: table,
+    block[
+      #set text(size: 7.4pt)
+      #set table(inset: (x: 3.0pt, y: 3.0pt))
+      #table(
+        columns: (1.12fr, 0.96fr, 0.96fr, 0.96fr, 0.96fr),
+        align: (left, right, right, right, right),
+        table.header(
+          [*G4 Hero Observable*], [*Regime A (`32L × 2B`, Tier 2b)*], [*Regime A `95/95` Bounds*], [*Regime B (`59L × 1B`, Tier 1)*], [*Regime B `95/95` Bounds*],
+        ),
+        [Mesh / TH coupling], [`Tri(1) × 40L × 33G`], [`237,318` sc / `117,493` pins], [`Tri(1) × 20L × 33G`], [`429.4M` SP3 unknowns],
+        [Peak VRAM / Resident $|Delta k|$], [#sci(hero-a-tel.at(14), sig: 4) GiB (#sci(hero-a-tel.at(15), sig: 4) GB)], [#sci(hero-a-par.at(4), sig: 3) (#sci(hero-a-par.at(5), sig: 2) pcm)], [#sci(hero-b-tel.at(14), sig: 4) GiB (#sci(hero-b-tel.at(15), sig: 4) GB)], [#sci(hero-b-par.at(4), sig: 3) (#sci(hero-b-par.at(5), sig: 2) pcm)],
+        [Wall time (Neut. + TH)], [#sci(hero-a-tel.at(18), sig: 4) s (#sci(hero-a-tel.at(19), sig: 4) + #sci(hero-a-tel.at(20), sig: 4))], [0/59 failed (`9.32 s/rep`)], [#sci(hero-b-tel.at(18), sig: 4) s (#sci(hero-b-tel.at(19), sig: 4) + #sci(hero-b-tel.at(20), sig: 3))], [0/59 failed (`3.43 s/rep`)],
+        ..for (key, lbl, sig-n) in (
+          ("k_hot", [Hot criticality #keff (mean $plus.minus$ std)], 5),
+          ("t_fuel_peak_k", [Peak MOX fuel $T_"f,max"$ (K)], 4),
+          ("t_clad_inner_peak_k", [Inner clad $T_"ci,max"$ (K)], 4),
+          ("t_na_out_max_k", [Max Na outlet $T_"Na,out"$ (K)], 4),
+          ("min_boil_margin_k", [Min boiling margin (K)], 4),
+          ("peak_pin_w", [Peak pin power (W)], 4),
+          ("melt_margin_k", [Fuel solidus melt margin (K)], 3),
+        ) {
+          let ra = find-output-row(hero-a-rows, key)
+          let rb = find-output-row(hero-b-rows, key)
+          (
+            lbl,
+            [#sci(ra.at(3), sig: sig-n) $plus.minus$ #sci(ra.at(4), sig: 3)],
+            [\[#sci(ra.at(6), sig: 4), #sci(ra.at(7), sig: 4)\]],
+            [#sci(rb.at(3), sig: sig-n) $plus.minus$ #sci(rb.at(4), sig: 3)],
+            [\[#sci(rb.at(6), sig: 4), #sci(rb.at(7), sig: 4)\]],
+          )
+        },
+      )
+    ],
+    caption: [G4-exclusive `> 80 GiB` VRAM `22`-nuclide `JEFF-3.3` + volume-weighted `SPH` `59`-replica BEPU comparison (`docs/results_gpu/g4/g4_hero/`): Regime A (`32` lanes $times$ `2` batches with `11`-core/chunk GPU Tier 2b `237,318`-subchannel / `117,493`-pin coupling) vs. Regime B (`59`-lane single-launch `429.4M`-unknown SP3 solve with Tier 1 TH) on `NVIDIA RTX PRO 6000 Blackwell`.],
+  ) <tab:m8c-g4-hero>
+]
+
+#figure(
+  kind: image,
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 6pt,
+    image("results_gpu/g4/g4_hero/regime_a/cdf_k_hot.svg", width: 100%),
+    image("results_gpu/g4/g4_hero/regime_a/cdf_t_fuel_peak_k.svg", width: 100%),
+  ),
+  caption: [G4-Hero Regime A (`Tri(1) × 40L × 33G` + explicit `237,318`-subchannel Tier 2b GPU TH, `89.28 GiB` VRAM) 59-replica empirical CDFs for #keff (left, $sigma(k_"hot") = #sci(str(hero-a-sigma-k-pcm), sig: 4) thin "pcm"$) and true pin-resolved peak MOX fuel centerline temperature $T_"f,max"$ (right, `95/95` upper #sci(find-output-row(hero-a-rows, "t_fuel_peak_k").at(7), sig: 4) K).],
+) <fig:m8c-g4-hero-cdfs>
+
 == 59-Replica Wilks 95/95 Coupled Transient BEPU (`100 s` `CRW` & `ULOF`)
 
 #hw-strip(m8c-trans-meta-rows)
@@ -1534,6 +1643,6 @@ Across all eight physical modeling levels examined in Chapters 2--8, the formall
 - *Fuel-Cycle Depletion & Breeding (Chapter 4):* Over `120 EFPD` (`200 × 200 RZ`), blanket plutonium breeding maintains $#BR > 1.0$ despite negative internal gain, while `365-EFPD` OECD/NEA comparisons confirm progressively higher breeding gain and smaller reactivity swing from Oxide to Carbide and Metallic fast cores (@tab:oecd-burnup).
 - *Multi-Scale Liquid-Sodium TH (Chapter 5):* Steady core energy conservation holds to #sci(th-summary.at(5), sig: 3) (`RZ` 48-ring `200`-shell `TDMA`), standalone Cheng--Todreas `546`-subchannel wire-wrap mixing reduces $20\%$-tilted outlet $Delta T_"out"$ from #sci(m8a-summary.at(6), sig: 4) K to #sci(m8a-summary.at(8), sig: 4) K, and GPU Tier 2b coupling solves all #m8b-kv.at("tier2b_th_pins", default: "0") pins and #m8b-kv.at("tier2b_th_subchannels", default: "0") subchannels in #sci(m8b-kv.at("tier2b_th_wall_s", default: "0"), sig: 3) s alongside `220,560 × 33G` `1G-odCMFD` (#sci(m8b-kv.at("spx33g_wall_s", default: "0"), sig: 3) s) inside #sci(m8b-kv.at("peak_vram_mib", default: "0"), sig: 4) MiB VRAM.
 - *Feedbacks & Coupled Transients (Chapter 6):* Stationary `KGH` coefficients preserve stabilizing negative signs ($k, g, h < 0$); $+1.15 thin #beff$ `PCQM` (`Radau IIA`) reproduces `4,800`-step `Direct BDF-2` peak burst power within #sci(trans-summary.at(5), sig: 3)% and total energy within #sci(trans-summary.at(8), sig: 3)% across #trans-summary.at(10) rejected macro-steps; and `-25 pcm` `NRI` adapts cleanly to `500 ms` macro-steps while `ACLP` flowering ($w_"pad" = 0.5$) measurably damps the Phénix `CRW` excursion.
-- *Uncertainty Quantification & BEPU Envelopes (Chapter 7):* On #raw(best-m8b-slot), warp-batched `220,560 × 33G` `SCP` sweeps maintain `max` $|Delta k| = #sci(m8c-scurve-row.at(9), sig: 3)$ across `21` points (#sci(m8c-scurve-row.at(11), sig: 4) pcm worth in #sci(m8c-scurve-row.at(7), sig: 3) s), `59`-replica steady BEPU hits #sci(m8c-steady-meta.at(14), sig: 4) GB/s kernel BW (`0/59` failures, positive melt margin), `100 s` transient BEPU resolves `0/59` (`CRW`) vs. `59/59` (`ULOF`) boiling boundaries, and the live `22`-nuclide 33-group `JEFF-3.3` Schema `2.0.0` + `OpenMC` `SPH` `G4` `Extreme` BEPU clears all `59/59` replicas in #sci(jeff33-summary.at(3), sig: 3) s with $sigma(k_"hot") = #sci(jeff33-summary.at(5), sig: 4) thin "pcm"$ ($sigma(rho_"hot") = #sci(str(jeff33-sigma-rho-pcm), sig: 4) thin "pcm"$).
+- *Uncertainty Quantification & BEPU Envelopes (Chapter 7):* On #raw(best-m8b-slot), warp-batched `220,560 × 33G` `SCP` sweeps maintain `max` $|Delta k| = #sci(m8c-scurve-row.at(9), sig: 3)$ across `21` points (#sci(m8c-scurve-row.at(11), sig: 4) pcm worth in #sci(m8c-scurve-row.at(7), sig: 3) s), `59`-replica steady BEPU hits #sci(m8c-steady-meta.at(14), sig: 4) GB/s kernel BW (`0/59` failures, positive melt margin), `100 s` transient BEPU resolves `0/59` (`CRW`) vs. `59/59` (`ULOF`) boiling boundaries, live `22`-nuclide 33-group `JEFF-3.3` Schema `2.0.0` + `OpenMC` `SPH` `G4` `Extreme` BEPU clears all `59/59` replicas in #sci(jeff33-summary.at(3), sig: 3) s with $sigma(k_"hot") = #sci(jeff33-summary.at(5), sig: 4) thin "pcm"$ ($sigma(rho_"hot") = #sci(str(jeff33-sigma-rho-pcm), sig: 4) thin "pcm"$), and G4-exclusive `> 80 GiB` VRAM (`89.28 GiB` / `95.86 GB`) `m8c-g4-hero` extends full `237,318`-subchannel / `117,493`-pin Tier 2b coupling across all `59` replicas in #sci(hero-a-tel.at(18), sig: 4) s (`+64.5 K` hot-spot fuel penalty over Tier 1) alongside single-launch `59`-lane SP3 execution in #sci(hero-b-tel.at(18), sig: 4) s (`429.4M` unknowns, $|Delta k| <= #sci(hero-a-par.at(4), sig: 3)$).
 - *Tier 3 Local Pin-Mesh Cutout (Chapter 8):* `Extreme` `33G` `22`-nuclide `JEFF-3.3` + `SPH` conformal Voronoi + rim discretization across `7`-assembly Superphénix CMP cutouts (`Tri(1) × 40L × 33G`: `300,520` cells / `1,657` pins in `ring4_scp_7sa` and `292,120` cells / `1,471` pins/rods in `outer_scp_dimep_7sa`, sustained `1,311.5 GB/s` kernel BW in `13.96 GiB` VRAM across `306.3 s` on `G4-CUDA`) resolves #sci(m9-a.at(9), sig: 3, plus: true) / #sci(m9-b.at(9), sig: 3, plus: true) pcm explicit geometry shifts, #sci(m9-a.at(11), sig: 3, plus: true) / #sci(m9-b.at(11), sig: 3, plus: true) pcm Bell--Wigner--Dancoff heterogeneous shifts, #sci(m9-a.at(13), sig: 3) / #sci(m9-b.at(13), sig: 3) pcm discrete adjoint parity, #sci(m9-a.at(15), sig: 3)% / #sci(m9-b.at(15), sig: 3)% `RMS` pin-power parity against OpenMC form-factor reconstruction, and `6` direct Picard iterations (`<= 8.07e-15` TH balance) cooling limiting Cluster B `OC_MOX (-9,3)` from `2,930.0` to `2,815.6 K` while heating Cluster A `SA #496 (1,2)` from `2,194.4` to `2,241.9 K`.
-- *Cross-Architecture Parity & Nuclear Data Readiness (Chapter 9):* Every GPU kernel matches SHA-256 FP64 CPU fixtures well inside tolerance (@tab:gpu-oracle), and full-inventory `22`-nuclide 33-group `JEFF-3.3` (`NJOY2016.80` `ERRORR` `MF=31/33/35` + `OpenMC 0.15.3` pin form factors & volume-weighted `SPH`) `M8c` BEPU (`460.6 s`) and `M9` Tier 3 (`306.3 s`) both ran cleanly on `G4-CUDA` (@tab:m8c-jeff33, @tab:m9-summary), readying `M10` full-core `OpenMC CE` `C - E` validation and `> 80 GiB` VRAM `m8c-g4-hero`. Multi-hardware GPU comparisons and 5-tier precision-Pareto trade-offs appear in `ATOME-BENCH-01` (`main_benchmarks.pdf`), and physical methodology schematics appear in `ATOME-GUIDE-01` (`main_guide.pdf`).
+- *Cross-Architecture Parity & Nuclear Data Readiness (Chapter 9):* Every GPU kernel matches SHA-256 FP64 CPU fixtures well inside tolerance (@tab:gpu-oracle), and full-inventory `22`-nuclide 33-group `JEFF-3.3` (`NJOY2016.80` `ERRORR` `MF=31/33/35` + `OpenMC 0.15.3` pin form factors & volume-weighted `SPH`) `M8c` BEPU (`460.6 s`), `> 80 GiB` VRAM `m8c-g4-hero` (@tab:m8c-g4-hero: `550.0 s` Tier 2b / `202.2 s` 59-lane), and `M9` Tier 3 (`306.3 s`) all ran cleanly on `G4-CUDA`, leaving `M10` full-core `OpenMC CE` `C - E` validation as the final benchmark milestone. Multi-hardware GPU comparisons and 5-tier precision-Pareto trade-offs appear in `ATOME-BENCH-01` (`main_benchmarks.pdf`), and physical methodology schematics appear in `ATOME-GUIDE-01` (`main_guide.pdf`).
