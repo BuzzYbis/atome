@@ -1,0 +1,999 @@
+//! Full-core `919`-assembly Superphénix continuous-energy (`CE`) `OpenMC` XML deck emitter
+//! supporting homogeneous (`hom`) and explicit pin/lattice heterogeneous (`het`) geometries
+//! across `CMP`, `C1D`, and `Nominal` commissioning presets.
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use atome_data::{AssemblyZone, ControlRodBank, CoreMap, Kelvin, Pascal, SpxCorePreset};
+use atome_mesh::SpxRegionIndices;
+use atome_th::{CoolantEos, SodiumFinkLeibowitz};
+
+use crate::sfr_bench::{
+    FULL_23_SPX_ZAIS, STARTER_SPX_ZAIS, density_for_spx_region_in_bundle,
+    load_spx_core_map_for_preset, resolve_spx_region_indices,
+};
+
+/// Geometry fidelity for emitted full-core `OpenMC` decks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenMcCoreMode {
+    /// Assembly-homogenized `HexZ` regions matching Atome Tier 1 (`11` regions).
+    Hom,
+    /// Explicit pin-by-pin (`271` MOX, `91` RB, `31` B4C pins) + 6-plane hex wrapper lattices.
+    Het,
+}
+
+impl OpenMcCoreMode {
+    /// Parses `hom` or `het`.
+    ///
+    /// # Errors
+    /// Returns `Err(String)` on invalid mode string.
+    pub(crate) fn parse(tag: &str) -> Result<Self, String> {
+        match tag.to_ascii_lowercase().as_str() {
+            "hom" | "homogeneous" => Ok(Self::Hom),
+            "het" | "heterogeneous" => Ok(Self::Het),
+            _ => Err(format!(
+                "unknown OpenMC core mode '{tag}' (expected hom | het)"
+            )),
+        }
+    }
+
+    /// Canonical CLI/directory label.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hom => "hom",
+            Self::Het => "het",
+        }
+    }
+}
+
+/// Configuration for [`emit_openmc_core_decks`].
+#[derive(Clone, Debug)]
+pub(crate) struct OpenMcCoreOpts {
+    /// Superphénix core presets to emit (`CMP`, `C1D`, `Nominal`).
+    pub presets: Vec<SpxCorePreset>,
+    /// Homogeneous or explicit pin/hex heterogeneous geometry.
+    pub mode: OpenMcCoreMode,
+    /// Optional bundle directory supplying `nuclide_zais` and `energy_bounds_ev`.
+    pub bundle_dir: Option<PathBuf>,
+    /// Use the 10-nuclide starter isotope list instead of full 23 when `bundle_dir` is `None`.
+    pub starter_zais: bool,
+    /// Fuel and blanket temperature `[K]`.
+    pub t_fuel_k: f64,
+    /// Coolant and non-fuel structure temperature `[K]`.
+    pub t_na_k: f64,
+    /// Active insertion fraction (`0.0..=1.0`) of inner 6-rod `SCP` curtain.
+    pub scp_inner_ins: f64,
+    /// Active insertion fraction (`0.0..=1.0`) of outer 15-rod `SCP` curtain.
+    pub scp_outer_ins: f64,
+    /// Active insertion fraction (`0.0..=1.0`) of backup 3-rod `SAC` curtain.
+    pub sac_ins: f64,
+    /// Neutrons per batch in `settings.xml`.
+    pub particles: usize,
+    /// Total batches (`inactive + active`) in `settings.xml`.
+    pub batches: usize,
+    /// Inactive batches in `settings.xml`.
+    pub inactive: usize,
+}
+
+impl Default for OpenMcCoreOpts {
+    fn default() -> Self {
+        Self {
+            presets: vec![SpxCorePreset::Cmp],
+            mode: OpenMcCoreMode::Hom,
+            bundle_dir: None,
+            starter_zais: false,
+            t_fuel_k: 900.0,
+            t_na_k: 720.0,
+            scp_inner_ins: 0.0,
+            scp_outer_ins: 0.0,
+            sac_ins: 0.0,
+            particles: 100_000,
+            batches: 150,
+            inactive: 30,
+        }
+    }
+}
+
+pub(crate) const ECCO33_BOUNDS_EV: [f64; 34] = [
+    1.9640e7, 1.0000e7, 6.0653e6, 3.6788e6, 2.2313e6, 1.3534e6, 8.2085e5, 4.9787e5, 3.0197e5,
+    1.8316e5, 1.1109e5, 6.7379e4, 4.0868e4, 2.4788e4, 1.5034e4, 9.1188e3, 5.5308e3, 3.3546e3,
+    2.0347e3, 1.2341e3, 7.4852e2, 4.5400e2, 3.0432e2, 1.4863e2, 9.1661e1, 6.7904e1, 4.0169e1,
+    2.2603e1, 1.3710e1, 8.3153, 4.0000, 0.5400, 0.1000, 1.0000e-5,
+];
+
+const fn canonical_spx_lut() -> SpxRegionIndices {
+    SpxRegionIndices {
+        ic_mox: 0,
+        oc_mox: 1,
+        rad_blanket: 2,
+        ax_blanket: 3,
+        scp_abs: 4,
+        scp_foll: 5,
+        sac_abs: 6,
+        dimep_dil: 7,
+        neutron_guide: 8,
+        steel_refl: 9,
+        na_plenum: 10,
+    }
+}
+
+/// Maps Atome `ZAI` (`10000 Z + 10 A + M`) to `OpenMC` `JEFF-3.3` nuclide naming (`C0` for carbon).
+fn zai_to_openmc_name(zai: u32) -> Result<String, String> {
+    match zai {
+        60_000 | 60_120 => Ok("C0".to_string()),
+        50_100 => Ok("B10".to_string()),
+        50_110 => Ok("B11".to_string()),
+        80_160 => Ok("O16".to_string()),
+        110_230 => Ok("Na23".to_string()),
+        240_520 => Ok("Cr52".to_string()),
+        240_530 => Ok("Cr53".to_string()),
+        250_550 => Ok("Mn55".to_string()),
+        260_540 => Ok("Fe54".to_string()),
+        260_560 => Ok("Fe56".to_string()),
+        260_570 => Ok("Fe57".to_string()),
+        280_580 => Ok("Ni58".to_string()),
+        280_600 => Ok("Ni60".to_string()),
+        420_950 => Ok("Mo95".to_string()),
+        420_980 => Ok("Mo98".to_string()),
+        922_350 => Ok("U235".to_string()),
+        922_380 => Ok("U238".to_string()),
+        942_380 => Ok("Pu238".to_string()),
+        942_390 => Ok("Pu239".to_string()),
+        942_400 => Ok("Pu240".to_string()),
+        942_410 => Ok("Pu241".to_string()),
+        942_420 => Ok("Pu242".to_string()),
+        952_410 => Ok("Am241".to_string()),
+        _ => Err(format!("unmapped OpenMC nuclide name for ZAI {zai}")),
+    }
+}
+
+/// Returns flat-topped `(q, r)` lattice coordinates in `OpenMC` `<hex_lattice orientation="y">`
+/// order: outermost ring `outer_ring` down to `1`, starting from top `(0, +ring)` clockwise,
+/// ending at the central `(0, 0)` hexagon.
+#[must_use]
+pub(crate) fn openmc_hex_lattice_coords(outer_ring: usize) -> Vec<(i32, i32)> {
+    const DIRS: [(i32, i32); 6] = [(1, -1), (0, -1), (-1, 0), (-1, 1), (0, 1), (1, 0)];
+    let total = 3 * outer_ring * (outer_ring + 1) + 1;
+    let mut out = Vec::with_capacity(total);
+    for ring in (1..=outer_ring).rev() {
+        let Ok(r_i32) = i32::try_from(ring) else {
+            return out;
+        };
+        let mut q = 0_i32;
+        let mut r = r_i32;
+        for (dq, dr) in DIRS {
+            for _ in 0..ring {
+                out.push((q, r));
+                q += dq;
+                r += dr;
+            }
+        }
+    }
+    out.push((0, 0));
+    out
+}
+
+fn format_material_xml(
+    id: usize,
+    name: &str,
+    temp_k: f64,
+    nuclide_dens: &[(String, f64)],
+) -> String {
+    let total_dens: f64 = nuclide_dens.iter().map(|(_, d)| *d).sum();
+    let mut s = format!(
+        "  <material id=\"{id}\" name=\"{name}\" temperature=\"{temp_k:.2}\">\n    <density units=\"atom/b-cm\" value=\"{total_dens:.10e}\"/>\n"
+    );
+    for (nuc, dens) in nuclide_dens {
+        let _ = writeln!(s, "    <nuclide name=\"{nuc}\" ao=\"{dens:.10e}\"/>");
+    }
+    s.push_str("  </material>\n");
+    s
+}
+
+fn is_fuel_or_actinide_zai(z: u32) -> bool {
+    z >= 900_000 || z == 80_160
+}
+
+fn is_absorber_zai(z: u32) -> bool {
+    matches!(z, 50_100 | 50_110 | 60_000 | 60_120)
+}
+
+fn build_hom_material_nuclides(
+    reg: usize,
+    lut: SpxRegionIndices,
+    zais: &[u32],
+    n_na_pure: f64,
+    scale: f64,
+    filter: fn(u32) -> bool,
+) -> Result<Vec<(String, f64)>, String> {
+    let mut out = Vec::new();
+    for &z in zais {
+        if !filter(z) {
+            continue;
+        }
+        let d = density_for_spx_region_in_bundle(reg, lut, z, zais, n_na_pure, 1.0) * scale;
+        if d > 0.0 {
+            out.push((zai_to_openmc_name(z)?, d));
+        }
+    }
+    Ok(out)
+}
+
+fn all_zais(_: u32) -> bool {
+    true
+}
+
+fn steel_only_zais(z: u32) -> bool {
+    matches!(
+        z,
+        240_520
+            | 240_530
+            | 250_550
+            | 260_540
+            | 260_560
+            | 260_570
+            | 280_580
+            | 280_600
+            | 420_950
+            | 420_980
+    )
+}
+
+fn build_materials_xml(
+    lut: SpxRegionIndices,
+    zais: &[u32],
+    t_fuel_k: f64,
+    t_na_k: f64,
+    pitch_cm: f64,
+    mode: OpenMcCoreMode,
+) -> Result<String, String> {
+    let rho_na = SodiumFinkLeibowitz
+        .density(Kelvin::new(t_na_k), Pascal::new(2.0e5))
+        .map_err(|e| format!("Na density at {t_na_k}K: {e:?}"))?;
+    let n_na_pure = SodiumFinkLeibowitz::atom_density_b_cm(rho_na)
+        .map_err(|e| format!("Na atom density: {e:?}"))?;
+
+    let hom_defs = [
+        (1, "ic_mox", lut.ic_mox, t_fuel_k),
+        (2, "oc_mox", lut.oc_mox, t_fuel_k),
+        (3, "rad_blanket", lut.rad_blanket, t_fuel_k),
+        (4, "ax_blanket", lut.ax_blanket, t_fuel_k),
+        (5, "scp_abs", lut.scp_abs, t_na_k),
+        (6, "scp_foll", lut.scp_foll, t_na_k),
+        (7, "sac_abs", lut.sac_abs, t_na_k),
+        (8, "dimep_dil", lut.dimep_dil, t_na_k),
+        (9, "neutron_guide", lut.neutron_guide, t_na_k),
+        (10, "steel_refl", lut.steel_refl, t_na_k),
+        (11, "na_plenum", lut.na_plenum, t_na_k),
+    ];
+
+    let mut xml = String::from("<?xml version=\"1.0\"?>\n<materials>\n");
+    for (id, name, reg, temp) in hom_defs {
+        let dens = build_hom_material_nuclides(reg, lut, zais, n_na_pure, 1.0, all_zais)?;
+        xml.push_str(&format_material_xml(id, name, temp, &dens));
+    }
+
+    if mode == OpenMcCoreMode::Het {
+        let hex_area = 0.5 * 3.0_f64.sqrt() * pitch_cm * pitch_cm;
+        let f_mox = 271.0 * PI * (0.357_f64.powi(2) - 0.100_f64.powi(2)) / hex_area;
+        let f_rb = 91.0 * PI * 0.718_f64.powi(2) / hex_area;
+        let f_b4c = 31.0 * PI * 0.950_f64.powi(2) / hex_area;
+
+        let ic_pel = build_hom_material_nuclides(
+            lut.ic_mox,
+            lut,
+            zais,
+            n_na_pure,
+            1.0 / f_mox,
+            is_fuel_or_actinide_zai,
+        )?;
+        let oc_pel = build_hom_material_nuclides(
+            lut.oc_mox,
+            lut,
+            zais,
+            n_na_pure,
+            1.0 / f_mox,
+            is_fuel_or_actinide_zai,
+        )?;
+        let rb_pel = build_hom_material_nuclides(
+            lut.rad_blanket,
+            lut,
+            zais,
+            n_na_pure,
+            1.0 / f_rb,
+            is_fuel_or_actinide_zai,
+        )?;
+        let b4c_pel = build_hom_material_nuclides(
+            lut.scp_abs,
+            lut,
+            zais,
+            n_na_pure,
+            1.0 / f_b4c,
+            is_absorber_zai,
+        )?;
+        // Pure 316Ti steel corresponds to `steel_f = 1.0`, while `steel_refl` has `steel_f = 0.84`.
+        let clad_steel = build_hom_material_nuclides(
+            lut.steel_refl,
+            lut,
+            zais,
+            n_na_pure,
+            1.0 / 0.84,
+            steel_only_zais,
+        )?;
+        let pure_na = vec![(zai_to_openmc_name(110_230)?, n_na_pure)];
+
+        xml.push_str(&format_material_xml(21, "ic_mox_pellet", t_fuel_k, &ic_pel));
+        xml.push_str(&format_material_xml(22, "oc_mox_pellet", t_fuel_k, &oc_pel));
+        xml.push_str(&format_material_xml(23, "rb_uo2_pellet", t_fuel_k, &rb_pel));
+        xml.push_str(&format_material_xml(
+            24,
+            "b4c_90pct_pellet",
+            t_na_k,
+            &b4c_pel,
+        ));
+        xml.push_str(&format_material_xml(
+            25,
+            "clad_wrapper_316ti",
+            t_na_k,
+            &clad_steel,
+        ));
+        xml.push_str(&format_material_xml(26, "pure_sodium", t_na_k, &pure_na));
+    }
+    xml.push_str("</materials>\n");
+    Ok(xml)
+}
+
+fn pin_lattice_universes_str(
+    n_rings_radial: usize,
+    pin_u: usize,
+    corner_u: Option<usize>,
+) -> String {
+    let mut s = String::new();
+    for ring in (1..=n_rings_radial).rev() {
+        s.push_str("      ");
+        let n_pos = 6 * ring;
+        for p in 0..n_pos {
+            let u = match corner_u {
+                Some(cu) if ring == n_rings_radial && p % ring == 0 => cu,
+                _ => pin_u,
+            };
+            if p + 1 < n_pos {
+                let _ = write!(s, "{u} ");
+            } else {
+                let _ = writeln!(s, "{u}");
+            }
+        }
+    }
+    let _ = writeln!(s, "      {pin_u}");
+    s
+}
+
+fn append_het_pin_universes(xml: &mut String) {
+    xml.push_str("  <!-- Pin universes and 2D hexagonal pin lattices (het mode) -->\n");
+    xml.push_str("  <surface id=\"50\" type=\"z-cylinder\" coeffs=\"0.0 0.0 0.1000\"/>\n");
+    xml.push_str("  <surface id=\"51\" type=\"z-cylinder\" coeffs=\"0.0 0.0 0.3570\"/>\n");
+    xml.push_str("  <surface id=\"52\" type=\"z-cylinder\" coeffs=\"0.0 0.0 0.3685\"/>\n");
+    xml.push_str("  <surface id=\"53\" type=\"z-cylinder\" coeffs=\"0.0 0.0 0.4250\"/>\n");
+    xml.push_str("  <surface id=\"54\" type=\"z-cylinder\" coeffs=\"0.0 0.0 0.7180\"/>\n");
+    xml.push_str("  <surface id=\"55\" type=\"z-cylinder\" coeffs=\"0.0 0.0 0.7330\"/>\n");
+    xml.push_str("  <surface id=\"56\" type=\"z-cylinder\" coeffs=\"0.0 0.0 0.79175\"/>\n");
+    xml.push_str("  <surface id=\"57\" type=\"z-cylinder\" coeffs=\"0.0 0.0 0.9500\"/>\n");
+    xml.push_str("  <surface id=\"58\" type=\"z-cylinder\" coeffs=\"0.0 0.0 0.9600\"/>\n");
+    xml.push_str("  <surface id=\"59\" type=\"z-cylinder\" coeffs=\"0.0 0.0 1.0500\"/>\n");
+
+    let c60 = 0.5 * 3.0_f64.sqrt();
+    let hex_planes = [
+        (61, "y-plane", 8.40_f64),
+        (62, "y-plane", -8.40),
+        (63, "y-plane", 8.80),
+        (64, "y-plane", -8.80),
+    ];
+    for (sid, stype, d) in hex_planes {
+        let _ = writeln!(
+            xml,
+            "  <surface id=\"{sid}\" type=\"{stype}\" coeffs=\"{d:.6}\"/>"
+        );
+    }
+    let tilted = [
+        (65, c60, 0.5, 8.40_f64),
+        (66, c60, 0.5, -8.40),
+        (67, c60, -0.5, 8.40),
+        (68, c60, -0.5, -8.40),
+        (69, c60, 0.5, 8.80),
+        (70, c60, 0.5, -8.80),
+        (71, c60, -0.5, 8.80),
+        (72, c60, -0.5, -8.80),
+    ];
+    for (sid, a, b, d) in tilted {
+        let _ = writeln!(
+            xml,
+            "  <surface id=\"{sid}\" type=\"plane\" coeffs=\"{a:.10} {b:.10} 0.0 {d:.6}\"/>"
+        );
+    }
+
+    // Coolant universe 29
+    xml.push_str("  <cell id=\"500\" universe=\"29\" material=\"26\"/>\n");
+    // IC MOX pin (u=31), OC MOX pin (u=32)
+    xml.push_str("  <cell id=\"501\" universe=\"31\" material=\"void\" region=\"-50\"/>\n");
+    xml.push_str("  <cell id=\"502\" universe=\"31\" material=\"21\" region=\"50 -51\"/>\n");
+    xml.push_str("  <cell id=\"503\" universe=\"31\" material=\"void\" region=\"51 -52\"/>\n");
+    xml.push_str("  <cell id=\"504\" universe=\"31\" material=\"25\" region=\"52 -53\"/>\n");
+    xml.push_str("  <cell id=\"505\" universe=\"31\" material=\"26\" region=\"53\"/>\n");
+    xml.push_str("  <cell id=\"506\" universe=\"32\" material=\"void\" region=\"-50\"/>\n");
+    xml.push_str("  <cell id=\"507\" universe=\"32\" material=\"22\" region=\"50 -51\"/>\n");
+    xml.push_str("  <cell id=\"508\" universe=\"32\" material=\"void\" region=\"51 -52\"/>\n");
+    xml.push_str("  <cell id=\"509\" universe=\"32\" material=\"25\" region=\"52 -53\"/>\n");
+    xml.push_str("  <cell id=\"510\" universe=\"32\" material=\"26\" region=\"53\"/>\n");
+    // RB 91-pin (u=33)
+    xml.push_str("  <cell id=\"511\" universe=\"33\" material=\"23\" region=\"-54\"/>\n");
+    xml.push_str("  <cell id=\"512\" universe=\"33\" material=\"void\" region=\"54 -55\"/>\n");
+    xml.push_str("  <cell id=\"513\" universe=\"33\" material=\"25\" region=\"55 -56\"/>\n");
+    xml.push_str("  <cell id=\"514\" universe=\"33\" material=\"26\" region=\"56\"/>\n");
+    // SCP/SAC 31-pin (u=34)
+    xml.push_str("  <cell id=\"515\" universe=\"34\" material=\"24\" region=\"-57\"/>\n");
+    xml.push_str("  <cell id=\"516\" universe=\"34\" material=\"void\" region=\"57 -58\"/>\n");
+    xml.push_str("  <cell id=\"517\" universe=\"34\" material=\"25\" region=\"58 -59\"/>\n");
+    xml.push_str("  <cell id=\"518\" universe=\"34\" material=\"26\" region=\"59\"/>\n");
+
+    let lattices = [
+        (41, 10, 0.980, pin_lattice_universes_str(9, 31, None)),
+        (42, 10, 0.980, pin_lattice_universes_str(9, 32, None)),
+        (43, 6, 1.690, pin_lattice_universes_str(5, 33, None)),
+        (44, 4, 2.450, pin_lattice_universes_str(3, 34, Some(29))),
+    ];
+    for (lid, n_rings, pitch, univs) in lattices {
+        let _ = write!(
+            xml,
+            "  <hex_lattice id=\"{lid}\" n_rings=\"{n_rings}\" orientation=\"y\">\n    <center>0.0 0.0</center>\n    <pitch>{pitch:.6}</pitch>\n    <outer>29</outer>\n    <universes>\n{univs}    </universes>\n  </hex_lattice>\n"
+        );
+    }
+
+    let reg_in = "-61 62 -65 66 -67 68";
+    let reg_wrap = "(-63 64 -69 70 -71 72) ~(-61 62 -65 66 -67 68)";
+    let reg_out = "~(-63 64 -69 70 -71 72)";
+    let bundle_univs = [(51, 41), (52, 42), (53, 43), (54, 44)];
+    for (idx, (bu, lid)) in bundle_univs.into_iter().enumerate() {
+        let base_c = 520 + idx * 4;
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{base_c}\" universe=\"{bu}\" fill=\"{lid}\" region=\"{reg_in}\"/>"
+        );
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{}\" universe=\"{bu}\" material=\"25\" region=\"{reg_wrap}\"/>",
+            base_c + 1
+        );
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{}\" universe=\"{bu}\" material=\"26\" region=\"{reg_out}\"/>",
+            base_c + 2
+        );
+    }
+}
+
+fn push_geom_cell(xml: &mut String, cid: &mut usize, u: usize, fill: &str, reg: &str) {
+    let _ = writeln!(
+        xml,
+        "  <cell id=\"{cid}\" universe=\"{u}\" {fill} region=\"{reg}\"/>"
+    );
+    *cid += 1;
+}
+
+fn append_rod_stack_cells(
+    xml: &mut String,
+    cell_id: &mut usize,
+    univ: usize,
+    ins_frac: f64,
+    z_cut_surf: usize,
+    abs_fill: &str,
+) {
+    let f = ins_frac.clamp(0.0, 1.0);
+    if f <= 1.0e-6 {
+        // Uninserted (ARO): sodium follower fills core + lower structures (`1 -4`),
+        // while parked absorber sits in upper blanket/plenum (`4 -6`), matching
+        // `atome_mesh::build_core_regions_3d`.
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{cell_id}\" universe=\"{univ}\" material=\"6\" region=\"1 -4\"/>"
+        );
+        *cell_id += 1;
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{cell_id}\" universe=\"{univ}\" {abs_fill} region=\"4 -6\"/>"
+        );
+    } else if f >= 1.0 - 1.0e-6 {
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{cell_id}\" universe=\"{univ}\" material=\"6\" region=\"1 -3\"/>"
+        );
+        *cell_id += 1;
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{cell_id}\" universe=\"{univ}\" {abs_fill} region=\"3 -6\"/>"
+        );
+    } else {
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{cell_id}\" universe=\"{univ}\" material=\"6\" region=\"1 -{z_cut_surf}\"/>"
+        );
+        *cell_id += 1;
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{cell_id}\" universe=\"{univ}\" {abs_fill} region=\"{z_cut_surf} -6\"/>"
+        );
+    }
+    *cell_id += 1;
+}
+
+fn stack_universe_for_sa(zone: AssemblyZone, cr_bank: ControlRodBank) -> usize {
+    match (zone, cr_bank) {
+        (AssemblyZone::InnerCoreMox, _) => 101,
+        (AssemblyZone::OuterCoreMox, _) => 102,
+        (AssemblyZone::RadialBlanket, _) => 103,
+        (AssemblyZone::MainControlRod, ControlRodBank::ScpInner) => 104,
+        (AssemblyZone::MainControlRod, _) => 105,
+        (AssemblyZone::BackupShutdown, _) => 106,
+        (AssemblyZone::SteelDiluent, _) => 107,
+        (AssemblyZone::NeutronGuide, _) => 108,
+        (AssemblyZone::SteelReflector, _) => 109,
+    }
+}
+
+fn build_geometry_xml(map: &CoreMap, opts: &OpenMcCoreOpts) -> Result<String, String> {
+    let mut xml = String::from("<?xml version=\"1.0\"?>\n<geometry>\n");
+    xml.push_str("  <surface id=\"1\" type=\"z-plane\" coeffs=\"0.0\" boundary=\"vacuum\"/>\n");
+    xml.push_str("  <surface id=\"2\" type=\"z-plane\" coeffs=\"20.0\"/>\n");
+    xml.push_str("  <surface id=\"3\" type=\"z-plane\" coeffs=\"50.0\"/>\n");
+    xml.push_str("  <surface id=\"4\" type=\"z-plane\" coeffs=\"150.0\"/>\n");
+    xml.push_str("  <surface id=\"5\" type=\"z-plane\" coeffs=\"180.0\"/>\n");
+    xml.push_str("  <surface id=\"6\" type=\"z-plane\" coeffs=\"200.0\" boundary=\"vacuum\"/>\n");
+    xml.push_str(
+        "  <surface id=\"10\" type=\"z-cylinder\" coeffs=\"0.0 0.0 315.0\" boundary=\"vacuum\"/>\n",
+    );
+
+    let z_cut = |f: f64| 150.0 - 100.0 * f.clamp(0.0, 1.0);
+    let _ = writeln!(
+        xml,
+        "  <surface id=\"11\" type=\"z-plane\" coeffs=\"{:.4}\"/>",
+        z_cut(opts.scp_inner_ins)
+    );
+    let _ = writeln!(
+        xml,
+        "  <surface id=\"12\" type=\"z-plane\" coeffs=\"{:.4}\"/>",
+        z_cut(opts.scp_outer_ins)
+    );
+    let _ = writeln!(
+        xml,
+        "  <surface id=\"13\" type=\"z-plane\" coeffs=\"{:.4}\"/>",
+        z_cut(opts.sac_ins)
+    );
+
+    if opts.mode == OpenMcCoreMode::Het {
+        append_het_pin_universes(&mut xml);
+    }
+
+    let (ic_fill, oc_fill, rb_fill, scp_fill) = match opts.mode {
+        OpenMcCoreMode::Hom => (
+            "material=\"1\"",
+            "material=\"2\"",
+            "material=\"3\"",
+            "material=\"5\"",
+        ),
+        OpenMcCoreMode::Het => ("fill=\"51\"", "fill=\"52\"", "fill=\"53\"", "fill=\"54\""),
+    };
+
+    let mut cid = 100_usize;
+    for (u, fill) in [(101, ic_fill), (102, oc_fill)] {
+        push_geom_cell(&mut xml, &mut cid, u, "material=\"11\"", "1 -2");
+        push_geom_cell(&mut xml, &mut cid, u, "material=\"4\"", "2 -3");
+        push_geom_cell(&mut xml, &mut cid, u, fill, "3 -4");
+        push_geom_cell(&mut xml, &mut cid, u, "material=\"4\"", "4 -5");
+        push_geom_cell(&mut xml, &mut cid, u, "material=\"11\"", "5 -6");
+    }
+    push_geom_cell(&mut xml, &mut cid, 103, "material=\"11\"", "1 -2");
+    push_geom_cell(&mut xml, &mut cid, 103, rb_fill, "2 -5");
+    push_geom_cell(&mut xml, &mut cid, 103, "material=\"11\"", "5 -6");
+
+    append_rod_stack_cells(&mut xml, &mut cid, 104, opts.scp_inner_ins, 11, scp_fill);
+    append_rod_stack_cells(&mut xml, &mut cid, 105, opts.scp_outer_ins, 12, scp_fill);
+    let sac_fill = if opts.mode == OpenMcCoreMode::Het {
+        "fill=\"54\""
+    } else {
+        "material=\"7\""
+    };
+    append_rod_stack_cells(&mut xml, &mut cid, 106, opts.sac_ins, 13, sac_fill);
+
+    push_geom_cell(&mut xml, &mut cid, 107, "material=\"8\"", "1 -6");
+    push_geom_cell(&mut xml, &mut cid, 108, "material=\"9\"", "1 -6");
+    push_geom_cell(&mut xml, &mut cid, 109, "material=\"10\"", "1 -6");
+
+    xml.push_str("  <cell id=\"999\" universe=\"9999\" material=\"void\"/>\n");
+    for (sa_idx, sa) in map.assemblies.iter().enumerate() {
+        let u = 2000 + sa_idx;
+        let fill_u = stack_universe_for_sa(sa.zone, sa.cr_bank);
+        let _ = writeln!(
+            xml,
+            "  <cell id=\"{}\" universe=\"{u}\" fill=\"{fill_u}\"/>",
+            20_000 + sa_idx
+        );
+    }
+
+    let coord_to_idx: HashMap<(i32, i32), usize> = map
+        .assemblies
+        .iter()
+        .map(|sa| ((sa.q, sa.r), sa.index))
+        .collect();
+    let lattice_coords = openmc_hex_lattice_coords(map.outer_ring);
+    if lattice_coords.len() != map.assemblies.len() {
+        return Err(format!(
+            "lattice size mismatch: expected {}, got {}",
+            map.assemblies.len(),
+            lattice_coords.len()
+        ));
+    }
+
+    let mut univ_grid = String::new();
+    let mut ring_breaks = Vec::new();
+    for ring in (1..=map.outer_ring).rev() {
+        ring_breaks.push(6 * ring);
+    }
+    ring_breaks.push(1);
+    let mut cursor = 0_usize;
+    for ring_len in ring_breaks {
+        univ_grid.push_str("      ");
+        for k in 0..ring_len {
+            let coord = lattice_coords[cursor];
+            let sa_idx = coord_to_idx
+                .get(&coord)
+                .copied()
+                .ok_or_else(|| format!("missing core map coordinate {coord:?}"))?;
+            let u = 2000 + sa_idx;
+            if k + 1 < ring_len {
+                let _ = write!(univ_grid, "{u} ");
+            } else {
+                let _ = writeln!(univ_grid, "{u}");
+            }
+            cursor += 1;
+        }
+    }
+
+    let n_rings_lat = map.outer_ring + 1;
+    let _ = write!(
+        xml,
+        "  <hex_lattice id=\"1000\" n_rings=\"{n_rings_lat}\" orientation=\"y\">\n    <center>0.0 0.0</center>\n    <pitch>{:.6}</pitch>\n    <outer>9999</outer>\n    <universes>\n{univ_grid}    </universes>\n  </hex_lattice>\n  <cell id=\"1\" fill=\"1000\" region=\"-10 1 -6\"/>\n</geometry>\n",
+        map.pitch_cold_cm
+    );
+    Ok(xml)
+}
+
+fn build_settings_xml(opts: &OpenMcCoreOpts) -> String {
+    format!(
+        "<?xml version=\"1.0\"?>\n<settings>\n  <run_mode>eigenvalue</run_mode>\n  <batches>{}</batches>\n  <inactive>{}</inactive>\n  <particles>{}</particles>\n  <temperature_method>interpolation</temperature_method>\n  <temperature_tolerance>1000.0</temperature_tolerance>\n  <source>\n    <space type=\"box\">\n      <parameters>-185.0 -185.0 52.0 185.0 185.0 148.0</parameters>\n      <only_fissionable>true</only_fissionable>\n    </space>\n  </source>\n</settings>\n",
+        opts.batches, opts.inactive, opts.particles
+    )
+}
+
+fn build_tallies_xml(n_assemblies: usize, energy_bounds_ev: &[f64]) -> Result<String, String> {
+    if energy_bounds_ev.len() < 2 {
+        return Err("energy_bounds_ev must have at least 2 entries".to_string());
+    }
+    let mut bins_u = String::new();
+    for i in 0..n_assemblies {
+        if i > 0 {
+            bins_u.push(' ');
+        }
+        let _ = write!(bins_u, "{}", 2000 + i);
+    }
+    let mut eb_asc = String::new();
+    for (idx, &e) in energy_bounds_ev.iter().rev().enumerate() {
+        if idx > 0 {
+            eb_asc.push(' ');
+        }
+        let _ = write!(eb_asc, "{e:.8e}");
+    }
+    Ok(format!(
+        "<?xml version=\"1.0\"?>\n<tallies>\n  <filter id=\"1\" type=\"universe\">\n    <bins>{bins_u}</bins>\n  </filter>\n  <filter id=\"2\" type=\"energy\">\n    <bins>{eb_asc}</bins>\n  </filter>\n  <tally id=\"1\">\n    <filters>1</filters>\n    <scores>kappa-fission fission</scores>\n  </tally>\n  <tally id=\"2\">\n    <filters>2</filters>\n    <scores>flux fission</scores>\n  </tally>\n</tallies>\n"
+    ))
+}
+
+fn build_core_lattice_index_csv(map: &CoreMap) -> String {
+    let mut csv = String::from("sa_idx,universe_id,q,r,ring,zone,region_id,orifice_zone\n");
+    for sa in &map.assemblies {
+        let _ = writeln!(
+            csv,
+            "{},{},{},{},{},{},{},{}",
+            sa.index,
+            2000 + sa.index,
+            sa.q,
+            sa.r,
+            sa.ring,
+            sa.zone.as_str(),
+            sa.region_id,
+            sa.orifice_zone
+        );
+    }
+    csv
+}
+
+fn resolve_zais_and_bounds(opts: &OpenMcCoreOpts) -> Result<(Vec<u32>, Vec<f64>, String), String> {
+    if let Some(dir) = &opts.bundle_dir {
+        let bundle = atome_io::load_bundle(dir).map_err(|e| format!("load bundle: {e:?}"))?;
+        let m = bundle.manifest();
+        return Ok((
+            m.nuclide_zais.clone(),
+            m.energy_bounds_ev.clone(),
+            m.library_id.clone(),
+        ));
+    }
+    let zais = if opts.starter_zais {
+        STARTER_SPX_ZAIS.to_vec()
+    } else {
+        FULL_23_SPX_ZAIS.to_vec()
+    };
+    let lib_id = format!("analytic-{}iso", zais.len());
+    Ok((zais, ECCO33_BOUNDS_EV.to_vec(), lib_id))
+}
+
+/// Emits complete `OpenMC` continuous-energy XML decks (`materials.xml`, `geometry.xml`,
+/// `settings.xml`, `tallies.xml`, `core_lattice_index.csv`, `deck_meta.json`) into
+/// `<out_dir>/<preset>/` for every requested Superphénix preset.
+///
+/// # Errors
+/// Returns `Err(String)` if presets, bundle loading, geometry generation, or file I/O fails.
+pub(crate) fn emit_openmc_core_decks(
+    out_dir: &Path,
+    opts: &OpenMcCoreOpts,
+) -> Result<Vec<PathBuf>, String> {
+    if opts.presets.is_empty() {
+        return Err("emit_openmc_core_decks: at least one preset is required".to_string());
+    }
+    if opts.batches <= opts.inactive {
+        return Err(format!(
+            "batches ({}) must exceed inactive ({})",
+            opts.batches, opts.inactive
+        ));
+    }
+    let (zais, bounds_ev, lib_id) = resolve_zais_and_bounds(opts)?;
+    let lut = if let Some(dir) = &opts.bundle_dir {
+        let b = atome_io::load_bundle(dir).map_err(|e| format!("load bundle: {e:?}"))?;
+        resolve_spx_region_indices(&b)?
+    } else {
+        canonical_spx_lut()
+    };
+    let materials_xml =
+        build_materials_xml(lut, &zais, opts.t_fuel_k, opts.t_na_k, 17.90, opts.mode)?;
+    let settings_xml = build_settings_xml(opts);
+    let mut emitted_dirs = Vec::with_capacity(opts.presets.len());
+
+    for &preset in &opts.presets {
+        let map = load_spx_core_map_for_preset(Some(preset))?.map;
+        let p_dir = out_dir.join(preset.as_str());
+        fs::create_dir_all(&p_dir).map_err(|e| format!("mkdir '{}': {e}", p_dir.display()))?;
+        let geometry_xml = build_geometry_xml(&map, opts)?;
+        let tallies_xml = build_tallies_xml(map.assemblies.len(), &bounds_ev)?;
+        let index_csv = build_core_lattice_index_csv(&map);
+        let meta_json = format!(
+            "{{\n  \"preset\": \"{}\",\n  \"mode\": \"{}\",\n  \"library_id\": \"{lib_id}\",\n  \"n_nuclides\": {},\n  \"n_assemblies\": {},\n  \"t_fuel_k\": {:.2},\n  \"t_na_k\": {:.2},\n  \"scp_inner_ins\": {:.4},\n  \"scp_outer_ins\": {:.4},\n  \"sac_ins\": {:.4},\n  \"particles\": {},\n  \"batches\": {},\n  \"inactive\": {}\n}}\n",
+            preset.as_str(),
+            opts.mode.as_str(),
+            zais.len(),
+            map.assemblies.len(),
+            opts.t_fuel_k,
+            opts.t_na_k,
+            opts.scp_inner_ins,
+            opts.scp_outer_ins,
+            opts.sac_ins,
+            opts.particles,
+            opts.batches,
+            opts.inactive,
+        );
+        let files = [
+            ("materials.xml", materials_xml.as_str()),
+            ("geometry.xml", geometry_xml.as_str()),
+            ("settings.xml", settings_xml.as_str()),
+            ("tallies.xml", tallies_xml.as_str()),
+            ("core_lattice_index.csv", index_csv.as_str()),
+            ("deck_meta.json", meta_json.as_str()),
+        ];
+        for (fname, content) in files {
+            fs::write(p_dir.join(fname), content)
+                .map_err(|e| format!("write '{}': {e}", p_dir.join(fname).display()))?;
+        }
+        emitted_dirs.push(p_dir);
+    }
+    Ok(emitted_dirs)
+}
+
+const EMIT_CORE_USAGE: &str = "usage: atome-cli emit-openmc-core <out_dir> [--preset cmp|c1d|nominal|all] [--mode hom|het] [--bundle <dir>] [--starter] [--t-fuel <K>] [--t-na <K>] [--scp-ins <F>] [--particles <N>] [--batches <N>] [--inactive <N>]";
+
+fn parse_presets_arg(raw: &str) -> Result<Vec<SpxCorePreset>, String> {
+    if raw.eq_ignore_ascii_case("all") {
+        return Ok(vec![
+            SpxCorePreset::Cmp,
+            SpxCorePreset::C1d,
+            SpxCorePreset::Nominal,
+        ]);
+    }
+    let mut out = Vec::new();
+    for tok in raw.split(',') {
+        let t = tok.trim();
+        if !t.is_empty() {
+            out.push(SpxCorePreset::parse(t).map_err(|e| format!("preset '{t}': {e:?}"))?);
+        }
+    }
+    if out.is_empty() {
+        return Err("--preset must list cmp, c1d, nominal, or all".to_string());
+    }
+    Ok(out)
+}
+
+fn parse_openmc_core_args(args: &[String]) -> Result<(PathBuf, OpenMcCoreOpts), String> {
+    let dir = args.get(2).ok_or_else(|| EMIT_CORE_USAGE.to_owned())?;
+    let mut opts = OpenMcCoreOpts::default();
+    let mut i = 3_usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if flag == "--starter" {
+            opts.starter_zais = true;
+            i += 1;
+            continue;
+        }
+        let val = args
+            .get(i + 1)
+            .ok_or_else(|| format!("missing value after {flag}\n{EMIT_CORE_USAGE}"))?
+            .as_str();
+        match flag {
+            "--preset" | "--presets" => opts.presets = parse_presets_arg(val)?,
+            "--mode" => opts.mode = OpenMcCoreMode::parse(val)?,
+            "--bundle" => opts.bundle_dir = Some(PathBuf::from(val)),
+            "--t-fuel" => {
+                opts.t_fuel_k = val
+                    .parse()
+                    .map_err(|_| format!("invalid --t-fuel '{val}'"))?;
+            }
+            "--t-na" => opts.t_na_k = val.parse().map_err(|_| format!("invalid --t-na '{val}'"))?,
+            "--scp-ins" => {
+                let f: f64 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --scp-ins '{val}'"))?;
+                opts.scp_inner_ins = f;
+                opts.scp_outer_ins = f;
+            }
+            "--particles" => {
+                opts.particles = val
+                    .parse()
+                    .map_err(|_| format!("invalid --particles '{val}'"))?;
+            }
+            "--batches" => {
+                opts.batches = val
+                    .parse()
+                    .map_err(|_| format!("invalid --batches '{val}'"))?;
+            }
+            "--inactive" => {
+                opts.inactive = val
+                    .parse()
+                    .map_err(|_| format!("invalid --inactive '{val}'"))?;
+            }
+            other => {
+                return Err(format!(
+                    "emit-openmc-core: unknown flag '{other}'\n{EMIT_CORE_USAGE}"
+                ));
+            }
+        }
+        i += 2;
+    }
+    Ok((PathBuf::from(dir), opts))
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI dispatch prints emitted OpenMC core deck summary"
+)]
+pub(crate) fn dispatch_emit_openmc_core(args: &[String]) -> ExitCode {
+    let (dir, opts) = match parse_openmc_core_args(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    match emit_openmc_core_decks(&dir, &opts) {
+        Ok(paths) => {
+            for p in paths {
+                println!(
+                    "emit-openmc-core ok: mode={} -> {}",
+                    opts.mode.as_str(),
+                    p.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("emit-openmc-core error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "unit tests unwrap validated temporary OpenMC deck paths"
+)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn openmc_hex_lattice_coords_cover_919_unique_assemblies_clockwise() {
+        let coords = openmc_hex_lattice_coords(17);
+        assert_eq!(coords.len(), 919);
+        let uniq: BTreeSet<(i32, i32)> = coords.iter().copied().collect();
+        assert_eq!(uniq.len(), 919);
+        assert_eq!(coords[0], (0, 17));
+        assert_eq!(coords[1], (1, 16));
+        assert_eq!(coords[17], (17, 0));
+        assert_eq!(*coords.last().unwrap(), (0, 0));
+        for &(q, r) in &coords {
+            let ring = q.abs().max(r.abs()).max((q + r).abs());
+            assert!(ring <= 17);
+        }
+    }
+
+    #[test]
+    fn emit_openmc_core_hom_and_het_conserve_inventory_and_c0_naming() {
+        let dir = std::env::temp_dir().join("atome_cli_openmc_core_test");
+        let _ = fs::remove_dir_all(&dir);
+        let opts_hom = OpenMcCoreOpts {
+            presets: vec![
+                SpxCorePreset::Cmp,
+                SpxCorePreset::C1d,
+                SpxCorePreset::Nominal,
+            ],
+            mode: OpenMcCoreMode::Hom,
+            scp_inner_ins: 0.40,
+            scp_outer_ins: 0.40,
+            ..OpenMcCoreOpts::default()
+        };
+        let emitted = emit_openmc_core_decks(&dir.join("hom"), &opts_hom).unwrap();
+        assert_eq!(emitted.len(), 3);
+
+        let cmp_dir = &emitted[0];
+        let mats = fs::read_to_string(cmp_dir.join("materials.xml")).unwrap();
+        assert!(mats.contains("name=\"C0\""));
+        assert!(!mats.contains("name=\"C12\""));
+        assert!(mats.contains("temperature=\"900.00\""));
+        assert!(mats.contains("temperature=\"720.00\""));
+
+        let geom = fs::read_to_string(cmp_dir.join("geometry.xml")).unwrap();
+        assert!(geom.contains("<hex_lattice id=\"1000\" n_rings=\"18\" orientation=\"y\">"));
+        assert!(geom.contains("universe=\"2918\""));
+        assert!(geom.contains("universe=\"106\" material=\"6\" region=\"1 -4\""));
+        assert!(geom.contains("universe=\"106\" material=\"7\" region=\"4 -6\""));
+
+        let tallies = fs::read_to_string(cmp_dir.join("tallies.xml")).unwrap();
+        assert!(tallies.contains("type=\"universe\""));
+        assert!(tallies.contains("2000 "));
+        assert!(tallies.contains(" 2918</bins>"));
+
+        let opts_het = OpenMcCoreOpts {
+            presets: vec![SpxCorePreset::Cmp],
+            mode: OpenMcCoreMode::Het,
+            ..OpenMcCoreOpts::default()
+        };
+        let het_dir = emit_openmc_core_decks(&dir.join("het"), &opts_het).unwrap();
+        let het_geom = fs::read_to_string(het_dir[0].join("geometry.xml")).unwrap();
+        assert!(het_geom.contains("<hex_lattice id=\"41\" n_rings=\"10\""));
+        assert!(het_geom.contains("<hex_lattice id=\"43\" n_rings=\"6\""));
+        assert!(het_geom.contains("<hex_lattice id=\"44\" n_rings=\"4\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -62,8 +62,10 @@ mod host_hw;
 mod m0_m1_cli;
 mod m8c_cli;
 mod m8c_figures;
+mod m8c_g4_hero;
 mod m8c_steady;
 mod m8c_transient;
+mod openmc_core;
 mod oracle_cli;
 mod precision;
 mod profile;
@@ -73,6 +75,7 @@ mod profile_os;
 #[cfg(feature = "cuda")]
 mod report_gpu_cli;
 mod sfr_bench;
+mod sfr_bench_ce;
 mod sfr_bench_m7b;
 mod sfr_bench_m8a;
 mod sfr_bench_m9;
@@ -3416,15 +3419,18 @@ pub fn run() -> ExitCode {
             dispatch_demo_command(cmd, dir, &args)
         }
         "profile" => profile::dispatch_profile_command(&args),
+        "emit-openmc-core" => openmc_core::dispatch_emit_openmc_core(&args),
         "emit-core-map" | "spx-bench" | "oecd-sfr-bench" | "phenix-crw-bench" | "m7a-scorecard" => {
             sfr_bench_suite::dispatch_m7a_command(cmd, &args)
         }
+        "spx-ce-bench" => sfr_bench_ce::dispatch_spx_ce_bench(&args),
         "m7b-bench" => dispatch_m7b_command(&args),
         "m8a-bench" => sfr_bench_m8a::dispatch_m8a_bench(&args),
         "m9-bench" => sfr_bench_m9::dispatch_m9_bench(&args),
         "m9-replot" => sfr_bench_m9::run_m9_replot(&args[2..]),
         "uq-ensemble" => uq_cli::dispatch_uq_ensemble(&args),
         "m8c-bench" => m8c_cli::dispatch_m8c_bench(&args),
+        "m8c-g4-hero" => m8c_g4_hero::dispatch_m8c_g4_hero(&args),
         "m8c-replot" => m8c_figures::dispatch_m8c_replot(&args),
         "dump-oracle" => oracle_cli::dispatch_dump_oracle(&args),
         "cuda-probe" => dispatch_cuda_only_cmd("cuda-probe", &args),
@@ -3434,7 +3440,7 @@ pub fn run() -> ExitCode {
         "report-assets-gpu" => dispatch_cuda_only_cmd("report-assets-gpu", &args),
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | spx-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | m9-bench | m9-replot | uq-ensemble | m8c-bench | m8c-replot | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
+                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | emit-openmc-core | spx-bench | spx-ce-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | m9-bench | m9-replot | uq-ensemble | m8c-bench | m8c-g4-hero | m8c-replot | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
             );
             ExitCode::from(2)
         }

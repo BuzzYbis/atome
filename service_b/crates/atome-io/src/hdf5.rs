@@ -61,6 +61,29 @@ unsafe extern "C" {
         buf: *mut u8,
         expected_len: u64,
     ) -> std::ffi::c_int;
+    fn atome_h5_read_i32(
+        fid: i64,
+        path: *const std::ffi::c_char,
+        buf: *mut i32,
+        expected_len: u64,
+    ) -> std::ffi::c_int;
+    fn atome_h5_read_i64(
+        fid: i64,
+        path: *const std::ffi::c_char,
+        buf: *mut i64,
+        expected_len: u64,
+    ) -> std::ffi::c_int;
+    #[cfg(test)]
+    pub(crate) fn atome_h5_create_mock_openmc_sp(
+        path: *const std::ffi::c_char,
+        k_mean: f64,
+        k_std: f64,
+        n_realizations: i32,
+        tally_id: u32,
+        results: *const f64,
+        n_bins: u64,
+        n_scores: u64,
+    ) -> std::ffi::c_int;
 }
 
 pub(crate) struct Hdf5File {
@@ -268,6 +291,77 @@ impl Hdf5File {
         }
         Ok((shape, buf))
     }
+
+    pub(crate) fn read_i64_scalar(&self, h5_path: &str) -> Result<i64, SolverErr> {
+        let (shape, len) = self.dataset_info(h5_path)?;
+        if !(shape.is_empty() || shape == [1]) || len != 1 {
+            return Err(SolverErr::InvalidInput(format!(
+                "expected scalar int ([] or [1]) at '{h5_path}', got shape {shape:?} (len={len})"
+            )));
+        }
+        let cstr = CString::new(h5_path)
+            .map_err(|_| SolverErr::InvalidInput("invalid HDF5 path".to_string()))?;
+        let _guard = lock_hdf5();
+        let mut val64: i64 = 0;
+        // SAFETY: `val64` points to a valid initialized `i64` for length 1; `HDF5_LOCK` is held.
+        if unsafe { atome_h5_read_i64(self.fid, cstr.as_ptr(), &raw mut val64, 1) } == 0 {
+            return Ok(val64);
+        }
+        let mut val32: i32 = 0;
+        // SAFETY: `val32` points to a valid initialized `i32` for length 1; `HDF5_LOCK` is held.
+        if unsafe { atome_h5_read_i32(self.fid, cstr.as_ptr(), &raw mut val32, 1) } == 0 {
+            return Ok(i64::from(val32));
+        }
+        Err(SolverErr::InvalidInput(format!(
+            "failed to read signed integer scalar dataset '{h5_path}'"
+        )))
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct MockOpenMcSp<'a> {
+    pub(crate) k_mean: f64,
+    pub(crate) k_std: f64,
+    pub(crate) n_realizations: i32,
+    pub(crate) tally_id: u32,
+    pub(crate) results: &'a [f64],
+    pub(crate) n_bins: u64,
+    pub(crate) n_scores: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn create_mock_openmc_sp(path: &Path, spec: MockOpenMcSp<'_>) -> Result<(), SolverErr> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| SolverErr::InvalidInput("non-UTF8 test HDF5 path".to_string()))?;
+    let cstr = CString::new(s)
+        .map_err(|_| SolverErr::InvalidInput("interior NUL in test HDF5 path".to_string()))?;
+    let _guard = lock_hdf5();
+    let ptr = if spec.results.is_empty() {
+        std::ptr::null()
+    } else {
+        spec.results.as_ptr()
+    };
+    // SAFETY: `cstr` is NUL-terminated, `ptr` is valid for `n_bins * n_scores * 2` doubles (or null when zero), and `HDF5_LOCK` is held.
+    let rc = unsafe {
+        atome_h5_create_mock_openmc_sp(
+            cstr.as_ptr(),
+            spec.k_mean,
+            spec.k_std,
+            spec.n_realizations,
+            spec.tally_id,
+            ptr,
+            spec.n_bins,
+            spec.n_scores,
+        )
+    };
+    if rc != 0 {
+        return Err(SolverErr::InvalidInput(
+            "failed to create mock OpenMC statepoint".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl Drop for Hdf5File {

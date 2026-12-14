@@ -2126,6 +2126,7 @@ pub(crate) fn run_m9_bench_with_backend(
         fast: matches!(opts.precision.tier, PrecisionTier::Fast),
         precision: None,
         sector_120: false,
+        preset: None,
     };
     let setup = load_spx_bundle_and_map(&spx_opts)?;
     let lut = resolve_spx_region_indices(&setup.bundle)?;

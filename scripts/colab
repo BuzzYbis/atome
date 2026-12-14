@@ -442,7 +442,13 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 fi
 
 MAKE_EXTRA=()
-[[ -n "${BUNDLE_DIR}" ]] && MAKE_EXTRA+=("BUNDLE=${BUNDLE_DIR}")
+if [[ -n "${BUNDLE_DIR}" ]]; then
+  if [[ "${DRY_RUN}" -eq 0 && ! -f "${BUNDLE_DIR}/manifest.json" ]]; then
+    echo "error: --bundle ${BUNDLE_DIR}: missing manifest.json (check the unpacked bundle path or build it first with ./scripts/colab cpu --mode jeff)" >&2
+    exit 2
+  fi
+  MAKE_EXTRA+=("BUNDLE=${BUNDLE_DIR}")
+fi
 
 if [[ "${MODE}" != "jeff" ]]; then
   GPU_STEP="the CUDA build"
@@ -464,7 +470,7 @@ if [[ "${MODE}" != "jeff" ]]; then
     echo "[atome-colab] reusing existing v2 CPU-oracle fixtures in ${ORACLE_DIR}"
   fi
 
-  run_cmd make -C "${ROOT_DIR}" cuda-verify-oracle "ORACLE_DIR=${ORACLE_DIR}" "OUT_DIR=${CACHE_BASE}/m8b_runs/${GPU_SLOT}" ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+  run_cmd make -C "${ROOT_DIR}" cuda-verify-oracle "ORACLE_DIR=${ORACLE_DIR}" "OUT_DIR=${CACHE_BASE}/m8b_runs/${GPU_SLOT}"
 fi
 
 M8C_ENABLED=1
@@ -739,6 +745,9 @@ if [[ "${MODE}" == "jeff" ]]; then
     rm -rf export/colab_jeff && tar -xzf ${ARCHIVE_NAME}
   Then read export/colab_jeff/SUMMARY.txt; the bundle is in export/colab_jeff/jeff33_bundle.
 EOF
+  if [[ "${JEFF_STATUS}" == FAILED* ]]; then
+    exit 1
+  fi
 elif [[ "${MODE}" == "gpu" ]]; then
   cat <<EOF
 

@@ -962,6 +962,98 @@ pub fn write_scorecard_json(path: &Path, card: &BenchmarkScorecard) -> Result<()
     })
 }
 
+/// Parsed global `k_combined` and optional tally-1 per-bin score-0 statistics from an `OpenMC`
+/// v18.2 (`0.15.x`) HDF5 statepoint archive.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenMcCoreStatepoint {
+    /// Combined multiplication factor mean (`k_combined[0]`).
+    pub k_combined: f64,
+    /// Combined multiplication factor 1-sigma uncertainty (`k_combined[1]`).
+    pub k_std: f64,
+    /// Number of active realizations scored into tally `tally_id` (`0` if absent).
+    pub n_realizations: u64,
+    /// Score-0 mean tally per filter bin (`sum / n_realizations`).
+    pub bin_means: Vec<f64>,
+    /// Score-0 1-sigma sample standard deviation per filter bin.
+    pub bin_stds: Vec<f64>,
+}
+
+fn extract_openmc_tally_bins(
+    h5: &Hdf5File,
+    tally_id: u32,
+) -> Result<(u64, Vec<f64>, Vec<f64>), SolverErr> {
+    let prefix = format!("/tallies/tally {tally_id}");
+    let results_path = format!("{prefix}/results");
+    let nreal_path = format!("{prefix}/n_realizations");
+    if !h5.exists(&results_path)? || !h5.exists(&nreal_path)? {
+        return Ok((0, Vec::new(), Vec::new()));
+    }
+    let n_real_i = h5.read_i64_scalar(&nreal_path)?;
+    if n_real_i <= 0 {
+        return Err(SolverErr::InvalidInput(format!(
+            "OpenMC tally {tally_id} has non-positive n_realizations ({n_real_i})"
+        )));
+    }
+    let n_real_u = u64::try_from(n_real_i).map_err(|_| {
+        SolverErr::InvalidInput(format!("OpenMC n_realizations overflow ({n_real_i})"))
+    })?;
+    let n_real_f = atome_kernel::cast::u64_to_f64(n_real_u);
+    let (shape, raw) = h5.read_f64_vec(&results_path)?;
+    if shape.len() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] != 2 {
+        return Err(SolverErr::InvalidInput(format!(
+            "OpenMC tally {tally_id} results shape {shape:?} must be [n_bins > 0, n_scores > 0, 2]"
+        )));
+    }
+    let (n_bins, n_scores) = (shape[0], shape[1]);
+    let mut means = Vec::with_capacity(n_bins);
+    let mut stds = Vec::with_capacity(n_bins);
+    for b in 0..n_bins {
+        let base = b * n_scores * 2;
+        let sum = raw[base];
+        let sum_sq = raw[base + 1];
+        let mean = sum / n_real_f;
+        let std = if n_real_u > 1 {
+            let var = ((sum_sq / n_real_f) - mean.powi(2)).max(0.0)
+                / atome_kernel::cast::u64_to_f64(n_real_u - 1);
+            var.sqrt()
+        } else {
+            0.0
+        };
+        means.push(mean);
+        stds.push(std);
+    }
+    Ok((n_real_u, means, stds))
+}
+
+/// Reads an `OpenMC` v18.2 (`0.15.x`) HDF5 statepoint (`k_combined` and optional `tally_id`
+/// score-0 bin means and 1-sigma uncertainties).
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] if the file cannot be opened, `/k_combined` is missing
+/// or invalid, or present tally datasets have malformed shapes or non-positive realizations.
+pub fn load_openmc_core_statepoint(
+    path: &Path,
+    tally_id: u32,
+) -> Result<OpenMcCoreStatepoint, SolverErr> {
+    let h5 = Hdf5File::open_readonly(path)?;
+    let k_pair = h5.read_f64_shaped("/k_combined", &[2])?;
+    let (k_combined, k_std) = (k_pair[0], k_pair[1]);
+    if !k_combined.is_finite() || k_combined <= 0.0 || !k_std.is_finite() || k_std < 0.0 {
+        return Err(SolverErr::InvalidInput(format!(
+            "invalid OpenMC /k_combined values ({k_combined}, {k_std}) in '{}'",
+            path.display()
+        )));
+    }
+    let (n_realizations, bin_means, bin_stds) = extract_openmc_tally_bins(&h5, tally_id)?;
+    Ok(OpenMcCoreStatepoint {
+        k_combined,
+        k_std,
+        n_realizations,
+        bin_means,
+        bin_stds,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,5 +1160,56 @@ mod tests {
             117_493
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openmc_statepoint_reader_parses_k_and_tally_means_and_stds() {
+        let dir = std::env::temp_dir().join("atome_io_openmc_sp_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("statepoint.10.h5");
+
+        // 2 realizations of bin0 = [2.0, 4.0] (mean=3.0, std=1.0), bin1 = [5.0, 5.0] (mean=5.0, std=0.0).
+        // Each bin has 2 scores; score 0 is read.
+        let results = vec![
+            6.0_f64, 20.0, 0.0, 0.0, // bin 0, scores 0..1
+            10.0, 50.0, 1.0, 1.0, // bin 1, scores 0..1
+        ];
+        crate::hdf5::create_mock_openmc_sp(
+            &path,
+            crate::hdf5::MockOpenMcSp {
+                k_mean: 1.00234,
+                k_std: 0.00018,
+                n_realizations: 2,
+                tally_id: 1,
+                results: &results,
+                n_bins: 2,
+                n_scores: 2,
+            },
+        )
+        .unwrap();
+
+        let sp = load_openmc_core_statepoint(&path, 1).unwrap();
+        assert!((sp.k_combined - 1.00234).abs() < 1e-14);
+        assert!((sp.k_std - 0.00018).abs() < 1e-14);
+        assert_eq!(sp.n_realizations, 2);
+        assert_eq!(sp.bin_means.len(), 2);
+        assert!((sp.bin_means[0] - 3.0).abs() < 1e-14);
+        assert!((sp.bin_stds[0] - 1.0).abs() < 1e-14);
+        assert!((sp.bin_means[1] - 5.0).abs() < 1e-14);
+        assert!(sp.bin_stds[1].abs() < 1e-14);
+
+        let absent_tally = load_openmc_core_statepoint(&path, 9).unwrap();
+        assert_eq!(absent_tally.n_realizations, 0);
+        assert!(absent_tally.bin_means.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openmc_statepoint_reader_rejects_missing_file() {
+        let missing = std::env::temp_dir().join("atome_io_nonexistent_sp_99999.h5");
+        let err = load_openmc_core_statepoint(&missing, 1).unwrap_err();
+        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
     }
 }

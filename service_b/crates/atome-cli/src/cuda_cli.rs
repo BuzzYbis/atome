@@ -1138,15 +1138,13 @@ fn run_m8b_oracle_stage(
     lib: &GpuKernelLibrary,
     out_dir: &Path,
     oracle_dir: Option<&Path>,
-    bundle_dir: Option<&Path>,
 ) -> Result<(Option<GpuOracleParityReport>, usize), String> {
     let Some(odir) = resolve_oracle_dir_opt(oracle_dir) else {
         return Ok((None, 0));
     };
     let loaded = read_cpu_oracle_dir(&odir).map_err(|e| format!("m8b oracle read: {e:?}"))?;
     let fast_oracle = loaded.spx.n_axial <= 8;
-    let oracle_conf1 =
-        build_spx_oracle_conf1_op(&loaded.spx.mesh_subdivision, fast_oracle, bundle_dir)?;
+    let oracle_conf1 = build_spx_oracle_conf1_op(&loaded.spx.mesh_subdivision, fast_oracle, None)?;
     let rep = verify_gpu_against_cpu_oracle(
         rt,
         lib,
@@ -1495,8 +1493,7 @@ fn execute_m8b_gpu_stages(
     oracle_dir: Option<&Path>,
 ) -> Result<M8bGpuPassOut, String> {
     let t_orac = Instant::now();
-    let (oracle_report, _) =
-        run_m8b_oracle_stage(&ctx.rt, &ctx.lib, out_dir, oracle_dir, bundle_dir)?;
+    let (oracle_report, _) = run_m8b_oracle_stage(&ctx.rt, &ctx.lib, out_dir, oracle_dir)?;
     let oracle_wall_s = t_orac.elapsed().as_secs_f64();
     println!("[m8b_bench] oracle OK in {oracle_wall_s:.2}s");
     let _ = std::io::stdout().flush();

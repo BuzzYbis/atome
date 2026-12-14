@@ -15,12 +15,15 @@
 
 use rayon::prelude::*;
 
+use crate::CmfdGroupMode;
+use crate::sp3::TransportMode;
+
 use super::{
     AggState, CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CmfdConfig, CmfdEigenSolution,
     CmfdMeshCache, CoarseGroupMap, CoarseRestriction, Direction, EigenConfig, EigenSolution,
     EigenTol, FluxVec, GeometryEngine, HostResidentBackend, HostRestrict, Instant, MacroXsField,
     MultiGroupOperator, ResidentBuffers, ResidentCmfdBackend, ResidentProblem, ResidentState,
-    ResidentTables, SolverErr, SpatialAgg, build_tables, canonicalize_sign,
+    ResidentTables, SolverErr, SpatialAgg, build_tables, canonicalize_sign_meta,
     coarse_adaptive_schedule, coarse_solve_state, damping_accepts_convergence, damping_level_next,
     damping_omega, eisenstat_walker_tol, elapsed_ns, no_progress, node_prolong_ratios,
     progress_best_cycle, resident_cmfd_unsupported, restart_progress_on_failed_check,
@@ -69,6 +72,95 @@ pub trait BatchedResidentBackend {
         &mut self,
         mask: &[bool],
         hosts: &[HostRestrict<'_>],
+        outs: &mut [CoarseRestriction],
+    ) -> Result<(), SolverErr>;
+
+    /// Prolongation of each masked lane by its node ratios (`None`: copy); returns whether each
+    /// lane's fission source could be normalized.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn prolong_work(
+        &mut self,
+        mask: &[bool],
+        ratios: &[Option<&[f64]>],
+    ) -> Result<Vec<bool>, SolverErr>;
+
+    /// One fine sweep of every masked lane, updating its `k`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn sweep_work(
+        &mut self,
+        mask: &[bool],
+        k: &mut [f64],
+        inner: &[InnerCfg],
+    ) -> Result<(), SolverErr>;
+
+    /// `(dphi, dq)` of each masked lane's work iterate against its committed one.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn deltas(&mut self, mask: &[bool]) -> Result<Vec<(f64, f64)>, SolverErr>;
+
+    /// Commits the masked lanes' work iterates.
+    fn commit(&mut self, mask: &[bool]);
+
+    /// Saves the masked lanes' committed iterates as their best.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn save_best(&mut self, mask: &[bool]) -> Result<(), SolverErr>;
+
+    /// Fine eigen-residual of each masked lane at its `k`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn residual(&mut self, mask: &[bool], k: &[f64]) -> Result<Vec<f64>, SolverErr>;
+
+    /// Downloads `lane`'s committed (or best) flux.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn download(&mut self, lane: usize, best: bool, out: &mut [f64]) -> Result<(), SolverErr>;
+}
+
+/// Streaming variant of [`BatchedResidentBackend`] whose `restrict_streaming` operates solely
+/// on device-resident (or backend-owned) state without borrowing host cross sections or operators.
+pub trait StreamingBatchedBackend {
+    /// Number of lanes.
+    fn lanes(&self) -> usize;
+
+    /// Warm start of `lane` from `phi`; `false` when it cannot be used (flat start instead).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn init_warm(&mut self, lane: usize, phi: &[f64]) -> Result<bool, SolverErr>;
+
+    /// Flat start of the masked lanes.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn init_flat(&mut self, mask: &[bool]) -> Result<(), SolverErr>;
+
+    /// One start-up sweep of the masked lanes; returns each lane's Rayleigh `k` when `rayleigh`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn init_sweep(
+        &mut self,
+        mask: &[bool],
+        inner: &[InnerCfg],
+        rayleigh: bool,
+    ) -> Result<Vec<f64>, SolverErr>;
+
+    /// Restriction of the masked lanes' work iterates into `outs`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] on a backend failure.
+    fn restrict_streaming(
+        &mut self,
+        mask: &[bool],
         outs: &mut [CoarseRestriction],
     ) -> Result<(), SolverErr>;
 
@@ -253,6 +345,164 @@ impl BatchedResidentBackend for HostBatchedBackend<'_> {
     }
 }
 
+/// CPU [`StreamingBatchedBackend`] wrapping [`HostBatchedBackend`] alongside prebuilt
+/// restriction views (used by parity tests and CPU fallback runs).
+pub struct HostStreamingBackend<'a> {
+    inner: HostBatchedBackend<'a>,
+    xs: Vec<&'a MacroXsField>,
+    caches: Vec<CmfdMeshCache>,
+    aggs: Vec<AggState>,
+    group_map: CoarseGroupMap,
+    flux_floor: f64,
+}
+
+impl<'a> HostStreamingBackend<'a> {
+    /// Builds a host streaming backend matching `(mesh, xs, ops, cmfd_cfg)`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if slice lengths differ or restriction aggregation fails.
+    pub fn new(
+        mesh: &dyn GeometryEngine,
+        xs: &[&'a MacroXsField],
+        ops: &[&'a MultiGroupOperator],
+        cmfd_cfg: &CmfdConfig,
+    ) -> Result<Self, SolverErr> {
+        let Some(&first) = ops.first() else {
+            return Err(SolverErr::InvalidInput(
+                "HostStreamingBackend requires at least one lane".to_owned(),
+            ));
+        };
+        if xs.len() != ops.len() {
+            return Err(SolverErr::InvalidInput(
+                "HostStreamingBackend xs/ops length mismatch".to_owned(),
+            ));
+        }
+        let group_map = CoarseGroupMap::build(first.n_groups, cmfd_cfg.group_mode)?;
+        let mut caches = Vec::with_capacity(ops.len());
+        let mut aggs = Vec::with_capacity(ops.len());
+        for (&x, &op) in xs.iter().zip(ops) {
+            let cache = CmfdMeshCache::build(
+                mesh,
+                x,
+                op.mode,
+                &group_map,
+                Direction::Forward,
+                op.cell_pattern(),
+            )?;
+            let agg = AggState::build(
+                mesh,
+                &cache,
+                group_map.n_coarse,
+                SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
+                cmfd_cfg.coarse_gmres_restart,
+            )?;
+            caches.push(cache);
+            aggs.push(agg);
+        }
+        let inner = {
+            let tables = xs
+                .iter()
+                .zip(ops)
+                .zip(&caches)
+                .zip(&aggs)
+                .map(|(((x, op), cache), agg)| {
+                    build_tables(
+                        &ResidentProblem {
+                            op,
+                            xs: x,
+                            cache,
+                            group_map: &group_map,
+                            dir: Direction::Forward,
+                            keff_fwd: None,
+                        },
+                        agg,
+                        cmfd_cfg,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            HostBatchedBackend::new(ops, &tables)
+        };
+        Ok(Self {
+            inner,
+            xs: xs.to_vec(),
+            caches,
+            aggs,
+            group_map,
+            flux_floor: cmfd_cfg.flux_floor,
+        })
+    }
+}
+
+impl StreamingBatchedBackend for HostStreamingBackend<'_> {
+    fn lanes(&self) -> usize {
+        self.inner.lanes()
+    }
+    fn init_warm(&mut self, lane: usize, phi: &[f64]) -> Result<bool, SolverErr> {
+        BatchedResidentBackend::init_warm(&mut self.inner, lane, phi)
+    }
+    fn init_flat(&mut self, mask: &[bool]) -> Result<(), SolverErr> {
+        BatchedResidentBackend::init_flat(&mut self.inner, mask)
+    }
+    fn init_sweep(
+        &mut self,
+        mask: &[bool],
+        inner: &[InnerCfg],
+        rayleigh: bool,
+    ) -> Result<Vec<f64>, SolverErr> {
+        BatchedResidentBackend::init_sweep(&mut self.inner, mask, inner, rayleigh)
+    }
+    fn restrict_streaming(
+        &mut self,
+        mask: &[bool],
+        outs: &mut [CoarseRestriction],
+    ) -> Result<(), SolverErr> {
+        let hosts: Vec<HostRestrict<'_>> = self
+            .caches
+            .iter()
+            .zip(&self.aggs)
+            .zip(&self.xs)
+            .map(|((cache, agg), &xs)| HostRestrict {
+                cache,
+                agg,
+                xs,
+                group_map: &self.group_map,
+                flux_floor: self.flux_floor,
+            })
+            .collect();
+        BatchedResidentBackend::restrict(&mut self.inner, mask, &hosts, outs)
+    }
+    fn prolong_work(
+        &mut self,
+        mask: &[bool],
+        ratios: &[Option<&[f64]>],
+    ) -> Result<Vec<bool>, SolverErr> {
+        BatchedResidentBackend::prolong_work(&mut self.inner, mask, ratios)
+    }
+    fn sweep_work(
+        &mut self,
+        mask: &[bool],
+        k: &mut [f64],
+        inner: &[InnerCfg],
+    ) -> Result<(), SolverErr> {
+        BatchedResidentBackend::sweep_work(&mut self.inner, mask, k, inner)
+    }
+    fn deltas(&mut self, mask: &[bool]) -> Result<Vec<(f64, f64)>, SolverErr> {
+        BatchedResidentBackend::deltas(&mut self.inner, mask)
+    }
+    fn commit(&mut self, mask: &[bool]) {
+        BatchedResidentBackend::commit(&mut self.inner, mask);
+    }
+    fn save_best(&mut self, mask: &[bool]) -> Result<(), SolverErr> {
+        BatchedResidentBackend::save_best(&mut self.inner, mask)
+    }
+    fn residual(&mut self, mask: &[bool], k: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        BatchedResidentBackend::residual(&mut self.inner, mask, k)
+    }
+    fn download(&mut self, lane: usize, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+        BatchedResidentBackend::download(&mut self.inner, lane, best, out)
+    }
+}
+
 /// One lane of a batched solve: its cross sections, operator and optional warm start.
 #[derive(Clone, Copy)]
 pub struct BatchMember<'a> {
@@ -302,18 +552,270 @@ fn cycle_inner_cfg(st: &ResidentState, tol: &EigenTol, eigen_cfg: &EigenConfig) 
     (inner_tol, eigen_cfg.allow_upscatter, eigen_cfg.max_inner)
 }
 
+/// Shared per-lane state interface across resident batched and streaming-batched drivers.
+trait CycleLaneState {
+    fn dims(&self) -> (usize, usize, usize, TransportMode);
+    fn coarse_refs(
+        &mut self,
+    ) -> (
+        &mut AggState,
+        &mut ResidentBuffers,
+        &mut ResidentState,
+        &[f64],
+        &CoarseGroupMap,
+    );
+    fn st(&self) -> &ResidentState;
+    fn st_mut(&mut self) -> &mut ResidentState;
+    fn ratio_slice(&self) -> &[f64];
+    fn take_restriction(&mut self) -> CoarseRestriction;
+    fn put_restriction(&mut self, r: CoarseRestriction);
+}
+
+impl CycleLaneState for Lane<'_> {
+    fn dims(&self) -> (usize, usize, usize, TransportMode) {
+        (
+            self.p.op.total_dof(),
+            self.p.op.n_groups,
+            self.p.op.n_cells,
+            self.p.op.mode,
+        )
+    }
+
+    fn coarse_refs(
+        &mut self,
+    ) -> (
+        &mut AggState,
+        &mut ResidentBuffers,
+        &mut ResidentState,
+        &[f64],
+        &CoarseGroupMap,
+    ) {
+        (
+            &mut self.agg,
+            &mut self.bufs,
+            &mut self.st,
+            &self.p.cache.cell_volumes,
+            self.p.group_map,
+        )
+    }
+
+    fn st(&self) -> &ResidentState {
+        &self.st
+    }
+
+    fn st_mut(&mut self) -> &mut ResidentState {
+        &mut self.st
+    }
+
+    fn ratio_slice(&self) -> &[f64] {
+        &self.bufs.ratio
+    }
+
+    fn take_restriction(&mut self) -> CoarseRestriction {
+        std::mem::replace(&mut self.bufs.restriction, CoarseRestriction::zeros(0, 0))
+    }
+
+    fn put_restriction(&mut self, r: CoarseRestriction) {
+        self.bufs.restriction = r;
+    }
+}
+
+/// Metadata kept per streamed lane in host RAM (`~10 MB` instead of `~4.6 GB` for XS + Op + Cache).
+struct StreamedLane<'a> {
+    agg: AggState,
+    bufs: ResidentBuffers,
+    st: ResidentState,
+    total_dof: usize,
+    n_groups: usize,
+    n_cells: usize,
+    mode: TransportMode,
+    cell_volumes: &'a [f64],
+    group_map: &'a CoarseGroupMap,
+}
+
+impl CycleLaneState for StreamedLane<'_> {
+    fn dims(&self) -> (usize, usize, usize, TransportMode) {
+        (self.total_dof, self.n_groups, self.n_cells, self.mode)
+    }
+
+    fn coarse_refs(
+        &mut self,
+    ) -> (
+        &mut AggState,
+        &mut ResidentBuffers,
+        &mut ResidentState,
+        &[f64],
+        &CoarseGroupMap,
+    ) {
+        (
+            &mut self.agg,
+            &mut self.bufs,
+            &mut self.st,
+            self.cell_volumes,
+            self.group_map,
+        )
+    }
+
+    fn st(&self) -> &ResidentState {
+        &self.st
+    }
+
+    fn st_mut(&mut self) -> &mut ResidentState {
+        &mut self.st
+    }
+
+    fn ratio_slice(&self) -> &[f64] {
+        &self.bufs.ratio
+    }
+
+    fn take_restriction(&mut self) -> CoarseRestriction {
+        std::mem::replace(&mut self.bufs.restriction, CoarseRestriction::zeros(0, 0))
+    }
+
+    fn put_restriction(&mut self, r: CoarseRestriction) {
+        self.bufs.restriction = r;
+    }
+}
+
+trait CycleBackendOps {
+    fn init_warm(&mut self, lane: usize, phi: &[f64]) -> Result<bool, SolverErr>;
+    fn init_flat(&mut self, mask: &[bool]) -> Result<(), SolverErr>;
+    fn init_sweep(
+        &mut self,
+        mask: &[bool],
+        inner: &[InnerCfg],
+        rayleigh: bool,
+    ) -> Result<Vec<f64>, SolverErr>;
+    fn prolong_work(
+        &mut self,
+        mask: &[bool],
+        ratios: &[Option<&[f64]>],
+    ) -> Result<Vec<bool>, SolverErr>;
+    fn sweep_work(
+        &mut self,
+        mask: &[bool],
+        k: &mut [f64],
+        inner: &[InnerCfg],
+    ) -> Result<(), SolverErr>;
+    fn deltas(&mut self, mask: &[bool]) -> Result<Vec<(f64, f64)>, SolverErr>;
+    fn commit(&mut self, mask: &[bool]);
+    fn save_best(&mut self, mask: &[bool]) -> Result<(), SolverErr>;
+    fn residual(&mut self, mask: &[bool], k: &[f64]) -> Result<Vec<f64>, SolverErr>;
+    fn download(&mut self, lane: usize, best: bool, out: &mut [f64]) -> Result<(), SolverErr>;
+}
+
+impl<B: BatchedResidentBackend> CycleBackendOps for B {
+    fn init_warm(&mut self, lane: usize, phi: &[f64]) -> Result<bool, SolverErr> {
+        BatchedResidentBackend::init_warm(self, lane, phi)
+    }
+    fn init_flat(&mut self, mask: &[bool]) -> Result<(), SolverErr> {
+        BatchedResidentBackend::init_flat(self, mask)
+    }
+    fn init_sweep(
+        &mut self,
+        mask: &[bool],
+        inner: &[InnerCfg],
+        rayleigh: bool,
+    ) -> Result<Vec<f64>, SolverErr> {
+        BatchedResidentBackend::init_sweep(self, mask, inner, rayleigh)
+    }
+    fn prolong_work(
+        &mut self,
+        mask: &[bool],
+        ratios: &[Option<&[f64]>],
+    ) -> Result<Vec<bool>, SolverErr> {
+        BatchedResidentBackend::prolong_work(self, mask, ratios)
+    }
+    fn sweep_work(
+        &mut self,
+        mask: &[bool],
+        k: &mut [f64],
+        inner: &[InnerCfg],
+    ) -> Result<(), SolverErr> {
+        BatchedResidentBackend::sweep_work(self, mask, k, inner)
+    }
+    fn deltas(&mut self, mask: &[bool]) -> Result<Vec<(f64, f64)>, SolverErr> {
+        BatchedResidentBackend::deltas(self, mask)
+    }
+    fn commit(&mut self, mask: &[bool]) {
+        BatchedResidentBackend::commit(self, mask);
+    }
+    fn save_best(&mut self, mask: &[bool]) -> Result<(), SolverErr> {
+        BatchedResidentBackend::save_best(self, mask)
+    }
+    fn residual(&mut self, mask: &[bool], k: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        BatchedResidentBackend::residual(self, mask, k)
+    }
+    fn download(&mut self, lane: usize, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+        BatchedResidentBackend::download(self, lane, best, out)
+    }
+}
+
+struct StreamingAdapter<'a, B>(&'a mut B);
+
+impl<B: StreamingBatchedBackend> CycleBackendOps for StreamingAdapter<'_, B> {
+    fn init_warm(&mut self, lane: usize, phi: &[f64]) -> Result<bool, SolverErr> {
+        self.0.init_warm(lane, phi)
+    }
+    fn init_flat(&mut self, mask: &[bool]) -> Result<(), SolverErr> {
+        self.0.init_flat(mask)
+    }
+    fn init_sweep(
+        &mut self,
+        mask: &[bool],
+        inner: &[InnerCfg],
+        rayleigh: bool,
+    ) -> Result<Vec<f64>, SolverErr> {
+        self.0.init_sweep(mask, inner, rayleigh)
+    }
+    fn prolong_work(
+        &mut self,
+        mask: &[bool],
+        ratios: &[Option<&[f64]>],
+    ) -> Result<Vec<bool>, SolverErr> {
+        self.0.prolong_work(mask, ratios)
+    }
+    fn sweep_work(
+        &mut self,
+        mask: &[bool],
+        k: &mut [f64],
+        inner: &[InnerCfg],
+    ) -> Result<(), SolverErr> {
+        self.0.sweep_work(mask, k, inner)
+    }
+    fn deltas(&mut self, mask: &[bool]) -> Result<Vec<(f64, f64)>, SolverErr> {
+        self.0.deltas(mask)
+    }
+    fn commit(&mut self, mask: &[bool]) {
+        self.0.commit(mask);
+    }
+    fn save_best(&mut self, mask: &[bool]) -> Result<(), SolverErr> {
+        self.0.save_best(mask)
+    }
+    fn residual(&mut self, mask: &[bool], k: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        self.0.residual(mask, k)
+    }
+    fn download(&mut self, lane: usize, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+        self.0.download(lane, best, out)
+    }
+}
+
 /// The node half of a lane's cycle after its restriction: CPU node solve and prolongation
-/// ratios (`(k_est, prolonged)`, as the single-lane cycle without a device node solver).
-fn lane_coarse_half(lane: &mut Lane<'_>, cmfd_cfg: &CmfdConfig, tol: &EigenTol) -> (f64, bool) {
-    let Lane { p, agg, bufs, st } = lane;
+/// ratios (`(k_est, prolonged)`).
+fn lane_coarse_half<L: CycleLaneState>(
+    lane: &mut L,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+) -> (f64, bool) {
+    let (agg, bufs, st, cell_volumes, group_map) = lane.coarse_refs();
     let sched = coarse_adaptive_schedule(st.outer_rel, tol.fiss_tol, cmfd_cfg.coarse_max_outer);
     agg.load_restriction(&bufs.restriction);
-    let Some(k_c) = coarse_solve_state(agg, p.group_map, cmfd_cfg, sched, st.k) else {
+    let Some(k_c) = coarse_solve_state(agg, group_map, cmfd_cfg, sched, st.k) else {
         return (st.k, false);
     };
     let omega = damping_omega(st.omega_level);
     if node_prolong_ratios(
-        &p.cache.cell_volumes,
+        cell_volumes,
         agg.spatial_agg(),
         agg.node_fluxes(),
         cmfd_cfg,
@@ -326,20 +828,49 @@ fn lane_coarse_half(lane: &mut Lane<'_>, cmfd_cfg: &CmfdConfig, tol: &EigenTol) 
     }
 }
 
+fn finish_coarse_half<L: CycleLaneState + Send>(
+    lanes: &mut [L],
+    active: &[bool],
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    t_cmfd: Instant,
+) -> (Vec<f64>, Vec<bool>) {
+    // The lanes' node solves are independent: they run in parallel on the host.
+    let (k_est, prolonged): (Vec<f64>, Vec<bool>) = lanes
+        .par_iter_mut()
+        .zip(active.par_iter())
+        .map(|(lane, &on)| {
+            if on {
+                lane_coarse_half(lane, cmfd_cfg, tol)
+            } else {
+                (0.0, false)
+            }
+        })
+        .unzip();
+    let cmfd_ns = elapsed_ns(t_cmfd);
+    for (lane, _) in lanes.iter_mut().zip(active).filter(|(_, a)| **a) {
+        let st = lane.st_mut();
+        st.cmfd_wall_ns = st.cmfd_wall_ns.saturating_add(cmfd_ns);
+        st.cmfd_cycles += 1;
+    }
+    (k_est, prolonged)
+}
+
 /// CPU Wielandt fallback of a stalled lane from its best iterate.
-fn lane_fallback<B: BatchedResidentBackend>(
-    lane: &Lane<'_>,
+fn lane_fallback_with_op<L: CycleLaneState, B: CycleBackendOps>(
+    lane: &L,
     l: usize,
+    op: &MultiGroupOperator,
     eigen_cfg: &EigenConfig,
     tol: &EigenTol,
     backend: &mut B,
 ) -> Result<CmfdEigenSolution, SolverErr> {
-    let mut best = vec![0.0_f64; lane.p.op.total_dof()];
+    let st = lane.st();
+    let mut best = vec![0.0_f64; op.total_dof()];
     backend.download(l, true, &mut best)?;
-    let st = &lane.st;
     wielandt_fallback_solution(
-        lane.p.op,
-        (lane.p.dir, lane.p.keff_fwd),
+        op,
+        (Direction::Forward, None),
         eigen_cfg,
         tol,
         best,
@@ -394,9 +925,9 @@ fn build_lanes<'a>(
 
 /// Start-up of the batch: warm lanes upload their guess, the others take the flat start and the
 /// start-up sweeps together; then every lane saves its iterate as its best.
-fn batched_init<B: BatchedResidentBackend>(
-    members: &[BatchMember<'_>],
-    lanes: &mut [Lane<'_>],
+fn cycle_init<L: CycleLaneState, B: CycleBackendOps>(
+    guesses: &[Option<(&FluxVec, f64)>],
+    lanes: &mut [L],
     backend: &mut B,
     eigen_cfg: &EigenConfig,
     cmfd_cfg: &CmfdConfig,
@@ -405,9 +936,9 @@ fn batched_init<B: BatchedResidentBackend>(
     let t0 = Instant::now();
     let n_lanes = lanes.len();
     let mut cold = vec![false; n_lanes];
-    for (l, (m, lane)) in members.iter().zip(lanes.iter_mut()).enumerate() {
-        let total = lane.p.op.total_dof();
-        let warm = match m.guess {
+    for (l, (guess, lane)) in guesses.iter().zip(lanes.iter_mut()).enumerate() {
+        let (total, _, _, _) = lane.dims();
+        let warm = match *guess {
             Some((phi0, k0))
                 if phi0.0.len() == total
                     && phi0.0.iter().all(|v| v.is_finite())
@@ -419,7 +950,7 @@ fn batched_init<B: BatchedResidentBackend>(
             _ => None,
         };
         match warm {
-            Some(k0) => lane.st.k = k0,
+            Some(k0) => lane.st_mut().k = k0,
             None => cold[l] = true,
         }
     }
@@ -434,21 +965,23 @@ fn batched_init<B: BatchedResidentBackend>(
         for _ in 1..cmfd_cfg.init_sweeps.max(1) {
             backend.init_sweep(&cold, &inner, false)?;
             for (lane, _) in lanes.iter_mut().zip(&cold).filter(|(_, c)| **c) {
-                lane.st.fine_sweeps += 1;
+                lane.st_mut().fine_sweeps += 1;
             }
         }
         let k = backend.init_sweep(&cold, &inner, true)?;
         for ((lane, &c), &kl) in lanes.iter_mut().zip(&cold).zip(&k) {
             if c {
-                lane.st.k = kl;
-                lane.st.fine_sweeps += 1;
+                let st = lane.st_mut();
+                st.k = kl;
+                st.fine_sweeps += 1;
             }
         }
     }
     let init_ns = elapsed_ns(t0);
     for lane in lanes.iter_mut() {
-        lane.st.fine_wall_ns = lane.st.fine_wall_ns.saturating_add(init_ns);
-        lane.st.best_k = lane.st.k;
+        let st = lane.st_mut();
+        st.fine_wall_ns = st.fine_wall_ns.saturating_add(init_ns);
+        st.best_k = st.k;
     }
     backend.save_best(&vec![true; n_lanes])
 }
@@ -465,7 +998,7 @@ fn batched_coarse_half<B: BatchedResidentBackend>(
     let t_cmfd = Instant::now();
     let mut outs: Vec<CoarseRestriction> = lanes
         .iter_mut()
-        .map(|lane| std::mem::replace(&mut lane.bufs.restriction, CoarseRestriction::zeros(0, 0)))
+        .map(CycleLaneState::take_restriction)
         .collect();
     let res = {
         let hosts: Vec<HostRestrict<'_>> = lanes
@@ -481,27 +1014,31 @@ fn batched_coarse_half<B: BatchedResidentBackend>(
         backend.restrict(active, &hosts, &mut outs)
     };
     for (lane, out) in lanes.iter_mut().zip(outs) {
-        lane.bufs.restriction = out;
+        lane.put_restriction(out);
     }
     res?;
-    // The lanes' node solves are independent: they run in parallel on the host.
-    let (k_est, prolonged): (Vec<f64>, Vec<bool>) = lanes
-        .par_iter_mut()
-        .zip(active.par_iter())
-        .map(|(lane, &on)| {
-            if on {
-                lane_coarse_half(lane, cmfd_cfg, tol)
-            } else {
-                (0.0, false)
-            }
-        })
-        .unzip();
-    let cmfd_ns = elapsed_ns(t_cmfd);
-    for (lane, _) in lanes.iter_mut().zip(active).filter(|(_, a)| **a) {
-        lane.st.cmfd_wall_ns = lane.st.cmfd_wall_ns.saturating_add(cmfd_ns);
-        lane.st.cmfd_cycles += 1;
+    Ok(finish_coarse_half(lanes, active, cmfd_cfg, tol, t_cmfd))
+}
+
+/// Coarse half of a streaming cycle (restriction runs in backend without host operators).
+fn streaming_coarse_half<B: StreamingBatchedBackend>(
+    lanes: &mut [StreamedLane<'_>],
+    backend: &mut B,
+    active: &[bool],
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+) -> Result<(Vec<f64>, Vec<bool>), SolverErr> {
+    let t_cmfd = Instant::now();
+    let mut outs: Vec<CoarseRestriction> = lanes
+        .iter_mut()
+        .map(CycleLaneState::take_restriction)
+        .collect();
+    let res = backend.restrict_streaming(active, &mut outs);
+    for (lane, out) in lanes.iter_mut().zip(outs) {
+        lane.put_restriction(out);
     }
-    Ok((k_est, prolonged))
+    res?;
+    Ok(finish_coarse_half(lanes, active, cmfd_cfg, tol, t_cmfd))
 }
 
 /// Fine half of a cycle: prolongation, sweeps, deltas and the convergence checks of every active
@@ -511,8 +1048,8 @@ fn batched_coarse_half<B: BatchedResidentBackend>(
     clippy::too_many_arguments,
     reason = "the fine half threads the lanes, the backend and the cycle bookkeeping"
 )]
-fn batched_fine_half<B: BatchedResidentBackend>(
-    lanes: &mut [Lane<'_>],
+fn cycle_fine_half<L: CycleLaneState, B: CycleBackendOps>(
+    lanes: &mut [L],
     backend: &mut B,
     active: &mut [bool],
     results: &mut [Option<Result<CmfdEigenSolution, SolverErr>>],
@@ -527,7 +1064,7 @@ fn batched_fine_half<B: BatchedResidentBackend>(
         let ratios: Vec<Option<&[f64]>> = lanes
             .iter()
             .zip(&prolonged)
-            .map(|(lane, &p)| p.then_some(lane.bufs.ratio.as_slice()))
+            .map(|(lane, &p)| p.then_some(lane.ratio_slice()))
             .collect();
         backend.prolong_work(active, &ratios)?
     };
@@ -535,9 +1072,9 @@ fn batched_fine_half<B: BatchedResidentBackend>(
     for (l, lane) in lanes.iter().enumerate() {
         if active[l] {
             if prolonged[l] && !normalized[l] {
-                k_est[l] = lane.st.k;
+                k_est[l] = lane.st().k;
             }
-            inner[l] = cycle_inner_cfg(&lane.st, tol, eigen_cfg);
+            inner[l] = cycle_inner_cfg(lane.st(), tol, eigen_cfg);
         }
     }
     for _ in 0..cmfd_cfg.fine_sweeps_per_cycle.max(1) {
@@ -552,7 +1089,7 @@ fn batched_fine_half<B: BatchedResidentBackend>(
         if !active[l] {
             continue;
         }
-        let st = &mut lane.st;
+        let st = lane.st_mut();
         st.fine_sweeps += cmfd_cfg.fine_sweeps_per_cycle;
         let dk = (k_est[l] - st.k).abs();
         let (dphi, dq) = deltas[l];
@@ -574,13 +1111,13 @@ fn batched_fine_half<B: BatchedResidentBackend>(
         backend.save_best(&improved)?;
     }
     if checked.iter().any(|&c| c) {
-        let k_now: Vec<f64> = lanes.iter().map(|lane| lane.st.k).collect();
+        let k_now: Vec<f64> = lanes.iter().map(|lane| lane.st().k).collect();
         let res = backend.residual(&checked, &k_now)?;
         let fine_ns = elapsed_ns(t_fine);
         for (l, lane) in lanes.iter_mut().enumerate() {
             if checked[l] {
-                lane.st.fine_wall_ns = lane.st.fine_wall_ns.saturating_add(fine_ns);
-                if let Some(sol) = lane_check(lane, l, res[l], tol, backend)? {
+                lane.st_mut().fine_wall_ns = lane.st_mut().fine_wall_ns.saturating_add(fine_ns);
+                if let Some(sol) = cycle_lane_check(lane, l, res[l], tol, backend)? {
                     results[l] = Some(Ok(sol));
                     active[l] = false;
                 }
@@ -590,7 +1127,7 @@ fn batched_fine_half<B: BatchedResidentBackend>(
     let fine_ns = elapsed_ns(t_fine);
     for (l, lane) in lanes.iter_mut().enumerate() {
         if active[l] && !checked[l] {
-            lane.st.fine_wall_ns = lane.st.fine_wall_ns.saturating_add(fine_ns);
+            lane.st_mut().fine_wall_ns = lane.st_mut().fine_wall_ns.saturating_add(fine_ns);
         }
     }
     Ok(dq_all)
@@ -598,18 +1135,19 @@ fn batched_fine_half<B: BatchedResidentBackend>(
 
 /// A lane's residual check: its solution when the residual passes, else the failed-check
 /// bookkeeping of the single-lane cycle.
-fn lane_check<B: BatchedResidentBackend>(
-    lane: &mut Lane<'_>,
+fn cycle_lane_check<L: CycleLaneState, B: CycleBackendOps>(
+    lane: &mut L,
     l: usize,
     res: f64,
     tol: &EigenTol,
     backend: &mut B,
 ) -> Result<Option<CmfdEigenSolution>, SolverErr> {
     if res < tol.fiss_tol.max(CMFD_RESIDUAL_FLOOR) {
-        let mut phi = vec![0.0_f64; lane.p.op.total_dof()];
+        let (total_dof, n_groups, n_cells, mode) = lane.dims();
+        let mut phi = vec![0.0_f64; total_dof];
         backend.download(l, false, &mut phi)?;
-        canonicalize_sign(lane.p.op, &mut phi);
-        let st = &lane.st;
+        canonicalize_sign_meta(n_groups, n_cells, mode, &mut phi);
+        let st = lane.st();
         return Ok(Some(CmfdEigenSolution {
             solution: EigenSolution {
                 keff: st.k,
@@ -623,7 +1161,7 @@ fn lane_check<B: BatchedResidentBackend>(
             fine_wall_ns: st.fine_wall_ns,
         }));
     }
-    let st = &mut lane.st;
+    let st = lane.st_mut();
     st.inner_tighten = (st.inner_tighten * 0.1).max(1.0e-3);
     st.outer_rel = res.min(st.outer_rel);
     restart_progress_on_failed_check(
@@ -636,28 +1174,22 @@ fn lane_check<B: BatchedResidentBackend>(
     Ok(None)
 }
 
-/// End of a cycle for the lanes still active: the spike and stall bookkeeping, then the fallback
-/// of the stalled ones.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the cycle end threads the lanes, the backend and the cycle bookkeeping"
-)]
-fn batched_cycle_end<B: BatchedResidentBackend>(
-    lanes: &mut [Lane<'_>],
-    backend: &mut B,
+/// Updates spike/stall counters after a cycle and returns lane indices that triggered Wielandt
+/// fallback.
+fn cycle_end_stalled<L: CycleLaneState>(
+    lanes: &mut [L],
     active: &mut [bool],
-    results: &mut [Option<Result<CmfdEigenSolution, SolverErr>>],
     cycle: usize,
     dq_all: &[f64],
-    eigen_cfg: &EigenConfig,
     cmfd_cfg: &CmfdConfig,
     tol: &EigenTol,
-) {
+) -> Vec<usize> {
+    let mut stalled_lanes = Vec::new();
     for (l, lane) in lanes.iter_mut().enumerate() {
         if !active[l] {
             continue;
         }
-        let st = &mut lane.st;
+        let st = lane.st_mut();
         let dq = dq_all[l];
         let spike = cycle >= 1 && dq > 2.5 * st.prev_dq && dq > 10.0 * tol.fiss_tol;
         if spike {
@@ -669,10 +1201,11 @@ fn batched_cycle_end<B: BatchedResidentBackend>(
         st.prev_dq = dq;
         let stalled = no_progress(st.cmfd_cycles, st.best_cycle, CMFD_NO_PROGRESS_CYCLES);
         if cmfd_cfg.allow_wielandt_fallback && (st.stall_count >= 3 || stalled) {
-            results[l] = Some(lane_fallback(lane, l, eigen_cfg, tol, backend));
             active[l] = false;
+            stalled_lanes.push(l);
         }
     }
+    stalled_lanes
 }
 
 /// Forward eigenpairs of a batch of replicas by lockstep resident `odCMFD` (see the module docs).
@@ -740,7 +1273,8 @@ where
             "batched backend lane count differs from the batch".to_string(),
         ));
     }
-    batched_init(members, &mut lanes, &mut backend, eigen_cfg, cmfd_cfg, tol)?;
+    let guesses: Vec<Option<(&FluxVec, f64)>> = members.iter().map(|m| m.guess).collect();
+    cycle_init(&guesses, &mut lanes, &mut backend, eigen_cfg, cmfd_cfg, tol)?;
     let mut results: Vec<Option<Result<CmfdEigenSolution, SolverErr>>> =
         (0..n_lanes).map(|_| None).collect();
     let mut active = vec![true; n_lanes];
@@ -749,7 +1283,7 @@ where
             break;
         }
         let coarse = batched_coarse_half(&mut lanes, &mut backend, &active, cmfd_cfg, tol)?;
-        let dq = batched_fine_half(
+        let dq = cycle_fine_half(
             &mut lanes,
             &mut backend,
             &mut active,
@@ -759,17 +1293,16 @@ where
             cmfd_cfg,
             tol,
         )?;
-        batched_cycle_end(
-            &mut lanes,
-            &mut backend,
-            &mut active,
-            &mut results,
-            cycle,
-            &dq,
-            eigen_cfg,
-            cmfd_cfg,
-            tol,
-        );
+        for l in cycle_end_stalled(&mut lanes, &mut active, cycle, &dq, cmfd_cfg, tol) {
+            results[l] = Some(lane_fallback_with_op(
+                &lanes[l],
+                l,
+                lanes[l].p.op,
+                eigen_cfg,
+                tol,
+                &mut backend,
+            ));
+        }
     }
     Ok(results
         .into_iter()
@@ -778,10 +1311,243 @@ where
         .map(|(l, (r, lane))| match r {
             Some(r) => r,
             None if cmfd_cfg.allow_wielandt_fallback => {
-                lane_fallback(lane, l, eigen_cfg, tol, &mut backend)
+                lane_fallback_with_op(lane, l, lane.p.op, eigen_cfg, tol, &mut backend)
             }
             None => Err(SolverErr::NonConverged(format!(
                 "batched resident CMFD lane {l} did not converge in {} cycles (last k={})",
+                cmfd_cfg.max_cycles, lane.st.k
+            ))),
+        })
+        .collect())
+}
+
+struct StagedStreamLane {
+    agg: AggState,
+    bufs: ResidentBuffers,
+    total_dof: usize,
+    n_groups: usize,
+    n_cells: usize,
+    mode: TransportMode,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "streams per-lane operators into backend storage and drops host matrices immediately"
+)]
+fn stage_streaming_lanes<BL, UL>(
+    mesh: &dyn GeometryEngine,
+    n_lanes: usize,
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    mut build_lane: BL,
+    mut upload_lane: UL,
+) -> Result<(CoarseGroupMap, Vec<StagedStreamLane>), SolverErr>
+where
+    BL: FnMut(usize) -> Result<(MacroXsField, MultiGroupOperator), SolverErr>,
+    UL: FnMut(
+        usize,
+        &MacroXsField,
+        &MultiGroupOperator,
+        &ResidentTables<'_>,
+    ) -> Result<(), SolverErr>,
+{
+    let mut group_map: Option<CoarseGroupMap> = None;
+    let mut first_shape: Option<(usize, usize)> = None;
+    let mut staged = Vec::with_capacity(n_lanes);
+
+    for l in 0..n_lanes {
+        let (xs, op) = build_lane(l)?;
+        validate_cmfd_inputs(&xs, &op, eigen_cfg, cmfd_cfg, tol)?;
+        if let Some(why) = resident_cmfd_unsupported(&op, cmfd_cfg) {
+            return Err(SolverErr::InvalidInput(why.to_string()));
+        }
+        let shape = (op.total_dof(), op.n_groups);
+        if let Some(exp) = first_shape {
+            if shape != exp {
+                return Err(SolverErr::InvalidInput(
+                    "batched resident CMFD lanes differ in size".to_string(),
+                ));
+            }
+        } else {
+            first_shape = Some(shape);
+            group_map = Some(CoarseGroupMap::build(op.n_groups, cmfd_cfg.group_mode)?);
+        }
+        let gm = group_map
+            .as_ref()
+            .ok_or_else(|| SolverErr::InvalidInput("missing coarse group map".to_owned()))?;
+        let cache = CmfdMeshCache::build(
+            mesh,
+            &xs,
+            op.mode,
+            gm,
+            Direction::Forward,
+            op.cell_pattern(),
+        )?;
+        let agg = AggState::build(
+            mesh,
+            &cache,
+            gm.n_coarse,
+            SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
+            cmfd_cfg.coarse_gmres_restart,
+        )?;
+        let p = ResidentProblem {
+            op: &op,
+            xs: &xs,
+            cache: &cache,
+            group_map: gm,
+            dir: Direction::Forward,
+            keff_fwd: None,
+        };
+        let tables = build_tables(&p, &agg, cmfd_cfg)?;
+        upload_lane(l, &xs, &op, &tables)?;
+        let bufs = ResidentBuffers {
+            restriction: CoarseRestriction::zeros(agg.coarse().n_cells, agg.coarse().n_faces),
+            ratio: vec![1.0_f64; agg.coarse().n_cells],
+            node_phi: vec![0.0_f64; agg.n_nodes()],
+        };
+        staged.push(StagedStreamLane {
+            agg,
+            bufs,
+            total_dof: op.total_dof(),
+            n_groups: op.n_groups,
+            n_cells: op.n_cells,
+            mode: op.mode,
+        });
+    }
+    let gm =
+        group_map.ok_or_else(|| SolverErr::InvalidInput("missing coarse group map".to_owned()))?;
+    Ok((gm, staged))
+}
+
+/// Forward eigenpairs of a batch of replicas streamed one `(MacroXsField, MultiGroupOperator)`
+/// pair at a time into backend storage so only one fine-mesh operator resides on the host while
+/// preparing `B` lanes (`M8c` 90 GB Blackwell Regime A / B without host RAM exhaustion).
+///
+/// # Errors
+/// Returns [`SolverErr`] on invalid or unsupported inputs, mismatched lane sizes, upload/backend
+/// errors, or non-convergence without fallback.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "streams per-lane operators into backend storage before running lockstep resident CMFD"
+)]
+pub fn solve_eigenvalue_cmfd_resident_batched_streaming<B, BL, UL, FB, RF>(
+    mesh: &dyn GeometryEngine,
+    n_lanes: usize,
+    guesses: &[Option<(&FluxVec, f64)>],
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    build_lane: BL,
+    upload_lane: UL,
+    finish_backend: FB,
+    mut rebuild_fallback_op: RF,
+) -> Result<Vec<Result<CmfdEigenSolution, SolverErr>>, SolverErr>
+where
+    B: StreamingBatchedBackend,
+    BL: FnMut(usize) -> Result<(MacroXsField, MultiGroupOperator), SolverErr>,
+    UL: FnMut(
+        usize,
+        &MacroXsField,
+        &MultiGroupOperator,
+        &ResidentTables<'_>,
+    ) -> Result<(), SolverErr>,
+    FB: FnOnce() -> Result<B, SolverErr>,
+    RF: FnMut(usize) -> Result<MultiGroupOperator, SolverErr>,
+{
+    if n_lanes == 0 {
+        return Ok(Vec::new());
+    }
+    if guesses.len() != n_lanes {
+        return Err(SolverErr::InvalidInput(format!(
+            "streaming batched CMFD guesses length {} != {n_lanes}",
+            guesses.len()
+        )));
+    }
+    if cmfd_cfg.group_mode != CmfdGroupMode::OneGroup {
+        return Err(SolverErr::InvalidInput(
+            "resident CMFD needs 1G coarse groups".to_string(),
+        ));
+    }
+    let cell_volumes = mesh.cell_volumes();
+    let (group_map, staged) = stage_streaming_lanes(
+        mesh,
+        n_lanes,
+        eigen_cfg,
+        cmfd_cfg,
+        tol,
+        build_lane,
+        upload_lane,
+    )?;
+    let mut lanes: Vec<StreamedLane<'_>> = staged
+        .into_iter()
+        .map(|s| StreamedLane {
+            agg: s.agg,
+            bufs: s.bufs,
+            st: new_state(),
+            total_dof: s.total_dof,
+            n_groups: s.n_groups,
+            n_cells: s.n_cells,
+            mode: s.mode,
+            cell_volumes,
+            group_map: &group_map,
+        })
+        .collect();
+
+    let mut raw_backend = finish_backend()?;
+    if raw_backend.lanes() != n_lanes {
+        return Err(SolverErr::InvalidInput(
+            "batched backend lane count differs from the batch".to_string(),
+        ));
+    }
+    let mut results: Vec<Option<Result<CmfdEigenSolution, SolverErr>>> =
+        (0..n_lanes).map(|_| None).collect();
+    let mut active = vec![true; n_lanes];
+    {
+        let mut backend = StreamingAdapter(&mut raw_backend);
+        cycle_init(guesses, &mut lanes, &mut backend, eigen_cfg, cmfd_cfg, tol)?;
+    }
+    for cycle in 0..cmfd_cfg.max_cycles {
+        if !active.iter().any(|&a| a) {
+            break;
+        }
+        let coarse = streaming_coarse_half(&mut lanes, &mut raw_backend, &active, cmfd_cfg, tol)?;
+        let mut backend = StreamingAdapter(&mut raw_backend);
+        let dq = cycle_fine_half(
+            &mut lanes,
+            &mut backend,
+            &mut active,
+            &mut results,
+            coarse,
+            eigen_cfg,
+            cmfd_cfg,
+            tol,
+        )?;
+        for l in cycle_end_stalled(&mut lanes, &mut active, cycle, &dq, cmfd_cfg, tol) {
+            let op_l = rebuild_fallback_op(l)?;
+            results[l] = Some(lane_fallback_with_op(
+                &lanes[l],
+                l,
+                &op_l,
+                eigen_cfg,
+                tol,
+                &mut backend,
+            ));
+        }
+    }
+    let mut backend = StreamingAdapter(&mut raw_backend);
+    Ok(results
+        .into_iter()
+        .zip(&lanes)
+        .enumerate()
+        .map(|(l, (r, lane))| match r {
+            Some(r) => r,
+            None if cmfd_cfg.allow_wielandt_fallback => {
+                let op_l = rebuild_fallback_op(l)?;
+                lane_fallback_with_op(lane, l, &op_l, eigen_cfg, tol, &mut backend)
+            }
+            None => Err(SolverErr::NonConverged(format!(
+                "streaming batched resident CMFD lane {l} did not converge in {} cycles (last k={})",
                 cmfd_cfg.max_cycles, lane.st.k
             ))),
         })

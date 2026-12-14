@@ -127,8 +127,12 @@ pub struct GpuKernelLibrary {
     pub cram16_batched_ipf_f64: cudarc::driver::CudaFunction,
     /// Per-subassembly wire-wrapped subchannel axial enthalpy marcher (1 block / SA).
     pub subchannel_axial_march_block_f64: cudarc::driver::CudaFunction,
+    /// Per-subassembly wire-wrapped subchannel marcher with per-SA `h_conv` scaling (M8c Regime A).
+    pub subchannel_axial_march_scaled_block_f64: cudarc::driver::CudaFunction,
     /// Per-pin radial `TDMA` + Picard conduction kernel (1 thread / physical pin).
     pub subchannel_pin_tdma_f64: cudarc::driver::CudaFunction,
+    /// Per-pin radial `TDMA` with per-SA `k_fuel`, `h_gap` scaling and 3100 K hold (M8c Regime A).
+    pub subchannel_pin_tdma_scaled_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: unit leading moment initial flux.
     pub cmfd_flat_init_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: fission source `F x` / `F^T x`.
@@ -295,7 +299,12 @@ impl GpuKernelLibrary {
             sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
             subchannel_axial_march_block_f64: load_fn(&m_sub, "subchannel_axial_march_block_f64")?,
+            subchannel_axial_march_scaled_block_f64: load_fn(
+                &m_sub,
+                "subchannel_axial_march_scaled_block_f64",
+            )?,
             subchannel_pin_tdma_f64: load_fn(&m_sub, "subchannel_pin_tdma_f64")?,
+            subchannel_pin_tdma_scaled_f64: load_fn(&m_sub, "subchannel_pin_tdma_scaled_f64")?,
             cmfd_flat_init_f64: load_fn(&m_res, "cmfd_flat_init_f64")?,
             cmfd_fission_f64: load_fn(&m_res, "cmfd_fission_f64")?,
             cmfd_scale_copy_f64: load_fn(&m_res, "cmfd_scale_copy_f64")?,

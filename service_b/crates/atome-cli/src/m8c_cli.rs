@@ -256,9 +256,7 @@ impl PointProblem for SpxCoreProblem {
 
     #[cfg(feature = "cuda")]
     fn lane_bytes(&self) -> f64 {
-        // No 1.5 margin here: the batched device backend halves its lanes and retries when the
-        // device runs out of memory.
-        crate::uq_cli::lane_bytes_estimate(self.n_cells(), SPX33_GROUPS, self.blocks_per_row) / 1.5
+        crate::uq_cli::lane_bytes_estimate(self.n_cells(), SPX33_GROUPS, self.blocks_per_row)
     }
 }
 

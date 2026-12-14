@@ -19,10 +19,11 @@ pub use cmfd::coarse_iter::{
 };
 pub use cmfd::resident::{
     BatchMember, BatchedResidentBackend, CoarseRestriction, HostBatchedBackend,
-    HostResidentBackend, HostRestrict, HostRestrictScratch, InnerCfg, ResidentCmfdBackend,
-    ResidentTables, resident_cmfd_unsupported, solve_adjoint_cmfd_resident,
-    solve_adjoint_cmfd_resident_partitioned, solve_eigenvalue_cmfd_resident,
-    solve_eigenvalue_cmfd_resident_batched, solve_eigenvalue_cmfd_resident_partitioned,
+    HostResidentBackend, HostRestrict, HostRestrictScratch, HostStreamingBackend, InnerCfg,
+    ResidentCmfdBackend, ResidentTables, StreamingBatchedBackend, resident_cmfd_unsupported,
+    solve_adjoint_cmfd_resident, solve_adjoint_cmfd_resident_partitioned,
+    solve_eigenvalue_cmfd_resident, solve_eigenvalue_cmfd_resident_batched,
+    solve_eigenvalue_cmfd_resident_batched_streaming, solve_eigenvalue_cmfd_resident_partitioned,
 };
 pub use cmfd::{
     CmfdConfig, CmfdEigenSolution, CmfdGroupMode, CoarseCmfdOperator, CoarseGroupMap,

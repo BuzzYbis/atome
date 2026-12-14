@@ -295,7 +295,7 @@ SLOT_DIR="${ROOT_DIR}/docs/results_gpu/${GPU_SLOT}"
 
 run_cmd make -C "${ROOT_DIR}" cuda-probe
 run_cmd make -C "${ROOT_DIR}" cuda-verify-oracle \
-  "ORACLE_DIR=${ORACLE_DIR}" "OUT_DIR=${STAGE_OUT}" ${MAKE_BUNDLE[@]+"${MAKE_BUNDLE[@]}"}
+  "ORACLE_DIR=${ORACLE_DIR}" "OUT_DIR=${STAGE_OUT}"
 
 if [[ "${MODE}" == "full" ]]; then
   run_cmd make -C "${ROOT_DIR}" report-assets-gpu \

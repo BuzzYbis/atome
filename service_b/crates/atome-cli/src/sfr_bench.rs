@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use atome_data::{
-    AssemblyZone, CoreBoundaryInputs, CoreMap, DecayHeatMetadata, EigenTol, EscapeXsMetadata,
-    FluxVec, Kelvin, KgPerS, MacroXsField, Manifest, NuclearDataBundle, NuclideData, Pascal,
-    PinReconResult, SolverErr, SpxStartupResult, ThField, ThermalHydraulicsModel,
-    encode_strictly_ascending_f64_keys, reconstruct_core_pin_powers,
+    AssemblyZone, CoreBoundaryInputs, CoreMap, CsrMatrixF64, DecayHeatMetadata, EV_TO_JOULE,
+    EigenTol, EscapeXsMetadata, FluxVec, Kelvin, KgPerS, MacroXsField, Manifest, NuclearDataBundle,
+    NuclideData, Pascal, PinReconResult, SolverErr, SpxCorePreset, SpxStartupResult, ThField,
+    ThermalHydraulicsModel, encode_strictly_ascending_f64_keys, reconstruct_core_pin_powers,
 };
 use atome_kernel::axial::{AXIAL_MAX_LAYERS, axial_zone_layers};
-use atome_kernel::cast::{u64_to_f64, usize_to_f64};
+use atome_kernel::cast::{u64_to_f64, usize_to_f64, usize_to_u32};
 use atome_kernel::hexgeom::prism_cell_index;
 use atome_kernel::perm::validate_index_map;
 use atome_mesh::{
@@ -64,6 +64,8 @@ pub struct SpxBenchOpts {
     pub fast: bool,
     /// Optional unified precision configuration (`fast | standard | fine | ultra | extreme`).
     pub precision: Option<SimPrecision>,
+    /// Optional Superphénix commissioning core preset (`cmp | nominal | c1d`).
+    pub preset: Option<SpxCorePreset>,
 }
 
 impl Default for SpxBenchOpts {
@@ -75,6 +77,7 @@ impl Default for SpxBenchOpts {
             nz_override: None,
             fast: false,
             precision: None,
+            preset: None,
         }
     }
 }
@@ -90,6 +93,7 @@ impl SpxBenchOpts {
             nz_override: Some(prec.spx_nz),
             fast: matches!(prec.tier, PrecisionTier::Fast),
             precision: Some(prec),
+            preset: None,
         }
     }
 }
@@ -326,6 +330,311 @@ pub(crate) fn build_builtin_spx_v15_bundle() -> Result<NuclearDataBundle, String
     .map_err(|e| format!("builtin spx v15 bundle: {e:?}"))
 }
 
+fn dense_to_csr_33(dense: &[f64]) -> Result<CsrMatrixF64, String> {
+    let ng = 33_usize;
+    let mut indptr = Vec::with_capacity(ng + 1);
+    let mut indices = Vec::new();
+    let mut values = Vec::new();
+    indptr.push(0_u32);
+    for row in 0..ng {
+        for col in 0..ng {
+            let v = dense[row * ng + col];
+            if v > 0.0 || row == col {
+                indices.push(usize_to_u32(col).map_err(|e| format!("csr col: {e:?}"))?);
+                values.push(v);
+            }
+        }
+        indptr.push(usize_to_u32(indices.len()).map_err(|e| format!("csr ptr: {e:?}"))?);
+    }
+    let n_u32 = usize_to_u32(ng).map_err(|e| format!("csr dim: {e:?}"))?;
+    Ok(CsrMatrixF64 {
+        n_rows: n_u32,
+        n_cols: n_u32,
+        indptr,
+        indices,
+        values,
+    })
+}
+
+fn ecco33_fission_spectra(idel: usize) -> (Vec<f64>, Vec<f64>) {
+    let bounds = crate::openmc_core::ECCO33_BOUNDS_EV;
+    let ng = 33_usize;
+    let mut chi_p = Vec::with_capacity(ng);
+    for g in 0..ng {
+        let e_hi = bounds[g] * 1.0e-6;
+        let e_lo = bounds[g + 1] * 1.0e-6;
+        let e_mid = (e_hi * e_lo).sqrt();
+        let de = (e_hi - e_lo).max(1.0e-12);
+        let watt = (-e_mid / 0.988).exp() * (2.249 * e_mid).sqrt().sinh();
+        chi_p.push((de * watt).max(1.0e-30));
+    }
+    let sum_p: f64 = chi_p.iter().sum();
+    for v in &mut chi_p {
+        *v /= sum_p;
+    }
+    let mut chi_d = Vec::with_capacity(idel * ng);
+    for d in 0..idel {
+        let t_mev = 0.40 + 0.02 * usize_to_f64(d);
+        let mut row = Vec::with_capacity(ng);
+        for g in 0..ng {
+            let e_hi = bounds[g] * 1.0e-6;
+            let e_lo = bounds[g + 1] * 1.0e-6;
+            let e_mid = (e_hi * e_lo).sqrt();
+            let de = (e_hi - e_lo).max(1.0e-12);
+            let spec = (e_mid / t_mev).sqrt() * (-e_mid / t_mev).exp();
+            row.push((de * spec).max(1.0e-30));
+        }
+        let sum_d: f64 = row.iter().sum();
+        for v in &mut row {
+            *v /= sum_d;
+        }
+        chi_d.extend(row);
+    }
+    (chi_p, chi_d)
+}
+
+fn fill_ecco33_scatter_col(s0_dense: &mut [f64], src: usize, s0_00: f64, s0_01: f64, s0_11: f64) {
+    let ng = 33_usize;
+    if src < 11 {
+        let mut w_fast = Vec::with_capacity(11 - src);
+        for dst in src..11 {
+            let off = dst - src;
+            w_fast.push(if off == 0 {
+                3.5
+            } else {
+                (-0.55 * usize_to_f64(off)).exp()
+            });
+        }
+        let sum_f: f64 = w_fast.iter().sum();
+        for (off, &w) in w_fast.iter().enumerate() {
+            s0_dense[(src + off) * ng + src] = s0_00 * (w / sum_f);
+        }
+        let slow_end = (src + 15).min(ng);
+        let mut w_slow = Vec::with_capacity(slow_end - 11);
+        for dst in 11..slow_end {
+            w_slow.push((-0.45 * usize_to_f64(dst - 11)).exp());
+        }
+        let sum_s: f64 = w_slow.iter().sum();
+        for (k, &w) in w_slow.iter().enumerate() {
+            s0_dense[(11 + k) * ng + src] = s0_01 * (w / sum_s);
+        }
+    } else if src + 1 == ng {
+        s0_dense[src * ng + src] = s0_11;
+    } else {
+        let end = (src + 8).min(ng);
+        let mut w_res = Vec::with_capacity(end - src);
+        for dst in src..end {
+            let off = dst - src;
+            w_res.push(if off == 0 {
+                3.5
+            } else {
+                (-0.60 * usize_to_f64(off)).exp()
+            });
+        }
+        let sum_r: f64 = w_res.iter().sum();
+        for (off, &w) in w_res.iter().enumerate() {
+            s0_dense[(src + off) * ng + src] = s0_11 * (w / sum_r);
+        }
+    }
+}
+
+fn lift_spx_2g_nuclide_to_ecco33(
+    nd2: &NuclideData,
+    chi_p: &[f64],
+    chi_d: &[f64],
+) -> Result<NuclideData, String> {
+    let (n_rx, n_ss, ng, idel) = (9_usize, 5_usize, 33_usize, 8_usize);
+    let mut f_factors = Vec::with_capacity(n_ss * 2 * 2 * ng);
+    for rx in 0..n_ss {
+        for t in 0..2 {
+            for s in 0..2 {
+                let f0 = nd2.f_factors[((rx * 2 + t) * 2 + s) * 2];
+                let f1 = nd2.f_factors[((rx * 2 + t) * 2 + s) * 2 + 1];
+                for grp in 0..ng {
+                    f_factors.push(if grp < 11 { f0 } else { f1 });
+                }
+            }
+        }
+    }
+    let s0_00 = nd2.scatter_l[0].diag_entry(0);
+    let s0_11 = nd2.scatter_l[0].diag_entry(1);
+    let s0_01 = nd2.scatter_l[0].off_diag_column_sum(0);
+    let mut s0_dense = vec![0.0_f64; ng * ng];
+    let mut s1_dense = vec![0.0_f64; ng * ng];
+    for src in 0..ng {
+        fill_ecco33_scatter_col(&mut s0_dense, src, s0_00, s0_01, s0_11);
+        let p1_scale = if src < 11 { 0.15 } else { 0.10 };
+        s1_dense[src * ng + src] = p1_scale * s0_dense[src * ng + src];
+    }
+    let mut sigma_inf = vec![0.0_f64; n_rx * ng];
+    let mut nu_prompt = Vec::with_capacity(ng);
+    let mut nu_delayed = vec![0.0_f64; idel * ng];
+    for grp in 0..ng {
+        let c = usize::from(grp >= 11);
+        let sc = nd2.sigma_inf[2 * 2 + c];
+        let sf = nd2.sigma_inf[3 * 2 + c];
+        let sa = sc + sf;
+        let nup = nd2.nu_prompt[c];
+        nu_prompt.push(nup);
+        let mut nud_sum = 0.0_f64;
+        for d in 0..idel {
+            let nud = nd2.nu_delayed[d * 2 + c];
+            nu_delayed[d * ng + grp] = nud;
+            nud_sum += nud;
+        }
+        let col_sum_0: f64 = (0..ng).map(|dst| s0_dense[dst * ng + grp]).sum();
+        sigma_inf[grp] = sa + col_sum_0;
+        sigma_inf[ng + grp] = sa;
+        sigma_inf[2 * ng + grp] = sc;
+        sigma_inf[3 * ng + grp] = sf;
+        sigma_inf[7 * ng + grp] = (nup + nud_sum) * sf;
+        sigma_inf[8 * ng + grp] = sa;
+    }
+    let s0 = dense_to_csr_33(&s0_dense)?;
+    let s1 = dense_to_csr_33(&s1_dense)?;
+    Ok(NuclideData {
+        zai: nd2.zai,
+        atomic_mass_amu: nd2.atomic_mass_amu,
+        decay_lambda_s_inv: nd2.decay_lambda_s_inv,
+        lambda_sf_s_inv: nd2.lambda_sf_s_inv,
+        kappa_prompt_j: nd2.kappa_prompt_j,
+        kappa_decay_j: nd2.kappa_decay_j,
+        kappa_capture_j: nd2.kappa_capture_j,
+        sigma_inf,
+        f_factors,
+        scatter_l: vec![s0, s1],
+        chi_prompt: chi_p.to_vec(),
+        chi_delayed: chi_d.to_vec(),
+        nu_prompt,
+        nu_delayed,
+        decay_branching: nd2.decay_branching.clone(),
+        transmutation_branching: nd2.transmutation_branching.clone(),
+        fission_yields: nd2.fission_yields.clone(),
+    })
+}
+
+/// Builds the built-in 10-nuclide Superphénix Schema v1.5 bundle lifted onto the `33`-group
+/// `ECCO-33` energy grid (`groups 0..11` fast, `11..33` resonance/slowing-down) with smooth
+/// `chi_prompt`, `8x33` `chi_delayed`, `5x2x2x33` `f_factors`, `P0`/`P1` scattering conserving
+/// `sig_t = sig_a + col_sum_0`, `11x33` `sph` (`scp_abs`/`sac_abs`) & `inv_velocity`, and
+/// `pin_recon` (`ic_mox`, `oc_mox`, `rad_blanket`).
+///
+/// # Errors
+/// Returns `Err(String)` if axis encoding, nuclide lifting, or bundle validation fails.
+pub(crate) fn build_builtin_spx_ecco33_bundle() -> Result<NuclearDataBundle, String> {
+    let ng = 33_usize;
+    let temps = vec![300.0_f64, 1500.0];
+    let sqrt_t: Vec<f64> = temps.iter().map(|t| t.sqrt()).collect();
+    let sqrt_t_keys = encode_strictly_ascending_f64_keys(&sqrt_t, "sqrt_t")
+        .map_err(|e| format!("spx33 sqrt_t: {e:?}"))?;
+    let s0_grid = vec![10.0_f64, 1000.0];
+    let ln_s0: Vec<f64> = s0_grid.iter().map(|s| s.ln()).collect();
+    let ln_s0_keys = encode_strictly_ascending_f64_keys(&ln_s0, "ln_s0")
+        .map_err(|e| format!("spx33 ln_s0: {e:?}"))?;
+    let region_ids: Vec<String> = [
+        "ic_mox",
+        "oc_mox",
+        "rad_blanket",
+        "ax_blanket",
+        "scp_abs",
+        "scp_foll",
+        "sac_abs",
+        "dimep_dil",
+        "steel_refl",
+        "na_plenum",
+        "neutron_guide",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let n_reg = region_ids.len();
+    let delayed_lambda_s_inv = jeff8_lambdas();
+    let (chi_p, chi_d) = ecco33_fission_spectra(delayed_lambda_s_inv.len());
+    let nuclides: Vec<NuclideData> = builtin_spx_nuclides()
+        .iter()
+        .map(|nd2| lift_spx_2g_nuclide_to_ecco33(nd2, &chi_p, &chi_d))
+        .collect::<Result<Vec<_>, _>>()?;
+    let zais: Vec<u32> = nuclides.iter().map(|n| n.zai).collect();
+    let bounds = crate::openmc_core::ECCO33_BOUNDS_EV;
+    let manifest = Manifest {
+        schema_version: "1.5.0".to_string(),
+        library_id: "BUILTIN-SPX-ECCO33-V15".to_string(),
+        sha256_provenance: "0".repeat(64),
+        bundle_sha256: "builtin-spx-ecco33-v15".to_string(),
+        njoy_version: "2016.78".to_string(),
+        openmc_version: "0.15.0".to_string(),
+        hdf5_version: "2.3.0".to_string(),
+        energy_bounds_ev: bounds.to_vec(),
+        num_groups: ng,
+        delayed_group_count: delayed_lambda_s_inv.len(),
+        delayed_lambda_s_inv,
+        legendre_order_max: 1,
+        allow_upscatter: false,
+        temperature_grid_k: temps,
+        sqrt_t_grid: sqrt_t,
+        sqrt_t_keys,
+        sigma0_grid_b_raw: s0_grid.clone(),
+        sigma0_grid_b_asc: s0_grid,
+        ln_sigma0_grid_asc: ln_s0,
+        ln_sigma0_keys: ln_s0_keys,
+        sigma0_was_reversed: false,
+        region_ids,
+        rx_names: vec![
+            "total".into(),
+            "absorption".into(),
+            "capture".into(),
+            "fission".into(),
+            "n2n".into(),
+            "np".into(),
+            "nalpha".into(),
+            "nu_fission".into(),
+            "dest".into(),
+        ],
+        rx_ss_names: vec![
+            "total".into(),
+            "capture".into(),
+            "fission".into(),
+            "elastic".into(),
+            "p1_transport".into(),
+        ],
+        nuclide_zais: zais,
+    };
+    let m_n_kg = 1.674_927_498_04e-27_f64;
+    let inv_v_row: Vec<f64> = (0..ng)
+        .map(|g| {
+            let e_mid = (bounds[g] * bounds[g + 1]).sqrt();
+            let v_cm_s = (2.0 * e_mid * EV_TO_JOULE / m_n_kg).sqrt() * 100.0;
+            1.0 / v_cm_s
+        })
+        .collect();
+    let inv_vel: Vec<f64> = (0..n_reg).flat_map(|_| inv_v_row.iter().copied()).collect();
+    let mut sph = vec![1.0_f64; n_reg * ng];
+    for g in 0..ng {
+        let (scp_v, sac_v) = if g < 11 { (0.94, 0.95) } else { (0.86, 0.88) };
+        sph[4 * ng + g] = scp_v;
+        sph[6 * ng + g] = sac_v;
+    }
+    let mut pin_recon = vec![None; n_reg];
+    pin_recon[0] = Some(make_ring_form_factors(9, 0.06));
+    pin_recon[1] = Some(make_ring_form_factors(9, 0.10));
+    pin_recon[2] = Some(make_ring_form_factors(5, -0.22));
+    NuclearDataBundle::try_new_with_pin_recon(
+        manifest,
+        inv_vel,
+        EscapeXsMetadata {
+            bell_factor: 1.20,
+            mean_chord_cm: vec![0.60; n_reg],
+            dancoff: vec![0.30; n_reg * ng],
+            sigma_e_cm_inv: vec![1.15; n_reg * ng],
+        },
+        DecayHeatMetadata::ans51_default_23(),
+        Some(sph),
+        Some(pin_recon),
+        nuclides,
+    )
+    .map_err(|e| format!("builtin spx ecco33 bundle: {e:?}"))
+}
+
 /// Region IDs the Superphénix model needs from a bundle.
 const SPX_REGION_IDS: [&str; 10] = [
     "ic_mox",
@@ -393,9 +702,15 @@ pub(crate) fn resolve_spx_region_indices(
     })
 }
 
-#[cfg(test)]
-const STARTER_SPX_ZAIS: [u32; 10] = [
+pub(crate) const STARTER_SPX_ZAIS: [u32; 10] = [
     922_350, 922_380, 942_390, 942_400, 942_410, 110_230, 260_560, 240_520, 280_580, 50_100,
+];
+
+/// Canonical 23-nuclide `JEFF-3.3` Superphénix inventory matching `scripts/colab_jeff33_pipeline.sh`.
+pub(crate) const FULL_23_SPX_ZAIS: [u32; 23] = [
+    922_350, 922_380, 942_380, 942_390, 942_400, 942_410, 942_420, 952_410, 80_160, 110_230,
+    260_540, 260_560, 260_570, 240_520, 240_530, 250_550, 280_580, 280_600, 420_950, 420_980,
+    50_100, 50_110, 60_000,
 ];
 
 fn isotopic_split(zai: u32, bundle_zais: &[u32], weights: &[(u32, f64)]) -> f64 {
@@ -575,16 +890,16 @@ pub(crate) fn append_cell_slice(
     dst.sig_s0_cells.push(src.sig_s0_cells[0].clone());
 }
 
-struct SpxSolveCtx<'a> {
-    bundle: &'a NuclearDataBundle,
-    lut: SpxRegionIndices,
-    mesh: &'a HexZMesh,
-    pattern: &'a MeshSparsityPattern,
-    neut: &'a FvmNeutronicsSolver,
-    tol: &'a EigenTol,
+pub(crate) struct SpxSolveCtx<'a> {
+    pub(crate) bundle: &'a NuclearDataBundle,
+    pub(crate) lut: SpxRegionIndices,
+    pub(crate) mesh: &'a HexZMesh,
+    pub(crate) pattern: &'a MeshSparsityPattern,
+    pub(crate) neut: &'a FvmNeutronicsSolver,
+    pub(crate) tol: &'a EigenTol,
     /// `Some` = forward solves by 1G odCMFD (same fixed point, Wielandt fallback built in);
     /// `None` = adaptive Wielandt (CPU-oracle fixtures keep their sealed solver path).
-    cmfd: Option<CmfdConfig>,
+    pub(crate) cmfd: Option<CmfdConfig>,
 }
 
 /// Bit-exact cross-section state of one `(assembly, layer)` column: region index and the `f64`
@@ -628,7 +943,7 @@ fn eval_spx_column_xs(
 /// state is evaluated once: the isothermal solves (configurations, Doppler, Na void, S-curve)
 /// collapse the `14,704` full-core columns to a handful of states. The column-to-state map is
 /// checked against the Creusot-proved `C15` total index map before it is used.
-fn pack_spx_macro_xs(
+pub(crate) fn pack_spx_macro_xs(
     ctx: &SpxSolveCtx<'_>,
     cell_regions: &[usize],
     t_eff_node: &[f64],
@@ -717,7 +1032,7 @@ fn take_spx_phases() -> ([f64; 4], u64) {
     (secs, SPX_EIG_STATES.swap(0, Ordering::Relaxed))
 }
 
-fn solve_spx_eig_state(
+pub(crate) fn solve_spx_eig_state(
     ctx: &SpxSolveCtx<'_>,
     regions_3d: &[usize],
     t_eff_node: &[f64],
@@ -738,7 +1053,7 @@ fn solve_spx_eig_state(
 
 /// [`solve_spx_eig_state`] that also returns the packed cross sections (needed by the CMFD
 /// adjoint, whose coarse tables are collapsed from them).
-fn solve_spx_eig_state_xs(
+pub(crate) fn solve_spx_eig_state_xs(
     ctx: &SpxSolveCtx<'_>,
     regions_3d: &[usize],
     (t_eff_node, t_na_node, rho_na_node): (&[f64], &[f64], &[f64]),
@@ -986,26 +1301,26 @@ fn eval_spx_csd_scurve(
     Ok(csd_pts)
 }
 
-struct SpxCoupledOut {
-    k_hot: f64,
-    q_w_cm3: Vec<f64>,
-    sa_power_w: Vec<f64>,
-    th: ThField,
-    th_energy_bal_rel_err: f64,
-    rb_flow_frac_pct: f64,
-    t_na_out_max_k: f64,
-    recon: PinReconResult,
-    pk: PeakPinSummary,
+pub(crate) struct SpxCoupledOut {
+    pub(crate) k_hot: f64,
+    pub(crate) q_w_cm3: Vec<f64>,
+    pub(crate) sa_power_w: Vec<f64>,
+    pub(crate) th: ThField,
+    pub(crate) th_energy_bal_rel_err: f64,
+    pub(crate) rb_flow_frac_pct: f64,
+    pub(crate) t_na_out_max_k: f64,
+    pub(crate) recon: PinReconResult,
+    pub(crate) pk: PeakPinSummary,
 }
 
-struct SpxCoupledBundle {
-    out: SpxCoupledOut,
-    dz_m: Vec<f64>,
-    th_model: MultiChannelThModel,
-    bc: CoreBoundaryInputs,
-    p_nodes_w: Vec<f64>,
+pub(crate) struct SpxCoupledBundle {
+    pub(crate) out: SpxCoupledOut,
+    pub(crate) dz_m: Vec<f64>,
+    pub(crate) th_model: MultiChannelThModel,
+    pub(crate) bc: CoreBoundaryInputs,
+    pub(crate) p_nodes_w: Vec<f64>,
     /// Flux and `k` of the last eigen solve of the coupled loop.
-    eig: (FluxVec, f64),
+    pub(crate) eig: (FluxVec, f64),
 }
 
 /// Where the coupled hot-full-power loop starts.
@@ -1064,7 +1379,7 @@ fn run_spx_coupled_th(
     clippy::too_many_lines,
     reason = "builds coupled Anderson-Picard equilibrium over full 3D core with backend routing and the M8c closure multipliers"
 )]
-fn run_spx_coupled_th_full(
+pub(crate) fn run_spx_coupled_th_full(
     ctx: &SpxSolveCtx<'_>,
     map: &CoreMap,
     regs_conf2: &[usize],
@@ -1213,7 +1528,7 @@ fn run_spx_coupled_th_full(
     })
 }
 
-fn finalize_spx_coupled_th(
+pub(crate) fn finalize_spx_coupled_th(
     ctx: &SpxSolveCtx<'_>,
     map: &CoreMap,
     th_model: &MultiChannelThModel,
@@ -1691,7 +2006,7 @@ fn export_spx_vtk_and_csvs(
 /// or `307`-SA 120° sector 3D Hex-Z `TransportSp3`, Anderson-TH + `117,493`-pin reconstruction +
 /// `941` explicit TDMA pins, Doppler, Na-void, discrete adjoint kinetics, and CSD S-curve).
 ///
-type SpxNzSegs = (usize, usize, usize, usize, usize);
+pub(crate) type SpxNzSegs = (usize, usize, usize, usize, usize);
 
 /// Repository-relative path of the canonical Superphénix core map.
 const SPX_CORE_MAP_REL: &str = "data/core_maps/superphenix_919.json";
@@ -1704,6 +2019,50 @@ pub(crate) struct SpxCoreMapSource {
     pub(crate) source: String,
     /// SHA-256 of the map's canonical JSON.
     pub(crate) sha256: String,
+}
+
+/// Loads the core map for an optional [`SpxCorePreset`] (if `None`, follows `ATOME_CORE_MAP`,
+/// then `data/core_maps/superphenix_919.json`, then the built-in `CMP` map).
+///
+/// # Errors
+/// Returns `Err(String)` if a map file fails to load or validate.
+pub(crate) fn load_spx_core_map_for_preset(
+    preset: Option<SpxCorePreset>,
+) -> Result<SpxCoreMapSource, String> {
+    if let Some(p) = preset {
+        let rel = match p {
+            SpxCorePreset::Cmp => SPX_CORE_MAP_REL,
+            SpxCorePreset::Nominal => "data/core_maps/superphenix_919_nominal.json",
+            SpxCorePreset::C1d => "data/core_maps/superphenix_919_c1d.json",
+        };
+        let found = std::env::current_dir().ok().and_then(|cwd| {
+            cwd.ancestors()
+                .map(|d| d.join(rel))
+                .find(|path| path.is_file())
+                .map(|path| (path, format!("file:{rel}")))
+        });
+        let (map, source) = match found {
+            Some((path, label)) => (
+                atome_io::load_core_map(&path)
+                    .map_err(|e| format!("load core map '{}': {e:?}", path.display()))?,
+                label,
+            ),
+            None => (
+                CoreMap::superphenix_919_preset(p)
+                    .map_err(|e| format!("preset core map '{}': {e:?}", p.as_str()))?,
+                format!("builtin:superphenix_919_{}", p.as_str()),
+            ),
+        };
+        let json =
+            atome_io::core_map_json_string(&map).map_err(|e| format!("core map digest: {e:?}"))?;
+        let sha256 = atome_io::oracle::sha256_hex_bytes(json.as_bytes());
+        return Ok(SpxCoreMapSource {
+            map,
+            source,
+            sha256,
+        });
+    }
+    load_spx_core_map()
 }
 
 /// Loads the core map: `ATOME_CORE_MAP` names a file explicitly (an error if it does not load);
@@ -1798,7 +2157,7 @@ pub(crate) fn load_spx_bundle_and_map(opts: &SpxBenchOpts) -> Result<SpxSetup, S
         map: full_map,
         source,
         sha256,
-    } = load_spx_core_map()?;
+    } = load_spx_core_map_for_preset(opts.preset)?;
     let map = if opts.sector_120 {
         full_map
             .to_sector_120()
@@ -2294,6 +2653,7 @@ pub(crate) fn build_spx_conf1_op_with_nz(
         fast: false,
         precision: None,
         sector_120: false,
+        preset: None,
     };
     let SpxSetup {
         bundle,
@@ -2374,7 +2734,7 @@ pub(crate) fn build_spx_oracle_conf1_op(
     build_spx_conf1_op_with_nz(subdivision_label, nz, PrecondKind::BlockJacobi, bundle_dir)
 }
 
-fn spx_solve_tol(fast: bool) -> EigenTol {
+pub(crate) fn spx_solve_tol(fast: bool) -> EigenTol {
     if fast {
         EigenTol {
             k_tol: 1.0e-8,
@@ -3025,7 +3385,7 @@ impl SpxBepuSetup {
 }
 
 /// The BEPU outputs of a coupled state.
-fn bepu_out(coupled: &SpxCoupledOut) -> Result<SpxBepuOut, String> {
+pub(crate) fn bepu_out(coupled: &SpxCoupledOut) -> Result<SpxBepuOut, String> {
     let min_boil_margin_k = coupled
         .th
         .boiling_margin

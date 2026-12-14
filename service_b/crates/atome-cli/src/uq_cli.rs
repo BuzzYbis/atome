@@ -756,17 +756,19 @@ pub(crate) struct GpuBatchedPoints<'c> {
 }
 
 /// Device bytes of one batched lane on `n_cells` cells, `n_groups` groups and at most
-/// `blocks_per_row` `2x2` BSR blocks per row: the resident and sweep vectors (about 24 per
-/// unknown), the PCG workspace of a group, and every group's BSR values (`f64`) and diagonal
-/// inverse (`f32`), with a 1.5 margin for the restriction tables and the scatter.
+/// `blocks_per_row` `2x2` BSR blocks per row: 5 resident + 2 sweep flux vectors (`7 * 2 * nc * ng`),
+/// `d_phi0_cell`, `DevTables` (reusing `prod` for `f_prod` in forward mode), single-group PCG
+/// workspace, and every group's BSR values (`f64`) and diagonal inverse (`f32`), with an `8 %`
+/// margin for restriction/scatter/batch pointer tables (`~2.72 GiB` for `220,560 x 33G`).
 #[cfg(feature = "cuda")]
 pub(crate) fn lane_bytes_estimate(n_cells: usize, n_groups: usize, blocks_per_row: usize) -> f64 {
     let (nc, ng) = (usize_to_f64(n_cells), usize_to_f64(n_groups));
     let dof = 2.0 * nc * ng;
-    let vectors = 8.0 * 24.0 * dof;
-    let pcg = 8.0 * 8.0 * 2.0 * nc;
-    let bsr = ng * (usize_to_f64(blocks_per_row) * nc * 4.0 * 8.0 + nc * 4.0 * 4.0);
-    1.5 * (vectors + pcg + bsr)
+    let vectors = 7.0 * 8.0 * dof + 8.0 * nc * ng;
+    let tables = 5.0 * 8.0 * nc * ng + 2.0 * 8.0 * nc;
+    let pcg = 8.0 * 6.0 * 2.0 * nc;
+    let bsr = ng * (usize_to_f64(blocks_per_row) * nc * 32.0 + nc * 16.0);
+    1.08 * (vectors + tables + pcg + bsr)
 }
 
 #[cfg(feature = "cuda")]

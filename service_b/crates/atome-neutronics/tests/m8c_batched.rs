@@ -12,8 +12,9 @@ use atome_kernel::cast::{usize_to_f64, usize_to_u32};
 use atome_mesh::{BoundaryCond, RzMesh};
 use atome_neutronics::{
     BatchMember, CmfdConfig, EigenConfig, EigenSolverKind, FvmNeutronicsSolver, HostBatchedBackend,
-    HostResidentBackend, MultiGroupOperator, NeutronicsOperator, PrecondKind, TransportMode,
-    solve_eigenvalue_cmfd_resident, solve_eigenvalue_cmfd_resident_batched,
+    HostResidentBackend, HostStreamingBackend, MultiGroupOperator, NeutronicsOperator, PrecondKind,
+    TransportMode, solve_eigenvalue_cmfd_resident, solve_eigenvalue_cmfd_resident_batched,
+    solve_eigenvalue_cmfd_resident_batched_streaming,
 };
 
 fn dense_to_csr(ng: usize, dense: &[f64]) -> CsrMatrixF64 {
@@ -280,4 +281,88 @@ fn empty_and_mismatched_batches() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn streaming_batched_reproduces_batched_bit_for_bit() {
+    let (tol, eigen_cfg) = settings();
+    let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
+    let (mesh, regions) = rz_mesh(30, 24);
+    let cfg = CmfdConfig {
+        spatial_block: 6,
+        ..Default::default()
+    };
+    let factors = [(1.0, 1.0), (0.99, 1.04), (1.012, 0.97)];
+    let xs_vec: Vec<MacroXsField> = factors
+        .iter()
+        .map(|&(a, b)| xs_2g(&regions, a, b))
+        .collect();
+    let ops: Vec<MultiGroupOperator> = xs_vec
+        .iter()
+        .map(|x| fvm.assemble_system(&mesh, x).unwrap())
+        .collect();
+    let base = solve_eigenvalue_cmfd_resident(
+        &mesh,
+        &xs_vec[0],
+        &ops[0],
+        &eigen_cfg,
+        &cfg,
+        &tol,
+        None,
+        |t| Ok(HostResidentBackend::new(&ops[0], t)),
+    )
+    .unwrap();
+    let guess: Option<(&FluxVec, f64)> = Some((&base.solution.flux, base.solution.keff));
+    let guesses = [None, guess, None];
+    let members: Vec<BatchMember<'_>> = xs_vec
+        .iter()
+        .zip(&ops)
+        .zip(guesses)
+        .map(|((xs, op), g)| BatchMember { xs, op, guess: g })
+        .collect();
+    let ref_sols =
+        solve_eigenvalue_cmfd_resident_batched(&mesh, &members, &eigen_cfg, &cfg, &tol, |o, t| {
+            Ok(HostBatchedBackend::new(o, t))
+        })
+        .unwrap();
+
+    let xs_refs: Vec<&MacroXsField> = xs_vec.iter().collect();
+    let op_refs: Vec<&MultiGroupOperator> = ops.iter().collect();
+    let mut uploads = Vec::new();
+    let streamed = solve_eigenvalue_cmfd_resident_batched_streaming(
+        &mesh,
+        factors.len(),
+        &guesses,
+        &eigen_cfg,
+        &cfg,
+        &tol,
+        |l| Ok((xs_vec[l].clone(), ops[l].clone())),
+        |l, _xs, op, t| {
+            uploads.push((l, op.total_dof(), t.n_nodes));
+            Ok(())
+        },
+        || HostStreamingBackend::new(&mesh, &xs_refs, &op_refs, &cfg),
+        |l| Ok(ops[l].clone()),
+    )
+    .unwrap();
+
+    assert_eq!(uploads.len(), factors.len());
+    assert_eq!(streamed.len(), ref_sols.len());
+    for (l, (r, s)) in ref_sols.iter().zip(&streamed).enumerate() {
+        let r = r.as_ref().unwrap();
+        let s = s.as_ref().unwrap();
+        assert_eq!(
+            r.solution.keff.to_bits(),
+            s.solution.keff.to_bits(),
+            "lane {l} k"
+        );
+        assert_eq!(r.solution.flux.0, s.solution.flux.0, "lane {l} flux");
+        assert_eq!(r.cmfd_cycles, s.cmfd_cycles, "lane {l} cycles");
+        assert_eq!(r.fine_sweeps, s.fine_sweeps, "lane {l} sweeps");
+        assert_eq!(
+            r.solution.residual.to_bits(),
+            s.solution.residual.to_bits(),
+            "lane {l} residual"
+        );
+    }
 }

@@ -69,6 +69,18 @@ __device__ __forceinline__ double dev_mox_k(
     return k100 * f_por * f_d * f_pfp * f_r;
 }
 
+__device__ __forceinline__ double dev_mox_k_scaled(
+    double t_k,
+    double x_stoich,
+    double porosity,
+    double bu_gwd_thm,
+    double k_scale,
+    int hold_above_3100) {
+    double t_eval = (hold_above_3100 != 0 && t_k > 3100.0) ? 3100.0 : t_k;
+    double k = dev_mox_k(t_eval, x_stoich, porosity, bu_gwd_thm);
+    return (k_scale != 1.0) ? (k * k_scale) : k;
+}
+
 __device__ __forceinline__ double dev_clad_k(double t_k) {
     return 9.248 + 1.571e-2 * t_k;
 }
@@ -98,7 +110,7 @@ __device__ __forceinline__ double dev_ross_stoute_h_gap(
   ensures each block sa exclusively writes slice [sa * n_sub * n_axial .. (sa + 1) * n_sub * n_axial)
        and all __shared__ writes are separated by __syncthreads() barriers;
 @*/
-extern "C" __global__ void subchannel_axial_march_block_f64(
+__device__ __forceinline__ void dev_subchannel_axial_march_block_f64(
     int n_sa,
     int n_sub,
     int n_axial,
@@ -126,6 +138,7 @@ extern "C" __global__ void subchannel_axial_march_block_f64(
     int enable_swirl,
     int enable_cond,
     double layer_tol_rel,
+    double h_conv_scale,
     double* __restrict__ h_na_sub_out,
     double* __restrict__ t_na_sub_out,
     double* __restrict__ h_conv_sa_layer_out) {
@@ -334,10 +347,97 @@ extern "C" __global__ void subchannel_axial_march_block_f64(
                 double nu = (pe < 150.0) ? (4.496 * poly) : (poly * pow(pe, 0.3));
                 h_c = nu * k_na / d_h_bundle_m;
             }
+            if (h_conv_scale != 1.0) {
+                h_c *= h_conv_scale;
+            }
             h_conv_sa_layer_out[static_cast<long long>(sa) * n_axial + iz] = h_c;
         }
         __syncthreads();
     }
+}
+
+extern "C" __global__ void subchannel_axial_march_block_f64(
+    int n_sa,
+    int n_sub,
+    int n_axial,
+    double d_h_1_m,
+    double a_flow_bundle_m2,
+    double d_h_bundle_m,
+    double p_over_d,
+    int nusselt_mode,
+    double const_h_conv,
+    const int* __restrict__ adj_row_ptr,
+    const int* __restrict__ adj_col_idx,
+    const double* __restrict__ adj_gap_over_dist,
+    const double* __restrict__ adj_gap_width_m,
+    const signed char* __restrict__ adj_swirl_dir,
+    const int* __restrict__ sub_pin_row_ptr,
+    const int* __restrict__ sub_pin_col_idx,
+    const double* __restrict__ sub_pin_weight,
+    int n_pins,
+    const double* __restrict__ dz_m,
+    const double* __restrict__ pin_power_w,
+    const double* __restrict__ mdot_sub_kg_s,
+    const double* __restrict__ eps1_c1l_kap_v1_v2,
+    const double* __restrict__ t_in_sa_k,
+    int enable_mix,
+    int enable_swirl,
+    int enable_cond,
+    double layer_tol_rel,
+    double* __restrict__ h_na_sub_out,
+    double* __restrict__ t_na_sub_out,
+    double* __restrict__ h_conv_sa_layer_out) {
+    dev_subchannel_axial_march_block_f64(
+        n_sa, n_sub, n_axial, d_h_1_m, a_flow_bundle_m2, d_h_bundle_m, p_over_d, nusselt_mode,
+        const_h_conv, adj_row_ptr, adj_col_idx, adj_gap_over_dist, adj_gap_width_m,
+        adj_swirl_dir, sub_pin_row_ptr, sub_pin_col_idx, sub_pin_weight, n_pins, dz_m,
+        pin_power_w, mdot_sub_kg_s, eps1_c1l_kap_v1_v2, t_in_sa_k, enable_mix, enable_swirl,
+        enable_cond, layer_tol_rel, 1.0, h_na_sub_out, t_na_sub_out, h_conv_sa_layer_out);
+}
+
+extern "C" __global__ void subchannel_axial_march_scaled_block_f64(
+    int n_sa,
+    int n_sub,
+    int n_axial,
+    double d_h_1_m,
+    double a_flow_bundle_m2,
+    double d_h_bundle_m,
+    double p_over_d,
+    int nusselt_mode,
+    double const_h_conv,
+    const int* __restrict__ adj_row_ptr,
+    const int* __restrict__ adj_col_idx,
+    const double* __restrict__ adj_gap_over_dist,
+    const double* __restrict__ adj_gap_width_m,
+    const signed char* __restrict__ adj_swirl_dir,
+    const int* __restrict__ sub_pin_row_ptr,
+    const int* __restrict__ sub_pin_col_idx,
+    const double* __restrict__ sub_pin_weight,
+    int n_pins,
+    const double* __restrict__ dz_m,
+    const double* __restrict__ pin_power_w,
+    const double* __restrict__ mdot_sub_kg_s,
+    const double* __restrict__ eps1_c1l_kap_v1_v2,
+    const double* __restrict__ t_in_sa_k,
+    int enable_mix,
+    int enable_swirl,
+    int enable_cond,
+    double layer_tol_rel,
+    double* __restrict__ h_na_sub_out,
+    double* __restrict__ t_na_sub_out,
+    double* __restrict__ h_conv_sa_layer_out,
+    const double* __restrict__ h_conv_scale_sa) {
+    int sa = static_cast<int>(blockIdx.x);
+    double h_conv_scale = (sa >= 0 && sa < n_sa && h_conv_scale_sa != nullptr)
+                              ? h_conv_scale_sa[sa]
+                              : 1.0;
+    dev_subchannel_axial_march_block_f64(
+        n_sa, n_sub, n_axial, d_h_1_m, a_flow_bundle_m2, d_h_bundle_m, p_over_d, nusselt_mode,
+        const_h_conv, adj_row_ptr, adj_col_idx, adj_gap_over_dist, adj_gap_width_m,
+        adj_swirl_dir, sub_pin_row_ptr, sub_pin_col_idx, sub_pin_weight, n_pins, dz_m,
+        pin_power_w, mdot_sub_kg_s, eps1_c1l_kap_v1_v2, t_in_sa_k, enable_mix, enable_swirl,
+        enable_cond, layer_tol_rel, h_conv_scale, h_na_sub_out, t_na_sub_out,
+        h_conv_sa_layer_out);
 }
 
 /*@
@@ -348,7 +448,7 @@ extern "C" __global__ void subchannel_axial_march_block_f64(
         && \pointer(t_clad_out_out, n_sa * n_pins * n_axial, write);
   ensures each thread gid = blockIdx.x * blockDim.x + threadIdx.x owns unique (sa, pin) across all iz;
 @*/
-extern "C" __global__ void subchannel_pin_tdma_f64(
+__device__ __forceinline__ void dev_subchannel_pin_tdma_f64(
     int n_sa,
     int n_pins,
     int n_sub,
@@ -375,6 +475,9 @@ extern "C" __global__ void subchannel_pin_tdma_f64(
     const double* __restrict__ pin_power_w,
     const double* __restrict__ t_na_sub_k,
     const double* __restrict__ h_conv_sa_layer,
+    double k_fuel_scale,
+    double h_gap_scale,
+    int hold_above_3100,
     double* __restrict__ t_fuel_avg_out,
     double* __restrict__ t_fuel_max_out,
     double* __restrict__ t_clad_in_out,
@@ -425,7 +528,9 @@ extern "C" __global__ void subchannel_pin_tdma_f64(
         double t_ci_est = t_na;
         for (int it = 0; it < max_picard_iters; ++it) {
             for (int k = 0; k < nr; ++k) {
-                k_sh[k] = (k < nf) ? dev_mox_k(t_cur[k], x_stoich, porosity, burnup_gwd_thm)
+                k_sh[k] = (k < nf) ? dev_mox_k_scaled(
+                                         t_cur[k], x_stoich, porosity, burnup_gwd_thm, k_fuel_scale,
+                                         hold_above_3100)
                                    : dev_clad_k(t_cur[k]);
             }
             double k_fo = k_sh[nf - 1];
@@ -433,6 +538,7 @@ extern "C" __global__ void subchannel_pin_tdma_f64(
             double tf_c = t_cur[nf - 1];
             double tc_c = t_cur[nf];
             double h_gap_g = dev_ross_stoute_h_gap(tf_c, tc_c, r_fo_m, r_ci_m, delta_gap_m);
+            if (h_gap_scale != 1.0) h_gap_g *= h_gap_scale;
             double denom_g = 1.0 + h_gap_g * (shell_dr_m[nf - 1] / (2.0 * k_fo) +
                                               (r_fo_m / r_ci_m) * shell_dr_m[nf] / (2.0 * k_ci));
             double g_gap_p = (pi2 * r_fo_m * h_gap_g) / denom_g;
@@ -445,6 +551,7 @@ extern "C" __global__ void subchannel_pin_tdma_f64(
             }
             t_ci_est = t_ci;
             double h_gap = dev_ross_stoute_h_gap(t_fo, t_ci, r_fo_m, r_ci_m, delta_gap_m);
+            if (h_gap_scale != 1.0) h_gap *= h_gap_scale;
 
             for (int k = 0; k < nr - 1; ++k) {
                 if (k + 1 == nf) {
@@ -497,12 +604,15 @@ extern "C" __global__ void subchannel_pin_tdma_f64(
 
         // Recompute post-converged T_ci and T_co cleanly from converged shell temperatures.
         for (int k = 0; k < nr; ++k) {
-            k_sh[k] = (k < nf) ? dev_mox_k(t_cur[k], x_stoich, porosity, burnup_gwd_thm)
+            k_sh[k] = (k < nf) ? dev_mox_k_scaled(
+                                     t_cur[k], x_stoich, porosity, burnup_gwd_thm, k_fuel_scale,
+                                     hold_above_3100)
                                : dev_clad_k(t_cur[k]);
         }
         double t_fo_post = t_cur[nf - 1];
         double t_ci_post = t_cur[nf];
         double h_gap_g = dev_ross_stoute_h_gap(t_fo_post, t_ci_post, r_fo_m, r_ci_m, delta_gap_m);
+        if (h_gap_scale != 1.0) h_gap_g *= h_gap_scale;
         double denom_g = 1.0 + h_gap_g * (shell_dr_m[nf - 1] / (2.0 * k_sh[nf - 1]) +
                                           (r_fo_m / r_ci_m) * shell_dr_m[nf] / (2.0 * k_sh[nf]));
         double g_gap_p = (pi2 * r_fo_m * h_gap_g) / denom_g;
@@ -528,4 +638,93 @@ extern "C" __global__ void subchannel_pin_tdma_f64(
         t_clad_in_out[dst] = t_ci_est;
         t_clad_out_out[dst] = t_co;
     }
+}
+
+extern "C" __global__ void subchannel_pin_tdma_f64(
+    int n_sa,
+    int n_pins,
+    int n_sub,
+    int n_axial,
+    int nr,
+    int nf,
+    double r_fo_m,
+    double r_ci_m,
+    double r_co_m,
+    double area_fuel_m2,
+    double delta_gap_m,
+    double x_stoich,
+    double porosity,
+    double burnup_gwd_thm,
+    double picard_tol_k,
+    int max_picard_iters,
+    const int* __restrict__ pin_sub_row_ptr,
+    const int* __restrict__ pin_sub_col_idx,
+    const double* __restrict__ pin_sub_weight,
+    const double* __restrict__ shell_area_m2,
+    const double* __restrict__ shell_dr_m,
+    const double* __restrict__ face_r_m,
+    const double* __restrict__ dz_m,
+    const double* __restrict__ pin_power_w,
+    const double* __restrict__ t_na_sub_k,
+    const double* __restrict__ h_conv_sa_layer,
+    double* __restrict__ t_fuel_avg_out,
+    double* __restrict__ t_fuel_max_out,
+    double* __restrict__ t_clad_in_out,
+    double* __restrict__ t_clad_out_out) {
+    dev_subchannel_pin_tdma_f64(
+        n_sa, n_pins, n_sub, n_axial, nr, nf, r_fo_m, r_ci_m, r_co_m, area_fuel_m2, delta_gap_m,
+        x_stoich, porosity, burnup_gwd_thm, picard_tol_k, max_picard_iters, pin_sub_row_ptr,
+        pin_sub_col_idx, pin_sub_weight, shell_area_m2, shell_dr_m, face_r_m, dz_m, pin_power_w,
+        t_na_sub_k, h_conv_sa_layer, 1.0, 1.0, 0, t_fuel_avg_out, t_fuel_max_out,
+        t_clad_in_out, t_clad_out_out);
+}
+
+extern "C" __global__ void subchannel_pin_tdma_scaled_f64(
+    int n_sa,
+    int n_pins,
+    int n_sub,
+    int n_axial,
+    int nr,
+    int nf,
+    double r_fo_m,
+    double r_ci_m,
+    double r_co_m,
+    double area_fuel_m2,
+    double delta_gap_m,
+    double x_stoich,
+    double porosity,
+    double burnup_gwd_thm,
+    double picard_tol_k,
+    int max_picard_iters,
+    const int* __restrict__ pin_sub_row_ptr,
+    const int* __restrict__ pin_sub_col_idx,
+    const double* __restrict__ pin_sub_weight,
+    const double* __restrict__ shell_area_m2,
+    const double* __restrict__ shell_dr_m,
+    const double* __restrict__ face_r_m,
+    const double* __restrict__ dz_m,
+    const double* __restrict__ pin_power_w,
+    const double* __restrict__ t_na_sub_k,
+    const double* __restrict__ h_conv_sa_layer,
+    double* __restrict__ t_fuel_avg_out,
+    double* __restrict__ t_fuel_max_out,
+    double* __restrict__ t_clad_in_out,
+    double* __restrict__ t_clad_out_out,
+    const double* __restrict__ k_fuel_scale_sa,
+    const double* __restrict__ h_gap_scale_sa,
+    int hold_above_3100) {
+    long long gid = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    long long total_pins = static_cast<long long>(n_sa) * n_pins;
+    if (gid >= total_pins || n_pins <= 0 || n_sa <= 0) {
+        return;
+    }
+    int sa = static_cast<int>(gid / n_pins);
+    double k_scale = (k_fuel_scale_sa != nullptr) ? k_fuel_scale_sa[sa] : 1.0;
+    double g_scale = (h_gap_scale_sa != nullptr) ? h_gap_scale_sa[sa] : 1.0;
+    dev_subchannel_pin_tdma_f64(
+        n_sa, n_pins, n_sub, n_axial, nr, nf, r_fo_m, r_ci_m, r_co_m, area_fuel_m2, delta_gap_m,
+        x_stoich, porosity, burnup_gwd_thm, picard_tol_k, max_picard_iters, pin_sub_row_ptr,
+        pin_sub_col_idx, pin_sub_weight, shell_area_m2, shell_dr_m, face_r_m, dz_m, pin_power_w,
+        t_na_sub_k, h_conv_sa_layer, k_scale, g_scale, hold_above_3100, t_fuel_avg_out,
+        t_fuel_max_out, t_clad_in_out, t_clad_out_out);
 }

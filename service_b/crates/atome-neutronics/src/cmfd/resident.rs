@@ -41,9 +41,9 @@ use super::{
     CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CellCollapseBuffers, CmfdConfig,
     CmfdEigenSolution, CmfdGroupMode, CmfdMeshCache, CoarseGroupMap, CpuFineGroupSweeper,
     Direction, FineGroupSweeper, PRECOMPUTE_PAR_MIN_CELL_GROUPS, SpatialPartition,
-    canonicalize_sign, coarse_adaptive_schedule, collapse_cell_xs_into, fine_eigen_residual_ws,
-    restart_progress_on_failed_check, step_deltas, validate_cmfd_inputs, validate_eigen_tol,
-    wielandt_fallback_solution,
+    canonicalize_sign, canonicalize_sign_meta, coarse_adaptive_schedule, collapse_cell_xs_into,
+    fine_eigen_residual_ws, restart_progress_on_failed_check, step_deltas, validate_cmfd_inputs,
+    validate_eigen_tol, wielandt_fallback_solution,
 };
 use crate::eigen::{EigenConfig, EigenSolution, EigenSolverKind, MultiGroupOperator};
 use crate::krylov::{dot, eisenstat_walker_tol, elapsed_ns};
@@ -51,8 +51,9 @@ use crate::sp3::TransportMode;
 
 mod batched;
 pub use batched::{
-    BatchMember, BatchedResidentBackend, HostBatchedBackend, InnerCfg,
-    solve_eigenvalue_cmfd_resident_batched,
+    BatchMember, BatchedResidentBackend, HostBatchedBackend, HostStreamingBackend, InnerCfg,
+    StreamingBatchedBackend, solve_eigenvalue_cmfd_resident_batched,
+    solve_eigenvalue_cmfd_resident_batched_streaming,
 };
 
 /// `1G` restriction of the fine flux onto the aggregation nodes: node flux and collapsed cross

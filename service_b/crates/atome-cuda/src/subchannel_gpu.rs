@@ -3,6 +3,7 @@
 
 use atome_data::SolverErr;
 use atome_kernel::subchannel::{pin_shell_soa_len, subchannel_soa_len};
+use atome_th::ClosureScales;
 #[cfg(feature = "cuda")]
 use atome_th::{
     NusseltModel, SubchannelAssemblySolution, SubchannelAssemblySpec, SubchannelConfig,
@@ -230,6 +231,62 @@ impl<'a> GpuSubchannelEngine<'a> {
         p_out_pa: f64,
         cfg: &SubchannelConfig,
     ) -> Result<GpuSubchannelBatchOut, SolverErr> {
+        self.solve_homogeneous_batch_impl(
+            spec,
+            pin_power_flat_w,
+            mdot_sa,
+            t_in_sa_k,
+            p_out_pa,
+            cfg,
+            None,
+        )
+    }
+
+    /// Executes scaled wire-wrapped subchannel enthalpy + pin `TDMA` with per-SA UQ closure
+    /// multipliers (`h_conv`, `k_fuel`, `h_gap`) and optional frozen `k_fuel` above `3100 K`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] on length/scale validation failure or CUDA launch error.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "batched GPU subchannel solver launches both axial fluid march and pin TDMA kernels"
+    )]
+    pub fn solve_homogeneous_batch_steady_scaled(
+        &self,
+        spec: &SubchannelAssemblySpec,
+        pin_power_flat_w: &[f64],
+        mdot_sa: &[f64],
+        t_in_sa_k: &[f64],
+        p_out_pa: f64,
+        cfg: &SubchannelConfig,
+        closures_sa: &[ClosureScales],
+        hold_above_3100: bool,
+    ) -> Result<GpuSubchannelBatchOut, SolverErr> {
+        self.solve_homogeneous_batch_impl(
+            spec,
+            pin_power_flat_w,
+            mdot_sa,
+            t_in_sa_k,
+            p_out_pa,
+            cfg,
+            Some((closures_sa, hold_above_3100)),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared implementation for nominal and scaled Tier 2b GPU subchannel solves"
+    )]
+    fn solve_homogeneous_batch_impl(
+        &self,
+        spec: &SubchannelAssemblySpec,
+        pin_power_flat_w: &[f64],
+        mdot_sa: &[f64],
+        t_in_sa_k: &[f64],
+        p_out_pa: f64,
+        cfg: &SubchannelConfig,
+        scaled: Option<(&[ClosureScales], bool)>,
+    ) -> Result<GpuSubchannelBatchOut, SolverErr> {
         let n_sa = mdot_sa.len();
         let g = &spec.graph;
         let nz = spec.dz_m.len();
@@ -238,16 +295,25 @@ impl<'a> GpuSubchannelEngine<'a> {
                 "GpuSubchannelEngine batch slice lengths mismatch".to_owned(),
             ));
         }
+        let scale_vecs = if let Some((closures_sa, hold)) = scaled {
+            validate_sa_closures(closures_sa, n_sa)?;
+            let hc: Vec<f64> = closures_sa.iter().map(|c| c.h_conv).collect();
+            let kf: Vec<f64> = closures_sa.iter().map(|c| c.k_fuel).collect();
+            let hg: Vec<f64> = closures_sa.iter().map(|c| c.h_gap).collect();
+            Some((hc, kf, hg, hold))
+        } else {
+            None
+        };
         let prep = prepare_subchannel_batch_inputs(spec, mdot_sa, t_in_sa_k, p_out_pa)?;
         let stream = self.rt.context().default_stream();
-        let d_dz = stream
-            .clone_htod(&spec.dz_m)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub htod dz: {e:?}")))?;
-        let d_pwr = stream
-            .clone_htod(pin_power_flat_w)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub htod pwr: {e:?}")))?;
+        let d_dz = htod_slice(&stream, &spec.dz_m, "dz")?;
+        let d_pwr = htod_slice(&stream, pin_power_flat_w, "pwr")?;
+        let hc_ref = scale_vecs.as_ref().map(|v| v.0.as_slice());
         let (d_h_sub, d_t_sub, d_hconv) =
-            self.launch_fluid_batch(&stream, spec, &prep, &d_dz, &d_pwr, cfg)?;
+            self.launch_fluid_batch(&stream, spec, &prep, &d_dz, &d_pwr, cfg, hc_ref)?;
+        let pin_ref = scale_vecs
+            .as_ref()
+            .map(|v| (v.1.as_slice(), v.2.as_slice(), v.3));
         let (d_favg, d_fmax, d_ci, d_co) = self.launch_pin_tdma_batch(
             &stream,
             spec,
@@ -255,6 +321,7 @@ impl<'a> GpuSubchannelEngine<'a> {
             prep.delta_gap_m,
             (&d_dz, &d_pwr, &d_t_sub, &d_hconv),
             cfg,
+            pin_ref,
         )?;
         let sub_nodes = n_sa * g.n_sub * nz;
         let pin_nodes = n_sa * g.n_pins * nz;
@@ -282,6 +349,10 @@ impl<'a> GpuSubchannelEngine<'a> {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "batched fluid kernel launcher takes specification, host inputs, device slices, and optional scales"
+    )]
     fn launch_fluid_batch(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -290,6 +361,7 @@ impl<'a> GpuSubchannelEngine<'a> {
         d_dz: &cudarc::driver::CudaSlice<f64>,
         d_pwr: &cudarc::driver::CudaSlice<f64>,
         cfg: &SubchannelConfig,
+        h_conv_scale_sa: Option<&[f64]>,
     ) -> Result<FluidBatchSlices, SolverErr> {
         let g = &spec.graph;
         let nz = spec.dz_m.len();
@@ -306,6 +378,9 @@ impl<'a> GpuSubchannelEngine<'a> {
         let d_msub = htod_slice(stream, &prep.mdot_sub_flat, "msub")?;
         let d_mix = htod_slice(stream, &prep.mix_params_flat, "mix")?;
         let d_tin = htod_slice(stream, &prep.t_in_vec, "tin")?;
+        let d_hc_scale = h_conv_scale_sa
+            .map(|s| htod_slice(stream, s, "hc_scale"))
+            .transpose()?;
 
         let sub_nodes = n_sa * g.n_sub * nz;
         let mut d_h_sub = stream
@@ -338,55 +413,63 @@ impl<'a> GpuSubchannelEngine<'a> {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
+        let func = if d_hc_scale.is_some() {
+            &self.lib.subchannel_axial_march_scaled_block_f64
+        } else {
+            &self.lib.subchannel_axial_march_block_f64
+        };
         #[allow(
             unsafe_code,
             reason = "1 block per SA over bounded shared memory and disjoint SoA fluid output slices"
         )]
         unsafe {
-            cudarc::driver::PushKernelArg::arg(
-                cudarc::driver::PushKernelArg::arg(
-                    cudarc::driver::PushKernelArg::arg(
-                        stream
-                            .launch_builder(&self.lib.subchannel_axial_march_block_f64)
-                            .arg(&n_sa_i)
-                            .arg(&n_sub_i)
-                            .arg(&nz_i)
-                            .arg(&g.d_h_m[0])
-                            .arg(&g.bundle.a_flow_m2)
-                            .arg(&g.bundle.d_h_m)
-                            .arg(&g.bundle.p_over_d)
-                            .arg(&nusselt_mode)
-                            .arg(&const_h)
-                            .arg(&d_adj_rp)
-                            .arg(&d_adj_ci)
-                            .arg(&d_gap_d)
-                            .arg(&d_gw)
-                            .arg(&d_sw)
-                            .arg(&d_sp_rp)
-                            .arg(&d_sp_ci)
-                            .arg(&d_sp_w)
-                            .arg(&n_pins_i)
-                            .arg(d_dz)
-                            .arg(d_pwr)
-                            .arg(&d_msub)
-                            .arg(&d_mix)
-                            .arg(&d_tin)
-                            .arg(&en_mix)
-                            .arg(&en_sw)
-                            .arg(&en_cond)
-                            .arg(&cfg.layer_tol_rel),
-                        &mut d_h_sub,
-                    ),
-                    &mut d_t_sub,
-                ),
-                &mut d_hconv,
-            )
-            .launch(fluid_cfg)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub fluid launch: {e:?}")))?;
+            let mut builder = stream.launch_builder(func);
+            builder
+                .arg(&n_sa_i)
+                .arg(&n_sub_i)
+                .arg(&nz_i)
+                .arg(&g.d_h_m[0])
+                .arg(&g.bundle.a_flow_m2)
+                .arg(&g.bundle.d_h_m)
+                .arg(&g.bundle.p_over_d)
+                .arg(&nusselt_mode)
+                .arg(&const_h)
+                .arg(&d_adj_rp)
+                .arg(&d_adj_ci)
+                .arg(&d_gap_d)
+                .arg(&d_gw)
+                .arg(&d_sw)
+                .arg(&d_sp_rp)
+                .arg(&d_sp_ci)
+                .arg(&d_sp_w)
+                .arg(&n_pins_i)
+                .arg(d_dz)
+                .arg(d_pwr)
+                .arg(&d_msub)
+                .arg(&d_mix)
+                .arg(&d_tin)
+                .arg(&en_mix)
+                .arg(&en_sw)
+                .arg(&en_cond)
+                .arg(&cfg.layer_tol_rel);
+            builder.arg(&mut d_h_sub);
+            builder.arg(&mut d_t_sub);
+            builder.arg(&mut d_hconv);
+            if let Some(ref d_hc) = d_hc_scale {
+                builder.arg(d_hc);
+            }
+            builder
+                .launch(fluid_cfg)
+                .map_err(|e| SolverErr::InvalidInput(format!("sub fluid launch: {e:?}")))?;
         }
         Ok((d_h_sub, d_t_sub, d_hconv))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "batched pin TDMA launcher uploads CSR topology and dispatches nominal or scaled kernel"
+    )]
     fn launch_pin_tdma_batch(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -400,6 +483,7 @@ impl<'a> GpuSubchannelEngine<'a> {
             &cudarc::driver::CudaSlice<f64>,
         ),
         cfg: &SubchannelConfig,
+        pin_scales: Option<(&[f64], &[f64], bool)>,
     ) -> Result<PinTdmaSlices, SolverErr> {
         let g = &spec.graph;
         let nz = spec.dz_m.len();
@@ -423,24 +507,21 @@ impl<'a> GpuSubchannelEngine<'a> {
         if !cfg.solve_all_pins {
             return Ok((d_favg, d_fmax, d_ci, d_co));
         }
-        let d_ps_rp = stream
-            .clone_htod(&g.pin_sub_row_ptr)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub htod ps_rp: {e:?}")))?;
-        let d_ps_ci = stream
-            .clone_htod(&g.pin_sub_col_idx)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub htod ps_ci: {e:?}")))?;
-        let d_ps_w = stream
-            .clone_htod(&g.pin_sub_weight)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub htod ps_w: {e:?}")))?;
-        let d_s_area = stream
-            .clone_htod(&spec.pin_mesh.area)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub htod s_area: {e:?}")))?;
-        let d_s_dr = stream
-            .clone_htod(&spec.pin_mesh.dr)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub htod s_dr: {e:?}")))?;
-        let d_f_r = stream
-            .clone_htod(&spec.pin_mesh.r_hi)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub htod f_r: {e:?}")))?;
+        let d_ps_rp = htod_slice(stream, &g.pin_sub_row_ptr, "ps_rp")?;
+        let d_ps_ci = htod_slice(stream, &g.pin_sub_col_idx, "ps_ci")?;
+        let d_ps_w = htod_slice(stream, &g.pin_sub_weight, "ps_w")?;
+        let d_s_area = htod_slice(stream, &spec.pin_mesh.area, "s_area")?;
+        let d_s_dr = htod_slice(stream, &spec.pin_mesh.dr, "s_dr")?;
+        let d_f_r = htod_slice(stream, &spec.pin_mesh.r_hi, "f_r")?;
+        let d_pin_scales = if let Some((kf, hg, hold)) = pin_scales {
+            Some((
+                htod_slice(stream, kf, "kf_scale")?,
+                htod_slice(stream, hg, "hg_scale")?,
+                i32::from(hold),
+            ))
+        } else {
+            None
+        };
 
         let (n_sa_i, n_sub_i, nz_i, n_pins_i) = (
             i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?,
@@ -461,53 +542,56 @@ impl<'a> GpuSubchannelEngine<'a> {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
+        let func = if d_pin_scales.is_some() {
+            &self.lib.subchannel_pin_tdma_scaled_f64
+        } else {
+            &self.lib.subchannel_pin_tdma_f64
+        };
         #[allow(
             unsafe_code,
             reason = "1 thread per (sa, pin) across C29-checked grid and disjoint pin output slices"
         )]
         unsafe {
-            cudarc::driver::PushKernelArg::arg(
-                cudarc::driver::PushKernelArg::arg(
-                    cudarc::driver::PushKernelArg::arg(
-                        cudarc::driver::PushKernelArg::arg(
-                            stream
-                                .launch_builder(&self.lib.subchannel_pin_tdma_f64)
-                                .arg(&n_sa_i)
-                                .arg(&n_pins_i)
-                                .arg(&n_sub_i)
-                                .arg(&nz_i)
-                                .arg(&nr_i)
-                                .arg(&nf_i)
-                                .arg(&spec.pin_mesh.geom.r_fo_m)
-                                .arg(&spec.pin_mesh.geom.r_ci_m)
-                                .arg(&spec.pin_mesh.geom.r_co_m)
-                                .arg(&spec.pin_mesh.area_fuel)
-                                .arg(&delta_gap_m)
-                                .arg(&x_stoich)
-                                .arg(&spec.fuel.porosity)
-                                .arg(&spec.fuel.burnup_gwd_thm)
-                                .arg(&cfg.pin_cfg.picard_tol_k)
-                                .arg(&max_pic_i)
-                                .arg(&d_ps_rp)
-                                .arg(&d_ps_ci)
-                                .arg(&d_ps_w)
-                                .arg(&d_s_area)
-                                .arg(&d_s_dr)
-                                .arg(&d_f_r)
-                                .arg(d_dz)
-                                .arg(d_pwr)
-                                .arg(d_t_sub)
-                                .arg(d_hconv),
-                            &mut d_favg,
-                        ),
-                        &mut d_fmax,
-                    ),
-                    &mut d_ci,
-                ),
-                &mut d_co,
-            )
-            .launch(pin_cfg)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub pin launch: {e:?}")))?;
+            let mut builder = stream.launch_builder(func);
+            builder
+                .arg(&n_sa_i)
+                .arg(&n_pins_i)
+                .arg(&n_sub_i)
+                .arg(&nz_i)
+                .arg(&nr_i)
+                .arg(&nf_i)
+                .arg(&spec.pin_mesh.geom.r_fo_m)
+                .arg(&spec.pin_mesh.geom.r_ci_m)
+                .arg(&spec.pin_mesh.geom.r_co_m)
+                .arg(&spec.pin_mesh.area_fuel)
+                .arg(&delta_gap_m)
+                .arg(&x_stoich)
+                .arg(&spec.fuel.porosity)
+                .arg(&spec.fuel.burnup_gwd_thm)
+                .arg(&cfg.pin_cfg.picard_tol_k)
+                .arg(&max_pic_i)
+                .arg(&d_ps_rp)
+                .arg(&d_ps_ci)
+                .arg(&d_ps_w)
+                .arg(&d_s_area)
+                .arg(&d_s_dr)
+                .arg(&d_f_r)
+                .arg(d_dz)
+                .arg(d_pwr)
+                .arg(d_t_sub)
+                .arg(d_hconv);
+            builder.arg(&mut d_favg);
+            builder.arg(&mut d_fmax);
+            builder.arg(&mut d_ci);
+            builder.arg(&mut d_co);
+            if let Some((ref d_kf, ref d_hg, ref hold_i)) = d_pin_scales {
+                builder.arg(d_kf);
+                builder.arg(d_hg);
+                builder.arg(hold_i);
+            }
+            builder
+                .launch(pin_cfg)
+                .map_err(|e| SolverErr::InvalidInput(format!("sub pin launch: {e:?}")))?;
         }
         Ok((d_favg, d_fmax, d_ci, d_co))
     }
@@ -760,5 +844,63 @@ impl<'a> GpuSubchannelEngine<'a> {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f64, f64::max);
         (dt_na, dt_fuel.max(dt_ci).max(dt_co))
+    }
+}
+
+/// Validates per-SA UQ closure multiplier vectors for scaled Tier 2b GPU TH launches.
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] on length mismatch or non-finite / non-positive scale.
+pub fn validate_sa_closures(closures_sa: &[ClosureScales], n_sa: usize) -> Result<(), SolverErr> {
+    if n_sa == 0 || closures_sa.len() != n_sa {
+        return Err(SolverErr::InvalidInput(format!(
+            "closures_sa length {} != n_sa {n_sa}",
+            closures_sa.len()
+        )));
+    }
+    for (sa, c) in closures_sa.iter().enumerate() {
+        for (name, val) in [
+            ("k_fuel", c.k_fuel),
+            ("h_gap", c.h_gap),
+            ("h_conv", c.h_conv),
+            ("friction", c.friction),
+        ] {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "SA {sa} non-positive/non-finite {name} scale {val}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_sa_closures_checks_length_and_positivity() {
+        let ok = vec![ClosureScales::default(); 3];
+        assert!(validate_sa_closures(&ok, 3).is_ok());
+        assert!(validate_sa_closures(&ok, 2).is_err());
+
+        let mut bad = ok.clone();
+        bad[1].h_conv = 0.0;
+        assert!(validate_sa_closures(&bad, 3).is_err());
+
+        bad[1].h_conv = 1.0;
+        bad[2].k_fuel = f64::NAN;
+        assert!(validate_sa_closures(&bad, 3).is_err());
+    }
+
+    #[test]
+    fn estimate_tier2b_th_vram_fits_superphenix_core() {
+        let bytes = estimate_tier2b_th_vram_bytes(358, 227, 40, 12).unwrap();
+        let gib = f64::from(u32::try_from(bytes).unwrap()) / (1024.0 * 1024.0 * 1024.0);
+        assert!(
+            gib > 0.1 && gib < 2.0,
+            "unexpected Tier 2b SoA size: {gib:.3} GiB"
+        );
     }
 }

@@ -3334,12 +3334,25 @@ fn fine_eigen_residual_ws(
     Ok(res_sq.sqrt() / f_norm)
 }
 
-fn canonicalize_sign(op: &MultiGroupOperator, phi: &mut [f64]) {
+pub(crate) fn canonicalize_sign_meta(
+    n_groups: usize,
+    n_cells: usize,
+    mode: TransportMode,
+    phi: &mut [f64],
+) {
+    let dof_g = match mode {
+        TransportMode::TransportSp3 => 2 * n_cells,
+        TransportMode::DiffusionP1 => n_cells,
+    };
     let mut best_abs = 0.0_f64;
     let mut best_val = 1.0_f64;
-    for g in 0..op.n_groups {
-        for i in 0..op.n_cells {
-            let s = op.scalar_flux_at(phi, g, i);
+    for g in 0..n_groups {
+        let g_off = g * dof_g;
+        for i in 0..n_cells {
+            let s = match mode {
+                TransportMode::TransportSp3 => phi[g_off + 2 * i] - 2.0 * phi[g_off + 2 * i + 1],
+                TransportMode::DiffusionP1 => phi[g_off + i],
+            };
             if s.abs() > best_abs {
                 best_abs = s.abs();
                 best_val = s;
@@ -3351,6 +3364,10 @@ fn canonicalize_sign(op: &MultiGroupOperator, phi: &mut [f64]) {
             *v = -*v;
         }
     }
+}
+
+fn canonicalize_sign(op: &MultiGroupOperator, phi: &mut [f64]) {
+    canonicalize_sign_meta(op.n_groups, op.n_cells, op.mode, phi);
 }
 
 fn prolong_multiplicative(

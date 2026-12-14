@@ -22,7 +22,7 @@ use atome_data::SolverErr;
 use atome_kernel::batch_layout::{MAX_BATCH, lane_mask, lane_slot, table_slot};
 use atome_neutronics::{
     BatchedResidentBackend, CoarseRestriction, HostRestrict, InnerCfg, MultiGroupOperator,
-    ResidentCmfdBackend, ResidentTables,
+    ResidentCmfdBackend, ResidentTables, StreamingBatchedBackend,
 };
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, PushKernelArg};
 
@@ -123,6 +123,26 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 GpuResidentCmfd::new(rt, lib, cache, op, t, st).map(|b| b.with_device_coarse(false))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        Self::from_prepared_lanes(rt, lib, lanes)
+    }
+
+    /// Assembles a [`GpuBatchedResidentCmfd`] from pre-uploaded streaming [`GpuResidentCmfd`] lanes
+    /// that share one sparsity pattern.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if `lanes` is empty, exceeds `MAX_BATCH`, differs in
+    /// sparsity pattern, or if device pointer-table allocation fails.
+    pub fn from_prepared_lanes(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        lanes: Vec<GpuResidentCmfd<'a>>,
+    ) -> Result<Self, SolverErr> {
+        let n = lanes.len();
+        if n == 0 || n > MAX_BATCH {
+            return Err(SolverErr::InvalidInput(format!(
+                "batched resident CMFD lane count {n} must be in 1..={MAX_BATCH}"
+            )));
+        }
         let stream = rt.context().default_stream();
         let pattern = |lane: &GpuResidentCmfd<'_>| {
             lane.cache
@@ -758,5 +778,67 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
 
     fn download(&mut self, lane: usize, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
         self.lanes[lane].download(best, out)
+    }
+}
+
+impl StreamingBatchedBackend for GpuBatchedResidentCmfd<'_> {
+    fn lanes(&self) -> usize {
+        BatchedResidentBackend::lanes(self)
+    }
+    fn init_warm(&mut self, lane: usize, phi: &[f64]) -> Result<bool, SolverErr> {
+        BatchedResidentBackend::init_warm(self, lane, phi)
+    }
+    fn init_flat(&mut self, mask: &[bool]) -> Result<(), SolverErr> {
+        BatchedResidentBackend::init_flat(self, mask)
+    }
+    fn init_sweep(
+        &mut self,
+        mask: &[bool],
+        inner: &[InnerCfg],
+        rayleigh: bool,
+    ) -> Result<Vec<f64>, SolverErr> {
+        BatchedResidentBackend::init_sweep(self, mask, inner, rayleigh)
+    }
+    fn restrict_streaming(
+        &mut self,
+        mask: &[bool],
+        outs: &mut [CoarseRestriction],
+    ) -> Result<(), SolverErr> {
+        for (l, lane) in self.lanes.iter_mut().enumerate() {
+            if mask[l] {
+                lane.restrict_device(&mut outs[l])?;
+            }
+        }
+        Ok(())
+    }
+    fn prolong_work(
+        &mut self,
+        mask: &[bool],
+        ratios: &[Option<&[f64]>],
+    ) -> Result<Vec<bool>, SolverErr> {
+        BatchedResidentBackend::prolong_work(self, mask, ratios)
+    }
+    fn sweep_work(
+        &mut self,
+        mask: &[bool],
+        k: &mut [f64],
+        inner: &[InnerCfg],
+    ) -> Result<(), SolverErr> {
+        BatchedResidentBackend::sweep_work(self, mask, k, inner)
+    }
+    fn deltas(&mut self, mask: &[bool]) -> Result<Vec<(f64, f64)>, SolverErr> {
+        BatchedResidentBackend::deltas(self, mask)
+    }
+    fn commit(&mut self, mask: &[bool]) {
+        BatchedResidentBackend::commit(self, mask);
+    }
+    fn save_best(&mut self, mask: &[bool]) -> Result<(), SolverErr> {
+        BatchedResidentBackend::save_best(self, mask)
+    }
+    fn residual(&mut self, mask: &[bool], k: &[f64]) -> Result<Vec<f64>, SolverErr> {
+        BatchedResidentBackend::residual(self, mask, k)
+    }
+    fn download(&mut self, lane: usize, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+        BatchedResidentBackend::download(self, lane, best, out)
     }
 }

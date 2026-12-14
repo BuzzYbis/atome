@@ -58,6 +58,10 @@ FULL_117K ?=
 NHOT ?=
 CRATE ?= atome-kernel
 HARNESS ?=
+OPENMC_PRESETS ?= all
+OPENMC_MODE ?= hom
+OPENMC_DIR ?=
+SPX_PRESETS ?= cmp,c1d,nominal
 CMD ?=
 BOOTSTRAP_FLAGS ?=
 OPAM_INIT_FLAGS ?=
@@ -99,7 +103,9 @@ PRECISION_ARGS := --precision "$(PRECISION)" $(COMMON_PREC_OVERRIDES)
 GPU_PRECISION_ARGS := --precision "$(GPU_PRECISION)" $(COMMON_PREC_OVERRIDES)
 SPX_CLI_FLAGS := $(PRECISION_ARGS) \
 	$(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
+	$(if $(SPX_PRESET),--preset "$(SPX_PRESET)",) \
 	$(if $(filter 1 true yes,$(SECTOR120)),--sector120,)
+ABS_OPENMC_DIR := $(if $(OPENMC_DIR),$(abspath $(OPENMC_DIR)),)
 M8B_FLAGS := $(GPU_PRECISION_ARGS) \
 	$(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
 	--device "$(GPU_DEVICE)"
@@ -125,8 +131,8 @@ endif
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify \
 	portable-check cuda-check release-cuda cuda-probe cuda-verify-oracle m8b-bench report-assets-gpu pack-gpu-results docs-bench report-gpu bootstrap-dry-run bootstrap colab-jeff33-dry-run colab-jeff33 \
 	docs-lint docs m0-m1-verify inspect-bundle verify-2g-kinf \
-	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos uq-ensemble uq-ensemble-gpu m8c-bench m8c-bench-gpu m8c-replot m9-bench m9-bench-gpu \
-	core-map openmc-tier1-decks spx-bench oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
+	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos uq-ensemble uq-ensemble-gpu m8c-bench m8c-bench-gpu m8c-g4-hero m8c-g4-hero-gpu m8c-replot m9-bench m9-bench-gpu \
+	core-map openmc-tier1-decks emit-openmc-core spx-bench spx-ce-bench spx-ce-bench-gpu oecd-sfr-bench phenix-crw-bench m7a-scorecard m7b-bench m8a-bench dump-oracle \
 	report-assets report \
 	build-profiling profile profile-fast profile-detail profile-csv \
 	profile-viz profile-eigen profile-deplete profile-th \
@@ -259,6 +265,9 @@ uq-ensemble-gpu: ## M8c ensemble on CUDA into $(OUT_DIR)/uq_$(UQ_MODE)_$(UQ_BACK
 
 M8C_STAGES ?= scurve,steady,transient
 M8C_LANES ?= 32
+G4_REGIME ?= a
+G4_REPLICAS ?= 59
+G4_LANES ?=
 M9_CLUSTER ?= both
 
 m9-bench: core-map ## Run M9 Tier 3 local explicit pin-mesh cutout benchmark into $(OUT_DIR)/m9_bench (M9_CLUSTER=ring4-scp-7sa|outer-scp-dimep-7sa|both)
@@ -274,6 +283,13 @@ m8c-bench: ## M8c showcases on the CPU into $(OUT_DIR)/m8c_bench (M8C_STAGES=scu
 m8c-bench-gpu: ## M8c showcases on CUDA into $(OUT_DIR)/m8c_bench_gpu (GPU_PRECISION tier, M8C_STAGES, M8C_LANES<=64; optional BUNDLE)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	cd "$(SERVICE_B_DIR)" && ATOME_PTX_CACHE_DIR="$(ABS_PTX_CACHE_DIR)" $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8c-bench "$(ABS_OUT_DIR)/m8c_bench_gpu" --backend gpu --stages $(M8C_STAGES) --lanes $(M8C_LANES) $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+
+m8c-g4-hero: ## Run flagship M8c G4 hero simulation on CPU into $(OUT_DIR)/m8c_g4_hero (G4_REGIME=a|b|both, G4_REPLICAS=59, PRECISION)
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- m8c-g4-hero "$(ABS_OUT_DIR)/m8c_g4_hero" --regime $(G4_REGIME) --replicas $(G4_REPLICAS) $(if $(G4_LANES),--lanes $(G4_LANES),) --backend cpu $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+
+m8c-g4-hero-gpu: ## Run flagship M8c G4 hero simulation on G4 CUDA (--strict-g4) into $(OUT_DIR)/m8c_g4_hero_gpu
+	mkdir -p "$(ABS_PTX_CACHE_DIR)"
+	cd "$(SERVICE_B_DIR)" && ATOME_PTX_CACHE_DIR="$(ABS_PTX_CACHE_DIR)" $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- m8c-g4-hero "$(ABS_OUT_DIR)/m8c_g4_hero_gpu" --regime $(G4_REGIME) --replicas $(G4_REPLICAS) $(if $(G4_LANES),--lanes $(G4_LANES),) --backend gpu --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" --strict-g4 $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
 m8c-replot: ## Redraw every M8c figure under $(GPU_RESULTS_DIR) (all slots and tiers) from its CSVs, e.g. after unpacking a GPU archive
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli --locked -- m8c-replot $(wildcard $(ABS_GPU_RESULTS_DIR)/*/m8c_bench $(ABS_GPU_RESULTS_DIR)/*/*/m8c_bench)
@@ -303,8 +319,19 @@ openmc-tier1-decks: ## Emit headless OpenMC Tier 1 XML decks (271/91/31-pin + Fi
 	mkdir -p "$(ABS_OUT_DIR)/openmc_tier1_decks"
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) exec atome_service_a -- emit-openmc-tier1-decks "$(ABS_OUT_DIR)/openmc_tier1_decks"
 
-spx-bench: core-map ## Run M7a 919-hex Superphenix Start-Up Part I (optional BUNDLE, SUBDIVISION, NZ, SECTOR120=1, FAST=1)
+emit-openmc-core: core-map ## Emit full-core 919-SA Superphenix OpenMC CE XML decks (OPENMC_PRESETS=all|cmp,c1d,nominal OPENMC_MODE=hom|het)
+	mkdir -p "$(ABS_OUT_DIR)/openmc_core"
+	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- emit-openmc-core "$(ABS_OUT_DIR)/openmc_core" --preset "$(OPENMC_PRESETS)" --mode "$(OPENMC_MODE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+
+spx-bench: core-map ## Run M7a 919-hex Superphenix Start-Up Part I (optional BUNDLE, SPX_PRESET=cmp|nominal|c1d, SUBDIVISION, NZ, SECTOR120=1, FAST=1)
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- spx-bench "$(ABS_OUT_DIR)/spx_bench" $(SPX_CLI_FLAGS)
+
+spx-ce-bench: core-map ## Run M10 CMP/C1D/Nominal Superphenix & OpenMC CE C - E scorecard on CPU
+	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- spx-ce-bench "$(ABS_OUT_DIR)/spx_ce_bench" --presets "$(SPX_PRESETS)" --backend cpu $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(if $(ABS_OPENMC_DIR),--openmc-dir "$(ABS_OPENMC_DIR)",)
+
+spx-ce-bench-gpu: core-map ## Run M10 CMP/C1D/Nominal Superphenix & OpenMC CE C - E scorecard on CUDA GPU
+	mkdir -p "$(ABS_PTX_CACHE_DIR)"
+	cd "$(SERVICE_B_DIR)" && ATOME_PTX_CACHE_DIR="$(ABS_PTX_CACHE_DIR)" $(KEEP_AWAKE) cargo run --release -p atome-cli --no-default-features --features cuda --locked -- spx-ce-bench "$(ABS_OUT_DIR)/spx_ce_bench" --presets "$(SPX_PRESETS)" --backend gpu --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(if $(ABS_OPENMC_DIR),--openmc-dir "$(ABS_OPENMC_DIR)",)
 
 oecd-sfr-bench: ## Run M7a OECD/NEA SFR 3-core burnup benchmark (supports PRECISION & granular overrides)
 	cd "$(SERVICE_B_DIR)" && cargo run --release -p atome-cli $(CLI_FEATURES) --locked -- oecd-sfr-bench "$(ABS_OUT_DIR)/oecd_sfr_bench" $(PRECISION_ARGS)

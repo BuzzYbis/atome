@@ -1040,6 +1040,7 @@ pub fn run_m7a_scorecard(
 fn parse_spx_opts(args: &[String]) -> Result<(SpxBenchOpts, SimPrecision), String> {
     let mut prec = SimPrecision::standard();
     let mut bundle_dir: Option<PathBuf> = None;
+    let mut preset: Option<atome_data::SpxCorePreset> = None;
     let mut sector_120 = false;
     let mut i = 3_usize;
     while i < args.len() {
@@ -1054,6 +1055,16 @@ fn parse_spx_opts(args: &[String]) -> Result<(SpxBenchOpts, SimPrecision), Strin
                 bundle_dir = Some(PathBuf::from(p));
                 i += 2;
             }
+            "--preset" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing preset after --preset (cmp|nominal|c1d)".to_string())?;
+                preset = Some(
+                    atome_data::SpxCorePreset::parse(p)
+                        .map_err(|e| format!("invalid --preset '{p}': {e:?}"))?,
+                );
+                i += 2;
+            }
             "--sector120" => {
                 sector_120 = true;
                 i += 1;
@@ -1064,6 +1075,7 @@ fn parse_spx_opts(args: &[String]) -> Result<(SpxBenchOpts, SimPrecision), Strin
     let mut opts = SpxBenchOpts::from_precision(prec.clone());
     opts.bundle_dir = bundle_dir;
     opts.sector_120 = sector_120;
+    opts.preset = preset;
     Ok((opts, prec))
 }
 
@@ -1127,7 +1139,7 @@ pub(crate) fn dispatch_m7a_command(cmd: &str, args: &[String]) -> ExitCode {
 
     let Some(dir) = args.get(2) else {
         eprintln!(
-            "usage: atome-cli {cmd} <out_dir> [--bundle <dir>] [--sector120] [--precision fast|standard|fine|ultra|extreme] [--subdivision hex1|tri1|tri2] [--nz <N>] [--fast]"
+            "usage: atome-cli {cmd} <out_dir> [--bundle <dir>] [--preset cmp|nominal|c1d] [--sector120] [--precision fast|standard|fine|ultra|extreme] [--subdivision hex1|tri1|tri2] [--nz <N>] [--fast]"
         );
         return ExitCode::from(2);
     };
