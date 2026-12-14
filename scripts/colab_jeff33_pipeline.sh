@@ -78,7 +78,7 @@ Options:
                         MF31 nubar, tape33 MF35 fission spectrum, each only when the ENDF tape
                         has the data), keep the tapes next to the GENDF and build a Schema v2.0
                         bundle with /uq/covariances (default bundle dir: ..._v20)
-  --starter             Use the original 10-nuclide starter set instead of the 23-nuclide
+  --starter             Use the original 10-nuclide starter set instead of the 22-nuclide
                         full Superphenix core + steel + B4C inventory
   --skip-njoy           Reuse cached GENDF (and ERRORR) tapes inside <work-dir>/gendf/
   --skip-openmc         Reuse cached OpenMC statepoint.*.h5 files inside <work-dir>/openmc_tier1/
@@ -155,8 +155,10 @@ service_a_cmd() {
   fi
 }
 
-# Full 23-nuclide Superphenix inventory (8 actinides + O16 + Na23 + 10 316Ti steel + 3 B4C),
+# Full 22-nuclide Superphenix inventory (8 actinides + O16 + Na23 + 9 316Ti steel + 3 B4C),
 # or --starter 10-nuclide baseline. Carbon selects C12 when available, else natural C0.
+# 42-Mo-98 is omitted (NJOY2016 GROUPR emits NaN+*** on JEFF-3.3 42-Mo-98g.jeff33;
+# sfr_bench.rs conserves 100% of elemental Mo onto 42-Mo-95).
 STARTER_NUCLIDES=(
   "92235:9228:92-U-235g.jeff33"
   "92238:9237:92-U-238g.jeff33"
@@ -190,7 +192,6 @@ FULL_BASE_NUCLIDES=(
   "28060:2831:28-Ni-60g.jeff33"
   "25055:2525:25-Mn-55g.jeff33"
   "42095:4234:42-Mo-95g.jeff33"
-  "42098:4243:42-Mo-98g.jeff33"
   "5010:525:5-B-10g.jeff33"
   "5011:528:5-B-11g.jeff33"
 )

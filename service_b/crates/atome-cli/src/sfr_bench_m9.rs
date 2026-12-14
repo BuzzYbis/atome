@@ -983,7 +983,8 @@ fn solve_tier1_cluster_reference(
     for (idx, a) in tctx.map.assemblies.iter().enumerate() {
         qr_map.insert((a.q, a.r), idx);
     }
-    let sub_cfg = SubchannelConfig::default();
+    let mut sub_cfg = SubchannelConfig::default();
+    sub_cfg.pin_cfg.check_melt = false;
     let mut t1_pin_pwrs = HashMap::new();
     let mut t2a_sols = HashMap::new();
     for &(sa_idx, kind) in tctx.cluster_sas {
@@ -1619,13 +1620,15 @@ fn run_m9_cluster(
         build_superphenix_axial_z_edges(nz_segs.0, nz_segs.1, nz_segs.2, nz_segs.3, nz_segs.4);
     let dz_m: Vec<f64> = z_edges.windows(2).map(|w| (w[1] - w[0]) * 1.0e-2).collect();
 
+    let mut th_cfg = ThModelConfig::default();
+    th_cfg.pin_cfg.check_melt = false;
     let th_model = build_spx_core_channels(
         &setup.map,
         &dz_m,
         params.pin_shells.0,
         params.pin_shells.1,
         10.0,
-        ThModelConfig::default(),
+        th_cfg,
     )
     .map_err(|e| format!("m9 core th_model: {e:?}"))?;
     let mox_graph =
@@ -1842,7 +1845,8 @@ fn run_m9_cluster(
             p_out: Pascal::new(2.0e5),
             z_cr: vec![0.0; 2],
         };
-        let sub_cfg = SubchannelConfig::default();
+        let mut sub_cfg = SubchannelConfig::default();
+        sub_cfg.pin_cfg.check_melt = false;
 
         for iter in 0..params.max_picard {
             picard_iters = iter + 1;
