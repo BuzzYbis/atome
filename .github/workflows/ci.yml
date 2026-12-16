@@ -115,16 +115,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies for Creusot & Why3
+      - name: Install opam & build dependencies for Creusot & Why3
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgmp-dev m4 autoconf pkg-config git curl
+          sudo apt-get install -y opam libzmq3-dev libgmp-dev m4 autoconf pkg-config git curl
 
+      # Mirrors Creusot's own CI at the pinned rev: creusot-install creates its own opam
+      # switch (OCaml 5.3.0 + pinned why3/why3find), so it needs an initialised opam root
+      # but no active switch; in-creusot-ci skips the GTK why3-ide package.
       - name: Initialize opam for Why3 / Creusot prelude
-        uses: ocaml/setup-ocaml@v3
-        with:
-          ocaml-compiler: 5.2.1
+        shell: bash
+        run: |
+          opam init --bare --disable-sandboxing --no-setup -y
+          opam --cli=2.1 var --global in-creusot-ci=true
 
       - name: Set up Rust toolchain (service_b/rust-toolchain.toml)
         shell: bash
@@ -138,7 +142,7 @@ jobs:
           git clone https://github.com/creusot-rs/creusot /tmp/creusot-src
           git -C /tmp/creusot-src checkout c2dea58cfa425ad22c7382872720216c6093ae61
           cd /tmp/creusot-src
-          opam exec -- cargo run --bin creusot-install -- why3 prelude cargo-creusot creusot-rustc provers why3-conf
+          cargo run --bin creusot-install -- --provers-parallelism 2 why3 prelude cargo-creusot creusot-rustc provers why3-conf
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Replay atome-kernel Creusot proofs
