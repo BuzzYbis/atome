@@ -1,11 +1,17 @@
 open Atome_units
 
-type scatter_entry =
-  { l : int
-  ; iz : int
+type sparse_entry =
+  { dst : Group_idx.dst
   ; src : Group_idx.src
-  ; dst : Group_idx.dst
   ; value : float
+  }
+
+type csr_scatter =
+  { n_rows : int
+  ; n_cols : int
+  ; indptr : int array
+  ; indices : int array
+  ; values : float array
   }
 
 type gendf_temp_block =
@@ -21,7 +27,12 @@ type gendf_temp_block =
   ; rx_p1_by_mt : (int, float array) Hashtbl.t
   (** [N_s0 * G] P1 cross section when NL >= 2 *)
   ; flux_by_mt : (int, float array) Hashtbl.t (** [N_s0 * G] scalar flux per MT *)
-  ; scatter_by_mt : (int, scatter_entry list) Hashtbl.t
+  ; p1_out_scatter : float array
+  (** [N_s0 * G] non-fission P1 out-scatter sum across all MF=6 MTs *)
+  ; scatter_inf_csr : csr_scatter array
+  (** Infinite-dilution non-fission MF=6 scattering CSR per Legendre order *)
+  ; fission_mat_dst : float array
+  (** [G] flux-weighted MF=6/MT=18 secondary emission spectrum (fallback if IG=0 absent) *)
   ; fission_chi_ig0 : (int, float array) Hashtbl.t
   (** iz -> [G] from MF=6/MT=18 IG=0 record *)
   ; delayed_lambda_s_inv : float array option
@@ -33,20 +44,6 @@ type gendf_temp_block =
   ; chi_delayed_abundances : float array option
   (** [I_del] family weights if MF=5/MT=455 spectra were weighted *)
   ; legendre_max : int
-  }
-
-type sparse_entry =
-  { dst : Group_idx.dst
-  ; src : Group_idx.src
-  ; value : float
-  }
-
-type csr_scatter =
-  { n_rows : int
-  ; n_cols : int
-  ; indptr : int array
-  ; indices : int array
-  ; values : float array
   }
 
 type gendf_nuclide =
@@ -124,7 +121,39 @@ let read_mt451_list ~ntw (cards : Endf_record.card array) (idx : int)
   read_mt451_list_tape ~ntw (Endf_record.tape_of_cards cards) idx
 ;;
 
-let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
+let csr_of_dense ~ng ~keep_diag (dense : float array) : csr_scatter =
+  let indptr = Array.make (ng + 1) 0 in
+  let mutable nnz = 0 in
+  for dst = 0 to ng - 1 do
+    indptr.(dst) <- nnz;
+    let row = dst * ng in
+    for src = 0 to ng - 1 do
+      let v = dense.(row + src) in
+      if v <> 0.0 || (keep_diag && dst = src) then nnz <- nnz + 1
+    done
+  done;
+  indptr.(ng) <- nnz;
+  let indices = Array.make nnz 0 in
+  let values = Array.make nnz 0.0 in
+  let mutable pos = 0 in
+  for dst = 0 to ng - 1 do
+    let row = dst * ng in
+    for src = 0 to ng - 1 do
+      let v = dense.(row + src) in
+      if v <> 0.0 || (keep_diag && dst = src)
+      then (
+        indices.(pos) <- src;
+        values.(pos) <- v;
+        pos <- pos + 1)
+    done
+  done;
+  { n_rows = ng; n_cols = ng; indptr; indices; values }
+;;
+
+let parse_temp_block_tape
+  ?(keep_scatter_if = fun _ _ -> true)
+  (tape : Endf_record.tape)
+  (start_i : int)
   : (gendf_temp_block * int, string) result
   =
   let n = Endf_record.tape_length tape in
@@ -177,7 +206,26 @@ let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
              let rx_by_mt = Hashtbl.create 16 in
              let rx_p1_by_mt = Hashtbl.create 8 in
              let flux_by_mt = Hashtbl.create 16 in
-             let scatter_by_mt = Hashtbl.create 16 in
+             let p1_out_scatter = Array.make (nz * ngn) 0.0 in
+             let fission_mat_dst = Array.make ngn 0.0 in
+             let keep_scatter = keep_scatter_if mat temp_k in
+             (* Dense infinite-dilution non-fission scatter accumulators [l -> ngn*ngn],
+                allocated lazily only on the lowest-temperature block and immediately
+                compacted to CSR at the end of this temperature block (eliminates tens of
+                millions of boxed [scatter_entry] list nodes on 1968-group GENDF tapes). *)
+             let dense_inf : float array array ref = ref [||] in
+             let ensure_dense_l l =
+               let cur = !dense_inf in
+               if l >= Array.length cur
+               then (
+                 let next =
+                   Array.init (l + 1) (fun i ->
+                     if i < Array.length cur then cur.(i) else Array.make (ngn * ngn) 0.0)
+                 in
+                 dense_inf := next;
+                 next.(l))
+               else cur.(l)
+             in
              let fission_chi_ig0 = Hashtbl.create 4 in
              let nu_delayed_by_family = Hashtbl.create 4 in
              let delayed_lambda_ref = ref None in
@@ -542,7 +590,6 @@ let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
                      else (
                        if nl - 1 > !legendre_max then legendre_max := nl - 1;
                        let mt = c_mt in
-                       let entries = ref [] in
                        let fl6_arr =
                          match Hashtbl.find_opt flux_by_mt mt with
                          | Some a -> a
@@ -619,7 +666,7 @@ let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
                                  let src_i = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig in
                                  if src_i >= 0 && src_i < ngn
                                  then (
-                                   let src = Group_idx.of_int_src src_i in
+                                   let is_fiss_mt = is_fission_mt mt in
                                    iter_iz ~nz_sec:nz6 (fun ~iz_src ~iz_dst ->
                                      let fl =
                                        lr.values.(idx_flat
@@ -630,19 +677,35 @@ let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
                                                     ~slot:0)
                                      in
                                      fl6_arr.((iz_dst * ngn) + src_i) <- fl;
-                                     let is_fiss_mt = is_fission_mt mt in
-                                     for il = 0 to nl - 1 do
-                                       (* Only infinite-dilution entries (all l) and
-                                          non-fission P1 entries (all iz, for p1_transport
-                                          f-factors) are ever consumed by
-                                          merge_temp_blocks; dropping unused (l, iz)
-                                          entries at parse time cuts scatter allocations
-                                          by 50-75%. *)
-                                       let keep_entry =
-                                         iz_dst = iz_inf_blk || (il = 1 && not is_fiss_mt)
-                                       in
-                                       if keep_entry
+                                     let fiss_w =
+                                       if mt = 18 && iz_dst = iz_inf_blk
                                        then
+                                         if fl > 0.0
+                                         then fl
+                                         else (
+                                           match Hashtbl.find_opt flux_by_mt 1 with
+                                           | Some a ->
+                                             let p1 = a.((iz_inf_blk * ngn) + src_i) in
+                                             if p1 > 0.0 then p1 else 1.0
+                                           | None -> 1.0)
+                                       else 0.0
+                                     in
+                                     for il = 0 to nl - 1 do
+                                       let want_p1 = il = 1 && not is_fiss_mt in
+                                       let want_inf =
+                                         keep_scatter
+                                         && iz_dst = iz_inf_blk
+                                         && not is_fiss_mt
+                                       in
+                                       let want_fiss =
+                                         mt = 18 && il = 0 && iz_dst = iz_inf_blk
+                                       in
+                                       if want_p1 || want_inf || want_fiss
+                                       then (
+                                         let dense_l =
+                                           if want_inf then ensure_dense_l il else [||]
+                                         in
+                                         let p1_idx = (iz_dst * ngn) + src_i in
                                          for k = 1 to ng2 - 1 do
                                            let ig2 =
                                              if ig2lo > 0 then ig2lo + k - 1 else k
@@ -661,16 +724,21 @@ let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
                                                             ~slot:k)
                                              in
                                              if v <> 0.0
-                                             then
-                                               entries
-                                               := { l = il
-                                                  ; iz = iz_dst
-                                                  ; src
-                                                  ; dst = Group_idx.of_int_dst dst_i
-                                                  ; value = v
-                                                  }
-                                                  :: !entries)
-                                         done
+                                             then (
+                                               if want_p1
+                                               then
+                                                 p1_out_scatter.(p1_idx)
+                                                 <- p1_out_scatter.(p1_idx) +. v;
+                                               if want_inf
+                                               then (
+                                                 let idx = (dst_i * ngn) + src_i in
+                                                 dense_l.(idx) <- dense_l.(idx) +. v);
+                                               if want_fiss
+                                               then
+                                                 fission_mat_dst.(dst_i)
+                                                 <- fission_mat_dst.(dst_i)
+                                                    +. (v *. fiss_w)))
+                                         done)
                                      done)));
                              read_bands next_j)
                        in
@@ -679,7 +747,6 @@ let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
                        | Ok next_c ->
                          if not (Hashtbl.mem flux_by_mt mt)
                          then Hashtbl.replace flux_by_mt mt fl6_arr;
-                         Hashtbl.replace scatter_by_mt mt (List.rev !entries);
                          scan_section next_c))
                  else
                    (* Skip any unhandled MF (e.g., photon production MF=16) cleanly *)
@@ -688,6 +755,25 @@ let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
              match scan_section mut_cursor with
              | Error _ as e -> e
              | Ok next_block_idx ->
+               let scatter_inf_csr =
+                 if keep_scatter
+                 then (
+                   let n_l = !legendre_max + 1 in
+                   let cur = !dense_inf in
+                   let res =
+                     Array.init n_l (fun l ->
+                       if l < Array.length cur
+                       then csr_of_dense ~ng:ngn ~keep_diag:(l = 0) cur.(l)
+                       else
+                         csr_of_dense
+                           ~ng:ngn
+                           ~keep_diag:(l = 0)
+                           (Array.make (ngn * ngn) 0.0))
+                   in
+                   dense_inf := [||];
+                   res)
+                 else [||]
+               in
                Ok
                  ( { mat
                    ; za
@@ -699,7 +785,9 @@ let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
                    ; rx_by_mt
                    ; rx_p1_by_mt
                    ; flux_by_mt
-                   ; scatter_by_mt
+                   ; p1_out_scatter
+                   ; scatter_inf_csr
+                   ; fission_mat_dst
                    ; fission_chi_ig0
                    ; delayed_lambda_s_inv = !delayed_lambda_ref
                    ; nu_delayed_by_family
@@ -883,37 +971,13 @@ let merge_temp_blocks
             sigma_inf.((9 * ng) + g) <- Float.max 0.0 sig_n3n;
             sigma_inf.((10 * ng) + g) <- Float.max 0.0 sig_inel
           done;
-          (* 2. Out-scatter P1 sums [iz * G + g] of one block for p1_transport
-             self-shielding, accumulated in sorted MT order for deterministic FP sums. *)
-          let sorted_scatter_mts blk =
-            let mts = Hashtbl.to_seq_keys blk.scatter_by_mt |> Array.of_seq in
-            Array.sort Int.compare mts;
-            mts
-          in
-          let s1_outscatter_table blk =
-            let tab = Array.make (ns0 * ng) 0.0 in
-            let mts = sorted_scatter_mts blk in
-            Array.iter
-              (fun mt ->
-                if not (is_fission_mt mt)
-                then
-                  List.iter
-                    (fun (e : scatter_entry) ->
-                      let g = Group_idx.to_int_src e.src in
-                      if e.l = 1 && e.iz >= 0 && e.iz < ns0 && g >= 0 && g < ng
-                      then (
-                        let k = (e.iz * ng) + g in
-                        tab.(k) <- tab.(k) +. e.value))
-                    (Hashtbl.find blk.scatter_by_mt mt))
-              mts;
-            tab
-          in
+          (* 2. Out-scatter P1 sums [iz * G + g] directly accumulated during MF=6 parsing. *)
           let s1_at tab iz g =
             let k = (iz * ng) + g in
             if k >= 0 && k < Array.length tab then tab.(k) else 0.0
           in
-          let s1_ref = s1_outscatter_table ref_blk in
-          let s1_tabs = Array.map s1_outscatter_table sorted in
+          let s1_ref = ref_blk.p1_out_scatter in
+          let s1_tabs = Array.map (fun b -> b.p1_out_scatter) sorted in
           let total_p1_or_p0 blk iz g =
             let st1 = get_p1_mt_s0_g blk 1 iz g in
             if st1 > 0.0 then st1 else get_mt_s0_g blk 1 iz g
@@ -1053,66 +1117,57 @@ let merge_temp_blocks
            | Some msg -> Error msg
            | None ->
              (* 4. Scattering matrices l = 0..l_max (infinite dilution) + NJOY GROUPR l=0
-                diagonal closure, built directly into CSR via count-then-fill in sorted MT
-                order (eliminates 4-step list<->dense conversions and O(G*nnz) scans). *)
-             let ref_mts = sorted_scatter_mts sorted.(0) in
+                diagonal closure directly on the CSR of sorted.(0) (O(nnz + G), zero G*G
+                dense allocation). *)
+             let empty_csr ~keep_diag =
+               if keep_diag
+               then
+                 { n_rows = ng
+                 ; n_cols = ng
+                 ; indptr = Array.init (ng + 1) (fun i -> i)
+                 ; indices = Array.init ng (fun i -> i)
+                 ; values = Array.make ng 0.0
+                 }
+               else
+                 { n_rows = ng
+                 ; n_cols = ng
+                 ; indptr = Array.make (ng + 1) 0
+                 ; indices = [||]
+                 ; values = [||]
+                 }
+             in
              let scatter_l =
                Array.init (l_max + 1) (fun l ->
-                 let dense = Array.make (ng * ng) 0.0 in
-                 Array.iter
-                   (fun mt ->
-                     if not (is_fission_mt mt)
-                     then
-                       List.iter
-                         (fun e ->
-                           if e.l = l && e.iz = iz_inf
-                           then (
-                             let dst = Group_idx.to_int_dst e.dst in
-                             let src = Group_idx.to_int_src e.src in
-                             dense.((dst * ng) + src)
-                             <- dense.((dst * ng) + src) +. e.value))
-                         (Hashtbl.find sorted.(0).scatter_by_mt mt))
-                   ref_mts;
-                 if l = 0
-                 then
-                   for src = 0 to ng - 1 do
-                     let mutable off_diag = 0.0 in
-                     for dst = 0 to ng - 1 do
-                       if dst <> src then off_diag <- off_diag +. dense.((dst * ng) + src)
-                     done;
-                     let sig_t = sigma_inf.((0 * ng) + src) in
-                     let sig_a = sigma_inf.((1 * ng) + src) in
-                     let sig_n2n = sigma_inf.((4 * ng) + src) in
-                     let sig_n3n = sigma_inf.((9 * ng) + src) in
-                     dense.((src * ng) + src)
-                     <- sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. off_diag
+                 let base_csr =
+                   if l < Array.length sorted.(0).scatter_inf_csr
+                   then sorted.(0).scatter_inf_csr.(l)
+                   else empty_csr ~keep_diag:(l = 0)
+                 in
+                 if l <> 0
+                 then base_csr
+                 else (
+                   let off_diag = Array.make ng 0.0 in
+                   for dst = 0 to ng - 1 do
+                     for idx = base_csr.indptr.(dst) to base_csr.indptr.(dst + 1) - 1 do
+                       let src = base_csr.indices.(idx) in
+                       if dst <> src
+                       then off_diag.(src) <- off_diag.(src) +. base_csr.values.(idx)
+                     done
                    done;
-                 let indptr = Array.make (ng + 1) 0 in
-                 let mutable nnz = 0 in
-                 for dst = 0 to ng - 1 do
-                   indptr.(dst) <- nnz;
-                   let row = dst * ng in
-                   for src = 0 to ng - 1 do
-                     let v = dense.(row + src) in
-                     if v <> 0.0 || (l = 0 && dst = src) then nnz <- nnz + 1
-                   done
-                 done;
-                 indptr.(ng) <- nnz;
-                 let indices = Array.make nnz 0 in
-                 let values = Array.make nnz 0.0 in
-                 let mutable pos = 0 in
-                 for dst = 0 to ng - 1 do
-                   let row = dst * ng in
-                   for src = 0 to ng - 1 do
-                     let v = dense.(row + src) in
-                     if v <> 0.0 || (l = 0 && dst = src)
-                     then (
-                       indices.(pos) <- src;
-                       values.(pos) <- v;
-                       pos <- pos + 1)
-                   done
-                 done;
-                 { n_rows = ng; n_cols = ng; indptr; indices; values })
+                   let values = Array.copy base_csr.values in
+                   for dst = 0 to ng - 1 do
+                     let sig_t = sigma_inf.((0 * ng) + dst) in
+                     let sig_a = sigma_inf.((1 * ng) + dst) in
+                     let sig_n2n = sigma_inf.((4 * ng) + dst) in
+                     let sig_n3n = sigma_inf.((9 * ng) + dst) in
+                     let diag_val =
+                       sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. off_diag.(dst)
+                     in
+                     for idx = base_csr.indptr.(dst) to base_csr.indptr.(dst + 1) - 1 do
+                       if base_csr.indices.(idx) = dst then values.(idx) <- diag_val
+                     done
+                   done;
+                   { base_csr with values }))
              in
              (* 5. Prompt fission spectrum chi_prompt: Prefer MF=6/MT=18 IG=0 spectrum
                 record when present; otherwise reconstruct from flux-weighted MF=6/MT=18
@@ -1131,42 +1186,16 @@ let merge_temp_blocks
               | _ -> ());
              if !chi_sum = 0.0
              then (
-               match Hashtbl.find_opt sorted.(0).scatter_by_mt 18 with
-               | Some entries ->
-                 let phi_mt18 = Hashtbl.find_opt sorted.(0).flux_by_mt 18 in
-                 let phi_mt1 = Hashtbl.find_opt sorted.(0).flux_by_mt 1 in
-                 let get_phi src_i =
-                   let p18 =
-                     match phi_mt18 with
-                     | Some a -> a.((iz_inf * ng) + src_i)
-                     | None -> 0.0
-                   in
-                   if p18 > 0.0
-                   then p18
-                   else (
-                     match phi_mt1 with
-                     | Some a ->
-                       let p1 = a.((iz_inf * ng) + src_i) in
-                       if p1 > 0.0 then p1 else 1.0
-                     | None -> 1.0)
-                 in
-                 let by_dst = Array.make ng 0.0 in
-                 List.iter
-                   (fun e ->
-                     if e.l = 0 && e.iz = iz_inf
-                     then (
-                       let d = Group_idx.to_int_dst e.dst in
-                       let s = Group_idx.to_int_src e.src in
-                       by_dst.(d) <- by_dst.(d) +. (e.value *. get_phi s)))
-                   entries;
+               let by_dst = sorted.(0).fission_mat_dst in
+               if Array.length by_dst = ng
+               then (
                  let tot = Array.fold_left ( +. ) 0.0 by_dst in
                  if tot > 0.0
                  then (
                    for g = 0 to ng - 1 do
                      chi_prompt.(g) <- by_dst.(g) /. tot
                    done;
-                   chi_sum := 1.0)
-               | None -> ());
+                   chi_sum := 1.0)));
              if !chi_sum = 0.0
              then (
                let is_fiss =
@@ -1246,15 +1275,26 @@ let parse_string ?(mat_liso = []) ?(warn = prerr_warning) (s : string)
   | Error _ as e -> e
   | Ok tape ->
     let n = Endf_record.tape_length tape in
+    let min_temp_by_mat = Hashtbl.create 16 in
+    let keep_scatter_if mat temp_k =
+      match Hashtbl.find_opt min_temp_by_mat mat with
+      | None -> true
+      | Some t -> temp_k < t
+    in
     let rec collect_blocks i tbl =
       if i >= n
       then Ok tbl
       else if tape.mf.(i) = 1 && tape.mt.(i) = 451 && tape.mat.(i) > 0
       then (
-        match parse_temp_block_tape tape i with
+        match parse_temp_block_tape ~keep_scatter_if tape i with
         | Error _ as e -> e
         | Ok (blk, next_i) ->
           let key = blk.mat in
+          let tk = Units.to_float blk.temp_k in
+          (match Hashtbl.find_opt min_temp_by_mat key with
+           | None -> Hashtbl.replace min_temp_by_mat key tk
+           | Some t when tk < t -> Hashtbl.replace min_temp_by_mat key tk
+           | Some _ -> ());
           let prev =
             match Hashtbl.find_opt tbl key with
             | Some l -> l

@@ -10,12 +10,18 @@
 
 open Atome_units
 
-type scatter_entry =
-  { l : int
-  ; iz : int
+type sparse_entry =
+  { dst : Group_idx.dst
   ; src : Group_idx.src
-  ; dst : Group_idx.dst
   ; value : float
+  }
+
+type csr_scatter =
+  { n_rows : int
+  ; n_cols : int
+  ; indptr : int array
+  ; indices : int array
+  ; values : float array
   }
 
 type gendf_temp_block =
@@ -31,7 +37,13 @@ type gendf_temp_block =
   ; rx_p1_by_mt : (int, float array) Hashtbl.t
   (** [N_s0 * G] P1 cross section when NL >= 2 *)
   ; flux_by_mt : (int, float array) Hashtbl.t (** [N_s0 * G] scalar flux per MT *)
-  ; scatter_by_mt : (int, scatter_entry list) Hashtbl.t
+  ; p1_out_scatter : float array
+  (** [N_s0 * G] non-fission P1 out-scatter sum across all MF=6 MTs *)
+  ; scatter_inf_csr : csr_scatter array
+  (** Infinite-dilution non-fission MF=6 scattering CSR per Legendre order (populated on
+      the lowest-temperature block; empty on higher-temperature blocks). *)
+  ; fission_mat_dst : float array
+  (** [G] flux-weighted MF=6/MT=18 secondary emission spectrum (fallback if IG=0 absent) *)
   ; fission_chi_ig0 : (int, float array) Hashtbl.t
   (** iz -> [G] from MF=6/MT=18 IG=0 record *)
   ; delayed_lambda_s_inv : float array option
@@ -43,20 +55,6 @@ type gendf_temp_block =
   ; chi_delayed_abundances : float array option
   (** [I_del] family weights if MF=5/MT=455 spectra were weighted *)
   ; legendre_max : int
-  }
-
-type sparse_entry =
-  { dst : Group_idx.dst
-  ; src : Group_idx.src
-  ; value : float
-  }
-
-type csr_scatter =
-  { n_rows : int
-  ; n_cols : int
-  ; indptr : int array
-  ; indices : int array
-  ; values : float array
   }
 
 type gendf_nuclide =

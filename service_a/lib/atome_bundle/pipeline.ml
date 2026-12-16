@@ -613,8 +613,14 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
         ; List.map (fun p -> Sf_yield p) cfg.sf_yield_files
         ]
       in
+      let ingest_domains =
+        if Option.is_some cfg.target_bounds_ev
+        then Some (min 4 (Par.default_domains ()))
+        else None
+      in
       let outcomes, sha256_provenance =
         Par.map_with_main
+          ?domains:ingest_domains
           (run_ingest_task ~mat_liso)
           (Iarray.of_list (List.concat groups))
           ~main:provenance
