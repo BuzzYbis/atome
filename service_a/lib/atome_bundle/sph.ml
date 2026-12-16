@@ -594,13 +594,66 @@ let sph_from_openmc_statepoint
                Ok tbl))))
 ;;
 
+(** Normalizes an SPH factor table relative to a homogeneous driver medium [norm_region]
+    (e.g. ["ic_mox"] in a 7-hex absorber colorset), dividing every other region's [mu[g]]
+    by [mu_norm[g]] and omitting [norm_region] so homogeneous driver fuel keeps [mu = 1.0]
+    core-wide while heterogeneous regions keep exact relative equivalence. *)
+let normalize_sph_to_region ~(norm_region : string) (tbl : sph_table)
+  : (sph_table, string) result
+  =
+  let ref_mu_opt =
+    Array.fold_left
+      (fun acc (reg, mu) -> if reg = norm_region then Some mu else acc)
+      None
+      tbl
+  in
+  match ref_mu_opt with
+  | None ->
+    Error (Printf.sprintf "SPH normalization region '%s' not found in table" norm_region)
+  | Some ref_mu ->
+    if Array.exists (fun v -> (not (Float.is_finite v)) || v <= 0.0) ref_mu
+    then
+      Error
+        (Printf.sprintf
+           "SPH normalization region '%s' contains non-positive or non-finite values"
+           norm_region)
+    else (
+      let out = ref [] in
+      let n_ref = Array.length ref_mu in
+      let err = ref None in
+      Array.iter
+        (fun (reg, mu) ->
+          if reg <> norm_region && !err = None
+          then
+            if Array.length mu <> n_ref
+            then
+              err
+              := Some
+                   (Printf.sprintf
+                      "SPH region '%s' length %d != norm region '%s' length %d"
+                      reg
+                      (Array.length mu)
+                      norm_region
+                      n_ref)
+            else (
+              let scaled = Array.init n_ref (fun g -> mu.(g) /. ref_mu.(g)) in
+              out := (reg, scaled) :: !out))
+        tbl;
+      match !err with
+      | Some msg -> Error msg
+      | None -> Ok (Array.of_list (List.rev !out)))
+;;
+
 (** Computes volume-weighted Bondarenko SPH equivalence factors directly from
     heterogeneous and homogenized OpenMC v18.2 statepoints using tally [rate_score]
-    (default ["absorption"]) and ["flux"] with no region volume inputs needed. *)
+    (default ["absorption"]) and ["flux"] with no region volume inputs needed. When
+    [norm_region] is provided, normalizes all factors to [mu[norm_region, g] = 1.0] and
+    omits [norm_region] from the returned table. *)
 let sph_vw_from_openmc_statepoint
   ~ref_h5_path
   ~tally_id
   ?(rate_score = Score_name "absorption")
+  ?norm_region
   ~hom_h5_path
   ~region_ids
   ~n_groups
@@ -634,9 +687,13 @@ let sph_vw_from_openmc_statepoint
           with
           | Error _ as e -> e
           | Ok mu ->
-            Ok
-              (Array.init n_reg (fun m ->
-                 region_ids.(m), Array.sub mu (m * n_groups) n_groups)))))
+            let tbl =
+              Array.init n_reg (fun m ->
+                region_ids.(m), Array.sub mu (m * n_groups) n_groups)
+            in
+            (match norm_region with
+             | Some reg -> normalize_sph_to_region ~norm_region:reg tbl
+             | None -> Ok tbl))))
 ;;
 
 type pin_recon_table = (string * float array) array

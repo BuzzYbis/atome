@@ -451,6 +451,7 @@ fi
 
 # Stage 1: Emit NJOY2016 ECCO-33 decks via OxCaml Service A and produce GENDF (+ ERRORR) tapes.
 GENDF_FILES=()
+FINE_GENDF_FILES=()
 MF1_MT458_FILES=()
 ERRORR_FILES=()
 for spec in "${NUCLIDES[@]}"; do
@@ -537,6 +538,7 @@ for spec in "${NUCLIDES[@]}"; do
     fine_deck="${NJOY_DIR}/njoy_${za}_1968.inp"
     fine_gendf="${WORK_DIR}/gendf_1968/gendf_${za}_1968.dat"
     fine_run_dir="${NJOY_DIR}/run_${za}_1968"
+    FINE_GENDF_FILES+=("${fine_gendf}")
     mkdir -p "${WORK_DIR}/gendf_1968"
     service_a_cmd emit-njoy-ecco1968-deck "${za}" "${mat}" "${fine_deck}"
     if [[ "${SKIP_NJOY}" -eq 0 ]]; then
@@ -608,7 +610,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] service_a pin-recon-from-openmc <mox_271/statepoint.h5> 1 oc_mox 271 %s\n' "${OC_PR_JSON}"
   printf '[dry-run] service_a pin-recon-from-openmc <rb_91/statepoint.h5> 1 rad_blanket 91 %s\n' "${RB_PR_JSON}"
   printf '[dry-run] merge %s + %s + %s -> %s (pure bash/sed)\n' "${IC_PR_JSON}" "${OC_PR_JSON}" "${RB_PR_JSON}" "${MERGED_PR_JSON}"
-  printf '[dry-run] service_a sph-vw-from-openmc <scp_dimep_colorset/statepoint.h5> 1 <scp_dimep_colorset_hom/statepoint.h5> scp_abs,ic_mox,dimep_dil 33 %s\n' "${SPH_JSON}"
+  printf '[dry-run] service_a sph-vw-from-openmc <scp_dimep_colorset/statepoint.h5> 1 <scp_dimep_colorset_hom/statepoint.h5> scp_abs,ic_mox,dimep_dil 33 %s --norm-region ic_mox\n' "${SPH_JSON}"
   printf '[dry-run] config mf1_mt458_files: %s\n' "$(json_list "${MF1_MT458_FILES[@]}")"
   if [[ "${WITH_COV}" -eq 1 ]]; then
     printf '[dry-run] config errorr_files (non-empty tapes only): %s\n' "$(json_list "${ERRORR_FILES[@]+"${ERRORR_FILES[@]}"}")"
@@ -672,7 +674,7 @@ OPENMC_VER="$("${OPENMC_BIN}" --version 2>/dev/null | head -n 1 || echo "OpenMC-
 SPH_OPENMC_JSON="null"
 SPH_COLORS_JSON="${JSON_DIR}/sph_colorset.json"
 if [[ -n "${SP_SCP}" && -n "${SP_SCP_HOM}" ]]; then
-  service_a_cmd sph-vw-from-openmc "${SP_SCP}" 1 "${SP_SCP_HOM}" scp_abs,ic_mox,dimep_dil 33 "${SPH_COLORS_JSON}"
+  service_a_cmd sph-vw-from-openmc "${SP_SCP}" 1 "${SP_SCP_HOM}" scp_abs,ic_mox,dimep_dil 33 "${SPH_COLORS_JSON}" --norm-region ic_mox
   awk '
     /"scp_abs":/ { in_scp = 1 }
     in_scp {
@@ -725,6 +727,15 @@ fi
 # Region IDs, mean chords and Dancoff factors: exactly the 10 regions of Service B's
 # Superphenix model (SPX_REGION_IDS), in its order; the SCP follower (sodium-filled, steel
 # guide) takes the sodium-plenum values.
+BUILD_GENDF_JSON="$(json_list "${GENDF_FILES[@]}")"
+COLLAPSE_JSON_FIELDS=""
+if [[ "${FINE_1968}" -eq 1 ]]; then
+  BUILD_GENDF_JSON="$(json_list "${FINE_GENDF_FILES[@]}")"
+  COLLAPSE_JSON_FIELDS='
+  "target_bounds_ev": [19640000.0, 10000000.0, 6065300.0, 3678800.0, 2231300.0, 1353400.0, 820850.0, 497870.0, 301970.0, 183160.0, 111090.0, 67379.0, 40868.0, 24788.0, 15034.0, 9118.8, 5530.8, 3354.6, 2034.7, 1234.1, 748.52, 454.0, 304.32, 148.63, 91.661, 67.904, 40.169, 22.603, 13.71, 8.3153, 4.0, 0.54, 0.1, 1e-05],
+  "auto_slowing_down": true,
+  "slowing_down_temp_k": 900.0,'
+fi
 cat > "${CFG_JSON}" <<EOF
 {
   "library_id": "${LIBRARY_ID}",
@@ -732,7 +743,7 @@ cat > "${CFG_JSON}" <<EOF
   "openmc_version": "${OPENMC_VER}",
   "allow_upscatter": false,
   "region_ids": ["ic_mox", "oc_mox", "rad_blanket", "ax_blanket", "scp_abs", "scp_foll", "sac_abs", "dimep_dil", "steel_refl", "na_plenum"],
-  "gendf_files": [$(json_list "${GENDF_FILES[@]}")],
+  "gendf_files": [${BUILD_GENDF_JSON}],${COLLAPSE_JSON_FIELDS}
   "mf1_mt458_files": [$(json_list "${MF1_MT458_FILES[@]}")],
   "errorr_files": ${ERRORR_JSON_FIELD},
   "sph_json": ${SPH_JSON_FIELD},

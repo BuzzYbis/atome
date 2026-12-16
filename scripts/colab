@@ -33,6 +33,8 @@ Options:
   --skip-jeff          gpu mode: skip the JEFF-3.3 bundle and its M8c run
   --rebuild-jeff       gpu mode: rebuild the JEFF-3.3 bundle even if this runtime has one
   --jeff-bundle <dir>  gpu mode: copy this schema 2.0.0 bundle (from --mode jeff archive)
+  --fine-1968          jeff/gpu modes: process NJOY ECCO-1968 (ign=20) and collapse 1968G->33G
+                       with Atome's critical slowing-down (phi, J) spectrum
   --no-openmc          jeff/gpu modes: build the bundle without OpenMC (no pin form factors)
   --bundle <dir>       Optional external Schema v1.5 NuclearDataBundle directory
   --refresh-oracle     Force regeneration of export/cpu_oracle fixtures
@@ -64,6 +66,7 @@ DRY_RUN=0
 SKIP_JEFF=0
 REBUILD_JEFF=0
 NO_OPENMC=0
+FINE_1968=0
 JEFF_BUNDLE_SRC=""
 
 while [[ $# -gt 0 ]]; do
@@ -122,6 +125,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-openmc)
       NO_OPENMC=1
+      shift
+      ;;
+    --fine-1968)
+      FINE_1968=1
       shift
       ;;
     --jeff-bundle)
@@ -650,9 +657,13 @@ build_jeff_bundle() {
   if [[ "${NO_OPENMC}" -eq 1 ]]; then
     openmc_flag="--skip-openmc"
   fi
+  local fine_args=()
+  if [[ "${FINE_1968}" -eq 1 ]]; then
+    fine_args+=(--fine-1968)
+  fi
   ensure_service_a || return 1
   run_cmd "${ROOT_DIR}/scripts/colab_jeff33_pipeline.sh" --fetch-endf --install-njoy --with-covariances \
-    "${openmc_flag}" \
+    "${openmc_flag}" "${fine_args[@]}" \
     --data-dir "${JEFF_ROOT}/jeff33_endf" \
     --work-dir "${JEFF_ROOT}/jeff33_work" \
     --out-bundle "${JEFF_BUNDLE}" || return 1

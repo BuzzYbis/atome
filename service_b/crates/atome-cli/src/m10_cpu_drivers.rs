@@ -51,7 +51,8 @@ use crate::backend::ComputeBackend;
 use crate::sfr_bench::{
     append_cell_slice, build_builtin_spx_ecco33_bundle, build_spx_hex_z_mesh,
     density_for_spx_region_in_bundle, empty_macro_xs_g, load_spx_core_map_for_preset,
-    resolve_spx_region_indices, spx_region_escape_vol_frac, spx_regions_3d,
+    resolve_spx_region_indices, spx_driver_normalized_sph, spx_region_escape_vol_frac,
+    spx_regions_3d,
 };
 
 /// Seconds per effective full-power day.
@@ -548,6 +549,7 @@ fn eval_spx_column_xs_general(
         temps.push(t_na);
     }
 
+    let norm_sph = spx_driver_normalized_sph(bundle, reg, lut);
     let f_vol = spx_region_escape_vol_frac(reg, lut);
     if (f_vol - 1.0).abs() > 1.0e-12 {
         let esc = bundle.escape_xs();
@@ -560,13 +562,13 @@ fn eval_spx_column_xs_general(
                 &zais_nz,
                 &dens,
                 &temps,
-                None,
+                norm_sph.as_deref(),
                 Some(&scaled_esc),
             )
             .map_err(|e| format!("eval macro xs (scaled escape): {e:?}"))
     } else {
         provider
-            .evaluate_cell_macro_xs(reg, &zais_nz, &dens, &temps, None)
+            .evaluate_cell_macro_xs(reg, &zais_nz, &dens, &temps, norm_sph.as_deref())
             .map_err(|e| format!("eval macro xs: {e:?}"))
     }
 }
@@ -1567,7 +1569,9 @@ pub(crate) fn run_deplete_3d_bench(
     let (zones, cell_to_zone) =
         init_depletion_zones(map, &mesh, &ax_kinds, lut, &bundle, opts.n_nuclides)?;
     let mut zone_states: Vec<Vec<f64>> = zones.iter().map(|z| z.n_state.clone()).collect();
-    let provider = BondarenkoXsProvider::new(&bundle).without_sigma0_cache();
+    let provider = BondarenkoXsProvider::new(&bundle)
+        .without_sigma0_cache()
+        .with_0d_fission_spectrum();
     let cram_cfg = CramConfig {
         order: CramOrder::Cram16,
         form: CramForm::Ipf,
@@ -2562,7 +2566,9 @@ pub(crate) fn run_transient_3d_bench(
 
     let xs_prov = Spx3dTransientXs {
         bundle: &bundle,
-        provider: BondarenkoXsProvider::new(&bundle).without_sigma0_cache(),
+        provider: BondarenkoXsProvider::new(&bundle)
+            .without_sigma0_cache()
+            .with_0d_fission_spectrum(),
         map,
         ax_kinds,
         lut,

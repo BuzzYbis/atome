@@ -42,6 +42,8 @@ type build_config =
   ; target_bounds_ev : Units.ev Units.qty array option
   ; flux_spectrum : float array option
   ; current_spectrum : float array option
+  ; auto_slowing_down : bool
+  ; slowing_down_temp_k : float
   ; bell_factor : float
   ; mean_chord_cm : float array
   ; dancoff : float array
@@ -530,10 +532,6 @@ let build_covariances
   =
   match cfg.errorr_files with
   | [] -> Ok [||]
-  | _ when Option.is_some cfg.target_bounds_ev || Option.is_some cfg.flux_spectrum ->
-    Error
-      "errorr_files cannot be combined with a group collapse (target_bounds_ev / \
-       flux_spectrum): ERRORR covariances belong to the GENDF group structure"
   | paths ->
     (match
        Covariance.covariances_of_files
@@ -959,18 +957,9 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                           | Ok x :: rest -> seq_results (x :: acc) rest
                           | Error msg :: _ -> Error msg
                         in
-                        (match
-                           Result.bind (seq_results [] nuclides_res) (fun nuclides ->
-                             Result.map
-                               (fun covariances -> nuclides, covariances)
-                               (build_covariances
-                                  cfg
-                                  ~mat_liso
-                                  ~energy_bounds_ev:g0.energy_bounds_ev
-                                  ~nuclides))
-                         with
+                        (match seq_results [] nuclides_res with
                          | Error _ as e -> e
-                         | Ok (nuclides, covariances) ->
+                         | Ok nuclides ->
                            let raw_bundle =
                              { meta =
                                  { library_id = cfg.library_id
@@ -994,38 +983,57 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                              ; sph_factors
                              ; pin_form_factors
                              ; nuclides
-                             ; covariances
+                             ; covariances = [||]
                              }
                            in
                            (* Validation is performed once inside Writer.write_bundle. *)
-                           let final_res =
+                           let collapse_with ~tgt ~fl ~cur =
+                             match
+                               Collapse.collapse_bundle
+                                 ~validate:false
+                                 ~target_bounds_ev:tgt
+                                 ~flux_spectrum:fl
+                                 ?current_spectrum:cur
+                                 raw_bundle
+                             with
+                             | Error _ as e -> e
+                             | Ok collapsed ->
+                               if cfg.region_spectra = []
+                               then Ok collapsed
+                               else (
+                                 match
+                                   compute_region_coarse_inv_vel
+                                     ~fine_bounds:g0.energy_bounds_ev
+                                     ~target_bounds:tgt
+                                     ~region_ids:cfg.region_ids
+                                     ~region_spectra:cfg.region_spectra
+                                     ~default_flux:fl
+                                     ~base_inv_vel
+                                 with
+                                 | Error _ as e -> e
+                                 | Ok reg_iv ->
+                                   Ok { collapsed with inv_velocity_s_per_cm = reg_iv })
+                           in
+                           let collapsed_res =
                              match cfg.target_bounds_ev, cfg.flux_spectrum with
                              | Some tgt, Some fl ->
+                               collapse_with ~tgt ~fl ~cur:cfg.current_spectrum
+                             | Some tgt, None when cfg.auto_slowing_down ->
                                (match
-                                  Collapse.collapse_bundle
-                                    ~validate:false
-                                    ~target_bounds_ev:tgt
-                                    ~flux_spectrum:fl
-                                    ?current_spectrum:cfg.current_spectrum
+                                  Collapse.solve_slowing_down_spectrum
+                                    ~temp_k:cfg.slowing_down_temp_k
                                     raw_bundle
                                 with
                                 | Error _ as e -> e
-                                | Ok collapsed ->
-                                  if cfg.region_spectra = []
-                                  then Ok collapsed
-                                  else (
-                                    match
-                                      compute_region_coarse_inv_vel
-                                        ~fine_bounds:g0.energy_bounds_ev
-                                        ~target_bounds:tgt
-                                        ~region_ids:cfg.region_ids
-                                        ~region_spectra:cfg.region_spectra
-                                        ~default_flux:fl
-                                        ~base_inv_vel
-                                    with
-                                    | Error _ as e -> e
-                                    | Ok reg_iv ->
-                                      Ok { collapsed with inv_velocity_s_per_cm = reg_iv }))
+                                | Ok (fl, cur) ->
+                                  Printf.eprintf
+                                    "Info [M10]: solved %dG->%dG critical slowing-down \
+                                     (phi, J) spectrum at %.1f K\n\
+                                     %!"
+                                    g
+                                    (Array.length tgt - 1)
+                                    cfg.slowing_down_temp_k;
+                                  collapse_with ~tgt ~fl ~cur:(Some cur))
                              | None, None ->
                                if cfg.region_spectra = []
                                then Ok raw_bundle
@@ -1043,8 +1051,21 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                  | Ok _ -> Ok raw_bundle)
                              | _ ->
                                Error
-                                 "both target_bounds_ev and flux_spectrum must be set \
-                                  together"
+                                 "both target_bounds_ev and flux_spectrum (or \
+                                  auto_slowing_down=true) must be set together"
+                           in
+                           (* Attach ERRORR covariances on the FINAL bundle energy grid so
+                              1968G->33G collapsed bundles combine cleanly with 33G ERRORR
+                              tapes while still rejecting any mismatched ERRORR grid. *)
+                           let final_res =
+                             Result.bind collapsed_res (fun b ->
+                               Result.map
+                                 (fun covariances -> { b with covariances })
+                                 (build_covariances
+                                    cfg
+                                    ~mat_liso
+                                    ~energy_bounds_ev:b.meta.energy_bounds_ev
+                                    ~nuclides:b.nuclides))
                            in
                            (match final_res with
                             | Error _ as e -> e
@@ -1239,6 +1260,16 @@ let load_build_config_json path : (build_config, string) result =
     in
     let flux_spectrum = float_arr_opt "flux_spectrum" in
     let current_spectrum = float_arr_opt "current_spectrum" in
+    let auto_slowing_down =
+      match U.member "auto_slowing_down" j with
+      | `Null -> false
+      | v -> U.to_bool v
+    in
+    let slowing_down_temp_k =
+      match U.member "slowing_down_temp_k" j with
+      | `Null -> 900.0
+      | v -> U.to_float v
+    in
     let delayed_lambda_s_inv =
       Option.map (Array.map Units.s_inv) (float_arr_opt "delayed_lambda_s_inv")
     in
@@ -1268,6 +1299,8 @@ let load_build_config_json path : (build_config, string) result =
       ; target_bounds_ev
       ; flux_spectrum
       ; current_spectrum
+      ; auto_slowing_down
+      ; slowing_down_temp_k
       ; bell_factor
       ; mean_chord_cm
       ; dancoff

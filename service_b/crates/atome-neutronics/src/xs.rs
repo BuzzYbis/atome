@@ -223,6 +223,11 @@ pub struct BondarenkoXsProvider<'a> {
     /// When `false`, skips `sigma0_cache` key allocation/lookup (for callers that already
     /// deduplicated bit-identical cell states across continuous TH fields).
     use_sigma0_cache: bool,
+    /// When `true` and `flux_weight` is `None`, condenses mixture `chi`, `chi_p`, `chi_d`, and
+    /// `beta_i` using the cell's local 0D infinite-medium slowing-down spectrum instead of flat
+    /// unit group weights (preventing thermal-group `sigma_f` peaks from drowning out fast
+    /// `U-238` fission in multigroup fast-reactor mixtures).
+    use_0d_fission_spectrum: bool,
 }
 
 fn validate_mixture_inputs(
@@ -454,6 +459,7 @@ impl<'a> BondarenkoXsProvider<'a> {
             nuc_scatter,
             sigma0_cache,
             use_sigma0_cache: true,
+            use_0d_fission_spectrum: false,
         }
     }
 
@@ -462,6 +468,14 @@ impl<'a> BondarenkoXsProvider<'a> {
     #[must_use]
     pub fn without_sigma0_cache(mut self) -> Self {
         self.use_sigma0_cache = false;
+        self
+    }
+
+    /// Enables local 0D infinite-medium spectrum weighting for mixture `chi`, `chi_p`, `chi_d`,
+    /// and `beta_i` whenever the caller passes `flux_weight = None`.
+    #[must_use]
+    pub fn with_0d_fission_spectrum(mut self) -> Self {
+        self.use_0d_fission_spectrum = true;
         self
     }
 
@@ -1129,10 +1143,10 @@ impl<'a> BondarenkoXsProvider<'a> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "shared cell append kernel with optional pin-local escape XS override"
+        reason = "validates region, output field, mixture, SPH, weight, and escape override shapes"
     )]
-    fn append_cell_macro_xs_inner(
-        &self,
+    fn validate_append_inputs(
+        m: &atome_data::Manifest,
         region_idx: usize,
         zais: &[u32],
         densities_atom_per_b_cm: &[f64],
@@ -1140,9 +1154,8 @@ impl<'a> BondarenkoXsProvider<'a> {
         sph_mu: Option<&[f64]>,
         flux_weight: Option<&[f64]>,
         sigma_e_cm_inv: Option<&[f64]>,
-        out: &mut MacroXsField,
+        out: &MacroXsField,
     ) -> Result<(), SolverErr> {
-        let m = self.bundle.manifest();
         let (ng, i_del) = (m.num_groups, m.delayed_group_count);
         if region_idx >= m.region_ids.len() {
             return Err(SolverErr::InvalidInput(
@@ -1162,7 +1175,61 @@ impl<'a> BondarenkoXsProvider<'a> {
             ));
         }
         validate_mixture_inputs(zais, densities_atom_per_b_cm, temps_k)?;
-        Self::validate_sph_and_weights(sph_mu, flux_weight, ng)?;
+        Self::validate_sph_and_weights(sph_mu, flux_weight, ng)
+    }
+
+    fn reserve_macro_cell_slots(out: &mut MacroXsField, ng: usize, i_del: usize) -> [usize; 14] {
+        let tail = |v: &mut Vec<f64>, n: usize| -> usize {
+            let at = v.len();
+            v.resize(at + n, 0.0);
+            at
+        };
+        [
+            tail(&mut out.sig_t, ng),
+            tail(&mut out.sig_tr, ng),
+            tail(&mut out.sig_t2, ng),
+            tail(&mut out.d0, ng),
+            tail(&mut out.d2, ng),
+            tail(&mut out.sig_a, ng),
+            tail(&mut out.nu_sig_f, ng),
+            tail(&mut out.kappa_prompt_sig_f, ng),
+            tail(&mut out.kappa_decay_sig_f, ng),
+            tail(&mut out.chi, ng),
+            tail(&mut out.chi_p, ng),
+            tail(&mut out.chi_d, i_del * ng),
+            tail(&mut out.beta_i, i_del),
+            tail(&mut out.inv_vel, ng),
+        ]
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared cell append kernel with optional pin-local escape XS override"
+    )]
+    fn append_cell_macro_xs_inner(
+        &self,
+        region_idx: usize,
+        zais: &[u32],
+        densities_atom_per_b_cm: &[f64],
+        temps_k: &[f64],
+        sph_mu: Option<&[f64]>,
+        flux_weight: Option<&[f64]>,
+        sigma_e_cm_inv: Option<&[f64]>,
+        out: &mut MacroXsField,
+    ) -> Result<(), SolverErr> {
+        let m = self.bundle.manifest();
+        let (ng, i_del) = (m.num_groups, m.delayed_group_count);
+        Self::validate_append_inputs(
+            m,
+            region_idx,
+            zais,
+            densities_atom_per_b_cm,
+            temps_k,
+            sph_mu,
+            flux_weight,
+            sigma_e_cm_inv,
+            out,
+        )?;
         let idx = Self::resolve_macro_indices(m)?;
         let mix = self.resolve_mixture(zais, temps_k)?;
         let n_mix = zais.len();
@@ -1177,50 +1244,28 @@ impl<'a> BondarenkoXsProvider<'a> {
         )?;
         let effective_sph = sph_mu.or_else(|| self.bundle.region_sph(region_idx));
 
-        let tail = |v: &mut Vec<f64>, n: usize| -> usize {
-            let at = v.len();
-            v.resize(at + n, 0.0);
-            at
-        };
-        let (o_t, o_tr, o_t2, o_d0, o_d2) = (
-            tail(&mut out.sig_t, ng),
-            tail(&mut out.sig_tr, ng),
-            tail(&mut out.sig_t2, ng),
-            tail(&mut out.d0, ng),
-            tail(&mut out.d2, ng),
-        );
-        let (o_a, o_nf, o_kp, o_kd, o_chi) = (
-            tail(&mut out.sig_a, ng),
-            tail(&mut out.nu_sig_f, ng),
-            tail(&mut out.kappa_prompt_sig_f, ng),
-            tail(&mut out.kappa_decay_sig_f, ng),
-            tail(&mut out.chi, ng),
-        );
-        let (o_chip, o_chid, o_beta, o_iv) = (
-            tail(&mut out.chi_p, ng),
-            tail(&mut out.chi_d, i_del * ng),
-            tail(&mut out.beta_i, i_del),
-            tail(&mut out.inv_vel, ng),
-        );
-        let sig_tr = &mut out.sig_tr[o_tr..];
-        let sig_t2 = &mut out.sig_t2[o_t2..];
-        let d0 = &mut out.d0[o_d0..];
-        let d2 = &mut out.d2[o_d2..];
-        let inv_vel = &mut out.inv_vel[o_iv..];
+        let o = Self::reserve_macro_cell_slots(out, ng, i_del);
+        let out_slices = [
+            &mut out.sig_tr[o[1]..],
+            &mut out.sig_t2[o[2]..],
+            &mut out.d0[o[3]..],
+            &mut out.d2[o[4]..],
+            &mut out.inv_vel[o[13]..],
+        ];
         let mut dense_s0 = vec![0.0_f64; ng * ng];
         let (mut total_nu_fiss_rate, mut nu_p_fiss_rate) = (0.0_f64, 0.0_f64);
         let mut nu_d_fiss_rate = vec![0.0_f64; i_del];
         let mut acc = MacroAccum {
-            sig_t: &mut out.sig_t[o_t..],
-            sig_a: &mut out.sig_a[o_a..],
-            nu_sig_f: &mut out.nu_sig_f[o_nf..],
-            kappa_p: &mut out.kappa_prompt_sig_f[o_kp..],
-            kappa_d: &mut out.kappa_decay_sig_f[o_kd..],
+            sig_t: &mut out.sig_t[o[0]..],
+            sig_a: &mut out.sig_a[o[5]..],
+            nu_sig_f: &mut out.nu_sig_f[o[6]..],
+            kappa_p: &mut out.kappa_prompt_sig_f[o[7]..],
+            kappa_d: &mut out.kappa_decay_sig_f[o[8]..],
             nu_p_fiss_rate: &mut nu_p_fiss_rate,
             total_nu_fiss_rate: &mut total_nu_fiss_rate,
-            chi_p: &mut out.chi_p[o_chip..],
+            chi_p: &mut out.chi_p[o[10]..],
             nu_d_fiss_rate: &mut nu_d_fiss_rate,
-            chi_d: &mut out.chi_d[o_chid..],
+            chi_d: &mut out.chi_d[o[11]..],
             dense_s0: &mut dense_s0,
             raw_accs: [0.0_f64; 3],
         };
@@ -1234,9 +1279,31 @@ impl<'a> BondarenkoXsProvider<'a> {
             flux_weight,
             &s0_all,
             n_mix,
-            [sig_tr, sig_t2, d0, d2, inv_vel],
+            out_slices,
             &mut acc,
         )?;
+        if self.use_0d_fission_spectrum
+            && flux_weight.is_none()
+            && ng > 1
+            && total_nu_fiss_rate > 0.0
+        {
+            self.apply_0d_fission_spectrum(
+                &mix,
+                densities_atom_per_b_cm,
+                &idx,
+                &s0_all,
+                ng,
+                i_del,
+                &out.sig_t[o[0]..],
+                effective_sph,
+                &dense_s0,
+                &mut nu_p_fiss_rate,
+                &mut total_nu_fiss_rate,
+                &mut nu_d_fiss_rate,
+                &mut out.chi_p[o[10]..],
+                &mut out.chi_d[o[11]..],
+            )?;
+        }
         if let Some(mu) = effective_sph {
             for dst in 0..ng {
                 for src in 0..ng {
@@ -1250,10 +1317,10 @@ impl<'a> BondarenkoXsProvider<'a> {
             nu_p_fiss_rate,
             total_nu_fiss_rate,
             &nu_d_fiss_rate,
-            &mut out.chi_p[o_chip..],
-            &mut out.chi_d[o_chid..],
-            &mut out.beta_i[o_beta..],
-            &mut out.chi[o_chi..],
+            &mut out.chi_p[o[10]..],
+            &mut out.chi_d[o[11]..],
+            &mut out.beta_i[o[12]..],
+            &mut out.chi[o[9]..],
         );
 
         out.sig_s0_cells
@@ -1447,6 +1514,188 @@ impl<'a> BondarenkoXsProvider<'a> {
             } else {
                 st_k
             };
+        Ok(())
+    }
+
+    /// Solves the local 0D infinite-medium balance on the un-SPH'd macroscopic operator
+    /// `(sig_t_raw - dense_s0) phi_0d = chi_0` and re-condenses mixture `chi_p`, `chi_d`, and
+    /// `beta_i` using `phi_0d` so thermal 1/v fission peaks do not dominate fast-reactor mixtures.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "re-condenses prompt/delayed fission spectra on local 0D slowing-down weights"
+    )]
+    fn apply_0d_fission_spectrum(
+        &self,
+        mix: &[MixNuc<'_>],
+        densities_atom_per_b_cm: &[f64],
+        idx: &MacroRxIndices,
+        s0_all: &[f64],
+        ng: usize,
+        i_del: usize,
+        sig_t_sph: &[f64],
+        effective_sph: Option<&[f64]>,
+        dense_s0_raw: &[f64],
+        nu_p_fiss_rate: &mut f64,
+        total_nu_fiss_rate: &mut f64,
+        nu_d_fiss_rate: &mut [f64],
+        chi_p: &mut [f64],
+        chi_d: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let mut phi_0d =
+            Self::solve_0d_spectrum_from_raw(ng, sig_t_sph, effective_sph, dense_s0_raw, chi_p);
+        let phi_sum: f64 = phi_0d.iter().sum();
+        if phi_sum > 0.0 && phi_sum.is_finite() {
+            for v in &mut phi_0d {
+                *v /= phi_sum;
+            }
+            self.recondense_fission_spectra_weighted(
+                mix,
+                densities_atom_per_b_cm,
+                idx,
+                s0_all,
+                &phi_0d,
+                ng,
+                i_del,
+                nu_p_fiss_rate,
+                total_nu_fiss_rate,
+                nu_d_fiss_rate,
+                chi_p,
+                chi_d,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Solves the 0D infinite-medium balance `(Sigma_t - Sigma_s0) phi = chi_0` for a cell's
+    /// local slowing-down spectrum (`phi[g] >= 0`). Handles both pure downscatter (1 exact
+    /// forward sweep) and optional upscatter (Gauss-Seidel sweeps).
+    fn solve_0d_spectrum_from_raw(
+        ng: usize,
+        sig_t_sph: &[f64],
+        effective_sph: Option<&[f64]>,
+        dense_s0_raw: &[f64],
+        chi_p_unnorm: &[f64],
+    ) -> Vec<f64> {
+        let chi_sum: f64 = chi_p_unnorm.iter().copied().filter(|&v| v > 0.0).sum();
+        let mut src = vec![0.0_f64; ng];
+        if chi_sum > 0.0 {
+            for g in 0..ng {
+                src[g] = chi_p_unnorm[g].max(0.0) / chi_sum;
+            }
+        } else {
+            src[0] = 1.0;
+        }
+        let mut has_upscat = false;
+        'scan: for dst in 0..ng {
+            for s in (dst + 1)..ng {
+                if dense_s0_raw[dst * ng + s] > 0.0 {
+                    has_upscat = true;
+                    break 'scan;
+                }
+            }
+        }
+        let mut phi = vec![0.0_f64; ng];
+        let max_sweeps = if has_upscat { 16 } else { 1 };
+        for _ in 0..max_sweeps {
+            let mut max_diff = 0.0_f64;
+            for g in 0..ng {
+                let mu_g = effective_sph.map_or(1.0, |m| m[g]);
+                let sig_t_raw = if mu_g > 0.0 {
+                    sig_t_sph[g] / mu_g
+                } else {
+                    sig_t_sph[g]
+                };
+                let diag = (sig_t_raw - dense_s0_raw[g * ng + g]).max(1.0e-12);
+                let mut rhs = src[g];
+                let row = g * ng;
+                for s in 0..ng {
+                    if s != g {
+                        rhs += dense_s0_raw[row + s] * phi[s];
+                    }
+                }
+                let next = (rhs / diag).max(0.0);
+                max_diff = max_diff.max((next - phi[g]).abs());
+                phi[g] = next;
+            }
+            if max_diff < 1.0e-12 {
+                break;
+            }
+        }
+        phi
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "re-condenses prompt/delayed fission spectra and beta_i on converged 0D weights"
+    )]
+    fn recondense_fission_spectra_weighted(
+        &self,
+        mix: &[MixNuc<'_>],
+        densities_atom_per_b_cm: &[f64],
+        idx: &MacroRxIndices,
+        s0_all: &[f64],
+        phi_w: &[f64],
+        ng: usize,
+        i_del: usize,
+        nu_p_fiss_rate: &mut f64,
+        total_nu_fiss_rate: &mut f64,
+        nu_d_fiss_rate: &mut [f64],
+        chi_p: &mut [f64],
+        chi_d: &mut [f64],
+    ) -> Result<(), SolverErr> {
+        let idx_f = idx.rx[3];
+        let idx_ss_f = idx.ss[2];
+        let n_mix = mix.len();
+        *nu_p_fiss_rate = 0.0;
+        *total_nu_fiss_rate = 0.0;
+        nu_d_fiss_rate.fill(0.0);
+        chi_p.fill(0.0);
+        chi_d.fill(0.0);
+        for g in 0..ng {
+            let w_g = phi_w[g];
+            if w_g <= 0.0 {
+                continue;
+            }
+            let s0_vec = &s0_all[g * n_mix..(g + 1) * n_mix];
+            for (k, mx) in mix.iter().enumerate() {
+                let nk = densities_atom_per_b_cm[k];
+                if nk <= 0.0 {
+                    continue;
+                }
+                let sf_inf_k = mx.nuc.sigma_inf[idx_f * ng + g];
+                if sf_inf_k == 0.0 {
+                    continue;
+                }
+                let ss = self.s0_stencil(s0_vec[k])?;
+                let ff = self.interp_f_stencil(mx.nuc, Some(mx.base), idx_ss_f, g, mx.ts, ss)?;
+                let sf_k = ff * sf_inf_k;
+                if sf_k == 0.0 {
+                    continue;
+                }
+                let nu_tot_k = mx.nuc.nu_prompt[g]
+                    + (0..i_del)
+                        .map(|d| mx.nuc.nu_delayed[d * ng + g])
+                        .sum::<f64>();
+                let nuf_k = nk * nu_tot_k * sf_k;
+                let nu_p_rate = nk * mx.nuc.nu_prompt[g] * sf_k * w_g;
+                *nu_p_fiss_rate += nu_p_rate;
+                *total_nu_fiss_rate += nuf_k * w_g;
+                if nu_p_rate != 0.0 {
+                    for (c, &cp) in chi_p.iter_mut().zip(&mx.nuc.chi_prompt) {
+                        *c += nu_p_rate * cp;
+                    }
+                }
+                for d in 0..i_del {
+                    let nu_d_rate = nk * mx.nuc.nu_delayed[d * ng + g] * sf_k * w_g;
+                    if nu_d_rate != 0.0 {
+                        nu_d_fiss_rate[d] += nu_d_rate;
+                        for grp in 0..ng {
+                            chi_d[d * ng + grp] += nu_d_rate * mx.nuc.chi_delayed[d * ng + grp];
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2310,5 +2559,106 @@ mod tests {
             .evaluate_cell_shielded_micro_xs(0, &[50_100], &[dens], &[700.0], None)
             .unwrap();
         assert!((micro.sigma_nalpha[0] - ft * 900.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_d_fission_spectrum_prevents_thermal_fission_peak_dominating_fast_beta() {
+        let base = synthetic_test_bundle();
+        let mut m = base.manifest().clone();
+        m.nuclide_zais = vec![922_380, 942_390];
+        let ng = m.num_groups;
+        assert_eq!(ng, 2);
+        let idx_t = m.rx_index("total").unwrap();
+        let idx_a = m.rx_index("absorption").unwrap();
+        let idx_c = m.rx_index("capture").unwrap();
+        let idx_f = m.rx_index("fission").unwrap();
+        let idx_nu_f = m.rx_index("nu_fission").unwrap();
+
+        // Fast-fissioning fertile isotope (high beta = 0.015, fissions only in group 0)
+        // plus fissile isotope with a 500x thermal fission peak in group 1 (low beta = 0.002).
+        // With minimal downscatter (fast spectrum: phi_0 >> phi_1), flat w_g=1 overweights the
+        // thermal peak and drops beta toward 0.002, whereas 0D spectrum weighting recovers the
+        // true fast-spectrum mixture beta near the group-0 fission ratio.
+        let mut fertile = base.nuclides()[0].clone();
+        fertile.zai = 922_380;
+        fertile.sigma_inf[idx_t * ng] = 6.0;
+        fertile.sigma_inf[idx_t * ng + 1] = 10.0;
+        fertile.sigma_inf[idx_f * ng] = 0.5;
+        fertile.sigma_inf[idx_f * ng + 1] = 0.0;
+        fertile.sigma_inf[idx_c * ng] = 0.1;
+        fertile.sigma_inf[idx_c * ng + 1] = 1.0;
+        fertile.sigma_inf[idx_a * ng] = 0.6;
+        fertile.sigma_inf[idx_a * ng + 1] = 1.0;
+        fertile.sigma_inf[idx_nu_f * ng] = 1.4;
+        fertile.sigma_inf[idx_nu_f * ng + 1] = 0.0;
+        fertile.nu_prompt = vec![2.758; ng];
+        fertile.nu_delayed = vec![0.042; ng * m.delayed_group_count];
+        fertile.chi_prompt = vec![1.0, 0.0];
+        fertile.scatter_l[0] = CsrMatrixF64 {
+            n_rows: 2,
+            n_cols: 2,
+            indptr: vec![0, 1, 3],
+            indices: vec![0, 0, 1],
+            values: vec![5.39, 0.01, 9.0],
+        };
+
+        let mut fissile = base.nuclides()[0].clone();
+        fissile.zai = 942_390;
+        fissile.sigma_inf[idx_t * ng] = 6.0;
+        fissile.sigma_inf[idx_t * ng + 1] = 1010.0;
+        fissile.sigma_inf[idx_f * ng] = 2.0;
+        fissile.sigma_inf[idx_f * ng + 1] = 1000.0;
+        fissile.sigma_inf[idx_c * ng] = 0.1;
+        fissile.sigma_inf[idx_c * ng + 1] = 5.0;
+        fissile.sigma_inf[idx_a * ng] = 2.1;
+        fissile.sigma_inf[idx_a * ng + 1] = 1005.0;
+        fissile.sigma_inf[idx_nu_f * ng] = 5.8;
+        fissile.sigma_inf[idx_nu_f * ng + 1] = 2900.0;
+        fissile.nu_prompt = vec![2.894; ng];
+        fissile.nu_delayed = vec![0.006; ng * m.delayed_group_count];
+        fissile.chi_prompt = vec![1.0, 0.0];
+        fissile.scatter_l[0] = CsrMatrixF64 {
+            n_rows: 2,
+            n_cols: 2,
+            indptr: vec![0, 1, 3],
+            indices: vec![0, 0, 1],
+            values: vec![3.89, 0.01, 5.0],
+        };
+
+        let bundle = NuclearDataBundle::try_new(
+            m,
+            base.inv_velocity_s_per_cm().to_vec(),
+            base.escape_xs().clone(),
+            base.decay_heat().clone(),
+            None,
+            vec![fertile, fissile],
+        )
+        .unwrap();
+
+        let zais = [922_380, 942_390];
+        let dens = [0.007, 0.001];
+        let temps = [900.0, 900.0];
+        let flat = BondarenkoXsProvider::new(&bundle)
+            .evaluate_cell_macro_xs(0, &zais, &dens, &temps, None)
+            .unwrap();
+        let fast_0d = BondarenkoXsProvider::new(&bundle)
+            .with_0d_fission_spectrum()
+            .evaluate_cell_macro_xs(0, &zais, &dens, &temps, None)
+            .unwrap();
+
+        let beta_flat: f64 = flat.beta_i.iter().sum();
+        let beta_0d: f64 = fast_0d.beta_i.iter().sum();
+        assert!(
+            beta_flat < 0.003,
+            "flat weighting should be dominated by thermal Pu peak (got {beta_flat:.5})"
+        );
+        assert!(
+            beta_0d > 0.008,
+            "0D fast-spectrum weighting must recover U-238 fast fission contribution (got {beta_0d:.5})"
+        );
+        // Macroscopic reaction cross sections remain bit-identical.
+        assert_eq!(flat.sig_t, fast_0d.sig_t);
+        assert_eq!(flat.sig_a, fast_0d.sig_a);
+        assert_eq!(flat.nu_sig_f, fast_0d.nu_sig_f);
     }
 }

@@ -18,6 +18,39 @@ use crate::launch::CheckedLaunch;
 
 const BLOCK: u32 = 256;
 
+/// Upper node count for the single-block persistent coarse `BiCGSTAB` kernel (`launch(1, 256)`).
+///
+/// Above this threshold, a single CUDA block starves all remaining SMs (e.g. 1/108 of an A100 on
+/// 36,760-node full-core `spx33g` coarse systems, causing a 7.3x slowdown: 1.853 s vs 0.255 s);
+/// larger coarse systems fall back to the multi-block `CoarseLinAlg` path that saturates the GPU.
+const PERSISTENT_1BLOCK_MAX_NODES: usize = 4_096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistentCoarseMode {
+    Disabled,
+    Auto,
+    Forced,
+}
+
+impl PersistentCoarseMode {
+    fn from_env_str(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("0" | "false" | "off" | "no") => Self::Disabled,
+            Some("force" | "always") => Self::Forced,
+            _ => Self::Auto,
+        }
+    }
+
+    #[must_use]
+    const fn allows(self, n_nodes: usize) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Auto => n_nodes <= PERSISTENT_1BLOCK_MAX_NODES,
+            Self::Forced => true,
+        }
+    }
+}
+
 fn dev_err(what: &str, e: impl std::fmt::Debug) -> SolverErr {
     SolverErr::InvalidInput(format!("device coarse solver {what}: {e:?}"))
 }
@@ -432,15 +465,17 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         max_iter: usize,
     ) -> Result<Option<(bool, usize)>, SolverErr> {
         use CoarseSlot::{P, PhiT, R, R0, S, T, V, Y, Z};
-        static PERSISTENT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *PERSISTENT_ON.get_or_init(|| {
-            std::env::var("ATOME_GPU_COARSE_PERSISTENT").map_or(true, |v| v.trim() != "0")
+        static PERSISTENT_MODE: std::sync::OnceLock<PersistentCoarseMode> =
+            std::sync::OnceLock::new();
+        let mode = *PERSISTENT_MODE.get_or_init(|| {
+            let env = std::env::var("ATOME_GPU_COARSE_PERSISTENT").ok();
+            PersistentCoarseMode::from_env_str(env.as_deref())
         });
-        if !enabled {
-            return Ok(None);
-        }
         let b = &mut *self.b;
         let n = b.n;
+        if !mode.allows(n) {
+            return Ok(None);
+        }
         let nnz = b.nnz;
         let cap = u32::try_from(COARSE_REDUCE_MAX_BLOCKS)
             .map_err(|_| SolverErr::InvalidInput("reduction cap exceeds u32".into()))?;
@@ -594,5 +629,23 @@ impl atome_neutronics::CoarseEigenSolver for GpuCoarseEigen<'_> {
             atome_neutronics::CoarseOutcome::NotOffered => {}
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PERSISTENT_1BLOCK_MAX_NODES, PersistentCoarseMode};
+
+    #[test]
+    fn persistent_1block_gate_avoids_sm_starvation_on_full_core_grids() {
+        let auto = PersistentCoarseMode::from_env_str(None);
+        assert_eq!(auto, PersistentCoarseMode::Auto);
+        assert!(auto.allows(919));
+        assert!(auto.allows(PERSISTENT_1BLOCK_MAX_NODES));
+        assert!(!auto.allows(PERSISTENT_1BLOCK_MAX_NODES + 1));
+        assert!(!auto.allows(36_760));
+
+        assert!(!PersistentCoarseMode::from_env_str(Some("0")).allows(128));
+        assert!(PersistentCoarseMode::from_env_str(Some("force")).allows(55_140));
     }
 }

@@ -743,21 +743,23 @@ pub(crate) fn density_for_spx_region_in_bundle(
     if !bundle_zais.contains(&zai) {
         return 0.0;
     }
-    // Superphénix 1 start-up core atom densities (Garcia et al. 2019 Tables I-II; ATOME-SPEC-01
-    // Table 1.1: pitch 17.90 cm, 271 annular MOX pins r_in=1.00 mm / r_fo=3.57 mm -> f_fuel=0.3604,
-    // f_steel=0.2450, f_na=0.3384; 95% TD MOX -> N_HM,hom = 0.00838 at/b-cm; IC 15.10% Pu+Am,
-    // OC 18.50% Pu+Am; BOL depleted UO2 blankets; 31-pin 90%-enriched B4C SCP/SAC).
+    // Superphénix 1 start-up core atom densities (Garcia et al. 2019 Tables I-II; ASME / IAEA /
+    // GEN-IV SPX start-up specs: pitch 17.90 cm, 271 annular MOX pins r_in=1.00 mm / r_fo=3.57 mm
+    // -> f_fuel=0.3604, f_steel=0.2450, f_na=0.3384; 95.5% TD MOX -> N_HM,hom = 0.00840 at/b-cm;
+    // IC 15.70% Pu+Am, OC 19.70% Pu+Am -> 5,784 kg total Pu in CMP (spec 5,780 kg); reactor-grade
+    // Pu vector 0.20/70.20/22.50/4.80/1.50/0.80% (Pu238..Am241); BOL depleted UO2 blankets;
+    // 31-pin 90%-enriched B4C SCP/SAC).
     let (u235, u238, pu238, pu239, pu240, pu241, pu242, am241, na_f, steel_f, b10, om_ratio) =
         if reg_idx == lut.ic_mox {
             (
-                0.000_017_8,
-                0.007_097_2,
-                0.000_001_9,
-                0.000_888_0,
-                0.000_304_9,
-                0.000_048_7,
-                0.000_012_7,
-                0.000_008_9,
+                0.000_017_7,
+                0.007_063_5,
+                0.000_002_6,
+                0.000_925_8,
+                0.000_296_7,
+                0.000_063_3,
+                0.000_019_8,
+                0.000_010_6,
                 0.3384,
                 0.2450,
                 0.0,
@@ -765,14 +767,14 @@ pub(crate) fn density_for_spx_region_in_bundle(
             )
         } else if reg_idx == lut.oc_mox {
             (
-                0.000_017_1,
-                0.006_812_9,
-                0.000_002_3,
-                0.001_088_1,
-                0.000_373_6,
-                0.000_059_7,
-                0.000_015_5,
-                0.000_010_9,
+                0.000_016_9,
+                0.006_728_3,
+                0.000_003_3,
+                0.001_161_7,
+                0.000_372_3,
+                0.000_079_4,
+                0.000_024_8,
+                0.000_013_3,
                 0.3384,
                 0.2450,
                 0.0,
@@ -851,9 +853,12 @@ pub(crate) fn density_for_spx_region_in_bundle(
                 * isotopic_split(zai, bundle_zais, &[(280_580, 0.722), (280_600, 0.278)])
         }
         250_550 => steel_f * 0.0015,
-        420_950 | 420_980 => {
-            steel_f * 0.0012 * isotopic_split(zai, bundle_zais, &[(420_950, 0.40), (420_980, 0.60)])
+        420_950 => {
+            // Keep natural-Mo odd-A capture-equivalent fraction (40%) even when even-A Mo-98 is
+            // absent from the bundle, avoiding a 2.5x inflation of 316Ti Mo capture core-wide.
+            steel_f * 0.0012 * 0.40
         }
+        420_980 => steel_f * 0.0012 * 0.60,
         50_100 => b10,
         50_110 => b10 * (1.0 / 9.0),
         60_120 | 60_000 => (b10 / 0.90) * 0.25,
@@ -962,6 +967,44 @@ pub(crate) fn spx_region_escape_vol_frac(reg_idx: usize, lut: SpxRegionIndices) 
     }
 }
 
+/// Normalizes colorset SPH factors relative to the homogeneous `ic_mox` driver medium when a
+/// bundle carries `ic_mox` SPH from a 7-hex absorber colorset while `oc_mox` has none.
+///
+/// In the `1 SCP + 5 IC_MOX + 1 DIMEP` colorset, `ic_mox` is homogenized in both decks; global
+/// flux normalization shifts `mu(ic_mox)` to `~0.97-0.995` (and `0.59` in thermal group 32).
+/// Applying that normalization artifact to all 190 `IC_MOX` assemblies while `OC_MOX` stays at
+/// `1.0` creates a spurious IC/OC boundary jump and depresses ARO `k_eff`. Dividing every
+/// colorset SPH entry by `mu(ic_mox)` sets `mu(ic_mox) = 1.0` while preserving the exact relative
+/// Selengut equivalence `mu(scp_abs / sac_abs / dimep_dil) / mu(ic_mox)`.
+#[must_use]
+pub(crate) fn spx_driver_normalized_sph(
+    bundle: &NuclearDataBundle,
+    reg_idx: usize,
+    lut: SpxRegionIndices,
+) -> Option<Vec<f64>> {
+    let ic_mu = bundle.region_sph(lut.ic_mox)?;
+    if bundle.region_sph(lut.oc_mox).is_some() {
+        return None;
+    }
+    let ng = bundle.manifest().num_groups;
+    if reg_idx == lut.ic_mox {
+        return Some(vec![1.0_f64; ng]);
+    }
+    let reg_mu = bundle.region_sph(reg_idx)?;
+    Some(
+        (0..ng)
+            .map(|g| {
+                let d = ic_mu[g];
+                if d.is_finite() && d > 0.0 {
+                    reg_mu[g] / d
+                } else {
+                    reg_mu[g]
+                }
+            })
+            .collect(),
+    )
+}
+
 /// Evaluates the homogenized macroscopic cross sections of one column state.
 ///
 /// When `hom_ce` is `true`, zeroes escape cross sections (`sigma_e = 0`) and forces unit
@@ -1001,6 +1044,7 @@ fn eval_spx_column_xs_opts(
             .evaluate_cell_macro_xs_with_escape(reg, zais, &dens, &temps, Some(&ones), Some(&zeros))
             .map_err(|e| format!("eval macro xs (hom_ce): {e:?}"))
     } else {
+        let norm_sph = spx_driver_normalized_sph(ctx.bundle, reg, ctx.lut);
         let f_vol = spx_region_escape_vol_frac(reg, ctx.lut);
         if (f_vol - 1.0).abs() > 1.0e-12 {
             let esc = ctx.bundle.escape_xs();
@@ -1013,13 +1057,13 @@ fn eval_spx_column_xs_opts(
                     zais,
                     &dens,
                     &temps,
-                    None,
+                    norm_sph.as_deref(),
                     Some(&scaled_esc),
                 )
                 .map_err(|e| format!("eval macro xs (scaled escape): {e:?}"))
         } else {
             provider
-                .evaluate_cell_macro_xs(reg, zais, &dens, &temps, None)
+                .evaluate_cell_macro_xs(reg, zais, &dens, &temps, norm_sph.as_deref())
                 .map_err(|e| format!("eval macro xs: {e:?}"))
         }
     }
@@ -1035,7 +1079,7 @@ pub(crate) fn pack_spx_macro_xs_opts(
     rho_na_node: &[f64],
     hom_ce: bool,
 ) -> Result<MacroXsField, String> {
-    let provider = BondarenkoXsProvider::new(ctx.bundle);
+    let provider = BondarenkoXsProvider::new(ctx.bundle).with_0d_fission_spectrum();
     let m = ctx.bundle.manifest();
     let (ng, idel) = (m.num_groups, m.delayed_group_count);
     let cph = ctx.mesh.base_2d().cells_per_hex();
@@ -3647,5 +3691,17 @@ mod tests {
             "DIMEP Na must be 28% (got {})",
             na_dimep / n_na
         );
+    }
+
+    #[test]
+    fn spx_mo95_density_does_not_inflate_when_mo98_absent() {
+        let lut = test_lut();
+        let with_mo98 = [420_950_u32, 420_980];
+        let without_mo98 = [420_950_u32];
+        let d_with =
+            density_for_spx_region_in_bundle(lut.ic_mox, lut, 420_950, &with_mo98, 0.022, 1.0);
+        let d_without =
+            density_for_spx_region_in_bundle(lut.ic_mox, lut, 420_950, &without_mo98, 0.022, 1.0);
+        assert!((d_with - d_without).abs() < 1.0e-15);
     }
 }

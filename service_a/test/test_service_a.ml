@@ -2297,6 +2297,65 @@ let test_par_gendf_matches_sequential () =
     par
 ;;
 
+let test_sph_driver_normalization () =
+  let open Atome_bundle in
+  let tbl : Sph.sph_table =
+    [| "scp_abs", [| 0.80; 0.70; 0.60 |]
+     ; "ic_mox", [| 0.98; 0.95; 0.80 |]
+     ; "dimep_dil", [| 1.02; 1.01; 0.96 |]
+    |]
+  in
+  match Sph.normalize_sph_to_region ~norm_region:"ic_mox" tbl with
+  | Error msg -> Alcotest.fail ("normalize_sph_to_region failed: " ^ msg)
+  | Ok out ->
+    Alcotest.(check int) "omits driver region" 2 (Array.length out);
+    Alcotest.(check string) "first region scp_abs" "scp_abs" (fst out.(0));
+    Alcotest.(check string) "second region dimep_dil" "dimep_dil" (fst out.(1));
+    let scp_mu = snd out.(0) in
+    let dim_mu = snd out.(1) in
+    Alcotest.(check (float 1e-12)) "scp_abs g0 ratio" (0.80 /. 0.98) scp_mu.(0);
+    Alcotest.(check (float 1e-12)) "scp_abs g2 ratio" (0.60 /. 0.80) scp_mu.(2);
+    Alcotest.(check (float 1e-12)) "dimep_dil g2 ratio" (0.96 /. 0.80) dim_mu.(2);
+    Alcotest.(check bool)
+      "missing norm region rejected"
+      true
+      (Result.is_error (Sph.normalize_sph_to_region ~norm_region:"oc_mox" tbl))
+;;
+
+let test_slowing_down_spectrum_collapse () =
+  let open Atome_bundle in
+  let b = Synthetic.make_spx_v15_ecco33 () in
+  match Collapse.solve_slowing_down_spectrum ~temp_k:900.0 b with
+  | Error msg -> Alcotest.fail ("solve_slowing_down_spectrum failed: " ^ msg)
+  | Ok (phi, cur) ->
+    let g = Array.length b.meta.energy_bounds_ev - 1 in
+    Alcotest.(check int) "phi len = G" g (Array.length phi);
+    Alcotest.(check int) "cur len = G" g (Array.length cur);
+    let phi_sum = Array.fold_left ( +. ) 0.0 phi in
+    let cur_sum = Array.fold_left ( +. ) 0.0 cur in
+    Alcotest.(check (float 1e-10)) "phi normalized" 1.0 phi_sum;
+    Alcotest.(check (float 1e-10)) "cur normalized" 1.0 cur_sum;
+    Alcotest.(check bool)
+      "all phi strictly positive"
+      true
+      (Array.for_all (fun v -> Float.is_finite v && v > 0.0) phi);
+    Alcotest.(check bool)
+      "all cur strictly positive"
+      true
+      (Array.for_all (fun v -> Float.is_finite v && v > 0.0) cur);
+    let tgt = Array.map Units.ev [| 19.64e6; 111090.0; 1.0e-5 |] in
+    (match
+       Collapse.collapse_bundle
+         ~target_bounds_ev:tgt
+         ~flux_spectrum:phi
+         ~current_spectrum:cur
+         b
+     with
+     | Error msg -> Alcotest.fail ("collapse with slowing-down spectrum failed: " ^ msg)
+     | Ok c ->
+       Alcotest.(check int) "collapsed to 2G" 3 (Array.length c.meta.energy_bounds_ev))
+;;
+
 let () =
   Alcotest.run
     "atome_service_a"
@@ -2359,6 +2418,14 @@ let () =
             `Quick
             test_covariance_validation_and_collapse
         ; Alcotest.test_case "sym_eigen_large_150" `Quick test_sym_eigen_large_150
+        ; Alcotest.test_case
+            "sph_driver_normalization"
+            `Quick
+            test_sph_driver_normalization
+        ; Alcotest.test_case
+            "slowing_down_spectrum_collapse"
+            `Quick
+            test_slowing_down_spectrum_collapse
         ] )
     ; ( "properties"
       , [ QCheck_alcotest.to_alcotest qcheck_units_scaling_bilinear

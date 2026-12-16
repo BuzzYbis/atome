@@ -195,7 +195,49 @@ let run () =
      | _ ->
        Printf.eprintf
          "usage: atome_service_a sph-vw-from-openmc <ref.h5> <tally_id> <hom.h5> \
-          <reg1,reg2> <G> <out.json>\n";
+          <reg1,reg2> <G> <out.json> [--norm-region <reg>]\n";
+       exit 2)
+  | [ _
+    ; "sph-vw-from-openmc"
+    ; ref_h5
+    ; tally_id_s
+    ; hom_h5
+    ; regs_csv
+    ; n_groups_s
+    ; out_json
+    ; "--norm-region"
+    ; norm_region
+    ] ->
+    (match int_of_string_opt tally_id_s, int_of_string_opt n_groups_s with
+     | Some tally_id, Some n_groups ->
+       let region_ids = parse_csv_strings regs_csv in
+       (match
+          Sph.sph_vw_from_openmc_statepoint
+            ~ref_h5_path:ref_h5
+            ~tally_id
+            ~norm_region
+            ~hom_h5_path:hom_h5
+            ~region_ids
+            ~n_groups
+            ()
+        with
+        | Error msg ->
+          Printf.eprintf "sph-vw error: %s\n" msg;
+          exit 1
+        | Ok tbl ->
+          (match Sph.write_sph_json ~path:out_json tbl with
+           | Error msg ->
+             Printf.eprintf "sph-vw write error: %s\n" msg;
+             exit 1
+           | Ok () ->
+             Printf.printf
+               "wrote driver-normalized (%s) volume-weighted SPH factors to %s\n"
+               norm_region
+               out_json))
+     | _ ->
+       Printf.eprintf
+         "usage: atome_service_a sph-vw-from-openmc <ref.h5> <tally_id> <hom.h5> \
+          <reg1,reg2> <G> <out.json> [--norm-region <reg>]\n";
        exit 2)
   | [ _; "emit-njoy-deck"; za_s; mat_s; out_file ] ->
     (match int_of_string_opt za_s, int_of_string_opt mat_s with
