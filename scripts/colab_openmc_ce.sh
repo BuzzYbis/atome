@@ -103,7 +103,7 @@ install_deps_if_needed() {
   if [[ "$(uname -s)" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
     if ! pkg-config --exists hdf5 2>/dev/null && [[ ! -f /usr/include/hdf5/serial/hdf5.h ]]; then
       echo "[m10-ce] installing build-essential, pkg-config, libhdf5-dev..."
-      apt-get update -qq && apt-get install -y -qq build-essential pkg-config libhdf5-dev curl ca-certificates >/dev/null
+      (apt-get update -qq || true) && apt-get install -y -qq build-essential pkg-config libhdf5-dev curl ca-certificates >/dev/null
     fi
   fi
   if ! command -v cargo >/dev/null 2>&1; then

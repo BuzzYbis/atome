@@ -572,12 +572,15 @@ let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
                              then
                                if mt = 18 && ig = 0
                                then
-                                 (* NJOY MF=6/MT=18 IG=0 fission spectrum record: slot 0 =
-                                    dummy/norm, slot k >= 1 = chi(ig2lo + k - 1) *)
+                                 (* NJOY2016 groupr.f90 (label 460, constant prompt
+                                    fission spectrum): NO flux/dummy slot — slot k in
+                                    [0..ng2-1] is directly chi(ig2lo + k) in NJOY 1-based
+                                    increasing-energy order (only MF=5/MT=455 has a
+                                    leading lambda slot). *)
                                  iter_iz ~nz_sec:nz6 (fun ~iz_src ~iz_dst ->
                                    let chi_arr = Array.make ngn 0.0 in
-                                   for k = 1 to ng2 - 1 do
-                                     let ig2 = if ig2lo > 0 then ig2lo + k - 1 else k in
+                                   for k = 0 to ng2 - 1 do
+                                     let ig2 = if ig2lo > 0 then ig2lo + k else k + 1 in
                                      if ig2 >= 1 && ig2 <= ngn
                                      then (
                                        let dst_i =

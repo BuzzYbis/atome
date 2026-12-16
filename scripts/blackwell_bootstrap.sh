@@ -68,7 +68,8 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
       APT_PREFIX=(sudo)
     fi
-    run_cmd "${APT_PREFIX[@]}" apt-get update
+    # Ignore unrelated third-party PPA sync errors (e.g. Colab's CRAN mirror).
+    run_cmd "${APT_PREFIX[@]}" apt-get update || true
     APT_PKGS=(build-essential pkg-config libhdf5-dev libfontconfig1-dev fonts-dejavu-core curl ca-certificates git xz-utils)
     if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
       APT_PKGS+=(opam bubblewrap unzip m4)

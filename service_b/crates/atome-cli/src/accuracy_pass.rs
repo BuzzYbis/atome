@@ -27,7 +27,7 @@ use atome_data::{
     SpxCorePreset,
 };
 use atome_io::{OpenMcTally, load_openmc_core_statepoint, load_openmc_tally};
-use atome_kernel::cast::{usize_to_f64, usize_to_u32};
+use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::hexgeom::prism_cell_index;
 use atome_mesh::{GeometryEngine, HexSubdivision, HexZMesh, SpxRegionIndices};
 use atome_neutronics::{
@@ -246,21 +246,38 @@ pub(crate) fn condense_region_xs(
     }
     let mut out = BTreeMap::new();
     for (r, a) in acc {
-        if a.flux.iter().any(|&f| f <= 0.0 || !f.is_finite()) {
-            // Region absent from this preset (or a group never reached): keep the bundle data.
+        let f_total: f64 = a.flux.iter().sum();
+        if f_total <= 0.0 || !a.flux.iter().all(|f| f.is_finite()) {
+            // Region absent from this preset: keep the bundle data.
             continue;
         }
-        let per_flux =
-            |v: &[f64]| -> Vec<f64> { v.iter().zip(&a.flux).map(|(x, f)| x / f).collect() };
+        let per_flux = |v: &[f64]| -> Vec<f64> {
+            v.iter()
+                .zip(&a.flux)
+                .map(|(x, f)| if *f > 0.0 { x / f } else { 0.0 })
+                .collect()
+        };
         let mut s0 = vec![0.0; ng * ng];
         let mut s1_out = vec![0.0; ng];
         let mut s2_diag = vec![0.0; ng];
         let mut s3_diag = vec![0.0; ng];
+        let sig_t = per_flux(&a.total);
+        let sig_a = per_flux(&a.absorption);
         for src in 0..ng {
             let f = a.flux[src];
+            if f <= 0.0 {
+                continue;
+            }
             for dst in 0..ng {
                 s0[dst * ng + src] = a.s[dst * ng + src] / f;
                 s1_out[src] += a.s[(ng + dst) * ng + src] / f;
+            }
+            // Analog `nu-scatter` vs track-length `total` can fluctuate past `sig_t` in
+            // statistically empty thermal bins of a fast reactor; keep `sig_r = sig_t - s0[g,g] > 0`.
+            let st = sig_t[src];
+            if st > 0.0 && s0[src * ng + src] >= st * (1.0 - 1.0e-6) {
+                let min_rem = sig_a[src].clamp(1.0e-6 * st, 0.5 * st);
+                s0[src * ng + src] = (st - min_rem).max(0.0);
             }
             s2_diag[src] = a.s[(2 * ng + src) * ng + src] / f;
             s3_diag[src] = a.s[(3 * ng + src) * ng + src] / f;
@@ -278,10 +295,16 @@ pub(crate) fn condense_region_xs(
                     .flux_var
                     .iter()
                     .zip(&a.flux)
-                    .map(|(v, f)| v.sqrt() / f)
+                    .map(|(v, f)| {
+                        if *f > 0.0 {
+                            v.sqrt() / f
+                        } else {
+                            f64::INFINITY
+                        }
+                    })
                     .collect(),
-                sig_t: per_flux(&a.total),
-                sig_a: per_flux(&a.absorption),
+                sig_t,
+                sig_a,
                 sig_f: per_flux(&a.fission),
                 nu_sig_f: per_flux(&a.nu_fission),
                 inv_vel: per_flux(&a.inv_vel),
@@ -354,6 +377,51 @@ fn dense_to_csr(dense: &[f64], ng: usize) -> Result<CsrMatrixF64, String> {
     })
 }
 
+/// Maximum relative 1-sigma flux uncertainty for substituting a group's `OpenMC` CE-condensed XS.
+/// Groups below ~4 eV in a fast reactor carry `< 1e-6` of the flux and can have 0 or 1 MC hits;
+/// keeping the bundle's clean XS in those empty tail groups avoids noisy negative removal / huge `D0`.
+const MAX_CE_FLUX_REL_STD: f64 = 0.25;
+
+/// Whether group `g` of `rx` is sampled well enough to replace the bundle's cross sections.
+fn ce_group_ok(rx: &RegionCeXs, g: usize) -> bool {
+    rx.flux[g] > 0.0 && rx.flux_rel_std[g].is_finite() && rx.flux_rel_std[g] <= MAX_CE_FLUX_REL_STD
+}
+
+/// The bundle's `P0` matrix `orig` with every well-sampled source column replaced by `rx`'s, and
+/// the self-scatter diagonal capped so the removal `sig_t - s0[g,g]` stays positive against the
+/// cell's current `sig_t` / `sig_a` (statistically empty thermal tail groups stay well-conditioned).
+fn merged_scatter_csr(
+    orig: &CsrMatrixF64,
+    rx: &RegionCeXs,
+    sig_t: &[f64],
+    sig_a: &[f64],
+    ng: usize,
+) -> Result<CsrMatrixF64, String> {
+    let mut s0 = vec![0.0; ng * ng];
+    for row in 0..ng {
+        let (start, end) = (
+            u32_to_usize(orig.indptr[row]),
+            u32_to_usize(orig.indptr[row + 1]),
+        );
+        for k in start..end {
+            s0[row * ng + u32_to_usize(orig.indices[k])] = orig.values[k];
+        }
+    }
+    for src in (0..ng).filter(|&src| ce_group_ok(rx, src)) {
+        for dst in 0..ng {
+            s0[dst * ng + src] = rx.s0[dst * ng + src];
+        }
+    }
+    for g in 0..ng {
+        let st = sig_t[g];
+        if st > 0.0 && s0[g * ng + g] >= st * (1.0 - 1.0e-6) {
+            let min_rem = sig_a[g].clamp(1.0e-6 * st, 0.5 * st);
+            s0[g * ng + g] = (st - min_rem).max(0.0);
+        }
+    }
+    dense_to_csr(&s0, ng)
+}
+
 /// Copy of `xs` with the `classes` parts replaced by the CE-condensed data of each cell's region
 /// in `ce` and only for regions in `regions` (`None` = every region present in `ce`).
 ///
@@ -381,8 +449,12 @@ pub(crate) fn substitute_ce_xs(
         }
         let Some(rx) = ce.get(&r) else { continue };
         let base = c * ng;
+        let group_ok = |g: usize| ce_group_ok(rx, g);
         if classes.fission {
             for g in 0..ng {
+                if !group_ok(g) {
+                    continue;
+                }
                 let old = xs.nu_sig_f[base + g];
                 let new = rx.nu_sig_f[g];
                 let (kp, kd) = if old > 0.0 {
@@ -402,23 +474,43 @@ pub(crate) fn substitute_ce_xs(
                 out.chi[base..base + ng].copy_from_slice(&rx.chi);
             }
         }
+        if classes.total {
+            for g in 0..ng {
+                if !group_ok(g) {
+                    continue;
+                }
+                out.sig_t[base + g] = rx.sig_t[g];
+                out.sig_a[base + g] = rx.sig_a[g];
+                out.inv_vel[base + g] = rx.inv_vel[g];
+            }
+        }
         if classes.scatter {
             if let std::collections::btree_map::Entry::Vacant(v) = csr_cache.entry(r) {
-                v.insert(dense_to_csr(&rx.s0, ng)?);
+                // Start from the bundle's clean P0 matrix and overwrite only well-sampled source
+                // columns so statistically empty thermal tail groups stay well-conditioned.
+                v.insert(merged_scatter_csr(
+                    &xs.sig_s0_cells[c],
+                    rx,
+                    &out.sig_t[base..base + ng],
+                    &out.sig_a[base..base + ng],
+                    ng,
+                )?);
             }
             if let Some(m) = csr_cache.get(&r) {
                 out.sig_s0_cells[c] = m.clone();
             }
         }
-        if classes.total {
-            out.sig_t[base..base + ng].copy_from_slice(&rx.sig_t);
-            out.sig_a[base..base + ng].copy_from_slice(&rx.sig_a);
-            out.inv_vel[base..base + ng].copy_from_slice(&rx.inv_vel);
-        }
         if classes.transport {
             for g in 0..ng {
+                if !group_ok(g) {
+                    continue;
+                }
                 let st = rx.sig_t[g];
-                let pos_or = |v: f64| if v > 0.0 { v } else { st };
+                if st <= 0.0 {
+                    continue;
+                }
+                let min_tr = 0.05 * st;
+                let pos_or = |v: f64| if v >= min_tr { v } else { st };
                 let tr = pos_or(st - rx.s1_out[g]);
                 let t2 = pos_or(st - rx.s2_diag[g]);
                 let t3 = pos_or(st - rx.s3_diag[g]);
@@ -457,6 +549,7 @@ fn solve_nem(
         tl_order: TransverseLeakageOrder::Quadratic,
         precond: PrecondKind::Ic0,
         d_hat_tol: tier.d_hat_tol(),
+        allow_upscatter: true,
         ..Default::default()
     });
     let t0 = Instant::now();

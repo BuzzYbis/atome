@@ -743,7 +743,7 @@ fn build_geometry_xml(map: &CoreMap, opts: &OpenMcCoreOpts) -> Result<String, St
 
 fn build_settings_xml(opts: &OpenMcCoreOpts) -> String {
     format!(
-        "<?xml version=\"1.0\"?>\n<settings>\n  <run_mode>eigenvalue</run_mode>\n  <batches>{}</batches>\n  <inactive>{}</inactive>\n  <particles>{}</particles>\n  <temperature_method>interpolation</temperature_method>\n  <temperature_tolerance>1000.0</temperature_tolerance>\n  <mesh id=\"1\">\n    <dimension>10 10 10</dimension>\n    <lower_left>-200.0 -200.0 50.0</lower_left>\n    <upper_right>200.0 200.0 150.0</upper_right>\n  </mesh>\n  <entropy_mesh>1</entropy_mesh>\n  <source>\n    <space type=\"box\">\n      <parameters>-220.0 -220.0 52.0 220.0 220.0 148.0</parameters>\n      <only_fissionable>true</only_fissionable>\n    </space>\n  </source>\n</settings>\n",
+        "<?xml version=\"1.0\"?>\n<settings>\n  <run_mode>eigenvalue</run_mode>\n  <batches>{}</batches>\n  <inactive>{}</inactive>\n  <particles>{}</particles>\n  <temperature_method>interpolation</temperature_method>\n  <temperature_tolerance>1000.0</temperature_tolerance>\n  <mesh id=\"1\">\n    <dimension>10 10 10</dimension>\n    <lower_left>-260.0 -260.0 20.0</lower_left>\n    <upper_right>260.0 260.0 180.0</upper_right>\n  </mesh>\n  <entropy_mesh>1</entropy_mesh>\n  <source>\n    <space type=\"box\">\n      <parameters>-220.0 -220.0 52.0 220.0 220.0 148.0</parameters>\n      <only_fissionable>true</only_fissionable>\n    </space>\n  </source>\n</settings>\n",
         opts.batches, opts.inactive, opts.particles
     )
 }

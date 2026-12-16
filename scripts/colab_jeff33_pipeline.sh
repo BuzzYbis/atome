@@ -305,7 +305,7 @@ install_njoy() {
     command -v apt-get >/dev/null 2>&1 || { echo "error: missing ${pkgs[*]} and no apt-get to install them" >&2; exit 1; }
     local sudo_cmd=()
     if [[ "$(id -u)" -ne 0 ]]; then sudo_cmd=(sudo); fi
-    run_cmd ${sudo_cmd[@]+"${sudo_cmd[@]}"} apt-get update -qq
+    run_cmd ${sudo_cmd[@]+"${sudo_cmd[@]}"} apt-get update -qq || true
     run_cmd ${sudo_cmd[@]+"${sudo_cmd[@]}"} apt-get install -y "${pkgs[@]}"
   fi
   command -v git >/dev/null 2>&1 || { echo "error: git not found (needed by --install-njoy)" >&2; exit 1; }
