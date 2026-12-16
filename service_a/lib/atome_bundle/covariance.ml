@@ -517,7 +517,7 @@ let assemble_nuclide ~zai ~(energy_bounds_ev : float array) tapes =
           for k = g downto 0 do
             let e0 = energy_bounds_ev.(k) in
             let ek = t.energy_bounds_ev.(k) in
-            if Float.abs (ek -. e0) > 1e-9 *. Float.max 1.0 (Float.abs e0)
+            if Float.abs (ek -. e0) > 1e-4 *. Float.max 1e-12 (Float.abs e0)
             then
               bad
               := Some

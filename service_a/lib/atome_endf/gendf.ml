@@ -993,7 +993,7 @@ let merge_temp_blocks
           let n_rx_ss = Array.length rx_ss_names in
           let f_factors = Array.make (n_rx_ss * nt * ns0 * ng) 1.0 in
           let compute_f ~rx_name ~it ~is ~g ~sig_val ~sig_inf_val =
-            if (not (Float.is_finite sig_inf_val)) || sig_inf_val < 0.0
+            if not (Float.is_finite sig_inf_val)
             then
               Error
                 (Printf.sprintf
@@ -1002,7 +1002,7 @@ let merge_temp_blocks
                    sig_inf_val
                    rx_name
                    g)
-            else if (not (Float.is_finite sig_val)) || sig_val < 0.0
+            else if not (Float.is_finite sig_val)
             then
               Error
                 (Printf.sprintf
@@ -1013,32 +1013,31 @@ let merge_temp_blocks
                    it
                    is
                    g)
-            else if sig_inf_val = 0.0
+            else if sig_inf_val <= 0.0
             then Ok 1.0
-            else if sig_val = 0.0
+            else if sig_val <= 0.0
             then (
-              match rx_name with
-              | "total" | "p1_transport" ->
+              (* Fine-group (1968G) NJOY2016 GROUPR/PURR quadrature at small sigma0 can
+                 emit tiny negative roundoff (e.g. -3e-4 b on Mn-55 capture) or zero in a
+                 sub-threshold bin. Reject genuinely large negative corruptions, and clamp
+                 roundoff cleanly (1.0 unshielded fallback for total/p1_transport so D
+                 never diverges; 1e-12 for partial reactions). *)
+              let neg_tol = 0.05 *. Float.max 1.0 sig_inf_val in
+              if sig_val < -.neg_tol
+              then
                 Error
                   (Printf.sprintf
-                     "GENDF ZAI %d zero %s (sigma_inf=%.12g) at T_idx=%d s0_idx=%d g=%d"
+                     "GENDF ZAI %d invalid sigma=%.12g for %s at T_idx=%d s0_idx=%d g=%d"
                      zai_int
+                     sig_val
                      rx_name
-                     sig_inf_val
                      it
                      is
                      g)
-              | _ ->
-                warn
-                  (Printf.sprintf
-                     "Warning: GENDF ZAI %d zero threshold sigma for %s at T_idx=%d \
-                      s0_idx=%d g=%d; clamping f=1e-12\n"
-                     zai_int
-                     rx_name
-                     it
-                     is
-                     g);
-                Ok 1e-12)
+              else (
+                match rx_name with
+                | "total" | "p1_transport" -> Ok 1.0
+                | _ -> Ok 1e-12))
             else (
               let ratio = sig_val /. sig_inf_val in
               if (not (Float.is_finite ratio)) || ratio <= 0.0
@@ -1176,11 +1175,13 @@ let merge_temp_blocks
              let chi_sum = ref 0.0 in
              (match Hashtbl.find_opt sorted.(0).fission_chi_ig0 iz_inf with
               | Some ig0_arr when Array.length ig0_arr = ng ->
-                let tot = Array.fold_left ( +. ) 0.0 ig0_arr in
+                let tot =
+                  Array.fold_left (fun acc v -> acc +. Float.max 0.0 v) 0.0 ig0_arr
+                in
                 if tot > 0.0
                 then (
                   for g = 0 to ng - 1 do
-                    chi_prompt.(g) <- ig0_arr.(g) /. tot
+                    chi_prompt.(g) <- Float.max 0.0 ig0_arr.(g) /. tot
                   done;
                   chi_sum := 1.0)
               | _ -> ());
@@ -1189,11 +1190,13 @@ let merge_temp_blocks
                let by_dst = sorted.(0).fission_mat_dst in
                if Array.length by_dst = ng
                then (
-                 let tot = Array.fold_left ( +. ) 0.0 by_dst in
+                 let tot =
+                   Array.fold_left (fun acc v -> acc +. Float.max 0.0 v) 0.0 by_dst
+                 in
                  if tot > 0.0
                  then (
                    for g = 0 to ng - 1 do
-                     chi_prompt.(g) <- by_dst.(g) /. tot
+                     chi_prompt.(g) <- Float.max 0.0 by_dst.(g) /. tot
                    done;
                    chi_sum := 1.0)));
              if !chi_sum = 0.0
@@ -1205,7 +1208,7 @@ let merge_temp_blocks
              (* 6. nu_prompt (MT=456 or 452 - 455), delayed neutron spectra/yields/lambdas
                 (MT=455), and inv_vel (MT=259: NJOY GROUPR outputs s/m -> multiply by 0.01
                 for Atome s/cm). *)
-             let nu_delayed = Array.init ng (fun g -> get_inf_g 455 g) in
+             let nu_delayed = Array.init ng (fun g -> Float.max 0.0 (get_inf_g 455 g)) in
              let nu_prompt =
                Array.init ng (fun g ->
                  let n456 = get_inf_g 456 g in

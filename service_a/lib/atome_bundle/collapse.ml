@@ -512,7 +512,11 @@ let collapse_bundle
         if (not !bounds_ok) || Units.to_float target_bounds_ev.(g_coarse) <= 0.0
         then Error "target_bounds_ev must be strictly descending and positive"
         else (
-          let approx_eq a b = Float.abs (a -. b) <= 1e-9 *. Float.max 1.0 (Float.abs a) in
+          (* Relative 1e-4 tolerance handles NJOY2016 7-digit ENDF rounding vs 5-digit
+             ECCO-33 bounds (max ~3.5e-5), still ~80x tighter than ECCO-1968 bin spacing. *)
+          let approx_eq a b =
+            Float.abs (a -. b) <= 1e-4 *. Float.max 1e-12 (Float.abs a)
+          in
           let fine_cut_indices = Array.make (g_coarse + 1) (-1) in
           let search_start = ref 0 in
           let align_err = ref None in
@@ -723,8 +727,21 @@ let collapse_bundle
                             | Some i3 -> sigma_inf.((i3 * g_coarse) + src)
                             | None -> 0.0
                           in
-                          dense.((src * g_coarse) + src)
-                          <- sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. off
+                          let avail = sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) in
+                          if avail >= 0.0 && off > avail && off > 0.0
+                          then (
+                            (* Preserve exact NJOY GROUPR neutron conservation without
+                               negative diagonal when fine->coarse off-diagonal slightly
+                               exceeds total-abs+n2n+2*n3n. *)
+                            let scale = avail /. off in
+                            for dst = 0 to g_coarse - 1 do
+                              if dst <> src
+                              then
+                                dense.((dst * g_coarse) + src)
+                                <- dense.((dst * g_coarse) + src) *. scale
+                            done;
+                            dense.((src * g_coarse) + src) <- 0.0)
+                          else dense.((src * g_coarse) + src) <- avail -. off
                         done;
                       (* Count-then-fill CSR in O(G_coarse^2), zero intermediate lists *)
                       let indptr = Array.make (g_coarse + 1) 0 in
