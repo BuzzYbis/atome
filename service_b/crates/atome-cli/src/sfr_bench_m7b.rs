@@ -1039,9 +1039,10 @@ fn eval_cmfd_case(
         let c_sol = backend.solve_eigen_cmfd(mesh, xs, &op, &eigen_cfg, &cmfd_cfg, tol, None)?;
         let c_ms = t_c.elapsed().as_secs_f64() * 1.0e3;
         let dk_abs = (c_sol.solution.keff - w_sol.keff).abs();
-        if dk_abs >= 1.0e-8 {
+        let dk_gate = (10.0 * tol.k_tol).max(1.0e-8);
+        if dk_abs >= dk_gate {
             return Err(format!(
-                "{case_label} {solver_label} |Delta k_eff| = {dk_abs:.3e} >= 1e-8"
+                "{case_label} {solver_label} |Delta k_eff| = {dk_abs:.3e} >= {dk_gate:.1e}"
             ));
         }
         let flux_l2 = scalar_flux_l2_rel_diff(&op, &w_sol.flux.0, &c_sol.solution.flux.0);

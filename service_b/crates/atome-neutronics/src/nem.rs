@@ -9166,7 +9166,8 @@ impl TrigonalNemSolver {
             p.sweep_ns = p.sweep_ns.saturating_add(NemCycleTimings::elapsed_ns(t0));
             p.sweep_krylov_iters = p.sweep_krylov_iters.saturating_add(sweep_iters);
         }
-        let skip_cmfd = *outer_rel <= 2.0e-8 && *max_d_hat_residual <= 5.0e-7;
+        let skip_cmfd = *outer_rel <= 2.0e-8
+            && (*max_d_hat_residual <= self.config.d_hat_tol.max(5.0e-7) || dhat_frozen);
         let (k_cmfd, prolonged) = if skip_cmfd {
             (*k, false)
         } else {

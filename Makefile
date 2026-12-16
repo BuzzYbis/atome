@@ -201,7 +201,7 @@ endef
 	all service-a-setup service-a service-a-cli build release release-portable release-cuda \
 	fmt fmt-check clippy lint \
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify portable-check cuda-check check ci \
-	deplete-3d-bench transient-3d-bench spx-bench spx-ce-bench spx-ce-bench-gpu oecd-sfr-bench phenix-crw-bench \
+	deplete-3d-bench transient-3d-bench spx-bench spx-ce-bench spx-ce-bench-gpu accuracy-pass oecd-sfr-bench phenix-crw-bench \
 	m7a-scorecard m7b-bench m8a-bench m8c-bench m8c-g4-hero m9-bench uq-ensemble \
 	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos dump-oracle \
 	cuda-probe cuda-test-gpu cuda-verify-oracle m8b-bench m8c-bench-gpu m8c-g4-hero-gpu m9-bench-gpu uq-ensemble-gpu \
@@ -430,6 +430,13 @@ spx-ce-bench: core-map ## M10 CMP/C1D/Nominal Superphenix vs OpenMC CE scorecard
 		--presets "$(SPX_PRESETS)" --backend cpu $(PRECISION_ARGS) \
 		$(if $(EFFECTIVE_3D_BUNDLE),--bundle "$(EFFECTIVE_3D_BUNDLE)",) \
 		$(if $(ABS_OPENMC_DIR),--openmc-dir "$(ABS_OPENMC_DIR)",)
+
+accuracy-pass: core-map ## M10 Feat 1: NEM vs OpenMC CE on hom decks, k error split into data vs solver (OPENMC_DIR, BUNDLE, NEM_TOL, SPX_PRESETS)
+	@if [ -z "$(ABS_OPENMC_DIR)" ]; then echo "error: set OPENMC_DIR to the hom deck dir holding <preset>/statepoint.*.h5 (scripts/colab_openmc_ce.sh --mode hom)" >&2; exit 2; fi
+	$(CLI_RUN_AWAKE) accuracy-pass "$(ABS_OUT_DIR)/accuracy_pass" \
+		--openmc-dir "$(ABS_OPENMC_DIR)" --presets "$(SPX_PRESETS)" \
+		$(if $(filter precision basic,$(NEM_TOL)),--tol "$(NEM_TOL)",) \
+		$(if $(EFFECTIVE_3D_BUNDLE),--bundle "$(EFFECTIVE_3D_BUNDLE)",)
 
 oecd-sfr-bench: ## M7a OECD/NEA SFR 3-core burnup benchmark
 	$(CLI_RUN) oecd-sfr-bench "$(ABS_OUT_DIR)/oecd_sfr_bench" $(PRECISION_ARGS)

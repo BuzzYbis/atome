@@ -1025,6 +1025,105 @@ fn extract_openmc_tally_bins(
     Ok((n_real_u, means, stds))
 }
 
+/// Every score of one `OpenMC` tally: means and 1-sigma uncertainties laid out
+/// `[bin * n_scores + score]`, with filter bins in `OpenMC` order (first filter slowest).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenMcTally {
+    /// Number of active realizations scored into the tally.
+    pub n_realizations: u64,
+    /// Product of the tally's filter bin counts.
+    pub n_bins: usize,
+    /// Number of scores per bin.
+    pub n_scores: usize,
+    /// Mean per `(bin, score)` (`sum / n_realizations`).
+    pub means: Vec<f64>,
+    /// 1-sigma standard deviation of the mean per `(bin, score)`.
+    pub stds: Vec<f64>,
+}
+
+impl OpenMcTally {
+    /// Mean of `score` in filter bin `bin`.
+    #[must_use]
+    pub fn mean(&self, bin: usize, score: usize) -> f64 {
+        self.means[bin * self.n_scores + score]
+    }
+
+    /// 1-sigma uncertainty of `score` in filter bin `bin`.
+    #[must_use]
+    pub fn std(&self, bin: usize, score: usize) -> f64 {
+        self.stds[bin * self.n_scores + score]
+    }
+}
+
+/// Reads every score of tally `tally_id` from an `OpenMC` v18.2 (`0.15.x`) HDF5 statepoint, plus
+/// `k_combined`. Returns `Ok(None)` for the tally when the statepoint does not contain it.
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] if the file cannot be opened, `/k_combined` is invalid, or
+/// the tally datasets have malformed shapes or non-positive realizations.
+pub fn load_openmc_tally(
+    path: &Path,
+    tally_id: u32,
+) -> Result<(f64, f64, Option<OpenMcTally>), SolverErr> {
+    let h5 = Hdf5File::open_readonly(path)?;
+    let k_pair = h5.read_f64_shaped("/k_combined", &[2])?;
+    let (k_combined, k_std) = (k_pair[0], k_pair[1]);
+    if !k_combined.is_finite() || k_combined <= 0.0 || !k_std.is_finite() || k_std < 0.0 {
+        return Err(SolverErr::InvalidInput(format!(
+            "invalid OpenMC /k_combined values ({k_combined}, {k_std}) in '{}'",
+            path.display()
+        )));
+    }
+    let prefix = format!("/tallies/tally {tally_id}");
+    let results_path = format!("{prefix}/results");
+    let nreal_path = format!("{prefix}/n_realizations");
+    if !h5.exists(&results_path)? || !h5.exists(&nreal_path)? {
+        return Ok((k_combined, k_std, None));
+    }
+    let n_real_i = h5.read_i64_scalar(&nreal_path)?;
+    let n_real_u = u64::try_from(n_real_i)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            SolverErr::InvalidInput(format!(
+                "OpenMC tally {tally_id} has non-positive n_realizations ({n_real_i})"
+            ))
+        })?;
+    let n_real_f = atome_kernel::cast::u64_to_f64(n_real_u);
+    let (shape, raw) = h5.read_f64_vec(&results_path)?;
+    if shape.len() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] != 2 {
+        return Err(SolverErr::InvalidInput(format!(
+            "OpenMC tally {tally_id} results shape {shape:?} must be [n_bins > 0, n_scores > 0, 2]"
+        )));
+    }
+    let (n_bins, n_scores) = (shape[0], shape[1]);
+    let mut means = Vec::with_capacity(n_bins * n_scores);
+    let mut stds = Vec::with_capacity(n_bins * n_scores);
+    for &[sum, sum_sq] in raw.as_chunks::<2>().0 {
+        let mean = sum / n_real_f;
+        let std = if n_real_u > 1 {
+            let var = ((sum_sq / n_real_f) - mean.powi(2)).max(0.0)
+                / atome_kernel::cast::u64_to_f64(n_real_u - 1);
+            var.sqrt()
+        } else {
+            0.0
+        };
+        means.push(mean);
+        stds.push(std);
+    }
+    Ok((
+        k_combined,
+        k_std,
+        Some(OpenMcTally {
+            n_realizations: n_real_u,
+            n_bins,
+            n_scores,
+            means,
+            stds,
+        }),
+    ))
+}
+
 /// Reads an `OpenMC` v18.2 (`0.15.x`) HDF5 statepoint (`k_combined` and optional `tally_id`
 /// score-0 bin means and 1-sigma uncertainties).
 ///
@@ -1202,6 +1301,16 @@ mod tests {
         let absent_tally = load_openmc_core_statepoint(&path, 9).unwrap();
         assert_eq!(absent_tally.n_realizations, 0);
         assert!(absent_tally.bin_means.is_empty());
+
+        // Multi-score reader: every (bin, score) mean and std, absent tally -> None.
+        let (k, k_std, t) = load_openmc_tally(&path, 1).unwrap();
+        assert!((k - 1.00234).abs() < 1e-14 && (k_std - 0.00018).abs() < 1e-14);
+        let t = t.unwrap();
+        assert_eq!((t.n_realizations, t.n_bins, t.n_scores), (2, 2, 2));
+        assert!((t.mean(0, 0) - 3.0).abs() < 1e-14 && (t.std(0, 0) - 1.0).abs() < 1e-14);
+        assert!(t.mean(0, 1).abs() < 1e-14);
+        assert!((t.mean(1, 1) - 0.5).abs() < 1e-14 && (t.std(1, 1) - 0.5).abs() < 1e-14);
+        assert!(load_openmc_tally(&path, 9).unwrap().2.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

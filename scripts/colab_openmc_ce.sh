@@ -20,6 +20,8 @@ Options:
   --inactive <N>      OpenMC inactive batches (default: 200)
   --out-dir <dir>     Output staging directory (default: export/colab_m10_ce)
   --skip-openmc       Reuse existing statepoint.*.h5 files under <out-dir>/openmc/<preset>/
+  --nem-tol <tier>    Accuracy-pass NEM tier: precision | basic (default: precision)
+  --no-accuracy-pass  Skip the M10 Feat 1 accuracy pass (hom mode only; data vs solver split)
   --dry-run           Print planned commands without executing
   -h, --help          Show this help message
 EOF
@@ -38,6 +40,8 @@ INACTIVE="200"
 OUT_DIR=""
 SKIP_OPENMC=0
 DRY_RUN=0
+NEM_TOL="precision"
+ACCURACY_PASS=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -54,6 +58,8 @@ while [[ $# -gt 0 ]]; do
     --inactive) INACTIVE="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --skip-openmc) SKIP_OPENMC=1; shift ;;
+    --nem-tol) NEM_TOL="$2"; shift 2 ;;
+    --no-accuracy-pass) ACCURACY_PASS=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac
@@ -167,6 +173,20 @@ run_cmd "${ATOME_BIN}" spx-ce-bench "${CE_OUT_DIR}" \
   ${BACKEND_ARGS[@]+"${BACKEND_ARGS[@]}"} \
   ${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"}
 
+# M10 Feat 1 accuracy pass (hom decks only): Trigonal-Z NEM vs OpenMC CE, with the k error split
+# into data (bundle vs OpenMC-condensed 33G cross sections) and solver parts. Exit 3 = a Feat 1
+# gate failed; keep going so the results are still packed.
+ACC_RC=0
+if [[ "${ACCURACY_PASS}" -eq 1 && "${MODE}" == "hom" ]]; then
+  echo "[m10-ce] accuracy pass (NEM ${NEM_TOL})..."
+  run_cmd "${ATOME_BIN}" accuracy-pass "${OUT_DIR}/accuracy_pass" \
+    --openmc-dir "${OPENMC_DECK_DIR}" --presets "${PRESET_LIST}" \
+    --t-fuel "${T_FUEL}" --t-na "${T_NA}" --tol "${NEM_TOL}" \
+    ${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"} || ACC_RC=$?
+elif [[ "${ACCURACY_PASS}" -eq 1 ]]; then
+  echo "[m10-ce] accuracy pass skipped: it needs --mode hom decks"
+fi
+
 TAR_OUT="${ROOT_DIR}/export/atome_m10_ce_${MODE}.tar.gz"
 OUT_PARENT="$(dirname "${OUT_DIR}")"
 OUT_NAME="$(basename "${OUT_DIR}")"
@@ -182,5 +202,9 @@ else
     cp "${TAR_OUT}" "/content/$(basename "${TAR_OUT}")"
   fi
   echo "[m10-ce] COMPLETE: $(cat "${CE_OUT_DIR}/spx_ce_report.txt")"
+  if [[ -f "${OUT_DIR}/accuracy_pass/accuracy_report.txt" ]]; then
+    echo "[m10-ce] ACCURACY: $(cat "${OUT_DIR}/accuracy_pass/accuracy_report.txt")"
+  fi
   echo "[m10-ce] TAR READY: ${TAR_OUT}"
 fi
+exit "${ACC_RC}"

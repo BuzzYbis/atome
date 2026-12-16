@@ -888,7 +888,7 @@ Computed with the exact constants of `closures.rs:1-215, 1237-1378` (x = 0.02, p
 
 ---
 
-## Part V — Step 0 Physics Accuracy Gaps (Required for M10 Feat 1 Alongside Speed and Proofs)
+## Part V — Step 0 Physics Accuracy Gaps (Required for M10 Feat 1 — FIRST PRIORITY since 2026-12-16)
 
 Unchanged from v1 except for the gate note. **Physics accuracy now has to meet APOLLO3-level gates**: ≤ 32 pcm, not ±100 pcm (Executive Summary).
 
@@ -900,11 +900,36 @@ Unchanged from v1 except for the gate note. **Physics accuracy now has to meet A
 3. **Converged 600/200-batch OpenMC CE** (`--mode hom` and `--mode het`), Tier 1 escape-XS scaling (`f_fuel * Sigma_e` / N_pellet in `xs.rs::solve_sigma0_into`), and a Regime A Tier 2b nominal (1-lane Tier 2b GPU TH) †.
 4. **(new) Upscatter readiness.** Real JEFF-3.3 33G data may carry upscatter that the synthetic ECCO-33 data lacks. NEM currently repeats all 33 groups up to 300 times per sweep with `allow_upscatter`, and rejects upscatter with `allow_upscatter = false` (§2.2 #7).
 
+### Accuracy pass (first step of Phase G, ready to run)
+
+**Status on 2026-12-16** (latest stored comparison: G4 Colab, Dec 14, FVM SP3 Hex1, `hom_ce` cross sections, OpenMC 200 batches / 50 inactive, σ ≈ 18 pcm): k is −3,771 to −4,230 pcm off OpenMC against the ≤ 32 pcm gate, and MOX assembly power is off by 2.5–3.6% RMS (6.2–8.7% max). The NEM model (Tri(1) × 18) has never been compared to OpenMC. The `bundle_het` path gives k about 10,000 pcm away from `hom_ce` and has no reference at all.
+
+**One run gives the error budget.** `scripts/colab_openmc_ce.sh --mode hom --bundle <jeff33_bundle>` (600 / 200 batches by default, matching the Feat 1 reference spec) now:
+1. emits `hom` decks whose tallies 5–7 record, for all 11 materials, the 33-group reaction rates, the `P0`–`P3` nu-scatter matrix and the fission spectrum;
+2. runs OpenMC CE and the existing `spx-ce-bench`;
+3. runs `atome-cli accuracy-pass` (also `make accuracy-pass OPENMC_DIR=… BUNDLE=…`), which solves the M10 model (Trigonal-Z NEM, `Tri(1)` × 18, `precision` tier) twice per preset:
+   - with the bundle's 33-group cross sections → `k_bundle` (the production chain);
+   - with the same 33-group cross sections condensed from OpenMC's own CE flux in each region → `k_ce`.
+
+| Output | Meaning |
+|---|---|
+| `drho_data = ρ(k_bundle) − ρ(k_ce)` | Multigroup data error: library, self-shielding, condensation weighting (Part V #1) |
+| `drho_solver = ρ(k_ce) − ρ(k_openmc)` | Solver error: SP3 angular approximation, nodal spatial error, region-averaged spectra, flux-weighted transport correction |
+| `attribution.csv` | Exact telescoping split of the data error by reaction class (fission → scatter → total → transport) and by region |
+| `xs_diff_1g.csv`, `xs_diff_groups.csv` | Bundle vs CE cross sections per region and reaction, 1-group collapsed and per group, with the tally uncertainty |
+| `accuracy_summary.csv`, `accuracy_report.txt`, `<preset>/{bundle_xs,ce_xs}/` | Feat 1 PASS/FAIL (k ≤ 32 pcm; fissile assembly power mean ≤ 0.6%, RMS ≤ 1%, max ≤ 3%), reference quality (σ_k ≤ 10 pcm, ≥ 600 active), power maps |
+
+Exit code 3 means a Feat 1 gate failed. The round trip (bundle cross sections → synthetic tallies → condensation → substitution) reproduces every SP3 input to 1e-11 (unit test `bundle_xs_round_trip_through_hom_tallies_is_identity`), so a perfect library gives `drho_data = 0` exactly.
+
+**Decision rule after the run:** fix whichever of `drho_data` / `drho_solver` dominates. A dominant data error points to Part V #1 (1968G → 33G collapse, which needs Phase F) and the region/reaction rows of `attribution.csv`; a dominant solver error points to SP3/NEM (SPH, transport correction, then the `het` comparison). The `hom` decks compare like with like; the plant-realistic `het` model and the MOX recipe audit (Part V #2) follow.
+
 ---
 
 ## Part VI — Recommended Phases and Decisions
 
 ### Sequenced execution plan (decisions locked; starts on the owner's go-ahead)
+
+> **Order changed 2026-12-16 (owner decision): accuracy first.** No performance phase (B, C, D, E, and the speed parts of A) starts until Feat 1 passes. Order now: **0 → G** (starting with the accuracy pass in Part V, with **F** as G's enabler for the 1968G → 33G collapse) → then B, C, D, E. The table below keeps its original rows for reference.
 
 | Phase | Scope | Where it runs | Measurable payoff |
 |---|---|---|---|

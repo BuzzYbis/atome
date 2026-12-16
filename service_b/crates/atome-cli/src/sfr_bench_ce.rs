@@ -390,7 +390,7 @@ fn find_statepoint_in_dir(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-fn resolve_preset_statepoint(
+pub(crate) fn resolve_preset_statepoint(
     openmc_dir: Option<&Path>,
     preset: SpxCorePreset,
     single_preset: bool,
@@ -500,7 +500,7 @@ fn search_critical_scp_ins(
     Ok(("CRITICAL".to_string(), best.0, best.1))
 }
 
-fn write_power_comparison_outputs(
+pub(crate) fn write_power_comparison_outputs(
     out_dir: &Path,
     preset: SpxCorePreset,
     map: &CoreMap,

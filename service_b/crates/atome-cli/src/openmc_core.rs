@@ -748,6 +748,30 @@ fn build_settings_xml(opts: &OpenMcCoreOpts) -> String {
     )
 }
 
+/// Tally id of the per-material 33-group reaction rates (filters material x energy).
+pub(crate) const ACC_TALLY_RATES: u32 = 5;
+/// Tally id of the per-material `P0`-`P3` nu-scatter matrix (material x energy x energyout x legendre).
+pub(crate) const ACC_TALLY_NUSCATTER: u32 = 6;
+/// Tally id of the per-material fission emission spectrum (material x energyout, `nu-fission`).
+pub(crate) const ACC_TALLY_CHI: u32 = 7;
+/// Scores of [`ACC_TALLY_RATES`], in order.
+pub(crate) const ACC_RATE_SCORES: &str =
+    "flux total absorption fission nu-fission inverse-velocity";
+/// Homogenized material ids `1..=11` of the `hom` deck, in id order, by Atome region name.
+pub(crate) const HOM_MATERIAL_REGIONS: [&str; 11] = [
+    "ic_mox",
+    "oc_mox",
+    "rad_blanket",
+    "ax_blanket",
+    "scp_abs",
+    "scp_foll",
+    "sac_abs",
+    "dimep_dil",
+    "neutron_guide",
+    "steel_refl",
+    "na_plenum",
+];
+
 fn build_tallies_xml(
     n_assemblies: usize,
     energy_bounds_ev: &[f64],
@@ -775,8 +799,18 @@ fn build_tallies_xml(
         OpenMcCoreMode::Hom => "1 2",
         OpenMcCoreMode::Het => "21 22",
     };
+    // Accuracy-pass tallies (5-7) over every material: 33G reaction rates, the P0-P3 nu-scatter
+    // matrix and the fission emission spectrum, so `accuracy-pass` can condense OpenMC's own
+    // 33-group cross sections for each Atome region and split the k error into data and solver.
+    let all_mat_bins = match mode {
+        OpenMcCoreMode::Hom => "1 2 3 4 5 6 7 8 9 10 11",
+        OpenMcCoreMode::Het => "1 2 3 4 5 6 7 8 9 10 11 21 22 23 24 25 26",
+    };
+    let accuracy_tallies = format!(
+        "  <filter id=\"5\" type=\"material\">\n    <bins>{all_mat_bins}</bins>\n  </filter>\n  <filter id=\"6\" type=\"energyout\">\n    <bins>{eb_asc}</bins>\n  </filter>\n  <filter id=\"7\" type=\"legendre\">\n    <order>3</order>\n  </filter>\n  <tally id=\"{ACC_TALLY_RATES}\" name=\"mat_33g_rates\">\n    <filters>5 2</filters>\n    <scores>{ACC_RATE_SCORES}</scores>\n  </tally>\n  <tally id=\"{ACC_TALLY_NUSCATTER}\" name=\"mat_33g_nuscatter_p3\">\n    <filters>5 2 6 7</filters>\n    <scores>nu-scatter</scores>\n  </tally>\n  <tally id=\"{ACC_TALLY_CHI}\" name=\"mat_33g_chi\">\n    <filters>5 6</filters>\n    <scores>nu-fission</scores>\n  </tally>\n"
+    );
     Ok(format!(
-        "<?xml version=\"1.0\"?>\n<tallies>\n  <filter id=\"1\" type=\"universe\">\n    <bins>{bins_u}</bins>\n  </filter>\n  <filter id=\"2\" type=\"energy\">\n    <bins>{eb_asc}</bins>\n  </filter>\n  <filter id=\"3\" type=\"material\">\n    <bins>{mox_mat_bins}</bins>\n  </filter>\n  <filter id=\"4\" type=\"legendre\">\n    <order>1</order>\n  </filter>\n  <tally id=\"1\">\n    <filters>1</filters>\n    <scores>kappa-fission fission</scores>\n  </tally>\n  <tally id=\"2\">\n    <filters>2</filters>\n    <scores>flux fission</scores>\n  </tally>\n  <tally id=\"3\" name=\"mox_33g_mgxs\">\n    <filters>3 2</filters>\n    <scores>flux total fission absorption nu-fission scatter</scores>\n  </tally>\n  <tally id=\"4\" name=\"mox_33g_scatter_p1\">\n    <filters>3 2 4</filters>\n    <scores>scatter</scores>\n  </tally>\n</tallies>\n"
+        "<?xml version=\"1.0\"?>\n<tallies>\n  <filter id=\"1\" type=\"universe\">\n    <bins>{bins_u}</bins>\n  </filter>\n  <filter id=\"2\" type=\"energy\">\n    <bins>{eb_asc}</bins>\n  </filter>\n  <filter id=\"3\" type=\"material\">\n    <bins>{mox_mat_bins}</bins>\n  </filter>\n  <filter id=\"4\" type=\"legendre\">\n    <order>1</order>\n  </filter>\n  <tally id=\"1\">\n    <filters>1</filters>\n    <scores>kappa-fission fission</scores>\n  </tally>\n  <tally id=\"2\">\n    <filters>2</filters>\n    <scores>flux fission</scores>\n  </tally>\n  <tally id=\"3\" name=\"mox_33g_mgxs\">\n    <filters>3 2</filters>\n    <scores>flux total fission absorption nu-fission scatter</scores>\n  </tally>\n  <tally id=\"4\" name=\"mox_33g_scatter_p1\">\n    <filters>3 2 4</filters>\n    <scores>scatter</scores>\n  </tally>\n{accuracy_tallies}</tallies>\n"
     ))
 }
 
@@ -890,7 +924,7 @@ pub(crate) fn emit_openmc_core_decks(
 
 const EMIT_CORE_USAGE: &str = "usage: atome-cli emit-openmc-core <out_dir> [--preset cmp|c1d|nominal|all] [--mode hom|het] [--bundle <dir>] [--starter] [--t-fuel <K>] [--t-na <K>] [--scp-ins <F>] [--particles <N>] [--batches <N>] [--inactive <N>]";
 
-fn parse_presets_arg(raw: &str) -> Result<Vec<SpxCorePreset>, String> {
+pub(crate) fn parse_presets_arg(raw: &str) -> Result<Vec<SpxCorePreset>, String> {
     if raw.eq_ignore_ascii_case("all") {
         return Ok(vec![
             SpxCorePreset::Cmp,
@@ -1236,7 +1270,40 @@ mod tests {
             assert!(tallies.contains("name=\"mox_33g_mgxs\""));
             assert!(tallies.contains("name=\"mox_33g_scatter_p1\""));
             assert!(tallies.contains("type=\"legendre\""));
+            // Accuracy-pass tallies over every material.
+            for id in [ACC_TALLY_RATES, ACC_TALLY_NUSCATTER, ACC_TALLY_CHI] {
+                assert!(
+                    tallies.contains(&format!("<tally id=\"{id}\"")),
+                    "tally {id}"
+                );
+            }
+            assert!(tallies.contains(&format!("<scores>{ACC_RATE_SCORES}</scores>")));
+            assert!(tallies.contains("<filters>5 2 6 7</filters>"));
+            assert!(tallies.contains("<order>3</order>"));
+            assert!(tallies.contains("type=\"energyout\""));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hom_material_ids_match_accuracy_pass_region_order() {
+        // `accuracy-pass` maps tally material bin m to HOM_MATERIAL_REGIONS[m]: the hom deck must
+        // give material id m + 1 that region's name, and the material filter must list 1..=11.
+        let dir = std::env::temp_dir().join("atome_cli_openmc_hom_material_order_test");
+        let _ = fs::remove_dir_all(&dir);
+        let opts = OpenMcCoreOpts {
+            presets: vec![SpxCorePreset::Cmp],
+            mode: OpenMcCoreMode::Hom,
+            ..OpenMcCoreOpts::default()
+        };
+        let dirs = emit_openmc_core_decks(&dir, &opts).unwrap();
+        let mats = fs::read_to_string(dirs[0].join("materials.xml")).unwrap();
+        for (m, name) in HOM_MATERIAL_REGIONS.iter().enumerate() {
+            let tag = format!("<material id=\"{}\" name=\"{name}\"", m + 1);
+            assert!(mats.contains(&tag), "missing {tag}");
+        }
+        let tallies = fs::read_to_string(dirs[0].join("tallies.xml")).unwrap();
+        assert!(tallies.contains("<bins>1 2 3 4 5 6 7 8 9 10 11</bins>"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -53,6 +53,7 @@ use atome_viz::telemetry::{KineticsCsvRow, TelemetryRow, TelemetryWriter, write_
 use atome_viz::vtk::{CellFieldView, PvdSeriesWriter, UnstructuredMeshView, VtkCellType};
 use rayon::prelude::*;
 
+mod accuracy_pass;
 mod backend;
 #[cfg(feature = "cuda")]
 mod cuda_cli;
@@ -3425,6 +3426,7 @@ pub fn run() -> ExitCode {
             sfr_bench_suite::dispatch_m7a_command(cmd, &args)
         }
         "spx-ce-bench" => sfr_bench_ce::dispatch_spx_ce_bench(&args),
+        "accuracy-pass" => accuracy_pass::dispatch_accuracy_pass(&args),
         "deplete-3d-bench" => m10_cpu_drivers::dispatch_deplete_3d_bench(&args),
         "transient-3d-bench" => m10_cpu_drivers::dispatch_transient_3d_bench(&args),
         "m7b-bench" => dispatch_m7b_command(&args),
@@ -3443,7 +3445,7 @@ pub fn run() -> ExitCode {
         "report-assets-gpu" => dispatch_cuda_only_cmd("report-assets-gpu", &args),
         other => {
             eprintln!(
-                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | emit-openmc-core | spx-bench | spx-ce-bench | deplete-3d-bench | transient-3d-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | m9-bench | m9-replot | uq-ensemble | m8c-bench | m8c-g4-hero | m8c-replot | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
+                "unknown command '{other}' (expected: m0-m1-verify | inspect-bundle | verify-2g-kinf | viz-demo | solve-eigen-demo | deplete-demo | th-demo | transient-demo | kgh-bench | report-assets | profile | emit-core-map | emit-openmc-core | spx-bench | spx-ce-bench | accuracy-pass | deplete-3d-bench | transient-3d-bench | oecd-sfr-bench | phenix-crw-bench | m7a-scorecard | m7b-bench | m8a-bench | m9-bench | m9-replot | uq-ensemble | m8c-bench | m8c-g4-hero | m8c-replot | dump-oracle | cuda-probe | cuda-verify-oracle | m8b-bench | profile-gpu | report-assets-gpu)"
             );
             ExitCode::from(2)
         }
