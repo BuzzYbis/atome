@@ -167,11 +167,7 @@ run_cmd() {
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-if [[ -d "/content/drive/MyDrive" ]]; then
-  CACHE_BASE="${ATOME_CACHE_DIR:-/content/drive/MyDrive/atome_cache}"
-else
-  CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
-fi
+CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CACHE_BASE}/cargo_target}"
 export SCCACHE_DIR="${SCCACHE_DIR:-${CACHE_BASE}/sccache}"

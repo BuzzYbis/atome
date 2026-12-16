@@ -156,13 +156,8 @@ else
   ROOT_DIR="${ATOME_REPO_DIR:-/content/atome}"
 fi
 
-if [[ -d "/content/drive/MyDrive" ]]; then
-  CACHE_BASE="${ATOME_CACHE_DIR:-/content/drive/MyDrive/atome_cache}"
-  EXPORT_DEST="${ATOME_EXPORT_DIR:-/content/drive/MyDrive/atome_exports}"
-else
-  CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
-  EXPORT_DEST=""
-fi
+CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
+EXPORT_DEST="${ATOME_EXPORT_DIR:-}"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CACHE_BASE}/cargo_target}"
 export SCCACHE_DIR="${SCCACHE_DIR:-${CACHE_BASE}/sccache}"

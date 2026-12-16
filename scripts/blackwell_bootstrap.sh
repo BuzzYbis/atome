@@ -33,14 +33,7 @@ if [[ -z "${PINNED_TOOLCHAIN}" ]]; then
   exit 1
 fi
 
-CACHE_BASE="${ATOME_CACHE_DIR:-}"
-if [[ -z "${CACHE_BASE}" ]]; then
-  if [[ -d "/content/drive/MyDrive" ]]; then
-    CACHE_BASE="/content/drive/MyDrive/atome_cache"
-  else
-    CACHE_BASE="${HOME}/.cache/atome"
-  fi
-fi
+CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CACHE_BASE}/cargo_target}"
 export SCCACHE_DIR="${SCCACHE_DIR:-${CACHE_BASE}/sccache}"

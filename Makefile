@@ -197,7 +197,7 @@ define EXPORT_XCTRACE_PMU
 		--binary "$(PROF_BIN)" --top "$(TOP)" --lines
 endef
 
-.PHONY: help jeff jeff-dry-run cpu nem-bench gpu colab colab-dry-run \
+.PHONY: help jeff jeff-dry-run cpu nem-bench gpu colab colab-dry-run bench-1968 \
 	all service-a-setup service-a service-a-cli build release release-portable release-cuda \
 	fmt fmt-check clippy lint \
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify portable-check cuda-check check ci \
@@ -303,6 +303,15 @@ colab-dry-run: ## Preview the Colab runner without executing
 		$(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
 		$(if $(ABS_JEFF_BUNDLE),--jeff-bundle "$(ABS_JEFF_BUNDLE)",) \
 		$(COLAB_FLAGS)
+
+bench-1968: ## Run timing benchmark suite on a 1968G->33G JEFF-3.3 bundle (BUNDLE, BACKEND=auto|cpu|gpu, PRECISION, NEM_TOL, OPENMC_DIR, BENCH_FLAGS)
+	"$(ROOT_DIR)/scripts/bench_1968.sh" \
+		$(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
+		$(if $(BACKEND),--backend "$(BACKEND)",) \
+		$(if $(PRECISION),--precision "$(PRECISION)",) \
+		$(if $(NEM_TOL),--nem-tol "$(NEM_TOL)",) \
+		$(if $(OPENMC_DIR),--openmc-dir "$(OPENMC_DIR)",) \
+		$(BENCH_FLAGS)
 
 # ---------------------------------------------------------------------------
 ##@ Build, Lint & Format
