@@ -4,6 +4,7 @@
 #include <caml/fail.h>
 #include <caml/memory.h>
 #include <caml/mlvalues.h>
+#include <caml/threads.h>
 #include <hdf5.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -91,19 +92,10 @@ static int ensure_parent_groups(hid_t fid, const char *dset_path) {
   return 0;
 }
 
-static int write_dataset(
-    hid_t fid,
-    const char *path,
-    hid_t file_type,
-    hid_t mem_type,
-    value v_dims,
-    const void *data,
-    size_t ba_len
-) {
+static int extract_dims(value v_dims, int *out_ndims, hsize_t hdims[16], size_t *out_expected) {
   mlsize_t ndims_u = Wosize_val(v_dims);
   if (ndims_u > 16) return -1;
   int ndims = (int)ndims_u;
-  hsize_t hdims[16];
   size_t expected = 1;
   for (int i = 0; i < ndims; i++) {
     intnat d = Long_val(Field(v_dims, i));
@@ -117,7 +109,23 @@ static int write_dataset(
       expected *= (size_t)d;
     }
   }
-  if (expected != ba_len) return -1;
+  *out_ndims = ndims;
+  *out_expected = expected;
+  return 0;
+}
+
+static int write_dataset_c(
+    hid_t fid,
+    const char *path,
+    hid_t file_type,
+    hid_t mem_type,
+    int ndims,
+    const hsize_t hdims[16],
+    size_t expected,
+    const void *data,
+    size_t data_len
+) {
+  if (expected != data_len) return -1;
   if (ensure_parent_groups(fid, path) < 0) return -1;
 
   hid_t space = (ndims == 0) ? H5Screate(H5S_SCALAR) : H5Screate_simple(ndims, hdims, NULL);
@@ -136,6 +144,27 @@ static int write_dataset(
   H5Dclose(dset);
   H5Sclose(space);
   return (st < 0) ? -1 : 0;
+}
+
+static int write_dataset_unlocked(
+    hid_t fid,
+    const char *path_dup,
+    hid_t file_type,
+    hid_t mem_type,
+    int ndims,
+    const hsize_t hdims[16],
+    size_t expected,
+    const void *data,
+    size_t data_len
+) {
+  caml_release_runtime_system();
+  pthread_mutex_lock(&atome_h5_mutex);
+  silence_h5_errors_locked();
+  int rc = write_dataset_c(
+      fid, path_dup, file_type, mem_type, ndims, hdims, expected, data, data_len);
+  pthread_mutex_unlock(&atome_h5_mutex);
+  caml_acquire_runtime_system();
+  return rc;
 }
 
 static int path_exists_rec(hid_t fid, const char *path) {
@@ -212,11 +241,14 @@ CAMLprim value caml_atome_h5_read_f64_shaped(value v_fid, value v_path) {
   hssize_t npts = 0;
   double *tmp = NULL;
   const char *err_op = NULL;
+  char *path_dup = strdup(String_val(v_path));
+  if (!path_dup) fail_with_path("strdup (f64 read)", v_path);
+  hid_t fid = (hid_t)Int64_val(v_fid);
 
+  caml_release_runtime_system();
   pthread_mutex_lock(&atome_h5_mutex);
   silence_h5_errors_locked();
-  hid_t fid = (hid_t)Int64_val(v_fid);
-  hid_t dset = H5Dopen2(fid, String_val(v_path), H5P_DEFAULT);
+  hid_t dset = H5Dopen2(fid, path_dup, H5P_DEFAULT);
   if (dset < 0) {
     err_op = "H5Dopen2 (f64)";
   } else {
@@ -249,6 +281,8 @@ CAMLprim value caml_atome_h5_read_f64_shaped(value v_fid, value v_path) {
     H5Dclose(dset);
   }
   pthread_mutex_unlock(&atome_h5_mutex);
+  caml_acquire_runtime_system();
+  free(path_dup);
   if (err_op) fail_with_path(err_op, v_path);
 
   v_dims = (ndims == 0) ? Atom(0) : caml_alloc_tuple(ndims);
@@ -280,11 +314,14 @@ CAMLprim value caml_atome_h5_read_i64_flat(value v_fid, value v_path) {
   hssize_t npts = 0;
   int64_t *tmp = NULL;
   const char *err_op = NULL;
+  char *path_dup = strdup(String_val(v_path));
+  if (!path_dup) fail_with_path("strdup (i64 read)", v_path);
+  hid_t fid = (hid_t)Int64_val(v_fid);
 
+  caml_release_runtime_system();
   pthread_mutex_lock(&atome_h5_mutex);
   silence_h5_errors_locked();
-  hid_t fid = (hid_t)Int64_val(v_fid);
-  hid_t dset = H5Dopen2(fid, String_val(v_path), H5P_DEFAULT);
+  hid_t dset = H5Dopen2(fid, path_dup, H5P_DEFAULT);
   if (dset < 0) {
     err_op = "H5Dopen2 (i64)";
   } else {
@@ -310,6 +347,8 @@ CAMLprim value caml_atome_h5_read_i64_flat(value v_fid, value v_path) {
     H5Dclose(dset);
   }
   pthread_mutex_unlock(&atome_h5_mutex);
+  caml_acquire_runtime_system();
+  free(path_dup);
   if (err_op) fail_with_path(err_op, v_path);
 
   intnat ba_dims[1] = { (intnat)npts };
@@ -479,58 +518,139 @@ CAMLprim value caml_atome_h5_close(value v_fid) {
 
 CAMLprim value caml_atome_h5_write_f64(value v_fid, value v_path, value v_dims, value v_ba) {
   CAMLparam4(v_fid, v_path, v_dims, v_ba);
-  pthread_mutex_lock(&atome_h5_mutex);
-  silence_h5_errors_locked();
+  int ndims = 0;
+  hsize_t hdims[16];
+  size_t expected = 0;
+  if (extract_dims(v_dims, &ndims, hdims, &expected) < 0) {
+    fail_with_path("H5Dwrite (f64 dims)", v_path);
+  }
+  char *path_dup = strdup(String_val(v_path));
+  if (!path_dup) fail_with_path("strdup (f64)", v_path);
+  hid_t fid = (hid_t)Int64_val(v_fid);
   struct caml_ba_array *ba = Caml_ba_array_val(v_ba);
-  int rc = write_dataset(
-      (hid_t)Int64_val(v_fid), String_val(v_path), H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE,
-      v_dims, ba->data, (size_t)ba->dim[0]);
-  pthread_mutex_unlock(&atome_h5_mutex);
+  void *data = ba->data;
+  size_t len = (size_t)ba->dim[0];
+  int rc = write_dataset_unlocked(
+      fid, path_dup, H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, ndims, hdims, expected, data, len);
+  free(path_dup);
   if (rc < 0) fail_with_path("H5Dwrite (f64)", v_path);
+  CAMLreturn(Val_unit);
+}
+
+/* Write a flat OCaml [float array] directly to HDF5 without creating an intermediate
+   Bigarray, releasing the OCaml runtime lock across the HDF5 I/O call. */
+CAMLprim value caml_atome_h5_write_f64_array(value v_fid, value v_path, value v_dims, value v_arr) {
+  CAMLparam4(v_fid, v_path, v_dims, v_arr);
+  int ndims = 0;
+  hsize_t hdims[16];
+  size_t expected = 0;
+  if (extract_dims(v_dims, &ndims, hdims, &expected) < 0) {
+    fail_with_path("H5Dwrite (f64 array dims)", v_path);
+  }
+  size_t len = 0;
+  double *buf = NULL;
+  if (Wosize_val(v_arr) > 0) {
+    if (Tag_val(v_arr) == Double_array_tag) {
+      len = (size_t)(Wosize_val(v_arr) / Double_wosize);
+      if (len != expected) fail_with_path("H5Dwrite (f64 array len)", v_path);
+      buf = (double *)malloc(len * sizeof(double));
+      if (!buf) fail_with_path("malloc (f64 array)", v_path);
+      memcpy(buf, (const void *)v_arr, len * sizeof(double));
+    } else {
+      len = (size_t)Wosize_val(v_arr);
+      if (len != expected) fail_with_path("H5Dwrite (f64 array len)", v_path);
+      buf = (double *)malloc(len * sizeof(double));
+      if (!buf) fail_with_path("malloc (f64 array)", v_path);
+      for (size_t i = 0; i < len; i++) {
+        buf[i] = Double_val(Field(v_arr, (mlsize_t)i));
+      }
+    }
+  }
+  char *path_dup = strdup(String_val(v_path));
+  if (!path_dup) {
+    free(buf);
+    fail_with_path("strdup (f64 array)", v_path);
+  }
+  hid_t fid = (hid_t)Int64_val(v_fid);
+  int rc = write_dataset_unlocked(
+      fid, path_dup, H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, ndims, hdims, expected, buf, len);
+  free(path_dup);
+  free(buf);
+  if (rc < 0) fail_with_path("H5Dwrite (f64 array)", v_path);
   CAMLreturn(Val_unit);
 }
 
 CAMLprim value caml_atome_h5_write_u32(value v_fid, value v_path, value v_dims, value v_ba) {
   CAMLparam4(v_fid, v_path, v_dims, v_ba);
-  pthread_mutex_lock(&atome_h5_mutex);
-  silence_h5_errors_locked();
+  int ndims = 0;
+  hsize_t hdims[16];
+  size_t expected = 0;
+  if (extract_dims(v_dims, &ndims, hdims, &expected) < 0) {
+    fail_with_path("H5Dwrite (u32 dims)", v_path);
+  }
+  char *path_dup = strdup(String_val(v_path));
+  if (!path_dup) fail_with_path("strdup (u32)", v_path);
+  hid_t fid = (hid_t)Int64_val(v_fid);
   struct caml_ba_array *ba = Caml_ba_array_val(v_ba);
-  int rc = write_dataset(
-      (hid_t)Int64_val(v_fid), String_val(v_path), H5T_STD_U32LE, H5T_NATIVE_UINT32,
-      v_dims, ba->data, (size_t)ba->dim[0]);
-  pthread_mutex_unlock(&atome_h5_mutex);
+  void *data = ba->data;
+  size_t len = (size_t)ba->dim[0];
+  int rc = write_dataset_unlocked(
+      fid, path_dup, H5T_STD_U32LE, H5T_NATIVE_UINT32, ndims, hdims, expected, data, len);
+  free(path_dup);
   if (rc < 0) fail_with_path("H5Dwrite (u32)", v_path);
   CAMLreturn(Val_unit);
 }
 
 CAMLprim value caml_atome_h5_write_i32(value v_fid, value v_path, value v_dims, value v_ba) {
   CAMLparam4(v_fid, v_path, v_dims, v_ba);
-  pthread_mutex_lock(&atome_h5_mutex);
-  silence_h5_errors_locked();
+  int ndims = 0;
+  hsize_t hdims[16];
+  size_t expected = 0;
+  if (extract_dims(v_dims, &ndims, hdims, &expected) < 0) {
+    fail_with_path("H5Dwrite (i32 dims)", v_path);
+  }
+  char *path_dup = strdup(String_val(v_path));
+  if (!path_dup) fail_with_path("strdup (i32)", v_path);
+  hid_t fid = (hid_t)Int64_val(v_fid);
   struct caml_ba_array *ba = Caml_ba_array_val(v_ba);
-  int rc = write_dataset(
-      (hid_t)Int64_val(v_fid), String_val(v_path), H5T_STD_I32LE, H5T_NATIVE_INT32,
-      v_dims, ba->data, (size_t)ba->dim[0]);
-  pthread_mutex_unlock(&atome_h5_mutex);
+  void *data = ba->data;
+  size_t len = (size_t)ba->dim[0];
+  int rc = write_dataset_unlocked(
+      fid, path_dup, H5T_STD_I32LE, H5T_NATIVE_INT32, ndims, hdims, expected, data, len);
+  free(path_dup);
   if (rc < 0) fail_with_path("H5Dwrite (i32)", v_path);
   CAMLreturn(Val_unit);
 }
 
 CAMLprim value caml_atome_h5_write_u8(value v_fid, value v_path, value v_dims, value v_ba) {
   CAMLparam4(v_fid, v_path, v_dims, v_ba);
-  pthread_mutex_lock(&atome_h5_mutex);
-  silence_h5_errors_locked();
+  int ndims = 0;
+  hsize_t hdims[16];
+  size_t expected = 0;
+  if (extract_dims(v_dims, &ndims, hdims, &expected) < 0) {
+    fail_with_path("H5Dwrite (u8 dims)", v_path);
+  }
+  char *path_dup = strdup(String_val(v_path));
+  if (!path_dup) fail_with_path("strdup (u8)", v_path);
+  hid_t fid = (hid_t)Int64_val(v_fid);
   struct caml_ba_array *ba = Caml_ba_array_val(v_ba);
-  int rc = write_dataset(
-      (hid_t)Int64_val(v_fid), String_val(v_path), H5T_STD_U8LE, H5T_NATIVE_UINT8,
-      v_dims, ba->data, (size_t)ba->dim[0]);
-  pthread_mutex_unlock(&atome_h5_mutex);
+  void *data = ba->data;
+  size_t len = (size_t)ba->dim[0];
+  int rc = write_dataset_unlocked(
+      fid, path_dup, H5T_STD_U8LE, H5T_NATIVE_UINT8, ndims, hdims, expected, data, len);
+  free(path_dup);
   if (rc < 0) fail_with_path("H5Dwrite (u8)", v_path);
   CAMLreturn(Val_unit);
 }
 
 CAMLprim value caml_atome_h5_write_strings(value v_fid, value v_path, value v_dims, value v_strs) {
   CAMLparam4(v_fid, v_path, v_dims, v_strs);
+  int ndims = 0;
+  hsize_t hdims[16];
+  size_t expected = 0;
+  if (extract_dims(v_dims, &ndims, hdims, &expected) < 0) {
+    fail_with_path("H5Dwrite (str dims)", v_path);
+  }
   mlsize_t n = Wosize_val(v_strs);
   size_t max_len = 1;
   for (mlsize_t i = 0; i < n; i++) {
@@ -547,19 +667,27 @@ CAMLprim value caml_atome_h5_write_strings(value v_fid, value v_path, value v_di
     size_t l = caml_string_length(Field(v_strs, i));
     memcpy(buf + ((size_t)i * max_len), s, l);
   }
+  char *path_dup = strdup(String_val(v_path));
+  if (!path_dup) {
+    free(buf);
+    fail_with_path("strdup (write_strings)", v_path);
+  }
+  hid_t fid = (hid_t)Int64_val(v_fid);
 
+  caml_release_runtime_system();
   pthread_mutex_lock(&atome_h5_mutex);
   silence_h5_errors_locked();
-  hid_t fid = (hid_t)Int64_val(v_fid);
   int rc = -1;
   hid_t str_type = H5Tcopy(H5T_C_S1);
   if (str_type >= 0) {
     if (H5Tset_size(str_type, max_len) >= 0 && H5Tset_strpad(str_type, H5T_STR_NULLTERM) >= 0) {
-      rc = write_dataset(fid, String_val(v_path), str_type, str_type, v_dims, buf, (size_t)n);
+      rc = write_dataset_c(fid, path_dup, str_type, str_type, ndims, hdims, expected, buf, (size_t)n);
     }
     H5Tclose(str_type);
   }
   pthread_mutex_unlock(&atome_h5_mutex);
+  caml_acquire_runtime_system();
+  free(path_dup);
   free(buf);
   if (rc < 0) fail_with_path("H5Dwrite (str)", v_path);
   CAMLreturn(Val_unit);

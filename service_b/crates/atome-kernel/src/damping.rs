@@ -98,32 +98,26 @@ mod tests {
         }
         assert_eq!(level, 0);
     }
-}
 
-#[cfg(kani)]
-mod kani_proofs {
-    use super::{
-        DAMPING_MAX_LEVEL, damping_accepts_convergence, damping_level_next, damping_omega,
-    };
-
-    /// For every admissible level and spike flag, the level ladder stays admissible and its
-    /// `omega` equals the floating-point rule it replaces (bitwise), and acceptance coincides
-    /// with `omega == 1`.
-    #[kani::proof]
+    #[test]
     #[allow(clippy::float_cmp, reason = "exact powers of two are compared bitwise")]
-    fn check_damping_ladder_matches_float_rule() {
-        let level: u8 = kani::any();
-        kani::assume(level <= DAMPING_MAX_LEVEL);
-        let spike: bool = kani::any();
-        let w = damping_omega(level);
-        let next = damping_level_next(level, spike);
-        let w_rule = if spike {
-            (w * 0.5).max(0.125)
-        } else {
-            (w * 2.0).min(1.0)
-        };
-        assert!(next <= DAMPING_MAX_LEVEL);
-        assert!(damping_omega(next).to_bits() == w_rule.to_bits());
-        assert!(damping_accepts_convergence(next) == (damping_omega(next) == 1.0));
+    fn damping_ladder_exhaustive_matches_float_rule() {
+        for level in 0..=DAMPING_MAX_LEVEL {
+            for spike in [false, true] {
+                let w = damping_omega(level);
+                let next = damping_level_next(level, spike);
+                let w_rule = if spike {
+                    (w * 0.5).max(0.125)
+                } else {
+                    (w * 2.0).min(1.0)
+                };
+                assert!(next <= DAMPING_MAX_LEVEL);
+                assert_eq!(damping_omega(next).to_bits(), w_rule.to_bits());
+                assert_eq!(
+                    damping_accepts_convergence(next),
+                    damping_omega(next) == 1.0
+                );
+            }
+        }
     }
 }

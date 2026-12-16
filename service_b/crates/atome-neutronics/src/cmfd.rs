@@ -3105,7 +3105,11 @@ fn assemble_coarse_group_within_into(
         // `C31`: beyond `|d_hat| <= tau` switch to the current-consistent upwind pair so the coarse
         // operator stays an M-matrix (the floor-guarded clamp keeps its own band).
         let (tau_c, d_hat) = if phi_i < safe_phi_floor || phi_j < safe_phi_floor {
-            (tau_raw, raw_d_hat.clamp(-0.95 * tau_raw, 0.95 * tau_raw))
+            (
+                tau_raw,
+                atome_kernel::nodal::nodal_d_hat_clamp_f64(raw_d_hat, tau_raw, 0.95)
+                    .unwrap_or_else(|_| raw_d_hat.clamp(-0.95 * tau_raw, 0.95 * tau_raw)),
+            )
         } else {
             consistent_face_coupling_f64(tau_raw, raw_d_hat, aj, phi_i, phi_j)
         };
@@ -3421,12 +3425,17 @@ fn prolong_multiplicative(
         for i in 0..nc {
             let old_v = phi_c_old[off + i];
             let new_v = phi_c_new[off + i] * scale;
-            let raw_ratio = if old_v > cfg.flux_floor && new_v > 0.0 && new_v.is_finite() {
-                (new_v / old_v).clamp(cfg.min_prolong_ratio, cfg.max_prolong_ratio)
+            let ratio = if old_v > cfg.flux_floor && new_v > 0.0 && new_v.is_finite() {
+                atome_kernel::nodal::cmfd_prolong_damped_f64(
+                    new_v / old_v,
+                    omega,
+                    cfg.min_prolong_ratio,
+                    cfg.max_prolong_ratio,
+                )
+                .unwrap_or(1.0)
             } else {
                 1.0
             };
-            let ratio = 1.0 + omega * (raw_ratio - 1.0);
             for g in gs..ge {
                 let g_off = g * dof_g;
                 match op.mode {

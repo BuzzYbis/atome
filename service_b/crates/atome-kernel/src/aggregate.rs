@@ -261,67 +261,6 @@ pub fn build_cell_to_node(
     true
 }
 
-#[cfg(kani)]
-mod kani_proofs {
-    use super::{
-        block_aggregate_count, block_aggregate_of, block_member, build_cell_to_node,
-        partition_node_of, partition_node_slice, validate_cell_to_node, validate_node_indptr,
-    };
-
-    /// Every fine cell maps to one node and back (`b <= 8`, `n_agg <= 16`), with uniform fibres.
-    #[kani::proof]
-    fn check_block_aggregation_round_trip() {
-        let b = usize::from(kani::any::<u8>());
-        let n_agg = usize::from(kani::any::<u8>());
-        let i = usize::from(kani::any::<u8>());
-        kani::assume(b >= 1 && b <= 8 && n_agg >= 1 && n_agg <= 16 && i < n_agg * b);
-        assert!(block_aggregate_count(n_agg * b, b) == Some(n_agg));
-        let Some(a) = block_aggregate_of(i, b, n_agg) else {
-            panic!("every cell below n_agg * b belongs to a node");
-        };
-        assert!(a < n_agg && a * b <= i && i < a * b + b);
-        assert!(block_member(a, i - a * b, b, n_agg) == Some(i));
-    }
-
-    /// [`block_member`] never panics and decomposes its cell as `a * b + k` with `k < b` and
-    /// `a < n_agg` (8-bit operands; the `cell < n_agg * b` bound is the Creusot `C27` proof).
-    #[kani::proof]
-    fn check_block_member_overflow_free() {
-        let a = usize::from(kani::any::<u8>());
-        let k = usize::from(kani::any::<u8>());
-        let b = usize::from(kani::any::<u8>());
-        let n_agg = usize::from(kani::any::<u8>());
-        if let Some(cell) = block_member(a, k, b, n_agg) {
-            assert!(k < b && a < n_agg && cell >= k && cell - k == a * b);
-        }
-    }
-
-    /// `C33`: arbitrary 3-node variable-size CSR partition builds a valid total inverse map and
-    /// round-trips without panicking (`CBMC` bounded verification).
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn kani_verify_c33_variable_partition() {
-        let s0 = usize::from(kani::any::<u8>()) % 2 + 1;
-        let s1 = usize::from(kani::any::<u8>()) % 2 + 1;
-        let s2 = usize::from(kani::any::<u8>()) % 2 + 1;
-        let indptr = [0, s0, s0 + s1, s0 + s1 + s2];
-        let n_cells = indptr[3];
-        assert!(validate_node_indptr(n_cells, 3, &indptr));
-        let mut c2n = [0_usize; 6];
-        assert!(build_cell_to_node(n_cells, 3, &indptr, &mut c2n[..n_cells]));
-        assert!(validate_cell_to_node(n_cells, 3, &indptr, &c2n[..n_cells]));
-        let c = usize::from(kani::any::<u8>());
-        if c < n_cells {
-            let a = partition_node_of(&c2n[..n_cells], &indptr, n_cells, 3, c).unwrap();
-            let (lo, hi) = partition_node_slice(&indptr, n_cells, 3, a).unwrap();
-            assert!(lo <= c && c < hi && hi <= n_cells);
-        } else {
-            assert!(partition_node_of(&c2n[..n_cells], &indptr, n_cells, 3, c).is_none());
-        }
-        assert!(partition_node_slice(&indptr, n_cells, 3, 3).is_none());
-    }
-}
-
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::*;

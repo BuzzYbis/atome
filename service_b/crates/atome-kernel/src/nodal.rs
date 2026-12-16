@@ -487,50 +487,12 @@ pub fn cmfd_prolong_damped_f64(
     Ok(ratio)
 }
 
-/// Domain-checked bilinear forward-adjoint rod-cusping blending fraction
-/// `(eta * w_rod) / (eta * w_rod + (1 - eta) * w_unrod)` for `eta in [0, 1]` and
-/// `w_rod, w_unrod > 0`, guaranteed finite and in `[0, 1]`.
-///
-/// # Errors
-/// Returns [`SolverErr::InvalidInput`] on non-finite or out-of-domain inputs, or
-/// [`SolverErr::NonConverged`] if intermediate products overflow/underflow to a non-positive denominator.
-#[cfg(not(creusot))]
-pub fn bilinear_rod_frac_f64(eta: f64, w_rod: f64, w_unrod: f64) -> Result<f64, SolverErr> {
-    if !eta.is_finite()
-        || !(0.0..=1.0).contains(&eta)
-        || !w_rod.is_finite()
-        || w_rod <= 0.0
-        || !w_unrod.is_finite()
-        || w_unrod <= 0.0
-    {
-        return Err(nodal_invalid(|| {
-            format!(
-                "invalid bilinear rod-frac inputs (eta={eta}, w_rod={w_rod}, w_unrod={w_unrod})"
-            )
-        }));
-    }
-    let num = eta * w_rod;
-    let den = num + (1.0 - eta) * w_unrod;
-    if !num.is_finite() || !den.is_finite() || den <= 0.0 {
-        return Err(nodal_nonconv(|| {
-            format!("bilinear rod-frac denominator underflow/overflow (num={num}, den={den})")
-        }));
-    }
-    let raw = num / den;
-    if !raw.is_finite() {
-        return Err(nodal_nonconv(|| {
-            format!("non-finite bilinear rod-frac ratio={raw}")
-        }));
-    }
-    Ok(raw.clamp(0.0, 1.0))
-}
-
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::{
-        CUSPARSE_I32_MAX, PRISM_MAX_CELLS, bilinear_rod_frac_f64, checked_i32_index_bound,
-        cmfd_prolong_damped_f64, nodal_d_hat_clamp_f64, prism_face_decode, prism_face_slot,
-        rod_tip_axial_layer, tri_in_hex_neighbor, validate_coarse_group_map,
+        CUSPARSE_I32_MAX, PRISM_MAX_CELLS, checked_i32_index_bound, cmfd_prolong_damped_f64,
+        nodal_d_hat_clamp_f64, prism_face_decode, prism_face_slot, rod_tip_axial_layer,
+        tri_in_hex_neighbor, validate_coarse_group_map,
     };
 
     #[test]
@@ -640,13 +602,5 @@ mod tests {
         assert!((0.1..=10.0).contains(&r));
         assert!(cmfd_prolong_damped_f64(0.0, 0.5, 0.1, 10.0).is_err());
         assert!(cmfd_prolong_damped_f64(1.0, 0.0, 0.1, 10.0).is_err());
-
-        let f0 = bilinear_rod_frac_f64(0.0, 2.0, 3.0).unwrap();
-        let f1 = bilinear_rod_frac_f64(1.0, 2.0, 3.0).unwrap();
-        let fm = bilinear_rod_frac_f64(0.5, 2.0, 3.0).unwrap();
-        assert_eq!(f0.to_bits(), 0.0_f64.to_bits());
-        assert_eq!(f1.to_bits(), 1.0_f64.to_bits());
-        assert!((fm - 0.4).abs() < 1.0e-15);
-        assert!(bilinear_rod_frac_f64(1.1, 2.0, 3.0).is_err());
     }
 }

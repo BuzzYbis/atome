@@ -2,8 +2,6 @@
 //! within the `<= 300 MiB` VRAM cap (`<= 2,048` burnup zones per launch).
 
 use atome_data::SolverErr;
-#[cfg(feature = "cuda")]
-use cudarc::driver::PushKernelArg as _;
 
 /// Maximum per-chunk complex matrix workspace allowed on GPU (`300 MiB`).
 pub const MAX_CRAM_WORKSPACE_BYTES: usize = 300 * 1024 * 1024;
@@ -231,38 +229,28 @@ impl<'a> GpuCram16Engine<'a> {
 
         let block_x = 128_u32;
         let grid_x = crate::kernels::checked_grid_1d(count, block_x)?;
-        let cfg = cudarc::driver::LaunchConfig {
-            grid_dim: (grid_x, 1, 1),
-            block_dim: (block_x, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        #[allow(
-            unsafe_code,
-            reason = "bounded cudarc FFI launch over C29-checked grid and disjoint zone slabs"
-        )]
-        unsafe {
-            cudarc::driver::PushKernelArg::arg(
-                stream
-                    .launch_builder(&self.lib.cram16_batched_ipf_f64)
-                    .arg(&count_i32)
-                    .arg(&n_rows_i32)
-                    .arg(&nnz_i32)
-                    .arg(d_row_ptr)
-                    .arg(d_col_idx)
-                    .arg(&d_vals)
-                    .arg(&d_dt)
-                    .arg(&m_sub_i32)
-                    .arg(&clamp_i32)
-                    .arg(&d_init)
-                    .arg(&mut d_out)
-                    .arg(d_work_re)
-                    .arg(d_work_im)
-                    .arg(d_rhs_re),
-                d_rhs_im,
-            )
-            .launch(cfg)
-            .map_err(|e| SolverErr::InvalidInput(format!("cram launch: {e:?}")))?;
-        }
+        let mat_stride = n_rows * n_rows;
+        crate::launch::CheckedLaunch::new(
+            stream,
+            &self.lib.cram16_batched_ipf_f64,
+            "cram16_batched_ipf_f64",
+        )?
+        .int(&count_i32)
+        .int(&n_rows_i32)
+        .int(&nnz_i32)
+        .src_i32(d_row_ptr, n_rows + 1)
+        .src_i32(d_col_idx, nnz)
+        .src_f64(&d_vals, count * nnz)
+        .src_f64(&d_dt, count)
+        .int(&m_sub_i32)
+        .int(&clamp_i32)
+        .src_f64(&d_init, count * n_rows)
+        .dst_f64(&mut d_out, count * n_rows)
+        .dst_f64(d_work_re, count * mat_stride)
+        .dst_f64(d_work_im, count * mat_stride)
+        .dst_f64(d_rhs_re, count * n_rows)
+        .dst_f64(d_rhs_im, count * n_rows)
+        .launch(grid_x, block_x)?;
         let out_flat = stream
             .clone_dtoh(&d_out)
             .map_err(|e| SolverErr::InvalidInput(format!("cram dtoh out: {e:?}")))?;
@@ -360,40 +348,30 @@ impl<'a> GpuCram16Engine<'a> {
             1_i32,
         );
         let clamp_i32 = 1_i32;
-        let cfg = cudarc::driver::LaunchConfig {
-            grid_dim: (crate::kernels::checked_grid_1d(count, 128)?, 1, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let grid_x = crate::kernels::checked_grid_1d(count, 128)?;
         let ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
             for _ in 0..chunks {
-                #[allow(
-                    unsafe_code,
-                    reason = "benchmarking batched CRAM-16 IPF kernel over preallocated <=300 MiB device buffers"
-                )]
-                unsafe {
-                    cudarc::driver::PushKernelArg::arg(
-                        stream
-                            .launch_builder(&self.lib.cram16_batched_ipf_f64)
-                            .arg(&count_i32)
-                            .arg(&n_rows_i32)
-                            .arg(&nnz_i32)
-                            .arg(&d_rp)
-                            .arg(&d_ci)
-                            .arg(&d_vals)
-                            .arg(&d_dt)
-                            .arg(&m_sub_i32)
-                            .arg(&clamp_i32)
-                            .arg(&d_init)
-                            .arg(&mut d_out)
-                            .arg(&mut d_work_re)
-                            .arg(&mut d_work_im)
-                            .arg(&mut d_rhs_re),
-                        &mut d_rhs_im,
-                    )
-                    .launch(cfg)
-                    .map_err(|e| SolverErr::InvalidInput(format!("bench cram launch: {e:?}")))?;
-                }
+                crate::launch::CheckedLaunch::new(
+                    &stream,
+                    &self.lib.cram16_batched_ipf_f64,
+                    "cram16_batched_ipf_f64",
+                )?
+                .int(&count_i32)
+                .int(&n_rows_i32)
+                .int(&nnz_i32)
+                .src_i32(&d_rp, n_rows + 1)
+                .src_i32(&d_ci, nnz)
+                .src_f64(&d_vals, count * nnz)
+                .src_f64(&d_dt, count)
+                .int(&m_sub_i32)
+                .int(&clamp_i32)
+                .src_f64(&d_init, count * n_rows)
+                .dst_f64(&mut d_out, count * n_rows)
+                .dst_f64(&mut d_work_re, count * mat_stride)
+                .dst_f64(&mut d_work_im, count * mat_stride)
+                .dst_f64(&mut d_rhs_re, count * n_rows)
+                .dst_f64(&mut d_rhs_im, count * n_rows)
+                .launch(grid_x, 128)?;
             }
             Ok(())
         })?;

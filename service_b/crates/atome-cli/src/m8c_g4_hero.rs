@@ -32,6 +32,8 @@ use atome_th::{
     steady_energy_balance_rel_error,
 };
 use atome_uq::{BatchSolver, Design, Parameter, Scheme, UqError, run_ensemble};
+#[cfg(feature = "cuda")]
+use rayon::prelude::*;
 
 use crate::backend::ComputeBackend;
 use crate::m8c_steady::{
@@ -1055,17 +1057,13 @@ fn pack_tier2b_chunk_inputs(
 #[cfg(feature = "cuda")]
 fn apply_tier2b_group_feedback(
     meta: &Tier2bGroupMeta,
-    out: &atome_cuda::GpuSubchannelBatchOut,
+    out: &atome_cuda::GpuSubchannelBatchSummaryOut,
     th: &mut ThField,
     local_core_offset: usize,
     nz: usize,
 ) -> Result<(f64, f64, f64, f64), String> {
     let eos = SodiumFinkLeibowitz;
     let n_sa_core = meta.sa_indices.len();
-    let n_sub = meta.spec.graph.n_sub;
-    let n_pins = meta.spec.graph.n_pins;
-    let area_tot: f64 = meta.spec.graph.area_m2.iter().sum();
-    let inv_pins = 1.0_f64 / usize_to_f64(n_pins);
     let mut tf_peak = 0.0_f64;
     let mut tci_peak = 0.0_f64;
     let mut tna_out_max = 0.0_f64;
@@ -1073,36 +1071,28 @@ fn apply_tier2b_group_feedback(
 
     for (local_sa_idx, &sa_idx) in meta.sa_indices.iter().enumerate() {
         let sa_slot = local_core_offset * n_sa_core + local_sa_idx;
+        let base = sa_slot * nz;
         for iz in 0..nz {
-            let mut t_na_sum = 0.0_f64;
+            let slot = base + iz;
+            let t_na_avg = out.t_na_avg_k[slot];
+            let t_na_max = out.t_na_max_k[slot];
             let t_sat = eos
                 .saturation_temp(th.p_na[sa_idx * nz + iz])
                 .map_err(|e| format!("t_sat: {e:?}"))?
                 .get();
-            for sc in 0..n_sub {
-                let idx = (sa_slot * n_sub + sc) * nz + iz;
-                let t = out.t_na_sub_k[idx];
-                t_na_sum += meta.spec.graph.area_m2[sc] * t;
-                min_boil_margin = min_boil_margin.min(t_sat - t);
-                if iz + 1 == nz {
-                    tna_out_max = tna_out_max.max(t);
-                }
+            min_boil_margin = min_boil_margin.min(t_sat - t_na_max);
+            if iz + 1 == nz {
+                tna_out_max = tna_out_max.max(t_na_max);
             }
-            let t_na_avg = t_na_sum / area_tot;
             let rho_na_avg = eos
                 .density(Kelvin::new(t_na_avg), th.p_na[sa_idx * nz + iz])
                 .map_err(|e| format!("rho_na tier2b: {e:?}"))?;
-            let mut t_eff_sum = 0.0_f64;
-            for p in 0..n_pins {
-                let p_idx = (sa_slot * n_pins + p) * nz + iz;
-                t_eff_sum += out.t_fuel_avg_pin_k[p_idx];
-                tf_peak = tf_peak.max(out.t_fuel_max_pin_k[p_idx]);
-                tci_peak = tci_peak.max(out.t_clad_in_pin_k[p_idx]);
-            }
+            tf_peak = tf_peak.max(out.t_fuel_max_k[slot]);
+            tci_peak = tci_peak.max(out.t_clad_in_max_k[slot]);
             let node = sa_idx * nz + iz;
             th.t_na[node] = Kelvin::new(t_na_avg);
             th.rho_na[node] = rho_na_avg;
-            th.t_eff[node] = Kelvin::new(t_eff_sum * inv_pins);
+            th.t_eff[node] = Kelvin::new(out.t_fuel_avg_k[slot]);
         }
     }
     Ok((tf_peak, tci_peak, tna_out_max, min_boil_margin))
@@ -1111,14 +1101,14 @@ fn apply_tier2b_group_feedback(
 #[cfg(feature = "cuda")]
 #[allow(
     clippy::too_many_arguments,
-    reason = "merges MOX and RB Tier 2b GPU subchannel outputs into ThField and SpxBepuOut"
+    reason = "merges MOX and RB Tier 2b GPU subchannel summaries into ThField and SpxBepuOut"
 )]
 fn merge_tier2b_chunk_outputs(
     core: &G4HeroCore,
     mox_meta: &Tier2bGroupMeta,
     rb_meta: &Tier2bGroupMeta,
-    mox_out: &atome_cuda::GpuSubchannelBatchOut,
-    rb_out: &atome_cuda::GpuSubchannelBatchOut,
+    mox_out: &atome_cuda::GpuSubchannelBatchSummaryOut,
+    rb_out: &atome_cuda::GpuSubchannelBatchSummaryOut,
     mox_pk_pin: &[f64],
     rb_pk_pin: &[f64],
     th_next: &mut [ThField],
@@ -1185,14 +1175,21 @@ fn solve_batch_th_tier2b_gpu(
 ) -> Result<(Vec<ThField>, Vec<SpxBepuOut>, usize), String> {
     let b_len = bundles.len();
     let nz = core.mesh.nz();
-    let mut th_next = Vec::with_capacity(b_len);
-    for l in 0..b_len {
-        th_next.push(
+    // Fluid-only Tier 1 solves flow split, channel pressures, and bypass coolant temperatures
+    // without running redundant Tier 1 radial fuel-pin TDMAs on MOX/RB assemblies; parallelized
+    // across replicas for Regime A throughput.
+    let mut th_next: Vec<ThField> = (0..b_len)
+        .into_par_iter()
+        .map(|l| {
             th_models[l]
-                .solve_steady_with_guess(&powers[l].p_nodes_w, &core.bc, Some(&prev_th[l]))
-                .map_err(|e| format!("tier1 mdot solve: {e:?}"))?,
-        );
-    }
+                .solve_steady_fluid_only_with_guess(
+                    &powers[l].p_nodes_w,
+                    &core.bc,
+                    Some(&prev_th[l]),
+                )
+                .map_err(|e| format!("tier1 mdot solve: {e:?}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let (mox_meta, rb_meta) = build_tier2b_specs(core)?;
     let th_chunk_cores = auto_size_th_chunk_cores(
         ctx,
@@ -1230,7 +1227,7 @@ fn solve_batch_th_tier2b_gpu(
             chunk_start..chunk_end,
         );
         let mox_out = sub
-            .solve_homogeneous_batch_steady_scaled(
+            .solve_homogeneous_batch_steady_scaled_summary(
                 &mox_meta.spec,
                 &mox_in.pwr,
                 &mox_in.mdot,
@@ -1253,7 +1250,7 @@ fn solve_batch_th_tier2b_gpu(
             chunk_start..chunk_end,
         );
         let rb_out = sub
-            .solve_homogeneous_batch_steady_scaled(
+            .solve_homogeneous_batch_steady_scaled_summary(
                 &rb_meta.spec,
                 &rb_in.pwr,
                 &rb_in.mdot,
@@ -1868,6 +1865,52 @@ fn check_strict_g4_pre(opts: &G4HeroOpts, backend: &ComputeBackend) -> Result<f6
     Ok(0.0)
 }
 
+/// Solves a 1-lane coupled Tier 2b GPU nominal for Regime A (fixes Catch #3 nominal mismatch
+/// and directly benchmarks Feat 4 row 2: full-core coupled Tier 2b steady-state solve).
+fn solve_regime_a_tier2b_nominal(
+    core: &G4HeroCore,
+    backend: &mut ComputeBackend,
+) -> Result<SpxBepuOut, String> {
+    let t_nom2b = Instant::now();
+    let mut nom_solver = G4HeroBatchSolver {
+        core,
+        backend,
+        edits: vec![Vec::new()],
+        closures: vec![ClosureScales::default()],
+        lanes: 1,
+        parity: false,
+        failed: Vec::new(),
+        vram: VramTracker::default(),
+        th_chunk_cores: 1,
+        picard_iters_total: 0,
+        neutronics_s: 0.0,
+        th_s: 0.0,
+        parity_abs_dk: None,
+    };
+    let nom_rows = nom_solver.solve_batch_impl(0, 1)?;
+    let nom_wall = t_nom2b.elapsed().as_secs_f64();
+    let r = &nom_rows[0];
+    let nom2b = SpxBepuOut {
+        k_hot: r[0],
+        t_fuel_peak_k: r[1],
+        t_clad_inner_peak_k: r[2],
+        t_na_out_max_k: r[3],
+        min_boil_margin_k: r[4],
+        peak_pin_w: r[5],
+        melt_margin_k: r[6],
+    };
+    println!(
+        "[m8c_g4_hero] Regime A coupled Tier 2b nominal (Feat 4 row 2): k_hot={:.6} T_fuel,peak={:.1} K wall={:.2}s (neut={:.2}s, th={:.2}s, peak_vram={:.2} GiB)",
+        nom2b.k_hot,
+        nom2b.t_fuel_peak_k,
+        nom_wall,
+        nom_solver.neutronics_s,
+        nom_solver.th_s,
+        nom_solver.vram.peak_gib(),
+    );
+    Ok(nom2b)
+}
+
 fn run_single_regime(
     out_dir: &Path,
     opts: &G4HeroOpts,
@@ -1932,7 +1975,12 @@ fn run_single_regime(
             solver.parity_abs_dk,
         )
     };
-    write_steady_outputs(out_dir, opts.seed, &run, &core.nominal_out, &failed_list)?;
+    let nominal_out = if regime == G4HeroRegime::RegimeA && backend.is_cuda() {
+        solve_regime_a_tier2b_nominal(&core, backend)?
+    } else {
+        core.nominal_out
+    };
+    write_steady_outputs(out_dir, opts.seed, &run, &nominal_out, &failed_list)?;
     if let Some((kb, kr, dk)) = parity {
         write_parity_csv(out_dir, regime, kb, kr, dk)?;
     }
@@ -1975,7 +2023,7 @@ fn run_single_regime(
             .summary("k_hot")
             .map_or(f64::NAN, |s| s.moments.std * 1.0e5),
         t_fuel_upper_k: run.summary("t_fuel_peak_k").and_then(|s| s.wilks.upper),
-        nominal: core.nominal_out,
+        nominal: nominal_out,
     };
     write_g4_hero_outputs(out_dir, &summary, &opts.backend, opts.strict_g4)?;
     Ok(summary)

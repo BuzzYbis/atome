@@ -23,18 +23,16 @@ use crate::krylov::dot;
 /// operators stay serial and bitwise identical to the natural-order `ILU(0)`.
 const PAR_ROWS: usize = 32_768;
 /// Minimum vector length before the `BiCGSTAB` vector updates run in parallel chunks.
-const PAR_VEC: usize = 65_536;
+const PAR_VEC: usize = 16_384;
 /// Upper bound on parallel chunks per vector kernel (fixed-size partial-sum buffers).
 const MAX_CHUNKS: usize = 8;
+/// Fixed parallel slab count independent of thread count (`docs/FP_DETERMINISM.md`).
+const FIXED_SLABS: usize = 4;
 
-/// Number of parallel slabs used for an `n`-row coarse operator on this host (`1` below
-/// [`PAR_ROWS`], otherwise half the worker threads clamped to `2..=4`, matching the fine `IC(0)`).
+/// Number of parallel slabs used for an `n`-row coarse operator (`1` below [`PAR_ROWS`],
+/// otherwise [`FIXED_SLABS`], independent of `rayon::current_num_threads()`).
 fn host_slab_count(n: usize) -> usize {
-    if n < PAR_ROWS {
-        1
-    } else {
-        (rayon::current_num_threads() / 2).clamp(2, 4)
-    }
+    if n < PAR_ROWS { 1 } else { FIXED_SLABS }
 }
 
 /// Borrowed sorted CSR sparsity pattern with the diagonal entry slot of every row.
@@ -334,13 +332,13 @@ pub(crate) fn apply_ilu0_slabs(
         .for_each(|(s, (zc, rc))| sweep_slab(s * plan.chunk, pat, plan, lu, inv_diag, rc, zc));
 }
 
-/// Fixed chunk length of the parallel vector kernels for an `n`-vector (`n` when serial).
+/// Fixed chunk length of the parallel vector kernels for an `n`-vector (`n` when serial),
+/// depending on `n` only for thread-invariant reductions (`docs/FP_DETERMINISM.md`).
 fn vec_chunk(n: usize) -> usize {
     if n < PAR_VEC {
         return n.max(1);
     }
-    let slabs = (rayon::current_num_threads() / 2).clamp(2, 4);
-    ((n / 4).div_ceil(slabs) * 4).max(4096)
+    ((n / 4).div_ceil(FIXED_SLABS) * 4).max(4096)
 }
 
 /// Sums `f(chunk_index, start, len)` over fixed chunks in chunk order (deterministic for a given

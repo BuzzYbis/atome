@@ -4,7 +4,9 @@
 use std::sync::OnceLock;
 
 use atome_data::{JPerKg, Kelvin, Pascal, SolverErr};
-use atome_kernel::closures::{na_cp_f64, na_k_f64, na_mu_f64, na_psat_mpa_f64, na_rho_f64};
+use atome_kernel::closures::{
+    na_cp_f64, na_cp_in_domain_f64, na_k_f64, na_mu_f64, na_psat_mpa_f64, na_rho_f64,
+};
 
 use crate::CoolantEos;
 
@@ -139,7 +141,8 @@ impl CoolantEos for SodiumFinkLeibowitz {
             } else {
                 hi = t;
             }
-            let cp = na_cp_f64(t)?;
+            // Loop invariant: `lo <= t <= hi` and `[lo, hi] subseteq [371.0, 1644.0]` (finite).
+            let cp = na_cp_in_domain_f64(t);
             let dt = f / cp;
             let t_newton = t - dt;
             if f.abs() <= 1.0e-14 * h_val.abs().max(1.0)

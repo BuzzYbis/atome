@@ -17,8 +17,12 @@ pub(crate) const PAR_CELL_THRESHOLD: usize = 8_192;
 const PAR_VEC_THRESHOLD: usize = 65_536;
 const MAX_PAR_SLABS: usize = 8;
 
+/// Fixed parallel slab count independent of `rayon::current_num_threads()` so IC(0) and
+/// parallel reduction trees are strictly thread-invariant (`docs/FP_DETERMINISM.md`).
+const FIXED_PAR_SLABS: usize = 4;
+
 fn parallel_slab_count() -> usize {
-    (rayon::current_num_threads() / 2).clamp(2, 4)
+    FIXED_PAR_SLABS
 }
 
 /// Computes `y = A * x` on flat 2-component unknowns `[phi0_hat_0, phi2_0, ...]`, parallelizing

@@ -162,8 +162,15 @@ let run () =
          "usage: atome_service_a sph-from-openmc <ref.h5> <tally_id> <hom.h5> \
           <reg1,reg2> <v1,v2> <G> <out.json>\n";
        exit 2)
-  | [ _; "sph-vw-from-openmc"; ref_h5; tally_id_s; hom_h5; regs_csv; n_groups_s; out_json ]
-    ->
+  | [ _
+    ; "sph-vw-from-openmc"
+    ; ref_h5
+    ; tally_id_s
+    ; hom_h5
+    ; regs_csv
+    ; n_groups_s
+    ; out_json
+    ] ->
     (match int_of_string_opt tally_id_s, int_of_string_opt n_groups_s with
      | Some tally_id, Some n_groups ->
        let region_ids = parse_csv_strings regs_csv in
@@ -184,8 +191,7 @@ let run () =
            | Error msg ->
              Printf.eprintf "sph-vw write error: %s\n" msg;
              exit 1
-           | Ok () ->
-             Printf.printf "wrote volume-weighted SPH factors to %s\n" out_json))
+           | Ok () -> Printf.printf "wrote volume-weighted SPH factors to %s\n" out_json))
      | _ ->
        Printf.eprintf
          "usage: atome_service_a sph-vw-from-openmc <ref.h5> <tally_id> <hom.h5> \
@@ -207,6 +213,23 @@ let run () =
        Printf.printf "wrote NJOY2016 deck to %s\n" out_file
      | _ ->
        Printf.eprintf "usage: atome_service_a emit-njoy-deck <za> <mat> <out_file>\n";
+       exit 2)
+  | [ _; "emit-njoy-ecco1968-deck"; za_s; mat_s; out_file ] ->
+    (match int_of_string_opt za_s, int_of_string_opt mat_s with
+     | Some za, Some mat ->
+       let deck =
+         External_decks.emit_njoy2016_ecco1968_deck
+           ~za
+           ~mat
+           ~library_name:"JEFF-3.3"
+           ~temp_grid_k:jeff33_temp_grid_k
+           ~sigma0_grid_b:jeff33_sigma0_grid_b
+       in
+       Writer.write_file_string out_file deck;
+       Printf.printf "wrote NJOY2016 ECCO-1968 deck to %s\n" out_file
+     | _ ->
+       Printf.eprintf
+         "usage: atome_service_a emit-njoy-ecco1968-deck <za> <mat> <out_file>\n";
        exit 2)
   | [ _; "emit-njoy-errorr-deck"; za_s; mat_s; out_file ] ->
     emit_errorr_deck za_s mat_s out_file "33,31,35"
@@ -271,9 +294,9 @@ let run () =
        <dir> | emit-synthetic-b10 <dir> | emit-synthetic-spx-v15 <dir> | build-from-endf \
        <cfg.json> <dir> | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> \
        <out.json> | sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> | \
-       pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | \
-       emit-njoy-deck <za> <mat> <file> | emit-njoy-errorr-deck <za> <mat> <file> \
-       [33,31,35] | inspect-errorr <tape> | emit-openmc-supercell <dir> | \
-       emit-openmc-tier1-decks <dir>>\n";
+       pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | emit-njoy-deck \
+       <za> <mat> <file> | emit-njoy-errorr-deck <za> <mat> <file> [33,31,35] | \
+       inspect-errorr <tape> | emit-openmc-supercell <dir> | emit-openmc-tier1-decks \
+       <dir>>\n";
     exit 2
 ;;

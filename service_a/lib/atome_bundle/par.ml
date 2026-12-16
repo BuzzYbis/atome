@@ -54,3 +54,10 @@ let map_with_main
         results
     , c )
 ;;
+
+let map
+  : ('a : value mod contended portable) 'b.
+  ?domains:int -> ('a -> 'b) @ portable -> 'a iarray -> ('b, exn) result array
+  =
+  fun ?domains f xs -> fst (map_with_main ?domains f xs ~main:(fun () -> ()))
+;;

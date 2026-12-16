@@ -185,6 +185,70 @@ pub fn lane_mask(active: &[bool]) -> Option<Vec<i32>> {
     Some(out)
 }
 
+/// Number of per-lane vector/scatter pointer tables in [`batched_vec_slot_min_len`] (`C36`).
+pub const VEC_TABLE_SLOTS: usize = 14;
+/// Number of per-lane group-matrix pointer tables in [`batched_mat_slot_min_len`] (`C36`).
+pub const MAT_TABLE_SLOTS: usize = 2;
+
+/// Minimum required device buffer element count for slot `slot` of the lane-batched vector
+/// pointer table (`C36`, `atome-cuda/src/sp3_gpu/resident/batched.rs`), or `None` if `slot` is
+/// invalid or the extent overflows `usize`.
+///
+/// Slot layout:
+/// - `0..6` (`T_P`, `T_AP`, `T_X`, `T_R`, `T_Z`, `T_B`): `2 * n_cells`
+/// - `6..8` (`T_RHS`, `T_XALL`): `2 * n_cells * n_groups`
+/// - `8` (`T_PHI0`): `n_cells * n_groups`
+/// - `9..11` (`T_VOL`, `T_MATID`): `n_cells`
+/// - `11..14` (`T_INDPTR`, `T_OTHER`, `T_MATVALS`): `1` (scatter table length checked separately)
+#[ensures(match result {
+    Some(need) => slot@ < VEC_TABLE_SLOTS@ && n_cells@ > 0 && n_groups@ > 0
+        && (slot@ < 6 ==> need@ == 2 * n_cells@)
+        && (slot@ == 6 || slot@ == 7 ==> need@ == 2 * n_cells@ * n_groups@)
+        && (slot@ == 8 ==> need@ == n_cells@ * n_groups@)
+        && (slot@ == 9 || slot@ == 10 ==> need@ == n_cells@)
+        && (slot@ >= 11 ==> need@ == 1),
+    None => true,
+})]
+#[must_use]
+pub fn batched_vec_slot_min_len(slot: usize, n_cells: usize, n_groups: usize) -> Option<usize> {
+    if slot >= VEC_TABLE_SLOTS || n_cells == 0 || n_groups == 0 {
+        return None;
+    }
+    if slot < 6 {
+        n_cells.checked_mul(2)
+    } else if slot < 8 {
+        let ndof = n_cells.checked_mul(2)?;
+        ndof.checked_mul(n_groups)
+    } else if slot == 8 {
+        n_cells.checked_mul(n_groups)
+    } else if slot < 11 {
+        Some(n_cells)
+    } else {
+        Some(1)
+    }
+}
+
+/// Minimum required device buffer element count for slot `slot` of the lane-batched matrix
+/// pointer table (`C36`: slot `0` = `2x2` BSR values `4 * nnz_blocks`, slot `1` = `f32` diagonal
+/// inverse `4 * n_cells`), or `None` on invalid slot, zero extent, or `usize` overflow.
+#[ensures(match result {
+    Some(need) => slot@ < MAT_TABLE_SLOTS@ && n_cells@ > 0 && nnz_blocks@ > 0
+        && (slot@ == 0 ==> need@ == 4 * nnz_blocks@)
+        && (slot@ == 1 ==> need@ == 4 * n_cells@),
+    None => true,
+})]
+#[must_use]
+pub fn batched_mat_slot_min_len(slot: usize, n_cells: usize, nnz_blocks: usize) -> Option<usize> {
+    if slot >= MAT_TABLE_SLOTS || n_cells == 0 || nnz_blocks == 0 {
+        return None;
+    }
+    if slot == 0 {
+        nnz_blocks.checked_mul(4)
+    } else {
+        n_cells.checked_mul(4)
+    }
+}
+
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::*;
@@ -227,5 +291,28 @@ mod tests {
         assert_eq!(table_slot(5, 6, 5, 0), None);
         assert_eq!(lane_mask(&[true, false, true]), Some(std::vec![1, 0, 1]));
         assert_eq!(lane_mask(&[false; MAX_BATCH + 1]), None);
+    }
+
+    #[test]
+    fn c36_batched_slot_extents_match_kernel_bounds() {
+        let (nc, ng, nnz) = (1_000_usize, 33_usize, 5_800_usize);
+        for s in 0..6 {
+            assert_eq!(batched_vec_slot_min_len(s, nc, ng), Some(2 * nc));
+        }
+        assert_eq!(batched_vec_slot_min_len(6, nc, ng), Some(2 * nc * ng));
+        assert_eq!(batched_vec_slot_min_len(7, nc, ng), Some(2 * nc * ng));
+        assert_eq!(batched_vec_slot_min_len(8, nc, ng), Some(nc * ng));
+        assert_eq!(batched_vec_slot_min_len(9, nc, ng), Some(nc));
+        assert_eq!(batched_vec_slot_min_len(10, nc, ng), Some(nc));
+        for s in 11..VEC_TABLE_SLOTS {
+            assert_eq!(batched_vec_slot_min_len(s, nc, ng), Some(1));
+        }
+        assert_eq!(batched_vec_slot_min_len(VEC_TABLE_SLOTS, nc, ng), None);
+        assert_eq!(batched_vec_slot_min_len(0, 0, ng), None);
+        assert_eq!(batched_vec_slot_min_len(6, usize::MAX, 2), None);
+        assert_eq!(batched_mat_slot_min_len(0, nc, nnz), Some(4 * nnz));
+        assert_eq!(batched_mat_slot_min_len(1, nc, nnz), Some(4 * nc));
+        assert_eq!(batched_mat_slot_min_len(MAT_TABLE_SLOTS, nc, nnz), None);
+        assert_eq!(batched_mat_slot_min_len(0, nc, 0), None);
     }
 }

@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_pchip_hermite_shape_preserving_real": {
+        "prover": "z3",
+        "time": 0.006
+      }
+    }
+  }
+}

@@ -8,25 +8,25 @@ type yield_table =
   ; yields : float array (** flat [N_E * K_y] *)
   }
 
-let parse_cards ~target_mt (cards : Endf_record.card array)
-  : (yield_table list, string) result
-  =
-  let n = Array.length cards in
-  let mat_liso = Endf_record.collect_mat_liso cards in
+let parse_tape ~target_mt (tape : Endf_record.tape) : (yield_table list, string) result =
+  let n = Endf_record.tape_length tape in
+  let mat_liso = Endf_record.collect_mat_liso_tape tape in
   let rec loop i acc =
     if i >= n
     then Ok (List.rev acc)
     else (
-      let c = cards.(i) in
-      if c.mf = 8 && c.mt = target_mt
+      let mf = tape.mf.(i) in
+      let mt = tape.mt.(i) in
+      if mf = 8 && mt = target_mt
       then (
-        match Endf_record.parse_cont c with
+        let mat = tape.mat.(i) in
+        match Endf_record.parse_cont_tape tape i with
         | Error _ as e -> e
         | Ok head ->
           let za = int_of_float (Float.round head.c1) in
           let le_plus_1 = head.l1 in
           let liso =
-            match Hashtbl.find_opt mat_liso c.mat with
+            match Hashtbl.find_opt mat_liso mat with
             | Some m -> m
             | None -> 0
           in
@@ -40,7 +40,7 @@ let parse_cards ~target_mt (cards : Endf_record.card array)
                 if e_idx >= le_plus_1
                 then Ok (List.rev lists_acc, cursor)
                 else (
-                  match Endf_record.read_list cards cursor with
+                  match Endf_record.read_list_tape tape cursor with
                   | Error _ as e -> e
                   | Ok (lr, next_c) -> read_energies (e_idx + 1) next_c (lr :: lists_acc))
               in
@@ -147,9 +147,9 @@ let parse_cards ~target_mt (cards : Endf_record.card array)
                     let rec skip_section j =
                       if j >= n
                       then j
-                      else if cards.(j).mat = c.mat
-                              && cards.(j).mf = 8
-                              && cards.(j).mt = target_mt
+                      else if tape.mat.(j) = mat
+                              && tape.mf.(j) = 8
+                              && tape.mt.(j) = target_mt
                       then skip_section (j + 1)
                       else j
                     in
@@ -159,10 +159,16 @@ let parse_cards ~target_mt (cards : Endf_record.card array)
   loop 0 []
 ;;
 
+let parse_cards ~target_mt (cards : Endf_record.card array)
+  : (yield_table list, string) result
+  =
+  parse_tape ~target_mt (Endf_record.tape_of_cards cards)
+;;
+
 let parse_string ~target_mt s =
-  match Endf_record.read_cards s with
+  match Endf_record.read_tape s with
   | Error _ as e -> e
-  | Ok cards -> parse_cards ~target_mt cards
+  | Ok tape -> parse_tape ~target_mt tape
 ;;
 
 let parse_file ~target_mt path =

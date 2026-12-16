@@ -146,3 +146,55 @@ impl Div for C64 {
         }
     }
 }
+
+/// Precomputed Smith complex-division parameters `(r, denom)` for a fixed divisor `c + i d`.
+/// Reproduces `C64::div` bit for bit while hoisting the branch and two pivot operations out of
+/// inner elimination and back-substitution loops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmithDiv {
+    r: f64,
+    denom: f64,
+    re_dom: bool,
+}
+
+impl SmithDiv {
+    /// Precomputes Smith division factors for divisor `rhs`.
+    #[inline]
+    #[must_use]
+    pub fn from_divisor(rhs: C64) -> Self {
+        let (c, d) = (rhs.re, rhs.im);
+        if c.abs() >= d.abs() {
+            let r = d / c;
+            Self {
+                r,
+                denom: c + d * r,
+                re_dom: true,
+            }
+        } else {
+            let r = c / d;
+            Self {
+                r,
+                denom: c * r + d,
+                re_dom: false,
+            }
+        }
+    }
+
+    /// Evaluates `num / rhs` bit-identically to [`C64::div`].
+    #[inline]
+    #[must_use]
+    pub fn div_num(self, num: C64) -> C64 {
+        let (a, b) = (num.re, num.im);
+        if self.re_dom {
+            C64 {
+                re: (a + b * self.r) / self.denom,
+                im: (b - a * self.r) / self.denom,
+            }
+        } else {
+            C64 {
+                re: (a * self.r + b) / self.denom,
+                im: (b * self.r - a) / self.denom,
+            }
+        }
+    }
+}

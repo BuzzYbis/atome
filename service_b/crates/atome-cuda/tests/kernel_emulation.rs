@@ -1564,6 +1564,7 @@ fn emulation_covers_every_resident_kernel() {
         "coarse_axpy_f64",
         "coarse_bicg_xr_f64",
         "coarse_bicg_p_f64",
+        "coarse_bicgstab_1block_f64",
     ];
     let resident: Vec<&str> = KERNEL_SIGS
         .iter()
@@ -2462,4 +2463,155 @@ fn emulate_var_partition_cmfd_bit_exact() {
     )
     .unwrap();
     check_captured(emu, "m9_var_part_adj", &op, &cap_adj.borrow());
+}
+
+#[test]
+fn emulated_coarse_bicgstab_1block_matches_host_bitwise() {
+    use CoarseSlot::{P, Phi, PhiT, Q, R, R0, Rhs, S, T, V, Y, Z};
+
+    let Some(emu) = emulator() else {
+        return;
+    };
+
+    for (case, &n) in [17_usize, 600].iter().enumerate() {
+        let (ptr, idx, val, diag, df, phi) = synthetic(n, 101 + u64::try_from(case).unwrap());
+        let sys = CoarseSystem {
+            n,
+            indptr: &ptr,
+            indices: &idx,
+            values: &val,
+            diag: &diag,
+            diag_f: &df,
+            phi_init: &phi,
+        };
+        let mut host = HostCoarseLinAlg::new();
+        host.load(&sys).unwrap();
+        let inv_ks = 0.85_f64;
+        let tol_lin = 1.0e-12_f64;
+        let max_iter = 200_usize;
+        host.apply_f(Phi, Q).unwrap();
+        host.scale_copy(1.0 - inv_ks, Q, Rhs).unwrap();
+        let mut b_vec = vec![0.0_f64; n];
+        let mut x0_vec = vec![0.0_f64; n];
+        host.read(Rhs, &mut b_vec).unwrap();
+        host.read(Phi, &mut x0_vec).unwrap();
+
+        // Exact primitive HostCoarseLinAlg BiCGSTAB reference (mirrors coarse_iter.rs::bicgstab).
+        let [bb, _, _] = host.dot3(Rhs, Rhs).unwrap();
+        let b_norm = bb.sqrt();
+        let abs_tol = tol_lin * b_norm;
+        let breakdown = 1.0e-30 * (b_norm * b_norm).max(1.0e-300);
+        host.scale_copy(1.0, Phi, PhiT).unwrap();
+        host.spmv(inv_ks, PhiT, V).unwrap();
+        host.axpby(1.0, Rhs, -1.0, V, R).unwrap();
+        let [rr, _, _] = host.dot3(R, R).unwrap();
+        let mut host_iters = 0_usize;
+        if rr.sqrt() > abs_tol {
+            host.scale_copy(1.0, R, R0).unwrap();
+            host.scale_copy(1.0, R, P).unwrap();
+            let mut rho = rr;
+            for iter in 0..max_iter {
+                host.jacobi(inv_ks, P, Y).unwrap();
+                host.spmv(inv_ks, Y, V).unwrap();
+                let [_, rv, _] = host.dot3(V, R0).unwrap();
+                assert!(rv.abs() > breakdown && rv.is_finite());
+                let alpha = rho / rv;
+                host.axpby(1.0, R, -alpha, V, S).unwrap();
+                host.jacobi(inv_ks, S, Z).unwrap();
+                host.spmv(inv_ks, Z, T).unwrap();
+                let [tt, ts, ss] = host.dot3(T, S).unwrap();
+                if ss.sqrt() <= abs_tol {
+                    host.axpy(alpha, Y, PhiT).unwrap();
+                    host_iters = iter + 1;
+                    break;
+                }
+                let omega = ts / tt;
+                host.bicg_xr(alpha, omega).unwrap();
+                let [rr_new, rho_new, _] = host.dot3(R, R0).unwrap();
+                if rr_new.sqrt() <= abs_tol {
+                    host_iters = iter + 1;
+                    break;
+                }
+                let beta = (rho_new / rho) * (alpha / omega);
+                host.bicg_p(beta, omega).unwrap();
+                rho = rho_new;
+            }
+        }
+        assert!(
+            host_iters > 0,
+            "n={n} test case should run >=1 BiCGSTAB iteration"
+        );
+        let mut host_x = vec![0.0_f64; n];
+        let mut host_r = vec![0.0_f64; n];
+        host.read(PhiT, &mut host_x).unwrap();
+        host.read(R, &mut host_r).unwrap();
+
+        // Single-CTA persistent coarse_bicgstab_1block_f64 under C++20 -ffp-contract=off.
+        let ptr_i: Vec<i32> = ptr.iter().map(|&v| i32::try_from(v).unwrap()).collect();
+        let idx_i: Vec<i32> = idx.iter().map(|&v| i32::try_from(v).unwrap()).collect();
+        let mut sc = Script::new(&format!("coarse_bicg_direct_n{n}"));
+        let b_ptr = sc.i32s(emu, &ptr_i);
+        let b_idx = sc.i32s(emu, &idx_i);
+        let b_val = sc.f64s(emu, &val);
+        let b_diag = sc.f64s(emu, &diag);
+        let b_df = sc.f64s(emu, &df);
+        let bb_buf = sc.f64s(emu, &b_vec);
+        let bx0_buf = sc.f64s(emu, &x0_vec);
+        let phit = sc.zeros(n);
+        let r = sc.zeros(n);
+        let r0 = sc.zeros(n);
+        let p = sc.zeros(n);
+        let y = sc.zeros(n);
+        let v = sc.zeros(n);
+        let s = sc.zeros(n);
+        let z = sc.zeros(n);
+        let t = sc.zeros(n);
+        let status = sc.i32s(emu, &[0, 0]);
+        let rg = coarse_reduce_grid(n);
+        sc.launch(
+            "coarse_bicgstab_1block_f64",
+            1,
+            256,
+            &[
+                Arg::I(i32_of(n)),
+                Arg::I(i32_of(rg)),
+                Arg::D(inv_ks),
+                Arg::D(tol_lin),
+                Arg::I(i32_of(max_iter)),
+                Arg::B(b_ptr),
+                Arg::B(b_idx),
+                Arg::B(b_val),
+                Arg::B(b_diag),
+                Arg::B(b_df),
+                Arg::B(bb_buf),
+                Arg::B(bx0_buf),
+                Arg::B(phit),
+                Arg::B(r),
+                Arg::B(r0),
+                Arg::B(p),
+                Arg::B(y),
+                Arg::B(v),
+                Arg::B(s),
+                Arg::B(z),
+                Arg::B(t),
+                Arg::B(status),
+            ],
+        );
+        sc.dump(emu, "phit", phit);
+        sc.dump(emu, "r", r);
+        let out = sc.run(emu);
+        assert_bits(
+            &format!("n={n} coarse_bicgstab_1block phi_t"),
+            &out["phit"][..n],
+            &host_x,
+        );
+        assert_bits(
+            &format!("n={n} coarse_bicgstab_1block r"),
+            &out["r"][..n],
+            &host_r,
+        );
+        eprintln!(
+            "[emu] coarse_bicgstab_1block_f64 n={n} (vblocks={rg}, iters={host_iters}): BIT-EXACT vs HostCoarseLinAlg"
+        );
+    }
 }

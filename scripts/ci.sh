@@ -16,16 +16,16 @@ echo "==> (b) Service A (OxCaml / Dune build, tests, format)"
 (
   cd "$REPO_ROOT/service_a"
   if [ -d "$REPO_ROOT/service_a/_opam" ] && command -v opam >/dev/null 2>&1; then
-    opam exec --switch="$REPO_ROOT/service_a" -- dune build
-    opam exec --switch="$REPO_ROOT/service_a" -- dune runtest
+    opam exec --switch="$REPO_ROOT/service_a" -- dune build --profile release
+    opam exec --switch="$REPO_ROOT/service_a" -- dune runtest --profile release
     opam exec --switch="$REPO_ROOT/service_a" -- dune build @fmt
   elif command -v opam >/dev/null 2>&1 && opam var prefix >/dev/null 2>&1; then
-    opam exec -- dune build
-    opam exec -- dune runtest
+    opam exec -- dune build --profile release
+    opam exec -- dune runtest --profile release
     opam exec -- dune build @fmt
   else
-    dune build
-    dune runtest
+    dune build --profile release
+    dune runtest --profile release
     dune build @fmt
   fi
 )
@@ -46,8 +46,11 @@ if cargo kani --version >/dev/null 2>&1; then
     cargo kani -p atome-data -j --output-format terse
     cargo kani -p atome-kernel -j --output-format terse
   )
+elif [ "${ATOME_REQUIRE_KANI:-0}" = "1" ]; then
+  echo "error: cargo-kani not installed and ATOME_REQUIRE_KANI=1" >&2
+  exit 1
 else
-  echo "cargo-kani not installed; skipping Kani bounded model checking."
+  echo "cargo-kani not installed; skipping Kani bounded model checking (set ATOME_REQUIRE_KANI=1 to enforce)."
 fi
 
 echo "==> All CI checks passed."

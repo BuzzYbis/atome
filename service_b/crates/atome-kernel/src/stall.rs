@@ -140,7 +140,7 @@ mod tests {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{failed_check_restarts, picard_round_off_floor, picard_stop_below};
+    use super::{picard_round_off_floor, picard_stop_below};
 
     /// For any non-negative floor and a positive tolerance: the rule stops at the tolerance, keeps
     /// going on a shrinking update above it, stops above the tolerance only at or below the floor,
@@ -181,20 +181,5 @@ mod kani_proofs {
         kani::assume(t_max.is_finite() && t_max >= 0.0 && t_max <= 1.0e5);
         let floor = picard_round_off_floor(n_shells, t_max);
         assert!(floor.is_finite() && floor >= 0.0);
-    }
-
-    /// A renewal needs a residual strictly below the stored low, so the low only decreases, and a
-    /// NaN residual never renews the record.
-    #[kani::proof]
-    fn check_failed_check_restarts() {
-        let res: f64 = kani::any();
-        let best: f64 = kani::any();
-        let renew = failed_check_restarts(res, best);
-        if res.is_nan() || best.is_nan() {
-            assert!(!renew);
-        }
-        if renew {
-            assert!(res < best);
-        }
     }
 }

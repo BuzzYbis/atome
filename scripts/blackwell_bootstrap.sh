@@ -183,7 +183,7 @@ if [[ "${VERIFY}" -eq 1 ]]; then
   fi
   ORACLE_DIR="${CACHE_BASE}/cpu_oracle"
   (cd "${ROOT_DIR}/service_b" && run_cmd cargo test --workspace --release --locked)
-  (cd "${ROOT_DIR}/service_b" && run_cmd cargo build --release -p atome-cli --locked "${FEATURES[@]}")
+  (cd "${ROOT_DIR}/service_b" && RUSTFLAGS="-C target-cpu=native ${RUSTFLAGS:-}" run_cmd cargo build --release -p atome-cli --locked "${FEATURES[@]}")
   (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- dump-oracle "${ORACLE_DIR}")
   run_cmd mkdir -p "${ATOME_PTX_CACHE_DIR}"
   if [[ "${HAS_GPU}" -eq 1 ]]; then
@@ -192,8 +192,8 @@ if [[ "${VERIFY}" -eq 1 ]]; then
     (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- m8b-bench "${CACHE_BASE}/m8b_verify" --oracle-dir "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}" --fast)
   fi
   if [[ -d "${ROOT_DIR}/service_a/_opam" ]]; then
-    run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune build --root "${ROOT_DIR}/service_a"
-    run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune test --root "${ROOT_DIR}/service_a"
+    run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune build --profile release --root "${ROOT_DIR}/service_a"
+    run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune test --profile release --root "${ROOT_DIR}/service_a"
   fi
   echo "[atome-bootstrap] verification passed; CPU oracle fixtures in ${ORACLE_DIR}"
 fi
@@ -201,11 +201,11 @@ fi
 cat <<EOF
 
 [atome-bootstrap] Ready. Feature-isolated build commands:
-  # Portable Linux CPU (Colab High-RAM CPU / JEFF-3.3 Service A + Service B, no macOS/CUDA):
-  (cd "${ROOT_DIR}/service_b" && cargo build --release -p atome-cli --no-default-features --locked)
+  # Portable Linux CPU (Colab High-RAM CPU / JEFF-3.3 Service A + Service B, native ISA, no macOS/CUDA):
+  (cd "${ROOT_DIR}/service_b" && RUSTFLAGS="-C target-cpu=native \${RUSTFLAGS:-}" cargo build --release -p atome-cli --no-default-features --locked)
 
   # Turing T4 (sm_75, validation) / Ampere A100 (sm_80) / Ada L4 (sm_89) / Blackwell G4 (sm_120) / Hopper H100 (sm_90) GPU (--features cuda isolated in atome-cuda):
-  (cd "${ROOT_DIR}/service_b" && cargo build --release -p atome-cli --no-default-features --features cuda --locked)
+  (cd "${ROOT_DIR}/service_b" && RUSTFLAGS="-C target-cpu=native \${RUSTFLAGS:-}" cargo build --release -p atome-cli --no-default-features --features cuda --locked)
   make -C "${ROOT_DIR}" cuda-probe
   make -C "${ROOT_DIR}" cuda-verify-oracle
   make -C "${ROOT_DIR}" m8b-bench FAST=1

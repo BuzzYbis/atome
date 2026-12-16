@@ -123,6 +123,7 @@ pub const KERNEL_SIGS: &[KernelSig] = &[
     KernelSig { module: "subchannel_th", name: "subchannel_axial_march_scaled_block_f64", block: BlockRule::Pow2AtMost(256), params: &[I32, I32, I32, F64, F64, F64, F64, I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstI8, ConstI32, ConstI32, ConstF64, I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, I32, I32, I32, F64, MutF64, MutF64, MutF64, ConstF64] },
     KernelSig { module: "subchannel_th", name: "subchannel_pin_tdma_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, I32, I32, F64, F64, F64, F64, F64, F64, F64, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64] },
     KernelSig { module: "subchannel_th", name: "subchannel_pin_tdma_scaled_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, I32, I32, F64, F64, F64, F64, F64, F64, F64, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, ConstF64, ConstF64, I32] },
+    KernelSig { module: "subchannel_th", name: "subchannel_reduce_sa_feedback_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, F64, F64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
     KernelSig { module: "cmfd_resident", name: "cmfd_flat_init_f64", block: BlockRule::Any, params: &[I32, I32, MutF64] },
     KernelSig { module: "cmfd_resident", name: "cmfd_fission_f64", block: BlockRule::Any, params: &[I32, I32, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
     KernelSig { module: "cmfd_resident", name: "cmfd_scale_copy_f64", block: BlockRule::Any, params: &[I64, F64, ConstF64, MutF64] },
@@ -143,6 +144,7 @@ pub const KERNEL_SIGS: &[KernelSig] = &[
     KernelSig { module: "cmfd_resident", name: "coarse_axpy_f64", block: BlockRule::Any, params: &[I32, F64, ConstF64, MutF64] },
     KernelSig { module: "cmfd_resident", name: "coarse_bicg_xr_f64", block: BlockRule::Any, params: &[I32, F64, F64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64] },
     KernelSig { module: "cmfd_resident", name: "coarse_bicg_p_f64", block: BlockRule::Any, params: &[I32, F64, F64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_bicgstab_1block_f64", block: BlockRule::Exact(256), params: &[I32, I32, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
 ];
 
 /// Signature of kernel `name`.
@@ -368,11 +370,39 @@ impl<'a> CheckedLaunch<'a> {
         self
     }
 
+    /// Pushes a read-only `float` buffer the kernel indexes below `need`.
+    pub(crate) fn src_f32(mut self, s: &'a cudarc::driver::CudaSlice<f32>, need: usize) -> Self {
+        self.cover(s.len(), need);
+        cudarc::driver::PushKernelArg::arg(&mut self.args, s);
+        self.kinds.push(ParamKind::ConstF32);
+        self
+    }
+
     /// Pushes a read-only `int` buffer the kernel indexes below `need`.
     pub(crate) fn src_i32(mut self, s: &'a cudarc::driver::CudaSlice<i32>, need: usize) -> Self {
         self.cover(s.len(), need);
         cudarc::driver::PushKernelArg::arg(&mut self.args, s);
         self.kinds.push(ParamKind::ConstI32);
+        self
+    }
+
+    /// Pushes a read-only `long long` view (e.g. a lane-batched pointer table) covering `need`.
+    pub(crate) fn src_i64_view(
+        mut self,
+        s: &'a cudarc::driver::CudaView<'a, i64>,
+        need: usize,
+    ) -> Self {
+        self.cover(s.len(), need);
+        cudarc::driver::PushKernelArg::arg(&mut self.args, s);
+        self.kinds.push(ParamKind::ConstI64);
+        self
+    }
+
+    /// Pushes a read-only `signed char` buffer the kernel indexes below `need`.
+    pub(crate) fn src_i8(mut self, s: &'a cudarc::driver::CudaSlice<i8>, need: usize) -> Self {
+        self.cover(s.len(), need);
+        cudarc::driver::PushKernelArg::arg(&mut self.args, s);
+        self.kinds.push(ParamKind::ConstI8);
         self
     }
 
@@ -388,12 +418,51 @@ impl<'a> CheckedLaunch<'a> {
         self
     }
 
+    /// Pushes a written `float` buffer the kernel indexes below `need`.
+    pub(crate) fn dst_f32(
+        mut self,
+        s: &'a mut cudarc::driver::CudaSlice<f32>,
+        need: usize,
+    ) -> Self {
+        self.cover(s.len(), need);
+        cudarc::driver::PushKernelArg::arg(&mut self.args, s);
+        self.kinds.push(ParamKind::MutF32);
+        self
+    }
+
+    /// Pushes a written `int` buffer the kernel indexes below `need`.
+    pub(crate) fn dst_i32(
+        mut self,
+        s: &'a mut cudarc::driver::CudaSlice<i32>,
+        need: usize,
+    ) -> Self {
+        self.cover(s.len(), need);
+        cudarc::driver::PushKernelArg::arg(&mut self.args, s);
+        self.kinds.push(ParamKind::MutI32);
+        self
+    }
+
     /// Launches on `grid` blocks of `block` threads (`grid == 0` launches nothing).
     ///
     /// # Errors
     /// Returns [`atome_data::SolverErr::InvalidInput`] on a recorded extent fault, an argument list
     /// that differs from the kernel signature, a rejected block size, or a driver launch failure.
-    pub(crate) fn launch(mut self, grid: u32, block: u32) -> Result<(), atome_data::SolverErr> {
+    pub(crate) fn launch(self, grid: u32, block: u32) -> Result<(), atome_data::SolverErr> {
+        self.launch_2d(grid, 1, block)
+    }
+
+    /// Launches on a `(grid_x, grid_y, 1)` grid of `block` threads (`grid_x == 0 || grid_y == 0`
+    /// launches nothing).
+    ///
+    /// # Errors
+    /// Returns [`atome_data::SolverErr::InvalidInput`] on a recorded extent fault, an argument list
+    /// that differs from the kernel signature, a rejected block size, or a driver launch failure.
+    pub(crate) fn launch_2d(
+        mut self,
+        grid_x: u32,
+        grid_y: u32,
+        block: u32,
+    ) -> Result<(), atome_data::SolverErr> {
         if let Some(fault) = self.fault {
             return Err(atome_data::SolverErr::InvalidInput(fault));
         }
@@ -409,11 +478,11 @@ impl<'a> CheckedLaunch<'a> {
                 self.sig.name, self.sig.block
             )));
         }
-        if grid == 0 {
+        if grid_x == 0 || grid_y == 0 {
             return Ok(());
         }
         let cfg = cudarc::driver::LaunchConfig {
-            grid_dim: (grid, 1, 1),
+            grid_dim: (grid_x, grid_y, 1),
             block_dim: (block, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -465,5 +534,143 @@ mod tests {
             assert_eq!(sig.params, kinds.as_slice(), "{name} parameter kinds");
             assert_eq!(sig.block, *block, "{name} block rule");
         }
+    }
+
+    #[test]
+    fn cu_pointer_annotations_match_function_parameters() {
+        let mut total_clauses = 0_usize;
+        for (module, src) in [
+            ("sp3_bsr_kernels", SP3_BSR_KERNEL_SRC),
+            ("cram16_batched", CRAM16_BATCHED_KERNEL_SRC),
+            ("subchannel_th", SUBCHANNEL_TH_KERNEL_SRC),
+            ("cmfd_resident", CMFD_RESIDENT_KERNEL_SRC),
+        ] {
+            let mut rest = src;
+            while let Some(open) = rest.find("/*@") {
+                let after_open = &rest[open + 3..];
+                let close = after_open
+                    .find("@*/")
+                    .unwrap_or_else(|| panic!("{module}: unterminated /*@ block"));
+                let block = &after_open[..close];
+                let after_block = &after_open[close + 3..];
+                // Skip `//` comment lines to locate the immediately following CUDA `void fn(...)`.
+                let fn_anchor = after_block
+                    .find("void ")
+                    .unwrap_or_else(|| panic!("{module}: missing CUDA function after /*@ block"));
+                let fn_slice = &after_block[fn_anchor..];
+                let fn_open = fn_slice
+                    .find('(')
+                    .unwrap_or_else(|| panic!("{module}: missing '(' after /*@ block"));
+                let fn_close = fn_slice[fn_open..].find(')').map_or_else(
+                    || panic!("{module}: missing ')' after /*@ block"),
+                    |o| fn_open + o,
+                );
+                let header = fn_slice[..fn_open].trim();
+                let params: Vec<(String, ParamKind)> = fn_slice[fn_open + 1..fn_close]
+                    .split(',')
+                    .filter(|d| !d.trim().is_empty())
+                    .map(|d| {
+                        let cleaned = d.replace("__restrict__", " ").replace('*', " * ");
+                        let words: Vec<&str> = cleaned.split_whitespace().collect();
+                        let pname = (*words.last().expect("param name")).to_owned();
+                        let ty = c_param_type(d);
+                        let kind = kind_of_c_type(&ty).unwrap_or_else(|| {
+                            panic!("{module} {header}: unsupported param type {ty:?}")
+                        });
+                        (pname, kind)
+                    })
+                    .collect();
+
+                // Verify every `\pointer(name, extent, read|write)` in the annotation block.
+                let mut scan = block;
+                while let Some(pos) = scan.find("\\pointer(") {
+                    let tail = &scan[pos + "\\pointer(".len()..];
+                    let end = tail
+                        .find(')')
+                        .unwrap_or_else(|| panic!("{module} {header}: unclosed \\pointer("));
+                    let parts: Vec<&str> = tail[..end].split(',').map(str::trim).collect();
+                    assert_eq!(
+                        parts.len(),
+                        3,
+                        "{module} {header}: expected \\pointer(name, extent, mode), got {parts:?}"
+                    );
+                    let (pname, extent, mode) = (parts[0], parts[1], parts[2]);
+                    assert!(
+                        !extent.is_empty(),
+                        "{module} {header}: empty extent for {pname}"
+                    );
+                    let (_, kind) = params.iter().find(|(n, _)| n == pname).unwrap_or_else(|| {
+                        panic!(
+                            "{module} {header}: \\pointer({pname}) not found in params {params:?}"
+                        )
+                    });
+                    match mode {
+                        "read" => assert!(
+                            matches!(
+                                kind,
+                                ParamKind::ConstI32
+                                    | ParamKind::ConstI64
+                                    | ParamKind::ConstI8
+                                    | ParamKind::ConstF64
+                                    | ParamKind::ConstF32
+                                    | ParamKind::MutI32
+                                    | ParamKind::MutI8
+                                    | ParamKind::MutF64
+                                    | ParamKind::MutF32
+                            ),
+                            "{module} {header}: \\pointer({pname}, read) is not a pointer ({kind:?})"
+                        ),
+                        "write" => assert!(
+                            matches!(
+                                kind,
+                                ParamKind::MutI32
+                                    | ParamKind::MutI8
+                                    | ParamKind::MutF64
+                                    | ParamKind::MutF32
+                            ),
+                            "{module} {header}: \\pointer({pname}, write) is not a mutable pointer ({kind:?})"
+                        ),
+                        other => panic!("{module} {header}: unknown \\pointer mode {other:?}"),
+                    }
+                    total_clauses += 1;
+                    scan = &tail[end + 1..];
+                }
+                rest = after_block;
+            }
+        }
+        assert!(
+            total_clauses >= 100,
+            "expected >= 100 verified \\pointer(...) clauses, found {total_clauses}"
+        );
+    }
+
+    #[test]
+    fn all_cuda_launches_route_through_checked_launch() {
+        fn scan(dir: &std::path::Path, violations: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("read atome-cuda/src") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    scan(&path, violations);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && path.file_name().and_then(|n| n.to_str()) != Some("launch.rs")
+                {
+                    let src = std::fs::read_to_string(&path).expect("read rs file");
+                    for (idx, line) in src.lines().enumerate() {
+                        if line.contains("launch_builder") {
+                            violations.push(format!("{}:{}", path.display(), idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut violations = Vec::new();
+        scan(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut violations,
+        );
+        assert!(
+            violations.is_empty(),
+            "raw launch_builder calls outside launch.rs: {violations:?}"
+        );
     }
 }

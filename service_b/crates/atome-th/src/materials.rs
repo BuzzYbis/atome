@@ -7,7 +7,8 @@ use atome_data::{Kelvin, SolverErr};
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::closures::{
     ct_friction_factor_f64, lyon_martinelli_nusselt_f64, mikityuk_nusselt_f64, mox_cp_f64,
-    mox_k_f64, mox_solidus_f64, schad_nusselt_f64, ushakov_nusselt_f64,
+    mox_k_f64, mox_solidus_f64, puo2_cp_f64, puo2_molar_mass_f64, schad_nusselt_f64,
+    uo2_molar_cp_f64, uo2_molar_mass_f64, ushakov_nusselt_f64,
 };
 
 /// Stefan–Boltzmann constant `[W / (m^2 * K^4)]` (exact 2019 SI).
@@ -101,6 +102,11 @@ impl MoxFuelSpec {
 
     /// Evaluates specific heat `[J/(kg*K)]` using `atome_kernel::closures::mox_cp_f64`.
     ///
+    /// For solid-solution MOX (`0 < y < 1`) at temperatures between pure `PuO2` melting
+    /// (`2701 K`) and the `UO2` correlation ceiling (`3120 K`, above the ~3023 K SPX MOX solidus),
+    /// applies the ORNL/TM-2000/351 Sec. 4.3 Neumann-Kopp prescription holding the solid `PuO2`
+    /// end-member at `2701 K` while advancing `UO2` `Cp(T)` continuously.
+    ///
     /// # Errors
     /// Returns `SolverErr` if an override is non-positive/non-finite or `t_k` is out of range.
     pub fn specific_heat(&self, t_k: f64) -> Result<f64, SolverErr> {
@@ -111,6 +117,13 @@ impl MoxFuelSpec {
                 )));
             }
             return Ok(cp);
+        }
+        if self.pu_frac_y > 0.0 && self.pu_frac_y < 1.0 && t_k > 2701.0 && t_k <= 3120.0 {
+            let y = self.pu_frac_y;
+            let cp_uo2_mol = uo2_molar_cp_f64(t_k)?;
+            let cp_puo2_mol = puo2_molar_mass_f64() * puo2_cp_f64(2701.0)?;
+            let m_mox = (1.0 - y) * uo2_molar_mass_f64() + y * puo2_molar_mass_f64();
+            return Ok(((1.0 - y) * cp_uo2_mol + y * cp_puo2_mol) / m_mox);
         }
         mox_cp_f64(t_k, self.pu_frac_y)
     }
@@ -541,5 +554,27 @@ impl BundleGeometry {
     /// Returns `SolverErr` if `re_b` or bundle ratios are outside the Cheng–Todreas domain.
     pub fn friction_factor(&self, re_b: f64) -> Result<f64, SolverErr> {
         ct_friction_factor_f64(re_b, self.p_over_d, self.hw_over_d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MoxFuelSpec;
+
+    #[test]
+    fn mox_solid_solution_cp_is_continuous_above_pure_puo2_melting() {
+        let mox = MoxFuelSpec::superphenix_ic();
+        let cp_lo = mox.specific_heat(2701.0).expect("cp at 2701 K");
+        let cp_hi = mox
+            .specific_heat(2701.0 + 1.0e-6)
+            .expect("cp just above 2701 K");
+        assert!(
+            (cp_hi - cp_lo).abs() < 1.0e-5,
+            "continuity across 2701 K: lo={cp_lo}, hi={cp_hi}"
+        );
+        let cp_2950 = mox.specific_heat(2950.0).expect("cp at 2950 K");
+        let cp_3100 = mox.specific_heat(3100.0).expect("cp at 3100 K");
+        assert!(cp_lo < cp_2950 && cp_2950 < cp_3100);
+        assert!(mox.specific_heat(3121.0).is_err());
     }
 }

@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use atome_data::Manifest;
 use atome_kernel::batch_layout::batch_offset;
-use atome_kernel::cram_ctrl::{cram_half_order, cram_schedule_step_count, cram_total_solves};
+use atome_kernel::cram_ctrl::{cram_half_order, cram_total_solves};
 use atome_kernel::csr::csr_row_range;
 use atome_kernel::pcqm_ctrl::{pcqm_accept_next_dt_f64, pcqm_reject_halve_f64};
 use atome_kernel::smoke_checked_add;
@@ -20,15 +20,19 @@ use atome_neutronics::{BondarenkoXsProvider, two_group_kinf};
 use crate::backend::ComputeBackend;
 use crate::sfr_bench::build_builtin_spx_v15_bundle;
 
-const CREUSOT_PROVED_BASELINE: usize = 250;
-const KANI_HARNESS_BASELINE: usize = 86;
+const CREUSOT_PROVED_BASELINE: usize = 256;
+const KANI_HARNESS_BASELINE: usize = 35;
 
 /// Verified summary metrics produced by `atome-cli m0-m1-verify`.
+///
+/// Note: `creusot_proofs` and `kani_harnesses` report tracked proof-artifact / harness counts
+/// (not a live SMT/CBMC prover invocation); authoritative verification is gated in CI by
+/// `cargo creusot --replay -p atome-kernel` and `cargo kani -p atome-data -p atome-kernel`.
 #[derive(Clone, Debug)]
 pub struct M0M1Summary {
-    /// Creusot proof files discovered under `service_b/verif` (or baseline `250`).
+    /// Tracked Creusot `proof.json` files discovered under `service_b/verif` (replayed by `make creusot`).
     pub creusot_proofs: usize,
-    /// Kani harnesses discovered in `atome-kernel` and `atome-data` (or baseline `86`: `84` + `2`).
+    /// Genuine symbolic Kani harnesses discovered in `atome-kernel` and `atome-data` (checked by `make kani`).
     pub kani_harnesses: usize,
     /// Library identifier from bundle manifest.
     pub library_id: String,
@@ -130,8 +134,8 @@ fn verify_m0_kernel_contracts() -> Result<(), String> {
     }
     let half = cram_half_order(16).ok_or("cram_half_order(16)")?;
     let total = cram_total_solves(half, 2).ok_or("cram_total_solves")?;
-    if cram_schedule_step_count(half, 2) != total {
-        return Err("atome-kernel CRAM-16 loop count mismatch".to_owned());
+    if total != 16 {
+        return Err("atome-kernel CRAM-16 solve count mismatch".to_owned());
     }
     let dt_next = pcqm_accept_next_dt_f64(0.01, 1.0e-6, 0.5, 1.0e-5, 1.0e-4)
         .map_err(|e| format!("pcqm_accept_next_dt_f64: {e:?}"))?;

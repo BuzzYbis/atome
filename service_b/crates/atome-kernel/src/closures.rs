@@ -1377,6 +1377,202 @@ pub fn mox_k_f64(
     Ok(k100 * f_por * f_d * f_pfp * f_r)
 }
 
+/// Precomputed per-pin MOX thermal-conductivity evaluator (`toward-m10.md` §3.2 E).
+/// Hoists temperature-independent stoichiometry, porosity, and burnup terms once per pin while
+/// reproducing [`mox_k_f64`] bit for bit on every in-domain shell temperature `t_k in [298.15, 3100]`.
+#[cfg(not(creusot))]
+#[derive(Clone, Copy, Debug)]
+pub struct MoxKPin {
+    a_x: f64,
+    c_x: f64,
+    f_por: f64,
+    bu_zero: bool,
+    b_at_pct: f64,
+    fd_base: f64,
+    pfp_coeff: f64,
+}
+
+#[cfg(not(creusot))]
+impl MoxKPin {
+    /// Validates `(x_stoich, p_porosity, bu_gwd_thm)` once and hoists all pin-constant terms.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if any pin parameter lies outside correlation bounds.
+    pub fn try_new(x_stoich: f64, p_porosity: f64, bu_gwd_thm: f64) -> Result<Self, SolverErr> {
+        if !x_stoich.is_finite() || !(0.0..=0.05).contains(&x_stoich) {
+            return Err(SolverErr::InvalidInput(
+                "MOX x_stoich outside [0, 0.05]".to_string(),
+            ));
+        }
+        let f_por = f_por_f64(p_porosity)?;
+        if !bu_gwd_thm.is_finite() || !(0.0..=80.0).contains(&bu_gwd_thm) {
+            return Err(SolverErr::InvalidInput(
+                "MOX burnup outside [0, 80] GWd/tHM".to_string(),
+            ));
+        }
+        let a_x = mox_a1_f64() * x_stoich + mox_a0_f64();
+        let c_x = mox_c1_f64() * x_stoich + mox_c0_f64();
+        let bu_zero = bu_gwd_thm == 0.0;
+        let b_at_pct = if bu_zero {
+            0.0
+        } else {
+            bu_gwd_thm / mox_bu_at_pct_div_f64()
+        };
+        let fd_base = if bu_zero {
+            0.0
+        } else {
+            lucuta_fd_c1_f64() / b_at_pct.powf(lucuta_fd_exp_f64())
+        };
+        let pfp_coeff = if bu_zero {
+            0.0
+        } else {
+            let cb = lucuta_pfp_c_f64() * b_at_pct;
+            cb / (lucuta_pfp_lim_f64() - cb)
+        };
+        Ok(Self {
+            a_x,
+            c_x,
+            f_por,
+            bu_zero,
+            b_at_pct,
+            fd_base,
+            pfp_coeff,
+        })
+    }
+
+    /// Evaluates `k_mox(t_k)` bit-identically to [`mox_k_f64`].
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if `t_k` lies outside `[298.15, 3100] K`.
+    #[inline]
+    pub fn eval(&self, t_k: f64) -> Result<f64, SolverErr> {
+        if !t_k.is_finite() || !(298.15..=3100.0).contains(&t_k) {
+            return Err(SolverErr::InvalidInput(
+                "MOX T outside [298.15, 3100] K".to_string(),
+            ));
+        }
+        let phonon = mox_k100_phonon_num_f64() / (self.a_x + self.c_x * t_k);
+        let elec = mox_k100_elec_c_f64() * (-(mox_k100_elec_e_f64()) / t_k).exp()
+            / (t_k * t_k * t_k.sqrt());
+        let k100 = phonon + elec;
+        if self.bu_zero {
+            return Ok(k100 * self.f_por * 1.0 * 1.0 * 1.0);
+        }
+        let omega = self.fd_base + lucuta_fd_c2_f64() * (t_k / self.b_at_pct).sqrt();
+        let f_d = if !omega.is_finite() {
+            1.0
+        } else if omega > 1.0e8 {
+            1.0 - lucuta_fd_asympt_f64() / (omega * omega)
+        } else {
+            omega * (1.0 / omega).atan()
+        };
+        let sig_pfp = 1.0 / (1.0 + (-(t_k - lucuta_pfp_t0_f64()) / lucuta_pfp_dt_f64()).exp());
+        let f_pfp = 1.0 + self.pfp_coeff * sig_pfp;
+        let sig_fr = 1.0 / (1.0 + ((t_k - lucuta_fr_t0_f64()) / lucuta_fr_dt_f64()).exp());
+        let f_r = 1.0 - lucuta_fr_amp_f64() * sig_fr;
+        Ok(k100 * self.f_por * f_d * f_pfp * f_r)
+    }
+}
+
+/// Piecewise degree-9 Chebyshev lookup table for `k_mox(T)` on `[298.15, 3100.0] K` across 64
+/// uniform intervals (`5 KiB`, max sampled relative error `~6.9e-15`, `toward-m10.md` §3.5).
+/// Opt-in behind a flag (`ATOME_MOX_K_CHEBYSHEV=1`); exact [`mox_k_f64`] stays the regression oracle.
+#[cfg(not(creusot))]
+#[derive(Clone, Debug)]
+pub struct MoxKChebyshevTable {
+    coeffs: [[f64; 10]; 64],
+}
+
+#[cfg(not(creusot))]
+impl MoxKChebyshevTable {
+    const T_MIN: f64 = 298.15;
+    const T_MAX: f64 = 3100.0;
+    const N_INT: usize = 64;
+    const DEG_P1: usize = 10;
+
+    /// Builds the 64-interval degree-9 Chebyshev table for one `(x_stoich, p_porosity, bu_gwd_thm)`.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if any MOX state parameter is out of range.
+    pub fn try_new(x_stoich: f64, p_porosity: f64, bu_gwd_thm: f64) -> Result<Self, SolverErr> {
+        let pin = MoxKPin::try_new(x_stoich, p_porosity, bu_gwd_thm)?;
+        let mut coeffs = [[0.0_f64; Self::DEG_P1]; Self::N_INT];
+        let dt = (Self::T_MAX - Self::T_MIN) / 64.0;
+        let pi = core::f64::consts::PI;
+        let mut nodes = [0.0_f64; Self::DEG_P1];
+        for (j, slot) in nodes.iter_mut().enumerate() {
+            let jf = f64::from(u32::try_from(j).unwrap_or(0));
+            *slot = (pi * (jf + 0.5) / 10.0).cos();
+        }
+        for (seg, seg_c) in coeffs.iter_mut().enumerate() {
+            let sf = f64::from(u32::try_from(seg).unwrap_or(0));
+            let a = Self::T_MIN + sf * dt;
+            let b = if seg + 1 == Self::N_INT {
+                Self::T_MAX
+            } else {
+                a + dt
+            };
+            let mid = f64::midpoint(a, b);
+            let half = 0.5 * (b - a);
+            let mut fvals = [0.0_f64; Self::DEG_P1];
+            for j in 0..Self::DEG_P1 {
+                let t = (mid + half * nodes[j]).clamp(Self::T_MIN, Self::T_MAX);
+                fvals[j] = pin.eval(t)?;
+            }
+            for (k, ck) in seg_c.iter_mut().enumerate() {
+                let kf = f64::from(u32::try_from(k).unwrap_or(0));
+                let mut sum = 0.0_f64;
+                for (j, &fv) in fvals.iter().enumerate() {
+                    let jf = f64::from(u32::try_from(j).unwrap_or(0));
+                    sum += fv * (pi * kf * (jf + 0.5) / 10.0).cos();
+                }
+                *ck = if k == 0 { 0.1 * sum } else { 0.2 * sum };
+            }
+        }
+        Ok(Self { coeffs })
+    }
+
+    /// Evaluates the degree-9 Chebyshev approximation via Clenshaw recurrence (no transcendentals).
+    ///
+    /// # Errors
+    /// Returns [`SolverErr::InvalidInput`] if `t_k` is outside `[298.15, 3100.0] K`.
+    #[inline]
+    pub fn eval(&self, t_k: f64) -> Result<f64, SolverErr> {
+        if !t_k.is_finite() || !(Self::T_MIN..=Self::T_MAX).contains(&t_k) {
+            return Err(SolverErr::InvalidInput(
+                "MOX Chebyshev T outside [298.15, 3100] K".to_string(),
+            ));
+        }
+        let dt = (Self::T_MAX - Self::T_MIN) / 64.0;
+        let scaled = ((t_k - Self::T_MIN) / dt).floor();
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "t_k is range-checked to [T_MIN, T_MAX], so scaled lies in [0, 64]"
+        )]
+        let seg = (scaled as usize).min(Self::N_INT - 1);
+        let sf = f64::from(u32::try_from(seg).unwrap_or(0));
+        let a = Self::T_MIN + sf * dt;
+        let b = if seg + 1 == Self::N_INT {
+            Self::T_MAX
+        } else {
+            a + dt
+        };
+        let u = (2.0 * t_k - (a + b)) / (b - a);
+        let two_u = 2.0 * u;
+        let c = &self.coeffs[seg];
+        let mut b1 = 0.0_f64;
+        let mut b2 = 0.0_f64;
+        for &ck in c[1..].iter().rev() {
+            let b0 = two_u * b1 - b2 + ck;
+            b2 = b1;
+            b1 = b0;
+        }
+        Ok(u * b1 - b2 + c[0])
+    }
+}
+
 /// Evaluates solid UO2 molar heat capacity `Cp(T)` [J/(mol*K)] (`IAEA-TECDOC-1496`, Eq. 5.8).
 ///
 /// # Errors
@@ -1470,6 +1666,17 @@ pub fn na_rho_f64(t_k: f64) -> Result<f64, SolverErr> {
     Ok(na_rho_c0_f64() + na_rho_c1_f64() * tau + na_rho_c2_f64() * tau.sqrt())
 }
 
+/// Evaluates Fink-Leibowitz liquid sodium isobaric heat capacity `c_p,Na(T)` `[J/(kg*K)]`
+/// for a caller that has already proven `t_k` is finite and lies in `[371, 1644] K`
+/// (`toward-m10.md` §3.2 D, bit-exact with [`na_cp_f64`]).
+#[cfg(not(creusot))]
+#[inline]
+#[must_use]
+pub fn na_cp_in_domain_f64(t_k: f64) -> f64 {
+    debug_assert!(t_k.is_finite() && (371.0..=1644.0).contains(&t_k));
+    na_cp_c2_f64() + t_k * (na_cp_c3_f64() + na_cp_c4_f64() * t_k) + na_cp_c0_f64() / (t_k * t_k)
+}
+
 /// Evaluates Fink-Leibowitz liquid sodium isobaric heat capacity `c_p,Na(T)` `[J/(kg*K)]` (`ANL/RE-95/2`).
 ///
 /// # Errors
@@ -1481,9 +1688,7 @@ pub fn na_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
             "Na cp temperature outside [371, 1644] K".to_string(),
         ));
     }
-    Ok(na_cp_c2_f64()
-        + t_k * (na_cp_c3_f64() + na_cp_c4_f64() * t_k)
-        + na_cp_c0_f64() / (t_k * t_k))
+    Ok(na_cp_in_domain_f64(t_k))
 }
 
 /// Evaluates Fink-Leibowitz liquid sodium thermal conductivity `k_Na(T)` `[W/(m*K)]` (`ANL/RE-95/2`).
@@ -1701,4 +1906,38 @@ pub fn lyon_martinelli_nusselt_f64(pe: f64) -> Result<f64, SolverErr> {
         ));
     }
     Ok(lyon_c0_f64() + lyon_c1_f64() * pe.powf(lyon_pe_exp_f64()))
+}
+
+#[cfg(all(test, not(creusot)))]
+mod mox_k_tests {
+    use super::*;
+
+    #[test]
+    fn mox_k_pin_is_bit_exact_and_chebyshev_table_meets_1e13_gate() {
+        for &bu in &[0.0_f64, 40.0_f64] {
+            let pin = MoxKPin::try_new(0.02, 0.05, bu).expect("valid MOX pin");
+            let cheb = MoxKChebyshevTable::try_new(0.02, 0.05, bu).expect("valid MOX cheb");
+            let mut max_rel = 0.0_f64;
+            for i in 0..=5000 {
+                let frac = f64::from(i) / 5000.0;
+                let t = 298.15 + frac * (3100.0 - 298.15);
+                let exact = mox_k_f64(t, 0.02, 0.05, bu).expect("exact");
+                let hoisted = pin.eval(t).expect("hoisted");
+                assert_eq!(
+                    exact.to_bits(),
+                    hoisted.to_bits(),
+                    "MoxKPin bit mismatch at T={t}, bu={bu}"
+                );
+                let approx = cheb.eval(t).expect("cheb");
+                let rel = (approx - exact).abs() / exact.abs();
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+            }
+            assert!(
+                max_rel < 1.0e-13,
+                "MoxKChebyshevTable max rel err {max_rel:.3e} >= 1e-13 at bu={bu}"
+            );
+        }
+    }
 }

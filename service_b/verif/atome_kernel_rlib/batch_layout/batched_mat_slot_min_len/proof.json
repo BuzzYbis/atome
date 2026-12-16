@@ -1,0 +1,9 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_batched_mat_slot_min_len": { "prover": "alt-ergo", "time": 0.02 },
+      "vc_checked_mul": { "prover": "alt-ergo", "time": 0.012 }
+    }
+  }
+}

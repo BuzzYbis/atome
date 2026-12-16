@@ -15,6 +15,7 @@ Arguments:
 
 Options:
   --precision <tier>   fast | standard | fine | ultra | extreme (default: ultra; standard on t4)
+  --tol <tier>         Optional M10 k-precision tier: precision (k<=1e-7) | basic (k<=1e-5, APOLLO3 parity)
   --mode <mode>        full (M0-M8c suite) | m8b-only | gpu | m9 | jeff (default: full)
                        Colab runs emit lightweight asset tarballs ONLY (never Typst / make docs)
                        and write numbered stage tarballs live to export/, /content/, and Drive
@@ -52,6 +53,7 @@ fi
 GPU_RAW=""
 PRECISION="ultra"
 PRECISION_SET=0
+TOL_TIER="${TOL:-}"
 MODE="full"
 BUNDLE_DIR=""
 REFRESH_ORACLE=0
@@ -74,6 +76,11 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "error: --precision requires a value" >&2; exit 2; }
       PRECISION="$2"
       PRECISION_SET=1
+      shift 2
+      ;;
+    --tol)
+      [[ $# -ge 2 ]] || { echo "error: --tol requires precision|basic" >&2; exit 2; }
+      TOL_TIER="$2"
       shift 2
       ;;
     --mode)
@@ -170,6 +177,16 @@ case "${MODE}" in
     exit 2
     ;;
 esac
+
+if [[ -n "${TOL_TIER}" ]]; then
+  case "${TOL_TIER}" in
+    precision|basic) export TOL="${TOL_TIER}" ;;
+    *)
+      echo "error: invalid --tol '${TOL_TIER}' (expected precision | basic)" >&2
+      exit 2
+      ;;
+  esac
+fi
 if [[ "${GPU_PARAM}" == "cpu" && "${MODE}" != "jeff" ]]; then
   echo "error: the 'cpu' slot runs only --mode jeff (the other modes need a GPU)" >&2
   exit 2
@@ -616,7 +633,7 @@ ensure_service_a() {
   else
     echo "[atome-colab] no Service A executable for service_a@${tree}: building the OxCaml switch (slow, once)"
     run_cmd "${ROOT_DIR}/scripts/blackwell_bootstrap.sh" --with-service-a || return 1
-    run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune build --root "${ROOT_DIR}/service_a" bin/main.exe || return 1
+    run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune build --profile release --root "${ROOT_DIR}/service_a" bin/main.exe || return 1
     run_cmd mkdir -p "${JEFF_ROOT}/bin" || return 1
     run_cmd cp "${ROOT_DIR}/service_a/_build/default/bin/main.exe" "${sa_bin}" || return 1
     if run_cmd mkdir -p "${CACHE_BASE}/bin" && run_cmd cp "${sa_bin}" "${sa_cached}"; then

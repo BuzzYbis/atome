@@ -23,6 +23,7 @@ let find_index arr needle =
     3. Lattice [dancoff] and [sigma_e_cm_inv] are flux-averaged across fine groups rather
        than recomputed from coarse geometry and collapsed total cross-sections. *)
 let collapse_bundle
+  ?(validate = true)
   ~(target_bounds_ev : Units.ev Units.qty array)
   ~(flux_spectrum : float array)
   ?current_spectrum
@@ -149,23 +150,28 @@ let collapse_bundle
                 Error "rx_names must contain 'total', 'absorption', 'fission', and 'n2n'"
               | Some idx_t, Some idx_a, Some idx_f, Some idx_n2n ->
                 let idx_c = find_index b.meta.rx_names "capture" in
+                let idx_n3n = find_index b.meta.rx_names "n3n" in
                 let idx_np = find_index b.meta.rx_names "np" in
                 let idx_na = find_index b.meta.rx_names "nalpha" in
+                let rx_ss_is_p1_tr =
+                  Array.init n_rx_ss (fun i -> b.meta.rx_ss_names.(i) = "p1_transport")
+                in
                 let collapse_nuc (nuc : nuclide_data) : nuclide_data =
                   (* 1. sigma_inf *)
                   let sigma_inf = Array.make (n_rx * g_coarse) 0.0 in
                   for rx = 0 to n_rx - 1 do
+                    let rx_fine_off = rx * g_fine in
+                    let rx_coarse_off = rx * g_coarse in
                     for gc = 0 to g_coarse - 1 do
-                      let acc = ref 0.0 in
+                      let mutable acc = 0.0 in
                       for hf = fine_cut_indices.(gc) to fine_cut_indices.(gc + 1) - 1 do
                         acc
-                        := !acc
-                           +. (nuc.sigma_inf.((rx * g_fine) + hf) *. flux_spectrum.(hf))
+                        <- acc +. (nuc.sigma_inf.(rx_fine_off + hf) *. flux_spectrum.(hf))
                       done;
-                      sigma_inf.((rx * g_coarse) + gc) <- !acc /. w0_coarse.(gc)
+                      sigma_inf.(rx_coarse_off + gc) <- acc /. w0_coarse.(gc)
                     done
                   done;
-                  (* Compute reaction-rate weights for f_factors *)
+                  (* Compute reaction-rate weights for f_factors in O(nnz) single pass *)
                   let sig_el_fine =
                     Array.init g_fine (fun hf ->
                       Float.max
@@ -177,66 +183,70 @@ let collapse_bundle
                     if Array.length nuc.scatter_l > 1
                     then (
                       let s1 = nuc.scatter_l.(1) in
+                      let s1_col = Array.make g_fine 0.0 in
+                      for dst = 0 to g_fine - 1 do
+                        for k = s1.indptr.(dst) to s1.indptr.(dst + 1) - 1 do
+                          let col = s1.indices.(k) in
+                          if col >= 0 && col < g_fine
+                          then s1_col.(col) <- s1_col.(col) +. s1.values.(k)
+                        done
+                      done;
                       Array.init g_fine (fun hf ->
-                        let s1_out = ref 0.0 in
-                        for dst = 0 to g_fine - 1 do
-                          for k = s1.indptr.(dst) to s1.indptr.(dst + 1) - 1 do
-                            if s1.indices.(k) = hf then s1_out := !s1_out +. s1.values.(k)
-                          done
-                        done;
-                        let tr = nuc.sigma_inf.((idx_t * g_fine) + hf) -. !s1_out in
-                        if tr > 0.0 then tr else nuc.sigma_inf.((idx_t * g_fine) + hf)))
+                        let st = nuc.sigma_inf.((idx_t * g_fine) + hf) in
+                        let tr = st -. s1_col.(hf) in
+                        if tr > 0.0 then tr else st))
                     else
                       Array.init g_fine (fun hf -> nuc.sigma_inf.((idx_t * g_fine) + hf))
                   in
-                  let ss_rx_weight_fine rx_ss hf =
-                    match b.meta.rx_ss_names.(rx_ss) with
-                    | "total" -> nuc.sigma_inf.((idx_t * g_fine) + hf)
-                    | "capture" ->
-                      (match idx_c with
-                       | Some ic -> nuc.sigma_inf.((ic * g_fine) + hf)
-                       | None -> 0.0)
-                    | "fission" -> nuc.sigma_inf.((idx_f * g_fine) + hf)
-                    | "elastic" -> sig_el_fine.(hf)
-                    | "p1_transport" -> sig_tr_fine.(hf)
-                    | _ -> 1.0
+                  let ss_weights_by_rx =
+                    Array.init n_rx_ss (fun rx_ss ->
+                      match b.meta.rx_ss_names.(rx_ss) with
+                      | "total" ->
+                        Array.init g_fine (fun hf ->
+                          nuc.sigma_inf.((idx_t * g_fine) + hf))
+                      | "capture" ->
+                        (match idx_c with
+                         | Some ic ->
+                           Array.init g_fine (fun hf ->
+                             nuc.sigma_inf.((ic * g_fine) + hf))
+                         | None -> Array.make g_fine 0.0)
+                      | "fission" ->
+                        Array.init g_fine (fun hf ->
+                          nuc.sigma_inf.((idx_f * g_fine) + hf))
+                      | "elastic" -> sig_el_fine
+                      | "p1_transport" -> sig_tr_fine
+                      | _ -> Array.make g_fine 1.0)
                   in
                   (* 2. f_factors *)
                   let f_factors = Array.make (n_rx_ss * n_t * n_s0 * g_coarse) 1.0 in
                   for rx_ss = 0 to n_rx_ss - 1 do
+                    let is_p1 = rx_ss_is_p1_tr.(rx_ss) in
+                    let w_spec = if is_p1 then w1_spectrum else flux_spectrum in
+                    let w_c = if is_p1 then w1_coarse else w0_coarse in
+                    let rx_w = ss_weights_by_rx.(rx_ss) in
                     for it = 0 to n_t - 1 do
                       for is = 0 to n_s0 - 1 do
+                        let fine_base = ((((rx_ss * n_t) + it) * n_s0) + is) * g_fine in
+                        let coarse_base =
+                          ((((rx_ss * n_t) + it) * n_s0) + is) * g_coarse
+                        in
                         for gc = 0 to g_coarse - 1 do
-                          let num = ref 0.0 in
-                          let den = ref 0.0 in
-                          let fallback_num = ref 0.0 in
-                          let sp_c =
-                            if b.meta.rx_ss_names.(rx_ss) = "p1_transport"
-                            then w1_coarse.(gc)
-                            else w0_coarse.(gc)
-                          in
+                          let mutable num = 0.0 in
+                          let mutable den = 0.0 in
+                          let mutable fallback_num = 0.0 in
+                          let sp_c = w_c.(gc) in
                           for
                             hf = fine_cut_indices.(gc) to fine_cut_indices.(gc + 1) - 1
                           do
-                            let idx_f_fine =
-                              (((((rx_ss * n_t) + it) * n_s0) + is) * g_fine) + hf
-                            in
-                            let fv = nuc.f_factors.(idx_f_fine) in
-                            let w_hf =
-                              if b.meta.rx_ss_names.(rx_ss) = "p1_transport"
-                              then w1_spectrum.(hf)
-                              else flux_spectrum.(hf)
-                            in
-                            let rr_w = ss_rx_weight_fine rx_ss hf *. w_hf in
-                            num := !num +. (fv *. rr_w);
-                            den := !den +. rr_w;
-                            fallback_num := !fallback_num +. (fv *. w_hf)
+                            let fv = nuc.f_factors.(fine_base + hf) in
+                            let w_hf = w_spec.(hf) in
+                            let rr_w = rx_w.(hf) *. w_hf in
+                            num <- num +. (fv *. rr_w);
+                            den <- den +. rr_w;
+                            fallback_num <- fallback_num +. (fv *. w_hf)
                           done;
-                          let out_idx =
-                            (((((rx_ss * n_t) + it) * n_s0) + is) * g_coarse) + gc
-                          in
-                          f_factors.(out_idx)
-                          <- (if !den > 0.0 then !num /. !den else !fallback_num /. sp_c)
+                          f_factors.(coarse_base + gc)
+                          <- (if den > 0.0 then num /. den else fallback_num /. sp_c)
                         done
                       done
                     done
@@ -251,60 +261,67 @@ let collapse_bundle
                       let dense = Array.make (g_coarse * g_coarse) 0.0 in
                       for dst_h = 0 to g_fine - 1 do
                         let dst_c = Group_idx.of_int_dst fine_to_coarse.(dst_h) in
+                        let d_off = Group_idx.to_int_dst dst_c * g_coarse in
                         for k = mf.indptr.(dst_h) to mf.indptr.(dst_h + 1) - 1 do
                           let src_h = mf.indices.(k) in
                           let src_c = Group_idx.of_int_src fine_to_coarse.(src_h) in
-                          let d = Group_idx.to_int_dst dst_c in
                           let s = Group_idx.to_int_src src_c in
-                          dense.((d * g_coarse) + s)
-                          <- dense.((d * g_coarse) + s) +. (mf.values.(k) *. wl.(src_h))
+                          dense.(d_off + s)
+                          <- dense.(d_off + s) +. (mf.values.(k) *. wl.(src_h))
                         done
                       done;
-                      for src = 0 to g_coarse - 1 do
-                        for dst = 0 to g_coarse - 1 do
-                          dense.((dst * g_coarse) + src)
-                          <- dense.((dst * g_coarse) + src) /. wl_c.(src)
+                      for dst = 0 to g_coarse - 1 do
+                        let row = dst * g_coarse in
+                        for src = 0 to g_coarse - 1 do
+                          dense.(row + src) <- dense.(row + src) /. wl_c.(src)
                         done
                       done;
                       if l = 0
                       then
                         for src = 0 to g_coarse - 1 do
-                          let off = ref 0.0 in
+                          let mutable off = 0.0 in
                           for dst = 0 to g_coarse - 1 do
                             if dst <> src
-                            then off := !off +. dense.((dst * g_coarse) + src)
+                            then off <- off +. dense.((dst * g_coarse) + src)
                           done;
                           let sig_t = sigma_inf.((idx_t * g_coarse) + src) in
                           let sig_a = sigma_inf.((idx_a * g_coarse) + src) in
                           let sig_n2n = sigma_inf.((idx_n2n * g_coarse) + src) in
                           let sig_n3n =
-                            match find_index b.meta.rx_names "n3n" with
-                            | Some idx_n3n -> sigma_inf.((idx_n3n * g_coarse) + src)
+                            match idx_n3n with
+                            | Some i3 -> sigma_inf.((i3 * g_coarse) + src)
                             | None -> 0.0
                           in
                           dense.((src * g_coarse) + src)
-                          <- sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. !off
+                          <- sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. off
                         done;
+                      (* Count-then-fill CSR in O(G_coarse^2), zero intermediate lists *)
                       let indptr = Array.make (g_coarse + 1) 0 in
-                      let idxs = ref [] in
-                      let vals = ref [] in
+                      let mutable nnz = 0 in
                       for dst = 0 to g_coarse - 1 do
-                        indptr.(dst) <- List.length !idxs;
+                        indptr.(dst) <- nnz;
+                        let row = dst * g_coarse in
                         for src = 0 to g_coarse - 1 do
-                          let v = dense.((dst * g_coarse) + src) in
-                          if v <> 0.0 || (l = 0 && dst = src)
-                          then (
-                            idxs := src :: !idxs;
-                            vals := v :: !vals)
+                          let v = dense.(row + src) in
+                          if v <> 0.0 || (l = 0 && dst = src) then nnz <- nnz + 1
                         done
                       done;
-                      indptr.(g_coarse) <- List.length !idxs;
-                      { n_rows = g_coarse
-                      ; n_cols = g_coarse
-                      ; indptr
-                      ; indices = Array.of_list (List.rev !idxs)
-                      ; values = Array.of_list (List.rev !vals)
-                      })
+                      indptr.(g_coarse) <- nnz;
+                      let indices = Array.make nnz 0 in
+                      let values = Array.make nnz 0.0 in
+                      let mutable pos = 0 in
+                      for dst = 0 to g_coarse - 1 do
+                        let row = dst * g_coarse in
+                        for src = 0 to g_coarse - 1 do
+                          let v = dense.(row + src) in
+                          if v <> 0.0 || (l = 0 && dst = src)
+                          then (
+                            indices.(pos) <- src;
+                            values.(pos) <- v;
+                            pos <- pos + 1)
+                        done
+                      done;
+                      { n_rows = g_coarse; n_cols = g_coarse; indptr; indices; values })
                   in
                   (* 4. Fission spectra chi (summed, normalized) & nu (fission-rate
                      weighted) *)
@@ -472,7 +489,10 @@ let collapse_bundle
                      ; covariances = [||]
                      }
                    in
-                   (match Validate.validate_bundle collapsed with
-                    | Error _ as e -> e
-                    | Ok () -> Ok collapsed))))))
+                   if validate
+                   then (
+                     match Validate.validate_bundle collapsed with
+                     | Error _ as e -> e
+                     | Ok () -> Ok collapsed)
+                   else Ok collapsed)))))
 ;;

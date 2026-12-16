@@ -140,6 +140,34 @@ let off_diag_column_sum (m : csr_matrix) src_g =
 
 let diag_entry (m : csr_matrix) g = F.to_float (diag_entry_u m g)
 
+(** Single-pass O(nnz) computation of off-diagonal column sums and diagonal entries of
+    [m], matching [off_diag_column_sum_u] and [diag_entry_u] accumulation order
+    bit-for-bit. Checked [@zero_alloc] by the OxCaml compiler. *)
+let[@zero_alloc] csr_column_sums_and_diags_into
+  (m : csr_matrix)
+  ~(off_diag : float array)
+  ~(diag : float array)
+  =
+  let g = m.n_rows in
+  for i = 0 to g - 1 do
+    Array.unsafe_set off_diag i 0.0;
+    Array.unsafe_set diag i 0.0
+  done;
+  let indptr = m.indptr in
+  let indices = m.indices in
+  let values = m.values in
+  for dst = 0 to g - 1 do
+    let k_end = Array.unsafe_get indptr (dst + 1) - 1 in
+    for k = Array.unsafe_get indptr dst to k_end do
+      let src = Array.unsafe_get indices k in
+      let v = Array.unsafe_get values k in
+      if src = dst
+      then Array.unsafe_set diag dst v
+      else Array.unsafe_set off_diag src (Array.unsafe_get off_diag src +. v)
+    done
+  done
+;;
+
 (** Schema 2.0.0 covariances: one per bundle nuclide at most, [G] groups, distinct
     positive u32 reaction codes, [N * N] finite matrices ([N = R * G]), [rel_cov]
     symmetric within [1e-12] of its largest entry with a non-negative diagonal, [factor]
@@ -309,6 +337,7 @@ let validate_bundle (b : bundle) =
       with
       | Some idx_t, Some idx_a, Some idx_f, Some idx_n2n ->
         let idx_nu_f = find_index b.meta.rx_names "nu_fission" in
+        let idx_n3n = find_index b.meta.rx_names "n3n" in
         let check_nuclide (nuc : nuclide_data) =
           let zai = Nuclide_id.to_int nuc.zai in
           if (not (Float.is_finite nuc.atomic_mass_amu)) || nuc.atomic_mass_amu <= 0.0
@@ -636,8 +665,15 @@ let validate_bundle (b : bundle) =
                                   "nuclide %d: negative or non-finite fission yield"
                                   zai)
                            else (
-                             (* NJOY GROUPR neutron-production closure check *)
+                             (* NJOY GROUPR neutron-production closure check: single
+                                O(nnz) CSR pass *)
                              let s0 = nuc.scatter_l.(0) in
+                             let off_diag_arr = Array.make g 0.0 in
+                             let diag_arr = Array.make g 0.0 in
+                             csr_column_sums_and_diags_into
+                               s0
+                               ~off_diag:off_diag_arr
+                               ~diag:diag_arr;
                              let rec check_g src_g =
                                if src_g >= g
                                then Ok ()
@@ -646,11 +682,11 @@ let validate_bundle (b : bundle) =
                                  let sig_a = nuc.sigma_inf.((idx_a * g) + src_g) in
                                  let sig_n2n = nuc.sigma_inf.((idx_n2n * g) + src_g) in
                                  let sig_n3n =
-                                   match find_index b.meta.rx_names "n3n" with
-                                   | Some idx_n3n -> nuc.sigma_inf.((idx_n3n * g) + src_g)
+                                   match idx_n3n with
+                                   | Some idx -> nuc.sigma_inf.((idx * g) + src_g)
                                    | None -> 0.0
                                  in
-                                 let off_diag = off_diag_column_sum s0 src_g in
+                                 let off_diag = Array.unsafe_get off_diag_arr src_g in
                                  let expected =
                                    sig_t
                                    -. sig_a
@@ -658,7 +694,7 @@ let validate_bundle (b : bundle) =
                                    +. (2.0 *. sig_n3n)
                                    -. off_diag
                                  in
-                                 let actual = diag_entry s0 src_g in
+                                 let actual = Array.unsafe_get diag_arr src_g in
                                  let tol = 1e-9 *. Float.max 1.0 (Float.abs sig_t) in
                                  if expected < -1e-11
                                  then

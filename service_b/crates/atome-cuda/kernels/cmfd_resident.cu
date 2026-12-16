@@ -690,3 +690,287 @@ extern "C" __global__ void coarse_bicg_p_f64(
     }
     p[i] = r[i] + beta * (p[i] - omega * v[i]);
 }
+
+// Virtual-block deterministic (a.a, a.b, b.b) reduction inside a single 256-thread CTA:
+// sums the exact same `n_vblocks` virtual-block trees in ascending block order as
+// `cmfd_dot3_partials_f64` + host block-order accumulation, reproducing `HostCoarseLinAlg::dot3`
+// bit for bit without any inter-block synchronization or host syncs.
+__device__ __forceinline__ void coarse_dot3_1block(
+    int n,
+    int n_vblocks,
+    const double* __restrict__ a,
+    const double* __restrict__ b,
+    double* s_a,
+    double* s_b,
+    double* s_c,
+    double* s_out) {
+    int tid = static_cast<int>(threadIdx.x);
+    long long stride = static_cast<long long>(n_vblocks) * 256;
+    double sum0 = 0.0;
+    double sum1 = 0.0;
+    double sum2 = 0.0;
+    for (int blk = 0; blk < n_vblocks; ++blk) {
+        double aa = 0.0;
+        double ab = 0.0;
+        double bb = 0.0;
+        for (long long i = static_cast<long long>(blk) * 256 + tid; i < n; i += stride) {
+            double av = a[i];
+            double bv = b[i];
+            aa += av * av;
+            ab += av * bv;
+            bb += bv * bv;
+        }
+        s_a[tid] = aa;
+        s_b[tid] = ab;
+        s_c[tid] = bb;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                s_a[tid] += s_a[tid + s];
+                s_b[tid] += s_b[tid + s];
+                s_c[tid] += s_c[tid + s];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            sum0 += s_a[0];
+            sum1 += s_b[0];
+            sum2 += s_c[0];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        s_out[0] = sum0;
+        s_out[1] = sum1;
+        s_out[2] = sum2;
+    }
+    __syncthreads();
+}
+
+/*@
+  context_everywhere n >= 0 && n_vblocks >= 1 && blockDim.x == 256 && gridDim.x == 1;
+  context \pointer(indptr, n + 1, read) && \pointer(diag, n, read) && \pointer(diag_f, n, read)
+       && \pointer(b_vec, n, read) && \pointer(x0_vec, n, read)
+       && \pointer(phi_t, n, write) && \pointer(r, n, write) && \pointer(r0, n, write)
+       && \pointer(p, n, write) && \pointer(y, n, write) && \pointer(v, n, write)
+       && \pointer(s, n, write) && \pointer(z, n, write) && \pointer(t, n, write)
+       && \pointer(status_out, 2, write);
+  ensures phi_t receives the bit-exact HostCoarseLinAlg BiCGSTAB iterate and status_out[0..2] receives (converged, iters);
+@*/
+// L1: Single-CTA persistent right-preconditioned Jacobi BiCGSTAB for (M - inv_ks F) x = b.
+// Eliminates ~10 launches and 3 blocking PCIe syncs per iteration while staying bit-exact with
+// `HostCoarseLinAlg` under --fmad=false.
+extern "C" __global__ void coarse_bicgstab_1block_f64(
+    int n,
+    int n_vblocks,
+    double inv_ks,
+    double tol,
+    int max_iter,
+    const int* __restrict__ indptr,
+    const int* __restrict__ indices,
+    const double* __restrict__ vals,
+    const double* __restrict__ diag,
+    const double* __restrict__ diag_f,
+    const double* __restrict__ b_vec,
+    const double* __restrict__ x0_vec,
+    double* __restrict__ phi_t,
+    double* __restrict__ r,
+    double* __restrict__ r0,
+    double* __restrict__ p,
+    double* __restrict__ y,
+    double* __restrict__ v,
+    double* __restrict__ s,
+    double* __restrict__ z,
+    double* __restrict__ t,
+    int* __restrict__ status_out) {
+    __shared__ double s_a[256];
+    __shared__ double s_b[256];
+    __shared__ double s_c[256];
+    __shared__ double s_dot[3];
+    __shared__ double s_sc[4]; // [0]=alpha, [1]=omega, [2]=beta, [3]=rho
+    __shared__ int s_state[2]; // [0]: 0=run, 1=converged, 2=failed; [1]=iters
+    int tid = static_cast<int>(threadIdx.x);
+
+    coarse_dot3_1block(n, n_vblocks, b_vec, b_vec, s_a, s_b, s_c, s_dot);
+    double b_norm = sqrt(s_dot[0]);
+    if (!isfinite(b_norm)) {
+        if (tid == 0) {
+            status_out[0] = 0;
+            status_out[1] = 0;
+        }
+        return;
+    }
+    if (b_norm == 0.0) {
+        for (int i = tid; i < n; i += 256) {
+            phi_t[i] = 0.0 * b_vec[i];
+        }
+        if (tid == 0) {
+            status_out[0] = 1;
+            status_out[1] = 0;
+        }
+        return;
+    }
+    double abs_tol = tol * b_norm;
+    double b2 = b_norm * b_norm;
+    double breakdown = 1.0e-30 * ((b2 > 1.0e-300) ? b2 : 1.0e-300);
+
+    for (int i = tid; i < n; i += 256) {
+        phi_t[i] = 1.0 * x0_vec[i];
+    }
+    __syncthreads();
+    for (int i = tid; i < n; i += 256) {
+        double acc = 0.0;
+        int p_end = indptr[i + 1];
+        for (int k = indptr[i]; k < p_end; ++k) {
+            acc += vals[k] * phi_t[indices[k]];
+        }
+        v[i] = acc - inv_ks * diag_f[i] * phi_t[i];
+    }
+    __syncthreads();
+    for (int i = tid; i < n; i += 256) {
+        r[i] = 1.0 * b_vec[i] + (-1.0) * v[i];
+    }
+    __syncthreads();
+    coarse_dot3_1block(n, n_vblocks, r, r, s_a, s_b, s_c, s_dot);
+    if (sqrt(s_dot[0]) <= abs_tol) {
+        if (tid == 0) {
+            status_out[0] = 1;
+            status_out[1] = 0;
+        }
+        return;
+    }
+    for (int i = tid; i < n; i += 256) {
+        r0[i] = 1.0 * r[i];
+        p[i] = 1.0 * r[i];
+    }
+    if (tid == 0) {
+        s_sc[3] = s_dot[0];
+        s_state[0] = 0;
+        s_state[1] = max_iter;
+    }
+    __syncthreads();
+
+    for (int iter = 0; iter < max_iter; ++iter) {
+        double rho = s_sc[3];
+        if (fabs(rho) <= breakdown || !isfinite(rho)) {
+            if (tid == 0) {
+                s_state[0] = 2;
+                s_state[1] = iter;
+            }
+            __syncthreads();
+            break;
+        }
+        for (int i = tid; i < n; i += 256) {
+            double dd = diag[i] - inv_ks * diag_f[i];
+            y[i] = (dd != 0.0 && isfinite(dd)) ? p[i] / dd : p[i];
+        }
+        __syncthreads();
+        for (int i = tid; i < n; i += 256) {
+            double acc = 0.0;
+            int p_end = indptr[i + 1];
+            for (int k = indptr[i]; k < p_end; ++k) {
+                acc += vals[k] * y[indices[k]];
+            }
+            v[i] = acc - inv_ks * diag_f[i] * y[i];
+        }
+        __syncthreads();
+        coarse_dot3_1block(n, n_vblocks, v, r0, s_a, s_b, s_c, s_dot);
+        double rv = s_dot[1];
+        if (fabs(rv) <= breakdown || !isfinite(rv)) {
+            if (tid == 0) {
+                s_state[0] = 2;
+                s_state[1] = iter;
+            }
+            __syncthreads();
+            break;
+        }
+        double alpha = rho / rv;
+        for (int i = tid; i < n; i += 256) {
+            s[i] = 1.0 * r[i] + (-alpha) * v[i];
+        }
+        __syncthreads();
+        for (int i = tid; i < n; i += 256) {
+            double dd = diag[i] - inv_ks * diag_f[i];
+            z[i] = (dd != 0.0 && isfinite(dd)) ? s[i] / dd : s[i];
+        }
+        __syncthreads();
+        for (int i = tid; i < n; i += 256) {
+            double acc = 0.0;
+            int p_end = indptr[i + 1];
+            for (int k = indptr[i]; k < p_end; ++k) {
+                acc += vals[k] * z[indices[k]];
+            }
+            t[i] = acc - inv_ks * diag_f[i] * z[i];
+        }
+        __syncthreads();
+        coarse_dot3_1block(n, n_vblocks, t, s, s_a, s_b, s_c, s_dot);
+        double tt = s_dot[0];
+        double ts = s_dot[1];
+        double ss = s_dot[2];
+        if (sqrt(ss) <= abs_tol) {
+            for (int i = tid; i < n; i += 256) {
+                phi_t[i] = phi_t[i] + alpha * y[i];
+            }
+            if (tid == 0) {
+                s_state[0] = 1;
+                s_state[1] = iter + 1;
+            }
+            __syncthreads();
+            break;
+        }
+        if (tt <= breakdown || !isfinite(tt)) {
+            if (tid == 0) {
+                s_state[0] = 2;
+                s_state[1] = iter + 1;
+            }
+            __syncthreads();
+            break;
+        }
+        double omega = ts / tt;
+        for (int i = tid; i < n; i += 256) {
+            phi_t[i] = (phi_t[i] + alpha * y[i]) + omega * z[i];
+            r[i] = s[i] - omega * t[i];
+        }
+        __syncthreads();
+        coarse_dot3_1block(n, n_vblocks, r, r0, s_a, s_b, s_c, s_dot);
+        double rr_new = s_dot[0];
+        double rho_new = s_dot[1];
+        double r_norm = sqrt(rr_new);
+        if (!isfinite(r_norm)) {
+            if (tid == 0) {
+                s_state[0] = 2;
+                s_state[1] = iter + 1;
+            }
+            __syncthreads();
+            break;
+        }
+        if (r_norm <= abs_tol) {
+            if (tid == 0) {
+                s_state[0] = 1;
+                s_state[1] = iter + 1;
+            }
+            __syncthreads();
+            break;
+        }
+        if (fabs(omega) <= 1.0e-30) {
+            if (tid == 0) {
+                s_state[0] = 2;
+                s_state[1] = iter + 1;
+            }
+            __syncthreads();
+            break;
+        }
+        double beta = (rho_new / rho) * (alpha / omega);
+        for (int i = tid; i < n; i += 256) {
+            p[i] = r[i] + beta * (p[i] - omega * v[i]);
+        }
+        if (tid == 0) {
+            s_sc[3] = rho_new;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        status_out[0] = (s_state[0] == 1) ? 1 : 0;
+        status_out[1] = s_state[1];
+    }
+}

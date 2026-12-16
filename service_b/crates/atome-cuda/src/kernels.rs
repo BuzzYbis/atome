@@ -133,6 +133,8 @@ pub struct GpuKernelLibrary {
     pub subchannel_pin_tdma_f64: cudarc::driver::CudaFunction,
     /// Per-pin radial `TDMA` with per-SA `k_fuel`, `h_gap` scaling and 3100 K hold (M8c Regime A).
     pub subchannel_pin_tdma_scaled_f64: cudarc::driver::CudaFunction,
+    /// Device-side per-`(sa, iz)` reduction of Tier 2b subchannel/pin fields for Regime A TH feedback.
+    pub subchannel_reduce_sa_feedback_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: unit leading moment initial flux.
     pub cmfd_flat_init_f64: cudarc::driver::CudaFunction,
     /// Resident CMFD: fission source `F x` / `F^T x`.
@@ -173,6 +175,8 @@ pub struct GpuKernelLibrary {
     pub coarse_bicg_xr_f64: cudarc::driver::CudaFunction,
     /// Coarse solver: `BiCGSTAB` search-direction update.
     pub coarse_bicg_p_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver (L1): single-CTA persistent bit-exact Jacobi `BiCGSTAB`.
+    pub coarse_bicgstab_1block_f64: cudarc::driver::CudaFunction,
     /// Total time spent compiling/loading NVRTC PTX modules during initialization `[s]`.
     pub nvrtc_init_s: f64,
     /// Number of NVRTC modules served from SHA-256 disk PTX cache.
@@ -199,13 +203,36 @@ fn compile_and_load_module(
 }
 
 #[cfg(feature = "cuda")]
+#[allow(
+    clippy::print_stderr,
+    reason = "optional ATOME_GPU_KERNEL_STATS=1 telemetry reports register/local/shared usage"
+)]
 fn load_fn(
     module: &std::sync::Arc<cudarc::driver::CudaModule>,
     fn_name: &str,
 ) -> Result<cudarc::driver::CudaFunction, SolverErr> {
-    module
+    let func = module
         .load_function(fn_name)
-        .map_err(|e| SolverErr::InvalidInput(format!("load CUDA function {fn_name}: {e:?}")))
+        .map_err(|e| SolverErr::InvalidInput(format!("load CUDA function {fn_name}: {e:?}")))?;
+    if std::env::var("ATOME_GPU_KERNEL_STATS").is_ok_and(|v| v.trim() == "1") {
+        use cudarc::driver::sys::CUfunction_attribute;
+        let regs = func
+            .get_attribute(CUfunction_attribute::CU_FUNC_ATTRIBUTE_NUM_REGS)
+            .unwrap_or(-1);
+        let local_b = func
+            .get_attribute(CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)
+            .unwrap_or(-1);
+        let shared_b = func
+            .get_attribute(CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
+            .unwrap_or(-1);
+        let max_t = func
+            .get_attribute(CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
+            .unwrap_or(-1);
+        eprintln!(
+            "[atome-cuda-stats] {fn_name}: regs={regs} local_B={local_b} shared_B={shared_b} max_threads={max_t}"
+        );
+    }
+    Ok(func)
 }
 
 #[cfg(feature = "cuda")]
@@ -305,6 +332,10 @@ impl GpuKernelLibrary {
             )?,
             subchannel_pin_tdma_f64: load_fn(&m_sub, "subchannel_pin_tdma_f64")?,
             subchannel_pin_tdma_scaled_f64: load_fn(&m_sub, "subchannel_pin_tdma_scaled_f64")?,
+            subchannel_reduce_sa_feedback_f64: load_fn(
+                &m_sub,
+                "subchannel_reduce_sa_feedback_f64",
+            )?,
             cmfd_flat_init_f64: load_fn(&m_res, "cmfd_flat_init_f64")?,
             cmfd_fission_f64: load_fn(&m_res, "cmfd_fission_f64")?,
             cmfd_scale_copy_f64: load_fn(&m_res, "cmfd_scale_copy_f64")?,
@@ -325,6 +356,7 @@ impl GpuKernelLibrary {
             coarse_axpy_f64: load_fn(&m_res, "coarse_axpy_f64")?,
             coarse_bicg_xr_f64: load_fn(&m_res, "coarse_bicg_xr_f64")?,
             coarse_bicg_p_f64: load_fn(&m_res, "coarse_bicg_p_f64")?,
+            coarse_bicgstab_1block_f64: load_fn(&m_res, "coarse_bicgstab_1block_f64")?,
             nvrtc_init_s: t_init.elapsed().as_secs_f64(),
             ptx_cache_hits: hits,
             ptx_cache_misses: misses,

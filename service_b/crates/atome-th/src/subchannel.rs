@@ -333,6 +333,7 @@ struct LayerCouplingConsts<'a> {
 )]
 fn solve_subchannel_layer_enthalpy(
     graph: &SubchannelGraph,
+    adj_g_over_d: &[f64],
     mdot_sub: &[f64],
     h_bot: &[f64],
     q_sub: &[f64],
@@ -340,9 +341,9 @@ fn solve_subchannel_layer_enthalpy(
     cfg: &SubchannelConfig,
     h_cur: &mut [f64],
     t_cur: &mut [f64],
+    cp_cur: &mut [f64],
 ) -> Result<(), SolverErr> {
     let n_sub = graph.n_sub;
-    let mut cp_cur = vec![1270.0_f64; n_sub];
     for i in 0..n_sub {
         t_cur[i] = c
             .eos
@@ -363,16 +364,21 @@ fn solve_subchannel_layer_enthalpy(
             }
             let mut diag = mdot_sub[i] + c.cap_layer.map_or(0.0, |cap| cap[i]);
             let mut m_sw_net = 0.0_f64;
-            for k in s..e {
-                let nbr = usize::try_from(graph.adj_col_idx[k]).unwrap_or(0);
-                let g_over_d = graph.adj_gap_width_m[k] / graph.adj_centroid_dist_m[k];
+            for ((&col_i, &g_over_d), (&sw_dir, &gap_w)) in
+                graph.adj_col_idx[s..e].iter().zip(&adj_g_over_d[s..e]).zip(
+                    graph.adj_swirl_dir[s..e]
+                        .iter()
+                        .zip(&graph.adj_gap_width_m[s..e]),
+                )
+            {
+                let nbr = usize::try_from(col_i).unwrap_or(0);
                 let u_ij = (c.mix_coeff + c.cond_coeff) * c.dz_m * g_over_d;
                 res += u_ij * (t_cur[i] - t_cur[nbr]);
                 diag += u_ij / cp_cur[i];
 
-                let sd = swirl_sign_f64(graph.adj_swirl_dir[k]);
+                let sd = swirl_sign_f64(sw_dir);
                 if sd != 0.0 {
-                    let m_swirl = c.swirl_coeff * graph.adj_gap_width_m[k] * c.dz_m;
+                    let m_swirl = c.swirl_coeff * gap_w * c.dz_m;
                     if sd > 0.0 {
                         m_sw_net += m_swirl;
                         diag += m_swirl;
@@ -821,6 +827,14 @@ fn march_subchannel_axial_layers(
     let mut t_cur = vec![t_in_k; n_sub];
     let mut h_prev_l = vec![0.0_f64; n_sub];
     let mut cap_l = vec![0.0_f64; n_sub];
+    let mut cp_cur = vec![1270.0_f64; n_sub];
+    let adj_g_over_d: Vec<f64> = spec
+        .graph
+        .adj_gap_width_m
+        .iter()
+        .zip(&spec.graph.adj_centroid_dist_m)
+        .map(|(&gw, &d)| gw / d)
+        .collect();
 
     for iz in 0..n_axial {
         gather_layer_subchannel_heat(&spec.graph, pin_power_w, iz, n_axial, &mut q_sub);
@@ -878,6 +892,7 @@ fn march_subchannel_axial_layers(
         };
         solve_subchannel_layer_enthalpy(
             &spec.graph,
+            &adj_g_over_d,
             mdot_sub,
             &h_bot,
             &q_sub,
@@ -885,6 +900,7 @@ fn march_subchannel_axial_layers(
             cfg,
             &mut h_cur,
             &mut t_cur,
+            &mut cp_cur,
         )?;
         for sc in 0..n_sub {
             let idx = sc * n_axial + iz;

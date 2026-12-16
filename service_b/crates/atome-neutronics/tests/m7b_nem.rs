@@ -1607,3 +1607,44 @@ fn nem_coarse_offload_converges_to_the_cpu_nodal_eigenpair() {
         }
     }
 }
+
+#[test]
+fn nem_warm_start_preserves_keff_and_cuts_nodal_updates() {
+    let tol = EigenTol::production();
+    let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+        mode: TransportMode::TransportSp3,
+        tl_order: TransverseLeakageOrder::Quadratic,
+        d_hat_tol: 1.0e-9,
+        ..Default::default()
+    });
+    let (mesh, mut xs) = build_7hex_heterogeneous_core(10, 2, HexSubdivision::Tri(1));
+    let setup = atome_neutronics::NemMeshSetup::build(&mesh).unwrap();
+    let (cold, warm) = nem
+        .solve_eigenvalue_warm(&mesh, &xs, &tol, Some(&setup), None, None)
+        .unwrap();
+
+    // Perturb fission XS slightly (+0.2%) as in a coupled TH/depletion substep.
+    for v in &mut xs.nu_sig_f {
+        *v *= 1.002;
+    }
+    let (cold_pert, _) = nem
+        .solve_eigenvalue_warm(&mesh, &xs, &tol, Some(&setup), None, None)
+        .unwrap();
+    let (warm_pert, _) = nem
+        .solve_eigenvalue_warm(&mesh, &xs, &tol, Some(&setup), Some(&warm), None)
+        .unwrap();
+    let dk_pcm = (warm_pert.keff - cold_pert.keff).abs() * 1.0e5;
+    assert!(
+        dk_pcm < 1.0e-4,
+        "warm start k mismatch {dk_pcm:.3e} pcm (cold={}, warm={})",
+        cold_pert.keff,
+        warm_pert.keff
+    );
+    assert!(
+        warm_pert.nodal_updates < cold_pert.nodal_updates,
+        "warm start should reduce nodal updates (warm={} vs cold={}, base={})",
+        warm_pert.nodal_updates,
+        cold_pert.nodal_updates,
+        cold.nodal_updates
+    );
+}

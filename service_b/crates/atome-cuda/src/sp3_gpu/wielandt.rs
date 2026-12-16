@@ -37,8 +37,10 @@ pub struct GpuWielandtStats {
     pub sweep_ns: u64,
     /// Multigroup Gauss-Seidel passes of the loss sweeps.
     pub group_sweeps: u64,
-    /// Bytes moved between host and device.
+    /// Bytes moved between host and device (`PCIe` transfers only).
     pub bytes_moved: usize,
+    /// Analytical device memory traffic of within-group PCG solves `[B]`.
+    pub device_bytes: usize,
 }
 
 fn dev_err(what: &str, e: impl std::fmt::Debug) -> SolverErr {
@@ -576,7 +578,8 @@ impl<'a> GpuWielandt<'a> {
                         &mut bufs.d_phi0_cell,
                     )?;
                 }
-                let mut moved = 0_usize;
+                let mut pcie_bytes = 0_usize;
+                let mut dev_bytes = 0_usize;
                 for step in 0..ng {
                     let g = if self.adjoint { ng - 1 - step } else { step };
                     let _ = self.sp3.solve_within_group_device_pcg_f64(
@@ -591,10 +594,12 @@ impl<'a> GpuWielandt<'a> {
                         within_tol,
                         self.max_inner,
                         ws,
-                        &mut moved,
+                        &mut pcie_bytes,
+                        &mut dev_bytes,
                     )?;
                 }
-                self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(moved);
+                self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(pcie_bytes);
+                self.stats.device_bytes = self.stats.device_bytes.saturating_add(dev_bytes);
             }
             if !upscat {
                 return Ok(());

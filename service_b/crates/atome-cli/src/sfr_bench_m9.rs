@@ -376,7 +376,7 @@ impl HetCellTag {
 }
 
 fn pin_atom_fraction(zai: u32, tag: HetCellTag, f_p: f64) -> f64 {
-    let z = zai / 10_000;
+    let z = atome_kernel::zai::zai_decode_checked(zai).map_or(zai / 10_000, |(z, _, _)| z);
     let is_actinide_or_ox = z >= 89 || z == 8 || z == 99 || (30..=71).contains(&z);
     let is_steel = (22..=28).contains(&z) || z == 42 || z == 14;
     let is_boron_or_c = z == 5 || z == 6;
@@ -1804,13 +1804,22 @@ fn run_m9_cluster(
             &pattern,
         )
         .map_err(|e| format!("m9 het iso op: {e:?}"))?;
+        // Stage 3a verifies discrete adjoint parity `< 1e-5 pcm` (`1e-10` in k): enforce a matching
+        // solve tolerance even in `PrecisionTier::Fast` (`k_tol = 1e-8`) so both forward and
+        // adjoint converge well below the parity gate under strong 90%-enriched B4C SCP rods.
+        let adj_check_tol = EigenTol {
+            k_tol: params.tol.k_tol.min(1.0e-11),
+            flux_tol: params.tol.flux_tol.min(1.0e-9),
+            fiss_tol: params.tol.fiss_tol.min(1.0e-11),
+            inner_floor: params.tol.inner_floor.min(1.0e-12),
+        };
         let eig_het_iso = backend.solve_eigen_cmfd_partitioned(
             &mesh,
             &xs_het_iso,
             &op_het_iso,
             &neut.config,
             &cmfd_cfg,
-            &params.tol,
+            &adj_check_tol,
             Some((&eig_hom.solution.flux, eig_hom.solution.keff)),
             &partition,
         )?;
@@ -1821,7 +1830,7 @@ fn run_m9_cluster(
             &op_het_iso,
             &neut.config,
             &cmfd_cfg,
-            &params.tol,
+            &adj_check_tol,
             Some(k_tier3_het_iso),
             None,
             &partition,

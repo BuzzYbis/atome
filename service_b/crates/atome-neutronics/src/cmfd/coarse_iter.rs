@@ -222,6 +222,23 @@ pub trait CoarseLinAlg {
     /// # Errors
     /// Returns [`SolverErr`] on a length mismatch or transfer failure.
     fn read(&mut self, slot: CoarseSlot, out: &mut [f64]) -> Result<(), SolverErr>;
+
+    /// Optional fused right-preconditioned Jacobi `BiCGSTAB` for `(M - inv_ks F) x = b` into
+    /// [`CoarseSlot::PhiT`], warm-started from `x0`. Returning `Ok(None)` runs the primitive
+    /// step-by-step loop.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if the fused kernel launch or status transfer fails.
+    fn bicgstab_fused(
+        &mut self,
+        _inv_ks: f64,
+        _b: CoarseSlot,
+        _x0: CoarseSlot,
+        _tol: f64,
+        _max_iter: usize,
+    ) -> Result<Option<(bool, usize)>, SolverErr> {
+        Ok(None)
+    }
 }
 
 /// Grid of the device reductions over `n` elements (`1..=512` blocks of 256 threads).
@@ -593,6 +610,9 @@ fn bicgstab<L: CoarseLinAlg>(
     max_iter: usize,
 ) -> Result<InnerSolve, SolverErr> {
     use CoarseSlot::{P, PhiT, R, R0, S, T, V, Y, Z};
+    if let Some((converged, iters)) = la.bicgstab_fused(inv_ks, b, x0, tol, max_iter)? {
+        return Ok(InnerSolve { converged, iters });
+    }
     let fail = |iters| {
         Ok(InnerSolve {
             converged: false,

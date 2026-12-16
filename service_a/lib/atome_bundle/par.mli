@@ -28,3 +28,13 @@ val map_with_main
   -> 'a iarray
   -> main:(unit -> 'c)
   -> ('b, exn) result array * 'c
+
+(** Convenience wrapper around [map_with_main] with no separate main-domain task. *)
+val map
+  : ('a : value mod contended portable) 'b.
+  ?domains:int -> ('a -> 'b) @ portable -> 'a iarray -> ('b, exn) result array
+
+(** Convenience wrapper around [map_with_main] with no separate main-domain task. *)
+val map
+  : ('a : value mod contended portable) 'b.
+  ?domains:int -> ('a -> 'b) @ portable -> 'a iarray -> ('b, exn) result array

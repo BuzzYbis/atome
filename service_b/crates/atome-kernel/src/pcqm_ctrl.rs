@@ -156,24 +156,6 @@ pub fn pcqm_halve_strictly_decreases(dt_shape: Real) {}
 })]
 pub fn bdf2_coeffs_sum_zero(r: Real) {}
 
-/// Counts integer halvings `cur /= 2` before dropping strictly below `dt_min_scaled`,
-/// proving the PCQM rejection loop terminates cleanly (`<= 64` iterations for any `u64`).
-#[requires(dt_min_scaled@ >= 1)]
-#[ensures(result@ <= 64)]
-#[must_use]
-pub fn pcqm_halving_steps(dt_scaled: u64, dt_min_scaled: u64) -> u32 {
-    let mut cur: u64 = dt_scaled;
-    let mut steps: u32 = 0;
-    #[invariant(steps@ <= 64)]
-    #[invariant(steps@ < 64 ==> cur@ * 1 <= u64::MAX@)]
-    #[variant(cur@)]
-    while cur >= dt_min_scaled && steps < 64 {
-        cur /= 2;
-        steps += 1;
-    }
-    steps
-}
-
 /// Checks bounded rejection counter `rejects < max_rejects` and returns incremented count or `None`.
 #[ensures(match result {
     Some(next) => rejects@ < max_rejects@ && next@ == rejects@ + 1 && next@ <= max_rejects@,

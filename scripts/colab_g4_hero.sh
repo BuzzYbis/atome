@@ -10,6 +10,7 @@ Usage:
 Options:
   --regime <a|b|both>  Flagship regime (default: a)
   --precision <tier>   fast | standard | fine | ultra | extreme (default: ultra)
+  --tol <tier>         Optional M10 k-precision tier: precision (k<=1e-7) | basic (k<=1e-5)
   --replicas <N>       Wilks ensemble replica count (default: 59)
   --lanes <B>          Batched GPU/CPU lane count (default: regime default 32 or 59)
   --bundle <dir>       Optional Schema 1.5/2.0 NuclearDataBundle directory
@@ -24,6 +25,7 @@ EOF
 
 REGIME="a"
 PRECISION="ultra"
+TOL_TIER="${TOL:-}"
 REPLICAS="59"
 LANES=""
 BUNDLE_DIR=""
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     -h|--help) usage; exit 0 ;;
     --regime) REGIME="$2"; shift 2 ;;
     --precision) PRECISION="$2"; shift 2 ;;
+    --tol) TOL_TIER="$2"; shift 2 ;;
     --replicas) REPLICAS="$2"; shift 2 ;;
     --lanes) LANES="$2"; shift 2 ;;
     --bundle) BUNDLE_DIR="$2"; shift 2 ;;
@@ -58,6 +61,12 @@ case "${BACKEND}" in
   gpu|cpu) ;;
   *) echo "error: --backend must be gpu or cpu (got '${BACKEND}')" >&2; exit 2 ;;
 esac
+if [[ -n "${TOL_TIER}" ]]; then
+  case "${TOL_TIER}" in
+    precision|basic) ;;
+    *) echo "error: --tol must be precision or basic (got '${TOL_TIER}')" >&2; exit 2 ;;
+  esac
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -99,13 +108,14 @@ if [[ -z "${ATOME_BIN}" ]]; then
   if [[ "${BACKEND}" == "gpu" ]]; then
     run_cmd make -C "${ROOT_DIR}" release-cuda
   else
-    run_cmd bash -c "cd '${ROOT_DIR}/service_b' && cargo build --release -p atome-cli ${CLI_FEATURES} --locked"
+    run_cmd bash -c "cd '${ROOT_DIR}/service_b' && RUSTFLAGS=\"-C target-cpu=native \${RUSTFLAGS:-}\" cargo build --release -p atome-cli ${CLI_FEATURES} --locked"
   fi
   TARGET_BIN_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/service_b/target}"
   ATOME_BIN="${TARGET_BIN_DIR}/release/atome-cli"
 fi
 
 EXTRA_ARGS=(--regime "${REGIME}" --precision "${PRECISION}" --replicas "${REPLICAS}" --backend "${BACKEND}")
+[[ -n "${TOL_TIER}" ]] && EXTRA_ARGS+=(--tol "${TOL_TIER}")
 [[ -n "${LANES}" ]] && EXTRA_ARGS+=(--lanes "${LANES}")
 [[ -n "${BUNDLE_DIR}" ]] && EXTRA_ARGS+=(--bundle "${BUNDLE_DIR}")
 if [[ "${BACKEND}" == "gpu" ]]; then

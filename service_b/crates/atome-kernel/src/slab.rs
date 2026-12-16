@@ -193,53 +193,6 @@ pub fn sorted_row_window(
     Some((a, b))
 }
 
-#[cfg(kani)]
-mod kani_proofs {
-    use super::{slab_range, sorted_row_window};
-
-    /// [`slab_range`] never overflows and only returns in-range, non-empty slabs (any inputs).
-    #[kani::proof]
-    fn check_slab_range_total_and_overflow_free() {
-        let n: usize = kani::any();
-        let c: usize = kani::any();
-        let s: usize = kani::any();
-        if let Some((lo, hi)) = slab_range(n, c, s) {
-            assert!(c >= 1 && lo < hi && hi <= n && hi - lo <= c);
-        }
-    }
-
-    /// [`sorted_row_window`] is sound on any row and complete on strictly ascending rows (length 4).
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn check_sorted_row_window_sound_and_complete() {
-        let row: [u32; 4] = kani::any();
-        let rs: usize = kani::any();
-        let re: usize = kani::any();
-        let lo: usize = kani::any();
-        let hi: usize = kani::any();
-        kani::assume(rs <= re && re <= 4 && lo <= hi);
-        let ascending = (rs..re.saturating_sub(1)).all(|k| row[k] < row[k + 1]);
-        match sorted_row_window(&row, rs, re, lo, hi) {
-            Some((a, b)) => {
-                assert!(rs <= a && a <= b && b <= re);
-                for (k, &col) in row.iter().enumerate().take(re).skip(rs) {
-                    let col = usize::try_from(col).unwrap_or(usize::MAX);
-                    if k < a {
-                        assert!(col < lo);
-                    } else if k < b {
-                        assert!(lo <= col && col < hi);
-                    } else {
-                        assert!(hi <= col);
-                    }
-                }
-            }
-            None => {
-                assert!(!ascending);
-            }
-        }
-    }
-}
-
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::*;

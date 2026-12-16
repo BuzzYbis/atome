@@ -59,7 +59,9 @@ pub use sp3_gpu::{
 };
 #[cfg(feature = "cuda")]
 pub use subchannel_gpu::GpuSubchannelEngine;
-pub use subchannel_gpu::{GpuSubchannelBatchOut, estimate_tier2b_th_vram_bytes};
+pub use subchannel_gpu::{
+    GpuSubchannelBatchOut, GpuSubchannelBatchSummaryOut, estimate_tier2b_th_vram_bytes,
+};
 #[cfg(feature = "cuda")]
 pub use telemetry::GpuTelemetryTracker;
 pub use telemetry::{GpuTelemetrySample, apply_gpu_telemetry_to_metadata};

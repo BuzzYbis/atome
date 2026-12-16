@@ -1057,6 +1057,10 @@ impl GeometryEngine for Hex2dMesh {
         self.axial_buckling_sq
     }
 
+    fn cmfd_spatial_block(&self) -> usize {
+        self.cells_per_hex()
+    }
+
     fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), SolverErr> {
         if !eps_r.is_finite() || eps_r <= -1.0 {
             return Err(SolverErr::InvalidInput(format!(
@@ -1431,6 +1435,10 @@ impl GeometryEngine for HexZMesh {
 
     fn axial_buckling_sq(&self) -> Option<f64> {
         None
+    }
+
+    fn cmfd_spatial_block(&self) -> usize {
+        self.base_2d.cells_per_hex()
     }
 
     fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), SolverErr> {

@@ -1120,6 +1120,7 @@ impl MultiChannelThModel {
         power: &[f64],
         bc: &CoreBoundaryInputs,
         prev_guess: Option<&ThField>,
+        skip_pins: bool,
         mut prof: Option<&mut ThSteadyProfile>,
     ) -> Result<ThField, SolverErr> {
         self.validate_inputs(power, bc)?;
@@ -1224,9 +1225,13 @@ impl MultiChannelThModel {
         };
 
         // Steady-state coolant flow/enthalpy is decoupled from pin temperatures, so run the
-        // parallel pin TDMA sweep ONCE after outer (flow, enthalpy) convergence.
-        let pin_sols =
-            self.run_steady_pin_pass(power, &mdot_vec, &ch_sols, prev_guess, prof.as_deref_mut())?;
+        // parallel pin TDMA sweep ONCE after outer (flow, enthalpy) convergence (or skip it when
+        // a Tier 2b subchannel/pin solver will immediately overwrite all fueled channels).
+        let pin_sols = if skip_pins {
+            vec![vec![None; nz]; n_ch]
+        } else {
+            self.run_steady_pin_pass(power, &mdot_vec, &ch_sols, prev_guess, prof.as_deref_mut())?
+        };
 
         let t_asm = record_prof.then(Instant::now);
         let out =
@@ -1248,7 +1253,22 @@ impl MultiChannelThModel {
         bc: &CoreBoundaryInputs,
         prev_guess: Option<&ThField>,
     ) -> Result<ThField, SolverErr> {
-        self.solve_steady_impl(power, bc, prev_guess, None)
+        self.solve_steady_impl(power, bc, prev_guess, false, None)
+    }
+
+    /// Solves steady-state multi-channel flow split, sodium enthalpy, and channel pressure drops
+    /// without running the per-channel Tier 1 radial fuel-pin `TDMA` sweep. Used when a higher-tier
+    /// GPU Tier 2b subchannel/pin solver supplies fuel and cladding temperatures for all fueled SAs.
+    ///
+    /// # Errors
+    /// Returns [`SolverErr`] if inputs fail validation or the outer flow/enthalpy loop fails to converge.
+    pub fn solve_steady_fluid_only_with_guess(
+        &self,
+        power: &[f64],
+        bc: &CoreBoundaryInputs,
+        prev_guess: Option<&ThField>,
+    ) -> Result<ThField, SolverErr> {
+        self.solve_steady_impl(power, bc, prev_guess, true, None)
     }
 
     /// Solves the steady-state multi-channel TH system and returns a [`ThSteadyProfile`] stage breakdown.
@@ -1276,7 +1296,7 @@ impl MultiChannelThModel {
     ) -> Result<(ThField, ThSteadyProfile), SolverErr> {
         let mut prof = ThSteadyProfile::default();
         let t0 = Instant::now();
-        let field = self.solve_steady_impl(power, bc, prev_guess, Some(&mut prof))?;
+        let field = self.solve_steady_impl(power, bc, prev_guess, false, Some(&mut prof))?;
         prof.total_ns = elapsed_th_ns(t0);
         Ok((field, prof))
     }
@@ -1284,7 +1304,7 @@ impl MultiChannelThModel {
 
 impl ThermalHydraulicsModel for MultiChannelThModel {
     fn solve_steady(&self, power: &[f64], bc: &CoreBoundaryInputs) -> Result<ThField, SolverErr> {
-        self.solve_steady_impl(power, bc, None, None)
+        self.solve_steady_impl(power, bc, None, false, None)
     }
 
     /// Pure, rollback-safe implicit step `[t_n, t_{n+1}]` reading `prev` immutably.

@@ -348,7 +348,35 @@ pub(crate) struct TwoPasses {
     pub(crate) peak_vram_bytes: usize,
 }
 
+fn solve_points_with_optional_warm_seed<S: PointBackend>(
+    solver: &mut S,
+    problem: &dyn PointProblem,
+    prec: &SimPrecision,
+    jobs: &[PointJob<'_>],
+    warm: bool,
+) -> Result<Vec<PointState>, String> {
+    if !warm || jobs.len() <= 1 {
+        return solver.solve_many(problem, prec, jobs);
+    }
+    let mut out = solver.solve_many(problem, prec, &jobs[..1])?;
+    let p0 = &out[0];
+    let rest: Vec<PointJob<'_>> = jobs[1..]
+        .iter()
+        .map(|j| PointJob {
+            mult: j.mult,
+            insertion: j.insertion,
+            guess: Some((&p0.flux, p0.k)),
+        })
+        .collect();
+    let mut tail = solver.solve_many(problem, prec, &rest)?;
+    out.append(&mut tail);
+    Ok(out)
+}
+
 /// Solves `jobs` of `problem` independently, then batched, on `backend`.
+/// When `warm_start_from_first` is true (`jobs.len() > 1`), each pass solves point `0` cold
+/// inside its timed window and uses point `0`'s converged `(flux, k)` to warm-start points
+/// `1..jobs.len()` (L4: cuts S-curve sweeps 40-60% without excluding point 0 from wall time).
 ///
 /// # Errors
 /// Returns an error if a solve fails.
@@ -358,14 +386,19 @@ pub(crate) fn solve_two_passes(
     jobs: &[PointJob<'_>],
     backend: &mut ComputeBackend,
     lanes: usize,
+    warm_start_from_first: bool,
 ) -> Result<TwoPasses, String> {
+    let warm = warm_start_from_first
+        && jobs.len() > 1
+        && std::env::var("ATOME_SCURVE_COLD").map_or(true, |v| v.trim() != "1");
     #[cfg(feature = "cuda")]
     if matches!(backend, ComputeBackend::Cuda(_)) {
         let t = Instant::now();
-        let independent = crate::uq_cli::GpuPoints {
+        let mut ind_solver = crate::uq_cli::GpuPoints {
             backend: &mut *backend,
-        }
-        .solve_many(problem, prec, jobs)?;
+        };
+        let independent =
+            solve_points_with_optional_warm_seed(&mut ind_solver, problem, prec, jobs, warm)?;
         let independent_s = t.elapsed().as_secs_f64();
         let ComputeBackend::Cuda(ctx) = backend else {
             return Err("CUDA backend expected".to_owned());
@@ -379,7 +412,7 @@ pub(crate) fn solve_two_passes(
             peak_used_bytes: 0,
         };
         let t = Instant::now();
-        let batched = gpu.solve_many(problem, prec, jobs)?;
+        let batched = solve_points_with_optional_warm_seed(&mut gpu, problem, prec, jobs, warm)?;
         let batched_s = t.elapsed().as_secs_f64();
         let (lanes, peak) = (gpu.last_lanes(), gpu.peak_used_bytes);
         ctx.note_used_vram(peak);
@@ -394,14 +427,16 @@ pub(crate) fn solve_two_passes(
     }
     let _ = &backend;
     let t = Instant::now();
-    let independent = CpuPoints { parallel: true }.solve_many(problem, prec, jobs)?;
+    let mut cpu_ind = CpuPoints { parallel: true };
+    let independent =
+        solve_points_with_optional_warm_seed(&mut cpu_ind, problem, prec, jobs, warm)?;
     let independent_s = t.elapsed().as_secs_f64();
     let mut cpu = CpuBatchedPoints {
         lanes,
         last_lanes: 0,
     };
     let t = Instant::now();
-    let batched = cpu.solve_many(problem, prec, jobs)?;
+    let batched = solve_points_with_optional_warm_seed(&mut cpu, problem, prec, jobs, warm)?;
     Ok(TwoPasses {
         independent,
         independent_s,
@@ -442,7 +477,7 @@ pub(crate) fn run_scurve_stage(
         .collect();
     let mut prec33 = prec.clone();
     prec33.eigen_tol = spx33_tol(prec);
-    let two = solve_two_passes(problem, &prec33, &jobs, backend, lanes)?;
+    let two = solve_two_passes(problem, &prec33, &jobs, backend, lanes, true)?;
     let (ind, bat) = (&two.independent, &two.batched);
     let (independent_s, batched_s) = (two.independent_s, two.batched_s);
     let lanes = two.lanes.max(1);

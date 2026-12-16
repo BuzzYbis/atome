@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_bondarenko_radix_step": { "prover": "z3", "time": 0.008 } }
+  }
+}

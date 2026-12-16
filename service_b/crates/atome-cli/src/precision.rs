@@ -781,6 +781,11 @@ pub(crate) fn parse_precision_flag(
             prec.apply_subdiv_override(s)?;
             Ok(true)
         }
+        "--tol" => {
+            let tier = crate::m10_cpu_drivers::M10Tol::parse(next_val(args, i, "--tol")?)?;
+            prec.eigen_tol = tier.eigen_tol();
+            Ok(true)
+        }
         "--k-tol" => {
             prec.eigen_tol.k_tol = parse_pos_f64_flag(args, i, "--k-tol")?;
             Ok(true)
@@ -986,6 +991,26 @@ mod tests {
         assert_eq!(prec.m8a_nhot, 19);
         assert_eq!(prec.m8b_cram_zones, 4096);
         assert!((prec.eigen_tol.k_tol - 1.0e-13).abs() < 1.0e-18);
+    }
+
+    #[test]
+    fn parse_m10_tol_tier_preserves_mesh_precision() {
+        for (tier_str, exp_k, exp_flux) in
+            [("precision", 1.0e-7, 1.0e-5), ("basic", 1.0e-5, 1.0e-3)]
+        {
+            let args: Vec<String> = ["--precision", "extreme", "--tol", tier_str]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let mut prec = SimPrecision::standard();
+            let mut i = 0_usize;
+            while i < args.len() {
+                assert!(parse_precision_flag(&args, &mut i, &mut prec).unwrap());
+            }
+            assert_eq!(prec.tier, PrecisionTier::Extreme);
+            assert!((prec.eigen_tol.k_tol - exp_k).abs() < 1.0e-18);
+            assert!((prec.eigen_tol.flux_tol - exp_flux).abs() < 1.0e-18);
+        }
     }
 
     #[test]

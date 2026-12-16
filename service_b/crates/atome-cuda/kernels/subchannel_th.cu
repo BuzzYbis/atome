@@ -490,16 +490,11 @@ __device__ __forceinline__ void dev_subchannel_pin_tdma_f64(
     int sa = static_cast<int>(gid / n_pins);
     int pin = static_cast<int>(gid - static_cast<long long>(sa) * n_pins);
 
+    // L11: 3 local arrays instead of 10 (1,536 B vs. 5,120 B/thread local memory spill):
+    // conductivities, conductances, and tridiagonal diagonals stream in scalar registers.
     double t_cur[ATOME_MAX_NR];
-    double k_sh[ATOME_MAX_NR];
-    double g_face[ATOME_MAX_NR];
-    double a[ATOME_MAX_NR];
-    double b[ATOME_MAX_NR];
-    double c[ATOME_MAX_NR];
-    double d[ATOME_MAX_NR];
     double cp_w[ATOME_MAX_NR];
     double dp_w[ATOME_MAX_NR];
-    double t_nxt[ATOME_MAX_NR];
 
     int p_s = pin_sub_row_ptr[pin];
     int p_e = pin_sub_row_ptr[pin + 1];
@@ -524,17 +519,11 @@ __device__ __forceinline__ void dev_subchannel_pin_tdma_f64(
             }
         }
 
-        double g_conv = 0.0;
-        double t_ci_est = t_na;
         for (int it = 0; it < max_picard_iters; ++it) {
-            for (int k = 0; k < nr; ++k) {
-                k_sh[k] = (k < nf) ? dev_mox_k_scaled(
-                                         t_cur[k], x_stoich, porosity, burnup_gwd_thm, k_fuel_scale,
-                                         hold_above_3100)
-                                   : dev_clad_k(t_cur[k]);
-            }
-            double k_fo = k_sh[nf - 1];
-            double k_ci = k_sh[nf];
+            // Evaluate only the two gap-adjacent shells first to determine h_gap.
+            double k_fo = dev_mox_k_scaled(
+                t_cur[nf - 1], x_stoich, porosity, burnup_gwd_thm, k_fuel_scale, hold_above_3100);
+            double k_ci = dev_clad_k(t_cur[nf]);
             double tf_c = t_cur[nf - 1];
             double tc_c = t_cur[nf];
             double h_gap_g = dev_ross_stoute_h_gap(tf_c, tc_c, r_fo_m, r_ci_m, delta_gap_m);
@@ -549,80 +538,95 @@ __device__ __forceinline__ void dev_subchannel_pin_tdma_f64(
                 t_fo = tf_c;
                 t_ci = tc_c;
             }
-            t_ci_est = t_ci;
             double h_gap = dev_ross_stoute_h_gap(t_fo, t_ci, r_fo_m, r_ci_m, delta_gap_m);
             if (h_gap_scale != 1.0) h_gap *= h_gap_scale;
+            double g_gap_face =
+                (pi2 * r_fo_m * h_gap) /
+                (1.0 + h_gap * (shell_dr_m[nf - 1] / (2.0 * k_fo) +
+                                (r_fo_m / r_ci_m) * shell_dr_m[nf] / (2.0 * k_ci)));
 
-            for (int k = 0; k < nr - 1; ++k) {
-                if (k + 1 == nf) {
-                    double den = 1.0 + h_gap * (shell_dr_m[k] / (2.0 * k_sh[k]) +
-                                                (r_fo_m / r_ci_m) * shell_dr_m[k + 1] /
-                                                    (2.0 * k_sh[k + 1]));
-                    g_face[k] = (pi2 * r_fo_m * h_gap) / den;
-                } else {
-                    double res =
-                        shell_dr_m[k] / (2.0 * k_sh[k]) + shell_dr_m[k + 1] / (2.0 * k_sh[k + 1]);
-                    g_face[k] = (pi2 * face_r_m[k]) / res;
+            // Stream shell conductivities and fused Thomas forward elimination in registers.
+            double k_curr = dev_mox_k_scaled(
+                t_cur[0], x_stoich, porosity, burnup_gwd_thm, k_fuel_scale, hold_above_3100);
+            double g_in = 0.0;
+            for (int k = 0; k < nr; ++k) {
+                double g_out = 0.0;
+                double k_next = k_curr;
+                if (k + 1 < nr) {
+                    if (k + 1 == nf) {
+                        k_next = k_ci;
+                        g_out = g_gap_face;
+                    } else {
+                        k_next = (k + 1 < nf)
+                                     ? ((k + 1 == nf - 1)
+                                            ? k_fo
+                                            : dev_mox_k_scaled(
+                                                  t_cur[k + 1], x_stoich, porosity, burnup_gwd_thm,
+                                                  k_fuel_scale, hold_above_3100))
+                                     : dev_clad_k(t_cur[k + 1]);
+                        double res = shell_dr_m[k] / (2.0 * k_curr) +
+                                     shell_dr_m[k + 1] / (2.0 * k_next);
+                        g_out = (pi2 * face_r_m[k]) / res;
+                    }
                 }
+                double g_wall =
+                    (k + 1 == nr)
+                        ? ((pi2 * r_co_m * h_conv) /
+                           (1.0 + h_conv * shell_dr_m[nr - 1] / (2.0 * k_curr)))
+                        : 0.0;
+                double a_k = -g_in;
+                double c_k = -g_out;
+                double b_k = g_in + g_out + g_wall;
+                double d_k = shell_area_m2[k] * ((k < nf) ? q_dens : 0.0) + g_wall * t_na;
+                if (k == 0) {
+                    double inv0 = 1.0 / b_k;
+                    cp_w[0] = c_k * inv0;
+                    dp_w[0] = d_k * inv0;
+                } else {
+                    double inv = 1.0 / (b_k - a_k * cp_w[k - 1]);
+                    cp_w[k] = c_k * inv;
+                    dp_w[k] = (d_k - a_k * dp_w[k - 1]) * inv;
+                }
+                g_in = g_out;
+                k_curr = k_next;
             }
-            g_conv = (pi2 * r_co_m * h_conv) /
-                     (1.0 + h_conv * shell_dr_m[nr - 1] / (2.0 * k_sh[nr - 1]));
 
-            for (int k = 0; k < nr; ++k) {
-                double g_in = (k == 0) ? 0.0 : g_face[k - 1];
-                double g_out = (k + 1 < nr) ? g_face[k] : 0.0;
-                double g_wall = (k + 1 == nr) ? g_conv : 0.0;
-                a[k] = -g_in;
-                c[k] = -g_out;
-                b[k] = g_in + g_out + g_wall;
-                d[k] = shell_area_m2[k] * ((k < nf) ? q_dens : 0.0) + g_wall * t_na;
-            }
-
-            double inv0 = 1.0 / b[0];
-            cp_w[0] = c[0] * inv0;
-            dp_w[0] = d[0] * inv0;
-            for (int k = 1; k < nr; ++k) {
-                double inv = 1.0 / (b[k] - a[k] * cp_w[k - 1]);
-                cp_w[k] = c[k] * inv;
-                dp_w[k] = (d[k] - a[k] * dp_w[k - 1]) * inv;
-            }
-            t_nxt[nr - 1] = dp_w[nr - 1];
+            // In-place Thomas back-substitution into t_cur tracking max_dt without t_nxt[].
+            double t_next_val = dp_w[nr - 1];
+            double max_dt = fabs(t_next_val - t_cur[nr - 1]);
+            t_cur[nr - 1] = t_next_val;
             for (int k = nr - 2; k >= 0; --k) {
-                t_nxt[k] = dp_w[k] - cp_w[k] * t_nxt[k + 1];
-            }
-
-            double max_dt = 0.0;
-            for (int k = 0; k < nr; ++k) {
-                double diff = fabs(t_nxt[k] - t_cur[k]);
+                double t_val = dp_w[k] - cp_w[k] * t_next_val;
+                double diff = fabs(t_val - t_cur[k]);
                 if (diff > max_dt) max_dt = diff;
-                t_cur[k] = t_nxt[k];
+                t_cur[k] = t_val;
+                t_next_val = t_val;
             }
             if (max_dt <= picard_tol_k) {
                 break;
             }
         }
 
-        // Recompute post-converged T_ci and T_co cleanly from converged shell temperatures.
-        for (int k = 0; k < nr; ++k) {
-            k_sh[k] = (k < nf) ? dev_mox_k_scaled(
-                                     t_cur[k], x_stoich, porosity, burnup_gwd_thm, k_fuel_scale,
-                                     hold_above_3100)
-                               : dev_clad_k(t_cur[k]);
-        }
+        // L11: Recompute only the 3 interface shell conductivities (nf - 1, nf, nr - 1) post-Picard.
+        double k_fo_post = dev_mox_k_scaled(
+            t_cur[nf - 1], x_stoich, porosity, burnup_gwd_thm, k_fuel_scale, hold_above_3100);
+        double k_ci_post = dev_clad_k(t_cur[nf]);
+        double k_co_post = (nr - 1 == nf) ? k_ci_post : dev_clad_k(t_cur[nr - 1]);
         double t_fo_post = t_cur[nf - 1];
         double t_ci_post = t_cur[nf];
         double h_gap_g = dev_ross_stoute_h_gap(t_fo_post, t_ci_post, r_fo_m, r_ci_m, delta_gap_m);
         if (h_gap_scale != 1.0) h_gap_g *= h_gap_scale;
-        double denom_g = 1.0 + h_gap_g * (shell_dr_m[nf - 1] / (2.0 * k_sh[nf - 1]) +
-                                          (r_fo_m / r_ci_m) * shell_dr_m[nf] / (2.0 * k_sh[nf]));
+        double denom_g = 1.0 + h_gap_g * (shell_dr_m[nf - 1] / (2.0 * k_fo_post) +
+                                          (r_fo_m / r_ci_m) * shell_dr_m[nf] / (2.0 * k_ci_post));
         double g_gap_p = (pi2 * r_fo_m * h_gap_g) / denom_g;
         double q_fo_flx = (g_gap_p / (pi2 * r_fo_m)) * (t_fo_post - t_ci_post);
-        double t_fo_iface = t_fo_post - q_fo_flx * shell_dr_m[nf - 1] / (2.0 * k_sh[nf - 1]);
+        double t_fo_iface = t_fo_post - q_fo_flx * shell_dr_m[nf - 1] / (2.0 * k_fo_post);
         double t_ci_iface =
-            t_ci_post + (r_fo_m / r_ci_m) * q_fo_flx * shell_dr_m[nf] / (2.0 * k_sh[nf]);
-        t_ci_est = (t_fo_iface <= 100.0 || t_ci_iface <= 100.0) ? t_ci_post : t_ci_iface;
-        g_conv = (pi2 * r_co_m * h_conv) /
-                 (1.0 + h_conv * shell_dr_m[nr - 1] / (2.0 * k_sh[nr - 1]));
+            t_ci_post + (r_fo_m / r_ci_m) * q_fo_flx * shell_dr_m[nf] / (2.0 * k_ci_post);
+        double t_ci_est =
+            (t_fo_iface <= 100.0 || t_ci_iface <= 100.0) ? t_ci_post : t_ci_iface;
+        double g_conv = (pi2 * r_co_m * h_conv) /
+                        (1.0 + h_conv * shell_dr_m[nr - 1] / (2.0 * k_co_post));
         double q_wall = (g_conv / (pi2 * r_co_m)) * (t_cur[nr - 1] - t_na);
         double t_co = t_na + q_wall / h_conv;
 
@@ -727,4 +731,75 @@ extern "C" __global__ void subchannel_pin_tdma_scaled_f64(
         pin_sub_col_idx, pin_sub_weight, shell_area_m2, shell_dr_m, face_r_m, dz_m, pin_power_w,
         t_na_sub_k, h_conv_sa_layer, k_scale, g_scale, hold_above_3100, t_fuel_avg_out,
         t_fuel_max_out, t_clad_in_out, t_clad_out_out);
+}
+
+/*@
+  context_everywhere n_sa >= 0 && n_sub >= 1 && n_pins >= 1 && n_axial >= 1;
+  context \pointer(sub_area_m2, n_sub, read)
+       && \pointer(t_na_sub_k, n_sa * n_sub * n_axial, read)
+       && \pointer(t_fuel_avg_pin_k, n_sa * n_pins * n_axial, read)
+       && \pointer(t_fuel_max_pin_k, n_sa * n_pins * n_axial, read)
+       && \pointer(t_clad_in_pin_k, n_sa * n_pins * n_axial, read)
+       && \pointer(t_na_avg_out, n_sa * n_axial, write)
+       && \pointer(t_na_max_out, n_sa * n_axial, write)
+       && \pointer(t_fuel_avg_out, n_sa * n_axial, write)
+       && \pointer(t_fuel_max_out, n_sa * n_axial, write)
+       && \pointer(t_clad_in_max_out, n_sa * n_axial, write);
+  ensures thread gid writes exclusively slot gid = sa * n_axial + iz of all 5 summary outputs;
+@*/
+extern "C" __global__ void subchannel_reduce_sa_feedback_f64(
+    int n_sa,
+    int n_sub,
+    int n_pins,
+    int n_axial,
+    double inv_area_tot,
+    double inv_n_pins,
+    const double* __restrict__ sub_area_m2,
+    const double* __restrict__ t_na_sub_k,
+    const double* __restrict__ t_fuel_avg_pin_k,
+    const double* __restrict__ t_fuel_max_pin_k,
+    const double* __restrict__ t_clad_in_pin_k,
+    double* __restrict__ t_na_avg_out,
+    double* __restrict__ t_na_max_out,
+    double* __restrict__ t_fuel_avg_out,
+    double* __restrict__ t_fuel_max_out,
+    double* __restrict__ t_clad_in_max_out) {
+    long long gid = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    long long total = static_cast<long long>(n_sa) * n_axial;
+    if (gid >= total || n_sub <= 0 || n_pins <= 0 || n_axial <= 0) {
+        return;
+    }
+    int sa = static_cast<int>(gid / n_axial);
+    int iz = static_cast<int>(gid - static_cast<long long>(sa) * n_axial);
+    long long sub_base = static_cast<long long>(sa) * n_sub * n_axial + iz;
+    double t_na_sum = 0.0;
+    double t_na_max = 0.0;
+    for (int sc = 0; sc < n_sub; ++sc) {
+        double t = t_na_sub_k[sub_base + static_cast<long long>(sc) * n_axial];
+        t_na_sum += sub_area_m2[sc] * t;
+        if (t > t_na_max) {
+            t_na_max = t;
+        }
+    }
+    long long pin_base = static_cast<long long>(sa) * n_pins * n_axial + iz;
+    double t_eff_sum = 0.0;
+    double tf_max = 0.0;
+    double tci_max = 0.0;
+    for (int p = 0; p < n_pins; ++p) {
+        long long p_idx = pin_base + static_cast<long long>(p) * n_axial;
+        t_eff_sum += t_fuel_avg_pin_k[p_idx];
+        double tf = t_fuel_max_pin_k[p_idx];
+        if (tf > tf_max) {
+            tf_max = tf;
+        }
+        double tci = t_clad_in_pin_k[p_idx];
+        if (tci > tci_max) {
+            tci_max = tci;
+        }
+    }
+    t_na_avg_out[gid] = t_na_sum * inv_area_tot;
+    t_na_max_out[gid] = t_na_max;
+    t_fuel_avg_out[gid] = t_eff_sum * inv_n_pins;
+    t_fuel_max_out[gid] = tf_max;
+    t_clad_in_max_out[gid] = tci_max;
 }

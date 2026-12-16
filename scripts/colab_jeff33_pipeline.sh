@@ -40,6 +40,7 @@ FETCH_ENDF=0
 INSTALL_NJOY=0
 INSTALL_OPENMC=0
 WITH_COV=0
+FINE_1968=0
 NUCLIDE_SET="full"
 THREADS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 8)"
 DATA_DIR="${ATOME_JEFF33_DATA_DIR:-${DEFAULT_CACHE}/jeff33_endf}"
@@ -78,6 +79,8 @@ Options:
                         MF31 nubar, tape33 MF35 fission spectrum, each only when the ENDF tape
                         has the data), keep the tapes next to the GENDF and build a Schema v2.0
                         bundle with /uq/covariances (default bundle dir: ..._v20)
+  --fine-1968           Generate NJOY GROUPR GENDF tapes on the built-in ECCO-1968 grid (ign=20)
+                        in <work-dir>/gendf_1968/ for slowing-down collapse onto ECCO-33
   --starter             Use the original 10-nuclide starter set instead of the 22-nuclide
                         full Superphenix core + steel + B4C inventory
   --skip-njoy           Reuse cached GENDF (and ERRORR) tapes inside <work-dir>/gendf/
@@ -104,6 +107,7 @@ while [[ $# -gt 0 ]]; do
     --install-njoy) INSTALL_NJOY=1; shift ;;
     --install-openmc) INSTALL_OPENMC=1; shift ;;
     --with-covariances) WITH_COV=1; shift ;;
+    --fine-1968) FINE_1968=1; shift ;;
     --starter) NUCLIDE_SET="starter"; shift ;;
     --threads)
       [[ $# -ge 2 ]] || { echo "error: --threads requires <N>" >&2; exit 2; }
@@ -149,9 +153,9 @@ service_a_cmd() {
   if [[ -n "${ATOME_SERVICE_A_BIN:-}" ]]; then
     run_cmd "${ATOME_SERVICE_A_BIN}" "$@"
   elif [[ -d "${SERVICE_A_DIR}/_opam" ]]; then
-    run_cmd opam exec --switch="${SERVICE_A_DIR}" -- dune exec --root "${SERVICE_A_DIR}" atome_service_a -- "$@"
+    run_cmd opam exec --switch="${SERVICE_A_DIR}" -- dune exec --profile release --root "${SERVICE_A_DIR}" atome_service_a -- "$@"
   else
-    run_cmd dune exec --root "${SERVICE_A_DIR}" atome_service_a -- "$@"
+    run_cmd dune exec --profile release --root "${SERVICE_A_DIR}" atome_service_a -- "$@"
   fi
 }
 
@@ -529,6 +533,32 @@ for spec in "${NUCLIDES[@]}"; do
       fi
     fi
   fi
+  if [[ "${FINE_1968}" -eq 1 ]]; then
+    fine_deck="${NJOY_DIR}/njoy_${za}_1968.inp"
+    fine_gendf="${WORK_DIR}/gendf_1968/gendf_${za}_1968.dat"
+    fine_run_dir="${NJOY_DIR}/run_${za}_1968"
+    mkdir -p "${WORK_DIR}/gendf_1968"
+    service_a_cmd emit-njoy-ecco1968-deck "${za}" "${mat}" "${fine_deck}"
+    if [[ "${SKIP_NJOY}" -eq 0 ]]; then
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        printf '[dry-run] (cd %s && ln -sf %s tape20 && %s < %s > njoy.log 2> njoy_listing.txt && cp tape25 %s)\n' \
+          "${fine_run_dir}" "${endf_path}" "${NJOY_BIN}" "${fine_deck}" "${fine_gendf}"
+      elif [[ -s "${fine_gendf}" ]]; then
+        echo "[colab-jeff33] reusing cached ${fine_gendf}"
+      else
+        rm -rf "${fine_run_dir}"
+        mkdir -p "${fine_run_dir}"
+        ln -sf "${endf_path}" "${fine_run_dir}/tape20"
+        echo "[colab-jeff33] NJOY2016 ${za} (${endf_name}) ECCO-1968 (ign=20)"
+        if ! (cd "${fine_run_dir}" && "${NJOY_BIN}" < "${fine_deck}" > njoy.log 2> njoy_listing.txt); then
+          echo "error: NJOY2016 ECCO-1968 failed for ${za}; tail of njoy.log:" >&2
+          tail -n 20 "${fine_run_dir}/njoy.log" >&2 || true
+          exit 1
+        fi
+        cp "${fine_run_dir}/tape25" "${fine_gendf}"
+      fi
+    fi
+  fi
   for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
     IFS=':' read -r _ _ tape_path <<< "${out}"
     if [[ "${DRY_RUN}" -eq 1 || -s "${tape_path}" ]]; then
@@ -717,10 +747,24 @@ EOF
 service_a_cmd build-from-endf "${CFG_JSON}" "${OUT_BUNDLE}"
 
 (cd "${SERVICE_B_DIR}" && run_cmd cargo run --release -p atome-cli --no-default-features --locked -- inspect-bundle "${OUT_BUNDLE}")
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  GLIBC_VER="$(ldd --version 2>/dev/null | head -n 1 || echo "non-glibc ($(uname -s))")"
+  cat > "${OUT_BUNDLE}/PROVENANCE.txt" <<EOF
+library_id: ${LIBRARY_ID}
+utc_date: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+host_os: $(uname -s) $(uname -r)
+host_arch: $(uname -m)
+libc: ${GLIBC_VER}
+njoy_version: ${NJOY_VER}
+openmc_version: ${OPENMC_VER}
+fine_1968_generated: ${FINE_1968}
+canonical_platform: Linux x86_64 CPU (toward-m10.md Decision D2)
+EOF
+fi
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "${OUT_BUNDLE}" && sha256sum bundle.h5 manifest.json > SHA256SUMS)
+  (cd "${OUT_BUNDLE}" && sha256sum bundle.h5 manifest.json PROVENANCE.txt > SHA256SUMS)
 elif command -v shasum >/dev/null 2>&1; then
-  (cd "${OUT_BUNDLE}" && shasum -a 256 bundle.h5 manifest.json > SHA256SUMS)
+  (cd "${OUT_BUNDLE}" && shasum -a 256 bundle.h5 manifest.json PROVENANCE.txt > SHA256SUMS)
 fi
 
 if [[ "${WITH_COV}" -eq 1 ]]; then

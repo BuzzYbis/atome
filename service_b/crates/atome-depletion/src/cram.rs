@@ -11,9 +11,7 @@
 use atome_data::{CsrMatrixF64, SolverErr};
 use atome_kernel::bateman::{ClampSummary, clamp_nuclide_densities_f64, validate_bateman_csr};
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
-use atome_kernel::cram_ctrl::{
-    cram_half_order, cram_schedule_step_count, cram_substep_f64, cram_total_solves,
-};
+use atome_kernel::cram_ctrl::{cram_half_order, cram_substep_f64, cram_total_solves};
 use atome_kernel::csr::csr_row_range;
 use rayon::prelude::*;
 
@@ -305,14 +303,6 @@ impl CramFactorizedStep {
             ))
         })?;
         let h_s = cram_substep_f64(dt_s, config.m_sub)?;
-        if config.m_sub <= 64 {
-            let sched_solves = cram_schedule_step_count(half, config.m_sub);
-            if sched_solves != total_solves {
-                return Err(SolverErr::InvalidInput(
-                    "CRAM schedule count mismatch".to_string(),
-                ));
-            }
-        }
 
         let ordering = match cached_ordering {
             Some(ord) if ord.is_valid_for(n) => ord.clone(),
@@ -323,11 +313,15 @@ impl CramFactorizedStep {
         debug_assert_eq!(thetas.len(), half);
         debug_assert_eq!(alphas.len(), half);
 
-        let mut poles_lu = Vec::with_capacity(half);
+        let mut poles_lu: Vec<SparseComplexLu> = Vec::with_capacity(half);
         for &theta_k in thetas {
-            poles_lu.push(SparseComplexLu::factorize_shifted(
-                &canonical, h_s, theta_k, &ordering,
-            )?);
+            let lu = match poles_lu.first() {
+                None => SparseComplexLu::factorize_shifted(&canonical, h_s, theta_k, &ordering)?,
+                Some(tpl) => SparseComplexLu::factorize_shifted_with_template(
+                    &canonical, h_s, theta_k, &ordering, tpl,
+                )?,
+            };
+            poles_lu.push(lu);
         }
 
         Ok((

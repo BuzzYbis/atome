@@ -16,32 +16,34 @@ type fission_energy =
   ; kappa_decay : Units.ev Units.qty
   }
 
-let parse_cards (cards : Endf_record.card array) : (fission_energy list, string) result =
-  let n = Array.length cards in
-  let mat_liso = Endf_record.collect_mat_liso cards in
+let parse_tape (tape : Endf_record.tape) : (fission_energy list, string) result =
+  let n = Endf_record.tape_length tape in
+  let mat_liso = Endf_record.collect_mat_liso_tape tape in
   let rec loop i acc =
     if i >= n
     then Ok (List.rev acc)
     else (
-      let c = cards.(i) in
-      if c.mf = 1 && c.mt = 458
+      let mf = tape.mf.(i) in
+      let mt = tape.mt.(i) in
+      if mf = 1 && mt = 458
       then
         if i + 1 >= n
         then Error "truncated MF=1/MT=458 section"
         else (
-          match Endf_record.parse_cont c with
+          let mat = tape.mat.(i) in
+          match Endf_record.parse_cont_tape tape i with
           | Error _ as e -> e
           | Ok head ->
             let za = int_of_float (Float.round head.c1) in
             let liso =
-              match Hashtbl.find_opt mat_liso c.mat with
+              match Hashtbl.find_opt mat_liso mat with
               | Some m -> m
               | None -> 0
             in
             (match Endf_record.za_liso_to_nuclide_id ~za ~liso with
              | Error _ as e -> e
              | Ok zai ->
-               (match Endf_record.read_list cards (i + 1) with
+               (match Endf_record.read_list_tape tape (i + 1) with
                 | Error _ as e -> e
                 | Ok (lr, next_i) ->
                   if Array.length lr.values < 18
@@ -88,9 +90,7 @@ let parse_cards (cards : Endf_record.card array) : (fission_energy list, string)
                     let rec skip_section j =
                       if j >= n
                       then j
-                      else if cards.(j).mat = c.mat
-                              && cards.(j).mf = 1
-                              && cards.(j).mt = 458
+                      else if tape.mat.(j) = mat && tape.mf.(j) = 1 && tape.mt.(j) = 458
                       then skip_section (j + 1)
                       else j
                     in
@@ -100,10 +100,14 @@ let parse_cards (cards : Endf_record.card array) : (fission_energy list, string)
   loop 0 []
 ;;
 
+let parse_cards (cards : Endf_record.card array) : (fission_energy list, string) result =
+  parse_tape (Endf_record.tape_of_cards cards)
+;;
+
 let parse_string s =
-  match Endf_record.read_cards s with
+  match Endf_record.read_tape s with
   | Error _ as e -> e
-  | Ok cards -> parse_cards cards
+  | Ok tape -> parse_tape tape
 ;;
 
 let parse_file path = parse_string (Endf_record.read_file_string path)

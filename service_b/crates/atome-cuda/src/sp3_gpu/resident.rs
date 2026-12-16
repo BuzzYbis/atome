@@ -489,7 +489,8 @@ impl<'a> GpuResidentCmfd<'a> {
                 "resident CMFD tables do not match the operator".to_owned(),
             ));
         }
-        let _ = cache.prepare_for_multigroup(lib, &stream, op, tables.adjoint)?;
+        let up_bytes = cache.prepare_for_multigroup(lib, &stream, op, tables.adjoint)?;
+        stats.bytes_moved = stats.bytes_moved.saturating_add(up_bytes);
         if cache.dedup.is_none() {
             return Err(SolverErr::InvalidInput(
                 "resident CMFD needs the deduplicated device scatter".to_owned(),
@@ -571,6 +572,10 @@ impl<'a> GpuResidentCmfd<'a> {
 
     /// One device multigroup sweep `x = M^{-1}(scale * src)` warm from `start` into the session
     /// buffer `d_x_all`, then `F x` into `d_rhs_all`; returns `(src.src, src.Fx, Fx.Fx)`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "resident multigroup sweep with optional upscatter passes and dot3 reduction"
+    )]
     fn sweep_and_dots(
         &mut self,
         work: bool,
@@ -636,7 +641,8 @@ impl<'a> GpuResidentCmfd<'a> {
             &bufs.d_x_all,
             &mut bufs.d_phi0_cell,
         )?;
-        let mut moved = 0_usize;
+        let mut pcie_bytes = 0_usize;
+        let mut dev_bytes = 0_usize;
         let b_norm = if upscat {
             let [bb, _, _] = k.dot3(
                 &bufs.d_rhs_all,
@@ -664,7 +670,8 @@ impl<'a> GpuResidentCmfd<'a> {
                     within_tol,
                     max_inner,
                     ws,
-                    &mut moved,
+                    &mut pcie_bytes,
+                    &mut dev_bytes,
                 )?;
             }
             if !upscat || b_norm == 0.0 {
@@ -696,7 +703,8 @@ impl<'a> GpuResidentCmfd<'a> {
             &mut self.host_part,
             self.stats,
         )?;
-        self.stats.device_bytes = self.stats.device_bytes.saturating_add(moved);
+        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(pcie_bytes);
+        self.stats.device_bytes = self.stats.device_bytes.saturating_add(dev_bytes);
         self.stats.sweep_ns = self.stats.sweep_ns.saturating_add(elapsed_ns(t0));
         Ok(dots)
     }
@@ -1138,9 +1146,13 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
             return Ok(None);
         };
         let out = wielandt_solve(&mut dev, cfg, self.adjoint, tol, Some(guess), keff_fwd);
-        let bytes = dev.stats.bytes_moved;
+        let pcie = dev.stats.bytes_moved;
+        let dev_bytes = dev.stats.device_bytes;
+        let dev_sweep_ns = dev.stats.sweep_ns;
         drop(dev);
-        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(bytes);
+        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(pcie);
+        self.stats.device_bytes = self.stats.device_bytes.saturating_add(dev_bytes);
+        self.stats.sweep_ns = self.stats.sweep_ns.saturating_add(dev_sweep_ns);
         self.stats.fallback_ns = self.stats.fallback_ns.saturating_add(elapsed_ns(t0));
         match out {
             Ok((sol, _)) => {

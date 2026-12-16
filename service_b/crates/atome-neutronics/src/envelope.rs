@@ -53,27 +53,82 @@ struct EnvelopeLayout<'m> {
     first: &'m [usize],
 }
 
+/// Deterministic IEEE-754 arithmetic lane abstraction (`toward-m10.md` §3.4.1).
+///
+/// Used to express straight-line 2x2 block kernels once for both production `f64` execution
+/// (where LLVM on Apple M2 auto-vectorizes `factor_envelope_serial` and `forward` to NEON
+/// `fmul.2d`/`fadd.2d`) and exact-interning symbolic `Term` DAG equivalence proofs in tests.
+trait Lane: Copy {
+    fn add(self, rhs: Self) -> Self;
+    fn sub(self, rhs: Self) -> Self;
+    fn mul(self, rhs: Self) -> Self;
+}
+
+impl Lane for f64 {
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        self + rhs
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        self - rhs
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        self * rhs
+    }
+}
+
+/// Generic 2-row step of `p += a * b^T` where each `L` carries one column across the block's rows.
+#[inline]
+fn accumulate_lt_step_rows<L: Lane>(
+    p_col0: &mut L,
+    p_col1: &mut L,
+    a_col0: L,
+    a_col1: L,
+    b: [L; 4],
+) {
+    *p_col0 = p_col0.add(a_col0.mul(b[0]).add(a_col1.mul(b[1])));
+    *p_col1 = p_col1.add(a_col0.mul(b[2]).add(a_col1.mul(b[3])));
+}
+
+/// Generic 2-row step of `L_ij = (A_ij - p) * L_jj^{-T}`.
+#[inline]
+fn finish_block_rows<L: Lane>(a_col0: L, a_col1: L, p_col0: L, p_col1: L, dinv: [L; 4]) -> (L, L) {
+    let s0 = a_col0.sub(p_col0);
+    let s1 = a_col1.sub(p_col1);
+    (
+        s0.mul(dinv[0]).add(s1.mul(dinv[1])),
+        s0.mul(dinv[2]).add(s1.mul(dinv[3])),
+    )
+}
+
 /// `p += sum_t a_t b_t^T` over paired 2x2 blocks (ascending order).
 #[inline]
 fn accumulate_lt(p: &mut [f64; 4], a_s: &[[f64; 4]], b_s: &[[f64; 4]]) {
     for (a, b) in a_s.iter().zip(b_s.iter()) {
-        p[0] += a[0] * b[0] + a[1] * b[1];
-        p[1] += a[0] * b[2] + a[1] * b[3];
-        p[2] += a[2] * b[0] + a[3] * b[1];
-        p[3] += a[2] * b[2] + a[3] * b[3];
+        let mut r0_c0 = p[0];
+        let mut r0_c1 = p[1];
+        accumulate_lt_step_rows(&mut r0_c0, &mut r0_c1, a[0], a[1], *b);
+        p[0] = r0_c0;
+        p[1] = r0_c1;
+
+        let mut r1_c0 = p[2];
+        let mut r1_c1 = p[3];
+        accumulate_lt_step_rows(&mut r1_c0, &mut r1_c1, a[2], a[3], *b);
+        p[2] = r1_c0;
+        p[3] = r1_c1;
     }
 }
 
 /// `L_ij = (A_ij - p) L_jj^{-T}`.
 #[inline]
 fn finish_block(a_ij: [f64; 4], p: [f64; 4], dinv_j: [f64; 4]) -> [f64; 4] {
-    let s_ij = [
-        a_ij[0] - p[0],
-        a_ij[1] - p[1],
-        a_ij[2] - p[2],
-        a_ij[3] - p[3],
-    ];
-    mat2_mul_transpose(s_ij, dinv_j)
+    let (l00, l01) = finish_block_rows(a_ij[0], a_ij[1], p[0], p[1], dinv_j);
+    let (l10, l11) = finish_block_rows(a_ij[2], a_ij[3], p[2], p[3], dinv_j);
+    [l00, l01, l10, l11]
 }
 
 /// Factors permuted row `i` into `cur` (strict-lower envelope blocks `L_ik`, zero-initialized) and
@@ -775,5 +830,209 @@ mod tests {
             .map(|(a, r)| (a - r).abs())
             .fold(0.0_f64, f64::max);
         assert!(err < 1.0e-12, "max err {err:e}");
+    }
+
+    /// Exact-interning uninterpreted-FP operation DAG (`toward-m10.md` §3.4.1).
+    ///
+    /// Uses a `BTreeMap` keyed by full `(Op, OperandIds)` — never a lossy hash — so equal node
+    /// IDs prove identical IEEE-754 operations on identical operands in identical order across all
+    /// inputs (including `±0.0`, subnormals, and `±Inf`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum TermNode {
+        Input(u32),
+        Add(u32, u32),
+        Sub(u32, u32),
+        Mul(u32, u32),
+        MulAdd(u32, u32, u32),
+    }
+
+    struct TermDag {
+        nodes: std::collections::BTreeMap<TermNode, u32>,
+        next_id: u32,
+    }
+
+    impl TermDag {
+        fn new() -> Self {
+            Self {
+                nodes: std::collections::BTreeMap::new(),
+                next_id: 0,
+            }
+        }
+
+        fn intern(&mut self, node: TermNode) -> u32 {
+            if let Some(&id) = self.nodes.get(&node) {
+                return id;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            self.nodes.insert(node, id);
+            id
+        }
+
+        fn input(&mut self, sym: u32) -> u32 {
+            self.intern(TermNode::Input(sym))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SymLane<'a> {
+        id: u32,
+        dag: &'a std::cell::RefCell<TermDag>,
+    }
+
+    impl<'a> SymLane<'a> {
+        fn sym(dag: &'a std::cell::RefCell<TermDag>, k: u32) -> Self {
+            let id = dag.borrow_mut().input(k);
+            Self { id, dag }
+        }
+
+        fn mul_add_op(self, b: Self, c: Self) -> Self {
+            let id = self
+                .dag
+                .borrow_mut()
+                .intern(TermNode::MulAdd(self.id, b.id, c.id));
+            Self { id, dag: self.dag }
+        }
+    }
+
+    impl Lane for SymLane<'_> {
+        fn add(self, rhs: Self) -> Self {
+            let id = self.dag.borrow_mut().intern(TermNode::Add(self.id, rhs.id));
+            Self { id, dag: self.dag }
+        }
+
+        fn sub(self, rhs: Self) -> Self {
+            let id = self.dag.borrow_mut().intern(TermNode::Sub(self.id, rhs.id));
+            Self { id, dag: self.dag }
+        }
+
+        fn mul(self, rhs: Self) -> Self {
+            let id = self.dag.borrow_mut().intern(TermNode::Mul(self.id, rhs.id));
+            Self { id, dag: self.dag }
+        }
+    }
+
+    /// 2-lane vector wrapper matching a 128-bit `f64x2` / NEON row-paired instantiation.
+    #[derive(Clone, Copy)]
+    struct Lane2<T: Lane>([T; 2]);
+
+    impl<T: Lane> Lane for Lane2<T> {
+        fn add(self, rhs: Self) -> Self {
+            Self([self.0[0].add(rhs.0[0]), self.0[1].add(rhs.0[1])])
+        }
+
+        fn sub(self, rhs: Self) -> Self {
+            Self([self.0[0].sub(rhs.0[0]), self.0[1].sub(rhs.0[1])])
+        }
+
+        fn mul(self, rhs: Self) -> Self {
+            Self([self.0[0].mul(rhs.0[0]), self.0[1].mul(rhs.0[1])])
+        }
+    }
+
+    #[test]
+    fn envelope_lane_term_instantiation_proves_bitwise_equivalence_and_rejects_mutants() {
+        let dag = std::cell::RefCell::new(TermDag::new());
+        let mk = |k: u32| SymLane::sym(&dag, k);
+
+        // Prove straight-line `accumulate_lt` + `finish_block` over block lengths 0..=4.
+        for len in 0_u32..=4 {
+            let p_init = [mk(0), mk(1), mk(2), mk(3)];
+            let a_ij = [mk(4), mk(5), mk(6), mk(7)];
+            let dinv = [mk(8), mk(9), mk(10), mk(11)];
+            let mut a_blocks = Vec::new();
+            let mut b_blocks = Vec::new();
+            for t in 0..len {
+                let base = 100 + 8 * t;
+                a_blocks.push([mk(base), mk(base + 1), mk(base + 2), mk(base + 3)]);
+                b_blocks.push([mk(base + 4), mk(base + 5), mk(base + 6), mk(base + 7)]);
+            }
+
+            // Reference scalar DAG: verbatim formula of `accumulate_lt` + `finish_block`.
+            let mut p_ref = p_init;
+            for (a, b) in a_blocks.iter().zip(b_blocks.iter()) {
+                p_ref[0] = p_ref[0].add(a[0].mul(b[0]).add(a[1].mul(b[1])));
+                p_ref[1] = p_ref[1].add(a[0].mul(b[2]).add(a[1].mul(b[3])));
+                p_ref[2] = p_ref[2].add(a[2].mul(b[0]).add(a[3].mul(b[1])));
+                p_ref[3] = p_ref[3].add(a[2].mul(b[2]).add(a[3].mul(b[3])));
+            }
+            let s_ref = [
+                a_ij[0].sub(p_ref[0]),
+                a_ij[1].sub(p_ref[1]),
+                a_ij[2].sub(p_ref[2]),
+                a_ij[3].sub(p_ref[3]),
+            ];
+            let l_ref = [
+                s_ref[0].mul(dinv[0]).add(s_ref[1].mul(dinv[1])),
+                s_ref[0].mul(dinv[2]).add(s_ref[1].mul(dinv[3])),
+                s_ref[2].mul(dinv[0]).add(s_ref[3].mul(dinv[1])),
+                s_ref[2].mul(dinv[2]).add(s_ref[3].mul(dinv[3])),
+            ];
+
+            // 2-lane row-paired SIMD instantiation of the generic kernel.
+            let mut p_c0 = Lane2([p_init[0], p_init[2]]);
+            let mut p_c1 = Lane2([p_init[1], p_init[3]]);
+            for (a, b) in a_blocks.iter().zip(b_blocks.iter()) {
+                let b_splat = [
+                    Lane2([b[0], b[0]]),
+                    Lane2([b[1], b[1]]),
+                    Lane2([b[2], b[2]]),
+                    Lane2([b[3], b[3]]),
+                ];
+                accumulate_lt_step_rows(
+                    &mut p_c0,
+                    &mut p_c1,
+                    Lane2([a[0], a[2]]),
+                    Lane2([a[1], a[3]]),
+                    b_splat,
+                );
+            }
+            let dinv_splat = [
+                Lane2([dinv[0], dinv[0]]),
+                Lane2([dinv[1], dinv[1]]),
+                Lane2([dinv[2], dinv[2]]),
+                Lane2([dinv[3], dinv[3]]),
+            ];
+            let (l_c0, l_c1) = finish_block_rows(
+                Lane2([a_ij[0], a_ij[2]]),
+                Lane2([a_ij[1], a_ij[3]]),
+                p_c0,
+                p_c1,
+                dinv_splat,
+            );
+            let l_simd = [l_c0.0[0], l_c1.0[0], l_c0.0[1], l_c1.0[1]];
+
+            for elem in 0..4 {
+                assert_eq!(
+                    l_simd[elem].id, l_ref[elem].id,
+                    "DAG mismatch at len={len}, elem={elem}"
+                );
+            }
+        }
+
+        // Seeded mutant checks (§3.4.1): each bug MUST produce a distinct DAG node ID.
+        let p0 = mk(0);
+        let a = [mk(10), mk(11), mk(12), mk(13)];
+        let b = [mk(20), mk(21), mk(22), mk(23)];
+        let ref_p0 = p0.add(a[0].mul(b[0]).add(a[1].mul(b[1])));
+
+        // Mutant 1: lane swap (a[2] instead of a[0]).
+        let mut1_lane_swap = p0.add(a[2].mul(b[0]).add(a[1].mul(b[1])));
+        assert_ne!(mut1_lane_swap.id, ref_p0.id, "mutant 1 (lane swap) escaped");
+
+        // Mutant 2: reassociated sum `(p0 + a0*b0) + a1*b1` != `p0 + (a0*b0 + a1*b1)`.
+        let mut2_reassoc = p0.add(a[0].mul(b[0])).add(a[1].mul(b[1]));
+        assert_ne!(mut2_reassoc.id, ref_p0.id, "mutant 2 (reassoc) escaped");
+
+        // Mutant 3: FMA in place of unfused `mul + add`.
+        let mut3_fma = p0.add(a[0].mul_add_op(b[0], a[1].mul(b[1])));
+        assert_ne!(mut3_fma.id, ref_p0.id, "mutant 3 (FMA) escaped");
+
+        // Mutant 4: wrong operand (`b[2]` in place of `b[1]`).
+        let mut4_operand = p0.add(a[0].mul(b[0]).add(a[1].mul(b[2])));
+        assert_ne!(
+            mut4_operand.id, ref_p0.id,
+            "mutant 4 (wrong operand) escaped"
+        );
     }
 }

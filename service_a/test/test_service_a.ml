@@ -356,6 +356,73 @@ let qcheck_read_cards_matches_line_reference =
     (fun text -> Endf_record.read_cards text = reference_read_cards text)
 ;;
 
+let qcheck_read_tape_matches_read_cards =
+  QCheck.Test.make
+    ~count:2000
+    ~name:"SoA read_tape + parse_cont_tape = read_cards + parse_cont"
+    (QCheck.make ~print:(Printf.sprintf "%S") gen_endf_tape)
+    (fun text ->
+      match Endf_record.read_cards text, Endf_record.read_tape text with
+      | Error e1, Error e2 -> e1 = e2
+      | Ok cards, Ok tape ->
+        let n = Array.length cards in
+        n = Endf_record.tape_length tape
+        &&
+        let ok = ref true in
+        for i = 0 to n - 1 do
+          if !ok
+          then
+            if cards.(i).mat <> tape.mat.(i)
+               || cards.(i).mf <> tape.mf.(i)
+               || cards.(i).mt <> tape.mt.(i)
+               || Endf_record.parse_cont cards.(i) <> Endf_record.parse_cont_tape tape i
+            then ok := false
+        done;
+        !ok
+      | _ -> false)
+;;
+
+let test_sym_eigen_large_150 () =
+  let n = 150 in
+  let a = Array.make (n * n) 0.0 in
+  for i = 0 to n - 1 do
+    for j = i to n - 1 do
+      let v =
+        if i = j
+        then (0.04 *. Float.sin (float_of_int (i + 1))) +. 0.02
+        else
+          0.015
+          *. Float.cos (float_of_int ((i * 7) + (j * 13)))
+          /. float_of_int (1 + abs (i - j))
+      in
+      a.((i * n) + j) <- v;
+      a.((j * n) + i) <- v
+    done
+  done;
+  let w, v = Atome_bundle.Covariance.sym_eigen a n in
+  let max_recon = ref 0.0 in
+  for i = 0 to n - 1 do
+    for j = i to n - 1 do
+      let s = ref 0.0 in
+      for k = 0 to n - 1 do
+        s := !s +. (v.((i * n) + k) *. w.(k) *. v.((j * n) + k))
+      done;
+      max_recon := Float.max !max_recon (Float.abs (!s -. a.((i * n) + j)))
+    done
+  done;
+  Alcotest.(check bool)
+    (Printf.sprintf "sym_eigen 150x150 reconstruction err=%.3e < 1e-12" !max_recon)
+    true
+    (!max_recon < 1e-12);
+  let cl = Atome_bundle.Covariance.psd_clip a n in
+  let l = Atome_bundle.Covariance.lower_factor_of_square_root cl.sqrt_factor n in
+  let llt_err = Atome_bundle.Covariance.max_abs_llt_error l cl.clipped n in
+  Alcotest.(check bool)
+    (Printf.sprintf "LQ 150x150 max |L L^T - C_clip|=%.3e < 1e-12" llt_err)
+    true
+    (llt_err < 1e-12)
+;;
+
 let find_fixture rel_path =
   let candidates =
     [ Filename.concat "fixtures" rel_path; Filename.concat "test/fixtures" rel_path ]
@@ -991,8 +1058,7 @@ let test_escape_xs_and_external_decks () =
           Alcotest.(check string) "center (0,0) at index 18" "10" toks.(18);
           let expected_corners = [ 0; 6; 9; 27; 30; 36 ] in
           let actual_corners =
-            List.init (Array.length toks) Fun.id
-            |> List.filter (fun i -> toks.(i) = "11")
+            List.init (Array.length toks) Fun.id |> List.filter (fun i -> toks.(i) = "11")
           in
           Alcotest.(check (list int))
             "6 corners match OpenMC fill_lattice_y scanline indices"
@@ -1186,9 +1252,9 @@ let test_openmc_v18_2_sph () =
           ~hom_flux:[| 1.0; 1.0 |]
           ~region_vols:[| 1.0 |]
           ~n_groups:2));
-  (* Volume-weighted reaction-rate SPH: absorber flux rises via sodium gap streaming
-     while absorption rate drops via spatial self-shielding -> mu_vw < 1.0, scale
-     invariant, small rates < 1e-9*max fallback to 1.0, negatives rejected. *)
+  (* Volume-weighted reaction-rate SPH: absorber flux rises via sodium gap streaming while
+     absorption rate drops via spatial self-shielding -> mu_vw < 1.0, scale invariant,
+     small rates < 1e-9*max fallback to 1.0, negatives rejected. *)
   let ref_rate = [| 0.30; 1.0e-12; 1.98; 1.0e-11 |] in
   let hom_rate = [| 0.90; 0.50; 2.00; 0.80 |] in
   let vw_ref_flux = [| 4.0; 2.0; 6.0; 8.0 |] in
@@ -2292,6 +2358,7 @@ let () =
             "covariance_validation_and_collapse"
             `Quick
             test_covariance_validation_and_collapse
+        ; Alcotest.test_case "sym_eigen_large_150" `Quick test_sym_eigen_large_150
         ] )
     ; ( "properties"
       , [ QCheck_alcotest.to_alcotest qcheck_units_scaling_bilinear
@@ -2300,6 +2367,7 @@ let () =
         ; QCheck_alcotest.to_alcotest qcheck_negative_validation_cases
         ; QCheck_alcotest.to_alcotest qcheck_endf_float_fast_path_matches_reference
         ; QCheck_alcotest.to_alcotest qcheck_read_cards_matches_line_reference
+        ; QCheck_alcotest.to_alcotest qcheck_read_tape_matches_read_cards
         ; QCheck_alcotest.to_alcotest qcheck_endf_float_store_matches_parse
         ; QCheck_alcotest.to_alcotest qcheck_jacobi_eigen_reconstructs
         ; QCheck_alcotest.to_alcotest qcheck_psd_clip_is_psd

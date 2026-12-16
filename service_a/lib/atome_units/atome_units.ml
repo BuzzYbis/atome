@@ -7,13 +7,14 @@ module Units = struct
   type s_inv
   type 'u qty = float
 
-  let barn x = x
-  let cm_inv x = x
-  let atom_per_b_cm x = x
-  let kelvin x = x
-  let ev x = x
-  let s_inv x = x
-  let to_float x = x
+  external barn : float -> barn qty @@ portable = "%identity"
+  external cm_inv : float -> cm_inv qty @@ portable = "%identity"
+  external atom_per_b_cm : float -> atom_per_b_cm qty @@ portable = "%identity"
+  external kelvin : float -> kelvin qty @@ portable = "%identity"
+  external ev : float -> ev qty @@ portable = "%identity"
+  external s_inv : float -> s_inv qty @@ portable = "%identity"
+  external to_float : 'u qty -> float @@ portable = "%identity"
+
   let add a b = a +. b
   let sub a b = a -. b
   let scale s x = s *. x
@@ -25,10 +26,10 @@ module Group_idx = struct
   type src = int
   type dst = int
 
-  let of_int_src i = i
-  let of_int_dst i = i
-  let to_int_src i = i
-  let to_int_dst i = i
+  external of_int_src : int -> src @@ portable = "%identity"
+  external of_int_dst : int -> dst @@ portable = "%identity"
+  external to_int_src : src -> int @@ portable = "%identity"
+  external to_int_dst : dst -> int @@ portable = "%identity"
 end
 
 module Nuclide_id = struct
@@ -66,7 +67,7 @@ module Nuclide_id = struct
       Some (z, a, m))
   ;;
 
-  let to_int t = t
+  external to_int : t -> int @@ portable = "%identity"
 
   let to_hdf5_group zai =
     match z_a_m zai with

@@ -1,0 +1,930 @@
+# Toward M10 Pinnacle — Audit of Formal Proofs, Speed (Rust + CUDA) and OxCaml (`service_a`)
+
+> **Purpose:** an engineering review to finish before implementation starts. It covers four things:
+> 1. whether the formal proofs (Creusot, Kani, `unsafe` boundaries) prove anything useful;
+> 2. every speed lever against the M10 Pinnacle criteria: architecture, reordering commutative operations for cache, proof-driven specialization, inline assembly with machine-checked proofs, Rust intrinsics, nightly SIMD;
+> 3. how OxCaml is used in `service_a`, and what it takes to match Fortran NJOY;
+> 4. the Step 0 physics gaps.
+>
+> **Scope:** read-only. **No source file was modified.** All design decisions are locked in Part VI; ready to begin Phase 0 once you give the go-ahead.
+>
+> **Version:** v2, 2026-12-14.
+> - v1 (same day) was re-checked claim by claim against the code. This was done by ten read-only sub-audits (proofs; proof-driven speed; CPU cache/reordering; CUDA; OxCaml; NJOY parity; depletion/transient; nightly Rust/SIMD; proved assembly; external research) plus direct checks: a test compile on the installed OxCaml, a numerical lookup-table error computation, and the results CSVs.
+> - v1 statements that were wrong are fixed in place and listed in "What changed in v2".
+> - Estimates are marked **(est.)**. Figures carried over from v1 that nobody re-checked are marked **†**.
+> - Paths are relative to `service_b/crates/` unless they start with `docs/`, `scripts/`, `service_a/` or `Makefile`.
+> - **v2.1 (same evening).** The owner locked every decision (Part VI), deferred the asm pilot, and added §3.4.1 (proofs across SIMD and external boundaries). A follow-up pass re-checked those edits against the code and the tools' own documentation; every new code citation holds. It added Kani's verified limits, a solver-free lane-equivalence check and (owner's choice) Creusot with opaque FP operations as the proof of record for SIMD loop kernels to §3.4.1, the layered Rocq → Creusot → link proof stack for CPU and CUDA as §3.4.2 (Phase P, Decision 8), the arm-tv reuse option and candidate rules to §3.3, a `libm` caveat to Decision D2, and fixed stale cross-references and v2's `envelope.rs` path.
+
+---
+
+## What changed in v2 (read first)
+
+### Corrections to v1
+
+| # | v1 claim | v2 verdict | Evidence |
+|---|---|---|---|
+| 1 | Feat 2 (M2) fix: `-C target-cpu=native` | **No effect on the M2.** `aarch64-apple-darwin` already targets `apple-m1` (NEON + FMA). On the M2, `native` only adds `bf16`, `i8mm`, `bti`, `ecv` and `v8.5a/v8.6a`, which no `f64` loop uses. **Kept anyway** (owner decision: it costs nothing). On the EPYC hosts, `znver5` or `x86-64-v4` is the largest unused lever (est. 1.1–1.4× overall; v1's 2–3× is unmeasured). | `rustc --print cfg` vs `-C target-cpu=native` |
+| 2 | S-curve: 21 lanes, 49.8 GiB; shared CSR → ~6 GiB | The run used **18 lanes in 2 batches, 48.64 GiB**: batched 41.56 s vs independent 41.13 s (**0.99×**). Row pointers and column indices are only ~5 MB per lane. BSR values (1.41 GiB) and flux vectors (0.76 GiB) dominate. A shared base BSR plus rod deltas gives **~27 GiB** for 21 lanes, not 6 GiB. | `docs/results_gpu/g4/m8c_bench/scurve/scurve_summary.csv`; `atome-cli/src/uq_cli.rs:757-771` |
+| 3 | `--fmad=true` on `cmfd_resident.cu`, paired with Rust `mul_add`, stays 100% bit-exact and doubles FP64 | **Wrong on both counts.** With `--fmad=true`, NVVM and the driver's ptxas choose which multiply-adds to contract, and the choice can change with the toolkit, the driver, or an unrelated edit (PTX is JIT-compiled at load). The deterministic route is `--fmad=false` plus explicit `fma()`, mirrored by `f64::mul_add`. Speed gain is **≈ 0**: the coarse kernels are latency- and launch-bound. | `atome-cuda/src/kernels.rs:22, 194-196, 224-238`; `nvrtc_cache.rs:46-60` |
+| 4 | A 512-interval cubic `mox_k` table gives ~1e-15, is bit-exact, and sits 200× inside the 1e-8 K gate | **Off by 4–6 orders of magnitude.** Cubic Hermite on the real formula gives 2.7e-8 relative error at 256 intervals and 1.7e-9 at 512 (bu = 40 GWd/t; worst near 960 K, the Lucuta sigmoid). That is ΔT ~1e-6 K, which **fails** the 1e-8 K gate against the analytic oracle. **Degree-9 Chebyshev pieces on 64 intervals (5 KiB) reach 6.9e-15** (§3.5). A table covers one (x, porosity, burnup) state. | `atome-kernel/src/closures.rs:1237-1378` constants; scratch computation |
+| 5 | GPU `CompactSp3`: −40% DRAM traffic, bit-exact | **−20% bytes per PCG iteration** (88 → 71 MB) and −40% BSR VRAM. **Not bit-exact** against today's GPU: under `fmad=true`, dropping the zero term changes the contraction. It gives oracle parity only. | `kernels/sp3_bsr_kernels.cu:30-35, 1000-1008`; `atome-neutronics/src/krylov.rs:256-258` |
+| 6 | `[g][cell]` transpose gives 5–8× (11.7% BW on `scatter_33g`) | The 11.7% is an **A100** micro-benchmark against a minimal byte model, and no RTX PRO 6000 measurement exists. Expect a few % of the 33G time. | `docs/REVIEW.md:1188` |
+| 7 | "No `__restrict__`" in the CUDA kernels | **386** `__restrict__` qualifiers across the 4 `.cu` files. "No `__launch_bounds__`" is correct (0). | `grep -c` |
+| 8 | m8b 8.44 s is a "coupled Tier 2b steady state" | It is a **sum of separate stages**: oracle, 2G `Conf1` forward + adjoint + pins, 33G bench, CRAM, one-way TH. It is not a Picard-coupled steady state, so **Feat 4 row 2 has no valid measurement yet**. | `atome-cli/src/cuda_cli.rs:1501-1600, 1698` |
+| 9 | Feat 2 depletion "57 s"; transient "102 s (M2) / 44 s (G4)" | **57.18 s is the G4 CUDA run.** The M2 `run_meta` value (1,132.6 s) is **stale**: last written at `2a55e56`, before the RZ aggregated CMFD (`a1466c6`). The two transient files disagree (102.2 s vs 245.8 s, so they come from different runs). **Neither demo is the Feat 2 workload** (§2.3). | `docs/results/{deplete_demo,transient_demo}/`; `docs/results_gpu/g4/run_meta.csv` |
+| 10 | `add_flat_scatter`: "33 LLC misses per cell"; 256-cell tiling gives 4–8× | The loop is already cell-outer, group-inner; tiling buys ≈ 0. The real fix is to run it in parallel over cell blocks (bit-exact). It is not on the Feat 2 path. | `atome-neutronics/src/eigen.rs:1088-1106` |
+| 11 | "Reuse `NodeStaticsCache`" and "`d_hat_max_ratio` stabilization" for 33G NEM | The cache is **already reused** (Pass 13). Clamps were **already tried** and don't converge. | `nem.rs:3519-3522, 3597`; `docs/REVIEW.md:1606-1610` |
+| 12 | Proof-carrying `get_unchecked` in SpMV/IC(0) is a major speedup | **0–5%**: these loops are memory-bound, with one predictable check per nonzero. It would also be **unsound** on `CsrMatrixF64` / `Bsr2x2MatrixF64`, whose fields are all `pub`. Overflow checks actually cluster in index arithmetic (~30 per `xs.rs` lookup, ~19 per CMFD face), and safe Rust can remove them (§3.2). | `atome-data/src/lib.rs:90-101, 303-316` |
+| 13 | C06: `marshak_surface_matrix_f64` uses a different formula from the ghost | **No mismatch.** The `f64` form is the ghost factored form rescaled by (1+γs0)(1+γs2); 2,000 random exact-rational checks agree. The real gap is that this equivalence is never machine-checked. | `atome-kernel/src/marshak.rs:118-128, 170-218` |
+| 14 | `bilinear_rod_frac_f64` is duplicated inline in `nem.rs` | Production uses a **different formula** (integrated sub-cell weights), so the proved formula is used nowhere. | `nem.rs:5892-5929` |
+| 15 | Pruning Kani "cuts `make kani` dramatically" | The whole suite took ~82 s (last record) and Creusot SMT 28.5 s. Pruning is for **honest reporting**, not speed. | `docs/REVIEW.md:1149`; `proof.json` timings |
+| 16 | A Kani symbolic-equivalence harness can check `std::arch` SIMD against scalar code | **Impossible.** Kani supports neither `asm!` nor `core::arch` vendor intrinsics; the documented workaround is stubbing. | [Kani feature support](https://model-checking.github.io/kani/rust-feature-support.html) |
+| 17 | `aws-lc-verification` style proofs fit SIMD/FP kernels | aws-lc-verification covers SHA-384/512, HMAC-SHA-384, AES-KW(P)-256 and AES-256-GCM. **None of the machine-code verifiers it uses models FP arithmetic**, and SHA-256 is not covered. §3.3 gives a route that works. | [aws-lc-verification README](https://github.com/awslabs/aws-lc-verification) |
+| 18 | Nekrolm gist: stable safe-SIMD lessons | The gist uses **nightly `std::simd`** (`portable_simd`), and its numbers are relative to hand-written LLVM IR. The lessons still apply (§3.4). | gist `1186cc82…` |
+| 19 | `service_a`: "127 heap refs", "19 `let mutable`", "OCaml never fuses FMA" | There are 127 `ref` constructions, but the compiler turns most into registers; only captured refs are heap cells. There are 24 `let mutable`. **OxCaml does fuse `a *. b +. c` into `fmadd` on arm64** (checked on the installed compiler: `fmadd d0, d1, d0, d2`), and this compiler has no flag to disable it. | test compile; `service_a/lib/**` |
+| 20 | OxCaml "10–30× faster than BROADR", "8 dilutions in NEON registers", "`caml_fma` native" | **Unsupported.** `Float.fma` / `Float_u.fma` are C calls; ox9 `-vectorize` does nothing on arm64; `ocaml_simd` is not installed, and its NEON support is "coming soon". **The goal is now parity with Fortran (owner decision), not beating it** (§4.4). | `service_a/_opam`; oxcaml.org |
+
+### Biggest new findings
+
+1. **The Feat 2 33G steady state has never converged.** About 3 s per outer iteration (est.). The D̂ face update recomputes all 33 source-group moments **once per destination group**, so it costs O(G²). A **bit-exact loop interchange** divides the D̂ work by ~10–20 (est.) (§2.2).
+2. **The NEM coarse accelerator lacks two fixes already proved and measured on the FVM path:** the `C28` damping ladder (`nem.rs:4892-4893` only ever halves ω, down to 0.125) and the `C31` M-matrix fix (`nem.rs:4034-4039` uses raw D̂). On the FVM path they gave 82 → 42 cycles and a 5.5 → 1.7 s coarse solve.
+3. **GPU correctness gaps that no proof covers.** These can give wrong answers or out-of-bounds writes without any error:
+   - the PCG "done" flag means *converged **or** broke down*, and the host returns `Ok` either way;
+   - batched lanes are matched on hashes and counts, but not on `n_groups`;
+   - the GPU subchannel path skips `C29` and silently leaves 0 K when `nr > 64`;
+   - GPU pin offsets are only length-checked.
+
+   Details in §1.5.
+4. **Creusot `#[requires]` are erased in production.** 64 executable kernel functions carry them, and all their callers are in crates Creusot never checks. The headline counts (250 Creusot / 86 Kani) are **file counts**, not prover runs. **Kani does not gate CI.**
+5. **The S-curve has a hard bandwidth floor:** 21 cold solves × 366 GB = 7.7 TB, which is 4.3 s at 100% of GDDR7 bandwidth. **Warm starts are mandatory** for the ≤ 5 s target.
+6. **About 45% of the GPU fine sweep is fixed per-group overhead.** The fixes are CUDA Graphs, device-side convergence, and a persistent coarse kernel (CMFD 0.25 → ~0.04 s, est.).
+7. **`service_a` builds without cross-module optimisation.** The dev profile passes `-opaque`, so even the unit identity wrappers are real calls inside per-nonzero loops.
+8. **FP determinism is not consistent across tools.** Rust never fuses; CUDA modules mix `fmad=true` and `fmad=false`; OxCaml fuses on arm64 and not on x86; gfortran fuses on arm64. **Bundles built on the M2 and on Colab x86 may not be byte-identical** (settled by Decision D2: Colab `x86_64` is the canonical platform, §3.6).
+9. **Proving assembly with no runtime cost is feasible, but only with a small in-house checker.** It uses Arm's ASL semantics through ASLp, keeps FP operations uninterpreted, and binds the proof to the bytes that ship. Building it costs 18–28 person-days (est.), or ≈ 15–24 if it reuses arm-tv's ASLp lifter (§3.3). **Deferred (Decision 1)** until the safe phases are measured.
+10. **Nightly `std::simd` is "considerable" in only one place:** the envelope 2×2-block Cholesky, which is 76% of the old `deplete` profile (est. 1.2–1.8× on that kernel). Check the asm first: column-major envelope blocks were tried once and rejected (`REVIEW.md` F11).
+11. **The 3D 33G transient row depends on CMFD acceleration of the space-time GMRES**, which has none today (`atome-neutronics/src/transient/solver.rs:215-279`).
+
+---
+
+## Executive Summary & M10 Pinnacle Gap Dashboard
+
+### M10 Pinnacle Scorecard Status (`docs/ROADMAP.md` §Milestone 10), revised
+
+> **Gate note (LOCKED — Decision D1).** `docs/ROADMAP.md` Feat 1 will be aligned to APOLLO3's published results (Faure 2019): k ≤ 32 pcm nominal / ≤ 15 pcm voided; void ≤ 47 pcm and ≤ 2.6%; Doppler ≤ 3% fissile / ≤ 4% fertile; rod worth ≤ 1.8%; fissile assembly power mean ≤ 0.6%.
+>
+> **Platform note** (owner decision, 2026-12-12). Feat 4 single-core speed rows are judged on the **H100** (full-rate FP64, HBM3); no H100 run exists yet. The M8c ensemble rows are judged on the **RTX PRO 6000** (96 GB, FP64 at 1/64 of FP32).
+
+| M10 Feat | Workload | Target | Verified baseline (v2) | Gap / blocker | Fix track |
+|---|---|---|---|---|---|
+| **1 Accuracy** | Critical k (`CMP`/`C1D`) | ±100 pcm (ROADMAP) / ≤ 32 pcm (APOLLO3 rule) | Atome vs OpenMC −3,073 to −3,166 pcm; OpenMC vs plant +10,000 pcm † | NJOY `iwt=4` 33G capture bias + stylized MOX density / Pu recipe † | Part V |
+| **1 Accuracy** | Assembly power map | ±1% RMS, ±3% max | Raw 2.52–3.63% → C3-folded 0.58% / 2.15% / 2.27% † | 50-inactive-batch OpenMC dipole + radial `iwt=4` tilt † | Converged 600/200-batch OpenMC + 1968G → 33G |
+| **1 Accuracy** | 21-SCP worth / K_D / Na void | ±3% / ±5% / ±2% | 21-SCP −3,597 pcm vs plant −8,188 pcm † | Over-reactive MOX recipe † | Garcia MOX audit |
+| **2 CPU (M2)** | 919-hex 33G NEM steady + pins | ≤ 10 s | **Never converged.** Tri(1) × 18 planes (99,252 cells) stalls at D̂ residual 1.73e-3 after 80 updates (658 s, ~3 s/outer est.). Hex1 × 18 stalls at 4.9e-4 or GMRES fails at 6.7e-12 against a 1e-13 floor. | D̂ limit cycle; O(G²) D̂ source work; serial sections; NEM coarse lacks `C28`/`C31` | §2.2 |
+| **2 CPU (M2)** | Depletion cycle, coupled TH, 20–40 steps | ≤ 5 min | Not built. `deplete_demo` (RZ 2G, 3 synthetic nuclides, no TH, 360 steps): M2 1,132.6 s (stale), G4 CPU 75.1 s, G4 CUDA 57.18 s | Real workload missing; full-core 33G steady not converging; CRAM at 150–300 nuclides never benchmarked | §2.3 |
+| **2 CPU (M2)** | 100 s CRW / ULOF, coupled | < real time | Not built at 3D 33G. Closest proxy: M8c 8×18 RZ 2G at production tolerances, 6.1 s (CRW) / 2.7 s (ULOF) per replica on the M2 (16–37× faster than real time) | No coarse-mesh acceleration in the space-time GMRES | §2.3 |
+| **3 Proofs** | C1–C35 replay + hot-path coverage + `unsafe` boundary | Zero holes, no unproved `unsafe` | 250 Creusot `proof.json` (736 goals, 0 failed), 86 Kani harnesses. 37 raw GPU launches; Kani not in CI; `#[requires]` erased at 64 production call boundaries | Proofs often cover a model or a restatement, not the code that runs (§1.1) | Part I |
+| **4 GPU** | 33G SP3 full core + pins | ≤ 1 s (≤ 6 GB) | **0.938 s on the RTX PRO 6000** (4,442 MiB): fine sweeps 0.379 s, CMFD 0.2545 s, ~0.30 s setup | ~45% fixed per-group overhead; CPU-built BSR upload. No H100 run yet. | §2.4 (L1–L3) |
+| **4 GPU** | Coupled Tier 2b steady | ≤ 10 s (≤ 6 GB) | **No valid measurement**: the 8.44 s figure adds up separate stages | A coupled Picard GPU run is needed | §2.4 |
+| **4 GPU** | M8c 21-point 33G S-curve | ≤ 5 s, ≥ 65% BW | 41.56 s batched (18 lanes, 2 batches, 48.64 GiB; 0.99× vs independent). Cold starts (`guess: None`). | Bandwidth floor 4.3 s for cold solves; CPU coarse solves in lanes; per-lane blocking syncs | §2.4 (L1, L4, L5) |
+| **4 GPU** | M8c 59-run steady BEPU (Regime A) | ≤ 60 s (≤ 90 GB) | Tier 1 70.0 s (2G) / 460.6 s (33G) †; Regime A Tier 2b 550.0 s (89.3 GiB) † | Replicas run sequentially (`atome-cli/src/m8c_steady.rs:584-608`) | §2.4 |
+| **4 GPU** | M8c 59-run 100 s CRW/ULOF BEPU | ≤ 5 min | 33.65 s on 48 CPU threads (8×18 RZ 2G) † | No GPU path for 3D / 33G | §2.3, §2.4 |
+
+---
+
+## Part I — Formal Proofs: Do They Prove Something Useful?
+
+**Short answer.** About a third of the proof effort gives genuine guarantees on code that actually runs: the structural validators (CSR/BSR, permutations, elimination tree, slab windows, aggregation, cutout overlay, UQ counters). The rest falls into three groups:
+- proofs about an idealized `Real` model, while different `f64` code runs;
+- restatements of one-line bodies;
+- Kani harnesses that behave like unit tests.
+
+The most dangerous gaps sit where no proof exists: the GPU host boundary.
+
+### 1.1 Is the code that runs the code that is proved? (C1–C35)
+
+Classes:
+- **G**: a genuine guarantee on executed code.
+- **M**: proves a model (ghost `Real` or a `#[cfg(not(creusot))]` twin), not the code that runs.
+- **R**: restates the body, or is a tautology.
+- **U**: a unit test in disguise.
+
+| C | Class | Evidence and comment |
+|---|---|---|
+| C1 `zai` | G (low value) | Used by `atome-io`, `atome-depletion`, `atome-data`. `sfr_bench_m9.rs:379` still hand-decodes `zai / 10_000`. |
+| C2 `interp` | G | `find_bracket_u64` is called directly in production (`atome-data/src/lib.rs:1143, 1159`) on pre-validated keys, with a genuine Kani f64 → u64 order-key bridge (`:2248`). Only the test/Kani wrapper `find_bracket_f64` (`:80`) re-checks ascending order on every call. |
+| C3 `csr` | G / R | `validate_csr` is G. `csr_row_range` (`csr.rs:96`) is a one-line R, and none of its 13 callers establishes its `requires`. |
+| C4 `graph` | G | `atome-mesh/src/lib.rs:185`. `expansion_preserves_mesh_graph` is R. |
+| C5 `bsr` | G | `atome-data/src/lib.rs:325`, `atome-neutronics/src/sp3.rs:222`. |
+| C6 `marshak` | M | Ghost `Real` vs an `f64` copy. They agree mathematically (see correction 13), but nothing checks it, and no symbolic Kani harness reaches the main branch. |
+| C7 `transpose` | G (translation validation) | The unproved builder is re-checked by the proved validator at runtime (`transpose.rs:368`). `reverse_group_index` is R. |
+| C8 `wielandt` | M + R | The `Real` lemmas are trivial; the `f64` copy re-checks both properties at runtime. |
+| C9 `bateman` | G + M | Validators are G (`atome-depletion/src/cram.rs:224, 266`). The clamp-accounting lemmas are `Real`-only (`bateman.rs:234`). |
+| C10 `cram_ctrl` | R (theater) | `cram.rs:308-315` compares two quantities both proved equal to `m_sub * half`, so the check can never fail. The loops that actually solve (`cram.rs:395, 410`) are checked only by a `debug_assert` (`:425`). |
+| C11 `tdma` | M | P5a is proved over `Real`. The runtime checks `abs(denom) > 1e-30`, not `denom > 0`, and never checks the diagonal-dominance hypothesis. |
+| C12 `channel` | G + M + R | `select_upwind_source` is G (`atome-th/src/channel.rs:245`). The telescoping lemma is unlinked. The boiling lemma and its Kani harness are R. |
+| C13 `anderson` | G (low value) | `atome-th/src/coupling.rs:2301, 2458`. Rust bounds checks would already panic. |
+| C14 `pcqm` | M + Kani-G | `pcqm_halving_steps` is R and dead. The `f64` copies have genuine Kani harnesses (`atome-kernel/src/lib.rs:1437`). |
+| C15 `perm` | G (translation validation) | `ndchol.rs:517`, `envelope.rs:435`. **Not used** by depletion's `sparse_lu` (`sparse_lu.rs:125-140` hand-rolls the inverse). |
+| C16 `prefix` | G | Inside `exclusive_prefix_sum`. **Not used** for the GPU pin offsets (§1.5). |
+| C17 `hexgeom` | G | `core_map.rs:683`, `subchannel_graph.rs:806`, `atome-mesh/src/hex.rs:269`. |
+| C18 `split` | G | `krylov.rs:276, 1171`. |
+| C19 `uq` | G | `atome-uq/src/sampling.rs:178, 195`, plus genuine Kani harnesses. |
+| C20 `wilks` | R | The `ensures` restate the if-chain. The 95/95 claim itself is only unit-tested. |
+| C21 `batch_layout` | M | No GPU host code or kernel uses `batch_offset`. Kernels hand-code `(g*nc+i)*2+k` (`sp3_bsr_kernels.cu:648`). `table_slot` proves index < table size, never the extents of the buffers the pointers refer to. |
+| C22 `etree` | G (high value) | `ndchol.rs:519, 531, 539`. |
+| C23 `hexsym` | G | `core_map.rs:292` (the sector-120 quotient used by `apply_sector120_symmetry_bcs`). `hex_sector120_index` is dead. |
+| C24 `nodal` | G / U / M | `validate_coarse_group_map` is G (`cmfd.rs:224`). At `nem.rs:943` the result is discarded (`let _slot = …`), so that is U. The three `f64` helpers are dead or contradicted by production (§1.4). |
+| C25 `axial` | G (low value) | CLI benches only. |
+| C26 `slab` | G | `coarse_krylov.rs:78, 83`. |
+| C27/C33 `aggregate` | G | `cmfd.rs:127`, `atome-mesh/src/pin_cutout.rs:1578`. |
+| C28 `damping` | R | Restates the body; its Kani harness duplicates an exhaustive unit test. **Not ported to NEM** (§2.2). |
+| C29 `subchannel` | G, CPU path only | `atome-th/src/subchannel.rs:185`. **The GPU path skips validation** (§1.5). The proved SoA offsets are dead; production hand-codes `sc * n_axial + iz`. |
+| C30 `launch` | R | `extent_covers` is `need <= len`, and `need` is chosen by the caller and never tied to what the kernel indexes. |
+| C31 `coupling` | M + Kani-G | The Kani sign proof runs on production `f64` code (`coupling.rs:136`). **Not ported to the NEM coarse matrix** (§2.2). |
+| C32 `stall` | R | One-line bodies; the Kani harness (`stall.rs:188`) restates the body. |
+| C34/C35 `cutout` | G (strongest) | `pin_cutout.rs:1013`: a 19-invariant two-pointer interval overlay. |
+| closures (no C number) | M | `Real` positivity is proved, but the `f64` copies have Kani for "finite when `Ok`" or for the entry guard only. |
+
+**Gap that applies to every row.** Creusot erases `#[requires]` in production builds. **64 executable kernel functions** carry preconditions that no checked caller establishes. A proof of `f(x)` under `requires P(x)` protects nothing if the caller that runs never proves `P`.
+
+### 1.2 Creusot facts
+
+- **Counts verified:**
+  - 250 `proof.json` files, 736 SMT goals (651 Alt-Ergo, 70 Z3, 15 CVC5), 0 failed;
+  - 249 `#[requires]`, 309 `#[ensures]`, 190 `#[logic]`;
+  - 0 `#[trusted]`, 0 `extern_spec`.
+- **38 of the 250 files (15.2%) are zero-contract boilerplate:** 31 in `units`, 2 in `channel`, 2 in `cutout`, `WILKS_95_95_SIZES`, and 2 M0 smoke files.
+- **Headline metrics are file counts.** "250 / 86" in `atome-cli/src/m0_m1_cli.rs:23-120` and `docs/main_results.typ:476` counts `proof.json` files and greps `#[kani::proof]` lines. They fall back to hardcoded constants when the directories are missing, and no prover is run.
+- **Dead proved code** (unchanged from v1, re-checked):
+  - 19 functions are unused outside `atome-kernel`: 8 inverse witnesses (`*_decode`, `zai_encode`) and 11 unused builders/validators.
+  - 4 are used only by `m0_m1_cli.rs` or by dead wrappers.
+  - Two dead functions, `hex_sector120_index` and `pin_shell_soa_offset`, cost 2.96 s of the 28.5 s of SMT time.
+- **Slowest goals:**
+  - `validate_bsr_structurally_symmetric` 2.79 s
+  - `validate_csr_transpose_complete` 2.78 s
+  - `validate_rows_below` 1.50 s
+  - two dead functions at 1.48 s each
+- **Stale docs:** `docs/sections_numerics/07_verification.typ:20, 125` still says 227 files, 80 + 2 harnesses and C1–C32.
+
+### 1.3 Kani audit (86 harnesses = 84 in `atome-kernel` + 2 in `atome-data`)
+
+The v1 categories reproduce exactly:
+
+| Category | Count | Verdict |
+|---|---:|---|
+| (A) Genuine symbolic proofs (IEEE-754 NaN/Inf/sign/ULP/rounding, casts) | 37 (32 live) | Keep. 3 of them verify dead code (`lib.rs:1578-1655`). |
+| (B) Bounded duplicates of Creusot integer theorems (`n <= 4`, `u8`/`u16` operands) | 26 | Delete. Keep only `prefix.rs:189`, which checks an unproved builder. |
+| (C) Unit tests / entry-guard exits | 23 | 2 have zero `kani::any()` (`lib.rs:1100, 1324`) → move to `#[test]`. 1 is an 8-state duplicate (`damping.rs:112`). 20 only reach the first `return Err` (`lib.rs:969, 1035, 1121-1226`; `subchannel.rs:586, 593`). |
+
+**New in v2:**
+- **Vacuity is never checked.** There are 0 uses of `kani::cover!`. 18 harnesses assert only under `if let Ok` (or `is_clean_finite_res`) and never show that `Ok` is reachable.
+- **6 harnesses are tautologies:** the function already returns `Err` whenever the asserted property fails. They are `check_cram_substep_f64`, `check_boiling_alarm_f64`, `check_wielandt_shift_raise_f64`, `check_wielandt_shift_f64` (second half), `check_solve_tdma_f64_p5a_3node` (which also uses n = 2, `lib.rs:1311-1317`), and `check_failed_check_restarts` (`stall.rs:188`).
+- **`check_marshak_sp3_domain_and_refl`** stops at the invalid-alpha guard and then the `alpha == 1.0` early return.
+- **Input domains are too narrow:**
+  - TDMA at n = 2;
+  - concrete Marshak `d` values (`lib.rs:1092, 1102`);
+  - the `d_hat` ratio is 0.9375, but production uses 0.95 (`lib.rs:1594` vs `nem.rs:131`);
+  - C21 at `ng, nc <= 4`, while production is 33 × 220,560.
+- **Unwinding is not a vacuity source:** `Makefile:214` keeps unwinding assertions on.
+- **Kani does not gate CI.** `.github/workflows/ci.yml:112-148` has only a Creusot replay job, and `scripts/ci.sh:43-50` skips Kani when it isn't installed.
+- **Cost:** `make kani` took ~82 s at 63+2 harnesses (`docs/REVIEW.md:1149`; 48 min when the Mac slept). There is no per-harness timing for 84+2.
+
+### 1.4 Corrections and drift between proved helpers and production
+
+- **`d_hat` clamp:**
+  - `cmfd.rs:3108` copies the 0.95 clamp but drops the M-matrix re-check.
+  - **`nem.rs:3159-3165` clamps to ±2τ whenever `enforce_clamp` is false.** That holds for every nodal iteration after `max(max_nodal_iters/2, 4)` (`nem.rs:4752`), and it **breaks the proved bound |d̂| < τ**.
+- **Prolongation formula:** duplicated as v1 said (`cmfd.rs:3425`, `cmfd/resident.rs:747`, `nem.rs:4358`).
+- **`bilinear_rod_frac_f64`:** not duplicated. Production uses another formula (correction 14).
+- **Marshak:** no mismatch (correction 13).
+
+### 1.5 Unverified blind spots: GPU host boundary and FFI
+
+1. **`CheckedLaunch` coverage: 37 of 71 launches are raw** (re-counted).
+   - Raw: `atome-cuda/src/sp3_gpu.rs` 23; `sp3_gpu/resident/batched.rs` 8 (`:435, 444, 460, 477, 514, 578, 593, 609`); `subchannel_gpu.rs` 4; `cram_gpu.rs` 2.
+   - Routed: 34 (`resident.rs` 13, `wielandt.rs` 10, `coarse.rs` 11).
+   - **18 of the 37 raw launches use argument kinds `CheckedLaunch` already supports** and could be routed today.
+   - Root cause for the rest: `CheckedLaunch` only has `int`/`long`/`real`/`src_f64`/`src_i32`/`dst_f64` pushers (`launch.rs:342-389`), with no f32, `int*` or `long long*` pusher.
+2. **Pointer tables.** They are `CudaSlice<i64>`, not `u64` (`batched.rs:84-90`). `dptr()` (`:62-65`) drops cudarc's `SyncOnDrop` guard at once, so buffer lifetimes are not tied to the table. Slot indices are proved (C21); **buffer extents are not**. `mat_ptrs` is uploaded from pageable memory once per group (`:361-364`).
+3. **GPU pin-reconstruction offsets.**
+   - Only the length is checked (`sp3_gpu.rs:2584`), while the kernel writes `pin_powers_w[p0 + local]` up to `p1` (`sp3_bsr_kernels.cu:160-170`).
+   - Bad offsets therefore mean an **out-of-bounds device write**.
+   - Fix: call the already-proved C16 `validate_exclusive_prefix` and check `last == n_pins`. Effort S.
+4. **Batched lanes match on `(n_cells, nnz_blocks, rp_hash, ci_hash)`.**
+   - `n_groups` is not part of the match, and every lane runs on lane 0's row pointers and column indices (`sp3_gpu/resident/batched.rs:147-157`).
+   - Fix: exact pattern equality plus `len >= ext(slot, nc, ng)` for every pointer slot. Effort S at runtime, M as a Creusot table proof.
+5. **The GPU subchannel path skips C29.** If `nr > 64` the kernel returns silently and leaves 0 K zero-initialised temperatures (`subchannel_th.cu:487`, `subchannel_gpu.rs:490-535`). Effort S.
+6. **The device PCG "done" flag** is `bb <= 0 || rr <= tsq || !isfinite(rz) || rz == 0` (`sp3_bsr_kernels.cu:906`; also `:1044, :1143`). The host breaks and returns `Ok` without checking which case occurred (`sp3_gpu.rs:1926-1946`). Fix: a separate breakdown flag checked on the host. Effort S. (Whether an outer residual check catches this downstream is unverified.)
+7. **Kernel annotations are not checked.** `kernels.rs:36-50` only checks that each `/*@ … @*/` string is present. Link `CheckedLaunch::need` to the kernels' `\pointer` annotations with a parser test. Effort M.
+8. **HDF5 FFI:** the C shim re-checks `npoints` and the driver. The only unchecked spot is the test helper `atome-io/src/hdf5.rs:~347`. Low priority.
+9. **Unverified indexing:** the 4D Bondarenko table and PCHIP (`atome-neutronics/src/xs.rs:341-397`), `ndchol` `SplitFront::add`/`extend_add`, and `sparse_lu` `factor_column`. Same as v1.
+
+### 1.6 Proof hardening plan: real guarantees, honest reporting
+
+**Ranked additions (value per effort):**
+
+1. GPU pin-offset validation (C16 already exists). Effort S.
+2. Exact lane matching plus a pointer-slot extent table (new contract `C36`). Effort S–M.
+3. C29 on the GPU subchannel path plus an `nr <= 64` guard. Effort S.
+4. A distinct PCG breakdown flag. Effort S.
+5. Route the 18 routable launches, add f32/pointer pushers, and link `need` to the kernel annotations. Effort M.
+6. Wire the proved C24 clamp into production, or document the ±2τ band and prove that instead. Effort S, Kani.
+7. Marshak: a Creusot `#[logic]` proof that the rescaled form equals the factored form, plus a symbolic Kani harness on `d0`, `d2`, `d_ib` (`Ok`, finite, h00 ≥ 0, h22 ≥ 0). Effort S.
+8. C15 inside `sparse_lu`. Effort S.
+9. Bateman Metzler / column-sum property (no spurious atom creation), today checked only by the oracle CLI. Effort M.
+10. PCHIP shape preservation and 4D Bondarenko indexing (new contract `C37`). Effort M–L.
+
+**Delete or demote:**
+- Delete the C10 runtime call, `cram_schedule_step_count`, `pcqm_halving_steps`, and the unused `prism_face_slot` call at `nem.rs:938-958` (or make NEM actually index through it).
+- Delete the 3 dead C24 helpers and their harnesses unless they get wired in.
+- Demote C20, C28, C32 and the C30 one-liners to unit tests, outside the headline count.
+
+**Kani:**
+- Delete the 21 guard-only harnesses, `damping.rs:112` and the 26 integer duplicates.
+- Move the 2 concrete harnesses to `#[test]`.
+- Rewrite the 6 tautologies to assert `Ok` on a stated domain, with `kani::cover!`.
+- Add `kani::cover!` to every harness that asserts under `if let Ok`.
+- **Make Kani a CI gate.**
+
+**Reporting:**
+- Report proved contracts on executed code (G) apart from model proofs (M) and boilerplate.
+- Count prover runs, not files.
+- Track how many `#[requires]` have an established caller.
+
+---
+
+## Part II — Speed: Where the Time Goes and Architectural Levers
+
+### 2.1 Build and compiler flags
+
+| Target | Current | Finding | Recommendation |
+|---|---|---|---|
+| `Makefile:176, 370`; `scripts/colab_g4_hero.sh:102`, `colab_openmc_ce.sh:109`, `blackwell_bootstrap.sh:186, 205, 208` | No `-C target-cpu` (only `release-portable` sets `native`) | EPYC 9B45 builds are baseline SSE2: no AVX2, no AVX-512, `mul_add` becomes a libm call. On the M2 the default CPU is already `apple-m1`. | **Add `-C target-cpu=znver5` (or `x86-64-v4`) to every x86 build, and keep `native` on M2 builds** (zero cost, owner decision). Bit-exact, because Rust never contracts FMA and production code has 0 `mul_add`. Est. 1.1–1.4× on EPYC host work. |
+| `service_b/rust-toolchain.toml:2` | `nightly-2026-08-03`, no `#![feature]` in use | The code is stable-clean on a nightly pin, so nightly features are within reach (owner: fine if gains are considerable). | See §3.4 for which nightly features are worth it (few). |
+| `service_b/Cargo.toml:113-116` | opt 3, `overflow-checks = true`, no LTO, 16 CGUs, unwind | Fat LTO + `codegen-units = 1` was **measured at 1–3%** (`REVIEW.md` F9). Small leaf helpers such as `csr_row_range` are already auto-inlined across crates. | Optional `lto = "thin"`. `panic = "abort"` est. 0–3% (no `catch_unwind` in the workspace; a panic in a rayon worker then aborts). Keep `overflow-checks = true` (safety policy) and remove hot overflow branches with safe idioms (§3.2). |
+| PGO | Unused | `llvm-profdata` already ships with the pinned nightly on the Mac. Colab/EPYC builds would need the `llvm-tools` component, which needs owner approval. | Try it on the M2 and keep it if it gains ≥ 5% (est. 0–10%). BOLT: Linux only, ≤ 5%; skip. |
+| NVRTC (`atome-cuda/src/kernels.rs:22, 224-238`) | `--fmad=false` only on `cmfd_resident.cu`; 386 `__restrict__`; 0 `__launch_bounds__` | `fmad` gains ≈ 0 there (latency-bound). The other 3 modules run with `fmad=true`, so their contractions depend on the toolkit and driver. | Keep `--fmad=false` on `cmfd_resident.cu`. Log registers, local memory and occupancy per kernel. Add `__launch_bounds__(256)` on the exact-256 kernels. Never use `--use_fast_math`. See §3.6 for the determinism contract. |
+| Slabs (`krylov.rs:20-22`, `coarse_krylov.rs:32-38`, `cmfd.rs:867, 911`) | `(threads/2).clamp(2, 4)`; `PAR_VEC = 65,536` | **Irrelevant on the M2** (8 threads give 4 slabs, one per P-core). Results already depend on thread count: fewer than 6 threads give 2 slabs. The FVM 1G coarse solve (36,760 nodes) runs on 1 thread under `PAR_VEC`. | Make partitions a function of `n` only (a fixed number of slabs and blocks, partials summed in block order): thread-invariant results, bit-identical on the M2. Scale on EPYC only through more blocks, never through a different sum tree. |
+| `service_a` (`dune-workspace:3-5`; `Makefile:166, 170, 197, 320`; `scripts/ci.sh:19-29`; `scripts/colab:619`; `scripts/colab_jeff33_pipeline.sh:152-154`; `scripts/blackwell_bootstrap.sh:195-196`; `.github/workflows/ci.yml:66-68`) | `-O3` only under `release`; nothing selects `release` | **The dev profile passes `-opaque`**, so there is no cross-module inlining. The `.cmx` files hold no export info ("Flambda 2 unit (with no export information)", ~2 KB vs 201 KB for stdlib `Array.cmx`). | `--profile release` everywhere, or `-O3` under `(env (_ …))`. A/B test `-O4` with interleaved runs. |
+
+### 2.2 Feat 2 CPU steady state on the M2 (≤ 10 s): from "stalls" to a budget
+
+**Status.** At 33G it has never converged, so no per-phase profile exists. All measured data:
+
+| Case | Result |
+|---|---|
+| Tri(1) × 18 planes | Stalls at 1.73e-3 after 80 nodal updates (658 s); 200 outers ≈ 590 s, so ~3 s/outer |
+| Hex1 × 18 | Stalls at 4.9e-4 (103 s), or GMRES fails after 1,025 iterations at 6.7e-12 against a 1e-13 floor (85 s) |
+| `hex1:6` reproducer | 19 s per 200 outers |
+| 546-cell 33G core | Converges in 1.3 s |
+| 2G profile | 70% of NEM CPU is in the D̂ face updates, 77 updates per solve |
+
+Sources: `docs/REVIEW.md:1538, 1601-1602, 1063, 1074`.
+
+**Cost model per outer at Tri(1) × 18 (est., confirm with `sample` on `hex1:6`):**
+- **D̂ update, ~1–1.5 s.**
+  - `build_cell_source_moments` (`nem.rs:2798-2837`) is called once per face side **and per destination group**.
+  - Each call re-runs `reconstruct_legendre_moments` for every source group: 33 fission plus ~10 scatter, because ECCO-33 has χ ≠ 0 and νΣf ≠ 0 in all 33 groups.
+  - That is ~5e8 reconstructions per update, which grows as G².
+- **Sweep, ~0.5–1 s:** 33 BiCGSTAB solves with a 4-slab IC(0).
+- **Serial sections, ~0.5–1 s:**
+  - 33 serial assemblies (`nem.rs:4766-4775`);
+  - 33 serial apply loops in the D̂ update;
+  - `refresh_nli_currents`, `compute_group_leakages`, `split_flux_moments`;
+  - the whole `Nem1gCmfdAccel` (99,252 unknowns, serial, `nem.rs:3849-4440`);
+  - `accumulate_in_scatter` (`nem.rs:1910-1934`, serial, 3.5 MB stride);
+  - the BiCGSTAB vector operations (`nem.rs:2049-2160`).
+- **Wasted outers:** after the 80th update D̂ is frozen. With the residual still above the gate, neither exit test (`nem.rs:4895-4930`) can pass, so **the last 120 of 200 outers cannot converge**.
+
+**Budget for ≤ 10 s:** ≤ 25–40 outers at ≤ 0.25–0.35 s each, against ~3 s each today.
+
+**Levers, ranked:**
+
+| # | Lever | Location | Est. gain | Bit-exact? |
+|---|---|---|---|---|
+| 1 | **Loop interchange of the D̂ source work:** [face-tile][g] instead of [g][face]. Compute the 33 source-group moments once per (cell, side) and reuse them for all destination groups, keeping the fission-then-scatter order. Then a contiguous 33-group gather (`phi0_cell[cell][g]`, as in `eigen.rs:1642-1668`). | `nem.rs:2798-2837, 3549-3596` | D̂ source work ÷10–43; D̂ update ~1–1.5 s → ~0.1–0.2 s | **Yes** |
+| 2 | **Port `C28` and `C31` to NEM:** restore ω after good cycles instead of only halving it; use an M-matrix-safe coarse D̂. Both are proved on the FVM path. | `nem.rs:4892-4893, 4034-4039` | FVM path: 82 → 42 cycles; coarse solve 5.5 → 1.7 s | No (iterates change, the answer doesn't) |
+| 3 | **Stabilize D̂:** per-face damping (halve ω_f when ΔD̂ changes sign); remove the abrupt switches (ω jumps 0.5 → 1 at residual 1e-3, `nem.rs:2398-2405`, and the stall sits at 1.73e-3; the clamp regime switches at update 40, `:4752`); partial-current (pCMFD) coupling; update D̂ only when the fission-source change falls below a fraction of the last D̂ change; Anderson (m = 3–5) on the flux/fission-source fixed point, not on the 42M D̂ entries. | `nem.rs` | Decides convergence | No |
+| 4 | **Remove the serial sections:** write `apply_face_dhat_eval` results in place inside the parallel loop; double-buffer `face_j0/j2` instead of cloning; keep moment/leakage buffers persistent; parallel group assembly; run setup per group with `par_iter`; port the FVM `phi0_cell` cache to `accumulate_in_scatter`. | `nem.rs:3572-3578, 3526-3527, 3415-3418, 3467-3469, 4766-4775, 4573-4580, 1910-1934` | ~0.5–1 s per outer, ~1.7 GB AoS traffic and ~370 MB of allocation per update removed | **Yes** |
+| 5 | **Fail fast** once D̂ is frozen above the gate. | `nem.rs:4895-4930` | Saves 60% of a failing run | Yes |
+| 6 | **Hexagon-aggregated NEM coarse level** (reuse `cmfd/agg.rs`, C27): 99,252 → 16,542 unknowns. Also stop refactoring the shifted ILU on every Wielandt step. | `nem.rs:4071-4080` | Without aggregation, the FVM 1G coarse took 4.3 of 4.9 s (§15.1) | No |
+| 7 | **Upscatter before real JEFF-3.3:** with `allow_upscatter` each sweep repeats all 33 groups up to 300 times at ≤ 2.5e-9. Synthetic ECCO-33 has no upscatter (`sfr_bench_m7b.rs:841`), so this cost is invisible today. Iterate only the upscatter block, with Eisenstat-Walker tolerances. | `nem.rs:1843-1849, 1889` | Unknown until real data, possibly large | No |
+| 8 | **Accept inner solves that stagnate** at the round-off floor (the Hex1 failure), as `C32` already does for pins. | GMRES path | Removes a failure mode | No |
+| 9 | **Warm starts:** a guess carries only (φ, k). D̂ restarts at zero (`nem.rs:2525-2565`), the residual is reset to 1e-2 (`:5372`), and the pattern, topology, statics and 33 IC(0) factors are rebuilt every solve (`:4568-4590`). | `nem.rs` | Main lever for depletion and TH coupling (§2.3) | Partly |
+| 10 | **Residual definition:** a max over all faces divided by the largest \|AJ\| (`nem.rs:3586-3599`), so a few unrepresentable faces pin it. Any redefinition must keep the k, flux and fission gates as tight as APOLLO3. | `nem.rs` | Decides "converged" | n/a |
+| 11 | Add per-phase timers in `run_one_cmfd_nli_cycle` to check this model. | `nem.rs` | Enables the rest | Yes |
+
+**Not useful on the M2:**
+- More slabs (4 slabs already match the 4 P-cores).
+- Pinning threads to P-cores (needs `unsafe` FFI).
+- A 2-colour IC(0) on the bipartite Tri-Z graph: up and down triangles alternate, so colour = orientation XOR plane parity. It weakens the preconditioner and gets slow E-cores; consider it for EPYC/GPU only.
+
+### 2.3 Feat 2 depletion (≤ 5 min) and transients (< real time): measure the right workloads first
+
+**What the rows require** (`docs/ROADMAP.md:380-412, 426, 438`):
+- real JEFF-3.3 data on the M2 at production tolerances;
+- depletion: a full cycle with coupled TH, 20–40 CE/LI or LE/QI steps, on the Feat 2 full-core 919-hex 33G model, with zones = assembly × axial zone and 150–300 nuclides;
+- transients: 100 s CRW and ULOF.
+
+**What is measured instead:**
+
+| Demo | What it actually runs | Mismatch |
+|---|---|---|
+| `deplete_demo` (`atome-cli/src/lib.rs:1610-1706`) | 200×200 RZ (40k cells) 2G SP3; 3 synthetic nuclides (`lib.rs:1045`); 2 zones; no TH (fixed 900/700 K, `:1638`); 360 LE/QI steps at k_tol 1e-14; k = 0.777 → 0.747 | Matches none of the row's requirements |
+| `transient_demo` (`atome-cli/src/transient_cli.rs:1352-1445`) | 16×40 RZ 2G synthetic; a 12 ms $1.15 ejection, run twice (PCQM 1,402 steps; BDF-2 4,800 steps, 77% of the steps); ~5 s simulated in total; TH at 1e-11 K | Not CRW/ULOF, not 100 s, not 3D, not production tolerances |
+
+**Where time goes (est.):**
+- **`deplete_demo`:** 721 eigensolves. Each one packs 40k-cell XS with 40k scatter-matrix clones (`lib.rs:1203`), assembles, rebuilds `CmfdMeshCache`/`AggState` (`cmfd.rs:4459-4481`), and builds 2 nested-dissection Cholesky factors (40k < `ND_MAX_CELLS`). CRAM is 0.1%. G4 CPU ≈ 104 ms per solve; M2 at HEAD est. 75–200 s, **to be re-measured**.
+- **`transient_demo`:** ≥ 12.4k coupled evaluations, because the first Picard trial uses the step-start TH (`transient/solver.rs:483-566`). Each one evaluates XS, assembles, builds 2 time-shifted preconditioner factors (`:227`), runs GMRES and the PRK, then a 640-pin TH loop. ~8 ms per evaluation.
+
+**Depletion levers:**
+
+| Location | Change | Est. gain | Bit-exact? |
+|---|---|---|---|
+| `atome-depletion/src/sparse_lu.rs:270-373, 431-435` | Record pivot order, L/U pattern and update order from pole 1; numeric-only refactors for the other 7 poles, both CF4 exponentials, zones sharing the chain, and later steps. Guarded by the diagonal-pivot test, with a full Gilbert-Peierls fallback. | 1.5–2.5× on CRAM factorization at n = 150–300 | Yes (guarded) |
+| `sparse_lu.rs:325, 336` | Pre-test pivots with \|re\|+\|im\| bounds; call `hypot` only when the test is inconclusive. | 5–20% of factorization | Yes |
+| `sparse_lu.rs:354, 485` | Hoist Smith's `r` and `denom` per pivot. **Correction to v1:** a reciprocal-multiply (`1/pivot`) is **not** bit-exact. | 5–10% | Yes (hoist only) |
+| `xs.rs:1086` vs `:1329`; `lib.rs:1261, 1371`; `bateman.rs:723` | Memoize the σ0 fixed point, solved separately today for the XS pack, Bateman assembly and breeding metrics on the same (zone, N, T). | 2–3× fewer Bondarenko evaluations | Yes (if the escape/SPH arguments match) |
+| `cmfd.rs:4459-4481` | Cache geometry-only CMFD structures (pattern, diagonal slots, slab ILU plan, face slots, `AggState`) across solves. | 2–8% | Yes |
+| Exact-factor path | Reuse the previous solve's factor as the preconditioner. | 15–35% of the demo | No |
+| `atome-th/src/coupling.rs:1199` + `lib.rs:1368` | Start the next step from the predictor flux. | ~2× fewer flux solves | No. LE/QI drops to ~2nd order, which risks the inventory gates: **don't do this without an accuracy study** |
+
+**Transient levers:**
+
+| Location | Change | Est. gain | Bit-exact? |
+|---|---|---|---|
+| `transient/solver.rs:215-279` | **CMFD (1G/2G) acceleration or deflation of the space-time GMRES.** Decisive for the 3D 33G row. | 5–10× fewer iterations in 3D; ~0 on RZ | No |
+| `transient/solver.rs:483` | Extrapolate the first Picard trial's TH from the last two steps. | 1.3–1.8× | No (stays within `th_picard_tol`) |
+| `atome-th/src/pin.rs:1059` | Warm-start pin Picard from the last iterate instead of `t_prev`. | 20–40% of pin time | No |
+| `eigen.rs:2160-2190`; `solver.rs:236-249` | Reuse workspaces instead of allocating full-size vectors every GMRES iteration. | 5–8% on RZ; large at 14.6M unknowns | Yes |
+| `eigen.rs:2104-2135`; `solver.rs:633` | Stop cloning the within-group BSR and the whole state on every Picard iteration / accepted step. | Small on RZ, moderate in 3D | Yes |
+| `transient_cli.rs:363-420` | Evaluate XS per (material, TH node) and broadcast to the 6 triangles. | Up to 6× on XS | Yes |
+| `solver.rs:405`; `transient/kinetics.rs:645` | Adaptive PRK micro-steps instead of a fixed count redone every Picard iteration. | 5–10% of an M8c replica | No |
+| Measurement rule | Time only the PCQM leg for Feat 2 (BDF-2 is the verification reference). Verification gates are unchanged. | ~4× on the demo | n/a |
+
+**Verdict:** the first deliverable for these two rows is to **build the real workloads and re-measure** with interleaved A/B runs. Only then tune.
+
+### 2.4 GPU rows (Feat 4 + M8c)
+
+**Roofline:**
+- **Main SpMV** (`sp3_bsr2x2_spmv_dot_alpha`): ~0.21 flop/byte (0.19 compact), 5× below the ridge (~1.1 flop/byte at 1.79 TB/s and FP64 = 1/64 of FP32, assumed from NVIDIA's whitepaper). FP64 throughput never limits it.
+- **Bandwidth:** measured analytically at 1,082.5 GB/s (60% of peak, `docs/results_gpu/g4/m8b_summary.csv`). That comes from an analytic byte model, not DRAM counters.
+- **L2 caveat:** one group's working set (~70 MB) may fit in L2 (128 MB on GB202, unverified), so true DRAM bytes may be lower than the model.
+
+**Where the 33G 0.938 s goes:**
+- **Fine sweeps 0.379 s:** 1,122 group solves at ~338 µs measured vs ~182 µs ideal, so **~45% is fixed per-group overhead** (15–25 launches, 1–2 blocking DtoH reads, no-op kernels after the done flag, reduction tails).
+- **CMFD 0.2545 s:** 31 cycles; latency- and launch-bound.
+- **~0.30 s** of setup and other leftover time.
+
+**S-curve bandwidth floor:** 21 cold lane-solves × 366 GB = 7.7 TB, which is 4.3 s at 100% of peak bandwidth. The ≤ 5 s target at 65% bandwidth allows 5.8 TB, so it needs ≥ 25% fewer bytes per point before any overhead fix. **That means warm starts.**
+
+**Ranked levers:**
+
+| # | Location | Change | Est. gain | Exactness |
+|---|---|---|---|---|
+| L1 | `cmfd/coarse_iter.rs:629-673`; `atome-cuda/src/sp3_gpu/coarse.rs:343-372`; `sp3_gpu/resident/batched.rs:123` | Persistent cooperative coarse BiCGSTAB (144 blocks, hand-rolled grid barrier since `.cu` files stay `#include`-free, cudarc `launch_cooperative`; partials re-summed in block order). A lane version with virtual blocks replaces `with_device_coarse(false)`. | CMFD 0.25 → ~0.04 s; makes the device coarse solve usable in lanes | Bit-exact vs `HostCoarseLinAlg` |
+| L2 | `sp3_gpu.rs:1990-2019`; `batched.rs:563-631` | **CUDA Graph per sweep:** non-default stream, `disable_event_tracking`, device-side max-iteration and zero-x logic, a WHILE conditional node or fixed-K graphs. | Fine 0.38 → ~0.25 s; removes ~1,122 syncs per solve | Bit-exact (needs CUDA ≥ 12.4) |
+| L4 | `atome-cli/src/m8c_cli.rs:~440`; `m8c_steady.rs:584-608` | **Warm-start S-curve points** from point 0; overlap host preparation of replica r+1 (rayon) with the GPU solve of replica r. | Sweeps −40–60%; BEPU ~1.5–2× | Oracle parity |
+| L5 | `batched.rs:265-332`; `resident.rs:322-360, 838-844` | Lane-batched prologue, fission, `dot3` and restriction, with one packed DtoH per cycle. Today batching gives 0.99×, and the batched pass needs 35–39 cycles vs 31–34 for the independent one. | Large on S-curve and BEPU | Bit-exact per lane |
+| L6 | `sp3_bsr_kernels.cu:28-35, 1000-1008` | GPU `CompactSp3` using `double2`. | −20% bytes/iteration, −40% BSR VRAM | Oracle parity |
+| L7 | `sp3_bsr_kernels.cu:47-65, 584-622` | f32 copy of the within-group matrix; f32 PCG as preconditioner for f64 iterative refinement or flexible CG (allowed by the Feat 4 mixed-precision rule; the backend already reports "f32 PCG"). | −25–35% fine-sweep bytes | Oracle parity (watch the 1e-11 inner floor) |
+| L3 | `sp3_gpu.rs:620-628, 700-723`; `resident.rs:503` | Pinned async BSR upload on a copy stream (~1.4 GB from pageable memory today), or device-side assembly; reuse the forward matrices for the adjoint. | 33G leftover 0.30 → ~0.1 s; lowers m8b `host_setup` | Bit-exact (adjoint reuse: parity) |
+| L8 | `sp3_gpu.rs:412, 1236` | Raise the PCG grid cap of 512 blocks (≤ 45% occupancy on 188 SMs). | 0–15% fine sweep | Parity |
+| L9 | `sp3_gpu.rs:562-575 → 975-1052, 661-837` | Fuse `update_p` into the SpMV (double-buffered `p`); fuse `update_phi0(g)` + `scatter(g+1)` + `init(g+1)`; fuse coarse `jacobi` + `spmv`. | −1 launch per iteration, −2 per group, ~−8% bytes | Bit-exact with explicit `fma` |
+| L10 | stream attribute | L2 persisting window for the current group's BSR, `x` and `p`. | 0–30% DRAM bytes (measure L2 hit rate first) | Bit-exact |
+| L11 | `subchannel_th.cu:493-502, 606-611, 510-517` | `th_mox_tdma`: 10 → 3 local arrays (5,120 → 1,536 B/thread), only 3 post-convergence shells (`nf-1`, `nf`, `nr-1`), `[iz][pin]` layout. | TH 0.85 → ~0.5 s (guess) | Parity (`fmad=true` module) |
+| L12 | `sp3_bsr_kernels.cu:680, 747`; `cmfd_resident.cu:44-61, 158-185` | `[g][cell]` layout for `phi0` and XS. | A few % of 33G time | Bit-exact (CPU mirrors must follow) |
+| L13 | `kernels.rs:219-333` | Log per-kernel registers, local memory and occupancy; `__launch_bounds__`; warp-shuffle reduction tails with the same pairing. | 0–10%; makes gates measurable | Bit-exact |
+| — | shared base BSR + rod deltas + shared XS tables | Lets 21 lanes fit in one 96 GB batch (~9 lanes on a 32 GB RTX 5090). | ~27 GiB for 21 lanes | Bit-exact |
+
+**Already valid from v1 (re-checked):**
+- the steady BEPU runs its 59 replicas sequentially (`m8c_steady.rs:584-608`);
+- `xs.rs:768-777` does multiply-by-zero χ work for non-fissile nuclides (guard `sf_k != 0`, bit-exact);
+- the PCHIP basis is recomputed 10× per (nuclide, group) (`xs.rs:730-734 → 341-397 → 110-119`; hoisting is bit-exact).
+
+**Not re-checked:** v1's G4-Hero Regime A TH overhaul and the M9 cutout speedups †.
+
+**Bugs to fix:**
+- `m9_bench/run_meta.csv` logs `pcie_xfer_mib = 314,945,414.94` (kernel bytes sent to `stage_bytes`, `sp3_gpu.rs:2483, 2550`).
+- **No f64 atomics today** (only integer tickets). Keep it that way: an f64 `atomicAdd` breaks run-to-run reproducibility.
+- **Gate definition:** "≥ 65% GDDR7 bandwidth" currently uses the analytic byte model. Redefine it on **measured DRAM bytes** (Nsight Compute `dram__bytes`).
+
+---
+
+## Part III — Specific Speed Levers
+
+### 3.1 Reordering commutative operations, cache hits and memory layout
+
+**Rule used below.** A change is **bit-exact** if every output receives the same IEEE operations on the same operands in the same order. Reordering *independent* work (loop interchange, hoisting, fusing passes, batching independent instances) keeps that. Reordering a *sum* doesn't, unless the sum tree is kept fixed.
+
+**Bit-exact (passes every 1e-13 oracle and SHA-256 fixture):**
+
+| Location | Change | Est. gain |
+|---|---|---|
+| `nem.rs:2798-2837, 3549-3596` | **D̂ source-moment loop interchange** (§2.2 #1). The largest CPU reordering win. | D̂ ÷10–20 |
+| `nem.rs:1910-1934` | NEM in-scatter: port the FVM cell-major `phi0_cell` cache and 4,096-cell parallel blocks (`eigen.rs:1600-1640`). | ~80 → 15 ms per sweep |
+| `nem.rs:2049-2160`; `krylov.rs:470-490` | Fuse BiCGSTAB passes: the s-update with ‖s‖², t·t with t·s, the x/r update with ‖r‖². Keep the 4-lane chunk order. | 10–15% of vector work |
+| `eigen.rs:1224-1245` | `apply_f` `write_group` reads `emit_xs[i*ng+g]` once per group (8× χ overfetch): put cell blocks outer and groups inner, or use per-material χ. | ~8× less χ traffic |
+| `eigen.rs:1088-1106` | `add_flat_scatter`: run in parallel over cell blocks (one add per (i, g)). | Parallel speedup |
+| `nem.rs:2903-3032` | Precompute flux-independent `material_similarity_weight` / `eff_val` per material pair (not per face: that would be ~0.8 GB). | 10–20% of remaining D̂ |
+| `sfr_bench.rs:985-1022` → solvers | Keep the `col_state → state_xs` map and index XS/scatter by a u32 state id instead of per-cell clones. | XS memory ÷6 (Tri(1)) up to ÷10⁴ (isothermal); `FlatScatter` 327 MB → KB, L1-resident gathers |
+| `xs.rs:730-737, 768-777` | Hoist the PCHIP basis; guard `sf_k != 0`. | Bondarenko inner loop ~2× (est.) |
+| `closures.rs:1297, 1243, 1332` | Hoist the per-pin constants of `mox_k` (`b_at_pct.powf`, `f_por`, `cb/(lim-cb)`). | 20–30% of fuel-k with burnup |
+| `subchannel.rs:368, 345` | Precompute the per-edge `g_over_d` (same every sweep); stop allocating `cp_cur` per layer. | Small, free |
+| `subchannel.rs:563-626` | Flat `[pin][iz][shell]` written via `par_chunks_mut` instead of a `Vec<PinSolution>` per pin-plane. | 10–20% of TH |
+| `krylov.rs:29-58, 66-90` | Split SpMV into ≥ 4 × threads chunks (no reduction involved). | 0–30% (E-core balance) |
+| GPU L1, L2, L9, L10, L12 | See §2.4. | |
+
+**Thread-invariant but not bit-exact today (changes once, then stable):**
+- Make slab counts and reduction blocks a function of `n` only, then sum the partials in block order (§2.1).
+- Parallel reductions in the NEM BiCGSTAB over fixed-size blocks: 3–4× on the vector share.
+
+**Changes iterates, not the converged answer:**
+- Red-black or 2-colour orderings.
+- Raising `parallel_slab_count` on EPYC.
+- Column-major mesh ordering (z innermost) so the 4 IC(0) slabs become radial sectors. The current order is plane-major, lexicographic in (q, r), with bandwidth n2d = 5,514. The 1.6 MB `x` vector already fits the 16 MB P-cluster L2, so RCM or Hilbert ordering buys little for SpMV.
+
+### 3.2 Proof-driven corner-cutting ("proof-carrying speedups")
+
+**What the evidence says:**
+- **Removing bounds checks with proofs gains 0–5%** in SpMV and IC(0). The loops are memory-bound, with one predictable data-dependent check per nonzero.
+- **Overflow checks** (`overflow-checks = true` in release) cluster in **index arithmetic**:
+
+  | Loop | Overflow checks |
+  |---|---|
+  | `xs.rs` `local_idx` / `eval_t` | ~30 per call |
+  | CMFD assembly | ~19 per face |
+  | `eigen.rs` `apply_f` | 5 per (cell, g) |
+  | NEM in-scatter | ~4 per nonzero |
+
+  These can be removed **without `unsafe`**: slice iteration, `windows(2)` on `indptr`, or `wrapping_*` on arithmetic proved not to overflow.
+- **The large proof-enabled wins are structural:** a proof that a value is always 0, a mode that never changes, or a bound that is never exceeded lets the code drop work or use a fixed shape. That is the owner's "Int → {0,1}" idea.
+
+**Soundness prerequisite.** A proof can only back a check removal if the type **carries** it:
+- `CsrMatrixF64` and `Bsr2x2MatrixF64` have all-`pub` fields, so any safe code can break the invariant after validation.
+- `CompactSp3` (private fields, built only through C18 at `krylov.rs:276`) is the one ready-made validated type. It still needs constructor asserts for `off_vals.len() == off_cols.len()` and `diag.len() == nc`.
+- `SlabIluPlan` is not tied to the pattern it validated (`coarse_krylov.rs:265-270`), so it needs a lifetime-branded plan.
+
+**Domain-narrowing specializations ("prove the domain, then specialize"):**
+
+| Location | Runtime cost today | Proof that establishes the domain | Specialization | Est. gain | Bit-exact? |
+|---|---|---|---|---|---|
+| **A.** NEM off-diagonal `b[1] ≡ 0` (`nem.rs:2719-2732` writes only `[0], [2], [3]`; **note:** `m.transpose()` for `AdjointNodalParts` (built at `nem.rs:1394-1395`, used at `:1570`, `:1740`) flips this to `b[2] ≡ 0`, `b[1] != 0`) | `sp3_matvec` streams 32 B blocks with 4 muls per nonzero, 2 SpMVs per BiCGSTAB iteration | Constructor check (`b[1]==0` forward / `b[2]==0` adjoint) + C18 (as `try_from_bsr`) | `CompactNem<const ADJOINT: bool>` (or forward-only): diag `[f64;4]` + off `[f64;3]`, 36 → 28 B per nonzero | 10–20% of NEM SpMV | Yes for finite x (the dropped term is ±0 and the accumulators are never −0) |
+| **B.** `TransportMode` ∈ {Sp3, P1}, checked per nonzero / per (cell, g) (`nem.rs:1471, 1511`; `eigen.rs:1202, 1230`; `cmfd.rs:3432`) | Mode `match` + `2*i`, `+1` index arithmetic | The type system (generic `M: Mode` with `const DOF`, dispatched once) | Monomorphized kernels; `as_chunks::<2>` per-group slices | Affected loops ~1.3–2×; overall low single digits | Yes |
+| **C.** `Tri(k)` triangular-prism rows ≤ 6 nonzeros (5 faces, C24 guarded on `c_faces.len() == 5` at `nem.rs:941`; **`Hex1` has 8 faces / ≤ 9 nnz, `M9` varies**) | `indptr` loads, 4 range checks and a variable trip count per row | C3/C5 + C24 ⇒ `Tri(k)` row length ≤ 6 | ELL-6 storage strictly on verified `Tri(k)` meshes (CSR or ELL-9 fallback on `Hex1`/`M9`), padded at row end with `(col = r, 0.0)`; fixed 5-trip loop. **Also makes a proved asm kernel loop-free (§3.3).** | 5–15% SpMV (uncertain) | Yes for finite x if padding goes after the real entries |
+| **D.** Sodium Newton domain: `t ∈ [lo, hi] ⊆ [371, 1644]` (`atome-th/src/eos.rs:23, 25, 131-150`), exactly `na_cp_f64`'s domain | Domain check + 32 B `Result` + cross-crate call every iteration | Kani harness over f64 (comparisons and midpoint only) | `#[inline] na_cp_in_domain(t) -> f64` | 10–25% of `temp_from_hp` | Yes |
+| **E.** MOX state per pin: (x, p, bu) fixed per pin | `powf`, `f_por` and phonon a, c recomputed per shell per Picard iteration | One (x, p, bu) domain check per pin | `MoxKPin::new(x, p, bu)?` then `k(T)` with a single T check. Also the natural home for a per-state Chebyshev table (§3.5). | ~20–30% of fuel-k with burnup; ~5% at bu = 0 | Yes (the table is not) |
+| **F.** `nr ≤ 64` shells (`nr = 16` today, `precision.rs:251`; no CPU bound validated) | 11 `Vec`s per workspace (`pin.rs:285-297`), a `Vec` per `PinSolution`, boundary branches | Trivial validator `nr ≤ 64` + C11 dimensions | `[f64; 64]` stack scratch, peeled end rows | 5–15% of pin time | Yes |
+| **G.** Group count NG ∈ {33, 2, 1} (`eigen.rs:1200`; `cmfd.rs:2961-2977`) | Runtime trip counts | Manifest validated at bundle load | `match ng { 33 => k::<33>, … }` | ≤ 10–20% on those loops; ~3× code size | Yes |
+| **H.** Swirl sign ∈ {−1, 0, +1} (`subchannel.rs:373-383`) | 3-way branch per edge | Graph validation | Precomputed sign + branchless select | Small | Yes for finite values |
+| **I.** 4D Bondarenko index (`xs.rs:341-397`) | ~30 checked ops per call; `rx`/`g` re-validated every call although invariant across the σ0 fixed point (`xs.rs:541-560`) | New C37 (4D mixed-radix bound) + C2 | Validated 4D accessor, hoisted validation | Moderate on BEPU and setup | Yes |
+
+**Owner policy note (LOCKED 2026-12-14):** **No new `unsafe` for now** — stay 100% safe Rust in CPU solver crates and re-evaluate `unsafe` (and proved inline `asm!`) only in light of the measured results from Phases 0–D/F. Rows A–I need **no `unsafe`**.
+
+**What not to do:**
+- `get_unchecked` on `pub`-field matrices, or on a `SlabIluPlan` paired with a different pattern.
+- Dropping the TDMA input-finiteness check on the strength of C11. C11 is proved over exact reals, and an infinite `b` gives a *finite but wrong* `x`.
+- Replacing `if` with `f64::max` where comments rely on NaN propagating (`cmfd.rs:3048-3052`).
+
+### 3.3 Inline assembly with machine-checked proofs (aws-lc-verification style): a route that works
+
+**What the state of the art covers:**
+
+| Route | Integer | FP arithmetic | NEON | Binds proof to shipped bytes | Verdict for Atome |
+|---|---|---|---|---|---|
+| s2n-bignum (HOL Light; ISA models checked against Sail, co-simulated on hardware) | yes | **no** (FCSEL/FMOV only); HOL Light's IEEE library excludes ±0 and NaN | integer, SHA2, AES | yes (word list checked against the `.o`) | Best foundation for **integer** asm (SHA-256); 3–6 weeks |
+| LNSym (Lean 4, AWS) | yes | FMOV only | integer, SHA-512, AES; no SHA-256 | yes (word list + ELF test) | Research grade; high effort |
+| arm-tv (Alive2 AArch64 lifter; OOPSLA 2025, open source, Linux and macOS) | yes | Bit-precise SMT-FP (Z3); **FPCR ignored**: no non-default rounding modes | yes: the ASLp-derived, vectorized lifter misses only 11 instructions (synchronization, pointer authentication, feature reporting) | no | Checks hand asm against any LLVM IR (`--asm-input`). Documented false approvals in asm mode; no unbounded loops (2-iteration loops time out); FP and complex vector ops are a leading cause of its timeouts. **A second opinion, not the proof of record. Its lifter can be reused inside `asmeq` (pilot notes below).** |
+| Isla / Islaris (Sail Armv8-A) | yes | **no**: Sail FP uses `real`, which Isla treats as unimplemented | — | yes | Not usable for FP |
+| SAW `llvm_verify_x86` (Macaw) | yes (x86) | scalar SSE2 only, floats treated as reals | no | yes | Unsuitable for bit-exact FP |
+| Vale / Jasmin / CryptoLine | yes | no | x86 / ARMv7 / ARMv8 general-purpose registers | emits `.S` | Integer only |
+| Kani / Creusot / Miri | — | — | — | — | None can run or reason about `asm!`. Kani supports **stubbing** (`#[kani::stub]`); Creusot needs `#[trusted]` + a contract. |
+
+**Conclusion:** no off-the-shelf tool proves hand-written AArch64 **FP/NEON** asm bit-exact against a Rust reference *and* binds the proof to the shipped bytes. The workable route is a small in-house checker, **`asmeq`**, built from established pieces:
+
+1. **Semantics from Arm's own spec.** ASLp partially evaluates Arm's ASL for each concrete instruction word. It keeps `FPAdd`/`FPMul`/`FPMulAdd`/`FPDiv`/`FPSqrt` as opaque primitives that take FPCR as an argument. That gives **uninterpreted FP straight from the authoritative spec**.
+2. **Equivalence by uninterpreted functions.** This is the KLEE-FP / translation-validation technique; AWS-LC's SAW proofs use the same mechanism (`w4_unint_z3`).
+   - Symbolically execute the verified instruction words up to `ret`: memory as arrays, FPCR as a symbol.
+   - Interpret the Rust reference's LLVM IR (`--emit=llvm-ir -C opt-level=1`), mapping `fadd`/`fmul`/`fdiv`/`llvm.fma` to the same opaque symbols. `fma` and `fadd∘fmul` are **distinct** symbols.
+   - Ask bitwuzla or z3 (QF_ABV + UF) to prove: outputs equal; every memory access inside its declared region; SP, x18, callee-saved registers and FPCR preserved.
+   - **Theorem shape:** bitwise equal, except that if the reference result is NaN, both results are NaN (NaN payloads are not deterministic under Rust semantics).
+3. **Bind to the shipped bytes (s2n-bignum style).**
+   - The verified word list is the single source of truth. `build.rs` checks its hash against the proof certificate and emits `.inst 0x…` lines inside a **naked function** (`#[unsafe(naked)]`, stable since Rust 1.88), so the assembler never re-encodes anything.
+   - CI builds the production profile (fat LTO), finds the symbol in the final Mach-O and compares its bytes. A one-byte tamper test proves the check works.
+4. **Trust the semantics by co-simulation.** Run each instruction word on the M2 with random and edge-case states (subnormals, ±0, ±Inf, NaN), with the FP primitives evaluated by host `f64` operations, and compare with the ASLp model. Integer words can also be checked against s2n-bignum's Sail-checked model.
+5. **Hook into the existing proofs:**
+   - Creusot: `#[trusted] #[ensures(result == poly9_logic(x, c))] fn poly9(..)`. The safe-Rust reference `poly9_ref` carries the Creusot accuracy proof, and `asmeq` discharges the trusted equality.
+   - Kani: `#[kani::stub(poly9_asm, poly9_ref)]`.
+   - Miri: a `cfg(miri)` fallback to the reference.
+6. **FP environment precondition.** This M2 has no `FEAT_AFP`, so only RMode/FZ/DN matter. macOS's initial FPCR is undocumented, so **assert it once per thread** (main thread plus the rayon start handler): zero per-call cost. Keep x86/Zen 5 on safe Rust, because there is no ASL equivalent for it.
+
+**By construction**, uninterpreted FP accepts only the **same IEEE operations in the same order**. That is exactly the bit-exactness rule of §3.1, and it rejects algebraic rewrites (reassociation, reciprocal estimates).
+
+**Pilot (DEFERRED — re-evaluate after safe Phases 0–D/F):** Before spending 18–28 person-days building `asmeq`, run a **1-hour Step-0 benchmark** comparing a prototype `.S` against optimal safe Rust / `std::simd` + `cargo-show-asm` on M2. On 10 straight-line FMAs (degree-9 Chebyshev), LLVM `-O3` (`apple-m1`) already emits near-optimal `fmadd`/`fmla` (~1.00–1.08× gap), so a fused 2-pin fixed-`n` TDMA (hiding `FDIV` latency) is a far more realistic `≥ 1.3×` candidate than 10-FMA Horner (the `Tri(k)` ELL-6 row only where it is cache-resident; see the notes below). Estimated `asmeq` build cost if triggered later: ASLp build 2–3, symbolic executor 6–9, IR reference extractor 4–5, SMT encoding 2–3, co-simulation 2–3, Rust/CI/Kani/Creusot integration 2–3, mutation tests 1–2 (**Total ≈ 18–28 person-days, est.**).
+
+**v2.1 notes on the deferred pilot:**
+- **Reuse arm-tv's lifter instead of writing the AArch64 symbolic executor.** arm-tv already turns AArch64 words, Neon and FP included, into LLVM IR through ASLp-derived semantics, and its authors found that lifter "(empirically) almost completely correct by construction" (the hand-mapped FP rounding operations were the exception). `asmeq` would then compare two LLVM IR functions, lifted asm vs the Rust reference, with the same uninterpreted-FP mapping, and keep its byte check and co-simulation. That replaces the 6–9-day executor with ~2–3 days of adapter work and a larger IR interpreter: **≈ 15–24 person-days (est.)**. Run arm-tv's own bit-precise Alive2 check only as the second opinion.
+- **The `fmadd` claim needs explicit `mul_add`.** Rust never contracts `a*b+c` (§3.6), so LLVM emits `fmadd`/`fmla` only where the Rust code calls `mul_add`, and that changes the results against today's unfused code. Decide per kernel whether the fused or the unfused sequence is the reference; `asmeq` then checks the asm against that one.
+- **Compute-bound candidates only.** The fixed-`n` 2-pin TDMA qualifies: it is latency-bound on the `FDIV` chain and fits in L1. The `Tri(k)` ELL-6 SpMV row does not at production sizes: 220k cells × 33 groups stream from DRAM, where asm buys ≈ 0 ("Honest expectations" below). Keep ELL-6 as a safe-Rust layout change (§3.2 C).
+- **Measure against the strongest safe baseline.** For the 2-pin TDMA that is the safe 2-lane version (`[f64; 2]` or `Simd<f64, 2>` across pins, §3.4), which already hides the divide latency. The ≥ 1.3× gate is met against that version, not against the 1-pin scalar loop.
+
+**Success means all of the following:**
+- both variants proved in < 10 s;
+- ≥ 5 seeded mutants rejected (FMA split into mul+add, Horner rewritten as Estrin, wrong coefficient, lanes swapped, an `msr fpcr`);
+- ≥ 10⁵ co-simulation runs per instruction word;
+- the byte check passes on a fat-LTO build and fails on a 1-byte tamper;
+- the Kani and Creusot callers verify;
+- **a measured speedup of ≥ 1.3× over the best safe-Rust or `std::simd` version. Otherwise drop the asm.**
+
+After the pilot:
+- kernel C of §3.2 (unrolled, ≤ 6 nonzeros per row, gather footprint checks): +4–6 person-days, and only for cache-resident uses such as small coarse levels; at production size the row streams from DRAM and asm buys ≈ 0;
+- a 2-pin TDMA with fixed n: +3–5 person-days.
+
+**SHA-256 (`service_a`):**
+- Make the kernel one 64-byte block (ARMv8 `SHA256H/H2/SU0/SU1`), straight-line, with the loop over blocks in the C/OCaml caller.
+- Prove once that the instructions match FIPS 180-4.
+- The foundational upgrade path is s2n-bignum, whose ARM model includes the SHA-256 instructions.
+- Note: `service_a` speed is not a priority today (owner, 2026-12-10).
+
+**Honest expectations:**
+- For memory-bound SpMV, IC(0) and BLAS-1, asm buys ≈ 0 whatever the proof.
+- Candidates are small compute-bound kernels: polynomial or table evaluation, fixed-shape block rows, batched tridiagonal solves.
+- The gain over LLVM for these may be modest; the pilot's ≥ 1.3× gate decides.
+- **Risks:**
+  - The trust base (ASL + ASLp + our interpreter + SMT + rustc IR) is weaker than HOL Light or Lean, mitigated by co-simulation and mutation tests.
+  - Creusot's float support is immature: its `float_ops.rs` test is marked FIXME.
+  - Third-party code could change FPCR, which the per-thread assertion covers.
+
+### 3.4 Rust intrinsics, safe nightly features and SIMD
+
+**What the Nekrolm gist actually shows** (`rust-bouncing-balls-levenshtein`, created 2026-12-12):
+- **The problem:** exact byte Levenshtein distance, ported function for function from hand-written LLVM IR.
+- **Two versions:**
+  - `safe.rs`: `#![forbid(unsafe_code)]`, nightly `std::simd`, built for AVX-512;
+  - `unsafe.rs`: three marked changes.
+- **Median time relative to the IR (1.00×), safe / unsafe:**
+
+  | Case | safe | unsafe |
+  |---|---|---|
+  | Word list | 1.05× | 1.02× |
+  | 100–500 letters | 1.03× | 0.99× |
+  | Short words | 1.08× | 1.10× |
+  | Near-copies of a 3,000-letter string | 1.14× | 1.06× |
+
+- **Other measured details:** zeroing a 16 KiB table cost 3 of the 5% lost; a `zip`/`chunks` loop measured 1.21× vs 1.14× for an index loop; `get_unchecked` in `extend` measured 1.07×.
+- **Lessons that transfer to Atome:**
+  - safe portable SIMD gets within a few % of hand-written IR;
+  - `unsafe` pays only where LLVM cannot prove a non-local invariant;
+  - iterator setup costs matter on short trips;
+  - measure before reaching for `unsafe`.
+
+**Hardware facts that bound SIMD gains:**
+- **Apple M2 P-core:**
+  - NEON is 128-bit, so f64x2;
+  - 4 FP/SIMD pipes; FADD latency 3, FMUL/FMA latency 4 (M1 Firestorm tables, assumed equal on M2);
+  - FDIV latency 10, one per cycle (a vector divide doubles divide throughput);
+  - L1D 128 KB, shared L2 16 MB, **128-byte cache lines**, ~100 GB/s DRAM.
+- **Zen 5:** 512-bit datapath (2 FMA + 2 FADD pipes), 64-byte lines, weak gather.
+- **Consequence:** on the M2, SIMD gives at most 2× per instruction, and only for compute-bound, cache-resident, contiguous kernels with ≥ 2 independent chains. It also helps divide- or latency-bound recurrences batched across independent instances.
+
+**`std::simd` semantics that matter for bit-exactness** (pinned nightly, LLVM 22):
+- **Safety:** the API is safe except `*_unchecked`. It needs `#![feature(portable_simd)]`, and the API still churns, so isolate it behind a cargo feature.
+- **No fusing:** `*`, `+` and `/` stay separate operations; only `StdFloat::mul_add` fuses. Lane i of `a*b + c` is bit-identical to the scalar code.
+- **`reduce_sum`:** sequential today, but its order is **not documented**. Reduce by hand in the existing tree order.
+- **`simd_min`/`simd_max`:** the sign of a zero result is unspecified. Use `simd_lt` + `select` where ±0 could reach a fixture.
+- **`gather_or_default`:** safe but no gain (NEON has no gather; Zen 5's is weak). Change the layout instead.
+- **`StdFloat::exp`/`ln`:** become one libm call per lane (same bits, no speedup). There is no `atan`/`powf`; `sqrt` is a real vector FSQRT.
+
+**"SIMD across independent instances" is bit-exact by design.** Each lane runs exactly the scalar op sequence for its own pin, subchannel or zone.
+
+| Location | Lanes = | Est. gain M2 / EPYC | Bit-exact? | Needs nightly? |
+|---|---|---|---|---|
+| `atome-neutronics/src/envelope.rs:58-65, 111-145, 536-588` (2×2-block Cholesky factor, forward and backward) | the 2 rows of a block; 8 lanes on AVX-512 | **1.2–1.8× / 2–3× on the kernel**; `deplete` ~1.1–1.4× (envelope was 76% of the old `deplete` profile, `REVIEW.md:491-493`) | Yes | `portable_simd`. **Check the asm first:** column-major envelope blocks were already tried and rejected (`REVIEW.md` F11). |
+| `atome-kernel/src/tdma.rs:207-221` via `pin.rs:725-747`, `subchannel.rs:563-612` | pins at the same axial level | TDMA 2–3× (hides the divide chain); pin solve ~1.1× (`mox_k` dominates) | Yes, with a per-lane Picard freeze | Stable `[f64; N]` gets most of it |
+| `eos.rs:105-152` (Newton) from `subchannel.rs:346-352, 414-419`, `channel.rs:156-158` | subchannels / axial nodes | 2–3× / 2–4× | Yes, with masks. **Never inside the Gauss-Seidel sweep** (`subchannel.rs:356-397`): batching it would turn it into Jacobi. | Stable arrays |
+| `nem.rs:1174-1240, 2798-2837` (after the interchange) | source groups for a fixed (cell, side) | 1.5–1.8× on the reconstruction; < 1.15× on the D̂ update once it is O(ng) | Yes, if `q[]` accumulates scalar, in ascending source-group order | `portable_simd` |
+| `sparse_lu.rs:453-500`, `cram.rs:478-516` | zones with identical pivoting | 1.2–1.5× / 1.5–3× (uncertain) | Yes, with masked skips | Low priority |
+| `closures.rs` (`mox_k`), `xs.rs` σ0 / PCHIP, BiCGSTAB / dot | — | < 1.1–1.2×: transcendentals, gathers, or chain-latency bound | — | **Skip** |
+
+**Other safe nightly features:**
+- **`likely`/`unlikely`:** 0–2%, so no. (`cold_path` and `select_unpredictable` are already stable.)
+- **Safe `prefetch_read`:** 0–5%, since the hardware prefetchers already cover the streams; no.
+- **`generic_const_exprs`:** incomplete and can crash the compiler; no. **`adt_const_params`:** no speed by itself.
+- **`-Zbuild-std`:** ≈ 0. **`-Zshare-generics`:** compile time only. **`-Zcross-crate-inline-threshold=always`:** 1–3%.
+- **`f64::algebraic_*`** (stable since 1.98): enables reassociation and FMA, but it is **not bit-exact** and can change between compiler versions, so don't use it in solver code.
+- **Verdict:** `portable_simd` is **considerable only for the envelope kernels** (est. 5–15% on RZ `deplete`/transient workloads, 0–5% on NEM- or TH-dominated runs).
+
+**Stable idioms that matter more:**
+- infallible inner loops: validate once, then call `#[inline]` in-domain functions, instead of a 32-byte `Result<f64, SolverErr>` per shell, Newton iteration or subchannel;
+- `#[cold] #[inline(never)]` error constructors (0 `#[cold]` today);
+- slice zips instead of indexed loops in `sweep_slab`/`sparse_lu` (safe, bit-exact).
+
+**Corrections to v1:**
+- `as_chunks::<8>` on `krylov.rs:2068` breaks bit-parity, because it changes the reduction tree.
+- `#[repr(align(64))]` is the wrong size on the M2 (128 B lines), and false sharing is negligible there.
+- `MaybeUninit` is not needed: large zeroed `Vec`s already come from `calloc` zero pages, so reuse buffers instead.
+
+#### 3.4.1 Harnessing Real Proofs on SIMD & Unverifiable Boundaries (Zero Runtime Cost)
+
+Instead of stubbing an entire SIMD function with a separate scalar copy (which lets the SIMD body drift silently), confine the unverifiable leaf to a tiny **`LaneF64<N>`** primitive wrapper:
+- **Production (`--features simd`):** `#[repr(transparent)]` around `std::simd::Simd<f64, N>`, exposing only deterministic ops (`add`, `sub`, `mul`, `div`, `sqrt`, `mul_add`, `simd_lt`, `select`, explicit shuffles — never undocumented `reduce_sum` or `simd_min`/`simd_max`). Zero runtime overhead.
+- **Verification (`#[cfg(kani)]` / `#[cfg(creusot)]`):** switches to `[f64; N]` executing lane-by-lane scalar IEEE-754 operations. Kani symbolically verifies the **actual SIMD algorithm** — slice chunks, remainder tails, masks, shuffles, and `NaN`/`-0.0`/`Inf` edge cases — while Creusot proves outer loop/slice bounds.
+
+**What Kani can and cannot do here** (checked against Kani's intrinsics table, model-checking.github.io/kani, 2026-12-14):
+- **Bit-precise:** `+ − × ÷`, comparisons, `fabs`, `copysign` (CBMC encodes IEEE-754 exactly). The platform intrinsics `simd_add/mul/div`, `simd_eq/lt`, `simd_shuffle*` and `simd_extract/insert` are supported.
+- **Over-approximated, not bit-precise:** `sqrtf64`, `fmaf64` (`mul_add`), `expf64`, `logf64`, `powf64`, `powif64` ("Partial: results are overapproximated").
+- **Not supported:** `simd_fma`, `simd_fsqrt`, `simd_select`, `simd_select_bitmask`, `simd_fmin/fmax` and the float reductions are not in the table, which by Kani's rule means unsupported. `std::simd` types are not documented at all.
+- **Consequences:**
+  - The `[f64; N]` switch under `cfg(kani)` is required, not a convenience.
+  - Kani proves bit-level facts only for lanes built from `+ − × ÷`, compares and selects. Through `mul_add` or `sqrt` it still proves panic-freedom, bounds and lane routing, but not values.
+  - `envelope.rs`, the one `portable_simd` target (Decision 4), uses only `+ − × ÷` (0 `sqrt`, 0 `mul_add`). A full bit-precise Kani proof is possible there, for a few blocks per harness: symbolic f64 multiply and divide are expensive SAT problems (est.).
+
+**Fast lane-equivalence check: term instantiation** (uninterpreted FP in plain Rust; new in v2.1):
+- Write each SIMD kernel once, generic over a small `Lane` trait (the `LaneF64<N>` op set). Production instantiates it with `Simd<f64, N>`, the reference with scalar `f64`, and the proof with a `Term` type.
+- `Term` records every operation as a node `(op, operand ids)` in an interning table, so equal computations get the same node. `mul_add`, `sqrt` and `select` are opaque nodes and need no FP model.
+- A `#[test]` builds the DAG of lane `i` of the SIMD path and the DAG of the scalar reference on instance `i`, for every tail length `0..N` and every block shape in a bounded set, and asserts they are the same node.
+- **What this proves:** the same IEEE operations on the same operands in the same order, hence bit-identical results for **all** inputs (±0, subnormals, ±Inf), except that NaN payloads may differ. It is the theorem `asmeq` proves for asm (§3.3), stated at the Rust level.
+- **Cost:** milliseconds, stable Rust, no solver; it runs in `cargo test`. Seeded mutants (lane swap, reassociated sum, `mul_add` in place of `a*b+c`) must fail it.
+- **Class G** for the checked shapes. Straight-line block kernels (`accumulate_lt`, `finish_block`, `envelope.rs:58-76`) have a single shape, so the proof covers them completely.
+- **Limits:**
+  - Interning must compare nodes exactly (a map keyed by the full `(op, ids)` tuple), never by a lossy hash; otherwise the proof is unsound.
+  - Data-dependent control flow cannot be symbolic. SIMD kernels are branch-free with `select` as a node, so they fit; enumerate the mask patterns (2^N cases, N ≤ 8) or check them with Kani.
+  - The generic refactor must stay zero-cost: confirm with `cargo-show-asm` that the production instantiation compiles to the same code.
+
+**Proof of record for loop kernels: Creusot with opaque FP operations** (owner's choice, 2026-12-14):
+- Declare `add`, `mul`, `div`, `mul_add`, `sqrt`, `lt` and `select` as opaque `#[logic]` functions. Each `Lane` trait method carries a contract such as "lane `i` of the result is `add(a[i], b[i])`".
+- Prove the generic kernel once against those contracts: lane `i` of the SIMD result equals the scalar spec on instance `i`, **for every `n` and every tail length**. The solver closes the goals by matching identical terms and never reasons about IEEE bits, which sidesteps Creusot's immature float support.
+- Data-dependent control flow is covered too: a Newton lane that freezes on convergence has the mask `lt(residual, tol)`, and the scalar spec branches on the same `lt`. The term test cannot cover that.
+- The `Simd<f64, N>` and `f64` implementations of the trait are the only `#[trusted]` items. The repo has 0 `#[trusted]` today, so this trust is explicit and countable. The differential `to_bits()` tests check those leaves on hardware.
+- The effort is one loop invariant per kernel (every lane of the computed prefix matches the scalar spec): est. 2–4 person-days for the first kernel, ~1 per kernel after.
+- **Open check (1-day spike):** whether the pinned Creusot handles a generic trait over const-generic arrays with opaque logic functions.
+- **Split:** straight-line block kernels (`accumulate_lt`, `finish_block`) keep the term test as their complete proof. Variable-length and iterative kernels (envelope row loops, batched TDMA, EOS Newton batches) use Creusot as the proof of record, with the term test as the fast regression check.
+
+**Which tool proves what:**
+- Creusot with opaque operations: the same op sequence in every lane, for all lengths (proof of record for loop kernels);
+- term instantiation: the same op DAG in every lane for enumerated shapes (complete for straight-line kernels; fast regression check);
+- Kani: panics, indices, tails, mask logic, and bit-level edge cases on `+ − × ÷` kernels;
+- Creusot: outer loop and slice bounds (`C15`/`C16` already cover the envelope layout);
+- hardware: the 8-op `LaneF64` leaf itself, by differential `to_bits()` tests.
+
+| Boundary | Formally Proved | Discharged by Hardware / IR Check | Remaining Trusted Base |
+|---|---|---|---|
+| **Safe `std::simd` (`envelope.rs`, batched TDMA/EOS)** | Lane equivalence to the scalar reference for all inputs: Creusot with opaque FP operations (all lengths) + term instantiation (straight-line kernels); real algorithm, masks, tails, shuffles via `LaneF64<N>` in Kani (bit-precise on `+ − × ÷` only) + outer bounds in Creusot | Real-silicon `to_bits()` differential fuzz tests, SIMD vs scalar **on the same machine**, M2 NEON & EPYC AVX-512 (`±0.0`, subnormals, `NaN`, `Inf`, edge lengths). Cross-machine equality holds only for `libm`-free kernels such as `envelope.rs` (§3.6). Optional Alive2 LLVM-IR check on the inner block step: bit-precise Z3 FP, so same-order equivalence usually closes and reorderings time out. | LLVM lowering of `Simd<f64, N>` ops matches lane-wise IEEE-754 (same trust base as scalar `f64`). |
+| **CUDA `.cu` kernels (`atome-cuda`)** | Host buffer extents & launch grids via `CheckedLaunch`. Today `C30` is only R (`need` is caller-chosen, §1.1); it becomes an extent proof with the proposed `C36` + `\pointer` annotation parser test (§1.5–1.6) | `kernel_emulation.rs` already compiles both `cmfd_resident.cu` (`:88`) and `sp3_bsr_kernels.cu` (`:89`) as C++20 with `-ffp-contract=off`, checking `cmfd_resident.cu` bit-exact vs Rust mirrors and `sp3_bsr_kernels.cu` fused/batched vs single-lane CUDA kernels (`:1812, :2114, :2216`) + `m8b_oracle_parity` live GPU checks. **Gap:** `sp3_bsr_kernels.cu` is currently CUDA-vs-CUDA only, not linked to Creusot-proved Rust mirrors; production `fmad=true` contractions are covered by oracle tolerance until the post-split Rocq/op-graph milestone (§3.4.2). | NVRTC/ptxas compilation + GPU silicon (and `fmad=true` contraction outside `cmfd_resident.cu`). |
+| **Raw `asm!`** *(deferred)* | `asmeq` (§3.3): Arm ASL via ASLp (own executor, or arm-tv's lifter) + uninterpreted-FP SMT vs LLVM IR + `.inst` Mach-O byte check | `10⁵` hardware co-sim per instruction word + mutation tests | ASL/ASLp + `asmeq` + SMT + per-thread FPCR assert. |
+
+#### 3.4.2 One proof stack for CPU and CUDA: Rocq (math) → Creusot (code) → link checks (owner direction, 2026-12-14)
+
+AWS splits its proofs the same way in aws-lc-verification: Rocq proves mathematical properties of the specification, and a separate tool (SAW) proves the code equals that specification. Atome applies the split to both back ends.
+
+| Layer | Proves | CPU (Rust) | CUDA (`.cu`) |
+|---|---|---|---|
+| **Math (Rocq)** | Accuracy: error bounds of the scalar algorithm, rounding included | Flocq + VCFloat2 + LAProof + Interval, on the scalar spec | The same theorems (the kernels implement the same algorithms), plus the bounds only the GPU needs: `fmad=true` contractions, the `f32` Jacobi preconditioner (`diag_inv_f32`), block-tree vs sequential summation order |
+| **Code (Creusot, opaque FP ops)** | The code performs the spec's operations in the spec's order, for all sizes; every index in bounds | The SIMD kernel against the scalar spec (§3.4.1) | The Rust mirror of each kernel (the ones `kernel_emulation.rs` already uses), written as a per-thread body generic over `Real`. Proved: the spec's op sequence, including the fixed block-tree order of reductions; every index in bounds; for kernels that write global memory directly, no two threads write the same output (injective write map) |
+| **Link** | The code that runs is the code that was proved | One generic source (§3.4.1); `asmeq` for asm (deferred) | Emulator op-graph check: `.cu` source ≡ Rust mirror (below); Faial for races on the `.cu` itself |
+| **Trusted** | — | `#[trusted]` leaf ops, `std::simd` lane semantics, LLVM | The emulator's CUDA shim (`__syncthreads`, `__shared__`), NVRTC/ptxas/driver/silicon, the leaf ops |
+
+**The CUDA link: an op-graph check in the existing emulator.**
+- `kernel_emulation.rs` already compiles both `cmfd_resident.cu` (`:88`) and `sp3_bsr_kernels.cu` (`:89`) as C++20 with a CUDA shim and compares bits on fixed inputs. Generalize it: kernels use a `real_t` alias (NVRTC still sees `double` or `float`), the emulator instantiates it with a recording type, and the Rust mirror runs with the matching Rust term type.
+- For each thread, compare the operation graph of every output, and the addresses read and written, with the mirror's. Equal graphs mean the `.cu` source computes, **for all FP inputs**, exactly what the Creusot-proved mirror computes.
+- **Data-dependent branches on `real_t`:** both `cmfd_resident.cu` (`phi > 0`, `C31` `|d_hat| > tau`, `ratio` clamp) and `sp3_bsr_kernels.cu` (`:906` convergence/breakdown check) branch on float comparisons. Handle them either by feeding a small branch-oracle bool table into `operator<`/`isfinite` (enumerating the `2^k` outcomes per kernel) or by replacing simple clamps with an explicit `real_select(cond, t, f)` DAG node.
+- **Shapes to enumerate:** the kernels branch on row length (≤ 6 for `Tri(k)`, ≤ 9 for `Hex1`), on the partial-block count (0–255 with 256-thread blocks) and on lane counts. Covering those classes covers every mesh of those families (est.; confirm per kernel that no other data-dependent branch exists).
+- **What it catches that bit tests miss:** results that depend on scheduling. The two `atomicAdd(ticket)` last-block reductions (`sp3_bsr_kernels.cu:1016, 1111`) must produce one graph whichever block arrives last; permute the outer serial block loop in `launch_pool` (`kernel_emulation.rs:78, 83`, preserving `#define __shared__ static`) so every `last_b` runs last while interning nodes thread-safely across the 256 threads within a block.
+- **Small trusted shim:** no kernel uses warp shuffles today (0 `__shfl` in the 4 files). The shim only models `__syncthreads` and `__shared__` (32 and 25 uses in `sp3_bsr_kernels.cu`). *(Note: if Phase C `L13` later introduces `__shfl_down_sync` in reduction tails, extend the shim with a 32-lane warp buffer and check Faial compatibility first.)*
+- **`fmad=true` modules:** the graph check covers the source with contraction off (`-ffp-contract=off`, as today). The Rocq layer then bounds what contraction can change, instead of a guessed tolerance.
+
+**The CUDA race and bounds layer: Faial.** It is automatic and sound for data-race freedom on CUDA (218 of 227 real-world kernels proved in its paper; it may raise false alarms). Run it on the four `#include`-free `.cu` files. Use VerCors, with annotations, only where Faial raises an alarm on a shared-memory reduction.
+
+**What Rocq proves first, by value:**
+1. **The `mox_k` Chebyshev table, if it ships:** approximation error over the whole state domain (Interval) plus evaluation rounding (VCFloat2), against the 1e-8 K gate. The 6.9e-15 of §3.5 is sampled, not proved. Est. 1–2 person-weeks.
+2. **The GPU `fmad=true` contraction bound** per dot product and SpMV row (LAProof covers inner products with and without FMA). It turns the GPU ↔ CPU oracle tolerance into a theorem per operation. Est. 1–2 person-weeks.
+3. **The `f32` preconditioner and block-tree reduction bounds.** LAProof is parameterized by the Flocq format, so binary32 reuses the same lemmas. Est. 3–5 person-days after item 2.
+- **Scope limit:** these are per-operation bounds. The error of a whole solve also depends on convergence (iteration counts, tolerances), which they don't cover.
+- **Link to the code:** Creusot emits Why3 goals, and Why3's IEEE float theory is realized in Rocq with Flocq, so a Creusot accuracy contract on the scalar reference can in principle be discharged in Rocq. Whether the pinned Creusot workflow (`why3find`, Why3 1.8.2 installed) passes goals to Rocq is unconfirmed: 1-day check. Fallback: state the Rocq theorem on a Gallina copy of the spec and review the copy; that is class M and must be labeled so.
+
+**Not chosen:**
+- **Aeneas** (safe Rust → Lean; proves SymCrypt's ML-KEM and SHA-3): no `f64` model today. On float code its proofs are either idealized (real numbers) or repeat Creusot's opaque-op proof with manual Lean work. Revisit if it gains an IEEE-754 model.
+- **Rust GPU kernels** (`nvptx64`, Rust-CUDA): one source for kernel and mirror, but a full rewrite on a young toolchain. Not for M10.
+
+**Order of work (est.):**
+1. Recording types (C++ and Rust) and graph comparison: 2–3 person-days.
+2. `cmfd_resident.cu` (20 kernels, `fmad=false`, emulator exists): Creusot mirrors plus link, 5–8 person-days. This gives the full chain, and bit-exactness on the GPU as well.
+3. Faial on the 4 files: 1–2 person-days.
+4. `sp3_bsr_kernels.cu` (33 kernels; the hot SpMV and PCG; `fmad=true`; `f32` preconditioner): `--fmad=false` emulation, Creusot mirrors and link, 6–10 person-days.
+5. Rocq items 1–3.
+6. `subchannel_th.cu` (4 kernels) and `cram16_batched.cu` (1) last.
+
+**Scheduling & opam isolation (LOCKED 2026-12-14):** Defer the Rocq (`Flocq` + `VCFloat2` + `LAProof` + `Interval`) + Faial + CUDA op-graph proof stack to a dedicated **post-split milestone (`M11` / post-split proof hardening inside `atome-project/core`)** right after M10 completes and `service_b` separates from `service_a` (`atome-project/ndgen`). That keeps M10 free of opam switch conflicts against `service_a/_opam` (`5.4.0+ox`) — zero Rocq/Faial installs needed in this repo! Start that post-split milestone with the zero-Rocq spikes first (1-day Creusot opaque-op `Lane` trait spike + Faial + C++ `real_t` op-graph on `cmfd_resident.cu`), then spin up `atome-core`'s dedicated Rocq opam switch and run the 1-day `why3find → Rocq` check.
+
+### 3.5 Lookup tables that stay inside the oracle gates (the corrected `mox_k` numbers)
+
+Computed with the exact constants of `closures.rs:1-215, 1237-1378` (x = 0.02, p = 0.05), maximum relative error on [298.15, 3100] K:
+
+| Scheme | Size | bu = 0 | bu = 40 GWd/t |
+|---|---|---|---|
+| Cubic Hermite, 256 intervals | ~8 KiB | 5.3e-9 | 2.7e-8 |
+| Cubic Hermite, 512 intervals | ~16 KiB | 3.4e-10 | 1.7e-9 |
+| Cubic Hermite, 8,192 intervals | ~256 KiB | 5.4e-15 | 2.6e-14 |
+| **Chebyshev degree 9, 64 intervals** | **5 KiB** | — | **6.9e-15 (max over both)** |
+| Chebyshev degree 7, 128 intervals | 8 KiB | — | 1.3e-14 (max over both) |
+
+**Consequences:**
+- **These errors are sampled on a grid, not proved.** A proved bound goes through the Rocq layer (§3.4.2, item 1).
+- Only higher-degree pieces reach the 1e-13 class in a cache-sized table. At 6.9e-15, the pin temperature shift is ~1e-11 K, inside the 1e-8 K `m8a` gate **even against the analytic oracle**.
+- **It is not bit-exact against today's fixtures.** Put it behind a flag; keep the exact formula for closure regression tests.
+- **CPU and GPU match bitwise only if** both use the same coefficients, the same interval-index and local-coordinate arithmetic, the same Clenshaw/Horner order and the same fusion. `subchannel_th.cu` compiles with `fmad=true`, so this needs explicit `fma()`/`mul_add` on both sides or `fmad=false` for that module.
+- Pin temperatures still won't be bitwise equal across devices, because of `pow(t_gas, 0.7085)` and the sodium EOS (today's gap is 4.73e-11 K).
+- **A table covers one (x, porosity, burnup) state.** That fits steady state at fixed burnup (one per pin type, via `MoxKPin`, §3.2 E). During depletion it needs one table per zone, or a 2D (T, bu) table.
+
+### 3.6 FP determinism contract (new): what "bit-exact" means across tools
+
+| Layer | Fuses a·b+c? | Other non-determinism | Implication |
+|---|---|---|---|
+| Rust (all targets) | Never on its own; only `mul_add` (0 uses in production) | Apple libm ≠ glibc; NaN payloads; thread-count-dependent slab counts (§2.1) | M2 and EPYC CPU runs are **not** bit-identical today (libm). Thread-invariance needs partitions that depend on `n` only. |
+| CUDA `sp3_bsr_kernels.cu`, `subchannel_th.cu`, `cram16_batched.cu` | **Yes** (`fmad=true`): which pairs are fused is up to NVVM/ptxas | PTX is JIT-compiled by the driver (the cache key excludes the driver version) | Contractions can change with the toolkit or driver. GPU ↔ CPU is **oracle parity**, not bit-exact. |
+| CUDA `cmfd_resident.cu` | No (`fmad=false`) | — | Bit-exact against `HostCoarseLinAlg`. Keep it that way. |
+| OxCaml 5.4.0+ox9 | **arm64: always** (`fmadd`, no off switch in this compiler); amd64: never | macOS vs glibc libm | `service_a` bundles built on the M2 and on Colab x86 may differ in last bits. **Locked rule (Decision D2):** macOS stays fully supported for local tests & simulations (platform-local SHA-256), while **Colab Linux `x86_64` CPU** is the canonical platform for official release `bundle.h5` SHA-256s and accuracy runs. Canonical hashes also depend on the Colab image's glibc `libm` (`exp`, `log`, `pow`, called from both OxCaml and Rust): record the glibc version and image date in the bundle provenance, and re-baseline when Colab updates its image. |
+| gfortran (NJOY2016, CMake Release = `-O3`) | arm64: yes (`-ffp-contract=fast`); x86 baseline: no FMA instruction | Own SLATEC `erfc`; libgcc `__powidf2` | NJOY's own output differs between the M2 and Colab. Bit-level comparison with NJOY is realistic only on x86_64 (§4.4). |
+| AArch64 FPCR / x86 MXCSR | — | FZ/DN/RMode; Rust assumes round-to-nearest, no flush-to-zero | Assert FPCR once per thread wherever asm is used (§3.3). |
+
+**Recommendation:** write this table as a one-page contract in `docs/`, and state every gate as one of three kinds:
+- **bit-exact** (same platform, same tool);
+- **oracle parity** (with a tolerance);
+- **thread-invariant**.
+
+---
+
+## Part IV — `service_a` OxCaml: Real OxCaml, and Parity with Fortran NJOY
+
+**Owner objective (2026-12-14):** match Fortran NJOY's speed, not beat it. For today's "file cooker", performance is already good enough (2026-12-10). This part matters for the future NJOY replacement (`atome-ndgen`), plus the 1,968-group scaling bombs, which block Step 0 physics.
+
+### 4.1 Current OxCaml footprint (re-counted)
+
+**Compiler:** `service_a/_opam` is `5.4.0+ox`, with `flambda2: true`, `stack_allocation: true`, `runtime5: true`, `multidomain: true`, `flat_float_array: true`.
+- It is configured with poll insertion and stack checks, which add small per-loop and per-call costs that Fortran doesn't have.
+- **Installed:** `stdlib_stable`/`beta`/`alpha` (under `_opam/lib/ocaml/`), `ocaml_intrinsics_kernel`, `capsule0`, `digestif`.
+- `ocaml_intrinsics_kernel` offers only float min/max/rounding, integer clz/ctz/popcount and a conditional select; no fma, no prefetch.
+- **Not installed:** `ocaml_simd`, `parallel` (installing needs owner approval).
+- The compiler has 237 `caml_neon_*` builtins: f64x2 add/sub/mul/div/min/max/sqrt, but **no vector fma**.
+- ox9's `-vectorize` does nothing on arm64.
+
+**Usage** (`grep` over `lib`, `bin`, `test`):
+
+| Feature | Count | Where |
+|---|---|---|
+| `local_` / `stack_` / `exclave_` | 0 | The compiler still stack-allocates some values by itself: 53 `caml_call_local_realloc` sites vs 1,474 `caml_call_gc`. |
+| `unique` / `once` | 0 | |
+| `#{…}`, `or_null`, SIMD | 0 | |
+| `float#` | 5 lines | `endf_record.ml:121, 185-191, 198-211`; `validate.ml:115, 129, 137-141` |
+| `#(…)` | 1 definition, 2 uses | `endf_record.ml:100-110` (unpacked at `:186, :200`) |
+| `[@zero_alloc]` | 6 | `endf_record.ml:100, 121, 198, 273`; `validate.ml:115, 129`. Already checked by default. |
+| `let mutable` | 24 | v1 said 19 |
+| `ref` | 127 | Mostly unboxed into registers; only captured refs are heap cells (e.g. `gendf.ml:196-199, 544, 992`; `writer.ml:55`; `pipeline.ml:167`) |
+| `unsafe_get` / `unsafe_set` | 24 | All in `covariance.ml:72-287` |
+| `@@ portable` | 8 of 23 modules | 13 `atome_bundle` `.ml` files have no `.mli` |
+
+**OxCaml features in use that v1 missed:**
+- an immutable array `[: :]` (`endf_record.ml:69`);
+- `Domain.Safe.spawn` with `Atomic`, and the kind constraint `('a : value mod contended portable)` (`par.ml:4-36`, `par.mli:25`);
+- `Iarray.of_list` (`pipeline.ml:629`);
+- `[@inline]` (`endf_record.ml:96, 404`).
+
+**The biggest single finding:** the **dev profile's `-opaque`** means no cross-module inlining. `Units.to_float` and `Group_idx.*` are plain `let` identity functions, so they are real calls inside per-nonzero loops (`collapse.ml:253-258`). Fix: declare them `external … = "%identity"` (free in every profile) and use the release profile.
+
+### 4.2 `service_a` bottlenecks and the 1,968-group bombs (re-checked)
+
+| Priority | Location | Verdict | Fix |
+|---|---|---|---|
+| P0 | Build profile (§2.1) | Confirmed, and worse than v1 said (`-opaque`) | `--profile release` + `%identity` externals |
+| P0 | `collapse.ml:176-191` (`sig_tr_fine`), `validate.ml:641-684` (`check_g`) | **Confirmed O(G·nnz)**: one column scan per fine group; `find_index "n3n"` per group (`validate.ml:649`, `collapse.ml:281`). Caveat: on the collapse path only the 33G result is validated (`collapse.ml:475`). "~4 billion iterations" is an upper bound. | One pass computing all column sums |
+| P0 | `pipeline.ml:191, 200` (**new**) | `List.length` per row is also O(G·nnz), at fine G **on every build** (`pipeline.ml:931-936`) | Count-then-fill CSR |
+| P0 | `gendf.ml:643-660, 1040-1085`; `pipeline.ml:178-207`; `collapse.ml:288-307` | Confirmed four-step conversion (list → dense → list → dense → lists). **New: 50–75% of `scatter_entry` allocations are never read**: the merge uses only block-0 entries at `iz_inf` and l = 1 (`gendf.ml:886, 1049, 1124`). | Drop unused (l, iz) entries at parse time; one count-then-fill pass into CSR |
+| P0 → P2 | `validate_bundle` | Runs 3× on the collapse path with region spectra, 2× on every other path | Run once |
+| P1 | `writer.ml:36-58`, `pipeline.ml:160-176` (SHA-256) | "~55%" is critical-path time of a parallel phase on a synthetic ECCO-33 benchmark (`REVIEW.md:965, 1001, 1023`), **not 55% of CPU**. Input files are read twice; MF1/MF8 three times (`pipeline.ml:593-608 → 461-478`). | Hash the bytes the parser already read. Hardware SHA-256 only if needed (proof route in §3.3). |
+| P1 | `endf_record.ml:3-13, 299-399` (card array) | ~0.96M cards per 78 MB tape × (record + 6 `String.sub` + list cell + `Ok`) ≈ 6.7M objects; GC ≈ 40% of worker CPU (`REVIEW.md` §13.6) | Struct-of-arrays tape (text + `int array` line offsets + packed MAT/MF/MT); fields read in place by `fast_endf_float`; `[@zero_alloc]` scanner returning `#(int * int * int)`; unboxed `parse_cont_u` |
+| P1 | `types.ml:56-62` mode wall | `Par` needs `value mod contended portable`, but `nuclide_data` has mutable `float array` fields and the closures capture mutable arrays. `gendf.ml:66` `rx_names` is a global mutable `string array` inside a `@@ portable` interface. | `float iarray` (same flat layout) or a `capsule0` `Data`; `rx_names : string iarray`; then `Par` over nuclides in `collapse.ml:471`, `pipeline.ml:792`, `covariance.ml:587-591, 632-637`, `validate.ml:687-698` |
+| P1 | `covariance.ml:24-189` (**new severity**) | The Jacobi eigen-solver is O(n³) per sweep, with column updates strided by n. At n = R·G ≈ 10⁴ for 1968G it **cannot finish**. SIMD does not fix that. | Algorithm change first (Householder + QR, or LAPACK `dsyevd` through a C stub; linking needs approval), then `float#` and SIMD on contiguous rows |
+| P2 | `hdf5.ml:69-144`, `hdf5_stubs.c` | Confirmed copies and a mutex without releasing the runtime lock. Impact ≈ 0 today (HDF5 runs only on the main domain after the pool joins). | Pass flat `float array` directly; release the runtime around H5Dread/H5Dwrite |
+| P2 | `gendf.ml:874-876` (**new**) | Output depends on `Hashtbl` iteration order: a reproducibility risk | Sorted keys |
+
+### 4.3 Function-level OxCaml opportunity map
+
+| Fortran-parity need | OxCaml feature | Where in `service_a` | Needs |
+|---|---|---|---|
+| Inlining across modules | release profile, flambda2 `-O3`, `[@inline]`, `%identity` externals | `atome_units.mli:17-38`, all hot callers | Nothing |
+| Allocation-free kernels | `[@zero_alloc]` + `-zero-alloc-check all`; `float#` locals; `let mutable`; unboxed records `#{…}` (immutable fields) | `parse_cont`, scatter fill, collapse loops | Nothing (stable universe); check unboxed records with a one-line test compile |
+| No hidden boxing | Records with only mutable float fields (stored flat); `#(float# * float#)` returns; no `Stdlib.Complex` | Module-style globals, `compute_f`/`get_mt_s0_g` (`gendf.ml:815-824, 914-1031`) | Nothing |
+| Scratch buffers | `@ unique` buffers; `local_` work stacks | `read_list_into ~dst` (`endf_record.ml:414-452`; `gendf.ml:92-140`) | Nothing |
+| Race-free multicore | `@@ portable`, `contended`/`shared`, `iarray`, `capsule0`, `Domain.Safe` (persistent pool) | `Par` (spawns domains on every call, `par.ml:35-36`) | `parallel` library needs approval |
+| Bounds checks like Fortran | `Array.unsafe_get` after one entry check (pattern already in `covariance.ml`), or a kernel-only library built with `-unsafe` | Future NJOY kernels | Nothing |
+| SIMD | `float64x2#` builtins (`[@@builtin]` externals declared by hand; no vector fma) | Only where gfortran actually vectorizes (§4.4) | `ocaml_simd` needs approval; NEON support immature |
+
+### 4.4 Parity with Fortran NJOY2016 (replaces v1's "beat NJOY" blueprint)
+
+**How NJOY is built:**
+- NJOY2016 2016.80's `CMakeLists.txt` sets no compiler flags, so CMake Release gives plain **`-O3`**: no `-march`, LTO or fast-math. A plain `cmake ..` gives **-O0**.
+- This project builds it with `-DCMAKE_BUILD_TYPE=Release` (`scripts/colab_jeff33_pipeline.sh:318`).
+- NJOY is **single-threaded** (no `!$omp`) and has no cross-file inlining.
+- Its `erfc` is its own SLATEC port (`mathm.f90:447-634, 705-742`). Integer powers go through libgcc `__powidf2`.
+- It prints per-module CPU time (`util.f90:55-70`), already captured in `njoy.log` (`colab_jeff33_pipeline.sh:513`).
+
+**Hot loops and what gfortran does with them:**
+
+| Module / routine | Bound by | gfortran vectorizes? |
+|---|---|---|
+| BROADR `bsigma` / `hunky` / `funky` / `hnabb` (`broadr.f90:1510-1944`) | Latency: `erfc` (~30-step recurrence), `exp`, `powi` | No (short trips at best) |
+| BROADR `broadn` / `thinb` | Branchy scalar code; `sigfig` → `log10` | No |
+| RECONR `resxs`, `csmlbw`, `csrmat`, `cshybr` (`reconr.f90:2240-3627`) | Divides and `sqrt` per resonance per energy; adaptive linearization | No |
+| UNRESR `unresl` → `ajku` → `quikw` (`unresr.f90:1098-1448`) | Call-heavy (32 `quikw` calls per inner iteration, 62×62 tables) | No |
+| PURR `unrest` broadening (`purr.f90:1943-2001`) | Divides | **Likely yes** |
+| PURR `ladr2` / `rann` | Serial random recurrence | No |
+| GROUPR `panel` / `getflx` / `getsig` (`groupr.f90:5858-6801`) | Scalar, call-heavy; scratch-tape reads | Only copy loops |
+| ERRORR `covcal` / `colaps` (`errorr.f90:2087-2307, 9416-9423`) | O(nunion²) / memory | `colaps`: likely yes |
+
+**What parity requires on the OxCaml side** (each item is necessary):
+- **Exact ports** of SLATEC `erfc`/`csevl`, `__powidf2` and the `a11`/`sigfig` formatting. Not `Float.erfc` or `Float.pow`, which use different algorithms, different rounding and are slower.
+- **Zero allocation** in every kernel, checked by `-zero-alloc-check all`. Module-style Fortran globals become records with only mutable float fields, never `float ref`.
+- **Fortran 2D arrays** become monomorphic flat `float array`s indexed `s.(i + nx*l)`. `Bigarray.Array2` only for C interop.
+- **Bounds checks** removed by one entry check + `unsafe_get` (est. 1–5% in divide/exp-bound kernels, 10–30% in load-heavy ones such as `quikw` and `panel`).
+- **Complex numbers** as `#{re: float#; im: float#}` or two `float#` locals.
+- **Scratch tapes** become in-memory growable arrays in the same element order. Formatted reads use the existing exact `fast_endf_float` (`endf_record.ml:112-181`), parsing from line offsets.
+- **The release profile** and inlined callers: OCaml-to-OCaml calls spill live floats, and C calls switch stacks.
+
+**Where OxCaml will likely trail, and what to do:**
+1. **The 2–3 loops gfortran vectorizes** (PURR `unrest`, ERRORR `colaps`): up to ~2× on those loops on arm64. Accept it, or write NEON builtins.
+2. **Call-heavy UNRESR/`sigfig`:** inline the callees.
+3. **arm64 FMA mismatch:** OxCaml and gfortran both fuse, but choose different operand pairs. Adaptive grids (`resxs`, `broadn`, `thinb`) turn last-bit differences into different point sets. **Bit-level comparison therefore belongs on x86_64**, where neither side fuses.
+4. **Poll and stack-check overhead:** a few %.
+5. **Algorithm drift:** "better" replacements (Humlicek Faddeeva, libm `erfc`) break both output parity and the speed comparison.
+
+**Parity benchmark protocol (proposed):**
+- **Reference:**
+  - Pin NJOY 2016.80 and the gfortran version.
+  - Build Release (check `CMAKE_BUILD_TYPE` in `CMakeCache`).
+  - Bracket the noise with `-O3 -ffp-contract=off` and `-O3 -march=native` builds.
+- **Inputs:**
+  - JEFF-3.3 U-238, Pu-239, Fe-56, Na-23, plus one LRF=7 evaluation if none of these has it.
+  - The project's deck (`external_decks.ml:56-77`): reconr err 0.001, broadr 0.001 / 2 MeV, iwt=4, lord=3, 33 and 1968 groups; ERRORR on its own deck.
+- **Isolation:**
+  - Pre-generate the input tapes with NJOY.
+  - Time each module alone on identical tapes, with OxCaml reading NJOY's tapes.
+  - Then time the whole chain.
+- **Timing:**
+  - `hyperfine --warmup 2 --runs 15`, tapes in RAM, peak memory from `/usr/bin/time -l`.
+  - M2: interleaved A/B, on AC power, under `caffeinate`. x86: `taskset` and the performance governor.
+  - NJOY's `cpu_time` lines as a cross-check only.
+- **Agreement:**
+  - **x86_64:** aim for bit-identical PENDF/GENDF text (at most 1 unit in the last printed digit, in ≤ 0.01% of fields).
+  - **M2:** a tolerance of 2× the envelope between NJOY's fused and unfused builds, capped at ≤ 1e-7 relative on σ(E) over the union grid, grid point count within ±0.1%, and ≤ 1e-6 on group constants, f-factors and covariances.
+  - **PURR:** port `rann` exactly so ladders reproduce.
+- **Proposed thresholds** (single-threaded median wall time): **≤ 1.10× NJOY per module and nuclide, ≤ 1.05× geometric mean, hard fail above 1.25×.** Multicore throughput is reported separately and doesn't count toward parity (Decision 4).
+
+**Suggested order** (after the 1,968-group bombs):
+1. release profile + `%identity` externals;
+2. struct-of-arrays card table + unboxed `parse_cont`;
+3. `float iarray` bundle fields + `Par` over nuclides;
+4. the covariance eigen-solver;
+5. the NJOY-parity benchmark harness, before porting the first NJOY module.
+
+---
+
+## Part V — Step 0 Physics Accuracy Gaps (Required for M10 Feat 1 Alongside Speed and Proofs)
+
+Unchanged from v1 except for the gate note. **Physics accuracy now has to meet APOLLO3-level gates**: ≤ 32 pcm, not ±100 pcm (Executive Summary).
+
+1. **33G OpenMC macroscopic XS diff → 1968G → 33G slowing-down collapse (−3,073 to −3,166 pcm bias) †.**
+   - Tally 33-group macroscopic Σa, νΣf, Σtr in `IC_MOX`/`OC_MOX` inside OpenMC CE, to separate NJOY `iwt=4` resonance capture from P1 transport XS.
+   - Then collapse 1968G → 33G. This **depends directly** on fixing `service_a`'s O(G·nnz) loops, the `List.length` per row, and the covariance eigen-solver (§4.2).
+   - Also fix `dimep_dil` before the `neutron_guide` fallback order in `sfr_bench.rs::density_for_spx_region_in_bundle`.
+2. **Garcia et al. (2019) plant MOX smear density / Pu vector audit** (OpenMC CE 1.1584 / 1.1268 → 1.0392 / 1.0032) †. Reconcile `density_for_spx_region_in_bundle` against the Superphénix annular bore, gap, steel and sodium volume fractions and the Pu isotopic vector. This should fix criticality, restore the 21-SCP worth (−3,597 → −8,188 pcm) and bring the extreme BEPU centerline tail inside the 3,023 K solidus.
+3. **Converged 600/200-batch OpenMC CE** (`--mode hom` and `--mode het`), Tier 1 escape-XS scaling (`f_fuel * Sigma_e` / N_pellet in `xs.rs::solve_sigma0_into`), and a Regime A Tier 2b nominal (1-lane Tier 2b GPU TH) †.
+4. **(new) Upscatter readiness.** Real JEFF-3.3 33G data may carry upscatter that the synthetic ECCO-33 data lacks. NEM currently repeats all 33 groups up to 300 times per sweep with `allow_upscatter`, and rejects upscatter with `allow_upscatter = false` (§2.2 #7).
+
+---
+
+## Part VI — Recommended Phases and Decisions
+
+### Sequenced execution plan (decisions locked; starts on the owner's go-ahead)
+
+| Phase | Scope | Where it runs | Measurable payoff |
+|---|---|---|---|
+| **0 — Measure honestly** | Build the real Feat 2 workloads: 33G JEFF steady, depletion with TH at 20–40 steps, 3D CRW/ULOF. Re-measure every scorecard row with interleaved A/B. Per-phase timers (NEM cycle, GPU per-group). Nsight DRAM counters for the bandwidth gate. Fix the `pcie_xfer_mib` telemetry bug. Write the FP determinism contract (§3.6). | M2 + 1 Colab run | A scorecard that measures what M10 defines |
+| **A — Quick, safe, mostly bit-exact** | x86 `target-cpu`; `service_a` release profile + `%identity`; proof hygiene (C10 theater, dead helpers, Kani prune + `cover!` + **CI gate**, honest metrics); GPU safety gaps (pin offsets via C16, exact lane matching, GPU C29 + `nr` guard, PCG breakdown flag, route 18 launches). | M2 (`make creusot`, `make kani`, `make cuda-check`) | Real guarantees where wrong answers were possible; honest proof reporting |
+| **B — Feat 2 steady convergence (M2)** | D̂ loop interchange + in-place apply + parallel assembly + serial sections; `C28`/`C31` ported to NEM; D̂ stabilization; fail fast; aggregated coarse level; upscatter blocks; stagnation acceptance; warm starts. | M2 | First converged 33G steady state; then ≤ 10 s |
+| **C — GPU** | L1 persistent coarse, L2 graphs, L4 warm starts and pipelining, L5 lane-batched ops, L6 `CompactSp3`, L7 f32 inner, L3 uploads, shared base BSR + rod deltas, **plus Regime A TH (`m8c_g4_hero.rs:1020-1195`: remove redundant Tier 1 solve, device-side SA reductions, L11 `th_mox_tdma` 10→3 arrays)**; first H100 run. | Local emulation (`kernel_emulation`) → Colab G4 + H100 | S-curve under its bandwidth floor; BEPU ≤ 60 s (Regime A TH 105.9 s must drop with neutronics!); a valid coupled Tier 2b row |
+| **D — Depletion and transients** | CRAM symbolic reuse + pivot tests + Smith hoist; σ0 memoization; CMFD geometry caching; transient space-time CMFD acceleration; Picard extrapolation and warm starts; workspace reuse. | M2 | Real ≤ 5 min / < real-time rows |
+| **E — Safe nightly SIMD check (+ deferred `unsafe`/asm re-evaluation)** | `envelope.rs` asm check, then safe `portable_simd` prototype behind a cargo feature (§3.4), proved by the §3.4.1 term-instantiation lane-equivalence test. **Only after Phases 0–D/F measurements are in:** re-evaluate whether any kernel still misses M10 targets enough to justify a 1-hour `.S` check → `asmeq` pilot (§3.3). | M2 | Safe `portable_simd` go/no-go; data-driven decision on whether `unsafe`/asm is ever needed |
+| **F — `service_a`: 1,968-group bombs and NJOY-parity substrate** | O(G·nnz) loops, `List.length`, scatter chain, struct-of-arrays cards, `iarray` + `Par`, covariance eigen-solver, NJOY parity harness. *(Hard prerequisite for Phase G's `1968G → 33G` collapse.)* | M2 (+ x86 for bit-level parity) | 1968G → 33G collapse feasible; parity protocol ready |
+| **G — Step 0 physics + Pinnacle lock** | Part V items + full scorecard (`ATOME-REPORT-01 v3.0`) against the locked APOLLO3-level gates (Decision D1). | Colab CPU (`x86_64` canonical) + G4/H100 | Feat 1 together with Feats 2–4 |
+| **P — Post-Split Proof Stack (`M11` in `atome-project/core`, after M10 + repo split)** | Creusot opaque-op lane proofs for SIMD loop kernels (§3.4.1); CUDA op-graph link + Faial (`cmfd_resident.cu` first, then `sp3_bsr_kernels.cu`); dedicated Rocq opam switch (Flocq + VCFloat2 + LAProof + Interval) for `mox_k` table, `fmad=true`, and `f32` bounds (§3.4.2). *(Zero Rocq/Faial installs in this monorepo, avoiding `service_a` OxCaml opam conflicts.)* | `atome-project/core` (post-split) | A proved chain spec → code → source on CPU and CUDA; GPU tolerances backed by theorems |
+
+### Design decisions tracker — ALL LOCKED (Ready for M10 Implementation)
+
+1. **`unsafe` & inline assembly policy — LOCKED:** **Zero new `unsafe` for now.** Keep CPU solver crates 100% safe Rust (using §3.2 safe specializations A–I) and defer both `verified_ops` and the `asmeq` inline-asm pilot (§3.3) until Phases 0–D/F results are measured. If revisited later, gate `asmeq` behind a 1-hour `.S` speedup check (`≥ 1.3×` against the strongest safe baseline, compute-bound kernels only, §3.3).
+2. **Kani suite cleanup — LOCKED:** Prune ~45 redundant/entry-guard harnesses, move concrete checks to `#[test]`, add `kani::cover!` to `if let Ok` harnesses, rewrite the 6 tautologies, add real GPU/XS/Marshak proofs (§1.6), and **make Kani a CI gate**.
+3. **Determinism & numerical hygiene — LOCKED:** Keep `--fmad=false` on `cmfd_resident.cu`; make CPU slab/reduction partitions depend on `n` only (thread-invariant); keep Chebyshev 9×64 `mox_k` table (`6.9e-15`) behind a flag; combine σ0 warm start with bit-exact σ0 memoization; never use depletion predictor-flux skip without an accuracy study.
+4. **Safe nightly `portable_simd` & measurement hygiene — LOCKED:** Prototype safe `portable_simd` only on `envelope.rs` behind a cargo feature if asm inspection confirms it isn't already vectorized, with the §3.4.1 term-instantiation lane-equivalence proof; time only the PCQM leg at ROADMAP production tolerances for Feat 2 while keeping verification gates at their own tolerances; use `≤ 1.10×` per-module / `≤ 1.05×` geomean / `> 1.25×` fail for future NJOY parity (M20–M30).
+5. **D1 — M10 Feat 1 Accuracy Target — LOCKED:** Tighten `docs/ROADMAP.md` M10 Feat 1 to the **APOLLO3 (Faure 2019)** gates (`k ≤ 32 pcm` nominal / `≤ 15 pcm` voided; void `≤ 47 pcm` & `≤ 2.6%`; Doppler `≤ 3%` fissile / `≤ 4%` fertile; rod worth `≤ 1.8%`; fissile assembly power mean `≤ 0.6%`).
+6. **D2 — Mac Support vs. Canonical Bundle Platform — LOCKED:** Keep **full macOS (`arm64`) support** for local tests, development, and simple simulations (with platform-local hashes where OxCaml fuses FMA), while designating **Colab Linux `x86_64` CPU** as the single canonical platform for official release `bundle.h5` SHA-256 locks, canonical accuracy benchmarks, and bit-level NJOY parity. Record the Colab glibc version with every canonical hash and re-baseline when it changes (§3.6).
+7. **D3 — Optional External Tooling — LOCKED:** Allow both conditionally — install `llvm-tools` on Colab/EPYC **only** if local M2 PGO first measures `≥ 5%`, and install OxCaml's `parallel` opam package in Phase F for a persistent domain pool.
+8. **Layered Proof Stack (Rocq + Creusot opaque-op + CUDA op-graph/Faial) — LOCKED AS POST-SPLIT MILESTONE (`M11` in `atome-project/core`):** Complete all M10 Phases 0–G cleanly first, split the repos (`core` / `ndgen` / `results`), then execute Phase P cleanly inside `atome-project/core` with its own isolated Rocq/Faial opam environment (zero conflict with `service_a`'s OxCaml `5.4.0+ox` switch).

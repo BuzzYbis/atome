@@ -1454,17 +1454,35 @@ fn write_cmfd_speedup_svg(path: &Path, rows: &[CmfdBenchRow]) -> Result<(), Stri
 
 fn spx_density(reg: usize, lut: SpxRegionIndices, zai: u32, n_na: f64) -> f64 {
     let (u235, u238, pu239, pu240, pu241, na_f, steel_f, b10) = if reg == lut.ic_mox {
-        (0.00003, 0.00734, 0.00116, 0.00032, 0.00007, 0.40, 0.22, 0.0)
+        (
+            0.000_017_8,
+            0.007_097_2,
+            0.000_888_0,
+            0.000_304_9,
+            0.000_048_7,
+            0.3384,
+            0.2450,
+            0.0,
+        )
     } else if reg == lut.oc_mox {
-        (0.00003, 0.00697, 0.00145, 0.00038, 0.00009, 0.40, 0.22, 0.0)
+        (
+            0.000_017_1,
+            0.006_812_9,
+            0.001_088_1,
+            0.000_373_6,
+            0.000_059_7,
+            0.3384,
+            0.2450,
+            0.0,
+        )
     } else if reg == lut.rad_blanket || reg == lut.ax_blanket {
-        (0.00003, 0.01080, 0.00008, 0.00001, 0.0, 0.34, 0.20, 0.0)
+        (0.000_027_0, 0.010_773_0, 0.0, 0.0, 0.0, 0.34, 0.20, 0.0)
     } else if reg == lut.scp_abs || reg == lut.sac_abs {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.38, 0.26, 0.0042)
-    } else if reg == lut.neutron_guide {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 0.45, 0.0)
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.38, 0.26, 0.0200)
     } else if reg == lut.dimep_dil {
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.28, 0.72, 0.0)
+    } else if reg == lut.neutron_guide {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 0.45, 0.0)
     } else if reg == lut.steel_refl {
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.16, 0.84, 0.0)
     } else {
@@ -2158,8 +2176,26 @@ fn run_m7b_spx_revalidation(
     let adj_nem_c2 = nem
         .solve_adjoint(&sol_nem_c2.nem_operator, Some(sol_nem_c2.keff), &tol)
         .map_err(|e| format!("spx nem adj: {e:?}"))?;
+    // The NLI forward k stops at `tol.k_tol`; the adjoint is converged to 1e-12 on the frozen
+    // operator. Compare the adjoint with the forward eigenvalue of that same frozen operator at
+    // the same tolerance (the discrete-adjoint identity), and check the NLI k against it at the
+    // forward solve's own tolerance.
+    let fwd_nem_c2 = nem
+        .solve_frozen_forward(
+            &sol_nem_c2.nem_operator,
+            Some((&sol_nem_c2.flux, sol_nem_c2.keff)),
+            &tol,
+        )
+        .map_err(|e| format!("spx nem frozen fwd: {e:?}"))?;
+    let k_gate_fwd = (tol.k_tol * 10.0).min(1.0e-7);
+    if (fwd_nem_c2.keff - sol_nem_c2.keff).abs() >= k_gate_fwd {
+        return Err(format!(
+            "SPX NEM forward k {:.12} differs from its frozen-operator eigenvalue {:.12} by >= {k_gate_fwd:e}",
+            sol_nem_c2.keff, fwd_nem_c2.keff
+        ));
+    }
     let nem_ms = t_nem.elapsed().as_secs_f64() * 1.0e3;
-    let nem_adj_pcm = (adj_nem_c2.keff - sol_nem_c2.keff).abs() * 1.0e5;
+    let nem_adj_pcm = (adj_nem_c2.keff - fwd_nem_c2.keff).abs() * 1.0e5;
     if nem_adj_pcm >= 1.0e-6 {
         return Err(format!(
             "SPX NEM discrete adjoint mismatch {nem_adj_pcm:.3e} >= 1e-6 pcm"
@@ -2880,31 +2916,38 @@ mod tests {
         }
     }
 
-    /// One 33-group NEM solve on `mesh`, printed whether it converges or not (the M10 Feat 2
-    /// workload does not converge at 33 groups yet, `docs/REVIEW.md` §19.3). Production
-    /// tolerances (the criteria M10 Feat 2 is defined at) when `production` is set, else the
-    /// standard tier; `ATOME_M10_NEM_TOL=production|standard` overrides.
-    fn nem33g_report(
-        label: &str,
-        mesh: &HexZMesh,
-        xs: &MacroXsField,
-        d_hat_tol: f64,
-        production: bool,
-    ) -> bool {
-        let production = match std::env::var("ATOME_M10_NEM_TOL").as_deref().map(str::trim) {
-            Ok("production") => true,
-            Ok("standard") => false,
-            _ => production,
+    /// Convergence tier of [`nem33g_report`].
+    #[derive(Clone, Copy)]
+    enum NemTolTier {
+        /// An M10 Feat 2 tier ([`crate::m10_cpu_drivers::M10Tol`]: `precision` or `basic`).
+        M10(crate::m10_cpu_drivers::M10Tol),
+        /// `EigenTol::production()` with `D_hat` `1e-9`.
+        Production,
+        /// The standard precision tier with `D_hat` `1e-9`.
+        Standard,
+    }
+
+    /// One 33-group NEM solve on `mesh`, printed whether it converges or not, at `tier`
+    /// (`ATOME_M10_NEM_TOL=precision|basic|production|standard` overrides).
+    fn nem33g_report(label: &str, mesh: &HexZMesh, xs: &MacroXsField, tier: NemTolTier) -> bool {
+        use crate::m10_cpu_drivers::M10Tol;
+        let tier = match std::env::var("ATOME_M10_NEM_TOL").as_deref().map(str::trim) {
+            Ok("precision") => NemTolTier::M10(M10Tol::Precision),
+            Ok("basic") => NemTolTier::M10(M10Tol::Basic),
+            Ok("production") => NemTolTier::Production,
+            Ok("standard") => NemTolTier::Standard,
+            _ => tier,
         };
-        let tol = if production {
-            EigenTol::production()
-        } else {
-            SimPrecision::from_tier(PrecisionTier::Standard).eigen_tol
+        let (tol, d_hat_tol, tier_name) = match tier {
+            NemTolTier::M10(t) => (t.eigen_tol(), t.d_hat_tol(), t.as_str()),
+            NemTolTier::Production => (EigenTol::production(), 1.0e-9, "production"),
+            NemTolTier::Standard => (
+                SimPrecision::from_tier(PrecisionTier::Standard).eigen_tol,
+                1.0e-9,
+                "standard",
+            ),
         };
-        let label = format!(
-            "{label} [{}]",
-            if production { "production" } else { "standard" }
-        );
+        let label = format!("{label} [{tier_name}]");
         let tl_order = match std::env::var("ATOME_NEM_TL").as_deref() {
             Ok("flat") => TransverseLeakageOrder::Flat,
             _ => TransverseLeakageOrder::Quadratic,
@@ -2941,10 +2984,10 @@ mod tests {
     }
 
     /// M10 Feat 2 proxy on this machine's CPU: the full-core 33-group Trigonal-Z NEM at 18
-    /// planes (synthetic ECCO-33 data, the production tolerances M10 Feat 2 is defined at;
-    /// `ATOME_M10_NEM_TOL=standard` for the standard tier), `Hex1` and with `ATOME_M10_NEM_TRI1=1`
-    /// `Tri(1)`, plus the small 33-group ECCO-33 core of the CMFD matrix. Run with
-    /// `--ignored --nocapture`.
+    /// planes (synthetic ECCO-33 data, the M10 Feat 2 `precision` tier;
+    /// `ATOME_M10_NEM_TOL=basic|production|standard` for the others), `Hex1` and with
+    /// `ATOME_M10_NEM_TRI1=1` `Tri(1)`, plus the small 33-group ECCO-33 core of the CMFD
+    /// matrix. Run with `--ignored --nocapture`.
     #[test]
     #[ignore = "M10 CPU reference timing (33-group full-core NEM); run explicitly with --ignored"]
     fn m10_cpu_reference_nem33g_tri1() {
@@ -2972,8 +3015,7 @@ mod tests {
             "ECCO-33-HexZ (61 hex x 6L)",
             &small,
             &xs_small,
-            1.0e-9,
-            true,
+            NemTolTier::M10(crate::m10_cpu_drivers::M10Tol::Precision),
         );
         let map = load_canonical_spx_map().unwrap();
         let lut = SpxRegionIndices {
@@ -2999,20 +3041,30 @@ mod tests {
         )
         .unwrap();
         let xs_hex = build_spx_ecco33_xs(&regs_hex, lut).unwrap();
-        nem33g_report("SPX Hex1 18L", &mesh_hex, &xs_hex, 1.0e-9, true);
+        nem33g_report(
+            "SPX Hex1 18L",
+            &mesh_hex,
+            &xs_hex,
+            NemTolTier::M10(crate::m10_cpu_drivers::M10Tol::Precision),
+        );
         // The full-core `Tri(1)` case (99,252 cells) last ran 2026-12-12 on the M2: no convergence
         // after 200 outers / 80 nodal updates (~590 s; `d_hat` residual 1.7e-3, k 0.97890837).
         // Set `ATOME_M10_NEM_TRI1=1` to rerun it.
         if std::env::var("ATOME_M10_NEM_TRI1").is_ok_and(|v| v.trim() == "1") {
             let (mesh_tri, xs_tri) = spx_ecco33_tri1(18);
-            nem33g_report("SPX Tri(1) 18L", &mesh_tri, &xs_tri, 1.0e-9, true);
+            nem33g_report(
+                "SPX Tri(1) 18L",
+                &mesh_tri,
+                &xs_tri,
+                NemTolTier::M10(crate::m10_cpu_drivers::M10Tol::Precision),
+            );
         }
     }
 
     /// 33-group NEM convergence reproducer (`docs/REVIEW.md` §19.3): the SPX core on
-    /// `ATOME_NEM_DIAG=<hex1|tri1>:<nz>[:sector]` (default `hex1:6`) at production tolerances
-    /// (`ATOME_M10_NEM_TOL=standard` for the standard tier), `ATOME_NEM_TL=flat` for flat transverse
-    /// leakage, `ATOME_NEM_FACE=<i>` to print a face's cells and regions. `hex1:6` stalls after 200
+    /// `ATOME_NEM_DIAG=<hex1|tri1>:<nz>[:sector]` (default `hex1:6`) at the M10 Feat 2 `precision`
+    /// tier (`ATOME_M10_NEM_TOL=basic|production|standard` for the others), `ATOME_NEM_TL=flat` for
+    /// flat transverse leakage, `ATOME_NEM_FACE=<i>` to print a face's cells and regions. `hex1:6` stalls after 200
     /// outers in 19 s on the M2 (`D_hat` residual 1.8e-2, set by the near-void plenum faces); the
     /// sector variant's vacuum sector cuts add stalls of their own.
     #[test]
@@ -3072,7 +3124,12 @@ mod tests {
                 f.center_cm
             );
         }
-        nem33g_report(&spec, &mesh, &xs, 1.0e-9, true);
+        nem33g_report(
+            &spec,
+            &mesh,
+            &xs,
+            NemTolTier::M10(crate::m10_cpu_drivers::M10Tol::Precision),
+        );
     }
 
     #[test]

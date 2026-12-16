@@ -175,34 +175,21 @@ let hash_input_provenance (role_paths : (string * string) list) =
   Digestif.SHA256.(get !ctx |> to_hex)
 ;;
 
-let sparse_list_to_csr g (entries : Gendf.sparse_entry list) : csr_matrix =
-  let dense = Array.make (g * g) 0.0 in
-  List.iter
-    (fun (e : Gendf.sparse_entry) ->
-      let dst = Group_idx.to_int_dst e.dst in
-      let src = Group_idx.to_int_src e.src in
-      if dst >= 0 && dst < g && src >= 0 && src < g
-      then dense.((dst * g) + src) <- e.value)
-    entries;
-  let indptr = Array.make (g + 1) 0 in
-  let idxs = ref [] in
-  let vals = ref [] in
-  for dst = 0 to g - 1 do
-    indptr.(dst) <- List.length !idxs;
-    for src = 0 to g - 1 do
-      let v = dense.((dst * g) + src) in
-      if v <> 0.0 || dst = src
-      then (
-        idxs := src :: !idxs;
-        vals := v :: !vals)
-    done
-  done;
-  indptr.(g) <- List.length !idxs;
+let gendf_csr_to_bundle (m : Gendf.csr_scatter) : csr_matrix =
+  { n_rows = m.n_rows
+  ; n_cols = m.n_cols
+  ; indptr = m.indptr
+  ; indices = m.indices
+  ; values = m.values
+  }
+;;
+
+let empty_diag_csr g : csr_matrix =
   { n_rows = g
   ; n_cols = g
-  ; indptr
-  ; indices = Array.of_list (List.rev !idxs)
-  ; values = Array.of_list (List.rev !vals)
+  ; indptr = Array.init (g + 1) (fun i -> i)
+  ; indices = Array.init g (fun i -> i)
+  ; values = Array.make g 0.0
   }
 ;;
 
@@ -462,17 +449,22 @@ let collect_mat_liso_from_endf_files (paths : string list)
   : ((int * int) list, string) result
   =
   let tbl = Hashtbl.create 16 in
+  let seen_paths = Hashtbl.create 16 in
   let rec loop = function
     | [] -> Ok (Hashtbl.to_seq tbl |> List.of_seq)
     | p :: rest ->
-      (match Endf_record.read_cards (Endf_record.read_file_string p) with
-       | Error _ as e -> e
-       | Ok cards ->
-         Hashtbl.iter
-           (fun mat liso ->
-             if not (Hashtbl.mem tbl mat) then Hashtbl.replace tbl mat liso)
-           (Endf_record.collect_mat_liso cards);
-         loop rest)
+      if Hashtbl.mem seen_paths p
+      then loop rest
+      else (
+        Hashtbl.replace seen_paths p ();
+        match Endf_record.read_tape (Endf_record.read_file_string p) with
+        | Error _ as e -> e
+        | Ok tape ->
+          Hashtbl.iter
+            (fun mat liso ->
+              if not (Hashtbl.mem tbl mat) then Hashtbl.replace tbl mat liso)
+            (Endf_record.collect_mat_liso_tape tape);
+          loop rest)
   in
   loop paths
 ;;
@@ -931,8 +923,8 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                       let scatter_l =
                                         Array.init (l_max + 1) (fun l ->
                                           if l < Array.length gn.scatter_l
-                                          then sparse_list_to_csr g gn.scatter_l.(l)
-                                          else sparse_list_to_csr g [])
+                                          then gendf_csr_to_bundle gn.scatter_l.(l)
+                                          else empty_diag_csr g)
                                       in
                                       Ok
                                         { zai = gn.zai
@@ -1005,11 +997,13 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                              ; covariances
                              }
                            in
+                           (* Validation is performed once inside Writer.write_bundle. *)
                            let final_res =
                              match cfg.target_bounds_ev, cfg.flux_spectrum with
                              | Some tgt, Some fl ->
                                (match
                                   Collapse.collapse_bundle
+                                    ~validate:false
                                     ~target_bounds_ev:tgt
                                     ~flux_spectrum:fl
                                     ?current_spectrum:cfg.current_spectrum
@@ -1031,35 +1025,22 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                     with
                                     | Error _ as e -> e
                                     | Ok reg_iv ->
-                                      let updated =
-                                        { collapsed with inv_velocity_s_per_cm = reg_iv }
-                                      in
-                                      (match Validate.validate_bundle updated with
-                                       | Error _ as e -> e
-                                       | Ok () -> Ok updated)))
+                                      Ok { collapsed with inv_velocity_s_per_cm = reg_iv }))
                              | None, None ->
-                               let reg_spec_check =
-                                 if cfg.region_spectra = []
-                                 then Ok raw_bundle
-                                 else (
-                                   match
-                                     compute_region_coarse_inv_vel
-                                       ~fine_bounds:g0.energy_bounds_ev
-                                       ~target_bounds:g0.energy_bounds_ev
-                                       ~region_ids:cfg.region_ids
-                                       ~region_spectra:cfg.region_spectra
-                                       ~default_flux:(Array.make g 1.0)
-                                       ~base_inv_vel
-                                   with
-                                   | Error _ as e -> e
-                                   | Ok _ -> Ok raw_bundle)
-                               in
-                               (match reg_spec_check with
-                                | Error _ as e -> e
-                                | Ok b ->
-                                  (match Validate.validate_bundle b with
-                                   | Ok () -> Ok b
-                                   | Error _ as e -> e))
+                               if cfg.region_spectra = []
+                               then Ok raw_bundle
+                               else (
+                                 match
+                                   compute_region_coarse_inv_vel
+                                     ~fine_bounds:g0.energy_bounds_ev
+                                     ~target_bounds:g0.energy_bounds_ev
+                                     ~region_ids:cfg.region_ids
+                                     ~region_spectra:cfg.region_spectra
+                                     ~default_flux:(Array.make g 1.0)
+                                     ~base_inv_vel
+                                 with
+                                 | Error _ as e -> e
+                                 | Ok _ -> Ok raw_bundle)
                              | _ ->
                                Error
                                  "both target_bounds_ev and flux_spectrum must be set \

@@ -63,8 +63,8 @@ jobs:
         shell: bash
         run: |
           cd service_a
-          opam exec -- dune build
-          opam exec -- dune runtest
+          opam exec -- dune build --profile release
+          opam exec -- dune runtest --profile release
           opam exec -- dune build @fmt
 
       - name: Upload compiled atome_service_a executable
@@ -146,3 +146,39 @@ jobs:
         run: |
           cd service_b
           cargo creusot --replay -p atome-kernel
+
+  kani-verify:
+    name: Kani Bounded Model Checking (atome-data & atome-kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain (service_b/rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup show active-toolchain --verbose || true
+          (cd service_b && rustc --version && cargo --version)
+
+      - name: Cache Kani verifier & CBMC bundle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ runner.os }}-v1
+
+      - name: Install and set up Kani verifier
+        shell: bash
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier
+          fi
+          cargo kani setup
+
+      - name: Run Kani symbolic harnesses (atome-data & atome-kernel)
+        shell: bash
+        run: |
+          cd service_b
+          cargo kani -p atome-data -j --output-format terse
+          cargo kani -p atome-kernel -j --output-format terse

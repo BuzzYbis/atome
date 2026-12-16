@@ -615,6 +615,7 @@ impl ComputeBackend {
                     &mut ctx.sp3_cache,
                 )
                 .map_err(|e| format!("gpu wielandt: {e:?}"))?;
+            ctx.record_kernel_traffic(gst.device_bytes, gst.sweep_ns);
             ctx.record_bytes(gst.bytes_moved);
             return Ok((sol, gst.group_sweeps));
         }

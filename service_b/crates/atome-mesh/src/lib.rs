@@ -84,6 +84,11 @@ pub trait GeometryEngine: Send + Sync {
     fn faces_mut(&mut self) -> &mut [FaceDescriptor];
     /// Optional transverse axial buckling `B_z^2` `[cm^-2]` for 2D planar models.
     fn axial_buckling_sq(&self) -> Option<f64>;
+    /// Natural contiguous coarse-mesh spatial aggregation block size (`C27`), e.g. `cells_per_hex()`
+    /// (`6 k^2` triangles per hexagon-layer) on `Tri(k)` hexagonal meshes and `1` otherwise.
+    fn cmfd_spatial_block(&self) -> usize {
+        1
+    }
     /// Idempotent update relative to immutable cold reference geometry.
     ///
     /// # Errors

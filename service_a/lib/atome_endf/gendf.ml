@@ -41,6 +41,14 @@ type sparse_entry =
   ; value : float
   }
 
+type csr_scatter =
+  { n_rows : int
+  ; n_cols : int
+  ; indptr : int array
+  ; indices : int array
+  ; values : float array
+  }
+
 type gendf_nuclide =
   { zai : Nuclide_id.t
   ; atomic_mass_amu : float
@@ -49,7 +57,8 @@ type gendf_nuclide =
   ; sigma0_grid_b : Units.barn Units.qty array
   ; sigma_inf : float array (** [N_rx * G], canonical rx_names order *)
   ; f_factors : float array (** [N_rx_ss * N_T * N_s0 * G], canonical rx_ss_names order *)
-  ; scatter_l : sparse_entry list array (** len = legendre_max + 1 *)
+  ; scatter_l : csr_scatter array
+  (** len = legendre_max + 1; direct CSR, row=dst col=src *)
   ; inv_vel_s_per_cm : float array option
   (** [G] from MT=259, converted from NJOY s/m to s/cm *)
   ; chi_prompt : float array (** [G] *)
@@ -63,8 +72,8 @@ type gendf_nuclide =
   (** [I_del * G] per-family delayed nu if available *)
   }
 
-let rx_names =
-  [| "total"
+let rx_names_i : string iarray =
+  [: "total"
    ; "absorption"
    ; "capture"
    ; "fission"
@@ -75,11 +84,17 @@ let rx_names =
    ; "dest"
    ; "n3n"
    ; "inelastic"
-  |]
+  :]
 ;;
 
+let rx_names = Iarray.to_array rx_names_i
 let is_fission_mt mt = mt = 18 || mt = 19 || mt = 20 || mt = 21 || mt = 38
-let rx_ss_names = [| "total"; "capture"; "fission"; "elastic"; "p1_transport" |]
+
+let rx_ss_names_i : string iarray =
+  [: "total"; "capture"; "fission"; "elastic"; "p1_transport" :]
+;;
+
+let rx_ss_names = Iarray.to_array rx_ss_names_i
 
 let njoy_to_atome_group ~ng ~ig_njoy =
   (* NJOY indexes 1 (lowest energy) .. NG (highest energy). Atome indexes 0 (fastest) ..
@@ -87,63 +102,34 @@ let njoy_to_atome_group ~ng ~ig_njoy =
   ng - ig_njoy
 ;;
 
+let index_of_max_sigma0 arr =
+  let mutable best = 0 in
+  for i = 1 to Array.length arr - 1 do
+    if Units.to_float arr.(i) > Units.to_float arr.(best) then best <- i
+  done;
+  best
+;;
+
 (** Read MF=1/MT=451 LIST record while skipping the first [ntw] title words, which in
     NJOY2016 GROUPR output may hold Hollerith text or dummy floats. *)
+let read_mt451_list_tape ~ntw (tape : Endf_record.tape) (idx : int)
+  : (Endf_record.list_rec * int, string) result
+  =
+  Endf_record.read_list_tape ~skip_first:ntw tape idx
+;;
+
 let read_mt451_list ~ntw (cards : Endf_record.card array) (idx : int)
   : (Endf_record.list_rec * int, string) result
   =
-  if idx < 0 || idx >= Array.length cards
-  then Error "unexpected EOF reading MF=1/MT=451 LIST header"
-  else (
-    match Endf_record.parse_cont cards.(idx) with
-    | Error _ as e -> e
-    | Ok head ->
-      let n1 = head.n1 in
-      if n1 < 0
-      then Error (Printf.sprintf "negative MF=1/MT=451 LIST NPL=%d" n1)
-      else (
-        let n_cards = (n1 + 5) / 6 in
-        if idx + 1 + n_cards > Array.length cards
-        then
-          Error
-            (Printf.sprintf
-               "truncated MF=1/MT=451 LIST (need %d data cards, only %d left)"
-               n_cards
-               (Array.length cards - idx - 1))
-        else (
-          let values = Array.make n1 0.0 in
-          let mutable err = None in
-          let mutable k = 0 in
-          for row = 0 to n_cards - 1 do
-            if Option.is_none err
-            then (
-              let c = cards.(idx + 1 + row) in
-              for col = 0 to 5 do
-                if k < n1 && Option.is_none err
-                then
-                  if k < ntw
-                  then k <- k + 1
-                  else (
-                    match
-                      Endf_record.parse_endf_float_into
-                        (Endf_record.card_field c col)
-                        values
-                        k
-                    with
-                    | None -> k <- k + 1
-                    | Some msg -> err <- Some msg)
-              done)
-          done;
-          match err with
-          | Some msg -> Error msg
-          | None -> Ok ({ Endf_record.head; values }, idx + 1 + n_cards))))
+  read_mt451_list_tape ~ntw (Endf_record.tape_of_cards cards) idx
 ;;
 
-let parse_temp_block (cards : Endf_record.card array) (start_i : int)
+let parse_temp_block_tape (tape : Endf_record.tape) (start_i : int)
   : (gendf_temp_block * int, string) result
   =
-  let n = Array.length cards in
-  match Endf_record.parse_cont cards.(start_i) with
+  let n = Endf_record.tape_length tape in
+  let list_buf = ref (Array.make 64 0.0) in
+  match Endf_record.parse_cont_tape tape start_i with
   | Error _ as e -> e
   | Ok head ->
     let za = int_of_float (Float.round head.c1) in
@@ -160,7 +146,7 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
       match Endf_record.za_liso_to_nuclide_id ~za ~liso:0 with
       | Error _ as e -> e
       | Ok zai ->
-        (match read_mt451_list ~ntw cards (start_i + 1) with
+        (match read_mt451_list_tape ~ntw tape (start_i + 1) with
          | Error _ as e -> e
          | Ok (l_meta, mut_cursor) ->
            (* NJOY MF=1/MT=451 LIST: C1=TEMP, C2=0, L1=NGN, L2=NGG, N1=NW, N2=0.
@@ -183,6 +169,7 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
              let sigma0_b =
                Array.init nz (fun iz -> Units.barn l_meta.values.(ntw + iz))
              in
+             let iz_inf_blk = index_of_max_sigma0 sigma0_b in
              let egn_asc = Array.init (ngn + 1) (fun k -> l_meta.values.(ntw + nz + k)) in
              let energy_bounds_ev =
                Array.init (ngn + 1) (fun k -> Units.ev egn_asc.(ngn - k))
@@ -224,14 +211,16 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                if cursor >= n
                then Ok cursor
                else (
-                 let c = cards.(cursor) in
-                 if c.mat <> mat || (c.mf = 1 && c.mt = 451)
+                 let c_mat = tape.mat.(cursor) in
+                 let c_mf = tape.mf.(cursor) in
+                 let c_mt = tape.mt.(cursor) in
+                 if c_mat <> mat || (c_mf = 1 && c_mt = 451)
                  then Ok cursor
-                 else if c.mt = 0 || c.mf = 0
+                 else if c_mt = 0 || c_mf = 0
                  then scan_section (cursor + 1)
-                 else if c.mf = 3
+                 else if c_mf = 3
                  then (
-                   match Endf_record.parse_cont c with
+                   match Endf_record.parse_cont_tape tape cursor with
                    | Error _ as e -> e
                    | Ok h3 ->
                      (* NJOY2016 groupr.f90 section HEAD: L1=NL, L2=NZ, N1=LRFLAG, N2=NGI *)
@@ -242,12 +231,12 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                        Error
                          (Printf.sprintf
                             "invalid MF=3/MT=%d HEAD NL=%d NZ=%d (MAT=%d)"
-                            c.mt
+                            c_mt
                             nl
                             nz3
                             mat)
                      else (
-                       let mt = c.mt in
+                       let mt = c_mt in
                        let rx_arr = Array.make (nz * ngn) 0.0 in
                        let fl_arr = Array.make (nz * ngn) 0.0 in
                        let rx_p1_arr =
@@ -267,14 +256,20 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                        let rec read_groups j =
                          if j >= n
                          then Ok j
-                         else if cards.(j).mat <> mat
-                                 || cards.(j).mf <> 3
-                                 || cards.(j).mt <> mt
+                         else if tape.mat.(j) <> mat
+                                 || tape.mf.(j) <> 3
+                                 || tape.mt.(j) <> mt
                          then Ok j
                          else (
-                           match Endf_record.read_list cards j with
+                           match
+                             Endf_record.read_list_tape_reuse ~buf:!list_buf tape j
+                           with
                            | Error _ as e -> e
-                           | Ok (lr, next_j) ->
+                           | Ok (lr_head, lr_values, _n1, next_j) ->
+                             list_buf := lr_values;
+                             let lr : Endf_record.list_rec =
+                               { head = lr_head; values = lr_values }
+                             in
                              let ng2 = lr.head.l1 in
                              let ig = lr.head.n2 in
                              let at_g = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig in
@@ -426,13 +421,13 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                               done
                           | None -> ());
                          scan_section next_c))
-                 else if c.mf = 5 && c.mt = 455
+                 else if c_mf = 5 && c_mt = 455
                  then (
                    (* NJOY2016 MF=5/MT=455 delayed-neutron spectra: HEAD L1=NL (number of
                       delayed precursor families), L2=NZ, N2=NGI. LIST slot 0 = LAMBDA(NL)
                       [s^-1], slot k >= 1 = CHID(NL, ig2) for ig2 = ig2lo + k - 1 (when
                       ig2lo > 0). *)
-                   match Endf_record.parse_cont c with
+                   match Endf_record.parse_cont_tape tape cursor with
                    | Error _ as e -> e
                    | Ok h5 ->
                      let nl = h5.l1 in
@@ -451,14 +446,20 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                        let rec read_delay_lists j =
                          if j >= n
                          then Ok j
-                         else if cards.(j).mat <> mat
-                                 || cards.(j).mf <> 5
-                                 || cards.(j).mt <> 455
+                         else if tape.mat.(j) <> mat
+                                 || tape.mf.(j) <> 5
+                                 || tape.mt.(j) <> 455
                          then Ok j
                          else (
-                           match Endf_record.read_list cards j with
+                           match
+                             Endf_record.read_list_tape_reuse ~buf:!list_buf tape j
+                           with
                            | Error _ as e -> e
-                           | Ok (lr, next_j) ->
+                           | Ok (lr_head, lr_values, _n1, next_j) ->
+                             list_buf := lr_values;
+                             let lr : Endf_record.list_rec =
+                               { head = lr_head; values = lr_values }
+                             in
                              let ng2 = lr.head.l1 in
                              let ig2lo = lr.head.l2 in
                              if ng2 >= 2 && lr.head.n1 >= nl * nz5 * ng2
@@ -521,9 +522,9 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                          if Array.exists (fun v -> v > 0.0) lambdas
                          then delayed_lambda_ref := Some lambdas;
                          scan_section next_c))
-                 else if c.mf = 6
+                 else if c_mf = 6
                  then (
-                   match Endf_record.parse_cont c with
+                   match Endf_record.parse_cont_tape tape cursor with
                    | Error _ as e -> e
                    | Ok h6 ->
                      (* NJOY2016 groupr.f90 section HEAD: L1=NL, L2=NZ, N1=LRFLAG, N2=NGI *)
@@ -534,13 +535,13 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                        Error
                          (Printf.sprintf
                             "invalid MF=6/MT=%d HEAD NL=%d NZ=%d (MAT=%d)"
-                            c.mt
+                            c_mt
                             nl
                             nz6
                             mat)
                      else (
                        if nl - 1 > !legendre_max then legendre_max := nl - 1;
-                       let mt = c.mt in
+                       let mt = c_mt in
                        let entries = ref [] in
                        let fl6_arr =
                          match Hashtbl.find_opt flux_by_mt mt with
@@ -550,14 +551,20 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                        let rec read_bands j =
                          if j >= n
                          then Ok j
-                         else if cards.(j).mat <> mat
-                                 || cards.(j).mf <> 6
-                                 || cards.(j).mt <> mt
+                         else if tape.mat.(j) <> mat
+                                 || tape.mf.(j) <> 6
+                                 || tape.mt.(j) <> mt
                          then Ok j
                          else (
-                           match Endf_record.read_list cards j with
+                           match
+                             Endf_record.read_list_tape_reuse ~buf:!list_buf tape j
+                           with
                            | Error _ as e -> e
-                           | Ok (lr, next_j) ->
+                           | Ok (lr_head, lr_values, _n1, next_j) ->
+                             list_buf := lr_values;
+                             let lr : Endf_record.list_rec =
+                               { head = lr_head; values = lr_values }
+                             in
                              let ng2 = lr.head.l1 in
                              let ig2lo = lr.head.l2 in
                              let ig = lr.head.n2 in
@@ -620,35 +627,47 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                                                     ~slot:0)
                                      in
                                      fl6_arr.((iz_dst * ngn) + src_i) <- fl;
+                                     let is_fiss_mt = is_fission_mt mt in
                                      for il = 0 to nl - 1 do
-                                       for k = 1 to ng2 - 1 do
-                                         let ig2 =
-                                           if ig2lo > 0 then ig2lo + k - 1 else k
-                                         in
-                                         if ig2 >= 1 && ig2 <= ngn
-                                         then (
-                                           let dst_i =
-                                             njoy_to_atome_group ~ng:ngn ~ig_njoy:ig2
+                                       (* Only infinite-dilution entries (all l) and
+                                          non-fission P1 entries (all iz, for p1_transport
+                                          f-factors) are ever consumed by
+                                          merge_temp_blocks; dropping unused (l, iz)
+                                          entries at parse time cuts scatter allocations
+                                          by 50-75%. *)
+                                       let keep_entry =
+                                         iz_dst = iz_inf_blk || (il = 1 && not is_fiss_mt)
+                                       in
+                                       if keep_entry
+                                       then
+                                         for k = 1 to ng2 - 1 do
+                                           let ig2 =
+                                             if ig2lo > 0 then ig2lo + k - 1 else k
                                            in
-                                           let v =
-                                             lr.values.(idx_flat
-                                                          ~nl
-                                                          ~nz_sec:nz6
-                                                          ~il
-                                                          ~iz:iz_src
-                                                          ~slot:k)
-                                           in
-                                           if v <> 0.0
-                                           then
-                                             entries
-                                             := { l = il
-                                                ; iz = iz_dst
-                                                ; src
-                                                ; dst = Group_idx.of_int_dst dst_i
-                                                ; value = v
-                                                }
-                                                :: !entries)
-                                       done
+                                           if ig2 >= 1 && ig2 <= ngn
+                                           then (
+                                             let dst_i =
+                                               njoy_to_atome_group ~ng:ngn ~ig_njoy:ig2
+                                             in
+                                             let v =
+                                               lr.values.(idx_flat
+                                                            ~nl
+                                                            ~nz_sec:nz6
+                                                            ~il
+                                                            ~iz:iz_src
+                                                            ~slot:k)
+                                             in
+                                             if v <> 0.0
+                                             then
+                                               entries
+                                               := { l = il
+                                                  ; iz = iz_dst
+                                                  ; src
+                                                  ; dst = Group_idx.of_int_dst dst_i
+                                                  ; value = v
+                                                  }
+                                                  :: !entries)
+                                         done
                                      done)));
                              read_bands next_j)
                        in
@@ -686,14 +705,6 @@ let parse_temp_block (cards : Endf_record.card array) (start_i : int)
                    ; legendre_max = !legendre_max
                    }
                  , next_block_idx ))))
-;;
-
-let index_of_max_sigma0 arr =
-  let best = ref 0 in
-  for i = 1 to Array.length arr - 1 do
-    if Units.to_float arr.(i) > Units.to_float arr.(!best) then best := i
-  done;
-  !best
 ;;
 
 (** Default warning sink: the message goes to stderr at once (flushed). *)
@@ -870,14 +881,17 @@ let merge_temp_blocks
             sigma_inf.((10 * ng) + g) <- Float.max 0.0 sig_inel
           done;
           (* 2. Out-scatter P1 sums [iz * G + g] of one block for p1_transport
-             self-shielding, accumulated in a single pass over its non-fission P1 entries.
-             Each sum adds its entries in the same Hashtbl/list order as a per-(iz, g)
-             scan, so the values are bitwise identical at O(entries) instead of O(N_T *
-             N_s0 * G * entries). *)
+             self-shielding, accumulated in sorted MT order for deterministic FP sums. *)
+          let sorted_scatter_mts blk =
+            let mts = Hashtbl.to_seq_keys blk.scatter_by_mt |> Array.of_seq in
+            Array.sort Int.compare mts;
+            mts
+          in
           let s1_outscatter_table blk =
             let tab = Array.make (ns0 * ng) 0.0 in
-            Hashtbl.iter
-              (fun mt entries ->
+            let mts = sorted_scatter_mts blk in
+            Array.iter
+              (fun mt ->
                 if not (is_fission_mt mt)
                 then
                   List.iter
@@ -887,8 +901,8 @@ let merge_temp_blocks
                       then (
                         let k = (e.iz * ng) + g in
                         tab.(k) <- tab.(k) +. e.value))
-                    entries)
-              blk.scatter_by_mt;
+                    (Hashtbl.find blk.scatter_by_mt mt))
+              mts;
             tab
           in
           let s1_at tab iz g =
@@ -1036,53 +1050,67 @@ let merge_temp_blocks
            | Some msg -> Error msg
            | None ->
              (* 4. Scattering matrices l = 0..l_max (infinite dilution) + NJOY GROUPR l=0
-                diagonal closure *)
-             let scatter_l = Array.make (l_max + 1) [] in
-             for l = 0 to l_max do
-               let dense = Array.make (ng * ng) 0.0 in
-               Hashtbl.iter
-                 (fun mt entries ->
-                   if not (is_fission_mt mt)
-                   then
-                     List.iter
-                       (fun e ->
-                         if e.l = l && e.iz = iz_inf
-                         then (
-                           let dst = Group_idx.to_int_dst e.dst in
-                           let src = Group_idx.to_int_src e.src in
-                           dense.((dst * ng) + src) <- dense.((dst * ng) + src) +. e.value))
-                       entries)
-                 sorted.(0).scatter_by_mt;
-               if l = 0
-               then
-                 for src = 0 to ng - 1 do
-                   let off_diag = ref 0.0 in
-                   for dst = 0 to ng - 1 do
-                     if dst <> src then off_diag := !off_diag +. dense.((dst * ng) + src)
+                diagonal closure, built directly into CSR via count-then-fill in sorted MT
+                order (eliminates 4-step list<->dense conversions and O(G*nnz) scans). *)
+             let ref_mts = sorted_scatter_mts sorted.(0) in
+             let scatter_l =
+               Array.init (l_max + 1) (fun l ->
+                 let dense = Array.make (ng * ng) 0.0 in
+                 Array.iter
+                   (fun mt ->
+                     if not (is_fission_mt mt)
+                     then
+                       List.iter
+                         (fun e ->
+                           if e.l = l && e.iz = iz_inf
+                           then (
+                             let dst = Group_idx.to_int_dst e.dst in
+                             let src = Group_idx.to_int_src e.src in
+                             dense.((dst * ng) + src)
+                             <- dense.((dst * ng) + src) +. e.value))
+                         (Hashtbl.find sorted.(0).scatter_by_mt mt))
+                   ref_mts;
+                 if l = 0
+                 then
+                   for src = 0 to ng - 1 do
+                     let mutable off_diag = 0.0 in
+                     for dst = 0 to ng - 1 do
+                       if dst <> src then off_diag <- off_diag +. dense.((dst * ng) + src)
+                     done;
+                     let sig_t = sigma_inf.((0 * ng) + src) in
+                     let sig_a = sigma_inf.((1 * ng) + src) in
+                     let sig_n2n = sigma_inf.((4 * ng) + src) in
+                     let sig_n3n = sigma_inf.((9 * ng) + src) in
+                     dense.((src * ng) + src)
+                     <- sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. off_diag
                    done;
-                   let sig_t = sigma_inf.((0 * ng) + src) in
-                   let sig_a = sigma_inf.((1 * ng) + src) in
-                   let sig_n2n = sigma_inf.((4 * ng) + src) in
-                   let sig_n3n = sigma_inf.((9 * ng) + src) in
-                   dense.((src * ng) + src)
-                   <- sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. !off_diag
+                 let indptr = Array.make (ng + 1) 0 in
+                 let mutable nnz = 0 in
+                 for dst = 0 to ng - 1 do
+                   indptr.(dst) <- nnz;
+                   let row = dst * ng in
+                   for src = 0 to ng - 1 do
+                     let v = dense.(row + src) in
+                     if v <> 0.0 || (l = 0 && dst = src) then nnz <- nnz + 1
+                   done
                  done;
-               let sparse = ref [] in
-               for dst = 0 to ng - 1 do
-                 for src = 0 to ng - 1 do
-                   let v = dense.((dst * ng) + src) in
-                   if v <> 0.0 || (l = 0 && dst = src)
-                   then
-                     sparse
-                     := { dst = Group_idx.of_int_dst dst
-                        ; src = Group_idx.of_int_src src
-                        ; value = v
-                        }
-                        :: !sparse
-                 done
-               done;
-               scatter_l.(l) <- List.rev !sparse
-             done;
+                 indptr.(ng) <- nnz;
+                 let indices = Array.make nnz 0 in
+                 let values = Array.make nnz 0.0 in
+                 let mutable pos = 0 in
+                 for dst = 0 to ng - 1 do
+                   let row = dst * ng in
+                   for src = 0 to ng - 1 do
+                     let v = dense.(row + src) in
+                     if v <> 0.0 || (l = 0 && dst = src)
+                     then (
+                       indices.(pos) <- src;
+                       values.(pos) <- v;
+                       pos <- pos + 1)
+                   done
+                 done;
+                 { n_rows = ng; n_cols = ng; indptr; indices; values })
+             in
              (* 5. Prompt fission spectrum chi_prompt: Prefer MF=6/MT=18 IG=0 spectrum
                 record when present; otherwise reconstruct from flux-weighted MF=6/MT=18
                 fission matrix (CR-A01 / CR-A08), or fallback if fissile. *)
@@ -1202,32 +1230,36 @@ let merge_temp_blocks
                })))
 ;;
 
+let parse_temp_block (cards : Endf_record.card array) (start_i : int)
+  : (gendf_temp_block * int, string) result
+  =
+  parse_temp_block_tape (Endf_record.tape_of_cards cards) start_i
+;;
+
 let parse_string ?(mat_liso = []) ?(warn = prerr_warning) (s : string)
   : (gendf_nuclide list, string) result
   =
-  match Endf_record.read_cards s with
+  match Endf_record.read_tape s with
   | Error _ as e -> e
-  | Ok cards ->
-    let n = Array.length cards in
+  | Ok tape ->
+    let n = Endf_record.tape_length tape in
     let rec collect_blocks i tbl =
       if i >= n
       then Ok tbl
-      else (
-        let c = cards.(i) in
-        if c.mf = 1 && c.mt = 451 && c.mat > 0
-        then (
-          match parse_temp_block cards i with
-          | Error _ as e -> e
-          | Ok (blk, next_i) ->
-            let key = blk.mat in
-            let prev =
-              match Hashtbl.find_opt tbl key with
-              | Some l -> l
-              | None -> []
-            in
-            Hashtbl.replace tbl key (blk :: prev);
-            collect_blocks next_i tbl)
-        else collect_blocks (i + 1) tbl)
+      else if tape.mf.(i) = 1 && tape.mt.(i) = 451 && tape.mat.(i) > 0
+      then (
+        match parse_temp_block_tape tape i with
+        | Error _ as e -> e
+        | Ok (blk, next_i) ->
+          let key = blk.mat in
+          let prev =
+            match Hashtbl.find_opt tbl key with
+            | Some l -> l
+            | None -> []
+          in
+          Hashtbl.replace tbl key (blk :: prev);
+          collect_blocks next_i tbl)
+      else collect_blocks (i + 1) tbl
     in
     (match collect_blocks 0 (Hashtbl.create 16) with
      | Error _ as e -> e

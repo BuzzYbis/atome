@@ -34,6 +34,14 @@ external write_f64_ba
   -> unit
   = "caml_atome_h5_write_f64"
 
+external write_f64_array
+  :  file
+  -> string
+  -> int array
+  -> float array
+  -> unit
+  = "caml_atome_h5_write_f64_array"
+
 external write_u32_ba
   :  file
   -> string
@@ -66,12 +74,7 @@ external write_strings
   -> unit
   = "caml_atome_h5_write_strings"
 
-let write_f64 file path dims arr =
-  let ba = Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout (Array.length arr) in
-  Array.iteri (fun i v -> Bigarray.Array1.set ba i v) arr;
-  write_f64_ba file path dims ba
-;;
-
+let write_f64 file path dims arr = write_f64_array file path dims arr
 let write_f64_scalar file path v = write_f64 file path [| 1 |] [| v |]
 
 let write_u32 file path dims arr =

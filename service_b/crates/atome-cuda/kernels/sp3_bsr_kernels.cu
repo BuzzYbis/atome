@@ -339,7 +339,15 @@ extern "C" __global__ void sp3_pcg_init_scalars_f64(
         scalars[4] = 0.0;
         scalars[5] = 0.0;
         scalars[6] = 0.0;
-        scalars[7] = (rr <= thresh_sq || !dev_is_finite(rz) || rz == 0.0) ? 1.0 : 0.0;
+        if (!dev_is_finite(rr) || !dev_is_finite(rz)) {
+            scalars[7] = -1.0;
+        } else if (rr <= thresh_sq) {
+            scalars[7] = 1.0;
+        } else if (rz == 0.0) {
+            scalars[7] = -1.0;
+        } else {
+            scalars[7] = 0.0;
+        }
     }
 }
 
@@ -432,7 +440,7 @@ extern "C" __global__ void sp3_pcg_finalize_alpha_f64(
             scalars[6] += 1.0;
         } else {
             scalars[4] = 0.0;
-            scalars[7] = 1.0;
+            scalars[7] = -1.0;
         }
     }
 }
@@ -543,9 +551,15 @@ extern "C" __global__ void sp3_pcg_finalize_beta_f64(
         double rz_new = s_rz[0];
         double rz_prev = scalars[1];
         scalars[0] = rr;
-        if (rr <= thresh_sq || !dev_is_finite(rz_new) || rz_prev == 0.0) {
+        if (!dev_is_finite(rr) || !dev_is_finite(rz_new)) {
+            scalars[5] = 0.0;
+            scalars[7] = -1.0;
+        } else if (rr <= thresh_sq) {
             scalars[5] = 0.0;
             scalars[7] = 1.0;
+        } else if (rz_prev == 0.0 || rz_new == 0.0) {
+            scalars[5] = 0.0;
+            scalars[7] = -1.0;
         } else {
             scalars[5] = rz_new / rz_prev;
             scalars[2] = rz_prev;
@@ -903,7 +917,15 @@ __device__ __forceinline__ void sp3_pcg_init_scalars_tol_f64_body(
         scalars[4] = 0.0;
         scalars[5] = 0.0;
         scalars[6] = 0.0;
-        scalars[7] = (bb <= 0.0 || rr <= tsq || !dev_is_finite(rz) || rz == 0.0) ? 1.0 : 0.0;
+        if (!dev_is_finite(bb) || !dev_is_finite(rr) || !dev_is_finite(rz)) {
+            scalars[7] = -1.0;
+        } else if (bb <= 0.0 || rr <= tsq) {
+            scalars[7] = 1.0;
+        } else if (rz == 0.0) {
+            scalars[7] = -1.0;
+        } else {
+            scalars[7] = 0.0;
+        }
     }
 }
 
@@ -952,9 +974,15 @@ extern "C" __global__ void sp3_pcg_finalize_beta_devtol_f64(
         double rz_prev = scalars[1];
         double tsq = scalars[2];
         scalars[0] = rr;
-        if (rr <= tsq || !dev_is_finite(rz_new) || rz_prev == 0.0) {
+        if (!dev_is_finite(rr) || !dev_is_finite(rz_new)) {
+            scalars[5] = 0.0;
+            scalars[7] = -1.0;
+        } else if (rr <= tsq) {
             scalars[5] = 0.0;
             scalars[7] = 1.0;
+        } else if (rz_prev == 0.0 || rz_new == 0.0) {
+            scalars[5] = 0.0;
+            scalars[7] = -1.0;
         } else {
             scalars[5] = rz_new / rz_prev;
             scalars[1] = rz_new;
@@ -1041,7 +1069,7 @@ __device__ __forceinline__ void pcg_spmv_dot_alpha_body(
             scalars[6] += 1.0;
         } else {
             scalars[4] = 0.0;
-            scalars[7] = 1.0;
+            scalars[7] = -1.0;
         }
         *ticket = 0;
     }
@@ -1138,9 +1166,15 @@ __device__ __forceinline__ void pcg_xr_precond_dots_beta_body(
         double rz_prev = scalars[1];
         double tsq = (devtol != 0) ? scalars[2] : thresh_sq;
         scalars[0] = rr;
-        if (rr <= tsq || !dev_is_finite(rz_new) || rz_prev == 0.0) {
+        if (!dev_is_finite(rr) || !dev_is_finite(rz_new)) {
+            scalars[5] = 0.0;
+            scalars[7] = -1.0;
+        } else if (rr <= tsq) {
             scalars[5] = 0.0;
             scalars[7] = 1.0;
+        } else if (rz_prev == 0.0 || rz_new == 0.0) {
+            scalars[5] = 0.0;
+            scalars[7] = -1.0;
         } else {
             scalars[5] = rz_new / rz_prev;
             if (devtol == 0) {

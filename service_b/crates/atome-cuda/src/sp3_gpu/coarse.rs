@@ -48,6 +48,7 @@ pub(crate) struct DeviceCoarseBuffers {
     slots: Vec<CudaSlice<f64>>,
     part: CudaSlice<f64>,
     host_part: Vec<f64>,
+    status: CudaSlice<i32>,
 }
 
 impl DeviceCoarseBuffers {
@@ -92,6 +93,7 @@ impl DeviceCoarseBuffers {
             slots,
             part: f(3 * COARSE_REDUCE_MAX_BLOCKS, "partials")?,
             host_part: vec![0.0_f64; 3 * COARSE_REDUCE_MAX_BLOCKS],
+            status: i(2, "bicgstab status")?,
         })
     }
 
@@ -419,6 +421,87 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
             .map_err(|e| dev_err("slot download", e))?;
         *self.bytes = self.bytes.saturating_add(8 * out.len());
         Ok(())
+    }
+
+    fn bicgstab_fused(
+        &mut self,
+        inv_ks: f64,
+        b_slot: CoarseSlot,
+        x0_slot: CoarseSlot,
+        tol: f64,
+        max_iter: usize,
+    ) -> Result<Option<(bool, usize)>, SolverErr> {
+        use CoarseSlot::{P, PhiT, R, R0, S, T, V, Y, Z};
+        static PERSISTENT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *PERSISTENT_ON.get_or_init(|| {
+            std::env::var("ATOME_GPU_COARSE_PERSISTENT").map_or(true, |v| v.trim() != "0")
+        });
+        if !enabled {
+            return Ok(None);
+        }
+        let b = &mut *self.b;
+        let n = b.n;
+        let nnz = b.nnz;
+        let cap = u32::try_from(COARSE_REDUCE_MAX_BLOCKS)
+            .map_err(|_| SolverErr::InvalidInput("reduction cap exceeds u32".into()))?;
+        let vblocks_u = reduce_launch_grid(n, cap)
+            .ok_or_else(|| SolverErr::InvalidInput("empty reduction cap".into()))?;
+        let n_vblocks = i32::try_from(vblocks_u)
+            .map_err(|_| SolverErr::InvalidInput("n_vblocks exceeds i32".into()))?;
+        let max_iter_i = i32_count(max_iter)
+            .ok_or_else(|| SolverErr::InvalidInput("max_iter exceeds i32".into()))?;
+        let [bs, x0s, phit, rs, r0s, ps, ys, vs, ss, zs, ts] = b
+            .slots
+            .get_disjoint_mut([
+                b_slot.index(),
+                x0_slot.index(),
+                PhiT.index(),
+                R.index(),
+                R0.index(),
+                P.index(),
+                Y.index(),
+                V.index(),
+                S.index(),
+                Z.index(),
+                T.index(),
+            ])
+            .map_err(Self::alias)?;
+        CheckedLaunch::new(
+            self.stream,
+            &self.lib.coarse_bicgstab_1block_f64,
+            "coarse_bicgstab_1block_f64",
+        )?
+        .int(&b.n_i)
+        .int(&n_vblocks)
+        .real(&inv_ks)
+        .real(&tol)
+        .int(&max_iter_i)
+        .src_i32(&b.indptr, n + 1)
+        .src_i32(&b.indices, nnz)
+        .src_f64(&b.values, nnz)
+        .src_f64(&b.diag, n)
+        .src_f64(&b.diag_f, n)
+        .src_f64(bs, n)
+        .src_f64(x0s, n)
+        .dst_f64(phit, n)
+        .dst_f64(rs, n)
+        .dst_f64(r0s, n)
+        .dst_f64(ps, n)
+        .dst_f64(ys, n)
+        .dst_f64(vs, n)
+        .dst_f64(ss, n)
+        .dst_f64(zs, n)
+        .dst_f64(ts, n)
+        .dst_i32(&mut b.status, 2)
+        .launch(1, BLOCK)?;
+        let mut h_status = [0_i32; 2];
+        self.stream
+            .memcpy_dtoh(&b.status, &mut h_status)
+            .map_err(|e| dev_err("bicgstab status download", e))?;
+        *self.bytes = self.bytes.saturating_add(8);
+        let converged = h_status[0] != 0;
+        let iters = usize::try_from(h_status[1].max(0)).unwrap_or(max_iter);
+        Ok(Some((converged, iters)))
     }
 }
 

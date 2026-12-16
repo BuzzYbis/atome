@@ -132,7 +132,7 @@ fn builtin_spx_nuclides() -> Vec<NuclideData> {
         make_m6_2g_nuclide(M6NucSpec {
             zai: 922_380,
             mass: 238.0508,
-            sig_c: [0.065, 0.44],
+            sig_c: [0.065, 0.31],
             sig_f: [0.11, 0.0],
             nu: [2.75, 0.0],
             s0_col0: [4.8, 0.36],
@@ -143,8 +143,8 @@ fn builtin_spx_nuclides() -> Vec<NuclideData> {
         make_m6_2g_nuclide(M6NucSpec {
             zai: 942_390,
             mass: 239.0522,
-            sig_c: [0.055, 0.46],
-            sig_f: [1.80, 1.65],
+            sig_c: [0.055, 0.42],
+            sig_f: [1.90, 1.95],
             nu: [2.98, 2.88],
             s0_col0: [4.4, 0.22],
             s0_col1: [0.0, 6.1],
@@ -743,29 +743,66 @@ pub(crate) fn density_for_spx_region_in_bundle(
     if !bundle_zais.contains(&zai) {
         return 0.0;
     }
+    // Superphénix 1 start-up core atom densities (Garcia et al. 2019 Tables I-II; ATOME-SPEC-01
+    // Table 1.1: pitch 17.90 cm, 271 annular MOX pins r_in=1.00 mm / r_fo=3.57 mm -> f_fuel=0.3604,
+    // f_steel=0.2450, f_na=0.3384; 95% TD MOX -> N_HM,hom = 0.00838 at/b-cm; IC 15.10% Pu+Am,
+    // OC 18.50% Pu+Am; BOL depleted UO2 blankets; 31-pin 90%-enriched B4C SCP/SAC).
     let (u235, u238, pu238, pu239, pu240, pu241, pu242, am241, na_f, steel_f, b10, om_ratio) =
         if reg_idx == lut.ic_mox {
             (
-                0.00003, 0.00734, 0.000_020, 0.00116, 0.00032, 0.00007, 0.000_045, 0.000_014, 0.40,
-                0.22, 0.0, 1.98,
+                0.000_017_8,
+                0.007_097_2,
+                0.000_001_9,
+                0.000_888_0,
+                0.000_304_9,
+                0.000_048_7,
+                0.000_012_7,
+                0.000_008_9,
+                0.3384,
+                0.2450,
+                0.0,
+                1.98,
             )
         } else if reg_idx == lut.oc_mox {
             (
-                0.00003, 0.00697, 0.000_025, 0.00145, 0.00038, 0.00009, 0.000_056, 0.000_018, 0.40,
-                0.22, 0.0, 1.98,
+                0.000_017_1,
+                0.006_812_9,
+                0.000_002_3,
+                0.001_088_1,
+                0.000_373_6,
+                0.000_059_7,
+                0.000_015_5,
+                0.000_010_9,
+                0.3384,
+                0.2450,
+                0.0,
+                1.98,
             )
         } else if reg_idx == lut.rad_blanket || reg_idx == lut.ax_blanket {
             (
-                0.00003, 0.01080, 0.0, 0.00008, 0.00001, 0.0, 0.0, 0.0, 0.34, 0.20, 0.0, 2.00,
+                0.000_027_0,
+                0.010_773_0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.34,
+                0.20,
+                0.0,
+                2.00,
             )
         } else if reg_idx == lut.scp_abs || reg_idx == lut.sac_abs {
             (
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.38, 0.26, 0.0042, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.38, 0.26, 0.0200, 0.0,
             )
+        } else if reg_idx == lut.dimep_dil {
+            // Check `dimep_dil` BEFORE `neutron_guide`: on 10-region bundles without a distinct
+            // `neutron_guide`, `lut.neutron_guide` aliases `lut.dimep_dil` (Part V #1).
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.28, 0.72, 0.0, 0.0)
         } else if reg_idx == lut.neutron_guide {
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 0.45, 0.0, 0.0)
-        } else if reg_idx == lut.dimep_dil {
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.28, 0.72, 0.0, 0.0)
         } else if reg_idx == lut.steel_refl {
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.16, 0.84, 0.0, 0.0)
         } else {
@@ -906,6 +943,25 @@ pub(crate) struct SpxSolveCtx<'a> {
 /// bit patterns of its fuel temperature, sodium temperature and sodium density.
 type SpxXsKey = (usize, u64, u64, u64);
 
+/// Pellet/absorber volume fraction inside each Superphénix homogenized assembly (`toward-m10.md`
+/// Part V #3): scales pellet-referred `Sigma_e` onto homogenized assembly atom densities so
+/// `Sigma_e_hom / N_hom = (f_pellet * Sigma_e_pellet) / (f_pellet * N_pellet) = Sigma_e_pellet / N_pellet`.
+#[must_use]
+pub(crate) fn spx_region_escape_vol_frac(reg_idx: usize, lut: SpxRegionIndices) -> f64 {
+    if reg_idx == lut.ic_mox || reg_idx == lut.oc_mox || reg_idx == lut.ax_blanket {
+        // 271 annular MOX pins (r_in=0.100 cm, r_fo=0.357 cm) / hex_area(17.90 cm)
+        0.360_358
+    } else if reg_idx == lut.rad_blanket {
+        // 91 solid UO2 blanket pins (r_fo=0.718 cm) / hex_area(17.90 cm)
+        0.531_344
+    } else if reg_idx == lut.scp_abs || reg_idx == lut.sac_abs {
+        // 31 B4C absorber pins (r_fo=0.950 cm) / hex_area(17.90 cm)
+        0.316_754
+    } else {
+        1.0
+    }
+}
+
 /// Evaluates the homogenized macroscopic cross sections of one column state.
 ///
 /// When `hom_ce` is `true`, zeroes escape cross sections (`sigma_e = 0`) and forces unit
@@ -937,17 +993,35 @@ fn eval_spx_column_xs_opts(
         };
         temps.push(t);
     }
+    let ng = ctx.bundle.manifest().num_groups;
     if hom_ce {
-        let ng = ctx.bundle.manifest().num_groups;
         let ones = vec![1.0_f64; ng];
         let zeros = vec![0.0_f64; ng];
         provider
             .evaluate_cell_macro_xs_with_escape(reg, zais, &dens, &temps, Some(&ones), Some(&zeros))
             .map_err(|e| format!("eval macro xs (hom_ce): {e:?}"))
     } else {
-        provider
-            .evaluate_cell_macro_xs(reg, zais, &dens, &temps, None)
-            .map_err(|e| format!("eval macro xs: {e:?}"))
+        let f_vol = spx_region_escape_vol_frac(reg, ctx.lut);
+        if (f_vol - 1.0).abs() > 1.0e-12 {
+            let esc = ctx.bundle.escape_xs();
+            let scaled_esc: Vec<f64> = (0..ng)
+                .map(|g| esc.sigma_e_cm_inv[reg * ng + g] * f_vol)
+                .collect();
+            provider
+                .evaluate_cell_macro_xs_with_escape(
+                    reg,
+                    zais,
+                    &dens,
+                    &temps,
+                    None,
+                    Some(&scaled_esc),
+                )
+                .map_err(|e| format!("eval macro xs (scaled escape): {e:?}"))
+        } else {
+            provider
+                .evaluate_cell_macro_xs(reg, zais, &dens, &temps, None)
+                .map_err(|e| format!("eval macro xs: {e:?}"))
+        }
     }
 }
 
@@ -3552,5 +3626,26 @@ mod tests {
         let b10 = density_for_spx_region_in_bundle(lut.scp_abs, lut, 50_100, &full_zais, n_na, 1.0);
         let b11 = density_for_spx_region_in_bundle(lut.scp_abs, lut, 50_110, &full_zais, n_na, 1.0);
         assert!((b11 * 9.0 - b10).abs() < 1.0e-15);
+    }
+
+    #[test]
+    fn spx_density_dimep_wins_when_neutron_guide_aliases_dimep() {
+        let mut lut = test_lut();
+        // 10-region JEFF-3.3 bundle fallback: `neutron_guide` aliases `dimep_dil`.
+        lut.neutron_guide = lut.dimep_dil;
+        let n_na = 0.022_f64;
+        let na_dimep = density_for_spx_region_in_bundle(
+            lut.dimep_dil,
+            lut,
+            110_230,
+            &STARTER_SPX_ZAIS,
+            n_na,
+            1.0,
+        );
+        assert!(
+            (na_dimep - 0.28 * n_na).abs() < 1.0e-15,
+            "DIMEP Na must be 28% (got {})",
+            na_dimep / n_na
+        );
     }
 }

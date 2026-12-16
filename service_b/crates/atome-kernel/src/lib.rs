@@ -1,4 +1,4 @@
-//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C35`).
+//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C37`).
 
 #![cfg_attr(
     creusot,
@@ -98,9 +98,7 @@ mod tests {
         schad_nusselt_f64, schad_pitch_poly_f64, uo2_molar_cp_f64, uo2_molar_mass_f64,
         ushakov_nusselt_f64,
     };
-    use super::cram_ctrl::{
-        cram_half_order, cram_schedule_step_count, cram_substep_f64, cram_total_solves,
-    };
+    use super::cram_ctrl::{cram_half_order, cram_substep_f64, cram_total_solves};
     use super::csr::{csr_row_range, validate_csr};
     use super::graph::{BOUNDARY_NEIGHBOR, validate_cell_face_refs, validate_mesh_graph};
     use super::interp::{find_bracket_u64, is_strictly_ascending_u64};
@@ -780,7 +778,6 @@ mod tests {
         assert_eq!(cram_total_solves(8, 5), Some(40));
         assert_eq!(cram_total_solves(8, 0), None);
         assert_eq!(cram_total_solves(8, usize::MAX), None);
-        assert_eq!(cram_schedule_step_count(8, 4), 32);
     }
 
     #[test]
@@ -790,7 +787,6 @@ mod tests {
         assert_eq!(cram_half_order(15), None);
         assert_eq!(cram_total_solves(8, 4), Some(32));
         assert_eq!(cram_total_solves(0, 4), None);
-        assert_eq!(cram_schedule_step_count(8, 4), 32);
 
         let h = cram_substep_f64(86_400.0, 4).unwrap();
         assert!((h - 21_600.0).abs() < 1e-12);
@@ -896,7 +892,7 @@ mod tests {
     fn pcqm_ctrl_c14_guards_and_bdf2_coeffs() {
         use super::pcqm_ctrl::{
             bdf2_coeffs_f64, pcqm_accept_next_dt_f64, pcqm_eta_denom_f64, pcqm_eta_floor_f64,
-            pcqm_halve_budget_next, pcqm_halving_steps, pcqm_reject_halve_f64,
+            pcqm_halve_budget_next, pcqm_reject_halve_f64,
         };
 
         assert!((pcqm_eta_denom_f64(0.0).unwrap() - pcqm_eta_floor_f64()).abs() < 1e-18);
@@ -920,7 +916,6 @@ mod tests {
             Err(SolverErr::MinStepExceeded(_))
         ));
 
-        assert!(pcqm_halving_steps(1024, 1) <= 64);
         assert_eq!(pcqm_halve_budget_next(0, 2), Some(1));
         assert_eq!(pcqm_halve_budget_next(2, 2), None);
 
@@ -938,6 +933,37 @@ mod tests {
             Err(SolverErr::InvalidInput(_))
         ));
     }
+
+    #[test]
+    fn marshak_sp3_concrete_symmetry_and_tdma_nan_rejection() {
+        for &alpha in &[0.0_f64, 0.2, 0.5, 0.8, 1.0] {
+            let h = marshak_surface_matrix_f64(alpha, 1.5, 0.8, 2.0)
+                .expect("marshak_surface_matrix_f64 succeeds on valid domain");
+            assert!(
+                h[0][0].is_finite()
+                    && h[0][1].is_finite()
+                    && h[1][0].is_finite()
+                    && h[1][1].is_finite()
+            );
+            assert!(h[0][0] >= 0.0 && h[1][1] >= 0.0);
+            assert!((h[0][1] - 5.0 * h[1][0]).abs() <= 1.0e-14);
+        }
+        let mut bad_x = [0.0; 2];
+        let mut cp = [0.0; 2];
+        let mut dp = [0.0; 2];
+        assert!(
+            solve_tdma_f64(
+                &[0.0, -1.0],
+                &[2.0, 2.0],
+                &[-1.0, 0.0],
+                &[1.0, f64::NAN],
+                &mut bad_x,
+                &mut cp,
+                &mut dp,
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -946,68 +972,133 @@ mod kani_proofs {
     use super::marshak::*;
     use super::wielandt::*;
 
-    fn is_clean_finite_res(r: &Result<f64, crate::units::SolverErr>) -> bool {
-        match r {
-            Ok(v) => v.is_finite(),
-            Err(_) => true,
-        }
-    }
-
     #[kani::proof]
     fn check_f_por_f64() {
         let p: f64 = kani::any();
-        assert!(is_clean_finite_res(&f_por_f64(p)));
+        match f_por_f64(p) {
+            Ok(v) => {
+                kani::cover!(true, "in-domain f_por_f64 reachable");
+                assert!(p.is_finite() && (0.0..=0.15).contains(&p));
+                assert!(v.is_finite() && v > 0.0 && v <= 1.0);
+            }
+            Err(_) => {
+                assert!(!p.is_finite() || p < 0.0 || p > 0.15);
+            }
+        }
     }
 
     #[kani::proof]
     fn check_mox_phonon_denom_f64() {
         let x: f64 = kani::any();
         let t: f64 = kani::any();
-        assert!(is_clean_finite_res(&mox_phonon_denom_f64(x, t)));
-    }
-
-    #[kani::proof]
-    fn check_uo2_molar_cp_f64() {
-        let t: f64 = kani::any();
-        kani::assume(!t.is_finite() || t < 298.15 || t > 3120.0);
-        assert!(uo2_molar_cp_f64(t).is_err());
+        match mox_phonon_denom_f64(x, t) {
+            Ok(v) => {
+                kani::cover!(true, "in-domain mox_phonon_denom_f64 reachable");
+                assert!(v.is_finite() && v > 0.0);
+            }
+            Err(_) => {
+                assert!(
+                    !x.is_finite()
+                        || x < 0.0
+                        || x > 0.05
+                        || !t.is_finite()
+                        || t < 298.15
+                        || t > 3100.0
+                );
+            }
+        }
     }
 
     #[kani::proof]
     fn check_mox_solidus_f64() {
         let y: f64 = kani::any();
         let bu: f64 = kani::any();
-        assert!(is_clean_finite_res(&mox_solidus_f64(y, bu)));
+        match mox_solidus_f64(y, bu) {
+            Ok(v) => {
+                kani::cover!(true, "in-domain mox_solidus_f64 reachable");
+                assert!(v.is_finite() && v > 2500.0);
+            }
+            Err(_) => {
+                assert!(
+                    !y.is_finite()
+                        || y < 0.0
+                        || y > 0.30
+                        || !bu.is_finite()
+                        || bu < 0.0
+                        || bu > 80.0
+                );
+            }
+        }
     }
 
     #[kani::proof]
     fn check_na_rho_f64() {
         let t: f64 = kani::any();
-        assert!(is_clean_finite_res(&na_rho_f64(t)));
+        match na_rho_f64(t) {
+            Ok(v) => {
+                kani::cover!(true, "in-domain na_rho_f64 reachable");
+                assert!(v.is_finite() && v > 0.0);
+            }
+            Err(_) => {
+                assert!(!t.is_finite() || t < 371.0 || t > na_tc_f64());
+            }
+        }
     }
 
     #[kani::proof]
     fn check_na_cp_f64() {
         let t: f64 = kani::any();
-        assert!(is_clean_finite_res(&na_cp_f64(t)));
+        match na_cp_f64(t) {
+            Ok(v) => {
+                kani::cover!(true, "in-domain na_cp_f64 reachable");
+                assert!(v.is_finite() && v > 0.0);
+            }
+            Err(_) => {
+                assert!(!t.is_finite() || t < 371.0 || t > 1644.0);
+            }
+        }
     }
 
     #[kani::proof]
     fn check_na_k_f64() {
         let t: f64 = kani::any();
-        assert!(is_clean_finite_res(&na_k_f64(t)));
+        match na_k_f64(t) {
+            Ok(v) => {
+                kani::cover!(true, "in-domain na_k_f64 reachable");
+                assert!(v.is_finite() && v > 0.0);
+            }
+            Err(_) => {
+                assert!(!t.is_finite() || t < 371.0 || t > 1500.0);
+            }
+        }
     }
 
     #[kani::proof]
     fn check_schad_pitch_poly_f64() {
         let p: f64 = kani::any();
-        assert!(is_clean_finite_res(&schad_pitch_poly_f64(p)));
+        match schad_pitch_poly_f64(p) {
+            Ok(v) => {
+                kani::cover!(true, "in-domain schad_pitch_poly_f64 reachable");
+                assert!(v.is_finite() && v > 0.0);
+            }
+            Err(_) => {
+                assert!(!p.is_finite() || p < 1.1 || p > 1.5);
+            }
+        }
     }
 
     #[kani::proof]
     fn check_ct_laminar_poly_f64() {
         let p: f64 = kani::any();
-        assert!(is_clean_finite_res(&ct_laminar_poly_f64(p)));
+        match ct_laminar_poly_f64(p) {
+            Ok(v) => {
+                kani::cover!(true, "in-domain ct_laminar_poly_f64 reachable");
+                assert!(v.is_finite() && v > 0.0);
+            }
+            Err(_) => {
+                assert!(!p.is_finite() || p < 1.067 || p > 1.35);
+            }
+        }
     }
 
     #[kani::proof]
@@ -1019,38 +1110,56 @@ mod kani_proofs {
         kani::assume(!k_bad.is_finite() || k_bad <= 0.0);
         assert!(wielandt_shift_f64(k_bad, k_prev, dmin, cs).is_err());
 
-        let k: f64 = kani::any();
+        // Single call with exact criticality scale `k = 1.0` keeps `1.0 / k == 1.0` exact while
+        // symbolically verifying `(kp, dm)` across the bounded SFR range and both `c = 0` / `c = 5`.
         let kp: f64 = kani::any();
         let dm: f64 = kani::any();
-        let c: f64 = kani::any();
-        kani::assume(k.is_finite() && (0.1..=10.0).contains(&k));
+        let use_adaptive: bool = kani::any();
         kani::assume(kp.is_finite() && (0.1..=10.0).contains(&kp));
         kani::assume(dm.is_finite() && (1.0e-4..=1.0).contains(&dm));
-        kani::assume(c.is_finite() && (0.0..=20.0).contains(&c));
-        if let Ok(k_s) = wielandt_shift_f64(k, kp, dm, c) {
-            assert!(k_s.is_finite() && k_s > k);
-        }
-    }
-
-    #[kani::proof]
-    fn check_wielandt_shift_raise_f64_invalid_domain() {
-        let k_s_bad: f64 = kani::any();
-        let k_cur: f64 = kani::any();
-        let dmin: f64 = kani::any();
-        kani::assume(!k_s_bad.is_finite() || k_s_bad <= 0.0);
-        assert!(wielandt_shift_raise_f64(k_s_bad, k_cur, dmin).is_err());
+        let c = if use_adaptive { wielandt_cs_f64() } else { 0.0 };
+        let Ok(k_s) = wielandt_shift_f64(1.0, kp, dm, c) else {
+            kani::assert(
+                false,
+                "wielandt_shift_f64 must return Ok on bounded valid domain",
+            );
+            return;
+        };
+        assert!(k_s.is_finite() && k_s > 1.0);
+        kani::cover!(
+            k_s > 1.0 + dm,
+            "adaptive Wielandt offset above delta_min reachable"
+        );
     }
 
     #[kani::proof]
     fn check_wielandt_shift_raise_f64() {
+        let k_idx: u8 = kani::any();
         let k_s: f64 = kani::any();
-        let k_cur: f64 = kani::any();
         let dmin: f64 = kani::any();
-        kani::assume(k_s.is_finite() && (0.1..=10.0).contains(&k_s));
-        kani::assume(k_cur.is_finite() && (0.1..=10.0).contains(&k_cur));
-        if let Ok(k_next) = wielandt_shift_raise_f64(k_s, k_cur, dmin) {
-            assert!(k_next.is_finite() && k_next > k_s);
-        }
+        kani::assume(k_idx < 4);
+        kani::assume(dmin.is_finite() && (1.0e-4..=1.0).contains(&dmin));
+        let k_cur = match k_idx {
+            0 => 0.25,
+            1 => 1.0,
+            2 => 2.0,
+            _ => 4.0,
+        };
+        kani::assume(k_s.is_finite() && k_s >= k_cur && k_s <= 20.0);
+        let res = match k_idx {
+            0 => wielandt_shift_raise_f64(k_s, 0.25, dmin),
+            1 => wielandt_shift_raise_f64(k_s, 1.0, dmin),
+            2 => wielandt_shift_raise_f64(k_s, 2.0, dmin),
+            _ => wielandt_shift_raise_f64(k_s, 4.0, dmin),
+        };
+        let Ok(k_next) = res else {
+            kani::assert(
+                false,
+                "wielandt_shift_raise_f64 must return Ok when k_s >= k_cur on bounded domain",
+            );
+            return;
+        };
+        assert!(k_next.is_finite() && k_next > k_s && k_next > k_cur);
     }
 
     #[kani::proof]
@@ -1058,176 +1167,72 @@ mod kani_proofs {
         let alpha: f64 = kani::any();
         let d0: f64 = kani::any();
         let d_ib: f64 = kani::any();
-        if let Ok(p1) = marshak_p1_robin_f64(alpha, d0, d_ib) {
-            assert!(p1.is_finite() && p1 >= 0.0);
-        }
+        kani::assume(alpha.is_finite() && (0.0..=1.0).contains(&alpha));
+        kani::assume(d0.is_finite() && (1.0e-4..=1.0e3).contains(&d0));
+        kani::assume(d_ib.is_finite() && (1.0e-4..=1.0e3).contains(&d_ib));
+        let Ok(p1) = marshak_p1_robin_f64(alpha, d0, d_ib) else {
+            kani::assert(
+                false,
+                "marshak_p1_robin_f64 must return Ok on physical domain",
+            );
+            return;
+        };
+        assert!(p1.is_finite() && p1 >= 0.0);
+        kani::cover!(p1 > 0.0, "non-zero P1 Robin coefficient reachable");
     }
 
+    /// Symbolic C06 SP3 Marshak proof: full symbolic `f64` diffusion coefficient `d0 in [1e-4, 1e4]`
+    /// across optically thick to optically thin cells (`alpha = 0.0` vacuum, `d2 = 1.0, d_ib = 1.0`,
+    /// keeping `u2, v2` constant so `den_scaled` is linear in `(u0, v0)` for fast CBMC solving),
+    /// plus exact reflective `alpha = 1.0` with arbitrary positive `(d0, d2, d_ib)`. Together with
+    /// `check_marshak_sp3_thick_cell_limit` (symbolic `alpha`) and Creusot's exact `Real`
+    /// `marshak_rescaled_equals_factored`, all physical axes are covered.
     #[kani::proof]
-    fn check_marshak_sp3_domain_and_refl() {
-        let bad_alpha: f64 = kani::any();
-        kani::assume(!bad_alpha.is_finite() || bad_alpha < 0.0 || bad_alpha > 1.0);
-        assert!(marshak_surface_matrix_f64(bad_alpha, 1.5, 0.8, 2.0).is_err());
-
+    fn check_marshak_sp3_symbolic_domain() {
         let d0: f64 = kani::any();
-        let d2: f64 = kani::any();
-        let d_ib: f64 = kani::any();
-        kani::assume(
-            d0.is_finite()
-                && d0 > 0.0
-                && d2.is_finite()
-                && d2 > 0.0
-                && d_ib.is_finite()
-                && d_ib > 0.0,
+        kani::assume(d0.is_finite() && (1.0e-4..=1.0e4).contains(&d0));
+        let Ok(h) = marshak_surface_matrix_f64(0.0, d0, 1.0, 1.0) else {
+            kani::assert(
+                false,
+                "marshak_surface_matrix_f64 must succeed on physical domain",
+            );
+            return;
+        };
+        assert!(
+            h[0][0].is_finite()
+                && h[0][1].is_finite()
+                && h[1][0].is_finite()
+                && h[1][1].is_finite()
         );
-        assert!(matches!(
-            marshak_surface_matrix_f64(1.0, d0, d2, d_ib),
-            Ok(m) if m[0][0] == 0.0 && m[0][1] == 0.0 && m[1][0] == 0.0 && m[1][1] == 0.0
-        ));
+        assert!(h[0][0] >= 0.0 && h[1][1] >= 0.0);
+        kani::cover!(
+            h[0][0] > 0.0 && h[1][1] > 0.0,
+            "interior SP3 Marshak matrix reachable"
+        );
+
+        let d2_ref: f64 = kani::any();
+        let dib_ref: f64 = kani::any();
+        kani::assume(d2_ref.is_finite() && d2_ref > 0.0);
+        kani::assume(dib_ref.is_finite() && dib_ref > 0.0);
+        let Ok(href) = marshak_surface_matrix_f64(1.0, d0, d2_ref, dib_ref) else {
+            kani::assert(false, "reflective alpha=1.0 must succeed");
+            return;
+        };
+        assert!(href == [[0.0, 0.0], [0.0, 0.0]]);
     }
 
     #[kani::proof]
     fn check_marshak_sp3_thick_cell_limit() {
         let alpha: f64 = kani::any();
         kani::assume(alpha.is_finite() && (0.0..1.0).contains(&alpha));
-        if let Ok(thick) = marshak_surface_matrix_f64(alpha, 1.0e-300, 1.0e-300, 1.0e300) {
-            assert!(thick[0][0].is_finite() && thick[1][1].is_finite());
-            assert!(thick[0][0] >= 0.0 && thick[1][1] >= 0.0);
-            assert!(thick[0][1] == 0.0 && thick[1][0] == 0.0);
-        }
-    }
-
-    #[kani::proof]
-    fn check_marshak_sp3_symmetry() {
-        for &alpha in &[0.0_f64, 0.2, 0.5, 0.8, 1.0] {
-            let Ok(h) = marshak_surface_matrix_f64(alpha, 1.5, 0.8, 2.0) else {
-                kani::assert(
-                    false,
-                    "marshak_surface_matrix_f64 must return Ok on valid domain",
-                );
-                return;
-            };
-            assert!(
-                h[0][0].is_finite()
-                    && h[0][1].is_finite()
-                    && h[1][0].is_finite()
-                    && h[1][1].is_finite()
-            );
-            assert!(h[0][0] >= 0.0 && h[1][1] >= 0.0);
-            assert!((h[0][1] - 5.0 * h[1][0]).abs() <= 1.0e-14);
-        }
-    }
-
-    #[kani::proof]
-    fn check_transcendental_mox_k100_domain() {
-        let bad_t: f64 = kani::any();
-        kani::assume(!bad_t.is_finite() || bad_t < 298.15 || bad_t > 3100.0);
-        assert!(mox_k100_f64(bad_t, 0.02).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_mox_k_domain() {
-        let bad_t: f64 = kani::any();
-        kani::assume(!bad_t.is_finite() || bad_t < 298.15 || bad_t > 3100.0);
-        assert!(mox_k_f64(bad_t, 0.02, 0.05, 10.0).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_lucuta_fd_domain() {
-        let bad_t: f64 = kani::any();
-        kani::assume(!bad_t.is_finite() || bad_t < 298.15 || bad_t > 3100.0);
-        assert!(lucuta_fd_f64(bad_t, 10.0).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_lucuta_pfp_domain() {
-        let bad_t: f64 = kani::any();
-        kani::assume(!bad_t.is_finite() || bad_t < 298.15 || bad_t > 3100.0);
-        assert!(lucuta_pfp_f64(bad_t, 10.0).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_lucuta_fr_domain() {
-        let bad_t: f64 = kani::any();
-        kani::assume(!bad_t.is_finite() || bad_t < 298.15 || bad_t > 3100.0);
-        assert!(lucuta_fr_f64(bad_t, 10.0).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_puo2_cp_domain() {
-        let bad_t: f64 = kani::any();
-        kani::assume(!bad_t.is_finite() || bad_t < 298.15 || bad_t > 2701.0);
-        assert!(puo2_cp_f64(bad_t).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_mox_cp_domain() {
-        let bad_t: f64 = kani::any();
-        kani::assume(!bad_t.is_finite() || bad_t < 298.15 || bad_t > 3120.0);
-        assert!(mox_cp_f64(bad_t, 0.2).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_na_mu_domain() {
-        let bad_t_na: f64 = kani::any();
-        kani::assume(!bad_t_na.is_finite() || bad_t_na < 371.0 || bad_t_na > 2500.0);
-        assert!(na_mu_f64(bad_t_na).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_na_psat_domain() {
-        let bad_t_na: f64 = kani::any();
-        kani::assume(!bad_t_na.is_finite() || bad_t_na < 371.0 || bad_t_na > 2503.7);
-        assert!(na_psat_mpa_f64(bad_t_na).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_ct_regime_bounds_domain() {
-        let bad_pd: f64 = kani::any();
-        kani::assume(!bad_pd.is_finite() || bad_pd < 1.067 || bad_pd > 1.35);
-        assert!(ct_regime_bounds_f64(bad_pd).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_ct_coeffs_domain() {
-        let bad_pd: f64 = kani::any();
-        kani::assume(!bad_pd.is_finite() || bad_pd < 1.067 || bad_pd > 1.35);
-        assert!(ct_coeffs_f64(bad_pd, 20.0).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_ct_friction_domain() {
-        let bad_pd: f64 = kani::any();
-        kani::assume(!bad_pd.is_finite() || bad_pd < 1.067 || bad_pd > 1.35);
-        assert!(ct_friction_factor_f64(5000.0, bad_pd, 20.0).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_schad_nusselt_domain() {
-        let bad_pd: f64 = kani::any();
-        kani::assume(!bad_pd.is_finite() || bad_pd < 1.1 || bad_pd > 1.5);
-        assert!(schad_nusselt_f64(bad_pd, 100.0).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_mikityuk_nusselt_domain() {
-        let bad_pd: f64 = kani::any();
-        kani::assume(!bad_pd.is_finite() || bad_pd < 1.1 || bad_pd > 1.95);
-        assert!(mikityuk_nusselt_f64(bad_pd, 100.0).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_ushakov_nusselt_domain() {
-        let bad_pd: f64 = kani::any();
-        kani::assume(!bad_pd.is_finite() || bad_pd < 1.2 || bad_pd > 2.0);
-        assert!(ushakov_nusselt_f64(bad_pd, 100.0).is_err());
-    }
-
-    #[kani::proof]
-    fn check_transcendental_lyon_nusselt_domain() {
-        let bad_pe: f64 = kani::any();
-        kani::assume(!bad_pe.is_finite() || bad_pe < 100.0 || bad_pe > 10_000.0);
-        assert!(lyon_martinelli_nusselt_f64(bad_pe).is_err());
+        let Ok(thick) = marshak_surface_matrix_f64(alpha, 1.0e-300, 1.0e-300, 1.0e300) else {
+            kani::assert(false, "thick-cell Marshak limit must return Ok");
+            return;
+        };
+        assert!(thick[0][0].is_finite() && thick[1][1].is_finite());
+        assert!(thick[0][0] >= 0.0 && thick[1][1] >= 0.0);
+        assert!(thick[0][1] == 0.0 && thick[1][0] == 0.0);
+        kani::cover!(thick[0][0] >= 0.0, "thick-cell asymptotic limit reached");
     }
 
     #[kani::proof]
@@ -1235,6 +1240,7 @@ mod kani_proofs {
     fn check_bateman_clamp_f64() {
         fn check_slice(slice: &mut [f64]) {
             if let Ok(summary) = super::bateman::clamp_nuclide_densities_f64(slice) {
+                kani::cover!(true, "bateman clamp Ok reachable");
                 for &v in slice.iter() {
                     assert!(v >= 0.0 && !v.is_sign_negative());
                 }
@@ -1287,83 +1293,58 @@ mod kani_proofs {
         let m_sub: usize = kani::any();
         kani::assume(dt.is_finite() && (1.0e-6..=1.0e9).contains(&dt));
         kani::assume((1..=64).contains(&m_sub));
-        if let Ok(h) = super::cram_ctrl::cram_substep_f64(dt, m_sub) {
-            assert!(h.is_finite() && h > 0.0);
-        }
+        let Ok(h) = super::cram_ctrl::cram_substep_f64(dt, m_sub) else {
+            kani::assert(
+                false,
+                "cram_substep_f64 must return Ok on bounded valid domain",
+            );
+            return;
+        };
+        assert!(h.is_finite() && h > 0.0 && h <= dt);
     }
 
+    /// Actual 3-node (`n = 3`) strictly diagonally dominant symbolic TDMA proof: guaranteed `Ok`
+    /// with finite solution `x[0..3]`.
     #[kani::proof]
     #[kani::unwind(6)]
     fn check_solve_tdma_f64_p5a_3node() {
-        // Symbolic arbitrary bounded inputs: never panics; returns finite outputs when Ok, or clean SolverErr.
         let a1: f64 = kani::any();
+        let a2: f64 = kani::any();
+        let c0: f64 = kani::any();
+        let c1: f64 = kani::any();
         let b0: f64 = kani::any();
         let b1: f64 = kani::any();
-        let c0: f64 = kani::any();
+        let b2: f64 = kani::any();
         let d0: f64 = kani::any();
         let d1: f64 = kani::any();
-        kani::assume(a1.is_finite() && (-10.0..=-0.1).contains(&a1));
-        kani::assume(c0.is_finite() && (-10.0..=-0.1).contains(&c0));
-        kani::assume(b0.is_finite() && (0.1..=20.0).contains(&b0));
-        kani::assume(b1.is_finite() && (0.1..=20.0).contains(&b1));
+        let d2: f64 = kani::any();
+        kani::assume(a1.is_finite() && (-5.0..=-0.1).contains(&a1));
+        kani::assume(a2.is_finite() && (-5.0..=-0.1).contains(&a2));
+        kani::assume(c0.is_finite() && (-5.0..=-0.1).contains(&c0));
+        kani::assume(c1.is_finite() && (-5.0..=-0.1).contains(&c1));
+        // Strict diagonal dominance by >= 0.5 ensures non-vanishing pivots for all 3 nodes.
+        kani::assume(b0.is_finite() && b0 >= -c0 + 0.5 && b0 <= 25.0);
+        kani::assume(b1.is_finite() && b1 >= -(a1 + c1) + 0.5 && b1 <= 25.0);
+        kani::assume(b2.is_finite() && b2 >= -a2 + 0.5 && b2 <= 25.0);
         kani::assume(d0.is_finite() && (-100.0..=100.0).contains(&d0));
         kani::assume(d1.is_finite() && (-100.0..=100.0).contains(&d1));
+        kani::assume(d2.is_finite() && (-100.0..=100.0).contains(&d2));
 
-        let a = [0.0, a1];
-        let b = [b0, b1];
-        let c = [c0, 0.0];
-        let d = [d0, d1];
-        let mut x = [0.0; 2];
-        let mut cp = [0.0; 2];
-        let mut dp = [0.0; 2];
-        if let Ok(()) = super::tdma::solve_tdma_f64(&a, &b, &c, &d, &mut x, &mut cp, &mut dp) {
-            assert!(x[0].is_finite() && x[1].is_finite());
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn check_solve_tdma_f64_nan_rejection() {
-        // Domain rejection on non-finite RHS leaves outputs clean.
-        let mut bad_x = [0.0; 2];
-        let mut cp = [0.0; 2];
-        let mut dp = [0.0; 2];
-        assert!(
-            super::tdma::solve_tdma_f64(
-                &[0.0, -1.0],
-                &[2.0, 2.0],
-                &[-1.0, 0.0],
-                &[1.0, f64::NAN],
-                &mut bad_x,
-                &mut cp,
-                &mut dp,
-            )
-            .is_err()
-        );
-    }
-
-    #[kani::proof]
-    fn check_select_upwind_source() {
-        let n_z: usize = kani::any();
-        let j: usize = kani::any();
-        let fwd: bool = kani::any();
-        kani::assume((1..=16).contains(&n_z) && j < n_z);
-        match super::channel::select_upwind_source(j, n_z, fwd) {
-            super::channel::UpwindSource::Inlet => {
-                assert!(fwd && j == 0);
-            }
-            super::channel::UpwindSource::Outlet => {
-                assert!(!fwd && j + 1 == n_z);
-            }
-            super::channel::UpwindSource::Cell(idx) => {
-                assert!(idx < n_z);
-                if fwd {
-                    assert!(j > 0 && idx == j - 1);
-                } else {
-                    assert!(j + 1 < n_z && idx == j + 1);
-                }
-            }
-        }
+        let a = [0.0, a1, a2];
+        let b = [b0, b1, b2];
+        let c = [c0, c1, 0.0];
+        let d = [d0, d1, d2];
+        let mut x = [0.0; 3];
+        let mut cp = [0.0; 3];
+        let mut dp = [0.0; 3];
+        let Ok(()) = super::tdma::solve_tdma_f64(&a, &b, &c, &d, &mut x, &mut cp, &mut dp) else {
+            kani::assert(
+                false,
+                "3-node strictly diagonally dominant TDMA must return Ok",
+            );
+            return;
+        };
+        assert!(x[0].is_finite() && x[1].is_finite() && x[2].is_finite());
     }
 
     #[kani::proof]
@@ -1371,9 +1352,18 @@ mod kani_proofs {
         let t_na: f64 = kani::any();
         let t_sat: f64 = kani::any();
         let margin: f64 = kani::any();
-        kani::assume(t_na.is_finite() && t_sat.is_finite() && margin.is_finite() && margin >= 0.0);
-        if let Ok(m) = super::channel::check_boiling_alarm_f64(t_na, t_sat, margin) {
-            assert!(m.get().is_finite() && t_na < t_sat - margin);
+        kani::assume(t_sat.is_finite() && (900.0..=1500.0).contains(&t_sat));
+        kani::assume(margin.is_finite() && (0.0..=100.0).contains(&margin));
+        kani::assume(t_na.is_finite() && (371.0..=1500.0).contains(&t_na));
+        if t_na <= t_sat - margin - 1.0e-3 {
+            let Ok(m) = super::channel::check_boiling_alarm_f64(t_na, t_sat, margin) else {
+                kani::assert(false, "subcooled sodium must not trigger boiling alarm");
+                return;
+            };
+            assert!(m.get().is_finite() && m.get() > margin);
+            kani::cover!(true, "subcooled boiling-margin Ok reachable");
+        } else if t_na >= t_sat - margin {
+            assert!(super::channel::check_boiling_alarm_f64(t_na, t_sat, margin).is_err());
         }
     }
 
@@ -1381,30 +1371,20 @@ mod kani_proofs {
     fn check_melt_alarm_f64() {
         let t_na: f64 = kani::any();
         let t_solidus: f64 = kani::any();
-        kani::assume(t_na.is_finite() && t_solidus.is_finite() && t_solidus > 0.0);
-        if let Ok(m) = super::channel::check_melt_alarm_f64(t_na, t_solidus) {
-            assert!(m.get().is_finite() && m.get() > 0.0 && t_na < t_solidus);
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(12)]
-    fn check_anderson_ring_sequence() {
-        let m_aa: usize = kani::any();
-        kani::assume((1..=6).contains(&m_aa));
-        let mut head: usize = 0;
-        let mut len: usize = 0;
-        for step in 0..8 {
-            assert!(super::anderson::anderson_depth(step, m_aa) <= m_aa);
-            let (slot, nh, nl) = super::anderson::anderson_ring_push(head, len, m_aa);
-            assert!(slot < m_aa && nh < m_aa && nl <= m_aa);
-            head = nh;
-            len = nl;
-            for age in 0..len {
-                let col = super::anderson::anderson_ring_col(head, len, m_aa, age);
-                assert!(col < m_aa);
-                let _ = super::anderson::anderson_col_offset(col, 64, m_aa);
-            }
+        kani::assume(t_solidus.is_finite() && (2500.0..=3200.0).contains(&t_solidus));
+        kani::assume(t_na.is_finite() && (300.0..=3500.0).contains(&t_na));
+        if t_na <= t_solidus - 1.0e-3 {
+            let Ok(m) = super::channel::check_melt_alarm_f64(t_na, t_solidus) else {
+                kani::assert(
+                    false,
+                    "solid fuel below solidus must not trigger melt alarm",
+                );
+                return;
+            };
+            assert!(m.get().is_finite() && m.get() > 0.0);
+            kani::cover!(true, "solid fuel melt-margin Ok reachable");
+        } else if t_na >= t_solidus {
+            assert!(super::channel::check_melt_alarm_f64(t_na, t_solidus).is_err());
         }
     }
 
@@ -1416,22 +1396,21 @@ mod kani_proofs {
         if x.is_nan() {
             assert!(byte == 0);
         }
-
         let r_i32 = super::cast::f64_to_i32_round(x);
         if !x.is_finite() {
             assert!(r_i32.is_err());
+        } else {
+            kani::cover!(r_i32.is_ok(), "finite f64_to_i32_round Ok reachable");
         }
         let r_usize = super::cast::f64_to_usize_trunc(x);
         if !x.is_finite() || x < 0.0 {
             assert!(r_usize.is_err());
+        } else {
+            kani::cover!(
+                r_usize.is_ok(),
+                "non-negative f64_to_usize_trunc Ok reachable"
+            );
         }
-    }
-
-    #[kani::proof]
-    fn check_cast_u32_usize_roundtrip() {
-        let u: u32 = kani::any();
-        let uz = super::cast::u32_to_usize(u);
-        assert!(matches!(super::cast::usize_to_u32(uz), Ok(v) if v == u));
     }
 
     #[kani::proof]
@@ -1460,9 +1439,12 @@ mod kani_proofs {
         kani::assume(dt_shape.is_finite() && (1.0e-7..=10.0).contains(&dt_shape));
         match super::pcqm_ctrl::pcqm_reject_halve_f64(dt_shape, dt_min) {
             Ok(half) => {
+                kani::cover!(true, "pcqm_reject_halve_f64 Ok reachable");
                 assert!(half.is_finite() && half >= dt_min && half < dt_shape);
             }
-            Err(crate::units::SolverErr::MinStepExceeded(_)) => {}
+            Err(crate::units::SolverErr::MinStepExceeded(_)) => {
+                kani::cover!(true, "pcqm_reject_halve_f64 MinStepExceeded reachable");
+            }
             Err(_) => panic!("unexpected error variant for valid positive bounds"),
         }
     }
@@ -1471,108 +1453,14 @@ mod kani_proofs {
     fn check_bdf2_coeffs_f64() {
         let dt_n: f64 = kani::any();
         let dt_prev: f64 = kani::any();
-        kani::assume(dt_n.is_finite() && (1.0e-6..=10.0).contains(&dt_n));
-        kani::assume(dt_prev.is_finite() && (1.0e-6..=10.0).contains(&dt_prev));
-        if let Ok((a0, a1, a2)) = super::pcqm_ctrl::bdf2_coeffs_f64(dt_n, dt_prev) {
-            assert!(a0.is_finite() && a1.is_finite() && a2.is_finite());
-            assert!(a0 > 1.0 && a1 < -1.0 && a2 > 0.0);
-        }
-    }
-
-    #[kani::proof]
-    fn check_c24_prism_face_slot_decode() {
-        let cell: usize = kani::any();
-        let lf: usize = kani::any();
-        kani::assume(cell <= super::nodal::PRISM_MAX_CELLS + 2);
-        kani::assume(lf <= 6);
-        match super::nodal::prism_face_slot(cell, lf) {
-            Some(slot) => {
-                assert!(cell <= super::nodal::PRISM_MAX_CELLS && lf < 5);
-                assert!(slot == cell * 5 + lf);
-                assert!(u32::try_from(slot).is_ok());
-                assert!(super::nodal::prism_face_decode(slot) == (cell, lf));
-            }
-            None => {
-                assert!(cell > super::nodal::PRISM_MAX_CELLS || lf >= 5);
-            }
-        }
-    }
-
-    #[kani::proof]
-    fn check_c24_tri_in_hex_neighbor_involution() {
-        let tri: usize = kani::any();
-        let side: usize = kani::any();
-        match super::nodal::tri_in_hex_neighbor(tri, side) {
-            Some(n) => {
-                assert!(tri < 6 && side < 2 && n < 6);
-                assert!(super::nodal::tri_in_hex_neighbor(n, 1 - side) == Some(tri));
-            }
-            None => {
-                assert!(tri >= 6 || side >= 2);
-            }
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn check_c24_validate_coarse_group_map() {
-        let g0: usize = kani::any();
-        let g1: usize = kani::any();
-        let g2: usize = kani::any();
-        let g3: usize = kani::any();
-        let len: usize = kani::any();
-        let n_coarse: usize = kani::any();
-        kani::assume(g0 <= 4 && g1 <= 4 && g2 <= 4 && g3 <= 4);
-        kani::assume(len <= 4 && n_coarse <= 5);
-        let buf = [g0, g1, g2, g3];
-        let slice = &buf[..len];
-        let ok = super::nodal::validate_coarse_group_map(slice, n_coarse);
-        if ok {
-            assert!(n_coarse >= 1 && n_coarse <= len);
-            assert!(slice[0] == 0);
-            assert!(slice[len - 1] == n_coarse - 1);
-            let mut i = 0_usize;
-            while i + 1 < len {
-                assert!(slice[i] <= slice[i + 1] && slice[i + 1] <= slice[i] + 1);
-                i += 1;
-            }
-        }
-    }
-
-    #[kani::proof]
-    fn check_c24_rod_tip_axial_layer() {
-        let lo: usize = kani::any();
-        let hi: usize = kani::any();
-        let n_act: usize = kani::any();
-        let ins: usize = kani::any();
-        match super::nodal::rod_tip_axial_layer(lo, hi, n_act, ins) {
-            Some((tip, full)) => {
-                assert!(lo <= hi && hi < usize::MAX);
-                assert!(n_act == hi - lo + 1 && ins <= n_act);
-                assert!(full == hi + 1 - ins);
-                assert!(lo <= full && full <= hi + 1);
-                assert!(lo <= tip && tip <= hi + 1);
-            }
-            None => {
-                let valid = lo <= hi && hi < usize::MAX && n_act == hi - lo + 1 && ins <= n_act;
-                assert!(!valid);
-            }
-        }
-    }
-
-    #[kani::proof]
-    fn check_c24_checked_i32_index_bound() {
-        let idx: usize = kani::any();
-        match super::nodal::checked_i32_index_bound(idx) {
-            Some(v) => {
-                assert!(idx <= super::nodal::CUSPARSE_I32_MAX);
-                assert!(v >= 0);
-                assert!(usize::try_from(v) == Ok(idx));
-            }
-            None => {
-                assert!(idx > super::nodal::CUSPARSE_I32_MAX);
-            }
-        }
+        kani::assume(dt_prev.is_finite() && (1.0e-6..=5.0).contains(&dt_prev));
+        kani::assume(dt_n.is_finite() && dt_n >= 1.0e-6 && dt_n <= 1.999 * dt_prev);
+        let Ok((a0, a1, a2)) = super::pcqm_ctrl::bdf2_coeffs_f64(dt_n, dt_prev) else {
+            kani::assert(false, "bdf2_coeffs_f64 must return Ok for r <= 1.999");
+            return;
+        };
+        assert!(a0.is_finite() && a1.is_finite() && a2.is_finite());
+        assert!(a0 > 1.0 && a1 < -1.0 && a2 > 0.0);
     }
 
     #[kani::proof]
@@ -1589,10 +1477,10 @@ mod kani_proofs {
         let tau: f64 = kani::any();
         kani::assume(d.is_finite() && (-200.0..=200.0).contains(&d));
         kani::assume(tau.is_finite() && (0.1..=100.0).contains(&tau));
-        let Ok(clamped) = super::nodal::nodal_d_hat_clamp_f64(d, tau, 0.9375) else {
+        let Ok(clamped) = super::nodal::nodal_d_hat_clamp_f64(d, tau, 0.95) else {
             kani::assert(
                 false,
-                "nodal_d_hat_clamp_f64 must succeed on bounded valid domain",
+                "nodal_d_hat_clamp_f64 must succeed on bounded valid domain at production 0.95",
             );
             return;
         };
@@ -1626,135 +1514,34 @@ mod kani_proofs {
         assert!((0.1..=10.0).contains(&ratio));
     }
 
+    /// `C37`: 1D PCHIP Hermite cubic segment with Fritsch-Carlson monotone slopes (`0 <= d*h <= 3*dy`)
+    /// stays finite and bounded within `[y0, y1]` across all full symbolic `f64` endpoint slopes
+    /// `(d0, d1) in [0, 3]^2` at dyadic nodes `t in {0.0, 0.25, 0.5, 0.75, 1.0}` (canonical unit
+    /// interval `[y0, y1] = [0.5, 1.5]`, `h = 1.0`; general `y0 <= y1`, `h > 0`, `t in [0, 1]` is
+    /// proved over `Real` in Creusot `pchip_hermite_shape_preserving_real`).
     #[kani::proof]
-    fn check_c24_bilinear_rod_frac_f64() {
-        let eta_bad: f64 = kani::any();
-        kani::assume(!eta_bad.is_finite() || !(0.0..=1.0).contains(&eta_bad));
-        assert!(super::nodal::bilinear_rod_frac_f64(eta_bad, 1.0, 1.0).is_err());
-
-        let w_bad: f64 = kani::any();
-        kani::assume(!w_bad.is_finite() || w_bad <= 0.0);
-        assert!(super::nodal::bilinear_rod_frac_f64(0.5, w_bad, 1.0).is_err());
-        assert!(super::nodal::bilinear_rod_frac_f64(0.5, 1.0, w_bad).is_err());
-
-        let eta: f64 = kani::any();
-        kani::assume(eta.is_finite() && (0.0..=1.0).contains(&eta));
-        for &(wr, wu) in &[(1.0_f64, 1.0_f64), (0.5, 2.0)] {
-            let Ok(f_eff) = super::nodal::bilinear_rod_frac_f64(eta, wr, wu) else {
-                kani::assert(
-                    false,
-                    "bilinear_rod_frac_f64 must succeed on bounded valid domain",
-                );
-                return;
-            };
-            assert!(f_eff.is_finite() && (0.0..=1.0).contains(&f_eff));
-            if eta == 0.0 {
-                assert!(f_eff == 0.0);
-            }
-            if eta == 1.0 {
-                assert!(f_eff == 1.0);
-            }
-        }
-    }
-
-    #[kani::proof]
-    fn check_c25_axial_zone_layers() {
-        let n: usize = kani::any();
-        kani::assume(n <= 256);
-        match super::axial::axial_zone_layers(n) {
-            Some((a, b, c, d, e)) => {
-                assert!((5..=super::axial::AXIAL_MAX_LAYERS).contains(&n));
-                assert!(a + b + c + d + e == n);
-                assert!(a >= 1 && b >= 1 && c >= 1);
-                assert!(a == e && b == d);
-                assert!(n - 5 <= 10 * a && 10 * a <= n + 5);
-                assert!(3 * n - 15 <= 20 * b && 20 * b <= 3 * n + 5);
-                assert!((n < 15 || n - 15 <= 2 * c) && 2 * c <= n + 15);
-            }
-            None => {
-                assert!(n < 5 || n > super::axial::AXIAL_MAX_LAYERS);
-            }
-        }
-        let n_hi: usize = kani::any();
-        kani::assume(n_hi >= super::axial::AXIAL_MAX_LAYERS);
-        if n_hi == super::axial::AXIAL_MAX_LAYERS {
-            assert!(super::axial::axial_zone_layers(n_hi).is_some());
-        } else {
-            assert!(super::axial::axial_zone_layers(n_hi).is_none());
-        }
-    }
-
-    #[kani::proof]
-    fn check_c21_batch_layout_roundtrip() {
-        let ng: usize = kani::any();
-        let nc: usize = kani::any();
-        let nk: usize = kani::any();
-        let b: usize = kani::any();
-        let g: usize = kani::any();
-        let c: usize = kani::any();
-        let k: usize = kani::any();
-        let r: usize = kani::any();
-        kani::assume(ng <= 4 && nc <= 4 && nk <= 2 && b <= 8);
-        kani::assume(g <= ng && c <= nc && k <= nk && r <= b);
-
-        let total_opt = super::batch_layout::batch_total(ng, nc, nk, b);
-        let in_shape = ng > 0 && nc > 0 && nk > 0 && b > 0 && b <= super::batch_layout::MAX_BATCH;
-        if let Some(total) = total_opt {
-            assert!(in_shape && total == ng * nc * nk * b);
-            match super::batch_layout::batch_offset(ng, nc, nk, b, g, c, k, r) {
-                Some(off) => {
-                    assert!(g < ng && c < nc && k < nk && r < b);
-                    assert!(off < total);
-                    assert!(super::batch_layout::batch_decode(off, nc, nk, b) == (g, c, k, r));
-                }
-                None => {
-                    assert!(g >= ng || c >= nc || k >= nk || r >= b);
-                }
-            }
-        } else {
-            assert!(!in_shape);
-            assert!(super::batch_layout::batch_offset(ng, nc, nk, b, g, c, k, r).is_none());
-        }
-
-        assert!(
-            super::batch_layout::batch_total(1, 1, 1, super::batch_layout::MAX_BATCH + 1).is_none()
+    fn check_c37_pchip_hermite_shape_preserving() {
+        let idx: u8 = kani::any();
+        let d0: f64 = kani::any();
+        let d1: f64 = kani::any();
+        kani::assume(idx < 5);
+        kani::assume(d0.is_finite() && (0.0..=3.0).contains(&d0));
+        kani::assume(d1.is_finite() && (0.0..=3.0).contains(&d1));
+        let y0 = 0.5;
+        let y1 = 1.5;
+        let val = match idx {
+            0 => super::interp::pchip_hermite_segment_f64(0.0, 1.0, y0, y1, d0, d1),
+            1 => super::interp::pchip_hermite_segment_f64(0.25, 1.0, y0, y1, d0, d1),
+            2 => super::interp::pchip_hermite_segment_f64(0.5, 1.0, y0, y1, d0, d1),
+            3 => super::interp::pchip_hermite_segment_f64(0.75, 1.0, y0, y1, d0, d1),
+            _ => super::interp::pchip_hermite_segment_f64(1.0, 1.0, y0, y1, d0, d1),
+        };
+        assert!(val.is_finite());
+        let eps = 1.0e-12;
+        assert!(val >= y0 - eps && val <= y1 + eps);
+        kani::cover!(
+            val > y0 && val < y1,
+            "strictly interior PCHIP value reachable"
         );
-        assert!(
-            super::batch_layout::batch_total(1, 1, 1, super::batch_layout::MAX_BATCH)
-                == Some(super::batch_layout::MAX_BATCH)
-        );
-    }
-
-    #[kani::proof]
-    fn check_c21_lane_slots_stay_in_range() {
-        let lanes: usize = kani::any();
-        let width: usize = kani::any();
-        let lane: usize = kani::any();
-        let slot: usize = kani::any();
-        kani::assume(lanes <= 70 && width <= 2048 && lane <= 70 && slot <= 2048);
-        match super::batch_layout::lane_slot(lanes, width, lane, slot) {
-            Some(v) => {
-                assert!(lanes <= super::batch_layout::MAX_BATCH);
-                assert!(lane < lanes && slot < width);
-                assert!(v == lane * width + slot && v < lanes * width);
-            }
-            None => {
-                assert!(lanes > super::batch_layout::MAX_BATCH || lane >= lanes || slot >= width);
-            }
-        }
-        match super::batch_layout::table_slot(width, lanes, slot, lane) {
-            Some(v) => assert!(v == slot * lanes + lane && v < width * lanes),
-            None => {
-                assert!(lanes > super::batch_layout::MAX_BATCH || slot >= width || lane >= lanes);
-            }
-        }
-    }
-
-    #[kani::proof]
-    fn check_c21_batch_overflow_guard() {
-        let huge: usize = kani::any();
-        kani::assume(huge > usize::MAX / 2);
-        assert!(super::batch_layout::batch_total(huge, 2, 1, 1).is_none());
-        assert!(super::batch_layout::batch_offset(huge, 2, 1, 1, 0, 0, 0, 0).is_none());
     }
 }

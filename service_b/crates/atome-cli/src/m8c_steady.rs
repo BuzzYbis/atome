@@ -582,11 +582,34 @@ impl BatchSolver for SteadyBatch<'_> {
 
     fn solve_batch(&mut self, first: usize, inputs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, UqError> {
         let mut rows = Vec::with_capacity(inputs.len());
+        if inputs.is_empty() {
+            return Ok(rows);
+        }
+        // L4: overlap host perturbed_bundle(r + 1) preparation with GPU/backend solve(r).
+        let mut cur_bundle = perturbed_bundle(&self.setup.bundle, &self.edits[first]);
         for i in 0..inputs.len() {
             let r = first + i;
             let t = Instant::now();
-            let solved = perturbed_bundle(&self.setup.bundle, &self.edits[r])
-                .and_then(|b| self.setup.solve_replica(&b, self.closures[r], self.backend));
+            let next_r = (i + 1 < inputs.len()).then_some(r + 1);
+            let setup = self.setup;
+            let edits = &self.edits;
+            let closure = self.closures[r];
+            let backend = &mut *self.backend;
+            let (solved, next_bundle) = std::thread::scope(|s| {
+                let prep_handle =
+                    next_r.map(|nr| s.spawn(move || perturbed_bundle(&setup.bundle, &edits[nr])));
+                let res = cur_bundle.and_then(|b| setup.solve_replica(&b, closure, backend));
+                let next_b = prep_handle.map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("bundle prep worker panicked".to_owned()))
+                });
+                (res, next_b)
+            });
+            if let Some(nb) = next_bundle {
+                cur_bundle = nb;
+            } else {
+                cur_bundle = Err("no remaining replicas".to_owned());
+            }
             // A replica beyond a model limit (e.g. the fuel conductivity domain past melting)
             // is recorded, not fatal: the statistics cover the replicas that solved.
             let o = match solved {

@@ -743,12 +743,17 @@ fn node_prolong_ratios(
     for (a, r) in ratio.iter_mut().enumerate() {
         let old_v = old_node[a];
         let new_v = new_node[a] * scale;
-        let raw_ratio = if old_v > cfg.flux_floor && new_v > 0.0 && new_v.is_finite() {
-            (new_v / old_v).clamp(cfg.min_prolong_ratio, cfg.max_prolong_ratio)
+        *r = if old_v > cfg.flux_floor && new_v > 0.0 && new_v.is_finite() {
+            atome_kernel::nodal::cmfd_prolong_damped_f64(
+                new_v / old_v,
+                omega,
+                cfg.min_prolong_ratio,
+                cfg.max_prolong_ratio,
+            )
+            .unwrap_or(1.0)
         } else {
             1.0
         };
-        *r = 1.0 + omega * (raw_ratio - 1.0);
     }
     true
 }

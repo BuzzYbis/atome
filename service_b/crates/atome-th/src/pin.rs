@@ -2,13 +2,109 @@
 //!
 //! Implements `ATOME-SPEC-01` Sec. 5.2 and `ATOME-SPEC-02` Sec. 5.1 (`eq:tdma-system`, `Proof P5a`).
 
+use std::sync::OnceLock;
+
 use atome_data::SolverErr;
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::channel::check_melt_alarm_f64;
+use atome_kernel::closures::{MoxKChebyshevTable, MoxKPin};
 use atome_kernel::stall::picard_stop;
 use atome_kernel::tdma::solve_tdma_f64;
 
 use crate::materials::{Clad316TiSpec, GapModel, MoxFuelSpec};
+
+fn use_mox_k_chebyshev() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("ATOME_MOX_K_CHEBYSHEV")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MoxKCacheKey {
+    om: u64,
+    porosity: u64,
+    burnup: u64,
+}
+
+impl MoxKCacheKey {
+    fn from_fuel(fuel: &MoxFuelSpec) -> Self {
+        Self {
+            om: fuel.om_ratio.to_bits(),
+            porosity: fuel.porosity.to_bits(),
+            burnup: fuel.burnup_gwd_thm.to_bits(),
+        }
+    }
+}
+
+/// Pin-constant MOX thermal conductivity evaluator hoisted once per pin solve
+/// (`toward-m10.md` §3.2 E bit-exact `MoxKPin` by default, or opt-in §3.5 Chebyshev table
+/// when `ATOME_MOX_K_CHEBYSHEV=1`).
+enum PreparedFuelK<'a> {
+    Override(f64),
+    Exact {
+        pin: MoxKPin,
+        scale: f64,
+    },
+    Chebyshev {
+        table: &'a MoxKChebyshevTable,
+        scale: f64,
+    },
+}
+
+impl<'a> PreparedFuelK<'a> {
+    fn prepare(
+        fuel: &MoxFuelSpec,
+        cheb_cache: &'a mut Option<(MoxKCacheKey, Box<MoxKChebyshevTable>)>,
+    ) -> Result<Self, SolverErr> {
+        if !fuel.k_scale.is_finite() || fuel.k_scale <= 0.0 {
+            return Err(SolverErr::InvalidInput(format!(
+                "fuel k_scale={} must be finite and > 0",
+                fuel.k_scale
+            )));
+        }
+        if let Some(k) = fuel.k_override_w_mk {
+            if !k.is_finite() || k <= 0.0 {
+                return Err(SolverErr::InvalidInput(format!(
+                    "fuel k_override={k} must be finite and > 0"
+                )));
+            }
+            return Ok(Self::Override(k * fuel.k_scale));
+        }
+        let x_stoich = 2.0 - fuel.om_ratio;
+        if use_mox_k_chebyshev() {
+            let key = MoxKCacheKey::from_fuel(fuel);
+            let needs_rebuild = !matches!(cheb_cache.as_ref(), Some((k, _)) if *k == key);
+            if needs_rebuild {
+                let table =
+                    MoxKChebyshevTable::try_new(x_stoich, fuel.porosity, fuel.burnup_gwd_thm)?;
+                *cheb_cache = Some((key, Box::new(table)));
+            }
+            let (_, table) = cheb_cache.as_ref().ok_or_else(|| {
+                SolverErr::InvalidInput("missing MOX Chebyshev table".to_string())
+            })?;
+            return Ok(Self::Chebyshev {
+                table: table.as_ref(),
+                scale: fuel.k_scale,
+            });
+        }
+        let pin = MoxKPin::try_new(x_stoich, fuel.porosity, fuel.burnup_gwd_thm)?;
+        Ok(Self::Exact {
+            pin,
+            scale: fuel.k_scale,
+        })
+    }
+
+    #[inline]
+    fn eval(&self, t_k: f64) -> Result<f64, SolverErr> {
+        match self {
+            Self::Override(k) => Ok(*k),
+            Self::Exact { pin, scale } => Ok(pin.eval(t_k)? * *scale),
+            Self::Chebyshev { table, scale } => Ok(table.eval(t_k)? * *scale),
+        }
+    }
+}
 
 /// Fuel pin radial geometry specification (`[R_in, R_fo] U [R_ci, R_co]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -294,6 +390,7 @@ pub(crate) struct PinSteadyWorkspace {
     pub(crate) cp_ws: Vec<f64>,
     pub(crate) dp_ws: Vec<f64>,
     pub(crate) t_init_buf: Vec<f64>,
+    cheb_cache: Option<(MoxKCacheKey, Box<MoxKChebyshevTable>)>,
 }
 
 impl PinSteadyWorkspace {
@@ -310,6 +407,7 @@ impl PinSteadyWorkspace {
             cp_ws: vec![0.0_f64; nr],
             dp_ws: vec![0.0_f64; nr],
             t_init_buf: vec![0.0_f64; nr],
+            cheb_cache: None,
         }
     }
 
@@ -359,7 +457,7 @@ fn conv_conductance(mesh: &RadialMesh, h_conv_w_m2k: f64, k_last: f64) -> f64 {
 fn evaluate_conductances_into(
     mesh: &RadialMesh,
     t_state: &[f64],
-    fuel: &MoxFuelSpec,
+    fuel_k: &PreparedFuelK<'_>,
     clad: &Clad316TiSpec,
     gap: &GapModel,
     h_conv_w_m2k: f64,
@@ -371,7 +469,7 @@ fn evaluate_conductances_into(
     let nf = mesh.geom.n_fuel;
     for (idx, &t) in t_state.iter().enumerate() {
         k_shell[idx] = if idx < nf {
-            fuel.conductivity(fuel_property_t(t, config))?
+            fuel_k.eval(fuel_property_t(t, config))?
         } else {
             clad.conductivity(t)?
         };
@@ -708,10 +806,11 @@ fn solve_pin_steady_shell_sources_with_ws(
         None
     };
     check_shell_melt(&t_cur, nf, t_sol_fuel, clad.solidus_k)?;
+    let fuel_k = PreparedFuelK::prepare(fuel, &mut ws.cheb_cache)?;
     let mut cond = evaluate_conductances_into(
         mesh,
         &t_cur,
-        fuel,
+        &fuel_k,
         clad,
         gap,
         h_conv_w_m2k,
@@ -749,7 +848,7 @@ fn solve_pin_steady_shell_sources_with_ws(
         cond = evaluate_conductances_into(
             mesh,
             &t_cur,
-            fuel,
+            &fuel_k,
             clad,
             gap,
             h_conv_w_m2k,
@@ -839,12 +938,12 @@ fn compute_explicit_pin_flux(
     t_prev: &[f64],
     prev_bc: (f64, f64),
     one_m_theta: f64,
-    mats: (&MoxFuelSpec, &Clad316TiSpec, &GapModel),
+    mats: (&PreparedFuelK<'_>, &Clad316TiSpec, &GapModel),
     ws: &mut PinSteadyWorkspace,
     explicit_flux: &mut [f64],
     config: &PinSolverConfig,
 ) -> Result<Option<PinScalarConductances>, SolverErr> {
-    let (fuel, clad, gap) = mats;
+    let (fuel_k, clad, gap) = mats;
     let (t_na_prev_k, h_conv_prev_w_m2k) = prev_bc;
     let nr = mesh.geom.n_radial();
     explicit_flux.fill(0.0);
@@ -852,7 +951,7 @@ fn compute_explicit_pin_flux(
         let cond_prev = evaluate_conductances_into(
             mesh,
             t_prev,
-            fuel,
+            fuel_k,
             clad,
             gap,
             h_conv_prev_w_m2k,
@@ -1017,6 +1116,7 @@ struct PinStepScratch {
     ws: Option<PinSteadyWorkspace>,
     explicit_flux: Vec<f64>,
     g_face_cur: Vec<f64>,
+    cheb_cache: Option<(MoxKCacheKey, Box<MoxKChebyshevTable>)>,
 }
 
 thread_local! {
@@ -1044,13 +1144,14 @@ fn pin_step_picard(
     scratch.g_face_cur.resize(nr.saturating_sub(1), 0.0);
     let explicit_flux = &mut scratch.explicit_flux;
     let g_face_cur = &mut scratch.g_face_cur;
+    let fuel_k = PreparedFuelK::prepare(fuel, &mut scratch.cheb_cache)?;
     let theta = config.theta;
     let cond_prev = compute_explicit_pin_flux(
         mesh,
         t_prev,
         (t_na_prev_k, h_conv_prev_w_m2k),
         1.0 - theta,
-        (fuel, clad, gap),
+        (&fuel_k, clad, gap),
         ws,
         explicit_flux,
         config,
@@ -1079,7 +1180,7 @@ fn pin_step_picard(
         None => evaluate_conductances_into(
             mesh,
             &t_cur,
-            fuel,
+            &fuel_k,
             clad,
             gap,
             h_conv_next_w_m2k,
@@ -1124,7 +1225,7 @@ fn pin_step_picard(
         cond_next = evaluate_conductances_into(
             mesh,
             &t_cur,
-            fuel,
+            &fuel_k,
             clad,
             gap,
             h_conv_next_w_m2k,

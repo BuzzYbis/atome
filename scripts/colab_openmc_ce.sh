@@ -106,7 +106,7 @@ if [[ -z "${ATOME_BIN}" ]]; then
   if [[ "${BACKEND}" == "gpu" ]]; then
     run_cmd make -C "${ROOT_DIR}" release-cuda
   else
-    run_cmd bash -c "cd '${ROOT_DIR}/service_b' && cargo build --release -p atome-cli ${CLI_FEATURES} --locked"
+    run_cmd bash -c "cd '${ROOT_DIR}/service_b' && RUSTFLAGS=\"-C target-cpu=native \${RUSTFLAGS:-}\" cargo build --release -p atome-cli ${CLI_FEATURES} --locked"
   fi
   TARGET_BIN_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/service_b/target}"
   ATOME_BIN="${TARGET_BIN_DIR}/release/atome-cli"

@@ -113,19 +113,21 @@ let classify_rtyp ~z ~a ~rtyp ~rfs =
 (** Default warning sink: the message goes to stderr at once (flushed). *)
 let prerr_warning msg = Printf.eprintf "%s%!" msg
 
-let parse_cards ?(warn = prerr_warning) (cards : Endf_record.card array)
+let parse_tape ?(warn = prerr_warning) (tape : Endf_record.tape)
   : (decay_data list, string) result
   =
-  let n = Array.length cards in
+  let n = Endf_record.tape_length tape in
   let ln2 = Float.log 2.0 in
   let rec loop i acc =
     if i >= n
     then Ok (List.rev acc)
     else (
-      let c = cards.(i) in
-      if c.mf = 8 && c.mt = 457
+      let mf = tape.mf.(i) in
+      let mt = tape.mt.(i) in
+      if mf = 8 && mt = 457
       then (
-        match Endf_record.parse_cont c with
+        let mat = tape.mat.(i) in
+        match Endf_record.parse_cont_tape tape i with
         | Error _ as e -> e
         | Ok head ->
           let za = int_of_float (Float.round head.c1) in
@@ -143,7 +145,7 @@ let parse_cards ?(warn = prerr_warning) (cards : Endf_record.card array)
              let rec skip_section j =
                if j >= n
                then j
-               else if cards.(j).mat = c.mat && cards.(j).mf = 8 && cards.(j).mt = 457
+               else if tape.mat.(j) = mat && tape.mf.(j) = 8 && tape.mt.(j) = 457
                then skip_section (j + 1)
                else j
              in
@@ -159,7 +161,7 @@ let parse_cards ?(warn = prerr_warning) (cards : Endf_record.card array)
              if nst = 1
              then loop (skip_section (i + 1)) (stable_entry () :: acc)
              else (
-               match Endf_record.read_list cards (i + 1) with
+               match Endf_record.read_list_tape tape (i + 1) with
                | Error _ as e -> e
                | Ok (l_half, idx2) ->
                  let t_half = l_half.head.c1 in
@@ -174,7 +176,7 @@ let parse_cards ?(warn = prerr_warning) (cards : Endf_record.card array)
                    loop (skip_section idx2) (stable_entry () :: acc))
                  else (
                    let lambda = ln2 /. t_half in
-                   match Endf_record.read_list cards idx2 with
+                   match Endf_record.read_list_tape tape idx2 with
                    | Error _ as e -> e
                    | Ok (l_modes, idx3) ->
                      let ndk = l_modes.head.n2 in
@@ -308,10 +310,16 @@ let parse_cards ?(warn = prerr_warning) (cards : Endf_record.card array)
   loop 0 []
 ;;
 
+let parse_cards ?(warn = prerr_warning) (cards : Endf_record.card array)
+  : (decay_data list, string) result
+  =
+  parse_tape ~warn (Endf_record.tape_of_cards cards)
+;;
+
 let parse_string ?(warn = prerr_warning) s =
-  match Endf_record.read_cards s with
+  match Endf_record.read_tape s with
   | Error _ as e -> e
-  | Ok cards -> parse_cards ~warn cards
+  | Ok tape -> parse_tape ~warn tape
 ;;
 
 let parse_file ?(warn = prerr_warning) path =

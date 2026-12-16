@@ -46,8 +46,8 @@ pub use krylov::{
 };
 pub use ndchol::BlockNdCholesky;
 pub use nem::{
-    NemNode1d, NodalEigenSolution, NodalKrylovSolver, NodalOperator, Sp3EigenModes,
-    TransverseLeakageOrder, TrigonalNemConfig, TrigonalNemSolver, TwoNodeSp3Current,
+    NemMeshSetup, NemNode1d, NemWarmState, NodalEigenSolution, NodalKrylovSolver, NodalOperator,
+    Sp3EigenModes, TransverseLeakageOrder, TrigonalNemConfig, TrigonalNemSolver, TwoNodeSp3Current,
     blend_partial_rod_macro_xs, compute_nodal_kinetics_params, solve_boundary_sp3_current,
     solve_two_node_sp3_current, sp3_1d_eigen_modes,
 };
@@ -63,7 +63,7 @@ pub use transient::{
     TransientState, advance_decay_heat_precursors, advance_delayed_precursors,
     compute_dynamic_prk_params, decay_heat_power_from_precursors, exp_diff_weights,
     init_decay_heat_precursors, init_delayed_precursors, integrate_prk_radau_iia,
-    radau_iia_prk_step,
+    radau_iia_prk_step, take_transient_phase_secs,
 };
 pub use wielandt_iter::{
     HostWielandtLinAlg, WielandtLinAlg, WielandtSlot, WielandtStats, wielandt_solve,

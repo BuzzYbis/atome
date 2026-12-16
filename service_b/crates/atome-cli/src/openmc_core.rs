@@ -748,7 +748,11 @@ fn build_settings_xml(opts: &OpenMcCoreOpts) -> String {
     )
 }
 
-fn build_tallies_xml(n_assemblies: usize, energy_bounds_ev: &[f64]) -> Result<String, String> {
+fn build_tallies_xml(
+    n_assemblies: usize,
+    energy_bounds_ev: &[f64],
+    mode: OpenMcCoreMode,
+) -> Result<String, String> {
     if energy_bounds_ev.len() < 2 {
         return Err("energy_bounds_ev must have at least 2 entries".to_string());
     }
@@ -766,8 +770,13 @@ fn build_tallies_xml(n_assemblies: usize, energy_bounds_ev: &[f64]) -> Result<St
         }
         let _ = write!(eb_asc, "{e:.8e}");
     }
+    // Material IDs for IC_MOX and OC_MOX (1/2 homogenized; 21/22 explicit fuel pellets in het).
+    let mox_mat_bins = match mode {
+        OpenMcCoreMode::Hom => "1 2",
+        OpenMcCoreMode::Het => "21 22",
+    };
     Ok(format!(
-        "<?xml version=\"1.0\"?>\n<tallies>\n  <filter id=\"1\" type=\"universe\">\n    <bins>{bins_u}</bins>\n  </filter>\n  <filter id=\"2\" type=\"energy\">\n    <bins>{eb_asc}</bins>\n  </filter>\n  <tally id=\"1\">\n    <filters>1</filters>\n    <scores>kappa-fission fission</scores>\n  </tally>\n  <tally id=\"2\">\n    <filters>2</filters>\n    <scores>flux fission</scores>\n  </tally>\n</tallies>\n"
+        "<?xml version=\"1.0\"?>\n<tallies>\n  <filter id=\"1\" type=\"universe\">\n    <bins>{bins_u}</bins>\n  </filter>\n  <filter id=\"2\" type=\"energy\">\n    <bins>{eb_asc}</bins>\n  </filter>\n  <filter id=\"3\" type=\"material\">\n    <bins>{mox_mat_bins}</bins>\n  </filter>\n  <filter id=\"4\" type=\"legendre\">\n    <order>1</order>\n  </filter>\n  <tally id=\"1\">\n    <filters>1</filters>\n    <scores>kappa-fission fission</scores>\n  </tally>\n  <tally id=\"2\">\n    <filters>2</filters>\n    <scores>flux fission</scores>\n  </tally>\n  <tally id=\"3\" name=\"mox_33g_mgxs\">\n    <filters>3 2</filters>\n    <scores>flux total fission absorption nu-fission scatter</scores>\n  </tally>\n  <tally id=\"4\" name=\"mox_33g_scatter_p1\">\n    <filters>3 2 4</filters>\n    <scores>scatter</scores>\n  </tally>\n</tallies>\n"
     ))
 }
 
@@ -845,7 +854,7 @@ pub(crate) fn emit_openmc_core_decks(
         let p_dir = out_dir.join(preset.as_str());
         fs::create_dir_all(&p_dir).map_err(|e| format!("mkdir '{}': {e}", p_dir.display()))?;
         let geometry_xml = build_geometry_xml(&map, opts)?;
-        let tallies_xml = build_tallies_xml(map.assemblies.len(), &bounds_ev)?;
+        let tallies_xml = build_tallies_xml(map.assemblies.len(), &bounds_ev, opts.mode)?;
         let index_csv = build_core_lattice_index_csv(&map);
         let meta_json = format!(
             "{{\n  \"preset\": \"{}\",\n  \"mode\": \"{}\",\n  \"library_id\": \"{lib_id}\",\n  \"n_nuclides\": {},\n  \"n_assemblies\": {},\n  \"t_fuel_k\": {:.2},\n  \"t_na_k\": {:.2},\n  \"scp_inner_ins\": {:.4},\n  \"scp_outer_ins\": {:.4},\n  \"sac_ins\": {:.4},\n  \"particles\": {},\n  \"batches\": {},\n  \"inactive\": {}\n}}\n",
@@ -1205,6 +1214,29 @@ mod tests {
         assert!(het_geom.contains("<hex_lattice id=\"43\" n_rings=\"6\""));
         assert!(het_geom.contains("<hex_lattice id=\"44\" n_rings=\"4\""));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_openmc_core_emits_mox_33g_mgxs_and_p1_legendre_tallies() {
+        let dir = std::env::temp_dir().join("atome_cli_openmc_mgxs_tally_test");
+        let _ = fs::remove_dir_all(&dir);
+        for (tag, mode, expected_bins) in [
+            ("hom", OpenMcCoreMode::Hom, "<bins>1 2</bins>"),
+            ("het", OpenMcCoreMode::Het, "<bins>21 22</bins>"),
+        ] {
+            let opts = OpenMcCoreOpts {
+                presets: vec![SpxCorePreset::Cmp],
+                mode,
+                ..OpenMcCoreOpts::default()
+            };
+            let dirs = emit_openmc_core_decks(&dir.join(tag), &opts).unwrap();
+            let tallies = fs::read_to_string(dirs[0].join("tallies.xml")).unwrap();
+            assert!(tallies.contains(expected_bins));
+            assert!(tallies.contains("name=\"mox_33g_mgxs\""));
+            assert!(tallies.contains("name=\"mox_33g_scatter_p1\""));
+            assert!(tallies.contains("type=\"legendre\""));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

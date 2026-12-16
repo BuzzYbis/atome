@@ -14,13 +14,13 @@ module Units : sig @@ portable
   (** Exposed as [private float] for Flambda2 unboxing; [of_float] is hidden. *)
   type 'u qty = private float
 
-  val barn : float -> barn qty
-  val cm_inv : float -> cm_inv qty
-  val atom_per_b_cm : float -> atom_per_b_cm qty
-  val kelvin : float -> kelvin qty
-  val ev : float -> ev qty
-  val s_inv : float -> s_inv qty
-  val to_float : 'u qty -> float
+  external barn : float -> barn qty = "%identity"
+  external cm_inv : float -> cm_inv qty = "%identity"
+  external atom_per_b_cm : float -> atom_per_b_cm qty = "%identity"
+  external kelvin : float -> kelvin qty = "%identity"
+  external ev : float -> ev qty = "%identity"
+  external s_inv : float -> s_inv qty = "%identity"
+  external to_float : 'u qty -> float = "%identity"
   val add : 'u qty -> 'u qty -> 'u qty
   val sub : 'u qty -> 'u qty -> 'u qty
   val scale : float -> 'u qty -> 'u qty
@@ -32,10 +32,10 @@ module Group_idx : sig @@ portable
   type src = private int
   type dst = private int
 
-  val of_int_src : int -> src
-  val of_int_dst : int -> dst
-  val to_int_src : src -> int
-  val to_int_dst : dst -> int
+  external of_int_src : int -> src = "%identity"
+  external of_int_dst : int -> dst = "%identity"
+  external to_int_src : src -> int = "%identity"
+  external to_int_dst : dst -> int = "%identity"
 end
 
 module Nuclide_id : sig @@ portable
@@ -46,6 +46,6 @@ module Nuclide_id : sig @@ portable
   val make_lfp : int -> (t, string) result
   val z_a_m : t -> (int * int * int) option
   val is_lfp : t -> bool
-  val to_int : t -> int
+  external to_int : t -> int = "%identity"
   val to_hdf5_group : t -> string
 end

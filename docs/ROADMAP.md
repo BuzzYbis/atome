@@ -387,22 +387,23 @@ atome/
 >
 > Beating continuous-energy Monte Carlo on speed alone is not the feat; deterministic codes have done that for decades. The feat is matching the accuracy of established industrial deterministic codes (APOLLO3 / ERANOS class) at nodal-code speed on a laptop, with formally proven solver kernels.
 
-- **Feat 1 — Accuracy.**
-  - Primary reference: continuous-energy **OpenMC** using the same `JEFF-3.3` library, converged to $\sigma_k \leq 10\;\text{pcm}$ and $\leq 1\%$ local power.
-  - Also checked against the experimental benchmark values of [Milestone 7a](#milestone-7a--tier-1-v15-full-core-919-hex-3d-sfr-validation--pin-power-reconstruction).
+- **Feat 1 — Accuracy (Aligned to APOLLO3 / Faure 2019 Industrial Gates — Decision D1).**
+  - Primary reference: continuous-energy **OpenMC** using the same `JEFF-3.3` library, converged to $\sigma_k \leq 10\;\text{pcm}$ and $\leq 1\%$ local power (minimum `600` active / `200` inactive batches with Shannon-entropy check).
+  - Also checked against the experimental benchmark values of [Milestone 7a](#milestone-7a--tier-1-v15-full-core-919-hex-3d-sfr-validation--pin-power-reconstruction) (Garcia et al. 2019 Superphénix `CMP` / `C1D`).
 
-  | Observable | Pinnacle target | Earlier gate (M7a / M7b) |
+  | Observable | Pinnacle target (APOLLO3 / Faure 2019) | Earlier gate (M7a / M7b) |
   | :--- | :--- | :--- |
-  | Critical $k_{\text{eff}}$ | $\pm 100\;\text{pcm}$ | $\pm 300\;\text{pcm}$ (M7a) / $\pm 100\;\text{pcm}$ (M7b) |
-  | Assembly fission power map | $\pm 1\%$ RMS, $\pm 3\%$ max | $\pm 2\%$ RMS |
+  | Critical $k_{\text{eff}}$ (nominal / voided) | $\leq 32\;\text{pcm}$ nominal / $\leq 15\;\text{pcm}$ voided | $\pm 300\;\text{pcm}$ (M7a) / $\pm 100\;\text{pcm}$ (M7b) |
+  | Assembly fission power map (fissile mean / RMS / max) | $\leq 0.6\%$ fissile mean ($\pm 1\%$ RMS, $\pm 3\%$ max) | $\pm 2\%$ RMS |
   | Reconstructed pin power ($117{,}493$ pins) | $\pm 2\text{–}3\%$ | — |
   | Kinetics ($\beta_{\text{eff}}$, $\Lambda$) | $\pm 2\%$ | $\pm 2\%$ |
-  | Fuel Doppler / CSD bank worth & S-curve | $\pm 5\%$ / $\pm 3\%$ | $\pm 5\%$ / $\pm 3\text{–}5\%$ |
-  | Sodium void worth | $\pm 5\%$ | $\pm 5\text{–}8\%$ |
+  | Fuel Doppler (fissile / fertile) | $\leq 3\%$ fissile / $\leq 4\%$ fertile | $\pm 5\%$ |
+  | Control-rod (`CSD`/`SCP`) bank worth & S-curve | $\leq 1.8\%$ | $\pm 3\text{–}5\%$ |
+  | Sodium void worth | $\leq 47\;\text{pcm}$ and $\leq 2.6\%$ | $\pm 5\text{–}8\%$ |
   | End-of-cycle inventories | $\pm 1\%$ major / $\pm 5\%$ minor actinides | $\pm 1\text{–}2\%$ / $\pm 5\%$ |
   | Transients (Superphénix Part II, Phénix CRW) | Peak power $\pm 3\%$, outlet Na $\pm 5\;\text{K}$, peak clad $\pm 10\;\text{K}$ | Same |
 
-- **Feat 2 — Nodal-code speed on one workstation (production tolerances).**
+- **Feat 2 — Nodal-code speed on one workstation (production tolerances).** The Trigonal-$Z$ NEM rows are run at one of two convergence tiers (`M10Tol` in `atome-cli/src/m10_cpu_drivers.rs`; `NEM_TOL=precision|basic` in `make`, `--tol` on `deplete-3d-bench`), and every timing states its tier. **`basic`** is APOLLO3 parity, never looser: $\hat{D}$ residual and $k$ $\leq 10^{-5}$, fission source $\leq 10^{-4}$, flux $\leq 10^{-3}$ (MINARET SFR core practice $k$ $10^{-5}$ / flux $10^{-3}$, [ASTRID calculation-scheme thesis, 2019, Table 3.9](https://theses.fr/2019AIXM0289.pdf); fission source $10^{-4}$, [APOLLO3 solver validation](https://www.grin.com/document/370187)). **`precision`** (default) is $100\times$ tighter: $\hat{D}$ residual and $k$ $\leq 10^{-7}$, fission source $\leq 10^{-6}$, flux $\leq 10^{-5}$. Against a $10^{-10}$ reference on the synthetic `Tri(1)` $\times$ 18 steady state, `precision` changes $k$ by $< 10^{-4}$ pcm and cell powers by $\leq 2.5 \times 10^{-7}$; `basic` by $0.007$ pcm and $\leq 3 \times 10^{-5}$.
 
   | Workload | Pinnacle target |
   | :--- | :--- |

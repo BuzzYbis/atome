@@ -125,7 +125,7 @@ pub fn wielandt_shift_f64(k: f64, k_prev: f64, delta_min: f64, c_s: f64) -> Resu
     let dk = (k - k_prev).abs();
     let offset = (c_s * dk).max(delta_min);
     let k_s = k + offset;
-    if !k_s.is_finite() || k_s < k + delta_min - 1e-15 * k_s.abs().max(1.0) {
+    if !k_s.is_finite() || k_s < k + delta_min {
         return Err(wielandt_nonconv(|| {
             format!("Wielandt shift overflow or clamp violation (k={k}, k_s={k_s})")
         }));

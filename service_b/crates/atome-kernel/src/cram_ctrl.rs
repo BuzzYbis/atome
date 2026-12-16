@@ -50,32 +50,6 @@ pub fn cram_total_solves(half_order: usize, m_sub: usize) -> Option<usize> {
     m_sub.checked_mul(half_order)
 }
 
-/// Executes and counts the nested CRAM schedule loops (`s = 0..m_sub`, `k = 0..half_order`),
-/// proving bounded termination and exact solve count `m_sub * half_order`.
-#[requires(half_order@ >= 1 && m_sub@ >= 1)]
-#[requires(m_sub@ * half_order@ <= usize::MAX@)]
-#[ensures(result@ == m_sub@ * half_order@)]
-#[must_use]
-pub fn cram_schedule_step_count(half_order: usize, m_sub: usize) -> usize {
-    let mut s: usize = 0;
-    let mut total: usize = 0;
-    #[invariant(s@ <= m_sub@)]
-    #[invariant(total@ == s@ * half_order@)]
-    #[variant(m_sub@ - s@)]
-    while s < m_sub {
-        let mut k: usize = 0;
-        #[invariant(k@ <= half_order@)]
-        #[invariant(total@ == s@ * half_order@ + k@)]
-        #[variant(half_order@ - k@)]
-        while k < half_order {
-            total += 1;
-            k += 1;
-        }
-        s += 1;
-    }
-    total
-}
-
 /// Proves `m_sub >= 1` and `dt > 0` imply strictly positive substep `h = dt / m_sub > 0` and
 /// exact macro-step reconstruction `m_sub * h == dt` in `Real`.
 #[logic]

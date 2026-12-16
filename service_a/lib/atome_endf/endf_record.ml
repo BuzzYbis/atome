@@ -29,6 +29,15 @@ type list_rec =
   ; values : float array
   }
 
+type tape =
+  { text : string
+  ; line_start : int array
+  ; line_end : int array
+  ; mat : int array
+  ; mf : int array
+  ; mt : int array
+  }
+
 (** Reference ENDF/Fortran float parser: normalizes the exponent marker ([D] and the
     implicit [+]/[-] exponent of [1.234567+5]) and defers to [float_of_string]. It is the
     fallback of [parse_endf_float] and the oracle of its property test. *)
@@ -481,6 +490,417 @@ let collect_mat_liso (cards : card array) : (int, int) Hashtbl.t =
     then (
       match parse_cont c with
       | Ok h when h.l2 >= 0 && h.l2 <= 9 -> Hashtbl.replace tbl c.mat h.l2
+      | _ -> ())
+  done;
+  tbl
+;;
+
+let tape_length (t : tape) = Array.length t.line_start
+
+(** Allocation-free count of non-blank lines in [text]. Checked [@zero_alloc]. *)
+let[@zero_alloc] count_non_blank_lines (text : string) : int =
+  let n = String.length text in
+  let mutable count = 0 in
+  let mutable start = 0 in
+  while start <= n do
+    let mutable stop = start in
+    while stop < n && String.unsafe_get text stop <> '\n' do
+      stop <- stop + 1
+    done;
+    let mutable blank = true in
+    let mutable k = start in
+    while blank && k < stop do
+      if not (is_trim_space (String.unsafe_get text k)) then blank <- false;
+      k <- k + 1
+    done;
+    if not blank then count <- count + 1;
+    start <- stop + 1
+  done;
+  count
+;;
+
+(** Allocation-free fast parse of ENDF float field [col] ([0 .. 5]) on line
+    [text.[a .. b - 1]]; returns unboxed [nan] when the reference parser is needed. *)
+let[@zero_alloc] parse_float_field_fast (text : string) (a : int) (b : int) (col : int)
+  : float#
+  =
+  let f_start = a + (col * 11) in
+  if f_start >= b
+  then F.of_float 0.0
+  else (
+    let f_stop = if f_start + 11 <= b then f_start + 11 else b in
+    let mutable lo = f_start in
+    while lo < f_stop && String.unsafe_get text lo = ' ' do
+      lo <- lo + 1
+    done;
+    let mutable hi = f_stop - 1 in
+    while hi >= lo && String.unsafe_get text hi = ' ' do
+      hi <- hi - 1
+    done;
+    if lo > hi then F.of_float 0.0 else fast_endf_float text lo hi)
+;;
+
+(** Allocation-free fast parse of ENDF integer field [col] ([0 .. 5]) on line
+    [text.[a .. b - 1]]; returns [int_field_defer] when [parse_endf_int] is needed. *)
+let[@zero_alloc] parse_int_field_fast (text : string) (a : int) (b : int) (col : int)
+  : int
+  =
+  let f_start = a + (col * 11) in
+  if f_start >= b
+  then 0
+  else (
+    let w = if f_start + 11 <= b then 11 else b - f_start in
+    fast_int_field text f_start w)
+;;
+
+let[@zero_alloc] store_float_field_fast
+  (text : string)
+  (a : int)
+  (b : int)
+  (col : int)
+  (dst : float array)
+  (k : int)
+  : bool
+  =
+  let v = parse_float_field_fast text a b col in
+  if F.is_nan v
+  then false
+  else (
+    Array.unsafe_set dst k (F.to_float v);
+    true)
+;;
+
+let field_slice (text : string) (a : int) (b : int) (col : int) : string =
+  let f_start = a + (col * 11) in
+  if f_start >= b
+  then "           "
+  else (
+    let f_stop = if f_start + 11 <= b then f_start + 11 else b in
+    let len = f_stop - f_start in
+    let s = String.sub text f_start len in
+    if len = 11 then s else s ^ String.make (11 - len) ' ')
+;;
+
+let parse_float_field_slow (text : string) (a : int) (b : int) (col : int)
+  : (float, string) result
+  =
+  parse_endf_float_reference (field_slice text a b col)
+;;
+
+let parse_int_field_slow (text : string) (a : int) (b : int) (col : int)
+  : (int, string) result
+  =
+  parse_endf_int (field_slice text a b col)
+;;
+
+let read_tape (text : string) : (tape, string) result =
+  let n = String.length text in
+  let n_cards = count_non_blank_lines text in
+  let line_start = Array.make n_cards 0 in
+  let line_end = Array.make n_cards 0 in
+  let mat_arr = Array.make n_cards 0 in
+  let mf_arr = Array.make n_cards 0 in
+  let mt_arr = Array.make n_cards 0 in
+  let mutable ci = 0 in
+  let mutable err = None in
+  let mutable start = 0 in
+  while Option.is_none err && start <= n do
+    let mutable stop = start in
+    while stop < n && String.unsafe_get text stop <> '\n' do
+      stop <- stop + 1
+    done;
+    let mutable blank = true in
+    let mutable k = start in
+    while blank && k < stop do
+      if not (is_trim_space (String.unsafe_get text k)) then blank <- false;
+      k <- k + 1
+    done;
+    if not blank
+    then (
+      let b' =
+        if stop > start && String.unsafe_get text (stop - 1) = '\r'
+        then stop - 1
+        else stop
+      in
+      let len = b' - start in
+      Array.unsafe_set line_start ci start;
+      Array.unsafe_set line_end ci b';
+      if len >= 75
+      then (
+        let mat = fast_int_field text (start + 66) 4 in
+        let mf = fast_int_field text (start + 70) 2 in
+        let mt = fast_int_field text (start + 72) 3 in
+        if mat <> int_field_defer && mf <> int_field_defer && mt <> int_field_defer
+        then (
+          Array.unsafe_set mat_arr ci mat;
+          Array.unsafe_set mf_arr ci mf;
+          Array.unsafe_set mt_arr ci mt)
+        else (
+          let line_a = start in
+          let int_field off w v =
+            if v <> int_field_defer
+            then Ok v
+            else parse_endf_int (String.sub text (line_a + off) w)
+          in
+          match int_field 66 4 mat, int_field 70 2 mf, int_field 72 3 mt with
+          | Ok mat, Ok mf, Ok mt ->
+            Array.unsafe_set mat_arr ci mat;
+            Array.unsafe_set mf_arr ci mf;
+            Array.unsafe_set mt_arr ci mt
+          | Error e, _, _ | _, Error e, _ | _, _, Error e ->
+            err
+            <- Some
+                 (Printf.sprintf
+                    "malformed MAT/MF/MT on line %S: %s"
+                    (String.sub text start (stop - start))
+                    e)))
+      else (
+        let p = pad_card_line (String.sub text start (stop - start)) in
+        match
+          ( parse_endf_int (String.sub p 66 4)
+          , parse_endf_int (String.sub p 70 2)
+          , parse_endf_int (String.sub p 72 3) )
+        with
+        | Ok mat, Ok mf, Ok mt ->
+          Array.unsafe_set mat_arr ci mat;
+          Array.unsafe_set mf_arr ci mf;
+          Array.unsafe_set mt_arr ci mt
+        | Error e, _, _ | _, Error e, _ | _, _, Error e ->
+          err
+          <- Some
+               (Printf.sprintf
+                  "malformed MAT/MF/MT on line %S: %s"
+                  (String.sub text start (stop - start))
+                  e));
+      ci <- ci + 1);
+    start <- stop + 1
+  done;
+  match err with
+  | Some e -> Error e
+  | None -> Ok { text; line_start; line_end; mat = mat_arr; mf = mf_arr; mt = mt_arr }
+;;
+
+let pad_field11 (s : string) =
+  let len = String.length s in
+  if len = 11
+  then s
+  else if len > 11
+  then String.sub s 0 11
+  else s ^ String.make (11 - len) ' '
+;;
+
+let tape_of_cards (cards : card array) : tape =
+  let n = Array.length cards in
+  let buf = Buffer.create (n * 66) in
+  let line_start = Array.make n 0 in
+  let line_end = Array.make n 0 in
+  let mat = Array.make n 0 in
+  let mf = Array.make n 0 in
+  let mt = Array.make n 0 in
+  for i = 0 to n - 1 do
+    let c = cards.(i) in
+    let pos = Buffer.length buf in
+    line_start.(i) <- pos;
+    Buffer.add_string buf (pad_field11 c.f1);
+    Buffer.add_string buf (pad_field11 c.f2);
+    Buffer.add_string buf (pad_field11 c.f3);
+    Buffer.add_string buf (pad_field11 c.f4);
+    Buffer.add_string buf (pad_field11 c.f5);
+    Buffer.add_string buf (pad_field11 c.f6);
+    line_end.(i) <- Buffer.length buf;
+    mat.(i) <- c.mat;
+    mf.(i) <- c.mf;
+    mt.(i) <- c.mt
+  done;
+  { text = Buffer.contents buf; line_start; line_end; mat; mf; mt }
+;;
+
+let parse_cont_tape (t : tape) (idx : int) : (cont, string) result =
+  let text = t.text in
+  let a = Array.unsafe_get t.line_start idx in
+  let b = Array.unsafe_get t.line_end idx in
+  let c1_u = parse_float_field_fast text a b 0 in
+  let c2_u = parse_float_field_fast text a b 1 in
+  let l1 = parse_int_field_fast text a b 2 in
+  let l2 = parse_int_field_fast text a b 3 in
+  let n1 = parse_int_field_fast text a b 4 in
+  let n2 = parse_int_field_fast text a b 5 in
+  if (not (F.is_nan c1_u))
+     && (not (F.is_nan c2_u))
+     && l1 <> int_field_defer
+     && l2 <> int_field_defer
+     && n1 <> int_field_defer
+     && n2 <> int_field_defer
+  then
+    Ok
+      { c1 = F.to_float c1_u
+      ; c2 = F.to_float c2_u
+      ; l1
+      ; l2
+      ; n1
+      ; n2
+      ; mat = Array.unsafe_get t.mat idx
+      ; mf = Array.unsafe_get t.mf idx
+      ; mt = Array.unsafe_get t.mt idx
+      }
+  else (
+    let c1_r =
+      if F.is_nan c1_u then parse_float_field_slow text a b 0 else Ok (F.to_float c1_u)
+    in
+    let c2_r =
+      if F.is_nan c2_u then parse_float_field_slow text a b 1 else Ok (F.to_float c2_u)
+    in
+    let int_r col v =
+      if v <> int_field_defer then Ok v else parse_int_field_slow text a b col
+    in
+    match c1_r, c2_r, int_r 2 l1, int_r 3 l2, int_r 4 n1, int_r 5 n2 with
+    | Ok c1, Ok c2, Ok l1, Ok l2, Ok n1, Ok n2 ->
+      Ok { c1; c2; l1; l2; n1; n2; mat = t.mat.(idx); mf = t.mf.(idx); mt = t.mt.(idx) }
+    | Error e, _, _, _, _, _
+    | _, Error e, _, _, _, _
+    | _, _, Error e, _, _, _
+    | _, _, _, Error e, _, _
+    | _, _, _, _, Error e, _
+    | _, _, _, _, _, Error e -> Error e)
+;;
+
+let read_list_tape_reuse ?(skip_first = 0) ~(buf : float array) (t : tape) (idx : int)
+  : (cont * float array * int * int, string) result
+  =
+  let n_cards_total = Array.length t.line_start in
+  if idx < 0 || idx >= n_cards_total
+  then Error "unexpected EOF reading ENDF LIST header"
+  else (
+    match parse_cont_tape t idx with
+    | Error _ as e -> e
+    | Ok head ->
+      let n1 = head.n1 in
+      if n1 < 0
+      then Error (Printf.sprintf "negative LIST NPL=%d" n1)
+      else (
+        let n_cards = (n1 + 5) / 6 in
+        if idx + 1 + n_cards > n_cards_total
+        then
+          Error
+            (Printf.sprintf
+               "truncated ENDF LIST (need %d data cards, only %d left)"
+               n_cards
+               (n_cards_total - idx - 1))
+        else (
+          let dst =
+            if Array.length buf >= n1
+            then buf
+            else Array.make (max n1 (Array.length buf * 2)) 0.0
+          in
+          let text = t.text in
+          let ls = t.line_start in
+          let le = t.line_end in
+          let mutable err = None in
+          let mutable k = 0 in
+          for row = 0 to n_cards - 1 do
+            if Option.is_none err
+            then (
+              let card_idx = idx + 1 + row in
+              let a = Array.unsafe_get ls card_idx in
+              let b = Array.unsafe_get le card_idx in
+              for col = 0 to 5 do
+                if k < n1 && Option.is_none err
+                then
+                  if k < skip_first
+                  then (
+                    Array.unsafe_set dst k 0.0;
+                    k <- k + 1)
+                  else if store_float_field_fast text a b col dst k
+                  then k <- k + 1
+                  else (
+                    match parse_float_field_slow text a b col with
+                    | Ok v ->
+                      Array.unsafe_set dst k v;
+                      k <- k + 1
+                    | Error msg -> err <- Some msg)
+              done)
+          done;
+          match err with
+          | Some msg -> Error msg
+          | None -> Ok (head, dst, n1, idx + 1 + n_cards))))
+;;
+
+let read_list_tape ?(skip_first = 0) (t : tape) (idx : int)
+  : (list_rec * int, string) result
+  =
+  let n_cards_total = Array.length t.line_start in
+  if idx < 0 || idx >= n_cards_total
+  then Error "unexpected EOF reading ENDF LIST header"
+  else (
+    match parse_cont_tape t idx with
+    | Error _ as e -> e
+    | Ok head ->
+      let n1 = head.n1 in
+      if n1 < 0
+      then Error (Printf.sprintf "negative LIST NPL=%d" n1)
+      else (
+        let n_cards = (n1 + 5) / 6 in
+        if idx + 1 + n_cards > n_cards_total
+        then
+          Error
+            (Printf.sprintf
+               "truncated ENDF LIST (need %d data cards, only %d left)"
+               n_cards
+               (n_cards_total - idx - 1))
+        else (
+          let values = Array.make n1 0.0 in
+          let text = t.text in
+          let ls = t.line_start in
+          let le = t.line_end in
+          let mutable err = None in
+          let mutable k = 0 in
+          for row = 0 to n_cards - 1 do
+            if Option.is_none err
+            then (
+              let card_idx = idx + 1 + row in
+              let a = Array.unsafe_get ls card_idx in
+              let b = Array.unsafe_get le card_idx in
+              for col = 0 to 5 do
+                if k < n1 && Option.is_none err
+                then
+                  if k < skip_first
+                  then k <- k + 1
+                  else if store_float_field_fast text a b col values k
+                  then k <- k + 1
+                  else (
+                    match parse_float_field_slow text a b col with
+                    | Ok v ->
+                      Array.unsafe_set values k v;
+                      k <- k + 1
+                    | Error msg -> err <- Some msg)
+              done)
+          done;
+          match err with
+          | Some msg -> Error msg
+          | None -> Ok ({ head; values }, idx + 1 + n_cards))))
+;;
+
+let collect_mat_liso_tape (t : tape) : (int, int) Hashtbl.t =
+  let n = tape_length t in
+  let tbl = Hashtbl.create 16 in
+  for i = 0 to n - 1 do
+    let mat = Array.unsafe_get t.mat i in
+    let mf = Array.unsafe_get t.mf i in
+    let mt = Array.unsafe_get t.mt i in
+    if mat > 0 && mf = 1 && mt = 451 && not (Hashtbl.mem tbl mat)
+    then (
+      if i + 1 < n
+         && Array.unsafe_get t.mat (i + 1) = mat
+         && Array.unsafe_get t.mf (i + 1) = 1
+         && Array.unsafe_get t.mt (i + 1) = 451
+      then (
+        match parse_cont_tape t (i + 1) with
+        | Ok h2 when h2.l2 >= 0 && h2.l2 <= 9 -> Hashtbl.replace tbl mat h2.l2
+        | _ -> ()))
+    else if mat > 0 && mf = 8 && mt = 457 && not (Hashtbl.mem tbl mat)
+    then (
+      match parse_cont_tape t i with
+      | Ok h when h.l2 >= 0 && h.l2 <= 9 -> Hashtbl.replace tbl mat h.l2
       | _ -> ())
   done;
   tbl

@@ -37,6 +37,18 @@ type list_rec =
   ; values : float array
   }
 
+(** Struct-of-arrays ENDF tape: the original text plus flat immediate arrays of per-card
+    line bounds and MAT/MF/MT identifiers. Eliminates per-card heap records and
+    [String.sub] allocations during tape ingestion. *)
+type tape =
+  { text : string
+  ; line_start : int array
+  ; line_end : int array
+  ; mat : int array
+  ; mf : int array
+  ; mt : int array
+  }
+
 (** {1 Fields} *)
 
 (** Reference ENDF/Fortran float parser (exponent-marker normalization, then
@@ -103,3 +115,45 @@ val za_liso_to_nuclide_id : za:int -> liso:int -> (Nuclide_id.t, string) result
 
 (** MAT -> LISO map from MF=1/MT=451 or MF=8/MT=457 records on the same tape. *)
 val collect_mat_liso : card array -> (int, int) Hashtbl.t
+
+(** {1 Zero-copy Struct-of-Arrays Tape} *)
+
+(** Number of cards in [tape]. *)
+val tape_length : tape -> int
+
+(** Scans [text] into a struct-of-arrays [tape], skipping blank lines. Returns the exact
+    same MAT/MF/MT tags and first error as [read_cards]. *)
+val read_tape : string -> (tape, string) result
+
+(** Converts a legacy [card array] into a [tape] (for card-array entry points and tests). *)
+val tape_of_cards : card array -> tape
+
+(** Allocation-free fast parse of ENDF float field [col] ([0 .. 5]) on line
+    [text.[a .. b - 1]]; returns unboxed [nan] when [parse_endf_float_reference] is
+    needed. *)
+val parse_float_field_fast : string -> int -> int -> int -> float#
+[@@zero_alloc]
+
+(** Allocation-free fast parse of ENDF integer field [col] ([0 .. 5]) on line
+    [text.[a .. b - 1]]; returns [int_field_defer] when [parse_endf_int] is needed. *)
+val parse_int_field_fast : string -> int -> int -> int -> int
+[@@zero_alloc]
+
+(** Parses card [idx] of [tape] as an ENDF CONT record without allocating field strings. *)
+val parse_cont_tape : tape -> int -> (cont, string) result
+
+(** Reads the LIST record whose header is card [idx] of [tape], optionally skipping the
+    first [skip_first] words (e.g. Hollerith title words in GENDF MF=1/MT=451). *)
+val read_list_tape : ?skip_first:int -> tape -> int -> (list_rec * int, string) result
+
+(** Reads the LIST record whose header is card [idx] of [tape] into a caller-owned
+    reusable buffer [buf] (grown on demand). Returns [(head, buf_out, n1, next_idx)]. *)
+val read_list_tape_reuse
+  :  ?skip_first:int
+  -> buf:float array
+  -> tape
+  -> int
+  -> (cont * float array * int * int, string) result
+
+(** MAT -> LISO map from MF=1/MT=451 or MF=8/MT=457 records directly on a [tape]. *)
+val collect_mat_liso_tape : tape -> (int, int) Hashtbl.t

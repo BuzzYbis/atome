@@ -51,6 +51,14 @@ type sparse_entry =
   ; value : float
   }
 
+type csr_scatter =
+  { n_rows : int
+  ; n_cols : int
+  ; indptr : int array
+  ; indices : int array
+  ; values : float array
+  }
+
 type gendf_nuclide =
   { zai : Nuclide_id.t
   ; atomic_mass_amu : float
@@ -59,7 +67,8 @@ type gendf_nuclide =
   ; sigma0_grid_b : Units.barn Units.qty array
   ; sigma_inf : float array (** [N_rx * G], canonical rx_names order *)
   ; f_factors : float array (** [N_rx_ss * N_T * N_s0 * G], canonical rx_ss_names order *)
-  ; scatter_l : sparse_entry list array (** len = legendre_max + 1 *)
+  ; scatter_l : csr_scatter array
+  (** len = legendre_max + 1; direct CSR, row=dst col=src *)
   ; inv_vel_s_per_cm : float array option
   (** [G] from MT=259, converted from NJOY s/m to s/cm *)
   ; chi_prompt : float array (** [G] *)
@@ -72,6 +81,12 @@ type gendf_nuclide =
   ; nu_delayed_per_family : float array option
   (** [I_del * G] per-family delayed nu if available *)
   }
+
+(** Canonical immutable reaction names of [sigma_inf] rows (safe across domains). *)
+val rx_names_i : string iarray
+
+(** Canonical immutable self-shielded reaction names of [f_factors] rows. *)
+val rx_ss_names_i : string iarray
 
 (** Canonical reaction names of [sigma_inf] rows. *)
 val rx_names : string array

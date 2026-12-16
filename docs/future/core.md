@@ -42,6 +42,17 @@
 
 ---
 
+## M11 — Layered Proof Stack (Post-Split): Rocq + Creusot Opaque-Op + CUDA Op-Graph / Faial
+
+- **Objectives:** Close the remaining semantic gap between mathematical specification, optimized CPU SIMD loops, and CUDA `.cu` source code inside `atome-project/core` — isolated in its own dedicated Rocq/Faial opam environment (zero conflict with `atome-ndgen`'s OxCaml `5.4.0+ox` switch).
+- **Technical Scope:**
+  1. **Creusot Opaque-Op SIMD Loop Proofs:** Generalize safe SIMD loop kernels (`envelope.rs`, batched TDMA, EOS Newton) over a small `Lane` trait with opaque `#[logic]` FP operations so Creusot proves exact lane-for-lane scalar equivalence across all lengths `n` and remainders (`#[trusted]` confined strictly to the 8-op `Simd<f64, N>` / `f64` leaf impls, checked on silicon by `to_bits()` tests).
+  2. **CUDA Source ↔ Mirror Op-Graph Link & Race Freedom (`Faial`):** Generalize `kernel_emulation` with a recording `real_t` DAG type comparing `.cu` thread operation graphs and memory accesses against Creusot-proved Rust mirrors (`cmfd_resident.cu` first, then `sp3_bsr_kernels.cu`, `subchannel_th.cu`, `cram16_batched.cu`) under permuted block-arrival schedules for ticket reductions; run `Faial` across all 4 `.cu` files for sound data-race freedom.
+  3. **Rocq Floating-Point Accuracy Layer (`Flocq` + `VCFloat2` + `LAProof` + `Interval`):** Prove rigorous IEEE-754 error bounds for (a) the degree-9 × 64 Chebyshev `mox_k` table against the `1e-8 K` gate, (b) `fmad=true` contraction bounds per GPU SpMV row / dot product, and (c) `f32` Jacobi preconditioner and block-tree reduction rounding bounds, checking `why3find -> Rocq` discharge of Creusot Why3 goals.
+- **Exit Gates:** `Faial` passes cleanly on all 4 `.cu` files; `cmfd_resident.cu` and `sp3_bsr_kernels.cu` pass op-graph equivalence against Creusot-proved mirrors; Rocq theorems check in CI with zero `Admitted` lemmas.
+
+---
+
 ## M20 — Multi-Reactor Core: Cartesian `XYZ`, Thermal Upscatter & Multi-Coolant EOS
 
 - **Objectives:** Expand beyond hexagonal fast reactors so `core` handles Light Water Reactors (PWR/BWR/SMR), Lead/LBE, Gas-cooled, and Molten-Salt cores identically via `atome-sdk`.

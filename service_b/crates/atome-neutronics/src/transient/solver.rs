@@ -2,10 +2,13 @@
 //! Alg. 3.1), and verification fallback `DirectImplicit` (`BDF-1` startup / variable-step `BDF-2`,
 //! `ATOME-SPEC-02` Eq. 3.12).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
 use atome_data::{
     CoreBoundaryInputs, FluxVec, SolverErr, StepStats, ThField, ThermalHydraulicsModel,
 };
-use atome_kernel::cast::usize_to_f64;
+use atome_kernel::cast::{u64_to_f64, usize_to_f64};
 use atome_kernel::pcqm_ctrl::{
     bdf2_coeffs_f64, pcqm_accept_next_dt_f64, pcqm_halve_budget_next, pcqm_reject_halve_f64,
 };
@@ -24,6 +27,23 @@ use crate::krylov::{PrecondKind, bicgstab_matrix_free, dot, gmres_matrix_free};
 use crate::sp3::MeshSparsityPattern;
 
 const MAX_PCQM_REJECTIONS: usize = 64;
+
+/// Phase timer indices for [`take_transient_phase_secs`]:
+/// `[0]=xs, [1]=asm, [2]=prec_build, [3]=cmfd_build, [4]=gmres_a, [5]=gmres_m, [6]=gmres_cmfd, [7]=prk, [8]=th`.
+static TRANS_PHASE_NS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+#[inline]
+fn add_phase_ns(slot: usize, t0: Instant) {
+    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    TRANS_PHASE_NS[slot].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// Resets and returns the cumulative transient solver phase timings `[s]`:
+/// `[xs, asm, prec_build, cmfd_build, gmres_a, gmres_m, gmres_cmfd, prk, th]`.
+#[must_use]
+pub fn take_transient_phase_secs() -> [f64; 9] {
+    std::array::from_fn(|i| u64_to_f64(TRANS_PHASE_NS[i].swap(0, Ordering::Relaxed)) * 1.0e-9)
+}
 
 /// Core space-time neutronics-TH transient solver contract (`ATOME-SPEC-02` Sec. 6.3).
 pub trait TransientSolver: Send + Sync {
@@ -136,7 +156,16 @@ impl FvmTransientSolver {
         xs: &atome_data::MacroXsField,
     ) -> Result<MultiGroupOperator, SolverErr> {
         if let Some(pat) = &self.pattern {
-            MultiGroupOperator::assemble_with_pattern(neut.mode(), mesh, xs, PrecondKind::Auto, pat)
+            // Transient steps factorize the time-shifted operator `(gamma_t V^-1 + M_gg)` inside
+            // `solve_space_time_linear`; passing `PrecondKind::None` avoids building `G` unused
+            // steady-state preconditioners on every Picard iteration.
+            MultiGroupOperator::assemble_with_pattern(
+                neut.mode(),
+                mesh,
+                xs,
+                PrecondKind::BlockJacobi,
+                pat,
+            )
         } else {
             neut.assemble_system(mesh, xs)
         }
@@ -224,34 +253,93 @@ impl FvmTransientSolver {
         let total = op.total_dof();
         let inv_k0 = 1.0 / state.k0_ref;
         let w1: Vec<f64> = weights.iter().map(|w| w.w1).collect();
-        let precond = op.build_time_shifted_precond(
+        let t_pb = Instant::now();
+        let precond = op.build_time_shifted_precond_with_kind(
             gamma_t,
             &state.ref_volumes,
             self.config.include_phi2_time_deriv,
+            PrecondKind::Ic0,
         )?;
-        let inner_tol = (self.config.linear_tol * 0.1).clamp(1.0e-14, 1.0e-8);
-        let apply_a = |x: &[f64]| -> Result<Vec<f64>, SolverErr> {
-            let mut y = op.apply_time_shifted_m(
+        add_phase_ns(2, t_pb);
+        let use_cmfd = !std::env::var("ATOME_TRANSIENT_CMFD")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
+        let t_cb = Instant::now();
+        let st_cmfd = if use_cmfd {
+            op.build_space_time_1g_cmfd(
                 gamma_t,
                 &state.ref_volumes,
                 self.config.include_phi2_time_deriv,
+                inv_k0,
+                &w1,
+                &state.flux.0,
+            )?
+        } else {
+            None
+        };
+        add_phase_ns(3, t_cb);
+        let use_fast_ilu = !self.config.allow_upscatter && !op.has_upscatter;
+        let inner_tol = (self.config.linear_tol * 0.1).clamp(1.0e-14, 1.0e-8);
+        let cmfd_tol = (self.config.linear_tol * 1.0e4).clamp(1.0e-10, 1.0e-3);
+        let cmfd_max_iters = if self.config.linear_tol < 1.0e-10 {
+            80
+        } else {
+            25
+        };
+        let apply_a = |x: &[f64]| -> Result<Vec<f64>, SolverErr> {
+            let ta = Instant::now();
+            let y = op.apply_space_time_a(
+                gamma_t,
+                &state.ref_volumes,
+                self.config.include_phi2_time_deriv,
+                inv_k0,
+                &w1,
                 x,
             )?;
-            let fiss = op.apply_transient_fission(inv_k0, &w1, x)?;
-            for (yi, &fi) in y.iter_mut().zip(fiss.iter()) {
-                *yi -= fi;
-            }
+            add_phase_ns(4, ta);
             Ok(y)
         };
         let apply_prec = |r: &[f64]| -> Result<Vec<f64>, SolverErr> {
-            op.solve_time_shifted_m_inv(
-                &precond,
-                r,
-                inner_tol,
-                self.config.allow_upscatter,
-                2000,
-                None,
-            )
+            let tm = Instant::now();
+            let mut y = if use_fast_ilu {
+                op.apply_time_shifted_m_precond(&precond, r, 2)?
+            } else {
+                op.solve_time_shifted_m_inv(
+                    &precond,
+                    r,
+                    inner_tol,
+                    self.config.allow_upscatter,
+                    2000,
+                    None,
+                )?
+            };
+            add_phase_ns(5, tm);
+            if let Some(cmfd) = &st_cmfd {
+                if use_fast_ilu {
+                    let ta = Instant::now();
+                    let b_c = op.restrict_space_time_residual_row0(
+                        gamma_t,
+                        &state.ref_volumes,
+                        inv_k0,
+                        &w1,
+                        r,
+                        &y,
+                    )?;
+                    add_phase_ns(4, ta);
+                    let tc = Instant::now();
+                    if let Some(e_c) = cmfd.solve_coarse_rhs(b_c, cmfd_tol, cmfd_max_iters) {
+                        cmfd.prolong_add(&e_c, &mut y);
+                    }
+                    add_phase_ns(6, tc);
+                } else {
+                    let tc = Instant::now();
+                    let fy = op.apply_transient_fission(inv_k0, &w1, &y)?;
+                    if let Some(e_c) = cmfd.solve_correction(&fy, cmfd_tol) {
+                        cmfd.prolong_add(&e_c, &mut y);
+                    }
+                    add_phase_ns(6, tc);
+                }
+            }
+            Ok(y)
         };
         if let Ok((sol, iters)) = gmres_matrix_free(
             total,
@@ -459,6 +547,10 @@ impl FvmTransientSolver {
         Ok(Some((flux_next, shape_next, y_corr.p, prk_next)))
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "coupled transient Picard loop integrates prompt expansion, XS eval, space-time solve, PCQM/BDF projection, decay heat, implicit TH, and Aitken relaxation"
+    )]
     fn solve_step_neutronics_and_th(
         &self,
         models: &SolverModels<'_>,
@@ -482,6 +574,8 @@ impl FvmTransientSolver {
 
         let mut th_trial = state.th_field.clone();
         let mut eps_z_trial = state.eps_z;
+        let mut prev_teff_res: Option<Vec<f64>> = None;
+        let mut prev_omega = 1.0_f64;
         let mut flux_guess = state.flux.0.clone();
         let mut total_krylov = 0_usize;
 
@@ -496,6 +590,7 @@ impl FvmTransientSolver {
             };
             let z_eff =
                 self.effective_rod_positions(models.bc, eps_z_trial, state.delta_z_cr_struct_cm);
+            let t_xs = Instant::now();
             let macro_xs = models.xs.evaluate_macro_xs_with_strains(
                 mesh,
                 &th_trial,
@@ -504,7 +599,10 @@ impl FvmTransientSolver {
                 eps_r_trial,
                 eps_z_trial,
             )?;
+            add_phase_ns(0, t_xs);
+            let t_asm = Instant::now();
             let op = self.assemble_op(models.neut, mesh, &macro_xs)?;
+            add_phase_ns(1, t_asm);
             let rhs =
                 self.build_space_time_rhs(&op, state, &weights, bdf_coeffs, dt_s, q_ext_next)?;
 
@@ -513,6 +611,7 @@ impl FvmTransientSolver {
             total_krylov = total_krylov.saturating_add(kit);
             flux_guess.clone_from(&phi_lin.0);
 
+            let t_prk = Instant::now();
             let (flux_next, shape_next, p_corr, prk_next) = if use_pcqm {
                 let Some(pcqm_res) =
                     self.pcqm_correct_or_reject(&op, state, &phi_lin, dt_s, q_ext_next)?
@@ -523,6 +622,7 @@ impl FvmTransientSolver {
             } else {
                 self.direct_post_project(&op, state, phi_lin, q_ext_next)?
             };
+            add_phase_ns(7, t_prk);
 
             let (_, q_decay_next) = op.cell_prompt_and_decay_power(&flux_next.0)?;
             let (h_next, _) = advance_decay_heat_precursors(
@@ -542,6 +642,7 @@ impl FvmTransientSolver {
                 self.config.cell_to_th_node.as_deref(),
             )?;
 
+            let t_th = Instant::now();
             let th_next = if self.config.couple_th {
                 models
                     .th
@@ -549,15 +650,17 @@ impl FvmTransientSolver {
             } else {
                 state.th_field.clone()
             };
+            add_phase_ns(8, t_th);
             let eps_z_next = self
                 .config
                 .expansion
                 .map_or(0.0, |exp| Self::eval_prompt_axial_strain(&exp, &th_next));
 
             let dt_eff_diff = Self::max_teff_diff_k(&th_next, &th_trial);
+            let eps_z_tol = (self.config.th_picard_tol_k * 2.0e-5).max(1.0e-12);
             let done = !self.config.couple_th
                 || (dt_eff_diff < self.config.th_picard_tol_k
-                    && (eps_z_next - eps_z_trial).abs() < 1.0e-12)
+                    && (eps_z_next - eps_z_trial).abs() < eps_z_tol)
                 || iter_idx + 1 == max_picard;
             if done {
                 return Ok(Some(TrialOutcome {
@@ -575,8 +678,49 @@ impl FvmTransientSolver {
                     krylov_iters: total_krylov,
                 }));
             }
-            th_trial = th_next;
-            eps_z_trial = eps_z_next;
+            // Scalar Aitken Delta^2 relaxation on TH-neutronics Picard iterations: damps
+            // strong negative-feedback oscillations (Doppler + axial expansion) cleanly without
+            // altering the converged fixed point.
+            let curr_res: Vec<f64> = th_next
+                .t_eff
+                .iter()
+                .zip(th_trial.t_eff.iter())
+                .map(|(a, b)| a.get() - b.get())
+                .collect();
+            let omega = if let Some(prev_r) = &prev_teff_res {
+                let mut num = 0.0_f64;
+                let mut den = 0.0_f64;
+                for (&r0, &r1) in prev_r.iter().zip(&curr_res) {
+                    let dr = r1 - r0;
+                    num += r0 * dr;
+                    den += dr * dr;
+                }
+                if den > 1.0e-24 && num.is_finite() {
+                    (-prev_omega * num / den).clamp(0.35, 1.0)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            prev_teff_res = Some(curr_res);
+            prev_omega = omega;
+            if omega < 0.999_999 {
+                let blend_k = |old: atome_data::Kelvin, new: atome_data::Kelvin| {
+                    atome_data::Kelvin::new(old.get() + omega * (new.get() - old.get()))
+                };
+                for i in 0..th_trial.t_eff.len() {
+                    th_trial.t_eff[i] = blend_k(th_trial.t_eff[i], th_next.t_eff[i]);
+                    th_trial.t_na[i] = blend_k(th_trial.t_na[i], th_next.t_na[i]);
+                    th_trial.t_clad_outer[i] =
+                        blend_k(th_trial.t_clad_outer[i], th_next.t_clad_outer[i]);
+                    th_trial.rho_na[i] += omega * (th_next.rho_na[i] - th_trial.rho_na[i]);
+                }
+                eps_z_trial += omega * (eps_z_next - eps_z_trial);
+            } else {
+                th_trial = th_next;
+                eps_z_trial = eps_z_next;
+            }
         }
         Err(SolverErr::NonConverged(
             "Transient inner TH Picard loop exhausted".to_string(),

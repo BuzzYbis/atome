@@ -409,7 +409,8 @@ let compute_sph_from_rate_ratios ~ref_rate ~hom_rate ~ref_flux ~hom_flux ~n_grou
   else if Array.length hom_rate <> len
           || Array.length ref_flux <> len
           || Array.length hom_flux <> len
-  then Error "ref_rate, hom_rate, ref_flux, and hom_flux lengths must equal n_reg * n_groups"
+  then
+    Error "ref_rate, hom_rate, ref_flux, and hom_flux lengths must equal n_reg * n_groups"
   else (
     let n_reg = len / n_groups in
     let err = ref None in
@@ -617,7 +618,8 @@ let sph_vw_from_openmc_statepoint
         (match read_openmc_tally_mean ~h5_path ~tally_id ~score:rate_score () with
          | Error _ as e -> e
          | Ok rate ->
-           if Array.length flux <> n_reg * n_groups || Array.length rate <> n_reg * n_groups
+           if Array.length flux <> n_reg * n_groups
+              || Array.length rate <> n_reg * n_groups
            then Error "OpenMC tally length mismatch against n_reg * n_groups"
            else Ok (flux, rate))
     in
