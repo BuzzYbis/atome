@@ -7,6 +7,7 @@ mod envelope;
 pub mod krylov;
 mod ndchol;
 pub mod nem;
+pub mod sn;
 pub mod sp3;
 pub mod transient;
 pub mod wielandt_iter;
@@ -50,6 +51,10 @@ pub use nem::{
     Sp3EigenModes, TransverseLeakageOrder, TrigonalNemConfig, TrigonalNemSolver, TwoNodeSp3Current,
     blend_partial_rod_macro_xs, compute_nodal_kinetics_params, solve_boundary_sp3_current,
     solve_two_node_sp3_current, sp3_1d_eigen_modes,
+};
+pub use sn::{
+    DiscreteAngle, SnAnisoScatter, SnConfig, SnEigenSolution, SnPrismSolver, SnQuadrature,
+    SnScatterOrder, build_quadrature, eval_real_sh,
 };
 pub use sp3::{
     MeshSparsityPattern, TransportMode, WithinGroupOperator, assemble_within_group,

@@ -146,145 +146,162 @@ let write_bundle ~out_dir (b : bundle) =
               "/metadata/decay_heat_ans51/lambda_h_s_inv"
               [| j_dh |]
               b.decay_heat.lambda_h_s_inv;
+            let write_nuclide ~prefix (nuc : nuclide_data) =
+              Hdf5.write_u32_scalar
+                fid
+                (prefix ^ "/scalars/zai")
+                (Nuclide_id.to_int nuc.zai);
+              Hdf5.write_f64_scalar
+                fid
+                (prefix ^ "/scalars/atomic_mass_amu")
+                nuc.atomic_mass_amu;
+              Hdf5.write_f64_scalar
+                fid
+                (prefix ^ "/scalars/decay_lambda_s_inv")
+                (Units.to_float nuc.decay_lambda_s_inv);
+              Hdf5.write_f64_scalar
+                fid
+                (prefix ^ "/scalars/lambda_sf_s_inv")
+                (Units.to_float nuc.lambda_sf_s_inv);
+              Hdf5.write_f64_scalar
+                fid
+                (prefix ^ "/scalars/kappa_prompt_ev")
+                (Units.to_float nuc.kappa_prompt_ev);
+              Hdf5.write_f64_scalar
+                fid
+                (prefix ^ "/scalars/kappa_decay_ev")
+                (Units.to_float nuc.kappa_decay_ev);
+              Hdf5.write_f64_scalar
+                fid
+                (prefix ^ "/scalars/kappa_capture_ev")
+                (Units.to_float nuc.kappa_capture_ev);
+              let kd = Array.length nuc.decay_branching.mode_id in
+              if kd > 0
+              then (
+                Hdf5.write_u8
+                  fid
+                  (prefix ^ "/decay_branching/mode_id")
+                  [| kd |]
+                  nuc.decay_branching.mode_id;
+                Hdf5.write_u32
+                  fid
+                  (prefix ^ "/decay_branching/target_zais")
+                  [| kd |]
+                  nuc.decay_branching.target_zais;
+                Hdf5.write_f64
+                  fid
+                  (prefix ^ "/decay_branching/branching_ratios")
+                  [| kd |]
+                  nuc.decay_branching.branching_ratios);
+              let kt = Array.length nuc.transmutation_branching.rx_id in
+              if kt > 0
+              then (
+                Hdf5.write_u8
+                  fid
+                  (prefix ^ "/transmutation_branching/rx_id")
+                  [| kt |]
+                  nuc.transmutation_branching.rx_id;
+                Hdf5.write_u32
+                  fid
+                  (prefix ^ "/transmutation_branching/target_zais")
+                  [| kt |]
+                  nuc.transmutation_branching.target_zais;
+                Hdf5.write_f64
+                  fid
+                  (prefix ^ "/transmutation_branching/isomeric_ratios")
+                  [| kt; g |]
+                  nuc.transmutation_branching.isomeric_ratios);
+              let ky = Array.length nuc.fission_yields.product_zais in
+              let ne = Array.length nuc.fission_yields.incident_energies_ev in
+              if ky > 0 && ne > 0
+              then (
+                Hdf5.write_f64
+                  fid
+                  (prefix ^ "/fission_yields/incident_energies_ev")
+                  [| ne |]
+                  nuc.fission_yields.incident_energies_ev;
+                Hdf5.write_u32
+                  fid
+                  (prefix ^ "/fission_yields/product_zais")
+                  [| ky |]
+                  nuc.fission_yields.product_zais;
+                Hdf5.write_f64
+                  fid
+                  (prefix ^ "/fission_yields/indep_yields")
+                  [| ne; ky |]
+                  nuc.fission_yields.indep_yields;
+                Hdf5.write_f64
+                  fid
+                  (prefix ^ "/fission_yields/cum_yields")
+                  [| ne; ky |]
+                  nuc.fission_yields.cum_yields);
+              let ksf = Array.length nuc.fission_yields.sf_product_zais in
+              if ksf > 0
+              then (
+                Hdf5.write_u32
+                  fid
+                  (prefix ^ "/fission_yields/sf_product_zais")
+                  [| ksf |]
+                  nuc.fission_yields.sf_product_zais;
+                Hdf5.write_f64
+                  fid
+                  (prefix ^ "/fission_yields/sf_yields")
+                  [| ksf |]
+                  nuc.fission_yields.sf_yields);
+              Hdf5.write_f64 fid (prefix ^ "/sigma_inf") [| n_rx; g |] nuc.sigma_inf;
+              Hdf5.write_f64
+                fid
+                (prefix ^ "/f_factors")
+                [| n_rx_ss; n_t; n_s0; g |]
+                nuc.f_factors;
+              Array.iteri
+                (fun l (m : csr_matrix) ->
+                  let sp = Printf.sprintf "%s/scatter_l%d" prefix l in
+                  let nnz = Array.length m.indices in
+                  Hdf5.write_u32 fid (sp ^ "/indptr") [| g + 1 |] m.indptr;
+                  Hdf5.write_u32 fid (sp ^ "/indices") [| nnz |] m.indices;
+                  Hdf5.write_f64 fid (sp ^ "/values") [| nnz |] m.values)
+                nuc.scatter_l;
+              Hdf5.write_f64
+                fid
+                (prefix ^ "/fission_spectra/chi_prompt")
+                [| g |]
+                nuc.chi_prompt;
+              Hdf5.write_f64
+                fid
+                (prefix ^ "/fission_spectra/chi_delayed")
+                [| i_del; g |]
+                nuc.chi_delayed;
+              Hdf5.write_f64
+                fid
+                (prefix ^ "/fission_spectra/nu_prompt")
+                [| g |]
+                nuc.nu_prompt;
+              Hdf5.write_f64
+                fid
+                (prefix ^ "/fission_spectra/nu_delayed")
+                [| i_del; g |]
+                nuc.nu_delayed
+            in
             Array.iter
               (fun (nuc : nuclide_data) ->
-                let prefix = "/nuclides/" ^ Nuclide_id.to_hdf5_group nuc.zai in
-                Hdf5.write_u32_scalar
-                  fid
-                  (prefix ^ "/scalars/zai")
-                  (Nuclide_id.to_int nuc.zai);
-                Hdf5.write_f64_scalar
-                  fid
-                  (prefix ^ "/scalars/atomic_mass_amu")
-                  nuc.atomic_mass_amu;
-                Hdf5.write_f64_scalar
-                  fid
-                  (prefix ^ "/scalars/decay_lambda_s_inv")
-                  (Units.to_float nuc.decay_lambda_s_inv);
-                Hdf5.write_f64_scalar
-                  fid
-                  (prefix ^ "/scalars/lambda_sf_s_inv")
-                  (Units.to_float nuc.lambda_sf_s_inv);
-                Hdf5.write_f64_scalar
-                  fid
-                  (prefix ^ "/scalars/kappa_prompt_ev")
-                  (Units.to_float nuc.kappa_prompt_ev);
-                Hdf5.write_f64_scalar
-                  fid
-                  (prefix ^ "/scalars/kappa_decay_ev")
-                  (Units.to_float nuc.kappa_decay_ev);
-                Hdf5.write_f64_scalar
-                  fid
-                  (prefix ^ "/scalars/kappa_capture_ev")
-                  (Units.to_float nuc.kappa_capture_ev);
-                let kd = Array.length nuc.decay_branching.mode_id in
-                if kd > 0
-                then (
-                  Hdf5.write_u8
-                    fid
-                    (prefix ^ "/decay_branching/mode_id")
-                    [| kd |]
-                    nuc.decay_branching.mode_id;
-                  Hdf5.write_u32
-                    fid
-                    (prefix ^ "/decay_branching/target_zais")
-                    [| kd |]
-                    nuc.decay_branching.target_zais;
-                  Hdf5.write_f64
-                    fid
-                    (prefix ^ "/decay_branching/branching_ratios")
-                    [| kd |]
-                    nuc.decay_branching.branching_ratios);
-                let kt = Array.length nuc.transmutation_branching.rx_id in
-                if kt > 0
-                then (
-                  Hdf5.write_u8
-                    fid
-                    (prefix ^ "/transmutation_branching/rx_id")
-                    [| kt |]
-                    nuc.transmutation_branching.rx_id;
-                  Hdf5.write_u32
-                    fid
-                    (prefix ^ "/transmutation_branching/target_zais")
-                    [| kt |]
-                    nuc.transmutation_branching.target_zais;
-                  Hdf5.write_f64
-                    fid
-                    (prefix ^ "/transmutation_branching/isomeric_ratios")
-                    [| kt; g |]
-                    nuc.transmutation_branching.isomeric_ratios);
-                let ky = Array.length nuc.fission_yields.product_zais in
-                let ne = Array.length nuc.fission_yields.incident_energies_ev in
-                if ky > 0 && ne > 0
-                then (
-                  Hdf5.write_f64
-                    fid
-                    (prefix ^ "/fission_yields/incident_energies_ev")
-                    [| ne |]
-                    nuc.fission_yields.incident_energies_ev;
-                  Hdf5.write_u32
-                    fid
-                    (prefix ^ "/fission_yields/product_zais")
-                    [| ky |]
-                    nuc.fission_yields.product_zais;
-                  Hdf5.write_f64
-                    fid
-                    (prefix ^ "/fission_yields/indep_yields")
-                    [| ne; ky |]
-                    nuc.fission_yields.indep_yields;
-                  Hdf5.write_f64
-                    fid
-                    (prefix ^ "/fission_yields/cum_yields")
-                    [| ne; ky |]
-                    nuc.fission_yields.cum_yields);
-                let ksf = Array.length nuc.fission_yields.sf_product_zais in
-                if ksf > 0
-                then (
-                  Hdf5.write_u32
-                    fid
-                    (prefix ^ "/fission_yields/sf_product_zais")
-                    [| ksf |]
-                    nuc.fission_yields.sf_product_zais;
-                  Hdf5.write_f64
-                    fid
-                    (prefix ^ "/fission_yields/sf_yields")
-                    [| ksf |]
-                    nuc.fission_yields.sf_yields);
-                Hdf5.write_f64 fid (prefix ^ "/sigma_inf") [| n_rx; g |] nuc.sigma_inf;
-                Hdf5.write_f64
-                  fid
-                  (prefix ^ "/f_factors")
-                  [| n_rx_ss; n_t; n_s0; g |]
-                  nuc.f_factors;
-                Array.iteri
-                  (fun l (m : csr_matrix) ->
-                    let sp = Printf.sprintf "%s/scatter_l%d" prefix l in
-                    let nnz = Array.length m.indices in
-                    Hdf5.write_u32 fid (sp ^ "/indptr") [| g + 1 |] m.indptr;
-                    Hdf5.write_u32 fid (sp ^ "/indices") [| nnz |] m.indices;
-                    Hdf5.write_f64 fid (sp ^ "/values") [| nnz |] m.values)
-                  nuc.scatter_l;
-                Hdf5.write_f64
-                  fid
-                  (prefix ^ "/fission_spectra/chi_prompt")
-                  [| g |]
-                  nuc.chi_prompt;
-                Hdf5.write_f64
-                  fid
-                  (prefix ^ "/fission_spectra/chi_delayed")
-                  [| i_del; g |]
-                  nuc.chi_delayed;
-                Hdf5.write_f64
-                  fid
-                  (prefix ^ "/fission_spectra/nu_prompt")
-                  [| g |]
-                  nuc.nu_prompt;
-                Hdf5.write_f64
-                  fid
-                  (prefix ^ "/fission_spectra/nu_delayed")
-                  [| i_del; g |]
-                  nuc.nu_delayed)
+                write_nuclide
+                  ~prefix:("/nuclides/" ^ Nuclide_id.to_hdf5_group nuc.zai)
+                  nuc)
               b.nuclides;
+            Array.iter
+              (fun (reg_id, reg_nucs) ->
+                Array.iter
+                  (fun (nuc : nuclide_data) ->
+                    let prefix =
+                      Printf.sprintf
+                        "/region_nuclides/%s/%s"
+                        reg_id
+                        (Nuclide_id.to_hdf5_group nuc.zai)
+                    in
+                    write_nuclide ~prefix nuc)
+                  reg_nucs)
+              b.region_nuclides;
             Array.iter
               (fun (reg_id, mu) ->
                 let path = Printf.sprintf "/macro_tables/%s/sph_factors" reg_id in

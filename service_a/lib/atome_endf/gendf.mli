@@ -44,6 +44,8 @@ type gendf_temp_block =
       the lowest-temperature block; empty on higher-temperature blocks). *)
   ; fission_mat_dst : float array
   (** [G] flux-weighted MF=6/MT=18 secondary emission spectrum (fallback if IG=0 absent) *)
+  ; fission_chi_dense : float array
+  (** [G * G] dense MF=6/MT=18 secondary distribution [dst * G + src] (or empty) *)
   ; fission_chi_ig0 : (int, float array) Hashtbl.t
   (** iz -> [G] from MF=6/MT=18 IG=0 record *)
   ; delayed_lambda_s_inv : float array option
@@ -70,6 +72,8 @@ type gendf_nuclide =
   ; inv_vel_s_per_cm : float array option
   (** [G] from MT=259, converted from NJOY s/m to s/cm *)
   ; chi_prompt : float array (** [G] *)
+  ; fission_chi_mat : csr_scatter option
+  (** Optional column-normalized MF=6/MT=18 prompt chi matrix [dst * G + src] *)
   ; nu_prompt : float array (** [G] *)
   ; nu_delayed : float array (** [G] total delayed nu from MT=455 *)
   ; chi_delayed : float array

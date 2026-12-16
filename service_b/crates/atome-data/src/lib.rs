@@ -924,6 +924,8 @@ pub struct NuclearDataBundle {
     /// Flat per-region pin power form factors (`mean == 1.0` per populated region).
     pin_recon_factors: Vec<f64>,
     nuclides: Vec<NuclideData>,
+    /// Optional per-region collapsed nuclide tables indexed by `region_ids` (`None` = fallback to `nuclides`).
+    region_nuclides: Option<Vec<Option<Vec<NuclideData>>>>,
     /// Schema `2.0.0` multigroup covariances (empty for `1.0.0` / `1.5.0`).
     covariances: Vec<NuclideCovariance>,
 }
@@ -1011,6 +1013,7 @@ impl NuclearDataBundle {
             pin_recon_offsets,
             pin_recon_factors,
             nuclides,
+            region_nuclides: None,
             covariances: Vec::new(),
         };
         bundle.validate()?;
@@ -1122,6 +1125,72 @@ impl NuclearDataBundle {
     #[must_use]
     pub fn has_pin_form_factors(&self) -> bool {
         !self.pin_recon_factors.is_empty()
+    }
+
+    /// Attaches optional per-region nuclide tables `/region_nuclides/{reg_id}/{Z_A_M}`,
+    /// validating region count, manifest `ZAI` alignment, and all nuclide invariants.
+    ///
+    /// # Errors
+    /// Returns `SolverErr::InvalidInput` if any region table count, ZAI order, or nuclide record
+    /// violates bundle invariants.
+    pub fn with_region_nuclides(
+        mut self,
+        region_nuclides: Vec<Option<Vec<NuclideData>>>,
+    ) -> Result<Self, SolverErr> {
+        let m = &self.manifest;
+        let g = m.num_groups;
+        let n_reg = m.region_ids.len();
+        if region_nuclides.len() != n_reg {
+            return Err(SolverErr::InvalidInput(format!(
+                "region_nuclides len {} != region_ids len {n_reg}",
+                region_nuclides.len()
+            )));
+        }
+        let idx_f = m
+            .rx_index("fission")
+            .ok_or_else(|| SolverErr::InvalidInput("missing 'fission' reaction".to_string()))?;
+        let mut any = false;
+        for (r_idx, reg_opt) in region_nuclides.iter().enumerate() {
+            if let Some(reg_nucs) = reg_opt {
+                any = true;
+                if reg_nucs.len() != m.nuclide_zais.len() {
+                    return Err(SolverErr::InvalidInput(format!(
+                        "region_nuclides '{}' count {} != {}",
+                        m.region_ids[r_idx],
+                        reg_nucs.len(),
+                        m.nuclide_zais.len()
+                    )));
+                }
+                for (k, (nuc, &expected_zai)) in reg_nucs.iter().zip(&m.nuclide_zais).enumerate() {
+                    if nuc.zai != expected_zai {
+                        return Err(SolverErr::InvalidInput(format!(
+                            "region_nuclides '{}' ZAI {} at {k} != {expected_zai}",
+                            m.region_ids[r_idx], nuc.zai
+                        )));
+                    }
+                    self.validate_nuclide_record(nuc, idx_f, g)?;
+                }
+            }
+        }
+        self.region_nuclides = if any { Some(region_nuclides) } else { None };
+        Ok(self)
+    }
+
+    /// True if this bundle carries region-collapsed nuclide tables.
+    #[must_use]
+    pub fn has_region_nuclides(&self) -> bool {
+        self.region_nuclides.is_some()
+    }
+
+    /// Returns the nuclide tables for `region_idx`, falling back to [`Self::nuclides`] when
+    /// no per-region table was populated for that region.
+    #[must_use]
+    pub fn nuclides_for_region(&self, region_idx: usize) -> &[NuclideData] {
+        self.region_nuclides
+            .as_ref()
+            .and_then(|by_reg| by_reg.get(region_idx))
+            .and_then(|opt| opt.as_deref())
+            .unwrap_or(&self.nuclides)
     }
 
     /// Returns slice of validated per-nuclide datasets in manifest ZAI order.
@@ -2238,6 +2307,51 @@ mod tests {
         let idx1 = m8c.index(5, 100, 1, 1).expect("idx1");
         assert_eq!(idx1 - idx0, 1);
         assert!(GpuBufferLayout::batched(33, 100, 2, 65).is_err());
+    }
+
+    #[test]
+    fn region_nuclides_validation_and_fallback() {
+        let mut p = minimal_valid_bundle_parts();
+        p.manifest.region_ids = vec!["reg0".to_string(), "reg1".to_string()];
+        let g = p.manifest.num_groups;
+        p.inv_vel = vec![1.0e-8; 2 * g];
+        p.esc.mean_chord_cm = vec![0.5, 0.5];
+        p.esc.dancoff = vec![0.2; 2 * g];
+        p.esc.sigma_e_cm_inv = vec![1.0; 2 * g];
+        let base_nuc = p.nucs[0].clone();
+        let mut reg0_nuc = base_nuc.clone();
+        reg0_nuc.sigma_inf[0] += 0.5;
+        let bundle = NuclearDataBundle::try_new(
+            p.manifest.clone(),
+            p.inv_vel.clone(),
+            p.esc.clone(),
+            p.dh.clone(),
+            p.sph.clone(),
+            p.nucs.clone(),
+        )
+        .unwrap();
+        assert!(!bundle.has_region_nuclides());
+        assert!(
+            (bundle.nuclides_for_region(0)[0].sigma_inf[0] - base_nuc.sigma_inf[0]).abs() < 1e-12
+        );
+
+        let with_reg = bundle
+            .with_region_nuclides(vec![Some(vec![reg0_nuc.clone()]), None])
+            .unwrap();
+        assert!(with_reg.has_region_nuclides());
+        assert!(
+            (with_reg.nuclides_for_region(0)[0].sigma_inf[0] - reg0_nuc.sigma_inf[0]).abs() < 1e-12
+        );
+        assert!(
+            (with_reg.nuclides_for_region(1)[0].sigma_inf[0] - base_nuc.sigma_inf[0]).abs() < 1e-12
+        );
+
+        let mut bad_zai = base_nuc;
+        bad_zai.zai = 922_380;
+        let err = with_reg
+            .with_region_nuclides(vec![Some(vec![bad_zai]), None])
+            .unwrap_err();
+        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
     }
 }
 

@@ -489,3 +489,76 @@ fn cross_language_schema_v20_covariances_roundtrip() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Multi-region `auto_slowing_down` collapse in Service A writes `/region_nuclides/` and Service B
+/// loads it cleanly while keeping backward-compatible loading when `/region_nuclides/` is absent.
+#[test]
+fn cross_language_multiregion_region_nuclides_and_backward_compat() {
+    let dir_compat = unique_temp_dir("compat_no_reg_nucs");
+    run_service_a(&[
+        "emit-synthetic-2g",
+        dir_compat.to_str().expect("UTF-8 compat dir"),
+    ]);
+    let compat_bundle =
+        load_bundle(&dir_compat).expect("load synthetic-2g without region_nuclides");
+    assert!(!compat_bundle.has_region_nuclides());
+    assert_eq!(
+        compat_bundle.nuclides_for_region(0),
+        compat_bundle.nuclides()
+    );
+    let _ = fs::remove_dir_all(&dir_compat);
+
+    let dir_mr = unique_temp_dir("multireg_collapse");
+    let fixtures = service_a_dir().join("test/fixtures");
+    let cfg_path = dir_mr.join("build_config_mr.json");
+    let cfg = format!(
+        r#"{{
+  "library_id": "JEFF-3.3-MINI-MR-2G",
+  "njoy_version": "2016.78",
+  "openmc_version": "0.15.0",
+  "allow_upscatter": false,
+  "region_ids": ["ic_mox", "steel_refl"],
+  "gendf_files": ["{gendf}"],
+  "mf1_mt458_files": ["{mt458}"],
+  "mf8_mt457_files": ["{mt457}"],
+  "mf8_mt454_files": ["{mt454}"],
+  "mf8_mt459_files": ["{mt459}"],
+  "target_bounds_ev": [1.0e7, 1.0e5, 1.0e-5],
+  "auto_slowing_down": true,
+  "bell_factor": 1.20,
+  "mean_chord_cm": [0.60, 0.80],
+  "dancoff": [0.35, 0.35, 0.35, 0.35, 0.15, 0.15, 0.15, 0.15]
+}}"#,
+        gendf = fixtures.join("mini_4g.gendf").display(),
+        mt458 = fixtures.join("u235_mf1_458.endf").display(),
+        mt457 = fixtures.join("pu239_mf8_457.endf").display(),
+        mt454 = fixtures.join("u235_mf8_454_459.endf").display(),
+        mt459 = fixtures.join("u235_mf8_454_459.endf").display(),
+    );
+    fs::write(&cfg_path, cfg).expect("write multireg config");
+    let out_dir = dir_mr.join("bundle");
+    run_service_a(&[
+        "build-from-endf",
+        cfg_path.to_str().expect("UTF-8 cfg"),
+        out_dir.to_str().expect("UTF-8 out"),
+    ]);
+
+    let bundle = load_bundle(&out_dir).expect("load multi-region collapsed bundle");
+    assert!(bundle.has_region_nuclides(), "expected /region_nuclides/");
+    let r0 = bundle.nuclides_for_region(0);
+    let r1 = bundle.nuclides_for_region(1);
+    assert_eq!(r0.len(), bundle.nuclides().len());
+    assert_eq!(r1.len(), bundle.nuclides().len());
+    assert_eq!(r0, bundle.nuclides(), "driver region 0 matches /nuclides/");
+    let max_diff = r0[0]
+        .sigma_inf
+        .iter()
+        .zip(&r1[0].sigma_inf)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff > 1.0e-6,
+        "expected distinct regional sigma_inf for ic_mox vs steel_refl, got max_diff={max_diff:e}"
+    );
+    let _ = fs::remove_dir_all(&dir_mr);
+}

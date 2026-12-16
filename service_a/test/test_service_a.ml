@@ -2356,6 +2356,419 @@ let test_slowing_down_spectrum_collapse () =
        Alcotest.(check int) "collapsed to 2G" 3 (Array.length c.meta.energy_bounds_ev))
 ;;
 
+let test_multiregion_collapse_and_region_nuclides_roundtrip () =
+  let open Atome_units in
+  let open Atome_bundle in
+  let g = 4 in
+  let i_del = Array.length Synthetic.jeff_delayed_lambda in
+  let n_rx = Array.length Synthetic.default_rx_names in
+  let n_rx_ss = Array.length Synthetic.default_rx_ss_names in
+  let n_t = Array.length Synthetic.default_temp_grid in
+  let n_s0 = Array.length Synthetic.default_s0_grid in
+  let fine_bounds = Array.map Units.ev [| 19.64e6; 1.0e6; 1.0e5; 1.0e3; 1.0e-5 |] in
+  let target_bounds = Array.map Units.ev [| 19.64e6; 1.0e5; 1.0e-5 |] in
+  let make_f_4g base_by_g slopes_t slopes_s0 =
+    let arr = Array.make (n_rx_ss * n_t * n_s0 * g) 1.0 in
+    let sqrt_t0 = Float.sqrt 293.6 in
+    for rx = 0 to n_rx_ss - 1 do
+      for t = 0 to n_t - 1 do
+        let st = Units.sqrt_kelvin Synthetic.default_temp_grid.(t) -. sqrt_t0 in
+        for s = 0 to n_s0 - 1 do
+          let ls0 = Float.log (Units.to_float Synthetic.default_s0_grid.(s)) in
+          for grp = 0 to g - 1 do
+            let v =
+              Float.max
+                0.2
+                (base_by_g.(rx).(grp) +. (slopes_t.(rx) *. st) +. (slopes_s0.(rx) *. ls0))
+            in
+            arr.((((((rx * n_t) + t) * n_s0) + s) * g) + grp) <- v
+          done
+        done
+      done
+    done;
+    arr
+  in
+  let make_dense_csr dense = Collapse.dense_to_csr ~g_coarse:g ~keep_diag:false dense in
+  (* Fissile Pu-239 with incident-energy-dependent chi_matrix *)
+  let pu_t = [| 7.5; 8.5; 12.0; 22.0 |] in
+  let pu_c = [| 0.2; 0.4; 1.5; 5.0 |] in
+  let pu_f = [| 1.8; 1.9; 3.5; 9.0 |] in
+  let pu_n2n = [| 0.02; 0.0; 0.0; 0.0 |] in
+  let pu_a = Array.init g (fun i -> pu_c.(i) +. pu_f.(i)) in
+  let pu_nu_p = [| 3.02; 2.98; 2.86; 2.83 |] in
+  let pu_sig = Array.make (n_rx * g) 0.0 in
+  let pu_chi_d = Array.make (i_del * g) 0.0 in
+  let pu_nu_d = Array.make (i_del * g) 0.0 in
+  for grp = 0 to g - 1 do
+    let nu_d_tot = 0.0021 in
+    pu_sig.((0 * g) + grp) <- pu_t.(grp);
+    pu_sig.((1 * g) + grp) <- pu_a.(grp);
+    pu_sig.((2 * g) + grp) <- pu_c.(grp);
+    pu_sig.((3 * g) + grp) <- pu_f.(grp);
+    pu_sig.((4 * g) + grp) <- pu_n2n.(grp);
+    pu_sig.((7 * g) + grp) <- (pu_nu_p.(grp) +. nu_d_tot) *. pu_f.(grp);
+    pu_sig.((8 * g) + grp) <- pu_a.(grp) +. pu_n2n.(grp);
+    for d = 0 to i_del - 1 do
+      pu_chi_d.((d * g) + grp) <- (if grp = 0 then 1.0 else 0.0);
+      pu_nu_d.((d * g) + grp) <- nu_d_tot /. float_of_int i_del
+    done
+  done;
+  let pu_off =
+    [| 0.0; 0.0; 0.0; 0.0; 0.6; 0.0; 0.0; 0.0; 0.2; 0.8; 0.0; 0.0; 0.0; 0.1; 1.2; 0.0 |]
+  in
+  let pu_s0 =
+    Synthetic.build_s0_csr_with_groupr_closure
+      ~g
+      ~sig_t:pu_t
+      ~sig_a:pu_a
+      ~sig_n2n:pu_n2n
+      ~off_diag_dense:pu_off
+  in
+  let pu_s1_dense = Array.make (g * g) 0.0 in
+  pu_s1_dense.(0) <- 1.2;
+  pu_s1_dense.((1 * g) + 1) <- 1.0;
+  pu_s1_dense.((2 * g) + 2) <- 0.6;
+  pu_s1_dense.((3 * g) + 3) <- 0.3;
+  let pu_chi_dense =
+    [| 0.65
+     ; 0.55
+     ; 0.15
+     ; 0.10
+     ; 0.25
+     ; 0.30
+     ; 0.20
+     ; 0.15
+     ; 0.08
+     ; 0.10
+     ; 0.40
+     ; 0.40
+     ; 0.02
+     ; 0.05
+     ; 0.25
+     ; 0.35
+    |]
+  in
+  let pu_f_factors =
+    make_f_4g
+      [| [| 0.90; 0.90; 0.85; 0.85 |]
+       ; [| 0.86; 0.86; 0.80; 0.80 |]
+       ; [| 0.96; 0.96; 0.88; 0.88 |]
+       ; [| 0.95; 0.95; 0.93; 0.93 |]
+       ; [| 1.00; 1.00; 1.00; 1.00 |]
+      |]
+      [| -0.001; -0.002; -0.0005; 0.0; 0.0 |]
+      [| 0.008; 0.012; 0.002; 0.004; 0.0 |]
+  in
+  let pu239 : Types.nuclide_data =
+    { zai = Synthetic.must_zai 94 239 0
+    ; atomic_mass_amu = 239.05216
+    ; decay_lambda_s_inv = Units.s_inv 0.0
+    ; lambda_sf_s_inv = Units.s_inv 0.0
+    ; kappa_prompt_ev = Units.ev 198.9e6
+    ; kappa_decay_ev = Units.ev 8.5e6
+    ; kappa_capture_ev = Units.ev 6.5e6
+    ; sigma_inf = pu_sig
+    ; f_factors = pu_f_factors
+    ; scatter_l =
+        [| pu_s0
+         ; make_dense_csr pu_s1_dense
+         ; Synthetic.zero_csr g
+         ; Synthetic.zero_csr g
+        |]
+    ; chi_prompt = [| 0.65; 0.25; 0.08; 0.02 |]
+    ; chi_matrix = Some (make_dense_csr pu_chi_dense)
+    ; chi_delayed = pu_chi_d
+    ; nu_prompt = pu_nu_p
+    ; nu_delayed = pu_nu_d
+    ; decay_branching = { mode_id = [||]; target_zais = [||]; branching_ratios = [||] }
+    ; transmutation_branching =
+        { rx_id = [||]; target_zais = [||]; isomeric_ratios = [||] }
+    ; fission_yields =
+        { incident_energies_ev = [||]
+        ; product_zais = [||]
+        ; indep_yields = [||]
+        ; cum_yields = [||]
+        ; sf_product_zais = [||]
+        ; sf_yields = [||]
+        }
+    }
+  in
+  (* Resonant Fe-56 scatterer with strong elastic dip across fine groups and P1 scatter *)
+  let fe_t = [| 2.2; 7.2; 3.4; 4.8 |] in
+  let fe_c = [| 0.01; 0.03; 0.05; 0.08 |] in
+  let fe_n2n = [| 0.01; 0.0; 0.0; 0.0 |] in
+  let fe_sig = Array.make (n_rx * g) 0.0 in
+  for grp = 0 to g - 1 do
+    fe_sig.((0 * g) + grp) <- fe_t.(grp);
+    fe_sig.((1 * g) + grp) <- fe_c.(grp);
+    fe_sig.((2 * g) + grp) <- fe_c.(grp);
+    fe_sig.((4 * g) + grp) <- fe_n2n.(grp);
+    fe_sig.((8 * g) + grp) <- fe_c.(grp) +. fe_n2n.(grp)
+  done;
+  let fe_off =
+    [| 0.0
+     ; 0.0
+     ; 0.0
+     ; 0.0
+     ; 0.45
+     ; 0.0
+     ; 0.0
+     ; 0.0
+     ; 0.05
+     ; 0.65
+     ; 0.0
+     ; 0.0
+     ; 0.0
+     ; 0.05
+     ; 0.55
+     ; 0.0
+    |]
+  in
+  let fe_s0 =
+    Synthetic.build_s0_csr_with_groupr_closure
+      ~g
+      ~sig_t:fe_t
+      ~sig_a:fe_c
+      ~sig_n2n:fe_n2n
+      ~off_diag_dense:fe_off
+  in
+  let fe_s1_dense = Array.make (g * g) 0.0 in
+  fe_s1_dense.(0) <- 0.8;
+  fe_s1_dense.((1 * g) + 1) <- 1.8;
+  fe_s1_dense.((2 * g) + 2) <- 0.6;
+  fe_s1_dense.((3 * g) + 3) <- 0.4;
+  let fe_f_factors =
+    make_f_4g
+      [| [| 0.94; 0.94; 0.92; 0.92 |]
+       ; [| 0.97; 0.97; 0.95; 0.95 |]
+       ; [| 1.00; 1.00; 1.00; 1.00 |]
+       ; [| 0.94; 0.94; 0.92; 0.92 |]
+       ; [| 1.00; 1.00; 1.00; 1.00 |]
+      |]
+      [| -0.0005; -0.0004; 0.0; -0.0005; 0.0 |]
+      [| 0.004; 0.003; 0.0; 0.004; 0.0 |]
+  in
+  let fe56 : Types.nuclide_data =
+    { zai = Synthetic.must_zai 26 56 0
+    ; atomic_mass_amu = 55.9349
+    ; decay_lambda_s_inv = Units.s_inv 0.0
+    ; lambda_sf_s_inv = Units.s_inv 0.0
+    ; kappa_prompt_ev = Units.ev 0.0
+    ; kappa_decay_ev = Units.ev 0.0
+    ; kappa_capture_ev = Units.ev 7.6e6
+    ; sigma_inf = fe_sig
+    ; f_factors = fe_f_factors
+    ; scatter_l =
+        [| fe_s0
+         ; make_dense_csr fe_s1_dense
+         ; Synthetic.zero_csr g
+         ; Synthetic.zero_csr g
+        |]
+    ; chi_prompt = [| 0.0; 0.0; 0.0; 0.0 |]
+    ; chi_matrix = None
+    ; chi_delayed = Array.make (i_del * g) 0.0
+    ; nu_prompt = [| 0.0; 0.0; 0.0; 0.0 |]
+    ; nu_delayed = Array.make (i_del * g) 0.0
+    ; decay_branching = { mode_id = [||]; target_zais = [||]; branching_ratios = [||] }
+    ; transmutation_branching =
+        { rx_id = [||]; target_zais = [||]; isomeric_ratios = [||] }
+    ; fission_yields =
+        { incident_energies_ev = [||]
+        ; product_zais = [||]
+        ; indep_yields = [||]
+        ; cum_yields = [||]
+        ; sf_product_zais = [||]
+        ; sf_yields = [||]
+        }
+    }
+  in
+  let b4 : Types.bundle =
+    { meta =
+        { library_id = "SYNTH-4G-MULTIREG"
+        ; sha256_provenance =
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ; njoy_version = "2016.80"
+        ; openmc_version = "0.15.3"
+        ; hdf5_version = Hdf5.libversion ()
+        ; energy_bounds_ev = fine_bounds
+        ; delayed_lambda_s_inv = Synthetic.jeff_delayed_lambda
+        ; legendre_order_max = 3
+        ; allow_upscatter = false
+        ; temperature_grid_k = Synthetic.default_temp_grid
+        ; sigma0_grid_b = Synthetic.default_s0_grid
+        ; region_ids = [| "ic_mox"; "steel_refl" |]
+        ; rx_names = Synthetic.default_rx_names
+        ; rx_ss_names = Synthetic.default_rx_ss_names
+        }
+    ; inv_velocity_s_per_cm =
+        [| 1.0e-9; 3.0e-9; 3.0e-8; 4.0e-7; 1.0e-9; 3.0e-9; 3.0e-8; 4.0e-7 |]
+    ; escape_xs =
+        { bell_factor = 1.2
+        ; mean_chord_cm = [| 0.6; 1.2 |]
+        ; dancoff = Array.make (2 * g) 0.3
+        ; sigma_e_cm_inv = Array.make (2 * g) 1.0
+        }
+    ; decay_heat = { alpha_h = [| 1.0 |]; lambda_h_s_inv = [| 0.01 |] }
+    ; sph_factors = [||]
+    ; pin_form_factors = [||]
+    ; nuclides = [| pu239; fe56 |]
+    ; region_nuclides = [||]
+    ; covariances = [||]
+    }
+  in
+  let region_mixtures =
+    [ "ic_mox", 900.0, [ 942390, 0.002; 260560, 0.015 ]
+    ; "steel_refl", 720.0, [ 260560, 0.060 ]
+    ]
+  in
+  let specs =
+    match
+      Collapse.solve_multiregion_slowing_down_spectra
+        ~default_temp_k:900.0
+        ~region_mixtures
+        b4
+    with
+    | Error msg -> Alcotest.fail ("solve_multiregion_slowing_down_spectra: " ^ msg)
+    | Ok s -> s
+  in
+  let collapsed =
+    match
+      Collapse.collapse_bundle_multiregion
+        ~target_bounds_ev:target_bounds
+        ~default_temp_k:900.0
+        ~region_mixtures
+        b4
+    with
+    | Error msg -> Alcotest.fail ("collapse_bundle_multiregion: " ^ msg)
+    | Ok c -> c
+  in
+  Alcotest.(check int)
+    "2 region_nuclides entries"
+    2
+    (Array.length collapsed.region_nuclides);
+  let ic_id, ic_nucs = collapsed.region_nuclides.(0) in
+  let sr_id, sr_nucs = collapsed.region_nuclides.(1) in
+  Alcotest.(check string) "reg 0 is ic_mox" "ic_mox" ic_id;
+  Alcotest.(check string) "reg 1 is steel_refl" "steel_refl" sr_id;
+  (* Distinct region spectra yield distinct collapsed Fe-56 total XS in coarse group 0 *)
+  Alcotest.(check bool)
+    "ic_mox and steel_refl Fe-56 sigma_inf differ"
+    true
+    (Float.abs (ic_nucs.(1).sigma_inf.(0) -. sr_nucs.(1).sigma_inf.(0)) > 1e-4);
+  (* Incident-energy chi_matrix shifts Pu-239 chi_prompt away from column 0 alone (0.90 in
+     gc=0) *)
+  Alcotest.(check bool)
+    "chi_prompt incorporates lower-energy fissions via chi_matrix"
+    true
+    (ic_nucs.(0).chi_prompt.(1) > 0.25 && ic_nucs.(0).chi_prompt.(0) < 0.85);
+  (* Exact harmonic D_G = <D(hf)>_phi identity via f_p1 on ic_mox (gc = 0) *)
+  let sp_ic = specs.(0) in
+  let phi_gc0 = sp_ic.phi.(0) +. sp_ic.phi.(1) in
+  let inv_str_weighted =
+    (sp_ic.phi.(0) /. sp_ic.macro.mac_tr.(0)) +. (sp_ic.phi.(1) /. sp_ic.macro.mac_tr.(1))
+  in
+  let str_harm_expected = phi_gc0 /. inv_str_weighted in
+  let s1_col_sum (nuc : Types.nuclide_data) src =
+    let s1 = nuc.scatter_l.(1) in
+    let mutable acc = 0.0 in
+    for dst = 0 to s1.n_rows - 1 do
+      for k = s1.indptr.(dst) to s1.indptr.(dst + 1) - 1 do
+        if s1.indices.(k) = src then acc <- acc +. s1.values.(k)
+      done
+    done;
+    acc
+  in
+  let f_p1_at (nuc : Types.nuclide_data) it is_idx gc =
+    nuc.f_factors.((((((4 * n_t) + it) * n_s0) + is_idx) * 2) + gc)
+  in
+  let str_c_from_bundle =
+    (0.002
+     *. f_p1_at ic_nucs.(0) 0 0 0
+     *. (ic_nucs.(0).sigma_inf.(0) -. s1_col_sum ic_nucs.(0) 0))
+    +. (0.015
+        *. f_p1_at ic_nucs.(1) 0 0 0
+        *. (ic_nucs.(1).sigma_inf.(0) -. s1_col_sum ic_nucs.(1) 0))
+  in
+  let rel_tr = Float.abs (str_c_from_bundle -. str_harm_expected) /. str_harm_expected in
+  Alcotest.(check bool)
+    (Printf.sprintf "harmonic D_G via f_p1 rel_err=%.3e < 1e-5" rel_tr)
+    true
+    (rel_tr < 1e-5);
+  (* Reaction-rate conservation (< 0.05%) for nu*Sigma_f, Sigma_a, and off-diagonal
+     downscatter in ic_mox *)
+  let rx_c =
+    match Collapse.resolve_rx_indices ~fn_name:"test_mr" collapsed with
+    | Ok rx -> rx
+    | Error msg -> Alcotest.fail msg
+  in
+  let mc =
+    Collapse.solve_bondarenko_mixture
+      ~energy_bounds_ev:collapsed.meta.energy_bounds_ev
+      ~i_del
+      ~grid:(Collapse.build_ss_grid collapsed)
+      ~rx:rx_c
+      ~ng:2
+      ~temp_k:900.0
+      ~all_nuclides:ic_nucs
+      ~active:[| ic_nucs.(0), 0.002; ic_nucs.(1), 0.015 |]
+  in
+  let fine_nuf_gc0 =
+    (sp_ic.macro.mac_nuf.(0) *. sp_ic.phi.(0))
+    +. (sp_ic.macro.mac_nuf.(1) *. sp_ic.phi.(1))
+  in
+  let coarse_nuf_gc0 = mc.mac_nuf.(0) *. phi_gc0 in
+  let rel_nuf = Float.abs (coarse_nuf_gc0 -. fine_nuf_gc0) /. fine_nuf_gc0 in
+  let fine_pu_a_inf =
+    (pu239.sigma_inf.(4) *. sp_ic.phi.(0)) +. (pu239.sigma_inf.(5) *. sp_ic.phi.(1))
+  in
+  let coarse_pu_a_inf = ic_nucs.(0).sigma_inf.(2) *. phi_gc0 in
+  let rel_pu_a = Float.abs (coarse_pu_a_inf -. fine_pu_a_inf) /. fine_pu_a_inf in
+  let s0_off_val (nuc : Types.nuclide_data) dst src =
+    let s0 = nuc.scatter_l.(0) in
+    let mutable v = 0.0 in
+    for k = s0.indptr.(dst) to s0.indptr.(dst + 1) - 1 do
+      if s0.indices.(k) = src then v <- v +. s0.values.(k)
+    done;
+    v
+  in
+  let fine_fe_down =
+    ((s0_off_val fe56 2 0 +. s0_off_val fe56 3 0)
+     *. sp_ic.macro.fel_table.(4 + 0)
+     *. sp_ic.phi.(0))
+    +. ((s0_off_val fe56 2 1 +. s0_off_val fe56 3 1)
+        *. sp_ic.macro.fel_table.(4 + 1)
+        *. sp_ic.phi.(1))
+  in
+  let coarse_fe_down = s0_off_val ic_nucs.(1) 1 0 *. mc.fel_table.(2 + 0) *. phi_gc0 in
+  let rel_down = Float.abs (coarse_fe_down -. fine_fe_down) /. fine_fe_down in
+  Alcotest.(check bool)
+    (Printf.sprintf
+       "ic_mox conservation rel_nuf=%.3e rel_a=%.3e rel_down=%.3e < 5e-4"
+       rel_nuf
+       rel_pu_a
+       rel_down)
+    true
+    (rel_nuf < 5e-4 && rel_pu_a < 5e-4 && rel_down < 5e-4);
+  (* Write to HDF5 and verify /region_nuclides/ exists & validates *)
+  let tmp_dir =
+    Filename.concat (Filename.get_temp_dir_name ()) "atome_multireg_collapse_test"
+  in
+  cleanup_bundle_dir tmp_dir;
+  match Writer.write_bundle ~out_dir:tmp_dir collapsed with
+  | Error msg -> Alcotest.fail ("Writer.write_bundle failed: " ^ msg)
+  | Ok _ ->
+    Hdf5.with_readonly_file (Filename.concat tmp_dir "bundle.h5") (fun fid ->
+      Alcotest.(check bool)
+        "/region_nuclides/ic_mox/94_239_0/sigma_inf exists"
+        true
+        (Hdf5.exists fid "/region_nuclides/ic_mox/94_239_0/sigma_inf");
+      Alcotest.(check bool)
+        "/region_nuclides/steel_refl/26_56_0/sigma_inf exists"
+        true
+        (Hdf5.exists fid "/region_nuclides/steel_refl/26_56_0/sigma_inf"));
+    cleanup_bundle_dir tmp_dir
+;;
+
 let () =
   Alcotest.run
     "atome_service_a"
@@ -2426,6 +2839,10 @@ let () =
             "slowing_down_spectrum_collapse"
             `Quick
             test_slowing_down_spectrum_collapse
+        ; Alcotest.test_case
+            "multiregion_collapse_and_region_nuclides_roundtrip"
+            `Quick
+            test_multiregion_collapse_and_region_nuclides_roundtrip
         ] )
     ; ( "properties"
       , [ QCheck_alcotest.to_alcotest qcheck_units_scaling_bilinear

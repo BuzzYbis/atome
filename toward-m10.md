@@ -6,14 +6,22 @@
 > 3. how OxCaml is used in `service_a`, and what it takes to match Fortran NJOY;
 > 4. the Step 0 physics gaps.
 >
-> **Scope:** read-only. **No source file was modified.** All design decisions are locked in Part VI; ready to begin Phase 0 once you give the go-ahead.
+> **Scope:** v2 and v2.1 were read-only audits (no source file modified). Since 2026-12-16 the accuracy track (Part V) also records code changes and measured results. All design decisions are locked in Part VI; ready to begin Phase 0 once you give the go-ahead.
 >
-> **Version:** v2, 2026-12-14.
+> **Version:** v2.2, 2026-12-16 (v2: 2026-12-14).
 > - v1 (same day) was re-checked claim by claim against the code. This was done by ten read-only sub-audits (proofs; proof-driven speed; CPU cache/reordering; CUDA; OxCaml; NJOY parity; depletion/transient; nightly Rust/SIMD; proved assembly; external research) plus direct checks: a test compile on the installed OxCaml, a numerical lookup-table error computation, and the results CSVs.
 > - v1 statements that were wrong are fixed in place and listed in "What changed in v2".
 > - Estimates are marked **(est.)**. Figures carried over from v1 that nobody re-checked are marked **†**.
 > - Paths are relative to `service_b/crates/` unless they start with `docs/`, `scripts/`, `service_a/` or `Makefile`.
 > - **v2.1 (same evening).** The owner locked every decision (Part VI), deferred the asm pilot, and added §3.4.1 (proofs across SIMD and external boundaries). A follow-up pass re-checked those edits against the code and the tools' own documentation; every new code citation holds. It added Kani's verified limits, a solver-free lane-equivalence check and (owner's choice) Creusot with opaque FP operations as the proof of record for SIMD loop kernels to §3.4.1, the layered Rocq → Creusot → link proof stack for CPU and CUDA as §3.4.2 (Phase P, Decision 8), the arm-tv reuse option and candidate rules to §3.3, a `libm` caveat to Decision D2, and fixed stale cross-references and v2's `envelope.rs` path.
+> - **v2.2 (2026-12-16).** The owner's accuracy update (Part V: `1968G → 33G` bundle, `χ` fix, MOX audit, CEA-parity matrix, two-track plan) was reviewed against the accuracy-pass outputs and the code. The review corrected:
+>   - the credit split between the `χ` fix and the collapse;
+>   - the rod-worth "PASS" (no CE reference with all rods in exists);
+>   - the claim that more batches remove the OpenMC C3 tilt;
+>   - Track A (the collapse already uses the `ic_mox` spectrum);
+>   - Track B (the radial mesh is not converged yet).
+>
+>   It added a **reference precision budget** (Part V), which the OpenMC reference must meet before any Feat 1 gate can be called.
 
 ---
 
@@ -70,20 +78,21 @@
 
 ### M10 Pinnacle Scorecard Status (`docs/ROADMAP.md` §Milestone 10), revised
 
-> **Gate note (LOCKED — Decision D1).** `docs/ROADMAP.md` Feat 1 will be aligned to APOLLO3's published results (Faure 2019): k ≤ 32 pcm nominal / ≤ 15 pcm voided; void ≤ 47 pcm and ≤ 2.6%; Doppler ≤ 3% fissile / ≤ 4% fertile; rod worth ≤ 1.8%; fissile assembly power mean ≤ 0.6%.
+> **Gate note (LOCKED — Decision D1).** `docs/ROADMAP.md` Feat 1 will be aligned to APOLLO3's published results (Faure 2019): k ≤ 32 pcm nominal / ≤ 15 pcm voided; void ≤ 47 pcm and ≤ 2.6%; Doppler ≤ 3% fissile / ≤ 4% fertile; rod worth ≤ 1.8%; fissile assembly power mean ≤ 0.6% and max ≤ 2.1% (max tightened from ≤ 3% on 2026-12-17 to match APOLLO3's 2.1%, Faure 2019 Table 5.5).
 >
-> **Platform note** (owner decision, 2026-12-12). Feat 4 single-core speed rows are judged on the **H100** (full-rate FP64, HBM3); no H100 run exists yet. The M8c ensemble rows are judged on the **RTX PRO 6000** (96 GB, FP64 at 1/64 of FP32).
+> **Platform note** (owner decision, 2026-12-12; revised 2026-12-17). The **H100** and the **RTX PRO 6000** count as equivalent for every Feat 4 row: a row passes on either card. The M8c ensemble rows still need the RTX PRO 6000's 96 GB. The RTX PRO 6000 is usually the harder card for these rows (FP64 at 1/64 of FP32, GDDR7 vs HBM3), but it is not always slower: launch- and latency-bound kernels can favour it.
 
 | M10 Feat | Workload | Target | Verified baseline (v2) | Gap / blocker | Fix track |
 |---|---|---|---|---|---|
-| **1 Accuracy** | Critical k (`CMP`/`C1D`) | ±100 pcm (ROADMAP) / ≤ 32 pcm (APOLLO3 rule) | Atome vs OpenMC −3,073 to −3,166 pcm; OpenMC vs plant +10,000 pcm † | NJOY `iwt=4` 33G capture bias + stylized MOX density / Pu recipe † | Part V |
-| **1 Accuracy** | Assembly power map | ±1% RMS, ±3% max | Raw 2.52–3.63% → C3-folded 0.58% / 2.15% / 2.27% † | 50-inactive-batch OpenMC dipole + radial `iwt=4` tilt † | Converged 600/200-batch OpenMC + 1968G → 33G |
-| **1 Accuracy** | 21-SCP worth / K_D / Na void | ±3% / ±5% / ±2% | 21-SCP −3,597 pcm vs plant −8,188 pcm † | Over-reactive MOX recipe † | Garcia MOX audit |
+| **1 Accuracy** | Critical k (`CMP`/`C1D`/`Nominal`) | ≤ 32 pcm nominal / ≤ 15 pcm voided (APOLLO3 rule) | **2026-12-16 CMP (`1968G → 33G`, `Tri(1) × 18L` NEM vs `statepoint.350.h5` `1.03817 ± 16 pcm`, plant `1.0392`):** `k_bundle = 1.04036` (`dk = +218.5 pcm`; `drho = +202.3 pcm = data −184.7 + solver +387.0`). `Hex1 × 18L`: `1.03921` (`+103.9 pcm`, closer only because radial mesh error cancels part of the solver bias); `Tri(1) × 36L`: `solver +384.9 pcm` (`2.1 pcm` axial error). **FAIL** (6× the gate). Reference `σ_k = 16 pcm` cannot decide a 32 pcm gate (needs `σ_k ≤ 8 pcm`, Part V precision budget). | Data: `ic_mox` (`+153.5 pcm`, the collapse spectrum's own region) + per-region spectra for `oc_mox` / blankets / `dimep_dil`. Solver: radial mesh convergence (`Tri(2)`) first, then the P1 / SP3 / S_N split of the remaining bias. Reference: `σ_k ≤ 8 pcm` (`≤ 4 pcm` voided); C1D/Nominal CE runs | Part V (Tracks 0, A & B) |
+| **1 Accuracy** | Assembly power map & traverses | mean ≤ 0.6%, RMS ≤ 1%, max ≤ 2.1% | **2026-12-16 CMP (`200` active, `1.29%` MC C3 tilt):** raw `1.33 / 1.69 / 5.13%`; **C3-folded:** `0.89 / 1.06 / 2.60%` (`1968G` bundle), **`0.62 / 0.81 / 2.59%`** (`CE XS`). The `CE XS` mean (`0.62%`) is just above the `0.6%` gate and is probably reference noise. The `1.29%` OpenMC C3 tilt is **not** noise: OpenMC's own per-assembly `σ ≤ 0.6%` would give `≤ 0.5%` RMS. | Converged OpenMC CE source (Atome fission source as the starting source, entropy and tilt checks over the inactive batches, 2–3 independent seeds) with true per-assembly `σ ≲ 0.2%` after C3 folding; then radial traverse + Phénix 1-rod asymmetric tilt | Part V (Track 0, CEA Pack) |
+| **1 Accuracy** | Rod worth / Doppler $K_D$ / Na void | ≤ 1.8% rod; ≤ 3% fiss. / ≤ 4% fert. $K_D$; ≤ 47 pcm & ≤ 2.6% void | **2026-12-16 CMP:** 21-SCP = `−8,190.1 pcm` vs plant `−8,188 pcm` (**indicative only, not a pass**: the D1 gate is `≤ 1.8%` against an OpenMC CE reference with all rods in, which does not exist yet; a 2 pcm match is very likely coincidental while k carries `+387` / `−185 pcm` biases and the B4C is homogenized), critical bank `H = 51.7 cm` (`48.3%` ins). | OpenMC CE statepoints needed for `CMP ARI`, `CMP Void`, `CMP Doppler 1800 K`, and `--mode het` pin-level equivalence | Part V (CEA Pack) |
+| **1/F Pipeline** | `1968G → 33G` bundle build & storage | ≤ 30 s collapse, ≤ 2 GB RAM (cached NJOY); 3 archived bundles (`33G`, `1968G → 33G`, raw `1968G`) | **2026-12-16:** OOM (>53 GB) fixed to ~1.5 GB via streaming `gendf.ml`; `IG=0` `chi_prompt` off-by-one fixed (the old bundle's whole fission step, νΣf + χ, was `+4,916 pcm` of the attribution, mostly χ; not measured on its own); `3.8 MB` `.tar.gz` (`10 MB` unpacked) for both 33G bundles. | Add automatic NJOY `run_*` scratch cleanup (~50 GB disk) + per-region 1968G collapse | Part IV & Part V |
 | **2 CPU (M2)** | 919-hex 33G NEM steady + pins | ≤ 10 s | **Never converged.** Tri(1) × 18 planes (99,252 cells) stalls at D̂ residual 1.73e-3 after 80 updates (658 s, ~3 s/outer est.). Hex1 × 18 stalls at 4.9e-4 or GMRES fails at 6.7e-12 against a 1e-13 floor. | D̂ limit cycle; O(G²) D̂ source work; serial sections; NEM coarse lacks `C28`/`C31` | §2.2 |
 | **2 CPU (M2)** | Depletion cycle, coupled TH, 20–40 steps | ≤ 5 min | Not built. `deplete_demo` (RZ 2G, 3 synthetic nuclides, no TH, 360 steps): M2 1,132.6 s (stale), G4 CPU 75.1 s, G4 CUDA 57.18 s | Real workload missing; full-core 33G steady not converging; CRAM at 150–300 nuclides never benchmarked | §2.3 |
 | **2 CPU (M2)** | 100 s CRW / ULOF, coupled | < real time | Not built at 3D 33G. Closest proxy: M8c 8×18 RZ 2G at production tolerances, 6.1 s (CRW) / 2.7 s (ULOF) per replica on the M2 (16–37× faster than real time) | No coarse-mesh acceleration in the space-time GMRES | §2.3 |
 | **3 Proofs** | C1–C35 replay + hot-path coverage + `unsafe` boundary | Zero holes, no unproved `unsafe` | 250 Creusot `proof.json` (736 goals, 0 failed), 86 Kani harnesses. 37 raw GPU launches; Kani not in CI; `#[requires]` erased at 64 production call boundaries | Proofs often cover a model or a restatement, not the code that runs (§1.1) | Part I |
-| **4 GPU** | 33G SP3 full core + pins | ≤ 1 s (≤ 6 GB) | **0.938 s on the RTX PRO 6000** (4,442 MiB): fine sweeps 0.379 s, CMFD 0.2545 s, ~0.30 s setup | ~45% fixed per-group overhead; CPU-built BSR upload. No H100 run yet. | §2.4 (L1–L3) |
+| **4 GPU** | 33G SP3 full core + pins | ≤ 1 s (≤ 6 GB) | **0.938 s on the RTX PRO 6000** (4,442 MiB): fine sweeps 0.379 s, CMFD 0.2545 s, ~0.30 s setup | **PASS** (H100 and RTX PRO 6000 equivalent, 2026-12-17). Remaining levers: ~45% fixed per-group overhead; CPU-built BSR upload. | §2.4 (L1–L3) |
 | **4 GPU** | Coupled Tier 2b steady | ≤ 10 s (≤ 6 GB) | **No valid measurement**: the 8.44 s figure adds up separate stages | A coupled Picard GPU run is needed | §2.4 |
 | **4 GPU** | M8c 21-point 33G S-curve | ≤ 5 s, ≥ 65% BW | 41.56 s batched (18 lanes, 2 batches, 48.64 GiB; 0.99× vs independent). Cold starts (`guess: None`). | Bandwidth floor 4.3 s for cold solves; CPU coarse solves in lanes; per-lane blocking syncs | §2.4 (L1, L4, L5) |
 | **4 GPU** | M8c 59-run steady BEPU (Regime A) | ≤ 60 s (≤ 90 GB) | Tier 1 70.0 s (2G) / 460.6 s (33G) †; Regime A Tier 2b 550.0 s (89.3 GiB) † | Replicas run sequentially (`atome-cli/src/m8c_steady.rs:584-608`) | §2.4 |
@@ -892,17 +901,19 @@ Computed with the exact constants of `closures.rs:1-215, 1237-1378` (x = 0.02, p
 
 Unchanged from v1 except for the gate note. **Physics accuracy now has to meet APOLLO3-level gates**: ≤ 32 pcm, not ±100 pcm (Executive Summary).
 
-1. **33G OpenMC macroscopic XS diff → 1968G → 33G slowing-down collapse (−3,073 to −3,166 pcm bias) †.**
+> **Items 1–3 below are the pre-2026-12-16 plan.** Item 1's collapse and item 2's MOX audit are done. For the current numbers and plan, see the 2026-12-16 Progress Update, the Reference precision budget and the Three-Track Closure Plan further down.
+
+1. **33G OpenMC macroscopic XS diff → 1968G → 33G slowing-down collapse (−3,073 to −3,166 pcm bias) †.** *(Done 2026-12-16: the data error is now −184.7 pcm.)*
    - Tally 33-group macroscopic Σa, νΣf, Σtr in `IC_MOX`/`OC_MOX` inside OpenMC CE, to separate NJOY `iwt=4` resonance capture from P1 transport XS.
    - Then collapse 1968G → 33G. This **depends directly** on fixing `service_a`'s O(G·nnz) loops, the `List.length` per row, and the covariance eigen-solver (§4.2).
    - Also fix `dimep_dil` before the `neutron_guide` fallback order in `sfr_bench.rs::density_for_spx_region_in_bundle`.
-2. **Garcia et al. (2019) plant MOX smear density / Pu vector audit** (OpenMC CE 1.1584 / 1.1268 → 1.0392 / 1.0032) †. Reconcile `density_for_spx_region_in_bundle` against the Superphénix annular bore, gap, steel and sodium volume fractions and the Pu isotopic vector. This should fix criticality, restore the 21-SCP worth (−3,597 → −8,188 pcm) and bring the extreme BEPU centerline tail inside the 3,023 K solidus.
-3. **Converged 600/200-batch OpenMC CE** (`--mode hom` and `--mode het`), Tier 1 escape-XS scaling (`f_fuel * Sigma_e` / N_pellet in `xs.rs::solve_sigma0_into`), and a Regime A Tier 2b nominal (1-lane Tier 2b GPU TH) †.
+2. **Garcia et al. (2019) plant MOX smear density / Pu vector audit** (OpenMC CE 1.1584 / 1.1268 → 1.0392 / 1.0032) †. *(Done for CMP 2026-12-16: OpenMC CE 1.03817 ± 16 pcm; C1D not rerun yet.)* Reconcile `density_for_spx_region_in_bundle` against the Superphénix annular bore, gap, steel and sodium volume fractions and the Pu isotopic vector. This should fix criticality, restore the 21-SCP worth (−3,597 → −8,188 pcm) and bring the extreme BEPU centerline tail inside the 3,023 K solidus.
+3. **Converged OpenMC CE** (`--mode hom` and `--mode het`; 600/200 batches is not enough for every gate, see the precision budget below), Tier 1 escape-XS scaling (`f_fuel * Sigma_e` / N_pellet in `xs.rs::solve_sigma0_into`), and a Regime A Tier 2b nominal (1-lane Tier 2b GPU TH) †.
 4. **(new) Upscatter readiness.** Real JEFF-3.3 33G data may carry upscatter that the synthetic ECCO-33 data lacks. NEM currently repeats all 33 groups up to 300 times per sweep with `allow_upscatter`, and rejects upscatter with `allow_upscatter = false` (§2.2 #7).
 
 ### Accuracy pass (first step of Phase G, ready to run)
 
-**Status on 2026-12-16** (latest stored comparison: G4 Colab, Dec 14, FVM SP3 Hex1, `hom_ce` cross sections, OpenMC 200 batches / 50 inactive, σ ≈ 18 pcm): k is −3,771 to −4,230 pcm off OpenMC against the ≤ 32 pcm gate, and MOX assembly power is off by 2.5–3.6% RMS (6.2–8.7% max). The NEM model (Tri(1) × 18) has never been compared to OpenMC. The `bundle_het` path gives k about 10,000 pcm away from `hom_ce` and has no reference at all.
+**Superseded** by the 2026-12-16 Progress Update below. **Earlier status** (latest stored comparison: G4 Colab, Dec 14, FVM SP3 Hex1, `hom_ce` cross sections, OpenMC 200 batches / 50 inactive, σ ≈ 18 pcm): k is −3,771 to −4,230 pcm off OpenMC against the ≤ 32 pcm gate, and MOX assembly power is off by 2.5–3.6% RMS (6.2–8.7% max). The NEM model (Tri(1) × 18) has never been compared to OpenMC. The `bundle_het` path gives k about 10,000 pcm away from `hom_ce` and has no reference at all.
 
 **One run gives the error budget.** `scripts/colab_openmc_ce.sh --mode hom --bundle <jeff33_bundle>` (600 / 200 batches by default, matching the Feat 1 reference spec) now:
 1. emits `hom` decks whose tallies 5–7 record, for all 11 materials, the 33-group reaction rates, the `P0`–`P3` nu-scatter matrix and the fission spectrum;
@@ -917,11 +928,117 @@ Unchanged from v1 except for the gate note. **Physics accuracy now has to meet A
 | `drho_solver = ρ(k_ce) − ρ(k_openmc)` | Solver error: SP3 angular approximation, nodal spatial error, region-averaged spectra, flux-weighted transport correction |
 | `attribution.csv` | Exact telescoping split of the data error by reaction class (fission → scatter → total → transport) and by region |
 | `xs_diff_1g.csv`, `xs_diff_groups.csv` | Bundle vs CE cross sections per region and reaction, 1-group collapsed and per group, with the tally uncertainty |
-| `accuracy_summary.csv`, `accuracy_report.txt`, `<preset>/{bundle_xs,ce_xs}/` | Feat 1 PASS/FAIL (k ≤ 32 pcm; fissile assembly power mean ≤ 0.6%, RMS ≤ 1%, max ≤ 3%), reference quality (σ_k ≤ 10 pcm, ≥ 600 active), power maps |
+| `accuracy_summary.csv`, `accuracy_report.txt`, `<preset>/{bundle_xs,ce_xs}/` | Feat 1 PASS/FAIL (k ≤ 32 pcm; fissile assembly power mean ≤ 0.6%, RMS ≤ 1%, max ≤ 2.1%), reference quality (σ_k ≤ 10 pcm, ≥ 600 active), power maps |
 
 Exit code 3 means a Feat 1 gate failed. The round trip (bundle cross sections → synthetic tallies → condensation → substitution) reproduces every SP3 input to 1e-11 (unit test `bundle_xs_round_trip_through_hom_tallies_is_identity`), so a perfect library gives `drho_data = 0` exactly.
 
 **Decision rule after the run:** fix whichever of `drho_data` / `drho_solver` dominates. A dominant data error points to Part V #1 (1968G → 33G collapse, which needs Phase F) and the region/reaction rows of `attribution.csv`; a dominant solver error points to SP3/NEM (SPH, transport correction, then the `het` comparison). The `hom` decks compare like with like; the plant-realistic `het` model and the MOX recipe audit (Part V #2) follow.
+
+### 2026-12-16 Progress Update (1968G → 33G Breakthrough & Exact Remaining Budget)
+
+Four fixes landed on 2026-12-16 (the numbers below come from the owner's accuracy-pass runs; the review notes in *italics* were added in v2.2):
+1. **MOX smear density / Pu vector / Mo-95 audit (`sfr_bench.rs`):** OpenMC CE CMP ARO dropped from `1.1584` directly onto **`1.03817 ± 16 pcm`** (vs. real Superphénix 1 start-up CMP ARO **`1.0392`**, Garcia et al. 2019 Table III — `−103 pcm` / `0.10%`!).
+2. **`MF=6/MT=18, IG=0` `chi_prompt` off-by-one fix (`service_a/lib/atome_endf/gendf.ml`):** NJOY2016 `groupr.f90` (label `460`) writes `IG=0` prompt fission spectra with **no** leading flux slot (`slot k = ig2lo + k`). Skipping `k=0` had shifted every prompt fission neutron down by one ECCO-33 group. *The `−4,916 pcm` often quoted for it is the old bundle's whole fission step (νΣf + χ) in the telescoping attribution (`+4,916 pcm` toward closure). It is mostly χ, but it was never measured on its own.*
+3. **Autonomous `1968G → 33G` critical slowing-down collapse + streaming `gendf.ml` (`collapse.ml`, `gendf.ml`, `pipeline.ml`):** cut `build-from-endf` peak RAM from `>53 GB` (OOM) to `~1.5 GB`, fixed fine-group NJOY quadrature roundoff (`Mn-55`) and `ign=20` 7-digit vs ECCO-33 5-digit bound alignment (`1e-4` rel tol), and, **together with the χ fix**, moved the multigroup data error from `−4,159.5 pcm` to **`−184.7 pcm`**. *The `22.5×` mostly credits χ:*
+   - *The old attribution splits `−4,159.5 pcm` into the fission step (`+4,916 pcm`, mostly χ) and the other steps (`−756 pcm`: scatter `−19,134`, total/abs `+18,108`, transport `+270`).*
+   - *A 33G `iwt=4` bundle with χ fixed would therefore sit near `+756 pcm`. That estimate depends on the step order, and the scatter and total steps are each meaningless alone.*
+   - *The collapse's own gain is then about `+756 → −185 pcm` (~4×).*
+   - *To confirm: rebuild the 33G `iwt=4` bundle with the fixed χ and rerun `accuracy-pass`. That one run also shows whether the archived 33G bundle is usable at all.*
+4. **Per-group CE fallback & thermal upscatter in `accuracy-pass` (`accuracy_pass.rs`):** enabled `allow_upscatter: true` and per-group `flux_rel_std ≤ 25%` fallback so `accuracy-pass` completes cleanly with full telescoping attribution. *As a result, `k_ce` is not pure CE:*
+   - *Groups above the 25% limit keep the bundle's cross sections (`accuracy_pass.rs` `MAX_CE_FLUX_REL_STD`).*
+   - *`merged_scatter_csr` caps the self-scatter diagonal.*
+
+   *Report, per region, the number of fallback groups, their flux share and the number of capped diagonals, so that `drho_solver` is not polluted by bundle data.*
+
+| Case (CMP ARO, 900 K / 720 K) | $k_{\text{eff}}$ | $\Delta\rho$ vs OpenMC CE | 21-SCP worth | MOX power (C3-folded mean / RMS / max) |
+|---|---:|---:|---:|---|
+| **Real Superphénix 1 (Garcia 2019)** | `1.0392` | — | `−8,188 pcm` | critical bank `~50 cm` |
+| **OpenMC CE** (`statepoint.350.h5`, 200 active) | `1.038172 ± 16 pcm` | `0 pcm` | — (no ARI statepoint) | internal C3 asym `1.29%` RMS (`4.03%` max): *not noise; OpenMC's own per-assembly `σ ≤ 0.595%` gives `≤ 0.49%` RMS (`0.816 σ`)* |
+| **Old 33G `iwt=4` bundle** (`Tri(1) × 18L` NEM) | `0.999044` | `−3,772.5 pcm` (`data −4,159.5`) | `−9,311 pcm` | raw `1.71 / 2.12 / 5.62%` |
+| **New `1968G → 33G` bundle (`Hex1 × 18L` NEM)** | **`1.039210`** | `+96.2 pcm` (`data −187.6`, `solver +283.8`) *(closer only by radial-mesh error cancellation)* | — | raw `1.38 / 1.67 / 4.15%` |
+| **New `1968G → 33G` bundle (`Tri(1) × 18L` NEM)** | **`1.040357`** | `+202.3 pcm` (`data −184.7`, `solver +387.0`) | `−8,190.1 pcm` *(plant `−8,188`: indicative only, no CE ARI reference yet)* | **`0.89 / 1.06 / 2.60%`** (raw `1.33 / 1.69 / 5.13%`) |
+| **New `1968G → 33G` bundle (`Tri(1) × 36L` NEM)** | `1.040322` | `+199.1 pcm` (`data −185.8`, `solver +384.9`) | — | axial error only **`2.1 pcm`** |
+| **OpenMC CE 33G XS (`Tri(1) × 18L` NEM)** | `1.042359` | `+387.0 pcm` (solver + CE condensation; *radial mesh not converged, fallback groups included*) | — | **`0.62 / 0.81 / 2.59%`** *(mean `0.62%` is at the reference noise level)* (raw `1.23 / 1.53 / 3.90%`) |
+
+- **Core 1G XS parity (`1968G → 33G` vs OpenMC CE):** `ic_mox` `sig_t +0.07%`, `sig_a +0.10%`, `nu_sig_f +0.03%`, `sig_tr −0.55%`, `chi +0.32%`; `oc_mox` `sig_t +0.02%`, `sig_a +0.16%`, `nu_sig_f +0.07%`. All ECCO-33 groups `g = 0..22` of `sig_t`/`sig_a` in `ic_mox` are within `±1.5%`. *The old pass's `−58.4%` (`g = 17`, Na-23 `2.85 keV`) and `+45.7%` (`g = 13`) were `ic_mox` **`sig_s_out`** errors, not `sig_t`/`sig_a` errors (old `sig_t` was `+4.7%` / `+2.3%` there). Quote the new `sig_s_out` values for those groups to show the drop. A 1G parity check is weak because group errors cancel; the importance-weighted attribution below is the real measure.*
+- **Telescoping attribution of remaining `−184.7 pcm` data error:** `fission +22.2 pcm`, `transport +18.2 pcm`, `scatter + total/abs net +144.3 pcm` (0-based groups `19–24` = `68 eV – 1.23 keV`; `40 eV` is the bottom of `g = 25`; `sig_s_out` `−5%` to `−20%`); by region: `ic_mox +153.5`, `oc_mox +51.0`, `dimep_dil +37.5` (`+5.3%` `sig_t`), `blankets −46.9` (`+2.2–2.6%` `sig_a`). *Region steps smaller than the solver stopping tolerance (`--tol basic`: `k_tol 1e-5`, `flux_tol 1e-3`) are noise and should read `< tol`. Run one case at both `basic` and `precision` and record the difference.*
+
+### CEA-Parity Validation Matrix (Superphénix, Phénix EoL & ASTRID CFV)
+
+Confirmed across all three CEA SFR reference programs — **Phénix EoL** (IAEA-TECDOC-1703 & 1742), **Superphénix start-up** (García et al. 2019; Guo et al. 2019), and **ASTRID CFV** (Faure et al. 2019):
+- **RNR-Na Group-Structure Policy (locked):** Keep three archived JEFF-3.3 bundles: **`33G`** (`3.8 MB` `.tar.gz`), **`1968G → 33G`** (`3.8 MB` `.tar.gz`), and **raw `1968G`** (`~50–150 MB`, Schema v1.5). Following CEA (ERANOS / APOLLO3-RNR), 3D full-core transport always runs in **33G**; raw **1968G** is used strictly for 0D/2D lattice checks and fast CPU per-region re-collapsing without re-running NJOY.
+- **8-State Converged OpenMC CE Reference Pack** (run **once** on a 48-thread VM and archived permanently for local CPU replay; batch and particle counts **per state** come from the reference precision budget below: `800/200` batches gives `σ_k ≈ 9 pcm` and does **not** remove the `1.29%` C3 tilt):
+  1. **`hom` set (6 states):**
+     - `cmp_aro`, `c1d_aro`, `nominal_aro` — clean criticality (`≤ 32 pcm`), assembly power maps (`≤ 0.6%` mean / `≤ 1%` RMS / `≤ 2.1%` max), and radial flux traverses (`IC → OC → RB → Reflector`, García 2019).
+     - `cmp_ari` — full 21-SCP bank insertion (`≤ 1.8%` rod worth vs CE, Guo 2019 / Faure 2019).
+     - `cmp_void` — active-core sodium void (`≤ 15 pcm` voided $k$, `≤ 47 pcm` & `≤ 2.6%` void worth — ASTRID CFV headline test, Faure 2019).
+     - `cmp_doppler_1800k` — isothermal hot fuel `1800 K` vs `900 K`, fissile & fertile Doppler $K_D$ (`≤ 3%` fissile / `≤ 4%` fertile, Faure 2019).
+  2. **`het` set (2 states):**
+     - `cmp_het_aro`, `cmp_het_ari` — explicit 271-pin MOX / 91-pin RB / 31-pin B4C geometry (`emit-openmc-core --mode het`), measuring true homogenization + SPH equivalence error and intra-assembly pin peaking (Guo 2019).
+  3. **Asymmetric Rod-Tilt Test (Phénix EoL IAEA-TECDOC-1742):** 3D 1-rod-out static flux deformation + coupled CRW transient on the `1968G → 33G` bundle.
+
+### Reference precision budget (v2.2, new; applies before any Feat 1 gate is called)
+
+**Rule:** the OpenMC reference noise must not be able to flip a pass/fail decision. That means `2σ_ref ≤ gate / 2`, so `σ_ref ≤ gate / 4`. Worths are differences of two runs, so `σ_diff = √2 · σ_k`. History counts below are relative to today's `statepoint.350.h5` (200 active batches, `σ_k = 15.97 pcm`); `σ ∝ 1/√histories`.
+
+| Gate (D1) | Required reference σ | Today (`σ_k ≈ 16 pcm`) | 600 active batches (`σ_k ≈ 9.2 pcm`) | Histories vs today |
+|---|---|---|---|---|
+| k nominal `≤ 32 pcm` | `σ_k ≤ 8 pcm` | ✗ | ✗ (just short) | ~4× |
+| k voided `≤ 15 pcm` | `σ_k ≤ 3.75 pcm` | ✗ | ✗ | ~18× |
+| Void worth `≤ 47 pcm` | `σ_diff ≤ 11.75` → `σ_k ≤ 8.3 pcm` per state | ✗ | ✗ (just short) | ~4× |
+| Doppler `K_D ≤ 3%` fissile | `σ_diff ≤ 0.75% of Δρ_D`; for a `~600 pcm` 900 → 1,800 K swing, `σ_k ≲ 3.2 pcm` per state | ✗ | ✗ (3% ≈ 1.3σ) | ~25× |
+| Rod worth `≤ 1.8%` (`≈ 147 pcm`) | `σ_diff ≤ 37` → `σ_k ≤ 26 pcm` | ✓ | ✓ | — |
+| Assembly power mean `≤ 0.6%` | true per-assembly `σ ≲ 0.2%` after C3 folding (noise adds `~0.8σ` to a mean of absolute errors) | ✗ | ✗ | source convergence first (below) |
+
+- **Reported σ is not the true σ here.** OpenMC's per-assembly `σ ≤ 0.595%` predicts a C3 asymmetry of `≤ 0.49%` RMS, but the run shows `1.29%` RMS and `4.03%` max (~8σ). The cause is an unconverged source tilt, σ underestimated because of correlation between successive batches, or a deck that is not C3-symmetric. More active batches (`800/200`) cut noise by only √3 and will not remove it. Before any pack run:
+  1. start OpenMC from Atome's converged fission source (source file);
+  2. check Shannon entropy and the C3 tilt over the inactive batches;
+  3. run 2–3 independent seeds and use their spread as the true σ;
+  4. raise particles per batch rather than batch count;
+  5. check that the deck is C3-symmetric.
+- **`accuracy-pass` `reference_ok`** uses `σ_k ≤ 10 pcm`; tighten it to the per-state values above (`8 pcm` nominal, `3.75 pcm` voided, `3.2 pcm` Doppler).
+- **Solver iteration error** must also stay `≤ 1/10` of the tightest gate (`≤ 1.5 pcm`, `≤ 0.05%` power). `--tol basic` stops on `k_tol 1e-5` / `flux_tol 1e-3`, measured as the change between iterations; confirm it against `--tol precision` on one case.
+
+### New CPU & GPU Benchmark Suite & Timing Objectives (M10 CEA Parity)
+
+> **Parked until Feat 1 passes** (accuracy before performance). Targets must be no looser than results already measured. The m8b G4 row's `≤ 1.5 s` is looser than the measured `0.938 s`: keep `≤ 0.94 s` unless the `coarse.rs` correctness fix is shown to cost time. The OpenMC pack row's `≤ 45 min` assumed `800/200` batches; the precision budget needs ~4–25× today's histories per state.
+
+| Host / Hardware | Workload & Command | Current Observed Baseline | M10 Timing / Memory Objective |
+|---|---|---|---|
+| **Colab CPU (x86_64)** | Parallel NJOY2016 (`33G+ERRORR` + `1968G`, 22 nuclides, `colab_jeff33_pipeline.sh --fine-1968`) | ~8–12 min (12-vCPU L4), ~50 GB scratch `run_*` | **≤ 4 min** (48-vCPU) / **≤ 12 min** (12-vCPU); auto-delete `run_*` scratch (`< 15 GB` peak disk) |
+| **Colab / Mac CPU** | `service_a` `1968G → 33G` collapse (`build-from-endf` on cached `gendf_1968`) | ~15–30 s, ~1.5 GB RAM (`bench_1968.sh --time-build`) | **≤ 30 s**, **≤ 2 GB RAM** (including per-region 1968G collapse) |
+| **48-vCPU VM (once)** | OpenMC CE 8-state Reference Pack (`800/200` batches: 6 `hom` + 2 `het`) | ~10 min/state on 12 vCPUs (`350` batches) | **≤ 45 min** (6 `hom`) + **≤ 30 min** (2 `het`) on 48 threads; archived once for all |
+| **Local Mac CPU (M2)** | `accuracy-pass --no-attribution` (`Tri(1) × 18L`, `1968G → 33G` vs archived CE pack) | `47.5 s` (`36L` `basic`), `159 s` (full attribution) | **≤ 20 s / state** (`18L` post Phase B) → **≤ 3 min** for full 6-state `hom` CEA pack |
+| **Local Mac CPU (M2)** | `make bench-1968` (`scripts/bench_1968.sh`: `inspect` + `spx-ce` `standard` + `deplete-3d` + `transient-3d`) | Baseline to be measured via `make bench-1968` | **≤ 2 min** quick suite; Feat 2 targets: **≤ 10 s** NEM steady, **≤ 5 min** 20–40 step depletion, **< real time** 100 s CRW/ULOF |
+| **Colab GPU (G4 / H100)** | `spx-ce-bench --precision extreme` (all presets + ARI/Void/Doppler) & `bench_1968.sh --backend gpu` | `87.3 s` (L4 `cmp` `standard`) | **≤ 5 min** on G4 / **≤ 2 min** on H100 per 33G bundle (`≤ 6 GB` VRAM) |
+| **Colab GPU (H100 / G4)** | `m8b-bench` (33G SP3 full core + pins) | `0.938 s` (G4, `4.44 GiB` VRAM) | **≤ 1.0 s** (`≤ 6 GB` VRAM) on H100; **≤ 1.5 s** on G4 with `coarse.rs` fix |
+| **Colab GPU (G4 96 GB)** | `m8c-bench-gpu` (`scurve`, `steady`, `transient` `extreme`) + `m8c-g4-hero` (59-run BEPU on `1968G → 33G`) | `459.6 s` `m8c` + `550 s` Regime A (`89.3 GiB`) | **≤ 5 s** S-curve (`≥ 65%` BW), **≤ 60 s** Regime A BEPU (`≤ 90 GB`), **≤ 5 min** transient BEPU; full G4 `extreme` suite **≤ 20 min** per 33G bundle |
+| **Colab GPU (G4 96 GB)** | `m9-bench-gpu` (Tier 3 conformal pin-mesh cutouts on `1968G → 33G`) | Previously tripped `3,008 K` melt alarm on over-reactive MOX | **≤ 2 min** on G4; peak fuel `T_f,max` safely inside `3,023 K` MOX solidus |
+
+### Three-Track Closure Plan for ≤ 32 pcm (Active in Dedicated Accuracy Track)
+
+Even OpenMC-condensed 33G cross sections sit at `+387.0 pcm` with SP3 NEM (`Tri(1) × 18L`), and the reference itself is too noisy for the gates. Closing Feat 1 therefore needs three tracks. Report data and solver errors separately: the net `+202 pcm` hides a `−185 / +387 pcm` cancellation.
+
+0. **Track 0 — Reference.** Meet the reference precision budget above before calling any gate:
+   - start from Atome's fission source, with entropy and tilt checks;
+   - run independent seeds;
+   - choose per-state history counts;
+   - tighten `reference_ok`.
+1. **Track A — Data (`−184.7 pcm → < 30 pcm`).** `collapse.ml` already collapses every nuclide and region with **one** 0D critical-buckling spectrum computed for the inner-core MOX composition (`default_spx_ic_mox_mixture`, which matches the audited `sfr_bench.rs` IC recipe). So per-region spectra fix only `oc_mox` / blankets / `dimep_dil` (`+51.0 / −46.9 / +37.5 pcm`, which partly cancel). They cannot fix the largest term, `ic_mox` `+153.5 pcm`. In order:
+   1. **Instrument the silent column rescale** in `collapse.ml` (the `avail /. off` branch). It scales the off-diagonal scatter down and zeroes the diagonal when `off > σt − σa + σn2n + 2σn3n`, which lowers `sig_s_out` directly. Count and log where it fires, by nuclide and group, before anything else.
+   2. **Run `diag_d4_ic_mox_spectrum`.** Compare the 0D spectrum, collapsed to 33G, with OpenMC's `ic_mox` 33G flux:
+      - if they disagree, fix the buckling/leakage spectrum;
+      - if they agree, the error sits inside groups 19–24 (`68 eV – 1.23 keV`), meaning Bondarenko shielding of 1968 groups in the resolved range. The ECCO-style remedy there is subgroups / probability tables.
+   3. **Per-region spectra** for `oc_mox`, blankets and `dimep_dil` / `steel_refl` / `na_plenum`.
+   4. **Rebuild the 33G `iwt=4` bundle with the fixed χ** to settle the χ vs collapse credit (Progress Update item 3).
+2. **Track B — Solver (`+387.0 pcm → ≤ 32 pcm`).** The radial mesh is not converged: `Hex1 → Tri(1)` moved the solver term from `+283.8` to `+387.0 pcm`, whereas `18L → 36L` moved it by only `2.1 pcm`. In order:
+   1. **Radial mesh convergence.** Run with CE cross sections (`--ce-only`) on `--subdivision tri2` (already supported), then extrapolate `Hex1 / Tri(1) / Tri(2)`. Only the mesh-converged remainder is angular/transport error.
+   2. **Split the remainder.** Use the `accuracy-pass` diagnostics D1–D4 (`--solver-diag`), which are in the working tree but not committed. On the converged mesh, compare:
+      - P1 diffusion vs SP3;
+      - out-scatter Σtr vs consistent-P1 / in-scatter Σtr (`compute_inscatter_sig_tr`);
+      - SP3 vs the new 3D S_N prism solver (`atome-neutronics/src/sn.rs`, `--solver sn`, tests in `tests/m10_sn.rs`; uncommitted, no results recorded yet).
+   3. **Separate CE-side effects.** Count the fallback groups and capped diagonals (Progress Update item 4). Bound the error from region-averaged condensation, i.e. spectrum changes inside a region near the core/blanket/reflector interfaces, by condensing CE cross sections per ring.
+   4. **Then pick the fix:** SPH or transport-equivalence factors for the 24 sodium followers and 18 DIMEP steel channels, or S_N for the reference route (APOLLO3 MINARET parity).
 
 ---
 
@@ -940,7 +1057,7 @@ Exit code 3 means a Feat 1 gate failed. The round trip (bundle cross sections �
 | **D — Depletion and transients** | CRAM symbolic reuse + pivot tests + Smith hoist; σ0 memoization; CMFD geometry caching; transient space-time CMFD acceleration; Picard extrapolation and warm starts; workspace reuse. | M2 | Real ≤ 5 min / < real-time rows |
 | **E — Safe nightly SIMD check (+ deferred `unsafe`/asm re-evaluation)** | `envelope.rs` asm check, then safe `portable_simd` prototype behind a cargo feature (§3.4), proved by the §3.4.1 term-instantiation lane-equivalence test. **Only after Phases 0–D/F measurements are in:** re-evaluate whether any kernel still misses M10 targets enough to justify a 1-hour `.S` check → `asmeq` pilot (§3.3). | M2 | Safe `portable_simd` go/no-go; data-driven decision on whether `unsafe`/asm is ever needed |
 | **F — `service_a`: 1,968-group bombs and NJOY-parity substrate** | O(G·nnz) loops, `List.length`, scatter chain, struct-of-arrays cards, `iarray` + `Par`, covariance eigen-solver, NJOY parity harness. *(Hard prerequisite for Phase G's `1968G → 33G` collapse.)* | M2 (+ x86 for bit-level parity) | 1968G → 33G collapse feasible; parity protocol ready |
-| **G — Step 0 physics + Pinnacle lock** | Part V items + full scorecard (`ATOME-REPORT-01 v3.0`) against the locked APOLLO3-level gates (Decision D1). | Colab CPU (`x86_64` canonical) + G4/H100 | Feat 1 together with Feats 2–4 |
+| **G — Step 0 physics + CEA-parity Pinnacle lock** | Part V Tracks 0, A & B (`≤ 32 pcm`; reference meets the precision budget first), 8-state CEA-parity OpenMC CE pack (`cmp/c1d/nominal` ARO, `cmp` ARI/Void/Doppler, `het` ARO/ARI), `bench_1968.sh` timing targets, and full scorecard (`ATOME-REPORT-01 v3.0`) against locked APOLLO3-level gates (Decision D1). | Colab CPU (`x86_64` canonical) + G4/H100 + M2 CPU | Feat 1 (CEA parity) together with Feats 2–4 & timing targets |
 | **P — Post-Split Proof Stack (`M11` in `atome-project/core`, after M10 + repo split)** | Creusot opaque-op lane proofs for SIMD loop kernels (§3.4.1); CUDA op-graph link + Faial (`cmfd_resident.cu` first, then `sp3_bsr_kernels.cu`); dedicated Rocq opam switch (Flocq + VCFloat2 + LAProof + Interval) for `mox_k` table, `fmad=true`, and `f32` bounds (§3.4.2). *(Zero Rocq/Faial installs in this monorepo, avoiding `service_a` OxCaml opam conflicts.)* | `atome-project/core` (post-split) | A proved chain spec → code → source on CPU and CUDA; GPU tolerances backed by theorems |
 
 ### Design decisions tracker — ALL LOCKED (Ready for M10 Implementation)
@@ -949,7 +1066,15 @@ Exit code 3 means a Feat 1 gate failed. The round trip (bundle cross sections �
 2. **Kani suite cleanup — LOCKED:** Prune ~45 redundant/entry-guard harnesses, move concrete checks to `#[test]`, add `kani::cover!` to `if let Ok` harnesses, rewrite the 6 tautologies, add real GPU/XS/Marshak proofs (§1.6), and **make Kani a CI gate**.
 3. **Determinism & numerical hygiene — LOCKED:** Keep `--fmad=false` on `cmfd_resident.cu`; make CPU slab/reduction partitions depend on `n` only (thread-invariant); keep Chebyshev 9×64 `mox_k` table (`6.9e-15`) behind a flag; combine σ0 warm start with bit-exact σ0 memoization; never use depletion predictor-flux skip without an accuracy study.
 4. **Safe nightly `portable_simd` & measurement hygiene — LOCKED:** Prototype safe `portable_simd` only on `envelope.rs` behind a cargo feature if asm inspection confirms it isn't already vectorized, with the §3.4.1 term-instantiation lane-equivalence proof; time only the PCQM leg at ROADMAP production tolerances for Feat 2 while keeping verification gates at their own tolerances; use `≤ 1.10×` per-module / `≤ 1.05×` geomean / `> 1.25×` fail for future NJOY parity (M20–M30).
-5. **D1 — M10 Feat 1 Accuracy Target — LOCKED:** Tighten `docs/ROADMAP.md` M10 Feat 1 to the **APOLLO3 (Faure 2019)** gates (`k ≤ 32 pcm` nominal / `≤ 15 pcm` voided; void `≤ 47 pcm` & `≤ 2.6%`; Doppler `≤ 3%` fissile / `≤ 4%` fertile; rod worth `≤ 1.8%`; fissile assembly power mean `≤ 0.6%`).
+5. **D1 — M10 Feat 1 Accuracy Target — LOCKED:** Tighten `docs/ROADMAP.md` M10 Feat 1 to the **APOLLO3 (Faure 2019)** gates (`k ≤ 32 pcm` nominal / `≤ 15 pcm` voided; void `≤ 47 pcm` & `≤ 2.6%`; Doppler `≤ 3%` fissile / `≤ 4%` fertile; rod worth `≤ 1.8%`; fissile assembly power mean `≤ 0.6%` and max `≤ 2.1%`). *Max tightened from `≤ 3%` on 2026-12-17: APOLLO3's AP3–SFR–2019 route reaches 2.1% max in fissile zones (Faure 2019 Table 5.5), and a 3% gate would have been looser than APOLLO3.*
 6. **D2 — Mac Support vs. Canonical Bundle Platform — LOCKED:** Keep **full macOS (`arm64`) support** for local tests, development, and simple simulations (with platform-local hashes where OxCaml fuses FMA), while designating **Colab Linux `x86_64` CPU** as the single canonical platform for official release `bundle.h5` SHA-256 locks, canonical accuracy benchmarks, and bit-level NJOY parity. Record the Colab glibc version with every canonical hash and re-baseline when it changes (§3.6).
 7. **D3 — Optional External Tooling — LOCKED:** Allow both conditionally — install `llvm-tools` on Colab/EPYC **only** if local M2 PGO first measures `≥ 5%`, and install OxCaml's `parallel` opam package in Phase F for a persistent domain pool.
 8. **Layered Proof Stack (Rocq + Creusot opaque-op + CUDA op-graph/Faial) — LOCKED AS POST-SPLIT MILESTONE (`M11` in `atome-project/core`):** Complete all M10 Phases 0–G cleanly first, split the repos (`core` / `ndgen` / `results`), then execute Phase P cleanly inside `atome-project/core` with its own isolated Rocq/Faial opam environment (zero conflict with `service_a`'s OxCaml `5.4.0+ox` switch).
+
+### Post-M10 Codebase & Naming Cleanup (Before / With Repo Split)
+
+Once M10 gates close, run a dedicated repository-wide hygiene pass to remove milestone-numbered identifiers and leave a clean, production-grade naming scheme across `core` (`service_b`) and `ndgen` (`service_a`):
+- **Source & test filenames:** rename all milestone-prefixed files to domain/physics names (e.g. `tests/m10_sn.rs` → `tests/sn_prism.rs`, `m8b_bench.rs` / `m8c_bench.rs` / `m8c_g4_hero.rs` / `m9_bench.rs` → `gpu_sp3_bench.rs` / `coupled_bepu_bench.rs` / `bepu_regime_a.rs` / `pin_mesh_cutout.rs`, `m7a_*` / `m7b_*` → `spx_static_*` / `nem_bench_*`).
+- **CLI subcommands, Makefile targets & scripts:** replace `m7*`/`m8*`/`m9*`/`m10*` subcommands, Makefile targets, output directories (`colab_m10_ce`, `m8c_...`), and script names with stable capability-based names (e.g. `ce-validate`, `bepu-coupled`, `pin-cutout`, `spx-static`).
+- **Docstrings, comments & report labels:** strip internal milestone tags (`M7b`, `M8c`, `M10 Feat 1`) from user-facing CLI output, API docs, and test names so only `docs/ROADMAP.md` and release notes reference roadmap milestones.
+- **Dead code & scratch audit:** remove obsolete migration shims, temporary benchmark runners, and unused legacy fixtures once the split repos (`atome-core`, `atome-ndgen`, `atome-results`) are cut.

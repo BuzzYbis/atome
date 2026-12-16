@@ -217,6 +217,8 @@ pub struct BondarenkoXsProvider<'a> {
     pchip_derivs: Vec<f64>,
     /// Precomputed per-nuclide column-major `P0` and `P1`/`P2`/`P3` scatter tables.
     nuc_scatter: Vec<PrecomputedNuclideScatter>,
+    /// Optional per-region PCHIP slopes and scatter tables matching `bundle.nuclides_for_region`.
+    region_tables: Vec<Option<(Vec<f64>, Vec<PrecomputedNuclideScatter>)>>,
     /// Sharded bit-exact memo cache mapping `(region, zais, dens_bits, temps_bits, sigma_e_bits)`
     /// to converged flat `[ng * n_mix]` background cross sections `sigma0[g * n_mix + k]`.
     sigma0_cache: Vec<RwLock<HashMap<Sigma0CellKey, Vec<f64>>>>,
@@ -358,6 +360,7 @@ struct S0Stencil {
 struct MixNuc<'b> {
     nuc: &'b NuclideData,
     scat: &'b PrecomputedNuclideScatter,
+    derivs: &'b [f64],
     base: usize,
     ts: TStencil,
 }
@@ -398,21 +401,15 @@ struct MacroAccum<'a> {
 }
 
 impl<'a> BondarenkoXsProvider<'a> {
-    /// Constructs a `BondarenkoXsProvider`, precomputing all `ln(sigma0)` PCHIP slopes once.
-    #[must_use]
-    pub fn new(bundle: &'a NuclearDataBundle) -> Self {
-        let m = bundle.manifest();
+    fn precompute_nuclide_tables(
+        m: &atome_data::Manifest,
+        nuclides: &[NuclideData],
+    ) -> (Vec<f64>, Vec<PrecomputedNuclideScatter>) {
         let ng = m.num_groups;
         let n_rx_ss = m.rx_ss_names.len();
         let n_t = m.temperature_grid_k.len();
         let n_s0 = m.sigma0_grid_b_asc.len();
-        let n_nuc = bundle.nuclides().len();
-
-        let mut zai_to_idx = HashMap::with_capacity(n_nuc);
-        for (idx, nuc) in bundle.nuclides().iter().enumerate() {
-            zai_to_idx.insert(nuc.zai, idx);
-        }
-
+        let n_nuc = nuclides.len();
         let per_nuc = n_rx_ss * n_t * n_s0 * ng;
         let mut pchip_derivs = vec![0.0_f64; n_nuc * per_nuc];
 
@@ -423,7 +420,7 @@ impl<'a> BondarenkoXsProvider<'a> {
             let mut delta = vec![0.0_f64; n_s0 - 1];
             let mut d = vec![0.0_f64; n_s0];
 
-            for (nuc_idx, nuc) in bundle.nuclides().iter().enumerate() {
+            for (nuc_idx, nuc) in nuclides.iter().enumerate() {
                 let nuc_base = nuc_idx * per_nuc;
                 for rx in 0..n_rx_ss {
                     for it in 0..n_t {
@@ -443,11 +440,39 @@ impl<'a> BondarenkoXsProvider<'a> {
             }
         }
 
-        let nuc_scatter: Vec<PrecomputedNuclideScatter> = bundle
-            .nuclides()
+        let nuc_scatter: Vec<PrecomputedNuclideScatter> = nuclides
             .iter()
             .map(|nuc| PrecomputedNuclideScatter::from_nuclide(nuc, ng))
             .collect();
+        (pchip_derivs, nuc_scatter)
+    }
+
+    /// Constructs a `BondarenkoXsProvider`, precomputing all `ln(sigma0)` PCHIP slopes once.
+    #[must_use]
+    pub fn new(bundle: &'a NuclearDataBundle) -> Self {
+        let m = bundle.manifest();
+        let n_nuc = bundle.nuclides().len();
+
+        let mut zai_to_idx = HashMap::with_capacity(n_nuc);
+        for (idx, nuc) in bundle.nuclides().iter().enumerate() {
+            zai_to_idx.insert(nuc.zai, idx);
+        }
+
+        let (pchip_derivs, nuc_scatter) = Self::precompute_nuclide_tables(m, bundle.nuclides());
+        let region_tables = if bundle.has_region_nuclides() {
+            (0..m.region_ids.len())
+                .map(|r| {
+                    let reg_nucs = bundle.nuclides_for_region(r);
+                    if std::ptr::eq(reg_nucs, bundle.nuclides()) {
+                        None
+                    } else {
+                        Some(Self::precompute_nuclide_tables(m, reg_nucs))
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let sigma0_cache = (0..SIGMA0_CACHE_SHARDS)
             .map(|_| RwLock::new(HashMap::new()))
             .collect();
@@ -457,6 +482,7 @@ impl<'a> BondarenkoXsProvider<'a> {
             zai_to_idx,
             pchip_derivs,
             nuc_scatter,
+            region_tables,
             sigma0_cache,
             use_sigma0_cache: true,
             use_0d_fission_spectrum: false,
@@ -520,7 +546,7 @@ impl<'a> BondarenkoXsProvider<'a> {
     fn interp_f_factor_with_derivs(
         &self,
         nuc: &NuclideData,
-        nuc_deriv_base: Option<usize>,
+        nuc_derivs: Option<(&[f64], usize)>,
         rx_ss_idx: usize,
         g: usize,
         temp_k: f64,
@@ -531,7 +557,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         }
         let ts = self.t_stencil(temp_k)?;
         let ss = self.s0_stencil(sigma0_b)?;
-        self.interp_f_stencil(nuc, nuc_deriv_base, rx_ss_idx, g, ts, ss)
+        self.interp_f_stencil(nuc, nuc_derivs, rx_ss_idx, g, ts, ss)
     }
 
     /// Bilinear `(sqrt(T), ln(sigma0))` f-factor evaluation on precomputed stencils.
@@ -539,7 +565,7 @@ impl<'a> BondarenkoXsProvider<'a> {
     fn interp_f_stencil(
         &self,
         nuc: &NuclideData,
-        nuc_deriv_base: Option<usize>,
+        nuc_derivs: Option<(&[f64], usize)>,
         rx_ss_idx: usize,
         g: usize,
         ts: TStencil,
@@ -578,9 +604,9 @@ impl<'a> BondarenkoXsProvider<'a> {
             let i_hi = local_idx(it, is1)?;
             let y_i0 = nuc.f_factors[i_lo];
             let y_i1 = nuc.f_factors[i_hi];
-            if let Some(base) = nuc_deriv_base {
-                let d_i0 = self.pchip_derivs[base + i_lo];
-                let d_i1 = self.pchip_derivs[base + i_hi];
+            if let Some((derivs, base)) = nuc_derivs {
+                let d_i0 = derivs[base + i_lo];
+                let d_i1 = derivs[base + i_hi];
                 Ok(basis.eval(y_first, y_last, y_i0, y_i1, d_i0, d_i1))
             } else {
                 // Fallback only if caller passes a NuclideData not owned by self.bundle
@@ -603,19 +629,26 @@ impl<'a> BondarenkoXsProvider<'a> {
     }
 
     #[inline]
-    fn nuc_deriv_base(&self, nuc: &NuclideData) -> Option<usize> {
+    fn nuc_deriv_table(&self, nuc: &NuclideData) -> Option<(&[f64], usize)> {
         let idx = *self.zai_to_idx.get(&nuc.zai)?;
+        let m = self.bundle.manifest();
+        let per_nuc = m.rx_ss_names.len()
+            * m.temperature_grid_k.len()
+            * m.sigma0_grid_b_asc.len()
+            * m.num_groups;
         let bundle_nuc = &self.bundle.nuclides()[idx];
         if std::ptr::eq(nuc, bundle_nuc) {
-            let m = self.bundle.manifest();
-            let per_nuc = m.rx_ss_names.len()
-                * m.temperature_grid_k.len()
-                * m.sigma0_grid_b_asc.len()
-                * m.num_groups;
-            Some(idx * per_nuc)
-        } else {
-            None
+            return Some((&self.pchip_derivs, idx * per_nuc));
         }
+        for (r, reg_tbl) in self.region_tables.iter().enumerate() {
+            if let Some((derivs, _)) = reg_tbl {
+                let reg_nuc = &self.bundle.nuclides_for_region(r)[idx];
+                if std::ptr::eq(nuc, reg_nuc) {
+                    return Some((derivs, idx * per_nuc));
+                }
+            }
+        }
+        None
     }
 
     /// Evaluates Bondarenko `f_factor` via bilinear interpolation in `(sqrt(T), ln(sigma0))`,
@@ -632,8 +665,8 @@ impl<'a> BondarenkoXsProvider<'a> {
         temp_k: f64,
         sigma0_b: f64,
     ) -> Result<f64, SolverErr> {
-        let base = self.nuc_deriv_base(nuc);
-        self.interp_f_factor_with_derivs(nuc, base, rx_ss_idx, g, temp_k, sigma0_b)
+        let derivs = self.nuc_deriv_table(nuc);
+        self.interp_f_factor_with_derivs(nuc, derivs, rx_ss_idx, g, temp_k, sigma0_b)
     }
 
     /// Fixed-point Bondarenko background cross-section loop (`ATOME-SPEC-01` Eqs. 3.5–3.6).
@@ -661,7 +694,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         let n = zais.len();
         let [idx_t, idx_ss_t] = Self::total_rx_indices(m)?;
 
-        let mix = self.resolve_mixture(zais, temps_k)?;
+        let mix = self.resolve_mixture(region_idx, zais, temps_k)?;
         let mut work = vec![0.0_f64; 3 * n];
         let (s0, rest) = work.split_at_mut(n);
         let (next_s0, contrib) = rest.split_at_mut(n);
@@ -691,12 +724,30 @@ impl<'a> BondarenkoXsProvider<'a> {
     }
 
     /// Resolves mixture nuclides (bundle data, PCHIP slope base, `sqrt(T)` stencil) once per cell.
-    fn resolve_mixture(&self, zais: &[u32], temps_k: &[f64]) -> Result<Vec<MixNuc<'_>>, SolverErr> {
+    fn resolve_mixture(
+        &self,
+        region_idx: usize,
+        zais: &[u32],
+        temps_k: &[f64],
+    ) -> Result<Vec<MixNuc<'_>>, SolverErr> {
         let m = self.bundle.manifest();
         let per_nuc = m.rx_ss_names.len()
             * m.temperature_grid_k.len()
             * m.sigma0_grid_b_asc.len()
             * m.num_groups;
+        let (nucs, derivs, scats): (&[NuclideData], &[f64], &[PrecomputedNuclideScatter]) =
+            match self.region_tables.get(region_idx).and_then(Option::as_ref) {
+                Some((r_derivs, r_scats)) => (
+                    self.bundle.nuclides_for_region(region_idx),
+                    r_derivs.as_slice(),
+                    r_scats.as_slice(),
+                ),
+                None => (
+                    self.bundle.nuclides(),
+                    self.pchip_derivs.as_slice(),
+                    self.nuc_scatter.as_slice(),
+                ),
+            };
         zais.iter()
             .zip(temps_k)
             .map(|(&z, &t)| {
@@ -704,8 +755,9 @@ impl<'a> BondarenkoXsProvider<'a> {
                     SolverErr::InvalidInput(format!("nuclide ZAI {z} missing from bundle"))
                 })?;
                 Ok(MixNuc {
-                    nuc: &self.bundle.nuclides()[idx],
-                    scat: &self.nuc_scatter[idx],
+                    nuc: &nucs[idx],
+                    scat: &scats[idx],
+                    derivs,
                     base: idx * per_nuc,
                     ts: self.t_stencil(t)?,
                 })
@@ -750,8 +802,14 @@ impl<'a> BondarenkoXsProvider<'a> {
                     } else {
                         self.s0_stencil(s0[k])?
                     };
-                    let ft =
-                        self.interp_f_stencil(mx.nuc, Some(mx.base), idx_ss_t, g, mx.ts, ss)?;
+                    let ft = self.interp_f_stencil(
+                        mx.nuc,
+                        Some((mx.derivs, mx.base)),
+                        idx_ss_t,
+                        g,
+                        mx.ts,
+                        ss,
+                    )?;
                     let c = nk * ft * mx.nuc.sigma_inf[idx_t * ng + g];
                     contrib[k] = c;
                     tot_cm_inv += c;
@@ -927,7 +985,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         let [idx_t, idx_a, idx_c, idx_f, idx_n2n, idx_np, idx_na] = idx.rx;
         let [idx_ss_t, idx_ss_c, idx_ss_f, idx_ss_el, idx_ss_p1] = idx.ss;
         let nuc = mx.nuc;
-        let d_base = Some(mx.base);
+        let d_base = Some((mx.derivs, mx.base));
         let ss = self.s0_stencil(s0_k)?;
         let ts = mx.ts;
 
@@ -1231,7 +1289,7 @@ impl<'a> BondarenkoXsProvider<'a> {
             out,
         )?;
         let idx = Self::resolve_macro_indices(m)?;
-        let mix = self.resolve_mixture(zais, temps_k)?;
+        let mix = self.resolve_mixture(region_idx, zais, temps_k)?;
         let n_mix = zais.len();
         let s0_all = self.resolve_all_groups_sigma0_cached(
             region_idx,
@@ -1667,7 +1725,14 @@ impl<'a> BondarenkoXsProvider<'a> {
                     continue;
                 }
                 let ss = self.s0_stencil(s0_vec[k])?;
-                let ff = self.interp_f_stencil(mx.nuc, Some(mx.base), idx_ss_f, g, mx.ts, ss)?;
+                let ff = self.interp_f_stencil(
+                    mx.nuc,
+                    Some((mx.derivs, mx.base)),
+                    idx_ss_f,
+                    g,
+                    mx.ts,
+                    ss,
+                )?;
                 let sf_k = ff * sf_inf_k;
                 if sf_k == 0.0 {
                     continue;
@@ -1798,7 +1863,7 @@ impl<'a> BondarenkoXsProvider<'a> {
 
         let sr = Self::resolve_shielded_rx_indices(m)?;
         let [idx_t, idx_ss_t] = Self::total_rx_indices(m)?;
-        let mix = self.resolve_mixture(zais, temps_k)?;
+        let mix = self.resolve_mixture(region_idx, zais, temps_k)?;
         let n_mix = zais.len();
         let s0_all = self.resolve_all_groups_sigma0_cached(
             region_idx,
@@ -1831,7 +1896,7 @@ impl<'a> BondarenkoXsProvider<'a> {
             let mu_g = effective_sph.map_or(1.0, |m_arr| m_arr[g]);
             for (k, mx) in mix.iter().enumerate() {
                 let nuc = mx.nuc;
-                let d_base = Some(mx.base);
+                let d_base = Some((mx.derivs, mx.base));
                 let ss = self.s0_stencil(s0_vec[k])?;
 
                 let ft = self.interp_f_stencil(nuc, d_base, idx_ss_t, g, mx.ts, ss)?;
@@ -2660,5 +2725,88 @@ mod tests {
         assert_eq!(flat.sig_t, fast_0d.sig_t);
         assert_eq!(flat.sig_a, fast_0d.sig_a);
         assert_eq!(flat.nu_sig_f, fast_0d.nu_sig_f);
+    }
+
+    #[test]
+    fn region_nuclides_evaluation_and_fallback() {
+        let base = synthetic_test_bundle();
+        let mut m = base.manifest().clone();
+        m.region_ids = vec!["reg0".to_string(), "reg1".to_string()];
+        let ng = m.num_groups;
+        let idx_t = m.rx_index("total").unwrap();
+        let idx_a = m.rx_index("absorption").unwrap();
+        let idx_c = m.rx_index("capture").unwrap();
+        let idx_ss_t = m.rx_ss_index("total").unwrap();
+        let idx_ss_el = m.rx_ss_index("elastic").unwrap();
+        let n_t = m.temperature_grid_k.len();
+        let n_s0 = m.sigma0_grid_b_asc.len();
+
+        let global_nuc = base.nuclides()[0].clone();
+        let mut reg0_nuc = global_nuc.clone();
+        // Perturb region 0 total XS, P0 off-diagonal scatter, and total f-factors across s0
+        reg0_nuc.sigma_inf[idx_t * ng] += 2.0;
+        reg0_nuc.sigma_inf[idx_c * ng] += 0.5;
+        reg0_nuc.sigma_inf[idx_a * ng] += 0.5;
+        for it in 0..n_t {
+            for is in 0..n_s0 {
+                let off = (((idx_ss_t * n_t) + it) * n_s0 + is) * ng;
+                reg0_nuc.f_factors[off] = 0.80 + 0.05 * atome_kernel::cast::usize_to_f64(is);
+                let el_off = (((idx_ss_el * n_t) + it) * n_s0 + is) * ng;
+                reg0_nuc.f_factors[el_off] = 0.90;
+            }
+        }
+        reg0_nuc.scatter_l[0] = CsrMatrixF64 {
+            n_rows: 2,
+            n_cols: 2,
+            indptr: vec![0, 1, 3],
+            indices: vec![0, 0, 1],
+            values: vec![1.0, 2.5, 4.0],
+        };
+
+        let bundle = NuclearDataBundle::try_new(
+            m,
+            vec![1.0e-9, 5.0e-7, 1.0e-9, 5.0e-7],
+            EscapeXsMetadata {
+                bell_factor: 1.2,
+                mean_chord_cm: vec![0.6, 0.6],
+                dancoff: vec![0.35; 4],
+                sigma_e_cm_inv: vec![1.15; 4],
+            },
+            base.decay_heat().clone(),
+            None,
+            vec![global_nuc],
+        )
+        .unwrap()
+        .with_region_nuclides(vec![Some(vec![reg0_nuc]), None])
+        .unwrap();
+
+        let prov = BondarenkoXsProvider::new(&bundle);
+        let mac0 = prov
+            .evaluate_cell_macro_xs(0, &[922_350], &[0.01], &[700.0], None)
+            .unwrap();
+        let mac1 = prov
+            .evaluate_cell_macro_xs(1, &[922_350], &[0.01], &[700.0], None)
+            .unwrap();
+
+        assert!(
+            (mac0.sig_t[0] - mac1.sig_t[0]).abs() > 1.0e-3,
+            "region 0 must evaluate regional nuclide tables rather than global"
+        );
+        // Region 1 is None -> exact match with bundle without region_nuclides
+        let global_prov = BondarenkoXsProvider::new(&base);
+        let mac_glob = global_prov
+            .evaluate_cell_macro_xs(0, &[922_350], &[0.01], &[700.0], None)
+            .unwrap();
+        assert_eq!(mac1.sig_t, mac_glob.sig_t);
+        assert_eq!(mac1.sig_a, mac_glob.sig_a);
+
+        // interp_f_factor on a &NuclideData borrowed from bundle.nuclides_for_region(0)
+        let f_reg0 = prov
+            .interp_f_factor(&bundle.nuclides_for_region(0)[0], idx_ss_t, 0, 700.0, 250.0)
+            .unwrap();
+        let f_glob = prov
+            .interp_f_factor(&bundle.nuclides()[0], idx_ss_t, 0, 700.0, 250.0)
+            .unwrap();
+        assert!((f_reg0 - f_glob).abs() > 1.0e-3);
     }
 }

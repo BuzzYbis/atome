@@ -33,6 +33,8 @@ type gendf_temp_block =
   (** Infinite-dilution non-fission MF=6 scattering CSR per Legendre order *)
   ; fission_mat_dst : float array
   (** [G] flux-weighted MF=6/MT=18 secondary emission spectrum (fallback if IG=0 absent) *)
+  ; fission_chi_dense : float array
+  (** [G * G] dense MF=6/MT=18 secondary distribution [dst * G + src] (or empty) *)
   ; fission_chi_ig0 : (int, float array) Hashtbl.t
   (** iz -> [G] from MF=6/MT=18 IG=0 record *)
   ; delayed_lambda_s_inv : float array option
@@ -59,6 +61,8 @@ type gendf_nuclide =
   ; inv_vel_s_per_cm : float array option
   (** [G] from MT=259, converted from NJOY s/m to s/cm *)
   ; chi_prompt : float array (** [G] *)
+  ; fission_chi_mat : csr_scatter option
+  (** Optional column-normalized MF=6/MT=18 prompt chi matrix *)
   ; nu_prompt : float array (** [G] *)
   ; nu_delayed : float array (** [G] total delayed nu from MT=455 *)
   ; chi_delayed : float array
@@ -208,6 +212,7 @@ let parse_temp_block_tape
              let flux_by_mt = Hashtbl.create 16 in
              let p1_out_scatter = Array.make (nz * ngn) 0.0 in
              let fission_mat_dst = Array.make ngn 0.0 in
+             let fission_chi_dense : float array ref = ref [||] in
              let keep_scatter = keep_scatter_if mat temp_k in
              (* Dense infinite-dilution non-fission scatter accumulators [l -> ngn*ngn],
                 allocated lazily only on the lowest-temperature block and immediately
@@ -734,10 +739,23 @@ let parse_temp_block_tape
                                                  let idx = (dst_i * ngn) + src_i in
                                                  dense_l.(idx) <- dense_l.(idx) +. v);
                                                if want_fiss
-                                               then
+                                               then (
                                                  fission_mat_dst.(dst_i)
                                                  <- fission_mat_dst.(dst_i)
-                                                    +. (v *. fiss_w)))
+                                                    +. (v *. fiss_w);
+                                                 let fcd =
+                                                   let cur = !fission_chi_dense in
+                                                   if Array.length cur = ngn * ngn
+                                                   then cur
+                                                   else (
+                                                     let arr =
+                                                       Array.make (ngn * ngn) 0.0
+                                                     in
+                                                     fission_chi_dense := arr;
+                                                     arr)
+                                                 in
+                                                 let idx = (dst_i * ngn) + src_i in
+                                                 fcd.(idx) <- fcd.(idx) +. v)))
                                          done)
                                      done)));
                              read_bands next_j)
@@ -788,6 +806,7 @@ let parse_temp_block_tape
                    ; p1_out_scatter
                    ; scatter_inf_csr
                    ; fission_mat_dst
+                   ; fission_chi_dense = !fission_chi_dense
                    ; fission_chi_ig0
                    ; delayed_lambda_s_inv = !delayed_lambda_ref
                    ; nu_delayed_by_family
@@ -1153,17 +1172,31 @@ let merge_temp_blocks
                        then off_diag.(src) <- off_diag.(src) +. base_csr.values.(idx)
                      done
                    done;
+                   let col_scale = Array.make ng 1.0 in
+                   let diag_vals = Array.make ng 0.0 in
+                   let any_rescaled = ref false in
+                   for src = 0 to ng - 1 do
+                     let sig_t = sigma_inf.((0 * ng) + src) in
+                     let sig_a = sigma_inf.((1 * ng) + src) in
+                     let sig_n2n = sigma_inf.((4 * ng) + src) in
+                     let sig_n3n = sigma_inf.((9 * ng) + src) in
+                     let avail = sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) in
+                     let off = off_diag.(src) in
+                     if avail >= 0.0 && off > avail && off > 0.0
+                     then (
+                       col_scale.(src) <- avail /. off;
+                       diag_vals.(src) <- 0.0;
+                       any_rescaled := true)
+                     else diag_vals.(src) <- avail -. off
+                   done;
                    let values = Array.copy base_csr.values in
                    for dst = 0 to ng - 1 do
-                     let sig_t = sigma_inf.((0 * ng) + dst) in
-                     let sig_a = sigma_inf.((1 * ng) + dst) in
-                     let sig_n2n = sigma_inf.((4 * ng) + dst) in
-                     let sig_n3n = sigma_inf.((9 * ng) + dst) in
-                     let diag_val =
-                       sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) -. off_diag.(dst)
-                     in
                      for idx = base_csr.indptr.(dst) to base_csr.indptr.(dst + 1) - 1 do
-                       if base_csr.indices.(idx) = dst then values.(idx) <- diag_val
+                       let src = base_csr.indices.(idx) in
+                       if src = dst
+                       then values.(idx) <- diag_vals.(dst)
+                       else if !any_rescaled && col_scale.(src) <> 1.0
+                       then values.(idx) <- values.(idx) *. col_scale.(src)
                      done
                    done;
                    { base_csr with values }))
@@ -1246,6 +1279,30 @@ let merge_temp_blocks
                  Some (Array.init ng (fun g -> 0.01 *. get_inf_g 259 g))
                else None
              in
+             let fission_chi_mat =
+               let raw = sorted.(0).fission_chi_dense in
+               if Array.length raw <> ng * ng
+               then None
+               else (
+                 let norm = Array.make (ng * ng) 0.0 in
+                 let any_col = ref false in
+                 for src = 0 to ng - 1 do
+                   let col_sum = ref 0.0 in
+                   for dst = 0 to ng - 1 do
+                     let v = Float.max 0.0 raw.((dst * ng) + src) in
+                     col_sum := !col_sum +. v
+                   done;
+                   if !col_sum > 0.0
+                   then (
+                     any_col := true;
+                     let inv = 1.0 /. !col_sum in
+                     for dst = 0 to ng - 1 do
+                       let v = Float.max 0.0 raw.((dst * ng) + src) in
+                       if v > 0.0 then norm.((dst * ng) + src) <- v *. inv
+                     done)
+                 done;
+                 if !any_col then Some (csr_of_dense ~ng ~keep_diag:false norm) else None)
+             in
              Ok
                { zai = resolved_zai
                ; atomic_mass_amu = ref_blk.awr *. 1.00866491595
@@ -1257,6 +1314,7 @@ let merge_temp_blocks
                ; scatter_l
                ; inv_vel_s_per_cm
                ; chi_prompt
+               ; fission_chi_mat
                ; nu_prompt
                ; nu_delayed
                ; chi_delayed

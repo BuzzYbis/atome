@@ -157,6 +157,7 @@ let make_two_group_analytic () : bundle =
     ; f_factors = u235_f_factors
     ; scatter_l = [| u235_s0; zero_csr g; zero_csr g; zero_csr g |]
     ; chi_prompt = [| 1.0; 0.0 |]
+    ; chi_matrix = None
     ; chi_delayed = u235_chi_d
     ; nu_prompt = [| u235_nu.(0) *. (1.0 -. 0.0065); u235_nu.(1) *. (1.0 -. 0.0065) |]
     ; nu_delayed = u235_nu_d
@@ -211,6 +212,7 @@ let make_two_group_analytic () : bundle =
     ; f_factors = na_f_factors
     ; scatter_l = [| na_s0; zero_csr g; zero_csr g; zero_csr g |]
     ; chi_prompt = [| 0.0; 0.0 |]
+    ; chi_matrix = None
     ; chi_delayed = Array.make (i_del * g) 0.0
     ; nu_prompt = [| 0.0; 0.0 |]
     ; nu_delayed = Array.make (i_del * g) 0.0
@@ -255,6 +257,7 @@ let make_two_group_analytic () : bundle =
   ; sph_factors = [||]
   ; pin_form_factors = [||]
   ; nuclides = [| u235; na23 |]
+  ; region_nuclides = [||]
   ; covariances = [||]
   }
 ;;
@@ -373,6 +376,7 @@ let make_ecco33_smoke () : bundle =
          else Array.make (n_rx_ss * n_t * n_s0 * g) 1.0)
     ; scatter_l = [| s0; zero_csr g; zero_csr g; zero_csr g |]
     ; chi_prompt = chi_p
+    ; chi_matrix = None
     ; chi_delayed = chi_d
     ; nu_prompt = nu_p
     ; nu_delayed = nu_d
@@ -428,6 +432,7 @@ let make_ecco33_smoke () : bundle =
        ; make_nuc ~steel:true 24 52 0 51.9405 false
        ; make_nuc ~steel:true 28 58 0 57.9353 false
       |]
+  ; region_nuclides = [||]
   ; covariances = [||]
   }
 ;;
@@ -479,6 +484,7 @@ let make_b10_absorber_test () : bundle =
     ; f_factors = Array.make (n_rx_ss * n_t * n_s0 * g) 1.0
     ; scatter_l = [| b10_s0; zero_csr g; zero_csr g; zero_csr g |]
     ; chi_prompt = [| 0.0; 0.0 |]
+    ; chi_matrix = None
     ; chi_delayed = Array.make (i_del * g) 0.0
     ; nu_prompt = [| 0.0; 0.0 |]
     ; nu_delayed = Array.make (i_del * g) 0.0
@@ -587,6 +593,7 @@ let make_spx_v15_ecco33 () : bundle =
     ; f_factors = Array.make (n_rx_ss * n_t * n_s0 * g) 1.0
     ; scatter_l = [| s0; zero_csr g; zero_csr g; zero_csr g |]
     ; chi_prompt = chi_p
+    ; chi_matrix = None
     ; chi_delayed = chi_d
     ; nu_prompt = nu_p
     ; nu_delayed = nu_d

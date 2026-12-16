@@ -41,6 +41,7 @@ INSTALL_NJOY=0
 INSTALL_OPENMC=0
 WITH_COV=0
 FINE_1968=0
+RAW_1968=0
 NUCLIDE_SET="full"
 THREADS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 8)"
 DATA_DIR="${ATOME_JEFF33_DATA_DIR:-${DEFAULT_CACHE}/jeff33_endf}"
@@ -81,6 +82,8 @@ Options:
                         bundle with /uq/covariances (default bundle dir: ..._v20)
   --fine-1968           Generate NJOY GROUPR GENDF tapes on the built-in ECCO-1968 grid (ign=20)
                         in <work-dir>/gendf_1968/ for slowing-down collapse onto ECCO-33
+  --raw-1968            Build an uncollapsed 1968-group bundle directly from <work-dir>/gendf_1968/
+                        (implies --fine-1968; omits 33G ERRORR covariances and 33G SPH factors)
   --starter             Use the original 10-nuclide starter set instead of the 22-nuclide
                         full Superphenix core + steel + B4C inventory
   --skip-njoy           Reuse cached GENDF (and ERRORR) tapes inside <work-dir>/gendf/
@@ -108,6 +111,7 @@ while [[ $# -gt 0 ]]; do
     --install-openmc) INSTALL_OPENMC=1; shift ;;
     --with-covariances) WITH_COV=1; shift ;;
     --fine-1968) FINE_1968=1; shift ;;
+    --raw-1968) FINE_1968=1; RAW_1968=1; shift ;;
     --starter) NUCLIDE_SET="starter"; shift ;;
     --threads)
       [[ $# -ge 2 ]] || { echo "error: --threads requires <N>" >&2; exit 2; }
@@ -760,7 +764,7 @@ elif [[ -n "${SP_COL}" ]]; then
   echo "[colab-jeff33] transversal column statepoint archived at ${SP_COL}"
 fi
 SPH_JSON_FIELD="null"
-if [[ -s "${SPH_JSON}" ]]; then
+if [[ "${RAW_1968}" -eq 0 && -s "${SPH_JSON}" ]]; then
   SPH_JSON_FIELD="\"${SPH_JSON}\""
 fi
 
@@ -770,7 +774,9 @@ done
 
 LIBRARY_ID="JEFF-3.3-ECCO33-SPX-V15"
 ERRORR_JSON_FIELD="[]"
-if [[ "${WITH_COV}" -eq 1 ]]; then
+if [[ "${RAW_1968}" -eq 1 ]]; then
+  LIBRARY_ID="JEFF-3.3-ECCO1968-SPX-V15"
+elif [[ "${WITH_COV}" -eq 1 ]]; then
   if [[ ${#ERRORR_FILES[@]} -eq 0 ]]; then
     echo "error: --with-covariances but no ERRORR tape holds covariances" >&2
     exit 1
@@ -786,10 +792,12 @@ BUILD_GENDF_JSON="$(json_list "${GENDF_FILES[@]}")"
 COLLAPSE_JSON_FIELDS=""
 if [[ "${FINE_1968}" -eq 1 ]]; then
   BUILD_GENDF_JSON="$(json_list "${FINE_GENDF_FILES[@]}")"
-  COLLAPSE_JSON_FIELDS='
+  if [[ "${RAW_1968}" -eq 0 ]]; then
+    COLLAPSE_JSON_FIELDS='
   "target_bounds_ev": [19640000.0, 10000000.0, 6065300.0, 3678800.0, 2231300.0, 1353400.0, 820850.0, 497870.0, 301970.0, 183160.0, 111090.0, 67379.0, 40868.0, 24788.0, 15034.0, 9118.8, 5530.8, 3354.6, 2034.7, 1234.1, 748.52, 454.0, 304.32, 148.63, 91.661, 67.904, 40.169, 22.603, 13.71, 8.3153, 4.0, 0.54, 0.1, 1e-05],
   "auto_slowing_down": true,
   "slowing_down_temp_k": 900.0,'
+  fi
 fi
 cat > "${CFG_JSON}" <<EOF
 {

@@ -797,6 +797,60 @@ let validate_bundle (b : bundle) =
                 Hashtbl.add seen_pin_regs reg ();
                 check_pin_recon (idx + 1))))
         in
+        let check_chi_mat (nuc : nuclide_data) =
+          let zai = Nuclide_id.to_int nuc.zai in
+          match nuc.chi_matrix with
+          | None -> Ok ()
+          | Some cm -> validate_csr (Printf.sprintf "nuclide %d chi_matrix" zai) g cm
+        in
+        let check_reg_nucs () =
+          let seen_reg = Hashtbl.create (max 4 (Array.length b.region_nuclides)) in
+          let expected_zais = Array.map (fun (n : nuclide_data) -> n.zai) b.nuclides in
+          let rec check_reg i =
+            if i >= Array.length b.region_nuclides
+            then Ok ()
+            else (
+              let reg_id, reg_nucs = b.region_nuclides.(i) in
+              if Hashtbl.mem seen_reg reg_id
+              then Error (Printf.sprintf "duplicate region_nuclides entry '%s'" reg_id)
+              else if find_index b.meta.region_ids reg_id = None
+              then
+                Error
+                  (Printf.sprintf
+                     "region_nuclides '%s' not found in manifest region_ids"
+                     reg_id)
+              else if Array.length reg_nucs <> Array.length expected_zais
+              then
+                Error
+                  (Printf.sprintf
+                     "region_nuclides '%s' count %d != nuclides %d"
+                     reg_id
+                     (Array.length reg_nucs)
+                     (Array.length expected_zais))
+              else (
+                Hashtbl.add seen_reg reg_id ();
+                let rec check_k k =
+                  if k >= Array.length reg_nucs
+                  then check_reg (i + 1)
+                  else if reg_nucs.(k).zai <> expected_zais.(k)
+                  then
+                    Error
+                      (Printf.sprintf
+                         "region_nuclides '%s' ZAI mismatch at index %d"
+                         reg_id
+                         k)
+                  else (
+                    match check_nuclide reg_nucs.(k) with
+                    | Error _ as e -> e
+                    | Ok () ->
+                      (match check_chi_mat reg_nucs.(k) with
+                       | Error _ as e -> e
+                       | Ok () -> check_k (k + 1)))
+                in
+                check_k 0))
+          in
+          check_reg 0
+        in
         (match check_sph 0 with
          | Error _ as e -> e
          | Ok () ->
@@ -805,6 +859,17 @@ let validate_bundle (b : bundle) =
             | Ok () ->
               (match loop_nucs 0 with
                | Error _ as e -> e
-               | Ok () -> validate_covariances b g)))
+               | Ok () ->
+                 let rec loop_chi i =
+                   if i >= Array.length b.nuclides
+                   then check_reg_nucs ()
+                   else (
+                     match check_chi_mat b.nuclides.(i) with
+                     | Error _ as e -> e
+                     | Ok () -> loop_chi (i + 1))
+                 in
+                 (match loop_chi 0 with
+                  | Error _ as e -> e
+                  | Ok () -> validate_covariances b g))))
       | _ -> Error "rx_names must contain 'total', 'absorption', 'fission', and 'n2n'"))
 ;;

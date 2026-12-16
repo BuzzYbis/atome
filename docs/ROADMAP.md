@@ -394,7 +394,7 @@ atome/
   | Observable | Pinnacle target (APOLLO3 / Faure 2019) | Earlier gate (M7a / M7b) |
   | :--- | :--- | :--- |
   | Critical $k_{\text{eff}}$ (nominal / voided) | $\leq 32\;\text{pcm}$ nominal / $\leq 15\;\text{pcm}$ voided | $\pm 300\;\text{pcm}$ (M7a) / $\pm 100\;\text{pcm}$ (M7b) |
-  | Assembly fission power map (fissile mean / RMS / max) | $\leq 0.6\%$ fissile mean ($\pm 1\%$ RMS, $\pm 3\%$ max) | $\pm 2\%$ RMS |
+  | Assembly fission power map (fissile mean / RMS / max) | $\leq 0.6\%$ fissile mean, $\leq 2.1\%$ fissile max ($\pm 1\%$ RMS) | $\pm 2\%$ RMS |
   | Reconstructed pin power ($117{,}493$ pins) | $\pm 2\text{–}3\%$ | — |
   | Kinetics ($\beta_{\text{eff}}$, $\Lambda$) | $\pm 2\%$ | $\pm 2\%$ |
   | Fuel Doppler (fissile / fertile) | $\leq 3\%$ fissile / $\leq 4\%$ fertile | $\pm 5\%$ |

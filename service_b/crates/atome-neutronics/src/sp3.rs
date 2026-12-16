@@ -115,7 +115,7 @@ pub(crate) fn assemble_within_group_with_pattern_prevalidated(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FaceSparsitySlots {
+pub(crate) enum FaceSparsitySlots {
     Interior {
         k_ii: usize,
         k_jj: usize,
@@ -295,6 +295,16 @@ impl MeshSparsityPattern {
     #[must_use]
     pub fn indices(&self) -> &[u32] {
         &self.indices
+    }
+
+    #[must_use]
+    pub(crate) fn diag_slot(&self, cell: usize) -> usize {
+        self.diag_slot[cell]
+    }
+
+    #[must_use]
+    pub(crate) fn face_slots(&self) -> &[FaceSparsitySlots] {
+        &self.face_slots
     }
 
     fn check_mesh_compat(&self, mesh: &dyn GeometryEngine) -> Result<(), SolverErr> {

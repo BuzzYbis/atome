@@ -57,6 +57,7 @@ type nuclide_data =
   ; f_factors : float array (** [N_rx_ss * N_T * N_s0 * G] *)
   ; scatter_l : csr_matrix array (** len = legendre_order_max + 1; row = dst, col = src *)
   ; chi_prompt : float array
+  ; chi_matrix : csr_matrix option
   ; chi_delayed : float array (** [I * G] *)
   ; nu_prompt : float array
   ; nu_delayed : float array (** [I * G] *)
@@ -103,6 +104,7 @@ type bundle =
   ; pin_form_factors : (string * float array) array
   (** optional (region_id, f_pin[N_pin]), mean = 1.0 (Schema v1.5) *)
   ; nuclides : nuclide_data array
+  ; region_nuclides : (string * nuclide_data array) array
   ; covariances : nuclide_covariance array
   (** optional multigroup covariances, ascending ZAI (Schema v2.0) *)
   }

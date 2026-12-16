@@ -942,6 +942,10 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                         ; f_factors = gn.f_factors
                                         ; scatter_l
                                         ; chi_prompt = gn.chi_prompt
+                                        ; chi_matrix =
+                                            Option.map
+                                              gendf_csr_to_bundle
+                                              gn.fission_chi_mat
                                         ; chi_delayed
                                         ; nu_prompt = gn.nu_prompt
                                         ; nu_delayed
@@ -989,6 +993,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                              ; sph_factors
                              ; pin_form_factors
                              ; nuclides
+                             ; region_nuclides = [||]
                              ; covariances = [||]
                              }
                            in
@@ -1026,20 +1031,36 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                collapse_with ~tgt ~fl ~cur:cfg.current_spectrum
                              | Some tgt, None when cfg.auto_slowing_down ->
                                (match
-                                  Collapse.solve_slowing_down_spectrum
-                                    ~temp_k:cfg.slowing_down_temp_k
+                                  Collapse.collapse_bundle_multiregion
+                                    ~validate:false
+                                    ~target_bounds_ev:tgt
+                                    ~default_temp_k:cfg.slowing_down_temp_k
                                     raw_bundle
                                 with
                                 | Error _ as e -> e
-                                | Ok (fl, cur) ->
+                                | Ok collapsed ->
                                   Printf.eprintf
-                                    "Info [M10]: solved %dG->%dG critical slowing-down \
-                                     (phi, J) spectrum at %.1f K\n\
+                                    "Info [M10]: coupled multi-region %dG->%dG collapse \
+                                     (%d regions)\n\
                                      %!"
                                     g
                                     (Array.length tgt - 1)
-                                    cfg.slowing_down_temp_k;
-                                  collapse_with ~tgt ~fl ~cur:(Some cur))
+                                    (Array.length collapsed.region_nuclides);
+                                  if cfg.region_spectra = []
+                                  then Ok collapsed
+                                  else (
+                                    match
+                                      compute_region_coarse_inv_vel
+                                        ~fine_bounds:g0.energy_bounds_ev
+                                        ~target_bounds:tgt
+                                        ~region_ids:cfg.region_ids
+                                        ~region_spectra:cfg.region_spectra
+                                        ~default_flux:(Array.make g 1.0)
+                                        ~base_inv_vel
+                                    with
+                                    | Error _ as e -> e
+                                    | Ok reg_iv ->
+                                      Ok { collapsed with inv_velocity_s_per_cm = reg_iv }))
                              | None, None ->
                                if cfg.region_spectra = []
                                then Ok raw_bundle

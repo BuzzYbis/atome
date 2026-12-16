@@ -132,14 +132,18 @@ fn sha256_file_with_identity(path: &Path) -> Result<(String, File, FileIdentity)
     Ok((out, f, id_before))
 }
 
-fn nuclide_hdf5_prefix(zai: u32) -> Result<String, SolverErr> {
+fn nuclide_hdf5_group(zai: u32) -> Result<String, SolverErr> {
     if is_lfp_zai(zai) {
-        Ok(format!("/nuclides/lfp/{zai}"))
+        Ok(format!("lfp/{zai}"))
     } else if let Some((z, a, m)) = zai_decode_checked(zai) {
-        Ok(format!("/nuclides/{z}_{a}_{m}"))
+        Ok(format!("{z}_{a}_{m}"))
     } else {
         Err(SolverErr::InvalidInput(format!("invalid ZAI key {zai}")))
     }
+}
+
+fn nuclide_hdf5_prefix(zai: u32) -> Result<String, SolverErr> {
+    Ok(format!("/nuclides/{}", nuclide_hdf5_group(zai)?))
 }
 
 fn flip_s0_axis(
@@ -511,9 +515,10 @@ fn load_nuclide_branching(
     Ok((decay_branching, transmutation_branching, fission_yields))
 }
 
-fn load_nuclide_record(
+fn load_nuclide_record_at_prefix(
     h5: &Hdf5File,
     manifest: &Manifest,
+    prefix: &str,
     zai_expected: u32,
 ) -> Result<NuclideData, SolverErr> {
     let g = manifest.num_groups;
@@ -523,7 +528,6 @@ fn load_nuclide_record(
     let n_s0 = manifest.sigma0_grid_b_asc.len();
     let i_del = manifest.delayed_group_count;
 
-    let prefix = nuclide_hdf5_prefix(zai_expected)?;
     let zai = h5.read_u32_scalar(&format!("{prefix}/scalars/zai"))?;
     if zai != zai_expected {
         return Err(SolverErr::InvalidInput(format!(
@@ -541,7 +545,7 @@ fn load_nuclide_record(
         h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_capture_ev"))? * EV_TO_JOULE;
 
     let (decay_branching, transmutation_branching, fission_yields) =
-        load_nuclide_branching(h5, &prefix, g)?;
+        load_nuclide_branching(h5, prefix, g)?;
 
     let sigma_inf = h5.read_f64_shaped(&format!("{prefix}/sigma_inf"), &[n_rx, g])?;
     let f_factors_raw =
@@ -600,6 +604,47 @@ fn load_nuclide_record(
         transmutation_branching,
         fission_yields,
     })
+}
+
+fn load_nuclide_record(
+    h5: &Hdf5File,
+    manifest: &Manifest,
+    zai_expected: u32,
+) -> Result<NuclideData, SolverErr> {
+    let prefix = nuclide_hdf5_prefix(zai_expected)?;
+    load_nuclide_record_at_prefix(h5, manifest, &prefix, zai_expected)
+}
+
+fn load_region_nuclides(
+    h5: &Hdf5File,
+    manifest: &Manifest,
+    n_reg: usize,
+) -> Result<Option<Vec<Option<Vec<NuclideData>>>>, SolverErr> {
+    if !h5.exists("/region_nuclides")? {
+        return Ok(None);
+    }
+    let mut by_reg = vec![None; n_reg];
+    let mut any = false;
+    for (r_idx, reg_id) in manifest.region_ids.iter().enumerate() {
+        let reg_prefix = format!("/region_nuclides/{reg_id}");
+        if !h5.exists(&reg_prefix)? {
+            continue;
+        }
+        let mut reg_nucs = Vec::with_capacity(manifest.nuclide_zais.len());
+        for &zai_expected in &manifest.nuclide_zais {
+            let grp = nuclide_hdf5_group(zai_expected)?;
+            let prefix = format!("{reg_prefix}/{grp}");
+            reg_nucs.push(load_nuclide_record_at_prefix(
+                h5,
+                manifest,
+                &prefix,
+                zai_expected,
+            )?);
+        }
+        by_reg[r_idx] = Some(reg_nucs);
+        any = true;
+    }
+    Ok(if any { Some(by_reg) } else { None })
 }
 
 fn load_sph_factors(
@@ -666,12 +711,13 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
     }
     let sph_factors = load_sph_factors(&h5, &manifest, n_reg, g)?;
     let pin_recon = load_pin_form_factors(&h5, &manifest)?;
+    let region_nuclides = load_region_nuclides(&h5, &manifest, n_reg)?;
     let covariances = cov_zais
         .iter()
         .map(|&zai| load_nuclide_covariance(&h5, zai, g))
         .collect::<Result<Vec<_>, _>>()?;
 
-    NuclearDataBundle::try_new_with_pin_recon(
+    let mut bundle = NuclearDataBundle::try_new_with_pin_recon(
         manifest,
         inv_velocity_s_per_cm,
         escape_xs,
@@ -679,8 +725,11 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
         sph_factors,
         pin_recon,
         nuclides,
-    )?
-    .with_covariances(covariances)
+    )?;
+    if let Some(reg_nucs) = region_nuclides {
+        bundle = bundle.with_region_nuclides(reg_nucs)?;
+    }
+    bundle.with_covariances(covariances)
 }
 
 #[derive(Serialize, Deserialize)]
