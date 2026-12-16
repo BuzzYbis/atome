@@ -449,11 +449,13 @@ if [[ "${INSTALL_OPENMC}" -eq 1 && "${SKIP_OPENMC}" -eq 0 ]]; then
   install_openmc
 fi
 
-# Stage 1: Emit NJOY2016 ECCO-33 decks via OxCaml Service A and produce GENDF (+ ERRORR) tapes.
+# Stage 1: Emit NJOY2016 ECCO-33 (and optional ECCO-1968) decks via OxCaml Service A, then run
+# missing NJOY jobs in parallel across up to THREADS workers (NJOY2016 is single-threaded).
 GENDF_FILES=()
 FINE_GENDF_FILES=()
 MF1_MT458_FILES=()
 ERRORR_FILES=()
+NJOY_JOBS=()
 for spec in "${NUCLIDES[@]}"; do
   IFS=':' read -r za mat endf_name <<< "${spec}"
   deck_path="${NJOY_DIR}/njoy_${za}.inp"
@@ -511,26 +513,11 @@ for spec in "${NUCLIDES[@]}"; do
       else
         command -v "${NJOY_BIN}" >/dev/null 2>&1 || { echo "error: ${NJOY_BIN} not found (pass --install-njoy or --skip-njoy)" >&2; exit 1; }
         [[ -r "${endf_path}" ]] || { echo "error: missing JEFF-3.3 ENDF tape ${endf_path} (pass --fetch-endf)" >&2; exit 1; }
-        rm -rf "${run_dir}"
-        mkdir -p "${run_dir}"
-        ln -sf "${endf_path}" "${run_dir}/tape20"
-        echo "[colab-jeff33] NJOY2016 ${za} (${endf_name})${mfcovs:+ GROUPR + ERRORR mfcov ${mfcovs}}"
-        if ! (cd "${run_dir}" && "${NJOY_BIN}" < "${deck_path}" > njoy.log 2> njoy_listing.txt); then
-          echo "error: NJOY2016 failed for ${za}; tail of ${run_dir}/njoy.log and njoy_listing.txt:" >&2
-          tail -n 20 "${run_dir}/njoy.log" >&2 || true
-          tail -n 40 "${run_dir}/njoy_listing.txt" >&2 || true
-          exit 1
-        fi
-        cp "${run_dir}/tape25" "${gendf_path}"
+        err_joined=""
         for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
-          IFS=':' read -r mfcov unit tape_path <<< "${out}"
-          if [[ -s "${run_dir}/tape${unit}" ]]; then
-            cp "${run_dir}/tape${unit}" "${tape_path}"
-          else
-            echo "[colab-jeff33] warning: ERRORR mfcov=${mfcov} wrote no covariances for ${za}" >&2
-            : > "${tape_path}"
-          fi
+          err_joined="${err_joined:+${err_joined};}${out}"
         done
+        NJOY_JOBS+=("33g|${za}|${endf_name}|${endf_path}|${deck_path}|${run_dir}|${gendf_path}|${mfcovs}|${err_joined}")
       fi
     fi
   fi
@@ -548,25 +535,93 @@ for spec in "${NUCLIDES[@]}"; do
       elif [[ -s "${fine_gendf}" ]]; then
         echo "[colab-jeff33] reusing cached ${fine_gendf}"
       else
-        rm -rf "${fine_run_dir}"
-        mkdir -p "${fine_run_dir}"
-        ln -sf "${endf_path}" "${fine_run_dir}/tape20"
-        echo "[colab-jeff33] NJOY2016 ${za} (${endf_name}) ECCO-1968 (ign=20)"
-        if ! (cd "${fine_run_dir}" && "${NJOY_BIN}" < "${fine_deck}" > njoy.log 2> njoy_listing.txt); then
-          echo "error: NJOY2016 ECCO-1968 failed for ${za}; tail of njoy.log:" >&2
-          tail -n 20 "${fine_run_dir}/njoy.log" >&2 || true
-          exit 1
-        fi
-        cp "${fine_run_dir}/tape25" "${fine_gendf}"
+        command -v "${NJOY_BIN}" >/dev/null 2>&1 || { echo "error: ${NJOY_BIN} not found (pass --install-njoy or --skip-njoy)" >&2; exit 1; }
+        [[ -r "${endf_path}" ]] || { echo "error: missing JEFF-3.3 ENDF tape ${endf_path} (pass --fetch-endf)" >&2; exit 1; }
+        NJOY_JOBS+=("1968g|${za}|${endf_name}|${endf_path}|${fine_deck}|${fine_run_dir}|${fine_gendf}||")
       fi
     fi
   fi
-  for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
-    IFS=':' read -r _ _ tape_path <<< "${out}"
-    if [[ "${DRY_RUN}" -eq 1 || -s "${tape_path}" ]]; then
-      ERRORR_FILES+=("${tape_path}")
-    fi
+done
+
+run_one_njoy_job() {
+  local job="$1"
+  local kind za endf_name endf_path deck_path run_dir gendf_path mfcovs err_joined
+  IFS='|' read -r kind za endf_name endf_path deck_path run_dir gendf_path mfcovs err_joined <<< "${job}"
+  rm -rf "${run_dir}"
+  mkdir -p "${run_dir}"
+  ln -sf "${endf_path}" "${run_dir}/tape20"
+  if [[ "${kind}" == "1968g" ]]; then
+    echo "[colab-jeff33] NJOY2016 ${za} (${endf_name}) ECCO-1968 (ign=20)"
+  else
+    echo "[colab-jeff33] NJOY2016 ${za} (${endf_name})${mfcovs:+ GROUPR + ERRORR mfcov ${mfcovs}}"
+  fi
+  if ! (cd "${run_dir}" && "${NJOY_BIN}" < "${deck_path}" > njoy.log 2> njoy_listing.txt); then
+    echo "error: NJOY2016 (${kind}) failed for ${za}; tail of ${run_dir}/njoy.log:" >&2
+    tail -n 20 "${run_dir}/njoy.log" >&2 || true
+    tail -n 20 "${run_dir}/njoy_listing.txt" >&2 || true
+    return 1
+  fi
+  cp "${run_dir}/tape25" "${gendf_path}"
+  if [[ -n "${err_joined}" ]]; then
+    local out mfcov unit tape_path
+    IFS=';' read -r -a err_items <<< "${err_joined}"
+    for out in "${err_items[@]}"; do
+      IFS=':' read -r mfcov unit tape_path <<< "${out}"
+      if [[ -s "${run_dir}/tape${unit}" ]]; then
+        cp "${run_dir}/tape${unit}" "${tape_path}"
+      else
+        echo "[colab-jeff33] warning: ERRORR mfcov=${mfcov} wrote no covariances for ${za}" >&2
+        : > "${tape_path}"
+      fi
+    done
+  fi
+}
+
+if [[ "${#NJOY_JOBS[@]}" -gt 0 ]]; then
+  echo "[colab-jeff33] running ${#NJOY_JOBS[@]} NJOY2016 job(s) with up to ${THREADS} parallel workers..."
+  njoy_pids=()
+  njoy_failed=0
+  for job in "${NJOY_JOBS[@]}"; do
+    while [[ "${#njoy_pids[@]}" -ge "${THREADS}" ]]; do
+      next_pids=()
+      for pid in "${njoy_pids[@]}"; do
+        if kill -0 "${pid}" 2>/dev/null; then
+          next_pids+=("${pid}")
+        else
+          wait "${pid}" || njoy_failed=1
+        fi
+      done
+      njoy_pids=("${next_pids[@]+"${next_pids[@]}"}")
+      [[ "${#njoy_pids[@]}" -ge "${THREADS}" ]] && sleep 0.5
+    done
+    run_one_njoy_job "${job}" &
+    njoy_pids+=("$!")
   done
+  for pid in "${njoy_pids[@]+"${njoy_pids[@]}"}"; do
+    wait "${pid}" || njoy_failed=1
+  done
+  if [[ "${njoy_failed}" -ne 0 ]]; then
+    echo "error: one or more parallel NJOY2016 jobs failed (see above)" >&2
+    exit 1
+  fi
+fi
+
+# Collect non-empty ERRORR tapes in deterministic NUCLIDES order.
+for spec in "${NUCLIDES[@]}"; do
+  IFS=':' read -r za _ endf_name <<< "${spec}"
+  endf_path="${ENDF_DIR}/${endf_name}"
+  if [[ "${WITH_COV}" -eq 1 ]]; then
+    mfcovs="$(errorr_mfcovs "${endf_path}")"
+    if [[ -n "${mfcovs}" ]]; then
+      IFS=',' read -r -a mfcov_list <<< "${mfcovs}"
+      for mfcov in "${mfcov_list[@]}"; do
+        tape_path="${GENDF_DIR}/errorr_${za}_mf${mfcov}.tape"
+        if [[ "${DRY_RUN}" -eq 1 || -s "${tape_path}" ]]; then
+          ERRORR_FILES+=("${tape_path}")
+        fi
+      done
+    fi
+  fi
 done
 
 # Stage 2: Emit 5 headless OpenMC Tier 1 exact-pin & color-set XML decks and run OpenMC.
