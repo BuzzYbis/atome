@@ -187,7 +187,12 @@ esac
 
 if [[ -n "${TOL_TIER}" ]]; then
   case "${TOL_TIER}" in
-    precision|basic) export TOL="${TOL_TIER}" ;;
+    precision|basic)
+      if [[ ( "${MODE}" == "full" || "${MODE}" == "gpu" ) && ( "${PRECISION}" == "ultra" || "${PRECISION}" == "extreme" ) && "${ALLOW_LOOSE_TOL:-0}" != "1" ]]; then
+        echo "error: --tol ${TOL_TIER} (k<=1e-7 / 1e-5, M10 production tier) would loosen --precision ${PRECISION} verification tolerances (1e-12 / 1e-14) and break <1e-10 adjoint/parity gates. Omit --tol for verification runs (or set ALLOW_LOOSE_TOL=1 to override)." >&2
+        exit 2
+      fi
+      export TOL="${TOL_TIER}" ;;
     *)
       echo "error: invalid --tol '${TOL_TIER}' (expected precision | basic)" >&2
       exit 2
@@ -348,7 +353,23 @@ JEFF_STATUS="skipped"
 PREFLIGHT_STATUS="not run"
 GPU_STEP="setup"
 GPU_PACKED=0
+FAILED_STEPS=()
 ARCHIVE_NAME="atome_colab_${GPU_SLOT}.tar.gz"
+
+# Run a benchmark/check stage, logging FAIL and continuing to remaining stages on error.
+run_stage_continue() {
+  local label="$1"
+  shift
+  GPU_STEP="${label}"
+  if run_cmd "$@"; then
+    return 0
+  else
+    local rc=$?
+    FAILED_STEPS+=("${label} (exit ${rc})")
+    echo "[atome-colab] FAIL: ${label} (exit ${rc}) — continuing remaining checks" >&2
+    return 1
+  fi
+}
 
 stage_jeff_bundle_artifacts() {
   local f
@@ -393,6 +414,11 @@ pack_gpu_mode() {
     echo "precision:  ${PRECISION}"
     echo "m8c fast pre-flight: ${PREFLIGHT_STATUS}"
     echo "jeff33:     ${JEFF_STATUS}"
+    if [[ ${#FAILED_STEPS[@]} -eq 0 ]]; then
+      echo "failed_steps: none"
+    else
+      echo "failed_steps: $(IFS=', '; echo "${FAILED_STEPS[*]}")"
+    fi
     echo
     echo "Key lines from logs/colab_run.log:"
     grep -E "^test result:|COMPLETE|\[m8c_bench\] (scurve|steady \(|transient)|parity|FAILED|error" "${RUN_LOG}" \
@@ -475,9 +501,8 @@ if [[ "${MODE}" != "jeff" ]]; then
   run_cmd make -C "${ROOT_DIR}" core-map "CLI_FEATURES=--no-default-features --features cuda"
   run_cmd make -C "${ROOT_DIR}" cuda-probe
   # GPU test suite first: device kernels against their bit-exact host mirrors, the resident backend in
-  # lockstep with the CPU backend, end-to-end solves, fault injection (fails fast on broken kernels).
-  GPU_STEP="the GPU tests"
-  run_cmd make -C "${ROOT_DIR}" cuda-test-gpu
+  # lockstep with the CPU backend, end-to-end solves, fault injection. Log FAIL and continue.
+  run_stage_continue "GPU tests" make -C "${ROOT_DIR}" cuda-test-gpu || true
   GPU_STEP="the CPU-oracle parity"
 
   ORACLE_STAMP="${ORACLE_DIR}/.atome_oracle_v2_1e12"
@@ -489,7 +514,7 @@ if [[ "${MODE}" != "jeff" ]]; then
     echo "[atome-colab] reusing existing v2 CPU-oracle fixtures in ${ORACLE_DIR}"
   fi
 
-  run_cmd make -C "${ROOT_DIR}" cuda-verify-oracle "ORACLE_DIR=${ORACLE_DIR}" "OUT_DIR=${CACHE_BASE}/m8b_runs/${GPU_SLOT}"
+  run_stage_continue "CPU-oracle parity" make -C "${ROOT_DIR}" cuda-verify-oracle "ORACLE_DIR=${ORACLE_DIR}" "OUT_DIR=${CACHE_BASE}/m8b_runs/${GPU_SLOT}" || true
 fi
 
 M8C_ENABLED=1
@@ -527,10 +552,9 @@ if [[ "${MODE}" == "full" || "${MODE}" == "gpu" ]]; then
   run_cmd rm -rf "${SLOT_DIR}"
   run_cmd mkdir -p "${SLOT_DIR}"
 
-  GPU_STEP="M0-M6 suite"
-  run_cmd make -C "${ROOT_DIR}" report-assets-gpu \
+  run_stage_continue "M0-M6 suite" make -C "${ROOT_DIR}" report-assets-gpu \
     "GPU_SLOT=${GPU_SLOT}" "GPU_PRECISION=${PRECISION}" "GPU_PHASE=m0-m6" \
-    ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+    ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
   publish_tar "atome_${GPU_SLOT}_02_m0_m6.tar.gz" \
     "docs/results_gpu/${GPU_SLOT}/precision_config.csv" \
     "docs/results_gpu/${GPU_SLOT}/m0_m8_suite.csv" \
@@ -540,20 +564,18 @@ if [[ "${MODE}" == "full" || "${MODE}" == "gpu" ]]; then
     "docs/results_gpu/${GPU_SLOT}/transient_demo" \
     "docs/results_gpu/${GPU_SLOT}/kgh_bench"
 
-  GPU_STEP="M7-M8a suite"
-  run_cmd make -C "${ROOT_DIR}" report-assets-gpu \
+  run_stage_continue "M7-M8a suite" make -C "${ROOT_DIR}" report-assets-gpu \
     "GPU_SLOT=${GPU_SLOT}" "GPU_PRECISION=${PRECISION}" "GPU_PHASE=m7-m8a" \
-    ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+    ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
   publish_tar "atome_${GPU_SLOT}_03_m7_m8a.tar.gz" \
     "docs/results_gpu/${GPU_SLOT}/m0_m8_suite.csv" \
     "docs/results_gpu/${GPU_SLOT}/m7a_scorecard" \
     "docs/results_gpu/${GPU_SLOT}/m7b_bench" \
     "docs/results_gpu/${GPU_SLOT}/m8a_bench"
 
-  GPU_STEP="M8b full-core GPU"
-  run_cmd make -C "${ROOT_DIR}" report-assets-gpu \
+  run_stage_continue "M8b full-core GPU" make -C "${ROOT_DIR}" report-assets-gpu \
     "GPU_SLOT=${GPU_SLOT}" "GPU_PRECISION=${PRECISION}" "GPU_PHASE=m8b" \
-    "ORACLE_DIR=${ORACLE_DIR}" ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+    "ORACLE_DIR=${ORACLE_DIR}" ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
   publish_tar "atome_${GPU_SLOT}_04_m8b.tar.gz" \
     "docs/results_gpu/${GPU_SLOT}/run_meta.csv" \
     "docs/results_gpu/${GPU_SLOT}/m8b_oracle_parity.csv" \
@@ -564,28 +586,25 @@ if [[ "${MODE}" == "full" || "${MODE}" == "gpu" ]]; then
     "docs/results_gpu/${GPU_SLOT}/m8b_gpu_hot_pin_axial.svg"
 
   if [[ "${M8C_ENABLED}" -eq 1 ]]; then
-    GPU_STEP="M8c S-curve"
-    run_cmd make -C "${ROOT_DIR}" report-assets-gpu \
+    run_stage_continue "M8c S-curve" make -C "${ROOT_DIR}" report-assets-gpu \
       "GPU_SLOT=${GPU_SLOT}" "GPU_PRECISION=${PRECISION}" "GPU_PHASE=m8c" \
-      M8C_REPORT_STAGES=scurve ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+      M8C_REPORT_STAGES=scurve ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
     publish_tar "atome_${GPU_SLOT}_05_m8c_scurve.tar.gz" \
       "docs/results_gpu/${GPU_SLOT}/m0_m8_suite.csv" \
       "docs/results_gpu/${GPU_SLOT}/m8c_bench/m8c_summary.csv" \
       "docs/results_gpu/${GPU_SLOT}/m8c_bench/scurve"
 
-    GPU_STEP="M8c steady BEPU"
-    run_cmd make -C "${ROOT_DIR}" report-assets-gpu \
+    run_stage_continue "M8c steady BEPU" make -C "${ROOT_DIR}" report-assets-gpu \
       "GPU_SLOT=${GPU_SLOT}" "GPU_PRECISION=${PRECISION}" "GPU_PHASE=m8c" \
-      M8C_REPORT_STAGES=steady ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+      M8C_REPORT_STAGES=steady ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
     publish_tar "atome_${GPU_SLOT}_06_m8c_steady.tar.gz" \
       "docs/results_gpu/${GPU_SLOT}/m0_m8_suite.csv" \
       "docs/results_gpu/${GPU_SLOT}/m8c_bench/m8c_summary.csv" \
       "docs/results_gpu/${GPU_SLOT}/m8c_bench/steady"
 
-    GPU_STEP="M8c transient BEPU"
-    run_cmd make -C "${ROOT_DIR}" report-assets-gpu \
+    run_stage_continue "M8c transient BEPU" make -C "${ROOT_DIR}" report-assets-gpu \
       "GPU_SLOT=${GPU_SLOT}" "GPU_PRECISION=${PRECISION}" "GPU_PHASE=m8c" \
-      M8C_REPORT_STAGES=transient ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+      M8C_REPORT_STAGES=transient ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
     publish_tar "atome_${GPU_SLOT}_07_m8c_transient.tar.gz" \
       "docs/results_gpu/${GPU_SLOT}/m0_m8_suite.csv" \
       "docs/results_gpu/${GPU_SLOT}/m8c_bench/m8c_summary.csv" \
@@ -737,6 +756,8 @@ if [[ "${MODE}" == "gpu" || "${MODE}" == "jeff" ]]; then
   else
     if [[ "${MODE}" == "jeff" && "${JEFF_STATUS}" == FAILED* ]]; then
       pack_gpu_mode "FAILED: the JEFF-3.3 bundle (see logs/colab_run.log)"
+    elif [[ ${#FAILED_STEPS[@]} -gt 0 ]]; then
+      pack_gpu_mode "PARTIAL/FAILED ($(IFS=', '; echo "${FAILED_STEPS[*]}"))"
     else
       pack_gpu_mode "ok"
     fi
@@ -774,12 +795,16 @@ EOF
 elif [[ "${MODE}" == "gpu" ]]; then
   cat <<EOF
 
-[atome-colab] COMPLETE (slot=${GPU_SLOT}, precision=${PRECISION}, mode=gpu, m8c pre-flight=${PREFLIGHT_STATUS}, jeff33=${JEFF_STATUS}).
+[atome-colab] COMPLETE (slot=${GPU_SLOT}, precision=${PRECISION}, mode=gpu, m8c pre-flight=${PREFLIGHT_STATUS}, jeff33=${JEFF_STATUS}, failed_steps=${#FAILED_STEPS[@]}).
   Stage tarballs emitted live: ${EMITTED_TARS[*]}
   Final rollup archive: ${ARCHIVE_SRC}
   Unpack stage tarballs OR final rollup at your Mac repository root (then run 'make docs' / 'make docs-bench'):
     tar -xzf atome_${GPU_SLOT}_04_m8b.tar.gz   # or tar -xzf ${ARCHIVE_NAME}
 EOF
+  if [[ ${#FAILED_STEPS[@]} -gt 0 ]]; then
+    echo "[atome-colab] failed steps: $(IFS=', '; echo "${FAILED_STEPS[*]}")" >&2
+    exit 1
+  fi
 else
   cat <<EOF
 

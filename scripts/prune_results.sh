@@ -25,11 +25,11 @@ prune_gpu_slot() {
     case "${rel}" in
       run_meta.csv|m8b_oracle_parity.csv|m8b_summary.csv|precision_config.csv|m0_m8_suite.csv|bench_provenance.csv|m8b_gpu_*.svg)
         ;;
-      eigen_demo/kinetics.csv|deplete_demo/breeding.csv|deplete_demo/timeseries.csv|th_demo/th_summary.csv|transient_demo/transient_summary.csv|kgh_bench/kgh_summary.csv)
+      eigen_demo/kinetics.csv|deplete_demo/breeding.csv|deplete_demo/timeseries.csv|th_demo/th_summary.csv|th_demo/channels.csv|transient_demo/transient_summary.csv|kgh_bench/kgh_summary.csv)
         ;;
-      m7a_scorecard/scorecard.csv|m7a_scorecard/spx_startup/spx_startup_summary.csv|m7a_scorecard/spx_startup/spx_pin_recon_summary.csv|m7a_scorecard/oecd_burnup/oecd_cores_summary.csv|m7a_scorecard/phenix_crw/phenix_crw_summary.csv)
+      m7a_scorecard/scorecard.csv|m7a_scorecard/spx_startup/spx_startup_summary.csv|m7a_scorecard/spx_startup/spx_pin_recon_summary.csv|m7a_scorecard/spx_startup/spx_csd_scurve.svg|m7a_scorecard/oecd_burnup/oecd_cores_summary.csv|m7a_scorecard/phenix_crw/phenix_crw_summary.csv)
         ;;
-      m7b_bench/m7b_convergence.csv|m7b_bench/m7b_cmfd_bench.csv|m7b_bench/m7b_summary.csv|m7b_bench/m7b_cusping_scurve.csv|m7b_bench/m7b_cmfd_speedup.svg)
+      m7b_bench/m7b_convergence.csv|m7b_bench/m7b_cmfd_bench.csv|m7b_bench/m7b_summary.csv|m7b_bench/m7b_cusping_scurve.csv|m7b_bench/m7b_cmfd_speedup.svg|m7b_bench/m7b_spx_nem_power_diff.svg|m7b_bench/m7b_cusping_scurve.svg)
         ;;
       m8a_bench/m8a_summary.csv|m8a_bench/m8a_zoom_assemblies.csv|m8a_bench/m8a_hot_sa_subchannels.svg|m8a_bench/m8a_mixing_comparison.svg)
         ;;
