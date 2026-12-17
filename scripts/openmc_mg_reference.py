@@ -55,6 +55,14 @@ TALLY_NUSCATTER = "mat_33g_nuscatter_p3"
 TALLY_CHI = "mat_33g_chi"
 N2N_GROUPS = 3  # MG groups 0..2 (E > 3.6788 MeV) may carry (n,2n) multiplicity
 MU_GRID = np.linspace(-1.0, 1.0, 401)
+# OpenMC 0.15 MG mode cannot transport through void cells: Particle::speed() indexes the macro XS
+# of material() without a void check, so a particle in a void cell (the deck's lattice `outer`
+# universe between the hex lattice and the core cylinder) segfaults silently. Void cells are
+# filled with this near-void material instead (collision probability ~1e-8 over the void band).
+VOID_XS_NAME = "mg_void"
+VOID_MAT_ID = 99999
+VOID_T = 720.0
+VOID_SIGMA = 1.0e-10
 
 # accuracy-pass D1 values for the archived CMP statepoint (k_CE = 1.03817161), ic_mox,
 # Atome/MG group index -> sigma_t [1/cm]; used only as a self-check of the tally processing.
@@ -349,6 +357,15 @@ def build_library(cond: dict, mats: list[dict], edges: np.ndarray, order: int, p
             "legendre_fixup_p0_weight_frac": w_fix,
             "copied_from": c.get("copied_from"),
         }
+    ng = edges.size - 1
+    vx = openmc.XSdata(VOID_XS_NAME, groups, temperatures=[VOID_T], representation="isotropic")
+    vx.order = order
+    vx.set_total(np.full(ng, 2.0 * VOID_SIGMA), temperature=VOID_T)
+    vx.set_absorption(np.full(ng, VOID_SIGMA), temperature=VOID_T)
+    sm = np.zeros((ng, ng, order + 1))
+    sm[np.arange(ng), np.arange(ng), 0] = VOID_SIGMA
+    vx.set_scatter_matrix(sm, temperature=VOID_T)
+    lib.add_xsdata(vx)
     lib.export_to_hdf5(str(path))
     return report
 
@@ -365,6 +382,16 @@ def run_mg(deck: Path, run_dir: Path, mgxs_path: Path, mats: list[dict], edges: 
         materials.append(mat)
     materials.cross_sections = str(mgxs_path.resolve())
     geometry = openmc.Geometry.from_xml(str(deck / "geometry.xml"), materials=materials)
+    void_cells = [c for c in geometry.get_all_cells().values() if c.fill is None]
+    if void_cells:
+        vmat = openmc.Material(material_id=VOID_MAT_ID, name=VOID_XS_NAME, temperature=VOID_T)
+        vmat.set_density("macro", 1.0)
+        vmat.add_macroscopic(VOID_XS_NAME)
+        materials.append(vmat)
+        for c in void_cells:
+            c.fill = vmat
+        print(f"[mg-ref] {len(void_cells)} void cell(s) filled with near-void '{VOID_XS_NAME}' "
+              f"(sigma_t {2.0 * VOID_SIGMA:.0e}/cm; OpenMC MG cannot track through void)")
     settings = openmc.Settings.from_xml(str(deck / "settings.xml"))
     settings.energy_mode = "multi-group"
     settings.particles = args.particles
@@ -421,6 +448,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int)
     ap.add_argument("--max-rel-std", type=float, default=0.25, help="flux rel. std above which a group falls back")
     ap.add_argument("--dry-run", action="store_true", help="build library + XML only")
+    ap.add_argument("--force", action="store_true", help="continue even if the self-check fails")
     args = ap.parse_args()
 
     deck = args.deck
@@ -469,7 +497,10 @@ def main() -> int:
         print(f"[mg-ref] self-check vs accuracy-pass D1: sigma_t max rel diff {worst:.2e}, "
               f"mu_bar(g0) {mu0:+.4f} (expected {CMP_IC_MOX_MU_BAR_G0:+.4f}) -> {status}")
         if status != "OK":
-            print("[mg-ref] WARNING: tally processing disagrees with the Rust accuracy pass", file=sys.stderr)
+            print("[mg-ref] ERROR: tally processing disagrees with the Rust accuracy pass "
+                  "(rerun with --force to continue anyway)", file=sys.stderr)
+            if not args.force:
+                return 3
 
     summary = {
         "statepoint": str(sp_path),
