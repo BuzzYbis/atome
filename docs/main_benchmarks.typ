@@ -129,7 +129,7 @@
 
 = Hardware Provenance & Architecture Matrix
 
-The CUDA backend compiles four self-contained CUDA C++17 kernel sources (`sp3_bsr_kernels.cu`, `cmfd_resident.cu`, `cram16_batched.cu`, `subchannel_th.cu`) at run time with NVRTC for `compute_{major}{minor}` (`sm_89` on Colab L4 Ada, `sm_80` on Colab A100 Ampere, `sm_120` on Colab G4 Blackwell, `sm_90` on Colab H100 Hopper) behind `--no-default-features --features cuda`, isolated from the pure-Rust CPU build. The slots are not one code version: the L4 slot was committed on 2026-12-11 and the A100 slot at `e4e339d` (2026-12-12), both before the device-resident `odCMFD` of REVIEW §17--§18, while the G4 slot and `docs/results_gpu/g4_tiers/` come from the 2026-12-13 runs that include the `M8c` stages. The `h100` slot holds placeholders until its first run, and the `t4` validation slot (`sm_75`, 16 GB; REVIEW §19.8, §21.9) is not tabulated. Continuous observables are formatted in normalized scientific notation with coherent significant figures while discrete counts and pass/fail flags remain exact integers or text.
+The CUDA backend compiles four self-contained CUDA C++17 kernel sources (`sp3_bsr_kernels.cu`, `cmfd_resident.cu`, `cram16_batched.cu`, `subchannel_th.cu`) at run time with NVRTC for `compute_{major}{minor}` (`sm_89` on Colab L4 Ada, `sm_80` on Colab A100 Ampere, `sm_120` on Colab G4 Blackwell, `sm_90` on Colab H100 Hopper) behind `--no-default-features --features cuda`, isolated from the pure-Rust CPU build. The slots are not one code version: the L4 slot was committed on 2026-12-11 and the A100 slot at `e4e339d` (2026-12-12), both before the device-resident `odCMFD` of REVIEW §17--§18, while the G4 slot (`M0`--`M8c` verification at `1e-14`/`1e-12`) and `docs/results_gpu/g4_tiers/` come from the 2026-12-13 runs (with `M9` Tier 3 updated 2026-12-17 on the coupled 10-region `1968G -> 33G` library). The `h100` slot holds placeholders until its first run, and the `t4` validation slot (`sm_75`, 16 GB; REVIEW §19.8, §21.9) is not tabulated. Continuous observables are formatted in normalized scientific notation with coherent significant figures while discrete counts and pass/fail flags remain exact integers or text.
 
 #figure(
   block[
@@ -178,7 +178,7 @@ The CUDA backend compiles four self-contained CUDA C++17 kernel sources (`sp3_bs
 
 = 4-Suite CPU-Oracle Parity Matrix Across GPUs
 
-Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-oracle` and `make report-assets-gpu` verify all four mathematical parity suites against SHA-256-sealed FP64 CPU fixtures (`$(ORACLE_DIR)`, `export/cpu_oracle/` by default; `scripts/colab` keeps them in its build cache): Suite 1 (`1G`/`33G` `Tri(1)` `2x2` BSR `SpMV` + narrowed `f32` diagonal preconditioner), Suite 2 (`919`-SA Superphénix `Conf1` forward #keff & discrete adjoint #keffAdj plus `117,493`-pin reconstruction), Suite 3 (`64`-zone `CRAM-16` `IPF` depletion), and Suite 4 (`M8a` `546`-subchannel / `271`-pin MOX bundle).
+Before any benchmark or `JEFF-3.3` @plompen2020 claim is accepted on GPU, `make cuda-verify-oracle` and `make report-assets-gpu` verify all four mathematical parity suites against SHA-256-sealed FP64 CPU fixtures (`$(ORACLE_DIR)`, `export/cpu_oracle/` by default; `scripts/colab` keeps them in its build cache): Suite 1 (`1G`/`33G` `Tri(1)` `2x2` BSR `SpMV` + narrowed `f32` diagonal preconditioner), Suite 2 (`919`-SA Superphénix `Conf1` @ponomarev2022_p1 forward #keff & discrete adjoint #keffAdj plus `117,493`-pin reconstruction), Suite 3 (`64`-zone `CRAM-16` `IPF` depletion @pusa2011 @isotalo2016), and Suite 4 (`M8a` `546`-subchannel / `271`-pin MOX bundle @cheng1986).
 
 #figure(
   block[
@@ -217,7 +217,7 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
 = M8b Multi-GPU Performance, Memory & Throughput Scorecard
 
 #guide-box([Benchmark Scope, Device-Resident `odCMFD` & Bandwidth Separation], [
-  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. The fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark takes `105.5 s` in the L4 slot and `58.4 s` in the A100 slot, both run before `1G-odCMFD` and the 33G outer loop became resident on the GPU (on the A100 that change alone took it from `58.4 s` to `2.79 s`, REVIEW §18.4). The *G4 Blackwell (`sm_120`)* slot, run with it, solves it in #sci(g4-kv.at("spx33g_wall_s"), sig: 3) s (`M10` target $<= 1.00 thin "s"$; #sci(g4-kv.at("spx33g_kernel_bw_gbps"), sig: 4) GB/s 33G kernel BW, #sci(g4-kv.at("kernel_mem_bw_gbps"), sig: 4) GB/s over the whole M8b stage, and #sci(find-suite-row(g4-suite, "m8c_steady").at(7), sig: 4) GB/s in the 59-replica steady BEPU). Separating host--device PCIe traffic (`pcie_xfer_mib` / `pcie_bw_gbps`, #sci(g4-kv.at("pcie_bw_gbps"), sig: 2) GB/s on G4 once per-sweep `111 MiB` copies are eliminated) from on-device fine-sweep throughput (`kernel_mem_bw_gbps` / `spx33g_kernel_bw_gbps`) prevents host-sync metrics from masquerading as GDDR/HBM bandwidth. Use `./scripts/bench_multi_gpu <slot>` (`make bench-multi-gpu`) for apples-to-apples multi-GPU updates across the identical device-resident binary.
+  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. The fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark takes `105.5 s` in the L4 slot and `58.4 s` in the A100 slot, both run before `1G-odCMFD` @zhu2016 and the 33G outer loop became resident on the GPU (on the A100 that change alone took it from `58.4 s` to `2.79 s`, REVIEW §18.4). The *G4 Blackwell (`sm_120`)* slot, run with it, solves it in #sci(g4-kv.at("spx33g_wall_s"), sig: 3) s (`M10` target $<= 1.00 thin "s"$; #sci(g4-kv.at("spx33g_kernel_bw_gbps"), sig: 4) GB/s 33G kernel BW, #sci(g4-kv.at("kernel_mem_bw_gbps"), sig: 4) GB/s over the whole M8b stage, and #sci(find-suite-row(g4-suite, "m8c_steady").at(7), sig: 4) GB/s in the 59-replica steady BEPU @wilks1941 @glaeser2008). Separating host--device PCIe traffic (`pcie_xfer_mib` / `pcie_bw_gbps`, #sci(g4-kv.at("pcie_bw_gbps"), sig: 2) GB/s on G4 once per-sweep `111 MiB` copies are eliminated) from on-device fine-sweep throughput (`kernel_mem_bw_gbps` / `spx33g_kernel_bw_gbps`) prevents host-sync metrics from masquerading as GDDR/HBM bandwidth. Use `./scripts/bench_multi_gpu <slot>` (`make bench-multi-gpu`) for apples-to-apples multi-GPU updates across the identical device-resident binary.
 ])
 
 #figure(
@@ -504,12 +504,12 @@ Before any benchmark or `JEFF-3.3` claim is accepted on GPU, `make cuda-verify-o
   - *S-curve as one batch* (lanes of the batched engine): #g4-m8c-cell("m8c_scurve", 5.0, [`5 s`])#if find-suite-row(g4-suite, "m8c_scurve") != none [, with #sci(find-suite-row(g4-suite, "m8c_scurve").at(6), sig: 3) MiB of device memory in use with the lanes allocated].
   - *Steady BEPU* (59 coupled replicas, which keep the `standard` mesh above `standard`): #g4-m8c-cell("m8c_steady", 60.0, [`60 s`]).
   - *Transient BEPU* (59 CRW and 59 ULOF replicas on the host CPU; a replica stops when its sodium reaches the boiling margin): #g4-m8c-cell("m8c_transient", 300.0, [`5 min`]).
-  All three run on synthetic data: the ECCO-33 tables for the S-curve and the builtin two-group bundles, with the synthetic uncertainties of REVIEW §22.3--§22.4, for the BEPU stages. `scripts/colab --mode gpu` runs the steady BEPU on the `JEFF-3.3` covariance bundle separately, into `export/colab_<slot>/m8c_jeff33/` (`docs/G4_RUN_PLAN.md`).
+  All three run on synthetic data: the ECCO-33 tables @rimpault2002 for the S-curve and the builtin two-group bundles, with the synthetic uncertainties of REVIEW §22.3--§22.4, for the BEPU stages. `scripts/colab --mode gpu` runs the steady BEPU on the `JEFF-3.3` covariance bundle separately, into `export/colab_<slot>/m8c_jeff33/` (`docs/G4_RUN_PLAN.md`).
 ])
 
 = Precision-Tier Pareto Study: Speed vs. Accuracy (`fast` $arrow.r$ `extreme` on G4 Blackwell)
 
-To quantify what each precision tier buys in physical accuracy and what it costs in runtime and energy on the Superphénix `CMP` core layout (`data/core_maps/superphenix_919.json`, after Garcia, Sciora & Rimpault 2019), all five preset tiers (`fast`, `standard`, `fine`, `ultra`, `extreme`) were executed end-to-end across all `14` stages (`M0`--`M8c`: `11` deterministic `M0`--`M8b` stages plus the `3` `M8c` stages, the batched S-curve and the steady and transient BEPU) on the same *NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `96 GB GDDR7`)* runtime (`docs/results_gpu/g4_tiers/`). Below we measure discretization convergence relative to the `extreme` reference across criticality, Doppler feedback, fuel/cladding peak temperatures, depletion, kinetics, and transient time-integration error.
+To quantify what each precision tier buys in physical accuracy and what it costs in runtime and energy on the Superphénix `CMP` core layout (`data/core_maps/superphenix_919.json` @garcia2019), all five preset tiers (`fast`, `standard`, `fine`, `ultra`, `extreme`) were executed end-to-end across all `14` stages (`M0`--`M8c`: `11` deterministic `M0`--`M8b` stages plus the `3` `M8c` stages, the batched S-curve and the steady and transient BEPU) on the same *NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `96 GB GDDR7`)* runtime (`docs/results_gpu/g4_tiers/`). Below we measure discretization convergence relative to the `extreme` reference across criticality, Doppler feedback, fuel/cladding peak temperatures, depletion, kinetics, and transient time-integration error.
 
 #let g4t-list = (
   ("fast", "Fast"),
@@ -944,3 +944,11 @@ With `94.97 GiB` (`101.97 GB`) GDDR7 VRAM, Colab G4 (`NVIDIA RTX PRO 6000 Blackw
     )
   ]
 }
+
+#pagebreak(weak: true)
+#heading(level: 1, numbering: none, outlined: true)[References]
+#block[
+  #set text(size: 9pt)
+  #set par(justify: false)
+  #bibliography("references.yml", title: none, style: "plos")
+]

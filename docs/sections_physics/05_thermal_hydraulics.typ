@@ -70,7 +70,7 @@ where $f_"fuel" := V_"fuel" / V_"cell" in (0, 1]$ is the dimensionless fuel volu
    while solid $"PuO"_2$ specific heat uses Carbajo's Einstein-oscillator form @popov2000 @carbajo2001 (ORNL/TM-2000/351 Eq. 4.2 & Table 4.2: $C_1 = 322.49 thin "J/(kg" dot.op "K)"$, $C_2 = 1.4679 times 10^(-2) thin "J/(kg" dot.op "K"^2)$, $theta_E = 587.41 thin "K"$, multiplied by $M_("PuO"_2)$ for $C_(p,"PuO"_2)$, valid up to $2701 thin "K"$):
    $ c_(p,"PuO"_2)(T) = C_1 (theta_E^2 / T^2) exp(theta_E / T) / (exp(theta_E / T) - 1)^2 + 2 C_2 T quad ["J/(kg" dot.op "K)"]. $ <eq:cppuo2>
 
-   #validity-box([MOX Thermal Conductivity, Specific Heat & Solidus Limit (Popov et al., 2000; Carbajo et al., 2001; Lucuta et al., 1996)])[
+   #validity-box([MOX Thermal Conductivity, Specific Heat & Solidus Limit])[
      - *Thermal conductivity #[@eq:kmox-100]--@eq:lucuta-factors:* Validated directly against Duriez's database over $T in [700, 2300] thin "K"$ ($k_(100)$ fit extended to $3100 thin "K"$), Pu fraction $3$--$15 thin "wt%"$ ($y in [0.03, 0.15]$), and $OM in [1.95, 2.00]$ (porosity $p <= 0.15$, burnup $Bu <= 80 thin "GWd/tHM"$ with $0.019 B < 3$). Stated uncertainty in ORNL/TM-2000/351 @popov2000: $plus.minus 7\%$ over $700$--$1800 thin "K"$, rising to $plus.minus 20\%$ at $3100 thin "K"$ @carbajo2001. Note that Superphénix's outer core ($y approx 0.20$) and cooler pellet rim ($< 700 thin "K"$) represent smooth extrapolations outside the primary fitted range. The implementation evaluates the law on $T in [298.15, 3100] thin "K"$, $x in [0, 0.05]$, $p in [0, 0.15]$ and $Bu in [0, 80] thin "GWd/tHM"$, and returns an input-domain error outside.
      - *Specific heat #[@eq:cpmox]--@eq:cppuo2:* Valid for $T in [298.15, 2701] thin "K"$ ($"PuO"_2$ solidus limit; $3120 thin "K"$ for pure $"UO"_2$). Stated uncertainty: $plus.minus 3\%$--$5\%$ below $1500 thin "K"$, rising to $plus.minus 10\%$--$15\%$ above $2000 thin "K"$ @carbajo2001 @iaea2006_td1496. The implementation enforces these limits. Only transient solves evaluate $c_p$, so only they can stop on the $2701 thin "K"$ limit of $y > 0$ fuel.
      - *Fuel & Cladding Melt Limits:* MOX solidus limit follows ORNL/TM-2000/351 @popov2000 @carbajo2001 $T_"solidus" (y, Bu) = 3120.0 - 655.3 y + 336.4 y^2 - 99.9 y^3 - 0.5 thin Bu thin "K"$ ($Bu$ in $"GWd/tHM"$, evaluated for $y in [0, 0.30]$ and $Bu in [0, 80]$; $3023 thin "K"$ for the IC fuel at $y = 0.16$, $Bu = 0$). The solver raises a `MeltAlarm` whenever the fuel maximum over the pellet shells and $T_"fo"$ reaches $T_"solidus"$, or the cladding maximum over its shells, $T_"ci"$ and $T_"co"$ reaches $1683 thin "K"$. The uncertainty ensembles switch the alarm off: their replicas compute temperatures past the solidus and report the margin $T_"solidus" - T_"fuel,max"$, and the temperature passed to the fuel property laws is capped at `FUEL_PROPERTY_T_MAX_K` $= 3100 thin "K"$, the upper limit of the conductivity law.
@@ -79,7 +79,7 @@ where $f_"fuel" := V_"fuel" / V_"cell" in (0, 1]$ is the dimensionless fuel volu
 3. *Fuel--Cladding Gas Gap ($R_"fo" <= r <= R_"ci"$):*
    Heat flux continuity across the radial gap couples the pellet outer surface temperature $T_"fo"$ and cladding inner surface temperature $T_"ci"$:
    $ -kMOX lr(pdv(T, r) bar)_(R_"fo") = hgap (T_"fo" - T_"ci") = - (R_"ci") / (R_"fo") k_"clad" lr(pdv(T, r) bar)_(R_"ci"). $ <eq:gap-bc>
-   The effective gap conductance $hgap = h_s + h_f + h_r$ follows the *Ross and Stoute (1962)* correlation @ross1962. There is no fuel--clad mechanical contact model, so v1 runs use the open-gap regime ($P_c = 0 => h_s = 0$); the alternative is a constant $hgap$ (a burnup-tabulated mode is not implemented):
+   The effective gap conductance $hgap = h_s + h_f + h_r$ follows the *Ross--Stoute* correlation @ross1962. There is no fuel--clad mechanical contact model, so v1 runs use the open-gap regime ($P_c = 0 => h_s = 0$); the alternative is a constant $hgap$ (a burnup-tabulated mode is not implemented):
    $ h_f &= k_"gas" / (c(R_1 + R_2) + g_1 + g_2 + delta_"gap"), \
      h_s &= k_m / (a_0 R_"rough"^(1/2)) (P_c / H_"clad"), \
      h_r &= (sigma_"SB" (T_"fo"^4 - T_"ci"^4)) / ((1/epsilon_f + (R_"fo" / R_"ci")(1/epsilon_c - 1))(T_"fo" - T_"ci")), $ <eq:ross-stoute>
@@ -89,7 +89,7 @@ where $f_"fuel" := V_"fuel" / V_"cell" in (0, 1]$ is the dimensionless fuel volu
      $ k_"gas" = 2.639 times 10^(-3) thin overline(T)_"gap"^(0.7085) thin ["W/(m" dot.op "K)"], quad overline(T)_"gap" = (T_"fo" + T_"ci") \/ 2. $
    ]
    The gap width $delta_"gap"$ is a parameter: it is independent of the cold radii $R_"fo"$, $R_"ci"$ ($115 thin mu"m"$ apart) that bound the conduction mesh, and no thermal-mechanical model closes it. A multiplier $m_g$ (nominally $1$) scales $hgap$ for the uncertainty ensembles (@sec:phys-closure-unc).
-   #validity-box([Fuel--Cladding Gap Conductance (Ross & Stoute, 1962)])[
+   #validity-box([Fuel--Cladding Gap Conductance (Ross--Stoute)])[
      Valid for ceramic oxide fuel against metallic cladding with open gaps $delta_"gap" in [0, 150] thin mu"m"$ and contact pressures $P_c <= 50 thin "MPa"$. Uncertainty in $hgap$ is typically $plus.minus 20\%$--$30\%$ due to fission-gas dilution and fuel relocation @ross1962 @todreas2021.
    ]
 
@@ -107,9 +107,9 @@ $ rhoNa A_c pdv(h, t) + mdot pdv(h, z) &= P_h thin qdouble_w (z, t) + A_c pdv(, 
 $ 1 / A_c pdv(mdot, t) + pdv(, z)(mdot^2 / (rhoNa A_c^2)) &= -pdv(P, z) - rhoNa g_0 - (f_b / D_h + sum_k K_k delta(z - z_k)) (mdot abs(mdot)) / (2 rhoNa A_c^2), $ <eq:na-momentum>
 where $qdouble_w = hconv (T_"co" - Tcool)$, $dd(h) = cpNa (Tcool) thin dd(Tcool)$, and $qdouble_"IWF" = 1/6 sum_(c' in cal(N)(c)) U_"IWF" (Tcool_(,c) - Tcool_(,c'))$ is the perimeter-averaged radial inter-wrapper heat flux (so $P_"hex" qdouble_"IWF" = sum_(c' in cal(N)(c)) s_"in" U_"IWF" (Tcool_(,c) - Tcool_(,c'))$ transfers heat per face of width $s_"in"$ to neighboring assemblies $c' in cal(N)(c)$ with effective conductance $U_"IWF"$, defaulting to zero in adiabatic wrapper mode). In @eq:na-energy, the axial molecular conduction term $A_c pdv(, z)(kNa pdv(Tcool, z))$ is negligible at nominal forced convection ($PeNum tilde.op 200$--$500$), yet is explicitly retained for low-flow regimes ($PeNum < 20$) @todreas2021. The implementation integrates @eq:na-momentum over each channel as the sum of inertia, gravity, bundle friction and grid form losses ($K_k = 0$ in wire-wrapped bundles), plus the inlet orifice loss once and the acceleration term $mdot^2 (1\/rho_"out" - 1\/rho_"in") \/ A_c^2$; node pressures are rebuilt downward from $P_"out"$. The common pressure drop $Delta P_"core"$ is solved so that $sum_c mdot_c (Delta P_"core") = mdot_"core"$ (`FlowSplitMode::CommonPlenum`); prescribed orifice-zone fractions are the alternative.
 
-=== Bundle Friction Factor (Cheng & Todreas, 1986) <sec:phys-cheng-todreas>
+=== Bundle Friction Factor (Cheng--Todreas) <sec:phys-cheng-todreas>
 
-For helical wire-wrapped hexagonal pin bundles of pin pitch-to-diameter ratio $p_"pin"/D$ and wire-wrap axial lead-to-diameter ratio $H_w/D$ (for Superphénix Part I @ponomarev2022_p1, the smeared $8.584 thin "mm"$ OD against physical $8.50 thin "mm"$ OD implies fissile $d_"wire" approx 1.2 thin "mm"$; the implementation uses $d_"wire" = 1.20 thin "mm"$ for the fissile bundle and $1.065 thin "mm"$ for the blanket bundle, both with $H_w = 300 thin "mm"$), the bundle-averaged friction factor $f_b$ in @eq:na-momentum follows the *Cheng and Todreas (1986)* simplified bundle correlation @cheng1986 across laminar, transition, and turbulent regimes based on bundle Reynolds number $ReNum_b = (mdot D_h) / (A_c muNa)$:
+For helical wire-wrapped hexagonal pin bundles of pin pitch-to-diameter ratio $p_"pin"/D$ and wire-wrap axial lead-to-diameter ratio $H_w/D$ (for Superphénix Part I @ponomarev2022_p1, the smeared $8.584 thin "mm"$ OD against physical $8.50 thin "mm"$ OD implies fissile $d_"wire" approx 1.2 thin "mm"$; the implementation uses $d_"wire" = 1.20 thin "mm"$ for the fissile bundle and $1.065 thin "mm"$ for the blanket bundle, both with $H_w = 300 thin "mm"$), the bundle-averaged friction factor $f_b$ in @eq:na-momentum follows the *Cheng--Todreas* simplified bundle correlation @cheng1986 across laminar, transition, and turbulent regimes based on bundle Reynolds number $ReNum_b = (mdot D_h) / (A_c muNa)$:
 $ f_b = cases(
   C_(f L) / ReNum_b & quad ReNum_b <= ReNum_(b L),
   (C_(f L) / ReNum_b) (1 - psi_b)^(1/3) + (C_(f T) / ReNum_b^(0.18)) psi_b^(1/3) & quad ReNum_(b L) < ReNum_b < ReNum_(b T),
@@ -122,7 +122,7 @@ $ C_(f L) &= [-974.6 + 1612.0 (p_"pin"/D) - 598.5 (p_"pin"/D)^2] (H_w / D)^(0.06
   C_(f T) &= [0.8063 - 0.9022 log_10 (H_w / D) + 0.3526 (log_10 (H_w / D))^2] (p_"pin"/D)^(9.7) (H_w / D)^(1.78 - 2.0 (p_"pin"/D)). $ <eq:cheng-coeffs>
 A multiplier $m_f$ (nominally $1$) scales both $C_(f L)$ and $C_(f T)$ for the uncertainty ensembles (@sec:phys-closure-unc).
 
-#validity-box([Wire-Wrapped Bundle Friction Factor (Cheng & Todreas, 1986)])[
+#validity-box([Wire-Wrapped Bundle Friction Factor (Cheng--Todreas)])[
   Validated for triangular wire-wrapped hexagonal pin bundles over $1.067 <= p_"pin"/D <= 1.35$ (extended database $1.02 #[--] 1.42$), wire-lead ratio $4 <= H_w/D <= 52$, and $400 <= ReNum_b <= 10^5$ (covering Superphénix physical $p_"pin"/D = 9.80 / 8.50 = 1.153$ and wire-equivalent $p_"pin"/D_"eq" = 1.142$, where @eq:cheng-bounds gives $ReNum_(b L) approx 546$ and $ReNum_(b T) approx 12 thin 796$, and the radial blanket's $p_"pin"/D = 1.067$ at the lower bound). Stated bundle friction factor uncertainty: $plus.minus 10\%$--$14\%$ @cheng1986. The implementation rejects $p_"pin"/D$ and $H_w/D$ outside $[1.067, 1.35]$ and $[4, 52]$; it does not bound $ReNum_b$.
 ]
 
@@ -132,18 +132,18 @@ A multiplier $m_f$ (nominally $1$) scales both $C_(f L)$ and $C_(f T)$ for the u
   Standard turbulent water/gas correlations such as *Dittus--Boelter* ($NuNum = 0.023 thin ReNum^(0.8) PrNum^(0.4)$) are strictly invalid and *explicitly excluded* for liquid sodium. Because $PrNum_"Na" = (cpNa muNa) / kNa approx 0.004 #[--] 0.006 << 1$, molecular thermal conduction dominates turbulent eddy diffusivity across the entire boundary layer, requiring Péclet-number correlations ($PeNum = ReNum dot.op PrNum$).
 ]
 
-The convective heat transfer coefficient $hconv = (NuNum thin kNa) / D_h$ in @eq:clad-conv-bc is evaluated using the *Schad-Modified (Kazimi & Carelli, 1976)* correlation @kazimi1976 as the primary closure for triangular pin bundles, with *Mikityuk (2009)* @mikityuk2009 (covering tight SFR bundles $1.1 <= p_"pin"/D <= 1.95$), *Ushakov/Subbotin* @ushakov1977 ($p_"pin"/D >= 1.2$), and *Lyon--Martinelli* @lyon1951 (circular-tube limit) as runtime-selectable alternatives, together with a prescribed constant $hconv$. The Superphénix models use Schad-Modified for the fissile channels and the constant $hconv = 8.5 times 10^4 thin "W/(m"^2 dot.op "K)"$ for the radial blanket channels, whose $p_"pin"/D = 1.067$ lies below the $1.1$ lower bound of Schad-Modified and Mikityuk. A multiplier $m_h$ (nominally $1$) scales $hconv$ for the uncertainty ensembles (@sec:phys-closure-unc).
+The convective heat transfer coefficient $hconv = (NuNum thin kNa) / D_h$ in @eq:clad-conv-bc is evaluated using the *Schad-Modified* correlation @kazimi1976 as the primary closure for triangular pin bundles, with *Mikityuk* @mikityuk2009 (covering tight SFR bundles $1.1 <= p_"pin"/D <= 1.95$), *Ushakov/Subbotin* @ushakov1977 ($p_"pin"/D >= 1.2$), and *Lyon--Martinelli* @lyon1951 (circular-tube limit) as runtime-selectable alternatives, together with a prescribed constant $hconv$. The Superphénix models use Schad-Modified for the fissile channels and the constant $hconv = 8.5 times 10^4 thin "W/(m"^2 dot.op "K)"$ for the radial blanket channels, whose $p_"pin"/D = 1.067$ lies below the $1.1$ lower bound of Schad-Modified and Mikityuk. A multiplier $m_h$ (nominally $1$) scales $hconv$ for the uncertainty ensembles (@sec:phys-closure-unc).
 
-1. *Schad-Modified (Kazimi & Carelli, 1976) [Primary Default] @kazimi1976:*
+1. *Schad-Modified [Primary Default] @kazimi1976:*
    $ NuNum = cases(
      [-16.15 + 24.96 (p_"pin"/D) - 8.55 (p_"pin"/D)^2] PeNum^(0.3), & quad 150 <= PeNum <= 1000,
      4.496 [-16.15 + 24.96 (p_"pin"/D) - 8.55 (p_"pin"/D)^2], & quad PeNum < 150.
    ) $ <eq:schad-mod>
-2. *Mikityuk Triangular/Square Bundle Correlation (2009) [Alternative for Tight Lattices] @mikityuk2009:*
+2. *Mikityuk Triangular/Square Bundle Correlation [Alternative for Tight Lattices] @mikityuk2009:*
    $ NuNum = 0.047 (1 - e^(-3.8 (p_"pin"/D - 1))) (PeNum^(0.77) + 250). $ <eq:mikityuk>
-3. *Ushakov / Subbotin Bundle Correlation (1977) [Wide-Pitch Alternative] @ushakov1977:*
+3. *Ushakov / Subbotin Bundle Correlation [Wide-Pitch Alternative] @ushakov1977:*
    $ NuNum = 7.55 (p_"pin"/D) - 20 (p_"pin"/D)^(-13) + 3.67 / (90 (p_"pin"/D)^2) PeNum^(0.56 + 0.19 (p_"pin"/D)). $ <eq:ushakov>
-4. *Lyon--Martinelli Circular-Tube Limit (1951) [Reference Check] @lyon1951 @todreas2021:*
+4. *Lyon--Martinelli Circular-Tube Limit [Reference Check] @lyon1951 @todreas2021:*
    $ NuNum = 7.0 + 0.025 thin PeNum^(0.8). $ <eq:lyon>
 
 #validity-box([Liquid-Metal Nusselt Correlations])[@kazimi1976 @mikityuk2009 @ushakov1977 @lyon1951
@@ -154,9 +154,9 @@ The convective heat transfer coefficient $hconv = (NuNum thin kNa) / D_h$ in @eq
   The implementation rejects $(p_"pin"/D, PeNum)$ outside these ranges (Schad-Modified: $PeNum in [0, 1000]$), so a Schad-Modified channel above $PeNum = 1000$ stops with an input-domain error. The GPU pin-resolved kernels (M8b) accept only Schad-Modified and the constant $hconv$.
 ]
 
-=== Sodium Thermophysical Properties (Fink & Leibowitz, ANL/RE-95/2) <sec:phys-na-props>
+=== Sodium Thermophysical Properties <sec:phys-na-props>
 
-All thermophysical properties of saturated/subcooled liquid sodium ($T_m = 371.0 thin "K"$, normal boiling point $T_b = 1154.7 thin "K"$ at $0.101325 thin "MPa"$, critical temperature $T_c = 2503.7 thin "K"$) follow the thermodynamically consistent correlations of *Fink and Leibowitz (1995)* @fink1995:
+All thermophysical properties of saturated/subcooled liquid sodium ($T_m = 371.0 thin "K"$, normal boiling point $T_b = 1154.7 thin "K"$ at $0.101325 thin "MPa"$, critical temperature $T_c = 2503.7 thin "K"$) follow the thermodynamically consistent Fink--Leibowitz correlations @fink1995:
 
 $ rhoNa (T) &= 219.0 + 275.32 (1 - T / T_c) + 511.58 (1 - T / T_c)^(0.5) quad ["kg/m"^3], $ <eq:na-rho>
 $ cpNa (T) &= 1658.2 - 0.8479 T + 4.4541 times 10^(-4) T^2 - (2.9926 times 10^6) / T^2 quad ["J/(kg" dot.op "K)"], $ <eq:na-cp>
@@ -197,7 +197,7 @@ where $q_(i,j)$ collects the powers of the adjacent pins split by angular sector
   #set math.equation(numbering: none)
   $ U_(i n) = (rhoNa cpNa thin epsilon_1^* V_1 D_(h,1) + kappa_s kNa) g_(i n) / ell_(i n), $
 ]
-and the helical wire drives a directional swirl flow $w_(i n) = rhoNa C_(1 L) V_2 thin g_(i n) Delta z_j$ around the bundle periphery, from each edge or corner subchannel to its downstream neighbour ($cal(S)^+$) and into it from its upstream neighbour ($cal(S)^-$). Here $V_kappa = X_kappa mdot_c \/ (rhoNa A_c)$, and the closure parameters follow Cheng and Todreas @cheng1986, with the conduction shape factor of the `DASSH` code:
+and the helical wire drives a directional swirl flow $w_(i n) = rhoNa C_(1 L) V_2 thin g_(i n) Delta z_j$ around the bundle periphery, from each edge or corner subchannel to its downstream neighbour ($cal(S)^+$) and into it from its upstream neighbour ($cal(S)^-$). Here $V_kappa = X_kappa mdot_c \/ (rhoNa A_c)$, and the closure parameters follow Cheng and Todreas @cheng1986, with the conduction shape factor of the `DASSH` code @atz2021:
 $ epsilon_1^* = C_m sqrt(A_r \/ A'_1) tan theta, quad C_(1 L) = C_s sqrt(A_r \/ A'_2) tan theta, quad kappa_s = 0.66 thin (p_"pin" \/ D) thin (p_"pin" \/ D - 1)^(-0.3), $ <eq:sc-mixing>
 with $tan theta = pi (D + d_"wire") \/ H_w$, the bare interior and edge areas $A'_1 = (sqrt(3)\/4) p_"pin"^2 - pi D^2 \/ 8$ and $A'_2 = p_"pin" W - pi D^2 \/ 8$, the wire-swept area $A_r = (pi\/8)[(D + d_"wire")^2 - D^2]$, $C_m = [0.077 + 0.063 psi_b] (p_"pin" \/ D - 1)^(-1/2)$ and $C_s = [0.055 + 0.695 psi_b] (H_w \/ D)^(0.3)$. The implementation clamps $C_m$ to $[0.02, 2]$ and $kappa_s$ to $[0.5, 2.5]$, evaluates the parameters at inlet properties, and evaluates the coupling coefficients of each layer with the sodium properties at the mean temperature of the layer below. In steady state, the assembly energy balance closes to a relative error below $10^(-11)$ or the solve fails.
 

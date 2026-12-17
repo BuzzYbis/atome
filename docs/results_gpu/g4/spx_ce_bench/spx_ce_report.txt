@@ -1,0 +1,6 @@
+Superphenix Multi-Preset & OpenMC CE C - E Summary
+==================================================
+[cmp] MOX=358 DIMEP=18 k_ARO=1.027228 k_ARI=0.955149 21-SCP=-7346.4pcm (in6=-1579.0, out15=-3400.3, shadow=-2367.1) SAC3=-919.9pcm | CRITICAL ins=0.4014 (H=59.9cm, k=1.000000) | OpenMC=N/A dk=NaNpcm RMS=NaN% C3-asym(A=NaN%, E=NaN%/max=NaN%) C3-fold=NaN% (max=NaN%) (104.1s)
+[c1d] MOX=325 DIMEP=51 k_ARO=0.994368 k_ARI=0.923974 21-SCP=-7661.7pcm (in6=-638.0, out15=-5717.4, shadow=-1306.4) SAC3=-453.3pcm | SUBCRITICAL_ARO ins=0.0000 (H=100.0cm, k=0.994368) | OpenMC=N/A dk=NaNpcm RMS=NaN% C3-asym(A=NaN%, E=NaN%/max=NaN%) C3-fold=NaN% (max=NaN%) (46.1s)
+[nominal] MOX=376 DIMEP=0 k_ARO=1.047417 k_ARI=0.974818 21-SCP=-7110.3pcm (in6=-1502.7, out15=-3313.3, shadow=-2294.2) SAC3=-842.3pcm | CRITICAL ins=0.5783 (H=42.2cm, k=1.000000) | OpenMC=N/A dk=NaNpcm RMS=NaN% C3-asym(A=NaN%, E=NaN%/max=NaN%) C3-fold=NaN% (max=NaN%) (92.4s)
+Cross-preset: C1D->CMP=3217.0 pcm | CMP->Nominal=1876.4 pcm | xs_mode=bundle_het | total=242.9s

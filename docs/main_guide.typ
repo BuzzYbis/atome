@@ -129,7 +129,7 @@ Before looking at individual plots, this short primer gives you the mental model
 
 == What Kind of Reactor Does Atome Simulate?
 
-*Atome* models a *Sodium-cooled Fast Reactor (SFR)* inspired by France's *Superphénix* ($3.0 times 10^3 thin "MW"_"th"$ thermal power). Three ideas explain almost every visual pattern you will see:
+*Atome* models a *Sodium-cooled Fast Reactor (SFR)* inspired by France's *Superphénix* ($3.0 times 10^3 thin "MW"_"th"$ thermal power) @ponomarev2022_p1 @garcia2019 @waltar2012. Three ideas explain almost every visual pattern you will see:
 
 - *Fast neutrons (no water moderator):* Conventional reactors use water to slow neutrons down. A fast reactor keeps neutrons moving near their birth speed so they can both split plutonium fuel cleanly and convert abundant, otherwise unused uranium ($attach("U", tl: 238)$) into fresh plutonium fuel ($attach("Pu", tl: 239)$).
 - *Core + breeding blanket layout:* The hot center of the reactor contains *MOX* (mixed uranium--plutonium oxide) *driver fuel* where most fission heat is generated. Surrounding the driver fuel—both radially around the sides and axially above/below—sits a *blanket* of depleted $attach("U", tl: 238)$ that catches escaping neutrons and breeds new fissile $attach("Pu", tl: 239)$.
@@ -192,7 +192,7 @@ Reactor quantities span over twenty orders of magnitude—from microsecond neutr
 
 *Big picture:* Before simulating a self-sustaining chain reaction, `viz_demo` tests how neutrons travel through heterogeneous materials when driven by a known steady neutron source ("fixed-source problem")—strong inside the central fuel region and weak outside.
 
-Simple textbook diffusion theory (#P1) assumes neutrons fly equally in all directions like ink diffusing in water. Near sharp core-to-blanket walls or vacuum edges, however, neutrons stream preferentially outward. *Atome* solves the higher-order *Simplified #P3 (#SP3)* equations, which compute two coupled spatial fields: the familiar *scalar flux* $phi_0$ (how many neutrons are present) and a *second angular moment* $phi_2$ (how strongly their flight directions are skewed away from uniform).
+Simple textbook diffusion theory (#P1) assumes neutrons fly equally in all directions like ink diffusing in water. Near sharp core-to-blanket walls or vacuum edges, however, neutrons stream preferentially outward. *Atome* solves the higher-order *Simplified #P3 (#SP3)* equations @gelbard1960 @brantley2000, which compute two coupled spatial fields: the familiar *scalar flux* $phi_0$ (how many neutrons are present) and a *second angular moment* $phi_2$ (how strongly their flight directions are skewed away from uniform).
 
 == Hex-Z Midplane #SP3 Scalar Flux (`hexz_midplane_phi0.svg`)
 
@@ -301,7 +301,7 @@ Simple textbook diffusion theory (#P1) assumes neutrons fly equally in all direc
 
 = Fuel Burnup & Plutonium Breeding Schemas (`deplete_demo`)
 
-*Big picture:* A reactor does not stay chemically frozen while it produces power. Over 120 Effective Full-Power Days ($"EFPD"$) at $1.0 thin "GW"_"th"$, `deplete_demo` alternates between solving #SP3 neutron transport and evolving the isotopic inventory ($attach("U", tl: 238)$, $attach("Pu", tl: 239)$, $attach("Pu", tl: 240)$) with the high-precision `CRAM-16` matrix exponential solver.
+*Big picture:* A reactor does not stay chemically frozen while it produces power. Over 120 Effective Full-Power Days ($"EFPD"$) at $1.0 thin "GW"_"th"$, `deplete_demo` alternates between solving #SP3 neutron transport and evolving the isotopic inventory ($attach("U", tl: 238)$, $attach("Pu", tl: 239)$, $attach("Pu", tl: 240)$) with the high-precision `CRAM-16` matrix exponential solver @pusa2011 @isotalo2016 and `LE/QI` predictor-corrector coupling @isotalo2011.
 
 As the core burns fissile $attach("Pu", tl: 239)$, the surrounding depleted-$attach("U", tl: 238)$ blanket captures escaping neutrons and transmutes into fresh $attach("Pu", tl: 239)$. Engineers track this fuel balance with three linked metrics:
 - *Internal Breeding Gain (#IBG):* net fissile gain inside the MOX core (negative because the core consumes more fissile plutonium than it creates internally).
@@ -405,7 +405,7 @@ Together, these feedbacks drop reactivity by $#sci(th-summary.at(2), sig: 5) thi
   [Every bend in this curve reveals a distinct physical layer of a fast-reactor fuel pin:
     (1) *Hollow bore ($r < 1.00 thin "mm"$):* left empty on purpose to keep the center cooler and give fission gases room to escape;
     (2) *Annular MOX ceramic ($1.00$--$3.57 thin "mm"$):* a steep downward dome dropping from $#sci(th-summary.at(6), sig: 4) thin "K"$ down toward $approx 1.1 times 10^3 thin "K"$ because oxide ceramic conducts heat poorly;
-    (3) *Helium gas gap ($3.57$--$3.685 thin "mm"$):* $115 thin mu"m"$ nominal cold gap ($45 thin mu"m"$ hot gap in the Ross--Stoute closure), yet it creates a dramatic vertical temperature *cliff* because gas insulates far more than solid metal;
+    (3) *Helium gas gap ($3.57$--$3.685 thin "mm"$):* $115 thin mu"m"$ nominal cold gap ($45 thin mu"m"$ hot gap in the Ross--Stoute closure @ross1962), yet it creates a dramatic vertical temperature *cliff* because gas insulates far more than solid metal;
     (4) *Type 316Ti steel cladding ($3.685$--$4.25 thin "mm"$):* $0.565 thin "mm"$-thick steel conducts heat briskly, so temperature slopes gently across the wall at this mid-core peak-fuel elevation (while the core-wide hottest cladding near the top sodium outlet reaches $#sci(th-summary.at(15), sig: 4) thin "K"$ inner / $#sci(th-summary.at(7), sig: 4) thin "K"$ outer—safely below steel's $1.683 times 10^3 thin "K"$ melting point).],
 )
 
@@ -416,7 +416,7 @@ Together, these feedbacks drop reactivity by $#sci(th-summary.at(2), sig: 5) thi
   img-height: 6.6cm,
   [Logarithmic decay of the maximum temperature mismatch between successive neutronics--thermal-hydraulics iterations for Anderson Acceleration (`blue`) vs. plain Picard fixed-point iteration (`red`).],
   [A behind-the-scenes "health monitor" of the numerical algorithm finding the coupled equilibrium. Because neutron power depends on temperature and temperature depends on neutron power, the solver alternates back and forth—measuring after each loop how much the hottest temperature anywhere in the core still changed ($max abs(Delta T)$).],
-  [Horizontal axis: outer iteration number $k = 0, 1, 2, dots$ Vertical axis: *base-10 logarithm* $log_(10)(max abs(Delta T))$ in Kelvin—so each step of $-2$ on the vertical axis means the error shrank by a factor of $100$ ($0 -> 1 thin "K"$, $-2 -> 10^(-2) thin "K"$, $-6 -> 10^(-6) thin "K"$, the coupler's temperature gate in the committed `extreme` run; $10^(-5) thin "K"$ at `standard`). Blue curve: *Anderson Acceleration* ($m_"AA" = 4$, smartly blends the last 4 iterations); red curve: *Plain Picard* ($m_"AA" = 0$, naive back-and-forth substitution).],
+  [Horizontal axis: outer iteration number $k = 0, 1, 2, dots$ Vertical axis: *base-10 logarithm* $log_(10)(max abs(Delta T))$ in Kelvin—so each step of $-2$ on the vertical axis means the error shrank by a factor of $100$ ($0 -> 1 thin "K"$, $-2 -> 10^(-2) thin "K"$, $-6 -> 10^(-6) thin "K"$, the coupler's temperature gate in the committed `extreme` run; $10^(-5) thin "K"$ at `standard`). Blue curve: *Anderson Acceleration* @walker2011 ($m_"AA" = 4$, smartly blends the last 4 iterations); red curve: *Plain Picard* ($m_"AA" = 0$, naive back-and-forth substitution).],
   [Both curves fall steeply across more than ten orders of magnitude—showing that the multiphysics coupling is numerically stable and converges below its temperature gate, with a $#sci(th-summary.at(5), sig: 3)$ global energy conservation error. Notice how blue Anderson Acceleration bends downward faster than plain Picard (#th-summary.at(3) vs. #th-summary.at(4) outer iterations here), demonstrating why accelerated fixed-point coupling saves expensive 3D transport solves on larger full-core runs.],
 )
 
@@ -428,7 +428,7 @@ Two physics ideas make fast-reactor transients both dramatic and remarkably safe
 - *The Dollar Reactivity Scale (\$1.00 = #beff):* Roughly $0.37\%$ of fast-fission neutrons are born "delayed" (seconds after fission), acting like a gentle brake on chain-reaction speed. Reactors count reactivity in *dollars*: below \$1.00, delayed neutrons pace power changes safely; above \$1.00 (*prompt supercritical*), fission multiplies purely on microsecond prompt neutrons.
 - *Self-Quenching Doppler Brake (`kgh_bench`):* Even without scramming control rods, heating the fuel widens resonance capture in $attach("U", tl: 238)$ and expands core structures ($k = #sci(kgh-summary.at(0), sig: 4) thin "pcm/K"$, $g = #sci(kgh-summary.at(1), sig: 4) thin "pcm/K"$, $h = #sci(kgh-summary.at(2), sig: 4) thin "pcm/%"$). Notice all three `KGH` coefficients are strictly negative: hotter coolant or higher power automatically pushes reactivity *down*.
 
-To prove the transient solver is mathematically rock-solid, `transient_demo` compares two completely independent time-integration methods on the exact same $+1.15 thin #beff$ (\$1.15) rod ejection: fast adaptive `PCQM` (`Radau IIA`, solid blue) vs. brute-force full-space `Direct BDF-2` (dashed red overlay), agreeing to within $#sci(trans-summary.at(5), sig: 3)\%$ in peak power and #if float(trans-summary.at(8)) == 0.0 [below the $10^(-4)\%$ printed precision] else [$#sci(trans-summary.at(8), sig: 3)\%$] in total energy!
+To prove the transient solver is mathematically rock-solid, `transient_demo` compares two completely independent time-integration methods on the exact same $+1.15 thin #beff$ (\$1.15) rod ejection: fast adaptive `PCQM` @dulla2008 (`Radau IIA` @hairer1996, solid blue) vs. brute-force full-space `Direct BDF-2` (dashed red overlay), agreeing to within $#sci(trans-summary.at(5), sig: 3)\%$ in peak power and #if float(trans-summary.at(8)) == 0.0 [below the $10^(-4)\%$ printed precision] else [$#sci(trans-summary.at(8), sig: 3)\%$] in total energy!
 
 == Prompt Burst Power Excursion: Linear Scale (`power_pcqm_vs_bdf2.svg`)
 
@@ -538,7 +538,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 #schema-entry(
   "results/m7a_scorecard/oecd_burnup/oecd_keff_burnup.svg",
   img-height: 6.5cm,
-  [Cycle multiplication factor $keff(t)$ over a 365-day (`1.0 year`) irradiation campaign across all three `OECD/NEA` SFR fuel families (`Oxide`, `Carbide`, `Metallic`).],
+  [Cycle multiplication factor $keff(t)$ over a 365-day (`1.0 year`) irradiation campaign across all three `OECD/NEA` SFR fuel families @nea2016_sfr (`Oxide`, `Carbide`, `Metallic`).],
   [A long-duration "fuel mileage" check: starting with fresh fuel on Day 0 and burning through `365 EFPD` (#sci(m7a-card.at(13), sig: 4) `GWd/tHM` on the reference `Oxide` core), comparing how different fast-reactor fuel types hold reactivity over a full reactor year.],
   [Horizontal axis: irradiation time in Effective Full-Power Days (`0` to `365 EFPD`) across #(oecd-rows.len() - 2) `LE/QI` + `CRAM-16` steps on a #raw(oecd-cores.at(1).at(1)) mesh (48 steps on `60x60 RZ` at `standard`). Vertical axis: dimensionless #keff comparing `Oxide (MOX)` (#sci(oecd-boc.at(1), sig: 6) to #sci(oecd-eoc.at(1), sig: 6), #sci(m7a-card.at(15), sig: 4) pcm swing) alongside denser `Carbide (MC)` and harder-spectrum `Metallic (U-Pu-Zr)` cores.],
   [Notice how smooth and distinct the three reactivity curves stay across 365 days—with denser/harder-spectrum `Carbide` and `Metallic` fuels sustaining higher internal breeding and flatter reactivity loss, while the `Oxide` core steadily breeds plutonium so its breeding ratio #BR rises from #sci(oecd-boc.at(2), sig: 4) to #sci(oecd-eoc.at(2), sig: 4).],
@@ -560,7 +560,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 #schema-entry(
   "results/m7a_scorecard/phenix_crw/phenix_crw_power_temp.svg",
   img-height: 6.5cm,
-  [Relative reactor power $P(t) \/ P_0$ during the *Phénix* End-of-Life (`IAEA-TECDOC-1742`, `160 MW` scaled model) control-rod withdrawal benchmark comparing `ACLP` structural flowering on ($w_"pad" = 0.5$, red) vs. off ($w_"pad" = 0.0$, dashed blue).],
+  [Relative reactor power $P(t) \/ P_0$ during the *Phénix* End-of-Life (`160 MW` scaled model) control-rod withdrawal benchmark @iaea2014_td1742 comparing `ACLP` structural flowering on ($w_"pad" = 0.5$, red) vs. off ($w_"pad" = 0.0$, dashed blue).],
   [A direct validation of a crucial structural-physics toggle in *Atome*: *Phénix*'s fuel wrappers bowed outward at the above-core load pads (`ACLP`, $w_"pad" = 0.5$) as coolant warmed, whereas *Superphénix* was designed without that pad flowering ($w_"pad" = 0.0$).],
   [Horizontal axis: transient time (`0` to `8 s`) while a control rod bank withdraws continuously over a realistic `100 cm` bank stroke. Vertical axis: dimensionless relative power $P(t) \/ P_0$ climbing from `1.00` to #sci(phenix-summary.at(2), sig: 5) with `ACLP` active vs. #sci(phenix-summary.at(3), sig: 5) without `ACLP`.],
   [As core outlet coolant warms by $approx #sci(phenix-summary.at(4), sig: 3) thin "K"$, the solid red trajectory ($w_"pad" = 0.5$) bends noticeably *below* the dashed blue baseline ($w_"pad" = 0.0$): extra radial splay of the fuel wrappers at the above-core load pads adds strong negative expansion feedback, proving multi-reactor structural configuration in one verified solver!],
@@ -568,7 +568,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 
 = Level 2 Trigonal-$Z$ Nodal #SP3, `odCMFD` & Rod-Cusping Schemas (`m7b_validation`)
 
-*Big picture:* In Milestone `M7b` (`m7b-bench`), *Atome* upgrades from Level 1 cell-averaged finite volumes (`FVM`) to Level 2 *Nodal Expansion Method (`NEM`)* #SP3 transport, adds *1-group and 2-group `odCMFD` acceleration* to slash 33-group solver cost on full `919`-assembly cores, re-validates the 18-layer *Superphénix* core against fine-mesh `Tri(2)` FVM and `Tri(1)` NEM references, and eliminates artificial control-rod "cusping" jumps during partial insertion.
+*Big picture:* In Milestone `M7b` (`m7b-bench`), *Atome* upgrades from Level 1 cell-averaged finite volumes (`FVM`) to Level 2 *Nodal Expansion Method (`NEM`)* #SP3 transport @duerigen2012, adds *1-group and 2-group `odCMFD` acceleration* @zhu2016 to slash 33-group solver cost on full `919`-assembly cores, re-validates the 18-layer *Superphénix* core against fine-mesh `Tri(2)` FVM and `Tri(1)` NEM references, and eliminates artificial control-rod "cusping" jumps during partial insertion.
 
 == Axial Mesh Convergence: Nodal `NEM` vs. Finite-Volume `FVM` (`m7b_nem_vs_fvm_convergence.svg`)
 
@@ -637,7 +637,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
   [Axial evolution of intra-bundle outlet sodium spread $Delta T_"out" (z)$ across the `20%` power-tilted MOX verification assembly comparing unmixed isolated subchannels, turbulent mixing + sodium conduction, and full Cheng--Todreas mixing + edge swirl ($C_(1L)$).],
   [How much helical spacer wires actually flatten hot streaks as liquid sodium rises from the bottom of the core ($z = 0$) to the top outlet.],
   [Horizontal axis: axial height $z$ along the fuel column (`cm`). Vertical axis: temperature spread $Delta T_"out" (z) = T_"max" (z) - T_"min" (z)$ across the `546` subchannels (`K`). Higher curves mean stronger hot spots; lower curves mean better thermal homogenization.],
-  [Without cross-flow mixing, a `20%` radial tilt balloons the outlet spread to #sci(m8a-summary.at(6), sig: 4) K! Turning on Cheng--Todreas wire-wrap sweeping ($epsilon_1^* = #sci(m8a-summary.at(3), sig: 3)$) and sodium thermal conduction drops the outlet spread to #sci(m8a-summary.at(7), sig: 4) K, and adding directional perimeter swirl ($C_(1L) = #sci(m8a-summary.at(4), sig: 3)$) tightens it further to #sci(m8a-summary.at(8), sig: 4) K while shifting perimeter sodium by #sci(m8a-summary.at(9), sig: 4) K.],
+  [Without cross-flow mixing, a `20%` radial tilt balloons the outlet spread to #sci(m8a-summary.at(6), sig: 4) K! Turning on Cheng--Todreas wire-wrap sweeping @cheng1986 ($epsilon_1^* = #sci(m8a-summary.at(3), sig: 3)$) and sodium thermal conduction drops the outlet spread to #sci(m8a-summary.at(7), sig: 4) K, and adding directional perimeter swirl ($C_(1L) = #sci(m8a-summary.at(4), sig: 3)$) tightens it further to #sci(m8a-summary.at(8), sig: 4) K while shifting perimeter sodium by #sci(m8a-summary.at(9), sig: 4) K.],
 )
 
 #if not m8b-pending [
@@ -670,7 +670,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 
 = Uncertainty Envelopes: Batched S-Curve & 59-Replica BEPU (`m8c_bench`) <sec:guide-m8c>
 
-*Big picture:* Every earlier picture is one deterministic answer, computed from one set of nuclear data and one set of heat-transfer correlations. Those inputs are only known within uncertainties, so Milestone `M8c` (`m8c-bench`) asks how far the answers move when the inputs vary. It runs three simulations, shown here from the 96 GB RTX PRO 6000 slot (`g4`, the slot sized for `M8c`'s memory): the 33-group control-rod S-curve solved as one batch, 59 perturbed copies ("replicas") of the coupled hot-full-power core, and 59 + 59 replicas of two `100 s` accident transients. Why 59? It is the smallest number of independent runs for which the largest result bounds the 95th percentile with 95% confidence (Wilks' first-order formula, $1 - 0.95^59 >= 0.95$): the "95/95" bound of Best-Estimate Plus Uncertainty (BEPU) safety analysis. These runs use synthetic nuclear data and uncertainties, so they demonstrate the method rather than a Superphénix safety case.
+*Big picture:* Every earlier picture is one deterministic answer, computed from one set of nuclear data and one set of heat-transfer correlations. Those inputs are only known within uncertainties, so Milestone `M8c` (`m8c-bench`) asks how far the answers move when the inputs vary. It runs three simulations, shown here from the 96 GB RTX PRO 6000 slot (`g4`, the slot sized for `M8c`'s memory): the 33-group control-rod S-curve solved as one batch, 59 perturbed copies ("replicas") of the coupled hot-full-power core, and 59 + 59 replicas of two `100 s` accident transients. Why 59? It is the smallest number of independent runs for which the largest result bounds the 95th percentile with 95% confidence (Wilks' first-order formula @wilks1941, $1 - 0.95^59 >= 0.95$): the "95/95" bound of Best-Estimate Plus Uncertainty (BEPU) safety analysis @glaeser2008. These runs use synthetic nuclear data and uncertainties, so they demonstrate the method rather than a Superphénix safety case.
 
 == 33-Group Control-Rod S-Curve Solved as One Batch (`scurve.svg`)
 
@@ -680,7 +680,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
   [Integral worth of the two `SCP` banks (6 inner + 15 outer rods, inserted together) at 21 depths on the `220,560`-cell, 33-group core, solved as one batch on the GPU.],
   [The rod-worth S-curve of Section 7.5 recomputed with 33 energy groups on the `M8b` flagship mesh. Instead of solving the 21 depths one after another, the batched engine advances several copies of the core ("lanes") in lockstep, one lane per depth, as many as fit in memory. The stage also solves every depth on its own and checks that both answers agree to $abs(Delta k) <= 10^(-10)$.],
   [Horizontal axis: `SCP` insertion as a fraction of the fissile height (`0` = withdrawn, `1` = fully inserted); 20 active layers put the 21 points one layer apart. Vertical axis: inserted worth in `pcm`, the reactivity removed relative to rods out.],
-  [The S shape again: shallow at both ends, where the rod tips sit in the low-importance top and bottom of the core, and steepest through mid-core. The end point at insertion `1.0` is the total bank worth. It differs from Section 7.5 because this curve uses the synthetic 33-group `ECCO-33` tables instead of the 2-group deck; `ATOME-REPORT-01` tabulates it with the lane count, the lane memory and the parity.],
+  [The S shape again: shallow at both ends, where the rod tips sit in the low-importance top and bottom of the core, and steepest through mid-core. The end point at insertion `1.0` is the total bank worth. It differs from Section 7.5 because this curve uses the synthetic 33-group `ECCO-33` tables @rimpault2002 instead of the 2-group deck; `ATOME-REPORT-01` tabulates it with the lane count, the lane memory and the parity.],
 )
 
 == Steady-State BEPU: Peak Fuel Temperature Distribution (`cdf_t_fuel_peak_k.svg`)
@@ -826,10 +826,10 @@ make colab-jeff33                   # the pipeline alone, on any Linux runtime w
 ```
 
 `make colab-jeff33` runs `scripts/colab_jeff33_pipeline.sh $(JEFF33_FLAGS)`, by default `--fetch-endf --install-njoy --with-covariances --skip-openmc`:
-- `--fetch-endf` downloads `JEFF33-n.tgz` from the OECD NEA data repository (469,316,540 bytes, md5-checked, CC-BY-4.0) and extracts the ten tapes the bundle needs;
-- `--install-njoy` clones and builds `NJOY2016` (`--njoy-dir <dir>` sets where);
+- `--fetch-endf` downloads `JEFF33-n.tgz` @plompen2020 from the OECD NEA data repository (469,316,540 bytes, md5-checked, CC-BY-4.0) and extracts the ten tapes the bundle needs;
+- `--install-njoy` clones and builds `NJOY2016` @macfarlane2017 (`--njoy-dir <dir>` sets where);
 - `--with-covariances` adds `ERRORR` runs after `GROUPR` (cross-section MF33, $overline(nu)$ MF31 and fission-spectrum MF35 covariances, where the tape has them) and builds a schema `2.0.0` bundle with `/uq/covariances/`;
-- `--install-openmc` installs OpenMC 0.15 from conda-forge through the standalone `micromamba` executable, with the official `JEFF-3.3` HDF5 library (2.7 GB), and runs the five Tier 1 decks that give the pin form factors. `--skip-openmc`, in the default flags, only reuses statepoints already in the work folder, so OpenMC needs `JEFF33_FLAGS="--fetch-endf --install-njoy --with-covariances --install-openmc"`;
+- `--install-openmc` installs OpenMC 0.15 @romano2015 from conda-forge through the standalone `micromamba` executable, with the official `JEFF-3.3` HDF5 library (2.7 GB), and runs the five Tier 1 decks that give the pin form factors. `--skip-openmc`, in the default flags, only reuses statepoints already in the work folder, so OpenMC needs `JEFF33_FLAGS="--fetch-endf --install-njoy --with-covariances --install-openmc"`;
 - `--skip-njoy`, `--threads`, `--data-dir`, `--work-dir`, `--out-bundle` and `--dry-run` complete the list (`scripts/colab_jeff33_pipeline.sh --help`).
 
 The bundle lands in `$ATOME_JEFF33_ROOT/bundles/spx_jeff33_ecco33_v20` (schema `2.0.0`; without `--with-covariances`, a schema `1.5` bundle in `spx_jeff33_ecco33_v15`). Check it, then use it:
@@ -843,3 +843,11 @@ make m8c-bench-gpu BUNDLE=<bundle> M8C_STAGES=steady                          # 
 ```
 
 The committed `M8c` results of @sec:guide-m8c still use the synthetic uncertainties.
+
+#pagebreak(weak: true)
+#heading(level: 1, numbering: none, outlined: true)[References]
+#block[
+  #set text(size: 9pt)
+  #set par(justify: false)
+  #bibliography("references.yml", title: none, style: "plos")
+]

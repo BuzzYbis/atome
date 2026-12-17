@@ -889,3 +889,158 @@ gilbert1988:
     title: SIAM Journal on Scientific and Statistical Computing
     volume: "9"
     issue: "5"
+
+garcia2019:
+  type: article
+  author:
+    - Garcia, Emmanuelle
+    - Sciora, Pierre
+    - Rimpault, Gérald
+  title: Evaluation of the neutronic Superphenix start-up commissioning tests with TRIPOLI4
+  date: 2019
+  page-range: "366-374"
+  serial-number:
+    doi: "10.1016/j.anucene.2019.02.012"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "129"
+
+garcia2019_flux:
+  type: article
+  author:
+    - Garcia, Emmanuelle
+    - Sciora, Pierre
+    - Kooyman, Timothée
+    - Rimpault, Gérald
+    - Guo, Hui
+    - Faure, Bastien
+  title: Flux distribution of the Superphénix start-up core for the validation of neutronic codes
+  date: 2019
+  serial-number:
+    doi: "10.1016/j.anucene.2019.06.066"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "134"
+
+guo2019:
+  type: article
+  author:
+    - Guo, Hui
+    - Garcia, Emmanuelle
+    - Faure, Bastien
+    - Buiron, Laurent
+    - Archier, Pascal
+    - Sciora, Pierre
+    - Rimpault, Gérald
+  title: "Advanced method for neutronic simulation of control rods in sodium fast reactors: Numerical and experimental validation"
+  date: 2019
+  serial-number:
+    doi: "10.1016/j.anucene.2018.11.047"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "126"
+
+faure2018:
+  type: article
+  author:
+    - Faure, Bastien
+    - Archier, Pascal
+    - Vidal, Jean-François
+    - Palau, Jean-Marc
+    - Buiron, Laurent
+  title: "Neutronic calculation of an axially heterogeneous ASTRID fuel assembly with APOLLO3: Analysis of biases and foreseen improvements"
+  date: 2018
+  serial-number:
+    doi: "10.1016/j.anucene.2018.01.026"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "115"
+
+faure2019:
+  type: thesis
+  author:
+    - Faure, Bastien
+  title: "Développement de schémas de calcul neutronique pour des cœurs nucléaires hétérogènes refroidis au sodium dans le code Apollo3 : application au prototype ASTRID"
+  publisher:
+    name: Aix-Marseille Université / CEA Cadarache
+    location: Marseille, France
+  date: 2019-09
+  serial-number:
+    serial: "NNT: 2019AIXM0289"
+
+archier2014:
+  type: article
+  author:
+    - Archier, Pascal
+    - De Saint Jean, Cyrille
+    - Noguere, Gilles
+    - Litaize, Olivier
+    - Leconte, Pierre
+    - Bouret, Cédric
+  title: "COMAC: Nuclear Data Covariance Matrices Library for Reactor Applications"
+  date: 2014-09
+  serial-number:
+    serial: "JAEA-Conf-2014-003"
+  parent:
+    type: proceedings
+    title: "Proceedings of PHYSOR 2014: The Role of Reactor Physics toward a Sustainable Future"
+    location: Kyoto, Japan
+
+atz2021:
+  type: report
+  author:
+    - Atz, Milos I.
+    - Smith, Micheal A.
+    - Heidet, Florent
+  title: "Ducted Assembly Steady-State Heat Transfer Software (DASSH): Theory Manual"
+  publisher:
+    name: Argonne National Laboratory
+    location: Lemont, IL
+  date: 2021
+  serial-number:
+    doi: "10.2172/1813446"
+
+garcia_cervantes2019:
+  type: thesis
+  author:
+    - Garcia-Cervantes, Elias-Yammir
+  title: "Analyse des essais Superphénix avec le formulaire APOLLO3-RNR en vue de l'évaluation neutronique d'ASTRID : estimation des biais et incertitudes associées aux différentes caractéristiques du cœur"
+  publisher:
+    name: Aix-Marseille Université / CEA Cadarache
+    location: Marseille, France
+  date: 2019-09
+
+pusa2016:
+  type: article
+  author:
+    - Pusa, Maria
+  title: Higher-Order Chebyshev Rational Approximation Method and Application to Burnup Equations
+  date: 2016
+  page-range: "297-318"
+  serial-number:
+    doi: "10.13182/NSE15-26"
+  parent:
+    type: periodical
+    title: Nuclear Science and Engineering
+    volume: "182"
+    issue: "3"
+
+schneider2016:
+  type: article
+  author:
+    - Schneider, David
+    - Dolci, Franck
+    - Gabriel, Fabrice
+    - Palau, Jean-Marc
+    - Guillo, Mathieu
+    - Pothet, Benoît
+  title: "APOLLO3: CEA/DEN Deterministic Multi-Purpose Code for Reactor Physics Analysis"
+  date: 2016-05
+  parent:
+    type: proceedings
+    title: "Proceedings of PHYSOR 2016: Unifying Theory and Experiments in the 21st Century"
+    location: Sun Valley, ID

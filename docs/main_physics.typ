@@ -24,7 +24,7 @@
 #include "sections_physics/07_validation.typ"
 
 #pagebreak(weak: true)
-= References
+#heading(level: 1, numbering: none, outlined: true)[References]
 #block[
   #set text(size: 9pt)
   #set par(justify: false)

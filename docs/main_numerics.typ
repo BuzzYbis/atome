@@ -25,7 +25,7 @@
 #include "sections_numerics/07_verification.typ"
 
 #pagebreak(weak: true)
-= References
+#heading(level: 1, numbering: none, outlined: true)[References]
 #block[
   #set text(size: 9pt)
   #set par(justify: false)
