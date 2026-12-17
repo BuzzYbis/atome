@@ -465,6 +465,62 @@ let test_multiregion_collapse_and_region_nuclides_roundtrip () =
        rel_down)
     true
     (rel_nuf < 5e-4 && rel_pu_a < 5e-4 && rel_down < 5e-4);
+  (* Channel streaming limit: a single-assembly channel (DIMEP) keeps its flux but its
+     current spectrum loses relative weight where its transport cross section is smallest
+     (J ~ phi / (Sigma_tr + 1 / chord)); extended regions are untouched. *)
+  let b_ch =
+    { b4 with meta = { b4.meta with region_ids = [| "ic_mox"; "dimep_dil" |] } }
+  in
+  let mix_ch =
+    [ "ic_mox", 900.0, [ 942390, 0.002; 260560, 0.015 ]
+    ; "dimep_dil", 720.0, [ 260560, 0.060 ]
+    ]
+  in
+  let solve_ch streaming =
+    match
+      Collapse.solve_multiregion_slowing_down_spectra
+        ~channel_streaming:streaming
+        ~default_temp_k:900.0
+        ~region_mixtures:mix_ch
+        b_ch
+    with
+    | Error err -> Alcotest.fail (Atome_error.Collapse.to_string err)
+    | Ok s -> s
+  in
+  let on = solve_ch true in
+  let off = solve_ch false in
+  let find id specs =
+    Option.get
+      (Array.find_opt (fun (r : Collapse.region_spectrum_data) -> r.reg_id = id) specs)
+  in
+  Alcotest.(check (array (float 0.0)))
+    "ic_mox current unchanged by the channel limit"
+    (find "ic_mox" off).cur
+    (find "ic_mox" on).cur;
+  let d_on = find "dimep_dil" on in
+  let d_off = find "dimep_dil" off in
+  Alcotest.(check (array (float 0.0))) "dimep flux unchanged" d_off.phi d_on.phi;
+  Alcotest.(check (float 1e-12))
+    "dimep current still normalized"
+    1.0
+    (Array.fold_left ( +. ) 0.0 d_on.cur);
+  let tr = d_on.macro.mac_tr in
+  let ratio = Array.mapi (fun grp c -> c /. d_off.cur.(grp)) d_on.cur in
+  Array.iteri
+    (fun gi tri ->
+      Array.iteri
+        (fun gj trj ->
+          if tri < trj
+          then
+            Alcotest.(check bool)
+              (Printf.sprintf
+                 "lower Sigma_tr (g%d) loses more current weight than g%d"
+                 gi
+                 gj)
+              true
+              (ratio.(gi) < ratio.(gj)))
+        tr)
+    tr;
   let tmp_dir =
     Filename.concat (Filename.get_temp_dir_name ()) "atome_multireg_collapse_test"
   in

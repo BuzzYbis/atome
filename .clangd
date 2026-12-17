@@ -1,0 +1,32 @@
+# Root clangd configuration for Atome C23 stubs (Service A) and header-free NVRTC CUDA kernels (Service B).
+# Note: clangd resolves relative -I paths from the source file's directory, so we include
+# depth-portable relative search paths (zero hardcoded user paths).
+---
+If:
+  PathMatch: service_a/.*\.c$
+CompileFlags:
+  Add:
+    - -std=c23
+    - -Wall
+    - -Wextra
+    - -Wpedantic
+    - -I../../_opam/lib/ocaml
+    - -I../_opam/lib/ocaml
+    - -I/opt/homebrew/opt/hdf5/include
+    - -I/usr/include/hdf5/serial
+---
+If:
+  PathMatch: .*\.cu$
+CompileFlags:
+  Add:
+    - -xc++
+    - -std=c++20
+    - -Wall
+    - -Wextra
+    - -I../../../../.vscode
+    - -I../../../.vscode
+    - -I../../.vscode
+    - -I../.vscode
+    - -I.vscode
+    - -include
+    - cuda_ide_shim.hpp

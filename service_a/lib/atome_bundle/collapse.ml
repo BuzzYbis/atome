@@ -155,6 +155,18 @@ let spx_region_geom reg_id =
   | _ -> 5.0e6, 0.0
 ;;
 
+(** Mean chord [cm] of the single-assembly channels (DIMEP diluent, SCP / SAC absorbers
+    and followers, neutron guide): [4 A / P] of the hexagonal assembly cross-section, i.e.
+    the 17.90 cm pitch. These steel / sodium channels are narrower than the neutron mean
+    free path in the iron and sodium resonance windows, so the window current is bounded
+    by the channel width (see [normalize_phi_and_current]). Extended regions return
+    [None]. *)
+let spx_channel_chord_cm reg_id =
+  match reg_id with
+  | "dimep_dil" | "scp_foll" | "scp_abs" | "sac_abs" | "neutron_guide" -> Some 17.90
+  | _ -> None
+;;
+
 (** Coupled interface geometry for Superphenix 1 nodal diffusion:
     [(reg_a, reg_b, A_ab/d_ab)] in [cm], matching [sfr_bench.rs] nodal diffusion weights
     between adjacent core regions. *)
@@ -769,7 +781,12 @@ let[@zero_alloc] solve_linear_inplace (n : int) (a : float array) (b : float arr
 
 (** Normalizes scalar flux [phi] to sum to 1 (floored at [1e-30 * max_phi]) and derives
     normalized P1 current spectrum [J(g) = phi(g) / (3 * Sigma_tr(g))]. *)
-let normalize_phi_and_current ~g_fine ~(mac_tr : float array) (phi : float array) =
+let normalize_phi_and_current
+  ?(escape = 0.0)
+  ~g_fine
+  ~(mac_tr : float array)
+  (phi : float array)
+  =
   let mutable max_phi = 0.0 in
   for g = 0 to g_fine - 1 do
     if phi.(g) > max_phi then max_phi <- phi.(g)
@@ -790,7 +807,10 @@ let normalize_phi_and_current ~g_fine ~(mac_tr : float array) (phi : float array
     let cur = Array.make g_fine 0.0 in
     let mutable cur_sum = 0.0 in
     for g = 0 to g_fine - 1 do
-      let jv = phi.(g) /. (3.0 *. mac_tr.(g)) in
+      (* B1 current [J_g ~ D_g phi_g]; in a narrow channel the rational escape term
+         [escape = 1 / chord] caps the streaming of resonance-window neutrons, which cross
+         the channel without colliding (Wigner rational approximation). *)
+      let jv = phi.(g) /. (3.0 *. (mac_tr.(g) +. escape)) in
       cur.(g) <- jv;
       cur_sum <- cur_sum +. jv
     done;
@@ -941,6 +961,7 @@ type region_spectrum_data =
     diffusion coupling between regions. *)
 let solve_multiregion_slowing_down_spectra
   ?(log = Atome_log.noop)
+  ?(channel_streaming = true)
   ?(default_temp_k = 900.0)
   ?(region_mixtures = default_spx_region_mixtures)
   (b : bundle)
@@ -1171,7 +1192,14 @@ let solve_multiregion_slowing_down_spectra
           if i >= r_cnt
           then Ok (Array.of_list (List.rev acc))
           else (
-            match normalize_phi_and_current ~g_fine ~mac_tr:macros.(i).mac_tr phi.(i) with
+            let escape =
+              match spx_channel_chord_cm regs.(i) with
+              | Some chord when channel_streaming -> 1.0 /. chord
+              | _ -> 0.0
+            in
+            match
+              normalize_phi_and_current ~escape ~g_fine ~mac_tr:macros.(i).mac_tr phi.(i)
+            with
             | Error _ as e -> e
             | Ok (phi_n, cur_n) ->
               build_out
@@ -1991,6 +2019,7 @@ let collapse_bundle
 let collapse_bundle_multiregion
   ?(log = Atome_log.noop)
   ?(validate = true)
+  ?(channel_streaming = true)
   ~(target_bounds_ev : Units.ev Units.qty array)
   ?(default_temp_k = 900.0)
   ?(region_mixtures = default_spx_region_mixtures)
@@ -1999,7 +2028,12 @@ let collapse_bundle_multiregion
   =
   let log = Atome_log.with_tags log [ "stage", "collapse" ] in
   match
-    solve_multiregion_slowing_down_spectra ~log ~default_temp_k ~region_mixtures b
+    solve_multiregion_slowing_down_spectra
+      ~log
+      ~channel_streaming
+      ~default_temp_k
+      ~region_mixtures
+      b
   with
   | Error _ as e -> e
   | Ok reg_sols ->

@@ -8,5 +8,9 @@
   "ocaml.sandbox": {
     "kind": "opam",
     "switch": "${workspaceFolder:atome}/service_a"
+  },
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "files.associations": {
+    "*.cu": "cuda-cpp"
   }
 }

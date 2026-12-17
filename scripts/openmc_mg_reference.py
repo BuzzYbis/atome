@@ -17,6 +17,8 @@ Inputs (all produced by `scripts/colab_openmc_ce.sh --mode hom`):
         'mat_33g_rates'        material x energy: flux total absorption fission nu-fission inverse-velocity
         'mat_33g_nuscatter_p3' material x energy x energyout x legendre(3): nu-scatter
         'mat_33g_chi'          material x energyout: nu-fission
+        'mat_33g_nuscatter_mu' material x energy x energyout x mu (equal bins): nu-scatter
+                               (optional; decks from emit-openmc-core after 2026-12-17)
 
 Processing mirrors `service_b/crates/atome-cli/src/accuracy_pass.rs::condense_region_xs`:
     * energy bins ascend in OpenMC tallies; MG group 0 is the highest energy;
@@ -34,8 +36,10 @@ Usage (Colab, OpenMC installed by colab_openmc_ce.sh):
         --statepoint export/statepoint.350.h5 \
         --out /content/atome_local/mg_ref --orders 3,1
 
-`--orders 3,1` runs the P3 library (the reference) and a P1-truncated one (to compare with the
-S_N P1 / P3 runs). `--dry-run` builds the library and XML without running OpenMC.
+`--orders 3,1` runs the P3 library and a P1-truncated one (to compare with the S_N P1 / P3 runs).
+`--orders h` runs the histogram-scatter library built from 'mat_33g_nuscatter_mu': the tallied
+lab-frame angular distribution itself, with no P_N truncation and no positivity fixup (the
+clean 33-group reference). `--dry-run` builds the library and XML without running OpenMC.
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ import numpy as np
 TALLY_RATES = "mat_33g_rates"
 TALLY_NUSCATTER = "mat_33g_nuscatter_p3"
 TALLY_CHI = "mat_33g_chi"
+TALLY_NUSCATTER_MU = "mat_33g_nuscatter_mu"
 N2N_GROUPS = 3  # MG groups 0..2 (E > 3.6788 MeV) may carry (n,2n) multiplicity
 MU_GRID = np.linspace(-1.0, 1.0, 401)
 # OpenMC 0.15 MG mode cannot transport through void cells: Particle::speed() indexes the macro XS
@@ -146,10 +151,13 @@ def condense_material(
     nuscatter: np.ndarray,
     chi_raw: np.ndarray,
     max_rel_std: float,
+    nuscatter_mu: np.ndarray | None = None,
 ) -> dict:
     """Condense one material's tallies (MG order: index 0 = highest energy).
 
-    nuscatter has shape (L + 1, G_in, G_out) (rates, not yet divided by flux).
+    nuscatter has shape (L + 1, G_in, G_out) (rates, not yet divided by flux); nuscatter_mu,
+    if given, (G_in, G_out, N_mu) nu-scatter rates per equal-width lab-cosine bin. Each histogram
+    entry is rescaled to its closed P0 entry (same closure / multiplicity as the Legendre moments).
     Returns a dict of MG arrays plus bookkeeping about fallback groups.
     """
     ng = flux.size
@@ -161,8 +169,11 @@ def condense_material(
     sig_a = np.zeros(ng)
     nusf = np.zeros(ng)
     scat = np.zeros((ng, ng, n_l))  # [g_in, g_out, l]
+    n_mu = nuscatter_mu.shape[2] if nuscatter_mu is not None else 0
+    hist = np.zeros((ng, ng, n_mu))  # [g_in, g_out, mu bin], integrated over each bin
     mult = np.ones((ng, ng))
     mu_bar_raw = np.zeros(ng)
+    s1_out = np.zeros(ng)  # raw nu-scatter P1 out-scatter per g_in (Atome's transport correction)
     fallback = []
     for g in range(ng):
         if not ok[g]:
@@ -175,6 +186,7 @@ def condense_material(
         nusf[g] = max(nu_fission[g] / flux[g], 0.0)
         row = nuscatter[:, g, :] / flux[g]  # (L+1, G_out)
         mu_bar_raw[g] = row[1].sum() / st if n_l > 1 and st > 0.0 else 0.0
+        s1_out[g] = row[1].sum() if n_l > 1 else 0.0
         sig_s = max(st - sa, 0.0)
         p0 = np.clip(row[0].copy(), 0.0, None)
         p0_old = p0.copy()
@@ -199,6 +211,12 @@ def condense_material(
         for l in range(1, n_l):
             scat[g, :, l] = row[l] * ratio
         mult[g, :] = m_g
+        if n_mu:
+            h = np.clip(nuscatter_mu[g] / flux[g], 0.0, None)  # (G_out, N_mu)
+            hs = h.sum(axis=1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                shape = np.where(hs[:, None] > 0.0, h / hs[:, None], 1.0 / n_mu)
+            hist[g] = shape * p0[:, None]
     # Fallback groups (empty or noisy tallies, negligible flux): copy the nearest valid group's
     # total / absorption, no fission, isotropic self-scatter closing sigma_t - sigma_a.
     for g in fallback:
@@ -218,6 +236,9 @@ def condense_material(
         scat[g, :, :] = 0.0
         scat[g, g, 0] = max(sig_t[g] - sig_a[g], 0.0)
         mult[g, :] = 1.0
+        if n_mu:
+            hist[g] = 0.0
+            hist[g, g, :] = scat[g, g, 0] / n_mu
     chi_sum = chi_raw.sum()
     chi = chi_raw / chi_sum if chi_sum > 0.0 else np.zeros(ng)
     chi = np.clip(chi, 0.0, None)
@@ -236,8 +257,34 @@ def condense_material(
         "fallback_groups": fallback,
         "fallback_flux_frac": fb_flux_frac,
         "mu_bar_raw": mu_bar_raw,
+        "s1_out": s1_out,
         "flux": flux,
+        "scatter_mu": hist if n_mu else None,
     }
+
+
+def histogram_vs_legendre(nuscatter: np.ndarray, nuscatter_mu: np.ndarray) -> dict:
+    """Consistency of the mu-binned tally with the Legendre one (same analog events).
+
+    Returns the max relative difference of the histogram sum vs the P0 moment and the max
+    absolute difference of the bin-centre P1 moment vs the tallied P1 (normalised to P0), over
+    entries holding at least 1e-4 of their source row (raw rates, any layout [l, g_in, g_out] /
+    [g_in, g_out, mu]).
+    """
+    n_mu = nuscatter_mu.shape[2]
+    centres = -1.0 + (np.arange(n_mu) + 0.5) * 2.0 / n_mu
+    p0 = nuscatter[0]
+    hs = nuscatter_mu.sum(axis=2)
+    row = np.clip(p0, 0.0, None).sum(axis=1, keepdims=True)
+    big = p0 > 1.0e-4 * np.where(row > 0.0, row, np.inf)
+    out = {"entries": int(big.sum()), "p0_max_rel_diff": 0.0, "mu_bar_max_abs_diff": 0.0}
+    if big.any():
+        out["p0_max_rel_diff"] = float(np.max(np.abs(hs[big] / p0[big] - 1.0)))
+        if nuscatter.shape[0] > 1:
+            mu_h = (nuscatter_mu @ centres)[big] / hs[big]
+            mu_l = nuscatter[1][big] / p0[big]
+            out["mu_bar_max_abs_diff"] = float(np.max(np.abs(mu_h - mu_l)))
+    return out
 
 
 def drho_pcm(k_from: float, k_to: float) -> float:
@@ -289,6 +336,22 @@ def read_statepoint(sp_path: Path):
         idx = {s: sc.index(s) for s in ("flux", "total", "absorption", "nu-fission")}
         nm, _ = _tally_arrays(t_nusc)
         cm, _ = _tally_arrays(t_chi)
+        try:
+            t_mu = sp.get_tally(name=TALLY_NUSCATTER_MU)
+        except LookupError:
+            t_mu = None
+        mu_arr = None
+        if t_mu is not None:
+            kinds_m = [type(f).__name__ for f in t_mu.filters]
+            if kinds_m != ["MaterialFilter", "EnergyFilter", "EnergyoutFilter", "MuFilter"]:
+                raise RuntimeError(f"unexpected {TALLY_NUSCATTER_MU} filter order: {kinds_m}")
+            mu_edges = np.asarray(t_mu.filters[3].values, dtype=float)
+            n_mu = mu_edges.size - 1
+            if not np.allclose(mu_edges, np.linspace(-1.0, 1.0, n_mu + 1), atol=1e-12):
+                raise RuntimeError(f"{TALLY_NUSCATTER_MU}: mu bins must be equal-width on [-1, 1] "
+                                   "(OpenMC MG histogram format)")
+            mm, _ = _tally_arrays(t_mu)
+            mu_arr = mm.reshape(n_mat, ng, ng, n_mu, -1)[..., 0]  # [m, e_in, e_out, mu]
 
         rm = rm.reshape(n_mat, ng, len(sc))
         rs = rs.reshape(n_mat, ng, len(sc))
@@ -307,6 +370,8 @@ def read_statepoint(sp_path: Path):
             # [l, g_in, g_out] in MG order
             "nuscatter": np.transpose(nm[i][rev][:, rev, :], (2, 0, 1)).copy(),
             "chi": cm[i, rev].copy(),
+            # [g_in, g_out, mu] in MG order (mu bins stay ascending)
+            "nuscatter_mu": mu_arr[i][rev][:, rev, :].copy() if mu_arr is not None else None,
         }
     return data, edges, k_ce
 
@@ -326,7 +391,41 @@ def read_deck_materials(deck: Path) -> list[dict]:
     return mats
 
 
-def build_library(cond: dict, mats: list[dict], edges: np.ndarray, order: int, path: Path) -> dict:
+def transport_corrected_p0(c: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, float]:
+    """Isotropic P0 data with the out-scatter transport correction Atome's `--sn-scatter p0` uses:
+    sigma_tr = sigma_t - s1_out and the P0 nu-scatter diagonal reduced by the same s1_out.
+
+    Where s1_out exceeds the diagonal the correction is capped at the diagonal (OpenMC needs
+    non-negative entries; Atome would keep a negative diagonal). Returns
+    (sigma_tr, P0 scatter matrix [g_in, g_out], multiplicity [g_in, g_out], capped groups, P0 weight capped).
+    """
+    ng = c["sig_t"].size
+    idx = np.arange(ng)
+    p0_nu = c["scatter"][:, :, 0] * c["multiplicity"]  # back to nu-scatter rows
+    s1o = c["s1_out"]
+    s1o_eff = np.clip(np.minimum(s1o, p0_nu[idx, idx]), 0.0, None)
+    capped = s1o_eff < s1o - 1.0e-14 * np.maximum(c["sig_t"], 1.0e-30)
+    w_cap = float(p0_nu[capped].sum() / p0_nu.sum()) if p0_nu.sum() > 0.0 else 0.0
+    sig_tr = c["sig_t"] - s1o_eff
+    p0_nu = p0_nu.copy()
+    p0_nu[idx, idx] -= s1o_eff
+    sig_s_tr = np.maximum(sig_tr - c["sig_a"], 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        m = np.where(sig_s_tr > 0.0, p0_nu.sum(axis=1) / sig_s_tr, 1.0)
+    m = np.where(np.isfinite(m) & (m > 0.0), m, 1.0)
+    return sig_tr, p0_nu / m[:, None], np.repeat(m[:, None], ng, axis=1), int(capped.sum()), w_cap
+
+
+def build_library(
+    cond: dict, mats: list[dict], edges: np.ndarray, order: int, path: Path, tc: bool = False,
+    fixup: bool = True,
+    part: str = "all",
+    histogram: bool = False,
+) -> dict:
+    """MGXS library of every deck material (+ the near-void material).
+
+    histogram=True writes the tallied mu histograms (scatter_format 'histogram', `order` = number
+    of bins); otherwise Legendre moments up to `order` (tc: transport-corrected P0)."""
     import openmc
     import openmc.mgxs
 
@@ -337,13 +436,32 @@ def build_library(cond: dict, mats: list[dict], edges: np.ndarray, order: int, p
         c = cond[m["id"]]
         name = f"m{m['id']}_{m['name']}"
         temp = m["temperature"]
-        moments, n_fix, w_fix = fix_legendre_moments(c["scatter"][:, :, : order + 1])
+        if histogram:
+            moments, n_fix, w_fix = c["scatter_mu"], 0, 0.0
+            sig_t_lib, mult_lib = c["sig_t"], c["multiplicity"]
+        elif tc:
+            sig_t_lib, p0_tc, mult_lib, n_fix, w_fix = transport_corrected_p0(c)
+            moments = p0_tc[:, :, None]
+        elif fixup:
+            sc = c["scatter"][:, :, : order + 1].copy()
+            if part != "all":
+                eye = np.eye(sc.shape[0], dtype=bool)
+                keep = eye if part == "diag" else ~eye
+                sc[:, :, 1:] *= keep[:, :, None]
+            moments, n_fix, w_fix = fix_legendre_moments(sc)
+            sig_t_lib, mult_lib = c["sig_t"], c["multiplicity"]
+        else:
+            # Raw moments: OpenMC's Legendre->tabular conversion clamps f(mu) < 0 to 0 itself.
+            moments, n_fix, w_fix = c["scatter"][:, :, : order + 1], 0, 0.0
+            sig_t_lib, mult_lib = c["sig_t"], c["multiplicity"]
         xs = openmc.XSdata(name, groups, temperatures=[temp], representation="isotropic")
+        if histogram:
+            xs.scatter_format = "histogram"
         xs.order = order
-        xs.set_total(c["sig_t"], temperature=temp)
+        xs.set_total(sig_t_lib, temperature=temp)
         xs.set_absorption(c["sig_a"], temperature=temp)
         xs.set_scatter_matrix(moments, temperature=temp)
-        xs.set_multiplicity_matrix(c["multiplicity"], temperature=temp)
+        xs.set_multiplicity_matrix(mult_lib, temperature=temp)
         if c["fissionable"]:
             xs.set_nu_fission(c["nu_fission"], temperature=temp)
             xs.set_chi(c["chi"], temperature=temp)
@@ -359,11 +477,17 @@ def build_library(cond: dict, mats: list[dict], edges: np.ndarray, order: int, p
         }
     ng = edges.size - 1
     vx = openmc.XSdata(VOID_XS_NAME, groups, temperatures=[VOID_T], representation="isotropic")
+    if histogram:
+        vx.scatter_format = "histogram"
     vx.order = order
     vx.set_total(np.full(ng, 2.0 * VOID_SIGMA), temperature=VOID_T)
     vx.set_absorption(np.full(ng, VOID_SIGMA), temperature=VOID_T)
-    sm = np.zeros((ng, ng, order + 1))
-    sm[np.arange(ng), np.arange(ng), 0] = VOID_SIGMA
+    if histogram:
+        sm = np.zeros((ng, ng, order))
+        sm[np.arange(ng), np.arange(ng), :] = VOID_SIGMA / order
+    else:
+        sm = np.zeros((ng, ng, order + 1))
+        sm[np.arange(ng), np.arange(ng), 0] = VOID_SIGMA
     vx.set_scatter_matrix(sm, temperature=VOID_T)
     lib.add_xsdata(vx)
     lib.export_to_hdf5(str(path))
@@ -440,7 +564,10 @@ def main() -> int:
     ap.add_argument("--deck", type=Path, required=True, help="hom deck dir (geometry/materials/settings.xml)")
     ap.add_argument("--statepoint", type=Path, help="CE statepoint (default: newest in --deck)")
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--orders", default="3", help="comma list of Legendre orders, e.g. 3,1")
+    ap.add_argument("--orders", default="3",
+                    help="comma list of Legendre orders, e.g. 3,1; '0tc' = isotropic with the out-scatter "
+                         "transport correction (same data as Atome --sn-scatter p0); '<l>d' / '<l>o' = "
+                         "only within-group / cross-group l >= 1 moments (Atome --aniso-part diag/offdiag)")
     ap.add_argument("--particles", type=int, default=100_000)
     ap.add_argument("--batches", type=int, default=350)
     ap.add_argument("--inactive", type=int, default=150)
@@ -449,6 +576,8 @@ def main() -> int:
     ap.add_argument("--max-rel-std", type=float, default=0.25, help="flux rel. std above which a group falls back")
     ap.add_argument("--dry-run", action="store_true", help="build library + XML only")
     ap.add_argument("--force", action="store_true", help="continue even if the self-check fails")
+    ap.add_argument("--no-legendre-fixup", action="store_true",
+                    help="write raw Legendre moments (OpenMC's tabular conversion clamps negative f(mu))")
     args = ap.parse_args()
 
     deck = args.deck
@@ -470,7 +599,7 @@ def main() -> int:
             continue
         cond[m["id"]] = condense_material(
             d["flux"], d["flux_std"], d["total"], d["absorption"], d["nu_fission"],
-            d["nuscatter"], d["chi"], args.max_rel_std,
+            d["nuscatter"], d["chi"], args.max_rel_std, d["nuscatter_mu"],
         )
     # Materials with no flux in this preset (absent from the geometry or never reached):
     # copy a non-fissile structural material so the library is complete.
@@ -502,59 +631,106 @@ def main() -> int:
             if not args.force:
                 return 3
 
+    # The mu-binned and Legendre nu-scatter tallies score the same analog events: their P0 must
+    # agree to round-off and their mean cosines to the bin-centre quadrature error.
+    hist_check = {}
+    for m in mats:
+        d = data.get(m["id"])
+        if d is None or d["nuscatter_mu"] is None or d["flux"].sum() <= 0.0:
+            continue
+        hist_check[m["name"]] = histogram_vs_legendre(d["nuscatter"], d["nuscatter_mu"])
+    if hist_check:
+        w_p0 = max(v["p0_max_rel_diff"] for v in hist_check.values())
+        w_mu = max(v["mu_bar_max_abs_diff"] for v in hist_check.values())
+        print(f"[mg-ref] mu-histogram vs Legendre tally: P0 max rel diff {w_p0:.1e}, "
+              f"mu_bar max abs diff {w_mu:.4f} (bin-centre quadrature, "
+              f"{next(iter(data.values()))['nuscatter_mu'].shape[2]} bins)")
+        if w_p0 > 1.0e-6:
+            print("[mg-ref] ERROR: mu-binned and Legendre nu-scatter tallies disagree", file=sys.stderr)
+            if not args.force:
+                return 3
+
     summary = {
         "statepoint": str(sp_path),
         "k_ce": k_ce,
         "groups": int(edges.size - 1),
         "self_check": check,
+        "histogram_check": hist_check,
         "runs": {},
     }
     n_l_tallied = next(iter(cond.values()))["scatter"].shape[2]
-    for order in [int(o) for o in args.orders.split(",") if o.strip()]:
-        if not 0 <= order < n_l_tallied:
-            print(f"error: order {order} not available (tallied up to P{n_l_tallied - 1})", file=sys.stderr)
+    has_mu = all(c.get("scatter_mu") is not None for c in cond.values())
+    for tok in [o.strip() for o in args.orders.split(",") if o.strip()]:
+        if tok == "h":
+            if not has_mu:
+                print(f"error: order 'h' needs the '{TALLY_NUSCATTER_MU}' tally (re-emit the deck "
+                      "with emit-openmc-core and rerun OpenMC CE)", file=sys.stderr)
+                return 2
+            tag = "hist"
+            lib_path = args.out / f"mgxs_{tag}.h5"
+            n_mu = next(iter(cond.values()))["scatter_mu"].shape[2]
+            report = build_library(cond, mats, edges, n_mu, lib_path, histogram=True)
+            print(f"[mg-ref] {tag}: library {lib_path} ({n_mu} equal mu bins)")
+            entry = run_and_report(deck, args, tag, lib_path, mats, edges, report, data, cond, k_ce)
+            summary["runs"][tag] = entry
+            continue
+        tc = tok.endswith("tc")
+        part = {"d": "diag", "o": "offdiag"}.get(tok[-1], "all") if not tc else "all"
+        num = tok[:-2] if tc else (tok[:-1] if part != "all" else tok)
+        order = int(num)
+        if not 0 <= order < n_l_tallied or (tc and order != 0) or (part != "all" and order == 0):
+            print(f"error: order '{tok}' not available (P0..P{n_l_tallied - 1}, 0tc, or <l>d / <l>o)",
+                  file=sys.stderr)
             return 2
-        tag = f"p{order}"
+        tag = f"p{order}tc" if tc else f"p{order}" + {"all": "", "diag": "d", "offdiag": "o"}[part]
         lib_path = args.out / f"mgxs_{tag}.h5"
-        report = build_library(cond, mats, edges, order, lib_path)
+        report = build_library(cond, mats, edges, order, lib_path, tc=tc,
+                               fixup=not args.no_legendre_fixup, part=part)
         print(f"[mg-ref] {tag}: library {lib_path}")
         for name, r in report.items():
             if r["fallback_groups"] or r["legendre_fixups"] or r["copied_from"]:
                 print(f"    {name:14s} fallback groups {r['fallback_groups']} "
-                      f"(flux frac {r['fallback_flux_frac']:.2e}), Legendre fixups {r['legendre_fixups']} "
+                      f"(flux frac {r['fallback_flux_frac']:.2e}), "
+                      f"{'TC-capped groups' if tc else 'Legendre fixups'} {r['legendre_fixups']} "
                       f"(P0 weight {r['legendre_fixup_p0_weight_frac']:.2e})"
                       + (f", copied from {r['copied_from']}" if r["copied_from"] else ""))
-        res = run_mg(deck, args.out / tag, lib_path, mats, edges, args)
-        entry = {"library": str(lib_path), "materials": report}
-        if not args.dry_run:
-            k_mg, flux_mg = read_mg_result(res, mats)
-            d = drho_pcm(k_ce[0], k_mg[0])
-            sig = 1.0e5 * math.hypot(k_ce[1] / k_ce[0] ** 2, k_mg[1] / k_mg[0] ** 2)
-            entry.update({"statepoint": str(res), "k_mg": k_mg, "drho_condensation_pcm": d,
-                          "drho_condensation_sigma_pcm": sig})
-            # Region spectra: MG vs CE flux shape (each normalised to its own total).
-            spec = {}
-            for m in mats:
-                if m["id"] not in data or cond[m["id"]].get("copied_from"):
-                    continue
-                f_ce = data[m["id"]]["flux"]
-                f_mg = flux_mg[m["id"]]
-                if f_ce.sum() > 0.0 and f_mg.sum() > 0.0:
-                    r = (f_mg / f_mg.sum()) / np.where(f_ce > 0.0, f_ce / f_ce.sum(), np.nan)
-                    spec[m["name"]] = {
-                        "region_flux_ratio_mg_over_ce": float(f_mg.sum() / f_ce.sum()),
-                        "shape_ratio_groups_0_12": [round(float(x), 4) for x in r[:13]],
-                    }
-            entry["spectra"] = spec
-            print(f"[mg-ref] {tag}: k_MG = {k_mg[0]:.6f} +/- {k_mg[1] * 1e5:.1f} pcm | "
-                  f"k_CE = {k_ce[0]:.6f} +/- {k_ce[1] * 1e5:.1f} pcm | "
-                  f"condensation drho = {d:+.1f} +/- {sig:.1f} pcm")
-        summary["runs"][tag] = entry
+        summary["runs"][tag] = run_and_report(deck, args, tag, lib_path, mats, edges, report, data, cond, k_ce)
 
     out_json = args.out / "mg_summary.json"
     out_json.write_text(json.dumps(summary, indent=2, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)))
     print(f"[mg-ref] summary -> {out_json}")
     return 0
+
+
+def run_and_report(deck, args, tag, lib_path, mats, edges, report, data, cond, k_ce) -> dict:
+    """Run one MG library and compare k and region spectra with the CE run."""
+    res = run_mg(deck, args.out / tag, lib_path, mats, edges, args)
+    entry = {"library": str(lib_path), "materials": report}
+    if args.dry_run:
+        return entry
+    k_mg, flux_mg = read_mg_result(res, mats)
+    d = drho_pcm(k_ce[0], k_mg[0])
+    sig = 1.0e5 * math.hypot(k_ce[1] / k_ce[0] ** 2, k_mg[1] / k_mg[0] ** 2)
+    entry.update({"statepoint": str(res), "k_mg": k_mg, "drho_condensation_pcm": d,
+                  "drho_condensation_sigma_pcm": sig})
+    # Region spectra: MG vs CE flux shape (each normalised to its own total).
+    spec = {}
+    for m in mats:
+        if m["id"] not in data or cond[m["id"]].get("copied_from"):
+            continue
+        f_ce = data[m["id"]]["flux"]
+        f_mg = flux_mg[m["id"]]
+        if f_ce.sum() > 0.0 and f_mg.sum() > 0.0:
+            r = (f_mg / f_mg.sum()) / np.where(f_ce > 0.0, f_ce / f_ce.sum(), np.nan)
+            spec[m["name"]] = {
+                "region_flux_ratio_mg_over_ce": float(f_mg.sum() / f_ce.sum()),
+                "shape_ratio_groups_0_12": [round(float(x), 4) for x in r[:13]],
+            }
+    entry["spectra"] = spec
+    print(f"[mg-ref] {tag}: k_MG = {k_mg[0]:.6f} +/- {k_mg[1] * 1e5:.1f} pcm | "
+          f"k_CE = {k_ce[0]:.6f} +/- {k_ce[1] * 1e5:.1f} pcm | "
+          f"condensation drho = {d:+.1f} +/- {sig:.1f} pcm")
+    return entry
 
 
 if __name__ == "__main__":

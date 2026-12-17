@@ -49,6 +49,7 @@ type build_config =
   ; flux_spectrum : float array option
   ; current_spectrum : float array option
   ; auto_slowing_down : bool
+  ; channel_streaming_limit : bool
   ; slowing_down_temp_k : float
   ; bell_factor : float
   ; mean_chord_cm : float array
@@ -1105,6 +1106,7 @@ let build_bundle ?(log = Atome_log.noop) ~(out_dir : string) (cfg : build_config
                                   Collapse.collapse_bundle_multiregion
                                     ~log
                                     ~validate:false
+                                    ~channel_streaming:cfg.channel_streaming_limit
                                     ~target_bounds_ev:tgt
                                     ~default_temp_k:cfg.slowing_down_temp_k
                                     raw_bundle
@@ -1379,6 +1381,13 @@ let load_build_config_json ?(log = Atome_log.noop) path
       | `Null -> false
       | v -> U.to_bool v
     in
+    (* Rational streaming limit on the current spectrum of single-assembly channels
+       (Collapse.spx_channel_chord_cm); [false] restores the plain B1 [J = D phi]. *)
+    let channel_streaming_limit =
+      match U.member "channel_streaming_limit" j with
+      | `Null -> true
+      | v -> U.to_bool v
+    in
     let slowing_down_temp_k =
       match U.member "slowing_down_temp_k" j with
       | `Null -> 900.0
@@ -1414,6 +1423,7 @@ let load_build_config_json ?(log = Atome_log.noop) path
       ; flux_spectrum
       ; current_spectrum
       ; auto_slowing_down
+      ; channel_streaming_limit
       ; slowing_down_temp_k
       ; bell_factor
       ; mean_chord_cm

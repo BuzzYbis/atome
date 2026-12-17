@@ -45,6 +45,8 @@ type build_config =
   ; flux_spectrum : float array option
   ; current_spectrum : float array option
   ; auto_slowing_down : bool
+  ; channel_streaming_limit : bool
+  (** cap the current spectrum of single-assembly channels by their chord (default true) *)
   ; slowing_down_temp_k : float
   ; bell_factor : float
   ; mean_chord_cm : float array

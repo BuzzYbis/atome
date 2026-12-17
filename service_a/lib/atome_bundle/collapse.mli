@@ -89,6 +89,7 @@ type region_spectrum_data =
     incident-energy [chi_matrix] fission source. *)
 val solve_multiregion_slowing_down_spectra
   :  ?log:Atome_log.t
+  -> ?channel_streaming:bool
   -> ?default_temp_k:float
   -> ?region_mixtures:(string * float * (int * float) list) list
   -> bundle
@@ -110,6 +111,7 @@ val collapse_bundle
 val collapse_bundle_multiregion
   :  ?log:Atome_log.t
   -> ?validate:bool
+  -> ?channel_streaming:bool
   -> target_bounds_ev:Units.ev Units.qty array
   -> ?default_temp_k:float
   -> ?region_mixtures:(string * float * (int * float) list) list
