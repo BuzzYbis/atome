@@ -1,3 +1,4 @@
 (library
  (name atome_units)
- (public_name atome_service_a.units))
+ (public_name atome_service_a.units)
+ (libraries atome_error))

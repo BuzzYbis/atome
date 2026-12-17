@@ -1,8 +1,100 @@
-let emit_and_report out_dir label bundle =
+open Import
+
+(* - CLI Logging Configuration & Helpers ------------------------------------ *)
+
+let apply_env_spec ~level ~format spec =
+  let tokens =
+    spec
+    |> String.split_on_char ','
+    |> List.concat_map (String.split_on_char ':')
+    |> List.map String.trim
+    |> List.filter (fun s -> String.length s > 0)
+  in
+  let rec loop lvl fmt = function
+    | [] -> Ok (lvl, fmt)
+    | tok :: rest ->
+      (match String.index_opt tok '=' with
+       | Some eq ->
+         let k = String.lowercase_ascii (String.trim (String.sub tok 0 eq)) in
+         let v = String.trim (String.sub tok (eq + 1) (String.length tok - eq - 1)) in
+         (match k with
+          | "level" ->
+            (match Atome_log.level_of_string v with
+             | Some l -> loop l fmt rest
+             | None -> Error ("invalid ATOME_LOG level: " ^ v))
+          | "format" ->
+            (match Atome_log.format_of_string v with
+             | Some f -> loop lvl f rest
+             | None -> Error ("invalid ATOME_LOG format: " ^ v))
+          | _ -> Error ("unknown ATOME_LOG key: " ^ k))
+       | None ->
+         (match Atome_log.level_of_string tok with
+          | Some l -> loop l fmt rest
+          | None ->
+            (match Atome_log.format_of_string tok with
+             | Some f -> loop lvl f rest
+             | None -> Error ("invalid ATOME_LOG token: " ^ tok))))
+  in
+  loop level format tokens
+;;
+
+let parse_log_options ?(env = Sys.getenv_opt "ATOME_LOG") (argv : string list)
+  : (Atome_log.level * Atome_log.format * string list, string) result
+  =
+  let init =
+    match env with
+    | None -> Ok (Atome_log.Info, Atome_log.Text)
+    | Some s -> apply_env_spec ~level:Atome_log.Info ~format:Atome_log.Text s
+  in
+  match init with
+  | Error _ as e -> e
+  | Ok (init_lvl, init_fmt) ->
+    let starts_with ~prefix s =
+      let lp = String.length prefix in
+      String.length s >= lp && String.sub s 0 lp = prefix
+    in
+    let rec loop lvl fmt acc = function
+      | [] -> Ok (lvl, fmt, List.rev acc)
+      | "--log-level" :: v :: rest ->
+        (match Atome_log.level_of_string v with
+         | Some l -> loop l fmt acc rest
+         | None -> Error ("invalid --log-level: " ^ v))
+      | [ "--log-level" ] -> Error "missing value for --log-level"
+      | "--log-format" :: v :: rest ->
+        (match Atome_log.format_of_string v with
+         | Some f -> loop lvl f acc rest
+         | None -> Error ("invalid --log-format: " ^ v))
+      | [ "--log-format" ] -> Error "missing value for --log-format"
+      | arg :: rest when starts_with ~prefix:"--log-level=" arg ->
+        let v = String.sub arg 12 (String.length arg - 12) in
+        (match Atome_log.level_of_string v with
+         | Some l -> loop l fmt acc rest
+         | None -> Error ("invalid --log-level: " ^ v))
+      | arg :: rest when starts_with ~prefix:"--log-format=" arg ->
+        let v = String.sub arg 13 (String.length arg - 13) in
+        (match Atome_log.format_of_string v with
+         | Some f -> loop lvl f acc rest
+         | None -> Error ("invalid --log-format: " ^ v))
+      | arg :: rest -> loop lvl fmt (arg :: acc) rest
+    in
+    (match argv with
+     | [] -> Ok (init_lvl, init_fmt, [])
+     | prog :: rest ->
+       (match loop init_lvl init_fmt [] rest with
+        | Error _ as e -> e
+        | Ok (lvl, fmt, args) -> Ok (lvl, fmt, prog :: args)))
+;;
+
+let emit_and_report ~log out_dir label bundle =
   match Writer.write_bundle ~out_dir bundle with
   | Ok sha -> Printf.printf "wrote %s bundle to %s (bundle_sha256=%s)\n" label out_dir sha
-  | Error msg ->
-    Printf.eprintf "bundle error (%s): %s\n" label msg;
+  | Error err ->
+    [%log.t.error
+      log
+        "bundle emission failed"
+        (label : string)
+        (out_dir : string)
+        ~error:(Atome_error.Writer.to_string err : string)];
     exit 1
 ;;
 
@@ -16,10 +108,15 @@ let parse_csv_floats s =
   |> Array.of_list
 ;;
 
+(** Default 7 temperatures [K] used by [njoy-errorr-deck]. *)
 let jeff33_temp_grid_k = [| 293.6; 600.0; 900.0; 1200.0; 1500.0; 1800.0; 2500.0 |]
+
+(** Default 8 background dilutions [barn] used by [njoy-errorr-deck]. *)
 let jeff33_sigma0_grid_b = [| 1.0e10; 1.0e4; 1.0e3; 3.0e2; 1.0e2; 3.0e1; 1.0e1; 1.0 |]
 
-let emit_errorr_deck za_s mat_s out_file mfcovs_s =
+(* - Subcommand Handlers & Main Dispatch ------------------------------------ *)
+
+let emit_errorr_deck ~log za_s mat_s out_file mfcovs_s =
   let mfcovs =
     String.split_on_char ',' mfcovs_s
     |> List.map (fun s -> int_of_string_opt (String.trim s))
@@ -36,8 +133,13 @@ let emit_errorr_deck za_s mat_s out_file mfcovs_s =
          ~energy_bounds_ev:Synthetic.ecco33_bounds_ev
          ~mfcovs:(List.filter_map Fun.id mfcovs)
      with
-     | Error msg ->
-       Printf.eprintf "errorr deck error: %s\n" msg;
+     | Error err ->
+       [%log.t.error
+         log
+           "ERRORR deck generation failed"
+           (za : int)
+           (mat : int)
+           ~error:(Atome_error.External_decks.to_string err : string)];
        exit 2
      | Ok deck ->
        Writer.write_file_string out_file deck;
@@ -52,10 +154,14 @@ let emit_errorr_deck za_s mat_s out_file mfcovs_s =
 ;;
 
 (** Summary of one NJOY ERRORR output tape (what [build-from-endf] will read from it). *)
-let inspect_errorr path =
+let inspect_errorr ~log path =
   match Atome_endf.Errorr.parse_file path with
-  | Error msg ->
-    Printf.eprintf "errorr tape error (%s): %s\n" path msg;
+  | Error err ->
+    [%log.t.error
+      log
+        "ERRORR tape parse failed"
+        (path : string)
+        ~error:(Atome_error.Errorr.to_string err : string)];
     exit 1
   | Ok t ->
     let g = t.num_groups in
@@ -75,53 +181,118 @@ let inspect_errorr path =
       (if Option.is_some t.chi then "; MF5/MT18 chi" else "");
     List.iter
       (fun (b : Atome_endf.Errorr.cov_block) ->
-        let diag_max = ref 0.0 in
-        let abs_max = ref 0.0 in
-        Array.iteri
-          (fun k v ->
-            abs_max := Float.max !abs_max (Float.abs v);
-            if b.mt = b.mt1 && k / g = k mod g then diag_max := Float.max !diag_max v)
-          b.matrix;
+        let mutable diag_max = 0.0 in
+        let mutable abs_max = 0.0 in
+        for k = 0 to Array.length b.matrix - 1 do
+          let v = b.matrix.(k) in
+          abs_max <- Float.max abs_max (Float.abs v);
+          if b.mt = b.mt1 && k / g = k mod g then diag_max <- Float.max diag_max v
+        done;
         if b.mt = b.mt1
         then
           Printf.printf
             "  block MT %d x MT %d: max |cov| %.4g, max rel. std. dev. %.4g\n"
             b.mt
             b.mt1
-            !abs_max
-            (Float.sqrt !diag_max)
-        else Printf.printf "  block MT %d x MT %d: max |cov| %.4g\n" b.mt b.mt1 !abs_max)
+            abs_max
+            (Float.sqrt diag_max)
+        else Printf.printf "  block MT %d x MT %d: max |cov| %.4g\n" b.mt b.mt1 abs_max)
       t.blocks;
     if t.other_material_blocks > 0
     then
       Printf.printf
         "  %d other-material partner block(s) ignored\n"
         t.other_material_blocks;
-    List.iter (fun w -> Printf.printf "  warning: %s\n" w) t.warnings
+    List.iter
+      (fun w -> Printf.printf "  warning: %s\n" (Atome_endf.Errorr.warning_to_string w))
+      t.warnings
+;;
+
+let run_sph_vw ~log ?norm_region ref_h5 tally_id_s hom_h5 regs_csv n_groups_s out_json =
+  match int_of_string_opt tally_id_s, int_of_string_opt n_groups_s with
+  | Some tally_id, Some n_groups ->
+    let region_ids = parse_csv_strings regs_csv in
+    (match
+       Sph.sph_vw_from_openmc_statepoint
+         ~ref_h5_path:ref_h5
+         ~tally_id
+         ?norm_region
+         ~hom_h5_path:hom_h5
+         ~region_ids
+         ~n_groups
+         ()
+     with
+     | Error err ->
+       [%log.t.error
+         log "sph-vw computation failed" ~error:(Atome_error.Sph.to_string err : string)];
+       exit 1
+     | Ok tbl ->
+       (match Sph.write_sph_json ~path:out_json tbl with
+        | Error err ->
+          [%log.t.error
+            log
+              "sph-vw write failed"
+              (out_json : string)
+              ~error:(Atome_error.Sph.to_string err : string)];
+          exit 1
+        | Ok () ->
+          (match norm_region with
+           | Some reg ->
+             Printf.printf
+               "wrote driver-normalized (%s) volume-weighted SPH factors to %s\n"
+               reg
+               out_json
+           | None -> Printf.printf "wrote volume-weighted SPH factors to %s\n" out_json)))
+  | _ ->
+    Printf.eprintf
+      "usage: atome_service_a sph-vw-from-openmc <ref.h5> <tally_id> <hom.h5> \
+       <reg1,reg2> <G> <out.json> [--norm-region <reg>]\n";
+    exit 2
 ;;
 
 let run () =
-  match Array.to_list Sys.argv with
+  let min_level, format, args =
+    match parse_log_options (Array.to_list Sys.argv) with
+    | Ok v -> v
+    | Error msg ->
+      Printf.eprintf "log option error: %s\n" msg;
+      exit 2
+  in
+  let sink =
+    match min_level with
+    | Atome_log.Off -> Atome_log.Sink.null
+    | _ -> Atome_log.Sink.stderr ~format ()
+  in
+  let log = Atome_log.create ~min_level ~sink () in
+  match args with
   | [ _; "version" ] -> Printf.printf "atome_service_a %s\n" Atome_endf.version
   | [ _; "emit-synthetic-2g"; out_dir ] ->
-    emit_and_report out_dir "synthetic-2g" (Synthetic.make_two_group_analytic ())
+    emit_and_report ~log out_dir "synthetic-2g" (Synthetic.make_two_group_analytic ())
   | [ _; "emit-synthetic-ecco33"; out_dir ] ->
-    emit_and_report out_dir "synthetic-ecco33" (Synthetic.make_ecco33_smoke ())
+    emit_and_report ~log out_dir "synthetic-ecco33" (Synthetic.make_ecco33_smoke ())
   | [ _; "emit-synthetic-b10"; out_dir ] ->
-    emit_and_report out_dir "synthetic-b10" (Synthetic.make_b10_absorber_test ())
+    emit_and_report ~log out_dir "synthetic-b10" (Synthetic.make_b10_absorber_test ())
   | [ _; "emit-synthetic-spx-v15"; out_dir ] ->
-    emit_and_report out_dir "synthetic-spx-v15" (Synthetic.make_spx_v15_ecco33 ())
+    emit_and_report ~log out_dir "synthetic-spx-v15" (Synthetic.make_spx_v15_ecco33 ())
   | [ _; "build-from-endf"; config_json; out_dir ] ->
-    (match Pipeline.load_build_config_json config_json with
-     | Error msg ->
-       Printf.eprintf "config error: %s\n" msg;
+    (match Pipeline.load_build_config_json ~log config_json with
+     | Error err ->
+       [%log.t.error
+         log
+           "config load failed"
+           (config_json : string)
+           ~error:(Atome_error.App.to_string err : string)];
        exit 1
      | Ok cfg ->
-       (match Pipeline.build_bundle ~out_dir cfg with
+       (match Pipeline.build_bundle ~log ~out_dir cfg with
         | Ok sha ->
           Printf.printf "built NuclearDataBundle at %s (bundle_sha256=%s)\n" out_dir sha
-        | Error msg ->
-          Printf.eprintf "pipeline error: %s\n" msg;
+        | Error err ->
+          [%log.t.error
+            log
+              "pipeline build failed"
+              (out_dir : string)
+              ~error:(Atome_error.App.to_string err : string)];
           exit 1))
   | [ _
     ; "sph-from-openmc"
@@ -148,13 +319,18 @@ let run () =
             ~n_groups
             ()
         with
-        | Error msg ->
-          Printf.eprintf "sph error: %s\n" msg;
+        | Error err ->
+          [%log.t.error
+            log "sph computation failed" ~error:(Atome_error.Sph.to_string err : string)];
           exit 1
         | Ok tbl ->
           (match Sph.write_sph_json ~path:out_json tbl with
-           | Error msg ->
-             Printf.eprintf "sph write error: %s\n" msg;
+           | Error err ->
+             [%log.t.error
+               log
+                 "sph write failed"
+                 (out_json : string)
+                 ~error:(Atome_error.Sph.to_string err : string)];
              exit 1
            | Ok () -> Printf.printf "wrote SPH factors to %s\n" out_json))
      | _ ->
@@ -170,33 +346,7 @@ let run () =
     ; regs_csv
     ; n_groups_s
     ; out_json
-    ] ->
-    (match int_of_string_opt tally_id_s, int_of_string_opt n_groups_s with
-     | Some tally_id, Some n_groups ->
-       let region_ids = parse_csv_strings regs_csv in
-       (match
-          Sph.sph_vw_from_openmc_statepoint
-            ~ref_h5_path:ref_h5
-            ~tally_id
-            ~hom_h5_path:hom_h5
-            ~region_ids
-            ~n_groups
-            ()
-        with
-        | Error msg ->
-          Printf.eprintf "sph-vw error: %s\n" msg;
-          exit 1
-        | Ok tbl ->
-          (match Sph.write_sph_json ~path:out_json tbl with
-           | Error msg ->
-             Printf.eprintf "sph-vw write error: %s\n" msg;
-             exit 1
-           | Ok () -> Printf.printf "wrote volume-weighted SPH factors to %s\n" out_json))
-     | _ ->
-       Printf.eprintf
-         "usage: atome_service_a sph-vw-from-openmc <ref.h5> <tally_id> <hom.h5> \
-          <reg1,reg2> <G> <out.json> [--norm-region <reg>]\n";
-       exit 2)
+    ] -> run_sph_vw ~log ref_h5 tally_id_s hom_h5 regs_csv n_groups_s out_json
   | [ _
     ; "sph-vw-from-openmc"
     ; ref_h5
@@ -208,37 +358,7 @@ let run () =
     ; "--norm-region"
     ; norm_region
     ] ->
-    (match int_of_string_opt tally_id_s, int_of_string_opt n_groups_s with
-     | Some tally_id, Some n_groups ->
-       let region_ids = parse_csv_strings regs_csv in
-       (match
-          Sph.sph_vw_from_openmc_statepoint
-            ~ref_h5_path:ref_h5
-            ~tally_id
-            ~norm_region
-            ~hom_h5_path:hom_h5
-            ~region_ids
-            ~n_groups
-            ()
-        with
-        | Error msg ->
-          Printf.eprintf "sph-vw error: %s\n" msg;
-          exit 1
-        | Ok tbl ->
-          (match Sph.write_sph_json ~path:out_json tbl with
-           | Error msg ->
-             Printf.eprintf "sph-vw write error: %s\n" msg;
-             exit 1
-           | Ok () ->
-             Printf.printf
-               "wrote driver-normalized (%s) volume-weighted SPH factors to %s\n"
-               norm_region
-               out_json))
-     | _ ->
-       Printf.eprintf
-         "usage: atome_service_a sph-vw-from-openmc <ref.h5> <tally_id> <hom.h5> \
-          <reg1,reg2> <G> <out.json> [--norm-region <reg>]\n";
-       exit 2)
+    run_sph_vw ~log ~norm_region ref_h5 tally_id_s hom_h5 regs_csv n_groups_s out_json
   | [ _; "emit-njoy-deck"; za_s; mat_s; out_file ] ->
     (match int_of_string_opt za_s, int_of_string_opt mat_s with
      | Some za, Some mat ->
@@ -274,10 +394,10 @@ let run () =
          "usage: atome_service_a emit-njoy-ecco1968-deck <za> <mat> <out_file>\n";
        exit 2)
   | [ _; "emit-njoy-errorr-deck"; za_s; mat_s; out_file ] ->
-    emit_errorr_deck za_s mat_s out_file "33,31,35"
+    emit_errorr_deck ~log za_s mat_s out_file "33,31,35"
   | [ _; "emit-njoy-errorr-deck"; za_s; mat_s; out_file; mfcovs_s ] ->
-    emit_errorr_deck za_s mat_s out_file mfcovs_s
-  | [ _; "inspect-errorr"; path ] -> inspect_errorr path
+    emit_errorr_deck ~log za_s mat_s out_file mfcovs_s
+  | [ _; "inspect-errorr"; path ] -> inspect_errorr ~log path
   | [ _; "emit-openmc-supercell"; out_dir ] ->
     (match
        External_decks.emit_openmc_supercell_xml
@@ -285,8 +405,12 @@ let run () =
          ~energy_bounds_ev:Synthetic.ecco33_bounds_ev
      with
      | Ok () -> Printf.printf "wrote OpenMC supercell XMLs to %s\n" out_dir
-     | Error msg ->
-       Printf.eprintf "openmc xml error: %s\n" msg;
+     | Error err ->
+       [%log.t.error
+         log
+           "openmc xml emission failed"
+           (out_dir : string)
+           ~error:(Atome_error.External_decks.to_string err : string)];
        exit 1)
   | [ _; "emit-openmc-tier1-decks"; out_dir ] ->
     (match
@@ -295,8 +419,12 @@ let run () =
          ~energy_bounds_ev:Synthetic.ecco33_bounds_ev
      with
      | Ok () -> Printf.printf "wrote OpenMC Tier 1 decks to %s\n" out_dir
-     | Error msg ->
-       Printf.eprintf "openmc tier1 error: %s\n" msg;
+     | Error err ->
+       [%log.t.error
+         log
+           "openmc tier1 emission failed"
+           (out_dir : string)
+           ~error:(Atome_error.External_decks.to_string err : string)];
        exit 1)
   | [ _
     ; "pin-recon-from-openmc"
@@ -315,13 +443,21 @@ let run () =
             ~n_pins
             ()
         with
-        | Error msg ->
-          Printf.eprintf "pin-recon error: %s\n" msg;
+        | Error err ->
+          [%log.t.error
+            log
+              "pin-recon extraction failed"
+              (statepoint_h5 : string)
+              ~error:(Atome_error.Sph.to_string err : string)];
           exit 1
         | Ok ff ->
           (match Sph.write_pin_recon_json ~path:out_json [| region_id, ff |] with
-           | Error msg ->
-             Printf.eprintf "pin-recon write error: %s\n" msg;
+           | Error err ->
+             [%log.t.error
+               log
+                 "pin-recon write failed"
+                 (out_json : string)
+                 ~error:(Atome_error.Sph.to_string err : string)];
              exit 1
            | Ok () ->
              Printf.printf "wrote pin form factors (%d pins) to %s\n" n_pins out_json))
@@ -332,13 +468,15 @@ let run () =
        exit 2)
   | _ ->
     Printf.eprintf
-      "usage: atome_service_a <version | emit-synthetic-2g <dir> | emit-synthetic-ecco33 \
-       <dir> | emit-synthetic-b10 <dir> | emit-synthetic-spx-v15 <dir> | build-from-endf \
-       <cfg.json> <dir> | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> \
-       <out.json> | sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> | \
-       pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | emit-njoy-deck \
-       <za> <mat> <file> | emit-njoy-errorr-deck <za> <mat> <file> [33,31,35] | \
-       inspect-errorr <tape> | emit-openmc-supercell <dir> | emit-openmc-tier1-decks \
-       <dir>>\n";
+      "usage: atome_service_a [--log-level <debug|info|warn|error|off>] [--log-format \
+       <text|sexp>] (or ATOME_LOG=warn,sexp / ATOME_LOG=level=warn,format=sexp; flags \
+       win; default info,text on stderr) <version | emit-synthetic-2g <dir> | \
+       emit-synthetic-ecco33 <dir> | emit-synthetic-b10 <dir> | emit-synthetic-spx-v15 \
+       <dir> | build-from-endf <cfg.json> <dir> | sph-from-openmc <ref.h5> <tid> \
+       <hom.h5> <regs> <vols> <G> <out.json> | sph-vw-from-openmc <ref.h5> <tid> \
+       <hom.h5> <regs> <G> <out.json> | pin-recon-from-openmc <sp.h5> <tid> <reg> \
+       <n_pins> <out.json> | emit-njoy-deck <za> <mat> <file> | emit-njoy-errorr-deck \
+       <za> <mat> <file> [33,31,35] | inspect-errorr <tape> | emit-openmc-supercell \
+       <dir> | emit-openmc-tier1-decks <dir>>\n";
     exit 2
 ;;

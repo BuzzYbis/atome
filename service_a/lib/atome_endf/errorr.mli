@@ -19,6 +19,8 @@
     Every group index is reversed to the Atome order (group 0 = highest energy). One
     material per tape (one ERRORR run per output tape). Every value is [portable]. *)
 
+(** {1 Data Model & Parsing} *)
+
 (** Reaction code of the prompt fission spectrum (MF35/MT18) covariances. *)
 val chi_mt : int
 
@@ -31,6 +33,31 @@ type cov_block =
       covariance of [mt] in group [g] with [mt1] in group [g'] *)
   }
 
+(** Why a covariance partner block was skipped. *)
+type skip_reason =
+  | Other_material (** its MAT1 is another material *)
+  | Not_fission_spectrum (** an MF35 partner other than MT18 *)
+
+(** One skipped ERRORR block or section, located by the MAT / MF / MT of its section. *)
+type warning =
+  | Skipped_partner of
+      { mat : int
+      ; mf : int
+      ; mt : int
+      ; mat1 : int
+      ; mt1 : int
+      ; reason : skip_reason
+      }
+  | Section_skipped of
+      { mat : int
+      ; mf : int
+      ; mt : int
+      }
+
+(** One-line rendering, e.g.
+    ["MAT 9228 MF33/MT102: skipped partner MAT1=9437 MT1=18 (other material)"]. *)
+val warning_to_string : warning -> string
+
 type tape =
   { mat : int
   ; za : int
@@ -42,9 +69,9 @@ type tape =
   ; chi : float array option (** MF5/MT18 group fission spectrum [NGN] (mfcov=35) *)
   ; blocks : cov_block list (** covariance blocks in tape order *)
   ; other_material_blocks : int (** partner blocks skipped because MAT1 is another MAT *)
-  ; warnings : string list (** one line per skipped block or section *)
+  ; warnings : warning list (** skipped blocks and sections, tape order *)
   }
 
-val parse_cards : Endf_record.card array -> (tape, string) result
-val parse_string : string -> (tape, string) result
-val parse_file : string -> (tape, string) result
+val parse_cards : Endf_record.card array -> (tape, Atome_error.Errorr.t) result
+val parse_string : string -> (tape, Atome_error.Errorr.t) result
+val parse_file : string -> (tape, Atome_error.Errorr.t) result

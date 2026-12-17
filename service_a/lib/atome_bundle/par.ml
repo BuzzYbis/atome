@@ -1,3 +1,10 @@
+(** Lightweight lock-free parallel map over immutable ['a iarray] inputs, self-scheduled
+    through one shared atomic index counter (each domain claims the next item when it is
+    free). The calling domain executes [~main] first, then helps drain the remaining items
+    so one domain core is never wasted idling while awaiting workers. *)
+
+(* - Parallel Self-Scheduled Domain Map ------------------------------------- *)
+
 let default_domains () = Domain.recommended_domain_count ()
 
 let map_with_main
@@ -32,6 +39,9 @@ let map_with_main
     in
     loop []
   in
+  (* Calling domain runs [main ()] concurrently with [n_spawn] workers, then helps drain
+     remaining array slots before joining. Each worker accumulates [(idx, result)] locally
+     so results are written only after join without shared-array false sharing. *)
   let spawned =
     List.init n_spawn (fun _ -> (Domain.Safe.spawn [@alert "-do_not_spawn_domains"]) run)
   in
@@ -40,19 +50,13 @@ let map_with_main
     | v -> Ok v
     | exception e -> Error e
   in
-  let results = Array.make n None in
-  let place = List.iter (fun (i, r) -> results.(i) <- Some r) in
+  let results = Array.make n (Error (Failure "Par.map_with_main: unclaimed item")) in
+  let place = List.iter (fun (i, r) -> results.(i) <- r) in
   place (run ());
   List.iter (fun d -> place (Domain.join d)) spawned;
   match main_res with
   | Error e -> raise e
-  | Ok c ->
-    ( Array.map
-        (function
-          | Some r -> r
-          | None -> Error (Failure "Par.map_with_main: unclaimed item"))
-        results
-    , c )
+  | Ok c -> results, c
 ;;
 
 let map

@@ -213,7 +213,7 @@ endef
 	profile-viz profile-eigen profile-deplete profile-th \
 	profile-kernels profile-kernel perf-hotspots perf-counters perf-kernel-counters perf-asm profile-xctrace \
 	profile-gpu gpu-bench gpu-bench-dry-run gpu-nsys gpu-ncu \
-	clean clean-opam clean-all
+	clean-a clean-b clean-export clean clean-opam clean-all
 
 help: ## Show available Atome targets
 	@printf "Atome build, verification, and simulation targets:\n"
@@ -738,14 +738,24 @@ gpu-ncu: ## Collect Nsight Compute (ncu) hardware counters (GPU_BENCH_KERNELS=sp
 # ---------------------------------------------------------------------------
 ##@ Cleanup
 # ---------------------------------------------------------------------------
-clean: ## Clean dune, cargo, and contents inside export/
-	@if [ -d "$(SERVICE_A_DIR)/_opam" ] || command -v dune >/dev/null 2>&1; then \
-		cd "$(SERVICE_A_DIR)" && $(DUNE_A) clean; \
+clean-a: ## Clean Service A build artifacts (_build) without touching _opam
+	@if cd "$(SERVICE_A_DIR)" && $(DUNE_A) --version >/dev/null 2>&1; then \
+		$(DUNE_A) clean || true; \
 	fi
-	rm -rf "$(SERVICE_A_DIR)/_build"
-	cd "$(SERVICE_B_DIR)" && cargo clean
-	if [ -d "$(EXPORT_DIR)" ]; then find "$(EXPORT_DIR)" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; fi
+	rm -rf "$(SERVICE_A_DIR)/_build" "$(SERVICE_A_DIR)/test/_build"
+
+clean-b: ## Clean Service B build artifacts (target/)
+	@if command -v cargo >/dev/null 2>&1; then \
+		cd "$(SERVICE_B_DIR)" && cargo clean; \
+	else \
+		rm -rf "$(SERVICE_B_DIR)/target"; \
+	fi
+
+clean-export: ## Clean contents inside export/ (plus OUT_DIR and PERF_OUT_DIR)
+	@if [ -d "$(EXPORT_DIR)" ]; then find "$(EXPORT_DIR)" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; fi
 	rm -rf "$(ABS_OUT_DIR)" "$(ABS_PERF_OUT_DIR)"
+
+clean: clean-a clean-b clean-export ## Clean dune, cargo, and contents inside export/
 
 clean-opam: ## Non-destructive opam cache clean on the local Service A switch
 	@if command -v opam >/dev/null 2>&1 && opam switch list -s 2>/dev/null | grep -Fxq "$(SERVICE_A_DIR)"; then \

@@ -8,6 +8,7 @@ set -euo pipefail
 #   --verify          build both services, run their test suites, dump the CPU oracle and probe the GPU
 DRY_RUN=0
 WITH_SERVICE_A=0
+SERVICE_A_CC=""
 VERIFY=0
 for arg in "$@"; do
   case "${arg}" in
@@ -68,6 +69,28 @@ if [[ "$(uname -s)" == "Linux" ]]; then
       APT_PKGS+=(opam bubblewrap unzip m4)
     fi
     run_cmd "${APT_PREFIX[@]}" apt-get install -y --no-install-recommends "${APT_PKGS[@]}"
+    if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
+      # Service A's HDF5 stubs are C23 (constexpr, nullptr, {} initializers): GCC >= 13.
+      # The OxCaml switch records its C compiler, so pick one before creating it.
+      gcc_major="$(gcc -dumpversion 2>/dev/null | cut -d. -f1 || true)"
+      if [[ "${gcc_major:-0}" -lt 13 ]]; then
+        for v in 14 13; do
+          if run_cmd "${APT_PREFIX[@]}" apt-get install -y --no-install-recommends "gcc-${v}"; then
+            SERVICE_A_CC="gcc-${v}"
+            break
+          fi
+        done
+        if [[ -z "${SERVICE_A_CC}" ]]; then
+          # Ubuntu 22.04 ships GCC 11/12 only: the toolchain PPA provides GCC 13.
+          run_cmd "${APT_PREFIX[@]}" apt-get install -y --no-install-recommends software-properties-common
+          run_cmd "${APT_PREFIX[@]}" add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          run_cmd "${APT_PREFIX[@]}" apt-get update || true
+          run_cmd "${APT_PREFIX[@]}" apt-get install -y --no-install-recommends gcc-13
+          SERVICE_A_CC="gcc-13"
+        fi
+        echo "[atome-bootstrap] system gcc ${gcc_major:-?} < 13: Service A switch uses ${SERVICE_A_CC}"
+      fi
+    fi
   fi
 else
   echo "[atome-bootstrap] non-Linux host ($(uname -s)); skipping apt-get package installation."
@@ -161,7 +184,7 @@ if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
   fi
   if [[ ! -d "${ROOT_DIR}/service_a/_opam" ]]; then
     run_cmd opam repository add --dont-select ox git+https://github.com/oxcaml/opam-repository.git
-    run_cmd opam switch create "${ROOT_DIR}/service_a" ocaml-variants.5.4.0+ox --no-install --repositories=ox,default --yes
+    run_cmd env ${SERVICE_A_CC:+CC="${SERVICE_A_CC}"} opam switch create "${ROOT_DIR}/service_a" ocaml-variants.5.4.0+ox --no-install --repositories=ox,default --yes
   fi
   if [[ "${VERIFY}" -eq 1 ]]; then
     run_cmd opam install --switch="${ROOT_DIR}/service_a" --yes --deps-only --with-test "${ROOT_DIR}/service_a"

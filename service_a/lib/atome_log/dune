@@ -1,0 +1,4 @@
+(library
+ (name atome_log)
+ (public_name atome_service_a.log)
+ (libraries base capsule ppx_log.types sexplib0 unix))

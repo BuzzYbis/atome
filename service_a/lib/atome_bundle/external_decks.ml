@@ -1,3 +1,7 @@
+open Atome_error.External_decks
+
+(* - NJOY2016 GROUPR & ERRORR Deck Emitters --------------------------------- *)
+
 let mkdir_p_dir dir =
   let rec loop d =
     if d = "" || d = "." || d = "/" || Sys.file_exists d
@@ -137,8 +141,7 @@ let emit_njoy2016_deck
 ;;
 
 (** Emits a standards-compliant NJOY2016 input deck using the built-in ECCO 1968-group
-    neutron structure ([ign=20]) for ultra-fine-group slowing-down collapse onto ECCO-33
-    ([toward-m10.md] Part V #1). *)
+    neutron structure ([ign=20]) for ultra-fine-group slowing-down collapse onto ECCO-33. *)
 let emit_njoy2016_ecco1968_deck
   ~za
   ~mat
@@ -231,17 +234,13 @@ let emit_njoy2016_errorr_deck
   =
   let unknown = List.filter (fun m -> not (List.mem_assoc m errorr_mfcov_tapes)) mfcovs in
   if mfcovs = []
-  then Error "ERRORR deck needs at least one covariance file (33, 31 or 35)"
+  then Error Empty_mfcovs
   else if unknown <> []
-  then
-    Error
-      (Printf.sprintf
-         "unsupported ERRORR covariance file(s) %s (expected 33, 31 or 35)"
-         (String.concat ", " (List.map string_of_int unknown)))
+  then Error (Unsupported_mfcovs unknown)
   else if List.length (List.sort_uniq compare mfcovs) <> List.length mfcovs
-  then Error "duplicate ERRORR covariance file"
+  then Error Duplicate_mfcov
   else if Array.length temp_grid_k = 0
-  then Error "ERRORR deck needs a GROUPR temperature"
+  then Error Missing_groupr_temperature
   else (
     let buf =
       groupr_deck_buffer
@@ -278,6 +277,8 @@ let emit_njoy2016_errorr_deck
     Buffer.add_string buf "stop\n";
     Ok (Buffer.contents buf))
 ;;
+
+(* - OpenMC Supercell & Hex-Lattice Emitters -------------------------------- *)
 
 (** Emits OpenMC XML inputs (`materials.xml`, `geometry.xml`, `settings.xml`,
     `tallies.xml`) for a Superphenix MOX + B4C CSD supercell ready for headless `openmc`
@@ -380,7 +381,9 @@ let emit_openmc_supercell_xml ~out_dir ~(energy_bounds_ev : float array) =
     write_file (Filename.concat out_dir "tallies.xml") tallies_xml;
     Ok ()
   with
-  | exn -> Error (Printf.sprintf "emit OpenMC XML failed: %s" (Printexc.to_string exn))
+  | exn ->
+    Error
+      (Io_error (Printf.sprintf "emit OpenMC XML failed: %s" (Printexc.to_string exn)))
 ;;
 
 let ascending_bounds_str energy_bounds_ev =
@@ -498,41 +501,41 @@ let hex_lattice_universes ~n_rings ~univ_id ?(corner_na_uid = None) () =
         || (r = 0 && abs q = n_rings)
         || (q = -r && abs q = n_rings))
   in
-  let i_x = ref 1 in
-  let i_a = ref n_rings in
-  let emit_row row_len =
+  let mutable i_x = 1 in
+  let mutable i_a = n_rings in
+  let emit_row row_len x0 a0 =
+    let mutable x = x0 in
+    let mutable a = a0 in
     Buffer.add_string buf "      ";
     for j = 0 to row_len - 1 do
       let u =
         match corner_na_uid with
-        | Some na_id when is_corner !i_x !i_a -> na_id
+        | Some na_id when is_corner x a -> na_id
         | _ -> univ_id
       in
       Buffer.add_string buf (Printf.sprintf "%d" u);
       if j + 1 < row_len then Buffer.add_char buf ' ';
-      i_x := !i_x + 2;
-      i_a := !i_a - 1
+      x <- x + 2;
+      a <- a - 1
     done;
-    Buffer.add_char buf '\n';
-    i_x := !i_x - (2 * row_len);
-    i_a := !i_a + row_len
+    Buffer.add_char buf '\n'
   in
   for k = 0 to n_rings - 1 do
-    i_x := !i_x - 1;
-    emit_row (k + 1)
+    i_x <- i_x - 1;
+    emit_row (k + 1) i_x i_a
   done;
   for k = 0 to (2 * n_rings_lat) - 2 do
     if k mod 2 = 0
-    then i_x := !i_x - 1
+    then i_x <- i_x - 1
     else (
-      i_x := !i_x + 1;
-      i_a := !i_a - 1);
-    emit_row (n_rings_lat - (k mod 2))
+      i_x <- i_x + 1;
+      i_a <- i_a - 1);
+    emit_row (n_rings_lat - (k mod 2)) i_x i_a
   done;
   for k = 0 to n_rings - 1 do
-    i_x := !i_x + 1;
-    i_a := !i_a - 1;
-    emit_row (n_rings - k)
+    i_x <- i_x + 1;
+    i_a <- i_a - 1;
+    emit_row (n_rings - k) i_x i_a
   done;
   Buffer.contents buf
 ;;
@@ -907,5 +910,7 @@ let emit_openmc_tier1_decks ~out_dir ~(energy_bounds_ev : float array) =
     Ok ()
   with
   | exn ->
-    Error (Printf.sprintf "emit OpenMC Tier 1 decks failed: %s" (Printexc.to_string exn))
+    Error
+      (Io_error
+         (Printf.sprintf "emit OpenMC Tier 1 decks failed: %s" (Printexc.to_string exn)))
 ;;

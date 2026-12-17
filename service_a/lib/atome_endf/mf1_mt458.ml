@@ -1,4 +1,15 @@
 open Atome_units
+module E = Atome_error.Mf1_mt458
+
+(* - Cold Error Builders ---------------------------------------------------- *)
+
+let[@cold] err_insufficient_list_entries got : ('a, E.t) result =
+  Error (E.Insufficient_list_entries got)
+;;
+
+let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
+
+(* - Types ------------------------------------------------------------------ *)
 
 type fission_energy =
   { zai : Nuclide_id.t
@@ -16,7 +27,7 @@ type fission_energy =
   ; kappa_decay : Units.ev Units.qty
   }
 
-let parse_tape (tape : Endf_record.tape) : (fission_energy list, string) result =
+let parse_tape (tape : Endf_record.tape) : (fission_energy list, E.t) result =
   let n = Endf_record.tape_length tape in
   let mat_liso = Endf_record.collect_mat_liso_tape tape in
   let rec loop i acc =
@@ -28,11 +39,11 @@ let parse_tape (tape : Endf_record.tape) : (fission_energy list, string) result 
       if mf = 1 && mt = 458
       then
         if i + 1 >= n
-        then Error "truncated MF=1/MT=458 section"
+        then Error E.Truncated_section
         else (
           let mat = tape.mat.(i) in
           match Endf_record.parse_cont_tape tape i with
-          | Error _ as e -> e
+          | Error e -> err_endf e
           | Ok head ->
             let za = int_of_float (Float.round head.c1) in
             let liso =
@@ -41,17 +52,13 @@ let parse_tape (tape : Endf_record.tape) : (fission_energy list, string) result 
               | None -> 0
             in
             (match Endf_record.za_liso_to_nuclide_id ~za ~liso with
-             | Error _ as e -> e
+             | Error e -> err_endf e
              | Ok zai ->
                (match Endf_record.read_list_tape tape (i + 1) with
-                | Error _ as e -> e
+                | Error e -> err_endf e
                 | Ok (lr, next_i) ->
                   if Array.length lr.values < 18
-                  then
-                    Error
-                      (Printf.sprintf
-                         "MF=1/MT=458 expected >= 18 LIST entries, got %d"
-                         (Array.length lr.values))
+                  then err_insufficient_list_entries (Array.length lr.values)
                   else (
                     let v = lr.values in
                     let e_fr = v.(0) in
@@ -65,9 +72,9 @@ let parse_tape (tape : Endf_record.tape) : (fission_energy list, string) result 
                     let e_t = v.(16) in
                     (* Recoverable energy splits into instantaneous prompt + delayed decay
                        (beta, delayed gammas, and delayed neutrons E_nd), excluding
-                       escaping antineutrinos E_nu (ATOME-SPEC-01 Sec. 3.1; CR-A13).
-                       Approximation (CR-A13): evaluates thermal/reference point constants
-                       only, ignoring incident-energy polynomial dependence (NPLY > 0) and
+                       escaping antineutrinos E_nu (ATOME-SPEC-01 Sec. 3.1).
+                       Approximation: evaluates thermal/reference point constants only,
+                       ignoring incident-energy polynomial dependence (NPLY > 0) and
                        tabulated LFC = 1 components when present in ENDF-6 MF=1/MT=458. *)
                     let kappa_prompt = Units.ev (e_fr +. e_np +. e_gp) in
                     let kappa_decay = Units.ev (e_b +. e_gd +. e_nd) in
@@ -100,13 +107,13 @@ let parse_tape (tape : Endf_record.tape) : (fission_energy list, string) result 
   loop 0 []
 ;;
 
-let parse_cards (cards : Endf_record.card array) : (fission_energy list, string) result =
+let parse_cards (cards : Endf_record.card array) : (fission_energy list, E.t) result =
   parse_tape (Endf_record.tape_of_cards cards)
 ;;
 
 let parse_string s =
   match Endf_record.read_tape s with
-  | Error _ as e -> e
+  | Error e -> err_endf e
   | Ok tape -> parse_tape tape
 ;;
 

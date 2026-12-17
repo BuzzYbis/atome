@@ -1,3 +1,5 @@
+(** Public entry module for [atome_service_a.bundle]. *)
+
 module Types = Types
 module Hdf5 = Hdf5
 module Validate = Validate

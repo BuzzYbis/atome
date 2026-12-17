@@ -3,6 +3,8 @@
     Every value is [portable]: the OxCaml mode checker verifies that none captures shared
     mutable state, so the parsers built on them may run on any domain. *)
 
+(** {1 Physical Units} *)
+
 module Units : sig @@ portable
   type barn
   type cm_inv
@@ -11,7 +13,7 @@ module Units : sig @@ portable
   type ev
   type s_inv
 
-  (** Exposed as [private float] for Flambda2 unboxing; [of_float] is hidden. *)
+  (** Phantom-tagged scalar quantity; zero runtime boxing overhead over [float]. *)
   type 'u qty = private float
 
   external barn : float -> barn qty = "%identity"
@@ -24,10 +26,16 @@ module Units : sig @@ portable
   val add : 'u qty -> 'u qty -> 'u qty
   val sub : 'u qty -> 'u qty -> 'u qty
   val scale : float -> 'u qty -> 'u qty
+
+  (** Microscopic XS [barn] * number density [atom/b-cm] -> macroscopic XS [cm^-1]. *)
   val mul_density_xs : atom_per_b_cm qty -> barn qty -> cm_inv qty
+
   val sqrt_kelvin : kelvin qty -> float
 end
 
+(** {1 Energy Group Indices} *)
+
+(** Distinct source/destination energy-group indices (0 = highest energy). *)
 module Group_idx : sig @@ portable
   type src = private int
   type dst = private int
@@ -38,14 +46,32 @@ module Group_idx : sig @@ portable
   external to_int_dst : dst -> int = "%identity"
 end
 
+(** {1 Nuclide Identifiers} *)
+
 module Nuclide_id : sig @@ portable
   (** Canonical ZAI integer: [z * 10000 + a * 10 + isomer] or LFP [9900000..9909999]. *)
   type t = private int
 
-  val make : z:int -> a:int -> isomer:int -> (t, string) result
-  val make_lfp : int -> (t, string) result
+  (** Zero-alloc fast check returning [Null] when bounds are violated. *)
+  val make_or_null : z:int -> a:int -> isomer:int -> t or_null
+  [@@zero_alloc strict]
+
+  (** Validates [z in 0..118], [a in 0..300], [isomer in 0..9] and packs into canonical
+      ZAI. *)
+  val make : z:int -> a:int -> isomer:int -> (t, Atome_error.Nuclide_id.t) result
+
+  (** Validates and wraps a lumped fission product ZAI ([9900000..9909999]). *)
+  val make_lfp : int -> (t, Atome_error.Nuclide_id.t) result
+
+  (** Decodes [(z, a, isomer)], or [None] for lumped fission products. *)
   val z_a_m : t -> (int * int * int) option
+
+  (** [true] iff [t] is a lumped fission product ZAI. *)
   val is_lfp : t -> bool
+  [@@zero_alloc]
+
   external to_int : t -> int = "%identity"
+
+  (** HDF5 group name: ["{Z}_{A}_{M}"] or ["lfp/{zai}"]. *)
   val to_hdf5_group : t -> string
 end

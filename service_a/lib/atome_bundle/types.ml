@@ -1,5 +1,10 @@
+(** Bundle data model written to [bundle.h5] and [manifest.json]. Group indices run [0]
+    (highest energy) to [G - 1] (lowest). Multidimensional tensors are row-major flat
+    arrays. *)
+
 open Atome_units
 
+(** Compressed Sparse Row [G x G] scattering or fission matrix ([row = dst, col = src]). *)
 type csr_matrix =
   { n_rows : int
   ; n_cols : int
@@ -8,25 +13,29 @@ type csr_matrix =
   ; values : float array
   }
 
+(** Radioactive decay channels of one nuclide. *)
 type decay_branching =
   { mode_id : int array
+  (** 0:beta-, 1:EC/beta+, 2:alpha, 3:IT, 4:beta-xn, 5:SF, 6:n, 7:p *)
   ; target_zais : int array
-  ; branching_ratios : float array
+  ; branching_ratios : float array (** sum to 1.0 when [decay_lambda_s_inv > 0] *)
   }
 
+(** Neutron-induced transmutation channels and group-dependent branching ratios. *)
 type transmutation_branching =
-  { rx_id : int array
+  { rx_id : int array (** 0:(n,g), 1:(n,2n), 2:(n,p), 3:(n,alpha), 4:(n,n') *)
   ; target_zais : int array
-  ; isomeric_ratios : float array
+  ; isomeric_ratios : float array (** flat [K_t * G] *)
   }
 
+(** Incident-energy-dependent and spontaneous fission product yields. *)
 type fission_yields =
-  { incident_energies_ev : float array
-  ; product_zais : int array
-  ; indep_yields : float array
-  ; cum_yields : float array
-  ; sf_product_zais : int array
-  ; sf_yields : float array
+  { incident_energies_ev : float array (** ascending [N_E] *)
+  ; product_zais : int array (** sorted [K_y] *)
+  ; indep_yields : float array (** flat [N_E * K_y] *)
+  ; cum_yields : float array (** flat [N_E * K_y] *)
+  ; sf_product_zais : int array (** [K_sf] *)
+  ; sf_yields : float array (** [K_sf] *)
   }
 
 (** Multigroup relative covariance of one nuclide (bundle schema 2.0.0,
@@ -45,6 +54,7 @@ type nuclide_covariance =
   ; clip_frobenius_rel : float (** ||C - C_clip||_F / ||C||_F, 0 when nothing clipped *)
   }
 
+(** Per-nuclide multigroup nuclear data, decay, transmutation, and fission yields. *)
 type nuclide_data =
   { zai : Nuclide_id.t
   ; atomic_mass_amu : float

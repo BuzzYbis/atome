@@ -1,13 +1,18 @@
+(** Fine-to-coarse group condensation and coupled slowing-down spectrum solvers.
+
+    Provides single-spectrum collapse ([collapse_bundle]), 0D/multi-region Bondarenko
+    self-shielded slowing-down solvers ([solve_slowing_down_spectrum],
+    [solve_multiregion_slowing_down_spectra]), and coupled SPx-style condensation
+    ([collapse_bundle_multiregion]) enforcing NJOY GROUPR [l = 0] diagonal closure. *)
+
 open Atome_units
 open Types
+open Atome_error.Collapse
+open Checks
+open Import
+module F = Stdlib_upstream_compatible.Float_u
 
-let find_index arr needle =
-  let n = Array.length arr in
-  let rec loop i =
-    if i >= n then None else if arr.(i) = needle then Some i else loop (i + 1)
-  in
-  loop 0
-;;
+(* - Superphenix Reference Mixtures & Coupling Constants -------------------- *)
 
 (** Natural-Na atomic density at 720 K [atom/b-cm], matching
     [service_b/crates/atome-cli/src/sfr_bench.rs]. *)
@@ -150,6 +155,9 @@ let spx_region_geom reg_id =
   | _ -> 5.0e6, 0.0
 ;;
 
+(** Coupled interface geometry for Superphenix 1 nodal diffusion:
+    [(reg_a, reg_b, A_ab/d_ab)] in [cm], matching [sfr_bench.rs] nodal diffusion weights
+    between adjacent core regions. *)
 let spx_coupling_pairs : (string * string * float) list =
   [ "ic_mox", "oc_mox", 1730.0
   ; "ic_mox", "ax_blanket", 4218.0
@@ -173,51 +181,79 @@ let spx_coupling_pairs : (string * string * float) list =
   ]
 ;;
 
+(* - Reaction Indexing & Bondarenko Self-Shielding -------------------------- *)
+
 type rx_indices =
   { idx_t : int
   ; idx_a : int
   ; idx_c : int
   ; idx_f : int
   ; idx_n2n : int
-  ; idx_n3n : int option
-  ; idx_np : int option
-  ; idx_na : int option
-  ; idx_ss_t : int option
-  ; idx_ss_c : int option
-  ; idx_ss_f : int option
-  ; idx_ss_el : int option
-  ; idx_ss_p1 : int option
+  ; idx_n3n : int or_null
+  ; idx_np : int or_null
+  ; idx_na : int or_null
+  ; idx_inel : int or_null
+  ; idx_ss_t : int or_null
+  ; idx_ss_c : int or_null
+  ; idx_ss_f : int or_null
+  ; idx_ss_el : int or_null
+  ; idx_ss_p1 : int or_null
   }
 
-let resolve_rx_indices ~fn_name (b : bundle) : (rx_indices, string) result =
-  match
-    ( find_index b.meta.rx_names "total"
-    , find_index b.meta.rx_names "absorption"
-    , find_index b.meta.rx_names "capture"
-    , find_index b.meta.rx_names "fission"
-    , find_index b.meta.rx_names "n2n" )
-  with
-  | Some idx_t, Some idx_a, Some idx_c, Some idx_f, Some idx_n2n ->
-    Ok
-      { idx_t
-      ; idx_a
-      ; idx_c
-      ; idx_f
-      ; idx_n2n
-      ; idx_n3n = find_index b.meta.rx_names "n3n"
-      ; idx_np = find_index b.meta.rx_names "np"
-      ; idx_na = find_index b.meta.rx_names "nalpha"
-      ; idx_ss_t = find_index b.meta.rx_ss_names "total"
-      ; idx_ss_c = find_index b.meta.rx_ss_names "capture"
-      ; idx_ss_f = find_index b.meta.rx_ss_names "fission"
-      ; idx_ss_el = find_index b.meta.rx_ss_names "elastic"
-      ; idx_ss_p1 = find_index b.meta.rx_ss_names "p1_transport"
-      }
-  | _ ->
+(** First nuclide whose [f_factors] is not [N_rx_ss * N_T * N_s0 * G] long: the Bondarenko
+    lookups index it unchecked, and the pipeline collapses the raw bundle before [Writer]
+    validates it. *)
+let check_f_factor_lengths ~fn_name (b : bundle) : (unit, Atome_error.Collapse.t) result =
+  let expected =
+    Array.length b.meta.rx_ss_names
+    * Array.length b.meta.temperature_grid_k
+    * Array.length b.meta.sigma0_grid_b
+    * (Array.length b.meta.energy_bounds_ev - 1)
+  in
+  match Array.find_opt (fun nuc -> Array.length nuc.f_factors <> expected) b.nuclides with
+  | None -> Ok ()
+  | Some nuc ->
     Error
-      (Printf.sprintf
-         "%s: missing required reaction (total/absorption/capture/fission/n2n)"
-         fn_name)
+      (F_factors_length_mismatch
+         { fn_name
+         ; zai = Nuclide_id.to_int nuc.zai
+         ; got = Array.length nuc.f_factors
+         ; expected
+         })
+;;
+
+(** Required reaction indices of [b], after checking every nuclide's f-factor table shape
+    (every collapse and slowing-down entry point resolves these first). *)
+let resolve_rx_indices ~fn_name (b : bundle) : (rx_indices, Atome_error.Collapse.t) result
+  =
+  match check_f_factor_lengths ~fn_name b with
+  | Error _ as e -> e
+  | Ok () ->
+    (match
+       ( find_index_null b.meta.rx_names "total"
+       , find_index_null b.meta.rx_names "absorption"
+       , find_index_null b.meta.rx_names "capture"
+       , find_index_null b.meta.rx_names "fission"
+       , find_index_null b.meta.rx_names "n2n" )
+     with
+     | This idx_t, This idx_a, This idx_c, This idx_f, This idx_n2n ->
+       Ok
+         { idx_t
+         ; idx_a
+         ; idx_c
+         ; idx_f
+         ; idx_n2n
+         ; idx_n3n = find_index_null b.meta.rx_names "n3n"
+         ; idx_np = find_index_null b.meta.rx_names "np"
+         ; idx_na = find_index_null b.meta.rx_names "nalpha"
+         ; idx_inel = find_index_null b.meta.rx_names "inelastic"
+         ; idx_ss_t = find_index_null b.meta.rx_ss_names "total"
+         ; idx_ss_c = find_index_null b.meta.rx_ss_names "capture"
+         ; idx_ss_f = find_index_null b.meta.rx_ss_names "fission"
+         ; idx_ss_el = find_index_null b.meta.rx_ss_names "elastic"
+         ; idx_ss_p1 = find_index_null b.meta.rx_ss_names "p1_transport"
+         }
+     | _ -> Error (Missing_required_reaction fn_name))
 ;;
 
 type ss_grid =
@@ -265,40 +301,79 @@ let temp_bracket ~grid temp_k =
     lo, hi, Float.max 0.0 (Float.min 1.0 w))
 ;;
 
-let interp_f_at ~grid ~it0 ~it1 ~wt ~ng (nuc : nuclide_data) rx_ss_opt g s0_val =
-  match rx_ss_opt with
-  | None -> 1.0
-  | Some rx_ss ->
-    if grid.n_rx_ss = 0 || grid.n_t = 0 || grid.n_s0 = 0
-    then 1.0
+(** Returns [#(o0, o1, ws)] where [o0, o1] are unsorted indices into [f_factors] and [ws]
+    in [0, 1] is the log-space interpolation weight for [s0_val]. Checked [@zero_alloc]. *)
+let[@zero_alloc] sigma0_bracket (grid : ss_grid) (s0_val : float) : #(int * int * float#) =
+  let n_s0 = grid.n_s0 in
+  if n_s0 <= 1
+  then #(0, 0, F.of_float 0.0)
+  else (
+    let ls = Float.log (Float.max 1e-12 s0_val) in
+    let ln_asc = grid.ln_s0_asc in
+    if ls <= Array.unsafe_get ln_asc 0
+    then
+      #( Array.unsafe_get grid.s0_orig_idx 0
+       , Array.unsafe_get grid.s0_orig_idx 0
+       , F.of_float 0.0 )
+    else if ls >= Array.unsafe_get ln_asc (n_s0 - 1)
+    then
+      #( Array.unsafe_get grid.s0_orig_idx (n_s0 - 1)
+       , Array.unsafe_get grid.s0_orig_idx (n_s0 - 1)
+       , F.of_float 0.0 )
     else (
-      let ls = Float.log (Float.max 1e-12 s0_val) in
+      let mutable lo = 0 in
+      let mutable hi = n_s0 - 1 in
+      while hi - lo > 1 do
+        let mid = (lo + hi) lsr 1 in
+        if Array.unsafe_get ln_asc mid <= ls then lo <- mid else hi <- mid
+      done;
+      let lo_v = Array.unsafe_get ln_asc lo in
+      let hi_v = Array.unsafe_get ln_asc hi in
+      let w = Float.max 0.0 (Float.min 1.0 ((ls -. lo_v) /. (hi_v -. lo_v))) in
+      #( Array.unsafe_get grid.s0_orig_idx lo
+       , Array.unsafe_get grid.s0_orig_idx hi
+       , F.of_float w )))
+;;
+
+(** Bilinear [(sqrt(T), ln(sigma0))] lookup in [nuc.f_factors] using a precomputed
+    [sigma0_bracket]. Checked [@zero_alloc]. *)
+let[@inline] [@zero_alloc] interp_f_bracket
+  ~(grid : ss_grid)
+  ~it0
+  ~it1
+  ~wt
+  ~ng
+  (nuc : nuclide_data)
+  ~rx_ss_opt
+  ~g
+  ~o0
+  ~o1
+  ~(ws : float#)
+  : float#
+  =
+  match rx_ss_opt with
+  | Null -> F.of_float 1.0
+  | This rx_ss ->
+    if grid.n_rx_ss = 0 || grid.n_t = 0 || grid.n_s0 = 0
+    then F.of_float 1.0
+    else (
+      let n_t = grid.n_t in
       let n_s0 = grid.n_s0 in
-      let is0, is1, ws =
-        if n_s0 = 1 || ls <= grid.ln_s0_asc.(0)
-        then 0, 0, 0.0
-        else if ls >= grid.ln_s0_asc.(n_s0 - 1)
-        then n_s0 - 1, n_s0 - 1, 0.0
-        else (
-          let mutable lo = 0 in
-          let mutable hi = n_s0 - 1 in
-          while hi - lo > 1 do
-            let mid = (lo + hi) lsr 1 in
-            if grid.ln_s0_asc.(mid) <= ls then lo <- mid else hi <- mid
-          done;
-          let w =
-            (ls -. grid.ln_s0_asc.(lo)) /. (grid.ln_s0_asc.(hi) -. grid.ln_s0_asc.(lo))
-          in
-          lo, hi, Float.max 0.0 (Float.min 1.0 w))
+      let ff = nuc.f_factors in
+      let base0 = (((rx_ss * n_t) + it0) * n_s0 * ng) + g in
+      let base1 = (((rx_ss * n_t) + it1) * n_s0 * ng) + g in
+      let stride_s0 = ng in
+      let ws_f = F.to_float ws in
+      let one_m_ws = 1.0 -. ws_f in
+      let v0 =
+        (one_m_ws *. Array.unsafe_get ff (base0 + (o0 * stride_s0)))
+        +. (ws_f *. Array.unsafe_get ff (base0 + (o1 * stride_s0)))
       in
-      let o0 = grid.s0_orig_idx.(is0) in
-      let o1 = grid.s0_orig_idx.(is1) in
-      let at it is_idx =
-        nuc.f_factors.((((((rx_ss * grid.n_t) + it) * n_s0) + is_idx) * ng) + g)
+      let v1 =
+        (one_m_ws *. Array.unsafe_get ff (base1 + (o0 * stride_s0)))
+        +. (ws_f *. Array.unsafe_get ff (base1 + (o1 * stride_s0)))
       in
-      let v0 = ((1.0 -. ws) *. at it0 o0) +. (ws *. at it0 o1) in
-      let v1 = ((1.0 -. ws) *. at it1 o0) +. (ws *. at it1 o1) in
-      ((1.0 -. wt) *. v0) +. (wt *. v1))
+      F.of_float (((1.0 -. wt) *. v0) +. (wt *. v1)))
 ;;
 
 let select_active_mixture (nuclides : nuclide_data array) (mixture : (int * float) list) =
@@ -329,8 +404,14 @@ type region_macro_state =
   ; mac_s0_diag : float array
   ; mac_chi : float array
   ; has_fiss : bool
+  ; ss_unconverged_groups : int
+  (** groups whose [sigma0] fixed point hit the 16-pass cap before [1e-5] *)
+  ; ss_worst_rel_change : float (** largest last relative [sigma0] change among them *)
   }
 
+(** Solves the Bondarenko background cross section [sigma0_{k,g}] per nuclide in a
+    homogeneous mixture and evaluates self-shielded macroscopic cross sections and
+    f-factors. *)
 let solve_bondarenko_mixture
   ~(energy_bounds_ev : Units.ev Units.qty array)
   ~i_del
@@ -344,7 +425,6 @@ let solve_bondarenko_mixture
   =
   let n_mix = Array.length active in
   let it0, it1, wt = temp_bracket ~grid temp_k in
-  let interp = interp_f_at ~grid ~it0 ~it1 ~wt ~ng in
   let zai_idx = Hashtbl.create (max 8 (Array.length all_nuclides)) in
   Array.iteri
     (fun i (n : nuclide_data) -> Hashtbl.replace zai_idx (Nuclide_id.to_int n.zai) i)
@@ -397,17 +477,35 @@ let solve_bondarenko_mixture
   let s0_next = Array.make n_mix grid.s0_top in
   let contrib = Array.make n_mix 0.0 in
   let mutable chi_weight_tot = 0.0 in
+  let mutable unconverged = 0 in
+  let mutable worst_rel = 0.0 in
   for g = 0 to ng - 1 do
     for k = 0 to n_mix - 1 do
       s0_cur.(k) <- grid.s0_top
     done;
     let mutable iter = 0 in
     let mutable converged = false in
+    let mutable last_rel = 0.0 in
     while iter < 16 && not converged do
       let mutable tot_cm_inv = 0.0 in
       for k = 0 to n_mix - 1 do
         let nuc, nk = active.(k) in
-        let ft = interp nuc rx.idx_ss_t g s0_cur.(k) in
+        let #(o0, o1, ws) = sigma0_bracket grid s0_cur.(k) in
+        let ft =
+          F.to_float
+            (interp_f_bracket
+               ~grid
+               ~it0
+               ~it1
+               ~wt
+               ~ng
+               nuc
+               ~rx_ss_opt:rx.idx_ss_t
+               ~g
+               ~o0
+               ~o1
+               ~ws)
+        in
         let c = nk *. ft *. nuc.sigma_inf.((rx.idx_t * ng) + g) in
         contrib.(k) <- c;
         tot_cm_inv <- tot_cm_inv +. c
@@ -424,8 +522,13 @@ let solve_bondarenko_mixture
         s0_cur.(k) <- s0_next.(k)
       done;
       if max_rel < 1e-5 then converged <- true;
+      last_rel <- max_rel;
       iter <- iter + 1
     done;
+    if not converged
+    then (
+      unconverged <- unconverged + 1;
+      if last_rel > worst_rel then worst_rel <- last_rel);
     let mutable st_acc = 0.0 in
     let mutable str_acc = 0.0 in
     let mutable nuf_acc = 0.0 in
@@ -435,11 +538,84 @@ let solve_bondarenko_mixture
       let s0k = s0_cur.(k) in
       let k_g = (k * ng) + g in
       s0_by_k.(k_g) <- s0k;
-      let ft = interp nuc rx.idx_ss_t g s0k in
-      let fc = interp nuc rx.idx_ss_c g s0k in
-      let ff = interp nuc rx.idx_ss_f g s0k in
-      let fel = interp nuc rx.idx_ss_el g s0k in
-      let fp1 = interp nuc rx.idx_ss_p1 g s0k in
+      (* Compute sigma0 bracket [#(o0, o1, ws)] once per [(k, g)] and reuse across all 5
+         self-shielded reactions below instead of repeating log + binary search 5x. *)
+      let #(o0, o1, ws) = sigma0_bracket grid s0k in
+      let ft =
+        F.to_float
+          (interp_f_bracket
+             ~grid
+             ~it0
+             ~it1
+             ~wt
+             ~ng
+             nuc
+             ~rx_ss_opt:rx.idx_ss_t
+             ~g
+             ~o0
+             ~o1
+             ~ws)
+      in
+      let fc =
+        F.to_float
+          (interp_f_bracket
+             ~grid
+             ~it0
+             ~it1
+             ~wt
+             ~ng
+             nuc
+             ~rx_ss_opt:rx.idx_ss_c
+             ~g
+             ~o0
+             ~o1
+             ~ws)
+      in
+      let ff =
+        F.to_float
+          (interp_f_bracket
+             ~grid
+             ~it0
+             ~it1
+             ~wt
+             ~ng
+             nuc
+             ~rx_ss_opt:rx.idx_ss_f
+             ~g
+             ~o0
+             ~o1
+             ~ws)
+      in
+      let fel =
+        F.to_float
+          (interp_f_bracket
+             ~grid
+             ~it0
+             ~it1
+             ~wt
+             ~ng
+             nuc
+             ~rx_ss_opt:rx.idx_ss_el
+             ~g
+             ~o0
+             ~o1
+             ~ws)
+      in
+      let fp1 =
+        F.to_float
+          (interp_f_bracket
+             ~grid
+             ~it0
+             ~it1
+             ~wt
+             ~ng
+             nuc
+             ~rx_ss_opt:rx.idx_ss_p1
+             ~g
+             ~o0
+             ~o1
+             ~ws)
+      in
       fel_table.(k_g) <- fel;
       ff_table.(k_g) <- ff;
       let st_inf = nuc.sigma_inf.((rx.idx_t * ng) + g) in
@@ -447,13 +623,13 @@ let solve_bondarenko_mixture
       let sf_inf = nuc.sigma_inf.((rx.idx_f * ng) + g) in
       let snp_inf =
         match rx.idx_np with
-        | Some i -> nuc.sigma_inf.((i * ng) + g)
-        | None -> 0.0
+        | This i -> nuc.sigma_inf.((i * ng) + g)
+        | Null -> 0.0
       in
       let sna_inf =
         match rx.idx_na with
-        | Some i -> nuc.sigma_inf.((i * ng) + g)
-        | None -> 0.0
+        | This i -> nuc.sigma_inf.((i * ng) + g)
+        | Null -> 0.0
       in
       let other_abs =
         Float.max
@@ -467,8 +643,8 @@ let solve_bondarenko_mixture
       let sn2n_k = nuc.sigma_inf.((rx.idx_n2n * ng) + g) in
       let sn3n_k =
         match rx.idx_n3n with
-        | Some i -> nuc.sigma_inf.((i * ng) + g)
-        | None -> 0.0
+        | This i -> nuc.sigma_inf.((i * ng) + g)
+        | Null -> 0.0
       in
       let s0_diag_k =
         Float.max
@@ -537,10 +713,16 @@ let solve_bondarenko_mixture
   ; mac_s0_diag
   ; mac_chi
   ; has_fiss
+  ; ss_unconverged_groups = unconverged
+  ; ss_worst_rel_change = worst_rel
   }
 ;;
 
-let solve_linear_inplace (n : int) (a : float array) (b : float array) =
+(* - Dense Pivoting & Slowing-Down Solvers ---------------------------------- *)
+
+(** Gaussian elimination with partial pivoting on row-major [n x n] [a] and RHS [b] in
+    place. Checked [@zero_alloc]. *)
+let[@zero_alloc] solve_linear_inplace (n : int) (a : float array) (b : float array) =
   for k = 0 to n - 1 do
     let mutable piv = k in
     let mutable max_v = Float.abs a.((k * n) + k) in
@@ -585,13 +767,15 @@ let solve_linear_inplace (n : int) (a : float array) (b : float array) =
   done
 ;;
 
+(** Normalizes scalar flux [phi] to sum to 1 (floored at [1e-30 * max_phi]) and derives
+    normalized P1 current spectrum [J(g) = phi(g) / (3 * Sigma_tr(g))]. *)
 let normalize_phi_and_current ~g_fine ~(mac_tr : float array) (phi : float array) =
   let mutable max_phi = 0.0 in
   for g = 0 to g_fine - 1 do
     if phi.(g) > max_phi then max_phi <- phi.(g)
   done;
-  if (not (Float.is_finite max_phi)) || max_phi <= 0.0
-  then Error "slowing-down solver: vanishing scalar flux"
+  if not (max_phi > 0.0 && max_phi < Float.infinity)
+  then Error Vanishing_scalar_flux
   else (
     let phi_floor = 1e-30 *. max_phi in
     let mutable phi_sum = 0.0 in
@@ -616,6 +800,23 @@ let normalize_phi_and_current ~g_fine ~(mac_tr : float array) (phi : float array
     Ok (phi, cur))
 ;;
 
+(** Warns when some groups of a Bondarenko [sigma0] solve stopped at the iteration cap
+    (the f-factors of those groups use the last, unconverged background). *)
+let log_bondarenko_convergence ~log ~(solver : string) ~(temp_k : float) st =
+  if st.ss_unconverged_groups > 0
+  then (
+    let groups = st.ss_unconverged_groups in
+    let worst_rel_change = st.ss_worst_rel_change in
+    [%log.t.warn
+      log
+        "Bondarenko sigma0 iteration not converged"
+        (solver : string)
+        (temp_k : float)
+        (groups : int)
+        (worst_rel_change : float)
+        ~max_iterations:(16 : int)])
+;;
+
 (** Solves the 0D homogeneous critical-buckling slowing-down balance
     [(Sigma_t(g) + D(g) B^2 - Sigma_s0(g,g)) phi(g) = chi(g) + sum_{s!=g} Sigma_s0(g,s) phi(s)]
     directly on a fine-group bundle (e.g. ECCO-1968), returning normalized [(phi, J)]
@@ -623,17 +824,18 @@ let normalize_phi_and_current ~g_fine ~(mac_tr : float array) (phi : float array
     condensation. Resolves fine-group elastic scattering dips (Na-23 2.85 keV, Fe-56 27.7
     keV, O-16 435 keV) and Bondarenko self-shielding in O(G_fine * nnz). *)
 let solve_slowing_down_spectrum
+  ?(log = Atome_log.noop)
   ?(temp_k = 900.0)
   ?(mixture = default_spx_ic_mox_mixture)
   (b : bundle)
-  : (float array * float array, string) result
+  : (float array * float array, Atome_error.Collapse.t) result
   =
   let g_fine = Array.length b.meta.energy_bounds_ev - 1 in
   let i_del = Array.length b.meta.delayed_lambda_s_inv in
   if g_fine <= 0
-  then Error "solve_slowing_down_spectrum: empty fine group structure"
-  else if (not (Float.is_finite temp_k)) || temp_k <= 0.0
-  then Error "solve_slowing_down_spectrum: temp_k must be finite and > 0"
+  then Error Empty_fine_groups
+  else if not (temp_k > 0.0 && temp_k < Float.infinity)
+  then Error Non_positive_temperature
   else (
     match resolve_rx_indices ~fn_name:"solve_slowing_down_spectrum" b with
     | Error _ as e -> e
@@ -641,7 +843,7 @@ let solve_slowing_down_spectrum
       let active = select_active_mixture b.nuclides mixture in
       let n_mix = Array.length active in
       if n_mix = 0
-      then Error "solve_slowing_down_spectrum: bundle contains no nuclides"
+      then Error Empty_nuclides
       else (
         let grid = build_ss_grid b in
         let st =
@@ -655,6 +857,7 @@ let solve_slowing_down_spectrum
             ~all_nuclides:b.nuclides
             ~active
         in
+        log_bondarenko_convergence ~log ~solver:"slowing_down" ~temp_k st;
         let phi = Array.make g_fine 0.0 in
         let has_upscat = b.meta.allow_upscatter in
         let solve_for_b2 b2 =
@@ -737,19 +940,20 @@ type region_spectrum_data =
     self-shielding, incident-energy [chi_matrix] fission source, and harmonic nodal
     diffusion coupling between regions. *)
 let solve_multiregion_slowing_down_spectra
+  ?(log = Atome_log.noop)
   ?(default_temp_k = 900.0)
   ?(region_mixtures = default_spx_region_mixtures)
   (b : bundle)
-  : (region_spectrum_data array, string) result
+  : (region_spectrum_data array, Atome_error.Collapse.t) result
   =
   let g_fine = Array.length b.meta.energy_bounds_ev - 1 in
   let regs = b.meta.region_ids in
   let r_cnt = Array.length regs in
   let i_del = Array.length b.meta.delayed_lambda_s_inv in
   if g_fine <= 0 || r_cnt = 0
-  then Error "solve_multiregion_slowing_down_spectra: empty groups or regions"
+  then Error Empty_groups_or_regions
   else if Array.length b.nuclides = 0
-  then Error "solve_multiregion_slowing_down_spectra: empty nuclides"
+  then Error Empty_nuclides
   else (
     match resolve_rx_indices ~fn_name:"solve_multiregion_slowing_down_spectra" b with
     | Error _ as e -> e
@@ -766,7 +970,7 @@ let solve_multiregion_slowing_down_spectra
           | Some tm -> tm
           | None -> default_temp_k, default_spx_ic_mox_mixture
         in
-        match solve_slowing_down_spectrum ~temp_k:t_k ~mixture:mix b with
+        match solve_slowing_down_spectrum ~log ~temp_k:t_k ~mixture:mix b with
         | Error _ as e -> e
         | Ok (phi, cur) ->
           let grid = build_ss_grid b in
@@ -782,6 +986,11 @@ let solve_multiregion_slowing_down_spectra
               ~all_nuclides:b.nuclides
               ~active
           in
+          log_bondarenko_convergence
+            ~log:(Atome_log.with_tags log [ "region", reg_id ])
+            ~solver:"region_macro"
+            ~temp_k:t_k
+            macro;
           Ok [| { reg_id; temp_k = t_k; phi; cur; macro } |])
       else (
         let grid = build_ss_grid b in
@@ -801,15 +1010,23 @@ let solve_multiregion_slowing_down_spectra
             vols.(r) <- v;
             b2_ext.(r) <- b2;
             let active = select_active_mixture b.nuclides mix in
-            solve_bondarenko_mixture
-              ~energy_bounds_ev:b.meta.energy_bounds_ev
-              ~i_del
-              ~grid
-              ~rx
-              ~ng:g_fine
+            let macro =
+              solve_bondarenko_mixture
+                ~energy_bounds_ev:b.meta.energy_bounds_ev
+                ~i_del
+                ~grid
+                ~rx
+                ~ng:g_fine
+                ~temp_k:t_k
+                ~all_nuclides:b.nuclides
+                ~active
+            in
+            log_bondarenko_convergence
+              ~log:(Atome_log.with_tags log [ "region", id ])
+              ~solver:"multiregion"
               ~temp_k:t_k
-              ~all_nuclides:b.nuclides
-              ~active)
+              macro;
+            macro)
         in
         let reg_pos = Hashtbl.create (max 8 r_cnt) in
         Array.iteri (fun i id -> Hashtbl.replace reg_pos id i) regs;
@@ -970,33 +1187,31 @@ let solve_multiregion_slowing_down_spectra
         build_out 0 []))
 ;;
 
+(* - Collapse Validation & Region Condensation ------------------------------ *)
+
+(** Validates target bounds, spectra, and absence of covariances, returning fine-group cut
+    indices and fine->coarse map. *)
 let validate_collapse_inputs
   ~(target_bounds_ev : Units.ev Units.qty array)
   ~(flux_spectrum : float array)
   ?current_spectrum
   (b : bundle)
-  : (int array * int array * float array, string) result
+  : (int array * int array * float array, Atome_error.Collapse.t) result
   =
   let fine_bounds = b.meta.energy_bounds_ev in
   let g_fine = Array.length fine_bounds - 1 in
   let g_coarse = Array.length target_bounds_ev - 1 in
   if Array.length b.covariances > 0
-  then
-    Error
-      "cannot collapse a bundle carrying multigroup covariances (schema 2.0.0): ERRORR \
-       covariances belong to the fine group structure; run ERRORR on the target grid \
-       instead"
+  then Error Bundle_contains_covariances
   else if g_coarse <= 0
-  then Error "target_bounds_ev must define at least 1 coarse group"
+  then Error Empty_target_bounds
   else if Array.length flux_spectrum <> g_fine
   then
     Error
-      (Printf.sprintf
-         "flux_spectrum length (%d) != fine groups (%d)"
-         (Array.length flux_spectrum)
-         g_fine)
-  else if Array.exists (fun w -> (not (Float.is_finite w)) || w <= 0.0) flux_spectrum
-  then Error "flux_spectrum weights must be finite and > 0"
+      (Flux_spectrum_length_mismatch
+         { got = Array.length flux_spectrum; expected = g_fine })
+  else if Array.exists (fun w -> not (w > 0.0 && w < Float.infinity)) flux_spectrum
+  then Error Invalid_flux_weights
   else (
     let w1_spectrum_res =
       match current_spectrum with
@@ -1005,59 +1220,52 @@ let validate_collapse_inputs
         if Array.length cur <> g_fine
         then
           Error
-            (Printf.sprintf
-               "current_spectrum length (%d) != fine groups (%d)"
-               (Array.length cur)
-               g_fine)
+            (Current_spectrum_length_mismatch
+               { got = Array.length cur; expected = g_fine })
         else Ok cur
     in
     match w1_spectrum_res with
     | Error _ as e -> e
     | Ok w1_spectrum ->
-      if Array.exists (fun w -> (not (Float.is_finite w)) || w <= 0.0) w1_spectrum
-      then Error "current_spectrum weights must be finite and > 0 when provided"
+      if Array.exists (fun w -> not (w > 0.0 && w < Float.infinity)) w1_spectrum
+      then Error Invalid_current_weights
       else (
-        let bounds_ok = ref true in
+        let mutable bounds_ok = true in
         for gc = 0 to g_coarse - 1 do
           if not
                (Units.to_float target_bounds_ev.(gc)
                 > Units.to_float target_bounds_ev.(gc + 1))
-          then bounds_ok := false
+          then bounds_ok <- false
         done;
-        if (not !bounds_ok) || Units.to_float target_bounds_ev.(g_coarse) <= 0.0
-        then Error "target_bounds_ev must be strictly descending and positive"
+        if (not bounds_ok) || not (Units.to_float target_bounds_ev.(g_coarse) > 0.0)
+        then Error Invalid_target_bounds
         else (
           let approx_eq a b =
             Float.abs (a -. b) <= 1e-4 *. Float.max 1e-12 (Float.abs a)
           in
           let fine_cut_indices = Array.make (g_coarse + 1) (-1) in
-          let search_start = ref 0 in
-          let align_err = ref None in
+          let mutable search_start = 0 in
+          let mutable align_err = None in
           for gc = 0 to g_coarse do
-            let tgt = Units.to_float target_bounds_ev.(gc) in
-            let found = ref (-1) in
-            for hf = !search_start to g_fine do
-              if !found < 0 && approx_eq (Units.to_float fine_bounds.(hf)) tgt
-              then (
-                found := hf;
-                search_start := hf + 1)
-            done;
-            if !found < 0
-            then
-              align_err
-              := Some
-                   (Printf.sprintf
-                      "target bound %.12g eV not present in fine energy grid"
-                      tgt)
-            else fine_cut_indices.(gc) <- !found
+            if Option.is_none align_err
+            then (
+              let tgt = Units.to_float target_bounds_ev.(gc) in
+              let mutable found = -1 in
+              for hf = search_start to g_fine do
+                if found < 0 && approx_eq (Units.to_float fine_bounds.(hf)) tgt
+                then (
+                  found <- hf;
+                  search_start <- hf + 1)
+              done;
+              if found < 0
+              then align_err <- Some (Unaligned_target_bound (F.of_float tgt))
+              else fine_cut_indices.(gc) <- found)
           done;
-          match !align_err with
-          | Some msg -> Error msg
+          match align_err with
+          | Some e -> Error e
           | None ->
             if fine_cut_indices.(0) <> 0 || fine_cut_indices.(g_coarse) <> g_fine
-            then
-              Error
-                "target_bounds_ev must span exact full fine-group endpoints [E_0, E_G]"
+            then Error Target_endpoints_mismatch
             else (
               let fine_to_coarse = Array.make g_fine 0 in
               for gc = 0 to g_coarse - 1 do
@@ -1069,35 +1277,43 @@ let validate_collapse_inputs
 ;;
 
 let dense_to_csr ~(g_coarse : int) ~(keep_diag : bool) (dense : float array) : csr_matrix =
+  if g_coarse < 0 || Array.length dense <> g_coarse * g_coarse
+  then invalid_arg "Collapse.dense_to_csr: dense matrix length is not g_coarse * g_coarse";
   let indptr = Array.make (g_coarse + 1) 0 in
   let mutable nnz = 0 in
   for dst = 0 to g_coarse - 1 do
-    indptr.(dst) <- nnz;
+    Array.unsafe_set indptr dst nnz;
     let row = dst * g_coarse in
     for src = 0 to g_coarse - 1 do
-      let v = dense.(row + src) in
+      let v = Array.unsafe_get dense (row + src) in
       if v <> 0.0 || (keep_diag && dst = src) then nnz <- nnz + 1
     done
   done;
-  indptr.(g_coarse) <- nnz;
+  Array.unsafe_set indptr g_coarse nnz;
   let indices = Array.make nnz 0 in
   let values = Array.make nnz 0.0 in
   let mutable pos = 0 in
   for dst = 0 to g_coarse - 1 do
     let row = dst * g_coarse in
     for src = 0 to g_coarse - 1 do
-      let v = dense.(row + src) in
+      let v = Array.unsafe_get dense (row + src) in
       if v <> 0.0 || (keep_diag && dst = src)
       then (
-        indices.(pos) <- src;
-        values.(pos) <- v;
+        Array.unsafe_set indices pos src;
+        Array.unsafe_set values pos v;
         pos <- pos + 1)
     done
   done;
   { n_rows = g_coarse; n_cols = g_coarse; indptr; indices; values }
 ;;
 
+(** Condenses all nuclides for one region in two passes:
+    1) collapse [sigma_inf], [l >= 1] scatter, and [f_factors] (current-weighted for
+       [p1_transport]);
+    2) solve coarse Bondarenko [sigma0] for self-shielded [l = 0] scatter + diagonal
+       closure, fission spectra, and transmutation ratios. *)
 let collapse_region_nuclides
+  ?(log = Atome_log.noop)
   ~(b : bundle)
   ~(rx : rx_indices)
   ~(grid : ss_grid)
@@ -1151,14 +1367,21 @@ let collapse_region_nuclides
           done
         done;
         let n_l = Array.length nuc.scatter_l in
+        (* Wait to build dense l=0 scatter until Pass 2, because Pass 2 enforces
+           Bondarenko self-shielded off-diagonal scaling and GROUPR diagonal closure.
+           Still keep an [indptr] of length [g_coarse + 1] so the coarse Bondarenko solve
+           that runs on the pass-1 nuclides between the two passes stays safe. *)
         let scatter_hi =
           Array.init n_l (fun l ->
             if l = 0
             then
-              dense_to_csr
-                ~g_coarse
-                ~keep_diag:true
-                (Array.make (g_coarse * g_coarse) 0.0)
+              (* Empty CSR placeholder (indptr length G+1) replaced in Pass 2. *)
+              { n_rows = g_coarse
+              ; n_cols = g_coarse
+              ; indptr = Array.make (g_coarse + 1) 0
+              ; indices = [||]
+              ; values = [||]
+              }
             else (
               let mf = nuc.scatter_l.(l) in
               let wl = if l = 1 then w1_spectrum else flux_spectrum in
@@ -1217,25 +1440,23 @@ let collapse_region_nuclides
               if tr > 0.0 then tr else st))
           else Array.init g_fine (fun hf -> nuc.sigma_inf.((rx.idx_t * g_fine) + hf))
         in
-        let ss_weights_by_rx =
+        let ones_fine = lazy (Array.make g_fine 1.0) in
+        let ss_weight_arr_and_off =
           Array.init n_rx_ss (fun rx_ss ->
             match b.meta.rx_ss_names.(rx_ss) with
-            | "total" ->
-              Array.init g_fine (fun hf -> nuc.sigma_inf.((rx.idx_t * g_fine) + hf))
-            | "capture" ->
-              Array.init g_fine (fun hf -> nuc.sigma_inf.((rx.idx_c * g_fine) + hf))
-            | "fission" ->
-              Array.init g_fine (fun hf -> nuc.sigma_inf.((rx.idx_f * g_fine) + hf))
-            | "elastic" -> sig_el_fine
-            | "p1_transport" -> sig_tr_fine
-            | _ -> Array.make g_fine 1.0)
+            | "total" -> nuc.sigma_inf, rx.idx_t * g_fine
+            | "capture" -> nuc.sigma_inf, rx.idx_c * g_fine
+            | "fission" -> nuc.sigma_inf, rx.idx_f * g_fine
+            | "elastic" -> sig_el_fine, 0
+            | "p1_transport" -> sig_tr_fine, 0
+            | _ -> Lazy.force ones_fine, 0)
         in
         let f_factors = Array.make (n_rx_ss * n_t * n_s0 * g_coarse) 1.0 in
         for rx_ss = 0 to n_rx_ss - 1 do
           let is_p1 = rx_ss_is_p1_tr.(rx_ss) in
           let w_spec = if is_p1 then w1_spectrum else flux_spectrum in
           let w_c = if is_p1 then w1_coarse else w0_coarse in
-          let rx_w = ss_weights_by_rx.(rx_ss) in
+          let rx_w, rx_w_off = ss_weight_arr_and_off.(rx_ss) in
           for it = 0 to n_t - 1 do
             for is = 0 to n_s0 - 1 do
               let fine_base = ((((rx_ss * n_t) + it) * n_s0) + is) * g_fine in
@@ -1248,7 +1469,7 @@ let collapse_region_nuclides
                 for hf = fine_cut_indices.(gc) to fine_cut_indices.(gc + 1) - 1 do
                   let fv = nuc.f_factors.(fine_base + hf) in
                   let w_hf = w_spec.(hf) in
-                  let rr_w = rx_w.(hf) *. w_hf in
+                  let rr_w = rx_w.(rx_w_off + hf) *. w_hf in
                   num <- num +. (fv *. rr_w);
                   den <- den +. rr_w;
                   fallback_num <- fallback_num +. (fv *. w_hf)
@@ -1311,6 +1532,7 @@ let collapse_region_nuclides
           ~all_nuclides:pass1_nucs
           ~active:active_c
       in
+      log_bondarenko_convergence ~log ~solver:"coarse_collapse" ~temp_k mc;
       Some mc.fel_table
   in
   (* Pass 2: finalize self-shielded scatter_l.(0), incident-energy chi_prompt /
@@ -1320,23 +1542,22 @@ let collapse_region_nuclides
       let c1 = pass1_nucs.(idx_n) in
       let sigma_inf = c1.sigma_inf in
       let k_ss = fine_ss_pos.(idx_n) in
-      let fel_fine =
+      let k_fine_off = k_ss * g_fine in
+      let k_coarse_off = k_ss * g_coarse in
+      let[@inline] fel_fine_at hf =
         match ss_reg with
-        | Some (_, mr) when k_ss >= 0 ->
-          Array.init g_fine (fun hf -> mr.fel_table.((k_ss * g_fine) + hf))
-        | _ -> Array.make g_fine 1.0
+        | Some (_, mr) when k_ss >= 0 -> mr.fel_table.(k_fine_off + hf)
+        | _ -> 1.0
       in
-      let ff_fine =
+      let[@inline] ff_fine_at hf =
         match ss_reg with
-        | Some (_, mr) when k_ss >= 0 ->
-          Array.init g_fine (fun hf -> mr.ff_table.((k_ss * g_fine) + hf))
-        | _ -> Array.make g_fine 1.0
+        | Some (_, mr) when k_ss >= 0 -> mr.ff_table.(k_fine_off + hf)
+        | _ -> 1.0
       in
-      let fel_coarse =
+      let[@inline] fel_coarse_at gc =
         match fel_coarse_by_k with
-        | Some tbl when k_ss >= 0 ->
-          Array.init g_coarse (fun gc -> Float.max 1e-6 tbl.((k_ss * g_coarse) + gc))
-        | _ -> Array.make g_coarse 1.0
+        | Some tbl when k_ss >= 0 -> Float.max 1e-6 tbl.(k_coarse_off + gc)
+        | _ -> 1.0
       in
       let n_l = Array.length c1.scatter_l in
       let scatter_l = Array.copy c1.scatter_l in
@@ -1354,11 +1575,14 @@ let collapse_region_nuclides
             then
               dense.(d_off + src_c)
               <- dense.(d_off + src_c)
-                 +. (fel_fine.(src_h) *. mf.values.(k) *. flux_spectrum.(src_h))
+                 +. (fel_fine_at src_h *. mf.values.(k) *. flux_spectrum.(src_h))
           done
         done;
+        let mutable groups_rescaled = 0 in
+        let mutable min_scale = 1.0 in
+        let mutable negative_diags = 0 in
         for src = 0 to g_coarse - 1 do
-          let denom = fel_coarse.(src) *. w0_coarse.(src) in
+          let denom = fel_coarse_at src *. w0_coarse.(src) in
           let mutable off = 0.0 in
           for dst = 0 to g_coarse - 1 do
             if dst <> src
@@ -1372,21 +1596,39 @@ let collapse_region_nuclides
           let sig_n2n = sigma_inf.((rx.idx_n2n * g_coarse) + src) in
           let sig_n3n =
             match rx.idx_n3n with
-            | Some i3 -> sigma_inf.((i3 * g_coarse) + src)
-            | None -> 0.0
+            | This i3 -> sigma_inf.((i3 * g_coarse) + src)
+            | Null -> 0.0
           in
           let avail = sig_t -. sig_a +. sig_n2n +. (2.0 *. sig_n3n) in
           if avail >= 0.0 && off > avail && off > 0.0
           then (
             let scale = avail /. off in
+            groups_rescaled <- groups_rescaled + 1;
+            if scale < min_scale then min_scale <- scale;
             for dst = 0 to g_coarse - 1 do
               if dst <> src
               then
                 dense.((dst * g_coarse) + src) <- dense.((dst * g_coarse) + src) *. scale
             done;
             dense.((src * g_coarse) + src) <- 0.0)
-          else dense.((src * g_coarse) + src) <- avail -. off
+          else (
+            let diag = avail -. off in
+            if diag < 0.0 then negative_diags <- negative_diags + 1;
+            dense.((src * g_coarse) + src) <- diag)
         done;
+        let groups_rescaled = groups_rescaled in
+        let min_scale = min_scale in
+        let negative_diags = negative_diags in
+        if groups_rescaled > 0 || negative_diags > 0
+        then (
+          let zai = Nuclide_id.to_int nuc.zai in
+          [%log.t.warn
+            log
+              "scatter matrix closure rescale"
+              (zai : int)
+              (groups_rescaled : int)
+              (min_scale : float)
+              (negative_diags : int)]);
         scatter_l.(0) <- dense_to_csr ~g_coarse ~keep_diag:true dense);
       (* Incident-energy fission-rate weighted chi_prompt & condensed chi_matrix *)
       let chi_prompt = Array.make g_coarse 0.0 in
@@ -1394,11 +1636,11 @@ let collapse_region_nuclides
         match nuc.chi_matrix with
         | None ->
           for gc = 0 to g_coarse - 1 do
-            let acc = ref 0.0 in
+            let mutable acc = 0.0 in
             for hf = fine_cut_indices.(gc) to fine_cut_indices.(gc + 1) - 1 do
-              acc := !acc +. nuc.chi_prompt.(hf)
+              acc <- acc +. nuc.chi_prompt.(hf)
             done;
-            chi_prompt.(gc) <- !acc
+            chi_prompt.(gc) <- acc
           done;
           None
         | Some cm ->
@@ -1407,7 +1649,7 @@ let collapse_region_nuclides
           for src_h = 0 to g_fine - 1 do
             let w =
               nuc.nu_prompt.(src_h)
-              *. ff_fine.(src_h)
+              *. ff_fine_at src_h
               *. nuc.sigma_inf.((rx.idx_f * g_fine) + src_h)
               *. flux_spectrum.(src_h)
             in
@@ -1446,11 +1688,11 @@ let collapse_region_nuclides
           if wf_tot <= 0.0 || Array.fold_left ( +. ) 0.0 chi_prompt <= 0.0
           then
             for gc = 0 to g_coarse - 1 do
-              let acc = ref 0.0 in
+              let mutable acc = 0.0 in
               for hf = fine_cut_indices.(gc) to fine_cut_indices.(gc + 1) - 1 do
-                acc := !acc +. nuc.chi_prompt.(hf)
+                acc <- acc +. nuc.chi_prompt.(hf)
               done;
-              chi_prompt.(gc) <- !acc
+              chi_prompt.(gc) <- acc
             done;
           Some (dense_to_csr ~g_coarse ~keep_diag:false dense_cm)
       in
@@ -1462,45 +1704,50 @@ let collapse_region_nuclides
         done;
       let chi_delayed = Array.make (i_del * g_coarse) 0.0 in
       for d = 0 to i_del - 1 do
-        let sum_cd = ref 0.0 in
+        let mutable sum_cd = 0.0 in
         for gc = 0 to g_coarse - 1 do
-          let acc = ref 0.0 in
+          let mutable acc = 0.0 in
           for hf = fine_cut_indices.(gc) to fine_cut_indices.(gc + 1) - 1 do
-            acc := !acc +. nuc.chi_delayed.((d * g_fine) + hf)
+            acc <- acc +. nuc.chi_delayed.((d * g_fine) + hf)
           done;
-          chi_delayed.((d * g_coarse) + gc) <- !acc;
-          sum_cd := !sum_cd +. !acc
+          chi_delayed.((d * g_coarse) + gc) <- acc;
+          sum_cd <- sum_cd +. acc
         done;
-        if !sum_cd > 0.0
+        if sum_cd > 0.0
         then
           for gc = 0 to g_coarse - 1 do
             chi_delayed.((d * g_coarse) + gc)
-            <- chi_delayed.((d * g_coarse) + gc) /. !sum_cd
+            <- chi_delayed.((d * g_coarse) + gc) /. sum_cd
           done
       done;
-      let collapse_fiss_vec vec =
-        Array.init g_coarse (fun gc ->
-          let num = ref 0.0 in
-          let den = ref 0.0 in
-          let fb = ref 0.0 in
+      let collapse_fiss_vec_into ~src ~src_off ~dst ~dst_off =
+        for gc = 0 to g_coarse - 1 do
+          let mutable num = 0.0 in
+          let mutable den = 0.0 in
+          let mutable fb = 0.0 in
           for hf = fine_cut_indices.(gc) to fine_cut_indices.(gc + 1) - 1 do
+            let v = src.(src_off + hf) in
             let wf =
-              ff_fine.(hf)
+              ff_fine_at hf
               *. nuc.sigma_inf.((rx.idx_f * g_fine) + hf)
               *. flux_spectrum.(hf)
             in
-            num := !num +. (vec.(hf) *. wf);
-            den := !den +. wf;
-            fb := !fb +. (vec.(hf) *. flux_spectrum.(hf))
+            num <- num +. (v *. wf);
+            den <- den +. wf;
+            fb <- fb +. (v *. flux_spectrum.(hf))
           done;
-          if !den > 0.0 then !num /. !den else !fb /. w0_coarse.(gc))
+          dst.(dst_off + gc) <- (if den > 0.0 then num /. den else fb /. w0_coarse.(gc))
+        done
       in
-      let nu_prompt = collapse_fiss_vec nuc.nu_prompt in
+      let nu_prompt = Array.make g_coarse 0.0 in
+      collapse_fiss_vec_into ~src:nuc.nu_prompt ~src_off:0 ~dst:nu_prompt ~dst_off:0;
       let nu_delayed = Array.make (i_del * g_coarse) 0.0 in
       for d = 0 to i_del - 1 do
-        let slice = Array.sub nuc.nu_delayed (d * g_fine) g_fine in
-        let cslice = collapse_fiss_vec slice in
-        Array.blit cslice 0 nu_delayed (d * g_coarse) g_coarse
+        collapse_fiss_vec_into
+          ~src:nuc.nu_delayed
+          ~src_off:(d * g_fine)
+          ~dst:nu_delayed
+          ~dst_off:(d * g_coarse)
       done;
       let transmutation_rx_xs_fine rx_id hf =
         match rx_id with
@@ -1508,12 +1755,17 @@ let collapse_region_nuclides
         | 1 -> nuc.sigma_inf.((rx.idx_n2n * g_fine) + hf)
         | 2 ->
           (match rx.idx_np with
-           | Some inp -> nuc.sigma_inf.((inp * g_fine) + hf)
-           | None -> 0.0)
+           | This inp -> nuc.sigma_inf.((inp * g_fine) + hf)
+           | Null -> 0.0)
         | 3 ->
           (match rx.idx_na with
-           | Some ina -> nuc.sigma_inf.((ina * g_fine) + hf)
-           | None -> 0.0)
+           | This ina -> nuc.sigma_inf.((ina * g_fine) + hf)
+           | Null -> 0.0)
+        | 4 ->
+          (* (n,n') isomeric ratios are weighted by the inelastic rate, not capture. *)
+          (match rx.idx_inel with
+           | This iin -> nuc.sigma_inf.((iin * g_fine) + hf)
+           | Null -> 0.0)
         | _ -> nuc.sigma_inf.((rx.idx_c * g_fine) + hf)
       in
       let kt = Array.length nuc.transmutation_branching.rx_id in
@@ -1521,18 +1773,18 @@ let collapse_region_nuclides
       for t = 0 to kt - 1 do
         let rx_id = nuc.transmutation_branching.rx_id.(t) in
         for gc = 0 to g_coarse - 1 do
-          let num = ref 0.0 in
-          let den = ref 0.0 in
-          let fb = ref 0.0 in
+          let mutable num = 0.0 in
+          let mutable den = 0.0 in
+          let mutable fb = 0.0 in
           for hf = fine_cut_indices.(gc) to fine_cut_indices.(gc + 1) - 1 do
             let br = nuc.transmutation_branching.isomeric_ratios.((t * g_fine) + hf) in
             let w_rr = transmutation_rx_xs_fine rx_id hf *. flux_spectrum.(hf) in
-            num := !num +. (br *. w_rr);
-            den := !den +. w_rr;
-            fb := !fb +. (br *. flux_spectrum.(hf))
+            num <- num +. (br *. w_rr);
+            den <- den +. w_rr;
+            fb <- fb +. (br *. flux_spectrum.(hf))
           done;
           isomeric_ratios.((t * g_coarse) + gc)
-          <- (if !den > 0.0 then !num /. !den else !fb /. w0_coarse.(gc))
+          <- (if den > 0.0 then num /. den else fb /. w0_coarse.(gc))
         done
       done;
       { c1 with
@@ -1591,9 +1843,9 @@ let collapse_sph_factors
       else if Array.length mu = g_fine
       then (
         let sp =
-          match find_index region_ids reg with
-          | Some r -> reg_spectra.(r)
-          | None -> default_flux
+          match find_index_null region_ids reg with
+          | This r -> reg_spectra.(r)
+          | Null -> default_flux
         in
         let mu_c =
           Array.init g_coarse (fun gc ->
@@ -1608,27 +1860,81 @@ let collapse_sph_factors
         loop (i + 1) ((reg, mu_c) :: acc))
       else
         Error
-          (Printf.sprintf
-             "SPH region '%s' length %d matches neither g_fine=%d nor g_coarse=%d"
-             reg
-             (Array.length mu)
-             g_fine
-             g_coarse))
+          (Sph_length_mismatch { region = reg; got = Array.length mu; g_fine; g_coarse }))
   in
   loop 0 []
 ;;
 
-(** Collapses a fine-group bundle onto a strictly nested coarse energy grid via
-    flux/current condensation (ATOME-SPEC-01 Eq. 3.3), enforcing NJOY GROUPR diagonal
-    closure on l=0. *)
+(* - Public Collapse API ---------------------------------------------------- *)
+
+(** Builds the output [Types.bundle] from condensed arrays, clears schema 2.0 covariances
+    (incompatible with collapsed energy grids), and validates invariants. *)
+let finalize_collapsed_bundle
+  ~validate
+  ~b
+  ~g_fine
+  ~g_coarse
+  ~fine_cut_indices
+  ~target_bounds_ev
+  ~reg_spectra
+  ~sph_factors
+  ~nuclides
+  ~region_nuclides
+  =
+  let collapsed =
+    { meta = { b.meta with energy_bounds_ev = target_bounds_ev }
+    ; inv_velocity_s_per_cm =
+        collapse_reg_g_arr
+          ~g_fine
+          ~g_coarse
+          ~fine_cut_indices
+          ~reg_spectra
+          b.inv_velocity_s_per_cm
+    ; escape_xs =
+        { b.escape_xs with
+          dancoff =
+            collapse_reg_g_arr
+              ~g_fine
+              ~g_coarse
+              ~fine_cut_indices
+              ~reg_spectra
+              b.escape_xs.dancoff
+        ; sigma_e_cm_inv =
+            collapse_reg_g_arr
+              ~g_fine
+              ~g_coarse
+              ~fine_cut_indices
+              ~reg_spectra
+              b.escape_xs.sigma_e_cm_inv
+        }
+    ; decay_heat = b.decay_heat
+    ; sph_factors
+    ; pin_form_factors = b.pin_form_factors
+    ; nuclides
+    ; region_nuclides
+    ; covariances = [||]
+    }
+  in
+  if validate
+  then (
+    match Validate.validate_bundle collapsed with
+    | Error e -> Error (Validation e)
+    | Ok () -> Ok collapsed)
+  else Ok collapsed
+;;
+
+(** Collapses a fine-group bundle onto strictly nested coarse energy grid via flux/current
+    condensation (ATOME-SPEC-01 Eq. 3.3), enforcing NJOY GROUPR diagonal closure on l=0. *)
 let collapse_bundle
+  ?(log = Atome_log.noop)
   ?(validate = true)
   ~(target_bounds_ev : Units.ev Units.qty array)
   ~(flux_spectrum : float array)
   ?current_spectrum
   (b : bundle)
-  : (bundle, string) result
+  : (bundle, Atome_error.Collapse.t) result
   =
+  let log = Atome_log.with_tags log [ "stage", "collapse" ] in
   let g_fine = Array.length b.meta.energy_bounds_ev - 1 in
   let g_coarse = Array.length target_bounds_ev - 1 in
   match validate_collapse_inputs ~target_bounds_ev ~flux_spectrum ?current_spectrum b with
@@ -1653,6 +1959,7 @@ let collapse_bundle
         | Ok sph_factors ->
           let nuclides =
             collapse_region_nuclides
+              ~log
               ~b
               ~rx
               ~grid
@@ -1663,46 +1970,17 @@ let collapse_bundle
               ~w1_spectrum
               ()
           in
-          let collapsed =
-            { meta = { b.meta with energy_bounds_ev = target_bounds_ev }
-            ; inv_velocity_s_per_cm =
-                collapse_reg_g_arr
-                  ~g_fine
-                  ~g_coarse
-                  ~fine_cut_indices
-                  ~reg_spectra
-                  b.inv_velocity_s_per_cm
-            ; escape_xs =
-                { b.escape_xs with
-                  dancoff =
-                    collapse_reg_g_arr
-                      ~g_fine
-                      ~g_coarse
-                      ~fine_cut_indices
-                      ~reg_spectra
-                      b.escape_xs.dancoff
-                ; sigma_e_cm_inv =
-                    collapse_reg_g_arr
-                      ~g_fine
-                      ~g_coarse
-                      ~fine_cut_indices
-                      ~reg_spectra
-                      b.escape_xs.sigma_e_cm_inv
-                }
-            ; decay_heat = b.decay_heat
-            ; sph_factors
-            ; pin_form_factors = b.pin_form_factors
-            ; nuclides
-            ; region_nuclides = [||]
-            ; covariances = [||]
-            }
-          in
-          if validate
-          then (
-            match Validate.validate_bundle collapsed with
-            | Error _ as e -> e
-            | Ok () -> Ok collapsed)
-          else Ok collapsed))
+          finalize_collapsed_bundle
+            ~validate
+            ~b
+            ~g_fine
+            ~g_coarse
+            ~fine_cut_indices
+            ~target_bounds_ev
+            ~reg_spectra
+            ~sph_factors
+            ~nuclides
+            ~region_nuclides:[||]))
 ;;
 
 (** Coupled multi-region 1968G->33G collapse: solves coupled per-region spectra
@@ -1711,14 +1989,18 @@ let collapse_bundle
     current-weighted [f_p1], and stores the driver ([ic_mox] or region 0) collapsed
     library at [/nuclides/]. *)
 let collapse_bundle_multiregion
+  ?(log = Atome_log.noop)
   ?(validate = true)
   ~(target_bounds_ev : Units.ev Units.qty array)
   ?(default_temp_k = 900.0)
   ?(region_mixtures = default_spx_region_mixtures)
   (b : bundle)
-  : (bundle, string) result
+  : (bundle, Atome_error.Collapse.t) result
   =
-  match solve_multiregion_slowing_down_spectra ~default_temp_k ~region_mixtures b with
+  let log = Atome_log.with_tags log [ "stage", "collapse" ] in
+  match
+    solve_multiregion_slowing_down_spectra ~log ~default_temp_k ~region_mixtures b
+  with
   | Error _ as e -> e
   | Ok reg_sols ->
     let driver =
@@ -1755,7 +2037,9 @@ let collapse_bundle_multiregion
            | Error _ as e -> e
            | Ok sph_factors ->
              let collapse_one (rs : region_spectrum_data) =
+               let reg_log = Atome_log.with_tags log [ "region", rs.reg_id ] in
                collapse_region_nuclides
+                 ~log:reg_log
                  ~b
                  ~rx
                  ~grid
@@ -1779,44 +2063,15 @@ let collapse_bundle_multiregion
                | Some (_, n) -> n
                | None -> snd region_nuclides.(0)
              in
-             let collapsed =
-               { meta = { b.meta with energy_bounds_ev = target_bounds_ev }
-               ; inv_velocity_s_per_cm =
-                   collapse_reg_g_arr
-                     ~g_fine
-                     ~g_coarse
-                     ~fine_cut_indices
-                     ~reg_spectra
-                     b.inv_velocity_s_per_cm
-               ; escape_xs =
-                   { b.escape_xs with
-                     dancoff =
-                       collapse_reg_g_arr
-                         ~g_fine
-                         ~g_coarse
-                         ~fine_cut_indices
-                         ~reg_spectra
-                         b.escape_xs.dancoff
-                   ; sigma_e_cm_inv =
-                       collapse_reg_g_arr
-                         ~g_fine
-                         ~g_coarse
-                         ~fine_cut_indices
-                         ~reg_spectra
-                         b.escape_xs.sigma_e_cm_inv
-                   }
-               ; decay_heat = b.decay_heat
-               ; sph_factors
-               ; pin_form_factors = b.pin_form_factors
-               ; nuclides = driver_nuclides
-               ; region_nuclides
-               ; covariances = [||]
-               }
-             in
-             if validate
-             then (
-               match Validate.validate_bundle collapsed with
-               | Error _ as e -> e
-               | Ok () -> Ok collapsed)
-             else Ok collapsed)))
+             finalize_collapsed_bundle
+               ~validate
+               ~b
+               ~g_fine
+               ~g_coarse
+               ~fine_cut_indices
+               ~target_bounds_ev
+               ~reg_spectra
+               ~sph_factors
+               ~nuclides:driver_nuclides
+               ~region_nuclides)))
 ;;

@@ -1,6 +1,9 @@
 open Atome_units
 open Types
 
+(* - Default Grids & Reference Constants ------------------------------------ *)
+
+(** Canonical synthetic reaction rows aligned with [Gendf.rx_names]. *)
 let default_rx_names =
   [| "total"
    ; "absorption"
@@ -14,21 +17,27 @@ let default_rx_names =
   |]
 ;;
 
+(** Canonical 5 self-shielded reactions along axis 0 of [f_factors]. *)
 let default_rx_ss_names = [| "total"; "capture"; "fission"; "elastic"; "p1_transport" |]
 
+(** Standard 8-group JEFF-3.3 delayed neutron precursor decay constants [s^-1]. *)
 let jeff_delayed_lambda =
   Array.map
     Units.s_inv
     [| 0.01246; 0.02829; 0.04252; 0.13304; 0.29247; 0.66649; 1.63478; 3.55460 |]
 ;;
 
+(** Synthetic self-shielding temperatures [K] and dilution grid [barn]. *)
 let default_temp_grid = Array.map Units.kelvin [| 293.6; 600.0; 900.0; 1200.0 |]
+
 let default_s0_grid = Array.map Units.barn [| 1.0e4; 1.0e3; 1.0e2; 1.0e1 |]
+
+(* - Matrix & Bundle Constructors ------------------------------------------- *)
 
 let must_zai z a isomer =
   match Nuclide_id.make ~z ~a ~isomer with
   | Ok id -> id
-  | Error msg -> failwith msg
+  | Error e -> failwith (Atome_error.Nuclide_id.to_string e)
 ;;
 
 (** Dense GxG (row = dst g', col = src g) to CSR, computing diagonal `g -> g` via NJOY
@@ -37,39 +46,44 @@ let must_zai z a isomer =
 let build_s0_csr_with_groupr_closure ~g ~sig_t ~sig_a ~sig_n2n ~off_diag_dense =
   let dense = Array.make (g * g) 0.0 in
   for src = 0 to g - 1 do
-    let off_sum = ref 0.0 in
+    let mutable off_sum = 0.0 in
     for dst = 0 to g - 1 do
       if dst <> src
       then (
         let v = off_diag_dense.((dst * g) + src) in
         dense.((dst * g) + src) <- v;
-        off_sum := !off_sum +. v)
+        off_sum <- off_sum +. v)
     done;
-    let diag = sig_t.(src) -. sig_a.(src) +. sig_n2n.(src) -. !off_sum in
+    let diag = sig_t.(src) -. sig_a.(src) +. sig_n2n.(src) -. off_sum in
     dense.((src * g) + src) <- diag
   done;
+  (* Reverse-accumulate indices/values once and reverse at the end to avoid quadratic
+     [List.length] or re-allocations when compacting large synthetic matrices. *)
   let indptr = Array.make (g + 1) 0 in
-  let idx_list = ref [] in
-  let val_list = ref [] in
+  let mutable nnz = 0 in
+  let mutable idx_list = [] in
+  let mutable val_list = [] in
   for dst = 0 to g - 1 do
-    indptr.(dst) <- List.length !idx_list;
+    indptr.(dst) <- nnz;
     for src = 0 to g - 1 do
       let v = dense.((dst * g) + src) in
       if v <> 0.0 || dst = src
       then (
-        idx_list := src :: !idx_list;
-        val_list := v :: !val_list)
+        idx_list <- src :: idx_list;
+        val_list <- v :: val_list;
+        nnz <- nnz + 1)
     done
   done;
-  indptr.(g) <- List.length !idx_list;
+  indptr.(g) <- nnz;
   { n_rows = g
   ; n_cols = g
   ; indptr
-  ; indices = Array.of_list (List.rev !idx_list)
-  ; values = Array.of_list (List.rev !val_list)
+  ; indices = Array.of_list (List.rev idx_list)
+  ; values = Array.of_list (List.rev val_list)
   }
 ;;
 
+(** Builds an empty [g x g] CSR scatter matrix with zero non-zeros. *)
 let zero_csr g =
   { n_rows = g; n_cols = g; indptr = Array.make (g + 1) 0; indices = [||]; values = [||] }
 ;;
@@ -262,6 +276,8 @@ let make_two_group_analytic () : bundle =
   }
 ;;
 
+(** Standard ERANOS / ECCO 33-group fast-reactor energy boundaries [eV], descending from
+    19.64 MeV to 1e-5 eV (34 boundary points -> 33 energy groups). *)
 let ecco33_bounds_ev =
   [| 1.9640e7
    ; 1.0000e7
@@ -438,8 +454,8 @@ let make_ecco33_smoke () : bundle =
 ;;
 
 (** Synthetic 2-group bundle containing B-10 (ZAI 50100) with tiny MT102 radiative
-    capture, large MT107 (n,alpha), and exact absorption = capture + fission + np + nalpha
-    (CR-X01). *)
+    capture, large MT107 (n,alpha), and exact absorption = capture + fission + np +
+    nalpha. *)
 let make_b10_absorber_test () : bundle =
   let base = make_two_group_analytic () in
   let g = 2 in
@@ -514,7 +530,7 @@ let make_b10_absorber_test () : bundle =
 let make_ring_pin_form_factors ~outer_ring ~slope =
   let n_pin = (3 * outer_ring * (outer_ring + 1)) + 1 in
   let raw = Array.make n_pin 1.0 in
-  let idx = ref 1 in
+  let mutable idx = 1 in
   for ring = 1 to outer_ring do
     let len = 6 * ring in
     let r_frac = float_of_int ring /. float_of_int outer_ring in
@@ -522,8 +538,8 @@ let make_ring_pin_form_factors ~outer_ring ~slope =
     for pos = 0 to len - 1 do
       (* Mild azimuthal 6-fold variation near inter-wrapper corner channels *)
       let corner_mod = if pos mod ring = 0 then 1.008 else 0.998 in
-      raw.(!idx) <- val_r *. corner_mod;
-      incr idx
+      raw.(idx) <- val_r *. corner_mod;
+      idx <- idx + 1
     done
   done;
   let mean = Array.fold_left ( +. ) 0.0 raw /. float_of_int n_pin in
@@ -582,7 +598,7 @@ let make_spx_v15_ecco33 () : bundle =
            Nuclide_id.make ~z:(zai / 10_000) ~a:(zai mod 10_000 / 10) ~isomer:(zai mod 10)
          with
          | Ok id -> id
-         | Error msg -> failwith msg)
+         | Error e -> failwith (Atome_error.Nuclide_id.to_string e))
     ; atomic_mass_amu = mass
     ; decay_lambda_s_inv = Units.s_inv 0.0
     ; lambda_sf_s_inv = Units.s_inv 0.0

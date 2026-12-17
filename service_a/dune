@@ -1,0 +1,9 @@
+; Every warning except those that clash with the code style: fragile matches (4),
+; partial record patterns (9), type-directed disambiguation (40-42), open shadowing
+; (44-45) and missing .mli (70). Dev builds turn them into errors, so dead code
+; (unused values, opens, fields, constructors) cannot accumulate.
+
+(env
+ (_
+  (flags
+   (:standard -w +a-4-9-40-41-42-44-45-70))))

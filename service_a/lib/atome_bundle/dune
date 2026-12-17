@@ -2,17 +2,26 @@
  (name atome_bundle)
  (public_name atome_service_a.bundle)
  (libraries
+  atome_error
+  atome_log
   atome_units
   atome_endf
+  ppx_log.types
+  unix
   yojson
   digestif
   bigarray
   stdlib_upstream_compatible)
+ (preprocess
+  (pps ppx_log))
  (foreign_stubs
   (language c)
   (names hdf5_stubs)
   (flags
    (:standard
+    -Wall
+    -Wextra
+    -Wpedantic
     (:include c_flags.sexp))))
  (c_library_flags
   (:standard

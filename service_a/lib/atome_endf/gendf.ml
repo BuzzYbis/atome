@@ -1,4 +1,30 @@
+(** NJOY2016 GROUPR GENDF tape parser: parses per-temperature blocks via zero-copy SoA
+    [Endf_record.tape], accumulates infinite-dilution scatter and P1 sums, and merges
+    temperatures into one self-shielded [gendf_nuclide]. *)
+
 open Atome_units
+open Import
+module F = Stdlib_upstream_compatible.Float_u
+module E = Atome_error.Gendf
+
+(* - Cold Error Builders ---------------------------------------------------- *)
+
+let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
+let[@cold] err_invalid_nz ~nz ~mat : ('a, E.t) result = Error (E.Invalid_nz { nz; mat })
+
+let[@cold] err_invalid_ntw ~ntw ~mat : ('a, E.t) result =
+  Error (E.Invalid_ntw { ntw; mat })
+;;
+
+let[@cold] err_invalid_ngn ~ngn ~mat : ('a, E.t) result =
+  Error (E.Invalid_ngn { ngn; mat })
+;;
+
+let[@cold] err_short_mf1_mt451_list ~len ~ntw ~nz ~ngn : ('a, E.t) result =
+  Error (E.Short_mf1_mt451_list { len; ntw; nz; ngn })
+;;
+
+(* - Block & Nuclide Types -------------------------------------------------- *)
 
 type sparse_entry =
   { dst : Group_idx.dst
@@ -73,6 +99,10 @@ type gendf_nuclide =
   (** [I_del * G] per-family delayed nu if available *)
   }
 
+(* - Reaction Grids, Indexing & Sparse Helpers ------------------------------ *)
+
+(** Canonical 11 reaction rows of [sigma_inf] (fixed schema order 0..10). Immutable so
+    parallel GENDF workers share it safely across domains. *)
 let rx_names_i : string iarray =
   [: "total"
    ; "absorption"
@@ -89,21 +119,22 @@ let rx_names_i : string iarray =
 ;;
 
 let rx_names = Iarray.to_array rx_names_i
-let is_fission_mt mt = mt = 18 || mt = 19 || mt = 20 || mt = 21 || mt = 38
+let[@zero_alloc] is_fission_mt mt = mt = 18 || mt = 19 || mt = 20 || mt = 21 || mt = 38
 
+(** Canonical 5 self-shielded reactions stored along axis 0 of [f_factors]. *)
 let rx_ss_names_i : string iarray =
   [: "total"; "capture"; "fission"; "elastic"; "p1_transport" :]
 ;;
 
 let rx_ss_names = Iarray.to_array rx_ss_names_i
 
-let njoy_to_atome_group ~ng ~ig_njoy =
+let[@zero_alloc] njoy_to_atome_group ~ng ~ig_njoy =
   (* NJOY indexes 1 (lowest energy) .. NG (highest energy). Atome indexes 0 (fastest) ..
      G-1 (slowest). *)
   ng - ig_njoy
 ;;
 
-let index_of_max_sigma0 arr =
+let[@zero_alloc] index_of_max_sigma0 arr =
   let mutable best = 0 in
   for i = 1 to Array.length arr - 1 do
     if Units.to_float arr.(i) > Units.to_float arr.(best) then best <- i
@@ -114,56 +145,98 @@ let index_of_max_sigma0 arr =
 (** Read MF=1/MT=451 LIST record while skipping the first [ntw] title words, which in
     NJOY2016 GROUPR output may hold Hollerith text or dummy floats. *)
 let read_mt451_list_tape ~ntw (tape : Endf_record.tape) (idx : int)
-  : (Endf_record.list_rec * int, string) result
+  : (Endf_record.list_rec * int, E.t) result
   =
-  Endf_record.read_list_tape ~skip_first:ntw tape idx
+  match Endf_record.read_list_tape ~skip_first:ntw tape idx with
+  | Ok _ as ok -> ok
+  | Error e -> err_endf e
 ;;
 
-let read_mt451_list ~ntw (cards : Endf_record.card array) (idx : int)
-  : (Endf_record.list_rec * int, string) result
-  =
-  read_mt451_list_tape ~ntw (Endf_record.tape_of_cards cards) idx
+(** Builds an empty [ng x ng] CSR matrix; when [keep_diag = true] pre-allocates zero
+    diagonal entries so downstream GROUPR closure checks always see a diagonal slot. *)
+let empty_csr ~ng ~keep_diag : csr_scatter =
+  if keep_diag
+  then
+    { n_rows = ng
+    ; n_cols = ng
+    ; indptr = Array.init (ng + 1) (fun i -> i)
+    ; indices = Array.init ng (fun i -> i)
+    ; values = Array.make ng 0.0
+    }
+  else
+    { n_rows = ng
+    ; n_cols = ng
+    ; indptr = Array.make (ng + 1) 0
+    ; indices = [||]
+    ; values = [||]
+    }
 ;;
 
+(** Converts row-major [dense] (row = dst, col = src) to CSR in two passes (count, then
+    fill) whose only allocations are the three CSR arrays, omitting zeros unless
+    [keep_diag && dst = src]. *)
 let csr_of_dense ~ng ~keep_diag (dense : float array) : csr_scatter =
   let indptr = Array.make (ng + 1) 0 in
   let mutable nnz = 0 in
   for dst = 0 to ng - 1 do
-    indptr.(dst) <- nnz;
+    Array.unsafe_set indptr dst nnz;
     let row = dst * ng in
     for src = 0 to ng - 1 do
-      let v = dense.(row + src) in
+      let v = Array.unsafe_get dense (row + src) in
       if v <> 0.0 || (keep_diag && dst = src) then nnz <- nnz + 1
     done
   done;
-  indptr.(ng) <- nnz;
+  Array.unsafe_set indptr ng nnz;
   let indices = Array.make nnz 0 in
   let values = Array.make nnz 0.0 in
   let mutable pos = 0 in
   for dst = 0 to ng - 1 do
     let row = dst * ng in
     for src = 0 to ng - 1 do
-      let v = dense.(row + src) in
+      let v = Array.unsafe_get dense (row + src) in
       if v <> 0.0 || (keep_diag && dst = src)
       then (
-        indices.(pos) <- src;
-        values.(pos) <- v;
+        Array.unsafe_set indices pos src;
+        Array.unsafe_set values pos v;
         pos <- pos + 1)
     done
   done;
   { n_rows = ng; n_cols = ng; indptr; indices; values }
 ;;
 
+(** Linear index in NJOY GROUPR LIST payload: [((slot * nz_sec + iz) * nl) + il]. *)
+let[@inline] [@zero_alloc] idx_flat ~nl ~nz_sec ~il ~iz ~slot =
+  (((slot * nz_sec) + iz) * nl) + il
+;;
+
+(** Writes group [at_g] into flat [[iz * ngn + at_g]]; broadcasts to all [nz] background
+    cross sections when NJOY stored an infinite-dilution-only section ([nz_sec = 1]). *)
+let[@inline] [@zero_alloc] fill_iz_group ~nz ~ngn ~nz_sec arr iz_src at_g v =
+  if nz_sec = 1 && nz > 1
+  then
+    for iz = 0 to nz - 1 do
+      Array.unsafe_set arr ((iz * ngn) + at_g) v
+    done
+  else if iz_src < nz
+  then Array.unsafe_set arr ((iz_src * ngn) + at_g) v
+;;
+
+(* - Per-Temperature Block Parsing ------------------------------------------ *)
+
+(** Parses one MF=1/MT=451 GENDF temperature block starting at card [start_i].
+    Optimization: reuses a single growable [list_buf] across every LIST record via
+    [read_list_tape_reuse] (avoiding per-record [float array] allocations) and compacts
+    dense scatter matrices to CSR only when [keep_scatter_if mat temp_k] selects it. *)
 let parse_temp_block_tape
   ?(keep_scatter_if = fun _ _ -> true)
   (tape : Endf_record.tape)
   (start_i : int)
-  : (gendf_temp_block * int, string) result
+  : (gendf_temp_block * int, E.t) result
   =
   let n = Endf_record.tape_length tape in
-  let list_buf = ref (Array.make 64 0.0) in
+  let mutable list_buf = Array.make 64 0.0 in
   match Endf_record.parse_cont_tape tape start_i with
-  | Error _ as e -> e
+  | Error e -> err_endf e
   | Ok head ->
     let za = int_of_float (Float.round head.c1) in
     let mat = head.mat in
@@ -171,13 +244,12 @@ let parse_temp_block_tape
     let nz = head.l2 in
     let ntw = head.n2 in
     if nz <= 0
-    then Error (Printf.sprintf "invalid NZ=%d in GENDF MF=1/MT=451 HEAD (MAT=%d)" nz mat)
+    then err_invalid_nz ~nz ~mat
     else if ntw < 0
-    then
-      Error (Printf.sprintf "invalid NTW=%d in GENDF MF=1/MT=451 HEAD (MAT=%d)" ntw mat)
+    then err_invalid_ntw ~ntw ~mat
     else (
       match Endf_record.za_liso_to_nuclide_id ~za ~liso:0 with
-      | Error _ as e -> e
+      | Error e -> err_endf e
       | Ok zai ->
         (match read_mt451_list_tape ~ntw tape (start_i + 1) with
          | Error _ as e -> e
@@ -188,16 +260,9 @@ let parse_temp_block_tape
            let temp_k = l_meta.head.c1 in
            let ngn = l_meta.head.l1 in
            if ngn <= 0
-           then Error (Printf.sprintf "invalid NGN=%d in GENDF MAT=%d" ngn mat)
+           then err_invalid_ngn ~ngn ~mat
            else if Array.length l_meta.values < ntw + nz + ngn + 1
-           then
-             Error
-               (Printf.sprintf
-                  "GENDF MF=1/MT=451 LIST length %d < ntw(%d)+nz(%d)+ngn(%d)+1"
-                  (Array.length l_meta.values)
-                  ntw
-                  nz
-                  ngn)
+           then err_short_mf1_mt451_list ~len:(Array.length l_meta.values) ~ntw ~nz ~ngn
            else (
              let sigma0_b =
                Array.init nz (fun iz -> Units.barn l_meta.values.(ntw + iz))
@@ -212,583 +277,488 @@ let parse_temp_block_tape
              let flux_by_mt = Hashtbl.create 16 in
              let p1_out_scatter = Array.make (nz * ngn) 0.0 in
              let fission_mat_dst = Array.make ngn 0.0 in
-             let fission_chi_dense : float array ref = ref [||] in
+             let mutable fission_chi_dense : float array = [||] in
              let keep_scatter = keep_scatter_if mat temp_k in
              (* Dense infinite-dilution non-fission scatter accumulators [l -> ngn*ngn],
-                allocated lazily only on the lowest-temperature block and immediately
-                compacted to CSR at the end of this temperature block (eliminates tens of
-                millions of boxed [scatter_entry] list nodes on 1968-group GENDF tapes). *)
-             let dense_inf : float array array ref = ref [||] in
-             let ensure_dense_l l =
-               let cur = !dense_inf in
-               if l >= Array.length cur
-               then (
-                 let next =
-                   Array.init (l + 1) (fun i ->
-                     if i < Array.length cur then cur.(i) else Array.make (ngn * ngn) 0.0)
-                 in
-                 dense_inf := next;
-                 next.(l))
-               else cur.(l)
-             in
+                allocated lazily on the lowest-temperature block and compacted to CSR at
+                block end. *)
+             let mutable dense_inf : float array array = [||] in
              let fission_chi_ig0 = Hashtbl.create 4 in
              let nu_delayed_by_family = Hashtbl.create 4 in
-             let delayed_lambda_ref = ref None in
-             let chi_delayed_ref = ref None in
-             let chi_delayed_abund_ref = ref None in
-             let legendre_max = ref 0 in
-             let idx_flat ~nl ~nz_sec ~il ~iz ~slot =
-               (((slot * nz_sec) + iz) * nl) + il
-             in
-             let fill_iz_group ~nz_sec arr iz_src at_g v =
-               if nz_sec = 1 && nz > 1
-               then
-                 for iz = 0 to nz - 1 do
-                   arr.((iz * ngn) + at_g) <- v
-                 done
-               else if iz_src < nz
-               then arr.((iz_src * ngn) + at_g) <- v
-             in
-             let iter_iz ~nz_sec f =
-               if nz_sec = 1 && nz > 1
-               then
-                 for iz_dst = 0 to nz - 1 do
-                   f ~iz_src:0 ~iz_dst
-                 done
-               else
-                 for iz = 0 to min nz nz_sec - 1 do
-                   f ~iz_src:iz ~iz_dst:iz
-                 done
-             in
-             let rec scan_section cursor =
-               if cursor >= n
-               then Ok cursor
-               else (
-                 let c_mat = tape.mat.(cursor) in
-                 let c_mf = tape.mf.(cursor) in
-                 let c_mt = tape.mt.(cursor) in
-                 if c_mat <> mat || (c_mf = 1 && c_mt = 451)
-                 then Ok cursor
-                 else if c_mt = 0 || c_mf = 0
-                 then scan_section (cursor + 1)
-                 else if c_mf = 3
-                 then (
-                   match Endf_record.parse_cont_tape tape cursor with
-                   | Error _ as e -> e
-                   | Ok h3 ->
-                     (* NJOY2016 groupr.f90 section HEAD: L1=NL, L2=NZ, N1=LRFLAG, N2=NGI *)
-                     let nl = h3.l1 in
-                     let nz3 = h3.l2 in
-                     if nl <= 0 || nz3 <= 0
-                     then
-                       Error
-                         (Printf.sprintf
-                            "invalid MF=3/MT=%d HEAD NL=%d NZ=%d (MAT=%d)"
-                            c_mt
-                            nl
-                            nz3
-                            mat)
-                     else (
-                       let mt = c_mt in
-                       let rx_arr = Array.make (nz * ngn) 0.0 in
-                       let fl_arr = Array.make (nz * ngn) 0.0 in
-                       let rx_p1_arr =
-                         if nl >= 2 then Some (Array.make (nz * ngn) 0.0) else None
-                       in
-                       let nu_fam_tmp =
-                         if mt = 455 && nl > 1
-                         then Some (Array.make (nl * nz * ngn) 0.0)
-                         else None
-                       in
-                       let lam_tmp =
-                         if mt = 455 && nl > 1 then Some (Array.make nl 0.0) else None
-                       in
-                       let fam_nonzero =
-                         if mt = 455 && nl > 1 then Array.make nl false else [||]
-                       in
-                       let rec read_groups j =
-                         if j >= n
-                         then Ok j
-                         else if tape.mat.(j) <> mat
-                                 || tape.mf.(j) <> 3
-                                 || tape.mt.(j) <> mt
-                         then Ok j
-                         else (
-                           match
-                             Endf_record.read_list_tape_reuse ~buf:!list_buf tape j
-                           with
-                           | Error _ as e -> e
-                           | Ok (lr_head, lr_values, _n1, next_j) ->
-                             list_buf := lr_values;
-                             let lr : Endf_record.list_rec =
-                               { head = lr_head; values = lr_values }
-                             in
-                             let ng2 = lr.head.l1 in
-                             let ig = lr.head.n2 in
-                             let at_g = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig in
-                             if at_g >= 0 && at_g < ngn && lr.head.n1 >= nl * nz3 * ng2
-                             then
-                               if mt = 452 || mt = 455 || mt = 456
-                               then
-                                 (* NJOY2016 GROUPR MT452/455/456 write 3 slots:
-                                    [flux/dntc, nu, sig_f] where slot 1 is already
-                                    group-averaged nubar and slot 2 is sig_f. *)
-                                 if ng2 < 3
-                                 then
-                                   Error
-                                     (Printf.sprintf
-                                        "MF=3/MT=%d expected >= 3 slots (flux/dntc, nu, \
-                                         sig_f), got NG2=%d"
-                                        mt
-                                        ng2)
-                                 else (
-                                   for iz = 0 to nz3 - 1 do
-                                     if mt = 455
-                                     then (
-                                       (match lam_tmp with
-                                        | Some larr ->
-                                          for il = 0 to nl - 1 do
-                                            let dntc =
-                                              lr.values.(idx_flat
-                                                           ~nl
-                                                           ~nz_sec:nz3
-                                                           ~il
-                                                           ~iz
-                                                           ~slot:0)
-                                            in
-                                            if dntc > 0.0 then larr.(il) <- dntc
-                                          done
-                                        | None -> ());
-                                       let sig_f0 =
-                                         lr.values.(idx_flat
-                                                      ~nl
-                                                      ~nz_sec:nz3
-                                                      ~il:0
-                                                      ~iz
-                                                      ~slot:2)
-                                       in
-                                       let nu_tot = ref 0.0 in
-                                       for il = 0 to nl - 1 do
-                                         let nu_il =
-                                           lr.values.(idx_flat
-                                                        ~nl
-                                                        ~nz_sec:nz3
-                                                        ~il
-                                                        ~iz
-                                                        ~slot:1)
-                                         in
-                                         nu_tot := !nu_tot +. nu_il;
-                                         match nu_fam_tmp with
-                                         | Some farr ->
-                                           if Float.abs nu_il > 0.0
-                                           then fam_nonzero.(il) <- true;
-                                           if nz3 = 1 && nz > 1
-                                           then
-                                             for zd = 0 to nz - 1 do
-                                               farr.((((zd * nl) + il) * ngn) + at_g)
-                                               <- nu_il
-                                             done
-                                           else if iz < nz
-                                           then
-                                             farr.((((iz * nl) + il) * ngn) + at_g)
-                                             <- nu_il
-                                         | None -> ()
-                                       done;
-                                       fill_iz_group ~nz_sec:nz3 fl_arr iz at_g sig_f0;
-                                       fill_iz_group ~nz_sec:nz3 rx_arr iz at_g !nu_tot)
-                                     else (
-                                       let flux =
-                                         lr.values.(idx_flat
-                                                      ~nl
-                                                      ~nz_sec:nz3
-                                                      ~il:0
-                                                      ~iz
-                                                      ~slot:0)
-                                       in
-                                       let nu =
-                                         lr.values.(idx_flat
-                                                      ~nl
-                                                      ~nz_sec:nz3
-                                                      ~il:0
-                                                      ~iz
-                                                      ~slot:1)
-                                       in
-                                       fill_iz_group ~nz_sec:nz3 fl_arr iz at_g flux;
-                                       fill_iz_group ~nz_sec:nz3 rx_arr iz at_g nu)
-                                   done;
-                                   read_groups next_j)
-                               else if ng2 >= 2
-                               then (
-                                 for iz = 0 to nz3 - 1 do
-                                   let fl0 =
-                                     lr.values.(idx_flat ~nl ~nz_sec:nz3 ~il:0 ~iz ~slot:0)
-                                   in
-                                   let rx0 =
-                                     lr.values.(idx_flat ~nl ~nz_sec:nz3 ~il:0 ~iz ~slot:1)
-                                   in
-                                   fill_iz_group ~nz_sec:nz3 fl_arr iz at_g fl0;
-                                   fill_iz_group ~nz_sec:nz3 rx_arr iz at_g rx0;
-                                   match rx_p1_arr with
-                                   | Some p1 ->
-                                     let rx1 =
-                                       lr.values.(idx_flat
-                                                    ~nl
-                                                    ~nz_sec:nz3
-                                                    ~il:1
-                                                    ~iz
-                                                    ~slot:1)
-                                     in
-                                     fill_iz_group ~nz_sec:nz3 p1 iz at_g rx1
-                                   | None -> ()
-                                 done;
-                                 read_groups next_j)
-                               else read_groups next_j
-                             else read_groups next_j)
-                       in
-                       match read_groups (cursor + 1) with
-                       | Error _ as e -> e
-                       | Ok next_c ->
-                         Hashtbl.replace rx_by_mt mt rx_arr;
-                         Hashtbl.replace flux_by_mt mt fl_arr;
-                         (match rx_p1_arr with
-                          | Some p1 -> Hashtbl.replace rx_p1_by_mt mt p1
-                          | None -> ());
-                         (match lam_tmp with
-                          | Some larr when Array.exists (fun v -> v > 0.0) larr ->
-                            if !delayed_lambda_ref = None
-                            then delayed_lambda_ref := Some larr
-                          | _ -> ());
-                         (match nu_fam_tmp with
-                          | Some farr ->
-                            let n_nz_fam =
-                              Array.fold_left
-                                (fun c b -> if b then c + 1 else c)
-                                0
-                                fam_nonzero
-                            in
-                            if n_nz_fam > 1
-                            then
-                              for iz = 0 to nz - 1 do
-                                let slice = Array.sub farr (iz * nl * ngn) (nl * ngn) in
-                                Hashtbl.replace nu_delayed_by_family iz slice
-                              done
-                          | None -> ());
-                         scan_section next_c))
-                 else if c_mf = 5 && c_mt = 455
-                 then (
-                   (* NJOY2016 MF=5/MT=455 delayed-neutron spectra: HEAD L1=NL (number of
-                      delayed precursor families), L2=NZ, N2=NGI. LIST slot 0 = LAMBDA(NL)
-                      [s^-1], slot k >= 1 = CHID(NL, ig2) for ig2 = ig2lo + k - 1 (when
-                      ig2lo > 0). *)
-                   match Endf_record.parse_cont_tape tape cursor with
-                   | Error _ as e -> e
-                   | Ok h5 ->
-                     let nl = h5.l1 in
-                     let nz5 = h5.l2 in
-                     if nl <= 0 || nz5 <= 0
-                     then
-                       Error
-                         (Printf.sprintf
-                            "invalid MF=5/MT=455 HEAD NL=%d NZ=%d (MAT=%d)"
-                            nl
-                            nz5
-                            mat)
-                     else (
-                       let lambdas = Array.make nl 0.0 in
-                       let chid_raw = Array.make (nl * ngn) 0.0 in
-                       let rec read_delay_lists j =
-                         if j >= n
-                         then Ok j
-                         else if tape.mat.(j) <> mat
-                                 || tape.mf.(j) <> 5
-                                 || tape.mt.(j) <> 455
-                         then Ok j
-                         else (
-                           match
-                             Endf_record.read_list_tape_reuse ~buf:!list_buf tape j
-                           with
-                           | Error _ as e -> e
-                           | Ok (lr_head, lr_values, _n1, next_j) ->
-                             list_buf := lr_values;
-                             let lr : Endf_record.list_rec =
-                               { head = lr_head; values = lr_values }
-                             in
-                             let ng2 = lr.head.l1 in
-                             let ig2lo = lr.head.l2 in
-                             if ng2 >= 2 && lr.head.n1 >= nl * nz5 * ng2
-                             then
-                               for il = 0 to nl - 1 do
-                                 let lam =
-                                   lr.values.(idx_flat ~nl ~nz_sec:nz5 ~il ~iz:0 ~slot:0)
-                                 in
-                                 if lam > 0.0 then lambdas.(il) <- lam;
-                                 for k = 1 to ng2 - 1 do
-                                   let ig2 = if ig2lo > 0 then ig2lo + k - 1 else k in
-                                   if ig2 >= 1 && ig2 <= ngn
-                                   then (
-                                     let dst_i =
-                                       njoy_to_atome_group ~ng:ngn ~ig_njoy:ig2
-                                     in
-                                     let v =
-                                       lr.values.(idx_flat
-                                                    ~nl
-                                                    ~nz_sec:nz5
-                                                    ~il
-                                                    ~iz:0
-                                                    ~slot:k)
-                                     in
-                                     chid_raw.((il * ngn) + dst_i)
-                                     <- chid_raw.((il * ngn) + dst_i) +. v)
-                                 done
-                               done;
-                             read_delay_lists next_j)
-                       in
-                       match read_delay_lists (cursor + 1) with
-                       | Error _ as e -> e
-                       | Ok next_c ->
-                         let row_sums =
-                           Array.init nl (fun il ->
-                             let acc = ref 0.0 in
-                             for g = 0 to ngn - 1 do
-                               acc := !acc +. chid_raw.((il * ngn) + g)
-                             done;
-                             !acc)
-                         in
-                         let total_sum = Array.fold_left ( +. ) 0.0 row_sums in
-                         if nl > 1
-                            && Float.abs (total_sum -. 1.0) < 0.05
-                            && Array.for_all (fun s -> s < 0.9) row_sums
+             let mutable delayed_lambda = None in
+             let mutable chi_delayed = None in
+             let mutable chi_delayed_abund = None in
+             let mutable legendre_max = 0 in
+             let mutable cursor = mut_cursor in
+             let mutable scan_err = None in
+             let mutable block_done = false in
+             while Option.is_none scan_err && (not block_done) && cursor < n do
+               let c_mat = tape.mat.(cursor) in
+               let c_mf = tape.mf.(cursor) in
+               let c_mt = tape.mt.(cursor) in
+               if c_mat <> mat || (c_mf = 1 && c_mt = 451)
+               then block_done <- true
+               else if c_mt = 0 || c_mf = 0
+               then cursor <- cursor + 1
+               else if c_mf = 3
+               then (
+                 match Endf_record.parse_cont_tape tape cursor with
+                 | Error e -> scan_err <- Some (E.Endf_error e)
+                 | Ok h3 ->
+                   (* NJOY2016 groupr.f90 section HEAD: L1=NL, L2=NZ, N1=LRFLAG, N2=NGI *)
+                   let nl = h3.l1 in
+                   let nz3 = h3.l2 in
+                   if nl <= 0 || nz3 <= 0
+                   then
+                     scan_err
+                     <- Some
+                          (E.Invalid_section_head { mf = 3; mt = c_mt; nl; nz = nz3; mat })
+                   else (
+                     let mt = c_mt in
+                     let rx_arr = Array.make (nz * ngn) 0.0 in
+                     let fl_arr = Array.make (nz * ngn) 0.0 in
+                     let rx_p1_arr =
+                       if nl >= 2 then Some (Array.make (nz * ngn) 0.0) else None
+                     in
+                     let nu_fam_tmp =
+                       if mt = 455 && nl > 1
+                       then Some (Array.make (nl * nz * ngn) 0.0)
+                       else None
+                     in
+                     let lam_tmp =
+                       if mt = 455 && nl > 1 then Some (Array.make nl 0.0) else None
+                     in
+                     let fam_nonzero =
+                       if mt = 455 && nl > 1 then Array.make nl false else [||]
+                     in
+                     let mutable j = cursor + 1 in
+                     while
+                       Option.is_none scan_err
+                       && j < n
+                       && tape.mat.(j) = mat
+                       && tape.mf.(j) = 3
+                       && tape.mt.(j) = mt
+                     do
+                       match Endf_record.read_list_tape_reuse ~buf:list_buf tape j with
+                       | Error e -> scan_err <- Some (E.Endf_error e)
+                       | Ok (lr_head, lr_values, _n1, next_j) ->
+                         list_buf <- lr_values;
+                         let ng2 = lr_head.l1 in
+                         let ig = lr_head.n2 in
+                         let at_g = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig in
+                         if at_g >= 0 && at_g < ngn && lr_head.n1 >= nl * nz3 * ng2
                          then
-                           chi_delayed_abund_ref
-                           := Some (Array.map (fun s -> s /. total_sum) row_sums);
-                         let chid_norm = Array.make (nl * ngn) 0.0 in
-                         for il = 0 to nl - 1 do
-                           let rs = row_sums.(il) in
-                           if rs > 0.0
+                           if mt = 452 || mt = 455 || mt = 456
                            then
-                             for g = 0 to ngn - 1 do
-                               chid_norm.((il * ngn) + g)
-                               <- chid_raw.((il * ngn) + g) /. rs
-                             done
-                         done;
-                         chi_delayed_ref := Some chid_norm;
-                         if Array.exists (fun v -> v > 0.0) lambdas
-                         then delayed_lambda_ref := Some lambdas;
-                         scan_section next_c))
-                 else if c_mf = 6
-                 then (
-                   match Endf_record.parse_cont_tape tape cursor with
-                   | Error _ as e -> e
-                   | Ok h6 ->
-                     (* NJOY2016 groupr.f90 section HEAD: L1=NL, L2=NZ, N1=LRFLAG, N2=NGI *)
-                     let nl = h6.l1 in
-                     let nz6 = h6.l2 in
-                     if nl <= 0 || nz6 <= 0
-                     then
-                       Error
-                         (Printf.sprintf
-                            "invalid MF=6/MT=%d HEAD NL=%d NZ=%d (MAT=%d)"
-                            c_mt
-                            nl
-                            nz6
-                            mat)
-                     else (
-                       if nl - 1 > !legendre_max then legendre_max := nl - 1;
-                       let mt = c_mt in
-                       let fl6_arr =
-                         match Hashtbl.find_opt flux_by_mt mt with
-                         | Some a -> a
-                         | None -> Array.make (nz * ngn) 0.0
-                       in
-                       let rec read_bands j =
-                         if j >= n
-                         then Ok j
-                         else if tape.mat.(j) <> mat
-                                 || tape.mf.(j) <> 6
-                                 || tape.mt.(j) <> mt
-                         then Ok j
-                         else (
-                           match
-                             Endf_record.read_list_tape_reuse ~buf:!list_buf tape j
-                           with
-                           | Error _ as e -> e
-                           | Ok (lr_head, lr_values, _n1, next_j) ->
-                             list_buf := lr_values;
-                             let lr : Endf_record.list_rec =
-                               { head = lr_head; values = lr_values }
-                             in
-                             let ng2 = lr.head.l1 in
-                             let ig2lo = lr.head.l2 in
-                             let ig = lr.head.n2 in
-                             if ng2 > 0 && lr.head.n1 >= nl * nz6 * ng2
-                             then
-                               if mt = 18 && ig = 0
-                               then
-                                 (* NJOY2016 groupr.f90 (label 460, constant prompt
-                                    fission spectrum): NO flux/dummy slot — slot k in
-                                    [0..ng2-1] is directly chi(ig2lo + k) in NJOY 1-based
-                                    increasing-energy order (only MF=5/MT=455 has a
-                                    leading lambda slot). *)
-                                 iter_iz ~nz_sec:nz6 (fun ~iz_src ~iz_dst ->
-                                   let chi_arr = Array.make ngn 0.0 in
-                                   for k = 0 to ng2 - 1 do
-                                     let ig2 = if ig2lo > 0 then ig2lo + k else k + 1 in
-                                     if ig2 >= 1 && ig2 <= ngn
-                                     then (
-                                       let dst_i =
-                                         njoy_to_atome_group ~ng:ngn ~ig_njoy:ig2
-                                       in
-                                       chi_arr.(dst_i)
-                                       <- lr.values.(idx_flat
-                                                       ~nl
-                                                       ~nz_sec:nz6
-                                                       ~il:0
-                                                       ~iz:iz_src
-                                                       ~slot:k))
-                                   done;
-                                   Hashtbl.replace fission_chi_ig0 iz_dst chi_arr)
-                               else if mt = 18 && ig >= 1 && ig2lo = 0
-                               then (
-                                 (* NJOY MF=6/MT=18 per-group IG2LO=0 record: [flux, ...] *)
-                                 let src_i = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig in
-                                 if src_i >= 0 && src_i < ngn && ng2 >= 1
-                                 then
-                                   iter_iz ~nz_sec:nz6 (fun ~iz_src ~iz_dst ->
-                                     let fl =
-                                       lr.values.(idx_flat
-                                                    ~nl
-                                                    ~nz_sec:nz6
-                                                    ~il:0
-                                                    ~iz:iz_src
-                                                    ~slot:0)
-                                     in
-                                     fl6_arr.((iz_dst * ngn) + src_i) <- fl))
-                               else (
-                                 (* Ordinary MF=6 scattering or full MF=6/MT=18 fission
-                                    matrix: slot 0 (NJOY slot 1) is ALWAYS flux; slot k >=
-                                    1 is secondary group ig2 = ig2lo + k - 1 (when ig2lo >
-                                    0). *)
-                                 let src_i = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig in
-                                 if src_i >= 0 && src_i < ngn
+                             (* NJOY2016 GROUPR MT452/455/456 write 3 slots:
+                                [flux/dntc, nu, sig_f]. *)
+                             if ng2 < 3
+                             then scan_err <- Some (E.Invalid_mf3_fission_ng2 { mt; ng2 })
+                             else
+                               for iz = 0 to nz3 - 1 do
+                                 if mt = 455
                                  then (
-                                   let is_fiss_mt = is_fission_mt mt in
-                                   iter_iz ~nz_sec:nz6 (fun ~iz_src ~iz_dst ->
-                                     let fl =
-                                       lr.values.(idx_flat
-                                                    ~nl
-                                                    ~nz_sec:nz6
-                                                    ~il:0
-                                                    ~iz:iz_src
-                                                    ~slot:0)
+                                   (match lam_tmp with
+                                    | Some larr ->
+                                      for il = 0 to nl - 1 do
+                                        let dntc =
+                                          lr_values.(idx_flat
+                                                       ~nl
+                                                       ~nz_sec:nz3
+                                                       ~il
+                                                       ~iz
+                                                       ~slot:0)
+                                        in
+                                        if dntc > 0.0 then larr.(il) <- dntc
+                                      done
+                                    | None -> ());
+                                   let sig_f0 =
+                                     lr_values.(idx_flat ~nl ~nz_sec:nz3 ~il:0 ~iz ~slot:2)
+                                   in
+                                   let mutable nu_tot = 0.0 in
+                                   for il = 0 to nl - 1 do
+                                     let nu_il =
+                                       lr_values.(idx_flat ~nl ~nz_sec:nz3 ~il ~iz ~slot:1)
                                      in
-                                     fl6_arr.((iz_dst * ngn) + src_i) <- fl;
-                                     let fiss_w =
-                                       if mt = 18 && iz_dst = iz_inf_blk
+                                     nu_tot <- nu_tot +. nu_il;
+                                     match nu_fam_tmp with
+                                     | Some farr ->
+                                       if Float.abs nu_il > 0.0
+                                       then fam_nonzero.(il) <- true;
+                                       if nz3 = 1 && nz > 1
                                        then
-                                         if fl > 0.0
-                                         then fl
-                                         else (
-                                           match Hashtbl.find_opt flux_by_mt 1 with
-                                           | Some a ->
-                                             let p1 = a.((iz_inf_blk * ngn) + src_i) in
-                                             if p1 > 0.0 then p1 else 1.0
-                                           | None -> 1.0)
-                                       else 0.0
-                                     in
-                                     for il = 0 to nl - 1 do
-                                       let want_p1 = il = 1 && not is_fiss_mt in
-                                       let want_inf =
-                                         keep_scatter
-                                         && iz_dst = iz_inf_blk
-                                         && not is_fiss_mt
-                                       in
-                                       let want_fiss =
-                                         mt = 18 && il = 0 && iz_dst = iz_inf_blk
-                                       in
-                                       if want_p1 || want_inf || want_fiss
-                                       then (
-                                         let dense_l =
-                                           if want_inf then ensure_dense_l il else [||]
-                                         in
-                                         let p1_idx = (iz_dst * ngn) + src_i in
-                                         for k = 1 to ng2 - 1 do
-                                           let ig2 =
-                                             if ig2lo > 0 then ig2lo + k - 1 else k
-                                           in
-                                           if ig2 >= 1 && ig2 <= ngn
-                                           then (
-                                             let dst_i =
-                                               njoy_to_atome_group ~ng:ngn ~ig_njoy:ig2
-                                             in
-                                             let v =
-                                               lr.values.(idx_flat
-                                                            ~nl
-                                                            ~nz_sec:nz6
-                                                            ~il
-                                                            ~iz:iz_src
-                                                            ~slot:k)
-                                             in
-                                             if v <> 0.0
-                                             then (
-                                               if want_p1
-                                               then
-                                                 p1_out_scatter.(p1_idx)
-                                                 <- p1_out_scatter.(p1_idx) +. v;
-                                               if want_inf
-                                               then (
-                                                 let idx = (dst_i * ngn) + src_i in
-                                                 dense_l.(idx) <- dense_l.(idx) +. v);
-                                               if want_fiss
-                                               then (
-                                                 fission_mat_dst.(dst_i)
-                                                 <- fission_mat_dst.(dst_i)
-                                                    +. (v *. fiss_w);
-                                                 let fcd =
-                                                   let cur = !fission_chi_dense in
-                                                   if Array.length cur = ngn * ngn
-                                                   then cur
-                                                   else (
-                                                     let arr =
-                                                       Array.make (ngn * ngn) 0.0
-                                                     in
-                                                     fission_chi_dense := arr;
-                                                     arr)
-                                                 in
-                                                 let idx = (dst_i * ngn) + src_i in
-                                                 fcd.(idx) <- fcd.(idx) +. v)))
-                                         done)
-                                     done)));
-                             read_bands next_j)
+                                         for zd = 0 to nz - 1 do
+                                           farr.((((zd * nl) + il) * ngn) + at_g) <- nu_il
+                                         done
+                                       else if iz < nz
+                                       then
+                                         farr.((((iz * nl) + il) * ngn) + at_g) <- nu_il
+                                     | None -> ()
+                                   done;
+                                   fill_iz_group
+                                     ~nz
+                                     ~ngn
+                                     ~nz_sec:nz3
+                                     fl_arr
+                                     iz
+                                     at_g
+                                     sig_f0;
+                                   fill_iz_group
+                                     ~nz
+                                     ~ngn
+                                     ~nz_sec:nz3
+                                     rx_arr
+                                     iz
+                                     at_g
+                                     nu_tot)
+                                 else (
+                                   let flux =
+                                     lr_values.(idx_flat ~nl ~nz_sec:nz3 ~il:0 ~iz ~slot:0)
+                                   in
+                                   let nu =
+                                     lr_values.(idx_flat ~nl ~nz_sec:nz3 ~il:0 ~iz ~slot:1)
+                                   in
+                                   fill_iz_group ~nz ~ngn ~nz_sec:nz3 fl_arr iz at_g flux;
+                                   fill_iz_group ~nz ~ngn ~nz_sec:nz3 rx_arr iz at_g nu)
+                               done
+                           else if ng2 >= 2
+                           then
+                             for iz = 0 to nz3 - 1 do
+                               let fl0 =
+                                 lr_values.(idx_flat ~nl ~nz_sec:nz3 ~il:0 ~iz ~slot:0)
+                               in
+                               let rx0 =
+                                 lr_values.(idx_flat ~nl ~nz_sec:nz3 ~il:0 ~iz ~slot:1)
+                               in
+                               fill_iz_group ~nz ~ngn ~nz_sec:nz3 fl_arr iz at_g fl0;
+                               fill_iz_group ~nz ~ngn ~nz_sec:nz3 rx_arr iz at_g rx0;
+                               match rx_p1_arr with
+                               | Some p1 ->
+                                 let rx1 =
+                                   lr_values.(idx_flat ~nl ~nz_sec:nz3 ~il:1 ~iz ~slot:1)
+                                 in
+                                 fill_iz_group ~nz ~ngn ~nz_sec:nz3 p1 iz at_g rx1
+                               | None -> ()
+                             done;
+                         j <- next_j
+                     done;
+                     if Option.is_none scan_err
+                     then (
+                       Hashtbl.replace rx_by_mt mt rx_arr;
+                       Hashtbl.replace flux_by_mt mt fl_arr;
+                       (match rx_p1_arr with
+                        | Some p1 -> Hashtbl.replace rx_p1_by_mt mt p1
+                        | None -> ());
+                       (match lam_tmp with
+                        | Some larr when Array.exists (fun v -> v > 0.0) larr ->
+                          if Option.is_none delayed_lambda
+                          then delayed_lambda <- Some larr
+                        | _ -> ());
+                       (match nu_fam_tmp with
+                        | Some farr ->
+                          let n_nz_fam =
+                            Array.fold_left
+                              (fun c b -> if b then c + 1 else c)
+                              0
+                              fam_nonzero
+                          in
+                          if n_nz_fam > 1
+                          then
+                            for iz = 0 to nz - 1 do
+                              let slice = Array.sub farr (iz * nl * ngn) (nl * ngn) in
+                              Hashtbl.replace nu_delayed_by_family iz slice
+                            done
+                        | None -> ());
+                       cursor <- j)))
+               else if c_mf = 5 && c_mt = 455
+               then (
+                 (* NJOY2016 MF=5/MT=455 delayed-neutron spectra: HEAD L1=NL (families),
+                    L2=NZ, N2=NGI. LIST slot 0 = LAMBDA(NL) [s^-1], slot k >= 1 = CHID(NL,
+                    ig2) for ig2 = ig2lo + k - 1 (when ig2lo > 0). *)
+                 match Endf_record.parse_cont_tape tape cursor with
+                 | Error e -> scan_err <- Some (E.Endf_error e)
+                 | Ok h5 ->
+                   let nl = h5.l1 in
+                   let nz5 = h5.l2 in
+                   if nl <= 0 || nz5 <= 0
+                   then
+                     scan_err
+                     <- Some
+                          (E.Invalid_section_head { mf = 5; mt = 455; nl; nz = nz5; mat })
+                   else (
+                     let lambdas = Array.make nl 0.0 in
+                     let chid_raw = Array.make (nl * ngn) 0.0 in
+                     let mutable j = cursor + 1 in
+                     while
+                       Option.is_none scan_err
+                       && j < n
+                       && tape.mat.(j) = mat
+                       && tape.mf.(j) = 5
+                       && tape.mt.(j) = 455
+                     do
+                       match Endf_record.read_list_tape_reuse ~buf:list_buf tape j with
+                       | Error e -> scan_err <- Some (E.Endf_error e)
+                       | Ok (lr_head, lr_values, _n1, next_j) ->
+                         list_buf <- lr_values;
+                         let ng2 = lr_head.l1 in
+                         let ig2lo = lr_head.l2 in
+                         if ng2 >= 2 && lr_head.n1 >= nl * nz5 * ng2
+                         then
+                           for il = 0 to nl - 1 do
+                             let lam =
+                               lr_values.(idx_flat ~nl ~nz_sec:nz5 ~il ~iz:0 ~slot:0)
+                             in
+                             if lam > 0.0 then lambdas.(il) <- lam;
+                             for k = 1 to ng2 - 1 do
+                               let ig2 = if ig2lo > 0 then ig2lo + k - 1 else k in
+                               if ig2 >= 1 && ig2 <= ngn
+                               then (
+                                 let dst_i = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig2 in
+                                 let v =
+                                   lr_values.(idx_flat ~nl ~nz_sec:nz5 ~il ~iz:0 ~slot:k)
+                                 in
+                                 chid_raw.((il * ngn) + dst_i)
+                                 <- chid_raw.((il * ngn) + dst_i) +. v)
+                             done
+                           done;
+                         j <- next_j
+                     done;
+                     if Option.is_none scan_err
+                     then (
+                       let row_sums =
+                         Array.init nl (fun il ->
+                           let mutable acc = 0.0 in
+                           for g = 0 to ngn - 1 do
+                             acc <- acc +. chid_raw.((il * ngn) + g)
+                           done;
+                           acc)
                        in
-                       match read_bands (cursor + 1) with
-                       | Error _ as e -> e
-                       | Ok next_c ->
-                         if not (Hashtbl.mem flux_by_mt mt)
-                         then Hashtbl.replace flux_by_mt mt fl6_arr;
-                         scan_section next_c))
-                 else
-                   (* Skip any unhandled MF (e.g., photon production MF=16) cleanly *)
-                   scan_section (cursor + 1))
-             in
-             match scan_section mut_cursor with
-             | Error _ as e -> e
-             | Ok next_block_idx ->
+                       let total_sum = Array.fold_left ( +. ) 0.0 row_sums in
+                       if nl > 1
+                          && Float.abs (total_sum -. 1.0) < 0.05
+                          && Array.for_all (fun s -> s < 0.9) row_sums
+                       then
+                         chi_delayed_abund
+                         <- Some (Array.map (fun s -> s /. total_sum) row_sums);
+                       let chid_norm = Array.make (nl * ngn) 0.0 in
+                       for il = 0 to nl - 1 do
+                         let rs = row_sums.(il) in
+                         if rs > 0.0
+                         then
+                           for g = 0 to ngn - 1 do
+                             chid_norm.((il * ngn) + g) <- chid_raw.((il * ngn) + g) /. rs
+                           done
+                       done;
+                       chi_delayed <- Some chid_norm;
+                       if Array.exists (fun v -> v > 0.0) lambdas
+                       then delayed_lambda <- Some lambdas;
+                       cursor <- j)))
+               else if c_mf = 6
+               then (
+                 match Endf_record.parse_cont_tape tape cursor with
+                 | Error e -> scan_err <- Some (E.Endf_error e)
+                 | Ok h6 ->
+                   (* NJOY2016 groupr.f90 section HEAD: L1=NL, L2=NZ, N1=LRFLAG, N2=NGI *)
+                   let nl = h6.l1 in
+                   let nz6 = h6.l2 in
+                   if nl <= 0 || nz6 <= 0
+                   then
+                     scan_err
+                     <- Some
+                          (E.Invalid_section_head { mf = 6; mt = c_mt; nl; nz = nz6; mat })
+                   else (
+                     if nl - 1 > legendre_max then legendre_max <- nl - 1;
+                     let mt = c_mt in
+                     let fl6_arr =
+                       match Hashtbl.find_opt flux_by_mt mt with
+                       | Some a -> a
+                       | None -> Array.make (nz * ngn) 0.0
+                     in
+                     let flux_mt1 =
+                       if mt = 18 then Hashtbl.find_opt flux_by_mt 1 else None
+                     in
+                     let is_fiss_mt = is_fission_mt mt in
+                     let n_iz = if nz6 = 1 && nz > 1 then nz else min nz nz6 in
+                     let mutable j = cursor + 1 in
+                     while
+                       Option.is_none scan_err
+                       && j < n
+                       && tape.mat.(j) = mat
+                       && tape.mf.(j) = 6
+                       && tape.mt.(j) = mt
+                     do
+                       match Endf_record.read_list_tape_reuse ~buf:list_buf tape j with
+                       | Error e -> scan_err <- Some (E.Endf_error e)
+                       | Ok (lr_head, lr_values, _n1, next_j) ->
+                         list_buf <- lr_values;
+                         let ng2 = lr_head.l1 in
+                         let ig2lo = lr_head.l2 in
+                         let ig = lr_head.n2 in
+                         if ng2 > 0 && lr_head.n1 >= nl * nz6 * ng2
+                         then
+                           if mt = 18 && ig = 0
+                           then
+                             (* NJOY2016 groupr.f90 label 460 (constant prompt fission
+                                spectrum): no flux/dummy slot; slot k in [0..ng2-1] is
+                                directly chi(ig2lo + k). *)
+                             for iz_dst = 0 to n_iz - 1 do
+                               let iz_src = if nz6 = 1 then 0 else iz_dst in
+                               let chi_arr = Array.make ngn 0.0 in
+                               for k = 0 to ng2 - 1 do
+                                 let ig2 = if ig2lo > 0 then ig2lo + k else k + 1 in
+                                 if ig2 >= 1 && ig2 <= ngn
+                                 then (
+                                   let dst_i = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig2 in
+                                   chi_arr.(dst_i)
+                                   <- lr_values.(idx_flat
+                                                   ~nl
+                                                   ~nz_sec:nz6
+                                                   ~il:0
+                                                   ~iz:iz_src
+                                                   ~slot:k))
+                               done;
+                               Hashtbl.replace fission_chi_ig0 iz_dst chi_arr
+                             done
+                           else if mt = 18 && ig >= 1 && ig2lo = 0
+                           then (
+                             let src_i = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig in
+                             if src_i >= 0 && src_i < ngn && ng2 >= 1
+                             then
+                               for iz_dst = 0 to n_iz - 1 do
+                                 let iz_src = if nz6 = 1 then 0 else iz_dst in
+                                 let fl =
+                                   lr_values.(idx_flat
+                                                ~nl
+                                                ~nz_sec:nz6
+                                                ~il:0
+                                                ~iz:iz_src
+                                                ~slot:0)
+                                 in
+                                 fl6_arr.((iz_dst * ngn) + src_i) <- fl
+                               done)
+                           else (
+                             (* Slot 0 is flux; slot k >= 1 is secondary group ig2 =
+                                ig2lo + k - 1 (when ig2lo > 0). *)
+                             let src_i = njoy_to_atome_group ~ng:ngn ~ig_njoy:ig in
+                             if src_i >= 0 && src_i < ngn
+                             then
+                               for iz_dst = 0 to n_iz - 1 do
+                                 let iz_src = if nz6 = 1 then 0 else iz_dst in
+                                 let fl =
+                                   lr_values.(idx_flat
+                                                ~nl
+                                                ~nz_sec:nz6
+                                                ~il:0
+                                                ~iz:iz_src
+                                                ~slot:0)
+                                 in
+                                 fl6_arr.((iz_dst * ngn) + src_i) <- fl;
+                                 let fiss_w =
+                                   if mt = 18 && iz_dst = iz_inf_blk
+                                   then
+                                     if fl > 0.0
+                                     then fl
+                                     else (
+                                       match flux_mt1 with
+                                       | Some a ->
+                                         let p1 = a.((iz_inf_blk * ngn) + src_i) in
+                                         if p1 > 0.0 then p1 else 1.0
+                                       | None -> 1.0)
+                                   else 0.0
+                                 in
+                                 for il = 0 to nl - 1 do
+                                   let want_p1 = il = 1 && not is_fiss_mt in
+                                   let want_inf =
+                                     keep_scatter && iz_dst = iz_inf_blk && not is_fiss_mt
+                                   in
+                                   let want_fiss =
+                                     mt = 18 && il = 0 && iz_dst = iz_inf_blk
+                                   in
+                                   if want_p1 || want_inf || want_fiss
+                                   then (
+                                     let dense_l =
+                                       if want_inf
+                                       then (
+                                         if il >= Array.length dense_inf
+                                         then (
+                                           let cur = dense_inf in
+                                           let next =
+                                             Array.init (il + 1) (fun i ->
+                                               if i < Array.length cur
+                                               then cur.(i)
+                                               else Array.make (ngn * ngn) 0.0)
+                                           in
+                                           dense_inf <- next);
+                                         dense_inf.(il))
+                                       else [||]
+                                     in
+                                     let p1_idx = (iz_dst * ngn) + src_i in
+                                     for k = 1 to ng2 - 1 do
+                                       let ig2 = if ig2lo > 0 then ig2lo + k - 1 else k in
+                                       if ig2 >= 1 && ig2 <= ngn
+                                       then (
+                                         let dst_i =
+                                           njoy_to_atome_group ~ng:ngn ~ig_njoy:ig2
+                                         in
+                                         let v =
+                                           lr_values.(idx_flat
+                                                        ~nl
+                                                        ~nz_sec:nz6
+                                                        ~il
+                                                        ~iz:iz_src
+                                                        ~slot:k)
+                                         in
+                                         if v <> 0.0
+                                         then (
+                                           if want_p1
+                                           then
+                                             p1_out_scatter.(p1_idx)
+                                             <- p1_out_scatter.(p1_idx) +. v;
+                                           if want_inf
+                                           then (
+                                             let idx = (dst_i * ngn) + src_i in
+                                             dense_l.(idx) <- dense_l.(idx) +. v);
+                                           if want_fiss
+                                           then (
+                                             fission_mat_dst.(dst_i)
+                                             <- fission_mat_dst.(dst_i) +. (v *. fiss_w);
+                                             if Array.length fission_chi_dense
+                                                <> ngn * ngn
+                                             then
+                                               fission_chi_dense
+                                               <- Array.make (ngn * ngn) 0.0;
+                                             let idx = (dst_i * ngn) + src_i in
+                                             fission_chi_dense.(idx)
+                                             <- fission_chi_dense.(idx) +. v)))
+                                     done)
+                                 done
+                               done);
+                         j <- next_j
+                     done;
+                     if Option.is_none scan_err
+                     then (
+                       if not (Hashtbl.mem flux_by_mt mt)
+                       then Hashtbl.replace flux_by_mt mt fl6_arr;
+                       cursor <- j)))
+               else
+                 (* Skip unhandled MF (e.g., photon production MF=16). *)
+                 cursor <- cursor + 1
+             done;
+             match scan_err with
+             | Some e -> Error e
+             | None ->
                let scatter_inf_csr =
                  if keep_scatter
                  then (
-                   let n_l = !legendre_max + 1 in
-                   let cur = !dense_inf in
+                   let n_l = legendre_max + 1 in
+                   let cur = dense_inf in
                    let res =
                      Array.init n_l (fun l ->
                        if l < Array.length cur
                        then csr_of_dense ~ng:ngn ~keep_diag:(l = 0) cur.(l)
-                       else
-                         csr_of_dense
-                           ~ng:ngn
-                           ~keep_diag:(l = 0)
-                           (Array.make (ngn * ngn) 0.0))
+                       else empty_csr ~ng:ngn ~keep_diag:(l = 0))
                    in
-                   dense_inf := [||];
+                   dense_inf <- [||];
                    res)
                  else [||]
                in
@@ -806,25 +776,24 @@ let parse_temp_block_tape
                    ; p1_out_scatter
                    ; scatter_inf_csr
                    ; fission_mat_dst
-                   ; fission_chi_dense = !fission_chi_dense
+                   ; fission_chi_dense
                    ; fission_chi_ig0
-                   ; delayed_lambda_s_inv = !delayed_lambda_ref
+                   ; delayed_lambda_s_inv = delayed_lambda
                    ; nu_delayed_by_family
-                   ; chi_delayed_by_family = !chi_delayed_ref
-                   ; chi_delayed_abundances = !chi_delayed_abund_ref
-                   ; legendre_max = !legendre_max
+                   ; chi_delayed_by_family = chi_delayed
+                   ; chi_delayed_abundances = chi_delayed_abund
+                   ; legendre_max
                    }
-                 , next_block_idx ))))
+                 , cursor ))))
 ;;
 
-(** Default warning sink: the message goes to stderr at once (flushed). *)
-let prerr_warning msg = Printf.eprintf "%s%!" msg
+(* - Temperature Block Merging & Public Parsers ----------------------------- *)
 
 (** Merge per-temperature GENDF blocks for one nuclide into [gendf_nuclide].
-    Approximations documented per CR-A08 & CR-X01:
+    Approximations:
     - [sigma_inf] is evaluated at the lowest temperature [sorted.(0)] and highest
       background cross section [iz_inf], so f(T, inf) may differ from 1.0 at T > T_0.
-    - [capture] is strictly MT=102 (n,gamma) and self-shielded with MT=102 only (CR-X01).
+    - [capture] is strictly MT=102 (n,gamma) and self-shielded with MT=102 only.
     - [absorption] is MT=101 + MT=18 when MT=101 is present, or MT=102 + MT=103 + MT=107 +
       MT=18 otherwise (omitting minor charged-particle disappearance channels MT=104-106,
       108-117).
@@ -834,12 +803,12 @@ let prerr_warning msg = Printf.eprintf "%s%!" msg
       matrix. *)
 let merge_temp_blocks
   ?(mat_liso = [])
-  ?(warn = prerr_warning)
+  ?(log = Atome_log.noop)
   (blocks : gendf_temp_block list)
-  : (gendf_nuclide, string) result
+  : (gendf_nuclide, E.t) result
   =
   match blocks with
-  | [] -> Error "cannot merge empty list of GENDF temperature blocks"
+  | [] -> Error E.Empty_temp_block_list
   | _ :: _ ->
     let sorted =
       List.sort
@@ -851,9 +820,9 @@ let merge_temp_blocks
     let nt = Array.length sorted in
     let ns0 = Array.length ref_blk.sigma0_b in
     let ng = Array.length ref_blk.energy_bounds_ev - 1 in
-    let grid_err = ref None in
+    let mutable grid_err = None in
     for it = 1 to nt - 1 do
-      if !grid_err = None
+      if Option.is_none grid_err
       then (
         let b = sorted.(it) in
         let t_prev = Units.to_float sorted.(it - 1).temp_k in
@@ -861,67 +830,58 @@ let merge_temp_blocks
         if t_cur <= t_prev
         then
           grid_err
-          := Some
-               (Printf.sprintf
-                  "GENDF MAT=%d duplicate/non-ascending temperature %.6g K vs %.6g K"
-                  ref_blk.mat
-                  t_cur
-                  t_prev)
+          <- Some
+               (E.Non_ascending_temperature
+                  { mat = ref_blk.mat
+                  ; temp_cur_k = F.of_float t_cur
+                  ; temp_prev_k = F.of_float t_prev
+                  })
         else if Array.length b.energy_bounds_ev <> ng + 1
         then
           grid_err
-          := Some
-               (Printf.sprintf
-                  "GENDF MAT=%d mismatched group count across temperatures (%d vs %d)"
-                  ref_blk.mat
-                  (Array.length b.energy_bounds_ev - 1)
-                  ng)
+          <- Some
+               (E.Mismatched_group_count
+                  { mat = ref_blk.mat
+                  ; got = Array.length b.energy_bounds_ev - 1
+                  ; expected = ng
+                  })
         else if Array.length b.sigma0_b <> ns0
         then
           grid_err
-          := Some
-               (Printf.sprintf
-                  "GENDF MAT=%d mismatched sigma0 grid length across temperatures (%d vs \
-                   %d)"
-                  ref_blk.mat
-                  (Array.length b.sigma0_b)
-                  ns0)
+          <- Some
+               (E.Mismatched_sigma0_length
+                  { mat = ref_blk.mat; got = Array.length b.sigma0_b; expected = ns0 })
         else (
           for k = 0 to ng do
-            if !grid_err = None
+            if Option.is_none grid_err
             then (
               let e0 = Units.to_float ref_blk.energy_bounds_ev.(k) in
               let ei = Units.to_float b.energy_bounds_ev.(k) in
               if Float.abs (ei -. e0) > 1e-9 *. Float.max 1.0 (Float.abs e0)
               then
                 grid_err
-                := Some
-                     (Printf.sprintf
-                        "GENDF MAT=%d energy_bounds mismatch across temperatures at k=%d"
-                        ref_blk.mat
-                        k))
+                <- Some (E.Mismatched_energy_bound { mat = ref_blk.mat; idx = k }))
           done;
           for is = 0 to ns0 - 1 do
-            if !grid_err = None
+            if Option.is_none grid_err
             then (
               let s0 = Units.to_float ref_blk.sigma0_b.(is) in
               let si = Units.to_float b.sigma0_b.(is) in
               if Float.abs (si -. s0) > 1e-9 *. Float.max 1.0 (Float.abs s0)
               then
                 grid_err
-                := Some
-                     (Printf.sprintf
-                        "GENDF MAT=%d sigma0_b mismatch across temperatures at is=%d"
-                        ref_blk.mat
-                        is))
+                <- Some (E.Mismatched_sigma0_value { mat = ref_blk.mat; idx = is }))
           done))
     done;
-    (match !grid_err with
-     | Some msg -> Error msg
+    (match grid_err with
+     | Some e -> Error e
      | None ->
        let zai_res =
          match List.assoc_opt ref_blk.mat mat_liso with
-         | Some liso -> Endf_record.za_liso_to_nuclide_id ~za:ref_blk.za ~liso
+         | Some liso ->
+           (match Endf_record.za_liso_to_nuclide_id ~za:ref_blk.za ~liso with
+            | Ok _ as ok -> ok
+            | Error e -> err_endf e)
          | None -> Ok ref_blk.zai
        in
        (match zai_res with
@@ -933,50 +893,73 @@ let merge_temp_blocks
             Array.fold_left (fun acc blk -> max acc blk.legendre_max) 0 sorted
           in
           let zai_int = Nuclide_id.to_int resolved_zai in
-          let get_mt_s0_g blk mt iz g =
-            match Hashtbl.find_opt blk.rx_by_mt mt with
+          let[@inline] at_iz_g arr_opt iz g =
+            match arr_opt with
             | None -> 0.0
+            (* Checked read: [gendf_temp_block] is a public record, so its per-MT arrays
+               are not guaranteed to be [n_sigma0 * ng] long. *)
             | Some arr -> arr.((iz * ng) + g)
           in
-          let get_p1_mt_s0_g blk mt iz g =
-            match Hashtbl.find_opt blk.rx_p1_by_mt mt with
-            | None -> 0.0
-            | Some arr -> arr.((iz * ng) + g)
+          let[@inline] at_inf_g arr_opt g = at_iz_g arr_opt iz_inf g in
+          (* Hoist Hash-table lookups for all infinite-dilution MTs once per nuclide
+             rather than repeating [Hashtbl.find_opt] inside every group [g] iteration. *)
+          let rx_mt mt = Hashtbl.find_opt ref_blk.rx_by_mt mt in
+          let inf_mt1 = rx_mt 1 in
+          let inf_mt2 = rx_mt 2 in
+          let inf_mt4 = rx_mt 4 in
+          let inf_mt16 = rx_mt 16 in
+          let inf_mt17 = rx_mt 17 in
+          let inf_mt18 = rx_mt 18 in
+          let inf_mt101 = rx_mt 101 in
+          let inf_mt102 = rx_mt 102 in
+          let inf_mt103 = rx_mt 103 in
+          let inf_mt107 = rx_mt 107 in
+          let inf_mt259 = rx_mt 259 in
+          let inf_mt452 = rx_mt 452 in
+          let inf_mt455 = rx_mt 455 in
+          let inf_mt456 = rx_mt 456 in
+          (* MT51-91 levels: the inelastic fallback for every group where MT4 is absent or
+             not positive (built even when MT4 exists, as before). *)
+          let inf_inel_levels =
+            Array.init (91 - 51 + 1) (fun k -> rx_mt (51 + k))
+            |> Array.to_list
+            |> List.filter_map Fun.id
+            |> Array.of_list
           in
-          let get_inf_g mt g = get_mt_s0_g ref_blk mt iz_inf g in
-          let has_mt101 = Hashtbl.mem ref_blk.rx_by_mt 101 in
+          let has_mt101 = Option.is_some inf_mt101 in
           (* 1. Infinite-dilution sigma_inf [N_rx * G] at lowest T and max sigma0 *)
           let n_rx = Array.length rx_names in
           let sigma_inf = Array.make (n_rx * ng) 0.0 in
           for g = 0 to ng - 1 do
-            let sig_t = get_inf_g 1 g in
-            let sig_np = get_inf_g 103 g in
-            let sig_na = get_inf_g 107 g in
-            let sig_f = get_inf_g 18 g in
-            let sig_c = get_inf_g 102 g in
-            let sig_n2n = get_inf_g 16 g in
-            let sig_n3n = get_inf_g 17 g in
+            let sig_t = at_inf_g inf_mt1 g in
+            let sig_np = at_inf_g inf_mt103 g in
+            let sig_na = at_inf_g inf_mt107 g in
+            let sig_f = at_inf_g inf_mt18 g in
+            let sig_c = at_inf_g inf_mt102 g in
+            let sig_n2n = at_inf_g inf_mt16 g in
+            let sig_n3n = at_inf_g inf_mt17 g in
             let sig_a =
               if has_mt101
-              then get_inf_g 101 g +. sig_f
+              then at_inf_g inf_mt101 g +. sig_f
               else sig_c +. sig_f +. sig_np +. sig_na
             in
             let nu_tot =
-              let n452 = get_inf_g 452 g in
-              if n452 > 0.0 then n452 else get_inf_g 456 g +. get_inf_g 455 g
+              let n452 = at_inf_g inf_mt452 g in
+              if n452 > 0.0 then n452 else at_inf_g inf_mt456 g +. at_inf_g inf_mt455 g
             in
             let nu_sig_f = nu_tot *. sig_f in
             let sig_dest = sig_a +. sig_n2n +. sig_n3n in
             let sig_inel =
-              let s4 = get_inf_g 4 g in
+              let s4 = at_inf_g inf_mt4 g in
               if s4 > 0.0
               then s4
               else (
-                let acc = ref 0.0 in
-                for mt = 51 to 91 do
-                  acc := !acc +. get_inf_g mt g
+                let mutable acc = 0.0 in
+                let iz_off = iz_inf * ng in
+                for k = 0 to Array.length inf_inel_levels - 1 do
+                  acc <- acc +. inf_inel_levels.(k).(iz_off + g)
                 done;
-                !acc)
+                acc)
             in
             sigma_inf.((0 * ng) + g) <- Float.max 0.0 sig_t;
             sigma_inf.((1 * ng) + g) <- Float.max 0.0 sig_a;
@@ -991,16 +974,12 @@ let merge_temp_blocks
             sigma_inf.((10 * ng) + g) <- Float.max 0.0 sig_inel
           done;
           (* 2. Out-scatter P1 sums [iz * G + g] directly accumulated during MF=6 parsing. *)
-          let s1_at tab iz g =
+          let[@inline] s1_at tab iz g =
             let k = (iz * ng) + g in
-            if k >= 0 && k < Array.length tab then tab.(k) else 0.0
+            if k >= 0 && k < Array.length tab then Array.unsafe_get tab k else 0.0
           in
           let s1_ref = ref_blk.p1_out_scatter in
           let s1_tabs = Array.map (fun b -> b.p1_out_scatter) sorted in
-          let total_p1_or_p0 blk iz g =
-            let st1 = get_p1_mt_s0_g blk 1 iz g in
-            if st1 > 0.0 then st1 else get_mt_s0_g blk 1 iz g
-          in
           let sig_tr_inf =
             Array.init ng (fun g ->
               let st = sigma_inf.((0 * ng) + g) in
@@ -1011,155 +990,231 @@ let merge_temp_blocks
           (* 3. Bondarenko f-factors [N_rx_ss * N_T * N_s0 * G] *)
           let n_rx_ss = Array.length rx_ss_names in
           let f_factors = Array.make (n_rx_ss * nt * ns0 * ng) 1.0 in
-          let compute_f ~rx_name ~it ~is ~g ~sig_val ~sig_inf_val =
-            if not (Float.is_finite sig_inf_val)
+          let stride_rx = nt * ns0 * ng in
+          (* Per-nuclide f-factor anomaly counters, logged once as a summary (each entry
+             only at debug: a 1968-group tape can have thousands). *)
+          let n_tiny_f = ref 0 in
+          let min_tiny_f = ref 1.0 in
+          let n_roundoff_clamped = ref 0 in
+          let store_f ~rx_idx ~rx_name ~it ~is ~g ~base ~sig_val ~sig_inf_val =
+            if not (sig_inf_val > Float.neg_infinity && sig_inf_val < Float.infinity)
             then
-              Error
-                (Printf.sprintf
-                   "GENDF ZAI %d invalid sigma_inf=%.12g for %s at g=%d"
-                   zai_int
-                   sig_inf_val
-                   rx_name
-                   g)
-            else if not (Float.is_finite sig_val)
+              Some
+                (E.Invalid_sigma_inf
+                   { zai = zai_int; sigma_inf = F.of_float sig_inf_val; rx_name; g })
+            else if not (sig_val > Float.neg_infinity && sig_val < Float.infinity)
             then
-              Error
-                (Printf.sprintf
-                   "GENDF ZAI %d invalid sigma=%.12g for %s at T_idx=%d s0_idx=%d g=%d"
-                   zai_int
-                   sig_val
-                   rx_name
-                   it
-                   is
-                   g)
-            else if sig_inf_val <= 0.0
-            then Ok 1.0
-            else if sig_val <= 0.0
-            then (
-              (* Fine-group (1968G) NJOY2016 GROUPR/PURR quadrature at small sigma0 can
-                 emit tiny negative roundoff (e.g. -3e-4 b on Mn-55 capture) or zero in a
-                 sub-threshold bin. Reject genuinely large negative corruptions, and clamp
-                 roundoff cleanly (1.0 unshielded fallback for total/p1_transport so D
-                 never diverges; 1e-12 for partial reactions). *)
-              let neg_tol = 0.05 *. Float.max 1.0 sig_inf_val in
-              if sig_val < -.neg_tol
-              then
-                Error
-                  (Printf.sprintf
-                     "GENDF ZAI %d invalid sigma=%.12g for %s at T_idx=%d s0_idx=%d g=%d"
-                     zai_int
-                     sig_val
-                     rx_name
-                     it
-                     is
-                     g)
-              else (
-                match rx_name with
-                | "total" | "p1_transport" -> Ok 1.0
-                | _ -> Ok 1e-12))
+              Some
+                (E.Invalid_sigma
+                   { zai = zai_int
+                   ; sigma = F.of_float sig_val
+                   ; rx_name
+                   ; t_idx = it
+                   ; s0_idx = is
+                   ; g
+                   })
             else (
-              let ratio = sig_val /. sig_inf_val in
-              if (not (Float.is_finite ratio)) || ratio <= 0.0
-              then
-                Error
-                  (Printf.sprintf
-                     "GENDF ZAI %d invalid f-factor ratio %.12g (sigma=%.12g, \
-                      sigma_inf=%.12g) for %s at T_idx=%d s0_idx=%d g=%d"
-                     zai_int
-                     ratio
-                     sig_val
-                     sig_inf_val
-                     rx_name
-                     it
-                     is
-                     g)
-              else (
-                if ratio < 1e-6
+              let dst_idx = (rx_idx * stride_rx) + base in
+              if sig_inf_val <= 0.0
+              then (
+                Array.unsafe_set f_factors dst_idx 1.0;
+                None)
+              else if sig_val <= 0.0
+              then (
+                (* Fine-group (1968G) NJOY2016 GROUPR/PURR quadrature at small sigma0 can
+                   emit tiny negative roundoff (e.g. -3e-4 b on Mn-55 capture) or zero in
+                   a sub-threshold bin. Reject large negatives; clamp roundoff cleanly. *)
+                let neg_tol = 0.05 *. Float.max 1.0 sig_inf_val in
+                if sig_val < -.neg_tol
                 then
-                  warn
-                    (Printf.sprintf
-                       "Warning: GENDF ZAI %d tiny f-factor %.6e for %s at T_idx=%d \
-                        s0_idx=%d g=%d\n"
-                       zai_int
-                       ratio
-                       rx_name
-                       it
-                       is
-                       g);
-                Ok ratio))
+                  Some
+                    (E.Invalid_sigma
+                       { zai = zai_int
+                       ; sigma = F.of_float sig_val
+                       ; rx_name
+                       ; t_idx = it
+                       ; s0_idx = is
+                       ; g
+                       })
+                else (
+                  let v =
+                    match rx_name with
+                    | "total" | "p1_transport" -> 1.0
+                    | _ -> 1e-12
+                  in
+                  incr n_roundoff_clamped;
+                  [%log.t.debug
+                    log
+                      "GENDF round-off sigma clamped"
+                      ~zai:(zai_int : int)
+                      (rx_name : string)
+                      ~sigma:(sig_val : float)
+                      ~f_factor:(v : float)
+                      ~t_idx:(it : int)
+                      ~s0_idx:(is : int)
+                      ~group:(g : int)];
+                  Array.unsafe_set f_factors dst_idx v;
+                  None))
+              else (
+                let ratio = sig_val /. sig_inf_val in
+                if not (ratio > 0.0 && ratio < Float.infinity)
+                then
+                  Some
+                    (E.Invalid_f_factor
+                       { zai = zai_int
+                       ; ratio = F.of_float ratio
+                       ; sigma = F.of_float sig_val
+                       ; sigma_inf = F.of_float sig_inf_val
+                       ; rx_name
+                       ; t_idx = it
+                       ; s0_idx = is
+                       ; g
+                       })
+                else (
+                  if ratio < 1e-6
+                  then (
+                    incr n_tiny_f;
+                    if ratio < !min_tiny_f then min_tiny_f := ratio;
+                    [%log.t.debug
+                      log
+                        "tiny GENDF f-factor"
+                        ~zai:(zai_int : int)
+                        (rx_name : string)
+                        (ratio : float)
+                        ~t_idx:(it : int)
+                        ~s0_idx:(is : int)
+                        ~group:(g : int)]);
+                  Array.unsafe_set f_factors dst_idx ratio;
+                  None)))
           in
-          let f_err = ref None in
+          let mutable f_err = None in
           for it = 0 to nt - 1 do
-            if !f_err = None
+            if Option.is_none f_err
             then (
               let blk = sorted.(it) in
+              let blk_mt1 = Hashtbl.find_opt blk.rx_by_mt 1 in
+              let blk_mt102 = Hashtbl.find_opt blk.rx_by_mt 102 in
+              let blk_mt18 = Hashtbl.find_opt blk.rx_by_mt 18 in
+              let blk_mt2 = Hashtbl.find_opt blk.rx_by_mt 2 in
+              let blk_p1_mt1 = Hashtbl.find_opt blk.rx_p1_by_mt 1 in
+              let s1_tab = s1_tabs.(it) in
               for is = 0 to ns0 - 1 do
-                if !f_err = None
+                if Option.is_none f_err
                 then
                   for g = 0 to ng - 1 do
-                    if !f_err = None
+                    if Option.is_none f_err
                     then (
                       let base = (it * ns0 * ng) + (is * ng) + g in
                       let st_inf = sigma_inf.((0 * ng) + g) in
                       let sc_inf = sigma_inf.((2 * ng) + g) in
                       let sf_inf = sigma_inf.((3 * ng) + g) in
-                      let sel_inf = get_inf_g 2 g in
-                      let st = get_mt_s0_g blk 1 is g in
-                      let sc = get_mt_s0_g blk 102 is g in
-                      let sf = get_mt_s0_g blk 18 is g in
-                      let sel = get_mt_s0_g blk 2 is g in
+                      let sel_inf = at_inf_g inf_mt2 g in
+                      let st = at_iz_g blk_mt1 is g in
+                      let sc = at_iz_g blk_mt102 is g in
+                      let sf = at_iz_g blk_mt18 is g in
+                      let sel = at_iz_g blk_mt2 is g in
+                      let total_p1 =
+                        let st1 = at_iz_g blk_p1_mt1 is g in
+                        if st1 > 0.0 then st1 else st
+                      in
                       let str =
-                        let cand = total_p1_or_p0 blk is g -. s1_at s1_tabs.(it) is g in
-                        if cand > 0.0 then cand else total_p1_or_p0 blk is g
+                        let cand = total_p1 -. s1_at s1_tab is g in
+                        if cand > 0.0 then cand else total_p1
                       in
-                      let checks =
-                        [ 0, "total", st, st_inf
-                        ; 1, "capture", sc, sc_inf
-                        ; 2, "fission", sf, sf_inf
-                        ; 3, "elastic", sel, sel_inf
-                        ; 4, "p1_transport", str, sig_tr_inf.(g)
-                        ]
+                      let e0 =
+                        store_f
+                          ~rx_idx:0
+                          ~rx_name:"total"
+                          ~it
+                          ~is
+                          ~g
+                          ~base
+                          ~sig_val:st
+                          ~sig_inf_val:st_inf
                       in
-                      List.iter
-                        (fun (rx_idx, rx_name, sig_val, sig_inf_val) ->
-                          if !f_err = None
-                          then (
-                            match compute_f ~rx_name ~it ~is ~g ~sig_val ~sig_inf_val with
-                            | Ok v -> f_factors.((rx_idx * nt * ns0 * ng) + base) <- v
-                            | Error msg -> f_err := Some msg))
-                        checks)
+                      let e1 =
+                        if Option.is_some e0
+                        then e0
+                        else
+                          store_f
+                            ~rx_idx:1
+                            ~rx_name:"capture"
+                            ~it
+                            ~is
+                            ~g
+                            ~base
+                            ~sig_val:sc
+                            ~sig_inf_val:sc_inf
+                      in
+                      let e2 =
+                        if Option.is_some e1
+                        then e1
+                        else
+                          store_f
+                            ~rx_idx:2
+                            ~rx_name:"fission"
+                            ~it
+                            ~is
+                            ~g
+                            ~base
+                            ~sig_val:sf
+                            ~sig_inf_val:sf_inf
+                      in
+                      let e3 =
+                        if Option.is_some e2
+                        then e2
+                        else
+                          store_f
+                            ~rx_idx:3
+                            ~rx_name:"elastic"
+                            ~it
+                            ~is
+                            ~g
+                            ~base
+                            ~sig_val:sel
+                            ~sig_inf_val:sel_inf
+                      in
+                      let e4 =
+                        if Option.is_some e3
+                        then e3
+                        else
+                          store_f
+                            ~rx_idx:4
+                            ~rx_name:"p1_transport"
+                            ~it
+                            ~is
+                            ~g
+                            ~base
+                            ~sig_val:str
+                            ~sig_inf_val:sig_tr_inf.(g)
+                      in
+                      if Option.is_some e4 then f_err <- e4)
                   done
               done)
           done;
-          (match !f_err with
-           | Some msg -> Error msg
+          (match f_err with
+           | Some e -> Error e
            | None ->
+             let tiny_f_factors = !n_tiny_f in
+             let min_tiny_ratio = !min_tiny_f in
+             let roundoff_clamped = !n_roundoff_clamped in
+             if tiny_f_factors > 0 || roundoff_clamped > 0
+             then
+               [%log.t.warn
+                 log
+                   "GENDF f-factor anomalies (tiny f kept, round-off sigma clamped)"
+                   ~zai:(zai_int : int)
+                   (tiny_f_factors : int)
+                   (min_tiny_ratio : float)
+                   (roundoff_clamped : int)];
              (* 4. Scattering matrices l = 0..l_max (infinite dilution) + NJOY GROUPR l=0
-                diagonal closure directly on the CSR of sorted.(0) (O(nnz + G), zero G*G
-                dense allocation). *)
-             let empty_csr ~keep_diag =
-               if keep_diag
-               then
-                 { n_rows = ng
-                 ; n_cols = ng
-                 ; indptr = Array.init (ng + 1) (fun i -> i)
-                 ; indices = Array.init ng (fun i -> i)
-                 ; values = Array.make ng 0.0
-                 }
-               else
-                 { n_rows = ng
-                 ; n_cols = ng
-                 ; indptr = Array.make (ng + 1) 0
-                 ; indices = [||]
-                 ; values = [||]
-                 }
-             in
+                diagonal closure directly on the CSR of sorted.(0) (O(nnz + G)). *)
              let scatter_l =
                Array.init (l_max + 1) (fun l ->
                  let base_csr =
                    if l < Array.length sorted.(0).scatter_inf_csr
                    then sorted.(0).scatter_inf_csr.(l)
-                   else empty_csr ~keep_diag:(l = 0)
+                   else empty_csr ~ng ~keep_diag:(l = 0)
                  in
                  if l <> 0
                  then base_csr
@@ -1174,7 +1229,10 @@ let merge_temp_blocks
                    done;
                    let col_scale = Array.make ng 1.0 in
                    let diag_vals = Array.make ng 0.0 in
-                   let any_rescaled = ref false in
+                   let mutable any_rescaled = false in
+                   let mutable groups_rescaled = 0 in
+                   let mutable min_scale = 1.0 in
+                   let mutable negative_diags = 0 in
                    for src = 0 to ng - 1 do
                      let sig_t = sigma_inf.((0 * ng) + src) in
                      let sig_a = sigma_inf.((1 * ng) + src) in
@@ -1184,28 +1242,45 @@ let merge_temp_blocks
                      let off = off_diag.(src) in
                      if avail >= 0.0 && off > avail && off > 0.0
                      then (
-                       col_scale.(src) <- avail /. off;
+                       let scale = avail /. off in
+                       col_scale.(src) <- scale;
                        diag_vals.(src) <- 0.0;
-                       any_rescaled := true)
-                     else diag_vals.(src) <- avail -. off
+                       any_rescaled <- true;
+                       groups_rescaled <- groups_rescaled + 1;
+                       if scale < min_scale then min_scale <- scale)
+                     else (
+                       let diag = avail -. off in
+                       if diag < 0.0 then negative_diags <- negative_diags + 1;
+                       diag_vals.(src) <- diag)
                    done;
+                   let groups_rescaled = groups_rescaled in
+                   let min_scale = min_scale in
+                   let negative_diags = negative_diags in
+                   if groups_rescaled > 0 || negative_diags > 0
+                   then
+                     [%log.t.warn
+                       log
+                         "GENDF scatter closure rescale"
+                         ~zai:(zai_int : int)
+                         (groups_rescaled : int)
+                         (min_scale : float)
+                         (negative_diags : int)];
                    let values = Array.copy base_csr.values in
                    for dst = 0 to ng - 1 do
                      for idx = base_csr.indptr.(dst) to base_csr.indptr.(dst + 1) - 1 do
                        let src = base_csr.indices.(idx) in
                        if src = dst
                        then values.(idx) <- diag_vals.(dst)
-                       else if !any_rescaled && col_scale.(src) <> 1.0
+                       else if any_rescaled && col_scale.(src) <> 1.0
                        then values.(idx) <- values.(idx) *. col_scale.(src)
                      done
                    done;
                    { base_csr with values }))
              in
-             (* 5. Prompt fission spectrum chi_prompt: Prefer MF=6/MT=18 IG=0 spectrum
-                record when present; otherwise reconstruct from flux-weighted MF=6/MT=18
-                fission matrix (CR-A01 / CR-A08), or fallback if fissile. *)
+             (* 5. Prompt fission spectrum chi_prompt: prefer MF=6/MT=18 IG=0 spectrum
+                record when present; otherwise flux-weighted MF=6/MT=18 matrix. *)
              let chi_prompt = Array.make ng 0.0 in
-             let chi_sum = ref 0.0 in
+             let mutable chi_sum = 0.0 in
              (match Hashtbl.find_opt sorted.(0).fission_chi_ig0 iz_inf with
               | Some ig0_arr when Array.length ig0_arr = ng ->
                 let tot =
@@ -1216,9 +1291,9 @@ let merge_temp_blocks
                   for g = 0 to ng - 1 do
                     chi_prompt.(g) <- Float.max 0.0 ig0_arr.(g) /. tot
                   done;
-                  chi_sum := 1.0)
+                  chi_sum <- 1.0)
               | _ -> ());
-             if !chi_sum = 0.0
+             if chi_sum = 0.0
              then (
                let by_dst = sorted.(0).fission_mat_dst in
                if Array.length by_dst = ng
@@ -1231,23 +1306,26 @@ let merge_temp_blocks
                    for g = 0 to ng - 1 do
                      chi_prompt.(g) <- Float.max 0.0 by_dst.(g) /. tot
                    done;
-                   chi_sum := 1.0)));
-             if !chi_sum = 0.0
+                   chi_sum <- 1.0)));
+             if chi_sum = 0.0
              then (
-               let is_fiss =
-                 Array.exists (fun v -> v > 0.0) (Array.sub sigma_inf (3 * ng) ng)
-               in
+               let mutable is_fiss = false in
+               let fiss_off = 3 * ng in
+               for g = 0 to ng - 1 do
+                 if sigma_inf.(fiss_off + g) > 0.0 then is_fiss <- true
+               done;
                if is_fiss then chi_prompt.(0) <- 1.0);
              (* 6. nu_prompt (MT=456 or 452 - 455), delayed neutron spectra/yields/lambdas
-                (MT=455), and inv_vel (MT=259: NJOY GROUPR outputs s/m -> multiply by 0.01
-                for Atome s/cm). *)
-             let nu_delayed = Array.init ng (fun g -> Float.max 0.0 (get_inf_g 455 g)) in
+                (MT=455), and inv_vel (MT=259: NJOY GROUPR s/m -> Atome s/cm). *)
+             let nu_delayed =
+               Array.init ng (fun g -> Float.max 0.0 (at_inf_g inf_mt455 g))
+             in
              let nu_prompt =
                Array.init ng (fun g ->
-                 let n456 = get_inf_g 456 g in
+                 let n456 = at_inf_g inf_mt456 g in
                  if n456 > 0.0
                  then n456
-                 else Float.max 0.0 (get_inf_g 452 g -. nu_delayed.(g)))
+                 else Float.max 0.0 (at_inf_g inf_mt452 g -. nu_delayed.(g)))
              in
              let chi_delayed =
                match sorted.(0).chi_delayed_by_family with
@@ -1272,11 +1350,11 @@ let merge_temp_blocks
                   | None -> None)
              in
              let inv_vel_s_per_cm =
-               if Hashtbl.mem sorted.(0).rx_by_mt 259
+               if Option.is_some inf_mt259
                then
-                 (* NJOY2016 GROUPR outputs MT=259 in s/m; multiply by 0.01 (1e-2) to
-                    obtain s/cm. *)
-                 Some (Array.init ng (fun g -> 0.01 *. get_inf_g 259 g))
+                 (* NJOY2016 GROUPR outputs MT=259 in s/m; multiply by 0.01 (1e-2) for
+                    s/cm. *)
+                 Some (Array.init ng (fun g -> 0.01 *. at_inf_g inf_mt259 g))
                else None
              in
              let fission_chi_mat =
@@ -1285,23 +1363,23 @@ let merge_temp_blocks
                then None
                else (
                  let norm = Array.make (ng * ng) 0.0 in
-                 let any_col = ref false in
+                 let mutable any_col = false in
                  for src = 0 to ng - 1 do
-                   let col_sum = ref 0.0 in
+                   let mutable col_sum = 0.0 in
                    for dst = 0 to ng - 1 do
                      let v = Float.max 0.0 raw.((dst * ng) + src) in
-                     col_sum := !col_sum +. v
+                     col_sum <- col_sum +. v
                    done;
-                   if !col_sum > 0.0
+                   if col_sum > 0.0
                    then (
-                     any_col := true;
-                     let inv = 1.0 /. !col_sum in
+                     any_col <- true;
+                     let inv = 1.0 /. col_sum in
                      for dst = 0 to ng - 1 do
                        let v = Float.max 0.0 raw.((dst * ng) + src) in
                        if v > 0.0 then norm.((dst * ng) + src) <- v *. inv
                      done)
                  done;
-                 if !any_col then Some (csr_of_dense ~ng ~keep_diag:false norm) else None)
+                 if any_col then Some (csr_of_dense ~ng ~keep_diag:false norm) else None)
              in
              Ok
                { zai = resolved_zai
@@ -1323,17 +1401,11 @@ let merge_temp_blocks
                })))
 ;;
 
-let parse_temp_block (cards : Endf_record.card array) (start_i : int)
-  : (gendf_temp_block * int, string) result
-  =
-  parse_temp_block_tape (Endf_record.tape_of_cards cards) start_i
-;;
-
-let parse_string ?(mat_liso = []) ?(warn = prerr_warning) (s : string)
-  : (gendf_nuclide list, string) result
+let parse_string ?(mat_liso = []) ?(log = Atome_log.noop) (s : string)
+  : (gendf_nuclide list, E.t) result
   =
   match Endf_record.read_tape s with
-  | Error _ as e -> e
+  | Error e -> err_endf e
   | Ok tape ->
     let n = Endf_record.tape_length tape in
     let min_temp_by_mat = Hashtbl.create 16 in
@@ -1376,13 +1448,13 @@ let parse_string ?(mat_liso = []) ?(warn = prerr_warning) (s : string)
        let rec merge_all acc = function
          | [] -> Ok (List.rev acc)
          | (_, blks) :: rest ->
-           (match merge_temp_blocks ~mat_liso ~warn blks with
+           (match merge_temp_blocks ~mat_liso ~log blks with
             | Error _ as e -> e
             | Ok nuc -> merge_all (nuc :: acc) rest)
        in
        merge_all [] pairs)
 ;;
 
-let parse_file ?(mat_liso = []) ?(warn = prerr_warning) path =
-  parse_string ~mat_liso ~warn (Endf_record.read_file_string path)
+let parse_file ?(mat_liso = []) ?(log = Atome_log.noop) path =
+  parse_string ~mat_liso ~log (Endf_record.read_file_string path)
 ;;

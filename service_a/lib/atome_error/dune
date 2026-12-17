@@ -1,0 +1,4 @@
+(library
+ (name atome_error)
+ (public_name atome_service_a.atome_error)
+ (libraries stdlib_upstream_compatible))

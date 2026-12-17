@@ -6,6 +6,8 @@
 
 open Atome_units
 
+(** {1 Yield Tables} *)
+
 type yield_table =
   { zai : Nuclide_id.t
   ; mt : int
@@ -17,10 +19,17 @@ type yield_table =
 val parse_cards
   :  target_mt:int
   -> Endf_record.card array
-  -> (yield_table list, string) result
+  -> (yield_table list, Atome_error.Mf8_mt454_459.t) result
 
-val parse_string : target_mt:int -> string -> (yield_table list, string) result
-val parse_file : target_mt:int -> string -> (yield_table list, string) result
+val parse_string
+  :  target_mt:int
+  -> string
+  -> (yield_table list, Atome_error.Mf8_mt454_459.t) result
+
+val parse_file
+  :  target_mt:int
+  -> string
+  -> (yield_table list, Atome_error.Mf8_mt454_459.t) result
 
 (** Independent, cumulative and spontaneous-fission yields merged onto common product
     grids. *)

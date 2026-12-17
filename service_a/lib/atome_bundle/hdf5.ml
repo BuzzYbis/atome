@@ -1,3 +1,9 @@
+(** Thin OCaml bindings over [hdf5_stubs.c]. Calls serialize under a C mutex because
+    libhdf5 may be built without thread-safety; object time tracking is disabled on
+    creation so identical inputs yield byte-identical HDF5 files. *)
+
+(* - C FFI Externals -------------------------------------------------------- *)
+
 type file = int64
 
 external libversion : unit -> string = "caml_atome_h5_libversion"
@@ -25,14 +31,6 @@ external read_i64_ba
   = "caml_atome_h5_read_i64_flat"
 
 external read_strings : file -> string -> string array = "caml_atome_h5_read_strings"
-
-external write_f64_ba
-  :  file
-  -> string
-  -> int array
-  -> (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t
-  -> unit
-  = "caml_atome_h5_write_f64"
 
 external write_f64_array
   :  file

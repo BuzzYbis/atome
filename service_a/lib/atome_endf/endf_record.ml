@@ -1,4 +1,38 @@
+(** ENDF-6 fixed-format (80-column) record layer.
+
+    Two representations coexist: legacy heap-allocated [card array] and the zero-copy
+    struct-of-arrays [tape] (raw source string plus primitive offset and MAT/MF/MT
+    arrays), paired with an allocation-free Clinger fast-path float parser ([float#]). *)
+
 open Atome_units
+module E = Atome_error.Endf_record
+
+(* - Cold Error Builders ---------------------------------------------------- *)
+
+let[@cold] err_invalid_float ~raw ~normalized : ('a, E.t) result =
+  Error (E.Invalid_float { raw; normalized })
+;;
+
+let[@cold] err_invalid_int raw : ('a, E.t) result = Error (E.Invalid_int raw)
+
+let[@cold] err_malformed_mat_mf_mt ~line cause : ('a, E.t) result =
+  Error (E.Malformed_mat_mf_mt { line; cause })
+;;
+
+let[@cold] err_malformed_mat_mf_mt_sub text start stop cause : ('a, E.t) result =
+  Error (E.Malformed_mat_mf_mt { line = String.sub text start (stop - start); cause })
+;;
+
+let[@cold] err_negative_list_npl n1 : ('a, E.t) result = Error (E.Negative_list_npl n1)
+
+let[@cold] err_truncated_list ~need ~left : ('a, E.t) result =
+  Error (E.Truncated_list { need; left })
+;;
+
+let[@cold] err_non_positive_za za : ('a, E.t) result = Error (E.Non_positive_za za)
+let[@cold] err_invalid_nuclide err : ('a, E.t) result = Error (E.Invalid_nuclide err)
+
+(* - Record Types ----------------------------------------------------------- *)
 
 type card =
   { f1 : string
@@ -38,37 +72,39 @@ type tape =
   ; mt : int array
   }
 
+(* - Reference Float & Fast Clinger Path ------------------------------------ *)
+
 (** Reference ENDF/Fortran float parser: normalizes the exponent marker ([D] and the
     implicit [+]/[-] exponent of [1.234567+5]) and defers to [float_of_string]. It is the
     fallback of [parse_endf_float] and the oracle of its property test. *)
-let parse_endf_float_reference (raw : string) : (float, string) result =
+let parse_endf_float_reference (raw : string) : (float, E.t) result =
   let s = String.trim raw in
   if s = ""
   then Ok 0.0
   else (
     let len = String.length s in
     let buf = Buffer.create (len + 2) in
-    let exp_inserted = ref false in
+    let mutable exp_inserted = false in
     for i = 0 to len - 1 do
       let c = s.[i] in
       if c = 'd' || c = 'D'
       then (
         Buffer.add_char buf 'e';
-        exp_inserted := true)
-      else if (c = '+' || c = '-') && i > 0 && not !exp_inserted
+        exp_inserted <- true)
+      else if (c = '+' || c = '-') && i > 0 && not exp_inserted
       then (
         let prev = s.[i - 1] in
         if prev <> 'e' && prev <> 'E' && prev <> 'd' && prev <> 'D'
         then (
           Buffer.add_char buf 'e';
-          exp_inserted := true);
+          exp_inserted <- true);
         Buffer.add_char buf c)
       else Buffer.add_char buf c
     done;
     let normalized = Buffer.contents buf in
     match float_of_string_opt normalized with
-    | Some v when Float.is_finite v -> Ok v
-    | _ -> Error (Printf.sprintf "invalid ENDF float %S (normalized %S)" raw normalized))
+    | Some v when v > Float.neg_infinity && v < Float.infinity -> Ok v
+    | _ -> err_invalid_float ~raw ~normalized)
 ;;
 
 module F = Stdlib_upstream_compatible.Float_u
@@ -191,7 +227,7 @@ let[@zero_alloc] fast_endf_float (s : string) (a : int) (b : int) : float# =
 (** Parses one ENDF float field (blank fields read as [0.0]). Well-formed fields take the
     allocation-free [fast_endf_float] path; everything else, including every error, is
     handled by [parse_endf_float_reference], so results and messages are unchanged. *)
-let parse_endf_float (raw : string) : (float, string) result =
+let parse_endf_float (raw : string) : (float, E.t) result =
   let #(a, b) = blank_trimmed_bounds raw in
   if a > b
   then Ok 0.0
@@ -220,9 +256,9 @@ let[@zero_alloc] store_endf_float_fast (raw : string) (dst : float array) (k : i
       true))
 ;;
 
-(** [parse_endf_float raw] written to [dst.(k)]: [None] on success, [Some msg] with the
+(** [parse_endf_float raw] written to [dst.(k)]: [None] on success, [Some err] with the
     reference parser's error otherwise. Allocation-free on the fast path. *)
-let parse_endf_float_into (raw : string) (dst : float array) (k : int) : string option =
+let parse_endf_float_into (raw : string) (dst : float array) (k : int) : E.t option =
   if store_endf_float_fast raw dst k
   then None
   else (
@@ -230,18 +266,20 @@ let parse_endf_float_into (raw : string) (dst : float array) (k : int) : string 
     | Ok v ->
       dst.(k) <- v;
       None
-    | Error msg -> Some msg)
+    | Error err -> Some err)
 ;;
 
-let parse_endf_int (raw : string) : (int, string) result =
+let parse_endf_int (raw : string) : (int, E.t) result =
   let s = String.trim raw in
   if s = ""
   then Ok 0
   else (
     match int_of_string_opt s with
     | Some v -> Ok v
-    | None -> Error (Printf.sprintf "invalid ENDF integer %S" raw))
+    | None -> err_invalid_int raw)
 ;;
+
+(* - Card Parsing & Integer Fast Path --------------------------------------- *)
 
 let pad_card_line line =
   let len = String.length line in
@@ -252,7 +290,7 @@ let pad_card_line line =
   if clen >= 80 then clean else clean ^ String.make (80 - clen) ' '
 ;;
 
-let parse_card line : (card, string) result =
+let parse_card line : (card, E.t) result =
   let p = pad_card_line line in
   let f1 = String.sub p 0 11 in
   let f2 = String.sub p 11 11 in
@@ -266,8 +304,7 @@ let parse_card line : (card, string) result =
     , parse_endf_int (String.sub p 72 3) )
   with
   | Ok mat, Ok mf, Ok mt -> Ok { f1; f2; f3; f4; f5; f6; mat; mf; mt }
-  | Error e, _, _ | _, Error e, _ | _, _, Error e ->
-    Error (Printf.sprintf "malformed MAT/MF/MT on line %S: %s" line e)
+  | Error e, _, _ | _, Error e, _ | _, _, Error e -> err_malformed_mat_mf_mt ~line e
 ;;
 
 let is_trim_space c = c = ' ' || c = '\012' || c = '\n' || c = '\r' || c = '\t'
@@ -305,7 +342,7 @@ let[@zero_alloc] fast_int_field (text : string) (pos : int) (w : int) : int =
 
 (** [parse_card] of the line [text.[a .. b - 1]] without copying the line: fields are
     sliced straight from [text] (blank-padded past the line end, like [pad_card_line]). *)
-let parse_card_in (text : string) (a : int) (b : int) : (card, string) result =
+let parse_card_in (text : string) (a : int) (b : int) : (card, E.t) result =
   let b' = if b > a && text.[b - 1] = '\r' then b - 1 else b in
   let len = b' - a in
   if len < 80
@@ -338,11 +375,7 @@ let parse_card_in (text : string) (a : int) (b : int) : (card, string) result =
       match int_field 66 4 mat, int_field 70 2 mf, int_field 72 3 mt with
       | Ok mat, Ok mf, Ok mt -> Ok (card mat mf mt)
       | Error e, _, _ | _, Error e, _ | _, _, Error e ->
-        Error
-          (Printf.sprintf
-             "malformed MAT/MF/MT on line %S: %s"
-             (String.sub text a (b - a))
-             e)))
+        err_malformed_mat_mf_mt_sub text a b e))
 ;;
 
 (** Splits [text] into ENDF cards, skipping blank lines. Lines are scanned in place (no
@@ -350,17 +383,16 @@ let parse_card_in (text : string) (a : int) (b : int) : (card, string) result =
     [String.split_on_char '\n' text] through [parse_card]. Cards accumulate in a young
     list, which is cheaper than storing young cards into a preallocated (major-heap) array
     behind the write barrier. *)
-let read_cards (text : string) : (card array, string) result =
+let read_cards (text : string) : (card array, E.t) result =
   let n = String.length text in
   let mutable acc = [] in
   let mutable err = None in
   let mutable start = 0 in
   while Option.is_none err && start <= n do
-    let stop =
-      match String.index_from_opt text start '\n' with
-      | Some k -> k
-      | None -> n
-    in
+    let mutable stop = start in
+    while stop < n && String.unsafe_get text stop <> '\n' do
+      stop <- stop + 1
+    done;
     let mutable blank = true in
     let mutable k = start in
     while blank && k < stop do
@@ -388,7 +420,7 @@ let read_file_string path =
       really_input_string ic len)
 ;;
 
-let parse_cont (c : card) : (cont, string) result =
+let parse_cont (c : card) : (cont, E.t) result =
   match
     ( parse_endf_float c.f1
     , parse_endf_float c.f2
@@ -407,93 +439,18 @@ let parse_cont (c : card) : (cont, string) result =
   | _, _, _, _, _, Error e -> Error e
 ;;
 
-let card_floats (c : card) = [| c.f1; c.f2; c.f3; c.f4; c.f5; c.f6 |]
-
-(** Float field [col] ([0 .. 5]) of card [c] (no allocation). *)
-let[@inline] card_field (c : card) (col : int) : string =
-  match col with
-  | 0 -> c.f1
-  | 1 -> c.f2
-  | 2 -> c.f3
-  | 3 -> c.f4
-  | 4 -> c.f5
-  | _ -> c.f6
-;;
-
-let read_list (cards : card array) (idx : int) : (list_rec * int, string) result =
-  if idx < 0 || idx >= Array.length cards
-  then Error "unexpected EOF reading ENDF LIST header"
-  else (
-    match parse_cont cards.(idx) with
-    | Error _ as e -> e
-    | Ok head ->
-      let n1 = head.n1 in
-      if n1 < 0
-      then Error (Printf.sprintf "negative LIST NPL=%d" n1)
-      else (
-        let n_cards = (n1 + 5) / 6 in
-        if idx + 1 + n_cards > Array.length cards
-        then
-          Error
-            (Printf.sprintf
-               "truncated ENDF LIST (need %d data cards, only %d left)"
-               n_cards
-               (Array.length cards - idx - 1))
-        else (
-          let values = Array.make n1 0.0 in
-          let mutable err = None in
-          let mutable k = 0 in
-          for row = 0 to n_cards - 1 do
-            if Option.is_none err
-            then (
-              let c = cards.(idx + 1 + row) in
-              for col = 0 to 5 do
-                if k < n1 && Option.is_none err
-                then (
-                  match parse_endf_float_into (card_field c col) values k with
-                  | None -> k <- k + 1
-                  | Some msg -> err <- Some msg)
-              done)
-          done;
-          match err with
-          | Some msg -> Error msg
-          | None -> Ok ({ head; values }, idx + 1 + n_cards))))
-;;
-
 let za_liso_to_nuclide_id ~za ~liso =
   if za <= 0
-  then Error (Printf.sprintf "invalid non-positive ZA=%d" za)
+  then err_non_positive_za za
   else (
     let z = za / 1000 in
     let a = za mod 1000 in
-    Nuclide_id.make ~z ~a ~isomer:liso)
+    match Nuclide_id.make ~z ~a ~isomer:liso with
+    | Ok id -> Ok id
+    | Error e -> err_invalid_nuclide e)
 ;;
 
-(** Build MAT -> LISO map from MF=1/MT=451 (Card 2 L2) or MF=8/MT=457 (HEAD L2) present on
-    the same ENDF tape so metastable actinides (e.g. Am-242m) retain their isomer state. *)
-let collect_mat_liso (cards : card array) : (int, int) Hashtbl.t =
-  let n = Array.length cards in
-  let tbl = Hashtbl.create 16 in
-  for i = 0 to n - 1 do
-    let c = cards.(i) in
-    if c.mat > 0 && c.mf = 1 && c.mt = 451 && not (Hashtbl.mem tbl c.mat)
-    then (
-      if i + 1 < n
-         && cards.(i + 1).mat = c.mat
-         && cards.(i + 1).mf = 1
-         && cards.(i + 1).mt = 451
-      then (
-        match parse_cont cards.(i + 1) with
-        | Ok h2 when h2.l2 >= 0 && h2.l2 <= 9 -> Hashtbl.replace tbl c.mat h2.l2
-        | _ -> ()))
-    else if c.mat > 0 && c.mf = 8 && c.mt = 457 && not (Hashtbl.mem tbl c.mat)
-    then (
-      match parse_cont c with
-      | Ok h when h.l2 >= 0 && h.l2 <= 9 -> Hashtbl.replace tbl c.mat h.l2
-      | _ -> ())
-  done;
-  tbl
-;;
+(* - Zero-Copy SoA Tape Scanning -------------------------------------------- *)
 
 let tape_length (t : tape) = Array.length t.line_start
 
@@ -582,18 +539,21 @@ let field_slice (text : string) (a : int) (b : int) (col : int) : string =
 ;;
 
 let parse_float_field_slow (text : string) (a : int) (b : int) (col : int)
-  : (float, string) result
+  : (float, E.t) result
   =
   parse_endf_float_reference (field_slice text a b col)
 ;;
 
 let parse_int_field_slow (text : string) (a : int) (b : int) (col : int)
-  : (int, string) result
+  : (int, E.t) result
   =
   parse_endf_int (field_slice text a b col)
 ;;
 
-let read_tape (text : string) : (tape, string) result =
+(** Parses an entire ENDF tape into the struct-of-arrays [tape] without slicing cards or
+    allocating field strings. Two-pass: counts non-blank lines via [@zero_alloc] scan,
+    then populates flat byte offsets and MAT/MF/MT tags in place. *)
+let read_tape (text : string) : (tape, E.t) result =
   let n = String.length text in
   let n_cards = count_non_blank_lines text in
   let line_start = Array.make n_cards 0 in
@@ -650,10 +610,8 @@ let read_tape (text : string) : (tape, string) result =
           | Error e, _, _ | _, Error e, _ | _, _, Error e ->
             err
             <- Some
-                 (Printf.sprintf
-                    "malformed MAT/MF/MT on line %S: %s"
-                    (String.sub text start (stop - start))
-                    e)))
+                 (E.Malformed_mat_mf_mt
+                    { line = String.sub text start (stop - start); cause = e })))
       else (
         let p = pad_card_line (String.sub text start (stop - start)) in
         match
@@ -668,10 +626,8 @@ let read_tape (text : string) : (tape, string) result =
         | Error e, _, _ | _, Error e, _ | _, _, Error e ->
           err
           <- Some
-               (Printf.sprintf
-                  "malformed MAT/MF/MT on line %S: %s"
-                  (String.sub text start (stop - start))
-                  e));
+               (E.Malformed_mat_mf_mt
+                  { line = String.sub text start (stop - start); cause = e }));
       ci <- ci + 1);
     start <- stop + 1
   done;
@@ -715,7 +671,12 @@ let tape_of_cards (cards : card array) : tape =
   { text = Buffer.contents buf; line_start; line_end; mat; mf; mt }
 ;;
 
-let parse_cont_tape (t : tape) (idx : int) : (cont, string) result =
+(* - Record Parsing (CONT, LIST, LISO) -------------------------------------- *)
+
+(** Parses one ENDF CONT header directly from [tape] line [idx]. Uses zero-alloc fast
+    paths for standard 11-column float/int fields and falls back per-field only on rare
+    Fortran/edge formatting. *)
+let parse_cont_tape (t : tape) (idx : int) : (cont, E.t) result =
   let text = t.text in
   let a = Array.unsafe_get t.line_start idx in
   let b = Array.unsafe_get t.line_end idx in
@@ -764,119 +725,101 @@ let parse_cont_tape (t : tape) (idx : int) : (cont, string) result =
     | _, _, _, _, _, Error e -> Error e)
 ;;
 
+(** Shared LIST body parser: reads [n1] floats from [n_cards] cards starting at [idx + 1]
+    into [dst.(0 .. n1 - 1)], zeroing [k < skip_first] (e.g. Hollerith title words). *)
+let read_list_tape_into
+  ~skip_first
+  ~dst
+  (t : tape)
+  (idx : int)
+  ~(n_cards : int)
+  ~(n1 : int)
+  : E.t option
+  =
+  let text = t.text in
+  let ls = t.line_start in
+  let le = t.line_end in
+  let mutable err = None in
+  let mutable k = 0 in
+  for row = 0 to n_cards - 1 do
+    if Option.is_none err
+    then (
+      let card_idx = idx + 1 + row in
+      let a = Array.unsafe_get ls card_idx in
+      let b = Array.unsafe_get le card_idx in
+      for col = 0 to 5 do
+        if k < n1 && Option.is_none err
+        then
+          if k < skip_first
+          then (
+            Array.unsafe_set dst k 0.0;
+            k <- k + 1)
+          else if store_float_field_fast text a b col dst k
+          then k <- k + 1
+          else (
+            match parse_float_field_slow text a b col with
+            | Ok v ->
+              Array.unsafe_set dst k v;
+              k <- k + 1
+            | Error e -> err <- Some e)
+      done)
+  done;
+  err
+;;
+
+(** Reads an ENDF LIST record directly into reusable caller scratch array [buf], growing
+    geometrically if [n1 > Array.length buf]. Avoids allocating per-card [float] arrays on
+    large GENDF tapes; returns [(head, dst, len, next_idx)]. *)
 let read_list_tape_reuse ?(skip_first = 0) ~(buf : float array) (t : tape) (idx : int)
-  : (cont * float array * int * int, string) result
+  : (cont * float array * int * int, E.t) result
   =
   let n_cards_total = Array.length t.line_start in
   if idx < 0 || idx >= n_cards_total
-  then Error "unexpected EOF reading ENDF LIST header"
+  then Error E.Unexpected_eof_list_header
   else (
     match parse_cont_tape t idx with
     | Error _ as e -> e
     | Ok head ->
       let n1 = head.n1 in
       if n1 < 0
-      then Error (Printf.sprintf "negative LIST NPL=%d" n1)
+      then err_negative_list_npl n1
       else (
         let n_cards = (n1 + 5) / 6 in
         if idx + 1 + n_cards > n_cards_total
-        then
-          Error
-            (Printf.sprintf
-               "truncated ENDF LIST (need %d data cards, only %d left)"
-               n_cards
-               (n_cards_total - idx - 1))
+        then err_truncated_list ~need:n_cards ~left:(n_cards_total - idx - 1)
         else (
           let dst =
             if Array.length buf >= n1
             then buf
             else Array.make (max n1 (Array.length buf * 2)) 0.0
           in
-          let text = t.text in
-          let ls = t.line_start in
-          let le = t.line_end in
-          let mutable err = None in
-          let mutable k = 0 in
-          for row = 0 to n_cards - 1 do
-            if Option.is_none err
-            then (
-              let card_idx = idx + 1 + row in
-              let a = Array.unsafe_get ls card_idx in
-              let b = Array.unsafe_get le card_idx in
-              for col = 0 to 5 do
-                if k < n1 && Option.is_none err
-                then
-                  if k < skip_first
-                  then (
-                    Array.unsafe_set dst k 0.0;
-                    k <- k + 1)
-                  else if store_float_field_fast text a b col dst k
-                  then k <- k + 1
-                  else (
-                    match parse_float_field_slow text a b col with
-                    | Ok v ->
-                      Array.unsafe_set dst k v;
-                      k <- k + 1
-                    | Error msg -> err <- Some msg)
-              done)
-          done;
-          match err with
-          | Some msg -> Error msg
+          match read_list_tape_into ~skip_first ~dst t idx ~n_cards ~n1 with
+          | Some e -> Error e
           | None -> Ok (head, dst, n1, idx + 1 + n_cards))))
 ;;
 
-let read_list_tape ?(skip_first = 0) (t : tape) (idx : int)
-  : (list_rec * int, string) result
+(** Allocates a fresh [list_rec] from [tape] starting at [idx]. Prefer
+    [read_list_tape_reuse] inside inner loops over large tapes. *)
+let read_list_tape ?(skip_first = 0) (t : tape) (idx : int) : (list_rec * int, E.t) result
   =
   let n_cards_total = Array.length t.line_start in
   if idx < 0 || idx >= n_cards_total
-  then Error "unexpected EOF reading ENDF LIST header"
+  then Error E.Unexpected_eof_list_header
   else (
     match parse_cont_tape t idx with
     | Error _ as e -> e
     | Ok head ->
       let n1 = head.n1 in
       if n1 < 0
-      then Error (Printf.sprintf "negative LIST NPL=%d" n1)
+      then err_negative_list_npl n1
       else (
         let n_cards = (n1 + 5) / 6 in
         if idx + 1 + n_cards > n_cards_total
-        then
-          Error
-            (Printf.sprintf
-               "truncated ENDF LIST (need %d data cards, only %d left)"
-               n_cards
-               (n_cards_total - idx - 1))
+        then err_truncated_list ~need:n_cards ~left:(n_cards_total - idx - 1)
         else (
           let values = Array.make n1 0.0 in
-          let text = t.text in
-          let ls = t.line_start in
-          let le = t.line_end in
-          let mutable err = None in
-          let mutable k = 0 in
-          for row = 0 to n_cards - 1 do
-            if Option.is_none err
-            then (
-              let card_idx = idx + 1 + row in
-              let a = Array.unsafe_get ls card_idx in
-              let b = Array.unsafe_get le card_idx in
-              for col = 0 to 5 do
-                if k < n1 && Option.is_none err
-                then
-                  if k < skip_first
-                  then k <- k + 1
-                  else if store_float_field_fast text a b col values k
-                  then k <- k + 1
-                  else (
-                    match parse_float_field_slow text a b col with
-                    | Ok v ->
-                      Array.unsafe_set values k v;
-                      k <- k + 1
-                    | Error msg -> err <- Some msg)
-              done)
-          done;
-          match err with
-          | Some msg -> Error msg
+          match read_list_tape_into ~skip_first ~dst:values t idx ~n_cards ~n1 with
+          | Some e -> Error e
           | None -> Ok ({ head; values }, idx + 1 + n_cards))))
 ;;
 

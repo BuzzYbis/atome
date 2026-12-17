@@ -1,3 +1,16 @@
+module F = Stdlib_upstream_compatible.Float_u
+module E = Atome_error.Errorr
+
+(* - Constants & Types ------------------------------------------------------ *)
+
+let section_of (t : Endf_record.tape) i : E.section =
+  { mat = t.mat.(i); mf = t.mf.(i); mt = t.mt.(i) }
+;;
+
+let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
+
+(** Synthetic reaction code identifying the MF35/MT18 prompt fission spectrum covariance
+    block (distinct from standard MF33 MT codes). *)
 let chi_mt = 1018
 
 type cov_block =
@@ -6,6 +19,43 @@ type cov_block =
   ; mat1 : int
   ; matrix : float array
   }
+
+(** Why a covariance partner block was skipped. *)
+type skip_reason =
+  | Other_material
+  | Not_fission_spectrum
+
+(** One skipped ERRORR block or section, located by the MAT / MF / MT of its section. *)
+type warning =
+  | Skipped_partner of
+      { mat : int
+      ; mf : int
+      ; mt : int
+      ; mat1 : int
+      ; mt1 : int
+      ; reason : skip_reason
+      }
+  | Section_skipped of
+      { mat : int
+      ; mf : int
+      ; mt : int
+      }
+
+let warning_to_string = function
+  | Skipped_partner { mat; mf; mt; mat1; mt1; reason } ->
+    Printf.sprintf
+      "MAT %d MF%d/MT%d: skipped partner MAT1=%d MT1=%d (%s)"
+      mat
+      mf
+      mt
+      mat1
+      mt1
+      (match reason with
+       | Other_material -> "other material"
+       | Not_fission_spectrum -> "not a fission spectrum")
+  | Section_skipped { mat; mf; mt } ->
+    Printf.sprintf "MAT %d MF%d/MT%d: section skipped (not used by Atome)" mat mf mt
+;;
 
 type tape =
   { mat : int
@@ -18,13 +68,21 @@ type tape =
   ; chi : float array option
   ; blocks : cov_block list
   ; other_material_blocks : int
-  ; warnings : string list
+  ; warnings : warning list
   }
+
+(* - Tape Cursors & Section Helpers ----------------------------------------- *)
 
 let ( let* ) r f =
   match r with
   | Ok x -> f x
   | Error _ as e -> e
+;;
+
+let ( let*? ) r f =
+  match r with
+  | Ok x -> f x
+  | Error e -> err_endf e
 ;;
 
 let same_section (t : Endf_record.tape) a b =
@@ -38,14 +96,10 @@ let section_end (t : Endf_record.tape) i =
   go i
 ;;
 
-let label (t : Endf_record.tape) i =
-  Printf.sprintf "MAT %d MF%d/MT%d" t.mat.(i) t.mf.(i) t.mt.(i)
-;;
-
 (** The LIST record whose header is card [i], every card of which must belong to the
     section of card [i] (a short count would otherwise read the next section). *)
 let read_section_list (t : Endf_record.tape) i =
-  let* lr, next = Endf_record.read_list_tape t i in
+  let*? lr, next = Endf_record.read_list_tape t i in
   let rec check j =
     if j >= next
     then Ok (lr, next)
@@ -53,17 +107,14 @@ let read_section_list (t : Endf_record.tape) i =
     then check (j + 1)
     else
       Error
-        (Printf.sprintf
-           "%s: LIST of %d values runs into %s"
-           (label t i)
-           lr.head.n1
-           (label t j))
+        (E.List_runs_into_next_section
+           { section = section_of t i; npl = lr.head.n1; next = section_of t j })
   in
   check i
 ;;
 
 let read_section_list_reuse ~(buf : float array) (t : Endf_record.tape) i =
-  let* head, vals, n1, next = Endf_record.read_list_tape_reuse ~buf t i in
+  let*? head, vals, n1, next = Endf_record.read_list_tape_reuse ~buf t i in
   let rec check j =
     if j >= next
     then Ok (head, vals, n1, next)
@@ -71,11 +122,8 @@ let read_section_list_reuse ~(buf : float array) (t : Endf_record.tape) i =
     then check (j + 1)
     else
       Error
-        (Printf.sprintf
-           "%s: LIST of %d values runs into %s"
-           (label t i)
-           head.n1
-           (label t j))
+        (E.List_runs_into_next_section
+           { section = section_of t i; npl = head.n1; next = section_of t j })
   in
   check i
 ;;
@@ -86,7 +134,8 @@ let read_group_vector (t : Endf_record.tape) i ~ngn =
   if lr.head.n1 <> ngn || Array.length lr.values <> ngn
   then
     Error
-      (Printf.sprintf "%s: %d group values, expected NGN=%d" (label t i) lr.head.n1 ngn)
+      (E.Group_count_mismatch
+         { section = section_of t i; got = lr.head.n1; expected = ngn })
   else Ok (Array.init ngn (fun g -> lr.values.(ngn - 1 - g)), next)
 ;;
 
@@ -102,37 +151,31 @@ type header =
 (** MF1/MT451: HEAD then LIST [TEMPIN, 0, NGN, 0, NGN+1, 0] + ascending bounds. *)
 let read_mf1 (t : Endf_record.tape) i =
   let n = Endf_record.tape_length t in
-  let* head = Endf_record.parse_cont_tape t i in
+  let*? head = Endf_record.parse_cont_tape t i in
   if i + 1 >= n || not (same_section t (i + 1) i)
-  then Error (Printf.sprintf "%s: truncated group-structure record" (label t i))
+  then Error (E.Truncated_group_structure (section_of t i))
   else
     let* lr, next = read_section_list t (i + 1) in
     let ngn = lr.head.l1 in
     let za = int_of_float (Float.round head.c1) in
     if ngn <= 0
-    then Error (Printf.sprintf "%s: invalid NGN=%d" (label t i) ngn)
+    then Error (E.Invalid_ngn { section = section_of t i; ngn })
     else if lr.head.n1 <> ngn + 1 || Array.length lr.values <> ngn + 1
     then
       Error
-        (Printf.sprintf
-           "%s: %d group bounds, expected NGN+1=%d"
-           (label t i)
-           lr.head.n1
-           (ngn + 1))
-    else if za <= 0 || not (Float.is_finite head.c2 && head.c2 > 0.0)
-    then Error (Printf.sprintf "%s: invalid ZA=%d / AWR=%g" (label t i) za head.c2)
+        (E.Bounds_count_mismatch
+           { section = section_of t i; got = lr.head.n1; expected = ngn + 1 })
+    else if za <= 0 || not (head.c2 > 0.0 && head.c2 < Float.infinity)
+    then
+      Error (E.Invalid_za_awr { section = section_of t i; za; awr = F.of_float head.c2 })
     else (
       let asc = lr.values in
-      let ascending = ref (asc.(0) >= 0.0) in
+      let mutable ascending = asc.(0) >= 0.0 && asc.(ngn) < Float.infinity in
       for k = 0 to ngn - 1 do
-        if not (asc.(k) < asc.(k + 1)) then ascending := false
+        if not (asc.(k) < asc.(k + 1)) then ascending <- false
       done;
-      if not !ascending
-      then
-        Error
-          (Printf.sprintf
-             "%s: group bounds are not strictly ascending and non-negative"
-             (label t i))
+      if not ascending
+      then Error (E.Non_ascending_group_bounds (section_of t i))
       else
         Ok
           ( { h_mat = t.mat.(i)
@@ -145,24 +188,20 @@ let read_mf1 (t : Endf_record.tape) i =
           , next ))
 ;;
 
+(* - Row & Partner Covariance Parsing --------------------------------------- *)
+
 (** Row LIST records of one partner matrix, starting at card [j0], until row IG = NGN.
     Returns the dense matrix in Atome group order and the index after the last row. *)
-let read_rows (t : Endf_record.tape) j0 ~(sec_idx : int) ~ngn ~what =
+let read_rows (t : Endf_record.tape) j0 ~(sec_idx : int) ~ngn ~mat1 ~mt1 =
   let n = Endf_record.tape_length t in
   let matrix = Array.make (ngn * ngn) 0.0 in
-  let row_buf = ref (Array.make ngn 0.0) in
-  let rec row j last_ig =
+  let rec row j last_ig row_buf =
     if j >= n || not (same_section t j sec_idx)
     then
       Error
-        (Printf.sprintf
-           "%s %s: covariance matrix not closed by row IG=NGN=%d"
-           (label t sec_idx)
-           what
-           ngn)
+        (E.Unclosed_covariance_matrix { section = section_of t sec_idx; mat1; mt1; ngn })
     else
-      let* head, vals, _n1, next = read_section_list_reuse ~buf:!row_buf t j in
-      row_buf := vals;
+      let* head, vals, _n1, next = read_section_list_reuse ~buf:row_buf t j in
       let ng2 = head.l1 in
       let ig2lo = head.l2 in
       let npl = head.n1 in
@@ -170,44 +209,36 @@ let read_rows (t : Endf_record.tape) j0 ~(sec_idx : int) ~ngn ~what =
       if npl < 1 || ng2 <> npl
       then
         Error
-          (Printf.sprintf
-             "%s %s: row IG=%d has NG2=%d but NPL=%d"
-             (label t sec_idx)
-             what
-             ig
-             ng2
-             npl)
+          (E.Row_ng2_mismatch { section = section_of t sec_idx; mat1; mt1; ig; ng2; npl })
       else if ig <= last_ig || ig > ngn
       then
         Error
-          (Printf.sprintf
-             "%s %s: row IG=%d out of order (previous %d, NGN=%d)"
-             (label t sec_idx)
-             what
-             ig
-             last_ig
-             ngn)
+          (E.Row_out_of_order
+             { section = section_of t sec_idx; mat1; mt1; ig; prev_ig = last_ig; ngn })
       else if ig2lo < 1 || ig2lo + npl - 1 > ngn
       then
         Error
-          (Printf.sprintf
-             "%s %s: row IG=%d columns %d..%d outside 1..%d"
-             (label t sec_idx)
-             what
-             ig
-             ig2lo
-             (ig2lo + npl - 1)
-             ngn)
+          (E.Row_columns_out_of_range
+             { section = section_of t sec_idx
+             ; mat1
+             ; mt1
+             ; ig
+             ; col_lo = ig2lo
+             ; col_hi = ig2lo + npl - 1
+             ; ngn
+             })
       else (
+        (* Reverses both row [ig] and column [ig2] from NJOY ascending to Atome descending
+           energy order while threading [vals] back as the next row's reusable scratch. *)
         let r = ngn - ig in
         let row_off = r * ngn in
         for k = 0 to npl - 1 do
           let ig2 = ig2lo + k in
           Array.unsafe_set matrix (row_off + (ngn - ig2)) (Array.unsafe_get vals k)
         done;
-        if ig = ngn then Ok (matrix, next) else row next ig)
+        if ig = ngn then Ok (matrix, next) else row next ig vals)
   in
-  row j0 0
+  row j0 0 (Array.make ngn 0.0)
 ;;
 
 (** One MF33 or MF35 section (card [i] is its HEAD): the kept partner blocks, the number
@@ -216,49 +247,39 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
   let n = Endf_record.tape_length t in
   let sec_mf = t.mf.(i) in
   let sec_mt = t.mt.(i) in
-  let* head = Endf_record.parse_cont_tape t i in
+  let*? head = Endf_record.parse_cont_tape t i in
   let nk = head.n2 in
   let code mt_raw = if sec_mf = 35 && mt_raw = 18 then chi_mt else mt_raw in
   let mt = code sec_mt in
   if nk < 0
-  then Error (Printf.sprintf "%s: negative NK=%d" (label t i) nk)
+  then Error (E.Negative_nk { section = section_of t i; nk })
   else (
     let rec partners k j blocks n_other warnings =
       if k = nk
       then
         if j < n && same_section t j i
-        then
-          Error
-            (Printf.sprintf
-               "%s: records follow the NK=%d partner subsections"
-               (label t i)
-               nk)
+        then Error (E.Trailing_records_after_partners { section = section_of t i; nk })
         else Ok (List.rev blocks, n_other, List.rev warnings, j)
       else if j >= n || not (same_section t j i)
       then
         Error
-          (Printf.sprintf
-             "%s: partner subsection %d of NK=%d missing"
-             (label t i)
-             (k + 1)
-             nk)
+          (E.Missing_partner_subsection { section = section_of t i; index = k + 1; nk })
       else
-        let* sub = Endf_record.parse_cont_tape t j in
+        let*? sub = Endf_record.parse_cont_tape t j in
         let mat1 = sub.l1 in
         let mt1_raw = sub.l2 in
         if sub.n2 <> ngn
         then
           Error
-            (Printf.sprintf
-               "%s: partner MAT1=%d MT1=%d has NGN=%d, expected %d"
-               (label t i)
-               mat1
-               mt1_raw
-               sub.n2
-               ngn)
-        else (
-          let what = Printf.sprintf "partner MAT1=%d MT1=%d" mat1 mt1_raw in
-          let* matrix, next = read_rows t (j + 1) ~sec_idx:i ~ngn ~what in
+            (E.Partner_ngn_mismatch
+               { section = section_of t i
+               ; mat1
+               ; mt1 = mt1_raw
+               ; got = sub.n2
+               ; expected = ngn
+               })
+        else
+          let* matrix, next = read_rows t (j + 1) ~sec_idx:i ~ngn ~mat1 ~mt1:mt1_raw in
           if mat1 <> 0 && mat1 <> mat
           then
             partners
@@ -266,7 +287,14 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
               next
               blocks
               (n_other + 1)
-              (Printf.sprintf "%s: skipped %s (other material)" (label t i) what
+              (Skipped_partner
+                 { mat = t.mat.(i)
+                 ; mf = t.mf.(i)
+                 ; mt = t.mt.(i)
+                 ; mat1
+                 ; mt1 = mt1_raw
+                 ; reason = Other_material
+                 }
                :: warnings)
           else if sec_mf = 35 && mt1_raw <> 18
           then
@@ -275,7 +303,14 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
               next
               blocks
               n_other
-              (Printf.sprintf "%s: skipped %s (not a fission spectrum)" (label t i) what
+              (Skipped_partner
+                 { mat = t.mat.(i)
+                 ; mf = t.mf.(i)
+                 ; mt = t.mt.(i)
+                 ; mat1
+                 ; mt1 = mt1_raw
+                 ; reason = Not_fission_spectrum
+                 }
                :: warnings)
           else
             partners
@@ -283,100 +318,101 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
               next
               ({ mt; mt1 = code mt1_raw; mat1 = 0; matrix } :: blocks)
               n_other
-              warnings)
+              warnings
     in
     partners 0 (i + 1) [] 0 [])
 ;;
 
-let parse_tape (t : Endf_record.tape) : (tape, string) result =
+(* - Public Parsers --------------------------------------------------------- *)
+
+(** Parses one NJOY ERRORR output [tape] into group grids, MF3/MF5 spectra, and kept
+    same-material MF31/33/35 relative covariance blocks in Atome group order. *)
+let parse_tape (t : Endf_record.tape) : (tape, E.t) result =
   let n = Endf_record.tape_length t in
-  let hdr = ref None in
-  let xs = ref [] in
-  let chi = ref None in
-  let blocks = ref [] in
+  let mutable hdr = None in
+  let mutable xs = [] in
+  let mutable chi = None in
+  let mutable blocks = [] in
   let seen_blocks : (int * int, unit) Hashtbl.t = Hashtbl.create 64 in
-  let n_other = ref 0 in
-  let warnings = ref [] in
-  let err = ref None in
-  let i = ref 0 in
-  let fail msg = err := Some msg in
-  while Option.is_none !err && !i < n do
-    let ci = !i in
+  let mutable n_other = 0 in
+  let mutable warnings = [] in
+  let mutable err = None in
+  let mutable i = 0 in
+  while Option.is_none err && i < n do
+    let ci = i in
     let c_mat = t.mat.(ci) in
     let c_mf = t.mf.(ci) in
     let c_mt = t.mt.(ci) in
     if c_mat <= 0 || c_mf = 0 || c_mt = 0
     then (* TPID, SEND, FEND, MEND or TEND *)
-      incr i
+      i <- i + 1
     else (
-      match !hdr with
+      match hdr with
       | Some h when c_mat <> h.h_mat ->
-        fail
-          (Printf.sprintf
-             "ERRORR tape holds a second material (MAT %d after MAT %d); one material \
-              per tape is supported"
-             c_mat
-             h.h_mat)
+        err <- Some (E.Multiple_materials { mat = c_mat; prev_mat = h.h_mat })
       | None when not (c_mf = 1 && c_mt = 451) ->
-        fail (Printf.sprintf "%s precedes the MF1/MT451 group structure" (label t ci))
+        err <- Some (E.Section_before_mf1_mt451 (section_of t ci))
       | None ->
         (match read_mf1 t ci with
-         | Error msg -> fail msg
+         | Error e -> err <- Some e
          | Ok (h, next) ->
-           hdr := Some h;
-           i := next)
+           hdr <- Some h;
+           i <- next)
       | Some h ->
         let ngn = h.h_ngn in
         (match c_mf, c_mt with
-         | 1, 451 -> fail (Printf.sprintf "%s: duplicate group structure" (label t ci))
+         | 1, 451 -> err <- Some (E.Duplicate_group_structure (section_of t ci))
          | 3, mt ->
-           if List.mem_assoc mt !xs
-           then fail (Printf.sprintf "%s: duplicate section" (label t ci))
+           if List.mem_assoc mt xs
+           then err <- Some (E.Duplicate_section (section_of t ci))
            else (
              match read_group_vector t ci ~ngn with
-             | Error msg -> fail msg
+             | Error e -> err <- Some e
              | Ok (v, next) ->
-               xs := (mt, v) :: !xs;
-               i := next)
+               xs <- (mt, v) :: xs;
+               i <- next)
          | 5, 18 ->
-           if Option.is_some !chi
-           then fail (Printf.sprintf "%s: duplicate section" (label t ci))
+           if Option.is_some chi
+           then err <- Some (E.Duplicate_section (section_of t ci))
            else (
              match read_group_vector t ci ~ngn with
-             | Error msg -> fail msg
+             | Error e -> err <- Some e
              | Ok (v, next) ->
-               chi := Some v;
-               i := next)
+               chi <- Some v;
+               i <- next)
          | 33, _ | 35, 18 ->
            (match read_cov_section t ci ~ngn ~mat:h.h_mat with
-            | Error msg -> fail msg
+            | Error e -> err <- Some e
             | Ok (bl, other, ws, next) ->
-              List.iter
-                (fun (b : cov_block) ->
-                  if Hashtbl.mem seen_blocks (b.mt, b.mt1)
-                  then
-                    fail
-                      (Printf.sprintf
-                         "%s: duplicate covariance block (MT %d, MT1 %d)"
-                         (label t ci)
-                         b.mt
-                         b.mt1)
-                  else Hashtbl.replace seen_blocks (b.mt, b.mt1) ())
-                bl;
-              blocks := List.rev_append bl !blocks;
-              n_other := !n_other + other;
-              warnings := List.rev_append ws !warnings;
-              i := next)
+              let dup_err =
+                List.find_map
+                  (fun (b : cov_block) ->
+                    if Hashtbl.mem seen_blocks (b.mt, b.mt1)
+                    then
+                      Some
+                        (E.Duplicate_cov_block
+                           { section = section_of t ci; mt = b.mt; mt1 = b.mt1 })
+                    else (
+                      Hashtbl.replace seen_blocks (b.mt, b.mt1) ();
+                      None))
+                  bl
+              in
+              if Option.is_some dup_err
+              then err <- dup_err
+              else (
+                blocks <- List.rev_append bl blocks;
+                n_other <- n_other + other;
+                warnings <- List.rev_append ws warnings;
+                i <- next))
          | _ ->
            warnings
-           := Printf.sprintf "%s: section skipped (not used by Atome)" (label t ci)
-              :: !warnings;
-           i := section_end t ci))
+           <- Section_skipped { mat = t.mat.(ci); mf = t.mf.(ci); mt = t.mt.(ci) }
+              :: warnings;
+           i <- section_end t ci))
   done;
-  match !err, !hdr with
-  | Some msg, _ -> Error msg
-  | None, None ->
-    Error "no MF1/MT451 record: empty tape or not an NJOY ERRORR output tape"
+  match err, hdr with
+  | Some e, _ -> Error e
+  | None, None -> Error E.Missing_mf1_mt451
   | None, Some h ->
     Ok
       { mat = h.h_mat
@@ -385,21 +421,21 @@ let parse_tape (t : Endf_record.tape) : (tape, string) result =
       ; temp_k = h.h_temp
       ; num_groups = h.h_ngn
       ; energy_bounds_ev = h.h_bounds
-      ; xs_by_mt = List.rev !xs
-      ; chi = !chi
-      ; blocks = List.rev !blocks
-      ; other_material_blocks = !n_other
-      ; warnings = List.rev !warnings
+      ; xs_by_mt = List.rev xs
+      ; chi
+      ; blocks = List.rev blocks
+      ; other_material_blocks = n_other
+      ; warnings = List.rev warnings
       }
 ;;
 
-let parse_cards (cards : Endf_record.card array) : (tape, string) result =
+let parse_cards (cards : Endf_record.card array) : (tape, E.t) result =
   parse_tape (Endf_record.tape_of_cards cards)
 ;;
 
 let parse_string s =
   match Endf_record.read_tape s with
-  | Error _ as e -> e
+  | Error e -> err_endf e
   | Ok tape -> parse_tape tape
 ;;
 

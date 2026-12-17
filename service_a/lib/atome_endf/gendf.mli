@@ -10,6 +10,8 @@
 
 open Atome_units
 
+(** {1 Types} *)
+
 type sparse_entry =
   { dst : Group_idx.dst
   ; src : Group_idx.src
@@ -84,6 +86,8 @@ type gendf_nuclide =
   (** [I_del * G] per-family delayed nu if available *)
   }
 
+(** {1 Canonical Reaction Grids & Index Helpers} *)
+
 (** Canonical immutable reaction names of [sigma_inf] rows (safe across domains). *)
 val rx_names_i : string iarray
 
@@ -96,42 +100,38 @@ val rx_names : string array
 (** Canonical self-shielded reaction names of [f_factors] rows. *)
 val rx_ss_names : string array
 
+(** [true] for ENDF fission reaction codes MT=18, 19, 20, 21, 38. *)
 val is_fission_mt : int -> bool
+[@@zero_alloc]
+
+(** Converts 1-based NJOY ascending group [ig_njoy] to 0-based Atome descending index. *)
 val njoy_to_atome_group : ng:int -> ig_njoy:int -> int
+[@@zero_alloc]
 
-(** MF=1/MT=451 LIST record, skipping the first [ntw] title words. *)
-val read_mt451_list
-  :  ntw:int
-  -> Endf_record.card array
-  -> int
-  -> (Endf_record.list_rec * int, string) result
+(** {1 Tape Parsing & Merging} *)
 
-(** One temperature block starting at the MF=1/MT=451 card [i]. *)
-val parse_temp_block
-  :  Endf_record.card array
-  -> int
-  -> (gendf_temp_block * int, string) result
-
+(** Index of the largest background cross section [sigma0] (infinite dilution). *)
 val index_of_max_sigma0 : 'a Units.qty array -> int
+[@@zero_alloc]
 
 (** Merges the temperature blocks of one material. Warnings (zero threshold or tiny
-    f-factors) go to [warn], which by default prints them to stderr. *)
+    f-factors) go to [log] (silent by default). *)
 val merge_temp_blocks
   :  ?mat_liso:(int * int) list
-  -> ?warn:(string -> unit)
+  -> ?log:Atome_log.t
   -> gendf_temp_block list
-  -> (gendf_nuclide, string) result
+  -> (gendf_nuclide, Atome_error.Gendf.t) result
 
 (** Parses every material of a GENDF tape (sorted by MAT). *)
 val parse_string
   :  ?mat_liso:(int * int) list
-  -> ?warn:(string -> unit)
+  -> ?log:Atome_log.t
   -> string
-  -> (gendf_nuclide list, string) result
+  -> (gendf_nuclide list, Atome_error.Gendf.t) result
 
 (** [parse_string] of a file's contents. *)
 val parse_file
   :  ?mat_liso:(int * int) list
-  -> ?warn:(string -> unit)
+  -> ?log:Atome_log.t
   -> string
-  -> (gendf_nuclide list, string) result
+  -> (gendf_nuclide list, Atome_error.Gendf.t) result

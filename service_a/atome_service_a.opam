@@ -9,7 +9,11 @@ bug-reports: "https://github.com/BuzzYbis/atome/issues"
 depends: [
   "dune" {>= "3.22"}
   "ocaml" {>= "5.4"}
+  "base"
+  "capsule"
   "dune-configurator"
+  "ppx_log"
+  "sexplib0"
   "yojson"
   "digestif"
   "alcotest" {with-test}

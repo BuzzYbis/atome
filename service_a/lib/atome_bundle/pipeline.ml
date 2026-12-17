@@ -1,6 +1,12 @@
 open Atome_units
 open Atome_endf
 open Types
+open Import
+module F = Stdlib_upstream_compatible.Float_u
+
+let elapsed_ms t0 = (Unix.gettimeofday () -. t0) *. 1000.0
+
+exception Pipeline_config_error of Atome_error.Pipeline.t
 
 type transmutation_entry_cfg =
   { parent_zai : int
@@ -51,6 +57,8 @@ type build_config =
   ; kappa_capture_ev_by_zai : (int * float) list
   ; transmutation_entries : transmutation_entry_cfg list
   }
+
+(* - Physics Constants & Default Nuclear Data ------------------------------- *)
 
 (** Standard 23-group ANSI/ANS-5.1 U-235 decay heat constants (NUREG/CR-4356 /
     ANS-5.1-1979): lambda_h [s^-1] and normalized energy-yield fractions alpha_[{H,j}] =
@@ -119,6 +127,8 @@ let default_ans51_decay_heat =
   { alpha_h = ans51_alpha_h; lambda_h_s_inv = ans51_lambda_h_s_inv }
 ;;
 
+(** JEFF-3.3 8-group delayed neutron decay constants [s^-1] used when GENDF tapes omit
+    per-family MT=455 lambdas. *)
 let jeff_default_delayed_lambda =
   Array.map
     Units.s_inv
@@ -158,7 +168,7 @@ let default_kappa_capture_ev zai =
 
 (** Hashes file contents ONLY (keyed by role + basename, never directory/absolute paths)
     via streaming 64 KiB Digestif chunks so provenance hashes are machine-independent and
-    O(1) RAM (CR-A05 / IMP-m02). *)
+    O(1) RAM. *)
 let hash_input_provenance (role_paths : (string * string) list) =
   let keyed =
     List.map (fun (role, p) -> role, Filename.basename p, p) role_paths
@@ -166,15 +176,17 @@ let hash_input_provenance (role_paths : (string * string) list) =
       let c = String.compare r1 r2 in
       if c <> 0 then c else String.compare b1 b2)
   in
-  let ctx = ref (Digestif.SHA256.init ()) in
-  List.iter
-    (fun (role, base, p) ->
-      let hdr = Printf.sprintf "%s:%s\n" role base in
-      ctx := Digestif.SHA256.feed_string !ctx hdr;
-      Writer.sha256_feed_file ctx p;
-      ctx := Digestif.SHA256.feed_string !ctx "\n")
-    keyed;
-  Digestif.SHA256.(get !ctx |> to_hex)
+  let ctx =
+    List.fold_left
+      (fun acc (role, base, p) ->
+        let hdr = Printf.sprintf "%s:%s\n" role base in
+        let acc = Digestif.SHA256.feed_string acc hdr in
+        let acc = Writer.sha256_feed_file acc p in
+        Digestif.SHA256.feed_string acc "\n")
+      (Digestif.SHA256.init ())
+      keyed
+  in
+  Digestif.SHA256.(get ctx |> to_hex)
 ;;
 
 let gendf_csr_to_bundle (m : Gendf.csr_scatter) : csr_matrix =
@@ -195,17 +207,6 @@ let empty_diag_csr g : csr_matrix =
   }
 ;;
 
-let parse_many_files parse_fn paths =
-  let rec loop acc = function
-    | [] -> Ok (List.rev acc |> List.concat)
-    | p :: rest ->
-      (match parse_fn p with
-       | Error msg -> Error (Printf.sprintf "%s: %s" p msg)
-       | Ok items -> loop (items :: acc) rest)
-  in
-  loop [] paths
-;;
-
 let parse_sf_yield_file path =
   match Mf8_mt454_459.parse_file ~target_mt:454 path with
   | Error _ as e -> e
@@ -224,41 +225,58 @@ type ingest_task =
   | Sf_yield of string
 
 type ingest_outcome =
-  | Gendf_parsed of (Gendf.gendf_nuclide list, string) result
-  | Fission_energy_parsed of (Mf1_mt458.fission_energy list, string) result
-  | Decay_parsed of (Mf8_mt457.decay_data list, string) result
-  | Yield_parsed of (Mf8_mt454_459.yield_table list, string) result
+  | Gendf_parsed of (Gendf.gendf_nuclide list, Atome_error.App.t) result
+  | Fission_energy_parsed of (Mf1_mt458.fission_energy list, Atome_error.App.t) result
+  | Decay_parsed of (Mf8_mt457.decay_data list, Atome_error.App.t) result
+  | Yield_parsed of (Mf8_mt454_459.yield_table list, Atome_error.App.t) result
 
-(** Runs one task (on any domain), capturing its warnings instead of printing them. *)
-let run_ingest_task ~mat_liso task =
-  let buf = Buffer.create 0 in
-  let warn msg = Buffer.add_string buf msg in
+(** Runs one task (on any domain), buffering structured log entries (stamped when they are
+    emitted) for deterministic file-order replay through [log] on the main domain. *)
+let run_ingest_task ~mat_liso ~log task =
+  let buf, task_log = Atome_log.buffered_child log in
   let outcome =
     match task with
-    | Gendf_tape p -> Gendf_parsed (Gendf.parse_file ~mat_liso ~warn p)
-    | Fission_energy p -> Fission_energy_parsed (Mf1_mt458.parse_file p)
-    | Decay p -> Decay_parsed (Mf8_mt457.parse_file ~warn p)
-    | Indep_yield p -> Yield_parsed (Mf8_mt454_459.parse_file ~target_mt:454 p)
-    | Cum_yield p -> Yield_parsed (Mf8_mt454_459.parse_file ~target_mt:459 p)
-    | Sf_yield p -> Yield_parsed (parse_sf_yield_file p)
+    | Gendf_tape p ->
+      Gendf_parsed
+        (Gendf.parse_file ~mat_liso ~log:task_log p
+         |> Result.map_error (fun e -> Atome_error.App.Gendf e))
+    | Fission_energy p ->
+      Fission_energy_parsed
+        (Mf1_mt458.parse_file p |> Result.map_error (fun e -> Atome_error.App.Mf1_mt458 e))
+    | Decay p ->
+      Decay_parsed
+        (Mf8_mt457.parse_file ~log:task_log p
+         |> Result.map_error (fun e -> Atome_error.App.Mf8_mt457 e))
+    | Indep_yield p ->
+      Yield_parsed
+        (Mf8_mt454_459.parse_file ~target_mt:454 p
+         |> Result.map_error (fun e -> Atome_error.App.Mf8_mt454_459 e))
+    | Cum_yield p ->
+      Yield_parsed
+        (Mf8_mt454_459.parse_file ~target_mt:459 p
+         |> Result.map_error (fun e -> Atome_error.App.Mf8_mt454_459 e))
+    | Sf_yield p ->
+      Yield_parsed
+        (parse_sf_yield_file p
+         |> Result.map_error (fun e -> Atome_error.App.Mf8_mt454_459 e))
   in
-  outcome, Buffer.contents buf
+  outcome, Atome_log.Sink.buffer_entries buf
 ;;
 
-(** Results of one task category, files in order, as [parse_many_files] would produce
-    them: warnings are replayed and parsing "stops" at the first error (later files of the
-    category stay silent), and an exception a parse raised is re-raised. *)
-let replay_category outcomes ~offset paths project =
+(** Results of one task category, files in order, as a sequential parse of those files
+    would produce them: buffered entries are replayed through [log] in file order and
+    parsing "stops" at the first error (later files of the category stay silent, the error
+    is wrapped in [File_context]), and an exception a parse raised is re-raised. *)
+let replay_category ~log outcomes ~offset paths project =
   let rec loop i acc = function
     | [] -> Ok (List.rev acc |> List.concat)
     | p :: rest ->
       (match outcomes.(offset + i) with
        | Error exn -> raise exn
-       | Ok (outcome, warnings) ->
-         prerr_string warnings;
-         flush stderr;
+       | Ok (outcome, entries) ->
+         Atome_log.replay (Atome_log.with_tags log [ "file", p ]) entries;
          (match project outcome with
-          | Error msg -> Error (Printf.sprintf "%s: %s" p msg)
+          | Error e -> Error (Atome_error.App.File_context { path = p; cause = e })
           | Ok items -> loop (i + 1) (items :: acc) rest))
   in
   loop 0 [] paths
@@ -266,22 +284,22 @@ let replay_category outcomes ~offset paths project =
 
 let gendf_of = function
   | Gendf_parsed r -> r
-  | _ -> Error "internal: ingestion outcome mismatch"
+  | _ -> Error (Atome_error.App.Pipeline Internal_outcome_mismatch)
 ;;
 
 let fission_energy_of = function
   | Fission_energy_parsed r -> r
-  | _ -> Error "internal: ingestion outcome mismatch"
+  | _ -> Error (Atome_error.App.Pipeline Internal_outcome_mismatch)
 ;;
 
 let decay_of = function
   | Decay_parsed r -> r
-  | _ -> Error "internal: ingestion outcome mismatch"
+  | _ -> Error (Atome_error.App.Pipeline Internal_outcome_mismatch)
 ;;
 
 let yields_of = function
   | Yield_parsed r -> r
-  | _ -> Error "internal: ingestion outcome mismatch"
+  | _ -> Error (Atome_error.App.Pipeline Internal_outcome_mismatch)
 ;;
 
 let find_rx_idx name =
@@ -296,11 +314,12 @@ let has_positive_xs (gn : Gendf.gendf_nuclide) g rx_name =
   match find_rx_idx rx_name with
   | None -> false
   | Some idx ->
-    let found = ref false in
-    for grp = 0 to g - 1 do
-      if gn.sigma_inf.((idx * g) + grp) > 0.0 then found := true
+    let mutable found = false in
+    let mutable grp = 0 in
+    while (not found) && grp < g do
+      if gn.sigma_inf.((idx * g) + grp) > 0.0 then found <- true else grp <- grp + 1
     done;
-    !found
+    found
 ;;
 
 let build_transmutation_for_nuclide
@@ -308,33 +327,39 @@ let build_transmutation_for_nuclide
   ~(gn : Gendf.gendf_nuclide)
   ~g
   (cfg_entries : transmutation_entry_cfg list)
-  : (transmutation_branching, string) result
+  : (transmutation_branching, Atome_error.Pipeline.t) result
   =
   let entries_for_nuc = List.filter (fun e -> e.parent_zai = zai) cfg_entries in
   let has_cfg_rx rx_id = List.exists (fun e -> e.rx_id = rx_id) entries_for_nuc in
-  let auto_entries = ref [] in
-  (match Nuclide_id.z_a_m gn.zai with
-   | None -> ()
-   | Some (z, a, _m) ->
-     let try_add rx_id rx_name ~tz ~ta ~tm =
-       if (not (has_cfg_rx rx_id)) && has_positive_xs gn g rx_name
-       then (
-         match Nuclide_id.make ~z:tz ~a:ta ~isomer:tm with
-         | Ok tid ->
-           auto_entries
-           := { parent_zai = zai
-              ; rx_id
-              ; target_zai = Nuclide_id.to_int tid
-              ; ratios = Array.make g 1.0
-              }
-              :: !auto_entries
-         | Error _ -> ())
-     in
-     try_add 0 "capture" ~tz:z ~ta:(a + 1) ~tm:0;
-     if a >= 2 then try_add 1 "n2n" ~tz:z ~ta:(a - 1) ~tm:0;
-     if z >= 2 then try_add 2 "np" ~tz:(z - 1) ~ta:a ~tm:0;
-     if z >= 3 && a >= 4 then try_add 3 "nalpha" ~tz:(z - 2) ~ta:(a - 3) ~tm:0);
-  let all_entries = entries_for_nuc @ List.rev !auto_entries in
+  let auto_entries =
+    match Nuclide_id.z_a_m gn.zai with
+    | None -> []
+    | Some (z, a, _m) ->
+      let try_add acc rx_id rx_name ~tz ~ta ~tm =
+        if (not (has_cfg_rx rx_id)) && has_positive_xs gn g rx_name
+        then (
+          match Nuclide_id.make ~z:tz ~a:ta ~isomer:tm with
+          | Ok tid ->
+            { parent_zai = zai
+            ; rx_id
+            ; target_zai = Nuclide_id.to_int tid
+            ; ratios = Array.make g 1.0
+            }
+            :: acc
+          | Error _ -> acc)
+        else acc
+      in
+      let acc = try_add [] 0 "capture" ~tz:z ~ta:(a + 1) ~tm:0 in
+      let acc = if a >= 2 then try_add acc 1 "n2n" ~tz:z ~ta:(a - 1) ~tm:0 else acc in
+      let acc = if z >= 2 then try_add acc 2 "np" ~tz:(z - 1) ~ta:a ~tm:0 else acc in
+      let acc =
+        if z >= 3 && a >= 4
+        then try_add acc 3 "nalpha" ~tz:(z - 2) ~ta:(a - 3) ~tm:0
+        else acc
+      in
+      List.rev acc
+  in
+  let all_entries = entries_for_nuc @ auto_entries in
   let kt = List.length all_entries in
   if kt = 0
   then Ok { rx_id = [||]; target_zais = [||]; isomeric_ratios = [||] }
@@ -342,34 +367,27 @@ let build_transmutation_for_nuclide
     let rx_id = Array.make kt 0 in
     let target_zais = Array.make kt 0 in
     let isomeric_ratios = Array.make (kt * g) 0.0 in
-    let err = ref None in
-    List.iteri
-      (fun idx e ->
-        if !err = None
+    let rec fill idx = function
+      | [] -> Ok { rx_id; target_zais; isomeric_ratios }
+      | e :: rest ->
+        rx_id.(idx) <- e.rx_id;
+        target_zais.(idx) <- e.target_zai;
+        if Array.length e.ratios = g
         then (
-          rx_id.(idx) <- e.rx_id;
-          target_zais.(idx) <- e.target_zai;
-          if Array.length e.ratios = g
-          then Array.blit e.ratios 0 isomeric_ratios (idx * g) g
-          else if Array.length e.ratios = 1
-          then
-            for grp = 0 to g - 1 do
-              isomeric_ratios.((idx * g) + grp) <- e.ratios.(0)
-            done
-          else
-            err
-            := Some
-                 (Printf.sprintf
-                    "transmutation_branching for ZAI %d rx_id=%d has ratio length %d \
-                     (expected 1 or G=%d)"
-                    zai
-                    e.rx_id
-                    (Array.length e.ratios)
-                    g)))
-      all_entries;
-    match !err with
-    | Some msg -> Error msg
-    | None -> Ok { rx_id; target_zais; isomeric_ratios })
+          Array.blit e.ratios 0 isomeric_ratios (idx * g) g;
+          fill (idx + 1) rest)
+        else if Array.length e.ratios = 1
+        then (
+          for grp = 0 to g - 1 do
+            isomeric_ratios.((idx * g) + grp) <- e.ratios.(0)
+          done;
+          fill (idx + 1) rest)
+        else
+          Error
+            (Atome_error.Pipeline.Transmutation_ratio_length_mismatch
+               { zai; rx_id = e.rx_id; got = Array.length e.ratios; expected = g })
+    in
+    fill 0 all_entries)
 ;;
 
 let compute_region_coarse_inv_vel
@@ -379,37 +397,37 @@ let compute_region_coarse_inv_vel
   ~(region_spectra : (string * float array) list)
   ~(default_flux : float array)
   ~(base_inv_vel : float array)
-  : (float array, string) result
+  : (float array, Atome_error.Pipeline.t) result
   =
   let g_fine = Array.length fine_bounds - 1 in
   let g_coarse = Array.length target_bounds - 1 in
   let approx_eq a b = Float.abs (a -. b) <= 1e-9 *. Float.max 1.0 (Float.abs a) in
   let cut_idx = Array.make (g_coarse + 1) (-1) in
-  let search_start = ref 0 in
-  let err = ref None in
+  let mutable search_start = 0 in
+  let mutable err = None in
   for gc = 0 to g_coarse do
-    let tgt = Units.to_float target_bounds.(gc) in
-    let found = ref (-1) in
-    for hf = !search_start to g_fine do
-      if !found < 0 && approx_eq (Units.to_float fine_bounds.(hf)) tgt
-      then (
-        found := hf;
-        search_start := hf + 1)
-    done;
-    if !found < 0
-    then
-      err
-      := Some (Printf.sprintf "target bound %.12g eV not present in fine energy grid" tgt)
-    else cut_idx.(gc) <- !found
+    if Option.is_none err
+    then (
+      let tgt = Units.to_float target_bounds.(gc) in
+      let mutable found = -1 in
+      for hf = search_start to g_fine do
+        if found < 0 && approx_eq (Units.to_float fine_bounds.(hf)) tgt
+        then (
+          found <- hf;
+          search_start <- hf + 1)
+      done;
+      if found < 0
+      then err <- Some (Atome_error.Pipeline.Unaligned_coarse_bound (F.of_float tgt))
+      else cut_idx.(gc) <- found)
   done;
-  match !err with
-  | Some msg -> Error msg
+  match err with
+  | Some e -> Error e
   | None ->
     let n_reg = Array.length region_ids in
     let out = Array.make (n_reg * g_coarse) 0.0 in
-    let spec_err = ref None in
+    let mutable spec_err = None in
     for r = 0 to n_reg - 1 do
-      if !spec_err = None
+      if Option.is_none spec_err
       then (
         let reg = region_ids.(r) in
         let phi =
@@ -420,35 +438,29 @@ let compute_region_coarse_inv_vel
         if Array.length phi <> g_fine
         then
           spec_err
-          := Some
-               (Printf.sprintf
-                  "region_spectra['%s'] length %d != G_fine=%d"
-                  reg
-                  (Array.length phi)
-                  g_fine)
+          <- Some
+               (Atome_error.Pipeline.Region_spectrum_length_mismatch
+                  { region = reg; got = Array.length phi; expected = g_fine })
         else if Array.exists (fun v -> (not (Float.is_finite v)) || v <= 0.0) phi
-        then
-          spec_err
-          := Some
-               (Printf.sprintf "region_spectra['%s'] entries must be finite and > 0" reg)
+        then spec_err <- Some (Atome_error.Pipeline.Invalid_region_spectrum_weights reg)
         else
           for gc = 0 to g_coarse - 1 do
-            let num = ref 0.0 in
-            let den = ref 0.0 in
+            let mutable num = 0.0 in
+            let mutable den = 0.0 in
             for hf = cut_idx.(gc) to cut_idx.(gc + 1) - 1 do
-              num := !num +. (base_inv_vel.(hf) *. phi.(hf));
-              den := !den +. phi.(hf)
+              num <- num +. (base_inv_vel.(hf) *. phi.(hf));
+              den <- den +. phi.(hf)
             done;
-            out.((r * g_coarse) + gc) <- !num /. !den
+            out.((r * g_coarse) + gc) <- num /. den
           done)
     done;
-    (match !spec_err with
-     | Some msg -> Error msg
+    (match spec_err with
+     | Some e -> Error e
      | None -> Ok out)
 ;;
 
 let collect_mat_liso_from_endf_files (paths : string list)
-  : ((int * int) list, string) result
+  : ((int * int) list, Atome_error.App.t) result
   =
   let tbl = Hashtbl.create 16 in
   let seen_paths = Hashtbl.create 16 in
@@ -460,7 +472,7 @@ let collect_mat_liso_from_endf_files (paths : string list)
       else (
         Hashtbl.replace seen_paths p ();
         match Endf_record.read_tape (Endf_record.read_file_string p) with
-        | Error _ as e -> e
+        | Error e -> Error (Atome_error.App.Endf e)
         | Ok tape ->
           Hashtbl.iter
             (fun mat liso ->
@@ -474,7 +486,7 @@ let collect_mat_liso_from_endf_files (paths : string list)
 let check_gnuc_grid_compatibility
   (g0 : Gendf.gendf_nuclide)
   (gnucs : Gendf.gendf_nuclide list)
-  : (unit, string) result
+  : (unit, Atome_error.Pipeline.t) result
   =
   let g = Array.length g0.energy_bounds_ev - 1 in
   let nt = Array.length g0.temp_grid_k in
@@ -484,37 +496,49 @@ let check_gnuc_grid_compatibility
     | (gn : Gendf.gendf_nuclide) :: rest ->
       let zai = Nuclide_id.to_int gn.zai in
       if Array.length gn.energy_bounds_ev <> g + 1
-      then Error (Printf.sprintf "GENDF ZAI %d group count != %d" zai g)
+      then Error (Atome_error.Pipeline.Gendf_group_count_mismatch { zai; expected = g })
       else if Array.length gn.temp_grid_k <> nt
-      then Error (Printf.sprintf "GENDF ZAI %d temperature grid length != %d" zai nt)
+      then
+        Error
+          (Atome_error.Pipeline.Gendf_temp_grid_length_mismatch { zai; expected = nt })
       else if Array.length gn.sigma0_grid_b <> ns0
-      then Error (Printf.sprintf "GENDF ZAI %d sigma0 grid length != %d" zai ns0)
+      then
+        Error
+          (Atome_error.Pipeline.Gendf_sigma0_grid_length_mismatch { zai; expected = ns0 })
       else (
-        let err = ref None in
+        let mutable err = None in
         for k = 0 to g do
-          let e0 = Units.to_float g0.energy_bounds_ev.(k) in
-          let ek = Units.to_float gn.energy_bounds_ev.(k) in
-          if Float.abs (ek -. e0) > 1e-9 *. Float.max 1.0 (Float.abs e0)
-          then
-            err := Some (Printf.sprintf "GENDF ZAI %d energy_bounds mismatch at %d" zai k)
+          if Option.is_none err
+          then (
+            let e0 = Units.to_float g0.energy_bounds_ev.(k) in
+            let ek = Units.to_float gn.energy_bounds_ev.(k) in
+            if Float.abs (ek -. e0) > 1e-9 *. Float.max 1.0 (Float.abs e0)
+            then
+              err
+              <- Some (Atome_error.Pipeline.Gendf_energy_bounds_mismatch { zai; idx = k }))
         done;
         for it = 0 to nt - 1 do
-          let t0 = Units.to_float g0.temp_grid_k.(it) in
-          let ti = Units.to_float gn.temp_grid_k.(it) in
-          if Float.abs (ti -. t0) > 1e-9 *. Float.max 1.0 (Float.abs t0)
-          then
-            err := Some (Printf.sprintf "GENDF ZAI %d temp_grid_k mismatch at %d" zai it)
+          if Option.is_none err
+          then (
+            let t0 = Units.to_float g0.temp_grid_k.(it) in
+            let ti = Units.to_float gn.temp_grid_k.(it) in
+            if Float.abs (ti -. t0) > 1e-9 *. Float.max 1.0 (Float.abs t0)
+            then
+              err
+              <- Some (Atome_error.Pipeline.Gendf_temp_grid_mismatch { zai; idx = it }))
         done;
         for is = 0 to ns0 - 1 do
-          let s0 = Units.to_float g0.sigma0_grid_b.(is) in
-          let si = Units.to_float gn.sigma0_grid_b.(is) in
-          if Float.abs (si -. s0) > 1e-9 *. Float.max 1.0 (Float.abs s0)
-          then
-            err
-            := Some (Printf.sprintf "GENDF ZAI %d sigma0_grid_b mismatch at %d" zai is)
+          if Option.is_none err
+          then (
+            let s0 = Units.to_float g0.sigma0_grid_b.(is) in
+            let si = Units.to_float gn.sigma0_grid_b.(is) in
+            if Float.abs (si -. s0) > 1e-9 *. Float.max 1.0 (Float.abs s0)
+            then
+              err
+              <- Some (Atome_error.Pipeline.Gendf_sigma0_grid_mismatch { zai; idx = is }))
         done;
-        match !err with
-        | Some msg -> Error msg
+        match err with
+        | Some e -> Error e
         | None -> loop rest)
   in
   loop gnucs
@@ -524,17 +548,21 @@ let check_gnuc_grid_compatibility
     (none without [errorr_files]); their log lines go to stderr. ERRORR covariances live
     on the GENDF group structure, so a collapsing configuration is rejected. *)
 let build_covariances
+  ~log
   (cfg : build_config)
   ~(mat_liso : (int * int) list)
   ~(energy_bounds_ev : Units.ev Units.qty array)
   ~(nuclides : nuclide_data array)
-  : (nuclide_covariance array, string) result
+  : (nuclide_covariance array, Atome_error.App.t) result
   =
   match cfg.errorr_files with
   | [] -> Ok [||]
   | paths ->
+    let cov_log = Atome_log.with_tags log [ "stage", "covariance" ] in
+    let t0 = Unix.gettimeofday () in
     (match
        Covariance.covariances_of_files
+         ~log:cov_log
          ~energy_bounds_ev:(Array.map Units.to_float energy_bounds_ev)
          ~nuclide_zais:
            (Array.to_list
@@ -542,13 +570,31 @@ let build_covariances
          ~mat_liso
          paths
      with
-     | Error _ as e -> e
-     | Ok (covariances, logs) ->
-       List.iter (fun line -> Printf.eprintf "Info [M8c]: %s\n%!" line) logs;
+     | Error e -> Error (Atome_error.App.Covariance e)
+     | Ok covariances ->
+       [%log.t.info
+         cov_log
+           "covariance stage completed"
+           ~files:(List.length paths : int)
+           ~nuclides:(Array.length covariances : int)
+           ~elapsed_ms:(elapsed_ms t0 : float)];
        Ok covariances)
 ;;
 
-let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) result =
+(* - End-to-End Bundle Builder ---------------------------------------------- *)
+
+(** Builds and writes a validated [bundle.h5] + [manifest.json] in [out_dir]. Runs
+    parallel ENDF/GENDF parsing across domains concurrently with input SHA-256 hashing,
+    replays results in deterministic config order, optionally collapses fine groups, and
+    attaches schema 2.0 ERRORR covariances on the final grid. *)
+let build_bundle ?(log = Atome_log.noop) ~(out_dir : string) (cfg : build_config)
+  : (string, Atome_error.App.t) result
+  =
+  let t_pipeline = Unix.gettimeofday () in
+  let ingest_log = Atome_log.with_tags log [ "stage", "ingest" ] in
+  let assemble_log = Atome_log.with_tags log [ "stage", "assemble" ] in
+  let collapse_log = Atome_log.with_tags log [ "stage", "collapse" ] in
+  let write_log = Atome_log.with_tags log [ "stage", "write" ] in
   try
     let role_inputs =
       (match cfg.config_json_path with
@@ -601,9 +647,9 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
     | Ok mat_liso ->
       (* Every ENDF tape is parsed on parallel domains (mode-checked: the task function is
          portable) while this domain computes the input provenance digest. The outcomes
-         are then replayed in the order the sequential code evaluated its six
-         [parse_many_files] (right to left, files in order), so warnings, errors and
-         exceptions are unchanged. *)
+         are then replayed in the order the sequential code evaluated its six per-category
+         parses (right to left, files in order), so warnings, errors and exceptions are
+         unchanged. *)
       let groups =
         [ List.map (fun p -> Gendf_tape p) cfg.gendf_files
         ; List.map (fun p -> Fission_energy p) cfg.mf1_mt458_files
@@ -618,11 +664,13 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
         then Some (min 4 (Par.default_domains ()))
         else None
       in
+      let t_ingest = Unix.gettimeofday () in
+      let all_tasks = List.concat groups in
       let outcomes, sha256_provenance =
         Par.map_with_main
           ?domains:ingest_domains
-          (run_ingest_task ~mat_liso)
-          (Iarray.of_list (List.concat groups))
+          (run_ingest_task ~mat_liso ~log)
+          (Iarray.of_list all_tasks)
           ~main:provenance
       in
       let off_gendf = 0 in
@@ -631,7 +679,9 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
       let off_454 = off_457 + List.length cfg.mf8_mt457_files in
       let off_459 = off_454 + List.length cfg.mf8_mt454_files in
       let off_sf = off_459 + List.length cfg.mf8_mt459_files in
-      let replay ~offset paths project = replay_category outcomes ~offset paths project in
+      let replay ~offset paths project =
+        replay_category ~log:ingest_log outcomes ~offset paths project
+      in
       let sf_res = replay ~offset:off_sf cfg.sf_yield_files yields_of in
       let cum_res = replay ~offset:off_459 cfg.mf8_mt459_files yields_of in
       let indep_res = replay ~offset:off_454 cfg.mf8_mt454_files yields_of in
@@ -646,11 +696,18 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
        | _, _, _, _, Error e, _
        | _, _, _, _, _, Error e -> Error e
        | Ok gnucs, Ok f_energies, Ok decays, Ok indep_ylds, Ok cum_ylds, Ok sf_ylds ->
+         [%log.t.info
+           ingest_log
+             "parallel ingestion completed"
+             ~tasks:(List.length all_tasks : int)
+             ~nuclides:(List.length gnucs : int)
+             ~elapsed_ms:(elapsed_ms t_ingest : float)];
+         let t_assemble = Unix.gettimeofday () in
          (match gnucs with
-          | [] -> Error "no GENDF nuclides parsed"
+          | [] -> Error (Atome_error.App.Pipeline No_gendf_nuclides)
           | g0 :: _ ->
             (match check_gnuc_grid_compatibility g0 gnucs with
-             | Error _ as e -> e
+             | Error e -> Error (Atome_error.App.Pipeline e)
              | Ok () ->
                let g = Array.length g0.energy_bounds_ev - 1 in
                let n_reg = Array.length cfg.region_ids in
@@ -665,10 +722,10 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                     with
                     | Some arr when Array.length arr > 0 -> Array.map Units.s_inv arr
                     | _ ->
-                      Printf.eprintf
-                        "Warning [CR-A05]: delayed_lambda_s_inv missing from config and \
-                         GENDF; using JEFF-3.3 8-group default\n\
-                         %!";
+                      [%log.t.warn
+                        assemble_log
+                          "delayed_lambda_s_inv missing from config and GENDF; using \
+                           JEFF-3.3 8-group default"];
                       jeff_default_delayed_lambda)
                in
                let i_del = Array.length delayed_lambda_s_inv in
@@ -714,9 +771,8 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                  with
                  | Some iv when Array.length iv = g -> iv
                  | _ ->
-                   Printf.eprintf
-                     "Warning [CR-A05]: MT=259 1/v missing in GENDF; using E_mid fallback\n\
-                      %!";
+                   [%log.t.warn
+                     assemble_log "MT=259 1/v missing in GENDF; using E_mid fallback"];
                    Array.init g (fun grp ->
                      let e_hi = Units.to_float g0.energy_bounds_ev.(grp) in
                      let e_lo = Units.to_float g0.energy_bounds_ev.(grp + 1) in
@@ -733,12 +789,11 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                  else if Array.length cfg.dancoff = n_reg
                  then Array.init (n_reg * g) (fun k -> cfg.dancoff.(k / g))
                  else (
-                   Printf.eprintf
-                     "Warning [CR-A05]: dancoff array length (%d) != n_reg*G (%d); using \
-                      unverified 0.30 fallback\n\
-                      %!"
-                     (Array.length cfg.dancoff)
-                     (n_reg * g);
+                   [%log.t.warn
+                     assemble_log
+                       "dancoff array length mismatch; using unverified 0.30 fallback"
+                       ~got:(Array.length cfg.dancoff : int)
+                       ~expected:(n_reg * g : int)];
                    Array.make (n_reg * g) 0.30)
                in
                (match
@@ -748,7 +803,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                     ~dancoff:dancoff_arr
                     ~n_groups:g
                 with
-                | Error _ as e -> e
+                | Error e -> Error (Atome_error.App.Escape_xs e)
                 | Ok escape_xs ->
                   let g_sph =
                     match cfg.target_bounds_ev with
@@ -758,8 +813,10 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                   let sph_res =
                     match cfg.sph_json, cfg.sph_openmc with
                     | Some _, Some _ ->
-                      Error "cannot specify both sph_json and sph_openmc"
-                    | Some p, None -> Sph.load_sph_json p
+                      Error (Atome_error.App.Pipeline Conflicting_sph_sources)
+                    | Some p, None ->
+                      Sph.load_sph_json p
+                      |> Result.map_error (fun e -> Atome_error.App.Sph e)
                     | None, Some s ->
                       Sph.sph_from_openmc_statepoint
                         ~ref_h5_path:s.ref_statepoint_h5
@@ -771,6 +828,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                         ~region_vols:s.region_vols
                         ~n_groups:g_sph
                         ()
+                      |> Result.map_error (fun e -> Atome_error.App.Sph e)
                     | None, None -> Ok [||]
                   in
                   (match sph_res with
@@ -778,7 +836,9 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                    | Ok sph_factors ->
                      let pin_recon_res =
                        match cfg.pin_recon_json with
-                       | Some p -> Sph.load_pin_recon_json p
+                       | Some p ->
+                         Sph.load_pin_recon_json p
+                         |> Result.map_error (fun e -> Atome_error.App.Sph e)
                        | None -> Ok [||]
                      in
                      (match pin_recon_res with
@@ -800,10 +860,8 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                   if is_fiss
                                   then
                                     Error
-                                      (Printf.sprintf
-                                         "CR-A05: fissile nuclide %d lacks required \
-                                          MF1/MT458 fission energy data"
-                                         z)
+                                      (Atome_error.App.Pipeline
+                                         (Missing_mt458_for_fissile z))
                                   else Ok (Units.ev 0.0, Units.ev 0.0)
                               in
                               match kappa_res with
@@ -818,11 +876,11 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                      | None ->
                                        if has_positive_xs gn g "capture"
                                        then
-                                         Printf.eprintf
-                                           "Warning [CR-A04]: nuclide %d has capture xs \
-                                            but no kappa_capture_ev entry; using 0.0 eV\n\
-                                            %!"
-                                           z;
+                                         [%log.t.warn
+                                           assemble_log
+                                             "nuclide has capture xs but no \
+                                              kappa_capture_ev entry; using 0.0 eV"
+                                             ~zai:(z : int)];
                                        Units.ev 0.0)
                                 in
                                 let decay_lambda_s_inv, lambda_sf_s_inv, decay_branching =
@@ -844,11 +902,11 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                             dd.modes
                                       } )
                                   | None ->
-                                    Printf.eprintf
-                                      "Warning [CR-A05]: nuclide %d lacks MF8/MT457 \
-                                       decay data; treating as stable\n\
-                                       %!"
-                                      z;
+                                    [%log.t.warn
+                                      assemble_log
+                                        "nuclide lacks MF8/MT457 decay data; treating as \
+                                         stable"
+                                        ~zai:(z : int)];
                                     ( Units.s_inv 0.0
                                     , Units.s_inv 0.0
                                     , { mode_id = [||]
@@ -862,7 +920,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                      ~cum:(Hashtbl.find_opt cy_tbl z)
                                      ~sf:(Hashtbl.find_opt sf_tbl z)
                                  with
-                                 | Error _ as e -> e
+                                 | Error e -> Error (Atome_error.App.Mf8_mt454_459 e)
                                  | Ok
                                      ( incident_energies_ev
                                      , product_zais
@@ -876,14 +934,13 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                      else if Array.length gn.chi_delayed = i_del * g
                                      then gn.chi_delayed
                                      else (
-                                       Printf.eprintf
-                                         "Warning [CR-A02]: fissile nuclide %d lacks \
-                                          MF5/MT455 chi_delayed (len=%d != %d); copying \
-                                          chi_prompt\n\
-                                          %!"
-                                         z
-                                         (Array.length gn.chi_delayed)
-                                         (i_del * g);
+                                       [%log.t.warn
+                                         assemble_log
+                                           "fissile nuclide lacks MF5/MT455 chi_delayed; \
+                                            copying chi_prompt"
+                                           ~zai:(z : int)
+                                           ~got:(Array.length gn.chi_delayed : int)
+                                           ~expected:(i_del * g : int)];
                                        let arr = Array.make (i_del * g) 0.0 in
                                        for d = 0 to i_del - 1 do
                                          Array.blit gn.chi_prompt 0 arr (d * g) g
@@ -900,12 +957,11 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                        | _ ->
                                          if Array.exists (fun v -> v > 0.0) gn.nu_delayed
                                          then
-                                           Printf.eprintf
-                                             "Warning [CR-A02]: fissile nuclide %d lacks \
-                                              per-family nu_delayed; splitting total \
-                                              uniformly\n\
-                                              %!"
-                                             z;
+                                           [%log.t.warn
+                                             assemble_log
+                                               "fissile nuclide lacks per-family \
+                                                nu_delayed; splitting total uniformly"
+                                               ~zai:(z : int)];
                                          let arr = Array.make (i_del * g) 0.0 in
                                          for d = 0 to i_del - 1 do
                                            for grp = 0 to g - 1 do
@@ -922,7 +978,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                         ~g
                                         cfg.transmutation_entries
                                     with
-                                    | Error _ as e -> e
+                                    | Error e -> Error (Atome_error.App.Pipeline e)
                                     | Ok transmutation_branching ->
                                       let scatter_l =
                                         Array.init (l_max + 1) (fun l ->
@@ -965,7 +1021,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                         let rec seq_results acc = function
                           | [] -> Ok (Array.of_list (List.rev acc))
                           | Ok x :: rest -> seq_results (x :: acc) rest
-                          | Error msg :: _ -> Error msg
+                          | Error e :: _ -> Error e
                         in
                         (match seq_results [] nuclides_res with
                          | Error _ as e -> e
@@ -998,17 +1054,31 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                              }
                            in
                            (* Validation is performed once inside Writer.write_bundle. *)
+                           [%log.t.debug
+                             assemble_log
+                               "assembled raw bundle"
+                               ~nuclides:(Array.length nuclides : int)
+                               ~groups:(g : int)
+                               ~elapsed_ms:(elapsed_ms t_assemble : float)];
                            let collapse_with ~tgt ~fl ~cur =
+                             let t_col = Unix.gettimeofday () in
                              match
                                Collapse.collapse_bundle
+                                 ~log
                                  ~validate:false
                                  ~target_bounds_ev:tgt
                                  ~flux_spectrum:fl
                                  ?current_spectrum:cur
                                  raw_bundle
                              with
-                             | Error _ as e -> e
+                             | Error e -> Error (Atome_error.App.Collapse e)
                              | Ok collapsed ->
+                               [%log.t.info
+                                 collapse_log
+                                   "group collapse completed"
+                                   ~g_fine:(g : int)
+                                   ~g_coarse:(Array.length tgt - 1 : int)
+                                   ~elapsed_ms:(elapsed_ms t_col : float)];
                                if cfg.region_spectra = []
                                then Ok collapsed
                                else (
@@ -1021,7 +1091,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                      ~default_flux:fl
                                      ~base_inv_vel
                                  with
-                                 | Error _ as e -> e
+                                 | Error e -> Error (Atome_error.App.Pipeline e)
                                  | Ok reg_iv ->
                                    Ok { collapsed with inv_velocity_s_per_cm = reg_iv })
                            in
@@ -1030,22 +1100,25 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                              | Some tgt, Some fl ->
                                collapse_with ~tgt ~fl ~cur:cfg.current_spectrum
                              | Some tgt, None when cfg.auto_slowing_down ->
+                               let t_col = Unix.gettimeofday () in
                                (match
                                   Collapse.collapse_bundle_multiregion
+                                    ~log
                                     ~validate:false
                                     ~target_bounds_ev:tgt
                                     ~default_temp_k:cfg.slowing_down_temp_k
                                     raw_bundle
                                 with
-                                | Error _ as e -> e
+                                | Error e -> Error (Atome_error.App.Collapse e)
                                 | Ok collapsed ->
-                                  Printf.eprintf
-                                    "Info [M10]: coupled multi-region %dG->%dG collapse \
-                                     (%d regions)\n\
-                                     %!"
-                                    g
-                                    (Array.length tgt - 1)
-                                    (Array.length collapsed.region_nuclides);
+                                  [%log.t.info
+                                    collapse_log
+                                      "coupled multi-region collapse completed"
+                                      ~g_fine:(g : int)
+                                      ~g_coarse:(Array.length tgt - 1 : int)
+                                      ~regions:
+                                        (Array.length collapsed.region_nuclides : int)
+                                      ~elapsed_ms:(elapsed_ms t_col : float)];
                                   if cfg.region_spectra = []
                                   then Ok collapsed
                                   else (
@@ -1058,7 +1131,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                         ~default_flux:(Array.make g 1.0)
                                         ~base_inv_vel
                                     with
-                                    | Error _ as e -> e
+                                    | Error e -> Error (Atome_error.App.Pipeline e)
                                     | Ok reg_iv ->
                                       Ok { collapsed with inv_velocity_s_per_cm = reg_iv }))
                              | None, None ->
@@ -1074,12 +1147,10 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                      ~default_flux:(Array.make g 1.0)
                                      ~base_inv_vel
                                  with
-                                 | Error _ as e -> e
+                                 | Error e -> Error (Atome_error.App.Pipeline e)
                                  | Ok _ -> Ok raw_bundle)
                              | _ ->
-                               Error
-                                 "both target_bounds_ev and flux_spectrum (or \
-                                  auto_slowing_down=true) must be set together"
+                               Error (Atome_error.App.Pipeline Missing_collapse_spectrum)
                            in
                            (* Attach ERRORR covariances on the FINAL bundle energy grid so
                               1968G->33G collapsed bundles combine cleanly with 33G ERRORR
@@ -1089,6 +1160,7 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                                Result.map
                                  (fun covariances -> { b with covariances })
                                  (build_covariances
+                                    ~log
                                     cfg
                                     ~mat_liso
                                     ~energy_bounds_ev:b.meta.energy_bounds_ev
@@ -1096,10 +1168,27 @@ let build_bundle ~(out_dir : string) (cfg : build_config) : (string, string) res
                            in
                            (match final_res with
                             | Error _ as e -> e
-                            | Ok b -> Writer.write_bundle ~out_dir b))))))))
+                            | Ok b ->
+                              let t_write = Unix.gettimeofday () in
+                              (match Writer.write_bundle ~out_dir b with
+                               | Error e -> Error (Atome_error.App.Writer e)
+                               | Ok sha ->
+                                 [%log.t.info
+                                   write_log
+                                     "bundle written"
+                                     (out_dir : string)
+                                     ~elapsed_ms:(elapsed_ms t_write : float)];
+                                 [%log.t.info
+                                   log
+                                     "pipeline build completed"
+                                     ~library_id:(cfg.library_id : string)
+                                     ~total_elapsed_ms:(elapsed_ms t_pipeline : float)];
+                                 Ok sha)))))))))
   with
-  | Sys_error msg | Failure msg -> Error ("bundle build failed: " ^ msg)
+  | Sys_error msg | Failure msg -> Error (Atome_error.App.Pipeline (Build_io_error msg))
 ;;
+
+(* - JSON Configuration Loader ---------------------------------------------- *)
 
 let resolve_rel_path ~base_dir p =
   if Filename.is_relative p then Filename.concat base_dir p else p
@@ -1114,11 +1203,16 @@ let parse_rx_id = function
      | "np" | "(n,p)" -> Ok 2
      | "nalpha" | "na" | "(n,alpha)" -> Ok 3
      | "nn_prime" | "inel" | "(n,n')" -> Ok 4
-     | other -> Error (Printf.sprintf "unknown transmutation rx '%s'" other))
-  | _ -> Error "transmutation rx must be int or string"
+     | other -> Error (Atome_error.Pipeline.Unknown_transmutation_rx other))
+  | _ -> Error Atome_error.Pipeline.Invalid_transmutation_rx_type
 ;;
 
-let load_build_config_json path : (build_config, string) result =
+(** Parses a JSON build configuration, resolving relative paths against the JSON
+    directory. *)
+let load_build_config_json ?(log = Atome_log.noop) path
+  : (build_config, Atome_error.App.t) result
+  =
+  let log = Atome_log.with_tags log [ "stage", "config"; "path", path ] in
   try
     let base_dir = Filename.dirname path in
     let j = Yojson.Safe.from_file path in
@@ -1142,10 +1236,8 @@ let load_build_config_json path : (build_config, string) result =
     let version_or_warn key =
       match U.member key j with
       | `Null ->
-        Printf.eprintf
-          "Warning [CR-A05]: '%s' missing in %s; marking 'unverified-default'\n%!"
-          key
-          path;
+        [%log.t.warn
+          log "config field missing; marking unverified-default" ~field:(key : string)];
         "unverified-default"
       | v -> U.to_string v
     in
@@ -1156,12 +1248,12 @@ let load_build_config_json path : (build_config, string) result =
         let cfg_v = U.to_string v in
         if cfg_v <> runtime_h5_ver
         then
-          Printf.eprintf
-            "Warning [CR-A05]: config hdf5_version '%s' differs from runtime libhdf5 \
-             '%s'; recording runtime version\n\
-             %!"
-            cfg_v
-            runtime_h5_ver;
+          [%log.t.warn
+            log
+              "config hdf5_version differs from runtime libhdf5; recording runtime \
+               version"
+              ~config_version:(cfg_v : string)
+              ~runtime_version:(runtime_h5_ver : string)];
         runtime_h5_ver
     in
     let region_ids =
@@ -1170,9 +1262,7 @@ let load_build_config_json path : (build_config, string) result =
     let bell_factor =
       match U.member "bell_factor" j with
       | `Null ->
-        Printf.eprintf
-          "Warning [CR-A05]: 'bell_factor' missing in %s; using 1.20 default\n%!"
-          path;
+        [%log.t.warn log "bell_factor missing; using default" ~default:(1.20 : float)];
         1.20
       | v -> U.to_float v
     in
@@ -1180,18 +1270,15 @@ let load_build_config_json path : (build_config, string) result =
       match float_arr_opt "mean_chord_cm" with
       | Some a -> a
       | None ->
-        Printf.eprintf
-          "Warning [CR-A05]: 'mean_chord_cm' missing in %s; using 0.60 cm default\n%!"
-          path;
+        [%log.t.warn
+          log "mean_chord_cm missing; using default" ~default_cm:(0.60 : float)];
         Array.make (max 1 (Array.length region_ids)) 0.60
     in
     let dancoff =
       match float_arr_opt "dancoff" with
       | Some a -> a
       | None ->
-        Printf.eprintf
-          "Warning [CR-A05]: 'dancoff' missing in %s; using 0.30 default\n%!"
-          path;
+        [%log.t.warn log "dancoff missing; using default" ~default:(0.30 : float)];
         Array.make (max 1 (Array.length region_ids)) 0.30
     in
     let decay_heat =
@@ -1228,7 +1315,7 @@ let load_build_config_json path : (build_config, string) result =
           let rx_id =
             match parse_rx_id (U.member "rx" item) with
             | Ok id -> id
-            | Error msg -> failwith msg
+            | Error err -> raise (Pipeline_config_error err)
           in
           let target_zai = U.member "target_zai" item |> U.to_int in
           let ratios =
@@ -1336,6 +1423,13 @@ let load_build_config_json path : (build_config, string) result =
       ; transmutation_entries
       }
   with
+  | Pipeline_config_error err ->
+    (* Keep the config path in the message, as for every other JSON error. *)
+    Error
+      (Atome_error.App.Pipeline
+         (Config_json_error { path; detail = Atome_error.Pipeline.to_string err }))
   | exn ->
-    Error (Printf.sprintf "config JSON error (%s): %s" path (Printexc.to_string exn))
+    Error
+      (Atome_error.App.Pipeline
+         (Config_json_error { path; detail = Printexc.to_string exn }))
 ;;

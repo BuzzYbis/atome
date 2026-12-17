@@ -15,7 +15,11 @@
  (synopsis "Atome Service A: OxCaml nuclear data pipeline")
  (depends
   (ocaml (>= 5.4))
+  base
+  capsule
   dune-configurator
+  ppx_log
+  sexplib0
   yojson
   digestif
   (alcotest :with-test)

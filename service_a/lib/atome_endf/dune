@@ -1,4 +1,11 @@
 (library
  (name atome_endf)
  (public_name atome_service_a.endf)
- (libraries atome_units stdlib_upstream_compatible))
+ (libraries
+  atome_error
+  atome_log
+  atome_units
+  ppx_log.types
+  stdlib_upstream_compatible)
+ (preprocess
+  (pps ppx_log)))

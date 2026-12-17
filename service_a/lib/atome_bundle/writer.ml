@@ -1,5 +1,10 @@
+(** Deterministic HDF5 + manifest bundle writer using atomic staging directory swap. *)
+
 open Atome_units
 open Types
+open Atome_error.Writer
+
+(* - Filesystem & Streaming SHA-256 Helpers --------------------------------- *)
 
 let rec mkdir_p dir =
   if dir = "" || dir = "." || dir = "/"
@@ -19,42 +24,33 @@ let strip_trailing_slashes path =
   loop len
 ;;
 
-let read_file_string path =
-  let ic = open_in_bin path in
-  Fun.protect
-    ~finally:(fun () -> close_in ic)
-    (fun () ->
-      let len = in_channel_length ic in
-      really_input_string ic len)
-;;
-
 let write_file_string path s =
   let oc = open_out_bin path in
   Fun.protect ~finally:(fun () -> close_out oc) (fun () -> output_string oc s)
 ;;
 
+(** Computes SHA-256 hex digest of an in-memory string. *)
 let sha256_hex s = Digestif.SHA256.(digest_string s |> to_hex)
 
+(** Streams a file through [ctx] in 64 KiB chunks without loading it wholly into RAM. *)
 let sha256_feed_file ctx path =
   let ic = open_in_bin path in
   let buf = Bytes.create 65_536 in
   Fun.protect
     ~finally:(fun () -> close_in ic)
     (fun () ->
-      let rec loop () =
+      let rec loop acc =
         let n = input ic buf 0 65_536 in
-        if n > 0
-        then (
-          ctx := Digestif.SHA256.feed_bytes !ctx buf ~off:0 ~len:n;
-          loop ())
+        if n > 0 then loop (Digestif.SHA256.feed_bytes acc buf ~off:0 ~len:n) else acc
       in
-      loop ())
+      loop ctx)
 ;;
 
+(** Returns the streaming SHA-256 hex digest of [path]. *)
 let sha256_file_streaming path =
-  let ctx = ref (Digestif.SHA256.init ()) in
-  sha256_feed_file ctx path;
-  Digestif.SHA256.(get !ctx |> to_hex)
+  sha256_feed_file (Digestif.SHA256.init ()) path
+  |> Digestif.SHA256.get
+  |> Digestif.SHA256.to_hex
 ;;
 
 let make_staging_dir parent_dir base_name =
@@ -88,10 +84,14 @@ let cleanup_dir dir =
     | _ -> ())
 ;;
 
+(* - Atomic Bundle Staging & HDF5/Manifest Writer --------------------------- *)
+
+(** Validates [b] and atomically emits [bundle.h5] and [manifest.json] via a staging
+    directory; returns the [bundle.h5] SHA-256 hex digest. *)
 let write_bundle ~out_dir (b : bundle) =
   try
     match Validate.validate_bundle b with
-    | Error _ as e -> e
+    | Error e -> Error (Validation e)
     | Ok () ->
       let out_dir = strip_trailing_slashes out_dir in
       let parent_dir = Filename.dirname out_dir in
@@ -384,11 +384,7 @@ let write_bundle ~out_dir (b : bundle) =
           in
           let json_str = Yojson.Safe.pretty_to_string manifest_json ^ "\n" in
           if String.length json_str > 65_536
-          then
-            Error
-              (Printf.sprintf
-                 "manifest.json exceeds lightweight 64 KiB cap (%d bytes)"
-                 (String.length json_str))
+          then Error (Manifest_too_large (String.length json_str))
           else (
             write_file_string stage_manifest json_str;
             if not (Sys.file_exists out_dir)
@@ -400,5 +396,5 @@ let write_bundle ~out_dir (b : bundle) =
               Sys.rename stage_manifest dst_manifest);
             Ok h5_sha256))
   with
-  | Sys_error msg | Failure msg -> Error ("bundle write failed: " ^ msg)
+  | Sys_error msg | Failure msg -> Error (Io_error msg)
 ;;

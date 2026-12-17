@@ -4,5 +4,9 @@
   "tinymist.compileStatus": "enable",
   "rust-analyzer.linkedProjects": [
     "service_b/Cargo.toml"
-  ]
+  ],
+  "ocaml.sandbox": {
+    "kind": "opam",
+    "switch": "${workspaceFolder:atome}/service_a"
+  }
 }

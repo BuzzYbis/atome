@@ -1,3 +1,6 @@
+(* - Physical Units --------------------------------------------------------- *)
+
+(** Phantom-typed physical units, group indices, and canonical ZAI identifiers. *)
 module Units = struct
   type barn
   type cm_inv
@@ -15,12 +18,14 @@ module Units = struct
   external s_inv : float -> s_inv qty @@ portable = "%identity"
   external to_float : 'u qty -> float @@ portable = "%identity"
 
-  let add a b = a +. b
-  let sub a b = a -. b
-  let scale s x = s *. x
-  let mul_density_xs n xs = n *. xs
-  let sqrt_kelvin t = Float.sqrt t
+  let[@inline] add a b = a +. b
+  let[@inline] sub a b = a -. b
+  let[@inline] scale s x = s *. x
+  let[@inline] mul_density_xs n xs = n *. xs
+  let[@inline] sqrt_kelvin t = Float.sqrt t
 end
+
+(* - Energy Group Indices --------------------------------------------------- *)
 
 module Group_idx = struct
   type src = int
@@ -32,29 +37,51 @@ module Group_idx = struct
   external to_int_dst : dst -> int @@ portable = "%identity"
 end
 
+(* - Canonical Nuclide Identifiers ------------------------------------------ *)
+
 module Nuclide_id = struct
   type t = int
 
+  (* Cold failure constructors keep error allocation stubs off hot validation paths. *)
+  let[@cold] err_z z : ('a, Atome_error.Nuclide_id.t) result =
+    Error (Atome_error.Nuclide_id.Z_out_of_bounds z)
+  ;;
+
+  let[@cold] err_a a : ('a, Atome_error.Nuclide_id.t) result =
+    Error (Atome_error.Nuclide_id.A_out_of_bounds a)
+  ;;
+
+  let[@cold] err_isomer m : ('a, Atome_error.Nuclide_id.t) result =
+    Error (Atome_error.Nuclide_id.Isomer_out_of_bounds m)
+  ;;
+
+  let[@cold] err_lfp zai : ('a, Atome_error.Nuclide_id.t) result =
+    Error (Atome_error.Nuclide_id.Lfp_zai_out_of_bounds zai)
+  ;;
+
+  (* Reserved ZAI band [9900000..9909999] for lumped fission products (LFPs). *)
   let lfp_min = 9_900_000
   let lfp_max = 9_909_999
 
+  let[@zero_alloc strict] make_or_null ~z ~a ~isomer : t or_null =
+    if z >= 0 && z <= 118 && a >= 0 && a <= 300 && isomer >= 0 && isomer <= 9
+    then This ((z * 10_000) + (a * 10) + isomer)
+    else Null
+  ;;
+
   let make ~z ~a ~isomer =
-    if z < 0 || z > 118
-    then Error (Printf.sprintf "Z out of bounds [0..118]: %d" z)
-    else if a < 0 || a > 300
-    then Error (Printf.sprintf "A out of bounds [0..300]: %d" a)
-    else if isomer < 0 || isomer > 9
-    then Error (Printf.sprintf "isomer out of bounds [0..9]: %d" isomer)
-    else Ok ((z * 10_000) + (a * 10) + isomer)
+    match make_or_null ~z ~a ~isomer with
+    | This id -> Ok id
+    | Null ->
+      if z < 0 || z > 118
+      then err_z z
+      else if a < 0 || a > 300
+      then err_a a
+      else err_isomer isomer
   ;;
 
-  let make_lfp zai =
-    if zai >= lfp_min && zai <= lfp_max
-    then Ok zai
-    else Error (Printf.sprintf "LFP ZAI out of bounds [9900000..9909999]: %d" zai)
-  ;;
-
-  let is_lfp zai = zai >= lfp_min && zai <= lfp_max
+  let make_lfp zai = if zai >= lfp_min && zai <= lfp_max then Ok zai else err_lfp zai
+  let[@zero_alloc] is_lfp zai = zai >= lfp_min && zai <= lfp_max
 
   let z_a_m zai =
     if is_lfp zai
