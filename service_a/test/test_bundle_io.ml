@@ -349,6 +349,90 @@ let qcheck_negative_validation_cases =
       r1 && r2 && r3 && r4 && r5 && r6 && r7)
 ;;
 
+(** The ECCO-33 smoke bundle with an incident-energy [chi_matrix] (every column the prompt
+    spectrum) on each fissile nuclide. *)
+let ecco33_with_chi_matrix () =
+  let b = Synthetic.make_ecco33_smoke () in
+  let g = Array.length b.meta.energy_bounds_ev - 1 in
+  let with_chi (n : Types.nuclide_data) =
+    if Array.exists (fun v -> v > 0.0) n.chi_prompt
+    then (
+      let indptr = Array.init (g + 1) (fun r -> r * g) in
+      let indices = Array.init (g * g) (fun k -> k mod g) in
+      let values = Array.init (g * g) (fun k -> n.chi_prompt.(k / g)) in
+      { n with chi_matrix = Some { n_rows = g; n_cols = g; indptr; indices; values } })
+    else n
+  in
+  { b with nuclides = Array.map with_chi b.nuclides }
+;;
+
+(** [Reader.read_bundle] inverts [Writer.write_bundle]: writing back what was read gives
+    the same bundle bytes, and an incident-energy [chi_matrix] reads back unchanged. *)
+let test_reader_round_trip () =
+  List.iteri
+    (fun i b ->
+      let dir k =
+        Filename.concat
+          (Filename.get_temp_dir_name ())
+          (Printf.sprintf "atome_reader_round_trip_%d_%s" i k)
+      in
+      Test_support.cleanup_bundle_dir (dir "a");
+      Test_support.cleanup_bundle_dir (dir "b");
+      match Writer.write_bundle ~out_dir:(dir "a") b with
+      | Error err -> Alcotest.fail (Atome_error.Writer.to_string err)
+      | Ok sha_a ->
+        (match Reader.read_bundle (dir "a") with
+         | Error err -> Alcotest.fail (Atome_error.Reader.to_string err)
+         | Ok back ->
+           Alcotest.(check int)
+             "nuclide count"
+             (Array.length b.Types.nuclides)
+             (Array.length back.nuclides);
+           Alcotest.(check int)
+             "region_nuclides count"
+             (Array.length b.region_nuclides)
+             (Array.length back.region_nuclides);
+           (match Writer.write_bundle ~out_dir:(dir "b") back with
+            | Error err -> Alcotest.fail (Atome_error.Writer.to_string err)
+            | Ok sha_b ->
+              Alcotest.(check string) "re-written bundle is byte-identical" sha_a sha_b));
+        Test_support.cleanup_bundle_dir (dir "a");
+        Test_support.cleanup_bundle_dir (dir "b"))
+    [ Synthetic.make_two_group_analytic ()
+    ; Synthetic.make_ecco33_smoke ()
+    ; Synthetic.make_b10_absorber_test ()
+    ; Synthetic.make_spx_v15_ecco33 ()
+    ; ecco33_with_chi_matrix ()
+    ];
+  let b = ecco33_with_chi_matrix () in
+  let dir = Filename.concat (Filename.get_temp_dir_name ()) "atome_reader_chi_matrix" in
+  Test_support.cleanup_bundle_dir dir;
+  (match Writer.write_bundle ~out_dir:dir b with
+   | Error err -> Alcotest.fail (Atome_error.Writer.to_string err)
+   | Ok _ ->
+     (match Reader.read_bundle dir with
+      | Error err -> Alcotest.fail (Atome_error.Reader.to_string err)
+      | Ok back ->
+        Alcotest.(check bool)
+          "a chi_matrix is present in the fixture"
+          true
+          (Array.exists
+             (fun (n : Types.nuclide_data) -> Option.is_some n.chi_matrix)
+             b.nuclides);
+        Array.iteri
+          (fun i (n : Types.nuclide_data) ->
+            Alcotest.(check bool)
+              (Printf.sprintf "nuclide %d chi_matrix round-trips" i)
+              true
+              (n.chi_matrix = back.nuclides.(i).chi_matrix))
+          b.nuclides));
+  Test_support.cleanup_bundle_dir dir;
+  Alcotest.(check bool)
+    "missing directory is a typed error"
+    true
+    (Result.is_error (Reader.read_bundle "/nonexistent/atome_bundle_dir"))
+;;
+
 let suite =
   [ Alcotest.test_case
       "synthetic_bundles_and_hdf5_emit"
@@ -362,6 +446,7 @@ let suite =
       "escape_xs_and_external_decks"
       `Quick
       test_escape_xs_and_external_decks
+  ; Alcotest.test_case "reader_round_trip" `Quick test_reader_round_trip
   ; QCheck_alcotest.to_alcotest qcheck_five_service_a_invariants
   ; QCheck_alcotest.to_alcotest qcheck_negative_validation_cases
   ]

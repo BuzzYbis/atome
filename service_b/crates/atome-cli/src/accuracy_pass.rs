@@ -29,6 +29,7 @@ use atome_data::{
 use atome_io::{OpenMcCoreStatepoint, OpenMcTally, load_openmc_core_statepoint, load_openmc_tally};
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::hexgeom::prism_cell_index;
+use atome_kernel::hexsym::hex_rotate120;
 use atome_mesh::{
     AxialCoord, BoundaryCond, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh,
     SpxRegionIndices, build_superphenix_axial_z_edges,
@@ -42,7 +43,8 @@ use atome_th::{CoolantEos, SodiumFinkLeibowitz};
 
 use crate::m10_cpu_drivers::M10Tol;
 use crate::openmc_core::{
-    ACC_TALLY_CHI, ACC_TALLY_NUSCATTER, ACC_TALLY_RATES, HOM_MATERIAL_REGIONS, parse_presets_arg,
+    ACC_SH_BINS, ACC_TALLY_CHI, ACC_TALLY_CURRENT, ACC_TALLY_NUSCATTER, ACC_TALLY_RATES,
+    HOM_MATERIAL_REGIONS, parse_presets_arg,
 };
 use crate::sfr_bench::{
     SpxSolveCtx, build_builtin_spx_v15_bundle, build_spx_hex_z_mesh,
@@ -61,6 +63,18 @@ const GATE_POWER_MEAN_PCT: f64 = 0.6;
 const GATE_POWER_RMS_PCT: f64 = 1.0;
 /// Feat 1 gate: maximum fissile assembly power deviation `[%]` (APOLLO3 / Faure 2019 Table 5.5).
 const GATE_POWER_MAX_PCT: f64 = 2.1;
+/// Feat 1 gate: `21-SCP` rod worth relative error (APOLLO3 / Faure 2019: `1.8 %`).
+const GATE_ROD_REL: f64 = 0.018;
+/// Feat 1 gate: sodium void worth absolute error `[pcm]` (APOLLO3 / Faure 2019: `47 pcm`).
+const GATE_VOID_PCM: f64 = 47.0;
+/// Feat 1 gate: sodium void worth relative error.
+const GATE_VOID_REL: f64 = 0.026;
+/// Feat 1 gate: Doppler constant `K_D` relative error (fissile core).
+const GATE_KD_REL: f64 = 0.03;
+/// Doppler state pair `[K]`: exact temperature points of both the `OpenMC` JEFF-3.3 library
+/// and the bundle grid (no interpolation on either side); `ln(2500/600) = 1.43` doubles the
+/// worth of a `900 -> 1800 K` swing, so each state needs only `sigma_k <= ~6.5 pcm`.
+const DOPPLER_T_K: (f64, f64) = (600.0, 2500.0);
 /// Feat 1 reference spec: `OpenMC` k uncertainty `[pcm]`.
 const REF_MAX_SIGMA_K_PCM: f64 = 10.0;
 /// Feat 1 reference spec: minimum active batches.
@@ -79,8 +93,37 @@ pub(crate) enum AccuracySolverKind {
     Sn,
 }
 
+/// Which `l >= 1` scattering moments the `S_N` CE run keeps (diagnostic decomposition).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnisoPart {
+    /// Full `P_N` matrices.
+    All,
+    /// Within-group (`g -> g`) moments only.
+    Diag,
+    /// Cross-group (`g -> g'`, `g' != g`) moments only.
+    OffDiag,
+}
+
+/// Total cross section `Sigma_t1` seen by the `l >= 1` flux moments in the CE-data solves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SigT1Mode {
+    /// Flux-weighted: `Sigma_t1 = Sigma_t0` (only the out-scatter `P1` transport correction).
+    Flux,
+    /// Current-weighted `Sigma_t1` from [`ACC_TALLY_CURRENT`], applied as an extended transport
+    /// correction (`S_N` and `NEM` `SP3` use `Sigma_t1` in every `l >= 1` moment).
+    Current,
+    /// Current-weighted `Sigma_t1` in the `l = 1` moment only (consistent `P1`): `S_N` gets
+    /// `Sigma_t0 - Sigma_t1` added to its within-group `P1` table, `NEM` only `Sigma_tr` / `D0`;
+    /// the `l >= 2` moments keep `Sigma_t0`.
+    CurrentL1,
+}
+
 /// Options for [`run_accuracy_pass`].
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent accuracy-pass CLI switches"
+)]
 pub(crate) struct AccuracyPassOpts {
     /// Presets to evaluate.
     pub presets: Vec<SpxCorePreset>,
@@ -110,6 +153,18 @@ pub(crate) struct AccuracyPassOpts {
     pub sn_quad: SnQuadrature,
     /// Scattering order used when `solver_kind == AccuracySolverKind::Sn`.
     pub sn_scatter: SnScatterOrder,
+    /// Make every CE `(g_in, g_out)` Legendre series non-negative on `mu in [-1, 1]` before the
+    /// `S_N` solve, exactly as `scripts/openmc_mg_reference.py` must for `OpenMC` MG sampling
+    /// (diagnostic: puts Atome `S_N` on the same angular data as the MG Monte Carlo reference).
+    pub legendre_fixup: bool,
+    /// Keep only part of the CE `l >= 1` moments in the `S_N` run, with `Sigma_tr = Sigma_t - s1_out`
+    /// recomputed from the kept moments so no `Sigma_t1` correction is applied (diagnostic).
+    pub aniso_part: AnisoPart,
+    /// `Sigma_t1` of the CE-data solves (`Flux` by default; `Current` needs [`ACC_TALLY_CURRENT`]).
+    pub sig_t1: SigT1Mode,
+    /// Also compare `CMP` reactivity effects (rod, void and Doppler worths) against the
+    /// `cmp_ari` / `cmp_void` / `cmp_dop600` / `cmp_dop2500` statepoints (see [`run_effects`]).
+    pub effects: bool,
 }
 
 impl Default for AccuracyPassOpts {
@@ -136,6 +191,10 @@ impl Default for AccuracyPassOpts {
                 n_azim: 12,
             },
             sn_scatter: SnScatterOrder::P3,
+            legendre_fixup: false,
+            aniso_part: AnisoPart::All,
+            sig_t1: SigT1Mode::Flux,
+            effects: false,
         }
     }
 }
@@ -757,12 +816,310 @@ fn build_bundle_aniso_scatter(
         .map_err(|e| format!("bundle SnAnisoScatter: {e:?}"))
 }
 
+/// Minimum `|J_tot| / sigma(J_tot)` of a bin's energy-integrated current for the bin to enter
+/// `Sigma_t1` (its sign, the bin's weight, is then certain).
+const SIG_T1_MIN_J_SIGMAS: f64 = 3.0;
+/// Minimum coherence `sum s J / sum |J|` of a group for its `Sigma_t1` to be used (below it the
+/// group's current is noise-dominated or not aligned with the total current).
+const SIG_T1_MIN_COHERENCE: f64 = 0.5;
+/// Accepted `Sigma_t1 / Sigma_t0` range; outside it the group keeps `Sigma_t0` (tally noise).
+const SIG_T1_RATIO_RANGE: (f64, f64) = (0.5, 1.5);
+
+/// Current-weighted `Sigma_t1` of one Atome region (Atome group order).
+#[derive(Clone, Debug)]
+pub(crate) struct RegionSigT1 {
+    /// `sum_b s_b T_1m,b / sum_b s_b J_1m,b` `[1/cm]`, `s_b` the sign of bin `b`'s energy-integrated
+    /// current (`NaN` where `sum s J <= 0`).
+    pub sig_t1: Vec<f64>,
+    /// `Y00` total / flux over the same mesh: equals the flux-weighted `Sigma_t` of tally 5
+    /// (self-check of the bin layout).
+    pub sig_t0: Vec<f64>,
+    /// Coherence `sum_b s_b J_1m,b / sum_b |J_1m,b|` (1 = every bin's group current along `s_b`).
+    pub coherence: Vec<f64>,
+}
+
+impl RegionSigT1 {
+    /// `Sigma_t1 / Sigma_t0` of group `g` when its current is resolved (coherence at least
+    /// [`SIG_T1_MIN_COHERENCE`]) and the ratio is inside [`SIG_T1_RATIO_RANGE`]. Callers scale the
+    /// cell's own `Sigma_t` by it, so a group that kept bundle data stays self-consistent.
+    fn usable(&self, g: usize) -> Option<f64> {
+        let (t1, t0, coh) = (self.sig_t1[g], self.sig_t0[g], self.coherence[g]);
+        let q = t1 / t0;
+        let ok = t1.is_finite()
+            && t0 > 0.0
+            && coh >= SIG_T1_MIN_COHERENCE
+            && (SIG_T1_RATIO_RANGE.0..=SIG_T1_RATIO_RANGE.1).contains(&q);
+        ok.then_some(q)
+    }
+}
+
+/// Current-weighted `Sigma_t1` per Atome region from [`ACC_TALLY_CURRENT`] (material x
+/// cylindrical mesh x energy x `Y_lm`, `l <= 1`, scores `flux total`, track-length). Each mesh bin
+/// and `l = 1` component gives `J = int psi Y_1m` and `T = int Sigma_t psi Y_1m` per group. The bin's
+/// weight is the sign `s` of its energy-integrated current `J_tot` (bins with `|J_tot| <= 3 sigma`,
+/// current nulls, are skipped), fixed before any per-group value is looked at, so
+/// `Sigma_t1 = sum s T / sum s J` is a ratio of linear sums: no `J^2` noise bias and no selection
+/// on noisy per-group bins (in multigroup data `T = Sigma_t J` track by track and the ratio is
+/// exactly `Sigma_t`). Materials sharing a region are merged.
+///
+/// # Errors
+/// Returns `Err` if the tally does not have 11 materials x mesh x `ng` x 4 bins and 2 scores.
+pub(crate) fn current_weighted_sig_t1(
+    cur: &OpenMcTally,
+    ng: usize,
+    lut: SpxRegionIndices,
+) -> Result<BTreeMap<usize, RegionSigT1>, String> {
+    let n_mat = HOM_MATERIAL_REGIONS.len();
+    let per_mesh_bin = n_mat * ng * ACC_SH_BINS;
+    if cur.n_scores != 2 || cur.n_bins == 0 || !cur.n_bins.is_multiple_of(per_mesh_bin) {
+        return Err(format!(
+            "tally {ACC_TALLY_CURRENT}: {} bins x {} scores, expected a multiple of {per_mesh_bin} x 2 \
+             ({n_mat} materials x mesh x {ng} groups x {ACC_SH_BINS} Y_lm; scores flux total)",
+            cur.n_bins, cur.n_scores
+        ));
+    }
+    let n_mesh = cur.n_bins / per_mesh_bin;
+    let bin = |m: usize, cell: usize, e: usize, sh: usize| {
+        ((m * n_mesh + cell) * ng + e) * ACC_SH_BINS + sh
+    };
+    // [region] -> (sum s T, sum s J, sum |J|, Y00 total, Y00 flux) per Atome group.
+    let mut acc: BTreeMap<usize, [Vec<f64>; 5]> = BTreeMap::new();
+    for (m, name) in HOM_MATERIAL_REGIONS.iter().enumerate() {
+        let r = lut_index_by_name(lut, name)
+            .ok_or_else(|| format!("no Atome region for material '{name}'"))?;
+        let a = acc
+            .entry(r)
+            .or_insert_with(|| std::array::from_fn(|_| vec![0.0; ng]));
+        for cell in 0..n_mesh {
+            for e in 0..ng {
+                a[4][ng - 1 - e] += cur.mean(bin(m, cell, e, 0), 0);
+                a[3][ng - 1 - e] += cur.mean(bin(m, cell, e, 0), 1);
+            }
+            for sh in 1..ACC_SH_BINS {
+                let j_tot: f64 = (0..ng).map(|e| cur.mean(bin(m, cell, e, sh), 0)).sum();
+                let var_tot: f64 = (0..ng)
+                    .map(|e| cur.std(bin(m, cell, e, sh), 0).powi(2))
+                    .sum();
+                if j_tot == 0.0 || j_tot.abs() <= SIG_T1_MIN_J_SIGMAS * var_tot.sqrt() {
+                    continue;
+                }
+                let s = j_tot.signum();
+                for e in 0..ng {
+                    let (g, b) = (ng - 1 - e, bin(m, cell, e, sh));
+                    let j = cur.mean(b, 0);
+                    a[0][g] += s * cur.mean(b, 1);
+                    a[1][g] += s * j;
+                    a[2][g] += j.abs();
+                }
+            }
+        }
+    }
+    let ratio = |num: f64, den: f64| if den > 0.0 { num / den } else { f64::NAN };
+    Ok(acc
+        .into_iter()
+        .map(|(r, [st, sj, jall, t00, f00])| {
+            let v = RegionSigT1 {
+                sig_t1: (0..ng).map(|g| ratio(st[g], sj[g])).collect(),
+                sig_t0: (0..ng).map(|g| ratio(t00[g], f00[g])).collect(),
+                coherence: (0..ng)
+                    .map(|g| if jall[g] > 0.0 { sj[g] / jall[g] } else { 0.0 })
+                    .collect(),
+            };
+            (r, v)
+        })
+        .collect())
+}
+
+/// Copy of `xs` (CE-substituted) with the current-weighted `Sigma_t1` in the transport data of
+/// every cell of a CE region: `Sigma_tr = Sigma_t1 - s1_out`, `Sigma_t2 = Sigma_t1 - s2_gg`,
+/// `D2 = 9 / (35 (Sigma_t1 - s3_gg))` (extended transport: `Sigma_t1` in every `l >= 1` moment;
+/// same `5 %` floor as [`substitute_ce_xs`]). Used by `NEM` `SP3` and the `P0` `S_N` run.
+/// `l1_only` keeps `Sigma_t0` in `Sigma_t2` / `D2` (consistent `P1`: only `Sigma_tr` / `D0` change).
+fn apply_sig_t1_ce(
+    xs: &MacroXsField,
+    cell_regions: &[usize],
+    ce: &BTreeMap<usize, RegionCeXs>,
+    sig_t1: &BTreeMap<usize, RegionSigT1>,
+    l1_only: bool,
+) -> MacroXsField {
+    let ng = xs.n_groups;
+    let mut out = xs.clone();
+    for (c, r) in cell_regions.iter().enumerate() {
+        let (Some(rx), Some(t1)) = (ce.get(r), sig_t1.get(r)) else {
+            continue;
+        };
+        for g in 0..ng {
+            let Some(q) = t1.usable(g).filter(|_| ce_group_ok(rx, g)) else {
+                continue;
+            };
+            let st1 = xs.sig_t[c * ng + g] * q;
+            let min_tr = 0.05 * st1;
+            let pos_or = |v: f64| if v >= min_tr { v } else { st1 };
+            let tr = pos_or(st1 - rx.s1_out[g]);
+            let i = c * ng + g;
+            out.sig_tr[i] = tr;
+            out.d0[i] = 1.0 / (3.0 * tr);
+            if !l1_only {
+                let t3 = pos_or(st1 - rx.s3_diag[g]);
+                out.sig_t2[i] = pos_or(st1 - rx.s2_diag[g]);
+                out.d2[i] = 9.0 / (35.0 * t3);
+            }
+        }
+    }
+    out
+}
+
+/// Per-region `Sigma_t1 / Sigma_t0` table of [`current_weighted_sig_t1`]: the `Y00` self-check
+/// against tally 5's `Sigma_t`, the flux-weighted mean change and every group's ratio
+/// (`--` = unresolved, keeps `Sigma_t0`).
+fn format_sig_t1_report(
+    lut: SpxRegionIndices,
+    t1: &BTreeMap<usize, RegionSigT1>,
+    ce: &BTreeMap<usize, RegionCeXs>,
+) -> String {
+    let mut s = String::from(
+        "\n=== Sigma_t1 (current-weighted, tally 9) / Sigma_t0 (flux-weighted) per region ===\n",
+    );
+    for (r, t) in t1 {
+        let Some(rx) = ce.get(r) else { continue };
+        let ng = rx.sig_t.len();
+        let mut worst_y00 = 0.0_f64;
+        let (mut num, mut den, mut used) = (0.0, 0.0, 0_usize);
+        let mut row = String::new();
+        for g in 0..ng {
+            if rx.sig_t[g] > 0.0 && t.sig_t0[g].is_finite() && ce_group_ok(rx, g) {
+                worst_y00 = worst_y00.max((t.sig_t0[g] / rx.sig_t[g] - 1.0).abs());
+            }
+            match t.usable(g) {
+                Some(q) => {
+                    num += rx.flux[g] * (q - 1.0);
+                    den += rx.flux[g];
+                    used += 1;
+                    let _ = write!(row, " {q:.3}");
+                }
+                None => row.push_str("    --"),
+            }
+        }
+        let mean = if den > 0.0 { 100.0 * num / den } else { 0.0 };
+        let _ = writeln!(
+            s,
+            "  {:14} Y00 vs tally-5 Sigma_t max |rel diff| {worst_y00:.1e} | {used}/{ng} groups | \
+             flux-weighted (Sigma_t1/Sigma_t0 - 1) {mean:+.2} %\n    {row}",
+            region_display_name(lut, *r)
+        );
+    }
+    s
+}
+
+/// Copy of `xs` with `Sigma_tr = Sigma_t1 - s1_out` (and `D0`) recomputed from `aniso`'s `P1`
+/// tables, so the `S_N` consistent-`Sigma_t1` term `Sigma_t - (Sigma_tr + s1_out)` is exactly
+/// `Sigma_t - Sigma_t1`: zero with `sig_t1 = None` (flux-weighted), the current-weighted correction
+/// otherwise (`sig_t1 = (cell regions, per-region Sigma_t1)`; unresolved groups keep `Sigma_t`).
+fn with_consistent_sig_tr(
+    xs: &MacroXsField,
+    aniso: &SnAnisoScatter,
+    sig_t1: Option<(&[usize], &BTreeMap<usize, RegionSigT1>)>,
+) -> MacroXsField {
+    let ng = xs.n_groups;
+    let mut out = xs.clone();
+    for (c, &mid) in aniso.cell_mat.iter().enumerate() {
+        let tabs = &aniso.mats[u32_to_usize(mid)];
+        let Some(s1) = tabs.get(1) else { continue };
+        let t1 = sig_t1.and_then(|(regs, m)| regs.get(c).and_then(|r| m.get(r)));
+        for g in 0..ng {
+            let s1_out: f64 = (0..ng).map(|dst| s1[dst * ng + g]).sum();
+            let st1 = xs.sig_t[c * ng + g] * t1.and_then(|t| t.usable(g)).unwrap_or(1.0);
+            let tr = st1 - s1_out;
+            if tr > 0.0 {
+                out.sig_tr[c * ng + g] = tr;
+                out.d0[c * ng + g] = 1.0 / (3.0 * tr);
+            }
+        }
+    }
+    out
+}
+
+/// Scales the `l >= 1` moments of every `(g_in, g_out)` entry of `tables` (`[l][dst * ng + src]`)
+/// by the largest `alpha in [0, 1]` keeping `f(mu) = 1/2 + alpha * sum_{l>=1} (2l+1)/2 (a_l/a_0) P_l(mu)`
+/// non-negative on a 401-point `mu` grid (entries with `a_0 <= 0` lose their higher moments): the
+/// fixup `OpenMC` MG needs to sample Legendre scattering. `f` is affine in `alpha`, so
+/// `alpha = min(1, 1/2 / -min_mu g(mu))` in closed form. Returns `(entries changed, P0 weight fraction)`.
+fn fix_legendre_nonnegative(tables: &mut [Vec<f64>], ng: usize) -> (usize, f64) {
+    const N_MU: usize = 401;
+    let l_max = tables.len().saturating_sub(1);
+    if l_max == 0 {
+        return (0, 0.0);
+    }
+    let mus: Vec<f64> = (0..N_MU)
+        .map(|k| -1.0 + 2.0 * usize_to_f64(k) / usize_to_f64(N_MU - 1))
+        .collect();
+    let mut p: Vec<Vec<f64>> = vec![vec![1.0; N_MU], mus.clone()];
+    for l in 2..=l_max {
+        let lf = usize_to_f64(l);
+        let next = mus
+            .iter()
+            .zip(&p[l - 1])
+            .zip(&p[l - 2])
+            .map(|((&mu, &p1), &p2)| ((2.0 * lf - 1.0) * mu * p1 - (lf - 1.0) * p2) / lf)
+            .collect();
+        p.push(next);
+    }
+    let (mut n_fixed, mut w_fixed, mut w_total) = (0_usize, 0.0_f64, 0.0_f64);
+    for idx in 0..ng * ng {
+        let a0 = tables[0][idx];
+        if a0 <= 0.0 {
+            if (1..=l_max).any(|l| tables[l][idx] != 0.0) {
+                n_fixed += 1;
+            }
+            for t in tables.iter_mut().skip(1) {
+                t[idx] = 0.0;
+            }
+            continue;
+        }
+        w_total += a0;
+        let w: Vec<f64> = (1..=l_max)
+            .map(|l| 0.5 * usize_to_f64(2 * l + 1) * tables[l][idx] / a0)
+            .collect();
+        let g_min = (0..N_MU)
+            .map(|k| {
+                w.iter()
+                    .zip(&p[1..])
+                    .map(|(wl, pl)| wl * pl[k])
+                    .sum::<f64>()
+            })
+            .fold(f64::INFINITY, f64::min);
+        if 0.5 + g_min < 0.0 {
+            let alpha = (0.5 / -g_min).min(1.0);
+            for t in tables.iter_mut().skip(1) {
+                t[idx] *= alpha;
+            }
+            n_fixed += 1;
+            w_fixed += a0;
+        }
+    }
+    (
+        n_fixed,
+        if w_total > 0.0 {
+            w_fixed / w_total
+        } else {
+            0.0
+        },
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "CE table assembly: geometry, data, bundle fallback and three independent diagnostic switches"
+)]
 fn build_ce_aniso_scatter(
     cell_regions: &[usize],
     xs_ce: &MacroXsField,
     ce: &BTreeMap<usize, RegionCeXs>,
     bundle_aniso: &SnAnisoScatter,
     l_max: usize,
+    legendre_fixup: bool,
+    aniso_part: AnisoPart,
+    p1_sig_t1: Option<&BTreeMap<usize, RegionSigT1>>,
 ) -> Result<SnAnisoScatter, String> {
     let ng = xs_ce.n_groups;
     let mut reg_map: BTreeMap<usize, Vec<Vec<f64>>> = BTreeMap::new();
@@ -799,6 +1156,35 @@ fn build_ce_aniso_scatter(
                 }
             }
             tables.push(tbl);
+        }
+        if aniso_part != AnisoPart::All {
+            for t in tables.iter_mut().skip(1) {
+                for dst in 0..ng {
+                    for src in 0..ng {
+                        if (dst == src) != (aniso_part == AnisoPart::Diag) {
+                            t[dst * ng + src] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        if legendre_fixup {
+            let (n_fixed, w_frac) = fix_legendre_nonnegative(&mut tables, ng);
+            println!(
+                "  [legendre-fixup] region {r}: {n_fixed} (g_in, g_out) entries scaled (P0 weight {w_frac:.2e})"
+            );
+        }
+        // Consistent-P1 current-weighted Sigma_t1: (Sigma_t0 - Sigma_t1) added to the within-group
+        // P1 entry turns the l = 1 removal Sigma_t0 - s1_gg into Sigma_t1 - s1_gg and leaves l != 1
+        // untouched (applied after any fixup: it is a removal term, not an angular distribution).
+        if let (Some(t1map), Some(rx), Some(p1)) = (p1_sig_t1, ce.get(&r), tables.get_mut(1))
+            && let Some(t1) = t1map.get(&r)
+        {
+            for g in 0..ng {
+                if let Some(q) = t1.usable(g).filter(|_| ce_group_ok(rx, g)) {
+                    p1[g * ng + g] += xs_ce.sig_t[c * ng + g] * (1.0 - q);
+                }
+            }
         }
         reg_map.insert(r, tables);
     }
@@ -889,6 +1275,37 @@ struct PowerMetrics {
     rms: f64,
     /// Maximum fissile assembly deviation `[%]`.
     max: f64,
+    /// `(mean, RMS, max)` `[%]` against the `C3`-folded `OpenMC` reference (each assembly's
+    /// `OpenMC` power averaged with its two 120-degree images), when the core map is `C3`-symmetric
+    /// and Atome's own powers are (so the folding only removes reference source tilt and noise).
+    c3: Option<(f64, f64, f64)>,
+    /// `OpenMC`'s own RMS deviation from its 120-degree orbit means `[%]` (source tilt indicator).
+    openmc_c3_asym_rms: f64,
+}
+
+/// Largest Atome `C3` asymmetry RMS `[%]` for which the model counts as `C3`-symmetric.
+const C3_ATOME_ASYM_MAX_PCT: f64 = 0.05;
+
+/// The two 120-degree images of every assembly when the core map is `C3`-symmetric (every
+/// image exists with the same zone), else `None`.
+fn c3_orbits(map: &CoreMap) -> Option<Vec<[usize; 2]>> {
+    let at: std::collections::HashMap<(i32, i32), usize> = map
+        .assemblies
+        .iter()
+        .enumerate()
+        .map(|(i, sa)| ((sa.q, sa.r), i))
+        .collect();
+    let image =
+        |q: i32, r: i32| hex_rotate120(q, r).and_then(|c| at.get(&c).copied().map(|i| (c, i)));
+    map.assemblies
+        .iter()
+        .map(|sa| {
+            let ((q1, r1), i1) = image(sa.q, sa.r)?;
+            let (_, i2) = image(q1, r1)?;
+            (map.assemblies[i1].zone == sa.zone && map.assemblies[i2].zone == sa.zone)
+                .then_some([i1, i2])
+        })
+        .collect()
 }
 
 fn power_metrics(
@@ -912,6 +1329,32 @@ fn power_metrics(
             n += 1;
         }
     }
+    let c3 = c3_orbits(map)
+        .filter(|_| cmp.atome_c3_asym_rms_pct <= C3_ATOME_ASYM_MAX_PCT)
+        .and_then(|orbits| {
+            let (mut s_abs, mut s_sq, mut mx, mut k) = (0.0_f64, 0.0_f64, 0.0_f64, 0_usize);
+            for (i, sa) in map.assemblies.iter().enumerate() {
+                let [i1, i2] = orbits[i];
+                let e = (cmp.openmc_norm[i] + cmp.openmc_norm[i1] + cmp.openmc_norm[i2]) / 3.0;
+                if !matches!(
+                    sa.zone,
+                    AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox
+                ) || e <= 0.0
+                    || !cmp.atome_norm[i].is_finite()
+                {
+                    continue;
+                }
+                let d = 100.0 * (cmp.atome_norm[i] - e) / e;
+                s_abs += d.abs();
+                s_sq += d * d;
+                mx = mx.max(d.abs());
+                k += 1;
+            }
+            (k > 0).then(|| {
+                let inv = 1.0 / usize_to_f64(k);
+                (s_abs * inv, (s_sq * inv).sqrt(), mx)
+            })
+        });
     Ok(PowerMetrics {
         mean: if n > 0 {
             sum / usize_to_f64(n)
@@ -920,6 +1363,8 @@ fn power_metrics(
         },
         rms: cmp.mox_rms_pct,
         max: cmp.mox_max_pct,
+        c3,
+        openmc_c3_asym_rms: cmp.openmc_c3_asym_rms_pct,
     })
 }
 
@@ -948,6 +1393,12 @@ pub(crate) struct PresetAccuracy {
     pub drho_solver_pcm: f64,
     pub power_bundle: (f64, f64, f64),
     pub power_ce: (f64, f64, f64),
+    /// Bundle power `(mean, RMS, max)` against the `C3`-folded reference (the gate basis when set).
+    pub power_bundle_c3: Option<(f64, f64, f64)>,
+    /// CE-data power `(mean, RMS, max)` against the `C3`-folded reference.
+    pub power_ce_c3: Option<(f64, f64, f64)>,
+    /// `OpenMC`'s own `C3` asymmetry RMS `[%]` (fission-source tilt of the reference).
+    pub openmc_c3_asym_rms_pct: f64,
     pub gate_k: bool,
     pub gate_power: bool,
     pub updates_bundle: usize,
@@ -964,13 +1415,19 @@ impl PresetAccuracy {
 #[derive(Clone, Debug)]
 pub(crate) struct AccuracySummary {
     pub presets: Vec<PresetAccuracy>,
+    /// Reactivity-effect comparisons (`--effects`), empty otherwise.
+    pub effects: Vec<EffectResult>,
+    pub errors: Vec<String>,
     pub wall_time_s: f64,
 }
 
 impl AccuracySummary {
-    /// Whether every preset passes every Feat 1 gate measured here.
+    /// Whether every preset ran without error and passed every Feat 1 gate measured here.
     pub(crate) fn passes(&self) -> bool {
-        !self.presets.is_empty() && self.presets.iter().all(PresetAccuracy::passes)
+        self.errors.is_empty()
+            && !self.presets.is_empty()
+            && self.presets.iter().all(PresetAccuracy::passes)
+            && self.effects.iter().all(|e| e.pass)
     }
 }
 
@@ -1058,7 +1515,20 @@ fn run_preset(
         load(ACC_TALLY_CHI)?,
     );
     let ce = condense_region_xs(&t_rates, &t_scat, &t_chi, ng, lut)?;
+    let sig_t1 = match opts.sig_t1 {
+        SigT1Mode::Flux => None,
+        SigT1Mode::Current | SigT1Mode::CurrentL1 => {
+            let t1 = current_weighted_sig_t1(&load(ACC_TALLY_CURRENT)?, ng, lut)?;
+            println!("{}", format_sig_t1_report(lut, &t1, &ce));
+            Some(t1)
+        }
+    };
     let xs_ce = substitute_ce_xs(&xs_bundle, &regs, &ce, XsClasses::ALL, None)?;
+    // Current-weighted `Sigma_t1` (extended transport correction) in the CE data of every solve.
+    let xs_ce = match &sig_t1 {
+        Some(t1) => apply_sig_t1_ce(&xs_ce, &regs, &ce, t1, opts.sig_t1 == SigT1Mode::CurrentL1),
+        None => xs_ce,
+    };
 
     let (run_b, run_c, phi0_c) = match opts.solver_kind {
         AccuracySolverKind::Nem => {
@@ -1077,9 +1547,41 @@ fn run_preset(
             let l_max = opts.sn_scatter.max_l();
             let aniso_bundle =
                 build_bundle_aniso_scatter(bundle, lut, &regs, &xs_bundle, opts.t_na_k, l_max)?;
-            let aniso_ce = build_ce_aniso_scatter(&regs, &xs_ce, &ce, &aniso_bundle, l_max)?;
+            let aniso_ce = build_ce_aniso_scatter(
+                &regs,
+                &xs_ce,
+                &ce,
+                &aniso_bundle,
+                l_max,
+                opts.legendre_fixup,
+                opts.aniso_part,
+                sig_t1
+                    .as_ref()
+                    .filter(|_| opts.sig_t1 == SigT1Mode::CurrentL1),
+            )?;
+            let xs_ce_part;
+            // `Sigma_tr` must follow the tables actually used (fixed-up or partial moments): otherwise
+            // `S_N`'s consistent-`Sigma_t1` term `Sigma_t - (Sigma_tr + s1_out)` silently re-adds the
+            // anisotropy the fixup / decomposition removed.
+            let xs_ce_sn = if l_max == 0
+                || (opts.aniso_part == AnisoPart::All && !opts.legendre_fixup && sig_t1.is_none())
+            {
+                &xs_ce
+            } else {
+                // `CurrentL1` carries `Sigma_t1` in the P1 tables, so `Sigma_tr` follows the tables
+                // with no extra `Sigma_t1` (the solver's extended correction is then zero).
+                xs_ce_part = with_consistent_sig_tr(
+                    &xs_ce,
+                    &aniso_ce,
+                    sig_t1
+                        .as_ref()
+                        .filter(|_| opts.sig_t1 == SigT1Mode::Current)
+                        .map(|t| (regs.as_slice(), t)),
+                );
+                &xs_ce_part
+            };
             let (rb, rc, pc) = if opts.ce_only {
-                let (rc, pc) = solve_sn_mode(&mesh, &xs_ce, Some(&aniso_ce), opts, n_hex, None)?;
+                let (rc, pc) = solve_sn_mode(&mesh, xs_ce_sn, Some(&aniso_ce), opts, n_hex, None)?;
                 println!("  [ce-only: bundle solve skipped]");
                 (
                     NemRun {
@@ -1097,7 +1599,7 @@ fn run_preset(
                     solve_sn_mode(&mesh, &xs_bundle, Some(&aniso_bundle), opts, n_hex, None)?;
                 let (rc, pc) = solve_sn_mode(
                     &mesh,
-                    &xs_ce,
+                    xs_ce_sn,
                     Some(&aniso_ce),
                     opts,
                     n_hex,
@@ -1274,6 +1776,22 @@ fn run_preset(
 
     // Exact telescoping attributions of the data error rho(k_bundle) -> rho(k_ce).
     if opts.attribution {
+        // With `--sig-t1 current*` the CE side of every step carries the current-weighted
+        // `Sigma_t1` of the regions substituted so far, so the steps telescope to the
+        // reported data error (`xs_ce` is the Sigma_t1-corrected field).
+        let with_t1 = |xs: MacroXsField, only: Option<&[usize]>| -> MacroXsField {
+            match &sig_t1 {
+                None => xs,
+                Some(t1) => {
+                    let sub: BTreeMap<usize, RegionSigT1> = t1
+                        .iter()
+                        .filter(|(r, _)| only.is_none_or(|o| o.contains(r)))
+                        .map(|(r, v)| (*r, v.clone()))
+                        .collect();
+                    apply_sig_t1_ce(&xs, &regs, &ce, &sub, opts.sig_t1 == SigT1Mode::CurrentL1)
+                }
+            }
+        };
         let mut steps: Vec<AttributionStep> = Vec::new();
         let class_seq: [(&str, XsClasses); 4] = [
             (
@@ -1304,6 +1822,11 @@ fn run_preset(
         let mut guess = run_b.flux.clone();
         for (label, cls) in class_seq {
             let xs_s = substitute_ce_xs(&xs_bundle, &regs, &ce, cls, None)?;
+            let xs_s = if cls.transport {
+                with_t1(xs_s, None)
+            } else {
+                xs_s
+            };
             let run = solve_nem(&mesh, &xs_s, opts.tol, n_hex, Some((&guess, k_prev)))?;
             steps.push(AttributionStep {
                 kind: "reaction",
@@ -1318,7 +1841,10 @@ fn run_preset(
         let mut done: Vec<usize> = Vec::new();
         for &r in ce.keys() {
             done.push(r);
-            let xs_s = substitute_ce_xs(&xs_bundle, &regs, &ce, XsClasses::ALL, Some(&done))?;
+            let xs_s = with_t1(
+                substitute_ce_xs(&xs_bundle, &regs, &ce, XsClasses::ALL, Some(&done))?,
+                Some(&done),
+            );
             let run = solve_nem(&mesh, &xs_s, opts.tol, n_hex, Some((&guess, k_prev)))?;
             let name = HOM_MATERIAL_REGIONS
                 .iter()
@@ -1348,9 +1874,11 @@ fn run_preset(
 
     let dk_total_pcm = (run_b.keff - sp_sa.k_combined) * 1.0e5;
     let gate_k = dk_total_pcm.abs() <= GATE_K_PCM;
-    let gate_power = p_b.mean <= GATE_POWER_MEAN_PCT
-        && p_b.rms <= GATE_POWER_RMS_PCT
-        && p_b.max <= GATE_POWER_MAX_PCT;
+    // The power gate uses the C3-folded reference when the core is C3-symmetric: folding cancels
+    // the reference's slowly converging azimuthal source modes (tilt) and does not touch the gates.
+    let (pm, pr, px) = p_b.c3.unwrap_or((p_b.mean, p_b.rms, p_b.max));
+    let gate_power =
+        pm <= GATE_POWER_MEAN_PCT && pr <= GATE_POWER_RMS_PCT && px <= GATE_POWER_MAX_PCT;
     Ok(PresetAccuracy {
         preset: preset.as_str().to_string(),
         k_openmc: sp_sa.k_combined,
@@ -1367,6 +1895,9 @@ fn run_preset(
         drho_solver_pcm: drho_pcm(sp_sa.k_combined, run_c.keff),
         power_bundle: (p_b.mean, p_b.rms, p_b.max),
         power_ce: (p_c.mean, p_c.rms, p_c.max),
+        power_bundle_c3: p_b.c3,
+        power_ce_c3: p_c.c3,
+        openmc_c3_asym_rms_pct: p_b.openmc_c3_asym_rms,
         gate_k,
         gate_power,
         updates_bundle: run_b.updates,
@@ -2370,6 +2901,364 @@ struct Rows {
     attribution: String,
 }
 
+/// One reactivity-effect comparison of [`run_effects`] (`CMP` deck, bundle cross sections).
+#[derive(Clone, Debug)]
+pub(crate) struct EffectResult {
+    /// `rod_21scp`, `na_void_core` or `doppler_kd`.
+    pub name: &'static str,
+    /// Atome value `[pcm]` (worth, or `K_D` for Doppler).
+    pub atome: f64,
+    /// Same value from NEM solves on each state's CE-condensed cross sections `[pcm]` (`None`
+    /// without the tallies): `ce_data - openmc` is the solver error, `atome - ce_data` the
+    /// data error.
+    pub ce_data: Option<f64>,
+    /// `OpenMC` CE value `[pcm]`.
+    pub openmc: f64,
+    /// 1-sigma of [`Self::openmc`] from the two statepoints `[pcm]`.
+    pub openmc_sigma: f64,
+    /// `atome - openmc` `[pcm]`.
+    pub abs_err: f64,
+    /// `atome / openmc - 1`.
+    pub rel_err: f64,
+    /// Every gate of this effect met.
+    pub pass: bool,
+    /// Reference noise small enough to decide the gate (`sigma <= gate / 4`).
+    pub reference_ok: bool,
+}
+
+/// `xs` with every region's data replaced by the CE-condensed cross sections of the newest
+/// statepoint in `<openmc_dir>/<sub>` (plus the current-weighted `Sigma_t1` under
+/// `--sig-t1 current*`), as [`run_preset`] builds them for its solver-error split. `None` if the
+/// state has no statepoint.
+///
+/// # Errors
+/// Returns `Err` if a tally is missing or unreadable, or the condensation fails.
+fn ce_state_xs(
+    opts: &AccuracyPassOpts,
+    sub: &str,
+    xs: &MacroXsField,
+    regs: &[usize],
+    ng: usize,
+    lut: SpxRegionIndices,
+) -> Result<Option<MacroXsField>, String> {
+    let dir = opts.openmc_dir.join(sub);
+    let Some(sp) = resolve_preset_statepoint(Some(&dir), SpxCorePreset::Cmp, true) else {
+        return Ok(None);
+    };
+    let load = |id: u32| -> Result<OpenMcTally, String> {
+        load_openmc_tally(&sp, id)
+            .map_err(|e| format!("load tally {id} of '{}': {e:?}", sp.display()))?
+            .2
+            .ok_or_else(|| format!("'{}' has no tally {id}", sp.display()))
+    };
+    let ce = condense_region_xs(
+        &load(ACC_TALLY_RATES)?,
+        &load(ACC_TALLY_NUSCATTER)?,
+        &load(ACC_TALLY_CHI)?,
+        ng,
+        lut,
+    )?;
+    let xs_ce = substitute_ce_xs(xs, regs, &ce, XsClasses::ALL, None)?;
+    Ok(Some(match opts.sig_t1 {
+        SigT1Mode::Flux => xs_ce,
+        SigT1Mode::Current | SigT1Mode::CurrentL1 => {
+            let t1 = current_weighted_sig_t1(&load(ACC_TALLY_CURRENT)?, ng, lut)?;
+            apply_sig_t1_ce(&xs_ce, regs, &ce, &t1, opts.sig_t1 == SigT1Mode::CurrentL1)
+        }
+    }))
+}
+
+/// `OpenMC` k and 1-sigma of the newest statepoint in `<openmc_dir>/<sub>` (`None` if absent).
+fn effect_reference(opts: &AccuracyPassOpts, sub: &str) -> Result<Option<(f64, f64)>, String> {
+    let dir = opts.openmc_dir.join(sub);
+    let Some(sp) = resolve_preset_statepoint(Some(&dir), SpxCorePreset::Cmp, true) else {
+        return Ok(None);
+    };
+    check_deck_mode(&sp)?;
+    let (k, s, _) =
+        load_openmc_tally(&sp, 1).map_err(|e| format!("load '{}': {e:?}", sp.display()))?;
+    Ok(Some((k, s * 1.0e5)))
+}
+
+/// Reactivity worth `rho(k_to) - rho(k_from)` `[pcm]` and its 1-sigma from the k sigmas `[pcm]`.
+fn worth_and_sigma((k1, s1): (f64, f64), (k2, s2): (f64, f64)) -> (f64, f64) {
+    (drho_pcm(k1, k2), (s1 / (k1 * k1)).hypot(s2 / (k2 * k2)))
+}
+
+/// Compares Atome's `CMP` reactivity effects (Trigonal-Z NEM, bundle cross sections, the M10
+/// model) with `OpenMC` CE statepoints, one sub-directory of `--openmc-dir` per state:
+///
+/// - **rod worth**: `cmp` (all rods out) -> `cmp_ari` (`emit-openmc-core --scp-ins 1`, the 21
+///   `SCP`), gate `|rel| <= 1.8 %`;
+/// - **sodium void**: `cmp` -> `cmp_void` (`--na-void core`: no sodium in the MOX active core,
+///   Atome `rho_na = 0` in the `ic_mox` / `oc_mox` columns), gates `|abs| <= 47 pcm` and
+///   `|rel| <= 2.6 %`;
+/// - **Doppler**: `cmp_dop600` -> `cmp_dop2500` (`--t-fuel`), `K_D = drho / ln(2500 / 600)`,
+///   gate `|rel| <= 3 %`. The `hom` deck heats whole fuel-zone mixtures (structure and sodium
+///   included, sodium density kept at `--t-na`), so Atome heats `t_na` in the `ic_mox` /
+///   `oc_mox` / blanket columns too: both codes then broaden the same nuclides.
+///
+/// Missing statepoints are reported as failed effects. Writes `effects.csv`.
+///
+/// # Errors
+/// Returns `Err` if the mesh, cross sections, a solve or a present statepoint fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "five core states solved and three effects compared in one flat sequence"
+)]
+fn run_effects(
+    out_dir: &Path,
+    bundle: &NuclearDataBundle,
+    lut: SpxRegionIndices,
+    opts: &AccuracyPassOpts,
+) -> Result<Vec<EffectResult>, String> {
+    let map = load_spx_core_map_for_preset(Some(SpxCorePreset::Cmp))?.map;
+    let n_hex = map.assemblies.len();
+    let ng = bundle.manifest().num_groups;
+    let nz_segs = atome_kernel::axial::axial_zone_layers(opts.nz)
+        .ok_or_else(|| format!("invalid nz {}", opts.nz))?;
+    let (mesh, ax_kinds, _) =
+        build_spx_hex_z_mesh(&map, opts.subdivision, nz_segs, ng, lut, (0.0, 0.0, 0.0))?;
+    let regs_aro = spx_regions_3d(&map, &mesh, &ax_kinds, lut, (0.0, 0.0, 0.0))?;
+    let regs_ari = spx_regions_3d(&map, &mesh, &ax_kinds, lut, (1.0, 1.0, 0.0))?;
+    let pattern = MeshSparsityPattern::build(&mesh).map_err(|e| format!("pattern: {e:?}"))?;
+    let neut = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
+    let tol = opts.tol.eigen_tol();
+    let ctx = SpxSolveCtx {
+        bundle,
+        lut,
+        mesh: &mesh,
+        pattern: &pattern,
+        neut: &neut,
+        tol: &tol,
+        cmfd: None,
+    };
+    let nz = mesh.nz();
+    let cph = mesh.base_2d().cells_per_hex();
+    let n_cols = n_hex * nz;
+    // Region of every column (index `sa * nz + iz`), as `pack_spx_macro_xs_opts` resolves it.
+    let col_reg = (0..n_cols)
+        .map(|idx| prism_cell_index(idx % nz, idx / nz, 0, n_hex, cph).map(|c| regs_aro[c]))
+        .collect::<Option<Vec<usize>>>()
+        .ok_or_else(|| "prism cell overflow".to_string())?;
+    let is_mox = |r: usize| r == lut.ic_mox || r == lut.oc_mox;
+    let is_fuel_zone = |r: usize| is_mox(r) || r == lut.rad_blanket || r == lut.ax_blanket;
+    let rho_na = SodiumFinkLeibowitz
+        .density(Kelvin::new(opts.t_na_k), Pascal::new(2.0e5))
+        .map_err(|e| format!("Na density: {e:?}"))?;
+    let t_fuel = vec![opts.t_fuel_k; n_cols];
+    let t_na = vec![opts.t_na_k; n_cols];
+    let rho = vec![rho_na; n_cols];
+    let rho_void: Vec<f64> = col_reg
+        .iter()
+        .map(|&r| if is_mox(r) { 0.0 } else { rho_na })
+        .collect();
+    let t_na_fuel_zone = |t: f64| -> Vec<f64> {
+        col_reg
+            .iter()
+            .map(|&r| if is_fuel_zone(r) { t } else { opts.t_na_k })
+            .collect()
+    };
+    // Bundle solve of one state and, when `<openmc_dir>/<sub>` holds a statepoint, the same NEM
+    // solve on that state's CE-condensed cross sections. The CE-data k splits the state's k
+    // error (and every worth error) into a data part (bundle vs CE data) and a solver part (CE
+    // data vs `OpenMC`), as `run_preset` does for the all-rods-out core.
+    let solve = |label: &str,
+                 sub: &str,
+                 regs: &[usize],
+                 te: &[f64],
+                 tn: &[f64],
+                 rh: &[f64],
+                 guess: Option<(&FluxVec, f64)>|
+     -> Result<(NemRun, Option<f64>), String> {
+        let xs = pack_spx_macro_xs_opts(&ctx, regs, te, tn, rh, true)?;
+        let run = solve_nem(&mesh, &xs, opts.tol, n_hex, guess)?;
+        let k_ce = match ce_state_xs(opts, sub, &xs, regs, ng, lut)? {
+            Some(xs_ce) => {
+                let own = Some((&run.flux, run.keff));
+                Some(solve_nem(&mesh, &xs_ce, opts.tol, n_hex, own)?.keff)
+            }
+            None => None,
+        };
+        match (k_ce, effect_reference(opts, sub)?) {
+            (Some(kc), Some((ko, _))) => println!(
+                "  [effects] Atome {label}: k = {:.6} | CE-data k = {kc:.6} | dk {:+.1} pcm = data {:+.1} + solver {:+.1}",
+                run.keff,
+                drho_pcm(ko, run.keff),
+                drho_pcm(kc, run.keff),
+                drho_pcm(ko, kc)
+            ),
+            _ => println!("  [effects] Atome {label}: k = {:.6}", run.keff),
+        }
+        Ok((run, k_ce))
+    };
+    // Worth between two CE-data solves, when both states have one.
+    let ce_worth = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(ka, kb)| drho_pcm(ka, kb));
+
+    let (aro, aro_ce) = solve(
+        "ARO",
+        SpxCorePreset::Cmp.as_str(),
+        &regs_aro,
+        &t_fuel,
+        &t_na,
+        &rho,
+        None,
+    )?;
+    let guess = Some((&aro.flux, aro.keff));
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+    let r_aro = effect_reference(opts, SpxCorePreset::Cmp.as_str())?;
+
+    // Rod worth (21 SCP fully inserted).
+    match (r_aro, effect_reference(opts, "cmp_ari")?) {
+        (Some(e0), Some(e1)) => {
+            let (ari, ari_ce) = solve("ARI", "cmp_ari", &regs_ari, &t_fuel, &t_na, &rho, guess)?;
+            let wa = drho_pcm(aro.keff, ari.keff);
+            let (wo, so) = worth_and_sigma(e0, e1);
+            let rel = wa / wo - 1.0;
+            out.push(EffectResult {
+                name: "rod_21scp",
+                atome: wa,
+                ce_data: ce_worth(aro_ce, ari_ce),
+                openmc: wo,
+                openmc_sigma: so,
+                abs_err: wa - wo,
+                rel_err: rel,
+                pass: rel.abs() <= GATE_ROD_REL,
+                reference_ok: so <= 0.25 * GATE_ROD_REL * wo.abs(),
+            });
+        }
+        _ => missing.push("rod_21scp (cmp, cmp_ari)"),
+    }
+
+    // Sodium void of the MOX active core.
+    match (r_aro, effect_reference(opts, "cmp_void")?) {
+        (Some(e0), Some(e1)) => {
+            let (void, void_ce) = solve(
+                "void", "cmp_void", &regs_aro, &t_fuel, &t_na, &rho_void, guess,
+            )?;
+            let wa = drho_pcm(aro.keff, void.keff);
+            let (wo, so) = worth_and_sigma(e0, e1);
+            let rel = wa / wo - 1.0;
+            let gate_abs = GATE_VOID_PCM.min(GATE_VOID_REL * wo.abs());
+            out.push(EffectResult {
+                name: "na_void_core",
+                atome: wa,
+                ce_data: ce_worth(aro_ce, void_ce),
+                openmc: wo,
+                openmc_sigma: so,
+                abs_err: wa - wo,
+                rel_err: rel,
+                pass: (wa - wo).abs() <= GATE_VOID_PCM && rel.abs() <= GATE_VOID_REL,
+                reference_ok: so <= 0.25 * gate_abs,
+            });
+        }
+        _ => missing.push("na_void_core (cmp, cmp_void)"),
+    }
+
+    // Doppler constant over the 600 -> 2500 K fuel swing.
+    match (
+        effect_reference(opts, "cmp_dop600")?,
+        effect_reference(opts, "cmp_dop2500")?,
+    ) {
+        (Some(e0), Some(e1)) => {
+            let (t_lo, t_hi) = DOPPLER_T_K;
+            let ln_t = (t_hi / t_lo).ln();
+            let (lo, lo_ce) = solve(
+                "Doppler 600 K",
+                "cmp_dop600",
+                &regs_aro,
+                &vec![t_lo; n_cols],
+                &t_na_fuel_zone(t_lo),
+                &rho,
+                guess,
+            )?;
+            let (hi, hi_ce) = solve(
+                "Doppler 2500 K",
+                "cmp_dop2500",
+                &regs_aro,
+                &vec![t_hi; n_cols],
+                &t_na_fuel_zone(t_hi),
+                &rho,
+                Some((&lo.flux, lo.keff)),
+            )?;
+            let kd_a = drho_pcm(lo.keff, hi.keff) / ln_t;
+            let (wo, so) = worth_and_sigma(e0, e1);
+            let (kd_o, kd_s) = (wo / ln_t, so / ln_t);
+            let rel = kd_a / kd_o - 1.0;
+            out.push(EffectResult {
+                name: "doppler_kd",
+                atome: kd_a,
+                ce_data: ce_worth(lo_ce, hi_ce).map(|w| w / ln_t),
+                openmc: kd_o,
+                openmc_sigma: kd_s,
+                abs_err: kd_a - kd_o,
+                rel_err: rel,
+                pass: rel.abs() <= GATE_KD_REL,
+                reference_ok: kd_s <= 0.25 * GATE_KD_REL * kd_o.abs(),
+            });
+        }
+        _ => missing.push("doppler_kd (cmp_dop600, cmp_dop2500)"),
+    }
+
+    let mut csv = String::from(
+        "effect,atome_pcm,openmc_pcm,openmc_sigma_pcm,abs_err_pcm,rel_err_pct,pass,reference_ok,\
+         ce_data_pcm,solver_err_pcm,data_err_pcm\n",
+    );
+    println!("\n=== CMP reactivity effects: Atome NEM (bundle) vs OpenMC CE ===");
+    for e in &out {
+        let split = e.ce_data.map_or_else(
+            || ",,".to_string(),
+            |c| format!("{c:.3},{:.3},{:.3}", c - e.openmc, e.atome - c),
+        );
+        let _ = writeln!(
+            csv,
+            "{},{:.3},{:.3},{:.3},{:.3},{:.4},{},{},{split}",
+            e.name,
+            e.atome,
+            e.openmc,
+            e.openmc_sigma,
+            e.abs_err,
+            100.0 * e.rel_err,
+            e.pass,
+            e.reference_ok
+        );
+        println!(
+            "  {:13} Atome {:+10.1} | OpenMC {:+10.1} +/- {:5.1} pcm | err {:+7.1} pcm ({:+.2} %) -> {}{}",
+            e.name,
+            e.atome,
+            e.openmc,
+            e.openmc_sigma,
+            e.abs_err,
+            100.0 * e.rel_err,
+            verdict(e.pass),
+            if e.reference_ok {
+                ""
+            } else {
+                "  [reference too noisy to decide the gate]"
+            }
+        );
+        if let Some(c) = e.ce_data {
+            println!(
+                "  {:13} CE data {:+8.1} pcm -> solver err {:+7.1} pcm ({:+.2} %), data err {:+7.1} pcm",
+                "",
+                c,
+                c - e.openmc,
+                100.0 * (c / e.openmc - 1.0),
+                e.atome - c
+            );
+        }
+    }
+    for m in &missing {
+        println!("  {m}: no OpenMC statepoint, effect not evaluated");
+    }
+    fs::write(out_dir.join("effects.csv"), csv).map_err(|e| format!("write effects.csv: {e}"))?;
+    if !missing.is_empty() {
+        return Err(format!("missing reference states: {}", missing.join("; ")));
+    }
+    Ok(out)
+}
+
 /// Runs the accuracy pass over `opts.presets` and writes `accuracy_summary.csv`,
 /// `accuracy_report.txt`, `xs_diff_1g.csv`, `xs_diff_groups.csv`, `attribution.csv` and the
 /// per-preset power maps under `out_dir`.
@@ -2395,22 +3284,43 @@ pub(crate) fn run_accuracy_pass(
         ),
         attribution: String::from("preset,kind,step,drho_pcm\n"),
     };
+    let mut failed_steps: Vec<String> = Vec::new();
     let mut presets = Vec::with_capacity(opts.presets.len());
     for &preset in &opts.presets {
-        let sp =
-            resolve_preset_statepoint(Some(&opts.openmc_dir), preset, single).ok_or_else(|| {
-                format!(
-                    "no statepoint for preset '{}' under '{}'",
-                    preset.as_str(),
-                    opts.openmc_dir.display()
-                )
-            })?;
-        presets.push(run_preset(
-            out_dir, preset, &bundle, lut, opts, &sp, &mut rows,
-        )?);
+        let Some(sp) = resolve_preset_statepoint(Some(&opts.openmc_dir), preset, single) else {
+            let msg = format!(
+                "no statepoint for preset '{}' under '{}'",
+                preset.as_str(),
+                opts.openmc_dir.display()
+            );
+            eprintln!("accuracy-pass [{}] FAIL (error): {msg}", preset.as_str());
+            failed_steps.push(format!("{}: {msg}", preset.as_str()));
+            continue;
+        };
+        match run_preset(out_dir, preset, &bundle, lut, opts, &sp, &mut rows) {
+            Ok(p) => presets.push(p),
+            Err(msg) => {
+                eprintln!("accuracy-pass [{}] FAIL (error): {msg}", preset.as_str());
+                failed_steps.push(format!("{}: {msg}", preset.as_str()));
+            }
+        }
     }
+    let effects = if opts.effects {
+        match run_effects(out_dir, &bundle, lut, opts) {
+            Ok(e) => e,
+            Err(msg) => {
+                eprintln!("accuracy-pass [effects] FAIL (error): {msg}");
+                failed_steps.push(format!("effects: {msg}"));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let summary = AccuracySummary {
         presets,
+        effects,
+        errors: failed_steps,
         wall_time_s: t0.elapsed().as_secs_f64(),
     };
     write_outputs(
@@ -2435,7 +3345,7 @@ fn write_outputs(
     rows: &Rows,
 ) -> Result<(), String> {
     let mut csv = String::from(
-        "preset,k_openmc,sigma_k_pcm,n_active,openmc_power_rel_std_max_pct,reference_ok,k_bundle,k_ce,dk_total_pcm,drho_total_pcm,drho_data_pcm,drho_solver_pcm,power_mean_pct,power_rms_pct,power_max_pct,ce_power_mean_pct,ce_power_rms_pct,ce_power_max_pct,gate_k,gate_power,nem_updates,nem_secs\n",
+        "preset,k_openmc,sigma_k_pcm,n_active,openmc_power_rel_std_max_pct,reference_ok,k_bundle,k_ce,dk_total_pcm,drho_total_pcm,drho_data_pcm,drho_solver_pcm,power_mean_pct,power_rms_pct,power_max_pct,ce_power_mean_pct,ce_power_rms_pct,ce_power_max_pct,gate_k,gate_power,nem_updates,nem_secs,c3_power_mean_pct,c3_power_rms_pct,c3_power_max_pct,openmc_c3_asym_rms_pct\n",
     );
     let mut rep = format!(
         "ATOME M10 Feat 1 accuracy pass: Trigonal-Z NEM vs OpenMC CE (hom decks)\n\
@@ -2443,6 +3353,7 @@ fn write_outputs(
          Library : {library_id}\n\
          Mesh    : {:?} x {} planes | NEM tier {} (k <= {:e}, D_hat <= {:e})\n\
          Gates   : |dk| <= {GATE_K_PCM} pcm; fissile assembly power mean <= {GATE_POWER_MEAN_PCT}%, RMS <= {GATE_POWER_RMS_PCT}%, max <= {GATE_POWER_MAX_PCT}%\n\
+         \x20         power against the C3-folded OpenMC reference when the core map and Atome's powers are C3-symmetric\n\
          Reference spec: sigma_k <= {REF_MAX_SIGMA_K_PCM} pcm and >= {REF_MIN_ACTIVE_BATCHES} active batches\n\
          Data error   = rho(k_bundle) - rho(k_ce): bundle 33G cross sections vs OpenMC-condensed ones\n\
          Solver error = rho(k_ce) - rho(k_openmc): SP3 NEM with OpenMC's own 33G cross sections\n\n",
@@ -2455,7 +3366,7 @@ fn write_outputs(
     for p in &s.presets {
         let _ = writeln!(
             csv,
-            "{},{:.8},{:.2},{},{:.3},{},{:.8},{:.8},{:.2},{:.2},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{:.2}",
+            "{},{:.8},{:.2},{},{:.3},{},{:.8},{:.8},{:.2},{:.2},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{:.2},{:.4},{:.4},{:.4},{:.4}",
             p.preset,
             p.k_openmc,
             p.sigma_k_pcm,
@@ -2477,14 +3388,18 @@ fn write_outputs(
             p.gate_k,
             p.gate_power,
             p.updates_bundle,
-            p.secs_bundle
+            p.secs_bundle,
+            p.power_bundle_c3.map_or(f64::NAN, |c| c.0),
+            p.power_bundle_c3.map_or(f64::NAN, |c| c.1),
+            p.power_bundle_c3.map_or(f64::NAN, |c| c.2),
+            p.openmc_c3_asym_rms_pct
         );
         let _ = write!(
             rep,
             "[{}] reference k={:.6} +/- {:.1} pcm ({} active, max MOX power sigma {:.2}%){}\n\
              \x20 Atome bundle XS : k={:.6} dk={:+.1} pcm  power mean/RMS/max {:.2}/{:.2}/{:.2}%  -> k {} | power {}\n\
              \x20 Atome CE XS     : k={:.6}               power mean/RMS/max {:.2}/{:.2}/{:.2}%\n\
-             \x20 drho total {:+.1} pcm = data {:+.1} + solver {:+.1}\n",
+             \x20 drho total {:+.1} pcm = data {:+.1} + solver {:+.1}\n{}",
             p.preset,
             p.k_openmc,
             p.sigma_k_pcm,
@@ -2508,8 +3423,18 @@ fn write_outputs(
             p.power_ce.2,
             p.drho_total_pcm,
             p.drho_data_pcm,
-            p.drho_solver_pcm
+            p.drho_solver_pcm,
+            match (p.power_bundle_c3, p.power_ce_c3) {
+                (Some(b), Some(c)) => format!(
+                    "  C3-folded power (gate basis): bundle {:.2}/{:.2}/{:.2}% | CE XS {:.2}/{:.2}/{:.2}% | OpenMC C3 tilt RMS {:.2}%\n",
+                    b.0, b.1, b.2, c.0, c.1, c.2, p.openmc_c3_asym_rms_pct
+                ),
+                _ => String::from("  (core not C3-symmetric: power gate on raw values)\n"),
+            }
         );
+    }
+    for err in &s.errors {
+        let _ = writeln!(rep, "[ERROR] {err}");
     }
     let _ = writeln!(
         rep,
@@ -2529,8 +3454,12 @@ fn write_outputs(
     Ok(())
 }
 
-const ACCURACY_USAGE: &str = "usage: atome-cli accuracy-pass <out_dir> --openmc-dir <dir> [--presets cmp,c1d,nominal|all] [--bundle <dir>] [--t-fuel <K>] [--t-na <K>] [--subdivision hex1|tri1|tri2] [--nz N] [--tol precision|basic] [--no-attribution] [--solver-diag] [--ce-only] [--solver nem|sn] [--sn-quad s4|s6|s8|cl2x12|cl3x12|cl4x12] [--sn-scatter p0|p1|p3]";
+const ACCURACY_USAGE: &str = "usage: atome-cli accuracy-pass <out_dir> --openmc-dir <dir> [--presets cmp,c1d,nominal|all] [--bundle <dir>] [--t-fuel <K>] [--t-na <K>] [--subdivision hex1|tri1|tri2] [--nz N] [--tol precision|basic] [--no-attribution] [--solver-diag] [--ce-only] [--solver nem|sn] [--sn-quad s4|s6|s8|cl2x12|cl3x12|cl4x12] [--sn-scatter p0|p1|p3] [--legendre-fixup] [--aniso-part all|diag|offdiag] [--sig-t1 flux|current|current-l1] [--effects]";
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "flat CLI flag match, one arm per accuracy-pass option"
+)]
 fn parse_accuracy_args(args: &[String]) -> Result<(PathBuf, AccuracyPassOpts), String> {
     let out = PathBuf::from(args.get(2).ok_or(ACCURACY_USAGE)?);
     let mut o = AccuracyPassOpts::default();
@@ -2592,6 +3521,40 @@ fn parse_accuracy_args(args: &[String]) -> Result<(PathBuf, AccuracyPassOpts), S
                 o.ce_only = true;
                 i += 1;
                 continue;
+            }
+            "--legendre-fixup" => {
+                o.legendre_fixup = true;
+                i += 1;
+                continue;
+            }
+            "--effects" => {
+                o.effects = true;
+                i += 1;
+                continue;
+            }
+            "--sig-t1" => {
+                o.sig_t1 = match val(i, "--sig-t1")?.as_str() {
+                    "flux" => SigT1Mode::Flux,
+                    "current" => SigT1Mode::Current,
+                    "current-l1" => SigT1Mode::CurrentL1,
+                    other => {
+                        return Err(format!(
+                            "unknown --sig-t1 '{other}' (flux | current | current-l1)"
+                        ));
+                    }
+                };
+            }
+            "--aniso-part" => {
+                o.aniso_part = match val(i, "--aniso-part")?.as_str() {
+                    "all" => AnisoPart::All,
+                    "diag" => AnisoPart::Diag,
+                    "offdiag" => AnisoPart::OffDiag,
+                    other => {
+                        return Err(format!(
+                            "unknown --aniso-part '{other}' (all | diag | offdiag)"
+                        ));
+                    }
+                };
             }
             "--solver" => {
                 o.solver_kind = match val(i, "--solver")?.as_str() {
@@ -2667,7 +3630,7 @@ pub(crate) fn dispatch_accuracy_pass(args: &[String]) -> ExitCode {
         Ok(s) => {
             for p in &s.presets {
                 println!(
-                    "accuracy-pass [{}] {}: OpenMC k={:.6}+/-{:.1}pcm | Atome k={:.6} dk={:+.1}pcm (data {:+.1}, solver {:+.1}) | power mean/RMS/max {:.2}/{:.2}/{:.2}%{}",
+                    "accuracy-pass [{}] {}: OpenMC k={:.6}+/-{:.1}pcm | Atome k={:.6} dk={:+.1}pcm (data {:+.1}, solver {:+.1}) | power mean/RMS/max {:.2}/{:.2}/{:.2}%{}{}",
                     p.preset,
                     verdict(p.passes()),
                     p.k_openmc,
@@ -2679,6 +3642,10 @@ pub(crate) fn dispatch_accuracy_pass(args: &[String]) -> ExitCode {
                     p.power_bundle.0,
                     p.power_bundle.1,
                     p.power_bundle.2,
+                    p.power_bundle_c3.map_or(String::new(), |c| format!(
+                        " (C3-folded {:.2}/{:.2}/{:.2}%)",
+                        c.0, c.1, c.2
+                    )),
                     if p.reference_ok {
                         ""
                     } else {
@@ -2686,12 +3653,17 @@ pub(crate) fn dispatch_accuracy_pass(args: &[String]) -> ExitCode {
                     }
                 );
             }
+            for err in &s.errors {
+                eprintln!("accuracy-pass ERROR: {err}");
+            }
             println!(
                 "accuracy-pass report -> {}",
                 out.join("accuracy_report.txt").display()
             );
             if s.passes() {
                 ExitCode::SUCCESS
+            } else if !s.errors.is_empty() {
+                ExitCode::from(1)
             } else {
                 ExitCode::from(3)
             }
@@ -2707,6 +3679,126 @@ pub(crate) fn dispatch_accuracy_pass(args: &[String]) -> ExitCode {
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legendre_fixup_caps_p1_and_keeps_positive_series() {
+        // ng = 2, P1 only: [l][dst * ng + src]. Entry (0,0): mild (c1 = 0.2), entry (1,0):
+        // forward-peaked (c1 = 0.6 > 1/3), entry (0,1): a0 = 0 with a stray P1 moment.
+        let mut t = vec![vec![1.0, 0.0, 2.0, 0.5], vec![0.2, 0.1, 1.2, 0.05]];
+        let (n, w) = fix_legendre_nonnegative(&mut t, 2);
+        assert_eq!(n, 2);
+        assert!((t[1][0] - 0.2).abs() < 1e-15, "mild entry untouched");
+        assert!(
+            (t[1][2] / 2.0 - 1.0 / 3.0).abs() < 1e-12,
+            "P1 capped at a1/a0 = 1/3"
+        );
+        assert!(t[1][1].abs() < 1e-300, "a0 = 0 entry loses its P1 moment");
+        assert!((t[1][3] - 0.05).abs() < 1e-15);
+        assert!((w - 2.0 / 3.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn current_weighted_sig_t1_recovers_ratio_of_sums_and_skips_current_nulls() {
+        // 2 mesh bins, 2 groups; only material 0 (ic_mox) carries flux. Energy bin e -> Atome
+        // group 1 - e. True Sigma_t1 = 0.8 / 0.6 (groups 0 / 1), Sigma_t0 = 1.0 / 0.7.
+        let ng = 2;
+        let n_mat = HOM_MATERIAL_REGIONS.len();
+        let n_mesh = 2;
+        let t1_true = [0.8, 0.6];
+        let t0_true = [1.0, 0.7];
+        // J per (mesh bin, Y_1m), same in both groups: opposite signs across bins; (bin 1, m = 3)
+        // is an unresolved current null (|J_tot| = 0.02 < 3 sigma_tot), skipped.
+        let j = |cell: usize, sh: usize| match (cell, sh) {
+            (0, 1) => 2.0,
+            (0, 2) => -1.0,
+            (0, 3) => 0.5,
+            (1, 1) => -3.0,
+            (1, 2) => 1.5,
+            _ => 0.01,
+        };
+        let n_bins = n_mat * n_mesh * ng * ACC_SH_BINS;
+        let mut cur = tally(n_bins, 2, |b, sc| {
+            let sh = b % ACC_SH_BINS;
+            let e = (b / ACC_SH_BINS) % ng;
+            let cell = (b / (ACC_SH_BINS * ng)) % n_mesh;
+            let m = b / (ACC_SH_BINS * ng * n_mesh);
+            if m != 0 {
+                return 0.0;
+            }
+            let g = ng - 1 - e;
+            let (flux, sig) = if sh == 0 {
+                (10.0, t0_true[g])
+            } else if (cell, sh) == (1, 3) {
+                // Current null: wrong ratio, must be skipped by the 3-sigma cut on J_tot.
+                (j(cell, sh), 5.0)
+            } else {
+                (j(cell, sh), t1_true[g])
+            };
+            if sc == 0 { flux } else { flux * sig }
+        });
+        for b in 0..n_bins {
+            if b % ACC_SH_BINS == 3 && (b / (ACC_SH_BINS * ng)) % n_mesh == 1 {
+                cur.stds[b * 2] = 0.1; // |J| = 0.01 < 3 sigma
+            }
+        }
+        let out = current_weighted_sig_t1(&cur, ng, lut()).unwrap();
+        let ic = &out[&0];
+        for (g, &t1) in t1_true.iter().enumerate() {
+            assert!((ic.sig_t1[g] - t1).abs() < 1e-12, "g{g}: {}", ic.sig_t1[g]);
+            assert!((ic.coherence[g] - 1.0).abs() < 1e-12);
+            assert!((ic.usable(g).unwrap() - t1 / ic.sig_t0[g]).abs() < 1e-12);
+        }
+        // Y00: flux 10 per mesh bin, total 10 * Sigma_t0 -> ratio Sigma_t0.
+        assert!((ic.sig_t0[0] - 1.0).abs() < 1e-12 && (ic.sig_t0[1] - 0.7).abs() < 1e-12);
+        // A region with no flux has no usable group.
+        assert!(out[&1].usable(0).is_none());
+        // Wrong bin count is rejected.
+        assert!(current_weighted_sig_t1(&tally(n_bins + 1, 2, |_, _| 0.0), ng, lut()).is_err());
+    }
+
+    #[test]
+    fn c3_folded_power_cancels_a_reference_tilt_on_the_cmp_map() {
+        let map = load_spx_core_map_for_preset(Some(SpxCorePreset::Cmp))
+            .unwrap()
+            .map;
+        let orbits = c3_orbits(&map).expect("CMP core map is C3-symmetric");
+        let is_mox =
+            |z: AssemblyZone| matches!(z, AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox);
+        let atome: Vec<f64> = map
+            .assemblies
+            .iter()
+            .map(|sa| if is_mox(sa.zone) { 1.0 } else { 0.0 })
+            .collect();
+        // Reference tilt with zero sum over every 120-degree orbit: folding must remove it.
+        let w = |i: usize| usize_to_f64(i % 7);
+        let openmc: Vec<f64> = (0..map.assemblies.len())
+            .map(|i| {
+                let [i1, i2] = orbits[i];
+                atome[i] * (1.0 + 0.01 * (w(i) - (w(i) + w(i1) + w(i2)) / 3.0))
+            })
+            .collect();
+        let dir = std::env::temp_dir().join("atome_acc_c3_fold_test");
+        let pm = power_metrics(&dir, SpxCorePreset::Cmp, &map, &atome, &openmc).unwrap();
+        let (mean, rms, max) = pm.c3.expect("folded metrics on a symmetric core");
+        assert!(pm.max > 1.0, "raw comparison sees the tilt: {}", pm.max);
+        assert!(
+            mean < 1e-9 && rms < 1e-9 && max < 1e-9,
+            "{mean} {rms} {max}"
+        );
+        assert!(pm.openmc_c3_asym_rms > 0.5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worth_and_sigma_is_reactivity_difference_with_quadrature_sigma() {
+        // ARO 1.04 +/- 10 pcm -> ARI 0.96 +/- 20 pcm.
+        let (w, s) = worth_and_sigma((1.04, 10.0), (0.96, 20.0));
+        let expected_w = (1.0 / 1.04 - 1.0 / 0.96) * 1.0e5;
+        assert!((w - expected_w).abs() < 1e-9 && w < 0.0, "{w}");
+        let expected_s = (10.0 / (1.04_f64 * 1.04)).hypot(20.0 / (0.96_f64 * 0.96));
+        assert!((s - expected_s).abs() < 1e-12, "{s}");
+        assert!(GATE_ROD_REL > 0.0 && GATE_VOID_PCM > 0.0 && DOPPLER_T_K.1 > DOPPLER_T_K.0);
+    }
 
     fn lut() -> SpxRegionIndices {
         SpxRegionIndices {

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use atome_data::{AssemblyZone, ControlRodBank, CoreMap, Kelvin, Pascal, SpxCorePreset};
+use atome_kernel::cast::usize_to_f64;
 use atome_mesh::SpxRegionIndices;
 use atome_th::{CoolantEos, SodiumFinkLeibowitz};
 
@@ -73,6 +74,9 @@ pub(crate) struct OpenMcCoreOpts {
     pub scp_outer_ins: f64,
     /// Active insertion fraction (`0.0..=1.0`) of backup 3-rod `SAC` curtain.
     pub sac_ins: f64,
+    /// Sodium-voided core (`hom` only): no sodium in the `ic_mox` / `oc_mox` mixtures, i.e. the
+    /// active core height of every MOX assembly (Atome's `na_void_total` state).
+    pub na_void_core: bool,
     /// Neutrons per batch in `settings.xml`.
     pub particles: usize,
     /// Total batches (`inactive + active`) in `settings.xml`.
@@ -93,6 +97,7 @@ impl Default for OpenMcCoreOpts {
             scp_inner_ins: 0.0,
             scp_outer_ins: 0.0,
             sac_ins: 0.0,
+            na_void_core: false,
             particles: 100_000,
             batches: 600,
             inactive: 200,
@@ -296,11 +301,14 @@ fn steel_only_zais(z: u32) -> bool {
 fn build_materials_xml(
     lut: SpxRegionIndices,
     zais: &[u32],
-    t_fuel_k: f64,
-    t_na_k: f64,
+    (t_fuel_k, t_na_k): (f64, f64),
     pitch_cm: f64,
     mode: OpenMcCoreMode,
+    na_void_core: bool,
 ) -> Result<String, String> {
+    if na_void_core && mode == OpenMcCoreMode::Het {
+        return Err("--na-void core is only defined for --mode hom".to_string());
+    }
     let rho_na = SodiumFinkLeibowitz
         .density(Kelvin::new(t_na_k), Pascal::new(2.0e5))
         .map_err(|e| format!("Na density at {t_na_k}K: {e:?}"))?;
@@ -323,7 +331,13 @@ fn build_materials_xml(
 
     let mut xml = String::from("<?xml version=\"1.0\"?>\n<materials>\n");
     for (id, name, reg, temp) in hom_defs {
-        let dens = build_hom_material_nuclides(reg, lut, zais, n_na_pure, 1.0, all_zais)?;
+        // Voided core: the MOX active-core mixtures keep fuel and steel, lose their sodium.
+        let n_na = if na_void_core && (id == 1 || id == 2) {
+            0.0
+        } else {
+            n_na_pure
+        };
+        let dens = build_hom_material_nuclides(reg, lut, zais, n_na, 1.0, all_zais)?;
         xml.push_str(&format_material_xml(id, name, temp, &dens));
     }
 
@@ -741,9 +755,11 @@ fn build_geometry_xml(map: &CoreMap, opts: &OpenMcCoreOpts) -> Result<String, St
     Ok(xml)
 }
 
+/// `settings.xml` of a core deck. The text `tallies.out` is disabled: every consumer reads the HDF5
+/// statepoint, and the current tally alone would make `tallies.out` hundreds of MB.
 fn build_settings_xml(opts: &OpenMcCoreOpts) -> String {
     format!(
-        "<?xml version=\"1.0\"?>\n<settings>\n  <run_mode>eigenvalue</run_mode>\n  <batches>{}</batches>\n  <inactive>{}</inactive>\n  <particles>{}</particles>\n  <temperature_method>interpolation</temperature_method>\n  <temperature_tolerance>1000.0</temperature_tolerance>\n  <mesh id=\"1\">\n    <dimension>10 10 10</dimension>\n    <lower_left>-260.0 -260.0 20.0</lower_left>\n    <upper_right>260.0 260.0 180.0</upper_right>\n  </mesh>\n  <entropy_mesh>1</entropy_mesh>\n  <source>\n    <space type=\"box\">\n      <parameters>-220.0 -220.0 52.0 220.0 220.0 148.0</parameters>\n      <only_fissionable>true</only_fissionable>\n    </space>\n  </source>\n</settings>\n",
+        "<?xml version=\"1.0\"?>\n<settings>\n  <run_mode>eigenvalue</run_mode>\n  <batches>{}</batches>\n  <inactive>{}</inactive>\n  <particles>{}</particles>\n  <temperature_method>interpolation</temperature_method>\n  <temperature_tolerance>1000.0</temperature_tolerance>\n  <mesh id=\"1\">\n    <dimension>10 10 10</dimension>\n    <lower_left>-260.0 -260.0 20.0</lower_left>\n    <upper_right>260.0 260.0 180.0</upper_right>\n  </mesh>\n  <entropy_mesh>1</entropy_mesh>\n  <output>\n    <tallies>false</tallies>\n  </output>\n  <source>\n    <space type=\"box\">\n      <parameters>-220.0 -220.0 52.0 220.0 220.0 148.0</parameters>\n      <only_fissionable>true</only_fissionable>\n    </space>\n  </source>\n</settings>\n",
         opts.batches, opts.inactive, opts.particles
     )
 }
@@ -754,6 +770,22 @@ pub(crate) const ACC_TALLY_RATES: u32 = 5;
 pub(crate) const ACC_TALLY_NUSCATTER: u32 = 6;
 /// Tally id of the per-material fission emission spectrum (material x energyout, `nu-fission`).
 pub(crate) const ACC_TALLY_CHI: u32 = 7;
+/// Tally id of the per-material nu-scatter matrix binned in the lab scattering cosine
+/// (material x energy x energyout x mu, [`ACC_MU_BINS`] equal bins on `[-1, 1]`): the tabulated
+/// angular distribution for an `OpenMC` MG histogram-scatter reference with no `P_N` truncation.
+pub(crate) const ACC_TALLY_NUSCATTER_MU: u32 = 8;
+/// Tally id of the per-material `l <= 1` spherical-harmonics flux and total reaction rate on the
+/// cylindrical current mesh (material x mesh x energy x `Y_lm`, scores `flux total`): the
+/// current-weighted `Sigma_t1` reference (`Sigma_t1 = sum s T_1m / sum s J_1m`, `s = sign J_1m`).
+pub(crate) const ACC_TALLY_CURRENT: u32 = 9;
+/// Equal-width lab scattering-cosine bins of [`ACC_TALLY_NUSCATTER_MU`].
+pub(crate) const ACC_MU_BINS: usize = 64;
+/// Radial, azimuthal and axial bins of the [`ACC_TALLY_CURRENT`] cylindrical mesh (`r <= 320` cm,
+/// four quadrants, `z` in `[0, 200]` cm with a bin edge on the core midplane `z = 100` cm): every
+/// bin is small enough that each current component keeps one sign over it.
+pub(crate) const ACC_CURRENT_MESH: (usize, usize, usize) = (16, 4, 10);
+/// Spherical-harmonics bins of [`ACC_TALLY_CURRENT`] (`order 1`: `Y00`, `Y1,-1`, `Y10`, `Y11`).
+pub(crate) const ACC_SH_BINS: usize = 4;
 /// Scores of [`ACC_TALLY_RATES`], in order.
 pub(crate) const ACC_RATE_SCORES: &str =
     "flux total absorption fission nu-fission inverse-velocity";
@@ -771,6 +803,37 @@ pub(crate) const HOM_MATERIAL_REGIONS: [&str; 11] = [
     "steel_refl",
     "na_plenum",
 ];
+
+/// Space-separated `n + 1` equally spaced values on `[lo, hi]` (exact end points).
+fn linspace_xml(lo: f64, hi: f64, n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..=n {
+        if i > 0 {
+            s.push(' ');
+        }
+        let v = if i == n {
+            hi
+        } else {
+            lo + (hi - lo) * usize_to_f64(i) / usize_to_f64(n)
+        };
+        let _ = write!(s, "{v}");
+    }
+    s
+}
+
+/// Angular accuracy-pass tallies 8 and 9 (cylindrical mesh 2, filters 8-10): the `mu`-binned
+/// nu-scatter matrix ([`ACC_TALLY_NUSCATTER_MU`]) and the `l <= 1` spherical-harmonics flux and
+/// total on the current mesh ([`ACC_TALLY_CURRENT`]). Mesh id 2 (settings' entropy mesh is 1).
+fn angular_accuracy_tallies_xml() -> String {
+    let (nr, nphi, nz) = ACC_CURRENT_MESH;
+    let mu = linspace_xml(-1.0, 1.0, ACC_MU_BINS);
+    let r = linspace_xml(0.0, 320.0, nr);
+    let phi = linspace_xml(0.0, std::f64::consts::TAU, nphi);
+    let z = linspace_xml(0.0, 200.0, nz);
+    format!(
+        "  <mesh id=\"2\" type=\"cylindrical\">\n    <r_grid>{r}</r_grid>\n    <phi_grid>{phi}</phi_grid>\n    <z_grid>{z}</z_grid>\n    <origin>0.0 0.0 0.0</origin>\n  </mesh>\n  <filter id=\"8\" type=\"mu\">\n    <bins>{mu}</bins>\n  </filter>\n  <filter id=\"9\" type=\"sphericalharmonics\" cosine=\"particle\">\n    <order>1</order>\n  </filter>\n  <filter id=\"10\" type=\"mesh\">\n    <bins>2</bins>\n  </filter>\n  <tally id=\"{ACC_TALLY_NUSCATTER_MU}\" name=\"mat_33g_nuscatter_mu\">\n    <filters>5 2 6 8</filters>\n    <scores>nu-scatter</scores>\n  </tally>\n  <tally id=\"{ACC_TALLY_CURRENT}\" name=\"mat_33g_current_sh\">\n    <filters>5 10 2 9</filters>\n    <scores>flux total</scores>\n  </tally>\n"
+    )
+}
 
 fn build_tallies_xml(
     n_assemblies: usize,
@@ -806,9 +869,10 @@ fn build_tallies_xml(
         OpenMcCoreMode::Hom => "1 2 3 4 5 6 7 8 9 10 11",
         OpenMcCoreMode::Het => "1 2 3 4 5 6 7 8 9 10 11 21 22 23 24 25 26",
     };
-    let accuracy_tallies = format!(
+    let mut accuracy_tallies = format!(
         "  <filter id=\"5\" type=\"material\">\n    <bins>{all_mat_bins}</bins>\n  </filter>\n  <filter id=\"6\" type=\"energyout\">\n    <bins>{eb_asc}</bins>\n  </filter>\n  <filter id=\"7\" type=\"legendre\">\n    <order>3</order>\n  </filter>\n  <tally id=\"{ACC_TALLY_RATES}\" name=\"mat_33g_rates\">\n    <filters>5 2</filters>\n    <scores>{ACC_RATE_SCORES}</scores>\n  </tally>\n  <tally id=\"{ACC_TALLY_NUSCATTER}\" name=\"mat_33g_nuscatter_p3\">\n    <filters>5 2 6 7</filters>\n    <scores>nu-scatter</scores>\n  </tally>\n  <tally id=\"{ACC_TALLY_CHI}\" name=\"mat_33g_chi\">\n    <filters>5 6</filters>\n    <scores>nu-fission</scores>\n  </tally>\n"
     );
+    accuracy_tallies.push_str(&angular_accuracy_tallies_xml());
     Ok(format!(
         "<?xml version=\"1.0\"?>\n<tallies>\n  <filter id=\"1\" type=\"universe\">\n    <bins>{bins_u}</bins>\n  </filter>\n  <filter id=\"2\" type=\"energy\">\n    <bins>{eb_asc}</bins>\n  </filter>\n  <filter id=\"3\" type=\"material\">\n    <bins>{mox_mat_bins}</bins>\n  </filter>\n  <filter id=\"4\" type=\"legendre\">\n    <order>1</order>\n  </filter>\n  <tally id=\"1\">\n    <filters>1</filters>\n    <scores>kappa-fission fission</scores>\n  </tally>\n  <tally id=\"2\">\n    <filters>2</filters>\n    <scores>flux fission</scores>\n  </tally>\n  <tally id=\"3\" name=\"mox_33g_mgxs\">\n    <filters>3 2</filters>\n    <scores>flux total fission absorption nu-fission scatter</scores>\n  </tally>\n  <tally id=\"4\" name=\"mox_33g_scatter_p1\">\n    <filters>3 2 4</filters>\n    <scores>scatter</scores>\n  </tally>\n{accuracy_tallies}</tallies>\n"
     ))
@@ -878,8 +942,14 @@ pub(crate) fn emit_openmc_core_decks(
     } else {
         canonical_spx_lut()
     };
-    let materials_xml =
-        build_materials_xml(lut, &zais, opts.t_fuel_k, opts.t_na_k, 17.90, opts.mode)?;
+    let materials_xml = build_materials_xml(
+        lut,
+        &zais,
+        (opts.t_fuel_k, opts.t_na_k),
+        17.90,
+        opts.mode,
+        opts.na_void_core,
+    )?;
     let settings_xml = build_settings_xml(opts);
     let mut emitted_dirs = Vec::with_capacity(opts.presets.len());
 
@@ -891,7 +961,7 @@ pub(crate) fn emit_openmc_core_decks(
         let tallies_xml = build_tallies_xml(map.assemblies.len(), &bounds_ev, opts.mode)?;
         let index_csv = build_core_lattice_index_csv(&map);
         let meta_json = format!(
-            "{{\n  \"preset\": \"{}\",\n  \"mode\": \"{}\",\n  \"library_id\": \"{lib_id}\",\n  \"n_nuclides\": {},\n  \"n_assemblies\": {},\n  \"t_fuel_k\": {:.2},\n  \"t_na_k\": {:.2},\n  \"scp_inner_ins\": {:.4},\n  \"scp_outer_ins\": {:.4},\n  \"sac_ins\": {:.4},\n  \"particles\": {},\n  \"batches\": {},\n  \"inactive\": {}\n}}\n",
+            "{{\n  \"preset\": \"{}\",\n  \"mode\": \"{}\",\n  \"library_id\": \"{lib_id}\",\n  \"n_nuclides\": {},\n  \"n_assemblies\": {},\n  \"t_fuel_k\": {:.2},\n  \"t_na_k\": {:.2},\n  \"scp_inner_ins\": {:.4},\n  \"scp_outer_ins\": {:.4},\n  \"sac_ins\": {:.4},\n  \"na_void_core\": {},\n  \"particles\": {},\n  \"batches\": {},\n  \"inactive\": {}\n}}\n",
             preset.as_str(),
             opts.mode.as_str(),
             zais.len(),
@@ -901,6 +971,7 @@ pub(crate) fn emit_openmc_core_decks(
             opts.scp_inner_ins,
             opts.scp_outer_ins,
             opts.sac_ins,
+            opts.na_void_core,
             opts.particles,
             opts.batches,
             opts.inactive,
@@ -922,7 +993,7 @@ pub(crate) fn emit_openmc_core_decks(
     Ok(emitted_dirs)
 }
 
-const EMIT_CORE_USAGE: &str = "usage: atome-cli emit-openmc-core <out_dir> [--preset cmp|c1d|nominal|all] [--mode hom|het] [--bundle <dir>] [--starter] [--t-fuel <K>] [--t-na <K>] [--scp-ins <F>] [--particles <N>] [--batches <N>] [--inactive <N>]";
+const EMIT_CORE_USAGE: &str = "usage: atome-cli emit-openmc-core <out_dir> [--preset cmp|c1d|nominal|all] [--mode hom|het] [--bundle <dir>] [--starter] [--t-fuel <K>] [--t-na <K>] [--scp-ins <F>] [--na-void none|core] [--particles <N>] [--batches <N>] [--inactive <N>]";
 
 pub(crate) fn parse_presets_arg(raw: &str) -> Result<Vec<SpxCorePreset>, String> {
     if raw.eq_ignore_ascii_case("all") {
@@ -970,6 +1041,13 @@ fn parse_openmc_core_args(args: &[String]) -> Result<(PathBuf, OpenMcCoreOpts), 
                     .map_err(|_| format!("invalid --t-fuel '{val}'"))?;
             }
             "--t-na" => opts.t_na_k = val.parse().map_err(|_| format!("invalid --t-na '{val}'"))?,
+            "--na-void" => {
+                opts.na_void_core = match val {
+                    "none" => false,
+                    "core" => true,
+                    other => return Err(format!("unknown --na-void '{other}' (none | core)")),
+                };
+            }
             "--scp-ins" => {
                 let f: f64 = val
                     .parse()
@@ -1251,6 +1329,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Angular tallies: `mu`-binned nu-scatter and the `l <= 1` current on mesh 2.
+    fn assert_angular_tallies(tallies: &str) {
+        for id in [ACC_TALLY_NUSCATTER_MU, ACC_TALLY_CURRENT] {
+            assert!(
+                tallies.contains(&format!("<tally id=\"{id}\"")),
+                "tally {id}"
+            );
+        }
+        assert!(tallies.contains("<filters>5 2 6 8</filters>"));
+        assert!(tallies.contains("<filters>5 10 2 9</filters>"));
+        assert!(tallies.contains("type=\"sphericalharmonics\" cosine=\"particle\""));
+        assert!(tallies.contains("<mesh id=\"2\" type=\"cylindrical\">"));
+        let mu_line = tallies
+            .lines()
+            .skip_while(|l| !l.contains("type=\"mu\""))
+            .nth(1)
+            .unwrap();
+        let mu: Vec<f64> = mu_line
+            .trim()
+            .trim_start_matches("<bins>")
+            .trim_end_matches("</bins>")
+            .split(' ')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(mu.len(), ACC_MU_BINS + 1);
+        assert!((mu[0] + 1.0).abs() < 1e-15 && (mu[ACC_MU_BINS] - 1.0).abs() < 1e-15);
+        assert!(mu.windows(2).all(|w| w[1] > w[0]));
+    }
+
     #[test]
     fn emit_openmc_core_emits_mox_33g_mgxs_and_p1_legendre_tallies() {
         let dir = std::env::temp_dir().join("atome_cli_openmc_mgxs_tally_test");
@@ -1281,7 +1388,43 @@ mod tests {
             assert!(tallies.contains("<filters>5 2 6 7</filters>"));
             assert!(tallies.contains("<order>3</order>"));
             assert!(tallies.contains("type=\"energyout\""));
+            assert_angular_tallies(&tallies);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn na_void_core_removes_sodium_from_mox_mixtures_only() {
+        let dir = std::env::temp_dir().join("atome_cli_openmc_na_void_test");
+        let _ = fs::remove_dir_all(&dir);
+        let na_in = |opts: &OpenMcCoreOpts, sub: &str| -> Vec<String> {
+            let dirs = emit_openmc_core_decks(&dir.join(sub), opts).unwrap();
+            let mats = fs::read_to_string(dirs[0].join("materials.xml")).unwrap();
+            mats.split("<material ")
+                .filter(|m| m.contains("\"Na23\""))
+                .filter_map(|m| m.split("name=\"").nth(1)?.split('"').next())
+                .map(str::to_owned)
+                .collect()
+        };
+        let base = OpenMcCoreOpts::default();
+        let void = OpenMcCoreOpts {
+            na_void_core: true,
+            ..OpenMcCoreOpts::default()
+        };
+        let with_na = na_in(&base, "base");
+        let with_na_void = na_in(&void, "void");
+        assert!(with_na.iter().any(|n| n == "ic_mox") && with_na.iter().any(|n| n == "oc_mox"));
+        let removed: Vec<&String> = with_na
+            .iter()
+            .filter(|n| !with_na_void.contains(n))
+            .collect();
+        assert_eq!(removed, vec!["ic_mox", "oc_mox"]);
+        let het_void = OpenMcCoreOpts {
+            na_void_core: true,
+            mode: OpenMcCoreMode::Het,
+            ..OpenMcCoreOpts::default()
+        };
+        assert!(emit_openmc_core_decks(&dir.join("het"), &het_void).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1453,57 +1453,6 @@ fn write_cmfd_speedup_svg(path: &Path, rows: &[CmfdBenchRow]) -> Result<(), Stri
     fs::write(path, svg).map_err(|e| format!("cmfd svg: {e}"))
 }
 
-fn spx_density(reg: usize, lut: SpxRegionIndices, zai: u32, n_na: f64) -> f64 {
-    let (u235, u238, pu239, pu240, pu241, na_f, steel_f, b10) = if reg == lut.ic_mox {
-        (
-            0.000_017_8,
-            0.007_097_2,
-            0.000_888_0,
-            0.000_304_9,
-            0.000_048_7,
-            0.3384,
-            0.2450,
-            0.0,
-        )
-    } else if reg == lut.oc_mox {
-        (
-            0.000_017_1,
-            0.006_812_9,
-            0.001_088_1,
-            0.000_373_6,
-            0.000_059_7,
-            0.3384,
-            0.2450,
-            0.0,
-        )
-    } else if reg == lut.rad_blanket || reg == lut.ax_blanket {
-        (0.000_027_0, 0.010_773_0, 0.0, 0.0, 0.0, 0.34, 0.20, 0.0)
-    } else if reg == lut.scp_abs || reg == lut.sac_abs {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.38, 0.26, 0.0200)
-    } else if reg == lut.dimep_dil {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.28, 0.72, 0.0)
-    } else if reg == lut.neutron_guide {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 0.45, 0.0)
-    } else if reg == lut.steel_refl {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.16, 0.84, 0.0)
-    } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.82, 0.18, 0.0)
-    };
-    match zai {
-        922_350 => u235,
-        922_380 => u238,
-        942_390 => pu239,
-        942_400 => pu240,
-        942_410 => pu241,
-        110_230 => na_f * n_na,
-        260_560 => steel_f * 0.052,
-        240_520 => steel_f * 0.015,
-        280_580 => steel_f * 0.009,
-        50_100 => b10,
-        _ => 0.0,
-    }
-}
-
 fn pack_iso_spx_xs(
     bundle: &NuclearDataBundle,
     lut: SpxRegionIndices,
@@ -1537,7 +1486,7 @@ fn pack_iso_spx_xs(
     let mut temps = Vec::with_capacity(zais.len());
     for &z in zais {
         temps.push(match z {
-            922_350 | 922_380 | 942_390 | 942_400 | 942_410 => t_eff,
+            922_350 | 922_380 | 942_380 | 942_390 | 942_400 | 942_410 | 942_420 | 952_410 => t_eff,
             _ => t_na,
         });
     }
@@ -1546,7 +1495,9 @@ fn pack_iso_spx_xs(
         .map(|&reg| {
             let dens: Vec<f64> = zais
                 .iter()
-                .map(|&z| spx_density(reg, lut, z, n_na))
+                .map(|&z| {
+                    crate::sfr_bench::density_for_spx_region_in_bundle(reg, lut, z, zais, n_na, 1.0)
+                })
                 .collect();
             provider
                 .evaluate_cell_macro_xs(reg, zais, &dens, &temps, None)

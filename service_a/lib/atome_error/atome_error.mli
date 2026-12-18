@@ -592,6 +592,29 @@ module Writer : sig
   val to_string : t -> string
 end
 
+(** Bundle directory read-back errors ([Reader.read_bundle]). *)
+module Reader : sig
+  type t : immutable_data =
+    | Manifest_error of
+        { path : string
+        ; detail : string
+        }
+    | Missing_dataset of string
+    | Shape_mismatch of
+        { dataset : string
+        ; expected : int
+        ; got : int
+        }
+    | Invalid_nuclide of
+        { zai : int
+        ; cause : Nuclide_id.t
+        }
+    | Hdf5_error of string
+
+  val pp : Format.formatter -> t -> unit
+  val to_string : t -> string
+end
+
 (** Slowing-down solver and group-collapse errors. *)
 module Collapse : sig
   type t : immutable_data =
@@ -871,6 +894,7 @@ module App : sig
     | Escape_xs of Escape_xs.t
     | Validate of Validate.t
     | Writer of Writer.t
+    | Reader of Reader.t
     | Collapse of Collapse.t
     | Covariance of Covariance.t
     | Sph of Sph.t

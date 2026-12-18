@@ -312,7 +312,39 @@ fn apply_scatter_el_inel(nd: &mut NuclideData, rows: &RxRows, g: usize, m2: &[f6
     }
 }
 
-/// A copy of `base` with the reaction multipliers `edits` applied.
+fn apply_edits_to_nuclides(
+    nuclides: &mut [NuclideData],
+    rows: &RxRows,
+    g: usize,
+    edits: &[NdEdit],
+) {
+    let ones = vec![1.0_f64; g];
+    if rows.inelastic.is_some() {
+        for nd in nuclides {
+            let zai = nd.zai;
+            let (mut m2, mut m4): (Option<&[f64]>, Option<&[f64]>) = (None, None);
+            for e in edits.iter().filter(|e| e.zai == zai) {
+                match e.mt {
+                    2 => m2 = Some(&e.mult),
+                    4 => m4 = Some(&e.mult),
+                    _ => apply_edit(nd, rows, g, e.mt, &e.mult),
+                }
+            }
+            if m2.is_some() || m4.is_some() {
+                apply_scatter_el_inel(nd, rows, g, m2.unwrap_or(&ones), m4.unwrap_or(&ones));
+            }
+        }
+    } else {
+        for e in edits {
+            if let Some(nd) = nuclides.iter_mut().find(|n| n.zai == e.zai) {
+                apply_edit(nd, rows, g, e.mt, &e.mult);
+            }
+        }
+    }
+}
+
+/// A copy of `base` with the reaction multipliers `edits` applied to both the global
+/// `/nuclides/` table and any per-region `/region_nuclides/` tables.
 ///
 /// # Errors
 /// Returns an error if the perturbed bundle fails validation.
@@ -323,31 +355,22 @@ pub(crate) fn perturbed_bundle(
     let g = base.manifest().num_groups;
     let rows = RxRows::of(base);
     let mut nuclides = base.nuclides().to_vec();
-    let ones = vec![1.0_f64; g];
-    if rows.inelastic.is_some() {
-        for nd in &mut nuclides {
-            let zai = nd.zai;
-            let (mut m2, mut m4): (Option<&[f64]>, Option<&[f64]>) = (None, None);
-            for e in edits.iter().filter(|e| e.zai == zai) {
-                match e.mt {
-                    2 => m2 = Some(&e.mult),
-                    4 => m4 = Some(&e.mult),
-                    _ => apply_edit(nd, &rows, g, e.mt, &e.mult),
-                }
-            }
-            if m2.is_some() || m4.is_some() {
-                apply_scatter_el_inel(nd, &rows, g, m2.unwrap_or(&ones), m4.unwrap_or(&ones));
-            }
-        }
-    } else {
-        for e in edits {
-            if let Some(nd) = nuclides.iter_mut().find(|n| n.zai == e.zai) {
-                apply_edit(nd, &rows, g, e.mt, &e.mult);
-            }
-        }
+    apply_edits_to_nuclides(&mut nuclides, &rows, g, edits);
+    let out = base
+        .with_nuclides(nuclides)
+        .map_err(|e| format!("perturbed bundle: {e:?}"))?;
+    if !base.has_region_nuclides() {
+        return Ok(out);
     }
-    base.with_nuclides(nuclides)
-        .map_err(|e| format!("perturbed bundle: {e:?}"))
+    let n_reg = base.manifest().region_ids.len();
+    let mut by_reg = Vec::with_capacity(n_reg);
+    for r_idx in 0..n_reg {
+        let mut reg_nucs = base.nuclides_for_region(r_idx).to_vec();
+        apply_edits_to_nuclides(&mut reg_nucs, &rows, g, edits);
+        by_reg.push(Some(reg_nucs));
+    }
+    out.with_region_nuclides(by_reg)
+        .map_err(|e| format!("perturbed bundle region_nuclides: {e:?}"))
 }
 
 /// The nuclear-data part of the design.
@@ -1089,5 +1112,43 @@ mod tests {
             assert!(dir.join(f).is_file(), "{f} missing");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perturbed_bundle_propagates_edits_to_region_nuclides() {
+        let base_raw = build_builtin_spx_v15_bundle().unwrap();
+        let n_reg = base_raw.manifest().region_ids.len();
+        let by_reg: Vec<Option<Vec<NuclideData>>> = (0..n_reg)
+            .map(|_| Some(base_raw.nuclides().to_vec()))
+            .collect();
+        let base = base_raw.with_region_nuclides(by_reg).unwrap();
+        assert!(base.has_region_nuclides());
+        let g = base.manifest().num_groups;
+        let rows = RxRows::of(&base);
+        let zai = 922_380;
+        let cap_row = rows.capture.unwrap();
+        let orig_reg0_cap = base
+            .nuclides_for_region(0)
+            .iter()
+            .find(|n| n.zai == zai)
+            .unwrap()
+            .sigma_inf[cap_row * g];
+        let edits = vec![NdEdit {
+            zai,
+            mt: 102,
+            mult: vec![1.05; g],
+        }];
+        let pert = perturbed_bundle(&base, &edits).unwrap();
+        assert!(pert.has_region_nuclides());
+        let pert_reg0_cap = pert
+            .nuclides_for_region(0)
+            .iter()
+            .find(|n| n.zai == zai)
+            .unwrap()
+            .sigma_inf[cap_row * g];
+        assert!(
+            (pert_reg0_cap - 1.05 * orig_reg0_cap).abs() < 1.0e-12 * orig_reg0_cap.max(1.0),
+            "region_nuclides[0] capture was not perturbed: orig={orig_reg0_cap} pert={pert_reg0_cap}"
+        );
     }
 }

@@ -968,16 +968,17 @@ fn solve_dgfem_prism(
     );
     let c3 = (b[3] - a[3][0] * c0) * inv_a33;
     let mut c = [c0, c1, c2, c3];
-    if b[0] >= 0.0 {
+    {
         // Conservative linear-moment limiter: scale `(c1, c2, c3)` by the largest `alpha in [0, 1]`
         // that keeps `c0` and every outgoing face average non-negative while setting
         // `c0(alpha) = (1 - alpha) * c0_step + alpha * c0`, preserving exact row-0 balance `b[0]`
-        // continuously as traces cross zero (avoiding P1/P0 chattering).
-        let c0_step = if a[0][0] > 0.0 {
-            (b[0] / a[0][0]).max(0.0)
-        } else {
-            0.0
-        };
+        // continuously as traces cross zero (avoiding P1/P0 chattering). A negative row-0 balance
+        // `b[0] < 0` (truncated `P_N` scattering source pointing back up a steep attenuation) takes
+        // the flat step `[b[0] / a00, 0, 0, 0]`: still conservative, and continuous with the
+        // `b[0] -> 0+` limit (`alpha -> 0`). Skipping the limiter there made the sweep jump by the
+        // full slope as `b[0]` changed sign and locked deep-shield fast-group cells into a
+        // period-2 outer cycle (`S4`/`P3` accuracy pass, 2026-12-17).
+        let c0_step = if a[0][0] > 0.0 { b[0] / a[0][0] } else { 0.0 };
         let mut min_v = c0.min(c0 + sigma_out * c3);
         for side in &c2d_g.sides {
             let omega = dir[0] * side.normal[0] + dir[1] * side.normal[1];

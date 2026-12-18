@@ -92,7 +92,7 @@
 | **2 CPU (M2)** | Depletion cycle, coupled TH, 20–40 steps | ≤ 5 min | Not built. `deplete_demo` (RZ 2G, 3 synthetic nuclides, no TH, 360 steps): M2 1,132.6 s (stale), G4 CPU 75.1 s, G4 CUDA 57.18 s | Real workload missing; full-core 33G steady not converging; CRAM at 150–300 nuclides never benchmarked | §2.3 |
 | **2 CPU (M2)** | 100 s CRW / ULOF, coupled | < real time | Not built at 3D 33G. Closest proxy: M8c 8×18 RZ 2G at production tolerances, 6.1 s (CRW) / 2.7 s (ULOF) per replica on the M2 (16–37× faster than real time) | No coarse-mesh acceleration in the space-time GMRES | §2.3 |
 | **3 Proofs** | C1–C35 replay + hot-path coverage + `unsafe` boundary | Zero holes, no unproved `unsafe` | 250 Creusot `proof.json` (736 goals, 0 failed), 86 Kani harnesses. 37 raw GPU launches; Kani not in CI; `#[requires]` erased at 64 production call boundaries | Proofs often cover a model or a restatement, not the code that runs (§1.1) | Part I |
-| **4 GPU** | 33G SP3 full core + pins | ≤ 1 s (≤ 6 GB) | **0.938 s on the RTX PRO 6000** (4,442 MiB): fine sweeps 0.379 s, CMFD 0.2545 s, ~0.30 s setup | **PASS** (H100 and RTX PRO 6000 equivalent, 2026-12-17). Remaining levers: ~45% fixed per-group overhead; CPU-built BSR upload. | §2.4 (L1–L3) |
+| **4 GPU** | 33G SP3 full core + pins | ≤ 1 s (≤ 6 GB) | **0.938 s on the RTX PRO 6000** (4,442 MiB): fine sweeps 0.379 s, CMFD 0.2545 s, ~0.30 s setup | **Not an M10 result yet (FAIL on real data).** The 0.938 s (2026-12-12) and 0.75 s (2026-12-17) 33G solves use the built-in *synthetic* ECCO-33 cross sections (`cuda_cli.rs` `run_spx_33g_tier2b_scale_bench` → `build_spx_ecco33_xs`, identical `k = 0.9751505` in both runs even with `--bundle`), and the 12-12 pin stage was the synthetic 2-group library. On the real `1968G → 33G` JEFF bundle (G4, commit `e6d7f71`, 2026-12-17) the 33G pin-resolved stage (`Tri(1) × 80L`, forward + adjoint + 117,493 pins) took **33.0 s** and peaked at **12,894 MiB** device VRAM (budget 6 GiB); the run stopped there. Fixes: read the bundle in the 33G stage; run at the M10 spec (40–60 layers, not 80); single reusable group buffer in the pin stage. | §2.4 (L1–L3) |
 | **4 GPU** | Coupled Tier 2b steady | ≤ 10 s (≤ 6 GB) | **No valid measurement**: the 8.44 s figure adds up separate stages | A coupled Picard GPU run is needed | §2.4 |
 | **4 GPU** | M8c 21-point 33G S-curve | ≤ 5 s, ≥ 65% BW | 41.56 s batched (18 lanes, 2 batches, 48.64 GiB; 0.99× vs independent). Cold starts (`guess: None`). | Bandwidth floor 4.3 s for cold solves; CPU coarse solves in lanes; per-lane blocking syncs | §2.4 (L1, L4, L5) |
 | **4 GPU** | M8c 59-run steady BEPU (Regime A) | ≤ 60 s (≤ 90 GB) | Tier 1 70.0 s (2G) / 460.6 s (33G) †; Regime A Tier 2b 550.0 s (89.3 GiB) † | Replicas run sequentially (`atome-cli/src/m8c_steady.rs:584-608`) | §2.4 |
@@ -711,8 +711,8 @@ AWS splits its proofs the same way in aws-lc-verification: Rocq proves mathemati
 - **Scope limit:** these are per-operation bounds. The error of a whole solve also depends on convergence (iteration counts, tolerances), which they don't cover.
 - **Link to the code:** Creusot emits Why3 goals, and Why3's IEEE float theory is realized in Rocq with Flocq, so a Creusot accuracy contract on the scalar reference can in principle be discharged in Rocq. Whether the pinned Creusot workflow (`why3find`, Why3 1.8.2 installed) passes goals to Rocq is unconfirmed: 1-day check. Fallback: state the Rocq theorem on a Gallina copy of the spec and review the copy; that is class M and must be labeled so.
 
-**Not chosen:**
-- **Aeneas** (safe Rust → Lean; proves SymCrypt's ML-KEM and SHA-3): no `f64` model today. On float code its proofs are either idealized (real numbers) or repeat Creusot's opaque-op proof with manual Lean work. Revisit if it gains an IEEE-754 model.
+**Not chosen for floating-point Layer 2 (with optional combinatorial role for Aeneas):**
+- **Aeneas** (safe sequential Rust → Lean 4 / Rocq): **not used for floating-point Layer 2** (no native `f64` model; threading arithmetic through `Result` is tedious compared to Creusot's SMT automation). **Optional future role at the crate boundary (post-M11):** isolated, allocation-light **pure-integer combinatorial leaf crates** where Creusot SMT quantifiers/induction choke — e.g. CSR/BSR topology (`row_ptr`/`col_idx` sortedness & dedup), CRAM-16 static AMD symbolic fill-in, multicolour sweep graph coloring / mesh incidence symmetry, unionized energy-grid & GPU `[0, N)` work partitions, and depletion reaction-graph index integrity. Creusot numerical crates then import those proved structural invariants as `#[requires(...)]` preconditions (discharging bounds & injective-write obligations without SMT re-proving graph theory). *Backend trade-off:* Aeneas → **Lean 4** has far stronger monadic automation (adds a second prover in CI); Aeneas → **Rocq** stays single-prover and can link discrete CSR/partition invariants into `LAProof`, at higher manual monadic-proof cost.
 - **Rust GPU kernels** (`nvptx64`, Rust-CUDA): one source for kernel and mirror, but a full rewrite on a young toolchain. Not for M10.
 
 **Order of work (est.):**
@@ -723,7 +723,28 @@ AWS splits its proofs the same way in aws-lc-verification: Rocq proves mathemati
 5. Rocq items 1–3.
 6. `subchannel_th.cu` (4 kernels) and `cram16_batched.cu` (1) last.
 
-**Scheduling & opam isolation (LOCKED 2026-12-14):** Defer the Rocq (`Flocq` + `VCFloat2` + `LAProof` + `Interval`) + Faial + CUDA op-graph proof stack to a dedicated **post-split milestone (`M11` / post-split proof hardening inside `atome-project/core`)** right after M10 completes and `service_b` separates from `service_a` (`atome-project/ndgen`). That keeps M10 free of opam switch conflicts against `service_a/_opam` (`5.4.0+ox`) — zero Rocq/Faial installs needed in this repo! Start that post-split milestone with the zero-Rocq spikes first (1-day Creusot opaque-op `Lane` trait spike + Faial + C++ `real_t` op-graph on `cmfd_resident.cu`), then spin up `atome-core`'s dedicated Rocq opam switch and run the 1-day `why3find → Rocq` check.
+**Five proof seams hardened (2026-12-17 reviews — apply first in `atome-mini`, then `M11`):**
+1. **Op-graph scope (universal over FP values, bounded over integer shapes & branches):** State accurately that symbolic `real_t` DAG matching proves `.cu ≡ mirror` for *all FP inputs per executed shape/branch*, not over arbitrary C++ integer shapes. Keep verified `.cu` kernels **branchless on `real_t`** using symbolic predicate selects (`Select(Cmp, a, b)` recording the exact comparison opcode `Lt`/`Le`/etc., never a concrete `bool`, so `!(x < y)` cannot alias `x >= y` on `NaN`); under IEEE 754-2008 `minNum`/`maxNum`, avoid asserting raw sign-bit equality on `fmin(-0.0, +0.0)`. Run `kernel_emulation.rs` under `-fsanitize=undefined` across a canonical boundary matrix (empty rows, prime lengths, non-multiples of warp/block size, near-overflow indices).
+2. **Deterministic two-pass reductions (no `f64` `atomicAdd` order ambiguity):** Prefer a **deterministic two-pass reduction** (Pass 1 writes each block's fixed tree sum to `partial[blockIdx.x]`; Pass 2 reduces `partial` in a single block with fixed tree order) over `atomicAdd`-ordered accumulation. This makes the GPU bit-deterministic, matches Layer 2's fixed-tree theorem verbatim, and simplifies Layer 1. *(Note: `sp3_bsr_kernels.cu` currently uses `atomicAdd(ticket)` strictly as a last-block barrier before a single-block fixed-order sum over `partial`, not `f64` `atomicAdd`; if floating-point `atomicAdd` is ever introduced, drop the fixed cross-block order claim and prove a permutation-invariant Higham bound in `LAProof`.)*
+3. **Explicit FMAs under `--fmad=false --ftz=false` (eliminating NVRTC contraction & FTZ drift):** Compile verified production `.cu` modules with `--fmad=false --ftz=false --prec-div=true --prec-sqrt=true` (preventing `--use_fast_math` or defaults from enabling FTZ/contraction) and write explicit `__fma_rn(a, b, c)` (for `f64`, always strict RN; for `f32`, `__fmaf_ieee_rn` ignores `-ftz`) mirrored by `f64::mul_add` in Rust. At zero runtime cost, Layer 1, Layer 2, the recorded op-graph, and emitted PTX/SASS share the **exact same FMA sites**.
+4. **Why3 ↔ Flocq `is_finite` soundness guard & reciprocal-closed `f32` range:** Because Why3 leaves `t'real` unconstrained on `NaN`/`±Inf` while Flocq's `B2R` maps them to `0`, **every** Layer 1 theorem imported into Layer 2 must carry explicit `is_finite` (no-overflow) proofs for all intermediate sub-expressions. For `diag_inv_f32`, Layer 2 must propagate and enforce the **reciprocal-closed** normal-range precondition `|diag| ∈ [2^-126, 2^126]` (`~[1.18e-38, 8.50e37]`) from Layer 1 so both `|diag|` and `|1.0f / (float)diag|` stay strictly normal in `f32` without subnormal collapse.
+5. **Untrusted-oracle data pipeline (`OxCaml → HDF5`), loops/pivoting/transcendentals, and Faial/`std::simd`:**
+   - **Pulling `OxCaml` & `HDF5` out of the TCB:** Treat OxCaml as an untrusted coefficient generator — export exact hex-float `f64` Chebyshev coefficients into a generated Rocq module, prove `Interval` + `VCFloat2` bounds directly on those concrete binary64 constants, and verify a cryptographic hash (SHA-256) of the table bytes when Rust loads HDF5.
+   - **Newton, CRAM-16, and TH transcendentals:** For Newton loops (`atome-mini`, `subchannel_th.cu`), either use a fixed step count $K$ (proved quadratically convergent in Layer 1 on the valid input box — also eliminates GPU warp divergence) or restrict the op-graph proof to the single Newton step with outer loop invariants in Creusot. For `cram16_batched.cu`, use static pivot order / pre-computed symbolic factorization so the 8 complex shifted solves remain branchless DAGs. For transcendentals (`pow(t_gas, 0.7085)`, `exp`, `ln` in `subchannel_th.cu` — unlike IEEE-rounded `sqrt`), either attach an explicit ULP-slack axiom in Layer 1 or replace them on their bounded `[T_min, T_max]` domains with Rocq-certified Chebyshev polynomials evaluated via `__fma_rn`/`mul_add`.
+   - **Faial + `synccheck` + CPU `std::simd`:** Keep verified GPU reductions on shared memory + `__syncthreads()` (or WarpDRF-extended Faial if warp shuffles are added); avoid data-indexed scatter writes; pair Faial with `compute-sanitizer --tool synccheck` in CI. On CPU `std::simd`, avoid `mul_add` without hardware FMA (prevents dynamic `libm` fallback) and write explicit pairwise/tree horizontal reductions matching Layer 1.
+
+**Honest TCB & Assurance Summary (`M11` target):**
+
+| Component / Seam | Assurance Level | Remaining Trusted Computing Base (TCB) |
+|---|---|---|
+| **Data Pipeline (`OxCaml → HDF5`)** | Untrusted oracle: concrete `f64` bits proved in Rocq + SHA-256 checked on load | **Removed from TCB** (only SHA-256 check at load) |
+| **Layer 1 (Rocq)** | Mechanically proved (foundational) | Rocq kernel + Flocq IEEE-754 model (+ ULP-slack axioms if non-Chebyshev transcendentals remain) |
+| **Layer 1 ↔ Layer 2 Bridge** | Mechanically checked (`why3find → Rocq`) | Why3 `ieee_float` Flocq realization (all lemmas guarded with `is_finite` & `|diag| ∈ [2^-126, 2^126]`) |
+| **Layer 2 (Creusot)** | Mechanically proved for all mesh sizes | Creusot → Coma/Why3 translation + SMT solvers |
+| **Layer 3 — CPU (`rustc` + Kani)** | Zero translation gap; bit-precise SIMD tails | `rustc` / LLVM codegen (strict IEEE-754, no fast-math) + CPU silicon |
+| **Layer 3 — GPU (Op-Graph + Faial)** | Symbolic over FP inputs (per tested shape, symbolic `Select(Cmp,a,b)`); static DRF on `.cu` + `synccheck` | Bounded integer/shape matrix + minimal CUDA shim in `kernel_emulation.rs`; NVRTC (`--fmad=false --ftz=false`)/`ptxas`/driver + GPU silicon |
+
+**Scheduling & opam isolation (LOCKED 2026-12-14):** Defer the Rocq (`Flocq` + `VCFloat2` + `LAProof` + `Interval`) + Faial + CUDA op-graph proof stack to a dedicated **post-split milestone (`M11` / post-split proof hardening inside `atome-project/core`)** right after M10 completes and `service_b` separates from `service_a` (`atome-project/ndgen`). That keeps M10 free of opam switch conflicts against `service_a/_opam` (`5.4.0+ox`) — zero Rocq/Faial installs needed in this repo! Prototype all five seams first on the small standalone **`atome-mini`** showcase repo (`OxCaml + Rust + Creusot + Rocq + CUDA`), then execute `M11` in `atome-project/core` (`cmfd_resident.cu` first, then `sp3_bsr_kernels.cu`).
 
 ### 3.5 Lookup tables that stay inside the oracle gates (the corrected `mox_k` numbers)
 
@@ -1040,6 +1061,173 @@ Even OpenMC-condensed 33G cross sections sit at `+387.0 pcm` with SP3 NEM (`Tri(
    3. **Separate CE-side effects.** Count the fallback groups and capped diagonals (Progress Update item 4). Bound the error from region-averaged condensation, i.e. spectrum changes inside a region near the core/blanket/reflector interfaces, by condensing CE cross sections per ring.
    4. **Then pick the fix:** SPH or transport-equivalence factors for the 24 sodium followers and 18 DIMEP steel channels, or S_N for the reference route (APOLLO3 MINARET parity).
 
+### 2026-12-17 Update: S_N verified, the gap is in the 33-group data
+
+**The S_N solver is verified.** `scripts/openmc_mg_reference.py` builds a 33G macroscopic library from the `statepoint.350.h5` tallies and runs OpenMC in multigroup (MG) mode on the same geometry. Atome S_N (S4, `Tri(1)`) was run on exactly the same 33G data. Its `σ_tr` is now kept consistent with the scattering tables it uses (`accuracy-pass --legendre-fixup`, `--aniso-part all|diag|offdiag`). Results, `Δρ` vs OpenMC CE in pcm:
+
+| Same 33G data | OpenMC MG | Atome S_N `nz18` | Residual after the `nz18 → nz40` offset (`+87`) |
+|---|---|---|---|
+| P1, within-group moments only | `+330` | `+196.8` | `≈ −46` |
+| P1, cross-group moments only | `+2650` | `+2489.6` | `≈ −73` |
+| P1, fixed up | `+663` | `+533.3` | `≈ −43` |
+| P3, fixed up | `+551 ± 18` | `+450.8` | `≈ −13` |
+
+- **Axial mesh:** S_N needs `nz ≥ 40`; `18 → 40` adds `+87 pcm`. NEM SP3 is already axially converged at `nz18` (`−1 pcm`).
+- **S_N stall fixed** (`sn.rs`). A period-2 stall in the deep-shield fast groups came from the linear-moment limiter jumping at `b[0] = 0`. The limiter is now continuous; all 5 `m10_sn` tests pass, and `k` is unchanged.
+- **Where the gap is.** The remaining Feat 1 gap is the 33G condensation itself, including how forward-peaked within-group elastic scattering is represented in angle. About 5–10% of the scattering weight has a P3 series that goes negative. With flux-weighted `Σt`, the same data gives `+300` to `+660 pcm` depending only on the angular treatment.
+- **Two candidate fixes:**
+  - a reference with no P_N truncation;
+  - a current-weighted `Σt1`, i.e. an extended transport correction (the CEA flux-moments route).
+
+**New tooling, in the working tree:**
+- **Two new tallies from `emit-openmc-core`:**
+  - **Tally 8 `mat_33g_nuscatter_mu`:** nu-scatter over material × energy × energyout × 64 equal lab-cosine bins.
+  - **Tally 9 `mat_33g_current_sh`:** `flux` and `total` over material × cylindrical mesh 2 (`16 r × 4 φ × 10 z`, with the core midplane on a bin edge) × energy × `Y_lm`, `l ≤ 1`, track-length.
+  - `settings.xml` now disables `tallies.out`, which tally 9 would make about 280 MB. Every consumer reads the HDF5 statepoint.
+- **`openmc_mg_reference.py --orders h`:** an OpenMC MG histogram-scatter library built from tally 8. It is the tallied angular distribution itself, with no P_N truncation and no fixup, so it is the clean 33G reference. The script checks that tally 8's sum over μ equals tally 6's `P0`; they score the same analog events.
+- **`accuracy-pass --sig-t1 current`:** a current-weighted `Σt1` per region and group, computed from tally 9.
+  - **Estimator:** `Σt1 = Σ s·T₁ₘ / Σ s·J₁ₘ`, where `s` is the sign of the bin's energy-integrated current. Bins whose integrated current is within 3σ of zero are skipped. A group is used when at least 50% of its `|J|` is aligned with `s`; otherwise it keeps `Σt0`.
+  - **How it is applied:** `σ_tr = Σt1 − s1_out` for S_N, and `Σt1` in every `l ≥ 1` moment of NEM SP3.
+  - **Self-check:** the `Y₀₀` ratio must equal tally 5's `Σt`.
+
+**Validation before spending CE time.** An OpenMC MG run used the new deck's own `tallies.xml`, on 10M active histories:
+- OpenMC accepts all 9 tallies.
+- `Σt1 / Σt0 = 1.000` exactly in every resolved group, which MG requires. `Y₀₀` matches tally 5 to `2e-15`.
+- The histogram library and the P3 library rebuilt from that run agree within `+32 ± 24 pcm`.
+- Both rebuilt libraries sit about `190 pcm` below the run that produced them. This is an OpenMC MG artifact: the MG analog `nu-scatter` score drops the multiplicity (group 0, `ic_mox`: `1.009` scored vs `1.111` in the library). CE scoring keeps it.
+- In a 1-group test, histogram and Legendre scattering agree within noise: `−35 ± 26` and `−23 ± 27 pcm`, on a `3,000 pcm` anisotropy effect.
+
+**Cost.** Tally 9 costs as much as tallies 1–7 together (MG timing: `+9.6 µs` per particle). On the Colab CPU, the CE active rate should drop from `25.0k` to about `18k` particles/s, about `+40%` active-batch time. Tally 8 is nearly free.
+
+**Next CE run.** Deck in `export/m10_ce_angular/cmp`; materials and geometry are byte-identical to the archived deck. It runs `100k × 800` batches with `200` inactive: `600` active batches, `σ_k ≈ 9 pcm`, which meets `REF_MIN_ACTIVE_BATCHES` and `REF_MAX_SIGMA_K_PCM`. From that run:
+1. `openmc_mg_reference.py --orders h,3,0tc` gives the clean 33G condensation error.
+2. `accuracy-pass --solver sn --nz 40 --sig-t1 current`, plus NEM, shows whether a current-weighted `Σt1` closes the gap.
+3. Only then change `collapse.ml` in Service A (flux-moments `Σt1`).
+
+**Results of that run (2026-12-17, local M2, OpenMC 0.16).** The reference is `k = 1.037808 ± 8.2 pcm`, 600 active batches, max MOX assembly power `σ = 0.33%`. It **meets the reference spec**. It is `36 pcm` below the archived 0.15.3 run (about 2σ). Outputs are in `export/m10_ce_angular/analysis/`. `Δρ` vs CE, in pcm:
+
+| Case | `Δρ` |
+|---|---|
+| OpenMC MG, histogram scattering (exact angle, flux-weighted `Σt`): **the 33G condensation error** | `+348 ± 12` |
+| OpenMC MG, transport-corrected P0 | `+393 ± 13` |
+| OpenMC MG, P3 fixed up | `+599 ± 13`. The positivity fixup alone costs `+250`; do not use it. |
+| Atome S_N S4/P3 `nz40`, CE data, flux-weighted `Σt1` | `+297` |
+| Atome S_N S4/P3 `nz40`, CE data, **current-weighted `Σt1`** | **`−69`** |
+| Atome NEM SP3 `nz18`, CE data, flux-weighted `Σt1` | `+318` |
+| Atome NEM SP3 `nz18`, CE data, **current-weighted `Σt1`** | **`−54`** |
+| Atome NEM, **bundle (production M10 model)** | **`−24.4`**: k gate **PASS**, power **FAIL** (`0.72 / 0.87 / 2.73%`) |
+
+- **The gap is flux-weighted `Σt`, not the solver or the angular truncation.** Exact-angle 33G transport is already `+348` with flux-weighted `Σt`.
+- **Current weighting.** The current-weighted `Σt1` is `3.4–4%` below `Σt0` in the fuel and blankets, `8%` in `steel_refl` and `10%` in `dimep_dil`: neutrons stream through the Fe/Na resonance windows. Using it moves k by about `−370 pcm`. That **overcorrects by 55–70 pcm**. It is applied in every `l ≥ 1` moment (extended transport); a correction on the `l = 1` moment only is the next test.
+- **The bundle already has a comparable transport correction.** Its data error is `+31 pcm` against current-weighted CE data, versus `−341` against flux-weighted. The production `−24.4 pcm` is that `+31` plus the NEM `−54`: a pass built on cancellation, and at the edge of the reference statistics (`24.4 + 8.2 > 32`).
+- **Power is now the failing gate.** NEM with the bundle shows two patterns:
+  - a radial tilt: `+0.6` to `+0.8%` in rings 0–2, `−0.2` to `−0.3%` in rings 9–11;
+  - a contiguous cluster at `−1.6` to `−2.7%` in rings 9–11, assemblies 731–786. It is too large to be the `0.33%` MC noise.
+
+  Current-weighted `Σt1` makes S_N power worse (`0.90 / 1.11 / 3.14%`).
+
+**Follow-up the same day.**
+- **`Σt1` on `l = 1` only** (`--sig-t1 current-l1`, consistent P1: `Σt0 − Σt1` added to the within-group P1 entry) gives S_N `−73.3` and NEM `−57.0`, against `−68.6` / `−54.0` with every `l ≥ 1` moment. The higher moments are not the source of the overcorrection.
+- **A reading of the residual:**
+  - S_N with flux-weighted `Σt1` is `+297`, about `+325` after the earlier `Tri(2)` (`+22`) and `S8` (`+6`) refinements, against the exact-angle `+348`. That leaves `20–25 pcm` of P3/solver error.
+  - `Σt1` itself moves k by about `−370` where `−348` would cancel the data error: one `Σt1` per group slightly over-represents streaming through the resonance windows.
+  - Both residuals are of the order of the gate.
+- **The power "cluster" is reference tilt, not Atome.**
+  - The CMP map and the OpenMC geometry are exactly C3-symmetric: all 919 assembly universes match their 120° images. Atome's powers are symmetric.
+  - OpenMC deviates from its own 120° orbit means by `0.77%` RMS (max `2.0%`) against a stated per-assembly `σ ≤ 0.33%`. This is the slowly converging azimuthal fission-source mode. The rings 9–11 cluster is where OpenMC is `+1.2%` above its rotated twins.
+  - Against the C3-folded reference, production NEM power is **`0.36 / 0.43 / 0.97%`**, which passes.
+  - `accuracy-pass` now gates power on the C3-folded reference whenever the map and Atome's powers are C3-symmetric. This is the Track 0 intent, with the gate thresholds unchanged; raw values and the OpenMC tilt are still reported.
+- **Next:** C1D and Nominal CE references to the same spec, then the full three-preset pass, to see whether the CMP `+31 / −54` cancellation holds in the other states.
+
+**Three-preset result (2026-12-17, NEM `Tri(1) × 18`, bundle `JEFF-3.3-ECCO33-SPX-V20-COV`; references 600 active batches, `σ_k ≈ 8–9 pcm`):**
+
+| Preset | DIMEP steel SAs | `dk` | data / solver | C3-folded power mean / RMS / max | Feat 1 |
+|---|---|---|---|---|---|
+| Nominal | 0 | `−6.8 pcm` | `−276 / +270` | `0.31 / 0.37 / 0.83%` | **PASS** |
+| CMP | 18 | `−24.4 pcm` | `−341 / +318` | `0.36 / 0.43 / 0.97%` | **PASS** |
+| C1D | 51 | **`−42.7 pcm`** | `−480 / +438` | `0.33 / 0.41 / 0.97%` | **FAIL (k)** |
+
+- **The k error scales with the number of DIMEP steel-diluent assemblies**, about `−0.7 pcm` per DIMEP SA. The data and solver terms both grow with them and only partly cancel.
+- **The attribution points at the same place.** The `dimep_dil+neutron_guide` region step is `+5.7 / +59.6 / +136.9 pcm` for Nominal / CMP / C1D. The DIMEP channels are also where the current-weighted `Σt1` departs most from `Σt0` (`−10%`).
+- **What to fix:** a DIMEP-specific treatment.
+  - Track A step 3: a per-region collapse spectrum for `dimep_dil`. Today it uses the inner-core MOX 0D spectrum.
+  - A current-weighted `Σt1` in the steel channels (flux-moments `Σt1` in `collapse.ml`).
+  - Track B step 4: SPH or transport-equivalence factors for the DIMEP channels.
+- **Power passes in all three presets** against the C3-folded reference. The OpenMC C3 tilt is `0.77 / 1.22 / 1.03%` RMS, against a stated per-assembly `σ ≤ 0.36%`.
+- **Diagnosis against the current-weighted CE reference** (`--sig-t1 current`; the attribution now telescopes with `Σt1`):
+  - In the MOX, the bundle's `σ_tr` matches the current-weighted reference within `0.24–0.49%`.
+  - In DIMEP it is `−2.0 / −2.6 / −3.0%` (Nominal / CMP / C1D), and `−6.1%` in the C1D rod followers.
+  - Swapping DIMEP's data for the reference moves k by `+1.7 / +12.6 / +38.9 pcm`, about `+0.76 pcm` per DIMEP SA. That would bring the three presets to about `−5 / −12 / −4 pcm`.
+  - **Cause:** Service A weights the region current as `J_g ∝ φ_g / (3 Σtr_g)` (B1 form). In a single-assembly steel channel this over-weights the Fe / Na resonance windows. Window neutrons cross the 18 cm channel without colliding, so the result is `Σt1`, and hence `σ_tr`, that is too low.
+- **Fix (Service A, `collapse.ml`):** a rational streaming limit `J_g ∝ φ_g / (3 (Σtr_g + 1/ℓ))` for the single-assembly channels (`dimep_dil`, `scp_foll`, `scp_abs`, `sac_abs`, `neutron_guide`).
+  - `ℓ = 4A/P = 17.90 cm`, the assembly pitch. The value comes from geometry, not from a fit to OpenMC.
+  - Extended regions are unchanged.
+  - It is on by default; build config `channel_streaming_limit: false` restores the old weighting.
+  - Unit-tested; the fixture outputs are byte-identical.
+  - **Not yet validated in magnitude:** rebuilding the 33G bundle needs the 1968G GENDF tapes, which exist only on Colab. Next: `scripts/colab cpu --mode jeff --fine-1968`, then the three-preset `accuracy-pass` locally.
+- **Measured locally the same day.** New `atome_service_a collapse-bundle` (with `Reader.read_bundle`) collapsed the archived raw ECCO-1968 bundle `spx_jeff33_ecco1968_v20`, once with the fix and once without. Three-preset pass, NEM, `dk` in pcm:
+
+  | Bundle | Nominal | CMP | C1D | preset spread |
+  |---|---|---|---|---|
+  | v20 production (Colab, χ matrix) | `−6.8` | `−24.4` | `−42.7` | 36 |
+  | local, fix off (no χ matrix in bundles) | `−79.2` | `−95.5` | `−117.8` | 39 |
+  | local, fix on | `−63.5` | `−69.0` | `−77.8` | **14** |
+  | **effect of the fix** | **`+15.7`** | **`+26.5`** | **`+40.0`** | |
+  | projected v20 + fix | `+8.9` | `+2.1` | `−2.7` | 12 |
+  | **v21 production (Colab rebuild at `ad48778`, measured 2026-12-18)** | **`+8.9`** | **`+2.0`** | **`−2.7`** | **12** |
+
+  - **Validated.** The Colab rebuild matches the projection to `0.1 pcm`, and all three presets now pass `k ≤ 32 pcm`.
+    - Data / solver (current-weighted CE): Nominal `+71.0 / −63.0`, CMP `+55.9 / −54.0`, C1D `+21.1 / −23.7`.
+    - C3-folded power mean / RMS / max: `0.30 / 0.36 / 0.79%`, `0.35 / 0.42 / 0.91%`, `0.28 / 0.35 / 0.86%`.
+    - Bundle: `export/v21/ecco33_1968/spx_jeff33_ecco33_1968_v20`. The archive's inner folder still carries the v20 name, so it is extracted under `v21/`.
+    - Results: `export/m10_ce_angular/analysis/v21_all`.
+  - The raw 1968G bundle of the same run has no `chi_matrix`. The writer change that stores it was not in `ad48778`.
+  - The C1D effect matches the DIMEP attribution (`+38.9`). The extra `~14 pcm` in every preset comes from the rod and guide channels.
+  - The fix removes most of the DIMEP-count dependence.
+  - The local path sits `~72 pcm` low across the board. Bundles do not store `chi_matrix` (the incident-energy fission spectrum), so a collapse from a written bundle falls back to `chi_prompt`. The production figure therefore needs the Colab rebuild, which keeps `chi_matrix` in memory. Alternatively the writer could store `chi_matrix`.
+
+**Reactivity effects (rod / void / Doppler).**
+- **New `accuracy-pass --effects`.** It solves Atome's M10 model (NEM, bundle data) in five CMP states and compares the worths with OpenMC CE statepoints in `cmp_ari/`, `cmp_void/`, `cmp_dop600/` and `cmp_dop2500/` next to `cmp/`. It reports the error, the OpenMC σ of each worth, and whether that σ meets `gate / 4`. Output: `effects.csv`.
+  - **Rod worth:** 21 SCP fully inserted (`emit-openmc-core --scp-ins 1`, Atome regions `(1, 1, 0)`). Gate `|rel| ≤ 1.8%`.
+  - **Na void:** new `emit-openmc-core --na-void core` removes the sodium of the `ic_mox` / `oc_mox` mixtures (the MOX active core). Atome sets `rho_na = 0` in the same columns. Gates `≤ 47 pcm` and `≤ 2.6%`.
+  - **Doppler:** `K_D = Δρ / ln(2500/600)` from fuel at 600 K and 2500 K. Both temperatures are exact grid points of the OpenMC JEFF-3.3 library (250, 294, 600, 900, 1200, 2500 K) and of the bundle, so there is no interpolation on either side. The wide swing makes `σ_k ≈ 6 pcm` per state enough. The hom deck heats whole fuel-zone mixtures (structure and sodium, at constant sodium density), so Atome heats `t_na` in those columns too. Gate `|rel| ≤ 3%` (fissile, the tighter value).
+- **References (local, OpenMC 0.16, done 2026-12-18):**
+  - ARI: 100k × 300 active, k = `0.94622 ± 11 pcm`.
+  - Void: 120k × 600, k = `1.05760 ± 8 pcm`.
+  - Doppler: 200k × 600 per state, k = `1.04284 ± 6 pcm` at 600 K and `1.02638 ± 6 pcm` at 2500 K.
+
+  Total about 6.5 h on the M2. Every worth σ meets `gate / 4`.
+- **Data / solver split.** `--effects` also solves each state on that state's CE-condensed cross sections (the `run_preset` split, now per state), so each error splits into a data part (bundle vs CE data) and a solver part (CE data vs OpenMC). `effects.csv` gains `ce_data_pcm`, `solver_err_pcm` and `data_err_pcm` columns.
+- **Results (v20 bundle, NEM `nz = 18`, `--sig-t1 current`; `export/m10_ce_angular/analysis/feat1_effects_split`):**
+
+  | State | Δρ vs OpenMC (pcm) | data | solver |
+  |---|---|---|---|
+  | ARO (900 K) | `−22.7` | `+31.3` | `−54.0` |
+  | ARI (21 SCP in) | `+350.9` | `+15.1` | `+335.9` |
+  | Void (MOX core) | `−312.0` | `−251.0` | `−61.0` |
+  | Doppler 600 K | `+43.2` | `+99.7` | `−56.4` |
+  | Doppler 2500 K | `−316.4` | `−252.7` | `−63.7` |
+
+  | Effect | Atome | OpenMC CE | error | solver part | data part | gate |
+  |---|---|---|---|---|---|---|
+  | Rod worth, 21 SCP | `−8,953` | `−9,326 ± 15` | **`−4.0%`** | `−4.2%` (`+390 pcm`) | `−16 pcm` | `≤ 1.8%` FAIL |
+  | Na void, MOX core | `+1,514` | `+1,804 ± 10` | **`−289 pcm` (`−16.0%`)** | `−7 pcm` (`−0.4%`) | `−282 pcm` | `≤ 47 pcm & 2.6%` FAIL |
+  | Doppler `K_D` | `−1,330` | `−1,078 ± 5.5` | **`+23.4%`** | `+0.5%` | `−247 pcm` | `≤ 3%` FAIL |
+
+  - **Rod worth is a solver error.** On exact CE data the NEM SP3 solve still under-weighs the 21 SCP by `4.2%`. The cause is the transport or mesh treatment of the homogenized B4C assemblies; APOLLO3 reaches `1.8%` with SPH equivalence on the absorbers.
+  - **Void and Doppler are data errors.** The solver reproduces both within `0.5%`. The bundle's MOX data reacts too weakly to voiding and too strongly to fuel temperature.
+    - Every region is collapsed with one spectrum, computed at the nominal state (`900 K` fuel, sodium in).
+    - Coarse f-factors are reaction-rate averages of the fine f-factors under that fixed spectrum, at one σ0 per coarse group.
+  - **The all-rods-out k passes by cancellation.** Data `+31` and solver `−54 pcm` cancel there. The steady `≈ −55..−64 pcm` solver bias of every unrodded state stays hidden behind the data error.
+    - S_N on the same CE data shows it too (`−69 / −73 pcm`), so it belongs to the 33G region data representation, not to NEM.
+  - **v21 bundle (streaming fix), 2026-12-18:** rod `−4.04%`, void `−288 pcm (−16.0%)`, `K_D +23.4%`, voided k `−287 pcm`.
+    - The fix shifts every state by `≈ +25 pcm`, so the effects do not move.
+    - Results: `analysis/v21_all`.
+- **Not covered yet:**
+  - the voided-k gate `≤ 15 pcm`, which needs `σ_k ≤ 3.75 pcm`;
+  - K_D split into fissile and fertile (`≤ 3% / ≤ 4%`), which needs two blanket-only states;
+  - the `het` ARO/ARI pair.
+
 ---
 
 ## Part VI — Recommended Phases and Decisions
@@ -1077,4 +1265,5 @@ Once M10 gates close, run a dedicated repository-wide hygiene pass to remove mil
 - **Source & test filenames:** rename all milestone-prefixed files to domain/physics names (e.g. `tests/m10_sn.rs` → `tests/sn_prism.rs`, `m8b_bench.rs` / `m8c_bench.rs` / `m8c_g4_hero.rs` / `m9_bench.rs` → `gpu_sp3_bench.rs` / `coupled_bepu_bench.rs` / `bepu_regime_a.rs` / `pin_mesh_cutout.rs`, `m7a_*` / `m7b_*` → `spx_static_*` / `nem_bench_*`).
 - **CLI subcommands, Makefile targets & scripts:** replace `m7*`/`m8*`/`m9*`/`m10*` subcommands, Makefile targets, output directories (`colab_m10_ce`, `m8c_...`), and script names with stable capability-based names (e.g. `ce-validate`, `bepu-coupled`, `pin-cutout`, `spx-static`).
 - **Docstrings, comments & report labels:** strip internal milestone tags (`M7b`, `M8c`, `M10 Feat 1`) from user-facing CLI output, API docs, and test names so only `docs/ROADMAP.md` and release notes reference roadmap milestones.
+- **CUDA C++17 & fixed-width type hygiene (`atome-cuda`):** standardize all `.cu` kernels and host/device FFI interfaces strictly onto explicit fixed-width integer types (`uint8_t`, `uint32_t`, `uint64_t`, `int32_t`, `int64_t`) and `real_t` (`double`/`float`) — eliminating bare `int`/`unsigned`/`long`/`size_t` ambiguity, signed-overflow UB, and host/device width drift; keep verified kernels branchless on `real_t` (`fmin`/`fmax`/`real_select`), compile with `--fmad=false --prec-div=true --prec-sqrt=true` + explicit `__fma_rn(a, b, c)`, and use deterministic two-pass reductions (§3.4.2).
 - **Dead code & scratch audit:** remove obsolete migration shims, temporary benchmark runners, and unused legacy fixtures once the split repos (`atome-core`, `atome-ndgen`, `atome-results`) are cut.

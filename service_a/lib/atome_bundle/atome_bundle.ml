@@ -4,6 +4,7 @@ module Types = Types
 module Hdf5 = Hdf5
 module Validate = Validate
 module Writer = Writer
+module Reader = Reader
 module Synthetic = Synthetic
 module Escape_xs = Escape_xs
 module Collapse = Collapse

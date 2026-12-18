@@ -1201,6 +1201,38 @@ module Writer = struct
   let to_string err = Format.asprintf "%a" pp err
 end
 
+module Reader = struct
+  type t =
+    | Manifest_error of
+        { path : string
+        ; detail : string
+        }
+    | Missing_dataset of string
+    | Shape_mismatch of
+        { dataset : string
+        ; expected : int
+        ; got : int
+        }
+    | Invalid_nuclide of
+        { zai : int
+        ; cause : Nuclide_id.t
+        }
+    | Hdf5_error of string
+
+  let pp fmt = function
+    | Manifest_error { path; detail } ->
+      Format.fprintf fmt "bundle manifest %s: %s" path detail
+    | Missing_dataset path -> Format.fprintf fmt "bundle.h5: missing dataset %s" path
+    | Shape_mismatch { dataset; expected; got } ->
+      Format.fprintf fmt "bundle.h5: %s has %d values, expected %d" dataset got expected
+    | Invalid_nuclide { zai; cause } ->
+      Format.fprintf fmt "bundle nuclide %d: %a" zai Nuclide_id.pp cause
+    | Hdf5_error msg -> Format.fprintf fmt "bundle.h5 read failed: %s" msg
+  ;;
+
+  let to_string err = Format.asprintf "%a" pp err
+end
+
 module Collapse = struct
   type t =
     | Missing_required_reaction of string
@@ -1814,6 +1846,7 @@ module App = struct
     | Escape_xs of Escape_xs.t
     | Validate of Validate.t
     | Writer of Writer.t
+    | Reader of Reader.t
     | Collapse of Collapse.t
     | Covariance of Covariance.t
     | Sph of Sph.t
@@ -1835,6 +1868,7 @@ module App = struct
     | Escape_xs e -> Escape_xs.pp fmt e
     | Validate e -> Validate.pp fmt e
     | Writer e -> Writer.pp fmt e
+    | Reader e -> Reader.pp fmt e
     | Collapse e -> Collapse.pp fmt e
     | Covariance e -> Covariance.pp fmt e
     | Sph e -> Sph.pp fmt e

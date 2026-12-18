@@ -281,7 +281,18 @@ let write_bundle ~out_dir (b : bundle) =
                 fid
                 (prefix ^ "/fission_spectra/nu_delayed")
                 [| i_del; g |]
-                nuc.nu_delayed
+                nuc.nu_delayed;
+              (* Incident-energy fission spectrum (row = dst, col = src), when known: a
+                 collapse from a written fine-group bundle then weights it exactly as the
+                 in-memory pipeline does. *)
+              match nuc.chi_matrix with
+              | None -> ()
+              | Some (m : csr_matrix) ->
+                let sp = prefix ^ "/fission_spectra/chi_matrix" in
+                let nnz = Array.length m.indices in
+                Hdf5.write_u32 fid (sp ^ "/indptr") [| g + 1 |] m.indptr;
+                Hdf5.write_u32 fid (sp ^ "/indices") [| nnz |] m.indices;
+                Hdf5.write_f64 fid (sp ^ "/values") [| nnz |] m.values
             in
             Array.iter
               (fun (nuc : nuclide_data) ->
