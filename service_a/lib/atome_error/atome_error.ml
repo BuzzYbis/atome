@@ -1268,6 +1268,10 @@ module Collapse = struct
         ; got : int
         ; expected : int
         }
+    | Missing_branch_region of
+        { branch : string
+        ; region : string
+        }
     | Validation of Validate.t
 
   let pp fmt = function
@@ -1322,6 +1326,12 @@ module Collapse = struct
         zai
         got
         expected
+    | Missing_branch_region { branch; region } ->
+      Format.fprintf
+        fmt
+        "state branch %s: region %s is not in the collapsed bundle"
+        branch
+        region
     | Unaligned_target_bound tgt ->
       Format.fprintf
         fmt

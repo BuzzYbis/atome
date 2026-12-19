@@ -521,6 +521,83 @@ let test_multiregion_collapse_and_region_nuclides_roundtrip () =
               (ratio.(gi) < ratio.(gj)))
         tr)
     tr;
+  (* Core-state branches: the nominal regions are those of the unbranched collapse, and a
+     branch region is the same region of a collapse in the perturbed state. *)
+  let hot =
+    List.map
+      (fun (id, t, mix) -> if id = "ic_mox" then id, 1500.0, mix else id, t, mix)
+      region_mixtures
+  in
+  let branched =
+    match
+      Collapse.collapse_bundle_multiregion_branched
+        ~target_bounds_ev:target_bounds
+        ~default_temp_k:900.0
+        ~region_mixtures
+        ~branches:
+          [ { Collapse.suffix = "1500k"; regions = [ "ic_mox" ]; region_mixtures = hot } ]
+        b4
+    with
+    | Error err -> Alcotest.fail (Atome_error.Collapse.to_string err)
+    | Ok c -> c
+  in
+  let hot_only =
+    match
+      Collapse.collapse_bundle_multiregion
+        ~target_bounds_ev:target_bounds
+        ~default_temp_k:900.0
+        ~region_mixtures:hot
+        b4
+    with
+    | Error err -> Alcotest.fail (Atome_error.Collapse.to_string err)
+    | Ok c -> c
+  in
+  Alcotest.(check (array string))
+    "branch region appended"
+    [| "ic_mox"; "steel_refl"; "ic_mox@1500k" |]
+    branched.meta.region_ids;
+  let g_c = Array.length target_bounds - 1 in
+  Alcotest.(check int)
+    "1/v rows follow the regions"
+    (3 * g_c)
+    (Array.length branched.inv_velocity_s_per_cm);
+  let sigma_of (_, (nucs : Types.nuclide_data array)) =
+    Array.map (fun (n : Types.nuclide_data) -> n.sigma_inf) nucs
+  in
+  let ff (_, (nucs : Types.nuclide_data array)) =
+    Array.map (fun (n : Types.nuclide_data) -> n.f_factors) nucs
+  in
+  for r = 0 to 1 do
+    Alcotest.(check (array (array (float 0.0))))
+      "nominal sigma_inf unchanged"
+      (sigma_of collapsed.region_nuclides.(r))
+      (sigma_of branched.region_nuclides.(r));
+    Alcotest.(check (array (array (float 0.0))))
+      "nominal f-factors unchanged"
+      (ff collapsed.region_nuclides.(r))
+      (ff branched.region_nuclides.(r))
+  done;
+  Alcotest.(check (array (array (float 0.0))))
+    "branch = ic_mox of the hot collapse"
+    (ff hot_only.region_nuclides.(0))
+    (ff branched.region_nuclides.(2));
+  Alcotest.(check bool)
+    "hot weighting changes the branch"
+    true
+    (ff branched.region_nuclides.(0) <> ff branched.region_nuclides.(2));
+  (match
+     Collapse.collapse_bundle_multiregion_branched
+       ~target_bounds_ev:target_bounds
+       ~default_temp_k:900.0
+       ~region_mixtures
+       ~branches:[ { Collapse.suffix = "void"; regions = [ "oc_mox" ]; region_mixtures } ]
+       b4
+   with
+   | Error
+       (Atome_error.Collapse.Missing_branch_region { branch = "void"; region = "oc_mox" })
+     -> ()
+   | Error err -> Alcotest.fail (Atome_error.Collapse.to_string err)
+   | Ok _ -> Alcotest.fail "branch on a missing region must fail");
   let tmp_dir =
     Filename.concat (Filename.get_temp_dir_name ()) "atome_multireg_collapse_test"
   in

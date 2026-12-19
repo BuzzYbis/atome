@@ -18,7 +18,7 @@ use atome_data::{
     ThermalHydraulicsModel, encode_strictly_ascending_f64_keys, reconstruct_core_pin_powers,
 };
 use atome_kernel::axial::{AXIAL_MAX_LAYERS, axial_zone_layers};
-use atome_kernel::cast::{u64_to_f64, usize_to_f64, usize_to_u32};
+use atome_kernel::cast::{u32_to_usize, u64_to_f64, usize_to_f64, usize_to_u32};
 use atome_kernel::hexgeom::prism_cell_index;
 use atome_kernel::perm::validate_index_map;
 use atome_mesh::{
@@ -1010,10 +1010,15 @@ pub(crate) fn spx_driver_normalized_sph(
 /// When `hom_ce` is `true`, zeroes escape cross sections (`sigma_e = 0`) and forces unit
 /// `SPH = 1.0` so results match an idealized assembly-homogenized `OpenMC` model without
 /// pin-scale Bell--Wigner--Dancoff Dancoff/SPH bias.
-fn eval_spx_column_xs_opts(
+///
+/// `reg` sets the composition, escape volume fraction and SPH normalization; `xs_reg` is the
+/// bundle region whose nuclide data and escape cross sections are used (`reg` itself, or one
+/// of its core-state branches, see [`spx_state_branches`]).
+fn eval_spx_region_xs(
     ctx: &SpxSolveCtx<'_>,
     provider: &BondarenkoXsProvider<'_>,
     reg: usize,
+    xs_reg: usize,
     (t_eff, t_na, rho_na): (f64, f64, f64),
     hom_ce: bool,
 ) -> Result<MacroXsField, String> {
@@ -1041,7 +1046,14 @@ fn eval_spx_column_xs_opts(
         let ones = vec![1.0_f64; ng];
         let zeros = vec![0.0_f64; ng];
         provider
-            .evaluate_cell_macro_xs_with_escape(reg, zais, &dens, &temps, Some(&ones), Some(&zeros))
+            .evaluate_cell_macro_xs_with_escape(
+                xs_reg,
+                zais,
+                &dens,
+                &temps,
+                Some(&ones),
+                Some(&zeros),
+            )
             .map_err(|e| format!("eval macro xs (hom_ce): {e:?}"))
     } else {
         let norm_sph = spx_driver_normalized_sph(ctx.bundle, reg, ctx.lut);
@@ -1049,11 +1061,11 @@ fn eval_spx_column_xs_opts(
         if (f_vol - 1.0).abs() > 1.0e-12 {
             let esc = ctx.bundle.escape_xs();
             let scaled_esc: Vec<f64> = (0..ng)
-                .map(|g| esc.sigma_e_cm_inv[reg * ng + g] * f_vol)
+                .map(|g| esc.sigma_e_cm_inv[xs_reg * ng + g] * f_vol)
                 .collect();
             provider
                 .evaluate_cell_macro_xs_with_escape(
-                    reg,
+                    xs_reg,
                     zais,
                     &dens,
                     &temps,
@@ -1063,10 +1075,223 @@ fn eval_spx_column_xs_opts(
                 .map_err(|e| format!("eval macro xs (scaled escape): {e:?}"))
         } else {
             provider
-                .evaluate_cell_macro_xs(reg, zais, &dens, &temps, norm_sph.as_deref())
+                .evaluate_cell_macro_xs(xs_reg, zais, &dens, &temps, norm_sph.as_deref())
                 .map_err(|e| format!("eval macro xs: {e:?}"))
         }
     }
+}
+
+/// Fuel temperature `[K]` of the unbranched fuel-zone data: Service A collapses the nominal
+/// regions with fuel at 900 K (`Collapse.default_spx_region_mixtures`).
+const SPX_BRANCH_NOMINAL_FUEL_K: f64 = 900.0;
+/// Sodium state of the unbranched data: 720 K at the core pressure (Service A
+/// `spx_n_na_pure_720k`, the density the accuracy decks use).
+const SPX_BRANCH_NOMINAL_NA: (f64, f64) = (720.0, 2.0e5);
+/// Lowest void-branch weight: sodium denser than nominal extrapolates the void branch at most
+/// 25 % the other way.
+const SPX_BRANCH_MIN_VOID_W: f64 = -0.25;
+
+/// Core-state branch regions of one bundle region (Service A `<region>@void` and
+/// `<region>@<T>k`, see `Collapse.default_spx_state_branches`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SpxBranchSet {
+    /// Region collapsed with the MOX sodium removed.
+    void: Option<usize>,
+    /// `(fuel temperature [K], region)` ascending, the nominal `(900 K, region)` included;
+    /// empty without temperature branches.
+    temps: Vec<(f64, usize)>,
+}
+
+/// Branch sets indexed by bundle region (empty sets for regions without branches, and for
+/// bundles written before branches existed).
+pub(crate) fn spx_state_branches(ids: &[String]) -> Vec<SpxBranchSet> {
+    let mut sets = vec![SpxBranchSet::default(); ids.len()];
+    for (i, id) in ids.iter().enumerate() {
+        let Some((base, tag)) = id.split_once('@') else {
+            continue;
+        };
+        let Some(b) = ids.iter().position(|r| r == base) else {
+            continue;
+        };
+        if tag == "void" {
+            sets[b].void = Some(i);
+        } else if let Some(t) = tag
+            .strip_suffix('k')
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|t| t.is_finite() && *t > 0.0)
+        {
+            sets[b].temps.push((t, i));
+        }
+    }
+    for (b, set) in sets.iter_mut().enumerate() {
+        if !set.temps.is_empty() {
+            set.temps.push((SPX_BRANCH_NOMINAL_FUEL_K, b));
+            set.temps.sort_by(|x, y| x.0.total_cmp(&y.0));
+        }
+    }
+    sets
+}
+
+/// `(coefficient, bundle region)` terms of one column's cross sections (coefficients sum to
+/// one). Temperature: linear in `ln T` between the two neighbouring points, clamped to the
+/// branch range. Void: `w (void - nominal)` with `w = 1 - n_Na / n_Na,nominal`. The nominal
+/// state gives the single term `(1, reg)`, so unbranched results are unchanged.
+fn spx_branch_terms(set: &SpxBranchSet, reg: usize, t_fuel: f64, w_void: f64) -> Vec<(f64, usize)> {
+    let mut terms: Vec<(f64, usize)> = Vec::with_capacity(4);
+    let mut add = |c: f64, r: usize| {
+        if c == 0.0 {
+            return;
+        }
+        match terms.iter_mut().find(|(_, q)| *q == r) {
+            Some(t) => t.0 += c,
+            None => terms.push((c, r)),
+        }
+    };
+    match set.temps.as_slice() {
+        [] | [_] => add(1.0, reg),
+        pts => {
+            let (lo_t, hi_t) = (pts[0].0, pts[pts.len() - 1].0);
+            let t = t_fuel.clamp(lo_t, hi_t);
+            let k = pts
+                .windows(2)
+                .position(|w| t < w[1].0)
+                .unwrap_or(pts.len() - 2);
+            let ((t0, r0), (t1, r1)) = (pts[k], pts[k + 1]);
+            let a = ((t / t0).ln() / (t1 / t0).ln()).clamp(0.0, 1.0);
+            add(1.0 - a, r0);
+            add(a, r1);
+        }
+    }
+    if let Some(v) = set.void {
+        add(w_void, v);
+        add(-w_void, reg);
+    }
+    terms.retain(|(c, _)| *c != 0.0);
+    terms
+}
+
+/// `sum_i c_i xs_i` over one-cell fields (`sum c_i = 1`). Cross sections, spectra, delayed
+/// fractions and `1 / v` blend linearly; `D0 = 1 / (3 Sigma_tr)` follows the blended
+/// `Sigma_tr` and `1 / D2` blends linearly, as [`BondarenkoXsProvider`] builds them; the `P0`
+/// scattering matrices blend on the union of their patterns (diagonal always kept).
+///
+/// # Errors
+/// Returns `Err` if a scattering index does not fit `u32`.
+fn combine_cell_xs(parts: &[(f64, MacroXsField)]) -> Result<MacroXsField, String> {
+    let first = &parts[0].1;
+    let ng = first.n_groups;
+    let lin = |f: fn(&MacroXsField) -> &Vec<f64>| -> Vec<f64> {
+        let mut out = vec![0.0_f64; f(first).len()];
+        for (c, x) in parts {
+            for (o, v) in out.iter_mut().zip(f(x)) {
+                *o += c * v;
+            }
+        }
+        out
+    };
+    let sig_tr = lin(|x| &x.sig_tr);
+    let d0 = sig_tr
+        .iter()
+        .map(|&s| 1.0 / (3.0 * s.max(1.0e-12)))
+        .collect();
+    let mut inv_d2 = vec![0.0_f64; ng];
+    for (c, x) in parts {
+        for (o, d) in inv_d2.iter_mut().zip(&x.d2) {
+            *o += c / d.max(1.0e-300);
+        }
+    }
+    let d2 = inv_d2.iter().map(|&v| 1.0 / v.max(1.0e-12)).collect();
+    let mut dense = vec![0.0_f64; ng * ng];
+    for (c, x) in parts {
+        let m = &x.sig_s0_cells[0];
+        for row in 0..ng.min(m.indptr.len().saturating_sub(1)) {
+            let (s, e) = (u32_to_usize(m.indptr[row]), u32_to_usize(m.indptr[row + 1]));
+            for (&col, &v) in m.indices[s..e].iter().zip(&m.values[s..e]) {
+                if let Some(slot) = dense.get_mut(row * ng + u32_to_usize(col)) {
+                    *slot += c * v;
+                }
+            }
+        }
+    }
+    let mut indptr = Vec::with_capacity(ng + 1);
+    let mut indices = Vec::new();
+    let mut values = Vec::new();
+    indptr.push(0_u32);
+    for row in 0..ng {
+        for col in 0..ng {
+            let v = dense[row * ng + col];
+            if v != 0.0 || col == row {
+                indices.push(usize_to_u32(col).map_err(|e| format!("scatter column: {e:?}"))?);
+                values.push(v);
+            }
+        }
+        indptr.push(usize_to_u32(indices.len()).map_err(|e| format!("scatter nnz: {e:?}"))?);
+    }
+    Ok(MacroXsField {
+        n_cells: 1,
+        n_groups: ng,
+        delayed_groups: first.delayed_groups,
+        sig_t: lin(|x| &x.sig_t),
+        sig_tr,
+        sig_t2: lin(|x| &x.sig_t2),
+        d0,
+        d2,
+        sig_a: lin(|x| &x.sig_a),
+        nu_sig_f: lin(|x| &x.nu_sig_f),
+        kappa_prompt_sig_f: lin(|x| &x.kappa_prompt_sig_f),
+        kappa_decay_sig_f: lin(|x| &x.kappa_decay_sig_f),
+        chi: lin(|x| &x.chi),
+        chi_p: lin(|x| &x.chi_p),
+        chi_d: lin(|x| &x.chi_d),
+        beta_i: lin(|x| &x.beta_i),
+        inv_vel: lin(|x| &x.inv_vel),
+        sig_s0_cells: vec![CsrMatrixF64 {
+            n_rows: first.sig_s0_cells[0].n_rows,
+            n_cols: first.sig_s0_cells[0].n_cols,
+            indptr,
+            indices,
+            values,
+        }],
+    })
+}
+
+/// Cross sections of one column state: the region's own data at the nominal state, else the
+/// blend of its core-state branches ([`spx_branch_terms`]).
+fn eval_spx_column_xs_opts(
+    ctx: &SpxSolveCtx<'_>,
+    provider: &BondarenkoXsProvider<'_>,
+    branches: &[SpxBranchSet],
+    n_na_nominal: f64,
+    reg: usize,
+    state: (f64, f64, f64),
+    hom_ce: bool,
+) -> Result<MacroXsField, String> {
+    let Some(set) = branches
+        .get(reg)
+        .filter(|b| b.void.is_some() || !b.temps.is_empty())
+    else {
+        return eval_spx_region_xs(ctx, provider, reg, reg, state, hom_ce);
+    };
+    let n_na = if state.2 <= 0.0 {
+        0.0
+    } else {
+        SodiumFinkLeibowitz::atom_density_b_cm(state.2).map_err(|e| format!("na density: {e:?}"))?
+    };
+    let w_void = if n_na_nominal > 0.0 {
+        (1.0 - n_na / n_na_nominal).clamp(SPX_BRANCH_MIN_VOID_W, 1.0)
+    } else {
+        0.0
+    };
+    let terms = spx_branch_terms(set, reg, state.0, w_void);
+    // One term carries the whole weight (the coefficients sum to one): no blend.
+    if let [(_, r)] = terms.as_slice() {
+        return eval_spx_region_xs(ctx, provider, reg, *r, state, hom_ce);
+    }
+    let parts = terms
+        .iter()
+        .map(|&(c, r)| Ok((c, eval_spx_region_xs(ctx, provider, reg, r, state, hom_ce)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    combine_cell_xs(&parts)
 }
 
 /// Packs the per-cell macroscopic cross sections of one core state, optionally forcing pure
@@ -1121,9 +1346,17 @@ pub(crate) fn pack_spx_macro_xs_opts(
         return Err("spx column-to-state map is not a total index map (C15)".to_string());
     }
 
+    let branches = spx_state_branches(&m.region_ids);
+    let (t_na0, p_na0) = SPX_BRANCH_NOMINAL_NA;
+    let n_na_nominal = SodiumFinkLeibowitz
+        .density(Kelvin::new(t_na0), Pascal::new(p_na0))
+        .and_then(SodiumFinkLeibowitz::atom_density_b_cm)
+        .map_err(|e| format!("nominal Na density: {e:?}"))?;
     let state_xs_res: Vec<Result<MacroXsField, String>> = states
         .par_iter()
-        .map(|&(reg, state)| eval_spx_column_xs_opts(ctx, &provider, reg, state, hom_ce))
+        .map(|&(reg, state)| {
+            eval_spx_column_xs_opts(ctx, &provider, &branches, n_na_nominal, reg, state, hom_ce)
+        })
         .collect();
     let mut state_xs = Vec::with_capacity(states.len());
     for r in state_xs_res {
@@ -3580,6 +3813,102 @@ pub(crate) fn bepu_out(coupled: &SpxCoupledOut) -> Result<SpxBepuOut, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_branches_parse_and_weights() {
+        let ids: Vec<String> = [
+            "ic_mox",
+            "oc_mox",
+            "rad_blanket",
+            "ic_mox@void",
+            "ic_mox@600k",
+            "ic_mox@2500k",
+            "ic_mox@1500k",
+            "rad_blanket@600k",
+            "oc_mox@bogus",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let sets = spx_state_branches(&ids);
+        assert_eq!(sets[0].void, Some(3));
+        assert_eq!(
+            sets[0].temps,
+            vec![(600.0, 4), (900.0, 0), (1500.0, 6), (2500.0, 5)]
+        );
+        assert_eq!(sets[1], SpxBranchSet::default(), "unknown tags are ignored");
+        assert_eq!(sets[2].temps, vec![(600.0, 7), (900.0, 2)]);
+        assert!(sets[3].temps.is_empty() && sets[3].void.is_none());
+
+        // Nominal state: the region's own data only.
+        assert_eq!(spx_branch_terms(&sets[0], 0, 900.0, 0.0), vec![(1.0, 0)]);
+        // Grid points select one branch.
+        assert_eq!(spx_branch_terms(&sets[0], 0, 600.0, 0.0), vec![(1.0, 4)]);
+        assert_eq!(spx_branch_terms(&sets[0], 0, 2500.0, 0.0), vec![(1.0, 5)]);
+        // Clamped beyond the range.
+        assert_eq!(spx_branch_terms(&sets[0], 0, 300.0, 0.0), vec![(1.0, 4)]);
+        assert_eq!(spx_branch_terms(&sets[0], 0, 3000.0, 0.0), vec![(1.0, 5)]);
+        // ln T interpolation between neighbours.
+        let t = (900.0_f64 * 1500.0).sqrt();
+        let terms = spx_branch_terms(&sets[0], 0, t, 0.0);
+        assert_eq!(terms.len(), 2);
+        assert!((terms[0].0 - 0.5).abs() < 1e-12 && terms[0].1 == 0);
+        assert!((terms[1].0 - 0.5).abs() < 1e-12 && terms[1].1 == 6);
+        // Full void at nominal temperature: the void branch only.
+        assert_eq!(spx_branch_terms(&sets[0], 0, 900.0, 1.0), vec![(1.0, 3)]);
+        // Partial void on a hot column: temperature blend plus the void delta.
+        let terms = spx_branch_terms(&sets[0], 0, 2500.0, 0.25);
+        let sum: f64 = terms.iter().map(|(c, _)| c).sum();
+        assert!((sum - 1.0).abs() < 1e-12);
+        assert!(terms.contains(&(1.0, 5)) && terms.contains(&(0.25, 3)));
+        assert!(terms.contains(&(-0.25, 0)));
+        // A region without branches is untouched by any state.
+        assert_eq!(spx_branch_terms(&sets[1], 1, 2500.0, 1.0), vec![(1.0, 1)]);
+    }
+
+    #[test]
+    fn combine_cell_xs_is_linear() {
+        let cell = |v: f64| MacroXsField {
+            n_cells: 1,
+            n_groups: 2,
+            delayed_groups: 1,
+            sig_t: vec![v, 2.0 * v],
+            sig_tr: vec![v, v],
+            sig_t2: vec![v, v],
+            d0: vec![1.0 / (3.0 * v); 2],
+            d2: vec![1.0 / v; 2],
+            sig_a: vec![0.1 * v; 2],
+            nu_sig_f: vec![0.2 * v; 2],
+            kappa_prompt_sig_f: vec![0.3 * v; 2],
+            kappa_decay_sig_f: vec![0.0; 2],
+            chi: vec![1.0, 0.0],
+            chi_p: vec![1.0, 0.0],
+            chi_d: vec![1.0, 0.0],
+            beta_i: vec![0.003],
+            inv_vel: vec![v; 2],
+            sig_s0_cells: vec![CsrMatrixF64 {
+                n_rows: 2,
+                n_cols: 2,
+                indptr: vec![0, 1, 3],
+                indices: vec![0, 0, 1],
+                values: vec![0.5 * v, 0.1 * v, 0.6 * v],
+            }],
+        };
+        let one = combine_cell_xs(&[(1.0, cell(2.0))]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(one.sig_t, cell(2.0).sig_t);
+        let mix = combine_cell_xs(&[(0.25, cell(2.0)), (0.75, cell(4.0))])
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!((mix.sig_t[1] - 7.0).abs() < 1e-12);
+        assert!((mix.d0[0] - 1.0 / (3.0 * 3.5)).abs() < 1e-12);
+        assert!((mix.d2[0] - 1.0 / 3.5).abs() < 1e-12);
+        let s = &mix.sig_s0_cells[0];
+        assert_eq!(
+            (s.indptr.clone(), s.indices.clone()),
+            (vec![0, 1, 3], vec![0, 0, 1])
+        );
+        assert!((s.values[0] - 1.75).abs() < 1e-12);
+        assert!((s.values[1] - 0.35).abs() < 1e-12 && (s.values[2] - 2.1).abs() < 1e-12);
+    }
 
     fn test_lut() -> SpxRegionIndices {
         SpxRegionIndices {

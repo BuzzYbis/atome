@@ -50,6 +50,7 @@ type build_config =
   ; current_spectrum : float array option
   ; auto_slowing_down : bool
   ; channel_streaming_limit : bool
+  ; state_branches : bool
   ; slowing_down_temp_k : float
   ; bell_factor : float
   ; mean_chord_cm : float array
@@ -1102,13 +1103,19 @@ let build_bundle ?(log = Atome_log.noop) ~(out_dir : string) (cfg : build_config
                                collapse_with ~tgt ~fl ~cur:cfg.current_spectrum
                              | Some tgt, None when cfg.auto_slowing_down ->
                                let t_col = Unix.gettimeofday () in
+                               let branches =
+                                 if cfg.state_branches
+                                 then Collapse.default_spx_state_branches ()
+                                 else []
+                               in
                                (match
-                                  Collapse.collapse_bundle_multiregion
+                                  Collapse.collapse_bundle_multiregion_branched
                                     ~log
                                     ~validate:false
                                     ~channel_streaming:cfg.channel_streaming_limit
                                     ~target_bounds_ev:tgt
                                     ~default_temp_k:cfg.slowing_down_temp_k
+                                    ~branches
                                     raw_bundle
                                 with
                                 | Error e -> Error (Atome_error.App.Collapse e)
@@ -1135,7 +1142,20 @@ let build_bundle ?(log = Atome_log.noop) ~(out_dir : string) (cfg : build_config
                                     with
                                     | Error e -> Error (Atome_error.App.Pipeline e)
                                     | Ok reg_iv ->
-                                      Ok { collapsed with inv_velocity_s_per_cm = reg_iv }))
+                                      (* The state-branch regions follow the configured
+                                         regions: keep their collapsed [1/v] rows. *)
+                                      let iv = collapsed.inv_velocity_s_per_cm in
+                                      let n_base = Array.length reg_iv in
+                                      let branch_iv =
+                                        if Array.length iv > n_base
+                                        then Array.sub iv n_base (Array.length iv - n_base)
+                                        else [||]
+                                      in
+                                      Ok
+                                        { collapsed with
+                                          inv_velocity_s_per_cm =
+                                            Array.append reg_iv branch_iv
+                                        }))
                              | None, None ->
                                if cfg.region_spectra = []
                                then Ok raw_bundle
@@ -1388,6 +1408,14 @@ let load_build_config_json ?(log = Atome_log.noop) path
       | `Null -> true
       | v -> U.to_bool v
     in
+    (* Core-state branch regions (voided MOX, fuel at 600 / 1500 / 2500 K) next to the
+       nominal ones (Collapse.default_spx_state_branches); [false] writes nominal data
+       only. *)
+    let state_branches =
+      match U.member "state_branches" j with
+      | `Null -> true
+      | v -> U.to_bool v
+    in
     let slowing_down_temp_k =
       match U.member "slowing_down_temp_k" j with
       | `Null -> 900.0
@@ -1424,6 +1452,7 @@ let load_build_config_json ?(log = Atome_log.noop) path
       ; current_spectrum
       ; auto_slowing_down
       ; channel_streaming_limit
+      ; state_branches
       ; slowing_down_temp_k
       ; bell_factor
       ; mean_chord_cm

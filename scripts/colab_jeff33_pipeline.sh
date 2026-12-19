@@ -505,7 +505,9 @@ for spec in "${NUCLIDES[@]}"; do
       done
     else
       cached=0
-      if [[ -s "${gendf_path}" ]]; then
+      # A cached tape counts only if the deck that made it is the one emitted now: a changed
+      # deck (e.g. UNRESR -> PURR) must reprocess, not silently reuse old tapes.
+      if [[ -s "${gendf_path}" ]] && cmp -s "${deck_path}" "${gendf_path}.deck"; then
         cached=1
         for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
           IFS=':' read -r _ _ tape_path <<< "${out}"
@@ -536,7 +538,7 @@ for spec in "${NUCLIDES[@]}"; do
       if [[ "${DRY_RUN}" -eq 1 ]]; then
         printf '[dry-run] (cd %s && ln -sf %s tape20 && %s < %s > njoy.log 2> njoy_listing.txt && cp tape25 %s)\n' \
           "${fine_run_dir}" "${endf_path}" "${NJOY_BIN}" "${fine_deck}" "${fine_gendf}"
-      elif [[ -s "${fine_gendf}" ]]; then
+      elif [[ -s "${fine_gendf}" ]] && cmp -s "${fine_deck}" "${fine_gendf}.deck"; then
         echo "[colab-jeff33] reusing cached ${fine_gendf}"
       else
         command -v "${NJOY_BIN}" >/dev/null 2>&1 || { echo "error: ${NJOY_BIN} not found (pass --install-njoy or --skip-njoy)" >&2; exit 1; }
@@ -566,6 +568,8 @@ run_one_njoy_job() {
     return 1
   fi
   cp "${run_dir}/tape25" "${gendf_path}"
+  # Record the deck next to the tape: the cache is reused only while the deck is unchanged.
+  cp "${deck_path}" "${gendf_path}.deck"
   if [[ -n "${err_joined}" ]]; then
     local out mfcov unit tape_path
     IFS=';' read -r -a err_items <<< "${err_joined}"

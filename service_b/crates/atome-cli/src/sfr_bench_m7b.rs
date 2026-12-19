@@ -3014,7 +3014,7 @@ mod tests {
     }
 
     /// 33-group NEM convergence reproducer (`docs/REVIEW.md` §19.3): the SPX core on
-    /// `ATOME_NEM_DIAG=<hex1|tri1>:<nz>[:sector]` (default `hex1:6`) at the M10 Feat 2 `precision`
+    /// `ATOME_NEM_DIAG=<hex1|tri1|tri2>:<nz>[:sector]` (default `hex1:6`) at the M10 Feat 2 `precision`
     /// tier (`ATOME_M10_NEM_TOL=basic|production|standard` for the others), `ATOME_NEM_TL=flat` for
     /// flat transverse leakage, `ATOME_NEM_FACE=<i>` to print a face's cells and regions. `hex1:6` stalls after 200
     /// outers in 19 s on the M2 (`D_hat` residual 1.8e-2, set by the near-void plenum faces); the
@@ -3024,10 +3024,10 @@ mod tests {
     fn m10_nem33g_diag() {
         let spec = std::env::var("ATOME_NEM_DIAG").unwrap_or_else(|_| "hex1:6".to_owned());
         let parts: Vec<&str> = spec.split(':').collect();
-        let sub = if parts[0] == "tri1" {
-            HexSubdivision::Tri(1)
-        } else {
-            HexSubdivision::Hex1
+        let sub = match parts[0] {
+            "tri1" => HexSubdivision::Tri(1),
+            "tri2" => HexSubdivision::Tri(2),
+            _ => HexSubdivision::Hex1,
         };
         let nz: usize = parts.get(1).map_or(6, |v| v.parse().unwrap());
         let sector = parts.get(2).is_some_and(|v| *v == "sector");

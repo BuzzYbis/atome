@@ -158,8 +158,17 @@ let emit_errorr_deck ~log za_s mat_s out_file mfcovs_s =
     [build-from-endf] path with [auto_slowing_down]) and writes the 33-group bundle. The
     incident-energy [chi_matrix] is used when the input bundle stores it (older bundles
     fall back to [chi_prompt]); fine-group covariances are dropped (they cannot be
-    collapsed). *)
-let collapse_bundle_dir ~log ~channel_streaming in_dir out_dir =
+    collapsed). [branches] also stores the core-state branch regions
+    ([Collapse.default_spx_state_branches]). *)
+let collapse_bundle_dir
+  ~log
+  ~channel_streaming
+  ?(region_mixtures = Collapse.default_spx_region_mixtures)
+  ?(state_tag = "")
+  ~branches
+  in_dir
+  out_dir
+  =
   match Reader.read_bundle in_dir with
   | Error err ->
     [%log.t.error
@@ -182,11 +191,18 @@ let collapse_bundle_dir ~log ~channel_streaming in_dir out_dir =
             ~nuclides:(dropped : int)];
         { b with covariances = [||] })
     in
+    let branches =
+      if branches
+      then Collapse.default_spx_state_branches ~base:region_mixtures ()
+      else []
+    in
     (match
-       Collapse.collapse_bundle_multiregion
+       Collapse.collapse_bundle_multiregion_branched
          ~log
          ~channel_streaming
          ~target_bounds_ev:(Array.map Atome_units.Units.ev Synthetic.ecco33_bounds_ev)
+         ~region_mixtures
+         ~branches
          b
      with
      | Error err ->
@@ -194,7 +210,9 @@ let collapse_bundle_dir ~log ~channel_streaming in_dir out_dir =
          log "bundle collapse failed" ~error:(Atome_error.Collapse.to_string err : string)];
        exit 1
      | Ok c ->
-       let tag = if channel_streaming then "+LOCAL33" else "+LOCAL33-NOSTREAM" in
+       let tag =
+         (if channel_streaming then "+LOCAL33" else "+LOCAL33-NOSTREAM") ^ state_tag
+       in
        let c = { c with meta = { c.meta with library_id = c.meta.library_id ^ tag } } in
        (match Writer.write_bundle ~out_dir c with
         | Error err ->
@@ -203,6 +221,44 @@ let collapse_bundle_dir ~log ~channel_streaming in_dir out_dir =
           exit 1
         | Ok sha ->
           Printf.printf "wrote collapsed bundle to %s (bundle_sha256=%s)\n" out_dir sha))
+;;
+
+(** Region mixtures and library-id tag of one perturbed core state for [collapse-bundle]
+    (see [Collapse.spx_state_region_mixtures]). *)
+let state_region_mixtures ~void_mox ~fuel_temp_k =
+  let tag =
+    (if void_mox then "+VOIDMOX" else "")
+    ^
+    match fuel_temp_k with
+    | Some t -> Printf.sprintf "+FUEL%.0fK" t
+    | None -> ""
+  in
+  Collapse.spx_state_region_mixtures ~void_mox ~fuel_temp_k (), tag
+;;
+
+type collapse_flags =
+  { stream : bool
+  ; void_mox : bool
+  ; fuel_temp_k : float option
+  ; branches : bool
+  }
+
+(** [collapse-bundle] flags: [--no-channel-streaming], [--void-mox], [--fuel-temp <K>],
+    [--branches]. [None] on an unknown flag or a non-positive temperature. *)
+let parse_collapse_flags flags =
+  let rec go acc = function
+    | [] -> Some acc
+    | "--no-channel-streaming" :: rest -> go { acc with stream = false } rest
+    | "--void-mox" :: rest -> go { acc with void_mox = true } rest
+    | "--branches" :: rest -> go { acc with branches = true } rest
+    | "--fuel-temp" :: t :: rest ->
+      (match Float.of_string_opt t with
+       | Some tk when Float.is_finite tk && tk > 0.0 ->
+         go { acc with fuel_temp_k = Some tk } rest
+       | _ -> None)
+    | _ -> None
+  in
+  go { stream = true; void_mox = false; fuel_temp_k = None; branches = false } flags
 ;;
 
 (** Summary of one NJOY ERRORR output tape (what [build-from-endf] will read from it). *)
@@ -326,10 +382,25 @@ let run () =
     emit_and_report ~log out_dir "synthetic-b10" (Synthetic.make_b10_absorber_test ())
   | [ _; "emit-synthetic-spx-v15"; out_dir ] ->
     emit_and_report ~log out_dir "synthetic-spx-v15" (Synthetic.make_spx_v15_ecco33 ())
-  | [ _; "collapse-bundle"; in_dir; out_dir ] ->
-    collapse_bundle_dir ~log ~channel_streaming:true in_dir out_dir
-  | [ _; "collapse-bundle"; in_dir; out_dir; "--no-channel-streaming" ] ->
-    collapse_bundle_dir ~log ~channel_streaming:false in_dir out_dir
+  | _ :: "collapse-bundle" :: in_dir :: out_dir :: flags ->
+    (match parse_collapse_flags flags with
+     | None ->
+       Printf.eprintf
+         "usage: atome_service_a collapse-bundle <in_dir> <out_dir> \
+          [--no-channel-streaming] [--void-mox] [--fuel-temp <K>] [--branches]\n";
+       exit 2
+     | Some f ->
+       let region_mixtures, state_tag =
+         state_region_mixtures ~void_mox:f.void_mox ~fuel_temp_k:f.fuel_temp_k
+       in
+       collapse_bundle_dir
+         ~log
+         ~channel_streaming:f.stream
+         ~region_mixtures
+         ~state_tag
+         ~branches:f.branches
+         in_dir
+         out_dir)
   | [ _; "build-from-endf"; config_json; out_dir ] ->
     (match Pipeline.load_build_config_json ~log config_json with
      | Error err ->
@@ -529,9 +600,10 @@ let run () =
        win; default info,text on stderr) <version | emit-synthetic-2g <dir> | \
        emit-synthetic-ecco33 <dir> | emit-synthetic-b10 <dir> | emit-synthetic-spx-v15 \
        <dir> | build-from-endf <cfg.json> <dir> | collapse-bundle <in_dir> <out_dir> \
-       [--no-channel-streaming] | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> \
-       <G> <out.json> | sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> \
-       | pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | emit-njoy-deck \
+       [--no-channel-streaming] [--void-mox] [--fuel-temp <K>] [--branches] | \
+       sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> <out.json> | \
+       sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> | \
+       pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | emit-njoy-deck \
        <za> <mat> <file> | emit-njoy-errorr-deck <za> <mat> <file> [33,31,35] | \
        inspect-errorr <tape> | emit-openmc-supercell <dir> | emit-openmc-tier1-decks \
        <dir>>\n";

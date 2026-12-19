@@ -1020,6 +1020,49 @@ Confirmed across all three CEA SFR reference programs — **Phénix EoL** (IAEA-
 - **`accuracy-pass` `reference_ok`** uses `σ_k ≤ 10 pcm`; tighten it to the per-state values above (`8 pcm` nominal, `3.75 pcm` voided, `3.2 pcm` Doppler).
 - **Solver iteration error** must also stay `≤ 1/10` of the tightest gate (`≤ 1.5 pcm`, `≤ 0.05%` power). `--tol basic` stops on `k_tol 1e-5` / `flux_tol 1e-3`, measured as the change between iterations; confirm it against `--tol precision` on one case.
 
+#### Publication-grade references (deferred; costed 2026-12-18)
+
+The 2026-12-17/18 local references already meet `σ ≤ gate / 4` for every gate except voided k. Tighter runs **change no verdict**. They sharpen the claims for publication:
+- k bias across the three presets: bound from `~12` to `~6 pcm` at 95%;
+- assembly-power noise: about 1.6× lower;
+- voided k: the gate becomes decidable.
+
+**Measured throughput, M2, OpenMC 0.16, 8 threads, hom deck:**
+- active batches with the accuracy tallies (incl. 8 μ-histogram and 9 SH current): `~18k` histories/s (`c1d` / `nominal`: 60M active in `3,253–3,389 s`; `cmp_void`: 72M in `4,016 s`);
+- inactive batches, no tallies: `~42k` histories/s;
+- initialization: seconds once the library is cached;
+- the Colab G4 CPU is slower (`36.8k` vs `57k` inactive histories/s measured earlier).
+
+| Run | Today | Target | Histories | Est. time (M2) |
+|---|---|---|---|---|
+| `cmp`, `c1d`, `nominal` | `σ_k ≈ 8.2–8.8 pcm` (100k × 600) | `σ_k = 5 pcm` | 2.7× (≈ 162M active each) | **~2.6 h each, ~8 h total** with today's tallies. k + power only (no tallies 8/9) should be faster, at most ~2.3× (the inactive rate), not measured |
+| `cmp_void` | `σ_k = 8 pcm` (120k × 600) | `σ_k ≤ 3.75 pcm` (voided-k gate) | 4.6× (≈ 330M active) | **~5 h** |
+| `cmp_ari` | `σ_k = 11 pcm` | — | — | none: rod-worth σ is `0.15%` vs `0.45%` needed |
+| `cmp_dop600`, `cmp_dop2500` | `σ_k = 6 pcm` | — | — | none: `K_D` σ is `0.52%` vs `0.75%` needed |
+
+- **Use seeds, not one long run.** Three independent seeds at `σ ≈ 8.7 pcm` each (0.9× today's histories) combine to `5 pcm` at the same total cost. Their spread also measures the true σ, which batch statistics underestimate in this large core (C3-asymmetry note above).
+- **Rerun the angular tallies (8/9) only if the deck changes.** Today's runs already give the CE-data split at `σ ≈ 8 pcm`.
+- Order: `cmp_void` first (it unlocks a gate), then the three presets overnight. Total about 13 h on the M2.
+
+**Publication requirement (Decision, 2026-12-18): any paper needs an OpenMC reference at `σ_k ≤ 2 pcm` per state.**
+- At today's `σ_k ≈ 8–9 pcm` the claimed agreement (`+8.9 / +2.0 / −2.7 pcm`) is below the reference resolution. A reviewer can only accept "within `±16–18 pcm`".
+- At `2 pcm` each preset's error is resolved (`±4 pcm`, 2σ), the bias across presets is known to about `±2.3 pcm`, void worth to `~0.16%` and `K_D` to `~0.2%`.
+- How: independent seeds per state, k and power tallies only (today's runs already give the CE-data split), source started from Atome's converged fission source. The seed spread gives the true σ.
+- Run it after the effects pass and the data / solver components shrink (no reliance on cancellation). Ideally in the same campaign as the `het` ARO/ARI pair.
+
+**Estimated σ per state for 48 h of compute on the 7-state `hom` pack** (`cmp`, `c1d`, `nominal`, ARI, void, Doppler 600 / 2500 K). Basis: `σ = 8.4 pcm × √(60M / histories)`.
+
+| Platform (48 h) | Throughput assumption | σ per state, k + power only | with tallies 8/9 |
+|---|---|---|---|
+| 48-vCPU x86 | ~4× the M2 (estimate) | **~1.1 pcm** | ~1.5 pcm |
+| M2, 8 threads | ~35k histories/s (estimated; 18k measured with all tallies) | **~2.2 pcm** | ~3.1 pcm |
+| Colab high-RAM, ~8 vCPU | 0.4–0.65× the M2 (a Colab GPU VM measured 0.65×) | **~2.7–3.2 pcm** | ~3.7–4.4 pcm |
+| OVHcloud VPS-2, 6 vCPU / 12 GB (owner's; runs for days unattended) | ~0.4–0.6× the M2 (estimate) | ~3–3.5 pcm in 48 h; **`σ ≤ 2 pcm` in ~4–6 days** (`~7.4e9` histories for the 7 states) | — |
+
+- Before committing 2 days on Colab or the VPS, time a 10-minute `cmp` run there (`nproc`). The OpenMC data subset is 420 MB, so 12 GB of RAM is enough.
+- Colab runtimes get recycled: write statepoints every ~50 batches, copy them to Drive, resume with `openmc --restart`.
+- `het` decks cost several times more per history. Time one short run before sizing a `het` campaign.
+
 ### New CPU & GPU Benchmark Suite & Timing Objectives (M10 CEA Parity)
 
 > **Parked until Feat 1 passes** (accuracy before performance). Targets must be no looser than results already measured. The m8b G4 row's `≤ 1.5 s` is looser than the measured `0.938 s`: keep `≤ 0.94 s` unless the `coarse.rs` correctness fix is shown to cost time. The OpenMC pack row's `≤ 45 min` assumed `800/200` batches; the precision budget needs ~4–25× today's histories per state.
@@ -1223,6 +1266,84 @@ Even OpenMC-condensed 33G cross sections sit at `+387.0 pcm` with SP3 NEM (`Tri(
   - **v21 bundle (streaming fix), 2026-12-18:** rod `−4.04%`, void `−288 pcm (−16.0%)`, `K_D +23.4%`, voided k `−287 pcm`.
     - The fix shifts every state by `≈ +25 pcm`, so the effects do not move.
     - Results: `analysis/v21_all`.
+- **Fixes for the effects (2026-12-18, local A/B on the v21 raw ECCO-1968 bundle; `analysis/local_*`).**
+  - **Core-state branches (Service A + Service B).**
+    - Service A also collapses voided MOX (`@void`) and fuel-zone regions at 600 / 1500 / 2500 K (`@600k` …) and stores them as extra regions; Service B blends them by sodium density and `ln T_fuel`.
+    - The nominal regions are byte-identical, so k is unchanged.
+    - Collapse 21 s and 1.33 GB, inside the `≤ 30 s / 2 GB` target; bundle 35 → 57 MB.
+    - On by default: `collapse-bundle --branches`, build config `state_branches`.
+    - **Void −16 % → +0.6 % (PASS); Doppler +23.4 % → +4.9 %.**
+  - **Unresolved resonance range: NJOY UNRESR → PURR (Service A NJOY decks).**
+    - The remaining Doppler data error sat in groups 9–13 (15–183 keV): U-238's unresolved range (20–149 keV).
+    - UNRESR raised U-238's capture f-factor from 600 to 2500 K about 1.8–1.9× as fast as OpenMC's PURR probability tables (`σ0 = 100 b`: `+0.59 %` vs `+0.33 %`), and above 1 from 1200 K.
+    - Emulated locally by replacing the raw bundle's unresolved-range f-factors of the 8 actinides with probability-table Bondarenko factors: **`K_D` +4.9 % → +2.1 % (PASS)**; void +0.8 % (PASS).
+    - **Side effect: CMP ARO k +45 pcm.** Projected on production: about +45 pcm with Tri(1), over the gate.
+    - Production needs a Colab rebuild with the PURR decks.
+  - **Rods: a radial mesh error.**
+    - Axial: `nz 18 → 36` changes the solver part by only `−4.18 → −4.13 %`.
+    - Radial: `Tri(1) → Tri(2)` changes the rod-worth solver error from `−4.2 %` to `−1.6 %`; with bundle data, `−1.2 %` (PASS).
+    - The `Tri(2)` ARO k is −43 pcm (solver `−54 → −97 pcm`): the `Tri(1)` mesh error had hidden about the same amount as the UNRESR k shift.
+    - Projected `Tri(2)` + PURR + branches: CMP ARO k `≈ +4 pcm`.
+    - Cost: `Tri(2)` has 4× the nodes, estimated 4–5× the solve time against Feat 2's `≤ 10 s` (not yet measured cleanly).
+    - Alternative at zero solver cost: SPH-type equivalence factors calibrated on Atome's own `Tri(2)` solution (absorbers, and the fuel regions if the ARO mesh error must go too).
+  - **Rejected:** a self-shielding consistency correction (coarse f-tables rescaled to the fine-group rate at the region state) gave `K_D +6.5 %` and moved ARO k by +35 pcm.
+  - **Tri(2) adopted as the M10 accuracy mesh (2026-12-18).**
+    - `accuracy-pass` defaults to `--subdivision tri2`.
+    - Its NEM solves allow 240 nodal `D_hat` updates (the default is 80): the PURR-data rodded state stalled at 80 on `Tri(1)`.
+    - `--no-attribution` now also skips the effects' CE-data solves, which halves the cost of every state.
+  - **Measured cost, M2, CMP, `precision` tier, quiet machine:** `Tri(1)` **16.0 s** (30 nodal updates); `Tri(2)` **278.8 s** (39 updates), **17×, not 4×**.
+    - The likely causes: 4× the nodes, 1.3× the updates, about 2× more Krylov iterations per within-group solve (conditioning grows as `h⁻²`), and 4× larger operators falling out of cache.
+    - CMP k with `Tri(2)` + emulated PURR + branches: `−70.5 pcm` locally, `≈ −4.5 pcm` on production (+66 χ offset). C3-folded power `0.58 / 0.68 / 1.50 %` (mean close to the 0.6 % gate).
+
+- **Validation, `Tri(2)` + branches + emulated PURR (2026-12-18 06:52, `analysis/tri2_purr_all`, local bundle without `chi_matrix`).**
+  - Effects, **all PASS:** rod worth `−1.22 %`; Na void `+15.1 pcm` (`+0.84 %`); Doppler `K_D +2.25 %`.
+  - k (local → production, `+66–70 pcm` χ offset per preset):
+    - CMP `−70.5 → ≈ −4` (PASS);
+    - Nominal `−47.1 → ≈ +20` (PASS);
+    - **C1D `−116.4 → ≈ −46` (FAIL)**.
+  - C3-folded power (mean / RMS / max), all PASS: CMP `0.58 / 0.68 / 1.50 %`, C1D `0.34 / 0.41 / 1.01 %`, Nominal `0.30 / 0.36 / 0.92 %`.
+  - **Why C1D fails:**
+    - On `Tri(2)` the solver error is flat across presets (`−91 / −97 / −99 pcm`).
+    - That exposes a data error of about `−1.2 pcm` per DIMEP steel-diluent assembly (0 / 18 / 51).
+    - On `Tri(1)` the mesh error also grew with DIMEP count (solver `−63 / −54 / −24`) and cancelled it.
+    - The DIMEP channel-streaming fix removed only part of the DIMEP data error.
+    - **Located (`--swap-regions`, C1D on `Tri(2)`):**
+      - CE data in the rod followers (`scp_foll`) alone: **+22.3 pcm**;
+      - CE data in DIMEP alone: **+11.7 pcm**.
+      - Together they explain about 34 of the ≈ 46 pcm; C1D would land near −12 pcm.
+      - The offending quantity is the transport cross section: bundle `σ_tr` is **−4.8 %** (followers) and **−1.5 %** (DIMEP) against the current-weighted CE in C1D. All other cross sections agree within 1 %.
+      - The channel streaming limit (`ℓ = 17.9 cm`) is not enough in the sodium-rich (82 % Na) followers.
+    - **Next:** derive the channel current spectrum from a 2D colorset transport solve (the lattice step) rather than a rational limit with a geometric chord. Tuning ℓ to OpenMC would be calibration against the reference.
+  - Solve time per steady state on `Tri(2)`: 237–269 s (M2, `precision`).
+
+#### Recovering Feat 2 speed with `Tri(2)` accuracy (plan)
+
+Feat 2 asks `≤ 10 s` for the CPU steady state. The options, cheapest first in runtime:
+
+| Option | Steady-state cost (M2, est.) | Accuracy kept | Work |
+|---|---|---|---|
+| **A. `Tri(1)` + equivalence (SPH) factors calibrated on Atome's own `Tri(2)` solution** (per region and group; ARO and rodded calibration states, branched like the cross sections) | **≈ 16 s** (`Tri(1)`); calibration is a one-time `Tri(2)` pass per bundle in the pipeline | exact at the calibration states; to be checked on the other states | medium: Service B SPH iteration on the whole core, factors stored in the bundle's existing `/macro_tables/<region>/sph_factors` slot; a "mesh SPH" kept separate from the `hom_ce` unit-SPH switch |
+| B. Two-grid start: `Tri(1)` solution prolonged to `Tri(2)` as the initial guess | ~`Tri(2)` / 1.5–2 (≈ 140–190 s) | full | small (each `Tri(1)` triangle maps to 4 `Tri(2)` children; SP3 flux layout `2 × cells` per group) |
+| C. Two-level preconditioner for the within-group Krylov solves (`Tri(1)` as the coarse grid) | ~`Tri(2)` / 2–3 | full | medium |
+| D. Local refinement (`Tri(2)` only in the ~150 absorber + neighbour assemblies) | ≈ 1.5× the nodes of `Tri(1)` | rods yes; ARO k mesh error only partly | large: mixed-subdivision mesh and new `C17` index-bijection proofs |
+| E. GPU (`Tri(2)` on the 96 GB g4) | unmeasured | full | lift the `effective_spx_grid` 6 GiB cap that forces `Tri(1)` at 33 groups |
+
+- **Recommended:**
+  - **A** for the CPU Feat 2 claim: the `Tri(1)` speed with `Tri(2)` accuracy, and the SP3 + SPH model M10 already names;
+  - **B** to make the one-time calibration and the accuracy runs cheaper;
+  - **E** to report the full `Tri(2)` solve on GPU.
+- **Measured profile** (`ATOME_NEM_PROFILE=1`, `Tri(2)` CMP bundle solve, 397,008 cells × 33 groups; `analysis/profile_tri2.log`):
+  - setup 8.4 s (IC(0) 3.5 s, warm-up 2.6 s, nodal operator 1.4 s);
+  - NLI loop 171 s over 27 cycles and 39 nodal updates:
+    - **`D_hat` updates 68.5 s (40 %)**, of which phase `p4` is 56.5 s;
+    - **Krylov sweeps 52.5 s (31 %)**: only 3,827 iterations (~4 per group per cycle), so conditioning is *not* the cost;
+    - **operator re-assembly 35.5 s (21 %)**;
+    - CMFD, fission source and refresh 14.5 s.
+  - The time goes to per-face nodal work and per-cycle re-assembly, both proportional to the face count.
+  - Speed items besides A / B / E:
+    - assemble once and update the values in place, instead of rebuilding every cycle (up to −21 %);
+    - profile and parallelize the `D_hat` `p4` phase (up to −33 %);
+    - B's fewer cycles scale every phase.
 - **Not covered yet:**
   - the voided-k gate `≤ 15 pcm`, which needs `σ_k ≤ 3.75 pcm`;
   - K_D split into fissile and fertile (`≤ 3% / ≤ 4%`), which needs two blanket-only states;

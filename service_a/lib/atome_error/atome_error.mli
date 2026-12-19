@@ -651,6 +651,10 @@ module Collapse : sig
         ; got : int
         ; expected : int
         }
+    | Missing_branch_region of
+        { branch : string
+        ; region : string
+        }
     | Validation of Validate.t
 
   val pp : Format.formatter -> t -> unit

@@ -37,6 +37,18 @@ let add_bounds_card buf (eb_asc : float array) =
     eb_asc
 ;;
 
+(** PURR cards 1-2 (temperatures and sigma0 follow, as for UNRESR). PURR builds the
+    unresolved-range self-shielding (MF2/MT152 Bondarenko factors, read by GROUPR) from
+    sampled resonance ladders, the probability-table method the OpenMC library was made
+    with. UNRESR's analytic averages raised the U-238 capture factor about twice as fast
+    with temperature as OpenMC's tables (and above 1 from 1200 K at [sigma0 = 100 b]),
+    which made the Superphénix Doppler constant 2.8 points too strong. 20 bins and 64
+    ladders; NJOY's fixed seed keeps the tapes reproducible. *)
+let add_purr_cards buf ~mat ~nt ~nsigz =
+  Buffer.add_string buf "purr\n -21 -23 -24 /\n";
+  Buffer.add_string buf (Printf.sprintf " %d %d %d 20 64 0 0 /\n " mat nt nsigz)
+;;
+
 (** The [moder] .. [groupr] part of [emit_njoy2016_deck] (everything but [stop]). *)
 let groupr_deck_buffer
   ~za
@@ -70,10 +82,7 @@ let groupr_deck_buffer
   Buffer.add_string buf " 0.001 2.0e6 /\n ";
   Array.iter (fun t -> Buffer.add_string buf (Printf.sprintf "%.6g " t)) temp_grid_k;
   Buffer.add_string buf "/\n 0 /\n";
-  Buffer.add_string buf "unresr\n -21 -23 -24 /\n";
-  Buffer.add_string
-    buf
-    (Printf.sprintf " %d %d %d 1 /\n " mat nt (Array.length sigma0_grid_b));
+  add_purr_cards buf ~mat ~nt ~nsigz:(Array.length sigma0_grid_b);
   Array.iter (fun t -> Buffer.add_string buf (Printf.sprintf "%.6g " t)) temp_grid_k;
   Buffer.add_string buf "/\n ";
   Array.iter (fun s -> Buffer.add_string buf (Printf.sprintf "%.6g " s)) sigma0_grid_b;
@@ -113,12 +122,12 @@ let groupr_deck_buffer
 ;;
 
 (** Emits a standards-compliant NJOY2016 input deck
-    (`moder`/`reconr`/`broadr`/`unresr`/`groupr`/`stop`) with ascending custom group
-    bounds `ign=1` matching `energy_bounds_ev`. Uses `iwt=4` (Maxwellian + 1/E + fission)
-    with complete Card 8c (`eb tb ec tc /`), repeats the Card 9 reaction list (`3/`, `6/`,
-    `3 259`, plus `3 452`, `3 455`, `3 456`, `5 455 'delayed chi'/` for actinides with `za
-    >= 90000`, terminated by `0/`) for each of the `ntemp` temperatures, and terminates
-    Card 10 with `0/`. *)
+    (`moder`/`reconr`/`broadr`/`purr`/`groupr`/`stop`) with ascending custom group bounds
+    `ign=1` matching `energy_bounds_ev`. Uses `iwt=4` (Maxwellian + 1/E + fission) with
+    complete Card 8c (`eb tb ec tc /`), repeats the Card 9 reaction list (`3/`, `6/`, `3
+    259`, plus `3 452`, `3 455`, `3 456`, `5 455 'delayed chi'/` for actinides with `za >=
+    90000`, terminated by `0/`) for each of the `ntemp` temperatures, and terminates Card
+    10 with `0/`. *)
 let emit_njoy2016_deck
   ~za
   ~mat
@@ -170,10 +179,7 @@ let emit_njoy2016_ecco1968_deck
   Buffer.add_string buf " 0.001 2.0e6 /\n ";
   Array.iter (fun t -> Buffer.add_string buf (Printf.sprintf "%.6g " t)) temp_grid_k;
   Buffer.add_string buf "/\n 0 /\n";
-  Buffer.add_string buf "unresr\n -21 -23 -24 /\n";
-  Buffer.add_string
-    buf
-    (Printf.sprintf " %d %d %d 1 /\n " mat nt (Array.length sigma0_grid_b));
+  add_purr_cards buf ~mat ~nt ~nsigz:(Array.length sigma0_grid_b);
   Array.iter (fun t -> Buffer.add_string buf (Printf.sprintf "%.6g " t)) temp_grid_k;
   Buffer.add_string buf "/\n ";
   Array.iter (fun s -> Buffer.add_string buf (Printf.sprintf "%.6g " s)) sigma0_grid_b;

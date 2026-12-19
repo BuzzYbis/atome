@@ -2,7 +2,7 @@
 
 (** {1 NJOY2016 Deck Emitters} *)
 
-(** Emits an NJOY2016 [moder/reconr/broadr/unresr/groupr/stop] deck on custom
+(** Emits an NJOY2016 [moder/reconr/broadr/purr/groupr/stop] deck on custom
     [energy_bounds_ev] ([ign=1], [iwt=4]). *)
 val emit_njoy2016_deck
   :  za:int

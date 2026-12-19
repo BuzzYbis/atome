@@ -47,6 +47,10 @@ type build_config =
   ; auto_slowing_down : bool
   ; channel_streaming_limit : bool
   (** cap the current spectrum of single-assembly channels by their chord (default true) *)
+  ; state_branches : bool
+  (** also collapse the core-state branch regions ([Collapse.default_spx_state_branches]:
+      voided MOX, fuel at 600 / 1500 / 2500 K) in the auto slowing-down path (default
+      true) *)
   ; slowing_down_temp_k : float
   ; bell_factor : float
   ; mean_chord_cm : float array

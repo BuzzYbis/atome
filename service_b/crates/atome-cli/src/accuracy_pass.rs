@@ -135,7 +135,9 @@ pub(crate) struct AccuracyPassOpts {
     pub t_fuel_k: f64,
     /// Isothermal sodium / structure temperature `[K]` (must match the decks).
     pub t_na_k: f64,
-    /// Radial subdivision of the Atome mesh (`Tri(1)` = the M10 model).
+    /// Radial subdivision of the Atome mesh (`Tri(2)` = the M10 accuracy model since
+    /// 2026-12-18: `Tri(1)` cannot resolve the flux dip of the absorber assemblies, rod worth
+    /// `-4.2 %` vs `-1.6 %` on CE data, and hides `+43 pcm` of ARO k mesh error).
     pub subdivision: HexSubdivision,
     /// Axial planes.
     pub nz: usize,
@@ -165,6 +167,10 @@ pub(crate) struct AccuracyPassOpts {
     /// Also compare `CMP` reactivity effects (rod, void and Doppler worths) against the
     /// `cmp_ari` / `cmp_void` / `cmp_dop600` / `cmp_dop2500` statepoints (see [`run_effects`]).
     pub effects: bool,
+    /// Regions (`--swap-regions a,b`) whose bundle cross sections are replaced by the CE data in
+    /// one extra solve per preset: the k change locates a data error without the full
+    /// attribution.
+    pub swap_regions: Vec<String>,
 }
 
 impl Default for AccuracyPassOpts {
@@ -179,7 +185,7 @@ impl Default for AccuracyPassOpts {
             openmc_dir: PathBuf::new(),
             t_fuel_k: 900.0,
             t_na_k: 720.0,
-            subdivision: HexSubdivision::Tri(1),
+            subdivision: HexSubdivision::Tri(2),
             nz: 18,
             tol: M10Tol::Precision,
             attribution: true,
@@ -195,6 +201,7 @@ impl Default for AccuracyPassOpts {
             aniso_part: AnisoPart::All,
             sig_t1: SigT1Mode::Flux,
             effects: false,
+            swap_regions: Vec::new(),
         }
     }
 }
@@ -683,6 +690,9 @@ struct NemRun {
     secs: f64,
 }
 
+/// Nodal `D_hat` update cap of the accuracy-pass NEM solves (the solver default is 80).
+const ACC_MAX_NODAL_ITERS: usize = 240;
+
 fn solve_nem_mode(
     mesh: &HexZMesh,
     xs: &MacroXsField,
@@ -697,6 +707,9 @@ fn solve_nem_mode(
         precond: PrecondKind::Ic0,
         d_hat_tol: tier.d_hat_tol(),
         allow_upscatter: true,
+        // `Tri(2)` has 4x the nodes of `Tri(1)` and its `D_hat` fixed point needs more nodal
+        // updates than the default 80 to reach the `precision` tolerance (rodded states).
+        max_nodal_iters: ACC_MAX_NODAL_ITERS,
         ..Default::default()
     });
     let t0 = Instant::now();
@@ -1772,6 +1785,40 @@ fn run_preset(
                 );
             }
         }
+    }
+
+    // CE data in the `--swap-regions` only.
+    if !opts.swap_regions.is_empty() && opts.solver_kind == AccuracySolverKind::Nem {
+        let idx = opts
+            .swap_regions
+            .iter()
+            .map(|n| lut_index_by_name(lut, n).ok_or_else(|| format!("unknown region '{n}'")))
+            .collect::<Result<Vec<usize>, String>>()?;
+        let t1 = sig_t1.as_ref();
+        let xs_s = substitute_ce_state(
+            opts,
+            &xs_bundle,
+            &regs,
+            (&ce, t1),
+            XsClasses::ALL,
+            Some(&idx),
+        )?;
+        let run = solve_nem(
+            &mesh,
+            &xs_s,
+            opts.tol,
+            n_hex,
+            Some((&run_b.flux, run_b.keff)),
+        )?;
+        println!(
+            "  [swap {}] {}: k = {:.6} -> {:.6} (drho {:+.1} pcm; Atome - OpenMC {:+.1} pcm)",
+            preset.as_str(),
+            opts.swap_regions.join("+"),
+            run_b.keff,
+            run.keff,
+            drho_pcm(run_b.keff, run.keff),
+            drho_pcm(sp_sa.k_combined, run.keff)
+        );
     }
 
     // Exact telescoping attributions of the data error rho(k_bundle) -> rho(k_ce).
@@ -2926,21 +2973,28 @@ pub(crate) struct EffectResult {
     pub reference_ok: bool,
 }
 
-/// `xs` with every region's data replaced by the CE-condensed cross sections of the newest
-/// statepoint in `<openmc_dir>/<sub>` (plus the current-weighted `Sigma_t1` under
-/// `--sig-t1 current*`), as [`run_preset`] builds them for its solver-error split. `None` if the
-/// state has no statepoint.
+/// CE-condensed region cross sections of the newest statepoint in `<openmc_dir>/<sub>`, and
+/// the current-weighted `Sigma_t1` under `--sig-t1 current*`. `None` if the state has no
+/// statepoint.
 ///
 /// # Errors
 /// Returns `Err` if a tally is missing or unreadable, or the condensation fails.
-fn ce_state_xs(
+#[allow(
+    clippy::type_complexity,
+    reason = "the CE region data and its optional Sigma_t1, as run_preset builds them"
+)]
+fn ce_state_data(
     opts: &AccuracyPassOpts,
     sub: &str,
-    xs: &MacroXsField,
-    regs: &[usize],
     ng: usize,
     lut: SpxRegionIndices,
-) -> Result<Option<MacroXsField>, String> {
+) -> Result<
+    Option<(
+        BTreeMap<usize, RegionCeXs>,
+        Option<BTreeMap<usize, RegionSigT1>>,
+    )>,
+    String,
+> {
     let dir = opts.openmc_dir.join(sub);
     let Some(sp) = resolve_preset_statepoint(Some(&dir), SpxCorePreset::Cmp, true) else {
         return Ok(None);
@@ -2958,14 +3012,138 @@ fn ce_state_xs(
         ng,
         lut,
     )?;
-    let xs_ce = substitute_ce_xs(xs, regs, &ce, XsClasses::ALL, None)?;
-    Ok(Some(match opts.sig_t1 {
-        SigT1Mode::Flux => xs_ce,
+    let t1 = match opts.sig_t1 {
+        SigT1Mode::Flux => None,
         SigT1Mode::Current | SigT1Mode::CurrentL1 => {
-            let t1 = current_weighted_sig_t1(&load(ACC_TALLY_CURRENT)?, ng, lut)?;
-            apply_sig_t1_ce(&xs_ce, regs, &ce, &t1, opts.sig_t1 == SigT1Mode::CurrentL1)
+            Some(current_weighted_sig_t1(&load(ACC_TALLY_CURRENT)?, ng, lut)?)
         }
-    }))
+    };
+    Ok(Some((ce, t1)))
+}
+
+/// `xs` with the `classes` of the regions in `only` (all CE regions if `None`) replaced by
+/// the CE data `ce`, plus their current-weighted `Sigma_t1` when `t1` is given and the
+/// transport class is substituted (the [`run_preset`] split and attribution steps).
+///
+/// # Errors
+/// Returns `Err` if the substitution fails.
+fn substitute_ce_state(
+    opts: &AccuracyPassOpts,
+    xs: &MacroXsField,
+    regs: &[usize],
+    (ce, t1): (
+        &BTreeMap<usize, RegionCeXs>,
+        Option<&BTreeMap<usize, RegionSigT1>>,
+    ),
+    classes: XsClasses,
+    only: Option<&[usize]>,
+) -> Result<MacroXsField, String> {
+    let xs_ce = substitute_ce_xs(xs, regs, ce, classes, only)?;
+    Ok(match t1.filter(|_| classes.transport) {
+        None => xs_ce,
+        Some(t1) => {
+            let sub: BTreeMap<usize, RegionSigT1> = t1
+                .iter()
+                .filter(|(r, _)| only.is_none_or(|o| o.contains(r)))
+                .map(|(r, v)| (*r, v.clone()))
+                .collect();
+            apply_sig_t1_ce(&xs_ce, regs, ce, &sub, opts.sig_t1 == SigT1Mode::CurrentL1)
+        }
+    })
+}
+
+/// `xs` with every region's data replaced by the CE-condensed cross sections of the newest
+/// statepoint in `<openmc_dir>/<sub>` (see [`ce_state_data`]). `None` if the state has no
+/// statepoint.
+///
+/// # Errors
+/// Returns `Err` if a tally is missing or unreadable, or the condensation fails.
+fn ce_state_xs(
+    opts: &AccuracyPassOpts,
+    sub: &str,
+    xs: &MacroXsField,
+    regs: &[usize],
+    ng: usize,
+    lut: SpxRegionIndices,
+) -> Result<Option<MacroXsField>, String> {
+    let Some((ce, t1)) = ce_state_data(opts, sub, ng, lut)? else {
+        return Ok(None);
+    };
+    substitute_ce_state(opts, xs, regs, (&ce, t1.as_ref()), XsClasses::ALL, None).map(Some)
+}
+
+/// One-at-a-time data attribution of one effect state: `rho` change when only one cross-section
+/// class (all regions), or only one fuel-zone region (all classes), takes the state's CE data.
+/// Comparing two states (e.g. the Doppler pair) locates the data error of the effect.
+///
+/// # Errors
+/// Returns `Err` if the CE data, a substitution or a solve fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one state: its bundle data, mesh and solve, and the CE reference to substitute"
+)]
+fn effect_state_attribution(
+    opts: &AccuracyPassOpts,
+    sub: &str,
+    xs: &MacroXsField,
+    regs: &[usize],
+    ng: usize,
+    lut: SpxRegionIndices,
+    mesh: &HexZMesh,
+    n_hex: usize,
+    base: &NemRun,
+) -> Result<Vec<(String, f64)>, String> {
+    let Some((ce, t1)) = ce_state_data(opts, sub, ng, lut)? else {
+        return Ok(Vec::new());
+    };
+    let data = (&ce, t1.as_ref());
+    let one = |cls: XsClasses, only: Option<&[usize]>| -> Result<f64, String> {
+        let x = substitute_ce_state(opts, xs, regs, data, cls, only)?;
+        let run = solve_nem(mesh, &x, opts.tol, n_hex, Some((&base.flux, base.keff)))?;
+        Ok(drho_pcm(base.keff, run.keff))
+    };
+    let mut out = Vec::new();
+    for (name, cls) in [
+        (
+            "fission",
+            XsClasses {
+                fission: true,
+                ..XsClasses::NONE
+            },
+        ),
+        (
+            "scatter",
+            XsClasses {
+                scatter: true,
+                ..XsClasses::NONE
+            },
+        ),
+        (
+            "total/absorption",
+            XsClasses {
+                total: true,
+                ..XsClasses::NONE
+            },
+        ),
+        (
+            "transport",
+            XsClasses {
+                transport: true,
+                ..XsClasses::NONE
+            },
+        ),
+    ] {
+        out.push((format!("class {name}"), one(cls, None)?));
+    }
+    for (name, r) in [
+        ("ic_mox", lut.ic_mox),
+        ("oc_mox", lut.oc_mox),
+        ("rad_blanket", lut.rad_blanket),
+        ("ax_blanket", lut.ax_blanket),
+    ] {
+        out.push((format!("region {name}"), one(XsClasses::ALL, Some(&[r]))?));
+    }
+    Ok(out)
 }
 
 /// `OpenMC` k and 1-sigma of the newest statepoint in `<openmc_dir>/<sub>` (`None` if absent).
@@ -3073,7 +3251,13 @@ fn run_effects(
      -> Result<(NemRun, Option<f64>), String> {
         let xs = pack_spx_macro_xs_opts(&ctx, regs, te, tn, rh, true)?;
         let run = solve_nem(&mesh, &xs, opts.tol, n_hex, guess)?;
-        let k_ce = match ce_state_xs(opts, sub, &xs, regs, ng, lut)? {
+        // The CE-data solve doubles the cost of every state: `--no-attribution` skips it.
+        let ce_xs = if opts.attribution {
+            ce_state_xs(opts, sub, &xs, regs, ng, lut)?
+        } else {
+            None
+        };
+        let k_ce = match ce_xs {
             Some(xs_ce) => {
                 let own = Some((&run.flux, run.keff));
                 Some(solve_nem(&mesh, &xs_ce, opts.tol, n_hex, own)?.keff)
@@ -3182,6 +3366,78 @@ fn run_effects(
                 &rho,
                 Some((&lo.flux, lo.keff)),
             )?;
+            if opts.attribution {
+                let mut csv = String::from("state,step,drho_pcm\n");
+                let mut xs_csv =
+                    String::from("state,region,quantity,group,bundle,ce,rel_diff_pct,flux_frac\n");
+                let mut rows: Vec<Vec<(String, f64)>> = Vec::new();
+                for (label, sub, t, run) in [
+                    ("600K", "cmp_dop600", t_lo, &lo),
+                    ("2500K", "cmp_dop2500", t_hi, &hi),
+                ] {
+                    let xs = pack_spx_macro_xs_opts(
+                        &ctx,
+                        &regs_aro,
+                        &vec![t; n_cols],
+                        &t_na_fuel_zone(t),
+                        &rho,
+                        true,
+                    )?;
+                    if let Some((ce, _)) = ce_state_data(opts, sub, ng, lut)? {
+                        for (name, r) in [("ic_mox", lut.ic_mox), ("oc_mox", lut.oc_mox)] {
+                            let (Some(c), Some(rx)) =
+                                (regs_aro.iter().position(|&q| q == r), ce.get(&r))
+                            else {
+                                continue;
+                            };
+                            let fsum: f64 = rx.flux.iter().sum();
+                            let b = c * ng;
+                            for (q, vb, vc) in [
+                                ("sig_t", &xs.sig_t[b..b + ng], &rx.sig_t[..]),
+                                ("sig_a", &xs.sig_a[b..b + ng], &rx.sig_a[..]),
+                                ("nu_sig_f", &xs.nu_sig_f[b..b + ng], &rx.nu_sig_f[..]),
+                            ] {
+                                for g in 0..ng {
+                                    let rel = if vc[g].abs() > 0.0 {
+                                        100.0 * (vb[g] / vc[g] - 1.0)
+                                    } else {
+                                        f64::NAN
+                                    };
+                                    let _ = writeln!(
+                                        xs_csv,
+                                        "{label},{name},{q},{g},{:.8e},{:.8e},{rel:.4},{:.4e}",
+                                        vb[g],
+                                        vc[g],
+                                        rx.flux[g] / fsum
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let steps = effect_state_attribution(
+                        opts, sub, &xs, &regs_aro, ng, lut, &mesh, n_hex, run,
+                    )?;
+                    for (step, d) in &steps {
+                        let _ = writeln!(csv, "{label},{step},{d:.3}");
+                    }
+                    rows.push(steps);
+                }
+                println!(
+                    "  [effects] Doppler data attribution (one at a time, pcm: 600 K | 2500 K | K_D share):"
+                );
+                if let [a, b] = rows.as_slice() {
+                    for ((step, d0), (_, d1)) in a.iter().zip(b) {
+                        println!(
+                            "    {step:24} {d0:+8.1} | {d1:+8.1} | {:+7.1}",
+                            (d1 - d0) / ln_t
+                        );
+                    }
+                }
+                fs::write(out_dir.join("doppler_attribution.csv"), csv)
+                    .map_err(|e| format!("write doppler_attribution.csv: {e}"))?;
+                fs::write(out_dir.join("doppler_xs_groups.csv"), xs_csv)
+                    .map_err(|e| format!("write doppler_xs_groups.csv: {e}"))?;
+            }
             let kd_a = drho_pcm(lo.keff, hi.keff) / ln_t;
             let (wo, so) = worth_and_sigma(e0, e1);
             let (kd_o, kd_s) = (wo / ln_t, so / ln_t);
@@ -3454,7 +3710,7 @@ fn write_outputs(
     Ok(())
 }
 
-const ACCURACY_USAGE: &str = "usage: atome-cli accuracy-pass <out_dir> --openmc-dir <dir> [--presets cmp,c1d,nominal|all] [--bundle <dir>] [--t-fuel <K>] [--t-na <K>] [--subdivision hex1|tri1|tri2] [--nz N] [--tol precision|basic] [--no-attribution] [--solver-diag] [--ce-only] [--solver nem|sn] [--sn-quad s4|s6|s8|cl2x12|cl3x12|cl4x12] [--sn-scatter p0|p1|p3] [--legendre-fixup] [--aniso-part all|diag|offdiag] [--sig-t1 flux|current|current-l1] [--effects]";
+const ACCURACY_USAGE: &str = "usage: atome-cli accuracy-pass <out_dir> --openmc-dir <dir> [--presets cmp,c1d,nominal|all] [--bundle <dir>] [--t-fuel <K>] [--t-na <K>] [--subdivision hex1|tri1|tri2 (default tri2)] [--nz N] [--tol precision|basic] [--no-attribution] [--solver-diag] [--ce-only] [--solver nem|sn] [--sn-quad s4|s6|s8|cl2x12|cl3x12|cl4x12] [--sn-scatter p0|p1|p3] [--legendre-fixup] [--aniso-part all|diag|offdiag] [--sig-t1 flux|current|current-l1] [--effects] [--swap-regions r1,r2]";
 
 #[allow(
     clippy::too_many_lines,
@@ -3531,6 +3787,13 @@ fn parse_accuracy_args(args: &[String]) -> Result<(PathBuf, AccuracyPassOpts), S
                 o.effects = true;
                 i += 1;
                 continue;
+            }
+            "--swap-regions" => {
+                o.swap_regions = val(i, "--swap-regions")?
+                    .split(',')
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())
+                    .collect();
             }
             "--sig-t1" => {
                 o.sig_t1 = match val(i, "--sig-t1")?.as_str() {

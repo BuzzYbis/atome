@@ -2109,3 +2109,169 @@ let collapse_bundle_multiregion
                ~nuclides:driver_nuclides
                ~region_nuclides)))
 ;;
+
+(* - Core-State Branches ---------------------------------------------------- *)
+
+(** MOX regions: the sodium the void branch removes. *)
+let spx_mox_regions = [ "ic_mox"; "oc_mox" ]
+
+(** Fuel-zone regions: the homogenized mixtures the temperature branches heat. *)
+let spx_fuel_zone_regions = [ "ic_mox"; "oc_mox"; "rad_blanket"; "ax_blanket" ]
+
+(** Fuel temperatures [K] of the temperature branches. The nominal data (900 K) is the
+    fourth point; Service B interpolates in [ln T] between neighbouring points. *)
+let spx_branch_temperatures_k = [ 600.0; 1500.0; 2500.0 ]
+
+let spx_state_region_mixtures
+  ?(base = default_spx_region_mixtures)
+  ~void_mox
+  ~fuel_temp_k
+  ()
+  =
+  List.map
+    (fun (id, temp_k, mix) ->
+      let mix =
+        if void_mox && List.mem id spx_mox_regions
+        then List.map (fun (zai, d) -> zai, if zai = 110230 then d *. 1e-6 else d) mix
+        else mix
+      in
+      let temp_k =
+        match fuel_temp_k with
+        | Some t when List.mem id spx_fuel_zone_regions -> t
+        | _ -> temp_k
+      in
+      id, temp_k, mix)
+    base
+;;
+
+type state_branch =
+  { suffix : string
+  ; regions : string list
+  ; region_mixtures : (string * float * (int * float) list) list
+  }
+
+let default_spx_state_branches ?(base = default_spx_region_mixtures) () =
+  { suffix = "void"
+  ; regions = spx_mox_regions
+  ; region_mixtures = spx_state_region_mixtures ~base ~void_mox:true ~fuel_temp_k:None ()
+  }
+  :: List.map
+       (fun t ->
+         { suffix = Printf.sprintf "%.0fk" t
+         ; regions = spx_fuel_zone_regions
+         ; region_mixtures =
+             spx_state_region_mixtures ~base ~void_mox:false ~fuel_temp_k:(Some t) ()
+         })
+       spx_branch_temperatures_k
+;;
+
+(* Rows [i * g, (i + 1) * g) of an [N_reg * G] array. *)
+let region_rows ~g (arr : float array) idx = Array.sub arr (idx * g) g
+
+(* Appends the [regions] of the collapsed [branch] bundle to [base] as
+   [<region>@<suffix>]: region ids, the [N_reg * G] per-region arrays, SPH factors and
+   region nuclides. *)
+let append_state_branch ~(base : bundle) ~(branch : bundle) ~suffix ~regions =
+  let g = Array.length base.meta.energy_bounds_ev - 1 in
+  let rec indices acc = function
+    | [] -> Ok (List.rev acc)
+    | r :: rest ->
+      (match find_index_null branch.meta.region_ids r with
+       | Null -> Error (Missing_branch_region { branch = suffix; region = r })
+       | This i -> indices ((r, i) :: acc) rest)
+  in
+  match indices [] regions with
+  | Error _ as e -> e
+  | Ok picks ->
+    let name r = r ^ "@" ^ suffix in
+    let branch_rows arr =
+      Array.concat (List.map (fun (_, i) -> region_rows ~g arr i) picks)
+    in
+    let esc = base.escape_xs in
+    let besc = branch.escape_xs in
+    let renamed_assoc assoc =
+      List.filter_map
+        (fun (r, _) ->
+          Array.find_opt (fun (id, _) -> id = r) assoc
+          |> Option.map (fun (_, v) -> name r, v))
+        picks
+      |> Array.of_list
+    in
+    Ok
+      { base with
+        meta =
+          { base.meta with
+            region_ids =
+              Array.append
+                base.meta.region_ids
+                (Array.of_list (List.map (fun (r, _) -> name r) picks))
+          }
+      ; inv_velocity_s_per_cm =
+          Array.append
+            base.inv_velocity_s_per_cm
+            (branch_rows branch.inv_velocity_s_per_cm)
+      ; escape_xs =
+          { esc with
+            mean_chord_cm =
+              Array.append
+                esc.mean_chord_cm
+                (Array.of_list (List.map (fun (_, i) -> besc.mean_chord_cm.(i)) picks))
+          ; dancoff = Array.append esc.dancoff (branch_rows besc.dancoff)
+          ; sigma_e_cm_inv =
+              Array.append esc.sigma_e_cm_inv (branch_rows besc.sigma_e_cm_inv)
+          }
+      ; sph_factors = Array.append base.sph_factors (renamed_assoc branch.sph_factors)
+      ; region_nuclides =
+          Array.append base.region_nuclides (renamed_assoc branch.region_nuclides)
+      }
+;;
+
+let collapse_bundle_multiregion_branched
+  ?(log = Atome_log.noop)
+  ?(validate = true)
+  ?(channel_streaming = true)
+  ~(target_bounds_ev : Units.ev Units.qty array)
+  ?(default_temp_k = 900.0)
+  ?(region_mixtures = default_spx_region_mixtures)
+  ~(branches : state_branch list)
+  (b : bundle)
+  : (bundle, Atome_error.Collapse.t) result
+  =
+  let collapse ~region_mixtures =
+    collapse_bundle_multiregion
+      ~log
+      ~validate:false
+      ~channel_streaming
+      ~target_bounds_ev
+      ~default_temp_k
+      ~region_mixtures
+      b
+  in
+  let rec add base = function
+    | [] -> Ok base
+    | br :: rest ->
+      let br_log = Atome_log.with_tags log [ "branch", br.suffix ] in
+      [%log.t.info
+        br_log "collapsing state branch" ~regions:(List.length br.regions : int)];
+      (match collapse ~region_mixtures:br.region_mixtures with
+       | Error _ as e -> e
+       | Ok branch ->
+         (match
+            append_state_branch ~base ~branch ~suffix:br.suffix ~regions:br.regions
+          with
+          | Error _ as e -> e
+          | Ok merged -> add merged rest))
+  in
+  match collapse ~region_mixtures with
+  | Error _ as e -> e
+  | Ok base ->
+    (match add base branches with
+     | Error _ as e -> e
+     | Ok merged ->
+       if validate
+       then (
+         match Validate.validate_bundle merged with
+         | Error e -> Error (Validation e)
+         | Ok () -> Ok merged)
+       else Ok merged)
+;;
