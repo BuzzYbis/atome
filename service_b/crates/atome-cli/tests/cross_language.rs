@@ -526,6 +526,7 @@ fn cross_language_multiregion_region_nuclides_and_backward_compat() {
   "mf8_mt459_files": ["{mt459}"],
   "target_bounds_ev": [1.0e7, 1.0e5, 1.0e-5],
   "auto_slowing_down": true,
+  "state_branches": false,
   "bell_factor": 1.20,
   "mean_chord_cm": [0.60, 0.80],
   "dancoff": [0.35, 0.35, 0.35, 0.35, 0.15, 0.15, 0.15, 0.15]

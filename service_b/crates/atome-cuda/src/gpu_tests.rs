@@ -1978,7 +1978,11 @@ fn gpu_wielandt_rejects_bad_inputs() {
             let m = format!("{e:?}");
             m.split(" (last k=").next().unwrap_or_default().to_owned()
         };
-        assert_eq!(stem(&got), stem(&want), "{what}");
+        let got_inner: &dyn std::fmt::Debug = match &got {
+            crate::CudaError::Neutronics(inner) => inner,
+            other => other,
+        };
+        assert_eq!(stem(got_inner), stem(&want), "{what}");
     }
 
     // A non-finite or non-positive guess falls back to the flat start: the cold solve exactly.

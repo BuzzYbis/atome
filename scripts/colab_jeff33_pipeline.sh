@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Google Colab High-RAM CPU JEFF-3.3 -> NJOY2016 ECCO-33 (GROUPR, optional ERRORR)
 # -> Headless OpenMC -> Service A NuclearDataBundle pipeline (Schema v1.5; v2.0 with the ERRORR
 # covariances of --with-covariances).
@@ -166,7 +167,7 @@ service_a_cmd() {
 # Full 22-nuclide Superphenix inventory (8 actinides + O16 + Na23 + 9 316Ti steel + 3 B4C),
 # or --starter 10-nuclide baseline. Carbon selects C12 when available, else natural C0.
 # 42-Mo-98 is omitted (NJOY2016 GROUPR emits NaN+*** on JEFF-3.3 42-Mo-98g.jeff33;
-# sfr_bench.rs conserves 100% of elemental Mo onto 42-Mo-95).
+# benchmarks/spx_core.rs conserves 100% of elemental Mo onto 42-Mo-95).
 STARTER_NUCLIDES=(
   "92235:9228:92-U-235g.jeff33"
   "92238:9237:92-U-238g.jeff33"

@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Atome unified CI verification script
 set -euo pipefail
 
-# Atome unified CI verification script
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "==> (a) Typst compile specifications, simulation report & novice guide into export/"
+echo "==> (a) Shell syntax check across scripts/"
+bash -n "$REPO_ROOT"/scripts/*
+
+echo "==> (b) Typst lint & compile specifications, reports & guide into export/"
+make docs-lint
 mkdir -p export
 typst compile docs/main_physics.typ export/main_physics.pdf
 typst compile docs/main_numerics.typ export/main_numerics.pdf
 typst compile docs/main_results.typ export/main_results.pdf
+typst compile docs/main_benchmarks.typ export/main_benchmarks.pdf
 typst compile docs/main_guide.typ export/main_guide.pdf
 
-echo "==> (b) Service A (OxCaml / Dune build, tests, format)"
+echo "==> (c) Service A (OxCaml / Dune build, tests, format)"
 (
   cd "$REPO_ROOT/service_a"
   if [ -d "$REPO_ROOT/service_a/_opam" ] && command -v opam >/dev/null 2>&1; then
@@ -30,17 +36,18 @@ echo "==> (b) Service A (OxCaml / Dune build, tests, format)"
   fi
 )
 
-echo "==> (c) Service B (Rust fmt, Clippy, workspace tests + Creusot proof replay)"
+echo "==> (d) Service B (Rust fmt, atome-cuda fmt, Clippy, workspace tests + Creusot replay)"
 (
   cd "$REPO_ROOT/service_b"
   cargo fmt --all -- --check
+  (cd crates/atome-cuda && cargo fmt -- --check)
   "$REPO_ROOT/scripts/check_rust_style.sh"
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace --locked
   cargo creusot --replay -p atome-kernel
 )
 
-echo "==> (d) Kani bounded model checking (atome-data & atome-kernel)"
+echo "==> (e) Kani bounded model checking (atome-data & atome-kernel)"
 if cargo kani --version >/dev/null 2>&1; then
   (
     cd "$REPO_ROOT/service_b"

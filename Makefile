@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Atome root Makefile
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
@@ -47,7 +48,7 @@ endif
 # Main Workflow Configuration
 # ---------------------------------------------------------------------------
 # Auto-detect local JEFF-3.3 bundle for 3D full-core drivers when BUNDLE is unset.
-DEFAULT_JEFF_BUNDLE := $(if $(wildcard $(EXPORT_DIR)/colab_jeff/jeff33_bundle/manifest.json),$(EXPORT_DIR)/colab_jeff/jeff33_bundle,)
+DEFAULT_JEFF_BUNDLE := $(if $(wildcard $(EXPORT_DIR)/v23/best_opt2a/cmp_branched_33g_cov/manifest.json),$(EXPORT_DIR)/v23/best_opt2a/cmp_branched_33g_cov,$(if $(wildcard $(EXPORT_DIR)/colab_jeff/jeff33_bundle/manifest.json),$(EXPORT_DIR)/colab_jeff/jeff33_bundle,))
 
 BUNDLE           ?=
 JEFF_BUNDLE      ?=
@@ -84,7 +85,7 @@ BEPU_STAGES      ?= scurve,steady,transient
 BEPU_LANES       ?= 32
 BEPU_REPLICAS    ?= 59
 G4_REGIME        ?= a
-G4_REPLICAS      ?= 59
+G4_REPLICAS      ?= 93
 G4_LANES         ?=
 CUTOUT_CLUSTER   ?= both
 UQ_MODE          ?= fixed
@@ -206,7 +207,7 @@ endef
 	spx-scorecard nem-cmfd-bench subchannel-bench bepu-bench bepu-hero pin-cutout-bench uq-ensemble \
 	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos dump-oracle \
 	cuda-probe cuda-test-gpu cuda-verify-oracle gpu-kernels-bench bepu-bench-gpu bepu-hero-gpu pin-cutout-bench-gpu uq-ensemble-gpu \
-	report-assets-gpu prune-results pack-gpu-results report-gpu bench-multi-gpu bootstrap bootstrap-dry-run \
+	report-assets-gpu prune-results pack-gpu-results pack-vps-openmc report-gpu bench-multi-gpu bootstrap bootstrap-dry-run \
 	colab-jeff33 colab-jeff33-dry-run \
 	docs-lint docs docs-bench report-assets report core-map openmc-tier1-decks emit-openmc-core \
 	verify-contracts inspect-bundle verify-2g-kinf bepu-replot \
@@ -353,10 +354,12 @@ release-cuda: ## Build CUDA release CLI (--no-default-features --features cuda)
 fmt: ## Format Service A (dune fmt) and Service B (cargo fmt)
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) fmt
 	cd "$(SERVICE_B_DIR)" && cargo fmt --all
+	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo fmt
 
 fmt-check: ## Check formatting and 90-column style across Service A and Service B
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) build @fmt
 	cd "$(SERVICE_B_DIR)" && cargo fmt --all -- --check
+	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo fmt -- --check
 	./scripts/check_rust_style.sh
 
 clippy: ## Run strict workspace Clippy (--all-targets -D warnings)
@@ -582,7 +585,7 @@ colab-jeff33-dry-run: ## Preview JEFF-3.3 pipeline (see `make jeff-dry-run`)
 ##@ Docs, Core Maps & Bundle Tools
 # ---------------------------------------------------------------------------
 docs-lint: ## Check Typst docs for raw `#ident` leaks and subscript-call traps
-	@perl -ne 'my $$l=$$.; while (/(`[^`\n]*`)/g) { if ($$1 =~ /#[a-zA-Z]/) { print STDERR "$$ARGV:$$l: raw Typst leak in backticks: $$1\n"; $$err=1; } } if (/_"[^"]+"\(/ ) { print STDERR "$$ARGV:$$l: Typst subscript-function-call trap (add space before parenthesis): $$&\n"; $$err=1; } END { exit($$err ? 1 : 0); }' $(DOCS_DIR)/main_*.typ
+	@perl -ne 'my $$l=$$.; while (/(`[^`\n]*`)/g) { if ($$1 =~ /#[a-zA-Z]/) { print STDERR "$$ARGV:$$l: raw Typst leak in backticks: $$1\n"; $$err=1; } } if (/_"[^"]+"\(/ ) { print STDERR "$$ARGV:$$l: Typst subscript-function-call trap (add space before parenthesis): $$&\n"; $$err=1; } END { exit($$err ? 1 : 0); }' $(DOCS_DIR)/main_*.typ $(DOCS_DIR)/sections_physics/*.typ $(DOCS_DIR)/sections_numerics/*.typ $(DOCS_DIR)/atome_paper.typ
 
 docs: docs-lint ## Compile all 5 Typst monograph PDFs to export/
 	mkdir -p "$(EXPORT_DIR)"
@@ -624,6 +627,9 @@ core-map: ## Export canonical 919-SA Superphenix CMP, nominal & C1D JSON core ma
 openmc-tier1-decks: ## Emit headless OpenMC Tier 1 XML decks
 	mkdir -p "$(ABS_OUT_DIR)/openmc_tier1_decks"
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) exec --profile release atome_service_a -- emit-openmc-tier1-decks "$(ABS_OUT_DIR)/openmc_tier1_decks"
+
+pack-vps-openmc: ## Bundle portable repo-free VPS OpenMC CE pack (9 decks + bench + runner)
+	"$(ROOT_DIR)/scripts/pack_vps_openmc.sh" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
 emit-openmc-core: core-map ## Emit full-core 919-SA OpenMC CE XML decks (OPENMC_PRESETS=all, OPENMC_MODE=hom|het)
 	mkdir -p "$(ABS_OUT_DIR)/openmc_core"
@@ -723,19 +729,19 @@ profile-xctrace: build-profiling ## Save GUI Instruments Time Profiler trace int
 
 profile-gpu: ## GPU micro-benchmarks & 33G CMFD stage breakdown (--features cuda)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_BENCH_DIR)/$(GPU_SLOT)/$(GPU_BENCH_LABEL)"
-	$(CUDA_RUN) profile-gpu "$(ABS_GPU_BENCH_DIR)/$(GPU_SLOT)/$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(if $(GPU_BENCH_COMPARE),--compare "$(abspath $(GPU_BENCH_COMPARE))",)
+	$(CUDA_RUN) profile-gpu "$(ABS_GPU_BENCH_DIR)/$(GPU_SLOT)/$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(if $(GPU_BENCH_COMPARE),--compare "$(abspath $(GPU_BENCH_COMPARE))",)
 
 gpu-bench: ## Run scripts/gpu_bench micro-kernel harness
-	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode micro --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" $(if $(GPU_BENCH_COMPARE),--compare "$(GPU_BENCH_COMPARE)",)
+	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode micro --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(if $(GPU_BENCH_COMPARE),--compare "$(GPU_BENCH_COMPARE)",)
 
 gpu-bench-dry-run: ## Preview scripts/gpu_bench command sequence
-	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode micro --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" $(if $(GPU_BENCH_COMPARE),--compare "$(GPU_BENCH_COMPARE)",) --dry-run
+	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode micro --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) $(if $(GPU_BENCH_COMPARE),--compare "$(GPU_BENCH_COMPARE)",) --dry-run
 
 gpu-nsys: ## Profile GPU micro-benchmarks under Nsight Systems (nsys)
-	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode timeline --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)"
+	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode timeline --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --iters "$(GPU_BENCH_ITERS)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
 gpu-ncu: ## Collect Nsight Compute (ncu) hardware counters (GPU_BENCH_KERNELS=spmv)
-	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode counters --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --device "$(GPU_DEVICE)"
+	"$(ROOT_DIR)/scripts/gpu_bench" "$(GPU_SLOT)" --mode counters --label "$(GPU_BENCH_LABEL)" --kernels "$(GPU_BENCH_KERNELS)" --device "$(GPU_DEVICE)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
 # ---------------------------------------------------------------------------
 ##@ Cleanup

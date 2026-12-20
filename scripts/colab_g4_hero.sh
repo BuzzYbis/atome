@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # G4 (>80 GiB VRAM) flagship steady-state BEPU runner.
 set -euo pipefail
 
@@ -10,7 +11,7 @@ Usage:
 Options:
   --regime <a|b|both>  Flagship regime (default: a)
   --precision <tier>   fast | standard | fine | ultra | extreme (default: ultra)
-  --tol <tier>         Optional M10 k-precision tier: precision (k<=1e-7) | basic (k<=1e-5)
+  --tol <tier>         Optional k-precision tier: precision (k<=1e-7) | basic (k<=1e-5)
   --replicas <N>       Wilks ensemble replica count (default: 93, two-sided 95/95 Wilks SRS)
   --lanes <B>          Batched GPU/CPU lane count (default: regime default 32 or 59)
   --bundle <dir>       Optional Schema 1.5/2.0 NuclearDataBundle directory

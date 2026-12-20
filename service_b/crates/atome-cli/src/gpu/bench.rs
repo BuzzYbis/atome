@@ -1258,6 +1258,8 @@ fn run_m8b_oracle_stage(
         return Err("m8b CPU-oracle parity gates FAILED".to_owned());
     }
     let bytes = rep.bytes_moved;
+    drop(oracle_conf1);
+    rt.trim_mem_pool();
     Ok((Some(rep), bytes))
 }
 
@@ -1422,6 +1424,7 @@ fn run_spx_33g_tier2b_scale_bench(
     let device_gib =
         resident.map(|st| usize_to_f64(st.device_bytes) / f64::from(1_u32 << 30));
     ctx.sp3_cache.clear();
+    ctx.rt.trim_mem_pool();
     let bw_gbps = (usize_to_f64(bytes_moved) / 1.0e9) / wall_s;
     drop(op);
     drop(xs);
@@ -1700,6 +1703,7 @@ fn execute_m8b_gpu_stages(
         // Release forward device BSR/CMFD buffers before allocating adjoint buffers on 33G so
         // peak VRAM stays within the 6 GiB single-core budget.
         ctx.sp3_cache.clear();
+        ctx.rt.trim_mem_pool();
     }
     let (adj, b_adj) = sp3
         .solve_adjoint_cmfd_gpu_cached(
@@ -1731,6 +1735,7 @@ fn execute_m8b_gpu_stages(
     let b_sp3 = b_fwd.saturating_add(b_adj).saturating_add(b_pins);
     ctx.record_bytes(b_sp3);
     ctx.sp3_cache.clear();
+    ctx.rt.trim_mem_pool();
     println!(
         "[m8b_bench] Conf1+Adj+Pins ({mesh_label}x{eff_nz}L) OK in {sp3_s:.2}s k={:.7}",
         fwd.solution.keff

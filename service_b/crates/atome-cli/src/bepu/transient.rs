@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use atome_data::{DecayHeatMetadata, KgPerS, SolverErr, ThField};
+use atome_data::{DecayHeatMetadata, KgPerS, ThField};
 use atome_kernel::cast::usize_to_f64;
 use atome_neutronics::{
     BondarenkoXsProvider, EigenConfig, FvmNeutronicsSolver, FvmTransientSolver,
@@ -371,9 +371,7 @@ fn run_replica(sh: &Shared<'_>, m: &[f64]) -> Result<ReplicaOut, String> {
                 .step_pcqm(&neut, &mut mesh, &xp, &th_model, &bc, &mut st, dt)
             {
                 Ok(stats) => stats,
-                Err(atome_neutronics::NeutronicsError::Kernel(
-                    SolverErr::BoilingAlarm(_),
-                )) => {
+                Err(e) if e.is_boiling_alarm() => {
                     t_boil = Some(st.t_s);
                     break 'grid;
                 }

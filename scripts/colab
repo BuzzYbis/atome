@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # One-command self-contained Google Colab GPU runner for Atome (T4 / L4 / A100 / G4 Blackwell / H100).
 set -euo pipefail
 

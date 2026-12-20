@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Linux x86_64 bootstrap for Atome (Colab High-RAM CPU & Blackwell RTX CUDA).
 set -euo pipefail
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Dedicated CUDA kernel micro-benchmarking, Nsight Systems (nsys), and Nsight Compute (ncu)
 # profiling harness for Atome (--features cuda). Outputs live exclusively under export/gpu_bench/.
 set -euo pipefail

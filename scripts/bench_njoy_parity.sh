@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Single-threaded NJOY2016 vs. Atome Service A (OxCaml) parity benchmark harness.
 # Implements the protocol in toward-m10.md §4.4:
 #   - Pinned NJOY2016 Release (-O3), bracketed optionally by -O3 -ffp-contract=off

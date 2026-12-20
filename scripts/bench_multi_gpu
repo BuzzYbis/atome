@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Clean, apples-to-apples multi-GPU benchmark runner for Atome (L4 / A100 / G4 Blackwell / H100).
 # Locks the exact git commit, SHA-256 CMP core map, CPU oracle fixtures, precision tier, and
 # single device-resident 1G-odCMFD CUDA binary across all GPUs for ATOME-BENCH-01 Table 3.

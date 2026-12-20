@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Timing benchmark for Atome on a 1968G->33G collapsed JEFF-3.3 ECCO-33 bundle.
 # Measures wall-clock runtime of each simulation stage (and optionally Service A 1968G->33G build)
 # and writes a summary table + bench_1968_timings.csv.
@@ -55,7 +56,9 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/export/bench_1968}"
 
 if [[ -z "${BUNDLE_DIR}" ]]; then
-  if [[ -f "/content/atome_local/bundles/spx_jeff33_ecco33_1968_v20/manifest.json" ]]; then
+  if [[ -f "${ROOT_DIR}/export/v23/best_opt2a/cmp_branched_33g_cov/manifest.json" ]]; then
+    BUNDLE_DIR="${ROOT_DIR}/export/v23/best_opt2a/cmp_branched_33g_cov"
+  elif [[ -f "/content/atome_local/bundles/spx_jeff33_ecco33_1968_v20/manifest.json" ]]; then
     BUNDLE_DIR="/content/atome_local/bundles/spx_jeff33_ecco33_1968_v20"
   elif [[ -f "/content/atome_local/bundles/spx_jeff33_ecco33_v20/manifest.json" ]]; then
     BUNDLE_DIR="/content/atome_local/bundles/spx_jeff33_ecco33_v20"
@@ -196,7 +199,7 @@ run_stage "transient_3d_crw_${TRANS_T_END}s" "cpu" \
   "${ATOME_BIN}" transient-3d-bench "${OUT_DIR}/transient_3d" \
   --bundle "${BUNDLE_DIR}" --scenario crw --t-end "${TRANS_T_END}"
 
-# 5. GPU 33G SP3 core benchmark (m8b) when CUDA GPU is active
+# 5. GPU 33G SP3 core benchmark when CUDA GPU is active
 if [[ "${BACKEND}" == "gpu" ]]; then
   run_stage "m8b_gpu_sp3" "gpu" \
     "${ATOME_BIN}" gpu-kernels-bench "${OUT_DIR}/m8b" \

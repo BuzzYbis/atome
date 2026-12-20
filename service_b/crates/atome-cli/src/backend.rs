@@ -132,6 +132,7 @@ impl CudaBackendCtx {
     /// Clears cached `SP3` device state, resets per-stage counters, and captures baseline GPU power `[W]`.
     pub(crate) fn reset_stage(&mut self) {
         self.sp3_cache.clear();
+        self.rt.trim_mem_pool();
         self.stage_bytes = 0;
         self.stage_device_bytes = 0;
         self.stage_device_ns = 0;
@@ -395,6 +396,7 @@ impl ComputeBackend {
         #[cfg(feature = "cuda")]
         if let Self::Cuda(ctx) = self {
             ctx.sp3_cache.clear();
+            ctx.rt.trim_mem_pool();
         }
     }
 

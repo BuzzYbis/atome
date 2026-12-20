@@ -45,3 +45,43 @@ pub enum NeutronicsError {
     #[error("backend error: {0}")]
     Backend(String),
 }
+
+// - implementations section                                                          - //
+
+impl NeutronicsError {
+    /// Returns `true` when this error wraps a single-phase sodium [`SolverErr::BoilingAlarm`].
+    #[must_use]
+    pub const fn is_boiling_alarm(&self) -> bool {
+        matches!(
+            self,
+            Self::Kernel(SolverErr::BoilingAlarm(_))
+                | Self::Data(DataError::Kernel(SolverErr::BoilingAlarm(_)))
+        )
+    }
+}
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+#[cfg(test)]
+mod tests {
+    use atome_data::DataError;
+    use atome_kernel::SolverErr;
+    use atome_kernel::units::Kelvin;
+
+    use super::NeutronicsError;
+
+    #[test]
+    fn is_boiling_alarm_matches_direct_and_data_wrapped_errors() {
+        let direct =
+            NeutronicsError::Kernel(SolverErr::BoilingAlarm(Kelvin::new(1226.0)));
+        let wrapped = NeutronicsError::Data(DataError::Kernel(SolverErr::BoilingAlarm(
+            Kelvin::new(1226.0),
+        )));
+        let other = NeutronicsError::InvalidInput("not boiling".to_owned());
+
+        assert!(direct.is_boiling_alarm());
+        assert!(wrapped.is_boiling_alarm());
+        assert!(!other.is_boiling_alarm());
+    }
+}

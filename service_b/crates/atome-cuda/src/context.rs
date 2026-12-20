@@ -186,4 +186,29 @@ impl CudaRuntime {
     pub fn context(&self) -> &Arc<cudarc::driver::CudaContext> {
         &self.ctx
     }
+
+    /// Synchronizes the CUDA context and trims the default stream-ordered memory pool
+    /// so freed device buffers are immediately reflected by `cuMemGetInfo`.
+    pub fn trim_mem_pool(&self) {
+        let _ = self.ctx.synchronize();
+        let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
+        #[allow(
+            unsafe_code,
+            reason = "query and trim CUDA default device memory pool via dynamically loaded libcuda"
+        )]
+        // ---------------------------------- UNSAFE ---------------------------------- //
+        // SAFETY: `pool` is a valid aligned local out-pointer for `cuDeviceGetDefaultMemPool`,
+        // and `cuMemPoolTrimTo` is called only when the query succeeds with a non-null handle
+        // after synchronizing the owning context.
+        unsafe {
+            let res = cudarc::driver::sys::cuDeviceGetDefaultMemPool(
+                std::ptr::addr_of_mut!(pool),
+                self.ctx.cu_device(),
+            );
+            if res == cudarc::driver::sys::CUresult::CUDA_SUCCESS && !pool.is_null() {
+                let _ = cudarc::driver::sys::cuMemPoolTrimTo(pool, 0);
+            }
+        }
+        // ---------------------------------- UNSAFE ---------------------------------- //
+    }
 }

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Full-core 919-SA OpenMC CE + Superphenix CMP/C1D/Nominal C - E runner.
 set -euo pipefail
 
@@ -23,7 +24,7 @@ Options:
   --install           Bootstrap Rust, libhdf5-dev, OpenMC 0.15 (micromamba) and the JEFF-3.3
                       HDF5 cross-section library onto local disk if missing (for blank Colab)
   --nem-tol <tier>    Accuracy-pass NEM tier: precision | basic (default: precision)
-  --no-accuracy-pass  Skip the M10 Feat 1 accuracy pass (hom mode only; data vs solver split)
+  --no-accuracy-pass  Skip the accuracy pass (hom mode only; data vs solver split)
   --dry-run           Print planned commands without executing
   -h, --help          Show this help message
 EOF
