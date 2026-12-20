@@ -58,6 +58,42 @@ let add_purr_cards buf ~mat ~nt ~nsigz =
   Buffer.add_string buf (Printf.sprintf " %d %d %d 20 64 0 0 /\n " mat nt nsigz)
 ;;
 
+(** Single-nuclide NJOY2016 GROUPR flux-calculator parameters [(fehi_ev, sigpot_b)]
+    ([iwt = -4], Card 8a) for major JEFF-3.3 resonant actinides whose resolved resonance
+    range extends well above [fehi_ev]:
+    - U-238 (RRR up to 20 keV): [fehi = 4000 eV], [sigpot = 11.2 b]
+    - Pu-239 (RRR up to 2.5–4.5 keV): [fehi = 2000 eV], [sigpot = 10.3 b]
+    - Pu-240 (RRR up to 5.7 keV): [fehi = 2000 eV], [sigpot = 10.6 b]
+    - U-235 (RRR up to 2.25 keV): [fehi = 2000 eV], [sigpot = 11.5 b]
+    All other nuclides (minor actinides with lower RRR ceilings, structural, coolant,
+    absorber) keep [iwt = 4]. Uses [ninwt = 0, jsigz = 1] so NJOY solves the exact 1D
+    slowing-down integral simultaneously for every [sigma0] knot with zero mixture
+    dependence, and [nflmax = 200000] so the fine mesh never truncates before [fehi]. *)
+let flux_calc_params_for_za za =
+  match za with
+  | 92238 -> Some (4000.0, 11.2)
+  | 94239 -> Some (2000.0, 10.3)
+  | 94240 -> Some (2000.0, 10.6)
+  | 92235 -> Some (2000.0, 11.5)
+  | _ -> None
+;;
+
+let groupr_iwt_for_za za =
+  match flux_calc_params_for_za za with
+  | Some _ -> -4
+  | None -> 4
+;;
+
+let add_groupr_weight_cards buf ~za =
+  (match flux_calc_params_for_za za with
+   | Some (fehi, sigpot) ->
+     (* Card 8a (iwt < 0 only): fehi sigpot nflmax ninwt jsigz / *)
+     Buffer.add_string buf (Printf.sprintf " %.1f %.2f 200000 0 1 /\n" fehi sigpot)
+   | None -> ());
+  (* Card 8c (iwt = 4 or -4): eb tb ec tc / *)
+  Buffer.add_string buf iwt4_weight_card
+;;
+
 (** The [moder] .. [groupr] part of [emit_njoy2016_deck] (everything but [stop]). *)
 let groupr_deck_buffer
   ~za
@@ -99,15 +135,19 @@ let groupr_deck_buffer
   Buffer.add_string buf "groupr\n -21 -24 0 25 /\n";
   Buffer.add_string
     buf
-    (Printf.sprintf " %d 1 0 4 3 %d %d 1 /\n" mat nt (Array.length sigma0_grid_b));
+    (Printf.sprintf
+       " %d 1 0 %d 3 %d %d 1 /\n"
+       mat
+       (groupr_iwt_for_za za)
+       nt
+       (Array.length sigma0_grid_b));
   Buffer.add_string buf (Printf.sprintf " '%s %d-group GENDF'/\n " library_name g);
   Array.iter (fun t -> Buffer.add_string buf (Printf.sprintf "%.6g " t)) temp_grid_k;
   Buffer.add_string buf "/\n ";
   Array.iter (fun s -> Buffer.add_string buf (Printf.sprintf "%.6g " s)) sigma0_grid_b;
   Buffer.add_string buf (Printf.sprintf "/\n %d /\n" g);
   add_bounds_card buf eb_asc;
-  (* Card 8c required by NJOY2016 GROUPR for iwt=4: eb, tb, ec, tc [eV] *)
-  Buffer.add_string buf iwt4_weight_card;
+  add_groupr_weight_cards buf ~za;
   (* Card 9: reaction list for EACH temperature, each terminated by mfd=0/.
      Fission/nubar/delayed-chi cards (MT452/455/456) only apply to actinides (za >=
      90000); requesting them on structural/coolant nuclides aborts GROUPR with 'mf 3 mt 18
@@ -134,11 +174,12 @@ let groupr_deck_buffer
 
 (** Emits a standards-compliant NJOY2016 input deck
     (`moder`/`reconr`/`broadr`/`purr`/`groupr`/`stop`) with ascending custom group bounds
-    `ign=1` matching `energy_bounds_ev`. Uses `iwt=4` (Maxwellian + 1/E + fission) with
-    complete Card 8c (`eb tb ec tc /`), repeats the Card 9 reaction list (`3/`, `6/`, `3
-    259`, plus `3 452`, `3 455`, `3 456`, `5 455 'delayed chi'/` for actinides with `za >=
-    90000`, terminated by `0/`) for each of the `ntemp` temperatures, and terminates Card
-    10 with `0/`. *)
+    `ign=1` matching `energy_bounds_ev`. Uses `iwt=-4` (single-nuclide flux calculator,
+    Card 8a + Card 8c) for major resonant actinides (`U-235/238`, `Pu-239/240`) and `iwt=4`
+    (Maxwellian + 1/E + fission, Card 8c) for all other nuclides; repeats the Card 9
+    reaction list (`3/`, `6/`, `3 259`, plus `3 452`, `3 455`, `3 456`, `5 455 'delayed
+    chi'/` for actinides with `za >= 90000`, terminated by `0/`) for each of the `ntemp`
+    temperatures, and terminates Card 10 with `0/`. *)
 let emit_njoy2016_deck
   ~za
   ~mat
@@ -163,7 +204,9 @@ let emit_njoy2016_deck
 (* - functions section - *)
 
 (** Emits a standards-compliant NJOY2016 input deck using the built-in ECCO 1968-group
-    neutron structure ([ign=20]) for ultra-fine-group slowing-down collapse onto ECCO-33. *)
+    neutron structure ([ign=20]) for ultra-fine-group slowing-down collapse onto ECCO-33.
+    Uses [iwt=-4] (single-nuclide flux calculator, Card 8a + Card 8c) for major resonant
+    actinides ([U-235/238], [Pu-239/240]) and [iwt=4] otherwise. *)
 let emit_njoy2016_ecco1968_deck
   ~za
   ~mat
@@ -200,13 +243,18 @@ let emit_njoy2016_ecco1968_deck
   Buffer.add_string buf "groupr\n -21 -24 0 25 /\n";
   Buffer.add_string
     buf
-    (Printf.sprintf " %d 20 0 4 3 %d %d 1 /\n" mat nt (Array.length sigma0_grid_b));
+    (Printf.sprintf
+       " %d 20 0 %d 3 %d %d 1 /\n"
+       mat
+       (groupr_iwt_for_za za)
+       nt
+       (Array.length sigma0_grid_b));
   Buffer.add_string buf (Printf.sprintf " '%s ECCO-1968 GENDF'/\n " library_name);
   Array.iter (fun t -> Buffer.add_string buf (Printf.sprintf "%.6g " t)) temp_grid_k;
   Buffer.add_string buf "/\n ";
   Array.iter (fun s -> Buffer.add_string buf (Printf.sprintf "%.6g " s)) sigma0_grid_b;
   Buffer.add_string buf "/\n";
-  Buffer.add_string buf iwt4_weight_card;
+  add_groupr_weight_cards buf ~za;
   let is_actinide = za >= 90000 in
   for _t = 0 to nt - 1 do
     Buffer.add_string buf " 3/\n";

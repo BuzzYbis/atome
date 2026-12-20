@@ -174,6 +174,60 @@ let test_escape_xs_and_external_decks () =
          "3 temp 0/ + 1 mat 0/ inside groupr"
          4
          (Test_support.count_lines_equal deck "0/");
+       let card8a_c = " 4000.0 11.20 200000 0 1 /\n 0.10 0.0253 8.2085e5 1.40e6 /" in
+       let u238_33 =
+         External_decks.emit_njoy2016_deck
+           ~za:92238
+           ~mat:9237
+           ~library_name:"JEFF-3.3"
+           ~temp_grid_k:[| 600.0; 1200.0; 1800.0 |]
+           ~sigma0_grid_b:[| 1.0e10; 1.0e2; 10.0 |]
+           ~energy_bounds_ev:[| 1.0e7; 1.0e5; 1.0e-5 |]
+       in
+       Alcotest.(check bool)
+         "U-238 33G deck uses iwt=-4 and Card 8a before Card 8c"
+         true
+         (Test_support.contains_substring ~needle:" 9237 1 0 -4 3 3 3 1 /" u238_33
+          && Test_support.contains_substring ~needle:card8a_c u238_33);
+       let u238_1968 =
+         External_decks.emit_njoy2016_ecco1968_deck
+           ~za:92238
+           ~mat:9237
+           ~library_name:"JEFF-3.3"
+           ~temp_grid_k:[| 600.0; 1200.0; 1800.0 |]
+           ~sigma0_grid_b:[| 1.0e10; 1.0e2; 10.0 |]
+       in
+       Alcotest.(check bool)
+         "U-238 1968G deck uses iwt=-4 and Card 8a before Card 8c"
+         true
+         (Test_support.contains_substring ~needle:" 9237 20 0 -4 3 3 3 1 /" u238_1968
+          && Test_support.contains_substring ~needle:card8a_c u238_1968);
+       let na_1968 =
+         External_decks.emit_njoy2016_ecco1968_deck
+           ~za:11023
+           ~mat:1125
+           ~library_name:"JEFF-3.3"
+           ~temp_grid_k:[| 600.0; 1200.0; 1800.0 |]
+           ~sigma0_grid_b:[| 1.0e10; 1.0e2; 10.0 |]
+       in
+       Alcotest.(check bool)
+         "Na-23 1968G deck keeps iwt=4 without Card 8a"
+         true
+         (Test_support.contains_substring ~needle:" 1125 20 0 4 3 3 3 1 /" na_1968
+          && not (Test_support.contains_substring ~needle:"200000" na_1968));
+       let am_1968 =
+         External_decks.emit_njoy2016_ecco1968_deck
+           ~za:95241
+           ~mat:9543
+           ~library_name:"JEFF-3.3"
+           ~temp_grid_k:[| 600.0; 1200.0; 1800.0 |]
+           ~sigma0_grid_b:[| 1.0e10; 1.0e2; 10.0 |]
+       in
+       Alcotest.(check bool)
+         "Am-241 1968G deck keeps iwt=4 without Card 8a"
+         true
+         (Test_support.contains_substring ~needle:" 9543 20 0 4 3 3 3 1 /" am_1968
+          && not (Test_support.contains_substring ~needle:"200000" am_1968));
        let tmp_xml =
          Filename.concat (Filename.get_temp_dir_name ()) "atome_openmc_xml_test"
        in

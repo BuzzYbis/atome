@@ -5,7 +5,8 @@
 (* - functions section - *)
 
 (** Emits an NJOY2016 [moder/reconr/broadr/purr/groupr/stop] deck on custom
-    [energy_bounds_ev] ([ign=1], [iwt=4]). *)
+    [energy_bounds_ev] ([ign=1]; [iwt=-4] single-nuclide flux calculator for major
+    resonant actinides [U-235/238], [Pu-239/240], and [iwt=4] otherwise). *)
 val emit_njoy2016_deck
   :  za:int
   -> mat:int
@@ -15,7 +16,8 @@ val emit_njoy2016_deck
   -> energy_bounds_ev:float array
   -> string
 
-(** Emits an NJOY2016 deck using built-in ECCO 1968-group structure ([ign=20]). *)
+(** Emits an NJOY2016 deck using built-in ECCO 1968-group structure ([ign=20]; [iwt=-4]
+    single-nuclide flux calculator for [U-235/238], [Pu-239/240], and [iwt=4] otherwise). *)
 val emit_njoy2016_ecco1968_deck
   :  za:int
   -> mat:int
