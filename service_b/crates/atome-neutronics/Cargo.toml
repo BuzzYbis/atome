@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+
+# - package section                                                                    - #
+
 [package]
 name = "atome-neutronics"
 version.workspace = true
@@ -10,11 +15,20 @@ keywords.workspace = true
 categories.workspace = true
 description = "SP3/P1 FVM, Trigonal-Z NEM, eigenvalue, adjoint, and PCQM solvers for Atome"
 
+
+# - dependencies section                                                               - #
+
+# runtime
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
 atome-data = { path = "../atome-data" }
 atome-mesh = { path = "../atome-mesh" }
 rayon = "1.12"
+thiserror.workspace = true
+tracing.workspace = true
+
+
+# - lints section                                                                      - #
 
 [lints]
 workspace = true

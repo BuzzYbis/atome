@@ -1,15 +1,18 @@
+// SPDX-License-Identifier: MIT
+
 //! GPU `SP3` `2x2` BSR solver using cached device-resident `i32` BSR buffers (`<= 6 GiB` VRAM),
 //! fused grid-stride PCG kernels with narrowed `f32` block-Jacobi preconditioning, GPU-accelerated
-//! `1G`/`2G` `odCMFD` via [`GpuCmfdSweeper`], strict `f64` outer Krylov/CMFD, and full
+//! `1G`/`2G` `odCMFD` via `GpuCmfdSweeper`, strict `f64` outer Krylov/CMFD, and full
 //! `117,493`-pin reconstruction.
 
+use crate::CudaError;
 use std::collections::HashMap;
 #[cfg(feature = "cuda")]
 use std::hash::{Hash as _, Hasher as _};
 
+use atome_data::Bsr2x2MatrixF64;
 #[cfg(feature = "cuda")]
 use atome_data::EigenTol;
-use atome_data::{Bsr2x2MatrixF64, SolverErr};
 #[cfg(any(feature = "cuda", test))]
 use atome_data::{FluxVec, MacroXsField};
 #[cfg(feature = "cuda")]
@@ -17,14 +20,19 @@ use atome_mesh::GeometryEngine;
 #[cfg(feature = "cuda")]
 use atome_neutronics::{
     CmfdConfig, CmfdEigenSolution, CpuFineGroupSweeper, EigenConfig, FineGroupSweeper,
-    resident_cmfd_unsupported, solve_adjoint_cmfd_resident, solve_adjoint_cmfd_with_sweeper,
-    solve_eigenvalue_cmfd_resident, solve_eigenvalue_cmfd_with_sweeper,
+    resident_cmfd_unsupported, solve_adjoint_cmfd_resident,
+    solve_adjoint_cmfd_with_sweeper, solve_eigenvalue_cmfd_resident,
+    solve_eigenvalue_cmfd_with_sweeper,
 };
 use atome_neutronics::{MultiGroupOperator, TransportMode};
+
+// - constants section                                                                - //
 
 /// Maximum GPU buffer budget (`512 MiB`) for material-deduplicated inter-group scatter tables
 /// (sufficient for per-assembly coupled 33-group Bondarenko states without host-coarse fallback).
 pub const MAX_DEDUP_SCATTER_BYTES: usize = 512 * 1024 * 1024;
+
+// - structures section                                                               - //
 
 /// Material-deduplicated off-diagonal scattering table for zero-host-sync GPU group sweeps.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +47,9 @@ pub struct DedupScatterTable {
     pub mat_vals: Vec<f64>,
 }
 
+// - functions section                                                                - //
+
+/// Exact bit-level equality check of two cells' off-diagonal scattering rows across all groups.
 fn cell_scatter_eq(
     indptr: &[u32],
     other: &[u32],
@@ -59,7 +70,9 @@ fn cell_scatter_eq(
         }
         let va = &values[ra];
         let vb = &values[rb];
-        if va.len() != vb.len() || va.iter().zip(vb).any(|(x, y)| x.to_bits() != y.to_bits()) {
+        if va.len() != vb.len()
+            || va.iter().zip(vb).any(|(x, y)| x.to_bits() != y.to_bits())
+        {
             return false;
         }
     }
@@ -71,7 +84,13 @@ fn cell_scatter_eq(
 /// with [`cell_scatter_eq`] and a collision sends [`deduplicate_flat_scatter`] to the serial
 /// algorithm, so the hash decides the speed, never the table. (`SipHash` over the 116 M entries of
 /// the `220,560 x 33G` flagship took most of the dedup's 67 ms per solve on the M2.)
-fn hash_cell_scatter(indptr: &[u32], other: &[u32], values: &[f64], ng: usize, cell: usize) -> u64 {
+fn hash_cell_scatter(
+    indptr: &[u32],
+    other: &[u32],
+    values: &[f64],
+    ng: usize,
+    cell: usize,
+) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(K);
     let mut lanes = [0_u64, 1, 2, 3];
@@ -101,7 +120,8 @@ fn hash_cell_scatter(indptr: &[u32], other: &[u32], values: &[f64], ng: usize, c
 /// Applies `f` to every cell index in parallel chunks (scoped threads; serial below 8,192 cells)
 /// and collects the results in cell order.
 fn par_cells<T: Send, F: Fn(usize) -> T + Sync>(n_cells: usize, f: F) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let threads =
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     if n_cells < 8_192 || threads < 2 {
         return (0..n_cells).map(f).collect();
     }
@@ -131,7 +151,7 @@ fn par_cells<T: Send, F: Fn(usize) -> T + Sync>(n_cells: usize, f: F) -> Vec<T> 
 /// serial algorithm (materials numbered by first occurrence, unit-tested).
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on length mismatch or `i32` overflow.
+/// Returns [`CudaError::InvalidInput`] on length mismatch or `i32` overflow.
 pub fn deduplicate_flat_scatter(
     n_cells: usize,
     n_groups: usize,
@@ -139,9 +159,10 @@ pub fn deduplicate_flat_scatter(
     other: &[u32],
     values: &[f64],
     max_bytes: usize,
-) -> Result<Option<DedupScatterTable>, SolverErr> {
-    if indptr.len() != n_cells.saturating_mul(n_groups) + 1 || other.len() != values.len() {
-        return Err(SolverErr::InvalidInput(
+) -> Result<Option<DedupScatterTable>, CudaError> {
+    if indptr.len() != n_cells.saturating_mul(n_groups) + 1 || other.len() != values.len()
+    {
+        return Err(CudaError::InvalidInput(
             "deduplicate_flat_scatter input dimension mismatch".to_owned(),
         ));
     }
@@ -185,19 +206,22 @@ pub fn deduplicate_flat_scatter(
             let re = atome_kernel::cast::u32_to_usize(indptr[base + g + 1]);
             for &o in &other[rs..re] {
                 let o_i = i32::try_from(o).map_err(|_| {
-                    SolverErr::InvalidInput("scatter group index exceeds i32::MAX".to_owned())
+                    CudaError::InvalidInput(
+                        "scatter group index exceeds i32::MAX".to_owned(),
+                    )
                 })?;
                 mat_other.push(o_i);
             }
             mat_vals.extend_from_slice(&values[rs..re]);
             let ptr_i = i32::try_from(mat_other.len()).map_err(|_| {
-                SolverErr::InvalidInput("dedup scatter nnz exceeds i32::MAX".to_owned())
+                CudaError::InvalidInput("dedup scatter nnz exceeds i32::MAX".to_owned())
             })?;
             mat_indptr.push(ptr_i);
         }
         // The serial algorithm checks the size after every new material; sizes only grow, so a
         // check after each material refuses exactly the same inputs.
-        let bytes = n_cells * 4 + mat_indptr.len() * 4 + mat_other.len() * 4 + mat_vals.len() * 8;
+        let bytes =
+            n_cells * 4 + mat_indptr.len() * 4 + mat_other.len() * 4 + mat_vals.len() * 8;
         if bytes > max_bytes {
             return Ok(None);
         }
@@ -206,10 +230,12 @@ pub fn deduplicate_flat_scatter(
         .into_iter()
         .map(|m| {
             i32::try_from(m).map_err(|_| {
-                SolverErr::InvalidInput("dedup scatter material id exceeds i32::MAX".to_owned())
+                CudaError::InvalidInput(
+                    "dedup scatter material id exceeds i32::MAX".to_owned(),
+                )
             })
         })
-        .collect::<Result<Vec<i32>, SolverErr>>()?;
+        .collect::<Result<Vec<i32>, CudaError>>()?;
     Ok(Some(DedupScatterTable {
         cell_mat_id,
         mat_indptr,
@@ -221,7 +247,7 @@ pub fn deduplicate_flat_scatter(
 /// Serial reference of [`deduplicate_flat_scatter`] (hash-collision fallback and test oracle).
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on length mismatch or `i32` overflow.
+/// Returns [`CudaError::InvalidInput`] on length mismatch or `i32` overflow.
 pub fn deduplicate_flat_scatter_serial(
     n_cells: usize,
     n_groups: usize,
@@ -229,9 +255,10 @@ pub fn deduplicate_flat_scatter_serial(
     other: &[u32],
     values: &[f64],
     max_bytes: usize,
-) -> Result<Option<DedupScatterTable>, SolverErr> {
-    if indptr.len() != n_cells.saturating_mul(n_groups) + 1 || other.len() != values.len() {
-        return Err(SolverErr::InvalidInput(
+) -> Result<Option<DedupScatterTable>, CudaError> {
+    if indptr.len() != n_cells.saturating_mul(n_groups) + 1 || other.len() != values.len()
+    {
+        return Err(CudaError::InvalidInput(
             "deduplicate_flat_scatter input dimension mismatch".to_owned(),
         ));
     }
@@ -245,10 +272,9 @@ pub fn deduplicate_flat_scatter_serial(
     for i in 0..n_cells {
         let h = hash_cell_scatter(indptr, other, values, n_groups, i);
         let existing = buckets.get(&h).and_then(|cands| {
-            cands
-                .iter()
-                .copied()
-                .find(|&m| cell_scatter_eq(indptr, other, values, n_groups, rep_cells[m], i))
+            cands.iter().copied().find(|&m| {
+                cell_scatter_eq(indptr, other, values, n_groups, rep_cells[m], i)
+            })
         });
         let mat_id = if let Some(m) = existing {
             m
@@ -261,18 +287,24 @@ pub fn deduplicate_flat_scatter_serial(
                 let re = atome_kernel::cast::u32_to_usize(indptr[base + g + 1]);
                 for &o in &other[rs..re] {
                     let o_i = i32::try_from(o).map_err(|_| {
-                        SolverErr::InvalidInput("scatter group index exceeds i32::MAX".to_owned())
+                        CudaError::InvalidInput(
+                            "scatter group index exceeds i32::MAX".to_owned(),
+                        )
                     })?;
                     mat_other.push(o_i);
                 }
                 mat_vals.extend_from_slice(&values[rs..re]);
                 let ptr_i = i32::try_from(mat_other.len()).map_err(|_| {
-                    SolverErr::InvalidInput("dedup scatter nnz exceeds i32::MAX".to_owned())
+                    CudaError::InvalidInput(
+                        "dedup scatter nnz exceeds i32::MAX".to_owned(),
+                    )
                 })?;
                 mat_indptr.push(ptr_i);
             }
-            let bytes =
-                n_cells * 4 + mat_indptr.len() * 4 + mat_other.len() * 4 + mat_vals.len() * 8;
+            let bytes = n_cells * 4
+                + mat_indptr.len() * 4
+                + mat_other.len() * 4
+                + mat_vals.len() * 8;
             if bytes > max_bytes {
                 return Ok(None);
             }
@@ -280,7 +312,9 @@ pub fn deduplicate_flat_scatter_serial(
             m
         };
         let m_i = i32::try_from(mat_id).map_err(|_| {
-            SolverErr::InvalidInput("dedup scatter material id exceeds i32::MAX".to_owned())
+            CudaError::InvalidInput(
+                "dedup scatter material id exceeds i32::MAX".to_owned(),
+            )
         })?;
         cell_mat_id.push(m_i);
     }
@@ -333,15 +367,14 @@ pub fn canonicalize_flux_sign(op: &MultiGroupOperator, phi: &mut [f64]) {
     }
 }
 
-/// Cache all group BSR matrices simultaneously on device up to `2.5 GiB` (well within the
-/// `6 GiB` M8b VRAM gate so 33G `Tri(1) x 40L` stays resident without per-group `PCIe` streaming),
-/// falling back to single-group streaming only on even larger extreme grids.
 #[cfg(feature = "cuda")]
 pub(crate) mod coarse;
 #[cfg(feature = "cuda")]
 mod resident;
 #[cfg(feature = "cuda")]
 mod wielandt;
+
+// - functions section                                                                - //
 
 /// Whether eigensolves try the device-resident CMFD path first (`ATOME_GPU_RESIDENT=0` disables it
 /// for A/B comparisons with the host-coarse sweeper path).
@@ -368,8 +401,12 @@ pub fn gpu_device_coarse_enabled() -> bool {
 #[must_use]
 pub fn gpu_pcg_fused_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATOME_GPU_PCG_FUSED").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| {
+        std::env::var("ATOME_GPU_PCG_FUSED").map_or(true, |v| v.trim() != "0")
+    })
 }
+
+// - constants section                                                                - //
 
 /// Coarse systems with fewer nodes than this are solved on the CPU by the resident path. The
 /// device coarse solve is a host-driven `BiCGSTAB` whose every iteration waits on three dot
@@ -378,6 +415,8 @@ pub fn gpu_pcg_fused_enabled() -> bool {
 /// and 600 blocking reads per CMFD cycle, about 30 ms on an L4, while the CPU solves those nodes in
 /// a fraction of a millisecond. The hexagonal cores it was built for have several thousand nodes.
 pub const DEVICE_COARSE_MIN_NODES: usize = 2_048;
+
+// - functions section                                                                - //
 
 /// Whether reference Wielandt eigensolves of large `SP3` operators run on the device
 /// ([`GpuSp3Solver::solve_wielandt_gpu_cached`]); `ATOME_GPU_WIELANDT=0` keeps them on the CPU,
@@ -390,12 +429,12 @@ pub fn gpu_wielandt_enabled() -> bool {
 
 /// Reports a resident-path failure before the solve falls back to the host-coarse sweeper path.
 #[cfg(feature = "cuda")]
-#[allow(
-    clippy::print_stderr,
-    reason = "a silent fallback would hide a 20x slower path in GPU benchmark logs"
-)]
-fn warn_resident_fallback(what: &str, e: &SolverErr) {
-    eprintln!("atome-cuda: resident {what} CMFD unavailable ({e:?}); using the host-coarse path");
+fn warn_resident_fallback(what: &str, e: &dyn std::fmt::Display) {
+    tracing::warn!(
+        path = what,
+        error = %e,
+        "resident CMFD unavailable; using the host-coarse path"
+    );
 }
 #[cfg(feature = "cuda")]
 pub use coarse::{GpuCoarseEigen, GpuCoarseEigenStats};
@@ -404,38 +443,48 @@ pub use resident::{GpuBatchedResidentCmfd, GpuResidentCmfd, ResidentGpuStats};
 #[cfg(feature = "cuda")]
 pub use wielandt::{GpuWielandt, GpuWielandtStats};
 
+// - constants section                                                                - //
+
+/// Device VRAM budget (`2.5 GiB`) for caching all group BSR matrices simultaneously (well within
+/// the `6 GiB` M8b gate so 33G `Tri(1) x 40L` stays resident without per-group `PCIe` streaming);
+/// larger operators fall back to single-group streaming.
 #[cfg(feature = "cuda")]
 const MAX_RESIDENT_BSR_BYTES: usize = 2_560 * 1024 * 1024;
+/// Maximum CUDA blocks launched by capped PCG partial-reduction kernels.
 #[cfg(feature = "cuda")]
 const PCG_REDUCE_MAX_BLOCKS: usize = 1024;
+/// Fixed PCG iterations launched per host scalar check on cold-start solves.
 #[cfg(feature = "cuda")]
 const PCG_BATCH_ITERS: usize = 8;
+/// Upper cap on the doubling PCG batch size used for warm-started solves.
 #[cfg(feature = "cuda")]
 const WARM_PCG_BATCH_CAP: usize = 16;
+
+// - functions section                                                                - //
 
 /// Extracts range-checked FP32 `2x2` diagonal-block inverse preconditioner entries
 /// `[inv00, inv01, inv10, inv11]` per cell from `bsr`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if any diagonal block is missing, singular, or overflows `f32`.
-pub fn build_diag_inv_f32(bsr: &Bsr2x2MatrixF64) -> Result<Vec<f32>, SolverErr> {
+/// Returns [`CudaError::InvalidInput`] if any diagonal block is missing, singular, or overflows `f32`.
+pub fn build_diag_inv_f32(bsr: &Bsr2x2MatrixF64) -> Result<Vec<f32>, CudaError> {
     let nc = usize::try_from(bsr.n_cells)
-        .map_err(|_| SolverErr::InvalidInput("Bsr2x2 n_cells overflow".to_owned()))?;
+        .map_err(|_| CudaError::InvalidInput("Bsr2x2 n_cells overflow".to_owned()))?;
     let f32_lim = f64::from(f32::MAX);
     let mut out = Vec::with_capacity(nc * 4);
     for i in 0..nc {
         let b = bsr
             .diag_block(i)
-            .ok_or_else(|| SolverErr::InvalidInput(format!("missing diag block {i}")))?;
+            .ok_or_else(|| CudaError::InvalidInput(format!("missing diag block {i}")))?;
         let det = b[0] * b[3] - b[1] * b[2];
         if !det.is_finite() || det.abs() < 1.0e-30 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(CudaError::InvalidInput(format!(
                 "singular diag block at cell {i}"
             )));
         }
         for v in [b[3] / det, -b[1] / det, -b[2] / det, b[0] / det] {
             if !v.is_finite() || v.abs() > f32_lim {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(CudaError::InvalidInput(format!(
                     "FP32 diag inverse overflow at cell {i}"
                 )));
             }
@@ -451,7 +500,9 @@ pub fn build_diag_inv_f32(bsr: &Bsr2x2MatrixF64) -> Result<Vec<f32>, SolverErr> 
     Ok(out)
 }
 
-/// Output from [`GpuSp3Solver::solve_multigroup_eigen_and_adjoint_gpu`] (`--features cuda`).
+// - structures section                                                               - //
+
+/// Output from `GpuSp3Solver::solve_multigroup_eigen_and_adjoint_gpu` (`--features cuda`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuEigenAndAdjointOut {
     /// Forward effective multiplication factor `k_eff`.
@@ -470,6 +521,7 @@ pub struct GpuEigenAndAdjointOut {
     pub bytes_moved: usize,
 }
 
+/// Reusable per-group device PCG scratch vectors, partial reductions, scalar state, and ticket.
 #[cfg(feature = "cuda")]
 struct GpuGroupPcgWorkspace {
     b: cudarc::driver::CudaSlice<f64>,
@@ -487,14 +539,16 @@ struct GpuGroupPcgWorkspace {
 
 #[cfg(feature = "cuda")]
 impl GpuGroupPcgWorkspace {
+    // constructors
+    /// Allocates zero-initialized PCG workspace buffers for a single group of length `ndof`.
     fn new(
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         ndof: usize,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         let alloc = |len: usize, tag: &str| {
             stream
                 .alloc_zeros::<f64>(len)
-                .map_err(|e| SolverErr::InvalidInput(format!("pcg alloc {tag}: {e:?}")))
+                .map_err(|e| CudaError::InvalidInput(format!("pcg alloc {tag}: {e:?}")))
         };
         let part_len = PCG_REDUCE_MAX_BLOCKS * 3;
         Ok(Self {
@@ -506,14 +560,18 @@ impl GpuGroupPcgWorkspace {
             ap: alloc(ndof, "ap")?,
             part: alloc(part_len, "part")?,
             d_scalars: alloc(8, "scalars")?,
-            ticket: stream
-                .alloc_zeros::<i32>(1)
-                .map_err(|e| SolverErr::InvalidInput(format!("pcg alloc ticket: {e:?}")))?,
+            ticket: stream.alloc_zeros::<i32>(1).map_err(|e| {
+                CudaError::InvalidInput(format!("pcg alloc ticket: {e:?}"))
+            })?,
             host_scalars: [0.0_f64; 8],
         })
     }
 }
 
+// - functions section                                                                - //
+
+/// Computes a pair of fast structure hashes over CSR/BSR `(row_ptr, col_idx)` arrays for cache
+/// hit pre-checks (always followed by exact slice comparison).
 #[cfg(feature = "cuda")]
 fn hash_u32_pattern(row_ptr: &[u32], col_idx: &[u32]) -> (u64, u64) {
     let mut hr = std::collections::hash_map::DefaultHasher::new();
@@ -523,12 +581,13 @@ fn hash_u32_pattern(row_ptr: &[u32], col_idx: &[u32]) -> (u64, u64) {
     (hr.finish(), hc.finish())
 }
 
+/// Converts a `u32` CSR/BSR index array to signed `i32` for CUDA kernels, erroring on overflow.
 #[cfg(feature = "cuda")]
-fn convert_u32_to_i32_vec(src: &[u32], label: &str) -> Result<Vec<i32>, SolverErr> {
+fn convert_u32_to_i32_vec(src: &[u32], label: &str) -> Result<Vec<i32>, CudaError> {
     src.iter()
         .map(|&v| i32::try_from(v))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| SolverErr::InvalidInput(format!("{label} exceeds i32::MAX")))
+        .map_err(|_| CudaError::InvalidInput(format!("{label} exceeds i32::MAX")))
 }
 
 /// Validates pin-reconstruction assembly prefix offsets using Creusot `C16`
@@ -536,15 +595,15 @@ fn convert_u32_to_i32_vec(src: &[u32], label: &str) -> Result<Vec<i32>, SolverEr
 /// before any GPU upload or launch.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on length mismatch, non-zero start, non-monotonic prefix,
+/// Returns [`CudaError::InvalidInput`] on length mismatch, non-zero start, non-monotonic prefix,
 /// total mismatch (`last != n_pins`), or `i32` overflow.
 pub fn validate_reconstruct_pins_inputs(
     sa_pin_offsets: &[u32],
     n_sa: usize,
     n_pins: usize,
-) -> Result<Vec<i32>, SolverErr> {
+) -> Result<Vec<i32>, CudaError> {
     if sa_pin_offsets.len() != n_sa.saturating_add(1) {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "reconstruct_pins_gpu sa_pin_offsets len mismatch".to_owned(),
         ));
     }
@@ -557,18 +616,19 @@ pub fn validate_reconstruct_pins_inputs(
         .map(|w| w[1].checked_sub(w[0]))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| {
-            SolverErr::InvalidInput(
+            CudaError::InvalidInput(
                 "reconstruct_pins_gpu sa_pin_offsets is not non-decreasing".to_owned(),
             )
         })?;
     if !atome_kernel::prefix::validate_exclusive_prefix(&counts, &ptr) {
-        return Err(SolverErr::InvalidInput(
-            "reconstruct_pins_gpu sa_pin_offsets failed C16 exclusive-prefix validation".to_owned(),
+        return Err(CudaError::InvalidInput(
+            "reconstruct_pins_gpu sa_pin_offsets failed C16 exclusive-prefix validation"
+                .to_owned(),
         ));
     }
     let total_pins = *ptr.last().unwrap_or(&0);
     if total_pins != n_pins {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(CudaError::InvalidInput(format!(
             "reconstruct_pins_gpu sa_pin_offsets last={total_pins} != pin_form_factors len {n_pins}"
         )));
     }
@@ -576,9 +636,13 @@ pub fn validate_reconstruct_pins_inputs(
         .iter()
         .map(|&v| i32::try_from(v))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| SolverErr::InvalidInput("sa_pin_offsets exceeds i32::MAX".to_owned()))
+        .map_err(|_| {
+            CudaError::InvalidInput("sa_pin_offsets exceeds i32::MAX".to_owned())
+        })
 }
 
+/// Launches the device kernel extracting narrowed FP32 `2x2` diagonal-block inverses from BSR
+/// values directly on the GPU.
 #[cfg(feature = "cuda")]
 fn launch_extract_diag_inv_f32(
     lib: &crate::kernels::GpuKernelLibrary,
@@ -588,9 +652,10 @@ fn launch_extract_diag_inv_f32(
     d_ci: &cudarc::driver::CudaSlice<i32>,
     d_vals: &cudarc::driver::CudaSlice<f64>,
     d_inv_f32: &mut cudarc::driver::CudaSlice<f32>,
-) -> Result<(), SolverErr> {
-    let nc_i = i32::try_from(n_cells)
-        .map_err(|_| SolverErr::InvalidInput("extract_diag n_cells overflow".to_owned()))?;
+) -> Result<(), CudaError> {
+    let nc_i = i32::try_from(n_cells).map_err(|_| {
+        CudaError::InvalidInput("extract_diag n_cells overflow".to_owned())
+    })?;
     let nnz = d_ci.len();
     crate::launch::CheckedLaunch::new(
         stream,
@@ -605,6 +670,9 @@ fn launch_extract_diag_inv_f32(
     .launch(crate::kernels::checked_grid_1d(n_cells, 256)?, 256)
 }
 
+// - structures section                                                               - //
+
+/// Borrowed device handles to one group's BSR matrix and FP32 diagonal-inverse preconditioner.
 #[cfg(feature = "cuda")]
 struct DevGroupBsrRef<'s> {
     rp: &'s cudarc::driver::CudaSlice<i32>,
@@ -613,6 +681,9 @@ struct DevGroupBsrRef<'s> {
     inv_f32: &'s cudarc::driver::CudaSlice<f32>,
 }
 
+// - enumerations section                                                             - //
+
+/// Group BSR storage policy: all groups resident in VRAM or single-group streaming from host.
 #[cfg(feature = "cuda")]
 enum CachedBsrStorage {
     AllGroupsResident {
@@ -626,6 +697,9 @@ enum CachedBsrStorage {
     },
 }
 
+// - structures section                                                               - //
+
+/// Shared-sparsity device BSR operator cache with host pattern metadata for session reuse.
 #[cfg(feature = "cuda")]
 struct CachedBsrOperator {
     n_cells: usize,
@@ -643,11 +717,13 @@ struct CachedBsrOperator {
 
 #[cfg(feature = "cuda")]
 impl CachedBsrOperator {
+    // constructors
+    /// Uploads a single-group `SP3` `2x2` BSR matrix and extracts its FP32 diagonal inverse.
     fn from_single_bsr(
         lib: &crate::kernels::GpuKernelLibrary,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         bsr: &Bsr2x2MatrixF64,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         bsr.validate("CachedBsrOperator::from_single_bsr")?;
         let n_cells = atome_kernel::cast::u32_to_usize(bsr.n_cells);
         let nnz_blocks = bsr.blocks.len();
@@ -657,17 +733,19 @@ impl CachedBsrOperator {
         let flat_vals = bsr.blocks.as_flattened();
         let d_rp = stream
             .clone_htod(&rp_i32)
-            .map_err(|e| SolverErr::InvalidInput(format!("bsr htod rp: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bsr htod rp: {e:?}")))?;
         let d_ci = stream
             .clone_htod(&ci_i32)
-            .map_err(|e| SolverErr::InvalidInput(format!("bsr htod ci: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bsr htod ci: {e:?}")))?;
         let d_vals = stream
             .clone_htod(flat_vals)
-            .map_err(|e| SolverErr::InvalidInput(format!("bsr htod vals: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bsr htod vals: {e:?}")))?;
         let mut d_inv = stream
             .alloc_zeros::<f32>(n_cells * 4)
-            .map_err(|e| SolverErr::InvalidInput(format!("bsr alloc inv: {e:?}")))?;
-        launch_extract_diag_inv_f32(lib, stream, n_cells, &d_rp, &d_ci, &d_vals, &mut d_inv)?;
+            .map_err(|e| CudaError::InvalidInput(format!("bsr alloc inv: {e:?}")))?;
+        launch_extract_diag_inv_f32(
+            lib, stream, n_cells, &d_rp, &d_ci, &d_vals, &mut d_inv,
+        )?;
         let upload_bytes = (rp_i32.len() + nnz_blocks) * 4 + flat_vals.len() * 8;
         Ok(Self {
             n_cells,
@@ -687,12 +765,14 @@ impl CachedBsrOperator {
         })
     }
 
+    /// Validates shared group sparsity across `op` and uploads BSR matrices either fully resident
+    /// (up to `MAX_RESIDENT_BSR_BYTES`) or in single-group streaming mode.
     fn from_multigroup(
         lib: &crate::kernels::GpuKernelLibrary,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         op: &MultiGroupOperator,
         adjoint: bool,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         let ng = op.n_groups;
         let mut group_bsrs: Vec<&atome_data::Bsr2x2MatrixF64> = Vec::with_capacity(ng);
         for g in 0..ng {
@@ -701,7 +781,9 @@ impl CachedBsrOperator {
             } else {
                 op.within_group_sp3_bsr(g)
             }
-            .ok_or_else(|| SolverErr::InvalidInput(format!("group {g} missing SP3 BSR matrix")))?;
+            .ok_or_else(|| {
+                CudaError::InvalidInput(format!("group {g} missing SP3 BSR matrix"))
+            })?;
             match group_bsrs.first() {
                 // Group 0 gets the full structural validation (symmetric pattern with diagonal).
                 None => bsr.validate("CachedBsrOperator::from_multigroup")?,
@@ -714,12 +796,12 @@ impl CachedBsrOperator {
                         || bsr.indices != b0.indices
                         || bsr.blocks.len() != bsr.indices.len()
                     {
-                        return Err(SolverErr::InvalidInput(format!(
+                        return Err(CudaError::InvalidInput(format!(
                             "group {g} BSR pattern differs from group 0"
                         )));
                     }
                     if bsr.blocks.as_flattened().iter().any(|v| !v.is_finite()) {
-                        return Err(SolverErr::InvalidInput(format!(
+                        return Err(CudaError::InvalidInput(format!(
                             "group {g} BSR contains a non-finite block entry"
                         )));
                     }
@@ -729,10 +811,11 @@ impl CachedBsrOperator {
         }
         let n_cells = op.n_cells;
         let nnz_blocks = group_bsrs[0].blocks.len();
-        let (rp_hash, ci_hash) = hash_u32_pattern(&group_bsrs[0].indptr, &group_bsrs[0].indices);
+        let (rp_hash, ci_hash) =
+            hash_u32_pattern(&group_bsrs[0].indptr, &group_bsrs[0].indices);
         for (g, bsr) in group_bsrs.iter().enumerate() {
             if bsr.indptr.len() != n_cells + 1 || bsr.blocks.len() != nnz_blocks {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(CudaError::InvalidInput(format!(
                     "group {g} BSR pattern differs from group 0"
                 )));
             }
@@ -741,10 +824,10 @@ impl CachedBsrOperator {
         let ci_i32 = convert_u32_to_i32_vec(&group_bsrs[0].indices, "BSR col_idx")?;
         let d_rp = stream
             .clone_htod(&rp_i32)
-            .map_err(|e| SolverErr::InvalidInput(format!("mg bsr htod rp: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("mg bsr htod rp: {e:?}")))?;
         let d_ci = stream
             .clone_htod(&ci_i32)
-            .map_err(|e| SolverErr::InvalidInput(format!("mg bsr htod ci: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("mg bsr htod ci: {e:?}")))?;
         let per_group_bytes = nnz_blocks * 4 * 8 + n_cells * 4 * 4;
         let resident_all = ng.saturating_mul(per_group_bytes) <= MAX_RESIDENT_BSR_BYTES;
         let mut upload_bytes = (n_cells + 1 + nnz_blocks) * 4;
@@ -755,13 +838,15 @@ impl CachedBsrOperator {
             let mut d_inv_f32 = Vec::with_capacity(ng);
             for bsr in &group_bsrs {
                 let flat_vals = bsr.blocks.as_flattened();
-                let dv = stream
-                    .clone_htod(flat_vals)
-                    .map_err(|e| SolverErr::InvalidInput(format!("mg bsr vals: {e:?}")))?;
+                let dv = stream.clone_htod(flat_vals).map_err(|e| {
+                    CudaError::InvalidInput(format!("mg bsr vals: {e:?}"))
+                })?;
                 let mut dinv = stream
                     .alloc_zeros::<f32>(n_cells * 4)
-                    .map_err(|e| SolverErr::InvalidInput(format!("mg bsr inv: {e:?}")))?;
-                launch_extract_diag_inv_f32(lib, stream, n_cells, &d_rp, &d_ci, &dv, &mut dinv)?;
+                    .map_err(|e| CudaError::InvalidInput(format!("mg bsr inv: {e:?}")))?;
+                launch_extract_diag_inv_f32(
+                    lib, stream, n_cells, &d_rp, &d_ci, &dv, &mut dinv,
+                )?;
                 d_vals.push(dv);
                 d_inv_f32.push(dinv);
                 upload_bytes = upload_bytes.saturating_add(flat_vals.len() * 8);
@@ -769,12 +854,12 @@ impl CachedBsrOperator {
             CachedBsrStorage::AllGroupsResident { d_vals, d_inv_f32 }
         } else {
             let flat0 = group_bsrs[0].blocks.as_flattened();
-            let d_vals = stream
-                .clone_htod(flat0)
-                .map_err(|e| SolverErr::InvalidInput(format!("stream bsr vals: {e:?}")))?;
+            let d_vals = stream.clone_htod(flat0).map_err(|e| {
+                CudaError::InvalidInput(format!("stream bsr vals: {e:?}"))
+            })?;
             let mut d_inv_f32 = stream
                 .alloc_zeros::<f32>(n_cells * 4)
-                .map_err(|e| SolverErr::InvalidInput(format!("stream bsr inv: {e:?}")))?;
+                .map_err(|e| CudaError::InvalidInput(format!("stream bsr inv: {e:?}")))?;
             launch_extract_diag_inv_f32(
                 lib,
                 stream,
@@ -810,6 +895,7 @@ impl CachedBsrOperator {
         })
     }
 
+    /// Checks exact sparsity pattern and dimension equality against group `0` of `op`.
     fn matches_multigroup(&self, op: &MultiGroupOperator, adjoint: bool) -> bool {
         let Ok(Some(bsr0)) = (if adjoint {
             op.within_group_sp3_bsr_transpose(0)
@@ -831,13 +917,15 @@ impl CachedBsrOperator {
             && self.host_ci == bsr0.indices
     }
 
+    /// Overwrites cached BSR block values (and refreshes FP32 inverses) in place without
+    /// reallocating device memory or re-uploading sparsity indices.
     fn update_values_from_multigroup(
         &mut self,
         lib: &crate::kernels::GpuKernelLibrary,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         op: &MultiGroupOperator,
         adjoint: bool,
-    ) -> Result<usize, SolverErr> {
+    ) -> Result<usize, CudaError> {
         let ng = self.n_groups;
         let n_cells = self.n_cells;
         let mut uploaded = 0_usize;
@@ -850,17 +938,19 @@ impl CachedBsrOperator {
                         op.within_group_sp3_bsr(g)
                     }
                     .ok_or_else(|| {
-                        SolverErr::InvalidInput(format!("group {g} missing SP3 BSR matrix"))
+                        CudaError::InvalidInput(format!(
+                            "group {g} missing SP3 BSR matrix"
+                        ))
                     })?;
                     let flat_vals = bsr.blocks.as_flattened();
                     if bsr.blocks.len() != self.nnz_blocks {
-                        return Err(SolverErr::InvalidInput(format!(
+                        return Err(CudaError::InvalidInput(format!(
                             "group {g} BSR nnz changed on in-place update"
                         )));
                     }
-                    stream
-                        .memcpy_htod(flat_vals, &mut d_vals[g])
-                        .map_err(|e| SolverErr::InvalidInput(format!("upd vals {g}: {e:?}")))?;
+                    stream.memcpy_htod(flat_vals, &mut d_vals[g]).map_err(|e| {
+                        CudaError::InvalidInput(format!("upd vals {g}: {e:?}"))
+                    })?;
                     launch_extract_diag_inv_f32(
                         lib,
                         stream,
@@ -881,11 +971,13 @@ impl CachedBsrOperator {
                         op.within_group_sp3_bsr(g)
                     }
                     .ok_or_else(|| {
-                        SolverErr::InvalidInput(format!("group {g} missing SP3 BSR matrix"))
+                        CudaError::InvalidInput(format!(
+                            "group {g} missing SP3 BSR matrix"
+                        ))
                     })?;
                     let flat_vals = bsr.blocks.as_flattened();
                     if flat_vals.len() != hv.len() {
-                        return Err(SolverErr::InvalidInput(format!(
+                        return Err(CudaError::InvalidInput(format!(
                             "group {g} streaming BSR len changed on in-place update"
                         )));
                     }
@@ -896,28 +988,32 @@ impl CachedBsrOperator {
         Ok(uploaded)
     }
 
+    /// Returns device references for group `g`, uploading host values and rebuilding the FP32
+    /// preconditioner when running in streaming mode.
     fn prepare_group<'s>(
         &'s mut self,
         lib: &crate::kernels::GpuKernelLibrary,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         g: usize,
         bytes_moved: &mut usize,
-    ) -> Result<DevGroupBsrRef<'s>, SolverErr> {
+    ) -> Result<DevGroupBsrRef<'s>, CudaError> {
         match &mut self.storage {
-            CachedBsrStorage::AllGroupsResident { d_vals, d_inv_f32 } => Ok(DevGroupBsrRef {
-                rp: &self.d_rp,
-                ci: &self.d_ci,
-                vals: &d_vals[g],
-                inv_f32: &d_inv_f32[g],
-            }),
+            CachedBsrStorage::AllGroupsResident { d_vals, d_inv_f32 } => {
+                Ok(DevGroupBsrRef {
+                    rp: &self.d_rp,
+                    ci: &self.d_ci,
+                    vals: &d_vals[g],
+                    inv_f32: &d_inv_f32[g],
+                })
+            }
             CachedBsrStorage::StreamingSingleGroup {
                 d_vals,
                 d_inv_f32,
                 host_vals,
             } => {
-                stream
-                    .memcpy_htod(&host_vals[g], d_vals)
-                    .map_err(|e| SolverErr::InvalidInput(format!("stream vals {g}: {e:?}")))?;
+                stream.memcpy_htod(&host_vals[g], d_vals).map_err(|e| {
+                    CudaError::InvalidInput(format!("stream vals {g}: {e:?}"))
+                })?;
                 launch_extract_diag_inv_f32(
                     lib,
                     stream,
@@ -939,6 +1035,7 @@ impl CachedBsrOperator {
     }
 }
 
+/// Device copy of a material-deduplicated off-diagonal scattering table and cell volumes.
 #[cfg(feature = "cuda")]
 struct GpuDedupScatter {
     d_cell_volumes: cudarc::driver::CudaSlice<f64>,
@@ -951,11 +1048,14 @@ struct GpuDedupScatter {
 
 #[cfg(feature = "cuda")]
 impl GpuDedupScatter {
+    // constructors
+    /// Deduplicates `op`'s off-diagonal scatter table (transposed if `adjoint`) and uploads it if
+    /// it fits within [`MAX_DEDUP_SCATTER_BYTES`].
     fn from_op(
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         op: &MultiGroupOperator,
         adjoint: bool,
-    ) -> Result<Option<Self>, SolverErr> {
+    ) -> Result<Option<Self>, CudaError> {
         let view = op.flat_scatter_parts(adjoint)?;
         let Some(table) = deduplicate_flat_scatter(
             op.n_cells,
@@ -970,13 +1070,13 @@ impl GpuDedupScatter {
         };
         let d_cell_volumes = stream
             .clone_htod(op.cell_volumes())
-            .map_err(|e| SolverErr::InvalidInput(format!("dedup htod vol: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("dedup htod vol: {e:?}")))?;
         let d_cell_mat_id = stream
             .clone_htod(&table.cell_mat_id)
-            .map_err(|e| SolverErr::InvalidInput(format!("dedup htod mat_id: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("dedup htod mat_id: {e:?}")))?;
         let d_mat_indptr = stream
             .clone_htod(&table.mat_indptr)
-            .map_err(|e| SolverErr::InvalidInput(format!("dedup htod indptr: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("dedup htod indptr: {e:?}")))?;
         let other_host: &[i32] = if table.mat_other.is_empty() {
             &[0_i32]
         } else {
@@ -989,10 +1089,10 @@ impl GpuDedupScatter {
         };
         let d_mat_other = stream
             .clone_htod(other_host)
-            .map_err(|e| SolverErr::InvalidInput(format!("dedup htod other: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("dedup htod other: {e:?}")))?;
         let d_mat_vals = stream
             .clone_htod(vals_host)
-            .map_err(|e| SolverErr::InvalidInput(format!("dedup htod vals: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("dedup htod vals: {e:?}")))?;
         let upload_bytes = op.cell_volumes().len() * 8
             + (table.cell_mat_id.len() + table.mat_indptr.len() + other_host.len()) * 4
             + vals_host.len() * 8;
@@ -1007,6 +1107,7 @@ impl GpuDedupScatter {
     }
 }
 
+/// Full-core device multi-group RHS, flux, and cell-major scalar flux buffers for CMFD sweeps.
 #[cfg(feature = "cuda")]
 struct GpuCmfdBuffers {
     n_cells: usize,
@@ -1018,22 +1119,26 @@ struct GpuCmfdBuffers {
 
 #[cfg(feature = "cuda")]
 impl GpuCmfdBuffers {
+    // constructors
+    /// Allocates zero-initialized multi-group sweep buffers covering `n_groups * dof_g` DOFs.
     fn new(
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         n_cells: usize,
         n_groups: usize,
         dof_g: usize,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         let total = n_groups.saturating_mul(dof_g);
         let d_rhs_all = stream
             .alloc_zeros::<f64>(total)
-            .map_err(|e| SolverErr::InvalidInput(format!("cmfd alloc rhs_all: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("cmfd alloc rhs_all: {e:?}")))?;
         let d_x_all = stream
             .alloc_zeros::<f64>(total)
-            .map_err(|e| SolverErr::InvalidInput(format!("cmfd alloc x_all: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("cmfd alloc x_all: {e:?}")))?;
         let d_phi0_cell = stream
             .alloc_zeros::<f64>(n_cells.saturating_mul(n_groups))
-            .map_err(|e| SolverErr::InvalidInput(format!("cmfd alloc phi0_cell: {e:?}")))?;
+            .map_err(|e| {
+                CudaError::InvalidInput(format!("cmfd alloc phi0_cell: {e:?}"))
+            })?;
         Ok(Self {
             n_cells,
             n_groups,
@@ -1062,6 +1167,7 @@ pub struct GpuSp3SessionCache {
 
 #[cfg(feature = "cuda")]
 impl GpuSp3SessionCache {
+    // constructors
     /// Creates an empty GPU `SP3` session cache.
     #[must_use]
     pub fn new() -> Self {
@@ -1085,13 +1191,15 @@ impl GpuSp3SessionCache {
         self.phi0_cell.clear();
     }
 
+    /// Ensures cached BSR operator, deduplicated scatter, PCG workspace, and sweep buffers match
+    /// `op` and `adjoint`, reusing allocations in place whenever sparsity matches.
     fn prepare_for_multigroup(
         &mut self,
         lib: &crate::kernels::GpuKernelLibrary,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         op: &MultiGroupOperator,
         adjoint: bool,
-    ) -> Result<usize, SolverErr> {
+    ) -> Result<usize, CudaError> {
         let mut bytes_moved = 0_usize;
         let dof_g = op.dof_per_group();
         let reuse_op = self.adjoint == adjoint
@@ -1134,7 +1242,8 @@ impl GpuSp3SessionCache {
             .is_none_or(|b| b.n_cells != op.n_cells || b.n_groups != op.n_groups)
         {
             self.cmfd_bufs = None;
-            self.cmfd_bufs = Some(GpuCmfdBuffers::new(stream, op.n_cells, op.n_groups, dof_g)?);
+            self.cmfd_bufs =
+                Some(GpuCmfdBuffers::new(stream, op.n_cells, op.n_groups, dof_g)?);
         }
         self.group_rhs.resize(dof_g, 0.0);
         self.phi0_cell.resize(op.n_cells * op.n_groups, 0.0);
@@ -1151,6 +1260,7 @@ pub struct GpuSp3Solver<'a> {
 
 #[cfg(feature = "cuda")]
 impl<'a> GpuSp3Solver<'a> {
+    // constructors
     /// Creates a GPU `SP3` solver bound to `rt` and `lib`.
     #[must_use]
     pub fn new(
@@ -1160,6 +1270,7 @@ impl<'a> GpuSp3Solver<'a> {
         Self { rt, lib }
     }
 
+    /// Launches the FP64 `2x2` BSR within-group `SpMV` kernel `d_y = A d_x`.
     fn launch_bsr_spmv(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1171,10 +1282,10 @@ impl<'a> GpuSp3Solver<'a> {
         ),
         d_x: &cudarc::driver::CudaSlice<f64>,
         d_y: &mut cudarc::driver::CudaSlice<f64>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         let (d_rp, d_ci, d_vals) = bsr_dev;
         let nc_i = i32::try_from(n_cells)
-            .map_err(|_| SolverErr::InvalidInput("n_cells overflow".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("n_cells overflow".to_owned()))?;
         let nnz = d_ci.len();
         crate::launch::CheckedLaunch::new(
             stream,
@@ -1190,6 +1301,7 @@ impl<'a> GpuSp3Solver<'a> {
         .launch(crate::kernels::checked_grid_1d(n_cells, 256)?, 256)
     }
 
+    /// Launches the FP32 `2x2` block-diagonal inverse preconditioner widened to FP64.
     fn launch_diag_precond(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1197,9 +1309,9 @@ impl<'a> GpuSp3Solver<'a> {
         d_inv_f32: &cudarc::driver::CudaSlice<f32>,
         d_r: &cudarc::driver::CudaSlice<f64>,
         d_z: &mut cudarc::driver::CudaSlice<f64>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         let nc_i = i32::try_from(n_cells)
-            .map_err(|_| SolverErr::InvalidInput("n_cells overflow".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("n_cells overflow".to_owned()))?;
         crate::launch::CheckedLaunch::new(
             stream,
             &self.lib.sp3_bsr2x2_diag_precond_f32_f64,
@@ -1212,6 +1324,7 @@ impl<'a> GpuSp3Solver<'a> {
         .launch(crate::kernels::checked_grid_1d(n_cells, 256)?, 256)
     }
 
+    /// Launches the FP64 vector update `d_y += alpha * d_x`.
     fn launch_axpy(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1219,16 +1332,22 @@ impl<'a> GpuSp3Solver<'a> {
         alpha: f64,
         d_x: &cudarc::driver::CudaSlice<f64>,
         d_y: &mut cudarc::driver::CudaSlice<f64>,
-    ) -> Result<(), SolverErr> {
-        let n_i = i32::try_from(n).map_err(|_| SolverErr::InvalidInput("axpy len".to_owned()))?;
-        crate::launch::CheckedLaunch::new(stream, &self.lib.sp3_vec_axpy_f64, "sp3_vec_axpy_f64")?
-            .int(&n_i)
-            .real(&alpha)
-            .src_f64(d_x, n)
-            .dst_f64(d_y, n)
-            .launch(crate::kernels::checked_grid_1d(n, 256)?, 256)
+    ) -> Result<(), CudaError> {
+        let n_i = i32::try_from(n)
+            .map_err(|_| CudaError::InvalidInput("axpy len".to_owned()))?;
+        crate::launch::CheckedLaunch::new(
+            stream,
+            &self.lib.sp3_vec_axpy_f64,
+            "sp3_vec_axpy_f64",
+        )?
+        .int(&n_i)
+        .real(&alpha)
+        .src_f64(d_x, n)
+        .dst_f64(d_y, n)
+        .launch(crate::kernels::checked_grid_1d(n, 256)?, 256)
     }
 
+    /// Launches fused FP32 diagonal preconditioning plus `<r,r>` and `<r,z>` block partial dots.
     fn launch_precond_and_dots_async(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1237,9 +1356,9 @@ impl<'a> GpuSp3Solver<'a> {
         d_r: &cudarc::driver::CudaSlice<f64>,
         d_z: &mut cudarc::driver::CudaSlice<f64>,
         d_part: &mut cudarc::driver::CudaSlice<f64>,
-    ) -> Result<u32, SolverErr> {
+    ) -> Result<u32, CudaError> {
         let nc_i = i32::try_from(n_cells)
-            .map_err(|_| SolverErr::InvalidInput("precond_dots n_cells".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("precond_dots n_cells".to_owned()))?;
         let max_g = u32::try_from(PCG_REDUCE_MAX_BLOCKS).unwrap_or(512);
         let grid_x = crate::kernels::checked_grid_1d(n_cells, 256)?.clamp(1, max_g);
         let gx_u = usize::try_from(grid_x).unwrap_or(0);
@@ -1257,6 +1376,7 @@ impl<'a> GpuSp3Solver<'a> {
         Ok(grid_x)
     }
 
+    /// Reduces initial `<r,r>`/`<r,z>` block partials into `d_scalars` using host `thresh_sq`.
     fn launch_pcg_init_scalars(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1264,9 +1384,9 @@ impl<'a> GpuSp3Solver<'a> {
         thresh_sq: f64,
         d_part: &cudarc::driver::CudaSlice<f64>,
         d_scalars: &mut cudarc::driver::CudaSlice<f64>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         let nb_i = i32::try_from(n_blocks)
-            .map_err(|_| SolverErr::InvalidInput("pcg_init n_blocks".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("pcg_init n_blocks".to_owned()))?;
         let nb_u = usize::try_from(n_blocks).unwrap_or(0);
         crate::launch::CheckedLaunch::new(
             stream,
@@ -1280,6 +1400,8 @@ impl<'a> GpuSp3Solver<'a> {
         .launch(1, 256)
     }
 
+    /// Launches fused residual, FP32 preconditioning, `(bb, rr, rz)` partial dots, and device
+    /// tolerance initialization (`d_scalars[2]`).
     fn launch_init_res_precond_tol_async(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1288,14 +1410,16 @@ impl<'a> GpuSp3Solver<'a> {
         tol: f64,
         bsr_dev: &DevGroupBsrRef<'_>,
         ws: &mut GpuGroupPcgWorkspace,
-    ) -> Result<u32, SolverErr> {
-        let nc_i = i32::try_from(n_cells)
-            .map_err(|_| SolverErr::InvalidInput("init_res n_cells overflow".to_owned()))?;
+    ) -> Result<u32, CudaError> {
+        let nc_i = i32::try_from(n_cells).map_err(|_| {
+            CudaError::InvalidInput("init_res n_cells overflow".to_owned())
+        })?;
         let cold_i: i32 = i32::from(cold_start);
         let max_g = u32::try_from(PCG_REDUCE_MAX_BLOCKS).unwrap_or(512);
         let grid_x = crate::kernels::checked_grid_1d(n_cells, 256)?.clamp(1, max_g);
-        let nb_i = i32::try_from(grid_x)
-            .map_err(|_| SolverErr::InvalidInput("init_res n_blocks overflow".to_owned()))?;
+        let nb_i = i32::try_from(grid_x).map_err(|_| {
+            CudaError::InvalidInput("init_res n_blocks overflow".to_owned())
+        })?;
         let gx_u = usize::try_from(grid_x).unwrap_or(0);
         let nnz = bsr_dev.ci.len();
         let ndof = n_cells * 2;
@@ -1331,6 +1455,7 @@ impl<'a> GpuSp3Solver<'a> {
         Ok(grid_x)
     }
 
+    /// Populates the cell-major scalar flux cache `d_phi0_cell[cell * ng + g]` from `d_x_all`.
     fn launch_init_phi0_cell_all(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1338,11 +1463,13 @@ impl<'a> GpuSp3Solver<'a> {
         n_groups: usize,
         d_x_all: &cudarc::driver::CudaSlice<f64>,
         d_phi0_cell: &mut cudarc::driver::CudaSlice<f64>,
-    ) -> Result<(), SolverErr> {
-        let nc_i = i32::try_from(n_cells)
-            .map_err(|_| SolverErr::InvalidInput("init_phi0 n_cells overflow".to_owned()))?;
-        let ng_i = i32::try_from(n_groups)
-            .map_err(|_| SolverErr::InvalidInput("init_phi0 n_groups overflow".to_owned()))?;
+    ) -> Result<(), CudaError> {
+        let nc_i = i32::try_from(n_cells).map_err(|_| {
+            CudaError::InvalidInput("init_phi0 n_cells overflow".to_owned())
+        })?;
+        let ng_i = i32::try_from(n_groups).map_err(|_| {
+            CudaError::InvalidInput("init_phi0 n_groups overflow".to_owned())
+        })?;
         let total = n_cells.saturating_mul(n_groups);
         crate::launch::CheckedLaunch::new(
             stream,
@@ -1356,6 +1483,7 @@ impl<'a> GpuSp3Solver<'a> {
         .launch(crate::kernels::checked_grid_1d(total, 256)?, 256)
     }
 
+    /// Builds group `group`'s RHS on device by adding deduplicated off-diagonal in-scatter.
     #[allow(
         clippy::too_many_arguments,
         reason = "device scatter assembly binds operator slices and target group RHS buffer"
@@ -1370,13 +1498,16 @@ impl<'a> GpuSp3Solver<'a> {
         dedup: &GpuDedupScatter,
         d_phi0_cell: &cudarc::driver::CudaSlice<f64>,
         d_b_g: &mut cudarc::driver::CudaSlice<f64>,
-    ) -> Result<(), SolverErr> {
-        let nc_i = i32::try_from(n_cells)
-            .map_err(|_| SolverErr::InvalidInput("scatter_rhs n_cells overflow".to_owned()))?;
-        let ng_i = i32::try_from(n_groups)
-            .map_err(|_| SolverErr::InvalidInput("scatter_rhs n_groups overflow".to_owned()))?;
-        let g_i = i32::try_from(group)
-            .map_err(|_| SolverErr::InvalidInput("scatter_rhs group overflow".to_owned()))?;
+    ) -> Result<(), CudaError> {
+        let nc_i = i32::try_from(n_cells).map_err(|_| {
+            CudaError::InvalidInput("scatter_rhs n_cells overflow".to_owned())
+        })?;
+        let ng_i = i32::try_from(n_groups).map_err(|_| {
+            CudaError::InvalidInput("scatter_rhs n_groups overflow".to_owned())
+        })?;
+        let g_i = i32::try_from(group).map_err(|_| {
+            CudaError::InvalidInput("scatter_rhs group overflow".to_owned())
+        })?;
         let total = n_cells.saturating_mul(n_groups);
         let mat_nnz = dedup.d_mat_other.len();
         crate::launch::CheckedLaunch::new(
@@ -1398,6 +1529,7 @@ impl<'a> GpuSp3Solver<'a> {
         .launch(crate::kernels::checked_grid_1d(n_cells, 256)?, 256)
     }
 
+    /// Copies solved group flux `d_x_g` into `d_x_all[group]` and refreshes `d_phi0_cell`.
     #[allow(
         clippy::too_many_arguments,
         reason = "updates both cell-major scalar flux cache and group-major solution slice"
@@ -1411,13 +1543,15 @@ impl<'a> GpuSp3Solver<'a> {
         d_x_g: &cudarc::driver::CudaSlice<f64>,
         d_phi0_cell: &mut cudarc::driver::CudaSlice<f64>,
         d_x_all: &mut cudarc::driver::CudaSlice<f64>,
-    ) -> Result<(), SolverErr> {
-        let nc_i = i32::try_from(n_cells)
-            .map_err(|_| SolverErr::InvalidInput("upd_phi0 n_cells overflow".to_owned()))?;
-        let ng_i = i32::try_from(n_groups)
-            .map_err(|_| SolverErr::InvalidInput("upd_phi0 n_groups overflow".to_owned()))?;
+    ) -> Result<(), CudaError> {
+        let nc_i = i32::try_from(n_cells).map_err(|_| {
+            CudaError::InvalidInput("upd_phi0 n_cells overflow".to_owned())
+        })?;
+        let ng_i = i32::try_from(n_groups).map_err(|_| {
+            CudaError::InvalidInput("upd_phi0 n_groups overflow".to_owned())
+        })?;
         let g_i = i32::try_from(group)
-            .map_err(|_| SolverErr::InvalidInput("upd_phi0 group overflow".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("upd_phi0 group overflow".to_owned()))?;
         let total = n_cells.saturating_mul(n_groups);
         crate::launch::CheckedLaunch::new(
             stream,
@@ -1438,12 +1572,13 @@ impl<'a> GpuSp3Solver<'a> {
     fn reset_pcg_ticket(
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         ws: &mut GpuGroupPcgWorkspace,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         stream
             .memset_zeros(&mut ws.ticket)
-            .map_err(|e| SolverErr::InvalidInput(format!("pcg ticket reset: {e:?}")))
+            .map_err(|e| CudaError::InvalidInput(format!("pcg ticket reset: {e:?}")))
     }
 
+    /// Advances one device-side PCG iteration against an explicit host threshold `thresh_sq`.
     fn launch_pcg_batch_step(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1452,10 +1587,19 @@ impl<'a> GpuSp3Solver<'a> {
         thresh_sq: f64,
         bsr_dev: &DevGroupBsrRef<'_>,
         ws: &mut GpuGroupPcgWorkspace,
-    ) -> Result<(), SolverErr> {
-        self.launch_pcg_batch_step_inner(stream, n_cells, grid_red, Some(thresh_sq), bsr_dev, ws)
+    ) -> Result<(), CudaError> {
+        self.launch_pcg_batch_step_inner(
+            stream,
+            n_cells,
+            grid_red,
+            Some(thresh_sq),
+            bsr_dev,
+            ws,
+        )
     }
 
+    /// Advances one device-side PCG iteration against the device-resident tolerance in
+    /// `ws.d_scalars[2]`.
     fn launch_pcg_batch_step_devtol(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1463,7 +1607,7 @@ impl<'a> GpuSp3Solver<'a> {
         grid_red: u32,
         bsr_dev: &DevGroupBsrRef<'_>,
         ws: &mut GpuGroupPcgWorkspace,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         self.launch_pcg_batch_step_inner(stream, n_cells, grid_red, None, bsr_dev, ws)
     }
 
@@ -1478,12 +1622,12 @@ impl<'a> GpuSp3Solver<'a> {
         thresh_sq: Option<f64>,
         bsr_dev: &DevGroupBsrRef<'_>,
         ws: &mut GpuGroupPcgWorkspace,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         let ndof = n_cells * 2;
         let nc_i = i32::try_from(n_cells)
-            .map_err(|_| SolverErr::InvalidInput("pcg step n_cells".to_owned()))?;
-        let ndof_i =
-            i32::try_from(ndof).map_err(|_| SolverErr::InvalidInput("pcg step ndof".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("pcg step n_cells".to_owned()))?;
+        let ndof_i = i32::try_from(ndof)
+            .map_err(|_| CudaError::InvalidInput("pcg step ndof".to_owned()))?;
         let grid_vec = crate::kernels::checked_grid_1d(ndof, 256)?;
         let gx_u = usize::try_from(grid_red).unwrap_or(0);
         let nnz = bsr_dev.ci.len();
@@ -1536,6 +1680,8 @@ impl<'a> GpuSp3Solver<'a> {
         .launch(grid_vec, 256)
     }
 
+    /// Dispatches one PCG iteration through either the 3-launch fused path or the 5-launch
+    /// legacy sequence (`ATOME_GPU_PCG_FUSED=0`).
     fn launch_pcg_batch_step_inner(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -1544,17 +1690,19 @@ impl<'a> GpuSp3Solver<'a> {
         thresh_sq: Option<f64>,
         bsr_dev: &DevGroupBsrRef<'_>,
         ws: &mut GpuGroupPcgWorkspace,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         if gpu_pcg_fused_enabled() {
-            return self.launch_pcg_fused_step(stream, n_cells, grid_red, thresh_sq, bsr_dev, ws);
+            return self.launch_pcg_fused_step(
+                stream, n_cells, grid_red, thresh_sq, bsr_dev, ws,
+            );
         }
         let ndof = n_cells * 2;
         let nc_i = i32::try_from(n_cells)
-            .map_err(|_| SolverErr::InvalidInput("pcg step n_cells".to_owned()))?;
-        let ndof_i =
-            i32::try_from(ndof).map_err(|_| SolverErr::InvalidInput("pcg step ndof".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("pcg step n_cells".to_owned()))?;
+        let ndof_i = i32::try_from(ndof)
+            .map_err(|_| CudaError::InvalidInput("pcg step ndof".to_owned()))?;
         let nb_i = i32::try_from(grid_red)
-            .map_err(|_| SolverErr::InvalidInput("pcg step n_blocks".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("pcg step n_blocks".to_owned()))?;
         let grid_vec = crate::kernels::checked_grid_1d(ndof, 256)?;
         let gx_u = usize::try_from(grid_red).unwrap_or(0);
         let nnz = bsr_dev.ci.len();
@@ -1639,7 +1787,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// for CPU-oracle Suite 1 parity (`spmv_1g_33g_tri1`).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on length mismatch or CUDA driver failure.
+    /// Returns [`CudaError::InvalidInput`] on length mismatch or CUDA driver failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "Suite 1 SpMV oracle verification accepts i32 CSR/BSR arrays, FP32 preconditioner, and probe x"
@@ -1652,55 +1800,57 @@ impl<'a> GpuSp3Solver<'a> {
         values_f64: &[f64],
         diag_inv_f32: &[f32],
         x: &[f64],
-    ) -> Result<(Vec<f64>, Vec<f64>, usize), SolverErr> {
+    ) -> Result<(Vec<f64>, Vec<f64>, usize), CudaError> {
         let ndof = n_cells * 2;
         if row_ptr.len() != n_cells + 1
             || values_f64.len() != col_idx.len() * 4
             || diag_inv_f32.len() != n_cells * 4
             || x.len() != ndof
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "spmv_and_precond_f64 dimension mismatch".to_owned(),
             ));
         }
         let stream = self.rt.context().default_stream();
         let d_rp = stream
             .clone_htod(row_ptr)
-            .map_err(|e| SolverErr::InvalidInput(format!("spmv htod rp: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("spmv htod rp: {e:?}")))?;
         let d_ci = stream
             .clone_htod(col_idx)
-            .map_err(|e| SolverErr::InvalidInput(format!("spmv htod ci: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("spmv htod ci: {e:?}")))?;
         let d_vals = stream
             .clone_htod(values_f64)
-            .map_err(|e| SolverErr::InvalidInput(format!("spmv htod vals: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("spmv htod vals: {e:?}")))?;
         let d_inv = stream
             .clone_htod(diag_inv_f32)
-            .map_err(|e| SolverErr::InvalidInput(format!("spmv htod inv: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("spmv htod inv: {e:?}")))?;
         let d_x = stream
             .clone_htod(x)
-            .map_err(|e| SolverErr::InvalidInput(format!("spmv htod x: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("spmv htod x: {e:?}")))?;
         let mut d_y = stream
             .alloc_zeros::<f64>(ndof)
-            .map_err(|e| SolverErr::InvalidInput(format!("spmv alloc y: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("spmv alloc y: {e:?}")))?;
         let mut d_z = stream
             .alloc_zeros::<f64>(ndof)
-            .map_err(|e| SolverErr::InvalidInput(format!("spmv alloc z: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("spmv alloc z: {e:?}")))?;
 
         self.launch_bsr_spmv(&stream, n_cells, (&d_rp, &d_ci, &d_vals), &d_x, &mut d_y)?;
         self.launch_diag_precond(&stream, n_cells, &d_inv, &d_x, &mut d_z)?;
 
         let y = stream
             .clone_dtoh(&d_y)
-            .map_err(|e| SolverErr::InvalidInput(format!("spmv dtoh y: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("spmv dtoh y: {e:?}")))?;
         let z = stream
             .clone_dtoh(&d_z)
-            .map_err(|e| SolverErr::InvalidInput(format!("spmv dtoh z: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("spmv dtoh z: {e:?}")))?;
         let bytes = (row_ptr.len() + col_idx.len()) * 4
             + (values_f64.len() + ndof * 3) * 8
             + diag_inv_f32.len() * 4;
         Ok((y, z, bytes))
     }
 
+    /// Solves one within-group `SP3` system `A_g x = b_host` using cached device BSR storage and
+    /// host-supplied RHS/flux vectors.
     #[allow(
         clippy::too_many_arguments,
         reason = "cached-BSR fused-kernel within-group GPU PCG linear solver"
@@ -1717,11 +1867,11 @@ impl<'a> GpuSp3Solver<'a> {
         ws: &mut GpuGroupPcgWorkspace,
         pcie_bytes: &mut usize,
         device_bytes: &mut usize,
-    ) -> Result<usize, SolverErr> {
+    ) -> Result<usize, CudaError> {
         let n_cells = cached.n_cells;
         let ndof = n_cells * 2;
         if b_host.len() != ndof || x_host.len() != ndof {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "within-group GPU PCG buffer mismatch".to_owned(),
             ));
         }
@@ -1735,16 +1885,16 @@ impl<'a> GpuSp3Solver<'a> {
         let x_is_zero = x_host.iter().all(|&v| v == 0.0);
         stream
             .memcpy_htod(b_host, &mut ws.r)
-            .map_err(|e| SolverErr::InvalidInput(format!("pcg htod r: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("pcg htod r: {e:?}")))?;
         *pcie_bytes = pcie_bytes.saturating_add(b_host.len() * 8);
         if x_is_zero {
             stream
                 .memset_zeros(&mut ws.x)
-                .map_err(|e| SolverErr::InvalidInput(format!("pcg zero x: {e:?}")))?;
+                .map_err(|e| CudaError::InvalidInput(format!("pcg zero x: {e:?}")))?;
         } else {
             stream
                 .memcpy_htod(x_host, &mut ws.x)
-                .map_err(|e| SolverErr::InvalidInput(format!("pcg htod x: {e:?}")))?;
+                .map_err(|e| CudaError::InvalidInput(format!("pcg htod x: {e:?}")))?;
             *pcie_bytes = pcie_bytes.saturating_add(x_host.len() * 8);
             self.launch_bsr_spmv(
                 stream,
@@ -1766,10 +1916,16 @@ impl<'a> GpuSp3Solver<'a> {
         )?;
         let thresh = (tol * b_norm).max(1.0e-30);
         let thresh_sq = thresh * thresh;
-        self.launch_pcg_init_scalars(stream, grid_red, thresh_sq, &ws.part, &mut ws.d_scalars)?;
+        self.launch_pcg_init_scalars(
+            stream,
+            grid_red,
+            thresh_sq,
+            &ws.part,
+            &mut ws.d_scalars,
+        )?;
         stream
             .memcpy_dtod(&ws.z, &mut ws.p)
-            .map_err(|e| SolverErr::InvalidInput(format!("pcg dtod p: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("pcg dtod p: {e:?}")))?;
 
         Self::reset_pcg_ticket(stream, ws)?;
         let mut batch_start = 0_usize;
@@ -1777,11 +1933,15 @@ impl<'a> GpuSp3Solver<'a> {
         while batch_start < max_iters {
             let batch_len = (max_iters - batch_start).min(PCG_BATCH_ITERS);
             for _ in 0..batch_len {
-                self.launch_pcg_batch_step(stream, n_cells, grid_red, thresh_sq, &bsr_dev, ws)?;
+                self.launch_pcg_batch_step(
+                    stream, n_cells, grid_red, thresh_sq, &bsr_dev, ws,
+                )?;
             }
             stream
                 .memcpy_dtoh(&ws.d_scalars, &mut ws.host_scalars)
-                .map_err(|e| SolverErr::InvalidInput(format!("pcg dtoh scalars: {e:?}")))?;
+                .map_err(|e| {
+                    CudaError::InvalidInput(format!("pcg dtoh scalars: {e:?}"))
+                })?;
             *pcie_bytes = pcie_bytes.saturating_add(ws.host_scalars.len() * 8);
             let max_it_f = atome_kernel::cast::usize_to_f64(max_iters);
             #[allow(
@@ -1795,7 +1955,7 @@ impl<'a> GpuSp3Solver<'a> {
             }
             let status = ws.host_scalars[7];
             if status < 0.0 || !status.is_finite() {
-                return Err(SolverErr::NonConverged(format!(
+                return Err(CudaError::NonConverged(format!(
                     "within-group GPU PCG breakdown (group={group}, iter={active_iters}, rr={:.3e}, rz={:.3e}, pap={:.3e})",
                     ws.host_scalars[0], ws.host_scalars[1], ws.host_scalars[3]
                 )));
@@ -1809,9 +1969,11 @@ impl<'a> GpuSp3Solver<'a> {
         if active_iters > 0 {
             stream
                 .memcpy_dtoh(&ws.x, x_host)
-                .map_err(|e| SolverErr::InvalidInput(format!("pcg dtoh x: {e:?}")))?;
+                .map_err(|e| CudaError::InvalidInput(format!("pcg dtoh x: {e:?}")))?;
             *pcie_bytes = pcie_bytes.saturating_add(x_host.len() * 8);
         }
+        // Analytical DRAM traffic per PCG iteration: BSR vals+cols (36 B/blk), row_ptr (4 B/cell),
+        // FP32 diag_inv (16 B/cell), and vector reads/writes (88 B/DOF).
         let iter_bytes = nnz_blocks * 36 + (n_cells + 1) * 4 + n_cells * 16 + ndof * 88;
         let init_vec_bytes = if x_is_zero {
             ndof * 32
@@ -1824,6 +1986,8 @@ impl<'a> GpuSp3Solver<'a> {
         Ok(active_iters)
     }
 
+    /// Solves one within-group `SP3` system directly on device: assembles RHS from deduplicated
+    /// scatter, runs adaptive-batch PCG with device tolerance, and updates `d_phi0_cell`/`d_x_all`.
     #[allow(
         clippy::too_many_arguments,
         reason = "zero-host-sync device scatter + adaptive batched PCG within-group solver"
@@ -1843,7 +2007,7 @@ impl<'a> GpuSp3Solver<'a> {
         ws: &mut GpuGroupPcgWorkspace,
         pcie_bytes: &mut usize,
         device_bytes: &mut usize,
-    ) -> Result<usize, SolverErr> {
+    ) -> Result<usize, CudaError> {
         let n_cells = cached.n_cells;
         let n_groups = cached.n_groups;
         let ndof = n_cells * 2;
@@ -1852,7 +2016,7 @@ impl<'a> GpuSp3Solver<'a> {
             let g_off = group * ndof;
             stream
                 .memcpy_dtod(&d_x_all.slice(g_off..g_off + ndof), &mut ws.x)
-                .map_err(|e| SolverErr::InvalidInput(format!("dev_pcg dtod x: {e:?}")))?;
+                .map_err(|e| CudaError::InvalidInput(format!("dev_pcg dtod x: {e:?}")))?;
         }
         self.launch_group_scatter_rhs(
             stream,
@@ -1865,8 +2029,9 @@ impl<'a> GpuSp3Solver<'a> {
             &mut ws.b,
         )?;
         let bsr_dev = cached.prepare_group(self.lib, stream, group, pcie_bytes)?;
-        let grid_red =
-            self.launch_init_res_precond_tol_async(stream, n_cells, !warm_init, tol, &bsr_dev, ws)?;
+        let grid_red = self.launch_init_res_precond_tol_async(
+            stream, n_cells, !warm_init, tol, &bsr_dev, ws,
+        )?;
 
         Self::reset_pcg_ticket(stream, ws)?;
         let mut batch_start = 0_usize;
@@ -1875,11 +2040,15 @@ impl<'a> GpuSp3Solver<'a> {
         while batch_start < max_iters {
             let batch_len = (max_iters - batch_start).min(step_len);
             for _ in 0..batch_len {
-                self.launch_pcg_batch_step_devtol(stream, n_cells, grid_red, &bsr_dev, ws)?;
+                self.launch_pcg_batch_step_devtol(
+                    stream, n_cells, grid_red, &bsr_dev, ws,
+                )?;
             }
             stream
                 .memcpy_dtoh(&ws.d_scalars, &mut ws.host_scalars)
-                .map_err(|e| SolverErr::InvalidInput(format!("dev_pcg dtoh scalars: {e:?}")))?;
+                .map_err(|e| {
+                    CudaError::InvalidInput(format!("dev_pcg dtoh scalars: {e:?}"))
+                })?;
             *pcie_bytes = pcie_bytes.saturating_add(ws.host_scalars.len() * 8);
             let max_it_f = atome_kernel::cast::usize_to_f64(max_iters);
             #[allow(
@@ -1893,7 +2062,7 @@ impl<'a> GpuSp3Solver<'a> {
             }
             let status = ws.host_scalars[7];
             if status < 0.0 || !status.is_finite() {
-                return Err(SolverErr::NonConverged(format!(
+                return Err(CudaError::NonConverged(format!(
                     "device GPU PCG breakdown (group={group}, iter={active_iters}, rr={:.3e}, rz={:.3e}, pap={:.3e})",
                     ws.host_scalars[0], ws.host_scalars[1], ws.host_scalars[3]
                 )));
@@ -1908,7 +2077,7 @@ impl<'a> GpuSp3Solver<'a> {
         if active_iters == 0 && warm_init && ws.host_scalars[0] > ws.host_scalars[2] {
             stream
                 .memset_zeros(&mut ws.x)
-                .map_err(|e| SolverErr::InvalidInput(format!("dev_pcg zero x: {e:?}")))?;
+                .map_err(|e| CudaError::InvalidInput(format!("dev_pcg zero x: {e:?}")))?;
         }
         self.launch_update_phi0_group(
             stream,
@@ -1935,19 +2104,19 @@ impl<'a> GpuSp3Solver<'a> {
     /// Returns `(sol, pcg_iters, bytes_moved)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on length mismatch or CUDA driver failure.
+    /// Returns [`CudaError::InvalidInput`] on length mismatch or CUDA driver failure.
     pub fn solve_fixed_source_bsr_gpu(
         &self,
         bsr: &Bsr2x2MatrixF64,
         rhs: &[f64],
         tol: f64,
         max_iters: usize,
-    ) -> Result<(Vec<f64>, usize, usize), SolverErr> {
+    ) -> Result<(Vec<f64>, usize, usize), CudaError> {
         let stream = self.rt.context().default_stream();
         let mut cached = CachedBsrOperator::from_single_bsr(self.lib, &stream, bsr)?;
         let ndof = cached.n_cells * 2;
         if rhs.len() != ndof {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "fixed-source GPU SP3 RHS length mismatch".to_owned(),
             ));
         }
@@ -1975,19 +2144,20 @@ impl<'a> GpuSp3Solver<'a> {
     /// Returns `(k_eff, phi, outer_iters, bytes_moved)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if any group matrix is non-`SP3`, GPU launches fail, or outer loop does not converge.
+    /// Returns [`CudaError`] if any group matrix is non-`SP3`, GPU launches fail, or outer loop does not converge.
     pub fn solve_single_eigen_gpu(
         &self,
         op: &MultiGroupOperator,
         adjoint: bool,
         tol: &EigenTol,
         init: Option<(&[f64], f64)>,
-    ) -> Result<(f64, Vec<f64>, usize, usize), SolverErr> {
+    ) -> Result<(f64, Vec<f64>, usize, usize), CudaError> {
         let dof_g = op.dof_per_group();
         let total = op.total_dof();
         let ng = op.n_groups;
         let stream = self.rt.context().default_stream();
-        let mut cached = CachedBsrOperator::from_multigroup(self.lib, &stream, op, adjoint)?;
+        let mut cached =
+            CachedBsrOperator::from_multigroup(self.lib, &stream, op, adjoint)?;
         let mut ws = GpuGroupPcgWorkspace::new(&stream, dof_g)?;
         let mut pcie_bytes = cached.upload_bytes;
         let mut device_bytes = 0_usize;
@@ -2026,7 +2196,12 @@ impl<'a> GpuSp3Solver<'a> {
                 for i in 0..dof_g {
                     group_rhs[i] = f_phi[off + i] * inv_k;
                 }
-                op.accumulate_offdiag_scatter_cached(adjoint, g, &phi0_cell, &mut group_rhs)?;
+                op.accumulate_offdiag_scatter_cached(
+                    adjoint,
+                    g,
+                    &phi0_cell,
+                    &mut group_rhs,
+                )?;
                 let _ = self.solve_within_group_cached_pcg_f64(
                     &stream,
                     &mut cached,
@@ -2039,7 +2214,11 @@ impl<'a> GpuSp3Solver<'a> {
                     &mut pcie_bytes,
                     &mut device_bytes,
                 )?;
-                op.update_phi0_cell_cache_group(&phi_next[off..off + dof_g], g, &mut phi0_cell)?;
+                op.update_phi0_cell_cache_group(
+                    &phi_next[off..off + dof_g],
+                    g,
+                    &mut phi0_cell,
+                )?;
             }
 
             let f_next = if adjoint {
@@ -2050,8 +2229,12 @@ impl<'a> GpuSp3Solver<'a> {
             let num: f64 = f_next.iter().zip(&f_next).map(|(a, b)| a * b).sum();
             let den: f64 = f_next.iter().zip(&f_phi).map(|(a, b)| a * b).sum();
             let k_new = keff * (num / den);
-            if !den.is_finite() || den.abs() <= 1.0e-30 || !k_new.is_finite() || k_new <= 0.0 {
-                return Err(SolverErr::NonConverged(format!(
+            if !den.is_finite()
+                || den.abs() <= 1.0e-30
+                || !k_new.is_finite()
+                || k_new <= 0.0
+            {
+                return Err(CudaError::NonConverged(format!(
                     "GPU power iteration (adjoint={adjoint}) Rayleigh quotient collapsed (den={den:.3e}, k_new={k_new:.3e})"
                 )));
             }
@@ -2080,7 +2263,7 @@ impl<'a> GpuSp3Solver<'a> {
             }
         }
         if !converged {
-            return Err(SolverErr::NonConverged(format!(
+            return Err(CudaError::NonConverged(format!(
                 "GPU power iteration (adjoint={adjoint}) did not converge within 1500 outer sweeps"
             )));
         }
@@ -2092,13 +2275,13 @@ impl<'a> GpuSp3Solver<'a> {
     /// [`MultiGroupOperator`] using cached BSR + `f32` preconditioning.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if any group matrix is non-`SP3` or GPU launches fail.
+    /// Returns [`CudaError`] if any group matrix is non-`SP3` or GPU launches fail.
     pub fn solve_multigroup_eigen_and_adjoint_gpu(
         &self,
         op: &MultiGroupOperator,
         tol: &EigenTol,
         init_fwd: Option<(&[f64], f64)>,
-    ) -> Result<GpuEigenAndAdjointOut, SolverErr> {
+    ) -> Result<GpuEigenAndAdjointOut, CudaError> {
         let (keff_fwd, phi_fwd, fwd_outer_iters, b_fwd) =
             self.solve_single_eigen_gpu(op, false, tol, init_fwd)?;
         let (keff_adj, phi_adj, adj_outer_iters, b_adj) =
@@ -2119,7 +2302,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// Returns `(CmfdEigenSolution, bytes_moved)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    /// Returns [`CudaError`] if CMFD or CUDA sweep fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors solve_eigenvalue_cmfd with GPU telemetry byte count"
@@ -2133,9 +2316,11 @@ impl<'a> GpuSp3Solver<'a> {
         cmfd_cfg: &CmfdConfig,
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
-    ) -> Result<(CmfdEigenSolution, usize), SolverErr> {
+    ) -> Result<(CmfdEigenSolution, usize), CudaError> {
         let mut cache = GpuSp3SessionCache::new();
-        self.solve_eigen_cmfd_gpu_cached(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, &mut cache)
+        self.solve_eigen_cmfd_gpu_cached(
+            mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, &mut cache,
+        )
     }
 
     /// Solves the fundamental forward (`adjoint == false`) or discrete adjoint mode of the `SP3`
@@ -2144,7 +2329,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// flux vector resident on the device, reusing the session operator in `cache`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `op` is not `SP3`, a device call fails, or the solve fails as the
+    /// Returns [`CudaError`] if `op` is not `SP3`, a device call fails, or the solve fails as the
     /// CPU solve would (invalid tolerance, non-fissile core, no convergence, adjoint gates).
     #[allow(
         clippy::too_many_arguments,
@@ -2165,11 +2350,12 @@ impl<'a> GpuSp3Solver<'a> {
             atome_neutronics::WielandtStats,
             GpuWielandtStats,
         ),
-        SolverErr,
+        CudaError,
     > {
         let mut dev = GpuWielandt::new(self.rt, self.lib, cache, op, adjoint, cfg)?;
-        let (sol, st) =
-            atome_neutronics::wielandt_solve(&mut dev, cfg, adjoint, tol, guess, keff_fwd)?;
+        let (sol, st) = atome_neutronics::wielandt_solve(
+            &mut dev, cfg, adjoint, tol, guess, keff_fwd,
+        )?;
         Ok((sol, st, dev.stats))
     }
 
@@ -2177,7 +2363,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// reusing persistent device allocations in `cache`. Returns `(CmfdEigenSolution, bytes_moved)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    /// Returns [`CudaError`] if CMFD or CUDA sweep fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors solve_eigenvalue_cmfd with persistent GPU session cache"
@@ -2192,7 +2378,7 @@ impl<'a> GpuSp3Solver<'a> {
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
         cache: &mut GpuSp3SessionCache,
-    ) -> Result<(CmfdEigenSolution, usize), SolverErr> {
+    ) -> Result<(CmfdEigenSolution, usize), CudaError> {
         if op.mode == TransportMode::DiffusionP1 {
             let mut cpu = CpuFineGroupSweeper::new();
             let sol = solve_eigenvalue_cmfd_with_sweeper(
@@ -2201,7 +2387,9 @@ impl<'a> GpuSp3Solver<'a> {
             return Ok((sol, 0));
         }
         cache.last_resident = None;
-        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+        if gpu_resident_cmfd_enabled()
+            && resident_cmfd_unsupported(op, cmfd_cfg).is_none()
+        {
             let mut stats = ResidentGpuStats::default();
             let res = solve_eigenvalue_cmfd_resident(
                 mesh,
@@ -2211,7 +2399,17 @@ impl<'a> GpuSp3Solver<'a> {
                 cmfd_cfg,
                 tol,
                 guess,
-                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+                |t| {
+                    GpuResidentCmfd::new(
+                        self.rt,
+                        self.lib,
+                        &mut *cache,
+                        op,
+                        t,
+                        &mut stats,
+                    )
+                    .map_err(Into::into)
+                },
             );
             match res {
                 Ok(sol) => {
@@ -2239,7 +2437,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// cached-BSR fused-PCG fine-group transport sweeps. Returns `(CmfdEigenSolution, bytes_moved)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    /// Returns [`CudaError`] if CMFD or CUDA sweep fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors solve_adjoint_cmfd with GPU telemetry byte count"
@@ -2254,7 +2452,7 @@ impl<'a> GpuSp3Solver<'a> {
         tol: &EigenTol,
         keff_fwd: Option<f64>,
         guess: Option<(&FluxVec, f64)>,
-    ) -> Result<(CmfdEigenSolution, usize), SolverErr> {
+    ) -> Result<(CmfdEigenSolution, usize), CudaError> {
         let mut cache = GpuSp3SessionCache::new();
         self.solve_adjoint_cmfd_gpu_cached(
             mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, &mut cache,
@@ -2265,7 +2463,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// persistent device allocations in `cache`. Returns `(CmfdEigenSolution, bytes_moved)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    /// Returns [`CudaError`] if CMFD or CUDA sweep fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors solve_adjoint_cmfd with persistent GPU session cache"
@@ -2281,7 +2479,7 @@ impl<'a> GpuSp3Solver<'a> {
         keff_fwd: Option<f64>,
         guess: Option<(&FluxVec, f64)>,
         cache: &mut GpuSp3SessionCache,
-    ) -> Result<(CmfdEigenSolution, usize), SolverErr> {
+    ) -> Result<(CmfdEigenSolution, usize), CudaError> {
         if op.mode == TransportMode::DiffusionP1 {
             let mut cpu = CpuFineGroupSweeper::new();
             let sol = solve_adjoint_cmfd_with_sweeper(
@@ -2290,7 +2488,9 @@ impl<'a> GpuSp3Solver<'a> {
             return Ok((sol, 0));
         }
         cache.last_resident = None;
-        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+        if gpu_resident_cmfd_enabled()
+            && resident_cmfd_unsupported(op, cmfd_cfg).is_none()
+        {
             let mut stats = ResidentGpuStats::default();
             let res = solve_adjoint_cmfd_resident(
                 mesh,
@@ -2301,7 +2501,17 @@ impl<'a> GpuSp3Solver<'a> {
                 tol,
                 keff_fwd,
                 guess,
-                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+                |t| {
+                    GpuResidentCmfd::new(
+                        self.rt,
+                        self.lib,
+                        &mut *cache,
+                        op,
+                        t,
+                        &mut stats,
+                    )
+                    .map_err(Into::into)
+                },
             );
             match res {
                 Ok(sol) => {
@@ -2330,7 +2540,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// [`atome_neutronics::SpatialPartition`] reusing persistent device allocations in `cache`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    /// Returns [`CudaError`] if CMFD or CUDA sweep fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors solve_eigen_cmfd_gpu_cached with C33 SpatialPartition"
@@ -2346,7 +2556,7 @@ impl<'a> GpuSp3Solver<'a> {
         guess: Option<(&FluxVec, f64)>,
         partition: &atome_neutronics::SpatialPartition,
         cache: &mut GpuSp3SessionCache,
-    ) -> Result<(CmfdEigenSolution, usize), SolverErr> {
+    ) -> Result<(CmfdEigenSolution, usize), CudaError> {
         if op.mode == TransportMode::DiffusionP1 {
             let mut cpu = CpuFineGroupSweeper::new();
             let sol = atome_neutronics::solve_eigenvalue_cmfd_partitioned_with_sweeper(
@@ -2355,7 +2565,9 @@ impl<'a> GpuSp3Solver<'a> {
             return Ok((sol, 0));
         }
         cache.last_resident = None;
-        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+        if gpu_resident_cmfd_enabled()
+            && resident_cmfd_unsupported(op, cmfd_cfg).is_none()
+        {
             let mut stats = ResidentGpuStats::default();
             let res = atome_neutronics::solve_eigenvalue_cmfd_resident_partitioned(
                 mesh,
@@ -2366,7 +2578,17 @@ impl<'a> GpuSp3Solver<'a> {
                 tol,
                 guess,
                 partition,
-                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+                |t| {
+                    GpuResidentCmfd::new(
+                        self.rt,
+                        self.lib,
+                        &mut *cache,
+                        op,
+                        t,
+                        &mut stats,
+                    )
+                    .map_err(Into::into)
+                },
             );
             match res {
                 Ok(sol) => {
@@ -2395,7 +2617,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// [`atome_neutronics::SpatialPartition`] reusing persistent device allocations in `cache`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    /// Returns [`CudaError`] if CMFD or CUDA sweep fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors solve_adjoint_cmfd_gpu_cached with C33 SpatialPartition"
@@ -2412,16 +2634,19 @@ impl<'a> GpuSp3Solver<'a> {
         guess: Option<(&FluxVec, f64)>,
         partition: &atome_neutronics::SpatialPartition,
         cache: &mut GpuSp3SessionCache,
-    ) -> Result<(CmfdEigenSolution, usize), SolverErr> {
+    ) -> Result<(CmfdEigenSolution, usize), CudaError> {
         if op.mode == TransportMode::DiffusionP1 {
             let mut cpu = CpuFineGroupSweeper::new();
             let sol = atome_neutronics::solve_adjoint_cmfd_partitioned_with_sweeper(
-                mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, partition, &mut cpu,
+                mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, partition,
+                &mut cpu,
             )?;
             return Ok((sol, 0));
         }
         cache.last_resident = None;
-        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+        if gpu_resident_cmfd_enabled()
+            && resident_cmfd_unsupported(op, cmfd_cfg).is_none()
+        {
             let mut stats = ResidentGpuStats::default();
             let res = atome_neutronics::solve_adjoint_cmfd_resident_partitioned(
                 mesh,
@@ -2433,7 +2658,17 @@ impl<'a> GpuSp3Solver<'a> {
                 keff_fwd,
                 guess,
                 partition,
-                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+                |t| {
+                    GpuResidentCmfd::new(
+                        self.rt,
+                        self.lib,
+                        &mut *cache,
+                        op,
+                        t,
+                        &mut stats,
+                    )
+                    .map_err(Into::into)
+                },
             );
             match res {
                 Ok(sol) => {
@@ -2463,13 +2698,13 @@ impl<'a> GpuSp3Solver<'a> {
     /// (`sp3_reconstruct_pins_f64`), matching CPU [`atome_data::reconstruct_core_pin_powers`].
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on length mismatches, `i32` overflow, or launch errors.
+    /// Returns [`CudaError::InvalidInput`] on length mismatches, `i32` overflow, or launch errors.
     pub fn reconstruct_pins_gpu(
         &self,
         sa_pin_offsets: &[u32],
         sa_powers_w: &[f64],
         pin_form_factors: &[f64],
-    ) -> Result<(Vec<f64>, usize), SolverErr> {
+    ) -> Result<(Vec<f64>, usize), CudaError> {
         let n_sa = sa_powers_w.len();
         let n_pins = pin_form_factors.len();
         let offsets_i32 = validate_reconstruct_pins_inputs(sa_pin_offsets, n_sa, n_pins)?;
@@ -2477,21 +2712,21 @@ impl<'a> GpuSp3Solver<'a> {
         let stream = self.rt.context().default_stream();
         let d_off = stream
             .clone_htod(&offsets_i32)
-            .map_err(|e| SolverErr::InvalidInput(format!("recon htod off: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("recon htod off: {e:?}")))?;
         let d_sa = stream
             .clone_htod(sa_powers_w)
-            .map_err(|e| SolverErr::InvalidInput(format!("recon htod sa: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("recon htod sa: {e:?}")))?;
         let d_ff = stream
             .clone_htod(pin_form_factors)
-            .map_err(|e| SolverErr::InvalidInput(format!("recon htod ff: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("recon htod ff: {e:?}")))?;
         let mut d_pins = stream
             .alloc_zeros::<f64>(n_pins)
-            .map_err(|e| SolverErr::InvalidInput(format!("recon alloc pins: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("recon alloc pins: {e:?}")))?;
 
-        let n_sa_i =
-            i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa overflow".to_owned()))?;
-        let grid_x =
-            u32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("grid n_sa".to_owned()))?;
+        let n_sa_i = i32::try_from(n_sa)
+            .map_err(|_| CudaError::InvalidInput("n_sa overflow".to_owned()))?;
+        let grid_x = u32::try_from(n_sa)
+            .map_err(|_| CudaError::InvalidInput("grid n_sa".to_owned()))?;
         crate::launch::CheckedLaunch::new(
             &stream,
             &self.lib.sp3_reconstruct_pins_f64,
@@ -2505,7 +2740,7 @@ impl<'a> GpuSp3Solver<'a> {
         .launch(grid_x, 256)?;
         let pins = stream
             .clone_dtoh(&d_pins)
-            .map_err(|e| SolverErr::InvalidInput(format!("recon dtoh pins: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("recon dtoh pins: {e:?}")))?;
         let bytes = offsets_i32.len() * 4 + (sa_powers_w.len() + n_pins * 2) * 8;
         Ok((pins, bytes))
     }
@@ -2514,7 +2749,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// D2H, and host CPU `CMFD` coarse time into [`crate::gpu_bench::GpuCmfdStageProfile`].
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if CMFD or CUDA sweep fails.
+    /// Returns [`CudaError`] if CMFD or CUDA sweep fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors solve_eigen_cmfd_gpu_cached with stage-level wall-clock attribution"
@@ -2529,9 +2764,11 @@ impl<'a> GpuSp3Solver<'a> {
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
         cache: &mut GpuSp3SessionCache,
-    ) -> Result<crate::gpu_bench::GpuCmfdStageProfile, SolverErr> {
+    ) -> Result<crate::gpu_bench::GpuCmfdStageProfile, CudaError> {
         let t_total = std::time::Instant::now();
-        if gpu_resident_cmfd_enabled() && resident_cmfd_unsupported(op, cmfd_cfg).is_none() {
+        if gpu_resident_cmfd_enabled()
+            && resident_cmfd_unsupported(op, cmfd_cfg).is_none()
+        {
             let mut stats = ResidentGpuStats::default();
             let res = solve_eigenvalue_cmfd_resident(
                 mesh,
@@ -2541,7 +2778,17 @@ impl<'a> GpuSp3Solver<'a> {
                 cmfd_cfg,
                 tol,
                 guess,
-                |t| GpuResidentCmfd::new(self.rt, self.lib, &mut *cache, op, t, &mut stats),
+                |t| {
+                    GpuResidentCmfd::new(
+                        self.rt,
+                        self.lib,
+                        &mut *cache,
+                        op,
+                        t,
+                        &mut stats,
+                    )
+                    .map_err(Into::into)
+                },
             );
             match res {
                 Ok(sol) => {
@@ -2551,7 +2798,9 @@ impl<'a> GpuSp3Solver<'a> {
                         h2d_s: s(stats.h2d_ns),
                         gpu_fine_pcg_s: s(stats.sweep_ns),
                         d2h_s: s(stats.restrict_ns),
-                        host_cmfd_coarse_s: s(sol.cmfd_wall_ns.saturating_sub(stats.restrict_ns)),
+                        host_cmfd_coarse_s: s(sol
+                            .cmfd_wall_ns
+                            .saturating_sub(stats.restrict_ns)),
                         total_s: t_total.elapsed().as_secs_f64(),
                         cmfd_cycles: sol.cmfd_cycles,
                         fine_sweeps: sol.fine_sweeps,
@@ -2602,7 +2851,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// timing events (`CU_EVENT_DEFAULT`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on BSR validation or CUDA timing failures.
+    /// Returns [`CudaError`] on BSR validation or CUDA timing failures.
     pub fn bench_spmv_and_dot(
         &self,
         bsr: &Bsr2x2MatrixF64,
@@ -2615,7 +2864,7 @@ impl<'a> GpuSp3Solver<'a> {
             crate::gpu_bench::GpuKernelBenchRow,
             crate::gpu_bench::GpuKernelBenchRow,
         ),
-        SolverErr,
+        CudaError,
     > {
         bsr.validate("bench_spmv_and_dot")?;
         let n_cells = atome_kernel::cast::u32_to_usize(bsr.n_cells);
@@ -2628,7 +2877,7 @@ impl<'a> GpuSp3Solver<'a> {
                 (&cached.d_rp, &cached.d_ci, &d_vals[0])
             }
             CachedBsrStorage::StreamingSingleGroup { .. } => {
-                return Err(SolverErr::InvalidInput(
+                return Err(CudaError::InvalidInput(
                     "unexpected streaming single-group".to_owned(),
                 ));
             }
@@ -2636,10 +2885,10 @@ impl<'a> GpuSp3Solver<'a> {
         let x_host = vec![1.0_f64; ndof];
         let d_x = stream
             .clone_htod(&x_host)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench spmv htod x: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench spmv htod x: {e:?}")))?;
         let mut d_y = stream
             .alloc_zeros::<f64>(ndof)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench spmv alloc y: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench spmv alloc y: {e:?}")))?;
 
         let spmv_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
             self.launch_bsr_spmv(&stream, n_cells, (d_rp, d_ci, d_vals), &d_x, &mut d_y)
@@ -2648,9 +2897,11 @@ impl<'a> GpuSp3Solver<'a> {
         let grid_red = crate::kernels::checked_grid_1d(n_cells, 256)?.clamp(1, max_g);
         let mut d_part = stream
             .alloc_zeros::<f64>(usize::try_from(grid_red).unwrap_or(512))
-            .map_err(|e| SolverErr::InvalidInput(format!("bench spmv alloc part: {e:?}")))?;
-        let nc_i =
-            i32::try_from(n_cells).map_err(|_| SolverErr::InvalidInput("n_cells".to_owned()))?;
+            .map_err(|e| {
+                CudaError::InvalidInput(format!("bench spmv alloc part: {e:?}"))
+            })?;
+        let nc_i = i32::try_from(n_cells)
+            .map_err(|_| CudaError::InvalidInput("n_cells".to_owned()))?;
         let gx_u = usize::try_from(grid_red).unwrap_or(0);
         let dot_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
             crate::launch::CheckedLaunch::new(
@@ -2699,7 +2950,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// Benchmarks one-group device-resident `solve_within_group_device_pcg_f64` (`pcg_1g`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if operator setup or CUDA timing fails.
+    /// Returns [`CudaError`] if operator setup or CUDA timing fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "runs isolated within-group device PCG kernel benchmark under specified tolerance and iteration cap"
@@ -2714,7 +2965,7 @@ impl<'a> GpuSp3Solver<'a> {
         batch_size: usize,
         warmup: usize,
         iters: usize,
-    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, SolverErr> {
+    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, CudaError> {
         let stream = self.rt.context().default_stream();
         let mut cache = GpuSp3SessionCache::new();
         let _ = cache.prepare_for_multigroup(self.lib, &stream, op, false)?;
@@ -2725,22 +2976,22 @@ impl<'a> GpuSp3Solver<'a> {
             cmfd_bufs,
             ..
         } = &mut cache;
-        let cached = cached
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("pcg bench missing cached".to_owned()))?;
+        let cached = cached.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("pcg bench missing cached".to_owned())
+        })?;
         let ws = ws
             .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("pcg bench missing ws".to_owned()))?;
-        let dedup = dedup
-            .as_ref()
-            .ok_or_else(|| SolverErr::InvalidInput("pcg bench missing dedup".to_owned()))?;
-        let bufs = cmfd_bufs
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("pcg bench missing bufs".to_owned()))?;
+            .ok_or_else(|| CudaError::InvalidInput("pcg bench missing ws".to_owned()))?;
+        let dedup = dedup.as_ref().ok_or_else(|| {
+            CudaError::InvalidInput("pcg bench missing dedup".to_owned())
+        })?;
+        let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("pcg bench missing bufs".to_owned())
+        })?;
         let rhs = vec![1.0_f64; op.total_dof()];
         stream
             .memcpy_htod(&rhs, &mut bufs.d_rhs_all)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench pcg htod rhs: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench pcg htod rhs: {e:?}")))?;
         let mut total_bytes = 0_usize;
         let ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
             let mut dummy_pcie = 0_usize;
@@ -2781,7 +3032,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// Benchmarks `launch_group_scatter_rhs` swept across all `op.n_groups` energy groups (`scatter_33g`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if operator setup or CUDA timing fails.
+    /// Returns [`CudaError`] if operator setup or CUDA timing fails.
     pub fn bench_scatter_33g(
         &self,
         op: &MultiGroupOperator,
@@ -2789,7 +3040,7 @@ impl<'a> GpuSp3Solver<'a> {
         batch_size: usize,
         warmup: usize,
         iters: usize,
-    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, SolverErr> {
+    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, CudaError> {
         let stream = self.rt.context().default_stream();
         let mut cache = GpuSp3SessionCache::new();
         let _ = cache.prepare_for_multigroup(self.lib, &stream, op, false)?;
@@ -2799,15 +3050,15 @@ impl<'a> GpuSp3Solver<'a> {
             cmfd_bufs,
             ..
         } = &mut cache;
-        let ws = ws
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("scatter bench missing ws".to_owned()))?;
-        let dedup = dedup
-            .as_ref()
-            .ok_or_else(|| SolverErr::InvalidInput("scatter bench missing dedup".to_owned()))?;
-        let bufs = cmfd_bufs
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("scatter bench missing bufs".to_owned()))?;
+        let ws = ws.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("scatter bench missing ws".to_owned())
+        })?;
+        let dedup = dedup.as_ref().ok_or_else(|| {
+            CudaError::InvalidInput("scatter bench missing dedup".to_owned())
+        })?;
+        let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("scatter bench missing bufs".to_owned())
+        })?;
         let ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
             for g in 0..op.n_groups {
                 self.launch_group_scatter_rhs(
@@ -2841,7 +3092,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// Benchmarks `sp3_reconstruct_pins_f64` across `n_pins` core fuel/blanket pins (`pin_recon`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on overflow or CUDA timing failures.
+    /// Returns [`CudaError`] on overflow or CUDA timing failures.
     pub fn bench_pin_recon(
         &self,
         sa_pin_offsets: &[u32],
@@ -2849,31 +3100,32 @@ impl<'a> GpuSp3Solver<'a> {
         batch_size: usize,
         warmup: usize,
         iters: usize,
-    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, SolverErr> {
+    ) -> Result<crate::gpu_bench::GpuKernelBenchRow, CudaError> {
         let n_sa = sa_pin_offsets.len().saturating_sub(1);
         let n_pins = usize::try_from(*sa_pin_offsets.last().unwrap_or(&0))
-            .map_err(|_| SolverErr::InvalidInput("n_pins overflow".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("n_pins overflow".to_owned()))?;
         let offsets_i32: Vec<i32> = sa_pin_offsets
             .iter()
             .map(|&v| i32::try_from(v))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| SolverErr::InvalidInput("offsets i32 overflow".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("offsets i32 overflow".to_owned()))?;
         let stream = self.rt.context().default_stream();
-        let d_off = stream
-            .clone_htod(&offsets_i32)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench recon htod off: {e:?}")))?;
-        let d_sa = stream
-            .clone_htod(&vec![8.4e6_f64; n_sa])
-            .map_err(|e| SolverErr::InvalidInput(format!("bench recon htod sa: {e:?}")))?;
-        let d_ff = stream
-            .clone_htod(&vec![1.0_f64; n_pins])
-            .map_err(|e| SolverErr::InvalidInput(format!("bench recon htod ff: {e:?}")))?;
-        let mut d_pins = stream
-            .alloc_zeros::<f64>(n_pins)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench recon alloc pins: {e:?}")))?;
-        let n_sa_i = i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?;
-        let grid_x =
-            u32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("grid_x".to_owned()))?;
+        let d_off = stream.clone_htod(&offsets_i32).map_err(|e| {
+            CudaError::InvalidInput(format!("bench recon htod off: {e:?}"))
+        })?;
+        let d_sa = stream.clone_htod(&vec![8.4e6_f64; n_sa]).map_err(|e| {
+            CudaError::InvalidInput(format!("bench recon htod sa: {e:?}"))
+        })?;
+        let d_ff = stream.clone_htod(&vec![1.0_f64; n_pins]).map_err(|e| {
+            CudaError::InvalidInput(format!("bench recon htod ff: {e:?}"))
+        })?;
+        let mut d_pins = stream.alloc_zeros::<f64>(n_pins).map_err(|e| {
+            CudaError::InvalidInput(format!("bench recon alloc pins: {e:?}"))
+        })?;
+        let n_sa_i = i32::try_from(n_sa)
+            .map_err(|_| CudaError::InvalidInput("n_sa".to_owned()))?;
+        let grid_x = u32::try_from(n_sa)
+            .map_err(|_| CudaError::InvalidInput("grid_x".to_owned()))?;
         let ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
             crate::launch::CheckedLaunch::new(
                 &stream,
@@ -2905,7 +3157,7 @@ impl<'a> GpuSp3Solver<'a> {
     /// Benchmarks H2D and D2H `PCIe` transfer rates across `n_f64` doubles (default `116.5 MiB`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on allocation or CUDA timing failure.
+    /// Returns [`CudaError`] on allocation or CUDA timing failure.
     pub fn bench_pcie_transfer(
         &self,
         n_f64: usize,
@@ -2918,23 +3170,23 @@ impl<'a> GpuSp3Solver<'a> {
             crate::gpu_bench::GpuKernelBenchRow,
             crate::gpu_bench::GpuKernelBenchRow,
         ),
-        SolverErr,
+        CudaError,
     > {
         let stream = self.rt.context().default_stream();
         let host = vec![1.0_f64; n_f64];
         let mut host_out = vec![0.0_f64; n_f64];
         let mut dev = stream
             .alloc_zeros::<f64>(n_f64)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench pcie alloc: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench pcie alloc: {e:?}")))?;
         let h2d_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
             stream
                 .memcpy_htod(&host, &mut dev)
-                .map_err(|e| SolverErr::InvalidInput(format!("bench h2d: {e:?}")))
+                .map_err(|e| CudaError::InvalidInput(format!("bench h2d: {e:?}")))
         })?;
         let d2h_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
             stream
                 .memcpy_dtoh(&dev, &mut host_out)
-                .map_err(|e| SolverErr::InvalidInput(format!("bench d2h: {e:?}")))
+                .map_err(|e| CudaError::InvalidInput(format!("bench d2h: {e:?}")))
         })?;
         let bytes = n_f64 * 8;
         let mib = atome_kernel::cast::usize_to_f64(bytes) / (1024.0 * 1024.0);
@@ -2966,6 +3218,8 @@ impl<'a> GpuSp3Solver<'a> {
     }
 }
 
+/// Per-sweep configuration bundle shared by [`GpuCmfdSweeper::sweep_into_device`] and
+/// [`GpuCmfdSweeper::sweep_into_host`].
 #[cfg(feature = "cuda")]
 struct SweepCall<'a> {
     op: &'a MultiGroupOperator,
@@ -2998,17 +3252,18 @@ pub struct GpuCmfdSweeper<'a> {
 
 #[cfg(feature = "cuda")]
 impl<'a> GpuCmfdSweeper<'a> {
+    // constructors
     /// Prepares or reuses device BSR storage in `cache` and PCG workspace for `op`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if any group matrix is non-`SP3` or CUDA allocations fail.
+    /// Returns [`CudaError`] if any group matrix is non-`SP3` or CUDA allocations fail.
     pub fn new(
         rt: &'a crate::context::CudaRuntime,
         lib: &'a crate::kernels::GpuKernelLibrary,
         cache: &'a mut GpuSp3SessionCache,
         op: &MultiGroupOperator,
         adjoint: bool,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         let stream = rt.context().default_stream();
         let bytes_moved = cache.prepare_for_multigroup(lib, &stream, op, adjoint)?;
         Ok(Self {
@@ -3042,11 +3297,12 @@ impl<'a> GpuCmfdSweeper<'a> {
         (self.h2d_ns, self.fine_pcg_ns, self.d2h_ns)
     }
 
+    /// Executes a full multi-group sweep using device-side scatter assembly and `d_phi0_cell`.
     fn sweep_into_device(
         &mut self,
         call: &SweepCall<'_>,
         x_out: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         let ng = call.op.n_groups;
         let total = call.op.total_dof();
 
@@ -3058,29 +3314,33 @@ impl<'a> GpuCmfdSweeper<'a> {
             ..
         } = self.cache;
         let cached = cached.as_mut().ok_or_else(|| {
-            SolverErr::InvalidInput("GpuCmfdSweeper missing cached BSR".to_owned())
+            CudaError::InvalidInput("GpuCmfdSweeper missing cached BSR".to_owned())
         })?;
         let ws = ws.as_mut().ok_or_else(|| {
-            SolverErr::InvalidInput("GpuCmfdSweeper missing PCG workspace".to_owned())
+            CudaError::InvalidInput("GpuCmfdSweeper missing PCG workspace".to_owned())
         })?;
         let dedup = dedup.as_ref().ok_or_else(|| {
-            SolverErr::InvalidInput("GpuCmfdSweeper missing dedup scatter".to_owned())
+            CudaError::InvalidInput("GpuCmfdSweeper missing dedup scatter".to_owned())
         })?;
         let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
-            SolverErr::InvalidInput("GpuCmfdSweeper missing device CMFD buffers".to_owned())
+            CudaError::InvalidInput(
+                "GpuCmfdSweeper missing device CMFD buffers".to_owned(),
+            )
         })?;
 
         let t_h2d = std::time::Instant::now();
         self.stream
             .memcpy_htod(call.rhs, &mut bufs.d_rhs_all)
-            .map_err(|e| SolverErr::InvalidInput(format!("cmfd htod rhs: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("cmfd htod rhs: {e:?}")))?;
         self.bytes_moved = self.bytes_moved.saturating_add(call.rhs.len() * 8);
 
         let warm_init = match call.x_init {
             Some(init) if init.len() == total => {
                 self.stream
                     .memcpy_htod(init, &mut bufs.d_x_all)
-                    .map_err(|e| SolverErr::InvalidInput(format!("cmfd htod x_init: {e:?}")))?;
+                    .map_err(|e| {
+                        CudaError::InvalidInput(format!("cmfd htod x_init: {e:?}"))
+                    })?;
                 self.sp3.launch_init_phi0_cell_all(
                     &self.stream,
                     call.op.n_cells,
@@ -3092,21 +3352,23 @@ impl<'a> GpuCmfdSweeper<'a> {
                 true
             }
             _ => {
-                self.stream
-                    .memset_zeros(&mut bufs.d_x_all)
-                    .map_err(|e| SolverErr::InvalidInput(format!("cmfd zero x_all: {e:?}")))?;
+                self.stream.memset_zeros(&mut bufs.d_x_all).map_err(|e| {
+                    CudaError::InvalidInput(format!("cmfd zero x_all: {e:?}"))
+                })?;
                 self.stream
                     .memset_zeros(&mut bufs.d_phi0_cell)
-                    .map_err(|e| SolverErr::InvalidInput(format!("cmfd zero phi0: {e:?}")))?;
+                    .map_err(|e| {
+                        CudaError::InvalidInput(format!("cmfd zero phi0: {e:?}"))
+                    })?;
                 false
             }
         };
         if self.profile_syncs {
             let _ = self.stream.synchronize();
         }
-        self.h2d_ns = self
-            .h2d_ns
-            .saturating_add(u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        self.h2d_ns = self.h2d_ns.saturating_add(
+            u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        );
 
         for sweep_iter in 0..call.max_sweeps {
             let is_warm = warm_init || sweep_iter > 0;
@@ -3132,17 +3394,17 @@ impl<'a> GpuCmfdSweeper<'a> {
             if self.profile_syncs {
                 let _ = self.stream.synchronize();
             }
-            self.fine_pcg_ns = self
-                .fine_pcg_ns
-                .saturating_add(u64::try_from(t_fine.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            self.fine_pcg_ns = self.fine_pcg_ns.saturating_add(
+                u64::try_from(t_fine.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
 
             let t_d2h = std::time::Instant::now();
-            self.stream
-                .memcpy_dtoh(&bufs.d_x_all, x_out)
-                .map_err(|e| SolverErr::InvalidInput(format!("cmfd dtoh x_out: {e:?}")))?;
-            self.d2h_ns = self
-                .d2h_ns
-                .saturating_add(u64::try_from(t_d2h.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            self.stream.memcpy_dtoh(&bufs.d_x_all, x_out).map_err(|e| {
+                CudaError::InvalidInput(format!("cmfd dtoh x_out: {e:?}"))
+            })?;
+            self.d2h_ns = self.d2h_ns.saturating_add(
+                u64::try_from(t_d2h.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
             self.bytes_moved = self.bytes_moved.saturating_add(x_out.len() * 8);
             if !call.allow_upscatter {
                 return Ok(());
@@ -3158,16 +3420,18 @@ impl<'a> GpuCmfdSweeper<'a> {
                 return Ok(());
             }
         }
-        Err(SolverErr::NonConverged(
+        Err(CudaError::NonConverged(
             "GpuCmfdSweeper upscatter Gauss-Seidel sweep did not converge".to_owned(),
         ))
     }
 
+    /// Fallback multi-group sweep assembling off-diagonal scatter on host when the dedup table
+    /// exceeds [`MAX_DEDUP_SCATTER_BYTES`] or the operator is not `SP3`.
     fn sweep_into_host(
         &mut self,
         call: &SweepCall<'_>,
         x_out: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         let ng = call.op.n_groups;
         let total = call.op.total_dof();
         let dof_g = call.op.dof_per_group();
@@ -3180,10 +3444,14 @@ impl<'a> GpuCmfdSweeper<'a> {
             ..
         } = self.cache;
         let cached = cached.as_mut().ok_or_else(|| {
-            SolverErr::InvalidInput("GpuCmfdSweeper host fallback missing cached BSR".to_owned())
+            CudaError::InvalidInput(
+                "GpuCmfdSweeper host fallback missing cached BSR".to_owned(),
+            )
         })?;
         let ws = ws.as_mut().ok_or_else(|| {
-            SolverErr::InvalidInput("GpuCmfdSweeper host fallback missing PCG workspace".to_owned())
+            CudaError::InvalidInput(
+                "GpuCmfdSweeper host fallback missing PCG workspace".to_owned(),
+            )
         })?;
 
         match call.x_init {
@@ -3202,8 +3470,12 @@ impl<'a> GpuCmfdSweeper<'a> {
                 let g = if call.adjoint { ng - 1 - step } else { step };
                 let g_off = g * dof_g;
                 group_rhs.copy_from_slice(&call.rhs[g_off..g_off + dof_g]);
-                call.op
-                    .accumulate_offdiag_scatter_cached(call.adjoint, g, phi0_cell, group_rhs)?;
+                call.op.accumulate_offdiag_scatter_cached(
+                    call.adjoint,
+                    g,
+                    phi0_cell,
+                    group_rhs,
+                )?;
                 let _ = self.sp3.solve_within_group_cached_pcg_f64(
                     &self.stream,
                     cached,
@@ -3216,8 +3488,11 @@ impl<'a> GpuCmfdSweeper<'a> {
                     &mut self.bytes_moved,
                     &mut self.device_bytes,
                 )?;
-                call.op
-                    .update_phi0_cell_cache_group(&x_out[g_off..g_off + dof_g], g, phi0_cell)?;
+                call.op.update_phi0_cell_cache_group(
+                    &x_out[g_off..g_off + dof_g],
+                    g,
+                    phi0_cell,
+                )?;
             }
             if !call.allow_upscatter {
                 return Ok(());
@@ -3233,12 +3508,16 @@ impl<'a> GpuCmfdSweeper<'a> {
                 return Ok(());
             }
         }
-        Err(SolverErr::NonConverged(
+        Err(CudaError::NonConverged(
             "GpuCmfdSweeper host fallback upscatter sweep did not converge".to_owned(),
         ))
     }
 }
 
+// - functions section                                                                - //
+
+/// Returns `true` when the full multigroup residual `||rhs - M x||_2` satisfies the upscatter
+/// Gauss-Seidel stopping threshold `4 * upscat_tol * ||rhs||_2`.
 #[cfg(feature = "cuda")]
 fn upscatter_converged(
     op: &MultiGroupOperator,
@@ -3247,7 +3526,7 @@ fn upscatter_converged(
     x_out: &[f64],
     upscat_tol: f64,
     b_norm: f64,
-) -> Result<bool, SolverErr> {
+) -> Result<bool, CudaError> {
     let mx = if adjoint {
         op.apply_m_transpose(x_out)?
     } else {
@@ -3264,6 +3543,7 @@ fn upscatter_converged(
 
 #[cfg(feature = "cuda")]
 impl FineGroupSweeper for GpuCmfdSweeper<'_> {
+    // required functions
     fn sweep_into(
         &mut self,
         op: &MultiGroupOperator,
@@ -3272,7 +3552,7 @@ impl FineGroupSweeper for GpuCmfdSweeper<'_> {
         inner_cfg: (f64, bool, usize),
         x_init: Option<&[f64]>,
         x_out: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let needs_prepare = adjoint != self.op_adjoint
             || self
                 .cache
@@ -3280,15 +3560,18 @@ impl FineGroupSweeper for GpuCmfdSweeper<'_> {
                 .as_ref()
                 .is_none_or(|c| c.n_cells != op.n_cells || c.n_groups != op.n_groups);
         if needs_prepare {
-            let up = self
-                .cache
-                .prepare_for_multigroup(self.sp3.lib, &self.stream, op, adjoint)?;
+            let up = self.cache.prepare_for_multigroup(
+                self.sp3.lib,
+                &self.stream,
+                op,
+                adjoint,
+            )?;
             self.bytes_moved = self.bytes_moved.saturating_add(up);
             self.op_adjoint = adjoint;
         }
         let total = op.total_dof();
         if rhs.len() != total || x_out.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(
                 "GpuCmfdSweeper vector length mismatch".to_owned(),
             ));
         }
@@ -3318,11 +3601,15 @@ impl FineGroupSweeper for GpuCmfdSweeper<'_> {
             b_norm,
         };
         if op.mode == TransportMode::TransportSp3 && self.cache.dedup.is_some() {
-            return self.sweep_into_device(&call, x_out);
+            return Ok(self.sweep_into_device(&call, x_out)?);
         }
-        self.sweep_into_host(&call, x_out)
+        Ok(self.sweep_into_host(&call, x_out)?)
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -3345,7 +3632,7 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_flux_sign_flips_negative_sp3_eigenvector() -> Result<(), SolverErr> {
+    fn canonicalize_flux_sign_flips_negative_sp3_eigenvector() -> Result<(), CudaError> {
         let mesh = RzMesh::new(
             vec![0.0, 5.0, 10.0],
             vec![0.0, 10.0],
@@ -3400,11 +3687,12 @@ mod tests {
     }
 
     #[test]
-    fn deduplicate_flat_scatter_parallel_matches_serial() -> Result<(), SolverErr> {
+    fn deduplicate_flat_scatter_parallel_matches_serial() -> Result<(), CudaError> {
         // `n_mats` materials spread over the cells in a scrambled order, `ng` groups, a sparse
         // pattern that depends on the material (so materials differ in structure and values).
         let synth = |n_cells: usize, ng: usize, n_mats: usize| {
-            let (mut indptr, mut other, mut values) = (vec![0_u32], Vec::new(), Vec::new());
+            let (mut indptr, mut other, mut values) =
+                (vec![0_u32], Vec::new(), Vec::new());
             for i in 0..n_cells {
                 let mat = (i * 7_919) % n_mats;
                 for g in 0..ng {
@@ -3432,8 +3720,9 @@ mod tests {
             let ng = 5_usize;
             let (indptr, other, values) = synth(n_cells, ng, n_mats);
             for max_bytes in [usize::MAX, 200_000] {
-                let par =
-                    deduplicate_flat_scatter(n_cells, ng, &indptr, &other, &values, max_bytes)?;
+                let par = deduplicate_flat_scatter(
+                    n_cells, ng, &indptr, &other, &values, max_bytes,
+                )?;
                 let ser = deduplicate_flat_scatter_serial(
                     n_cells, ng, &indptr, &other, &values, max_bytes,
                 )?;
@@ -3447,7 +3736,7 @@ mod tests {
     }
 
     #[test]
-    fn deduplicate_flat_scatter_matches_direct_scatter() -> Result<(), SolverErr> {
+    fn deduplicate_flat_scatter_matches_direct_scatter() -> Result<(), CudaError> {
         let mesh = RzMesh::new(
             vec![0.0, 2.0, 4.0, 6.0, 8.0],
             vec![0.0, 5.0],
@@ -3512,25 +3801,30 @@ mod tests {
                 view.values,
                 MAX_DEDUP_SCATTER_BYTES,
             )?
-            .ok_or_else(|| SolverErr::InvalidInput("expected dedup table".to_owned()))?;
+            .ok_or_else(|| CudaError::InvalidInput("expected dedup table".to_owned()))?;
             assert_eq!(table.cell_mat_id, vec![0, 1, 0, 1]);
             assert_eq!(table.mat_indptr.len(), 2 * ng + 1);
 
             for g in 0..ng {
                 let mut ref_rhs = vec![0.0_f64; nc * 2];
-                op.accumulate_offdiag_scatter_cached(adjoint, g, &phi0_cell, &mut ref_rhs)?;
+                op.accumulate_offdiag_scatter_cached(
+                    adjoint,
+                    g,
+                    &phi0_cell,
+                    &mut ref_rhs,
+                )?;
                 for i in 0..nc {
                     let m = usize::try_from(table.cell_mat_id[i])
-                        .map_err(|_| SolverErr::InvalidInput("neg mat id".to_owned()))?;
+                        .map_err(|_| CudaError::InvalidInput("neg mat id".to_owned()))?;
                     let row = m * ng + g;
                     let rs = usize::try_from(table.mat_indptr[row])
-                        .map_err(|_| SolverErr::InvalidInput("neg rs".to_owned()))?;
+                        .map_err(|_| CudaError::InvalidInput("neg rs".to_owned()))?;
                     let re = usize::try_from(table.mat_indptr[row + 1])
-                        .map_err(|_| SolverErr::InvalidInput("neg re".to_owned()))?;
+                        .map_err(|_| CudaError::InvalidInput("neg re".to_owned()))?;
                     let mut scat = 0.0_f64;
                     for k in rs..re {
                         let og = usize::try_from(table.mat_other[k])
-                            .map_err(|_| SolverErr::InvalidInput("neg og".to_owned()))?;
+                            .map_err(|_| CudaError::InvalidInput("neg og".to_owned()))?;
                         scat += table.mat_vals[k] * phi0_cell[i * ng + og];
                     }
                     let q = op.cell_volumes()[i] * scat;

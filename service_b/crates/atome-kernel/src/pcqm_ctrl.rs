@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified PCQM adaptive macro-step controller, denominator guard, and BDF-2 coefficients
 //! (Milestone 6, C14).
 //!
@@ -21,6 +23,8 @@ use creusot_std::prelude::*;
 use crate::define_rat_const;
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
+
+// - constants section                                                                - //
 
 define_rat_const!(
     PCQM_ETA_FLOOR_NUM,
@@ -67,6 +71,8 @@ define_rat_const!(
     2,
     1
 );
+
+// - functions section                                                                - //
 
 /// Denominator guard `max(eta_psi, 1e-8)` in exact `Real` arithmetic.
 #[logic(open)]
@@ -130,7 +136,13 @@ pub fn pcqm_accept_next_dt_real(
     let res = pcqm_accept_next_dt_real(dt_shape, dt_min, dt_max, growth_root);
     res >= dt_min && res <= dt_max && res > Real::from_int(0)
 })]
-pub fn pcqm_accept_next_dt_bounds(dt_shape: Real, dt_min: Real, dt_max: Real, growth_root: Real) {}
+pub fn pcqm_accept_next_dt_bounds(
+    dt_shape: Real,
+    dt_min: Real,
+    dt_max: Real,
+    growth_root: Real,
+) {
+}
 
 /// Proves rejection halving `0.5 * dt_shape` is strictly positive and strictly smaller than `dt_shape`.
 #[logic]
@@ -170,6 +182,7 @@ pub fn pcqm_halve_budget_next(rejects: usize, max_rejects: usize) -> Option<usiz
     }
 }
 
+/// Builds a [`SolverErr::InvalidInput`] error, avoiding formatting closures under `kani`.
 #[cfg(not(creusot))]
 fn pcqm_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]

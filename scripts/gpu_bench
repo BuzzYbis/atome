@@ -26,6 +26,7 @@ Options:
   --spx-nz <N>           Axial layers for 919-SA Tri(1) 33G SP3 operator (default: 40 -> 220,560 cells)
   --th-nz <N>            Axial planes for 117,493-pin / 237,318-sc Tier 2b split benchmark (default: 40)
   --cram-zones <N>       Independent burnup zones for CRAM-16 benchmark (default: 2048)
+  --bundle <dir>         Optional 33-group NuclearDataBundle directory for real XS profiling
   --batch <B>            Replica batch size hook 1..=64 (default: 1)
   --device <ID>          CUDA device ordinal (default: 0)
   --dry-run              Print commands without executing them
@@ -43,6 +44,7 @@ WARMUP="3"
 SPX_NZ="40"
 TH_NZ="40"
 CRAM_ZONES="2048"
+BUNDLE_DIR=""
 BATCH="1"
 DEVICE="0"
 DRY_RUN=0
@@ -97,6 +99,11 @@ while [[ $# -gt 0 ]]; do
     --cram-zones)
       [[ $# -ge 2 ]] || { echo "error: --cram-zones requires an integer" >&2; exit 2; }
       CRAM_ZONES="$2"
+      shift 2
+      ;;
+    --bundle)
+      [[ $# -ge 2 ]] || { echo "error: --bundle requires a directory path" >&2; exit 2; }
+      BUNDLE_DIR="$2"
       shift 2
       ;;
     --batch)
@@ -288,6 +295,9 @@ if [[ "${MODE}" == "sanitize" ]]; then
   EFFECTIVE_WARMUP=0
 fi
 
+if [[ -n "${BUNDLE_DIR}" && "${BUNDLE_DIR}" != /* ]]; then
+  BUNDLE_DIR="${PWD}/${BUNDLE_DIR}"
+fi
 CLI_ARGS=(
   profile-gpu "${OUT_DIR}"
   --kernels "${EFFECTIVE_KERNELS}"
@@ -300,6 +310,9 @@ CLI_ARGS=(
   --device "${DEVICE}"
   --ptx-cache "${ATOME_PTX_CACHE_DIR}"
 )
+if [[ -n "${BUNDLE_DIR}" ]]; then
+  CLI_ARGS+=(--bundle "${BUNDLE_DIR}")
+fi
 if [[ -n "${COMPARE_DIR}" ]]; then
   CLI_ARGS+=(--compare "${COMPARE_DIR}")
 fi

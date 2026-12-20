@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+
+# - package section                                                                    - #
+
 [package]
 name = "atome-uq"
 version.workspace = true
@@ -10,9 +15,17 @@ keywords.workspace = true
 categories.workspace = true
 description = "M8c ensemble engine for Atome: seeded sampling (C19), correlated covariance factors, Wilks 95/95 statistics (C20), batched critical searches"
 
+
+# - dependencies section                                                               - #
+
+# runtime
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
 rayon = "1.12"
+thiserror.workspace = true
+
+
+# - lints section                                                                      - #
 
 [lints]
 workspace = true

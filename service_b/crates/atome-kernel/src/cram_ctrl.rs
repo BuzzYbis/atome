@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified CRAM substep controller and bounded loop schedule (Milestone 4, C10).
 //!
 //! Single source of truth for `ATOME-SPEC-02` Sec. 4.2 (`alg:cram16`):
@@ -16,6 +18,8 @@ use creusot_std::prelude::*;
 
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
+
+// - functions section                                                                - //
 
 /// Maps CRAM approximation order `K in {14, 16}` to complex-pole pair count `K/2`.
 #[ensures(match result {
@@ -60,6 +64,7 @@ pub fn cram_total_solves(half_order: usize, m_sub: usize) -> Option<usize> {
 })]
 pub fn cram_substep_positive(dt: Real, m_sub: Int) {}
 
+/// Builds a [`SolverErr::InvalidInput`] error, avoiding formatting closures under `kani`.
 #[cfg(not(creusot))]
 fn cram_ctrl_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]

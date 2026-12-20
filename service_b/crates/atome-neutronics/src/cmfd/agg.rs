@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Spatially aggregated (coarse-mesh) odCMFD.
 //!
 //! With `CmfdConfig::spatial_block = b > 1`, every `b` consecutive fine cells form one coarse node
@@ -14,25 +16,29 @@
 //! on `n / b` nodes, and the multiplicative prolongation scales every fine cell of a node by the
 //! node ratio.
 
-use atome_data::SolverErr;
+use crate::NeutronicsError;
 use atome_kernel::aggregate::{block_aggregate_count, block_aggregate_of};
 use atome_kernel::cast::usize_to_u32;
 use atome_mesh::GeometryEngine;
 use rayon::prelude::*;
 
 use super::{
-    BoundaryFaceSlot, CellCollapseBuffers, CmfdConfig, CmfdMeshCache, CoarseGroupMap, CoarseOpView,
-    CoarseSolveWorkspace, CoarseWithin, InteriorFaceSlot, SpatialPartition,
-    assemble_coarse_group_within_into, compute_boundary_aj, compute_interior_aj, find_csr_slot,
-    prolong_multiplicative, solve_coarse_eigenvalue_ws,
+    BoundaryFaceSlot, CellCollapseBuffers, CmfdConfig, CmfdMeshCache, CoarseGroupMap,
+    CoarseOpView, CoarseSolveWorkspace, CoarseWithin, InteriorFaceSlot, SpatialPartition,
+    assemble_coarse_group_within_into, compute_boundary_aj, compute_interior_aj,
+    find_csr_slot, prolong_multiplicative, solve_coarse_eigenvalue_ws,
 };
 use crate::coarse_krylov::{CsrPattern, SlabIluPlan};
 use crate::eigen::MultiGroupOperator;
 use crate::sp3::TransportMode;
 
+// - constants section                                                                - //
+
 /// Fine faces from which the per-node current sums run in parallel (one sum per coarse face,
 /// accumulated in the serial order, so the result is bitwise independent of the thread count).
 const PAR_FACES: usize = 16_384;
+
+// - enumerations section                                                             - //
 
 /// Spatial aggregation mapping: uniform `C27` contiguous block size or `C33` variable CSR
 /// partition.
@@ -43,16 +49,19 @@ pub(super) enum SpatialAgg {
 }
 
 impl SpatialAgg {
-    pub(super) fn uniform(n_cells: usize, block: usize) -> Result<Self, SolverErr> {
-        let n_agg = block_aggregate_count(n_cells, block)
-            .ok_or_else(|| agg_err("spatial_block must be >= 1 and divide the cell count"))?;
+    // functions
+    pub(super) fn uniform(n_cells: usize, block: usize) -> Result<Self, NeutronicsError> {
+        let n_agg = block_aggregate_count(n_cells, block).ok_or_else(|| {
+            agg_err("spatial_block must be >= 1 and divide the cell count")
+        })?;
         Ok(Self::Uniform { block, n_agg })
     }
 
+    // constructors
     pub(super) fn from_partition(
         part: SpatialPartition,
         expected_cells: usize,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         if part.n_cells() != expected_cells {
             return Err(agg_err(&format!(
                 "SpatialPartition n_cells ({}) != fine n_cells ({expected_cells})",
@@ -62,6 +71,7 @@ impl SpatialAgg {
         Ok(Self::Partition(part))
     }
 
+    // functions
     pub(super) fn n_nodes(&self) -> usize {
         match self {
             Self::Uniform { n_agg, .. } => *n_agg,
@@ -117,6 +127,8 @@ impl SpatialAgg {
     }
 }
 
+// - structures section                                                               - //
+
 /// Coarse-node topology of a spatial aggregation and the fine faces composing each coarse face.
 pub(super) struct AggPlan {
     agg: SpatialAgg,
@@ -128,11 +140,15 @@ pub(super) struct AggPlan {
     cif_fine: Vec<(usize, f64)>,
 }
 
+// - types section                                                                    - //
+
 /// Coarse faces, CSR offsets of their fine members, and the `(fine slot, orientation)` members.
 type CoarseFaceGroups = (Vec<CoarseFaceAcc>, Vec<usize>, Vec<(usize, f64)>);
 
 /// Coarse CSR row pointer, column indices, and diagonal slots.
 type CoarseCsr = (Vec<u32>, Vec<u32>, Vec<usize>);
+
+// - structures section                                                               - //
 
 /// Per-cycle buffers of the aggregated coarse problem.
 pub(super) struct AggBuffers {
@@ -155,14 +171,19 @@ pub(super) struct AggState {
     bufs: AggBuffers,
 }
 
-fn agg_err(msg: &str) -> SolverErr {
-    SolverErr::InvalidInput(format!("spatial CMFD aggregation: {msg}"))
+// - functions section                                                                - //
+
+/// Wraps a message into a spatial-CMFD-aggregation `NeutronicsError::InvalidInput`.
+fn agg_err(msg: &str) -> NeutronicsError {
+    NeutronicsError::InvalidInput(format!("spatial CMFD aggregation: {msg}"))
 }
 
+/// 3D Euclidean dot product `a . b`.
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// 3D vector difference `a - b`.
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -172,7 +193,7 @@ fn node_volumes_centroids(
     mesh: &dyn GeometryEngine,
     fine: &CmfdMeshCache,
     agg: &SpatialAgg,
-) -> Result<(Vec<f64>, Vec<[f64; 3]>), SolverErr> {
+) -> Result<(Vec<f64>, Vec<[f64; 3]>), NeutronicsError> {
     let n_agg = agg.n_nodes();
     let cents = mesh.cell_centroids();
     if cents.len() != fine.n_cells {
@@ -200,6 +221,8 @@ fn node_volumes_centroids(
     Ok((vol, cen))
 }
 
+// - structures section                                                               - //
+
 /// Coarse interior face: owner/neighbor nodes, area, area-weighted centre, and the owner-frame
 /// node-to-face distance estimates of each side (`[lo, hi]` area-weighted sums and areas).
 struct CoarseFaceAcc {
@@ -212,6 +235,8 @@ struct CoarseFaceAcc {
     side_h_area: [f64; 2],
     side_area: [f64; 2],
 }
+
+// - functions section                                                                - //
 
 /// Owner-frame distance `(x_f - c_A) . n_f` from node centroid `c_A` to fine face `f`, with the
 /// face normal `n_f` taken from the fine owner centroid (valid across periodic couplings, where
@@ -243,7 +268,7 @@ fn group_coarse_faces(
     fine: &CmfdMeshCache,
     agg: &SpatialAgg,
     cen: &[[f64; 3]],
-) -> Result<CoarseFaceGroups, SolverErr> {
+) -> Result<CoarseFaceGroups, NeutronicsError> {
     let faces = mesh.faces();
     let cents = mesh.cell_centroids();
     let mut entries: Vec<(usize, usize, usize, f64)> = Vec::new();
@@ -310,17 +335,23 @@ fn group_coarse_faces(
 /// Node-centroid to coarse-face distances `(h_lo, h_hi)`: the orthogonal projections on the
 /// centroid line for ordinary faces; for periodic couplings (centroids in different frames) the
 /// owner-frame estimates of each side, mirrored onto a side that owns none of the fine faces.
-fn coarse_face_distances(f: &CoarseFaceAcc, cen: &[[f64; 3]]) -> Result<(f64, f64), SolverErr> {
+fn coarse_face_distances(
+    f: &CoarseFaceAcc,
+    cen: &[[f64; 3]],
+) -> Result<(f64, f64), NeutronicsError> {
     if f.area <= 0.0 || !f.area.is_finite() {
         return Err(agg_err("non-positive coarse face area"));
     }
     if f.periodic {
-        let side = |s: usize| (f.side_area[s] > 0.0).then(|| f.side_h_area[s] / f.side_area[s]);
+        let side =
+            |s: usize| (f.side_area[s] > 0.0).then(|| f.side_h_area[s] / f.side_area[s]);
         return match (side(0), side(1)) {
             (Some(a), Some(b)) => Ok((a, b)),
             (Some(a), None) => Ok((a, a)),
             (None, Some(b)) => Ok((b, b)),
-            (None, None) => Err(agg_err("periodic coarse face without owner-frame distance")),
+            (None, None) => {
+                Err(agg_err("periodic coarse face without owner-frame distance"))
+            }
         };
     }
     let xf = [
@@ -344,7 +375,10 @@ fn coarse_face_distances(f: &CoarseFaceAcc, cen: &[[f64; 3]]) -> Result<(f64, f6
 }
 
 /// Coarse CSR pattern (diagonal + face neighbours, sorted) and diagonal slots.
-fn coarse_pattern(n_agg: usize, acc: &[CoarseFaceAcc]) -> Result<CoarseCsr, SolverErr> {
+fn coarse_pattern(
+    n_agg: usize,
+    acc: &[CoarseFaceAcc],
+) -> Result<CoarseCsr, NeutronicsError> {
     let mut adj: Vec<Vec<u32>> = (0..n_agg)
         .map(|a| usize_to_u32(a).map(|v| vec![v]))
         .collect::<Result<_, _>>()?;
@@ -369,6 +403,7 @@ fn coarse_pattern(n_agg: usize, acc: &[CoarseFaceAcc]) -> Result<CoarseCsr, Solv
 }
 
 impl AggPlan {
+    // constructors
     /// Builds the aggregation of `block` consecutive fine cells into coarse nodes. `block = 1` is the
     /// trivial aggregation (one node per cell, one fine member per coarse face): the CPU driver keeps
     /// its own cell-level path for it, the resident driver uses this one (same fixed point).
@@ -377,7 +412,7 @@ impl AggPlan {
         fine: &CmfdMeshCache,
         gc: usize,
         agg: SpatialAgg,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         let n_agg = agg.n_nodes();
         let (vol, cen) = node_volumes_centroids(mesh, fine, &agg)?;
         let (acc, cif_ptr, cif_fine) = group_coarse_faces(mesh, fine, &agg, &cen)?;
@@ -451,6 +486,7 @@ impl AggPlan {
 }
 
 impl AggState {
+    // constructors
     /// Builds the aggregation plan and buffers for `gc` coarse groups.
     pub(super) fn build(
         mesh: &dyn GeometryEngine,
@@ -458,7 +494,7 @@ impl AggState {
         gc: usize,
         agg: SpatialAgg,
         gmres_restart: usize,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         let plan = AggPlan::build(mesh, fine, gc, agg)?;
         let n_agg = plan.coarse.n_cells;
         let nnz = plan.coarse.indices.len();
@@ -479,6 +515,7 @@ impl AggState {
 }
 
 impl AggState {
+    // functions
     /// Spatial aggregation rule (uniform `C27` block or `C33` variable partition).
     pub(super) fn spatial_agg(&self) -> &SpatialAgg {
         &self.plan.agg
@@ -501,7 +538,12 @@ impl AggState {
 
     /// Node-level scratch shaped like the state's own node buffers.
     pub(super) fn new_node_scratch(&self, gc: usize) -> CellCollapseBuffers {
-        CellCollapseBuffers::new(self.plan.coarse.n_cells, gc, gc, TransportMode::DiffusionP1)
+        CellCollapseBuffers::new(
+            self.plan.coarse.n_cells,
+            gc,
+            gc,
+            TransportMode::DiffusionP1,
+        )
     }
 
     /// Host restriction of `phi` (fine cells already collapsed in `fine_bufs`) into `node` and `j0`,
@@ -703,7 +745,8 @@ fn aggregate_currents(
         let (j_int, j_bnd) = j0[c * nf..(c + 1) * nf].split_at_mut(n_cif);
         let interior = |(cf, out): (usize, &mut f64)| {
             let mut aj = 0.0_f64;
-            for &(int_idx, sign) in &plan.cif_fine[plan.cif_ptr[cf]..plan.cif_ptr[cf + 1]] {
+            for &(int_idx, sign) in &plan.cif_fine[plan.cif_ptr[cf]..plan.cif_ptr[cf + 1]]
+            {
                 let fs = &fine.interior_faces[int_idx];
                 aj += sign * compute_interior_aj(fine, fb, int_idx, fs, gs, ge, None);
             }
@@ -845,7 +888,8 @@ pub(super) fn apply_agg_coarse_step(
     phi_work: &mut [f64],
 ) -> (f64, bool) {
     restrict_into_state(state, fine, fine_bufs, group_map, cmfd_cfg.flux_floor, phi);
-    let Some(k_c) = coarse_solve_state(state, group_map, cmfd_cfg, coarse_sched, k) else {
+    let Some(k_c) = coarse_solve_state(state, group_map, cmfd_cfg, coarse_sched, k)
+    else {
         return (k, false);
     };
     let AggState { plan, bufs: ab } = state;

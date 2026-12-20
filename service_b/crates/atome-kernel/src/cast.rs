@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Audited, explicitly checked numeric conversion helpers (`#[cfg(not(creusot))]`).
 //!
 //! Centralizes the tiny set of widening, checked narrowing, and bounded floating-point
@@ -6,6 +8,9 @@
 
 use crate::units::SolverErr;
 
+// - functions section                                                                - //
+
+/// Builds a [`SolverErr::InvalidInput`] error, avoiding formatting closures under `kani`.
 fn cast_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]
     {
@@ -58,7 +63,8 @@ pub fn usize_to_u64(x: usize) -> Result<u64, SolverErr> {
 /// Returns `SolverErr::InvalidInput` if `x` exceeds `usize::MAX`.
 #[inline]
 pub fn u64_to_usize(x: u64) -> Result<usize, SolverErr> {
-    usize::try_from(x).map_err(|_| cast_invalid(|| format!("size {x} exceeds usize::MAX")))
+    usize::try_from(x)
+        .map_err(|_| cast_invalid(|| format!("size {x} exceeds usize::MAX")))
 }
 
 /// Audited conversion from `usize` to `f64`.

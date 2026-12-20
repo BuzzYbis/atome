@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified empirical material and hydraulic closure laws (`ATOME-SPEC-01` Ch. 5).
 //!
 //! Every polynomial/rational coefficient is defined once via `define_rat_const!` and shared
@@ -16,6 +18,8 @@ use creusot_std::prelude::*;
 use crate::define_rat_const;
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
+
+// - constants section                                                                - //
 
 // --- 1. MOX / UO2 / PuO2 Fuel Closures (ORNL/TM-2000/351, IAEA-TECDOC-1496, Lucuta 1996, Eqs. 5.3-5.9) ---
 
@@ -839,6 +843,8 @@ define_rat_const!(
     5
 );
 
+// - functions section                                                                - //
+
 // === Logic Real Specifications (Algebraic / Polynomial / Rational) ===
 
 #[logic(open)]
@@ -1249,7 +1255,13 @@ pub fn f_por_f64(p: f64) -> Result<f64, SolverErr> {
 /// Returns `SolverErr::InvalidInput` if `x` is outside `[0, 0.05]` or `t_k` is outside `[298.15, 3100] K`.
 #[cfg(not(creusot))]
 pub fn mox_phonon_denom_f64(x: f64, t_k: f64) -> Result<f64, SolverErr> {
-    if !x.is_finite() || x < 0.0 || x > 0.05 || !t_k.is_finite() || t_k < 298.15 || t_k > 3100.0 {
+    if !x.is_finite()
+        || x < 0.0
+        || x > 0.05
+        || !t_k.is_finite()
+        || t_k < 298.15
+        || t_k > 3100.0
+    {
         return Err(SolverErr::InvalidInput(
             "MOX (x, T) outside [0,0.05]x[298.15,3100]".to_string(),
         ));
@@ -1267,8 +1279,8 @@ pub fn mox_phonon_denom_f64(x: f64, t_k: f64) -> Result<f64, SolverErr> {
 pub fn mox_k100_f64(t_k: f64, x_stoich: f64) -> Result<f64, SolverErr> {
     let denom = mox_phonon_denom_f64(x_stoich, t_k)?;
     let phonon = mox_k100_phonon_num_f64() / denom;
-    let elec =
-        mox_k100_elec_c_f64() * (-(mox_k100_elec_e_f64()) / t_k).exp() / (t_k * t_k * t_k.sqrt());
+    let elec = mox_k100_elec_c_f64() * (-(mox_k100_elec_e_f64()) / t_k).exp()
+        / (t_k * t_k * t_k.sqrt());
     Ok(phonon + elec)
 }
 
@@ -1377,6 +1389,8 @@ pub fn mox_k_f64(
     Ok(k100 * f_por * f_d * f_pfp * f_r)
 }
 
+// - structures section                                                               - //
+
 /// Precomputed per-pin MOX thermal-conductivity evaluator (`toward-m10.md` §3.2 E).
 /// Hoists temperature-independent stoichiometry, porosity, and burnup terms once per pin while
 /// reproducing [`mox_k_f64`] bit for bit on every in-domain shell temperature `t_k in [298.15, 3100]`.
@@ -1394,11 +1408,16 @@ pub struct MoxKPin {
 
 #[cfg(not(creusot))]
 impl MoxKPin {
+    // constructors
     /// Validates `(x_stoich, p_porosity, bu_gwd_thm)` once and hoists all pin-constant terms.
     ///
     /// # Errors
     /// Returns [`SolverErr::InvalidInput`] if any pin parameter lies outside correlation bounds.
-    pub fn try_new(x_stoich: f64, p_porosity: f64, bu_gwd_thm: f64) -> Result<Self, SolverErr> {
+    pub fn try_new(
+        x_stoich: f64,
+        p_porosity: f64,
+        bu_gwd_thm: f64,
+    ) -> Result<Self, SolverErr> {
         if !x_stoich.is_finite() || !(0.0..=0.05).contains(&x_stoich) {
             return Err(SolverErr::InvalidInput(
                 "MOX x_stoich outside [0, 0.05]".to_string(),
@@ -1440,6 +1459,7 @@ impl MoxKPin {
         })
     }
 
+    // functions
     /// Evaluates `k_mox(t_k)` bit-identically to [`mox_k_f64`].
     ///
     /// # Errors
@@ -1466,9 +1486,11 @@ impl MoxKPin {
         } else {
             omega * (1.0 / omega).atan()
         };
-        let sig_pfp = 1.0 / (1.0 + (-(t_k - lucuta_pfp_t0_f64()) / lucuta_pfp_dt_f64()).exp());
+        let sig_pfp =
+            1.0 / (1.0 + (-(t_k - lucuta_pfp_t0_f64()) / lucuta_pfp_dt_f64()).exp());
         let f_pfp = 1.0 + self.pfp_coeff * sig_pfp;
-        let sig_fr = 1.0 / (1.0 + ((t_k - lucuta_fr_t0_f64()) / lucuta_fr_dt_f64()).exp());
+        let sig_fr =
+            1.0 / (1.0 + ((t_k - lucuta_fr_t0_f64()) / lucuta_fr_dt_f64()).exp());
         let f_r = 1.0 - lucuta_fr_amp_f64() * sig_fr;
         Ok(k100 * self.f_por * f_d * f_pfp * f_r)
     }
@@ -1485,16 +1507,26 @@ pub struct MoxKChebyshevTable {
 
 #[cfg(not(creusot))]
 impl MoxKChebyshevTable {
+    // constants
+    /// Lower temperature bound `[K]` of the tabulated `MOX` conductivity domain.
     const T_MIN: f64 = 298.15;
+    /// Upper temperature bound `[K]` of the tabulated `MOX` conductivity domain.
     const T_MAX: f64 = 3100.0;
+    /// Number of uniform temperature sub-intervals partitioning `[T_MIN, T_MAX]`.
     const N_INT: usize = 64;
+    /// Number of Chebyshev coefficients per interval (`degree + 1`, degree `9`).
     const DEG_P1: usize = 10;
 
+    // constructors
     /// Builds the 64-interval degree-9 Chebyshev table for one `(x_stoich, p_porosity, bu_gwd_thm)`.
     ///
     /// # Errors
     /// Returns [`SolverErr::InvalidInput`] if any MOX state parameter is out of range.
-    pub fn try_new(x_stoich: f64, p_porosity: f64, bu_gwd_thm: f64) -> Result<Self, SolverErr> {
+    pub fn try_new(
+        x_stoich: f64,
+        p_porosity: f64,
+        bu_gwd_thm: f64,
+    ) -> Result<Self, SolverErr> {
         let pin = MoxKPin::try_new(x_stoich, p_porosity, bu_gwd_thm)?;
         let mut coeffs = [[0.0_f64; Self::DEG_P1]; Self::N_INT];
         let dt = (Self::T_MAX - Self::T_MIN) / 64.0;
@@ -1532,6 +1564,7 @@ impl MoxKChebyshevTable {
         Ok(Self { coeffs })
     }
 
+    // functions
     /// Evaluates the degree-9 Chebyshev approximation via Clenshaw recurrence (no transcendentals).
     ///
     /// # Errors
@@ -1573,6 +1606,8 @@ impl MoxKChebyshevTable {
     }
 }
 
+// - functions section                                                                - //
+
 /// Evaluates solid UO2 molar heat capacity `Cp(T)` [J/(mol*K)] (`IAEA-TECDOC-1496`, Eq. 5.8).
 ///
 /// # Errors
@@ -1585,9 +1620,10 @@ pub fn uo2_molar_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
         ));
     }
     let t = t_k / uo2_cp_t_scale_f64();
-    let poly =
-        (((uo2_cp_c4_f64() * t + uo2_cp_c3_f64()) * t + uo2_cp_c2_f64()) * t + uo2_cp_c1_f64()) * t
-            + uo2_cp_c0_f64();
+    let poly = (((uo2_cp_c4_f64() * t + uo2_cp_c3_f64()) * t + uo2_cp_c2_f64()) * t
+        + uo2_cp_c1_f64())
+        * t
+        + uo2_cp_c0_f64();
     Ok(poly + uo2_cp_cm2_f64() / (t * t))
 }
 
@@ -1674,7 +1710,9 @@ pub fn na_rho_f64(t_k: f64) -> Result<f64, SolverErr> {
 #[must_use]
 pub fn na_cp_in_domain_f64(t_k: f64) -> f64 {
     debug_assert!(t_k.is_finite() && (371.0..=1644.0).contains(&t_k));
-    na_cp_c2_f64() + t_k * (na_cp_c3_f64() + na_cp_c4_f64() * t_k) + na_cp_c0_f64() / (t_k * t_k)
+    na_cp_c2_f64()
+        + t_k * (na_cp_c3_f64() + na_cp_c4_f64() * t_k)
+        + na_cp_c0_f64() / (t_k * t_k)
 }
 
 /// Evaluates Fink-Leibowitz liquid sodium isobaric heat capacity `c_p,Na(T)` `[J/(kg*K)]` (`ANL/RE-95/2`).
@@ -1702,7 +1740,10 @@ pub fn na_k_f64(t_k: f64) -> Result<f64, SolverErr> {
             "Na k temperature outside [371, 1500] K".to_string(),
         ));
     }
-    Ok(((na_k_c3_f64() * t_k + na_k_c2_f64()) * t_k + na_k_c1_f64()) * t_k + na_k_c0_f64())
+    Ok(
+        ((na_k_c3_f64() * t_k + na_k_c2_f64()) * t_k + na_k_c1_f64()) * t_k
+            + na_k_c0_f64(),
+    )
 }
 
 /// Evaluates Fink-Leibowitz liquid sodium dynamic viscosity `mu_Na(T)` `[Pa*s]` (`ANL/RE-95/2`, Eq. 5.28).
@@ -1805,7 +1846,11 @@ pub fn ct_coeffs_f64(p_over_d: f64, hw_over_d: f64) -> Result<(f64, f64), Solver
 /// Returns `SolverErr::InvalidInput` if `re_b <= 0` or geometry ratios are out of range, or
 /// `SolverErr::NonConverged` if the resulting friction factor is non-finite.
 #[cfg(not(creusot))]
-pub fn ct_friction_factor_f64(re_b: f64, p_over_d: f64, hw_over_d: f64) -> Result<f64, SolverErr> {
+pub fn ct_friction_factor_f64(
+    re_b: f64,
+    p_over_d: f64,
+    hw_over_d: f64,
+) -> Result<f64, SolverErr> {
     if !re_b.is_finite() || re_b <= 0.0 {
         return Err(SolverErr::InvalidInput(
             "Cheng-Todreas Re_b must be finite and > 0".to_string(),
@@ -1908,6 +1953,10 @@ pub fn lyon_martinelli_nusselt_f64(pe: f64) -> Result<f64, SolverErr> {
     Ok(lyon_c0_f64() + lyon_c1_f64() * pe.powf(lyon_pe_exp_f64()))
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(all(test, not(creusot)))]
 mod mox_k_tests {
     use super::*;
@@ -1916,7 +1965,8 @@ mod mox_k_tests {
     fn mox_k_pin_is_bit_exact_and_chebyshev_table_meets_1e13_gate() {
         for &bu in &[0.0_f64, 40.0_f64] {
             let pin = MoxKPin::try_new(0.02, 0.05, bu).expect("valid MOX pin");
-            let cheb = MoxKChebyshevTable::try_new(0.02, 0.05, bu).expect("valid MOX cheb");
+            let cheb =
+                MoxKChebyshevTable::try_new(0.02, 0.05, bu).expect("valid MOX cheb");
             let mut max_rel = 0.0_f64;
             for i in 0..=5000 {
                 let frac = f64::from(i) / 5000.0;

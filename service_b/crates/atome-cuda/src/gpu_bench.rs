@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Dedicated CUDA micro-benchmarking, CUDA-Event kernel timing, stage breakdown,
 //! device peak-bandwidth lookup, and `--compare` regression reporting for performance tuning.
 //!
@@ -9,10 +11,12 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 
-use atome_data::SolverErr;
+use crate::CudaError;
 use atome_kernel::cast::usize_to_f64;
 
 use crate::context::GpuArch;
+
+// - structures section                                                               - //
 
 /// Hardware peak memory bandwidth `[GB/s]` and roadmap M10/M8c performance gate thresholds.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +34,7 @@ pub struct GpuPeakSpec {
 }
 
 impl Default for GpuPeakSpec {
+    // required functions
     fn default() -> Self {
         Self {
             peak_bw_gbps: 300.0,
@@ -40,6 +45,8 @@ impl Default for GpuPeakSpec {
         }
     }
 }
+
+// - functions section                                                                - //
 
 /// Looks up theoretical peak memory bandwidth `[GB/s]` for known NVIDIA datacenter/workstation GPUs.
 #[must_use]
@@ -80,6 +87,8 @@ pub fn lookup_known_peak_bw_gbps(name: &str, arch: GpuArch) -> Option<f64> {
     None
 }
 
+// - structures section                                                               - //
+
 /// Summary distribution statistics across repeated CUDA-Event timing samples `[ms]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimingStats {
@@ -97,18 +106,20 @@ pub struct TimingStats {
     pub mean_ms: f64,
 }
 
+// - functions section                                                                - //
+
 /// Computes sorted order statistics across finite non-negative sample durations `[ms]`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if `samples_ms` is empty or contains non-finite values.
-pub fn compute_timing_stats(samples_ms: &[f64]) -> Result<TimingStats, SolverErr> {
+/// Returns [`CudaError::InvalidInput`] if `samples_ms` is empty or contains non-finite values.
+pub fn compute_timing_stats(samples_ms: &[f64]) -> Result<TimingStats, CudaError> {
     if samples_ms.is_empty() {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "compute_timing_stats requires at least one sample".to_owned(),
         ));
     }
     if samples_ms.iter().any(|v| !v.is_finite() || *v < 0.0) {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "compute_timing_stats encountered NaN/negative sample".to_owned(),
         ));
     }
@@ -134,6 +145,8 @@ pub fn compute_timing_stats(samples_ms: &[f64]) -> Result<TimingStats, SolverErr
         mean_ms,
     })
 }
+
+// - structures section                                                               - //
 
 /// Single micro-kernel or stage row written to `gpu_micro_bench.csv`.
 #[derive(Clone, Debug, PartialEq)]
@@ -163,6 +176,7 @@ pub struct GpuKernelBenchRow {
 }
 
 impl GpuKernelBenchRow {
+    // constructors
     /// Builds a [`GpuKernelBenchRow`] from measured timing samples `[ms]` and evaluates its gate.
     ///
     /// # Errors
@@ -181,7 +195,7 @@ impl GpuKernelBenchRow {
         vram_mib: f64,
         gate_target: impl Into<String>,
         gate_passed: Option<bool>,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         let stats = compute_timing_stats(samples_ms)?;
         let secs = (stats.median_ms * 1.0e-3).max(1.0e-9);
         let bw_gbps = (usize_to_f64(bytes_per_iter) / 1.0e9) / secs;
@@ -255,11 +269,14 @@ pub struct GpuCmfdStageProfile {
     pub device_coarse_s: f64,
 }
 
+// - functions section                                                                - //
+
 /// Converts [`GpuCmfdStageProfile`] into ordered [`GpuStageBreakdownRow`] entries summing to `100%`.
 #[must_use]
 pub fn stage_rows_from_spx33g(p: &GpuCmfdStageProfile) -> Vec<GpuStageBreakdownRow> {
     let total = p.total_s.max(1.0e-9);
-    let accounted = p.setup_upload_s + p.h2d_s + p.gpu_fine_pcg_s + p.d2h_s + p.host_cmfd_coarse_s;
+    let accounted =
+        p.setup_upload_s + p.h2d_s + p.gpu_fine_pcg_s + p.d2h_s + p.host_cmfd_coarse_s;
     let other_s = (p.total_s - accounted).max(0.0);
     let pct = |s: f64| 100.0 * s / total;
     let (cycles, sweeps) = (p.cmfd_cycles, p.fine_sweeps);
@@ -332,6 +349,8 @@ pub fn stage_rows_from_spx33g(p: &GpuCmfdStageProfile) -> Vec<GpuStageBreakdownR
     ]
 }
 
+// - structures section                                                               - //
+
 /// Baseline-vs-current comparison row computed for `--compare <baseline_dir>`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuBenchCompareRow {
@@ -352,6 +371,8 @@ pub struct GpuBenchCompareRow {
     /// Change in resident VRAM `cur_vram_mib - base_vram_mib`.
     pub delta_vram_mib: f64,
 }
+
+// - functions section                                                                - //
 
 /// Computes per-kernel diffs between `baseline` and `current` micro-benchmark runs.
 #[must_use]
@@ -382,6 +403,7 @@ pub fn compare_bench_rows(
     out
 }
 
+/// Replaces commas with semicolons so free-form notes never split CSV columns.
 fn clean_csv_field(s: &str) -> String {
     s.replace(',', ";")
 }
@@ -389,19 +411,24 @@ fn clean_csv_field(s: &str) -> String {
 /// Writes `gpu_micro_bench.csv` cleanly without commas inside text fields.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on filesystem write failure.
-pub fn write_micro_bench_csv(path: &Path, rows: &[GpuKernelBenchRow]) -> Result<(), SolverErr> {
+/// Returns [`CudaError::InvalidInput`] on filesystem write failure.
+pub fn write_micro_bench_csv(
+    path: &Path,
+    rows: &[GpuKernelBenchRow],
+) -> Result<(), CudaError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| SolverErr::InvalidInput(format!("mkdir {}: {e}", parent.display())))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            CudaError::InvalidInput(format!("mkdir {}: {e}", parent.display()))
+        })?;
     }
-    let mut f = fs::File::create(path)
-        .map_err(|e| SolverErr::InvalidInput(format!("create {}: {e}", path.display())))?;
+    let mut f = fs::File::create(path).map_err(|e| {
+        CudaError::InvalidInput(format!("create {}: {e}", path.display()))
+    })?;
     writeln!(
         f,
         "kernel,scale,batch_size,iters,min_ms,median_ms,p95_ms,max_ms,mean_ms,bytes_per_iter,bw_gbps,peak_bw_gbps,bw_eff_pct,vram_mib,gate_target,gate_status"
     )
-    .map_err(|e| SolverErr::InvalidInput(format!("write hdr {}: {e}", path.display())))?;
+    .map_err(|e| CudaError::InvalidInput(format!("write hdr {}: {e}", path.display())))?;
     for r in rows {
         writeln!(
             f,
@@ -423,7 +450,9 @@ pub fn write_micro_bench_csv(path: &Path, rows: &[GpuKernelBenchRow]) -> Result<
             clean_csv_field(&r.gate_target),
             clean_csv_field(&r.gate_status),
         )
-        .map_err(|e| SolverErr::InvalidInput(format!("write row {}: {e}", path.display())))?;
+        .map_err(|e| {
+            CudaError::InvalidInput(format!("write row {}: {e}", path.display()))
+        })?;
     }
     Ok(())
 }
@@ -431,10 +460,10 @@ pub fn write_micro_bench_csv(path: &Path, rows: &[GpuKernelBenchRow]) -> Result<
 /// Reads `gpu_micro_bench.csv` produced by [`write_micro_bench_csv`] for `--compare`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on IO errors or malformed CSV rows.
-pub fn read_micro_bench_csv(path: &Path) -> Result<Vec<GpuKernelBenchRow>, SolverErr> {
+/// Returns [`CudaError::InvalidInput`] on IO errors or malformed CSV rows.
+pub fn read_micro_bench_csv(path: &Path) -> Result<Vec<GpuKernelBenchRow>, CudaError> {
     let raw = fs::read_to_string(path)
-        .map_err(|e| SolverErr::InvalidInput(format!("read {}: {e}", path.display())))?;
+        .map_err(|e| CudaError::InvalidInput(format!("read {}: {e}", path.display())))?;
     let mut rows = Vec::new();
     for (line_no, line) in raw.lines().enumerate() {
         if line_no == 0 || line.trim().is_empty() {
@@ -442,16 +471,16 @@ pub fn read_micro_bench_csv(path: &Path) -> Result<Vec<GpuKernelBenchRow>, Solve
         }
         let cols: Vec<&str> = line.split(',').collect();
         if cols.len() < 16 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(CudaError::InvalidInput(format!(
                 "{}:{}: expected 16 CSV fields, got {}",
                 path.display(),
                 line_no + 1,
                 cols.len()
             )));
         }
-        let pf = |idx: usize, name: &str| -> Result<f64, SolverErr> {
+        let pf = |idx: usize, name: &str| -> Result<f64, CudaError> {
             cols[idx].trim().parse::<f64>().map_err(|e| {
-                SolverErr::InvalidInput(format!(
+                CudaError::InvalidInput(format!(
                     "{}:{}: bad {name} '{}': {e}",
                     path.display(),
                     line_no + 1,
@@ -459,9 +488,9 @@ pub fn read_micro_bench_csv(path: &Path) -> Result<Vec<GpuKernelBenchRow>, Solve
                 ))
             })
         };
-        let pu = |idx: usize, name: &str| -> Result<usize, SolverErr> {
+        let pu = |idx: usize, name: &str| -> Result<usize, CudaError> {
             cols[idx].trim().parse::<usize>().map_err(|e| {
-                SolverErr::InvalidInput(format!(
+                CudaError::InvalidInput(format!(
                     "{}:{}: bad {name} '{}': {e}",
                     path.display(),
                     line_no + 1,
@@ -496,19 +525,22 @@ pub fn read_micro_bench_csv(path: &Path) -> Result<Vec<GpuKernelBenchRow>, Solve
 /// Writes `gpu_stage_breakdown.csv` recording the 5-stage `220,560 x 33G` wall-time split.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on filesystem write failure.
+/// Returns [`CudaError::InvalidInput`] on filesystem write failure.
 pub fn write_stage_breakdown_csv(
     path: &Path,
     rows: &[GpuStageBreakdownRow],
-) -> Result<(), SolverErr> {
+) -> Result<(), CudaError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| SolverErr::InvalidInput(format!("mkdir {}: {e}", parent.display())))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            CudaError::InvalidInput(format!("mkdir {}: {e}", parent.display()))
+        })?;
     }
-    let mut f = fs::File::create(path)
-        .map_err(|e| SolverErr::InvalidInput(format!("create {}: {e}", path.display())))?;
-    writeln!(f, "stage,wall_s,pct_of_total,notes")
-        .map_err(|e| SolverErr::InvalidInput(format!("write hdr {}: {e}", path.display())))?;
+    let mut f = fs::File::create(path).map_err(|e| {
+        CudaError::InvalidInput(format!("create {}: {e}", path.display()))
+    })?;
+    writeln!(f, "stage,wall_s,pct_of_total,notes").map_err(|e| {
+        CudaError::InvalidInput(format!("write hdr {}: {e}", path.display()))
+    })?;
     for r in rows {
         writeln!(
             f,
@@ -518,7 +550,9 @@ pub fn write_stage_breakdown_csv(
             r.pct_of_total,
             clean_csv_field(&r.notes)
         )
-        .map_err(|e| SolverErr::InvalidInput(format!("write row {}: {e}", path.display())))?;
+        .map_err(|e| {
+            CudaError::InvalidInput(format!("write row {}: {e}", path.display()))
+        })?;
     }
     Ok(())
 }
@@ -640,6 +674,7 @@ pub fn query_device_peak_spec(rt: &crate::context::CudaRuntime) -> GpuPeakSpec {
         )
         .unwrap_or(0);
     if clock_khz > 0 && bus_bits > 0 {
+        // DDR effective rate is 2 transfers/cycle; `kHz * (bits/8) / 1e6` yields `GB/s`.
         let bw = f64::from(clock_khz) * 2.0 * (f64::from(bus_bits) / 8.0) / 1.0e6;
         if bw.is_finite() && bw > 0.0 {
             return GpuPeakSpec {
@@ -665,19 +700,19 @@ pub fn sample_used_vram_mib(rt: &crate::context::CudaRuntime) -> f64 {
 /// CUDA timing events (`CU_EVENT_DISABLE_TIMING` is avoided).
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if `iters == 0`, CUDA event calls fail, or `f` errors.
+/// Returns [`CudaError::InvalidInput`] if `iters == 0`, CUDA event calls fail, or `f` errors.
 #[cfg(feature = "cuda")]
 pub fn time_cuda_events<F>(
     stream: &std::sync::Arc<cudarc::driver::CudaStream>,
     warmup: usize,
     iters: usize,
     mut f: F,
-) -> Result<Vec<f64>, SolverErr>
+) -> Result<Vec<f64>, CudaError>
 where
-    F: FnMut() -> Result<(), SolverErr>,
+    F: FnMut() -> Result<(), CudaError>,
 {
     if iters == 0 {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "time_cuda_events requires iters >= 1".to_owned(),
         ));
     }
@@ -686,26 +721,30 @@ where
     }
     stream
         .synchronize()
-        .map_err(|e| SolverErr::InvalidInput(format!("bench warmup sync: {e:?}")))?;
+        .map_err(|e| CudaError::InvalidInput(format!("bench warmup sync: {e:?}")))?;
     let mut out = Vec::with_capacity(iters);
     for _ in 0..iters {
         let ev_start = stream
             .record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))
-            .map_err(|e| SolverErr::InvalidInput(format!("bench record start: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench record start: {e:?}")))?;
         f()?;
         let ev_end = stream
             .record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))
-            .map_err(|e| SolverErr::InvalidInput(format!("bench record end: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench record end: {e:?}")))?;
         ev_end
             .synchronize()
-            .map_err(|e| SolverErr::InvalidInput(format!("bench sync end: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench sync end: {e:?}")))?;
         let ms = ev_start
             .elapsed_ms(&ev_end)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench elapsed_ms: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench elapsed_ms: {e:?}")))?;
         out.push(f64::from(ms));
     }
     Ok(out)
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -718,15 +757,24 @@ mod tests {
             Some(300.0)
         );
         assert_eq!(
-            lookup_known_peak_bw_gbps("NVIDIA A100-SXM4-80GB", GpuArch { major: 8, minor: 0 }),
+            lookup_known_peak_bw_gbps(
+                "NVIDIA A100-SXM4-80GB",
+                GpuArch { major: 8, minor: 0 }
+            ),
             Some(2039.0)
         );
         assert_eq!(
-            lookup_known_peak_bw_gbps("NVIDIA RTX PRO 6000 Blackwell", GpuArch::BLACKWELL_RTX),
+            lookup_known_peak_bw_gbps(
+                "NVIDIA RTX PRO 6000 Blackwell",
+                GpuArch::BLACKWELL_RTX
+            ),
             Some(1792.0)
         );
         assert_eq!(
-            lookup_known_peak_bw_gbps("NVIDIA H100 80GB HBM3 SXM", GpuArch { major: 9, minor: 0 }),
+            lookup_known_peak_bw_gbps(
+                "NVIDIA H100 80GB HBM3 SXM",
+                GpuArch { major: 9, minor: 0 }
+            ),
             Some(3350.0)
         );
         assert_eq!(
@@ -768,10 +816,12 @@ mod tests {
         )
         .expect("fast row");
 
-        let dir = std::env::temp_dir().join(format!("atome_gpu_bench_test_{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join(format!("atome_gpu_bench_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let csv_path = dir.join("gpu_micro_bench.csv");
-        write_micro_bench_csv(&csv_path, std::slice::from_ref(&base_row)).expect("write csv");
+        write_micro_bench_csv(&csv_path, std::slice::from_ref(&base_row))
+            .expect("write csv");
         let loaded = read_micro_bench_csv(&csv_path).expect("read csv");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].kernel, base_row.kernel);

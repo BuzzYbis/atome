@@ -1,17 +1,23 @@
+// SPDX-License-Identifier: MIT
+
 //! Disk-backed NVRTC PTX cache keyed by the SHA-256 of the full compilation request: compute
 //! architecture, every NVRTC option, and the CUDA C++ source.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use atome_data::SolverErr;
+use crate::CudaError;
 use sha2::{Digest, Sha256};
 
 use crate::context::GpuArch;
 
+// - constants section                                                                - //
+
 /// Version tag mixed into every cache key: bump it whenever the key or file format changes so
 /// stale entries are never reused.
 const PTX_CACHE_SCHEMA: &str = "atome-ptx-cache-v2";
+
+// - structures section                                                               - //
 
 /// Persistent PTX disk cache avoiding repeated NVRTC JIT compilation across sessions.
 ///
@@ -26,6 +32,7 @@ pub struct PtxDiskCache {
 }
 
 impl PtxDiskCache {
+    // constructors
     /// Creates a PTX disk cache handle rooted at `root`.
     #[must_use]
     pub fn new(root: impl AsRef<Path>) -> Self {
@@ -34,6 +41,7 @@ impl PtxDiskCache {
         }
     }
 
+    // functions
     /// Full NVRTC option list for `arch`: `--gpu-architecture=compute_XY` followed by `extra`.
     #[must_use]
     pub fn nvrtc_options(arch: GpuArch, extra: &[String]) -> Vec<String> {
@@ -94,23 +102,23 @@ impl PtxDiskCache {
     /// Loads previously cached PTX source from disk when present.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if an existing cache file cannot be read or is empty.
+    /// Returns [`CudaError::InvalidInput`] if an existing cache file cannot be read or is empty.
     pub fn load_cached(
         &self,
         arch: GpuArch,
         kernel_name: &str,
         options: &[String],
         kernel_src: &str,
-    ) -> Result<Option<String>, SolverErr> {
+    ) -> Result<Option<String>, CudaError> {
         let path = self.ptx_path(arch, kernel_name, options, kernel_src);
         if !path.exists() {
             return Ok(None);
         }
         let content = fs::read_to_string(&path).map_err(|e| {
-            SolverErr::InvalidInput(format!("PTX cache read {}: {e}", path.display()))
+            CudaError::InvalidInput(format!("PTX cache read {}: {e}", path.display()))
         })?;
         if content.trim().is_empty() {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(CudaError::InvalidInput(format!(
                 "PTX cache entry {} is empty",
                 path.display()
             )));
@@ -123,7 +131,7 @@ impl PtxDiskCache {
     /// entry that a later run would load. Returns the entry path.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if directory creation, writing or renaming fails.
+    /// Returns [`CudaError::InvalidInput`] if directory creation, writing or renaming fails.
     pub fn store_cached(
         &self,
         arch: GpuArch,
@@ -131,21 +139,21 @@ impl PtxDiskCache {
         options: &[String],
         kernel_src: &str,
         ptx_src: &str,
-    ) -> Result<PathBuf, SolverErr> {
+    ) -> Result<PathBuf, CudaError> {
         if ptx_src.trim().is_empty() {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "refusing to cache empty PTX source".to_owned(),
             ));
         }
         fs::create_dir_all(&self.root)
-            .map_err(|e| SolverErr::InvalidInput(format!("PTX cache mkdir: {e}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("PTX cache mkdir: {e}")))?;
         let path = self.ptx_path(arch, kernel_name, options, kernel_src);
         let tmp = path.with_extension(format!("ptx.tmp{}", std::process::id()));
         fs::write(&tmp, ptx_src).map_err(|e| {
-            SolverErr::InvalidInput(format!("PTX cache write {}: {e}", tmp.display()))
+            CudaError::InvalidInput(format!("PTX cache write {}: {e}", tmp.display()))
         })?;
         fs::rename(&tmp, &path).map_err(|e| {
-            SolverErr::InvalidInput(format!("PTX cache rename {}: {e}", path.display()))
+            CudaError::InvalidInput(format!("PTX cache rename {}: {e}", path.display()))
         })?;
         Ok(path)
     }
@@ -155,7 +163,7 @@ impl PtxDiskCache {
     /// (`--features cuda`).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if NVRTC compilation or cache I/O fails.
+    /// Returns [`CudaError::InvalidInput`] if NVRTC compilation or cache I/O fails.
     #[cfg(feature = "cuda")]
     pub fn compile_or_load_ptx_with_hit(
         &self,
@@ -163,7 +171,7 @@ impl PtxDiskCache {
         kernel_name: &str,
         kernel_src: &str,
         extra_options: &[String],
-    ) -> Result<(String, bool), SolverErr> {
+    ) -> Result<(String, bool), CudaError> {
         let options = Self::nvrtc_options(arch, extra_options);
         if let Some(hit) = self.load_cached(arch, kernel_name, &options, kernel_src)? {
             return Ok((hit, true));
@@ -173,8 +181,10 @@ impl PtxDiskCache {
             name: Some(kernel_name.to_owned()),
             ..cudarc::nvrtc::CompileOptions::default()
         };
-        let ptx = cudarc::nvrtc::compile_ptx_with_opts(kernel_src, opts)
-            .map_err(|e| SolverErr::InvalidInput(format!("NVRTC compile {kernel_name}: {e:?}")))?;
+        let ptx =
+            cudarc::nvrtc::compile_ptx_with_opts(kernel_src, opts).map_err(|e| {
+                CudaError::InvalidInput(format!("NVRTC compile {kernel_name}: {e:?}"))
+            })?;
         let ptx_src = ptx.to_src();
         let _ = self.store_cached(arch, kernel_name, &options, kernel_src, &ptx_src)?;
         Ok((ptx_src, false))
@@ -185,7 +195,7 @@ impl PtxDiskCache {
     /// (`--features cuda`).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if NVRTC compilation or cache I/O fails.
+    /// Returns [`CudaError::InvalidInput`] if NVRTC compilation or cache I/O fails.
     #[cfg(feature = "cuda")]
     pub fn compile_or_load_ptx(
         &self,
@@ -193,7 +203,7 @@ impl PtxDiskCache {
         kernel_name: &str,
         kernel_src: &str,
         extra_options: &[String],
-    ) -> Result<String, SolverErr> {
+    ) -> Result<String, CudaError> {
         self.compile_or_load_ptx_with_hit(arch, kernel_name, kernel_src, extra_options)
             .map(|(ptx, _)| ptx)
     }

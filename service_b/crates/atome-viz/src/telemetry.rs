@@ -1,10 +1,19 @@
-//! Synchronized 1D scalar telemetry (`timeseries.csv`) export.
+// SPDX-License-Identifier: MIT
+
+//! Synchronized 1D scalar telemetry (`timeseries.csv`), steady-state eigenvalue/kinetics summary
+//! (`kinetics.csv`), and hardware/runtime provenance (`run_meta.csv`) CSV writers.
+//!
+//! All numeric fields are validated for finiteness (and non-negativity where physically required)
+//! before creating or writing files. Missing optional cells serialize as empty fields in
+//! `timeseries.csv` and as `"N/A"` in `run_meta.csv`.
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use crate::VizError;
+
+// - structures section                                                               - //
 
 /// One global core telemetry sample per steady, burnup, or transient step.
 ///
@@ -38,6 +47,7 @@ pub struct TelemetryWriter {
 }
 
 impl TelemetryWriter {
+    // constructors
     /// Create `path` and write the canonical Atome telemetry CSV header.
     ///
     /// # Errors
@@ -68,7 +78,9 @@ impl TelemetryWriter {
             row.min_boil_margin_k,
             row.z_cr_cm,
         ];
-        if req.iter().any(|&v| !v.is_finite()) || opt.iter().flatten().any(|&v| !v.is_finite()) {
+        if req.iter().any(|&v| !v.is_finite())
+            || opt.iter().flatten().any(|&v| !v.is_finite())
+        {
             return Err(VizError::InvalidData(
                 "TelemetryRow contains non-finite value".to_owned(),
             ));
@@ -207,6 +219,7 @@ pub struct RunMetadataRow {
     pub pcie_bw_gbps: Option<f64>,
 }
 
+/// Quotes and doubles internal quotes per RFC 4180 when `field` contains `,`, `"`, `\n`, or `\r`.
 fn csv_escape(field: &str) -> String {
     if field.contains([',', '"', '\n', '\r']) {
         let escaped = field.replace('"', "\"\"");
@@ -216,7 +229,12 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
-fn validate_opt_f64(val: Option<f64>, non_negative: bool, name: &str) -> Result<(), VizError> {
+/// Rejects `Some(v)` when `v` is non-finite or violates `non_negative`.
+fn validate_opt_f64(
+    val: Option<f64>,
+    non_negative: bool,
+    name: &str,
+) -> Result<(), VizError> {
     if let Some(v) = val
         && (!v.is_finite() || (non_negative && v < 0.0))
     {
@@ -228,10 +246,12 @@ fn validate_opt_f64(val: Option<f64>, non_negative: bool, name: &str) -> Result<
     Ok(())
 }
 
+/// Formats an optional string with RFC 4180 escaping, or `"N/A"` when absent.
 fn fmt_opt_str(val: Option<&str>) -> String {
     val.map_or_else(|| "N/A".to_owned(), csv_escape)
 }
 
+/// Formats an optional boolean as `"true"`, `"false"`, or `"N/A"`.
 fn fmt_opt_bool(val: Option<bool>) -> &'static str {
     match val {
         Some(true) => "true",
@@ -240,6 +260,7 @@ fn fmt_opt_bool(val: Option<bool>) -> &'static str {
     }
 }
 
+/// Formats an optional `f64` in scientific notation with `prec` decimals, or `"N/A"`.
 fn fmt_opt_sci(val: Option<f64>, prec: usize) -> String {
     val.map_or_else(|| "N/A".to_owned(), |v| format!("{v:.prec$e}"))
 }
@@ -307,6 +328,10 @@ pub fn write_run_metadata_csv(path: &Path, row: &RunMetadataRow) -> Result<(), V
     writer.flush()?;
     Ok(())
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {

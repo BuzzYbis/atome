@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Seeded, replayable ensemble draws (`C19`).
 //!
 //! Every random number is a pure function of `(seed, replica, parameter, draw)`:
@@ -19,11 +21,14 @@
 use atome_kernel::cast::{u64_to_usize, usize_to_u32, usize_to_u64};
 use atome_kernel::perm::invert_permutation;
 use atome_kernel::uq_sampler::{
-    clamp_multiplier, draw_word, lhs_swap_index, lhs_uniform, stream_counter, uniform_draw,
+    clamp_multiplier, draw_word, lhs_swap_index, lhs_uniform, stream_counter,
+    uniform_draw,
 };
 
 use crate::UqError;
 use crate::covariance::CovarianceFactor;
+
+// - constants section                                                                - //
 
 /// Random draws per `(replica, parameter)`: the uniform (or in-stratum offset) and the
 /// Fisher–Yates swap of the Latin-hypercube permutation.
@@ -33,6 +38,8 @@ const DRAWS: u64 = 2;
 pub const DEFAULT_LO: f64 = 0.5;
 /// Default largest multiplier.
 pub const DEFAULT_HI: f64 = 1.5;
+
+// - enumerations section                                                             - //
 
 /// How the uniforms of an ensemble are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +75,8 @@ impl Scheme {
     }
 }
 
+// - structures section                                                               - //
+
 /// One uncertain parameter: a relative standard deviation and the clamp of its multiplier.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parameter {
@@ -93,6 +102,7 @@ impl Parameter {
         }
     }
 
+    /// Rejects non-finite, negative `rel_std`, or clamp bounds violating `0 < lo <= 1 <= hi`.
     fn validate(&self) -> Result<(), UqError> {
         let ok = self.rel_std.is_finite()
             && self.rel_std >= 0.0
@@ -127,6 +137,9 @@ pub struct Design {
     pub correlation: Option<CovarianceFactor>,
 }
 
+// - functions section                                                                - //
+
+/// Checked `usize` to `u64` conversion for stream-counter arithmetic.
 fn to_u64(x: usize) -> Result<u64, UqError> {
     usize_to_u64(x).map_err(|e| UqError::InvalidInput(format!("{e:?}")))
 }
@@ -134,7 +147,12 @@ fn to_u64(x: usize) -> Result<u64, UqError> {
 impl Design {
     /// An uncorrelated design.
     #[must_use]
-    pub const fn new(seed: u64, n_replicas: usize, params: Vec<Parameter>, scheme: Scheme) -> Self {
+    pub const fn new(
+        seed: u64,
+        n_replicas: usize,
+        params: Vec<Parameter>,
+        scheme: Scheme,
+    ) -> Self {
         Self {
             seed,
             n_replicas,
@@ -151,6 +169,7 @@ impl Design {
         self
     }
 
+    /// Checks replica/parameter counts, `u32` stratum bounds, parameter clamps, and factor size.
     fn validate(&self) -> Result<(), UqError> {
         if self.n_replicas == 0 || self.params.is_empty() {
             return Err(UqError::InvalidInput(
@@ -174,6 +193,8 @@ impl Design {
         Ok(())
     }
 
+    /// Computes the injective `SplitMix64` counter for `(replica, param, draw)` where `draw = 0`
+    /// is the uniform/offset and `draw = 1` is the LHS Fisher–Yates swap.
     fn counter(&self, replica: usize, param: usize, draw: u64) -> Result<u64, UqError> {
         stream_counter(
             to_u64(replica)?,
@@ -325,6 +346,8 @@ pub fn inverse_normal_cdf(p: f64) -> f64 {
         (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     };
+    // Three-region Acklam approximation: lower tail (`p < P_LOW`), central rational in
+    // `q = p - 0.5`, and upper tail by odd symmetry around `p = 0.5`.
     if p < P_LOW {
         tail((-2.0 * p.ln()).sqrt())
     } else if p <= 1.0 - P_LOW {
@@ -336,6 +359,10 @@ pub fn inverse_normal_cdf(p: f64) -> f64 {
         -tail((-2.0 * (1.0 - p).ln()).sqrt())
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,14 @@
+// SPDX-License-Identifier: MIT
+
 //! Minimal overflow-safe IEEE-754 complex double (`C64`) arithmetic for CRAM solves.
+//!
+//! Division uses Smith's scaled algorithm so stiff Bateman eigenvalues and CRAM poles never
+//! overflow or underflow `c^2 + d^2`. [`SmithDiv`] precomputes the pivot branch, ratio `r`, and
+//! denominator `denom` once per diagonal pivot for bit-identical reuse in sparse LU inner loops.
 
 use core::ops::{Add, Div, Mul, Neg, Sub};
+
+// - structures section                                                               - //
 
 /// Complex double-precision scalar `re + i * im`.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -12,11 +20,13 @@ pub struct C64 {
 }
 
 impl C64 {
+    // constants
     /// Additive identity `0 + 0i`.
     pub const ZERO: Self = Self { re: 0.0, im: 0.0 };
     /// Multiplicative identity `1 + 0i`.
     pub const ONE: Self = Self { re: 1.0, im: 0.0 };
 
+    // constructors
     /// Constructs a complex number `re + i * im`.
     #[inline]
     #[must_use]
@@ -129,6 +139,8 @@ impl Div for C64 {
     fn div(self, rhs: Self) -> Self {
         let (a, b) = (self.re, self.im);
         let (c, d) = (rhs.re, rhs.im);
+        // Smith's scaling normalizes by the larger-magnitude component (`|c|` or `|d|`) so the
+        // intermediate ratio `r` satisfies `|r| <= 1`, avoiding `c^2 + d^2` overflow/underflow.
         if c.abs() >= d.abs() {
             let r = d / c;
             let denom = c + d * r;
@@ -147,22 +159,29 @@ impl Div for C64 {
     }
 }
 
-/// Precomputed Smith complex-division parameters `(r, denom)` for a fixed divisor `c + i d`.
-/// Reproduces `C64::div` bit for bit while hoisting the branch and two pivot operations out of
+/// Precomputed Smith complex-division parameters `(r, denom)` for a fixed divisor `c + i * d`.
+///
+/// Reproduces [`C64::div`] bit for bit while hoisting the branch and two pivot operations out of
 /// inner elimination and back-substitution loops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SmithDiv {
+    /// Scaled component ratio `d / c` (when `re_dom`) or `c / d`, always satisfying `|r| <= 1`.
     r: f64,
+    /// Scaled denominator `c + d * r` or `c * r + d`.
     denom: f64,
+    /// `true` when `|c| >= |d|` (real-part-dominant scaling branch).
     re_dom: bool,
 }
 
 impl SmithDiv {
+    // constructors
     /// Precomputes Smith division factors for divisor `rhs`.
     #[inline]
     #[must_use]
     pub fn from_divisor(rhs: C64) -> Self {
         let (c, d) = (rhs.re, rhs.im);
+        // Smith's scaling normalizes by the larger-magnitude component (`|c|` or `|d|`) so the
+        // intermediate ratio `r` satisfies `|r| <= 1`, avoiding `c^2 + d^2` overflow/underflow.
         if c.abs() >= d.abs() {
             let r = d / c;
             Self {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Correlated parameters: PSD clipping and Cholesky factors of relative covariance matrices.
 //!
 //! This is the Service B side of the `/uq/covariances/` pipeline (M8c). A relative covariance
@@ -19,10 +21,14 @@ use atome_kernel::cast::usize_to_f64;
 
 use crate::UqError;
 
+// - constants section                                                                - //
+
 /// Pivot below which a correlation column is treated as linearly dependent (semi-definite).
 const PIVOT_TOL: f64 = 1.0e-12;
 /// Largest relative asymmetry accepted before symmetrizing.
 const SYMMETRY_TOL: f64 = 1.0e-9;
+
+// - structures section                                                               - //
 
 /// Standard deviations and the Cholesky factor of a PSD-clipped correlation matrix.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,13 +44,17 @@ pub struct CovarianceFactor {
 }
 
 impl CovarianceFactor {
+    // constructors
     /// Factors the relative covariance matrix `cov` (row-major `n x n`, `n = names.len()`).
     ///
     /// # Errors
     /// Returns [`UqError::InvalidInput`] if the sizes disagree, an entry is not finite, the matrix
     /// is not symmetric (beyond rounding) or a variance is negative after clipping; returns
     /// [`UqError::NonConverged`] if the Jacobi sweeps do not converge.
-    pub fn from_relative_covariance(names: &[String], cov: &[f64]) -> Result<Self, UqError> {
+    pub fn from_relative_covariance(
+        names: &[String],
+        cov: &[f64],
+    ) -> Result<Self, UqError> {
         let n = names.len();
         if n == 0 || cov.len() != n * n {
             return Err(UqError::InvalidInput(format!(
@@ -59,6 +69,7 @@ impl CovarianceFactor {
         }
         let norm_frobenius = cov.iter().map(|v| v * v).sum::<f64>().sqrt();
         let mut sym = cov.to_vec();
+        // Check relative skew against ||C||_F and average pairs into an exact symmetric matrix.
         for i in 0..n {
             for j in (i + 1)..n {
                 let (a, b) = (cov[i * n + j], cov[j * n + i]);
@@ -99,6 +110,7 @@ impl CovarianceFactor {
                 corr[i * n + j] = if i == j {
                     1.0
                 } else if sigma[i] > 0.0 && sigma[j] > 0.0 {
+                    // Guard against rounding slightly past ±1 after PSD clipping.
                     (psd[i * n + j] / (sigma[i] * sigma[j])).clamp(-1.0, 1.0)
                 } else {
                     0.0
@@ -121,7 +133,8 @@ impl CovarianceFactor {
     /// Returns [`UqError::InvalidInput`] if the sizes disagree or a deviation is negative or not
     /// finite.
     pub fn diagonal(names: &[String], sigma: &[f64]) -> Result<Self, UqError> {
-        if names.len() != sigma.len() || sigma.iter().any(|s| !s.is_finite() || *s < 0.0) {
+        if names.len() != sigma.len() || sigma.iter().any(|s| !s.is_finite() || *s < 0.0)
+        {
             return Err(UqError::InvalidInput(
                 "diagonal factor needs one finite sigma >= 0 per name".to_owned(),
             ));
@@ -232,11 +245,9 @@ impl CovarianceFactor {
                 )));
             }
             for c in cells {
-                cov.push(
-                    c.trim().parse::<f64>().map_err(|e| {
-                        UqError::InvalidInput(format!("covariance entry '{c}': {e}"))
-                    })?,
-                );
+                cov.push(c.trim().parse::<f64>().map_err(|e| {
+                    UqError::InvalidInput(format!("covariance entry '{c}': {e}"))
+                })?);
             }
         }
         Self::from_relative_covariance(&names, &cov)
@@ -261,6 +272,8 @@ impl CovarianceFactor {
         out
     }
 }
+
+// - functions section                                                                - //
 
 /// Cyclic Jacobi eigendecomposition of the symmetric `n x n` matrix `a`: eigenvalues and the
 /// eigenvectors as the columns of a row-major matrix.
@@ -287,9 +300,11 @@ fn jacobi_eigen(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), UqError> {
                     continue;
                 }
                 let theta = (m[q * n + q] - m[p * n + p]) / (2.0 * apq);
+                // Smaller-magnitude root of t^2 + 2*theta*t - 1 = 0 avoids cancellation.
                 let t = theta.signum() / (theta.abs() + theta.hypot(1.0));
                 let c = 1.0 / t.hypot(1.0);
                 let s = t * c;
+                // Similarity update M <- G^T M G: rotate columns (right), then rows (left).
                 for k in 0..n {
                     let (mkp, mkq) = (m[k * n + p], m[k * n + q]);
                     m[k * n + p] = c * mkp - s * mkq;
@@ -300,6 +315,7 @@ fn jacobi_eigen(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), UqError> {
                     m[p * n + k] = c * mpk - s * mqk;
                     m[q * n + k] = s * mpk + c * mqk;
                 }
+                // Accumulate eigenvectors as V <- V G so columns stay orthonormal.
                 for k in 0..n {
                     let (vkp, vkq) = (v[k * n + p], v[k * n + q]);
                     v[k * n + p] = c * vkp - s * vkq;
@@ -319,13 +335,15 @@ fn cholesky_semidefinite(r: &[f64], n: usize) -> Vec<f64> {
     let mut l = vec![0.0_f64; n * n];
     for j in 0..n {
         let d = r[j * n + j] - (0..j).map(|k| l[j * n + k] * l[j * n + k]).sum::<f64>();
+        // Zero-pivot skip yields a rank-deficient lower factor without pivoting.
         if d <= PIVOT_TOL {
             continue;
         }
         let ljj = d.sqrt();
         l[j * n + j] = ljj;
         for i in (j + 1)..n {
-            let s = r[i * n + j] - (0..j).map(|k| l[i * n + k] * l[j * n + k]).sum::<f64>();
+            let s =
+                r[i * n + j] - (0..j).map(|k| l[i * n + k] * l[j * n + k]).sum::<f64>();
             l[i * n + j] = s / ljj;
         }
     }
@@ -353,6 +371,10 @@ pub fn sample_covariance(rows: &[Vec<f64>]) -> Vec<f64> {
     }
     c
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {

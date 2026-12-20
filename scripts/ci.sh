@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Atome unified CI verification script (Zero Python)
+# Atome unified CI verification script
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -34,6 +34,7 @@ echo "==> (c) Service B (Rust fmt, Clippy, workspace tests + Creusot proof repla
 (
   cd "$REPO_ROOT/service_b"
   cargo fmt --all -- --check
+  "$REPO_ROOT/scripts/check_rust_style.sh"
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace --locked
   cargo creusot --replay -p atome-kernel

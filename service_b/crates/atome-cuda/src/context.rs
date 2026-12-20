@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: MIT
+
 //! Dynamic CUDA device capability detection, NVRTC architecture flags, and ECC safety checks.
 
 #[cfg(feature = "cuda")]
 use std::sync::Arc;
 
 #[cfg(feature = "cuda")]
-use atome_data::SolverErr;
+use crate::CudaError;
+
+// - structures section                                                               - //
 
 /// CUDA compute capability pair `(major, minor)` queried dynamically from the active context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,12 +20,14 @@ pub struct GpuArch {
 }
 
 impl GpuArch {
+    // constants
     /// Canonical workstation/consumer Blackwell RTX compute capability (`sm_120`).
     pub const BLACKWELL_RTX: Self = Self {
         major: 12,
         minor: 0,
     };
 
+    // functions
     /// Formats the target `sm_{major}{minor}` identifier (e.g. `"sm_120"`).
     #[must_use]
     pub fn sm_tag(self) -> String {
@@ -61,6 +67,7 @@ pub struct GpuDeviceInfo {
 }
 
 impl GpuDeviceInfo {
+    // functions
     /// Returns a diagnostic warning if ECC memory is disabled on scientific FP64 runs.
     #[must_use]
     pub fn ecc_warning(&self) -> Option<String> {
@@ -77,6 +84,8 @@ impl GpuDeviceInfo {
     }
 }
 
+// - functions section                                                                - //
+
 /// Whether the dynamically loaded CUDA driver and NVRTC libraries can be found. `cudarc` panics on
 /// first use when a library is missing, so callers check this before touching the driver.
 #[cfg(feature = "cuda")]
@@ -86,10 +95,16 @@ impl GpuDeviceInfo {
     reason = "cudarc exposes its library probes as unsafe fns; they only try dlopen candidates"
 )]
 pub fn cuda_libraries_present() -> bool {
+    // ------------------------------------ UNSAFE ------------------------------------ //
     // SAFETY: both probes only attempt to `dlopen` the library candidates and report success;
     // they dereference nothing and have no preconditions.
-    unsafe { cudarc::driver::sys::is_culib_present() && cudarc::nvrtc::sys::is_culib_present() }
+    unsafe {
+        cudarc::driver::sys::is_culib_present() && cudarc::nvrtc::sys::is_culib_present()
+    }
+    // ------------------------------------ UNSAFE ------------------------------------ //
 }
+
+// - structures section                                                               - //
 
 /// Live `cudarc` driver runtime handle initialized via dynamic loading (`--features cuda`).
 #[cfg(feature = "cuda")]
@@ -102,46 +117,56 @@ pub struct CudaRuntime {
 
 #[cfg(feature = "cuda")]
 impl CudaRuntime {
+    // constructors
     /// Dynamically binds to `libcuda.so`, initializes CUDA device `ordinal`, queries compute
     /// capability and ECC state, and fails cleanly if no CUDA driver/device is present.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if dynamic CUDA initialization or queries fail.
-    pub fn try_init(ordinal: usize) -> Result<Self, SolverErr> {
+    /// Returns [`CudaError::InvalidInput`] if dynamic CUDA initialization or queries fail.
+    pub fn try_init(ordinal: usize) -> Result<Self, CudaError> {
         if !cuda_libraries_present() {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "CUDA driver (libcuda) or NVRTC library not found".to_owned(),
             ));
         }
-        let ctx = cudarc::driver::CudaContext::new(ordinal)
-            .map_err(|e| SolverErr::InvalidInput(format!("CUDA init ordinal {ordinal}: {e:?}")))?;
-        let (major, minor) = ctx
-            .compute_capability()
-            .map_err(|e| SolverErr::InvalidInput(format!("CUDA compute_capability: {e:?}")))?;
+        let ctx = cudarc::driver::CudaContext::new(ordinal).map_err(|e| {
+            CudaError::InvalidInput(format!("CUDA init ordinal {ordinal}: {e:?}"))
+        })?;
+        let (major, minor) = ctx.compute_capability().map_err(|e| {
+            CudaError::InvalidInput(format!("CUDA compute_capability: {e:?}"))
+        })?;
         let name = ctx
             .name()
-            .map_err(|e| SolverErr::InvalidInput(format!("CUDA device name: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("CUDA device name: {e:?}")))?;
         let total_vram_bytes = ctx
             .total_mem()
-            .map_err(|e| SolverErr::InvalidInput(format!("CUDA total_mem: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("CUDA total_mem: {e:?}")))?;
         let ecc_flag = ctx
-            .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_ECC_ENABLED)
-            .map_err(|e| SolverErr::InvalidInput(format!("CUDA ecc attribute: {e:?}")))?;
+            .attribute(
+                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_ECC_ENABLED,
+            )
+            .map_err(|e| CudaError::InvalidInput(format!("CUDA ecc attribute: {e:?}")))?;
         let mut cuda_ver_int = 0_i32;
         #[allow(
             unsafe_code,
             reason = "read-only CUDA driver API version query via dynamically loaded libcuda"
         )]
+        // ---------------------------------- UNSAFE ---------------------------------- //
+        // SAFETY: `cuda_ver_int` is a valid, aligned, exclusively borrowed local `i32`
+        // passed by raw pointer for `cuDriverGetVersion` to write a single version integer.
         let ver_res = unsafe {
             cudarc::driver::sys::cuDriverGetVersion(std::ptr::addr_of_mut!(cuda_ver_int))
         };
-        let cuda_version =
-            if ver_res == cudarc::driver::sys::CUresult::CUDA_SUCCESS && cuda_ver_int > 0 {
-                format!("{}.{}", cuda_ver_int / 1000, (cuda_ver_int % 1000) / 10)
-            } else {
-                "dynamic-loading".to_owned()
-            };
-        let (smi_driver, _) = crate::telemetry::query_nvidia_smi_driver_and_power(ordinal);
+        // ---------------------------------- UNSAFE ---------------------------------- //
+        let cuda_version = if ver_res == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+            && cuda_ver_int > 0
+        {
+            format!("{}.{}", cuda_ver_int / 1000, (cuda_ver_int % 1000) / 10)
+        } else {
+            "dynamic-loading".to_owned()
+        };
+        let (smi_driver, _) =
+            crate::telemetry::query_nvidia_smi_driver_and_power(ordinal);
         let driver_version = smi_driver.unwrap_or_else(|| "dynamic-loading".to_owned());
         let info = GpuDeviceInfo {
             ordinal,
@@ -155,6 +180,7 @@ impl CudaRuntime {
         Ok(Self { ctx, info })
     }
 
+    // functions
     /// Returns a reference to the underlying dynamically loaded `CudaContext`.
     #[must_use]
     pub fn context(&self) -> &Arc<cudarc::driver::CudaContext> {

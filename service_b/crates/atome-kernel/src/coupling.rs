@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified current-consistent CMFD face couplings (`C31`, Milestone 8b performance pass).
 //!
 //! The nonlinear CMFD correction `d_hat = (tau (phi_i - phi_j) - J) / (phi_i + phi_j)` makes the
@@ -10,7 +12,7 @@
 //! - `J < 0`: `tau' = d_hat' = -J / (2 phi_j)` (coefficients `0` and `-J / phi_j`),
 //!
 //! which reproduces the same `J` with both coefficients non-negative
-//! ([`upwind_coupling_consistent`]). The coarse operator therefore stays an M-matrix and the
+//! (`upwind_coupling_consistent`). The coarse operator therefore stays an M-matrix and the
 //! converged CMFD fixed point (where the coarse problem reproduces every fine current) is unchanged.
 
 #[cfg_attr(
@@ -22,6 +24,8 @@
 )]
 use creusot_std::logic::real::Real;
 use creusot_std::prelude::*;
+
+// - functions section                                                                - //
 
 /// Net current of the face term `(tau - d_hat) phi_i - (tau + d_hat) phi_j`.
 #[logic(open)]
@@ -67,7 +71,7 @@ pub fn standard_coupling_nonnegative(tau: Real, d_hat: Real) {}
 /// guarantee `phi_i, phi_j > 0` (the CMFD assembly floor-guards smaller fluxes separately). For
 /// finite inputs both returned coefficients `tau_eff - d_hat_eff` and `tau_eff + d_hat_eff` are
 /// non-negative in floating point as well (Kani `check_consistent_face_coupling_signs`; the real
-/// arithmetic is the Creusot lemma [`upwind_coupling_consistent`]).
+/// arithmetic is the Creusot lemma `upwind_coupling_consistent`).
 #[cfg(not(creusot))]
 #[must_use]
 pub fn consistent_face_coupling_f64(
@@ -88,6 +92,10 @@ pub fn consistent_face_coupling_f64(
         (t, t)
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -120,7 +128,10 @@ mod tests {
                     "current: tau={tau} j={j} back={back}"
                 );
                 if d_raw.abs() <= tau {
-                    assert_eq!((t.to_bits(), d.to_bits()), (tau.to_bits(), d_raw.to_bits()));
+                    assert_eq!(
+                        (t.to_bits(), d.to_bits()),
+                        (tau.to_bits(), d_raw.to_bits())
+                    );
                 }
             }
         }

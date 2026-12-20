@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified contiguous block (`C27`) and variable-partition CSR (`C33`) aggregation
 //! of fine cells into coarse CMFD nodes.
 //!
@@ -10,6 +12,8 @@
 //!   guaranteeing total, disjoint, contiguous coverage of `0..n_cells` over `0..n_nodes`.
 
 use creusot_std::prelude::*;
+
+// - functions section                                                                - //
 
 /// Number of coarse nodes `n / b`, or `None` unless `n >= 1`, `b >= 1` and `b` divides `n`.
 #[ensures(match result {
@@ -110,10 +114,14 @@ pub fn node_indptr_le(indptr: Seq<usize>, n_cells: Int, n_nodes: Int, a: Int, b:
 }
 
 /// Validates variable-partition CSR offsets `node_indptr` (`O(n_nodes)`) and proves exact
-/// equivalence to [`is_valid_node_indptr`] (`C33`).
+/// equivalence to `is_valid_node_indptr` (`C33`).
 #[ensures(result == is_valid_node_indptr(node_indptr@, n_cells@, n_nodes@))]
 #[must_use]
-pub fn validate_node_indptr(n_cells: usize, n_nodes: usize, node_indptr: &[usize]) -> bool {
+pub fn validate_node_indptr(
+    n_cells: usize,
+    n_nodes: usize,
+    node_indptr: &[usize],
+) -> bool {
     if n_nodes == 0 || node_indptr.len() < 2 || node_indptr.len() - 1 != n_nodes {
         return false;
     }
@@ -260,6 +268,10 @@ pub fn build_cell_to_node(
     }
     true
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, not(creusot)))]
 mod tests {

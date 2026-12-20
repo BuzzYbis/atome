@@ -703,11 +703,10 @@ let slab_layout ~h_cm ~nz : Core_spectrum.layout =
   }
 ;;
 
-(** [Core_spectrum.solve] on bare slabs against the analytic diffusion eigenvalue with
-    the Marshak extrapolation distance [2 D] ([J = phi / 2] on the vacuum faces): one
-    group, then two groups with downscatter (equal [D], so both groups share the
-    fundamental shape and the region flux ratio is analytic). The slab current is purely
-    axial. *)
+(** [Core_spectrum.solve] on bare slabs against the analytic diffusion eigenvalue with the
+    Marshak extrapolation distance [2 D] ([J = phi / 2] on the vacuum faces): one group,
+    then two groups with downscatter (equal [D], so both groups share the fundamental
+    shape and the region flux ratio is analytic). The slab current is purely axial. *)
 let test_core_spectrum_bare_slab () =
   let h = 100.0 in
   let d = 1.0 in
@@ -723,13 +722,21 @@ let test_core_spectrum_bare_slab () =
     ; scat_val = [||]
     }
   in
-  (match Core_spectrum.solve ~tol:1e-9 ~max_outer:400 layout [| one |] ~init:[| [| 1.0 |] |] with
+  (match
+     Core_spectrum.solve ~tol:1e-9 ~max_outer:400 layout [| one |] ~init:[| [| 1.0 |] |]
+   with
    | Error e -> Alcotest.fail e
    | Ok sol ->
      let k_an = 0.025 /. (0.02 +. (d *. b2)) in
      Alcotest.(check (float (2e-4 *. k_an))) "one-group bare slab k" k_an sol.k_eff;
-     Alcotest.(check (float 1e-12)) "no radial current" 0.0 sol.region_current_radial.(0).(0);
-     Alcotest.(check bool) "axial current positive" true (sol.region_current_axial.(0).(0) > 0.0));
+     Alcotest.(check (float 1e-12))
+       "no radial current"
+       0.0
+       sol.region_current_radial.(0).(0);
+     Alcotest.(check bool)
+       "axial current positive"
+       true
+       (sol.region_current_axial.(0).(0) > 0.0));
   let s12 = 0.02 in
   let two : Core_spectrum.region_data =
     { sig_rem = [| 0.01 +. s12; 0.05 |]
@@ -742,7 +749,12 @@ let test_core_spectrum_bare_slab () =
     }
   in
   match
-    Core_spectrum.solve ~tol:1e-9 ~max_outer:400 layout [| two |] ~init:[| [| 1.0; 0.3 |] |]
+    Core_spectrum.solve
+      ~tol:1e-9
+      ~max_outer:400
+      layout
+      [| two |]
+      ~init:[| [| 1.0; 0.3 |] |]
   with
   | Error e -> Alcotest.fail e
   | Ok sol ->
@@ -762,7 +774,11 @@ let test_core_spectrum_layout () =
   in
   let region name =
     let rec find i =
-      if i >= Array.length names then None else if names.(i) = name then Some i else find (i + 1)
+      if i >= Array.length names
+      then None
+      else if names.(i) = name
+      then Some i
+      else find (i + 1)
     in
     find 0
   in
@@ -840,8 +856,8 @@ let test_core_spectrum_symmetry_warm_rotation () =
   let regs = [| fuel; refl |] in
   let init = [| [| 1.0 |]; [| 0.5 |] |] in
   (match
-     Core_spectrum.solve ~tol:1e-10 ~max_outer:200 l1 regs ~init,
-     Core_spectrum.solve ~tol:1e-10 ~max_outer:200 l2 regs ~init
+     ( Core_spectrum.solve ~tol:1e-10 ~max_outer:200 l1 regs ~init
+     , Core_spectrum.solve ~tol:1e-10 ~max_outer:200 l2 regs ~init )
    with
    | Ok s1, Ok s2 ->
      Alcotest.(check (float 1e-9)) "axial flip invariance k_eff" s1.k_eff s2.k_eff;
@@ -851,13 +867,7 @@ let test_core_spectrum_symmetry_warm_rotation () =
        s2.region_flux.(0).(0);
      (* 2. Warm start from converged node_phi finishes in 1 outer. *)
      (match
-        Core_spectrum.solve
-          ~tol:1e-10
-          ~max_outer:200
-          ~init_phi:s1.node_phi
-          l1
-          regs
-          ~init
+        Core_spectrum.solve ~tol:1e-10 ~max_outer:200 ~init_phi:s1.node_phi l1 regs ~init
       with
       | Error e -> Alcotest.fail e
       | Ok sw ->
@@ -871,10 +881,7 @@ let test_core_spectrum_symmetry_warm_rotation () =
   let solve_dir q r =
     let l : Core_spectrum.layout =
       { pitch_cm = 17.9
-      ; cols =
-          [| { q = 0; r = 0; zone = Inner_core }
-           ; { q; r; zone = Reflector }
-          |]
+      ; cols = [| { q = 0; r = 0; zone = Inner_core }; { q; r; zone = Reflector } |]
       ; z_edges_cm = [| 0.0; 50.0 |]
       ; node_region = [| 0; 1 |]
       }

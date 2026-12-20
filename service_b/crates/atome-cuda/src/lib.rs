@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Isolated Blackwell RTX / `cudarc` GPU backend crate for Atome (`M8b`/`M8c`).
 //!
 //! All CUDA driver / NVRTC / `cuSPARSE` / `cuBLAS` dependencies live strictly in this crate and
@@ -5,10 +7,11 @@
 
 use std::path::PathBuf;
 
-use atome_data::{GpuBufferLayout, SolverErr};
+use atome_data::GpuBufferLayout;
 
 pub mod context;
 pub mod cram_gpu;
+pub mod error;
 pub mod gpu_bench;
 pub mod kernels;
 pub mod launch;
@@ -19,19 +22,22 @@ pub mod sp3_gpu;
 pub mod subchannel_gpu;
 pub mod telemetry;
 
+pub use error::{CudaError, Result as CudaResult};
+
 #[cfg(feature = "cuda")]
 pub use context::CudaRuntime;
 pub use context::{GpuArch, GpuDeviceInfo};
 #[cfg(feature = "cuda")]
 pub use cram_gpu::GpuCram16Engine;
 pub use cram_gpu::{
-    GpuCramBatchResult, MAX_CRAM_WORKSPACE_BYTES, MAX_CRAM_ZONES_PER_CHUNK, cram_chunk_zones,
+    GpuCramBatchResult, MAX_CRAM_WORKSPACE_BYTES, MAX_CRAM_ZONES_PER_CHUNK,
+    cram_chunk_zones,
 };
 pub use gpu_bench::{
-    GpuBenchCompareRow, GpuCmfdStageProfile, GpuKernelBenchRow, GpuPeakSpec, GpuStageBreakdownRow,
-    TimingStats, compare_bench_rows, compute_timing_stats, format_gpu_bench_summary,
-    lookup_known_peak_bw_gbps, read_micro_bench_csv, stage_rows_from_spx33g, write_micro_bench_csv,
-    write_stage_breakdown_csv,
+    GpuBenchCompareRow, GpuCmfdStageProfile, GpuKernelBenchRow, GpuPeakSpec,
+    GpuStageBreakdownRow, TimingStats, compare_bench_rows, compute_timing_stats,
+    format_gpu_bench_summary, lookup_known_peak_bw_gbps, read_micro_bench_csv,
+    stage_rows_from_spx33g, write_micro_bench_csv, write_stage_breakdown_csv,
 };
 #[cfg(feature = "cuda")]
 pub use gpu_bench::{query_device_peak_spec, sample_used_vram_mib, time_cuda_events};
@@ -41,21 +47,24 @@ pub use kernels::{
     CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC, SP3_BSR_KERNEL_SRC,
     SUBCHANNEL_TH_KERNEL_SRC, checked_grid_1d, validate_embedded_kernels_metadata,
 };
-pub use launch::{BlockRule, KERNEL_SIGS, KernelSig, ParamKind, kernel_sig, parse_cu_signatures};
+pub use launch::{
+    BlockRule, KERNEL_SIGS, KernelSig, ParamKind, kernel_sig, parse_cu_signatures,
+};
 pub use nvrtc_cache::PtxDiskCache;
 pub use operators::{CudaDepletionEngine, CudaNeutronicsOperator, CudaSubchannelTh};
 pub use oracle_verify::GpuOracleParityReport;
 #[cfg(feature = "cuda")]
 pub use oracle_verify::{OracleSpxCtx, verify_gpu_against_cpu_oracle};
 pub use sp3_gpu::{
-    DedupScatterTable, GpuEigenAndAdjointOut, MAX_DEDUP_SCATTER_BYTES, build_diag_inv_f32,
-    canonicalize_flux_sign, deduplicate_flat_scatter, uniform_positive_flux_seed,
+    DedupScatterTable, GpuEigenAndAdjointOut, MAX_DEDUP_SCATTER_BYTES,
+    build_diag_inv_f32, canonicalize_flux_sign, deduplicate_flat_scatter,
+    uniform_positive_flux_seed,
 };
 #[cfg(feature = "cuda")]
 pub use sp3_gpu::{
-    GpuBatchedResidentCmfd, GpuCmfdSweeper, GpuCoarseEigen, GpuCoarseEigenStats, GpuResidentCmfd,
-    GpuSp3SessionCache, GpuSp3Solver, GpuWielandt, GpuWielandtStats, ResidentGpuStats,
-    gpu_device_coarse_enabled, gpu_wielandt_enabled,
+    GpuBatchedResidentCmfd, GpuCmfdSweeper, GpuCoarseEigen, GpuCoarseEigenStats,
+    GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver, GpuWielandt, GpuWielandtStats,
+    ResidentGpuStats, gpu_device_coarse_enabled, gpu_wielandt_enabled,
 };
 #[cfg(feature = "cuda")]
 pub use subchannel_gpu::GpuSubchannelEngine;
@@ -66,8 +75,12 @@ pub use subchannel_gpu::{
 pub use telemetry::GpuTelemetryTracker;
 pub use telemetry::{GpuTelemetrySample, apply_gpu_telemetry_to_metadata};
 
-/// Maximum VRAM budget `[bytes]` allowed for single-core M8b full-core 33-group execution (`6 GiB`).
-pub const MAX_M8B_VRAM_BYTES: usize = 6 * 1024 * 1024 * 1024;
+// - constants section                                                                - //
+
+/// Maximum VRAM budget `[bytes]` allowed for single-core full-core 33-group execution (`6 GiB`).
+pub const DEFAULT_GPU_VRAM_CAP_BYTES: usize = 6 * 1024 * 1024 * 1024;
+
+// - enumerations section                                                             - //
 
 /// Locked M8b GPU within-group neutronics storage and solver architecture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +93,8 @@ pub enum GpuNeutronicsStrategy {
     /// Level 2 Trigonal-Z NEM response-matrix / `D_hat` outer sweep with `1G`/`2G` CMFD.
     TrigonalNemOuterCmfd,
 }
+
+// - structures section                                                               - //
 
 /// Runtime GPU execution parameters carrying the M8c `batch_size` warp-batching stride hook.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +112,7 @@ pub struct GpuRunConfig {
 }
 
 impl Default for GpuRunConfig {
+    // required functions
     fn default() -> Self {
         Self {
             strategy: GpuNeutronicsStrategy::SingleGroupReusableBsrSp3Cmfd,
@@ -109,20 +125,21 @@ impl Default for GpuRunConfig {
 }
 
 impl GpuRunConfig {
+    // functions
     /// Validates replica batching bounds and Krylov workspace parameters.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if `batch_size` or `gmres_restart` is out of range.
-    pub fn validate(&self) -> Result<(), SolverErr> {
+    /// Returns [`CudaError::InvalidInput`] if `batch_size` or `gmres_restart` is out of range.
+    pub fn validate(&self) -> Result<(), CudaError> {
         if self.batch_size == 0 || self.batch_size > GpuBufferLayout::MAX_BATCH_SIZE {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(CudaError::InvalidInput(format!(
                 "GpuRunConfig batch_size={} must be in 1..={}",
                 self.batch_size,
                 GpuBufferLayout::MAX_BATCH_SIZE
             )));
         }
         if self.gmres_restart == 0 || self.gmres_restart > 16 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(CudaError::InvalidInput(format!(
                 "GpuRunConfig gmres_restart={} must be in 1..=16 to stay under VRAM ceiling",
                 self.gmres_restart
             )));
@@ -131,25 +148,29 @@ impl GpuRunConfig {
     }
 }
 
+// - functions section                                                                - //
+
 /// Estimates working-set VRAM `[bytes]` for multi-group flux + Krylov basis + operator matrices
 /// under the chosen [`GpuNeutronicsStrategy`].
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on integer overflow or invalid configuration.
+/// Returns [`CudaError::InvalidInput`] on integer overflow or invalid configuration.
 pub fn estimate_core_vram_bytes(
     layout: &GpuBufferLayout,
     nnz_blocks_per_group: usize,
     cfg: &GpuRunConfig,
-) -> Result<usize, SolverErr> {
+) -> Result<usize, CudaError> {
     cfg.validate()?;
     let flux_bytes = layout.vram_bytes_f64()?;
     let krylov_vecs = cfg.gmres_restart.saturating_add(4);
-    let basis_bytes = flux_bytes
-        .checked_mul(krylov_vecs)
-        .ok_or_else(|| SolverErr::InvalidInput("GPU Krylov basis VRAM overflow".to_owned()))?;
+    let basis_bytes = flux_bytes.checked_mul(krylov_vecs).ok_or_else(|| {
+        CudaError::InvalidInput("GPU Krylov basis VRAM overflow".to_owned())
+    })?;
     let single_group_bsr_bytes = nnz_blocks_per_group
         .checked_mul(4 * std::mem::size_of::<f64>() + std::mem::size_of::<i32>())
-        .ok_or_else(|| SolverErr::InvalidInput("GPU BSR matrix VRAM overflow".to_owned()))?;
+        .ok_or_else(|| {
+            CudaError::InvalidInput("GPU BSR matrix VRAM overflow".to_owned())
+        })?;
     let matrix_bytes = match cfg.strategy {
         GpuNeutronicsStrategy::SingleGroupReusableBsrSp3Cmfd => single_group_bsr_bytes,
         GpuNeutronicsStrategy::MatrixFreeFaceSp3Cmfd => layout
@@ -169,8 +190,14 @@ pub fn estimate_core_vram_bytes(
         .checked_add(basis_bytes)
         .and_then(|v| v.checked_add(matrix_bytes))
         .and_then(|v| v.checked_add(precond_bytes))
-        .ok_or_else(|| SolverErr::InvalidInput("GPU total VRAM estimate overflow".to_owned()))
+        .ok_or_else(|| {
+            CudaError::InvalidInput("GPU total VRAM estimate overflow".to_owned())
+        })
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, feature = "cuda"))]
 mod gpu_tests;
@@ -206,14 +233,16 @@ mod tests {
 
     #[test]
     fn ptx_disk_cache_roundtrip_and_key_sensitivity() {
-        let dir = std::env::temp_dir().join(format!("atome_cuda_ptx_test_{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join(format!("atome_cuda_ptx_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cache = PtxDiskCache::new(&dir);
         let k_src = "extern \"C\" __global__ void sp3_axpy(double *y) { y[0] = 1.0; }";
         let bw = GpuArch::BLACKWELL_RTX;
         let ada = GpuArch { major: 8, minor: 9 };
         let opts_bw = PtxDiskCache::nvrtc_options(bw, &[]);
-        let opts_f32 = PtxDiskCache::nvrtc_options(bw, &["-DATOME_PRECOND_F32=1".to_owned()]);
+        let opts_f32 =
+            PtxDiskCache::nvrtc_options(bw, &["-DATOME_PRECOND_F32=1".to_owned()]);
         assert_eq!(opts_bw, vec![bw.nvrtc_arch_flag()]);
         let key = PtxDiskCache::cache_key(bw, &opts_bw, k_src);
         assert_ne!(
@@ -244,7 +273,8 @@ mod tests {
     fn trait_boundaries_and_33g_220k_vram_budget_under_6gib() {
         let cfg = GpuRunConfig::default();
         let neut: Box<dyn NeutronicsOperator> = Box::new(
-            CudaNeutronicsOperator::try_new(TransportMode::TransportSp3, cfg.clone()).unwrap(),
+            CudaNeutronicsOperator::try_new(TransportMode::TransportSp3, cfg.clone())
+                .unwrap(),
         );
         let depl: Box<dyn DepletionEngine> =
             Box::new(CudaDepletionEngine::try_new(cfg.clone()).unwrap());
@@ -257,8 +287,8 @@ mod tests {
         let th_vram = estimate_tier2b_th_vram_bytes(358, 225, 40, 28).unwrap();
         let total_vram = neut_vram + th_vram + MAX_CRAM_WORKSPACE_BYTES;
         assert!(
-            total_vram < MAX_M8B_VRAM_BYTES,
-            "full Tier 2b M8b total VRAM estimate {total_vram} exceeds 6 GiB limit"
+            total_vram < DEFAULT_GPU_VRAM_CAP_BYTES,
+            "full Tier 2b total VRAM estimate {total_vram} exceeds 6 GiB limit"
         );
     }
 
@@ -313,8 +343,8 @@ mod tests {
                 pcie_bw_gbps: 0.42,
             },
         );
-        let csv_path =
-            std::env::temp_dir().join(format!("atome_cuda_meta_{}.csv", std::process::id()));
+        let csv_path = std::env::temp_dir()
+            .join(format!("atome_cuda_meta_{}.csv", std::process::id()));
         write_run_metadata_csv(&csv_path, &row).expect("write 20-col run_meta");
         let text = std::fs::read_to_string(&csv_path).expect("read");
         assert!(

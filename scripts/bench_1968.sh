@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-Python timing benchmark for Atome on a 1968G->33G collapsed JEFF-3.3 ECCO-33 bundle.
+# Timing benchmark for Atome on a 1968G->33G collapsed JEFF-3.3 ECCO-33 bundle.
 # Measures wall-clock runtime of each simulation stage (and optionally Service A 1968G->33G build)
 # and writes a summary table + bench_1968_timings.csv.
 set -euo pipefail
@@ -106,7 +106,7 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   echo "stage,backend,wall_s,status" > "${CSV}"
 fi
 
-# Portable millisecond wall-clock timer (macOS + Linux, zero Python).
+# Portable millisecond wall-clock timer (macOS + Linux).
 now_ms() {
   if date +%s%3N 2>/dev/null | grep -qE '^[0-9]{13,}$'; then
     date +%s%3N
@@ -199,7 +199,7 @@ run_stage "transient_3d_crw_${TRANS_T_END}s" "cpu" \
 # 5. GPU 33G SP3 core benchmark (m8b) when CUDA GPU is active
 if [[ "${BACKEND}" == "gpu" ]]; then
   run_stage "m8b_gpu_sp3" "gpu" \
-    "${ATOME_BIN}" m8b-bench "${OUT_DIR}/m8b" \
+    "${ATOME_BIN}" gpu-kernels-bench "${OUT_DIR}/m8b" \
     --ptx-cache "${ATOME_PTX_CACHE_DIR}" --device 0 --bundle "${BUNDLE_DIR}"
 fi
 

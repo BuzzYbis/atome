@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Slab-parallel scalar `ILU(0)` factorization / sweeps and parallel `BiCGSTAB` vector kernels for
 //! the non-symmetric coarse (`1`-group or per-coarse-group) CMFD operators.
 //!
@@ -16,6 +18,8 @@ use rayon::prelude::*;
 
 use crate::krylov::dot;
 
+// - constants section                                                                - //
+
 /// Minimum row count before the coarse kernels split work into parallel slabs. Below it the
 /// block-Jacobi slab cut weakens `ILU(0)` more than the parallel sweeps gain (`16,542`-node
 /// `SPX-919-33G` 1G-CMFD: `82 -> 150` cycles at 4 slabs, while the `36,760`-node aggregated
@@ -29,11 +33,15 @@ const MAX_CHUNKS: usize = 8;
 /// Fixed parallel slab count independent of thread count (`docs/FP_DETERMINISM.md`).
 const FIXED_SLABS: usize = 4;
 
+// - functions section                                                                - //
+
 /// Number of parallel slabs used for an `n`-row coarse operator (`1` below [`PAR_ROWS`],
 /// otherwise [`FIXED_SLABS`], independent of `rayon::current_num_threads()`).
 fn host_slab_count(n: usize) -> usize {
     if n < PAR_ROWS { 1 } else { FIXED_SLABS }
 }
+
+// - structures section                                                               - //
 
 /// Borrowed sorted CSR sparsity pattern with the diagonal entry slot of every row.
 #[derive(Clone, Copy)]
@@ -57,15 +65,23 @@ pub(crate) struct SlabIluPlan {
 }
 
 impl SlabIluPlan {
+    // constructors
     /// Builds the slab plan for an `n`-row pattern with the host slab count, or `None` if the
     /// pattern is malformed (unsorted row, missing diagonal, out-of-range column).
     pub(crate) fn build(n: usize, pat: CsrPattern<'_>) -> Option<Self> {
         Self::build_with_slabs(n, pat, host_slab_count(n))
     }
 
+    // functions
     /// Builds the slab plan with an explicit slab count (`1` = serial `ILU(0)`).
-    pub(crate) fn build_with_slabs(n: usize, pat: CsrPattern<'_>, slabs: usize) -> Option<Self> {
-        if pat.indptr.len() != n + 1 || pat.diag_slots.len() != n || pat.indptr.first() != Some(&0)
+    pub(crate) fn build_with_slabs(
+        n: usize,
+        pat: CsrPattern<'_>,
+        slabs: usize,
+    ) -> Option<Self> {
+        if pat.indptr.len() != n + 1
+            || pat.diag_slots.len() != n
+            || pat.indptr.first() != Some(&0)
         {
             return None;
         }
@@ -105,6 +121,8 @@ pub(crate) struct DiagShift<'a> {
     pub(crate) constant: f64,
 }
 
+// - enumerations section                                                             - //
+
 /// Pivot acceptance rule of the factorization.
 #[derive(Clone, Copy)]
 pub(crate) enum PivotRule {
@@ -120,6 +138,8 @@ pub(crate) enum PivotRule {
     },
 }
 
+// - structures section                                                               - //
+
 /// One slab of rows `[lo, hi)` with its factor rows and inverse pivots.
 struct SlabJob<'a> {
     lo: usize,
@@ -127,6 +147,8 @@ struct SlabJob<'a> {
     lu: &'a mut [f64],
     inv: &'a mut [f64],
 }
+
+// - functions section                                                                - //
 
 /// Eliminates the in-slab lower entries of row `i` (offsets `base` into `lu`, `lo` into `inv`).
 /// Returns `false` if a multiplier is non-finite.
@@ -204,7 +226,8 @@ fn factor_slab(
                 if !d.is_finite() {
                     return false;
                 }
-                let local_floor = (0.20 * values[pat.diag_slots[i]].abs()).max(global_floor);
+                let local_floor =
+                    (0.20 * values[pat.diag_slots[i]].abs()).max(global_floor);
                 if d < local_floor { local_floor } else { d }
             }
         };
@@ -329,7 +352,9 @@ pub(crate) fn apply_ilu0_slabs(
     z.par_chunks_mut(plan.chunk)
         .zip(r.par_chunks(plan.chunk))
         .enumerate()
-        .for_each(|(s, (zc, rc))| sweep_slab(s * plan.chunk, pat, plan, lu, inv_diag, rc, zc));
+        .for_each(|(s, (zc, rc))| {
+            sweep_slab(s * plan.chunk, pat, plan, lu, inv_diag, rc, zc);
+        });
 }
 
 /// Fixed chunk length of the parallel vector kernels for an `n`-vector (`n` when serial),
@@ -412,6 +437,8 @@ pub(crate) fn dot_tt_ts(n: usize, t: &[f64], s: &[f64]) -> (f64, f64) {
     (tt, ts)
 }
 
+// - structures section                                                               - //
+
 /// Mutable `BiCGSTAB` solution/residual pair and read-only step vectors.
 pub(crate) struct XrUpdate<'a> {
     /// Iterate `x` (updated `x += alpha y + omega z`).
@@ -427,6 +454,8 @@ pub(crate) struct XrUpdate<'a> {
     /// `t = A z`.
     pub(crate) t: &'a [f64],
 }
+
+// - functions section                                                                - //
 
 /// `BiCGSTAB` update `x += alpha y + omega z`, `r = s - omega t`, returning `||r||_2^2`.
 pub(crate) fn update_x_r(n: usize, u: XrUpdate<'_>, alpha: f64, omega: f64) -> f64 {
@@ -456,7 +485,14 @@ pub(crate) fn update_x_r(n: usize, u: XrUpdate<'_>, alpha: f64, omega: f64) -> f
 }
 
 /// `BiCGSTAB` direction update `p = r + beta (p - omega v)`.
-pub(crate) fn update_p(n: usize, p: &mut [f64], r: &[f64], v: &[f64], beta: f64, omega: f64) {
+pub(crate) fn update_p(
+    n: usize,
+    p: &mut [f64],
+    r: &[f64],
+    v: &[f64],
+    beta: f64,
+    omega: f64,
+) {
     if n < PAR_VEC {
         for k in 0..n {
             p[k] = r[k] + beta * (p[k] - omega * v[k]);
@@ -514,6 +550,10 @@ pub(crate) fn residual_into(n: usize, r: &mut [f64], b: &[f64], v: &[f64]) {
         });
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test fixtures")]
 mod tests {
@@ -522,7 +562,8 @@ mod tests {
     /// Non-symmetric 5-point operator on an `nx x ny` grid (diagonally dominant).
     fn grid_matrix(nx: usize, ny: usize) -> (Vec<u32>, Vec<u32>, Vec<usize>, Vec<f64>) {
         let n = nx * ny;
-        let (mut indptr, mut indices, mut diag, mut vals) = (vec![0_u32], vec![], vec![], vec![]);
+        let (mut indptr, mut indices, mut diag, mut vals) =
+            (vec![0_u32], vec![], vec![], vec![]);
         for i in 0..n {
             let (x, y) = (i % nx, i / nx);
             let mut row: Vec<(usize, f64)> = vec![(i, 4.4 + 0.01 * usize_to_f64_t(i))];

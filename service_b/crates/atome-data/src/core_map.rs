@@ -1,14 +1,24 @@
+// SPDX-License-Identifier: MIT
+
 //! Full-core 919-assembly Superphénix lattice map, 120° rotational sector symmetry,
 //! 117,493-pin power reconstruction (`C16`/`C17`), and reproducible M7a benchmark scorecard structs.
+//!
+//! All three commissioning presets (`CMP`, `Nominal`, `C1D`) are defined strictly in the 120°
+//! `C3` fundamental wedge (`307` SAs for `R = 17`) in axial `(q, r)` hex coordinates; every
+//! full-core lattice site maps through [`canonical_sector120_coord`] before classification.
 
 use std::collections::BTreeSet;
 
 use atome_kernel::cast::usize_to_u32;
 use atome_kernel::hexgeom::{HEX_MAX_RING, hex_patch_count, hex_sector120_count};
-use atome_kernel::hexsym::{hex_ring_checked, hex_sector120_canonical, sector120_contains};
+use atome_kernel::hexsym::{
+    hex_ring_checked, hex_sector120_canonical, sector120_contains,
+};
 use atome_kernel::prefix::exclusive_prefix_sum;
 
-use crate::{NuclearDataBundle, SolverErr};
+use crate::{DataError, NuclearDataBundle};
+
+// - enumerations section                                                             - //
 
 /// Physical zone classification for each hexagonal subassembly in the 919-SA Superphénix core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,8 +86,8 @@ impl AssemblyZone {
     /// Parse canonical zone identifier string.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` on unknown zone tag.
-    pub fn parse(tag: &str) -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` on unknown zone tag.
+    pub fn parse(tag: &str) -> Result<Self, DataError> {
         match tag {
             "InnerCoreMox" | "ic_mox" => Ok(Self::InnerCoreMox),
             "OuterCoreMox" | "oc_mox" => Ok(Self::OuterCoreMox),
@@ -85,9 +95,11 @@ impl AssemblyZone {
             "MainControlRod" | "scp" => Ok(Self::MainControlRod),
             "BackupShutdown" | "sac" => Ok(Self::BackupShutdown),
             "SteelDiluent" | "dimep" => Ok(Self::SteelDiluent),
-            "NeutronGuide" | "neutron_guide" | "NEUTRON_GUIDE" | "ng" => Ok(Self::NeutronGuide),
+            "NeutronGuide" | "neutron_guide" | "NEUTRON_GUIDE" | "ng" => {
+                Ok(Self::NeutronGuide)
+            }
             "SteelReflector" | "steel_refl" => Ok(Self::SteelReflector),
-            _ => Err(SolverErr::InvalidInput(format!(
+            _ => Err(DataError::InvalidInput(format!(
                 "unknown AssemblyZone '{tag}'"
             ))),
         }
@@ -124,13 +136,13 @@ impl SpxCorePreset {
     /// Parses a preset string (`cmp`, `nominal`, or `c1d`).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if unrecognized.
-    pub fn parse(tag: &str) -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` if unrecognized.
+    pub fn parse(tag: &str) -> Result<Self, DataError> {
         match tag.to_ascii_lowercase().as_str() {
             "cmp" => Ok(Self::Cmp),
             "nominal" | "nom" => Ok(Self::Nominal),
             "c1d" => Ok(Self::C1d),
-            _ => Err(SolverErr::InvalidInput(format!(
+            _ => Err(DataError::InvalidInput(format!(
                 "unknown SpxCorePreset '{tag}' (expected cmp | nominal | c1d)"
             ))),
         }
@@ -164,14 +176,14 @@ impl ControlRodBank {
     /// Parse bank string tag.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if unrecognized.
-    pub fn parse(tag: &str) -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` if unrecognized.
+    pub fn parse(tag: &str) -> Result<Self, DataError> {
         match tag {
             "None" | "none" => Ok(Self::None),
             "ScpInner" | "scp_inner" => Ok(Self::ScpInner),
             "ScpOuter" | "scp_outer" => Ok(Self::ScpOuter),
             "Sac" | "sac" => Ok(Self::Sac),
-            _ => Err(SolverErr::InvalidInput(format!(
+            _ => Err(DataError::InvalidInput(format!(
                 "unknown ControlRodBank '{tag}'"
             ))),
         }
@@ -188,6 +200,8 @@ impl ControlRodBank {
         }
     }
 }
+
+// - structures section                                                               - //
 
 /// Metadata for a single hexagonal subassembly in `(q, r)` core coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +282,8 @@ pub struct CoreMap {
     pub assemblies: Vec<AssemblyEntry>,
 }
 
+// - functions section                                                                - //
+
 /// Returns true if `(q, r)` belongs to the connected 120° fundamental wedge (`r > 0 && q + r >= 0`,
 /// or center `(0, 0)`), whose 3-fold orbits `R120(q, r) = (-q - r, q)` tile the entire hexagon
 /// (Creusot `C23`: exactly one orbit image per non-centre hexagon). Total on `i32`.
@@ -281,7 +297,8 @@ pub fn in_sector120_fundamental(q: i32, r: i32) -> bool {
 /// overflowing (`load_core_map` reads them from untrusted JSON).
 #[must_use]
 pub fn hex_ring_of(q: i32, r: i32) -> usize {
-    hex_ring_checked(q, r).map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX))
+    hex_ring_checked(q, r)
+        .map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX))
 }
 
 /// Canonical 120° fundamental representative `(fq, fr)` of the orbit of `(q, r)` under
@@ -311,7 +328,8 @@ const SPX_SAC_SECTOR: [(i32, i32); 1] = [(-5, 5)];
 /// `3` central start-up DIMEP dummies on Ring 2 (`90°, 210°, 330°`), inside the Ring-4 inner SCP curtain.
 const SPX_DIMEP_CENTRAL_SECTOR: [(i32, i32); 1] = [(0, 2)];
 /// `15` outer DIMEP dummies directly face-adjacent (`1`-for-`1`, `hex_dist == 1`) to the `15` outer SCPs on IC side.
-const SPX_DIMEP_OUTER_SECTOR: [(i32, i32); 5] = [(6, 2), (3, 5), (0, 7), (-3, 8), (-6, 8)];
+const SPX_DIMEP_OUTER_SECTOR: [(i32, i32); 5] =
+    [(6, 2), (3, 5), (0, 7), (-3, 8), (-6, 8)];
 /// `3` Ring-14 corners assigned to `SteelReflector` to preserve exact `225` RB / `291` Refl inventory.
 const SPX_RB_EXCL_RING14_SECTOR: [(i32, i32); 1] = [(-14, 14)];
 /// `33` C1D checkerboard inner-core dummies (`11` per sector, pairwise dist `>= 2` across the full core).
@@ -329,6 +347,10 @@ const SPX_C1D_EXTRA_DUMMY_SECTOR: [(i32, i32); 11] = [
     (-2, 7),
 ];
 
+/// Classifies a canonical 120° sector coordinate `(fq, fr)` on `ring` into
+/// `(zone, cr_bank, orifice_zone)` with precedence: absorber banks & neutron guides,
+/// `DIMEP` diluents (replaced by `IC_MOX` in `Nominal`), `IC_MOX` (minus `C1D` extras),
+/// `OC_MOX`, `RadialBlanket`, then `SteelReflector`.
 fn classify_spx_sector_coord(
     fq: i32,
     fr: i32,
@@ -347,7 +369,9 @@ fn classify_spx_sector_coord(
     if SPX_NEUTRON_GUIDE_SECTOR.contains(&(fq, fr)) {
         return (AssemblyZone::NeutronGuide, ControlRodBank::None, 10);
     }
-    if SPX_DIMEP_CENTRAL_SECTOR.contains(&(fq, fr)) || SPX_DIMEP_OUTER_SECTOR.contains(&(fq, fr)) {
+    if SPX_DIMEP_CENTRAL_SECTOR.contains(&(fq, fr))
+        || SPX_DIMEP_OUTER_SECTOR.contains(&(fq, fr))
+    {
         if preset == SpxCorePreset::Nominal {
             let orif = usize::from(ring > 3);
             return (AssemblyZone::InnerCoreMox, ControlRodBank::None, orif);
@@ -358,7 +382,8 @@ fn classify_spx_sector_coord(
         || (ring == 8 && !SPX_IC_EXCL_RING8_SECTOR.contains(&(fq, fr)))
         || SPX_IC_RING9_SECTOR.contains(&(fq, fr))
     {
-        if preset == SpxCorePreset::C1d && SPX_C1D_EXTRA_DUMMY_SECTOR.contains(&(fq, fr)) {
+        if preset == SpxCorePreset::C1d && SPX_C1D_EXTRA_DUMMY_SECTOR.contains(&(fq, fr))
+        {
             return (AssemblyZone::SteelDiluent, ControlRodBank::None, 8);
         }
         let orif = usize::from(ring > 3);
@@ -390,8 +415,8 @@ impl CoreMap {
     /// 3 SAC, 18 DIMEP, 3 NG, 291 Refl`, `117,493` fuel+blanket pins and `744` B4C pins).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
-    pub fn superphenix_919() -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
+    pub fn superphenix_919() -> Result<Self, DataError> {
         Self::superphenix_919_preset(SpxCorePreset::Cmp)
     }
 
@@ -399,8 +424,8 @@ impl CoreMap {
     /// diluents replaced by `IC_MOX` fuel (`208 IC, 168 OC = 376 MOX, 0 DIMEP`).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
-    pub fn superphenix_919_nominal() -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
+    pub fn superphenix_919_nominal() -> Result<Self, DataError> {
         Self::superphenix_919_preset(SpxCorePreset::Nominal)
     }
 
@@ -408,30 +433,34 @@ impl CoreMap {
     /// (`325` MOX = `157 IC + 168 OC`, `51 DIMEP` = `18 CMP + 33 checkerboard IC dummies`).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
-    pub fn superphenix_919_c1d() -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
+    pub fn superphenix_919_c1d() -> Result<Self, DataError> {
         Self::superphenix_919_preset(SpxCorePreset::C1d)
     }
 
     /// Builds the 919-assembly Superphénix core map for the given [`SpxCorePreset`].
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
-    pub fn superphenix_919_preset(preset: SpxCorePreset) -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` if any `atome-kernel` `hexgeom` or inventory check fails.
+    pub fn superphenix_919_preset(preset: SpxCorePreset) -> Result<Self, DataError> {
         let outer_ring = 17_usize;
         let expected_total = hex_patch_count(outer_ring);
         let n_i32 = i32::try_from(outer_ring)
-            .map_err(|_| SolverErr::InvalidInput("outer_ring overflow".to_string()))?;
+            .map_err(|_| DataError::InvalidInput("outer_ring overflow".to_string()))?;
         let mut assemblies = Vec::with_capacity(expected_total);
         for q in -n_i32..=n_i32 {
+            // Clip `r` to the regular axial hexagon `max(|q|, |r|, |q + r|) <= R`.
             let r1 = (-n_i32).max(-q - n_i32);
             let r2 = n_i32.min(-q + n_i32);
             for r in r1..=r2 {
                 let ring = hex_ring_of(q, r);
                 let (fq, fr) = canonical_sector120_coord(q, r).ok_or_else(|| {
-                    SolverErr::InvalidInput(format!("coordinate ({q}, {r}) outside C23 domain"))
+                    DataError::InvalidInput(format!(
+                        "coordinate ({q}, {r}) outside C23 domain"
+                    ))
                 })?;
-                let (zone, cr_bank, orifice_zone) = classify_spx_sector_coord(fq, fr, ring, preset);
+                let (zone, cr_bank, orifice_zone) =
+                    classify_spx_sector_coord(fq, fr, ring, preset);
                 assemblies.push(AssemblyEntry {
                     index: assemblies.len(),
                     q,
@@ -476,7 +505,7 @@ impl CoreMap {
             || inv.n_refl != 291
             || inv.total_fuel_and_blanket_pins() != exp_pins
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "canonical Superphenix-919 ({}) inventory mismatch: {inv:?}",
                 preset.as_str()
             )));
@@ -488,8 +517,8 @@ impl CoreMap {
     /// verified against `atome_kernel::hexgeom::hex_sector120_count`.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if sector count mismatches `hex_sector120_count`.
-    pub fn to_sector_120(&self) -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` if sector count mismatches `hex_sector120_count`.
+    pub fn to_sector_120(&self) -> Result<Self, DataError> {
         let mut sector_assemblies = Vec::new();
         for sa in &self.assemblies {
             if in_sector120_fundamental(sa.q, sa.r) {
@@ -500,7 +529,7 @@ impl CoreMap {
         }
         let expected = hex_sector120_count(self.outer_ring);
         if sector_assemblies.len() != expected {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "120-deg sector count {} != C17 hex_sector120_count({})={expected}",
                 sector_assemblies.len(),
                 self.outer_ring
@@ -520,17 +549,17 @@ impl CoreMap {
     /// Validates coordinates, pin counts, index ordering, and returns the [`CoreInventory`].
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` on invalid pitch, duplicates, out-of-range coordinates, or pin mismatches.
-    pub fn validate(&self) -> Result<CoreInventory, SolverErr> {
+    /// Returns `DataError::InvalidInput` on invalid pitch, duplicates, out-of-range coordinates, or pin mismatches.
+    pub fn validate(&self) -> Result<CoreInventory, DataError> {
         if !self.pitch_cold_cm.is_finite() || self.pitch_cold_cm <= 0.0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "CoreMap pitch_cold_cm must be finite and > 0".to_string(),
             ));
         }
         // The C17 counts are proved only for `outer_ring <= HEX_MAX_RING` (their precondition);
         // a map read from untrusted JSON must be rejected before calling them.
         if self.outer_ring > HEX_MAX_RING {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "CoreMap outer_ring {} exceeds the supported maximum {HEX_MAX_RING}",
                 self.outer_ring
             )));
@@ -541,7 +570,7 @@ impl CoreMap {
             hex_patch_count(self.outer_ring)
         };
         if self.assemblies.len() != expected_n {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "CoreMap assembly count {} != expected {expected_n} (outer_ring={}, sector_120={})",
                 self.assemblies.len(),
                 self.outer_ring,
@@ -567,20 +596,20 @@ impl CoreMap {
         };
         for (idx, sa) in self.assemblies.iter().enumerate() {
             if sa.index != idx {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "CoreMap entry index {} != position {idx}",
                     sa.index
                 )));
             }
             let ring = hex_ring_of(sa.q, sa.r);
             if ring != sa.ring || ring > self.outer_ring {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "CoreMap assembly {idx} ring {} invalid for ({}, {})",
                     sa.ring, sa.q, sa.r
                 )));
             }
             if !seen.insert((sa.q, sa.r)) {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "duplicate CoreMap coordinate ({}, {})",
                     sa.q, sa.r
                 )));
@@ -588,13 +617,13 @@ impl CoreMap {
             // With the count (`C17`) and distinctness checks, sector membership pins a 120° map
             // to exactly the fundamental sector: `C23` enumerates its `R(R + 1) + 1` hexagons.
             if self.sector_120 && !in_sector120_fundamental(sa.q, sa.r) {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "CoreMap assembly {idx} ({}, {}) lies outside the 120-deg sector (C23)",
                     sa.q, sa.r
                 )));
             }
             if sa.n_pins != sa.zone.default_pin_count() {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "CoreMap assembly {idx} pin count {} mismatches zone {:?}",
                     sa.n_pins, sa.zone
                 )));
@@ -643,7 +672,7 @@ pub struct PinReconResult {
     pub pin_powers_w: Vec<f64>,
     /// Intra-assembly peaking factor `F_q_sa = P_pin_max / P_pin_avg` per assembly (`1.0` for non-fuel).
     pub fq_per_sa: Vec<f64>,
-    /// Maximum single-pin linear power rating `[W/cm]` across `1.00 m` active core (`0.0` if non-fuel).
+    /// Maximum single-pin power `[W]` per assembly (`0.0` if non-fuel).
     pub peak_pin_power_w_per_sa: Vec<f64>,
     /// 0-based pin index of the peak pin within each assembly.
     pub peak_pin_local_idx: Vec<usize>,
@@ -653,6 +682,9 @@ pub struct PinReconResult {
     pub global_peak_pin: (usize, usize, f64),
 }
 
+/// Writes reconstructed pin powers `[W]` into `pin_slice` (`len == np`) using bundle form
+/// factors weighted by a capped radial cosine tilt (`<= 0.15`), renormalized to conserve `p_sa`.
+/// Returns `(peak_pin_w, peak_local_idx, fq, conservation_rel_err)`.
 fn reconstruct_single_sa_pins(
     sa: &AssemblyEntry,
     np: usize,
@@ -660,7 +692,7 @@ fn reconstruct_single_sa_pins(
     tilt_opt: Option<f64>,
     bundle: &NuclearDataBundle,
     pin_slice: &mut [f64],
-) -> Result<(f64, usize, f64, f64), SolverErr> {
+) -> Result<(f64, usize, f64, f64), DataError> {
     let reg_idx = bundle
         .manifest()
         .region_ids
@@ -684,8 +716,10 @@ fn reconstruct_single_sa_pins(
             let ring_len = 6 * ring;
             let angle = 2.0 * std::f64::consts::PI * f64::from(usize_to_u32(pos)?)
                 / f64::from(usize_to_u32(ring_len)?);
+            // Linear radial attenuation reaching 1.0 at ring 9 (271-pin MOX outer edge).
             angle.cos() * (f64::from(usize_to_u32(ring)?) / 9.0).min(1.0)
         };
+        // Floor weights above zero so skewed tilts never produce negative pin powers.
         let w = (base_f * (1.0 + tilt * tilt_phase)).max(1.0e-6);
         w_sum += w;
         weights.push(w);
@@ -720,23 +754,23 @@ fn reconstruct_single_sa_pins(
 /// Exact assembly power conservation `sum_p P_pin[p] == P_SA` is preserved to machine precision.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if lengths mismatch or power inputs are negative/non-finite.
+/// Returns `DataError::InvalidInput` if lengths mismatch or power inputs are negative/non-finite.
 pub fn reconstruct_core_pin_powers(
     map: &CoreMap,
     sa_power_w: &[f64],
     sa_tilt_amp: Option<&[f64]>,
     bundle: &NuclearDataBundle,
-) -> Result<PinReconResult, SolverErr> {
+) -> Result<PinReconResult, DataError> {
     let n_sa = map.assemblies.len();
     if sa_power_w.len() != n_sa || sa_power_w.iter().any(|&p| !p.is_finite() || p < 0.0) {
-        return Err(SolverErr::InvalidInput(
+        return Err(DataError::InvalidInput(
             "sa_power_w length mismatch or negative/non-finite value".to_string(),
         ));
     }
     if let Some(tilt) = sa_tilt_amp
         && (tilt.len() != n_sa || tilt.iter().any(|&v| !v.is_finite() || v < 0.0))
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(DataError::InvalidInput(
             "sa_tilt_amp length mismatch or invalid value".to_string(),
         ));
     }
@@ -950,6 +984,10 @@ pub struct BenchmarkScorecard {
     pub total_wall_time_s: f64,
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1068,7 +1106,8 @@ mod tests {
             .assemblies
             .iter()
             .filter(|a| {
-                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner
+                a.zone == AssemblyZone::MainControlRod
+                    && a.cr_bank == ControlRodBank::ScpInner
             })
             .collect();
         assert_eq!(scp_in.len(), 6);
@@ -1092,7 +1131,8 @@ mod tests {
             .assemblies
             .iter()
             .filter(|a| {
-                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter
+                a.zone == AssemblyZone::MainControlRod
+                    && a.cr_bank == ControlRodBank::ScpOuter
             })
             .collect();
         assert_eq!(scp_out.len(), 15);
@@ -1136,14 +1176,16 @@ mod tests {
             .assemblies
             .iter()
             .filter(|a| {
-                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner
+                a.zone == AssemblyZone::MainControlRod
+                    && a.cr_bank == ControlRodBank::ScpInner
             })
             .collect();
         let scp_out: Vec<&AssemblyEntry> = map
             .assemblies
             .iter()
             .filter(|a| {
-                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter
+                a.zone == AssemblyZone::MainControlRod
+                    && a.cr_bank == ControlRodBank::ScpOuter
             })
             .collect();
         let all_scp: Vec<(i32, i32)> = scp_in
@@ -1321,18 +1363,18 @@ mod tests {
         // A map read from untrusted JSON with an `i32::MIN` coordinate is rejected, not a panic.
         let mut map = CoreMap::superphenix_919().unwrap();
         map.assemblies[5].q = i32::MIN;
-        assert!(matches!(map.validate(), Err(SolverErr::InvalidInput(_))));
+        assert!(matches!(map.validate(), Err(DataError::InvalidInput(_))));
 
         // An outer ring beyond the proved C17 domain is rejected before the counts are computed.
         let mut huge = CoreMap::superphenix_919().unwrap();
         huge.outer_ring = usize::MAX;
-        assert!(matches!(huge.validate(), Err(SolverErr::InvalidInput(_))));
+        assert!(matches!(huge.validate(), Err(DataError::InvalidInput(_))));
 
         // A 120-deg map whose hexagon was rotated out of the fundamental sector is rejected.
         let mut sec = CoreMap::superphenix_919().unwrap().to_sector_120().unwrap();
         let sa = &mut sec.assemblies[1];
         let (q, r) = (sa.q, sa.r);
         (sa.q, sa.r) = (-q - r, q);
-        assert!(matches!(sec.validate(), Err(SolverErr::InvalidInput(_))));
+        assert!(matches!(sec.validate(), Err(DataError::InvalidInput(_))));
     }
 }

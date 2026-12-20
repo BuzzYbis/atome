@@ -1,17 +1,28 @@
-//! Pure, zero-IO flat FP64 SoA/CSR domain structs and `NuclearDataBundle` v1.0 validation.
+// SPDX-License-Identifier: MIT
+
+//! Pure, zero-IO flat FP64 `SoA`/CSR domain structs and `NuclearDataBundle` validation.
 //!
 //! Designed for O(1) device upload to large-GPU simulation backends without pointer-chasing
-//! or IO dependencies.
+//! or IO dependencies. Core components:
+//! - [`f64_order_key`] and verified strictly-ascending axis bracketing (`atome-kernel`);
+//! - [`CsrMatrixF64`] and symmetric 2x2 [`Bsr2x2MatrixF64`] sparse operators with Creusot-proved
+//!   transpose/symmetry validation and `i32` `cuSPARSE` exports;
+//! - [`NuclearDataBundle`] immutable schema `1.0.0`/`1.5.0`/`2.0.0` storage (cross sections,
+//!   Bondarenko factors, `GROUPR` scattering closure, optional SPH, pin form factors, covariances);
+//! - [`MacroXsField`], [`ThField`], [`ThermalHydraulicsModel`], and [`GpuBufferLayout`]
+//!   (`[group][cell][comp][replica]` batching).
 
 pub use atome_kernel::units::*;
 
 pub mod core_map;
+pub mod error;
 pub use core_map::{
-    AssemblyEntry, AssemblyZone, BenchmarkScorecard, ControlRodBank, CoreInventory, CoreMap,
-    CrwTransientResult, OecdBurnupResult, PinReconResult, ScorecardProvenance, SpxCorePreset,
-    SpxStartupResult, canonical_sector120_coord, hex_ring_of, in_sector120_fundamental,
-    reconstruct_core_pin_powers,
+    AssemblyEntry, AssemblyZone, BenchmarkScorecard, ControlRodBank, CoreInventory,
+    CoreMap, CrwTransientResult, OecdBurnupResult, PinReconResult, ScorecardProvenance,
+    SpxCorePreset, SpxStartupResult, canonical_sector120_coord, hex_ring_of,
+    in_sector120_fundamental, reconstruct_core_pin_powers,
 };
+pub use error::{DataError, Result as DataResult};
 
 use atome_kernel::bsr::{find_bsr_entry, validate_bsr_symmetric_with_diag};
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
@@ -21,15 +32,21 @@ use atome_kernel::prefix::exclusive_prefix_sum;
 use atome_kernel::transpose::{csr_transpose_u32_map, transpose_block2x2_f64};
 use atome_kernel::zai::is_valid_bundle_zai;
 
+// - constants section                                                                - //
+
 /// Exact SI Joules per electronvolt (2019 SI redefinition).
 pub const EV_TO_JOULE: f64 = 1.602_176_634e-19;
+
+// - functions section                                                                - //
 
 /// Converts a finite `f64` into a strictly order-preserving `u64` total-order key.
 #[inline]
 #[must_use]
 pub fn f64_order_key(v: f64) -> u64 {
+    // Canonicalize `-0.0` to `+0.0` so signed zeros share one key.
     let normalized = if v == 0.0 { 0.0 } else { v };
     let bits = normalized.to_bits();
+    // IEEE-754 total-order bijection: invert all bits for negatives, flip sign bit for >= 0.
     if (bits >> 63) != 0 {
         !bits
     } else {
@@ -40,11 +57,14 @@ pub fn f64_order_key(v: f64) -> u64 {
 /// Encodes a finite strictly ascending `f64` axis into `u64` order keys verified by `atome-kernel`.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if `axis.len() < 2`, contains non-finite values,
+/// Returns `DataError::InvalidInput` if `axis.len() < 2`, contains non-finite values,
 /// or is not strictly ascending.
-pub fn encode_strictly_ascending_f64_keys(axis: &[f64], name: &str) -> Result<Vec<u64>, SolverErr> {
+pub fn encode_strictly_ascending_f64_keys(
+    axis: &[f64],
+    name: &str,
+) -> Result<Vec<u64>, DataError> {
     if axis.len() < 2 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(DataError::InvalidInput(format!(
             "axis `{name}` must have at least 2 points (got {})",
             axis.len()
         )));
@@ -52,14 +72,14 @@ pub fn encode_strictly_ascending_f64_keys(axis: &[f64], name: &str) -> Result<Ve
     let mut keys = Vec::with_capacity(axis.len());
     for &v in axis {
         if !v.is_finite() {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "axis `{name}` contains non-finite value"
             )));
         }
         keys.push(f64_order_key(v));
     }
     if !is_strictly_ascending_u64(&keys) {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(DataError::InvalidInput(format!(
             "axis `{name}` is not strictly ascending"
         )));
     }
@@ -70,20 +90,26 @@ pub fn encode_strictly_ascending_f64_keys(axis: &[f64], name: &str) -> Result<Ve
 /// `atome_kernel::interp::find_bracket_u64`.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if `x` is non-finite or `axis`/`keys` fail strictly-ascending invariants.
-pub fn find_bracket_f64(axis: &[f64], keys: &[u64], x: f64) -> Result<(usize, usize), SolverErr> {
+/// Returns `DataError::InvalidInput` if `x` is non-finite or `axis`/`keys` fail strictly-ascending invariants.
+pub fn find_bracket_f64(
+    axis: &[f64],
+    keys: &[u64],
+    x: f64,
+) -> Result<(usize, usize), DataError> {
     if !x.is_finite() {
-        return Err(SolverErr::InvalidInput(
+        return Err(DataError::InvalidInput(
             "interpolation query value is non-finite".to_string(),
         ));
     }
     if axis.len() < 2 || axis.len() != keys.len() || !is_strictly_ascending_u64(keys) {
-        return Err(SolverErr::InvalidInput(
+        return Err(DataError::InvalidInput(
             "invalid interpolation axis/key invariant".to_string(),
         ));
     }
     Ok(find_bracket_u64(keys, f64_order_key(x)))
 }
+
+// - structures section                                                               - //
 
 /// Flat GPU-ready CSR matrix (`row = dst g`, `col = src g'`) with `u32` indices and `f64` values.
 #[derive(Clone, Debug, PartialEq)]
@@ -104,27 +130,27 @@ impl CsrMatrixF64 {
     /// Validates CSR structure, index bounds, and value finiteness.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `indptr`/`indices` fail C3 invariants or values contain non-finite entries.
-    pub fn validate(&self, label: &str) -> Result<(), SolverErr> {
+    /// Returns `DataError::InvalidInput` if `indptr`/`indices` fail C3 invariants or values contain non-finite entries.
+    pub fn validate(&self, label: &str) -> Result<(), DataError> {
         let nr = u32_to_usize(self.n_rows);
         let nc = u32_to_usize(self.n_cols);
         if nr == usize::MAX {
-            return Err(SolverErr::InvalidInput(format!("{label}: n_rows overflow")));
+            return Err(DataError::InvalidInput(format!("{label}: n_rows overflow")));
         }
         if !validate_csr(nr, nc, &self.indptr, &self.indices) {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "{label}: invalid CSR indptr/indices structure"
             )));
         }
         if self.values.len() != self.indices.len() {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "{label}: CSR values length ({}) != indices length ({})",
                 self.values.len(),
                 self.indices.len()
             )));
         }
         if self.values.iter().any(|v| !v.is_finite()) {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "{label}: CSR contains non-finite value"
             )));
         }
@@ -137,6 +163,7 @@ impl CsrMatrixF64 {
     pub fn off_diag_column_sum(&self, src_g: usize) -> f64 {
         let mut sum = 0.0;
         let nr = u32_to_usize(self.n_rows);
+        // CSR stores rows (`dst`), so accumulating column `src_g` scans every non-diagonal row.
         for dst in 0..nr {
             if dst == src_g {
                 continue;
@@ -213,8 +240,8 @@ impl CsrMatrixF64 {
     /// Computes the exact algebraic CSR transpose `A^T` using Creusot-verified `C7` [`csr_transpose_u32_map`].
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if source validation or CSR transpose invariants fail.
-    pub fn transpose(&self) -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` if source validation or CSR transpose invariants fail.
+    pub fn transpose(&self) -> Result<Self, DataError> {
         self.validate("CsrMatrixF64::transpose source")?;
         let nr = u32_to_usize(self.n_rows);
         let nc = u32_to_usize(self.n_cols);
@@ -235,15 +262,18 @@ impl CsrMatrixF64 {
     /// Exports this CSR matrix into signed 32-bit `cuSPARSE` index arrays (`row_ptr`, `col_idx`).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if validation fails or any dimension/index exceeds `i32::MAX`.
-    pub fn to_cusparse_i32(&self) -> Result<CuSparseCsrI32, SolverErr> {
+    /// Returns [`DataError::InvalidInput`] if validation fails or any dimension/index exceeds `i32::MAX`.
+    pub fn to_cusparse_i32(&self) -> Result<CuSparseCsrI32, DataError> {
         self.validate("CsrMatrixF64::to_cusparse_i32")?;
-        let n_rows = i32::try_from(self.n_rows)
-            .map_err(|_| SolverErr::InvalidInput("CSR n_rows exceeds i32::MAX".to_string()))?;
-        let n_cols = i32::try_from(self.n_cols)
-            .map_err(|_| SolverErr::InvalidInput("CSR n_cols exceeds i32::MAX".to_string()))?;
-        let nnz = i32::try_from(self.values.len())
-            .map_err(|_| SolverErr::InvalidInput("CSR nnz exceeds i32::MAX".to_string()))?;
+        let n_rows = i32::try_from(self.n_rows).map_err(|_| {
+            DataError::InvalidInput("CSR n_rows exceeds i32::MAX".to_string())
+        })?;
+        let n_cols = i32::try_from(self.n_cols).map_err(|_| {
+            DataError::InvalidInput("CSR n_cols exceeds i32::MAX".to_string())
+        })?;
+        let nnz = i32::try_from(self.values.len()).map_err(|_| {
+            DataError::InvalidInput("CSR nnz exceeds i32::MAX".to_string())
+        })?;
         let row_ptr = u32_slice_to_i32(&self.indptr, "CSR row_ptr")?;
         let col_idx = u32_slice_to_i32(&self.indices, "CSR col_idx")?;
         Ok(CuSparseCsrI32 {
@@ -274,11 +304,13 @@ pub struct CuSparseCsrI32 {
     pub values: Vec<f64>,
 }
 
-fn u32_slice_to_i32(src: &[u32], label: &str) -> Result<Vec<i32>, SolverErr> {
+/// Checked narrowing conversion of a `u32` CSR/BSR index slice to `i32` for `cuSPARSE`.
+fn u32_slice_to_i32(src: &[u32], label: &str) -> Result<Vec<i32>, DataError> {
     let mut out = Vec::with_capacity(src.len());
     for &v in src {
-        let converted = i32::try_from(v)
-            .map_err(|_| SolverErr::InvalidInput(format!("{label}: index {v} exceeds i32::MAX")))?;
+        let converted = i32::try_from(v).map_err(|_| {
+            DataError::InvalidInput(format!("{label}: index {v} exceeds i32::MAX"))
+        })?;
         out.push(converted);
     }
     Ok(out)
@@ -314,28 +346,28 @@ impl Bsr2x2MatrixF64 {
     /// Validates structural symmetry, diagonal presence, sorted columns, and finite 2x2 blocks.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if BSR structure fails `C5` validation or blocks contain non-finite floats.
-    pub fn validate(&self, label: &str) -> Result<(), SolverErr> {
+    /// Returns `DataError::InvalidInput` if BSR structure fails `C5` validation or blocks contain non-finite floats.
+    pub fn validate(&self, label: &str) -> Result<(), DataError> {
         let nc = u32_to_usize(self.n_cells);
         if nc >= u32_to_usize(u32::MAX) {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "{label}: n_cells overflow"
             )));
         }
         if !validate_bsr_symmetric_with_diag(nc, &self.indptr, &self.indices) {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "{label}: invalid or asymmetric BSR sparsity pattern"
             )));
         }
         if self.blocks.len() != self.indices.len() {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "{label}: BSR blocks length ({}) != indices length ({})",
                 self.blocks.len(),
                 self.indices.len()
             )));
         }
         if self.blocks.iter().any(|b| b.iter().any(|v| !v.is_finite())) {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "{label}: BSR contains non-finite block entry"
             )));
         }
@@ -350,7 +382,12 @@ impl Bsr2x2MatrixF64 {
         let nc = u32_to_usize(self.n_cells);
         let (x_pairs, x_rem) = x.as_chunks::<2>();
         let (y_pairs, y_rem) = y.as_chunks_mut::<2>();
-        assert!(x_rem.is_empty() && y_rem.is_empty() && x_pairs.len() == nc && y_pairs.len() == nc);
+        assert!(
+            x_rem.is_empty()
+                && y_rem.is_empty()
+                && x_pairs.len() == nc
+                && y_pairs.len() == nc
+        );
         for (r, y_out) in y_pairs.iter_mut().enumerate() {
             let (start, end) = csr_row_range(&self.indptr, r);
             let cols = &self.indices[start..end];
@@ -391,10 +428,12 @@ impl Bsr2x2MatrixF64 {
             for k in start..end {
                 let c = u32_to_usize(self.indices[k]);
                 let a = self.blocks[k];
-                let Some(k2) = find_bsr_entry(&self.indptr, &self.indices, c, r_u32) else {
+                let Some(k2) = find_bsr_entry(&self.indptr, &self.indices, c, r_u32)
+                else {
                     return f64::INFINITY;
                 };
                 let b = self.blocks[k2];
+                // Block-matrix symmetry compares A_{ij} against (A_{ji})^T (swap off-diagonals).
                 max_diff = max_diff
                     .max((a[0] - b[0]).abs())
                     .max((a[1] - b[2]).abs())
@@ -409,8 +448,8 @@ impl Bsr2x2MatrixF64 {
     /// [`csr_transpose_u32_map`] and [`transpose_block2x2_f64`].
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if source validation or BSR transpose invariants fail.
-    pub fn transpose(&self) -> Result<Self, SolverErr> {
+    /// Returns `DataError::InvalidInput` if source validation or BSR transpose invariants fail.
+    pub fn transpose(&self) -> Result<Self, DataError> {
         self.validate("Bsr2x2MatrixF64::transpose source")?;
         let nc = u32_to_usize(self.n_cells);
         let (t_indptr, t_indices, perm) =
@@ -433,13 +472,15 @@ impl Bsr2x2MatrixF64 {
     /// flat `f64` values (`CUSPARSE_DIRECTION_ROW`, `blockDim = 2`).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if validation fails or any dimension/index exceeds `i32::MAX`.
-    pub fn to_cusparse_i32(&self) -> Result<CuSparseBsr2x2I32, SolverErr> {
+    /// Returns [`DataError::InvalidInput`] if validation fails or any dimension/index exceeds `i32::MAX`.
+    pub fn to_cusparse_i32(&self) -> Result<CuSparseBsr2x2I32, DataError> {
         self.validate("Bsr2x2MatrixF64::to_cusparse_i32")?;
-        let n_blocks = i32::try_from(self.n_cells)
-            .map_err(|_| SolverErr::InvalidInput("BSR n_blocks exceeds i32::MAX".to_string()))?;
-        let nnz_blocks = i32::try_from(self.blocks.len())
-            .map_err(|_| SolverErr::InvalidInput("BSR nnz_blocks exceeds i32::MAX".to_string()))?;
+        let n_blocks = i32::try_from(self.n_cells).map_err(|_| {
+            DataError::InvalidInput("BSR n_blocks exceeds i32::MAX".to_string())
+        })?;
+        let nnz_blocks = i32::try_from(self.blocks.len()).map_err(|_| {
+            DataError::InvalidInput("BSR nnz_blocks exceeds i32::MAX".to_string())
+        })?;
         let row_ptr = u32_slice_to_i32(&self.indptr, "BSR row_ptr")?;
         let col_idx = u32_slice_to_i32(&self.indices, "BSR col_idx")?;
         let mut values = Vec::with_capacity(self.blocks.len().saturating_mul(4));
@@ -459,14 +500,14 @@ impl Bsr2x2MatrixF64 {
     /// within-group preconditioning on throughput-oriented accelerators (e.g. Blackwell RTX).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if any entry is non-finite or overflows `f32::MAX`.
-    pub fn values_f32_flat(&self) -> Result<Vec<f32>, SolverErr> {
+    /// Returns [`DataError::InvalidInput`] if any entry is non-finite or overflows `f32::MAX`.
+    pub fn values_f32_flat(&self) -> Result<Vec<f32>, DataError> {
         let mut out = Vec::with_capacity(self.blocks.len().saturating_mul(4));
         let f32_lim = f64::from(f32::MAX);
         for b in &self.blocks {
             for &v in b {
                 if !v.is_finite() || v.abs() > f32_lim {
-                    return Err(SolverErr::InvalidInput(
+                    return Err(DataError::InvalidInput(
                         "BSR entry non-finite or overflows f32".to_string(),
                     ));
                 }
@@ -519,33 +560,33 @@ impl GpuBufferLayout {
     /// Constructs a validated single-core (`batch_size = 1`) buffer descriptor.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on zero dimensions or element-count overflow.
+    /// Returns [`DataError::InvalidInput`] on zero dimensions or element-count overflow.
     pub fn single_core(
         n_groups: usize,
         n_cells: usize,
         components_per_cell: usize,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, DataError> {
         Self::batched(n_groups, n_cells, components_per_cell, 1)
     }
 
     /// Constructs a validated batched (`1 <= batch_size <= 64`) buffer descriptor.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if any dimension is zero, `batch_size > 64`, or total
+    /// Returns [`DataError::InvalidInput`] if any dimension is zero, `batch_size > 64`, or total
     /// elements overflow `usize`.
     pub fn batched(
         n_groups: usize,
         n_cells: usize,
         components_per_cell: usize,
         batch_size: usize,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, DataError> {
         if n_groups == 0 || n_cells == 0 || components_per_cell == 0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "GpuBufferLayout dimensions must be > 0".to_string(),
             ));
         }
         if batch_size == 0 || batch_size > Self::MAX_BATCH_SIZE {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "GpuBufferLayout batch_size={batch_size} must lie in 1..={}",
                 Self::MAX_BATCH_SIZE
             )));
@@ -565,8 +606,8 @@ impl GpuBufferLayout {
     /// `usize` overflow).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if the layout is invalid or overflows `usize`.
-    pub fn total_elements(&self) -> Result<usize, SolverErr> {
+    /// Returns [`DataError::InvalidInput`] if the layout is invalid or overflows `usize`.
+    pub fn total_elements(&self) -> Result<usize, DataError> {
         atome_kernel::batch_layout::batch_total(
             self.n_groups,
             self.n_cells,
@@ -574,42 +615,46 @@ impl GpuBufferLayout {
             self.batch_size,
         )
         .ok_or_else(|| {
-            SolverErr::InvalidInput("GpuBufferLayout element count overflow".to_string())
+            DataError::InvalidInput("GpuBufferLayout element count overflow".to_string())
         })
     }
 
     /// Byte size required when storing one vector in strict FP64.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on byte-count overflow.
-    pub fn vram_bytes_f64(&self) -> Result<usize, SolverErr> {
+    /// Returns [`DataError::InvalidInput`] on byte-count overflow.
+    pub fn vram_bytes_f64(&self) -> Result<usize, DataError> {
         self.total_elements()?
             .checked_mul(std::mem::size_of::<f64>())
-            .ok_or_else(|| SolverErr::InvalidInput("GpuBufferLayout f64 byte overflow".to_string()))
+            .ok_or_else(|| {
+                DataError::InvalidInput("GpuBufferLayout f64 byte overflow".to_string())
+            })
     }
 
     /// Byte size required when storing one vector in FP32.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on byte-count overflow.
-    pub fn vram_bytes_f32(&self) -> Result<usize, SolverErr> {
+    /// Returns [`DataError::InvalidInput`] on byte-count overflow.
+    pub fn vram_bytes_f32(&self) -> Result<usize, DataError> {
         self.total_elements()?
             .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| SolverErr::InvalidInput("GpuBufferLayout f32 byte overflow".to_string()))
+            .ok_or_else(|| {
+                DataError::InvalidInput("GpuBufferLayout f32 byte overflow".to_string())
+            })
     }
 
     /// Linear offset for `(group, cell, comp, replica)` in `[group][cell][comp][replica]` order
     /// (`replica` stride `= 1` for warp-coalesced memory loads across replicas).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if any coordinate is out of bounds.
+    /// Returns [`DataError::InvalidInput`] if any coordinate is out of bounds.
     pub fn index(
         &self,
         group: usize,
         cell: usize,
         comp: usize,
         replica: usize,
-    ) -> Result<usize, SolverErr> {
+    ) -> Result<usize, DataError> {
         // Creusot `C21` `batch_offset`: the offset is exactly the mixed-radix formula and lies
         // strictly inside the buffer for every in-range coordinate (no overflow possible).
         atome_kernel::batch_layout::batch_offset(
@@ -622,14 +667,16 @@ impl GpuBufferLayout {
             comp,
             replica,
         )
-        .ok_or_else(|| SolverErr::InvalidInput("GpuBufferLayout index out of bounds".to_string()))
+        .ok_or_else(|| {
+            DataError::InvalidInput("GpuBufferLayout index out of bounds".to_string())
+        })
     }
 }
 
 /// Lightweight manifest metadata parsed from `manifest.json` plus normalized interpolation axes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
-    /// Contract schema version (`"1.0.0"` or `"1.5.0"`).
+    /// Contract schema version (`"1.0.0"`, `"1.5.0"`, or `"2.0.0"`).
     pub schema_version: String,
     /// Evaluated library tag (e.g., `"JEFF-3.3"`, `"SYNTH-2G"`).
     pub library_id: String,
@@ -801,15 +848,18 @@ impl DecayHeatMetadata {
     #[must_use]
     pub fn ans51_default_23() -> Self {
         let lambda_h_s_inv = vec![
-            2.2138e+1, 5.1587e-1, 1.9594e-1, 1.0314e-1, 3.3656e-2, 1.1681e-2, 3.5870e-3, 1.3930e-3,
-            6.2630e-4, 1.8906e-4, 5.4988e-5, 2.0958e-5, 1.0010e-5, 2.5438e-6, 6.6361e-7, 1.2290e-7,
-            2.7213e-8, 4.3714e-9, 7.5780e-10, 2.4786e-10, 2.2384e-13, 2.4600e-14, 1.5699e-14,
+            2.2138e+1, 5.1587e-1, 1.9594e-1, 1.0314e-1, 3.3656e-2, 1.1681e-2, 3.5870e-3,
+            1.3930e-3, 6.2630e-4, 1.8906e-4, 5.4988e-5, 2.0958e-5, 1.0010e-5, 2.5438e-6,
+            6.6361e-7, 1.2290e-7, 2.7213e-8, 4.3714e-9, 7.5780e-10, 2.4786e-10,
+            2.2384e-13, 2.4600e-14, 1.5699e-14,
         ];
         let alpha_ans = [
-            6.5057e-1, 5.1264e-1, 2.4384e-1, 1.3850e-1, 5.5440e-2, 2.2225e-2, 3.3088e-3, 9.3015e-4,
-            8.0943e-4, 1.9567e-4, 3.2535e-5, 7.5595e-6, 2.5232e-6, 4.9948e-7, 1.8531e-7, 2.6608e-8,
-            2.2398e-9, 8.1641e-12, 8.7797e-11, 2.5131e-14, 3.2176e-16, 4.5038e-17, 7.4791e-17,
+            6.5057e-1, 5.1264e-1, 2.4384e-1, 1.3850e-1, 5.5440e-2, 2.2225e-2, 3.3088e-3,
+            9.3015e-4, 8.0943e-4, 1.9567e-4, 3.2535e-5, 7.5595e-6, 2.5232e-6, 4.9948e-7,
+            1.8531e-7, 2.6608e-8, 2.2398e-9, 8.1641e-12, 8.7797e-11, 2.5131e-14,
+            3.2176e-16, 4.5038e-17, 7.4791e-17,
         ];
+        // Convert ANS-5.1 decay-power impulse coefficients to normalized energy weights (a_h / lambda_h).
         let raw_e: Vec<f64> = alpha_ans
             .iter()
             .zip(&lambda_h_s_inv)
@@ -855,10 +905,10 @@ impl NuclideCovariance {
     /// non-negative diagonal.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` naming the first violated condition.
-    pub fn validate(&self, n_groups: usize) -> Result<(), SolverErr> {
+    /// Returns `DataError::InvalidInput` naming the first violated condition.
+    pub fn validate(&self, n_groups: usize) -> Result<(), DataError> {
         let bad = |why: &str| {
-            Err(SolverErr::InvalidInput(format!(
+            Err(DataError::InvalidInput(format!(
                 "covariance of ZAI {}: {why}",
                 self.zai
             )))
@@ -897,7 +947,9 @@ impl NuclideCovariance {
                 return bad("negative variance");
             }
             for j in (i + 1)..n {
-                if (self.rel_cov[i * n + j] - self.rel_cov[j * n + i]).abs() > 1.0e-9 * scale {
+                if (self.rel_cov[i * n + j] - self.rel_cov[j * n + i]).abs()
+                    > 1.0e-9 * scale
+                {
                     return bad("matrix is not symmetric");
                 }
             }
@@ -934,7 +986,7 @@ impl NuclearDataBundle {
     /// Constructs a `NuclearDataBundle` after running full [`NuclearDataBundle::validate`].
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any structural, axis, or conservation invariant fails.
+    /// Returns `DataError::InvalidInput` if any structural, axis, or conservation invariant fails.
     pub fn try_new(
         manifest: Manifest,
         inv_velocity_s_per_cm: Vec<f64>,
@@ -942,7 +994,7 @@ impl NuclearDataBundle {
         decay_heat: DecayHeatMetadata,
         sph_factors: Option<Vec<f64>>,
         nuclides: Vec<NuclideData>,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, DataError> {
         Self::try_new_with_pin_recon(
             manifest,
             inv_velocity_s_per_cm,
@@ -958,7 +1010,7 @@ impl NuclearDataBundle {
     /// factors `/pin_recon/{region_id}/form_factors`, verified via Creusot `C16` prefix offsets.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any structural, axis, form-factor, or conservation
+    /// Returns `DataError::InvalidInput` if any structural, axis, form-factor, or conservation
     /// invariant fails.
     pub fn try_new_with_pin_recon(
         manifest: Manifest,
@@ -968,13 +1020,13 @@ impl NuclearDataBundle {
         sph_factors: Option<Vec<f64>>,
         pin_recon_by_region: Option<Vec<Option<Vec<f64>>>>,
         nuclides: Vec<NuclideData>,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, DataError> {
         let n_reg = manifest.region_ids.len();
         let (pin_recon_offsets, pin_recon_factors) = match pin_recon_by_region {
             None => (vec![0_u32; n_reg + 1], Vec::new()),
             Some(by_reg) => {
                 if by_reg.len() != n_reg {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(DataError::InvalidInput(format!(
                         "pin_recon_by_region len {} != region_ids len {n_reg}",
                         by_reg.len()
                     )));
@@ -992,8 +1044,9 @@ impl NuclearDataBundle {
                 let mut flat = Vec::with_capacity(total);
                 for (r_idx, opt) in by_reg.into_iter().enumerate() {
                     if let Some(ff) = opt {
-                        if ff.is_empty() || ff.iter().any(|&v| !v.is_finite() || v <= 0.0) {
-                            return Err(SolverErr::InvalidInput(format!(
+                        if ff.is_empty() || ff.iter().any(|&v| !v.is_finite() || v <= 0.0)
+                        {
+                            return Err(DataError::InvalidInput(format!(
                                 "pin_recon region {} empty or non-positive",
                                 manifest.region_ids[r_idx]
                             )));
@@ -1024,22 +1077,22 @@ impl NuclearDataBundle {
     /// belong to a nuclide of the bundle, once, and pass [`NuclideCovariance::validate`].
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if a covariance is invalid, duplicated or of an unknown
+    /// Returns `DataError::InvalidInput` if a covariance is invalid, duplicated or of an unknown
     /// nuclide.
     pub fn with_covariances(
         mut self,
         covariances: Vec<NuclideCovariance>,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, DataError> {
         let g = self.manifest.num_groups;
         for (i, c) in covariances.iter().enumerate() {
             if self.nuclide_by_zai(c.zai).is_none() {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "covariance of ZAI {} has no nuclide in the bundle",
                     c.zai
                 )));
             }
             if covariances[..i].iter().any(|d| d.zai == c.zai) {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "duplicate covariance of ZAI {}",
                     c.zai
                 )));
@@ -1060,17 +1113,18 @@ impl NuclearDataBundle {
     /// order), revalidated: the M8c replicas carry perturbed nuclide data.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if the nuclide list changes identity or order, or the
+    /// Returns `DataError::InvalidInput` if the nuclide list changes identity or order, or the
     /// copy fails [`NuclearDataBundle::validate`].
-    pub fn with_nuclides(&self, nuclides: Vec<NuclideData>) -> Result<Self, SolverErr> {
+    pub fn with_nuclides(&self, nuclides: Vec<NuclideData>) -> Result<Self, DataError> {
         if nuclides.len() != self.nuclides.len()
             || nuclides
                 .iter()
                 .zip(&self.nuclides)
                 .any(|(a, b)| a.zai != b.zai)
         {
-            return Err(SolverErr::InvalidInput(
-                "with_nuclides: the nuclides must keep their identity and order".to_string(),
+            return Err(DataError::InvalidInput(
+                "with_nuclides: the nuclides must keep their identity and order"
+                    .to_string(),
             ));
         }
         let mut bundle = self.clone();
@@ -1131,39 +1185,41 @@ impl NuclearDataBundle {
     /// validating region count, manifest `ZAI` alignment, and all nuclide invariants.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any region table count, ZAI order, or nuclide record
+    /// Returns `DataError::InvalidInput` if any region table count, ZAI order, or nuclide record
     /// violates bundle invariants.
     pub fn with_region_nuclides(
         mut self,
         region_nuclides: Vec<Option<Vec<NuclideData>>>,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, DataError> {
         let m = &self.manifest;
         let g = m.num_groups;
         let n_reg = m.region_ids.len();
         if region_nuclides.len() != n_reg {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "region_nuclides len {} != region_ids len {n_reg}",
                 region_nuclides.len()
             )));
         }
-        let idx_f = m
-            .rx_index("fission")
-            .ok_or_else(|| SolverErr::InvalidInput("missing 'fission' reaction".to_string()))?;
+        let idx_f = m.rx_index("fission").ok_or_else(|| {
+            DataError::InvalidInput("missing 'fission' reaction".to_string())
+        })?;
         let mut any = false;
         for (r_idx, reg_opt) in region_nuclides.iter().enumerate() {
             if let Some(reg_nucs) = reg_opt {
                 any = true;
                 if reg_nucs.len() != m.nuclide_zais.len() {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(DataError::InvalidInput(format!(
                         "region_nuclides '{}' count {} != {}",
                         m.region_ids[r_idx],
                         reg_nucs.len(),
                         m.nuclide_zais.len()
                     )));
                 }
-                for (k, (nuc, &expected_zai)) in reg_nucs.iter().zip(&m.nuclide_zais).enumerate() {
+                for (k, (nuc, &expected_zai)) in
+                    reg_nucs.iter().zip(&m.nuclide_zais).enumerate()
+                {
                     if nuc.zai != expected_zai {
-                        return Err(SolverErr::InvalidInput(format!(
+                        return Err(DataError::InvalidInput(format!(
                             "region_nuclides '{}' ZAI {} at {k} != {expected_zai}",
                             m.region_ids[r_idx], nuc.zai
                         )));
@@ -1202,10 +1258,10 @@ impl NuclearDataBundle {
     /// `O(log N_T)` bracket search in `sqrt(T)` using the pre-validated `sqrt_t_keys` invariant.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `sqrt_t` is non-finite.
-    pub fn bracket_sqrt_t(&self, sqrt_t: f64) -> Result<(usize, usize), SolverErr> {
+    /// Returns `DataError::InvalidInput` if `sqrt_t` is non-finite.
+    pub fn bracket_sqrt_t(&self, sqrt_t: f64) -> Result<(usize, usize), DataError> {
         if !sqrt_t.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "interpolation query sqrt(T) is non-finite".to_string(),
             ));
         }
@@ -1218,10 +1274,10 @@ impl NuclearDataBundle {
     /// `O(log N_s0)` bracket search in `ln(sigma0)` using the pre-validated `ln_sigma0_keys` invariant.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `ln_sigma0` is non-finite.
-    pub fn bracket_ln_sigma0(&self, ln_sigma0: f64) -> Result<(usize, usize), SolverErr> {
+    /// Returns `DataError::InvalidInput` if `ln_sigma0` is non-finite.
+    pub fn bracket_ln_sigma0(&self, ln_sigma0: f64) -> Result<(usize, usize), DataError> {
         if !ln_sigma0.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "interpolation query ln(sigma0) is non-finite".to_string(),
             ));
         }
@@ -1252,63 +1308,66 @@ impl NuclearDataBundle {
     /// yields, and NJOY GROUPR scattering diagonal closures.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any schema, ordering, positivity, or conservation check fails.
-    pub fn validate(&self) -> Result<(), SolverErr> {
+    /// Returns `DataError::InvalidInput` if any schema, ordering, positivity, or conservation check fails.
+    pub fn validate(&self) -> Result<(), DataError> {
         let (n_reg, g) = self.validate_manifest_axes_and_regions()?;
         self.validate_core_metadata(n_reg, g)?;
 
         let m = &self.manifest;
-        let idx_t = m
-            .rx_index("total")
-            .ok_or_else(|| SolverErr::InvalidInput("rx_names missing 'total'".to_string()))?;
-        let idx_a = m
-            .rx_index("absorption")
-            .ok_or_else(|| SolverErr::InvalidInput("rx_names missing 'absorption'".to_string()))?;
-        let idx_f = m
-            .rx_index("fission")
-            .ok_or_else(|| SolverErr::InvalidInput("rx_names missing 'fission'".to_string()))?;
-        let idx_n2n = m
-            .rx_index("n2n")
-            .ok_or_else(|| SolverErr::InvalidInput("rx_names missing 'n2n'".to_string()))?;
+        let idx_t = m.rx_index("total").ok_or_else(|| {
+            DataError::InvalidInput("rx_names missing 'total'".to_string())
+        })?;
+        let idx_a = m.rx_index("absorption").ok_or_else(|| {
+            DataError::InvalidInput("rx_names missing 'absorption'".to_string())
+        })?;
+        let idx_f = m.rx_index("fission").ok_or_else(|| {
+            DataError::InvalidInput("rx_names missing 'fission'".to_string())
+        })?;
+        let idx_n2n = m.rx_index("n2n").ok_or_else(|| {
+            DataError::InvalidInput("rx_names missing 'n2n'".to_string())
+        })?;
         let idx_n3n = m.rx_index("n3n");
 
         let mut seen_zais = std::collections::HashSet::with_capacity(self.nuclides.len());
         for (nuc_i, nuc) in self.nuclides.iter().enumerate() {
             if !is_valid_bundle_zai(nuc.zai) || nuc.zai != m.nuclide_zais[nuc_i] {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "invalid or mismatched nuclide ZAI {}",
                     nuc.zai
                 )));
             }
             if !seen_zais.insert(nuc.zai) {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "duplicate nuclide ZAI {}",
                     nuc.zai
                 )));
             }
             self.validate_nuclide_record(nuc, idx_f, g)?;
             self.validate_nuclide_branching_and_yields(nuc, g)?;
-            Self::validate_nuclide_groupr_closure(nuc, g, idx_t, idx_a, idx_n2n, idx_n3n)?;
+            Self::validate_nuclide_groupr_closure(
+                nuc, g, idx_t, idx_a, idx_n2n, idx_n3n,
+            )?;
         }
         Ok(())
     }
 
-    fn validate_manifest_axes_and_regions(&self) -> Result<(usize, usize), SolverErr> {
+    /// Checks schema version, strictly decreasing positive `energy_bounds_ev`, and unique path-safe `region_ids`.
+    fn validate_manifest_axes_and_regions(&self) -> Result<(usize, usize), DataError> {
         let m = &self.manifest;
         if !matches!(m.schema_version.as_str(), "1.0.0" | "1.5.0" | "2.0.0") {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "unsupported schema_version '{}'",
                 m.schema_version
             )));
         }
         let g = m.num_groups;
         if g == 0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "num_groups must be >= 1".to_string(),
             ));
         }
         if m.energy_bounds_ev.len() != g + 1 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "energy_bounds_ev length ({}) != num_groups + 1 ({})",
                 m.energy_bounds_ev.len(),
                 g + 1
@@ -1319,20 +1378,20 @@ impl NuclearDataBundle {
                 || !m.energy_bounds_ev[i + 1].is_finite()
                 || m.energy_bounds_ev[i] <= m.energy_bounds_ev[i + 1]
             {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "energy_bounds_ev not strictly decreasing at index {i}"
                 )));
             }
         }
         if m.energy_bounds_ev[g] <= 0.0 || !m.energy_bounds_ev[0].is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "energy_bounds_ev must be finite and strictly positive".to_string(),
             ));
         }
 
         let n_reg = m.region_ids.len();
         if n_reg == 0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "region_ids cannot be empty".to_string(),
             ));
         }
@@ -1345,12 +1404,12 @@ impl NuclearDataBundle {
                 || reg_id == "."
                 || reg_id.contains("..")
             {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "unsafe region_id '{reg_id}'"
                 )));
             }
             if !seen_regs.insert(reg_id.as_str()) {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "duplicate region_id '{reg_id}'"
                 )));
             }
@@ -1358,7 +1417,9 @@ impl NuclearDataBundle {
         Ok((n_reg, g))
     }
 
-    fn validate_core_metadata(&self, n_reg: usize, g: usize) -> Result<(), SolverErr> {
+    /// Validates `inv_velocity_s_per_cm`, escape XS, `ANS-5.1` decay heat, optional SPH and
+    /// pin form-factor offsets/means, total-order lookup keys, delayed constants, and nuclide count.
+    fn validate_core_metadata(&self, n_reg: usize, g: usize) -> Result<(), DataError> {
         let m = &self.manifest;
         if self.inv_velocity_s_per_cm.len() != n_reg * g
             || self
@@ -1366,7 +1427,7 @@ impl NuclearDataBundle {
                 .iter()
                 .any(|&v| v <= 0.0 || !v.is_finite())
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "invalid /metadata/inv_velocity_s_per_cm".to_string(),
             ));
         }
@@ -1391,7 +1452,7 @@ impl NuclearDataBundle {
                 .iter()
                 .any(|&v| !v.is_finite() || v < 0.0)
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "invalid /metadata/escape_xs shapes or bounds".to_string(),
             ));
         }
@@ -1411,14 +1472,14 @@ impl NuclearDataBundle {
             || !alpha_sum.is_finite()
             || (alpha_sum - 1.0).abs() > 1e-5
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "invalid /metadata/decay_heat_ans51".to_string(),
             ));
         }
         if let Some(ref sph) = self.sph_factors
             && (sph.len() != n_reg * g || sph.iter().any(|&v| !v.is_finite() || v <= 0.0))
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "invalid /macro_tables/*/sph_factors (length != N_reg*G or non-positive)"
                     .to_string(),
             ));
@@ -1427,7 +1488,7 @@ impl NuclearDataBundle {
             || self.pin_recon_offsets[0] != 0
             || u32_to_usize(self.pin_recon_offsets[n_reg]) != self.pin_recon_factors.len()
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "invalid Schema v1.5 pin_recon_offsets structure".to_string(),
             ));
         }
@@ -1435,14 +1496,14 @@ impl NuclearDataBundle {
             let s = u32_to_usize(self.pin_recon_offsets[r_idx]);
             let e = u32_to_usize(self.pin_recon_offsets[r_idx + 1]);
             if e < s {
-                return Err(SolverErr::InvalidInput(
+                return Err(DataError::InvalidInput(
                     "non-monotonic pin_recon_offsets".to_string(),
                 ));
             }
             if e > s {
                 let slice = &self.pin_recon_factors[s..e];
                 if slice.iter().any(|&v| !v.is_finite() || v <= 0.0) {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(DataError::InvalidInput(format!(
                         "pin_recon region {} contains non-positive or non-finite factor",
                         m.region_ids[r_idx]
                     )));
@@ -1450,7 +1511,7 @@ impl NuclearDataBundle {
                 let sum: f64 = slice.iter().sum();
                 let n_f = f64::from(usize_to_u32(slice.len())?);
                 if ((sum / n_f) - 1.0).abs() > 1.0e-9 {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(DataError::InvalidInput(format!(
                         "pin_recon region {} mean factor {:.12} != 1.0",
                         m.region_ids[r_idx],
                         sum / n_f
@@ -1466,7 +1527,7 @@ impl NuclearDataBundle {
                 .zip(&m.sqrt_t_keys)
                 .any(|(&v, &k)| k != f64_order_key(v))
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "invalid sqrt(T) grid/keys".to_string(),
             ));
         }
@@ -1478,7 +1539,7 @@ impl NuclearDataBundle {
                 .zip(&m.ln_sigma0_keys)
                 .any(|(&v, &k)| k != f64_order_key(v))
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "invalid ln(sigma0) grid/keys".to_string(),
             ));
         }
@@ -1488,29 +1549,35 @@ impl NuclearDataBundle {
                 .iter()
                 .any(|&v| !v.is_finite() || v <= 0.0)
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "delayed_lambda_s_inv length or domain mismatch".to_string(),
             ));
         }
         if self.nuclides.is_empty() {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "nuclides cannot be empty".to_string(),
             ));
         }
         if self.nuclides.len() != m.nuclide_zais.len() {
-            return Err(SolverErr::InvalidInput(
+            return Err(DataError::InvalidInput(
                 "nuclide count mismatch".to_string(),
             ));
         }
         Ok(())
     }
 
+    /// Validates one nuclide's scalars, `sigma_inf` `[N_rx * G]`, `f_factors` `[N_rx_ss * N_T * N_s0 * G]`,
+    /// Legendre CSR scattering matrices, physical `nu` bounds, `nu_fission` consistency, and normalized `chi`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "sequential per-nuclide schema validation slightly exceeds 120 lines after 80-col wrapping"
+    )]
     fn validate_nuclide_record(
         &self,
         nuc: &NuclideData,
         idx_f: usize,
         g: usize,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), DataError> {
         let m = &self.manifest;
         let n_rx = m.rx_names.len();
         let n_rx_ss = m.rx_ss_names.len();
@@ -1531,7 +1598,7 @@ impl NuclearDataBundle {
             || !nuc.kappa_capture_j.is_finite()
             || nuc.kappa_capture_j < 0.0
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "nuclide {} invalid scalar metadata",
                 nuc.zai
             )));
@@ -1539,7 +1606,7 @@ impl NuclearDataBundle {
         if nuc.sigma_inf.len() != n_rx * g
             || nuc.sigma_inf.iter().any(|&v| v < 0.0 || !v.is_finite())
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "nuclide {} invalid sigma_inf shape or values",
                 nuc.zai
             )));
@@ -1547,20 +1614,20 @@ impl NuclearDataBundle {
         if nuc.f_factors.len() != n_rx_ss * n_t * n_s0 * g
             || nuc.f_factors.iter().any(|&v| v <= 0.0 || !v.is_finite())
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "nuclide {} invalid f_factors shape or values",
                 nuc.zai
             )));
         }
         if nuc.scatter_l.len() != m.legendre_order_max + 1 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "nuclide {} scatter_l order count mismatch",
                 nuc.zai
             )));
         }
         for (l, mat) in nuc.scatter_l.iter().enumerate() {
             if u32_to_usize(mat.n_rows) != g || u32_to_usize(mat.n_cols) != g {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "nuclide {} scatter_l{l} dimensions != {g}x{g}",
                     nuc.zai
                 )));
@@ -1579,7 +1646,7 @@ impl NuclearDataBundle {
             || nuc.nu_prompt.iter().any(|&v| !v.is_finite() || v < 0.0)
             || nuc.nu_delayed.iter().any(|&v| !v.is_finite() || v < 0.0)
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "nuclide {} fission_spectra shape or domain mismatch",
                 nuc.zai
             )));
@@ -1588,14 +1655,14 @@ impl NuclearDataBundle {
         for grp in 0..g {
             let nu_p = nuc.nu_prompt[grp];
             if nu_p > 20.0 {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "nuclide {} g={grp} unphysical nu_prompt={nu_p} > 20",
                     nuc.zai
                 )));
             }
             let nu_d_sum: f64 = (0..i_del).map(|d| nuc.nu_delayed[d * g + grp]).sum();
             if nu_d_sum > 1.0 {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "nuclide {} g={grp} unphysical nu_delayed sum={nu_d_sum} > 1",
                     nuc.zai
                 )));
@@ -1606,7 +1673,7 @@ impl NuclearDataBundle {
                 let expected = (nu_p + nu_d_sum) * sig_f;
                 let tol = 1.0e-2 * nu_sig_f.max(expected) + 1.0e-9;
                 if (nu_sig_f - expected).abs() > tol {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(DataError::InvalidInput(format!(
                         "nuclide {} g={grp} nu_fission={nu_sig_f} disagrees with \
                          (nu_p+nu_d)*sig_f={expected}",
                         nuc.zai
@@ -1617,7 +1684,7 @@ impl NuclearDataBundle {
         if is_fissile {
             let chi_p_sum: f64 = nuc.chi_prompt.iter().sum();
             if (chi_p_sum - 1.0).abs() > 1e-10 {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "nuclide {} chi_prompt sum {chi_p_sum} != 1",
                     nuc.zai
                 )));
@@ -1625,7 +1692,7 @@ impl NuclearDataBundle {
             for d in 0..i_del {
                 let chi_d_sum: f64 = nuc.chi_delayed[d * g..(d + 1) * g].iter().sum();
                 if (chi_d_sum - 1.0).abs() > 1e-10 {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(DataError::InvalidInput(format!(
                         "nuclide {} chi_delayed[{d}] sum {chi_d_sum} != 1",
                         nuc.zai
                     )));
@@ -1635,11 +1702,13 @@ impl NuclearDataBundle {
         Ok(())
     }
 
+    /// Validates decay branching fractions (sum to `1.0`), transmutation isomeric ratios `[K_t * G]`,
+    /// supported `rx_id` codes, and fission product yields.
     fn validate_nuclide_branching_and_yields(
         &self,
         nuc: &NuclideData,
         g: usize,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), DataError> {
         let m = &self.manifest;
         let kd = nuc.decay_branching.mode_id.len();
         if nuc.decay_branching.target_zais.len() != kd
@@ -1656,7 +1725,7 @@ impl NuclearDataBundle {
                 .iter()
                 .any(|&b| b < 0.0 || !b.is_finite())
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "nuclide {} invalid decay_branching shape or entry",
                 nuc.zai
             )));
@@ -1664,7 +1733,7 @@ impl NuclearDataBundle {
         if nuc.decay_lambda_s_inv > 0.0 && kd > 0 {
             let total_br: f64 = nuc.decay_branching.branching_ratios.iter().sum();
             if (total_br - 1.0).abs() > 1e-10 {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "nuclide {} decay branching sum {total_br} != 1",
                     nuc.zai
                 )));
@@ -1685,7 +1754,7 @@ impl NuclearDataBundle {
                 .iter()
                 .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "nuclide {} invalid transmutation_branching shape or entry",
                 nuc.zai
             )));
@@ -1698,7 +1767,7 @@ impl NuclearDataBundle {
                         .is_none())
                 || (rx_id == 5 && m.rx_index("n3n").is_none())
             {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "nuclide {} unsupported or missing rx_names for transmutation rx_id {rx_id}",
                     nuc.zai
                 )));
@@ -1708,7 +1777,8 @@ impl NuclearDataBundle {
         Self::validate_nuclide_fission_yields(nuc)
     }
 
-    fn validate_nuclide_fission_yields(nuc: &NuclideData) -> Result<(), SolverErr> {
+    /// Validates neutron-induced `[N_E * K_y]` and spontaneous fission product yield tables.
+    fn validate_nuclide_fission_yields(nuc: &NuclideData) -> Result<(), DataError> {
         let fy = &nuc.fission_yields;
         let ne = fy.incident_energies_ev.len();
         let ky = fy.product_zais.len();
@@ -1730,7 +1800,7 @@ impl NuclearDataBundle {
                 .iter()
                 .any(|&pz| !is_valid_bundle_zai(pz))
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(DataError::InvalidInput(format!(
                 "nuclide {} invalid fission_yields shape or domain",
                 nuc.zai
             )));
@@ -1738,6 +1808,8 @@ impl NuclearDataBundle {
         Ok(())
     }
 
+    /// Enforces NJOY `GROUPR` `P0` scattering diagonal balance per source group:
+    /// `sig_s0(g -> g) = sig_t - sig_a + sig_n2n + 2 * sig_n3n - sum_{g' != g} sig_s0(g -> g')`.
     fn validate_nuclide_groupr_closure(
         nuc: &NuclideData,
         g: usize,
@@ -1745,7 +1817,7 @@ impl NuclearDataBundle {
         idx_a: usize,
         idx_n2n: usize,
         idx_n3n: Option<usize>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), DataError> {
         let s0 = &nuc.scatter_l[0];
         for src_g in 0..g {
             let sig_t = nuc.sigma_inf[idx_t * g + src_g];
@@ -1753,17 +1825,18 @@ impl NuclearDataBundle {
             let sig_n2n = nuc.sigma_inf[idx_n2n * g + src_g];
             let sig_n3n = idx_n3n.map_or(0.0, |i| nuc.sigma_inf[i * g + src_g]);
             let off_diag = s0.off_diag_column_sum(src_g);
+            // Particle balance counts (n,2n) as +1 and (n,3n) as +2 net scattered neutrons.
             let expected_diag = sig_t - sig_a + sig_n2n + 2.0 * sig_n3n - off_diag;
             let actual_diag = s0.diag_entry(src_g);
             if expected_diag < -1e-11 {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "nuclide {} group {src_g} negative implied elastic diagonal {expected_diag}",
                     nuc.zai
                 )));
             }
             let tol = 1e-9 * sig_t.abs().max(1.0);
             if (actual_diag - expected_diag).abs() > tol {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(DataError::InvalidInput(format!(
                     "nuclide {} group {src_g} scatter_l0 diagonal {actual_diag} != NJOY GROUPR closure {expected_diag}",
                     nuc.zai
                 )));
@@ -1916,25 +1989,32 @@ pub struct CoreBoundaryInputs {
     pub z_cr: Vec<f64>,
 }
 
+// - traits section                                                                   - //
+
 /// Pure, rollback-safe TH stepper: consumes `prev: &ThField` cleanly without mutating `t_n` state.
 pub trait ThermalHydraulicsModel: Send + Sync {
+    // required functions
     /// Solves the steady-state coupled thermal-hydraulic field for zonal power `power` and boundary conditions `bc`.
     ///
     /// # Errors
-    /// Returns `SolverErr` on invalid inputs, invalid thermal state, or non-convergence.
-    fn solve_steady(&self, power: &[f64], bc: &CoreBoundaryInputs) -> Result<ThField, SolverErr>;
+    /// Returns `DataError` on invalid inputs, invalid thermal state, or non-convergence.
+    fn solve_steady(
+        &self,
+        power: &[f64],
+        bc: &CoreBoundaryInputs,
+    ) -> Result<ThField, DataError>;
 
     /// Advances the thermal-hydraulic state implicitly from `prev` over time step `dt` `[s]`.
     ///
     /// # Errors
-    /// Returns `SolverErr` on invalid inputs, mismatched state dimensions, or solver failure.
+    /// Returns `DataError` on invalid inputs, mismatched state dimensions, or solver failure.
     fn step_implicit(
         &self,
         prev: &ThField,
         power: &[f64],
         bc: &CoreBoundaryInputs,
         dt: f64,
-    ) -> Result<ThField, SolverErr>;
+    ) -> Result<ThField, DataError>;
 }
 
 /// Diagnostic metrics returned by one transient solver macro-step (`ATOME-SPEC-02` Sec. 6.2).
@@ -2003,6 +2083,10 @@ impl EigenTol {
         }
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -2179,28 +2263,32 @@ mod tests {
         p.nucs[0].fission_yields.sf_product_zais = vec![541_350];
         p.nucs[0].fission_yields.sf_yields = vec![0.06];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_ok()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_ok()
         );
 
         // Unsafe region_id rejected
         let mut p = minimal_valid_bundle_parts();
         p.manifest.region_ids = vec!["../bad".to_string()];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
 
         // Dancoff out of [0, 1] rejected
         let mut p = minimal_valid_bundle_parts();
         p.esc.dancoff = vec![1.2];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
 
         // Non-positive decay_heat lambda rejected
         let mut p = minimal_valid_bundle_parts();
         p.dh.lambda_h_s_inv = vec![0.0];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
 
         // Duplicate ZAIs rejected
@@ -2208,14 +2296,16 @@ mod tests {
         p.manifest.nuclide_zais.push(110_230);
         p.nucs.push(p.nucs[0].clone());
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
 
         // Mismatched decay_branching lengths rejected
         let mut p = minimal_valid_bundle_parts();
         p.nucs[0].decay_branching.mode_id = vec![1];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
 
         // Invalid target ZAI in transmutation_branching rejected
@@ -2224,7 +2314,8 @@ mod tests {
         p.nucs[0].transmutation_branching.target_zais = vec![999_999_999];
         p.nucs[0].transmutation_branching.isomeric_ratios = vec![1.0];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
 
         // Unsupported transmutation rx_id (> 5) or missing optional rx_names rejected
@@ -2233,7 +2324,8 @@ mod tests {
         p.nucs[0].transmutation_branching.target_zais = vec![922_350];
         p.nucs[0].transmutation_branching.isomeric_ratios = vec![1.0];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
 
         let mut p = minimal_valid_bundle_parts();
@@ -2241,14 +2333,16 @@ mod tests {
         p.nucs[0].transmutation_branching.target_zais = vec![922_350];
         p.nucs[0].transmutation_branching.isomeric_ratios = vec![1.0];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
 
         // Mismatched sf_yields length rejected
         let mut p = minimal_valid_bundle_parts();
         p.nucs[0].fission_yields.sf_product_zais = vec![541_350];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
 
         // Unphysical nu_prompt > 20 (simulating old nu / sig_f GENDF bug) rejected
@@ -2257,7 +2351,8 @@ mod tests {
         p.nucs[0].chi_prompt = vec![1.0];
         p.nucs[0].chi_delayed = vec![1.0];
         assert!(
-            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs).is_err()
+            NuclearDataBundle::try_new(p.manifest, p.inv_vel, p.esc, p.dh, p.sph, p.nucs)
+                .is_err()
         );
     }
 
@@ -2332,7 +2427,8 @@ mod tests {
         .unwrap();
         assert!(!bundle.has_region_nuclides());
         assert!(
-            (bundle.nuclides_for_region(0)[0].sigma_inf[0] - base_nuc.sigma_inf[0]).abs() < 1e-12
+            (bundle.nuclides_for_region(0)[0].sigma_inf[0] - base_nuc.sigma_inf[0]).abs()
+                < 1e-12
         );
 
         let with_reg = bundle
@@ -2340,10 +2436,14 @@ mod tests {
             .unwrap();
         assert!(with_reg.has_region_nuclides());
         assert!(
-            (with_reg.nuclides_for_region(0)[0].sigma_inf[0] - reg0_nuc.sigma_inf[0]).abs() < 1e-12
+            (with_reg.nuclides_for_region(0)[0].sigma_inf[0] - reg0_nuc.sigma_inf[0])
+                .abs()
+                < 1e-12
         );
         assert!(
-            (with_reg.nuclides_for_region(1)[0].sigma_inf[0] - base_nuc.sigma_inf[0]).abs() < 1e-12
+            (with_reg.nuclides_for_region(1)[0].sigma_inf[0] - base_nuc.sigma_inf[0])
+                .abs()
+                < 1e-12
         );
 
         let mut bad_zai = base_nuc;
@@ -2351,7 +2451,7 @@ mod tests {
         let err = with_reg
             .with_region_nuclides(vec![Some(vec![bad_zai]), None])
             .unwrap_err();
-        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+        assert!(matches!(err, DataError::InvalidInput(_)), "got {err:?}");
     }
 }
 

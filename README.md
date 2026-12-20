@@ -57,7 +57,7 @@ The reports are Typst documents compiled into `export/` by `make docs` (CI also 
 | [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | Repository architecture, crate/module layout and layering boundaries |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Milestones `M0`–`M10`, proof obligations and test gates |
 | [`docs/REVIEW.md`](docs/REVIEW.md) | Implementation log: findings, fixes and measurements per milestone |
-| [`docs/M8C_DESIGN.md`](docs/M8C_DESIGN.md) | Design note of the `M8c` uncertainty engine |
+| [`docs/BEPU_DESIGN.md`](docs/BEPU_DESIGN.md) | Design note of the BEPU uncertainty engine |
 | [`docs/G4_RUN_PLAN.md`](docs/G4_RUN_PLAN.md) | Plan of the full-scale run on the 96 GB Blackwell GPU |
 | [`docs/references.yml`](docs/references.yml) | Bibliography (Hayagriva), DOIs checked against Crossref |
 
@@ -101,7 +101,7 @@ Step-by-step instructions are in [`docs/USAGE.md`](docs/USAGE.md). They cover:
 > - **CUDA (optional):** an NVIDIA GPU with a recent driver; kernels are compiled at run time with NVRTC for the detected architecture (`sm_75`–`sm_120`).
 
 ```zsh
-make help            # every root target (zero Python)
+make help            # every root target
 
 # Gates
 make check           # fmt-check, strict Clippy, Service A/B tests, Creusot replay
@@ -112,20 +112,20 @@ make verify          # Creusot replay (atome-kernel) + Kani bounded model checki
 # Simulations on the CPU (outputs in export/ unless OUT_DIR=... is given)
 make demos           # M2–M6 demos: fixed source, eigen + adjoint, depletion, coupled TH, transients, KGH feedback
 make spx-bench       # M7a: 919-assembly Superphénix start-up (Part I)
-make m7b-bench       # M7b: Trigonal-Z NEM, 1G/2G odCMFD, rod cusping
-make m8a-bench       # M8a: hot-assembly 546/186-subchannel zoom
-make m8c-bench PRECISION=fast    # M8c: S-curve, steady BEPU, CRW/ULOF transient BEPU
+make nem-cmfd-bench  # Trigonal-Z NEM, 1G/2G odCMFD, rod cusping
+make subchannel-bench # hot-assembly 546/186-subchannel zoom
+make bepu-bench PRECISION=fast   # S-curve, steady BEPU, CRW/ULOF transient BEPU
 
 # GPU (CUDA, --features cuda)
-make cuda-check      # isolated CUDA build, Clippy and unit tests
-make m8b-bench       # M8b: 33G resident odCMFD + batched CRAM-16 + full-core subchannel TH
-make m8c-bench-gpu   # M8c on the device (lockstep replica lanes)
+make cuda-check        # isolated CUDA build, Clippy and unit tests
+make gpu-kernels-bench # 33G resident odCMFD + batched CRAM-16 + full-core subchannel TH
+make bepu-bench-gpu    # BEPU on the device (lockstep replica lanes)
 ./scripts/colab auto --precision ultra --mode gpu   # everything the Mac cannot run, on Google Colab, in one archive
 ./scripts/colab cpu --mode jeff                     # JEFF-3.3 bundle with covariances (NJOY2016 + OpenMC), no GPU
 
 # Reports
 make report-assets PRECISION=extreme   # regenerate docs/results/ (CPU figures and CSVs)
-make m8c-replot      # redraw the M8c figures of every GPU slot from their CSVs
+make bepu-replot     # redraw the BEPU figures of every GPU slot from their CSVs
 make docs            # compile the five reports into export/
 
 # Profiling
@@ -147,10 +147,10 @@ The tools can also be called directly:
 - **`atome-cli`** (`cargo run --release -p atome-cli -- <command>`):
   - bundles: `inspect-bundle`, `verify-2g-kinf`;
   - demos: `viz-demo`, `solve-eigen-demo`, `deplete-demo`, `th-demo`, `transient-demo`, `kgh-bench`;
-  - validation: `spx-bench`, `oecd-sfr-bench`, `phenix-crw-bench`, `m7a-scorecard`, `m7b-bench`, `m8a-bench`;
-  - uncertainty: `uq-ensemble`, `m8c-bench`, `m8c-replot`;
+  - validation: `spx-bench`, `oecd-sfr-bench`, `phenix-crw-bench`, `spx-scorecard`, `nem-cmfd-bench`, `subchannel-bench`;
+  - uncertainty: `uq-ensemble`, `bepu-bench`, `bepu-replot`;
   - reports: `report-assets`;
-  - GPU, with `--features cuda`: `m8b-bench`, `cuda-verify-oracle`, `report-assets-gpu`, `profile-gpu`.
+  - GPU, with `--features cuda`: `gpu-kernels-bench`, `cuda-verify-oracle`, `report-assets-gpu`, `profile-gpu`.
 
 ---
 

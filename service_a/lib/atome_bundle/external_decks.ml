@@ -64,11 +64,11 @@ let add_purr_cards buf ~mat ~nt ~nsigz =
     - U-238 (RRR up to 20 keV): [fehi = 4000 eV], [sigpot = 11.2 b]
     - Pu-239 (RRR up to 2.5–4.5 keV): [fehi = 2000 eV], [sigpot = 10.3 b]
     - Pu-240 (RRR up to 5.7 keV): [fehi = 2000 eV], [sigpot = 10.6 b]
-    - U-235 (RRR up to 2.25 keV): [fehi = 2000 eV], [sigpot = 11.5 b]
-    All other nuclides (minor actinides with lower RRR ceilings, structural, coolant,
-    absorber) keep [iwt = 4]. Uses [ninwt = 0, jsigz = 1] so NJOY solves the exact 1D
-    slowing-down integral simultaneously for every [sigma0] knot with zero mixture
-    dependence, and [nflmax = 200000] so the fine mesh never truncates before [fehi]. *)
+    - U-235 (RRR up to 2.25 keV): [fehi = 2000 eV], [sigpot = 11.5 b] All other nuclides
+      (minor actinides with lower RRR ceilings, structural, coolant, absorber) keep
+      [iwt = 4]. Uses [ninwt = 0, jsigz = 1] so NJOY solves the exact 1D slowing-down
+      integral simultaneously for every [sigma0] knot with zero mixture dependence, and
+      [nflmax = 200000] so the fine mesh never truncates before [fehi]. *)
 let flux_calc_params_for_za za =
   match za with
   | 92238 -> Some (4000.0, 11.2)
@@ -175,9 +175,9 @@ let groupr_deck_buffer
 (** Emits a standards-compliant NJOY2016 input deck
     (`moder`/`reconr`/`broadr`/`purr`/`groupr`/`stop`) with ascending custom group bounds
     `ign=1` matching `energy_bounds_ev`. Uses `iwt=-4` (single-nuclide flux calculator,
-    Card 8a + Card 8c) for major resonant actinides (`U-235/238`, `Pu-239/240`) and `iwt=4`
-    (Maxwellian + 1/E + fission, Card 8c) for all other nuclides; repeats the Card 9
-    reaction list (`3/`, `6/`, `3 259`, plus `3 452`, `3 455`, `3 456`, `5 455 'delayed
+    Card 8a + Card 8c) for major resonant actinides (`U-235/238`, `Pu-239/240`) and
+    `iwt=4` (Maxwellian + 1/E + fission, Card 8c) for all other nuclides; repeats the Card
+    9 reaction list (`3/`, `6/`, `3 259`, plus `3 452`, `3 455`, `3 456`, `5 455 'delayed
     chi'/` for actinides with `za >= 90000`, terminated by `0/`) for each of the `ntemp`
     temperatures, and terminates Card 10 with `0/`. *)
 let emit_njoy2016_deck
@@ -344,8 +344,7 @@ let emit_njoy2016_errorr_deck
 
 (** Emits OpenMC XML inputs (`materials.xml`, `geometry.xml`, `settings.xml`,
     `tallies.xml`) for a Superphenix MOX + B4C CSD supercell ready for headless `openmc`
-    CLI execution (zero Python). Uses natural carbon (`C0`) to match OpenMC's JEFF-3.3
-    HDF5 library. *)
+    CLI execution. Uses natural carbon (`C0`) to match OpenMC's JEFF-3.3 HDF5 library. *)
 let emit_openmc_supercell_xml ~out_dir ~(energy_bounds_ev : float array) =
   try
     mkdir_p_dir out_dir;

@@ -1,38 +1,36 @@
+// SPDX-License-Identifier: MIT
+
 //! 1D conservative liquid-sodium axial enthalpy FVM, momentum pressure drop,
 //! and common-plenum flow-split closure (`ATOME-SPEC-01` Sec. 5.3 & `ATOME-SPEC-02` Sec. 5.2).
+//!
+//! Solves upward or reversed axial enthalpy via damped Newton–`TDMA` with optional Schur-complement
+//! Robin wall coupling, evaluates Cheng–Todreas friction + gravity + orifice + acceleration +
+//! transient inertia pressure drops via hoisted `ChannelDpCache`, and enforces equal-`Delta P`
+//! common-plenum flow splits with deterministic canonical reduction order.
 
-use atome_data::{JPerKg, Kelvin, KgPerS, Pascal, SolverErr};
+use crate::CoolantEos;
+use crate::ThError;
+use crate::eos::SodiumFinkLeibowitz;
+use crate::materials::BundleGeometry;
+use atome_data::{JPerKg, Kelvin, KgPerS, Pascal};
 use atome_kernel::cast::usize_to_f64;
-use atome_kernel::channel::{UpwindSource, check_boiling_alarm_f64, select_upwind_source};
+use atome_kernel::channel::{
+    UpwindSource, check_boiling_alarm_f64, select_upwind_source,
+};
 use atome_kernel::closures::{ct_coeffs_f64, ct_regime_bounds_f64, ct_turb_re_exp_f64};
 use atome_kernel::tdma::solve_tdma_f64;
 use rayon::prelude::*;
+
+// - constants section                                                                - //
 
 /// Minimum channel count for channel-parallel Rayon regions. Below it, fork-join latency and
 /// worker wake-ups cost more than the per-channel work (M6 transient fixture: 4 channels ran
 /// faster single-threaded; the 20-channel TH demo runs ~2.7x faster in parallel).
 pub(crate) const PAR_MIN_CHANNELS: usize = 8;
-
-/// Maps `f` over channels `0..n_ch` in canonical order, in parallel only when `n_ch` reaches
-/// [`PAR_MIN_CHANNELS`]. The collected results are identical either way.
-pub(crate) fn map_channels<T, F>(n_ch: usize, f: F) -> Vec<T>
-where
-    T: Send,
-    F: Fn(usize) -> T + Sync + Send,
-{
-    if n_ch >= PAR_MIN_CHANNELS {
-        (0..n_ch).into_par_iter().map(f).collect()
-    } else {
-        (0..n_ch).map(f).collect()
-    }
-}
-
-use crate::CoolantEos;
-use crate::eos::SodiumFinkLeibowitz;
-use crate::materials::BundleGeometry;
-
 /// Standard gravitational acceleration `[m/s^2]`.
 pub const GRAVITY_G0: f64 = 9.80665;
+
+// - structures section                                                               - //
 
 /// Hydraulic loss and boiling alarm configuration for one axial subassembly channel.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,19 +51,20 @@ pub struct ChannelHydraulics {
 }
 
 impl ChannelHydraulics {
+    // constructors
     /// Constructs channel hydraulics with validated uniform or zoned axial heights.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `dz_m`, `k_grid`, `k_orif_inlet`, or `boiling_margin_k` is invalid.
+    /// Returns `ThError::InvalidInput` if `dz_m`, `k_grid`, `k_orif_inlet`, or `boiling_margin_k` is invalid.
     pub fn try_new(
         bundle: BundleGeometry,
         dz_m: Vec<f64>,
         k_orif_inlet: f64,
         k_grid: Option<Vec<f64>>,
         boiling_margin_k: f64,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, ThError> {
         if dz_m.is_empty() || dz_m.iter().any(|&dz| !dz.is_finite() || dz <= 0.0) {
-            return Err(SolverErr::InvalidInput(
+            return Err(ThError::InvalidInput(
                 "channel dz_m must be non-empty with all finite values > 0".to_string(),
             ));
         }
@@ -73,7 +72,7 @@ impl ChannelHydraulics {
         let k_grid_vec = match k_grid {
             Some(kg) => {
                 if kg.len() != n_z || kg.iter().any(|&v| !v.is_finite() || v < 0.0) {
-                    return Err(SolverErr::InvalidInput(
+                    return Err(ThError::InvalidInput(
                         "k_grid length mismatch or negative/non-finite entry".to_string(),
                     ));
                 }
@@ -86,7 +85,7 @@ impl ChannelHydraulics {
             || !boiling_margin_k.is_finite()
             || boiling_margin_k < 0.0
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(ThError::InvalidInput(
                 "k_orif_inlet and boiling_margin_k must be finite and >= 0".to_string(),
             ));
         }
@@ -100,6 +99,7 @@ impl ChannelHydraulics {
         })
     }
 
+    // functions
     /// Number of axial fluid nodes `N_z`.
     #[must_use]
     pub fn n_axial(&self) -> usize {
@@ -128,6 +128,7 @@ pub struct ChannelEnergySolution {
     pub h_out_ch: f64,
 }
 
+/// Scratch buffers holding axial liquid-sodium properties evaluated from `h_cur` (`len = n_z`).
 struct ChannelThermoBuffers {
     temp: Vec<f64>,
     rho: Vec<f64>,
@@ -137,6 +138,8 @@ struct ChannelThermoBuffers {
 }
 
 impl ChannelThermoBuffers {
+    // constructors
+    /// Allocates zero-initialized property buffers for `n_z` axial cells.
     fn new(n_z: usize) -> Self {
         Self {
             temp: vec![0.0_f64; n_z],
@@ -148,12 +151,274 @@ impl ChannelThermoBuffers {
     }
 }
 
+/// Hoisted per-channel pressure-drop coefficients for fast repeated `Delta P(mdot)` and derivative evaluation.
+struct ChannelDpCache<'a> {
+    dz_m: &'a [f64],
+    rho_na: &'a [f64],
+    d_h_m: f64,
+    inv_2a2: f64,
+    re_bl: f64,
+    re_bt: f64,
+    c_fl: f64,
+    c_ft: f64,
+    inv_ln_re_ratio: f64,
+    turb_exp: f64,
+    grav_sum: f64,
+    quad_coeff: f64,
+    accel_coeff: f64,
+    inertia: Option<(f64, f64)>,
+    lam_fric_coeff: f64,
+    turb_fric_coeff: f64,
+    m_lam_max: f64,
+    m_turb_min: f64,
+    re_factor: Vec<f64>,
+    re_factor_pow: Vec<f64>,
+    lam_node: Vec<f64>,
+    turb_node: Vec<f64>,
+}
+
+impl<'a> ChannelDpCache<'a> {
+    // constructors
+    /// Precomputes axial gravity, orifice/grid, acceleration, inertia, and Cheng–Todreas regime bounds.
+    fn try_new(
+        hyd: &'a ChannelHydraulics,
+        eos: SodiumFinkLeibowitz,
+        mdot_prev_dt: Option<(f64, f64)>,
+        profiles: (&[f64], &'a [f64], &[f64]),
+        t_in_k: f64,
+        p_out_pa: f64,
+    ) -> Result<Self, ThError> {
+        let (t_na_k, rho_na, mu_na) = profiles;
+        let n_z = hyd.n_axial();
+        if t_na_k.len() != n_z || rho_na.len() != n_z || mu_na.len() != n_z {
+            return Err(ThError::InvalidInput(
+                "channel pressure profile lengths mismatch n_z".to_string(),
+            ));
+        }
+        if !p_out_pa.is_finite() || p_out_pa <= 0.0 || !t_in_k.is_finite() {
+            return Err(ThError::InvalidInput(
+                "invalid outlet pressure or inlet temperature".to_string(),
+            ));
+        }
+        let rho_in = eos.density(Kelvin::new(t_in_k), Pascal::new(p_out_pa))?;
+        let (re_bl, re_bt) = ct_regime_bounds_f64(hyd.bundle.p_over_d)?;
+        let (c_fl, c_ft) = ct_coeffs_f64(hyd.bundle.p_over_d, hyd.bundle.hw_over_d)?;
+        let (c_fl, c_ft) = (c_fl * hyd.friction_scale, c_ft * hyd.friction_scale);
+        let turb_exp = ct_turb_re_exp_f64();
+        let inv_ln_re_ratio = 1.0 / (re_bt / re_bl).ln();
+
+        let a_c = hyd.bundle.a_flow_m2;
+        let d_h_m = hyd.bundle.d_h_m;
+        let inv_2a2 = 0.5 / (a_c * a_c);
+
+        let mut grav_sum = 0.0_f64;
+        let mut grid_sum = 0.0_f64;
+        let mut dz_sum = 0.0_f64;
+        let mut lam_fric_coeff = 0.0_f64;
+        let mut turb_fric_coeff = 0.0_f64;
+        let mut m_lam_max = f64::INFINITY;
+        let mut m_turb_min = 0.0_f64;
+
+        let mut re_factor = Vec::with_capacity(n_z);
+        let mut re_factor_pow = Vec::with_capacity(n_z);
+        let mut lam_node = Vec::with_capacity(n_z);
+        let mut turb_node = Vec::with_capacity(n_z);
+
+        for j in 0..n_z {
+            let dz_j = hyd.dz_m[j];
+            let rho_j = rho_na[j];
+            let mu_j = mu_na[j];
+            if !rho_j.is_finite() || rho_j <= 0.0 || !mu_j.is_finite() || mu_j <= 0.0 {
+                return Err(ThError::InvalidInput(
+                    "channel rho_na and mu_na must be finite and > 0".to_string(),
+                ));
+            }
+            grav_sum += rho_j * GRAVITY_G0 * dz_j;
+            grid_sum += hyd.k_grid[j] / rho_j;
+            dz_sum += dz_j;
+
+            let rf = d_h_m / (a_c * mu_j);
+            let rf_pow = rf.powf(turb_exp);
+            let lam_j = (c_fl * mu_j * dz_j) / (2.0 * rho_j * a_c * d_h_m * d_h_m);
+            let turb_j = (c_ft * dz_j * inv_2a2) / (d_h_m * rho_j * rf_pow);
+            lam_fric_coeff += lam_j;
+            turb_fric_coeff += turb_j;
+            m_lam_max = m_lam_max.min(re_bl / rf);
+            m_turb_min = m_turb_min.max(re_bt / rf);
+
+            re_factor.push(rf);
+            re_factor_pow.push(rf_pow);
+            lam_node.push(lam_j);
+            turb_node.push(turb_j);
+        }
+
+        let quad_coeff = (grid_sum + hyd.k_orif_inlet / rho_in) * inv_2a2;
+        let accel_coeff = (1.0 / rho_na[n_z - 1] - 1.0 / rho_in) / (a_c * a_c);
+        let inertia = match mdot_prev_dt {
+            Some((m_old, dt_s)) => {
+                if !m_old.is_finite() || !dt_s.is_finite() || dt_s <= 0.0 {
+                    return Err(ThError::InvalidInput(
+                        "invalid previous flow rate or time step for channel inertia"
+                            .to_string(),
+                    ));
+                }
+                Some((dz_sum / (a_c * dt_s), m_old))
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            dz_m: &hyd.dz_m,
+            rho_na,
+            d_h_m,
+            inv_2a2,
+            re_bl,
+            re_bt,
+            c_fl,
+            c_ft,
+            inv_ln_re_ratio,
+            turb_exp,
+            grav_sum,
+            quad_coeff,
+            accel_coeff,
+            inertia,
+            lam_fric_coeff,
+            turb_fric_coeff,
+            m_lam_max,
+            m_turb_min,
+            re_factor,
+            re_factor_pow,
+            lam_node,
+            turb_node,
+        })
+    }
+
+    // functions
+    /// Evaluates total channel pressure drop `Delta P(m)` `[Pa]` using folded laminar/turbulent fast paths.
+    fn eval_dp(&self, m: f64) -> Result<f64, ThError> {
+        let m_abs = m.abs();
+        let inertia_dp = match self.inertia {
+            Some((slope, m_old)) => slope * (m - m_old),
+            None => 0.0,
+        };
+        let base = self.grav_sum
+            + inertia_dp
+            + self.quad_coeff * m * m_abs
+            + self.accel_coeff * m * m;
+        // Fast-path globally pure laminar or turbulent flow with pre-summed coefficients;
+        // fall back to per-node blending only inside the Cheng–Todreas transition band.
+        let fric = if m_abs <= self.m_lam_max {
+            self.lam_fric_coeff * m
+        } else if m_abs >= self.m_turb_min {
+            self.turb_fric_coeff * m * m_abs.powf(1.0 - self.turb_exp)
+        } else {
+            let m_pow_e = m_abs.powf(self.turb_exp);
+            let m_pow_1me = m_abs / m_pow_e;
+            let dyn_num = m * m_abs * self.inv_2a2;
+            let mut sum = 0.0_f64;
+            for j in 0..self.dz_m.len() {
+                let re_b = m_abs * self.re_factor[j];
+                if re_b <= self.re_bl {
+                    sum += self.lam_node[j] * m;
+                } else if re_b >= self.re_bt {
+                    sum += self.turb_node[j] * m * m_pow_1me;
+                } else {
+                    let psi_b = (re_b / self.re_bl).ln() * self.inv_ln_re_ratio;
+                    let f_lam = self.c_fl / re_b;
+                    let f_turb = self.c_ft / (m_pow_e * self.re_factor_pow[j]);
+                    let f_b = f_lam * (1.0 - psi_b).cbrt() + f_turb * psi_b.cbrt();
+                    sum += (f_b * self.dz_m[j] / self.d_h_m) * (dyn_num / self.rho_na[j]);
+                }
+            }
+            sum
+        };
+        let dp = base + fric;
+        if !dp.is_finite() {
+            return Err(ThError::NonConverged(
+                "channel pressure drop evaluated to non-finite value".to_string(),
+            ));
+        }
+        Ok(dp)
+    }
+
+    /// Evaluates `(Delta P(m), d(Delta P)/dm)` `[Pa, Pa*s/kg]`, using central differences inside the transition band.
+    fn eval_dp_and_deriv(&self, m: f64) -> Result<(f64, f64), ThError> {
+        let m_abs = m.abs();
+        let (inertia_dp, inertia_slope) = match self.inertia {
+            Some((slope, m_old)) => (slope * (m - m_old), slope),
+            None => (0.0, 0.0),
+        };
+        let dbase_dm =
+            inertia_slope + 2.0 * self.quad_coeff * m_abs + 2.0 * self.accel_coeff * m;
+        if m_abs <= self.m_lam_max {
+            let base = self.grav_sum
+                + inertia_dp
+                + self.quad_coeff * m * m_abs
+                + self.accel_coeff * m * m;
+            let dp = base + self.lam_fric_coeff * m;
+            if !dp.is_finite() {
+                return Err(ThError::NonConverged(
+                    "channel laminar pressure drop non-finite".to_string(),
+                ));
+            }
+            return Ok((dp, dbase_dm + self.lam_fric_coeff));
+        }
+        if m_abs >= self.m_turb_min {
+            let m_pow = m_abs.powf(1.0 - self.turb_exp);
+            let base = self.grav_sum
+                + inertia_dp
+                + self.quad_coeff * m * m_abs
+                + self.accel_coeff * m * m;
+            let dp = base + self.turb_fric_coeff * m * m_pow;
+            if !dp.is_finite() {
+                return Err(ThError::NonConverged(
+                    "channel turbulent pressure drop non-finite".to_string(),
+                ));
+            }
+            let dfric_dm = (2.0 - self.turb_exp) * self.turb_fric_coeff * m_pow;
+            return Ok((dp, dbase_dm + dfric_dm));
+        }
+        let dp = self.eval_dp(m)?;
+        let eps = 1.0e-6 * m_abs.max(1.0);
+        let ddp_dm = (self.eval_dp(m + eps)? - self.eval_dp(m - eps)?) / (2.0 * eps);
+        Ok((dp, ddp_dm))
+    }
+}
+
+// - enumerations section                                                             - //
+
+/// Flow-split mode across core subassembly channels (`ATOME-SPEC-02` Sec. 5.2).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlowSplitMode {
+    /// Solve common core plenum pressure drop `Delta P_core` so `sum_c mdot_c(Delta P_core) == mdot_core`.
+    CommonPlenum,
+    /// Fixed orifice-zone flow fractions summing to 1.0 (computes `Delta P_c` per channel without re-splitting).
+    PrescribedFractions(Vec<f64>),
+}
+
+// - functions section                                                                - //
+
+/// Maps `f` over channels `0..n_ch` in canonical order, in parallel only when `n_ch` reaches
+/// [`PAR_MIN_CHANNELS`]. The collected results are identical either way.
+pub(crate) fn map_channels<T, F>(n_ch: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync + Send,
+{
+    if n_ch >= PAR_MIN_CHANNELS {
+        (0..n_ch).into_par_iter().map(f).collect()
+    } else {
+        (0..n_ch).map(f).collect()
+    }
+}
+
+/// Evaluates `T`, `rho`, `k`, `mu`, and `c_p` at every axial cell from specific enthalpy `h_cur` `[J/kg]`.
 fn eval_channel_thermo_state(
     eos: SodiumFinkLeibowitz,
     p_ref: Pascal,
     h_cur: &[f64],
     st: &mut ChannelThermoBuffers,
-) -> Result<(), SolverErr> {
+) -> Result<(), ThError> {
     for (j, &h_j) in h_cur.iter().enumerate() {
         let t_k = eos.temp_from_hp(JPerKg::new(h_j), p_ref)?;
         st.temp[j] = t_k.get();
@@ -165,6 +430,7 @@ fn eval_channel_thermo_state(
     Ok(())
 }
 
+/// Validates slice lengths, finiteness, pressure sign, non-zero steady flow, and optional `transient_prev`.
 fn validate_channel_enthalpy_inputs(
     n_z: usize,
     mdot_kg_s: f64,
@@ -173,7 +439,7 @@ fn validate_channel_enthalpy_inputs(
     q_wall_w: &[f64],
     q_iwf_w: &[f64],
     transient_prev: Option<(&[f64], f64)>,
-) -> Result<(), SolverErr> {
+) -> Result<(), ThError> {
     if q_wall_w.len() != n_z
         || q_iwf_w.len() != n_z
         || q_wall_w.iter().any(|v| !v.is_finite())
@@ -184,7 +450,7 @@ fn validate_channel_enthalpy_inputs(
         || p_ref_pa <= 0.0
         || (transient_prev.is_none() && mdot_kg_s == 0.0)
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "invalid channel enthalpy inputs, zero steady mass flow, or profile mismatch"
                 .to_string(),
         ));
@@ -195,13 +461,15 @@ fn validate_channel_enthalpy_inputs(
             || !dt_s.is_finite()
             || dt_s <= 0.0)
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "invalid transient_prev h_prev or dt_s".to_string(),
         ));
     }
     Ok(())
 }
 
+/// Assembles the axial enthalpy FVM residual `rhs = -R` and tridiagonal Newton Jacobian `(a, b, c)`,
+/// returning `max_j |R_j|` `[W]`.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal Newton residual and tridiagonal Jacobian workspace helper"
@@ -258,7 +526,9 @@ fn assemble_channel_enthalpy_system(
             0.0
         };
         let (robin_res, robin_diag) = match robin_wall {
-            Some((t_ref, u_wall)) => (u_wall[j] * (t_cur[j] - t_ref[j]), u_wall[j] / cp_cur[j]),
+            Some((t_ref, u_wall)) => {
+                (u_wall[j] * (t_cur[j] - t_ref[j]), u_wall[j] / cp_cur[j])
+            }
             None => (0.0, 0.0),
         };
         // Residual of eq:na-fvm: R_j = storage + adv - cond_top + cond_bot - q_net + robin_res = 0.
@@ -296,8 +566,8 @@ fn assemble_channel_enthalpy_system(
 /// for reversed flow (`mdot_kg_s < 0`), fluid enters at `z = H_tot` with enthalpy from `t_in_k`.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` for mismatched lengths or out-of-range states, or
-/// `SolverErr::NonConverged` if the damped Newton enthalpy iteration fails to converge.
+/// Returns `ThError::InvalidInput` for mismatched lengths or out-of-range states, or
+/// `ThError::NonConverged` if the damped Newton enthalpy iteration fails to converge.
 #[allow(
     clippy::too_many_arguments,
     reason = "channel enthalpy solver requires geometry, EOS, flow rate, boundary enthalpy, wall/IWF fluxes, and optional transient state"
@@ -312,7 +582,7 @@ pub fn solve_channel_enthalpy(
     q_iwf_w: &[f64],
     transient_prev: Option<(&[f64], f64)>,
     tol_rel: f64,
-) -> Result<ChannelEnergySolution, SolverErr> {
+) -> Result<ChannelEnergySolution, ThError> {
     solve_channel_enthalpy_impl(
         hyd,
         *eos,
@@ -327,20 +597,26 @@ pub fn solve_channel_enthalpy(
     )
 }
 
-fn validate_robin_wall(n_z: usize, robin_wall: Option<(&[f64], &[f64])>) -> Result<(), SolverErr> {
+/// Validates optional Robin wall linearization `(t_ref, u_wall)` lengths, finiteness, and `u_wall >= 0`.
+fn validate_robin_wall(
+    n_z: usize,
+    robin_wall: Option<(&[f64], &[f64])>,
+) -> Result<(), ThError> {
     if let Some((t_ref, u_wall)) = robin_wall
         && (t_ref.len() != n_z
             || u_wall.len() != n_z
             || t_ref.iter().any(|v| !v.is_finite())
             || u_wall.iter().any(|v| !v.is_finite() || *v < 0.0))
     {
-        return Err(SolverErr::InvalidInput(
-            "invalid robin_wall slice lengths or negative/non-finite wall conductance".to_string(),
+        return Err(ThError::InvalidInput(
+            "invalid robin_wall slice lengths or negative/non-finite wall conductance"
+                .to_string(),
         ));
     }
     Ok(())
 }
 
+/// Internal enthalpy solver entry point adding Schur-complement Robin wall terms `(t_ref, u_wall)`.
 #[allow(
     clippy::too_many_arguments,
     reason = "coupled Schur-complement transient enthalpy solver requires Robin wall linearization slices"
@@ -356,7 +632,7 @@ pub(crate) fn solve_channel_enthalpy_robin(
     transient_prev: Option<(&[f64], f64)>,
     robin_wall: Option<(&[f64], &[f64])>,
     tol_rel: f64,
-) -> Result<ChannelEnergySolution, SolverErr> {
+) -> Result<ChannelEnergySolution, ThError> {
     solve_channel_enthalpy_impl(
         hyd,
         eos,
@@ -371,6 +647,7 @@ pub(crate) fn solve_channel_enthalpy_robin(
     )
 }
 
+/// Computes characteristic power scale `[W]` for Newton residual convergence and fills `q_net_w = q_wall - q_iwf`.
 fn compute_enthalpy_scale_w(
     hyd: &ChannelHydraulics,
     abs_mdot: f64,
@@ -393,13 +670,15 @@ fn compute_enthalpy_scale_w(
     if let Some((h_prev, dt_s)) = transient_prev {
         let rho_ref = 860.0_f64;
         for (&dz, &hp) in hyd.dz_m.iter().zip(h_prev) {
-            let storage_w = (rho_ref * hyd.bundle.a_flow_m2 * dz / dt_s) * hp.abs().max(1.0e5);
+            let storage_w =
+                (rho_ref * hyd.bundle.a_flow_m2 * dz / dt_s) * hp.abs().max(1.0e5);
             scale_w = scale_w.max(storage_w);
         }
     }
     scale_w
 }
 
+/// Damped Newton–`TDMA` axial enthalpy solver backing [`solve_channel_enthalpy`] and [`solve_channel_enthalpy_robin`].
 #[allow(
     clippy::too_many_arguments,
     reason = "internal channel enthalpy solver implementation with optional transient and Robin wall terms"
@@ -415,7 +694,7 @@ fn solve_channel_enthalpy_impl(
     transient_prev: Option<(&[f64], f64)>,
     robin_wall: Option<(&[f64], &[f64])>,
     tol_rel: f64,
-) -> Result<ChannelEnergySolution, SolverErr> {
+) -> Result<ChannelEnergySolution, ThError> {
     let n_z = hyd.n_axial();
     validate_channel_enthalpy_inputs(
         n_z,
@@ -488,7 +767,7 @@ fn solve_channel_enthalpy_impl(
         }
         if n_z == 1 {
             if b[0].abs() <= 1.0e-30 {
-                return Err(SolverErr::NonConverged(
+                return Err(ThError::NonConverged(
                     "1-node sodium channel Jacobian singular".to_string(),
                 ));
             }
@@ -521,7 +800,7 @@ fn solve_channel_enthalpy_impl(
     }
 
     if !converged {
-        return Err(SolverErr::NonConverged(
+        return Err(ThError::NonConverged(
             "sodium channel enthalpy Newton did not converge".to_string(),
         ));
     }
@@ -559,9 +838,13 @@ fn friction_dp_pa_with_coeffs(
     rho_kg_m3: f64,
     mu_pa_s: f64,
     dz_m: f64,
-) -> Result<f64, SolverErr> {
-    if !rho_kg_m3.is_finite() || rho_kg_m3 <= 0.0 || !mu_pa_s.is_finite() || mu_pa_s <= 0.0 {
-        return Err(SolverErr::InvalidInput(
+) -> Result<f64, ThError> {
+    if !rho_kg_m3.is_finite()
+        || rho_kg_m3 <= 0.0
+        || !mu_pa_s.is_finite()
+        || mu_pa_s <= 0.0
+    {
+        return Err(ThError::InvalidInput(
             "sodium density and viscosity must be finite and > 0".to_string(),
         ));
     }
@@ -580,239 +863,21 @@ fn friction_dp_pa_with_coeffs(
         f_lam * (1.0 - psi_b).cbrt() + f_turb * psi_b.cbrt()
     };
     if !f_b.is_finite() {
-        return Err(SolverErr::NonConverged(
+        return Err(ThError::NonConverged(
             "Cheng-Todreas friction factor non-finite".to_string(),
         ));
     }
-    let dyn_p =
-        mdot_kg_s * mdot_kg_s.abs() / (2.0 * rho_kg_m3 * bundle.a_flow_m2 * bundle.a_flow_m2);
+    let dyn_p = mdot_kg_s * mdot_kg_s.abs()
+        / (2.0 * rho_kg_m3 * bundle.a_flow_m2 * bundle.a_flow_m2);
     Ok((f_b * dz_m / bundle.d_h_m) * dyn_p)
-}
-
-struct ChannelDpCache<'a> {
-    dz_m: &'a [f64],
-    rho_na: &'a [f64],
-    d_h_m: f64,
-    inv_2a2: f64,
-    re_bl: f64,
-    re_bt: f64,
-    c_fl: f64,
-    c_ft: f64,
-    inv_ln_re_ratio: f64,
-    turb_exp: f64,
-    grav_sum: f64,
-    quad_coeff: f64,
-    accel_coeff: f64,
-    inertia: Option<(f64, f64)>,
-    lam_fric_coeff: f64,
-    turb_fric_coeff: f64,
-    m_lam_max: f64,
-    m_turb_min: f64,
-    re_factor: Vec<f64>,
-    re_factor_pow: Vec<f64>,
-    lam_node: Vec<f64>,
-    turb_node: Vec<f64>,
-}
-
-impl<'a> ChannelDpCache<'a> {
-    fn try_new(
-        hyd: &'a ChannelHydraulics,
-        eos: SodiumFinkLeibowitz,
-        mdot_prev_dt: Option<(f64, f64)>,
-        profiles: (&[f64], &'a [f64], &[f64]),
-        t_in_k: f64,
-        p_out_pa: f64,
-    ) -> Result<Self, SolverErr> {
-        let (t_na_k, rho_na, mu_na) = profiles;
-        let n_z = hyd.n_axial();
-        if t_na_k.len() != n_z || rho_na.len() != n_z || mu_na.len() != n_z {
-            return Err(SolverErr::InvalidInput(
-                "channel pressure profile lengths mismatch n_z".to_string(),
-            ));
-        }
-        if !p_out_pa.is_finite() || p_out_pa <= 0.0 || !t_in_k.is_finite() {
-            return Err(SolverErr::InvalidInput(
-                "invalid outlet pressure or inlet temperature".to_string(),
-            ));
-        }
-        let rho_in = eos.density(Kelvin::new(t_in_k), Pascal::new(p_out_pa))?;
-        let (re_bl, re_bt) = ct_regime_bounds_f64(hyd.bundle.p_over_d)?;
-        let (c_fl, c_ft) = ct_coeffs_f64(hyd.bundle.p_over_d, hyd.bundle.hw_over_d)?;
-        let (c_fl, c_ft) = (c_fl * hyd.friction_scale, c_ft * hyd.friction_scale);
-        let turb_exp = ct_turb_re_exp_f64();
-        let inv_ln_re_ratio = 1.0 / (re_bt / re_bl).ln();
-
-        let a_c = hyd.bundle.a_flow_m2;
-        let d_h_m = hyd.bundle.d_h_m;
-        let inv_2a2 = 0.5 / (a_c * a_c);
-
-        let mut grav_sum = 0.0_f64;
-        let mut grid_sum = 0.0_f64;
-        let mut dz_sum = 0.0_f64;
-        let mut lam_fric_coeff = 0.0_f64;
-        let mut turb_fric_coeff = 0.0_f64;
-        let mut m_lam_max = f64::INFINITY;
-        let mut m_turb_min = 0.0_f64;
-
-        let mut re_factor = Vec::with_capacity(n_z);
-        let mut re_factor_pow = Vec::with_capacity(n_z);
-        let mut lam_node = Vec::with_capacity(n_z);
-        let mut turb_node = Vec::with_capacity(n_z);
-
-        for j in 0..n_z {
-            let dz_j = hyd.dz_m[j];
-            let rho_j = rho_na[j];
-            let mu_j = mu_na[j];
-            if !rho_j.is_finite() || rho_j <= 0.0 || !mu_j.is_finite() || mu_j <= 0.0 {
-                return Err(SolverErr::InvalidInput(
-                    "channel rho_na and mu_na must be finite and > 0".to_string(),
-                ));
-            }
-            grav_sum += rho_j * GRAVITY_G0 * dz_j;
-            grid_sum += hyd.k_grid[j] / rho_j;
-            dz_sum += dz_j;
-
-            let rf = d_h_m / (a_c * mu_j);
-            let rf_pow = rf.powf(turb_exp);
-            let lam_j = (c_fl * mu_j * dz_j) / (2.0 * rho_j * a_c * d_h_m * d_h_m);
-            let turb_j = (c_ft * dz_j * inv_2a2) / (d_h_m * rho_j * rf_pow);
-            lam_fric_coeff += lam_j;
-            turb_fric_coeff += turb_j;
-            m_lam_max = m_lam_max.min(re_bl / rf);
-            m_turb_min = m_turb_min.max(re_bt / rf);
-
-            re_factor.push(rf);
-            re_factor_pow.push(rf_pow);
-            lam_node.push(lam_j);
-            turb_node.push(turb_j);
-        }
-
-        let quad_coeff = (grid_sum + hyd.k_orif_inlet / rho_in) * inv_2a2;
-        let accel_coeff = (1.0 / rho_na[n_z - 1] - 1.0 / rho_in) / (a_c * a_c);
-        let inertia = match mdot_prev_dt {
-            Some((m_old, dt_s)) => {
-                if !m_old.is_finite() || !dt_s.is_finite() || dt_s <= 0.0 {
-                    return Err(SolverErr::InvalidInput(
-                        "invalid previous flow rate or time step for channel inertia".to_string(),
-                    ));
-                }
-                Some((dz_sum / (a_c * dt_s), m_old))
-            }
-            None => None,
-        };
-
-        Ok(Self {
-            dz_m: &hyd.dz_m,
-            rho_na,
-            d_h_m,
-            inv_2a2,
-            re_bl,
-            re_bt,
-            c_fl,
-            c_ft,
-            inv_ln_re_ratio,
-            turb_exp,
-            grav_sum,
-            quad_coeff,
-            accel_coeff,
-            inertia,
-            lam_fric_coeff,
-            turb_fric_coeff,
-            m_lam_max,
-            m_turb_min,
-            re_factor,
-            re_factor_pow,
-            lam_node,
-            turb_node,
-        })
-    }
-
-    fn eval_dp(&self, m: f64) -> Result<f64, SolverErr> {
-        let m_abs = m.abs();
-        let inertia_dp = match self.inertia {
-            Some((slope, m_old)) => slope * (m - m_old),
-            None => 0.0,
-        };
-        let base =
-            self.grav_sum + inertia_dp + self.quad_coeff * m * m_abs + self.accel_coeff * m * m;
-        let fric = if m_abs <= self.m_lam_max {
-            self.lam_fric_coeff * m
-        } else if m_abs >= self.m_turb_min {
-            self.turb_fric_coeff * m * m_abs.powf(1.0 - self.turb_exp)
-        } else {
-            let m_pow_e = m_abs.powf(self.turb_exp);
-            let m_pow_1me = m_abs / m_pow_e;
-            let dyn_num = m * m_abs * self.inv_2a2;
-            let mut sum = 0.0_f64;
-            for j in 0..self.dz_m.len() {
-                let re_b = m_abs * self.re_factor[j];
-                if re_b <= self.re_bl {
-                    sum += self.lam_node[j] * m;
-                } else if re_b >= self.re_bt {
-                    sum += self.turb_node[j] * m * m_pow_1me;
-                } else {
-                    let psi_b = (re_b / self.re_bl).ln() * self.inv_ln_re_ratio;
-                    let f_lam = self.c_fl / re_b;
-                    let f_turb = self.c_ft / (m_pow_e * self.re_factor_pow[j]);
-                    let f_b = f_lam * (1.0 - psi_b).cbrt() + f_turb * psi_b.cbrt();
-                    sum += (f_b * self.dz_m[j] / self.d_h_m) * (dyn_num / self.rho_na[j]);
-                }
-            }
-            sum
-        };
-        let dp = base + fric;
-        if !dp.is_finite() {
-            return Err(SolverErr::NonConverged(
-                "channel pressure drop evaluated to non-finite value".to_string(),
-            ));
-        }
-        Ok(dp)
-    }
-
-    fn eval_dp_and_deriv(&self, m: f64) -> Result<(f64, f64), SolverErr> {
-        let m_abs = m.abs();
-        let (inertia_dp, inertia_slope) = match self.inertia {
-            Some((slope, m_old)) => (slope * (m - m_old), slope),
-            None => (0.0, 0.0),
-        };
-        let dbase_dm = inertia_slope + 2.0 * self.quad_coeff * m_abs + 2.0 * self.accel_coeff * m;
-        if m_abs <= self.m_lam_max {
-            let base =
-                self.grav_sum + inertia_dp + self.quad_coeff * m * m_abs + self.accel_coeff * m * m;
-            let dp = base + self.lam_fric_coeff * m;
-            if !dp.is_finite() {
-                return Err(SolverErr::NonConverged(
-                    "channel laminar pressure drop non-finite".to_string(),
-                ));
-            }
-            return Ok((dp, dbase_dm + self.lam_fric_coeff));
-        }
-        if m_abs >= self.m_turb_min {
-            let m_pow = m_abs.powf(1.0 - self.turb_exp);
-            let base =
-                self.grav_sum + inertia_dp + self.quad_coeff * m * m_abs + self.accel_coeff * m * m;
-            let dp = base + self.turb_fric_coeff * m * m_pow;
-            if !dp.is_finite() {
-                return Err(SolverErr::NonConverged(
-                    "channel turbulent pressure drop non-finite".to_string(),
-                ));
-            }
-            let dfric_dm = (2.0 - self.turb_exp) * self.turb_fric_coeff * m_pow;
-            return Ok((dp, dbase_dm + dfric_dm));
-        }
-        let dp = self.eval_dp(m)?;
-        let eps = 1.0e-6 * m_abs.max(1.0);
-        let ddp_dm = (self.eval_dp(m + eps)? - self.eval_dp(m - eps)?) / (2.0 * eps);
-        Ok((dp, ddp_dm))
-    }
 }
 
 /// Computes 1D axial pressure drop `Delta P_c(mdot_c)` (`ATOME-SPEC-02` Eq. 5.4), node pressures
 /// `P_j` downward from `p_out_pa`, and validates boiling margin at every axial node.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` for mismatched lengths or non-physical pressure/temperature,
-/// or `SolverErr::BoilingAlarm` when `check_boiling` is enabled and subcooling drops below margin.
+/// Returns `ThError::InvalidInput` for mismatched lengths or non-physical pressure/temperature,
+/// or `ThError::BoilingAlarm` when `check_boiling` is enabled and subcooling drops below margin.
 #[allow(
     clippy::too_many_arguments,
     reason = "pressure-drop closure requires channel hydraulics, EOS, flow history, state profiles, and outlet BC"
@@ -828,15 +893,15 @@ pub fn channel_pressure_and_boiling(
     t_in_k: f64,
     p_out_pa: f64,
     check_boiling: bool,
-) -> Result<(f64, Vec<f64>, Vec<Kelvin>), SolverErr> {
+) -> Result<(f64, Vec<f64>, Vec<Kelvin>), ThError> {
     let n_z = hyd.n_axial();
     if t_na_k.len() != n_z || rho_na.len() != n_z || mu_na.len() != n_z {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "channel pressure profile lengths mismatch n_z".to_string(),
         ));
     }
     if !p_out_pa.is_finite() || p_out_pa <= 0.0 || !t_in_k.is_finite() {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "invalid outlet pressure or inlet temperature".to_string(),
         ));
     }
@@ -851,7 +916,9 @@ pub fn channel_pressure_and_boiling(
     let mut seg_dp = vec![0.0_f64; n_z];
     for j in 0..n_z {
         let inertia = match mdot_prev_dt {
-            Some((mdot_old, dt_s)) => (hyd.dz_m[j] / a_c) * ((mdot_kg_s - mdot_old) / dt_s),
+            Some((mdot_old, dt_s)) => {
+                (hyd.dz_m[j] / a_c) * ((mdot_kg_s - mdot_old) / dt_s)
+            }
             None => 0.0,
         };
         let grav = rho_na[j] * GRAVITY_G0 * hyd.dz_m[j];
@@ -867,12 +934,14 @@ pub fn channel_pressure_and_boiling(
             mu_na[j],
             hyd.dz_m[j],
         )?;
-        let grid = hyd.k_grid[j] * (mdot_kg_s * mdot_kg_s.abs() / (2.0 * rho_na[j] * a_c * a_c));
+        let grid =
+            hyd.k_grid[j] * (mdot_kg_s * mdot_kg_s.abs() / (2.0 * rho_na[j] * a_c * a_c));
         seg_dp[j] = inertia + grav + fric + grid;
     }
 
     // Inlet orifice applies ONCE outside axial sum (`ATOME-SPEC-02` Eq. 5.4).
-    let orif_dp = hyd.k_orif_inlet * (mdot_kg_s * mdot_kg_s.abs() / (2.0 * rho_in * a_c * a_c));
+    let orif_dp =
+        hyd.k_orif_inlet * (mdot_kg_s * mdot_kg_s.abs() / (2.0 * rho_in * a_c * a_c));
     let rho_out = rho_na[n_z - 1];
     let accel_dp = (mdot_kg_s * mdot_kg_s / (a_c * a_c)) * (1.0 / rho_out - 1.0 / rho_in);
 
@@ -884,7 +953,7 @@ pub fn channel_pressure_and_boiling(
     for j in (0..n_z).rev() {
         let p_j = p_above + 0.5 * seg_dp[j];
         if !p_j.is_finite() || p_j <= 0.0 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(ThError::InvalidInput(format!(
                 "non-positive local sodium pressure {p_j} Pa at node {j}"
             )));
         }
@@ -909,26 +978,22 @@ pub fn channel_pressure_and_boiling(
     Ok((dp_total, p_nodes, margins))
 }
 
-/// Flow-split mode across core subassembly channels (`ATOME-SPEC-02` Sec. 5.2).
-#[derive(Clone, Debug, PartialEq)]
-pub enum FlowSplitMode {
-    /// Solve common core plenum pressure drop `Delta P_core` so `sum_c mdot_c(Delta P_core) == mdot_core`.
-    CommonPlenum,
-    /// Fixed orifice-zone flow fractions summing to 1.0 (computes `Delta P_c` per channel without re-splitting).
-    PrescribedFractions(Vec<f64>),
-}
-
+/// Inverts `Delta P(m) == dp_target` for one channel, returning `(mdot, d(mdot)/d(Delta P))`.
+/// Uses damped Newton with a monotonic bracketed bisection fallback.
 fn solve_channel_mdot_for_dp_cached(
     cache: &ChannelDpCache<'_>,
     dp_target: f64,
     mdot_init: f64,
-) -> Result<(f64, f64), SolverErr> {
+) -> Result<(f64, f64), ThError> {
     let mut m = mdot_init;
     for _ in 0..48 {
         let (dp, ddp_dm) = cache.eval_dp_and_deriv(m)?;
         let f = dp - dp_target;
         let scale = m.abs().max(1.0);
-        if f.abs() <= 1.0e-13 * dp_target.abs().max(1.0) && ddp_dm.is_finite() && ddp_dm > 1.0e-12 {
+        if f.abs() <= 1.0e-13 * dp_target.abs().max(1.0)
+            && ddp_dm.is_finite()
+            && ddp_dm > 1.0e-12
+        {
             return Ok((m, 1.0 / ddp_dm));
         }
         if !ddp_dm.is_finite() || ddp_dm <= 1.0e-12 {
@@ -947,7 +1012,7 @@ fn solve_channel_mdot_for_dp_cached(
     let mut hi = 20.0 * mdot_init.abs().max(50.0);
     let mut f_lo = cache.eval_dp(lo)? - dp_target;
     if f_lo > 0.0 || (cache.eval_dp(hi)? - dp_target) < 0.0 {
-        return Err(SolverErr::NonConverged(
+        return Err(ThError::NonConverged(
             "unable to bracket channel mdot(Delta P_core)".to_string(),
         ));
     }
@@ -972,6 +1037,7 @@ fn solve_channel_mdot_for_dp_cached(
     Ok((mid, 1.0 / slope.max(1.0e-12)))
 }
 
+/// Applies fixed orifice-zone flow fractions summing to `1.0` and returns `(max_dp, mdots)`.
 #[allow(
     clippy::too_many_arguments,
     reason = "prescribed orifice-zone flow-split helper"
@@ -987,16 +1053,16 @@ fn solve_prescribed_flow_split(
     rho_na_profiles: &[&[f64]],
     mu_na_profiles: &[&[f64]],
     mdot_prev_dt: Option<(&[KgPerS], f64)>,
-) -> Result<(Pascal, Vec<KgPerS>), SolverErr> {
+) -> Result<(Pascal, Vec<KgPerS>), ThError> {
     let n_ch = channels.len();
     if fracs.len() != n_ch || fracs.iter().any(|&f| !f.is_finite() || f < 0.0) {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "PrescribedFractions invalid length or negative entry".to_string(),
         ));
     }
     let sum_f: f64 = fracs.iter().sum();
     if (sum_f - 1.0).abs() > 1.0e-9 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(ThError::InvalidInput(format!(
             "PrescribedFractions sum {sum_f} != 1.0"
         )));
     }
@@ -1020,6 +1086,7 @@ fn solve_prescribed_flow_split(
     Ok((Pascal::new(max_dp), mdot_out))
 }
 
+/// Finds the common plenum `Delta P_core` `[Pa]` satisfying `sum_c mdot_c(Delta P_core) == mdot_tot` via Newton.
 #[allow(
     clippy::too_many_arguments,
     reason = "common-plenum pressure-drop equilibrium Newton helper"
@@ -1035,7 +1102,7 @@ fn solve_common_plenum_flow_split(
     mu_na_profiles: &[&[f64]],
     mdot_guess: &[f64],
     mdot_prev_dt: Option<(&[KgPerS], f64)>,
-) -> Result<(Pascal, Vec<KgPerS>), SolverErr> {
+) -> Result<(Pascal, Vec<KgPerS>), ThError> {
     let n_ch = channels.len();
     let caches: Vec<ChannelDpCache<'_>> = (0..n_ch)
         .map(|c| {
@@ -1071,8 +1138,8 @@ fn solve_common_plenum_flow_split(
     }
 
     let eval_core_sum_and_deriv =
-        |dp: f64, last_m: &[f64]| -> Result<(f64, f64, Vec<f64>), SolverErr> {
-            let results: Vec<Result<(f64, f64), SolverErr>> = map_channels(n_ch, |c| {
+        |dp: f64, last_m: &[f64]| -> Result<(f64, f64, Vec<f64>), ThError> {
+            let results: Vec<Result<(f64, f64), ThError>> = map_channels(n_ch, |c| {
                 solve_channel_mdot_for_dp_cached(&caches[c], dp, last_m[c])
             });
             let mut m_vec = Vec::with_capacity(n_ch);
@@ -1099,7 +1166,7 @@ fn solve_common_plenum_flow_split(
             ));
         }
         if !df.is_finite() || df <= 1.0e-12 {
-            return Err(SolverErr::NonConverged(
+            return Err(ThError::NonConverged(
                 "non-monotonic core plenum flow-split Jacobian".to_string(),
             ));
         }
@@ -1114,11 +1181,12 @@ fn solve_common_plenum_flow_split(
         }
     }
 
-    Err(SolverErr::NonConverged(
+    Err(ThError::NonConverged(
         "common-plenum flow-split Newton exceeded max iterations".to_string(),
     ))
 }
 
+/// Reference-slice entry point for [`solve_core_flow_split`] avoiding [`ChannelHydraulics`] clones.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal slice-of-references flow-split entry point avoiding ChannelHydraulics clones"
@@ -1135,7 +1203,7 @@ pub(crate) fn solve_core_flow_split_refs(
     mu_na_profiles: &[&[f64]],
     mdot_guess: &[f64],
     mdot_prev_dt: Option<(&[KgPerS], f64)>,
-) -> Result<(Pascal, Vec<KgPerS>), SolverErr> {
+) -> Result<(Pascal, Vec<KgPerS>), ThError> {
     let n_ch = channels.len();
     if n_ch == 0
         || t_in.len() != n_ch
@@ -1144,13 +1212,13 @@ pub(crate) fn solve_core_flow_split_refs(
         || mu_na_profiles.len() != n_ch
         || mdot_guess.len() != n_ch
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "flow-split array lengths mismatch channel count".to_string(),
         ));
     }
     let mdot_tot = mdot_core.get();
     if !mdot_tot.is_finite() {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "mdot_core must be finite".to_string(),
         ));
     }
@@ -1187,8 +1255,8 @@ pub(crate) fn solve_core_flow_split_refs(
 /// using deterministic canonical reduction `c = 0..n_channels`.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` for mismatched lengths or invalid prescribed fractions, or
-/// `SolverErr::NonConverged` if common-plenum Newton iteration fails to converge.
+/// Returns `ThError::InvalidInput` for mismatched lengths or invalid prescribed fractions, or
+/// `ThError::NonConverged` if common-plenum Newton iteration fails to converge.
 #[allow(
     clippy::too_many_arguments,
     reason = "multi-channel plenum flow-split requires channel list, mode, EOS, boundary conditions, and fluid profiles"
@@ -1205,7 +1273,7 @@ pub fn solve_core_flow_split(
     mu_na_profiles: &[&[f64]],
     mdot_guess: &[f64],
     mdot_prev_dt: Option<(&[KgPerS], f64)>,
-) -> Result<(Pascal, Vec<KgPerS>), SolverErr> {
+) -> Result<(Pascal, Vec<KgPerS>), ThError> {
     let ch_refs: Vec<&ChannelHydraulics> = channels.iter().collect();
     solve_core_flow_split_refs(
         &ch_refs,
@@ -1222,6 +1290,10 @@ pub fn solve_core_flow_split(
     )
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,7 +1305,8 @@ mod tests {
         let n_z = 8_usize;
         let dz_m = vec![0.125_f64; n_z];
         let k_grid = vec![0.05_f64; n_z];
-        let hyd = ChannelHydraulics::try_new(bundle, dz_m, 3.5, Some(k_grid), 10.0).unwrap();
+        let hyd =
+            ChannelHydraulics::try_new(bundle, dz_m, 3.5, Some(k_grid), 10.0).unwrap();
 
         let p_out = Pascal::new(2.0e5);
         let t_in_k = 668.15_f64;
@@ -1286,7 +1359,8 @@ mod tests {
                     "eval_dp_and_deriv value mismatch at m={m}"
                 );
                 let eps = 1.0e-6 * m.abs().max(1.0);
-                let slope_fd = (cache.eval_dp(m + eps).unwrap() - cache.eval_dp(m - eps).unwrap())
+                let slope_fd = (cache.eval_dp(m + eps).unwrap()
+                    - cache.eval_dp(m - eps).unwrap())
                     / (2.0 * eps);
                 assert!(
                     (slope - slope_fd).abs() <= 1.0e-6 * slope_fd.abs().max(1.0),

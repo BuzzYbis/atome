@@ -710,6 +710,112 @@ let qcheck_factor_reproduces_clip =
       && C.max_abs_llt_error qr cl.clipped n <= tol)
 ;;
 
+(** Verifies [Covariance.attach_covariances] round-trips Schema 2.0.0 covariances,
+    preserves [region_nuclides], copies compatible [pin_form_factors], and rejects
+    incompatible inputs. *)
+let test_attach_covariances () =
+  let open Atome_bundle in
+  let open Atome_units in
+  let base_raw = Synthetic.make_two_group_analytic () in
+  let reg0 = base_raw.meta.region_ids.(0) in
+  let base =
+    { base_raw with
+      region_nuclides = [| reg0, base_raw.nuclides |]
+    ; pin_form_factors = [||]
+    }
+  in
+  let u235 = base.nuclides.(0).zai in
+  let g = 2 in
+  let rel_cov = [| 4.0e-4; 1.0e-4; 1.0e-4; 9.0e-4 |] in
+  let l11 = Float.sqrt 4.0e-4 in
+  let l21 = 1.0e-4 /. l11 in
+  let factor = [| l11; 0.0; l21; Float.sqrt (9.0e-4 -. (l21 *. l21)) |] in
+  let cov : Types.nuclide_covariance =
+    { zai = u235
+    ; reactions = [| 18 |]
+    ; n_groups = g
+    ; rel_cov
+    ; factor
+    ; clip_frobenius_rel = 0.0
+    }
+  in
+  let cov_source =
+    { base_raw with
+      meta = { base_raw.meta with openmc_version = "OpenMC version 0.15.3" }
+    ; covariances = [| cov |]
+    ; pin_form_factors = [| reg0, [| 0.9; 1.1 |] |]
+    }
+  in
+  let tmp_dir = Filename.concat (Filename.get_temp_dir_name ()) "atome_attach_cov_test" in
+  Test_support.cleanup_bundle_dir tmp_dir;
+  (match Covariance.attach_covariances ~base ~cov_source with
+   | Error msg -> Alcotest.fail ("attach_covariances failed: " ^ msg)
+   | Ok merged ->
+     Alcotest.(check int)
+       "region_nuclides preserved"
+       1
+       (Array.length merged.region_nuclides);
+     Alcotest.(check int)
+       "pin_form_factors copied"
+       1
+       (Array.length merged.pin_form_factors);
+     Alcotest.(check int) "covariances attached" 1 (Array.length merged.covariances);
+     Alcotest.(check bool)
+       "library_id gets +COV"
+       true
+       (String.ends_with ~suffix:"+COV" merged.meta.library_id);
+     (match Writer.write_bundle ~out_dir:tmp_dir merged with
+      | Error err -> Alcotest.fail (Atome_error.Writer.to_string err)
+      | Ok _ ->
+        let mj = Yojson.Safe.from_file (Filename.concat tmp_dir "manifest.json") in
+        Alcotest.(check string)
+          "schema_version 2.0.0"
+          "2.0.0"
+          Yojson.Safe.Util.(member "schema_version" mj |> to_string);
+        (match Reader.read_bundle tmp_dir with
+         | Error err -> Alcotest.fail (Atome_error.Reader.to_string err)
+         | Ok back ->
+           Alcotest.(check int) "read-back covariances" 1 (Array.length back.covariances);
+           Alcotest.(check int)
+             "read-back region_nuclides"
+             1
+             (Array.length back.region_nuclides);
+           Alcotest.(check int)
+             "read-back pin_form_factors"
+             1
+             (Array.length back.pin_form_factors)));
+     Test_support.cleanup_bundle_dir tmp_dir);
+  (* Reject empty source covariances. *)
+  Alcotest.(check bool)
+    "empty cov_source rejected"
+    true
+    (Result.is_error (Covariance.attach_covariances ~base ~cov_source:base_raw));
+  (* Reject mismatched energy grid. *)
+  let bad_grid =
+    { cov_source with
+      meta =
+        { cov_source.meta with
+          energy_bounds_ev = Array.map Units.ev [| 1.0e7; 1.0e4; 1.0e-5 |]
+        }
+    }
+  in
+  Alcotest.(check bool)
+    "energy grid mismatch rejected"
+    true
+    (Result.is_error (Covariance.attach_covariances ~base ~cov_source:bad_grid));
+  (* Reject unknown ZAI not in base.nuclides. *)
+  let foreign_zai =
+    match Nuclide_id.make ~z:95 ~a:241 ~isomer:0 with
+    | Ok z -> z
+    | Error _ -> Alcotest.fail "bad zai"
+  in
+  let bad_zai = { cov_source with covariances = [| { cov with zai = foreign_zai } |] } in
+  Alcotest.(check bool)
+    "missing ZAI rejected"
+    true
+    (Result.is_error (Covariance.attach_covariances ~base ~cov_source:bad_zai))
+;;
+
 let suite =
   [ Alcotest.test_case "errorr_deck" `Quick test_errorr_deck
   ; Alcotest.test_case "errorr_parser_fixture" `Quick test_errorr_parser_fixture
@@ -722,6 +828,7 @@ let suite =
       "covariance_validation_and_collapse"
       `Quick
       test_covariance_validation_and_collapse
+  ; Alcotest.test_case "attach_covariances" `Quick test_attach_covariances
   ; Alcotest.test_case "sym_eigen_large_150" `Quick test_sym_eigen_large_150
   ; QCheck_alcotest.to_alcotest qcheck_sym_eigen_reconstructs
   ; QCheck_alcotest.to_alcotest qcheck_psd_clip_is_psd

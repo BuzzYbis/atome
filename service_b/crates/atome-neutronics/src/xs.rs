@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure Bondarenko self-shielding, `(sqrt(T), ln(sigma0))` interpolation, and isotopic
 //! macroscopic condensation (`ATOME-SPEC-01` Ch. 3 & `ATOME-SPEC-02` Sec. 6.4.1).
 //!
@@ -20,23 +22,38 @@
 //! - `rx_ss_names`: `total` (MT1), `capture` (MT102 ONLY), `fission` (MT18), `elastic` (MT2),
 //!   and `p1_transport` (P1 out-scatter / transport).
 
+use crate::NeutronicsError;
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
-use atome_data::{CsrMatrixF64, MacroXsField, NuclearDataBundle, NuclideData, SolverErr};
+use atome_data::{CsrMatrixF64, MacroXsField, NuclearDataBundle, NuclideData};
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
+
+// - constants section                                                                - //
 
 /// Barn-to-cm^2 conversion factor (`1e-24 cm^2 / b`).
 const BARN_TO_CM2: f64 = 1.0e-24;
 /// Density unit `atom/(b*cm)` times `barn` already yields `cm^-1` directly (`1e24 * 1e-24 = 1`).
 const _: () = assert!((BARN_TO_CM2 * 1.0e24 - 1.0).abs() < 1.0e-12);
 
+// - functions section                                                                - //
+
 /// Computes Fritsch-Carlson PCHIP slopes `d[0..n]` in-place without per-lookup allocations.
-fn compute_pchip_slopes(xs: &[f64], h: &[f64], ys: &[f64], delta: &mut [f64], d: &mut [f64]) {
+fn compute_pchip_slopes(
+    xs: &[f64],
+    h: &[f64],
+    ys: &[f64],
+    delta: &mut [f64],
+    d: &mut [f64],
+) {
     let n = xs.len();
     debug_assert!(
-        n >= 2 && ys.len() == n && h.len() == n - 1 && delta.len() == n - 1 && d.len() == n
+        n >= 2
+            && ys.len() == n
+            && h.len() == n - 1
+            && delta.len() == n - 1
+            && d.len() == n
     );
     if n == 2 {
         let slope = (ys[1] - ys[0]) / h[0];
@@ -79,11 +96,15 @@ fn compute_pchip_slopes(xs: &[f64], h: &[f64], ys: &[f64], delta: &mut [f64], d:
     };
 }
 
+// - constants section                                                                - //
+
 /// Number of independent shards in [`BondarenkoXsProvider::sigma0_cache`] to avoid write-lock
 /// contention across parallel Rayon threads packing thousands of cells.
 const SIGMA0_CACHE_SHARDS: usize = 64;
 /// Maximum entries per shard before clearing (`64 * 1024 = 65_536` total).
 const SIGMA0_SHARD_MAX_ENTRIES: usize = 1_024;
+
+// - structures section                                                               - //
 
 /// Static per-nuclide scatter tables precomputed once in [`BondarenkoXsProvider::new`].
 ///
@@ -105,6 +126,9 @@ struct PrecomputedNuclideScatter {
 }
 
 impl PrecomputedNuclideScatter {
+    // constructors
+    /// Transposes `P0` off-diagonal scatter to column-major CSR by source group and extracts
+    /// `P1` column sums plus `P2`/`P3` diagonal entries for one nuclide.
     fn from_nuclide(nuc: &NuclideData, ng: usize) -> Self {
         let mut s0_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ng];
         if let Some(s0_mat) = nuc.scatter_l.first() {
@@ -173,6 +197,9 @@ struct Sigma0CellKey {
 }
 
 impl Sigma0CellKey {
+    // constructors
+    /// Captures exact `f64::to_bits` representations of densities, temperatures, and optional
+    /// escape cross-section override for bit-identical memo lookup.
     fn new(
         region_idx: usize,
         zais: &[u32],
@@ -185,10 +212,13 @@ impl Sigma0CellKey {
             zais: zais.to_vec(),
             dens_bits: densities.iter().map(|&v| v.to_bits()).collect(),
             temps_bits: temps.iter().map(|&v| v.to_bits()).collect(),
-            sigma_e_bits: sigma_e_override.map(|s| s.iter().map(|&v| v.to_bits()).collect()),
+            sigma_e_bits: sigma_e_override
+                .map(|s| s.iter().map(|&v| v.to_bits()).collect()),
         }
     }
 
+    // functions
+    /// Hashes `region_idx`, temperatures, and densities into a shard index in `0..SIGMA0_CACHE_SHARDS`.
     #[inline]
     fn shard_index(&self) -> usize {
         let mut h = u64::try_from(self.region_idx)
@@ -232,15 +262,20 @@ pub struct BondarenkoXsProvider<'a> {
     use_0d_fission_spectrum: bool,
 }
 
+// - functions section                                                                - //
+
+/// Validates matching non-empty lengths, unique `ZAI` entries, non-negative densities
+/// `[atom/(b*cm)]`, and strictly positive temperatures `[K]`.
 fn validate_mixture_inputs(
     zais: &[u32],
     densities_atom_per_b_cm: &[f64],
     temps_k: &[f64],
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     let n = zais.len();
     if n == 0 || densities_atom_per_b_cm.len() != n || temps_k.len() != n {
-        return Err(SolverErr::InvalidInput(
-            "nuclide, density, and temperature slices must match and be non-empty".to_string(),
+        return Err(NeutronicsError::InvalidInput(
+            "nuclide, density, and temperature slices must match and be non-empty"
+                .to_string(),
         ));
     }
     // Mixtures are a handful of nuclides: a quadratic scan avoids hashing and allocation.
@@ -255,25 +290,27 @@ fn validate_mixture_inputs(
             None => zais[..k].contains(&z),
         };
         if dup {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "duplicate nuclide ZAI {z} in mixture"
             )));
         }
         let d = densities_atom_per_b_cm[k];
         let t = temps_k[k];
         if !d.is_finite() || d < 0.0 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "nuclide {z} has invalid density {d} (must be finite and >= 0)"
             )));
         }
         if !t.is_finite() || t <= 0.0 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "nuclide {z} has invalid temperature {t} K (must be finite and > 0)"
             )));
         }
     }
     Ok(())
 }
+
+// - structures section                                                               - //
 
 /// Temperature half of a Bondarenko f-factor stencil: `sqrt(T)` bracket and weight.
 #[derive(Clone, Copy)]
@@ -282,6 +319,8 @@ struct TStencil {
     it1: usize,
     wt: f64,
 }
+
+// - enumerations section                                                             - //
 
 /// Precomputed 1D `ln(sigma0)` PCHIP basis hoisted once per `(nuclide, group)` and reused
 /// across all 5 self-shielded reactions and 2 temperature knots (bit-identical to `eval_pchip_1d_precomputed`).
@@ -301,6 +340,9 @@ enum PchipBasis {
 }
 
 impl PchipBasis {
+    // constructors
+    /// Builds the Hermite cubic (or clamp/linear-2 fallback) basis for `x` inside interval
+    /// `[xs[i0], xs[i0 + 1]]`.
     #[inline]
     fn from_grid(xs: &[f64], i0: usize, x: f64) -> Self {
         let n = xs.len();
@@ -331,8 +373,18 @@ impl PchipBasis {
         }
     }
 
+    // functions
+    /// Evaluates the hoisted `ln(sigma0)` `PCHIP` basis against endpoint values and slopes.
     #[inline]
-    fn eval(self, y_first: f64, y_last: f64, y_i0: f64, y_i1: f64, d_i0: f64, d_i1: f64) -> f64 {
+    fn eval(
+        self,
+        y_first: f64,
+        y_last: f64,
+        y_i0: f64,
+        y_i1: f64,
+        d_i0: f64,
+        d_i1: f64,
+    ) -> f64 {
         match self {
             Self::ClampLow => y_first,
             Self::ClampHigh => y_last,
@@ -346,6 +398,8 @@ impl PchipBasis {
         }
     }
 }
+
+// - structures section                                                               - //
 
 /// `ln(sigma0)` half of a Bondarenko f-factor stencil with hoisted PCHIP basis.
 #[derive(Clone, Copy)]
@@ -365,12 +419,14 @@ struct MixNuc<'b> {
     ts: TStencil,
 }
 
+/// Resolved `Manifest` reaction and self-shielding slot indices for macroscopic condensation.
 struct MacroRxIndices {
     rx: [usize; 7],
     n3n: Option<usize>,
     ss: [usize; 5],
 }
 
+/// Resolved `Manifest` reaction and self-shielding slot indices for microscopic shielding.
 struct ShieldedRxIndices {
     a: usize,
     c: usize,
@@ -385,6 +441,7 @@ struct ShieldedRxIndices {
     ss_f: usize,
 }
 
+/// Mutable per-cell macroscopic cross-section and fission-spectrum accumulators.
 struct MacroAccum<'a> {
     sig_t: &'a mut [f64],
     sig_a: &'a mut [f64],
@@ -401,6 +458,9 @@ struct MacroAccum<'a> {
 }
 
 impl<'a> BondarenkoXsProvider<'a> {
+    // functions
+    /// Precomputes `ln(sigma0)` `PCHIP` slopes and column-major scatter caches for every nuclide
+    /// in one region table.
     fn precompute_nuclide_tables(
         m: &atome_data::Manifest,
         nuclides: &[NuclideData],
@@ -426,12 +486,14 @@ impl<'a> BondarenkoXsProvider<'a> {
                     for it in 0..n_t {
                         for g in 0..ng {
                             for (is, y_slot) in ys.iter_mut().enumerate().take(n_s0) {
-                                let local_idx = ((((rx * n_t) + it) * n_s0 + is) * ng) + g;
+                                let local_idx =
+                                    ((((rx * n_t) + it) * n_s0 + is) * ng) + g;
                                 *y_slot = nuc.f_factors[local_idx];
                             }
                             compute_pchip_slopes(xs, &h, &ys, &mut delta, &mut d);
                             for (is, &d_val) in d.iter().enumerate().take(n_s0) {
-                                let local_idx = ((((rx * n_t) + it) * n_s0 + is) * ng) + g;
+                                let local_idx =
+                                    ((((rx * n_t) + it) * n_s0 + is) * ng) + g;
                                 pchip_derivs[nuc_base + local_idx] = d_val;
                             }
                         }
@@ -447,6 +509,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         (pchip_derivs, nuc_scatter)
     }
 
+    // constructors
     /// Constructs a `BondarenkoXsProvider`, precomputing all `ln(sigma0)` PCHIP slopes once.
     #[must_use]
     pub fn new(bundle: &'a NuclearDataBundle) -> Self {
@@ -458,7 +521,8 @@ impl<'a> BondarenkoXsProvider<'a> {
             zai_to_idx.insert(nuc.zai, idx);
         }
 
-        let (pchip_derivs, nuc_scatter) = Self::precompute_nuclide_tables(m, bundle.nuclides());
+        let (pchip_derivs, nuc_scatter) =
+            Self::precompute_nuclide_tables(m, bundle.nuclides());
         let region_tables = if bundle.has_region_nuclides() {
             (0..m.region_ids.len())
                 .map(|r| {
@@ -489,6 +553,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         }
     }
 
+    // functions
     /// Disables the internal `sigma0` memoization map for callers that already deduplicate
     /// identical cell states before parallel evaluation (zero key/clone overhead, bit-identical).
     #[must_use]
@@ -511,13 +576,16 @@ impl<'a> BondarenkoXsProvider<'a> {
         self.bundle
     }
 
-    fn invalid_t_s0() -> SolverErr {
-        SolverErr::InvalidInput("temperature and sigma0 must be positive and finite".to_string())
+    /// Constructs the error returned for non-positive or non-finite temperature or `sigma0`.
+    fn invalid_t_s0() -> NeutronicsError {
+        NeutronicsError::InvalidInput(
+            "temperature and sigma0 must be positive and finite".to_string(),
+        )
     }
 
     /// `sqrt(T)` bracket and linear weight (shared by every reaction/group at temperature `T`).
     #[inline]
-    fn t_stencil(&self, temp_k: f64) -> Result<TStencil, SolverErr> {
+    fn t_stencil(&self, temp_k: f64) -> Result<TStencil, NeutronicsError> {
         if temp_k <= 0.0 || !temp_k.is_finite() {
             return Err(Self::invalid_t_s0());
         }
@@ -532,16 +600,19 @@ impl<'a> BondarenkoXsProvider<'a> {
 
     /// `ln(sigma0)` bracket and hoisted PCHIP basis (shared across all 5 self-shielded reactions × 2 T knots).
     #[inline]
-    fn s0_stencil(&self, sigma0_b: f64) -> Result<S0Stencil, SolverErr> {
+    fn s0_stencil(&self, sigma0_b: f64) -> Result<S0Stencil, NeutronicsError> {
         if sigma0_b <= 0.0 || !sigma0_b.is_finite() {
             return Err(Self::invalid_t_s0());
         }
         let ls0 = sigma0_b.ln();
         let (is0, _is1) = self.bundle.bracket_ln_sigma0(ls0)?;
-        let basis = PchipBasis::from_grid(&self.bundle.manifest().ln_sigma0_grid_asc, is0, ls0);
+        let basis =
+            PchipBasis::from_grid(&self.bundle.manifest().ln_sigma0_grid_asc, is0, ls0);
         Ok(S0Stencil { is0, basis })
     }
 
+    /// Evaluates one Bondarenko f-factor at `(temp_k [K], sigma0_b [b])` using optional
+    /// precomputed `PCHIP` derivatives.
     #[inline]
     fn interp_f_factor_with_derivs(
         &self,
@@ -551,8 +622,12 @@ impl<'a> BondarenkoXsProvider<'a> {
         g: usize,
         temp_k: f64,
         sigma0_b: f64,
-    ) -> Result<f64, SolverErr> {
-        if temp_k <= 0.0 || !temp_k.is_finite() || sigma0_b <= 0.0 || !sigma0_b.is_finite() {
+    ) -> Result<f64, NeutronicsError> {
+        if temp_k <= 0.0
+            || !temp_k.is_finite()
+            || sigma0_b <= 0.0
+            || !sigma0_b.is_finite()
+        {
             return Err(Self::invalid_t_s0());
         }
         let ts = self.t_stencil(temp_k)?;
@@ -570,34 +645,39 @@ impl<'a> BondarenkoXsProvider<'a> {
         g: usize,
         ts: TStencil,
         ss: S0Stencil,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         let m = self.bundle.manifest();
         let n_rx = m.rx_ss_names.len();
         let ng = m.num_groups;
         let n_t = m.temperature_grid_k.len();
         let n_s0 = m.sigma0_grid_b_asc.len();
-        let total_f =
-            atome_kernel::interp::bondarenko_4d_len(n_rx, n_t, n_s0, ng).ok_or_else(|| {
-                SolverErr::InvalidInput("C37 4D Bondarenko table extent overflow".to_string())
+        let total_f = atome_kernel::interp::bondarenko_4d_len(n_rx, n_t, n_s0, ng)
+            .ok_or_else(|| {
+                NeutronicsError::InvalidInput(
+                    "C37 4D Bondarenko table extent overflow".to_string(),
+                )
             })?;
         if nuc.f_factors.len() < total_f || rx_ss_idx >= n_rx || g >= ng {
-            return Err(SolverErr::InvalidInput(
-                "rx_ss_idx, group index, or f_factors table length out of bounds".to_string(),
+            return Err(NeutronicsError::InvalidInput(
+                "rx_ss_idx, group index, or f_factors table length out of bounds"
+                    .to_string(),
             ));
         }
         let (is0, basis) = (ss.is0, ss.basis);
         let is1 = is0 + 1;
         // C37-checked base offset for `(rx_ss_idx, it, 0, g)` with fixed stride `ng` across `is`.
-        let local_idx = |it: usize, is: usize| -> Result<usize, SolverErr> {
-            atome_kernel::interp::bondarenko_4d_offset(n_rx, n_t, n_s0, ng, rx_ss_idx, it, is, g)
-                .ok_or_else(|| {
-                    SolverErr::InvalidInput(
-                        "C37 4D Bondarenko coordinate out of bounds".to_string(),
-                    )
-                })
+        let local_idx = |it: usize, is: usize| -> Result<usize, NeutronicsError> {
+            atome_kernel::interp::bondarenko_4d_offset(
+                n_rx, n_t, n_s0, ng, rx_ss_idx, it, is, g,
+            )
+            .ok_or_else(|| {
+                NeutronicsError::InvalidInput(
+                    "C37 4D Bondarenko coordinate out of bounds".to_string(),
+                )
+            })
         };
 
-        let eval_t = |it: usize| -> Result<f64, SolverErr> {
+        let eval_t = |it: usize| -> Result<f64, NeutronicsError> {
             let y_first = nuc.f_factors[local_idx(it, 0)?];
             let y_last = nuc.f_factors[local_idx(it, n_s0 - 1)?];
             let i_lo = local_idx(it, is0)?;
@@ -628,6 +708,8 @@ impl<'a> BondarenkoXsProvider<'a> {
         Ok(f_t0 + ts.wt * (f_t1 - f_t0))
     }
 
+    /// Returns the precomputed `PCHIP` derivative slice and base offset for `nuc` if it belongs
+    /// to `self.bundle` (checked by pointer identity).
     #[inline]
     fn nuc_deriv_table(&self, nuc: &NuclideData) -> Option<(&[f64], usize)> {
         let idx = *self.zai_to_idx.get(&nuc.zai)?;
@@ -656,7 +738,7 @@ impl<'a> BondarenkoXsProvider<'a> {
     /// Zero-allocation `O(log N)` lookup for nuclides in the provider's bundle.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `temp_k <= 0`, `sigma0_b <= 0`, or indices are out of bounds.
+    /// Returns `NeutronicsError::InvalidInput` if `temp_k <= 0`, `sigma0_b <= 0`, or indices are out of bounds.
     pub fn interp_f_factor(
         &self,
         nuc: &NuclideData,
@@ -664,7 +746,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         g: usize,
         temp_k: f64,
         sigma0_b: f64,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         let derivs = self.nuc_deriv_table(nuc);
         self.interp_f_factor_with_derivs(nuc, derivs, rx_ss_idx, g, temp_k, sigma0_b)
     }
@@ -673,8 +755,8 @@ impl<'a> BondarenkoXsProvider<'a> {
     /// Converges to `max_k |Delta sigma0| / |sigma0| < 1e-5`.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` on missing reactions or out-of-bounds indices, or
-    /// `SolverErr::NonConverged` if the fixed-point iteration fails to converge within 32 steps.
+    /// Returns `NeutronicsError::InvalidInput` on missing reactions or out-of-bounds indices, or
+    /// `NeutronicsError::NonConverged` if the fixed-point iteration fails to converge within 32 steps.
     pub fn solve_cell_sigma0(
         &self,
         region_idx: usize,
@@ -682,11 +764,11 @@ impl<'a> BondarenkoXsProvider<'a> {
         densities_atom_per_b_cm: &[f64],
         temps_k: &[f64],
         g: usize,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let m = self.bundle.manifest();
         let ng = m.num_groups;
         if region_idx >= m.region_ids.len() || g >= ng {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "region_idx or group index out of bounds".to_string(),
             ));
         }
@@ -713,13 +795,13 @@ impl<'a> BondarenkoXsProvider<'a> {
     }
 
     /// `[rx_index("total"), rx_ss_index("total")]` for the Bondarenko `sigma0` fixed point.
-    fn total_rx_indices(m: &atome_data::Manifest) -> Result<[usize; 2], SolverErr> {
-        let idx_t = m
-            .rx_index("total")
-            .ok_or_else(|| SolverErr::InvalidInput("missing 'total' reaction".to_string()))?;
-        let idx_ss_t = m
-            .rx_ss_index("total")
-            .ok_or_else(|| SolverErr::InvalidInput("missing 'total' f-factor".to_string()))?;
+    fn total_rx_indices(m: &atome_data::Manifest) -> Result<[usize; 2], NeutronicsError> {
+        let idx_t = m.rx_index("total").ok_or_else(|| {
+            NeutronicsError::InvalidInput("missing 'total' reaction".to_string())
+        })?;
+        let idx_ss_t = m.rx_ss_index("total").ok_or_else(|| {
+            NeutronicsError::InvalidInput("missing 'total' f-factor".to_string())
+        })?;
         Ok([idx_t, idx_ss_t])
     }
 
@@ -729,30 +811,35 @@ impl<'a> BondarenkoXsProvider<'a> {
         region_idx: usize,
         zais: &[u32],
         temps_k: &[f64],
-    ) -> Result<Vec<MixNuc<'_>>, SolverErr> {
+    ) -> Result<Vec<MixNuc<'_>>, NeutronicsError> {
         let m = self.bundle.manifest();
         let per_nuc = m.rx_ss_names.len()
             * m.temperature_grid_k.len()
             * m.sigma0_grid_b_asc.len()
             * m.num_groups;
-        let (nucs, derivs, scats): (&[NuclideData], &[f64], &[PrecomputedNuclideScatter]) =
-            match self.region_tables.get(region_idx).and_then(Option::as_ref) {
-                Some((r_derivs, r_scats)) => (
-                    self.bundle.nuclides_for_region(region_idx),
-                    r_derivs.as_slice(),
-                    r_scats.as_slice(),
-                ),
-                None => (
-                    self.bundle.nuclides(),
-                    self.pchip_derivs.as_slice(),
-                    self.nuc_scatter.as_slice(),
-                ),
-            };
+        let (nucs, derivs, scats): (
+            &[NuclideData],
+            &[f64],
+            &[PrecomputedNuclideScatter],
+        ) = match self.region_tables.get(region_idx).and_then(Option::as_ref) {
+            Some((r_derivs, r_scats)) => (
+                self.bundle.nuclides_for_region(region_idx),
+                r_derivs.as_slice(),
+                r_scats.as_slice(),
+            ),
+            None => (
+                self.bundle.nuclides(),
+                self.pchip_derivs.as_slice(),
+                self.nuc_scatter.as_slice(),
+            ),
+        };
         zais.iter()
             .zip(temps_k)
             .map(|(&z, &t)| {
                 let idx = *self.zai_to_idx.get(&z).ok_or_else(|| {
-                    SolverErr::InvalidInput(format!("nuclide ZAI {z} missing from bundle"))
+                    NeutronicsError::InvalidInput(format!(
+                        "nuclide ZAI {z} missing from bundle"
+                    ))
                 })?;
                 Ok(MixNuc {
                     nuc: &nucs[idx],
@@ -782,14 +869,15 @@ impl<'a> BondarenkoXsProvider<'a> {
         s0: &mut [f64],
         next_s0: &mut [f64],
         contrib: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let m = self.bundle.manifest();
         let ng = m.num_groups;
         let [idx_t, idx_ss_t] = rx_t;
         let s0_top = *m.sigma0_grid_b_asc.last().unwrap_or(&1.0e4);
         let s0_top_stencil = self.s0_stencil(s0_top)?;
-        let sigma_e = sigma_e_override
-            .unwrap_or_else(|| self.bundle.escape_xs().sigma_e_cm_inv[region_idx * ng + g]);
+        let sigma_e = sigma_e_override.unwrap_or_else(|| {
+            self.bundle.escape_xs().sigma_e_cm_inv[region_idx * ng + g]
+        });
         s0.fill(s0_top);
 
         for iter in 0..32 {
@@ -836,7 +924,7 @@ impl<'a> BondarenkoXsProvider<'a> {
                 return Ok(());
             }
         }
-        Err(SolverErr::NonConverged(format!(
+        Err(NeutronicsError::NonConverged(format!(
             "Bondarenko sigma0 fixed-point did not converge in group {g}"
         )))
     }
@@ -849,7 +937,7 @@ impl<'a> BondarenkoXsProvider<'a> {
     /// `(1 / v_g) * d(phi_ref)/dt = (mu_g / v_g) * d(phi_hom)/dt` holds consistently.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` or `SolverErr::NonConverged` if mixture inputs, `sigma0`,
+    /// Returns `NeutronicsError::InvalidInput` or `NeutronicsError::NonConverged` if mixture inputs, `sigma0`,
     /// or `sph_mu` checks fail.
     pub fn evaluate_cell_macro_xs(
         &self,
@@ -858,7 +946,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         densities_atom_per_b_cm: &[f64],
         temps_k: &[f64],
         sph_mu: Option<&[f64]>,
-    ) -> Result<MacroXsField, SolverErr> {
+    ) -> Result<MacroXsField, NeutronicsError> {
         self.evaluate_cell_macro_xs_weighted(
             region_idx,
             zais,
@@ -869,34 +957,49 @@ impl<'a> BondarenkoXsProvider<'a> {
         )
     }
 
-    fn resolve_macro_indices(m: &atome_data::Manifest) -> Result<MacroRxIndices, SolverErr> {
+    /// Resolves required macroscopic and self-shielded reaction slot indices from `m`.
+    fn resolve_macro_indices(
+        m: &atome_data::Manifest,
+    ) -> Result<MacroRxIndices, NeutronicsError> {
         let rx = [
-            m.rx_index("total")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'total'".to_string()))?,
-            m.rx_index("absorption")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'absorption'".to_string()))?,
-            m.rx_index("capture")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'capture'".to_string()))?,
-            m.rx_index("fission")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'fission'".to_string()))?,
-            m.rx_index("n2n")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'n2n'".to_string()))?,
-            m.rx_index("np")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'np'".to_string()))?,
-            m.rx_index("nalpha")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'nalpha'".to_string()))?,
+            m.rx_index("total").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'total'".to_string())
+            })?,
+            m.rx_index("absorption").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'absorption'".to_string())
+            })?,
+            m.rx_index("capture").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'capture'".to_string())
+            })?,
+            m.rx_index("fission").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'fission'".to_string())
+            })?,
+            m.rx_index("n2n").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'n2n'".to_string())
+            })?,
+            m.rx_index("np").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'np'".to_string())
+            })?,
+            m.rx_index("nalpha").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'nalpha'".to_string())
+            })?,
         ];
         let ss = [
-            m.rx_ss_index("total")
-                .ok_or_else(|| SolverErr::InvalidInput("missing ss 'total'".to_string()))?,
-            m.rx_ss_index("capture")
-                .ok_or_else(|| SolverErr::InvalidInput("missing ss 'capture'".to_string()))?,
-            m.rx_ss_index("fission")
-                .ok_or_else(|| SolverErr::InvalidInput("missing ss 'fission'".to_string()))?,
-            m.rx_ss_index("elastic")
-                .ok_or_else(|| SolverErr::InvalidInput("missing ss 'elastic'".to_string()))?,
-            m.rx_ss_index("p1_transport")
-                .ok_or_else(|| SolverErr::InvalidInput("missing ss 'p1_transport'".to_string()))?,
+            m.rx_ss_index("total").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing ss 'total'".to_string())
+            })?,
+            m.rx_ss_index("capture").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing ss 'capture'".to_string())
+            })?,
+            m.rx_ss_index("fission").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing ss 'fission'".to_string())
+            })?,
+            m.rx_ss_index("elastic").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing ss 'elastic'".to_string())
+            })?,
+            m.rx_ss_index("p1_transport").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing ss 'p1_transport'".to_string())
+            })?,
         ];
         Ok(MacroRxIndices {
             rx,
@@ -905,28 +1008,31 @@ impl<'a> BondarenkoXsProvider<'a> {
         })
     }
 
+    /// Checks optional `sph_mu` (positive finite) and `flux_weight` (non-negative, positive sum)
+    /// vectors have length `ng`.
     fn validate_sph_and_weights(
         sph_mu: Option<&[f64]>,
         flux_weight: Option<&[f64]>,
         ng: usize,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         if let Some(mu) = sph_mu
             && (mu.len() != ng || mu.iter().any(|&v| !v.is_finite() || v <= 0.0))
         {
-            return Err(SolverErr::InvalidInput(
-                "sph_mu must have length num_groups with finite positive values".to_string(),
+            return Err(NeutronicsError::InvalidInput(
+                "sph_mu must have length num_groups with finite positive values"
+                    .to_string(),
             ));
         }
         if let Some(fw) = flux_weight {
             if fw.len() != ng || fw.iter().any(|&v| !v.is_finite() || v < 0.0) {
-                return Err(SolverErr::InvalidInput(
+                return Err(NeutronicsError::InvalidInput(
                     "flux_weight must have length num_groups with finite non-negative values"
                         .to_string(),
                 ));
             }
             let fw_sum: f64 = fw.iter().sum();
             if !fw_sum.is_finite() || fw_sum <= 0.0 {
-                return Err(SolverErr::InvalidInput(
+                return Err(NeutronicsError::InvalidInput(
                     "flux_weight sum must be finite and > 0.0".to_string(),
                 ));
             }
@@ -934,7 +1040,12 @@ impl<'a> BondarenkoXsProvider<'a> {
         Ok(())
     }
 
-    fn pack_dense_s0_csr(dense_s0: &[f64], ng: usize) -> Result<CsrMatrixF64, SolverErr> {
+    /// Packs a dense row-major `[dst * ng + src]` `P0` scattering matrix into sorted CSR, always
+    /// retaining diagonal slots for downstream removal-XS lookup.
+    fn pack_dense_s0_csr(
+        dense_s0: &[f64],
+        ng: usize,
+    ) -> Result<CsrMatrixF64, NeutronicsError> {
         let mut indptr = Vec::with_capacity(ng + 1);
         let mut indices = Vec::new();
         let mut values = Vec::new();
@@ -964,8 +1075,8 @@ impl<'a> BondarenkoXsProvider<'a> {
     /// (defaults to flat unit weight when `None`), plus SPH equivalence (`ATOME-SPEC-01` Eq. 3.8).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if inputs/shapes fail bounds checks or self-shielded
-    /// elastic diagonal becomes negative, or `SolverErr::NonConverged` if `sigma0` fails to converge.
+    /// Returns `NeutronicsError::InvalidInput` if inputs/shapes fail bounds checks or self-shielded
+    /// elastic diagonal becomes negative, or `NeutronicsError::NonConverged` if `sigma0` fails to converge.
     #[allow(
         clippy::too_many_arguments,
         reason = "internal per-nuclide accumulation passes group geometry and mixture scalars"
@@ -981,7 +1092,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         s0_k: f64,
         w_g: f64,
         acc: &mut MacroAccum<'_>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let [idx_t, idx_a, idx_c, idx_f, idx_n2n, idx_np, idx_na] = idx.rx;
         let [idx_ss_t, idx_ss_c, idx_ss_f, idx_ss_el, idx_ss_p1] = idx.ss;
         let nuc = mx.nuc;
@@ -1015,8 +1126,8 @@ impl<'a> BondarenkoXsProvider<'a> {
         acc.sig_a[g] += nk * sa_k;
 
         if sf_k != 0.0 {
-            let nu_tot_k =
-                nuc.nu_prompt[g] + (0..i_del).map(|d| nuc.nu_delayed[d * ng + g]).sum::<f64>();
+            let nu_tot_k = nuc.nu_prompt[g]
+                + (0..i_del).map(|d| nuc.nu_delayed[d * ng + g]).sum::<f64>();
             let nuf_k = nk * nu_tot_k * sf_k;
             acc.nu_sig_f[g] += nuf_k;
             acc.kappa_p[g] += nk * nuc.kappa_prompt_j * sf_k;
@@ -1035,7 +1146,8 @@ impl<'a> BondarenkoXsProvider<'a> {
                 if nu_d_rate != 0.0 {
                     acc.nu_d_fiss_rate[d] += nu_d_rate;
                     for grp in 0..ng {
-                        acc.chi_d[d * ng + grp] += nu_d_rate * nuc.chi_delayed[d * ng + grp];
+                        acc.chi_d[d * ng + grp] +=
+                            nu_d_rate * nuc.chi_delayed[d * ng + grp];
                     }
                 }
             }
@@ -1067,8 +1179,8 @@ impl<'a> BondarenkoXsProvider<'a> {
     /// (defaults to flat unit weight when `None`), plus SPH equivalence (`ATOME-SPEC-01` Eq. 3.8).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if inputs/shapes fail bounds checks or self-shielded
-    /// elastic diagonal becomes negative, or `SolverErr::NonConverged` if `sigma0` fails to converge.
+    /// Returns `NeutronicsError::InvalidInput` if inputs/shapes fail bounds checks or self-shielded
+    /// elastic diagonal becomes negative, or `NeutronicsError::NonConverged` if `sigma0` fails to converge.
     pub fn evaluate_cell_macro_xs_weighted(
         &self,
         region_idx: usize,
@@ -1077,7 +1189,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         temps_k: &[f64],
         sph_mu: Option<&[f64]>,
         flux_weight: Option<&[f64]>,
-    ) -> Result<MacroXsField, SolverErr> {
+    ) -> Result<MacroXsField, NeutronicsError> {
         self.evaluate_cell_macro_xs_inner(
             region_idx,
             zais,
@@ -1094,8 +1206,8 @@ impl<'a> BondarenkoXsProvider<'a> {
     /// bundle's region-homogenized `/metadata/escape_xs/sigma_e_cm_inv`.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if inputs/shapes or `sigma_e_cm_inv` checks fail, or
-    /// `SolverErr::NonConverged` if Bondarenko `sigma0` fails to converge.
+    /// Returns `NeutronicsError::InvalidInput` if inputs/shapes or `sigma_e_cm_inv` checks fail, or
+    /// `NeutronicsError::NonConverged` if Bondarenko `sigma0` fails to converge.
     pub fn evaluate_cell_macro_xs_with_escape(
         &self,
         region_idx: usize,
@@ -1104,7 +1216,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         temps_k: &[f64],
         sph_mu: Option<&[f64]>,
         sigma_e_cm_inv: Option<&[f64]>,
-    ) -> Result<MacroXsField, SolverErr> {
+    ) -> Result<MacroXsField, NeutronicsError> {
         self.evaluate_cell_macro_xs_inner(
             region_idx,
             zais,
@@ -1116,6 +1228,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         )
     }
 
+    /// Allocates and evaluates a single-cell [`MacroXsField`] with optional escape-XS override.
     #[allow(
         clippy::too_many_arguments,
         reason = "shared single-cell macro XS evaluator supporting optional escape XS override"
@@ -1129,7 +1242,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         sph_mu: Option<&[f64]>,
         flux_weight: Option<&[f64]>,
         sigma_e_cm_inv: Option<&[f64]>,
-    ) -> Result<MacroXsField, SolverErr> {
+    ) -> Result<MacroXsField, NeutronicsError> {
         let m = self.bundle.manifest();
         let (ng, i_del) = (m.num_groups, m.delayed_group_count);
         let mut out = MacroXsField {
@@ -1171,7 +1284,7 @@ impl<'a> BondarenkoXsProvider<'a> {
     /// caller; on error `out` may hold a partially appended cell.
     ///
     /// # Errors
-    /// As [`Self::evaluate_cell_macro_xs_weighted`], plus `SolverErr::InvalidInput` if
+    /// As [`Self::evaluate_cell_macro_xs_weighted`], plus `NeutronicsError::InvalidInput` if
     /// `out.n_groups` / `out.delayed_groups` do not match the bundle.
     #[allow(
         clippy::too_many_arguments,
@@ -1186,7 +1299,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         sph_mu: Option<&[f64]>,
         flux_weight: Option<&[f64]>,
         out: &mut MacroXsField,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         self.append_cell_macro_xs_inner(
             region_idx,
             zais,
@@ -1199,6 +1312,8 @@ impl<'a> BondarenkoXsProvider<'a> {
         )
     }
 
+    /// Validates region index, output [`MacroXsField`] shapes, optional escape-XS override,
+    /// mixture inputs, `SPH` factors, and flux weights before appending a cell.
     #[allow(
         clippy::too_many_arguments,
         reason = "validates region, output field, mixture, SPH, weight, and escape override shapes"
@@ -1213,30 +1328,37 @@ impl<'a> BondarenkoXsProvider<'a> {
         flux_weight: Option<&[f64]>,
         sigma_e_cm_inv: Option<&[f64]>,
         out: &MacroXsField,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let (ng, i_del) = (m.num_groups, m.delayed_group_count);
         if region_idx >= m.region_ids.len() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "region_idx out of bounds".to_string(),
             ));
         }
         if out.n_groups != ng || out.delayed_groups != i_del {
-            return Err(SolverErr::InvalidInput(
-                "output MacroXsField group/family counts do not match the bundle".to_string(),
+            return Err(NeutronicsError::InvalidInput(
+                "output MacroXsField group/family counts do not match the bundle"
+                    .to_string(),
             ));
         }
         if let Some(ov) = sigma_e_cm_inv
             && (ov.len() != ng || ov.iter().any(|&v| !v.is_finite() || v < 0.0))
         {
-            return Err(SolverErr::InvalidInput(
-                "sigma_e_cm_inv override must have ng finite non-negative entries".to_string(),
+            return Err(NeutronicsError::InvalidInput(
+                "sigma_e_cm_inv override must have ng finite non-negative entries"
+                    .to_string(),
             ));
         }
         validate_mixture_inputs(zais, densities_atom_per_b_cm, temps_k)?;
         Self::validate_sph_and_weights(sph_mu, flux_weight, ng)
     }
 
-    fn reserve_macro_cell_slots(out: &mut MacroXsField, ng: usize, i_del: usize) -> [usize; 14] {
+    /// Zero-extends all 14 flat vectors of `out` by one cell and returns their starting offsets.
+    fn reserve_macro_cell_slots(
+        out: &mut MacroXsField,
+        ng: usize,
+        i_del: usize,
+    ) -> [usize; 14] {
         let tail = |v: &mut Vec<f64>, n: usize| -> usize {
             let at = v.len();
             v.resize(at + n, 0.0);
@@ -1260,6 +1382,8 @@ impl<'a> BondarenkoXsProvider<'a> {
         ]
     }
 
+    /// Shared in-place single-cell macroscopic evaluation and append kernel supporting optional
+    /// pin-local escape cross-section override `sigma_e_cm_inv` `[cm^-1]`.
     #[allow(
         clippy::too_many_arguments,
         reason = "shared cell append kernel with optional pin-local escape XS override"
@@ -1274,7 +1398,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         flux_weight: Option<&[f64]>,
         sigma_e_cm_inv: Option<&[f64]>,
         out: &mut MacroXsField,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let m = self.bundle.manifest();
         let (ng, i_del) = (m.num_groups, m.delayed_group_count);
         Self::validate_append_inputs(
@@ -1400,7 +1524,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         temps_k: &[f64],
         rx_t: [usize; 2],
         sigma_e_cm_inv: Option<&[f64]>,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let ng = self.bundle.manifest().num_groups;
         let n_mix = mix.len();
         if !self.use_sigma0_cache {
@@ -1462,6 +1586,8 @@ impl<'a> BondarenkoXsProvider<'a> {
         Ok(all_s0)
     }
 
+    /// Runs the per-group macroscopic accumulation loop, applies `SPH` equivalence `mu_g`, and
+    /// computes `sig_tr`, `sig_t2`, `d0 = mu / (3 sig_tr)`, `d2 = 9 mu / (35 sig_t3)`, and `inv_vel`.
     #[allow(
         clippy::too_many_arguments,
         reason = "hot per-group macroscopic evaluation loop takes pre-allocated output slices"
@@ -1478,7 +1604,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         n_mix: usize,
         out_slices: [&mut [f64]; 5],
         acc: &mut MacroAccum<'_>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let m = self.bundle.manifest();
         let (ng, i_del) = (m.num_groups, m.delayed_group_count);
         let [sig_tr, sig_t2, d0, d2, inv_vel] = out_slices;
@@ -1491,7 +1617,9 @@ impl<'a> BondarenkoXsProvider<'a> {
                 if nk <= 0.0 {
                     continue;
                 }
-                self.accumulate_group_nuclide(mx, idx, g, ng, i_del, nk, s0_vec[k], w_g, acc)?;
+                self.accumulate_group_nuclide(
+                    mx, idx, g, ng, i_del, nk, s0_vec[k], w_g, acc,
+                )?;
             }
             let [raw_tr, raw_t2, raw_t3] = acc.raw_accs.map(|v| v.max(1.0e-12));
             let mu_g = effective_sph.map_or(1.0, |m_arr| m_arr[g]);
@@ -1509,6 +1637,8 @@ impl<'a> BondarenkoXsProvider<'a> {
         Ok(())
     }
 
+    /// Accumulates one nuclide's self-shielded `P0` scattering column (solving the elastic
+    /// diagonal by balance `sig_t - sig_a + n2n + 2*n3n - off_diag`) and `P1`/`P2`/`P3` totals.
     #[allow(
         clippy::too_many_arguments,
         reason = "hot per-nuclide scattering closure accumulates P0 matrix and SP3 higher-moment totals in-place"
@@ -1530,7 +1660,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         raw_tr_acc: &mut f64,
         raw_t2_acc: &mut f64,
         raw_t3_acc: &mut f64,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let mut off_diag_el_k = 0.0_f64;
         let col_start = scat.s0_col_offsets[g];
         let col_end = scat.s0_col_offsets[g + 1];
@@ -1543,7 +1673,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         let raw_diag_k = st_k - sa_k + sn2n_k + 2.0 * sn3n_k - off_diag_el_k;
         let diag_tol = -1.0e-11 * st_k.abs().max(1.0);
         if raw_diag_k < diag_tol {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "nuclide {} group {g} negative implied self-shielded elastic diagonal {raw_diag_k:.6e}",
                 nuc.zai
             )));
@@ -1598,9 +1728,14 @@ impl<'a> BondarenkoXsProvider<'a> {
         nu_d_fiss_rate: &mut [f64],
         chi_p: &mut [f64],
         chi_d: &mut [f64],
-    ) -> Result<(), SolverErr> {
-        let mut phi_0d =
-            Self::solve_0d_spectrum_from_raw(ng, sig_t_sph, effective_sph, dense_s0_raw, chi_p);
+    ) -> Result<(), NeutronicsError> {
+        let mut phi_0d = Self::solve_0d_spectrum_from_raw(
+            ng,
+            sig_t_sph,
+            effective_sph,
+            dense_s0_raw,
+            chi_p,
+        );
         let phi_sum: f64 = phi_0d.iter().sum();
         if phi_sum > 0.0 && phi_sum.is_finite() {
             for v in &mut phi_0d {
@@ -1682,6 +1817,8 @@ impl<'a> BondarenkoXsProvider<'a> {
         phi
     }
 
+    /// Re-accumulates mixture prompt/delayed fission spectra and delayed fission rates weighted
+    /// by the converged local 0D spectrum `phi_w`.
     #[allow(
         clippy::too_many_arguments,
         reason = "re-condenses prompt/delayed fission spectra and beta_i on converged 0D weights"
@@ -1700,7 +1837,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         nu_d_fiss_rate: &mut [f64],
         chi_p: &mut [f64],
         chi_d: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let idx_f = idx.rx[3];
         let idx_ss_f = idx.ss[2];
         let n_mix = mix.len();
@@ -1755,7 +1892,8 @@ impl<'a> BondarenkoXsProvider<'a> {
                     if nu_d_rate != 0.0 {
                         nu_d_fiss_rate[d] += nu_d_rate;
                         for grp in 0..ng {
-                            chi_d[d * ng + grp] += nu_d_rate * mx.nuc.chi_delayed[d * ng + grp];
+                            chi_d[d * ng + grp] +=
+                                nu_d_rate * mx.nuc.chi_delayed[d * ng + grp];
                         }
                     }
                 }
@@ -1764,6 +1902,7 @@ impl<'a> BondarenkoXsProvider<'a> {
         Ok(())
     }
 
+    /// Normalizes `chi_p`, `chi_d`, and `beta_i` and forms total `chi = (1 - beta) chi_p + sum beta_i chi_d`.
     #[allow(
         clippy::too_many_arguments,
         reason = "in-place normalization across steady, prompt, and delayed spectrum slices"
@@ -1806,34 +1945,38 @@ impl<'a> BondarenkoXsProvider<'a> {
         }
     }
 
+    /// Resolves required and optional reaction indices from `m` for shielded microscopic XS output.
     fn resolve_shielded_rx_indices(
         m: &atome_data::Manifest,
-    ) -> Result<ShieldedRxIndices, SolverErr> {
+    ) -> Result<ShieldedRxIndices, NeutronicsError> {
         Ok(ShieldedRxIndices {
-            a: m.rx_index("absorption")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'absorption'".to_string()))?,
-            c: m.rx_index("capture")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'capture'".to_string()))?,
-            f: m.rx_index("fission")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'fission'".to_string()))?,
-            n2n: m
-                .rx_index("n2n")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'n2n'".to_string()))?,
+            a: m.rx_index("absorption").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'absorption'".to_string())
+            })?,
+            c: m.rx_index("capture").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'capture'".to_string())
+            })?,
+            f: m.rx_index("fission").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'fission'".to_string())
+            })?,
+            n2n: m.rx_index("n2n").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'n2n'".to_string())
+            })?,
             n3n: m.rx_index("n3n"),
             nnp: m.rx_index("nn_prime").or_else(|| m.rx_index("inelastic")),
-            np: m
-                .rx_index("np")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'np'".to_string()))?,
-            na: m
-                .rx_index("nalpha")
-                .ok_or_else(|| SolverErr::InvalidInput("missing 'nalpha'".to_string()))?,
+            np: m.rx_index("np").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'np'".to_string())
+            })?,
+            na: m.rx_index("nalpha").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing 'nalpha'".to_string())
+            })?,
             dest: m.rx_index("dest"),
-            ss_c: m
-                .rx_ss_index("capture")
-                .ok_or_else(|| SolverErr::InvalidInput("missing ss 'capture'".to_string()))?,
-            ss_f: m
-                .rx_ss_index("fission")
-                .ok_or_else(|| SolverErr::InvalidInput("missing ss 'fission'".to_string()))?,
+            ss_c: m.rx_ss_index("capture").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing ss 'capture'".to_string())
+            })?,
+            ss_f: m.rx_ss_index("fission").ok_or_else(|| {
+                NeutronicsError::InvalidInput("missing ss 'fission'".to_string())
+            })?,
         })
     }
 
@@ -1841,8 +1984,8 @@ impl<'a> BondarenkoXsProvider<'a> {
     /// (including zero-density daughters at infinite dilution) for Bateman matrix assembly.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if inputs/shapes fail bounds checks, or
-    /// `SolverErr::NonConverged` if Bondarenko `sigma0` iteration fails to converge.
+    /// Returns `NeutronicsError::InvalidInput` if inputs/shapes fail bounds checks, or
+    /// `NeutronicsError::NonConverged` if Bondarenko `sigma0` iteration fails to converge.
     pub fn evaluate_cell_shielded_micro_xs(
         &self,
         region_idx: usize,
@@ -1850,11 +1993,11 @@ impl<'a> BondarenkoXsProvider<'a> {
         densities_atom_per_b_cm: &[f64],
         temps_k: &[f64],
         sph_mu: Option<&[f64]>,
-    ) -> Result<ShieldedMicroXs, SolverErr> {
+    ) -> Result<ShieldedMicroXs, NeutronicsError> {
         let m = self.bundle.manifest();
         let ng = m.num_groups;
         if region_idx >= m.region_ids.len() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "region_idx out of bounds".to_string(),
             ));
         }
@@ -1915,7 +2058,8 @@ impl<'a> BondarenkoXsProvider<'a> {
                 let other_abs_inf =
                     (sa_inf_k - (sc_inf_k + sf_inf_k + snp_inf_k + sna_inf_k)).max(0.0);
                 let other_dest_inf = sr.dest.map_or(0.0, |i| {
-                    (nuc.sigma_inf[i * ng + g] - (sa_inf_k + sn2n_inf_k + sn3n_inf_k + snnp_inf_k))
+                    (nuc.sigma_inf[i * ng + g]
+                        - (sa_inf_k + sn2n_inf_k + sn3n_inf_k + snnp_inf_k))
                         .max(0.0)
                 });
 
@@ -1984,16 +2128,18 @@ pub struct ShieldedMicroXs {
     pub sigma_dest: Vec<f64>,
 }
 
+// - functions section                                                                - //
+
 /// Evaluates the exact closed-form two-group infinite-medium eigenvalue `k_inf`
 /// (`ATOME-SPEC-01` Eq. 7.2: `G = 2`, `chi_1 = 1`, `chi_2 = 0`, zero upscatter).
 /// Uses actual removal from `sig_t - sig_s0(g->g)` or `sig_a + sig_s0(1->2)` consistently
 /// (note: when `(n,2n) = 0`, `sig_t1 - sig_s0(1->1) = sig_a1 + sig_s0(1->2)`).
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if `n_groups != 2`, `cell >= n_cells`, or removal XS is non-positive.
-pub fn two_group_kinf(xs: &MacroXsField, cell: usize) -> Result<f64, SolverErr> {
+/// Returns `NeutronicsError::InvalidInput` if `n_groups != 2`, `cell >= n_cells`, or removal XS is non-positive.
+pub fn two_group_kinf(xs: &MacroXsField, cell: usize) -> Result<f64, NeutronicsError> {
     if xs.n_groups != 2 || cell >= xs.n_cells {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "two_group_kinf requires n_groups == 2 and valid cell index".to_string(),
         ));
     }
@@ -2012,7 +2158,7 @@ pub fn two_group_kinf(xs: &MacroXsField, cell: usize) -> Result<f64, SolverErr> 
     let rem1 = xs.sig_t[off] - s0.diag_entry(0);
     let rem2 = xs.sig_t[off + 1] - s0.diag_entry(1);
     if rem1 <= 0.0 || rem2 <= 0.0 {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "non-positive removal cross-section in two_group_kinf".to_string(),
         ));
     }
@@ -2020,6 +2166,10 @@ pub fn two_group_kinf(xs: &MacroXsField, cell: usize) -> Result<f64, SolverErr> 
     let nuf2 = xs.nu_sig_f[off + 1];
     Ok(nuf1 / rem1 + (sig_1_to_2 / rem1) * (nuf2 / rem2))
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -2110,8 +2260,9 @@ mod tests {
         for rx in 0..5 {
             for t in 0..n_t {
                 for s in 0..n_s0 {
-                    let val =
-                        base[rx] + slopes_t[rx] * (sqrt_t[t] - st0) + slopes_s0[rx] * ln_s0[s];
+                    let val = base[rx]
+                        + slopes_t[rx] * (sqrt_t[t] - st0)
+                        + slopes_s0[rx] * ln_s0[s];
                     for g in 0..ng {
                         f_factors[(((rx * n_t + t) * n_s0 + s) * ng) + g] = val;
                     }
@@ -2158,10 +2309,16 @@ mod tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
-                rx_ss_names: vec!["total", "capture", "fission", "elastic", "p1_transport"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
+                rx_ss_names: vec![
+                    "total",
+                    "capture",
+                    "fission",
+                    "elastic",
+                    "p1_transport",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
                 nuclide_zais: vec![922_350],
             },
             vec![1.0e-9, 5.0e-7],
@@ -2213,7 +2370,8 @@ mod tests {
                 .unwrap()
             * 1.2;
         let rem1 = xs.sig_a[0] + s12;
-        let k_eq72 = xs.nu_sig_f[0] / rem1 + (s12 / rem1) * (xs.nu_sig_f[1] / xs.sig_a[1]);
+        let k_eq72 =
+            xs.nu_sig_f[0] / rem1 + (s12 / rem1) * (xs.nu_sig_f[1] / xs.sig_a[1]);
         assert!((kinf - k_eq72).abs() < 1e-12, "kinf={kinf} k_eq72={k_eq72}");
     }
 
@@ -2300,7 +2458,8 @@ mod tests {
         assert!((xs_sph.sig_t[0] - 0.92 * xs_unit.sig_t[0]).abs() < 1e-14);
         assert!((xs_sph.d0[1] - 0.85 * xs_unit.d0[1]).abs() < 1e-14);
         assert!(
-            (xs_sph.sig_s0_cells[0].values[1] - 0.92 * xs_unit.sig_s0_cells[0].values[1]).abs()
+            (xs_sph.sig_s0_cells[0].values[1] - 0.92 * xs_unit.sig_s0_cells[0].values[1])
+                .abs()
                 < 1e-14
         );
         assert!((xs_sph.inv_vel[0] - 0.92 * xs_unit.inv_vel[0]).abs() < 1e-22);
@@ -2411,7 +2570,14 @@ mod tests {
         let bundle = synthetic_test_bundle();
         let prov = BondarenkoXsProvider::new(&bundle);
         let xs_flat = prov
-            .evaluate_cell_macro_xs_weighted(0, &[922_350], &[0.005], &[750.0], None, None)
+            .evaluate_cell_macro_xs_weighted(
+                0,
+                &[922_350],
+                &[0.005],
+                &[750.0],
+                None,
+                None,
+            )
             .unwrap();
         let xs_weighted = prov
             .evaluate_cell_macro_xs_weighted(
@@ -2449,7 +2615,10 @@ mod tests {
         let err = bad_prov
             .evaluate_cell_macro_xs(0, &[922_350], &[0.005], &[750.0], None)
             .unwrap_err();
-        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+        assert!(
+            matches!(err, NeutronicsError::InvalidInput(_)),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -2532,8 +2701,14 @@ mod tests {
                 .is_err()
         );
         assert!(
-            prov.evaluate_cell_macro_xs(0, &[nuc.zai], &[0.01], &[700.0], Some(&[0.0, 1.0]))
-                .is_err()
+            prov.evaluate_cell_macro_xs(
+                0,
+                &[nuc.zai],
+                &[0.01],
+                &[700.0],
+                Some(&[0.0, 1.0])
+            )
+            .is_err()
         );
         assert!(
             prov.evaluate_cell_macro_xs_weighted(
@@ -2750,7 +2925,8 @@ mod tests {
         for it in 0..n_t {
             for is in 0..n_s0 {
                 let off = (((idx_ss_t * n_t) + it) * n_s0 + is) * ng;
-                reg0_nuc.f_factors[off] = 0.80 + 0.05 * atome_kernel::cast::usize_to_f64(is);
+                reg0_nuc.f_factors[off] =
+                    0.80 + 0.05 * atome_kernel::cast::usize_to_f64(is);
                 let el_off = (((idx_ss_el * n_t) + it) * n_s0 + is) * ng;
                 reg0_nuc.f_factors[el_off] = 0.90;
             }

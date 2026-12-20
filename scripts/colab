@@ -16,7 +16,7 @@ Arguments:
 Options:
   --precision <tier>   fast | standard | fine | ultra | extreme (default: ultra; standard on t4)
   --tol <tier>         Optional M10 k-precision tier: precision (k<=1e-7) | basic (k<=1e-5, APOLLO3 parity)
-  --mode <mode>        full (M0-M8c suite) | m8b-only | gpu | m9 | jeff (default: full)
+  --mode <mode>        full (full GPU suite) | kernels-only | gpu | cutout | jeff (default: full)
                        Colab runs emit lightweight asset tarballs ONLY (never Typst / make docs)
                        and write numbered stage tarballs live to export/, /content/, and Drive
                        after each phase finishes so you can download and unpack them mid-run:
@@ -36,7 +36,8 @@ Options:
   --fine-1968          jeff/gpu modes: process NJOY ECCO-1968 (ign=20) and collapse 1968G->33G
                        with Atome's critical slowing-down (phi, J) spectrum
   --no-openmc          jeff/gpu modes: build the bundle without OpenMC (no pin form factors)
-  --bundle <dir>       Optional external Schema v1.5 NuclearDataBundle directory
+  --bundle <dir>       Optional external Schema v1.5/2.0 NuclearDataBundle directory
+  --replicas <N>       BEPU replica count (default: 93 on g4/h100 for two-sided 95/95 Wilks SRS; 59 otherwise)
   --refresh-oracle     Force regeneration of export/cpu_oracle fixtures
   --skip-pull          Skip git pull --ff-only if repository already exists
   --skip-pdf           Accepted (no-op: Colab is asset-only; compile PDFs locally on Mac)
@@ -58,6 +59,7 @@ PRECISION_SET=0
 TOL_TIER="${TOL:-}"
 MODE="full"
 BUNDLE_DIR=""
+BEPU_REPLICAS=""
 REFRESH_ORACLE=0
 SKIP_PULL=0
 SKIP_PDF=1
@@ -87,13 +89,18 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --mode)
-      [[ $# -ge 2 ]] || { echo "error: --mode requires full|m8b-only|gpu|m9|jeff" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "error: --mode requires full|kernels-only|gpu|cutout|jeff" >&2; exit 2; }
       MODE="$2"
       shift 2
       ;;
     --bundle)
       [[ $# -ge 2 ]] || { echo "error: --bundle requires a path" >&2; exit 2; }
       BUNDLE_DIR="$2"
+      shift 2
+      ;;
+    --replicas)
+      [[ $# -ge 2 ]] || { echo "error: --replicas requires an integer" >&2; exit 2; }
+      BEPU_REPLICAS="$2"
       shift 2
       ;;
     --refresh-oracle)
@@ -178,9 +185,9 @@ case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
 esac
 
 case "${MODE}" in
-  full|m8b-only|gpu|m9|jeff) ;;
+  full|kernels-only|gpu|cutout|jeff) ;;
   *)
-    echo "error: invalid --mode '${MODE}' (expected full | m8b-only | gpu | m9 | jeff)" >&2
+    echo "error: invalid --mode '${MODE}' (expected full | kernels-only | gpu | cutout | jeff)" >&2
     exit 2
     ;;
 esac
@@ -328,6 +335,14 @@ else
       echo "error: attached GPU '${DETECTED_NAME}' (${DETECTED_CC} -> ${EXPECTED_SLOT}) mismatches requested slot '${GPU_SLOT}'. Pass --allow-mismatch to override." >&2
       exit 1
     fi
+  fi
+fi
+
+if [[ -z "${BEPU_REPLICAS}" ]]; then
+  if [[ "${GPU_SLOT}" == "g4" || "${GPU_SLOT}" == "h100" ]]; then
+    BEPU_REPLICAS="93"
+  else
+    BEPU_REPLICAS="59"
   fi
 fi
 
@@ -522,7 +537,7 @@ if [[ "${MODE}" == "gpu" ]]; then
   # M8c pre-flight: every M8c stage on the fast tier (about a minute). If it fails, the suite
   # still runs without M8c so M0-M8b results and m0_m8_suite.csv are preserved.
   GPU_STEP="the M8c pre-flight"
-  if run_cmd make -C "${ROOT_DIR}" m8c-bench-gpu GPU_PRECISION=fast "OUT_DIR=${STAGE_DIR}/m8c_preflight"; then
+  if run_cmd make -C "${ROOT_DIR}" bepu-bench-gpu GPU_PRECISION=fast "OUT_DIR=${STAGE_DIR}/m8c_preflight"; then
     PREFLIGHT_STATUS="ok"
   else
     PREFLIGHT_STATUS="FAILED: the suite runs without its M8c stage (see logs/colab_run.log)"
@@ -596,7 +611,7 @@ if [[ "${MODE}" == "full" || "${MODE}" == "gpu" ]]; then
 
     run_stage_continue "M8c steady BEPU" make -C "${ROOT_DIR}" report-assets-gpu \
       "GPU_SLOT=${GPU_SLOT}" "GPU_PRECISION=${PRECISION}" "GPU_PHASE=m8c" \
-      M8C_REPORT_STAGES=steady ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
+      M8C_REPORT_STAGES=steady "M8C_REPORT_REPLICAS=${BEPU_REPLICAS}" ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
     publish_tar "atome_${GPU_SLOT}_06_m8c_steady.tar.gz" \
       "docs/results_gpu/${GPU_SLOT}/m0_m8_suite.csv" \
       "docs/results_gpu/${GPU_SLOT}/m8c_bench/m8c_summary.csv" \
@@ -604,26 +619,26 @@ if [[ "${MODE}" == "full" || "${MODE}" == "gpu" ]]; then
 
     run_stage_continue "M8c transient BEPU" make -C "${ROOT_DIR}" report-assets-gpu \
       "GPU_SLOT=${GPU_SLOT}" "GPU_PRECISION=${PRECISION}" "GPU_PHASE=m8c" \
-      M8C_REPORT_STAGES=transient ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
+      M8C_REPORT_STAGES=transient "M8C_REPORT_REPLICAS=${BEPU_REPLICAS}" ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"} || true
     publish_tar "atome_${GPU_SLOT}_07_m8c_transient.tar.gz" \
       "docs/results_gpu/${GPU_SLOT}/m0_m8_suite.csv" \
       "docs/results_gpu/${GPU_SLOT}/m8c_bench/m8c_summary.csv" \
       "docs/results_gpu/${GPU_SLOT}/m8c_bench/transient_crw" \
       "docs/results_gpu/${GPU_SLOT}/m8c_bench/transient_ulof"
   fi
-elif [[ "${MODE}" == "m9" ]]; then
+elif [[ "${MODE}" == "cutout" ]]; then
   GPU_STEP="M9 Tier 3 pin cutout"
   SLOT_DIR="${ROOT_DIR}/docs/results_gpu/${GPU_SLOT}"
   run_cmd mkdir -p "${SLOT_DIR}"
-  run_cmd make -C "${ROOT_DIR}" m9-bench-gpu \
+  run_cmd make -C "${ROOT_DIR}" pin-cutout-bench-gpu \
     "GPU_PRECISION=${PRECISION}" \
     "OUT_DIR=${SLOT_DIR}" \
     ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
   publish_tar "atome_${GPU_SLOT}_09_m9.tar.gz" "docs/results_gpu/${GPU_SLOT}/m9_bench"
-elif [[ "${MODE}" == "m8b-only" ]]; then
+elif [[ "${MODE}" == "kernels-only" ]]; then
   STAGE_OUT="${CACHE_BASE}/m8b_runs/${GPU_SLOT}"
   SLOT_DIR="${ROOT_DIR}/docs/results_gpu/${GPU_SLOT}"
-  run_cmd make -C "${ROOT_DIR}" m8b-bench \
+  run_cmd make -C "${ROOT_DIR}" gpu-kernels-bench \
     "OUT_DIR=${STAGE_OUT}" \
     "GPU_PRECISION=${PRECISION}" \
     "ORACLE_DIR=${ORACLE_DIR}" \
@@ -701,8 +716,8 @@ run_jeff33() {
   else
     build_jeff_bundle || return 1
   fi
-  run_cmd make -C "${ROOT_DIR}" m8c-bench-gpu "BUNDLE=${JEFF_BUNDLE}" M8C_STAGES=steady \
-    "GPU_PRECISION=${PRECISION}" "OUT_DIR=${STAGE_DIR}/m8c_jeff33" || return 1
+  run_cmd make -C "${ROOT_DIR}" bepu-bench-gpu "BUNDLE=${JEFF_BUNDLE}" BEPU_STAGES=steady \
+    "BEPU_REPLICAS=${BEPU_REPLICAS}" "GPU_PRECISION=${PRECISION}" "OUT_DIR=${STAGE_DIR}/m8c_jeff33" || return 1
 }
 
 # jeff mode: build the bundle on the CPU and check it with a fast CPU M8c steady run.
@@ -713,8 +728,8 @@ if [[ "${MODE}" == "jeff" ]]; then
     [[ "${DRY_RUN}" -eq 0 ]] && stage_jeff_bundle_artifacts
     publish_tar "atome_jeff_01_bundle.tar.gz" "export/colab_jeff/jeff33_bundle"
     GPU_STEP="the fast CPU check of the bundle"
-    if run_cmd make -C "${ROOT_DIR}" m8c-bench "BUNDLE=${JEFF_BUNDLE}" M8C_STAGES=steady PRECISION=fast \
-      M8C_LANES=4 "OUT_DIR=${STAGE_DIR}/m8c_jeff33_fast"; then
+    if run_cmd make -C "${ROOT_DIR}" bepu-bench "BUNDLE=${JEFF_BUNDLE}" BEPU_STAGES=steady PRECISION=fast \
+      BEPU_LANES=4 "OUT_DIR=${STAGE_DIR}/m8c_jeff33_fast"; then
       JEFF_STATUS="built and checked (fast CPU M8c steady run)"
       publish_tar "atome_jeff_02_check.tar.gz" "export/colab_jeff/m8c_jeff33_fast"
     else

@@ -1,6 +1,14 @@
-//! Creusot-verified canonical ZAI nuclide encoding and decoding (Milestone 1, C1).
+// SPDX-License-Identifier: MIT
+
+//! Creusot-verified canonical `ZAI` nuclide encoding and decoding (Milestone 1, `C1`).
+//!
+//! Encodes `(Z, A, M)` triples into `ZAI = 10000 * Z + 10 * A + M` with zero overflow,
+//! proves encode/decode bijectivity over valid IUPAC bounds (`Z <= 118, A <= 300, M <= 9`),
+//! and classifies reserved lumped fission product (`LFP`) keys in `[9_900_000, 9_909_999]`.
 
 use creusot_std::prelude::*;
+
+// - constants section                                                                - //
 
 /// Maximum supported IUPAC atomic number `Z`.
 pub const Z_MAX: u32 = 118;
@@ -14,6 +22,8 @@ pub const MAX_PHYSICAL_ZAI: u32 = Z_MAX * 10_000 + A_MAX * 10 + M_MAX;
 pub const LFP_MIN: u32 = 9_900_000;
 /// Inclusive maximum reserved key for lumped fission products (`LFP`).
 pub const LFP_MAX: u32 = 9_909_999;
+
+// - functions section                                                                - //
 
 /// Predicate defining valid physical `(Z, A, M)` nuclide triples.
 #[logic(open)]

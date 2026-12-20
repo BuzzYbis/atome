@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Device-resident GPU backend of `atome_neutronics::solve_eigenvalue_cmfd_resident`
 //! (`--features cuda`).
 //!
@@ -9,14 +11,15 @@
 //! ratio per node; the sweeps, fission sources, deltas and residual run on the device. Every new
 //! kernel launch goes through [`crate::launch::CheckedLaunch`] with Creusot-`C30`-checked extents.
 
+use crate::CudaError;
 use std::sync::Arc;
 
-use atome_data::{EigenTol, FluxVec, SolverErr};
+use atome_data::{EigenTol, FluxVec};
 use atome_kernel::launch::{checked_extent2, i32_count, i64_count, reduce_launch_grid};
 use atome_neutronics::{
-    CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSystem, EigenConfig, EigenSolution,
-    HostRestrict, MultiGroupOperator, ResidentCmfdBackend, ResidentTables, coarse_eigen_iterate,
-    wielandt_solve,
+    CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSystem, EigenConfig,
+    EigenSolution, HostRestrict, MultiGroupOperator, ResidentCmfdBackend, ResidentTables,
+    coarse_eigen_iterate, wielandt_solve,
 };
 use cudarc::driver::{CudaSlice, CudaStream};
 
@@ -32,8 +35,12 @@ use crate::launch::CheckedLaunch;
 mod batched;
 pub use batched::GpuBatchedResidentCmfd;
 
+// - constants section                                                                - //
+
 /// Threads per block of every resident kernel launch.
 const BLOCK: u32 = 256;
+
+// - structures section                                                               - //
 
 /// Cumulative timings and traffic of one resident solve (filled while the backend lives).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -65,23 +72,32 @@ pub struct ResidentGpuStats {
     pub device_bytes: usize,
 }
 
-fn dev_err(what: &str, e: impl std::fmt::Debug) -> SolverErr {
-    SolverErr::InvalidInput(format!("resident CMFD {what}: {e:?}"))
+// - functions section                                                                - //
+
+/// Formats a resident-CMFD CUDA error as [`CudaError::InvalidInput`].
+fn dev_err(what: &str, e: impl std::fmt::Debug) -> CudaError {
+    CudaError::InvalidInput(format!("resident CMFD {what}: {e:?}"))
 }
 
+/// Saturating wall-clock elapsed time `[ns]` since `t0`.
 fn elapsed_ns(t0: std::time::Instant) -> u64 {
     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn to_i32_vec(src: &[u32], what: &str) -> Result<Vec<i32>, SolverErr> {
+/// Converts a `u32` index/offset table to the CUDA kernels' signed `int` representation.
+fn to_i32_vec(src: &[u32], what: &str) -> Result<Vec<i32>, CudaError> {
     src.iter()
         .map(|&v| {
             i32::try_from(v).map_err(|_| {
-                SolverErr::InvalidInput(format!("resident CMFD {what} index {v} exceeds i32"))
+                CudaError::InvalidInput(format!(
+                    "resident CMFD {what} index {v} exceeds i32"
+                ))
             })
         })
         .collect()
 }
+
+// - structures section                                                               - //
 
 /// Kernel counts of one problem, checked to fit the kernels' `int` / `long long` parameters.
 struct Counts {
@@ -102,16 +118,23 @@ struct Counts {
 }
 
 impl Counts {
-    fn new(t: &ResidentTables<'_>) -> Result<Self, SolverErr> {
+    // constructors
+    /// Validates `C27` fixed-block or `C33` variable-partition tables and checks that all counts
+    /// fit the kernels' `int` / `long long` parameters.
+    fn new(t: &ResidentTables<'_>) -> Result<Self, CudaError> {
         let fit = |v: usize, what: &str| {
             i32_count(v).ok_or_else(|| {
-                SolverErr::InvalidInput(format!("resident CMFD {what}={v} exceeds a kernel int"))
+                CudaError::InvalidInput(format!(
+                    "resident CMFD {what}={v} exceeds a kernel int"
+                ))
             })
         };
-        let cells_groups = checked_extent2(t.n_cells, t.n_groups)
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD extent overflow".to_owned()))?;
-        let total = checked_extent2(cells_groups, 2)
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD extent overflow".to_owned()))?;
+        let cells_groups = checked_extent2(t.n_cells, t.n_groups).ok_or_else(|| {
+            CudaError::InvalidInput("resident CMFD extent overflow".to_owned())
+        })?;
+        let total = checked_extent2(cells_groups, 2).ok_or_else(|| {
+            CudaError::InvalidInput("resident CMFD extent overflow".to_owned())
+        })?;
         let var_partition = !t.node_indptr.is_empty();
         if var_partition {
             if t.node_indptr.len() != t.n_nodes + 1
@@ -126,12 +149,12 @@ impl Counts {
                     .flatten()
                     != Some(t.n_cells)
             {
-                return Err(SolverErr::InvalidInput(
+                return Err(CudaError::InvalidInput(
                     "resident CMFD variable partition tables invalid (C33)".to_owned(),
                 ));
             }
         } else if t.n_nodes.checked_mul(t.block) != Some(t.n_cells) {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "resident CMFD nodes do not tile the cells (C27)".to_owned(),
             ));
         }
@@ -150,7 +173,9 @@ impl Counts {
             ncif: fit(t.cif_area.len(), "n_cif")?,
             nbnd: fit(t.bnd_area.len(), "n_bnd")?,
             total_l: i64_count(total).ok_or_else(|| {
-                SolverErr::InvalidInput("resident CMFD extent exceeds long long".to_owned())
+                CudaError::InvalidInput(
+                    "resident CMFD extent exceeds long long".to_owned(),
+                )
             })?,
         })
     }
@@ -189,14 +214,20 @@ fn up<T: cudarc::driver::DeviceRepr + Default + Copy>(
     stream: &Arc<CudaStream>,
     src: &[T],
     what: &str,
-) -> Result<CudaSlice<T>, SolverErr> {
+) -> Result<CudaSlice<T>, CudaError> {
     let one = [T::default()];
     let host = if src.is_empty() { &one[..] } else { src };
     stream.clone_htod(host).map_err(|e| dev_err(what, e))
 }
 
 impl DevTables {
-    fn upload(stream: &Arc<CudaStream>, t: &ResidentTables<'_>) -> Result<Self, SolverErr> {
+    // constructors
+    /// Uploads static restriction, coarse-face, boundary, and fission cross-section tables; swaps
+    /// `chi` and `nu_sig_f` in adjoint mode so `cmfd_fission_f64` applies `F^T`.
+    fn upload(
+        stream: &Arc<CudaStream>,
+        t: &ResidentTables<'_>,
+    ) -> Result<Self, CudaError> {
         let f_prod = if t.adjoint {
             Some(up(stream, t.chi, "fission production")?)
         } else {
@@ -255,17 +286,22 @@ struct Kern<'k> {
 }
 
 impl Kern<'_> {
-    fn grid(n: usize) -> Result<u32, SolverErr> {
+    // functions
+    /// Returns the 1D launch grid covering `n` items with [`BLOCK`] threads.
+    fn grid(n: usize) -> Result<u32, CudaError> {
         crate::kernels::checked_grid_1d(n, BLOCK)
     }
 
-    fn reduce_grid(n: usize) -> Result<(u32, usize), SolverErr> {
-        let cap = u32::try_from(PCG_REDUCE_MAX_BLOCKS)
-            .map_err(|_| SolverErr::InvalidInput("reduction cap exceeds u32".to_owned()))?;
+    /// Returns the capped reduction grid `(grid_u32, grid_usize)` bounded by `PCG_REDUCE_MAX_BLOCKS`.
+    fn reduce_grid(n: usize) -> Result<(u32, usize), CudaError> {
+        let cap = u32::try_from(PCG_REDUCE_MAX_BLOCKS).map_err(|_| {
+            CudaError::InvalidInput("reduction cap exceeds u32".to_owned())
+        })?;
         let grid = reduce_launch_grid(n, cap)
-            .ok_or_else(|| SolverErr::InvalidInput("empty reduction cap".to_owned()))?;
-        let g = usize::try_from(grid)
-            .map_err(|_| SolverErr::InvalidInput("reduction grid exceeds usize".to_owned()))?;
+            .ok_or_else(|| CudaError::InvalidInput("empty reduction cap".to_owned()))?;
+        let g = usize::try_from(grid).map_err(|_| {
+            CudaError::InvalidInput("reduction grid exceeds usize".to_owned())
+        })?;
         Ok((grid, g))
     }
 
@@ -275,7 +311,7 @@ impl Kern<'_> {
         alpha: f64,
         src: &CudaSlice<f64>,
         dst: &mut CudaSlice<f64>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         let n = self.c.total;
         CheckedLaunch::new(
             self.stream,
@@ -290,7 +326,7 @@ impl Kern<'_> {
     }
 
     /// `x *= alpha` over the full flux extent.
-    fn scale(&self, alpha: f64, x: &mut CudaSlice<f64>) -> Result<(), SolverErr> {
+    fn scale(&self, alpha: f64, x: &mut CudaSlice<f64>) -> Result<(), CudaError> {
         let n = self.c.total;
         CheckedLaunch::new(self.stream, &self.lib.cmfd_scale_f64, "cmfd_scale_f64")?
             .long(&self.c.total_l)
@@ -300,7 +336,11 @@ impl Kern<'_> {
     }
 
     /// `y = F x` (`F^T x` for the adjoint: the tables swap production and spectrum).
-    fn fission(&self, x: &CudaSlice<f64>, y: &mut CudaSlice<f64>) -> Result<(), SolverErr> {
+    fn fission(
+        &self,
+        x: &CudaSlice<f64>,
+        y: &mut CudaSlice<f64>,
+    ) -> Result<(), CudaError> {
         let (nc, ng) = (self.c.n_cells, self.c.n_groups);
         let f_prod = self.t.f_prod.as_ref().unwrap_or(&self.t.prod);
         CheckedLaunch::new(self.stream, &self.lib.cmfd_fission_f64, "cmfd_fission_f64")?
@@ -322,7 +362,7 @@ impl Kern<'_> {
         part: &mut CudaSlice<f64>,
         host_part: &mut [f64],
         stats: &mut ResidentGpuStats,
-    ) -> Result<[f64; 3], SolverErr> {
+    ) -> Result<[f64; 3], CudaError> {
         let n = self.c.total;
         let (grid, g) = Self::reduce_grid(n)?;
         CheckedLaunch::new(
@@ -345,12 +385,13 @@ impl Kern<'_> {
         Ok(s)
     }
 
+    /// Downloads `out.len()` reduction partials from `part` and updates `stats.bytes_moved`.
     fn read(
         &self,
         part: &CudaSlice<f64>,
         out: &mut [f64],
         stats: &mut ResidentGpuStats,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), CudaError> {
         let len = out.len();
         self.stream
             .memcpy_dtoh(&part.slice(..len), out)
@@ -359,6 +400,8 @@ impl Kern<'_> {
         Ok(())
     }
 }
+
+// - functions section                                                                - //
 
 /// `sum_g ||A_g x_g - (rhs_g + S phi0)||^2` with `phi0` rebuilt from `x`: the residual of the
 /// multigroup system `M x = rhs` (in-scatter included), group by group on the device, summed in
@@ -374,17 +417,20 @@ fn device_residual_sq(
     (rhs, x, phi0_cell): (&CudaSlice<f64>, &CudaSlice<f64>, &mut CudaSlice<f64>),
     (part, host_part): (&mut CudaSlice<f64>, &mut [f64]),
     stats: &mut ResidentGpuStats,
-) -> Result<f64, SolverErr> {
+) -> Result<f64, CudaError> {
     let (nc, ng) = (k.c.n_cells, k.c.n_groups);
     let dof_g = 2 * nc;
     sp3.launch_init_phi0_cell_all(k.stream, nc, ng, x, phi0_cell)?;
-    let dof_l = i64_count(dof_g)
-        .ok_or_else(|| SolverErr::InvalidInput("group extent exceeds long long".to_owned()))?;
+    let dof_l = i64_count(dof_g).ok_or_else(|| {
+        CudaError::InvalidInput("group extent exceeds long long".to_owned())
+    })?;
     let (grid, gsz) = Kern::reduce_grid(dof_g)?;
     let mut sum = 0.0_f64;
     let mut moved = 0_usize;
     for g in 0..ng {
-        sp3.launch_group_scatter_rhs(k.stream, nc, ng, g, rhs, dedup, phi0_cell, &mut ws.b)?;
+        sp3.launch_group_scatter_rhs(
+            k.stream, nc, ng, g, rhs, dedup, phi0_cell, &mut ws.b,
+        )?;
         k.stream
             .memcpy_dtod(&x.slice(g * dof_g..(g + 1) * dof_g), &mut ws.x)
             .map_err(|e| dev_err("residual group copy", e))?;
@@ -407,6 +453,8 @@ fn device_residual_sq(
     }
     Ok(sum)
 }
+
+// - structures section                                                               - //
 
 /// Device-resident [`ResidentCmfdBackend`] (`--features cuda`).
 pub struct GpuResidentCmfd<'a> {
@@ -438,11 +486,12 @@ pub struct GpuResidentCmfd<'a> {
 }
 
 impl<'a> GpuResidentCmfd<'a> {
+    // constructors
     /// Prepares the session operator for `op` (direction from `tables`), uploads the restriction
     /// and fission tables and allocates the resident vectors.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if a count does not fit the kernels, the operator has no
+    /// Returns [`CudaError::InvalidInput`] if a count does not fit the kernels, the operator has no
     /// deduplicated device scatter, or a CUDA allocation / upload fails.
     pub fn new(
         rt: &'a crate::context::CudaRuntime,
@@ -451,7 +500,7 @@ impl<'a> GpuResidentCmfd<'a> {
         op: &'a MultiGroupOperator,
         tables: &ResidentTables<'_>,
         stats: &'a mut ResidentGpuStats,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         Self::init_inner(rt, lib, cache, Some(op), op, tables, stats)
     }
 
@@ -459,7 +508,7 @@ impl<'a> GpuResidentCmfd<'a> {
     /// borrow on `op`, letting callers drop host operators immediately after preparing each lane.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if a count does not fit the kernels, the operator has no
+    /// Returns [`CudaError::InvalidInput`] if a count does not fit the kernels, the operator has no
     /// deduplicated device scatter, or a CUDA allocation / upload fails.
     pub fn new_streaming(
         rt: &'a crate::context::CudaRuntime,
@@ -468,10 +517,12 @@ impl<'a> GpuResidentCmfd<'a> {
         op: &MultiGroupOperator,
         tables: &ResidentTables<'_>,
         stats: &'a mut ResidentGpuStats,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         Self::init_inner(rt, lib, cache, None, op, tables, stats)
     }
 
+    /// Shared initializer for [`Self::new`] (retains `op` for optional GPU Wielandt fallback) and
+    /// [`Self::new_streaming`] (uploads `op` into `cache` without keeping a borrow on it).
     fn init_inner(
         rt: &'a crate::context::CudaRuntime,
         lib: &'a GpuKernelLibrary,
@@ -480,19 +531,19 @@ impl<'a> GpuResidentCmfd<'a> {
         op: &MultiGroupOperator,
         tables: &ResidentTables<'_>,
         stats: &'a mut ResidentGpuStats,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         let t0 = std::time::Instant::now();
         let stream = rt.context().default_stream();
         let c = Counts::new(tables)?;
         if c.total != op.total_dof() {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "resident CMFD tables do not match the operator".to_owned(),
             ));
         }
         let up_bytes = cache.prepare_for_multigroup(lib, &stream, op, tables.adjoint)?;
         stats.bytes_moved = stats.bytes_moved.saturating_add(up_bytes);
         if cache.dedup.is_none() {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "resident CMFD needs the deduplicated device scatter".to_owned(),
             ));
         }
@@ -503,7 +554,8 @@ impl<'a> GpuResidentCmfd<'a> {
                 .map_err(|e| dev_err(what, e))
         };
         let n_faces = c.n_cif + c.n_bnd;
-        let device_coarse = gpu_device_coarse_enabled() && c.n_nodes >= DEVICE_COARSE_MIN_NODES;
+        let device_coarse =
+            gpu_device_coarse_enabled() && c.n_nodes >= DEVICE_COARSE_MIN_NODES;
         let me = Self {
             sp3: GpuSp3Solver::new(rt, lib),
             rt,
@@ -544,7 +596,11 @@ impl<'a> GpuResidentCmfd<'a> {
 
     /// Overwrites one resident vector (`0` `phi`, `1` `q`, `2` `phi_w`, `3` `q_w`) from the host.
     #[cfg(test)]
-    pub(crate) fn debug_upload(&mut self, which: usize, data: &[f64]) -> Result<(), SolverErr> {
+    pub(crate) fn debug_upload(
+        &mut self,
+        which: usize,
+        data: &[f64],
+    ) -> Result<(), CudaError> {
         let dst = match which {
             0 => &mut self.phi,
             1 => &mut self.q,
@@ -558,7 +614,11 @@ impl<'a> GpuResidentCmfd<'a> {
 
     /// Copies one resident vector (`0` `phi`, `1` `q`, `2` `phi_w`, `3` `q_w`) to the host.
     #[cfg(test)]
-    pub(crate) fn debug_download(&self, which: usize, out: &mut [f64]) -> Result<(), SolverErr> {
+    pub(crate) fn debug_download(
+        &self,
+        which: usize,
+        out: &mut [f64],
+    ) -> Result<(), CudaError> {
         let src = match which {
             0 => &self.phi,
             1 => &self.q,
@@ -581,14 +641,15 @@ impl<'a> GpuResidentCmfd<'a> {
         work: bool,
         scale: f64,
         inner_cfg: (f64, bool, usize),
-    ) -> Result<[f64; 3], SolverErr> {
+    ) -> Result<[f64; 3], CudaError> {
         let t0 = std::time::Instant::now();
         let (inner_tol, allow_upscatter, max_inner) = inner_cfg;
         // The CPU sweep's rules (`solve_group_sweep_into`): with upscatter, Gauss-Seidel passes over
         // the groups with a tightened within-group tolerance until `||rhs - M x|| <= 4 tol ||rhs||`.
         if self.has_upscatter && !allow_upscatter {
-            return Err(SolverErr::InvalidInput(
-                "nonzero thermal upscatter present while allow_upscatter=false".to_owned(),
+            return Err(CudaError::InvalidInput(
+                "nonzero thermal upscatter present while allow_upscatter=false"
+                    .to_owned(),
             ));
         }
         let upscat = allow_upscatter;
@@ -613,18 +674,18 @@ impl<'a> GpuResidentCmfd<'a> {
             cmfd_bufs,
             ..
         } = &mut *self.cache;
-        let bufs = cmfd_bufs
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD session buffers".to_owned()))?;
-        let cached = cached
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD cached BSR".to_owned()))?;
-        let ws = ws
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD PCG workspace".to_owned()))?;
+        let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("resident CMFD session buffers".to_owned())
+        })?;
+        let cached = cached.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("resident CMFD cached BSR".to_owned())
+        })?;
+        let ws = ws.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("resident CMFD PCG workspace".to_owned())
+        })?;
         let dedup = dedup
             .as_ref()
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD scatter".to_owned()))?;
+            .ok_or_else(|| CudaError::InvalidInput("resident CMFD scatter".to_owned()))?;
         let (src, start) = if work {
             (&self.q_w, &self.phi_w)
         } else {
@@ -690,7 +751,7 @@ impl<'a> GpuResidentCmfd<'a> {
                 break;
             }
             if pass + 1 == max_passes {
-                return Err(SolverErr::NonConverged(
+                return Err(CudaError::NonConverged(
                     "device upscatter Gauss-Seidel sweep did not converge".to_owned(),
                 ));
             }
@@ -710,17 +771,16 @@ impl<'a> GpuResidentCmfd<'a> {
     }
 
     /// `(phi, q)` (or the work pair) `= (x, F x) * inv` from the session sweep buffers.
-    fn take_sweep(&mut self, work: bool, inv: f64) -> Result<(), SolverErr> {
+    fn take_sweep(&mut self, work: bool, inv: f64) -> Result<(), CudaError> {
         let k = Kern {
             lib: self.lib,
             stream: &self.stream,
             c: &self.c,
             t: &self.t,
         };
-        let bufs =
-            self.cache.cmfd_bufs.as_ref().ok_or_else(|| {
-                SolverErr::InvalidInput("resident CMFD session buffers".to_owned())
-            })?;
+        let bufs = self.cache.cmfd_bufs.as_ref().ok_or_else(|| {
+            CudaError::InvalidInput("resident CMFD session buffers".to_owned())
+        })?;
         let (phi, q) = if work {
             (&mut self.phi_w, &mut self.q_w)
         } else {
@@ -731,7 +791,7 @@ impl<'a> GpuResidentCmfd<'a> {
     }
 
     /// `q = F phi` (or the work pair) and `||q||`.
-    fn fission_norm(&mut self, work: bool) -> Result<f64, SolverErr> {
+    fn fission_norm(&mut self, work: bool) -> Result<f64, CudaError> {
         let k = Kern {
             lib: self.lib,
             stream: &self.stream,
@@ -749,7 +809,7 @@ impl<'a> GpuResidentCmfd<'a> {
     }
 
     /// Scales the pair (`phi`, `q`) or the work pair by `inv`.
-    fn scale_pair(&mut self, work: bool, inv: f64) -> Result<(), SolverErr> {
+    fn scale_pair(&mut self, work: bool, inv: f64) -> Result<(), CudaError> {
         let k = Kern {
             lib: self.lib,
             stream: &self.stream,
@@ -766,7 +826,10 @@ impl<'a> GpuResidentCmfd<'a> {
     }
 
     /// Device-only restriction of `phi` into `out` (ignores host views; shared by streaming batched CMFD).
-    pub(crate) fn restrict_device(&mut self, out: &mut CoarseRestriction) -> Result<(), SolverErr> {
+    pub(crate) fn restrict_device(
+        &mut self,
+        out: &mut CoarseRestriction,
+    ) -> Result<(), CudaError> {
         let t0 = std::time::Instant::now();
         let (nc, ng, nn) = (self.c.n_cells, self.c.n_groups, self.c.n_nodes);
         let xs_len = nc * ng;
@@ -849,6 +912,7 @@ impl<'a> GpuResidentCmfd<'a> {
         self.stream
             .memcpy_dtoh(&self.j0.slice(..n_faces), &mut out.j0[..n_faces])
             .map_err(|e| dev_err("face current download", e))?;
+        // Unpack `[7][n_nodes]` SoA node restriction fields downloaded from `cmfd_aggregate_nodes_1g*`.
         for (k, dst) in [
             &mut out.raw,
             &mut out.pos,
@@ -873,7 +937,11 @@ impl<'a> GpuResidentCmfd<'a> {
 }
 
 impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
-    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, SolverErr> {
+    // required functions
+    fn init_warm(
+        &mut self,
+        phi: &[f64],
+    ) -> Result<bool, atome_neutronics::NeutronicsError> {
         if phi.len() != self.c.total {
             return Ok(false);
         }
@@ -891,7 +959,7 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         Ok(false)
     }
 
-    fn init_flat(&mut self) -> Result<(), SolverErr> {
+    fn init_flat(&mut self) -> Result<(), atome_neutronics::NeutronicsError> {
         let n_pairs = self.c.n_cells * self.c.n_groups;
         CheckedLaunch::new(
             &self.stream,
@@ -904,31 +972,32 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         .launch(Kern::grid(n_pairs)?, BLOCK)?;
         let q0_norm = self.fission_norm(false)?;
         if q0_norm <= 1.0e-30 || !q0_norm.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(
                 "initial fission source is zero (non-fissile core)".to_owned(),
             ));
         }
-        self.scale_pair(false, 1.0 / q0_norm)
+        Ok(self.scale_pair(false, 1.0 / q0_norm)?)
     }
 
     fn init_sweep(
         &mut self,
         inner_cfg: (f64, bool, usize),
         rayleigh: bool,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, atome_neutronics::NeutronicsError> {
         let [qq, qq_t, bb] = self.sweep_and_dots(false, 1.0, inner_cfg)?;
         let mut k0 = 0.0_f64;
         if rayleigh {
             if qq_t <= 0.0 || !qq_t.is_finite() {
-                return Err(SolverErr::NonConverged(
-                    "initial fine sweep produced non-positive Rayleigh quotient".to_owned(),
+                return Err(atome_neutronics::NeutronicsError::NonConverged(
+                    "initial fine sweep produced non-positive Rayleigh quotient"
+                        .to_owned(),
                 ));
             }
             k0 = qq_t / qq;
         }
         let qn = bb.sqrt();
         if !rayleigh && (qn <= 1.0e-30 || !qn.is_finite()) {
-            return Err(SolverErr::NonConverged(
+            return Err(atome_neutronics::NeutronicsError::NonConverged(
                 "fission source vanished during a CMFD start sweep".to_owned(),
             ));
         }
@@ -940,17 +1009,21 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         &mut self,
         _host: &HostRestrict<'_>,
         out: &mut CoarseRestriction,
-    ) -> Result<(), SolverErr> {
-        self.restrict_device(out)
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
+        Ok(self.restrict_device(out)?)
     }
 
-    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, SolverErr> {
+    fn prolong_work(
+        &mut self,
+        ratio: Option<&[f64]>,
+    ) -> Result<bool, atome_neutronics::NeutronicsError> {
         if let Some(ratio) = ratio {
             let t0 = std::time::Instant::now();
             self.stream
                 .memcpy_htod(ratio, &mut self.ratio)
                 .map_err(|e| dev_err("ratio upload", e))?;
-            self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(ratio.len() * 8);
+            self.stats.bytes_moved =
+                self.stats.bytes_moved.saturating_add(ratio.len() * 8);
             self.stats.h2d_ns = self.stats.h2d_ns.saturating_add(elapsed_ns(t0));
             let n_pairs = self.c.n_cells * self.c.n_groups;
             if self.c.var_partition {
@@ -967,14 +1040,18 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
                 .dst_f64(&mut self.phi_w, self.c.total)
                 .launch(Kern::grid(n_pairs)?, BLOCK)?;
             } else {
-                CheckedLaunch::new(&self.stream, &self.lib.cmfd_prolong_f64, "cmfd_prolong_f64")?
-                    .int(&self.c.nc)
-                    .int(&self.c.ng)
-                    .int(&self.c.block)
-                    .src_f64(&self.ratio, self.c.n_nodes)
-                    .src_f64(&self.phi, self.c.total)
-                    .dst_f64(&mut self.phi_w, self.c.total)
-                    .launch(Kern::grid(n_pairs)?, BLOCK)?;
+                CheckedLaunch::new(
+                    &self.stream,
+                    &self.lib.cmfd_prolong_f64,
+                    "cmfd_prolong_f64",
+                )?
+                .int(&self.c.nc)
+                .int(&self.c.ng)
+                .int(&self.c.block)
+                .src_f64(&self.ratio, self.c.n_nodes)
+                .src_f64(&self.phi, self.c.total)
+                .dst_f64(&mut self.phi_w, self.c.total)
+                .launch(Kern::grid(n_pairs)?, BLOCK)?;
             }
             let qn = self.fission_norm(true)?;
             if qn > 1.0e-30 && qn.is_finite() {
@@ -991,24 +1068,28 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         Ok(false)
     }
 
-    fn sweep_work(&mut self, k: &mut f64, inner_cfg: (f64, bool, usize)) -> Result<(), SolverErr> {
+    fn sweep_work(
+        &mut self,
+        k: &mut f64,
+        inner_cfg: (f64, bool, usize),
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let [qq, qq_t, bb] = self.sweep_and_dots(true, 1.0 / *k, inner_cfg)?;
         if qq_t <= 0.0 || !qq_t.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(atome_neutronics::NeutronicsError::NonConverged(
                 "fine-group sweep produced non-positive Rayleigh quotient".to_owned(),
             ));
         }
         *k *= qq_t / qq;
         let qn = bb.sqrt();
         if qn <= 1.0e-30 || !qn.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(atome_neutronics::NeutronicsError::NonConverged(
                 "fission source norm collapsed during CMFD fine sweep".to_owned(),
             ));
         }
-        self.take_sweep(true, 1.0 / qn)
+        Ok(self.take_sweep(true, 1.0 / qn)?)
     }
 
-    fn deltas(&mut self) -> Result<(f64, f64), SolverErr> {
+    fn deltas(&mut self) -> Result<(f64, f64), atome_neutronics::NeutronicsError> {
         let n = self.c.total;
         let (grid, g) = Kern::reduce_grid(n)?;
         CheckedLaunch::new(
@@ -1030,6 +1111,7 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
             t: &self.t,
         };
         k.read(&self.part, &mut self.host_part[..3 * g], self.stats)?;
+        // `cmfd_delta_partials_f64` emits `[max|dphi|, max|phi|, sum dq^2]` per block.
         let (mut md, mut ma, mut sq) = (0.0_f64, 0.0_f64, 0.0_f64);
         for blk in self.host_part[..3 * g].as_chunks::<3>().0 {
             md = md.max(blk[0]);
@@ -1044,13 +1126,13 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         std::mem::swap(&mut self.q, &mut self.q_w);
     }
 
-    fn save_best(&mut self) -> Result<(), SolverErr> {
+    fn save_best(&mut self) -> Result<(), atome_neutronics::NeutronicsError> {
         self.stream
             .memcpy_dtod(&self.phi, &mut self.best)
-            .map_err(|e| dev_err("best copy", e))
+            .map_err(|e| dev_err("best copy", e).into())
     }
 
-    fn residual(&mut self, k_eig: f64) -> Result<f64, SolverErr> {
+    fn residual(&mut self, k_eig: f64) -> Result<f64, atome_neutronics::NeutronicsError> {
         let k = Kern {
             lib: self.lib,
             stream: &self.stream,
@@ -1066,7 +1148,7 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         )?;
         let f_norm = qq.sqrt();
         if f_norm <= 1.0e-30 || !f_norm.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(atome_neutronics::NeutronicsError::NonConverged(
                 "fission source F * Phi vanished".to_owned(),
             ));
         }
@@ -1077,18 +1159,26 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
             cmfd_bufs,
             ..
         } = &mut *self.cache;
-        let bufs = cmfd_bufs
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD session buffers".to_owned()))?;
-        let cached = cached
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD cached BSR".to_owned()))?;
-        let ws = ws
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD PCG workspace".to_owned()))?;
-        let dedup = dedup
-            .as_ref()
-            .ok_or_else(|| SolverErr::InvalidInput("resident CMFD scatter".to_owned()))?;
+        let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "resident CMFD session buffers".to_owned(),
+            )
+        })?;
+        let cached = cached.as_mut().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "resident CMFD cached BSR".to_owned(),
+            )
+        })?;
+        let ws = ws.as_mut().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "resident CMFD PCG workspace".to_owned(),
+            )
+        })?;
+        let dedup = dedup.as_ref().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "resident CMFD scatter".to_owned(),
+            )
+        })?;
         k.scale_copy(1.0 / k_eig, &self.q, &mut bufs.d_rhs_all)?;
         let sum = device_residual_sq(
             &self.sp3,
@@ -1101,9 +1191,13 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         Ok(sum.sqrt() / f_norm)
     }
 
-    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn download(
+        &mut self,
+        best: bool,
+        out: &mut [f64],
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         if out.len() != self.c.total {
-            return Err(SolverErr::InvalidInput(
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(
                 "resident CMFD download length mismatch".to_owned(),
             ));
         }
@@ -1125,7 +1219,7 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         tol: &EigenTol,
         guess: (&FluxVec, f64),
         keff_fwd: Option<f64>,
-    ) -> Result<Option<EigenSolution>, SolverErr> {
+    ) -> Result<Option<EigenSolution>, atome_neutronics::NeutronicsError> {
         if !super::gpu_wielandt_enabled() {
             return Ok(None);
         }
@@ -1168,7 +1262,7 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         sys: &CoarseSystem<'_>,
         req: &CoarseRequest,
         phi_out: &mut [f64],
-    ) -> Result<CoarseOutcome, SolverErr> {
+    ) -> Result<CoarseOutcome, atome_neutronics::NeutronicsError> {
         if !self.device_coarse {
             return Ok(CoarseOutcome::NotOffered);
         }
@@ -1177,10 +1271,11 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         if !self.coarse.as_ref().is_some_and(|b| b.fits(sys.n, nnz)) {
             self.coarse = Some(DeviceCoarseBuffers::new(&self.stream, sys.n, nnz)?);
         }
-        let buffers = self
-            .coarse
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("device coarse buffers".to_owned()))?;
+        let buffers = self.coarse.as_mut().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "device coarse buffers".to_owned(),
+            )
+        })?;
         let mut bytes = 0_usize;
         let mut la = DeviceCoarseLinAlg {
             lib: self.lib,
@@ -1197,7 +1292,8 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
                 inner_iters,
                 ..
             } => {
-                self.stats.coarse_outers = self.stats.coarse_outers.saturating_add(outers);
+                self.stats.coarse_outers =
+                    self.stats.coarse_outers.saturating_add(outers);
                 self.stats.coarse_inner_iters =
                     self.stats.coarse_inner_iters.saturating_add(inner_iters);
             }

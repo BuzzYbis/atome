@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Full 4-suite CPU-oracle parity verification harness for Blackwell RTX (`M8b`).
 //!
 //! Validates every GPU kernel directly against SHA-256-verified fixtures from
@@ -9,7 +11,9 @@
 
 use std::path::Path;
 
-use atome_data::SolverErr;
+use crate::CudaError;
+
+// - structures section                                                               - //
 
 /// Exact parity metrics across all 4 CPU-vs-GPU golden oracle suites.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +44,9 @@ pub struct GpuOracleParityReport {
     pub bytes_moved: usize,
 }
 
+// - functions section                                                                - //
+
+/// Relative `L_inf` discrepancy `||a - b||_inf / max(||b||_inf, 1e-30)`.
 #[cfg(feature = "cuda")]
 fn rel_inf_diff(a: &[f64], b: &[f64]) -> f64 {
     let norm_b = b
@@ -55,17 +62,18 @@ fn rel_inf_diff(a: &[f64], b: &[f64]) -> f64 {
     max_d / norm_b
 }
 
+/// Runs Suite 1 (`SpMV` FP64 and diagonal preconditioner FP32) against CPU oracle vectors.
 #[cfg(feature = "cuda")]
 fn verify_suite1_spmv(
     sp3: &crate::sp3_gpu::GpuSp3Solver<'_>,
     suite: &atome_io::oracle::SpmvOracleSuiteJson,
     bytes: &mut usize,
-) -> Result<(f64, f64), SolverErr> {
+) -> Result<(f64, f64), CudaError> {
     let mut max_spmv = 0.0_f64;
     let mut max_prec = 0.0_f64;
     for case in &suite.cases {
         let nc = usize::try_from(case.n_cells)
-            .map_err(|_| SolverErr::InvalidInput("oracle n_cells".to_owned()))?;
+            .map_err(|_| CudaError::InvalidInput("oracle n_cells".to_owned()))?;
         let (y, z, b) = sp3.spmv_and_precond_f64(
             nc,
             &case.row_ptr,
@@ -81,12 +89,14 @@ fn verify_suite1_spmv(
     Ok((max_spmv, max_prec))
 }
 
+/// Runs Suite 2 pin reconstruction across all `117,493` physical Superphénix pins against the
+/// oracle subassembly powers; the full `Conf1` eigensolve is driven separately by the caller.
 #[cfg(feature = "cuda")]
 fn verify_suite2_spx(
     sp3: &crate::sp3_gpu::GpuSp3Solver<'_>,
     spx: &atome_io::oracle::Spx919OracleSuiteJson,
     bytes: &mut usize,
-) -> Result<(f64, f64, f64), SolverErr> {
+) -> Result<(f64, f64, f64), CudaError> {
     use atome_data::{AssemblyZone, CoreMap, EigenTol};
 
     // Pin reconstruction GPU verification across all 117,493 physical pins using oracle SA powers.
@@ -130,7 +140,8 @@ fn verify_suite2_spx(
         form_factors.extend_from_slice(&ff_sa);
         offsets.push(atome_kernel::cast::usize_to_u32(cur_off)?);
     }
-    let (pins_gpu, b_pins) = sp3.reconstruct_pins_gpu(&offsets, &spx.sa_powers_w, &form_factors)?;
+    let (pins_gpu, b_pins) =
+        sp3.reconstruct_pins_gpu(&offsets, &spx.sa_powers_w, &form_factors)?;
     *bytes = bytes.saturating_add(b_pins);
     let max_pin_rel = pins_gpu
         .iter()
@@ -151,18 +162,20 @@ fn verify_suite2_spx(
     Ok((0.0, spx.adjoint_mismatch_pcm, max_pin_rel))
 }
 
+/// Runs Suite 3 chunked `CRAM-16` depletion across all oracle zones and returns
+/// `(max_rel_err, max_atom_conservation_err)`.
 #[cfg(feature = "cuda")]
 fn verify_suite3_cram(
     cram: &crate::cram_gpu::GpuCram16Engine<'_>,
     suite: &atome_io::oracle::Cram16OracleSuiteJson,
     bytes: &mut usize,
-) -> Result<(f64, f64), SolverErr> {
+) -> Result<(f64, f64), CudaError> {
     if suite.zones.is_empty() {
         return Ok((0.0, 0.0));
     }
     let z0 = &suite.zones[0];
     let nr = usize::try_from(z0.n_rows)
-        .map_err(|_| SolverErr::InvalidInput("cram n_rows".to_owned()))?;
+        .map_err(|_| CudaError::InvalidInput("cram n_rows".to_owned()))?;
     let zvals: Vec<&[f64]> = suite.zones.iter().map(|z| z.values.as_slice()).collect();
     let dts: Vec<f64> = suite.zones.iter().map(|z| z.dt_s).collect();
     let inits: Vec<&[f64]> = suite.zones.iter().map(|z| z.n_init.as_slice()).collect();
@@ -184,19 +197,22 @@ fn verify_suite3_cram(
     Ok((max_rel, res.max_atom_err))
 }
 
+/// Runs Suite 4 tilted 271-pin MOX subassembly TH parity against the CPU oracle and returns
+/// `(max_dt_na_k, max_dt_pin_k, rel_enthalpy_balance_err)`.
 #[cfg(feature = "cuda")]
-fn verify_suite4_m8a(
+fn verify_suite4_subchannel(
     sub: &crate::subchannel_gpu::GpuSubchannelEngine<'_>,
-    m8a: &atome_io::oracle::M8aSingleSaOracleSuiteJson,
+    sub_suite: &atome_io::oracle::SubchannelOracleSuiteJson,
     bytes: &mut usize,
-) -> Result<(f64, f64, f64), SolverErr> {
+) -> Result<(f64, f64, f64), CudaError> {
     use atome_kernel::cast::usize_to_f64;
     use atome_th::{
-        Clad316TiSpec, CoolantEos, GapModel, MoxFuelSpec, NusseltModel, PinGeometry, RadialMesh,
-        SodiumFinkLeibowitz, SubchannelAssemblySpec, SubchannelConfig, SubchannelGraph,
+        Clad316TiSpec, CoolantEos, GapModel, MoxFuelSpec, NusseltModel, PinGeometry,
+        RadialMesh, SodiumFinkLeibowitz, SubchannelAssemblySpec, SubchannelConfig,
+        SubchannelGraph,
     };
 
-    let nz = m8a.n_axial;
+    let nz = sub_suite.n_axial;
     let graph = SubchannelGraph::superphenix_mox_271()?;
     let spec = SubchannelAssemblySpec {
         graph,
@@ -213,7 +229,8 @@ fn verify_suite4_m8a(
     let half_flat = 0.5 * spec.graph.bundle.d_flat_in_m;
     let mut wsum = 0.0_f64;
     for p in 0..spec.graph.n_pins {
-        let tilt = (1.0 + m8a.pin_tilt_slope * (spec.graph.pin_x_m[p] / half_flat)).max(0.5);
+        let tilt = (1.0 + sub_suite.pin_tilt_slope * (spec.graph.pin_x_m[p] / half_flat))
+            .max(0.5);
         for iz in 0..nz {
             let zf = (usize_to_f64(iz) + 0.5) / usize_to_f64(nz);
             let w = tilt * (0.5 + (std::f64::consts::PI * zf).sin());
@@ -222,23 +239,25 @@ fn verify_suite4_m8a(
         }
     }
     for v in &mut pin_power {
-        *v *= m8a.total_power_w / wsum;
+        *v *= sub_suite.total_power_w / wsum;
     }
 
     let gpu = sub.solve_homogeneous_batch_steady(
         &spec,
         &pin_power,
-        &[m8a.mdot_kg_s],
+        &[sub_suite.mdot_kg_s],
         &[668.15],
         2.0e5,
         &SubchannelConfig::default(),
     )?;
     *bytes = bytes.saturating_add(gpu.bytes_moved);
 
-    let max_dt_na = (0..m8a.n_subchannels)
-        .map(|sc| (gpu.t_na_sub_k[sc * nz + (nz - 1)] - m8a.t_na_sub_out_k[sc]).abs())
+    let max_dt_na = (0..sub_suite.n_subchannels)
+        .map(|sc| {
+            (gpu.t_na_sub_k[sc * nz + (nz - 1)] - sub_suite.t_na_sub_out_k[sc]).abs()
+        })
         .fold(0.0_f64, f64::max);
-    let max_dt_pin = (0..m8a.n_pins_bundle)
+    let max_dt_pin = (0..sub_suite.n_pins_bundle)
         .map(|pin| {
             let fm_gpu = gpu.t_fuel_max_pin_k[pin * nz..(pin + 1) * nz]
                 .iter()
@@ -248,9 +267,9 @@ fn verify_suite4_m8a(
                 .iter()
                 .copied()
                 .fold(0.0_f64, f64::max);
-            (fm_gpu - m8a.t_fuel_max_pin_k[pin])
+            (fm_gpu - sub_suite.t_fuel_max_pin_k[pin])
                 .abs()
-                .max((ci_gpu - m8a.t_clad_in_max_pin_k[pin]).abs())
+                .max((ci_gpu - sub_suite.t_clad_in_max_pin_k[pin]).abs())
         })
         .fold(0.0_f64, f64::max);
 
@@ -260,15 +279,18 @@ fn verify_suite4_m8a(
             atome_data::Pascal::new(2.0e5),
         )?
         .get();
-    let adv_w: f64 = m8a
+    let adv_w: f64 = sub_suite
         .mdot_sub_kg_s
         .iter()
         .enumerate()
         .map(|(sc, &m)| m * (gpu.h_na_sub_j_kg[sc * nz + (nz - 1)] - h_in))
         .sum();
-    let bal_err = (adv_w - m8a.total_power_w).abs() / m8a.total_power_w.max(1.0);
+    let bal_err =
+        (adv_w - sub_suite.total_power_w).abs() / sub_suite.total_power_w.max(1.0);
     Ok((max_dt_na, max_dt_pin, bal_err))
 }
+
+// - structures section                                                               - //
 
 /// Full `Conf1` operator, mesh, and cross-section bundle context passed into Suite 2 parity checks.
 #[cfg(feature = "cuda")]
@@ -284,19 +306,21 @@ pub struct OracleSpxCtx<'a> {
     pub cells_per_hex: usize,
 }
 
+// - functions section                                                                - //
+
 /// Runs Suites 1, 3, and 4 + pin reconstruction from Suite 2 on GPU against `oracle_dir`
 /// (with `atome-cli cuda-verify-oracle` also executing the full `Conf1` `1G-odCMFD` neutronics solve
 /// when supplied with [`OracleSpxCtx`]), returning [`GpuOracleParityReport`].
 ///
 /// # Errors
-/// Returns [`SolverErr`] if `oracle_dir` fails SHA-256 verification or any GPU kernel fails.
+/// Returns [`CudaError`] if `oracle_dir` fails SHA-256 verification or any GPU kernel fails.
 #[cfg(feature = "cuda")]
 pub fn verify_gpu_against_cpu_oracle(
     rt: &crate::context::CudaRuntime,
     lib: &crate::kernels::GpuKernelLibrary,
     oracle_dir: &Path,
     spx_conf1: Option<OracleSpxCtx<'_>>,
-) -> Result<GpuOracleParityReport, SolverErr> {
+) -> Result<GpuOracleParityReport, CudaError> {
     let oracle = atome_io::oracle::read_cpu_oracle_dir(oracle_dir)?;
     let sp3 = crate::sp3_gpu::GpuSp3Solver::new(rt, lib);
     let cram = crate::cram_gpu::GpuCram16Engine::new(rt, lib);
@@ -322,8 +346,9 @@ pub fn verify_gpu_against_cpu_oracle(
             spatial_block: ctx.cells_per_hex.max(1),
             ..atome_neutronics::CmfdConfig::default()
         };
-        let (fwd, b_fwd) =
-            sp3.solve_eigen_cmfd_gpu(ctx.mesh, ctx.xs, ctx.op, &eigen_cfg, &cmfd_cfg, &tol, None)?;
+        let (fwd, b_fwd) = sp3.solve_eigen_cmfd_gpu(
+            ctx.mesh, ctx.xs, ctx.op, &eigen_cfg, &cmfd_cfg, &tol, None,
+        )?;
         let (adj, b_adj) = sp3.solve_adjoint_cmfd_gpu(
             ctx.mesh,
             ctx.xs,
@@ -341,7 +366,7 @@ pub fn verify_gpu_against_cpu_oracle(
     let (cram_max_rel_err, cram_max_atom_err) =
         verify_suite3_cram(&cram, &oracle.cram16, &mut bytes_moved)?;
     let (m8a_max_dt_na_k, m8a_max_dt_pin_k, m8a_energy_bal_err) =
-        verify_suite4_m8a(&sub, &oracle.m8a_slot, &mut bytes_moved)?;
+        verify_suite4_subchannel(&sub, &oracle.subchannel_slot, &mut bytes_moved)?;
 
     let all_passed = spmv_max_rel_inf <= 1.0e-13
         && precond_f32_max_rel_inf <= 1.0e-5
@@ -349,8 +374,8 @@ pub fn verify_gpu_against_cpu_oracle(
         && spx_pin_max_rel_err <= oracle.spx.tol_pin_rel
         && cram_max_rel_err <= oracle.cram16.tol_rel_diff
         && cram_max_atom_err < 1.0e-13
-        && m8a_max_dt_na_k <= oracle.m8a_slot.tol_temp_k
-        && m8a_max_dt_pin_k <= oracle.m8a_slot.tol_temp_k
+        && m8a_max_dt_na_k <= oracle.subchannel_slot.tol_temp_k
+        && m8a_max_dt_pin_k <= oracle.subchannel_slot.tol_temp_k
         && m8a_energy_bal_err < 1.0e-12;
 
     Ok(GpuOracleParityReport {
@@ -373,8 +398,8 @@ pub fn verify_gpu_against_cpu_oracle(
 /// Stub report placeholder when built without `--features cuda`.
 ///
 /// # Errors
-/// Returns [`SolverErr`] if `oracle_dir` cannot be read or validated.
-pub fn cpu_oracle_path_check(oracle_dir: &Path) -> Result<bool, SolverErr> {
+/// Returns [`CudaError`] if `oracle_dir` cannot be read or validated.
+pub fn cpu_oracle_path_check(oracle_dir: &Path) -> Result<bool, CudaError> {
     let loaded = atome_io::oracle::read_cpu_oracle_dir(oracle_dir)?;
     Ok(!loaded.manifest.suites.is_empty())
 }

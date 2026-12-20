@@ -22,6 +22,8 @@ dependencies = [
  "atome-viz",
  "cudarc",
  "sha2",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -29,6 +31,7 @@ name = "atome-data"
 version = "0.1.0"
 dependencies = [
  "atome-kernel",
+ "thiserror",
 ]
 
 [[package]]
@@ -39,6 +42,8 @@ dependencies = [
  "atome-kernel",
  "atome-neutronics",
  "rayon",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -52,6 +57,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -67,6 +74,7 @@ version = "0.1.0"
 dependencies = [
  "atome-data",
  "atome-kernel",
+ "thiserror",
 ]
 
 [[package]]
@@ -77,6 +85,8 @@ dependencies = [
  "atome-kernel",
  "atome-mesh",
  "rayon",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -87,6 +97,8 @@ dependencies = [
  "atome-kernel",
  "atome-mesh",
  "rayon",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -96,6 +108,7 @@ dependencies = [
  "plotters",
  "png",
  "rayon",
+ "thiserror",
 ]
 
 [[package]]
@@ -933,6 +946,34 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "tracing"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
+dependencies = [
+ "pin-project-lite",
+ "tracing-attributes",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "ttf-parser"

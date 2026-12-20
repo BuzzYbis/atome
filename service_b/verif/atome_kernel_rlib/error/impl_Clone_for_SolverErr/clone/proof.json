@@ -1,0 +1,17 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_clone_Kelvin": { "prover": "alt-ergo", "time": 0.032 },
+      "vc_clone_SolverErr": { "prover": "z3", "time": 0.008 },
+      "vc_clone_String": { "prover": "alt-ergo", "time": 0.034 },
+      "vc_clone_f64": { "prover": "alt-ergo", "time": 0.03 },
+      "vc_elim_BoilingAlarm": { "prover": "alt-ergo", "time": 0.03 },
+      "vc_elim_IntegrityError": { "prover": "alt-ergo", "time": 0.033 },
+      "vc_elim_InvalidInput": { "prover": "alt-ergo", "time": 0.031 },
+      "vc_elim_MeltAlarm": { "prover": "alt-ergo", "time": 0.026 },
+      "vc_elim_MinStepExceeded": { "prover": "alt-ergo", "time": 0.03 },
+      "vc_elim_NonConverged": { "prover": "alt-ergo", "time": 0.033 }
+    }
+  }
+}

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified CSR structural predicates and bounds-safe row slice extraction (Milestone 1, C3).
 //!
 //! Scope: `C3` proves that `validate_csr` is equivalent to the structural predicate `csr_valid`
@@ -7,6 +9,8 @@
 //! validated preconditions rather than being verified inside Creusot directly.
 
 use creusot_std::prelude::*;
+
+// - functions section                                                                - //
 
 /// Logic predicate asserting CSR structural validity (`n_rows`, `n_cols`, `indptr`, `indices`).
 #[logic(open)]
@@ -48,7 +52,12 @@ pub fn csr_indptr_le(
     clippy::as_conversions,
     reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
 )]
-pub fn validate_csr(n_rows: usize, n_cols: usize, indptr: &[u32], indices: &[u32]) -> bool {
+pub fn validate_csr(
+    n_rows: usize,
+    n_cols: usize,
+    indptr: &[u32],
+    indices: &[u32],
+) -> bool {
     if indptr.len() != n_rows + 1 {
         return false;
     }

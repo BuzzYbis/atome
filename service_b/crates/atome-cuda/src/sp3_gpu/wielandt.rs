@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Device [`WielandtLinAlg`]: the CPU Wielandt algorithm (`atome_neutronics::wielandt_solve`)
 //! with every flux vector resident on the device (`--features cuda`).
 //!
@@ -12,7 +14,7 @@
 
 use std::sync::Arc;
 
-use atome_data::SolverErr;
+use crate::CudaError;
 use atome_kernel::launch::{i32_count, i64_count, reduce_launch_grid};
 use atome_neutronics::{MultiGroupOperator, TransportMode, WielandtLinAlg, WielandtSlot};
 use cudarc::driver::{CudaSlice, CudaStream};
@@ -21,12 +23,17 @@ use super::{GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS};
 use crate::kernels::{GpuKernelLibrary, checked_grid_1d};
 use crate::launch::CheckedLaunch;
 
+// - constants section                                                                - //
+
+/// Threads per block for device Wielandt kernel launches.
 const BLOCK: u32 = 256;
 /// Fixed slots `Phi, Q, PhiT, QT, PhiNext, QNext, Rhs, W`, then the internal scratch [`FV`];
 /// `Basis(j)` and `Dir(j)` follow.
 const N_FIXED: usize = 9;
 /// Internal scratch slot (`F x` of the shifted product, `c b` of [`WielandtLinAlg::diff_norm`]).
 const FV: usize = 8;
+
+// - structures section                                                               - //
 
 /// Timings and counters of one device Wielandt solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -43,33 +50,42 @@ pub struct GpuWielandtStats {
     pub device_bytes: usize,
 }
 
-fn dev_err(what: &str, e: impl std::fmt::Debug) -> SolverErr {
-    SolverErr::InvalidInput(format!("device Wielandt {what}: {e:?}"))
+// - functions section                                                                - //
+
+/// Formats a device Wielandt CUDA error as [`CudaError::InvalidInput`].
+fn dev_err(what: &str, e: impl std::fmt::Debug) -> CudaError {
+    CudaError::InvalidInput(format!("device Wielandt {what}: {e:?}"))
 }
 
+/// Saturating wall-clock elapsed time `[ns]` since `t0`.
 fn elapsed_ns(t0: std::time::Instant) -> u64 {
     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// The allocated device vector of slot `i`.
-fn slot_ref(slots: &[Option<CudaSlice<f64>>], i: usize) -> Result<&CudaSlice<f64>, SolverErr> {
+fn slot_ref(
+    slots: &[Option<CudaSlice<f64>>],
+    i: usize,
+) -> Result<&CudaSlice<f64>, CudaError> {
     slots
         .get(i)
         .and_then(Option::as_ref)
-        .ok_or_else(|| SolverErr::InvalidInput("device Wielandt slot missing".to_owned()))
+        .ok_or_else(|| CudaError::InvalidInput("device Wielandt slot missing".to_owned()))
 }
 
 /// The allocated device vector of slot `i`, mutably.
 fn slot_mut(
     slots: &mut [Option<CudaSlice<f64>>],
     i: usize,
-) -> Result<&mut CudaSlice<f64>, SolverErr> {
+) -> Result<&mut CudaSlice<f64>, CudaError> {
     slots
         .get_mut(i)
         .and_then(Option::as_mut)
-        .ok_or_else(|| SolverErr::InvalidInput("device Wielandt slot missing".to_owned()))
+        .ok_or_else(|| CudaError::InvalidInput("device Wielandt slot missing".to_owned()))
 }
 
+/// Maps a logical [`WielandtSlot`] onto its index in `GpuWielandt::slots` (`0..N_FIXED` reserved
+/// for fixed vectors and [`FV`], interleaved `(Basis(j), Dir(j))` pairs above `N_FIXED`).
 fn slot_index(s: WielandtSlot) -> usize {
     match s {
         WielandtSlot::Phi => 0,
@@ -84,6 +100,8 @@ fn slot_index(s: WielandtSlot) -> usize {
         WielandtSlot::Dir(j) => N_FIXED + 2 * j + 1,
     }
 }
+
+// - structures section                                                               - //
 
 /// Device backend of the generic Wielandt solve for one operator and direction.
 pub struct GpuWielandt<'a> {
@@ -115,10 +133,11 @@ pub struct GpuWielandt<'a> {
 }
 
 impl<'a> GpuWielandt<'a> {
+    // constructors
     /// Prepares the session operator of `op` for direction `adjoint` and uploads the fission tables.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if `op` is not `SP3`, a count does not fit a kernel
+    /// Returns [`CudaError::InvalidInput`] if `op` is not `SP3`, a count does not fit a kernel
     /// parameter, the operator has no deduplicated device scatter, or a CUDA call fails.
     pub fn new(
         rt: &'a crate::context::CudaRuntime,
@@ -127,7 +146,7 @@ impl<'a> GpuWielandt<'a> {
         op: &'a MultiGroupOperator,
         adjoint: bool,
         cfg: &atome_neutronics::EigenConfig,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         Self::build(rt, lib, cache, op, adjoint, cfg, true)
     }
 
@@ -140,10 +159,13 @@ impl<'a> GpuWielandt<'a> {
         op: &'a MultiGroupOperator,
         adjoint: bool,
         cfg: &atome_neutronics::EigenConfig,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         Self::build(rt, lib, cache, op, adjoint, cfg, false)
     }
 
+    /// Shared constructor for [`Self::new`] (`prepare == true`) and [`Self::in_prepared_session`]
+    /// (`prepare == false`); swaps `nu_sig_f` and `chi` when `adjoint == true` so `cmfd_fission_f64`
+    /// evaluates `F^T`.
     fn build(
         rt: &'a crate::context::CudaRuntime,
         lib: &'a GpuKernelLibrary,
@@ -152,10 +174,10 @@ impl<'a> GpuWielandt<'a> {
         adjoint: bool,
         cfg: &atome_neutronics::EigenConfig,
         prepare: bool,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         let t0 = std::time::Instant::now();
         if op.mode != TransportMode::TransportSp3 {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "device Wielandt solves SP3 operators only".to_owned(),
             ));
         }
@@ -163,20 +185,23 @@ impl<'a> GpuWielandt<'a> {
         let total = op.total_dof();
         let fit = |v: usize, what: &str| {
             i32_count(v).ok_or_else(|| {
-                SolverErr::InvalidInput(format!("device Wielandt {what}={v} exceeds a kernel int"))
+                CudaError::InvalidInput(format!(
+                    "device Wielandt {what}={v} exceeds a kernel int"
+                ))
             })
         };
         let nc = fit(n_cells, "n_cells")?;
         let ng = fit(n_groups, "n_groups")?;
         let total_i = fit(total, "flux extent")?;
         let dof_g_i = fit(op.dof_per_group(), "group extent")?;
-        let total_l = i64_count(total)
-            .ok_or_else(|| SolverErr::InvalidInput("flux extent exceeds long long".to_owned()))?;
+        let total_l = i64_count(total).ok_or_else(|| {
+            CudaError::InvalidInput("flux extent exceeds long long".to_owned())
+        })?;
         if op.nu_sig_f.len() != n_cells * n_groups
             || op.chi.len() != n_cells * n_groups
             || op.cell_volumes.len() != n_cells
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "device Wielandt fission tables do not match the operator".to_owned(),
             ));
         }
@@ -187,16 +212,18 @@ impl<'a> GpuWielandt<'a> {
             0
         };
         if cache.cached.is_none() || cache.ws.is_none() || cache.cmfd_bufs.is_none() {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "device Wielandt session is not prepared".to_owned(),
             ));
         }
         if cache.dedup.is_none() {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "device Wielandt needs the deduplicated device scatter".to_owned(),
             ));
         }
-        let up = |src: &[f64], what: &str| stream.clone_htod(src).map_err(|e| dev_err(what, e));
+        let up = |src: &[f64], what: &str| {
+            stream.clone_htod(src).map_err(|e| dev_err(what, e))
+        };
         let (prod, emit) = if adjoint {
             (&op.chi, &op.nu_sig_f)
         } else {
@@ -248,7 +275,8 @@ impl<'a> GpuWielandt<'a> {
         Ok(me)
     }
 
-    fn ensure(&mut self, s: WielandtSlot) -> Result<usize, SolverErr> {
+    /// Grows `self.slots` and lazily allocates the device buffer backing `s`, returning its index.
+    fn ensure(&mut self, s: WielandtSlot) -> Result<usize, CudaError> {
         let i = slot_index(s);
         while self.slots.len() <= i {
             self.slots.push(None);
@@ -268,33 +296,39 @@ impl<'a> GpuWielandt<'a> {
         slots: &mut [Option<CudaSlice<f64>>],
         src: usize,
         dst: usize,
-    ) -> Result<(&CudaSlice<f64>, &mut CudaSlice<f64>), SolverErr> {
-        let [s, d] = slots
-            .get_disjoint_mut([src, dst])
-            .map_err(|e| SolverErr::InvalidInput(format!("device Wielandt slots alias: {e:?}")))?;
+    ) -> Result<(&CudaSlice<f64>, &mut CudaSlice<f64>), CudaError> {
+        let [s, d] = slots.get_disjoint_mut([src, dst]).map_err(|e| {
+            CudaError::InvalidInput(format!("device Wielandt slots alias: {e:?}"))
+        })?;
         match (s.as_ref(), d.as_mut()) {
             (Some(s), Some(d)) => Ok((s, d)),
-            _ => Err(SolverErr::InvalidInput(
+            _ => Err(CudaError::InvalidInput(
                 "device Wielandt slot missing".to_owned(),
             )),
         }
     }
 
-    fn grid(n: usize) -> Result<u32, SolverErr> {
+    /// Returns the 1D grid covering `n` elements with [`BLOCK`] threads.
+    fn grid(n: usize) -> Result<u32, CudaError> {
         checked_grid_1d(n, BLOCK)
     }
 
-    fn reduce_grid(n: usize) -> Result<(u32, usize), SolverErr> {
-        let cap = u32::try_from(PCG_REDUCE_MAX_BLOCKS)
-            .map_err(|_| SolverErr::InvalidInput("reduction cap exceeds u32".to_owned()))?;
+    /// Returns the capped reduction grid `(grid_u32, grid_usize)` bounded by `PCG_REDUCE_MAX_BLOCKS`.
+    fn reduce_grid(n: usize) -> Result<(u32, usize), CudaError> {
+        let cap = u32::try_from(PCG_REDUCE_MAX_BLOCKS).map_err(|_| {
+            CudaError::InvalidInput("reduction cap exceeds u32".to_owned())
+        })?;
         let grid = reduce_launch_grid(n, cap)
-            .ok_or_else(|| SolverErr::InvalidInput("empty reduction cap".to_owned()))?;
-        let g = usize::try_from(grid)
-            .map_err(|_| SolverErr::InvalidInput("reduction grid exceeds usize".to_owned()))?;
+            .ok_or_else(|| CudaError::InvalidInput("empty reduction cap".to_owned()))?;
+        let g = usize::try_from(grid).map_err(|_| {
+            CudaError::InvalidInput("reduction grid exceeds usize".to_owned())
+        })?;
         Ok((grid, g))
     }
 
-    fn read_partials(&mut self, len: usize) -> Result<(), SolverErr> {
+    /// Downloads the first `len` block partials from `self.part` into `self.host_part` and accounts
+    /// for the `PCIe` readback bytes.
+    fn read_partials(&mut self, len: usize) -> Result<(), CudaError> {
         self.stream
             .memcpy_dtoh(&self.part.slice(..len), &mut self.host_part[..len])
             .map_err(|e| dev_err("partials download", e))?;
@@ -303,7 +337,7 @@ impl<'a> GpuWielandt<'a> {
     }
 
     /// `[a.a, a.b, b.b]` summed in block order.
-    fn dot3(&mut self, a: usize, b: usize) -> Result<[f64; 3], SolverErr> {
+    fn dot3(&mut self, a: usize, b: usize) -> Result<[f64; 3], CudaError> {
         let n = self.total;
         let (grid, g) = Self::reduce_grid(n)?;
         {
@@ -331,7 +365,12 @@ impl<'a> GpuWielandt<'a> {
     }
 
     /// `dst = alpha src` (distinct slots).
-    fn scale_copy(&mut self, alpha: f64, src: usize, dst: usize) -> Result<(), SolverErr> {
+    fn scale_copy(
+        &mut self,
+        alpha: f64,
+        src: usize,
+        dst: usize,
+    ) -> Result<(), CudaError> {
         let n = self.total;
         let grid = Self::grid(n)?;
         let (s, d) = Self::pair(&mut self.slots, src, dst)?;
@@ -348,7 +387,7 @@ impl<'a> GpuWielandt<'a> {
     }
 
     /// `x = alpha x`.
-    fn scale_in_place(&mut self, alpha: f64, x: usize) -> Result<(), SolverErr> {
+    fn scale_in_place(&mut self, alpha: f64, x: usize) -> Result<(), CudaError> {
         let n = self.total;
         let grid = Self::grid(n)?;
         let d = slot_mut(&mut self.slots, x)?;
@@ -360,7 +399,7 @@ impl<'a> GpuWielandt<'a> {
     }
 
     /// `y = y + a x` (distinct slots).
-    fn axpy(&mut self, a: f64, x: usize, y: usize) -> Result<(), SolverErr> {
+    fn axpy(&mut self, a: f64, x: usize, y: usize) -> Result<(), CudaError> {
         let n = self.total;
         let grid = Self::grid(n)?;
         let (xs, ys) = Self::pair(&mut self.slots, x, y)?;
@@ -373,7 +412,7 @@ impl<'a> GpuWielandt<'a> {
     }
 
     /// `y = F x` (`F^T x` for the adjoint: the uploaded tables swap production and spectrum).
-    fn fission_into(&mut self, x: usize, y: usize) -> Result<(), SolverErr> {
+    fn fission_into(&mut self, x: usize, y: usize) -> Result<(), CudaError> {
         let (nc_u, total) = (self.n_cells, self.total);
         let xs_len = self.n_cells * self.n_groups;
         let grid = Self::grid(nc_u)?;
@@ -390,7 +429,7 @@ impl<'a> GpuWielandt<'a> {
     }
 
     /// `dst = M src` group by group: `A_g src_g - (0 + S phi0(src))_g` (`M^T` for the adjoint).
-    fn loss_into(&mut self, src: usize, dst: usize) -> Result<(), SolverErr> {
+    fn loss_into(&mut self, src: usize, dst: usize) -> Result<(), CudaError> {
         let (nc, ng) = (self.n_cells, self.n_groups);
         let dof_g = 2 * nc;
         let GpuSp3SessionCache {
@@ -400,21 +439,26 @@ impl<'a> GpuWielandt<'a> {
             cmfd_bufs,
             ..
         } = &mut *self.cache;
-        let bufs = cmfd_bufs
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("device Wielandt session buffers".to_owned()))?;
-        let cached = cached
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("device Wielandt cached BSR".to_owned()))?;
-        let ws = ws
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("device Wielandt PCG workspace".to_owned()))?;
-        let dedup = dedup
-            .as_ref()
-            .ok_or_else(|| SolverErr::InvalidInput("device Wielandt scatter".to_owned()))?;
+        let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("device Wielandt session buffers".to_owned())
+        })?;
+        let cached = cached.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("device Wielandt cached BSR".to_owned())
+        })?;
+        let ws = ws.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("device Wielandt PCG workspace".to_owned())
+        })?;
+        let dedup = dedup.as_ref().ok_or_else(|| {
+            CudaError::InvalidInput("device Wielandt scatter".to_owned())
+        })?;
         let (s, d) = Self::pair(&mut self.slots, src, dst)?;
-        self.sp3
-            .launch_init_phi0_cell_all(&self.stream, nc, ng, s, &mut bufs.d_phi0_cell)?;
+        self.sp3.launch_init_phi0_cell_all(
+            &self.stream,
+            nc,
+            ng,
+            s,
+            &mut bufs.d_phi0_cell,
+        )?;
         let grid = Self::grid(dof_g)?;
         let mut moved = 0_usize;
         for g in 0..ng {
@@ -440,14 +484,18 @@ impl<'a> GpuWielandt<'a> {
                 &mut ws.ap,
             )?;
             let (one, minus_one) = (1.0_f64, -1.0_f64);
-            CheckedLaunch::new(&self.stream, &self.lib.coarse_axpby_f64, "coarse_axpby_f64")?
-                .int(&self.dof_g_i)
-                .real(&one)
-                .src_f64(&ws.ap, dof_g)
-                .real(&minus_one)
-                .src_f64(&ws.b, dof_g)
-                .dst_f64(&mut ws.r, dof_g)
-                .launch(grid, BLOCK)?;
+            CheckedLaunch::new(
+                &self.stream,
+                &self.lib.coarse_axpby_f64,
+                "coarse_axpby_f64",
+            )?
+            .int(&self.dof_g_i)
+            .real(&one)
+            .src_f64(&ws.ap, dof_g)
+            .real(&minus_one)
+            .src_f64(&ws.b, dof_g)
+            .dst_f64(&mut ws.r, dof_g)
+            .launch(grid, BLOCK)?;
             self.stream
                 .memcpy_dtod(&ws.r, &mut d.slice_mut(g * dof_g..(g + 1) * dof_g))
                 .map_err(|e| dev_err("group result copy", e))?;
@@ -458,11 +506,12 @@ impl<'a> GpuWielandt<'a> {
 
     /// `sum_g ||rhs_g + S phi0(x)_g - A_g x_g||^2` of the session sweep buffers (`phi0_cell` is
     /// left consistent with `x`).
-    fn sweep_residual_sq(&mut self) -> Result<f64, SolverErr> {
+    fn sweep_residual_sq(&mut self) -> Result<f64, CudaError> {
         let (nc, ng) = (self.n_cells, self.n_groups);
         let dof_g = 2 * nc;
-        let dof_l = i64_count(dof_g)
-            .ok_or_else(|| SolverErr::InvalidInput("group extent exceeds long long".to_owned()))?;
+        let dof_l = i64_count(dof_g).ok_or_else(|| {
+            CudaError::InvalidInput("group extent exceeds long long".to_owned())
+        })?;
         let (grid, gsz) = Self::reduce_grid(dof_g)?;
         let GpuSp3SessionCache {
             cached,
@@ -471,18 +520,18 @@ impl<'a> GpuWielandt<'a> {
             cmfd_bufs,
             ..
         } = &mut *self.cache;
-        let bufs = cmfd_bufs
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("device Wielandt session buffers".to_owned()))?;
-        let cached = cached
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("device Wielandt cached BSR".to_owned()))?;
-        let ws = ws
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("device Wielandt PCG workspace".to_owned()))?;
-        let dedup = dedup
-            .as_ref()
-            .ok_or_else(|| SolverErr::InvalidInput("device Wielandt scatter".to_owned()))?;
+        let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("device Wielandt session buffers".to_owned())
+        })?;
+        let cached = cached.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("device Wielandt cached BSR".to_owned())
+        })?;
+        let ws = ws.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("device Wielandt PCG workspace".to_owned())
+        })?;
+        let dedup = dedup.as_ref().ok_or_else(|| {
+            CudaError::InvalidInput("device Wielandt scatter".to_owned())
+        })?;
         self.sp3.launch_init_phi0_cell_all(
             &self.stream,
             nc,
@@ -531,13 +580,19 @@ impl<'a> GpuWielandt<'a> {
                 sum += v;
             }
         }
-        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(moved + ng * gsz * 8);
+        self.stats.bytes_moved =
+            self.stats.bytes_moved.saturating_add(moved + ng * gsz * 8);
         Ok(sum)
     }
 
     /// The device loss sweep of the session buffers: `d_x_all ~ M^{-1} d_rhs_all` from the current
     /// `d_x_all` (`warm`) or zero, with the CPU sweep's upscatter passes and stopping test.
-    fn sweep_session(&mut self, warm: bool, inner_tol: f64, b_norm: f64) -> Result<(), SolverErr> {
+    fn sweep_session(
+        &mut self,
+        warm: bool,
+        inner_tol: f64,
+        b_norm: f64,
+    ) -> Result<(), CudaError> {
         let (nc, ng) = (self.n_cells, self.n_groups);
         let upscat = self.allow_upscatter;
         let upscat_tol = inner_tol.min(1.0e-8);
@@ -558,17 +613,17 @@ impl<'a> GpuWielandt<'a> {
                     ..
                 } = &mut *self.cache;
                 let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
-                    SolverErr::InvalidInput("device Wielandt session buffers".to_owned())
+                    CudaError::InvalidInput("device Wielandt session buffers".to_owned())
                 })?;
                 let cached = cached.as_mut().ok_or_else(|| {
-                    SolverErr::InvalidInput("device Wielandt cached BSR".to_owned())
+                    CudaError::InvalidInput("device Wielandt cached BSR".to_owned())
                 })?;
                 let ws = ws.as_mut().ok_or_else(|| {
-                    SolverErr::InvalidInput("device Wielandt PCG workspace".to_owned())
+                    CudaError::InvalidInput("device Wielandt PCG workspace".to_owned())
                 })?;
-                let dedup = dedup
-                    .as_ref()
-                    .ok_or_else(|| SolverErr::InvalidInput("device Wielandt scatter".to_owned()))?;
+                let dedup = dedup.as_ref().ok_or_else(|| {
+                    CudaError::InvalidInput("device Wielandt scatter".to_owned())
+                })?;
                 if pass == 0 {
                     self.sp3.launch_init_phi0_cell_all(
                         &self.stream,
@@ -598,8 +653,10 @@ impl<'a> GpuWielandt<'a> {
                         &mut dev_bytes,
                     )?;
                 }
-                self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(pcie_bytes);
-                self.stats.device_bytes = self.stats.device_bytes.saturating_add(dev_bytes);
+                self.stats.bytes_moved =
+                    self.stats.bytes_moved.saturating_add(pcie_bytes);
+                self.stats.device_bytes =
+                    self.stats.device_bytes.saturating_add(dev_bytes);
             }
             if !upscat {
                 return Ok(());
@@ -609,18 +666,22 @@ impl<'a> GpuWielandt<'a> {
                 return Ok(());
             }
         }
-        Err(SolverErr::NonConverged(
+        Err(CudaError::NonConverged(
             "device upscatter Gauss-Seidel sweep did not converge".to_owned(),
         ))
     }
 }
 
 impl WielandtLinAlg for GpuWielandt<'_> {
+    // required functions
     fn operator(&self) -> &MultiGroupOperator {
         self.op
     }
 
-    fn flat_start(&mut self, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn flat_start(
+        &mut self,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let i = self.ensure(dst)?;
         let n_pairs = self.n_cells * self.n_groups;
         let grid = Self::grid(n_pairs)?;
@@ -635,11 +696,16 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         .int(&self.ng)
         .dst_f64(d, total)
         .launch(grid, BLOCK)
+        .map_err(Into::into)
     }
 
-    fn load(&mut self, dst: WielandtSlot, data: &[f64]) -> Result<(), SolverErr> {
+    fn load(
+        &mut self,
+        dst: WielandtSlot,
+        data: &[f64],
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         if data.len() != self.total {
-            return Err(SolverErr::InvalidInput(
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(
                 "device Wielandt load length mismatch".to_owned(),
             ));
         }
@@ -652,9 +718,13 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         Ok(())
     }
 
-    fn read(&mut self, src: WielandtSlot, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn read(
+        &mut self,
+        src: WielandtSlot,
+        out: &mut [f64],
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         if out.len() != self.total {
-            return Err(SolverErr::InvalidInput(
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(
                 "device Wielandt read length mismatch".to_owned(),
             ));
         }
@@ -666,7 +736,11 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         Ok(())
     }
 
-    fn copy(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn copy(
+        &mut self,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         if src == dst {
             return Ok(());
         }
@@ -674,23 +748,36 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         let (s, d) = Self::pair(&mut self.slots, si, di)?;
         self.stream
             .memcpy_dtod(s, d)
-            .map_err(|e| dev_err("copy", e))
+            .map_err(|e| dev_err("copy", e).into())
     }
 
-    fn zero(&mut self, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn zero(
+        &mut self,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let i = self.ensure(dst)?;
         let d = slot_mut(&mut self.slots, i)?;
-        self.stream.memset_zeros(d).map_err(|e| dev_err("zero", e))
+        self.stream
+            .memset_zeros(d)
+            .map_err(|e| dev_err("zero", e).into())
     }
 
-    fn loss(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn loss(
+        &mut self,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let (si, di) = (self.ensure(src)?, self.ensure(dst)?);
-        self.loss_into(si, di)
+        Ok(self.loss_into(si, di)?)
     }
 
-    fn fission(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn fission(
+        &mut self,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let (si, di) = (self.ensure(src)?, self.ensure(dst)?);
-        self.fission_into(si, di)
+        Ok(self.fission_into(si, di)?)
     }
 
     fn shifted(
@@ -698,12 +785,12 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         inv_ks: f64,
         src: WielandtSlot,
         dst: WielandtSlot,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let (si, di) = (self.ensure(src)?, self.ensure(dst)?);
         self.loss_into(si, di)?;
         self.fission_into(si, FV)?;
         // dst + (-inv_ks) F src: the CPU's `o -= inv_ks * f`, element for element.
-        self.axpy(-inv_ks, FV, di)
+        Ok(self.axpy(-inv_ks, FV, di)?)
     }
 
     fn sweep(
@@ -712,19 +799,20 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         start: Option<WielandtSlot>,
         dst: WielandtSlot,
         inner_tol: f64,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let t0 = std::time::Instant::now();
         let ri = self.ensure(rhs)?;
         let di = self.ensure(dst)?;
         if !self.allow_upscatter && self.op.has_upscatter {
-            return Err(SolverErr::InvalidInput(
-                "nonzero thermal upscatter present while allow_upscatter=false".to_owned(),
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(
+                "nonzero thermal upscatter present while allow_upscatter=false"
+                    .to_owned(),
             ));
         }
         let [bb, _, _] = self.dot3(ri, ri)?;
         let b_norm = bb.sqrt();
         if !b_norm.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(
                 "group sweep rhs contains non-finite value".to_owned(),
             ));
         }
@@ -733,7 +821,9 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         }
         {
             let bufs = self.cache.cmfd_bufs.as_mut().ok_or_else(|| {
-                SolverErr::InvalidInput("device Wielandt session buffers".to_owned())
+                atome_neutronics::NeutronicsError::InvalidInput(
+                    "device Wielandt session buffers".to_owned(),
+                )
             })?;
             let r = slot_ref(&self.slots, ri)?;
             self.stream
@@ -755,7 +845,9 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         self.sweep_session(start.is_some(), inner_tol, b_norm)?;
         {
             let bufs = self.cache.cmfd_bufs.as_ref().ok_or_else(|| {
-                SolverErr::InvalidInput("device Wielandt session buffers".to_owned())
+                atome_neutronics::NeutronicsError::InvalidInput(
+                    "device Wielandt session buffers".to_owned(),
+                )
             })?;
             let d = slot_mut(&mut self.slots, di)?;
             self.stream
@@ -766,41 +858,74 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         Ok(())
     }
 
-    fn dot(&mut self, a: WielandtSlot, b: WielandtSlot) -> Result<f64, SolverErr> {
+    fn dot(
+        &mut self,
+        a: WielandtSlot,
+        b: WielandtSlot,
+    ) -> Result<f64, atome_neutronics::NeutronicsError> {
         let (ai, bi) = (self.ensure(a)?, self.ensure(b)?);
         Ok(self.dot3(ai, bi)?[1])
     }
 
-    fn sub_scaled(&mut self, a: f64, x: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr> {
+    fn sub_scaled(
+        &mut self,
+        a: f64,
+        x: WielandtSlot,
+        y: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let (xi, yi) = (self.ensure(x)?, self.ensure(y)?);
-        self.axpy(-a, xi, yi)
+        Ok(self.axpy(-a, xi, yi)?)
     }
 
-    fn add_scaled(&mut self, a: f64, x: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr> {
+    fn add_scaled(
+        &mut self,
+        a: f64,
+        x: WielandtSlot,
+        y: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let (xi, yi) = (self.ensure(x)?, self.ensure(y)?);
-        self.axpy(a, xi, yi)
+        Ok(self.axpy(a, xi, yi)?)
     }
 
-    fn rsub(&mut self, b: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr> {
+    fn rsub(
+        &mut self,
+        b: WielandtSlot,
+        y: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let (bi, yi) = (self.ensure(b)?, self.ensure(y)?);
         self.scale_in_place(-1.0, yi)?;
-        self.axpy(1.0, bi, yi)
+        Ok(self.axpy(1.0, bi, yi)?)
     }
 
-    fn div(&mut self, d: f64, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn div(
+        &mut self,
+        d: f64,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.scale(1.0 / d, src, dst)
     }
 
-    fn scale(&mut self, a: f64, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn scale(
+        &mut self,
+        a: f64,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let (si, di) = (self.ensure(src)?, self.ensure(dst)?);
         if si == di {
-            self.scale_in_place(a, di)
+            Ok(self.scale_in_place(a, di)?)
         } else {
-            self.scale_copy(a, si, di)
+            Ok(self.scale_copy(a, si, di)?)
         }
     }
 
-    fn diff_norm(&mut self, a: WielandtSlot, c: f64, b: WielandtSlot) -> Result<f64, SolverErr> {
+    fn diff_norm(
+        &mut self,
+        a: WielandtSlot,
+        c: f64,
+        b: WielandtSlot,
+    ) -> Result<f64, atome_neutronics::NeutronicsError> {
         let (ai, bi) = (self.ensure(a)?, self.ensure(b)?);
         let n = self.total;
         let (grid, g) = Self::reduce_grid(n)?;
@@ -828,7 +953,10 @@ impl WielandtLinAlg for GpuWielandt<'_> {
         Ok(sum.sqrt())
     }
 
-    fn normalize(&mut self, inv: f64) -> Result<(f64, f64), SolverErr> {
+    fn normalize(
+        &mut self,
+        inv: f64,
+    ) -> Result<(f64, f64), atome_neutronics::NeutronicsError> {
         use WielandtSlot::{Phi, PhiNext, PhiT, Q, QNext, QT};
         self.scale_copy(inv, slot_index(PhiT), slot_index(PhiNext))?;
         self.scale_copy(inv, slot_index(QT), slot_index(QNext))?;
@@ -853,6 +981,7 @@ impl WielandtLinAlg for GpuWielandt<'_> {
             .launch(grid, BLOCK)?;
         }
         self.read_partials(3 * g)?;
+        // Match host `normalize` order: `[max|dphi|, max|phi|, sum dq^2]` per block.
         let (mut md, mut ma, mut sq) = (0.0_f64, 0.0_f64, 0.0_f64);
         for blk in self.host_part[..3 * g].as_chunks::<3>().0 {
             md = md.max(blk[0]);

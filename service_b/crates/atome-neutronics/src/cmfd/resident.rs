@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Device-resident `odCMFD` driver (`M8b` GPU path, host-emulated for verification).
 //!
 //! [`solve_eigenvalue_cmfd_resident`] runs the cycle of [`super::solve_eigenvalue_cmfd`] on the
@@ -22,15 +24,19 @@
 //! - **prolongation** `phi_w = phi * ratio[cell / block]` on every group and moment;
 //! - **fission** `q = F phi` (`F^T` for the adjoint) as `MultiGroupOperator::apply_f_into`.
 
+use crate::NeutronicsError;
 use std::time::Instant;
 
-use atome_data::{EigenTol, FluxVec, MacroXsField, SolverErr};
-use atome_kernel::damping::{damping_accepts_convergence, damping_level_next, damping_omega};
+use atome_data::{EigenTol, FluxVec, MacroXsField};
+use atome_kernel::damping::{
+    damping_accepts_convergence, damping_level_next, damping_omega,
+};
 use atome_kernel::stall::{no_progress, progress_best_cycle};
 use atome_mesh::GeometryEngine;
 
 use super::agg::{
-    AggState, SpatialAgg, assemble_coarse_state, coarse_solve_state, solve_assembled_state,
+    AggState, SpatialAgg, assemble_coarse_state, coarse_solve_state,
+    solve_assembled_state,
 };
 use super::coarse_iter::{
     CoarseOutcome, CoarseRequest, CoarseSystem, HostCoarseLinAlg, coarse_eigen_iterate,
@@ -41,9 +47,9 @@ use super::{
     CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CellCollapseBuffers, CmfdConfig,
     CmfdEigenSolution, CmfdGroupMode, CmfdMeshCache, CoarseGroupMap, CpuFineGroupSweeper,
     Direction, FineGroupSweeper, PRECOMPUTE_PAR_MIN_CELL_GROUPS, SpatialPartition,
-    canonicalize_sign, canonicalize_sign_meta, coarse_adaptive_schedule, collapse_cell_xs_into,
-    fine_eigen_residual_ws, restart_progress_on_failed_check, step_deltas, validate_cmfd_inputs,
-    validate_eigen_tol, wielandt_fallback_solution,
+    canonicalize_sign, canonicalize_sign_meta, coarse_adaptive_schedule,
+    collapse_cell_xs_into, fine_eigen_residual_ws, restart_progress_on_failed_check,
+    step_deltas, validate_cmfd_inputs, validate_eigen_tol, wielandt_fallback_solution,
 };
 use crate::eigen::{EigenConfig, EigenSolution, EigenSolverKind, MultiGroupOperator};
 use crate::krylov::{dot, eisenstat_walker_tol, elapsed_ns};
@@ -51,10 +57,12 @@ use crate::sp3::TransportMode;
 
 mod batched;
 pub use batched::{
-    BatchMember, BatchedResidentBackend, HostBatchedBackend, HostStreamingBackend, InnerCfg,
-    StreamingBatchedBackend, solve_eigenvalue_cmfd_resident_batched,
+    BatchMember, BatchedResidentBackend, HostBatchedBackend, HostStreamingBackend,
+    InnerCfg, StreamingBatchedBackend, solve_eigenvalue_cmfd_resident_batched,
     solve_eigenvalue_cmfd_resident_batched_streaming,
 };
+
+// - structures section                                                               - //
 
 /// `1G` restriction of the fine flux onto the aggregation nodes: node flux and collapsed cross
 /// sections (one entry per node) and coarse-face currents `j0` (coarse interior faces, then the
@@ -80,6 +88,7 @@ pub struct CoarseRestriction {
 }
 
 impl CoarseRestriction {
+    // constructors
     /// Zeroed restriction for `n_nodes` nodes and `n_faces` coarse faces.
     #[must_use]
     pub fn zeros(n_nodes: usize, n_faces: usize) -> Self {
@@ -163,6 +172,7 @@ pub struct ResidentTables<'a> {
 }
 
 impl ResidentTables<'_> {
+    // functions
     /// Coarse faces (interior, then boundary) = length of [`CoarseRestriction::j0`].
     #[must_use]
     pub fn n_coarse_faces(&self) -> usize {
@@ -188,6 +198,7 @@ pub struct HostRestrictScratch {
 }
 
 impl HostRestrict<'_> {
+    // functions
     /// Scratch sized for this problem.
     #[must_use]
     pub fn new_scratch(&self) -> HostRestrictScratch {
@@ -241,62 +252,69 @@ impl HostRestrict<'_> {
     }
 }
 
+// - traits section                                                                   - //
+
 /// Storage of a resident CMFD solve: the iterate `(phi, q)`, the work pair `(phi_w, q_w)` and the
 /// best iterate. `q` is always the (normalized) fission source of `phi`.
 pub trait ResidentCmfdBackend {
+    // required functions
     /// Warm start: `phi = guess`, `q = F phi`; when `||q||` is finite and above `1e-30` both are
     /// divided by it and `true` is returned (`false` leaves the start to [`Self::init_flat`]).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a storage or kernel failure.
-    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, SolverErr>;
+    /// Returns [`NeutronicsError`] on a storage or kernel failure.
+    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, NeutronicsError>;
 
     /// Cold start: unit leading moment, `q = F phi`, both divided by `||q||`.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] for a non-fissile core.
-    fn init_flat(&mut self) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError::InvalidInput`] for a non-fissile core.
+    fn init_flat(&mut self) -> Result<(), NeutronicsError>;
 
     /// Start sweep `x = M^{-1} q` (warm from `phi`), then `phi = x / ||F x||`, `q = F x / ||F x||`.
     /// With `rayleigh` returns `k0 = (q . F x) / (q . q)` (before the update), else `0`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the sweep fails or the fission source vanishes.
+    /// Returns [`NeutronicsError`] if the sweep fails or the fission source vanishes.
     fn init_sweep(
         &mut self,
         inner_cfg: (f64, bool, usize),
         rayleigh: bool,
-    ) -> Result<f64, SolverErr>;
+    ) -> Result<f64, NeutronicsError>;
 
     /// Restriction of `phi` onto the nodes and coarse faces (module docs).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a storage or kernel failure.
+    /// Returns [`NeutronicsError`] on a storage or kernel failure.
     fn restrict(
         &mut self,
         host: &HostRestrict<'_>,
         out: &mut CoarseRestriction,
-    ) -> Result<(), SolverErr>;
+    ) -> Result<(), NeutronicsError>;
 
     /// `phi_w = phi * ratio[cell / block]`, `q_w = F phi_w`, both scaled by `1 / ||q_w||` -> `true`;
     /// with `None` or a vanishing `||q_w||`: `phi_w = phi`, `q_w = q` -> `false`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a storage or kernel failure.
-    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, SolverErr>;
+    /// Returns [`NeutronicsError`] on a storage or kernel failure.
+    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, NeutronicsError>;
 
     /// One fine sweep of the work pair: `x = M^{-1}(q_w / k)` warm from `phi_w`, `qb = F x`,
     /// `k *= (q_w . qb) / (q_w . q_w)`, `phi_w = x / ||qb||`, `q_w = qb / ||qb||`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the sweep fails or the Rayleigh quotient / source degenerates.
-    fn sweep_work(&mut self, k: &mut f64, inner_cfg: (f64, bool, usize)) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the sweep fails or the Rayleigh quotient / source degenerates.
+    fn sweep_work(
+        &mut self,
+        k: &mut f64,
+        inner_cfg: (f64, bool, usize),
+    ) -> Result<(), NeutronicsError>;
 
     /// `(max |phi_w - phi| / max(max |phi_w|, 1e-30), ||q_w - q||_2)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a storage or kernel failure.
-    fn deltas(&mut self) -> Result<(f64, f64), SolverErr>;
+    /// Returns [`NeutronicsError`] on a storage or kernel failure.
+    fn deltas(&mut self) -> Result<(f64, f64), NeutronicsError>;
 
     /// Swaps the iterate and work pairs.
     fn commit(&mut self);
@@ -304,21 +322,22 @@ pub trait ResidentCmfdBackend {
     /// Copies `phi` into the best-iterate storage.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a storage failure.
-    fn save_best(&mut self) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a storage failure.
+    fn save_best(&mut self) -> Result<(), NeutronicsError>;
 
     /// `||M phi - q / k||_2 / ||q||_2` (`M^T` for the adjoint).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the fission source vanished or a kernel fails.
-    fn residual(&mut self, k: f64) -> Result<f64, SolverErr>;
+    /// Returns [`NeutronicsError`] if the fission source vanished or a kernel fails.
+    fn residual(&mut self, k: f64) -> Result<f64, NeutronicsError>;
 
     /// Copies `phi` (or the best iterate) into `out`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a length mismatch or transfer failure.
-    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a length mismatch or transfer failure.
+    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), NeutronicsError>;
 
+    // functions
     /// Whether [`Self::coarse_eigen`] solves the node problems (otherwise the driver runs the CPU
     /// coarse solve, which keeps the host backend bit-identical to the CPU CMFD driver).
     fn offers_coarse_eigen(&self) -> bool {
@@ -329,13 +348,13 @@ pub trait ResidentCmfdBackend {
     /// flux goes to `phi_out`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel or transfer failure.
+    /// Returns [`NeutronicsError`] on a kernel or transfer failure.
     fn coarse_eigen(
         &mut self,
         sys: &CoarseSystem<'_>,
         req: &CoarseRequest,
         phi_out: &mut [f64],
-    ) -> Result<CoarseOutcome, SolverErr> {
+    ) -> Result<CoarseOutcome, NeutronicsError> {
         let _ = (sys, req, phi_out);
         Ok(CoarseOutcome::NotOffered)
     }
@@ -346,7 +365,7 @@ pub trait ResidentCmfdBackend {
     /// tolerances. `None` (the default) lets the driver run that CPU solve.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] only for failures the CPU solve would report as well; a backend that
+    /// Returns [`NeutronicsError`] only for failures the CPU solve would report as well; a backend that
     /// cannot run the solve returns `Ok(None)`.
     fn wielandt_fallback(
         &mut self,
@@ -354,11 +373,13 @@ pub trait ResidentCmfdBackend {
         tol: &EigenTol,
         guess: (&FluxVec, f64),
         keff_fwd: Option<f64>,
-    ) -> Result<Option<EigenSolution>, SolverErr> {
+    ) -> Result<Option<EigenSolution>, NeutronicsError> {
         let _ = (cfg, tol, guess, keff_fwd);
         Ok(None)
     }
 }
+
+// - structures section                                                               - //
 
 /// CPU [`ResidentCmfdBackend`] in the CPU driver's exact arithmetic (reference for device backends).
 pub struct HostResidentBackend<'a> {
@@ -383,6 +404,7 @@ pub struct HostResidentBackend<'a> {
 }
 
 impl<'a> HostResidentBackend<'a> {
+    // constructors
     /// Host backend for `op` with the tables' direction and node block size.
     #[must_use]
     pub fn new(op: &'a MultiGroupOperator, tables: &ResidentTables<'_>) -> Self {
@@ -418,6 +440,7 @@ impl<'a> HostResidentBackend<'a> {
         }
     }
 
+    // functions
     /// Finishes stalled solves with the generic Wielandt solve on [`HostWielandtLinAlg`] (the
     /// algorithm the GPU backend runs on the device; bit for bit the CPU fallback) instead of
     /// letting the driver run it, counting each one in `calls`.
@@ -449,7 +472,8 @@ impl<'a> HostResidentBackend<'a> {
 }
 
 impl ResidentCmfdBackend for HostResidentBackend<'_> {
-    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, SolverErr> {
+    // required functions
+    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, NeutronicsError> {
         if phi.len() != self.phi.len() {
             return Ok(false);
         }
@@ -468,14 +492,16 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         Ok(false)
     }
 
-    fn init_flat(&mut self) -> Result<(), SolverErr> {
+    fn init_flat(&mut self) -> Result<(), NeutronicsError> {
         self.phi.fill(0.0);
         let dof_g = self.op.dof_per_group();
         for g in 0..self.op.n_groups {
             let g_off = g * dof_g;
             for i in 0..self.op.n_cells {
                 match self.op.mode {
-                    TransportMode::TransportSp3 => self.phi[g_off + 2 * i] = 1.0,
+                    TransportMode::TransportSp3 => {
+                        self.phi[g_off + 2 * i] = 1.0;
+                    }
                     TransportMode::DiffusionP1 => self.phi[g_off + i] = 1.0,
                 }
             }
@@ -483,7 +509,7 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         self.q = self.dir.apply_f(self.op, &self.phi)?;
         let q0_norm = dot(&self.q, &self.q).sqrt();
         if q0_norm <= 1.0e-30 || !q0_norm.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "initial fission source is zero (non-fissile core)".to_string(),
             ));
         }
@@ -500,7 +526,7 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         &mut self,
         inner_cfg: (f64, bool, usize),
         rayleigh: bool,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         self.sweeper.sweep_into(
             self.op,
             self.dir.is_adjoint(),
@@ -515,15 +541,16 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
             let qq_t = dot(&self.q, &q_new);
             let qq = dot(&self.q, &self.q);
             if qq_t <= 0.0 || !qq_t.is_finite() {
-                return Err(SolverErr::NonConverged(
-                    "initial fine sweep produced non-positive Rayleigh quotient".to_string(),
+                return Err(NeutronicsError::NonConverged(
+                    "initial fine sweep produced non-positive Rayleigh quotient"
+                        .to_string(),
                 ));
             }
             k0 = qq_t / qq;
         }
         let qn = dot(&q_new, &q_new).sqrt();
         if !rayleigh && (qn <= 1.0e-30 || !qn.is_finite()) {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "fission source vanished during a CMFD start sweep".to_string(),
             ));
         }
@@ -540,15 +567,16 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         &mut self,
         host: &HostRestrict<'_>,
         out: &mut CoarseRestriction,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let scratch = self.scratch.get_or_insert_with(|| host.new_scratch());
         host.restrict_host(&self.phi, scratch, out);
         Ok(())
     }
 
-    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, SolverErr> {
+    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, NeutronicsError> {
         if let Some(ratio) = ratio {
-            let (nc, ng, dof_g) = (self.op.n_cells, self.op.n_groups, self.op.dof_per_group());
+            let (nc, ng, dof_g) =
+                (self.op.n_cells, self.op.n_groups, self.op.dof_per_group());
             self.phi_w.copy_from_slice(&self.phi);
             let use_c2n = self.cell_to_node.len() == nc;
             for i in 0..nc {
@@ -565,12 +593,18 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
                             self.phi_w[g_off + 2 * i] *= r;
                             self.phi_w[g_off + 2 * i + 1] *= r;
                         }
-                        TransportMode::DiffusionP1 => self.phi_w[g_off + i] *= r,
+                        TransportMode::DiffusionP1 => {
+                            self.phi_w[g_off + i] *= r;
+                        }
                     }
                 }
             }
-            self.dir
-                .apply_f_into(self.op, &self.phi_w, &mut self.scalar_scratch, &mut self.qb)?;
+            self.dir.apply_f_into(
+                self.op,
+                &self.phi_w,
+                &mut self.scalar_scratch,
+                &mut self.qb,
+            )?;
             let qn = dot(&self.qb, &self.qb).sqrt();
             if qn > 1.0e-30 && qn.is_finite() {
                 let inv_qn = 1.0 / qn;
@@ -588,7 +622,11 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         Ok(false)
     }
 
-    fn sweep_work(&mut self, k: &mut f64, inner_cfg: (f64, bool, usize)) -> Result<(), SolverErr> {
+    fn sweep_work(
+        &mut self,
+        k: &mut f64,
+        inner_cfg: (f64, bool, usize),
+    ) -> Result<(), NeutronicsError> {
         let inv_k = 1.0 / *k;
         for (dst, &qi) in self.rhs.iter_mut().zip(&self.q_w) {
             *dst = inv_k * qi;
@@ -601,19 +639,23 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
             Some(&self.phi_w),
             &mut self.x,
         )?;
-        self.dir
-            .apply_f_into(self.op, &self.x, &mut self.scalar_scratch, &mut self.qb)?;
+        self.dir.apply_f_into(
+            self.op,
+            &self.x,
+            &mut self.scalar_scratch,
+            &mut self.qb,
+        )?;
         let qq = dot(&self.q_w, &self.q_w);
         let qq_t = dot(&self.q_w, &self.qb);
         if qq_t <= 0.0 || !qq_t.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "fine-group sweep produced non-positive Rayleigh quotient".to_string(),
             ));
         }
         *k *= qq_t / qq;
         let qn = dot(&self.qb, &self.qb).sqrt();
         if qn <= 1.0e-30 || !qn.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "fission source norm collapsed during CMFD fine sweep".to_string(),
             ));
         }
@@ -627,7 +669,7 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         Ok(())
     }
 
-    fn deltas(&mut self) -> Result<(f64, f64), SolverErr> {
+    fn deltas(&mut self) -> Result<(f64, f64), NeutronicsError> {
         Ok(step_deltas(&self.phi_w, &self.phi, &self.q_w, &self.q))
     }
 
@@ -636,12 +678,12 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         std::mem::swap(&mut self.q, &mut self.q_w);
     }
 
-    fn save_best(&mut self) -> Result<(), SolverErr> {
+    fn save_best(&mut self) -> Result<(), NeutronicsError> {
         self.best.copy_from_slice(&self.phi);
         Ok(())
     }
 
-    fn residual(&mut self, k: f64) -> Result<f64, SolverErr> {
+    fn residual(&mut self, k: f64) -> Result<f64, NeutronicsError> {
         fine_eigen_residual_ws(
             self.op,
             self.dir,
@@ -653,10 +695,10 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         )
     }
 
-    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), NeutronicsError> {
         let src = if best { &self.best } else { &self.phi };
         if out.len() != src.len() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "resident CMFD download length mismatch".to_string(),
             ));
         }
@@ -673,7 +715,7 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         sys: &CoarseSystem<'_>,
         req: &CoarseRequest,
         phi_out: &mut [f64],
-    ) -> Result<CoarseOutcome, SolverErr> {
+    ) -> Result<CoarseOutcome, NeutronicsError> {
         match self.coarse.as_mut() {
             Some(la) => coarse_eigen_iterate(la, sys, req, phi_out),
             None => Ok(CoarseOutcome::NotOffered),
@@ -686,17 +728,20 @@ impl ResidentCmfdBackend for HostResidentBackend<'_> {
         tol: &EigenTol,
         guess: (&FluxVec, f64),
         keff_fwd: Option<f64>,
-    ) -> Result<Option<EigenSolution>, SolverErr> {
+    ) -> Result<Option<EigenSolution>, NeutronicsError> {
         let Some(calls) = self.generic_fallback else {
             return Ok(None);
         };
         calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let adjoint = self.dir.is_adjoint();
         let mut la = crate::HostWielandtLinAlg::new(self.op, adjoint, cfg);
-        let (sol, _) = crate::wielandt_solve(&mut la, cfg, adjoint, tol, Some(guess), keff_fwd)?;
+        let (sol, _) =
+            crate::wielandt_solve(&mut la, cfg, adjoint, tol, Some(guess), keff_fwd)?;
         Ok(Some(sol))
     }
 }
+
+// - functions section                                                                - //
 
 /// Node-level multiplicative prolongation ratios of the `1G` aggregated step: exactly the per-cell
 /// ratios of `prolong_multiplicative` on the node fluxes expanded to their `block` cells (same
@@ -774,6 +819,8 @@ pub fn resident_cmfd_unsupported(
     None
 }
 
+// - structures section                                                               - //
+
 /// Per-cycle host buffers of the resident driver.
 struct ResidentBuffers {
     restriction: CoarseRestriction,
@@ -809,14 +856,19 @@ struct ResidentProblem<'a> {
     keff_fwd: Option<f64>,
 }
 
+// - functions section                                                                - //
+
+/// Packs host-side aggregation tables, fine/node geometry, cross sections, and face-member CSR
+/// indices into [`ResidentTables`] for backend upload.
 fn build_tables<'a>(
     p: &ResidentProblem<'a>,
     agg: &'a AggState,
     cmfd_cfg: &CmfdConfig,
-) -> Result<ResidentTables<'a>, SolverErr> {
+) -> Result<ResidentTables<'a>, NeutronicsError> {
     let to_u32 = |v: usize| {
-        u32::try_from(v)
-            .map_err(|_| SolverErr::InvalidInput("resident CMFD index exceeds u32".to_string()))
+        u32::try_from(v).map_err(|_| {
+            NeutronicsError::InvalidInput("resident CMFD index exceeds u32".to_string())
+        })
     };
     let (cache, xs, op) = (p.cache, p.xs, p.op);
     let ng = cache.n_groups;
@@ -853,7 +905,9 @@ fn build_tables<'a>(
     for bf in &cache.boundary_faces {
         bnd_owner.push(to_u32(bf.owner)?);
         bnd_area.push(bf.area);
-        bnd_h.extend_from_slice(&cache.fine_bnd_h_fm[bf.bnd_idx * ng..(bf.bnd_idx + 1) * ng]);
+        bnd_h.extend_from_slice(
+            &cache.fine_bnd_h_fm[bf.bnd_idx * ng..(bf.bnd_idx + 1) * ng],
+        );
     }
     let (node_indptr, cell_to_node) = if let Some(part) = agg.spatial_agg().partition() {
         let mut ni = Vec::with_capacity(part.node_indptr().len());
@@ -909,7 +963,7 @@ fn resident_init<B: ResidentCmfdBackend>(
     guess: Option<(&FluxVec, f64)>,
     backend: &mut B,
     st: &mut ResidentState,
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     let t0 = Instant::now();
     let n = p.op.total_dof();
     if let Some((phi0, k0)) = guess
@@ -946,7 +1000,7 @@ fn resident_fallback<B: ResidentCmfdBackend>(
     tol: &EigenTol,
     backend: &mut B,
     st: &ResidentState,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     let mut best = vec![0.0_f64; p.op.total_dof()];
     backend.download(true, &mut best)?;
     if eigen_cfg.solver == EigenSolverKind::Wielandt {
@@ -995,13 +1049,14 @@ fn resident_coarse_half<B: ResidentCmfdBackend>(
     st: &ResidentState,
     backend: &mut B,
     bufs: &mut ResidentBuffers,
-) -> Result<(f64, bool), SolverErr> {
+) -> Result<(f64, bool), NeutronicsError> {
     let ResidentBuffers {
         restriction,
         ratio,
         node_phi,
     } = bufs;
-    let sched = coarse_adaptive_schedule(st.outer_rel, tol.fiss_tol, cmfd_cfg.coarse_max_outer);
+    let sched =
+        coarse_adaptive_schedule(st.outer_rel, tol.fiss_tol, cmfd_cfg.coarse_max_outer);
     {
         let host = HostRestrict {
             cache: p.cache,
@@ -1064,9 +1119,10 @@ fn resident_cycle<B: ResidentCmfdBackend>(
     backend: &mut B,
     bufs: &mut ResidentBuffers,
     st: &mut ResidentState,
-) -> Result<Option<CmfdEigenSolution>, SolverErr> {
+) -> Result<Option<CmfdEigenSolution>, NeutronicsError> {
     let t_cmfd = Instant::now();
-    let (mut k_est, prolonged) = resident_coarse_half(p, agg, cmfd_cfg, tol, st, backend, bufs)?;
+    let (mut k_est, prolonged) =
+        resident_coarse_half(p, agg, cmfd_cfg, tol, st, backend, bufs)?;
     let ratio: &[f64] = &bufs.ratio;
     st.cmfd_wall_ns = st.cmfd_wall_ns.saturating_add(elapsed_ns(t_cmfd));
     st.cmfd_cycles += 1;
@@ -1148,6 +1204,7 @@ fn resident_cycle<B: ResidentCmfdBackend>(
     Ok(None)
 }
 
+/// Shared driver for forward and discrete-adjoint device-resident `odCMFD` solves.
 #[allow(
     clippy::too_many_arguments,
     reason = "resident CMFD solve mirroring solve_cmfd_impl with a backend factory"
@@ -1163,17 +1220,18 @@ fn solve_resident_impl<B, F>(
     guess: Option<(&FluxVec, f64)>,
     partition: Option<&SpatialPartition>,
     make_backend: F,
-) -> Result<CmfdEigenSolution, SolverErr>
+) -> Result<CmfdEigenSolution, NeutronicsError>
 where
     B: ResidentCmfdBackend,
-    F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
+    F: FnOnce(&ResidentTables<'_>) -> Result<B, NeutronicsError>,
 {
     validate_cmfd_inputs(xs, op, eigen_cfg, cmfd_cfg, tol)?;
     if let Some(why) = resident_cmfd_unsupported(op, cmfd_cfg) {
-        return Err(SolverErr::InvalidInput(why.to_string()));
+        return Err(NeutronicsError::InvalidInput(why.to_string()));
     }
     let group_map = CoarseGroupMap::build(op.n_groups, cmfd_cfg.group_mode)?;
-    let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir, op.cell_pattern())?;
+    let cache =
+        CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir, op.cell_pattern())?;
     let spatial_agg = match partition {
         Some(part) => SpatialAgg::from_partition(part.clone(), cache.n_cells)?,
         None => SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
@@ -1244,7 +1302,7 @@ where
     if cmfd_cfg.allow_wielandt_fallback {
         return resident_fallback(&p, eigen_cfg, tol, &mut backend, &st);
     }
-    Err(SolverErr::NonConverged(format!(
+    Err(NeutronicsError::NonConverged(format!(
         "resident CMFD eigensolver did not converge in {} cycles (last k={})",
         cmfd_cfg.max_cycles, st.k
     )))
@@ -1253,10 +1311,10 @@ where
 /// Forward eigenpair by resident `odCMFD` (see the module docs): same fixed point and acceptance
 /// as [`super::solve_eigenvalue_cmfd`], with the fine vectors owned by the backend `make_backend`
 /// builds from the problem's [`ResidentTables`]. Unsupported problems (see
-/// [`resident_cmfd_unsupported`]) return [`SolverErr::InvalidInput`] so callers can fall back.
+/// [`resident_cmfd_unsupported`]) return [`NeutronicsError::InvalidInput`] so callers can fall back.
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid or unsupported inputs, a backend failure, or non-convergence.
+/// Returns [`NeutronicsError`] on invalid or unsupported inputs, a backend failure, or non-convergence.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_eigenvalue_cmfd plus the backend factory"
@@ -1270,10 +1328,10 @@ pub fn solve_eigenvalue_cmfd_resident<B, F>(
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
     make_backend: F,
-) -> Result<CmfdEigenSolution, SolverErr>
+) -> Result<CmfdEigenSolution, NeutronicsError>
 where
     B: ResidentCmfdBackend,
-    F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
+    F: FnOnce(&ResidentTables<'_>) -> Result<B, NeutronicsError>,
 {
     solve_resident_impl(
         mesh,
@@ -1292,7 +1350,7 @@ where
 /// Forward eigenpair by resident `odCMFD` over a `C33` [`SpatialPartition`].
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid or unsupported inputs, a backend failure, or non-convergence.
+/// Returns [`NeutronicsError`] on invalid or unsupported inputs, a backend failure, or non-convergence.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_eigenvalue_cmfd_resident with C33 SpatialPartition"
@@ -1307,10 +1365,10 @@ pub fn solve_eigenvalue_cmfd_resident_partitioned<B, F>(
     guess: Option<(&FluxVec, f64)>,
     partition: &SpatialPartition,
     make_backend: F,
-) -> Result<CmfdEigenSolution, SolverErr>
+) -> Result<CmfdEigenSolution, NeutronicsError>
 where
     B: ResidentCmfdBackend,
-    F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
+    F: FnOnce(&ResidentTables<'_>) -> Result<B, NeutronicsError>,
 {
     solve_resident_impl(
         mesh,
@@ -1328,10 +1386,10 @@ where
 
 /// Discrete adjoint by resident `odCMFD` on the transposed problem, with the tolerance tightening
 /// and `|k* - keff_fwd|` gate of [`super::solve_adjoint_cmfd`]. Operators whose within-group
-/// blocks are not self-adjoint return [`SolverErr::InvalidInput`] (callers fall back).
+/// blocks are not self-adjoint return [`NeutronicsError::InvalidInput`] (callers fall back).
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid or unsupported inputs, non-convergence, or a `k` mismatch.
+/// Returns [`NeutronicsError`] on invalid or unsupported inputs, non-convergence, or a `k` mismatch.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_adjoint_cmfd plus the backend factory"
@@ -1346,10 +1404,10 @@ pub fn solve_adjoint_cmfd_resident<B, F>(
     keff_fwd: Option<f64>,
     guess: Option<(&FluxVec, f64)>,
     make_backend: F,
-) -> Result<CmfdEigenSolution, SolverErr>
+) -> Result<CmfdEigenSolution, NeutronicsError>
 where
     B: ResidentCmfdBackend,
-    F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
+    F: FnOnce(&ResidentTables<'_>) -> Result<B, NeutronicsError>,
 {
     solve_adjoint_resident_inner(
         mesh,
@@ -1368,7 +1426,7 @@ where
 /// Discrete adjoint by resident `odCMFD` over a `C33` [`SpatialPartition`].
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid or unsupported inputs, non-convergence, or a `k` mismatch.
+/// Returns [`NeutronicsError`] on invalid or unsupported inputs, non-convergence, or a `k` mismatch.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_adjoint_cmfd_resident with C33 SpatialPartition"
@@ -1384,10 +1442,10 @@ pub fn solve_adjoint_cmfd_resident_partitioned<B, F>(
     guess: Option<(&FluxVec, f64)>,
     partition: &SpatialPartition,
     make_backend: F,
-) -> Result<CmfdEigenSolution, SolverErr>
+) -> Result<CmfdEigenSolution, NeutronicsError>
 where
     B: ResidentCmfdBackend,
-    F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
+    F: FnOnce(&ResidentTables<'_>) -> Result<B, NeutronicsError>,
 {
     solve_adjoint_resident_inner(
         mesh,
@@ -1403,6 +1461,8 @@ where
     )
 }
 
+/// Validates tolerances and within-group self-adjointness, then dispatches a resident adjoint
+/// `odCMFD` solve (with optional `C33` [`SpatialPartition`]).
 #[allow(
     clippy::too_many_arguments,
     reason = "shared resident adjoint driver supporting optional C33 SpatialPartition"
@@ -1418,14 +1478,14 @@ fn solve_adjoint_resident_inner<B, F>(
     guess: Option<(&FluxVec, f64)>,
     partition: Option<&SpatialPartition>,
     make_backend: F,
-) -> Result<CmfdEigenSolution, SolverErr>
+) -> Result<CmfdEigenSolution, NeutronicsError>
 where
     B: ResidentCmfdBackend,
-    F: FnOnce(&ResidentTables<'_>) -> Result<B, SolverErr>,
+    F: FnOnce(&ResidentTables<'_>) -> Result<B, NeutronicsError>,
 {
     validate_eigen_tol(tol)?;
     if !op.within_group_self_adjoint()? {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "resident adjoint CMFD needs self-adjoint within-group blocks".to_string(),
         ));
     }
@@ -1451,7 +1511,7 @@ where
     if let Some(kf) = keff_fwd
         && (sol.solution.keff - kf).abs() >= k_gate
     {
-        return Err(SolverErr::NonConverged(format!(
+        return Err(NeutronicsError::NonConverged(format!(
             "resident CMFD adjoint eigenvalue mismatch: k_adj={} vs k_fwd={kf} (gate={k_gate})",
             sol.solution.keff
         )));

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The ensemble runner.
 //!
 //! An ensemble is a list of replica inputs (sampled multipliers, or the points of a parametric
@@ -18,6 +20,8 @@ use rayon::prelude::*;
 use crate::UqError;
 use crate::stats::{OutputSummary, summarize};
 
+// - traits section                                                                   - //
+
 /// Solves batches of replicas.
 pub trait BatchSolver {
     /// Labels of the outputs every solve returns.
@@ -31,7 +35,11 @@ pub trait BatchSolver {
     ///
     /// # Errors
     /// Returns [`UqError`] if a replica fails.
-    fn solve_batch(&mut self, first: usize, inputs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, UqError>;
+    fn solve_batch(
+        &mut self,
+        first: usize,
+        inputs: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f64>>, UqError>;
 }
 
 /// Solves one replica on its own.
@@ -46,6 +54,8 @@ pub trait ReplicaSolver: Sync {
     fn solve(&self, replica: usize, input: &[f64]) -> Result<Vec<f64>, UqError>;
 }
 
+// - structures section                                                               - //
+
 /// Independent replica solves as a [`BatchSolver`]: in parallel (`rayon`) or one by one. The
 /// results are identical either way, in replica order.
 pub struct ReplicaLoop<'a, S: ReplicaSolver> {
@@ -56,6 +66,7 @@ pub struct ReplicaLoop<'a, S: ReplicaSolver> {
 }
 
 impl<S: ReplicaSolver> BatchSolver for ReplicaLoop<'_, S> {
+    // required functions
     fn output_names(&self) -> Vec<String> {
         self.solver.output_names()
     }
@@ -64,7 +75,11 @@ impl<S: ReplicaSolver> BatchSolver for ReplicaLoop<'_, S> {
         usize::MAX
     }
 
-    fn solve_batch(&mut self, first: usize, inputs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, UqError> {
+    fn solve_batch(
+        &mut self,
+        first: usize,
+        inputs: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f64>>, UqError> {
         if self.parallel {
             inputs
                 .par_iter()
@@ -103,6 +118,8 @@ pub struct EnsembleRun {
     pub summarized: usize,
 }
 
+// - functions section                                                                - //
+
 /// Runs the ensemble of `inputs` through `solver`, in batches of at most its `max_batch`.
 ///
 /// # Errors
@@ -127,7 +144,8 @@ pub fn run_ensemble(
     let mut batches = 0_usize;
     for (b, chunk) in inputs.chunks(step).enumerate() {
         let rows = solver.solve_batch(b * step, chunk)?;
-        if rows.len() != chunk.len() || rows.iter().any(|r| r.len() != output_names.len()) {
+        if rows.len() != chunk.len() || rows.iter().any(|r| r.len() != output_names.len())
+        {
             return Err(UqError::InvalidInput(format!(
                 "solver returned {} rows for {} replicas",
                 rows.len(),
@@ -178,24 +196,29 @@ impl EnsembleRun {
     /// each parameter.
     #[must_use]
     pub fn summary_csv(&self, seed: u64) -> String {
-        let mut csv =
-            String::from("output,n_replicas,seed,mean,std,wilks_order,lower_95_95,upper_95_95");
+        let mut csv = String::from(
+            "output,n_replicas,seed,mean,std,wilks_order,lower_95_95,upper_95_95,two_sided_wilks_order,two_sided_lower_95_95,two_sided_upper_95_95",
+        );
         for p in &self.param_names {
             let _ = write!(csv, ",spearman_{p}");
         }
         csv.push_str(",wall_s,batches\n");
-        let bound = |b: Option<f64>| b.map_or_else(|| "NA".to_owned(), |v| format!("{v:.10e}"));
+        let bound =
+            |b: Option<f64>| b.map_or_else(|| "NA".to_owned(), |v| format!("{v:.10e}"));
         for s in &self.summaries {
             let _ = write!(
                 csv,
-                "{},{},{seed},{:.10e},{:.6e},{},{},{}",
+                "{},{},{seed},{:.10e},{:.6e},{},{},{},{},{},{}",
                 s.name,
                 self.summarized,
                 s.moments.mean,
                 s.moments.std,
                 s.wilks.order,
                 bound(s.wilks.lower),
-                bound(s.wilks.upper)
+                bound(s.wilks.upper),
+                s.wilks_two_sided.order,
+                bound(s.wilks_two_sided.lower),
+                bound(s.wilks_two_sided.upper)
             );
             for r in &s.spearman {
                 let _ = write!(csv, ",{r:.4}");
@@ -217,8 +240,10 @@ impl EnsembleRun {
     /// replicas stay in the replica table. Returns how many replicas were left out.
     pub fn summarize_finite(&mut self) -> usize {
         let keep = self.finite_replicas();
-        let inputs: Vec<Vec<f64>> = keep.iter().map(|&r| self.inputs[r].clone()).collect();
-        let outputs: Vec<Vec<f64>> = keep.iter().map(|&r| self.outputs[r].clone()).collect();
+        let inputs: Vec<Vec<f64>> =
+            keep.iter().map(|&r| self.inputs[r].clone()).collect();
+        let outputs: Vec<Vec<f64>> =
+            keep.iter().map(|&r| self.outputs[r].clone()).collect();
         self.summaries = summarize(&self.output_names, &inputs, &outputs);
         self.summarized = keep.len();
         self.outputs.len() - keep.len()
@@ -237,6 +262,10 @@ impl EnsembleRun {
         Some(self.outputs.iter().map(|r| r[o]).collect())
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {

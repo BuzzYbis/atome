@@ -17,6 +17,7 @@ let () =
     ; "errorr_and_covariance", Test_covariance.suite
     ; "sph_and_openmc", Test_sph.suite
     ; "collapse", Test_collapse.suite
+    ; "subgroup", Test_subgroup.suite
     ; "bundle_io_and_validate", Test_bundle_io.suite
     ; "oxcaml_parallel", Test_par.suite
     ; "logging", Test_log.suite

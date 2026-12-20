@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified Anderson Acceleration ring-buffer indexing & depth bounds (Milestone 5, C13).
 //!
 //! Single source of truth for `ATOME-SPEC-02` Sec. 5.3 (`alg:anderson-picard`):
@@ -7,6 +9,8 @@
 //!   inside `[0, m_aa)`, preventing wraparound or slab offset panics.
 
 use creusot_std::prelude::*;
+
+// - functions section                                                                - //
 
 /// Computes Anderson Acceleration active history width `m_k = min(iter_k, m_aa)`.
 #[requires(m_aa@ >= 1)]

@@ -71,7 +71,7 @@ mkdir -p "$OUT_DIR"
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
 
-# Check required tools (zero Python policy: uses awk/jq/hyperfine/POSIX tools only).
+# Check required tools (uses awk/jq/hyperfine/POSIX tools).
 if ! command -v hyperfine >/dev/null 2>&1; then
   echo "error: hyperfine not found in PATH (required by §4.4 protocol)" >&2
   exit 1
@@ -145,7 +145,7 @@ fi
 SUMMARY_TSV="${OUT_DIR}/parity_summary.tsv"
 printf "case\tnjoy_median_s\tatome_median_s\tratio\tstatus\n" > "$SUMMARY_TSV"
 
-# Evaluate one A/B pair using hyperfine JSON output (parsed with pure awk; no Python).
+# Evaluate one A/B pair using hyperfine JSON output (parsed with pure awk).
 run_ab_case() {
   local label="$1"
   local cmd_njoy="$2"

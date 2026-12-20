@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+
+# - workspace section                                                                  - #
+
 [workspace]
 resolver = "2"
 members = [
@@ -28,6 +33,14 @@ categories = ["science", "simulation"]
 
 [workspace.metadata.creusot]
 default-members = ["atome-kernel"]
+
+[workspace.dependencies]
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+
+# - lints section                                                                      - #
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(creusot)', 'cfg(kani)'] }
@@ -97,6 +110,12 @@ or_fun_call = { level = "warn", priority = 1 }
 path_buf_push_overwrite = { level = "warn", priority = 1 }
 verbose_file_reads = { level = "warn", priority = 1 }
 
+
+# -------------------------------------------------------------------------------------- #
+# - profiles section                                                                   - #
+# -------------------------------------------------------------------------------------- #
+
+# dev
 [profile.dev]
 opt-level = 0
 debug = true
@@ -104,6 +123,7 @@ debug-assertions = true
 overflow-checks = true
 incremental = true
 
+# test
 [profile.test]
 opt-level = 1
 debug = true
@@ -111,10 +131,12 @@ debug-assertions = true
 overflow-checks = true
 incremental = true
 
+# release
 [profile.release]
 opt-level = 3
 overflow-checks = true
 
+# profiling
 [profile.profiling]
 inherits = "release"
 debug = true

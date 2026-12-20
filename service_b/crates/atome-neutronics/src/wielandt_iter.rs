@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Backend-generic Wielandt-shifted power iteration (the CPU `EigenSolverKind::Wielandt` solve).
 //!
 //! [`wielandt_solve`] is the algorithm of [`FvmNeutronicsSolver`] with
@@ -12,7 +14,8 @@
 //! CUDA backend (`atome-cuda`, `sp3_gpu/wielandt.rs`) runs them on the device, where only the
 //! within-group preconditioner of the loss sweep differs from the CPU.
 
-use atome_data::{EigenTol, FluxVec, SolverErr};
+use crate::NeutronicsError;
+use atome_data::{EigenTol, FluxVec};
 use atome_kernel::wielandt::{wielandt_shift_f64, wielandt_shift_raise_f64};
 
 use crate::eigen::{
@@ -22,12 +25,16 @@ use crate::eigen::{
 use crate::krylov::{dot, eisenstat_walker_tol};
 use crate::sp3::TransportMode;
 
+// - constants section                                                                - //
+
 /// Restarts of one shifted GMRES solve (the CPU's `max_restarts`).
 const GMRES_MAX_RESTARTS: usize = 8;
 /// Shift attempts of one Wielandt step before the unshifted fallback (the CPU's backoff loop).
 const SHIFT_ATTEMPTS: usize = 8;
 
-/// Vector slots of one Wielandt solve; every slot holds [`WielandtLinAlg::n`] values.
+// - enumerations section                                                             - //
+
+/// Vector slots of one Wielandt solve; every slot holds `WielandtLinAlg::n` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WielandtSlot {
     /// Current flux iterate.
@@ -52,112 +59,155 @@ pub enum WielandtSlot {
     Dir(usize),
 }
 
+// - traits section                                                                   - //
+
 /// Vector primitives of the generic Wielandt solve (forward or adjoint, fixed by the backend).
 pub trait WielandtLinAlg {
+    // required functions
     /// The operator solved (its host data: mode, sizes, `|A| |phi|` norm, sign convention).
     fn operator(&self) -> &MultiGroupOperator;
     /// `dst` = the flat start: unit zeroth moment in every cell and group, zero second moment.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn flat_start(&mut self, dst: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn flat_start(&mut self, dst: WielandtSlot) -> Result<(), NeutronicsError>;
     /// `dst = data`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a length mismatch or a transfer failure.
-    fn load(&mut self, dst: WielandtSlot, data: &[f64]) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a length mismatch or a transfer failure.
+    fn load(&mut self, dst: WielandtSlot, data: &[f64]) -> Result<(), NeutronicsError>;
     /// `out = src`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a length mismatch or a transfer failure.
-    fn read(&mut self, src: WielandtSlot, out: &mut [f64]) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a length mismatch or a transfer failure.
+    fn read(&mut self, src: WielandtSlot, out: &mut [f64])
+    -> Result<(), NeutronicsError>;
     /// `dst = src`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn copy(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn copy(
+        &mut self,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `dst = 0`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn zero(&mut self, dst: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn zero(&mut self, dst: WielandtSlot) -> Result<(), NeutronicsError>;
     /// `dst = M src` (`M^T src` for the adjoint).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn loss(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn loss(
+        &mut self,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `dst = F src` (`F^T src` for the adjoint).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn fission(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn fission(
+        &mut self,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `dst = M src - inv_ks F src`, subtracting `inv_ks (F src)_i` from each `(M src)_i`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
+    /// Returns [`NeutronicsError`] if the backend fails.
     fn shifted(
         &mut self,
         inv_ks: f64,
         src: WielandtSlot,
         dst: WielandtSlot,
-    ) -> Result<(), SolverErr>;
+    ) -> Result<(), NeutronicsError>;
     /// One loss sweep `dst ~ M^{-1} rhs`: Gauss-Seidel over the groups (passes with upscatter),
     /// within-group Krylov solves to `inner_tol`, started from `start` (zero without one), with the
     /// CPU sweep's input checks (non-finite right-hand side, disallowed upscatter).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on invalid input or a failed inner solve.
+    /// Returns [`NeutronicsError`] on invalid input or a failed inner solve.
     fn sweep(
         &mut self,
         rhs: WielandtSlot,
         start: Option<WielandtSlot>,
         dst: WielandtSlot,
         inner_tol: f64,
-    ) -> Result<(), SolverErr>;
+    ) -> Result<(), NeutronicsError>;
     /// `a . b`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn dot(&mut self, a: WielandtSlot, b: WielandtSlot) -> Result<f64, SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn dot(&mut self, a: WielandtSlot, b: WielandtSlot) -> Result<f64, NeutronicsError>;
     /// `y_i = y_i - a x_i`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn sub_scaled(&mut self, a: f64, x: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn sub_scaled(
+        &mut self,
+        a: f64,
+        x: WielandtSlot,
+        y: WielandtSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `y_i = y_i + a x_i`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn add_scaled(&mut self, a: f64, x: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn add_scaled(
+        &mut self,
+        a: f64,
+        x: WielandtSlot,
+        y: WielandtSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `y_i = b_i - y_i`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn rsub(&mut self, b: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn rsub(&mut self, b: WielandtSlot, y: WielandtSlot) -> Result<(), NeutronicsError>;
     /// `dst_i = src_i / d` (`src` may equal `dst`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn div(&mut self, d: f64, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn div(
+        &mut self,
+        d: f64,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `dst_i = a src_i` (`src` may equal `dst`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn scale(&mut self, a: f64, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn scale(
+        &mut self,
+        a: f64,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `sqrt(sum_i (a_i - c b_i)^2)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn diff_norm(&mut self, a: WielandtSlot, c: f64, b: WielandtSlot) -> Result<f64, SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn diff_norm(
+        &mut self,
+        a: WielandtSlot,
+        c: f64,
+        b: WielandtSlot,
+    ) -> Result<f64, NeutronicsError>;
     /// `PhiNext = inv PhiT`, `QNext = inv QT`; returns
     /// `(max_i |PhiNext_i - Phi_i| / max(max_i |PhiNext_i|, 1e-30), ||QNext - Q||_2)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the backend fails.
-    fn normalize(&mut self, inv: f64) -> Result<(f64, f64), SolverErr>;
+    /// Returns [`NeutronicsError`] if the backend fails.
+    fn normalize(&mut self, inv: f64) -> Result<(f64, f64), NeutronicsError>;
     /// Swaps `Phi <-> PhiNext` and `Q <-> QNext`.
     fn swap_next(&mut self);
 }
+
+// - structures section                                                               - //
 
 /// Counters of one generic Wielandt solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -174,7 +224,11 @@ pub struct WielandtStats {
     pub gmres_iters: usize,
 }
 
+// - types section                                                                    - //
+
 type Slot = WielandtSlot;
+
+// - functions section                                                                - //
 
 /// Solves the fundamental forward (`adjoint == false`) or discrete adjoint mode with the
 /// Wielandt algorithm of `cfg` on backend `b` (whose operator direction must match `adjoint`),
@@ -182,7 +236,7 @@ type Slot = WielandtSlot;
 /// [`FvmNeutronicsSolver::solve_adjoint_with_guess`] do for `EigenSolverKind::Wielandt`.
 ///
 /// # Errors
-/// Returns [`SolverErr`] if `tol` is invalid, the core is non-fissile, an inner solve fails, the
+/// Returns [`NeutronicsError`] if `tol` is invalid, the core is non-fissile, an inner solve fails, the
 /// outer iteration does not converge, or (adjoint) the eigenvalue or residual gate fails.
 pub fn wielandt_solve<B: WielandtLinAlg>(
     b: &mut B,
@@ -191,7 +245,7 @@ pub fn wielandt_solve<B: WielandtLinAlg>(
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
     keff_fwd: Option<f64>,
-) -> Result<(EigenSolution, WielandtStats), SolverErr> {
+) -> Result<(EigenSolution, WielandtStats), NeutronicsError> {
     FvmNeutronicsSolver::validate_eigen_tol(tol)?;
     if !adjoint {
         return wielandt_iterate(b, cfg, tol, guess);
@@ -207,14 +261,14 @@ pub fn wielandt_solve<B: WielandtLinAlg>(
     if let Some(kf) = keff_fwd
         && (sol.keff - kf).abs() >= k_gate
     {
-        return Err(SolverErr::NonConverged(format!(
+        return Err(NeutronicsError::NonConverged(format!(
             "discrete adjoint eigenvalue mismatch: k_adj={} vs k_fwd={kf} (gate={k_gate})",
             sol.keff
         )));
     }
     let res_gate = (eff_tol.fiss_tol * 10.0).min(1.0e-8);
     if sol.residual > res_gate {
-        return Err(SolverErr::NonConverged(format!(
+        return Err(NeutronicsError::NonConverged(format!(
             "discrete adjoint residual {} > {res_gate}",
             sol.residual
         )));
@@ -228,7 +282,7 @@ fn wielandt_iterate<B: WielandtLinAlg>(
     cfg: &EigenConfig,
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
-) -> Result<(EigenSolution, WielandtStats), SolverErr> {
+) -> Result<(EigenSolution, WielandtStats), NeutronicsError> {
     FvmNeutronicsSolver::validate_eigen_tol(tol)?;
     let mut st = WielandtStats::default();
     let (mut k, mut k_prev, mut outer_rel, warm_cap) = init_state(b, guess)?;
@@ -251,7 +305,7 @@ fn wielandt_iterate<B: WielandtLinAlg>(
 
         let qt_norm = b.dot(Slot::QT, Slot::QT)?.sqrt();
         if qt_norm <= 1.0e-30 || !qt_norm.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "fission source norm collapsed in Wielandt iteration".to_string(),
             ));
         }
@@ -267,7 +321,7 @@ fn wielandt_iterate<B: WielandtLinAlg>(
             b.fission(Slot::Phi, Slot::QT)?;
             let f_norm = b.dot(Slot::QT, Slot::QT)?.sqrt();
             if f_norm <= 1.0e-30 {
-                return Err(SolverErr::NonConverged(
+                return Err(NeutronicsError::NonConverged(
                     "fission source F * Phi vanished".to_string(),
                 ));
             }
@@ -277,11 +331,16 @@ fn wielandt_iterate<B: WielandtLinAlg>(
             b.read(Slot::Phi, &mut host_phi)?;
             let res_floor = 64.0
                 * f64::EPSILON
-                * (b.operator().abs_within_group_norm(&host_phi) / f_norm_floor + 1.0 / k);
+                * (b.operator().abs_within_group_norm(&host_phi) / f_norm_floor
+                    + 1.0 / k);
             if res <= (tol.fiss_tol.max(1.0e-12) * 10.0).max(res_floor) {
                 let mut q = vec![0.0_f64; n];
                 b.read(Slot::Q, &mut q)?;
-                FvmNeutronicsSolver::canonicalize_sign(b.operator(), &mut host_phi, &mut q);
+                FvmNeutronicsSolver::canonicalize_sign(
+                    b.operator(),
+                    &mut host_phi,
+                    &mut q,
+                );
                 return Ok((
                     EigenSolution {
                         keff: k,
@@ -295,7 +354,7 @@ fn wielandt_iterate<B: WielandtLinAlg>(
         }
     }
 
-    Err(SolverErr::NonConverged(format!(
+    Err(NeutronicsError::NonConverged(format!(
         "Wielandt eigensolver did not converge in {} outer iterations (last k={k})",
         cfg.max_outer
     )))
@@ -305,7 +364,7 @@ fn wielandt_iterate<B: WielandtLinAlg>(
 fn init_state<B: WielandtLinAlg>(
     b: &mut B,
     guess: Option<(&FluxVec, f64)>,
-) -> Result<(f64, f64, f64, usize), SolverErr> {
+) -> Result<(f64, f64, f64, usize), NeutronicsError> {
     let n = b.operator().total_dof();
     if let Some((phi0, k0)) = guess
         && phi0.0.len() == n
@@ -332,7 +391,7 @@ fn init_state<B: WielandtLinAlg>(
     b.fission(Slot::Phi, Slot::Q)?;
     let q0_norm = b.dot(Slot::Q, Slot::Q)?.sqrt();
     if q0_norm <= 1.0e-30 {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "initial fission source is zero (non-fissile core)".to_string(),
         ));
     }
@@ -342,19 +401,22 @@ fn init_state<B: WielandtLinAlg>(
 }
 
 /// `(q . q, q . QT)`.
-fn rayleigh_dots<B: WielandtLinAlg>(b: &mut B) -> Result<(f64, f64), SolverErr> {
+fn rayleigh_dots<B: WielandtLinAlg>(b: &mut B) -> Result<(f64, f64), NeutronicsError> {
     let qq = b.dot(Slot::Q, Slot::Q)?;
     let qq_t = b.dot(Slot::Q, Slot::QT)?;
     Ok((qq, qq_t))
 }
 
 /// The CPU `wielandt_warmup_step`: one unshifted sweep `PhiT = M^{-1} q` from `Phi`.
-fn warmup_step<B: WielandtLinAlg>(b: &mut B, inner_tol: f64) -> Result<f64, SolverErr> {
+fn warmup_step<B: WielandtLinAlg>(
+    b: &mut B,
+    inner_tol: f64,
+) -> Result<f64, NeutronicsError> {
     b.sweep(Slot::Q, Some(Slot::Phi), Slot::PhiT, inner_tol)?;
     b.fission(Slot::PhiT, Slot::QT)?;
     let (qq, qq_t) = rayleigh_dots(b)?;
     if qq_t <= 0.0 || !qq_t.is_finite() {
-        return Err(SolverErr::NonConverged(
+        return Err(NeutronicsError::NonConverged(
             "non-positive Rayleigh inner product during warmup".to_string(),
         ));
     }
@@ -368,7 +430,7 @@ fn shifted_step<B: WielandtLinAlg>(
     cfg: &EigenConfig,
     (k, k_prev, inner_tol): (f64, f64, f64),
     st: &mut WielandtStats,
-) -> Result<f64, SolverErr> {
+) -> Result<f64, NeutronicsError> {
     let mut k_s = wielandt_shift_f64(k, k_prev, cfg.wielandt_delta_min, cfg.wielandt_cs)?;
     for attempt in 0..SHIFT_ATTEMPTS {
         if attempt > 0 {
@@ -389,7 +451,7 @@ fn shifted_step<B: WielandtLinAlg>(
                     }
                 }
             }
-            Err(SolverErr::NonConverged(_)) => {}
+            Err(NeutronicsError::NonConverged(_)) => {}
             Err(e) => return Err(e),
         }
         k_s = wielandt_shift_raise_f64(k_s, k, cfg.wielandt_delta_min)?;
@@ -400,13 +462,15 @@ fn shifted_step<B: WielandtLinAlg>(
     b.fission(Slot::PhiT, Slot::QT)?;
     let (qq, qq_t) = rayleigh_dots(b)?;
     if qq_t <= 0.0 || !qq_t.is_finite() {
-        return Err(SolverErr::NonConverged(
+        return Err(NeutronicsError::NonConverged(
             "Wielandt dynamic shift backoff and unshifted fallback failed to restore <q, F phi_tilde> > 0"
                 .to_string(),
         ));
     }
     Ok(qq_t / qq)
 }
+
+// - structures section                                                               - //
 
 /// Small host state of one GMRES cycle (Hessenberg, Givens rotations, least-squares solution).
 struct GmresHost {
@@ -418,6 +482,8 @@ struct GmresHost {
     y: Vec<f64>,
 }
 
+// - functions section                                                                - //
+
 /// The CPU `gmres_matrix_free_ws` on `(M - inv_ks F) PhiT = Rhs` from `PhiT = Phi`, right-
 /// preconditioned by one loss sweep at the CPU's preconditioner tolerance of `attempt`.
 fn shifted_gmres<B: WielandtLinAlg>(
@@ -426,17 +492,17 @@ fn shifted_gmres<B: WielandtLinAlg>(
     inv_ks: f64,
     tol: f64,
     attempt: usize,
-) -> Result<usize, SolverErr> {
+) -> Result<usize, NeutronicsError> {
     let n = b.operator().total_dof();
     if restart == 0 || !tol.is_finite() || tol <= 0.0 {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid GMRES dimensions, restart, or tolerance".to_string(),
         ));
     }
     let m = restart.min(n).max(1);
     let b_norm = b.dot(Slot::Rhs, Slot::Rhs)?.sqrt();
     if !b_norm.is_finite() {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "GMRES rhs contains non-finite value".to_string(),
         ));
     }
@@ -470,7 +536,7 @@ fn shifted_gmres<B: WielandtLinAlg>(
     if r_norm <= abs_tol {
         Ok(total_iters)
     } else {
-        Err(SolverErr::NonConverged(format!(
+        Err(NeutronicsError::NonConverged(format!(
             "GMRES did not converge in {total_iters} iterations (rel_res={:.3e})",
             r_norm / b_norm
         )))
@@ -484,13 +550,13 @@ fn arnoldi_cycle<B: WielandtLinAlg>(
     hs: &mut GmresHost,
     (inv_ks, inner_p, abs_tol): (f64, f64, f64),
     total_iters: &mut usize,
-) -> Result<bool, SolverErr> {
+) -> Result<bool, NeutronicsError> {
     let m = hs.m;
     b.shifted(inv_ks, Slot::PhiT, Slot::W)?;
     b.rsub(Slot::Rhs, Slot::W)?;
     let beta = b.dot(Slot::W, Slot::W)?.sqrt();
     if !beta.is_finite() {
-        return Err(SolverErr::NonConverged(
+        return Err(NeutronicsError::NonConverged(
             "GMRES residual non-finite".to_string(),
         ));
     }
@@ -554,7 +620,7 @@ fn arnoldi_cycle<B: WielandtLinAlg>(
             sum -= hs.h[i * m + col] * hs.y[col];
         }
         if hs.h[i * m + i].abs() <= 1.0e-30 {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "GMRES singular Hessenberg pivot".to_string(),
             ));
         }
@@ -565,6 +631,8 @@ fn arnoldi_cycle<B: WielandtLinAlg>(
     }
     Ok(hs.g[k_done].abs() <= abs_tol)
 }
+
+// - structures section                                                               - //
 
 /// Host [`WielandtLinAlg`]: the CPU operator's routines in the CPU order (bit-exact mirror of
 /// the CPU Wielandt solve; also the reference of the device backend's tests).
@@ -585,6 +653,7 @@ pub struct HostWielandtLinAlg<'a> {
 }
 
 impl<'a> HostWielandtLinAlg<'a> {
+    // constructors
     /// Host backend of `op` (direction `adjoint`) with the inner-solve settings of `cfg`.
     #[must_use]
     pub fn new(op: &'a MultiGroupOperator, adjoint: bool, cfg: &EigenConfig) -> Self {
@@ -604,6 +673,7 @@ impl<'a> HostWielandtLinAlg<'a> {
         }
     }
 
+    // functions
     fn ensure(&mut self, s: Slot) {
         let n = self.op.total_dof();
         match s {
@@ -639,9 +709,9 @@ impl<'a> HostWielandtLinAlg<'a> {
     }
 
     /// Moves `dst` out (the caller puts it back) after checking it is not the source `src`.
-    fn take_pair(&mut self, src: Slot, dst: Slot) -> Result<Vec<f64>, SolverErr> {
+    fn take_pair(&mut self, src: Slot, dst: Slot) -> Result<Vec<f64>, NeutronicsError> {
         if src == dst {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "Wielandt host primitive aliases its source and destination ({src:?})"
             )));
         }
@@ -654,6 +724,9 @@ impl<'a> HostWielandtLinAlg<'a> {
     }
 }
 
+// - functions section                                                                - //
+
+/// Maps a fixed (non-indexed) [`Slot`] variant to its index in `HostWielandtLinAlg::fixed`.
 fn fixed_index(s: Slot) -> usize {
     match s {
         Slot::Phi => 0,
@@ -668,11 +741,12 @@ fn fixed_index(s: Slot) -> usize {
 }
 
 impl WielandtLinAlg for HostWielandtLinAlg<'_> {
+    // required functions
     fn operator(&self) -> &MultiGroupOperator {
         self.op
     }
 
-    fn flat_start(&mut self, dst: Slot) -> Result<(), SolverErr> {
+    fn flat_start(&mut self, dst: Slot) -> Result<(), NeutronicsError> {
         let (mode, n_cells, n_groups) = (self.op.mode, self.op.n_cells, self.op.n_groups);
         let dof_g = self.op.dof_per_group();
         let phi = self.get_mut(dst);
@@ -689,10 +763,10 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         Ok(())
     }
 
-    fn load(&mut self, dst: Slot, data: &[f64]) -> Result<(), SolverErr> {
+    fn load(&mut self, dst: Slot, data: &[f64]) -> Result<(), NeutronicsError> {
         let v = self.get_mut(dst);
         if data.len() != v.len() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "Wielandt load length mismatch".to_string(),
             ));
         }
@@ -700,11 +774,11 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         Ok(())
     }
 
-    fn read(&mut self, src: Slot, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn read(&mut self, src: Slot, out: &mut [f64]) -> Result<(), NeutronicsError> {
         self.ensure(src);
         let v = self.get(src);
         if out.len() != v.len() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "Wielandt read length mismatch".to_string(),
             ));
         }
@@ -712,7 +786,7 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         Ok(())
     }
 
-    fn copy(&mut self, src: Slot, dst: Slot) -> Result<(), SolverErr> {
+    fn copy(&mut self, src: Slot, dst: Slot) -> Result<(), NeutronicsError> {
         if src == dst {
             return Ok(());
         }
@@ -722,12 +796,12 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         Ok(())
     }
 
-    fn zero(&mut self, dst: Slot) -> Result<(), SolverErr> {
+    fn zero(&mut self, dst: Slot) -> Result<(), NeutronicsError> {
         self.get_mut(dst).fill(0.0);
         Ok(())
     }
 
-    fn loss(&mut self, src: Slot, dst: Slot) -> Result<(), SolverErr> {
+    fn loss(&mut self, src: Slot, dst: Slot) -> Result<(), NeutronicsError> {
         let mut d = self.take_pair(src, dst)?;
         let mut scratch = std::mem::take(&mut self.phi_scratch);
         let r = FvmNeutronicsSolver::apply_loss_into(
@@ -742,7 +816,7 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         r
     }
 
-    fn fission(&mut self, src: Slot, dst: Slot) -> Result<(), SolverErr> {
+    fn fission(&mut self, src: Slot, dst: Slot) -> Result<(), NeutronicsError> {
         let mut d = self.take_pair(src, dst)?;
         let mut scratch = std::mem::take(&mut self.phi_scratch);
         let r = FvmNeutronicsSolver::apply_fiss_into(
@@ -757,22 +831,32 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         r
     }
 
-    fn shifted(&mut self, inv_ks: f64, src: Slot, dst: Slot) -> Result<(), SolverErr> {
+    fn shifted(
+        &mut self,
+        inv_ks: f64,
+        src: Slot,
+        dst: Slot,
+    ) -> Result<(), NeutronicsError> {
         let mut d = self.take_pair(src, dst)?;
         let mut fv = std::mem::take(&mut self.fv);
         let mut scratch = std::mem::take(&mut self.phi_scratch);
         let x = self.get(src);
-        let r =
-            FvmNeutronicsSolver::apply_loss_into(self.op, self.adjoint, x, &mut scratch, &mut d)
-                .and_then(|()| {
-                    FvmNeutronicsSolver::apply_fiss_into(
-                        self.op,
-                        self.adjoint,
-                        x,
-                        &mut scratch,
-                        &mut fv,
-                    )
-                });
+        let r = FvmNeutronicsSolver::apply_loss_into(
+            self.op,
+            self.adjoint,
+            x,
+            &mut scratch,
+            &mut d,
+        )
+        .and_then(|()| {
+            FvmNeutronicsSolver::apply_fiss_into(
+                self.op,
+                self.adjoint,
+                x,
+                &mut scratch,
+                &mut fv,
+            )
+        });
         if r.is_ok() {
             for (o, &f) in d.iter_mut().zip(fv.iter()) {
                 *o -= inv_ks * f;
@@ -790,7 +874,7 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         start: Option<Slot>,
         dst: Slot,
         inner_tol: f64,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         self.ensure(rhs);
         if let Some(s) = start {
             self.ensure(s);
@@ -814,13 +898,13 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         r
     }
 
-    fn dot(&mut self, a: Slot, b: Slot) -> Result<f64, SolverErr> {
+    fn dot(&mut self, a: Slot, b: Slot) -> Result<f64, NeutronicsError> {
         self.ensure(a);
         self.ensure(b);
         Ok(dot(self.get(a), self.get(b)))
     }
 
-    fn sub_scaled(&mut self, a: f64, x: Slot, y: Slot) -> Result<(), SolverErr> {
+    fn sub_scaled(&mut self, a: f64, x: Slot, y: Slot) -> Result<(), NeutronicsError> {
         let mut d = self.take_pair(x, y)?;
         for (yr, &xr) in d.iter_mut().zip(self.get(x)) {
             *yr -= a * xr;
@@ -829,7 +913,7 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         Ok(())
     }
 
-    fn add_scaled(&mut self, a: f64, x: Slot, y: Slot) -> Result<(), SolverErr> {
+    fn add_scaled(&mut self, a: f64, x: Slot, y: Slot) -> Result<(), NeutronicsError> {
         let mut d = self.take_pair(x, y)?;
         for (yr, &xr) in d.iter_mut().zip(self.get(x)) {
             *yr += a * xr;
@@ -838,7 +922,7 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         Ok(())
     }
 
-    fn rsub(&mut self, b: Slot, y: Slot) -> Result<(), SolverErr> {
+    fn rsub(&mut self, b: Slot, y: Slot) -> Result<(), NeutronicsError> {
         let mut d = self.take_pair(b, y)?;
         for (yk, &bk) in d.iter_mut().zip(self.get(b)) {
             *yk = bk - *yk;
@@ -847,7 +931,7 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         Ok(())
     }
 
-    fn div(&mut self, d: f64, src: Slot, dst: Slot) -> Result<(), SolverErr> {
+    fn div(&mut self, d: f64, src: Slot, dst: Slot) -> Result<(), NeutronicsError> {
         if src == dst {
             for v in self.get_mut(dst).iter_mut() {
                 *v /= d;
@@ -862,7 +946,7 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         Ok(())
     }
 
-    fn scale(&mut self, a: f64, src: Slot, dst: Slot) -> Result<(), SolverErr> {
+    fn scale(&mut self, a: f64, src: Slot, dst: Slot) -> Result<(), NeutronicsError> {
         if src == dst {
             for v in self.get_mut(dst).iter_mut() {
                 *v *= a;
@@ -877,7 +961,7 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
         Ok(())
     }
 
-    fn diff_norm(&mut self, a: Slot, c: f64, b: Slot) -> Result<f64, SolverErr> {
+    fn diff_norm(&mut self, a: Slot, c: f64, b: Slot) -> Result<f64, NeutronicsError> {
         self.ensure(a);
         self.ensure(b);
         Ok(self
@@ -892,7 +976,7 @@ impl WielandtLinAlg for HostWielandtLinAlg<'_> {
             .sqrt())
     }
 
-    fn normalize(&mut self, inv: f64) -> Result<(f64, f64), SolverErr> {
+    fn normalize(&mut self, inv: f64) -> Result<(f64, f64), NeutronicsError> {
         let [phi, q, phi_t, q_t, phi_next, q_next, _, _] = &mut self.fixed;
         let mut phi_max = 1.0e-30_f64;
         for (dst, &src) in phi_next.iter_mut().zip(phi_t.iter()) {

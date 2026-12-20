@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: MIT
+
 //! Single-source exact rational constants shared between Creusot `Real` specs, runtime `f64`,
 //! and `i128` rational differential tests.
+
+// - macros section                                                                   - //
 
 /// Defines a single exact rational `num / den` constant once and derives:
 /// - `#[constant(eval)] pub const $num_id: i64` and `$den_id: i64`

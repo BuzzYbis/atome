@@ -19,6 +19,9 @@ type collapse_flags =
   ; fuel_temp_k : float option
   ; branches : bool
   ; core_map : string option
+  ; pchip_s0 : bool
+  ; rr_preserve : bool
+  ; subgroup_mutual : int
   }
 
 (* - internal helpers section - *)
@@ -191,7 +194,13 @@ let load_core_map path =
      with
      | exception U.Type_error (e, _) -> Error ("core map JSON: " ^ e)
      | pitch, entries ->
-       (match List.find_map (function Error e -> Some e | Ok _ -> None) entries with
+       (match
+          List.find_map
+            (function
+              | Error e -> Some e
+              | Ok _ -> None)
+            entries
+        with
         | Some e -> Error e
         | None ->
           let cols = Array.of_list (List.filter_map Result.to_option entries) in
@@ -211,6 +220,9 @@ let collapse_bundle_dir
   ~log
   ~channel_streaming
   ?(channel_current = Collapse.Rational_chord)
+  ?(pchip_s0 = true)
+  ?(rr_preserve = false)
+  ?(subgroup_mutual = 0)
   ?core_map
   ?(region_mixtures = Collapse.default_spx_region_mixtures)
   ?(state_tag = "")
@@ -260,6 +272,9 @@ let collapse_bundle_dir
          ~log
          ~channel_streaming
          ~channel_current
+         ~pchip_s0
+         ~rr_preserve
+         ~subgroup_mutual
          ?core_map:core_map_data
          ~target_bounds_ev:(Array.map Atome_units.Units.ev Synthetic.ecco33_bounds_ev)
          ~region_mixtures
@@ -276,6 +291,9 @@ let collapse_bundle_dir
          ^ (match channel_current with
             | Collapse.Colorset_first_flight when channel_streaming -> "-CS"
             | _ -> "")
+         ^ (if not pchip_s0 then "-LINEAR-S0" else "")
+         ^ (if rr_preserve then "-RR" else "")
+         ^ (if subgroup_mutual >= 2 then Printf.sprintf "-SG%d" subgroup_mutual else "")
          ^ (match core_map with
             | Some path -> "+CM-" ^ Filename.remove_extension (Filename.basename path)
             | None -> "")
@@ -314,6 +332,13 @@ let parse_collapse_flags flags =
     | "--channel-colorset" :: rest -> go { acc with colorset = true } rest
     | "--void-mox" :: rest -> go { acc with void_mox = true } rest
     | "--branches" :: rest -> go { acc with branches = true } rest
+    | "--pchip-s0" :: rest -> go { acc with pchip_s0 = true } rest
+    | "--linear-s0" :: rest -> go { acc with pchip_s0 = false } rest
+    | "--rr-preserve" :: rest -> go { acc with rr_preserve = true } rest
+    | "--subgroup-mutual" :: n :: rest ->
+      (match int_of_string_opt n with
+       | Some ((0 | 2 | 3) as nb) -> go { acc with subgroup_mutual = nb } rest
+       | _ -> None)
     | "--core-map" :: path :: rest -> go { acc with core_map = Some path } rest
     | "--fuel-temp" :: t :: rest ->
       (match Float.of_string_opt t with
@@ -329,6 +354,9 @@ let parse_collapse_flags flags =
     ; fuel_temp_k = None
     ; branches = false
     ; core_map = None
+    ; pchip_s0 = true
+    ; rr_preserve = false
+    ; subgroup_mutual = 0
     }
     flags
 ;;
@@ -462,7 +490,8 @@ let run () =
        Printf.eprintf
          "usage: atome_service_a collapse-bundle <in_dir> <out_dir> \
           [--no-channel-streaming] [--channel-colorset] [--void-mox] [--fuel-temp <K>] \
-          [--branches] [--core-map <json>]\n";
+          [--branches] [--pchip-s0] [--linear-s0] [--rr-preserve] [--subgroup-mutual \
+          <0|2|3>] [--core-map <json>]\n";
        exit 2
      | Some f ->
        let region_mixtures, state_tag =
@@ -473,6 +502,9 @@ let run () =
          ~channel_streaming:f.stream
          ~channel_current:
            (if f.colorset then Collapse.Colorset_first_flight else Collapse.Rational_chord)
+         ~pchip_s0:f.pchip_s0
+         ~rr_preserve:f.rr_preserve
+         ~subgroup_mutual:f.subgroup_mutual
          ?core_map:f.core_map
          ~region_mixtures
          ~state_tag
@@ -603,6 +635,39 @@ let run () =
   | [ _; "emit-njoy-errorr-deck"; za_s; mat_s; out_file; mfcovs_s ] ->
     emit_errorr_deck ~log za_s mat_s out_file mfcovs_s
   | [ _; "inspect-errorr"; path ] -> inspect_errorr ~log path
+  | [ _; "attach-covariances"; base_dir; cov_dir; out_dir ] ->
+    (match Reader.read_bundle base_dir, Reader.read_bundle cov_dir with
+     | Error err, _ ->
+       [%log.t.error
+         log
+           "base bundle read failed"
+           (base_dir : string)
+           ~error:(Atome_error.Reader.to_string err : string)];
+       exit 1
+     | _, Error err ->
+       [%log.t.error
+         log
+           "covariance source bundle read failed"
+           (cov_dir : string)
+           ~error:(Atome_error.Reader.to_string err : string)];
+       exit 1
+     | Ok base, Ok cov_source ->
+       (match Covariance.attach_covariances ~base ~cov_source with
+        | Error msg ->
+          [%log.t.error log "attach-covariances failed" ~error:(msg : string)];
+          exit 1
+        | Ok merged ->
+          let n_cov = Array.length merged.covariances in
+          let n_pins_added =
+            Array.length merged.pin_form_factors - Array.length base.pin_form_factors
+          in
+          [%log.t.info
+            log
+              "attached covariances"
+              ~covariances:(n_cov : int)
+              ~pin_regions_copied:(n_pins_added : int)
+              ~library_id:(merged.meta.library_id : string)];
+          emit_and_report ~log out_dir "Schema 2.0 merged" merged))
   | [ _; "emit-openmc-supercell"; out_dir ] ->
     (match
        External_decks.emit_openmc_supercell_xml
@@ -679,8 +744,9 @@ let run () =
        emit-synthetic-ecco33 <dir> | emit-synthetic-b10 <dir> | emit-synthetic-spx-v15 \
        <dir> | build-from-endf <cfg.json> <dir> | collapse-bundle <in_dir> <out_dir> \
        [--no-channel-streaming] [--channel-colorset] [--void-mox] [--fuel-temp <K>] \
-       [--branches] [--core-map <json>] | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> \
-       <out.json> | sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> | \
+       [--branches] [--core-map <json>] | attach-covariances <base_dir> <cov_dir> \
+       <out_dir> | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> <out.json> \
+       | sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> | \
        pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | emit-njoy-deck \
        <za> <mat> <file> | emit-njoy-errorr-deck <za> <mat> <file> [33,31,35] | \
        inspect-errorr <tape> | emit-openmc-supercell <dir> | emit-openmc-tier1-decks \

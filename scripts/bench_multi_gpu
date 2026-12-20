@@ -14,7 +14,7 @@ Arguments:
 
 Options:
   --precision <tier>     fast | standard | fine | ultra | extreme (default: standard)
-  --mode <mode>          m8b-only (default, fast Table 3 parity+M8b) | full (M0-M8b suite)
+  --mode <mode>          kernels-only (default, fast Table 3 parity+kernels) | full (full GPU suite)
   --device <ID>          CUDA device ordinal (default: 0)
   --bundle <dir>         Optional external Schema v1.5/v2.0 NuclearDataBundle directory
   --refresh-oracle       Force regeneration of CPU-oracle fixtures in $ORACLE_DIR
@@ -28,7 +28,7 @@ EOF
 
 GPU_RAW=""
 PRECISION="standard"
-MODE="m8b-only"
+MODE="kernels-only"
 DEVICE="0"
 BUNDLE_DIR=""
 REFRESH_ORACLE=0
@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --mode)
-      [[ $# -ge 2 ]] || { echo "error: --mode requires m8b-only|full" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "error: --mode requires kernels-only|full" >&2; exit 2; }
       MODE="$2"
       shift 2
       ;;
@@ -124,9 +124,9 @@ case "${PRECISION}" in
 esac
 
 case "${MODE}" in
-  m8b-only|full) ;;
+  kernels-only|full) ;;
   *)
-    echo "error: invalid --mode '${MODE}' (expected m8b-only|full)" >&2
+    echo "error: invalid --mode '${MODE}' (expected kernels-only|full)" >&2
     exit 2
     ;;
 esac
@@ -301,7 +301,7 @@ if [[ "${MODE}" == "full" ]]; then
     M8C_REPORT_STAGES=none \
     ${MAKE_BUNDLE[@]+"${MAKE_BUNDLE[@]}"}
 else
-  run_cmd make -C "${ROOT_DIR}" m8b-bench \
+  run_cmd make -C "${ROOT_DIR}" gpu-kernels-bench \
     "OUT_DIR=${STAGE_OUT}" \
     "GPU_PRECISION=${PRECISION}" \
     "ORACLE_DIR=${ORACLE_DIR}" \

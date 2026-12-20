@@ -1,4 +1,10 @@
-//! Creusot-verified unified cell-face mesh graph invariants (Milestone 2, C4).
+// SPDX-License-Identifier: MIT
+
+//! Creusot-verified unified cell-face mesh graph invariants (Milestone 2, `C4`).
+//!
+//! Defines the `mesh_graph_valid` predicate ensuring owner/neighbor indices stay strictly
+//! below `n_cells < u32::MAX`, interior faces connect distinct cells, and boundary faces use
+//! [`BOUNDARY_NEIGHBOR`], paired with an `O(n_faces)` runtime validator.
 
 use creusot_std::prelude::*;
 
@@ -6,8 +12,12 @@ use creusot_std::prelude::*;
 use crate::csr::csr_valid;
 use crate::csr::validate_csr;
 
+// - constants section                                                                - //
+
 /// Sentinel `neighbor` value marking a boundary face (no adjacent neighbor cell).
 pub const BOUNDARY_NEIGHBOR: u32 = u32::MAX;
+
+// - functions section                                                                - //
 
 /// Logic predicate asserting that every face's `owner` and `neighbor` indices are in bounds,
 /// interior faces connect two distinct cells (`owner != neighbor`), and `n_cells < u32::MAX`.
@@ -115,7 +125,10 @@ pub fn verify_expansion_topology_preserved(
     neighbors_after: &[u32],
 ) -> bool {
     let nf = owners_before.len();
-    if owners_after.len() != nf || neighbors_before.len() != nf || neighbors_after.len() != nf {
+    if owners_after.len() != nf
+        || neighbors_before.len() != nf
+        || neighbors_after.len() != nf
+    {
         return false;
     }
     let mut i: usize = 0;
@@ -125,7 +138,9 @@ pub fn verify_expansion_topology_preserved(
             && neighbors_after@[j] == neighbors_before@[j])]
     #[variant(nf@ - i@)]
     while i < nf {
-        if owners_after[i] != owners_before[i] || neighbors_after[i] != neighbors_before[i] {
+        if owners_after[i] != owners_before[i]
+            || neighbors_after[i] != neighbors_before[i]
+        {
             return false;
         }
         i += 1;

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+
+[formatting]
+column_width = 90
+allowed_blank_lines = 2

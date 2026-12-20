@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified radial pin TDMA elimination (`P5a`) & index safety (Milestone 5, C11).
 //!
 //! Single source of truth for `ATOME-SPEC-02` Sec. 5.1 (`Proof P5a`):
@@ -21,9 +23,13 @@ use creusot_std::prelude::*;
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
 
+// - constants section                                                                - //
+
 /// Minimum pivot magnitude permitted in runtime `f64` Thomas elimination.
 #[cfg(not(creusot))]
 pub const TDMA_PIVOT_EPS: f64 = 1.0e-30;
+
+// - functions section                                                                - //
 
 /// Ghost `Real` specification of `Proof P5a` radial pin tridiagonal matrix hypotheses.
 #[logic(open)]
@@ -115,12 +121,15 @@ pub fn tdma_backsub_index(step: usize, n: usize) -> (usize, usize) {
     (i, i + 1)
 }
 
+/// Builds a [`SolverErr::InvalidInput`] error, avoiding formatting closures under `kani`.
 #[cfg(not(creusot))]
 fn tdma_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]
     {
         let _ = msg;
-        SolverErr::InvalidInput("invalid TDMA system dimensions or non-finite inputs".to_string())
+        SolverErr::InvalidInput(
+            "invalid TDMA system dimensions or non-finite inputs".to_string(),
+        )
     }
     #[cfg(not(kani))]
     {
@@ -128,6 +137,7 @@ fn tdma_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     }
 }
 
+/// Builds a [`SolverErr::NonConverged`] error, avoiding formatting closures under `kani`.
 #[cfg(not(creusot))]
 fn tdma_nonconv(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]

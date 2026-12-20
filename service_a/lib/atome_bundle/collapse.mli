@@ -54,8 +54,11 @@ type region_macro_state =
   { active : (nuclide_data * float) array
   ; active_idx : int array
   ; s0_by_k : float array
+  ; ft_table : float array
+  ; fc_table : float array
   ; fel_table : float array
   ; ff_table : float array
+  ; fp1_table : float array
   ; mac_t : float array
   ; mac_tr : float array
   ; mac_nuf : float array
@@ -122,6 +125,21 @@ val solve_bondarenko_mixture
   -> active:(nuclide_data * float) array
   -> region_macro_state
 
+(** Variant of [solve_bondarenko_mixture] enabling PCHIP [ln(sigma0)] and/or multi-nuclide
+    subgroup mutual resonance shielding ([subgroup_mutual = 0 | 2 | 3]). *)
+val solve_bondarenko_mixture_opt
+  :  pchip_s0:bool
+  -> subgroup_mutual:int
+  -> energy_bounds_ev:Units.ev Units.qty array
+  -> i_del:int
+  -> grid:ss_grid
+  -> rx:rx_indices
+  -> ng:int
+  -> temp_k:float
+  -> all_nuclides:nuclide_data array
+  -> active:(nuclide_data * float) array
+  -> region_macro_state
+
 (** Converts a row-major [g_coarse x g_coarse] dense matrix to CSR format. *)
 val dense_to_csr : g_coarse:int -> keep_diag:bool -> float array -> csr_matrix
 
@@ -140,6 +158,8 @@ val solve_multiregion_slowing_down_spectra
   :  ?log:Atome_log.t
   -> ?channel_streaming:bool
   -> ?channel_current:channel_current
+  -> ?pchip_s0:bool
+  -> ?subgroup_mutual:int
   -> ?default_temp_k:float
   -> ?region_mixtures:(string * float * (int * float) list) list
   -> bundle
@@ -157,15 +177,19 @@ val collapse_bundle
   -> (bundle, Atome_error.Collapse.t) result
 
 (** Coupled multi-region condensation producing per-region [/region_nuclides/] plus the
-    driver [/nuclides/] library on [target_bounds_ev]. With [core_map]
-    (assemblies and pitch [cm] of an [atome-cli emit-core-map] file) the region spectra come from the fine-group
-    whole-core model of that loading ([Core_spectrum]), started from the network's. *)
+    driver [/nuclides/] library on [target_bounds_ev]. With [core_map] (assemblies and
+    pitch [cm] of an [atome-cli emit-core-map] file) the region spectra come from the
+    fine-group whole-core model of that loading ([Core_spectrum]), started from the
+    network's. *)
 val collapse_bundle_multiregion
   :  ?log:Atome_log.t
   -> ?validate:bool
   -> ?channel_streaming:bool
   -> ?channel_current:channel_current
-  -> ?core_map:(Core_spectrum.assembly array * float)
+  -> ?pchip_s0:bool
+  -> ?rr_preserve:bool
+  -> ?subgroup_mutual:int
+  -> ?core_map:Core_spectrum.assembly array * float
   -> target_bounds_ev:Units.ev Units.qty array
   -> ?default_temp_k:float
   -> ?region_mixtures:(string * float * (int * float) list) list
@@ -198,7 +222,10 @@ val collapse_bundle_multiregion_branched
   -> ?validate:bool
   -> ?channel_streaming:bool
   -> ?channel_current:channel_current
-  -> ?core_map:(Core_spectrum.assembly array * float)
+  -> ?pchip_s0:bool
+  -> ?rr_preserve:bool
+  -> ?subgroup_mutual:int
+  -> ?core_map:Core_spectrum.assembly array * float
   -> target_bounds_ev:Units.ev Units.qty array
   -> ?default_temp_k:float
   -> ?region_mixtures:(string * float * (int * float) list) list

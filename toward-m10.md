@@ -1314,7 +1314,291 @@ Even OpenMC-condensed 33G cross sections sit at `+387.0 pcm` with SP3 NEM (`Tri(
       - The offending quantity is the transport cross section: bundle `σ_tr` is **−4.8 %** (followers) and **−1.5 %** (DIMEP) against the current-weighted CE in C1D. All other cross sections agree within 1 %.
       - The channel streaming limit (`ℓ = 17.9 cm`) is not enough in the sodium-rich (82 % Na) followers.
     - **Next:** derive the channel current spectrum from a 2D colorset transport solve (the lattice step) rather than a rational limit with a geometric chord. Tuning ℓ to OpenMC would be calibration against the reference.
+    - **Split by group set (2026-12-19, `--swap-modes`, C1D `Tri(2)`, transport terms only):**
+      - followers: `+22.6 pcm` in all, of which `+21.1` comes from the groups where the reference current is resolved and `+1.5` from the fallback groups (16, 17, 21, where the CE side uses the flux-weighted `Σt`);
+      - DIMEP: `+10.6` in all, `+12.6` resolved, `−2.0` fallback.
+      - So the error is real, in groups 4–13 (follower `σ_tr` 1–4.6 % low), and not a reference artifact. The large group 16/17/21 gaps hardly matter for k.
+      - Weighting note:
+        - The bundle current-weights its `P1` scatter (consistent `P1`). The CE side uses the flux-weighted `P1` scatter with the current-weighted `Σt1`.
+        - That alone would make the bundle's `σ_tr` higher, not lower.
+        - So the bundle's channel current spectrum over-weights the low-`Σ` energies.
+      - The reference `Σt1/Σt0` in the followers is `0.97–1.00` in groups 6–10, close to the fuel's: the channel current follows the flux almost exactly there.
+    - **First-flight colorset current (Service A, 2026-12-19; off by default, `collapse-bundle --channel-colorset`).**
+      - Formula: `J = (1 − P) φ/(3Σtr) + P J_n`.
+        - `P` is the exact 3D-isotropic escape probability of the 17.90 cm hexagonal prism (binned in-plane distances, exact `Ki_3` bin integrals).
+        - `J_n` is the neighbours' B1 current, weighted by coupling.
+      - The rational form is the same expression with Wigner's `P` and no `J_n`.
+      - In the transparent limit `(1 − P)/Σ = 12.46 cm`, against the rational `17.9 cm`.
+      - Unit-tested: geometric limits; B1 when the neighbours equal the channel.
+      - Collapse cost: 27 s, 1.32 GB (under load).
+      - Quick check (C1D, `Tri(1)` basic, PURR-emulated local bundle):
+        - DIMEP `σ_tr` `−1.51 % → −1.10 %` (groups 8–10 from `−3.1 / −2.6 / −1.5 %` to `−2.0 / −1.0 / −0.2 %`);
+        - followers unchanged (`−4.8 %`, the fallback groups);
+        - SCP absorbers `+0.9 % → −2.0 %` (worse: an absorber's current is absorption-driven, not driven by the global gradient);
+        - C1D data term `−14.5 → −7.4 pcm`.
+      - **Measured, `Tri(2)`, all presets and effects (`analysis/tri2_cs_all`; local PURR-emulated bundle without `chi_matrix`):**
+
+        | | rational | colorset | change |
+        |---|---|---|---|
+        | CMP k | `−70.5` | `−68.1` | `+2.4` |
+        | C1D k | `−116.4` | `−109.1` | `+7.3` |
+        | Nominal k | `−47.1` | `−48.6` | `−1.5` |
+        | rod worth | `−1.22 %` | `−1.00 %` | better |
+        | Na void | `+0.84 %` | `+0.84 %` | — |
+        | Doppler `K_D` | `+2.25 %` | `+2.24 %` | — |
+
+        - Every effect still passes.
+        - Production projection (`+66–70 pcm` χ offset): CMP `≈ −2`, Nominal `≈ +19`, **C1D `≈ −39` (still FAIL)**.
+        - Peak memory of a `Tri(2)` pass: 19 GB (of 24). Never run two at once.
+    - **The follower reference depends on the core loading (2026-12-19, `tri2_cs_all`, `attr_cs_tri1`).**
+      - Bundle follower `σ_tr` against CE, 1 group: Nominal `+0.67 %`, CMP `+0.62 %`, **C1D `−4.81 %`**, with the same bundle data in all three.
+      - The CE side changes:
+        - the reference `Σt1/Σt0` in groups 8–10 is `0.93–0.95` in CMP and Nominal, but `0.97–0.99` in C1D;
+        - C1D resolves fewer groups (16 against 21–22), so its follower net current is weaker and closer to the flux shape.
+      - The rod positions have the same neighbours in CMP and C1D (60 `ic_mox`, 51 `oc_mox` and 15 DIMEP faces, from the core maps). So the change comes from the global flux shape of the 51-DIMEP core, not from the rods' immediate surroundings.
+      - Region data attribution (`Tri(1)`, colorset bundle), Nominal / CMP / C1D (pcm):
+        - `ic_mox` `−36 / −27 / −42`;
+        - **`oc_mox` `−14 / −5 / +14`**;
+        - `rad_blanket` `+4 / +6 / +12`;
+        - **followers `−6 / −8 / +21`**;
+        - DIMEP `0 / −3 / +3`.
+      - The C1D gap is a core-loading (environment) effect in the outer core and the followers.
+      - Service A collapses with fixed region volumes and couplings (`spx_region_geom`, `spx_coupling_pairs`) sized for CMP's 18 DIMEP.
+      - ~~Next candidate: derive those volumes and couplings from the actual core map.~~ Ruled out by the split below: the region network has no current direction, and the fuel data do not depend on the loading.
+    - **v22 bundle: production-equivalent locally (2026-12-19).**
+      - Colab tarball `export/atome_jeff_1968_v22.tar` (SHA256 checked), extracted to `export/v22/spx_jeff33_ecco1968_v22`. The raw 1968G bundle now stores `chi_matrix` and has NJOY2016.80 PURR probability tables.
+      - A local `collapse-bundle` from it therefore equals production: no `+66–70 pcm` χ offset, no PURR emulation. All numbers below are measured, not projected.
+      - Region ids: `ic_mox`, `oc_mox`, `rad_blanket`, `ax_blanket`, `scp_abs`, `scp_foll`, `sac_abs`, `dimep_dil`, `steel_refl`, `na_plenum`. There is no `neutron_guide` region: like Service B, it maps to `dimep_dil`.
+      - Local collapses (branched): `rational` and `--channel-colorset`.
+      - **`Tri(2)`, NEM, `--sig-t1 current`, all presets and effects** (`analysis/v22_tri2_rational`, `analysis/v22_tri2_colorset`):
+
+        | | rational | colorset |
+        |---|---|---|
+        | CMP k (data / solver) | `−4.8` PASS (`+92.2 / −96.7`) | `−2.5` PASS (`+94.4 / −96.7`) |
+        | **C1D k** | **`−47.7` FAIL** (`+52.2 / −99.4`) | **`−40.4` FAIL** (`+59.4 / −99.4`) |
+        | Nominal k | `+19.9` PASS (`+108.8 / −91.0`) | `+18.4` PASS (`+107.5 / −91.0`) |
+        | rod worth (21 SCP) | `−1.41 %` PASS | `−1.19 %` PASS |
+        | Na void | `+21.1 pcm`, `+1.17 %` PASS | `+21.2 pcm`, `+1.18 %` PASS |
+        | Doppler `K_D` | `+2.19 %` PASS | `+2.18 %` PASS |
+        | C3-folded power, worst max | `1.36 %` (CMP) PASS | `1.37 %` (CMP) PASS |
+        | wall / peak RSS (M2, 4 threads) | 29 min / 19.0 GB | 31 min / 19.6 GB |
+
+        - C3-folded power mean / RMS / max (rational): CMP `0.52 / 0.63 / 1.36 %`, C1D `0.31 / 0.37 / 1.00 %`, Nominal `0.28 / 0.34 / 0.86 %`.
+        - The measured values match the earlier projections (CMP `≈ −4`, Nominal `≈ +20`, C1D `≈ −46`; colorset C1D `≈ −39`). C1D fails by 8–16 pcm.
+        - **The loading spread is the problem:** 68 pcm (rational) between Nominal and C1D, all of it in the data term. The `Tri(2)` solver term spans only 8 pcm.
+    - **Axial / radial split of the reference `Σt1` (2026-12-19).**
+      - `accuracy-pass` now prints, per region, `Σt1/Σt0` from the axial current alone and from the radial current alone, plus the radial share of `Σ s J`. These come from new fields of `RegionSigT1` and are diagnostic only: the transport data still use all three components.
+      - Tally 9 bin `Y10` is the axial current: in the fuel it reverses sign at the midplane (`−0.96` below, `+1.01` above, energy-integrated), while `Y1,−1` and `Y11` follow the azimuthal quadrant.
+      - Followers, groups 6–12:
+
+        | | Nominal | CMP | C1D |
+        |---|---|---|---|
+        | axial `Σt1/Σt0` | `0.83–0.96` | `0.82–0.96` | `0.83–0.96` (same) |
+        | radial `Σt1/Σt0` | `0.84–1.05` | `0.80–1.10` | **`1.08–1.22`** |
+        | radial share of `Σ s J` | `0.15–0.20` | `0.14–0.17` | **`0.15–0.37`** (`0.4–0.6` in groups 0–5) |
+
+        - In C1D the radial follower current also reverses in groups 13 and above (radial share below 0): it is a counter-flow, fast and slow neutrons crossing the channel in opposite directions.
+        - The axial current carries 75–85 % of `Σ s J` and its spectrum does not depend on the loading.
+      - **Bundle follower `σ_tr` against the axial-only reference** (groups 4–13, flux-weighted): `+1.3 / +1.5 / +1.8 %` (Nominal / CMP / C1D), the same in all three loadings. Against the full reference it is `+0.6 / +1.2 / −2.8 %`. **The whole C1D follower shift comes from the radial component.**
+      - DIMEP: radial `Σt1/Σt0` `≈ 1.0–1.09` against axial `0.82–0.95`, in both CMP and C1D. Bundle against the axial-only reference: `+3.3 / +2.6 %` (CMP / C1D).
+      - Fuel zones (`ic_mox`, `oc_mox`): axial and radial agree within 0.5 % in every loading.
+        - The `oc_mox` one-group data errors are close in all three loadings: `σ_tr` `+0.48 / +0.49 / +0.24 %` and `s_out` `−0.42 / −0.39 / −0.26 %` (Nominal / CMP / C1D).
+        - So its attribution swing (`−14 → +14 pcm`) comes from the core's sensitivity to the same data error, not from a different error.
+      - Caveat on the reference: each mesh bin of tally 9 (20 cm ring × 90° quadrant × 20 cm) holds parts of several channels. The radial components therefore mix the macroscopic gradient with the in/out counter-flow of channels cut by ring edges. A cleaner radial reference would need per-channel face currents.
+      - **Strategy consequence.** The k gate passes by cancellation: data `+53…+111` against a `Tri(2)` 33G representation error of `−91…−99`. Fixing one region's data alone moves k away from the reference. For example, CE `ic_mox` data alone would give `−36 / −26 / −42 pcm`. C1D fails because its data error happens to cancel less, not because one region is wrong only in C1D.
+        - *Revised after the v22 attribution (below).* The cancellation holds, and the fuel part does not depend on the loading. But two regions are wrong only in C1D: the followers (`+21.5 pcm`) and DIMEP (`+13.5 pcm`), both from the radial current.
+        - The `ic_mox` figures above come from the old bundle. With v22, CE `ic_mox` data alone moves k by `−59…−70 pcm`.
+    - **Axial-only swap (2026-12-19, new `--swap-modes transport-axial`).**
+      - The new swap mode replaces a region's transport data with CE data whose `Σt1` comes from the axial current alone (`sig_t1_axial`). Like `transport-resolved`, it keeps the bundle data where the reference current is unresolved.
+      - Run: v22 rational, `Tri(1)` basic (`analysis/v22_axialswap_scp_foll`, `analysis/v22_axialswap_dimep_dil`, about 3 min each). `drho` in pcm, full reference against axial-only:
+
+        | region | CMP | C1D | Nominal |
+        |---|---|---|---|
+        | `scp_foll` | `−3.9` / `−7.1` | **`+20.8` / `−7.1`** | `−2.3` / `−5.6` |
+        | `dimep_dil` | `+1.9` / `−9.8` | **`+12.4` / `−21.2`** | `+0.4` / `−0.4` |
+
+      - Against the axial-only reference, the followers behave the same in all three loadings (`−7.1 / −7.1 / −5.6`). **The C1D follower error is entirely radial.**
+      - DIMEP against axial-only is loading-dependent (`−9.8 / −21.2 / −0.4`): its axial `Σt1` is low because of the channel's radial streaming, which only the full current sees.
+      - Code: `ACC_SH_AXIAL` (`Y10`) in `openmc_core.rs`. In `accuracy_pass.rs`: `RegionSigT1.{sig_t1_axial, sig_t1_radial, radial_share}`, `format_sig_t1_split`, `SwapMode::TransportAxial`, and the swap loop factored out into `run_region_swaps`. Clippy and the unit test pass.
+    - **v22 region and reaction attribution (2026-12-19, `analysis/v22_attr_tri1`, `Tri(1)` basic, 11 min).** Each step swaps that part of the bundle for CE data, cumulatively. pcm, CMP / C1D / Nominal:
+      - By region:
+        - `ic_mox` `−58.9 / −60.9 / −69.8`;
+        - `oc_mox` `−34.4 / −36.6 / −40.0`;
+        - `rad_blanket` `+6.1 / +12.1 / +4.4`;
+        - `ax_blanket` `+1.9 / −1.2 / +3.0`;
+        - `scp_abs` `−2.5 / −2.5 / −1.9`;
+        - **`scp_foll` `−6.9 / +21.5 / −5.6`**;
+        - **`dimep_dil` (+ guides) `+1.3 / +13.5 / +0.8`**;
+        - reflector and plenum below 1 pcm.
+      - By reaction (scatter and total/absorption are only meaningful together: alone they break the balance by `±1,300–4,000 pcm`):
+        - fission (`νΣf`, χ) `−28.6 / +3.3 / −47.6`;
+        - scatter + total/absorption `−58.5 / −80.9 / −47.2`;
+        - transport `−5.9 / +23.9 / −14.0`.
+      - **The fuel dominates the data term and does not depend on the loading** (`ic_mox` + `oc_mox` `≈ −93 / −97 / −110`). C1D differs by about `+47 pcm` from the channels and the radial blanket.
+      - In the earlier local bundle (PURR-emulated, no `chi_matrix`, colorset) `oc_mox` read `−14 / −5 / +14` (Nominal / CMP / C1D). With v22 it no longer depends on the loading. Which of the two bundle changes did this was not isolated. The `oc_mox` "swing" discussed above belongs to the old bundle.
+      - **Per-group CMP differences, bundle against CE** (`xs_diff_groups.csv`):
+        - `σ_t` within `0.1 %` in groups 0–15 in both fuel zones (up to `0.35 %` in the blanket).
+        - `ic_mox`: out-scatter mostly within `±0.3 %` in groups 0–19 (group 7 `+0.57 %`), `+1.1 / +0.6 %` in groups 20–21. In 1 group every quantity is within `0.1 %`, yet its swap moves k by `−59…−70 pcm`. *Open question:* what carries it (scatter-matrix shape, P1, or the spatial weighting of a large region) is not visible in 1 group.
+        - `oc_mox`: out-scatter `−0.25…−0.78 %` in groups 6–17, `−1.0 … −2.6 %` in 18–20. In 1 group: `σ_tr +0.43 %`, `s_out −0.51 %`.
+        - `rad_blanket`: out-scatter `+0.5…+3.6 %` in groups 3–14 and 18–21. In 1 group: `s_out +1.31 %`, `σ_a −0.43 %`.
+        - These point at the region spectra: the out-scatter of a wide group depends on the spectrum shape inside it. This motivates the core-map spectrum below.
+    - **S_N against NEM-SP3 on identical v22 data (2026-12-19).** Same bundle (`v22` rational, branched), same CE-condensed data, `Tri(1)`, `--sig-t1 current`. Solver term `k(CE-condensed) − k_ref` in pcm of reactivity:
+
+      | | NEM `Tri(1)`, 18 layers | S_N S4 P3 `Tri(1)`, 40 layers | NEM `Tri(2)`, 18 layers |
+      |---|---|---|---|
+      | CMP | `−54.0` | `−68.6` | `−96.7` |
+      | C1D | `−23.7` | **`−89.7`** | `−99.4` |
+      | Nominal | `−63.0` | `−69.1` | `−91.0` |
+
+      - S_N minus NEM at `Tri(1)`: `−14.6 / −66.0 / −6.1` (CMP / C1D / Nominal). The S_N run also has the finer axial mesh, so this mixes angle and axial mesh.
+      - C1D's NEM `Tri(1)` value is the outlier. Both the finer radial mesh (`Tri(2)`) and S_N take it to `−90…−100`, next to the other loadings. At `Tri(2)` the NEM solver term spans only 8 pcm across loadings.
+      - **So the C1D k failure is in the data term** (`+52` against `+92 / +109`), not in the solver. The solver term does not shrink with transport: it is the 33-group representation, not the angular approximation. Moving the gate to S_N would not help.
+      - S_N totals (`Tri(1)`): `+28.2 / −25.2 / +48.0 pcm` k. 114 min for the three loadings, 14.5 GB peak (4 threads, M2).
+    - **Core-map spectrum in Service A (2026-12-19, new `collapse-bundle --core-map <json>`).**
+      - **Why.** The collapse takes its region spectra and currents from a point-coupled region network that has no current direction, so it cannot see the radial current that makes the C1D follower and DIMEP data wrong. MC²-3 takes its region spectra from a whole-core ultrafine-group calculation. This is the same idea.
+      - It differs from the ruled-out "core-map volumes" idea: it solves on the real core geometry, so currents have a direction and an axial/radial split.
+      - **What.** New module `Core_spectrum` (`core_spectrum.ml` / `.mli`, portable): a fine-group (1968G) diffusion solve on the actual core map.
+        - One node per assembly and axial layer, hexagonal, with 6 radial and 2 axial neighbours.
+        - Layers: lower plenum 0–20, lower blanket 20–50, active core 50–150 (4 layers), upper blanket 150–180, upper plenum 180–200 cm.
+        - Rods are placed all-out: absorber in the upper blanket and plenum, follower below. A missing `neutron_guide` region falls back to `dimep_dil`.
+        - Marshak vacuum on every free face.
+      - **Numerics.**
+        - Finite-difference coupling `A/(h_i/D_i + h_j/D_j)`; Jacobi-preconditioned CG per group.
+        - Broad-group start (12 blocks), then fine-group outers with one downward Gauss–Seidel sweep.
+        - Stops when k changes by less than `tol` and the node fission source by less than `10 tol`.
+        - Node currents come from the face currents and are split into axial and radial parts.
+      - **Region data** come from the network-collapse macros: removal `Σt − Σs0,gg`, `D = 1/(3Σtr)`, `νΣf`, χ from the region's fission source (`chi_matrix` when present), and the off-diagonal P0 scatter.
+      - **Output.**
+        - The spatial region flux and current spectra replace the network's as collapse weights. Regions of zero volume keep the network spectra.
+        - Counter-flow groups (negative net current) get weight `1e-30 × max` (`normalize_phi_and_current`). Before, they were an error.
+      - **Inputs.**
+        - Core maps come from `atome-cli emit-core-map <loading>.json --preset <loading>` and are loaded in `cli.ml` (Yojson is not portable).
+        - Bundle library tag: `+CM-<file>`.
+        - New error `Collapse.Core_spectrum`.
+      - **Tests.**
+        - 1- and 2-group bare slabs against the analytic `k` with `B² = (π/(H + 4D))²`, including `φ₂/φ₁`; the SPX layout.
+        - 50 Service A tests pass (dev and release).
+      - **Branched collapses of the v22 1968G bundle** (5 states: nominal, void, 600 K, 1500 K, 2500 K; one core). Command: `collapse-bundle export/v22/spx_jeff33_ecco1968_v22 <out> --branches --core-map <loading>.json`.
+
+        | | CMP | C1D | Nominal |
+        |---|---|---|---|
+        | wall / peak RSS | 561 s / 2.5 GB | 395 s / 2.6 GB | 461 s / 2.7 GB |
+        | core-map `k_eff`, nominal state (outers) | `1.0526` (5) | `1.0210` (3) | `1.0720` (4) |
+        | radial share of the current: followers | `0.086` | **`0.245`** | `0.140` |
+        | `ic_mox` / `oc_mox` | `0.20 / 0.60` | `0.40 / 0.58` | `0.17 / 0.61` |
+        | DIMEP | `0.27` | `0.34` | `0.75` (guides only) |
+        | `rad_blanket` | `0.83` | `0.83` | `0.83` |
+
+        - The core-map `k_eff` is 1,400–1,600 pcm above the CE references: fine-group diffusion with 4 active layers. It is used for spectra only, never for k.
+        - The radial shares are energy-integrated. The reference's are per group (followers, groups 6–12: CMP `0.14–0.17`, C1D `0.15–0.37`, Nominal `0.15–0.20`). So only the trend compares: the core-map reproduces the C1D follower jump.
+        - The bundles are in the session scratch (not kept). The GPU run rebuilds them.
+      - **Gate passes (running since 2026-12-19 23:54, M2, 4 threads, one at a time).**
+        - `Tri(2)` per loading with its own core-map bundle, CMP with `--effects`: `analysis/cm_tri2_{cmp,c1d,nominal}`.
+        - Then `Tri(1)` attributions: `analysis/cm_attr_tri1_{cmp,c1d,nominal}`.
+        - Results: see "Core-map results" below (finished 2026-12-20 00:34).
+        - The core-map changes only the data term. The solver terms stay at `−96.7 / −99.4 / −91.0`.
+        - Expected if it removes the C1D follower (`+21.5`) and DIMEP (`+13.5`) errors: C1D `−47.7 → ≈ −13 pcm` (PASS), and the loading spread drops from 68 to about 35 pcm.
+        - Risk 1: if it also shrinks the fuel data errors (`+59…+70`, `+34…+40`), every loading moves negative and CMP or Nominal can fail. The data would then be right, but the `−91…−99` representation term would no longer be cancelled.
+        - Risk 2: worse spectra in the blankets and reflector, where diffusion is weakest.
+    - **Core-map results (2026-12-20 00:34; `analysis/cm_tri2_*`, `analysis/cm_attr_tri1_*`).** `Tri(2)` NEM, `--sig-t1 current`, each loading with its own core-map bundle, against the v22 network bundle:
+
+      | | v22 network | core-map | gate |
+      |---|---|---|---|
+      | CMP k (data) | `−4.8` (`+92.2`) | `−12.1` (`+85.5`) | PASS |
+      | **C1D k (data)** | **`−47.7`** (`+52.2`) | **`−36.4`** (`+63.3`) | **FAIL, 4.4 pcm short** |
+      | Nominal k (data) | `+19.9` (`+108.8`) | `−12.6` (`+79.7`) | PASS |
+      | **loading spread** | **`67.6 pcm`** | **`24.3 pcm`** | |
+      | rod worth | `−1.41 %` | `−1.42 %` | PASS |
+      | **Na void** | `+21.1 pcm`, `+1.17 %` | **`+1.2 pcm`, `+0.07 %`** | PASS |
+      | Doppler `K_D` | `+2.19 %` | `+2.34 %` | PASS |
+      | **CMP C3-folded power** mean / RMS / max | `0.52 / 0.63 / 1.36 %` | **`0.68` / `0.80` / `1.76 %`** | **FAIL (mean > 0.6)** |
+      | C1D power | `0.31 / 0.37 / 1.00 %` | `0.34 / 0.41 / 1.05 %` | PASS |
+      | Nominal power | `0.28 / 0.34 / 0.86 %` | `0.31 / 0.37 / 0.89 %` | PASS |
+      | time / peak RSS | 29 min / 19.0 GB (all) | 20 + 6 + 5 min / 18.9–19.3 GB | |
+
+      - **Better:** loading consistency (spread `68 → 24 pcm`), void (`+1.17 → +0.07 %`), C1D (`+11.3 pcm`).
+      - **Worse:** CMP power now fails on the mean (`0.52 → 0.68 %`); `K_D` `+0.15 %`. The k errors are now all negative (`−12 / −36 / −13`): the data term cancels less of the `−91…−99` representation term (risk 1, partly).
+      - **Region attribution (`Tri(1)`), network → core-map, CMP / C1D / Nominal (pcm):**
+
+        | region | CMP | C1D | Nominal | verdict |
+        |---|---|---|---|---|
+        | `ic_mox` | `−58.9 → −79.5` | `−60.9 → −68.2` | `−69.8 → −67.1` | worse (CMP, C1D) |
+        | `oc_mox` | `−34.4 → −22.7` | `−36.6 → −26.7` | `−40.0 → −22.0` | better everywhere |
+        | `rad_blanket` | `+6.1 → +1.4` | `+12.1 → +2.0` | `+4.4 → +0.5` | fixed |
+        | `ax_blanket` | `+1.9 → +7.7` | `−1.2 → +2.7` | `+3.0 → +7.5` | worse (`≈ +5`) |
+        | `scp_abs` | `−2.5 → 0.0` | `−2.5 → −0.3` | `−1.9 → −0.2` | fixed |
+        | `scp_foll` | `−6.9 → +5.1` | **`+21.5 → +16.9`** | `−5.6 → +2.8` | C1D only partly |
+        | `dimep_dil` | `+1.3 → +3.0` | **`+13.5 → +9.9`** | `+0.8 → −1.0` | C1D only partly |
+        | transport (reaction) | `−5.9 → +0.5` | `+23.9 → +34.1` | `−14.0 → −2.1` | fixed except C1D |
+        | fission (reaction) | `−28.6 → −25.6` | `+3.3 → −0.5` | `−47.6 → −40.8` | slightly better |
+
+      - The C1D-specific channel excess (C1D minus CMP, followers + DIMEP) falls from `≈ 40` to `≈ 19 pcm`. Half of it remains.
+      - **Reading.**
+        - The core-map fixes what depends on position in the core: outer core, radial blanket, absorbers, and transport in CMP and Nominal.
+        - It degrades `ic_mox` in the rodded CMP/C1D cores, and the axial blankets everywhere.
+        - Suspected cause: the core-map's own coarseness. It uses finite differences with one node per assembly, 4 active layers (25 cm) and single 30 cm blanket layers, and its `k_eff` is 1,400–1,600 pcm high.
+        - In the C1D channels, counter-flow groups are floored to zero weight. The reference instead uses the signed current, so the C1D channel current spectrum is still distorted.
+      - **Not done, on purpose:** using core-map spectra only in the regions where they agree better with OpenMC. Choosing regions by agreement with the reference would be calibration.
+    - **Next steps after the core-map passes (2026-12-20).**
+      1. **C1D passes and CMP and Nominal hold:** core-map collapse becomes the production default, one core map per loading. No reference data enters it, so it is not tuning to OpenMC. Then the full GPU gate run.
+      2. **The fuel data moves and CMP or Nominal fail:** fix the 33G representation term first. Options: an SPH-type equivalence on the 33G data, or a finer group structure. This removes the reliance on cancellation.
+      3. **The blankets or reflector get worse:** use a hybrid, with core-map spectra only in the channels (followers, DIMEP) and network spectra elsewhere. A small change in `collapse.ml`.
+      - **The full GPU gate run** (H100 or RTX PRO 6000):
+        - The owner commits first, because Colab uses the committed tree. Uncommitted today:
+          - Service A: `core_spectrum.ml/.mli`, `collapse.ml/.mli`, `cli.ml`, `atome_bundle.ml`, `atome_error.ml/.mli`, `test_collapse.ml`;
+          - Service B: `accuracy_pass.rs`, `openmc_core.rs`;
+          - this file.
+        - The notebook needs one new step: `emit-core-map` per loading, then `collapse-bundle --core-map`.
+        - It checks every Feat 1 gate: all loadings on `Tri(2)`, effects, power and rod worth.
+        - Add a `Tri(3)` mesh-convergence point on the 96 GB g4. The solver term moved `−54 → −97 pcm` between `Tri(1)` and `Tri(2)`, so its converged value is unknown, and `Tri(3)` does not fit in the M2's 24 GB.
+      - **Outcome (00:34): between 1 and 2.**
+        - Consistency, void, outer core and blankets improved. Two gates still fail: C1D k (`−36.4`) and CMP power mean (`0.68 %`).
+        - The GPU gate run waits.
+        - **Owner's verdict (2026-12-20): the passes are still cancellation.**
+          - Each component is about 3× the gate: data `+63…+86` against solver `−91…−99`.
+          - A component-wise gate (`|data| ≤ 32` and `|solver| ≤ 32`) fails in all three loadings today. So did every earlier pass (v20 `−24.4` = `+31 − 54`).
+          - Common root: one `Σt` per group in 33 groups cannot carry both the reaction rate (flux weighting) and the streaming through the Fe/Na windows (current weighting). The two weightings differ by `≈ 400 pcm`, and the truth lies between them. The CE-current data land at `−95`; the bundle's B1/network weighting lands at `+85` on the other side.
+        - Proposed next, in order (no reference data enters any of them):
+          1. **Converge the core-map's own mesh.** More active layers (`n_active` 4 → 10; it is a parameter of `spx_layout`, not yet a CLI flag), split blanket layers, and a check that its `k_eff` excess shrinks. This tests the suspected cause of the `ic_mox` and `ax_blanket` degradation. Cost: about 2× collapse time, then the three `Tri(2)` passes (≈ 30 min).
+          2. **Counter-flow current weights in the channels:** a signed or partial-current treatment instead of the zero floor. This aims at the remaining half of the C1D channel error.
+          3. **The `−91…−99` representation term** (SPH-type or more groups). With less cancellation it now sets the mean k offset (`≈ −20 pcm`).
   - Solve time per steady state on `Tri(2)`: 237–269 s (M2, `precision`).
+    - **Raw-accuracy root-cause pass (`cm_v2` + `--sig-t1 current-s1`, 2026-12-20).**
+      - **Code fixes landed (first-principles, zero OpenMC tuning):**
+        - `Core_spectrum` (`service_a/lib/atome_bundle/core_spectrum.{mli,ml}`): symmetric axial face coupling (`opp_dir`), rotationally invariant Euclidean current projection, and broad-ratio warm-start (always runs the ~2 s 12-block broad-group solve from projected `init_phi`, then prolongs `bst_new / old_broad` onto `st.phi`). All 5 CMP branches converge in 3–5 outers (voided branch previously stalled at outer 17 / 534+ s; full 5-branch collapse now finishes in 540 s under load).
+        - `collapse.ml`: channel `escape` cap (`1/17.90` cm⁻¹) in `core_region_data` and scaled positive B1 counter-flow fallback in `solve_core_map_spectra`. Temporary `ATOME_DIAG_*` hooks removed; `service_a` dev tests + release build pass cleanly.
+        - `accuracy_pass.rs`: added `--sig-t1 current-s1` (`s1 = q * rx.s1_out[g]` for `NEM`/`FVM`, and source-column `q`-scaled `P1` in `build_ce_aniso_scatter` for `S_N`) and fixed `DiagCtx` to propagate `opts.sig_t1` into `D2` (`7b..7e`) and `D4a`. This removes the `−36.52 pcm` CE double-subtraction bug (subtracting flux-weighted `s1_out` from current-weighted `Σ_t1`; `Hex1 S_N S4 P3` shifted `−309.6 → −272.3 pcm`, `+37.3 pcm`). `accuracy_pass` tests pass (11/11).
+      - **Measured `cm_v2` `Tri(2)` `NEM SP3` (`nz=18`, `precision`, `--sig-t1 current-s1`, M2 4 threads):**
+
+        | Metric | CMP | C1D | Nominal | Gate |
+        |---|---|---|---|---|
+        | OpenMC CE `k_eff` | `1.037808 ± 8.2 pcm` | `1.004837 ± 8.1 pcm` | `1.057034 ± 8.8 pcm` | — |
+        | ATOME bundle `k_eff` (`dk`) | `1.037821` (`+1.3 pcm`) | `1.004885` (`+4.8 pcm`) | `1.057008` (`−2.6 pcm`) | `≤ 32 pcm` (total PASS) |
+        | **`drho_total = data + solver`** | **`+1.2 = +61.4 − 60.2`** | **`+4.7 = +56.9 − 52.2`** | **`−2.3 = +55.9 − 58.1`** | **raw FAIL (~60 pcm cancellation)** |
+        | C3-folded power (mean/RMS/max) | `0.58 / 0.69 / 1.53 %` | `0.43 / 0.51 / 1.25 %` | `0.29 / 0.35 / 0.84 %` | `≤ 0.6 / 1.0 / 2.1 %` (PASS) |
+        | Wall time | `1015.7 s` (incl. effects) | `340.5 s` | `345.7 s` | — |
+
+        - **CMP reactivity effects (`cm_v2_cmp_branched_33g`, `Tri(2)`):** 21-SCP rod worth `−9217.6` vs `−9326.5 ± 14.8 pcm` (`+108.9 pcm`, `−1.17 %`, PASS); MOX Na void `+1816.6` vs `+1803.7 ± 10.3 pcm` (`+12.9 pcm`, `+0.72 %`, PASS); Doppler `K_D` `−1104.8` vs `−1077.9 ± 5.5 pcm` (`−27.0 pcm`, `+2.50 %`, PASS).
+        - **Loading spread collapsed:** `67.6 pcm` (v22 network) → `24.3 pcm` (old core-map) → **`7.4 pcm`** total `dk` (`5.5 pcm` on `drho_data`, `+55.9` to `+61.4 pcm`).
+      - **Measured solver isolation (CMP CE XS, `--sig-t1 current-s1`):**
+
+        | Solver / Mesh | `k_ce` | `drho_solver` | C3-folded CE power | Notes |
+        |---|---|---|---|---|
+        | `NEM SP3` `Tri(1)` `nz=18` | `1.037620` | `−17.5 pcm` | `0.32 / 0.38 / 0.71 %` | internal cancellation (`ax_blanket −130.8`, `dL +74.0`) |
+        | `NEM SP3` `Tri(1)` `nz=40` | `1.037583` | `−20.9 pcm` | `0.33 / 0.39 / 0.74 %` | `TOTAL_ABS −4.7`, `dL −16.2 pcm` |
+        | `NEM SP3` `Tri(2)` `nz=18` | `1.037160` | `−60.2 pcm` | `0.39 / 0.46 / 1.04 %` | true `SP3` angular truncation (`~−52..−60 pcm` across loadings) |
+        | `S_N S4 P0` `Tri(1)` `nz=40` | `≈1.038160` | `≈+32.6 pcm` | — | outer 12 (`dk=−0.63 pcm`) before 240 s cutoff |
+        | **`S_N S4 P3` `Tri(1)` `nz=40`** | **`1.037481`** | **`−30.3 pcm`** | **`0.64 / 0.74 / 1.65 %`** | **28 outers (`504.7 s`), `dL = +0.95 pcm`, `ax_blanket Φ = 0.99951` — inside `32 pcm` raw** |
+        | `S_N S4 P3` `Hex1` `nz=18` (`current` → `current-s1`) | `1.034484 → 1.034884` | `−309.6 → −272.3 pcm` | `2.37 %` RMS | confirms `+37.3 pcm` `CurrentS1` shift in `P3` |
+
+        - So `S_N S4 P3` eliminates the `−60 pcm` `SP3` angular truncation and already lands inside the `32 pcm` raw solver gate on `Tri(1) nz=40` (`−30.3 pcm`, with `scp_abs −38.1 pcm` from the coarse `Tri(1)` rod-cell mesh; expected closer to zero at `Tri(2)`).
+      - **Exact root cause of the residual `+55.9..+61.4 pcm` `drho_data` (already present at 1968G in `export/v22/spx_jeff33_ecco1968_v22`):**
+        - `cm_v2_tri1_cmp_s1` region attribution: `ic_mox −61.1`, `oc_mox −13.7`, `ax_blanket +10.0`, `rad_blanket +4.5`, and all 6 non-fuel/non-blanket regions sum to **`−1.94 pcm`**.
+        - Fixed `D4a` (`ic_mox`, `Hex1`, `current-s1`, `−60.72 pcm`): `chi −7.49`, `g=0..12 −3.88`, `g=12..19 −5.17`, **`g=19..25 −39.03`**, `g=25..33 −5.14`. Comparing `DIAG_1968_IC_MOX` directly against 33G bundle and CE confirms the bias is **already in the 1968G NJOY tapes** (`g=0..18` accurate to `<0.05%` on reaction rates; `g=19..26`, `40 eV – 1.23 keV`, drives the excess):
+          1. NJOY2016 `GROUPR` `iwt = 4` (pure Narrow Resonance, `service_a/lib/atome_bundle/external_decks.ml`) under-predicts U-238 resolved-resonance capture in every U-238 region (`ic_mox` `1968G/CE`: `g=20 −0.60%`, `g=22 −2.13%`, `g=23 −1.43%`, `g=24 −3.49%`, `g=25 −6.25%`, `g=26 −15.08%`). Unshielding `E < 1250 eV` over-predicts `g=19..24` by `+2.5%..+20.9%`, ruling that out.
+          2. Single-nuclide Bondarenko misses U-238 × Pu-239 mutual resonance overlap in `g=19` (`749–1234 eV`): `Pu-239 nu_sig_f` is **`+0.96%`** high in `ic_mox` (and `+0.87%` in `oc_mox`), contributing `~+18–30 pcm`.
+          3. Linear-vs-PCHIP `ln(σ_0)` interpolation in `collapse.ml` shifts U-238 `f_c` by only `−0.1%..−1.0%` at `σ_0 ≈ 44–50 b`, and `phi_0d` vs `phi_3d` shifts `chi_p[g=0]` by only `−0.22%` (`chi` `~+11 pcm` total; `ax_blanket` `−10 pcm` from 1 blanket layer in `Core_spectrum`).
+      - **Next Colab action to close raw `|drho_data| ≤ 32 pcm`:** switch actinide `GROUPR` decks in `service_a/lib/atome_bundle/external_decks.ml` to NJOY2016's Flux Calculator (`iwt = -4`, Card 8a `fehi sigpot nflmax`, optionally saving U-238's self-shielded flux tape via `ninwt`/`jsigz` to weight Pu-239 for resonance interference), regenerate the 1968G library on Colab (where `njoy` is installed), and re-collapse with `cm_v2`.
 
 #### Recovering Feat 2 speed with `Tri(2)` accuracy (plan)
 
@@ -1344,6 +1628,104 @@ Feat 2 asks `≤ 10 s` for the CPU steady state. The options, cheapest first in 
     - assemble once and update the values in place, instead of rebuilding every cycle (up to −21 %);
     - profile and parallelize the `D_hat` `p4` phase (up to −33 %);
     - B's fewer cycles scale every phase.
+- **Measured `2026-12-20` update (NEM speedup + Options A & B + warm-`D_hat` + CPU baseline + parallel milestones):**
+  - **Option B (`Tri(1) -> Tri(2)` piecewise-constant prolongation):** negative result (`345.7 s -> 437.6 s`, `51 -> 69` nodal updates on `Nominal Tri(2)`), reverted.
+  - **Warm-`D_hat` reuse across `bundle -> ce` on `Nominal Tri(2)`:** `345.7 s -> 330.5 s` (`ce`: `22` updates / `131.9 s`), exact parity (`k_bundle = 1.05700787`, `k_ce = 1.05638421`, `dk = −2.57 pcm`).
+  - **NEM selective-tail `D_hat` burst speedup (`nem.rs` `outer_rel <= 5e-6`, `active_groups <= (ng * 3) / 4`, `max_burst = 16`):**
+    - `Nominal Tri(1)`: `bundle` **`14.9 s -> 12.9 s` (−13.4%, 23 -> 19 cycles)**; warm `ce` **`10.4 s -> 9.6 s` (−7.7%, sub-10 s)**; `|dk| = 1.4e-11` (`1.057323273890 -> 1.057323273876`).
+    - `Nominal Tri(2)`: `bundle` **`191.3 s -> 154.6 s` (−19.2% / −36.7 s)**; warm `ce` `151.4 s -> 148.4 s`; exact `k_bundle = 1.057008`. `m7b_nem` 10/10 passed.
+  - **Option A (`Tri(1)` + whole-core mesh-SPH in `service_b/crates/atome-neutronics/src/sph.rs`, wired via `accuracy-pass --mesh-sph / --mesh-sph-save / --mesh-sph-from`):**
+    - Decoupled Hébert update: `mu_rg = alpha_k * mu_shape` with `Phi_ref`-weighted unit-mean shape normalization before damping, a guarded positive-slope 1D secant on `alpha_k`, a relative flux floor `(phi_total * 1e-7).max(1e-30)`, `frozen_regions: vec![lut.steel_refl]`, and an automatic negative-Jacobian `d(mu * Phi)/dmu < 0` safeguard.
+    - All `Nominal` v2 factors (`nom_mesh_sph_v2.csv`) are smooth and physical in `[0.954, 1.244]` (`steel_refl = 1.000`, zero clamping; `max_rel_flux_err` cut **5.3×** vs v1 `0.150 -> 0.0282`; `cal_s = 172.1 s`, `iters = 20`, `max_mu_delta = 2.04e-2`).
+    - Measured uncontested M2 release runs (`nz = 18`, `precision`, `--sig-t1 current-s1`, `--no-attribution`):
+
+      | Case | `k_bundle` | `dk` vs `Tri(2)` | `dk` vs OpenMC CE | `drho_solver` | C3-folded MOX (mean/RMS/max) | Bundle solve | Gate |
+      |---|---:|---:|---:|---:|---|---:|---|
+      | `Nominal Tri(2)` ref | `1.057008` | `0.0 pcm` | `−2.6 pcm` | `−58.1 pcm` | `0.29 / 0.35 / 0.84 %` | `154.6 s` (69 upd) | PASS |
+      | `Nominal Tri(1)` cold | `1.057323` | `+28.2 pcm` | `+29.0 pcm` | `−30.2 pcm` | `0.29 / 0.35 / 0.74 %` | `12.9 s` (32 upd) | PASS |
+      | **`Nominal Tri(1)` + SPH v2** | **`1.056952`** | **`−5.00 pcm`** | **`−7.8 pcm`** | — | `MOX_SA_RMS = 0.120 %` vs `Tri(2)` | **`14.9 s`** (46 upd, **10.4×**) | **PASS** |
+      | `C1D Tri(2)` ref | `1.004885` | `0.0 pcm` | `+4.8 pcm` | `−52.2 pcm` | `0.43 / 0.51 / 1.25 %` | `~170 s` (`340.5 s` total) | PASS |
+      | `C1D Tri(1)` cold | `1.005665` | `+77.2 pcm` | `+82.8 pcm` | `+23.5 pcm` | `0.34 / 0.40 / 0.88 %` | `14.1 s` (32 upd) | **FAIL** |
+      | **`C1D Tri(1)` + `Nom` SPH v2** | **`1.005056`** | **`+16.9 pcm`** | **`+21.8 pcm`** | **`−35.8 pcm`** | `0.50 / 0.59 / 1.47 %` | **`13.0 s`** (34 upd) | **PASS** |
+      | `CMP Tri(2)` ref | `1.037821` | `0.0 pcm` | `+1.3 pcm` | `−60.2 pcm` | `0.58 / 0.69 / 1.53 %` | `~170 s` | PASS |
+      | `CMP Tri(1)` cold | `1.038290` | `+43.5 pcm` | `+48.3 pcm` | `−17.5 pcm` | `0.40 / 0.49 / 1.17 %` | `13.2 s` (33 upd) | **FAIL** |
+      | **`CMP Tri(1)` + `Nom` SPH v2** | **`1.037870`** | **`+4.55 pcm`** | **`+6.2 pcm`** | **`−55.9 pcm`** | `0.60 / 0.71 / 1.63 %` | **`13.4 s`** (35 upd) | **PASS** |
+
+    - One `Nominal`-calibrated mesh-SPH table (`nom_mesh_sph_v2.csv`) flips **both `C1D Tri(1)` and `CMP Tri(1)` from `FAIL` to `PASS`**, cutting `Tri(1) -> Tri(2)` mesh error **4.6×** on `C1D` (`+77.2 -> +16.9 pcm`) and **9.6×** on `CMP` (`+43.5 -> +4.55 pcm`) in **13.0–14.9 s**.
+    - (Note: v1 without `steel_refl` frozen clamped `g = 1..5` at `mu_max = 2.0`, `max_rel_flux_err = 0.150`, `dk_vs_tri2 = −3.23 pcm`, `MOX_SA_RMS = 0.126%`.)
+  - **M2 CPU flagship `220,560 x 33G` `FVM-SP3 + 1G-odCMFD` baseline (`m10_cpu_reference_spx33g_fvm_cmfd`):** assembly `0.88 s`, solve **`29.07 s`** (`k = 0.975150494`, `46` cycles, `49` sweeps) → **`31.0×` speedup** on Blackwell `sm_120` (`0.938 s`). Populated in `docs/atome_paper.typ` Table 10 alongside the `@delmas2026` citation sync in `docs/sections_numerics/07_verification.typ`.
+  - **Parallel engineering & formal-verification milestones completed while the Colab single-nuclide `iwt = -4` JEFF-3.3 build runs:**
+    - Per-crate `src/error.rs` (`thiserror = "2"`, zero-dep `atome-kernel`) + Tokio `tracing` / `tracing-subscriber` logging (`atome-cli/src/logging.rs`, `service_a` CLI/env parity) across all 11 crates in `service_b/`.
+    - 90-column Rust structural cleaning across all crates + `scripts/check_rust_style.sh` wired into `Makefile` (`fmt-check`) and `scripts/ci.sh`.
+    - Formal verification green: `make creusot` `256/256`, `make kani` `35/35` (`atome-data` 2/2, `atome-kernel` 33/33).
+    - Preprint `docs/atome_paper.typ` → `export/atome_paper.pdf` (`14` pages, body ends p. 13, References on 1 page) and `docs/main_numerics.typ` → `export/main_numerics.pdf` recompiled cleanly.
+  - **`v23` (`iwt = -4` single-nuclide NJOY2016 flux calculator) `cm_v2` validation (2026-12-20):**
+    - **Provenance & collapse:** `export/atome_jeff_1968_v23.tar` (`JEFF-3.3-ECCO1968-SPX-V15`, `schema=1.5.0`, `groups=1968`, `nuclides=22`, `regions=10`, `utc_date: 2026-12-20T06:26:05Z`, `bundle.h5` SHA-256 `80c7a9cc6105ad26e4bff993bb89ffc6aa69edf0f1b39b85dfeaafe93510cc91`, `shasum -c` OK). Sequential `cm_v2` `1968G → 33G` collapses finished in `7m30s` total (`Nominal`: `3` outers, `k=1.08501`; `C1D`: `3` outers, `k=1.0368`; 5-branch `CMP`: `5` outers, `@void`/`@2500k` count = `4`).
+    - **`Tri(2)` `NEM SP3` (`nz=18`, `precision`, `--sig-t1 current-s1`) vs `v22`:**
+
+      | Metric | `CMP` (`v22 → v23`) | `C1D` (`v22 → v23`) | `Nominal` (`v22 → v23`) | Gate |
+      |---|---|---|---|---|
+      | `k_bundle` | `1.037821 → 1.037569` | `1.004885 → 1.004647` | `1.057008 → 1.056761` | — |
+      | `dk` vs OpenMC CE | `+1.3 → −23.8 pcm` | `+4.8 → −19.0 pcm` | `−2.6 → −27.3 pcm` | `≤ 32 pcm` (PASS) |
+      | **`drho_data`** | **`+61.4 → +38.0 pcm (−23.4)`** | **`+56.9 → +33.4 pcm (−23.5)`** | **`+55.9 → +33.8 pcm (−22.1)`** | raw `≤ 32 pcm` (`+1.4..+6.0`) |
+      | `drho_solver` | `−60.2 pcm` | `−52.2 pcm` | `−58.1 pcm` | — |
+      | `drho_total` | `+1.2 → −22.1 pcm` | `+4.7 → −18.8 pcm` | `−2.3 → −24.4 pcm` | PASS |
+      | C3-folded power (mean/RMS/max) | `0.58/0.69/1.53 → 0.56/0.67/1.48%` | `0.43/0.51/1.25 → 0.39/0.47/1.14%` | `0.29/0.35/0.84 → 0.29/0.34/0.82%` | `≤ 0.6/1.0/2.1%` (PASS) |
+      | Wall time | `850.1 s` (incl. effects) | `378.8 s` | `501.7 s` (incl. `175.2 s` SPH cal.) | — |
+
+      - Loading spread on `drho_data`: **`4.6 pcm`** (`+33.4` to `+38.0 pcm`).
+    - **`CMP` reactivity effects (`cm_v2_cmp_branched_33g`, `Tri(2)`):**
+      - `rod_21scp`: `−9215.0` vs `−9326.5 ± 14.8 pcm` (`+111.5 pcm`, `−1.20%`, PASS `≤ 1.8%`).
+      - `na_void_core`: `+1823.9` vs `+1803.7 ± 10.3 pcm` (`+20.3 pcm`, `+1.12%`, PASS `≤ 47 pcm / 2.6%`).
+      - `doppler_kd`: **`−1095.7` vs `−1077.9 ± 5.5 pcm` (`−17.8 pcm`, `+1.65%`, PASS `≤ 3%` — error cut by a third from `v22`'s `−27.0 pcm / +2.50%`)**.
+    - **`Hex1` `D4a` `ic_mox` energy-band & `Tri(1)` region attribution (`export/m10_ce_angular/analysis/v23_cm_v2/`):**
+      - `Hex1` `CMP` `drho_data`: `+61.4 → +39.9 pcm` (`−21.5 pcm`).
+      - `D4a` `ic_mox` total: **`−60.72 → −44.85 pcm` (`+15.87 pcm`)** — `chi −7.48`, `g=0..12 −3.88`, **`g=12..19 −5.17 → +0.56`**, **`g=19..25 −39.03 → −29.04`**, `g=25..33 −5.01`.
+      - `Tri(1)` attribution: `CMP` `drho_total +21.4 = +38.9 − 17.5` (`PASS`, `215.1 s`, C3-folded `0.39/0.48/1.12%`; `ic_mox −61.1 → −45.7`, `oc_mox −13.7 → −7.8`, `rad_blanket +5.1`, `ax_blanket +11.3`); `C1D` `drho_total +58.5 = +35.0 + 23.5` (`FAIL`, `225.5 s`, C3-folded `0.31/0.37/0.86%`; `ic_mox −71.3`, `oc_mox −3.0`, `scp_foll +13.4`, `dimep_dil +10.8`); `Nominal` `drho_total +3.9 = +34.0 − 30.2` (`PASS`, `198.0 s`, C3-folded `0.30/0.36/0.75%`; `ic_mox −36.9`, `oc_mox −8.7`, `rad_blanket +3.7`, `ax_blanket +12.5`).
+      - `ic_mox` `xs_diff_groups.csv`: `sig_a` bias cut strongly in the resolved resonance band (`g=22 −2.13% → −1.28%`, `g=24 −3.49% → −2.14%`), while `nu_sig_f` `g=19 = +1.03%` remains — confirming U-238 × Pu-239 mutual resonance overlap is the dominant remaining `+18–25 pcm` piece keeping `drho_data` just `1.4–6.0 pcm` above the raw `±32 pcm` bar.
+    - **`Tri(1)` + `nom_mesh_sph_v23.csv` transfer (`[0.9543, 1.2437]`, `steel_refl = 1.000`, `iters = 20`, `max_rel_flux_err = 0.0281`):**
+      - `Nominal`: `dk_vs_tri2 = −5.13 pcm`, `MOX_SA_RMS = 0.121%`, `15.6 s` cold `Tri(1)+SPH`.
+      - `C1D`: `k = 1.004816`, `dk = −2.2 pcm` (`+16.8 pcm` vs `Tri(2)`), `drho = −2.1 = +33.9 − 36.1`, C3-folded `0.47 / 0.55 / 1.36%`, `27.1 s`, `PASS`.
+      - `CMP` (24-region unit-padded `export/v23/nom_mesh_sph_v23_24r.csv`): `k = 1.037617`, `dk = −19.1 pcm` (`+4.7 pcm` vs `Tri(2)`), `drho = −17.7 = +38.3 − 56.1`, C3-folded `0.58 / 0.69 / 1.58%`, `24.4 s`, `PASS`.
+    - Conditional `S_N S4 P3` `Tri(1) nz=40` skipped because `CMP Tri(2)` `drho_data = +38.0 pcm > 35 pcm`.
+  - **Mutual resonance-shielding tradeoff tests: Option 1 (`NJOY ninwt/jsigz`) vs Option 2A (`service_a` PCHIP / RR-preserve / 2–3-band subgroup) vs Option 2B (pointwise ENDF-6 `MF=2`) (2026-12-20):**
+    - **New opt-in `service_a` machinery (default OFF):** `service_a/lib/atome_bundle/subgroup.{mli,ml}` (Fritsch–Carlson PCHIP in `ln(σ_0)`, 2-/3-band Ribon–Maillard/Stieltjes probability-table fit, uncorrelated Cartesian mutual shielding), wired into `collapse.{mli,ml}` and `cli.ml` via `--pchip-s0`, `--rr-preserve`, `--subgroup-mutual <0|2|3>`; verified by `make service-a && make test-a` (`55/55` passed, `0.846 s`, including `test_subgroup.ml`).
+    - **Option 1 (`NJOY jsigz = 50 b` saved flux tape) mixture-drift test (`test_subgroup`, `v23` 1968G `g=17..26`):**
+
+      | State | Avg `σ_0` (b) | `min..max σ_0` (b) | `g=19 σ_0` (b) | `f_c` err @ `g=19` | Max `f_c` err (`g=17..26`) |
+      |---|---:|---:|---:|---:|---:|
+      | `ic_mox` | `67.73` | `39.22..438.23` | `45.35` | `+1.54%` | `41.80%` |
+      | `oc_mox` | `73.54` | `41.95..461.19` | `48.80` | `+0.70%` | `43.34%` |
+      | `rad_blanket` / `ax_blanket` | `36.23` | `22.87..284.33` | `25.26` | **`+8.65%`** | **`44.11%`** |
+      | `ic_mox@void` | `50.59` | `34.29..293.64` | `41.28` | `+2.69%` | `41.23%` |
+      | `ic_mox@600k` / `@2500k` | `67.54 / 68.10` | `39.19..438.30` | `45.29 / 45.48` | `+1.63 / +1.14%` | `42.67 / 32.97%` |
+
+    - **1968G Stieltjes probability-table fit accuracy (`v23`, `T=900 K`, 7 finite knots):** 2-band fallback rate **`20.3–47.8%`** (`41.5%` U-238, `46.1%` Pu-239, `max_err = 3.689`); 3-band fallback rate **`58.1–94.4%`** (`58.1%` U-238, `61.9%` Pu-239, `max_err = 3.689`) — finite-group `iwt = -4` `f_t(σ_0)` curves are not strictly Stieltjes-representable on every resonant fine group.
+    - **Controlled `CMP` A/B ablation (`v23`, `Tri(1)` / `Hex1`, `nz=18`, `precision`, `--sig-t1 current-s1`):**
+
+      | Row | `Tri(1)` `drho_data` | `Hex1` `drho_data` | `D4a` `ic_mox` | `g=19` `nu_sig_f` | `g=22` `sig_a` | C3-folded power |
+      |---|---:|---:|---:|---:|---:|---|
+      | `v23` baseline (linear `ln σ_0`) | `+38.9 pcm` | `+39.9 pcm` | `−44.85 pcm` | `+1.034%` | `−1.282%` | `0.39/0.48/1.12%` |
+      | **`cmp_pchip` (`--pchip-s0`)** | **`+32.7 pcm (−6.2)`** | **`+33.7 pcm (−6.2)`** | **`−40.81 pcm (+4.04)`** | `+1.032%` | **`−1.157%`** | **`0.39/0.47/1.10%`** |
+      | `cmp_pchip_rr` (`+rr-preserve`) | `+65.9 pcm (+27.0)` | `+67.2 pcm (+27.3)` | `−63.25 pcm` | `+1.056%` | `−1.304%` | `0.41/0.50/1.18%` |
+      | `cmp_pchip_rr_sg2` (`+sg 2-band`) | `+66.8 pcm (+27.9)` | `+68.0 pcm (+28.1)` | `−63.77 pcm` | **`+0.995%`** | `−1.334%` | `0.41/0.50/1.18%` |
+      | `cmp_pchip_rr_sg3` (`+sg 3-band`) | `+67.4 pcm (+28.5)` | `+68.7 pcm (+28.8)` | `−64.21 pcm` | `+1.006%` | `−1.335%` | `0.41/0.50/1.18%` |
+
+    - **Full `Tri(2)` validation of winner `v23 + --pchip-s0` (`export/v23/best_opt2a/`, `nz=18`, `precision`, `--sig-t1 current-s1`) — ALL 3 CORES RAW `|drho_data| ≤ 32 pcm`:**
+
+      | Metric | `CMP` (`v22 → v23 → +pchip`) | `C1D` (`v22 → v23 → +pchip`) | `Nominal` (`v22 → v23 → +pchip`) | Raw Gate |
+      |---|---|---|---|---|
+      | **`drho_data`** | **`+61.4 → +38.0 → +31.8 pcm`** | **`+56.9 → +33.4 → +26.4 pcm`** | **`+55.9 → +33.8 → +28.5 pcm`** | **`≤ 32 pcm` (ALL 3 PASS RAW)** |
+      | `drho_solver` (`Tri(2)` SP3) | `−60.2 pcm` | `−52.2 pcm` | `−58.1 pcm` | — |
+      | `drho_total` (`dk`) | `−28.3` (`−30.5`, PASS) | `−25.8` (`−26.0`, PASS) | `−29.6` (`−33.1`, `dk` −1.1) | `≤ 32 pcm` |
+      | C3-folded power (mean/RMS/max) | **`0.55/0.66/1.46%`** | **`0.38/0.45/1.09%`** | **`0.29/0.34/0.81%`** | `≤ 0.6/1.0/2.1%` (**ALL 3 PASS**) |
+      | Wall time | `844.4 s` (incl. effects) | `304.2 s` | `318.8 s` | — |
+
+      - `CMP` effects: `rod_21scp −9213.9` vs `−9326.5 ± 14.8` (`+112.5 pcm`, `−1.21%`, PASS); `na_void_core +1825.9` vs `+1803.7 ± 10.3` (`+22.2 pcm`, `+1.23%`, PASS); **`doppler_kd −1092.1` vs `−1077.9 ± 5.5` (`−14.2 pcm`, `+1.32%`, PASS — cut nearly in half from `v22`'s `+2.50%`)**.
+    - **Tradeoff verdict:** Keep **`--pchip-s0`** (pure consistency fix matching `service_b`'s `xs.rs` — free `−6.2 pcm`, **raw `|drho_data| ≤ 32 pcm` on all 3 cores**, `K_D` error `+1.32%`). Reject Option 1 (`jsigz=50 b` NJOY flux tape: `+8.65%` blanket `g=19` drift, `33–44%` max `f_c` drift), reject `--rr-preserve` (`+33.2 pcm` regression from lowering U-238 `sig_a` across `g=19..24` when forcing 1968G `f_fine` rates onto `iwt = -4` tapes), and defer mutual subgroup shielding to **Option 2B** (native `service_a` pointwise ENDF-6 `MF=2` slowing-down) when replacing NJOY outright.
+    - **Promoted `pchip_s0 = true` to default + `S_N S4 P3` `Tri(1) nz=40` `CMP` check (2026-12-20):**
+      - `pchip_s0 = true` is now the default across `service_a/lib/atome_bundle/{collapse.ml,cli.ml}` (`--linear-s0`, `--rr-preserve`, and `--subgroup-mutual <0|2|3>` stay opt-in); `make service-a && make test-a` passed `55/55` (`1.216 s`).
+      - `S_N S4 P3` `Tri(1) × 40L` `CMP` (`export/v23/best_opt2a/cmp_branched_33g`, `2005.9 s`, `51` bundle outers): `k_bundle = 1.037851` (**`dk = +4.3 pcm`**, `0.5σ` of OpenMC `±8.2 pcm`, **k PASS**), `k_ce = 1.037469`, **`drho_total = +4.0 pcm = +35.5 (data) − 31.5 (solver)`** (`drho_solver` raw **PASS** `≤ 32 pcm`; `drho_data` `+3.5 pcm` above `32 pcm` vs `+31.8 pcm` on `NEM SP3 Tri(2) nz=18`). C3-folded power `0.87 / 0.99 / 2.04%` (CE XS `0.64 / 0.74 / 1.65%`, `RMS`/`max` pass, `mean` over `0.6%` from coarse `Tri(1)` rod-cell mesh — GPU `Tri(2)` target).
 - **Not covered yet:**
   - the voided-k gate `≤ 15 pcm`, which needs `σ_k ≤ 3.75 pcm`;
   - K_D split into fissile and fertile (`≤ 3% / ≤ 4%`), which needs two blanket-only states;

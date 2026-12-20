@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified Tier 3 pin-cutout geometry, CSR assembly-partition slicing (`C34`), and
 //! conformal 1D flat-interface interval overlay conservation (`C35`) (Milestone 9).
 //!
@@ -25,8 +27,12 @@ use creusot_std::prelude::*;
 #[cfg(creusot)]
 use crate::aggregate::{is_valid_node_indptr, node_indptr_le};
 
+// - constants section                                                                - //
+
 /// Largest supported outermost pin ring index (`C34`), well within `u32` limits.
 pub const CUTOUT_MAX_RING: usize = 64;
+
+// - enumerations section                                                             - //
 
 /// Decoded role of a local 2D cell inside a pin-resolved cutout assembly (`C34`).
 #[derive(std::clone::Clone, Copy, Debug)]
@@ -42,6 +48,8 @@ pub enum CutoutLocalCell {
         slot: usize,
     },
 }
+
+// - functions section                                                                - //
 
 /// Logic closed form for the pin count in a cutout assembly of outermost ring `outer_ring`.
 #[logic(open)]
@@ -423,6 +431,10 @@ pub fn overlay_flat_intervals(
     Some(m)
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::*;
@@ -453,7 +465,10 @@ mod tests {
             match cutout_decode_local_cell(local, np, slots).unwrap() {
                 CutoutLocalCell::Pin(p) => assert_eq!(p, local),
                 CutoutLocalCell::Rim { flat, slot } => {
-                    assert_eq!(cutout_local_rim_index(np, flat, slot, slots), Some(local));
+                    assert_eq!(
+                        cutout_local_rim_index(np, flat, slot, slots),
+                        Some(local)
+                    );
                 }
             }
         }
@@ -493,7 +508,8 @@ mod tests {
         let mut olo = [0_u64; 5];
         let mut ohi = [0_u64; 5];
         let m =
-            overlay_flat_intervals(&ta, &tb, total, &mut oa, &mut ob, &mut olo, &mut ohi).unwrap();
+            overlay_flat_intervals(&ta, &tb, total, &mut oa, &mut ob, &mut olo, &mut ohi)
+                .unwrap();
         assert_eq!(m, 4);
         assert_eq!(&oa[..m], &[0, 0, 0, 0]);
         assert_eq!(&ob[..m], &[0, 1, 2, 3]);
@@ -501,16 +517,18 @@ mod tests {
 
         // 10 MOX rim segments vs 4 SCP rim segments sharing exact midpoint 500_000.
         let tc = [
-            0_u64, 80_000, 190_000, 290_000, 395_000, 500_000, 605_000, 710_000, 810_000, 920_000,
-            total,
+            0_u64, 80_000, 190_000, 290_000, 395_000, 500_000, 605_000, 710_000, 810_000,
+            920_000, total,
         ];
         assert!(validate_flat_ticks(&tc, total));
         let mut oa2 = [0_usize; 14];
         let mut ob2 = [0_usize; 14];
         let mut olo2 = [0_u64; 14];
         let mut ohi2 = [0_u64; 14];
-        let m2 = overlay_flat_intervals(&tb, &tc, total, &mut oa2, &mut ob2, &mut olo2, &mut ohi2)
-            .unwrap();
+        let m2 = overlay_flat_intervals(
+            &tb, &tc, total, &mut oa2, &mut ob2, &mut olo2, &mut ohi2,
+        )
+        .unwrap();
         assert_eq!(m2, 12);
         let sum: u64 = (0..m2).map(|k| ohi2[k] - olo2[k]).sum();
         assert_eq!(sum, total);

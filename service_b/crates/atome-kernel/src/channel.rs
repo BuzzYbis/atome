@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified sodium channel upwind flow-reversal indexing, conservative enthalpy
 //! telescoping (`P5b`), and boiling/melt safety guards (Milestone 5, C12).
 //!
@@ -22,6 +24,8 @@ use creusot_std::prelude::*;
 #[cfg(not(creusot))]
 use crate::units::{Kelvin, SolverErr};
 
+// - enumerations section                                                             - //
+
 /// Upwind neighbor classification for 1D axial FVM advection cell `j in [0, n_z)`.
 #[derive(std::clone::Clone, Copy, Debug)]
 #[cfg_attr(not(creusot), derive(PartialEq, Eq))]
@@ -33,6 +37,8 @@ pub enum UpwindSource {
     /// Adjacent interior axial finite volume (`j - 1` or `j + 1`).
     Cell(usize),
 }
+
+// - functions section                                                                - //
 
 /// Selects the upwind enthalpy source for axial cell `j in [0, n_z)` under forward (`mdot >= 0`)
 /// or reversed (`mdot < 0`) channel flow, proving any `Cell(idx)` stays strictly `< n_z`.
@@ -103,6 +109,7 @@ pub fn is_boiling_alarm_real(t_na: Real, t_sat: Real, margin: Real) -> bool {
 #[ensures(t_na < t_sat && boiling_margin_real(t_na, t_sat) > margin)]
 pub fn boiling_guard_guarantees_subcooled(t_na: Real, t_sat: Real, margin: Real) {}
 
+/// Builds a [`SolverErr::InvalidInput`] error, avoiding formatting closures under `kani`.
 #[cfg(not(creusot))]
 fn channel_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]
@@ -128,7 +135,11 @@ pub fn check_boiling_alarm_f64(
     t_sat_k: f64,
     margin_k: f64,
 ) -> Result<Kelvin, SolverErr> {
-    if !t_na_k.is_finite() || !t_sat_k.is_finite() || !margin_k.is_finite() || margin_k < 0.0 {
+    if !t_na_k.is_finite()
+        || !t_sat_k.is_finite()
+        || !margin_k.is_finite()
+        || margin_k < 0.0
+    {
         return Err(channel_invalid(|| {
             format!(
                 "invalid boiling check inputs: T_Na={t_na_k}, T_sat={t_sat_k}, margin={margin_k}"
@@ -139,7 +150,9 @@ pub fn check_boiling_alarm_f64(
     let margin = t_sat_k - t_na_k;
     if !thresh.is_finite() || !margin.is_finite() {
         return Err(channel_invalid(|| {
-            format!("overflow in boiling check: T_Na={t_na_k}, T_sat={t_sat_k}, margin={margin_k}")
+            format!(
+                "overflow in boiling check: T_Na={t_na_k}, T_sat={t_sat_k}, margin={margin_k}"
+            )
         }));
     }
     if t_na_k >= thresh {

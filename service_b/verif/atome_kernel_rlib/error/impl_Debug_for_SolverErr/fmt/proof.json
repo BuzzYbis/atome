@@ -1,0 +1,15 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_debug_tuple_field1_finish": { "prover": "alt-ergo", "time": 0.031 },
+      "vc_elim_BoilingAlarm": { "prover": "alt-ergo", "time": 0.023 },
+      "vc_elim_IntegrityError": { "prover": "alt-ergo", "time": 0.028 },
+      "vc_elim_InvalidInput": { "prover": "alt-ergo", "time": 0.023 },
+      "vc_elim_MeltAlarm": { "prover": "alt-ergo", "time": 0.028 },
+      "vc_elim_MinStepExceeded": { "prover": "alt-ergo", "time": 0.029 },
+      "vc_elim_NonConverged": { "prover": "alt-ergo", "time": 0.023 },
+      "vc_fmt_SolverErr": { "prover": "z3", "time": 0.008 }
+    }
+  }
+}

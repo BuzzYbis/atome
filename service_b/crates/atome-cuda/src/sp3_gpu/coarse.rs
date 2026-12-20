@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Device primitives of the coarse node eigensolver ([`CoarseLinAlg`], `cmfd_resident.cu`).
 //!
 //! One kernel per primitive, launched through [`CheckedLaunch`]; the module is compiled without
@@ -6,16 +8,20 @@
 
 use std::sync::Arc;
 
-use atome_data::SolverErr;
+use crate::CudaError;
 use atome_kernel::launch::{i32_count, i64_count, reduce_launch_grid};
 use atome_neutronics::{
-    COARSE_REDUCE_MAX_BLOCKS, CoarseLinAlg, CoarseSlot, CoarseSystem, validate_coarse_system,
+    COARSE_REDUCE_MAX_BLOCKS, CoarseLinAlg, CoarseSlot, CoarseSystem,
+    validate_coarse_system,
 };
 use cudarc::driver::{CudaSlice, CudaStream};
 
 use crate::kernels::{GpuKernelLibrary, checked_grid_1d};
 use crate::launch::CheckedLaunch;
 
+// - constants section                                                                - //
+
+/// Threads per block for multi-block coarse kernel launches.
 const BLOCK: u32 = 256;
 
 /// Upper node count for the single-block persistent coarse `BiCGSTAB` kernel (`launch(1, 256)`).
@@ -25,6 +31,9 @@ const BLOCK: u32 = 256;
 /// larger coarse systems fall back to the multi-block `CoarseLinAlg` path that saturates the GPU.
 const PERSISTENT_1BLOCK_MAX_NODES: usize = 4_096;
 
+// - enumerations section                                                             - //
+
+/// Selection policy for the single-CTA persistent `BiCGSTAB` kernel (`ATOME_GPU_COARSE_PERSISTENT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentCoarseMode {
     Disabled,
@@ -33,6 +42,8 @@ enum PersistentCoarseMode {
 }
 
 impl PersistentCoarseMode {
+    // constructors
+    /// Parses `ATOME_GPU_COARSE_PERSISTENT` (`0`/`false`/`off`/`no`, `force`/`always`, or auto).
     fn from_env_str(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
             Some("0" | "false" | "off" | "no") => Self::Disabled,
@@ -41,6 +52,7 @@ impl PersistentCoarseMode {
         }
     }
 
+    /// Returns whether the single-CTA kernel should handle a coarse system with `n_nodes` nodes.
     #[must_use]
     const fn allows(self, n_nodes: usize) -> bool {
         match self {
@@ -51,19 +63,27 @@ impl PersistentCoarseMode {
     }
 }
 
-fn dev_err(what: &str, e: impl std::fmt::Debug) -> SolverErr {
-    SolverErr::InvalidInput(format!("device coarse solver {what}: {e:?}"))
+// - functions section                                                                - //
+
+/// Formats a CUDA driver or launch failure as [`CudaError::InvalidInput`].
+fn dev_err(what: &str, e: impl std::fmt::Debug) -> CudaError {
+    CudaError::InvalidInput(format!("device coarse solver {what}: {e:?}"))
 }
 
-fn to_i32(src: &[u32], what: &str) -> Result<Vec<i32>, SolverErr> {
+/// Converts CSR index slices from `u32` to the CUDA kernels' signed `int` representation.
+fn to_i32(src: &[u32], what: &str) -> Result<Vec<i32>, CudaError> {
     src.iter()
         .map(|&v| {
             i32::try_from(v).map_err(|_| {
-                SolverErr::InvalidInput(format!("device coarse {what} index {v} exceeds int"))
+                CudaError::InvalidInput(format!(
+                    "device coarse {what} index {v} exceeds int"
+                ))
             })
         })
         .collect()
 }
+
+// - structures section                                                               - //
 
 /// Device buffers of the coarse solver for `n` nodes and `nnz` operator entries.
 pub(crate) struct DeviceCoarseBuffers {
@@ -85,18 +105,25 @@ pub(crate) struct DeviceCoarseBuffers {
 }
 
 impl DeviceCoarseBuffers {
+    // constructors
     /// Allocates the buffers (the CSR pattern is uploaded by the first load).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if a count does not fit a kernel `int` or an allocation
+    /// Returns [`CudaError::InvalidInput`] if a count does not fit a kernel `int` or an allocation
     /// fails.
-    pub(crate) fn new(stream: &Arc<CudaStream>, n: usize, nnz: usize) -> Result<Self, SolverErr> {
-        let n_i = i32_count(n)
-            .ok_or_else(|| SolverErr::InvalidInput("coarse node count exceeds int".into()))?;
+    pub(crate) fn new(
+        stream: &Arc<CudaStream>,
+        n: usize,
+        nnz: usize,
+    ) -> Result<Self, CudaError> {
+        let n_i = i32_count(n).ok_or_else(|| {
+            CudaError::InvalidInput("coarse node count exceeds int".into())
+        })?;
         let _ = i32_count(nnz)
-            .ok_or_else(|| SolverErr::InvalidInput("coarse nnz exceeds int".into()))?;
-        let n_l = i64_count(n)
-            .ok_or_else(|| SolverErr::InvalidInput("coarse node count exceeds long".into()))?;
+            .ok_or_else(|| CudaError::InvalidInput("coarse nnz exceeds int".into()))?;
+        let n_l = i64_count(n).ok_or_else(|| {
+            CudaError::InvalidInput("coarse node count exceeds long".into())
+        })?;
         let f = |len: usize, what: &str| {
             stream
                 .alloc_zeros::<f64>(len.max(1))
@@ -146,20 +173,27 @@ pub(crate) struct DeviceCoarseLinAlg<'a> {
 }
 
 impl DeviceCoarseLinAlg<'_> {
-    fn grid(&self) -> Result<u32, SolverErr> {
+    // functions
+    /// Returns the 1D launch grid covering `self.b.n` nodes with [`BLOCK`] threads.
+    fn grid(&self) -> Result<u32, CudaError> {
         checked_grid_1d(self.b.n, BLOCK)
     }
 
-    fn alias(e: impl std::fmt::Debug) -> SolverErr {
-        SolverErr::InvalidInput(format!("device coarse slots aliased: {e:?}"))
+    /// Formats a disjoint-borrow failure when two coarse slots refer to the same buffer.
+    fn alias(e: impl std::fmt::Debug) -> CudaError {
+        CudaError::InvalidInput(format!("device coarse slots aliased: {e:?}"))
     }
 }
 
 impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
-    fn load(&mut self, sys: &CoarseSystem<'_>) -> Result<(), SolverErr> {
+    // required functions
+    fn load(
+        &mut self,
+        sys: &CoarseSystem<'_>,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         validate_coarse_system(sys)?;
         if !self.b.fits(sys.n, sys.indices.len()) {
-            return Err(SolverErr::InvalidInput(
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(
                 "device coarse buffers do not match the system size".into(),
             ));
         }
@@ -195,7 +229,12 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         Ok(())
     }
 
-    fn spmv(&mut self, inv_ks: f64, x: CoarseSlot, y: CoarseSlot) -> Result<(), SolverErr> {
+    fn spmv(
+        &mut self,
+        inv_ks: f64,
+        x: CoarseSlot,
+        y: CoarseSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let grid = self.grid()?;
         let b = &mut *self.b;
         let (n, nnz) = (b.n, b.nnz);
@@ -213,9 +252,15 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
             .src_f64(xs, n)
             .dst_f64(ys, n)
             .launch(grid, BLOCK)
+            .map_err(Into::into)
     }
 
-    fn jacobi(&mut self, inv_ks: f64, r: CoarseSlot, z: CoarseSlot) -> Result<(), SolverErr> {
+    fn jacobi(
+        &mut self,
+        inv_ks: f64,
+        r: CoarseSlot,
+        z: CoarseSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let grid = self.grid()?;
         let b = &mut *self.b;
         let n = b.n;
@@ -235,9 +280,14 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         .src_f64(rs, n)
         .dst_f64(zs, n)
         .launch(grid, BLOCK)
+        .map_err(Into::into)
     }
 
-    fn apply_f(&mut self, x: CoarseSlot, y: CoarseSlot) -> Result<(), SolverErr> {
+    fn apply_f(
+        &mut self,
+        x: CoarseSlot,
+        y: CoarseSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let grid = self.grid()?;
         let b = &mut *self.b;
         let n = b.n;
@@ -255,6 +305,7 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         .src_f64(xs, n)
         .dst_f64(ys, n)
         .launch(grid, BLOCK)
+        .map_err(Into::into)
     }
 
     fn axpby(
@@ -264,15 +315,18 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         bcoef: f64,
         y: CoarseSlot,
         out: CoarseSlot,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let grid = self.grid()?;
         let b = &mut *self.b;
         let n = b.n;
         if x == out || y == out {
-            return Err(Self::alias("axpby output aliases an input"));
+            return Err(Self::alias("axpby output aliases an input").into());
         }
-        let launch =
-            CheckedLaunch::new(self.stream, &self.lib.coarse_axpby_f64, "coarse_axpby_f64")?;
+        let launch = CheckedLaunch::new(
+            self.stream,
+            &self.lib.coarse_axpby_f64,
+            "coarse_axpby_f64",
+        )?;
         if x == y {
             let [xs, os] = b
                 .slots
@@ -287,6 +341,7 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
                 .src_f64(xs, n)
                 .dst_f64(os, n)
                 .launch(grid, BLOCK)
+                .map_err(Into::into)
         } else {
             let [xs, ys, os] = b
                 .slots
@@ -300,10 +355,16 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
                 .src_f64(ys, n)
                 .dst_f64(os, n)
                 .launch(grid, BLOCK)
+                .map_err(Into::into)
         }
     }
 
-    fn axpy(&mut self, a: f64, y: CoarseSlot, x: CoarseSlot) -> Result<(), SolverErr> {
+    fn axpy(
+        &mut self,
+        a: f64,
+        y: CoarseSlot,
+        x: CoarseSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let grid = self.grid()?;
         let b = &mut *self.b;
         let n = b.n;
@@ -317,9 +378,14 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
             .src_f64(ys, n)
             .dst_f64(xs, n)
             .launch(grid, BLOCK)
+            .map_err(Into::into)
     }
 
-    fn bicg_xr(&mut self, alpha: f64, omega: f64) -> Result<(), SolverErr> {
+    fn bicg_xr(
+        &mut self,
+        alpha: f64,
+        omega: f64,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         use CoarseSlot::{PhiT, R, S, T, Y, Z};
         let grid = self.grid()?;
         let b = &mut *self.b;
@@ -350,9 +416,14 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         .dst_f64(xs, n)
         .dst_f64(rs, n)
         .launch(grid, BLOCK)
+        .map_err(Into::into)
     }
 
-    fn bicg_p(&mut self, beta: f64, omega: f64) -> Result<(), SolverErr> {
+    fn bicg_p(
+        &mut self,
+        beta: f64,
+        omega: f64,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         use CoarseSlot::{P, R, V};
         let grid = self.grid()?;
         let b = &mut *self.b;
@@ -373,17 +444,29 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         .src_f64(vs, n)
         .dst_f64(ps, n)
         .launch(grid, BLOCK)
+        .map_err(Into::into)
     }
 
-    fn dot3(&mut self, a: CoarseSlot, bslot: CoarseSlot) -> Result<[f64; 3], SolverErr> {
+    fn dot3(
+        &mut self,
+        a: CoarseSlot,
+        bslot: CoarseSlot,
+    ) -> Result<[f64; 3], atome_neutronics::NeutronicsError> {
         let b = &mut *self.b;
         let n = b.n;
-        let cap = u32::try_from(COARSE_REDUCE_MAX_BLOCKS)
-            .map_err(|_| SolverErr::InvalidInput("reduction cap exceeds u32".into()))?;
-        let grid = reduce_launch_grid(n, cap)
-            .ok_or_else(|| SolverErr::InvalidInput("empty reduction cap".into()))?;
-        let g = usize::try_from(grid)
-            .map_err(|_| SolverErr::InvalidInput("reduction grid exceeds usize".into()))?;
+        let cap = u32::try_from(COARSE_REDUCE_MAX_BLOCKS).map_err(|_| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "reduction cap exceeds u32".into(),
+            )
+        })?;
+        let grid = reduce_launch_grid(n, cap).ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput("empty reduction cap".into())
+        })?;
+        let g = usize::try_from(grid).map_err(|_| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "reduction grid exceeds usize".into(),
+            )
+        })?;
         CheckedLaunch::new(
             self.stream,
             &self.lib.cmfd_dot3_partials_f64,
@@ -398,6 +481,8 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
             .memcpy_dtoh(&b.part.slice(..3 * g), &mut b.host_part[..3 * g])
             .map_err(|e| dev_err("partials download", e))?;
         *self.bytes = self.bytes.saturating_add(24 * g);
+        // `cmfd_dot3_partials_f64` packs `[a.a, a.b, b.b]` per block; sum in block order to match
+        // `HostCoarseLinAlg` bit for bit.
         let mut s = [0.0_f64; 3];
         for blk in b.host_part[..3 * g].as_chunks::<3>().0 {
             s[0] += blk[0];
@@ -412,7 +497,7 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         alpha: f64,
         src: CoarseSlot,
         dst: CoarseSlot,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let grid = self.grid()?;
         let b = &mut *self.b;
         let n = b.n;
@@ -430,9 +515,14 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         .src_f64(ss, n)
         .dst_f64(ds, n)
         .launch(grid, BLOCK)
+        .map_err(Into::into)
     }
 
-    fn scale(&mut self, alpha: f64, x: CoarseSlot) -> Result<(), SolverErr> {
+    fn scale(
+        &mut self,
+        alpha: f64,
+        x: CoarseSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let grid = self.grid()?;
         let b = &mut *self.b;
         let n = b.n;
@@ -441,11 +531,16 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
             .real(&alpha)
             .dst_f64(&mut b.slots[x.index()], n)
             .launch(grid, BLOCK)
+            .map_err(Into::into)
     }
 
-    fn read(&mut self, slot: CoarseSlot, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn read(
+        &mut self,
+        slot: CoarseSlot,
+        out: &mut [f64],
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         if out.len() != self.b.n {
-            return Err(SolverErr::InvalidInput(
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(
                 "device coarse read length mismatch".into(),
             ));
         }
@@ -463,7 +558,7 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         x0_slot: CoarseSlot,
         tol: f64,
         max_iter: usize,
-    ) -> Result<Option<(bool, usize)>, SolverErr> {
+    ) -> Result<Option<(bool, usize)>, atome_neutronics::NeutronicsError> {
         use CoarseSlot::{P, PhiT, R, R0, S, T, V, Y, Z};
         static PERSISTENT_MODE: std::sync::OnceLock<PersistentCoarseMode> =
             std::sync::OnceLock::new();
@@ -477,14 +572,22 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
             return Ok(None);
         }
         let nnz = b.nnz;
-        let cap = u32::try_from(COARSE_REDUCE_MAX_BLOCKS)
-            .map_err(|_| SolverErr::InvalidInput("reduction cap exceeds u32".into()))?;
-        let vblocks_u = reduce_launch_grid(n, cap)
-            .ok_or_else(|| SolverErr::InvalidInput("empty reduction cap".into()))?;
-        let n_vblocks = i32::try_from(vblocks_u)
-            .map_err(|_| SolverErr::InvalidInput("n_vblocks exceeds i32".into()))?;
-        let max_iter_i = i32_count(max_iter)
-            .ok_or_else(|| SolverErr::InvalidInput("max_iter exceeds i32".into()))?;
+        let cap = u32::try_from(COARSE_REDUCE_MAX_BLOCKS).map_err(|_| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "reduction cap exceeds u32".into(),
+            )
+        })?;
+        let vblocks_u = reduce_launch_grid(n, cap).ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput("empty reduction cap".into())
+        })?;
+        let n_vblocks = i32::try_from(vblocks_u).map_err(|_| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "n_vblocks exceeds i32".into(),
+            )
+        })?;
+        let max_iter_i = i32_count(max_iter).ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput("max_iter exceeds i32".into())
+        })?;
         let [bs, x0s, phit, rs, r0s, ps, ys, vs, ss, zs, ts] = b
             .slots
             .get_disjoint_mut([
@@ -529,6 +632,7 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         .dst_f64(ts, n)
         .dst_i32(&mut b.status, 2)
         .launch(1, BLOCK)?;
+        // Kernel writes `[converged_flag, iter_count]` into `b.status`.
         let mut h_status = [0_i32; 2];
         self.stream
             .memcpy_dtoh(&b.status, &mut h_status)
@@ -572,6 +676,7 @@ pub struct GpuCoarseEigen<'a> {
 }
 
 impl<'a> GpuCoarseEigen<'a> {
+    // constructors
     /// Device coarse eigensolver on the default stream of `rt`.
     #[must_use]
     pub fn new(rt: &'a crate::context::CudaRuntime, lib: &'a GpuKernelLibrary) -> Self {
@@ -585,12 +690,13 @@ impl<'a> GpuCoarseEigen<'a> {
 }
 
 impl atome_neutronics::CoarseEigenSolver for GpuCoarseEigen<'_> {
+    // required functions
     fn coarse_eigen(
         &mut self,
         sys: &CoarseSystem<'_>,
         req: &atome_neutronics::CoarseRequest,
         phi_out: &mut [f64],
-    ) -> Result<atome_neutronics::CoarseOutcome, SolverErr> {
+    ) -> Result<atome_neutronics::CoarseOutcome, atome_neutronics::NeutronicsError> {
         let t0 = std::time::Instant::now();
         self.stats.solves += 1;
         let nnz = sys.indices.len();
@@ -598,10 +704,11 @@ impl atome_neutronics::CoarseEigenSolver for GpuCoarseEigen<'_> {
             self.buffers = None;
             self.buffers = Some(DeviceCoarseBuffers::new(&self.stream, sys.n, nnz)?);
         }
-        let b = self
-            .buffers
-            .as_mut()
-            .ok_or_else(|| SolverErr::InvalidInput("device coarse buffers".to_owned()))?;
+        let b = self.buffers.as_mut().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "device coarse buffers".to_owned(),
+            )
+        })?;
         let mut bytes = 0_usize;
         let mut la = DeviceCoarseLinAlg {
             lib: self.lib,
@@ -631,6 +738,10 @@ impl atome_neutronics::CoarseEigenSolver for GpuCoarseEigen<'_> {
         Ok(out)
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {

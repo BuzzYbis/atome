@@ -1,4 +1,10 @@
-//! Creusot-verified CSR/BSR transpose invariance and reverse group sweep bounds (Milestone 3, C7).
+// SPDX-License-Identifier: MIT
+
+//! Creusot-verified `CSR`/`BSR` transpose invariance and reverse group sweep bounds (Milestone 3, `C7`).
+//!
+//! Proves involution properties for reverse adjoint group indexing and `2x2` block transposes,
+//! and validates that a candidate transpose `CSR` map is sorted, in-bounds, and complete with
+//! respect to the forward operator sparsity pattern.
 
 use creusot_std::prelude::*;
 
@@ -10,6 +16,8 @@ use crate::csr::validate_csr;
 use crate::csr::{csr_indptr_le, csr_valid};
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
+
+// - functions section                                                                - //
 
 /// Maps forward group sweep step `step in 0..n_groups` to reverse adjoint group index `G - 1 - step`.
 #[requires(n_groups@ > 0 && step@ < n_groups@)]
@@ -37,7 +45,12 @@ pub fn block2x2_transpose_involution<T>(b0: T, b1: T, b2: T, b3: T) {}
 
 /// Logic predicate asserting an `n_rows x n_cols` CSR pattern has strictly ascending columns per row.
 #[logic(open)]
-pub fn csr_sorted_valid(n_rows: Int, n_cols: Int, indptr: Seq<u32>, indices: Seq<u32>) -> bool {
+pub fn csr_sorted_valid(
+    n_rows: Int,
+    n_cols: Int,
+    indptr: Seq<u32>,
+    indices: Seq<u32>,
+) -> bool {
     pearlite! {
         csr_valid(n_rows, n_cols, indptr, indices)
             && row_cols_strictly_sorted(indptr, indices, n_rows)
@@ -117,7 +130,12 @@ pub fn csr_transpose_valid(
     clippy::as_conversions,
     reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
 )]
-pub fn validate_csr_sorted(n_rows: usize, n_cols: usize, indptr: &[u32], indices: &[u32]) -> bool {
+pub fn validate_csr_sorted(
+    n_rows: usize,
+    n_cols: usize,
+    indptr: &[u32],
+    indices: &[u32],
+) -> bool {
     if !validate_csr(n_rows, n_cols, indptr, indices) {
         return false;
     }
@@ -175,8 +193,7 @@ pub fn validate_csr_transpose_map(
     #[invariant(csr_transpose_map_valid(c@, indptr@, indices@, t_indptr@, t_indices@, perm@))]
     #[variant(n_cols@ - c@)]
     while c < n_cols {
-        let _ =
-            snapshot! { csr_indptr_le(n_cols@, n_rows@, t_indptr@, t_indices@, c@ + 1, n_cols@) };
+        let _ = snapshot! { csr_indptr_le(n_cols@, n_rows@, t_indptr@, t_indices@, c@ + 1, n_cols@) };
         let t_start = t_indptr[c] as usize;
         let t_end = t_indptr[c + 1] as usize;
         let mut kt = t_start;
@@ -188,8 +205,7 @@ pub fn validate_csr_transpose_map(
         #[variant(t_end@ - kt@)]
         while kt < t_end {
             let r = t_indices[kt] as usize;
-            let _ =
-                snapshot! { csr_indptr_le(n_rows@, n_cols@, indptr@, indices@, r@ + 1, n_rows@) };
+            let _ = snapshot! { csr_indptr_le(n_rows@, n_cols@, indptr@, indices@, r@ + 1, n_rows@) };
             let r_start = indptr[r] as usize;
             let r_end = indptr[r + 1] as usize;
             let k = perm[kt];
@@ -291,7 +307,9 @@ pub fn validate_csr_transpose(
         && validate_csr_sorted(n_cols, n_rows, t_indptr, t_indices)
         && t_indices.len() == indices.len()
         && perm.len() == indices.len()
-        && validate_csr_transpose_map(n_rows, n_cols, indptr, indices, t_indptr, t_indices, perm)
+        && validate_csr_transpose_map(
+            n_rows, n_cols, indptr, indices, t_indptr, t_indices, perm,
+        )
         && validate_csr_transpose_complete(
             n_rows, n_cols, indptr, indices, t_indptr, t_indices, perm,
         )
@@ -305,9 +323,13 @@ pub const fn transpose_block2x2_f64(b: [f64; 4]) -> [f64; 4] {
     [b[0], b[2], b[1], b[3]]
 }
 
+// - types section                                                                    - //
+
 /// CSR transpose components `(t_indptr, t_indices, perm)` returned by [`csr_transpose_u32_map`].
 #[cfg(not(creusot))]
 pub type CsrTransposeParts = (Vec<u32>, Vec<u32>, Vec<usize>);
+
+// - functions section                                                                - //
 
 /// Computes the CSR transpose sparsity `(t_indptr, t_indices)` and index map `perm` in
 /// `O(n_rows + n_cols + nnz * log(max_col_nnz))`, verified via Creusot-proved [`validate_csr_transpose`].

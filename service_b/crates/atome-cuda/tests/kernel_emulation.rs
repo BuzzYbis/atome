@@ -29,19 +29,22 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
-use atome_cuda::{BlockRule, CMFD_RESIDENT_KERNEL_SRC, KERNEL_SIGS, ParamKind, SP3_BSR_KERNEL_SRC};
-use atome_data::{CsrMatrixF64, EigenTol, MacroXsField, SolverErr};
+use atome_cuda::{
+    BlockRule, CMFD_RESIDENT_KERNEL_SRC, KERNEL_SIGS, ParamKind, SP3_BSR_KERNEL_SRC,
+};
+use atome_data::{CsrMatrixF64, EigenTol, MacroXsField};
 use atome_kernel::cast::{usize_to_f64, usize_to_u32};
 use atome_mesh::{
     BoundaryCond, CutoutKind, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh,
     PinCutoutHex2dMesh, PinCutoutHexZMesh, hex_ring_coords, hex_sector120_coords,
 };
 use atome_neutronics::{
-    CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest, CoarseRestriction, CoarseSlot,
-    CoarseSystem, EigenConfig, EigenSolverKind, FvmNeutronicsSolver, HostCoarseLinAlg,
-    HostResidentBackend, HostRestrict, MultiGroupOperator, NeutronicsOperator, PrecondKind,
-    ResidentCmfdBackend, ResidentTables, SpatialPartition, TransportMode, blocked_dot3,
-    coarse_reduce_grid, solve_adjoint_cmfd_resident, solve_adjoint_cmfd_resident_partitioned,
+    CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest, CoarseRestriction,
+    CoarseSlot, CoarseSystem, EigenConfig, EigenSolverKind, FvmNeutronicsSolver,
+    HostCoarseLinAlg, HostResidentBackend, HostRestrict, MultiGroupOperator,
+    NeutronicsOperator, PrecondKind, ResidentCmfdBackend, ResidentTables,
+    SpatialPartition, TransportMode, blocked_dot3, coarse_reduce_grid,
+    solve_adjoint_cmfd_resident, solve_adjoint_cmfd_resident_partitioned,
     solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_resident,
     solve_eigenvalue_cmfd_resident_partitioned,
 };
@@ -239,8 +242,12 @@ fn cxx_arg(kind: ParamKind, k: usize) -> String {
         ParamKind::F32 => format!("static_cast<float>(a[{k}].d)"),
         ParamKind::ConstF32 => format!("static_cast<const float*>(a[{k}].p)"),
         ParamKind::MutF32 => format!("static_cast<float*>(a[{k}].p)"),
-        ParamKind::ConstI64 => format!("static_cast<const long long*>(a[{k}].p)"),
-        ParamKind::ConstI8 => format!("static_cast<const signed char*>(a[{k}].p)"),
+        ParamKind::ConstI64 => {
+            format!("static_cast<const long long*>(a[{k}].p)")
+        }
+        ParamKind::ConstI8 => {
+            format!("static_cast<const signed char*>(a[{k}].p)")
+        }
         ParamKind::MutI8 => format!("static_cast<signed char*>(a[{k}].p)"),
     }
 }
@@ -306,7 +313,9 @@ fn dispatcher() -> String {
         )
         .unwrap();
     }
-    out.push_str("    fprintf(stderr, \"unknown kernel %s\\n\", name.c_str());\n    exit(5);\n}\n");
+    out.push_str(
+        "    fprintf(stderr, \"unknown kernel %s\\n\", name.c_str());\n    exit(5);\n}\n",
+    );
     out
 }
 
@@ -350,7 +359,8 @@ fn emulator() -> Option<&'static Emu> {
             eprintln!("[emu] skipped: no C++ compiler");
             return None;
         };
-        let dir = std::env::temp_dir().join(format!("atome_kernel_emu_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("atome_kernel_emu_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (module, src) in EMULATED {
             std::fs::write(dir.join(format!("{module}.cu")), src).unwrap();
@@ -481,7 +491,13 @@ impl Script {
     }
 
     /// A launch on a `grid.0 x grid.1` grid (`blockIdx.y` = lane for the lane-batched kernels).
-    fn launch_2d(&mut self, name: &str, grid: (usize, usize), block: usize, args: &[Arg]) {
+    fn launch_2d(
+        &mut self,
+        name: &str,
+        grid: (usize, usize),
+        block: usize,
+        args: &[Arg],
+    ) {
         let mut l = if grid.1 == 1 {
             format!("launch {name} {} {block}", grid.0)
         } else {
@@ -808,7 +824,8 @@ fn emulated_coarse_kernels_match_host_mirror_bitwise() {
         return;
     };
     for (case, &n) in [1_usize, 257, 4_097, 140_000].iter().enumerate() {
-        let (ptr, idx, val, diag, df, phi) = synthetic(n, 31 + u64::try_from(case).unwrap());
+        let (ptr, idx, val, diag, df, phi) =
+            synthetic(n, 31 + u64::try_from(case).unwrap());
         let nnz = idx.len();
         let mut host = HostCoarseLinAlg::new();
         host.load(&CoarseSystem {
@@ -970,7 +987,9 @@ fn emulated_coarse_kernels_match_host_mirror_bitwise() {
                 &buf,
             );
         }
-        eprintln!("[emu] coarse kernels n={n} (nnz {nnz}): bit-identical to HostCoarseLinAlg");
+        eprintln!(
+            "[emu] coarse kernels n={n} (nnz {nnz}): bit-identical to HostCoarseLinAlg"
+        );
     }
 }
 
@@ -985,7 +1004,8 @@ fn emulated_reductions_match_blocked_mirror_bitwise() {
     };
     for (case, &n) in [1_usize, 300, 70_000, 140_000].iter().enumerate() {
         let mut rng = Lcg(77 + u64::try_from(case).unwrap());
-        let mk = |rng: &mut Lcg| -> Vec<f64> { (0..n).map(|_| rng.next() - 0.4).collect() };
+        let mk =
+            |rng: &mut Lcg| -> Vec<f64> { (0..n).map(|_| rng.next() - 0.4).collect() };
         let (a, b, c, d) = (mk(&mut rng), mk(&mut rng), mk(&mut rng), mk(&mut rng));
         let mut sc = Script::new(&format!("red_n{n}"));
         let (ba, bb, bc, bd) = (
@@ -1060,7 +1080,9 @@ fn emulated_reductions_match_blocked_mirror_bitwise() {
             &[ss],
             &[blocked_dot3(&diff, &diff)[0]],
         );
-        eprintln!("[emu] reductions n={n} (grid {rg}): bit-identical to the blocked mirror");
+        eprintln!(
+            "[emu] reductions n={n} (grid {rg}): bit-identical to the blocked mirror"
+        );
     }
 }
 
@@ -1147,20 +1169,27 @@ struct Tap<'c, B> {
 }
 
 impl<B: ResidentCmfdBackend> ResidentCmfdBackend for Tap<'_, B> {
-    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, SolverErr> {
+    fn init_warm(
+        &mut self,
+        phi: &[f64],
+    ) -> Result<bool, atome_neutronics::NeutronicsError> {
         self.inner.init_warm(phi)
     }
-    fn init_flat(&mut self) -> Result<(), SolverErr> {
+    fn init_flat(&mut self) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.init_flat()
     }
-    fn init_sweep(&mut self, cfg: (f64, bool, usize), r: bool) -> Result<f64, SolverErr> {
+    fn init_sweep(
+        &mut self,
+        cfg: (f64, bool, usize),
+        r: bool,
+    ) -> Result<f64, atome_neutronics::NeutronicsError> {
         self.inner.init_sweep(cfg, r)
     }
     fn restrict(
         &mut self,
         host: &HostRestrict<'_>,
         out: &mut CoarseRestriction,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.restrict(host, out)?;
         let mut cap = self.cap.borrow_mut();
         if cap.restrictions.len() < 3 {
@@ -1170,25 +1199,36 @@ impl<B: ResidentCmfdBackend> ResidentCmfdBackend for Tap<'_, B> {
         }
         Ok(())
     }
-    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, SolverErr> {
+    fn prolong_work(
+        &mut self,
+        ratio: Option<&[f64]>,
+    ) -> Result<bool, atome_neutronics::NeutronicsError> {
         self.inner.prolong_work(ratio)
     }
-    fn sweep_work(&mut self, k: &mut f64, cfg: (f64, bool, usize)) -> Result<(), SolverErr> {
+    fn sweep_work(
+        &mut self,
+        k: &mut f64,
+        cfg: (f64, bool, usize),
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.sweep_work(k, cfg)
     }
-    fn deltas(&mut self) -> Result<(f64, f64), SolverErr> {
+    fn deltas(&mut self) -> Result<(f64, f64), atome_neutronics::NeutronicsError> {
         self.inner.deltas()
     }
     fn commit(&mut self) {
         self.inner.commit();
     }
-    fn save_best(&mut self) -> Result<(), SolverErr> {
+    fn save_best(&mut self) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.save_best()
     }
-    fn residual(&mut self, k: f64) -> Result<f64, SolverErr> {
+    fn residual(&mut self, k: f64) -> Result<f64, atome_neutronics::NeutronicsError> {
         self.inner.residual(k)
     }
-    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn download(
+        &mut self,
+        best: bool,
+        out: &mut [f64],
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.download(best, out)
     }
     fn offers_coarse_eigen(&self) -> bool {
@@ -1199,7 +1239,7 @@ impl<B: ResidentCmfdBackend> ResidentCmfdBackend for Tap<'_, B> {
         sys: &CoarseSystem<'_>,
         req: &CoarseRequest,
         phi_out: &mut [f64],
-    ) -> Result<CoarseOutcome, SolverErr> {
+    ) -> Result<CoarseOutcome, atome_neutronics::NeutronicsError> {
         self.inner.coarse_eigen(sys, req, phi_out)
     }
 }
@@ -1484,7 +1524,9 @@ fn emulated_restriction_kernels_match_cpu_bitwise() {
         } else {
             cfg
         };
-        let label = format!("sector={sector} rings={rings} Tri({k_sub}) ng={ng} cell={cell_level}");
+        let label = format!(
+            "sector={sector} rings={rings} Tri({k_sub}) ng={ng} cell={cell_level}"
+        );
         // Forward.
         let cap = RefCell::new(Capture::default());
         let fwd = solve_eigenvalue_cmfd_resident(
@@ -1531,7 +1573,8 @@ fn emulated_restriction_kernels_match_cpu_bitwise() {
         check_captured(emu, &format!("{label} adj"), &op, &cap_adj.borrow());
         if !cell_level {
             let cpu =
-                solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg(), &cfg, &tol(), None).unwrap();
+                solve_eigenvalue_cmfd(&mesh, &xs, &op, &eigen_cfg(), &cfg, &tol(), None)
+                    .unwrap();
             assert_eq!(cpu.solution.keff.to_bits(), fwd.solution.keff.to_bits());
         }
         eprintln!(
@@ -1608,7 +1651,9 @@ fn run_pcg(
 ) -> HashMap<String, Vec<f64>> {
     let n = usize::try_from(bsr.n_cells).unwrap();
     let ndof = 2 * n;
-    let to_i32 = |v: &[u32]| -> Vec<i32> { v.iter().map(|&u| i32::try_from(u).unwrap()).collect() };
+    let to_i32 = |v: &[u32]| -> Vec<i32> {
+        v.iter().map(|&u| i32::try_from(u).unwrap()).collect()
+    };
     let vals: Vec<f64> = bsr.blocks.iter().flatten().copied().collect();
     let mut sc = Script::new(&format!(
         "pcg_{label}_{}",
@@ -1886,7 +1931,10 @@ fn emulated_fused_pcg_matches_five_launch_sequence_bitwise() {
 
 /// The BSR matrix of `base` with `shift` added to the diagonal entries of its diagonal blocks
 /// (still SPD), for lanes with distinct operators on one pattern.
-fn shifted(base: &atome_data::Bsr2x2MatrixF64, shift: f64) -> atome_data::Bsr2x2MatrixF64 {
+fn shifted(
+    base: &atome_data::Bsr2x2MatrixF64,
+    shift: f64,
+) -> atome_data::Bsr2x2MatrixF64 {
     let mut m = base.clone();
     for row in 0..usize::try_from(m.n_cells).unwrap() {
         let (a, b) = (
@@ -1924,7 +1972,9 @@ fn run_pcg_lanes(
     let lanes = bsrs.len();
     let n = usize::try_from(bsrs[0].n_cells).unwrap();
     let ndof = 2 * n;
-    let to_i32 = |v: &[u32]| -> Vec<i32> { v.iter().map(|&u| i32::try_from(u).unwrap()).collect() };
+    let to_i32 = |v: &[u32]| -> Vec<i32> {
+        v.iter().map(|&u| i32::try_from(u).unwrap()).collect()
+    };
     let mut sc = Script::new(&format!("lanes_{label}"));
     let rp = sc.i32s(emu, &to_i32(&bsrs[0].indptr));
     let ci = sc.i32s(emu, &to_i32(&bsrs[0].indices));
@@ -2193,7 +2243,8 @@ fn emulated_lane_batched_pcg_matches_single_lanes_bitwise() {
         &[1, 0, 1],
         false,
     );
-    let fresh = run_pcg_lanes(emu, "fresh", &bsrs, &bs, &x0s, &tols, 0, &[1, 1, 1], false);
+    let fresh =
+        run_pcg_lanes(emu, "fresh", &bsrs, &bs, &x0s, &tols, 0, &[1, 1, 1], false);
     for key in ["x", "r", "z", "p", "scalars"] {
         assert_bits(
             &format!("masked lane {key}"),
@@ -2221,7 +2272,8 @@ fn emulated_lane_batched_group_setup_matches_single_lanes_bitwise() {
     let (nc, ng, n_mat, g) = (300_usize, 3_usize, 4_usize, 1_usize);
     let lanes = 3_usize;
     let mut rng = Lcg(31_337);
-    let mut f64s = |n: usize, lo: f64| -> Vec<f64> { (0..n).map(|_| lo + rng.next()).collect() };
+    let mut f64s =
+        |n: usize, lo: f64| -> Vec<f64> { (0..n).map(|_| lo + rng.next()).collect() };
     let rhs: Vec<Vec<f64>> = (0..lanes).map(|_| f64s(ng * nc * 2, -0.5)).collect();
     let vol: Vec<Vec<f64>> = (0..lanes).map(|_| f64s(nc, 0.5)).collect();
     let phi0: Vec<Vec<f64>> = (0..lanes).map(|_| f64s(nc * ng, 0.1)).collect();
@@ -2239,7 +2291,8 @@ fn emulated_lane_batched_group_setup_matches_single_lanes_bitwise() {
             indptr.push(i32_of(other.len()));
         }
     }
-    let vals: Vec<Vec<f64>> = (0..lanes).map(|_| f64s(other.len().max(1), 0.01)).collect();
+    let vals: Vec<Vec<f64>> =
+        (0..lanes).map(|_| f64s(other.len().max(1), 0.01)).collect();
     let on = [1_i32, 0, 1];
     let mut sc = Script::new("lanes_setup");
     let id = sc.i32s(emu, &mat_id);
@@ -2474,7 +2527,8 @@ fn emulated_coarse_bicgstab_1block_matches_host_bitwise() {
     };
 
     for (case, &n) in [17_usize, 600].iter().enumerate() {
-        let (ptr, idx, val, diag, df, phi) = synthetic(n, 101 + u64::try_from(case).unwrap());
+        let (ptr, idx, val, diag, df, phi) =
+            synthetic(n, 101 + u64::try_from(case).unwrap());
         let sys = CoarseSystem {
             n,
             indptr: &ptr,

@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+
+# - package section                                                                    - #
+
 [package]
 name = "atome-viz"
 version.workspace = true
@@ -10,6 +15,10 @@ keywords.workspace = true
 categories.workspace = true
 description = "Hybrid 2D Plotters, VTU/PVD 3D ParaView export, and CSV telemetry for Atome"
 
+
+# - dependencies section                                                               - #
+
+# runtime
 [dependencies]
 plotters = { version = "0.3.7", default-features = false, features = [
   "svg_backend",
@@ -25,6 +34,10 @@ plotters = { version = "0.3.7", default-features = false, features = [
 ] }
 png = "0.17"
 rayon = "1.12"
+thiserror.workspace = true
+
+
+# - lints section                                                                      - #
 
 [lints]
 workspace = true

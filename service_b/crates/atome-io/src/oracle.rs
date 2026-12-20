@@ -1,12 +1,21 @@
+// SPDX-License-Identifier: MIT
+
 //! JSON serialization and SHA-256 manifest sealing for M8b CPU-oracle parity fixtures.
+//!
+//! Writes and verifies four golden suites (`spmv_1g_33g_tri1`, `spx_919_steady_pins`,
+//! `cram16_batched_64zones`, and `m8a_subchannel_slot`). Each suite file is hashed with
+//! SHA-256 on write and recorded in `manifest.json`; [`read_cpu_oracle_dir`] recomputes
+//! every digest before deserializing to reject tampered or mismatched fixtures.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use atome_data::SolverErr;
+use crate::IoError;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+// - structures section                                                               - //
 
 /// Single golden parity suite entry recorded inside `manifest.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -164,7 +173,7 @@ pub struct Cram16OracleSuiteJson {
 
 /// Suite 4: Single 271-pin MOX assembly thermal reference (`546` subchannels + `271` explicit pins).
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct M8aSingleSaOracleSuiteJson {
+pub struct SubchannelOracleSuiteJson {
     /// Suite name.
     pub suite: String,
     /// Pins in a fissile MOX bundle (`271`).
@@ -232,9 +241,11 @@ pub struct CpuOracleArtifacts {
     pub spx: Spx919OracleSuiteJson,
     /// Suite 3 (64-zone batched `CRAM-16`).
     pub cram16: Cram16OracleSuiteJson,
-    /// Suite 4 (271-pin MOX assembly + M8a subchannel slot).
-    pub m8a_slot: M8aSingleSaOracleSuiteJson,
+    /// Suite 4 (271-pin MOX assembly + subchannel slot).
+    pub subchannel_slot: SubchannelOracleSuiteJson,
 }
+
+// - functions section                                                                - //
 
 /// Computes lowercase 64-character SHA-256 hex digest of an arbitrary byte slice.
 #[must_use]
@@ -250,24 +261,27 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
-fn write_json_and_hash<T: Serialize>(path: &Path, value: &T) -> Result<String, SolverErr> {
+/// Pretty-prints `value` as JSON to `path` and returns its lowercase SHA-256 hex digest.
+fn write_json_and_hash<T: Serialize>(path: &Path, value: &T) -> Result<String, IoError> {
     let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| SolverErr::InvalidInput(format!("oracle json serialize: {e}")))?;
-    fs::write(path, &bytes)
-        .map_err(|e| SolverErr::InvalidInput(format!("oracle write {}: {e}", path.display())))?;
+        .map_err(|e| IoError::InvalidInput(format!("oracle json serialize: {e}")))?;
+    fs::write(path, &bytes).map_err(|e| {
+        IoError::InvalidInput(format!("oracle write {}: {e}", path.display()))
+    })?;
     Ok(sha256_hex_bytes(&bytes))
 }
 
 /// Writes all 4 CPU-oracle golden fixture suites and seals them into `manifest.json` with SHA-256.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if directory creation, serialization, or file writing fails.
+/// Returns [`IoError::InvalidInput`] if directory creation, serialization, or file writing fails.
 pub fn write_cpu_oracle_dir(
     dir: &Path,
     artifacts: &CpuOracleArtifacts,
-) -> Result<PathBuf, SolverErr> {
-    fs::create_dir_all(dir)
-        .map_err(|e| SolverErr::InvalidInput(format!("oracle mkdir {}: {e}", dir.display())))?;
+) -> Result<PathBuf, IoError> {
+    fs::create_dir_all(dir).map_err(|e| {
+        IoError::InvalidInput(format!("oracle mkdir {}: {e}", dir.display()))
+    })?;
 
     let spmv_file = "spmv_1g_33g_tri1.json";
     let spx_file = "spx_919_steady_pins.json";
@@ -277,7 +291,7 @@ pub fn write_cpu_oracle_dir(
     let spmv_sha = write_json_and_hash(&dir.join(spmv_file), &artifacts.spmv)?;
     let spx_sha = write_json_and_hash(&dir.join(spx_file), &artifacts.spx)?;
     let cram_sha = write_json_and_hash(&dir.join(cram_file), &artifacts.cram16)?;
-    let m8a_sha = write_json_and_hash(&dir.join(m8a_file), &artifacts.m8a_slot)?;
+    let m8a_sha = write_json_and_hash(&dir.join(m8a_file), &artifacts.subchannel_slot)?;
 
     let manifest = CpuOracleManifest {
         schema_version: "1.0.0".to_owned(),
@@ -303,7 +317,7 @@ pub fn write_cpu_oracle_dir(
                 tolerance_note: "atom conservation < 1e-13; GPU rel diff <= 1e-12".to_owned(),
             },
             OracleSuiteManifestEntry {
-                suite: artifacts.m8a_slot.suite.clone(),
+                suite: artifacts.subchannel_slot.suite.clone(),
                 file: m8a_file.to_owned(),
                 sha256: m8a_sha,
                 tolerance_note:
@@ -327,64 +341,74 @@ pub struct LoadedCpuOracle {
     pub spmv: SpmvOracleSuiteJson,
     /// Suite 2: 919-SA Superphénix steady `k_eff`, discrete adjoint, and 117,493 pins.
     pub spx: Spx919OracleSuiteJson,
-    /// Suite 3: 64-zone batched `CRAM-16` IPF fixtures.
+    /// Suite 3: 64-zone batched `CRAM-16` `IPF` fixtures.
     pub cram16: Cram16OracleSuiteJson,
     /// Suite 4: Single 271-pin MOX 546-subchannel thermal fixture.
-    pub m8a_slot: M8aSingleSaOracleSuiteJson,
+    pub subchannel_slot: SubchannelOracleSuiteJson,
 }
 
+/// Reads one suite listed in `manifest`, rejecting missing entries or SHA-256 mismatches
+/// before JSON deserialization.
 fn read_verified_suite<T: DeserializeOwned>(
     dir: &Path,
     manifest: &CpuOracleManifest,
     expected_suite: &str,
-) -> Result<T, SolverErr> {
+) -> Result<T, IoError> {
     let entry = manifest
         .suites
         .iter()
         .find(|s| s.suite == expected_suite)
         .ok_or_else(|| {
-            SolverErr::InvalidInput(format!("oracle manifest missing suite '{expected_suite}'"))
+            IoError::InvalidInput(format!(
+                "oracle manifest missing suite '{expected_suite}'"
+            ))
         })?;
     let path = dir.join(&entry.file);
-    let bytes = fs::read(&path)
-        .map_err(|e| SolverErr::InvalidInput(format!("oracle read {}: {e}", path.display())))?;
+    let bytes = fs::read(&path).map_err(|e| {
+        IoError::InvalidInput(format!("oracle read {}: {e}", path.display()))
+    })?;
     let actual_sha = sha256_hex_bytes(&bytes);
     if actual_sha != entry.sha256 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "oracle SHA-256 mismatch for {}: expected {}, got {actual_sha}",
             entry.file, entry.sha256
         )));
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| SolverErr::InvalidInput(format!("oracle json parse {}: {e}", path.display())))
+    serde_json::from_slice(&bytes).map_err(|e| {
+        IoError::InvalidInput(format!("oracle json parse {}: {e}", path.display()))
+    })
 }
 
 /// Reads and SHA-256 verifies all 4 CPU-oracle suites from `dir/manifest.json`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if any file is missing, unreadable, malformed, or fails
+/// Returns [`IoError::InvalidInput`] if any file is missing, unreadable, malformed, or fails
 /// SHA-256 verification against `manifest.json`.
-pub fn read_cpu_oracle_dir(dir: &Path) -> Result<LoadedCpuOracle, SolverErr> {
+pub fn read_cpu_oracle_dir(dir: &Path) -> Result<LoadedCpuOracle, IoError> {
     let manifest_bytes = fs::read(dir.join("manifest.json")).map_err(|e| {
-        SolverErr::InvalidInput(format!(
+        IoError::InvalidInput(format!(
             "oracle read {}: {e}",
             dir.join("manifest.json").display()
         ))
     })?;
     let manifest: CpuOracleManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| SolverErr::InvalidInput(format!("oracle parse manifest.json: {e}")))?;
+        .map_err(|e| IoError::InvalidInput(format!("oracle parse manifest.json: {e}")))?;
     let spmv = read_verified_suite(dir, &manifest, "spmv_1g_33g_tri1")?;
     let spx = read_verified_suite(dir, &manifest, "spx_919_steady_pins")?;
     let cram16 = read_verified_suite(dir, &manifest, "cram16_batched_64zones")?;
-    let m8a_slot = read_verified_suite(dir, &manifest, "m8a_subchannel_slot")?;
+    let subchannel_slot = read_verified_suite(dir, &manifest, "m8a_subchannel_slot")?;
     Ok(LoadedCpuOracle {
         manifest,
         spmv,
         spx,
         cram16,
-        m8a_slot,
+        subchannel_slot,
     })
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -436,7 +460,7 @@ mod tests {
                 tol_rel_diff: 1.0e-12,
                 zones: Vec::new(),
             },
-            m8a_slot: M8aSingleSaOracleSuiteJson {
+            subchannel_slot: SubchannelOracleSuiteJson {
                 suite: "m8a_subchannel_slot".to_owned(),
                 n_pins_bundle: 271,
                 n_subchannels: 546,
@@ -469,7 +493,8 @@ mod tests {
         let loaded = read_cpu_oracle_dir(&dir).expect("read verified");
         assert_eq!(loaded.spmv.suite, "spmv_1g_33g_tri1");
 
-        fs::write(dir.join("spmv_1g_33g_tri1.json"), b"{\"tampered\":true}").expect("tamper");
+        fs::write(dir.join("spmv_1g_33g_tri1.json"), b"{\"tampered\":true}")
+            .expect("tamper");
         assert!(read_cpu_oracle_dir(&dir).is_err());
         fs::remove_dir_all(&dir).expect("cleanup");
     }

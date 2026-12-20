@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified nodal SP3, `Tri(1)` wedge-prism slot, coarse-group CMFD collapse,
 //! axial rod-tip layer, M-matrix `D_hat` / prolongation / bilinear rod-cusping, and Pre-M8
 //! cuSPARSE `i32` index invariants (Milestone 7b & Pre-M8, `C24`).
@@ -11,13 +13,13 @@
 //!    `0..n_coarse` (`n_coarse >= 1`, `n_coarse <= fine_to_coarse.len()`) for 1G/2G CMFD.
 //! 4. [`rod_tip_axial_layer`]: checked `(tip_layer, full_start)` bounds in `[active_lo, active_hi + 1]`
 //!    with zero underflow/overflow for continuous partial-node control-rod insertion.
-//! 5. [`sp3_helmholtz_roots_positive`]: ghost `Real` theorem proving the 2x2 1D SP3 Helmholtz
+//! 5. `sp3_helmholtz_roots_positive`: ghost `Real` theorem proving the 2x2 1D SP3 Helmholtz
 //!    operator has strictly positive trace, determinant, and discriminant for all physical inputs.
-//! 6. [`cmfd_d_hat_m_matrix_bound`]: ghost `Real` theorem proving `|d_hat| <= r * tau` (`0 < r < 1`)
+//! 6. `cmfd_d_hat_m_matrix_bound`: ghost `Real` theorem proving `|d_hat| <= r * tau` (`0 < r < 1`)
 //!    preserves strict M-matrix off-diagonal positivity `tau + d_hat > 0` and `tau - d_hat > 0`.
-//! 7. [`bilinear_rod_weight_bounds`]: ghost `Real` theorem proving bilinear rod-cusping weights
+//! 7. `bilinear_rod_weight_bounds`: ghost `Real` theorem proving bilinear rod-cusping weights
 //!    stay in `[0, 1]`, hit exact `0`/`1` endpoints, and increase monotonically with `eta`.
-//! 8. [`prolongation_ratio_positive_and_bounded`]: ghost `Real` theorem proving damped CMFD
+//! 8. `prolongation_ratio_positive_and_bounded`: ghost `Real` theorem proving damped CMFD
 //!    prolongation stays strictly positive and within `[min(1, r_min), max(1, r_max)]`.
 //! 9. [`checked_i32_index_bound`]: executable `usize -> Option<i32>` bijection onto `0..=i32::MAX`
 //!    for Pre-M8 cuSPARSE CSR/BSR index conversion, plus finite/domain-checked `f64` runtime helpers.
@@ -35,9 +37,13 @@ use creusot_std::prelude::*;
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
 
+// - constants section                                                                - //
+
 /// Largest supported wedge/prism cell index for 5-face slot indexing (`3` lateral + `2` axial):
 /// `858,993,458 * 5 + 4 = 4,294,967,294 <= u32::MAX`.
 pub const PRISM_MAX_CELLS: usize = 858_993_458;
+
+// - functions section                                                                - //
 
 /// Maps `(cell, local_face)` (`local_face < 5`, `cell <= PRISM_MAX_CELLS`) onto the contiguous
 /// 5-face slot `cell * 5 + local_face <= u32::MAX`, returning `None` out of domain.
@@ -181,7 +187,12 @@ pub fn validate_coarse_group_map(fine_to_coarse: &[usize], n_coarse: usize) -> b
 /// Valid axial active-span domain `[active_lo, active_hi]` (`active_hi < usize::MAX`) and
 /// whole-layer top-down control-rod insertion `ins_layers <= n_active`.
 #[logic(open)]
-pub fn rod_span_valid(active_lo: Int, active_hi: Int, n_active: Int, ins_layers: Int) -> bool {
+pub fn rod_span_valid(
+    active_lo: Int,
+    active_hi: Int,
+    n_active: Int,
+    ins_layers: Int,
+) -> bool {
     pearlite! {
         0 <= active_lo
             && active_lo <= active_hi
@@ -343,7 +354,12 @@ pub fn bilinear_rod_weight_bounds(eta1: Real, eta2: Real, w_rod: Real, w_unrod: 
     let ratio = one + omega * (r - one);
     ratio > Real::from_int(0) && lo <= ratio && ratio <= hi
 })]
-pub fn prolongation_ratio_positive_and_bounded(omega: Real, r_min: Real, r: Real, r_max: Real) {
+pub fn prolongation_ratio_positive_and_bounded(
+    omega: Real,
+    r_min: Real,
+    r: Real,
+    r_max: Real,
+) {
     let one = Real::from_int(1);
     let lo = if one <= r_min { one } else { r_min };
     let hi = if one >= r_max { one } else { r_max };
@@ -356,8 +372,12 @@ pub fn prolongation_ratio_positive_and_bounded(omega: Real, r_min: Real, r: Real
     proof_assert! { hi - one >= Real::from_int(0) && hi - r >= Real::from_int(0) };
 }
 
+// - constants section                                                                - //
+
 /// Largest non-negative `i32` CSR/BSR index (`2^31 - 1`) for Pre-M8 cuSPARSE bindings.
 pub const CUSPARSE_I32_MAX: usize = 2_147_483_647;
+
+// - functions section                                                                - //
 
 /// Converts a `usize` CSR/BSR index or count into `Option<i32>` without truncation or sign flip,
 /// proving an exact bijection onto `0 <= v <= i32::MAX`.
@@ -379,6 +399,7 @@ pub fn checked_i32_index_bound(idx: usize) -> Option<i32> {
     Some(idx as i32)
 }
 
+/// Builds a [`SolverErr::InvalidInput`] error, avoiding formatting closures under `kani`.
 #[cfg(not(creusot))]
 fn nodal_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]
@@ -392,6 +413,7 @@ fn nodal_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     }
 }
 
+/// Builds a [`SolverErr::NonConverged`] error, avoiding formatting closures under `kani`.
 #[cfg(not(creusot))]
 fn nodal_nonconv(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]
@@ -413,7 +435,11 @@ fn nodal_nonconv(msg: impl FnOnce() -> String) -> SolverErr {
 /// Returns [`SolverErr::InvalidInput`] on non-finite or out-of-domain inputs, or
 /// [`SolverErr::NonConverged`] if IEEE-754 rounding violates `tau + c > 0` or `tau - c > 0`.
 #[cfg(not(creusot))]
-pub fn nodal_d_hat_clamp_f64(d_hat: f64, tau: f64, max_ratio: f64) -> Result<f64, SolverErr> {
+pub fn nodal_d_hat_clamp_f64(
+    d_hat: f64,
+    tau: f64,
+    max_ratio: f64,
+) -> Result<f64, SolverErr> {
     if !d_hat.is_finite()
         || !tau.is_finite()
         || tau <= 0.0
@@ -422,7 +448,9 @@ pub fn nodal_d_hat_clamp_f64(d_hat: f64, tau: f64, max_ratio: f64) -> Result<f64
         || max_ratio >= 1.0
     {
         return Err(nodal_invalid(|| {
-            format!("invalid d_hat clamp inputs (d_hat={d_hat}, tau={tau}, max_ratio={max_ratio})")
+            format!(
+                "invalid d_hat clamp inputs (d_hat={d_hat}, tau={tau}, max_ratio={max_ratio})"
+            )
         }));
     }
     let lim = max_ratio * tau;
@@ -434,7 +462,9 @@ pub fn nodal_d_hat_clamp_f64(d_hat: f64, tau: f64, max_ratio: f64) -> Result<f64
     let clamped = d_hat.max(-lim).min(lim);
     if !clamped.is_finite() || tau + clamped <= 0.0 || tau - clamped <= 0.0 {
         return Err(nodal_nonconv(|| {
-            format!("d_hat clamp lost strict M-matrix positivity (tau={tau}, clamped={clamped})")
+            format!(
+                "d_hat clamp lost strict M-matrix positivity (tau={tau}, clamped={clamped})"
+            )
         }));
     }
     Ok(clamped)
@@ -487,12 +517,17 @@ pub fn cmfd_prolong_damped_f64(
     Ok(ratio)
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::{
-        CUSPARSE_I32_MAX, PRISM_MAX_CELLS, checked_i32_index_bound, cmfd_prolong_damped_f64,
-        nodal_d_hat_clamp_f64, prism_face_decode, prism_face_slot, rod_tip_axial_layer,
-        tri_in_hex_neighbor, validate_coarse_group_map,
+        CUSPARSE_I32_MAX, PRISM_MAX_CELLS, checked_i32_index_bound,
+        cmfd_prolong_damped_f64, nodal_d_hat_clamp_f64, prism_face_decode,
+        prism_face_slot, rod_tip_axial_layer, tri_in_hex_neighbor,
+        validate_coarse_group_map,
     };
 
     #[test]

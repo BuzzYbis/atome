@@ -1,17 +1,15 @@
+// SPDX-License-Identifier: MIT
+
 //! Multiphysics thermal-mechanical core expansion and reactivity feedback laws
 //! (`ATOME-SPEC-01` Ch. 6).
+//!
+//! Computes active-fuel axial strain (`FreePellet` or `CladLocked`), radial diagrid
+//! and above-core load-pad (`ACLP`) flowering strain, thermal-lagged `CRDL`/vessel
+//! insertion shifts via backward Euler, and mass-conserving diluted nuclide densities.
 
-use atome_data::SolverErr;
+use crate::ThError;
 
-/// Axial active-core fuel expansion regime (`ATOME-SPEC-01` Eq. 6.4).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AxialExpansionMode {
-    /// Fresh/BOL unbonded pellets governed by ceramic MOX thermal expansion `alpha_F`.
-    #[default]
-    FreePellet,
-    /// Burnup-locked pellet-cladding regime governed by 316Ti cladding expansion `alpha_clad`.
-    CladLocked,
-}
+// - structures section                                                               - //
 
 /// Mechanical thermal-expansion & thermal-inertia configuration (`ATOME-SPEC-01` Sec. 6.3).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,7 +34,6 @@ pub struct ThermalExpansionParams {
     pub l_dl_cm: f64,
     /// Reactor vessel vertical expansion span `L_vessel` `[cm]`.
     pub l_vessel_cm: f64,
-    /// Structural thermal inertia time constants `[s]`: `(tau_diagrid, tau_dl, tau_vessel)`.
     /// Structural diagrid thermal lag time constant `[s]`.
     pub tau_diagrid_s: f64,
     /// Control-rod driveline thermal lag time constant `[s]`.
@@ -46,6 +43,7 @@ pub struct ThermalExpansionParams {
 }
 
 impl Default for ThermalExpansionParams {
+    // required functions
     fn default() -> Self {
         Self {
             axial_mode: AxialExpansionMode::FreePellet,
@@ -66,6 +64,7 @@ impl Default for ThermalExpansionParams {
 }
 
 impl ThermalExpansionParams {
+    // constructors
     /// Superphénix structural preset (`w_pad = 0.0`, no above-core load-pad flowering,
     /// Garcia-Cervantes p. 225) with `H_0 = 100 cm`, `T_ref = 668.15 K`, and free pellet expansion.
     #[must_use]
@@ -87,30 +86,6 @@ impl ThermalExpansionParams {
     }
 }
 
-/// Type 316Ti stainless steel instantaneous linear expansion coefficient `alpha(T)` `[K^-1]`
-/// (`ATOME-SPEC-01` Sec. 6.3, Ponomarev et al.).
-#[inline]
-#[must_use]
-pub fn alpha_316ti_k_inv(t_k: f64) -> f64 {
-    1.294e-5 + 9.354e-9 * t_k - 3.314e-12 * t_k * t_k
-}
-
-/// Integrated linear secant thermal strain `int_{t0}^{t1} alpha_316ti(T) dT`.
-#[inline]
-#[must_use]
-pub fn integrated_strain_316ti(t0_k: f64, t1_k: f64) -> f64 {
-    let antideriv = |t: f64| 1.294e-5 * t + 0.5 * 9.354e-9 * t * t - (3.314e-12 / 3.0) * t * t * t;
-    antideriv(t1_k) - antideriv(t0_k)
-}
-
-/// Type 304L diagrid stainless steel linear expansion coefficient `[K^-1]`.
-#[inline]
-#[must_use]
-pub fn alpha_304l_diagrid_k_inv(t_k: f64) -> f64 {
-    // Closely tracks austenitic 18Cr-10Ni thermal expansion curve across 600-900 K.
-    1.62e-5 + 6.5e-9 * (t_k - 300.0)
-}
-
 /// Thermal-lagged structural state `(T_diagrid, T_DL, T_vessel)` (`ATOME-SPEC-01` Eqs. 6.6 & 6.9).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StructuralLagState {
@@ -123,6 +98,7 @@ pub struct StructuralLagState {
 }
 
 impl StructuralLagState {
+    // constructors
     /// Steady-state equilibrium where structural components match their driving sodium plenums.
     #[must_use]
     pub fn steady_equilibrium(t_in_bar_k: f64, t_out_bar_k: f64) -> Self {
@@ -133,17 +109,18 @@ impl StructuralLagState {
         }
     }
 
+    // functions
     /// Implicit backward-Euler update `(T^{n+1} = (T^n + dt/tau * T_drive) / (1 + dt/tau))`.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if temperatures, time step, or time constants are non-finite or non-positive.
+    /// Returns `ThError::InvalidInput` if temperatures, time step, or time constants are non-finite or non-positive.
     pub fn step_implicit(
         &self,
         t_in_bar_k: f64,
         t_out_bar_k: f64,
         dt_s: f64,
         params: &ThermalExpansionParams,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, ThError> {
         if !dt_s.is_finite()
             || dt_s <= 0.0
             || !t_in_bar_k.is_finite()
@@ -152,7 +129,7 @@ impl StructuralLagState {
             || params.tau_dl_s <= 0.0
             || params.tau_vessel_s <= 0.0
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(ThError::InvalidInput(
                 "invalid structural lag step inputs or time constants".to_string(),
             ));
         }
@@ -180,19 +157,23 @@ pub struct ExpansionStrains {
 }
 
 impl ExpansionStrains {
+    // constructors
     /// Evaluates coupled axial, radial, and CRDL expansions from core-averaged temperatures.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any supplied temperature is non-finite.
+    /// Returns `ThError::InvalidInput` if any supplied temperature is non-finite.
     pub fn evaluate(
         t_fuel_bar_k: f64,
         t_clad_bar_k: f64,
         t_out_bar_k: f64,
         lag: &StructuralLagState,
         params: &ThermalExpansionParams,
-    ) -> Result<Self, SolverErr> {
-        if !t_fuel_bar_k.is_finite() || !t_clad_bar_k.is_finite() || !t_out_bar_k.is_finite() {
-            return Err(SolverErr::InvalidInput(
+    ) -> Result<Self, ThError> {
+        if !t_fuel_bar_k.is_finite()
+            || !t_clad_bar_k.is_finite()
+            || !t_out_bar_k.is_finite()
+        {
+            return Err(ThError::InvalidInput(
                 "non-finite temperature in ExpansionStrains::evaluate".to_string(),
             ));
         }
@@ -206,17 +187,23 @@ impl ExpansionStrains {
         };
         let t_diag_mid = f64::midpoint(lag.t_diagrid_k, params.t_in_ref_k);
         let t_aclp_mid = f64::midpoint(t_out_bar_k, params.t_out_ref_k);
-        let eps_r = alpha_304l_diagrid_k_inv(t_diag_mid) * (lag.t_diagrid_k - params.t_in_ref_k)
-            + params.w_pad * alpha_316ti_k_inv(t_aclp_mid) * (t_out_bar_k - params.t_out_ref_k);
+        let eps_r = alpha_304l_diagrid_k_inv(t_diag_mid)
+            * (lag.t_diagrid_k - params.t_in_ref_k)
+            + params.w_pad
+                * alpha_316ti_k_inv(t_aclp_mid)
+                * (t_out_bar_k - params.t_out_ref_k);
 
         let t_dl_mid = f64::midpoint(lag.t_dl_k, params.t_out_ref_k);
         let t_ves_mid = f64::midpoint(lag.t_vessel_k, params.t_in_ref_k);
-        let delta_z_cr_cm =
-            params.l_dl_cm * alpha_316ti_k_inv(t_dl_mid) * (lag.t_dl_k - params.t_out_ref_k)
-                - params.l_vessel_cm
-                    * alpha_304l_diagrid_k_inv(t_ves_mid)
-                    * (lag.t_vessel_k - params.t_in_ref_k)
-                + params.h0_active_cm * eps_z;
+        // Relative shift > 0 inserts control rods downward: CRDL expands downward (+),
+        // vessel elongates lowering the core support (-), and fuel column grows upward (+).
+        let delta_z_cr_cm = params.l_dl_cm
+            * alpha_316ti_k_inv(t_dl_mid)
+            * (lag.t_dl_k - params.t_out_ref_k)
+            - params.l_vessel_cm
+                * alpha_304l_diagrid_k_inv(t_ves_mid)
+                * (lag.t_vessel_k - params.t_in_ref_k)
+            + params.h0_active_cm * eps_z;
 
         Ok(Self {
             eps_z,
@@ -224,6 +211,45 @@ impl ExpansionStrains {
             delta_z_cr_cm,
         })
     }
+}
+
+// - enumerations section                                                             - //
+
+/// Axial active-core fuel expansion regime (`ATOME-SPEC-01` Eq. 6.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AxialExpansionMode {
+    /// Fresh/BOL unbonded pellets governed by ceramic MOX thermal expansion `alpha_F`.
+    #[default]
+    FreePellet,
+    /// Burnup-locked pellet-cladding regime governed by 316Ti cladding expansion `alpha_clad`.
+    CladLocked,
+}
+
+// - functions section                                                                - //
+
+/// Type 316Ti stainless steel instantaneous linear expansion coefficient `alpha(T)` `[K^-1]`
+/// (`ATOME-SPEC-01` Sec. 6.3, Ponomarev et al.).
+#[inline]
+#[must_use]
+pub fn alpha_316ti_k_inv(t_k: f64) -> f64 {
+    1.294e-5 + 9.354e-9 * t_k - 3.314e-12 * t_k * t_k
+}
+
+/// Integrated linear secant thermal strain `int_{t0}^{t1} alpha_316ti(T) dT`.
+#[inline]
+#[must_use]
+pub fn integrated_strain_316ti(t0_k: f64, t1_k: f64) -> f64 {
+    let antideriv =
+        |t: f64| 1.294e-5 * t + 0.5 * 9.354e-9 * t * t - (3.314e-12 / 3.0) * t * t * t;
+    antideriv(t1_k) - antideriv(t0_k)
+}
+
+/// Type 304L diagrid stainless steel linear expansion coefficient `[K^-1]`.
+#[inline]
+#[must_use]
+pub fn alpha_304l_diagrid_k_inv(t_k: f64) -> f64 {
+    // Closely tracks austenitic 18Cr-10Ni thermal expansion curve across 600-900 K.
+    1.62e-5 + 6.5e-9 * (t_k - 300.0)
 }
 
 /// Mass-conserving fuel nuclide number density under simultaneous axial & radial strain (`Eqs. 6.5 & 6.7`).

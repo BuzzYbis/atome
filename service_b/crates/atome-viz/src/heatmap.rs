@@ -1,5 +1,12 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust publication-grade vector SVG heatmaps for cylindrical `RZ` and unstructured/hexagonal
 //! polygonal 2D reactor cores (`ATOME-REPORT-01` visual verification layer).
+//!
+//! Includes perceptually uniform sRGB lookup tables, adaptive `RZ` output (per-cell vector rects,
+//! run-length-merged rows, or nearest-sampled base64 PNG), fixed- and mixed-arity polygon maps
+//! with a 2× supersampled triangle rasterizer, a deterministic collinear sweep for T-junction-free
+//! inter-region borders, and discrete categorical swatch maps.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -7,10 +14,13 @@ use std::fs;
 use std::path::Path;
 
 use crate::{
-    FONT_AXIS_TITLE, FONT_LEGEND, FONT_MIN, FONT_SUBTITLE, FONT_TICK, FONT_TITLE, NO_DATA_RGB,
-    SVG_FONT_STACK, VizError, cast, colorbar_ticks, ensure_parent_dir, estimate_text_width,
-    fit_font_size, fit_nice_x_ticks, format_tick_label, nice_ticks, render_svg_rich_text,
+    FONT_AXIS_TITLE, FONT_LEGEND, FONT_MIN, FONT_SUBTITLE, FONT_TICK, FONT_TITLE,
+    NO_DATA_RGB, SVG_FONT_STACK, VizError, cast, colorbar_ticks, ensure_parent_dir,
+    estimate_text_width, fit_font_size, fit_nice_x_ticks, format_tick_label, nice_ticks,
+    render_svg_rich_text,
 };
+
+// - enumerations section                                                             - //
 
 /// Perceptually uniform scientific and categorical colormaps for reactor field plots.
 ///
@@ -29,6 +39,8 @@ pub enum ColorMap {
     /// Distinct high-contrast Okabe–Ito categorical palette for material/zone maps.
     Categorical,
 }
+
+// - structures section                                                               - //
 
 /// Configuration for SVG heatmap titles, axis labels, colorbar, and cell outlines.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +72,7 @@ pub struct CategoricalMapSpec<'a> {
     pub region_ids: Option<&'a [usize]>,
 }
 
+/// 16-stop perceptually uniform `Viridis` sRGB lookup table.
 const VIRIDIS_STOPS: [[u8; 3]; 16] = [
     [68, 1, 84],
     [72, 27, 109],
@@ -79,6 +92,7 @@ const VIRIDIS_STOPS: [[u8; 3]; 16] = [
     [253, 231, 37],
 ];
 
+/// 16-stop perceptually uniform `Inferno` sRGB lookup table.
 const INFERNO_STOPS: [[u8; 3]; 16] = [
     [0, 0, 4],
     [17, 10, 48],
@@ -98,6 +112,7 @@ const INFERNO_STOPS: [[u8; 3]; 16] = [
     [252, 255, 164],
 ];
 
+/// 16-stop perceptually uniform `Plasma` sRGB lookup table.
 const PLASMA_STOPS: [[u8; 3]; 16] = [
     [13, 8, 135],
     [53, 4, 152],
@@ -117,6 +132,7 @@ const PLASMA_STOPS: [[u8; 3]; 16] = [
     [248, 252, 120],
 ];
 
+/// 11-stop diverging `RdBu` (blue–white–red) sRGB lookup table centered at index `5`.
 const RDBU_STOPS: [[u8; 3]; 11] = [
     [5, 48, 97],
     [33, 102, 172],
@@ -131,6 +147,7 @@ const RDBU_STOPS: [[u8; 3]; 11] = [
     [103, 0, 31],
 ];
 
+/// 8-color Okabe–Ito categorical sRGB palette for material/zone maps.
 const CATEGORICAL_PALETTE: [[u8; 3]; 8] = [
     [30, 136, 229], // core fuel blue
     [230, 159, 0],  // blanket amber
@@ -142,6 +159,7 @@ const CATEGORICAL_PALETTE: [[u8; 3]; 8] = [
     [100, 116, 139],
 ];
 
+/// Piecewise-linear sRGB interpolation across `stops` for normalized `t` clamped to `[0.0, 1.0]`.
 fn lerp_lut(stops: &[[u8; 3]], t: f64) -> [u8; 3] {
     let tc = t.clamp(0.0, 1.0);
     let max_idx = stops.len() - 1;
@@ -151,12 +169,19 @@ fn lerp_lut(stops: &[[u8; 3]], t: f64) -> [u8; 3] {
     let c0 = stops[idx];
     let c1 = stops[idx + 1];
     [
-        cast::f64_to_u8_clamped(f64::from(c0[0]) + frac * (f64::from(c1[0]) - f64::from(c0[0]))),
-        cast::f64_to_u8_clamped(f64::from(c0[1]) + frac * (f64::from(c1[1]) - f64::from(c0[1]))),
-        cast::f64_to_u8_clamped(f64::from(c0[2]) + frac * (f64::from(c1[2]) - f64::from(c0[2]))),
+        cast::f64_to_u8_clamped(
+            f64::from(c0[0]) + frac * (f64::from(c1[0]) - f64::from(c0[0])),
+        ),
+        cast::f64_to_u8_clamped(
+            f64::from(c0[1]) + frac * (f64::from(c1[1]) - f64::from(c0[1])),
+        ),
+        cast::f64_to_u8_clamped(
+            f64::from(c0[2]) + frac * (f64::from(c1[2]) - f64::from(c0[2])),
+        ),
     ]
 }
 
+/// Maps `value` on `[lo, hi]` to sRGB via `cmap` (`f64::NAN` maps to `NO_DATA_RGB`).
 fn sample_rgb(cmap: ColorMap, value: f64, lo: f64, hi: f64) -> [u8; 3] {
     // NaN marks a cell without a value (e.g. a non-fuel assembly in a power map).
     if value.is_nan() {
@@ -181,6 +206,7 @@ fn sample_rgb(cmap: ColorMap, value: f64, lo: f64, hi: f64) -> [u8; 3] {
     }
 }
 
+/// Formats an `[r, g, b]` triplet as a lowercase `#rrggbb` SVG hex color string.
 fn hex_color(rgb: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
 }
@@ -222,6 +248,7 @@ fn compute_color_range(values: &[f64], cmap: ColorMap) -> Result<(f64, f64), Viz
     }
 }
 
+/// Validates that coordinate `edges` has at least two finite, strictly ascending entries.
 fn check_strictly_ascending(edges: &[f64], label: &str) -> Result<(), VizError> {
     if edges.len() < 2 {
         return Err(VizError::InvalidData(format!(
@@ -275,6 +302,7 @@ const CB_LABEL_GAP: f64 = 14.0;
 /// Room right of the colorbar ticks for the rotated colorbar title.
 const CB_TITLE_BAND: f64 = 40.0;
 
+/// Resolved SVG canvas size, plot box (`px`, `py`, `pw`, `ph` in `px`), extents, and ticks.
 struct HeatmapLayout {
     width: usize,
     height: usize,
@@ -296,6 +324,7 @@ struct HeatmapLayout {
     max_cb_tick_w: f64,
 }
 
+/// Computes `(left_margin, right_margin, max_y_tick_w, max_cb_tick_w)` from estimated tick widths.
 fn compute_horizontal_margins(
     y_labels: &[String],
     cb_ticks: &[(f64, String)],
@@ -309,14 +338,20 @@ fn compute_horizontal_margins(
         .map(|(_, l)| estimate_text_width(l, CB_TICK_FONT, false))
         .fold(22.0_f64, f64::max);
     // Left: rotated y title band + gap + y tick labels + tick pad.
-    let left_margin = (Y_TITLE_BAND + AXIS_LABEL_GAP + max_y_tick_w + Y_TICK_TEXT_PAD).ceil();
+    let left_margin =
+        (Y_TITLE_BAND + AXIS_LABEL_GAP + max_y_tick_w + Y_TICK_TEXT_PAD).ceil();
     // Right: bar gap + bar + tick pad + tick labels + gap + rotated colorbar title band.
-    let right_margin =
-        (CB_GAP + CB_WIDTH + CB_TICK_TEXT_PAD + max_cb_tick_w + CB_LABEL_GAP + CB_TITLE_BAND)
-            .ceil();
+    let right_margin = (CB_GAP
+        + CB_WIDTH
+        + CB_TICK_TEXT_PAD
+        + max_cb_tick_w
+        + CB_LABEL_GAP
+        + CB_TITLE_BAND)
+        .ceil();
     (left_margin, right_margin, max_y_tick_w, max_cb_tick_w)
 }
 
+/// Emits SVG header, 32-stop vertical colorbar `<linearGradient>`, plot `<clipPath>`, and titles.
 fn write_svg_header_and_title(
     svg: &mut String,
     layout: &HeatmapLayout,
@@ -381,6 +416,7 @@ fn write_svg_header_and_title(
     }
 }
 
+/// Emits plot border, axis ticks and titles, colorbar ramp with ticks, and rotated colorbar title.
 fn write_axes_and_colorbar(
     svg: &mut String,
     layout: &HeatmapLayout,
@@ -479,11 +515,16 @@ fn write_axes_and_colorbar(
     );
 }
 
+/// Fixed raster width in pixels for embedded `RZ` PNG heatmaps.
 const RZ_PNG_W: usize = 320;
+/// Fixed raster height in pixels for embedded `RZ` PNG heatmaps.
 const RZ_PNG_H: usize = 240;
 
-const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// RFC 4648 standard base64 alphabet.
+const B64_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Encodes raw bytes as standard RFC 4648 base64 with `=` padding.
 fn encode_base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -511,16 +552,17 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Compresses an 8-bit pixel buffer as a lossless PNG (`Compression::Best`) and returns base64.
 fn encode_png_base64(
     width: usize,
     height: usize,
     color_type: png::ColorType,
     pixels: &[u8],
 ) -> Result<String, VizError> {
-    let w_u32 =
-        u32::try_from(width).map_err(|_| VizError::Render("PNG width overflow".to_owned()))?;
-    let h_u32 =
-        u32::try_from(height).map_err(|_| VizError::Render("PNG height overflow".to_owned()))?;
+    let w_u32 = u32::try_from(width)
+        .map_err(|_| VizError::Render("PNG width overflow".to_owned()))?;
+    let h_u32 = u32::try_from(height)
+        .map_err(|_| VizError::Render("PNG height overflow".to_owned()))?;
     let mut buf = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut buf, w_u32, h_u32);
@@ -537,6 +579,9 @@ fn encode_png_base64(
     Ok(encode_base64(&buf))
 }
 
+/// Nearest-cell samples a non-uniform `RZ` field onto a `320×240` RGB PNG encoded as base64.
+///
+/// Precomputes column/row bin indices once via binary search (`partition_point`) over sorted edges.
 fn render_rz_png_base64(
     r_edges: &[f64],
     z_edges: &[f64],
@@ -554,8 +599,9 @@ fn render_rz_png_base64(
 
     let ir_cols: Vec<usize> = (0..RZ_PNG_W)
         .map(|ix| {
-            let r_phys =
-                r_lo + ((cast::usize_to_f64(ix) + 0.5) / cast::usize_to_f64(RZ_PNG_W)) * r_span;
+            let r_phys = r_lo
+                + ((cast::usize_to_f64(ix) + 0.5) / cast::usize_to_f64(RZ_PNG_W))
+                    * r_span;
             r_edges
                 .partition_point(|&e| e <= r_phys)
                 .saturating_sub(1)
@@ -564,8 +610,9 @@ fn render_rz_png_base64(
         .collect();
     let iz_rows: Vec<usize> = (0..RZ_PNG_H)
         .map(|iy| {
-            let z_phys =
-                z_hi - ((cast::usize_to_f64(iy) + 0.5) / cast::usize_to_f64(RZ_PNG_H)) * z_span;
+            let z_phys = z_hi
+                - ((cast::usize_to_f64(iy) + 0.5) / cast::usize_to_f64(RZ_PNG_H))
+                    * z_span;
             z_edges
                 .partition_point(|&e| e <= z_phys)
                 .saturating_sub(1)
@@ -577,13 +624,15 @@ fn render_rz_png_base64(
     for &iz in &iz_rows {
         let row_off = iz * nr;
         for &ir in &ir_cols {
-            let rgb = sample_rgb(colormap, values[row_off + ir], layout.v_lo, layout.v_hi);
+            let rgb =
+                sample_rgb(colormap, values[row_off + ir], layout.v_lo, layout.v_hi);
             pixels.extend_from_slice(&rgb);
         }
     }
     encode_png_base64(RZ_PNG_W, RZ_PNG_H, png::ColorType::Rgb, &pixels)
 }
 
+/// Emits row-wise run-length-merged `RZ` `<rect>` runs with `0.4` `px` overlap to hide seams.
 fn write_rz_rle_rows(
     svg: &mut String,
     layout: &HeatmapLayout,
@@ -609,7 +658,9 @@ fn write_rz_rle_rows(
         while ir < nr {
             let fill = sample_rgb(colormap, values[iz * nr + ir], v_lo, v_hi);
             let mut end = ir + 1;
-            while end < nr && sample_rgb(colormap, values[iz * nr + end], v_lo, v_hi) == fill {
+            while end < nr
+                && sample_rgb(colormap, values[iz * nr + end], v_lo, v_hi) == fill
+            {
                 end += 1;
             }
             let x0 = layout.px + layout.pw * ((r_edges[ir] - r_lo) / (r_hi - r_lo));
@@ -666,6 +717,10 @@ fn resolve_value_range(
 /// # Errors
 /// Returns `VizError::InvalidData` if edges are not strictly ascending, values contain non-finite
 /// entries or the range is invalid, or `VizError::Io` on file write failure.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass RZ SVG heatmap layout and raster rendering slightly exceeds 120 lines after 80-col wrapping"
+)]
 pub fn write_rz_heatmap_svg_range(
     path: &Path,
     r_edges: &[f64],
@@ -728,6 +783,8 @@ pub fn write_rz_heatmap_svg_range(
         max_cb_tick_w,
     };
 
+    // Three rendering tiers: explicit cell borders emit individual rects, dense edgeless grids
+    // (> 2,500 cells) embed a compact 320x240 base64 PNG, and smaller edgeless grids RLE-merge rows.
     let use_png = !spec.show_cell_edges && nr * nz > 2_500;
     let mut svg = String::with_capacity(if use_png {
         8192
@@ -758,7 +815,12 @@ pub fn write_rz_heatmap_svg_range(
                 let x0 = layout.px + layout.pw * ((r0 - r_lo) / (r_hi - r_lo));
                 let x1 = layout.px + layout.pw * ((r1 - r_lo) / (r_hi - r_lo));
                 let rect_w = (x1 - x0).max(0.2);
-                let fill = hex_color(sample_rgb(spec.colormap, values[iz * nr + ir], v_lo, v_hi));
+                let fill = hex_color(sample_rgb(
+                    spec.colormap,
+                    values[iz * nr + ir],
+                    v_lo,
+                    v_hi,
+                ));
                 let _ = writeln!(
                     svg,
                     r#"      <rect x="{x0:.2}" y="{y_top:.2}" width="{rect_w:.2}" height="{rect_h:.2}" fill="{fill}"/>"#
@@ -791,6 +853,7 @@ pub fn write_rz_heatmap_svg_range(
     Ok(())
 }
 
+/// Validates fixed-arity polygon mesh arrays and returns 3%-padded `(x_lo, x_hi, y_lo, y_hi)`.
 fn compute_polygon_bounds(
     points_2d: &[[f64; 2]],
     verts_per_cell: usize,
@@ -800,7 +863,8 @@ fn compute_polygon_bounds(
 ) -> Result<(f64, f64, f64, f64), VizError> {
     if points_2d.is_empty() || verts_per_cell < 3 {
         return Err(VizError::InvalidData(
-            "polygon heatmap requires non-empty points_2d and verts_per_cell >= 3".to_owned(),
+            "polygon heatmap requires non-empty points_2d and verts_per_cell >= 3"
+                .to_owned(),
         ));
     }
     let n_cells = values.len();
@@ -851,6 +915,7 @@ fn compute_polygon_bounds(
     Ok((x_lo - pad_x, x_hi + pad_x, y_lo - pad_y, y_hi + pad_y))
 }
 
+/// Emits boundary segments shared by exactly two cells with distinct `region_ids`.
 fn write_polygon_region_interfaces(
     svg: &mut String,
     points_2d: &[[f64; 2]],
@@ -893,11 +958,16 @@ fn write_polygon_region_interfaces(
     }
 }
 
+/// 2D signed edge function `(p - a) × (b - a)` (twice signed area of triangle `(a, b, p)`).
 #[inline]
 fn tri_edge(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 }
 
+/// Rasterizes one triangle into a 2× supersampled RGBA buffer over its floored/ceiled bbox.
+///
+/// Winding-invariant test accepts both CW and CCW triangles; a negative area-scaled slack lets
+/// shared edges cover boundary subpixel centers so adjacent triangles never leave pinhole cracks.
 fn rasterize_triangle_ss2(
     ss_buf: &mut [u8],
     ss_w: usize,
@@ -924,8 +994,8 @@ fn rasterize_triangle_ss2(
             let e0 = tri_edge(p0[0], p0[1], p1[0], p1[1], px, py);
             let e1 = tri_edge(p1[0], p1[1], p2[0], p2[1], px, py);
             let e2 = tri_edge(p2[0], p2[1], p0[0], p0[1], px, py);
-            let inside =
-                (e0 >= eps && e1 >= eps && e2 >= eps) || (e0 <= -eps && e1 <= -eps && e2 <= -eps);
+            let inside = (e0 >= eps && e1 >= eps && e2 >= eps)
+                || (e0 <= -eps && e1 <= -eps && e2 <= -eps);
             if inside {
                 let dst = (row_off + ix) * 4;
                 ss_buf[dst] = fill[0];
@@ -937,6 +1007,9 @@ fn rasterize_triangle_ss2(
     }
 }
 
+/// Box-downsamples a 2× supersampled RGBA buffer to `(out_w, out_h)`, averaging covered subpixels.
+///
+/// RGB channels average only opaque hits to avoid dark fringes; alpha stores rounded coverage.
 fn downsample_ss2_rgba(ss_buf: &[u8], out_w: usize, out_h: usize) -> Vec<u8> {
     let ss_w = out_w * 2;
     let mut out = vec![0_u8; out_w * out_h * 4];
@@ -976,6 +1049,7 @@ fn downsample_ss2_rgba(ss_buf: &[u8], out_w: usize, out_h: usize) -> Vec<u8> {
     out
 }
 
+/// Borrowed view over fixed-arity polygon cells and their scalar values for rendering helpers.
 struct PolygonCells<'a> {
     points_2d: &'a [[f64; 2]],
     verts_per_cell: usize,
@@ -983,6 +1057,7 @@ struct PolygonCells<'a> {
     values: &'a [f64],
 }
 
+/// Fan-triangulates each convex cell into a 2× supersampled buffer, downsamples, and encodes PNG.
 fn render_polygon_png_base64(
     cells: &PolygonCells<'_>,
     layout: &HeatmapLayout,
@@ -1008,8 +1083,12 @@ fn render_polygon_png_base64(
         let fill = sample_rgb(colormap, val, layout.v_lo, layout.v_hi);
         let a = map_ss(cells.points_2d[cast::u32_to_usize(cells.cell_vertices[base])]);
         for k in 1..(cells.verts_per_cell - 1) {
-            let b = map_ss(cells.points_2d[cast::u32_to_usize(cells.cell_vertices[base + k])]);
-            let c = map_ss(cells.points_2d[cast::u32_to_usize(cells.cell_vertices[base + k + 1])]);
+            let b = map_ss(
+                cells.points_2d[cast::u32_to_usize(cells.cell_vertices[base + k])],
+            );
+            let c = map_ss(
+                cells.points_2d[cast::u32_to_usize(cells.cell_vertices[base + k + 1])],
+            );
             rasterize_triangle_ss2(&mut ss_buf, ss_w, ss_h, [a, b, c], fill);
         }
     }
@@ -1017,6 +1096,7 @@ fn render_polygon_png_base64(
     encode_png_base64(out_w, out_h, png::ColorType::Rgba, &rgba)
 }
 
+/// Emits fixed-arity SVG `<polygon>` elements (same-color stroke hides cracks when edges are off).
 fn write_vector_polygons(
     svg: &mut String,
     cells: &PolygonCells<'_>,
@@ -1087,7 +1167,10 @@ pub struct PolygonMesh2d<'a> {
 ///
 /// # Errors
 /// Returns [`VizError::InvalidData`] if `values` is empty, contains non-finite values, or `lower_q` is out of `[0, 1)`.
-pub fn quantile_lower_range(values: &[f64], lower_q: f64) -> Result<(f64, f64), VizError> {
+pub fn quantile_lower_range(
+    values: &[f64],
+    lower_q: f64,
+) -> Result<(f64, f64), VizError> {
     if values.is_empty() {
         return Err(VizError::InvalidData(
             "quantile range requires non-empty values".to_owned(),
@@ -1108,7 +1191,8 @@ pub fn quantile_lower_range(values: &[f64], lower_q: f64) -> Result<(f64, f64), 
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let max_i = sorted.len() - 1;
-    let idx = cast::f64_to_usize_nonneg((lower_q * cast::usize_to_f64(max_i)).floor()).min(max_i);
+    let idx = cast::f64_to_usize_nonneg((lower_q * cast::usize_to_f64(max_i)).floor())
+        .min(max_i);
     let (v_min, v_lo, v_hi) = (sorted[0], sorted[idx], sorted[max_i]);
     if (v_hi - v_lo).abs() <= 1.0e-12 * v_hi.abs().max(1.0) {
         Ok((v_min, v_hi))
@@ -1120,6 +1204,7 @@ pub fn quantile_lower_range(values: &[f64], lower_q: f64) -> Result<(f64, f64), 
 /// Colorbar ticks as `(fraction along the bar from the bottom, label)`.
 type CbTicks = Vec<(f64, String)>;
 
+/// Resolves final `(v_lo, v_hi, cb_ticks)`, prepending `≤ v_lo` when lower clamping clips data.
 fn resolve_polygon_color_bounds(
     values: &[f64],
     value_range: Option<(f64, f64)>,
@@ -1168,9 +1253,15 @@ pub fn write_polygon_heatmap_svg_range(
 ) -> Result<(), VizError> {
     let (points_2d, verts_per_cell, cell_vertices) =
         (mesh.points_2d, mesh.verts_per_cell, mesh.cell_vertices);
-    let (dom_x0, dom_x1, dom_y0, dom_y1) =
-        compute_polygon_bounds(points_2d, verts_per_cell, cell_vertices, values, region_ids)?;
-    let (v_lo, v_hi, cb_ticks) = resolve_polygon_color_bounds(values, value_range, spec.colormap)?;
+    let (dom_x0, dom_x1, dom_y0, dom_y1) = compute_polygon_bounds(
+        points_2d,
+        verts_per_cell,
+        cell_vertices,
+        values,
+        region_ids,
+    )?;
+    let (v_lo, v_hi, cb_ticks) =
+        resolve_polygon_color_bounds(values, value_range, spec.colormap)?;
     ensure_parent_dir(path)?;
 
     let (y_ticks, y_step) = nice_ticks(dom_y0, dom_y1, 6);
@@ -1214,6 +1305,8 @@ pub fn write_polygon_heatmap_svg_range(
         max_cb_tick_w,
     };
 
+    // Dense edgeless polygon meshes embed a 2x supersampled PNG to bound SVG size while keeping
+    // region interface lines and axes as crisp vector geometry above it.
     let use_png = !spec.show_cell_edges && values.len() > 2_000;
     let mut svg = String::with_capacity(if use_png {
         8192
@@ -1309,6 +1402,7 @@ pub struct MixedPolygonMesh2d<'a> {
     pub cell_vertices: &'a [u32],
 }
 
+/// Validates CSR mixed-polygon offsets (`>= 3` verts/cell) and returns 3%-padded bounding box.
 fn compute_mixed_polygon_bounds(
     mesh: &MixedPolygonMesh2d<'_>,
     values: &[f64],
@@ -1386,6 +1480,7 @@ fn compute_mixed_polygon_bounds(
     Ok((x_lo - pad_x, x_hi + pad_x, y_lo - pad_y, y_hi + pad_y))
 }
 
+/// Emits variable-arity SVG `<polygon>` elements sliced via CSR `cell_vert_offsets`.
 fn write_vector_mixed_polygons(
     svg: &mut String,
     mesh: &MixedPolygonMesh2d<'_>,
@@ -1432,6 +1527,7 @@ fn write_vector_mixed_polygons(
     let _ = writeln!(svg, "    </g>");
 }
 
+/// Quantizes a normalized direction or offset `[cm]` to `i64` for deterministic line bucketing.
 #[allow(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -1441,6 +1537,7 @@ fn quantize_line_coord(v: f64, scale: f64) -> i64 {
     (v * scale).round() as i64
 }
 
+/// Computes twice the signed polygon area via shoelace sum (positive for CCW winding).
 fn polygon_signed_double_area(points_2d: &[[f64; 2]], verts: &[u32]) -> f64 {
     let nv = verts.len();
     let mut sum = 0.0_f64;
@@ -1452,6 +1549,7 @@ fn polygon_signed_double_area(points_2d: &[[f64; 2]], verts: &[u32]) -> f64 {
     sum
 }
 
+/// Directed edge projected into a canonical line frame `(ux, uy, d)` over `[t_lo, t_hi]`.
 struct LineSegmentProj {
     ux: f64,
     uy: f64,
@@ -1461,6 +1559,11 @@ struct LineSegmentProj {
     t_hi: f64,
 }
 
+/// Projects edge `p0 -> p1` onto a canonical half-plane unit tangent `(ux, uy)` (`ux > 0`, or
+/// `(0, 1)` if vertical), returning `None` for degenerate segments (`len <= 1e-12`).
+///
+/// `sign` (`+1`/`-1`) tracks whether `p0 -> p1` aligns with `(ux, uy)`, enabling opposite-edge
+/// cancellation across arbitrary collinear subdivisions and T-junctions.
 fn canonical_line_frame(p0: [f64; 2], p1: [f64; 2]) -> Option<LineSegmentProj> {
     let dx_raw = p1[0] - p0[0];
     let dy_raw = p1[1] - p0[1];
@@ -1477,6 +1580,7 @@ fn canonical_line_frame(p0: [f64; 2], p1: [f64; 2]) -> Option<LineSegmentProj> {
     } else {
         (-dx, -dy, -1_i32)
     };
+    // Signed normal distance along n = (-uy, ux); midpoint averages tiny endpoint rounding drift.
     let d0 = -uy * p0[0] + ux * p0[1];
     let d1 = -uy * p1[0] + ux * p1[1];
     let d = f64::midpoint(d0, d1);
@@ -1492,9 +1596,16 @@ fn canonical_line_frame(p0: [f64; 2], p1: [f64; 2]) -> Option<LineSegmentProj> {
     })
 }
 
+/// Quantized canonical line key `(ux * 1e6, uy * 1e6, d * 1e4)`.
 type LineKey = (i64, i64, i64);
+/// Collinear directed segment intervals `(t_lo, t_hi, sign)` along one canonical line.
 type DirectedSegs = Vec<(f64, f64, i32)>;
 
+/// Extracts clean inter-region boundary lines across variable-arity polygons including T-junctions.
+///
+/// Projects CCW-oriented cell edges into `(region_id, LineKey)` buckets, sweeps sorted endpoint
+/// events to cancel opposing internal edges (`bal == 0`), then merges surviving collinear intervals
+/// and emits them in deterministic `BTreeMap` order.
 fn write_mixed_polygon_region_interfaces(
     svg: &mut String,
     mesh: &MixedPolygonMesh2d<'_>,
@@ -1553,6 +1664,8 @@ fn write_mixed_polygon_region_interfaces(
             let t0 = events[idx].0;
             let mut delta = events[idx].1;
             idx += 1;
+            // Coalesce coincident events within `eps` before testing `bal != 0` so T-junction
+            // splits and float rounding never emit spurious zero-width border slivers.
             while idx < events.len() && (events[idx].0 - t0) <= eps {
                 delta += events[idx].1;
                 idx += 1;
@@ -1583,6 +1696,7 @@ fn write_mixed_polygon_region_interfaces(
             }
         }
         for (ta, tb) in merged {
+            // Invert orthonormal frame: p = t * u + d * n with u = (ux, uy), n = (-uy, ux).
             let p0 = [ux * ta - uy * d, uy * ta + ux * d];
             let p1 = [ux * tb - uy * d, uy * tb + ux * d];
             let _ = writeln!(
@@ -1597,6 +1711,7 @@ fn write_mixed_polygon_region_interfaces(
     }
 }
 
+/// Emits centered, halo-stroked SVG region labels anchored at data coordinates `[cm]`.
 fn write_mixed_polygon_labels(
     svg: &mut String,
     annotations: &[PolygonLabel<'_>],
@@ -1637,8 +1752,10 @@ pub fn write_mixed_polygon_heatmap_svg_annotated(
     annotations: &[PolygonLabel<'_>],
     spec: &HeatmapSpec<'_>,
 ) -> Result<(), VizError> {
-    let (dom_x0, dom_x1, dom_y0, dom_y1) = compute_mixed_polygon_bounds(mesh, values, region_ids)?;
-    let (v_lo, v_hi, cb_ticks) = resolve_polygon_color_bounds(values, value_range, spec.colormap)?;
+    let (dom_x0, dom_x1, dom_y0, dom_y1) =
+        compute_mixed_polygon_bounds(mesh, values, region_ids)?;
+    let (v_lo, v_hi, cb_ticks) =
+        resolve_polygon_color_bounds(values, value_range, spec.colormap)?;
     ensure_parent_dir(path)?;
 
     let (y_ticks, y_step) = nice_ticks(dom_y0, dom_y1, 6);
@@ -1732,6 +1849,7 @@ pub fn write_mixed_polygon_heatmap_svg(
     write_mixed_polygon_heatmap_svg_range(path, mesh, values, region_ids, None, spec)
 }
 
+/// Emits plot border, axis ticks/titles, and discrete categorical swatch legend (no gradient bar).
 fn write_categorical_axes_and_legend(
     svg: &mut String,
     layout: &HeatmapLayout,
@@ -1799,7 +1917,8 @@ fn write_categorical_axes_and_legend(
         r##"    <text x="{leg_x:.2}" y="{hdr_y:.2}" font-size="{LEG_HEAD_FONT:.1}" font-weight="700" fill="#0f172a">{hdr_txt}</text>"##
     );
     let n_items = spec.legend.len().max(1);
-    let row_step = ((ph - 2.0 * LEG_HEAD_FONT) / cast::usize_to_f64(n_items)).clamp(32.0, 44.0);
+    let row_step =
+        ((ph - 2.0 * LEG_HEAD_FONT) / cast::usize_to_f64(n_items)).clamp(32.0, 44.0);
     for (idx, &(rgb, label)) in spec.legend.iter().enumerate() {
         let ry = hdr_y + 14.0 + cast::usize_to_f64(idx) * row_step;
         let fill = hex_color(rgb);
@@ -1815,6 +1934,7 @@ fn write_categorical_axes_and_legend(
     let _ = writeln!(svg, "  </g>\n</svg>");
 }
 
+/// Computes isotropic 1:1 `HeatmapLayout` and data-to-`px` scale sized for the swatch legend.
 fn build_categorical_layout(
     dom: (f64, f64, f64, f64),
     spec: &CategoricalMapSpec<'_>,
@@ -1879,6 +1999,10 @@ fn build_categorical_layout(
 /// # Errors
 /// Returns `VizError::InvalidData` on invalid polygon arrays, empty legend, or out-of-range
 /// category index, or `VizError::Io` on write failure.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass categorical polygon SVG map builder slightly exceeds 120 lines after 80-col wrapping"
+)]
 pub fn write_categorical_polygon_map_svg(
     path: &Path,
     points_2d: &[[f64; 2]],
@@ -2007,6 +2131,10 @@ pub fn write_categorical_polygon_map_svg(
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2029,7 +2157,8 @@ mod tests {
             colormap: ColorMap::Inferno,
             show_cell_edges: true,
         };
-        write_rz_heatmap_svg(&rz_path, &r_edges, &z_edges, &vals, &spec_rz).expect("rz svg");
+        write_rz_heatmap_svg(&rz_path, &r_edges, &z_edges, &vals, &spec_rz)
+            .expect("rz svg");
         let rz_svg = fs::read_to_string(&rz_path).expect("read rz svg");
         assert!(rz_svg.contains("<svg") && rz_svg.contains("</svg>"));
         assert!(rz_svg.contains("<linearGradient id=\"cbgrad_rz\""));
@@ -2088,11 +2217,26 @@ mod tests {
         // Negative validation must fail before creating files
         let bad_path = dir.join("must_not_exist.svg");
         assert!(
-            write_rz_heatmap_svg(&bad_path, &r_edges, &z_edges, &[f64::NAN; 12], &spec_rz).is_err()
+            write_rz_heatmap_svg(
+                &bad_path,
+                &r_edges,
+                &z_edges,
+                &[f64::NAN; 12],
+                &spec_rz
+            )
+            .is_err()
         );
         assert!(
-            write_polygon_heatmap_svg(&bad_path, &pts, 3, &verts, &[1.0], None, &spec_poly)
-                .is_err()
+            write_polygon_heatmap_svg(
+                &bad_path,
+                &pts,
+                3,
+                &verts,
+                &[1.0],
+                None,
+                &spec_poly
+            )
+            .is_err()
         );
         assert!(!bad_path.exists());
 
@@ -2172,8 +2316,15 @@ mod tests {
             legend: &[([185, 28, 28], "IC MOX"), ([245, 158, 11], "OC MOX")],
             region_ids: Some(&[0, 1]),
         };
-        write_categorical_polygon_map_svg(&cat_path, &cat_pts, 3, &cat_verts, &[0, 1], &cat_spec)
-            .expect("cat svg");
+        write_categorical_polygon_map_svg(
+            &cat_path,
+            &cat_pts,
+            3,
+            &cat_verts,
+            &[0, 1],
+            &cat_spec,
+        )
+        .expect("cat svg");
         let cat_svg = fs::read_to_string(&cat_path).expect("read cat svg");
         assert!(!cat_svg.contains("<linearGradient"));
         assert!(cat_svg.contains("IC MOX") && cat_svg.contains("OC MOX"));
@@ -2303,8 +2454,15 @@ mod tests {
             colormap: ColorMap::Inferno,
             show_cell_edges: true,
         };
-        write_polygon_heatmap_svg_range(&path, &mesh, &vals, None, Some((845.0, 890.0)), &spec)
-            .expect("clamped svg");
+        write_polygon_heatmap_svg_range(
+            &path,
+            &mesh,
+            &vals,
+            None,
+            Some((845.0, 890.0)),
+            &spec,
+        )
+        .expect("clamped svg");
         let svg = fs::read_to_string(&path).expect("read clamped svg");
         assert!(svg.contains(">≤845<"));
         assert!(svg.contains("#000004"));
@@ -2462,7 +2620,8 @@ mod tests {
         let boundary_lines = svg
             .lines()
             .filter(|l| {
-                l.contains("<line ") && l.contains(r##"stroke="#0f172a" stroke-opacity="0.88""##)
+                l.contains("<line ")
+                    && l.contains(r##"stroke="#0f172a" stroke-opacity="0.88""##)
             })
             .count();
         assert_eq!(boundary_lines, 4);

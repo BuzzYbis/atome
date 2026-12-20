@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Exact envelope (variable-band) 2x2 block Cholesky factorization `P A P^T = L L^T` for small,
 //! low-bandwidth SPD `SP3` within-group operators.
 //!
@@ -8,11 +10,12 @@
 //! iteration (plus its exact residual check), turning the latency-bound `IC(0)` sweeps into
 //! contiguous, vectorizable dense dot products and `axpy` updates.
 
+use crate::NeutronicsError;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use atome_data::{Bsr2x2MatrixF64, SolverErr};
+use atome_data::Bsr2x2MatrixF64;
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
 use atome_kernel::perm::invert_permutation;
@@ -20,12 +23,16 @@ use atome_kernel::prefix::envelope_row_ptr;
 
 use crate::krylov::{cholesky_2x2_spd, mat2_mul_transpose};
 
+// - constants section                                                                - //
+
 /// Largest mesh (cells) for which the exact envelope factor is attempted.
 pub(crate) const ENVELOPE_MAX_CELLS: usize = 16_384;
 /// Largest admissible mean envelope width (2x2 blocks per row) after reordering.
 pub(crate) const ENVELOPE_MAX_MEAN_WIDTH: usize = 64;
 /// Envelope size (2x2 blocks) above which the factorization is row-pipelined across threads.
 const PARALLEL_FACTOR_MIN_ENV: usize = 120_000;
+
+// - functions section                                                                - //
 
 /// Worker threads for one pipelined factorization: `available_parallelism / 4` clamped to
 /// `[1, 4]` (2 on an 8-core Apple M2, so the two energy groups factored concurrently fill the
@@ -39,11 +46,15 @@ fn envelope_factor_threads(env: usize) -> usize {
         .clamp(1, 4)
 }
 
+// - types section                                                                    - //
+
 /// Factored strict-lower envelope blocks and diagonal inverses.
 type FactorParts = (Vec<[f64; 4]>, Vec<[f64; 4]>);
 
 /// Rows (index, mutable envelope segment) dealt to one pipelined factorization worker.
 type RowWork<'a> = Vec<(usize, &'a mut [[f64; 4]])>;
+
+// - structures section                                                               - //
 
 /// Permuted envelope layout shared by the factorization workers.
 struct EnvelopeLayout<'m> {
@@ -53,18 +64,22 @@ struct EnvelopeLayout<'m> {
     first: &'m [usize],
 }
 
+// - traits section                                                                   - //
+
 /// Deterministic IEEE-754 arithmetic lane abstraction (`toward-m10.md` §3.4.1).
 ///
 /// Used to express straight-line 2x2 block kernels once for both production `f64` execution
 /// (where LLVM on Apple M2 auto-vectorizes `factor_envelope_serial` and `forward` to NEON
 /// `fmul.2d`/`fadd.2d`) and exact-interning symbolic `Term` DAG equivalence proofs in tests.
 trait Lane: Copy {
+    // required functions
     fn add(self, rhs: Self) -> Self;
     fn sub(self, rhs: Self) -> Self;
     fn mul(self, rhs: Self) -> Self;
 }
 
 impl Lane for f64 {
+    // required functions
     #[inline]
     fn add(self, rhs: Self) -> Self {
         self + rhs
@@ -81,6 +96,8 @@ impl Lane for f64 {
     }
 }
 
+// - functions section                                                                - //
+
 /// Generic 2-row step of `p += a * b^T` where each `L` carries one column across the block's rows.
 #[inline]
 fn accumulate_lt_step_rows<L: Lane>(
@@ -96,7 +113,13 @@ fn accumulate_lt_step_rows<L: Lane>(
 
 /// Generic 2-row step of `L_ij = (A_ij - p) * L_jj^{-T}`.
 #[inline]
-fn finish_block_rows<L: Lane>(a_col0: L, a_col1: L, p_col0: L, p_col1: L, dinv: [L; 4]) -> (L, L) {
+fn finish_block_rows<L: Lane>(
+    a_col0: L,
+    a_col1: L,
+    p_col0: L,
+    p_col1: L,
+    dinv: [L; 4],
+) -> (L, L) {
     let s0 = a_col0.sub(p_col0);
     let s1 = a_col1.sub(p_col1);
     (
@@ -231,7 +254,10 @@ fn factor_envelope_row<'r>(
 }
 
 /// Sequential row-by-row envelope factorization.
-fn factor_envelope_serial(lay: &EnvelopeLayout<'_>, row_ptr: &[usize]) -> Option<FactorParts> {
+fn factor_envelope_serial(
+    lay: &EnvelopeLayout<'_>,
+    row_ptr: &[usize],
+) -> Option<FactorParts> {
     let nc = lay.first.len();
     let mut blocks = vec![[0.0_f64; 4]; row_ptr[nc]];
     let mut diag_inv = vec![[0.0_f64; 4]; nc];
@@ -287,13 +313,15 @@ fn factor_envelope_parallel(
     let diag_pub: Vec<OnceLock<[f64; 4]>> = (0..nc).map(|_| OnceLock::new()).collect();
     let failed = AtomicBool::new(false);
     {
-        let rows_pub: Vec<OnceLock<&[[f64; 4]]>> = (0..nc).map(|_| OnceLock::new()).collect();
+        let rows_pub: Vec<OnceLock<&[[f64; 4]]>> =
+            (0..nc).map(|_| OnceLock::new()).collect();
         let mut work: Vec<RowWork<'_>> = (0..threads)
             .map(|_| Vec::with_capacity(nc / threads + 1))
             .collect();
         let mut rest: &mut [[f64; 4]] = &mut blocks;
         for i in 0..nc {
-            let (row, tail) = std::mem::take(&mut rest).split_at_mut(row_ptr[i + 1] - row_ptr[i]);
+            let (row, tail) =
+                std::mem::take(&mut rest).split_at_mut(row_ptr[i + 1] - row_ptr[i]);
             work[i % threads].push((i, row));
             rest = tail;
         }
@@ -327,6 +355,8 @@ fn factor_envelope_parallel(
     Some((blocks, diag_inv))
 }
 
+// - structures section                                                               - //
+
 /// Exact 2x2 block envelope Cholesky factor `P A P^T = L L^T` (row-oriented skyline storage).
 ///
 /// Structural invariants are machine-checked at construction: `perm` is a bijection (Creusot
@@ -345,6 +375,8 @@ pub struct BlockEnvelopeCholesky {
     /// Lower-triangular inverse diagonal factors `L_ii^{-1} = [il00, 0, il10, il11]`.
     diag_inv: Vec<[f64; 4]>,
 }
+
+// - functions section                                                                - //
 
 /// Symmetric cell adjacency of a structurally symmetric BSR pattern (diagonal excluded).
 fn neighbor_degrees(nc: usize, indptr: &[u32], indices: &[u32]) -> Vec<usize> {
@@ -478,12 +510,12 @@ fn envelope_profile(
 /// gates of `try_build`.
 ///
 /// # Errors
-/// Returns [`SolverErr`] if the RCM ordering fails `C15` validation.
+/// Returns [`NeutronicsError`] if the RCM ordering fails `C15` validation.
 pub(crate) fn envelope_estimate(
     nc: usize,
     indptr: &[u32],
     indices: &[u32],
-) -> Result<(usize, usize, bool), SolverErr> {
+) -> Result<(usize, usize, bool), NeutronicsError> {
     let natural: Vec<usize> = (0..nc).collect();
     let (first_nat, env_nat) = envelope_profile(&natural, &natural, indptr, indices);
     let rcm = reverse_cuthill_mckee(nc, indptr, indices);
@@ -503,28 +535,34 @@ pub(crate) fn envelope_estimate(
         }
         macs += i - fi;
     }
-    let admissible = nc > 0 && nc <= ENVELOPE_MAX_CELLS && env <= ENVELOPE_MAX_MEAN_WIDTH * nc;
+    let admissible =
+        nc > 0 && nc <= ENVELOPE_MAX_CELLS && env <= ENVELOPE_MAX_MEAN_WIDTH * nc;
     Ok((env, macs, admissible))
 }
 
 impl BlockEnvelopeCholesky {
+    // functions
     /// Attempts an exact envelope factorization of the (pre-validated, structurally symmetric) SPD
     /// matrix `mat`. Returns `Ok(None)` when the mesh is too large, the envelope too wide, or a
     /// pivot fails the SPD check, so callers can fall back to `IC(0)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] only if an index exceeds `u32` range.
-    pub(crate) fn try_build(mat: &Bsr2x2MatrixF64) -> Result<Option<Self>, SolverErr> {
+    /// Returns [`NeutronicsError`] only if an index exceeds `u32` range.
+    pub(crate) fn try_build(
+        mat: &Bsr2x2MatrixF64,
+    ) -> Result<Option<Self>, NeutronicsError> {
         let nc = u32_to_usize(mat.n_cells);
         if nc == 0 || nc > ENVELOPE_MAX_CELLS {
             return Ok(None);
         }
         let natural: Vec<usize> = (0..nc).collect();
-        let (first_nat, env_nat) = envelope_profile(&natural, &natural, &mat.indptr, &mat.indices);
+        let (first_nat, env_nat) =
+            envelope_profile(&natural, &natural, &mat.indptr, &mat.indices);
         let rcm = reverse_cuthill_mckee(nc, &mat.indptr, &mat.indices);
         // C15: the ordering must be a bijection before any row is gathered through it.
         let rcm_inv = invert_permutation(&rcm)?;
-        let (first_rcm, env_rcm) = envelope_profile(&rcm, &rcm_inv, &mat.indptr, &mat.indices);
+        let (first_rcm, env_rcm) =
+            envelope_profile(&rcm, &rcm_inv, &mat.indptr, &mat.indices);
         let (perm, inv, first, env) = if env_rcm < env_nat {
             (rcm, rcm_inv, first_rcm, env_rcm)
         } else {
@@ -553,7 +591,7 @@ impl BlockEnvelopeCholesky {
             return Ok(None);
         };
         if blocks.len() != row_ptr[nc] || diag_inv.len() != nc {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "envelope factor storage does not match its C16 layout".to_string(),
             ));
         }
@@ -649,6 +687,10 @@ impl BlockEnvelopeCholesky {
         self.backward(&mut y, z);
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -797,9 +839,9 @@ mod tests {
             let (bp, dp) = factor_envelope_parallel(&lay, &row_ptr, threads).unwrap();
             let same = |a: &[[f64; 4]], b: &[[f64; 4]]| {
                 a.len() == b.len()
-                    && a.iter()
-                        .zip(b)
-                        .all(|(x, y)| x.iter().zip(y).all(|(u, v)| u.to_bits() == v.to_bits()))
+                    && a.iter().zip(b).all(|(x, y)| {
+                        x.iter().zip(y).all(|(u, v)| u.to_bits() == v.to_bits())
+                    })
             };
             assert!(same(&bs, &bp) && same(&ds, &dp), "threads={threads}");
         }

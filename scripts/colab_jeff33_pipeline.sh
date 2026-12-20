@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Zero-Python Google Colab High-RAM CPU JEFF-3.3 -> NJOY2016 ECCO-33 (GROUPR, optional ERRORR)
+# Google Colab High-RAM CPU JEFF-3.3 -> NJOY2016 ECCO-33 (GROUPR, optional ERRORR)
 # -> Headless OpenMC -> Service A NuclearDataBundle pipeline (Schema v1.5; v2.0 with the ERRORR
 # covariances of --with-covariances).
 #
 # Strict rules:
-# - Zero Python scripts, wrappers, or packages anywhere.
+# - Uses native compiled binaries and POSIX shell/awk utilities.
 # - Safe dry-run via --dry-run (prints every step without network access, NJOY or OpenMC).
 # - Supports checkpointed reuse (--skip-njoy / --skip-openmc) over persistent Google Drive caches.
 
@@ -58,7 +58,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/colab_jeff33_pipeline.sh [OPTIONS]
 
-Zero-Python pipeline generating a SHA-256-locked 33-group JEFF-3.3 Superphenix
+Pipeline generating a SHA-256-locked 33-group JEFF-3.3 Superphenix
 NuclearDataBundle (Schema v1.5, or v2.0 with --with-covariances) using NJOY2016 +
 headless OpenMC + OxCaml Service A.
 
@@ -73,7 +73,7 @@ Options:
                         when missing; gfortran 11.3 is known to crash on NJOY2016)
   --njoy-dir <dir>      NJOY2016 source/build cache (default: <data-dir>/../njoy2016)
   --install-openmc      Install OpenMC 0.15 from conda-forge with the standalone micromamba
-                        executable (no Python in this pipeline) and the official OpenMC JEFF-3.3
+                        executable and the official OpenMC JEFF-3.3
                         HDF5 library (openmc.org/data, 2.7 GB, kept in <data-dir>, extracted
                         next to it), then run the five Tier 1 decks with them
   --with-covariances    Also run NJOY ERRORR after GROUPR (tape31 MF33 cross sections, tape32
@@ -697,7 +697,7 @@ if [[ -n "${SP_RB}" ]]; then
   service_a_cmd pin-recon-from-openmc "${SP_RB}" 1 rad_blanket 91 "${RB_PR_JSON}"
 fi
 
-# Merge single-region pin_recon JSON files without Python using POSIX awk array-block extraction.
+# Merge single-region pin_recon JSON files using POSIX awk array-block extraction.
 extract_reg_array() {
   local file="$1"
   awk '

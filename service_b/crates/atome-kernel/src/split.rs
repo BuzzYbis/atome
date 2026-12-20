@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified strict lower/upper row splits of diagonal-free sparse patterns (Milestone 7
 //! preparation, C18).
 //!
@@ -14,6 +16,8 @@ use crate::csr::validate_csr;
 #[cfg(creusot)]
 use crate::csr::{csr_indptr_le, csr_valid};
 
+// - functions section                                                                - //
+
 /// Logic predicate: row `r` is split at `mid[r]` into strictly-lower then strictly-upper columns.
 #[logic(open)]
 pub fn row_split_ok(r: Int, indptr: Seq<u32>, indices: Seq<u32>, mid: Seq<u32>) -> bool {
@@ -27,7 +31,12 @@ pub fn row_split_ok(r: Int, indptr: Seq<u32>, indices: Seq<u32>, mid: Seq<u32>) 
 
 /// Logic predicate: valid square `n x n` CSR pattern with every row strictly split at `mid`.
 #[logic(open)]
-pub fn strict_split_valid(n: Int, indptr: Seq<u32>, indices: Seq<u32>, mid: Seq<u32>) -> bool {
+pub fn strict_split_valid(
+    n: Int,
+    indptr: Seq<u32>,
+    indices: Seq<u32>,
+    mid: Seq<u32>,
+) -> bool {
     pearlite! {
         csr_valid(n, n, indptr, indices)
             && mid.len() == n
@@ -45,7 +54,12 @@ pub fn strict_split_valid(n: Int, indptr: Seq<u32>, indices: Seq<u32>, mid: Seq<
     clippy::as_conversions,
     reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
 )]
-pub fn validate_strict_split(n: usize, indptr: &[u32], indices: &[u32], mid: &[u32]) -> bool {
+pub fn validate_strict_split(
+    n: usize,
+    indptr: &[u32],
+    indices: &[u32],
+    mid: &[u32],
+) -> bool {
     if !validate_csr(n, n, indptr, indices) {
         return false;
     }
@@ -93,6 +107,10 @@ pub fn validate_strict_split(n: usize, indptr: &[u32], indices: &[u32], mid: &[u
     }
     true
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, not(creusot)))]
 mod tests {

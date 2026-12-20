@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: MIT
+
 //! Exact exponential-differencing precursor/decay-heat integration, ANSI/ANS-5.1 decay heat,
 //! and stiff 3-stage 5th-order Radau IIA Point Reactor Kinetics (PRK) integrator
 //! (`ATOME-SPEC-01` Sec. 2.5, `ATOME-SPEC-02` Sec. 3.2).
 
-use atome_data::{DecayHeatMetadata, SolverErr};
+use crate::NeutronicsError;
+use atome_data::DecayHeatMetadata;
+
+// - structures section                                                               - //
 
 /// Exponential-differencing weights over `[t_n, t_{n+1}]` for `tau = lambda * dt`
 /// (`ATOME-SPEC-02` Eq. 3.9).
@@ -26,14 +31,23 @@ pub struct ExpDiffWeights {
     pub w1_over_lambda: f64,
 }
 
+// - functions section                                                                - //
+
 /// Computes exact cancellation-free exponential-differencing weights for decay constant
 /// `lambda_s_inv` `[s^-1]` and step size `dt_s` `[s]` (`ATOME-SPEC-02` Eq. 3.9).
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if `lambda_s_inv <= 0` or `dt_s <= 0` or non-finite.
-pub fn exp_diff_weights(lambda_s_inv: f64, dt_s: f64) -> Result<ExpDiffWeights, SolverErr> {
-    if !lambda_s_inv.is_finite() || lambda_s_inv <= 0.0 || !dt_s.is_finite() || dt_s <= 0.0 {
-        return Err(SolverErr::InvalidInput(format!(
+/// Returns [`NeutronicsError::InvalidInput`] if `lambda_s_inv <= 0` or `dt_s <= 0` or non-finite.
+pub fn exp_diff_weights(
+    lambda_s_inv: f64,
+    dt_s: f64,
+) -> Result<ExpDiffWeights, NeutronicsError> {
+    if !lambda_s_inv.is_finite()
+        || lambda_s_inv <= 0.0
+        || !dt_s.is_finite()
+        || dt_s <= 0.0
+    {
+        return Err(NeutronicsError::InvalidInput(format!(
             "invalid exp_diff_weights inputs (lambda={lambda_s_inv}, dt={dt_s})"
         )));
     }
@@ -47,7 +61,8 @@ pub fn exp_diff_weights(lambda_s_inv: f64, dt_s: f64) -> Result<ExpDiffWeights, 
             - tau
                 * (1.0 / 6.0
                     - tau
-                        * (1.0 / 24.0 - tau * (1.0 / 120.0 - tau * (1.0 / 720.0 - tau / 5040.0))));
+                        * (1.0 / 24.0
+                            - tau * (1.0 / 120.0 - tau * (1.0 / 720.0 - tau / 5040.0))));
         // f(tau) = (1 - e^{-tau}) / tau = 1 - tau * q1(tau)
         let f = 1.0 - tau * q1;
         let q0 = (f - exp_neg_tau) / tau.max(1.0e-300);
@@ -55,7 +70,9 @@ pub fn exp_diff_weights(lambda_s_inv: f64, dt_s: f64) -> Result<ExpDiffWeights, 
         let q0_series = if tau < 1.0e-2 {
             0.5 - tau
                 * (1.0 / 3.0
-                    - tau * (1.0 / 8.0 - tau * (1.0 / 30.0 - tau * (1.0 / 144.0 - tau / 840.0))))
+                    - tau
+                        * (1.0 / 8.0
+                            - tau * (1.0 / 30.0 - tau * (1.0 / 144.0 - tau / 840.0))))
         } else {
             q0
         };
@@ -86,6 +103,8 @@ pub fn exp_diff_weights(lambda_s_inv: f64, dt_s: f64) -> Result<ExpDiffWeights, 
     })
 }
 
+// - enumerations section                                                             - //
+
 /// Prior irradiation history used to initialize 23-group ANSI/ANS-5.1 decay heat at `t = 0`
 /// (`ATOME-SPEC-01` Sec. 2.5 & Eq. 2.15).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,19 +117,21 @@ pub enum IrradiationHistory {
     Equilibrium,
 }
 
+// - functions section                                                                - //
+
 /// Initializes cell-wise delayed neutron precursor concentrations `C_i` `[atoms/cm^3]`
 /// and equilibrium delayed production rate `S_{d,i} = beta_i / k_0 * sum_g nuSigma_f phi_0`
 /// at `t = 0` (`flat [n_cells * I]`).
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if dimensions mismatch, `k0 <= 0`, or decay constants are non-positive.
+/// Returns [`NeutronicsError::InvalidInput`] if dimensions mismatch, `k0 <= 0`, or decay constants are non-positive.
 pub fn init_delayed_precursors(
     n_cells: usize,
     k0: f64,
     beta_i: &[f64],
     delayed_lambda_s_inv: &[f64],
     fiss_source_rate: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>), SolverErr> {
+) -> Result<(Vec<f64>, Vec<f64>), NeutronicsError> {
     let i_del = delayed_lambda_s_inv.len();
     if i_del == 0
         || !k0.is_finite()
@@ -121,7 +142,7 @@ pub fn init_delayed_precursors(
             .iter()
             .any(|&lam| !lam.is_finite() || lam <= 0.0)
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid delayed precursor initialization inputs".to_string(),
         ));
     }
@@ -144,7 +165,7 @@ pub fn init_delayed_precursors(
 /// using linear variation `S_{d,i}(t)` and returns `(c_next, s_next)`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on length mismatch or invalid `k0` / `dt_s`.
+/// Returns [`NeutronicsError::InvalidInput`] on length mismatch or invalid `k0` / `dt_s`.
 pub fn advance_delayed_precursors(
     n_cells: usize,
     k0: f64,
@@ -153,7 +174,7 @@ pub fn advance_delayed_precursors(
     fiss_source_next: &[f64],
     prev_cs: (&[f64], &[f64]),
     dt_s: f64,
-) -> Result<(Vec<f64>, Vec<f64>), SolverErr> {
+) -> Result<(Vec<f64>, Vec<f64>), NeutronicsError> {
     let (c_prev, s_prev) = prev_cs;
     let i_del = delayed_lambda_s_inv.len();
     if c_prev.len() != n_cells * i_del
@@ -163,7 +184,7 @@ pub fn advance_delayed_precursors(
         || !k0.is_finite()
         || k0 <= 0.0
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid advance_delayed_precursors inputs".to_string(),
         ));
     }
@@ -180,8 +201,9 @@ pub fn advance_delayed_precursors(
         for (fam, w) in weights.iter().enumerate() {
             let s0 = s_prev[base + fam];
             let s1 = beta_i[base + fam] * s_fiss_1;
-            let c1 =
-                w.exp_neg_tau * c_prev[base + fam] + w.w0_over_lambda * s0 + w.w1_over_lambda * s1;
+            let c1 = w.exp_neg_tau * c_prev[base + fam]
+                + w.w0_over_lambda * s0
+                + w.w1_over_lambda * s1;
             s_next.push(s1);
             c_next.push(c1);
         }
@@ -193,22 +215,22 @@ pub fn advance_delayed_precursors(
 /// from initial cell decay power `q_decay_0` `[W/cm^3]` (`sum_g kappa_decay * Sigma_f * phi_0`).
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if `meta` is empty or `t_irr < 0` in `FiniteSeconds`.
+/// Returns [`NeutronicsError::InvalidInput`] if `meta` is empty or `t_irr < 0` in `FiniteSeconds`.
 pub fn init_decay_heat_precursors(
     meta: &DecayHeatMetadata,
     q_decay_0_w_cm3: &[f64],
     history: IrradiationHistory,
-) -> Result<Vec<f64>, SolverErr> {
+) -> Result<Vec<f64>, NeutronicsError> {
     let n_groups_dh = meta.alpha_h.len();
     if n_groups_dh == 0 || meta.lambda_h_s_inv.len() != n_groups_dh {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid DecayHeatMetadata dimensions".to_string(),
         ));
     }
     if let IrradiationHistory::FiniteSeconds(t_irr) = history
         && (!t_irr.is_finite() || t_irr < 0.0)
     {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(NeutronicsError::InvalidInput(format!(
             "irradiation time T_irr={t_irr} must be finite and >= 0"
         )));
     }
@@ -219,7 +241,8 @@ pub fn init_decay_heat_precursors(
         IrradiationHistory::Equilibrium => {
             for (c, &qd) in q_decay_0_w_cm3.iter().enumerate() {
                 for j in 0..n_groups_dh {
-                    h_init[c * n_groups_dh + j] = (meta.alpha_h[j] / meta.lambda_h_s_inv[j]) * qd;
+                    h_init[c * n_groups_dh + j] =
+                        (meta.alpha_h[j] / meta.lambda_h_s_inv[j]) * qd;
                 }
             }
         }
@@ -245,14 +268,14 @@ pub fn init_decay_heat_precursors(
 /// Returns `(h_next, decay_power_w_cm3)` where `decay_power_w_cm3[c] = sum_j lambda_j H_j^{n+1}`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on dimension mismatch or invalid `dt_s`.
+/// Returns [`NeutronicsError::InvalidInput`] on dimension mismatch or invalid `dt_s`.
 pub fn advance_decay_heat_precursors(
     meta: &DecayHeatMetadata,
     h_prev: &[f64],
     q_decay_prev_w_cm3: &[f64],
     q_decay_next_w_cm3: &[f64],
     dt_s: f64,
-) -> Result<(Vec<f64>, Vec<f64>), SolverErr> {
+) -> Result<(Vec<f64>, Vec<f64>), NeutronicsError> {
     let n_dh = meta.alpha_h.len();
     let nc = q_decay_prev_w_cm3.len();
     if n_dh == 0
@@ -260,7 +283,7 @@ pub fn advance_decay_heat_precursors(
         || q_decay_next_w_cm3.len() != nc
         || h_prev.len() != nc * n_dh
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid advance_decay_heat_precursors dimensions".to_string(),
         ));
     }
@@ -280,8 +303,8 @@ pub fn advance_decay_heat_precursors(
             let alpha_j = meta.alpha_h[j];
             let lam_j = meta.lambda_h_s_inv[j];
             // Increment form avoids subtraction loss on ultra-slow actinide/FP tail groups.
-            let delta =
-                alpha_j * (w.w0_over_lambda * q0 + w.w1_over_lambda * q1) - w.one_minus_exp * hp;
+            let delta = alpha_j * (w.w0_over_lambda * q0 + w.w1_over_lambda * q1)
+                - w.one_minus_exp * hp;
             let hn = hp + delta;
             h_next.push(hn);
             cell_sum += lam_j * hn;
@@ -294,14 +317,14 @@ pub fn advance_decay_heat_precursors(
 /// Evaluates `sum_j lambda_j * H_j` `[W/cm^3]` per cell from decay-heat precursors `h`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if `meta` is empty or `h.len()` is not divisible by `J`.
+/// Returns [`NeutronicsError::InvalidInput`] if `meta` is empty or `h.len()` is not divisible by `J`.
 pub fn decay_heat_power_from_precursors(
     meta: &DecayHeatMetadata,
     h: &[f64],
-) -> Result<Vec<f64>, SolverErr> {
+) -> Result<Vec<f64>, NeutronicsError> {
     let n_dh = meta.alpha_h.len();
     if n_dh == 0 || meta.lambda_h_s_inv.len() != n_dh || !h.len().is_multiple_of(n_dh) {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid decay_heat_power_from_precursors dimensions".to_string(),
         ));
     }
@@ -319,6 +342,8 @@ pub fn decay_heat_power_from_precursors(
     }
     Ok(out)
 }
+
+// - structures section                                                               - //
 
 /// Reduced Point Reactor Kinetics (PRK) state `(p(t), zeta_1(t)..zeta_I(t))`
 /// (`ATOME-SPEC-02` Eqs. 3.4--3.6).
@@ -346,6 +371,7 @@ pub struct PrkParams {
 }
 
 impl PrkParams {
+    // functions
     #[cfg(test)]
     fn lerp(&self, other: &Self, theta: f64) -> Self {
         let one_m = 1.0 - theta;
@@ -364,6 +390,8 @@ impl PrkParams {
         }
     }
 }
+
+// - constants section                                                                - //
 
 /// `sqrt(6)` rounded to nearest `f64` (checked against `6.0_f64.sqrt()` in the unit tests).
 const SQRT6: f64 = 2.449_489_742_783_178;
@@ -386,7 +414,11 @@ const RADAU_A: [[f64; 3]; 3] = [
     [(16.0 - SQRT6) / 36.0, (16.0 + SQRT6) / 36.0, 1.0 / 9.0],
 ];
 
+// - types section                                                                    - //
+
 type Mat3 = [[f64; 3]; 3];
+
+// - functions section                                                                - //
 
 /// Solves the 3x3 system `m x = b` by Gaussian elimination with partial pivoting.
 ///
@@ -428,9 +460,12 @@ fn solve3(mut m: Mat3, mut b: [f64; 3]) -> Option<[f64; 3]> {
     Some(b)
 }
 
-fn singular_radau() -> SolverErr {
-    SolverErr::NonConverged("singular Radau IIA PRK linear system".to_string())
+/// Constructs the error returned when a `3x3` Radau IIA elimination pivot is singular.
+fn singular_radau() -> NeutronicsError {
+    NeutronicsError::NonConverged("singular Radau IIA PRK linear system".to_string())
 }
+
+// - structures section                                                               - //
 
 /// Per-family Radau IIA elimination data for a fixed micro-step `h` and decay constant
 /// `lambda_i`: `minv = (I_3 + h lambda_i A)^{-1}` and `k = h minv A`.
@@ -440,8 +475,10 @@ struct RadauFamily {
     k: Mat3,
 }
 
+// - functions section                                                                - //
+
 /// Builds the per-family Radau IIA elimination data, which depends only on `(h, lambda_i)`.
-fn radau_families(lambdas: &[f64], h: f64) -> Result<Vec<RadauFamily>, SolverErr> {
+fn radau_families(lambdas: &[f64], h: f64) -> Result<Vec<RadauFamily>, NeutronicsError> {
     lambdas
         .iter()
         .map(|&lam| {
@@ -482,14 +519,14 @@ fn radau_stage_coeffs(
     p1: &PrkParams,
     theta: [f64; 3],
     d: &mut [[f64; 3]],
-) -> Result<([f64; 3], [f64; 3]), SolverErr> {
+) -> Result<([f64; 3], [f64; 3]), NeutronicsError> {
     let mut alpha = [0.0_f64; 3];
     let mut q = [0.0_f64; 3];
     for (r, &th) in theta.iter().enumerate() {
         let one_m = 1.0 - th;
         let lam_gen = one_m * p0.lambda_gen_s + th * p1.lambda_gen_s;
         if !lam_gen.is_finite() || lam_gen <= 0.0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "PRK Lambda(t) must be positive and finite".to_string(),
             ));
         }
@@ -514,6 +551,7 @@ fn radau_stage_rhs(h: f64, f: [f64; 3]) -> [f64; 3] {
     out
 }
 
+/// Computes the `3`-element matrix-vector product `m * v`.
 fn mat3_vec(m: &Mat3, v: &[f64; 3]) -> [f64; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
@@ -543,7 +581,7 @@ fn radau_step_eliminated(
     lambdas: &[f64],
     fam: &[RadauFamily],
     h: f64,
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     let p0 = *p;
     let s_lz: f64 = lambdas.iter().zip(zeta.iter()).map(|(&l, &z)| l * z).sum();
     let r_p = radau_stage_rhs(
@@ -576,7 +614,9 @@ fn radau_step_eliminated(
     let mut s_mat = [[0.0_f64; 3]; 3];
     for (s, row) in s_mat.iter_mut().enumerate() {
         for (r, sv) in row.iter_mut().enumerate() {
-            let aw = RADAU_A[s][0] * w[0][r] + RADAU_A[s][1] * w[1][r] + RADAU_A[s][2] * w[2][r];
+            let aw = RADAU_A[s][0] * w[0][r]
+                + RADAU_A[s][1] * w[1][r]
+                + RADAU_A[s][2] * w[2][r];
             *sv = if r == s { 1.0 } else { 0.0 } - h * (RADAU_A[s][r] * alpha[r] + aw);
         }
     }
@@ -591,13 +631,14 @@ fn radau_step_eliminated(
     Ok(())
 }
 
+/// Validates precursor-family lengths and strict positivity/finiteness of micro-step `h` `[s]`.
 fn check_prk_dims(
     y: &PrkState,
     p_start: &PrkParams,
     p_end: &PrkParams,
     lambdas: &[f64],
     h: f64,
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     let i_del = lambdas.len();
     if y.zeta.len() != i_del
         || p_start.beta_eff_i.len() != i_del
@@ -605,29 +646,30 @@ fn check_prk_dims(
         || !h.is_finite()
         || h <= 0.0
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid radau_iia_prk_step dimensions or step".to_string(),
         ));
     }
     Ok(())
 }
 
-/// Performs one micro-step `h` using the $L$-stable 3-stage 5th-order Radau IIA method
+/// Performs one micro-step `h` `[s]` using the L-stable 3-stage 5th-order Radau IIA method
 /// (`ATOME-SPEC-02` Sec. 3.2).
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid inputs or if the implicit Radau stage matrix is singular.
+/// Returns [`NeutronicsError`] on invalid inputs or if the implicit Radau stage matrix is singular.
 pub fn radau_iia_prk_step(
     y: &PrkState,
     p_start: &PrkParams,
     p_end: &PrkParams,
     lambdas: &[f64],
     h: f64,
-) -> Result<PrkState, SolverErr> {
+) -> Result<PrkState, NeutronicsError> {
     check_prk_dims(y, p_start, p_end, lambdas, h)?;
     let fam = radau_families(lambdas, h)?;
     let mut d = vec![[0.0_f64; 3]; lambdas.len()];
-    let (alpha, q) = radau_stage_coeffs(p_start, p_end, [RADAU_C[0], RADAU_C[1], 1.0], &mut d)?;
+    let (alpha, q) =
+        radau_stage_coeffs(p_start, p_end, [RADAU_C[0], RADAU_C[1], 1.0], &mut d)?;
     let mut out = y.clone();
     radau_step_eliminated(&mut out.p, &mut out.zeta, &alpha, &q, &d, lambdas, &fam, h)?;
     Ok(out)
@@ -641,7 +683,7 @@ pub fn radau_iia_prk_step(
 /// call; the micro-step loop performs no heap allocation.
 ///
 /// # Errors
-/// Returns [`SolverErr`] if `n_micro == 0`, `dt_macro <= 0`, or Radau IIA encounters invalid state.
+/// Returns [`NeutronicsError`] if `n_micro == 0`, `dt_macro <= 0`, or Radau IIA encounters invalid state.
 pub fn integrate_prk_radau_iia(
     y0: &PrkState,
     p0: &PrkParams,
@@ -649,9 +691,9 @@ pub fn integrate_prk_radau_iia(
     lambdas: &[f64],
     dt_macro: f64,
     n_micro: usize,
-) -> Result<PrkState, SolverErr> {
+) -> Result<PrkState, NeutronicsError> {
     if n_micro == 0 || !dt_macro.is_finite() || dt_macro <= 0.0 {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "integrate_prk_radau_iia requires n_micro >= 1 and dt_macro > 0".to_string(),
         ));
     }
@@ -673,6 +715,10 @@ pub fn integrate_prk_radau_iia(
     }
     Ok(y)
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod radau_tests {

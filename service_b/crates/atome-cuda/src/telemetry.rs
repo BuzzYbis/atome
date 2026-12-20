@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: MIT
+
 //! GPU VRAM, driver/CUDA provenance, GDDR7 bandwidth, NVML energy, and oracle parity
 //! instrumentation populating the 18-column `run_meta.csv` contract (`M8b`/`M10` Feat 4).
 
 use atome_viz::telemetry::RunMetadataRow;
+
+// - structures section                                                               - //
 
 /// Populated GPU hardware & parity telemetry attached to `RunMetadataRow`.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,8 +38,13 @@ pub struct GpuTelemetrySample {
     pub pcie_bw_gbps: f64,
 }
 
+// - functions section                                                                - //
+
 /// Applies captured [`GpuTelemetrySample`] fields onto an existing 20-column [`RunMetadataRow`].
-pub fn apply_gpu_telemetry_to_metadata(row: &mut RunMetadataRow, sample: &GpuTelemetrySample) {
+pub fn apply_gpu_telemetry_to_metadata(
+    row: &mut RunMetadataRow,
+    sample: &GpuTelemetrySample,
+) {
     row.gpu_model.clone_from(&sample.gpu_model);
     row.compute_backend.clone_from(&sample.compute_backend);
     row.gpu_arch = Some(sample.gpu_arch.clone());
@@ -54,7 +63,9 @@ pub fn apply_gpu_telemetry_to_metadata(row: &mut RunMetadataRow, sample: &GpuTel
 /// Samples NVIDIA GPU driver version and board power `[W]` via `nvidia-smi` when available.
 #[cfg(feature = "cuda")]
 #[must_use]
-pub fn query_nvidia_smi_driver_and_power(ordinal: usize) -> (Option<String>, Option<f64>) {
+pub fn query_nvidia_smi_driver_and_power(
+    ordinal: usize,
+) -> (Option<String>, Option<f64>) {
     let idx_str = ordinal.to_string();
     let Ok(out) = std::process::Command::new("nvidia-smi")
         .args([
@@ -83,6 +94,8 @@ pub fn query_nvidia_smi_driver_and_power(ordinal: usize) -> (Option<String>, Opt
     (drv, pwr)
 }
 
+// - structures section                                                               - //
+
 /// Live GPU memory high-water mark, NVML power integration, and bandwidth tracker (`--features cuda`).
 #[cfg(feature = "cuda")]
 pub struct GpuTelemetryTracker<'a> {
@@ -97,6 +110,7 @@ pub struct GpuTelemetryTracker<'a> {
 
 #[cfg(feature = "cuda")]
 impl<'a> GpuTelemetryTracker<'a> {
+    // constructors
     /// Starts tracking GPU VRAM allocation and power consumption from `rt`.
     #[must_use]
     pub fn start(rt: &'a crate::context::CudaRuntime) -> Self {
@@ -114,6 +128,7 @@ impl<'a> GpuTelemetryTracker<'a> {
         tracker
     }
 
+    // functions
     /// Records the current allocated device memory high-water mark and adds `PCIe` transferred bytes.
     pub fn record_bytes_and_vram(&mut self, bytes_moved: usize) {
         self.total_bytes_moved = self.total_bytes_moved.saturating_add(bytes_moved);
@@ -123,7 +138,8 @@ impl<'a> GpuTelemetryTracker<'a> {
     /// Accumulates on-device kernel memory traffic `[bytes]` and elapsed kernel time `[ns]`.
     pub fn record_kernel_traffic(&mut self, device_bytes: usize, kernel_ns: u64) {
         if device_bytes > 0 && kernel_ns > 0 {
-            self.kernel_device_bytes = self.kernel_device_bytes.saturating_add(device_bytes);
+            self.kernel_device_bytes =
+                self.kernel_device_bytes.saturating_add(device_bytes);
             self.kernel_ns = self.kernel_ns.saturating_add(kernel_ns);
         }
         self.sample_vram();
@@ -160,10 +176,12 @@ impl<'a> GpuTelemetryTracker<'a> {
             atome_kernel::cast::usize_to_f64(self.total_bytes_moved) / (1024.0 * 1024.0);
         let pcie_bw_gbps =
             atome_kernel::cast::usize_to_f64(self.total_bytes_moved) / (secs * 1.0e9);
-        let kernel_mem_bw_gbps = (self.kernel_device_bytes > 0 && self.kernel_ns > 0).then(|| {
-            atome_kernel::cast::usize_to_f64(self.kernel_device_bytes)
-                / (atome_kernel::cast::u64_to_f64(self.kernel_ns))
-        });
+        // `bytes / ns` equals `GB/s` directly (10^9 B/s).
+        let kernel_mem_bw_gbps = (self.kernel_device_bytes > 0 && self.kernel_ns > 0)
+            .then(|| {
+                atome_kernel::cast::usize_to_f64(self.kernel_device_bytes)
+                    / (atome_kernel::cast::u64_to_f64(self.kernel_ns))
+            });
         GpuTelemetrySample {
             gpu_model: self.rt.info.name.clone(),
             compute_backend: "CUDA (cudarc + cuSPARSE + NVRTC)".to_owned(),

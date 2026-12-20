@@ -1,32 +1,51 @@
+// SPDX-License-Identifier: MIT
+
 //! Unified polyhedral cell-face mesh and thermal expansion (`RZ`, `Hex2D`, `HexZ`).
+//!
+//! Defines the [`GeometryEngine`] contract shared by `RzMesh`, `Hex2dMesh`, `HexZMesh`,
+//! `PinCutoutHex2dMesh`, and `PinCutoutHexZMesh`. Every mesh enforces finite positive cell
+//! metrics, unique undirected interior face pairs, and Creusot-proved `C4` graph/CSR
+//! invariants (`validate_mesh_graph`, `validate_cell_face_refs`), with idempotent
+//! cold-reference thermal expansion verified by `verify_expansion_topology_preserved`.
 
 use std::collections::HashSet;
 
-use atome_data::{SolverErr, VtkGeometryData};
+use atome_data::VtkGeometryData;
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::graph::{
     BOUNDARY_NEIGHBOR, validate_cell_face_refs, validate_mesh_graph,
     verify_expansion_topology_preserved,
 };
 
+pub mod error;
 pub mod hex;
 pub mod pin_cutout;
 pub mod rz;
+pub use error::{MeshError, Result as MeshResult};
 
 pub use hex::{
     AxialCoord, AxialZoneKind, Hex2dMesh, HexSubdivision, HexZMesh, SpxRegionIndices,
-    build_core_regions_3d, build_superphenix_axial_z_edges, hex_ring_coords, hex_sector120_coords,
+    build_core_regions_3d, build_superphenix_axial_z_edges, hex_ring_coords,
+    hex_sector120_coords,
 };
 pub use pin_cutout::{
     CutoutCellRole, CutoutClusterPreset, CutoutKind, CutoutSaInfo, CutoutZoneRegionIds,
-    PinCutoutHex2dMesh, PinCutoutHexZMesh, build_cutout_regions_3d, build_spx_cutout_cluster,
+    PinCutoutHex2dMesh, PinCutoutHexZMesh, build_cutout_regions_3d,
+    build_spx_cutout_cluster,
 };
 pub use rz::RzMesh;
+
+// - constants section                                                                - //
 
 /// Human-readable crate identifier returned by CLI diagnostics.
 pub const CRATE_NAME: &str = "atome-mesh";
 
+// - types section                                                                    - //
+
+/// Tuple `(volumes, centroids, faces)` returned by internal mesh geometry builders.
 pub(crate) type BuiltMeshGeom = (Vec<f64>, Vec<[f64; 3]>, Vec<FaceDescriptor>);
+
+// - enumerations section                                                             - //
 
 /// Neutronic boundary condition assigned to exterior mesh faces.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +72,8 @@ pub enum FaceKind {
     Boundary(BoundaryCond),
 }
 
+// - structures section                                                               - //
+
 /// Oriented mesh face metric and adjacency descriptor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceDescriptor {
@@ -68,8 +89,11 @@ pub struct FaceDescriptor {
     pub center_cm: [f64; 3],
 }
 
+// - traits section                                                                   - //
+
 /// Unified finite-volume geometry contract (`RZ`, `Hex2D`, `HexZ`) for transport & depletion.
 pub trait GeometryEngine: Send + Sync {
+    // required functions
     /// Total number of finite-volume control cells.
     fn num_cells(&self) -> usize;
     /// Cell volumes (`[cm^3]` in 3D, `[cm^2]` in 2D) of length `num_cells()`.
@@ -92,32 +116,36 @@ pub trait GeometryEngine: Send + Sync {
     /// Idempotent update relative to immutable cold reference geometry.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` on non-physical strains (`<= -1`) or broken topology.
-    fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), SolverErr>;
+    /// Returns `MeshError::InvalidGeometry` on non-physical strains (`<= -1`) or broken topology.
+    fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), MeshError>;
     /// Exports pure VTK unstructured geometry ready for `atome-viz`.
     fn export_vtk_geometry(&self) -> VtkGeometryData;
 
     /// Verifies cell-face graph invariants via Creusot-proved `atome_kernel::graph::validate_mesh_graph`.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if any metric, index bound, or Creusot `C4` graph check fails.
-    fn validate_topology(&self) -> Result<(), SolverErr> {
+    /// Returns `MeshError::InvalidGeometry` if any metric, index bound, or Creusot `C4` graph check fails.
+    fn validate_topology(&self) -> Result<(), MeshError> {
         let n_cells = self.num_cells();
+        // `u32::MAX` is reserved as `BOUNDARY_NEIGHBOR` sentinel in the C4 face graph.
         if n_cells >= u32_to_usize(u32::MAX) {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "mesh n_cells exceeds u32::MAX - 1".to_string(),
             ));
         }
         let volumes = self.cell_volumes();
         let centroids = self.cell_centroids();
         let regions = self.cell_regions();
-        if volumes.len() != n_cells || centroids.len() != n_cells || regions.len() != n_cells {
-            return Err(SolverErr::InvalidInput(
+        if volumes.len() != n_cells
+            || centroids.len() != n_cells
+            || regions.len() != n_cells
+        {
+            return Err(MeshError::InvalidGeometry(
                 "mesh cell array lengths mismatch num_cells".to_string(),
             ));
         }
         if volumes.iter().any(|&v| !v.is_finite() || v <= 0.0) {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "mesh contains non-finite or non-positive cell volume".to_string(),
             ));
         }
@@ -125,7 +153,7 @@ pub trait GeometryEngine: Send + Sync {
             .iter()
             .any(|c| c.iter().any(|&coord| !coord.is_finite()))
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "mesh contains non-finite cell centroid".to_string(),
             ));
         }
@@ -142,53 +170,51 @@ pub trait GeometryEngine: Send + Sync {
                 || f.d_owner_cm <= 0.0
                 || f.center_cm.iter().any(|&c| !c.is_finite())
             {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(MeshError::InvalidGeometry(format!(
                     "face {f_idx} has invalid geometry metrics"
                 )));
             }
             if f.owner >= n_cells {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(MeshError::InvalidGeometry(format!(
                     "face {f_idx} owner {} >= n_cells ({n_cells})",
                     f.owner
                 )));
             }
-            cell_face_lists[f.owner].push(
-                u32::try_from(f_idx)
-                    .map_err(|_| SolverErr::InvalidInput("face index exceeds u32".to_string()))?,
-            );
+            cell_face_lists[f.owner].push(u32::try_from(f_idx).map_err(|_| {
+                MeshError::InvalidGeometry("face index exceeds u32".to_string())
+            })?);
             if let FaceKind::Interior {
                 neighbor,
                 d_neighbor_cm,
             } = &f.kind
             {
                 if !d_neighbor_cm.is_finite() || *d_neighbor_cm <= 0.0 {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(MeshError::InvalidGeometry(format!(
                         "interior face {f_idx} has invalid d_neighbor_cm={d_neighbor_cm}"
                     )));
                 }
                 if *neighbor >= n_cells {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(MeshError::InvalidGeometry(format!(
                         "face {f_idx} neighbor {neighbor} >= n_cells ({n_cells})"
                     )));
                 }
                 let o = owners[f_idx];
                 let nb = neighbors[f_idx];
+                // Canonical undirected key rejects duplicate interior faces in either orientation.
                 let pair = if o < nb { (o, nb) } else { (nb, o) };
                 if !seen_interior_pairs.insert(pair) {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(MeshError::InvalidGeometry(format!(
                         "duplicate interior face between cells {} and {}",
                         pair.0, pair.1
                     )));
                 }
-                cell_face_lists[*neighbor].push(
-                    u32::try_from(f_idx).map_err(|_| {
-                        SolverErr::InvalidInput("face index exceeds u32".to_string())
-                    })?,
-                );
+                cell_face_lists[*neighbor].push(u32::try_from(f_idx).map_err(|_| {
+                    MeshError::InvalidGeometry("face index exceeds u32".to_string())
+                })?);
             }
         }
         if !validate_mesh_graph(n_cells, &owners, &neighbors) {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "mesh face graph failed Creusot C4 topology check".to_string(),
             ));
         }
@@ -198,12 +224,18 @@ pub trait GeometryEngine: Send + Sync {
         cell_face_indptr.push(0_u32);
         for flist in cell_face_lists {
             cell_face_ids.extend_from_slice(&flist);
-            let end_u32 = u32::try_from(cell_face_ids.len())
-                .map_err(|_| SolverErr::InvalidInput("cell_face_ids exceeds u32".to_string()))?;
+            let end_u32 = u32::try_from(cell_face_ids.len()).map_err(|_| {
+                MeshError::InvalidGeometry("cell_face_ids exceeds u32".to_string())
+            })?;
             cell_face_indptr.push(end_u32);
         }
-        if !validate_cell_face_refs(n_cells, faces.len(), &cell_face_indptr, &cell_face_ids) {
-            return Err(SolverErr::InvalidInput(
+        if !validate_cell_face_refs(
+            n_cells,
+            faces.len(),
+            &cell_face_indptr,
+            &cell_face_ids,
+        ) {
+            return Err(MeshError::InvalidGeometry(
                 "mesh cell-face CSR failed Creusot C4 check".to_string(),
             ));
         }
@@ -211,15 +243,19 @@ pub trait GeometryEngine: Send + Sync {
     }
 }
 
+// - functions section                                                                - //
+
+/// Packs face descriptors into parallel `u32` `(owners, neighbors)` arrays for Creusot `C4`
+/// checks, encoding exterior boundary faces with `BOUNDARY_NEIGHBOR`.
 pub(crate) fn extract_face_graph(
     faces: &[FaceDescriptor],
-) -> Result<(Vec<u32>, Vec<u32>), SolverErr> {
+) -> Result<(Vec<u32>, Vec<u32>), MeshError> {
     let mut owners = Vec::with_capacity(faces.len());
     let mut neighbors = Vec::with_capacity(faces.len());
     let max_cell = u32_to_usize(u32::MAX);
     for f in faces {
         if f.owner >= max_cell {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "face owner exceeds u32::MAX - 1".to_string(),
             ));
         }
@@ -227,7 +263,7 @@ pub(crate) fn extract_face_graph(
         match &f.kind {
             FaceKind::Interior { neighbor, .. } => {
                 if *neighbor >= max_cell {
-                    return Err(SolverErr::InvalidInput(
+                    return Err(MeshError::InvalidGeometry(
                         "face neighbor exceeds u32::MAX - 1".to_string(),
                     ));
                 }
@@ -239,11 +275,13 @@ pub(crate) fn extract_face_graph(
     Ok((owners, neighbors))
 }
 
+/// Verifies that thermal expansion preserved face count, owner IDs, and neighbor IDs
+/// via Creusot-proved `C4` `verify_expansion_topology_preserved`.
 pub(crate) fn check_expansion_preserved(
     n_cells: usize,
     faces_before: &[FaceDescriptor],
     faces_after: &[FaceDescriptor],
-) -> Result<(), SolverErr> {
+) -> Result<(), MeshError> {
     let (owners_before, neighbors_before) = extract_face_graph(faces_before)?;
     let (owners_after, neighbors_after) = extract_face_graph(faces_after)?;
     if !verify_expansion_topology_preserved(
@@ -253,7 +291,7 @@ pub(crate) fn check_expansion_preserved(
         &owners_after,
         &neighbors_after,
     ) {
-        return Err(SolverErr::InvalidInput(
+        return Err(MeshError::InvalidGeometry(
             "apply_expansion violated Creusot C4 topology preservation".to_string(),
         ));
     }
@@ -265,6 +303,10 @@ pub(crate) fn check_expansion_preserved(
 pub fn smoke_link() -> u32 {
     atome_kernel::smoke_checked_add(1, 0)
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -392,8 +434,12 @@ mod tests {
             let vtk3 = hz.export_vtk_geometry();
             assert_eq!(vtk3.cell_types.len(), hz.num_cells());
             match sub {
-                HexSubdivision::Hex1 => assert!(vtk3.cell_types.iter().all(|&t| t == 16)),
-                HexSubdivision::Tri(_) => assert!(vtk3.cell_types.iter().all(|&t| t == 13)),
+                HexSubdivision::Hex1 => {
+                    assert!(vtk3.cell_types.iter().all(|&t| t == 16));
+                }
+                HexSubdivision::Tri(_) => {
+                    assert!(vtk3.cell_types.iter().all(|&t| t == 13));
+                }
             }
         }
     }

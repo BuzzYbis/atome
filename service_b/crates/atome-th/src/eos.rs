@@ -1,25 +1,23 @@
+// SPDX-License-Identifier: MIT
+
 //! Liquid sodium equation of state (`Fink & Leibowitz, ANL/RE-95/2`) built directly
 //! on Creusot-verified `atome_kernel::closures` without duplicating correlation constants.
+//!
+//! Single-phase `h(T)`/`T(h)` and `c_p(T)` are valid over `[371.0, 1644.0] K` with reference
+//! `h(T_m) = 0`; vapor saturation `T_sat(p)` spans `[371.0, 2503.7] K`. Both inverse maps
+//! use bracketed Newton–Raphson with a midpoint bisection fallback for guaranteed convergence.
 
 use std::sync::OnceLock;
 
-use atome_data::{JPerKg, Kelvin, Pascal, SolverErr};
+use crate::ThError;
+use atome_data::{JPerKg, Kelvin, Pascal};
 use atome_kernel::closures::{
     na_cp_f64, na_cp_in_domain_f64, na_k_f64, na_mu_f64, na_psat_mpa_f64, na_rho_f64,
 };
 
 use crate::CoolantEos;
 
-static PSAT_MPA_BOUNDS: OnceLock<(f64, f64)> = OnceLock::new();
-
-fn psat_mpa_bounds() -> Result<(f64, f64), SolverErr> {
-    if let Some(&bounds) = PSAT_MPA_BOUNDS.get() {
-        return Ok(bounds);
-    }
-    let bounds = (na_psat_mpa_f64(NA_T_MELT_K)?, na_psat_mpa_f64(NA_T_CRIT_K)?);
-    let _ = PSAT_MPA_BOUNDS.set(bounds);
-    Ok(bounds)
-}
+// - constants section                                                                - //
 
 /// Liquid sodium melting point reference temperature `[K]` (`h(T_m) = 0`).
 pub const NA_T_MELT_K: f64 = 371.0;
@@ -32,43 +30,37 @@ pub const NA_MOLAR_MASS_KG_MOL: f64 = 22.989_769_28e-3;
 /// Avogadro constant `[mol^-1]` (exact 2019 SI).
 pub const AVOGADRO_MOL_INV: f64 = 6.022_140_76e23;
 
-// Mirror the exact ANL/RE-95/2 coefficients already locked in `atome_kernel::closures` for the
-// analytical enthalpy antiderivative H(T) = int c_p(T) dT and vapor pressure Newton derivative.
+// Exact `ANL/RE-95/2` coefficients matching `atome_kernel::closures` for the
+// analytical enthalpy antiderivative `H(T) = int c_p(T) dT` and `p_sat` Newton slope.
 const CP_C0: f64 = 1658.2;
 const CP_C1: f64 = -0.8479;
 const CP_C2: f64 = 4.4541e-4;
 const CP_CM2: f64 = -2.9926e6;
 
+// `ANL/RE-95/2` vapor-pressure correlation coefficients for `ln(p_sat [MPa])`.
 const PSAT_A: f64 = 11.9463;
 const PSAT_B: f64 = -12_633.73;
 const PSAT_C: f64 = -0.4672;
 
-#[inline]
-fn raw_enthalpy_integral(t_k: f64) -> f64 {
-    CP_C0 * t_k + 0.5 * CP_C1 * t_k * t_k + (CP_C2 / 3.0) * t_k * t_k * t_k - CP_CM2 / t_k
-}
+// - statics section                                                                  - //
 
-fn validate_sodium_pressure(p: Pascal) -> Result<f64, SolverErr> {
-    let p_pa = p.get();
-    if !p_pa.is_finite() || p_pa <= 0.0 {
-        return Err(SolverErr::InvalidInput(format!(
-            "sodium pressure {p_pa} Pa must be finite and > 0"
-        )));
-    }
-    Ok(p_pa)
-}
+/// Cached `(p_sat_min, p_sat_max)` `[MPa]` corresponding to `[NA_T_MELT_K, NA_T_CRIT_K]`.
+static PSAT_MPA_BOUNDS: OnceLock<(f64, f64)> = OnceLock::new();
+
+// - structures section                                                               - //
 
 /// Pure single-phase liquid sodium EOS (`Fink & Leibowitz, ANL/RE-95/2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SodiumFinkLeibowitz;
 
 impl SodiumFinkLeibowitz {
+    // functions
     /// Heat capacity `c_p(T)` `[J/(kg*K)]` using `atome_kernel::closures::na_cp_f64`.
     ///
     /// # Errors
-    /// Returns `SolverErr` if `t` lies outside `[371.0, 1644.0] K`.
-    pub fn specific_heat(&self, t: Kelvin) -> Result<f64, SolverErr> {
-        na_cp_f64(t.get())
+    /// Returns `ThError` if `t` lies outside `[371.0, 1644.0] K`.
+    pub fn specific_heat(&self, t: Kelvin) -> Result<f64, ThError> {
+        Ok(na_cp_f64(t.get())?)
     }
 
     /// Converts local sodium mass density `[kg/m^3]` into neutronic atom density `[atom/(b*cm)]`.
@@ -76,10 +68,10 @@ impl SodiumFinkLeibowitz {
     /// Uses `N_Na = 1e-30 * rho_Na * N_A / M_Na` (`ATOME-SPEC-01` Sec. 6.2) with `M_Na` in `kg/mol`.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `rho_kg_m3` is not finite and strictly positive.
-    pub fn atom_density_b_cm(rho_kg_m3: f64) -> Result<f64, SolverErr> {
+    /// Returns `ThError::InvalidInput` if `rho_kg_m3` is not finite and strictly positive.
+    pub fn atom_density_b_cm(rho_kg_m3: f64) -> Result<f64, ThError> {
         if !rho_kg_m3.is_finite() || rho_kg_m3 <= 0.0 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(ThError::InvalidInput(format!(
                 "sodium density {rho_kg_m3} kg/m^3 must be finite and > 0"
             )));
         }
@@ -96,7 +88,8 @@ impl SodiumFinkLeibowitz {
 }
 
 impl CoolantEos for SodiumFinkLeibowitz {
-    fn enthalpy_from_tp(&self, t: Kelvin, p: Pascal) -> Result<JPerKg, SolverErr> {
+    // required functions
+    fn enthalpy_from_tp(&self, t: Kelvin, p: Pascal) -> Result<JPerKg, ThError> {
         validate_sodium_pressure(p)?;
         // Reuse kernel domain validation (`371.0 <= T <= 1644.0 K`).
         let _ = na_cp_f64(t.get())?;
@@ -104,11 +97,11 @@ impl CoolantEos for SodiumFinkLeibowitz {
         Ok(JPerKg::new(h))
     }
 
-    fn temp_from_hp(&self, h: JPerKg, p: Pascal) -> Result<Kelvin, SolverErr> {
+    fn temp_from_hp(&self, h: JPerKg, p: Pascal) -> Result<Kelvin, ThError> {
         validate_sodium_pressure(p)?;
         let h_val = h.get();
         if !h_val.is_finite() {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(ThError::InvalidInput(format!(
                 "sodium enthalpy {h_val} J/kg must be finite"
             )));
         }
@@ -116,8 +109,9 @@ impl CoolantEos for SodiumFinkLeibowitz {
         let h_lo_val = h_min.get();
         let h_hi_val = h_max.get();
         let eps = 1.0e-8 * h_hi_val.max(1.0);
+        // Tiny tolerance accommodates floating-point round-trip noise at the `[T_m, T_cp_max]` edges.
         if h_val < h_lo_val - eps || h_val > h_hi_val + eps {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(ThError::InvalidInput(format!(
                 "sodium enthalpy {h_val} J/kg outside single-phase [0, {h_hi_val:.6}] J/kg"
             )));
         }
@@ -161,27 +155,27 @@ impl CoolantEos for SodiumFinkLeibowitz {
         Ok(Kelvin::new(f64::midpoint(lo, hi)))
     }
 
-    fn density(&self, t: Kelvin, p: Pascal) -> Result<f64, SolverErr> {
+    fn density(&self, t: Kelvin, p: Pascal) -> Result<f64, ThError> {
         validate_sodium_pressure(p)?;
-        na_rho_f64(t.get())
+        Ok(na_rho_f64(t.get())?)
     }
 
-    fn thermal_conductivity(&self, t: Kelvin, p: Pascal) -> Result<f64, SolverErr> {
+    fn thermal_conductivity(&self, t: Kelvin, p: Pascal) -> Result<f64, ThError> {
         validate_sodium_pressure(p)?;
-        na_k_f64(t.get())
+        Ok(na_k_f64(t.get())?)
     }
 
-    fn viscosity(&self, t: Kelvin, p: Pascal) -> Result<f64, SolverErr> {
+    fn viscosity(&self, t: Kelvin, p: Pascal) -> Result<f64, ThError> {
         validate_sodium_pressure(p)?;
-        na_mu_f64(t.get())
+        Ok(na_mu_f64(t.get())?)
     }
 
-    fn saturation_temp(&self, p: Pascal) -> Result<Kelvin, SolverErr> {
+    fn saturation_temp(&self, p: Pascal) -> Result<Kelvin, ThError> {
         let p_pa = validate_sodium_pressure(p)?;
         let p_mpa = 1.0e-6 * p_pa;
         let (p_min_mpa, p_max_mpa) = psat_mpa_bounds()?;
         if p_mpa < p_min_mpa || p_mpa > p_max_mpa {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(ThError::InvalidInput(format!(
                 "sodium pressure {p_pa} Pa ({p_mpa:.6e} MPa) outside ANL/RE-95/2 saturation domain [{p_min_mpa:.6e}, {p_max_mpa:.6e}] MPa"
             )));
         }
@@ -217,4 +211,33 @@ impl CoolantEos for SodiumFinkLeibowitz {
 
         Ok(Kelvin::new(f64::midpoint(lo, hi)))
     }
+}
+
+// - functions section                                                                - //
+
+/// Lazily computes and caches the `ANL/RE-95/2` saturation vapor-pressure domain `[MPa]`.
+fn psat_mpa_bounds() -> Result<(f64, f64), ThError> {
+    if let Some(&bounds) = PSAT_MPA_BOUNDS.get() {
+        return Ok(bounds);
+    }
+    let bounds = (na_psat_mpa_f64(NA_T_MELT_K)?, na_psat_mpa_f64(NA_T_CRIT_K)?);
+    let _ = PSAT_MPA_BOUNDS.set(bounds);
+    Ok(bounds)
+}
+
+/// Indefinite integral of `c_p(T)` `[J/kg]` up to an additive constant (`h(T) = H(T) - H(T_m)`).
+#[inline]
+fn raw_enthalpy_integral(t_k: f64) -> f64 {
+    CP_C0 * t_k + 0.5 * CP_C1 * t_k * t_k + (CP_C2 / 3.0) * t_k * t_k * t_k - CP_CM2 / t_k
+}
+
+/// Validates that sodium pressure `[Pa]` is finite and strictly positive.
+fn validate_sodium_pressure(p: Pascal) -> Result<f64, ThError> {
+    let p_pa = p.get();
+    if !p_pa.is_finite() || p_pa <= 0.0 {
+        return Err(ThError::InvalidInput(format!(
+            "sodium pressure {p_pa} Pa must be finite and > 0"
+        )));
+    }
+    Ok(p_pa)
 }

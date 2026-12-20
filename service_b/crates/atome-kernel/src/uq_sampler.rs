@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified Latin-hypercube sampling indices (`C19`, Milestone 8c).
 //!
 //! Every random number of an ensemble is a pure function of `(seed, replica, parameter, draw)`:
@@ -6,7 +8,7 @@
 //! bit. `C19` proves:
 //! 1. [`stream_counter`] returns that counter for every in-range coordinate whenever the three
 //!    extents fit in `u64`, strictly below their product, and `None` otherwise; [`stream_decode`]
-//!    inverts it and lemma [`mixed_radix_unique`] makes the map injective, so distinct draws never
+//!    inverts it and lemma `mixed_radix_unique` makes the map injective, so distinct draws never
 //!    share a counter (`SplitMix64` is a bijection of `u64`, so they never share a random word
 //!    either);
 //! 2. [`lhs_swap_index`] maps a random word to a Fisher–Yates swap partner `j <= i`, so the
@@ -23,6 +25,8 @@ use creusot_std::prelude::*;
 
 #[cfg(creusot)]
 use crate::batch_layout::{mul_ge_factor, radix_step_bound};
+
+// - functions section                                                                - //
 
 /// A larger high digit outweighs any low digit: `a >= b + 1` and `n > 0` give `a n >= b n + n`.
 #[logic]
@@ -140,12 +144,17 @@ pub fn draw_word(seed: u64, counter: u64) -> u64 {
 #[cfg(not(creusot))]
 #[must_use]
 pub fn uniform_draw(seed: u64, counter: u64) -> f64 {
-    crate::cast::u64_to_f64(draw_word(seed, counter) >> 11) * (1.0 / 9_007_199_254_740_992.0)
+    crate::cast::u64_to_f64(draw_word(seed, counter) >> 11)
+        * (1.0 / 9_007_199_254_740_992.0)
 }
+
+// - constants section                                                                - //
 
 /// Largest `f64` below `1`.
 #[cfg(not(creusot))]
 const ONE_BELOW: f64 = 1.0 - f64::EPSILON / 2.0;
+
+// - functions section                                                                - //
 
 /// Latin-hypercube uniform of stratum `stratum` of `n` with in-stratum offset `v in [0, 1)`:
 /// `(stratum + v) / n`, kept inside `(0, 1)` so an inverse CDF stays finite.
@@ -161,6 +170,10 @@ pub fn lhs_uniform(stratum: u32, n: u32, v: f64) -> f64 {
 pub fn clamp_multiplier(m: f64, lo: f64, hi: f64) -> f64 {
     if m.is_nan() { lo } else { m.max(lo).min(hi) }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, not(creusot)))]
 mod tests {

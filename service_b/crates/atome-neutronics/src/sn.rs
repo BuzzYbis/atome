@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! 3D Extruded Hexagonal/Trigonal `DGFEM-P1` Discrete Ordinates (`S_N`) Transport Solver
 //! with full `P_0..P_3` anisotropic scattering and `odCMFD` nonlinear acceleration.
 //!
@@ -6,10 +8,11 @@
 //! (`4` DOFs per cell), acyclic topological sweeps per discrete ordinate, and exact neutron-balance
 //! multigroup + 1G Wielandt CMFD acceleration.
 
+use crate::NeutronicsError;
 use std::collections::{BTreeMap, VecDeque};
 use std::f64::consts::PI;
 
-use atome_data::{CsrMatrixF64, EigenTol, MacroXsField, SolverErr};
+use atome_data::{CsrMatrixF64, EigenTol, MacroXsField};
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::coupling::consistent_face_coupling_f64;
 use atome_kernel::csr::csr_row_range;
@@ -19,9 +22,9 @@ use rayon::prelude::*;
 use crate::krylov::{PrecondKind, ScalarPrecond, dot, p1_matvec};
 use crate::sp3::MeshSparsityPattern;
 
-// ---------------------------------------------------------------------------
 // Public configuration, quadrature, scattering, and solution types
-// ---------------------------------------------------------------------------
+
+// - enumerations section                                                             - //
 
 /// Angular quadrature specification for 3D `S_N` transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +55,7 @@ pub enum SnScatterOrder {
 }
 
 impl SnScatterOrder {
+    // constants
     /// Maximum Legendre degree `L`.
     #[must_use]
     pub const fn max_l(self) -> usize {
@@ -70,6 +74,8 @@ impl SnScatterOrder {
     }
 }
 
+// - structures section                                                               - //
+
 /// Material-deduplicated anisotropic Legendre scattering matrices `Sigma_{s,l}(g' -> g)`
 /// stored WITHOUT the `(2l + 1)` prefactor (matching `OpenMC` `LegendreFilter` and `NJOY` `GENDF`).
 #[derive(Clone, Debug)]
@@ -85,21 +91,22 @@ pub struct SnAnisoScatter {
 }
 
 impl SnAnisoScatter {
+    // constructors
     /// Builds deduplicated anisotropic scattering tables from per-region `s_l` matrices.
     /// `region_s_l[r][l]` is a dense `ng * ng` row-major matrix (`[dst * ng + src]`).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on region/matrix shape errors.
+    /// Returns [`NeutronicsError::InvalidInput`] on region/matrix shape errors.
     pub fn from_region_tables(
         cell_regions: &[usize],
         region_s_l: &BTreeMap<usize, Vec<Vec<f64>>>,
         ng: usize,
         l_max: usize,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         let n_cells = cell_regions.len();
-        let n_sq = ng
-            .checked_mul(ng)
-            .ok_or_else(|| SolverErr::InvalidInput("SnAnisoScatter ng^2 overflow".to_string()))?;
+        let n_sq = ng.checked_mul(ng).ok_or_else(|| {
+            NeutronicsError::InvalidInput("SnAnisoScatter ng^2 overflow".to_string())
+        })?;
         let mut reg_to_mat: BTreeMap<usize, u32> = BTreeMap::new();
         let mut cell_mat = Vec::with_capacity(n_cells);
         let mut mats = Vec::new();
@@ -109,19 +116,21 @@ impl SnAnisoScatter {
                 continue;
             }
             let src_tables = region_s_l.get(&r).ok_or_else(|| {
-                SolverErr::InvalidInput(format!("missing SnAnisoScatter entry for region {r}"))
+                NeutronicsError::InvalidInput(format!(
+                    "missing SnAnisoScatter entry for region {r}"
+                ))
             })?;
             let mut mat_tables = Vec::with_capacity(l_max + 1);
             for l in 0..=l_max {
                 let tbl = if l < src_tables.len() {
                     if src_tables[l].len() != n_sq {
-                        return Err(SolverErr::InvalidInput(format!(
+                        return Err(NeutronicsError::InvalidInput(format!(
                             "region {r} s_{l} len {} != {n_sq}",
                             src_tables[l].len()
                         )));
                     }
                     if src_tables[l].iter().any(|v| !v.is_finite()) {
-                        return Err(SolverErr::InvalidInput(format!(
+                        return Err(NeutronicsError::InvalidInput(format!(
                             "region {r} s_{l} contains non-finite entry"
                         )));
                     }
@@ -167,6 +176,7 @@ pub struct SnConfig {
 }
 
 impl Default for SnConfig {
+    // required functions
     fn default() -> Self {
         Self {
             quadrature: SnQuadrature::ChebyshevLegendre {
@@ -211,17 +221,19 @@ pub struct SnPrismSolver {
 }
 
 impl SnPrismSolver {
+    // constants
     /// Creates a new `S_N` prism solver.
     #[must_use]
     pub const fn new(config: SnConfig) -> Self {
         Self { config }
     }
 
+    // functions
     /// Solves the 3D multigroup `k`-eigenvalue transport problem on `mesh` with macro XS `xs`
     /// and optional higher-order scattering `aniso`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on invalid geometry, cyclic BCs (e.g. periodic `sector_120`),
+    /// Returns [`NeutronicsError`] on invalid geometry, cyclic BCs (e.g. periodic `sector_120`),
     /// missing required anisotropic tables, or non-converged linear solves.
     pub fn solve_eigenvalue(
         &self,
@@ -229,7 +241,7 @@ impl SnPrismSolver {
         xs: &MacroXsField,
         aniso: Option<&SnAnisoScatter>,
         tol: &EigenTol,
-    ) -> Result<SnEigenSolution, SolverErr> {
+    ) -> Result<SnEigenSolution, NeutronicsError> {
         self.solve_eigenvalue_with_guess(mesh, xs, aniso, tol, None)
     }
 
@@ -237,7 +249,7 @@ impl SnPrismSolver {
     /// `(phi0, keff)` warm start (`phi0` length `n_cells * n_groups`, `keff > 0`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on invalid geometry, cyclic BCs (e.g. periodic `sector_120`),
+    /// Returns [`NeutronicsError`] on invalid geometry, cyclic BCs (e.g. periodic `sector_120`),
     /// missing required anisotropic tables, or non-converged linear solves.
     pub fn solve_eigenvalue_with_guess(
         &self,
@@ -246,15 +258,19 @@ impl SnPrismSolver {
         aniso: Option<&SnAnisoScatter>,
         tol: &EigenTol,
         init_guess: Option<(&[f64], f64)>,
-    ) -> Result<SnEigenSolution, SolverErr> {
+    ) -> Result<SnEigenSolution, NeutronicsError> {
+        let _span = tracing::debug_span!(
+            "sn_solve_eigenvalue",
+            cells = mesh.num_cells(),
+            groups = xs.n_groups
+        )
+        .entered();
         let state = SnProblem::build(mesh, xs, aniso, &self.config)?;
         state.solve(tol, init_guess)
     }
 }
 
-// ---------------------------------------------------------------------------
 // Discrete ordinates quadrature & Schmidt semi-normalized real spherical harmonics
-// ---------------------------------------------------------------------------
 
 /// One discrete ordinate angle with precomputed real spherical harmonics up to `l = 3` (`16`).
 #[derive(Clone, Copy, Debug)]
@@ -266,6 +282,8 @@ pub struct DiscreteAngle {
     /// Schmidt semi-normalized real spherical harmonics `R_{l,m}(Omega)` (`0..16`).
     pub sh: [f64; 16],
 }
+
+// - functions section                                                                - //
 
 /// Evaluates all `16` Schmidt semi-normalized real spherical harmonics `R_{l,m}(Omega)`
 /// for `l = 0..=3` such that `sum_{m} R_{l,m}(a) R_{l,m}(b) = P_l(a . b)` identically.
@@ -301,6 +319,9 @@ pub fn eval_real_sh(dir: [f64; 3]) -> [f64; 16] {
     ]
 }
 
+// - constants section                                                                - //
+
+/// Returns the spherical-harmonic degree `l` (`0..=3`) for packed real-SH index `idx` (`0..16`).
 const fn moment_degree(idx: usize) -> usize {
     if idx == 0 {
         0
@@ -313,9 +334,12 @@ const fn moment_degree(idx: usize) -> usize {
     }
 }
 
-fn gauss_legendre_nodes(n: usize) -> Result<(Vec<f64>, Vec<f64>), SolverErr> {
+// - functions section                                                                - //
+
+/// Computes `n`-point Gauss-Legendre nodes and weights on `[-1, 1]` via Newton-Raphson.
+fn gauss_legendre_nodes(n: usize) -> Result<(Vec<f64>, Vec<f64>), NeutronicsError> {
     if n == 0 {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "Gauss-Legendre order must be >= 1".to_string(),
         ));
     }
@@ -351,7 +375,11 @@ fn gauss_legendre_nodes(n: usize) -> Result<(Vec<f64>, Vec<f64>), SolverErr> {
     Ok((nodes, weights))
 }
 
-fn push_octant_all_signs(angles: &mut Vec<DiscreteAngle>, pos_octant: &[([f64; 3], f64)]) {
+/// Mirrors positive-octant direction/weight pairs across all 8 octants and evaluates real `SH`.
+fn push_octant_all_signs(
+    angles: &mut Vec<DiscreteAngle>,
+    pos_octant: &[([f64; 3], f64)],
+) {
     const SIGNS: [f64; 2] = [1.0, -1.0];
     for &(d, w) in pos_octant {
         for sx in SIGNS {
@@ -369,7 +397,8 @@ fn push_octant_all_signs(angles: &mut Vec<DiscreteAngle>, pos_octant: &[([f64; 3
     }
 }
 
-fn build_lqn_quadrature(order: usize) -> Result<Vec<DiscreteAngle>, SolverErr> {
+/// Builds a symmetric level-symmetric `LQ_N` (`N` in `{2, 4, 6, 8, 12, 16}`) discrete-ordinates set.
+fn build_lqn_quadrature(order: usize) -> Result<Vec<DiscreteAngle>, NeutronicsError> {
     let mut oct = Vec::new();
     match order {
         2 => {
@@ -409,7 +438,8 @@ fn build_lqn_quadrature(order: usize) -> Result<Vec<DiscreteAngle>, SolverErr> {
             let m2_sq = 7.0_f64 / 21.0;
             let m3_sq = 13.0_f64 / 21.0;
             let m4_sq = 19.0_f64 / 21.0;
-            let (m1, m2, m3, m4) = (m1_sq.sqrt(), m2_sq.sqrt(), m3_sq.sqrt(), m4_sq.sqrt());
+            let (m1, m2, m3, m4) =
+                (m1_sq.sqrt(), m2_sq.sqrt(), m3_sq.sqrt(), m4_sq.sqrt());
             let s4 = |u: f64, v: f64, w: f64| u * u + v * v + w * w;
             let s6 = |u: f64, v: f64, w: f64| u * u * u + v * v * v + w * w * w;
             let mat = [
@@ -442,7 +472,7 @@ fn build_lqn_quadrature(order: usize) -> Result<Vec<DiscreteAngle>, SolverErr> {
             oct.push(([m2, m2, m2], w3));
         }
         _ => {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "unsupported LevelSymmetric S_N order {order} (supported: 2, 4, 6, 8)"
             )));
         }
@@ -455,8 +485,10 @@ fn build_lqn_quadrature(order: usize) -> Result<Vec<DiscreteAngle>, SolverErr> {
 /// Builds the full discrete ordinate set for `quad`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on invalid quadrature parameters.
-pub fn build_quadrature(quad: SnQuadrature) -> Result<Vec<DiscreteAngle>, SolverErr> {
+/// Returns [`NeutronicsError::InvalidInput`] on invalid quadrature parameters.
+pub fn build_quadrature(
+    quad: SnQuadrature,
+) -> Result<Vec<DiscreteAngle>, NeutronicsError> {
     let mut angles = match quad {
         SnQuadrature::LevelSymmetric(order) => build_lqn_quadrature(order)?,
         SnQuadrature::ChebyshevLegendre {
@@ -464,8 +496,9 @@ pub fn build_quadrature(quad: SnQuadrature) -> Result<Vec<DiscreteAngle>, Solver
             n_azim,
         } => {
             if n_polar_half == 0 || n_azim < 4 {
-                return Err(SolverErr::InvalidInput(
-                    "ChebyshevLegendre requires n_polar_half >= 1 and n_azim >= 4".to_string(),
+                return Err(NeutronicsError::InvalidInput(
+                    "ChebyshevLegendre requires n_polar_half >= 1 and n_azim >= 4"
+                        .to_string(),
                 ));
             }
             let (xi_nodes, xi_weights) = gauss_legendre_nodes(2 * n_polar_half)?;
@@ -489,7 +522,7 @@ pub fn build_quadrature(quad: SnQuadrature) -> Result<Vec<DiscreteAngle>, Solver
     };
     let w_sum: f64 = angles.iter().map(|a| a.weight).sum();
     if !w_sum.is_finite() || w_sum <= 0.0 || angles.iter().any(|a| a.weight <= 0.0) {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "quadrature produced non-positive weights".to_string(),
         ));
     }
@@ -500,7 +533,8 @@ pub fn build_quadrature(quad: SnQuadrature) -> Result<Vec<DiscreteAngle>, Solver
     Ok(angles)
 }
 
-fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Result<[f64; 3], SolverErr> {
+/// Solves a `3x3` dense system by Gaussian elimination with partial pivoting (errors if singular).
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Result<[f64; 3], NeutronicsError> {
     for col in 0..3 {
         let mut piv = col;
         let mut max_v = a[col][col].abs();
@@ -511,7 +545,9 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Result<[f64; 3], SolverEr
             }
         }
         if max_v <= 1.0e-30 {
-            return Err(SolverErr::NonConverged("singular 3x3 quadrature".into()));
+            return Err(NeutronicsError::NonConverged(
+                "singular 3x3 quadrature".into(),
+            ));
         }
         if piv != col {
             a.swap(col, piv);
@@ -533,10 +569,11 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Result<[f64; 3], SolverEr
     Ok([x0, x1, x2])
 }
 
-// ---------------------------------------------------------------------------
 // 2D Polygon + 3D Extruded Prism Geometry & DAG Sweeping Order
-// ---------------------------------------------------------------------------
 
+// - structures section                                                               - //
+
+/// Precomputed 2D polygon edge geometry in centroid-centered coordinates normalized by `sqrt(area)`.
 #[derive(Clone, Copy, Debug)]
 struct CellSide2d {
     face2d: u32,
@@ -547,6 +584,7 @@ struct CellSide2d {
     is_boundary: bool,
 }
 
+/// Precomputed 2D cell area `[cm^2]`, scale `sqrt(area)` `[cm]`, dimensionless second moments, and sides.
 #[derive(Clone, Debug)]
 struct Cell2dGeom {
     area_cm2: f64,
@@ -557,6 +595,7 @@ struct Cell2dGeom {
     sides: Vec<CellSide2d>,
 }
 
+/// Topological owner/neighbor record, unit owner normal, and length `[cm]` for one 2D lateral edge.
 #[derive(Clone, Copy, Debug)]
 struct LatFace2dTopo {
     owner: usize,
@@ -565,6 +604,7 @@ struct LatFace2dTopo {
     length_cm: f64,
 }
 
+/// Cached 2D base-layer geometry and `(iz, face2d) -> 3D face` lookup tables for extruded prisms.
 struct Geom2dCache {
     n2d: usize,
     cells: Vec<Cell2dGeom>,
@@ -575,11 +615,15 @@ struct Geom2dCache {
     ax_face_3d_idx: Vec<usize>,
 }
 
+// - functions section                                                                - //
+
+/// Computes polygon area `[cm^2]` and dimensionless second moments `(I_xx, I_xy, I_yy)` by
+/// midpoint quadrature over centroid-fan sub-triangles (exact for quadratic polynomials).
 fn polygon_second_moments(
     c2: [f64; 2],
     s: f64,
     verts: &[[f64; 2]],
-) -> Result<(f64, f64, f64, f64), SolverErr> {
+) -> Result<(f64, f64, f64, f64), NeutronicsError> {
     let m = verts.len();
     let inv_s = 1.0 / s;
     let mut area_sum = 0.0_f64;
@@ -603,16 +647,17 @@ fn polygon_second_moments(
         }
     }
     if area_sum <= 0.0 || !area_sum.is_finite() {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "degenerate 2D polygon cell in HexZMesh".to_string(),
         ));
     }
     Ok((area_sum, ixx, ixy, iyy))
 }
 
+/// Builds an undirected sorted-vertex-pair `(u, v) -> 2D face index` map over `base`.
 fn map_edges_2d(
     base: &atome_mesh::Hex2dMesh,
-) -> Result<BTreeMap<(usize, usize), usize>, SolverErr> {
+) -> Result<BTreeMap<(usize, usize), usize>, NeutronicsError> {
     let pts = base.points_2d();
     let vpc = base.verts_per_cell();
     let cell_verts = base.cell_vertices();
@@ -623,7 +668,7 @@ fn map_edges_2d(
                 BoundaryCond::DirichletZero => {}
                 BoundaryCond::Albedo(a) if a.iter().all(|&v| v == 0.0) => {}
                 _ => {
-                    return Err(SolverErr::InvalidInput(
+                    return Err(NeutronicsError::InvalidInput(
                         "SnPrismSolver only supports vacuum (DirichletZero / Albedo(0)) BCs"
                             .to_string(),
                     ));
@@ -645,7 +690,7 @@ fn map_edges_2d(
             }
         }
         let key = matched_key.ok_or_else(|| {
-            SolverErr::InvalidInput(format!(
+            NeutronicsError::InvalidInput(format!(
                 "failed to match 2D face {f_idx} center to owner {owner} polygon edge"
             ))
         })?;
@@ -658,7 +703,7 @@ fn index_faces_3d(
     mesh: &HexZMesh,
     n2d: usize,
     nf2: usize,
-) -> Result<(Vec<usize>, Vec<usize>), SolverErr> {
+) -> Result<(Vec<usize>, Vec<usize>), NeutronicsError> {
     let nz = mesh.nz();
     let mut lat_face_3d_idx = vec![usize::MAX; nz * nf2];
     let mut ax_face_3d_idx = vec![usize::MAX; (nz + 1) * n2d];
@@ -676,14 +721,15 @@ fn index_faces_3d(
         }
     }
     if lat_face_3d_idx.contains(&usize::MAX) || ax_face_3d_idx.contains(&usize::MAX) {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "failed to index all 3D lateral/axial faces of HexZMesh".to_string(),
         ));
     }
     Ok((lat_face_3d_idx, ax_face_3d_idx))
 }
 
-fn build_geom_2d_cache(mesh: &HexZMesh) -> Result<Geom2dCache, SolverErr> {
+/// Extracts 2D polygon geometry, unit outward normals, and 3D face index maps from `mesh`.
+fn build_geom_2d_cache(mesh: &HexZMesh) -> Result<Geom2dCache, NeutronicsError> {
     let base = mesh.base_2d();
     let n2d = base.num_cells();
     let pts = base.points_2d();
@@ -714,7 +760,7 @@ fn build_geom_2d_cache(mesh: &HexZMesh) -> Result<Geom2dCache, SolverErr> {
         let s = area_mesh.sqrt();
         let (area_poly, ixx, ixy, iyy) = polygon_second_moments(c2, s, &verts)?;
         if (area_poly - area_mesh).abs() > 1.0e-7 * area_mesh {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "2D cell {c} area mismatch ({area_poly} vs {area_mesh})"
             )));
         }
@@ -725,12 +771,15 @@ fn build_geom_2d_cache(mesh: &HexZMesh) -> Result<Geom2dCache, SolverErr> {
             let vb = u32_to_usize(cell_verts[c * vpc + (e + 1) % vpc]);
             let (u_c, v_c) = if ua < vb { (ua, vb) } else { (vb, ua) };
             let f_idx = *edge_to_f2d.get(&(u_c, v_c)).ok_or_else(|| {
-                SolverErr::InvalidInput(format!("unmapped polygon edge ({u_c}, {v_c})"))
+                NeutronicsError::InvalidInput(format!(
+                    "unmapped polygon edge ({u_c}, {v_c})"
+                ))
             })?;
             let (pu, pv) = (pts[u_c], pts[v_c]);
             let (ex, ey) = (pv[0] - pu[0], pv[1] - pu[1]);
             let len = ex.hypot(ey);
-            let (mid_x, mid_y) = (f64::midpoint(pu[0], pv[0]), f64::midpoint(pu[1], pv[1]));
+            let (mid_x, mid_y) =
+                (f64::midpoint(pu[0], pv[0]), f64::midpoint(pu[1], pv[1]));
             let (mut nx, mut ny) = (-ey / len, ex / len);
             if nx * (mid_x - c2[0]) + ny * (mid_y - c2[1]) < 0.0 {
                 nx = -nx;
@@ -779,7 +828,12 @@ fn build_geom_2d_cache(mesh: &HexZMesh) -> Result<Geom2dCache, SolverErr> {
     })
 }
 
-fn build_2d_topo_order(geom: &Geom2dCache, dx: f64, dy: f64) -> Result<Vec<usize>, SolverErr> {
+/// Computes an acyclic Kahn topological sweep order of 2D cells for ordinate `(dx, dy)`.
+fn build_2d_topo_order(
+    geom: &Geom2dCache,
+    dx: f64,
+    dy: f64,
+) -> Result<Vec<usize>, NeutronicsError> {
     let n2d = geom.n2d;
     let mut in_deg = vec![0_u32; n2d];
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n2d];
@@ -812,17 +866,17 @@ fn build_2d_topo_order(geom: &Geom2dCache, dx: f64, dy: f64) -> Result<Vec<usize
         }
     }
     if order.len() != n2d {
-        return Err(SolverErr::InvalidInput(
-            "cyclic lateral face dependency in HexZMesh (e.g. periodic sector120)".to_string(),
+        return Err(NeutronicsError::InvalidInput(
+            "cyclic lateral face dependency in HexZMesh (e.g. periodic sector120)"
+                .to_string(),
         ));
     }
     Ok(order)
 }
 
-// ---------------------------------------------------------------------------
 // Core DGFEM-P1 local 4x4 kernel & parallel group sweep
-// ---------------------------------------------------------------------------
 
+/// Allocation-free `3x3` linear solve with partial pivoting for the inner `DGFEM-P1` kernel.
 #[inline]
 fn solve_3x3_inline(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> [f64; 3] {
     for col in 0..3 {
@@ -873,6 +927,8 @@ fn solve_3x3_inline(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> [f64; 3] {
     [x0, x1, x2]
 }
 
+/// Solves the local `4x4` `DGFEM-P1` angular-flux system on one extruded prism for one ordinate
+/// and updates outgoing lateral and axial face traces (plus mean/gradient inflow/outflow terms).
 #[allow(
     clippy::too_many_arguments,
     reason = "DGFEM-P1 inner prism solve reads precomputed 2D cell, axial plane, and incoming traces"
@@ -1019,17 +1075,24 @@ fn solve_dgfem_prism(
     (c, ax_in0, ax_out0)
 }
 
-// ---------------------------------------------------------------------------
 // SnProblem: precomputed mesh/XS/scattering/CMFD workspace
-// ---------------------------------------------------------------------------
 
+// - structures section                                                               - //
+
+/// Per-group scalar `CMFD` matrix and `IC(0)` preconditioner cached across `odCMFD` updates.
 struct GroupCmfdData {
     mat: CsrMatrixF64,
     precond: ScalarPrecond,
 }
 
+// - types section                                                                    - //
+
+/// Output of [`build_scaled_scatter_mats`]: `(cell_mat, mats_scaled, sig_t_eff)`.
 type ScaledMatsBuild = (Vec<u32>, Vec<Vec<Vec<f64>>>, Vec<f64>);
 
+// - structures section                                                               - //
+
+/// Per-thread scratch accumulator for angular moments and lateral/axial net face currents.
 struct AngleGroupAcc {
     phi: Vec<[f64; 4]>,
     lat_j0: Vec<f64>,
@@ -1038,6 +1101,8 @@ struct AngleGroupAcc {
     ax_buf: Vec<[f64; 3]>,
 }
 
+/// Precomputed mesh geometry, quadrature, topological sweep orders, and scaled scatter tables
+/// for one 3D `DGFEM-P1` `S_N` eigenvalue problem.
 struct SnProblem<'a> {
     mesh: &'a HexZMesh,
     xs: &'a MacroXsField,
@@ -1058,17 +1123,20 @@ struct SnProblem<'a> {
 }
 
 impl<'a> SnProblem<'a> {
+    // constructors
+    /// Validates mesh/XS/anisotropy compatibility and precomputes geometry, quadrature, sweep DAGs,
+    /// and `(2l + 1)`-scaled scattering tables.
     fn build(
         mesh: &'a HexZMesh,
         xs: &'a MacroXsField,
         aniso: Option<&SnAnisoScatter>,
         config: &'a SnConfig,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         mesh.validate_topology()?;
         let n_cells = mesh.num_cells();
         let ng = xs.n_groups;
         if xs.n_cells != n_cells || ng == 0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "MacroXsField length or group count mismatch with HexZMesh".to_string(),
             ));
         }
@@ -1088,13 +1156,14 @@ impl<'a> SnProblem<'a> {
         ) {
             if let Some(an) = aniso {
                 if an.n_groups != ng || an.l_max < l_max || an.cell_mat.len() != n_cells {
-                    return Err(SolverErr::InvalidInput(
+                    return Err(NeutronicsError::InvalidInput(
                         "SnAnisoScatter order/groups/cells insufficient for selected SnScatterOrder".to_string(),
                     ));
                 }
             } else {
-                return Err(SolverErr::InvalidInput(
-                    "SnScatterOrder::P1/P3 requires explicit SnAnisoScatter tables".to_string(),
+                return Err(NeutronicsError::InvalidInput(
+                    "SnScatterOrder::P1/P3 requires explicit SnAnisoScatter tables"
+                        .to_string(),
                 ));
             }
         }
@@ -1122,6 +1191,9 @@ impl<'a> SnProblem<'a> {
         })
     }
 
+    // functions
+    /// Assembles the parallel per-cell real-SH moment source (fission for `m == 0` plus `P_0..P_L`
+    /// in-scatter) for group `g`.
     fn build_group_source(
         &self,
         g: usize,
@@ -1169,6 +1241,8 @@ impl<'a> SnProblem<'a> {
             });
     }
 
+    /// Sweeps all discrete ordinates for group `g` in parallel along precomputed 2D/3D DAG orders,
+    /// accumulating real-SH flux moments and optional net face currents.
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -1268,7 +1342,8 @@ impl<'a> SnProblem<'a> {
 
                     if record_currents {
                         for (f2d, lf) in self.geom2d.lat_faces.iter().enumerate() {
-                            let omega_own = ang.dir[0] * lf.n_own[0] + ang.dir[1] * lf.n_own[1];
+                            let omega_own =
+                                ang.dir[0] * lf.n_own[0] + ang.dir[1] * lf.n_own[1];
                             let psi_avg = if omega_own >= 0.0 || lf.neighbor.is_some() {
                                 acc.lat_buf[f2d][0]
                             } else {
@@ -1313,6 +1388,7 @@ impl<'a> SnProblem<'a> {
         }
     }
 
+    /// Computes cell-wise `4`-DOF fission source moments `sum_g nu_sig_f[c, g] * phi_0[c, g]`.
     fn compute_fission_dofs(&self, phi_lm: &[Vec<[f64; 4]>], fiss_dofs: &mut [[f64; 4]]) {
         let ng = self.ng;
         let n_moms = self.n_moms;
@@ -1332,6 +1408,7 @@ impl<'a> SnProblem<'a> {
         });
     }
 
+    /// Normalizes flux moments and optional face currents so integrated `|fiss_dofs[0] * V|` is `1.0`.
     fn normalize_phi_and_currents(
         &self,
         phi_lm: &mut [Vec<[f64; 4]>],
@@ -1368,6 +1445,8 @@ impl<'a> SnProblem<'a> {
         }
     }
 
+    /// Computes max floored relative cell-mean scalar-flux and fission-source differences plus the
+    /// worst `(cell, group, cur, old)` diagnostic tuple.
     fn compute_outer_diffs(
         &self,
         phi_lm: &[Vec<[f64; 4]>],
@@ -1424,6 +1503,8 @@ impl<'a> SnProblem<'a> {
         )
     }
 
+    /// Applies cell/group multiplicative `CMFD` prolongation ratios uniformly to all SH moments and
+    /// `DGFEM` DOFs of each `(cell, group)`.
     fn apply_cmfd_scales(&self, phi_lm: &mut [Vec<[f64; 4]>], scale_cg: &[f64]) {
         let ng = self.ng;
         for (g, pg) in phi_lm.iter_mut().enumerate() {
@@ -1438,6 +1519,7 @@ impl<'a> SnProblem<'a> {
         }
     }
 
+    /// Runs the main `S_N` outer eigenvalue loop with optional `odCMFD` nonlinear acceleration.
     #[allow(
         clippy::too_many_lines,
         reason = "main S_N + CMFD outer eigenvalue loop with optional warm start and preallocated workers"
@@ -1446,7 +1528,7 @@ impl<'a> SnProblem<'a> {
         &self,
         tol: &EigenTol,
         init_guess: Option<(&[f64], f64)>,
-    ) -> Result<SnEigenSolution, SolverErr> {
+    ) -> Result<SnEigenSolution, NeutronicsError> {
         let nc = self.n_cells;
         let ng = self.ng;
         let nz = self.nz;
@@ -1553,7 +1635,8 @@ impl<'a> SnProblem<'a> {
                 Some(&mut lat_j0),
                 Some(&mut ax_j0),
             );
-            let (k_bal, _) = self.global_balance_keff(&phi_lm, &fiss_dofs, &lat_j0, &ax_j0);
+            let (k_bal, _) =
+                self.global_balance_keff(&phi_lm, &fiss_dofs, &lat_j0, &ax_j0);
             keff = k_bal;
 
             let dk_rel = (keff - k_prev).abs() / keff.max(1.0);
@@ -1565,16 +1648,15 @@ impl<'a> SnProblem<'a> {
                 && max_fiss_diff <= tol.fiss_tol;
             if is_conv {
                 if self.config.verbose {
-                    #[allow(
-                        clippy::print_stderr,
-                        reason = "explicit verbose S_N outer diagnostics"
-                    )]
-                    {
-                        eprintln!(
-                            "  [SN outer {outer_iters:2}] k={keff:.7} dk={:+.2}pcm dphi={max_phi_diff:.2e} dfiss={max_fiss_diff:.2e} sweep={sweep_s:.2}s [CONVERGED]",
-                            (keff - k_prev) * 1.0e5
-                        );
-                    }
+                    tracing::info!(
+                        outer = outer_iters,
+                        k = keff,
+                        dk_pcm = (keff - k_prev) * 1.0e5,
+                        dphi = max_phi_diff,
+                        dfiss = max_fiss_diff,
+                        sweep_s,
+                        "SN outer converged"
+                    );
                 }
                 converged = true;
                 break;
@@ -1585,25 +1667,34 @@ impl<'a> SnProblem<'a> {
                 && dk_rel <= tol.k_tol
                 && max_fiss_diff <= tol.fiss_tol
                 && max_phi_diff <= 10.0 * tol.flux_tol;
-            if self.config.use_cmfd && !(outer == 0 && valid_guess.is_some()) && !polish_sn {
+            if self.config.use_cmfd
+                && !(outer == 0 && valid_guess.is_some())
+                && !polish_sn
+            {
                 let t_cm = std::time::Instant::now();
-                let (k_cmfd, scale_cg) = self.cmfd_step(keff, &phi_lm, &lat_j0, &ax_j0)?;
+                let (k_cmfd, scale_cg) =
+                    self.cmfd_step(keff, &phi_lm, &lat_j0, &ax_j0)?;
                 keff = k_cmfd;
                 self.apply_cmfd_scales(&mut phi_lm, &scale_cg);
                 self.normalize_phi_and_currents(&mut phi_lm, &mut fiss_dofs, None, None);
                 cmfd_s = t_cm.elapsed().as_secs_f64();
             }
             if self.config.verbose {
-                #[allow(
-                    clippy::print_stderr,
-                    reason = "explicit verbose S_N outer diagnostics"
-                )]
-                {
-                    eprintln!(
-                        "  [SN outer {outer_iters:2}] k_bal={k_bal:.7} k_cmfd={keff:.7} dk={:+.2}pcm dphi={max_phi_diff:.2e} dfiss={max_fiss_diff:.2e} (c={wc},g={wg}: {wold:.3e}->{wcur:.3e}) sweep={sweep_s:.2}s cmfd={cmfd_s:.2}s",
-                        (keff - k_prev) * 1.0e5
-                    );
-                }
+                tracing::debug!(
+                    outer = outer_iters,
+                    k_bal,
+                    k_cmfd = keff,
+                    dk_pcm = (keff - k_prev) * 1.0e5,
+                    dphi = max_phi_diff,
+                    dfiss = max_fiss_diff,
+                    worst_cell = wc,
+                    worst_group = wg,
+                    w_old = wold,
+                    w_cur = wcur,
+                    sweep_s,
+                    cmfd_s,
+                    "SN outer iteration"
+                );
             }
         }
 
@@ -1614,7 +1705,8 @@ impl<'a> SnProblem<'a> {
             }
         }
         let face_j0 = self.pack_face_j0(&lat_j0, &ax_j0);
-        let (_, leak_final) = self.global_balance_keff(&phi_lm, &fiss_dofs, &lat_j0, &ax_j0);
+        let (_, leak_final) =
+            self.global_balance_keff(&phi_lm, &fiss_dofs, &lat_j0, &ax_j0);
 
         Ok(SnEigenSolution {
             keff,
@@ -1627,6 +1719,7 @@ impl<'a> SnProblem<'a> {
         })
     }
 
+    /// Returns `(keff, total_leakage)` from exact global neutron balance `P / (net_removal + leakage)`.
     fn global_balance_keff(
         &self,
         phi_lm: &[Vec<[f64; 4]>],
@@ -1679,6 +1772,7 @@ impl<'a> SnProblem<'a> {
         ((p_tot / loss).clamp(0.05, 10.0), leak)
     }
 
+    /// Packs separate lateral and axial net face currents into flat `mesh.faces()` order `[f3d * ng + g]`.
     fn pack_face_j0(&self, lat_j0: &[f64], ax_j0: &[f64]) -> Vec<f64> {
         let ng = self.ng;
         let nz = self.nz;
@@ -1699,6 +1793,7 @@ impl<'a> SnProblem<'a> {
         out
     }
 
+    /// Performs one multigroup + `1G` `IC(0)`-Wielandt `odCMFD` update and returns `(k_cmfd, scales)`.
     #[allow(
         clippy::too_many_lines,
         clippy::cognitive_complexity,
@@ -1710,7 +1805,7 @@ impl<'a> SnProblem<'a> {
         phi_lm: &[Vec<[f64; 4]>],
         lat_j0: &[f64],
         ax_j0: &[f64],
-    ) -> Result<(f64, Vec<f64>), SolverErr> {
+    ) -> Result<(f64, Vec<f64>), NeutronicsError> {
         let nc = self.n_cells;
         let ng = self.ng;
         let faces = self.mesh.faces();
@@ -1755,7 +1850,8 @@ impl<'a> SnProblem<'a> {
                         let h_f = f.d_owner_cm + d_neighbor_cm;
                         let d_od_i = d0_i + theta * h_f;
                         let d_od_j = d0_j + theta * h_f;
-                        let tau_raw = f.area_cm2 / (f.d_owner_cm / d_od_i + d_neighbor_cm / d_od_j);
+                        let tau_raw =
+                            f.area_cm2 / (f.d_owner_cm / d_od_i + d_neighbor_cm / d_od_j);
                         let raw_dh = (tau_raw * (pi - pj) - j_int) / (pi + pj);
                         let (d_eff, dh) = if pi < safe_phi_floor || pj < safe_phi_floor {
                             (tau_raw, raw_dh.clamp(-0.95 * tau_raw, 0.95 * tau_raw))
@@ -1790,7 +1886,9 @@ impl<'a> SnProblem<'a> {
                     vals[diag_slot] += term;
                     sym_vals[diag_slot] += term;
                 }
-                for (f_idx, (f, slot)) in faces.iter().zip(self.pattern.face_slots()).enumerate() {
+                for (f_idx, (f, slot)) in
+                    faces.iter().zip(self.pattern.face_slots()).enumerate()
+                {
                     if f.area_cm2 == 0.0 {
                         continue;
                     }
@@ -1844,7 +1942,7 @@ impl<'a> SnProblem<'a> {
                 let precond = ScalarPrecond::build_validated(&sym_mat, PrecondKind::Ic0)?;
                 Ok(GroupCmfdData { mat, precond })
             })
-            .collect::<Result<Vec<_>, SolverErr>>()?;
+            .collect::<Result<Vec<_>, NeutronicsError>>()?;
 
         // 1G rebalance -> multigroup Gauss-Seidel sweep(s) -> 1G rebalance
         let mut k_cmfd = self.solve_1g_ic0(keff_init, &a_faces, &b_faces, &mut phi_mg)?;
@@ -1872,10 +1970,18 @@ impl<'a> SnProblem<'a> {
                             s_off += val * phi_mg[c * ng + src_g];
                         }
                     }
-                    rhs_g[c] = vols[c] * (self.xs.chi[c * ng + g] * inv_k * f_val + s_off);
+                    rhs_g[c] =
+                        vols[c] * (self.xs.chi[c * ng + g] * inv_k * f_val + s_off);
                     x_g[c] = phi_mg[c * ng + g];
                 }
-                bicgstab_csr_precond(&g_op.mat, &g_op.precond, &rhs_g, &mut x_g, 1.0e-5, 60);
+                bicgstab_csr_precond(
+                    &g_op.mat,
+                    &g_op.precond,
+                    &rhs_g,
+                    &mut x_g,
+                    1.0e-5,
+                    60,
+                );
                 for (c, &xv) in x_g.iter().enumerate() {
                     phi_mg[c * ng + g] = xv.max(1.0e-30);
                 }
@@ -1901,6 +2007,8 @@ impl<'a> SnProblem<'a> {
         Ok((k_cmfd, scales))
     }
 
+    /// Condenses the `1G` `CMFD` operator from multigroup face couplings and solves its fundamental
+    /// mode via `IC(0)`-preconditioned Wielandt iteration.
     #[allow(
         clippy::too_many_lines,
         clippy::cognitive_complexity,
@@ -1912,7 +2020,7 @@ impl<'a> SnProblem<'a> {
         a_faces: &[f64],
         b_faces: &[f64],
         phi_buf: &mut [f64],
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         let nc = self.n_cells;
         let ng = self.ng;
         let faces = self.mesh.faces();
@@ -1949,7 +2057,8 @@ impl<'a> SnProblem<'a> {
             vals_1g[d_slot] += d_term;
             sym_vals_1g[d_slot] += d_term;
         }
-        for (f_idx, (f, slot)) in faces.iter().zip(self.pattern.face_slots()).enumerate() {
+        for (f_idx, (f, slot)) in faces.iter().zip(self.pattern.face_slots()).enumerate()
+        {
             if f.area_cm2 == 0.0 {
                 continue;
             }
@@ -1984,7 +2093,10 @@ impl<'a> SnProblem<'a> {
                     sym_vals_1g[k_ij] -= sym;
                     sym_vals_1g[k_ji] -= sym;
                 }
-                (FaceKind::Boundary(_), crate::sp3::FaceSparsitySlots::Boundary { k_ii }) => {
+                (
+                    FaceKind::Boundary(_),
+                    crate::sp3::FaceSparsitySlots::Boundary { k_ii },
+                ) => {
                     let mut num_a = 0.0_f64;
                     for g in 0..ng {
                         num_a += a_faces[f_idx * ng + g] * phi_buf[i * ng + g];
@@ -2035,33 +2147,36 @@ impl<'a> SnProblem<'a> {
             } else {
                 (1.0 / k - 0.08).max(0.0)
             };
-            let run_step =
-                |shift: f64, y_buf: &mut [f64], mat_buf: &mut CsrMatrixF64| -> (f64, Vec<f64>) {
-                    mat_buf.values.copy_from_slice(&vals_1g);
-                    if shift > 0.0 {
-                        for (c, &df) in diag_f_1g.iter().enumerate() {
-                            mat_buf.values[self.pattern.diag_slot(c)] -= shift * df;
-                        }
+            let run_step = |shift: f64,
+                            y_buf: &mut [f64],
+                            mat_buf: &mut CsrMatrixF64|
+             -> (f64, Vec<f64>) {
+                mat_buf.values.copy_from_slice(&vals_1g);
+                if shift > 0.0 {
+                    for (c, &df) in diag_f_1g.iter().enumerate() {
+                        mat_buf.values[self.pattern.diag_slot(c)] -= shift * df;
                     }
-                    let denom_est = (1.0 / k - shift).max(0.02);
-                    for (yc, &pc) in y_buf.iter_mut().zip(&phi) {
-                        *yc = pc / denom_est;
-                    }
-                    bicgstab_csr_precond(mat_buf, &precond, &q, y_buf, 1.0e-5, 60);
-                    let mut q_out = vec![0.0_f64; nc];
-                    for (qo, (&df, &yc)) in q_out.iter_mut().zip(diag_f_1g.iter().zip(y_buf.iter()))
-                    {
-                        *qo = df * yc;
-                    }
-                    let qq = dot(&q, &q);
-                    let qqn = dot(&q, &q_out);
-                    let k_cand = if qqn > 0.0 && qqn.is_finite() {
-                        1.0 / (shift + qq / qqn)
-                    } else {
-                        f64::NAN
-                    };
-                    (k_cand, q_out)
+                }
+                let denom_est = (1.0 / k - shift).max(0.02);
+                for (yc, &pc) in y_buf.iter_mut().zip(&phi) {
+                    *yc = pc / denom_est;
+                }
+                bicgstab_csr_precond(mat_buf, &precond, &q, y_buf, 1.0e-5, 60);
+                let mut q_out = vec![0.0_f64; nc];
+                for (qo, (&df, &yc)) in
+                    q_out.iter_mut().zip(diag_f_1g.iter().zip(y_buf.iter()))
+                {
+                    *qo = df * yc;
+                }
+                let qq = dot(&q, &q);
+                let qqn = dot(&q, &q_out);
+                let k_cand = if qqn > 0.0 && qqn.is_finite() {
+                    1.0 / (shift + qq / qqn)
+                } else {
+                    f64::NAN
                 };
+                (k_cand, q_out)
+            };
 
             let (mut k_new, mut q_cand) = run_step(inv_ks, &mut y, &mut m_shifted);
             if (!k_new.is_finite() || !(0.05..=10.0).contains(&k_new)) && inv_ks > 0.0 {
@@ -2108,6 +2223,8 @@ impl<'a> SnProblem<'a> {
         Ok(k)
     }
 }
+
+// - functions section                                                                - //
 
 /// Right-preconditioned `BiCGSTAB` on a square `CsrMatrixF64`.
 fn bicgstab_csr_precond(
@@ -2185,6 +2302,8 @@ fn bicgstab_csr_precond(
     }
 }
 
+/// Deduplicates per-cell scattering tables into `(cell_mat, mats_scaled, sig_t_eff)` with
+/// `(2l + 1)` Legendre factors pre-multiplied and transport-corrected diagonal in `P0Transport`.
 #[allow(
     clippy::too_many_lines,
     reason = "deduplicates per-cell P0 and consistent Sigma_t1-adjusted P1/P3 scattering tables"
@@ -2193,7 +2312,7 @@ fn build_scaled_scatter_mats(
     xs: &MacroXsField,
     aniso: Option<&SnAnisoScatter>,
     order: SnScatterOrder,
-) -> Result<ScaledMatsBuild, SolverErr> {
+) -> Result<ScaledMatsBuild, NeutronicsError> {
     type KeyPn = (u32, Vec<u64>);
     let ng = xs.n_groups;
     let nc = xs.n_cells;
@@ -2203,7 +2322,8 @@ fn build_scaled_scatter_mats(
     if matches!(order, SnScatterOrder::P0Transport) {
         // Deduplicate by s0 CSR bit-pattern + (sig_t - sig_tr) adjustment on the diagonal.
         type KeyP0 = (Vec<u32>, Vec<u32>, Vec<u64>, Vec<u64>);
-        let mut map: std::collections::HashMap<KeyP0, u32> = std::collections::HashMap::new();
+        let mut map: std::collections::HashMap<KeyP0, u32> =
+            std::collections::HashMap::new();
         let mut cell_mat = Vec::with_capacity(nc);
         let mut mats = Vec::new();
         for c in 0..nc {
@@ -2234,7 +2354,9 @@ fn build_scaled_scatter_mats(
                 let mut dense0 = vec![0.0_f64; ng * ng];
                 for dst in 0..ng {
                     let (rs, re) = csr_row_range(&s0_csr.indptr, dst);
-                    for (&src_u, &v) in s0_csr.indices[rs..re].iter().zip(&s0_csr.values[rs..re]) {
+                    for (&src_u, &v) in
+                        s0_csr.indices[rs..re].iter().zip(&s0_csr.values[rs..re])
+                    {
                         dense0[dst * ng + u32_to_usize(src_u)] = v;
                     }
                     let d_tr = xs.sig_t[c * ng + dst] - sig_t_eff[c * ng + dst];
@@ -2250,7 +2372,9 @@ fn build_scaled_scatter_mats(
     }
 
     let an = aniso.ok_or_else(|| {
-        SolverErr::InvalidInput("SnScatterOrder::P1/P3 requires SnAnisoScatter".to_string())
+        NeutronicsError::InvalidInput(
+            "SnScatterOrder::P1/P3 requires SnAnisoScatter".to_string(),
+        )
     })?;
     let mut s1_out_by_mat = Vec::with_capacity(an.mats.len());
     let mut base_scaled = Vec::with_capacity(an.mats.len());
@@ -2277,7 +2401,8 @@ fn build_scaled_scatter_mats(
 
     // Apply consistent current-weighted Sigma_{t1} correction when `xs.sig_tr != xs.sig_t - s1_out`:
     // subtract the same `delta_t = sig_t - sig_t_j` from both `sig_t_eff` and `s0[g, g]`.
-    let mut key_map: std::collections::HashMap<KeyPn, u32> = std::collections::HashMap::new();
+    let mut key_map: std::collections::HashMap<KeyPn, u32> =
+        std::collections::HashMap::new();
     let mut cell_mat = Vec::with_capacity(nc);
     let mut mats_scaled = Vec::new();
     let mut delta_g = vec![0.0_f64; ng];
@@ -2291,7 +2416,10 @@ fn build_scaled_scatter_mats(
             let st = xs.sig_t[c * ng + g];
             let str_v = xs.sig_tr[c * ng + g];
             let sig_t_j = str_v + s1_out[g];
-            let dt = if str_v > 0.0 && sig_t_j.is_finite() && (sig_t_j - st).abs() > 1.0e-12 * st {
+            let dt = if str_v > 0.0
+                && sig_t_j.is_finite()
+                && (sig_t_j - st).abs() > 1.0e-12 * st
+            {
                 let s0_diag = s0_base[g * ng + g];
                 (st - sig_t_j).clamp(-0.5 * st, s0_diag.min(0.8 * st))
             } else {

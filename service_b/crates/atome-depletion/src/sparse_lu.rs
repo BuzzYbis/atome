@@ -1,18 +1,24 @@
+// SPDX-License-Identifier: MIT
+
 //! Fill-reducing Minimum Degree (`SymbolicOrdering`) and Gilbert–Peierls sparse complex LU.
 //!
 //! `SymbolicOrdering` is computed once from the symmetrized sparsity graph `A + A^T`
 //! and reused across all CRAM poles, internal substeps, and burnup zones (`ATOME-SPEC-02` Sec. 4.2).
-//! `SparseComplexLu` factors `P (h A - theta I) P^T` once per pole `k` and reuses cached
-//! `(L_k, U_k)` across all `M_sub` CRAM substeps.
+//! `SparseComplexLu` factors `P (h A - theta I) P^T` once per pole `k` via left-looking
+//! Gilbert–Peierls DFS reachability with threshold partial pivoting (`0.1 * max_abs`) and
+//! precomputed [`SmithDiv`] reciprocals, reusing cached `(L_k, U_k)` across all `M_sub` substeps.
 
+use crate::DepletionError;
 use std::collections::BTreeSet;
 
-use atome_data::{CsrMatrixF64, SolverErr};
+use atome_data::CsrMatrixF64;
 use atome_kernel::bateman::validate_bateman_csr;
 use atome_kernel::cast::u32_to_usize;
 use atome_kernel::csr::csr_row_range;
 
 use crate::c64::{C64, SmithDiv};
+
+// - structures section                                                               - //
 
 /// Fill-reducing symmetric permutation `P` for sparse LU (`new_idx -> old_idx`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +32,7 @@ pub struct SymbolicOrdering {
 }
 
 impl SymbolicOrdering {
+    // constructors
     /// Identity permutation `0..n`.
     #[must_use]
     pub fn identity(n: usize) -> Self {
@@ -41,20 +48,21 @@ impl SymbolicOrdering {
     /// unnecessary fill-in inside light-nuclide decay and activation chains.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `n_nuc >= u32::MAX` or `(indptr, indices)` fail canonical Bateman validation.
+    /// Returns [`DepletionError`] if `n_nuc >= u32::MAX` or `(indptr, indices)` fail canonical Bateman validation.
     pub fn compute_min_degree(
         n_nuc: usize,
         indptr: &[u32],
         indices: &[u32],
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, DepletionError> {
         if n_nuc >= u32_to_usize(u32::MAX) {
-            return Err(SolverErr::InvalidInput(
+            return Err(DepletionError::InvalidInput(
                 "n_nuc >= u32::MAX in SymbolicOrdering::compute_min_degree".to_string(),
             ));
         }
         if !validate_bateman_csr(n_nuc, indptr, indices) {
-            return Err(SolverErr::InvalidInput(
-                "invalid canonical Bateman CSR in SymbolicOrdering::compute_min_degree".to_string(),
+            return Err(DepletionError::InvalidInput(
+                "invalid canonical Bateman CSR in SymbolicOrdering::compute_min_degree"
+                    .to_string(),
             ));
         }
         if n_nuc <= 2 {
@@ -84,6 +92,7 @@ impl SymbolicOrdering {
                 if !elim && deg[u] < best_deg {
                     best_deg = deg[u];
                     best_u = u;
+                    // Degree <= 1 introduces zero fill-in, so no better candidate exists.
                     if best_deg <= 1 {
                         break;
                     }
@@ -116,6 +125,7 @@ impl SymbolicOrdering {
                     deg[v] = adj[v].len();
                 }
             } else {
+                // Approximate upper-bound degree update avoids quadratic clique insertion on hubs.
                 for &v in &nbrs {
                     deg[v] = adj[v].len().saturating_add(nbrs.len() - 1);
                 }
@@ -159,18 +169,23 @@ pub struct SparseComplexLu {
     ordering: SymbolicOrdering,
 }
 
+/// Column-compressed complex matrix `P_amd * (h * A - theta * I) * P_amd^T` (unsorted columns).
 struct CscMatrixC64 {
     col_ptr: Vec<usize>,
     row_idx: Vec<usize>,
     vals: Vec<C64>,
 }
 
+// - functions section                                                                - //
+
+/// Transposes canonical CSR `csr` into permuted, shifted CSC `P_amd * (h_scale * A - theta_shift * I) * P_amd^T`
+/// via two-pass counting sort.
 fn build_permuted_shifted_csc(
     csr: &CsrMatrixF64,
     h_scale: f64,
     theta_shift: C64,
     ordering: &SymbolicOrdering,
-) -> Result<CscMatrixC64, SolverErr> {
+) -> Result<CscMatrixC64, DepletionError> {
     let n = u32_to_usize(csr.n_rows);
     let mut col_counts = vec![0_usize; n];
     for &idx_u32 in &csr.indices {
@@ -198,17 +213,18 @@ fn build_permuted_shifted_csc(
             let c_new = ordering.inv_perm[c_old];
             let a_val = csr.values[k];
             if !a_val.is_finite() {
-                return Err(SolverErr::InvalidInput(
+                return Err(DepletionError::InvalidInput(
                     "non-finite Bateman CSR matrix entry".to_string(),
                 ));
             }
+            // Subtracting complex pole `theta = re + i * im` shifts the diagonal imaginary part to `-im`.
             let val = if r_old == c_old {
                 C64::new(h_scale * a_val - theta_shift.re, -theta_shift.im)
             } else {
                 C64::from_real(h_scale * a_val)
             };
             if !val.is_finite() {
-                return Err(SolverErr::InvalidInput(
+                return Err(DepletionError::InvalidInput(
                     "shifted Bateman entry overflowed".to_string(),
                 ));
             }
@@ -225,8 +241,10 @@ fn build_permuted_shifted_csc(
     })
 }
 
+/// Reusable scratch buffers and growing CSC `L`/`U` builders for Gilbert–Peierls left-looking LU.
 struct LuWork {
     p_row: Vec<usize>,
+    /// Inverse pivot map: `pinv[matrix_row] = Some(step)` once chosen as pivot, else `None`.
     pinv: Vec<Option<usize>>,
     l_col_ptr: Vec<usize>,
     l_row_idx: Vec<usize>,
@@ -235,15 +253,20 @@ struct LuWork {
     u_row_idx: Vec<usize>,
     u_vals: Vec<C64>,
     u_diag: Vec<C64>,
+    /// Dense column accumulator cleared sparsely via `touched_rows` after each column.
     x: Vec<C64>,
     marked: Vec<bool>,
+    /// Iterative DFS frames `(row, pivot_step, next_l_pos)` avoiding recursion on deep decay chains.
     dfs_stack: Vec<(usize, usize, usize)>,
+    /// Post-order list of reachable pivoted `(row, step)` nodes (reversed for topological solve).
     xi_pivoted: Vec<(usize, usize)>,
     unpivoted_rows: Vec<usize>,
+    /// All rows touched in `x` and `marked` during the current column step.
     touched_rows: Vec<usize>,
 }
 
 impl LuWork {
+    /// Allocates `n`-sized work vectors and factor buffers reserved for `nnz` initial entries.
     fn new(n: usize, nnz: usize) -> Self {
         Self {
             p_row: vec![0_usize; n],
@@ -264,7 +287,13 @@ impl LuWork {
         }
     }
 
-    fn factor_column(&mut self, k: usize, m: &CscMatrixC64) -> Result<(), SolverErr> {
+    /// Factors column `k` of `m` via iterative Gilbert–Peierls DFS reachability, reverse-postorder
+    /// sparse triangular solve, threshold partial pivoting (`0.1 * max_abs`), and sparse reset.
+    fn factor_column(
+        &mut self,
+        k: usize,
+        m: &CscMatrixC64,
+    ) -> Result<(), DepletionError> {
         self.xi_pivoted.clear();
         self.unpivoted_rows.clear();
         self.touched_rows.clear();
@@ -276,6 +305,8 @@ impl LuWork {
                 self.marked[row] = true;
                 self.touched_rows.push(row);
                 if let Some(step) = self.pinv[row] {
+                    // Iterative post-order DFS over the directed dependency graph of `L`: every
+                    // pivoted node is appended to `xi_pivoted` after all of its descendants finish.
                     self.dfs_stack.push((row, step, self.l_col_ptr[step]));
                     while let Some((cur_row, cur_step, cur_pos)) = self.dfs_stack.pop() {
                         if cur_pos < self.l_col_ptr[cur_step + 1] {
@@ -304,6 +335,8 @@ impl LuWork {
             }
         }
 
+        // Reverse post-order is a topological order of reachable columns: each pivot `step`
+        // eliminates into all downstream rows before those rows are consumed as `x_s`.
         for &(piv_row, step) in self.xi_pivoted.iter().rev() {
             let x_s = self.x[piv_row];
             if !x_s.is_zero() {
@@ -330,11 +363,16 @@ impl LuWork {
             }
         }
         if max_row == usize::MAX || !max_abs.is_finite() || max_abs == 0.0 {
-            return Err(SolverErr::NonConverged(format!(
+            return Err(DepletionError::NonConverged(format!(
                 "zero or non-finite pivot in SparseComplexLu at step {k}"
             )));
         }
-        let ipiv = if self.pinv[k].is_none() && self.marked[k] && self.x[k].abs() >= 0.1 * max_abs {
+        // Prefer the natural diagonal `k` when within `0.1 * max_abs` to preserve `P_amd` fill
+        // ordering while keeping `|L|` multipliers bounded by 10.
+        let ipiv = if self.pinv[k].is_none()
+            && self.marked[k]
+            && self.x[k].abs() >= 0.1 * max_abs
+        {
             k
         } else {
             max_row
@@ -342,7 +380,7 @@ impl LuWork {
 
         let pivot = self.x[ipiv];
         if !pivot.is_finite() || pivot.is_zero() {
-            return Err(SolverErr::NonConverged(format!(
+            return Err(DepletionError::NonConverged(format!(
                 "singular pivot in SparseComplexLu at step {k}"
             )));
         }
@@ -355,7 +393,7 @@ impl LuWork {
             if r != ipiv {
                 let val = piv_div.div_num(self.x[r]);
                 if !val.is_finite() {
-                    return Err(SolverErr::NonConverged(format!(
+                    return Err(DepletionError::NonConverged(format!(
                         "overflow in L multiplier at step {k}"
                     )));
                 }
@@ -367,6 +405,7 @@ impl LuWork {
         }
         self.l_col_ptr.push(self.l_row_idx.len());
 
+        // Sparse reset keeps per-column cleanup proportional to column fill rather than `O(n)`.
         for &r in &self.touched_rows {
             self.x[r] = C64::ZERO;
             self.marked[r] = false;
@@ -385,33 +424,33 @@ impl SparseComplexLu {
     /// Factorizes `(h_scale * A - theta_shift * I)` under `ordering`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if dimensions, shifts, or CSR invariants fail validation, or a zero/non-finite pivot is encountered.
+    /// Returns [`DepletionError`] if dimensions, shifts, or CSR invariants fail validation, or a zero/non-finite pivot is encountered.
     pub fn factorize_shifted(
         csr: &CsrMatrixF64,
         h_scale: f64,
         theta_shift: C64,
         ordering: &SymbolicOrdering,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, DepletionError> {
         let n = u32_to_usize(csr.n_rows);
         if n >= u32_to_usize(u32::MAX) || u32_to_usize(csr.n_cols) != n {
-            return Err(SolverErr::InvalidInput(
+            return Err(DepletionError::InvalidInput(
                 "SparseComplexLu requires square matrix with n < u32::MAX".to_string(),
             ));
         }
         if !h_scale.is_finite() || !theta_shift.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(DepletionError::InvalidInput(
                 "non-finite shift or scale in SparseComplexLu".to_string(),
             ));
         }
         if !validate_bateman_csr(n, &csr.indptr, &csr.indices)
             || csr.values.len() != csr.indices.len()
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DepletionError::InvalidInput(
                 "invalid canonical Bateman CSR in SparseComplexLu".to_string(),
             ));
         }
         if !ordering.is_valid_for(n) {
-            return Err(SolverErr::InvalidInput(
+            return Err(DepletionError::InvalidInput(
                 "SymbolicOrdering dimension mismatch in SparseComplexLu".to_string(),
             ));
         }
@@ -461,7 +500,7 @@ impl SparseComplexLu {
     /// or fails the `0.1 * max_abs` threshold pivot test.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on invalid inputs or singular pivots.
+    /// Returns [`DepletionError`] on invalid inputs or singular pivots.
     #[allow(
         clippy::too_many_lines,
         reason = "guarded numeric-only symbolic reuse path with automatic Gilbert-Peierls fallback"
@@ -472,30 +511,30 @@ impl SparseComplexLu {
         theta_shift: C64,
         ordering: &SymbolicOrdering,
         template: &Self,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, DepletionError> {
         let n = u32_to_usize(csr.n_rows);
         if n == 0 || n != template.n || template.ordering != *ordering {
             return Self::factorize_shifted(csr, h_scale, theta_shift, ordering);
         }
         if n >= u32_to_usize(u32::MAX) || u32_to_usize(csr.n_cols) != n {
-            return Err(SolverErr::InvalidInput(
+            return Err(DepletionError::InvalidInput(
                 "SparseComplexLu requires square matrix with n < u32::MAX".to_string(),
             ));
         }
         if !h_scale.is_finite() || !theta_shift.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(DepletionError::InvalidInput(
                 "non-finite shift or scale in SparseComplexLu".to_string(),
             ));
         }
         if !validate_bateman_csr(n, &csr.indptr, &csr.indices)
             || csr.values.len() != csr.indices.len()
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(DepletionError::InvalidInput(
                 "invalid canonical Bateman CSR in SparseComplexLu".to_string(),
             ));
         }
         if !ordering.is_valid_for(n) {
-            return Err(SolverErr::InvalidInput(
+            return Err(DepletionError::InvalidInput(
                 "SymbolicOrdering dimension mismatch in SparseComplexLu".to_string(),
             ));
         }
@@ -513,6 +552,8 @@ impl SparseComplexLu {
         let mut touched = Vec::with_capacity(32);
 
         for k in 0..n {
+            // Generation-counter stamping avoids an `O(n)` clear of `in_u_or_l` per column unless
+            // the `u32` counter wraps around to 0.
             stamp = stamp.wrapping_add(1);
             if stamp == 0 {
                 in_u_or_l.fill(0);
@@ -560,7 +601,8 @@ impl SparseComplexLu {
                 if !x_s.is_zero() {
                     let ls = template.l_col_ptr[step];
                     let le = template.l_col_ptr[step + 1];
-                    for (&target, &l_val) in template.l_row_idx[ls..le].iter().zip(&l_vals[ls..le])
+                    for (&target, &l_val) in
+                        template.l_row_idx[ls..le].iter().zip(&l_vals[ls..le])
                     {
                         if in_u_or_l[target] != stamp {
                             pattern_ok = false;
@@ -638,8 +680,8 @@ impl SparseComplexLu {
         })
     }
 
-    /// Solves `(h_scale * A - theta_shift * I) * out = rhs` using the cached LU factors and `work`
-    /// (`work.len() == n`), avoiding per-substep heap allocations.
+    /// Solves `(h_scale * A - theta_shift * I) * out = rhs` using the cached LU factors and scratch
+    /// buffers `w` and `y` (`len == n`), avoiding per-substep heap allocations.
     pub fn solve_real_rhs_with_work(
         &self,
         rhs: &[f64],

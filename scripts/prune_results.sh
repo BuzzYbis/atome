@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-Python pruner removing ParaView VTU/PVD dumps, duplicate GPU tier SVGs, and raw
+# Result pruner removing ParaView VTU/PVD dumps, duplicate GPU tier SVGs, and raw
 # unreferenced time-series CSVs from docs/results/ and docs/results_gpu/.
 set -euo pipefail
 

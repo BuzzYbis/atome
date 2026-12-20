@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-Python Linux x86_64 bootstrap for Atome (Colab High-RAM CPU & Blackwell RTX CUDA).
+# Linux x86_64 bootstrap for Atome (Colab High-RAM CPU & Blackwell RTX CUDA).
 set -euo pipefail
 
 # Usage: scripts/blackwell_bootstrap.sh [--dry-run] [--with-service-a] [--verify]
@@ -118,7 +118,7 @@ else
   echo "[atome-bootstrap] tip: install sccache for faster cross-session rebuilds"
 fi
 
-# Zero-Python Typst 0.15.1 static Linux binary cached into ${CACHE_BASE}/bin for `make report-gpu`.
+# Typst 0.15.1 static Linux binary cached into ${CACHE_BASE}/bin for `make report-gpu`.
 TYPST_BIN_DIR="${CACHE_BASE}/bin"
 export PATH="${TYPST_BIN_DIR}:${PATH}"
 if [[ "$(uname -s)" == "Linux" ]] && ! command -v typst >/dev/null 2>&1; then
@@ -206,7 +206,7 @@ if [[ "${VERIFY}" -eq 1 ]]; then
   if [[ "${HAS_GPU}" -eq 1 ]]; then
     (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- cuda-probe)
     (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- cuda-verify-oracle "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}")
-    (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- m8b-bench "${CACHE_BASE}/m8b_verify" --oracle-dir "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}" --fast)
+    (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- gpu-kernels-bench "${CACHE_BASE}/m8b_verify" --oracle-dir "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}" --fast)
   fi
   if [[ -d "${ROOT_DIR}/service_a/_opam" ]]; then
     run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune build --profile release --root "${ROOT_DIR}/service_a"
@@ -225,14 +225,14 @@ cat <<EOF
   (cd "${ROOT_DIR}/service_b" && RUSTFLAGS="-C target-cpu=native \${RUSTFLAGS:-}" cargo build --release -p atome-cli --no-default-features --features cuda --locked)
   make -C "${ROOT_DIR}" cuda-probe
   make -C "${ROOT_DIR}" cuda-verify-oracle
-  make -C "${ROOT_DIR}" m8b-bench FAST=1
+  make -C "${ROOT_DIR}" gpu-kernels-bench FAST=1
   make -C "${ROOT_DIR}" cuda-test-gpu
   make -C "${ROOT_DIR}" report-assets-gpu GPU_SLOT=t4 GPU_PRECISION=standard
   make -C "${ROOT_DIR}" report-gpu GPU_SLOT=a100 FULL_117K=1
   make -C "${ROOT_DIR}" report-gpu GPU_SLOT=g4 FULL_117K=1
   make -C "${ROOT_DIR}" report-gpu GPU_SLOT=h100 FULL_117K=1
 
-  # Zero-Python JEFF-3.3 ECCO-33 + OpenMC Tier 1 bundle build (High-RAM CPU host):
+  # JEFF-3.3 ECCO-33 + OpenMC Tier 1 bundle build (High-RAM CPU host):
   "${ROOT_DIR}/scripts/colab_jeff33_pipeline.sh" --dry-run
   make -C "${ROOT_DIR}" openmc-tier1-decks OUT_DIR="${CACHE_BASE}/openmc_tier1_decks"
 EOF

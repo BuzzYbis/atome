@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified CUDA launch contracts (`C30`, Milestone 8b): the checks the host runs before
 //! every kernel launch of `atome-cuda` (`launch::CheckedLaunch`), so a launch whose arguments do not
 //! cover the kernel's indexing is refused instead of reading or writing out of bounds.
@@ -15,6 +17,8 @@
 
 use creusot_std::prelude::*;
 
+// - constants section                                                                - //
+
 /// Threads per block of the deterministic reduction kernels (shared arrays of `256` slots).
 pub const REDUCE_BLOCK: u32 = 256;
 
@@ -24,6 +28,8 @@ pub const BLOCK_RULE_ANY: u8 = 0;
 pub const BLOCK_RULE_EXACT_256: u8 = 1;
 /// A power of two up to `256` threads (`blockDim`-halving trees over `256`-slot arrays).
 pub const BLOCK_RULE_POW2_LE_256: u8 = 2;
+
+// - functions section                                                                - //
 
 /// Grid of a `256`-thread block reduction over `n` elements, at most `max_blocks` blocks.
 #[ensures(match result {
@@ -139,6 +145,10 @@ pub fn block_size_ok(rule: u8, block: u32) -> bool {
     }
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,12 +167,15 @@ mod tests {
         assert_eq!(checked_extent3(usize::MAX, 2, 0), None);
         assert!(extent_covers(10, 10) && !extent_covers(9, 10));
         assert!(
-            block_size_ok(BLOCK_RULE_EXACT_256, 256) && !block_size_ok(BLOCK_RULE_EXACT_256, 128)
+            block_size_ok(BLOCK_RULE_EXACT_256, 256)
+                && !block_size_ok(BLOCK_RULE_EXACT_256, 128)
         );
         assert!(
             block_size_ok(BLOCK_RULE_POW2_LE_256, 128)
                 && !block_size_ok(BLOCK_RULE_POW2_LE_256, 96)
         );
-        assert!(block_size_ok(BLOCK_RULE_ANY, 96) && !block_size_ok(BLOCK_RULE_ANY, 2048));
+        assert!(
+            block_size_ok(BLOCK_RULE_ANY, 96) && !block_size_ok(BLOCK_RULE_ANY, 2048)
+        );
     }
 }

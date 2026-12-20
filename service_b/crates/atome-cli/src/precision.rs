@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: MIT
+
 //! Unified simulation precision presets (`fast | standard | fine | ultra | extreme`) and
 //! per-milestone resolution / solver-tolerance overrides shared across CPU and CUDA backends.
+//!
+//! `SimPrecision` carries per-driver mesh, axial, burnup, and Krylov tolerances, plus helpers to
+//! clamp GPU pin-shell counts to `GPU_MAX_PIN_SHELLS` and emit `precision_config.csv`.
 
 use std::fs;
 use std::io::Write;
@@ -8,8 +13,12 @@ use std::path::Path;
 use atome_data::EigenTol;
 use atome_mesh::HexSubdivision;
 
+// - constants section                                                                - //
+
 /// Maximum fuel + cladding shells supported by the GPU Tier 2b constant-register TDMA kernel.
 pub(crate) const GPU_MAX_PIN_SHELLS: usize = 64;
+
+// - enumerations section                                                             - //
 
 /// Named simulation precision tier selectable via `--precision <tier>` or `PRECISION=<tier>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +36,8 @@ pub enum PrecisionTier {
 }
 
 impl PrecisionTier {
+    // functions
+
     /// Parses a named precision tier case-insensitively.
     ///
     /// # Errors
@@ -56,6 +67,8 @@ impl PrecisionTier {
         }
     }
 }
+
+// - structures section                                                               - //
 
 /// Unified precision, mesh, and solver-tolerance parameters spanning Milestones M2–M8b.
 #[derive(Clone, Debug, PartialEq)]
@@ -139,7 +152,7 @@ pub struct SimPrecision {
     /// Pin radial shells `(n_fuel, n_clad)` for Phénix CRW mesh.
     pub phenix_pin_shells: (usize, usize),
 
-    // M7b m7b-bench
+    // M7b nem-cmfd-bench
     /// Reference axial planes for M7b axial convergence benchmark.
     pub m7b_conv_ref_nz: usize,
     /// Maximum tested axial layers in M7b convergence sweep.
@@ -153,7 +166,7 @@ pub struct SimPrecision {
     /// High-resolution 307-SA sector axial oracle layers in M7b.
     pub m7b_sector_ref_nz: usize,
 
-    // M8a m8a-bench
+    // M8a subchannel-bench
     /// Number of limiting MOX assemblies zoomed to 546 subchannels / 271 pins.
     pub m8a_nhot: usize,
     /// Axial planes for M8a Tier 2a subchannel solve.
@@ -161,7 +174,7 @@ pub struct SimPrecision {
     /// Pin radial shells `(n_fuel, n_clad)` for M8a Tier 2a pin TDMA.
     pub m8a_pin_shells: (usize, usize),
 
-    // M8b m8b-bench
+    // M8b gpu-kernels-bench
     /// Planar subdivision for M8b GPU `Conf1` neutronics core.
     pub m8b_subdiv: HexSubdivision,
     /// Axial layers for M8b GPU `Conf1` neutronics core.
@@ -183,6 +196,8 @@ impl Default for SimPrecision {
 }
 
 impl SimPrecision {
+    // constructors
+
     /// Constructs the named preset for `tier`.
     #[must_use]
     pub fn from_tier(tier: PrecisionTier) -> Self {
@@ -225,6 +240,7 @@ impl SimPrecision {
         Self::preset_extreme()
     }
 
+    /// Fast smoke-test preset with coarse meshes and relaxed `1e-8` criticality tolerance.
     const fn preset_fast() -> Self {
         Self {
             tier: PrecisionTier::Fast,
@@ -281,6 +297,7 @@ impl SimPrecision {
         }
     }
 
+    /// Verified CPU default preset matching `ATOME-REPORT-01` reference fidelity (`1e-12` `k_tol`).
     const fn preset_standard() -> Self {
         Self {
             tier: PrecisionTier::Standard,
@@ -337,6 +354,7 @@ impl SimPrecision {
         }
     }
 
+    /// High-resolution CPU/GPU intermediate preset enabling full `117k` pin reconstruction.
     const fn preset_fine() -> Self {
         Self {
             tier: PrecisionTier::Fine,
@@ -393,6 +411,7 @@ impl SimPrecision {
         }
     }
 
+    /// Default GPU high-precision preset (`Tri(2)` `M8b`, `8,192` `CRAM` zones, `1e-13` `k_tol`).
     const fn preset_ultra() -> Self {
         Self {
             tier: PrecisionTier::Ultra,
@@ -449,6 +468,7 @@ impl SimPrecision {
         }
     }
 
+    /// Maximum research preset (`16,384` `CRAM` zones, `1e-14` `k_tol`, `1e-9` `th_tol`).
     const fn preset_extreme() -> Self {
         Self {
             tier: PrecisionTier::Extreme,
@@ -505,30 +525,25 @@ impl SimPrecision {
         }
     }
 
-    /// Returns `(subdiv, nz)` for `spx-bench` / `m8b-bench`, automatically capping `Tri(2)` to
-    /// `Tri(1)` when `n_groups >= 16` (e.g., `ECCO-33`) so single-core VRAM stays `< 6 GiB`.
+    // functions
+
+    /// Returns `(subdiv, nz)` for `spx-bench` / `gpu-kernels-bench`, automatically capping `Tri(2)` to
+    /// `Tri(1) x 40L` when `n_groups >= 16` (e.g., `ECCO-33`) so all 33 BSR groups remain resident
+    /// (`~1.75 GiB <= MAX_RESIDENT_BSR_BYTES`) inside the `6 GiB` single-core VRAM budget.
     #[must_use]
     pub const fn effective_spx_grid(&self, n_groups: usize) -> (HexSubdivision, usize) {
         if n_groups >= 16 && matches!(self.spx_subdiv, HexSubdivision::Tri(k) if k >= 2) {
-            let nz = match self.tier {
-                PrecisionTier::Extreme => 80,
-                _ => 60,
-            };
-            (HexSubdivision::Tri(1), nz)
+            (HexSubdivision::Tri(1), 40)
         } else {
             (self.spx_subdiv, self.spx_nz)
         }
     }
 
-    /// Same `33`-group `< 6 GiB` VRAM cap applied to `m8b_subdiv` / `m8b_nz`.
+    /// Same `33`-group `< 6 GiB` VRAM cap (`Tri(1) x 40L`) applied to `m8b_subdiv` / `m8b_nz`.
     #[must_use]
     pub const fn effective_m8b_grid(&self, n_groups: usize) -> (HexSubdivision, usize) {
         if n_groups >= 16 && matches!(self.m8b_subdiv, HexSubdivision::Tri(k) if k >= 2) {
-            let nz = match self.tier {
-                PrecisionTier::Extreme => 80,
-                _ => 60,
-            };
-            (HexSubdivision::Tri(1), nz)
+            (HexSubdivision::Tri(1), 40)
         } else {
             (self.m8b_subdiv, self.m8b_nz)
         }
@@ -583,7 +598,9 @@ impl SimPrecision {
             }
             _ => {
                 let k = low.parse::<usize>().map_err(|_| {
-                    format!("invalid subdivision '{spec}' (expected hex1 | tri1 | tri2 | <N>)")
+                    format!(
+                        "invalid subdivision '{spec}' (expected hex1 | tri1 | tri2 | <N>)"
+                    )
                 })?;
                 if k == 0 {
                     return Err("subdivision N must be >= 1".to_owned());
@@ -601,7 +618,11 @@ impl SimPrecision {
     ///
     /// # Errors
     /// Returns an error if either shell count is zero.
-    pub fn apply_pin_shells_override(&mut self, nf: usize, nc: usize) -> Result<(), String> {
+    pub fn apply_pin_shells_override(
+        &mut self,
+        nf: usize,
+        nc: usize,
+    ) -> Result<(), String> {
         if nf == 0 || nc == 0 {
             return Err(format!("pin shell counts ({nf}, {nc}) must be >= 1"));
         }
@@ -614,6 +635,8 @@ impl SimPrecision {
         Ok(())
     }
 }
+
+// - functions section                                                                - //
 
 /// Clamps `(n_fuel, n_clad)` so `n_fuel + n_clad <= GPU_MAX_PIN_SHELLS` (`64`).
 #[must_use]
@@ -637,7 +660,12 @@ pub(crate) fn subdiv_label(s: HexSubdivision) -> String {
     }
 }
 
-fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+/// Consumes the next CLI token after `flag` and advances `i` by 2.
+fn next_val<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<&'a str, String> {
     let Some(val) = args.get(*i + 1) else {
         return Err(format!("{flag} requires an argument"));
     };
@@ -645,6 +673,7 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
     Ok(val.as_str())
 }
 
+/// Parses a CLI integer flag enforcing `>= min`.
 fn parse_usize_flag(
     args: &[String],
     i: &mut usize,
@@ -661,6 +690,7 @@ fn parse_usize_flag(
     Ok(v)
 }
 
+/// Parses a strictly positive, finite `f64` tolerance flag.
 fn parse_pos_f64_flag(args: &[String], i: &mut usize, flag: &str) -> Result<f64, String> {
     let raw = next_val(args, i, flag)?;
     let v = raw
@@ -672,6 +702,8 @@ fn parse_pos_f64_flag(args: &[String], i: &mut usize, flag: &str) -> Result<f64,
     Ok(v)
 }
 
+/// Handles numeric mesh/shell override flags (`--hex-subdiv`, `--nz`, `--rz-nr`, `--rz-nz`, `--pin-shells`).
+/// Returns `Ok(true)` if `arg` matched, `Ok(false)` to let callers handle other flags.
 fn parse_precision_numeric_flag(
     arg: &str,
     args: &[String],
@@ -695,6 +727,7 @@ fn parse_precision_numeric_flag(
         "--rz-nr" => {
             let nr = parse_usize_flag(args, i, "--rz-nr", 4)?;
             prec.viz_rz_nr = nr;
+            // Round up so depletion (5-wide) and OECD (10-wide) radial zone boundaries stay aligned.
             prec.deplete_nr = nr.div_ceil(5).max(2) * 5;
             prec.oecd_nr = nr.div_ceil(10).max(1) * 10;
             Ok(true)
@@ -702,6 +735,7 @@ fn parse_precision_numeric_flag(
         "--rz-nz" => {
             let nz = parse_usize_flag(args, i, "--rz-nz", 4)?;
             prec.viz_rz_nz = nz;
+            // Round up so depletion (8-high) and OECD (20-high) axial zone boundaries stay aligned.
             prec.deplete_nz = nz.div_ceil(8).max(1) * 8;
             prec.oecd_nz = nz.div_ceil(20).max(1) * 20;
             Ok(true)
@@ -782,7 +816,9 @@ pub(crate) fn parse_precision_flag(
             Ok(true)
         }
         "--tol" => {
-            let tier = crate::m10_cpu_drivers::M10Tol::parse(next_val(args, i, "--tol")?)?;
+            let tier = crate::benchmarks::cpu_drivers::SolverTolTier::parse(next_val(
+                args, i, "--tol",
+            )?)?;
             prec.eigen_tol = tier.eigen_tol();
             Ok(true)
         }
@@ -820,11 +856,15 @@ pub(crate) fn parse_precision_flag(
 ///
 /// # Errors
 /// Returns an error if creating parent directories or writing the CSV fails.
-pub(crate) fn write_precision_config_csv(path: &Path, prec: &SimPrecision) -> Result<(), String> {
+pub(crate) fn write_precision_config_csv(
+    path: &Path,
+    prec: &SimPrecision,
+) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir precision csv: {e}"))?;
     }
-    let mut f = fs::File::create(path).map_err(|e| format!("create precision csv: {e}"))?;
+    let mut f =
+        fs::File::create(path).map_err(|e| format!("create precision csv: {e}"))?;
     let gpu_shells = prec.clamped_gpu_pin_shells();
     let rows = [
         ("tier", prec.tier.as_str().to_owned()),
@@ -926,6 +966,10 @@ pub(crate) fn write_precision_config_csv(path: &Path, prec: &SimPrecision) -> Re
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -942,13 +986,13 @@ mod tests {
         assert_eq!(u.oecd_nr % 10, 0);
         assert_eq!(u.oecd_nz % 20, 0);
         assert_eq!(u.effective_spx_grid(2), (HexSubdivision::Tri(2), 40));
-        assert_eq!(u.effective_spx_grid(33), (HexSubdivision::Tri(1), 60));
+        assert_eq!(u.effective_spx_grid(33), (HexSubdivision::Tri(1), 40));
         let (nf, nc) = u.clamped_gpu_pin_shells();
         assert!(nf + nc <= GPU_MAX_PIN_SHELLS);
 
         let e = SimPrecision::extreme();
         assert_eq!(e.m8b_cram_zones, 16_384);
-        assert_eq!(e.effective_m8b_grid(33), (HexSubdivision::Tri(1), 80));
+        assert_eq!(e.effective_m8b_grid(33), (HexSubdivision::Tri(1), 40));
         assert_eq!(e.th_pin_shells.0 + e.th_pin_shells.1, 200);
         let (gnf, gnc) = clamp_gpu_shells(e.th_pin_shells);
         assert!(gnf + gnc <= GPU_MAX_PIN_SHELLS);
@@ -1015,7 +1059,8 @@ mod tests {
 
     #[test]
     fn precision_config_csv_is_valid_two_column_csv() -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!("atome_prec_csv_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("atome_prec_csv_{}", std::process::id()));
         fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
         for tier in [
             PrecisionTier::Fast,

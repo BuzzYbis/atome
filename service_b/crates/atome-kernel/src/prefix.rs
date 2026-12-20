@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified exclusive prefix sums and envelope (skyline) layouts (Milestone 7 preparation,
 //! C16).
 //!
@@ -15,6 +17,8 @@ use creusot_std::prelude::*;
 
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
+
+// - functions section                                                                - //
 
 /// Logic predicate: `ptr` is the exclusive prefix sum of `counts`.
 #[logic(open)]
@@ -122,7 +126,8 @@ pub fn validate_envelope_layout(first: &[usize], row_ptr: &[usize]) -> bool {
     #[variant(n@ - i@)]
     while i < n {
         let fi = first[i];
-        if fi > i || row_ptr[i + 1] < row_ptr[i] || row_ptr[i + 1] - row_ptr[i] != i - fi {
+        if fi > i || row_ptr[i + 1] < row_ptr[i] || row_ptr[i + 1] - row_ptr[i] != i - fi
+        {
             return false;
         }
         i += 1;
@@ -142,7 +147,9 @@ pub fn exclusive_prefix_sum(counts: &[usize]) -> Result<Vec<usize>, SolverErr> {
     ptr.push(acc);
     for &c in counts {
         acc = acc.checked_add(c).ok_or_else(|| {
-            SolverErr::InvalidInput("C16: exclusive prefix sum overflows usize".to_string())
+            SolverErr::InvalidInput(
+                "C16: exclusive prefix sum overflows usize".to_string(),
+            )
         })?;
         ptr.push(acc);
     }
@@ -166,10 +173,14 @@ pub fn envelope_row_ptr(first: &[usize]) -> Result<Vec<usize>, SolverErr> {
     row_ptr.push(acc);
     for (i, &fi) in first.iter().enumerate() {
         let width = i.checked_sub(fi).ok_or_else(|| {
-            SolverErr::InvalidInput("C16: envelope row starts right of its diagonal".to_string())
+            SolverErr::InvalidInput(
+                "C16: envelope row starts right of its diagonal".to_string(),
+            )
         })?;
         acc = acc.checked_add(width).ok_or_else(|| {
-            SolverErr::InvalidInput("C16: envelope block count overflows usize".to_string())
+            SolverErr::InvalidInput(
+                "C16: envelope block count overflows usize".to_string(),
+            )
         })?;
         row_ptr.push(acc);
     }
@@ -204,10 +215,15 @@ mod kani_proofs {
     }
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::{
-        envelope_row_ptr, exclusive_prefix_sum, validate_envelope_layout, validate_exclusive_prefix,
+        envelope_row_ptr, exclusive_prefix_sum, validate_envelope_layout,
+        validate_exclusive_prefix,
     };
 
     #[test]

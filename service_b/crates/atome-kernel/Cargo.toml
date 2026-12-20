@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+
+# - package section                                                                    - #
+
 [package]
 name = "atome-kernel"
 version.workspace = true
@@ -10,8 +15,15 @@ keywords.workspace = true
 categories.workspace = true
 description = "Creusot-verified pure discrete and algebraic kernels for Atome (C1-C14)"
 
+
+# - dependencies section                                                               - #
+
+# runtime
 [dependencies]
 creusot-std = { git = "https://github.com/creusot-rs/creusot", rev = "c2dea58cfa425ad22c7382872720216c6093ae61" }
+
+
+# - lints section                                                                      - #
 
 [lints]
 workspace = true

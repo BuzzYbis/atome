@@ -1,4 +1,10 @@
-//! Creusot-verified 2x2 BSR / CSR sparsity pattern, binary lookup, and symmetry contracts (Milestone 2, C5).
+// SPDX-License-Identifier: MIT
+
+//! Creusot-verified `2x2` `BSR` / `CSR` sparsity pattern, binary lookup, and symmetry contracts (Milestone 2, `C5`).
+//!
+//! Layers strict per-row column ascending order, diagonal presence, and structural symmetry
+//! predicates on top of `crate::csr::csr_valid`, and verifies binary entry lookup returns
+//! the unique slot for any existing `(row, col)` block.
 
 use creusot_std::prelude::*;
 
@@ -6,9 +12,15 @@ use crate::csr::validate_csr;
 #[cfg(creusot)]
 use crate::csr::{csr_indptr_le, csr_valid};
 
+// - functions section                                                                - //
+
 /// Logic predicate asserting column indices in each row `r in [0, n_rows)` are strictly ascending.
 #[logic(open)]
-pub fn row_cols_strictly_sorted(indptr: Seq<u32>, indices: Seq<u32>, n_rows: Int) -> bool {
+pub fn row_cols_strictly_sorted(
+    indptr: Seq<u32>,
+    indices: Seq<u32>,
+    n_rows: Int,
+) -> bool {
     pearlite! {
         forall<r: Int, a: Int, b: Int>
             0 <= r && r < n_rows
@@ -37,7 +49,11 @@ pub fn bsr_has_all_diagonals(n_cells: Int, indptr: Seq<u32>, indices: Seq<u32>) 
 
 /// Logic predicate asserting structural symmetry: every `(r, c)` has a matching `(c, r)` entry.
 #[logic(open)]
-pub fn bsr_structurally_symmetric(n_cells: Int, indptr: Seq<u32>, indices: Seq<u32>) -> bool {
+pub fn bsr_structurally_symmetric(
+    n_cells: Int,
+    indptr: Seq<u32>,
+    indices: Seq<u32>,
+) -> bool {
     pearlite! {
         forall<r: Int, k: Int>
             0 <= r && r < n_cells && indptr[r]@ <= k && k < indptr[r + 1]@ ==>
@@ -67,8 +83,7 @@ pub fn validate_bsr_pattern(n_cells: usize, indptr: &[u32], indices: &[u32]) -> 
     while r < n_cells {
         let start = indptr[r] as usize;
         let end = indptr[r + 1] as usize;
-        let _ =
-            snapshot! { csr_indptr_le(n_cells@, n_cells@, indptr@, indices@, r@ + 1, n_cells@) };
+        let _ = snapshot! { csr_indptr_le(n_cells@, n_cells@, indptr@, indices@, r@ + 1, n_cells@) };
         if end > start {
             let mut k = start;
             #[invariant(start@ <= k@ && k@ < end@)]
@@ -104,7 +119,12 @@ pub fn validate_bsr_pattern(n_cells: usize, indptr: &[u32], indices: &[u32]) -> 
     clippy::comparison_chain,
     reason = "Creusot binary-search loop invariant requires explicit if-else and widening casts"
 )]
-pub fn find_bsr_entry(indptr: &[u32], indices: &[u32], row: usize, col: u32) -> Option<usize> {
+pub fn find_bsr_entry(
+    indptr: &[u32],
+    indices: &[u32],
+    row: usize,
+    col: u32,
+) -> Option<usize> {
     let start = indptr[row] as usize;
     let end = indptr[row + 1] as usize;
     let mut lo: usize = start;
@@ -137,15 +157,18 @@ pub fn find_bsr_entry(indptr: &[u32], indices: &[u32], row: usize, col: u32) -> 
     clippy::cast_possible_truncation,
     reason = "Creusot precondition n_cells < u32::MAX guarantees r fits in u32"
 )]
-pub fn validate_bsr_has_all_diagonals(n_cells: usize, indptr: &[u32], indices: &[u32]) -> bool {
+pub fn validate_bsr_has_all_diagonals(
+    n_cells: usize,
+    indptr: &[u32],
+    indices: &[u32],
+) -> bool {
     let mut r: usize = 0;
     #[invariant(r@ <= n_cells@)]
     #[invariant(forall<r0: Int> 0 <= r0 && r0 < r@ ==>
         exists<k: Int> indptr@[r0]@ <= k && k < indptr@[r0 + 1]@ && indices@[k]@ == r0)]
     #[variant(n_cells@ - r@)]
     while r < n_cells {
-        let _ =
-            snapshot! { csr_indptr_le(n_cells@, n_cells@, indptr@, indices@, r@ + 1, n_cells@) };
+        let _ = snapshot! { csr_indptr_le(n_cells@, n_cells@, indptr@, indices@, r@ + 1, n_cells@) };
         #[allow(
             clippy::single_match,
             reason = "Creusot proof_assert inside None arm preserved cleanly"
@@ -187,8 +210,7 @@ pub fn validate_bsr_structurally_symmetric(
             && indices@[k2]@ == r0)]
     #[variant(n_cells@ - r@)]
     while r < n_cells {
-        let _ =
-            snapshot! { csr_indptr_le(n_cells@, n_cells@, indptr@, indices@, r@ + 1, n_cells@) };
+        let _ = snapshot! { csr_indptr_le(n_cells@, n_cells@, indptr@, indices@, r@ + 1, n_cells@) };
         let start = indptr[r] as usize;
         let end = indptr[r + 1] as usize;
         let mut k = start;
@@ -242,7 +264,11 @@ pub fn validate_bsr_structurally_symmetric(
         && bsr_structurally_symmetric(n_cells@, indptr@, indices@)
 ))]
 #[must_use]
-pub fn validate_bsr_symmetric_with_diag(n_cells: usize, indptr: &[u32], indices: &[u32]) -> bool {
+pub fn validate_bsr_symmetric_with_diag(
+    n_cells: usize,
+    indptr: &[u32],
+    indices: &[u32],
+) -> bool {
     validate_bsr_pattern(n_cells, indptr, indices)
         && validate_bsr_has_all_diagonals(n_cells, indptr, indices)
         && validate_bsr_structurally_symmetric(n_cells, indptr, indices)

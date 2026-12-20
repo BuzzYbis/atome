@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-Python M10 full-core 919-SA OpenMC CE + Superphenix CMP/C1D/Nominal C - E runner.
+# Full-core 919-SA OpenMC CE + Superphenix CMP/C1D/Nominal C - E runner.
 set -euo pipefail
 
 usage() {

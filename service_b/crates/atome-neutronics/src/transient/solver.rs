@@ -1,22 +1,26 @@
+// SPDX-License-Identifier: MIT
+
 //! `TransientSolver` trait, Predictor-Corrector Quasi-Static Method (`PCQM`, `ATOME-SPEC-02`
 //! Alg. 3.1), and verification fallback `DirectImplicit` (`BDF-1` startup / variable-step `BDF-2`,
 //! `ATOME-SPEC-02` Eq. 3.12).
 
+use crate::NeutronicsError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use atome_data::{
-    CoreBoundaryInputs, FluxVec, SolverErr, StepStats, ThField, ThermalHydraulicsModel,
+    CoreBoundaryInputs, FluxVec, StepStats, ThField, ThermalHydraulicsModel,
 };
 use atome_kernel::cast::{u64_to_f64, usize_to_f64};
 use atome_kernel::pcqm_ctrl::{
-    bdf2_coeffs_f64, pcqm_accept_next_dt_f64, pcqm_halve_budget_next, pcqm_reject_halve_f64,
+    bdf2_coeffs_f64, pcqm_accept_next_dt_f64, pcqm_halve_budget_next,
+    pcqm_reject_halve_f64,
 };
 use atome_mesh::GeometryEngine;
 
 use super::kinetics::{
-    ExpDiffWeights, PrkParams, PrkState, advance_decay_heat_precursors, advance_delayed_precursors,
-    exp_diff_weights, integrate_prk_radau_iia,
+    ExpDiffWeights, PrkParams, PrkState, advance_decay_heat_precursors,
+    advance_delayed_precursors, exp_diff_weights, integrate_prk_radau_iia,
 };
 use super::state::{
     CrossSectionProvider, TransientConfig, TransientExpansionConfig, TransientState,
@@ -26,12 +30,20 @@ use crate::eigen::{MultiGroupOperator, NeutronicsOperator};
 use crate::krylov::{PrecondKind, bicgstab_matrix_free, dot, gmres_matrix_free};
 use crate::sp3::MeshSparsityPattern;
 
+// - constants section                                                                - //
+
+/// Maximum consecutive macro-step halvings allowed before aborting a `PCQM` step.
 const MAX_PCQM_REJECTIONS: usize = 64;
+
+// - statics section                                                                  - //
 
 /// Phase timer indices for [`take_transient_phase_secs`]:
 /// `[0]=xs, [1]=asm, [2]=prec_build, [3]=cmfd_build, [4]=gmres_a, [5]=gmres_m, [6]=gmres_cmfd, [7]=prk, [8]=th`.
 static TRANS_PHASE_NS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
+// - functions section                                                                - //
+
+/// Accumulates wall-clock duration since `t0` `[ns]` into `TRANS_PHASE_NS[slot]`.
 #[inline]
 fn add_phase_ns(slot: usize, t0: Instant) {
     let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -42,17 +54,22 @@ fn add_phase_ns(slot: usize, t0: Instant) {
 /// `[xs, asm, prec_build, cmfd_build, gmres_a, gmres_m, gmres_cmfd, prk, th]`.
 #[must_use]
 pub fn take_transient_phase_secs() -> [f64; 9] {
-    std::array::from_fn(|i| u64_to_f64(TRANS_PHASE_NS[i].swap(0, Ordering::Relaxed)) * 1.0e-9)
+    std::array::from_fn(|i| {
+        u64_to_f64(TRANS_PHASE_NS[i].swap(0, Ordering::Relaxed)) * 1.0e-9
+    })
 }
+
+// - traits section                                                                   - //
 
 /// Core space-time neutronics-TH transient solver contract (`ATOME-SPEC-02` Sec. 6.3).
 pub trait TransientSolver: Send + Sync {
+    // required functions
     /// Advances `state` across one adaptive macro-step starting from trial `dt_shape` using PCQM
     /// (`ATOME-SPEC-02` Alg. 3.1). Rollback-safe: on `Err`, `state` is never mutated.
     ///
     /// # Errors
-    /// Returns [`SolverErr::MinStepExceeded`] if shape distortion forces `dt_shape < dt_min_s`,
-    /// or [`SolverErr`] on linear, TH, or cross-section failure.
+    /// Returns [`NeutronicsError::MinStepExceeded`] if shape distortion forces `dt_shape < dt_min_s`,
+    /// or [`NeutronicsError`] on linear, TH, or cross-section failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches ATOME-SPEC-02 Sec. 6.3 TransientSolver::step_pcqm contract"
@@ -66,14 +83,14 @@ pub trait TransientSolver: Send + Sync {
         bc: &CoreBoundaryInputs,
         state: &mut TransientState,
         dt_shape: f64,
-    ) -> Result<StepStats, SolverErr>;
+    ) -> Result<StepStats, NeutronicsError>;
 
     /// Advances `state` directly without amplitude-shape factorization using BDF-1 (`order == 1`)
     /// or variable-step BDF-2 (`order == 2`, falling back to BDF-1 when `state.prev_flux.is_none()`)
     /// (`ATOME-SPEC-02` Eq. 3.12).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on invalid `order`, step ratio `dt_n / dt_{n-1} > 2.0`, or solver failure.
+    /// Returns [`NeutronicsError`] on invalid `order`, step ratio `dt_n / dt_{n-1} > 2.0`, or solver failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches ATOME-SPEC-02 Sec. 6.3 TransientSolver::step_direct_bdf contract"
@@ -88,9 +105,12 @@ pub trait TransientSolver: Send + Sync {
         state: &mut TransientState,
         dt: f64,
         order: u8,
-    ) -> Result<StepStats, SolverErr>;
+    ) -> Result<StepStats, NeutronicsError>;
 }
 
+// - structures section                                                               - //
+
+/// Candidate accepted-step payload produced by the inner coupled neutronics/`TH` Picard loop.
 struct StepOutcome {
     op: MultiGroupOperator,
     flux_next: FluxVec,
@@ -106,8 +126,13 @@ struct StepOutcome {
     krylov_iters: usize,
 }
 
+// - types section                                                                    - //
+
 type TrialOutcome = StepOutcome;
 
+// - structures section                                                               - //
+
+/// Immutable per-attempt time-discretization descriptor passed into the inner Picard loop.
 #[derive(Clone, Copy)]
 struct StepSpec<'a> {
     dt_s: f64,
@@ -116,6 +141,7 @@ struct StepSpec<'a> {
     use_pcqm: bool,
 }
 
+/// Borrowed physics callbacks and boundary inputs for one coupled transient step.
 struct SolverModels<'a> {
     neut: &'a dyn NeutronicsOperator,
     xs: &'a dyn CrossSectionProvider,
@@ -132,6 +158,7 @@ pub struct FvmTransientSolver {
 }
 
 impl FvmTransientSolver {
+    // constructors
     /// Constructs a transient solver with the given [`TransientConfig`].
     #[must_use]
     pub fn new(config: TransientConfig) -> Self {
@@ -141,6 +168,7 @@ impl FvmTransientSolver {
         }
     }
 
+    // functions
     /// Attaches a precomputed static mesh sparsity pattern so assembly reuses CSR/BSR slots across
     /// every transient macro-step.
     #[must_use]
@@ -149,16 +177,17 @@ impl FvmTransientSolver {
         self
     }
 
+    /// Assembles [`MultiGroupOperator`], reusing the attached static sparsity pattern if present.
     fn assemble_op(
         &self,
         neut: &dyn NeutronicsOperator,
         mesh: &dyn GeometryEngine,
         xs: &atome_data::MacroXsField,
-    ) -> Result<MultiGroupOperator, SolverErr> {
+    ) -> Result<MultiGroupOperator, NeutronicsError> {
         if let Some(pat) = &self.pattern {
             // Transient steps factorize the time-shifted operator `(gamma_t V^-1 + M_gg)` inside
-            // `solve_space_time_linear`; passing `PrecondKind::None` avoids building `G` unused
-            // steady-state preconditioners on every Picard iteration.
+            // `solve_space_time_linear`; passing `PrecondKind::BlockJacobi` avoids full `IC(0)`
+            // factorization of `G` unused steady-state preconditioners on every Picard iteration.
             MultiGroupOperator::assemble_with_pattern(
                 neut.mode(),
                 mesh,
@@ -171,10 +200,11 @@ impl FvmTransientSolver {
         }
     }
 
+    /// Precomputes exponential-differencing weights for every delayed precursor family at `dt_s`.
     fn build_exp_weights(
         delayed_lambda_s_inv: &[f64],
         dt_s: f64,
-    ) -> Result<Vec<ExpDiffWeights>, SolverErr> {
+    ) -> Result<Vec<ExpDiffWeights>, NeutronicsError> {
         let mut weights = Vec::with_capacity(delayed_lambda_s_inv.len());
         for &lam in delayed_lambda_s_inv {
             weights.push(exp_diff_weights(lam, dt_s)?);
@@ -182,6 +212,8 @@ impl FvmTransientSolver {
         Ok(weights)
     }
 
+    /// Builds the time-discretized space-time linear RHS: `BDF` history terms, lagged delayed
+    /// precursor emissions, and optional external volumetric source `q_ext_next`.
     fn build_space_time_rhs(
         &self,
         op: &MultiGroupOperator,
@@ -190,14 +222,15 @@ impl FvmTransientSolver {
         bdf_coeffs: (f64, f64, f64),
         dt_s: f64,
         q_ext_next: Option<&[f64]>,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let (_alpha_0, alpha_1, alpha_2) = bdf_coeffs;
         let v_phi_n = op.apply_v_inv_with_volumes(
             &state.ref_volumes,
             self.config.include_phi2_time_deriv,
             &state.flux.0,
         )?;
-        let mut rhs: Vec<f64> = v_phi_n.into_iter().map(|v| -(alpha_1 / dt_s) * v).collect();
+        let mut rhs: Vec<f64> =
+            v_phi_n.into_iter().map(|v| -(alpha_1 / dt_s) * v).collect();
         if alpha_2 != 0.0
             && let Some(prev_f) = &state.prev_flux
         {
@@ -230,7 +263,7 @@ impl FvmTransientSolver {
 
         if let Some(q_ext) = q_ext_next {
             if q_ext.len() != rhs.len() {
-                return Err(SolverErr::InvalidInput(
+                return Err(NeutronicsError::InvalidInput(
                     "q_ext_next vector length mismatch".to_string(),
                 ));
             }
@@ -241,6 +274,8 @@ impl FvmTransientSolver {
         Ok(rhs)
     }
 
+    /// Solves `(gamma_t V^-1 + M - F_eff) phi = rhs` with `GMRES(m)` preconditioned by a
+    /// time-shifted block sweep (plus optional `1G` space-time `CMFD`), falling back to `BiCGSTAB`.
     fn solve_space_time_linear(
         &self,
         op: &MultiGroupOperator,
@@ -249,7 +284,7 @@ impl FvmTransientSolver {
         weights: &[ExpDiffWeights],
         rhs: &[f64],
         x_guess: &[f64],
-    ) -> Result<(FluxVec, usize), SolverErr> {
+    ) -> Result<(FluxVec, usize), NeutronicsError> {
         let total = op.total_dof();
         let inv_k0 = 1.0 / state.k0_ref;
         let w1: Vec<f64> = weights.iter().map(|w| w.w1).collect();
@@ -285,7 +320,7 @@ impl FvmTransientSolver {
         } else {
             25
         };
-        let apply_a = |x: &[f64]| -> Result<Vec<f64>, SolverErr> {
+        let apply_a = |x: &[f64]| -> Result<Vec<f64>, NeutronicsError> {
             let ta = Instant::now();
             let y = op.apply_space_time_a(
                 gamma_t,
@@ -298,7 +333,7 @@ impl FvmTransientSolver {
             add_phase_ns(4, ta);
             Ok(y)
         };
-        let apply_prec = |r: &[f64]| -> Result<Vec<f64>, SolverErr> {
+        let apply_prec = |r: &[f64]| -> Result<Vec<f64>, NeutronicsError> {
             let tm = Instant::now();
             let mut y = if use_fast_ilu {
                 op.apply_time_shifted_m_precond(&precond, r, 2)?
@@ -326,7 +361,9 @@ impl FvmTransientSolver {
                     )?;
                     add_phase_ns(4, ta);
                     let tc = Instant::now();
-                    if let Some(e_c) = cmfd.solve_coarse_rhs(b_c, cmfd_tol, cmfd_max_iters) {
+                    if let Some(e_c) =
+                        cmfd.solve_coarse_rhs(b_c, cmfd_tol, cmfd_max_iters)
+                    {
                         cmfd.prolong_add(&e_c, &mut y);
                     }
                     add_phase_ns(6, tc);
@@ -366,6 +403,8 @@ impl FvmTransientSolver {
         }
     }
 
+    /// Evaluates prompt axial thermal strain `eps_z` from mean cladding (if `clad_locked`) or
+    /// mean effective fuel temperature `[K]`.
     fn eval_prompt_axial_strain(exp: &TransientExpansionConfig, th: &ThField) -> f64 {
         let n_nodes = th.t_eff.len();
         if n_nodes == 0 {
@@ -374,8 +413,9 @@ impl FvmTransientSolver {
         if exp.clad_locked {
             let t_clad_bar: f64 = th.t_clad.iter().map(|t| t.get()).sum::<f64>()
                 / usize_to_f64(th.t_clad.len().max(1));
-            let antideriv =
-                |t: f64| 1.294e-5 * t + 0.5 * 9.354e-9 * t * t - (3.314e-12 / 3.0) * t * t * t;
+            let antideriv = |t: f64| {
+                1.294e-5 * t + 0.5 * 9.354e-9 * t * t - (3.314e-12 / 3.0) * t * t * t
+            };
             antideriv(t_clad_bar) - antideriv(exp.t_clad_ref_k)
         } else {
             let t_fuel_bar: f64 =
@@ -384,6 +424,8 @@ impl FvmTransientSolver {
         }
     }
 
+    /// Maps reference control-rod positions `bc.z_cr` `[cm]` to active-fuel-relative positions
+    /// by adding prompt fuel elongation `H_0 * eps_z` and lagged structural `CRDL` shift.
     fn effective_rod_positions(
         &self,
         bc: &CoreBoundaryInputs,
@@ -400,11 +442,12 @@ impl FvmTransientSolver {
         }
     }
 
+    /// Restores `mesh` expansion state to match `state` after a rejected or failed trial step.
     fn restore_mesh_to_state(
         &self,
         mesh: &mut dyn GeometryEngine,
         state: &TransientState,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         if let Some(exp) = self.config.expansion {
             let ez = vec![state.eps_z; exp.n_axial_mesh.max(1)];
             mesh.apply_expansion(state.eps_r, &ez)?;
@@ -412,6 +455,8 @@ impl FvmTransientSolver {
         Ok(())
     }
 
+    /// Evaluates radial pitch thermal strain `eps_r` from diagrid and core-outlet temperatures `[K]`
+    /// using temperature-dependent 304L and 316Ti secant expansion laws.
     fn eval_radial_strain_from_temps(
         exp: &TransientExpansionConfig,
         t_diag_k: f64,
@@ -425,14 +470,16 @@ impl FvmTransientSolver {
                 * (t_out_bar_k - exp.t_out_ref_k)
     }
 
+    /// Evaluates trial prompt radial strain `eps_r` via one backward-Euler lag step on diagrid
+    /// temperature using the current trial `TH` inlet/outlet plenum temperatures.
     fn eval_prompt_radial_strain(
         exp: &TransientExpansionConfig,
         state: &TransientState,
         th: &ThField,
         dt_s: f64,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         if !exp.tau_diagrid_s.is_finite() || exp.tau_diagrid_s <= 0.0 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "structural thermal lag tau_diagrid_s={} must be > 0",
                 exp.tau_diagrid_s
             )));
@@ -443,21 +490,24 @@ impl FvmTransientSolver {
         Ok(Self::eval_radial_strain_from_temps(exp, t_diag, t_out_bar))
     }
 
+    /// Advances backward-Euler structural lag temperatures (diagrid, driveline, vessel) `[K]` and
+    /// updates `eps_r` and `delta_z_cr_struct_cm` `[cm]` on commit.
     fn update_structural_lags(
         exp: &TransientExpansionConfig,
         state: &mut TransientState,
         dt_s: f64,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let (t_in_bar, t_out_bar) = core_plenum_temps_k(&state.th_field);
-        let step_lag = |t_prev: f64, t_drive: f64, tau: f64| -> Result<f64, SolverErr> {
-            if !tau.is_finite() || tau <= 0.0 {
-                return Err(SolverErr::InvalidInput(format!(
-                    "structural thermal lag tau={tau} must be > 0"
-                )));
-            }
-            let r = dt_s / tau;
-            Ok((t_prev + r * t_drive) / (1.0 + r))
-        };
+        let step_lag =
+            |t_prev: f64, t_drive: f64, tau: f64| -> Result<f64, NeutronicsError> {
+                if !tau.is_finite() || tau <= 0.0 {
+                    return Err(NeutronicsError::InvalidInput(format!(
+                        "structural thermal lag tau={tau} must be > 0"
+                    )));
+                }
+                let r = dt_s / tau;
+                Ok((t_prev + r * t_drive) / (1.0 + r))
+            };
         let t_diag = step_lag(state.t_diagrid_k, t_in_bar, exp.tau_diagrid_s)?;
         let t_dl = step_lag(state.t_dl_k, t_out_bar, exp.tau_dl_s)?;
         let t_ves = step_lag(state.t_vessel_k, t_in_bar, exp.tau_vessel_s)?;
@@ -480,6 +530,7 @@ impl FvmTransientSolver {
         Ok(())
     }
 
+    /// Returns `max_i |a.t_eff[i] - b.t_eff[i]|` `[K]` across all `TH` nodes.
     fn max_teff_diff_k(a: &ThField, b: &ThField) -> f64 {
         a.t_eff
             .iter()
@@ -490,10 +541,10 @@ impl FvmTransientSolver {
 
     /// Radau IIA micro-steps `ceil(dt_macro / dt_pk_max)` (at least 1). An unrepresentable count
     /// is an error rather than a silent fallback to one (coarsest) micro-step.
-    fn prk_micro_steps(&self, dt_macro: f64) -> Result<usize, SolverErr> {
+    fn prk_micro_steps(&self, dt_macro: f64) -> Result<usize, NeutronicsError> {
         let ratio = (dt_macro / self.config.dt_pk_max_s).ceil();
         let n = atome_kernel::cast::f64_to_usize_trunc(ratio).map_err(|_| {
-            SolverErr::InvalidInput(format!(
+            NeutronicsError::InvalidInput(format!(
                 "PRK micro-step count ceil({dt_macro} / dt_pk_max_s = {}) is not representable",
                 self.config.dt_pk_max_s
             ))
@@ -501,6 +552,8 @@ impl FvmTransientSolver {
         Ok(n.max(1))
     }
 
+    /// Normalizes the predicted flux into a shape, integrates reduced `PRK` via Radau IIA, and
+    /// returns `Ok(None)` to trigger step halving if amplitude `p` is non-positive or non-finite.
     fn pcqm_correct_or_reject(
         &self,
         op: &MultiGroupOperator,
@@ -508,7 +561,7 @@ impl FvmTransientSolver {
         phi_pred: &FluxVec,
         dt_shape: f64,
         q_ext_next: Option<&[f64]>,
-    ) -> Result<Option<(FluxVec, FluxVec, f64, PrkParams)>, SolverErr> {
+    ) -> Result<Option<(FluxVec, FluxVec, f64, PrkParams)>, NeutronicsError> {
         let v_inv_pred = op.apply_v_inv_with_volumes(
             &state.ref_volumes,
             self.config.include_phi2_time_deriv,
@@ -547,6 +600,8 @@ impl FvmTransientSolver {
         Ok(Some((flux_next, shape_next, y_corr.p, prk_next)))
     }
 
+    /// Runs the inner coupled neutronics/`TH`/expansion Picard loop with Aitken relaxation for a
+    /// single candidate step width; returns `Ok(None)` if `PCQM` requests step halving.
     #[allow(
         clippy::too_many_lines,
         reason = "coupled transient Picard loop integrates prompt expansion, XS eval, space-time solve, PCQM/BDF projection, decay heat, implicit TH, and Aitken relaxation"
@@ -557,7 +612,7 @@ impl FvmTransientSolver {
         mesh: &mut dyn GeometryEngine,
         state: &TransientState,
         spec: StepSpec<'_>,
-    ) -> Result<Option<TrialOutcome>, SolverErr> {
+    ) -> Result<Option<TrialOutcome>, NeutronicsError> {
         let StepSpec {
             dt_s,
             bdf_coeffs,
@@ -588,8 +643,11 @@ impl FvmTransientSolver {
             } else {
                 state.eps_r
             };
-            let z_eff =
-                self.effective_rod_positions(models.bc, eps_z_trial, state.delta_z_cr_struct_cm);
+            let z_eff = self.effective_rod_positions(
+                models.bc,
+                eps_z_trial,
+                state.delta_z_cr_struct_cm,
+            );
             let t_xs = Instant::now();
             let macro_xs = models.xs.evaluate_macro_xs_with_strains(
                 mesh,
@@ -603,11 +661,18 @@ impl FvmTransientSolver {
             let t_asm = Instant::now();
             let op = self.assemble_op(models.neut, mesh, &macro_xs)?;
             add_phase_ns(1, t_asm);
-            let rhs =
-                self.build_space_time_rhs(&op, state, &weights, bdf_coeffs, dt_s, q_ext_next)?;
+            let rhs = self.build_space_time_rhs(
+                &op, state, &weights, bdf_coeffs, dt_s, q_ext_next,
+            )?;
 
-            let (phi_lin, kit) =
-                self.solve_space_time_linear(&op, state, gamma_t, &weights, &rhs, &flux_guess)?;
+            let (phi_lin, kit) = self.solve_space_time_linear(
+                &op,
+                state,
+                gamma_t,
+                &weights,
+                &rhs,
+                &flux_guess,
+            )?;
             total_krylov = total_krylov.saturating_add(kit);
             flux_guess.clone_from(&phi_lin.0);
 
@@ -714,7 +779,8 @@ impl FvmTransientSolver {
                     th_trial.t_na[i] = blend_k(th_trial.t_na[i], th_next.t_na[i]);
                     th_trial.t_clad_outer[i] =
                         blend_k(th_trial.t_clad_outer[i], th_next.t_clad_outer[i]);
-                    th_trial.rho_na[i] += omega * (th_next.rho_na[i] - th_trial.rho_na[i]);
+                    th_trial.rho_na[i] +=
+                        omega * (th_next.rho_na[i] - th_trial.rho_na[i]);
                 }
                 eps_z_trial += omega * (eps_z_next - eps_z_trial);
             } else {
@@ -722,18 +788,20 @@ impl FvmTransientSolver {
                 eps_z_trial = eps_z_next;
             }
         }
-        Err(SolverErr::NonConverged(
+        Err(NeutronicsError::NonConverged(
             "Transient inner TH Picard loop exhausted".to_string(),
         ))
     }
 
+    /// Projects a converged `DirectImplicit` flux onto `(p_amp, shape, prk_next)` without
+    /// modifying the solved flux vector.
     fn direct_post_project(
         &self,
         op: &MultiGroupOperator,
         state: &TransientState,
         flux_next: FluxVec,
         q_ext_next: Option<&[f64]>,
-    ) -> Result<(FluxVec, FluxVec, f64, PrkParams), SolverErr> {
+    ) -> Result<(FluxVec, FluxVec, f64, PrkParams), NeutronicsError> {
         let v_inv_f = op.apply_v_inv_with_volumes(
             &state.ref_volumes,
             self.config.include_phi2_time_deriv,
@@ -758,12 +826,14 @@ impl FvmTransientSolver {
         Ok((flux_next, shape_next, p_amp, prk_next))
     }
 
+    /// Advances delayed precursors and commits `outcome` atomically into `state` (updating
+    /// structural thermal lags when expansion is enabled).
     fn commit_accepted_step(
         &self,
         state: &mut TransientState,
         outcome: TrialOutcome,
         dt_used: f64,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let fiss_rate = outcome.op.cell_fission_source_rate(&outcome.flux_next.0)?;
         let (c_next, s_next) = advance_delayed_precursors(
             outcome.op.n_cells,
@@ -800,7 +870,7 @@ impl FvmTransientSolver {
     /// evaluated at `t_{n+1}` (supporting Method of Manufactured Solutions checks).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on rejection past `dt_min_s` or solver failure (leaving `state` unmodified).
+    /// Returns [`NeutronicsError`] on rejection past `dt_min_s` or solver failure (leaving `state` unmodified).
     #[allow(
         clippy::too_many_arguments,
         reason = "supports optional external source vector for space-time MMS testing"
@@ -815,7 +885,7 @@ impl FvmTransientSolver {
         state: &mut TransientState,
         dt_shape: f64,
         q_ext_next: Option<&[f64]>,
-    ) -> Result<StepStats, SolverErr> {
+    ) -> Result<StepStats, NeutronicsError> {
         if !dt_shape.is_finite()
             || dt_shape <= 0.0
             || !self.config.eta_tol.is_finite()
@@ -827,7 +897,7 @@ impl FvmTransientSolver {
             || !self.config.dt_pk_max_s.is_finite()
             || self.config.dt_pk_max_s <= 0.0
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "invalid step_pcqm configuration bounds".to_string(),
             ));
         }
@@ -855,16 +925,18 @@ impl FvmTransientSolver {
                 }
             };
             let Some(outcome) = status else {
-                let Some(next_rej) = pcqm_halve_budget_next(rejections, MAX_PCQM_REJECTIONS) else {
+                let Some(next_rej) =
+                    pcqm_halve_budget_next(rejections, MAX_PCQM_REJECTIONS)
+                else {
                     let _ = self.restore_mesh_to_state(mesh, state);
-                    return Err(SolverErr::MinStepExceeded(dt_cur));
+                    return Err(NeutronicsError::MinStepExceeded(dt_cur));
                 };
                 rejections = next_rej;
                 match pcqm_reject_halve_f64(dt_cur, self.config.dt_min_s) {
                     Ok(dt_half) => dt_cur = dt_half,
                     Err(e) => {
                         let _ = self.restore_mesh_to_state(mesh, state);
-                        return Err(e);
+                        return Err(e.into());
                     }
                 }
                 continue;
@@ -881,7 +953,7 @@ impl FvmTransientSolver {
             let norm_sq = dot(&outcome.shape_next.0, &outcome.shape_next.0);
             if !norm_sq.is_finite() || norm_sq <= 0.0 {
                 let _ = self.restore_mesh_to_state(mesh, state);
-                return Err(SolverErr::NonConverged(
+                return Err(NeutronicsError::NonConverged(
                     "zero or non-finite PCQM shape vector norm".to_string(),
                 ));
             }
@@ -910,16 +982,17 @@ impl FvmTransientSolver {
                 });
             }
 
-            let Some(next_rej) = pcqm_halve_budget_next(rejections, MAX_PCQM_REJECTIONS) else {
+            let Some(next_rej) = pcqm_halve_budget_next(rejections, MAX_PCQM_REJECTIONS)
+            else {
                 let _ = self.restore_mesh_to_state(mesh, state);
-                return Err(SolverErr::MinStepExceeded(dt_cur));
+                return Err(NeutronicsError::MinStepExceeded(dt_cur));
             };
             rejections = next_rej;
             match pcqm_reject_halve_f64(dt_cur, self.config.dt_min_s) {
                 Ok(dt_half) => dt_cur = dt_half,
                 Err(e) => {
                     let _ = self.restore_mesh_to_state(mesh, state);
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
         }
@@ -929,7 +1002,7 @@ impl FvmTransientSolver {
     /// evaluated at `t_{n+1}` (supporting Method of Manufactured Solutions checks).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on invalid `order`, step ratio `> 2.0`, or solver failure.
+    /// Returns [`NeutronicsError`] on invalid `order`, step ratio `> 2.0`, or solver failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "supports optional external source vector for Direct BDF-1/2 space-time MMS testing"
@@ -945,9 +1018,9 @@ impl FvmTransientSolver {
         dt: f64,
         order: u8,
         q_ext_next: Option<&[f64]>,
-    ) -> Result<StepStats, SolverErr> {
+    ) -> Result<StepStats, NeutronicsError> {
         if !dt.is_finite() || dt <= 0.0 || (order != 1 && order != 2) {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "step_direct_bdf requires dt > 0 and order in {{1, 2}} (got dt={dt}, order={order})"
             )));
         }
@@ -975,7 +1048,7 @@ impl FvmTransientSolver {
         };
         let Some(outcome) = status else {
             let _ = self.restore_mesh_to_state(mesh, state);
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "unexpected step rejection inside Direct BDF".to_string(),
             ));
         };
@@ -997,6 +1070,7 @@ impl FvmTransientSolver {
 }
 
 impl TransientSolver for FvmTransientSolver {
+    // required functions
     fn step_pcqm(
         &self,
         neut: &dyn NeutronicsOperator,
@@ -1006,7 +1080,7 @@ impl TransientSolver for FvmTransientSolver {
         bc: &CoreBoundaryInputs,
         state: &mut TransientState,
         dt_shape: f64,
-    ) -> Result<StepStats, SolverErr> {
+    ) -> Result<StepStats, NeutronicsError> {
         self.step_pcqm_with_source(neut, mesh, xs, th, bc, state, dt_shape, None)
     }
 
@@ -1020,7 +1094,7 @@ impl TransientSolver for FvmTransientSolver {
         state: &mut TransientState,
         dt: f64,
         order: u8,
-    ) -> Result<StepStats, SolverErr> {
+    ) -> Result<StepStats, NeutronicsError> {
         self.step_direct_bdf_with_source(neut, mesh, xs, th, bc, state, dt, order, None)
     }
 }

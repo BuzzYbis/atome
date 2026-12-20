@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Device-shaped coarse node eigensolver of the resident `1G-odCMFD` cycle.
 //!
 //! The CPU coarse solve (`solve_coarse_eigenvalue_ws`) runs a warm-up inverse iteration followed by
@@ -14,15 +16,19 @@
 //!
 //! The coarse problem is `M phi = (1 / k) F phi` on `n` nodes with `F = diag(diag_f)` (`1G`).
 
-use atome_data::SolverErr;
+use crate::NeutronicsError;
 use atome_kernel::wielandt::{wielandt_shift_f64, wielandt_shift_raise_f64};
 
 use crate::krylov::eisenstat_walker_tol;
+
+// - constants section                                                                - //
 
 /// Threads per block of the device reductions.
 pub const COARSE_REDUCE_BLOCK: usize = 256;
 /// Maximum reduction blocks (fixed, so the reduction order is the same on every device).
 pub const COARSE_REDUCE_MAX_BLOCKS: usize = 512;
+
+// - enumerations section                                                             - //
 
 /// Work vectors of the coarse solver (each of length `n`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +62,7 @@ pub enum CoarseSlot {
 }
 
 impl CoarseSlot {
+    // constants
     /// Number of slots.
     pub const COUNT: usize = 13;
 
@@ -79,6 +86,8 @@ impl CoarseSlot {
         }
     }
 }
+
+// - structures section                                                               - //
 
 /// Assembled coarse operator of one cycle (host data; borrowed from the node state).
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +126,7 @@ pub struct CoarseRequest {
 }
 
 impl CoarseRequest {
+    // constructors
     /// Request with the default device caps.
     #[must_use]
     pub fn new(k_init: f64, tol: f64, max_outer: usize, max_inner: usize) -> Self {
@@ -130,6 +140,8 @@ impl CoarseRequest {
         }
     }
 }
+
+// - enumerations section                                                             - //
 
 /// Result of a coarse eigensolve offered by a backend.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,35 +161,48 @@ pub enum CoarseOutcome {
     },
 }
 
+// - traits section                                                                   - //
+
 /// Vector primitives of the coarse solver (one device kernel each; see the module docs).
 ///
 /// Every method that writes a slot requires it to differ from the slots it reads, except where
 /// documented (`axpy` and the in-place `BiCGSTAB` updates).
 pub trait CoarseLinAlg {
+    // required functions
     /// Loads the operator and `phi_init` into [`CoarseSlot::Phi`].
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a length mismatch or transfer failure.
-    fn load(&mut self, sys: &CoarseSystem<'_>) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a length mismatch or transfer failure.
+    fn load(&mut self, sys: &CoarseSystem<'_>) -> Result<(), NeutronicsError>;
     /// `y = (M - inv_ks F) x`, row sums in CSR order.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel failure.
-    fn spmv(&mut self, inv_ks: f64, x: CoarseSlot, y: CoarseSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a kernel failure.
+    fn spmv(
+        &mut self,
+        inv_ks: f64,
+        x: CoarseSlot,
+        y: CoarseSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `z = r / (diag - inv_ks diag_f)` (`z = r` where that divisor is zero or not finite).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel failure.
-    fn jacobi(&mut self, inv_ks: f64, r: CoarseSlot, z: CoarseSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a kernel failure.
+    fn jacobi(
+        &mut self,
+        inv_ks: f64,
+        r: CoarseSlot,
+        z: CoarseSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `y = diag_f x`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel failure.
-    fn apply_f(&mut self, x: CoarseSlot, y: CoarseSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a kernel failure.
+    fn apply_f(&mut self, x: CoarseSlot, y: CoarseSlot) -> Result<(), NeutronicsError>;
     /// `out = a x + b y`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel failure.
+    /// Returns [`NeutronicsError`] on a kernel failure.
     fn axpby(
         &mut self,
         a: f64,
@@ -185,50 +210,61 @@ pub trait CoarseLinAlg {
         b: f64,
         y: CoarseSlot,
         out: CoarseSlot,
-    ) -> Result<(), SolverErr>;
+    ) -> Result<(), NeutronicsError>;
     /// `x = x + a y` (in place on `x`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel failure.
-    fn axpy(&mut self, a: f64, y: CoarseSlot, x: CoarseSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a kernel failure.
+    fn axpy(
+        &mut self,
+        a: f64,
+        y: CoarseSlot,
+        x: CoarseSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `x = (x + alpha y) + omega z` and `r = s - omega t` (in place on `x` and `r`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel failure.
-    fn bicg_xr(&mut self, alpha: f64, omega: f64) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a kernel failure.
+    fn bicg_xr(&mut self, alpha: f64, omega: f64) -> Result<(), NeutronicsError>;
     /// `p = r + beta (p - omega v)` (in place on `p`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel failure.
-    fn bicg_p(&mut self, beta: f64, omega: f64) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a kernel failure.
+    fn bicg_p(&mut self, beta: f64, omega: f64) -> Result<(), NeutronicsError>;
     /// `(a.a, a.b, b.b)` summed in the device block order ([`blocked_dot3`]).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel or transfer failure.
-    fn dot3(&mut self, a: CoarseSlot, b: CoarseSlot) -> Result<[f64; 3], SolverErr>;
+    /// Returns [`NeutronicsError`] on a kernel or transfer failure.
+    fn dot3(&mut self, a: CoarseSlot, b: CoarseSlot)
+    -> Result<[f64; 3], NeutronicsError>;
     /// `dst = alpha src`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel failure.
-    fn scale_copy(&mut self, alpha: f64, src: CoarseSlot, dst: CoarseSlot)
-    -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a kernel failure.
+    fn scale_copy(
+        &mut self,
+        alpha: f64,
+        src: CoarseSlot,
+        dst: CoarseSlot,
+    ) -> Result<(), NeutronicsError>;
     /// `x = x * alpha` (in place).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a kernel failure.
-    fn scale(&mut self, alpha: f64, x: CoarseSlot) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a kernel failure.
+    fn scale(&mut self, alpha: f64, x: CoarseSlot) -> Result<(), NeutronicsError>;
     /// Copies a slot to the host.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on a length mismatch or transfer failure.
-    fn read(&mut self, slot: CoarseSlot, out: &mut [f64]) -> Result<(), SolverErr>;
+    /// Returns [`NeutronicsError`] on a length mismatch or transfer failure.
+    fn read(&mut self, slot: CoarseSlot, out: &mut [f64]) -> Result<(), NeutronicsError>;
 
+    // functions
     /// Optional fused right-preconditioned Jacobi `BiCGSTAB` for `(M - inv_ks F) x = b` into
     /// [`CoarseSlot::PhiT`], warm-started from `x0`. Returning `Ok(None)` runs the primitive
     /// step-by-step loop.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the fused kernel launch or status transfer fails.
+    /// Returns [`NeutronicsError`] if the fused kernel launch or status transfer fails.
     fn bicgstab_fused(
         &mut self,
         _inv_ks: f64,
@@ -236,10 +272,12 @@ pub trait CoarseLinAlg {
         _x0: CoarseSlot,
         _tol: f64,
         _max_iter: usize,
-    ) -> Result<Option<(bool, usize)>, SolverErr> {
+    ) -> Result<Option<(bool, usize)>, NeutronicsError> {
         Ok(None)
     }
 }
+
+// - functions section                                                                - //
 
 /// Grid of the device reductions over `n` elements (`1..=512` blocks of 256 threads).
 #[must_use]
@@ -292,6 +330,8 @@ pub fn blocked_dot3(a: &[f64], b: &[f64]) -> [f64; 3] {
     total
 }
 
+// - structures section                                                               - //
+
 /// Host implementation of [`CoarseLinAlg`] in the device kernels' arithmetic (bit-exact reference).
 #[derive(Clone, Debug, Default)]
 pub struct HostCoarseLinAlg {
@@ -305,12 +345,14 @@ pub struct HostCoarseLinAlg {
 }
 
 impl HostCoarseLinAlg {
+    // constructors
     /// Empty solver (sized by the first [`CoarseLinAlg::load`]).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    // functions
     fn take(&mut self, s: CoarseSlot) -> Vec<f64> {
         std::mem::take(&mut self.slots[s.index()])
     }
@@ -324,10 +366,13 @@ impl HostCoarseLinAlg {
     }
 }
 
-fn distinct(slots: &[CoarseSlot]) -> Result<(), SolverErr> {
+// - functions section                                                                - //
+
+/// Checks that all provided [`CoarseSlot`] handles are pairwise distinct (no aliasing).
+fn distinct(slots: &[CoarseSlot]) -> Result<(), NeutronicsError> {
     for (k, a) in slots.iter().enumerate() {
         if slots[k + 1..].contains(a) {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "coarse solver slot {a:?} aliased"
             )));
         }
@@ -335,20 +380,25 @@ fn distinct(slots: &[CoarseSlot]) -> Result<(), SolverErr> {
     Ok(())
 }
 
+// - traits section                                                                   - //
+
 /// A solver of coarse eigenproblems offered to the CPU drivers (a device backend): the same
 /// contract as [`coarse_eigen_iterate`] on its own vector primitives.
 pub trait CoarseEigenSolver {
+    // required functions
     /// Solves `sys` per `req` into `phi_out` (`NotOffered` declines, `Failed` broke down).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on invalid input or a backend failure.
+    /// Returns [`NeutronicsError`] on invalid input or a backend failure.
     fn coarse_eigen(
         &mut self,
         sys: &CoarseSystem<'_>,
         req: &CoarseRequest,
         phi_out: &mut [f64],
-    ) -> Result<CoarseOutcome, SolverErr>;
+    ) -> Result<CoarseOutcome, NeutronicsError>;
 }
+
+// - structures section                                                               - //
 
 /// [`CoarseEigenSolver`] running [`coarse_eigen_iterate`] on the host mirror [`HostCoarseLinAlg`]
 /// (bit for bit what the device solver computes), with counters.
@@ -368,12 +418,13 @@ pub struct HostCoarseEigen {
 }
 
 impl CoarseEigenSolver for HostCoarseEigen {
+    // required functions
     fn coarse_eigen(
         &mut self,
         sys: &CoarseSystem<'_>,
         req: &CoarseRequest,
         phi_out: &mut [f64],
-    ) -> Result<CoarseOutcome, SolverErr> {
+    ) -> Result<CoarseOutcome, NeutronicsError> {
         self.solves += 1;
         let out = coarse_eigen_iterate(&mut self.la, sys, req, phi_out)?;
         match out {
@@ -393,13 +444,15 @@ impl CoarseEigenSolver for HostCoarseEigen {
     }
 }
 
+// - functions section                                                                - //
+
 /// Validates the shape of a coarse system (CSR monotone and in range, lengths consistent).
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on any inconsistency.
-pub fn validate_coarse_system(sys: &CoarseSystem<'_>) -> Result<(), SolverErr> {
+/// Returns [`NeutronicsError::InvalidInput`] on any inconsistency.
+pub fn validate_coarse_system(sys: &CoarseSystem<'_>) -> Result<(), NeutronicsError> {
     let n = sys.n;
-    let bad = |m: &str| Err(SolverErr::InvalidInput(format!("coarse system: {m}")));
+    let bad = |m: &str| Err(NeutronicsError::InvalidInput(format!("coarse system: {m}")));
     if n == 0 {
         return bad("empty");
     }
@@ -435,10 +488,12 @@ pub fn validate_coarse_system(sys: &CoarseSystem<'_>) -> Result<(), SolverErr> {
 }
 
 impl CoarseLinAlg for HostCoarseLinAlg {
-    fn load(&mut self, sys: &CoarseSystem<'_>) -> Result<(), SolverErr> {
+    // required functions
+    fn load(&mut self, sys: &CoarseSystem<'_>) -> Result<(), NeutronicsError> {
         validate_coarse_system(sys)?;
         let to_usize = |v: u32| {
-            usize::try_from(v).map_err(|_| SolverErr::InvalidInput("index exceeds usize".into()))
+            usize::try_from(v)
+                .map_err(|_| NeutronicsError::InvalidInput("index exceeds usize".into()))
         };
         self.n = sys.n;
         self.indptr = sys
@@ -459,7 +514,12 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         Ok(())
     }
 
-    fn spmv(&mut self, inv_ks: f64, x: CoarseSlot, y: CoarseSlot) -> Result<(), SolverErr> {
+    fn spmv(
+        &mut self,
+        inv_ks: f64,
+        x: CoarseSlot,
+        y: CoarseSlot,
+    ) -> Result<(), NeutronicsError> {
         distinct(&[x, y])?;
         let mut out = self.take(y);
         let xv = self.slot(x);
@@ -474,7 +534,12 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         Ok(())
     }
 
-    fn jacobi(&mut self, inv_ks: f64, r: CoarseSlot, z: CoarseSlot) -> Result<(), SolverErr> {
+    fn jacobi(
+        &mut self,
+        inv_ks: f64,
+        r: CoarseSlot,
+        z: CoarseSlot,
+    ) -> Result<(), NeutronicsError> {
         distinct(&[r, z])?;
         let mut out = self.take(z);
         let rv = self.slot(r);
@@ -490,7 +555,7 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         Ok(())
     }
 
-    fn apply_f(&mut self, x: CoarseSlot, y: CoarseSlot) -> Result<(), SolverErr> {
+    fn apply_f(&mut self, x: CoarseSlot, y: CoarseSlot) -> Result<(), NeutronicsError> {
         distinct(&[x, y])?;
         let mut out = self.take(y);
         let xv = self.slot(x);
@@ -508,7 +573,7 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         b: f64,
         y: CoarseSlot,
         out: CoarseSlot,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         distinct(&[x, out])?;
         distinct(&[y, out])?;
         let mut o = self.take(out);
@@ -520,7 +585,12 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         Ok(())
     }
 
-    fn axpy(&mut self, a: f64, y: CoarseSlot, x: CoarseSlot) -> Result<(), SolverErr> {
+    fn axpy(
+        &mut self,
+        a: f64,
+        y: CoarseSlot,
+        x: CoarseSlot,
+    ) -> Result<(), NeutronicsError> {
         distinct(&[y, x])?;
         let mut xv = self.take(x);
         let yv = self.slot(y);
@@ -531,7 +601,7 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         Ok(())
     }
 
-    fn bicg_xr(&mut self, alpha: f64, omega: f64) -> Result<(), SolverErr> {
+    fn bicg_xr(&mut self, alpha: f64, omega: f64) -> Result<(), NeutronicsError> {
         let mut x = self.take(CoarseSlot::PhiT);
         let mut r = self.take(CoarseSlot::R);
         let (y, z) = (self.slot(CoarseSlot::Y), self.slot(CoarseSlot::Z));
@@ -545,7 +615,7 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         Ok(())
     }
 
-    fn bicg_p(&mut self, beta: f64, omega: f64) -> Result<(), SolverErr> {
+    fn bicg_p(&mut self, beta: f64, omega: f64) -> Result<(), NeutronicsError> {
         let mut p = self.take(CoarseSlot::P);
         let (r, v) = (self.slot(CoarseSlot::R), self.slot(CoarseSlot::V));
         for i in 0..p.len() {
@@ -555,7 +625,11 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         Ok(())
     }
 
-    fn dot3(&mut self, a: CoarseSlot, b: CoarseSlot) -> Result<[f64; 3], SolverErr> {
+    fn dot3(
+        &mut self,
+        a: CoarseSlot,
+        b: CoarseSlot,
+    ) -> Result<[f64; 3], NeutronicsError> {
         Ok(blocked_dot3(self.slot(a), self.slot(b)))
     }
 
@@ -564,7 +638,7 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         alpha: f64,
         src: CoarseSlot,
         dst: CoarseSlot,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         distinct(&[src, dst])?;
         let mut d = self.take(dst);
         let s = self.slot(src);
@@ -575,16 +649,16 @@ impl CoarseLinAlg for HostCoarseLinAlg {
         Ok(())
     }
 
-    fn scale(&mut self, alpha: f64, x: CoarseSlot) -> Result<(), SolverErr> {
+    fn scale(&mut self, alpha: f64, x: CoarseSlot) -> Result<(), NeutronicsError> {
         for v in &mut self.slots[x.index()] {
             *v *= alpha;
         }
         Ok(())
     }
 
-    fn read(&mut self, slot: CoarseSlot, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn read(&mut self, slot: CoarseSlot, out: &mut [f64]) -> Result<(), NeutronicsError> {
         if out.len() != self.n {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "coarse read length mismatch".into(),
             ));
         }
@@ -593,11 +667,15 @@ impl CoarseLinAlg for HostCoarseLinAlg {
     }
 }
 
+// - structures section                                                               - //
+
 /// Result of one inner `BiCGSTAB` solve.
 struct InnerSolve {
     converged: bool,
     iters: usize,
 }
+
+// - functions section                                                                - //
 
 /// Right-preconditioned Jacobi `BiCGSTAB` for `(M - inv_ks F) x = b` into [`CoarseSlot::PhiT`],
 /// warm-started from `x0` (three reductions per iteration).
@@ -608,7 +686,7 @@ fn bicgstab<L: CoarseLinAlg>(
     x0: CoarseSlot,
     tol: f64,
     max_iter: usize,
-) -> Result<InnerSolve, SolverErr> {
+) -> Result<InnerSolve, NeutronicsError> {
     use CoarseSlot::{P, PhiT, R, R0, S, T, V, Y, Z};
     if let Some((converged, iters)) = la.bicgstab_fused(inv_ks, b, x0, tol, max_iter)? {
         return Ok(InnerSolve { converged, iters });
@@ -695,7 +773,7 @@ fn bicgstab<L: CoarseLinAlg>(
 }
 
 /// `(q.q, q.q_t)` after `q_t = F phi_t`.
-fn rayleigh_parts<L: CoarseLinAlg>(la: &mut L) -> Result<(f64, f64), SolverErr> {
+fn rayleigh_parts<L: CoarseLinAlg>(la: &mut L) -> Result<(f64, f64), NeutronicsError> {
     la.apply_f(CoarseSlot::PhiT, CoarseSlot::QT)?;
     let [qq, qq_t, _] = la.dot3(CoarseSlot::Q, CoarseSlot::QT)?;
     Ok((qq, qq_t))
@@ -709,7 +787,7 @@ fn shifted_step<L: CoarseLinAlg>(
     inner_tol: f64,
     req: &CoarseRequest,
     inner_iters: &mut usize,
-) -> Result<Option<f64>, SolverErr> {
+) -> Result<Option<f64>, NeutronicsError> {
     let mut k_s = wielandt_shift_f64(k, k_prev, *delta_min, 5.0)?;
     let cap = if inner_tol < 1.0e-9 {
         req.shifted_cap_tight
@@ -720,7 +798,8 @@ fn shifted_step<L: CoarseLinAlg>(
         let inv_k = 1.0 / k;
         let inv_ks = 1.0 / k_s;
         la.scale_copy(inv_k - inv_ks, CoarseSlot::Q, CoarseSlot::Rhs)?;
-        let solve = bicgstab(la, inv_ks, CoarseSlot::Rhs, CoarseSlot::Phi, inner_tol, cap)?;
+        let solve =
+            bicgstab(la, inv_ks, CoarseSlot::Rhs, CoarseSlot::Phi, inner_tol, cap)?;
         *inner_iters += solve.iters;
         if solve.converged {
             let (qq, qq_t) = rayleigh_parts(la)?;
@@ -757,20 +836,26 @@ fn shifted_step<L: CoarseLinAlg>(
 /// solves). The final node flux is written to `phi_out`.
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid requests or a primitive (kernel / transfer) failure; numerical
+/// Returns [`NeutronicsError`] on invalid requests or a primitive (kernel / transfer) failure; numerical
 /// breakdowns return [`CoarseOutcome::Failed`].
 pub fn coarse_eigen_iterate<L: CoarseLinAlg>(
     la: &mut L,
     sys: &CoarseSystem<'_>,
     req: &CoarseRequest,
     phi_out: &mut [f64],
-) -> Result<CoarseOutcome, SolverErr> {
+) -> Result<CoarseOutcome, NeutronicsError> {
     use CoarseSlot::{Phi, PhiT, Q, QT, R, V};
-    if !req.k_init.is_finite() || req.k_init <= 0.0 || !req.tol.is_finite() || req.tol <= 0.0 {
-        return Err(SolverErr::InvalidInput("invalid coarse request".into()));
+    if !req.k_init.is_finite()
+        || req.k_init <= 0.0
+        || !req.tol.is_finite()
+        || req.tol <= 0.0
+    {
+        return Err(NeutronicsError::InvalidInput(
+            "invalid coarse request".into(),
+        ));
     }
     if req.max_outer == 0 || phi_out.len() != sys.n {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid coarse request size".into(),
         ));
     }
@@ -862,6 +947,10 @@ pub fn coarse_eigen_iterate<L: CoarseLinAlg>(
     })
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,7 +1016,8 @@ mod tests {
     fn chain_eigenproblem_converges_to_the_dominant_mode() {
         for n in [1_usize, 2, 9, 300, 2_000] {
             let (ptr, idx, val, diag, df) = chain(n);
-            let phi0: Vec<f64> = (0..n).map(|i| 1.0 + 0.1 * usize_to_f64(i % 7)).collect();
+            let phi0: Vec<f64> =
+                (0..n).map(|i| 1.0 + 0.1 * usize_to_f64(i % 7)).collect();
             let sys = CoarseSystem {
                 n,
                 indptr: &ptr,

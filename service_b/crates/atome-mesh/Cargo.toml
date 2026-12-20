@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+
+# - package section                                                                    - #
+
 [package]
 name = "atome-mesh"
 version.workspace = true
@@ -10,9 +15,17 @@ keywords.workspace = true
 categories.workspace = true
 description = "Unified RZ, Hex2D, and HexZ mesh topology and thermal expansion for Atome"
 
+
+# - dependencies section                                                               - #
+
+# runtime
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
 atome-data = { path = "../atome-data" }
+thiserror.workspace = true
+
+
+# - lints section                                                                      - #
 
 [lints]
 workspace = true

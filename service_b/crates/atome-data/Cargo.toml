@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+
+# - package section                                                                    - #
+
 [package]
 name = "atome-data"
 version.workspace = true
@@ -10,8 +15,16 @@ keywords.workspace = true
 categories.workspace = true
 description = "Pure GPU-ready flat FP64 SoA/CSR domain and NuclearDataBundle structs (zero IO)"
 
+
+# - dependencies section                                                               - #
+
+# runtime
 [dependencies]
 atome-kernel = { path = "../atome-kernel" }
+thiserror.workspace = true
+
+
+# - lints section                                                                      - #
 
 [lints]
 workspace = true

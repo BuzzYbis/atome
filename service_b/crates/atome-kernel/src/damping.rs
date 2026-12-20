@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified odCMFD prolongation damping ladder (Milestone 7 performance pass 13, `C28`).
 //!
 //! The multiplicative CMFD prolongation is relaxed by `omega = 2^-level` with
@@ -6,7 +8,7 @@
 //! (doubles `omega`, cap `1`). `C28` proves the schedule the CMFD driver relies on:
 //! 1. [`damping_level_next`] stays in `0..=DAMPING_MAX_LEVEL` and is exactly `min(level + 1, 3)`
 //!    after a spike and `max(level - 1, 0)` otherwise, so the ladder cannot stick at a damped
-//!    level once the spikes stop (lemma [`calm_cycles_restore_full_prolongation`]: three calm
+//!    level once the spikes stop (lemma `calm_cycles_restore_full_prolongation`: three calm
 //!    cycles from any level reach `omega = 1`);
 //! 2. [`damping_accepts_convergence`] holds exactly at level `0`: a converged eigenpair is only
 //!    accepted from a cycle that applied the full prolongation;
@@ -15,8 +17,12 @@
 
 use creusot_std::prelude::*;
 
+// - constants section                                                                - //
+
 /// Deepest damping level (`omega = 1/8`).
 pub const DAMPING_MAX_LEVEL: u8 = 3;
+
+// - functions section                                                                - //
 
 /// Level after one CMFD cycle: one step deeper after a fission-source spike (capped at
 /// [`DAMPING_MAX_LEVEL`]), one step back towards the full prolongation otherwise.
@@ -69,6 +75,10 @@ pub fn damping_omega(level: u8) -> f64 {
         _ => 0.125,
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 #[allow(

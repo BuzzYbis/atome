@@ -1,12 +1,15 @@
+// SPDX-License-Identifier: MIT
+
 //! Multi-group SP3/P1 eigensolvers (Adaptive Wielandt-Shifted Power Iteration & Krylov-Schur),
 //! exact algebraic discrete adjoint (`M^T`, `F^T`), kinetics parameters, power normalization,
 //! and exact perturbation reactivity (`ATOME-SPEC-01` Secs. 2.4-2.5, `ATOME-SPEC-02` Ch. 2).
 
+use crate::NeutronicsError;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use atome_data::{Bsr2x2MatrixF64, CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
+use atome_data::{Bsr2x2MatrixF64, CsrMatrixF64, EigenTol, FluxVec, MacroXsField};
 use atome_kernel::bsr::find_bsr_entry;
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
@@ -18,15 +21,18 @@ use atome_mesh::{BoundaryCond, GeometryEngine};
 use rayon::prelude::*;
 
 use crate::krylov::{
-    Block2x2Precond, CompactSp3, GmresWorkspace, KrylovProfile, PAR_CELL_THRESHOLD, PcgWorkspace,
-    PrecondKind, ScalarPrecond, dot, eisenstat_walker_tol, elapsed_ns, gmres_matrix_free_ws,
-    p1_matvec, solve_p1_pcg_validated_ws_into_slice, solve_sp3_compact_pcg_ws_into_slice,
-    solve_sp3_pcg_validated_ws_into_slice, sp3_matvec,
+    Block2x2Precond, CompactSp3, GmresWorkspace, KrylovProfile, PAR_CELL_THRESHOLD,
+    PcgWorkspace, PrecondKind, ScalarPrecond, dot, eisenstat_walker_tol, elapsed_ns,
+    gmres_matrix_free_ws, p1_matvec, solve_p1_pcg_validated_ws_into_slice,
+    solve_sp3_compact_pcg_ws_into_slice, solve_sp3_pcg_validated_ws_into_slice,
+    sp3_matvec,
 };
 use crate::sp3::{
     MeshSparsityPattern, TransportMode, WithinGroupOperator,
     assemble_within_group_with_pattern_prevalidated, validate_mesh_and_xs_all_groups,
 };
+
+// - enumerations section                                                             - //
 
 /// Outer eigenvalue algorithm selector (`ATOME-SPEC-02` Sec. 2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +42,8 @@ pub enum EigenSolverKind {
     /// Restarted Krylov-Schur eigensolver (with multi-mode capability).
     KrylovSchur,
 }
+
+// - structures section                                                               - //
 
 /// Runtime configuration for multi-group eigenvalue and adjoint solves.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +72,7 @@ pub struct EigenConfig {
 }
 
 impl Default for EigenConfig {
+    // required functions
     fn default() -> Self {
         Self {
             solver: EigenSolverKind::Wielandt,
@@ -107,11 +116,13 @@ pub struct AssembleProfile {
 }
 
 impl AssembleProfile {
+    // functions
     /// Accumulates all assembly stage counters from `other` into `self`.
     pub fn add_assign(&mut self, other: Self) {
         self.within_group_ns = self.within_group_ns.saturating_add(other.within_group_ns);
         self.transpose_ns = self.transpose_ns.saturating_add(other.transpose_ns);
-        self.precond_build_ns = self.precond_build_ns.saturating_add(other.precond_build_ns);
+        self.precond_build_ns =
+            self.precond_build_ns.saturating_add(other.precond_build_ns);
         self.scatter_transpose_ns = self
             .scatter_transpose_ns
             .saturating_add(other.scatter_transpose_ns);
@@ -161,6 +172,7 @@ pub struct EigenProfile {
 }
 
 impl EigenProfile {
+    // functions
     /// Accumulates all solver stage counters from `other` into `self`.
     pub fn add_assign(&mut self, other: Self) {
         self.outer_iters = self.outer_iters.saturating_add(other.outer_iters);
@@ -192,6 +204,9 @@ pub struct KineticsParams {
     pub lambda_gen_s: f64,
 }
 
+// - enumerations section                                                             - //
+
+/// Within-group preconditioner wrapper over `SP3` (`2x2` BSR) and `P1` (scalar CSR).
 #[derive(Clone, Debug)]
 enum WithinGroupPrecond {
     Sp3(Block2x2Precond),
@@ -199,15 +214,22 @@ enum WithinGroupPrecond {
 }
 
 impl WithinGroupPrecond {
-    fn build(op: &WithinGroupOperator, kind: PrecondKind) -> Result<Self, SolverErr> {
+    // constructors
+    fn build(
+        op: &WithinGroupOperator,
+        kind: PrecondKind,
+    ) -> Result<Self, NeutronicsError> {
         match op {
             WithinGroupOperator::Sp3(m) => {
                 Ok(Self::Sp3(Block2x2Precond::build_validated(m, kind)?))
             }
-            WithinGroupOperator::P1(m) => Ok(Self::P1(ScalarPrecond::build_validated(m, kind)?)),
+            WithinGroupOperator::P1(m) => {
+                Ok(Self::P1(ScalarPrecond::build_validated(m, kind)?))
+            }
         }
     }
 
+    // functions
     fn apply(&self, r: &[f64], z: &mut [f64]) {
         match self {
             Self::Sp3(p) => p.apply(r, z),
@@ -216,7 +238,15 @@ impl WithinGroupPrecond {
     }
 }
 
-fn matvec_within(op: &WithinGroupOperator, compact: Option<&CompactSp3>, x: &[f64], y: &mut [f64]) {
+// - functions section                                                                - //
+
+/// Dispatches a within-group matvec `y = A_g * x`, preferring [`CompactSp3`] when available.
+fn matvec_within(
+    op: &WithinGroupOperator,
+    compact: Option<&CompactSp3>,
+    x: &[f64],
+    y: &mut [f64],
+) {
     match (op, compact) {
         (WithinGroupOperator::Sp3(_), Some(c)) => c.matvec(x, y),
         (WithinGroupOperator::Sp3(m), None) => sp3_matvec(m, x, y),
@@ -225,12 +255,16 @@ fn matvec_within(op: &WithinGroupOperator, compact: Option<&CompactSp3>, x: &[f6
 }
 
 /// Compact (2-value face coupling) form of an `SP3` within-group operator, if applicable.
-fn compact_within(op: &WithinGroupOperator) -> Result<Option<CompactSp3>, SolverErr> {
+fn compact_within(
+    op: &WithinGroupOperator,
+) -> Result<Option<CompactSp3>, NeutronicsError> {
     match op {
         WithinGroupOperator::Sp3(m) => CompactSp3::try_from_bsr(m),
         WithinGroupOperator::P1(_) => Ok(None),
     }
 }
+
+// - constants section                                                                - //
 
 /// Exact algebraic transpose of a within-group operator. Its sparsity is the symmetric mesh
 /// pattern, whose own transpose map comes from the same `csr_transpose_u32_map`, so the result
@@ -238,6 +272,8 @@ fn compact_within(op: &WithinGroupOperator) -> Result<Option<CompactSp3>, Solver
 /// Relative entrywise tolerance under which a within-group block counts as self-adjoint: assembly
 /// evaluates `a_ij` and `a_ji` separately, and they agree to `~1e-16` of the largest entry.
 const SELF_ADJOINT_RTOL: f64 = 1.0e-12;
+
+// - functions section                                                                - //
 
 /// `true` when `a` and `b` share a pattern and agree entrywise within [`SELF_ADJOINT_RTOL`] of
 /// the largest magnitude in `a`.
@@ -273,13 +309,17 @@ fn within_near_equal(a: &WithinGroupOperator, b: &WithinGroupOperator) -> bool {
     }
 }
 
-fn transpose_within(op: &WithinGroupOperator) -> Result<WithinGroupOperator, SolverErr> {
+/// Exact algebraic transpose of a within-group operator (`M_g^T`).
+fn transpose_within(
+    op: &WithinGroupOperator,
+) -> Result<WithinGroupOperator, NeutronicsError> {
     match op {
         WithinGroupOperator::Sp3(m) => Ok(WithinGroupOperator::Sp3(m.transpose()?)),
         WithinGroupOperator::P1(m) => Ok(WithinGroupOperator::P1(m.transpose()?)),
     }
 }
 
+/// Dispatches workspace-backed in-place within-group `PCG` for `SP3` (compact or BSR) or `P1`.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal workspace-backed in-place within-group PCG dispatcher"
@@ -295,7 +335,7 @@ fn solve_within_with_precond_into_slice(
     max_iter: usize,
     ws: &mut PcgWorkspace,
     prof: Option<&mut KrylovProfile>,
-) -> Result<usize, SolverErr> {
+) -> Result<usize, NeutronicsError> {
     match (op, precond) {
         (WithinGroupOperator::Sp3(m), WithinGroupPrecond::Sp3(p)) => match compact {
             Some(c) => solve_sp3_compact_pcg_ws_into_slice(
@@ -335,11 +375,13 @@ fn solve_within_with_precond_into_slice(
                 prof,
             )
         }
-        _ => Err(SolverErr::InvalidInput(
+        _ => Err(NeutronicsError::InvalidInput(
             "WithinGroupOperator and preconditioner variant mismatch".to_string(),
         )),
     }
 }
+
+// - structures section                                                               - //
 
 /// Complete assembled multi-group forward and `C7`-transposed adjoint discrete operator (`M, F, M^T, F^T`).
 #[derive(Clone, Debug)]
@@ -400,7 +442,11 @@ struct FlatScatter {
 }
 
 impl FlatScatter {
-    fn build(per_cell: &[CsrMatrixF64], n_groups: usize) -> Result<Self, SolverErr> {
+    // constructors
+    fn build(
+        per_cell: &[CsrMatrixF64],
+        n_groups: usize,
+    ) -> Result<Self, NeutronicsError> {
         let mut indptr = Vec::with_capacity(per_cell.len() * n_groups + 1);
         let mut other = Vec::new();
         let mut values = Vec::new();
@@ -409,7 +455,9 @@ impl FlatScatter {
             for g in 0..n_groups {
                 if g + 1 < mat.indptr.len() {
                     let (rs, re) = csr_row_range(&mat.indptr, g);
-                    for (&c, &v) in mat.indices[rs..re].iter().zip(mat.values[rs..re].iter()) {
+                    for (&c, &v) in
+                        mat.indices[rs..re].iter().zip(mat.values[rs..re].iter())
+                    {
                         if u32_to_usize(c) != g {
                             other.push(c);
                             values.push(v);
@@ -426,6 +474,7 @@ impl FlatScatter {
         })
     }
 
+    // functions
     /// Off-diagonal entries `(g', value)` of row `(cell, g)`.
     #[inline]
     fn row(&self, cell: usize, g: usize, n_groups: usize) -> (&[u32], &[f64]) {
@@ -446,13 +495,18 @@ pub struct FlatScatterView<'a> {
 }
 
 impl FlatScatter {
+    // functions
     /// Per-cell transpose over rows `(cell, src)`: row `(cell, src)` lists `(dst, S_0[dst][src])`
     /// in ascending `dst`, the entry order a CSR transpose of each cell matrix produces, so the
     /// result is bitwise identical to flattening the transposed `S_0^T` matrices.
-    fn transpose_cells(&self, n_cells: usize, n_groups: usize) -> Result<Self, SolverErr> {
+    fn transpose_cells(
+        &self,
+        n_cells: usize,
+        n_groups: usize,
+    ) -> Result<Self, NeutronicsError> {
         let n_rows = n_cells * n_groups;
         if self.indptr.len() != n_rows + 1 {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "flat scatter row count mismatch".to_string(),
             ));
         }
@@ -468,7 +522,7 @@ impl FlatScatter {
                 for &src in self.row(cell, dst, n_groups).0 {
                     let src = u32_to_usize(src);
                     let c = counts.get_mut(src).ok_or_else(|| {
-                        SolverErr::InvalidInput(format!(
+                        NeutronicsError::InvalidInput(format!(
                             "cell {cell} scatter source group {src} >= {n_groups}"
                         ))
                     })?;
@@ -501,8 +555,12 @@ impl FlatScatter {
     }
 }
 
+// - constants section                                                                - //
+
 /// Cells per parallel block of the group-sweep scatter-source and scalar-flux kernels.
 const SWEEP_CELL_BLOCK: usize = 4_096;
+
+// - structures section                                                               - //
 
 /// `C7`-transposed adjoint parts of a [`MultiGroupOperator`]: within-group `M_g^T`, their compact
 /// `SP3` forms, and the inter-group `S_0^T` (rows `(cell, src)`).
@@ -514,28 +572,30 @@ struct AdjointParts {
 }
 
 impl AdjointParts {
+    // constructors
     fn build(
         within_group: &[WithinGroupOperator],
         scat_flat: &FlatScatter,
         n_cells: usize,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         let ng = within_group.len();
-        let transpose_one = |op: &WithinGroupOperator| -> Result<_, SolverErr> {
+        let transpose_one = |op: &WithinGroupOperator| -> Result<_, NeutronicsError> {
             let op_t = transpose_within(op)?;
             let compact_t = compact_within(&op_t)?;
             Ok((op_t, compact_t))
         };
-        let pairs: Vec<(WithinGroupOperator, Option<CompactSp3>)> = if ng >= 2 && n_cells >= 1_000 {
-            within_group
-                .par_iter()
-                .map(transpose_one)
-                .collect::<Result<_, _>>()?
-        } else {
-            within_group
-                .iter()
-                .map(transpose_one)
-                .collect::<Result<_, _>>()?
-        };
+        let pairs: Vec<(WithinGroupOperator, Option<CompactSp3>)> =
+            if ng >= 2 && n_cells >= 1_000 {
+                within_group
+                    .par_iter()
+                    .map(transpose_one)
+                    .collect::<Result<_, _>>()?
+            } else {
+                within_group
+                    .iter()
+                    .map(transpose_one)
+                    .collect::<Result<_, _>>()?
+            };
         let (within_group, compact) = pairs.into_iter().unzip();
         Ok(Self {
             within_group,
@@ -545,12 +605,16 @@ impl AdjointParts {
     }
 }
 
+/// Per-group assembly output collected across parallel group workers.
 struct GroupAsmEntry {
     op_g: WithinGroupOperator,
     compact_g: Option<CompactSp3>,
     wg_ns: u64,
 }
 
+// - functions section                                                                - //
+
+/// Assembles one within-group operator and its optional [`CompactSp3`] representation.
 fn assemble_group_entry(
     mode: TransportMode,
     mesh: &dyn GeometryEngine,
@@ -558,9 +622,10 @@ fn assemble_group_entry(
     g: usize,
     pattern: &MeshSparsityPattern,
     record_prof: bool,
-) -> Result<GroupAsmEntry, SolverErr> {
+) -> Result<GroupAsmEntry, NeutronicsError> {
     let t0 = record_prof.then(Instant::now);
-    let (op_g, _) = assemble_within_group_with_pattern_prevalidated(mode, mesh, xs, g, pattern)?;
+    let (op_g, _) =
+        assemble_within_group_with_pattern_prevalidated(mode, mesh, xs, g, pattern)?;
     let compact_g = compact_within(&op_g)?;
     let wg_ns = t0.map_or(0, elapsed_ns);
 
@@ -576,7 +641,7 @@ fn build_forward_preconds(
     within_group: &[WithinGroupOperator],
     kind: PrecondKind,
     n_cells: usize,
-) -> Result<Vec<WithinGroupPrecond>, SolverErr> {
+) -> Result<Vec<WithinGroupPrecond>, NeutronicsError> {
     let ng = within_group.len();
     if ng >= 2 && n_cells >= 1_000 {
         within_group
@@ -593,7 +658,7 @@ fn build_forward_preconds(
 
 /// Validates every per-cell `S_0` (dimensions and CSR invariants, as the eager transpose did)
 /// and reports whether any cell upscatters (`g_src > g_dst`). Identical matrices are checked once.
-fn validate_scatter_cells(xs: &MacroXsField) -> Result<bool, SolverErr> {
+fn validate_scatter_cells(xs: &MacroXsField) -> Result<bool, NeutronicsError> {
     let ng = xs.n_groups;
     let mut has_upscatter = false;
     let mut s0_cache: Vec<(&CsrMatrixF64, bool)> = Vec::with_capacity(8);
@@ -604,7 +669,7 @@ fn validate_scatter_cells(xs: &MacroXsField) -> Result<bool, SolverErr> {
             continue;
         }
         if u32_to_usize(s0.n_rows) != ng || u32_to_usize(s0.n_cols) != ng {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "cell {i} sig_s0 CSR dimensions != {ng}x{ng}"
             )));
         }
@@ -627,7 +692,12 @@ fn validate_scatter_cells(xs: &MacroXsField) -> Result<bool, SolverErr> {
     Ok(has_upscatter)
 }
 
+// - types section                                                                    - //
+
+/// Paired per-group within-group operators and optional compact `SP3` views.
 type WithinGroupBundle = (Vec<WithinGroupOperator>, Vec<Option<CompactSp3>>);
+
+// - functions section                                                                - //
 
 /// Factors the adjoint within-group preconditioners (cloning the forward factor whenever the
 /// transposed operator is bitwise identical), in parallel across groups for large meshes.
@@ -637,8 +707,8 @@ fn build_adjoint_preconds(
     preconds: &[WithinGroupPrecond],
     kind: PrecondKind,
     n_cells: usize,
-) -> Result<Vec<WithinGroupPrecond>, SolverErr> {
-    let build_one = |g: usize| -> Result<WithinGroupPrecond, SolverErr> {
+) -> Result<Vec<WithinGroupPrecond>, NeutronicsError> {
+    let build_one = |g: usize| -> Result<WithinGroupPrecond, NeutronicsError> {
         if within_group_t[g] == within_group[g] {
             Ok(preconds[g].clone())
         } else {
@@ -653,13 +723,14 @@ fn build_adjoint_preconds(
     }
 }
 
+/// Prevalidates mesh/XS and assembles all energy-group operators (in parallel when `ng >= 2, nc >= 1000`).
 fn assemble_all_groups_bundle(
     mode: TransportMode,
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
     pattern: &MeshSparsityPattern,
     prof: Option<&mut AssembleProfile>,
-) -> Result<WithinGroupBundle, SolverErr> {
+) -> Result<WithinGroupBundle, NeutronicsError> {
     validate_mesh_and_xs_all_groups(mesh, xs, pattern)?;
     let ng = xs.n_groups;
     let nc = xs.n_cells;
@@ -670,11 +741,11 @@ fn assemble_all_groups_bundle(
         (0..ng)
             .into_par_iter()
             .map(|g| assemble_group_entry(mode, mesh, xs, g, pattern, record_prof))
-            .collect::<Result<Vec<_>, SolverErr>>()?
+            .collect::<Result<Vec<_>, NeutronicsError>>()?
     } else {
         (0..ng)
             .map(|g| assemble_group_entry(mode, mesh, xs, g, pattern, record_prof))
-            .collect::<Result<Vec<_>, SolverErr>>()?
+            .collect::<Result<Vec<_>, NeutronicsError>>()?
     };
     let par_wall_ns = t_wall.map_or(0, elapsed_ns);
 
@@ -698,6 +769,9 @@ fn assemble_all_groups_bundle(
     Ok((within_group, compact))
 }
 
+// - structures section                                                               - //
+
+/// Reusable scratch buffers for multi-group Gauss-Seidel / within-group `PCG` sweeps.
 #[derive(Default)]
 pub(crate) struct GroupSweepWorkspace {
     pub(crate) x: Vec<f64>,
@@ -709,6 +783,7 @@ pub(crate) struct GroupSweepWorkspace {
 }
 
 impl GroupSweepWorkspace {
+    // functions
     fn ensure(&mut self, total: usize, dof_g: usize, n_cells: usize, n_groups: usize) {
         if self.x.len() != total {
             self.x.resize(total, 0.0);
@@ -724,6 +799,7 @@ impl GroupSweepWorkspace {
 }
 
 impl MultiGroupOperator {
+    // functions
     /// Cell-level sparsity pattern `(indptr, indices)` the operator was assembled on: a verbatim
     /// copy of the mesh's [`crate::sp3::MeshSparsityPattern`], shared by every group (`None` for an
     /// operator without groups).
@@ -736,28 +812,32 @@ impl MultiGroupOperator {
 
     /// Forward within-group preconditioners, factored on first use (thread-safe; a racing
     /// duplicate build is discarded).
-    fn forward_preconds(&self) -> Result<&[WithinGroupPrecond], SolverErr> {
+    fn forward_preconds(&self) -> Result<&[WithinGroupPrecond], NeutronicsError> {
         if let Some(p) = self.preconds.get() {
             return Ok(p);
         }
-        let built = build_forward_preconds(&self.within_group, self.precond_kind, self.n_cells)?;
+        let built =
+            build_forward_preconds(&self.within_group, self.precond_kind, self.n_cells)?;
         let _ = self.preconds.set(built);
         self.preconds.get().map(Vec::as_slice).ok_or_else(|| {
-            SolverErr::NonConverged("forward preconditioner cache unset".to_string())
+            NeutronicsError::NonConverged(
+                "forward preconditioner cache unset".to_string(),
+            )
         })
     }
 
     /// `C7`-transposed adjoint parts, built on first use (thread-safe; a racing duplicate build
     /// is discarded).
-    fn adjoint_parts(&self) -> Result<&AdjointParts, SolverErr> {
+    fn adjoint_parts(&self) -> Result<&AdjointParts, NeutronicsError> {
         if let Some(a) = self.adjoint.get() {
             return Ok(a);
         }
-        let built = AdjointParts::build(&self.within_group, &self.scat_flat, self.n_cells)?;
+        let built =
+            AdjointParts::build(&self.within_group, &self.scat_flat, self.n_cells)?;
         let _ = self.adjoint.set(built);
-        self.adjoint
-            .get()
-            .ok_or_else(|| SolverErr::NonConverged("adjoint operator cache unset".to_string()))
+        self.adjoint.get().ok_or_else(|| {
+            NeutronicsError::NonConverged("adjoint operator cache unset".to_string())
+        })
     }
 
     /// Whether every within-group block equals its exact `C7` transpose up to assembly round-off
@@ -766,8 +846,8 @@ impl MultiGroupOperator {
     /// are built (and cached for the adjoint sweeps) on first use.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the transposed parts cannot be built.
-    pub(crate) fn within_group_self_adjoint(&self) -> Result<bool, SolverErr> {
+    /// Returns [`NeutronicsError`] if the transposed parts cannot be built.
+    pub(crate) fn within_group_self_adjoint(&self) -> Result<bool, NeutronicsError> {
         let adj = self.adjoint_parts()?;
         Ok(adj
             .within_group
@@ -778,7 +858,7 @@ impl MultiGroupOperator {
 
     /// Adjoint within-group preconditioners, factored on first use (thread-safe; a racing
     /// duplicate build is discarded).
-    fn adjoint_preconds(&self) -> Result<&[WithinGroupPrecond], SolverErr> {
+    fn adjoint_preconds(&self) -> Result<&[WithinGroupPrecond], NeutronicsError> {
         if let Some(p) = self.preconds_t.get() {
             return Ok(p);
         }
@@ -791,7 +871,9 @@ impl MultiGroupOperator {
         )?;
         let _ = self.preconds_t.set(built);
         self.preconds_t.get().map(Vec::as_slice).ok_or_else(|| {
-            SolverErr::NonConverged("adjoint preconditioner cache unset".to_string())
+            NeutronicsError::NonConverged(
+                "adjoint preconditioner cache unset".to_string(),
+            )
         })
     }
 
@@ -816,7 +898,9 @@ impl MultiGroupOperator {
     pub fn scalar_flux_at(&self, vec: &[f64], g: usize, cell: usize) -> f64 {
         let g_off = g * self.dof_per_group();
         match self.mode {
-            TransportMode::TransportSp3 => vec[g_off + 2 * cell] - 2.0 * vec[g_off + 2 * cell + 1],
+            TransportMode::TransportSp3 => {
+                vec[g_off + 2 * cell] - 2.0 * vec[g_off + 2 * cell + 1]
+            }
             TransportMode::DiffusionP1 => vec[g_off + cell],
         }
     }
@@ -830,8 +914,11 @@ impl MultiGroupOperator {
     /// Flattened CSR scatter slices `(indptr, other, values)` returned by [`Self::flat_scatter_parts`].
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if lazy adjoint assembly fails.
-    pub fn flat_scatter_parts(&self, adjoint: bool) -> Result<FlatScatterView<'_>, SolverErr> {
+    /// Returns [`NeutronicsError`] if lazy adjoint assembly fails.
+    pub fn flat_scatter_parts(
+        &self,
+        adjoint: bool,
+    ) -> Result<FlatScatterView<'_>, NeutronicsError> {
         let flat = if adjoint {
             &self.adjoint_parts()?.scat_flat
         } else {
@@ -891,13 +978,13 @@ impl MultiGroupOperator {
     /// transposes, and builds `IC(0)` / Block-Jacobi preconditioners.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `xs` dimensions mismatch `mesh`, MMS boundary faces are present, or assembly fails.
+    /// Returns [`NeutronicsError`] if `xs` dimensions mismatch `mesh`, MMS boundary faces are present, or assembly fails.
     pub fn assemble(
         mode: TransportMode,
         mesh: &dyn GeometryEngine,
         xs: &MacroXsField,
         precond: PrecondKind,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         let pattern = MeshSparsityPattern::build(mesh)?;
         Self::assemble_impl(mode, mesh, xs, precond, &pattern, None)
     }
@@ -905,27 +992,27 @@ impl MultiGroupOperator {
     /// Assembles the multi-group operator using a precomputed immutable [`MeshSparsityPattern`].
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `pattern`, `mesh`, or `xs` fail validation or assembly.
+    /// Returns [`NeutronicsError`] if `pattern`, `mesh`, or `xs` fail validation or assembly.
     pub fn assemble_with_pattern(
         mode: TransportMode,
         mesh: &dyn GeometryEngine,
         xs: &MacroXsField,
         precond: PrecondKind,
         pattern: &MeshSparsityPattern,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         Self::assemble_impl(mode, mesh, xs, precond, pattern, None)
     }
 
     /// Assembles the multi-group operator and returns an [`AssembleProfile`] stage timing breakdown.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `xs` dimensions mismatch `mesh`, MMS boundary faces are present, or assembly fails.
+    /// Returns [`NeutronicsError`] if `xs` dimensions mismatch `mesh`, MMS boundary faces are present, or assembly fails.
     pub fn assemble_profiled(
         mode: TransportMode,
         mesh: &dyn GeometryEngine,
         xs: &MacroXsField,
         precond: PrecondKind,
-    ) -> Result<(Self, AssembleProfile), SolverErr> {
+    ) -> Result<(Self, AssembleProfile), NeutronicsError> {
         let pattern = MeshSparsityPattern::build(mesh)?;
         Self::assemble_profiled_with_pattern(mode, mesh, xs, precond, &pattern)
     }
@@ -934,14 +1021,14 @@ impl MultiGroupOperator {
     /// an [`AssembleProfile`] breakdown.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `pattern`, `mesh`, or `xs` fail validation or assembly.
+    /// Returns [`NeutronicsError`] if `pattern`, `mesh`, or `xs` fail validation or assembly.
     pub fn assemble_profiled_with_pattern(
         mode: TransportMode,
         mesh: &dyn GeometryEngine,
         xs: &MacroXsField,
         precond: PrecondKind,
         pattern: &MeshSparsityPattern,
-    ) -> Result<(Self, AssembleProfile), SolverErr> {
+    ) -> Result<(Self, AssembleProfile), NeutronicsError> {
         let mut prof = AssembleProfile::default();
         let op = Self::assemble_impl(mode, mesh, xs, precond, pattern, Some(&mut prof))?;
         Ok((op, prof))
@@ -954,12 +1041,12 @@ impl MultiGroupOperator {
         precond: PrecondKind,
         pattern: &MeshSparsityPattern,
         mut prof: Option<&mut AssembleProfile>,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         let nc = mesh.num_cells();
         let ng = xs.n_groups;
         let i_del = xs.delayed_groups;
         if nc == 0 || ng == 0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "MultiGroupOperator requires n_cells > 0 and n_groups > 0".to_string(),
             ));
         }
@@ -974,7 +1061,7 @@ impl MultiGroupOperator {
             || xs.beta_i.len() != nc * i_del
             || xs.chi_d.len() != nc * i_del * ng
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "MacroXsField dimensions do not match mesh n_cells / n_groups / delayed_groups"
                     .to_string(),
             ));
@@ -985,7 +1072,7 @@ impl MultiGroupOperator {
                 atome_mesh::FaceKind::Boundary(BoundaryCond::MmsFlux(_))
             )
         }) {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "MultiGroupOperator::assemble does not accept BoundaryCond::MmsFlux faces"
                     .to_string(),
             ));
@@ -1035,7 +1122,12 @@ impl MultiGroupOperator {
     }
 
     #[inline]
-    fn add_isotropic_source(&self, out_group: &mut [f64], cell: usize, q_density_times_vol: f64) {
+    fn add_isotropic_source(
+        &self,
+        out_group: &mut [f64],
+        cell: usize,
+        q_density_times_vol: f64,
+    ) {
         match self.mode {
             TransportMode::TransportSp3 => {
                 out_group[2 * cell] += q_density_times_vol;
@@ -1092,7 +1184,13 @@ impl MultiGroupOperator {
 
     /// Accumulates `sign * V_i * sum_{g' != g} S(i, g <- g') phi0(g', i)` into `y` for every group
     /// using the flattened scattering `flat` and precomputed scalar fluxes `phi`.
-    fn add_flat_scatter(&self, flat: &FlatScatter, phi: &[f64], sign: f64, y: &mut [f64]) {
+    fn add_flat_scatter(
+        &self,
+        flat: &FlatScatter,
+        phi: &[f64],
+        sign: f64,
+        y: &mut [f64],
+    ) {
         let (nc, ng, dof_g) = (self.n_cells, self.n_groups, self.dof_per_group());
         let is_sp3 = self.mode == TransportMode::TransportSp3;
         let eval_group = |g: usize, y_g: &mut [f64]| {
@@ -1127,16 +1225,17 @@ impl MultiGroupOperator {
         }
     }
 
+    /// Writes `y = M * x` (within-group loss minus off-diagonal `g' != g` scatter) into `y`.
     pub(crate) fn apply_m_into(
         &self,
         x: &[f64],
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if x.len() != total || y.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "apply_m vector length mismatch".to_string(),
             ));
         }
@@ -1167,8 +1266,8 @@ impl MultiGroupOperator {
     /// Evaluates `y = M * x` (loss + within-group operator minus off-diagonal `g' != g` scatter).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
-    pub fn apply_m(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn apply_m(&self, x: &[f64]) -> Result<Vec<f64>, NeutronicsError> {
         let total = self.total_dof();
         let mut y = vec![0.0_f64; total];
         let mut phi_scratch = Vec::new();
@@ -1176,16 +1275,17 @@ impl MultiGroupOperator {
         Ok(y)
     }
 
+    /// Writes `y = M^T * x` (exact algebraic discrete adjoint loss operator) into `y`.
     pub(crate) fn apply_m_transpose_into(
         &self,
         x: &[f64],
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if x.len() != total || y.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "apply_m_transpose vector length mismatch".to_string(),
             ));
         }
@@ -1205,8 +1305,8 @@ impl MultiGroupOperator {
     /// Evaluates `y = M^T * x` (exact algebraic transpose via the lazily built `C7` transposes `M_g^T` and `S_0^T`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
-    pub fn apply_m_transpose(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn apply_m_transpose(&self, x: &[f64]) -> Result<Vec<f64>, NeutronicsError> {
         let total = self.total_dof();
         let mut y = vec![0.0_f64; total];
         let mut phi_scratch = Vec::new();
@@ -1214,6 +1314,8 @@ impl MultiGroupOperator {
         Ok(y)
     }
 
+    /// Shared fission matvec kernel evaluating cell rates with `prod_xs` and emitting with `emit_xs`
+    /// (swapped to `(chi, nu_sig_f)` for the discrete adjoint `F^T`).
     fn apply_f_impl(
         &self,
         x: &[f64],
@@ -1282,15 +1384,16 @@ impl MultiGroupOperator {
         }
     }
 
+    /// Writes `y = F * x` (total fission production source) into `y`.
     pub(crate) fn apply_f_into(
         &self,
         x: &[f64],
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let total = self.total_dof();
         if x.len() != total || y.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "apply_f vector length mismatch".to_string(),
             ));
         }
@@ -1301,8 +1404,8 @@ impl MultiGroupOperator {
     /// Evaluates `y = F * x` (total fission production source).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
-    pub fn apply_f(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn apply_f(&self, x: &[f64]) -> Result<Vec<f64>, NeutronicsError> {
         let total = self.total_dof();
         let mut y = vec![0.0_f64; total];
         let mut phi_scratch = Vec::new();
@@ -1310,15 +1413,16 @@ impl MultiGroupOperator {
         Ok(y)
     }
 
+    /// Writes `y = F^T * x` (discrete adjoint fission source) into `y`.
     pub(crate) fn apply_f_transpose_into(
         &self,
         x: &[f64],
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let total = self.total_dof();
         if x.len() != total || y.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "apply_f_transpose vector length mismatch".to_string(),
             ));
         }
@@ -1329,8 +1433,8 @@ impl MultiGroupOperator {
     /// Evaluates `y = F^T * x` (exact transposed fission source).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
-    pub fn apply_f_transpose(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn apply_f_transpose(&self, x: &[f64]) -> Result<Vec<f64>, NeutronicsError> {
         let total = self.total_dof();
         let mut y = vec![0.0_f64; total];
         let mut phi_scratch = Vec::new();
@@ -1341,12 +1445,16 @@ impl MultiGroupOperator {
     /// Evaluates `y = F_{d,i} * x` for delayed neutron family `family_idx` (`ATOME-SPEC-01` Eq. 2.11).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `family_idx` is out of range or `x.len()` mismatches [`Self::total_dof`].
-    pub fn apply_f_delayed_i(&self, family_idx: usize, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError`] if `family_idx` is out of range or `x.len()` mismatches [`Self::total_dof`].
+    pub fn apply_f_delayed_i(
+        &self,
+        family_idx: usize,
+        x: &[f64],
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if family_idx >= self.delayed_groups || x.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "invalid delayed family index or flux vector length".to_string(),
             ));
         }
@@ -1359,7 +1467,8 @@ impl MultiGroupOperator {
             }
             let mut fiss_rate = 0.0_f64;
             for g_src in 0..self.n_groups {
-                fiss_rate += self.nu_sig_f[base + g_src] * self.scalar_flux_at(x, g_src, i);
+                fiss_rate +=
+                    self.nu_sig_f[base + g_src] * self.scalar_flux_at(x, g_src, i);
             }
             let delayed_prod = vol * beta * fiss_rate;
             if delayed_prod != 0.0 {
@@ -1384,12 +1493,12 @@ impl MultiGroupOperator {
     /// `ATOME-SPEC-02` Eq. 3.1).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
-    pub fn apply_f_prompt(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn apply_f_prompt(&self, x: &[f64]) -> Result<Vec<f64>, NeutronicsError> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if x.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "apply_f_prompt vector length mismatch".to_string(),
             ));
         }
@@ -1428,17 +1537,17 @@ impl MultiGroupOperator {
     /// `y = inv_k0 * (F_p + sum_i w_{i,1} F_{d,i}) x` in one cell pass (`ATOME-SPEC-02` Eq. 3.8).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `w1.len() != delayed_groups` or `x.len() != total_dof`.
+    /// Returns [`NeutronicsError`] if `w1.len() != delayed_groups` or `x.len() != total_dof`.
     pub fn apply_transient_fission(
         &self,
         inv_k0: f64,
         w1: &[f64],
         x: &[f64],
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if w1.len() != self.delayed_groups || x.len() != total || !inv_k0.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "apply_transient_fission weight or flux length mismatch".to_string(),
             ));
         }
@@ -1518,20 +1627,21 @@ impl MultiGroupOperator {
     /// into output flux residual vector `y` (`ATOME-SPEC-02` Eq. 3.1).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `family_idx` is out of range or vector lengths mismatch `self`.
+    /// Returns [`NeutronicsError`] if `family_idx` is out of range or vector lengths mismatch `self`.
     pub fn apply_precursor_emission(
         &self,
         family_idx: usize,
         rate_per_cm3: &[f64],
         y: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let dof_g = self.dof_per_group();
         if family_idx >= self.delayed_groups
             || rate_per_cm3.len() != self.n_cells
             || y.len() != self.total_dof()
         {
-            return Err(SolverErr::InvalidInput(
-                "apply_precursor_emission invalid family index or vector length".to_string(),
+            return Err(NeutronicsError::InvalidInput(
+                "apply_precursor_emission invalid family index or vector length"
+                    .to_string(),
             ));
         }
         for (i, (&vol, &rate)) in self
@@ -1558,10 +1668,13 @@ impl MultiGroupOperator {
     /// Computes per-cell fission neutron source density `sum_g nu * Sigma_{f,k,g} * phi_{0,k,g}` `[1/(cm^3*s)]`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
-    pub fn cell_fission_source_rate(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn cell_fission_source_rate(
+        &self,
+        x: &[f64],
+    ) -> Result<Vec<f64>, NeutronicsError> {
         if x.len() != self.total_dof() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "cell_fission_source_rate vector length mismatch".to_string(),
             ));
         }
@@ -1583,13 +1696,13 @@ impl MultiGroupOperator {
     /// `(q_prompt_w_cm3, q_decay_w_cm3)` `[W/cm^3]` (`ATOME-SPEC-01` Eq. 2.15).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
+    /// Returns [`NeutronicsError`] if `x.len()` does not equal [`Self::total_dof`].
     pub fn cell_prompt_and_decay_power(
         &self,
         x: &[f64],
-    ) -> Result<(Vec<f64>, Vec<f64>), SolverErr> {
+    ) -> Result<(Vec<f64>, Vec<f64>), NeutronicsError> {
         if x.len() != self.total_dof() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "cell_prompt_and_decay_power vector length mismatch".to_string(),
             ));
         }
@@ -1616,17 +1729,17 @@ impl MultiGroupOperator {
     /// `volumes` (ensuring `<Phi_0^dagger, V_0^{-1} dPsi/dt> = 0` under thermal expansion).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `volumes.len() != n_cells` or `x.len() != total_dof`.
+    /// Returns [`NeutronicsError`] if `volumes.len() != n_cells` or `x.len() != total_dof`.
     pub fn apply_v_inv_with_volumes(
         &self,
         volumes: &[f64],
         include_phi2_dt: bool,
         x: &[f64],
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if volumes.len() != self.n_cells || x.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "apply_v_inv_with_volumes length mismatch".to_string(),
             ));
         }
@@ -1663,11 +1776,13 @@ impl MultiGroupOperator {
     /// Evaluates `y = V^{-1} * x` (`ATOME-SPEC-01` Eq. 2.8 & Proof P1a, times-5 scaled in `SP3`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `x.len()` does not equal [`Self::total_dof`].
-    pub fn apply_v_inv(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError`] if `x.len()` does not equal [`Self::total_dof`].
+    pub fn apply_v_inv(&self, x: &[f64]) -> Result<Vec<f64>, NeutronicsError> {
         self.apply_v_inv_with_volumes(&self.cell_volumes, true, x)
     }
 
+    /// Accumulates off-diagonal in-scatter `sum_{g' != g} V * sig_s0[g, g'] * phi0[g']` into
+    /// `group_rhs` using the cell-major scalar flux cache `phi0_cell[cell * ng + g]`.
     fn accumulate_in_scatter_rhs_cell_cache(
         &self,
         flat: &FlatScatter,
@@ -1718,6 +1833,7 @@ impl MultiGroupOperator {
         }
     }
 
+    /// Copies group `g`'s physical scalar flux (`phi0 - 2 * phi2` in `SP3`) into `phi0_cell`.
     fn update_phi0_cell_group(&self, x_g: &[f64], g: usize, phi0_cell: &mut [f64]) {
         let ng = self.n_groups;
         let is_sp3 = self.mode == TransportMode::TransportSp3;
@@ -1745,6 +1861,7 @@ impl MultiGroupOperator {
         }
     }
 
+    /// Populates the full cell-major scalar flux cache `phi0_cell[cell * ng + g]` from `x`.
     fn init_phi0_cell_all(&self, x: &[f64], phi0_cell: &mut [f64]) {
         let dof_g = self.dof_per_group();
         for g in 0..self.n_groups {
@@ -1765,7 +1882,7 @@ impl MultiGroupOperator {
             Option<&CompactSp3>,
             &WithinGroupPrecond,
         ),
-        SolverErr,
+        NeutronicsError,
     > {
         Ok(if adjoint {
             let adj = self.adjoint_parts()?;
@@ -1783,31 +1900,35 @@ impl MultiGroupOperator {
         })
     }
 
+    /// Validates sweep RHS length, upscatter policy, and finiteness, returning `||rhs||_2`.
     fn validate_group_sweep_inputs(
         &self,
         rhs: &[f64],
         allow_upscatter: bool,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         let total = self.total_dof();
         if rhs.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "group sweep rhs length mismatch".to_string(),
             ));
         }
         if !allow_upscatter && self.has_upscatter {
-            return Err(SolverErr::InvalidInput(
-                "nonzero thermal upscatter present while allow_upscatter=false".to_string(),
+            return Err(NeutronicsError::InvalidInput(
+                "nonzero thermal upscatter present while allow_upscatter=false"
+                    .to_string(),
             ));
         }
         let b_norm = dot(rhs, rhs).sqrt();
         if !b_norm.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "group sweep rhs contains non-finite value".to_string(),
             ));
         }
         Ok(b_norm)
     }
 
+    /// Solves `M x = rhs` (or `M^T x = rhs` when `adjoint`) by group Gauss-Seidel (downscatter in
+    /// one sweep; reverse group order for adjoint) writing the solution into `ws.x`.
     pub(crate) fn solve_group_sweep_into(
         &self,
         adjoint: bool,
@@ -1816,7 +1937,7 @@ impl MultiGroupOperator {
         x_init: Option<&[f64]>,
         ws: &mut GroupSweepWorkspace,
         mut prof: Option<&mut EigenProfile>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let (inner_tol, allow_upscatter, max_inner) = inner_cfg;
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
@@ -1891,7 +2012,11 @@ impl MultiGroupOperator {
                     kprof,
                 )?;
                 if step + 1 < self.n_groups || allow_upscatter {
-                    self.update_phi0_cell_group(&ws.x[g_off..g_off + dof_g], g, &mut ws.phi0_cell);
+                    self.update_phi0_cell_group(
+                        &ws.x[g_off..g_off + dof_g],
+                        g,
+                        &mut ws.phi0_cell,
+                    );
                 }
             }
             if !allow_upscatter {
@@ -1915,11 +2040,12 @@ impl MultiGroupOperator {
                 return Ok(());
             }
         }
-        Err(SolverErr::NonConverged(
+        Err(NeutronicsError::NonConverged(
             "upscatter Gauss-Seidel sweep did not converge".to_string(),
         ))
     }
 
+    /// Allocating wrapper around [`Self::solve_group_sweep_into`].
     fn solve_group_sweep(
         &self,
         adjoint: bool,
@@ -1927,7 +2053,7 @@ impl MultiGroupOperator {
         inner_cfg: (f64, bool, usize),
         x_init: Option<&[f64]>,
         prof: Option<&mut EigenProfile>,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let mut ws = GroupSweepWorkspace::default();
         self.solve_group_sweep_into(adjoint, rhs, inner_cfg, x_init, &mut ws, prof)?;
         Ok(ws.x)
@@ -1936,7 +2062,7 @@ impl MultiGroupOperator {
     /// Applies `M^{-1} rhs` via forward Gauss-Seidel group sweep (`g = 0 .. G-1`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if dimensions fail, disallowed upscatter is present, or an inner solve fails.
+    /// Returns [`NeutronicsError`] if dimensions fail, disallowed upscatter is present, or an inner solve fails.
     pub fn solve_m_inv(
         &self,
         rhs: &[f64],
@@ -1944,7 +2070,7 @@ impl MultiGroupOperator {
         allow_upscatter: bool,
         max_inner: usize,
         x_init: Option<&[f64]>,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         self.solve_group_sweep(
             false,
             rhs,
@@ -1957,7 +2083,7 @@ impl MultiGroupOperator {
     /// Applies `(M^T)^{-1} rhs` via `C7`-verified reverse Gauss-Seidel sweep (`g = G-1 .. 0`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if dimensions fail, disallowed upscatter is present, or an inner solve fails.
+    /// Returns [`NeutronicsError`] if dimensions fail, disallowed upscatter is present, or an inner solve fails.
     pub fn solve_mt_inv(
         &self,
         rhs: &[f64],
@@ -1965,7 +2091,7 @@ impl MultiGroupOperator {
         allow_upscatter: bool,
         max_inner: usize,
         x_init: Option<&[f64]>,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         self.solve_group_sweep(
             true,
             rhs,
@@ -1987,11 +2113,11 @@ impl MultiGroupOperator {
     /// Read-only access to the `C7`-transposed within-group `SP3` 2x2 BSR operator for group `g`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if lazy adjoint transpose assembly fails.
+    /// Returns [`NeutronicsError`] if lazy adjoint transpose assembly fails.
     pub fn within_group_sp3_bsr_transpose(
         &self,
         g: usize,
-    ) -> Result<Option<&Bsr2x2MatrixF64>, SolverErr> {
+    ) -> Result<Option<&Bsr2x2MatrixF64>, NeutronicsError> {
         let adj = self.adjoint_parts()?;
         Ok(match adj.within_group.get(g) {
             Some(WithinGroupOperator::Sp3(m)) => Some(m),
@@ -2003,26 +2129,26 @@ impl MultiGroupOperator {
     /// (with `-2` moment weighting on `phi2` in `SP3` mode) into `out`.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on group or slice dimension mismatch.
+    /// Returns [`NeutronicsError::InvalidInput`] on group or slice dimension mismatch.
     pub fn apply_offdiag_scatter_group(
         &self,
         flux: &[f64],
         g: usize,
         out: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         self.accumulate_offdiag_scatter_impl(false, flux, g, out)
     }
 
     /// Accumulates off-diagonal transposed adjoint in-scatter RHS contribution `+S_0^T` into `out`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on dimension mismatch or lazy adjoint assembly failure.
+    /// Returns [`NeutronicsError`] on dimension mismatch or lazy adjoint assembly failure.
     pub fn apply_offdiag_scatter_group_transpose(
         &self,
         adj: &[f64],
         g: usize,
         out: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         self.accumulate_offdiag_scatter_impl(true, adj, g, out)
     }
 
@@ -2030,18 +2156,17 @@ impl MultiGroupOperator {
     /// from the full multi-group flux vector `flux` for zero-allocation repeated group sweeps.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on length mismatch.
+    /// Returns [`NeutronicsError::InvalidInput`] on length mismatch.
     pub fn init_phi0_cell_cache(
         &self,
         flux: &[f64],
         phi0_cell: &mut [f64],
-    ) -> Result<(), SolverErr> {
-        let expect_phi0 = self
-            .n_cells
-            .checked_mul(self.n_groups)
-            .ok_or_else(|| SolverErr::InvalidInput("phi0_cell size overflow".to_owned()))?;
+    ) -> Result<(), NeutronicsError> {
+        let expect_phi0 = self.n_cells.checked_mul(self.n_groups).ok_or_else(|| {
+            NeutronicsError::InvalidInput("phi0_cell size overflow".to_owned())
+        })?;
         if flux.len() != self.total_dof() || phi0_cell.len() != expect_phi0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "init_phi0_cell_cache buffer dimension mismatch".to_owned(),
             ));
         }
@@ -2052,20 +2177,21 @@ impl MultiGroupOperator {
     /// Updates group `g` of a caller-owned `phi0_cell` cache after solving within-group vector `x_g`.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on group or buffer dimension mismatch.
+    /// Returns [`NeutronicsError::InvalidInput`] on group or buffer dimension mismatch.
     pub fn update_phi0_cell_cache_group(
         &self,
         x_g: &[f64],
         g: usize,
         phi0_cell: &mut [f64],
-    ) -> Result<(), SolverErr> {
-        let expect_phi0 = self
-            .n_cells
-            .checked_mul(self.n_groups)
-            .ok_or_else(|| SolverErr::InvalidInput("phi0_cell size overflow".to_owned()))?;
-        if g >= self.n_groups || x_g.len() != self.dof_per_group() || phi0_cell.len() != expect_phi0
+    ) -> Result<(), NeutronicsError> {
+        let expect_phi0 = self.n_cells.checked_mul(self.n_groups).ok_or_else(|| {
+            NeutronicsError::InvalidInput("phi0_cell size overflow".to_owned())
+        })?;
+        if g >= self.n_groups
+            || x_g.len() != self.dof_per_group()
+            || phi0_cell.len() != expect_phi0
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "update_phi0_cell_cache_group buffer dimension mismatch".to_owned(),
             ));
         }
@@ -2077,21 +2203,20 @@ impl MultiGroupOperator {
     /// in-scatter RHS into `out` from a pre-populated `phi0_cell` cache without heap allocations.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on dimension mismatch or lazy adjoint assembly failure.
+    /// Returns [`NeutronicsError`] on dimension mismatch or lazy adjoint assembly failure.
     pub fn accumulate_offdiag_scatter_cached(
         &self,
         adjoint: bool,
         g: usize,
         phi0_cell: &[f64],
         out: &mut [f64],
-    ) -> Result<(), SolverErr> {
-        let expect_phi0 = self
-            .n_cells
-            .checked_mul(self.n_groups)
-            .ok_or_else(|| SolverErr::InvalidInput("phi0_cell size overflow".to_owned()))?;
+    ) -> Result<(), NeutronicsError> {
+        let expect_phi0 = self.n_cells.checked_mul(self.n_groups).ok_or_else(|| {
+            NeutronicsError::InvalidInput("phi0_cell size overflow".to_owned())
+        })?;
         let dof_g = self.dof_per_group();
         if g >= self.n_groups || phi0_cell.len() != expect_phi0 || out.len() != dof_g {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "accumulate_offdiag_scatter_cached buffer dimension mismatch".to_owned(),
             ));
         }
@@ -2104,16 +2229,17 @@ impl MultiGroupOperator {
         Ok(())
     }
 
+    /// Adds off-diagonal in-scatter (forward or adjoint) into group `g`'s RHS buffer `out`.
     fn accumulate_offdiag_scatter_impl(
         &self,
         adjoint: bool,
         flux: &[f64],
         g: usize,
         out: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let dof_g = self.dof_per_group();
         if g >= self.n_groups || flux.len() != self.total_dof() || out.len() != dof_g {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "off-diagonal scatter group or buffer dimension mismatch".to_owned(),
             ));
         }
@@ -2168,7 +2294,7 @@ impl MultiGroupOperator {
     /// Algebraically identical to `cmfd.restrict_row0(&(r - apply_space_time_a(y)))`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on length mismatch.
+    /// Returns [`NeutronicsError`] on length mismatch.
     #[allow(
         clippy::too_many_arguments,
         reason = "direct row-0 coarse residual mirrors apply_space_time_a parameters"
@@ -2181,7 +2307,7 @@ impl MultiGroupOperator {
         w1: &[f64],
         r: &[f64],
         y: &[f64],
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let (nc, ng, dof_g, total) = (
             self.n_cells,
             self.n_groups,
@@ -2193,7 +2319,7 @@ impl MultiGroupOperator {
             || r.len() != total
             || y.len() != total
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "restrict_space_time_residual_row0 dimension mismatch".to_string(),
             ));
         }
@@ -2220,8 +2346,9 @@ impl MultiGroupOperator {
                 for g in 0..ng {
                     let mut del_em = 0.0_f64;
                     for (d, &wd) in w1.iter().enumerate() {
-                        del_em +=
-                            wd * self.beta_i[b_base + d] * self.chi_d[(i * i_del + d) * ng + g];
+                        del_em += wd
+                            * self.beta_i[b_base + d]
+                            * self.chi_d[(i * i_del + d) * ng + g];
                     }
                     cs += (1.0 - beta_tot) * self.chi_p[base + g] + del_em;
                 }
@@ -2291,7 +2418,7 @@ impl MultiGroupOperator {
     /// energy groups), avoiding two extra `O(N*G)` allocations and passes per GMRES iteration.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on length mismatch or invalid `gamma_t` / `w1`.
+    /// Returns [`NeutronicsError`] on length mismatch or invalid `gamma_t` / `w1`.
     #[allow(
         clippy::too_many_arguments,
         reason = "fused space-time matvec takes time-shift, volume, and delayed-weight parameters"
@@ -2304,7 +2431,7 @@ impl MultiGroupOperator {
         inv_k0: f64,
         w1: &[f64],
         x: &[f64],
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let (nc, ng, dof_g, total) = (
             self.n_cells,
             self.n_groups,
@@ -2317,7 +2444,7 @@ impl MultiGroupOperator {
             || w1.len() != self.delayed_groups
             || x.len() != total
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "apply_space_time_a dimension or parameter mismatch".to_string(),
             ));
         }
@@ -2407,16 +2534,16 @@ impl MultiGroupOperator {
     /// Evaluates `y = (gamma_t V_ref^{-1} + M) x` for time-shifted implicit neutron solves.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on length mismatch or negative/non-finite `gamma_t`.
+    /// Returns [`NeutronicsError`] on length mismatch or negative/non-finite `gamma_t`.
     pub fn apply_time_shifted_m(
         &self,
         gamma_t: f64,
         volumes: &[f64],
         include_phi2_dt: bool,
         x: &[f64],
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         if !gamma_t.is_finite() || gamma_t < 0.0 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "invalid time-shift coefficient gamma_t={gamma_t}"
             )));
         }
@@ -2433,13 +2560,13 @@ impl MultiGroupOperator {
     /// Builds a group-wise preconditioner for `(gamma_t V_ref^{-1} + M)` where `gamma_t = alpha_0 / dt`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `gamma_t < 0`, `volumes` mismatches `n_cells`, or diagonal blocks fail SPD checks.
+    /// Returns [`NeutronicsError`] if `gamma_t < 0`, `volumes` mismatches `n_cells`, or diagonal blocks fail SPD checks.
     pub fn build_time_shifted_precond(
         &self,
         gamma_t: f64,
         volumes: &[f64],
         include_phi2_dt: bool,
-    ) -> Result<TimeShiftedMPrecond, SolverErr> {
+    ) -> Result<TimeShiftedMPrecond, NeutronicsError> {
         self.build_time_shifted_precond_with_kind(
             gamma_t,
             volumes,
@@ -2453,20 +2580,20 @@ impl MultiGroupOperator {
     /// steady operator and factorize only the time-shifted blocks once).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `gamma_t < 0`, volume lengths mismatch, or preconditioner build fails.
+    /// Returns [`NeutronicsError`] if `gamma_t < 0`, volume lengths mismatch, or preconditioner build fails.
     pub fn build_time_shifted_precond_with_kind(
         &self,
         gamma_t: f64,
         volumes: &[f64],
         include_phi2_dt: bool,
         precond_kind: PrecondKind,
-    ) -> Result<TimeShiftedMPrecond, SolverErr> {
+    ) -> Result<TimeShiftedMPrecond, NeutronicsError> {
         if !gamma_t.is_finite()
             || gamma_t < 0.0
             || volumes.len() != self.n_cells
             || volumes.iter().any(|&v| !v.is_finite() || v <= 0.0)
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "invalid time-shifted preconditioner inputs".to_string(),
             ));
         }
@@ -2475,7 +2602,7 @@ impl MultiGroupOperator {
         let c22 = if include_phi2_dt { 9.0 } else { 4.0 };
         let build_group = |g: usize| -> Result<
             (WithinGroupOperator, Option<CompactSp3>, WithinGroupPrecond),
-            SolverErr,
+            NeutronicsError,
         > {
             let mut op_g = self.within_group[g].clone();
             if gamma_t > 0.0 {
@@ -2486,7 +2613,7 @@ impl MultiGroupOperator {
                             let col_u32 = usize_to_u32(i)?;
                             let k = find_bsr_entry(&bsr.indptr, &bsr.indices, i, col_u32)
                                 .ok_or_else(|| {
-                                    SolverErr::InvalidInput(format!(
+                                    NeutronicsError::InvalidInput(format!(
                                         "missing BSR diagonal ({i},{i}) in time-shifted build"
                                     ))
                                 })?;
@@ -2502,7 +2629,7 @@ impl MultiGroupOperator {
                             let col_u32 = usize_to_u32(i)?;
                             let k = find_bsr_entry(&csr.indptr, &csr.indices, i, col_u32)
                                 .ok_or_else(|| {
-                                    SolverErr::InvalidInput(format!(
+                                    NeutronicsError::InvalidInput(format!(
                                         "missing CSR diagonal ({i},{i}) in time-shifted build"
                                     ))
                                 })?;
@@ -2545,7 +2672,9 @@ impl MultiGroupOperator {
     /// groups, or the coarse operator cannot be safely factored (caller falls back to fine `M^{-1}`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] only if `apply_time_shifted_m` or `apply_transient_fission` fails.
+    /// Returns [`NeutronicsError`] only if `apply_time_shifted_m` or `apply_transient_fission` fails.
+    /// Builds the exact Galerkin `1G` space-time `CMFD` coarse operator on the shared mesh CSR
+    /// pattern and factors its full-matrix `ILU(0)` preconditioner.
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -2560,7 +2689,7 @@ impl MultiGroupOperator {
         inv_k0: f64,
         w1: &[f64],
         phi_ref: &[f64],
-    ) -> Result<Option<SpaceTimeCmfd>, SolverErr> {
+    ) -> Result<Option<SpaceTimeCmfd>, NeutronicsError> {
         let nc = self.n_cells;
         let ng = self.n_groups;
         let dof_g = self.dof_per_group();
@@ -2755,7 +2884,7 @@ impl MultiGroupOperator {
     /// prebuilt [`TimeShiftedMPrecond`].
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on dimension mismatch, disallowed upscatter, or inner PCG failure.
+    /// Returns [`NeutronicsError`] on dimension mismatch, disallowed upscatter, or inner PCG failure.
     /// Strictly linear block-downscatter preconditioner for `(gamma_t V_ref^{-1} + M)^{-1} rhs`
     /// using `n_sweeps` fixed Richardson-preconditioned `IC(0)` sweeps per group (no nested PCG).
     ///
@@ -2764,24 +2893,25 @@ impl MultiGroupOperator {
     /// avoiding serial per-group inner PCG solves.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on length mismatch or if upscatter is present.
+    /// Returns [`NeutronicsError`] on length mismatch or if upscatter is present.
     pub fn apply_time_shifted_m_precond(
         &self,
         precond: &TimeShiftedMPrecond,
         rhs: &[f64],
         n_sweeps: usize,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let ng = self.n_groups;
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if precond.within_group.len() != ng || rhs.len() != total || n_sweeps == 0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "apply_time_shifted_m_precond dimension mismatch".to_string(),
             ));
         }
         if self.has_upscatter {
-            return Err(SolverErr::InvalidInput(
-                "apply_time_shifted_m_precond requires downscatter-only operator".to_string(),
+            return Err(NeutronicsError::InvalidInput(
+                "apply_time_shifted_m_precond requires downscatter-only operator"
+                    .to_string(),
             ));
         }
         let mut x = vec![0.0_f64; total];
@@ -2834,7 +2964,7 @@ impl MultiGroupOperator {
     /// (supporting thermal upscatter Gauss-Seidel when `allow_upscatter` is `true`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] on length mismatch, invalid upscatter setting, or non-convergence.
+    /// Returns [`NeutronicsError`] on length mismatch, invalid upscatter setting, or non-convergence.
     pub fn solve_time_shifted_m_inv(
         &self,
         precond: &TimeShiftedMPrecond,
@@ -2843,23 +2973,24 @@ impl MultiGroupOperator {
         allow_upscatter: bool,
         max_inner: usize,
         x_init: Option<&[f64]>,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let ng = self.n_groups;
         let dof_g = self.dof_per_group();
         let total = self.total_dof();
         if precond.within_group.len() != ng || rhs.len() != total {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "time-shifted M^{-1} length mismatch".to_string(),
             ));
         }
         if !allow_upscatter && self.has_upscatter {
-            return Err(SolverErr::InvalidInput(
-                "nonzero thermal upscatter present while allow_upscatter=false".to_string(),
+            return Err(NeutronicsError::InvalidInput(
+                "nonzero thermal upscatter present while allow_upscatter=false"
+                    .to_string(),
             ));
         }
         let b_norm = dot(rhs, rhs).sqrt();
         if !b_norm.is_finite() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "time-shifted rhs contains non-finite value".to_string(),
             ));
         }
@@ -2926,7 +3057,7 @@ impl MultiGroupOperator {
                 return Ok(x);
             }
         }
-        Err(SolverErr::NonConverged(
+        Err(NeutronicsError::NonConverged(
             "time-shifted upscatter sweep did not converge".to_string(),
         ))
     }
@@ -2959,6 +3090,7 @@ pub(crate) struct SpaceTimeCmfd {
 }
 
 impl SpaceTimeCmfd {
+    // functions
     pub(crate) fn matvec(&self, x: &[f64], y: &mut [f64]) {
         let nc = self.nc;
         for (i, yi) in y[..nc].iter_mut().enumerate() {
@@ -2974,7 +3106,9 @@ impl SpaceTimeCmfd {
     fn apply_precond(&self, rhs: &[f64], out: &mut [f64]) {
         let nc = self.nc;
         if !self.is_ilu {
-            for ((dst, &r), &id) in out[..nc].iter_mut().zip(&rhs[..nc]).zip(&self.inv_diag) {
+            for ((dst, &r), &id) in
+                out[..nc].iter_mut().zip(&rhs[..nc]).zip(&self.inv_diag)
+            {
                 *dst = r * id;
             }
             return;
@@ -3055,7 +3189,11 @@ impl SpaceTimeCmfd {
 
     /// Solves the 1-group Galerkin coarse system `A_c e_c = R(r_fine)` via L2-cache serial
     /// full-matrix `ILU(0)` `BiCGSTAB` to relative tolerance `rel_tol`.
-    pub(crate) fn solve_correction(&self, r_fine: &[f64], rel_tol: f64) -> Option<Vec<f64>> {
+    pub(crate) fn solve_correction(
+        &self,
+        r_fine: &[f64],
+        rel_tol: f64,
+    ) -> Option<Vec<f64>> {
         let b = self.restrict_row0(r_fine);
         self.solve_coarse_rhs(b, rel_tol, 80)
     }
@@ -3163,39 +3301,44 @@ impl SpaceTimeCmfd {
     }
 }
 
+// - traits section                                                                   - //
+
 /// Core neutronics solver contract (`ATOME-SPEC-02` Sec. 6.3).
 pub trait NeutronicsOperator: Send + Sync {
+    // required functions
     /// Returns the transport approximation mode (`TransportSp3` or `DiffusionP1`).
     fn mode(&self) -> TransportMode;
     /// Assembles the multi-group forward and transposed operators for `mesh` and `xs`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `mesh` or `xs` fail validation or assembly.
+    /// Returns [`NeutronicsError`] if `mesh` or `xs` fail validation or assembly.
     fn assemble_system(
         &self,
         mesh: &dyn GeometryEngine,
         xs: &MacroXsField,
-    ) -> Result<MultiGroupOperator, SolverErr>;
+    ) -> Result<MultiGroupOperator, NeutronicsError>;
     /// Solves for the fundamental forward multiplication factor and flux eigenvector.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the core is non-fissile or outer iterations fail to converge.
+    /// Returns [`NeutronicsError`] if the core is non-fissile or outer iterations fail to converge.
     fn solve_eigenvalue(
         &self,
         op: &MultiGroupOperator,
         tol: &EigenTol,
-    ) -> Result<EigenSolution, SolverErr>;
+    ) -> Result<EigenSolution, NeutronicsError>;
     /// Solves the discrete algebraic adjoint eigenvalue problem and validates criticality agreement.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the adjoint solver fails to converge or mismatches `keff_fwd`.
+    /// Returns [`NeutronicsError`] if the adjoint solver fails to converge or mismatches `keff_fwd`.
     fn solve_adjoint(
         &self,
         op: &MultiGroupOperator,
         keff_fwd: Option<f64>,
         tol: &EigenTol,
-    ) -> Result<EigenSolution, SolverErr>;
+    ) -> Result<EigenSolution, NeutronicsError>;
 }
+
+// - structures section                                                               - //
 
 /// Default Level 1 FVM-SP3 / P1 multi-group criticality & discrete adjoint solver.
 #[derive(Clone, Copy, Debug)]
@@ -3206,6 +3349,7 @@ pub struct FvmNeutronicsSolver {
     pub config: EigenConfig,
 }
 
+/// Borrowed Arnoldi basis and real Schur `(Q, T)` matrices passed to [`FvmNeutronicsSolver::extract_ritz_solutions`].
 struct SchurContext<'a> {
     basis: &'a [Vec<f64>],
     q: &'a [Vec<f64>],
@@ -3213,11 +3357,17 @@ struct SchurContext<'a> {
     t_norm: f64,
 }
 
+// - types section                                                                    - //
+
+/// Initial Wielandt state `(phi, q, k, k_prev, outer_rel, warm_cap)`.
 type WielandtInitState = (Vec<f64>, Vec<f64>, f64, f64, f64, usize);
 
 /// Paired eigenvalue solution and detailed profiling counters.
 pub type ProfiledEigen = (EigenSolution, EigenProfile);
 
+// - structures section                                                               - //
+
+/// Reusable workspace for Wielandt-shifted power iteration and its inner `FGMRES` solves.
 #[derive(Default)]
 struct WielandtWorkspace {
     sweep_ws: GroupSweepWorkspace,
@@ -3232,6 +3382,7 @@ struct WielandtWorkspace {
 }
 
 impl WielandtWorkspace {
+    // constructors
     fn new(n: usize) -> Self {
         Self {
             sweep_ws: GroupSweepWorkspace::default(),
@@ -3248,19 +3399,22 @@ impl WielandtWorkspace {
 }
 
 impl FvmNeutronicsSolver {
+    // constructors
     /// Constructs a new `FvmNeutronicsSolver` with transport `mode` and solver `config`.
     #[must_use]
     pub fn new(mode: TransportMode, config: EigenConfig) -> Self {
         Self { mode, config }
     }
 
+    // functions
+    /// Writes `M * x` (forward) or `M^T * x` (adjoint) into `y`.
     pub(crate) fn apply_loss_into(
         op: &MultiGroupOperator,
         adjoint: bool,
         x: &[f64],
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         if adjoint {
             op.apply_m_transpose_into(x, phi_scratch, y)
         } else {
@@ -3268,11 +3422,12 @@ impl FvmNeutronicsSolver {
         }
     }
 
+    /// Returns `F * x` (forward) or `F^T * x` (adjoint).
     fn apply_fiss(
         op: &MultiGroupOperator,
         adjoint: bool,
         x: &[f64],
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         if adjoint {
             op.apply_f_transpose(x)
         } else {
@@ -3280,13 +3435,14 @@ impl FvmNeutronicsSolver {
         }
     }
 
+    /// Writes `F * x` (forward) or `F^T * x` (adjoint) into `y`.
     pub(crate) fn apply_fiss_into(
         op: &MultiGroupOperator,
         adjoint: bool,
         x: &[f64],
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         if adjoint {
             op.apply_f_transpose_into(x, phi_scratch, y)
         } else {
@@ -3301,7 +3457,7 @@ impl FvmNeutronicsSolver {
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
         prof: &mut Option<&mut EigenProfile>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let t0 = prof.as_ref().map(|_| Instant::now());
         Self::apply_loss_into(op, adjoint, x, phi_scratch, y)?;
         if let (Some(p), Some(s)) = (prof.as_deref_mut(), t0) {
@@ -3315,7 +3471,7 @@ impl FvmNeutronicsSolver {
         adjoint: bool,
         x: &[f64],
         prof: &mut Option<&mut EigenProfile>,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         let t0 = prof.as_ref().map(|_| Instant::now());
         let out = Self::apply_fiss(op, adjoint, x)?;
         if let (Some(p), Some(s)) = (prof.as_deref_mut(), t0) {
@@ -3331,7 +3487,7 @@ impl FvmNeutronicsSolver {
         phi_scratch: &mut Vec<f64>,
         y: &mut [f64],
         prof: &mut Option<&mut EigenProfile>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let t0 = prof.as_ref().map(|_| Instant::now());
         Self::apply_fiss_into(op, adjoint, x, phi_scratch, y)?;
         if let (Some(p), Some(s)) = (prof.as_deref_mut(), t0) {
@@ -3348,7 +3504,7 @@ impl FvmNeutronicsSolver {
         inner_tol: f64,
         x_init: Option<&[f64]>,
         prof: Option<&mut EigenProfile>,
-    ) -> Result<Vec<f64>, SolverErr> {
+    ) -> Result<Vec<f64>, NeutronicsError> {
         op.solve_group_sweep(
             adjoint,
             rhs,
@@ -3375,7 +3531,7 @@ impl FvmNeutronicsSolver {
         x_init: Option<&[f64]>,
         ws: &mut GroupSweepWorkspace,
         prof: Option<&mut EigenProfile>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         op.solve_group_sweep_into(
             adjoint,
             rhs,
@@ -3390,13 +3546,14 @@ impl FvmNeutronicsSolver {
         )
     }
 
+    /// Computes relative eigenpair residual `||M phi - F phi / k||_2 / ||F phi||_2` (or adjoint).
     fn eigen_residual(
         op: &MultiGroupOperator,
         adjoint: bool,
         keff: f64,
         phi: &[f64],
         prof: &mut Option<&mut EigenProfile>,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         let n = op.total_dof();
         let mut m_phi = vec![0.0_f64; n];
         let mut f_phi = vec![0.0_f64; n];
@@ -3413,6 +3570,7 @@ impl FvmNeutronicsSolver {
         )
     }
 
+    /// Zero-allocation relative eigenpair residual using caller-owned `m_phi` and `f_phi` buffers.
     #[allow(
         clippy::too_many_arguments,
         reason = "internal zero-allocation residual helper"
@@ -3426,12 +3584,12 @@ impl FvmNeutronicsSolver {
         m_phi: &mut [f64],
         f_phi: &mut [f64],
         prof: &mut Option<&mut EigenProfile>,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         Self::apply_loss_timed_into(op, adjoint, phi, phi_scratch, m_phi, prof)?;
         Self::apply_fiss_timed_into(op, adjoint, phi, phi_scratch, f_phi, prof)?;
         let f_norm = dot(f_phi, f_phi).sqrt();
         if f_norm <= 1.0e-30 {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "fission source F * Phi vanished".to_string(),
             ));
         }
@@ -3444,7 +3602,12 @@ impl FvmNeutronicsSolver {
         Ok(res_sq.sqrt() / f_norm)
     }
 
-    pub(crate) fn canonicalize_sign(op: &MultiGroupOperator, phi: &mut [f64], q: &mut [f64]) {
+    /// Flips `(phi, q)` together if the largest-magnitude physical scalar flux is negative.
+    pub(crate) fn canonicalize_sign(
+        op: &MultiGroupOperator,
+        phi: &mut [f64],
+        q: &mut [f64],
+    ) {
         let mut best_abs = 0.0_f64;
         let mut best_val = 1.0_f64;
         for g in 0..op.n_groups {
@@ -3466,7 +3629,8 @@ impl FvmNeutronicsSolver {
         }
     }
 
-    pub(crate) fn validate_eigen_tol(tol: &EigenTol) -> Result<(), SolverErr> {
+    /// Checks that all four tolerances in `tol` are finite and strictly positive.
+    pub(crate) fn validate_eigen_tol(tol: &EigenTol) -> Result<(), NeutronicsError> {
         if !tol.k_tol.is_finite()
             || tol.k_tol <= 0.0
             || !tol.flux_tol.is_finite()
@@ -3476,13 +3640,14 @@ impl FvmNeutronicsSolver {
             || !tol.inner_floor.is_finite()
             || tol.inner_floor <= 0.0
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "invalid EigenTol (all tolerances must be finite and > 0.0): {tol:?}"
             )));
         }
         Ok(())
     }
 
+    /// Solves `(M - F / k_s) phi_t = q` via flexible `GMRES` right-preconditioned by one group sweep.
     #[allow(
         clippy::too_many_arguments,
         reason = "internal shifted-GMRES attempt helper using shared workspace"
@@ -3497,20 +3662,22 @@ impl FvmNeutronicsSolver {
         phi: &[f64],
         ws: &mut WielandtWorkspace,
         prof: &mut Option<&mut EigenProfile>,
-    ) -> Result<usize, SolverErr> {
+    ) -> Result<usize, NeutronicsError> {
         let n = op.total_dof();
         let prof_cell = prof.as_deref_mut().map(RefCell::new);
         let mat_cell = RefCell::new((&mut ws.phi_scratch, &mut ws.fv_buf));
         let sweep_cell = RefCell::new(&mut ws.sweep_ws);
-        let apply_shifted = |v: &[f64], out: &mut [f64]| -> Result<(), SolverErr> {
+        let apply_shifted = |v: &[f64], out: &mut [f64]| -> Result<(), NeutronicsError> {
             let mut mc = mat_cell.try_borrow_mut().map_err(|_| {
-                SolverErr::NonConverged("reentrant shifted matvec borrow".to_string())
+                NeutronicsError::NonConverged(
+                    "reentrant shifted matvec borrow".to_string(),
+                )
             })?;
             let (phi_scr, fv_buf) = &mut *mc;
             if let Some(cell) = prof_cell.as_ref() {
-                let mut p = cell
-                    .try_borrow_mut()
-                    .map_err(|_| SolverErr::NonConverged("reentrant profile borrow".to_string()))?;
+                let mut p = cell.try_borrow_mut().map_err(|_| {
+                    NeutronicsError::NonConverged("reentrant profile borrow".to_string())
+                })?;
                 let mut opt = Some(&mut **p);
                 Self::apply_loss_timed_into(op, adjoint, v, phi_scr, out, &mut opt)?;
                 Self::apply_fiss_timed_into(op, adjoint, v, phi_scr, fv_buf, &mut opt)?;
@@ -3523,20 +3690,28 @@ impl FvmNeutronicsSolver {
             }
             Ok(())
         };
-        let apply_prec = |r: &[f64], out: &mut [f64]| -> Result<(), SolverErr> {
+        let apply_prec = |r: &[f64], out: &mut [f64]| -> Result<(), NeutronicsError> {
             let inner_p = if attempt == 0 {
                 (0.5 * inner_tol.sqrt()).clamp(5.0e-3, 2.0e-2)
             } else {
                 (inner_tol * 0.1).clamp(1.0e-13, 1.0e-5)
             };
-            let mut sw = sweep_cell
-                .try_borrow_mut()
-                .map_err(|_| SolverErr::NonConverged("reentrant sweep borrow".to_string()))?;
+            let mut sw = sweep_cell.try_borrow_mut().map_err(|_| {
+                NeutronicsError::NonConverged("reentrant sweep borrow".to_string())
+            })?;
             if let Some(cell) = prof_cell.as_ref() {
-                let mut p = cell
-                    .try_borrow_mut()
-                    .map_err(|_| SolverErr::NonConverged("reentrant profile borrow".to_string()))?;
-                self.solve_loss_inv_into(op, adjoint, r, inner_p, None, *sw, Some(&mut **p))?;
+                let mut p = cell.try_borrow_mut().map_err(|_| {
+                    NeutronicsError::NonConverged("reentrant profile borrow".to_string())
+                })?;
+                self.solve_loss_inv_into(
+                    op,
+                    adjoint,
+                    r,
+                    inner_p,
+                    None,
+                    *sw,
+                    Some(&mut **p),
+                )?;
             } else {
                 self.solve_loss_inv_into(op, adjoint, r, inner_p, None, *sw, None)?;
             }
@@ -3557,6 +3732,8 @@ impl FvmNeutronicsSolver {
         )
     }
 
+    /// Computes one adaptive Wielandt shift `k_s`, backing off toward unshifted iteration up to
+    /// 8 attempts if `<q, F phi_t>` is non-positive.
     fn wielandt_shifted_step(
         &self,
         op: &MultiGroupOperator,
@@ -3565,7 +3742,7 @@ impl FvmNeutronicsSolver {
         pq: (&[f64], &[f64]),
         ws: &mut WielandtWorkspace,
         mut prof: Option<&mut EigenProfile>,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         let (k, k_prev, inner_tol) = k_cfg;
         let (phi, q) = pq;
         let n = op.total_dof();
@@ -3617,7 +3794,7 @@ impl FvmNeutronicsSolver {
                         }
                     }
                 }
-                Err(SolverErr::NonConverged(_)) => {}
+                Err(NeutronicsError::NonConverged(_)) => {}
                 Err(e) => return Err(e),
             }
             k_s = wielandt_shift_raise_f64(k_s, k, self.config.wielandt_delta_min)?;
@@ -3647,7 +3824,7 @@ impl FvmNeutronicsSolver {
         let qq = dot(q, q);
         let qq_t = dot(q, &ws.q_t[..n]);
         if qq_t <= 0.0 || !qq_t.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "Wielandt dynamic shift backoff and unshifted fallback failed to restore <q, F phi_tilde> > 0"
                     .to_string(),
             ));
@@ -3655,11 +3832,12 @@ impl FvmNeutronicsSolver {
         Ok(qq_t / qq)
     }
 
+    /// Constructs a normalized flat-flux starting state `(phi, q = F phi)` for cold eigenvalue runs.
     fn init_flat_fission_guess(
         op: &MultiGroupOperator,
         adjoint: bool,
         prof: &mut Option<&mut EigenProfile>,
-    ) -> Result<(Vec<f64>, Vec<f64>), SolverErr> {
+    ) -> Result<(Vec<f64>, Vec<f64>), NeutronicsError> {
         let n = op.total_dof();
         let mut phi = vec![0.0_f64; n];
         let dof_g = op.dof_per_group();
@@ -3675,7 +3853,7 @@ impl FvmNeutronicsSolver {
         let mut q = Self::apply_fiss_timed(op, adjoint, &phi, prof)?;
         let q0_norm = dot(&q, &q).sqrt();
         if q0_norm <= 1.0e-30 {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "initial fission source is zero (non-fissile core)".to_string(),
             ));
         }
@@ -3688,12 +3866,14 @@ impl FvmNeutronicsSolver {
         Ok((phi, q))
     }
 
+    /// Initializes Wielandt iteration from a valid warm guess (capping warmup to at most 1 step if
+    /// already close) or falls back to [`Self::init_flat_fission_guess`].
     fn init_wielandt_state(
         op: &MultiGroupOperator,
         adjoint: bool,
         guess: Option<(&FluxVec, f64)>,
         prof: &mut Option<&mut EigenProfile>,
-    ) -> Result<WielandtInitState, SolverErr> {
+    ) -> Result<WielandtInitState, NeutronicsError> {
         let n = op.total_dof();
         if let Some((phi0, k0)) = guess
             && phi0.0.len() == n
@@ -3712,7 +3892,14 @@ impl FvmNeutronicsSolver {
                     *v /= q_norm;
                 }
                 let mut m_phi = vec![0.0_f64; n];
-                Self::apply_loss_timed_into(op, adjoint, &phi, &mut Vec::new(), &mut m_phi, prof)?;
+                Self::apply_loss_timed_into(
+                    op,
+                    adjoint,
+                    &phi,
+                    &mut Vec::new(),
+                    &mut m_phi,
+                    prof,
+                )?;
                 let inv_k0 = 1.0 / k0;
                 let res_k0: f64 = m_phi
                     .iter()
@@ -3734,6 +3921,7 @@ impl FvmNeutronicsSolver {
         Ok((phi, q, 1.0, 1.0, 1.0, usize::MAX))
     }
 
+    /// Executes one unshifted power-iteration warmup step `M phi_t = q` and Rayleigh update.
     fn wielandt_warmup_step(
         &self,
         op: &MultiGroupOperator,
@@ -3742,7 +3930,7 @@ impl FvmNeutronicsSolver {
         pq: (&[f64], &[f64]),
         ws: &mut WielandtWorkspace,
         mut prof: Option<&mut EigenProfile>,
-    ) -> Result<f64, SolverErr> {
+    ) -> Result<f64, NeutronicsError> {
         let (phi, q) = pq;
         let n = op.total_dof();
         let t_branch = prof.as_ref().map(|_| Instant::now());
@@ -3767,7 +3955,7 @@ impl FvmNeutronicsSolver {
         let qq = dot(q, q);
         let qq_t = dot(q, &ws.q_t[..n]);
         if qq_t <= 0.0 || !qq_t.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "non-positive Rayleigh inner product during warmup".to_string(),
             ));
         }
@@ -3778,15 +3966,16 @@ impl FvmNeutronicsSolver {
         Ok(qq_t / qq)
     }
 
+    /// Normalizes `(phi_t, q_t)` by `||q_t||_2` and returns relative deltas `(dphi, dq)`.
     fn normalize_wielandt_step(
         n: usize,
         phi: &[f64],
         q: &[f64],
         ws: &mut WielandtWorkspace,
-    ) -> Result<(f64, f64), SolverErr> {
+    ) -> Result<(f64, f64), NeutronicsError> {
         let qt_norm = dot(&ws.q_t[..n], &ws.q_t[..n]).sqrt();
         if qt_norm <= 1.0e-30 || !qt_norm.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "fission source norm collapsed in Wielandt iteration".to_string(),
             ));
         }
@@ -3815,6 +4004,8 @@ impl FvmNeutronicsSolver {
         Ok((dphi, dq))
     }
 
+    /// Runs adaptive Wielandt-shifted power iteration to convergence and gates the true residual
+    /// against both `tol.fiss_tol` and the floating-point roundoff floor.
     fn solve_wielandt(
         &self,
         op: &MultiGroupOperator,
@@ -3822,7 +4013,7 @@ impl FvmNeutronicsSolver {
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
         mut prof: Option<&mut EigenProfile>,
-    ) -> Result<EigenSolution, SolverErr> {
+    ) -> Result<EigenSolution, NeutronicsError> {
         Self::validate_eigen_tol(tol)?;
         let (mut phi, mut q, mut k, mut k_prev, mut outer_rel, warm_cap) =
             Self::init_wielandt_state(op, adjoint, guess, &mut prof)?;
@@ -3881,8 +4072,9 @@ impl FvmNeutronicsSolver {
                     &mut prof,
                 )?;
                 let f_norm = dot(&ws.q_t[..n], &ws.q_t[..n]).sqrt().max(1.0e-30);
-                let res_floor =
-                    64.0 * f64::EPSILON * (op.abs_within_group_norm(&phi) / f_norm + 1.0 / k);
+                let res_floor = 64.0
+                    * f64::EPSILON
+                    * (op.abs_within_group_norm(&phi) / f_norm + 1.0 / k);
                 if res <= (tol.fiss_tol.max(1.0e-12) * 10.0).max(res_floor) {
                     Self::canonicalize_sign(op, &mut phi, &mut q);
                     return Ok(EigenSolution {
@@ -3895,12 +4087,14 @@ impl FvmNeutronicsSolver {
             }
         }
 
-        Err(SolverErr::NonConverged(format!(
+        Err(NeutronicsError::NonConverged(format!(
             "Wielandt eigensolver did not converge in {} outer iterations (last k={k})",
             self.config.max_outer
         )))
     }
 
+    /// Extends the Arnoldi basis `V_{j+1}` and Hessenberg matrix `H` for operator `M^{-1} F` using
+    /// two-pass classical Gram-Schmidt re-orthogonalization.
     fn expand_arnoldi_basis(
         &self,
         op: &MultiGroupOperator,
@@ -3909,13 +4103,19 @@ impl FvmNeutronicsSolver {
         range: std::ops::Range<usize>,
         basis_h: (&mut Vec<Vec<f64>>, &mut [Vec<f64>]),
         mut prof: Option<&mut EigenProfile>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         let (basis, h) = basis_h;
         let n = op.total_dof();
         for j in range {
             let fv = Self::apply_fiss_timed(op, adjoint, &basis[j], &mut prof)?;
-            let mut w =
-                self.solve_loss_inv(op, adjoint, &fv, inner_floor, None, prof.as_deref_mut())?;
+            let mut w = self.solve_loss_inv(
+                op,
+                adjoint,
+                &fv,
+                inner_floor,
+                None,
+                prof.as_deref_mut(),
+            )?;
             let w_norm_init = dot(&w, &w).sqrt();
             for _pass in 0..2 {
                 for i in 0..=j {
@@ -3944,6 +4144,7 @@ impl FvmNeutronicsSolver {
         Ok(())
     }
 
+    /// Extracts the leading `n_modes` converged real Ritz eigenpairs from the sorted real Schur form.
     fn extract_ritz_solutions(
         op: &MultiGroupOperator,
         adjoint: bool,
@@ -3951,7 +4152,7 @@ impl FvmNeutronicsSolver {
         tol: &EigenTol,
         restart: usize,
         schur: &SchurContext<'_>,
-    ) -> Result<(Vec<EigenSolution>, bool), SolverErr> {
+    ) -> Result<(Vec<EigenSolution>, bool), NeutronicsError> {
         let (basis, q, t, t_norm) = (schur.basis, schur.q, schur.t, schur.t_norm);
         let n = op.total_dof();
         let m_sub = q.len();
@@ -3991,9 +4192,10 @@ impl FvmNeutronicsSolver {
                 }
             }
             let mut dummy_prof: Option<&mut EigenProfile> = None;
-            let res = match Self::eigen_residual(op, adjoint, lam, &phi, &mut dummy_prof) {
+            let res = match Self::eigen_residual(op, adjoint, lam, &phi, &mut dummy_prof)
+            {
                 Ok(r) => r,
-                Err(SolverErr::NonConverged(_)) => {
+                Err(NeutronicsError::NonConverged(_)) => {
                     all_conv = false;
                     idx += 1;
                     continue;
@@ -4020,17 +4222,18 @@ impl FvmNeutronicsSolver {
     /// using Krylov-Schur restarted Arnoldi (`ATOME-SPEC-02` Sec. 2.3).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if `n_modes` or `tol` are invalid, inner solves fail, or modes fail to converge.
+    /// Returns [`NeutronicsError`] if `n_modes` or `tol` are invalid, inner solves fail, or modes fail to converge.
     pub fn solve_krylov_schur_modes(
         &self,
         op: &MultiGroupOperator,
         adjoint: bool,
         n_modes: usize,
         tol: &EigenTol,
-    ) -> Result<Vec<EigenSolution>, SolverErr> {
+    ) -> Result<Vec<EigenSolution>, NeutronicsError> {
         self.solve_krylov_schur_modes_impl(op, adjoint, n_modes, tol, None)
     }
 
+    /// Computes the leading `n_modes` forward or discrete-adjoint eigenpairs via restarted Krylov-Schur.
     fn solve_krylov_schur_modes_impl(
         &self,
         op: &MultiGroupOperator,
@@ -4038,11 +4241,11 @@ impl FvmNeutronicsSolver {
         n_modes: usize,
         tol: &EigenTol,
         mut prof: Option<&mut EigenProfile>,
-    ) -> Result<Vec<EigenSolution>, SolverErr> {
+    ) -> Result<Vec<EigenSolution>, NeutronicsError> {
         Self::validate_eigen_tol(tol)?;
         let n = op.total_dof();
         if n_modes == 0 || n_modes > n {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "invalid n_modes={n_modes} for total_dof={n}"
             )));
         }
@@ -4081,7 +4284,8 @@ impl FvmNeutronicsSolver {
                 prof.as_deref_mut(),
             )?;
 
-            let hm: Vec<Vec<f64>> = h[..m_sub].iter().map(|r| r[..m_sub].to_vec()).collect();
+            let hm: Vec<Vec<f64>> =
+                h[..m_sub].iter().map(|r| r[..m_sub].to_vec()).collect();
             let (mut q, mut t) = real_schur_qr(&hm)?;
             sort_schur_descending(&mut q, &mut t);
             let t_norm = schur_frobenius_norm(&t);
@@ -4139,7 +4343,7 @@ impl FvmNeutronicsSolver {
             k_start = p;
         }
 
-        Err(SolverErr::NonConverged(format!(
+        Err(NeutronicsError::NonConverged(format!(
             "Krylov-Schur did not converge {n_modes} mode(s) in {} restarts",
             self.config.max_outer
         )))
@@ -4147,22 +4351,27 @@ impl FvmNeutronicsSolver {
 }
 
 impl FvmNeutronicsSolver {
+    // functions
+    /// Dispatches forward eigenvalue solves to [`Self::solve_wielandt`] or Krylov-Schur.
     fn solve_eigenvalue_impl(
         &self,
         op: &MultiGroupOperator,
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
         prof: Option<&mut EigenProfile>,
-    ) -> Result<EigenSolution, SolverErr> {
+    ) -> Result<EigenSolution, NeutronicsError> {
         match self.config.solver {
             EigenSolverKind::Wielandt => self.solve_wielandt(op, false, tol, guess, prof),
             EigenSolverKind::KrylovSchur => {
-                let mut modes = self.solve_krylov_schur_modes_impl(op, false, 1, tol, prof)?;
+                let mut modes =
+                    self.solve_krylov_schur_modes_impl(op, false, 1, tol, prof)?;
                 Ok(modes.remove(0))
             }
         }
     }
 
+    /// Solves the exact discrete adjoint eigenvalue problem with tightened tolerances and optional
+    /// forward-eigenvalue consistency check.
     fn solve_adjoint_impl(
         &self,
         op: &MultiGroupOperator,
@@ -4170,7 +4379,7 @@ impl FvmNeutronicsSolver {
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
         prof: Option<&mut EigenProfile>,
-    ) -> Result<EigenSolution, SolverErr> {
+    ) -> Result<EigenSolution, NeutronicsError> {
         Self::validate_eigen_tol(tol)?;
         let eff_tol = EigenTol {
             k_tol: tol.k_tol.min(1.0e-9),
@@ -4179,9 +4388,12 @@ impl FvmNeutronicsSolver {
             inner_floor: tol.inner_floor.min(1.0e-11),
         };
         let sol = match self.config.solver {
-            EigenSolverKind::Wielandt => self.solve_wielandt(op, true, &eff_tol, guess, prof)?,
+            EigenSolverKind::Wielandt => {
+                self.solve_wielandt(op, true, &eff_tol, guess, prof)?
+            }
             EigenSolverKind::KrylovSchur => {
-                let mut modes = self.solve_krylov_schur_modes_impl(op, true, 1, &eff_tol, prof)?;
+                let mut modes =
+                    self.solve_krylov_schur_modes_impl(op, true, 1, &eff_tol, prof)?;
                 modes.remove(0)
             }
         };
@@ -4189,14 +4401,14 @@ impl FvmNeutronicsSolver {
         if let Some(kf) = keff_fwd
             && (sol.keff - kf).abs() >= k_gate
         {
-            return Err(SolverErr::NonConverged(format!(
+            return Err(NeutronicsError::NonConverged(format!(
                 "discrete adjoint eigenvalue mismatch: k_adj={} vs k_fwd={kf} (gate={k_gate})",
                 sol.keff
             )));
         }
         let res_gate = (eff_tol.fiss_tol * 10.0).min(1.0e-8);
         if sol.residual > res_gate {
-            return Err(SolverErr::NonConverged(format!(
+            return Err(NeutronicsError::NonConverged(format!(
                 "discrete adjoint residual {} > {res_gate}",
                 sol.residual
             )));
@@ -4207,38 +4419,38 @@ impl FvmNeutronicsSolver {
     /// Solves the fundamental forward eigenvalue problem starting from an optional warm-start `(flux, keff)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the core is non-fissile or outer iterations fail to converge.
+    /// Returns [`NeutronicsError`] if the core is non-fissile or outer iterations fail to converge.
     pub fn solve_eigenvalue_with_guess(
         &self,
         op: &MultiGroupOperator,
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
-    ) -> Result<EigenSolution, SolverErr> {
+    ) -> Result<EigenSolution, NeutronicsError> {
         self.solve_eigenvalue_impl(op, tol, guess, None)
     }
 
     /// Solves the fundamental forward eigenvalue problem and returns an [`EigenProfile`] breakdown.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the core is non-fissile or outer iterations fail to converge.
+    /// Returns [`NeutronicsError`] if the core is non-fissile or outer iterations fail to converge.
     pub fn solve_eigenvalue_profiled(
         &self,
         op: &MultiGroupOperator,
         tol: &EigenTol,
-    ) -> Result<(EigenSolution, EigenProfile), SolverErr> {
+    ) -> Result<(EigenSolution, EigenProfile), NeutronicsError> {
         self.solve_eigenvalue_profiled_with_guess(op, tol, None)
     }
 
     /// Warm-started profiled forward eigenvalue solve returning an [`EigenProfile`] breakdown.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the core is non-fissile or outer iterations fail to converge.
+    /// Returns [`NeutronicsError`] if the core is non-fissile or outer iterations fail to converge.
     pub fn solve_eigenvalue_profiled_with_guess(
         &self,
         op: &MultiGroupOperator,
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
-    ) -> Result<(EigenSolution, EigenProfile), SolverErr> {
+    ) -> Result<(EigenSolution, EigenProfile), NeutronicsError> {
         let mut prof = EigenProfile::default();
         let t0 = Instant::now();
         let sol = self.solve_eigenvalue_impl(op, tol, guess, Some(&mut prof))?;
@@ -4249,41 +4461,41 @@ impl FvmNeutronicsSolver {
     /// Solves the discrete algebraic adjoint eigenvalue problem from an optional warm-start `(flux, keff)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the adjoint solver fails to converge or mismatches `keff_fwd`.
+    /// Returns [`NeutronicsError`] if the adjoint solver fails to converge or mismatches `keff_fwd`.
     pub fn solve_adjoint_with_guess(
         &self,
         op: &MultiGroupOperator,
         keff_fwd: Option<f64>,
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
-    ) -> Result<EigenSolution, SolverErr> {
+    ) -> Result<EigenSolution, NeutronicsError> {
         self.solve_adjoint_impl(op, keff_fwd, tol, guess, None)
     }
 
     /// Solves the discrete algebraic adjoint eigenvalue problem and returns an [`EigenProfile`] breakdown.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the adjoint solver fails to converge or mismatches `keff_fwd`.
+    /// Returns [`NeutronicsError`] if the adjoint solver fails to converge or mismatches `keff_fwd`.
     pub fn solve_adjoint_profiled(
         &self,
         op: &MultiGroupOperator,
         keff_fwd: Option<f64>,
         tol: &EigenTol,
-    ) -> Result<(EigenSolution, EigenProfile), SolverErr> {
+    ) -> Result<(EigenSolution, EigenProfile), NeutronicsError> {
         self.solve_adjoint_profiled_with_guess(op, keff_fwd, tol, None)
     }
 
     /// Warm-started profiled discrete adjoint solve returning an [`EigenProfile`] breakdown.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if the adjoint solver fails to converge or mismatches `keff_fwd`.
+    /// Returns [`NeutronicsError`] if the adjoint solver fails to converge or mismatches `keff_fwd`.
     pub fn solve_adjoint_profiled_with_guess(
         &self,
         op: &MultiGroupOperator,
         keff_fwd: Option<f64>,
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
-    ) -> Result<(EigenSolution, EigenProfile), SolverErr> {
+    ) -> Result<(EigenSolution, EigenProfile), NeutronicsError> {
         let mut prof = EigenProfile::default();
         let t0 = Instant::now();
         let sol = self.solve_adjoint_impl(op, keff_fwd, tol, guess, Some(&mut prof))?;
@@ -4295,12 +4507,12 @@ impl FvmNeutronicsSolver {
     /// `rayon::join` and validates criticality agreement (`|k_adj - k_fwd| < tol`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if either solve fails to converge or their eigenvalues mismatch.
+    /// Returns [`NeutronicsError`] if either solve fails to converge or their eigenvalues mismatch.
     pub fn solve_forward_and_adjoint(
         &self,
         op: &MultiGroupOperator,
         tol: &EigenTol,
-    ) -> Result<(EigenSolution, EigenSolution), SolverErr> {
+    ) -> Result<(EigenSolution, EigenSolution), NeutronicsError> {
         let (fwd, adj) = if op.n_cells >= PAR_CELL_THRESHOLD {
             let fwd = self.solve_eigenvalue_impl(op, tol, None, None)?;
             let adj = self.solve_adjoint_impl(
@@ -4320,7 +4532,7 @@ impl FvmNeutronicsSolver {
         };
         let k_gate = (tol.k_tol * 10.0).min(1.0e-7);
         if (adj.keff - fwd.keff).abs() >= k_gate {
-            return Err(SolverErr::NonConverged(format!(
+            return Err(NeutronicsError::NonConverged(format!(
                 "discrete adjoint eigenvalue mismatch: k_adj={} vs k_fwd={} (gate={k_gate})",
                 adj.keff, fwd.keff
             )));
@@ -4331,12 +4543,12 @@ impl FvmNeutronicsSolver {
     /// Solves forward and discrete adjoint problems and returns both [`EigenProfile`] breakdowns.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if either solve fails to converge or their eigenvalues mismatch.
+    /// Returns [`NeutronicsError`] if either solve fails to converge or their eigenvalues mismatch.
     pub fn solve_forward_and_adjoint_profiled(
         &self,
         op: &MultiGroupOperator,
         tol: &EigenTol,
-    ) -> Result<(ProfiledEigen, ProfiledEigen), SolverErr> {
+    ) -> Result<(ProfiledEigen, ProfiledEigen), NeutronicsError> {
         let ((fwd, fwd_p), (adj, adj_p)) = if op.n_cells >= PAR_CELL_THRESHOLD {
             let (fwd, fwd_p) = self.solve_eigenvalue_profiled(op, tol)?;
             let (adj, adj_p) = self.solve_adjoint_profiled_with_guess(
@@ -4355,7 +4567,7 @@ impl FvmNeutronicsSolver {
         };
         let k_gate = (tol.k_tol * 10.0).min(1.0e-7);
         if (adj.keff - fwd.keff).abs() >= k_gate {
-            return Err(SolverErr::NonConverged(format!(
+            return Err(NeutronicsError::NonConverged(format!(
                 "discrete adjoint eigenvalue mismatch: k_adj={} vs k_fwd={} (gate={k_gate})",
                 adj.keff, fwd.keff
             )));
@@ -4365,6 +4577,7 @@ impl FvmNeutronicsSolver {
 }
 
 impl NeutronicsOperator for FvmNeutronicsSolver {
+    // required functions
     fn mode(&self) -> TransportMode {
         self.mode
     }
@@ -4373,7 +4586,7 @@ impl NeutronicsOperator for FvmNeutronicsSolver {
         &self,
         mesh: &dyn GeometryEngine,
         xs: &MacroXsField,
-    ) -> Result<MultiGroupOperator, SolverErr> {
+    ) -> Result<MultiGroupOperator, NeutronicsError> {
         MultiGroupOperator::assemble(self.mode, mesh, xs, self.config.precond)
     }
 
@@ -4381,7 +4594,7 @@ impl NeutronicsOperator for FvmNeutronicsSolver {
         &self,
         op: &MultiGroupOperator,
         tol: &EigenTol,
-    ) -> Result<EigenSolution, SolverErr> {
+    ) -> Result<EigenSolution, NeutronicsError> {
         self.solve_eigenvalue_impl(op, tol, None, None)
     }
 
@@ -4390,22 +4603,24 @@ impl NeutronicsOperator for FvmNeutronicsSolver {
         op: &MultiGroupOperator,
         keff_fwd: Option<f64>,
         tol: &EigenTol,
-    ) -> Result<EigenSolution, SolverErr> {
+    ) -> Result<EigenSolution, NeutronicsError> {
         self.solve_adjoint_impl(op, keff_fwd, tol, None, None)
     }
 }
 
+// - functions section                                                                - //
+
 /// Rescales `flux` to match prescribed thermal power `p_th_watts` (`ATOME-SPEC-01` Eq. 2.14).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if `p_th_watts` is invalid, `flux` length mismatches, or fission power is non-positive.
+/// Returns [`NeutronicsError`] if `p_th_watts` is invalid, `flux` length mismatches, or fission power is non-positive.
 pub fn normalize_power(
     op: &MultiGroupOperator,
     flux: &FluxVec,
     p_th_watts: f64,
-) -> Result<FluxVec, SolverErr> {
+) -> Result<FluxVec, NeutronicsError> {
     if !p_th_watts.is_finite() || p_th_watts <= 0.0 || flux.0.len() != op.total_dof() {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid thermal power or flux vector length".to_string(),
         ));
     }
@@ -4418,7 +4633,7 @@ pub fn normalize_power(
         }
     }
     if !raw_power.is_finite() || raw_power <= 0.0 {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "integrated fission power is non-positive; cannot normalize flux".to_string(),
         ));
     }
@@ -4430,15 +4645,15 @@ pub fn normalize_power(
 /// and prompt neutron generation time `Lambda` (`ATOME-SPEC-01` Eq. 2.11).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if flux dimensions mismatch `op` or `<Phi_adj, F Phi>` vanishes.
+/// Returns [`NeutronicsError`] if flux dimensions mismatch `op` or `<Phi_adj, F Phi>` vanishes.
 pub fn compute_kinetics_params(
     op: &MultiGroupOperator,
     phi_fwd: &FluxVec,
     phi_adj: &FluxVec,
-) -> Result<KineticsParams, SolverErr> {
+) -> Result<KineticsParams, NeutronicsError> {
     let total = op.total_dof();
     if phi_fwd.0.len() != total || phi_adj.0.len() != total {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(NeutronicsError::InvalidInput(format!(
             "kinetics flux vector lengths ({}, {}) != total_dof ({total})",
             phi_fwd.0.len(),
             phi_adj.0.len()
@@ -4447,7 +4662,7 @@ pub fn compute_kinetics_params(
     let f_phi = op.apply_f(&phi_fwd.0)?;
     let denom = dot(&phi_adj.0, &f_phi);
     if !denom.is_finite() || denom.abs() <= 1.0e-30 {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "kinetics denominator <Phi_adj, F Phi> vanished".to_string(),
         ));
     }
@@ -4473,16 +4688,16 @@ pub fn compute_kinetics_params(
 /// (`ATOME-SPEC-01` Eq. 2.18 & Proof P1b).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if `k0` is non-positive, operators/fluxes mismatch, or the denominator vanishes.
+/// Returns [`NeutronicsError`] if `k0` is non-positive, operators/fluxes mismatch, or the denominator vanishes.
 pub fn exact_perturbation_rho(
     op0: &MultiGroupOperator,
     op_pert: &MultiGroupOperator,
     k0: f64,
     phi_adj0: &FluxVec,
     phi_pert: &FluxVec,
-) -> Result<f64, SolverErr> {
+) -> Result<f64, NeutronicsError> {
     if !k0.is_finite() || k0 <= 0.0 {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "k0 must be positive and finite".to_string(),
         ));
     }
@@ -4490,14 +4705,14 @@ pub fn exact_perturbation_rho(
         || op0.n_cells != op_pert.n_cells
         || op0.n_groups != op_pert.n_groups
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "exact_perturbation_rho operators must match in mode, n_cells, and n_groups"
                 .to_string(),
         ));
     }
     let total = op0.total_dof();
     if phi_adj0.0.len() != total || phi_pert.0.len() != total {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(NeutronicsError::InvalidInput(format!(
             "exact_perturbation_rho flux lengths ({}, {}) != total_dof ({total})",
             phi_adj0.0.len(),
             phi_pert.0.len()
@@ -4510,8 +4725,9 @@ pub fn exact_perturbation_rho(
 
     let denom = dot(&phi_adj0.0, &fp_p);
     if !denom.is_finite() || denom.abs() <= 1.0e-30 {
-        return Err(SolverErr::InvalidInput(
-            "exact perturbation denominator <Phi_adj0, F_pert Phi_pert> vanished".to_string(),
+        return Err(NeutronicsError::InvalidInput(
+            "exact perturbation denominator <Phi_adj0, F_pert Phi_pert> vanished"
+                .to_string(),
         ));
     }
     let inv_k0 = 1.0 / k0;
@@ -4526,12 +4742,16 @@ pub fn exact_perturbation_rho(
 
 // === Small Dense Hessenberg & Real Schur Helpers for Krylov-Schur (m <= 30) ===
 
+/// Generates a deterministic full-support unit vector orthogonal to `basis[..k]` for Arnoldi
+/// breakdown restarts.
 fn random_orthogonal_unit(basis: &[Vec<f64>], k: usize) -> Vec<f64> {
     let n = basis[0].len();
     // Try dense full-support deterministic vectors first so we don't pick a ker(F) standard axis
     for seed in 0_usize..8 {
         let mut w: Vec<f64> = (0..n)
-            .map(|i| (usize_to_f64(i + 1) * usize_to_f64(seed + 3) * 1.137_f64).sin() + 0.5)
+            .map(|i| {
+                (usize_to_f64(i + 1) * usize_to_f64(seed + 3) * 1.137_f64).sin() + 0.5
+            })
             .collect();
         for _pass in 0..2 {
             for b in basis.iter().take(k) {
@@ -4568,7 +4788,12 @@ fn random_orthogonal_unit(basis: &[Vec<f64>], k: usize) -> Vec<f64> {
     e
 }
 
+// - types section                                                                    - //
+
+/// Dense `(Q, T)` orthogonal-transform matrix pair returned by Hessenberg and real Schur reductions.
 type DensePair = (Vec<Vec<f64>>, Vec<Vec<f64>>);
+
+// - functions section                                                                - //
 
 /// Reduces general square matrix `A` to upper Hessenberg `H = Q^T A Q` via Householder reflections.
 #[allow(
@@ -4643,12 +4868,19 @@ fn reduce_to_hessenberg(a: &[Vec<f64>]) -> DensePair {
     (q, h)
 }
 
+/// Applies a length-3 Householder similarity reflection at row/column `k` to Hessenberg `h` and `q`.
 #[inline]
 #[allow(
     clippy::needless_range_loop,
     reason = "3-element Householder similarity transform indexes sliding row/column windows"
 )]
-fn apply_householder_3(h: &mut [Vec<f64>], q: &mut [Vec<f64>], k: usize, lo: usize, v: [f64; 3]) {
+fn apply_householder_3(
+    h: &mut [Vec<f64>],
+    q: &mut [Vec<f64>],
+    k: usize,
+    lo: usize,
+    v: [f64; 3],
+) {
     let n = h.len();
     let len = (n - k).min(3);
     let mut vn_sq = 0.0;
@@ -4702,6 +4934,7 @@ fn schur_frobenius_norm(h: &[Vec<f64>]) -> f64 {
     sum_sq.sqrt()
 }
 
+/// Returns `true` if subdiagonal entry `t[i + 1][i]` exceeds `1e-14` relative to local/global scale.
 #[inline]
 fn is_subdiag_nonzero(t: &[Vec<f64>], i: usize, t_norm: f64) -> bool {
     if i + 1 >= t.len() {
@@ -4714,10 +4947,12 @@ fn is_subdiag_nonzero(t: &[Vec<f64>], i: usize, t_norm: f64) -> bool {
 }
 
 /// Francis implicit double-shift QR yielding real Schur factorization `A * Q = Q * T`.
-fn real_schur_qr(a: &[Vec<f64>]) -> Result<DensePair, SolverErr> {
+fn real_schur_qr(a: &[Vec<f64>]) -> Result<DensePair, NeutronicsError> {
     let n = a.len();
     if n == 0 {
-        return Err(SolverErr::InvalidInput("empty Schur matrix".to_string()));
+        return Err(NeutronicsError::InvalidInput(
+            "empty Schur matrix".to_string(),
+        ));
     }
     let (mut q, mut h) = reduce_to_hessenberg(a);
     let h_norm = schur_frobenius_norm(&h);
@@ -4805,7 +5040,7 @@ fn real_schur_qr(a: &[Vec<f64>]) -> Result<DensePair, SolverErr> {
     }
 
     if p > 2 {
-        return Err(SolverErr::NonConverged(format!(
+        return Err(NeutronicsError::NonConverged(format!(
             "real_schur_qr did not converge in {max_qr_iters} iterations (active p={p})"
         )));
     }
@@ -4890,6 +5125,7 @@ fn split_real_2x2_blocks(q: &mut [Vec<f64>], h: &mut [Vec<f64>]) {
     }
 }
 
+/// Returns `(block_size, real_part_key)` for the Schur diagonal block starting at row `i`.
 fn schur_block_score(t: &[Vec<f64>], i: usize, t_norm: f64) -> (usize, f64) {
     if is_subdiag_nonzero(t, i, t_norm) {
         (2, f64::midpoint(t[i][i], t[i + 1][i + 1]))
@@ -5001,11 +5237,17 @@ fn orthogonal_basis_from_2_cols(v0: &[f64], v1: &[f64]) -> Option<Vec<Vec<f64>>>
     Some(u)
 }
 
+/// Applies an orthogonal similarity update `T <- U^T T U`, `Q <- Q U` on diagonal block `i..i+k`.
 #[allow(
     clippy::needless_range_loop,
     reason = "small Schur orthogonal block similarity updates explicit sub-blocks of T and Q"
 )]
-fn apply_small_ortho_schur(q: &mut [Vec<f64>], t: &mut [Vec<f64>], i: usize, u: &[Vec<f64>]) {
+fn apply_small_ortho_schur(
+    q: &mut [Vec<f64>],
+    t: &mut [Vec<f64>],
+    i: usize,
+    u: &[Vec<f64>],
+) {
     let n = t.len();
     let k = u.len();
     // T <- U^T T on rows i..i+k
@@ -5145,11 +5387,13 @@ fn swap_1x1_2x2_schur(q: &mut [Vec<f64>], t: &mut [Vec<f64>], i: usize) -> bool 
     let c0 = t[i][i + 1];
     let c1 = t[i][i + 2];
 
-    let Some(x) = solve_dense_small(vec![vec![b00 - a, b10], vec![b01, b11 - a]], vec![c0, c1])
+    let Some(x) =
+        solve_dense_small(vec![vec![b00 - a, b10], vec![b01, b11 - a]], vec![c0, c1])
     else {
         return false;
     };
-    let Some(u) = orthogonal_basis_from_2_cols(&[x[0], 1.0, 0.0], &[x[1], 0.0, 1.0]) else {
+    let Some(u) = orthogonal_basis_from_2_cols(&[x[0], 1.0, 0.0], &[x[1], 0.0, 1.0])
+    else {
         return false;
     };
     apply_small_ortho_schur(q, t, i, &u);
@@ -5182,7 +5426,8 @@ fn swap_2x2_2x2_schur(q: &mut [Vec<f64>], t: &mut [Vec<f64>], i: usize) -> bool 
     let Some(x) = solve_dense_small(sys, vec![c00, c01, c10, c11]) else {
         return false;
     };
-    let Some(u) = orthogonal_basis_from_2_cols(&[x[0], x[2], 1.0, 0.0], &[x[1], x[3], 0.0, 1.0])
+    let Some(u) =
+        orthogonal_basis_from_2_cols(&[x[0], x[2], 1.0, 0.0], &[x[1], x[3], 0.0, 1.0])
     else {
         return false;
     };
@@ -5194,6 +5439,7 @@ fn swap_2x2_2x2_schur(q: &mut [Vec<f64>], t: &mut [Vec<f64>], i: usize) -> bool 
     true
 }
 
+/// Bubble-sorts real Schur `1x1` and `2x2` blocks in descending order of real eigenvalue part.
 fn sort_schur_descending(q: &mut [Vec<f64>], t: &mut [Vec<f64>]) {
     let n = t.len();
     if n < 2 {
@@ -5256,7 +5502,8 @@ fn upper_schur_eigenvector(t: &[Vec<f64>], idx: usize, t_norm: f64) -> Vec<f64> 
             let a10 = t[hi][hi - 1];
             let d11 = t[hi][hi] - lam;
             let det = d00 * d11 - a01 * a10;
-            if det.abs() <= pivot_tol * pivot_tol && rhs0.hypot(rhs1) <= 10.0 * pivot_tol {
+            if det.abs() <= pivot_tol * pivot_tol && rhs0.hypot(rhs1) <= 10.0 * pivot_tol
+            {
                 y[hi - 1] = 0.0;
                 y[hi] = 0.0;
             } else {
@@ -5288,6 +5535,10 @@ fn upper_schur_eigenvector(t: &[Vec<f64>], idx: usize, t_norm: f64) -> Vec<f64> 
     }
     y
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -5453,7 +5704,8 @@ mod tests {
     ) -> (RzMesh, MacroXsField) {
         let nr_f = usize_to_f64(nr);
         let nz_f = usize_to_f64(nz);
-        let r_edges: Vec<f64> = (0..=nr).map(|i| r_max * usize_to_f64(i) / nr_f).collect();
+        let r_edges: Vec<f64> =
+            (0..=nr).map(|i| r_max * usize_to_f64(i) / nr_f).collect();
         let z_edges: Vec<f64> = (0..=nz).map(|i| h * usize_to_f64(i) / nz_f).collect();
         let mut regions = vec![0usize; nr * nz];
         for iz in 0..nz {
@@ -5461,7 +5713,8 @@ mod tests {
             for ir in 0..nr {
                 let r_mid = f64::midpoint(r_edges[ir], r_edges[ir + 1]);
                 let cell = iz * nr + ir;
-                regions[cell] = if r_mid < r_split && z_mid > 0.15 * h && z_mid < 0.85 * h {
+                regions[cell] = if r_mid < r_split && z_mid > 0.15 * h && z_mid < 0.85 * h
+                {
                     0 // inner MOX fuel
                 } else if z_mid >= 0.85 * h && r_mid < 0.35 * r_split {
                     2 // strong absorber control rod tip at top center
@@ -5658,7 +5911,8 @@ mod tests {
         );
 
         for mode in [TransportMode::TransportSp3, TransportMode::DiffusionP1] {
-            let op = MultiGroupOperator::assemble(mode, &mesh, &xs, PrecondKind::Ic0).unwrap();
+            let op =
+                MultiGroupOperator::assemble(mode, &mesh, &xs, PrecondKind::Ic0).unwrap();
             let n = op.total_dof();
             let u: Vec<f64> = (0..n)
                 .map(|i| (usize_to_f64((i * 19 + 5) % 29) - 14.0) * 0.13)
@@ -5739,12 +5993,14 @@ mod tests {
                     let f = &sol.flux.0;
                     let max_p0 = (0..op.n_cells)
                         .flat_map(|c| {
-                            (0..op.n_groups).map(move |g| f[g * 2 * op.n_cells + 2 * c].abs())
+                            (0..op.n_groups)
+                                .map(move |g| f[g * 2 * op.n_cells + 2 * c].abs())
                         })
                         .fold(0.0_f64, f64::max);
                     let max_p2 = (0..op.n_cells)
                         .flat_map(|c| {
-                            (0..op.n_groups).map(move |g| f[g * 2 * op.n_cells + 2 * c + 1].abs())
+                            (0..op.n_groups)
+                                .map(move |g| f[g * 2 * op.n_cells + 2 * c + 1].abs())
                         })
                         .fold(0.0_f64, f64::max);
                     assert!(
@@ -5874,7 +6130,8 @@ mod tests {
         let r_slab = 40.0;
         let solve_slab = |nz: usize, mode: TransportMode| -> f64 {
             let nz_f = usize_to_f64(nz);
-            let z_edges: Vec<f64> = (0..=nz).map(|i| h_slab * usize_to_f64(i) / nz_f).collect();
+            let z_edges: Vec<f64> =
+                (0..=nz).map(|i| h_slab * usize_to_f64(i) / nz_f).collect();
             let mut mesh = RzMesh::new(
                 vec![0.0, r_slab],
                 z_edges,
@@ -5922,8 +6179,10 @@ mod tests {
         let h_cyl = 90.0;
         let solve_cyl = |nr: usize, nz: usize, mode: TransportMode| -> f64 {
             let (nr_f, nz_f) = (usize_to_f64(nr), usize_to_f64(nz));
-            let r_edges: Vec<f64> = (0..=nr).map(|i| r_cyl * usize_to_f64(i) / nr_f).collect();
-            let z_edges: Vec<f64> = (0..=nz).map(|i| h_cyl * usize_to_f64(i) / nz_f).collect();
+            let r_edges: Vec<f64> =
+                (0..=nr).map(|i| r_cyl * usize_to_f64(i) / nr_f).collect();
+            let z_edges: Vec<f64> =
+                (0..=nz).map(|i| h_cyl * usize_to_f64(i) / nz_f).collect();
             let mesh = RzMesh::new(
                 r_edges,
                 z_edges,
@@ -5960,7 +6219,10 @@ mod tests {
         assert!(k_cyl_sp3_rich > k_cyl_p1_rich);
     }
 
-    fn verify_homogeneous_kinetics(wielandt_solver: &FvmNeutronicsSolver, tol: &EigenTol) {
+    fn verify_homogeneous_kinetics(
+        wielandt_solver: &FvmNeutronicsSolver,
+        tol: &EigenTol,
+    ) {
         let refl_mesh = RzMesh::new(
             vec![0.0, 20.0],
             vec![0.0, 20.0],
@@ -5996,7 +6258,8 @@ mod tests {
         let adj_hom = wielandt_solver
             .solve_adjoint(&op_hom, Some(fwd_hom.keff), tol)
             .unwrap();
-        let kin_hom = compute_kinetics_params(&op_hom, &fwd_hom.flux, &adj_hom.flux).unwrap();
+        let kin_hom =
+            compute_kinetics_params(&op_hom, &fwd_hom.flux, &adj_hom.flux).unwrap();
 
         let p0 = op_hom.scalar_flux_at(&fwd_hom.flux.0, 0, 0);
         let p1 = op_hom.scalar_flux_at(&fwd_hom.flux.0, 1, 0);
@@ -6006,8 +6269,10 @@ mod tests {
         let chi_adj = chi_hom[0] * a0 + chi_hom[1] * a1;
         let denom_ex = fiss_rate * chi_adj;
         let lambda_ex = (inv_vel_hom[0] * a0 * p0 + inv_vel_hom[1] * a1 * p1) / denom_ex;
-        let b0_ex = beta_hom[0] * fiss_rate * (chi_d_hom[0] * a0 + chi_d_hom[1] * a1) / denom_ex;
-        let b1_ex = beta_hom[1] * fiss_rate * (chi_d_hom[2] * a0 + chi_d_hom[3] * a1) / denom_ex;
+        let b0_ex =
+            beta_hom[0] * fiss_rate * (chi_d_hom[0] * a0 + chi_d_hom[1] * a1) / denom_ex;
+        let b1_ex =
+            beta_hom[1] * fiss_rate * (chi_d_hom[2] * a0 + chi_d_hom[3] * a1) / denom_ex;
         assert!((kin_hom.lambda_gen_s - lambda_ex).abs() / lambda_ex < 1.0e-12);
         assert!((kin_hom.beta_eff_i[0] - b0_ex).abs() < 1.0e-12);
         assert!((kin_hom.beta_eff_i[1] - b1_ex).abs() < 1.0e-12);
@@ -6038,8 +6303,14 @@ mod tests {
         }
         let op_pert = wielandt_solver.assemble_system(mesh, xs).unwrap();
         let fwd_pert = wielandt_solver.solve_eigenvalue(&op_pert, tol).unwrap();
-        let rho_exact =
-            exact_perturbation_rho(op0, &op_pert, fwd_w.keff, &adj_w.flux, &fwd_pert.flux).unwrap();
+        let rho_exact = exact_perturbation_rho(
+            op0,
+            &op_pert,
+            fwd_w.keff,
+            &adj_w.flux,
+            &fwd_pert.flux,
+        )
+        .unwrap();
         let rho_direct = 1.0 / fwd_w.keff - 1.0 / fwd_pert.keff;
         assert!((rho_exact - rho_direct).abs() < 1.0e-10);
 
@@ -6048,7 +6319,8 @@ mod tests {
         for (i, &vol) in op0.cell_volumes.iter().enumerate() {
             let base = i * op0.n_groups;
             for g in 0..op0.n_groups {
-                let ksf = op0.kappa_prompt_sig_f[base + g] + op0.kappa_decay_sig_f[base + g];
+                let ksf =
+                    op0.kappa_prompt_sig_f[base + g] + op0.kappa_decay_sig_f[base + g];
                 integrated_p += vol * ksf * op0.scalar_flux_at(&norm_flux.0, g, i);
             }
         }
@@ -6247,7 +6519,9 @@ mod tests {
             .solve_krylov_schur_modes(&op_hex, false, 3, &tol)
             .unwrap();
         assert_eq!(modes.len(), 3);
-        assert!(modes[0].keff > modes[1].keff && modes[1].keff > 0.0 && modes[2].keff > 0.0);
+        assert!(
+            modes[0].keff > modes[1].keff && modes[1].keff > 0.0 && modes[2].keff > 0.0
+        );
         // Check symmetric eigenvectors didn't collapse (modes 1 & 2 distinct)
         let dot12 = dot(&modes[1].flux.0, &modes[2].flux.0).abs()
             / (dot(&modes[1].flux.0, &modes[1].flux.0).sqrt()
@@ -6292,7 +6566,8 @@ mod tests {
         let op_p = w_tight.assemble_system(&rz, &xs_rz).unwrap();
         let fwd_p = w_tight.solve_eigenvalue(&op_p, &tol).unwrap();
         let rho_exact =
-            exact_perturbation_rho(&op0, &op_p, fwd0.keff, &adj0.flux, &fwd_p.flux).unwrap();
+            exact_perturbation_rho(&op0, &op_p, fwd0.keff, &adj0.flux, &fwd_p.flux)
+                .unwrap();
         let rho_direct = 1.0 / fwd0.keff - 1.0 / fwd_p.keff;
         assert!(
             (rho_exact - rho_direct).abs() < 1e-10,
@@ -6333,23 +6608,30 @@ mod tests {
                 &[2.0e-12],
                 &[vec![0.194]],
             );
-            let p1 = FvmNeutronicsSolver::new(TransportMode::DiffusionP1, EigenConfig::default());
+            let p1 = FvmNeutronicsSolver::new(
+                TransportMode::DiffusionP1,
+                EigenConfig::default(),
+            );
             let op_p1 = p1.assemble_system(&rz, &xs).unwrap();
             let fwd_p1 = p1.solve_eigenvalue(&op_p1, &tol).unwrap();
             let adj_p1 = p1.solve_adjoint(&op_p1, Some(fwd_p1.keff), &tol).unwrap();
-            let kin_p1 = compute_kinetics_params(&op_p1, &fwd_p1.flux, &adj_p1.flux).unwrap();
+            let kin_p1 =
+                compute_kinetics_params(&op_p1, &fwd_p1.flux, &adj_p1.flux).unwrap();
             p1_set.push((fwd_p1.keff, kin_p1.lambda_gen_s, kin_p1.beta_eff));
 
             if idx == 0 {
-                let sp3 =
-                    FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
+                let sp3 = FvmNeutronicsSolver::new(
+                    TransportMode::TransportSp3,
+                    EigenConfig::default(),
+                );
                 let op_sp3 = sp3.assemble_system(&rz, &xs).unwrap();
                 let fwd_sp3 = sp3.solve_eigenvalue(&op_sp3, &tol).unwrap();
                 let adj_sp3 = sp3
                     .solve_adjoint(&op_sp3, Some(fwd_sp3.keff), &tol)
                     .unwrap();
                 let kin_sp3 =
-                    compute_kinetics_params(&op_sp3, &fwd_sp3.flux, &adj_sp3.flux).unwrap();
+                    compute_kinetics_params(&op_sp3, &fwd_sp3.flux, &adj_sp3.flux)
+                        .unwrap();
                 sp3_small = (fwd_sp3.keff, kin_sp3.lambda_gen_s);
             }
         }
@@ -6519,7 +6801,8 @@ mod tests {
             &[2.0e-12],
             &[vec![0.1955]],
         );
-        let sp3 = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
+        let sp3 =
+            FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
         let op0 = sp3.assemble_system(&rz, &xs0).unwrap();
         let op1 = sp3.assemble_system(&rz, &xs1).unwrap();
         let tol = EigenTol::production();
@@ -6571,7 +6854,8 @@ mod tests {
             &[2.0e-12, 5.0e-12],
             &sc,
         );
-        let solver = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
+        let solver =
+            FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
         let op = solver.assemble_system(&rz, &xs).unwrap();
         let tol = EigenTol::verification();
 
@@ -6629,7 +6913,8 @@ mod tests {
             &[2.0e-12, 5.0e-12],
             &sc,
         );
-        let solver = FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
+        let solver =
+            FvmNeutronicsSolver::new(TransportMode::TransportSp3, EigenConfig::default());
         let op = solver.assemble_system(&rz, &xs).unwrap();
         let eig = solver
             .solve_eigenvalue(&op, &EigenTol::verification())
@@ -6675,7 +6960,7 @@ mod tests {
             .apply_v_inv_with_volumes(vols, true, &eig.flux.0)
             .unwrap();
         let precond = op.build_time_shifted_precond(gamma_t, vols, true).unwrap();
-        let apply_a = |x: &[f64]| -> Result<Vec<f64>, SolverErr> {
+        let apply_a = |x: &[f64]| -> Result<Vec<f64>, NeutronicsError> {
             let mut y = op.apply_time_shifted_m(gamma_t, vols, true, x)?;
             let f = op.apply_transient_fission(inv_k0, &w1, x)?;
             for (yi, &fi) in y.iter_mut().zip(&f) {
@@ -6698,7 +6983,8 @@ mod tests {
             op.total_dof(),
             apply_a,
             |r| {
-                let mut y = op.solve_time_shifted_m_inv(&precond, r, 1.0e-12, false, 500, None)?;
+                let mut y =
+                    op.solve_time_shifted_m_inv(&precond, r, 1.0e-12, false, 500, None)?;
                 let fy = op.apply_transient_fission(inv_k0, &w1, &y)?;
                 if let Some(ec) = cmfd.solve_correction(&fy, 1.0e-10) {
                     cmfd.prolong_add(&ec, &mut y);

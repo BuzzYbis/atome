@@ -1,13 +1,18 @@
+// SPDX-License-Identifier: MIT
+
 //! 1-Group and 2-Group Optimally Damped Coarse-Mesh Finite Difference (`odCMFD`) acceleration
 //! for multi-group `SP3` and `P1` FVM (and external nodal current) eigenvalue solves.
 
+use crate::NeutronicsError;
 use std::time::Instant;
 
-use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
+use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField};
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::coupling::consistent_face_coupling_f64;
 use atome_kernel::csr::csr_row_range;
-use atome_kernel::damping::{damping_accepts_convergence, damping_level_next, damping_omega};
+use atome_kernel::damping::{
+    damping_accepts_convergence, damping_level_next, damping_omega,
+};
 use atome_kernel::marshak::{marshak_p1_robin_f64, marshak_surface_matrix_f64};
 use atome_kernel::nodal::validate_coarse_group_map;
 use atome_kernel::stall::{failed_check_restarts, no_progress, progress_best_cycle};
@@ -17,11 +22,12 @@ use atome_mesh::{BoundaryCond, FaceDescriptor, FaceKind, GeometryEngine};
 use rayon::prelude::*;
 
 use crate::coarse_krylov::{
-    CsrPattern, DiagShift, PivotRule, SlabIluPlan, XrUpdate, apply_ilu0_slabs, axpy, dot_tt_ts,
-    factor_ilu0_slabs, pdot, residual_into, update_p, update_s, update_x_r,
+    CsrPattern, DiagShift, PivotRule, SlabIluPlan, XrUpdate, apply_ilu0_slabs, axpy,
+    dot_tt_ts, factor_ilu0_slabs, pdot, residual_into, update_p, update_s, update_x_r,
 };
 use crate::eigen::{
-    EigenConfig, EigenSolution, FvmNeutronicsSolver, GroupSweepWorkspace, MultiGroupOperator,
+    EigenConfig, EigenSolution, FvmNeutronicsSolver, GroupSweepWorkspace,
+    MultiGroupOperator,
 };
 use crate::krylov::{PAR_CELL_THRESHOLD, dot, eisenstat_walker_tol, elapsed_ns};
 
@@ -29,6 +35,8 @@ mod agg;
 pub(crate) mod coarse_iter;
 pub(crate) mod resident;
 use crate::sp3::{MeshSparsityPattern, TransportMode};
+
+// - enumerations section                                                             - //
 
 /// Coarse-group energy condensation partitioning mode for CMFD acceleration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +50,8 @@ pub enum CmfdGroupMode {
         fast_split: usize,
     },
 }
+
+// - structures section                                                               - //
 
 /// Runtime configuration for 1-group / 2-group `odCMFD` eigenvalue acceleration.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +90,7 @@ pub struct CmfdConfig {
 }
 
 impl Default for CmfdConfig {
+    // required functions
     fn default() -> Self {
         Self {
             group_mode: CmfdGroupMode::OneGroup,
@@ -111,15 +122,20 @@ pub struct SpatialPartition {
 }
 
 impl SpatialPartition {
+    // functions
     /// Builds and validates a `C33` CSR node partition covering `0..n_cells`.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if `node_indptr` violates strict monotonicity, empty
+    /// Returns [`NeutronicsError::InvalidInput`] if `node_indptr` violates strict monotonicity, empty
     /// nodes, or `n_cells` endpoint matching.
-    pub fn try_new(n_cells: usize, node_indptr: Vec<usize>) -> Result<Self, SolverErr> {
+    pub fn try_new(
+        n_cells: usize,
+        node_indptr: Vec<usize>,
+    ) -> Result<Self, NeutronicsError> {
         let n_nodes = node_indptr.len().saturating_sub(1);
-        if !atome_kernel::aggregate::validate_node_indptr(n_cells, n_nodes, &node_indptr) {
-            return Err(SolverErr::InvalidInput(format!(
+        if !atome_kernel::aggregate::validate_node_indptr(n_cells, n_nodes, &node_indptr)
+        {
+            return Err(NeutronicsError::InvalidInput(format!(
                 "SpatialPartition failed Creusot C33 validate_node_indptr (n_cells={n_cells}, n_nodes={n_nodes})"
             )));
         }
@@ -130,7 +146,7 @@ impl SpatialPartition {
             &node_indptr,
             &mut cell_to_node,
         ) {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "SpatialPartition failed Creusot C33 build_cell_to_node".to_string(),
             ));
         }
@@ -196,21 +212,24 @@ pub struct CoarseGroupMap {
 }
 
 impl CoarseGroupMap {
+    // constructors
     /// Constructs a contiguous monotonic mapping from `n_groups` fine groups according to `mode`.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if `n_groups == 0` or `fast_split` is out of `1..n_groups`.
-    pub fn build(n_groups: usize, mode: CmfdGroupMode) -> Result<Self, SolverErr> {
+    /// Returns [`NeutronicsError::InvalidInput`] if `n_groups == 0` or `fast_split` is out of `1..n_groups`.
+    pub fn build(n_groups: usize, mode: CmfdGroupMode) -> Result<Self, NeutronicsError> {
         if n_groups == 0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "CoarseGroupMap requires n_groups >= 1".to_string(),
             ));
         }
         let (n_coarse, fine_to_coarse, coarse_bounds) = match mode {
-            CmfdGroupMode::OneGroup => (1_usize, vec![0_usize; n_groups], vec![(0, n_groups)]),
+            CmfdGroupMode::OneGroup => {
+                (1_usize, vec![0_usize; n_groups], vec![(0, n_groups)])
+            }
             CmfdGroupMode::TwoGroup { fast_split } => {
                 if n_groups < 2 || fast_split == 0 || fast_split >= n_groups {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(NeutronicsError::InvalidInput(format!(
                         "TwoGroup fast_split={fast_split} must satisfy 1 <= fast_split < n_groups ({n_groups})"
                     )));
                 }
@@ -222,7 +241,7 @@ impl CoarseGroupMap {
             }
         };
         if !validate_coarse_group_map(&fine_to_coarse, n_coarse) {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "C24 validate_coarse_group_map rejected group collapse".to_string(),
             ));
         }
@@ -235,6 +254,7 @@ impl CoarseGroupMap {
     }
 }
 
+/// Precomputed CSR matrix slots and geometric coefficients for one interior mesh face.
 #[derive(Clone, Copy, Debug)]
 struct InteriorFaceSlot {
     f_idx: usize,
@@ -249,6 +269,7 @@ struct InteriorFaceSlot {
     d_nei: f64,
 }
 
+/// Precomputed CSR diagonal slot and Marshak table index for one boundary mesh face.
 #[derive(Clone, Copy, Debug)]
 struct BoundaryFaceSlot {
     f_idx: usize,
@@ -257,6 +278,8 @@ struct BoundaryFaceSlot {
     area: f64,
     bnd_idx: usize,
 }
+
+// - enumerations section                                                             - //
 
 /// Which eigenproblem a CMFD solve accelerates.
 ///
@@ -272,6 +295,7 @@ enum Direction {
 }
 
 impl Direction {
+    // functions
     fn is_adjoint(self) -> bool {
         self == Self::Adjoint
     }
@@ -283,7 +307,7 @@ impl Direction {
         x: &[f64],
         scratch: &mut Vec<f64>,
         y: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         match self {
             Self::Forward => op.apply_f_into(x, scratch, y),
             Self::Adjoint => op.apply_f_transpose_into(x, scratch, y),
@@ -297,7 +321,7 @@ impl Direction {
         x: &[f64],
         scratch: &mut Vec<f64>,
         y: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         match self {
             Self::Forward => op.apply_m_into(x, scratch, y),
             Self::Adjoint => op.apply_m_transpose_into(x, scratch, y),
@@ -305,7 +329,11 @@ impl Direction {
     }
 
     /// Allocating `F x` / `F^T x`.
-    fn apply_f(self, op: &MultiGroupOperator, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    fn apply_f(
+        self,
+        op: &MultiGroupOperator,
+        x: &[f64],
+    ) -> Result<Vec<f64>, NeutronicsError> {
         match self {
             Self::Forward => op.apply_f(x),
             Self::Adjoint => op.apply_f_transpose(x),
@@ -313,13 +341,16 @@ impl Direction {
     }
 }
 
+// - traits section                                                                   - //
+
 /// Pluggable multi-group within-group transport sweep (`M^{-1} rhs` or `M^{-T} rhs`)
 /// used by `odCMFD` acceleration ([`CpuFineGroupSweeper`] by default; GPU BSR PCG under `--features cuda`).
 pub trait FineGroupSweeper {
+    // required functions
     /// Solves one fine multi-group Gauss-Seidel sweep into `x_out` (same length as `rhs`).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if any within-group linear solve fails or dimensions mismatch.
+    /// Returns [`NeutronicsError`] if any within-group linear solve fails or dimensions mismatch.
     fn sweep_into(
         &mut self,
         op: &MultiGroupOperator,
@@ -328,8 +359,10 @@ pub trait FineGroupSweeper {
         inner_cfg: (f64, bool, usize),
         x_init: Option<&[f64]>,
         x_out: &mut [f64],
-    ) -> Result<(), SolverErr>;
+    ) -> Result<(), NeutronicsError>;
 }
+
+// - structures section                                                               - //
 
 /// Default pure-Rust CPU multi-group sweep implementation delegating to [`MultiGroupOperator`].
 #[derive(Default)]
@@ -338,6 +371,7 @@ pub struct CpuFineGroupSweeper {
 }
 
 impl CpuFineGroupSweeper {
+    // constructors
     /// Creates a reusable CPU multi-group transport sweeper.
     #[must_use]
     pub fn new() -> Self {
@@ -346,6 +380,7 @@ impl CpuFineGroupSweeper {
 }
 
 impl std::fmt::Debug for CpuFineGroupSweeper {
+    // required functions
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CpuFineGroupSweeper")
             .finish_non_exhaustive()
@@ -353,6 +388,7 @@ impl std::fmt::Debug for CpuFineGroupSweeper {
 }
 
 impl FineGroupSweeper for CpuFineGroupSweeper {
+    // required functions
     fn sweep_into(
         &mut self,
         op: &MultiGroupOperator,
@@ -361,9 +397,9 @@ impl FineGroupSweeper for CpuFineGroupSweeper {
         inner_cfg: (f64, bool, usize),
         x_init: Option<&[f64]>,
         x_out: &mut [f64],
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), NeutronicsError> {
         if x_out.len() != rhs.len() {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "CpuFineGroupSweeper x_out length mismatch".to_string(),
             ));
         }
@@ -404,23 +440,32 @@ struct CmfdMeshCache {
     adjoint: bool,
 }
 
+// - functions section                                                                - //
+
+/// Looks up entry `(row, col)` in sorted CSR `(indptr, indices)`, returning an error if missing.
 fn find_csr_slot(
     indptr: &[u32],
     indices: &[u32],
     row: usize,
     col: usize,
-) -> Result<usize, SolverErr> {
+) -> Result<usize, NeutronicsError> {
     let col_u32 = usize_to_u32(col)?;
     atome_kernel::bsr::find_bsr_entry(indptr, indices, row, col_u32).ok_or_else(|| {
-        SolverErr::InvalidInput(format!("missing CSR sparsity entry ({row}, {col})"))
+        NeutronicsError::InvalidInput(format!(
+            "missing CSR sparsity entry ({row}, {col})"
+        ))
     })
 }
 
-fn validate_xs_dims(mesh: &dyn GeometryEngine, xs: &MacroXsField) -> Result<(), SolverErr> {
+/// Validates non-empty mesh/XS dimensions and flat `[n_cells * n_groups]` slice lengths for `CMFD`.
+fn validate_xs_dims(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+) -> Result<(), NeutronicsError> {
     let nc = mesh.num_cells();
     let ng = xs.n_groups;
     if nc == 0 || ng == 0 || xs.n_cells != nc {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "CMFD requires non-empty mesh matching MacroXsField n_cells and n_groups > 0"
                 .to_string(),
         ));
@@ -432,16 +477,20 @@ fn validate_xs_dims(mesh: &dyn GeometryEngine, xs: &MacroXsField) -> Result<(), 
         || xs.chi.len() != nc * ng
         || xs.sig_s0_cells.len() != nc
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "MacroXsField slice lengths do not match n_cells * n_groups".to_string(),
         ));
     }
     Ok(())
 }
 
+// - constants section                                                                - //
+
 /// Cells per problem above which the per-cell scattering precompute runs in parallel (each cell's
 /// sums are unchanged, so the tables are bit-identical either way).
 const PRECOMPUTE_PAR_MIN_CELL_GROUPS: usize = 65_536;
+
+// - functions section                                                                - //
 
 /// Per-cell scattering column sums `scat_col[c_dst][g_src]`, unweighted coarse block sums
 /// `sum_s_unw[c_dst][c_src]` and summed spectrum `chi_coarse[c]` of the solved problem.
@@ -502,7 +551,9 @@ fn scatter_and_chi_cell(
         for g_dst in gs_d..ge_d {
             sum_chi += xs.chi[xs_base + g_dst];
             let (rs, re) = csr_row_range(&s0_i.indptr, g_dst);
-            for (&col_u32, &s_val) in s0_i.indices[rs..re].iter().zip(&s0_i.values[rs..re]) {
+            for (&col_u32, &s_val) in
+                s0_i.indices[rs..re].iter().zip(&s0_i.values[rs..re])
+            {
                 let g_src = u32_to_usize(col_u32);
                 let c_src = group_map.fine_to_coarse[g_src];
                 scat_col[dst_off + g_src] += s_val;
@@ -550,7 +601,7 @@ fn scatter_and_chi_cell_transposed(
 fn interior_face_conductances(
     faces: &[InteriorFaceSlot],
     xs: &MacroXsField,
-) -> Result<Vec<f64>, SolverErr> {
+) -> Result<Vec<f64>, NeutronicsError> {
     let ng = xs.n_groups;
     let mut tau0 = vec![0.0_f64; faces.len() * ng];
     let face = |(out, f): (&mut [f64], &InteriorFaceSlot)| -> bool {
@@ -569,7 +620,7 @@ fn interior_face_conductances(
         tau0.chunks_mut(ng).zip(faces).all(face)
     };
     if !valid {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "non-positive diffusion coefficient d0".to_string(),
         ));
     }
@@ -581,7 +632,7 @@ fn interior_face_conductances(
 fn cell_pattern_for(
     mesh: &dyn GeometryEngine,
     op_pattern: Option<(&[u32], &[u32])>,
-) -> Result<(Vec<u32>, Vec<u32>), SolverErr> {
+) -> Result<(Vec<u32>, Vec<u32>), NeutronicsError> {
     let (indptr, indices) = if let Some((p, i)) = op_pattern {
         (p.to_vec(), i.to_vec())
     } else {
@@ -590,7 +641,7 @@ fn cell_pattern_for(
     };
     let end = indptr.last().map(|&e| u32_to_usize(e));
     if indptr.len() != mesh.num_cells() + 1 || end != Some(indices.len()) {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "CMFD cell pattern does not match the mesh".to_string(),
         ));
     }
@@ -599,13 +650,17 @@ fn cell_pattern_for(
 
 /// Rejects a face whose cells lie outside the `nc`-cell mesh (the topology check the operator's
 /// pattern was validated with, repeated for the faces the CMFD tables index directly).
-fn check_face_cells(f_idx: usize, f: &FaceDescriptor, nc: usize) -> Result<(), SolverErr> {
+fn check_face_cells(
+    f_idx: usize,
+    f: &FaceDescriptor,
+    nc: usize,
+) -> Result<(), NeutronicsError> {
     let out_of_range = match &f.kind {
         FaceKind::Interior { neighbor, .. } => f.owner >= nc || *neighbor >= nc,
         FaceKind::Boundary(_) => f.owner >= nc,
     };
     if out_of_range {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(NeutronicsError::InvalidInput(format!(
             "face {f_idx} references a cell outside the {nc}-cell mesh"
         )));
     }
@@ -613,6 +668,7 @@ fn check_face_cells(f_idx: usize, f: &FaceDescriptor, nc: usize) -> Result<(), S
 }
 
 impl CmfdMeshCache {
+    // functions
     /// Production cross section of the solved problem: `nu_sig_f` (forward) or `chi` (adjoint).
     fn production<'x>(&self, xs: &'x MacroXsField) -> &'x [f64] {
         if self.adjoint { &xs.chi } else { &xs.nu_sig_f }
@@ -626,6 +682,7 @@ impl CmfdMeshCache {
         }
     }
 
+    // constructors
     /// Builds the fine-mesh tables of a CMFD solve.
     ///
     /// `op_pattern` is the cell pattern of the operator assembled on `mesh`
@@ -640,7 +697,7 @@ impl CmfdMeshCache {
         group_map: &CoarseGroupMap,
         dir: Direction,
         op_pattern: Option<(&[u32], &[u32])>,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         validate_xs_dims(mesh, xs)?;
         let nc = mesh.num_cells();
         let (indptr, indices) = cell_pattern_for(mesh, op_pattern)?;
@@ -660,7 +717,7 @@ impl CmfdMeshCache {
             },
         )
         .ok_or_else(|| {
-            SolverErr::InvalidInput(
+            NeutronicsError::InvalidInput(
                 "CMFD coarse pattern rejected by the C26 slab row windows".to_string(),
             )
         })?;
@@ -683,7 +740,7 @@ impl CmfdMeshCache {
                     let j = *neighbor;
                     let d_nei = *d_neighbor_cm;
                     if d_nei <= 0.0 || !d_nei.is_finite() {
-                        return Err(SolverErr::InvalidInput(
+                        return Err(NeutronicsError::InvalidInput(
                             "invalid interior face neighbor distance".to_string(),
                         ));
                     }
@@ -746,37 +803,43 @@ impl CmfdMeshCache {
         })
     }
 
+    // functions
     fn build_boundary_table(
         bnd_entries: &[(usize, f64, &BoundaryCond)],
         mode: TransportMode,
         xs: &MacroXsField,
-    ) -> Result<Vec<[f64; 2]>, SolverErr> {
+    ) -> Result<Vec<[f64; 2]>, NeutronicsError> {
         let ng = xs.n_groups;
         let n_bnd = bnd_entries.len();
         let mut out = vec![[0.0_f64; 2]; n_bnd * ng];
         let face = |&(i, d_own, bc): &(usize, f64, &BoundaryCond),
                     h_out: &mut [[f64; 2]]|
-         -> Result<(), SolverErr> {
+         -> Result<(), NeutronicsError> {
             for (g, slot) in h_out.iter_mut().enumerate() {
                 let idx = i * ng + g;
                 let d0 = xs.d0[idx];
                 let d2 = xs.d2[idx];
                 let h = match (mode, bc) {
                     (_, BoundaryCond::MmsFlux(_)) => {
-                        return Err(SolverErr::InvalidInput(
-                            "CMFD does not accept BoundaryCond::MmsFlux faces".to_string(),
+                        return Err(NeutronicsError::InvalidInput(
+                            "CMFD does not accept BoundaryCond::MmsFlux faces"
+                                .to_string(),
                         ));
                     }
                     (_, BoundaryCond::DirichletZero) => [d0 / d_own, 0.0],
                     (TransportMode::DiffusionP1, BoundaryCond::Albedo(alphas)) => {
                         let alpha = *alphas.get(g).ok_or_else(|| {
-                            SolverErr::InvalidInput("Albedo vec shorter than n_groups".to_string())
+                            NeutronicsError::InvalidInput(
+                                "Albedo vec shorter than n_groups".to_string(),
+                            )
                         })?;
                         [marshak_p1_robin_f64(alpha, d0, d_own)?, 0.0]
                     }
                     (TransportMode::TransportSp3, BoundaryCond::Albedo(alphas)) => {
                         let alpha = *alphas.get(g).ok_or_else(|| {
-                            SolverErr::InvalidInput("Albedo vec shorter than n_groups".to_string())
+                            NeutronicsError::InvalidInput(
+                                "Albedo vec shorter than n_groups".to_string(),
+                            )
                         })?;
                         let m = marshak_surface_matrix_f64(alpha, d0, d2, d_own)?;
                         [m[0][0], m[0][1]]
@@ -788,12 +851,12 @@ impl CmfdMeshCache {
         };
         if n_bnd * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
             // Every face is computed alone; the first error in face order is reported.
-            let faces: Vec<Result<(), SolverErr>> = out
+            let faces: Vec<Result<(), NeutronicsError>> = out
                 .par_chunks_mut(ng)
                 .zip(bnd_entries.par_iter())
                 .map(|(h_out, e)| face(e, h_out))
                 .collect();
-            faces.into_iter().collect::<Result<(), SolverErr>>()?;
+            faces.into_iter().collect::<Result<(), NeutronicsError>>()?;
         } else {
             for (h_out, e) in out.chunks_mut(ng).zip(bnd_entries) {
                 face(e, h_out)?;
@@ -807,19 +870,19 @@ impl CmfdMeshCache {
 /// `Phi_C[c * n_cells + i] = sum_{g in C} phi0[g, i]`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if `phi` length mismatches `(mode, n_cells, group_map.n_fine)`.
+/// Returns [`NeutronicsError::InvalidInput`] if `phi` length mismatches `(mode, n_cells, group_map.n_fine)`.
 pub fn condense_coarse_flux(
     mode: TransportMode,
     n_cells: usize,
     group_map: &CoarseGroupMap,
     phi: &[f64],
-) -> Result<Vec<f64>, SolverErr> {
+) -> Result<Vec<f64>, NeutronicsError> {
     let dof_g = match mode {
         TransportMode::TransportSp3 => 2 * n_cells,
         TransportMode::DiffusionP1 => n_cells,
     };
     if phi.len() != group_map.n_fine * dof_g {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "condense_coarse_flux vector length mismatch".to_string(),
         ));
     }
@@ -831,7 +894,8 @@ pub fn condense_coarse_flux(
             match mode {
                 TransportMode::TransportSp3 => {
                     for i in 0..n_cells {
-                        phi_c[c_off + i] += phi[g_off + 2 * i] - 2.0 * phi[g_off + 2 * i + 1];
+                        phi_c[c_off + i] +=
+                            phi[g_off + 2 * i] - 2.0 * phi[g_off + 2 * i + 1];
                     }
                 }
                 TransportMode::DiffusionP1 => {
@@ -845,6 +909,7 @@ pub fn condense_coarse_flux(
     Ok(phi_c)
 }
 
+/// Parallel/serial scalar CSR matrix-vector product `y = A * x` on `[0..n]`.
 fn csr_matvec_slices(
     n: usize,
     indptr: &[u32],
@@ -883,6 +948,7 @@ fn csr_matvec_slices(
         });
 }
 
+/// Fused parallel/serial `1G` shifted matvec `y = (M - diag_f / k_s) * x` for Wielandt solves.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation fused 1-group shifted (M - (1/k_s) F) SpMV"
@@ -1021,6 +1087,9 @@ fn apply_precond_slices(
     apply_ilu0_slabs(op.plan, op.pattern(), lu, inv_diag, is_ilu, r, z);
 }
 
+// - structures section                                                               - //
+
+/// Reusable vector scratch buffers for zero-allocation coarse `BiCGSTAB` solves.
 struct BicgScratch {
     x: Vec<f64>,
     r: Vec<f64>,
@@ -1035,6 +1104,7 @@ struct BicgScratch {
 }
 
 impl BicgScratch {
+    // constructors
     fn new(n: usize) -> Self {
         Self {
             x: vec![0.0; n],
@@ -1051,6 +1121,8 @@ impl BicgScratch {
     }
 }
 
+// - functions section                                                                - //
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation in-place BiCGSTAB solver"
@@ -1064,7 +1136,7 @@ fn bicgstab_inplace<FMat, FPrec>(
     tol: f64,
     max_iter: usize,
     ws: &mut BicgScratch,
-) -> Result<usize, SolverErr>
+) -> Result<usize, NeutronicsError>
 where
     FMat: FnMut(&[f64], &mut [f64]),
     FPrec: FnMut(&[f64], &mut [f64]),
@@ -1072,7 +1144,7 @@ where
     ws.improved = false;
     let b_norm = pdot(n, b, b).sqrt();
     if !b_norm.is_finite() {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "BiCGSTAB rhs contains non-finite value".to_string(),
         ));
     }
@@ -1099,7 +1171,7 @@ where
 
     for iter in 0..max_iter {
         if rho_old.abs() <= breakdown_tol || !rho_old.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "BiCGSTAB rho breakdown".to_string(),
             ));
         }
@@ -1107,7 +1179,7 @@ where
         apply_a(&ws.y[..n], &mut ws.v[..n]);
         let denom = pdot(n, &ws.r_hat, &ws.v);
         if denom.abs() <= breakdown_tol || !denom.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "BiCGSTAB alpha breakdown".to_string(),
             ));
         }
@@ -1121,7 +1193,7 @@ where
         apply_a(&ws.z[..n], &mut ws.t[..n]);
         let (tt, ts) = dot_tt_ts(n, &ws.t, &ws.s);
         if tt <= breakdown_tol || !tt.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "BiCGSTAB omega breakdown".to_string(),
             ));
         }
@@ -1141,13 +1213,15 @@ where
         )
         .sqrt();
         if !r_norm.is_finite() {
-            return Err(SolverErr::NonConverged("BiCGSTAB diverged".to_string()));
+            return Err(NeutronicsError::NonConverged(
+                "BiCGSTAB diverged".to_string(),
+            ));
         }
         if r_norm <= abs_tol {
             return Ok(iter + 1);
         }
         if omega.abs() <= 1.0e-30 {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "BiCGSTAB omega vanished".to_string(),
             ));
         }
@@ -1161,10 +1235,12 @@ where
         // The improved iterate stays in `ws.x`; callers read `ws.improved`.
         ws.improved = true;
     }
-    Err(SolverErr::NonConverged(format!(
+    Err(NeutronicsError::NonConverged(format!(
         "BiCGSTAB did not converge in {max_iter} iterations"
     )))
 }
+
+// - structures section                                                               - //
 
 struct GmresScratch {
     m_cap: usize,
@@ -1180,6 +1256,7 @@ struct GmresScratch {
 }
 
 impl GmresScratch {
+    // constructors
     fn new(n: usize, m_cap: usize) -> Self {
         let mc = m_cap.max(1);
         Self {
@@ -1197,6 +1274,8 @@ impl GmresScratch {
     }
 }
 
+// - functions section                                                                - //
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation GMRES Arnoldi cycle"
@@ -1210,7 +1289,7 @@ fn gmres_arnoldi_cycle_inplace<FMat, FPrec>(
     b: &[f64],
     ws: &mut GmresScratch,
     total_iters: &mut usize,
-) -> Result<bool, SolverErr>
+) -> Result<bool, NeutronicsError>
 where
     FMat: FnMut(&[f64], &mut [f64]),
     FPrec: FnMut(&[f64], &mut [f64]),
@@ -1221,7 +1300,7 @@ where
     }
     let beta = dot(&ws.w[..n], &ws.w[..n]).sqrt();
     if !beta.is_finite() {
-        return Err(SolverErr::NonConverged(
+        return Err(NeutronicsError::NonConverged(
             "GMRES residual non-finite".to_string(),
         ));
     }
@@ -1301,7 +1380,7 @@ where
             sum -= ws.h[i * m + col] * ws.y[col];
         }
         if ws.h[i * m + i].abs() <= 1.0e-30 {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "GMRES singular Hessenberg pivot".to_string(),
             ));
         }
@@ -1330,7 +1409,7 @@ fn gmres_inplace<FMat, FPrec>(
     tol: f64,
     max_restarts: usize,
     ws: &mut GmresScratch,
-) -> Result<usize, SolverErr>
+) -> Result<usize, NeutronicsError>
 where
     FMat: FnMut(&[f64], &mut [f64]),
     FPrec: FnMut(&[f64], &mut [f64]),
@@ -1338,7 +1417,7 @@ where
     let m = restart.min(ws.m_cap).min(n).max(1);
     let b_norm = dot(&b[..n], &b[..n]).sqrt();
     if !b_norm.is_finite() {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "GMRES rhs contains non-finite value".to_string(),
         ));
     }
@@ -1376,13 +1455,16 @@ where
     if r_norm <= abs_tol {
         Ok(total_iters)
     } else {
-        Err(SolverErr::NonConverged(format!(
+        Err(NeutronicsError::NonConverged(format!(
             "GMRES did not converge in {total_iters} iterations (rel_res={:.3e})",
             r_norm / b_norm
         )))
     }
 }
 
+// - structures section                                                               - //
+
+/// Reusable slab `ILU(0)` factors (unshifted `M` and shifted `M - F/k_s`) and per-group RHS buffers.
 struct CoarsePrecondScratch {
     lu: Vec<Vec<f64>>,
     inv_diag: Vec<Vec<f64>>,
@@ -1398,6 +1480,7 @@ struct CoarsePrecondScratch {
 }
 
 impl CoarsePrecondScratch {
+    // constructors
     fn new(nc: usize, gc: usize, nnz: usize) -> Self {
         Self {
             lu: vec![vec![0.0_f64; nnz]; gc],
@@ -1415,6 +1498,7 @@ impl CoarsePrecondScratch {
     }
 }
 
+/// Workspace holding preconditioners, Krylov scratch, and outer eigenvectors for coarse solves.
 struct CoarseSolveWorkspace {
     precond: CoarsePrecondScratch,
     bicg: BicgScratch,
@@ -1428,6 +1512,7 @@ struct CoarseSolveWorkspace {
 }
 
 impl CoarseSolveWorkspace {
+    // constructors
     fn new(nc: usize, gc: usize, nnz: usize, gmres_restart: usize) -> Self {
         let total = gc * nc;
         let m_cap = gmres_restart.max(20).min(total.max(1));
@@ -1445,12 +1530,16 @@ impl CoarseSolveWorkspace {
     }
 }
 
+// - enumerations section                                                             - //
+
+/// Borrowed per-coarse-group matrix value storage (assembled slices or owned `CsrMatrixF64`).
 enum CoarseWithin<'a> {
     Slices(&'a [Vec<f64>]),
     Csrs(&'a [CsrMatrixF64]),
 }
 
 impl CoarseWithin<'_> {
+    // functions
     #[inline]
     fn values(&self, c: usize) -> &[f64] {
         match self {
@@ -1460,6 +1549,9 @@ impl CoarseWithin<'_> {
     }
 }
 
+// - structures section                                                               - //
+
+/// Zero-copy borrowed view over an assembled coarse `1G`/`2G` `CMFD` operator.
 struct CoarseOpView<'a> {
     n_cells: usize,
     n_coarse: usize,
@@ -1477,6 +1569,7 @@ struct CoarseOpView<'a> {
 }
 
 impl CoarseOpView<'_> {
+    // functions
     /// Borrowed CSR pattern of the coarse within-group operators.
     fn pattern(&self) -> CsrPattern<'_> {
         CsrPattern {
@@ -1486,6 +1579,7 @@ impl CoarseOpView<'_> {
         }
     }
 
+    /// Computes `y = M * x` (within-group CSR matvecs minus off-diagonal coarse scattering).
     fn apply_m_into(&self, x: &[f64], y: &mut [f64]) {
         let nc = self.n_cells;
         let gc = self.n_coarse;
@@ -1507,8 +1601,8 @@ impl CoarseOpView<'_> {
                     let mut scat = 0.0_f64;
                     for c_src in 0..gc {
                         if c_src != c_dst {
-                            scat +=
-                                self.sig_s_offdiag[base + c_dst * gc + c_src] * x[c_src * nc + i];
+                            scat += self.sig_s_offdiag[base + c_dst * gc + c_src]
+                                * x[c_src * nc + i];
                         }
                     }
                     if scat != 0.0 {
@@ -1519,6 +1613,7 @@ impl CoarseOpView<'_> {
         }
     }
 
+    /// Computes `y = F * x` (coarse-group fission production source).
     fn apply_f_into(&self, x: &[f64], y: &mut [f64]) {
         let nc = self.n_cells;
         let gc = self.n_coarse;
@@ -1541,6 +1636,7 @@ impl CoarseOpView<'_> {
         }
     }
 
+    /// Computes fused `y = (M - F / k_s) * x` for multi-group (`gc >= 2`) coarse Wielandt steps.
     fn apply_shifted_2g_into(&self, inv_ks: f64, x: &[f64], y: &mut [f64]) {
         let nc = self.n_cells;
         let gc = self.n_coarse;
@@ -1564,11 +1660,13 @@ impl CoarseOpView<'_> {
                 let f_base = i * 2;
                 let x0i = x0[i];
                 let x1i = x1[i];
-                let fiss_src =
-                    inv_ks * vol * (self.nu_sig_f[f_base] * x0i + self.nu_sig_f[f_base + 1] * x1i);
-                y0[i] -= vol * self.sig_s_offdiag[s_base + 1] * x1i + self.chi[f_base] * fiss_src;
-                y1[i] -=
-                    vol * self.sig_s_offdiag[s_base + 2] * x0i + self.chi[f_base + 1] * fiss_src;
+                let fiss_src = inv_ks
+                    * vol
+                    * (self.nu_sig_f[f_base] * x0i + self.nu_sig_f[f_base + 1] * x1i);
+                y0[i] -= vol * self.sig_s_offdiag[s_base + 1] * x1i
+                    + self.chi[f_base] * fiss_src;
+                y1[i] -= vol * self.sig_s_offdiag[s_base + 2] * x0i
+                    + self.chi[f_base + 1] * fiss_src;
             }
             return;
         }
@@ -1584,7 +1682,8 @@ impl CoarseOpView<'_> {
                 let mut scat = 0.0_f64;
                 for c_src in 0..gc {
                     if c_src != c_dst {
-                        scat += self.sig_s_offdiag[s_base + c_dst * gc + c_src] * x[c_src * nc + i];
+                        scat += self.sig_s_offdiag[s_base + c_dst * gc + c_src]
+                            * x[c_src * nc + i];
                     }
                 }
                 y[c_dst * nc + i] -= vol * scat + self.chi[f_base + c_dst] * fiss_src;
@@ -1734,6 +1833,9 @@ impl CoarseOpView<'_> {
     }
 }
 
+// - functions section                                                                - //
+
+/// Solves one coarse within-group linear system via slab-`ILU(0)` `BiCGSTAB`, falling back to `GMRES`.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation within-group linear solver"
@@ -1751,7 +1853,7 @@ fn solve_within_group_ws(
     gmres_restart: usize,
     bicg: &mut BicgScratch,
     gmres: &mut GmresScratch,
-) -> Result<bool, SolverErr> {
+) -> Result<bool, NeutronicsError> {
     let nc = op.n_cells;
     let mat_vals = op.within.values(c);
     let apply_a = |v: &[f64], out: &mut [f64]| {
@@ -1762,7 +1864,7 @@ fn solve_within_group_ws(
     };
     match bicgstab_inplace(nc, apply_a, apply_prec, rhs, x0, tol, max_iter, bicg) {
         Ok(_) => Ok(true),
-        Err(SolverErr::NonConverged(_)) => {
+        Err(NeutronicsError::NonConverged(_)) => {
             gmres_inplace(
                 nc,
                 apply_a,
@@ -1780,6 +1882,7 @@ fn solve_within_group_ws(
     }
 }
 
+/// Solves `M c_phi_t = c_q` on the coarse operator by Gauss-Seidel sweeps over coarse groups.
 fn solve_m_inv_ws(
     op: &CoarseOpView<'_>,
     use_c_phi_init: bool,
@@ -1787,7 +1890,7 @@ fn solve_m_inv_ws(
     max_inner: usize,
     gmres_restart: usize,
     ws: &mut CoarseSolveWorkspace,
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     op.ensure_m_preconds(&mut ws.precond);
     let nc = op.n_cells;
     let gc = op.n_coarse;
@@ -1822,7 +1925,8 @@ fn solve_m_inv_ws(
                     let mut scat = 0.0_f64;
                     for c_src in 0..gc {
                         if c_src != c {
-                            scat += op.sig_s_offdiag[base + c_src] * ws.c_phi_t[c_src * nc + i];
+                            scat += op.sig_s_offdiag[base + c_src]
+                                * ws.c_phi_t[c_src * nc + i];
                         }
                     }
                     ws.precond.group_rhs[i] += vol * scat;
@@ -1864,11 +1968,12 @@ fn solve_m_inv_ws(
             return Ok(());
         }
     }
-    Err(SolverErr::NonConverged(
+    Err(NeutronicsError::NonConverged(
         "coarse upscatter Gauss-Seidel sweep did not converge".to_string(),
     ))
 }
 
+/// Solves `(M - F / k_s) c_phi_t = c_rhs` using `BiCGSTAB` with `GMRES` fallback for `1G` or `2G+`.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation shifted linear solve for Wielandt step"
@@ -1880,7 +1985,7 @@ fn try_shifted_krylov_step(
     max_inner: usize,
     gmres_restart: usize,
     ws: &mut CoarseSolveWorkspace,
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     let nc = op.n_cells;
     let gc = op.n_coarse;
     let total = gc * nc;
@@ -1929,7 +2034,7 @@ fn try_shifted_krylov_step(
             &mut ws.bicg,
         ) {
             Ok(_) => true,
-            Err(SolverErr::NonConverged(_)) => {
+            Err(NeutronicsError::NonConverged(_)) => {
                 gmres_inplace(
                     total,
                     apply_a,
@@ -1968,7 +2073,7 @@ fn try_shifted_krylov_step(
             &mut ws.bicg,
         ) {
             Ok(_) => true,
-            Err(SolverErr::NonConverged(_)) => {
+            Err(NeutronicsError::NonConverged(_)) => {
                 let gm_x0 = if ws.bicg.improved {
                     Some(&ws.bicg.x[..total])
                 } else {
@@ -1999,6 +2104,8 @@ fn try_shifted_krylov_step(
     Ok(())
 }
 
+/// Performs one adaptive Wielandt-shifted step on the coarse operator, raising `delta_min` and
+/// falling back to unshifted inverse power if shifted Krylov attempts fail.
 fn shifted_wielandt_step_ws(
     op: &CoarseOpView<'_>,
     k: f64,
@@ -2006,7 +2113,7 @@ fn shifted_wielandt_step_ws(
     delta_min: &mut f64,
     inner_cfg: (f64, usize, usize),
     ws: &mut CoarseSolveWorkspace,
-) -> Result<f64, SolverErr> {
+) -> Result<f64, NeutronicsError> {
     let (inner_tol, max_inner, gmres_restart) = inner_cfg;
     let total = op.n_coarse * op.n_cells;
     let max_attempts = if op.n_coarse == 2 { 2_usize } else { 3_usize };
@@ -2018,7 +2125,9 @@ fn shifted_wielandt_step_ws(
         for (dst, &qi) in ws.c_rhs[..total].iter_mut().zip(&ws.c_q[..total]) {
             *dst = (inv_k - inv_ks) * qi;
         }
-        if try_shifted_krylov_step(op, inv_ks, inner_tol, max_inner, gmres_restart, ws).is_ok() {
+        if try_shifted_krylov_step(op, inv_ks, inner_tol, max_inner, gmres_restart, ws)
+            .is_ok()
+        {
             op.apply_f_into(&ws.c_phi_t[..total], &mut ws.c_q_t[..total]);
             let qq = dot(&ws.c_q[..total], &ws.c_q[..total]);
             let qq_t = dot(&ws.c_q[..total], &ws.c_q_t[..total]);
@@ -2041,13 +2150,15 @@ fn shifted_wielandt_step_ws(
     let qq = dot(&ws.c_q[..total], &ws.c_q[..total]);
     let qq_t = dot(&ws.c_q[..total], &ws.c_q_t[..total]);
     if qq_t <= 0.0 || !qq_t.is_finite() {
-        return Err(SolverErr::NonConverged(
-            "coarse CMFD eigensolve failed to keep positive Rayleigh quotient".to_string(),
+        return Err(NeutronicsError::NonConverged(
+            "coarse CMFD eigensolve failed to keep positive Rayleigh quotient"
+                .to_string(),
         ));
     }
     Ok(qq_t / qq)
 }
 
+/// Initializes normalized `(c_phi, c_q)` from `phi_init` and returns the initial eigenpair residual.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation coarse Wielandt eigensolve"
@@ -2057,7 +2168,7 @@ fn init_coarse_eigen_state(
     k_init: f64,
     phi_init: &[f64],
     ws: &mut CoarseSolveWorkspace,
-) -> Result<f64, SolverErr> {
+) -> Result<f64, NeutronicsError> {
     let total = op.n_coarse * op.n_cells;
     ws.c_phi[..total].copy_from_slice(phi_init);
     if op.n_coarse == 1 {
@@ -2072,7 +2183,7 @@ fn init_coarse_eigen_state(
     }
     let q0_norm = dot(&ws.c_q[..total], &ws.c_q[..total]).sqrt();
     if q0_norm <= 1.0e-30 || !q0_norm.is_finite() {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "coarse fission source vanished".to_string(),
         ));
     }
@@ -2093,6 +2204,7 @@ fn init_coarse_eigen_state(
         .sqrt())
 }
 
+/// Solves the condensed coarse `1G`/`2G` eigenvalue problem via adaptive Wielandt iteration.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation coarse Wielandt solver"
@@ -2107,7 +2219,7 @@ fn solve_coarse_eigenvalue_ws(
     max_inner: usize,
     gmres_restart: usize,
     ws: &mut CoarseSolveWorkspace,
-) -> Result<(f64, usize), SolverErr> {
+) -> Result<(f64, usize), NeutronicsError> {
     let total = op.n_coarse * op.n_cells;
     if phi_init.len() != total
         || !k_init.is_finite()
@@ -2116,7 +2228,7 @@ fn solve_coarse_eigenvalue_ws(
         || tol <= 0.0
         || max_outer == 0
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "invalid CoarseCmfdOperator::solve_eigenvalue inputs".to_string(),
         ));
     }
@@ -2156,7 +2268,7 @@ fn solve_coarse_eigenvalue_ws(
             let qq = dot(&ws.c_q[..total], &ws.c_q[..total]);
             let qq_t = dot(&ws.c_q[..total], &ws.c_q_t[..total]);
             if qq_t <= 0.0 || !qq_t.is_finite() {
-                return Err(SolverErr::NonConverged(
+                return Err(NeutronicsError::NonConverged(
                     "non-positive coarse warmup Rayleigh quotient".to_string(),
                 ));
             }
@@ -2174,7 +2286,7 @@ fn solve_coarse_eigenvalue_ws(
 
         let qt_norm = dot(&ws.c_q_t[..total], &ws.c_q_t[..total]).sqrt();
         if qt_norm <= 1.0e-30 || !qt_norm.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "coarse fission norm collapsed".to_string(),
             ));
         }
@@ -2202,10 +2314,12 @@ fn solve_coarse_eigenvalue_ws(
     if called_from_cmfd {
         return Ok((k, max_outer));
     }
-    Err(SolverErr::NonConverged(format!(
+    Err(NeutronicsError::NonConverged(format!(
         "coarse CMFD eigensolve did not converge in {max_outer} iterations"
     )))
 }
+
+// - structures section                                                               - //
 
 /// Condensed `1`-group or `2`-group non-symmetric CMFD operator preserving exact fine-group
 /// reaction rates, net face currents, and boundary currents.
@@ -2242,6 +2356,7 @@ pub struct CoarseCmfdOperator {
 }
 
 impl CoarseCmfdOperator {
+    // functions
     /// Total coarse degrees of freedom (`n_coarse * n_cells`).
     #[must_use]
     pub fn total_dof(&self) -> usize {
@@ -2251,12 +2366,12 @@ impl CoarseCmfdOperator {
     /// Evaluates `y = M_cmfd * x` (within-group loss/leakage minus inter-coarse-group scatter).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if `x.len() != self.total_dof()`.
-    pub fn apply_m(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError::InvalidInput`] if `x.len() != self.total_dof()`.
+    pub fn apply_m(&self, x: &[f64]) -> Result<Vec<f64>, NeutronicsError> {
         let nc = self.n_cells;
         let gc = self.n_coarse;
         if x.len() != gc * nc || self.within_group.len() != gc {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "CoarseCmfdOperator::apply_m length mismatch".to_string(),
             ));
         }
@@ -2270,12 +2385,12 @@ impl CoarseCmfdOperator {
     /// Evaluates `y = F_cmfd * x` (coarse fission source).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if `x.len() != self.total_dof()`.
-    pub fn apply_f(&self, x: &[f64]) -> Result<Vec<f64>, SolverErr> {
+    /// Returns [`NeutronicsError::InvalidInput`] if `x.len() != self.total_dof()`.
+    pub fn apply_f(&self, x: &[f64]) -> Result<Vec<f64>, NeutronicsError> {
         let nc = self.n_cells;
         let gc = self.n_coarse;
         if x.len() != gc * nc {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "CoarseCmfdOperator::apply_f length mismatch".to_string(),
             ));
         }
@@ -2287,9 +2402,11 @@ impl CoarseCmfdOperator {
     }
 
     /// Slab `ILU(0)` plan of the coarse pattern (`C26` windows).
-    fn ilu_plan(&self) -> Result<SlabIluPlan, SolverErr> {
+    fn ilu_plan(&self) -> Result<SlabIluPlan, NeutronicsError> {
         let mat0 = self.within_group.first().ok_or_else(|| {
-            SolverErr::InvalidInput("invalid CoarseCmfdOperator dimensions".to_string())
+            NeutronicsError::InvalidInput(
+                "invalid CoarseCmfdOperator dimensions".to_string(),
+            )
         })?;
         SlabIluPlan::build(
             self.n_cells,
@@ -2300,20 +2417,24 @@ impl CoarseCmfdOperator {
             },
         )
         .ok_or_else(|| {
-            SolverErr::InvalidInput(
-                "CoarseCmfdOperator pattern rejected by the C26 slab row windows".to_string(),
+            NeutronicsError::InvalidInput(
+                "CoarseCmfdOperator pattern rejected by the C26 slab row windows"
+                    .to_string(),
             )
         })
     }
 
-    fn as_view<'a>(&'a self, plan: &'a SlabIluPlan) -> Result<CoarseOpView<'a>, SolverErr> {
+    fn as_view<'a>(
+        &'a self,
+        plan: &'a SlabIluPlan,
+    ) -> Result<CoarseOpView<'a>, NeutronicsError> {
         let gc = self.n_coarse;
         if gc == 0
             || self.within_group.len() != gc
             || self.diag_slots.len() != self.n_cells
             || self.cell_volumes.len() != self.n_cells
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "invalid CoarseCmfdOperator dimensions".to_string(),
             ));
         }
@@ -2324,7 +2445,7 @@ impl CoarseCmfdOperator {
             .iter()
             .any(|m| m.values.len() != nnz || m.indptr.len() != self.n_cells + 1)
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "CoarseCmfdOperator within_group CSR shape mismatch".to_string(),
             ));
         }
@@ -2348,7 +2469,7 @@ impl CoarseCmfdOperator {
     /// `M_cmfd Phi = (1 / k_cmfd) F_cmfd Phi` via Wielandt-shifted GMRES/BiCGSTAB with ILU(0).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if initial guess is non-fissile, preconditioning fails, or iterations do not converge.
+    /// Returns [`NeutronicsError`] if initial guess is non-fissile, preconditioning fails, or iterations do not converge.
     pub fn solve_eigenvalue(
         &self,
         k_init: f64,
@@ -2357,11 +2478,12 @@ impl CoarseCmfdOperator {
         max_outer: usize,
         max_inner: usize,
         gmres_restart: usize,
-    ) -> Result<(f64, Vec<f64>, usize), SolverErr> {
+    ) -> Result<(f64, Vec<f64>, usize), NeutronicsError> {
         let plan = self.ilu_plan()?;
         let view = self.as_view(&plan)?;
         let nnz = self.within_group[0].values.len();
-        let mut ws = CoarseSolveWorkspace::new(self.n_cells, self.n_coarse, nnz, gmres_restart);
+        let mut ws =
+            CoarseSolveWorkspace::new(self.n_cells, self.n_coarse, nnz, gmres_restart);
         let (k, iters) = solve_coarse_eigenvalue_ws(
             &view,
             k_init,
@@ -2377,6 +2499,7 @@ impl CoarseCmfdOperator {
     }
 }
 
+/// Reusable cell-major flux-transposition and collapsed coarse cross-section buffers.
 struct CellCollapseBuffers {
     p0_cell: Vec<f64>,
     p0h_cell: Vec<f64>,
@@ -2393,6 +2516,7 @@ struct CellCollapseBuffers {
 }
 
 impl CellCollapseBuffers {
+    // constructors
     fn new(nc: usize, ng: usize, gc: usize, mode: TransportMode) -> Self {
         let is_sp3 = mode == TransportMode::TransportSp3;
         Self {
@@ -2416,6 +2540,10 @@ impl CellCollapseBuffers {
     }
 }
 
+// - functions section                                                                - //
+
+/// Transposes group-major flux slice `[g * dof_g + ...]` into cell-major `p0_cell`/`p0h_cell`
+/// (`[loc_i * ng + g]`) for a contiguous cell chunk.
 fn transpose_flux_chunk(
     mode: TransportMode,
     nc: usize,
@@ -2433,7 +2561,8 @@ fn transpose_flux_chunk(
     for g in 0..ng {
         match mode {
             TransportMode::TransportSp3 => {
-                let xg = &phi[g * dof_g + 2 * i_start..g * dof_g + 2 * (i_start + chunk_cells)];
+                let xg = &phi
+                    [g * dof_g + 2 * i_start..g * dof_g + 2 * (i_start + chunk_cells)];
                 for (loc_i, pair) in xg.as_chunks::<2>().0.iter().enumerate() {
                     let cell_g = loc_i * ng + g;
                     p0_chunk[cell_g] = pair[0] - 2.0 * pair[1];
@@ -2450,6 +2579,7 @@ fn transpose_flux_chunk(
     }
 }
 
+/// Parallel/serial transpose of group-major fine flux into cell-major scalar and `phi0_hat` caches.
 fn transpose_flux_by_cell_into(
     mode: TransportMode,
     nc: usize,
@@ -2483,6 +2613,8 @@ fn transpose_flux_by_cell_into(
     }
 }
 
+/// Collapses one fine cell's cross sections into 1 energy group using flux weighting (or unweighted
+/// fallback when total flux is below `flux_floor`).
 #[allow(
     clippy::too_many_arguments,
     reason = "internal per-cell 1G XS collapse kernel"
@@ -2548,6 +2680,8 @@ fn collapse_cell_1g_item(
     }
 }
 
+// - types section                                                                    - //
+
 type Collapse2gFluxOut<'a> = (&'a mut f64, &'a mut f64, &'a mut f64, &'a mut f64);
 type Collapse2gXsOut<'a> = (
     &'a mut [f64],
@@ -2556,6 +2690,8 @@ type Collapse2gXsOut<'a> = (
     &'a mut [f64],
     &'a mut [f64],
 );
+
+// - functions section                                                                - //
 
 fn collapse_cell_1g_into(
     cache: &CmfdMeshCache,
@@ -2701,6 +2837,7 @@ fn collapse_cell_2g_parallel(
     bufs.has_upscatter = any_upscat;
 }
 
+/// Dispatches flux transposition and `1G`/`2G`/multi-group cell cross-section condensation.
 fn collapse_cell_xs_into(
     cache: &CmfdMeshCache,
     xs: &MacroXsField,
@@ -2735,6 +2872,7 @@ fn collapse_cell_xs_into(
     }
 }
 
+/// Collapses one fine cell into 2 coarse groups, returning `true` if nonzero upscatter exists.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal per-cell 2G XS collapse kernel for parallel chunks"
@@ -2792,7 +2930,8 @@ fn collapse_cell_2g_item(
             d[c] = if dv > 0.0 && dv.is_finite() {
                 dv
             } else {
-                xs.d0[xs_base + gs..xs_base + ge].iter().sum::<f64>() / usize_to_f64(ge - gs)
+                xs.d0[xs_base + gs..xs_base + ge].iter().sum::<f64>()
+                    / usize_to_f64(ge - gs)
             };
             sbz[c] = if cache.bz2 == 0.0 {
                 0.0
@@ -2838,6 +2977,7 @@ fn collapse_cell_2g_item(
     v01 != 0.0
 }
 
+/// Generic `G_c`-group flux-weighted cell cross-section collapse (with `flux_floor` guard).
 fn collapse_cell_mg_item(
     cache: &CmfdMeshCache,
     xs: &MacroXsField,
@@ -2895,7 +3035,8 @@ fn collapse_cell_mg_item(
             bufs.d_coarse[out_idx] = if d_val > 0.0 && d_val.is_finite() {
                 d_val
             } else {
-                xs.d0[xs_base + gs..xs_base + ge].iter().sum::<f64>() / usize_to_f64(ge - gs)
+                xs.d0[xs_base + gs..xs_base + ge].iter().sum::<f64>()
+                    / usize_to_f64(ge - gs)
             };
             bufs.sig_bz_coarse[out_idx] = if cache.bz2 == 0.0 {
                 0.0
@@ -2934,6 +3075,8 @@ fn collapse_cell_mg_item(
     }
 }
 
+/// Computes area-integrated coarse-group net current `A * J` across one interior face from
+/// external `face_j0` or fine `P1`/`SP3` harmonic transmissibilities.
 #[inline]
 fn compute_interior_aj(
     cache: &CmfdMeshCache,
@@ -2978,6 +3121,8 @@ fn compute_interior_aj(
     sum
 }
 
+/// Computes area-integrated coarse-group outward boundary current `A * J` from external `face_j0`
+/// or fine Marshak `[h00, h02]` surface coefficients.
 #[inline]
 fn compute_boundary_aj(
     cache: &CmfdMeshCache,
@@ -3019,6 +3164,8 @@ fn compute_boundary_aj(
     bface.area * sum
 }
 
+/// Assembles one coarse group's non-symmetric CSR diffusion+drift matrix (`odCMFD` nonlinear
+/// coupling factor `D_hat`) and optional face-diagnostic outputs.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation per-coarse-group CSR matrix and face-coupling assembly helper"
@@ -3129,7 +3276,8 @@ fn assemble_coarse_group_within_into(
         let phi_i = bufs.phi_c_pos[c_cell_off + bface.owner];
         let ah_b = if phi_i < safe_phi_floor {
             let d_i = bufs.d_coarse[bface.owner * gc + c];
-            let h_diff = bface.area * (d_i / cache.cell_volumes[bface.owner].cbrt().max(1.0));
+            let h_diff =
+                bface.area * (d_i / cache.cell_volumes[bface.owner].cbrt().max(1.0));
             (aj / safe_phi_floor).clamp(0.0, 100.0 * h_diff.max(1.0))
         } else {
             aj / phi_i
@@ -3153,7 +3301,7 @@ fn condense_with_cache(
     od_damping: f64,
     flux_floor: f64,
     face_j0: Option<&[f64]>,
-) -> Result<CoarseCmfdOperator, SolverErr> {
+) -> Result<CoarseCmfdOperator, NeutronicsError> {
     let nc = cache.n_cells;
     let ng = cache.n_groups;
     let nf = cache.n_faces;
@@ -3163,19 +3311,23 @@ fn condense_with_cache(
         TransportMode::DiffusionP1 => nc,
     };
     if phi.len() != ng * dof_g {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "condense_cmfd_operator flux vector length mismatch".to_string(),
         ));
     }
-    if !od_damping.is_finite() || od_damping < 0.0 || !flux_floor.is_finite() || flux_floor <= 0.0 {
-        return Err(SolverErr::InvalidInput(
+    if !od_damping.is_finite()
+        || od_damping < 0.0
+        || !flux_floor.is_finite()
+        || flux_floor <= 0.0
+    {
+        return Err(NeutronicsError::InvalidInput(
             "invalid od_damping or flux_floor in CMFD condensation".to_string(),
         ));
     }
     if let Some(j0) = face_j0
         && j0.len() != ng * nf
     {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(NeutronicsError::InvalidInput(format!(
             "face_j0 length ({}) != n_groups * n_faces ({})",
             j0.len(),
             ng * nf
@@ -3240,7 +3392,7 @@ fn condense_with_cache(
 /// `face_j0` (`len == n_groups * mesh.faces().len()`, indexed `g * n_faces + face_idx`).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if mesh/XS/flux/current dimensions or parameters fail validation.
+/// Returns [`NeutronicsError`] if mesh/XS/flux/current dimensions or parameters fail validation.
 #[allow(
     clippy::too_many_arguments,
     reason = "standalone CMFD condensation accepts optional external face currents for NEM coupling"
@@ -3254,14 +3406,15 @@ pub fn condense_cmfd_operator_with_mode(
     od_damping: f64,
     flux_floor: f64,
     face_j0: Option<&[f64]>,
-) -> Result<CoarseCmfdOperator, SolverErr> {
+) -> Result<CoarseCmfdOperator, NeutronicsError> {
     if group_map.n_fine != xs.n_groups {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(NeutronicsError::InvalidInput(format!(
             "CoarseGroupMap n_fine ({}) != xs.n_groups ({})",
             group_map.n_fine, xs.n_groups
         )));
     }
-    let cache = CmfdMeshCache::build(mesh, xs, mode, group_map, Direction::Forward, None)?;
+    let cache =
+        CmfdMeshCache::build(mesh, xs, mode, group_map, Direction::Forward, None)?;
     condense_with_cache(&cache, phi, xs, group_map, od_damping, flux_floor, face_j0)
 }
 
@@ -3269,7 +3422,7 @@ pub fn condense_cmfd_operator_with_mode(
 /// (matching `sp3.rs` transmissibilities/Marshak matrices or accepting external `face_j0`).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if mesh, `xs`, `op`, `phi`, or `face_j0` fail validation.
+/// Returns [`NeutronicsError`] if mesh, `xs`, `op`, `phi`, or `face_j0` fail validation.
 pub fn condense_cmfd_operator(
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
@@ -3278,9 +3431,9 @@ pub fn condense_cmfd_operator(
     group_map: &CoarseGroupMap,
     cfg: &CmfdConfig,
     face_j0: Option<&[f64]>,
-) -> Result<CoarseCmfdOperator, SolverErr> {
+) -> Result<CoarseCmfdOperator, NeutronicsError> {
     if op.n_cells != xs.n_cells || op.n_groups != xs.n_groups {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "MultiGroupOperator dimensions do not match MacroXsField".to_string(),
         ));
     }
@@ -3296,7 +3449,8 @@ pub fn condense_cmfd_operator(
     )
 }
 
-fn validate_eigen_tol(tol: &EigenTol) -> Result<(), SolverErr> {
+/// Validates that all four [`EigenTol`] tolerances are finite and strictly positive.
+fn validate_eigen_tol(tol: &EigenTol) -> Result<(), NeutronicsError> {
     if !tol.k_tol.is_finite()
         || tol.k_tol <= 0.0
         || !tol.flux_tol.is_finite()
@@ -3306,13 +3460,14 @@ fn validate_eigen_tol(tol: &EigenTol) -> Result<(), SolverErr> {
         || !tol.inner_floor.is_finite()
         || tol.inner_floor <= 0.0
     {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(NeutronicsError::InvalidInput(format!(
             "invalid EigenTol (all tolerances must be finite and > 0.0): {tol:?}"
         )));
     }
     Ok(())
 }
 
+/// Computes relative eigenpair residual `||M phi - q / k||_2 / ||q||_2` (forward or adjoint).
 fn fine_eigen_residual_ws(
     op: &MultiGroupOperator,
     dir: Direction,
@@ -3321,11 +3476,11 @@ fn fine_eigen_residual_ws(
     q: &[f64],
     scalar_scratch: &mut Vec<f64>,
     m_buf: &mut [f64],
-) -> Result<f64, SolverErr> {
+) -> Result<f64, NeutronicsError> {
     dir.apply_m_into(op, phi, scalar_scratch, m_buf)?;
     let f_norm = dot(q, q).sqrt();
     if f_norm <= 1.0e-30 || !f_norm.is_finite() {
-        return Err(SolverErr::NonConverged(
+        return Err(NeutronicsError::NonConverged(
             "fission source F * Phi vanished".to_string(),
         ));
     }
@@ -3338,6 +3493,7 @@ fn fine_eigen_residual_ws(
     Ok(res_sq.sqrt() / f_norm)
 }
 
+/// Flips `phi` in place so the largest-magnitude physical scalar flux is non-negative.
 pub(crate) fn canonicalize_sign_meta(
     n_groups: usize,
     n_cells: usize,
@@ -3354,7 +3510,9 @@ pub(crate) fn canonicalize_sign_meta(
         let g_off = g * dof_g;
         for i in 0..n_cells {
             let s = match mode {
-                TransportMode::TransportSp3 => phi[g_off + 2 * i] - 2.0 * phi[g_off + 2 * i + 1],
+                TransportMode::TransportSp3 => {
+                    phi[g_off + 2 * i] - 2.0 * phi[g_off + 2 * i + 1]
+                }
                 TransportMode::DiffusionP1 => phi[g_off + i],
             };
             if s.abs() > best_abs {
@@ -3374,6 +3532,8 @@ fn canonicalize_sign(op: &MultiGroupOperator, phi: &mut [f64]) {
     canonicalize_sign_meta(op.n_groups, op.n_cells, op.mode, phi);
 }
 
+/// Applies optimally damped multiplicative coarse-to-fine prolongation ratios to `phi`; returns
+/// `false` if sign canonicalization fails or more than 25% of coarse values are non-positive.
 fn prolong_multiplicative(
     op: &MultiGroupOperator,
     group_map: &CoarseGroupMap,
@@ -3453,6 +3613,9 @@ fn prolong_multiplicative(
     true
 }
 
+// - structures section                                                               - //
+
+/// Reusable host-side workspace buffers owned across all cycles of an `odCMFD` solve.
 struct CmfdWorkspace {
     phi_work: Vec<f64>,
     q_work: Vec<f64>,
@@ -3470,7 +3633,13 @@ struct CmfdWorkspace {
 }
 
 impl CmfdWorkspace {
-    fn new(cache: &CmfdMeshCache, total_fine_dof: usize, gc: usize, gmres_restart: usize) -> Self {
+    // constructors
+    fn new(
+        cache: &CmfdMeshCache,
+        total_fine_dof: usize,
+        gc: usize,
+        gmres_restart: usize,
+    ) -> Self {
         let nc = cache.n_cells;
         let ng = cache.n_groups;
         let nnz = cache.indices.len();
@@ -3491,6 +3660,8 @@ impl CmfdWorkspace {
     }
 }
 
+// - functions section                                                                - //
+
 #[allow(
     clippy::too_many_arguments,
     reason = "initializes CMFD flux and fission source with pluggable fine-group sweeper"
@@ -3505,7 +3676,7 @@ fn initialize_cmfd_state(
     sweeper: &mut dyn FineGroupSweeper,
     fine_sweeps: &mut usize,
     fine_wall_ns: &mut u64,
-) -> Result<(Vec<f64>, Vec<f64>, f64), SolverErr> {
+) -> Result<(Vec<f64>, Vec<f64>, f64), NeutronicsError> {
     let n = op.total_dof();
     let t0 = Instant::now();
     if let Some((phi0, k0)) = guess
@@ -3543,7 +3714,7 @@ fn initialize_cmfd_state(
     let mut q = dir.apply_f(op, &phi)?;
     let q0_norm = dot(&q, &q).sqrt();
     if q0_norm <= 1.0e-30 || !q0_norm.is_finite() {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "initial fission source is zero (non-fissile core)".to_string(),
         ));
     }
@@ -3575,7 +3746,7 @@ fn initialize_cmfd_state(
         let q_new = dir.apply_f(op, &sweep_x)?;
         let qn = dot(&q_new, &q_new).sqrt();
         if qn <= 1.0e-30 || !qn.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "fission source vanished during a CMFD start sweep".to_string(),
             ));
         }
@@ -3600,7 +3771,7 @@ fn initialize_cmfd_state(
     let qq_t = dot(&q, &q_init);
     let qq = dot(&q, &q);
     if qq_t <= 0.0 || !qq_t.is_finite() {
-        return Err(SolverErr::NonConverged(
+        return Err(NeutronicsError::NonConverged(
             "initial fine sweep produced non-positive Rayleigh quotient".to_string(),
         ));
     }
@@ -3616,6 +3787,8 @@ fn initialize_cmfd_state(
     Ok((phi_init, q_init, k0))
 }
 
+/// Executes `n_sweeps` fine-group Gauss-Seidel power sweeps with Rayleigh `k_est` updates and
+/// fission-source normalization.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation fine-group sweep helper reusing workspace buffers"
@@ -3631,7 +3804,7 @@ fn run_fine_sweeps_ws(
     q: &mut [f64],
     ws: &mut CmfdWorkspace,
     k_est: &mut f64,
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     let total = phi.len();
     for _ in 0..n_sweeps.max(1) {
         let inv_k = 1.0 / *k_est;
@@ -3651,14 +3824,14 @@ fn run_fine_sweeps_ws(
         let qq = dot(q, q);
         let qq_t = dot(q, &ws.q_buf);
         if qq_t <= 0.0 || !qq_t.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "fine-group sweep produced non-positive Rayleigh quotient".to_string(),
             ));
         }
         *k_est *= qq_t / qq;
         let qn = dot(&ws.q_buf, &ws.q_buf).sqrt();
         if qn <= 1.0e-30 || !qn.is_finite() {
-            return Err(SolverErr::NonConverged(
+            return Err(NeutronicsError::NonConverged(
                 "fission source norm collapsed during CMFD fine sweep".to_string(),
             ));
         }
@@ -3673,6 +3846,8 @@ fn run_fine_sweeps_ws(
     Ok(())
 }
 
+/// Collapses XS, assembles and solves the coarse `CMFD` problem, and applies damped prolongation
+/// into `ws.phi_work`; returns `(k_coarse, prolonged)`.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal zero-allocation coarse CMFD step and multiplicative prolongation helper"
@@ -3771,6 +3946,7 @@ fn apply_cmfd_coarse_step_ws(
     (k, false)
 }
 
+/// Falls back to CPU [`FvmNeutronicsSolver`] Wielandt iteration seeded with the best `CMFD` iterate.
 fn wielandt_fallback_solution(
     op: &MultiGroupOperator,
     (dir, keff_fwd): (Direction, Option<f64>),
@@ -3779,14 +3955,16 @@ fn wielandt_fallback_solution(
     best_phi: Vec<f64>,
     best_k: f64,
     counts: (usize, usize, u64, u64),
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     let (cmfd_cycles, fine_sweeps, cmfd_wall_ns, mut fine_wall_ns) = counts;
     let t_fb = Instant::now();
     let fb_solver = FvmNeutronicsSolver::new(op.mode, *eigen_cfg);
     let guess = Some((&FluxVec(best_phi), best_k));
     let sol = match dir {
         Direction::Forward => fb_solver.solve_eigenvalue_with_guess(op, tol, guess)?,
-        Direction::Adjoint => fb_solver.solve_adjoint_with_guess(op, keff_fwd, tol, guess)?,
+        Direction::Adjoint => {
+            fb_solver.solve_adjoint_with_guess(op, keff_fwd, tol, guess)?
+        }
     };
     fine_wall_ns = fine_wall_ns.saturating_add(elapsed_ns(t_fb));
     Ok(CmfdEigenSolution {
@@ -3798,7 +3976,13 @@ fn wielandt_fallback_solution(
     })
 }
 
-fn step_deltas(phi_new: &[f64], phi_old: &[f64], q_new: &[f64], q_old: &[f64]) -> (f64, f64) {
+/// Computes relative max-norm flux delta and L2 fission-source delta between consecutive cycles.
+fn step_deltas(
+    phi_new: &[f64],
+    phi_old: &[f64],
+    q_new: &[f64],
+    q_old: &[f64],
+) -> (f64, f64) {
     const DELTA_BLK: usize = 16_384;
     let (phi_max_raw, diff_max) = if phi_new.len() >= 65_536 {
         phi_new
@@ -3849,32 +4033,37 @@ fn step_deltas(phi_new: &[f64], phi_old: &[f64], q_new: &[f64], q_old: &[f64]) -
     (dphi, dq_sq.sqrt())
 }
 
+/// Validates `tol`, `xs`/`op` dimensions, upscatter consistency, and positive `CMFD` loop limits.
 fn validate_cmfd_inputs(
     xs: &MacroXsField,
     op: &MultiGroupOperator,
     eigen_cfg: &EigenConfig,
     cmfd_cfg: &CmfdConfig,
     tol: &EigenTol,
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     validate_eigen_tol(tol)?;
     if op.n_cells != xs.n_cells || op.n_groups != xs.n_groups {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "MultiGroupOperator dimensions do not match MacroXsField".to_string(),
         ));
     }
     if op.has_upscatter && !eigen_cfg.allow_upscatter {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "nonzero thermal upscatter present while allow_upscatter=false".to_string(),
         ));
     }
     if cmfd_cfg.fine_sweeps_per_cycle == 0 || cmfd_cfg.max_cycles == 0 {
-        return Err(SolverErr::InvalidInput(
-            "CmfdConfig requires fine_sweeps_per_cycle >= 1 and max_cycles >= 1".to_string(),
+        return Err(NeutronicsError::InvalidInput(
+            "CmfdConfig requires fine_sweeps_per_cycle >= 1 and max_cycles >= 1"
+                .to_string(),
         ));
     }
     Ok(())
 }
 
+// - structures section                                                               - //
+
+/// Mutable outer-cycle state, adaptive damping ladder, best-iterate checkpoint, and wall timers.
 struct CmfdCycleState {
     phi: Vec<f64>,
     q: Vec<f64>,
@@ -3899,6 +4088,9 @@ struct CmfdCycleState {
     fine_wall_ns: u64,
 }
 
+// - functions section                                                                - //
+
+/// Selects adaptive `(coarse_tol, coarse_max_outer)` from the current fine outer residual.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal single CMFD cycle execution helper reusing workspace"
@@ -3925,6 +4117,8 @@ fn coarse_adaptive_schedule(
     }
 }
 
+/// Recomputes and normalizes `q_work = F phi_work` after a prolonged coarse update (reverting to
+/// `st.phi`/`st.q` if the fission source norm collapses).
 fn update_prolonged_fission_source(
     op: &MultiGroupOperator,
     dir: Direction,
@@ -3932,7 +4126,7 @@ fn update_prolonged_fission_source(
     prolonged: bool,
     st: &CmfdCycleState,
     ws: &mut CmfdWorkspace,
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     if prolonged {
         dir.apply_f_into(op, &ws.phi_work, &mut ws.scalar_scratch, &mut ws.q_buf)?;
         let qn = dot(&ws.q_buf, &ws.q_buf).sqrt();
@@ -3969,6 +4163,8 @@ fn update_prolonged_fission_source(
     Ok(())
 }
 
+/// Executes one full `odCMFD` cycle (coarse step, prolongation, fine sweeps, damping update, and
+/// convergence gate); returns `Some(solution)` on convergence.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal CMFD outer cycle step taking workspace, cycle state, and fine sweeper"
@@ -3985,7 +4181,7 @@ fn run_one_cmfd_cycle(
     sweeper: &mut dyn FineGroupSweeper,
     st: &mut CmfdCycleState,
     ws: &mut CmfdWorkspace,
-) -> Result<Option<CmfdEigenSolution>, SolverErr> {
+) -> Result<Option<CmfdEigenSolution>, NeutronicsError> {
     let t_cmfd = Instant::now();
     let (coarse_tol, coarse_max_outer) =
         coarse_adaptive_schedule(st.outer_rel, tol.fiss_tol, cmfd_cfg.coarse_max_outer);
@@ -4111,6 +4307,8 @@ fn run_one_cmfd_cycle(
     Ok(None)
 }
 
+// - constants section                                                                - //
+
 /// Smallest certifiable fine eigen-residual: the Wielandt acceptance floor
 /// (`10 * max(fiss_tol, 1e-12)` at Verification Mode `fiss_tol = 1e-12`), below which the residual
 /// of a converged eigenpair is round-off on `O(1e5)`-cell meshes.
@@ -4119,6 +4317,8 @@ const CMFD_RESIDUAL_FLOOR: f64 = 1.0e-11;
 /// Cycles without a new best fission-source change after which a CMFD solve hands over to the
 /// Wielandt fallback (restored prolongation can alternate without ever reaching 3 stalls in a row).
 const CMFD_NO_PROGRESS_CYCLES: usize = 12;
+
+// - functions section                                                                - //
 
 /// Restarts the no-progress record after a failed convergence check that reached a new lowest
 /// residual.
@@ -4154,7 +4354,7 @@ fn restart_progress_on_failed_check(
 /// aggregated nodes (same fixed point, far smaller coarse solves).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if inputs fail validation, core is non-fissile, or convergence is not achieved.
+/// Returns [`NeutronicsError`] if inputs fail validation, core is non-fissile, or convergence is not achieved.
 pub fn solve_eigenvalue_cmfd(
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
@@ -4163,16 +4363,24 @@ pub fn solve_eigenvalue_cmfd(
     cmfd_cfg: &CmfdConfig,
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
+    let _span = tracing::debug_span!(
+        "solve_eigenvalue_cmfd",
+        cells = mesh.num_cells(),
+        groups = xs.n_groups
+    )
+    .entered();
     let mut cpu = CpuFineGroupSweeper::new();
-    solve_eigenvalue_cmfd_with_sweeper(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, &mut cpu)
+    solve_eigenvalue_cmfd_with_sweeper(
+        mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, &mut cpu,
+    )
 }
 
 /// Solves the multi-group `SP3` or `P1` forward eigenvalue problem using 1-group or 2-group `odCMFD`
 /// acceleration with a pluggable [`FineGroupSweeper`] (`CpuFineGroupSweeper` or CUDA GPU BSR PCG).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if inputs fail validation, core is non-fissile, or convergence is not achieved.
+/// Returns [`NeutronicsError`] if inputs fail validation, core is non-fissile, or convergence is not achieved.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_eigenvalue_cmfd with a pluggable FineGroupSweeper"
@@ -4186,7 +4394,7 @@ pub fn solve_eigenvalue_cmfd_with_sweeper(
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
     sweeper: &mut dyn FineGroupSweeper,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     let problem = CmfdProblem {
         mesh,
         xs,
@@ -4202,7 +4410,7 @@ pub fn solve_eigenvalue_cmfd_with_sweeper(
 /// [`atome_mesh::PinCutoutHexZMesh`]).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if inputs fail validation, partition mismatches `op.n_cells`, or solve
+/// Returns [`NeutronicsError`] if inputs fail validation, partition mismatches `op.n_cells`, or solve
 /// does not converge.
 #[allow(
     clippy::too_many_arguments,
@@ -4217,7 +4425,7 @@ pub fn solve_eigenvalue_cmfd_partitioned(
     tol: &EigenTol,
     guess: Option<(&FluxVec, f64)>,
     partition: &SpatialPartition,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     let mut cpu = CpuFineGroupSweeper::new();
     solve_eigenvalue_cmfd_partitioned_with_sweeper(
         mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, partition, &mut cpu,
@@ -4228,7 +4436,7 @@ pub fn solve_eigenvalue_cmfd_partitioned(
 /// [`SpatialPartition`] using a pluggable [`FineGroupSweeper`].
 ///
 /// # Errors
-/// Returns [`SolverErr`] if inputs fail validation or convergence is not achieved.
+/// Returns [`NeutronicsError`] if inputs fail validation or convergence is not achieved.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_eigenvalue_cmfd_with_sweeper with a C33 SpatialPartition"
@@ -4243,7 +4451,7 @@ pub fn solve_eigenvalue_cmfd_partitioned_with_sweeper(
     guess: Option<(&FluxVec, f64)>,
     partition: &SpatialPartition,
     sweeper: &mut dyn FineGroupSweeper,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     let problem = CmfdProblem {
         mesh,
         xs,
@@ -4264,7 +4472,7 @@ pub fn solve_eigenvalue_cmfd_partitioned_with_sweeper(
 
 /// Solves the discrete algebraic adjoint `M^T phi* = (1/k) F^T phi*` with the same `odCMFD`
 /// machinery, run on the transposed problem (adjoint group sweeps, `F^T` sources, coarse tables
-/// collapsed from `S_0^T` with `chi` and `nu_sig_f` swapped; see [`Direction`]).
+/// collapsed from `S_0^T` with `chi` and `nu_sig_f` swapped; see `Direction`).
 ///
 /// The fixed point is the exact discrete adjoint of [`FvmNeutronicsSolver::solve_adjoint_with_guess`]:
 /// acceptance needs `||M^T phi* - (1/k) F^T phi*||_2 / ||F^T phi*||_2 < max(fiss_tol, 1e-11)` at the
@@ -4273,7 +4481,7 @@ pub fn solve_eigenvalue_cmfd_partitioned_with_sweeper(
 /// problem matches would then differ from the rows of `M^T`) go straight to the Wielandt adjoint.
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
+/// Returns [`NeutronicsError`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_eigenvalue_cmfd plus the forward eigenvalue gate"
@@ -4287,7 +4495,7 @@ pub fn solve_adjoint_cmfd(
     tol: &EigenTol,
     keff_fwd: Option<f64>,
     guess: Option<(&FluxVec, f64)>,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     let mut cpu = CpuFineGroupSweeper::new();
     solve_adjoint_cmfd_with_sweeper(
         mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, &mut cpu,
@@ -4298,7 +4506,7 @@ pub fn solve_adjoint_cmfd(
 /// with a pluggable [`FineGroupSweeper`].
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
+/// Returns [`NeutronicsError`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_adjoint_cmfd with a pluggable FineGroupSweeper"
@@ -4313,7 +4521,7 @@ pub fn solve_adjoint_cmfd_with_sweeper(
     keff_fwd: Option<f64>,
     guess: Option<(&FluxVec, f64)>,
     sweeper: &mut dyn FineGroupSweeper,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     solve_adjoint_cmfd_inner(
         mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, None, sweeper,
     )
@@ -4323,7 +4531,7 @@ pub fn solve_adjoint_cmfd_with_sweeper(
 /// [`SpatialPartition`].
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
+/// Returns [`NeutronicsError`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_adjoint_cmfd with a C33 SpatialPartition"
@@ -4338,7 +4546,7 @@ pub fn solve_adjoint_cmfd_partitioned(
     keff_fwd: Option<f64>,
     guess: Option<(&FluxVec, f64)>,
     partition: &SpatialPartition,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     let mut cpu = CpuFineGroupSweeper::new();
     solve_adjoint_cmfd_partitioned_with_sweeper(
         mesh, xs, op, eigen_cfg, cmfd_cfg, tol, keff_fwd, guess, partition, &mut cpu,
@@ -4349,7 +4557,7 @@ pub fn solve_adjoint_cmfd_partitioned(
 /// a pluggable [`FineGroupSweeper`].
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
+/// Returns [`NeutronicsError`] on invalid inputs, non-convergence, or an adjoint eigenvalue mismatch.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors solve_adjoint_cmfd_with_sweeper with a C33 SpatialPartition"
@@ -4365,7 +4573,7 @@ pub fn solve_adjoint_cmfd_partitioned_with_sweeper(
     guess: Option<(&FluxVec, f64)>,
     partition: &SpatialPartition,
     sweeper: &mut dyn FineGroupSweeper,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     solve_adjoint_cmfd_inner(
         mesh,
         xs,
@@ -4395,7 +4603,7 @@ fn solve_adjoint_cmfd_inner(
     guess: Option<(&FluxVec, f64)>,
     partition: Option<&SpatialPartition>,
     sweeper: &mut dyn FineGroupSweeper,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     validate_eigen_tol(tol)?;
     let eff_tol = EigenTol {
         k_tol: tol.k_tol.min(1.0e-9),
@@ -4429,13 +4637,15 @@ fn solve_adjoint_cmfd_inner(
     if let Some(kf) = keff_fwd
         && (sol.solution.keff - kf).abs() >= k_gate
     {
-        return Err(SolverErr::NonConverged(format!(
+        return Err(NeutronicsError::NonConverged(format!(
             "CMFD discrete adjoint eigenvalue mismatch: k_adj={} vs k_fwd={kf} (gate={k_gate})",
             sol.solution.keff
         )));
     }
     Ok(sol)
 }
+
+// - structures section                                                               - //
 
 /// The eigenproblem one CMFD solve works on.
 struct CmfdProblem<'a> {
@@ -4447,6 +4657,8 @@ struct CmfdProblem<'a> {
     keff_fwd: Option<f64>,
 }
 
+// - functions section                                                                - //
+
 fn solve_cmfd_impl(
     problem: &CmfdProblem<'_>,
     eigen_cfg: &EigenConfig,
@@ -4455,7 +4667,7 @@ fn solve_cmfd_impl(
     guess: Option<(&FluxVec, f64)>,
     partition: Option<&SpatialPartition>,
     sweeper: &mut dyn FineGroupSweeper,
-) -> Result<CmfdEigenSolution, SolverErr> {
+) -> Result<CmfdEigenSolution, NeutronicsError> {
     let &CmfdProblem {
         mesh,
         xs,
@@ -4465,7 +4677,8 @@ fn solve_cmfd_impl(
     } = problem;
     validate_cmfd_inputs(xs, op, eigen_cfg, cmfd_cfg, tol)?;
     let group_map = CoarseGroupMap::build(op.n_groups, cmfd_cfg.group_mode)?;
-    let cache = CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir, op.cell_pattern())?;
+    let cache =
+        CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir, op.cell_pattern())?;
     let mut ws = CmfdWorkspace::new(
         &cache,
         op.total_dof(),
@@ -4527,7 +4740,8 @@ fn solve_cmfd_impl(
 
     for cycle in 0..cmfd_cfg.max_cycles {
         if let Some(sol) = run_one_cmfd_cycle(
-            &cache, xs, op, &group_map, eigen_cfg, cmfd_cfg, tol, cycle, sweeper, &mut st, &mut ws,
+            &cache, xs, op, &group_map, eigen_cfg, cmfd_cfg, tol, cycle, sweeper,
+            &mut st, &mut ws,
         )? {
             return Ok(sol);
         }
@@ -4567,11 +4781,15 @@ fn solve_cmfd_impl(
         );
     }
 
-    Err(SolverErr::NonConverged(format!(
+    Err(NeutronicsError::NonConverged(format!(
         "CMFD eigensolver did not converge in {} cycles (last k={})",
         cmfd_cfg.max_cycles, st.k
     )))
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -4580,7 +4798,8 @@ mod tests {
     /// Replays the progress record over `(dq, failed check residual)` cycles and returns the cycle
     /// at which the no-progress fallback fires.
     fn fallback_cycle(cycles: &[(f64, Option<f64>)]) -> Option<usize> {
-        let (mut best_dq, mut best_cycle, mut best_check_res) = (f64::INFINITY, 0, f64::INFINITY);
+        let (mut best_dq, mut best_cycle, mut best_check_res) =
+            (f64::INFINITY, 0, f64::INFINITY);
         for (i, &(dq, failed_check)) in cycles.iter().enumerate() {
             let n = i + 1;
             if dq < best_dq {

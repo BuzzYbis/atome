@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified Bateman matrix indexing and non-negative nuclide density clamping (Milestone 4, C9).
 //!
 //! Single source of truth for `ATOME-SPEC-01` Sec. 4.1 (`P2`) & `ATOME-SPEC-02` Sec. 4.2 (`alg:cram16`):
@@ -24,9 +26,13 @@ use crate::csr::csr_indptr_le;
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
 
+// - constants section                                                                - //
+
 /// Relative clamped-density threshold triggering an accuracy warning in `alg:cram16`.
 #[cfg(not(creusot))]
 pub const CLAMP_WARN_REL_THRESHOLD: f64 = 1.0e-10;
+
+// - functions section                                                                - //
 
 /// Logic predicate asserting all Bateman `(row, col)` triplet indices are strictly `< n_nuc`.
 #[logic(open)]
@@ -108,7 +114,8 @@ pub fn find_bateman_entry(
     row: usize,
     col: u32,
 ) -> Option<usize> {
-    let _ = snapshot! { csr_indptr_le(n_nuc@, n_nuc@, indptr@, indices@, row@ + 1, n_nuc@) };
+    let _ =
+        snapshot! { csr_indptr_le(n_nuc@, n_nuc@, indptr@, indices@, row@ + 1, n_nuc@) };
     find_bsr_entry(indptr, indices, row, col)
 }
 
@@ -202,6 +209,8 @@ pub fn clamp_vector_entrywise_nonneg(s: Seq<Real>, i: Int) {
     clamp_nonneg_exact_accounting(s[i]);
 }
 
+// - structures section                                                               - //
+
 /// Summary of post-CRAM non-negative clamping and clamped-density tracking (`ATOME-SPEC-02` Alg. 4).
 #[cfg(not(creusot))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -220,6 +229,9 @@ pub struct ClampSummary {
     pub exceeds_warn_threshold: bool,
 }
 
+// - functions section                                                                - //
+
+/// Builds a [`SolverErr::InvalidInput`] error for Bateman validation failures.
 #[cfg(not(creusot))]
 fn bateman_invalid(msg: &'static str) -> SolverErr {
     SolverErr::InvalidInput(msg.to_string())
@@ -231,7 +243,9 @@ fn bateman_invalid(msg: &'static str) -> SolverErr {
 /// # Errors
 /// Returns `SolverErr::InvalidInput` if any entry is non-finite or the accumulated sum overflows.
 #[cfg(not(creusot))]
-pub fn clamp_nuclide_densities_f64(densities: &mut [f64]) -> Result<ClampSummary, SolverErr> {
+pub fn clamp_nuclide_densities_f64(
+    densities: &mut [f64],
+) -> Result<ClampSummary, SolverErr> {
     let mut total_positive_density = 0.0_f64;
     let mut total_clamped_density = 0.0_f64;
     for &v in densities.iter() {

@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: MIT
+
 //! GPU Tier 2b full-core wire-wrapped subchannel enthalpy + explicit radial pin `TDMA` driver
 //! (`1` CUDA thread-block per subassembly over shared memory; `1` thread per fuel/blanket pin).
 
-use atome_data::SolverErr;
+use crate::CudaError;
 use atome_kernel::subchannel::{
     pin_shell_soa_len, subchannel_soa_len, validate_pin_subchannel_map_i32,
     validate_subchannel_csr_i32,
@@ -10,6 +12,9 @@ use atome_th::{ClosureScales, SubchannelAssemblySpec, SubchannelConfig};
 #[cfg(feature = "cuda")]
 use atome_th::{NusseltModel, SubchannelAssemblySolution};
 
+// - types section                                                                    - //
+
+/// Device fluid-march output buffers `(h_sub, t_sub, h_conv)`.
 #[cfg(feature = "cuda")]
 type FluidBatchSlices = (
     cudarc::driver::CudaSlice<f64>,
@@ -17,6 +22,7 @@ type FluidBatchSlices = (
     cudarc::driver::CudaSlice<f64>,
 );
 
+/// Device pin-`TDMA` output buffers `(t_fuel_avg, t_fuel_max, t_clad_in, t_clad_out)`.
 #[cfg(feature = "cuda")]
 type PinTdmaSlices = (
     cudarc::driver::CudaSlice<f64>,
@@ -25,26 +31,30 @@ type PinTdmaSlices = (
     cudarc::driver::CudaSlice<f64>,
 );
 
+// - functions section                                                                - //
+
+/// Encodes [`NusseltModel`] into the kernel's `(mode_tag, constant_h)` pair (`[W/(m^2 K)]`).
 #[cfg(feature = "cuda")]
-fn gpu_nusselt_mode(nusselt: NusseltModel) -> Result<(i32, f64), SolverErr> {
+fn gpu_nusselt_mode(nusselt: NusseltModel) -> Result<(i32, f64), CudaError> {
     match nusselt {
         NusseltModel::SchadModified => Ok((0_i32, 0.0_f64)),
         NusseltModel::ConstantH(h) => Ok((1_i32, h)),
-        other => Err(SolverErr::InvalidInput(format!(
+        other => Err(CudaError::InvalidInput(format!(
             "GPU Tier 2b subchannel kernel supports SchadModified or ConstantH, got {other:?}"
         ))),
     }
 }
 
+/// Uploads `host` to a new device buffer, wrapping CUDA errors with `tag`.
 #[cfg(feature = "cuda")]
 fn htod_slice<T: cudarc::driver::DeviceRepr>(
     stream: &std::sync::Arc<cudarc::driver::CudaStream>,
     host: &[T],
     tag: &str,
-) -> Result<cudarc::driver::CudaSlice<T>, SolverErr> {
+) -> Result<cudarc::driver::CudaSlice<T>, CudaError> {
     stream
         .clone_htod(host)
-        .map_err(|e| SolverErr::InvalidInput(format!("sub htod {tag}: {e:?}")))
+        .map_err(|e| CudaError::InvalidInput(format!("sub htod {tag}: {e:?}")))
 }
 
 /// Estimates full-core Tier 2b GPU subchannel + pin shell `SoA` VRAM footprint `[bytes]` using
@@ -55,27 +65,31 @@ fn htod_slice<T: cudarc::driver::DeviceRepr>(
 /// `T_favg, T_fmax, T_ci, T_co, q_pin`).
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if any array product overflows `usize`.
+/// Returns [`CudaError::InvalidInput`] if any array product overflows `usize`.
 pub fn estimate_tier2b_th_vram_bytes(
     n_mox_sa: usize,
     n_rb_sa: usize,
     n_axial: usize,
     n_radial: usize,
-) -> Result<usize, SolverErr> {
+) -> Result<usize, CudaError> {
     let mox_sub = subchannel_soa_len(n_mox_sa.max(1), 546, n_axial)
         .map(|v| if n_mox_sa == 0 { 0 } else { v })
-        .ok_or_else(|| SolverErr::InvalidInput("MOX subchannel SoA overflow".to_owned()))?;
+        .ok_or_else(|| {
+            CudaError::InvalidInput("MOX subchannel SoA overflow".to_owned())
+        })?;
     let rb_sub = subchannel_soa_len(n_rb_sa.max(1), 186, n_axial)
         .map(|v| if n_rb_sa == 0 { 0 } else { v })
-        .ok_or_else(|| SolverErr::InvalidInput("RB subchannel SoA overflow".to_owned()))?;
+        .ok_or_else(|| {
+            CudaError::InvalidInput("RB subchannel SoA overflow".to_owned())
+        })?;
     let mox_pins = pin_shell_soa_len(n_mox_sa.max(1), 271, n_axial, 1)
         .map(|v| if n_mox_sa == 0 { 0 } else { v })
-        .ok_or_else(|| SolverErr::InvalidInput("MOX pin SoA overflow".to_owned()))?;
+        .ok_or_else(|| CudaError::InvalidInput("MOX pin SoA overflow".to_owned()))?;
     let rb_pins = pin_shell_soa_len(n_rb_sa.max(1), 91, n_axial, 1)
         .map(|v| if n_rb_sa == 0 { 0 } else { v })
-        .ok_or_else(|| SolverErr::InvalidInput("RB pin SoA overflow".to_owned()))?;
+        .ok_or_else(|| CudaError::InvalidInput("RB pin SoA overflow".to_owned()))?;
     if n_radial == 0 || n_radial > 64 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(CudaError::InvalidInput(format!(
             "Tier 2b n_radial={n_radial} must be in 1..=64"
         )));
     }
@@ -87,42 +101,46 @@ pub fn estimate_tier2b_th_vram_bytes(
     Ok(fluid_bytes.saturating_add(pin_bytes))
 }
 
+// - constants section                                                                - //
+
 /// Subchannels per assembly the axial-march kernel stages in shared memory
 /// (`ATOME_MAX_SUB_SHMEM` in `subchannel_th.cu`).
 pub const MAX_SHMEM_SUBCHANNELS: usize = 600;
 /// Maximum radial pin shells supported by `subchannel_th.cu` (`ATOME_MAX_NR`).
 pub const MAX_RADIAL_SHELLS: usize = 64;
 
+// - functions section                                                                - //
+
 /// Validates subchannel CSR topology (`C29`) and radial pin shell bounds (`2 <= nr <= 64`,
 /// `1 <= nf < nr`) on the host before any GPU subchannel or pin `TDMA` launch.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if any `C29` CSR check fails, edge/weight arrays differ
+/// Returns [`CudaError::InvalidInput`] if any `C29` CSR check fails, edge/weight arrays differ
 /// in length, `n_sub > MAX_SHMEM_SUBCHANNELS`, or pin radial shell bounds exceed `subchannel_th.cu`.
 pub fn validate_subchannel_gpu_spec(
     spec: &SubchannelAssemblySpec,
     cfg: &SubchannelConfig,
-) -> Result<(), SolverErr> {
+) -> Result<(), CudaError> {
     let g = &spec.graph;
     if g.n_sub == 0 || g.n_sub > MAX_SHMEM_SUBCHANNELS {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(CudaError::InvalidInput(format!(
             "subchannel GPU kernels support 1..={MAX_SHMEM_SUBCHANNELS} subchannels per assembly, got {}",
             g.n_sub
         )));
     }
     if g.n_pins == 0 || spec.dz_m.is_empty() || g.d_h_m.is_empty() {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "subchannel GPU spec requires non-empty pins, axial mesh, and hydraulic diameters"
                 .to_owned(),
         ));
     }
     if i32::try_from(g.n_pins).is_err() || i32::try_from(g.n_sub).is_err() {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "subchannel GPU spec n_sub or n_pins exceeds i32::MAX".to_owned(),
         ));
     }
     if !validate_subchannel_csr_i32(g.n_sub, &g.adj_row_ptr, &g.adj_col_idx) {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "subchannel GPU adjacency CSR failed C29 validation".to_owned(),
         ));
     }
@@ -131,21 +149,29 @@ pub fn validate_subchannel_gpu_spec(
         || g.adj_centroid_dist_m.len() != n_adj
         || g.adj_swirl_dir.len() != n_adj
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "subchannel GPU adjacency attribute length mismatch".to_owned(),
         ));
     }
-    if !validate_pin_subchannel_map_i32(g.n_sub, g.n_pins, &g.sub_pin_row_ptr, &g.sub_pin_col_idx)
-        || g.sub_pin_weight.len() != g.sub_pin_col_idx.len()
+    if !validate_pin_subchannel_map_i32(
+        g.n_sub,
+        g.n_pins,
+        &g.sub_pin_row_ptr,
+        &g.sub_pin_col_idx,
+    ) || g.sub_pin_weight.len() != g.sub_pin_col_idx.len()
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "subchannel GPU sub_pin CSR map failed C29 validation".to_owned(),
         ));
     }
-    if !validate_pin_subchannel_map_i32(g.n_pins, g.n_sub, &g.pin_sub_row_ptr, &g.pin_sub_col_idx)
-        || g.pin_sub_weight.len() != g.pin_sub_col_idx.len()
+    if !validate_pin_subchannel_map_i32(
+        g.n_pins,
+        g.n_sub,
+        &g.pin_sub_row_ptr,
+        &g.pin_sub_col_idx,
+    ) || g.pin_sub_weight.len() != g.pin_sub_col_idx.len()
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(CudaError::InvalidInput(
             "subchannel GPU pin_sub CSR map failed C29 validation".to_owned(),
         ));
     }
@@ -153,7 +179,7 @@ pub fn validate_subchannel_gpu_spec(
         let nr = spec.pin_mesh.geom.n_radial();
         let nf = spec.pin_mesh.geom.n_fuel;
         if nr <= 1 || nr > MAX_RADIAL_SHELLS || nf == 0 || nf >= nr {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(CudaError::InvalidInput(format!(
                 "subchannel GPU pin TDMA requires 1 < nr <= {MAX_RADIAL_SHELLS} and 1 <= nf < nr, got nr={nr}, nf={nf}"
             )));
         }
@@ -161,7 +187,7 @@ pub fn validate_subchannel_gpu_spec(
             || spec.pin_mesh.dr.len() != nr
             || spec.pin_mesh.r_hi.len() != nr
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(CudaError::InvalidInput(format!(
                 "subchannel GPU pin_mesh radial arrays must have length {nr}"
             )));
         }
@@ -172,15 +198,17 @@ pub fn validate_subchannel_gpu_spec(
 /// `n_sub` as the kernels' `int`, refused above [`MAX_SHMEM_SUBCHANNELS`]: the axial-march kernel
 /// returns without writing anything for larger assemblies, which would leave stale outputs.
 #[cfg(feature = "cuda")]
-fn shmem_subchannels(n_sub: usize) -> Result<i32, SolverErr> {
+fn shmem_subchannels(n_sub: usize) -> Result<i32, CudaError> {
     if n_sub == 0 || n_sub > MAX_SHMEM_SUBCHANNELS {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(CudaError::InvalidInput(format!(
             "subchannel GPU kernels support 1..={MAX_SHMEM_SUBCHANNELS} subchannels per assembly, got {n_sub}"
         )));
     }
     atome_kernel::launch::i32_count(n_sub)
-        .ok_or_else(|| SolverErr::InvalidInput("n_sub exceeds a kernel int".to_owned()))
+        .ok_or_else(|| CudaError::InvalidInput("n_sub exceeds a kernel int".to_owned()))
 }
+
+// - structures section                                                               - //
 
 /// Device-reduced per-`(sa, iz)` summary output for M8c Regime A coupled Tier 2b TH feedback.
 /// Eliminates GB-scale `PCIe` downloads and sequential CPU subchannel/pin reduction loops.
@@ -232,22 +260,32 @@ pub struct GpuSubchannelEngine<'a> {
     lib: &'a crate::kernels::GpuKernelLibrary,
 }
 
+/// Precomputed per-batch host inputs shared by the fluid march and pin `TDMA` kernels.
 #[cfg(feature = "cuda")]
 struct BatchHostInputs {
+    /// Gap-width-to-centroid-distance ratios `[dimensionless]` per adjacency edge.
     adj_gap_over_dist: Vec<f64>,
+    /// Per-subchannel mass flow rates `[kg/s]` flattened as `[sa * n_sub + sc]`.
     mdot_sub_flat: Vec<f64>,
+    /// Five Cheng-Todreas mixing/swirl scalars per assembly `[sa * 5 + k]`.
     mix_params_flat: Vec<f64>,
+    /// Assembly inlet sodium temperatures `[K]`.
     t_in_vec: Vec<f64>,
+    /// Nominal fuel-clad radial gap thickness `[m]` from the `RossStoute` model.
     delta_gap_m: f64,
 }
 
+// - functions section                                                                - //
+
+/// Evaluates inlet sodium properties, subchannel flow split, and Cheng-Todreas wire-wrap mixing
+/// parameters on the host for each assembly in the homogeneous batch.
 #[cfg(feature = "cuda")]
 fn prepare_subchannel_batch_inputs(
     spec: &SubchannelAssemblySpec,
     mdot_sa: &[f64],
     t_in_sa_k: &[f64],
     p_out_pa: f64,
-) -> Result<BatchHostInputs, SolverErr> {
+) -> Result<BatchHostInputs, CudaError> {
     use atome_data::{Kelvin, Pascal};
     use atome_kernel::subchannel::ct_wire_mixing_f64;
     use atome_th::{CoolantEos, SodiumFinkLeibowitz, compute_subchannel_flow_split};
@@ -280,13 +318,19 @@ fn prepare_subchannel_batch_inputs(
             g.pin_wall_dist_m / g.bundle.d_pin_m,
         )?;
         mdot_sub_flat.extend_from_slice(&m_sub);
-        mix_params_flat.extend_from_slice(&[eps1, c1l, kap, u_b * x_split[0], u_b * x_split[1]]);
+        mix_params_flat.extend_from_slice(&[
+            eps1,
+            c1l,
+            kap,
+            u_b * x_split[0],
+            u_b * x_split[1],
+        ]);
     }
 
     let delta_gap_m = match spec.gap {
         atome_th::GapModel::RossStoute(rp) => rp.delta_gap_m,
         atome_th::GapModel::Constant(_) => {
-            return Err(SolverErr::InvalidInput(
+            return Err(CudaError::InvalidInput(
                 "GPU Tier 2b pin TDMA expects RossStoute gap model".to_owned(),
             ));
         }
@@ -303,6 +347,7 @@ fn prepare_subchannel_batch_inputs(
 
 #[cfg(feature = "cuda")]
 impl<'a> GpuSubchannelEngine<'a> {
+    // constructors
     /// Creates a GPU wire-wrapped subchannel & explicit pin `TDMA` engine.
     #[must_use]
     pub fn new(
@@ -312,11 +357,12 @@ impl<'a> GpuSubchannelEngine<'a> {
         Self { rt, lib }
     }
 
+    // functions
     /// Executes 1 block/SA wire-wrapped subchannel enthalpy + mixing + swirl and 1 thread/pin
     /// radial `TDMA` across `n_sa` same-bundle assemblies on GPU.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on geometry mismatch or CUDA launch errors.
+    /// Returns [`CudaError::InvalidInput`] on geometry mismatch or CUDA launch errors.
     #[allow(
         clippy::too_many_arguments,
         reason = "batched GPU subchannel solver launches both axial fluid march and pin TDMA kernels"
@@ -329,7 +375,7 @@ impl<'a> GpuSubchannelEngine<'a> {
         t_in_sa_k: &[f64],
         p_out_pa: f64,
         cfg: &SubchannelConfig,
-    ) -> Result<GpuSubchannelBatchOut, SolverErr> {
+    ) -> Result<GpuSubchannelBatchOut, CudaError> {
         self.solve_homogeneous_batch_impl(
             spec,
             pin_power_flat_w,
@@ -345,7 +391,7 @@ impl<'a> GpuSubchannelEngine<'a> {
     /// multipliers (`h_conv`, `k_fuel`, `h_gap`) and optional frozen `k_fuel` above `3100 K`.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on length/scale validation failure or CUDA launch error.
+    /// Returns [`CudaError::InvalidInput`] on length/scale validation failure or CUDA launch error.
     #[allow(
         clippy::too_many_arguments,
         reason = "batched GPU subchannel solver launches both axial fluid march and pin TDMA kernels"
@@ -360,7 +406,7 @@ impl<'a> GpuSubchannelEngine<'a> {
         cfg: &SubchannelConfig,
         closures_sa: &[ClosureScales],
         hold_above_3100: bool,
-    ) -> Result<GpuSubchannelBatchOut, SolverErr> {
+    ) -> Result<GpuSubchannelBatchOut, CudaError> {
         self.solve_homogeneous_batch_impl(
             spec,
             pin_power_flat_w,
@@ -377,7 +423,7 @@ impl<'a> GpuSubchannelEngine<'a> {
     /// subchannel/pin `DtoH` transfers during Regime A Picard coupling.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on validation failure or CUDA launch error.
+    /// Returns [`CudaError::InvalidInput`] on validation failure or CUDA launch error.
     #[allow(
         clippy::too_many_arguments,
         reason = "batched GPU subchannel solver launches fluid march, pin TDMA, and device feedback reduction"
@@ -392,12 +438,15 @@ impl<'a> GpuSubchannelEngine<'a> {
         cfg: &SubchannelConfig,
         closures_sa: &[ClosureScales],
         hold_above_3100: bool,
-    ) -> Result<GpuSubchannelBatchSummaryOut, SolverErr> {
+    ) -> Result<GpuSubchannelBatchSummaryOut, CudaError> {
         let n_sa = mdot_sa.len();
         let g = &spec.graph;
         let nz = spec.dz_m.len();
-        if n_sa == 0 || t_in_sa_k.len() != n_sa || pin_power_flat_w.len() != n_sa * g.n_pins * nz {
-            return Err(SolverErr::InvalidInput(
+        if n_sa == 0
+            || t_in_sa_k.len() != n_sa
+            || pin_power_flat_w.len() != n_sa * g.n_pins * nz
+        {
+            return Err(CudaError::InvalidInput(
                 "GpuSubchannelEngine batch slice lengths mismatch".to_owned(),
             ));
         }
@@ -432,27 +481,29 @@ impl<'a> GpuSubchannelEngine<'a> {
         let sa_nz = n_sa * nz;
         let mut d_tna_avg = stream
             .alloc_zeros::<f64>(sa_nz)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc tna_avg: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc tna_avg: {e:?}")))?;
         let mut d_tna_max = stream
             .alloc_zeros::<f64>(sa_nz)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc tna_max: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc tna_max: {e:?}")))?;
         let mut d_tf_avg = stream
             .alloc_zeros::<f64>(sa_nz)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc tf_avg: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc tf_avg: {e:?}")))?;
         let mut d_tf_max = stream
             .alloc_zeros::<f64>(sa_nz)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc tf_max: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc tf_max: {e:?}")))?;
         let mut d_tci_max = stream
             .alloc_zeros::<f64>(sa_nz)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc tci_max: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc tci_max: {e:?}")))?;
         let area_tot: f64 = g.area_m2.iter().sum();
         let inv_area_tot = 1.0_f64 / area_tot;
         let inv_n_pins = 1.0_f64 / atome_kernel::cast::usize_to_f64(g.n_pins);
         let (n_sa_i, n_sub_i, n_pins_i, nz_i) = (
-            i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?,
+            i32::try_from(n_sa)
+                .map_err(|_| CudaError::InvalidInput("n_sa".to_owned()))?,
             shmem_subchannels(g.n_sub)?,
-            i32::try_from(g.n_pins).map_err(|_| SolverErr::InvalidInput("n_pins".to_owned()))?,
-            i32::try_from(nz).map_err(|_| SolverErr::InvalidInput("nz".to_owned()))?,
+            i32::try_from(g.n_pins)
+                .map_err(|_| CudaError::InvalidInput("n_pins".to_owned()))?,
+            i32::try_from(nz).map_err(|_| CudaError::InvalidInput("nz".to_owned()))?,
         );
         let grid = crate::kernels::checked_grid_1d(sa_nz, 256)?;
         let sub_nodes = n_sa * g.n_sub * nz;
@@ -482,25 +533,27 @@ impl<'a> GpuSubchannelEngine<'a> {
         Ok(GpuSubchannelBatchSummaryOut {
             n_sa,
             n_axial: nz,
-            t_na_avg_k: stream
-                .clone_dtoh(&d_tna_avg)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh tna_avg: {e:?}")))?,
-            t_na_max_k: stream
-                .clone_dtoh(&d_tna_max)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh tna_max: {e:?}")))?,
-            t_fuel_avg_k: stream
-                .clone_dtoh(&d_tf_avg)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh tf_avg: {e:?}")))?,
-            t_fuel_max_k: stream
-                .clone_dtoh(&d_tf_max)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh tf_max: {e:?}")))?,
-            t_clad_in_max_k: stream
-                .clone_dtoh(&d_tci_max)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh tci_max: {e:?}")))?,
+            t_na_avg_k: stream.clone_dtoh(&d_tna_avg).map_err(|e| {
+                CudaError::InvalidInput(format!("sub dtoh tna_avg: {e:?}"))
+            })?,
+            t_na_max_k: stream.clone_dtoh(&d_tna_max).map_err(|e| {
+                CudaError::InvalidInput(format!("sub dtoh tna_max: {e:?}"))
+            })?,
+            t_fuel_avg_k: stream.clone_dtoh(&d_tf_avg).map_err(|e| {
+                CudaError::InvalidInput(format!("sub dtoh tf_avg: {e:?}"))
+            })?,
+            t_fuel_max_k: stream.clone_dtoh(&d_tf_max).map_err(|e| {
+                CudaError::InvalidInput(format!("sub dtoh tf_max: {e:?}"))
+            })?,
+            t_clad_in_max_k: stream.clone_dtoh(&d_tci_max).map_err(|e| {
+                CudaError::InvalidInput(format!("sub dtoh tci_max: {e:?}"))
+            })?,
             bytes_moved: (sub_nodes * 3 + pin_nodes * 8 + sa_nz * 5) * 8,
         })
     }
 
+    /// Shared host-upload, fluid-march, pin-`TDMA`, and full-field `DtoH` driver for nominal
+    /// and per-SA UQ-scaled steady subchannel batches.
     #[allow(
         clippy::too_many_arguments,
         reason = "shared implementation for nominal and scaled Tier 2b GPU subchannel solves"
@@ -514,12 +567,15 @@ impl<'a> GpuSubchannelEngine<'a> {
         p_out_pa: f64,
         cfg: &SubchannelConfig,
         scaled: Option<(&[ClosureScales], bool)>,
-    ) -> Result<GpuSubchannelBatchOut, SolverErr> {
+    ) -> Result<GpuSubchannelBatchOut, CudaError> {
         let n_sa = mdot_sa.len();
         let g = &spec.graph;
         let nz = spec.dz_m.len();
-        if n_sa == 0 || t_in_sa_k.len() != n_sa || pin_power_flat_w.len() != n_sa * g.n_pins * nz {
-            return Err(SolverErr::InvalidInput(
+        if n_sa == 0
+            || t_in_sa_k.len() != n_sa
+            || pin_power_flat_w.len() != n_sa * g.n_pins * nz
+        {
+            return Err(CudaError::InvalidInput(
                 "GpuSubchannelEngine batch slice lengths mismatch".to_owned(),
             ));
         }
@@ -558,26 +614,28 @@ impl<'a> GpuSubchannelEngine<'a> {
             n_sa,
             h_na_sub_j_kg: stream
                 .clone_dtoh(&d_h_sub)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh h: {e:?}")))?,
+                .map_err(|e| CudaError::InvalidInput(format!("sub dtoh h: {e:?}")))?,
             t_na_sub_k: stream
                 .clone_dtoh(&d_t_sub)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh t: {e:?}")))?,
+                .map_err(|e| CudaError::InvalidInput(format!("sub dtoh t: {e:?}")))?,
             t_fuel_avg_pin_k: stream
                 .clone_dtoh(&d_favg)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh favg: {e:?}")))?,
+                .map_err(|e| CudaError::InvalidInput(format!("sub dtoh favg: {e:?}")))?,
             t_fuel_max_pin_k: stream
                 .clone_dtoh(&d_fmax)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh fmax: {e:?}")))?,
+                .map_err(|e| CudaError::InvalidInput(format!("sub dtoh fmax: {e:?}")))?,
             t_clad_in_pin_k: stream
                 .clone_dtoh(&d_ci)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh ci: {e:?}")))?,
+                .map_err(|e| CudaError::InvalidInput(format!("sub dtoh ci: {e:?}")))?,
             t_clad_out_pin_k: stream
                 .clone_dtoh(&d_co)
-                .map_err(|e| SolverErr::InvalidInput(format!("sub dtoh co: {e:?}")))?,
+                .map_err(|e| CudaError::InvalidInput(format!("sub dtoh co: {e:?}")))?,
             bytes_moved: (sub_nodes * 2 + pin_nodes * 5) * 8,
         })
     }
 
+    /// Uploads adjacency/pin CSR topology and launches the nominal or UQ-scaled wire-wrapped
+    /// axial fluid march kernel (`1` block per assembly, `128` threads per block).
     #[allow(
         clippy::too_many_arguments,
         reason = "batched fluid kernel launcher takes specification, host inputs, device slices, and optional scales"
@@ -591,7 +649,7 @@ impl<'a> GpuSubchannelEngine<'a> {
         d_pwr: &cudarc::driver::CudaSlice<f64>,
         cfg: &SubchannelConfig,
         h_conv_scale_sa: Option<&[f64]>,
-    ) -> Result<FluidBatchSlices, SolverErr> {
+    ) -> Result<FluidBatchSlices, CudaError> {
         let g = &spec.graph;
         let nz = spec.dz_m.len();
         let n_sa = prep.t_in_vec.len();
@@ -614,27 +672,29 @@ impl<'a> GpuSubchannelEngine<'a> {
         let sub_nodes = n_sa * g.n_sub * nz;
         let mut d_h_sub = stream
             .alloc_zeros::<f64>(sub_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc h: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc h: {e:?}")))?;
         let mut d_t_sub = stream
             .alloc_zeros::<f64>(sub_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc t: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc t: {e:?}")))?;
         let mut d_hconv = stream
             .alloc_zeros::<f64>(n_sa * nz)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc hconv: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc hconv: {e:?}")))?;
 
         let (n_sa_i, n_sub_i, nz_i, n_pins_i) = (
-            i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?,
+            i32::try_from(n_sa)
+                .map_err(|_| CudaError::InvalidInput("n_sa".to_owned()))?,
             shmem_subchannels(g.n_sub)?,
-            i32::try_from(nz).map_err(|_| SolverErr::InvalidInput("nz".to_owned()))?,
-            i32::try_from(g.n_pins).map_err(|_| SolverErr::InvalidInput("n_pins".to_owned()))?,
+            i32::try_from(nz).map_err(|_| CudaError::InvalidInput("nz".to_owned()))?,
+            i32::try_from(g.n_pins)
+                .map_err(|_| CudaError::InvalidInput("n_pins".to_owned()))?,
         );
         let (en_mix, en_sw, en_cond) = (
             i32::from(cfg.enable_wire_mixing),
             i32::from(cfg.enable_edge_swirl),
             i32::from(cfg.enable_conduction),
         );
-        let grid_sa =
-            u32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("grid n_sa".to_owned()))?;
+        let grid_sa = u32::try_from(n_sa)
+            .map_err(|_| CudaError::InvalidInput("grid n_sa".to_owned()))?;
         let (name, func) = if d_hc_scale.is_some() {
             (
                 "subchannel_axial_march_scaled_block_f64",
@@ -686,6 +746,8 @@ impl<'a> GpuSubchannelEngine<'a> {
         Ok((d_h_sub, d_t_sub, d_hconv))
     }
 
+    /// Uploads pin-to-subchannel map and radial mesh geometry, then launches the nominal or
+    /// UQ-scaled explicit radial pin `TDMA` kernel (`1` thread per physical pin).
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -705,7 +767,7 @@ impl<'a> GpuSubchannelEngine<'a> {
         ),
         cfg: &SubchannelConfig,
         pin_scales: Option<(&[f64], &[f64], bool)>,
-    ) -> Result<PinTdmaSlices, SolverErr> {
+    ) -> Result<PinTdmaSlices, CudaError> {
         let g = &spec.graph;
         let nz = spec.dz_m.len();
         let nr = spec.pin_mesh.geom.n_radial();
@@ -714,16 +776,16 @@ impl<'a> GpuSubchannelEngine<'a> {
         let pin_nodes = n_sa * g.n_pins * nz;
         let mut d_favg = stream
             .alloc_zeros::<f64>(pin_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc favg: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc favg: {e:?}")))?;
         let mut d_fmax = stream
             .alloc_zeros::<f64>(pin_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc fmax: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc fmax: {e:?}")))?;
         let mut d_ci = stream
             .alloc_zeros::<f64>(pin_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc ci: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc ci: {e:?}")))?;
         let mut d_co = stream
             .alloc_zeros::<f64>(pin_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("sub alloc co: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("sub alloc co: {e:?}")))?;
 
         if !cfg.solve_all_pins {
             return Ok((d_favg, d_fmax, d_ci, d_co));
@@ -745,16 +807,18 @@ impl<'a> GpuSubchannelEngine<'a> {
         };
 
         let (n_sa_i, n_sub_i, nz_i, n_pins_i) = (
-            i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?,
+            i32::try_from(n_sa)
+                .map_err(|_| CudaError::InvalidInput("n_sa".to_owned()))?,
             shmem_subchannels(g.n_sub)?,
-            i32::try_from(nz).map_err(|_| SolverErr::InvalidInput("nz".to_owned()))?,
-            i32::try_from(g.n_pins).map_err(|_| SolverErr::InvalidInput("n_pins".to_owned()))?,
+            i32::try_from(nz).map_err(|_| CudaError::InvalidInput("nz".to_owned()))?,
+            i32::try_from(g.n_pins)
+                .map_err(|_| CudaError::InvalidInput("n_pins".to_owned()))?,
         );
         let (nr_i, nf_i, max_pic_i) = (
-            i32::try_from(nr).map_err(|_| SolverErr::InvalidInput("nr".to_owned()))?,
-            i32::try_from(nf).map_err(|_| SolverErr::InvalidInput("nf".to_owned()))?,
+            i32::try_from(nr).map_err(|_| CudaError::InvalidInput("nr".to_owned()))?,
+            i32::try_from(nf).map_err(|_| CudaError::InvalidInput("nf".to_owned()))?,
             i32::try_from(cfg.pin_cfg.max_picard_iters)
-                .map_err(|_| SolverErr::InvalidInput("max_picard".to_owned()))?,
+                .map_err(|_| CudaError::InvalidInput("max_picard".to_owned()))?,
         );
         let x_stoich = 2.0 - spec.fuel.om_ratio;
         let pin_grid = crate::kernels::checked_grid_1d(n_sa * g.n_pins, 128)?;
@@ -811,7 +875,7 @@ impl<'a> GpuSubchannelEngine<'a> {
     /// Returns `(fluid_samples_ms, tdma_samples_ms, fluid_bytes, tdma_bytes)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on length mismatches or CUDA timing errors.
+    /// Returns [`CudaError::InvalidInput`] on length mismatches or CUDA timing errors.
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -827,12 +891,15 @@ impl<'a> GpuSubchannelEngine<'a> {
         cfg: &SubchannelConfig,
         warmup: usize,
         iters: usize,
-    ) -> Result<(Vec<f64>, Vec<f64>, usize, usize), SolverErr> {
+    ) -> Result<(Vec<f64>, Vec<f64>, usize, usize), CudaError> {
         let n_sa = mdot_sa.len();
         let g = &spec.graph;
         let nz = spec.dz_m.len();
-        if n_sa == 0 || t_in_sa_k.len() != n_sa || pin_power_flat_w.len() != n_sa * g.n_pins * nz {
-            return Err(SolverErr::InvalidInput(
+        if n_sa == 0
+            || t_in_sa_k.len() != n_sa
+            || pin_power_flat_w.len() != n_sa * g.n_pins * nz
+        {
+            return Err(CudaError::InvalidInput(
                 "bench_homogeneous_batch_split slice mismatch".to_owned(),
             ));
         }
@@ -857,75 +924,78 @@ impl<'a> GpuSubchannelEngine<'a> {
         let pin_nodes = n_sa * g.n_pins * nz;
         let mut d_h_sub = stream
             .alloc_zeros::<f64>(sub_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench sub h: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench sub h: {e:?}")))?;
         let mut d_t_sub = stream
             .alloc_zeros::<f64>(sub_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench sub t: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench sub t: {e:?}")))?;
         let mut d_hconv = stream
             .alloc_zeros::<f64>(n_sa * nz)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench sub hconv: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench sub hconv: {e:?}")))?;
 
         let (n_sa_i, n_sub_i, nz_i, n_pins_i) = (
-            i32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("n_sa".to_owned()))?,
+            i32::try_from(n_sa)
+                .map_err(|_| CudaError::InvalidInput("n_sa".to_owned()))?,
             shmem_subchannels(g.n_sub)?,
-            i32::try_from(nz).map_err(|_| SolverErr::InvalidInput("nz".to_owned()))?,
-            i32::try_from(g.n_pins).map_err(|_| SolverErr::InvalidInput("n_pins".to_owned()))?,
+            i32::try_from(nz).map_err(|_| CudaError::InvalidInput("nz".to_owned()))?,
+            i32::try_from(g.n_pins)
+                .map_err(|_| CudaError::InvalidInput("n_pins".to_owned()))?,
         );
         let (en_mix, en_sw, en_cond) = (
             i32::from(cfg.enable_wire_mixing),
             i32::from(cfg.enable_edge_swirl),
             i32::from(cfg.enable_conduction),
         );
-        let grid_sa =
-            u32::try_from(n_sa).map_err(|_| SolverErr::InvalidInput("grid n_sa".to_owned()))?;
+        let grid_sa = u32::try_from(n_sa)
+            .map_err(|_| CudaError::InvalidInput("grid n_sa".to_owned()))?;
         let n_adj = g.adj_col_idx.len();
         let n_sp = g.sub_pin_col_idx.len();
-        let fluid_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
-            crate::launch::CheckedLaunch::new(
-                &stream,
-                &self.lib.subchannel_axial_march_block_f64,
-                "subchannel_axial_march_block_f64",
-            )?
-            .int(&n_sa_i)
-            .int(&n_sub_i)
-            .int(&nz_i)
-            .real(&g.d_h_m[0])
-            .real(&g.bundle.a_flow_m2)
-            .real(&g.bundle.d_h_m)
-            .real(&g.bundle.p_over_d)
-            .int(&nusselt_mode)
-            .real(&const_h)
-            .src_i32(&d_adj_rp, g.n_sub + 1)
-            .src_i32(&d_adj_ci, n_adj)
-            .src_f64(&d_gap_d, n_adj)
-            .src_f64(&d_gw, n_adj)
-            .src_i8(&d_sw, n_adj)
-            .src_i32(&d_sp_rp, g.n_sub + 1)
-            .src_i32(&d_sp_ci, n_sp)
-            .src_f64(&d_sp_w, n_sp)
-            .int(&n_pins_i)
-            .src_f64(&d_dz, nz)
-            .src_f64(&d_pwr, pin_nodes)
-            .src_f64(&d_msub, n_sa * g.n_sub)
-            .src_f64(&d_mix, n_sa * 5)
-            .src_f64(&d_tin, n_sa)
-            .int(&en_mix)
-            .int(&en_sw)
-            .int(&en_cond)
-            .real(&cfg.layer_tol_rel)
-            .dst_f64(&mut d_h_sub, sub_nodes)
-            .dst_f64(&mut d_t_sub, sub_nodes)
-            .dst_f64(&mut d_hconv, n_sa * nz)
-            .launch(grid_sa, 128)
-        })?;
+        let fluid_ms =
+            crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+                crate::launch::CheckedLaunch::new(
+                    &stream,
+                    &self.lib.subchannel_axial_march_block_f64,
+                    "subchannel_axial_march_block_f64",
+                )?
+                .int(&n_sa_i)
+                .int(&n_sub_i)
+                .int(&nz_i)
+                .real(&g.d_h_m[0])
+                .real(&g.bundle.a_flow_m2)
+                .real(&g.bundle.d_h_m)
+                .real(&g.bundle.p_over_d)
+                .int(&nusselt_mode)
+                .real(&const_h)
+                .src_i32(&d_adj_rp, g.n_sub + 1)
+                .src_i32(&d_adj_ci, n_adj)
+                .src_f64(&d_gap_d, n_adj)
+                .src_f64(&d_gw, n_adj)
+                .src_i8(&d_sw, n_adj)
+                .src_i32(&d_sp_rp, g.n_sub + 1)
+                .src_i32(&d_sp_ci, n_sp)
+                .src_f64(&d_sp_w, n_sp)
+                .int(&n_pins_i)
+                .src_f64(&d_dz, nz)
+                .src_f64(&d_pwr, pin_nodes)
+                .src_f64(&d_msub, n_sa * g.n_sub)
+                .src_f64(&d_mix, n_sa * 5)
+                .src_f64(&d_tin, n_sa)
+                .int(&en_mix)
+                .int(&en_sw)
+                .int(&en_cond)
+                .real(&cfg.layer_tol_rel)
+                .dst_f64(&mut d_h_sub, sub_nodes)
+                .dst_f64(&mut d_t_sub, sub_nodes)
+                .dst_f64(&mut d_hconv, n_sa * nz)
+                .launch(grid_sa, 128)
+            })?;
 
         let nr = spec.pin_mesh.geom.n_radial();
         let nf = spec.pin_mesh.geom.n_fuel;
         let (nr_i, nf_i, max_pic_i) = (
-            i32::try_from(nr).map_err(|_| SolverErr::InvalidInput("nr".to_owned()))?,
-            i32::try_from(nf).map_err(|_| SolverErr::InvalidInput("nf".to_owned()))?,
+            i32::try_from(nr).map_err(|_| CudaError::InvalidInput("nr".to_owned()))?,
+            i32::try_from(nf).map_err(|_| CudaError::InvalidInput("nf".to_owned()))?,
             i32::try_from(cfg.pin_cfg.max_picard_iters)
-                .map_err(|_| SolverErr::InvalidInput("max_picard".to_owned()))?,
+                .map_err(|_| CudaError::InvalidInput("max_picard".to_owned()))?,
         );
         let d_ps_rp = htod_slice(&stream, &g.pin_sub_row_ptr, "ps_rp")?;
         let d_ps_ci = htod_slice(&stream, &g.pin_sub_col_idx, "ps_ci")?;
@@ -935,16 +1005,16 @@ impl<'a> GpuSubchannelEngine<'a> {
         let d_f_r = htod_slice(&stream, &spec.pin_mesh.r_hi, "f_r")?;
         let mut d_favg = stream
             .alloc_zeros::<f64>(pin_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench pin favg: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench pin favg: {e:?}")))?;
         let mut d_fmax = stream
             .alloc_zeros::<f64>(pin_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench pin fmax: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench pin fmax: {e:?}")))?;
         let mut d_ci = stream
             .alloc_zeros::<f64>(pin_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench pin ci: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench pin ci: {e:?}")))?;
         let mut d_co = stream
             .alloc_zeros::<f64>(pin_nodes)
-            .map_err(|e| SolverErr::InvalidInput(format!("bench pin co: {e:?}")))?;
+            .map_err(|e| CudaError::InvalidInput(format!("bench pin co: {e:?}")))?;
         let x_stoich = 2.0 - spec.fuel.om_ratio;
         let pin_grid = crate::kernels::checked_grid_1d(n_sa * g.n_pins, 128)?;
         let n_ps = g.pin_sub_col_idx.len();
@@ -1026,13 +1096,18 @@ impl<'a> GpuSubchannelEngine<'a> {
     }
 }
 
+// - functions section                                                                - //
+
 /// Validates per-SA UQ closure multiplier vectors for scaled Tier 2b GPU TH launches.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] on length mismatch or non-finite / non-positive scale.
-pub fn validate_sa_closures(closures_sa: &[ClosureScales], n_sa: usize) -> Result<(), SolverErr> {
+/// Returns [`CudaError::InvalidInput`] on length mismatch or non-finite / non-positive scale.
+pub fn validate_sa_closures(
+    closures_sa: &[ClosureScales],
+    n_sa: usize,
+) -> Result<(), CudaError> {
     if n_sa == 0 || closures_sa.len() != n_sa {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(CudaError::InvalidInput(format!(
             "closures_sa length {} != n_sa {n_sa}",
             closures_sa.len()
         )));
@@ -1045,7 +1120,7 @@ pub fn validate_sa_closures(closures_sa: &[ClosureScales], n_sa: usize) -> Resul
             ("friction", c.friction),
         ] {
             if !val.is_finite() || val <= 0.0 {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(CudaError::InvalidInput(format!(
                     "SA {sa} non-positive/non-finite {name} scale {val}"
                 )));
             }
@@ -1053,6 +1128,10 @@ pub fn validate_sa_closures(closures_sa: &[ClosureScales], n_sa: usize) -> Resul
     }
     Ok(())
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -1094,7 +1173,8 @@ mod tests {
             dz_m: vec![0.10_f64; 4],
             k_orif_inlet: 1.0,
             boiling_margin_k: 10.0,
-            pin_mesh: RadialMesh::try_new(PinGeometry::superphenix_mox(nf, nc)).expect("mesh"),
+            pin_mesh: RadialMesh::try_new(PinGeometry::superphenix_mox(nf, nc))
+                .expect("mesh"),
             fuel: MoxFuelSpec::superphenix_ic(),
             clad: Clad316TiSpec::default(),
             gap: GapModel::default(),

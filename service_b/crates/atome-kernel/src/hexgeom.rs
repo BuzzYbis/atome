@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified hexagonal-lattice counts and index bijections (Milestone 7a/8a preparation,
 //! C17).
 //!
@@ -15,9 +17,13 @@
 
 use creusot_std::prelude::*;
 
+// - constants section                                                                - //
+
 /// Largest supported outermost ring index: every patch count and ring-major index stays
 /// `<= u32::MAX` (`3 R (R + 1) + 1 = 4,294,802,197` at `R = 37,836`).
 pub const HEX_MAX_RING: usize = 37_836;
+
+// - functions section                                                                - //
 
 /// Hexagons in rings `0..r`, i.e. the ring-major index of ring `r`'s first hexagon
 /// (`0` for `r = 0`, `3r(r - 1) + 1` otherwise).
@@ -189,13 +195,21 @@ pub fn prism_cell_index(
 #[ensures(result.1@ < n_hex@ && result.2@ < cells_per_hex@)]
 #[ensures((result.0@ * n_hex@ + result.1@) * cells_per_hex@ + result.2@ == cell@)]
 #[must_use]
-pub fn prism_cell_decode(cell: usize, n_hex: usize, cells_per_hex: usize) -> (usize, usize, usize) {
+pub fn prism_cell_decode(
+    cell: usize,
+    n_hex: usize,
+    cells_per_hex: usize,
+) -> (usize, usize, usize) {
     let col = cell / cells_per_hex;
     let sub = cell % cells_per_hex;
     let layer = col / n_hex;
     let hex = col % n_hex;
     (layer, hex, sub)
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, not(creusot)))]
 mod tests {
@@ -236,7 +250,10 @@ mod tests {
         for layer in 0..nz {
             for hex in 0..n_hex {
                 for sub in 0..cph {
-                    assert_eq!(prism_cell_index(layer, hex, sub, n_hex, cph), Some(expect));
+                    assert_eq!(
+                        prism_cell_index(layer, hex, sub, n_hex, cph),
+                        Some(expect)
+                    );
                     assert_eq!(prism_cell_decode(expect, n_hex, cph), (layer, hex, sub));
                     expect += 1;
                 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified axial zone layer allocation for the Superphénix column (Milestone 7a, `C25`).
 //!
 //! The 2.00 m Superphénix assembly stack has five axial zones of thicknesses
@@ -13,8 +15,12 @@
 
 use creusot_std::prelude::*;
 
+// - constants section                                                                - //
+
 /// Largest supported total layer count (keeps every intermediate product far inside `usize`).
 pub const AXIAL_MAX_LAYERS: usize = 1_000_000;
+
+// - functions section                                                                - //
 
 /// Layer counts `(lower plenum, lower blanket, active core, upper blanket, upper plenum)` for
 /// `n` total layers, or `None` when `n < 5` (one layer per zone is the minimum) or
@@ -44,6 +50,10 @@ pub fn axial_zone_layers(n: usize) -> Option<(usize, usize, usize, usize, usize)
     let active = n - 2 * plenum - 2 * blanket;
     Some((plenum, blanket, active, blanket, plenum))
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {

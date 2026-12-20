@@ -1,9 +1,20 @@
+// SPDX-License-Identifier: MIT
+
 //! Sole IO boundary for Atome (`std::fs`, HDF5, JSON manifest, and SHA-256 verification).
 //!
 //! No physics, mesh, neutronics, depletion, or TH crate may depend on `atome-io`.
+//! Responsibilities:
+//! - SHA-256 and `TOCTOU`-verified loading of `NuclearDataBundle` archives
+//!   (`manifest.json` + `bundle.h5`, schema `1.0.0`/`1.5.0`/`2.0.0`), including
+//!   `sigma_0`-axis reversal so `ln(sigma_0)` is strictly ascending;
+//! - canonical JSON serialization for core maps and validation scorecards;
+//! - `OpenMC` statepoint `/k_combined` and tally readers;
+//! - [`oracle`]: SHA-256-sealed CPU-vs-GPU parity fixture suites.
 
+pub mod error;
 mod hdf5;
 pub mod oracle;
+pub use error::{IoError, Result as IoResult};
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -11,10 +22,10 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use atome_data::{
-    AssemblyEntry, AssemblyZone, BenchmarkScorecard, ControlRodBank, CoreMap, CsrMatrixF64,
-    DecayBranching, DecayHeatMetadata, EV_TO_JOULE, EscapeXsMetadata, FissionYields, Manifest,
-    NuclearDataBundle, NuclideCovariance, NuclideData, SolverErr, TransmutationBranching,
-    encode_strictly_ascending_f64_keys,
+    AssemblyEntry, AssemblyZone, BenchmarkScorecard, ControlRodBank, CoreMap,
+    CsrMatrixF64, DecayBranching, DecayHeatMetadata, EV_TO_JOULE, EscapeXsMetadata,
+    FissionYields, Manifest, NuclearDataBundle, NuclideCovariance, NuclideData,
+    TransmutationBranching, encode_strictly_ascending_f64_keys,
 };
 use atome_kernel::cast::{usize_to_u32, usize_to_u64};
 use atome_kernel::zai::{is_lfp_zai, zai_decode_checked};
@@ -24,11 +35,16 @@ use sha2::{Digest, Sha256};
 use crate::hdf5::Hdf5File;
 pub use crate::hdf5::MAX_DATASET_ELEMS;
 
+// - constants section                                                                - //
+
 /// Enforces the lightweight metadata-only JSON contract (`<= 64 KiB`).
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// Upper bound on scattering Legendre expansion order `L_max` before allocation.
 pub const MAX_LEGENDRE_ORDER: usize = 16;
 
+// - structures section                                                               - //
+
+/// Raw deserialized schema for `NuclearDataBundle`'s `manifest.json` before normalization.
 #[derive(Deserialize)]
 struct ManifestJson {
     schema_version: String,
@@ -55,6 +71,7 @@ struct ManifestJson {
     uq_covariance_zais: Vec<u32>,
 }
 
+/// Filesystem identity snapshot used to detect `TOCTOU` swaps during hashing/opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileIdentity {
     len: u64,
@@ -65,12 +82,13 @@ struct FileIdentity {
     modified: Option<SystemTime>,
 }
 
-fn capture_file_identity(file: &File, path: &Path) -> Result<FileIdentity, SolverErr> {
+/// Captures regular-file metadata (`len`, `dev`/`ino` on Unix, `mtime`) for `TOCTOU` checks.
+fn capture_file_identity(file: &File, path: &Path) -> Result<FileIdentity, IoError> {
     let meta = file.metadata().map_err(|e| {
-        SolverErr::InvalidInput(format!("failed to stat '{}': {e}", path.display()))
+        IoError::InvalidInput(format!("failed to stat '{}': {e}", path.display()))
     })?;
     if !meta.is_file() {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "'{}' is not a regular file",
             path.display()
         )));
@@ -94,9 +112,12 @@ fn capture_file_identity(file: &File, path: &Path) -> Result<FileIdentity, Solve
     }
 }
 
-fn sha256_file_with_identity(path: &Path) -> Result<(String, File, FileIdentity), SolverErr> {
+/// Streams SHA-256 of `path` while keeping the `File` open and rejecting metadata drift.
+fn sha256_file_with_identity(
+    path: &Path,
+) -> Result<(String, File, FileIdentity), IoError> {
     let mut f = File::open(path).map_err(|e| {
-        SolverErr::InvalidInput(format!(
+        IoError::InvalidInput(format!(
             "failed to open '{}' for hashing: {e}",
             path.display()
         ))
@@ -106,7 +127,7 @@ fn sha256_file_with_identity(path: &Path) -> Result<(String, File, FileIdentity)
     let mut buf = vec![0_u8; 65_536];
     loop {
         let n = f.read(&mut buf).map_err(|e| {
-            SolverErr::InvalidInput(format!(
+            IoError::InvalidInput(format!(
                 "failed reading '{}' for hashing: {e}",
                 path.display()
             ))
@@ -118,7 +139,7 @@ fn sha256_file_with_identity(path: &Path) -> Result<(String, File, FileIdentity)
     }
     let id_after = capture_file_identity(&f, path)?;
     if id_after != id_before {
-        return Err(SolverErr::IntegrityError(format!(
+        return Err(IoError::Integrity(format!(
             "TOCTOU metadata mismatch while hashing '{}'",
             path.display()
         )));
@@ -132,29 +153,33 @@ fn sha256_file_with_identity(path: &Path) -> Result<(String, File, FileIdentity)
     Ok((out, f, id_before))
 }
 
-fn nuclide_hdf5_group(zai: u32) -> Result<String, SolverErr> {
+/// Maps a `ZAI` key to its HDF5 group suffix (`lfp/{zai}` or `{Z}_{A}_{M}`).
+fn nuclide_hdf5_group(zai: u32) -> Result<String, IoError> {
     if is_lfp_zai(zai) {
         Ok(format!("lfp/{zai}"))
     } else if let Some((z, a, m)) = zai_decode_checked(zai) {
         Ok(format!("{z}_{a}_{m}"))
     } else {
-        Err(SolverErr::InvalidInput(format!("invalid ZAI key {zai}")))
+        Err(IoError::InvalidInput(format!("invalid ZAI key {zai}")))
     }
 }
 
-fn nuclide_hdf5_prefix(zai: u32) -> Result<String, SolverErr> {
+/// Returns the full `/nuclides/...` HDF5 path prefix for `zai`.
+fn nuclide_hdf5_prefix(zai: u32) -> Result<String, IoError> {
     Ok(format!("/nuclides/{}", nuclide_hdf5_group(zai)?))
 }
 
+/// Reverses the `sigma_0` axis in a flat `[n_rx_ss, n_t, n_s0, g]` self-shielding
+/// `f_factors` table so downstream interpolation always sees ascending `ln(sigma_0)`.
 fn flip_s0_axis(
     raw: &[f64],
     n_rx_ss: usize,
     n_t: usize,
     n_s0: usize,
     g: usize,
-) -> Result<Vec<f64>, SolverErr> {
+) -> Result<Vec<f64>, IoError> {
     if raw.len() != n_rx_ss * n_t * n_s0 * g {
-        return Err(SolverErr::InvalidInput(
+        return Err(IoError::InvalidInput(
             "f_factors length mismatch before s0 normalization".to_string(),
         ));
     }
@@ -172,20 +197,22 @@ fn flip_s0_axis(
     Ok(out)
 }
 
-fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
+/// Validates schema version, bounds, path-safe region IDs, and precomputes total-order
+/// `sqrt(T)` and strictly ascending `ln(sigma_0)` lookup keys.
+fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, IoError> {
     if !matches!(raw.schema_version.as_str(), "1.0.0" | "1.5.0" | "2.0.0") {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "unsupported NuclearDataBundle schema_version '{}' (expected '1.0.0', '1.5.0' or '2.0.0')",
             raw.schema_version
         )));
     }
     if raw.schema_version != "2.0.0" && !raw.uq_covariance_zais.is_empty() {
-        return Err(SolverErr::InvalidInput(
+        return Err(IoError::InvalidInput(
             "uq_covariance_zais requires schema_version '2.0.0'".to_string(),
         ));
     }
     if raw.legendre_order_max > MAX_LEGENDRE_ORDER {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "legendre_order_max {} exceeds MAX_LEGENDRE_ORDER ({MAX_LEGENDRE_ORDER})",
             raw.legendre_order_max
         )));
@@ -195,7 +222,7 @@ fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
         .iter()
         .any(|&t| t <= 0.0 || !t.is_finite())
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(IoError::InvalidInput(
             "temperature_grid_k must be finite and positive".to_string(),
         ));
     }
@@ -208,17 +235,20 @@ fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
             .iter()
             .any(|&s| s <= 0.0 || !s.is_finite())
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(IoError::InvalidInput(
             "sigma0_grid_b must contain >= 2 positive finite values".to_string(),
         ));
     }
     let is_asc = raw.sigma0_grid_b.windows(2).all(|w| w[0] < w[1]);
     let is_desc = raw.sigma0_grid_b.windows(2).all(|w| w[0] > w[1]);
     if !is_asc && !is_desc {
-        return Err(SolverErr::InvalidInput(
-            "sigma0_grid_b must be strictly monotonic (ascending or descending)".to_string(),
+        return Err(IoError::InvalidInput(
+            "sigma0_grid_b must be strictly monotonic (ascending or descending)"
+                .to_string(),
         ));
     }
+    // NJOY/ACE libraries store dilution descending (inf -> 0); reverse to ascending
+    // so binary-search bracket interpolation uses a single orientation everywhere.
     let sigma0_was_reversed = is_desc;
     let mut sigma0_grid_b_asc = raw.sigma0_grid_b.clone();
     if sigma0_was_reversed {
@@ -229,7 +259,7 @@ fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
         encode_strictly_ascending_f64_keys(&ln_sigma0_grid_asc, "ln_sigma0_grid_asc")?;
 
     if raw.region_ids.is_empty() {
-        return Err(SolverErr::InvalidInput(
+        return Err(IoError::InvalidInput(
             "region_ids cannot be empty".to_string(),
         ));
     }
@@ -241,7 +271,7 @@ fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
             || reg_id == "."
             || reg_id.contains("..")
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(IoError::InvalidInput(format!(
                 "unsafe region_id '{reg_id}' in manifest.json"
             )));
         }
@@ -276,10 +306,14 @@ fn normalize_manifest(raw: ManifestJson) -> Result<Manifest, SolverErr> {
     })
 }
 
-fn load_and_verify_manifest(manifest_path: &Path) -> Result<(Manifest, Vec<u32>), SolverErr> {
+/// Reads `manifest.json` capped at [`MAX_MANIFEST_BYTES`] and returns the normalized
+/// [`Manifest`] alongside optional schema `2.0.0` covariance `ZAI` keys.
+fn load_and_verify_manifest(
+    manifest_path: &Path,
+) -> Result<(Manifest, Vec<u32>), IoError> {
     let mut manifest_bytes = Vec::new();
     let manifest_file = File::open(manifest_path).map_err(|e| {
-        SolverErr::InvalidInput(format!(
+        IoError::InvalidInput(format!(
             "failed to read manifest '{}': {e}",
             manifest_path.display()
         ))
@@ -289,18 +323,20 @@ fn load_and_verify_manifest(manifest_path: &Path) -> Result<(Manifest, Vec<u32>)
         .take(max_bytes_u64 + 1)
         .read_to_end(&mut manifest_bytes)
         .map_err(|e| {
-            SolverErr::InvalidInput(format!(
+            IoError::InvalidInput(format!(
                 "failed to read manifest '{}': {e}",
                 manifest_path.display()
             ))
         })?;
     if manifest_bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "manifest.json (> {MAX_MANIFEST_BYTES} bytes) exceeds lightweight metadata cap"
         )));
     }
-    let raw_manifest: ManifestJson = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| SolverErr::InvalidInput(format!("failed to parse manifest.json: {e}")))?;
+    let raw_manifest: ManifestJson =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            IoError::InvalidInput(format!("failed to parse manifest.json: {e}"))
+        })?;
     let cov_zais = raw_manifest.uq_covariance_zais.clone();
     Ok((normalize_manifest(raw_manifest)?, cov_zais))
 }
@@ -310,27 +346,27 @@ fn load_nuclide_covariance(
     h5: &Hdf5File,
     zai: u32,
     n_groups: usize,
-) -> Result<NuclideCovariance, SolverErr> {
+) -> Result<NuclideCovariance, IoError> {
     let Some((z, a, m)) = zai_decode_checked(zai) else {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "invalid covariance ZAI key {zai}"
         )));
     };
     let prefix = format!("/uq/covariances/{z}_{a}_{m}");
     let stored = h5.read_u32_scalar(&format!("{prefix}/zai"))?;
     if stored != zai {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "{prefix}/zai holds {stored}, expected {zai}"
         )));
     }
     let (_, reactions) = h5.read_u32_vec(&format!("{prefix}/reactions"))?;
-    let n = reactions
-        .len()
-        .checked_mul(n_groups)
-        .ok_or_else(|| SolverErr::InvalidInput(format!("{prefix}: covariance order overflows")))?;
+    let n = reactions.len().checked_mul(n_groups).ok_or_else(|| {
+        IoError::InvalidInput(format!("{prefix}: covariance order overflows"))
+    })?;
     let rel_cov = h5.read_f64_shaped(&format!("{prefix}/rel_cov"), &[n, n])?;
     let factor = h5.read_f64_shaped(&format!("{prefix}/factor"), &[n, n])?;
-    let clip_frobenius_rel = h5.read_f64_scalar(&format!("{prefix}/clip_frobenius_rel"))?;
+    let clip_frobenius_rel =
+        h5.read_f64_scalar(&format!("{prefix}/clip_frobenius_rel"))?;
     Ok(NuclideCovariance {
         zai,
         reactions,
@@ -341,18 +377,22 @@ fn load_nuclide_covariance(
     })
 }
 
-fn open_verified_hdf5(h5_path: &Path, expected_sha: &str) -> Result<Hdf5File, SolverErr> {
+/// Verifies `bundle.h5` SHA-256 and cross-checks `fstat` identity across the Rust `File`
+/// and opened `libhdf5` handle to prevent `TOCTOU` file replacement.
+fn open_verified_hdf5(h5_path: &Path, expected_sha: &str) -> Result<Hdf5File, IoError> {
     let (actual_sha, h5_os_file, hashed_id) = sha256_file_with_identity(h5_path)?;
     if actual_sha != expected_sha {
-        return Err(SolverErr::IntegrityError(format!(
+        return Err(IoError::Integrity(format!(
             "bundle.h5 SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
         )));
     }
     let h5 = Hdf5File::open_readonly(h5_path)?;
     let (h5_dev, h5_ino, h5_size) = h5.fstat_identity()?;
+    // Compare dev/ino/size across the hashed OS fd, the opened libhdf5 fd, and a
+    // final stat on the OS fd so no symlink/rename swap can sneak past SHA-256.
     #[cfg(unix)]
     if h5_dev != hashed_id.dev || h5_ino != hashed_id.ino || h5_size != hashed_id.len {
-        return Err(SolverErr::IntegrityError(
+        return Err(IoError::Integrity(
             "bundle.h5 TOCTOU mismatch: opened HDF5 inode/size differs from hashed file"
                 .to_string(),
         ));
@@ -361,32 +401,37 @@ fn open_verified_hdf5(h5_path: &Path, expected_sha: &str) -> Result<Hdf5File, So
     {
         let _ = (h5_dev, h5_ino);
         if h5_size != hashed_id.len {
-            return Err(SolverErr::IntegrityError(
-                "bundle.h5 TOCTOU mismatch: opened HDF5 size differs from hashed file".to_string(),
+            return Err(IoError::Integrity(
+                "bundle.h5 TOCTOU mismatch: opened HDF5 size differs from hashed file"
+                    .to_string(),
             ));
         }
     }
     let after_open_id = capture_file_identity(&h5_os_file, h5_path)?;
     if after_open_id != hashed_id {
-        return Err(SolverErr::IntegrityError(
+        return Err(IoError::Integrity(
             "bundle.h5 TOCTOU mismatch: file modified during open".to_string(),
         ));
     }
     Ok(h5)
 }
 
+/// Reads `/metadata` core arrays: `inv_velocity_s_per_cm` `[n_reg, g]`, escape XS, and
+/// `ANS-5.1` decay-heat parameters.
 fn load_core_metadata(
     h5: &Hdf5File,
     n_reg: usize,
     g: usize,
-) -> Result<(Vec<f64>, EscapeXsMetadata, DecayHeatMetadata), SolverErr> {
+) -> Result<(Vec<f64>, EscapeXsMetadata, DecayHeatMetadata), IoError> {
     let inv_velocity_s_per_cm =
         h5.read_f64_shaped("/metadata/inv_velocity_s_per_cm", &[n_reg, g])?;
 
     let bell_factor = h5.read_f64_scalar("/metadata/escape_xs/bell_factor")?;
-    let mean_chord_cm = h5.read_f64_shaped("/metadata/escape_xs/mean_chord_cm", &[n_reg])?;
+    let mean_chord_cm =
+        h5.read_f64_shaped("/metadata/escape_xs/mean_chord_cm", &[n_reg])?;
     let dancoff = h5.read_f64_shaped("/metadata/escape_xs/dancoff", &[n_reg, g])?;
-    let sigma_e_cm_inv = h5.read_f64_shaped("/metadata/escape_xs/sigma_e_cm_inv", &[n_reg, g])?;
+    let sigma_e_cm_inv =
+        h5.read_f64_shaped("/metadata/escape_xs/sigma_e_cm_inv", &[n_reg, g])?;
     let escape_xs = EscapeXsMetadata {
         bell_factor,
         mean_chord_cm,
@@ -396,7 +441,7 @@ fn load_core_metadata(
 
     let (alpha_shape, alpha_h) = h5.read_f64_vec("/metadata/decay_heat_ans51/alpha_h")?;
     if alpha_shape.len() != 1 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "/metadata/decay_heat_ans51/alpha_h expected 1D shape, got {alpha_shape:?}"
         )));
     }
@@ -409,19 +454,22 @@ fn load_core_metadata(
     Ok((inv_velocity_s_per_cm, escape_xs, decay_heat))
 }
 
+/// Reads optional decay branching, transmutation isomeric ratios `[kt, g]`, and
+/// neutron-induced/spontaneous fission yields under `prefix`.
 fn load_nuclide_branching(
     h5: &Hdf5File,
     prefix: &str,
     g: usize,
-) -> Result<(DecayBranching, TransmutationBranching, FissionYields), SolverErr> {
+) -> Result<(DecayBranching, TransmutationBranching, FissionYields), IoError> {
     let db_mode_p = format!("{prefix}/decay_branching/mode_id");
     let db_tgt_p = format!("{prefix}/decay_branching/target_zais");
     let db_br_p = format!("{prefix}/decay_branching/branching_ratios");
-    let has_db = h5.exists(&db_mode_p)? || h5.exists(&db_tgt_p)? || h5.exists(&db_br_p)?;
+    let has_db =
+        h5.exists(&db_mode_p)? || h5.exists(&db_tgt_p)? || h5.exists(&db_br_p)?;
     let decay_branching = if has_db {
         let (kd_shape, mode_id) = h5.read_u8_vec(&db_mode_p)?;
         if kd_shape.len() != 1 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(IoError::InvalidInput(format!(
                 "{db_mode_p} expected 1D shape, got {kd_shape:?}"
             )));
         }
@@ -445,7 +493,7 @@ fn load_nuclide_branching(
     let transmutation_branching = if has_tb {
         let (kt_shape, rx_id) = h5.read_u8_vec(&tb_rx_p)?;
         if kt_shape.len() != 1 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(IoError::InvalidInput(format!(
                 "{tb_rx_p} expected 1D shape, got {kt_shape:?}"
             )));
         }
@@ -471,11 +519,12 @@ fn load_nuclide_branching(
         || h5.exists(&fy_ky_p)?
         || h5.exists(&fy_ind_p)?
         || h5.exists(&fy_cum_p)?;
-    let (incident_energies_ev, product_zais, indep_yields, cum_yields) = if has_nf_yields {
+    let (incident_energies_ev, product_zais, indep_yields, cum_yields) = if has_nf_yields
+    {
         let (ne_shape, incident_energies_ev) = h5.read_f64_vec(&fy_ne_p)?;
         let (ky_shape, product_zais) = h5.read_u32_vec(&fy_ky_p)?;
         if ne_shape.len() != 1 || ky_shape.len() != 1 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(IoError::InvalidInput(format!(
                 "{prefix}/fission_yields expected 1D axes, got ne={ne_shape:?}, ky={ky_shape:?}"
             )));
         }
@@ -494,7 +543,7 @@ fn load_nuclide_branching(
     let (sf_product_zais, sf_yields) = if has_sf_yields {
         let (ksf_shape, sf_product_zais) = h5.read_u32_vec(&sf_z_p)?;
         if ksf_shape.len() != 1 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(IoError::InvalidInput(format!(
                 "{sf_z_p} expected 1D shape, got {ksf_shape:?}"
             )));
         }
@@ -515,12 +564,14 @@ fn load_nuclide_branching(
     Ok((decay_branching, transmutation_branching, fission_yields))
 }
 
+/// Reads one nuclide group at `prefix`, converting `kappa_*` from `eV` to `J` and
+/// reversing `f_factors` along `sigma_0` when `manifest.sigma0_was_reversed` is set.
 fn load_nuclide_record_at_prefix(
     h5: &Hdf5File,
     manifest: &Manifest,
     prefix: &str,
     zai_expected: u32,
-) -> Result<NuclideData, SolverErr> {
+) -> Result<NuclideData, IoError> {
     let g = manifest.num_groups;
     let n_rx = manifest.rx_names.len();
     let n_rx_ss = manifest.rx_ss_names.len();
@@ -530,13 +581,16 @@ fn load_nuclide_record_at_prefix(
 
     let zai = h5.read_u32_scalar(&format!("{prefix}/scalars/zai"))?;
     if zai != zai_expected {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "nuclide scalar ZAI {zai} != manifest {zai_expected}"
         )));
     }
-    let atomic_mass_amu = h5.read_f64_scalar(&format!("{prefix}/scalars/atomic_mass_amu"))?;
-    let decay_lambda_s_inv = h5.read_f64_scalar(&format!("{prefix}/scalars/decay_lambda_s_inv"))?;
-    let lambda_sf_s_inv = h5.read_f64_scalar(&format!("{prefix}/scalars/lambda_sf_s_inv"))?;
+    let atomic_mass_amu =
+        h5.read_f64_scalar(&format!("{prefix}/scalars/atomic_mass_amu"))?;
+    let decay_lambda_s_inv =
+        h5.read_f64_scalar(&format!("{prefix}/scalars/decay_lambda_s_inv"))?;
+    let lambda_sf_s_inv =
+        h5.read_f64_scalar(&format!("{prefix}/scalars/lambda_sf_s_inv"))?;
     let kappa_prompt_j =
         h5.read_f64_scalar(&format!("{prefix}/scalars/kappa_prompt_ev"))? * EV_TO_JOULE;
     let kappa_decay_j =
@@ -559,14 +613,17 @@ fn load_nuclide_record_at_prefix(
     let g_u32 = usize_to_u32(g)?;
     let mut scatter_l = Vec::with_capacity(manifest.legendre_order_max + 1);
     for l in 0..=manifest.legendre_order_max {
-        let indptr = h5.read_u32_shaped(&format!("{prefix}/scatter_l{l}/indptr"), &[g + 1])?;
-        let (nnz_shape, indices) = h5.read_u32_vec(&format!("{prefix}/scatter_l{l}/indices"))?;
+        let indptr =
+            h5.read_u32_shaped(&format!("{prefix}/scatter_l{l}/indptr"), &[g + 1])?;
+        let (nnz_shape, indices) =
+            h5.read_u32_vec(&format!("{prefix}/scatter_l{l}/indices"))?;
         if nnz_shape.len() != 1 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(IoError::InvalidInput(format!(
                 "{prefix}/scatter_l{l}/indices expected 1D shape, got {nnz_shape:?}"
             )));
         }
-        let values = h5.read_f64_shaped(&format!("{prefix}/scatter_l{l}/values"), &nnz_shape)?;
+        let values =
+            h5.read_f64_shaped(&format!("{prefix}/scatter_l{l}/values"), &nnz_shape)?;
         scatter_l.push(CsrMatrixF64 {
             n_rows: g_u32,
             n_cols: g_u32,
@@ -576,12 +633,14 @@ fn load_nuclide_record_at_prefix(
         });
     }
 
-    let chi_prompt = h5.read_f64_shaped(&format!("{prefix}/fission_spectra/chi_prompt"), &[g])?;
+    let chi_prompt =
+        h5.read_f64_shaped(&format!("{prefix}/fission_spectra/chi_prompt"), &[g])?;
     let chi_delayed = h5.read_f64_shaped(
         &format!("{prefix}/fission_spectra/chi_delayed"),
         &[i_del, g],
     )?;
-    let nu_prompt = h5.read_f64_shaped(&format!("{prefix}/fission_spectra/nu_prompt"), &[g])?;
+    let nu_prompt =
+        h5.read_f64_shaped(&format!("{prefix}/fission_spectra/nu_prompt"), &[g])?;
     let nu_delayed =
         h5.read_f64_shaped(&format!("{prefix}/fission_spectra/nu_delayed"), &[i_del, g])?;
 
@@ -606,20 +665,22 @@ fn load_nuclide_record_at_prefix(
     })
 }
 
+/// Loads a nuclide from the default `/nuclides/...` group.
 fn load_nuclide_record(
     h5: &Hdf5File,
     manifest: &Manifest,
     zai_expected: u32,
-) -> Result<NuclideData, SolverErr> {
+) -> Result<NuclideData, IoError> {
     let prefix = nuclide_hdf5_prefix(zai_expected)?;
     load_nuclide_record_at_prefix(h5, manifest, &prefix, zai_expected)
 }
 
+/// Loads optional region-specific microscopic nuclide overrides under `/region_nuclides`.
 fn load_region_nuclides(
     h5: &Hdf5File,
     manifest: &Manifest,
     n_reg: usize,
-) -> Result<Option<Vec<Option<Vec<NuclideData>>>>, SolverErr> {
+) -> Result<Option<Vec<Option<Vec<NuclideData>>>>, IoError> {
     if !h5.exists("/region_nuclides")? {
         return Ok(None);
     }
@@ -647,12 +708,14 @@ fn load_region_nuclides(
     Ok(if any { Some(by_reg) } else { None })
 }
 
+/// Loads optional `/macro_tables/{region}/sph_factors` laid out `[r * g + g_idx]`,
+/// defaulting absent regions to `1.0`.
 fn load_sph_factors(
     h5: &Hdf5File,
     manifest: &Manifest,
     n_reg: usize,
     g: usize,
-) -> Result<Option<Vec<f64>>, SolverErr> {
+) -> Result<Option<Vec<f64>>, IoError> {
     let mut sph_buf = vec![1.0_f64; n_reg * g];
     let mut any_sph = false;
     for (r_idx, reg_id) in manifest.region_ids.iter().enumerate() {
@@ -666,10 +729,11 @@ fn load_sph_factors(
     Ok(if any_sph { Some(sph_buf) } else { None })
 }
 
+/// Loads optional `/pin_recon/{region}/form_factors` 1D pin-power form factors.
 fn load_pin_form_factors(
     h5: &Hdf5File,
     manifest: &Manifest,
-) -> Result<Option<Vec<Option<Vec<f64>>>>, SolverErr> {
+) -> Result<Option<Vec<Option<Vec<f64>>>>, IoError> {
     let n_reg = manifest.region_ids.len();
     let mut by_reg = vec![None; n_reg];
     let mut any_pin = false;
@@ -678,7 +742,7 @@ fn load_pin_form_factors(
         if h5.exists(&pin_path)? {
             let (shape, vals) = h5.read_f64_vec(&pin_path)?;
             if shape.len() != 1 || vals.is_empty() {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(IoError::InvalidInput(format!(
                     "{pin_path} expected non-empty 1D array, got {shape:?}"
                 )));
             }
@@ -690,12 +754,18 @@ fn load_pin_form_factors(
 }
 
 /// Loads, cryptographically verifies (`bundle_sha256`), normalizes, and validates a
-/// `NuclearDataBundle` (Schema v1.0 or v1.5) directory (`manifest.json` + `bundle.h5`).
+/// `NuclearDataBundle` (schema `1.0.0`, `1.5.0`, or `2.0.0`) directory (`manifest.json` +
+/// `bundle.h5`).
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if JSON/HDF5 files are malformed or exceed size caps, or
-/// `SolverErr::IntegrityError` if SHA-256 verification or `TOCTOU` file-identity checks fail.
-pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
+/// Returns [`IoError::InvalidInput`] if JSON/HDF5 files are malformed or exceed size caps, or
+/// [`IoError::Integrity`] if SHA-256 verification or `TOCTOU` file-identity checks fail.
+pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, IoError> {
+    let _span = tracing::debug_span!(
+        "load_bundle",
+        dir = %bundle_dir.display()
+    )
+    .entered();
     let manifest_path = bundle_dir.join("manifest.json");
     let h5_path = bundle_dir.join("bundle.h5");
     let (manifest, cov_zais) = load_and_verify_manifest(&manifest_path)?;
@@ -703,7 +773,8 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
 
     let g = manifest.num_groups;
     let n_reg = manifest.region_ids.len();
-    let (inv_velocity_s_per_cm, escape_xs, decay_heat) = load_core_metadata(&h5, n_reg, g)?;
+    let (inv_velocity_s_per_cm, escape_xs, decay_heat) =
+        load_core_metadata(&h5, n_reg, g)?;
 
     let mut nuclides = Vec::with_capacity(manifest.nuclide_zais.len());
     for &zai_expected in &manifest.nuclide_zais {
@@ -729,9 +800,10 @@ pub fn load_bundle(bundle_dir: &Path) -> Result<NuclearDataBundle, SolverErr> {
     if let Some(reg_nucs) = region_nuclides {
         bundle = bundle.with_region_nuclides(reg_nucs)?;
     }
-    bundle.with_covariances(covariances)
+    Ok(bundle.with_covariances(covariances)?)
 }
 
+/// JSON DTO for a single hexagonal subassembly entry in a core map file.
 #[derive(Serialize, Deserialize)]
 struct AssemblyJson {
     index: usize,
@@ -745,6 +817,7 @@ struct AssemblyJson {
     n_pins: usize,
 }
 
+/// JSON DTO for a serialized [`CoreMap`] document.
 #[derive(Serialize, Deserialize)]
 struct CoreMapJson {
     schema_version: String,
@@ -758,13 +831,17 @@ struct CoreMapJson {
 /// Loads and validates a core map JSON file (`data/core_maps/superphenix_919.json`).
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` on file I/O, JSON syntax, or inventory mismatch.
-pub fn load_core_map(path: &Path) -> Result<CoreMap, SolverErr> {
+/// Returns `IoError::InvalidInput` on file I/O, JSON syntax, or inventory mismatch.
+pub fn load_core_map(path: &Path) -> Result<CoreMap, IoError> {
     let bytes = fs::read(path).map_err(|e| {
-        SolverErr::InvalidInput(format!("failed to read core map '{}': {e}", path.display()))
+        IoError::InvalidInput(format!(
+            "failed to read core map '{}': {e}",
+            path.display()
+        ))
     })?;
-    let dto: CoreMapJson = serde_json::from_slice(&bytes)
-        .map_err(|e| SolverErr::InvalidInput(format!("failed to parse core map JSON: {e}")))?;
+    let dto: CoreMapJson = serde_json::from_slice(&bytes).map_err(|e| {
+        IoError::InvalidInput(format!("failed to parse core map JSON: {e}"))
+    })?;
     let mut assemblies = Vec::with_capacity(dto.assemblies.len());
     for a in dto.assemblies {
         assemblies.push(AssemblyEntry {
@@ -795,8 +872,8 @@ pub fn load_core_map(path: &Path) -> Result<CoreMap, SolverErr> {
 /// came from.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if validation or serialization fails.
-pub fn core_map_json_string(map: &CoreMap) -> Result<String, SolverErr> {
+/// Returns `IoError::InvalidInput` if validation or serialization fails.
+pub fn core_map_json_string(map: &CoreMap) -> Result<String, IoError> {
     let _ = map.validate()?;
     let dto = CoreMapJson {
         schema_version: "1.5.0".to_string(),
@@ -820,30 +897,32 @@ pub fn core_map_json_string(map: &CoreMap) -> Result<String, SolverErr> {
             })
             .collect(),
     };
-    let json = serde_json::to_string_pretty(&dto)
-        .map_err(|e| SolverErr::InvalidInput(format!("failed to serialize core map JSON: {e}")))?;
+    let json = serde_json::to_string_pretty(&dto).map_err(|e| {
+        IoError::InvalidInput(format!("failed to serialize core map JSON: {e}"))
+    })?;
     Ok(format!("{json}\n"))
 }
 
 /// Serializes a validated [`CoreMap`] cleanly to JSON.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if validation or file writing fails.
-pub fn write_core_map_json(path: &Path, map: &CoreMap) -> Result<(), SolverErr> {
+/// Returns `IoError::InvalidInput` if validation or file writing fails.
+pub fn write_core_map_json(path: &Path, map: &CoreMap) -> Result<(), IoError> {
     let json = core_map_json_string(map)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| {
-            SolverErr::InvalidInput(format!("failed to create core map parent dir: {e}"))
+            IoError::InvalidInput(format!("failed to create core map parent dir: {e}"))
         })?;
     }
     fs::write(path, json).map_err(|e| {
-        SolverErr::InvalidInput(format!(
+        IoError::InvalidInput(format!(
             "failed to write core map '{}': {e}",
             path.display()
         ))
     })
 }
 
+/// JSON DTO for scorecard provenance metadata.
 #[derive(Serialize)]
 struct ProvenanceJson<'a> {
     git_sha: &'a str,
@@ -857,6 +936,7 @@ struct ProvenanceJson<'a> {
     core_map_sha256: &'a str,
 }
 
+/// JSON DTO for Superphénix startup validation metrics.
 #[derive(Serialize)]
 struct SpxStartupJson {
     n_assemblies: usize,
@@ -887,6 +967,7 @@ struct SpxStartupJson {
     n_groups: usize,
 }
 
+/// JSON DTO for OECD burnup benchmark metrics.
 #[derive(Serialize)]
 struct OecdBurnupJson {
     n_steps: usize,
@@ -900,6 +981,7 @@ struct OecdBurnupJson {
     wall_time_s: f64,
 }
 
+/// JSON DTO for control-rod withdrawal transient metrics.
 #[derive(Serialize)]
 struct CrwTransientJson {
     spx_nri_max_macro_dt_ms: f64,
@@ -913,6 +995,7 @@ struct CrwTransientJson {
     wall_time_s: f64,
 }
 
+/// Top-level JSON DTO serialized by [`write_scorecard_json`].
 #[derive(Serialize)]
 struct ScorecardJson<'a> {
     milestone: &'static str,
@@ -926,11 +1009,14 @@ struct ScorecardJson<'a> {
 /// Serializes the M7a reproducible validation [`BenchmarkScorecard`] to JSON.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if directory creation or writing fails.
-pub fn write_scorecard_json(path: &Path, card: &BenchmarkScorecard) -> Result<(), SolverErr> {
+/// Returns `IoError::InvalidInput` if directory creation or writing fails.
+pub fn write_scorecard_json(
+    path: &Path,
+    card: &BenchmarkScorecard,
+) -> Result<(), IoError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| {
-            SolverErr::InvalidInput(format!("failed to create scorecard parent dir: {e}"))
+            IoError::InvalidInput(format!("failed to create scorecard parent dir: {e}"))
         })?;
     }
     let s = &card.spx_startup;
@@ -1001,10 +1087,11 @@ pub fn write_scorecard_json(path: &Path, card: &BenchmarkScorecard) -> Result<()
         },
         total_wall_time_s: card.total_wall_time_s,
     };
-    let json = serde_json::to_string_pretty(&dto)
-        .map_err(|e| SolverErr::InvalidInput(format!("failed to serialize scorecard JSON: {e}")))?;
+    let json = serde_json::to_string_pretty(&dto).map_err(|e| {
+        IoError::InvalidInput(format!("failed to serialize scorecard JSON: {e}"))
+    })?;
     fs::write(path, format!("{json}\n")).map_err(|e| {
-        SolverErr::InvalidInput(format!(
+        IoError::InvalidInput(format!(
             "failed to write scorecard '{}': {e}",
             path.display()
         ))
@@ -1027,10 +1114,12 @@ pub struct OpenMcCoreStatepoint {
     pub bin_stds: Vec<f64>,
 }
 
+/// Reads score-0 bin means and sample standard deviations from `/tallies/tally {id}`
+/// (returns `(0, [], [])` if absent).
 fn extract_openmc_tally_bins(
     h5: &Hdf5File,
     tally_id: u32,
-) -> Result<(u64, Vec<f64>, Vec<f64>), SolverErr> {
+) -> Result<(u64, Vec<f64>, Vec<f64>), IoError> {
     let prefix = format!("/tallies/tally {tally_id}");
     let results_path = format!("{prefix}/results");
     let nreal_path = format!("{prefix}/n_realizations");
@@ -1039,17 +1128,17 @@ fn extract_openmc_tally_bins(
     }
     let n_real_i = h5.read_i64_scalar(&nreal_path)?;
     if n_real_i <= 0 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "OpenMC tally {tally_id} has non-positive n_realizations ({n_real_i})"
         )));
     }
     let n_real_u = u64::try_from(n_real_i).map_err(|_| {
-        SolverErr::InvalidInput(format!("OpenMC n_realizations overflow ({n_real_i})"))
+        IoError::InvalidInput(format!("OpenMC n_realizations overflow ({n_real_i})"))
     })?;
     let n_real_f = atome_kernel::cast::u64_to_f64(n_real_u);
     let (shape, raw) = h5.read_f64_vec(&results_path)?;
     if shape.len() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] != 2 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "OpenMC tally {tally_id} results shape {shape:?} must be [n_bins > 0, n_scores > 0, 2]"
         )));
     }
@@ -1057,11 +1146,13 @@ fn extract_openmc_tally_bins(
     let mut means = Vec::with_capacity(n_bins);
     let mut stds = Vec::with_capacity(n_bins);
     for b in 0..n_bins {
+        // OpenMC stores `[n_bins, n_scores, 2]` with `(sum, sum_sq)` in the last axis.
         let base = b * n_scores * 2;
         let sum = raw[base];
         let sum_sq = raw[base + 1];
         let mean = sum / n_real_f;
         let std = if n_real_u > 1 {
+            // Clamp negative variance from catastrophic cancellation on constant scores.
             let var = ((sum_sq / n_real_f) - mean.powi(2)).max(0.0)
                 / atome_kernel::cast::u64_to_f64(n_real_u - 1);
             var.sqrt()
@@ -1108,17 +1199,23 @@ impl OpenMcTally {
 /// `k_combined`. Returns `Ok(None)` for the tally when the statepoint does not contain it.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if the file cannot be opened, `/k_combined` is invalid, or
+/// Returns [`IoError::InvalidInput`] if the file cannot be opened, `/k_combined` is invalid, or
 /// the tally datasets have malformed shapes or non-positive realizations.
 pub fn load_openmc_tally(
     path: &Path,
     tally_id: u32,
-) -> Result<(f64, f64, Option<OpenMcTally>), SolverErr> {
+) -> Result<(f64, f64, Option<OpenMcTally>), IoError> {
+    let _span = tracing::debug_span!(
+        "load_openmc_tally",
+        path = %path.display(),
+        tally_id
+    )
+    .entered();
     let h5 = Hdf5File::open_readonly(path)?;
     let k_pair = h5.read_f64_shaped("/k_combined", &[2])?;
     let (k_combined, k_std) = (k_pair[0], k_pair[1]);
     if !k_combined.is_finite() || k_combined <= 0.0 || !k_std.is_finite() || k_std < 0.0 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "invalid OpenMC /k_combined values ({k_combined}, {k_std}) in '{}'",
             path.display()
         )));
@@ -1134,14 +1231,14 @@ pub fn load_openmc_tally(
         .ok()
         .filter(|&n| n > 0)
         .ok_or_else(|| {
-            SolverErr::InvalidInput(format!(
+            IoError::InvalidInput(format!(
                 "OpenMC tally {tally_id} has non-positive n_realizations ({n_real_i})"
             ))
         })?;
     let n_real_f = atome_kernel::cast::u64_to_f64(n_real_u);
     let (shape, raw) = h5.read_f64_vec(&results_path)?;
     if shape.len() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] != 2 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "OpenMC tally {tally_id} results shape {shape:?} must be [n_bins > 0, n_scores > 0, 2]"
         )));
     }
@@ -1177,17 +1274,23 @@ pub fn load_openmc_tally(
 /// score-0 bin means and 1-sigma uncertainties).
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if the file cannot be opened, `/k_combined` is missing
+/// Returns [`IoError::InvalidInput`] if the file cannot be opened, `/k_combined` is missing
 /// or invalid, or present tally datasets have malformed shapes or non-positive realizations.
 pub fn load_openmc_core_statepoint(
     path: &Path,
     tally_id: u32,
-) -> Result<OpenMcCoreStatepoint, SolverErr> {
+) -> Result<OpenMcCoreStatepoint, IoError> {
+    let _span = tracing::debug_span!(
+        "load_openmc_core_statepoint",
+        path = %path.display(),
+        tally_id
+    )
+    .entered();
     let h5 = Hdf5File::open_readonly(path)?;
     let k_pair = h5.read_f64_shaped("/k_combined", &[2])?;
     let (k_combined, k_std) = (k_pair[0], k_pair[1]);
     if !k_combined.is_finite() || k_combined <= 0.0 || !k_std.is_finite() || k_std < 0.0 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(IoError::InvalidInput(format!(
             "invalid OpenMC /k_combined values ({k_combined}, {k_std}) in '{}'",
             path.display()
         )));
@@ -1201,6 +1304,10 @@ pub fn load_openmc_core_statepoint(
         bin_stds,
     })
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -1240,19 +1347,21 @@ mod tests {
         std::fs::write(dir.join("manifest.json"), &big).unwrap();
         std::fs::write(dir.join("bundle.h5"), b"").unwrap();
         let err = load_bundle(&dir).unwrap_err();
-        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+        assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn normalize_manifest_reverses_descending_sigma0_and_rejects_non_monotonic() {
-        let m = normalize_manifest(sample_manifest_json(vec![1.0e4, 1.0e2, 1.0])).unwrap();
+        let m =
+            normalize_manifest(sample_manifest_json(vec![1.0e4, 1.0e2, 1.0])).unwrap();
         assert!(m.sigma0_was_reversed);
         assert_eq!(m.sigma0_grid_b_asc, vec![1.0, 1.0e2, 1.0e4]);
         assert!(m.ln_sigma0_grid_asc.windows(2).all(|w| w[0] < w[1]));
 
-        let err = normalize_manifest(sample_manifest_json(vec![1.0, 1.0e4, 1.0e2])).unwrap_err();
-        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+        let err = normalize_manifest(sample_manifest_json(vec![1.0, 1.0e4, 1.0e2]))
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
     }
 
     #[test]
@@ -1279,7 +1388,7 @@ mod tests {
         let mut raw = sample_manifest_json(vec![1.0, 100.0]);
         raw.region_ids = vec!["bad/region".to_string()];
         let err = normalize_manifest(raw).unwrap_err();
-        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+        assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
     }
 
     #[test]
@@ -1288,7 +1397,7 @@ mod tests {
             let mut raw = sample_manifest_json(vec![1.0, 100.0]);
             raw.legendre_order_max = bad;
             let err = normalize_manifest(raw).unwrap_err();
-            assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+            assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
         }
     }
 
@@ -1349,7 +1458,7 @@ mod tests {
 
         let absent_tally = load_openmc_core_statepoint(&path, 9).unwrap();
         assert_eq!(absent_tally.n_realizations, 0);
-        assert!(absent_tally.bin_means.is_empty());
+        assert_eq!(absent_tally.bin_means, [0.0_f64; 0]);
 
         // Multi-score reader: every (bin, score) mean and std, absent tally -> None.
         let (k, k_std, t) = load_openmc_tally(&path, 1).unwrap();
@@ -1368,6 +1477,6 @@ mod tests {
     fn openmc_statepoint_reader_rejects_missing_file() {
         let missing = std::env::temp_dir().join("atome_io_nonexistent_sp_99999.h5");
         let err = load_openmc_core_statepoint(&missing, 1).unwrap_err();
-        assert!(matches!(err, SolverErr::InvalidInput(_)), "got {err:?}");
+        assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
     }
 }

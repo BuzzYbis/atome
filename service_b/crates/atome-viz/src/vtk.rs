@@ -1,4 +1,10 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust VTK XML `UnstructuredGrid` (`.vtu`) and `ParaView` Collection (`.pvd`) writer.
+//!
+//! Validates mesh topology, cell vertex arities, `Int32` VTK index limits, coordinate/field
+//! finiteness, and XML 1.0 character legality before writing. Large ASCII arrays are formatted
+//! in parallel line-aligned `rayon` chunks and emitted in order for byte-identical determinism.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -10,8 +16,12 @@ use rayon::prelude::*;
 
 use crate::{VizError, cast};
 
+// - constants section                                                                - //
+
 /// Output lines formatted per parallel task when writing large ASCII data arrays.
 const VTU_LINES_PER_TASK: usize = 2_048;
+
+// - functions section                                                                - //
 
 /// Writes `items` as ASCII lines of `per_line` items each, formatted by `fmt_line` in parallel
 /// tasks of whole lines and written in order, so the bytes match a sequential loop exactly.
@@ -23,6 +33,8 @@ fn write_lines_par<T: Sync, W: Write>(
     fmt_line: impl Fn(&mut String, &[T]) + Sync,
 ) -> std::io::Result<()> {
     let per_line = per_line.max(1);
+    // Align chunk boundaries to whole lines and collect in index order so parallel formatting
+    // produces the exact same byte stream as sequential writes.
     let bufs: Vec<String> = items
         .par_chunks(per_line * VTU_LINES_PER_TASK)
         .map(|task| {
@@ -38,6 +50,8 @@ fn write_lines_par<T: Sync, W: Write>(
     }
     Ok(())
 }
+
+// - enumerations section                                                             - //
 
 /// Standard VTK unstructured cell type codes supported by Atome meshes.
 #[repr(u8)]
@@ -60,6 +74,7 @@ pub enum VtkCellType {
 }
 
 impl VtkCellType {
+    // functions
     /// Returns the VTK integer type code for this cell variant.
     #[must_use]
     pub const fn vtk_code(self) -> u8 {
@@ -114,10 +129,12 @@ pub struct CellFieldView<'a> {
     pub values: &'a [f64],
 }
 
+/// Returns `true` if `ch` is permitted by the XML 1.0 `Char` production.
 fn is_legal_xml_char(ch: char) -> bool {
     matches!(ch, '\t' | '\n' | '\r' | '\u{0020}'..='\u{007E}' | '\u{0080}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
 }
 
+/// Drops illegal XML 1.0 control characters and escapes XML markup entities.
 fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -136,6 +153,8 @@ fn xml_escape(raw: &str) -> String {
     out
 }
 
+/// Validates VTK `Int32` limits, finite coordinates, monotonic offsets, cell arity,
+/// connectivity bounds, and unique XML-legal finite cell fields before touching disk.
 fn validate_vtu_inputs(
     mesh: &UnstructuredMeshView<'_>,
     fields: &[CellFieldView<'_>],
@@ -320,6 +339,7 @@ pub fn write_vtu(
         w,
         "        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">"
     )?;
+    // Cell type codes are compact UInt8 integers, so sequential formatting avoids rayon overhead.
     for chunk in mesh.cell_types.chunks(16) {
         write!(w, "         ")?;
         for ty in chunk {
@@ -425,6 +445,7 @@ impl PvdSeriesWriter {
         self.out_dir.join(format!("{}.pvd", self.series_name))
     }
 
+    /// Rewrites `{series_name}.pvd` with all recorded steps so partial runs remain readable.
     fn write_pvd_manifest(&self) -> Result<(), VizError> {
         let mut w = BufWriter::new(File::create(self.pvd_path())?);
         writeln!(w, "<?xml version=\"1.0\"?>")?;
@@ -446,6 +467,10 @@ impl PvdSeriesWriter {
         Ok(())
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -504,7 +529,10 @@ mod tests {
         assert!(vtu0.contains("Name=\"t_na_k\"") && vtu0.contains("13"));
         assert!(vtu1.contains("6.500000000000e2") || vtu1.contains("6.500000000000e+02"));
         assert!(pvd.contains("<Collection>"));
-        assert!(pvd.contains("file=\"step_0000.vtu\"") && pvd.contains("file=\"step_0001.vtu\""));
+        assert!(
+            pvd.contains("file=\"step_0000.vtu\"")
+                && pvd.contains("file=\"step_0001.vtu\"")
+        );
         assert!(
             pvd.contains("timestep=\"5.000000000000e-1\"")
                 || pvd.contains("timestep=\"5.000000000000e-01\"")

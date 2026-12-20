@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified stall-aware stopping rules (`C32`, Milestone 8b Pass 16).
 //!
 //! Two hot-path iterations decide from their last update whether to go on, and both used to stall
@@ -17,6 +19,8 @@
 //!    and non-negative (`check_picard_round_off_floor`).
 
 use creusot_std::prelude::*;
+
+// - functions section                                                                - //
 
 /// Cycle of the CMFD progress record after cycle `cycle`: `cycle` when the record was renewed (a
 /// new best fission-source change, or a failed check at a new lowest residual), else unchanged.
@@ -63,6 +67,8 @@ pub fn failed_check_restarts(res: f64, best_check_res: f64) -> bool {
     res < best_check_res
 }
 
+// - constants section                                                                - //
+
 /// Round-off floor of a converged pin Picard update, in units of `EPS * t_max` per radial shell.
 ///
 /// The TDMA reproduces a converged profile only to a few ulps per shell of its hottest shell: at
@@ -73,11 +79,16 @@ pub fn failed_check_restarts(res: f64, best_check_res: f64) -> bool {
 #[cfg(not(creusot))]
 pub const PICARD_FLOOR_ULPS_PER_SHELL: f64 = 8.0;
 
+// - functions section                                                                - //
+
 /// Round-off floor of the updates of an `n_shells` pin TDMA whose hottest shell is at `t_max`.
 #[cfg(not(creusot))]
 #[must_use]
 pub fn picard_round_off_floor(n_shells: usize, t_max: f64) -> f64 {
-    PICARD_FLOOR_ULPS_PER_SHELL * crate::cast::usize_to_f64(n_shells) * f64::EPSILON * t_max
+    PICARD_FLOOR_ULPS_PER_SHELL
+        * crate::cast::usize_to_f64(n_shells)
+        * f64::EPSILON
+        * t_max
 }
 
 /// Whether a Picard iteration stops after an update of size `max_diff` (the previous one was
@@ -96,7 +107,13 @@ pub fn picard_stop_below(max_diff: f64, prev_diff: f64, tol: f64, floor: f64) ->
 /// `t_max` ([`picard_round_off_floor`]).
 #[cfg(not(creusot))]
 #[must_use]
-pub fn picard_stop(max_diff: f64, prev_diff: f64, tol: f64, n_shells: usize, t_max: f64) -> bool {
+pub fn picard_stop(
+    max_diff: f64,
+    prev_diff: f64,
+    tol: f64,
+    n_shells: usize,
+    t_max: f64,
+) -> bool {
     picard_stop_below(
         max_diff,
         prev_diff,
@@ -104,6 +121,10 @@ pub fn picard_stop(max_diff: f64, prev_diff: f64, tol: f64, n_shells: usize, t_m
         picard_round_off_floor(n_shells, t_max),
     )
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {

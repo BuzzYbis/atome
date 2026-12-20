@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified 120° rotational symmetry of the hexagonal lattice (Milestone 7a, `C23`).
 //!
 //! Hexagons carry axial coordinates `(q, r)` (cube coordinates `(q, r, -q - r)`), the hexagonal
@@ -18,10 +20,14 @@
 
 use creusot_std::prelude::*;
 
+// - constants section                                                                - //
+
 /// Largest supported axial coordinate magnitude (`|q|, |r| <= HEX_COORD_MAX`): every
 /// intermediate (`-q - r`, `|q + r|`, sector indices up to ring `HEX_COORD_MAX`) stays inside
 /// `i32`, and every patch up to `C17`'s `HEX_MAX_RING` lies in the domain.
 pub const HEX_COORD_MAX: i32 = 37_836;
+
+// - functions section                                                                - //
 
 /// `|x|` on mathematical integers.
 #[logic(open)]
@@ -300,6 +306,10 @@ pub fn hex_sector120_index(q: i32, r: i32) -> Option<i32> {
     }
     Some(k * (k - 1) + 1 + (k - 1 - q))
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {

@@ -63,8 +63,8 @@ type mesh =
 
 let n_dir = 8
 
-(* Axial-coordinate steps of the radial directions: axis 0 (1, 0), axis 1 (0, 1),
-   axis 2 (1, -1), each followed by its opposite. *)
+(* Axial-coordinate steps of the radial directions: axis 0 (1, 0), axis 1 (0, 1), axis 2
+   (1, -1), each followed by its opposite. *)
 let radial_step = function
   | 0 -> 1, 0
   | 1 -> -1, 0
@@ -179,9 +179,15 @@ let[@inline] opp_dir = function
 ;;
 
 (* Face couplings of one group: [coef.(i * 8 + d)] = [A / (h_i / D_i + h_j / D_j)], or
-   [A / (h_i / D_i + 2)] on a vacuum face (Marshak [J = phi / 2]); [diag.(i)] = [V_i
-   rem_i + sum_d coef]. *)
-let fill_couplings m ~node_region ~(d_of : int -> float) ~(rem_of : int -> float) coef diag
+   [A / (h_i / D_i + 2)] on a vacuum face (Marshak [J = phi / 2]); [diag.(i)] =
+   [V_i rem_i + sum_d coef]. *)
+let fill_couplings
+  m
+  ~node_region
+  ~(d_of : int -> float)
+  ~(rem_of : int -> float)
+  coef
+  diag
   =
   for i = 0 to m.n - 1 do
     let di = d_of node_region.(i) in
@@ -370,8 +376,7 @@ let make_state m ng =
   ; rhs = Array.make m.n 0.0
   ; coef = Array.make (m.n * n_dir) 0.0
   ; diag = Array.make m.n 0.0
-  ; work =
-      Array.make m.n 0.0, Array.make m.n 0.0, Array.make m.n 0.0, Array.make m.n 0.0
+  ; work = Array.make m.n 0.0, Array.make m.n 0.0, Array.make m.n 0.0, Array.make m.n 0.0
   }
 ;;
 
@@ -652,8 +657,8 @@ let solve
       | _ -> false
     in
     (* 1. Broad-group solve: converged spatial shape and k in 12 blocks of the fine
-       groups. Always run so a warm-started perturbed branch gets the new branch's k and
-       global spatial tilt in <1 s instead of converging them at 1968G. *)
+          groups. Always run so a warm-started perturbed branch gets the new branch's k
+          and global spatial tilt in <1 s instead of converging them at 1968G. *)
     let nb = Int.min 12 ng in
     let block f = Int.min (nb - 1) (f * nb / ng) in
     let bp = broad_problem pr ~w:init ~nb in

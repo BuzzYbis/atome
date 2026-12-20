@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use atome_data::{AssemblyZone, CoreMap, SolverErr, reconstruct_core_pin_powers};
+use atome_data::{AssemblyZone, CoreMap, reconstruct_core_pin_powers};
 use atome_io::load_bundle;
 use atome_kernel::csr::csr_row_range;
 use atome_neutronics::{BondarenkoXsProvider, two_group_kinf};
@@ -177,13 +177,14 @@ fn verify_2g_bundle_and_integrity() {
             let sf_inf = nuc.sigma_inf[idx_f * 2 + g];
             let snp_inf = nuc.sigma_inf[idx_np * 2 + g];
             let sna_inf = nuc.sigma_inf[idx_na * 2 + g];
-            let other_abs =
-                (nuc.sigma_inf[idx_a * 2 + g] - (sc_inf + sf_inf + snp_inf + sna_inf)).max(0.0);
+            let other_abs = (nuc.sigma_inf[idx_a * 2 + g]
+                - (sc_inf + sf_inf + snp_inf + sna_inf))
+                .max(0.0);
             let sf = ff * sf_inf;
             sa_raw[g] += nk * (fc * sc_inf + sf + snp_inf + sna_inf + other_abs);
             let i_del = m2.delayed_group_count;
-            let nu_tot =
-                nuc.nu_prompt[g] + (0..i_del).map(|d| nuc.nu_delayed[d * 2 + g]).sum::<f64>();
+            let nu_tot = nuc.nu_prompt[g]
+                + (0..i_del).map(|d| nuc.nu_delayed[d * 2 + g]).sum::<f64>();
             nsf_raw[g] += nk * nu_tot * sf;
             sn2n_raw[g] += nk * nuc.sigma_inf[idx_n2n * 2 + g];
             sn3n_raw[g] += nk * idx_n3n.map_or(0.0, |i| nuc.sigma_inf[i * 2 + g]);
@@ -201,7 +202,7 @@ fn verify_2g_bundle_and_integrity() {
     let k_formula = nsf_raw[0] / rem1 + (s12_raw / rem1) * (nsf_raw[1] / rem2);
     assert!((kinf - k_formula).abs() < 1e-12);
 
-    // Flip 1 byte in bundle.h5 -> must fail with SolverErr::IntegrityError
+    // Flip 1 byte in bundle.h5 -> must fail with IoError::Integrity
     let h5_path_2g = dir_2g.join("bundle.h5");
     let mut bytes = fs::read(&h5_path_2g).expect("read bundle.h5");
     let mid = bytes.len() / 2;
@@ -209,8 +210,8 @@ fn verify_2g_bundle_and_integrity() {
     fs::write(&h5_path_2g, &bytes).expect("write corrupted bundle.h5");
     let corrupt_err = load_bundle(&dir_2g).expect_err("corrupted bundle.h5 must fail");
     assert!(
-        matches!(corrupt_err, SolverErr::IntegrityError(_)),
-        "expected IntegrityError, got {corrupt_err:?}"
+        matches!(corrupt_err, atome_io::IoError::Integrity(_)),
+        "expected IoError::Integrity, got {corrupt_err:?}"
     );
     let _ = fs::remove_dir_all(&dir_2g);
 }

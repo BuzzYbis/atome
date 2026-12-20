@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-Python G4 (>80 GiB VRAM) flagship M8c steady-state BEPU runner.
+# G4 (>80 GiB VRAM) flagship steady-state BEPU runner.
 set -euo pipefail
 
 usage() {
@@ -11,7 +11,7 @@ Options:
   --regime <a|b|both>  Flagship regime (default: a)
   --precision <tier>   fast | standard | fine | ultra | extreme (default: ultra)
   --tol <tier>         Optional M10 k-precision tier: precision (k<=1e-7) | basic (k<=1e-5)
-  --replicas <N>       Wilks ensemble replica count (default: 59)
+  --replicas <N>       Wilks ensemble replica count (default: 93, two-sided 95/95 Wilks SRS)
   --lanes <B>          Batched GPU/CPU lane count (default: regime default 32 or 59)
   --bundle <dir>       Optional Schema 1.5/2.0 NuclearDataBundle directory
   --out-dir <dir>      Output directory (default: export/colab_g4_hero)
@@ -26,7 +26,7 @@ EOF
 REGIME="a"
 PRECISION="ultra"
 TOL_TIER="${TOL:-}"
-REPLICAS="59"
+REPLICAS="93"
 LANES=""
 BUNDLE_DIR=""
 OUT_DIR=""
@@ -104,7 +104,7 @@ if [[ -z "${ATOME_BIN}" ]]; then
 fi
 
 if [[ -z "${ATOME_BIN}" ]]; then
-  echo "[m8c-g4-hero] building atome-cli (${BACKEND})..."
+  echo "[bepu-hero] building atome-cli (${BACKEND})..."
   if [[ "${BACKEND}" == "gpu" ]]; then
     run_cmd make -C "${ROOT_DIR}" release-cuda
   else
@@ -128,7 +128,7 @@ fi
 [[ "${PARITY}" -eq 0 ]] && EXTRA_ARGS+=(--no-parity)
 
 run_cmd mkdir -p "${OUT_DIR}"
-run_cmd "${ATOME_BIN}" m8c-g4-hero "${OUT_DIR}" "${EXTRA_ARGS[@]}"
+run_cmd "${ATOME_BIN}" bepu-hero "${OUT_DIR}" "${EXTRA_ARGS[@]}"
 
 TAR_OUT="${ROOT_DIR}/export/atome_g4_hero_${REGIME}.tar.gz"
 OUT_PARENT="$(dirname "${OUT_DIR}")"
@@ -145,8 +145,8 @@ else
     cp "${TAR_OUT}" "/content/$(basename "${TAR_OUT}")"
   fi
   if [[ -f "${OUT_DIR}/g4_hero_report.txt" ]]; then
-    echo "[m8c-g4-hero] COMPLETE:"
+    echo "[bepu-hero] COMPLETE:"
     cat "${OUT_DIR}/g4_hero_report.txt"
   fi
-  echo "[m8c-g4-hero] TAR READY: ${TAR_OUT}"
+  echo "[bepu-hero] TAR READY: ${TAR_OUT}"
 fi

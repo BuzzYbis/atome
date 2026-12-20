@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Feature-isolated compute backend abstraction (`ComputeBackend::Cpu` vs. `--features cuda`)
 //! unifying SP3 within-group solves, `1G`/`2G` `odCMFD` sweeps, pin reconstruction, CRAM-16 batch
 //! checks, and 18-column `run_meta.csv` GPU telemetry across Milestones M0–M8b.
@@ -15,10 +17,10 @@ use atome_mesh::{GeometryEngine, RzMesh};
 use atome_neutronics::EigenSolverKind;
 use atome_neutronics::{
     Block2x2Precond, CmfdConfig, CmfdEigenSolution, EigenConfig, EigenSolution,
-    FvmNeutronicsSolver, MultiGroupOperator, NeutronicsOperator, NodalEigenSolution, PrecondKind,
-    SpatialPartition, TransportMode, TrigonalNemSolver, solve_adjoint_cmfd,
-    solve_adjoint_cmfd_partitioned, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_partitioned,
-    solve_sp3_pcg_precond,
+    FvmNeutronicsSolver, MultiGroupOperator, NeutronicsOperator, NodalEigenSolution,
+    PrecondKind, SpatialPartition, TransportMode, TrigonalNemSolver, solve_adjoint_cmfd,
+    solve_adjoint_cmfd_partitioned, solve_eigenvalue_cmfd,
+    solve_eigenvalue_cmfd_partitioned, solve_sp3_pcg_precond,
 };
 use atome_viz::telemetry::write_run_metadata_csv;
 
@@ -32,6 +34,7 @@ use atome_cuda::{
     gpu_wielandt_enabled, uniform_positive_flux_seed,
 };
 
+// - constants section                                                                - //
 /// Minimum 3D problem unknown count required to dispatch an eigensolve onto the GPU instead of fast
 /// in-L2 CPU solvers (keeps `< 65k` `DoF` 3D sweeps like `m7b` cusping on CPU `IC(0)`).
 const GPU_MIN_TOTAL_DOF: usize = 65_536;
@@ -45,6 +48,7 @@ use atome_depletion::{CramConfig, CramForm, CramOrder, cram_expm_vec};
 #[cfg(feature = "cuda")]
 use atome_kernel::cast::usize_to_u32;
 
+// - structures section                                                               - //
 /// Active CUDA runtime, compiled NVRTC kernel bundle, and per-stage / suite telemetry state.
 #[cfg(feature = "cuda")]
 pub(crate) struct CudaBackendCtx {
@@ -63,8 +67,11 @@ pub(crate) struct CudaBackendCtx {
 
 #[cfg(feature = "cuda")]
 impl CudaBackendCtx {
+    // constructors
+    /// Initializes the CUDA runtime, compiles/loads NVRTC kernels using `ptx_cache_dir`, and baselines VRAM.
     pub(crate) fn init(ordinal: usize, ptx_cache_dir: &Path) -> Result<Self, String> {
-        let rt = CudaRuntime::try_init(ordinal).map_err(|e| format!("CUDA init: {e:?}"))?;
+        let rt =
+            CudaRuntime::try_init(ordinal).map_err(|e| format!("CUDA init: {e:?}"))?;
         let cache = PtxDiskCache::new(ptx_cache_dir);
         let lib = GpuKernelLibrary::compile_and_load(&rt, &cache)
             .map_err(|e| format!("NVRTC kernel compile/load: {e:?}"))?;
@@ -85,6 +92,8 @@ impl CudaBackendCtx {
         Ok(ctx)
     }
 
+    // functions
+    /// Queries `mem_get_info` and updates stage and suite peak VRAM high-water marks `[bytes]`.
     fn sample_vram(&mut self) {
         if let Ok((free, total)) = self.rt.context().mem_get_info() {
             let used = total.saturating_sub(free);
@@ -97,15 +106,18 @@ impl CudaBackendCtx {
         }
     }
 
+    /// Accumulates host-device `PCIe` transfer traffic `[bytes]` and refreshes peak VRAM.
     pub(crate) fn record_bytes(&mut self, bytes: usize) {
         self.stage_bytes = self.stage_bytes.saturating_add(bytes);
         self.suite_total_bytes = self.suite_total_bytes.saturating_add(bytes);
         self.sample_vram();
     }
 
+    /// Accumulates effective device memory traffic `[bytes]` and kernel execution duration `[ns]`.
     pub(crate) fn record_kernel_traffic(&mut self, device_bytes: usize, kernel_ns: u64) {
         if device_bytes > 0 && kernel_ns > 0 {
-            self.stage_device_bytes = self.stage_device_bytes.saturating_add(device_bytes);
+            self.stage_device_bytes =
+                self.stage_device_bytes.saturating_add(device_bytes);
             self.stage_device_ns = self.stage_device_ns.saturating_add(kernel_ns);
         }
     }
@@ -117,6 +129,7 @@ impl CudaBackendCtx {
         self.suite_peak_vram_bytes = self.suite_peak_vram_bytes.max(used);
     }
 
+    /// Clears cached `SP3` device state, resets per-stage counters, and captures baseline GPU power `[W]`.
     pub(crate) fn reset_stage(&mut self) {
         self.sp3_cache.clear();
         self.stage_bytes = 0;
@@ -124,12 +137,14 @@ impl CudaBackendCtx {
         self.stage_device_ns = 0;
         self.stage_peak_vram_bytes = 0;
         self.stage_start = Instant::now();
-        let (_, p0) =
-            atome_cuda::telemetry::query_nvidia_smi_driver_and_power(self.rt.info.ordinal);
+        let (_, p0) = atome_cuda::telemetry::query_nvidia_smi_driver_and_power(
+            self.rt.info.ordinal,
+        );
         self.stage_power_start_w = p0;
         self.sample_vram();
     }
 
+    /// Returns `(nvrtc_init_s, ptx_cache_hits, ptx_cache_misses)`.
     pub(crate) fn nvrtc_telemetry(&self) -> (f64, usize, usize) {
         (
             self.lib.nvrtc_init_s,
@@ -138,6 +153,7 @@ impl CudaBackendCtx {
         )
     }
 
+    /// Closes the current stage using elapsed wall time since `reset_stage` and recorded `PCIe` bytes.
     pub(crate) fn finish_stage_sample(
         &mut self,
         dk_pcm: Option<f64>,
@@ -148,6 +164,7 @@ impl CudaBackendCtx {
         self.finish_stage_sample_with_window(dt_s, bytes, dk_pcm, pin_rel)
     }
 
+    /// Finalizes a `GpuTelemetrySample` over an explicit time window `[s]` and transfer volume `[bytes]`.
     pub(crate) fn finish_stage_sample_with_window(
         &mut self,
         window_s: f64,
@@ -157,8 +174,9 @@ impl CudaBackendCtx {
     ) -> GpuTelemetrySample {
         self.sample_vram();
         let dt_s = window_s.max(1.0e-6);
-        let (drv_end, p_end) =
-            atome_cuda::telemetry::query_nvidia_smi_driver_and_power(self.rt.info.ordinal);
+        let (drv_end, p_end) = atome_cuda::telemetry::query_nvidia_smi_driver_and_power(
+            self.rt.info.ordinal,
+        );
         let energy_joules = match (self.stage_power_start_w, p_end) {
             (Some(a), Some(b)) => Some(f64::midpoint(a, b) * dt_s),
             (Some(a), None) | (None, Some(a)) => Some(a * dt_s),
@@ -174,9 +192,11 @@ impl CudaBackendCtx {
             });
         GpuTelemetrySample {
             gpu_model: self.rt.info.name.clone(),
-            compute_backend: "CUDA (cudarc + cached BSR + f32 PCG + odCMFD + NVRTC)".to_owned(),
+            compute_backend: "CUDA (cudarc + cached BSR + f32 PCG + odCMFD + NVRTC)"
+                .to_owned(),
             gpu_arch: self.rt.info.arch.sm_tag(),
-            driver_version: drv_end.unwrap_or_else(|| self.rt.info.driver_version.clone()),
+            driver_version: drv_end
+                .unwrap_or_else(|| self.rt.info.driver_version.clone()),
             cuda_version: self.rt.info.cuda_version.clone(),
             ecc_enabled: self.rt.info.ecc_enabled,
             peak_vram_mib,
@@ -190,12 +210,14 @@ impl CudaBackendCtx {
     }
 }
 
+// - statics section                                                                  - //
 /// Counters of the GPU CMFD eigensolves since the last [`take_gpu_eigen_stats`]: solves, resident
 /// solves, CMFD cycles, fine sweeps, device coarse breakdowns, then wall, setup, restriction,
 /// sweep and coarse times `[ns]` (the last four from the resident path's stage timers), then the
 /// stalled solves finished by the device Wielandt solve and their time `[ns]`.
 static GPU_EIGEN_COUNTERS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
+// - structures section                                                               - //
 /// GPU CMFD eigensolve counters taken by [`take_gpu_eigen_stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct GpuEigenStats {
@@ -226,6 +248,7 @@ pub(crate) struct GpuEigenStats {
 }
 
 impl GpuEigenStats {
+    // functions
     /// Wall time not covered by the resident stage timers (host tables, driver, fission, deltas).
     #[must_use]
     pub(crate) fn other_s(&self) -> f64 {
@@ -239,6 +262,7 @@ impl GpuEigenStats {
     }
 }
 
+// - functions section                                                                - //
 /// Takes (and resets) the GPU CMFD eigensolve counters accumulated by the CUDA backend.
 pub(crate) fn take_gpu_eigen_stats() -> GpuEigenStats {
     let take = |i: usize| GPU_EIGEN_COUNTERS[i].swap(0, Ordering::Relaxed);
@@ -261,7 +285,11 @@ pub(crate) fn take_gpu_eigen_stats() -> GpuEigenStats {
 
 /// Adds one GPU CMFD eigensolve to [`GPU_EIGEN_COUNTERS`].
 #[cfg(feature = "cuda")]
-fn record_gpu_eigen(sol: &CmfdEigenSolution, wall: Duration, resident: Option<ResidentGpuStats>) {
+fn record_gpu_eigen(
+    sol: &CmfdEigenSolution,
+    wall: Duration,
+    resident: Option<ResidentGpuStats>,
+) {
     let add = |i: usize, v: u64| {
         GPU_EIGEN_COUNTERS[i].fetch_add(v, Ordering::Relaxed);
     };
@@ -295,6 +323,7 @@ fn warn_nem_coarse_fallbacks(failed: usize, solves: usize) {
     );
 }
 
+// - enumerations section                                                             - //
 /// Execution backend selector shared by all M0–M8b CLI drivers.
 #[cfg_attr(
     feature = "cuda",
@@ -316,6 +345,7 @@ pub(crate) enum ComputeBackend {
     reason = "CUDA builds mutate self.rt/telemetry under --features cuda while CPU builds ignore self"
 )]
 impl ComputeBackend {
+    // functions
     /// Returns `true` when executing on the CUDA backend.
     #[must_use]
     pub(crate) const fn is_cuda(&self) -> bool {
@@ -376,7 +406,9 @@ impl ComputeBackend {
             reason = "queried by report-assets-gpu under --features cuda"
         )
     )]
-    pub(crate) fn snapshot_stage_metrics(&mut self) -> (Option<f64>, Option<f64>, Option<f64>) {
+    pub(crate) fn snapshot_stage_metrics(
+        &mut self,
+    ) -> (Option<f64>, Option<f64>, Option<f64>) {
         #[cfg(feature = "cuda")]
         if let Self::Cuda(ctx) = self {
             let s = ctx.finish_stage_sample(None, None);
@@ -413,6 +445,7 @@ impl ComputeBackend {
         write_run_metadata_csv(path, &row).map_err(|e| format!("write run_meta.csv: {e}"))
     }
 
+    /// Writes `run_meta.csv` using a pre-captured `GpuTelemetrySample` (e.g. batched `M8c` runs).
     #[cfg(feature = "cuda")]
     pub(crate) fn write_run_meta_with_sample(
         path: &Path,
@@ -448,8 +481,9 @@ impl ComputeBackend {
         }
         let precond = Block2x2Precond::build(bsr, PrecondKind::Ic0)
             .map_err(|e| format!("cpu SP3 IC(0): {e:?}"))?;
-        let (sol, _iters) = solve_sp3_pcg_precond(bsr, &precond, rhs, None, tol, max_iters)
-            .map_err(|e| format!("cpu fixed-source sp3: {e:?}"))?;
+        let (sol, _iters) =
+            solve_sp3_pcg_precond(bsr, &precond, rhs, None, tol, max_iters)
+                .map_err(|e| format!("cpu fixed-source sp3: {e:?}"))?;
         Ok(sol)
     }
 
@@ -543,8 +577,10 @@ impl ComputeBackend {
             ctx.record_bytes(bytes);
             return Ok(sol);
         }
-        solve_eigenvalue_cmfd_partitioned(mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, partition)
-            .map_err(|e| format!("cpu eigen cmfd partitioned: {e:?}"))
+        solve_eigenvalue_cmfd_partitioned(
+            mesh, xs, op, eigen_cfg, cmfd_cfg, tol, guess, partition,
+        )
+        .map_err(|e| format!("cpu eigen cmfd partitioned: {e:?}"))
     }
 
     /// Solves the Level-2 nodal (`TrigonalNemSolver`) forward eigenproblem from an optional warm
@@ -788,7 +824,16 @@ impl ComputeBackend {
                 ..CmfdConfig::default()
             };
             let sol = self
-                .solve_adjoint_cmfd(mesh, xs, op, &neut.config, &cmfd_cfg, tol, keff_fwd, None)?
+                .solve_adjoint_cmfd(
+                    mesh,
+                    xs,
+                    op,
+                    &neut.config,
+                    &cmfd_cfg,
+                    tol,
+                    keff_fwd,
+                    None,
+                )?
                 .solution;
             return Ok((sol.keff, sol.flux, sol.outer_iters));
         }
@@ -826,7 +871,8 @@ impl ComputeBackend {
         tol: &EigenTol,
         guess: Option<(&FluxVec, f64)>,
     ) -> Result<(f64, FluxVec, usize), String> {
-        let Some(block) = rz_cmfd_block(mesh.nr()).filter(|_| env_switch_on("ATOME_RZ_CMFD"))
+        let Some(block) =
+            rz_cmfd_block(mesh.nr()).filter(|_| env_switch_on("ATOME_RZ_CMFD"))
         else {
             return self.solve_eigen_rz_op(op, neut, tol, guess);
         };
@@ -925,7 +971,8 @@ impl ComputeBackend {
             && op.total_dof() >= GPU_MIN_TOTAL_DOF
         {
             let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
-            let seed = keff_fwd.map(|k| (uniform_positive_flux_seed(op.mode, op.total_dof()), k));
+            let seed = keff_fwd
+                .map(|k| (uniform_positive_flux_seed(op.mode, op.total_dof()), k));
             let init = seed.as_ref().map(|(v, k)| (v.as_slice(), *k));
             let (k, phi, iters, bytes) = sp3
                 .solve_single_eigen_gpu(op, true, tol, init)
@@ -996,7 +1043,7 @@ impl ComputeBackend {
     ) -> Result<Option<(usize, f64, f64)>, String> {
         #[cfg(feature = "cuda")]
         if let Self::Cuda(ctx) = self {
-            let template = crate::oracle_cli::closed_chain_csr(n_nuc, 0)?;
+            let template = crate::gpu::oracle::closed_chain_csr(n_nuc, 0)?;
             let row_ptr: Vec<i32> = template
                 .indptr
                 .iter()
@@ -1076,6 +1123,7 @@ impl ComputeBackend {
     }
 }
 
+// - constants section                                                                - //
 /// Largest radial segment of an `RZ` CMFD node, in cells.
 const RZ_CMFD_NODE_CELLS: usize = 20;
 
@@ -1084,6 +1132,7 @@ const RZ_CMFD_NODE_CELLS: usize = 20;
 /// on every solve.
 const RZ_CMFD_MIN_NODES_PER_ROW: usize = 5;
 
+// - functions section                                                                - //
 /// CMFD node size of an `RZ` mesh with `nr` radial cells: the largest divisor of `nr` between 4
 /// and [`RZ_CMFD_NODE_CELLS`] that leaves at least [`RZ_CMFD_MIN_NODES_PER_ROW`] nodes per row.
 /// Every node is then a radial segment of one axial row (cells are numbered `iz * nr + ir`).
@@ -1099,6 +1148,9 @@ fn env_switch_on(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| v.trim() != "0")
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Nested-dissection multifrontal 2x2 block Cholesky `P A P^T = L L^T` for SPD `SP3` within-group
 //! operators on meshes where a fill-reducing ordering clearly beats the envelope (wide `RZ`
 //! grids such as the depletion workload, whose RCM envelope stores 2.4x more blocks and costs
@@ -22,9 +24,10 @@
 //! machine-checked: the ordering is a bijection (Creusot `C15`), offset tables are exact prefix
 //! sums (`C16`), and the tree is postordered with ascending below-diagonal rows (`C22`).
 
+use crate::NeutronicsError;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use atome_data::{Bsr2x2MatrixF64, SolverErr};
+use atome_data::Bsr2x2MatrixF64;
 use atome_kernel::cast::u32_to_usize;
 use atome_kernel::csr::csr_row_range;
 use atome_kernel::etree::{NO_PARENT, validate_postorder_forest, validate_rows_below};
@@ -33,6 +36,8 @@ use atome_kernel::prefix::exclusive_prefix_sum;
 use rayon::prelude::*;
 
 use crate::envelope::{BlockEnvelopeCholesky, ENVELOPE_MAX_CELLS, envelope_estimate};
+
+// - constants section                                                                - //
 
 /// Largest dense leaf of the dissection tree (cells).
 const ND_LEAF_CELLS: usize = 8;
@@ -57,12 +62,19 @@ const SYMBOLIC_CACHE_LEN: usize = 4;
 /// Panel width of the blocked dense partial Cholesky.
 const PANEL_NB: usize = 8;
 
-fn layout_err(msg: &str) -> SolverErr {
-    SolverErr::InvalidInput(format!("nested-dissection Cholesky: {msg}"))
+// - functions section                                                                - //
+
+/// Wraps a message into a nested-dissection `NeutronicsError::InvalidInput`.
+fn layout_err(msg: &str) -> NeutronicsError {
+    NeutronicsError::InvalidInput(format!("nested-dissection Cholesky: {msg}"))
 }
 
 /// Off-diagonal cell adjacency `(ptr, nbrs)` of a (structurally symmetric) BSR pattern.
-fn cell_adjacency(nc: usize, indptr: &[u32], indices: &[u32]) -> (Vec<usize>, Vec<usize>) {
+fn cell_adjacency(
+    nc: usize,
+    indptr: &[u32],
+    indices: &[u32],
+) -> (Vec<usize>, Vec<usize>) {
     let mut ptr = Vec::with_capacity(nc + 1);
     let mut nbrs = Vec::with_capacity(indices.len().saturating_sub(nc));
     ptr.push(0);
@@ -99,6 +111,8 @@ fn separator_level(offs: &[usize], n: usize) -> usize {
     best.map_or_else(|| (n_lev / 2).clamp(1, n_lev - 2), |b| b.2)
 }
 
+// - structures section                                                               - //
+
 /// Recursive nested dissection state (membership / visit tags avoid per-call allocations).
 struct Dissection<'g> {
     ptr: &'g [usize],
@@ -113,6 +127,8 @@ struct Dissection<'g> {
 }
 
 impl<'g> Dissection<'g> {
+    // constructors
+    /// Allocates empty visit/membership tag buffers for an `nc`-cell adjacency graph.
     fn new(nc: usize, ptr: &'g [usize], nbrs: &'g [usize]) -> Self {
         Self {
             ptr,
@@ -127,10 +143,12 @@ impl<'g> Dissection<'g> {
         }
     }
 
+    // functions
     fn degree(&self, v: usize) -> usize {
         self.ptr[v + 1] - self.ptr[v]
     }
 
+    /// Returns a fresh nonzero subdomain membership tag, clearing `member` on `u32` wrap.
     fn next_member_tag(&mut self) -> u32 {
         if self.member_tag == u32::MAX {
             self.member.fill(0);
@@ -140,6 +158,7 @@ impl<'g> Dissection<'g> {
         self.member_tag
     }
 
+    /// Returns a fresh nonzero BFS visit tag, clearing `seen` on `u32` wrap.
     fn next_seen_tag(&mut self) -> u32 {
         if self.seen_tag == u32::MAX {
             self.seen.fill(0);
@@ -255,7 +274,8 @@ impl<'g> Dissection<'g> {
         for &v in nodes {
             self.member[v] = tag;
         }
-        let Some(seed) = nodes.iter().copied().min_by_key(|&v| (self.degree(v), v)) else {
+        let Some(seed) = nodes.iter().copied().min_by_key(|&v| (self.degree(v), v))
+        else {
             return self.emit(nodes);
         };
         let root = self.pseudo_peripheral(seed, tag);
@@ -277,8 +297,10 @@ impl<'g> Dissection<'g> {
     }
 }
 
+// - functions section                                                                - //
+
 /// Children lists `(child_ptr, children)` of a postordered forest, children in increasing order.
-fn children_lists(parent: &[usize]) -> Result<(Vec<usize>, Vec<usize>), SolverErr> {
+fn children_lists(parent: &[usize]) -> Result<(Vec<usize>, Vec<usize>), NeutronicsError> {
     let n = parent.len();
     let mut counts = vec![0_usize; n];
     for &p in parent {
@@ -304,7 +326,7 @@ fn subtree_starts(
     parent: &[usize],
     child_ptr: &[usize],
     children: &[usize],
-) -> Result<Vec<usize>, SolverErr> {
+) -> Result<Vec<usize>, NeutronicsError> {
     let n = parent.len();
     let mut first = vec![0_usize; n];
     for s in 0..n {
@@ -344,7 +366,7 @@ fn below_rows(
     inv: &[usize],
     sn_start: &[usize],
     tree: (&[usize], &[usize]),
-) -> Result<(Vec<usize>, Vec<u32>), SolverErr> {
+) -> Result<(Vec<usize>, Vec<u32>), NeutronicsError> {
     let (adj_ptr, adj) = graph;
     let (child_ptr, children) = tree;
     let n_sn = sn_start.len() - 1;
@@ -391,7 +413,7 @@ fn parent_positions(
     parent: &[usize],
     row_ptr: &[usize],
     rows: &[u32],
-) -> Result<Vec<u32>, SolverErr> {
+) -> Result<Vec<u32>, NeutronicsError> {
     let mut pos = vec![0_u32; rows.len()];
     for (t, &p) in parent.iter().enumerate() {
         let (lo, hi) = (row_ptr[t], row_ptr[t + 1]);
@@ -406,11 +428,14 @@ fn parent_positions(
         for (slot, &r32) in pos[lo..hi].iter_mut().zip(&rows[lo..hi]) {
             let q = front_position(u32_to_usize(r32), a, b, prow)
                 .ok_or_else(|| layout_err("child row outside its parent front"))?;
-            *slot = u32::try_from(q).map_err(|_| layout_err("front position exceeds u32"))?;
+            *slot =
+                u32::try_from(q).map_err(|_| layout_err("front position exceeds u32"))?;
         }
     }
     Ok(pos)
 }
+
+// - structures section                                                               - //
 
 /// Per-supernode cost bookkeeping of the analysis.
 struct Costs {
@@ -424,17 +449,20 @@ struct Costs {
 }
 
 impl Costs {
+    // functions
+    /// Computes panel/front scalar offsets, block counts, and subtree MAC work in postorder.
     fn compute(
         sn_start: &[usize],
         row_ptr: &[usize],
         tree: (&[usize], &[usize]),
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         let (child_ptr, children) = tree;
         let n_sn = sn_start.len() - 1;
         let mut panel_sizes = Vec::with_capacity(n_sn);
         let mut front_sizes = Vec::with_capacity(n_sn);
         let mut work = vec![0_usize; n_sn];
-        let (mut lower_blocks, mut storage_blocks, mut factor_macs) = (0_usize, 0_usize, 0_usize);
+        let (mut lower_blocks, mut storage_blocks, mut factor_macs) =
+            (0_usize, 0_usize, 0_usize);
         let mut max_front = 0_usize;
         for s in 0..n_sn {
             let k = sn_start[s + 1] - sn_start[s];
@@ -497,7 +525,10 @@ pub(crate) struct NdSymbolic {
 }
 
 impl NdSymbolic {
-    fn analyze(mat: &Bsr2x2MatrixF64) -> Result<Self, SolverErr> {
+    // functions
+    /// Runs nested-dissection ordering, builds the supernode elimination forest, validates `C22`
+    /// invariants, and decides whether `ND` beats the RCM envelope factor.
+    fn analyze(mat: &Bsr2x2MatrixF64) -> Result<Self, NeutronicsError> {
         let nc = u32_to_usize(mat.n_cells);
         let (adj_ptr, adj) = cell_adjacency(nc, &mat.indptr, &mat.indices);
         let mut dis = Dissection::new(nc, &adj_ptr, &adj);
@@ -544,8 +575,10 @@ impl NdSymbolic {
             && costs.storage_blocks <= ND_MAX_STORAGE_BLOCKS;
         let prefer_nd = nd_ok && {
             if nc <= ENVELOPE_MAX_CELLS {
-                let (env, env_macs, env_ok) = envelope_estimate(nc, &mat.indptr, &mat.indices)?;
-                let nd_cost = costs.lower_blocks + ND_SUPERNODE_OVERHEAD_BLOCKS * sn_parent.len();
+                let (env, env_macs, env_ok) =
+                    envelope_estimate(nc, &mat.indptr, &mat.indices)?;
+                let nd_cost =
+                    costs.lower_blocks + ND_SUPERNODE_OVERHEAD_BLOCKS * sn_parent.len();
                 !env_ok || (nd_cost * 10 <= env * 8 && costs.factor_macs <= env_macs)
             } else {
                 true
@@ -602,13 +635,16 @@ impl NdSymbolic {
     }
 }
 
+// - functions section                                                                - //
+
+/// Process-wide MRU cache of up to [`SYMBOLIC_CACHE_LEN`] pattern analyses.
 fn symbolic_cache() -> &'static Mutex<Vec<Arc<NdSymbolic>>> {
     static CACHE: OnceLock<Mutex<Vec<Arc<NdSymbolic>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Pattern analysis for `mat`, reused from the process-wide cache on an exact pattern match.
-fn symbolic_for(mat: &Bsr2x2MatrixF64) -> Result<Arc<NdSymbolic>, SolverErr> {
+fn symbolic_for(mat: &Bsr2x2MatrixF64) -> Result<Arc<NdSymbolic>, NeutronicsError> {
     if let Ok(cache) = symbolic_cache().lock()
         && let Some(hit) = cache.iter().find(|s| s.matches(mat))
     {
@@ -632,6 +668,8 @@ fn front_position(cell: usize, a: usize, b: usize, rows: &[u32]) -> Option<usize
     rows.binary_search(&c32).ok().map(|i| b - a + i)
 }
 
+// - structures section                                                               - //
+
 /// A supernode's front split in place: the leading `kk` columns live in its panel `p`
 /// (column-major, leading dimension `m`), the trailing `mu = m - kk` columns in the update
 /// buffer `u` (column-major, leading dimension `mu`, row offset `kk`). Only the lower triangle
@@ -644,6 +682,7 @@ struct SplitFront<'f> {
 }
 
 impl SplitFront<'_> {
+    // functions
     /// Adds `v` to front entry `(r, c)`, `r >= c`.
     #[inline]
     fn add(&mut self, r: usize, c: usize, v: f64) {
@@ -656,6 +695,8 @@ impl SplitFront<'_> {
     }
 }
 
+// - functions section                                                                - //
+
 /// Adds the matrix columns `a..b` (lower triangle, new numbering) into the front's panel.
 fn assemble_matrix_columns(
     sym: &NdSymbolic,
@@ -663,7 +704,7 @@ fn assemble_matrix_columns(
     (a, b): (usize, usize),
     rows: &[u32],
     front: &mut SplitFront<'_>,
-) -> Result<(), SolverErr> {
+) -> Result<(), NeutronicsError> {
     for c in a..b {
         let c0 = 2 * (c - a);
         let (rs, re) = csr_row_range(&mat.indptr, sym.perm[c]);
@@ -766,7 +807,8 @@ fn rank_nb_update(dst: &mut [f64], srcs: [&[f64]; PANEL_NB], w: [f64; PANEL_NB])
 fn update_column(dst: &mut [f64], pan: &[f64], m: usize, c: usize, jb: usize) {
     if jb == PANEL_NB {
         let w: [f64; PANEL_NB] = std::array::from_fn(|p| pan[p * m + c]);
-        let srcs: [&[f64]; PANEL_NB] = std::array::from_fn(|p| &pan[p * m + c..(p + 1) * m]);
+        let srcs: [&[f64]; PANEL_NB] =
+            std::array::from_fn(|p| &pan[p * m + c..(p + 1) * m]);
         rank_nb_update(dst, srcs, w);
     } else {
         for p in 0..jb {
@@ -805,15 +847,20 @@ fn partial_cholesky(front: &mut SplitFront<'_>) -> bool {
     true
 }
 
+// - types section                                                                    - //
+
 /// Splits the contiguous panels of the subtrees rooted at `tops` (increasing) off the front of
 /// `panels`, returning their slices and the remainder.
 type SubtreeSplit<'p> = (Vec<&'p mut [f64]>, &'p mut [f64]);
 
+// - functions section                                                                - //
+
+/// Splits the contiguous postorder panel slices for the subtrees rooted at `tops`.
 fn split_subtrees<'p>(
     sym: &NdSymbolic,
     tops: &[usize],
     panels: &'p mut [f64],
-) -> Result<SubtreeSplit<'p>, SolverErr> {
+) -> Result<SubtreeSplit<'p>, NeutronicsError> {
     split_by(&sym.panel_ptr, &sym.subtree_first, tops, panels)
 }
 
@@ -824,7 +871,7 @@ fn split_by<'p>(
     subtree_first: &[usize],
     tops: &[usize],
     buf: &'p mut [f64],
-) -> Result<SubtreeSplit<'p>, SolverErr> {
+) -> Result<SubtreeSplit<'p>, NeutronicsError> {
     let mut rest = buf;
     let mut out = Vec::with_capacity(tops.len());
     for &t in tops {
@@ -846,7 +893,7 @@ fn factor_front(
     s: usize,
     updates: &[Vec<f64>],
     own: &mut [f64],
-) -> Result<Option<Vec<f64>>, SolverErr> {
+) -> Result<Option<Vec<f64>>, NeutronicsError> {
     let (a, b) = (sym.sn_start[s], sym.sn_start[s + 1]);
     let rows = sym.rows_of(s);
     let kk = 2 * (b - a);
@@ -879,20 +926,21 @@ fn factor_subtree(
     mat: &Bsr2x2MatrixF64,
     s: usize,
     panels: &mut [f64],
-) -> Result<Option<Vec<f64>>, SolverErr> {
+) -> Result<Option<Vec<f64>>, NeutronicsError> {
     let kids = sym.children_of(s);
     let (kid_panels, own) = split_subtrees(sym, kids, panels)?;
-    let results: Vec<Option<Vec<f64>>> = if kids.len() > 1 && sym.work[s] >= ND_PAR_SUBTREE_MACS {
-        kids.par_iter()
-            .zip(kid_panels.into_par_iter())
-            .map(|(&c, sl)| factor_subtree(sym, mat, c, sl))
-            .collect::<Result<_, _>>()?
-    } else {
-        kids.iter()
-            .zip(kid_panels)
-            .map(|(&c, sl)| factor_subtree(sym, mat, c, sl))
-            .collect::<Result<_, _>>()?
-    };
+    let results: Vec<Option<Vec<f64>>> =
+        if kids.len() > 1 && sym.work[s] >= ND_PAR_SUBTREE_MACS {
+            kids.par_iter()
+                .zip(kid_panels.into_par_iter())
+                .map(|(&c, sl)| factor_subtree(sym, mat, c, sl))
+                .collect::<Result<_, _>>()?
+        } else {
+            kids.iter()
+                .zip(kid_panels)
+                .map(|(&c, sl)| factor_subtree(sym, mat, c, sl))
+                .collect::<Result<_, _>>()?
+        };
     let Some(updates) = results.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
@@ -909,7 +957,8 @@ fn split_columns<'y>(
     let mut rest = y;
     let mut out = Vec::with_capacity(tops.len());
     for &t in tops {
-        let cut = (2 * (sym.sn_start[t + 1] - sym.sn_start[sym.subtree_first[t]])).min(rest.len());
+        let cut = (2 * (sym.sn_start[t + 1] - sym.sn_start[sym.subtree_first[t]]))
+            .min(rest.len());
         let (head, tail) = std::mem::take(&mut rest).split_at_mut(cut);
         out.push(head);
         rest = tail;
@@ -938,6 +987,8 @@ fn dot2(a: &[f64], b: &[f64], x: &[f64]) -> (f64, f64) {
     (ra, rb)
 }
 
+// - structures section                                                               - //
+
 /// Exact nested-dissection multifrontal 2x2 block Cholesky factor `P A P^T = L L^T`.
 ///
 /// Structural invariants are machine-checked when the pattern is analysed: the ordering is a
@@ -953,8 +1004,12 @@ pub struct BlockNdCholesky {
 }
 
 impl BlockNdCholesky {
+    // functions
     /// Factors `mat` on the analysis `sym`; `Ok(None)` if a pivot fails the SPD check.
-    fn factor(sym: Arc<NdSymbolic>, mat: &Bsr2x2MatrixF64) -> Result<Option<Self>, SolverErr> {
+    fn factor(
+        sym: Arc<NdSymbolic>,
+        mat: &Bsr2x2MatrixF64,
+    ) -> Result<Option<Self>, NeutronicsError> {
         let n_sn = sym.n_supernodes();
         let mut panels = vec![0.0_f64; sym.panel_ptr[n_sn]];
         let roots: Vec<usize> = (0..n_sn)
@@ -965,20 +1020,20 @@ impl BlockNdCholesky {
             return Err(layout_err("root subtrees do not cover the factor buffer"));
         }
         let total_work: usize = roots.iter().map(|&r| sym.work[r]).sum();
-        let results: Vec<Option<Vec<f64>>> = if roots.len() > 1 && total_work >= ND_PAR_SUBTREE_MACS
-        {
-            roots
-                .par_iter()
-                .zip(root_panels.into_par_iter())
-                .map(|(&r, sl)| factor_subtree(&sym, mat, r, sl))
-                .collect::<Result<_, _>>()?
-        } else {
-            roots
-                .iter()
-                .zip(root_panels)
-                .map(|(&r, sl)| factor_subtree(&sym, mat, r, sl))
-                .collect::<Result<_, _>>()?
-        };
+        let results: Vec<Option<Vec<f64>>> =
+            if roots.len() > 1 && total_work >= ND_PAR_SUBTREE_MACS {
+                roots
+                    .par_iter()
+                    .zip(root_panels.into_par_iter())
+                    .map(|(&r, sl)| factor_subtree(&sym, mat, r, sl))
+                    .collect::<Result<_, _>>()?
+            } else {
+                roots
+                    .iter()
+                    .zip(root_panels)
+                    .map(|(&r, sl)| factor_subtree(&sym, mat, r, sl))
+                    .collect::<Result<_, _>>()?
+            };
         if results.iter().any(Option::is_none) {
             return Ok(None);
         }
@@ -1013,6 +1068,7 @@ impl BlockNdCholesky {
         self.sym.factor_macs
     }
 
+    /// Returns `(panel, col_offset, n_own_scalars, below_rows)` for supernode `s`.
     fn panel(&self, s: usize) -> (&[f64], usize, usize, &[u32]) {
         let sym = &self.sym;
         let a = sym.sn_start[s];
@@ -1038,7 +1094,9 @@ impl BlockNdCholesky {
             let w1 = (w[j + 1] - c0[j + 1] * w0) * self.dinv[off + j + 1];
             w[j] = w0;
             w[j + 1] = w1;
-            for ((wr, &a), &b) in w[j + 2..m].iter_mut().zip(&c0[j + 2..]).zip(&c1[j + 2..]) {
+            for ((wr, &a), &b) in
+                w[j + 2..m].iter_mut().zip(&c0[j + 2..]).zip(&c1[j + 2..])
+            {
                 *wr -= a * w0 + b * w1;
             }
         }
@@ -1069,7 +1127,8 @@ impl BlockNdCholesky {
         let sym = &*self.sym;
         let kids = sym.children_of(s);
         let (kid_y, own_y) = split_columns(sym, kids, y);
-        let Ok((kid_ws, own_w)) = split_by(&sym.front_ptr, &sym.subtree_first, kids, ws) else {
+        let Ok((kid_ws, own_w)) = split_by(&sym.front_ptr, &sym.subtree_first, kids, ws)
+        else {
             return;
         };
         let mut kid_ws = kid_ws;
@@ -1106,7 +1165,9 @@ impl BlockNdCholesky {
         let sym = &*self.sym;
         let kids = sym.children_of(s);
         let (kid_y, own_y) = split_columns(sym, kids, y);
-        let Ok((mut kid_ws, own_w)) = split_by(&sym.front_ptr, &sym.subtree_first, kids, ws) else {
+        let Ok((mut kid_ws, own_w)) =
+            split_by(&sym.front_ptr, &sym.subtree_first, kids, ws)
+        else {
             return;
         };
         let kk = own_y.len();
@@ -1192,7 +1253,8 @@ impl BlockNdCholesky {
             .filter(|&s| sym.sn_parent[s] == NO_PARENT)
             .collect();
         let (root_y, _) = split_columns(sym, &roots, y);
-        let Ok((root_ws, _)) = split_by(&sym.front_ptr, &sym.subtree_first, &roots, ws) else {
+        let Ok((root_ws, _)) = split_by(&sym.front_ptr, &sym.subtree_first, &roots, ws)
+        else {
             return;
         };
         let run = |(&r, (yr, wr)): (&usize, (&mut [f64], &mut [f64]))| {
@@ -1215,6 +1277,7 @@ impl BlockNdCholesky {
         }
     }
 
+    /// Gathers a cell-interleaved `2 * n_cells` vector into the dissected column ordering.
     fn permute_in(&self, r: &[f64]) -> Vec<f64> {
         let mut y = vec![0.0_f64; 2 * self.sym.nc];
         for (new, &old) in self.sym.perm.iter().enumerate() {
@@ -1224,6 +1287,7 @@ impl BlockNdCholesky {
         y
     }
 
+    /// Scatters a dissected `2 * n_cells` vector back into the original cell-interleaved ordering.
     fn permute_out(&self, y: &[f64], z: &mut [f64]) {
         for (new, &old) in self.sym.perm.iter().enumerate() {
             z[2 * old] = y[2 * new];
@@ -1262,6 +1326,8 @@ impl BlockNdCholesky {
     }
 }
 
+// - enumerations section                                                             - //
+
 /// Exact block Cholesky chosen for `PrecondKind::Auto`.
 pub(crate) enum ExactFactor {
     /// Reverse Cuthill-McKee envelope factor.
@@ -1270,13 +1336,17 @@ pub(crate) enum ExactFactor {
     Nd(BlockNdCholesky),
 }
 
+// - functions section                                                                - //
+
 /// Builds the exact factor for `mat`: nested dissection where its cached pattern analysis
 /// predicts a clearly cheaper admissible factor, otherwise the envelope factor; `Ok(None)` when
 /// neither applies (callers fall back to `IC(0)`).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if a structural invariant (`C15` / `C16` / `C22`) fails.
-pub(crate) fn exact_factor(mat: &Bsr2x2MatrixF64) -> Result<Option<ExactFactor>, SolverErr> {
+/// Returns [`NeutronicsError`] if a structural invariant (`C15` / `C16` / `C22`) fails.
+pub(crate) fn exact_factor(
+    mat: &Bsr2x2MatrixF64,
+) -> Result<Option<ExactFactor>, NeutronicsError> {
     let nc = u32_to_usize(mat.n_cells);
     if nc > 0 && nc <= ND_MAX_CELLS {
         let sym = symbolic_for(mat)?;
@@ -1286,6 +1356,10 @@ pub(crate) fn exact_factor(mat: &Bsr2x2MatrixF64) -> Result<Option<ExactFactor>,
     }
     Ok(BlockEnvelopeCholesky::try_build(mat)?.map(ExactFactor::Envelope))
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {

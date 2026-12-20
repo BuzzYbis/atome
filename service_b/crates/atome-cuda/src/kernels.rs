@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: MIT
+
 //! Embedded CUDA C++17 kernel sources, NVRTC disk-cached module loading (`compute_{major}{minor}`
 //! -> `sm_120` on Blackwell RTX), and Creusot `C29`-checked grid dimension helpers.
 
-use atome_data::SolverErr;
+use crate::CudaError;
 use atome_kernel::subchannel::cuda_grid_dim_1d;
+
+// - constants section                                                                - //
 
 /// Embedded self-contained CUDA C++17 source for `SP3` `2x2` BSR `SpMV`, `f32` preconditioning,
 /// deterministic partial reductions, and `117,493`-pin reconstruction.
@@ -21,13 +25,15 @@ pub const CMFD_RESIDENT_KERNEL_SRC: &str = include_str!("../kernels/cmfd_residen
 /// equals the host mirrors of `atome-neutronics` bit for bit.
 pub const CMFD_RESIDENT_NVRTC_FMAD: &str = "--fmad=false";
 
+// - functions section                                                                - //
+
 /// Returns Creusot-proved (`C29`) 1D CUDA grid dimension covering `n_items` with `block_size`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if `block_size == 0` or the grid count overflows `u32`.
-pub fn checked_grid_1d(n_items: usize, block_size: u32) -> Result<u32, SolverErr> {
+/// Returns [`CudaError::InvalidInput`] if `block_size == 0` or the grid count overflows `u32`.
+pub fn checked_grid_1d(n_items: usize, block_size: u32) -> Result<u32, CudaError> {
     cuda_grid_dim_1d(n_items, block_size).ok_or_else(|| {
-        SolverErr::InvalidInput(format!(
+        CudaError::InvalidInput(format!(
             "CUDA grid dimension overflow for n_items={n_items}, block_size={block_size}"
         ))
     })
@@ -50,6 +56,8 @@ pub fn validate_embedded_kernels_metadata() -> bool {
             && s.contains("@*/")
     })
 }
+
+// - structures section                                                               - //
 
 /// Compiled and dynamically loaded `cudarc` function table for all M8b GPU modules (`--features cuda`).
 #[cfg(feature = "cuda")]
@@ -185,6 +193,10 @@ pub struct GpuKernelLibrary {
     pub ptx_cache_misses: usize,
 }
 
+// - functions section                                                                - //
+
+/// Compiles `src` via NVRTC (or loads from the SHA-256 disk `cache`) and loads the CUDA module
+/// targeting the runtime's compute capability.
 #[cfg(feature = "cuda")]
 fn compile_and_load_module(
     rt: &crate::context::CudaRuntime,
@@ -192,28 +204,28 @@ fn compile_and_load_module(
     name: &str,
     src: &str,
     extra_options: &[String],
-) -> Result<(std::sync::Arc<cudarc::driver::CudaModule>, bool), SolverErr> {
+) -> Result<(std::sync::Arc<cudarc::driver::CudaModule>, bool), CudaError> {
     let (ptx_src, cache_hit) =
         cache.compile_or_load_ptx_with_hit(rt.info.arch, name, src, extra_options)?;
     let module = rt
         .context()
         .load_module(cudarc::nvrtc::Ptx::from_src(ptx_src))
-        .map_err(|e| SolverErr::InvalidInput(format!("load CUDA module {name}: {e:?}")))?;
+        .map_err(|e| {
+            CudaError::InvalidInput(format!("load CUDA module {name}: {e:?}"))
+        })?;
     Ok((module, cache_hit))
 }
 
+/// Resolves kernel `fn_name` from `module` and optionally prints register, local, shared, and
+/// thread-limit attributes via `tracing` when `ATOME_GPU_KERNEL_STATS=1`.
 #[cfg(feature = "cuda")]
-#[allow(
-    clippy::print_stderr,
-    reason = "optional ATOME_GPU_KERNEL_STATS=1 telemetry reports register/local/shared usage"
-)]
 fn load_fn(
     module: &std::sync::Arc<cudarc::driver::CudaModule>,
     fn_name: &str,
-) -> Result<cudarc::driver::CudaFunction, SolverErr> {
-    let func = module
-        .load_function(fn_name)
-        .map_err(|e| SolverErr::InvalidInput(format!("load CUDA function {fn_name}: {e:?}")))?;
+) -> Result<cudarc::driver::CudaFunction, CudaError> {
+    let func = module.load_function(fn_name).map_err(|e| {
+        CudaError::InvalidInput(format!("load CUDA function {fn_name}: {e:?}"))
+    })?;
     if std::env::var("ATOME_GPU_KERNEL_STATS").is_ok_and(|v| v.trim() == "1") {
         use cudarc::driver::sys::CUfunction_attribute;
         let regs = func
@@ -228,8 +240,13 @@ fn load_fn(
         let max_t = func
             .get_attribute(CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
             .unwrap_or(-1);
-        eprintln!(
-            "[atome-cuda-stats] {fn_name}: regs={regs} local_B={local_b} shared_B={shared_b} max_threads={max_t}"
+        tracing::debug!(
+            kernel = fn_name,
+            regs,
+            local_bytes = local_b,
+            shared_bytes = shared_b,
+            max_threads = max_t,
+            "atome-cuda kernel attributes"
         );
     }
     Ok(func)
@@ -237,23 +254,43 @@ fn load_fn(
 
 #[cfg(feature = "cuda")]
 impl GpuKernelLibrary {
+    // constructors
     /// Compiles (or loads from SHA-256 [`crate::PtxDiskCache`]) and loads all four M8b `.cu` modules
     /// targeting the active GPU compute capability (`compute_120` on Blackwell RTX).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if NVRTC compilation, PTX cache I/O, or driver module
+    /// Returns [`CudaError::InvalidInput`] if NVRTC compilation, PTX cache I/O, or driver module
     /// loading fails.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "loads all four M8b CUDA kernel modules and binds every kernel symbol sequentially"
+    )]
     pub fn compile_and_load(
         rt: &crate::context::CudaRuntime,
         cache: &crate::PtxDiskCache,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, CudaError> {
         let t_init = std::time::Instant::now();
-        let (m_sp3, h_sp3) =
-            compile_and_load_module(rt, cache, "sp3_bsr_kernels", SP3_BSR_KERNEL_SRC, &[])?;
-        let (m_cram, h_cram) =
-            compile_and_load_module(rt, cache, "cram16_batched", CRAM16_BATCHED_KERNEL_SRC, &[])?;
-        let (m_sub, h_sub) =
-            compile_and_load_module(rt, cache, "subchannel_th", SUBCHANNEL_TH_KERNEL_SRC, &[])?;
+        let (m_sp3, h_sp3) = compile_and_load_module(
+            rt,
+            cache,
+            "sp3_bsr_kernels",
+            SP3_BSR_KERNEL_SRC,
+            &[],
+        )?;
+        let (m_cram, h_cram) = compile_and_load_module(
+            rt,
+            cache,
+            "cram16_batched",
+            CRAM16_BATCHED_KERNEL_SRC,
+            &[],
+        )?;
+        let (m_sub, h_sub) = compile_and_load_module(
+            rt,
+            cache,
+            "subchannel_th",
+            SUBCHANNEL_TH_KERNEL_SRC,
+            &[],
+        )?;
         // No FMA contraction: the resident kernels then match their host mirrors bit for bit
         // (`HostResidentBackend` restriction, `HostCoarseLinAlg`), which the GPU tests check.
         let (m_res, h_res) = compile_and_load_module(
@@ -274,16 +311,25 @@ impl GpuKernelLibrary {
         }
         let lib = Self {
             sp3_bsr2x2_spmv_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_f64")?,
-            sp3_bsr2x2_diag_precond_f32_f64: load_fn(&m_sp3, "sp3_bsr2x2_diag_precond_f32_f64")?,
+            sp3_bsr2x2_diag_precond_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_bsr2x2_diag_precond_f32_f64",
+            )?,
             sp3_vec_axpy_f64: load_fn(&m_sp3, "sp3_vec_axpy_f64")?,
             sp3_vec_xpby_f64: load_fn(&m_sp3, "sp3_vec_xpby_f64")?,
             sp3_vec_scale_f64: load_fn(&m_sp3, "sp3_vec_scale_f64")?,
             sp3_vec_dot_partial_f64: load_fn(&m_sp3, "sp3_vec_dot_partial_f64")?,
             sp3_bsr2x2_spmv_and_dot_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_and_dot_f64")?,
             sp3_pcg_update_xr_f64: load_fn(&m_sp3, "sp3_pcg_update_xr_f64")?,
-            sp3_precond_and_dots_f32_f64: load_fn(&m_sp3, "sp3_precond_and_dots_f32_f64")?,
+            sp3_precond_and_dots_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_precond_and_dots_f32_f64",
+            )?,
             sp3_pcg_init_scalars_f64: load_fn(&m_sp3, "sp3_pcg_init_scalars_f64")?,
-            sp3_bsr2x2_spmv_and_dot_dev_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_and_dot_dev_f64")?,
+            sp3_bsr2x2_spmv_and_dot_dev_f64: load_fn(
+                &m_sp3,
+                "sp3_bsr2x2_spmv_and_dot_dev_f64",
+            )?,
             sp3_pcg_finalize_alpha_f64: load_fn(&m_sp3, "sp3_pcg_finalize_alpha_f64")?,
             sp3_pcg_xr_precond_dots_dev_f32_f64: load_fn(
                 &m_sp3,
@@ -295,10 +341,22 @@ impl GpuKernelLibrary {
             sp3_init_phi0_cell_all_f64: load_fn(&m_sp3, "sp3_init_phi0_cell_all_f64")?,
             sp3_group_scatter_rhs_f64: load_fn(&m_sp3, "sp3_group_scatter_rhs_f64")?,
             sp3_update_phi0_group_f64: load_fn(&m_sp3, "sp3_update_phi0_group_f64")?,
-            sp3_pcg_init_res_precond_f32_f64: load_fn(&m_sp3, "sp3_pcg_init_res_precond_f32_f64")?,
-            sp3_pcg_init_scalars_tol_f64: load_fn(&m_sp3, "sp3_pcg_init_scalars_tol_f64")?,
-            sp3_pcg_finalize_beta_devtol_f64: load_fn(&m_sp3, "sp3_pcg_finalize_beta_devtol_f64")?,
-            sp3_bsr2x2_spmv_dot_alpha_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_dot_alpha_f64")?,
+            sp3_pcg_init_res_precond_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_init_res_precond_f32_f64",
+            )?,
+            sp3_pcg_init_scalars_tol_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_init_scalars_tol_f64",
+            )?,
+            sp3_pcg_finalize_beta_devtol_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_finalize_beta_devtol_f64",
+            )?,
+            sp3_bsr2x2_spmv_dot_alpha_f64: load_fn(
+                &m_sp3,
+                "sp3_bsr2x2_spmv_dot_alpha_f64",
+            )?,
             sp3_pcg_xr_precond_dots_beta_f32_f64: load_fn(
                 &m_sp3,
                 "sp3_pcg_xr_precond_dots_beta_f32_f64",
@@ -313,8 +371,14 @@ impl GpuKernelLibrary {
             )?,
             sp3_pcg_update_p_lanes_f64: load_fn(&m_sp3, "sp3_pcg_update_p_lanes_f64")?,
             sp3_copy_lanes_f64: load_fn(&m_sp3, "sp3_copy_lanes_f64")?,
-            sp3_group_scatter_rhs_lanes_f64: load_fn(&m_sp3, "sp3_group_scatter_rhs_lanes_f64")?,
-            sp3_update_phi0_group_lanes_f64: load_fn(&m_sp3, "sp3_update_phi0_group_lanes_f64")?,
+            sp3_group_scatter_rhs_lanes_f64: load_fn(
+                &m_sp3,
+                "sp3_group_scatter_rhs_lanes_f64",
+            )?,
+            sp3_update_phi0_group_lanes_f64: load_fn(
+                &m_sp3,
+                "sp3_update_phi0_group_lanes_f64",
+            )?,
             sp3_pcg_init_res_precond_lanes_f32_f64: load_fn(
                 &m_sp3,
                 "sp3_pcg_init_res_precond_lanes_f32_f64",
@@ -325,13 +389,19 @@ impl GpuKernelLibrary {
             )?,
             sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
-            subchannel_axial_march_block_f64: load_fn(&m_sub, "subchannel_axial_march_block_f64")?,
+            subchannel_axial_march_block_f64: load_fn(
+                &m_sub,
+                "subchannel_axial_march_block_f64",
+            )?,
             subchannel_axial_march_scaled_block_f64: load_fn(
                 &m_sub,
                 "subchannel_axial_march_scaled_block_f64",
             )?,
             subchannel_pin_tdma_f64: load_fn(&m_sub, "subchannel_pin_tdma_f64")?,
-            subchannel_pin_tdma_scaled_f64: load_fn(&m_sub, "subchannel_pin_tdma_scaled_f64")?,
+            subchannel_pin_tdma_scaled_f64: load_fn(
+                &m_sub,
+                "subchannel_pin_tdma_scaled_f64",
+            )?,
             subchannel_reduce_sa_feedback_f64: load_fn(
                 &m_sub,
                 "subchannel_reduce_sa_feedback_f64",
@@ -344,7 +414,10 @@ impl GpuKernelLibrary {
             cmfd_prolong_var_f64: load_fn(&m_res, "cmfd_prolong_var_f64")?,
             cmfd_collapse_cells_1g_f64: load_fn(&m_res, "cmfd_collapse_cells_1g_f64")?,
             cmfd_aggregate_nodes_1g_f64: load_fn(&m_res, "cmfd_aggregate_nodes_1g_f64")?,
-            cmfd_aggregate_nodes_1g_var_f64: load_fn(&m_res, "cmfd_aggregate_nodes_1g_var_f64")?,
+            cmfd_aggregate_nodes_1g_var_f64: load_fn(
+                &m_res,
+                "cmfd_aggregate_nodes_1g_var_f64",
+            )?,
             cmfd_restrict_faces_f64: load_fn(&m_res, "cmfd_restrict_faces_f64")?,
             cmfd_dot3_partials_f64: load_fn(&m_res, "cmfd_dot3_partials_f64")?,
             cmfd_delta_partials_f64: load_fn(&m_res, "cmfd_delta_partials_f64")?,

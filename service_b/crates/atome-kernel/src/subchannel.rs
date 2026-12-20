@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified subchannel flat-SoA indexing, `i32` CSR graph bounds, GPU grid launch math,
 //! and Cheng–Todreas wire-wrap mixing closure (`C29`, Milestone 8a/8b).
 //!
@@ -15,6 +17,8 @@ use creusot_std::prelude::*;
 use crate::closures::ct_regime_bounds_f64;
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
+
+// - functions section                                                                - //
 
 /// Proves the mixed-radix step bound `x * y_n + y < x_n * y_n` for `0 <= x < x_n`, `0 <= y < y_n`.
 #[logic]
@@ -68,7 +72,8 @@ pub fn subchannel_soa_offset(
     let _ = snapshot! { mul_ge_factor(n_sa@ * n_sub@, n_axial@) };
     let _ = snapshot! { mul_ge_factor(sa@, n_sub@) };
     let _ = snapshot! { radix_step_bound(sa@, n_sa@, sc@, n_sub@) };
-    let _ = snapshot! { radix_step_bound(sa@ * n_sub@ + sc@, n_sa@ * n_sub@, iz@, n_axial@) };
+    let _ =
+        snapshot! { radix_step_bound(sa@ * n_sub@ + sc@, n_sa@ * n_sub@, iz@, n_axial@) };
     Some((sa * n_sub + sc) * n_axial + iz)
 }
 
@@ -77,7 +82,11 @@ pub fn subchannel_soa_offset(
 #[ensures(result.1@ < n_sub@ && result.2@ < n_axial@)]
 #[ensures((result.0@ * n_sub@ + result.1@) * n_axial@ + result.2@ == idx@)]
 #[must_use]
-pub fn subchannel_soa_decode(idx: usize, n_sub: usize, n_axial: usize) -> (usize, usize, usize) {
+pub fn subchannel_soa_decode(
+    idx: usize,
+    n_sub: usize,
+    n_axial: usize,
+) -> (usize, usize, usize) {
     let iz = idx % n_axial;
     let row = idx / n_axial;
     let sc = row % n_sub;
@@ -188,7 +197,12 @@ pub fn subchannel_csr_valid(n_sub: Int, row_ptr: Seq<i32>, col_idx: Seq<i32>) ->
 
 /// Logic predicate for valid signed `i32` pin-to-subchannel (or subchannel-to-pin) CSR mapping.
 #[logic(open)]
-pub fn pin_sub_map_valid(n_rows: Int, n_cols: Int, row_ptr: Seq<i32>, col_idx: Seq<i32>) -> bool {
+pub fn pin_sub_map_valid(
+    n_rows: Int,
+    n_cols: Int,
+    row_ptr: Seq<i32>,
+    col_idx: Seq<i32>,
+) -> bool {
     pearlite! {
         row_ptr.len() == n_rows + 1
             && row_ptr[0]@ == 0
@@ -223,7 +237,11 @@ pub fn i32_ptr_mono(n_rows: Int, row_ptr: Seq<i32>, a: Int, b: Int) {
     clippy::cast_sign_loss,
     reason = "Creusot Coma proof session requires direct i32-to-usize casts after explicit >= 0 check"
 )]
-pub fn validate_subchannel_csr_i32(n_sub: usize, row_ptr: &[i32], col_idx: &[i32]) -> bool {
+pub fn validate_subchannel_csr_i32(
+    n_sub: usize,
+    row_ptr: &[i32],
+    col_idx: &[i32],
+) -> bool {
     if row_ptr.len() != n_sub + 1 {
         return false;
     }
@@ -398,7 +416,8 @@ pub fn ct_wire_mixing_f64(
         ((re_b / re_bl).ln() / (re_bt / re_bl).ln()).clamp(0.0, 1.0)
     };
     let tan_theta = std::f64::consts::PI * (1.0 + d_wire_over_d) / hw_over_d;
-    let a1_bare = (3.0_f64.sqrt() / 4.0) * p_over_d * p_over_d - std::f64::consts::FRAC_PI_8;
+    let a1_bare =
+        (3.0_f64.sqrt() / 4.0) * p_over_d * p_over_d - std::f64::consts::FRAC_PI_8;
     let ar1 = std::f64::consts::FRAC_PI_8 * ((1.0 + d_wire_over_d).powi(2) - 1.0);
     let a2_bare = p_over_d * w_over_d - std::f64::consts::FRAC_PI_8;
     if !a1_bare.is_finite()
@@ -435,6 +454,10 @@ pub fn ct_wire_mixing_f64(
     Ok((eps_1_star, c_1l, kappa_s))
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::*;
@@ -447,7 +470,10 @@ mod tests {
         for sa in 0..nsa {
             for sc in 0..nsub {
                 for iz in 0..nz {
-                    assert_eq!(subchannel_soa_offset(nsa, nsub, nz, sa, sc, iz), Some(idx));
+                    assert_eq!(
+                        subchannel_soa_offset(nsa, nsub, nz, sa, sc, iz),
+                        Some(idx)
+                    );
                     assert_eq!(subchannel_soa_decode(idx, nsub, nz), (sa, sc, iz));
                     idx += 1;
                 }
@@ -468,7 +494,10 @@ mod tests {
                             pin_shell_soa_offset(2, np, 3, ns, sa, pin, iz, sh),
                             Some(p_idx)
                         );
-                        assert_eq!(pin_shell_soa_decode(p_idx, np, 3, ns), (sa, pin, iz, sh));
+                        assert_eq!(
+                            pin_shell_soa_decode(p_idx, np, 3, ns),
+                            (sa, pin, iz, sh)
+                        );
                         p_idx += 1;
                     }
                 }

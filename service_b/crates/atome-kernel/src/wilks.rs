@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified Wilks order-statistic tolerance bounds (`C20`, Milestone 8c).
 //!
 //! A one-sided 95/95 Wilks bound of order `m` is the `m`-th largest of `N` independent runs; it
@@ -12,8 +14,12 @@
 
 use creusot_std::prelude::*;
 
+// - constants section                                                                - //
+
 /// Minimal run counts of the one-sided 95/95 Wilks bounds of order 1, 2 and 3.
 pub const WILKS_95_95_SIZES: [usize; 3] = [59, 93, 124];
+
+// - functions section                                                                - //
 
 /// Order of the one-sided 95/95 Wilks bound available with `n` runs: the largest `m <= 3` with
 /// `WILKS_95_95_SIZES[m - 1] <= n`, or `0` below 59 runs.
@@ -90,6 +96,10 @@ pub fn wilks_lower_95_95(sorted: &[f64]) -> Option<f64> {
     sorted.get(wilks_lower_index(n, order)).copied()
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(all(test, not(creusot)))]
 mod tests {
     use super::*;
@@ -101,8 +111,8 @@ mod tests {
         let mut ln_c = 0.0_f64; // ln C(n, j)
         for j in 0..m {
             if j > 0 {
-                ln_c +=
-                    crate::cast::usize_to_f64(n + 1 - j).ln() - crate::cast::usize_to_f64(j).ln();
+                ln_c += crate::cast::usize_to_f64(n + 1 - j).ln()
+                    - crate::cast::usize_to_f64(j).ln();
             }
             let jf = crate::cast::usize_to_f64(j);
             let nf = crate::cast::usize_to_f64(n);

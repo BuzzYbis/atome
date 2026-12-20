@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified SP3 / P1 Marshak boundary elimination (`Milestone 2, C6` & `Proof P3`).
 //!
 //! Single source of truth for `ATOME-SPEC-02` Sec. 1.4, Eqs. (1.4)-(1.9): both the Creusot
@@ -26,11 +28,15 @@ use crate::define_rat_const;
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
 
+// - constants section                                                                - //
+
 define_rat_const!(B11_NUM, B11_DEN, B11_RAT, b11_real, b11_f64, 1, 2);
 define_rat_const!(B12_NUM, B12_DEN, B12_RAT, b12_real, b12_f64, -3, 8);
 define_rat_const!(B21_NUM, B21_DEN, B21_RAT, b21_real, b21_f64, -3, 40);
 define_rat_const!(B22_NUM, B22_DEN, B22_RAT, b22_real, b22_f64, 21, 40);
 define_rat_const!(W22_NUM, W22_DEN, W22_RAT, w22_real, w22_f64, 5, 1);
+
+// - functions section                                                                - //
 
 /// Albedo-to-Marshak parameter `gamma = (1 - alpha) / (1 + alpha)`.
 #[logic(open)]
@@ -168,7 +174,8 @@ pub fn marshak_rescaled_equals_factored(gamma: Real, s0: Real, s2: Real) {
     let v2 = (gamma * s2) / d2;
     let g2 = gamma * u2;
     let det_b = b11_real() * b22_real() - b12_real() * b21_real();
-    let den_scaled = u0 * u2 + b11_real() * v0 * u2 + b22_real() * u0 * v2 + det_b * v0 * v2;
+    let den_scaled =
+        u0 * u2 + b11_real() * v0 * u2 + b22_real() * u0 * v2 + det_b * v0 * v2;
     let det_k = marshak_det_k_real(gamma, s0, s2);
     let (wh11, wh12, wh21, wh22) = marshak_wh_num_real(gamma, s0, s2);
     proof_assert! { d0 >= one && d2 >= one && d0 * d2 >= one };
@@ -206,6 +213,7 @@ pub fn marshak_rescaled_equals_factored(gamma: Real, s0: Real, s2: Real) {
 })]
 pub fn marshak_p1_limit(gamma: Real, s0: Real) {}
 
+/// Evaluates overflow-free rescaling `(1/(1+p), p/(1+p), gamma/(1+p))` for `p = gamma * d_ib / d`.
 #[cfg(not(creusot))]
 #[inline]
 fn marshak_scale_component(gamma: f64, d: f64, d_ib: f64) -> (f64, f64, f64) {
@@ -255,7 +263,8 @@ pub fn marshak_surface_matrix_f64(
         || d_ib <= 0.0
     {
         return Err(SolverErr::InvalidInput(
-            "invalid Marshak domain inputs (require alpha in [0,1], d0,d2,d_ib > 0)".to_string(),
+            "invalid Marshak domain inputs (require alpha in [0,1], d0,d2,d_ib > 0)"
+                .to_string(),
         ));
     }
     if alpha == 1.0 {

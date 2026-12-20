@@ -1,4 +1,10 @@
-//! Creusot-verified sorted-axis bracket search (Milestone 1, C2).
+// SPDX-License-Identifier: MIT
+
+//! Creusot-verified sorted-axis bracket search (Milestone 1, `C2`).
+//!
+//! Provides panic-free binary search over strictly ascending `u64` axes (clamping cleanly
+//! to the first/last interval at endpoints) and supporting real-arithmetic interpolation
+//! lemmas used by cross-section table lookups.
 
 #[cfg_attr(
     not(creusot),
@@ -9,6 +15,8 @@
 )]
 use creusot_std::logic::real::Real;
 use creusot_std::prelude::*;
+
+// - functions section                                                                - //
 
 /// Logic predicate asserting that `s` is strictly ascending (`s[i] < s[j]` for `i < j`).
 #[logic(open)]
@@ -105,7 +113,12 @@ pub fn bondarenko_mul_ge(x: Int, y: Int) {}
         || n_rx@ * n_t@ * n_s0@ * n_g@ > usize::MAX@,
 })]
 #[must_use]
-pub fn bondarenko_4d_len(n_rx: usize, n_t: usize, n_s0: usize, n_g: usize) -> Option<usize> {
+pub fn bondarenko_4d_len(
+    n_rx: usize,
+    n_t: usize,
+    n_s0: usize,
+    n_g: usize,
+) -> Option<usize> {
     if n_rx == 0 || n_t == 0 || n_s0 == 0 || n_g == 0 {
         return None;
     }
@@ -145,7 +158,8 @@ pub fn bondarenko_4d_offset(
     let _ = snapshot! { bondarenko_mul_ge(n_rx@ * n_t@ * n_s0@, n_g@) };
     let _ = snapshot! { bondarenko_mul_ge(rx@, n_t@) };
     let _ = snapshot! { bondarenko_radix_step(rx@, n_rx@, it@, n_t@) };
-    let _ = snapshot! { bondarenko_radix_step(rx@ * n_t@ + it@, n_rx@ * n_t@, is@, n_s0@) };
+    let _ =
+        snapshot! { bondarenko_radix_step(rx@ * n_t@ + it@, n_rx@ * n_t@, is@, n_s0@) };
     let _ = snapshot! {
         bondarenko_radix_step(
             (rx@ * n_t@ + it@) * n_s0@ + is@,
@@ -221,7 +235,14 @@ pub fn pchip_hermite_shape_preserving_real(
 #[cfg(not(creusot))]
 #[inline]
 #[must_use]
-pub fn pchip_hermite_segment_f64(t: f64, h: f64, y0: f64, y1: f64, d0: f64, d1: f64) -> f64 {
+pub fn pchip_hermite_segment_f64(
+    t: f64,
+    h: f64,
+    y0: f64,
+    y1: f64,
+    d0: f64,
+    d1: f64,
+) -> f64 {
     let t2 = t * t;
     let t3 = t2 * t;
     let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
@@ -230,6 +251,10 @@ pub fn pchip_hermite_segment_f64(t: f64, h: f64, y0: f64, y1: f64, d0: f64, d1: 
     let h11 = t3 - t2;
     h00 * y0 + h10 * h * d0 + h01 * y1 + h11 * h * d1
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, not(creusot)))]
 mod tests {

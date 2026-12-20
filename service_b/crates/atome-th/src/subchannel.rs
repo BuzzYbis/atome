@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Flat-`SoA` Cheng–Todreas wire-wrapped subchannel enthalpy, swirl mixing, radial `TDMA` pin
 //! conduction, and [`SubchannelThModel`] (`ThermalHydraulicsModel`) for Milestone 8a/8b.
 //!
@@ -5,39 +7,31 @@
 //! adjacency tables ([`SubchannelGraph`]) and contiguous `Vec<f64>` `SoA` slices ordered as
 //! `[sa][subchannel][axial]` and `[sa][pin][axial][shell]`.
 
-use std::cmp::Ordering;
-
-use rayon::prelude::*;
-
-use atome_data::{
-    CoreBoundaryInputs, JPerKg, Kelvin, Pascal, SolverErr, ThField, ThermalHydraulicsModel,
-};
-use atome_kernel::cast::usize_to_f64;
-use atome_kernel::channel::check_boiling_alarm_f64;
-use atome_kernel::closures::ct_regime_bounds_f64;
-use atome_kernel::subchannel::{
-    ct_wire_mixing_f64, pin_shell_soa_len, subchannel_soa_len, validate_pin_subchannel_map_i32,
-    validate_subchannel_csr_i32,
-};
-
 use crate::CoolantEos;
+use crate::ThError;
 use crate::channel::GRAVITY_G0;
 use crate::coupling::MultiChannelThModel;
 use crate::eos::SodiumFinkLeibowitz;
 use crate::materials::{Clad316TiSpec, GapModel, MoxFuelSpec, NusseltModel};
 use crate::pin::{
-    PinSolution, PinSolverConfig, PinSteadyWorkspace, RadialMesh, solve_pin_steady_with_ws,
-    solve_pin_step,
+    PinSolution, PinSolverConfig, PinSteadyWorkspace, RadialMesh,
+    solve_pin_steady_with_ws, solve_pin_step,
 };
 use crate::subchannel_graph::SubchannelGraph;
+use atome_data::{
+    CoreBoundaryInputs, JPerKg, Kelvin, Pascal, ThField, ThermalHydraulicsModel,
+};
+use atome_kernel::cast::usize_to_f64;
+use atome_kernel::channel::check_boiling_alarm_f64;
+use atome_kernel::closures::ct_regime_bounds_f64;
+use atome_kernel::subchannel::{
+    ct_wire_mixing_f64, pin_shell_soa_len, subchannel_soa_len,
+    validate_pin_subchannel_map_i32, validate_subchannel_csr_i32,
+};
+use rayon::prelude::*;
+use std::cmp::Ordering;
 
-fn swirl_sign_f64(sd: i8) -> f64 {
-    match sd.cmp(&0) {
-        Ordering::Greater => 1.0,
-        Ordering::Less => -1.0,
-        Ordering::Equal => 0.0,
-    }
-}
+// - structures section                                                               - //
 
 /// Configuration for the 546-/186-subchannel wire-wrapped bundle solver.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +57,7 @@ pub struct SubchannelConfig {
 }
 
 impl Default for SubchannelConfig {
+    // required functions
     fn default() -> Self {
         Self {
             enable_wire_mixing: true,
@@ -166,10 +161,252 @@ pub struct SubchannelAssemblySolution {
     pub energy_balance_rel_err: f64,
 }
 
-fn validate_assembly_spec(spec: &SubchannelAssemblySpec) -> Result<(), SolverErr> {
+/// Layer-constant EOS, mixing, conduction, swirl, and optional transient storage coefficients.
+struct LayerCouplingConsts<'a> {
+    eos: SodiumFinkLeibowitz,
+    p_layer_pa: Pascal,
+    dz_m: f64,
+    mix_coeff: f64,
+    cond_coeff: f64,
+    swirl_coeff: f64,
+    h_prev_layer: Option<&'a [f64]>,
+    cap_layer: Option<&'a [f64]>,
+    q_ref_w: f64,
+}
+
+/// Flat `[pin * n_axial + iz]` and `[(pin * n_axial + iz) * n_radial + k]` pin temperature arrays `[K]`.
+struct SubchannelPinFields {
+    fuel_avg: Vec<f64>,
+    fuel_max: Vec<f64>,
+    clad_in: Vec<f64>,
+    clad_out: Vec<f64>,
+    na_pin: Vec<f64>,
+    shells: Vec<f64>,
+}
+
+/// Flat `[sc * n_axial + iz]` subchannel coolant enthalpy/temperature/density arrays and per-layer `mu`.
+struct SubchannelFluidFields {
+    h_na_sub: Vec<f64>,
+    t_na_sub: Vec<f64>,
+    rho_na_sub: Vec<f64>,
+    mu_layer: Vec<f64>,
+}
+
+/// Tier 2a [`ThermalHydraulicsModel`] coupling the full-core [`MultiChannelThModel`] (`941` pins)
+/// with 271-pin / 546-subchannel Cheng–Todreas wire-wrap zoom on selected limiting assemblies.
+#[derive(Clone, Debug)]
+pub struct SubchannelThModel {
+    /// Core-wide multi-channel thermal-hydraulics model supplying flow split & all 919/941 pins.
+    pub core_model: MultiChannelThModel,
+    /// Indices of zoomed subassemblies (`0..core_model.n_channels()`, e.g. top `1..=7` MOX SAs).
+    pub zoom_sa_indices: Vec<usize>,
+    /// Per-zoom assembly subchannel & pin specifications (`len == zoom_sa_indices.len()`).
+    pub zoom_specs: Vec<SubchannelAssemblySpec>,
+    /// Per-zoom intra-assembly pin form factors (`len[z] == n_pins`, mean == `1.0`).
+    pub zoom_pin_factors: Vec<Vec<f64>>,
+    /// Subchannel solver options.
+    pub sub_cfg: SubchannelConfig,
+}
+
+impl SubchannelThModel {
+    // constructors
+    /// Constructs a validated Tier 2a [`SubchannelThModel`] wrapping `core_model` with parallel
+    /// 546-/186-subchannel zooms on `zoom_sa_indices`.
+    ///
+    /// # Errors
+    /// Returns [`ThError::InvalidInput`] on length mismatches, out-of-range assembly indices,
+    /// duplicate zoom indices, invalid pin form factors, or invalid `SubchannelAssemblySpec`.
+    pub fn try_new(
+        core_model: MultiChannelThModel,
+        zoom_sa_indices: Vec<usize>,
+        zoom_specs: Vec<SubchannelAssemblySpec>,
+        zoom_pin_factors: Vec<Vec<f64>>,
+        sub_cfg: SubchannelConfig,
+    ) -> Result<Self, ThError> {
+        let n_ch = core_model.channels.len();
+        let nz = core_model.n_axial;
+        if zoom_sa_indices.len() != zoom_specs.len()
+            || zoom_sa_indices.len() != zoom_pin_factors.len()
+        {
+            return Err(ThError::InvalidInput(
+                "SubchannelThModel zoom vector lengths mismatch".to_owned(),
+            ));
+        }
+        for (idx, (&sa, spec)) in
+            zoom_sa_indices.iter().zip(zoom_specs.iter()).enumerate()
+        {
+            if sa >= n_ch || zoom_sa_indices[..idx].contains(&sa) {
+                return Err(ThError::InvalidInput(format!(
+                    "invalid or duplicate zoom assembly index {sa}"
+                )));
+            }
+            validate_assembly_spec(spec)?;
+            if spec.dz_m.len() != nz {
+                return Err(ThError::InvalidInput(format!(
+                    "zoom SA {sa} axial layers {} != core {nz}",
+                    spec.dz_m.len()
+                )));
+            }
+            let ff = &zoom_pin_factors[idx];
+            if ff.len() != spec.graph.n_pins
+                || ff.iter().any(|&v| !v.is_finite() || v <= 0.0)
+            {
+                return Err(ThError::InvalidInput(format!(
+                    "zoom SA {sa} pin form factors invalid"
+                )));
+            }
+        }
+        Ok(Self {
+            core_model,
+            zoom_sa_indices,
+            zoom_specs,
+            zoom_pin_factors,
+            sub_cfg,
+        })
+    }
+
+    // functions
+    /// Distributes assembly axial power `[W]` across `n_pins` using normalized pin form factors.
+    fn build_zoom_pin_power(
+        core_power_w: &[f64],
+        sa: usize,
+        nz: usize,
+        n_pins: usize,
+        pin_factors: &[f64],
+    ) -> Vec<f64> {
+        let ff_mean = pin_factors.iter().sum::<f64>() / usize_to_f64(n_pins);
+        let mut pin_power_w = vec![0.0_f64; n_pins * nz];
+        for (pin, &ff) in pin_factors.iter().enumerate() {
+            let w_pin = (ff / ff_mean) / usize_to_f64(n_pins);
+            for iz in 0..nz {
+                pin_power_w[pin * nz + iz] = core_power_w[sa * nz + iz] * w_pin;
+            }
+        }
+        pin_power_w
+    }
+
+    /// Executes full-detail 546-/186-subchannel + explicit 271-/91-pin steady solves in parallel for
+    /// every zoomed assembly using converged `core_th.mdot_ch`.
+    ///
+    /// # Errors
+    /// Returns [`ThError`] if any zoomed assembly solve fails convergence or safety limits.
+    pub fn solve_zoom_detailed(
+        &self,
+        core_th: &ThField,
+        power: &[f64],
+        bc: &CoreBoundaryInputs,
+    ) -> Result<Vec<(usize, SubchannelAssemblySolution)>, ThError> {
+        let nz = self.core_model.n_axial;
+        let results: Vec<Result<(usize, SubchannelAssemblySolution), ThError>> = (0
+            ..self.zoom_sa_indices.len())
+            .into_par_iter()
+            .map(|k| {
+                let sa = self.zoom_sa_indices[k];
+                let spec = &self.zoom_specs[k];
+                let pin_power = Self::build_zoom_pin_power(
+                    power,
+                    sa,
+                    nz,
+                    spec.graph.n_pins,
+                    &self.zoom_pin_factors[k],
+                );
+                let sol = solve_subchannel_assembly_steady(
+                    spec,
+                    &pin_power,
+                    core_th.mdot_ch[sa].get(),
+                    bc.t_in[sa].get(),
+                    bc.p_out.get(),
+                    &self.sub_cfg,
+                )?;
+                Ok((sa, sol))
+            })
+            .collect();
+        results.into_iter().collect()
+    }
+}
+
+impl ThermalHydraulicsModel for SubchannelThModel {
+    // required functions
+    fn solve_steady(
+        &self,
+        power: &[f64],
+        bc: &CoreBoundaryInputs,
+    ) -> Result<ThField, atome_data::DataError> {
+        let mut field = self.core_model.solve_steady(power, bc)?;
+        let nz = self.core_model.n_axial;
+        let zoom_sols = self.solve_zoom_detailed(&field, power, bc)?;
+        for (sa, sol) in zoom_sols {
+            for iz in 0..nz {
+                let mut fmax = f64::NEG_INFINITY;
+                let mut cimax = f64::NEG_INFINITY;
+                let mut comax = f64::NEG_INFINITY;
+                for pin in 0..sol.n_pins {
+                    let idx = pin * nz + iz;
+                    fmax = fmax.max(sol.t_fuel_max_pin_k[idx]);
+                    cimax = cimax.max(sol.t_clad_in_pin_k[idx]);
+                    comax = comax.max(sol.t_clad_out_pin_k[idx]);
+                }
+                let ch_idx = sa * nz + iz;
+                field.t_fuel_max[ch_idx] = Kelvin::new(fmax);
+                field.t_clad_inner[ch_idx] = Kelvin::new(cimax);
+                field.t_clad_outer[ch_idx] = Kelvin::new(comax);
+                field.boiling_margin[ch_idx] = Kelvin::new(
+                    field.boiling_margin[ch_idx]
+                        .get()
+                        .min(sol.min_boil_margin_k),
+                );
+            }
+        }
+        Ok(field)
+    }
+
+    fn step_implicit(
+        &self,
+        prev: &ThField,
+        power: &[f64],
+        bc: &CoreBoundaryInputs,
+        dt: f64,
+    ) -> Result<ThField, atome_data::DataError> {
+        let mut field = self.core_model.step_implicit(prev, power, bc, dt)?;
+        let nz = self.core_model.n_axial;
+        let zoom_sols = self.solve_zoom_detailed(&field, power, bc)?;
+        for (sa, sol) in zoom_sols {
+            for iz in 0..nz {
+                let mut fmax = f64::NEG_INFINITY;
+                let mut cimax = f64::NEG_INFINITY;
+                let mut comax = f64::NEG_INFINITY;
+                for pin in 0..sol.n_pins {
+                    let idx = pin * nz + iz;
+                    fmax = fmax.max(sol.t_fuel_max_pin_k[idx]);
+                    cimax = cimax.max(sol.t_clad_in_pin_k[idx]);
+                    comax = comax.max(sol.t_clad_out_pin_k[idx]);
+                }
+                let ch_idx = sa * nz + iz;
+                field.t_fuel_max[ch_idx] = Kelvin::new(fmax);
+                field.t_clad_inner[ch_idx] = Kelvin::new(cimax);
+                field.t_clad_outer[ch_idx] = Kelvin::new(comax);
+            }
+        }
+        Ok(field)
+    }
+}
+
+// - functions section                                                                - //
+
+/// Maps signed perimeter wire-wrap swirl direction `(-1, 0, +1)` to `f64`.
+fn swirl_sign_f64(sd: i8) -> f64 {
+    match sd.cmp(&0) {
+        Ordering::Greater => 1.0,
+        Ordering::Less => -1.0,
+        Ordering::Equal => 0.0,
+    }
+}
+
+/// Validates axial layer heights, loss coefficients, `C29` CSR invariants, and `SoA` index bounds.
+fn validate_assembly_spec(spec: &SubchannelAssemblySpec) -> Result<(), ThError> {
     let g = &spec.graph;
     if spec.dz_m.is_empty() || spec.dz_m.iter().any(|&dz| !dz.is_finite() || dz <= 0.0) {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "SubchannelAssemblySpec dz_m must be non-empty and > 0".to_owned(),
         ));
     }
@@ -178,7 +415,7 @@ fn validate_assembly_spec(spec: &SubchannelAssemblySpec) -> Result<(), SolverErr
         || !spec.boiling_margin_k.is_finite()
         || spec.boiling_margin_k < 0.0
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "invalid orifice loss or boiling margin".to_owned(),
         ));
     }
@@ -196,14 +433,15 @@ fn validate_assembly_spec(spec: &SubchannelAssemblySpec) -> Result<(), SolverErr
             &g.sub_pin_col_idx,
         )
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "SubchannelGraph CSR failed C29 validation".to_owned(),
         ));
     }
     if subchannel_soa_len(1, g.n_sub, spec.dz_m.len()).is_none()
-        || pin_shell_soa_len(1, g.n_pins, spec.dz_m.len(), spec.pin_mesh.geom.n_radial()).is_none()
+        || pin_shell_soa_len(1, g.n_pins, spec.dz_m.len(), spec.pin_mesh.geom.n_radial())
+            .is_none()
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "Subchannel SoA dimensions overflow usize".to_owned(),
         ));
     }
@@ -214,14 +452,14 @@ fn validate_assembly_spec(spec: &SubchannelAssemblySpec) -> Result<(), SolverErr
 /// and normalized per-subchannel sodium mass flow rates `mdot_sub` summing exactly to `mdot_sa`.
 ///
 /// # Errors
-/// Returns [`SolverErr::InvalidInput`] if mass flow, properties, or bundle hydraulic ratios fail
+/// Returns [`ThError::InvalidInput`] if mass flow, properties, or bundle hydraulic ratios fail
 /// domain validation.
 pub fn compute_subchannel_flow_split(
     graph: &SubchannelGraph,
     mdot_sa_kg_s: f64,
     rho_b_kg_m3: f64,
     mu_b_pa_s: f64,
-) -> Result<([f64; 3], Vec<f64>), SolverErr> {
+) -> Result<([f64; 3], Vec<f64>), ThError> {
     if !mdot_sa_kg_s.is_finite()
         || mdot_sa_kg_s <= 0.0
         || !rho_b_kg_m3.is_finite()
@@ -229,7 +467,7 @@ pub fn compute_subchannel_flow_split(
         || !mu_b_pa_s.is_finite()
         || mu_b_pa_s <= 0.0
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "subchannel flow-split inputs must be finite and > 0".to_owned(),
         ));
     }
@@ -259,7 +497,8 @@ pub fn compute_subchannel_flow_split(
     let mut mdot_sub = Vec::with_capacity(graph.n_sub);
     let mut raw_sum = 0.0_f64;
     for (&kind, &area) in graph.sub_kind.iter().zip(graph.area_m2.iter()) {
-        let m = mdot_sa_kg_s * (area * flow_split_x[usize::from(kind)]) / graph.bundle.a_flow_m2;
+        let m = mdot_sa_kg_s * (area * flow_split_x[usize::from(kind)])
+            / graph.bundle.a_flow_m2;
         raw_sum += m;
         mdot_sub.push(m);
     }
@@ -270,13 +509,14 @@ pub fn compute_subchannel_flow_split(
     Ok((flow_split_x, mdot_sub))
 }
 
+/// Evaluates Cheng–Todreas wire-mixing `(eps_1_star, c_1l, kappa_s)` and velocities `(v1, v2)` `[m/s]`.
 fn eval_bundle_mixing_params(
     graph: &SubchannelGraph,
     mdot_sa_kg_s: f64,
     rho_b: f64,
     mu_b: f64,
     flow_split_x: [f64; 3],
-) -> Result<(f64, f64, f64, f64, f64), SolverErr> {
+) -> Result<(f64, f64, f64, f64, f64), ThError> {
     let u_b = mdot_sa_kg_s / (rho_b * graph.bundle.a_flow_m2);
     let re_b = rho_b * u_b * graph.bundle.d_h_m / mu_b;
     let hw_over_d = graph.bundle.hw_over_d;
@@ -289,6 +529,7 @@ fn eval_bundle_mixing_params(
     Ok((eps_1_star, c_1l, kappa_s, v1, v2))
 }
 
+/// Returns `(start, end)` CSR slice bounds for `row` from a signed `i32` `row_ptr`.
 #[inline]
 fn csr_i32_bounds(row_ptr: &[i32], row: usize) -> (usize, usize) {
     let s = usize::try_from(row_ptr[row]).unwrap_or(0);
@@ -296,6 +537,7 @@ fn csr_i32_bounds(row_ptr: &[i32], row: usize) -> (usize, usize) {
     (s, e)
 }
 
+/// Scatters axial-layer `iz` pin powers `[W]` into subchannel heat loads `q_sub` `[W]` via `sub_pin` CSR.
 fn gather_layer_subchannel_heat(
     graph: &SubchannelGraph,
     pin_power_w: &[f64],
@@ -315,18 +557,8 @@ fn gather_layer_subchannel_heat(
     }
 }
 
-struct LayerCouplingConsts<'a> {
-    eos: SodiumFinkLeibowitz,
-    p_layer_pa: Pascal,
-    dz_m: f64,
-    mix_coeff: f64,
-    cond_coeff: f64,
-    swirl_coeff: f64,
-    h_prev_layer: Option<&'a [f64]>,
-    cap_layer: Option<&'a [f64]>,
-    q_ref_w: f64,
-}
-
+/// Solves coupled horizontal mixing, conduction, and perimeter swirl enthalpy on one axial layer
+/// via Gauss–Seidel, updating `h_cur` `[J/kg]`, `t_cur` `[K]`, and `cp_cur` `[J/(kg*K)]` in place.
 #[allow(
     clippy::too_many_arguments,
     reason = "Gauss-Seidel subchannel axial-layer enthalpy update operating on flat CSR/SoA slices"
@@ -342,7 +574,7 @@ fn solve_subchannel_layer_enthalpy(
     h_cur: &mut [f64],
     t_cur: &mut [f64],
     cp_cur: &mut [f64],
-) -> Result<(), SolverErr> {
+) -> Result<(), ThError> {
     let n_sub = graph.n_sub;
     for i in 0..n_sub {
         t_cur[i] = c
@@ -378,6 +610,8 @@ fn solve_subchannel_layer_enthalpy(
 
                 let sd = swirl_sign_f64(sw_dir);
                 if sd != 0.0 {
+                    // Upwind perimeter swirl: outgoing (`sd > 0`) stays implicit on diag;
+                    // incoming (`sd < 0`) pulls neighbor enthalpy explicitly into the residual.
                     let m_swirl = c.swirl_coeff * gap_w * c.dz_m;
                     if sd > 0.0 {
                         m_sw_net += m_swirl;
@@ -401,6 +635,8 @@ fn solve_subchannel_layer_enthalpy(
             max_rel = max_rel.max(dh.abs() / h_ref).max(res.abs() / q_scale);
         }
         if max_rel <= cfg.layer_tol_rel {
+            // Inter-subchannel mixing, conduction, and swirl telescope to zero globally;
+            // apply a uniform enthalpy shift to close the layer energy balance to FP64 precision.
             let mut bal_num = 0.0_f64;
             let mut bal_den = 0.0_f64;
             for i in 0..n_sub {
@@ -426,11 +662,13 @@ fn solve_subchannel_layer_enthalpy(
             return Ok(());
         }
     }
-    Err(SolverErr::NonConverged(
+    Err(ThError::NonConverged(
         "subchannel layer enthalpy Gauss-Seidel did not converge".to_owned(),
     ))
 }
 
+/// Computes bulk axial bundle pressure drop `[Pa]` (friction + gravity + inlet orifice)
+/// and minimum sodium subcooling margin `[K]` across all subchannels and layers.
 #[allow(
     clippy::too_many_arguments,
     reason = "computes pressure drop and subchannel boiling margin using bulk sodium hydraulics"
@@ -443,7 +681,7 @@ fn eval_subchannel_dp_and_margins(
     t_na_sub_k: &[f64],
     rho_na_sub: &[f64],
     mu_na_ref: &[f64],
-) -> Result<(f64, f64), SolverErr> {
+) -> Result<(f64, f64), ThError> {
     let n_sub = spec.graph.n_sub;
     let n_axial = spec.dz_m.len();
     let a_c = spec.graph.bundle.a_flow_m2;
@@ -459,8 +697,8 @@ fn eval_subchannel_dp_and_margins(
         let u_b = mdot_sa_kg_s / (rho_layer * a_c);
         let re_b = rho_layer * u_b * spec.graph.bundle.d_h_m / mu_na_ref[iz];
         let f_b = spec.graph.bundle.friction_factor(re_b)?;
-        dp_dz[iz] =
-            (f_b / spec.graph.bundle.d_h_m) * 0.5 * rho_layer * u_b * u_b + rho_layer * GRAVITY_G0;
+        dp_dz[iz] = (f_b / spec.graph.bundle.d_h_m) * 0.5 * rho_layer * u_b * u_b
+            + rho_layer * GRAVITY_G0;
     }
 
     let mut p_layer = vec![p_out_pa; n_axial];
@@ -487,24 +725,11 @@ fn eval_subchannel_dp_and_margins(
     Ok((total_dp, min_margin))
 }
 
-struct SubchannelPinFields {
-    fuel_avg: Vec<f64>,
-    fuel_max: Vec<f64>,
-    clad_in: Vec<f64>,
-    clad_out: Vec<f64>,
-    na_pin: Vec<f64>,
-    shells: Vec<f64>,
-}
-
-struct SubchannelFluidFields {
-    h_na_sub: Vec<f64>,
-    t_na_sub: Vec<f64>,
-    rho_na_sub: Vec<f64>,
-    mu_layer: Vec<f64>,
-}
-
+/// Computes perimeter-weighted coolant `T_Na` per pin from `pin_sub` CSR and solves all radial
+/// pins in parallel via `TDMA` (steady or implicit transient step).
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "computes perimeter-weighted sodium temperature and convective HTC for each explicit pin"
 )]
 fn gather_pin_coolant_and_solve_pins(
@@ -516,7 +741,7 @@ fn gather_pin_coolant_and_solve_pins(
     pin_power_w: &[f64],
     prev_step: Option<(&SubchannelAssemblySolution, f64)>,
     cfg: &SubchannelConfig,
-) -> Result<SubchannelPinFields, SolverErr> {
+) -> Result<SubchannelPinFields, ThError> {
     let n_pins = spec.graph.n_pins;
     let n_axial = spec.dz_m.len();
     let n_radial = spec.pin_mesh.geom.n_radial();
@@ -566,14 +791,15 @@ fn gather_pin_coolant_and_solve_pins(
         *h_slot = h_c;
     }
 
-    let pin_rows: Vec<Result<Vec<PinSolution>, SolverErr>> = (0..n_pins)
+    let pin_rows: Vec<Result<Vec<PinSolution>, ThError>> = (0..n_pins)
         .into_par_iter()
         .map_init(
             || PinSteadyWorkspace::new(n_radial),
             |ws, pin| {
                 let mut row = Vec::with_capacity(n_axial);
                 for iz in 0..n_axial {
-                    let q_dens = pin_power_w[pin * n_axial + iz] / (v_fuel_per_m * spec.dz_m[iz]);
+                    let q_dens =
+                        pin_power_w[pin * n_axial + iz] / (v_fuel_per_m * spec.dz_m[iz]);
                     let t_na_k = t_na_pin[pin * n_axial + iz];
                     let sol = if let Some((prev_sol, dt_s)) = prev_step {
                         let p_idx = pin * n_axial + iz;
@@ -594,7 +820,8 @@ fn gather_pin_coolant_and_solve_pins(
                             &cfg.pin_cfg,
                         )?
                     } else {
-                        let t_init = row.last().map(|p: &PinSolution| p.t_shells.as_slice());
+                        let t_init =
+                            row.last().map(|p: &PinSolution| p.t_shells.as_slice());
                         solve_pin_steady_with_ws(
                             &spec.pin_mesh,
                             q_dens,
@@ -642,6 +869,7 @@ fn gather_pin_coolant_and_solve_pins(
     })
 }
 
+/// Reduces outlet extrema, peak fuel/clad temperatures, and packs [`SubchannelAssemblySolution`].
 #[allow(
     clippy::too_many_arguments,
     reason = "packs converged subchannel fluid and pin SoA fields into SubchannelAssemblySolution"
@@ -735,7 +963,7 @@ fn finalize_assembly_solution(
 /// state for one assembly (`546` subchannels / `271` MOX pins or `186` subchannels / `91` RB pins).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if inputs, geometry/CSR checks, mixing parameters, Gauss–Seidel layers,
+/// Returns [`ThError`] if inputs, geometry/CSR checks, mixing parameters, Gauss–Seidel layers,
 /// energy balance (`< 1e-11`), boiling margin, or pin solidus limits fail.
 #[allow(
     clippy::too_many_arguments,
@@ -748,15 +976,23 @@ pub fn solve_subchannel_assembly_steady(
     t_in_k: f64,
     p_out_pa: f64,
     cfg: &SubchannelConfig,
-) -> Result<SubchannelAssemblySolution, SolverErr> {
-    solve_subchannel_assembly_impl(spec, pin_power_w, mdot_sa_kg_s, t_in_k, p_out_pa, None, cfg)
+) -> Result<SubchannelAssemblySolution, ThError> {
+    solve_subchannel_assembly_impl(
+        spec,
+        pin_power_w,
+        mdot_sa_kg_s,
+        t_in_k,
+        p_out_pa,
+        None,
+        cfg,
+    )
 }
 
 /// Solves one implicit backward-Euler step `[t_n, t_{n+1}]` for one subchannel-resolved assembly
 /// without mutating `prev`.
 ///
 /// # Errors
-/// Returns [`SolverErr`] on invalid dimensions, failed convergence, boiling, or fuel/clad melting.
+/// Returns [`ThError`] on invalid dimensions, failed convergence, boiling, or fuel/clad melting.
 #[allow(
     clippy::too_many_arguments,
     reason = "public implicit subchannel step entry point taking previous solution and new BCs"
@@ -770,9 +1006,9 @@ pub fn solve_subchannel_assembly_step(
     p_out_pa: f64,
     dt_s: f64,
     cfg: &SubchannelConfig,
-) -> Result<SubchannelAssemblySolution, SolverErr> {
+) -> Result<SubchannelAssemblySolution, ThError> {
     if !dt_s.is_finite() || dt_s <= 0.0 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(ThError::InvalidInput(format!(
             "dt_s={dt_s} must be finite and > 0"
         )));
     }
@@ -781,7 +1017,7 @@ pub fn solve_subchannel_assembly_step(
         || prev.n_axial != spec.dz_m.len()
         || prev.n_radial != spec.pin_mesh.geom.n_radial()
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "previous SubchannelAssemblySolution dimensions mismatch spec".to_owned(),
         ));
     }
@@ -796,6 +1032,8 @@ pub fn solve_subchannel_assembly_step(
     )
 }
 
+/// Marches subchannel enthalpy bottom-to-top across `0..n_axial`, evaluating layer-local EOS
+/// properties and Cheng–Todreas mixing/conduction/swirl coefficients.
 #[allow(
     clippy::too_many_arguments,
     reason = "axial marcher across flat CSR/SoA subchannel slices"
@@ -813,7 +1051,7 @@ fn march_subchannel_axial_layers(
     mix: (f64, f64, f64, f64, f64),
     prev_step: Option<(&SubchannelAssemblySolution, f64)>,
     cfg: &SubchannelConfig,
-) -> Result<SubchannelFluidFields, SolverErr> {
+) -> Result<SubchannelFluidFields, ThError> {
     let n_sub = spec.graph.n_sub;
     let n_axial = spec.dz_m.len();
     let (eps_1_star, c_1l, kappa_s, v1, v2) = mix;
@@ -847,7 +1085,8 @@ fn march_subchannel_axial_layers(
         let t_layer_est = if iz == 0 {
             t_in_k
         } else {
-            t_na_sub.iter().skip(iz - 1).step_by(n_axial).sum::<f64>() / usize_to_f64(n_sub)
+            t_na_sub.iter().skip(iz - 1).step_by(n_axial).sum::<f64>()
+                / usize_to_f64(n_sub)
         };
         let tk = Kelvin::new(t_layer_est);
         let rho_l = eos.density(tk, p_ref)?;
@@ -860,7 +1099,8 @@ fn march_subchannel_axial_layers(
                 let idx = sc * n_axial + iz;
                 h_prev_l[sc] = prev.h_na_sub_j_kg[idx];
                 cap_l[sc] =
-                    prev.rho_na_sub_kg_m3[idx] * spec.graph.area_m2[sc] * spec.dz_m[iz] / dt_s;
+                    prev.rho_na_sub_kg_m3[idx] * spec.graph.area_m2[sc] * spec.dz_m[iz]
+                        / dt_s;
             }
             (Some(h_prev_l.as_slice()), Some(cap_l.as_slice()))
         } else {
@@ -917,6 +1157,7 @@ fn march_subchannel_axial_layers(
     })
 }
 
+/// Shared steady and implicit-step subchannel solver enforcing `< 1e-11` steady energy balance.
 #[allow(
     clippy::too_many_arguments,
     reason = "shared steady/implicit subchannel core marcher"
@@ -929,7 +1170,7 @@ fn solve_subchannel_assembly_impl(
     p_out_pa: f64,
     prev_step: Option<(&SubchannelAssemblySolution, f64)>,
     cfg: &SubchannelConfig,
-) -> Result<SubchannelAssemblySolution, SolverErr> {
+) -> Result<SubchannelAssemblySolution, ThError> {
     validate_assembly_spec(spec)?;
     let n_sub = spec.graph.n_sub;
     let n_pins = spec.graph.n_pins;
@@ -942,7 +1183,7 @@ fn solve_subchannel_assembly_impl(
         || !p_out_pa.is_finite()
         || p_out_pa <= 0.0
     {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "invalid pin_power_w, mdot_sa_kg_s, t_in_k, or p_out_pa".to_owned(),
         ));
     }
@@ -954,7 +1195,13 @@ fn solve_subchannel_assembly_impl(
     let mu_in = eos.viscosity(Kelvin::new(t_in_k), p_ref)?;
     let (flow_split_x, mdot_sub) =
         compute_subchannel_flow_split(&spec.graph, mdot_sa_kg_s, rho_in, mu_in)?;
-    let mix = eval_bundle_mixing_params(&spec.graph, mdot_sa_kg_s, rho_in, mu_in, flow_split_x)?;
+    let mix = eval_bundle_mixing_params(
+        &spec.graph,
+        mdot_sa_kg_s,
+        rho_in,
+        mu_in,
+        flow_split_x,
+    )?;
     let fluid = march_subchannel_axial_layers(
         spec,
         eos,
@@ -994,7 +1241,7 @@ fn solve_subchannel_assembly_impl(
     let energy_balance_rel_err =
         (advected_w + storage_w - total_power_w).abs() / total_power_w.abs().max(1.0);
     if prev_step.is_none() && energy_balance_rel_err > 1.0e-11 {
-        return Err(SolverErr::NonConverged(format!(
+        return Err(ThError::NonConverged(format!(
             "subchannel energy balance rel error {energy_balance_rel_err:.3e} > 1e-11"
         )));
     }
@@ -1033,192 +1280,9 @@ fn solve_subchannel_assembly_impl(
     ))
 }
 
-/// Tier 2a [`ThermalHydraulicsModel`] coupling the full-core [`MultiChannelThModel`] (`941` pins)
-/// with 271-pin / 546-subchannel Cheng–Todreas wire-wrap zoom on selected limiting assemblies.
-#[derive(Clone, Debug)]
-pub struct SubchannelThModel {
-    /// Core-wide multi-channel thermal-hydraulics model supplying flow split & all 919/941 pins.
-    pub core_model: MultiChannelThModel,
-    /// Indices of zoomed subassemblies (`0..core_model.n_channels()`, e.g. top `1..=7` MOX SAs).
-    pub zoom_sa_indices: Vec<usize>,
-    /// Per-zoom assembly subchannel & pin specifications (`len == zoom_sa_indices.len()`).
-    pub zoom_specs: Vec<SubchannelAssemblySpec>,
-    /// Per-zoom intra-assembly pin form factors (`len[z] == n_pins`, mean == `1.0`).
-    pub zoom_pin_factors: Vec<Vec<f64>>,
-    /// Subchannel solver options.
-    pub sub_cfg: SubchannelConfig,
-}
-
-impl SubchannelThModel {
-    /// Constructs a validated Tier 2a [`SubchannelThModel`] wrapping `core_model` with parallel
-    /// 546-/186-subchannel zooms on `zoom_sa_indices`.
-    ///
-    /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] on length mismatches, out-of-range assembly indices,
-    /// duplicate zoom indices, invalid pin form factors, or invalid `SubchannelAssemblySpec`.
-    pub fn try_new(
-        core_model: MultiChannelThModel,
-        zoom_sa_indices: Vec<usize>,
-        zoom_specs: Vec<SubchannelAssemblySpec>,
-        zoom_pin_factors: Vec<Vec<f64>>,
-        sub_cfg: SubchannelConfig,
-    ) -> Result<Self, SolverErr> {
-        let n_ch = core_model.channels.len();
-        let nz = core_model.n_axial;
-        if zoom_sa_indices.len() != zoom_specs.len()
-            || zoom_sa_indices.len() != zoom_pin_factors.len()
-        {
-            return Err(SolverErr::InvalidInput(
-                "SubchannelThModel zoom vector lengths mismatch".to_owned(),
-            ));
-        }
-        for (idx, (&sa, spec)) in zoom_sa_indices.iter().zip(zoom_specs.iter()).enumerate() {
-            if sa >= n_ch || zoom_sa_indices[..idx].contains(&sa) {
-                return Err(SolverErr::InvalidInput(format!(
-                    "invalid or duplicate zoom assembly index {sa}"
-                )));
-            }
-            validate_assembly_spec(spec)?;
-            if spec.dz_m.len() != nz {
-                return Err(SolverErr::InvalidInput(format!(
-                    "zoom SA {sa} axial layers {} != core {nz}",
-                    spec.dz_m.len()
-                )));
-            }
-            let ff = &zoom_pin_factors[idx];
-            if ff.len() != spec.graph.n_pins || ff.iter().any(|&v| !v.is_finite() || v <= 0.0) {
-                return Err(SolverErr::InvalidInput(format!(
-                    "zoom SA {sa} pin form factors invalid"
-                )));
-            }
-        }
-        Ok(Self {
-            core_model,
-            zoom_sa_indices,
-            zoom_specs,
-            zoom_pin_factors,
-            sub_cfg,
-        })
-    }
-
-    fn build_zoom_pin_power(
-        core_power_w: &[f64],
-        sa: usize,
-        nz: usize,
-        n_pins: usize,
-        pin_factors: &[f64],
-    ) -> Vec<f64> {
-        let ff_mean = pin_factors.iter().sum::<f64>() / usize_to_f64(n_pins);
-        let mut pin_power_w = vec![0.0_f64; n_pins * nz];
-        for (pin, &ff) in pin_factors.iter().enumerate() {
-            let w_pin = (ff / ff_mean) / usize_to_f64(n_pins);
-            for iz in 0..nz {
-                pin_power_w[pin * nz + iz] = core_power_w[sa * nz + iz] * w_pin;
-            }
-        }
-        pin_power_w
-    }
-
-    /// Executes full-detail 546-/186-subchannel + explicit 271-/91-pin steady solves in parallel for
-    /// every zoomed assembly using converged `core_th.mdot_ch`.
-    ///
-    /// # Errors
-    /// Returns [`SolverErr`] if any zoomed assembly solve fails convergence or safety limits.
-    pub fn solve_zoom_detailed(
-        &self,
-        core_th: &ThField,
-        power: &[f64],
-        bc: &CoreBoundaryInputs,
-    ) -> Result<Vec<(usize, SubchannelAssemblySolution)>, SolverErr> {
-        let nz = self.core_model.n_axial;
-        let results: Vec<Result<(usize, SubchannelAssemblySolution), SolverErr>> =
-            (0..self.zoom_sa_indices.len())
-                .into_par_iter()
-                .map(|k| {
-                    let sa = self.zoom_sa_indices[k];
-                    let spec = &self.zoom_specs[k];
-                    let pin_power = Self::build_zoom_pin_power(
-                        power,
-                        sa,
-                        nz,
-                        spec.graph.n_pins,
-                        &self.zoom_pin_factors[k],
-                    );
-                    let sol = solve_subchannel_assembly_steady(
-                        spec,
-                        &pin_power,
-                        core_th.mdot_ch[sa].get(),
-                        bc.t_in[sa].get(),
-                        bc.p_out.get(),
-                        &self.sub_cfg,
-                    )?;
-                    Ok((sa, sol))
-                })
-                .collect();
-        results.into_iter().collect()
-    }
-}
-
-impl ThermalHydraulicsModel for SubchannelThModel {
-    fn solve_steady(&self, power: &[f64], bc: &CoreBoundaryInputs) -> Result<ThField, SolverErr> {
-        let mut field = self.core_model.solve_steady(power, bc)?;
-        let nz = self.core_model.n_axial;
-        let zoom_sols = self.solve_zoom_detailed(&field, power, bc)?;
-        for (sa, sol) in zoom_sols {
-            for iz in 0..nz {
-                let mut fmax = f64::NEG_INFINITY;
-                let mut cimax = f64::NEG_INFINITY;
-                let mut comax = f64::NEG_INFINITY;
-                for pin in 0..sol.n_pins {
-                    let idx = pin * nz + iz;
-                    fmax = fmax.max(sol.t_fuel_max_pin_k[idx]);
-                    cimax = cimax.max(sol.t_clad_in_pin_k[idx]);
-                    comax = comax.max(sol.t_clad_out_pin_k[idx]);
-                }
-                let ch_idx = sa * nz + iz;
-                field.t_fuel_max[ch_idx] = Kelvin::new(fmax);
-                field.t_clad_inner[ch_idx] = Kelvin::new(cimax);
-                field.t_clad_outer[ch_idx] = Kelvin::new(comax);
-                field.boiling_margin[ch_idx] = Kelvin::new(
-                    field.boiling_margin[ch_idx]
-                        .get()
-                        .min(sol.min_boil_margin_k),
-                );
-            }
-        }
-        Ok(field)
-    }
-
-    fn step_implicit(
-        &self,
-        prev: &ThField,
-        power: &[f64],
-        bc: &CoreBoundaryInputs,
-        dt: f64,
-    ) -> Result<ThField, SolverErr> {
-        let mut field = self.core_model.step_implicit(prev, power, bc, dt)?;
-        let nz = self.core_model.n_axial;
-        let zoom_sols = self.solve_zoom_detailed(&field, power, bc)?;
-        for (sa, sol) in zoom_sols {
-            for iz in 0..nz {
-                let mut fmax = f64::NEG_INFINITY;
-                let mut cimax = f64::NEG_INFINITY;
-                let mut comax = f64::NEG_INFINITY;
-                for pin in 0..sol.n_pins {
-                    let idx = pin * nz + iz;
-                    fmax = fmax.max(sol.t_fuel_max_pin_k[idx]);
-                    cimax = cimax.max(sol.t_clad_in_pin_k[idx]);
-                    comax = comax.max(sol.t_clad_out_pin_k[idx]);
-                }
-                let ch_idx = sa * nz + iz;
-                field.t_fuel_max[ch_idx] = Kelvin::new(fmax);
-                field.t_clad_inner[ch_idx] = Kelvin::new(cimax);
-                field.t_clad_outer[ch_idx] = Kelvin::new(comax);
-            }
-        }
-        Ok(field)
-    }
-}
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -1234,7 +1298,8 @@ mod tests {
             dz_m: vec![0.10_f64; nz],
             k_orif_inlet: k_orif,
             boiling_margin_k: 10.0,
-            pin_mesh: RadialMesh::try_new(PinGeometry::superphenix_mox(20, 8)).expect("mox mesh"),
+            pin_mesh: RadialMesh::try_new(PinGeometry::superphenix_mox(20, 8))
+                .expect("mox mesh"),
             fuel: MoxFuelSpec::superphenix_ic(),
             clad: Clad316TiSpec::default(),
             gap: GapModel::default(),
@@ -1255,7 +1320,8 @@ mod tests {
             &mox.adj_col_idx
         ));
         assert!(
-            (mox.area_m2.iter().sum::<f64>() - mox.bundle.a_flow_m2).abs() / mox.bundle.a_flow_m2
+            (mox.area_m2.iter().sum::<f64>() - mox.bundle.a_flow_m2).abs()
+                / mox.bundle.a_flow_m2
                 < 1.0e-13
         );
         assert!(
@@ -1273,7 +1339,8 @@ mod tests {
         assert_eq!(rb.n_sub, 186);
         assert_eq!((rb.n_interior, rb.n_edge, rb.n_corner), (150, 30, 6));
         assert!(
-            (rb.area_m2.iter().sum::<f64>() - rb.bundle.a_flow_m2).abs() / rb.bundle.a_flow_m2
+            (rb.area_m2.iter().sum::<f64>() - rb.bundle.a_flow_m2).abs()
+                / rb.bundle.a_flow_m2
                 < 1.0e-13
         );
     }
@@ -1288,7 +1355,8 @@ mod tests {
             let x_rel = spec.graph.pin_x_m[p] / (0.5 * spec.graph.bundle.d_flat_in_m);
             let tilt = (1.0 + 0.25 * x_rel).max(0.5);
             for iz in 0..10 {
-                let ax = 0.6 + (std::f64::consts::PI * (usize_to_f64(iz) + 0.5) / 10.0).sin();
+                let ax =
+                    0.6 + (std::f64::consts::PI * (usize_to_f64(iz) + 0.5) / 10.0).sin();
                 let v = tilt * ax;
                 tilted_pin_power[p * 10 + iz] = v;
                 weight_sum += v;
@@ -1388,8 +1456,8 @@ mod tests {
                 .expect("channel spec")
             })
             .collect();
-        let core =
-            MultiChannelThModel::try_new(chs, vec![], ThModelConfig::default()).expect("core");
+        let core = MultiChannelThModel::try_new(chs, vec![], ThModelConfig::default())
+            .expect("core");
         let z0 = make_mox_spec(nz, 16.5);
         let z1 = make_mox_spec(nz, 16.5);
         let ff: Vec<f64> = (0..271)
@@ -1434,7 +1502,8 @@ mod tests {
             let x_rel = spec.graph.pin_x_m[p] / (0.5 * spec.graph.bundle.d_flat_in_m);
             let tilt = (1.0 + 0.25 * x_rel).max(0.5);
             for iz in 0..10 {
-                let ax = 0.6 + (std::f64::consts::PI * (usize_to_f64(iz) + 0.5) / 10.0).sin();
+                let ax =
+                    0.6 + (std::f64::consts::PI * (usize_to_f64(iz) + 0.5) / 10.0).sin();
                 let v = tilt * ax;
                 tilted_pin_power[p * 10 + iz] = v;
                 weight_sum += v;
@@ -1479,7 +1548,8 @@ mod tests {
                 / sol.mdot_sa_kg_s
         };
         assert!(
-            (h_mean(&sol_swirl) - h_mean(&sol_noswirl)).abs() / h_mean(&sol_swirl).abs() < 1.0e-12,
+            (h_mean(&sol_swirl) - h_mean(&sol_noswirl)).abs() / h_mean(&sol_swirl).abs()
+                < 1.0e-12,
             "bulk outlet enthalpy shifted: {} vs {}",
             h_mean(&sol_swirl),
             h_mean(&sol_noswirl)
@@ -1514,8 +1584,10 @@ mod tests {
             }
         }
         let cfg = SubchannelConfig::default();
-        let steady = solve_subchannel_assembly_steady(&spec, &pin_power, 42.7, 668.15, 2.0e5, &cfg)
-            .expect("steady");
+        let steady = solve_subchannel_assembly_steady(
+            &spec, &pin_power, 42.7, 668.15, 2.0e5, &cfg,
+        )
+        .expect("steady");
         let steady_snap = steady.clone();
 
         let null_step = solve_subchannel_assembly_step(
@@ -1579,9 +1651,10 @@ mod tests {
             *v *= 4.5e6_f64 / mox_wsum;
         }
         let cfg = SubchannelConfig::default();
-        let mox_sol =
-            solve_subchannel_assembly_steady(&mox_spec, &mox_pwr, 32.0, 668.15, 2.0e5, &cfg)
-                .expect("coarse mox solve");
+        let mox_sol = solve_subchannel_assembly_steady(
+            &mox_spec, &mox_pwr, 32.0, 668.15, 2.0e5, &cfg,
+        )
+        .expect("coarse mox solve");
         assert!(
             mox_sol.energy_balance_rel_err < 1.0e-13,
             "coarse MOX balance {} >= 1e-13",
@@ -1607,8 +1680,9 @@ mod tests {
                 rb_pwr[p * 10 + iz] = rb_pin;
             }
         }
-        let rb_sol = solve_subchannel_assembly_steady(&rb_spec, &rb_pwr, 2.9, 668.15, 2.0e5, &cfg)
-            .expect("coarse rb solve");
+        let rb_sol =
+            solve_subchannel_assembly_steady(&rb_spec, &rb_pwr, 2.9, 668.15, 2.0e5, &cfg)
+                .expect("coarse rb solve");
         assert!(
             rb_sol.energy_balance_rel_err < 1.0e-13,
             "coarse RB balance {} >= 1e-13",

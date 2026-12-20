@@ -1,26 +1,37 @@
-//! 1D radial annular/solid fuel-pin finite-volume solver via Creusot-verified TDMA (`C11`).
+// SPDX-License-Identifier: MIT
+
+//! 1D radial annular/solid fuel-pin finite-volume solver via Creusot-verified `TDMA` (`C11`).
 //!
 //! Implements `ATOME-SPEC-01` Sec. 5.2 and `ATOME-SPEC-02` Sec. 5.1 (`eq:tdma-system`, `Proof P5a`).
+//! Assembles harmonic half-cell radial conductances across `[0..n_fuel)` and cladding
+//! `[n_fuel..n_radial)` with an interfacial Ross–Stoute gas gap, iterates Picard on `k(T)`
+//! and `h_gap(T)` via [`solve_tdma_f64`], checks solidus melt alarms, and in transient steps
+//! returns the linearized wall-heat sensitivity `-d(q'_wall)/d(T_Na)` for implicit coolant coupling.
 
-use std::sync::OnceLock;
-
-use atome_data::SolverErr;
+use crate::ThError;
+use crate::materials::{Clad316TiSpec, GapModel, MoxFuelSpec};
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::channel::check_melt_alarm_f64;
 use atome_kernel::closures::{MoxKChebyshevTable, MoxKPin};
 use atome_kernel::stall::picard_stop;
 use atome_kernel::tdma::solve_tdma_f64;
+use std::sync::OnceLock;
 
-use crate::materials::{Clad316TiSpec, GapModel, MoxFuelSpec};
+// - constants section                                                                - //
 
-fn use_mox_k_chebyshev() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| {
-        std::env::var("ATOME_MOX_K_CHEBYSHEV")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-    })
+/// Upper temperature of the fuel property correlations (Lucuta conductivity factors) `[K]`.
+const FUEL_PROPERTY_T_MAX_K: f64 = 3100.0;
+
+// - statics section                                                                  - //
+
+thread_local! {
+    static PIN_STEP_SCRATCH: std::cell::RefCell<PinStepScratch> =
+        std::cell::RefCell::new(PinStepScratch::default());
 }
 
+// - structures section                                                               - //
+
+/// Bitwise cache key for reusing a pin-constant [`MoxKChebyshevTable`] across solves.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MoxKCacheKey {
     om: u64,
@@ -29,79 +40,13 @@ struct MoxKCacheKey {
 }
 
 impl MoxKCacheKey {
+    // constructors
+    /// Packs `O/M`, porosity, and burnup IEEE-754 bit patterns into an exact equality key.
     fn from_fuel(fuel: &MoxFuelSpec) -> Self {
         Self {
             om: fuel.om_ratio.to_bits(),
             porosity: fuel.porosity.to_bits(),
             burnup: fuel.burnup_gwd_thm.to_bits(),
-        }
-    }
-}
-
-/// Pin-constant MOX thermal conductivity evaluator hoisted once per pin solve
-/// (`toward-m10.md` §3.2 E bit-exact `MoxKPin` by default, or opt-in §3.5 Chebyshev table
-/// when `ATOME_MOX_K_CHEBYSHEV=1`).
-enum PreparedFuelK<'a> {
-    Override(f64),
-    Exact {
-        pin: MoxKPin,
-        scale: f64,
-    },
-    Chebyshev {
-        table: &'a MoxKChebyshevTable,
-        scale: f64,
-    },
-}
-
-impl<'a> PreparedFuelK<'a> {
-    fn prepare(
-        fuel: &MoxFuelSpec,
-        cheb_cache: &'a mut Option<(MoxKCacheKey, Box<MoxKChebyshevTable>)>,
-    ) -> Result<Self, SolverErr> {
-        if !fuel.k_scale.is_finite() || fuel.k_scale <= 0.0 {
-            return Err(SolverErr::InvalidInput(format!(
-                "fuel k_scale={} must be finite and > 0",
-                fuel.k_scale
-            )));
-        }
-        if let Some(k) = fuel.k_override_w_mk {
-            if !k.is_finite() || k <= 0.0 {
-                return Err(SolverErr::InvalidInput(format!(
-                    "fuel k_override={k} must be finite and > 0"
-                )));
-            }
-            return Ok(Self::Override(k * fuel.k_scale));
-        }
-        let x_stoich = 2.0 - fuel.om_ratio;
-        if use_mox_k_chebyshev() {
-            let key = MoxKCacheKey::from_fuel(fuel);
-            let needs_rebuild = !matches!(cheb_cache.as_ref(), Some((k, _)) if *k == key);
-            if needs_rebuild {
-                let table =
-                    MoxKChebyshevTable::try_new(x_stoich, fuel.porosity, fuel.burnup_gwd_thm)?;
-                *cheb_cache = Some((key, Box::new(table)));
-            }
-            let (_, table) = cheb_cache.as_ref().ok_or_else(|| {
-                SolverErr::InvalidInput("missing MOX Chebyshev table".to_string())
-            })?;
-            return Ok(Self::Chebyshev {
-                table: table.as_ref(),
-                scale: fuel.k_scale,
-            });
-        }
-        let pin = MoxKPin::try_new(x_stoich, fuel.porosity, fuel.burnup_gwd_thm)?;
-        Ok(Self::Exact {
-            pin,
-            scale: fuel.k_scale,
-        })
-    }
-
-    #[inline]
-    fn eval(&self, t_k: f64) -> Result<f64, SolverErr> {
-        match self {
-            Self::Override(k) => Ok(*k),
-            Self::Exact { pin, scale } => Ok(pin.eval(t_k)? * *scale),
-            Self::Chebyshev { table, scale } => Ok(table.eval(t_k)? * *scale),
         }
     }
 }
@@ -126,6 +71,7 @@ pub struct PinGeometry {
 }
 
 impl PinGeometry {
+    // constructors
     /// Superphénix 271-pin annular MOX fuel pin (`R_in = 1.00 mm`, `R_fo = 3.57 mm`,
     /// `R_ci = 3.685 mm`, `R_co = 4.25 mm`; `0.565 mm` clad wall, `115 um` cold radial gap,
     /// `ATOME-SPEC-01` Table 1.1).
@@ -157,13 +103,14 @@ impl PinGeometry {
         }
     }
 
+    // functions
     /// Validates dimensions and node counts (`N_r >= 3`, strictly increasing radii).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if node counts, radii ordering, or `rim_cluster_ratio` are invalid.
-    pub fn validate(&self) -> Result<(), SolverErr> {
+    /// Returns `ThError::InvalidInput` if node counts, radii ordering, or `rim_cluster_ratio` are invalid.
+    pub fn validate(&self) -> Result<(), ThError> {
         if self.n_fuel < 2 || self.n_clad < 1 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(ThError::InvalidInput(format!(
                 "pin mesh requires n_fuel >= 2 and n_clad >= 1 (got {}, {})",
                 self.n_fuel, self.n_clad
             )));
@@ -177,7 +124,7 @@ impl PinGeometry {
             || self.r_ci_m < self.r_fo_m
             || self.r_co_m <= self.r_ci_m
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(ThError::InvalidInput(
                 "pin radii must satisfy 0 <= r_in < r_fo <= r_ci < r_co".to_string(),
             ));
         }
@@ -185,7 +132,7 @@ impl PinGeometry {
             || self.rim_cluster_ratio <= 0.0
             || self.rim_cluster_ratio > 2.0
         {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(ThError::InvalidInput(format!(
                 "rim_cluster_ratio={} outside (0, 2]",
                 self.rim_cluster_ratio
             )));
@@ -220,11 +167,12 @@ pub struct RadialMesh {
 }
 
 impl RadialMesh {
+    // constructors
     /// Builds fuel and cladding FVM shells (supporting uniform or rim-clustered fuel shells).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if geometry validation fails or `n_fuel` overflows `i32`.
-    pub fn try_new(geom: PinGeometry) -> Result<Self, SolverErr> {
+    /// Returns `ThError::InvalidInput` if geometry validation fails or `n_fuel` overflows `i32`.
+    pub fn try_new(geom: PinGeometry) -> Result<Self, ThError> {
         geom.validate()?;
         let nr = geom.n_radial();
         let mut r_lo = Vec::with_capacity(nr);
@@ -239,7 +187,7 @@ impl RadialMesh {
         let mut w_sum = 0.0_f64;
         for k in 0..geom.n_fuel {
             let exp = i32::try_from(geom.n_fuel - 1 - k).map_err(|_| {
-                SolverErr::InvalidInput(format!("n_fuel={} exceeds i32::MAX", geom.n_fuel))
+                ThError::InvalidInput(format!("n_fuel={} exceeds i32::MAX", geom.n_fuel))
             })?;
             let w = geom.rim_cluster_ratio.powi(exp);
             fuel_weights.push(w);
@@ -278,8 +226,8 @@ impl RadialMesh {
             cur_r = next_r;
         }
 
-        let area_fuel =
-            std::f64::consts::PI * (geom.r_fo_m * geom.r_fo_m - geom.r_in_m * geom.r_in_m);
+        let area_fuel = std::f64::consts::PI
+            * (geom.r_fo_m * geom.r_fo_m - geom.r_in_m * geom.r_in_m);
         Ok(Self {
             geom,
             r_lo,
@@ -290,16 +238,6 @@ impl RadialMesh {
             area_fuel,
         })
     }
-}
-
-/// Largest temperature update and hottest new temperature of one Picard iteration.
-fn picard_update_norms(t_cur: &[f64], t_next: &[f64]) -> (f64, f64) {
-    t_cur
-        .iter()
-        .zip(t_next)
-        .fold((0.0_f64, 0.0_f64), |(d, m), (&o, &n)| {
-            (d.max((n - o).abs()), m.max(n.abs()))
-        })
 }
 
 /// Configuration for the 1D radial pin TDMA + Picard solver.
@@ -316,6 +254,7 @@ pub struct PinSolverConfig {
 }
 
 impl Default for PinSolverConfig {
+    // required functions
     fn default() -> Self {
         Self {
             theta: 0.5,
@@ -327,6 +266,7 @@ impl Default for PinSolverConfig {
 }
 
 impl PinSolverConfig {
+    // constructors
     /// High-precision verification settings (`1e-11 K` inner Picard tolerance).
     #[must_use]
     pub fn verification() -> Self {
@@ -366,6 +306,7 @@ pub struct PinSolution {
     pub picard_iters: usize,
 }
 
+/// Interfacial temperatures and outer-wall conductance returned by [`evaluate_conductances_into`].
 #[derive(Clone, Copy, Debug)]
 struct PinScalarConductances {
     /// Series cladding-to-coolant outer conductance `G_conv` `[W/(m*K)]`.
@@ -378,6 +319,7 @@ struct PinScalarConductances {
     t_ci: f64,
 }
 
+/// Reusable scratch arrays for steady and transient radial pin `TDMA` Picard solves.
 pub(crate) struct PinSteadyWorkspace {
     pub(crate) q_shells: Vec<f64>,
     pub(crate) k_shell: Vec<f64>,
@@ -394,6 +336,8 @@ pub(crate) struct PinSteadyWorkspace {
 }
 
 impl PinSteadyWorkspace {
+    // constructors
+    /// Allocates zero-initialized workspace vectors for `nr` radial shells.
     pub(crate) fn new(nr: usize) -> Self {
         Self {
             q_shells: vec![0.0_f64; nr],
@@ -411,6 +355,8 @@ impl PinSteadyWorkspace {
         }
     }
 
+    // functions
+    /// Resizes all scratch arrays to `nr` radial shells when dimensions change.
     fn resize(&mut self, nr: usize) {
         if self.a.len() == nr {
             return;
@@ -429,8 +375,113 @@ impl PinSteadyWorkspace {
     }
 }
 
-/// Upper temperature of the fuel property correlations (Lucuta conductivity factors) `[K]`.
-const FUEL_PROPERTY_T_MAX_K: f64 = 3100.0;
+/// Reusable buffers of one transient pin step (one set per thread: the per-call allocations
+/// were `~5 %` of the coupled transient's CPU time).
+#[derive(Default)]
+struct PinStepScratch {
+    ws: Option<PinSteadyWorkspace>,
+    explicit_flux: Vec<f64>,
+    g_face_cur: Vec<f64>,
+    cheb_cache: Option<(MoxKCacheKey, Box<MoxKChebyshevTable>)>,
+}
+
+// - enumerations section                                                             - //
+
+/// Pin-constant MOX thermal conductivity evaluator hoisted once per pin solve
+/// (`toward-m10.md` §3.2 E bit-exact `MoxKPin` by default, or opt-in §3.5 Chebyshev table
+/// when `ATOME_MOX_K_CHEBYSHEV=1`).
+enum PreparedFuelK<'a> {
+    Override(f64),
+    Exact {
+        pin: MoxKPin,
+        scale: f64,
+    },
+    Chebyshev {
+        table: &'a MoxKChebyshevTable,
+        scale: f64,
+    },
+}
+
+impl<'a> PreparedFuelK<'a> {
+    // constructors
+    /// Selects override, exact [`MoxKPin`], or cached [`MoxKChebyshevTable`] for `fuel`.
+    fn prepare(
+        fuel: &MoxFuelSpec,
+        cheb_cache: &'a mut Option<(MoxKCacheKey, Box<MoxKChebyshevTable>)>,
+    ) -> Result<Self, ThError> {
+        if !fuel.k_scale.is_finite() || fuel.k_scale <= 0.0 {
+            return Err(ThError::InvalidInput(format!(
+                "fuel k_scale={} must be finite and > 0",
+                fuel.k_scale
+            )));
+        }
+        if let Some(k) = fuel.k_override_w_mk {
+            if !k.is_finite() || k <= 0.0 {
+                return Err(ThError::InvalidInput(format!(
+                    "fuel k_override={k} must be finite and > 0"
+                )));
+            }
+            return Ok(Self::Override(k * fuel.k_scale));
+        }
+        let x_stoich = 2.0 - fuel.om_ratio;
+        if use_mox_k_chebyshev() {
+            let key = MoxKCacheKey::from_fuel(fuel);
+            let needs_rebuild = !matches!(cheb_cache.as_ref(), Some((k, _)) if *k == key);
+            if needs_rebuild {
+                let table = MoxKChebyshevTable::try_new(
+                    x_stoich,
+                    fuel.porosity,
+                    fuel.burnup_gwd_thm,
+                )?;
+                *cheb_cache = Some((key, Box::new(table)));
+            }
+            let (_, table) = cheb_cache.as_ref().ok_or_else(|| {
+                ThError::InvalidInput("missing MOX Chebyshev table".to_string())
+            })?;
+            return Ok(Self::Chebyshev {
+                table: table.as_ref(),
+                scale: fuel.k_scale,
+            });
+        }
+        let pin = MoxKPin::try_new(x_stoich, fuel.porosity, fuel.burnup_gwd_thm)?;
+        Ok(Self::Exact {
+            pin,
+            scale: fuel.k_scale,
+        })
+    }
+
+    // functions
+    /// Evaluates scaled fuel thermal conductivity `k(T)` `[W/(m*K)]` at `t_k` `[K]`.
+    #[inline]
+    fn eval(&self, t_k: f64) -> Result<f64, ThError> {
+        match self {
+            Self::Override(k) => Ok(*k),
+            Self::Exact { pin, scale } => Ok(pin.eval(t_k)? * *scale),
+            Self::Chebyshev { table, scale } => Ok(table.eval(t_k)? * *scale),
+        }
+    }
+}
+
+// - functions section                                                                - //
+
+/// Lazily reads `ATOME_MOX_K_CHEBYSHEV` once to toggle the opt-in Chebyshev `k(T)` table.
+fn use_mox_k_chebyshev() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("ATOME_MOX_K_CHEBYSHEV")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    })
+}
+
+/// Largest temperature update and hottest new temperature of one Picard iteration.
+fn picard_update_norms(t_cur: &[f64], t_next: &[f64]) -> (f64, f64) {
+    t_cur
+        .iter()
+        .zip(t_next)
+        .fold((0.0_f64, 0.0_f64), |(d, m), (&o, &n)| {
+            (d.max((n - o).abs()), m.max(n.abs()))
+        })
+}
 
 /// Temperature at which the fuel properties are evaluated: `t` itself, or, when the melt alarm is
 /// off (M8c BEPU replicas), `t` held at the correlations' 3,100 K limit, so a replica past the
@@ -450,6 +501,8 @@ fn conv_conductance(mesh: &RadialMesh, h_conv_w_m2k: f64, k_last: f64) -> f64 {
         / (1.0 + h_conv_w_m2k * mesh.dr[nr - 1] / (2.0 * k_last))
 }
 
+/// Evaluates per-shell `k(T)`, reconstructed `(T_fo, T_ci)`, gap conductance `h_gap`,
+/// harmonic interior face conductances `g_face` `[W/(m*K)]`, and outer `G_conv`.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal in-place conductance evaluator reusing k_shell and g_face workspace slices"
@@ -464,7 +517,7 @@ fn evaluate_conductances_into(
     k_shell: &mut [f64],
     g_face: &mut [f64],
     config: &PinSolverConfig,
-) -> Result<PinScalarConductances, SolverErr> {
+) -> Result<PinScalarConductances, ThError> {
     let nr = mesh.geom.n_radial();
     let nf = mesh.geom.n_fuel;
     for (idx, &t) in t_state.iter().enumerate() {
@@ -492,12 +545,13 @@ fn evaluate_conductances_into(
         + h_gap_guess
             * (mesh.dr[nf - 1] / (2.0 * k_fo)
                 + (mesh.geom.r_fo_m / mesh.geom.r_ci_m) * mesh.dr[nf] / (2.0 * k_ci));
-    let g_gap_prelim = (2.0 * std::f64::consts::PI * mesh.geom.r_fo_m * h_gap_guess) / denom_gap;
-    let q_fo_flux =
-        (g_gap_prelim / (2.0 * std::f64::consts::PI * mesh.geom.r_fo_m)) * (t_f_cell - t_c_cell);
+    let g_gap_prelim =
+        (2.0 * std::f64::consts::PI * mesh.geom.r_fo_m * h_gap_guess) / denom_gap;
+    let q_fo_flux = (g_gap_prelim / (2.0 * std::f64::consts::PI * mesh.geom.r_fo_m))
+        * (t_f_cell - t_c_cell);
     let t_fo = t_f_cell - q_fo_flux * mesh.dr[nf - 1] / (2.0 * k_fo);
-    let t_ci =
-        t_c_cell + (mesh.geom.r_fo_m / mesh.geom.r_ci_m) * q_fo_flux * mesh.dr[nf] / (2.0 * k_ci);
+    let t_ci = t_c_cell
+        + (mesh.geom.r_fo_m / mesh.geom.r_ci_m) * q_fo_flux * mesh.dr[nf] / (2.0 * k_ci);
     let (t_fo_pos, t_ci_pos) = if t_fo > 100.0 && t_ci > 100.0 {
         (t_fo, t_ci)
     } else {
@@ -524,7 +578,8 @@ fn evaluate_conductances_into(
         } else {
             // Solid-solid harmonic half-cell conductance (`Proof P5a`).
             let r_iface = mesh.r_hi[k];
-            let res = mesh.dr[k] / (2.0 * k_shell[k]) + mesh.dr[k + 1] / (2.0 * k_shell[k + 1]);
+            let res =
+                mesh.dr[k] / (2.0 * k_shell[k]) + mesh.dr[k + 1] / (2.0 * k_shell[k + 1]);
             (2.0 * std::f64::consts::PI * r_iface) / res
         };
     }
@@ -539,6 +594,8 @@ fn evaluate_conductances_into(
     })
 }
 
+/// Aggregates area-weighted fuel/clad temperatures, outer wall heat flux `q''_w` `[W/m^2]`,
+/// and enforces solidus melting alarms when `check_melt` is enabled.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal helper summarizing pin shell temperatures, boundary heat flux, and melt limits"
@@ -554,7 +611,7 @@ fn summarize_pin_solution(
     fuel: &MoxFuelSpec,
     clad: &Clad316TiSpec,
     check_melt: bool,
-) -> Result<PinSolution, SolverErr> {
+) -> Result<PinSolution, ThError> {
     let nr = mesh.geom.n_radial();
     let nf = mesh.geom.n_fuel;
     let mut fuel_t_a = 0.0_f64;
@@ -585,7 +642,17 @@ fn summarize_pin_solution(
 
     if check_melt {
         let t_sol_fuel = fuel.solidus_temp()?.get();
-        let _ = check_melt_alarm_f64(t_fuel_max_k.max(cond.t_fo), t_sol_fuel)?;
+        let _ = check_melt_alarm_f64(t_fuel_max_k.max(cond.t_fo), t_sol_fuel).map_err(
+            |e| {
+                tracing::warn!(
+                    t_fuel_max_k = t_fuel_max_k.max(cond.t_fo),
+                    t_solidus_k = t_sol_fuel,
+                    error = %e,
+                    "fuel melt alarm triggered"
+                );
+                e
+            },
+        )?;
         let _ = check_melt_alarm_f64(
             t_clad_max_k.max(cond.t_ci).max(t_clad_outer_k),
             clad.solidus_k,
@@ -610,7 +677,7 @@ fn summarize_pin_solution(
 /// Solves steady-state 1D radial conduction for a uniform fuel volumetric power density `q_fuel_w_m3`.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput`, `SolverErr::MeltAlarm`, or `SolverErr::NonConverged` on invalid input,
+/// Returns `ThError::InvalidInput`, `ThError::MeltAlarm`, or `ThError::NonConverged` on invalid input,
 /// temperature limit violation, or failed Picard convergence.
 #[allow(
     clippy::too_many_arguments,
@@ -626,7 +693,7 @@ pub fn solve_pin_steady(
     clad: &Clad316TiSpec,
     gap: &GapModel,
     config: &PinSolverConfig,
-) -> Result<PinSolution, SolverErr> {
+) -> Result<PinSolution, ThError> {
     let mut ws = PinSteadyWorkspace::new(mesh.geom.n_radial());
     solve_pin_steady_with_ws(
         mesh,
@@ -642,6 +709,7 @@ pub fn solve_pin_steady(
     )
 }
 
+/// Workspace-reusing variant of [`solve_pin_steady`] for channel-level axial sweeps.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal steady pin solver reusing channel-level Picard workspace"
@@ -657,9 +725,9 @@ pub(crate) fn solve_pin_steady_with_ws(
     gap: &GapModel,
     config: &PinSolverConfig,
     ws: &mut PinSteadyWorkspace,
-) -> Result<PinSolution, SolverErr> {
+) -> Result<PinSolution, ThError> {
     if !q_fuel_w_m3.is_finite() || q_fuel_w_m3 < 0.0 {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(ThError::InvalidInput(format!(
             "q_fuel_w_m3={q_fuel_w_m3} must be finite and >= 0"
         )));
     }
@@ -687,12 +755,13 @@ pub(crate) fn solve_pin_steady_with_ws(
     res
 }
 
+/// Checks fuel `[0..nf)` and cladding `[nf..)` shell temperatures against solidus limits `[K]`.
 fn check_shell_melt(
     t_cur: &[f64],
     nf: usize,
     t_sol_fuel: Option<f64>,
     t_sol_clad: f64,
-) -> Result<(), SolverErr> {
+) -> Result<(), ThError> {
     if let Some(t_sol) = t_sol_fuel {
         let mut fuel_max = f64::NEG_INFINITY;
         for &t in t_cur.iter().take(nf) {
@@ -721,7 +790,7 @@ fn check_shell_melt(
 /// Steady-state pin solver accepting explicit volumetric heat sources `q_shells` `[W/m^3]` per shell.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput`, `SolverErr::MeltAlarm`, or `SolverErr::NonConverged` on invalid input,
+/// Returns `ThError::InvalidInput`, `ThError::MeltAlarm`, or `ThError::NonConverged` on invalid input,
 /// temperature limit violation, or failed Picard convergence.
 #[allow(
     clippy::too_many_arguments,
@@ -737,7 +806,7 @@ pub fn solve_pin_steady_shell_sources(
     clad: &Clad316TiSpec,
     gap: &GapModel,
     config: &PinSolverConfig,
-) -> Result<PinSolution, SolverErr> {
+) -> Result<PinSolution, ThError> {
     let mut ws = PinSteadyWorkspace::new(mesh.geom.n_radial());
     solve_pin_steady_shell_sources_with_ws(
         mesh,
@@ -753,6 +822,7 @@ pub fn solve_pin_steady_shell_sources(
     )
 }
 
+/// Workspace-reusing Picard loop backing [`solve_pin_steady_shell_sources`].
 #[allow(
     clippy::too_many_arguments,
     reason = "internal workspace-backed steady pin shell-source Picard loop"
@@ -768,21 +838,25 @@ fn solve_pin_steady_shell_sources_with_ws(
     gap: &GapModel,
     config: &PinSolverConfig,
     ws: &mut PinSteadyWorkspace,
-) -> Result<PinSolution, SolverErr> {
+) -> Result<PinSolution, ThError> {
     let nr = mesh.geom.n_radial();
     let nf = mesh.geom.n_fuel;
     if q_shells_w_m3.len() != nr || q_shells_w_m3.iter().any(|v| !v.is_finite()) {
-        return Err(SolverErr::InvalidInput(
+        return Err(ThError::InvalidInput(
             "q_shells_w_m3 length mismatch or non-finite value".to_string(),
         ));
     }
-    if !t_na_k.is_finite() || t_na_k <= 0.0 || !h_conv_w_m2k.is_finite() || h_conv_w_m2k <= 0.0 {
-        return Err(SolverErr::InvalidInput(
+    if !t_na_k.is_finite()
+        || t_na_k <= 0.0
+        || !h_conv_w_m2k.is_finite()
+        || h_conv_w_m2k <= 0.0
+    {
+        return Err(ThError::InvalidInput(
             "t_na_k and h_conv_w_m2k must be finite and > 0".to_string(),
         ));
     }
     if config.max_picard_iters == 0 {
-        return Err(SolverErr::NonConverged(
+        return Err(ThError::NonConverged(
             "pin steady Picard performed zero iterations".to_string(),
         ));
     }
@@ -790,7 +864,7 @@ fn solve_pin_steady_shell_sources_with_ws(
     let mut t_cur = match t_init {
         Some(init) => {
             if init.len() != nr || init.iter().any(|v| !v.is_finite() || *v <= 0.0) {
-                return Err(SolverErr::InvalidInput(
+                return Err(ThError::InvalidInput(
                     "invalid initial pin temperature slice".to_string(),
                 ));
             }
@@ -880,7 +954,7 @@ fn solve_pin_steady_shell_sources_with_ws(
 /// (`Crank-Nicolson` when `config.theta = 0.5`, `Backward Euler` when `config.theta = 1.0`).
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput`, `SolverErr::MeltAlarm`, or `SolverErr::NonConverged` on invalid input,
+/// Returns `ThError::InvalidInput`, `ThError::MeltAlarm`, or `ThError::NonConverged` on invalid input,
 /// temperature limit violation, or failed Picard convergence.
 #[allow(
     clippy::too_many_arguments,
@@ -900,7 +974,7 @@ pub fn solve_pin_step(
     clad: &Clad316TiSpec,
     gap: &GapModel,
     config: &PinSolverConfig,
-) -> Result<PinSolution, SolverErr> {
+) -> Result<PinSolution, ThError> {
     let nr = mesh.geom.n_radial();
     let nf = mesh.geom.n_fuel;
     let mut q_prev = vec![0.0_f64; nr];
@@ -942,7 +1016,7 @@ fn compute_explicit_pin_flux(
     ws: &mut PinSteadyWorkspace,
     explicit_flux: &mut [f64],
     config: &PinSolverConfig,
-) -> Result<Option<PinScalarConductances>, SolverErr> {
+) -> Result<Option<PinScalarConductances>, ThError> {
     let (fuel_k, clad, gap) = mats;
     let (t_na_prev_k, h_conv_prev_w_m2k) = prev_bc;
     let nr = mesh.geom.n_radial();
@@ -977,6 +1051,7 @@ fn compute_explicit_pin_flux(
     Ok(None)
 }
 
+/// Assembles the theta-method transient radial conduction tridiagonal system into `ws.{a,b,c,d}`.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal transient tridiagonal matrix assembly workspace helper"
@@ -997,7 +1072,7 @@ fn assemble_transient_pin_tridiagonal(
     clad: &Clad316TiSpec,
     ws: &mut PinSteadyWorkspace,
     config: &PinSolverConfig,
-) -> Result<(), SolverErr> {
+) -> Result<(), ThError> {
     let nr = mesh.geom.n_radial();
     let nf = mesh.geom.n_fuel;
     let one_m_theta = 1.0 - theta;
@@ -1009,7 +1084,9 @@ fn assemble_transient_pin_tridiagonal(
             t_cur[k]
         };
         let cap_k = if k < nf {
-            fuel.rho_kg_m3 * fuel.specific_heat(fuel_property_t(t_cap, config))? * mesh.area[k]
+            fuel.rho_kg_m3
+                * fuel.specific_heat(fuel_property_t(t_cap, config))?
+                * mesh.area[k]
                 / dt_s
         } else {
             clad.rho_kg_m3 * clad.specific_heat(t_cap)? * mesh.area[k] / dt_s
@@ -1024,13 +1101,23 @@ fn assemble_transient_pin_tridiagonal(
         ws.a[k] = -g_in;
         ws.c[k] = -g_out;
         ws.b[k] = cap_k + g_in + g_out + g_wall;
-        let src_k = mesh.area[k] * (theta * q_next_w_m3[k] + one_m_theta * q_prev_w_m3[k]);
+        let src_k =
+            mesh.area[k] * (theta * q_next_w_m3[k] + one_m_theta * q_prev_w_m3[k]);
         ws.d[k] = cap_k * t_prev[k] + src_k + explicit_flux[k] + g_wall * t_na_next_k;
     }
     Ok(())
 }
 
-fn compute_dq_wall_dt_na(ws: &PinSteadyWorkspace, nr: usize, theta: f64, g_conv: f64) -> f64 {
+/// Computes linearized wall-heat sensitivity `-d(q'_wall)/d(T_Na)` `[W/(m*K)]` from the
+/// last row of the Thomas forward elimination stored in `ws.cp_ws[nr - 2]`.
+fn compute_dq_wall_dt_na(
+    ws: &PinSteadyWorkspace,
+    nr: usize,
+    theta: f64,
+    g_conv: f64,
+) -> f64 {
+    // Forward sweep yields effective outer diagonal b'_{nr-1}; differentiating
+    // q'_wall = G_conv * (T_{nr-1} - T_Na) w.r.t. T_Na gives G_conv * (1 - theta*G_conv/b').
     let b_prime_last = ws.b[nr - 1] - ws.a[nr - 1] * ws.cp_ws[nr - 2];
     let dt_outer_d_tna = if b_prime_last > 0.0 {
         (theta * g_conv / b_prime_last).clamp(0.0, 1.0)
@@ -1043,7 +1130,7 @@ fn compute_dq_wall_dt_na(ws: &PinSteadyWorkspace, nr: usize, theta: f64, g_conv:
 /// Implicit transient pin step accepting explicit per-shell source terms `q_prev` and `q_next` `[W/m^3]`.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput`, `SolverErr::MeltAlarm`, or `SolverErr::NonConverged` on invalid input,
+/// Returns `ThError::InvalidInput`, `ThError::MeltAlarm`, or `ThError::NonConverged` on invalid input,
 /// temperature limit violation, or failed Picard convergence.
 #[allow(
     clippy::too_many_arguments,
@@ -1063,7 +1150,7 @@ pub fn solve_pin_step_shell_sources(
     clad: &Clad316TiSpec,
     gap: &GapModel,
     config: &PinSolverConfig,
-) -> Result<PinSolution, SolverErr> {
+) -> Result<PinSolution, ThError> {
     let nr = mesh.geom.n_radial();
     if t_prev.len() != nr
         || q_prev_w_m3.len() != nr
@@ -1081,12 +1168,13 @@ pub fn solve_pin_step_shell_sources(
         || h_conv_prev_w_m2k <= 0.0
         || h_conv_next_w_m2k <= 0.0
     {
-        return Err(SolverErr::InvalidInput(
-            "invalid pin transient inputs, dt, theta, or coolant boundary condition".to_string(),
+        return Err(ThError::InvalidInput(
+            "invalid pin transient inputs, dt, theta, or coolant boundary condition"
+                .to_string(),
         ));
     }
     if config.max_picard_iters == 0 {
-        return Err(SolverErr::NonConverged(
+        return Err(ThError::NonConverged(
             "pin transient Picard performed zero iterations".to_string(),
         ));
     }
@@ -1109,31 +1197,21 @@ pub fn solve_pin_step_shell_sources(
     })
 }
 
-/// Reusable buffers of one transient pin step (one set per thread: the per-call allocations
-/// were `~5 %` of the coupled transient's CPU time).
-#[derive(Default)]
-struct PinStepScratch {
-    ws: Option<PinSteadyWorkspace>,
-    explicit_flux: Vec<f64>,
-    g_face_cur: Vec<f64>,
-    cheb_cache: Option<(MoxKCacheKey, Box<MoxKChebyshevTable>)>,
-}
-
-thread_local! {
-    static PIN_STEP_SCRATCH: std::cell::RefCell<PinStepScratch> =
-        std::cell::RefCell::new(PinStepScratch::default());
-}
-
 /// Picard loop of [`solve_pin_step_shell_sources`] on validated inputs.
 fn pin_step_picard(
     mesh: &RadialMesh,
     (t_prev, q_prev_w_m3, q_next_w_m3): (&[f64], &[f64], &[f64]),
-    (t_na_prev_k, t_na_next_k, h_conv_prev_w_m2k, h_conv_next_w_m2k): (f64, f64, f64, f64),
+    (t_na_prev_k, t_na_next_k, h_conv_prev_w_m2k, h_conv_next_w_m2k): (
+        f64,
+        f64,
+        f64,
+        f64,
+    ),
     dt_s: f64,
     (fuel, clad, gap): (&MoxFuelSpec, &Clad316TiSpec, &GapModel),
     config: &PinSolverConfig,
     scratch: &mut PinStepScratch,
-) -> Result<PinSolution, SolverErr> {
+) -> Result<PinSolution, ThError> {
     let nr = mesh.geom.n_radial();
     let nf = mesh.geom.n_fuel;
     let ws = scratch

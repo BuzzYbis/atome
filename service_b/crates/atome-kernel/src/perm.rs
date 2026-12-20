@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified permutation pairs for fill-reducing reorderings (Milestone 7 preparation, C15).
 //!
 //! Scope: `C15` proves that [`validate_perm_pair`] is equivalent to the bijection predicate
@@ -11,6 +13,8 @@ use creusot_std::prelude::*;
 
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
+
+// - functions section                                                                - //
 
 /// Logic predicate: `perm` and `inv` are mutually inverse permutations of `0..n`.
 #[logic(open)]
@@ -134,6 +138,10 @@ pub fn invert_permutation(perm: &[usize]) -> Result<Vec<usize>, SolverErr> {
     }
     Ok(inv)
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, not(creusot)))]
 mod tests {

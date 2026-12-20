@@ -96,3 +96,12 @@ val covariances_of_files
   -> ?mat_liso:(int * int) list
   -> string list
   -> (Types.nuclide_covariance array, Atome_error.Covariance.t) result
+
+(** Attaches [/uq/covariances] (and compatible [pin_form_factors] when [base] carries
+    none) from [cov_source] onto [base], preserving all cross-section, branch, and SPH
+    tables of [base] verbatim. Validates matching energy grids and that every covariance
+    ZAI exists in [base.nuclides]. *)
+val attach_covariances
+  :  base:Types.bundle
+  -> cov_source:Types.bundle
+  -> (Types.bundle, string) result

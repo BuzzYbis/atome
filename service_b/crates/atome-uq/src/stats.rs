@@ -1,8 +1,22 @@
+// SPDX-License-Identifier: MIT
+
 //! Ensemble statistics: moments, one-sided 95/95 Wilks bounds (`C20`), Spearman rank
 //! sensitivities and fan-chart envelopes of time series.
 
 use atome_kernel::cast::usize_to_f64;
-use atome_kernel::wilks::{wilks_lower_95_95, wilks_order_95_95, wilks_upper_95_95};
+use atome_kernel::wilks::{
+    wilks_lower_95_95, wilks_lower_index, wilks_order_95_95, wilks_upper_95_95,
+    wilks_upper_index,
+};
+
+// - constants section                                                                - //
+
+/// Minimal i.i.d. SRS run counts for simultaneous two-sided 95/95 Wilks tolerance intervals:
+/// order 1 (`[X_(1), X_(N)]`) requires `N = 93` (confidence `0.950024`), order 2
+/// (`[X_(2), X_(N-1)]`) requires `N = 153` (confidence `0.9503+`).
+pub const WILKS_TWO_SIDED_95_95_SIZES: [usize; 2] = [93, 153];
+
+// - structures section                                                               - //
 
 /// Sample mean and (unbiased) standard deviation.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,6 +61,34 @@ pub fn wilks_95_95(v: &[f64]) -> WilksBounds {
         order: wilks_order_95_95(sorted.len()),
         lower: wilks_lower_95_95(&sorted),
         upper: wilks_upper_95_95(&sorted),
+    }
+}
+
+/// Simultaneous two-sided 95/95 Wilks tolerance interval `[X_(m), X_(N-m+1)]` of `v` under
+/// i.i.d. simple random sampling (order 0 below `93` runs, order 1 for `93..153`, order 2 for
+/// `N >= 153`). Reuses the `C20`-verified index helpers [`wilks_lower_index`] and
+/// [`wilks_upper_index`].
+#[must_use]
+pub fn wilks_two_sided_95_95(v: &[f64]) -> WilksBounds {
+    let mut sorted = v.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let order = if n >= WILKS_TWO_SIDED_95_95_SIZES[1] {
+        2
+    } else {
+        usize::from(n >= WILKS_TWO_SIDED_95_95_SIZES[0])
+    };
+    if order == 0 {
+        return WilksBounds {
+            order: 0,
+            lower: None,
+            upper: None,
+        };
+    }
+    WilksBounds {
+        order,
+        lower: sorted.get(wilks_lower_index(n, order)).copied(),
+        upper: sorted.get(wilks_upper_index(n, order)).copied(),
     }
 }
 
@@ -106,6 +148,8 @@ pub struct OutputSummary {
     pub moments: Moments,
     /// One-sided 95/95 Wilks bounds.
     pub wilks: WilksBounds,
+    /// Simultaneous two-sided 95/95 Wilks interval (`None` below 93 i.i.d. runs).
+    pub wilks_two_sided: WilksBounds,
     /// Spearman rank correlation with each input parameter.
     pub spearman: Vec<f64>,
 }
@@ -131,6 +175,7 @@ pub fn summarize(
                 name: name.clone(),
                 moments: moments(&y),
                 wilks: wilks_95_95(&y),
+                wilks_two_sided: wilks_two_sided_95_95(&y),
                 spearman: columns.iter().map(|x| spearman(x, &y)).collect(),
             }
         })
@@ -169,6 +214,10 @@ pub fn fan_chart(time: &[f64], series: &[Vec<f64>]) -> FanChart {
     }
     chart
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -210,6 +259,69 @@ mod tests {
         let c = [42.0; 5];
         assert_eq!(spearman(&x, &c), 0.0);
         assert_eq!(spearman(&c, &x), 0.0);
+    }
+
+    #[test]
+    fn two_sided_wilks_sizes_and_bounds_match_exact_binomial_coverage() {
+        /// Exact `P(at least m below q_2.5 AND at least m above q_97.5)` = `P(at least 2m in tails)`
+        /// approximated via exact order-statistic Beta-binomial tail sum `1 - sum_{j=0}^{2m-1} C(n,j) q^j p^{n-j}`.
+        fn two_sided_confidence(n: usize, m: usize) -> f64 {
+            let (p, q) = (0.95_f64, 0.05_f64);
+            let mut miss = 0.0_f64;
+            let mut ln_c = 0.0_f64;
+            for j in 0..(2 * m) {
+                if j > 0 {
+                    ln_c += usize_to_f64(n + 1 - j).ln() - usize_to_f64(j).ln();
+                }
+                let jf = usize_to_f64(j);
+                let nf = usize_to_f64(n);
+                miss += (ln_c + jf * q.ln() + (nf - jf) * p.ln()).exp();
+            }
+            1.0 - miss
+        }
+
+        for (i, &n) in WILKS_TWO_SIDED_95_95_SIZES.iter().enumerate() {
+            let m = i + 1;
+            assert!(two_sided_confidence(n, m) >= 0.95, "order {m}: N = {n}");
+            assert!(
+                two_sided_confidence(n - 1, m) < 0.95,
+                "order {m}: N - 1 = {}",
+                n - 1
+            );
+        }
+        let v153: Vec<f64> = (0..153).map(usize_to_f64).collect();
+        assert_eq!(
+            wilks_two_sided_95_95(&v153[..59]),
+            WilksBounds {
+                order: 0,
+                lower: None,
+                upper: None,
+            }
+        );
+        assert_eq!(
+            wilks_two_sided_95_95(&v153[..92]),
+            WilksBounds {
+                order: 0,
+                lower: None,
+                upper: None,
+            }
+        );
+        assert_eq!(
+            wilks_two_sided_95_95(&v153[..93]),
+            WilksBounds {
+                order: 1,
+                lower: Some(0.0),
+                upper: Some(92.0),
+            }
+        );
+        assert_eq!(
+            wilks_two_sided_95_95(&v153),
+            WilksBounds {
+                order: 2,
+                lower: Some(1.0),
+                upper: Some(151.0),
+            }
+        );
     }
 
     #[test]

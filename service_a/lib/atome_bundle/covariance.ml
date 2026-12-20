@@ -916,3 +916,126 @@ let covariances_of_files
   | Error _ as e -> e
   | Ok tapes -> covariances_of_tapes ?log ~energy_bounds_ev ~nuclide_zais ?mat_liso tapes
 ;;
+
+(** Checks whether [needle] appears in [haystack]. *)
+let contains_tag ~needle haystack =
+  let nl = String.length needle in
+  let hl = String.length haystack in
+  let rec loop i =
+    if i + nl > hl
+    then false
+    else if String.sub haystack i nl = needle
+    then true
+    else loop (i + 1)
+  in
+  nl = 0 || loop 0
+;;
+
+(** Attaches [/uq/covariances] (and compatible [pin_form_factors] when [base] carries
+    none) from [cov_source] onto [base], upgrading the bundle to Schema 2.0.0 without
+    modifying any cross-section, branch, or SPH dataset of [base]. *)
+let attach_covariances ~(base : Types.bundle) ~(cov_source : Types.bundle)
+  : (Types.bundle, string) result
+  =
+  if Array.length cov_source.covariances = 0
+  then Error "covariance source bundle contains no /uq/covariances"
+  else (
+    let eb_base = base.meta.energy_bounds_ev in
+    let eb_cov = cov_source.meta.energy_bounds_ev in
+    let g_base = Array.length eb_base - 1 in
+    let g_cov = Array.length eb_cov - 1 in
+    if g_base <= 0 || g_base <> g_cov
+    then
+      Error
+        (Printf.sprintf
+           "energy group count mismatch: base has %d groups, cov_source has %d groups"
+           g_base
+           g_cov)
+    else (
+      let rec check_bounds i =
+        if i >= Array.length eb_base
+        then Ok ()
+        else (
+          let a = Units.to_float eb_base.(i) in
+          let b = Units.to_float eb_cov.(i) in
+          let scale = Float.max 1e-30 (Float.max (Float.abs a) (Float.abs b)) in
+          if Float.abs (a -. b) <= 1e-6 *. scale
+          then check_bounds (i + 1)
+          else
+            Error
+              (Printf.sprintf
+                 "energy bound mismatch at index %d: base=%.12g eV vs cov_source=%.12g eV"
+                 i
+                 a
+                 b))
+      in
+      match check_bounds 0 with
+      | Error _ as e -> e
+      | Ok () ->
+        let base_zais =
+          Array.to_list base.nuclides
+          |> List.map (fun (n : Types.nuclide_data) -> Nuclide_id.to_int n.zai)
+        in
+        let rec check_covs i =
+          if i >= Array.length cov_source.covariances
+          then Ok ()
+          else (
+            let c = cov_source.covariances.(i) in
+            let z = Nuclide_id.to_int c.zai in
+            if c.n_groups <> g_base
+            then
+              Error
+                (Printf.sprintf
+                   "covariance ZAI %d has n_groups=%d, expected %d"
+                   z
+                   c.n_groups
+                   g_base)
+            else if not (List.mem z base_zais)
+            then
+              Error
+                (Printf.sprintf
+                   "covariance ZAI %d is not present in base bundle nuclides"
+                   z)
+            else check_covs (i + 1))
+        in
+        (match check_covs 0 with
+         | Error _ as e -> e
+         | Ok () ->
+           let covs = Array.copy cov_source.covariances in
+           Array.sort
+             (fun (a : Types.nuclide_covariance) (b : Types.nuclide_covariance) ->
+               compare (Nuclide_id.to_int a.zai) (Nuclide_id.to_int b.zai))
+             covs;
+           let copied_pins =
+             Array.length base.pin_form_factors = 0
+             && Array.length cov_source.pin_form_factors > 0
+           in
+           let pin_form_factors =
+             if copied_pins
+             then
+               Array.to_list cov_source.pin_form_factors
+               |> List.filter (fun (reg_id, _) ->
+                 Array.exists (String.equal reg_id) base.meta.region_ids)
+               |> Array.of_list
+             else base.pin_form_factors
+           in
+           let lib_id =
+             let id = base.meta.library_id in
+             if contains_tag ~needle:"+COV" id || contains_tag ~needle:"-COV" id
+             then id
+             else id ^ "+COV"
+           in
+           let openmc_version =
+             let v = String.trim base.meta.openmc_version in
+             if Array.length pin_form_factors > Array.length base.pin_form_factors
+                && (v = "" || String.equal (String.lowercase_ascii v) "none")
+             then cov_source.meta.openmc_version
+             else base.meta.openmc_version
+           in
+           Ok
+             { base with
+               meta = { base.meta with library_id = lib_id; openmc_version }
+             ; pin_form_factors
+             ; covariances = covs
+             })))
+;;

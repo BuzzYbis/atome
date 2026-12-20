@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified adaptive Wielandt eigenvalue shift clamp (Milestone 3, C8).
 //!
 //! Single source of truth for `ATOME-SPEC-02` Sec. 2.3 (`alg:wielandt`):
@@ -18,6 +20,8 @@ use crate::define_rat_const;
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
 
+// - constants section                                                                - //
+
 define_rat_const!(
     WIELANDT_DELTA_MIN_NUM,
     WIELANDT_DELTA_MIN_DEN,
@@ -36,6 +40,8 @@ define_rat_const!(
     5,
     1
 );
+
+// - functions section                                                                - //
 
 /// Adaptive Wielandt shift `k_s(k, k_prev, delta_min, c_s)` in exact `Real` arithmetic.
 #[logic(open)]
@@ -73,8 +79,15 @@ pub fn wielandt_shift_no_singularity(k: Real, k_prev: Real, delta_min: Real, c_s
         && k_next >= k + delta_min
         && Real::from_int(1) / k - Real::from_int(1) / k_next > Real::from_int(0)
 })]
-pub fn wielandt_shift_raise_preserves_positivity(k: Real, k_s: Real, delta_min: Real, step: Real) {}
+pub fn wielandt_shift_raise_preserves_positivity(
+    k: Real,
+    k_s: Real,
+    delta_min: Real,
+    step: Real,
+) {
+}
 
+/// Builds a [`SolverErr::InvalidInput`] error, avoiding formatting closures under `kani`.
 #[cfg(not(creusot))]
 fn wielandt_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]
@@ -88,6 +101,7 @@ fn wielandt_invalid(msg: impl FnOnce() -> String) -> SolverErr {
     }
 }
 
+/// Builds a [`SolverErr::NonConverged`] error, avoiding formatting closures under `kani`.
 #[cfg(not(creusot))]
 fn wielandt_nonconv(msg: impl FnOnce() -> String) -> SolverErr {
     #[cfg(kani)]
@@ -107,7 +121,12 @@ fn wielandt_nonconv(msg: impl FnOnce() -> String) -> SolverErr {
 /// Returns `SolverErr::InvalidInput` on non-finite or non-positive inputs, or `SolverErr::NonConverged`
 /// if `k_s` overflows or violates the adaptive clamp bound.
 #[cfg(not(creusot))]
-pub fn wielandt_shift_f64(k: f64, k_prev: f64, delta_min: f64, c_s: f64) -> Result<f64, SolverErr> {
+pub fn wielandt_shift_f64(
+    k: f64,
+    k_prev: f64,
+    delta_min: f64,
+    c_s: f64,
+) -> Result<f64, SolverErr> {
     if !k.is_finite()
         || k <= 0.0
         || !k_prev.is_finite()
@@ -132,7 +151,9 @@ pub fn wielandt_shift_f64(k: f64, k_prev: f64, delta_min: f64, c_s: f64) -> Resu
     }
     if 1.0 / k - 1.0 / k_s <= 0.0 {
         return Err(wielandt_nonconv(|| {
-            format!("Wielandt shift lost positive prefactor 1/k - 1/k_s at k={k}, k_s={k_s}")
+            format!(
+                "Wielandt shift lost positive prefactor 1/k - 1/k_s at k={k}, k_s={k_s}"
+            )
         }));
     }
     Ok(k_s)
@@ -145,7 +166,11 @@ pub fn wielandt_shift_f64(k: f64, k_prev: f64, delta_min: f64, c_s: f64) -> Resu
 /// Returns `SolverErr::InvalidInput` on non-positive or non-finite inputs, or `SolverErr::NonConverged`
 /// if the raised shift overflows or loses positivity.
 #[cfg(not(creusot))]
-pub fn wielandt_shift_raise_f64(k_s: f64, k_cur: f64, delta_min: f64) -> Result<f64, SolverErr> {
+pub fn wielandt_shift_raise_f64(
+    k_s: f64,
+    k_cur: f64,
+    delta_min: f64,
+) -> Result<f64, SolverErr> {
     if !k_s.is_finite()
         || k_s <= 0.0
         || !k_cur.is_finite()

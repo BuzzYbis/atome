@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! GPU tests of the device-resident CMFD path (`--features cuda`).
 //!
 //! - Every coarse-solver primitive, and whole coarse eigensolves, against the bit-exact host
@@ -30,21 +32,23 @@
     reason = "GPU test assertions unwrap fixtures, compare exact bits and log the checks made"
 )]
 
+use crate::CudaError;
 use std::sync::Arc;
 
-use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField, SolverErr};
+use atome_data::{CsrMatrixF64, EigenTol, FluxVec, MacroXsField};
 use atome_kernel::cast::{usize_to_f64, usize_to_u32};
 use atome_mesh::{
     BoundaryCond, Hex2dMesh, HexSubdivision, HexZMesh, RzMesh, hex_ring_coords,
     hex_sector120_coords,
 };
 use atome_neutronics::{
-    BatchMember, CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest, CoarseRestriction,
-    CoarseSlot, CoarseSystem, EigenConfig, EigenSolverKind, FvmNeutronicsSolver,
-    HostBatchedBackend, HostCoarseLinAlg, HostResidentBackend, HostRestrict, MultiGroupOperator,
-    NeutronicsOperator, PrecondKind, ResidentCmfdBackend, ResidentTables, TransportMode,
-    WielandtLinAlg, WielandtSlot, coarse_eigen_iterate, solve_adjoint_cmfd,
-    solve_adjoint_cmfd_resident, solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_resident,
+    BatchMember, CmfdConfig, CoarseLinAlg, CoarseOutcome, CoarseRequest,
+    CoarseRestriction, CoarseSlot, CoarseSystem, EigenConfig, EigenSolverKind,
+    FvmNeutronicsSolver, HostBatchedBackend, HostCoarseLinAlg, HostResidentBackend,
+    HostRestrict, MultiGroupOperator, NeutronicsOperator, PrecondKind,
+    ResidentCmfdBackend, ResidentTables, TransportMode, WielandtLinAlg, WielandtSlot,
+    coarse_eigen_iterate, solve_adjoint_cmfd, solve_adjoint_cmfd_resident,
+    solve_eigenvalue_cmfd, solve_eigenvalue_cmfd_resident,
     solve_eigenvalue_cmfd_resident_batched,
 };
 use cudarc::driver::CudaStream;
@@ -54,14 +58,15 @@ use crate::kernels::GpuKernelLibrary;
 use crate::launch::CheckedLaunch;
 use crate::sp3_gpu::coarse::{DeviceCoarseBuffers, DeviceCoarseLinAlg};
 use crate::{
-    GpuBatchedResidentCmfd, GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver, PtxDiskCache,
-    ResidentGpuStats,
+    GpuBatchedResidentCmfd, GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver,
+    PtxDiskCache, ResidentGpuStats,
 };
 
-// ---------------------------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------------------------
+// - structures section                                                               - //
 
+// Fixtures
+
+/// Live CUDA runtime and compiled kernel library shared by a GPU test case.
 struct Gpu {
     rt: CudaRuntime,
     lib: GpuKernelLibrary,
@@ -162,7 +167,8 @@ fn synthetic_system(n: usize, seed: u64) -> OwnedSystem {
     while m * m < n {
         m += 1;
     }
-    let (mut indptr, mut indices, mut values, mut diag) = (vec![0_u32], vec![], vec![], vec![]);
+    let (mut indptr, mut indices, mut values, mut diag) =
+        (vec![0_u32], vec![], vec![], vec![]);
     for i in 0..n {
         let cols: Vec<usize> = [
             i.checked_sub(m),
@@ -368,7 +374,14 @@ fn test_tol() -> EigenTol {
 
 /// Hexagonal core of `rings` rings (sector or full), `Tri(k_sub)` cells, `nz` layers, `ng` groups,
 /// fuel inside, blanket on the outer ring, reflector at the axial ends.
-fn core(sector: bool, rings: usize, k_sub: usize, nz: usize, ng: usize, upscatter: bool) -> Core {
+fn core(
+    sector: bool,
+    rings: usize,
+    k_sub: usize,
+    nz: usize,
+    ng: usize,
+    upscatter: bool,
+) -> Core {
     let coords = if sector {
         hex_sector120_coords(rings)
     } else {
@@ -426,8 +439,9 @@ fn core(sector: bool, rings: usize, k_sub: usize, nz: usize, ng: usize, upscatte
         spatial_block: cph,
         ..Default::default()
     };
-    let label =
-        format!("sector={sector} rings={rings} Tri({k_sub}) nz={nz} ng={ng} up={upscatter}");
+    let label = format!(
+        "sector={sector} rings={rings} Tri({k_sub}) nz={nz} ng={ng} up={upscatter}"
+    );
     (label, mesh, xs, op, cfg, ecfg)
 }
 
@@ -451,9 +465,9 @@ fn cell_level(c: Core) -> Core {
     (format!("{label} cell"), mesh, xs, op, cfg, ecfg)
 }
 
-// ---------------------------------------------------------------------------------------------
+// - functions section                                                                - //
+
 // Coarse solver primitives and eigensolves (bit for bit against the host mirror)
-// ---------------------------------------------------------------------------------------------
 
 fn compare_slots(
     what: &str,
@@ -568,7 +582,11 @@ fn gpu_coarse_primitives_match_host_mirror_bitwise() {
 }
 
 /// One primitive applied to a coarse solver (a `dot3` returns its sums).
-type Op = Box<dyn Fn(&mut dyn CoarseLinAlg) -> Result<Option<[f64; 3]>, SolverErr>>;
+type Op = Box<
+    dyn Fn(
+        &mut dyn CoarseLinAlg,
+    ) -> Result<Option<[f64; 3]>, atome_neutronics::NeutronicsError>,
+>;
 
 /// Runs the device coarse solve and its host mirror on `sys` and asserts identical outcomes.
 fn check_coarse_solve(
@@ -578,7 +596,8 @@ fn check_coarse_solve(
     req: &CoarseRequest,
 ) -> CoarseOutcome {
     let stream = g.stream();
-    let mut buffers = DeviceCoarseBuffers::new(&stream, sys.n, sys.indices.len()).unwrap();
+    let mut buffers =
+        DeviceCoarseBuffers::new(&stream, sys.n, sys.indices.len()).unwrap();
     let mut bytes = 0_usize;
     let mut dev = DeviceCoarseLinAlg {
         lib: &g.lib,
@@ -639,12 +658,21 @@ fn gpu_coarse_eigensolve_matches_host_mirror_bitwise() {
     // Real node systems captured from CPU-driven solves of the test cores.
     for (label, mesh, xs, op, cfg, ecfg) in small_cores() {
         let rec = std::cell::RefCell::new(Vec::new());
-        solve_eigenvalue_cmfd_resident(&mesh, &xs, &op, &ecfg, &cfg, &test_tol(), None, |t| {
-            Ok(Recorder {
-                inner: HostResidentBackend::new(&op, t).with_device_coarse(),
-                sink: &rec,
-            })
-        })
+        solve_eigenvalue_cmfd_resident(
+            &mesh,
+            &xs,
+            &op,
+            &ecfg,
+            &cfg,
+            &test_tol(),
+            None,
+            |t| {
+                Ok(Recorder {
+                    inner: HostResidentBackend::new(&op, t).with_device_coarse(),
+                    sink: &rec,
+                })
+            },
+        )
         .unwrap();
         let captured: Vec<(OwnedSystem, CoarseRequest)> = rec.into_inner();
         assert!(!captured.is_empty(), "{label}: no coarse systems captured");
@@ -665,41 +693,59 @@ struct Recorder<'r, B> {
 }
 
 impl<B: ResidentCmfdBackend> ResidentCmfdBackend for Recorder<'_, B> {
-    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, SolverErr> {
+    fn init_warm(
+        &mut self,
+        phi: &[f64],
+    ) -> Result<bool, atome_neutronics::NeutronicsError> {
         self.inner.init_warm(phi)
     }
-    fn init_flat(&mut self) -> Result<(), SolverErr> {
+    fn init_flat(&mut self) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.init_flat()
     }
-    fn init_sweep(&mut self, cfg: (f64, bool, usize), r: bool) -> Result<f64, SolverErr> {
+    fn init_sweep(
+        &mut self,
+        cfg: (f64, bool, usize),
+        r: bool,
+    ) -> Result<f64, atome_neutronics::NeutronicsError> {
         self.inner.init_sweep(cfg, r)
     }
     fn restrict(
         &mut self,
         host: &HostRestrict<'_>,
         out: &mut CoarseRestriction,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.restrict(host, out)
     }
-    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, SolverErr> {
+    fn prolong_work(
+        &mut self,
+        ratio: Option<&[f64]>,
+    ) -> Result<bool, atome_neutronics::NeutronicsError> {
         self.inner.prolong_work(ratio)
     }
-    fn sweep_work(&mut self, k: &mut f64, cfg: (f64, bool, usize)) -> Result<(), SolverErr> {
+    fn sweep_work(
+        &mut self,
+        k: &mut f64,
+        cfg: (f64, bool, usize),
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.sweep_work(k, cfg)
     }
-    fn deltas(&mut self) -> Result<(f64, f64), SolverErr> {
+    fn deltas(&mut self) -> Result<(f64, f64), atome_neutronics::NeutronicsError> {
         self.inner.deltas()
     }
     fn commit(&mut self) {
         self.inner.commit();
     }
-    fn save_best(&mut self) -> Result<(), SolverErr> {
+    fn save_best(&mut self) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.save_best()
     }
-    fn residual(&mut self, k: f64) -> Result<f64, SolverErr> {
+    fn residual(&mut self, k: f64) -> Result<f64, atome_neutronics::NeutronicsError> {
         self.inner.residual(k)
     }
-    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn download(
+        &mut self,
+        best: bool,
+        out: &mut [f64],
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.inner.download(best, out)
     }
     fn offers_coarse_eigen(&self) -> bool {
@@ -710,7 +756,7 @@ impl<B: ResidentCmfdBackend> ResidentCmfdBackend for Recorder<'_, B> {
         sys: &CoarseSystem<'_>,
         req: &CoarseRequest,
         phi_out: &mut [f64],
-    ) -> Result<CoarseOutcome, SolverErr> {
+    ) -> Result<CoarseOutcome, atome_neutronics::NeutronicsError> {
         let mut sink = self.sink.borrow_mut();
         if sink.len() < 12 {
             sink.push((OwnedSystem::from_view(sys), *req));
@@ -720,10 +766,11 @@ impl<B: ResidentCmfdBackend> ResidentCmfdBackend for Recorder<'_, B> {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Lockstep: every device operation repeated on the CPU backend's state
-// ---------------------------------------------------------------------------------------------
+// - structures section                                                               - //
 
+// Lockstep: every device operation repeated on the CPU backend's state
+
+/// Operation counts and worst sweep residual ratio collected by [`Lockstep`].
 #[derive(Default, Debug)]
 struct LockstepStats {
     restrict: usize,
@@ -735,6 +782,8 @@ struct LockstepStats {
     worst_sweep: f64,
 }
 
+/// Resident CMFD backend wrapper executing every operation on both host and GPU against the
+/// host state to verify step-by-step parity.
 struct Lockstep<'a, 's> {
     host: HostResidentBackend<'a>,
     gpu: GpuResidentCmfd<'a>,
@@ -764,17 +813,24 @@ impl Lockstep<'_, '_> {
 }
 
 impl ResidentCmfdBackend for Lockstep<'_, '_> {
-    fn init_warm(&mut self, phi: &[f64]) -> Result<bool, SolverErr> {
+    fn init_warm(
+        &mut self,
+        phi: &[f64],
+    ) -> Result<bool, atome_neutronics::NeutronicsError> {
         let r = self.host.init_warm(phi)?;
         self.push_all();
         Ok(r)
     }
-    fn init_flat(&mut self) -> Result<(), SolverErr> {
+    fn init_flat(&mut self) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.init_flat()?;
         self.push_all();
         Ok(())
     }
-    fn init_sweep(&mut self, cfg: (f64, bool, usize), r: bool) -> Result<f64, SolverErr> {
+    fn init_sweep(
+        &mut self,
+        cfg: (f64, bool, usize),
+        r: bool,
+    ) -> Result<f64, atome_neutronics::NeutronicsError> {
         let k = self.host.init_sweep(cfg, r)?;
         self.push_all();
         Ok(k)
@@ -783,10 +839,11 @@ impl ResidentCmfdBackend for Lockstep<'_, '_> {
         &mut self,
         hr: &HostRestrict<'_>,
         out: &mut CoarseRestriction,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.restrict(hr, out)?;
         self.push(0);
-        let mut g_out = std::mem::replace(&mut self.gpu_out, CoarseRestriction::zeros(0, 0));
+        let mut g_out =
+            std::mem::replace(&mut self.gpu_out, CoarseRestriction::zeros(0, 0));
         self.gpu.restrict(hr, &mut g_out)?;
         for (name, d, h) in [
             ("raw", &g_out.raw, &out.raw),
@@ -804,7 +861,10 @@ impl ResidentCmfdBackend for Lockstep<'_, '_> {
         self.stats.borrow_mut().restrict += 1;
         Ok(())
     }
-    fn prolong_work(&mut self, ratio: Option<&[f64]>) -> Result<bool, SolverErr> {
+    fn prolong_work(
+        &mut self,
+        ratio: Option<&[f64]>,
+    ) -> Result<bool, atome_neutronics::NeutronicsError> {
         self.push(0);
         self.push(1);
         let h = self.host.prolong_work(ratio)?;
@@ -819,7 +879,11 @@ impl ResidentCmfdBackend for Lockstep<'_, '_> {
         self.stats.borrow_mut().prolong += 1;
         Ok(h)
     }
-    fn sweep_work(&mut self, k: &mut f64, cfg: (f64, bool, usize)) -> Result<(), SolverErr> {
+    fn sweep_work(
+        &mut self,
+        k: &mut f64,
+        cfg: (f64, bool, usize),
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.push(2);
         self.push(3);
         let mut kd = *k;
@@ -845,7 +909,7 @@ impl ResidentCmfdBackend for Lockstep<'_, '_> {
         st.worst_sweep = st.worst_sweep.max(df / bound);
         Ok(())
     }
-    fn deltas(&mut self) -> Result<(f64, f64), SolverErr> {
+    fn deltas(&mut self) -> Result<(f64, f64), atome_neutronics::NeutronicsError> {
         self.push_all();
         let (hp, hq) = self.host.deltas()?;
         let (dp, dq) = self.gpu.deltas()?;
@@ -864,12 +928,12 @@ impl ResidentCmfdBackend for Lockstep<'_, '_> {
         self.host.commit();
         self.gpu.commit();
     }
-    fn save_best(&mut self) -> Result<(), SolverErr> {
+    fn save_best(&mut self) -> Result<(), atome_neutronics::NeutronicsError> {
         self.push(0);
         self.host.save_best()?;
         self.gpu.save_best()
     }
-    fn residual(&mut self, k: f64) -> Result<f64, SolverErr> {
+    fn residual(&mut self, k: f64) -> Result<f64, atome_neutronics::NeutronicsError> {
         self.push(0);
         self.push(1);
         let h = self.host.residual(k)?;
@@ -881,7 +945,11 @@ impl ResidentCmfdBackend for Lockstep<'_, '_> {
         self.stats.borrow_mut().residual += 1;
         Ok(h)
     }
-    fn download(&mut self, best: bool, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn download(
+        &mut self,
+        best: bool,
+        out: &mut [f64],
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.download(best, out)
     }
     fn offers_coarse_eigen(&self) -> bool {
@@ -892,7 +960,7 @@ impl ResidentCmfdBackend for Lockstep<'_, '_> {
         sys: &CoarseSystem<'_>,
         req: &CoarseRequest,
         phi_out: &mut [f64],
-    ) -> Result<CoarseOutcome, SolverErr> {
+    ) -> Result<CoarseOutcome, atome_neutronics::NeutronicsError> {
         let mut pd = vec![0.0_f64; sys.n];
         let od = self.gpu.coarse_eigen(sys, req, &mut pd)?;
         let oh = self.host.coarse_eigen(sys, req, phi_out)?;
@@ -918,15 +986,15 @@ fn make_lockstep<'a, 's>(
     cache: &'a mut GpuSp3SessionCache,
     gst: &'a mut ResidentGpuStats,
     stats: &'s std::cell::RefCell<LockstepStats>,
-) -> Result<Lockstep<'a, 's>, SolverErr> {
+) -> Result<Lockstep<'a, 's>, CudaError> {
     let host = HostResidentBackend::new(op, t);
     let host = if device_coarse {
         host.with_device_coarse()
     } else {
         host
     };
-    let gpu =
-        GpuResidentCmfd::new(&g.rt, &g.lib, cache, op, t, gst)?.with_device_coarse(device_coarse);
+    let gpu = GpuResidentCmfd::new(&g.rt, &g.lib, cache, op, t, gst)?
+        .with_device_coarse(device_coarse);
     Ok(Lockstep {
         host,
         gpu,
@@ -950,9 +1018,16 @@ fn gpu_resident_lockstep_matches_cpu_backend() {
                 let (g_ref, op_ref, st_ref) = (&g, &op, &stats);
                 let (cache_ref, gst_ref) = (&mut cache, &mut gst);
                 let sol = if adjoint {
-                    let fwd =
-                        solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &cfg, &test_tol(), None)
-                            .unwrap();
+                    let fwd = solve_eigenvalue_cmfd(
+                        &mesh,
+                        &xs,
+                        &op,
+                        &ecfg,
+                        &cfg,
+                        &test_tol(),
+                        None,
+                    )
+                    .unwrap();
                     let k = fwd.solution.keff;
                     solve_adjoint_cmfd_resident(
                         &mesh,
@@ -973,6 +1048,7 @@ fn gpu_resident_lockstep_matches_cpu_backend() {
                                 gst_ref,
                                 st_ref,
                             )
+                            .map_err(Into::into)
                         },
                     )
                 } else {
@@ -994,6 +1070,7 @@ fn gpu_resident_lockstep_matches_cpu_backend() {
                                 gst_ref,
                                 st_ref,
                             )
+                            .map_err(Into::into)
                         },
                     )
                 }
@@ -1003,16 +1080,18 @@ fn gpu_resident_lockstep_matches_cpu_backend() {
                     "[gpu-test] lockstep {label} adjoint={adjoint} device_coarse={device_coarse}: k={:.12} {st:?}",
                     sol.solution.keff
                 );
-                assert!(st.restrict > 0 && st.prolong > 0 && st.sweeps > 0 && st.deltas > 0);
+                assert!(
+                    st.restrict > 0 && st.prolong > 0 && st.sweeps > 0 && st.deltas > 0
+                );
                 assert_eq!(st.coarse > 0, device_coarse);
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------------------------
+// - functions section                                                                - //
+
 // End to end: device solves against the CPU CMFD
-// ---------------------------------------------------------------------------------------------
 
 /// `RZ` depletion on the device: a sequence of warm solves with a falling fuel `nu Sigma_f`
 /// through one session cache (the `deplete-demo` path of `ComputeBackend::solve_eigen_rz`), on
@@ -1069,12 +1148,15 @@ fn gpu_rz_depletion_sequence_matches_cpu_cmfd() {
         let op = fvm.assemble_system(&mesh, &xs).unwrap();
         let guess_cpu = prev_cpu.as_ref().map(|(f, k)| (f, *k));
         let t_cpu = std::time::Instant::now();
-        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &cfg, &tol, guess_cpu).unwrap();
+        let cpu =
+            solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &cfg, &tol, guess_cpu).unwrap();
         let t_cpu = t_cpu.elapsed().as_secs_f64();
         let guess_dev = prev_dev.as_ref().map(|(f, k)| (f, *k));
         let t_dev = std::time::Instant::now();
         let (dev, _) = sp3
-            .solve_eigen_cmfd_gpu_cached(&mesh, &xs, &op, &ecfg, &cfg, &tol, guess_dev, &mut cache)
+            .solve_eigen_cmfd_gpu_cached(
+                &mesh, &xs, &op, &ecfg, &cfg, &tol, guess_dev, &mut cache,
+            )
             .unwrap();
         let t_dev = t_dev.elapsed().as_secs_f64();
         let stats = cache
@@ -1118,7 +1200,8 @@ fn gpu_resident_solves_match_cpu_cmfd() {
     cores.push(core(false, 9, 1, 16, 5, false));
     let tol = test_tol();
     for (label, mesh, xs, op, cfg, ecfg) in cores {
-        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &cfg, &tol, None).unwrap();
+        let cpu =
+            solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &cfg, &tol, None).unwrap();
         let k_cpu = cpu.solution.keff;
         let cpu_adj = solve_adjoint_cmfd(
             &mesh,
@@ -1145,10 +1228,10 @@ fn gpu_resident_solves_match_cpu_cmfd() {
                 &tol,
                 None,
                 move |t| {
-                    Ok(
-                        GpuResidentCmfd::new(&g_ref.rt, &g_ref.lib, cache_ref, op_ref, t, gst_ref)?
-                            .with_device_coarse(device_coarse),
-                    )
+                    Ok(GpuResidentCmfd::new(
+                        &g_ref.rt, &g_ref.lib, cache_ref, op_ref, t, gst_ref,
+                    )?
+                    .with_device_coarse(device_coarse))
                 },
             )
             .unwrap();
@@ -1179,10 +1262,10 @@ fn gpu_resident_solves_match_cpu_cmfd() {
                 Some(k_cpu),
                 Some((&cpu.solution.flux, k_cpu)),
                 move |t| {
-                    Ok(
-                        GpuResidentCmfd::new(&g_ref.rt, &g_ref.lib, cache_ref, op_ref, t, gst_ref)?
-                            .with_device_coarse(device_coarse),
-                    )
+                    Ok(GpuResidentCmfd::new(
+                        &g_ref.rt, &g_ref.lib, cache_ref, op_ref, t, gst_ref,
+                    )?
+                    .with_device_coarse(device_coarse))
                 },
             )
             .unwrap();
@@ -1199,7 +1282,9 @@ fn gpu_resident_solves_match_cpu_cmfd() {
         let sp3 = GpuSp3Solver::new(&g.rt, &g.lib);
         let mut cache = GpuSp3SessionCache::new();
         let (sol, bytes) = sp3
-            .solve_eigen_cmfd_gpu_cached(&mesh, &xs, &op, &ecfg, &cfg, &tol, None, &mut cache)
+            .solve_eigen_cmfd_gpu_cached(
+                &mesh, &xs, &op, &ecfg, &cfg, &tol, None, &mut cache,
+            )
             .unwrap();
         assert!(
             (sol.solution.keff - k_cpu).abs() <= 1.0e-9,
@@ -1209,9 +1294,7 @@ fn gpu_resident_solves_match_cpu_cmfd() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Fault injection
-// ---------------------------------------------------------------------------------------------
 
 #[test]
 fn gpu_checked_launch_refuses_misuse() {
@@ -1228,32 +1311,35 @@ fn gpu_checked_launch_refuses_misuse() {
     let alpha = 2.0_f64;
     let read = |s: &cudarc::driver::CudaSlice<f64>| stream.clone_dtoh(s).unwrap();
     // Short destination: refused before launching (the buffer is untouched).
-    let e = CheckedLaunch::new(&stream, &g.lib.cmfd_scale_copy_f64, "cmfd_scale_copy_f64")
-        .unwrap()
-        .long(&n_l)
-        .real(&alpha)
-        .src_f64(&src, n)
-        .dst_f64(&mut short, n)
-        .launch(4, 256);
+    let e =
+        CheckedLaunch::new(&stream, &g.lib.cmfd_scale_copy_f64, "cmfd_scale_copy_f64")
+            .unwrap()
+            .long(&n_l)
+            .real(&alpha)
+            .src_f64(&src, n)
+            .dst_f64(&mut short, n)
+            .launch(4, 256);
     assert!(e.is_err(), "short destination must be refused");
     assert!(read(&short).iter().all(|&v| v == -1.0));
     // Wrong argument kinds (an int where the kernel takes a long long).
     let n_i = i32::try_from(n).unwrap();
-    let e = CheckedLaunch::new(&stream, &g.lib.cmfd_scale_copy_f64, "cmfd_scale_copy_f64")
-        .unwrap()
-        .int(&n_i)
-        .real(&alpha)
-        .src_f64(&src, n)
-        .dst_f64(&mut dst, n)
-        .launch(4, 256);
+    let e =
+        CheckedLaunch::new(&stream, &g.lib.cmfd_scale_copy_f64, "cmfd_scale_copy_f64")
+            .unwrap()
+            .int(&n_i)
+            .real(&alpha)
+            .src_f64(&src, n)
+            .dst_f64(&mut dst, n)
+            .launch(4, 256);
     assert!(e.is_err(), "wrong argument kinds must be refused");
     // Missing argument.
-    let e = CheckedLaunch::new(&stream, &g.lib.cmfd_scale_copy_f64, "cmfd_scale_copy_f64")
-        .unwrap()
-        .long(&n_l)
-        .real(&alpha)
-        .src_f64(&src, n)
-        .launch(4, 256);
+    let e =
+        CheckedLaunch::new(&stream, &g.lib.cmfd_scale_copy_f64, "cmfd_scale_copy_f64")
+            .unwrap()
+            .long(&n_l)
+            .real(&alpha)
+            .src_f64(&src, n)
+            .launch(4, 256);
     assert!(e.is_err(), "missing argument must be refused");
     assert!(read(&dst).iter().all(|&v| v == -1.0));
     // Block-size rule: the 256-slot reductions refuse 128 threads.
@@ -1358,9 +1444,9 @@ fn gpu_coarse_solver_rejects_bad_inputs() {
     assert!(coarse_eigen_iterate(&mut host, &sys.view(), &bad_req, &mut phi).is_err());
 }
 
-// ---------------------------------------------------------------------------------------------
+// - structures section                                                               - //
+
 // Device Wielandt solve (the M7b reference eigensolve on the GPU)
-// ---------------------------------------------------------------------------------------------
 
 /// Worst deviations of the device primitives from the host ones seen by the Wielandt lockstep.
 #[derive(Debug, Default)]
@@ -1450,21 +1536,32 @@ impl WielandtLinAlg for WielandtLockstep<'_, '_> {
         self.host.operator()
     }
 
-    fn flat_start(&mut self, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn flat_start(
+        &mut self,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.flat_start(dst)?;
         self.dev.flat_start(dst)?;
         self.check_vector("flat_start", dst, 0.0);
         Ok(())
     }
 
-    fn load(&mut self, dst: WielandtSlot, data: &[f64]) -> Result<(), SolverErr> {
+    fn load(
+        &mut self,
+        dst: WielandtSlot,
+        data: &[f64],
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.load(dst, data)?;
         self.dev.load(dst, data)?;
         self.check_vector("load", dst, 0.0);
         Ok(())
     }
 
-    fn read(&mut self, src: WielandtSlot, out: &mut [f64]) -> Result<(), SolverErr> {
+    fn read(
+        &mut self,
+        src: WielandtSlot,
+        out: &mut [f64],
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         let mut d = vec![0.0_f64; out.len()];
         self.dev.read(src, &mut d)?;
         self.host.read(src, out)?;
@@ -1472,28 +1569,43 @@ impl WielandtLinAlg for WielandtLockstep<'_, '_> {
         Ok(())
     }
 
-    fn copy(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn copy(
+        &mut self,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.copy(src, dst)?;
         self.dev.copy(src, dst)?;
         self.check_vector("copy", dst, 0.0);
         Ok(())
     }
 
-    fn zero(&mut self, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn zero(
+        &mut self,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.zero(dst)?;
         self.dev.zero(dst)?;
         self.check_vector("zero", dst, 0.0);
         Ok(())
     }
 
-    fn loss(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn loss(
+        &mut self,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.loss(src, dst)?;
         self.dev.loss(src, dst)?;
         self.check_vector("loss", dst, 1.0e-12);
         Ok(())
     }
 
-    fn fission(&mut self, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn fission(
+        &mut self,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.fission(src, dst)?;
         self.dev.fission(src, dst)?;
         self.check_vector("fission", dst, 1.0e-13);
@@ -1505,7 +1617,7 @@ impl WielandtLinAlg for WielandtLockstep<'_, '_> {
         inv_ks: f64,
         src: WielandtSlot,
         dst: WielandtSlot,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.shifted(inv_ks, src, dst)?;
         self.dev.shifted(inv_ks, src, dst)?;
         // M src - F src / k_s cancels near the eigenvalue: bound against the unshifted scale.
@@ -1542,7 +1654,7 @@ impl WielandtLinAlg for WielandtLockstep<'_, '_> {
         start: Option<WielandtSlot>,
         dst: WielandtSlot,
         inner_tol: f64,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.sweep(rhs, start, dst, inner_tol)?;
         self.dev.sweep(rhs, start, dst, inner_tol)?;
         let (h, d) = self.pull(dst);
@@ -1561,35 +1673,58 @@ impl WielandtLinAlg for WielandtLockstep<'_, '_> {
         Ok(())
     }
 
-    fn dot(&mut self, a: WielandtSlot, b: WielandtSlot) -> Result<f64, SolverErr> {
+    fn dot(
+        &mut self,
+        a: WielandtSlot,
+        b: WielandtSlot,
+    ) -> Result<f64, atome_neutronics::NeutronicsError> {
         let h = self.host.dot(a, b)?;
         let d = self.dev.dot(a, b)?;
         let scale = self.norm(a) * self.norm(b);
         Ok(self.check_scalar("dot", h, d, scale))
     }
 
-    fn sub_scaled(&mut self, a: f64, x: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr> {
+    fn sub_scaled(
+        &mut self,
+        a: f64,
+        x: WielandtSlot,
+        y: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.sub_scaled(a, x, y)?;
         self.dev.sub_scaled(a, x, y)?;
         self.check_vector("sub_scaled", y, 0.0);
         Ok(())
     }
 
-    fn add_scaled(&mut self, a: f64, x: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr> {
+    fn add_scaled(
+        &mut self,
+        a: f64,
+        x: WielandtSlot,
+        y: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.add_scaled(a, x, y)?;
         self.dev.add_scaled(a, x, y)?;
         self.check_vector("add_scaled", y, 0.0);
         Ok(())
     }
 
-    fn rsub(&mut self, b: WielandtSlot, y: WielandtSlot) -> Result<(), SolverErr> {
+    fn rsub(
+        &mut self,
+        b: WielandtSlot,
+        y: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.rsub(b, y)?;
         self.dev.rsub(b, y)?;
         self.check_vector("rsub", y, 0.0);
         Ok(())
     }
 
-    fn div(&mut self, d: f64, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn div(
+        &mut self,
+        d: f64,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.div(d, src, dst)?;
         self.dev.div(d, src, dst)?;
         // The device multiplies by 1/d: one rounding apart.
@@ -1597,21 +1732,34 @@ impl WielandtLinAlg for WielandtLockstep<'_, '_> {
         Ok(())
     }
 
-    fn scale(&mut self, a: f64, src: WielandtSlot, dst: WielandtSlot) -> Result<(), SolverErr> {
+    fn scale(
+        &mut self,
+        a: f64,
+        src: WielandtSlot,
+        dst: WielandtSlot,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.host.scale(a, src, dst)?;
         self.dev.scale(a, src, dst)?;
         self.check_vector("scale", dst, 0.0);
         Ok(())
     }
 
-    fn diff_norm(&mut self, a: WielandtSlot, c: f64, b: WielandtSlot) -> Result<f64, SolverErr> {
+    fn diff_norm(
+        &mut self,
+        a: WielandtSlot,
+        c: f64,
+        b: WielandtSlot,
+    ) -> Result<f64, atome_neutronics::NeutronicsError> {
         let h = self.host.diff_norm(a, c, b)?;
         let d = self.dev.diff_norm(a, c, b)?;
         let scale = self.norm(a) + c.abs() * self.norm(b);
         Ok(self.check_scalar("diff_norm", h, d, scale))
     }
 
-    fn normalize(&mut self, inv: f64) -> Result<(f64, f64), SolverErr> {
+    fn normalize(
+        &mut self,
+        inv: f64,
+    ) -> Result<(f64, f64), atome_neutronics::NeutronicsError> {
         let (dphi_h, dq_h) = self.host.normalize(inv)?;
         let (dphi_d, dq_d) = self.dev.normalize(inv)?;
         self.check_vector("normalize phi", WielandtSlot::PhiNext, 0.0);
@@ -1658,15 +1806,18 @@ fn gpu_wielandt_lockstep_matches_host_backend() {
             let mut cache = GpuSp3SessionCache::new();
             let mut ls = WielandtLockstep {
                 host: atome_neutronics::HostWielandtLinAlg::new(&op, adjoint, &ecfg),
-                dev: crate::GpuWielandt::new(&g.rt, &g.lib, &mut cache, &op, adjoint, &ecfg)
-                    .unwrap(),
+                dev: crate::GpuWielandt::new(
+                    &g.rt, &g.lib, &mut cache, &op, adjoint, &ecfg,
+                )
+                .unwrap(),
                 calc: atome_neutronics::HostWielandtLinAlg::new(&op, adjoint, &ecfg),
                 n: op.total_dof(),
                 st: WielandtLockstepStats::default(),
             };
-            let (sol, _) =
-                atome_neutronics::wielandt_solve(&mut ls, &ecfg, adjoint, &tol, g_arg, k_fwd)
-                    .unwrap();
+            let (sol, _) = atome_neutronics::wielandt_solve(
+                &mut ls, &ecfg, adjoint, &tol, g_arg, k_fwd,
+            )
+            .unwrap();
             let want = if adjoint {
                 cpu.solve_adjoint_with_guess(&op, k_fwd, &tol, g_arg)
                     .unwrap()
@@ -1717,7 +1868,12 @@ fn gpu_wielandt_solves_match_cpu_wielandt() {
         let cpu = FvmNeutronicsSolver::new(op.mode, ecfg);
         let (fwd, prof) = cpu.solve_eigenvalue_profiled(&op, &tol).unwrap();
         let adj = cpu
-            .solve_adjoint_with_guess(&op, Some(fwd.keff), &tol, Some((&fwd.flux, fwd.keff)))
+            .solve_adjoint_with_guess(
+                &op,
+                Some(fwd.keff),
+                &tol,
+                Some((&fwd.flux, fwd.keff)),
+            )
             .unwrap();
         let mut warm_guess = fwd.flux.clone();
         for (i, v) in warm_guess.0.iter_mut().enumerate() {
@@ -1731,7 +1887,9 @@ fn gpu_wielandt_solves_match_cpu_wielandt() {
         ];
         for (what, adjoint, guess, k_fwd) in cases {
             let (sol, st, gst) = sp3
-                .solve_wielandt_gpu_cached(&op, &ecfg, adjoint, &tol, guess, k_fwd, &mut cache)
+                .solve_wielandt_gpu_cached(
+                    &op, &ecfg, adjoint, &tol, guess, k_fwd, &mut cache,
+                )
                 .unwrap();
             let want = if adjoint { &adj } else { &fwd };
             let dk = (sol.keff - want.keff).abs();
@@ -1816,7 +1974,7 @@ fn gpu_wielandt_rejects_bad_inputs() {
         eprintln!("[gpu-test] wielandt refuses {what}: {got:?}");
         // Same variant and message; the non-convergence message ends with the device's own last
         // k, which differs from the CPU's in the last digits (different inner preconditioner).
-        let stem = |e: &SolverErr| {
+        let stem = |e: &dyn std::fmt::Debug| {
             let m = format!("{e:?}");
             m.split(" (last k=").next().unwrap_or_default().to_owned()
         };
@@ -1832,7 +1990,15 @@ fn gpu_wielandt_rejects_bad_inputs() {
     nan_flux.0[1] = f64::NAN;
     for guess in [(&nan_flux, cold.keff), (&cold.flux, 0.0)] {
         let (sol, _, _) = sp3
-            .solve_wielandt_gpu_cached(&op, &ecfg, false, &tol, Some(guess), None, &mut cache)
+            .solve_wielandt_gpu_cached(
+                &op,
+                &ecfg,
+                false,
+                &tol,
+                Some(guess),
+                None,
+                &mut cache,
+            )
             .unwrap();
         assert_eq!(sol.keff.to_bits(), cold.keff.to_bits());
         assert_eq!(sol.flux.0, cold.flux.0);
@@ -1840,7 +2006,8 @@ fn gpu_wielandt_rejects_bad_inputs() {
 
     // Misused primitives: aliased slots, wrong lengths, a NaN right-hand side.
     let mut cache = GpuSp3SessionCache::new();
-    let mut dev = crate::GpuWielandt::new(&g.rt, &g.lib, &mut cache, &op, false, &ecfg).unwrap();
+    let mut dev =
+        crate::GpuWielandt::new(&g.rt, &g.lib, &mut cache, &op, false, &ecfg).unwrap();
     let n = op.total_dof();
     assert!(dev.loss(WielandtSlot::Phi, WielandtSlot::Phi).is_err());
     assert!(dev.fission(WielandtSlot::Q, WielandtSlot::Q).is_err());
@@ -1863,9 +2030,9 @@ fn gpu_wielandt_rejects_bad_inputs() {
     assert!(out.iter().all(|&v| v == 0.0));
 }
 
-// ---------------------------------------------------------------------------------------------
+// - functions section                                                                - //
+
 // NEM accelerator 1G eigensolves on the device
-// ---------------------------------------------------------------------------------------------
 
 /// The NEM NLI cycles' cell-level 1G CMFD eigensolves on the device give the NEM solve of the host
 /// mirror bit for bit (the device coarse primitives equal `HostCoarseLinAlg`), hence the CPU
@@ -1950,20 +2117,31 @@ fn gpu_resident_wielandt_fallback_matches_cpu_fallback() {
             allow_wielandt_fallback: true,
             ..cfg
         };
-        let cpu = solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &capped, &tol, None).unwrap();
+        let cpu =
+            solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &capped, &tol, None).unwrap();
         let k = cpu.solution.keff;
         let guess = Some((&cpu.solution.flux, k));
         let cpu_adj =
-            solve_adjoint_cmfd(&mesh, &xs, &op, &ecfg, &capped, &tol, Some(k), guess).unwrap();
+            solve_adjoint_cmfd(&mesh, &xs, &op, &ecfg, &capped, &tol, Some(k), guess)
+                .unwrap();
         let mut cache = GpuSp3SessionCache::new();
         let mut gst = ResidentGpuStats::default();
         let (g_ref, op_ref) = (&g, &op);
         let (cache_ref, gst_ref) = (&mut cache, &mut gst);
-        let dev =
-            solve_eigenvalue_cmfd_resident(&mesh, &xs, &op, &ecfg, &capped, &tol, None, move |t| {
+        let dev = solve_eigenvalue_cmfd_resident(
+            &mesh,
+            &xs,
+            &op,
+            &ecfg,
+            &capped,
+            &tol,
+            None,
+            move |t| {
                 GpuResidentCmfd::new(&g_ref.rt, &g_ref.lib, cache_ref, op_ref, t, gst_ref)
-            })
-            .unwrap();
+                    .map_err(Into::into)
+            },
+        )
+        .unwrap();
         let mut gst_adj = ResidentGpuStats::default();
         let (cache_ref, gst_ref) = (&mut cache, &mut gst_adj);
         let dev_adj = solve_adjoint_cmfd_resident(
@@ -1975,7 +2153,10 @@ fn gpu_resident_wielandt_fallback_matches_cpu_fallback() {
             &tol,
             Some(k),
             guess,
-            move |t| GpuResidentCmfd::new(&g_ref.rt, &g_ref.lib, cache_ref, op_ref, t, gst_ref),
+            move |t| {
+                GpuResidentCmfd::new(&g_ref.rt, &g_ref.lib, cache_ref, op_ref, t, gst_ref)
+                    .map_err(Into::into)
+            },
         )
         .unwrap();
         let dk = (dev.solution.keff - k).abs();
@@ -1986,7 +2167,8 @@ fn gpu_resident_wielandt_fallback_matches_cpu_fallback() {
             "[gpu-test] resident fallback {label}: device fallbacks {}+{} ({:.1} ms) |dk| {dk:.2e} flux {df:.2e} adjoint |dk| {dk_a:.2e} flux {df_a:.2e}",
             gst.wielandt_fallbacks,
             gst_adj.wielandt_fallbacks,
-            atome_kernel::cast::u64_to_f64(gst.fallback_ns + gst_adj.fallback_ns) * 1.0e-6
+            atome_kernel::cast::u64_to_f64(gst.fallback_ns + gst_adj.fallback_ns)
+                * 1.0e-6
         );
         assert_eq!(
             gst.wielandt_fallbacks, 1,
@@ -2063,7 +2245,8 @@ fn gpu_batched_lanes_match_single_lane_device_solves() {
         .iter()
         .map(|x| fvm.assemble_system(&mesh, x).unwrap())
         .collect();
-    let warm = solve_eigenvalue_cmfd(&mesh, &xs[0], &ops[0], &ecfg, &cfg, &tol, None).unwrap();
+    let warm =
+        solve_eigenvalue_cmfd(&mesh, &xs[0], &ops[0], &ecfg, &cfg, &tol, None).unwrap();
     let guess: Option<(&FluxVec, f64)> = Some((&warm.solution.flux, warm.solution.keff));
     let members: Vec<BatchMember<'_>> = (0..lanes)
         .map(|l| BatchMember {
@@ -2076,31 +2259,50 @@ fn gpu_batched_lanes_match_single_lane_device_solves() {
         (0..lanes).map(|_| GpuSp3SessionCache::new()).collect();
     let mut stats = vec![ResidentGpuStats::default(); lanes];
     let t0 = std::time::Instant::now();
-    let batched =
-        solve_eigenvalue_cmfd_resident_batched(&mesh, &members, &ecfg, &cfg, &tol, |o, t| {
+    let batched = solve_eigenvalue_cmfd_resident_batched(
+        &mesh,
+        &members,
+        &ecfg,
+        &cfg,
+        &tol,
+        |o, t| {
             GpuBatchedResidentCmfd::new(&g.rt, &g.lib, &mut caches, &mut stats, o, t)
-        })
-        .unwrap();
+                .map_err(Into::into)
+        },
+    )
+    .unwrap();
     let t_batched = t0.elapsed().as_secs_f64();
-    let host =
-        solve_eigenvalue_cmfd_resident_batched(&mesh, &members, &ecfg, &cfg, &tol, |o, t| {
-            Ok(HostBatchedBackend::new(o, t))
-        })
-        .unwrap();
+    let host = solve_eigenvalue_cmfd_resident_batched(
+        &mesh,
+        &members,
+        &ecfg,
+        &cfg,
+        &tol,
+        |o, t| Ok(HostBatchedBackend::new(o, t)),
+    )
+    .unwrap();
     let mut t_single = 0.0_f64;
     for (l, m) in members.iter().enumerate() {
         let got = batched[l].as_ref().unwrap();
         let mut cache = GpuSp3SessionCache::new();
         let mut st = ResidentGpuStats::default();
         let t1 = std::time::Instant::now();
-        let single =
-            solve_eigenvalue_cmfd_resident(&mesh, m.xs, m.op, &ecfg, &cfg, &tol, m.guess, |t| {
+        let single = solve_eigenvalue_cmfd_resident(
+            &mesh,
+            m.xs,
+            m.op,
+            &ecfg,
+            &cfg,
+            &tol,
+            m.guess,
+            |t| {
                 Ok(
                     GpuResidentCmfd::new(&g.rt, &g.lib, &mut cache, m.op, t, &mut st)?
                         .with_device_coarse(false),
                 )
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         t_single += t1.elapsed().as_secs_f64();
         let cpu = host[l].as_ref().unwrap();
         let dk = (got.solution.keff - single.solution.keff).abs();

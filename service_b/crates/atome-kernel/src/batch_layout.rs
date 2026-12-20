@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified batched GPU buffer layout `[group][cell][comp][replica]` (Milestone 8c,
 //! `C21`, proved ahead of M8b/M8c).
 //!
@@ -15,8 +17,12 @@
 
 use creusot_std::prelude::*;
 
+// - constants section                                                                - //
+
 /// Largest supported replica batch width (two warps of 32 lanes).
 pub const MAX_BATCH: usize = 64;
+
+// - functions section                                                                - //
 
 /// Proves the mixed-radix step bound `x * y_n + y < x_n * y_n` for `0 <= x < x_n`, `0 <= y < y_n`.
 #[logic]
@@ -42,7 +48,12 @@ pub fn mul_ge_factor(x: Int, y: Int) {}
         || n_groups@ * n_cells@ * n_comp@ * batch@ > usize::MAX@,
 })]
 #[must_use]
-pub fn batch_total(n_groups: usize, n_cells: usize, n_comp: usize, batch: usize) -> Option<usize> {
+pub fn batch_total(
+    n_groups: usize,
+    n_cells: usize,
+    n_comp: usize,
+    batch: usize,
+) -> Option<usize> {
     if n_groups == 0 || n_cells == 0 || n_comp == 0 || batch == 0 || batch > MAX_BATCH {
         return None;
     }
@@ -144,7 +155,12 @@ pub fn lane_slot(lanes: usize, width: usize, lane: usize, slot: usize) -> Option
     None => true,
 })]
 #[must_use]
-pub fn table_slot(tables: usize, lanes: usize, table: usize, lane: usize) -> Option<usize> {
+pub fn table_slot(
+    tables: usize,
+    lanes: usize,
+    table: usize,
+    lane: usize,
+) -> Option<usize> {
     if lanes > MAX_BATCH || table >= tables || lane >= lanes {
         return None;
     }
@@ -185,10 +201,14 @@ pub fn lane_mask(active: &[bool]) -> Option<Vec<i32>> {
     Some(out)
 }
 
+// - constants section                                                                - //
+
 /// Number of per-lane vector/scatter pointer tables in [`batched_vec_slot_min_len`] (`C36`).
 pub const VEC_TABLE_SLOTS: usize = 14;
 /// Number of per-lane group-matrix pointer tables in [`batched_mat_slot_min_len`] (`C36`).
 pub const MAT_TABLE_SLOTS: usize = 2;
+
+// - functions section                                                                - //
 
 /// Minimum required device buffer element count for slot `slot` of the lane-batched vector
 /// pointer table (`C36`, `atome-cuda/src/sp3_gpu/resident/batched.rs`), or `None` if `slot` is
@@ -210,7 +230,11 @@ pub const MAT_TABLE_SLOTS: usize = 2;
     None => true,
 })]
 #[must_use]
-pub fn batched_vec_slot_min_len(slot: usize, n_cells: usize, n_groups: usize) -> Option<usize> {
+pub fn batched_vec_slot_min_len(
+    slot: usize,
+    n_cells: usize,
+    n_groups: usize,
+) -> Option<usize> {
     if slot >= VEC_TABLE_SLOTS || n_cells == 0 || n_groups == 0 {
         return None;
     }
@@ -238,7 +262,11 @@ pub fn batched_vec_slot_min_len(slot: usize, n_cells: usize, n_groups: usize) ->
     None => true,
 })]
 #[must_use]
-pub fn batched_mat_slot_min_len(slot: usize, n_cells: usize, nnz_blocks: usize) -> Option<usize> {
+pub fn batched_mat_slot_min_len(
+    slot: usize,
+    n_cells: usize,
+    nnz_blocks: usize,
+) -> Option<usize> {
     if slot >= MAT_TABLE_SLOTS || n_cells == 0 || nnz_blocks == 0 {
         return None;
     }
@@ -248,6 +276,10 @@ pub fn batched_mat_slot_min_len(slot: usize, n_cells: usize, nnz_blocks: usize) 
         n_cells.checked_mul(4)
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, not(creusot)))]
 mod tests {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified elimination-forest invariants for supernodal / multifrontal factorizations
 //! (Milestone 7 preparation, C22).
 //!
@@ -12,8 +14,12 @@
 
 use creusot_std::prelude::*;
 
+// - constants section                                                                - //
+
 /// Parent sentinel of a root supernode.
 pub const NO_PARENT: usize = usize::MAX;
+
+// - functions section                                                                - //
 
 /// Logic predicate: every parent index is a strictly later supernode or the root sentinel.
 #[logic(open)]
@@ -66,7 +72,13 @@ pub fn ptr_le(ptr: Seq<usize>, len: Int, a: Int, b: Int) {
 /// Logic predicate: supernode `s`'s rows `rows[rows_ptr[s]..rows_ptr[s + 1]]` are strictly
 /// ascending, at or after `ends[s]` (one past its last column) and below `n`.
 #[logic(open)]
-pub fn sn_rows_ok(s: Int, n: Int, ends: Seq<usize>, rows_ptr: Seq<usize>, rows: Seq<u32>) -> bool {
+pub fn sn_rows_ok(
+    s: Int,
+    n: Int,
+    ends: Seq<usize>,
+    rows_ptr: Seq<usize>,
+    rows: Seq<u32>,
+) -> bool {
     pearlite! {
         (forall<k: Int> rows_ptr[s]@ <= k && k < rows_ptr[s + 1]@ ==>
             ends[s]@ <= rows[k]@ && rows[k]@ < n)
@@ -78,7 +90,12 @@ pub fn sn_rows_ok(s: Int, n: Int, ends: Seq<usize>, rows_ptr: Seq<usize>, rows: 
 /// Logic predicate: `(rows_ptr, rows)` is a valid below-diagonal row structure for supernodes
 /// ending at `ends` in an `n`-column factor.
 #[logic(open)]
-pub fn rows_below_valid(n: Int, ends: Seq<usize>, rows_ptr: Seq<usize>, rows: Seq<u32>) -> bool {
+pub fn rows_below_valid(
+    n: Int,
+    ends: Seq<usize>,
+    rows_ptr: Seq<usize>,
+    rows: Seq<u32>,
+) -> bool {
     pearlite! {
         rows_ptr.len() == ends.len() + 1
             && rows_ptr[0]@ == 0
@@ -96,7 +113,12 @@ pub fn rows_below_valid(n: Int, ends: Seq<usize>, rows_ptr: Seq<usize>, rows: Se
     clippy::as_conversions,
     reason = "Creusot Coma proof session requires direct u32-to-usize widening casts"
 )]
-pub fn validate_rows_below(n: usize, ends: &[usize], rows_ptr: &[usize], rows: &[u32]) -> bool {
+pub fn validate_rows_below(
+    n: usize,
+    ends: &[usize],
+    rows_ptr: &[usize],
+    rows: &[u32],
+) -> bool {
     let n_sn = ends.len();
     let Some(last) = rows_ptr.len().checked_sub(1) else {
         return false;
@@ -144,6 +166,10 @@ pub fn validate_rows_below(n: usize, ends: &[usize], rows_ptr: &[usize], rows: &
     }
     true
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, not(creusot)))]
 mod tests {

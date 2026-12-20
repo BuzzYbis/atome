@@ -1,10 +1,17 @@
+// SPDX-License-Identifier: MIT
+
 //! Feature-isolated host hardware and runtime telemetry detection (`macos-tools` vs. `cuda`).
+//!
+//! Probes CPU model, logical core count, RAM size, platform label, and (under `cuda`) `nvidia-smi`
+//! metadata; `ATOME_*` environment variables override auto-detected fields for CI/Colab runs.
 
 use std::path::Path;
 use std::time::Duration;
 
 use atome_viz::telemetry::RunMetadataRow;
 
+// - structures section                                                               - //
+/// Detected host CPU, memory, platform, and optional GPU telemetry fields.
 #[derive(Clone, Debug)]
 pub(crate) struct HostHardware {
     pub(crate) platform: String,
@@ -21,7 +28,13 @@ pub(crate) struct HostHardware {
 }
 
 impl HostHardware {
-    pub(crate) fn to_metadata_row(&self, sim_name: &str, solve_dur: Duration) -> RunMetadataRow {
+    // functions
+    /// Converts detected hardware fields and a stage wall time into a `RunMetadataRow` (`wall_time_ms` in `[ms]`).
+    pub(crate) fn to_metadata_row(
+        &self,
+        sim_name: &str,
+        solve_dur: Duration,
+    ) -> RunMetadataRow {
         RunMetadataRow {
             sim_name: sim_name.to_string(),
             platform: self.platform.clone(),
@@ -47,6 +60,8 @@ impl HostHardware {
     }
 }
 
+// - functions section                                                                - //
+/// Reads an environment variable, returning `None` if unset or whitespace-only.
 fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
@@ -54,6 +69,7 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Runs `prog` with `args` and returns trimmed stdout if it exits successfully and non-empty.
 #[cfg(any(all(feature = "macos-tools", target_os = "macos"), feature = "cuda"))]
 fn run_capture_stdout(prog: &str, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new(prog).args(args).output().ok()?;
@@ -64,6 +80,7 @@ fn run_capture_stdout(prog: &str, args: &[&str]) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Queries macOS CPU brand string and total physical RAM `[GiB]` via `sysctl`.
 #[cfg(all(feature = "macos-tools", target_os = "macos"))]
 fn detect_cpu_and_ram(arch: &str) -> (String, f64) {
     let cpu = run_capture_stdout("sysctl", &["-n", "machdep.cpu.brand_string"])
@@ -76,6 +93,7 @@ fn detect_cpu_and_ram(arch: &str) -> (String, f64) {
     (cpu, ram)
 }
 
+/// Parses Linux CPU model and `MemTotal` RAM `[GiB]` from `/proc/cpuinfo` and `/proc/meminfo`.
 #[cfg(all(
     not(all(feature = "macos-tools", target_os = "macos")),
     target_os = "linux"
@@ -108,11 +126,13 @@ fn detect_cpu_and_ram(arch: &str) -> (String, f64) {
     (cpu, ram)
 }
 
+/// Fallback CPU label and zero RAM `[GiB]` for platforms without `sysctl` or `/proc` probes.
 #[cfg(not(any(all(feature = "macos-tools", target_os = "macos"), target_os = "linux")))]
 fn detect_cpu_and_ram(arch: &str) -> (String, f64) {
     (format!("{} ({arch})", std::env::consts::OS), 0.0)
 }
 
+/// Converts a CUDA compute capability string (e.g. `"12.0"`) into an `sm_XX` architecture tag.
 #[cfg(feature = "cuda")]
 fn compute_cap_to_sm(cap: &str) -> Option<String> {
     let (maj, min) = cap.trim().split_once('.')?;
@@ -121,6 +141,7 @@ fn compute_cap_to_sm(cap: &str) -> Option<String> {
     Some(format!("sm_{maj_n}{min_n}"))
 }
 
+/// Extracts the CUDA runtime version token following `"CUDA Version:"` in `nvidia-smi` output.
 #[cfg(feature = "cuda")]
 fn parse_cuda_version_from_smi(out: &str) -> Option<String> {
     let idx = out.find("CUDA Version:")?;
@@ -133,6 +154,8 @@ fn parse_cuda_version_from_smi(out: &str) -> Option<String> {
     }
 }
 
+// - structures section                                                               - //
+/// Optional GPU fields gathered by shelling out to `nvidia-smi`.
 #[cfg(feature = "cuda")]
 struct CudaHostProbe {
     gpu_model: Option<String>,
@@ -142,6 +165,8 @@ struct CudaHostProbe {
     ecc_enabled: Option<bool>,
 }
 
+// - functions section                                                                - //
+/// Queries GPU name/memory, compute capability, driver version, ECC state, and CUDA version via `nvidia-smi`.
 #[cfg(feature = "cuda")]
 fn probe_cuda_host() -> CudaHostProbe {
     let gpu_model = run_capture_stdout(
@@ -198,6 +223,7 @@ fn probe_cuda_host() -> CudaHostProbe {
     }
 }
 
+/// Detects host hardware and active compute backend, applying `ATOME_*` env overrides when set.
 pub(crate) fn detect_host_hardware() -> HostHardware {
     let arch = std::env::consts::ARCH;
     let is_colab = std::env::var_os("COLAB_RELEASE_TAG").is_some()

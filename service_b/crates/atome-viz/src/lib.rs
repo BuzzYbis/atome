@@ -1,23 +1,34 @@
+// SPDX-License-Identifier: MIT
+
 //! Hybrid visualization and telemetry export for Atome:
 //! - `vtk`: pure-Rust `.vtu` + `.pvd` series writer for 3D `ParaView` cutaways and MP4 animations.
 //! - `charts`: pure-Rust vector SVG line/multi-line charts and `HiDPI` `plotters` PNG outputs.
-//! - `heatmap`: pure-Rust vector SVG 2D heatmaps for RZ `(r, z)` and hexagonal `(x, y)` cores.
-//! - `telemetry`: synchronized 1D scalar `timeseries.csv` and `kinetics.csv` outputs.
+//! - `heatmap`: pure-Rust vector SVG 2D heatmaps for `RZ` `(r, z)` and hexagonal `(x, y)` cores.
+//! - `telemetry`: synchronized 1D scalar `timeseries.csv`, `kinetics.csv`, and `run_meta.csv` outputs.
+//!
+//! Crate root also owns shared print typography constants, `_{...}`/`^{...}` SVG rich-text
+//! parsing, width estimation, nice-tick snapping, and colorbar tick placement.
 
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+
+// - constants section                                                                - //
 
 /// Crate identifier string.
 pub const CRATE_NAME: &str = "atome-viz";
 
 pub mod charts;
+pub mod error;
 pub mod heatmap;
 pub mod telemetry;
 pub mod vtk;
 
+pub use error::{Result as VizResult, VizError};
+
 /// Audited internal numeric conversions preserving `atome-viz`'s zero internal dependency policy.
 pub(crate) mod cast {
+    /// Losslessly converts `usize` up to `u32::MAX` to `f64`, rounding larger 64-bit counts.
     #[inline]
     pub(crate) fn usize_to_f64(x: usize) -> f64 {
         if let Ok(u) = u32::try_from(x) {
@@ -33,6 +44,7 @@ pub(crate) mod cast {
         }
     }
 
+    /// Losslessly widens `u32` to `usize` (enforced at compile time for `>= 32`-bit targets).
     #[inline]
     pub(crate) const fn u32_to_usize(x: u32) -> usize {
         const {
@@ -47,6 +59,7 @@ pub(crate) mod cast {
         }
     }
 
+    /// Converts `i64` tick indices to `f64` (exact up to `2^53`).
     #[inline]
     pub(crate) fn i64_to_f64(x: i64) -> f64 {
         if let Ok(i) = i32::try_from(x) {
@@ -62,6 +75,7 @@ pub(crate) mod cast {
         }
     }
 
+    /// Truncates a pre-checked `f64` tick index to `i64`.
     #[inline]
     pub(crate) fn f64_to_i64_trunc(x: f64) -> i64 {
         #[allow(
@@ -74,6 +88,7 @@ pub(crate) mod cast {
         }
     }
 
+    /// Truncates a finite base-10 exponent from `f64` to `i32`.
     #[inline]
     pub(crate) fn f64_to_i32_trunc(x: f64) -> i32 {
         #[allow(
@@ -86,6 +101,7 @@ pub(crate) mod cast {
         }
     }
 
+    /// Clamps non-finite or negative `f64` inputs to `0` before truncating to `usize`.
     #[inline]
     pub(crate) fn f64_to_usize_nonneg(x: f64) -> usize {
         let clamped = if x.is_finite() { x.max(0.0) } else { 0.0 };
@@ -100,6 +116,7 @@ pub(crate) mod cast {
         }
     }
 
+    /// Rounds and clamps a finite `f64` color channel into `[0, 255]` (`0` if non-finite).
     #[inline]
     pub(crate) fn f64_to_u8_clamped(x: f64) -> u8 {
         let clamped = if x.is_finite() {
@@ -119,6 +136,7 @@ pub(crate) mod cast {
     }
 }
 
+/// Default sans-serif font stack embedded in generated SVG documents.
 pub(crate) const SVG_FONT_STACK: &str =
     "Atkinson Hyperlegible Next, Helvetica Neue, Arial, sans-serif";
 
@@ -163,42 +181,9 @@ pub const SERIES_COLORS: [&str; 8] = [
     "#65a30d", // 7 lime
 ];
 
-/// Errors returned by visualization and file export backends.
-#[derive(Debug)]
-pub enum VizError {
-    /// Filesystem or buffered stream I/O failure.
-    Io(std::io::Error),
-    /// Invalid or non-finite visualization/mesh input data.
-    InvalidData(String),
-    /// Graphics backend rendering failure.
-    Render(String),
-}
+// - functions section                                                                - //
 
-impl fmt::Display for VizError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "I/O error: {err}"),
-            Self::InvalidData(msg) => write!(f, "invalid visualization data: {msg}"),
-            Self::Render(msg) => write!(f, "render error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for VizError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(err) => Some(err),
-            Self::InvalidData(_) | Self::Render(_) => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for VizError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
+/// Creates missing parent directories for `path` (no-op when `path` has no directory component).
 pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), VizError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -206,6 +191,7 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), VizError> {
     Ok(())
 }
 
+/// Escapes XML markup characters and strips ASCII control chars except `\n` and `\t`.
 pub(crate) fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -222,6 +208,7 @@ pub(crate) fn escape_xml(s: &str) -> String {
     out
 }
 
+/// Run kind produced by the lightweight `_{...}` / `^{...}` rich-text scanner.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScriptKind {
     Normal,
@@ -229,6 +216,9 @@ enum ScriptKind {
     Super,
 }
 
+/// Splits the leading plain, `_{...}` subscript, or `^{...}` superscript run from `s`.
+///
+/// Unclosed braces or bare `_`/`^` stay in `ScriptKind::Normal`. Returns `(kind, segment, rest)`.
 fn next_rich_segment(s: &str) -> (ScriptKind, &str, &str) {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -250,6 +240,7 @@ fn next_rich_segment(s: &str) -> (ScriptKind, &str, &str) {
             return (kind, content, rest);
         }
         i += 1;
+        // Advance past UTF-8 continuation bytes so the next `&s[i..]` slice cannot panic.
         while i < bytes.len() && !s.is_char_boundary(i) {
             i += 1;
         }
@@ -285,7 +276,7 @@ pub(crate) fn render_svg_rich_text(s: &str, font_size: f64) -> String {
     out
 }
 
-/// Strips `_{...}` and `^{...}` braces into plain text for bitmap plotters captions.
+/// Strips `_{...}` and `^{...}` braces into plain text for bitmap `plotters` captions.
 pub(crate) fn strip_rich_text_plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -297,6 +288,9 @@ pub(crate) fn strip_rich_text_plain(s: &str) -> String {
     out
 }
 
+/// Snaps `range` to a base-10 multiple in `{1, 2, 5, 10} * 10^k` (Heckbert's nice-number rule).
+///
+/// `round = true` picks the nearest step for tick spacing; `false` rounds upward for extents.
 fn nice_num(range: f64, round: bool) -> f64 {
     if range <= 0.0 || !range.is_finite() {
         return 1.0;
@@ -326,6 +320,9 @@ fn nice_num(range: f64, round: bool) -> f64 {
     nf * pow10
 }
 
+/// Generates round tick positions inside `[lo, hi]` for at most roughly `max_ticks` ticks.
+///
+/// Returns `(ticks, step)`; snaps near-zero residuals (`|t| < 1e-12 * step`) to exact `0.0`.
 pub(crate) fn nice_ticks(lo: f64, hi: f64, max_ticks: usize) -> (Vec<f64>, f64) {
     if !lo.is_finite() || !hi.is_finite() || hi <= lo || max_ticks < 2 {
         return (vec![lo], 1.0);
@@ -350,6 +347,7 @@ pub(crate) fn nice_ticks(lo: f64, hi: f64, max_ticks: usize) -> (Vec<f64>, f64) 
     (ticks, step)
 }
 
+/// Estimates rendered SVG advance width in `px` using per-glyph em factors and `0.72` script scale.
 pub(crate) fn estimate_text_width(text: &str, font_size: f64, bold: bool) -> f64 {
     let sub_fs = (font_size * 0.72).max(8.5);
     let mut total = 0.0_f64;
@@ -360,19 +358,20 @@ pub(crate) fn estimate_text_width(text: &str, font_size: f64, bold: bool) -> f64
             ScriptKind::Normal => font_size,
             ScriptKind::Sub | ScriptKind::Super => sub_fs,
         };
-        let units: f64 =
-            seg.chars()
-                .map(|ch| match ch {
-                    'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | ' ' | '·' => 0.34,
-                    'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' | '\\' | '⟨'
-                    | '⟩' => 0.44,
-                    '0'..='9' => 0.62,
-                    'W' | 'M' | 'm' | 'w' | '%' | '@' | '&' | 'Δ' | 'φ' => 0.84,
-                    '×' | '−' | '+' | '=' => 0.66,
-                    'A'..='Z' | '†' => 0.72,
-                    _ => 0.58,
-                })
-                .sum();
+        let units: f64 = seg
+            .chars()
+            .map(|ch| match ch {
+                'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | ' '
+                | '·' => 0.34,
+                'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' | '\\'
+                | '⟨' | '⟩' => 0.44,
+                '0'..='9' => 0.62,
+                'W' | 'M' | 'm' | 'w' | '%' | '@' | '&' | 'Δ' | 'φ' => 0.84,
+                '×' | '−' | '+' | '=' => 0.66,
+                'A'..='Z' | '†' => 0.72,
+                _ => 0.58,
+            })
+            .sum();
         let weight_factor = if bold { 1.07 } else { 1.02 };
         total += units * seg_fs * weight_factor;
         rest = next;
@@ -380,6 +379,9 @@ pub(crate) fn estimate_text_width(text: &str, font_size: f64, bold: bool) -> f64
     total
 }
 
+/// Shrinks `preferred` font size (floor `min_size`) so `text` fits inside `max_width` `px`.
+///
+/// Floors to `0.1` `px` increments so fitted sizes stay conservative under slight font variance.
 pub(crate) fn fit_font_size(
     text: &str,
     preferred: f64,
@@ -400,6 +402,9 @@ pub(crate) fn fit_font_size(
     .clamp(min_size, preferred)
 }
 
+/// Picks up to `preferred_max` horizontal ticks whose formatted labels keep at least `14` `px` gap.
+///
+/// Decrements the target count down to `3` until the narrowest adjacent interval clears `max_lbl_w`.
 pub(crate) fn fit_nice_x_ticks(
     lo: f64,
     hi: f64,
@@ -410,7 +415,8 @@ pub(crate) fn fit_nice_x_ticks(
     let span = hi - lo;
     for max_t in (3..=preferred_max.max(3)).rev() {
         let (ticks, step) = nice_ticks(lo, hi, max_t);
-        let labels: Vec<String> = ticks.iter().map(|&t| format_tick_label(t, step)).collect();
+        let labels: Vec<String> =
+            ticks.iter().map(|&t| format_tick_label(t, step)).collect();
         if ticks.len() <= 2 || span <= 0.0 || !span.is_finite() {
             return (ticks, labels);
         }
@@ -431,6 +437,7 @@ pub(crate) fn fit_nice_x_ticks(
     (ticks, labels)
 }
 
+/// Fast lookup for `10^dec` with `dec` clamped to `4`.
 fn pow10_small(dec: usize) -> f64 {
     match dec {
         0 => 1.0,
@@ -441,11 +448,13 @@ fn pow10_small(dec: usize) -> f64 {
     }
 }
 
+/// Formats `v` as `m×10^{e}` rich text with Unicode minus signs and optional trailing-zero trim.
 fn format_sci_compact(v: f64, decimals: usize, trim: bool) -> String {
     let mag = v.abs();
     let mut exp = cast::f64_to_i32_trunc(mag.log10().floor());
     let mut mant = v / 10.0_f64.powi(exp);
     let scale = pow10_small(decimals);
+    // Carry into the exponent when rounding pushes e.g. 9.999 to 10.00.
     if (mant.abs() * scale).round() >= 10.0 * scale {
         mant /= 10.0;
         exp += 1;
@@ -464,6 +473,7 @@ fn format_sci_compact(v: f64, decimals: usize, trim: bool) -> String {
     }
 }
 
+/// Infers fractional decimal digits needed to display `step` cleanly (capped at `4`).
 fn step_decimals(step: f64) -> usize {
     let s = step.abs();
     if !s.is_finite() || s >= 1.0 - 1.0e-9 {
@@ -478,6 +488,9 @@ fn step_decimals(step: f64) -> usize {
     cast::f64_to_usize_nonneg(-s.log10().floor()).clamp(1, 4)
 }
 
+/// Formats a tick value in fixed notation on `[1e-3, 1e4)` or compact `×10^{e}` otherwise.
+///
+/// Suppresses `-0` strings and replaces ASCII hyphen-minus with typographic minus (`−`).
 pub(crate) fn format_tick_label(val: f64, step: f64) -> String {
     let tol = 1.0e-12 * step.abs().max(1.0e-30);
     if val.abs() < tol {
@@ -527,6 +540,10 @@ pub(crate) fn colorbar_ticks(v_lo: f64, v_hi: f64) -> Vec<(f64, String)> {
         .collect()
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(test)]
 pub(crate) fn unique_temp_dir(label: &str) -> std::path::PathBuf {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -557,7 +574,8 @@ mod tests {
         assert_eq!(format_tick_label(-0.4, 0.2), "−0.4");
 
         // Colorbar ticks are round values placed at their true position along the bar.
-        let labels = |v: &[(f64, String)]| v.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>();
+        let labels =
+            |v: &[(f64, String)]| v.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>();
         let cb_sci = colorbar_ticks(1809.0, 9.54e4);
         assert_eq!(
             labels(&cb_sci),
@@ -580,7 +598,8 @@ mod tests {
             "φ0,0† [n/(cm2·s)]"
         );
         assert!(
-            estimate_text_width("φ_{0,0}", 18.0, false) < estimate_text_width("φ0,0", 18.0, false)
+            estimate_text_width("φ_{0,0}", 18.0, false)
+                < estimate_text_width("φ0,0", 18.0, false)
         );
 
         // Font auto-fit shrinks long strings to fit max width

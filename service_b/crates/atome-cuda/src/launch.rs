@@ -1,15 +1,23 @@
+// SPDX-License-Identifier: MIT
+
 //! Checked CUDA kernel launches.
 //!
 //! Every embedded kernel's parameter list and block-size rule is listed in [`KERNEL_SIGS`]; the
 //! unit test `kernel_sigs_match_cu_sources` re-parses the `.cu` sources and requires the table to
 //! match them exactly, so a kernel edited on the CUDA side cannot silently disagree with the Rust
-//! side. [`CheckedLaunch`] (`--features cuda`) records the kind and required extent of every
+//! side. `CheckedLaunch` (`--features cuda`) records the kind and required extent of every
 //! argument it pushes and refuses to launch on a kind mismatch, a device slice shorter than the
 //! extent the kernel indexes, or a block size the kernel's shared-memory reductions do not accept
 //! (Creusot `C30`, `atome_kernel::launch`). Its `launch` holds the crate's single unchecked call
 //! into the driver for these launches.
 
-use atome_kernel::launch::{BLOCK_RULE_ANY, BLOCK_RULE_EXACT_256, BLOCK_RULE_POW2_LE_256};
+#[cfg(feature = "cuda")]
+use crate::CudaError;
+use atome_kernel::launch::{
+    BLOCK_RULE_ANY, BLOCK_RULE_EXACT_256, BLOCK_RULE_POW2_LE_256,
+};
+
+// - enumerations section                                                             - //
 
 /// Kind of one kernel parameter as declared in the `.cu` source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +62,7 @@ pub enum BlockRule {
 }
 
 impl BlockRule {
+    // functions
     /// `BLOCK_RULE_*` code of `atome_kernel::launch::block_size_ok`.
     #[must_use]
     pub fn code(self) -> u8 {
@@ -64,6 +73,8 @@ impl BlockRule {
         }
     }
 }
+
+// - structures section                                                               - //
 
 /// Module, name, block rule and parameter kinds of one embedded kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,8 +90,11 @@ pub struct KernelSig {
 }
 
 use ParamKind::{
-    ConstF32, ConstF64, ConstI8, ConstI32, ConstI64, F64, I32, I64, MutF32, MutF64, MutI32,
+    ConstF32, ConstF64, ConstI8, ConstI32, ConstI64, F64, I32, I64, MutF32, MutF64,
+    MutI32,
 };
+
+// - constants section                                                                - //
 
 /// Signatures of every embedded kernel (verified against the sources by a unit test).
 #[rustfmt::skip]
@@ -147,6 +161,8 @@ pub const KERNEL_SIGS: &[KernelSig] = &[
     KernelSig { module: "cmfd_resident", name: "coarse_bicgstab_1block_f64", block: BlockRule::Exact(256), params: &[I32, I32, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
 ];
 
+// - functions section                                                                - //
+
 /// Signature of kernel `name`.
 #[must_use]
 pub fn kernel_sig(name: &str) -> Option<&'static KernelSig> {
@@ -199,7 +215,9 @@ fn c_param_type(decl: &str) -> String {
 ///
 /// # Errors
 /// Returns a message naming the kernel and type when a parameter type is not a [`ParamKind`].
-pub fn parse_cu_signatures(src: &str) -> Result<Vec<(String, Vec<ParamKind>, BlockRule)>, String> {
+pub fn parse_cu_signatures(
+    src: &str,
+) -> Result<Vec<(String, Vec<ParamKind>, BlockRule)>, String> {
     const MARK: &str = "extern \"C\" __global__ void ";
     let helpers = device_helper_bodies(src);
     let mut out = Vec::new();
@@ -304,6 +322,8 @@ fn extent_fault(name: &str, pos: usize, len: usize, need: usize) -> String {
     )
 }
 
+// - structures section                                                               - //
+
 /// Launch builder recording every argument's kind and extent (`--features cuda`).
 #[cfg(feature = "cuda")]
 pub(crate) struct CheckedLaunch<'a> {
@@ -318,14 +338,14 @@ impl<'a> CheckedLaunch<'a> {
     /// Starts a launch of `func`, which must be the embedded kernel `name`.
     ///
     /// # Errors
-    /// Returns [`atome_data::SolverErr::InvalidInput`] if `name` has no signature.
+    /// Returns [`CudaError::InvalidInput`] if `name` has no signature.
     pub(crate) fn new(
         stream: &'a cudarc::driver::CudaStream,
         func: &'a cudarc::driver::CudaFunction,
         name: &'static str,
-    ) -> Result<Self, atome_data::SolverErr> {
+    ) -> Result<Self, CudaError> {
         let sig = kernel_sig(name).ok_or_else(|| {
-            atome_data::SolverErr::InvalidInput(format!("kernel {name} has no signature"))
+            CudaError::InvalidInput(format!("kernel {name} has no signature"))
         })?;
         Ok(Self {
             args: stream.launch_builder(func),
@@ -335,6 +355,7 @@ impl<'a> CheckedLaunch<'a> {
         })
     }
 
+    /// Records the first `C30` extent violation if device slice length `len` fails to cover `need`.
     fn cover(&mut self, len: usize, need: usize) {
         if self.fault.is_none() && !atome_kernel::launch::extent_covers(len, need) {
             self.fault = Some(extent_fault(self.sig.name, self.kinds.len(), len, need));
@@ -363,7 +384,11 @@ impl<'a> CheckedLaunch<'a> {
     }
 
     /// Pushes a read-only `double` buffer the kernel indexes below `need`.
-    pub(crate) fn src_f64(mut self, s: &'a cudarc::driver::CudaSlice<f64>, need: usize) -> Self {
+    pub(crate) fn src_f64(
+        mut self,
+        s: &'a cudarc::driver::CudaSlice<f64>,
+        need: usize,
+    ) -> Self {
         self.cover(s.len(), need);
         cudarc::driver::PushKernelArg::arg(&mut self.args, s);
         self.kinds.push(ParamKind::ConstF64);
@@ -371,7 +396,11 @@ impl<'a> CheckedLaunch<'a> {
     }
 
     /// Pushes a read-only `float` buffer the kernel indexes below `need`.
-    pub(crate) fn src_f32(mut self, s: &'a cudarc::driver::CudaSlice<f32>, need: usize) -> Self {
+    pub(crate) fn src_f32(
+        mut self,
+        s: &'a cudarc::driver::CudaSlice<f32>,
+        need: usize,
+    ) -> Self {
         self.cover(s.len(), need);
         cudarc::driver::PushKernelArg::arg(&mut self.args, s);
         self.kinds.push(ParamKind::ConstF32);
@@ -379,7 +408,11 @@ impl<'a> CheckedLaunch<'a> {
     }
 
     /// Pushes a read-only `int` buffer the kernel indexes below `need`.
-    pub(crate) fn src_i32(mut self, s: &'a cudarc::driver::CudaSlice<i32>, need: usize) -> Self {
+    pub(crate) fn src_i32(
+        mut self,
+        s: &'a cudarc::driver::CudaSlice<i32>,
+        need: usize,
+    ) -> Self {
         self.cover(s.len(), need);
         cudarc::driver::PushKernelArg::arg(&mut self.args, s);
         self.kinds.push(ParamKind::ConstI32);
@@ -399,7 +432,11 @@ impl<'a> CheckedLaunch<'a> {
     }
 
     /// Pushes a read-only `signed char` buffer the kernel indexes below `need`.
-    pub(crate) fn src_i8(mut self, s: &'a cudarc::driver::CudaSlice<i8>, need: usize) -> Self {
+    pub(crate) fn src_i8(
+        mut self,
+        s: &'a cudarc::driver::CudaSlice<i8>,
+        need: usize,
+    ) -> Self {
         self.cover(s.len(), need);
         cudarc::driver::PushKernelArg::arg(&mut self.args, s);
         self.kinds.push(ParamKind::ConstI8);
@@ -445,9 +482,9 @@ impl<'a> CheckedLaunch<'a> {
     /// Launches on `grid` blocks of `block` threads (`grid == 0` launches nothing).
     ///
     /// # Errors
-    /// Returns [`atome_data::SolverErr::InvalidInput`] on a recorded extent fault, an argument list
+    /// Returns [`CudaError::InvalidInput`] on a recorded extent fault, an argument list
     /// that differs from the kernel signature, a rejected block size, or a driver launch failure.
-    pub(crate) fn launch(self, grid: u32, block: u32) -> Result<(), atome_data::SolverErr> {
+    pub(crate) fn launch(self, grid: u32, block: u32) -> Result<(), CudaError> {
         self.launch_2d(grid, 1, block)
     }
 
@@ -455,25 +492,25 @@ impl<'a> CheckedLaunch<'a> {
     /// launches nothing).
     ///
     /// # Errors
-    /// Returns [`atome_data::SolverErr::InvalidInput`] on a recorded extent fault, an argument list
+    /// Returns [`CudaError::InvalidInput`] on a recorded extent fault, an argument list
     /// that differs from the kernel signature, a rejected block size, or a driver launch failure.
     pub(crate) fn launch_2d(
         mut self,
         grid_x: u32,
         grid_y: u32,
         block: u32,
-    ) -> Result<(), atome_data::SolverErr> {
+    ) -> Result<(), CudaError> {
         if let Some(fault) = self.fault {
-            return Err(atome_data::SolverErr::InvalidInput(fault));
+            return Err(CudaError::InvalidInput(fault));
         }
         if self.kinds != self.sig.params {
-            return Err(atome_data::SolverErr::InvalidInput(format!(
+            return Err(CudaError::InvalidInput(format!(
                 "kernel {} argument kinds {:?} differ from its signature {:?}",
                 self.sig.name, self.kinds, self.sig.params
             )));
         }
         if !atome_kernel::launch::block_size_ok(self.sig.block.code(), block) {
-            return Err(atome_data::SolverErr::InvalidInput(format!(
+            return Err(CudaError::InvalidInput(format!(
                 "kernel {} rejects {block} threads per block ({:?})",
                 self.sig.name, self.sig.block
             )));
@@ -490,17 +527,23 @@ impl<'a> CheckedLaunch<'a> {
             unsafe_code,
             reason = "the arguments match the kernel signature by kind and cover its extents (C30)"
         )]
+        // ---------------------------------- UNSAFE ---------------------------------- //
         // SAFETY: every argument was pushed through a typed method whose kind sequence equals the
         // kernel's declared parameter list (checked above against `KERNEL_SIGS`, itself checked
         // against the `.cu` source by test), every device slice covers the extent the kernel
         // indexes (callers pass the C30-checked extent), and the block size satisfies the kernel's
         // shared-memory rule; `cudarc` records the buffer events so no slice is freed in flight.
         unsafe { self.args.launch(cfg) }.map_err(|e| {
-            atome_data::SolverErr::InvalidInput(format!("kernel {} launch: {e:?}", self.sig.name))
+            CudaError::InvalidInput(format!("kernel {} launch: {e:?}", self.sig.name))
         })?;
+        // ---------------------------------- UNSAFE ---------------------------------- //
         Ok(())
     }
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -529,7 +572,8 @@ mod tests {
             "kernel count differs from KERNEL_SIGS"
         );
         for (module, name, kinds, block) in &parsed {
-            let sig = kernel_sig(name).unwrap_or_else(|| panic!("{name} missing from KERNEL_SIGS"));
+            let sig = kernel_sig(name)
+                .unwrap_or_else(|| panic!("{name} missing from KERNEL_SIGS"));
             assert_eq!(sig.module, *module, "{name} module");
             assert_eq!(sig.params, kinds.as_slice(), "{name} parameter kinds");
             assert_eq!(sig.block, *block, "{name} block rule");
@@ -554,9 +598,9 @@ mod tests {
                 let block = &after_open[..close];
                 let after_block = &after_open[close + 3..];
                 // Skip `//` comment lines to locate the immediately following CUDA `void fn(...)`.
-                let fn_anchor = after_block
-                    .find("void ")
-                    .unwrap_or_else(|| panic!("{module}: missing CUDA function after /*@ block"));
+                let fn_anchor = after_block.find("void ").unwrap_or_else(|| {
+                    panic!("{module}: missing CUDA function after /*@ block")
+                });
                 let fn_slice = &after_block[fn_anchor..];
                 let fn_open = fn_slice
                     .find('(')
@@ -585,10 +629,11 @@ mod tests {
                 let mut scan = block;
                 while let Some(pos) = scan.find("\\pointer(") {
                     let tail = &scan[pos + "\\pointer(".len()..];
-                    let end = tail
-                        .find(')')
-                        .unwrap_or_else(|| panic!("{module} {header}: unclosed \\pointer("));
-                    let parts: Vec<&str> = tail[..end].split(',').map(str::trim).collect();
+                    let end = tail.find(')').unwrap_or_else(|| {
+                        panic!("{module} {header}: unclosed \\pointer(")
+                    });
+                    let parts: Vec<&str> =
+                        tail[..end].split(',').map(str::trim).collect();
                     assert_eq!(
                         parts.len(),
                         3,
@@ -630,7 +675,9 @@ mod tests {
                             ),
                             "{module} {header}: \\pointer({pname}, write) is not a mutable pointer ({kind:?})"
                         ),
-                        other => panic!("{module} {header}: unknown \\pointer mode {other:?}"),
+                        other => {
+                            panic!("{module} {header}: unknown \\pointer mode {other:?}")
+                        }
                     }
                     total_clauses += 1;
                     scan = &tail[end + 1..];

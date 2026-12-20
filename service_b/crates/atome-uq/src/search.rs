@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Operational critical search: Brent root finding of a control parameter.
 //!
 //! In the operational mode of M8c every replica trims its control bank until `k_eff = 1` before
@@ -8,6 +10,8 @@
 //! [`critical_search`] drives one search with a closure.
 
 use crate::UqError;
+
+// - structures section                                                               - //
 
 /// Result of a converged search.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,6 +24,9 @@ pub struct CriticalPoint {
     pub evaluations: usize,
 }
 
+// - enumerations section                                                             - //
+
+/// State machine phase of [`BrentSearch`]: evaluate `lo`, then `hi`, iterate, or finish.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     NeedLo,
@@ -47,6 +54,7 @@ pub struct BrentSearch {
 }
 
 impl BrentSearch {
+    // constructors
     /// A search on `[lo, hi]` stopping when the bracket is below `tol_x` or `|f| <= tol_f`, after
     /// at most `max_evals` solves.
     ///
@@ -90,6 +98,7 @@ impl BrentSearch {
         })
     }
 
+    // functions
     /// The point to solve next, or `None` once converged.
     #[must_use]
     pub const fn next_point(&self) -> Option<f64> {
@@ -150,18 +159,22 @@ impl BrentSearch {
                 self.fb = f;
                 self.advance()
             }
-            Phase::Done => Err(UqError::InvalidInput("search already converged".to_owned())),
+            Phase::Done => {
+                Err(UqError::InvalidInput("search already converged".to_owned()))
+            }
         }
     }
 
     /// One Brent step from the latest `(b, fb)`: either converge or move `b` to the next point.
     fn advance(&mut self) -> Result<(), UqError> {
+        // Maintain bracket invariant: `b` and `c` have opposite signs.
         if (self.fb > 0.0 && self.fc > 0.0) || (self.fb < 0.0 && self.fc < 0.0) {
             self.c = self.a;
             self.fc = self.fa;
             self.d = self.b - self.a;
             self.e = self.d;
         }
+        // Keep `b` as the best current estimate (`|f(b)| <= |f(c)|`).
         if self.fc.abs() < self.fb.abs() {
             self.a = self.b;
             self.b = self.c;
@@ -186,9 +199,11 @@ impl BrentSearch {
             let s = self.fb / self.fa;
             let (mut p, mut q);
             if (self.a - self.c).abs() <= f64::MIN_POSITIVE {
+                // Secant step when `a` and `c` coincide (only two distinct points).
                 p = 2.0 * xm * s;
                 q = 1.0 - s;
             } else {
+                // Inverse quadratic interpolation through `(a, fa)`, `(b, fb)`, `(c, fc)`.
                 let qq = self.fa / self.fc;
                 let r = self.fb / self.fc;
                 p = s * (2.0 * xm * qq * (qq - r) - (self.b - self.a) * (r - 1.0));
@@ -198,6 +213,7 @@ impl BrentSearch {
                 q = -q;
             }
             p = p.abs();
+            // Accept interpolation only if it stays inside 3/4 of the bracket and halves `e`.
             let min1 = 3.0 * xm * q - (tol1 * q).abs();
             let min2 = (self.e * q).abs();
             if 2.0 * p < min1.min(min2) {
@@ -216,11 +232,14 @@ impl BrentSearch {
         self.b += if self.d.abs() > tol1 {
             self.d
         } else {
+            // Enforce a minimum step toward `c` to guarantee bracket shrinkage.
             tol1.copysign(xm)
         };
         Ok(())
     }
 }
+
+// - functions section                                                                - //
 
 /// Root of `value(x) - target` on `[lo, hi]` by Brent's method.
 ///
@@ -242,9 +261,14 @@ where
     while let Some(x) = s.next_point() {
         s.observe(value(x)? - target)?;
     }
-    s.result()
-        .ok_or_else(|| UqError::NonConverged("Brent search ended without a root".to_owned()))
+    s.result().ok_or_else(|| {
+        UqError::NonConverged("Brent search ended without a root".to_owned())
+    })
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -292,7 +316,9 @@ mod tests {
 
     #[test]
     fn unbracketed_and_bad_searches_are_refused() {
-        assert!(critical_search(|x| Ok(x + 2.0), 0.0, 1.0, 0.0, 1.0e-9, 1.0e-9, 20).is_err());
+        assert!(
+            critical_search(|x| Ok(x + 2.0), 0.0, 1.0, 0.0, 1.0e-9, 1.0e-9, 20).is_err()
+        );
         assert!(BrentSearch::new(1.0, 0.0, 1.0e-9, 1.0e-9, 20).is_err());
         let mut s = BrentSearch::new(0.0, 1.0, 1.0e-9, 1.0e-9, 20).unwrap();
         assert!(s.observe(f64::NAN).is_err());

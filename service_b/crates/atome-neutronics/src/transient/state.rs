@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure, rollback-safe transient simulation state, configuration, and cross-section/TH coupling
 //! traits (`ATOME-SPEC-02` Ch. 3 & Ch. 6).
 
+use crate::NeutronicsError;
 use atome_data::{
     CoreBoundaryInputs, DecayHeatMetadata, FluxVec, Kelvin, KgPerS, MacroXsField, Pascal,
-    SolverErr, ThField, ThermalHydraulicsModel,
+    ThField, ThermalHydraulicsModel,
 };
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::perm::validate_index_map;
@@ -16,26 +19,30 @@ use super::kinetics::{
 use crate::eigen::MultiGroupOperator;
 use crate::krylov::dot;
 
+// - traits section                                                                   - //
+
 /// Spatial-state cross-section evaluator interface (`ATOME-SPEC-02` Sec. 6.3).
 pub trait CrossSectionProvider: Send + Sync {
+    // required functions
     /// Re-evaluates cell-wise homogenized macroscopic cross-sections from geometry, TH state,
     /// nuclide number densities `[atom/(b*cm)]`, and fuel-column-relative control-rod positions `[cm]`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if densities, temperatures, or self-shielding evaluations fail.
+    /// Returns [`NeutronicsError`] if densities, temperatures, or self-shielding evaluations fail.
     fn evaluate_macro_xs(
         &self,
         mesh: &dyn GeometryEngine,
         th: &ThField,
         n_dens: &[f64],
         z_cr_eff: &[f64],
-    ) -> Result<MacroXsField, SolverErr>;
+    ) -> Result<MacroXsField, NeutronicsError>;
 
+    // functions
     /// Re-evaluates cell-wise homogenized macroscopic cross-sections under active radial and
     /// axial thermal expansion strains `(eps_r, eps_z)`.
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if densities, temperatures, or self-shielding evaluations fail.
+    /// Returns [`NeutronicsError`] if densities, temperatures, or self-shielding evaluations fail.
     fn evaluate_macro_xs_with_strains(
         &self,
         mesh: &dyn GeometryEngine,
@@ -44,17 +51,24 @@ pub trait CrossSectionProvider: Send + Sync {
         z_cr_eff: &[f64],
         _eps_r: f64,
         _eps_z: f64,
-    ) -> Result<MacroXsField, SolverErr> {
+    ) -> Result<MacroXsField, NeutronicsError> {
         self.evaluate_macro_xs(mesh, th, n_dens, z_cr_eff)
     }
 }
+
+// - structures section                                                               - //
 
 /// Trivial no-op thermal-hydraulics model for pure neutronics / isothermal transient verification.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FixedThModel;
 
 impl ThermalHydraulicsModel for FixedThModel {
-    fn solve_steady(&self, _power: &[f64], bc: &CoreBoundaryInputs) -> Result<ThField, SolverErr> {
+    // required functions
+    fn solve_steady(
+        &self,
+        _power: &[f64],
+        bc: &CoreBoundaryInputs,
+    ) -> Result<ThField, atome_data::DataError> {
         let n_ch = bc.t_in.len().max(1);
         let t_in = bc
             .t_in
@@ -78,7 +92,7 @@ impl ThermalHydraulicsModel for FixedThModel {
         _power: &[f64],
         _bc: &CoreBoundaryInputs,
         _dt: f64,
-    ) -> Result<ThField, SolverErr> {
+    ) -> Result<ThField, atome_data::DataError> {
         Ok(prev.clone())
     }
 }
@@ -152,6 +166,7 @@ pub struct TransientConfig {
 }
 
 impl TransientConfig {
+    // functions
     /// Production transient settings aligned with `ATOME-SPEC-02` Algorithm 3.1.
     #[must_use]
     pub fn production() -> Self {
@@ -257,11 +272,12 @@ pub struct TransientState {
 }
 
 impl TransientState {
+    // constructors
     /// Initializes a critical equilibrium transient state from steady-state forward flux `phi0`
     /// and discrete adjoint `phi_adj0` at eigenvalue `k0` (`ATOME-SPEC-02` Sec. 3.2).
     ///
     /// # Errors
-    /// Returns [`SolverErr::InvalidInput`] if vectors, eigenvalues, `lambda_i`, or `c_norm` fail checks.
+    /// Returns [`NeutronicsError::InvalidInput`] if vectors, eigenvalues, `lambda_i`, or `c_norm` fail checks.
     #[allow(
         clippy::too_many_arguments,
         reason = "steady-to-transient initialization collects matched neutronics, TH, decay-heat, and density initial states"
@@ -278,7 +294,7 @@ impl TransientState {
         th_steady: ThField,
         n_dens: Vec<f64>,
         include_phi2_dt: bool,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, NeutronicsError> {
         let total = op0.total_dof();
         if !k0.is_finite()
             || k0 <= 0.0
@@ -287,16 +303,17 @@ impl TransientState {
             || delayed_lambda_s_inv.len() != op0.delayed_groups
             || mesh0.num_cells() != op0.n_cells
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(NeutronicsError::InvalidInput(
                 "TransientState::from_steady dimension or k0 mismatch".to_string(),
             ));
         }
 
         let ref_volumes = mesh0.cell_volumes().to_vec();
-        let v_inv_phi0 = op0.apply_v_inv_with_volumes(&ref_volumes, include_phi2_dt, &phi0.0)?;
+        let v_inv_phi0 =
+            op0.apply_v_inv_with_volumes(&ref_volumes, include_phi2_dt, &phi0.0)?;
         let c_norm = dot(&phi_adj0.0, &v_inv_phi0);
         if !c_norm.is_finite() || c_norm <= 0.0 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(NeutronicsError::InvalidInput(format!(
                 "normalization constant c_norm=<Phi_adj0, V^-1 Phi0> = {c_norm} must be > 0"
             )));
         }
@@ -311,7 +328,8 @@ impl TransientState {
         )?;
 
         let (q_prompt, q_decay_src) = op0.cell_prompt_and_decay_power(&phi0.0)?;
-        let decay_heat_h = init_decay_heat_precursors(&decay_heat_meta, &q_decay_src, history)?;
+        let decay_heat_h =
+            init_decay_heat_precursors(&decay_heat_meta, &q_decay_src, history)?;
         let dh_now = decay_heat_power_from_precursors(&decay_heat_meta, &decay_heat_h)?;
         let power_w_0: f64 = ref_volumes
             .iter()
@@ -363,12 +381,16 @@ impl TransientState {
         })
     }
 
+    // functions
     /// Evaluates initial reduced PRK state `(p, zeta_i)` projected from spatial `precursors_c`
     /// (`ATOME-SPEC-02` Eq. 3.6).
     ///
     /// # Errors
-    /// Returns [`SolverErr`] if dimensions mismatch or emission evaluation fails.
-    pub fn current_prk_state(&self, op: &MultiGroupOperator) -> Result<PrkState, SolverErr> {
+    /// Returns [`NeutronicsError`] if dimensions mismatch or emission evaluation fails.
+    pub fn current_prk_state(
+        &self,
+        op: &MultiGroupOperator,
+    ) -> Result<PrkState, NeutronicsError> {
         let i_del = self.delayed_lambda_s_inv.len();
         let nc = op.n_cells;
         let mut zeta = Vec::with_capacity(i_del);
@@ -389,11 +411,13 @@ impl TransientState {
     }
 }
 
+// - functions section                                                                - //
+
 /// Computes `(rho(t), beta_{eff,i}(t), beta_eff(t), Lambda(t), q_ext(t))` directly from the
 /// instantaneous discrete operators and normalized shape `psi` (`ATOME-SPEC-02` Eq. 3.7).
 ///
 /// # Errors
-/// Returns [`SolverErr`] if `<Phi_0^dagger, F_tilde Psi>` vanishes or operator products fail.
+/// Returns [`NeutronicsError`] if `<Phi_0^dagger, F_tilde Psi>` vanishes or operator products fail.
 #[allow(
     clippy::too_many_arguments,
     reason = "Eq. 3.7 requires operator, frozen volumes, adjoint weight, shape, and optional external source"
@@ -407,13 +431,13 @@ pub fn compute_dynamic_prk_params(
     phi_adj0: &FluxVec,
     psi: &FluxVec,
     q_ext_vec: Option<&[f64]>,
-) -> Result<PrkParams, SolverErr> {
+) -> Result<PrkParams, NeutronicsError> {
     let inv_k0 = 1.0 / k0;
     let f_psi = op.apply_f(&psi.0)?;
     let f_tilde_psi: Vec<f64> = f_psi.into_iter().map(|v| inv_k0 * v).collect();
     let f_adj = dot(&phi_adj0.0, &f_tilde_psi);
     if !f_adj.is_finite() || f_adj.abs() <= 1.0e-30 {
-        return Err(SolverErr::InvalidInput(
+        return Err(NeutronicsError::InvalidInput(
             "PRK denominator <Phi_adj0, F_tilde Psi> vanished".to_string(),
         ));
     }
@@ -457,13 +481,13 @@ pub(crate) fn neutronics_power_to_th_nodes(
     h_dh: &[f64],
     n_th_nodes: usize,
     cell_to_th_node: Option<&[usize]>,
-) -> Result<(Vec<f64>, Vec<f64>, f64), SolverErr> {
+) -> Result<(Vec<f64>, Vec<f64>, f64), NeutronicsError> {
     // C15: one in-range TH node per neutronics cell, so no cell's power is dropped (the nodal
     // powers sum to the core power) and the gather below cannot index out of bounds.
     if let Some(map) = cell_to_th_node
         && !validate_index_map(map, op.n_cells, n_th_nodes)
     {
-        return Err(SolverErr::InvalidInput(format!(
+        return Err(NeutronicsError::InvalidInput(format!(
             "cell_to_th_node must map each of the {} neutronics cells to a TH node < {n_th_nodes}",
             op.n_cells
         )));

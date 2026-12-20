@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Creusot-verified slab partitions and sorted CSR row windows for the slab-parallel coarse
 //! `ILU(0)` (Milestone 7 performance pass, `C26`).
 //!
@@ -7,7 +9,7 @@
 //! index with:
 //! 1. [`slab_count_for`] returns a chunk length `c = ceil(n / S)` and a slab count
 //!    `n_s = ceil(n / c) <= S` with `(n_s - 1) c < n <= n_s c` (every slab is non-empty);
-//! 2. [`slab_range`] returns slab `s` as `[s c, min(s c + c, n))`, and [`slab_tiling`] shows the
+//! 2. [`slab_range`] returns slab `s` as `[s c, min(s c + c, n))`, and `slab_tiling` shows the
 //!    slabs `0..n_s` tile `0..n` exactly (each slab ends where the next starts, the last at `n`);
 //! 3. [`sorted_row_window`] returns the window `[a, b)` of a CSR row whose columns lie in
 //!    `[lo, hi)`, with every column before `a` below `lo` and every column from `b` on at least
@@ -15,6 +17,8 @@
 //!    factor and sweeps visit exactly the in-slab couplings.
 
 use creusot_std::prelude::*;
+
+// - functions section                                                                - //
 
 /// Proves `a <= b` from `a * c <= b * c` and `c >= 1`.
 #[logic]
@@ -192,6 +196,10 @@ pub fn sorted_row_window(
     }
     Some((a, b))
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(all(test, not(creusot)))]
 mod tests {

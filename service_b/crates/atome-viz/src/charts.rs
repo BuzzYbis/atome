@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: MIT
+
 //! 2D charts and core/pin visualization via pure-Rust vector SVG and `HiDPI` `plotters` PNG.
 //!
-//! Every SVG chart goes through one renderer ([`render_chart_svg`]) that draws lines, shaded
+//! Every SVG chart goes through one renderer (`render_chart_svg`) that draws lines, shaded
 //! bands, empirical CDF staircases and vertical reference lines with the shared report
 //! typography of the crate root, so all report figures keep the same legible style.
 
@@ -12,11 +14,13 @@ use plotters::coord::Shift;
 use plotters::prelude::*;
 
 use crate::{
-    FONT_AXIS_TITLE, FONT_LEGEND, FONT_MIN, FONT_TICK, FONT_TITLE, GRID_STROKE, SERIES_COLORS,
-    SVG_FONT_STACK, VizError, cast, ensure_parent_dir, escape_xml, estimate_text_width,
-    fit_font_size, fit_nice_x_ticks, format_tick_label, nice_ticks, render_svg_rich_text,
-    strip_rich_text_plain,
+    FONT_AXIS_TITLE, FONT_LEGEND, FONT_MIN, FONT_TICK, FONT_TITLE, GRID_STROKE,
+    SERIES_COLORS, SVG_FONT_STACK, VizError, cast, ensure_parent_dir, escape_xml,
+    estimate_text_width, fit_font_size, fit_nice_x_ticks, format_tick_label, nice_ticks,
+    render_svg_rich_text, strip_rich_text_plain,
 };
+
+// - structures section                                                               - //
 
 /// Series descriptor for multi-curve SVG charts.
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +72,9 @@ pub struct EcdfSpec<'a> {
     pub values: &'a [f64],
 }
 
+// - functions section                                                                - //
+
+/// Computes finite `(min, max)` bounds across `vals`, padding degenerate constant series by ±10%.
 fn padded_bounds(vals: impl Iterator<Item = f64>) -> Result<(f64, f64), VizError> {
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
@@ -110,12 +117,14 @@ fn padded_bounds(vals: impl Iterator<Item = f64>) -> Result<(f64, f64), VizError
     }
 }
 
+/// Finite `(min, max)` data extents along the horizontal and vertical axes.
 #[derive(Clone, Copy)]
 struct ChartBounds {
     x: (f64, f64),
     y: (f64, f64),
 }
 
+/// Validates that `series` and every curve are non-empty/finite and returns combined bounds.
 fn validate_multi_bounds(series: &[LineSeriesSpec<'_>]) -> Result<ChartBounds, VizError> {
     if series.is_empty() || series.iter().any(|s| s.points.is_empty()) {
         return Err(VizError::InvalidData(
@@ -170,12 +179,14 @@ enum Mark<'a> {
     },
 }
 
+/// Legend swatch glyph shape matching the corresponding chart mark.
 #[derive(Clone, Copy)]
 enum Swatch {
     Line { dashed: bool, marker: bool },
     Band,
 }
 
+/// Resolved legend entry text, CSS stroke/fill color, and swatch glyph.
 #[derive(Clone, Copy)]
 struct LegendEntry<'a> {
     label: &'a str,
@@ -184,6 +195,7 @@ struct LegendEntry<'a> {
 }
 
 impl<'a> Mark<'a> {
+    /// Builds the legend key descriptor; disables point markers for dashed or dense curves.
     fn legend_entry(&self) -> LegendEntry<'a> {
         match *self {
             Mark::Line { spec, dashed, .. } => LegendEntry {
@@ -219,6 +231,7 @@ impl<'a> Mark<'a> {
     }
 }
 
+/// Aggregates finite x/y extents over all `marks`, validating non-emptiness and band lengths.
 fn marks_bounds(marks: &[Mark<'_>]) -> Result<ChartBounds, VizError> {
     let mut xs: Vec<f64> = Vec::new();
     let mut ys: Vec<f64> = Vec::new();
@@ -238,7 +251,10 @@ fn marks_bounds(marks: &[Mark<'_>]) -> Result<ChartBounds, VizError> {
                 ys.extend(points.iter().map(|&(_, y)| y));
             }
             Mark::Band(b) => {
-                if b.x.len() < 2 || b.lower.len() != b.x.len() || b.upper.len() != b.x.len() {
+                if b.x.len() < 2
+                    || b.lower.len() != b.x.len()
+                    || b.upper.len() != b.x.len()
+                {
                     return Err(VizError::InvalidData(format!(
                         "band `{}` needs >= 2 abscissae and equal-length edges ({}, {}, {})",
                         b.label,
@@ -265,11 +281,13 @@ fn marks_bounds(marks: &[Mark<'_>]) -> Result<ChartBounds, VizError> {
     })
 }
 
+/// One wrapped legend row holding `(entry_index, item_width_px)` pairs and total row width.
 struct LegendRow {
     items: Vec<(usize, f64)>,
     total_w: f64,
 }
 
+/// Greedy row-wrapped legend geometry positioned above the plot box (`box_y`, `box_h` in SVG `px`).
 struct LegendLayout {
     font_size: f64,
     rows: Vec<LegendRow>,
@@ -277,6 +295,7 @@ struct LegendLayout {
     box_h: f64,
 }
 
+/// Resolved SVG canvas dimensions, plot rectangle (`px`, `py`, `pw`, `ph` in `px`), data bounds, and ticks.
 struct ChartLayout {
     width: usize,
     height: usize,
@@ -296,6 +315,7 @@ struct ChartLayout {
     legend: Option<LegendLayout>,
 }
 
+/// Greedily wraps legend entries into rows inside `pw`, shrinking font uniformly if one label overflows.
 fn layout_chart_legend(pw: f64, entries: &[LegendEntry<'_>]) -> LegendLayout {
     let inner_w = (pw - 24.0).max(160.0);
     let max_lbl_space = (inner_w - LEGEND_SWATCH_W - LEGEND_SWATCH_GAP).max(80.0);
@@ -309,8 +329,9 @@ fn layout_chart_legend(pw: f64, entries: &[LegendEntry<'_>]) -> LegendLayout {
     let mut cur_w = 0.0_f64;
 
     for (idx, e) in entries.iter().enumerate() {
-        let item_w =
-            LEGEND_SWATCH_W + LEGEND_SWATCH_GAP + estimate_text_width(e.label, font_size, true);
+        let item_w = LEGEND_SWATCH_W
+            + LEGEND_SWATCH_GAP
+            + estimate_text_width(e.label, font_size, true);
         let needed = if cur_items.is_empty() {
             item_w
         } else {
@@ -357,6 +378,7 @@ fn snapped_y_axis((lo0, hi0): (f64, f64)) -> (f64, f64, Vec<f64>, f64) {
     if !step.is_finite() || step <= 0.0 {
         return (lo, hi, fallback, step);
     }
+    // Tiny inward tolerance keeps exact-multiple endpoints from adding an extra empty tick interval.
     let k0 = cast::f64_to_i64_trunc((lo / step + 1.0e-9).floor());
     let k1 = cast::f64_to_i64_trunc((hi / step - 1.0e-9).ceil());
     let ticks: Vec<f64> = (k0..=k1)
@@ -373,6 +395,7 @@ fn snapped_y_axis((lo0, hi0): (f64, f64)) -> (f64, f64, Vec<f64>, f64) {
     )
 }
 
+/// Computes plot geometry from y-tick label widths, right-edge x-tick overhang, and wrapped legend rows.
 fn build_chart_layout(
     bounds: ChartBounds,
     entries: &[LegendEntry<'_>],
@@ -397,6 +420,7 @@ fn build_chart_layout(
     let px = (Y_TITLE_BAND + AXIS_LABEL_GAP + max_y_tick_w + Y_TICK_TEXT_PAD).ceil();
 
     let w_f = cast::usize_to_f64(CHART_WIDTH);
+    // Two-pass x-tick layout: estimate overhang of the rightmost tick label before fixing `pw`.
     let provisional_pw = (w_f - px - 24.0).max(260.0);
     let (prov_xt, prov_xl) = fit_nice_x_ticks(x_lo, x_hi, provisional_pw, FONT_TICK, 7);
     let right_overhang = prov_xt
@@ -416,7 +440,8 @@ fn build_chart_layout(
     let legend = (entries.len() >= 2).then(|| layout_chart_legend(pw, entries));
     let (py, height) = if let Some(ref leg) = legend {
         let extra_rows = leg.rows.len().saturating_sub(1);
-        let extra_h = cast::f64_to_usize_nonneg(LEGEND_ROW_H * cast::usize_to_f64(extra_rows));
+        let extra_h =
+            cast::f64_to_usize_nonneg(LEGEND_ROW_H * cast::usize_to_f64(extra_rows));
         (leg.box_y + leg.box_h + 12.0, BASE_CHART_HEIGHT + extra_h)
     } else {
         (PLOT_TOP_NO_LEGEND, BASE_CHART_HEIGHT)
@@ -443,6 +468,7 @@ fn build_chart_layout(
     }
 }
 
+/// Emits solid hairline gridlines, outer tick marks, and rich-text tick labels for both axes.
 fn write_chart_grid_and_ticks(svg: &mut String, layout: &ChartLayout) {
     let (px, py, pw, ph) = (layout.px, layout.py, layout.pw, layout.ph);
     let y_bot = py + ph;
@@ -500,6 +526,7 @@ fn write_cross_markers(svg: &mut String, d: &str, col: &str, sw: f64) {
     );
 }
 
+/// Emits a single legend swatch (translucent band rect, or line segment with optional cross marker).
 fn write_legend_swatch(svg: &mut String, entry: &LegendEntry<'_>, x0: f64, ry: f64) {
     let col = escape_xml(entry.color);
     let x1 = x0 + LEGEND_SWATCH_W;
@@ -530,6 +557,7 @@ fn write_legend_swatch(svg: &mut String, entry: &LegendEntry<'_>, x0: f64, ry: f
     }
 }
 
+/// Renders the framed legend box with horizontally centered wrapped rows above the plot area.
 fn write_chart_legend(
     svg: &mut String,
     layout: &ChartLayout,
@@ -546,7 +574,10 @@ fn write_chart_legend(
     );
     let fs = legend.font_size;
     for (r_idx, row) in legend.rows.iter().enumerate() {
-        let ry = legend.box_y + 4.0 + 0.5 * LEGEND_ROW_H + LEGEND_ROW_H * cast::usize_to_f64(r_idx);
+        let ry = legend.box_y
+            + 4.0
+            + 0.5 * LEGEND_ROW_H
+            + LEGEND_ROW_H * cast::usize_to_f64(r_idx);
         let mut cur_x = layout.px + 0.5 * (layout.pw - row.total_w);
         for &(e_idx, item_w) in &row.items {
             let entry = &entries[e_idx];
@@ -562,6 +593,7 @@ fn write_chart_legend(
     }
 }
 
+/// Linear data-to-SVG-`px` coordinate mapper with an inverted vertical axis.
 struct Mapper {
     px: f64,
     py: f64,
@@ -604,8 +636,10 @@ impl Mapper {
     }
 }
 
+/// Emits a translucent polygon envelope between `b.upper` and `b.lower` plus crisp edge strokes.
 fn write_band(svg: &mut String, map: &Mapper, b: &BandSpec<'_>) {
     let upper = map.polyline(b.x.iter().copied().zip(b.upper.iter().copied()));
+    // Reverse the lower edge so the closed polygon traces the perimeter without a bow-tie chord.
     let lower_rev = map.polyline(b.x.iter().copied().zip(b.lower.iter().copied()).rev());
     let lower = map.polyline(b.x.iter().copied().zip(b.lower.iter().copied()));
     let col = escape_xml(b.color);
@@ -617,6 +651,7 @@ fn write_band(svg: &mut String, map: &Mapper, b: &BandSpec<'_>) {
     );
 }
 
+/// Emits a right-continuous ECDF staircase path spanning `[px, px + pw]` from `y = 0` to `y = 1`.
 fn write_steps(svg: &mut String, map: &Mapper, color: &str, points: &[(f64, f64)]) {
     // Staircase: flat at 0 from the left edge, a riser at each sample, flat at 1 to the right edge.
     let mut d = format!("M{:.2},{:.2}", map.px, map.y(0.0));
@@ -640,6 +675,7 @@ fn write_steps(svg: &mut String, map: &Mapper, color: &str, points: &[(f64, f64)
     );
 }
 
+/// Draws marks in painter's order: shaded bands, curves/steps/vlines, plot frame, then cross markers.
 fn write_marks(svg: &mut String, layout: &ChartLayout, marks: &[Mark<'_>]) {
     let map = Mapper::new(layout);
     let y_base = layout.py + layout.ph;
@@ -671,7 +707,9 @@ fn write_marks(svg: &mut String, layout: &ChartLayout, marks: &[Mark<'_>]) {
                     r#"    <polyline points="{pts}" fill="none" stroke="{col}" stroke-width="{sw}" stroke-linejoin="round" stroke-linecap="round"{dash_attr}/>"#,
                 );
             }
-            Mark::Steps { color, points, .. } => write_steps(svg, &map, color, points),
+            Mark::Steps { color, points, .. } => {
+                write_steps(svg, &map, color, points);
+            }
             Mark::VLine(v) => {
                 let dash_attr = if v.dashed {
                     r#" stroke-dasharray="9,6""#
@@ -784,7 +822,8 @@ fn render_chart_svg(
 
     let x_lbl_y = layout.py + layout.ph + X_TITLE_DY;
     let y_mid = layout.py + 0.5 * layout.ph;
-    let y_lbl_x = layout.px - Y_TICK_TEXT_PAD - layout.max_y_tick_w - AXIS_LABEL_GAP - 6.0;
+    let y_lbl_x =
+        layout.px - Y_TICK_TEXT_PAD - layout.max_y_tick_w - AXIS_LABEL_GAP - 6.0;
     let x_fs = fit_font_size(
         text.x_label,
         FONT_AXIS_TITLE,
@@ -812,6 +851,7 @@ fn render_chart_svg(
     Ok(svg)
 }
 
+/// Renders the SVG document in memory before creating parent directories or overwriting `path`.
 fn write_chart_file(
     path: &Path,
     text: &ChartText<'_>,
@@ -975,6 +1015,7 @@ pub fn write_ecdf_chart_svg(
         )));
     }
     let mut sorted = sample.values.to_vec();
+    // `total_cmp` gives deterministic ordering across signed zeros after finiteness validation.
     sorted.sort_by(f64::total_cmp);
     let n = cast::usize_to_f64(sorted.len());
     let points: Vec<(f64, f64)> = sorted
@@ -1011,6 +1052,7 @@ pub fn write_ecdf_chart_svg(
     write_chart_file(path, &text, &marks, axes)
 }
 
+/// Draws a `1600×1000` `HiDPI` `plotters` PNG line chart with haloed `Cross` markers for `<= 80` points.
 fn draw_line_chart_hidpi_png(
     root: &DrawingArea<BitMapBackend<'_>, Shift>,
     title: &str,
@@ -1098,11 +1140,19 @@ pub fn write_line_chart_png(
     draw_line_chart_hidpi_png(&root, &plain_title, &plain_x, &plain_y, series, bounds)
 }
 
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end smoke test covers SVG and HiDPI PNG chart outputs after 80-col wrapping"
+    )]
     fn plotters_svg_and_png_smoke() {
         let dir = crate::unique_temp_dir("charts");
         let svg_path = dir.join("power.svg");
@@ -1150,7 +1200,9 @@ mod tests {
         let svg = fs::read_to_string(&svg_path).expect("read svg");
         let multi = fs::read_to_string(&multi_path).expect("read multi svg");
         let png = fs::read(&png_path).expect("read png");
-        assert!(svg.contains("<svg") && svg.contains("</svg>") && svg.contains("<polyline"));
+        assert!(
+            svg.contains("<svg") && svg.contains("</svg>") && svg.contains("<polyline")
+        );
         assert!(multi.contains("P/P0") && multi.contains("BR"));
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
@@ -1179,14 +1231,23 @@ mod tests {
         assert!(styled.contains(r#"stroke-dasharray="10,6""#));
         assert!(styled.contains(r#"stroke-dasharray="7,4""#));
         assert!(
-            write_multi_line_chart_styled_svg(&dir.join("bad_len.svg"), "Bad", "x", "y", &[], &[])
-                .is_err()
+            write_multi_line_chart_styled_svg(
+                &dir.join("bad_len.svg"),
+                "Bad",
+                "x",
+                "y",
+                &[],
+                &[]
+            )
+            .is_err()
         );
 
         let bad_svg = dir.join("should_not_exist.svg");
         let bad_png = dir.join("should_not_exist.png");
         assert!(write_line_chart_svg(&bad_svg, "Bad", "x", "y", &[]).is_err());
-        assert!(write_line_chart_png(&bad_png, "Bad", "x", "y", &[(0.0, f64::NAN)]).is_err());
+        assert!(
+            write_line_chart_png(&bad_png, "Bad", "x", "y", &[(0.0, f64::NAN)]).is_err()
+        );
         assert!(
             write_line_chart_svg(
                 &bad_svg,
@@ -1401,7 +1462,10 @@ mod tests {
             lower: &lo[..2],
             ..band
         };
-        assert!(write_band_chart_svg(&dir.join("bad.svg"), "Bad", "t", "y", &short, &[]).is_err());
+        assert!(
+            write_band_chart_svg(&dir.join("bad.svg"), "Bad", "t", "y", &short, &[])
+                .is_err()
+        );
 
         let sample = [0.97, 0.95, 0.99, 1.01, 0.96];
         let ecdf_path = dir.join("ecdf.svg");

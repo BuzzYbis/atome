@@ -1,4 +1,4 @@
-# Atome root Makefile (Zero Python)
+# Atome root Makefile
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
@@ -46,7 +46,7 @@ endif
 # ---------------------------------------------------------------------------
 # Main Workflow Configuration
 # ---------------------------------------------------------------------------
-# Auto-detect local JEFF-3.3 bundle for 3D M10 drivers when BUNDLE is unset.
+# Auto-detect local JEFF-3.3 bundle for 3D full-core drivers when BUNDLE is unset.
 DEFAULT_JEFF_BUNDLE := $(if $(wildcard $(EXPORT_DIR)/colab_jeff/jeff33_bundle/manifest.json),$(EXPORT_DIR)/colab_jeff/jeff33_bundle,)
 
 BUNDLE           ?=
@@ -80,12 +80,13 @@ DEP_NUCLIDES     ?=
 DEP_SOLVER       ?=
 TRANS_SCENARIO   ?=
 TRANS_T_END      ?=
-M8C_STAGES       ?= scurve,steady,transient
-M8C_LANES        ?= 32
+BEPU_STAGES      ?= scurve,steady,transient
+BEPU_LANES       ?= 32
+BEPU_REPLICAS    ?= 59
 G4_REGIME        ?= a
 G4_REPLICAS      ?= 59
 G4_LANES         ?=
-M9_CLUSTER       ?= both
+CUTOUT_CLUSTER   ?= both
 UQ_MODE          ?= fixed
 UQ_BACKEND       ?= gpu-batched
 UQ_LANES         ?= 32
@@ -173,7 +174,7 @@ SPX_CLI_FLAGS      := $(PRECISION_ARGS) \
 	$(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
 	$(if $(SPX_PRESET),--preset "$(SPX_PRESET)",) \
 	$(if $(filter 1 true yes,$(SECTOR120)),--sector120,)
-M8B_FLAGS          := $(GPU_PRECISION_ARGS) \
+GPU_KERNELS_FLAGS  := $(GPU_PRECISION_ARGS) \
 	$(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
 	--device "$(GPU_DEVICE)"
 FAST_FLAG          := $(if $(filter 1 true yes,$(FAST)),--fast,)
@@ -202,13 +203,13 @@ endef
 	fmt fmt-check clippy lint \
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify portable-check cuda-check check ci \
 	deplete-3d-bench transient-3d-bench spx-bench spx-ce-bench spx-ce-bench-gpu accuracy-pass oecd-sfr-bench phenix-crw-bench \
-	m7a-scorecard m7b-bench m8a-bench m8c-bench m8c-g4-hero m9-bench uq-ensemble \
+	spx-scorecard nem-cmfd-bench subchannel-bench bepu-bench bepu-hero pin-cutout-bench uq-ensemble \
 	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos dump-oracle \
-	cuda-probe cuda-test-gpu cuda-verify-oracle m8b-bench m8c-bench-gpu m8c-g4-hero-gpu m9-bench-gpu uq-ensemble-gpu \
+	cuda-probe cuda-test-gpu cuda-verify-oracle gpu-kernels-bench bepu-bench-gpu bepu-hero-gpu pin-cutout-bench-gpu uq-ensemble-gpu \
 	report-assets-gpu prune-results pack-gpu-results report-gpu bench-multi-gpu bootstrap bootstrap-dry-run \
 	colab-jeff33 colab-jeff33-dry-run \
 	docs-lint docs docs-bench report-assets report core-map openmc-tier1-decks emit-openmc-core \
-	m0-m1-verify inspect-bundle verify-2g-kinf m8c-replot \
+	verify-contracts inspect-bundle verify-2g-kinf bepu-replot \
 	build-profiling profile profile-fast profile-detail profile-csv \
 	profile-viz profile-eigen profile-deplete profile-th \
 	profile-kernels profile-kernel perf-hotspots perf-counters perf-kernel-counters perf-asm profile-xctrace \
@@ -224,7 +225,7 @@ help: ## Show available Atome targets
 	@printf "  make cpu CPU_SUITE=nem                                # Run 33G NEM steady suite only (ECCO-33, Hex1, Tri1)\n"
 	@printf "  make cpu NEM_TOL=basic                                # Same at APOLLO3-parity tolerances (default: precision)\n"
 	@printf "  make deplete-3d-bench DEP_SOLVER=nem SUBDIVISION=tri1 DEP_STEPS=1 DEP_EFPD=15\n"
-	@printf "  make gpu GPU_PRECISION=extreme                        # Run CUDA oracle + M8b + M8c + M9 locally\n"
+	@printf "  make gpu GPU_PRECISION=extreme                        # Run CUDA oracle + kernels + BEPU + pin cutout locally\n"
 	@printf "  make colab GPU_SLOT=g4 GPU_PRECISION=extreme          # Run full GPU suite inside Colab\n"
 
 # ---------------------------------------------------------------------------
@@ -269,28 +270,28 @@ nem-bench: ## Run 33G NEM steady-state CPU benchmarks (NEM_TOL=precision|basic|p
 			$(KEEP_AWAKE) cargo test --release -p atome-cli --locked m10_cpu_reference_nem33g_tri1 -- --ignored --nocapture; \
 	fi
 
-gpu: ## Run GPU simulations locally on CUDA (GPU_SUITE=all|oracle|m8b|m8c|m9|ce|hero, GPU_PRECISION=ultra|extreme)
+gpu: ## Run GPU simulations locally on CUDA (GPU_SUITE=all|oracle|kernels|bepu|cutout|ce|hero, GPU_PRECISION=ultra|extreme)
 	@case "$(GPU_SUITE)" in \
 		all) \
 			$(MAKE) gpu GPU_SUITE=oracle && \
-			$(MAKE) m8b-bench && \
-			$(MAKE) m8c-bench-gpu && \
-			$(MAKE) m9-bench-gpu ;; \
+			$(MAKE) gpu-kernels-bench && \
+			$(MAKE) bepu-bench-gpu && \
+			$(MAKE) pin-cutout-bench-gpu ;; \
 		oracle) \
 			$(MAKE) release-cuda && \
 			$(MAKE) core-map CLI_FEATURES="--no-default-features --features cuda" && \
 			$(MAKE) cuda-probe && \
 			if [ ! -f "$(ABS_ORACLE_DIR)/manifest.json" ]; then $(MAKE) dump-oracle CLI_FEATURES="--no-default-features --features cuda"; fi && \
 			$(MAKE) cuda-verify-oracle ;; \
-		m8b)  $(MAKE) m8b-bench ;; \
-		m8c)  $(MAKE) m8c-bench-gpu ;; \
-		m9)   $(MAKE) m9-bench-gpu ;; \
-		ce)   $(MAKE) spx-ce-bench-gpu ;; \
-		hero) $(MAKE) m8c-g4-hero-gpu ;; \
-		*) echo "error: unknown GPU_SUITE='$(GPU_SUITE)' (expected all|oracle|m8b|m8c|m9|ce|hero)" >&2; exit 2 ;; \
+		kernels) $(MAKE) gpu-kernels-bench ;; \
+		bepu)    $(MAKE) bepu-bench-gpu ;; \
+		cutout)  $(MAKE) pin-cutout-bench-gpu ;; \
+		ce)      $(MAKE) spx-ce-bench-gpu ;; \
+		hero)    $(MAKE) bepu-hero-gpu ;; \
+		*) echo "error: unknown GPU_SUITE='$(GPU_SUITE)' (expected all|oracle|kernels|bepu|cutout|ce|hero)" >&2; exit 2 ;; \
 	esac
 
-colab: ## Run GPU suite inside Google Colab (GPU_SLOT=t4|l4|a100|g4|h100|auto, GPU_PRECISION=ultra|extreme, TOL=precision|basic, COLAB_MODE=gpu|full|m8b-only|m9|jeff)
+colab: ## Run GPU suite inside Google Colab (GPU_SLOT=t4|l4|a100|g4|h100|auto, GPU_PRECISION=ultra|extreme, TOL=precision|basic, COLAB_MODE=gpu|full|kernels-only|cutout|jeff)
 	"$(ROOT_DIR)/scripts/colab" "$(GPU_SLOT)" --precision "$(GPU_PRECISION)" --mode "$(COLAB_MODE)" \
 		$(if $(TOL),--tol "$(TOL)",) \
 		$(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) \
@@ -353,9 +354,10 @@ fmt: ## Format Service A (dune fmt) and Service B (cargo fmt)
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) fmt
 	cd "$(SERVICE_B_DIR)" && cargo fmt --all
 
-fmt-check: ## Check formatting across Service A and Service B
+fmt-check: ## Check formatting and 90-column style across Service A and Service B
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) build @fmt
 	cd "$(SERVICE_B_DIR)" && cargo fmt --all -- --check
+	./scripts/check_rust_style.sh
 
 clippy: ## Run strict workspace Clippy (--all-targets -D warnings)
 	cd "$(SERVICE_B_DIR)" && cargo clippy --workspace --all-targets -- -D warnings
@@ -404,7 +406,7 @@ cuda-check: ## Verify isolated CUDA feature build, Clippy & unit tests
 
 check: fmt-check clippy test creusot ## Fast pre-push gate (fmt, clippy, tests, Creusot replay)
 
-ci: ## Run full zero-Python CI pipeline (scripts/ci.sh)
+ci: ## Run full local CI pipeline (scripts/ci.sh)
 	"$(ROOT_DIR)/scripts/ci.sh"
 
 # ---------------------------------------------------------------------------
@@ -431,68 +433,68 @@ transient-3d-bench: core-map ## 3D 33G 100s coupled CRW/ULOF PCQM transient on C
 		$(if $(TRANS_T_END),--t-end "$(TRANS_T_END)",) \
 		$(FAST_FLAG)
 
-spx-bench: core-map ## M7a 919-hex Superphenix start-up benchmark on CPU
+spx-bench: core-map ## 919-hex Superphenix start-up benchmark on CPU
 	$(CLI_RUN) spx-bench "$(ABS_OUT_DIR)/spx_bench" $(SPX_CLI_FLAGS)
 
-spx-ce-bench: core-map ## M10 CMP/C1D/Nominal Superphenix vs OpenMC CE scorecard on CPU
+spx-ce-bench: core-map ## CMP/C1D/Nominal Superphenix vs OpenMC CE scorecard on CPU
 	$(CLI_RUN_AWAKE) spx-ce-bench "$(ABS_OUT_DIR)/spx_ce_bench" \
 		--presets "$(SPX_PRESETS)" --backend cpu $(PRECISION_ARGS) \
 		$(if $(EFFECTIVE_3D_BUNDLE),--bundle "$(EFFECTIVE_3D_BUNDLE)",) \
 		$(if $(ABS_OPENMC_DIR),--openmc-dir "$(ABS_OPENMC_DIR)",)
 
-accuracy-pass: core-map ## M10 Feat 1: NEM vs OpenMC CE on hom decks, k error split into data vs solver (OPENMC_DIR, BUNDLE, NEM_TOL, SPX_PRESETS)
+accuracy-pass: core-map ## NEM vs OpenMC CE on hom decks, k error split into data vs solver (OPENMC_DIR, BUNDLE, NEM_TOL, SPX_PRESETS)
 	@if [ -z "$(ABS_OPENMC_DIR)" ]; then echo "error: set OPENMC_DIR to the hom deck dir holding <preset>/statepoint.*.h5 (scripts/colab_openmc_ce.sh --mode hom)" >&2; exit 2; fi
 	$(CLI_RUN_AWAKE) accuracy-pass "$(ABS_OUT_DIR)/accuracy_pass" \
 		--openmc-dir "$(ABS_OPENMC_DIR)" --presets "$(SPX_PRESETS)" \
 		$(if $(filter precision basic,$(NEM_TOL)),--tol "$(NEM_TOL)",) \
 		$(if $(EFFECTIVE_3D_BUNDLE),--bundle "$(EFFECTIVE_3D_BUNDLE)",)
 
-oecd-sfr-bench: ## M7a OECD/NEA SFR 3-core burnup benchmark
+oecd-sfr-bench: ## OECD/NEA SFR 3-core burnup benchmark
 	$(CLI_RUN) oecd-sfr-bench "$(ABS_OUT_DIR)/oecd_sfr_bench" $(PRECISION_ARGS)
 
-phenix-crw-bench: ## M7a Superphenix NRI & Phenix EOL CRW benchmark
+phenix-crw-bench: ## Superphenix NRI & Phenix EOL CRW benchmark
 	$(CLI_RUN) phenix-crw-bench "$(ABS_OUT_DIR)/phenix_crw_bench" $(PRECISION_ARGS)
 
-m7a-scorecard: core-map ## Full M7a benchmark matrix + SHA-256 scorecard
-	$(CLI_RUN_AWAKE) m7a-scorecard "$(ABS_OUT_DIR)/m7a_scorecard" $(SPX_CLI_FLAGS)
+spx-scorecard: core-map ## Full SFR benchmark matrix + SHA-256 scorecard
+	$(CLI_RUN_AWAKE) spx-scorecard "$(ABS_OUT_DIR)/m7a_scorecard" $(SPX_CLI_FLAGS)
 
-m7b-bench: core-map ## M7b Trigonal-Z NEM, odCMFD & rod-cusping suite
-	$(CLI_RUN_AWAKE) m7b-bench "$(ABS_OUT_DIR)/m7b_validation" $(PRECISION_ARGS)
+nem-cmfd-bench: core-map ## Trigonal-Z NEM, odCMFD & rod-cusping suite
+	$(CLI_RUN_AWAKE) nem-cmfd-bench "$(ABS_OUT_DIR)/m7b_validation" $(PRECISION_ARGS)
 
-m8a-bench: core-map ## M8a DASSH subchannel mixing & hot-SA zoom
-	$(CLI_RUN_AWAKE) m8a-bench "$(ABS_OUT_DIR)/m8a_bench" $(PRECISION_ARGS)
+subchannel-bench: core-map ## DASSH subchannel mixing & hot-SA zoom
+	$(CLI_RUN_AWAKE) subchannel-bench "$(ABS_OUT_DIR)/m8a_bench" $(PRECISION_ARGS)
 
-m8c-bench: ## M8c UQ showcases on CPU (M8C_STAGES=scurve,steady,transient)
-	$(CLI_RUN_AWAKE) m8c-bench "$(ABS_OUT_DIR)/m8c_bench" --backend cpu --stages "$(M8C_STAGES)" --lanes "$(M8C_LANES)" $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+bepu-bench: ## BEPU UQ showcases on CPU (BEPU_STAGES=scurve,steady,transient)
+	$(CLI_RUN_AWAKE) bepu-bench "$(ABS_OUT_DIR)/m8c_bench" --backend cpu --stages "$(BEPU_STAGES)" --lanes "$(BEPU_LANES)" --replicas "$(BEPU_REPLICAS)" $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
-m8c-g4-hero: ## M8c flagship G4 hero simulation on CPU (G4_REGIME=a|b|both)
-	$(CLI_RUN_AWAKE) m8c-g4-hero "$(ABS_OUT_DIR)/m8c_g4_hero" --regime "$(G4_REGIME)" --replicas "$(G4_REPLICAS)" $(if $(G4_LANES),--lanes "$(G4_LANES)",) --backend cpu $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+bepu-hero: ## Flagship G4 hero BEPU simulation on CPU (G4_REGIME=a|b|both)
+	$(CLI_RUN_AWAKE) bepu-hero "$(ABS_OUT_DIR)/m8c_g4_hero" --regime "$(G4_REGIME)" --replicas "$(G4_REPLICAS)" $(if $(G4_LANES),--lanes "$(G4_LANES)",) --backend cpu $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
-m9-bench: core-map ## M9 Tier 3 local explicit pin-mesh cutout benchmark on CPU
-	$(CLI_RUN_AWAKE) m9-bench "$(ABS_OUT_DIR)/m9_bench" --cluster "$(M9_CLUSTER)" --backend cpu $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+pin-cutout-bench: core-map ## Tier 3 local explicit pin-mesh cutout benchmark on CPU
+	$(CLI_RUN_AWAKE) pin-cutout-bench "$(ABS_OUT_DIR)/m9_bench" --cluster "$(CUTOUT_CLUSTER)" --backend cpu $(PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
-uq-ensemble: ## M8c UQ ensemble on CPU (UQ_MODE=fixed|critical|sweep)
+uq-ensemble: ## UQ ensemble on CPU (UQ_MODE=fixed|critical|sweep)
 	$(CLI_RUN) uq-ensemble "$(ABS_OUT_DIR)/uq_$(UQ_MODE)" --mode "$(UQ_MODE)" --backend cpu $(PRECISION_ARGS)
 
-viz-demo: ## M2 fixed-source SP3 HexZ + RZ demo
+viz-demo: ## Fixed-source SP3 HexZ + RZ demo
 	$(CLI_RUN) viz-demo "$(ABS_OUT_DIR)/viz_demo" $(PRECISION_ARGS)
 
-eigen-demo: ## M3 3D Hex-Z eigen + discrete adjoint demo
+eigen-demo: ## 3D Hex-Z eigen + discrete adjoint demo
 	$(CLI_RUN) solve-eigen-demo "$(ABS_OUT_DIR)/eigen_demo" $(PRECISION_ARGS)
 
-deplete-demo: ## M4 RZ burnup demo
+deplete-demo: ## RZ burnup demo
 	$(CLI_RUN) deplete-demo "$(ABS_OUT_DIR)/deplete_demo" $(PRECISION_ARGS)
 
-th-demo: ## M5 coupled thermal-hydraulics demo
+th-demo: ## Coupled thermal-hydraulics demo
 	$(CLI_RUN) th-demo "$(ABS_OUT_DIR)/th_demo" $(PRECISION_ARGS)
 
-transient-demo: ## M6 transient demo (PCQM vs Direct BDF-2)
+transient-demo: ## Transient demo (PCQM vs Direct BDF-2)
 	$(CLI_RUN) transient-demo "$(ABS_OUT_DIR)/transient_demo" $(PRECISION_ARGS)
 
-kgh-bench: ## M6 Superphenix KGH stationary feedback benchmark
+kgh-bench: ## Superphenix KGH stationary feedback benchmark
 	$(CLI_RUN) kgh-bench "$(ABS_OUT_DIR)/kgh_bench" $(PRECISION_ARGS)
 
-demos: viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench ## Run all M2-M6 CPU demos
+demos: viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench ## Run all CPU demos
 
 dump-oracle: core-map ## Export SHA-256-sealed CPU-oracle golden fixtures into $(ORACLE_DIR)
 	mkdir -p "$(ABS_ORACLE_DIR)"
@@ -511,34 +513,34 @@ cuda-verify-oracle: ## Verify GPU SP3/CRAM-16/Tier-2b kernels against CPU oracle
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	$(CUDA_RUN) cuda-verify-oracle "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",) --out "$(ABS_OUT_DIR)/cuda_oracle"
 
-m8b-bench: ## M8b GPU SP3 CMFD + batched CRAM-16 + Tier 2b TH
+gpu-kernels-bench: ## GPU SP3 CMFD + batched CRAM-16 + Tier 2b TH
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
-	$(CUDA_RUN) m8b-bench "$(ABS_OUT_DIR)/m8b_bench" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(M8B_FLAGS)
+	$(CUDA_RUN) gpu-kernels-bench "$(ABS_OUT_DIR)/m8b_bench" --oracle-dir "$(ABS_ORACLE_DIR)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(GPU_KERNELS_FLAGS)
 
-m8c-bench-gpu: ## M8c showcases on CUDA
+bepu-bench-gpu: ## BEPU showcases on CUDA
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
-	$(CUDA_RUN_AWAKE) m8c-bench "$(ABS_OUT_DIR)/m8c_bench_gpu" --backend gpu --stages "$(M8C_STAGES)" --lanes "$(M8C_LANES)" $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+	$(CUDA_RUN_AWAKE) bepu-bench "$(ABS_OUT_DIR)/m8c_bench_gpu" --backend gpu --stages "$(BEPU_STAGES)" --lanes "$(BEPU_LANES)" --replicas "$(BEPU_REPLICAS)" $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
-m8c-g4-hero-gpu: ## M8c flagship G4 hero simulation on CUDA (--strict-g4)
+bepu-hero-gpu: ## Flagship G4 hero BEPU simulation on CUDA (--strict-g4)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
-	$(CUDA_RUN_AWAKE) m8c-g4-hero "$(ABS_OUT_DIR)/m8c_g4_hero_gpu" --regime "$(G4_REGIME)" --replicas "$(G4_REPLICAS)" $(if $(G4_LANES),--lanes "$(G4_LANES)",) --backend gpu --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" --strict-g4 $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+	$(CUDA_RUN_AWAKE) bepu-hero "$(ABS_OUT_DIR)/m8c_g4_hero_gpu" --regime "$(G4_REGIME)" --replicas "$(G4_REPLICAS)" $(if $(G4_LANES),--lanes "$(G4_LANES)",) --backend gpu --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" --strict-g4 $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
-m9-bench-gpu: core-map ## M9 Tier 3 local explicit pin-mesh cutout benchmark on CUDA
+pin-cutout-bench-gpu: core-map ## Tier 3 local explicit pin-mesh cutout benchmark on CUDA
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
-	$(CUDA_RUN_AWAKE) m9-bench "$(ABS_OUT_DIR)/m9_bench" --cluster "$(M9_CLUSTER)" --backend gpu --device "$(GPU_DEVICE)" $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+	$(CUDA_RUN_AWAKE) pin-cutout-bench "$(ABS_OUT_DIR)/m9_bench" --cluster "$(CUTOUT_CLUSTER)" --backend gpu --device "$(GPU_DEVICE)" $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
-spx-ce-bench-gpu: core-map ## M10 CMP/C1D/Nominal Superphenix vs OpenMC CE scorecard on CUDA
+spx-ce-bench-gpu: core-map ## CMP/C1D/Nominal Superphenix vs OpenMC CE scorecard on CUDA
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	$(CUDA_RUN_AWAKE) spx-ce-bench "$(ABS_OUT_DIR)/spx_ce_bench" \
 		--presets "$(SPX_PRESETS)" --backend gpu --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(GPU_PRECISION_ARGS) \
 		$(if $(EFFECTIVE_3D_BUNDLE),--bundle "$(EFFECTIVE_3D_BUNDLE)",) \
 		$(if $(ABS_OPENMC_DIR),--openmc-dir "$(ABS_OPENMC_DIR)",)
 
-uq-ensemble-gpu: ## M8c UQ ensemble on CUDA (UQ_BACKEND=gpu|gpu-batched, UQ_LANES<=64)
+uq-ensemble-gpu: ## UQ ensemble on CUDA (UQ_BACKEND=gpu|gpu-batched, UQ_LANES<=64)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	$(CUDA_RUN_AWAKE) uq-ensemble "$(ABS_OUT_DIR)/uq_$(UQ_MODE)_$(UQ_BACKEND)" --mode "$(UQ_MODE)" --backend "$(UQ_BACKEND)" --lanes "$(UQ_LANES)" $(PRECISION_ARGS)
 
-report-assets-gpu: ## Run phased M0-M8c GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT)
+report-assets-gpu: ## Run phased GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
 	$(CUDA_RUN_AWAKE) report-assets-gpu "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)" \
 		$(if $(ORACLE_DIR),--oracle-dir "$(ABS_ORACLE_DIR)",) \
@@ -627,8 +629,8 @@ emit-openmc-core: core-map ## Emit full-core 919-SA OpenMC CE XML decks (OPENMC_
 	mkdir -p "$(ABS_OUT_DIR)/openmc_core"
 	$(CLI_RUN) emit-openmc-core "$(ABS_OUT_DIR)/openmc_core" --preset "$(OPENMC_PRESETS)" --mode "$(OPENMC_MODE)" $(if $(EFFECTIVE_3D_BUNDLE),--bundle "$(EFFECTIVE_3D_BUNDLE)",)
 
-m0-m1-verify: ## Verify M0 contracts + M1 bundle/Doppler checks
-	$(CLI_RUN) m0-m1-verify "$(ABS_OUT_DIR)/m0_m1" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
+verify-contracts: ## Verify formal contracts + bundle/Doppler checks
+	$(CLI_RUN) verify-contracts "$(ABS_OUT_DIR)/m0_m1" $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
 inspect-bundle: ## Inspect & SHA-256 verify a NuclearDataBundle (BUNDLE=<dir>)
 	@test -n "$(strip $(ABS_BUNDLE))" || { echo "usage: make inspect-bundle BUNDLE=<bundle_dir>"; exit 2; }
@@ -638,8 +640,8 @@ verify-2g-kinf: ## Verify analytic 2-group k_inf on a NuclearDataBundle (BUNDLE=
 	@test -n "$(strip $(ABS_BUNDLE))" || { echo "usage: make verify-2g-kinf BUNDLE=<bundle_dir>"; exit 2; }
 	$(CLI_RUN) verify-2g-kinf "$(ABS_BUNDLE)"
 
-m8c-replot: ## Redraw M8c figures under $(GPU_RESULTS_DIR) from their CSVs
-	$(CLI_RUN) m8c-replot $(wildcard $(ABS_GPU_RESULTS_DIR)/*/m8c_bench $(ABS_GPU_RESULTS_DIR)/*/*/m8c_bench)
+bepu-replot: ## Redraw BEPU figures under $(GPU_RESULTS_DIR) from their CSVs
+	$(CLI_RUN) bepu-replot $(wildcard $(ABS_GPU_RESULTS_DIR)/*/m8c_bench $(ABS_GPU_RESULTS_DIR)/*/*/m8c_bench)
 
 # ---------------------------------------------------------------------------
 ##@ Profiling
@@ -647,10 +649,10 @@ m8c-replot: ## Redraw M8c figures under $(GPU_RESULTS_DIR) from their CSVs
 build-profiling: ## Build opt-level=3 + DWARF + frame-pointers profiling binary
 	cd "$(SERVICE_B_DIR)" && RUSTFLAGS="-C target-cpu=native -C force-frame-pointers=yes $${RUSTFLAGS:-}" cargo build --profile profiling -p atome-cli $(CLI_FEATURES) --locked
 
-profile: build-profiling ## Run stage profiler across all fine M2-M5 cases
+profile: build-profiling ## Run stage profiler across all fine demo cases
 	"$(PROF_BIN)" profile all --fine
 
-profile-fast: build-profiling ## Run fast smoke stage profile across all M2-M5 cases
+profile-fast: build-profiling ## Run fast smoke stage profile across all demo cases
 	"$(PROF_BIN)" profile all --fast
 
 profile-detail: build-profiling ## Run stage + branch breakdown (CASE=all|viz|eigen|deplete|th SCALE=--fine|--fast)
@@ -660,7 +662,7 @@ profile-csv: build-profiling ## Export stage breakdown CSV to $(PERF_OUT_DIR)/st
 	mkdir -p "$(ABS_PERF_OUT_DIR)"
 	"$(PROF_BIN)" profile "$(CASE)" $(SCALE) --detail --csv "$(ABS_PERF_OUT_DIR)/stages_$(CASE).csv"
 
-profile-viz profile-eigen profile-deplete profile-th: build-profiling ## Profile one M2-M5 stage in detail
+profile-viz profile-eigen profile-deplete profile-th: build-profiling ## Profile one demo stage in detail
 	"$(PROF_BIN)" profile "$(patsubst profile-%,%,$@)" --fine --detail
 
 profile-kernels: build-profiling ## Run all isolated CPU micro-kernel benchmarks

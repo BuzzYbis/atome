@@ -1,5 +1,4 @@
-@@ (* SPDX-License-Identifier: MIT *)
-   portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** Fine-group whole-core spectrum: multigroup diffusion on a hexagonal-z node mesh of an
     actual core loading (one node per assembly and axial layer), giving every region its
@@ -53,8 +52,8 @@ type region_data =
 
 (** Converged spectra. Current spectra are sign-weighted sums over nodes and Cartesian
     components: each node component weighs its group currents by the sign of its
-    energy-integrated current, as the reference current-weighted [Sigma_t1] does per
-    mesh bin. *)
+    energy-integrated current, as the reference current-weighted [Sigma_t1] does per mesh
+    bin. *)
 type solution =
   { k_eff : float
   ; outers : int
@@ -71,12 +70,12 @@ type solution =
 (** Zone of an [atome-cli emit-core-map] [zone] string ([InnerCoreMox], ...). *)
 val zone_of_string : string -> zone option
 
-(** Superphenix hexagonal-z layout of [cols] (assembly pitch [pitch_cm]): lower plenum
-    (20 cm), lower blanket (30 cm), [n_active] layers of the 100 cm active core, upper
-    blanket (30 cm), upper plenum (20 cm), all rods withdrawn (absorber above the active
-    core, follower below), as Service B's [build_core_regions_3d]. [region] maps a region
-    name ([ic_mox], [scp_foll], ...) to its index ([neutron_guide] falls back to
-    [dimep_dil], as in Service B); [Error] names a missing one. *)
+(** Superphenix hexagonal-z layout of [cols] (assembly pitch [pitch_cm]): lower plenum (20
+    cm), lower blanket (30 cm), [n_active] layers of the 100 cm active core, upper blanket
+    (30 cm), upper plenum (20 cm), all rods withdrawn (absorber above the active core,
+    follower below), as Service B's [build_core_regions_3d]. [region] maps a region name
+    ([ic_mox], [scp_foll], ...) to its index ([neutron_guide] falls back to [dimep_dil],
+    as in Service B); [Error] names a missing one. *)
 val spx_layout
   :  ?n_active:int
   -> pitch_cm:float

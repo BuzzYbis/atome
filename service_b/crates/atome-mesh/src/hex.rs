@@ -1,18 +1,33 @@
+// SPDX-License-Identifier: MIT
+
 //! 2D Hexagonal (`Hex2dMesh`) and 3D extruded Hex-Z (`HexZMesh`) finite-volume meshes.
+//!
+//! - Uses flat-topped axial coordinates `(q, r)` with flat-to-flat `pitch_cm` and side
+//!   `pitch_cm / sqrt(3)`.
+//! - `Hex1` and `Tri(k)` vertices are interned on an exact integer `(u, v)` triangular lattice
+//!   scaled by `k` to eliminate floating-point cracks across shared assembly interfaces.
+//! - Each `Tri(k)` hexagon emits `6 * k^2` contiguous triangles (`6` sextants of `k^2` children),
+//!   matching the `C27` coarse-mesh spatial aggregation block size.
+//! - Sector `120°` domains apply exact `C_3` quotient stitching, pairing cut faces across
+//!   `R120` orbits and scaling the rotation-fixed center hex `(0, 0)` volume/faces by `1/3`.
+//! - `HexZMesh` extrudes the 2D base across `z_edges` with cell layout `iz * n2d + i2d` (`C17`)
+//!   and supports continuous partial-node axial rod-weight fractions (`C24`).
 
 use std::collections::BTreeMap;
 
 use atome_data::{
-    AssemblyZone, ControlRodBank, CoreMap, SolverErr, VtkGeometryData, canonical_sector120_coord,
+    AssemblyZone, ControlRodBank, CoreMap, VtkGeometryData, canonical_sector120_coord,
     hex_ring_of, in_sector120_fundamental,
 };
 use atome_kernel::cast::{i64_to_f64, u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::hexgeom::prism_cell_index;
 
 use crate::{
-    BoundaryCond, BuiltMeshGeom, FaceDescriptor, FaceKind, GeometryEngine,
+    BoundaryCond, BuiltMeshGeom, FaceDescriptor, FaceKind, GeometryEngine, MeshError,
     check_expansion_preserved,
 };
+
+// - enumerations section                                                             - //
 
 /// Sub-assembly tessellation level within each hexagonal assembly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +38,8 @@ pub enum HexSubdivision {
     Tri(usize),
 }
 
+// - structures section                                                               - //
+
 /// Cube/axial hexagonal lattice coordinate `(q, r)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AxialCoord {
@@ -31,6 +48,8 @@ pub struct AxialCoord {
     /// Axial row coordinate `r`.
     pub r: i32,
 }
+
+// - functions section                                                                - //
 
 /// Generates all hexagonal axial coordinates within `n_rings` (`max(|q|, |r|, |q+r|) <= n_rings`).
 #[must_use]
@@ -59,6 +78,8 @@ pub fn hex_sector120_coords(n_rings: usize) -> Vec<AxialCoord> {
         .collect()
 }
 
+/// Rounds fractional axial coordinates `(xf, yf)` to the nearest integer hex via cube-coordinate
+/// rounding preserving `rx + ry + rz == 0`.
 fn cube_round_axial(xf: f64, yf: f64) -> AxialCoord {
     let zf = -xf - yf;
     let mut rx = xf.round();
@@ -67,6 +88,7 @@ fn cube_round_axial(xf: f64, yf: f64) -> AxialCoord {
     let x_diff = (rx - xf).abs();
     let y_diff = (ry - yf).abs();
     let z_diff = (rz - zf).abs();
+    // Recompute whichever axis had the largest rounding residual to restore `rx + ry + rz == 0`.
     if x_diff > y_diff && x_diff > z_diff {
         rx = -ry - rz;
     } else if y_diff > z_diff {
@@ -163,7 +185,7 @@ pub fn build_superphenix_axial_z_edges(
 /// diluents, reflectors, and top-down inserted `SCP` (inner/outer) and `SAC` absorber curtains.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if any `prism_cell_index` overflows `usize`.
+/// Returns `MeshError::InvalidGeometry` if any `prism_cell_index` overflows `usize`.
 pub fn build_core_regions_3d(
     map: &CoreMap,
     axial_zones: &[AxialZoneKind],
@@ -172,13 +194,15 @@ pub fn build_core_regions_3d(
     scp_outer_ins_frac: f64,
     sac_ins_frac: f64,
     regs: SpxRegionIndices,
-) -> Result<Vec<usize>, SolverErr> {
+) -> Result<Vec<usize>, MeshError> {
     let nz = axial_zones.len();
     let n_hex = map.assemblies.len();
     let total = nz
         .checked_mul(n_hex)
         .and_then(|v| v.checked_mul(cells_per_hex))
-        .ok_or_else(|| SolverErr::InvalidInput("3D region count overflow".to_string()))?;
+        .ok_or_else(|| {
+            MeshError::InvalidGeometry("3D region count overflow".to_string())
+        })?;
     let mut out = vec![0_usize; total];
 
     let stack_indices: Vec<usize> = axial_zones
@@ -265,9 +289,9 @@ pub fn build_core_regions_3d(
                 (AssemblyZone::SteelReflector, _) => regs.steel_refl,
             };
             for sub in 0..cells_per_hex {
-                let cell =
-                    prism_cell_index(iz, sa_idx, sub, n_hex, cells_per_hex).ok_or_else(|| {
-                        SolverErr::InvalidInput("C17 prism index overflow".to_string())
+                let cell = prism_cell_index(iz, sa_idx, sub, n_hex, cells_per_hex)
+                    .ok_or_else(|| {
+                        MeshError::InvalidGeometry("C17 prism index overflow".to_string())
                     })?;
                 out[cell] = reg;
             }
@@ -276,8 +300,12 @@ pub fn build_core_regions_3d(
     Ok(out)
 }
 
+/// Six CCW unit corner offsets `(du, dv)` in the scaled triangular lattice (`u` along `+x`,
+/// `v` along `60°`).
 const CORNER_DIRS: [(i64, i64); 6] = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
 
+/// Deduplicates a vertex at integer lattice key `(iu, iv)` (scaled by `k_i64`) and maps it to
+/// Cartesian `[x, y]` `[cm]`, preventing floating-point seam cracks between neighbors.
 fn intern_lattice_point(
     pt_map: &mut BTreeMap<(i64, i64), u32>,
     points_2d: &mut Vec<[f64; 2]>,
@@ -285,12 +313,13 @@ fn intern_lattice_point(
     side: f64,
     pitch_cm: f64,
     k_i64: i64,
-) -> Result<u32, SolverErr> {
+) -> Result<u32, MeshError> {
     if let Some(&idx) = pt_map.get(&key) {
         return Ok(idx);
     }
-    let idx = u32::try_from(points_2d.len())
-        .map_err(|_| SolverErr::InvalidInput("hex lattice vertex count exceeds u32".to_string()))?;
+    let idx = u32::try_from(points_2d.len()).map_err(|_| {
+        MeshError::InvalidGeometry("hex lattice vertex count exceeds u32".to_string())
+    })?;
     let kf = i64_to_f64(k_i64);
     let x = side * (i64_to_f64(key.0) + 0.5 * i64_to_f64(key.1)) / kf;
     let y = 0.5 * pitch_cm * i64_to_f64(key.1) / kf;
@@ -324,6 +353,7 @@ pub struct Hex2dMesh {
     cells_per_hex: usize,
 }
 
+/// Output tuple `(points_2d, cell_vertices, regions, volumes, centroids, cell_d_norm)`.
 type HexCellBuild = (
     Vec<[f64; 2]>,
     Vec<u32>,
@@ -333,8 +363,10 @@ type HexCellBuild = (
     Vec<f64>,
 );
 
+/// Maps sub-triangle centroid keys `(su, sv)` to cell indices plus the central `(0, 0)` hex range.
 type TriQuotientMaps = (BTreeMap<(i64, i64), usize>, Option<(usize, usize)>);
 
+/// Assembled 2D face descriptors paired with immutable cold-reference metrics for expansion.
 struct HexFaceBuild {
     faces: Vec<FaceDescriptor>,
     cold_face_areas: Vec<f64>,
@@ -347,7 +379,7 @@ impl Hex2dMesh {
     /// Builds a 2D hexagonal lattice mesh from `(q, r)` assembly coordinates and per-hex region IDs.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `coords` is empty, duplicates exist, `pitch_cm <= 0`,
+    /// Returns `MeshError::InvalidGeometry` if `coords` is empty, duplicates exist, `pitch_cm <= 0`,
     /// or non-manifold polygon edges are encountered.
     #[allow(
         clippy::needless_pass_by_value,
@@ -360,7 +392,7 @@ impl Hex2dMesh {
         subdivision: HexSubdivision,
         axial_buckling_sq: Option<f64>,
         default_bc: BoundaryCond,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, MeshError> {
         let (k_sub, cells_per_hex, verts_per_cell) = Self::validate_hex2d_inputs(
             coords,
             hex_regions,
@@ -419,27 +451,36 @@ impl Hex2dMesh {
     /// true outer core perimeter faces at vacuum (`Albedo(0.0)`).
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `num_groups == 0`, periodic partner lookup fails,
+    /// Returns `MeshError::InvalidGeometry` if `num_groups == 0`, periodic partner lookup fails,
     /// or topology validation fails.
     pub fn apply_sector120_symmetry_bcs(
         &mut self,
         outer_ring: usize,
         num_groups: usize,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), MeshError> {
         if num_groups == 0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "num_groups must be >= 1 for symmetry BCs".to_string(),
             ));
         }
         match self.subdivision {
-            HexSubdivision::Hex1 => self.apply_sector120_quotient_hex1(outer_ring, num_groups),
+            HexSubdivision::Hex1 => {
+                self.apply_sector120_quotient_hex1(outer_ring, num_groups)
+            }
             HexSubdivision::Tri(k_sub) => {
                 self.apply_sector120_quotient_tri(k_sub, outer_ring, num_groups)
             }
         }
     }
 
-    fn tri_lattice_coords(&self, k_sub: usize, cx: f64, cy: f64) -> ((i32, i32), (i64, i64)) {
+    /// Maps a `Tri(k_sub)` cell centroid `(cx, cy)` `[cm]` to `((q, r), (su, sv))`, where `(su, sv)`
+    /// is its unique integer coordinate on the `3 * k_sub`-refined `(u, v)` triangular lattice.
+    fn tri_lattice_coords(
+        &self,
+        k_sub: usize,
+        cx: f64,
+        cy: f64,
+    ) -> ((i32, i32), (i64, i64)) {
         let sqrt3 = 3.0_f64.sqrt();
         let side = self.pitch_cm / sqrt3;
         let kf = usize_to_f64(k_sub);
@@ -461,13 +502,18 @@ impl Hex2dMesh {
         ((a.q, a.r), (su, sv))
     }
 
-    fn build_tri_quotient_maps(&self, k_sub: usize) -> Result<TriQuotientMaps, SolverErr> {
+    /// Indexes every `Tri(k_sub)` cell by its integer `(su, sv)` centroid key and locates the
+    /// contiguous cell range of the central `(0, 0)` hex if present in the sector.
+    fn build_tri_quotient_maps(
+        &self,
+        k_sub: usize,
+    ) -> Result<TriQuotientMaps, MeshError> {
         let cph = self.cells_per_hex;
         let mut tri_key_to_cell: BTreeMap<(i64, i64), usize> = BTreeMap::new();
         for (c, cen) in self.centroids.iter().enumerate() {
             let (_, key) = self.tri_lattice_coords(k_sub, cen[0], cen[1]);
             if tri_key_to_cell.insert(key, c).is_some() {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(MeshError::InvalidGeometry(format!(
                     "duplicate Tri({k_sub}) centroid key {key:?}"
                 )));
             }
@@ -492,6 +538,9 @@ impl Hex2dMesh {
         Ok((tri_key_to_cell, center_range))
     }
 
+    /// Converts a `Tri(k)` sector cut face at `f_idx` into a periodic interior face paired with
+    /// `target`, keeping only canonical `owner < target` entries (or scaling central `(0, 0)`
+    /// self-orbit faces by `1/3` and summing coincident pairs into `add_areas`).
     fn link_tri_cut_face(
         &mut self,
         f_idx: usize,
@@ -538,12 +587,14 @@ impl Hex2dMesh {
         }
     }
 
+    /// Applies exact `120°` (`C_3`) rotational quotient stitching on a `Tri(k_sub)` sector mesh,
+    /// leaving outer core perimeter faces at vacuum (`Albedo(0.0)`).
     fn apply_sector120_quotient_tri(
         &mut self,
         k_sub: usize,
         outer_ring: usize,
         num_groups: usize,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), MeshError> {
         let (tri_key_to_cell, center_range) = self.build_tri_quotient_maps(k_sub)?;
         if let Some((cs, ce)) = center_range {
             for c in cs..ce {
@@ -576,6 +627,7 @@ impl Hex2dMesh {
             let owner = self.faces[f_idx].owner;
             let oc = self.centroids[owner];
             let fc = self.faces[f_idx].center_cm;
+            // Reflect centroid across the face midpoint to identify the virtual neighbor cell.
             let px = 2.0 * fc[0] - oc[0];
             let py = 2.0 * fc[1] - oc[1];
             let (nbr_qr, (su, sv)) = self.tri_lattice_coords(k_sub, px, py);
@@ -585,24 +637,27 @@ impl Hex2dMesh {
                     FaceKind::Boundary(BoundaryCond::Albedo(vec![0.0; num_groups]));
                 continue;
             }
+            // `(u, v)` shares the exact `R120(a, b) = (-a - b, a)` / `R240(a, b) = (b, -a - b)`
+            // rotation law with axial `(q, r)`.
             let r1 = (-nbr_qr.0 - nbr_qr.1, nbr_qr.0);
             let canon_key = if in_sector120_fundamental(r1.0, r1.1) {
                 (-su - sv, su)
             } else {
                 let r2 = (nbr_qr.1, -nbr_qr.0 - nbr_qr.1);
                 if !in_sector120_fundamental(r2.0, r2.1) {
-                    return Err(SolverErr::InvalidInput(
+                    return Err(MeshError::InvalidGeometry(
                         "Tri(k) C23 sector canonical rotation failed".to_string(),
                     ));
                 }
                 (sv, -su - sv)
             };
             let Some(&target) = tri_key_to_cell.get(&canon_key) else {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(MeshError::InvalidGeometry(format!(
                     "Tri({k_sub}) sector120 periodic partner {canon_key:?} missing"
                 )));
             };
-            let in_center = center_range.is_some_and(|(cs, ce)| (cs..ce).contains(&owner));
+            let in_center =
+                center_range.is_some_and(|(cs, ce)| (cs..ce).contains(&owner));
             self.link_tri_cut_face(
                 f_idx,
                 target,
@@ -620,6 +675,8 @@ impl Hex2dMesh {
         self.validate_topology()
     }
 
+    /// Compacts `faces` and parallel cold-reference metric arrays in place according to `keep`
+    /// using swap-and-truncate (does not preserve face order).
     fn compact_faces_by_mask(&mut self, keep: &[bool]) {
         let mut w = 0_usize;
         for (i, &keep_flag) in keep.iter().enumerate() {
@@ -641,11 +698,13 @@ impl Hex2dMesh {
         self.cold_face_centers.truncate(w);
     }
 
+    /// Applies exact `120°` (`C_3`) rotational quotient stitching on a `Hex1` sector mesh,
+    /// scaling the fixed `(0, 0)` hex volume by `1/3` and setting its cut faces reflective.
     fn apply_sector120_quotient_hex1(
         &mut self,
         outer_ring: usize,
         num_groups: usize,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), MeshError> {
         let sqrt3 = 3.0_f64.sqrt();
         let side = self.pitch_cm / sqrt3;
         let to_axial = |cx: f64, cy: f64| -> (i32, i32) {
@@ -680,24 +739,26 @@ impl Hex2dMesh {
             let fc = self.faces[f_idx].center_cm;
             let nbr = to_axial(fc[0] + (fc[0] - oc[0]), fc[1] + (fc[1] - oc[1]));
             let nbr_ring = hex_ring_of(nbr.0, nbr.1);
-            let is_cut = nbr_ring <= outer_ring && !in_sector120_fundamental(nbr.0, nbr.1);
+            let is_cut =
+                nbr_ring <= outer_ring && !in_sector120_fundamental(nbr.0, nbr.1);
             if !is_cut {
                 self.faces[f_idx].kind =
                     FaceKind::Boundary(BoundaryCond::Albedo(vec![0.0; num_groups]));
                 continue;
             }
             if center_cell == Some(owner) {
+                // Center hex is fixed under C_3, so its cut faces act as zero-net-current walls.
                 self.faces[f_idx].kind =
                     FaceKind::Boundary(BoundaryCond::Albedo(vec![1.0; num_groups]));
                 continue;
             }
             let Some(canon) = canonical_sector120_coord(nbr.0, nbr.1) else {
-                return Err(SolverErr::InvalidInput(
+                return Err(MeshError::InvalidGeometry(
                     "C23 sector canonical lookup failed".to_string(),
                 ));
             };
             let Some(&target) = qr_to_cell.get(&canon) else {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(MeshError::InvalidGeometry(format!(
                     "sector120 periodic partner {canon:?} missing"
                 )));
             };
@@ -711,7 +772,8 @@ impl Hex2dMesh {
                         neighbor: target,
                         d_neighbor_cm: d_own,
                     };
-                    self.cold_face_d_neighbor[f_idx] = Some(self.cold_face_d_owner[f_idx]);
+                    self.cold_face_d_neighbor[f_idx] =
+                        Some(self.cold_face_d_owner[f_idx]);
                 }
             } else {
                 *keep_flag = false;
@@ -725,41 +787,42 @@ impl Hex2dMesh {
         self.validate_topology()
     }
 
+    /// Validates `Hex2dMesh` constructor inputs and returns `(k_sub, cells_per_hex, verts_per_cell)`.
     fn validate_hex2d_inputs(
         coords: &[AxialCoord],
         hex_regions: &[usize],
         pitch_cm: f64,
         subdivision: HexSubdivision,
         axial_buckling_sq: Option<f64>,
-    ) -> Result<(usize, usize, usize), SolverErr> {
+    ) -> Result<(usize, usize, usize), MeshError> {
         if coords.is_empty() {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "coords must contain at least one hexagon".to_string(),
             ));
         }
         if coords.len() != hex_regions.len() {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(MeshError::InvalidGeometry(format!(
                 "coords len ({}) != hex_regions len ({})",
                 coords.len(),
                 hex_regions.len()
             )));
         }
         if !pitch_cm.is_finite() || pitch_cm <= 0.0 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(MeshError::InvalidGeometry(format!(
                 "pitch_cm={pitch_cm} must be finite and > 0"
             )));
         }
         if let Some(bz2) = axial_buckling_sq
             && (!bz2.is_finite() || bz2 < 0.0)
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "axial_buckling_sq must be finite and >= 0.0".to_string(),
             ));
         }
         let mut seen_coords = BTreeMap::new();
         for (i, &c) in coords.iter().enumerate() {
             if seen_coords.insert(c, i).is_some() {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(MeshError::InvalidGeometry(format!(
                     "duplicate AxialCoord ({}, {})",
                     c.q, c.r
                 )));
@@ -767,23 +830,30 @@ impl Hex2dMesh {
         }
         match subdivision {
             HexSubdivision::Hex1 => Ok((1_usize, 1_usize, 6_usize)),
-            HexSubdivision::Tri(0) => Err(SolverErr::InvalidInput(
+            HexSubdivision::Tri(0) => Err(MeshError::InvalidGeometry(
                 "HexSubdivision::Tri(k) requires k >= 1".to_string(),
             )),
             HexSubdivision::Tri(k) => {
-                let cph = k
-                    .checked_mul(k)
-                    .and_then(|v| v.checked_mul(6))
-                    .ok_or_else(|| {
-                        SolverErr::InvalidInput(
-                            "HexSubdivision::Tri(k) cell count overflow".to_string(),
-                        )
-                    })?;
+                let cph =
+                    k.checked_mul(k)
+                        .and_then(|v| v.checked_mul(6))
+                        .ok_or_else(|| {
+                            MeshError::InvalidGeometry(
+                                "HexSubdivision::Tri(k) cell count overflow".to_string(),
+                            )
+                        })?;
                 Ok((k, cph, 3_usize))
             }
         }
     }
 
+    /// Tessellates input hexagons into interned `Hex1` or contiguous `6 * k^2` `Tri(k)` cells
+    /// (`m` in `0..6` sextant order), returning cell geometry and uniform normal distances
+    /// (`0.5 * pitch_cm` for `Hex1`, inradius `s_tri / (2 * sqrt(3))` for `Tri(k)`).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "hexagonal and trigonal cell tessellation slightly exceeds 120 lines after 80-col wrapping"
+    )]
     fn build_hex2d_cells(
         coords: &[AxialCoord],
         hex_regions: &[usize],
@@ -792,20 +862,21 @@ impl Hex2dMesh {
         k_sub: usize,
         cells_per_hex: usize,
         verts_per_cell: usize,
-    ) -> Result<HexCellBuild, SolverErr> {
+    ) -> Result<HexCellBuild, MeshError> {
         let sqrt3 = 3.0_f64.sqrt();
         let side = pitch_cm / sqrt3;
         let hex_area = 0.5 * sqrt3 * pitch_cm * pitch_cm;
-        let k_i64 = i64::try_from(k_sub)
-            .map_err(|_| SolverErr::InvalidInput("HexSubdivision k exceeds i64".to_string()))?;
-        let total_cells = coords
-            .len()
-            .checked_mul(cells_per_hex)
-            .ok_or_else(|| SolverErr::InvalidInput("hex total cell count overflow".to_string()))?;
+        let k_i64 = i64::try_from(k_sub).map_err(|_| {
+            MeshError::InvalidGeometry("HexSubdivision k exceeds i64".to_string())
+        })?;
+        let total_cells = coords.len().checked_mul(cells_per_hex).ok_or_else(|| {
+            MeshError::InvalidGeometry("hex total cell count overflow".to_string())
+        })?;
 
         let mut pt_map: BTreeMap<(i64, i64), u32> = BTreeMap::new();
         let mut points_2d: Vec<[f64; 2]> = Vec::new();
-        let mut cell_vertices: Vec<u32> = Vec::with_capacity(total_cells * verts_per_cell);
+        let mut cell_vertices: Vec<u32> =
+            Vec::with_capacity(total_cells * verts_per_cell);
         let mut regions: Vec<usize> = Vec::with_capacity(total_cells);
         let mut volumes: Vec<f64> = Vec::with_capacity(total_cells);
         let mut centroids: Vec<[f64; 3]> = Vec::with_capacity(total_cells);
@@ -815,10 +886,10 @@ impl Hex2dMesh {
             let qi = i64::from(coord.q);
             let ri = i64::from(coord.r);
             let iu_c = k_i64.checked_mul(qi - ri).ok_or_else(|| {
-                SolverErr::InvalidInput("hex lattice coordinate overflow".to_string())
+                MeshError::InvalidGeometry("hex lattice coordinate overflow".to_string())
             })?;
             let iv_c = k_i64.checked_mul(qi + 2 * ri).ok_or_else(|| {
-                SolverErr::InvalidInput("hex lattice coordinate overflow".to_string())
+                MeshError::InvalidGeometry("hex lattice coordinate overflow".to_string())
             })?;
             let q = f64::from(coord.q);
             let r = f64::from(coord.r);
@@ -854,14 +925,21 @@ impl Hex2dMesh {
                         let mut grid = vec![vec![0_u32; k + 1]; k + 1];
                         for (a, row) in grid.iter_mut().enumerate().take(k + 1) {
                             let ai = i64::try_from(a).map_err(|_| {
-                                SolverErr::InvalidInput("tri index overflow".to_string())
+                                MeshError::InvalidGeometry(
+                                    "tri index overflow".to_string(),
+                                )
                             })?;
-                            for (b, slot) in row.iter_mut().enumerate().take((k - a) + 1) {
+                            for (b, slot) in row.iter_mut().enumerate().take((k - a) + 1)
+                            {
                                 let bi = i64::try_from(b).map_err(|_| {
-                                    SolverErr::InvalidInput("tri index overflow".to_string())
+                                    MeshError::InvalidGeometry(
+                                        "tri index overflow".to_string(),
+                                    )
                                 })?;
-                                let key =
-                                    (iu_c + ai * d1.0 + bi * d2.0, iv_c + ai * d1.1 + bi * d2.1);
+                                let key = (
+                                    iu_c + ai * d1.0 + bi * d2.0,
+                                    iv_c + ai * d1.1 + bi * d2.1,
+                                );
                                 *slot = intern_lattice_point(
                                     &mut pt_map,
                                     &mut points_2d,
@@ -887,11 +965,17 @@ impl Hex2dMesh {
                             centroids.push(tc);
                             cell_d_norm.push(d_tri);
                         };
+                        // Each sextant emits k^2 contiguous triangles (upward + downward pairs)
+                        // with consistent CCW winding so `C27` CMFD blocks align with hex layers.
                         for a in 0..k {
                             for b in 0..(k - a) {
                                 push_tri(grid[a][b], grid[a + 1][b], grid[a][b + 1]);
                                 if a + b + 2 <= k {
-                                    push_tri(grid[a + 1][b], grid[a + 1][b + 1], grid[a][b + 1]);
+                                    push_tri(
+                                        grid[a + 1][b],
+                                        grid[a + 1][b + 1],
+                                        grid[a][b + 1],
+                                    );
                                 }
                             }
                         }
@@ -909,13 +993,15 @@ impl Hex2dMesh {
         ))
     }
 
+    /// Builds unique undirected face descriptors from `cell_vertices`, rejecting non-manifold
+    /// edges shared by more than two cells.
     fn build_hex2d_faces(
         points_2d: &[[f64; 2]],
         cell_vertices: &[u32],
         verts_per_cell: usize,
         cell_d_norm: &[f64],
         default_bc: &BoundaryCond,
-    ) -> Result<HexFaceBuild, SolverErr> {
+    ) -> Result<HexFaceBuild, MeshError> {
         let mut edge_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for (cell_id, verts) in cell_vertices.chunks_exact(verts_per_cell).enumerate() {
             for e in 0..verts_per_cell {
@@ -975,7 +1061,7 @@ impl Hex2dMesh {
                     cold_face_centers.push(center);
                 }
                 other => {
-                    return Err(SolverErr::InvalidInput(format!(
+                    return Err(MeshError::InvalidGeometry(format!(
                         "non-manifold hex edge ({u}, {v}) shared by {} cells",
                         other.len()
                     )));
@@ -1061,14 +1147,14 @@ impl GeometryEngine for Hex2dMesh {
         self.cells_per_hex()
     }
 
-    fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), SolverErr> {
+    fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), MeshError> {
         if !eps_r.is_finite() || eps_r <= -1.0 {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(MeshError::InvalidGeometry(format!(
                 "invalid radial strain eps_r={eps_r}"
             )));
         }
         if eps_z.iter().any(|&e| !e.is_finite() || e <= -1.0) {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "eps_z contains invalid strain <= -1.0 or non-finite".to_string(),
             ));
         }
@@ -1076,7 +1162,7 @@ impl GeometryEngine for Hex2dMesh {
         let s2 = s * s;
         let new_pitch = self.cold_pitch_cm * s;
         if !new_pitch.is_finite() || new_pitch <= 0.0 {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "expanded pitch_cm underflowed/overflowed".to_string(),
             ));
         }
@@ -1099,7 +1185,9 @@ impl GeometryEngine for Hex2dMesh {
             f.center_cm = [c0[0] * s, c0[1] * s, c0[2]];
             if let FaceKind::Interior { d_neighbor_cm, .. } = &mut f.kind {
                 let cold_dn = self.cold_face_d_neighbor[f_idx].ok_or_else(|| {
-                    SolverErr::InvalidInput("interior face missing cold neighbor d".to_string())
+                    MeshError::InvalidGeometry(
+                        "interior face missing cold neighbor d".to_string(),
+                    )
                 })?;
                 *d_neighbor_cm = cold_dn * s;
             }
@@ -1112,8 +1200,9 @@ impl GeometryEngine for Hex2dMesh {
                     || f.d_owner_cm <= 0.0
             })
         {
-            return Err(SolverErr::InvalidInput(
-                "expanded Hex2dMesh geometry became non-finite or non-positive".to_string(),
+            return Err(MeshError::InvalidGeometry(
+                "expanded Hex2dMesh geometry became non-finite or non-positive"
+                    .to_string(),
             ));
         }
         check_expansion_preserved(self.num_cells(), &self.faces, &new_faces)?;
@@ -1128,7 +1217,8 @@ impl GeometryEngine for Hex2dMesh {
     }
 
     fn export_vtk_geometry(&self) -> VtkGeometryData {
-        let points: Vec<[f64; 3]> = self.points_2d.iter().map(|p| [p[0], p[1], 0.0]).collect();
+        let points: Vec<[f64; 3]> =
+            self.points_2d.iter().map(|p| [p[0], p[1], 0.0]).collect();
         let n_cells = self.volumes.len();
         let mut connectivity = Vec::with_capacity(self.cell_vertices.len());
         let mut offsets = Vec::with_capacity(n_cells);
@@ -1170,7 +1260,7 @@ impl HexZMesh {
     /// if `Some(r)`, must have length `(z_edges.len() - 1) * base_2d.num_cells()`.
     ///
     /// # Errors
-    /// Returns `SolverErr::InvalidInput` if `z_edges` has fewer than 2 ascending edges or
+    /// Returns `MeshError::InvalidGeometry` if `z_edges` has fewer than 2 ascending edges or
     /// `cell_regions_3d` mismatches `nz * n2d`.
     #[allow(
         clippy::needless_pass_by_value,
@@ -1181,15 +1271,15 @@ impl HexZMesh {
         z_edges: Vec<f64>,
         cell_regions_3d: Option<Vec<usize>>,
         axial_bc: BoundaryCond,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, MeshError> {
         if z_edges.len() < 2 || z_edges.iter().any(|v| !v.is_finite()) {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "z_edges must have >= 2 finite coordinates".to_string(),
             ));
         }
         for w in z_edges.windows(2) {
             if w[1] <= w[0] {
-                return Err(SolverErr::InvalidInput(
+                return Err(MeshError::InvalidGeometry(
                     "z_edges must be strictly ascending".to_string(),
                 ));
             }
@@ -1198,7 +1288,7 @@ impl HexZMesh {
         let nz = z_edges.len() - 1;
         let regions = if let Some(r) = cell_regions_3d {
             if r.len() != nz * n2d {
-                return Err(SolverErr::InvalidInput(format!(
+                return Err(MeshError::InvalidGeometry(format!(
                     "cell_regions_3d len ({}) != nz * n2d ({})",
                     r.len(),
                     nz * n2d
@@ -1250,13 +1340,15 @@ impl HexZMesh {
         &self.z_edges
     }
 
+    /// Extrudes 2D base metrics into 3D cells (`iz * n2d + i2d`) and emits layer-ordered lateral
+    /// faces followed by column-ordered axial faces, optionally replaying saved BCs.
     fn build_3d(
         base_2d: &Hex2dMesh,
         z_edges: &[f64],
         axial_bc: &BoundaryCond,
         existing_lateral_bcs: Option<&[BoundaryCond]>,
         existing_axial_bcs: Option<&[BoundaryCond]>,
-    ) -> Result<BuiltMeshGeom, SolverErr> {
+    ) -> Result<BuiltMeshGeom, MeshError> {
         let n2d = base_2d.num_cells();
         let nz = z_edges.len() - 1;
         let mut volumes = Vec::with_capacity(nz * n2d);
@@ -1272,17 +1364,30 @@ impl HexZMesh {
         }
 
         let mut faces = Vec::with_capacity(nz * base_2d.faces().len() + (nz + 1) * n2d);
-        Self::append_3d_lateral_faces(base_2d, z_edges, existing_lateral_bcs, &mut faces)?;
-        Self::append_3d_axial_faces(base_2d, z_edges, axial_bc, existing_axial_bcs, &mut faces)?;
+        Self::append_3d_lateral_faces(
+            base_2d,
+            z_edges,
+            existing_lateral_bcs,
+            &mut faces,
+        )?;
+        Self::append_3d_axial_faces(
+            base_2d,
+            z_edges,
+            axial_bc,
+            existing_axial_bcs,
+            &mut faces,
+        )?;
         Ok((volumes, centroids, faces))
     }
 
+    /// Extrudes 2D faces across each axial layer (`area * dz [cm^2]`), preserving per-layer
+    /// lateral boundary conditions when `existing_lateral_bcs` is provided.
     fn append_3d_lateral_faces(
         base_2d: &Hex2dMesh,
         z_edges: &[f64],
         existing_lateral_bcs: Option<&[BoundaryCond]>,
         faces: &mut Vec<FaceDescriptor>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), MeshError> {
         let n2d = base_2d.num_cells();
         let nz = z_edges.len() - 1;
         let mut lat_bc_idx = 0_usize;
@@ -1304,7 +1409,7 @@ impl HexZMesh {
                             let out = bcs
                                 .get(lat_bc_idx)
                                 .ok_or_else(|| {
-                                    SolverErr::InvalidInput(
+                                    MeshError::InvalidGeometry(
                                         "HexZ lateral boundary condition count mismatch"
                                             .to_string(),
                                     )
@@ -1330,28 +1435,30 @@ impl HexZMesh {
         if let Some(bcs) = existing_lateral_bcs
             && lat_bc_idx != bcs.len()
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "HexZ lateral boundary condition count mismatch".to_string(),
             ));
         }
         Ok(())
     }
 
+    /// Emits bottom, interior axial, and top horizontal faces column-by-column (`area = cell_2d_vol`),
+    /// preserving per-face axial BCs when `existing_axial_bcs` is provided.
     fn append_3d_axial_faces(
         base_2d: &Hex2dMesh,
         z_edges: &[f64],
         axial_bc: &BoundaryCond,
         existing_axial_bcs: Option<&[BoundaryCond]>,
         faces: &mut Vec<FaceDescriptor>,
-    ) -> Result<(), SolverErr> {
+    ) -> Result<(), MeshError> {
         let n2d = base_2d.num_cells();
         let nz = z_edges.len() - 1;
         let mut ax_bc_idx = 0_usize;
-        let mut next_ax_bc = || -> Result<BoundaryCond, SolverErr> {
+        let mut next_ax_bc = || -> Result<BoundaryCond, MeshError> {
             let out = if let Some(bcs) = existing_axial_bcs {
                 bcs.get(ax_bc_idx)
                     .ok_or_else(|| {
-                        SolverErr::InvalidInput(
+                        MeshError::InvalidGeometry(
                             "HexZ axial boundary condition count mismatch".to_string(),
                         )
                     })?
@@ -1400,7 +1507,7 @@ impl HexZMesh {
         if let Some(bcs) = existing_axial_bcs
             && ax_bc_idx != bcs.len()
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "HexZ axial boundary condition count mismatch".to_string(),
             ));
         }
@@ -1441,16 +1548,16 @@ impl GeometryEngine for HexZMesh {
         self.base_2d.cells_per_hex()
     }
 
-    fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), SolverErr> {
+    fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), MeshError> {
         let nz = self.nz();
         if !(eps_z.len() == 1 || eps_z.len() == nz) {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(MeshError::InvalidGeometry(format!(
                 "eps_z length ({}) must be 1 or nz ({nz})",
                 eps_z.len()
             )));
         }
         if eps_z.iter().any(|&e| !e.is_finite() || e <= -1.0) {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "eps_z contains invalid strain <= -1.0 or non-finite".to_string(),
             ));
         }
@@ -1471,7 +1578,7 @@ impl GeometryEngine for HexZMesh {
         if new_z_edges.iter().any(|v| !v.is_finite())
             || new_z_edges.windows(2).any(|w| w[1] <= w[0])
         {
-            return Err(SolverErr::InvalidInput(
+            return Err(MeshError::InvalidGeometry(
                 "expanded z_edges are non-finite or not strictly ascending".to_string(),
             ));
         }
@@ -1521,7 +1628,8 @@ impl GeometryEngine for HexZMesh {
         }
         let n2d = self.base_2d.num_cells();
         let n_cells = nz * n2d;
-        let mut connectivity = Vec::with_capacity(2 * nz * self.base_2d.cell_vertices.len());
+        let mut connectivity =
+            Vec::with_capacity(2 * nz * self.base_2d.cell_vertices.len());
         let mut offsets = Vec::with_capacity(n_cells);
         let mut cell_types = Vec::with_capacity(n_cells);
         let vtk_ty = match self.base_2d.subdivision {
@@ -1581,35 +1689,43 @@ pub struct AxialRodWeights {
     pub cell_rodded_frac: Vec<f64>,
 }
 
+/// Axial layer span and tip overlap fraction for one top-down control-rod bank (`C24`).
 struct BankRodSpan {
+    /// Axial layer containing the partially inserted rod tip (when `tip_frac > 0`).
     tip_layer: usize,
+    /// Lowest axial layer that is fully rodded (`eta = 1.0`).
     full_start: usize,
+    /// Absorber volume fraction in `[0.0, 1.0)` inside `tip_layer`.
     tip_frac: f64,
 }
 
 impl BankRodSpan {
+    /// Decomposes continuous top-down insertion `ins_frac` in `[0.0, 1.0]` over `n_active`
+    /// layers into fully rodded count plus tip fraction, validated via Creusot `C24`.
     fn from_ins_frac(
         active_lo: usize,
         active_hi: usize,
         n_active: usize,
         ins_frac: f64,
-    ) -> Result<Self, SolverErr> {
+    ) -> Result<Self, MeshError> {
         if !ins_frac.is_finite() || !(0.0..=1.0).contains(&ins_frac) {
-            return Err(SolverErr::InvalidInput(format!(
+            return Err(MeshError::InvalidGeometry(format!(
                 "control-rod insertion fraction {ins_frac} must be finite and in [0.0, 1.0]"
             )));
         }
         let raw_layers = ins_frac * usize_to_f64(n_active);
-        let ins_layers = atome_kernel::cast::f64_to_usize_trunc(raw_layers.floor())?.min(n_active);
+        let ins_layers =
+            atome_kernel::cast::f64_to_usize_trunc(raw_layers.floor())?.min(n_active);
         let tip_frac = (raw_layers - usize_to_f64(ins_layers)).clamp(0.0, 1.0);
-        let (tip_layer, full_start) =
-            atome_kernel::nodal::rod_tip_axial_layer(active_lo, active_hi, n_active, ins_layers)
-                .ok_or_else(|| {
-                    SolverErr::InvalidInput(
-                        "active axial span failed Creusot C24 rod_tip_axial_layer bounds"
-                            .to_string(),
-                    )
-                })?;
+        let (tip_layer, full_start) = atome_kernel::nodal::rod_tip_axial_layer(
+            active_lo, active_hi, n_active, ins_layers,
+        )
+        .ok_or_else(|| {
+            MeshError::InvalidGeometry(
+                "active axial span failed Creusot C24 rod_tip_axial_layer bounds"
+                    .to_string(),
+            )
+        })?;
         Ok(Self {
             tip_layer,
             full_start,
@@ -1617,6 +1733,7 @@ impl BankRodSpan {
         })
     }
 
+    /// Returns the absorber volume fraction `eta` in `[0.0, 1.0]` for axial layer `iz`.
     fn layer_eta(&self, iz: usize, active_lo: usize, active_hi: usize) -> f64 {
         if iz >= self.full_start && iz >= active_lo {
             1.0
@@ -1637,7 +1754,7 @@ impl BankRodSpan {
 /// below the tip as well as non-control-rod assemblies receive `0.0`.
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if `cells_per_hex == 0`, `axial_zones` has no contiguous
+/// Returns `MeshError::InvalidGeometry` if `cells_per_hex == 0`, `axial_zones` has no contiguous
 /// `ActiveCore` span, any insertion fraction is outside `[0.0, 1.0]`, or cell indexing overflows.
 pub fn build_core_rod_weights_3d(
     map: &CoreMap,
@@ -1646,9 +1763,9 @@ pub fn build_core_rod_weights_3d(
     scp_inner_ins_frac: f64,
     scp_outer_ins_frac: f64,
     sac_ins_frac: f64,
-) -> Result<AxialRodWeights, SolverErr> {
+) -> Result<AxialRodWeights, MeshError> {
     if cells_per_hex == 0 || axial_zones.is_empty() {
-        return Err(SolverErr::InvalidInput(
+        return Err(MeshError::InvalidGeometry(
             "build_core_rod_weights_3d requires non-empty axial_zones and cells_per_hex >= 1"
                 .to_string(),
         ));
@@ -1658,7 +1775,9 @@ pub fn build_core_rod_weights_3d(
     let total = nz
         .checked_mul(n_hex)
         .and_then(|v| v.checked_mul(cells_per_hex))
-        .ok_or_else(|| SolverErr::InvalidInput("3D rod weight count overflow".to_string()))?;
+        .ok_or_else(|| {
+            MeshError::InvalidGeometry("3D rod weight count overflow".to_string())
+        })?;
 
     let active_indices: Vec<usize> = axial_zones
         .iter()
@@ -1669,14 +1788,16 @@ pub fn build_core_rod_weights_3d(
         .first()
         .zip(active_indices.last())
         .ok_or_else(|| {
-            SolverErr::InvalidInput(
+            MeshError::InvalidGeometry(
                 "axial_zones must contain at least one ActiveCore layer".to_string(),
             )
         })?;
     let n_active = active_indices.len();
 
-    let scp_in = BankRodSpan::from_ins_frac(active_lo, active_hi, n_active, scp_inner_ins_frac)?;
-    let scp_out = BankRodSpan::from_ins_frac(active_lo, active_hi, n_active, scp_outer_ins_frac)?;
+    let scp_in =
+        BankRodSpan::from_ins_frac(active_lo, active_hi, n_active, scp_inner_ins_frac)?;
+    let scp_out =
+        BankRodSpan::from_ins_frac(active_lo, active_hi, n_active, scp_outer_ins_frac)?;
     let sac = BankRodSpan::from_ins_frac(active_lo, active_hi, n_active, sac_ins_frac)?;
 
     let mut cell_rodded_frac = vec![0.0_f64; total];
@@ -1694,9 +1815,9 @@ pub fn build_core_rod_weights_3d(
                 _ => 0.0,
             };
             for sub in 0..cells_per_hex {
-                let cell =
-                    prism_cell_index(iz, sa_idx, sub, n_hex, cells_per_hex).ok_or_else(|| {
-                        SolverErr::InvalidInput("C17 prism index overflow".to_string())
+                let cell = prism_cell_index(iz, sa_idx, sub, n_hex, cells_per_hex)
+                    .ok_or_else(|| {
+                        MeshError::InvalidGeometry("C17 prism index overflow".to_string())
                     })?;
                 cell_rodded_frac[cell] = eta;
             }
@@ -1705,6 +1826,10 @@ pub fn build_core_rod_weights_3d(
 
     Ok(AxialRodWeights { cell_rodded_frac })
 }
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
 mod tests {
@@ -1809,7 +1934,7 @@ mod tests {
             BoundaryCond::DirichletZero,
         )
         .unwrap_err();
-        assert!(matches!(neg_bz2, SolverErr::InvalidInput(_)));
+        assert!(matches!(neg_bz2, MeshError::InvalidGeometry(_)));
     }
 
     #[test]
@@ -1823,7 +1948,8 @@ mod tests {
             BoundaryCond::DirichletZero,
         )
         .unwrap();
-        let hz = HexZMesh::new(base, vec![0.0, 10.0], None, BoundaryCond::DirichletZero).unwrap();
+        let hz = HexZMesh::new(base, vec![0.0, 10.0], None, BoundaryCond::DirichletZero)
+            .unwrap();
         let vtk = hz.export_vtk_geometry();
         assert!(vtk.cell_types.iter().all(|&t| t == 13));
         let p0 = vtk.points[u32_to_usize(vtk.connectivity[0])];
@@ -1910,7 +2036,8 @@ mod tests {
             steel_refl: 8,
             na_plenum: 9,
         };
-        let regs_3d = build_core_regions_3d(&map, &ax_kinds, 1, 0.5, 0.5, 0.0, reg_lut).unwrap();
+        let regs_3d =
+            build_core_regions_3d(&map, &ax_kinds, 1, 0.5, 0.5, 0.0, reg_lut).unwrap();
         assert_eq!(regs_3d.len(), 919 * 8);
         assert!(regs_3d.contains(&4) && regs_3d.contains(&5) && regs_3d.contains(&7));
     }
@@ -1962,6 +2089,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "rod-weight conservation test slightly exceeds 120 lines after 80-col wrapping"
+    )]
     fn partial_node_rod_weights_conserve_insertion_depth_and_match_c24() {
         let map = CoreMap::superphenix_919().unwrap().to_sector_120().unwrap();
         let n_hex = map.assemblies.len();
@@ -1971,14 +2102,16 @@ mod tests {
             .assemblies
             .iter()
             .position(|a| {
-                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpInner
+                a.zone == AssemblyZone::MainControlRod
+                    && a.cr_bank == ControlRodBank::ScpInner
             })
             .unwrap();
         let scp_out_idx = map
             .assemblies
             .iter()
             .position(|a| {
-                a.zone == AssemblyZone::MainControlRod && a.cr_bank == ControlRodBank::ScpOuter
+                a.zone == AssemblyZone::MainControlRod
+                    && a.cr_bank == ControlRodBank::ScpOuter
             })
             .unwrap();
         let sac_idx = map
@@ -1994,8 +2127,15 @@ mod tests {
 
         let cph = 6_usize;
         for ins in [0.0_f64, 0.35, 0.40, 1.0] {
-            let weights =
-                build_core_rod_weights_3d(&map, &ax_kinds, cph, ins, ins * 0.5, 1.0 - ins).unwrap();
+            let weights = build_core_rod_weights_3d(
+                &map,
+                &ax_kinds,
+                cph,
+                ins,
+                ins * 0.5,
+                1.0 - ins,
+            )
+            .unwrap();
             assert_eq!(weights.cell_rodded_frac.len(), ax_kinds.len() * n_hex * cph);
             assert!(
                 weights
@@ -2036,8 +2176,10 @@ mod tests {
             steel_refl: 8,
             na_plenum: 9,
         };
-        let regs_04 = build_core_regions_3d(&map, &ax_kinds, 1, 0.40, 0.40, 0.0, reg_lut).unwrap();
-        let w_04 = build_core_rod_weights_3d(&map, &ax_kinds, 1, 0.40, 0.40, 0.0).unwrap();
+        let regs_04 =
+            build_core_regions_3d(&map, &ax_kinds, 1, 0.40, 0.40, 0.0, reg_lut).unwrap();
+        let w_04 =
+            build_core_rod_weights_3d(&map, &ax_kinds, 1, 0.40, 0.40, 0.0).unwrap();
         for (cell, &reg) in regs_04.iter().enumerate() {
             if reg == reg_lut.scp_abs || reg == reg_lut.sac_abs {
                 assert_eq!(w_04.cell_rodded_frac[cell].to_bits(), 1.0_f64.to_bits());
@@ -2049,7 +2191,9 @@ mod tests {
         // Error guards: out-of-range fraction, zero cells_per_hex, non-contiguous active span.
         assert!(build_core_rod_weights_3d(&map, &ax_kinds, 1, -0.01, 0.0, 0.0).is_err());
         assert!(build_core_rod_weights_3d(&map, &ax_kinds, 1, 1.01, 0.0, 0.0).is_err());
-        assert!(build_core_rod_weights_3d(&map, &ax_kinds, 1, f64::NAN, 0.0, 0.0).is_err());
+        assert!(
+            build_core_rod_weights_3d(&map, &ax_kinds, 1, f64::NAN, 0.0, 0.0).is_err()
+        );
         assert!(build_core_rod_weights_3d(&map, &ax_kinds, 0, 0.5, 0.5, 0.0).is_err());
         let non_contig = [
             AxialZoneKind::ActiveCore,
