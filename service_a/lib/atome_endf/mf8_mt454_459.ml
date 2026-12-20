@@ -1,18 +1,12 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** ENDF-6 MF=8/MT=454 (independent) and MT=459 (cumulative) fission product yields. *)
 
 open Atome_units
 module F = Stdlib_upstream_compatible.Float_u
 module E = Atome_error.Mf8_mt454_459
 
-(* - Cold Error Builders ---------------------------------------------------- *)
-
-let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
-
-let[@cold] err_invalid_le_plus_1 ~le_plus_1 ~mt : ('a, E.t) result =
-  Error (E.Invalid_le_plus_1 { le_plus_1; mt })
-;;
-
-(* - Yield Parsing ---------------------------------------------------------- *)
+(* - types section - *)
 
 type yield_table =
   { zai : Nuclide_id.t
@@ -21,6 +15,14 @@ type yield_table =
   ; product_zais : int array
   ; yields : float array (** flat [N_E * K_y] *)
   }
+
+(* - internal helpers section - *)
+
+let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
+
+let[@cold] err_invalid_le_plus_1 ~le_plus_1 ~mt : ('a, E.t) result =
+  Error (E.Invalid_le_plus_1 { le_plus_1; mt })
+;;
 
 (** Scans an ENDF [tape] for all MF=8/[target_mt] fission product yield sections, building
     one dense [(N_E * K_y)] yield table per nuclide on the union product grid. *)
@@ -161,6 +163,8 @@ let parse_tape ~target_mt (tape : Endf_record.tape) : (yield_table list, E.t) re
   in
   loop 0 []
 ;;
+
+(* - functions section - *)
 
 let parse_cards ~target_mt (cards : Endf_record.card array)
   : (yield_table list, E.t) result

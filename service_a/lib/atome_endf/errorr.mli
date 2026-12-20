@@ -1,4 +1,4 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** NJOY2016 ERRORR output tape parser (ASCII, ENDF-like 6 x E11 fields).
 
@@ -19,10 +19,12 @@
     Every group index is reversed to the Atome order (group 0 = highest energy). One
     material per tape (one ERRORR run per output tape). Every value is [portable]. *)
 
-(** {1 Data Model & Parsing} *)
+(* - constants section - *)
 
 (** Reaction code of the prompt fission spectrum (MF35/MT18) covariances. *)
 val chi_mt : int
+
+(* - types section - *)
 
 type cov_block =
   { mt : int (** row reaction (MT; [chi_mt] for MF35/MT18) *)
@@ -54,10 +56,6 @@ type warning =
       ; mt : int
       }
 
-(** One-line rendering, e.g.
-    ["MAT 9228 MF33/MT102: skipped partner MAT1=9437 MT1=18 (other material)"]. *)
-val warning_to_string : warning -> string
-
 type tape =
   { mat : int
   ; za : int
@@ -71,6 +69,12 @@ type tape =
   ; other_material_blocks : int (** partner blocks skipped because MAT1 is another MAT *)
   ; warnings : warning list (** skipped blocks and sections, tape order *)
   }
+
+(* - functions section - *)
+
+(** One-line rendering, e.g.
+    ["MAT 9228 MF33/MT102: skipped partner MAT1=9437 MT1=18 (other material)"]. *)
+val warning_to_string : warning -> string
 
 val parse_cards : Endf_record.card array -> (tape, Atome_error.Errorr.t) result
 val parse_string : string -> (tape, Atome_error.Errorr.t) result

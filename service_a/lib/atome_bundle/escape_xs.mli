@@ -1,10 +1,10 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** Lattice escape cross-sections via Wigner-Bell-Dancoff rational equivalence.
 
     Every value is [portable] and free of shared mutable state. *)
 
-(** {1 Escape Cross-Section Calculators} *)
+(* - functions section - *)
 
 (** Zero-allocation annular fuel pellet mean chord kernel ([cm]): returns [#(Ok, l_bar)]
     in registers, or [#(Invalid_radii, #0.0)] for invalid/non-finite radii. *)

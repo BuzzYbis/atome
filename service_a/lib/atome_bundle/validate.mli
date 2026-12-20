@@ -1,4 +1,4 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** Bundle invariant checker run prior to HDF5 emission.
 
@@ -10,14 +10,12 @@
     - CSR matrix bounds/finiteness and NJOY GROUPR [l = 0] scattering diagonal closure;
     - schema 2.0 symmetric PSD covariance matrices and lower-triangular Cholesky factors. *)
 
-(** {1 CSR Diagnostics} *)
+(* - functions section - *)
 
 (** Layer 1 zero-alloc CSR invariant check returning an immediate status and bad
     index/size. *)
 val validate_csr_u : int -> Types.csr_matrix -> #(Atome_error.Csr_status.t * int)
 [@@zero_alloc strict]
-
-(** {1 Bundle Validator} *)
 
 (** Runs all structural, physical, and numerical invariant checks on [bundle]. *)
 val validate_bundle : Types.bundle -> (unit, Atome_error.Validate.t) result

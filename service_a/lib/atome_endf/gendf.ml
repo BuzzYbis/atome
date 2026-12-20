@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** NJOY2016 GROUPR GENDF tape parser: parses per-temperature blocks via zero-copy SoA
     [Endf_record.tape], accumulates infinite-dilution scatter and P1 sums, and merges
     temperatures into one self-shielded [gendf_nuclide]. *)
@@ -7,24 +9,35 @@ open Import
 module F = Stdlib_upstream_compatible.Float_u
 module E = Atome_error.Gendf
 
-(* - Cold Error Builders ---------------------------------------------------- *)
+(* - constants section - *)
 
-let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
-let[@cold] err_invalid_nz ~nz ~mat : ('a, E.t) result = Error (E.Invalid_nz { nz; mat })
-
-let[@cold] err_invalid_ntw ~ntw ~mat : ('a, E.t) result =
-  Error (E.Invalid_ntw { ntw; mat })
+(** Canonical 11 reaction rows of [sigma_inf] (fixed schema order 0..10). Immutable so
+    parallel GENDF workers share it safely across domains. *)
+let rx_names_i : string iarray =
+  [: "total"
+   ; "absorption"
+   ; "capture"
+   ; "fission"
+   ; "n2n"
+   ; "np"
+   ; "nalpha"
+   ; "nu_fission"
+   ; "dest"
+   ; "n3n"
+   ; "inelastic"
+  :]
 ;;
 
-let[@cold] err_invalid_ngn ~ngn ~mat : ('a, E.t) result =
-  Error (E.Invalid_ngn { ngn; mat })
+let rx_names = Iarray.to_array rx_names_i
+
+(** Canonical 5 self-shielded reactions stored along axis 0 of [f_factors]. *)
+let rx_ss_names_i : string iarray =
+  [: "total"; "capture"; "fission"; "elastic"; "p1_transport" :]
 ;;
 
-let[@cold] err_short_mf1_mt451_list ~len ~ntw ~nz ~ngn : ('a, E.t) result =
-  Error (E.Short_mf1_mt451_list { len; ntw; nz; ngn })
-;;
+let rx_ss_names = Iarray.to_array rx_ss_names_i
 
-(* - Block & Nuclide Types -------------------------------------------------- *)
+(* - types section - *)
 
 type sparse_entry =
   { dst : Group_idx.dst
@@ -99,34 +112,24 @@ type gendf_nuclide =
   (** [I_del * G] per-family delayed nu if available *)
   }
 
-(* - Reaction Grids, Indexing & Sparse Helpers ------------------------------ *)
+(* - internal helpers section - *)
 
-(** Canonical 11 reaction rows of [sigma_inf] (fixed schema order 0..10). Immutable so
-    parallel GENDF workers share it safely across domains. *)
-let rx_names_i : string iarray =
-  [: "total"
-   ; "absorption"
-   ; "capture"
-   ; "fission"
-   ; "n2n"
-   ; "np"
-   ; "nalpha"
-   ; "nu_fission"
-   ; "dest"
-   ; "n3n"
-   ; "inelastic"
-  :]
+let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
+let[@cold] err_invalid_nz ~nz ~mat : ('a, E.t) result = Error (E.Invalid_nz { nz; mat })
+
+let[@cold] err_invalid_ntw ~ntw ~mat : ('a, E.t) result =
+  Error (E.Invalid_ntw { ntw; mat })
 ;;
 
-let rx_names = Iarray.to_array rx_names_i
+let[@cold] err_invalid_ngn ~ngn ~mat : ('a, E.t) result =
+  Error (E.Invalid_ngn { ngn; mat })
+;;
+
+let[@cold] err_short_mf1_mt451_list ~len ~ntw ~nz ~ngn : ('a, E.t) result =
+  Error (E.Short_mf1_mt451_list { len; ntw; nz; ngn })
+;;
+
 let[@zero_alloc] is_fission_mt mt = mt = 18 || mt = 19 || mt = 20 || mt = 21 || mt = 38
-
-(** Canonical 5 self-shielded reactions stored along axis 0 of [f_factors]. *)
-let rx_ss_names_i : string iarray =
-  [: "total"; "capture"; "fission"; "elastic"; "p1_transport" :]
-;;
-
-let rx_ss_names = Iarray.to_array rx_ss_names_i
 
 let[@zero_alloc] njoy_to_atome_group ~ng ~ig_njoy =
   (* NJOY indexes 1 (lowest energy) .. NG (highest energy). Atome indexes 0 (fastest) ..
@@ -178,6 +181,10 @@ let empty_csr ~ng ~keep_diag : csr_scatter =
 let csr_of_dense ~ng ~keep_diag (dense : float array) : csr_scatter =
   let indptr = Array.make (ng + 1) 0 in
   let mutable nnz = 0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: [dense] has length [ng * ng], [indptr] has length [ng + 1], and
+     [indices]/[values] are sized to exact pass-1 [nnz], so every [dst], [src], and [pos]
+     stays strictly in bounds. *)
   for dst = 0 to ng - 1 do
     Array.unsafe_set indptr dst nnz;
     let row = dst * ng in
@@ -201,6 +208,7 @@ let csr_of_dense ~ng ~keep_diag (dense : float array) : csr_scatter =
         pos <- pos + 1)
     done
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   { n_rows = ng; n_cols = ng; indptr; indices; values }
 ;;
 
@@ -212,16 +220,21 @@ let[@inline] [@zero_alloc] idx_flat ~nl ~nz_sec ~il ~iz ~slot =
 (** Writes group [at_g] into flat [[iz * ngn + at_g]]; broadcasts to all [nz] background
     cross sections when NJOY stored an infinite-dilution-only section ([nz_sec = 1]). *)
 let[@inline] [@zero_alloc] fill_iz_group ~nz ~ngn ~nz_sec arr iz_src at_g v =
-  if nz_sec = 1 && nz > 1
-  then
-    for iz = 0 to nz - 1 do
-      Array.unsafe_set arr ((iz * ngn) + at_g) v
-    done
-  else if iz_src < nz
-  then Array.unsafe_set arr ((iz_src * ngn) + at_g) v
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller guarantees [Array.length arr = nz * ngn] and [0 <= at_g < ngn]; the
+     loop and [iz_src < nz] guard enforce [0 <= iz * ngn + at_g < nz * ngn]. *)
+  let () =
+    if nz_sec = 1 && nz > 1
+    then
+      for iz = 0 to nz - 1 do
+        Array.unsafe_set arr ((iz * ngn) + at_g) v
+      done
+    else if iz_src < nz
+    then Array.unsafe_set arr ((iz_src * ngn) + at_g) v
+  in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  ()
 ;;
-
-(* - Per-Temperature Block Parsing ------------------------------------------ *)
 
 (** Parses one MF=1/MT=451 GENDF temperature block starting at card [start_i].
     Optimization: reuses a single growable [list_buf] across every LIST record via
@@ -787,7 +800,7 @@ let parse_temp_block_tape
                  , cursor ))))
 ;;
 
-(* - Temperature Block Merging & Public Parsers ----------------------------- *)
+(* - functions section - *)
 
 (** Merge per-temperature GENDF blocks for one nuclide into [gendf_nuclide].
     Approximations:
@@ -976,7 +989,10 @@ let merge_temp_blocks
           (* 2. Out-scatter P1 sums [iz * G + g] directly accumulated during MF=6 parsing. *)
           let[@inline] s1_at tab iz g =
             let k = (iz * ng) + g in
+            (* --------------------------- UNSAFE --------------------------- *)
+            (* SAFETY: Explicit [0 <= k < Array.length tab] check guards the load. *)
             if k >= 0 && k < Array.length tab then Array.unsafe_get tab k else 0.0
+            (* --------------------------- UNSAFE --------------------------- *)
           in
           let s1_ref = ref_blk.p1_out_scatter in
           let s1_tabs = Array.map (fun b -> b.p1_out_scatter) sorted in
@@ -1015,77 +1031,85 @@ let merge_temp_blocks
                    })
             else (
               let dst_idx = (rx_idx * stride_rx) + base in
-              if sig_inf_val <= 0.0
-              then (
-                Array.unsafe_set f_factors dst_idx 1.0;
-                None)
-              else if sig_val <= 0.0
-              then (
-                (* Fine-group (1968G) NJOY2016 GROUPR/PURR quadrature at small sigma0 can
-                   emit tiny negative roundoff (e.g. -3e-4 b on Mn-55 capture) or zero in
-                   a sub-threshold bin. Reject large negatives; clamp roundoff cleanly. *)
-                let neg_tol = 0.05 *. Float.max 1.0 sig_inf_val in
-                if sig_val < -.neg_tol
-                then
-                  Some
-                    (E.Invalid_sigma
-                       { zai = zai_int
-                       ; sigma = F.of_float sig_val
-                       ; rx_name
-                       ; t_idx = it
-                       ; s0_idx = is
-                       ; g
-                       })
-                else (
-                  let v =
-                    match rx_name with
-                    | "total" | "p1_transport" -> 1.0
-                    | _ -> 1e-12
-                  in
-                  incr n_roundoff_clamped;
-                  [%log.t.debug
-                    log
-                      "GENDF round-off sigma clamped"
-                      ~zai:(zai_int : int)
-                      (rx_name : string)
-                      ~sigma:(sig_val : float)
-                      ~f_factor:(v : float)
-                      ~t_idx:(it : int)
-                      ~s0_idx:(is : int)
-                      ~group:(g : int)];
-                  Array.unsafe_set f_factors dst_idx v;
-                  None))
-              else (
-                let ratio = sig_val /. sig_inf_val in
-                if not (ratio > 0.0 && ratio < Float.infinity)
-                then
-                  Some
-                    (E.Invalid_f_factor
-                       { zai = zai_int
-                       ; ratio = F.of_float ratio
-                       ; sigma = F.of_float sig_val
-                       ; sigma_inf = F.of_float sig_inf_val
-                       ; rx_name
-                       ; t_idx = it
-                       ; s0_idx = is
-                       ; g
-                       })
-                else (
-                  if ratio < 1e-6
-                  then (
-                    incr n_tiny_f;
-                    if ratio < !min_tiny_f then min_tiny_f := ratio;
+              (* -------------------------- UNSAFE -------------------------- *)
+              (* SAFETY: [rx_idx in 0..n_rx_ss-1], [base = ((it * ns0 + is) * ng) + g],
+                 and [Array.length f_factors = n_rx_ss * nt * ns0 * ng]. *)
+              let err =
+                if sig_inf_val <= 0.0
+                then (
+                  Array.unsafe_set f_factors dst_idx 1.0;
+                  None)
+                else if sig_val <= 0.0
+                then (
+                  (* Fine-group (1968G) NJOY2016 GROUPR/PURR quadrature at small sigma0
+                     can emit tiny negative roundoff (e.g. -3e-4 b on Mn-55 capture) or
+                     zero in a sub-threshold bin. Reject large negatives; clamp roundoff
+                     cleanly. *)
+                  let neg_tol = 0.05 *. Float.max 1.0 sig_inf_val in
+                  if sig_val < -.neg_tol
+                  then
+                    Some
+                      (E.Invalid_sigma
+                         { zai = zai_int
+                         ; sigma = F.of_float sig_val
+                         ; rx_name
+                         ; t_idx = it
+                         ; s0_idx = is
+                         ; g
+                         })
+                  else (
+                    let v =
+                      match rx_name with
+                      | "total" | "p1_transport" -> 1.0
+                      | _ -> 1e-12
+                    in
+                    incr n_roundoff_clamped;
                     [%log.t.debug
                       log
-                        "tiny GENDF f-factor"
+                        "GENDF round-off sigma clamped"
                         ~zai:(zai_int : int)
                         (rx_name : string)
-                        (ratio : float)
+                        ~sigma:(sig_val : float)
+                        ~f_factor:(v : float)
                         ~t_idx:(it : int)
                         ~s0_idx:(is : int)
-                        ~group:(g : int)]);
-                  Array.unsafe_set f_factors dst_idx ratio;
-                  None)))
+                        ~group:(g : int)];
+                    Array.unsafe_set f_factors dst_idx v;
+                    None))
+                else (
+                  let ratio = sig_val /. sig_inf_val in
+                  if not (ratio > 0.0 && ratio < Float.infinity)
+                  then
+                    Some
+                      (E.Invalid_f_factor
+                         { zai = zai_int
+                         ; ratio = F.of_float ratio
+                         ; sigma = F.of_float sig_val
+                         ; sigma_inf = F.of_float sig_inf_val
+                         ; rx_name
+                         ; t_idx = it
+                         ; s0_idx = is
+                         ; g
+                         })
+                  else (
+                    if ratio < 1e-6
+                    then (
+                      incr n_tiny_f;
+                      if ratio < !min_tiny_f then min_tiny_f := ratio;
+                      [%log.t.debug
+                        log
+                          "tiny GENDF f-factor"
+                          ~zai:(zai_int : int)
+                          (rx_name : string)
+                          (ratio : float)
+                          ~t_idx:(it : int)
+                          ~s0_idx:(is : int)
+                          ~group:(g : int)]);
+                    Array.unsafe_set f_factors dst_idx ratio;
+                    None))
+              in
+              (* -------------------------- UNSAFE -------------------------- *)
+              err)
           in
           let mutable f_err = None in
           for it = 0 to nt - 1 do

@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Unit and property tests bounded to [Atome_endf]:
     - [Endf_record] (float fast path vs reference, in-place [read_cards], SoA [read_tape])
     - [Mf1_mt458] (prompt and decay fission energy release)
@@ -6,6 +8,8 @@
 
 open Atome_units
 open Atome_endf
+
+(* - internal helpers section - *)
 
 (* ENDF/Fortran float fields: optional sign, digits with an optional '.', and an exponent
    written e/E/d/D or as a bare sign (1.234567+5), padded with blanks; ~1 in 8 fields
@@ -53,6 +57,10 @@ let gen_endf_float_field =
   let* right = int_range 0 2 in
   return (String.make left ' ' ^ core ^ String.make right ' ')
 ;;
+
+(* -------------------------------------------------------------------------- *)
+(* - tests section - *)
+(* -------------------------------------------------------------------------- *)
 
 (** Fast float path must match [parse_endf_float_reference] bit-for-bit on IEEE 754
     binary64 representation and produce identical error strings on malformed inputs. *)

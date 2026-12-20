@@ -1,4 +1,4 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** NJOY2016 GROUPR GENDF tape parser: per-temperature blocks merged into one
     self-shielded multigroup nuclide (infinite-dilution cross sections, Bondarenko
@@ -10,7 +10,21 @@
 
 open Atome_units
 
-(** {1 Types} *)
+(* - constants section - *)
+
+(** Canonical immutable reaction names of [sigma_inf] rows (safe across domains). *)
+val rx_names_i : string iarray
+
+(** Canonical immutable self-shielded reaction names of [f_factors] rows. *)
+val rx_ss_names_i : string iarray
+
+(** Canonical reaction names of [sigma_inf] rows. *)
+val rx_names : string array
+
+(** Canonical self-shielded reaction names of [f_factors] rows. *)
+val rx_ss_names : string array
+
+(* - types section - *)
 
 type sparse_entry =
   { dst : Group_idx.dst
@@ -86,19 +100,7 @@ type gendf_nuclide =
   (** [I_del * G] per-family delayed nu if available *)
   }
 
-(** {1 Canonical Reaction Grids & Index Helpers} *)
-
-(** Canonical immutable reaction names of [sigma_inf] rows (safe across domains). *)
-val rx_names_i : string iarray
-
-(** Canonical immutable self-shielded reaction names of [f_factors] rows. *)
-val rx_ss_names_i : string iarray
-
-(** Canonical reaction names of [sigma_inf] rows. *)
-val rx_names : string array
-
-(** Canonical self-shielded reaction names of [f_factors] rows. *)
-val rx_ss_names : string array
+(* - functions section - *)
 
 (** [true] for ENDF fission reaction codes MT=18, 19, 20, 21, 38. *)
 val is_fission_mt : int -> bool
@@ -107,8 +109,6 @@ val is_fission_mt : int -> bool
 (** Converts 1-based NJOY ascending group [ig_njoy] to 0-based Atome descending index. *)
 val njoy_to_atome_group : ng:int -> ig_njoy:int -> int
 [@@zero_alloc]
-
-(** {1 Tape Parsing & Merging} *)
 
 (** Index of the largest background cross section [sigma0] (infinite dilution). *)
 val index_of_max_sigma0 : 'a Units.qty array -> int

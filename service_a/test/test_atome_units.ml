@@ -1,7 +1,13 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Unit, compile-fail, and property tests bounded to [Atome_units] ([Units], [Group_idx],
     [Nuclide_id]) plus [Atome_bundle.sha256_hex]. *)
 
 open Atome_units
+
+(* -------------------------------------------------------------------------- *)
+(* - tests section - *)
+(* -------------------------------------------------------------------------- *)
 
 (** Verifies barn addition, microscopic-to-macroscopic scaling, and SHA-256 hex length. *)
 let test_unit_mul_and_sha256 () =

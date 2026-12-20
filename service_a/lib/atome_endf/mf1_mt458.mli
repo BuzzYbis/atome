@@ -1,4 +1,4 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** ENDF-6 MF=1/MT=458 fission energy release (prompt and decay kappa components).
 
@@ -6,7 +6,7 @@
 
 open Atome_units
 
-(** {1 Parsing} *)
+(* - types section - *)
 
 type fission_energy =
   { zai : Nuclide_id.t
@@ -23,6 +23,8 @@ type fission_energy =
   ; kappa_prompt : Units.ev Units.qty (** [e_fr + e_np + e_gp] *)
   ; kappa_decay : Units.ev Units.qty (** [e_b + e_gd + e_nd] *)
   }
+
+(* - functions section - *)
 
 val parse_cards
   :  Endf_record.card array

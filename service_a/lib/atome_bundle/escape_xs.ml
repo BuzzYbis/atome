@@ -1,8 +1,10 @@
+(* SPDX-License-Identifier: MIT *)
+
 open Types
 module F = Stdlib_upstream_compatible.Float_u
 module E = Atome_error.Escape_xs
 
-(* - Cold Error Builders ---------------------------------------------------- *)
+(* - internal helpers section - *)
 
 let[@cold] err_invalid_radii (r_in_cm : float#) (r_fo_cm : float#) : ('a, E.t) result =
   Error (E.Invalid_annular_radii { r_in_cm; r_fo_cm })
@@ -20,7 +22,7 @@ let[@cold] err_dancoff_length got expected : ('a, E.t) result =
   Error (E.Dancoff_length_mismatch { got; expected })
 ;;
 
-(* - Annular Fuel Escape Mean Chord ----------------------------------------- *)
+(* - functions section - *)
 
 (** Zero-allocation annular mean chord kernel (ATOME-SPEC-01 Eq. 3.6) returning
     [(status, l_bar)] directly in unboxed GPR + FP registers. *)
@@ -47,8 +49,6 @@ let mean_chord_annular_cm ~r_in_cm ~r_fo_cm =
   | Atome_error.Annulus_status.Ok -> Ok (F.to_float lbar)
   | Atome_error.Annulus_status.Invalid_radii -> err_invalid_radii r_in_u r_fo_u
 ;;
-
-(* - Wigner-Bell-Dancoff Escape Cross Sections ------------------------------ *)
 
 (** Computes lattice escape cross-sections Sigma_[{e,r,g}] [cm^-1] via Wigner-Bell-Dancoff
     rational equivalence (ATOME-SPEC-01 Eq. 3.6). *)

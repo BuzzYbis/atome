@@ -1,12 +1,16 @@
+(* SPDX-License-Identifier: MIT *)
+
 open Atome_units
 open Atome_endf
 open Types
 open Import
 module F = Stdlib_upstream_compatible.Float_u
 
-let elapsed_ms t0 = (Unix.gettimeofday () -. t0) *. 1000.0
+(* - exceptions section - *)
 
 exception Pipeline_config_error of Atome_error.Pipeline.t
+
+(* - types section - *)
 
 type transmutation_entry_cfg =
   { parent_zai : int
@@ -60,7 +64,25 @@ type build_config =
   ; transmutation_entries : transmutation_entry_cfg list
   }
 
-(* - Physics Constants & Default Nuclear Data ------------------------------- *)
+(** One ENDF ingestion task. Immutable (a constructor over a path), so worker domains may
+    read the task array concurrently. *)
+type ingest_task =
+  | Gendf_tape of string
+  | Fission_energy of string
+  | Decay of string
+  | Indep_yield of string
+  | Cum_yield of string
+  | Sf_yield of string
+
+type ingest_outcome =
+  | Gendf_parsed of (Gendf.gendf_nuclide list, Atome_error.App.t) result
+  | Fission_energy_parsed of (Mf1_mt458.fission_energy list, Atome_error.App.t) result
+  | Decay_parsed of (Mf8_mt457.decay_data list, Atome_error.App.t) result
+  | Yield_parsed of (Mf8_mt454_459.yield_table list, Atome_error.App.t) result
+
+(* - internal helpers section - *)
+
+let elapsed_ms t0 = (Unix.gettimeofday () -. t0) *. 1000.0
 
 (** Standard 23-group ANSI/ANS-5.1 U-235 decay heat constants (NUREG/CR-4356 /
     ANS-5.1-1979): lambda_h [s^-1] and normalized energy-yield fractions alpha_[{H,j}] =
@@ -215,22 +237,6 @@ let parse_sf_yield_file path =
   | Ok (_ :: _ as items) -> Ok items
   | Ok [] -> Mf8_mt454_459.parse_file ~target_mt:459 path
 ;;
-
-(** One ENDF ingestion task. Immutable (a constructor over a path), so worker domains may
-    read the task array concurrently. *)
-type ingest_task =
-  | Gendf_tape of string
-  | Fission_energy of string
-  | Decay of string
-  | Indep_yield of string
-  | Cum_yield of string
-  | Sf_yield of string
-
-type ingest_outcome =
-  | Gendf_parsed of (Gendf.gendf_nuclide list, Atome_error.App.t) result
-  | Fission_energy_parsed of (Mf1_mt458.fission_energy list, Atome_error.App.t) result
-  | Decay_parsed of (Mf8_mt457.decay_data list, Atome_error.App.t) result
-  | Yield_parsed of (Mf8_mt454_459.yield_table list, Atome_error.App.t) result
 
 (** Runs one task (on any domain), buffering structured log entries (stamped when they are
     emitted) for deterministic file-order replay through [log] on the main domain. *)
@@ -583,7 +589,7 @@ let build_covariances
        Ok covariances)
 ;;
 
-(* - End-to-End Bundle Builder ---------------------------------------------- *)
+(* - functions section - *)
 
 (** Builds and writes a validated [bundle.h5] + [manifest.json] in [out_dir]. Runs
     parallel ENDF/GENDF parsing across domains concurrently with input SHA-256 hashing,
@@ -1210,7 +1216,7 @@ let build_bundle ?(log = Atome_log.noop) ~(out_dir : string) (cfg : build_config
   | Sys_error msg | Failure msg -> Error (Atome_error.App.Pipeline (Build_io_error msg))
 ;;
 
-(* - JSON Configuration Loader ---------------------------------------------- *)
+(* JSON configuration loader *)
 
 let resolve_rel_path ~base_dir p =
   if Filename.is_relative p then Filename.concat base_dir p else p

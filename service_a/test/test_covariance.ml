@@ -1,8 +1,14 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Unit and property tests bounded to [Atome_endf.Errorr], [Atome_bundle.Covariance], and
     [External_decks.emit_njoy2016_errorr_deck]. *)
 
 open Atome_units
 open Atome_endf
+
+(* -------------------------------------------------------------------------- *)
+(* - tests section - *)
+(* -------------------------------------------------------------------------- *)
 
 (** Stress-tests [Covariance.sym_eigen], [psd_clip], and [lower_factor_of_square_root] on
     a dense 150x150 symmetric indefinite matrix and checks 1e-12 reconstruction residuals. *)

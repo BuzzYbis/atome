@@ -1,4 +1,4 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** Multigroup relative covariances (bundle schema 2.0.0) from NJOY ERRORR tapes.
 
@@ -8,14 +8,7 @@
     projected onto the PSD cone, and factored as lower-triangular [L] satisfying
     [L L^T = C_clip]. *)
 
-(** {1 Linear Algebra & PSD Projection} *)
-
-(** Frobenius norm [sqrt(sum_ij a_ij^2)]. *)
-val frobenius : float array -> float
-
-(** Orthogonal eigendecomposition [A = V diag(w) V^T] of [(a0 + a0^T) / 2]. Eigenvector
-    [k] is column [k] of [V]. *)
-val sym_eigen : float array -> int -> float array * float array
+(* - types section - *)
 
 type clip =
   { clipped : float array (** PSD, symmetric, non-negative diagonal *)
@@ -24,6 +17,32 @@ type clip =
   ; min_eigenvalue : float (** minimum eigenvalue of symmetrized input *)
   ; sqrt_factor : float array (** [B = V diag(sqrt(max(w, 0)))], [B B^T = C_clip] *)
   }
+
+type factor =
+  { l : float array (** lower-triangular factor, row-major *)
+  ; llt_max_abs_err : float (** [max |L L^T - C_clip|] *)
+  ; cholesky : bool (** [false] when rank-robust square-root fallback was selected *)
+  ; zero_pivots : int (** zero columns in the Cholesky attempt *)
+  }
+
+type nuclide_report =
+  { cov : Types.nuclide_covariance
+  ; dropped : int list (** present reactions not in the canonical kept set *)
+  ; n_negative : int
+  ; min_eigenvalue : float
+  ; factor_cholesky : bool
+  ; zero_pivots : int
+  ; llt_max_abs_err : float
+  }
+
+(* - functions section - *)
+
+(** Frobenius norm [sqrt(sum_ij a_ij^2)]. *)
+val frobenius : float array -> float
+
+(** Orthogonal eigendecomposition [A = V diag(w) V^T] of [(a0 + a0^T) / 2]. Eigenvector
+    [k] is column [k] of [V]. *)
+val sym_eigen : float array -> int -> float array * float array
 
 (** Projects [(C + C^T) / 2] onto the PSD cone by clamping negative eigenvalues. *)
 val psd_clip : float array -> int -> clip
@@ -45,28 +64,9 @@ val max_abs_llt_error : float array -> float array -> int -> float
 (** Maximum diagonal entry [max(0, max_i c_{ii})] of row-major [n x n] matrix [c]. *)
 val max_diagonal : float array -> int -> float
 
-type factor =
-  { l : float array (** lower-triangular factor, row-major *)
-  ; llt_max_abs_err : float (** [max |L L^T - C_clip|] *)
-  ; cholesky : bool (** [false] when rank-robust square-root fallback was selected *)
-  ; zero_pivots : int (** zero columns in the Cholesky attempt *)
-  }
-
 (** Factors [cl.clipped], switching to a square-root factor fallback when Cholesky
     reconstruction residual exceeds [1e-12 * max_diag]. *)
 val factor_of_clip : ?rel_pivot_tol:float -> clip -> int -> factor
-
-(** {1 ERRORR Assembly & Pipeline} *)
-
-type nuclide_report =
-  { cov : Types.nuclide_covariance
-  ; dropped : int list (** present reactions not in the canonical kept set *)
-  ; n_negative : int
-  ; min_eigenvalue : float
-  ; factor_cholesky : bool
-  ; zero_pivots : int
-  ; llt_max_abs_err : float
-  }
 
 (** Assembles, validates, PSD-clips, and factors one nuclide's covariance matrix from its
     parsed ERRORR tapes [(path, tape)]. Returns [(None, dropped)] if no kept reaction

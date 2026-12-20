@@ -1,7 +1,9 @@
+(* SPDX-License-Identifier: MIT *)
+
 open Atome_units
 open Types
 
-(* - Default Grids & Reference Constants ------------------------------------ *)
+(* - constants section - *)
 
 (** Canonical synthetic reaction rows aligned with [Gendf.rx_names]. *)
 let default_rx_names =
@@ -32,7 +34,7 @@ let default_temp_grid = Array.map Units.kelvin [| 293.6; 600.0; 900.0; 1200.0 |]
 
 let default_s0_grid = Array.map Units.barn [| 1.0e4; 1.0e3; 1.0e2; 1.0e1 |]
 
-(* - Matrix & Bundle Constructors ------------------------------------------- *)
+(* - functions section - *)
 
 let must_zai z a isomer =
   match Nuclide_id.make ~z ~a ~isomer with

@@ -1,9 +1,11 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Lightweight lock-free parallel map over immutable ['a iarray] inputs, self-scheduled
     through one shared atomic index counter (each domain claims the next item when it is
     free). The calling domain executes [~main] first, then helps drain the remaining items
     so one domain core is never wasted idling while awaiting workers. *)
 
-(* - Parallel Self-Scheduled Domain Map ------------------------------------- *)
+(* - functions section - *)
 
 let default_domains () = Domain.recommended_domain_count ()
 

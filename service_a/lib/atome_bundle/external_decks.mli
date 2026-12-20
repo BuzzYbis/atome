@@ -1,6 +1,8 @@
-(** NJOY2016 and OpenMC input-deck generators (headless CLI workflows, zero Python). *)
+(* SPDX-License-Identifier: MIT *)
 
-(** {1 NJOY2016 Deck Emitters} *)
+(** NJOY2016 and OpenMC input-deck generators (headless CLI workflows). *)
+
+(* - functions section - *)
 
 (** Emits an NJOY2016 [moder/reconr/broadr/purr/groupr/stop] deck on custom
     [energy_bounds_ev] ([ign=1], [iwt=4]). *)
@@ -33,8 +35,6 @@ val emit_njoy2016_errorr_deck
   -> energy_bounds_ev:float array
   -> mfcovs:int list
   -> (string, Atome_error.External_decks.t) result
-
-(** {1 OpenMC XML Deck Emitters} *)
 
 (** Emits OpenMC XML files for a Superphenix MOX + B4C CSD supercell in [out_dir]. *)
 val emit_openmc_supercell_xml

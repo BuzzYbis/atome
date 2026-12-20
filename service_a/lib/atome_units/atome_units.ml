@@ -1,7 +1,11 @@
-(* - Physical Units --------------------------------------------------------- *)
+(* SPDX-License-Identifier: MIT *)
 
 (** Phantom-typed physical units, group indices, and canonical ZAI identifiers. *)
+
+(* - modules section - *)
+
 module Units = struct
+  (* types *)
   type barn
   type cm_inv
   type atom_per_b_cm
@@ -10,12 +14,15 @@ module Units = struct
   type s_inv
   type 'u qty = float
 
+  (* constructors *)
   external barn : float -> barn qty @@ portable = "%identity"
   external cm_inv : float -> cm_inv qty @@ portable = "%identity"
   external atom_per_b_cm : float -> atom_per_b_cm qty @@ portable = "%identity"
   external kelvin : float -> kelvin qty @@ portable = "%identity"
   external ev : float -> ev qty @@ portable = "%identity"
   external s_inv : float -> s_inv qty @@ portable = "%identity"
+
+  (* functions *)
   external to_float : 'u qty -> float @@ portable = "%identity"
 
   let[@inline] add a b = a +. b
@@ -25,24 +32,31 @@ module Units = struct
   let[@inline] sqrt_kelvin t = Float.sqrt t
 end
 
-(* - Energy Group Indices --------------------------------------------------- *)
-
 module Group_idx = struct
+  (* types *)
   type src = int
   type dst = int
 
+  (* constructors *)
   external of_int_src : int -> src @@ portable = "%identity"
   external of_int_dst : int -> dst @@ portable = "%identity"
+
+  (* functions *)
   external to_int_src : src -> int @@ portable = "%identity"
   external to_int_dst : dst -> int @@ portable = "%identity"
 end
 
-(* - Canonical Nuclide Identifiers ------------------------------------------ *)
-
 module Nuclide_id = struct
+  (* types *)
   type t = int
 
-  (* Cold failure constructors keep error allocation stubs off hot validation paths. *)
+  (* constants *)
+  (* Reserved ZAI band [9900000..9909999] for lumped fission products (LFPs). *)
+  let lfp_min = 9_900_000
+  let lfp_max = 9_909_999
+
+  (* constructors *)
+  (* Cold failure helpers keep error allocation stubs off hot validation paths. *)
   let[@cold] err_z z : ('a, Atome_error.Nuclide_id.t) result =
     Error (Atome_error.Nuclide_id.Z_out_of_bounds z)
   ;;
@@ -58,10 +72,6 @@ module Nuclide_id = struct
   let[@cold] err_lfp zai : ('a, Atome_error.Nuclide_id.t) result =
     Error (Atome_error.Nuclide_id.Lfp_zai_out_of_bounds zai)
   ;;
-
-  (* Reserved ZAI band [9900000..9909999] for lumped fission products (LFPs). *)
-  let lfp_min = 9_900_000
-  let lfp_max = 9_909_999
 
   let[@zero_alloc strict] make_or_null ~z ~a ~isomer : t or_null =
     if z >= 0 && z <= 118 && a >= 0 && a <= 300 && isomer >= 0 && isomer <= 9
@@ -81,6 +91,8 @@ module Nuclide_id = struct
   ;;
 
   let make_lfp zai = if zai >= lfp_min && zai <= lfp_max then Ok zai else err_lfp zai
+
+  (* functions *)
   let[@zero_alloc] is_lfp zai = zai >= lfp_min && zai <= lfp_max
 
   let z_a_m zai =

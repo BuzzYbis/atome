@@ -1,10 +1,12 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Deterministic HDF5 + manifest bundle writer using atomic staging directory swap. *)
 
 open Atome_units
 open Types
 open Atome_error.Writer
 
-(* - Filesystem & Streaming SHA-256 Helpers --------------------------------- *)
+(* - internal helpers section - *)
 
 let rec mkdir_p dir =
   if dir = "" || dir = "." || dir = "/"
@@ -22,35 +24,6 @@ let strip_trailing_slashes path =
     if n > 1 && path.[n - 1] = '/' then loop (n - 1) else String.sub path 0 n
   in
   loop len
-;;
-
-let write_file_string path s =
-  let oc = open_out_bin path in
-  Fun.protect ~finally:(fun () -> close_out oc) (fun () -> output_string oc s)
-;;
-
-(** Computes SHA-256 hex digest of an in-memory string. *)
-let sha256_hex s = Digestif.SHA256.(digest_string s |> to_hex)
-
-(** Streams a file through [ctx] in 64 KiB chunks without loading it wholly into RAM. *)
-let sha256_feed_file ctx path =
-  let ic = open_in_bin path in
-  let buf = Bytes.create 65_536 in
-  Fun.protect
-    ~finally:(fun () -> close_in ic)
-    (fun () ->
-      let rec loop acc =
-        let n = input ic buf 0 65_536 in
-        if n > 0 then loop (Digestif.SHA256.feed_bytes acc buf ~off:0 ~len:n) else acc
-      in
-      loop ctx)
-;;
-
-(** Returns the streaming SHA-256 hex digest of [path]. *)
-let sha256_file_streaming path =
-  sha256_feed_file (Digestif.SHA256.init ()) path
-  |> Digestif.SHA256.get
-  |> Digestif.SHA256.to_hex
 ;;
 
 let make_staging_dir parent_dir base_name =
@@ -84,11 +57,38 @@ let cleanup_dir dir =
     | _ -> ())
 ;;
 
-(* - Atomic Bundle Staging & HDF5/Manifest Writer --------------------------- *)
+(* - functions section - *)
+
+let write_file_string path s =
+  let oc = open_out_bin path in
+  Fun.protect ~finally:(fun () -> close_out oc) (fun () -> output_string oc s)
+;;
+
+(** Computes SHA-256 hex digest of an in-memory string. *)
+let sha256_hex s = Digestif.SHA256.(digest_string s |> to_hex)
+
+(** Streams a file through [ctx] in 64 KiB chunks without loading it wholly into RAM. *)
+let sha256_feed_file ctx path =
+  let ic = open_in_bin path in
+  let buf = Bytes.create 65_536 in
+  Fun.protect
+    ~finally:(fun () -> close_in ic)
+    (fun () ->
+      let rec loop acc =
+        let n = input ic buf 0 65_536 in
+        if n > 0 then loop (Digestif.SHA256.feed_bytes acc buf ~off:0 ~len:n) else acc
+      in
+      loop ctx)
+;;
 
 (** Validates [b] and atomically emits [bundle.h5] and [manifest.json] via a staging
     directory; returns the [bundle.h5] SHA-256 hex digest. *)
 let write_bundle ~out_dir (b : bundle) =
+  let sha256_file_streaming path =
+    sha256_feed_file (Digestif.SHA256.init ()) path
+    |> Digestif.SHA256.get
+    |> Digestif.SHA256.to_hex
+  in
   try
     match Validate.validate_bundle b with
     | Error e -> Error (Validation e)

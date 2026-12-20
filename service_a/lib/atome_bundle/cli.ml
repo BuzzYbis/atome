@@ -1,6 +1,27 @@
+(* SPDX-License-Identifier: MIT *)
+
 open Import
 
-(* - CLI Logging Configuration & Helpers ------------------------------------ *)
+(* - constants section - *)
+
+(** Default 7 temperatures [K] used by [njoy-errorr-deck]. *)
+let jeff33_temp_grid_k = [| 293.6; 600.0; 900.0; 1200.0; 1500.0; 1800.0; 2500.0 |]
+
+(** Default 8 background dilutions [barn] used by [njoy-errorr-deck]. *)
+let jeff33_sigma0_grid_b = [| 1.0e10; 1.0e4; 1.0e3; 3.0e2; 1.0e2; 3.0e1; 1.0e1; 1.0 |]
+
+(* - types section - *)
+
+type collapse_flags =
+  { stream : bool
+  ; colorset : bool
+  ; void_mox : bool
+  ; fuel_temp_k : float option
+  ; branches : bool
+  ; core_map : string option
+  }
+
+(* - internal helpers section - *)
 
 let apply_env_spec ~level ~format spec =
   let tokens =
@@ -108,14 +129,6 @@ let parse_csv_floats s =
   |> Array.of_list
 ;;
 
-(** Default 7 temperatures [K] used by [njoy-errorr-deck]. *)
-let jeff33_temp_grid_k = [| 293.6; 600.0; 900.0; 1200.0; 1500.0; 1800.0; 2500.0 |]
-
-(** Default 8 background dilutions [barn] used by [njoy-errorr-deck]. *)
-let jeff33_sigma0_grid_b = [| 1.0e10; 1.0e4; 1.0e3; 3.0e2; 1.0e2; 3.0e1; 1.0e1; 1.0 |]
-
-(* - Subcommand Handlers & Main Dispatch ------------------------------------ *)
-
 let emit_errorr_deck ~log za_s mat_s out_file mfcovs_s =
   let mfcovs =
     String.split_on_char ',' mfcovs_s
@@ -153,6 +166,40 @@ let emit_errorr_deck ~log za_s mat_s out_file mfcovs_s =
     exit 2
 ;;
 
+(** Assemblies and pitch [cm] of an [atome-cli emit-core-map] JSON file, for
+    [collapse-bundle --core-map]. *)
+let load_core_map path =
+  match Yojson.Safe.from_file path with
+  | exception Sys_error e -> Error e
+  | exception Yojson.Json_error e -> Error ("core map JSON: " ^ e)
+  | j ->
+    let module U = Yojson.Safe.Util in
+    (match
+       ( U.to_number (U.member "pitch_cold_cm" j)
+       , List.map
+           (fun a ->
+             let z = U.to_string (U.member "zone" a) in
+             match Core_spectrum.zone_of_string z with
+             | Some zone ->
+               Ok
+                 { Core_spectrum.q = U.to_int (U.member "q" a)
+                 ; r = U.to_int (U.member "r" a)
+                 ; zone
+                 }
+             | None -> Error ("unknown assembly zone " ^ z))
+           (U.to_list (U.member "assemblies" j)) )
+     with
+     | exception U.Type_error (e, _) -> Error ("core map JSON: " ^ e)
+     | pitch, entries ->
+       (match List.find_map (function Error e -> Some e | Ok _ -> None) entries with
+        | Some e -> Error e
+        | None ->
+          let cols = Array.of_list (List.filter_map Result.to_option entries) in
+          if Array.length cols = 0
+          then Error "core map has no assemblies"
+          else Ok (cols, pitch)))
+;;
+
 (** [collapse-bundle]: reads a fine-group bundle (e.g. the raw ECCO-1968 one), collapses
     it onto ECCO-33 with the coupled multi-region slowing-down spectra (the
     [build-from-endf] path with [auto_slowing_down]) and writes the 33-group bundle. The
@@ -163,6 +210,8 @@ let emit_errorr_deck ~log za_s mat_s out_file mfcovs_s =
 let collapse_bundle_dir
   ~log
   ~channel_streaming
+  ?(channel_current = Collapse.Rational_chord)
+  ?core_map
   ?(region_mixtures = Collapse.default_spx_region_mixtures)
   ?(state_tag = "")
   ~branches
@@ -196,10 +245,22 @@ let collapse_bundle_dir
       then Collapse.default_spx_state_branches ~base:region_mixtures ()
       else []
     in
+    let core_map_data =
+      Option.map
+        (fun path ->
+          match load_core_map path with
+          | Ok m -> m
+          | Error e ->
+            [%log.t.error log "core map load failed" (path : string) ~error:(e : string)];
+            exit 1)
+        core_map
+    in
     (match
        Collapse.collapse_bundle_multiregion_branched
          ~log
          ~channel_streaming
+         ~channel_current
+         ?core_map:core_map_data
          ~target_bounds_ev:(Array.map Atome_units.Units.ev Synthetic.ecco33_bounds_ev)
          ~region_mixtures
          ~branches
@@ -211,7 +272,14 @@ let collapse_bundle_dir
        exit 1
      | Ok c ->
        let tag =
-         (if channel_streaming then "+LOCAL33" else "+LOCAL33-NOSTREAM") ^ state_tag
+         (if channel_streaming then "+LOCAL33" else "+LOCAL33-NOSTREAM")
+         ^ (match channel_current with
+            | Collapse.Colorset_first_flight when channel_streaming -> "-CS"
+            | _ -> "")
+         ^ (match core_map with
+            | Some path -> "+CM-" ^ Filename.remove_extension (Filename.basename path)
+            | None -> "")
+         ^ state_tag
        in
        let c = { c with meta = { c.meta with library_id = c.meta.library_id ^ tag } } in
        (match Writer.write_bundle ~out_dir c with
@@ -236,21 +304,17 @@ let state_region_mixtures ~void_mox ~fuel_temp_k =
   Collapse.spx_state_region_mixtures ~void_mox ~fuel_temp_k (), tag
 ;;
 
-type collapse_flags =
-  { stream : bool
-  ; void_mox : bool
-  ; fuel_temp_k : float option
-  ; branches : bool
-  }
-
-(** [collapse-bundle] flags: [--no-channel-streaming], [--void-mox], [--fuel-temp <K>],
-    [--branches]. [None] on an unknown flag or a non-positive temperature. *)
+(** [collapse-bundle] flags: [--no-channel-streaming], [--channel-colorset], [--void-mox],
+    [--fuel-temp <K>], [--branches], [--core-map <emit-core-map JSON>]. [None] on an
+    unknown flag or a non-positive temperature. *)
 let parse_collapse_flags flags =
   let rec go acc = function
     | [] -> Some acc
     | "--no-channel-streaming" :: rest -> go { acc with stream = false } rest
+    | "--channel-colorset" :: rest -> go { acc with colorset = true } rest
     | "--void-mox" :: rest -> go { acc with void_mox = true } rest
     | "--branches" :: rest -> go { acc with branches = true } rest
+    | "--core-map" :: path :: rest -> go { acc with core_map = Some path } rest
     | "--fuel-temp" :: t :: rest ->
       (match Float.of_string_opt t with
        | Some tk when Float.is_finite tk && tk > 0.0 ->
@@ -258,7 +322,15 @@ let parse_collapse_flags flags =
        | _ -> None)
     | _ -> None
   in
-  go { stream = true; void_mox = false; fuel_temp_k = None; branches = false } flags
+  go
+    { stream = true
+    ; colorset = false
+    ; void_mox = false
+    ; fuel_temp_k = None
+    ; branches = false
+    ; core_map = None
+    }
+    flags
 ;;
 
 (** Summary of one NJOY ERRORR output tape (what [build-from-endf] will read from it). *)
@@ -358,6 +430,8 @@ let run_sph_vw ~log ?norm_region ref_h5 tally_id_s hom_h5 regs_csv n_groups_s ou
     exit 2
 ;;
 
+(* - functions section - *)
+
 let run () =
   let min_level, format, args =
     match parse_log_options (Array.to_list Sys.argv) with
@@ -387,7 +461,8 @@ let run () =
      | None ->
        Printf.eprintf
          "usage: atome_service_a collapse-bundle <in_dir> <out_dir> \
-          [--no-channel-streaming] [--void-mox] [--fuel-temp <K>] [--branches]\n";
+          [--no-channel-streaming] [--channel-colorset] [--void-mox] [--fuel-temp <K>] \
+          [--branches] [--core-map <json>]\n";
        exit 2
      | Some f ->
        let region_mixtures, state_tag =
@@ -396,6 +471,9 @@ let run () =
        collapse_bundle_dir
          ~log
          ~channel_streaming:f.stream
+         ~channel_current:
+           (if f.colorset then Collapse.Colorset_first_flight else Collapse.Rational_chord)
+         ?core_map:f.core_map
          ~region_mixtures
          ~state_tag
          ~branches:f.branches
@@ -600,9 +678,9 @@ let run () =
        win; default info,text on stderr) <version | emit-synthetic-2g <dir> | \
        emit-synthetic-ecco33 <dir> | emit-synthetic-b10 <dir> | emit-synthetic-spx-v15 \
        <dir> | build-from-endf <cfg.json> <dir> | collapse-bundle <in_dir> <out_dir> \
-       [--no-channel-streaming] [--void-mox] [--fuel-temp <K>] [--branches] | \
-       sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> <out.json> | \
-       sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> | \
+       [--no-channel-streaming] [--channel-colorset] [--void-mox] [--fuel-temp <K>] \
+       [--branches] [--core-map <json>] | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> \
+       <out.json> | sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> | \
        pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | emit-njoy-deck \
        <za> <mat> <file> | emit-njoy-errorr-deck <za> <mat> <file> [33,31,35] | \
        inspect-errorr <tape> | emit-openmc-supercell <dir> | emit-openmc-tier1-decks \

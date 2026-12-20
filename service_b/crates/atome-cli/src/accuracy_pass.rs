@@ -43,8 +43,8 @@ use atome_th::{CoolantEos, SodiumFinkLeibowitz};
 
 use crate::m10_cpu_drivers::M10Tol;
 use crate::openmc_core::{
-    ACC_SH_BINS, ACC_TALLY_CHI, ACC_TALLY_CURRENT, ACC_TALLY_NUSCATTER, ACC_TALLY_RATES,
-    HOM_MATERIAL_REGIONS, parse_presets_arg,
+    ACC_SH_AXIAL, ACC_SH_BINS, ACC_TALLY_CHI, ACC_TALLY_CURRENT, ACC_TALLY_NUSCATTER,
+    ACC_TALLY_RATES, HOM_MATERIAL_REGIONS, parse_presets_arg,
 };
 use crate::sfr_bench::{
     SpxSolveCtx, build_builtin_spx_v15_bundle, build_spx_hex_z_mesh,
@@ -91,6 +91,8 @@ pub(crate) enum AccuracySolverKind {
     Nem,
     /// 3D DGFEM-P1 Discrete Ordinates (`S_N`) transport.
     Sn,
+    /// Cell-centered SP3 Finite Volume Method.
+    Fvm,
 }
 
 /// Which `l >= 1` scattering moments the `S_N` CE run keeps (diagnostic decomposition).
@@ -116,6 +118,53 @@ pub(crate) enum SigT1Mode {
     /// `Sigma_t0 - Sigma_t1` added to its within-group `P1` table, `NEM` only `Sigma_tr` / `D0`;
     /// the `l >= 2` moments keep `Sigma_t0`.
     CurrentL1,
+    /// Current-weighted `Sigma_t1` with `s1_out` also scaled by `q = Sigma_t1 / Sigma_t0`
+    /// (`Sigma_tr = Sigma_t1 - q * s1_out`), isolating the flux-weighted `s1_out` bias.
+    CurrentS1,
+}
+
+/// What one `--swap-regions` solve takes from the CE data (diagnostic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwapMode {
+    /// Every cross-section class.
+    All,
+    /// Transport terms only (`Sigma_tr`, `Sigma_t2`, `D0`, `D2`), every well-sampled group.
+    Transport,
+    /// Transport terms only, in the groups whose current-weighted `Sigma_t1` is resolved (the
+    /// reference there is current-weighted).
+    TransportResolved,
+    /// Transport terms only, in the groups without a resolved current (the reference there falls
+    /// back to the flux-weighted `Sigma_t`).
+    TransportUnresolved,
+    /// Transport terms only, with `Sigma_t1` from the axial current component alone
+    /// ([`RegionSigT1::sig_t1_axial`]) in the resolved groups.
+    TransportAxial,
+}
+
+impl SwapMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Transport => "transport",
+            Self::TransportResolved => "transport-resolved",
+            Self::TransportUnresolved => "transport-unresolved",
+            Self::TransportAxial => "transport-axial",
+        }
+    }
+
+    fn parse(v: &str) -> Result<Self, String> {
+        match v {
+            "all" => Ok(Self::All),
+            "transport" => Ok(Self::Transport),
+            "transport-resolved" => Ok(Self::TransportResolved),
+            "transport-unresolved" => Ok(Self::TransportUnresolved),
+            "transport-axial" => Ok(Self::TransportAxial),
+            _ => Err(format!(
+                "--swap-modes: unknown mode '{v}' \
+                 (all|transport|transport-resolved|transport-unresolved|transport-axial)"
+            )),
+        }
+    }
 }
 
 /// Options for [`run_accuracy_pass`].
@@ -171,6 +220,8 @@ pub(crate) struct AccuracyPassOpts {
     /// one extra solve per preset: the k change locates a data error without the full
     /// attribution.
     pub swap_regions: Vec<String>,
+    /// One extra solve per mode for the `--swap-regions` (`--swap-modes`, default `all`).
+    pub swap_modes: Vec<SwapMode>,
 }
 
 impl Default for AccuracyPassOpts {
@@ -202,6 +253,7 @@ impl Default for AccuracyPassOpts {
             sig_t1: SigT1Mode::Flux,
             effects: false,
             swap_regions: Vec::new(),
+            swap_modes: vec![SwapMode::All],
         }
     }
 }
@@ -849,6 +901,14 @@ pub(crate) struct RegionSigT1 {
     pub sig_t0: Vec<f64>,
     /// Coherence `sum_b s_b J_1m,b / sum_b |J_1m,b|` (1 = every bin's group current along `s_b`).
     pub coherence: Vec<f64>,
+    /// `sig_t1` from the axial component ([`ACC_SH_AXIAL`]) alone. Diagnostic only; the transport
+    /// data use [`Self::sig_t1`].
+    pub sig_t1_axial: Vec<f64>,
+    /// `sig_t1` from the two radial components alone (diagnostic).
+    pub sig_t1_radial: Vec<f64>,
+    /// Radial part of `sum s J`: `sum_radial s J / sum_all s J` (diagnostic; can leave `[0, 1]`
+    /// where a radial group current runs against its bin's energy-integrated current).
+    pub radial_share: Vec<f64>,
 }
 
 impl RegionSigT1 {
@@ -895,8 +955,9 @@ pub(crate) fn current_weighted_sig_t1(
     let bin = |m: usize, cell: usize, e: usize, sh: usize| {
         ((m * n_mesh + cell) * ng + e) * ACC_SH_BINS + sh
     };
-    // [region] -> (sum s T, sum s J, sum |J|, Y00 total, Y00 flux) per Atome group.
-    let mut acc: BTreeMap<usize, [Vec<f64>; 5]> = BTreeMap::new();
+    // [region] -> (sum s T, sum s J, sum |J|, Y00 total, Y00 flux, axial sum s T, axial sum s J)
+    // per Atome group.
+    let mut acc: BTreeMap<usize, [Vec<f64>; 7]> = BTreeMap::new();
     for (m, name) in HOM_MATERIAL_REGIONS.iter().enumerate() {
         let r = lut_index_by_name(lut, name)
             .ok_or_else(|| format!("no Atome region for material '{name}'"))?;
@@ -919,10 +980,14 @@ pub(crate) fn current_weighted_sig_t1(
                 let s = j_tot.signum();
                 for e in 0..ng {
                     let (g, b) = (ng - 1 - e, bin(m, cell, e, sh));
-                    let j = cur.mean(b, 0);
-                    a[0][g] += s * cur.mean(b, 1);
+                    let (j, t) = (cur.mean(b, 0), cur.mean(b, 1));
+                    a[0][g] += s * t;
                     a[1][g] += s * j;
                     a[2][g] += j.abs();
+                    if sh == ACC_SH_AXIAL {
+                        a[5][g] += s * t;
+                        a[6][g] += s * j;
+                    }
                 }
             }
         }
@@ -930,12 +995,25 @@ pub(crate) fn current_weighted_sig_t1(
     let ratio = |num: f64, den: f64| if den > 0.0 { num / den } else { f64::NAN };
     Ok(acc
         .into_iter()
-        .map(|(r, [st, sj, jall, t00, f00])| {
+        .map(|(r, [st, sj, jall, t00, f00, st_ax, sj_ax])| {
             let v = RegionSigT1 {
                 sig_t1: (0..ng).map(|g| ratio(st[g], sj[g])).collect(),
                 sig_t0: (0..ng).map(|g| ratio(t00[g], f00[g])).collect(),
                 coherence: (0..ng)
                     .map(|g| if jall[g] > 0.0 { sj[g] / jall[g] } else { 0.0 })
+                    .collect(),
+                sig_t1_axial: (0..ng).map(|g| ratio(st_ax[g], sj_ax[g])).collect(),
+                sig_t1_radial: (0..ng)
+                    .map(|g| ratio(st[g] - st_ax[g], sj[g] - sj_ax[g]))
+                    .collect(),
+                radial_share: (0..ng)
+                    .map(|g| {
+                        if sj[g] > 0.0 {
+                            (sj[g] - sj_ax[g]) / sj[g]
+                        } else {
+                            f64::NAN
+                        }
+                    })
                     .collect(),
             };
             (r, v)
@@ -947,15 +1025,18 @@ pub(crate) fn current_weighted_sig_t1(
 /// every cell of a CE region: `Sigma_tr = Sigma_t1 - s1_out`, `Sigma_t2 = Sigma_t1 - s2_gg`,
 /// `D2 = 9 / (35 (Sigma_t1 - s3_gg))` (extended transport: `Sigma_t1` in every `l >= 1` moment;
 /// same `5 %` floor as [`substitute_ce_xs`]). Used by `NEM` `SP3` and the `P0` `S_N` run.
-/// `l1_only` keeps `Sigma_t0` in `Sigma_t2` / `D2` (consistent `P1`: only `Sigma_tr` / `D0` change).
+/// `CurrentL1` keeps `Sigma_t0` in `Sigma_t2` / `D2` (consistent `P1`: only `Sigma_tr` / `D0`
+/// change). `CurrentS1` also scales `s1_out` by `q = Sigma_t1 / Sigma_t0`.
 fn apply_sig_t1_ce(
     xs: &MacroXsField,
     cell_regions: &[usize],
     ce: &BTreeMap<usize, RegionCeXs>,
     sig_t1: &BTreeMap<usize, RegionSigT1>,
-    l1_only: bool,
+    mode: SigT1Mode,
 ) -> MacroXsField {
     let ng = xs.n_groups;
+    let l1_only = mode == SigT1Mode::CurrentL1;
+    let scale_s1 = mode == SigT1Mode::CurrentS1;
     let mut out = xs.clone();
     for (c, r) in cell_regions.iter().enumerate() {
         let (Some(rx), Some(t1)) = (ce.get(r), sig_t1.get(r)) else {
@@ -968,7 +1049,12 @@ fn apply_sig_t1_ce(
             let st1 = xs.sig_t[c * ng + g] * q;
             let min_tr = 0.05 * st1;
             let pos_or = |v: f64| if v >= min_tr { v } else { st1 };
-            let tr = pos_or(st1 - rx.s1_out[g]);
+            let s1 = if scale_s1 {
+                rx.s1_out[g] * q
+            } else {
+                rx.s1_out[g]
+            };
+            let tr = pos_or(st1 - s1);
             let i = c * ng + g;
             out.sig_tr[i] = tr;
             out.d0[i] = 1.0 / (3.0 * tr);
@@ -1020,8 +1106,57 @@ fn format_sig_t1_report(
              flux-weighted (Sigma_t1/Sigma_t0 - 1) {mean:+.2} %\n    {row}",
             region_display_name(lut, *r)
         );
+        let _ = write!(s, "{}", format_sig_t1_split(t, rx));
     }
     s
+}
+
+/// Axial / radial split of one region's [`RegionSigT1`] over its resolved groups: the flux-weighted
+/// `Sigma_t1 / Sigma_t0 - 1` of each component alone, the flux-weighted radial share of `sum s J`,
+/// and each group's axial and radial ratio (`--` = unresolved or no current of that component).
+/// A component whose ratio moves between core loadings while the other stays put localizes a
+/// loading-dependent current spectrum.
+fn format_sig_t1_split(t: &RegionSigT1, rx: &RegionCeXs) -> String {
+    let ng = rx.sig_t.len();
+    let (mut ax, mut rad, mut share) = ([0.0_f64; 2], [0.0_f64; 2], [0.0_f64; 2]);
+    let (mut ax_row, mut rad_row) = (String::new(), String::new());
+    let add = |acc: &mut [f64; 2], row: &mut String, q: f64, w: f64| {
+        if q.is_finite() {
+            acc[0] += w * (q - 1.0);
+            acc[1] += w;
+            let _ = write!(row, " {q:.3}");
+        } else {
+            row.push_str("    --");
+        }
+    };
+    for g in 0..ng {
+        if t.usable(g).is_none() {
+            ax_row.push_str("    --");
+            rad_row.push_str("    --");
+            continue;
+        }
+        let w = rx.flux[g];
+        add(&mut ax, &mut ax_row, t.sig_t1_axial[g] / t.sig_t0[g], w);
+        add(&mut rad, &mut rad_row, t.sig_t1_radial[g] / t.sig_t0[g], w);
+        if t.radial_share[g].is_finite() {
+            share[0] += w * t.radial_share[g];
+            share[1] += w;
+        }
+    }
+    let pct = |a: [f64; 2]| {
+        if a[1] > 0.0 {
+            100.0 * a[0] / a[1]
+        } else {
+            f64::NAN
+        }
+    };
+    let frac = |a: [f64; 2]| if a[1] > 0.0 { a[0] / a[1] } else { f64::NAN };
+    format!(
+        "    axial-only {:+.2} % | radial-only {:+.2} % | radial share of sum s J {:.3}\n  ax{ax_row}\n rad{rad_row}\n",
+        pct(ax),
+        pct(rad),
+        frac(share)
+    )
 }
 
 /// Copy of `xs` with `Sigma_tr = Sigma_t1 - s1_out` (and `D0`) recomputed from `aniso`'s `P1`
@@ -1132,7 +1267,8 @@ fn build_ce_aniso_scatter(
     l_max: usize,
     legendre_fixup: bool,
     aniso_part: AnisoPart,
-    p1_sig_t1: Option<&BTreeMap<usize, RegionSigT1>>,
+    sig_t1: Option<&BTreeMap<usize, RegionSigT1>>,
+    sig_t1_mode: SigT1Mode,
 ) -> Result<SnAnisoScatter, String> {
     let ng = xs_ce.n_groups;
     let mut reg_map: BTreeMap<usize, Vec<Vec<f64>>> = BTreeMap::new();
@@ -1181,6 +1317,18 @@ fn build_ce_aniso_scatter(
                 }
             }
         }
+        if sig_t1_mode == SigT1Mode::CurrentS1
+            && let (Some(t1map), Some(rx), Some(p1)) = (sig_t1, ce.get(&r), tables.get_mut(1))
+            && let Some(t1) = t1map.get(&r)
+        {
+            for src in 0..ng {
+                if let Some(q) = t1.usable(src).filter(|_| ce_group_ok(rx, src)) {
+                    for dst in 0..ng {
+                        p1[dst * ng + src] *= q;
+                    }
+                }
+            }
+        }
         if legendre_fixup {
             let (n_fixed, w_frac) = fix_legendre_nonnegative(&mut tables, ng);
             println!(
@@ -1190,7 +1338,8 @@ fn build_ce_aniso_scatter(
         // Consistent-P1 current-weighted Sigma_t1: (Sigma_t0 - Sigma_t1) added to the within-group
         // P1 entry turns the l = 1 removal Sigma_t0 - s1_gg into Sigma_t1 - s1_gg and leaves l != 1
         // untouched (applied after any fixup: it is a removal term, not an angular distribution).
-        if let (Some(t1map), Some(rx), Some(p1)) = (p1_sig_t1, ce.get(&r), tables.get_mut(1))
+        if sig_t1_mode == SigT1Mode::CurrentL1
+            && let (Some(t1map), Some(rx), Some(p1)) = (sig_t1, ce.get(&r), tables.get_mut(1))
             && let Some(t1) = t1map.get(&r)
         {
             for g in 0..ng {
@@ -1530,7 +1679,7 @@ fn run_preset(
     let ce = condense_region_xs(&t_rates, &t_scat, &t_chi, ng, lut)?;
     let sig_t1 = match opts.sig_t1 {
         SigT1Mode::Flux => None,
-        SigT1Mode::Current | SigT1Mode::CurrentL1 => {
+        SigT1Mode::Current | SigT1Mode::CurrentL1 | SigT1Mode::CurrentS1 => {
             let t1 = current_weighted_sig_t1(&load(ACC_TALLY_CURRENT)?, ng, lut)?;
             println!("{}", format_sig_t1_report(lut, &t1, &ce));
             Some(t1)
@@ -1539,7 +1688,7 @@ fn run_preset(
     let xs_ce = substitute_ce_xs(&xs_bundle, &regs, &ce, XsClasses::ALL, None)?;
     // Current-weighted `Sigma_t1` (extended transport correction) in the CE data of every solve.
     let xs_ce = match &sig_t1 {
-        Some(t1) => apply_sig_t1_ce(&xs_ce, &regs, &ce, t1, opts.sig_t1 == SigT1Mode::CurrentL1),
+        Some(t1) => apply_sig_t1_ce(&xs_ce, &regs, &ce, t1, opts.sig_t1),
         None => xs_ce,
     };
 
@@ -1568,9 +1717,8 @@ fn run_preset(
                 l_max,
                 opts.legendre_fixup,
                 opts.aniso_part,
-                sig_t1
-                    .as_ref()
-                    .filter(|_| opts.sig_t1 == SigT1Mode::CurrentL1),
+                sig_t1.as_ref(),
+                opts.sig_t1,
             )?;
             let xs_ce_part;
             // `Sigma_tr` must follow the tables actually used (fixed-up or partial moments): otherwise
@@ -1583,12 +1731,15 @@ fn run_preset(
             } else {
                 // `CurrentL1` carries `Sigma_t1` in the P1 tables, so `Sigma_tr` follows the tables
                 // with no extra `Sigma_t1` (the solver's extended correction is then zero).
+                // `CurrentS1` scales every CE P1 column by `q = Sigma_t1 / Sigma_t0`, so
+                // `with_consistent_sig_tr` yields `q * (Sigma_t0 - s1_out_flux)` identically to
+                // `NEM` / `FVM` `CurrentS1` and Service A's current-weighted `s1`.
                 xs_ce_part = with_consistent_sig_tr(
                     &xs_ce,
                     &aniso_ce,
                     sig_t1
                         .as_ref()
-                        .filter(|_| opts.sig_t1 == SigT1Mode::Current)
+                        .filter(|_| matches!(opts.sig_t1, SigT1Mode::Current | SigT1Mode::CurrentS1))
                         .map(|t| (regs.as_slice(), t)),
                 );
                 &xs_ce_part
@@ -1643,6 +1794,7 @@ fn run_preset(
                 xs_ce: &xs_ce,
                 ce: &ce,
                 sp_sa: &sp_sa,
+                sig_t1: sig_t1.as_ref(),
                 run_b: &rb,
                 run_c: &rc,
                 phi0_c: &pc,
@@ -1650,6 +1802,80 @@ fn run_preset(
             diag_d3_region_balance(&dctx_sn, &mut sn_rep);
             println!("{sn_rep}");
             (rb, rc, pc)
+        }
+        AccuracySolverKind::Fvm => {
+            let (kc, sa_c, secs_c, phi0_c) = solve_fvm_mode(
+                &mesh,
+                &xs_ce,
+                TransportMode::TransportSp3,
+                opts.tol,
+                n_hex,
+                None,
+            )?;
+            let rc = NemRun {
+                keff: kc,
+                flux: FluxVec(Vec::new()),
+                sa_power: sa_c,
+                updates: 0,
+                secs: secs_c,
+            };
+            let rb = if opts.ce_only {
+                println!("  [fvm ce-only: bundle solve skipped]");
+                NemRun {
+                    keff: rc.keff,
+                    flux: FluxVec(Vec::new()),
+                    sa_power: rc.sa_power.clone(),
+                    updates: 0,
+                    secs: rc.secs,
+                }
+            } else {
+                let (kb, sa_b, secs_b, _) = solve_fvm_mode(
+                    &mesh,
+                    &xs_bundle,
+                    TransportMode::TransportSp3,
+                    opts.tol,
+                    n_hex,
+                    None,
+                )?;
+                NemRun {
+                    keff: kb,
+                    flux: FluxVec(Vec::new()),
+                    sa_power: sa_b,
+                    updates: 0,
+                    secs: secs_b,
+                }
+            };
+            let mut fvm_rep = format!(
+                "\n=== FVM SP3 ({:?}) Balance & Power Report ===\n",
+                opts.subdivision
+            );
+            format_power_and_rings(
+                &mut fvm_rep,
+                "FVM CE XS",
+                &map,
+                &rc.sa_power,
+                &sp_sa.bin_means,
+            )?;
+            let dctx_fvm = DiagCtx {
+                out_dir,
+                preset,
+                bundle,
+                lut,
+                opts,
+                map: &map,
+                mesh: &mesh,
+                regs: &regs,
+                xs_ce: &xs_ce,
+                ce: &ce,
+                sp_sa: &sp_sa,
+                sig_t1: sig_t1.as_ref(),
+                run_b: &rb,
+                run_c: &rc,
+                phi0_c: &phi0_c,
+            };
+            diag_d3_region_balance(&dctx_fvm, &mut fvm_rep);
+            println!("{fvm_rep}");
+            (rb, rc, phi0_c)
         }
     };
     if opts.solver_diag && opts.solver_kind == AccuracySolverKind::Nem {
@@ -1665,6 +1891,7 @@ fn run_preset(
             xs_ce: &xs_ce,
             ce: &ce,
             sp_sa: &sp_sa,
+            sig_t1: sig_t1.as_ref(),
             run_b: &run_b,
             run_c: &run_c,
             phi0_c: &phi0_c,
@@ -1789,36 +2016,14 @@ fn run_preset(
 
     // CE data in the `--swap-regions` only.
     if !opts.swap_regions.is_empty() && opts.solver_kind == AccuracySolverKind::Nem {
-        let idx = opts
-            .swap_regions
-            .iter()
-            .map(|n| lut_index_by_name(lut, n).ok_or_else(|| format!("unknown region '{n}'")))
-            .collect::<Result<Vec<usize>, String>>()?;
-        let t1 = sig_t1.as_ref();
-        let xs_s = substitute_ce_state(
+        run_region_swaps(
             opts,
-            &xs_bundle,
-            &regs,
-            (&ce, t1),
-            XsClasses::ALL,
-            Some(&idx),
+            preset,
+            lut,
+            (&mesh, n_hex, &regs),
+            (&xs_bundle, &ce, sig_t1.as_ref()),
+            (&run_b, sp_sa.k_combined),
         )?;
-        let run = solve_nem(
-            &mesh,
-            &xs_s,
-            opts.tol,
-            n_hex,
-            Some((&run_b.flux, run_b.keff)),
-        )?;
-        println!(
-            "  [swap {}] {}: k = {:.6} -> {:.6} (drho {:+.1} pcm; Atome - OpenMC {:+.1} pcm)",
-            preset.as_str(),
-            opts.swap_regions.join("+"),
-            run_b.keff,
-            run.keff,
-            drho_pcm(run_b.keff, run.keff),
-            drho_pcm(sp_sa.k_combined, run.keff)
-        );
     }
 
     // Exact telescoping attributions of the data error rho(k_bundle) -> rho(k_ce).
@@ -1835,7 +2040,7 @@ fn run_preset(
                         .filter(|(r, _)| only.is_none_or(|o| o.contains(r)))
                         .map(|(r, v)| (*r, v.clone()))
                         .collect();
-                    apply_sig_t1_ce(&xs, &regs, &ce, &sub, opts.sig_t1 == SigT1Mode::CurrentL1)
+                    apply_sig_t1_ce(&xs, &regs, &ce, &sub, opts.sig_t1)
                 }
             }
         };
@@ -1980,6 +2185,7 @@ struct DiagCtx<'a> {
     xs_ce: &'a MacroXsField,
     ce: &'a BTreeMap<usize, RegionCeXs>,
     sp_sa: &'a OpenMcCoreStatepoint,
+    sig_t1: Option<&'a BTreeMap<usize, RegionSigT1>>,
     run_b: &'a NemRun,
     run_c: &'a NemRun,
     phi0_c: &'a [f64],
@@ -2073,7 +2279,7 @@ fn solve_fvm_mode(
     tier: M10Tol,
     n_hex: usize,
     guess: Option<(&FluxVec, f64)>,
-) -> Result<(f64, Vec<f64>, f64), String> {
+) -> Result<(f64, Vec<f64>, f64, Vec<f64>), String> {
     let pattern = MeshSparsityPattern::build(mesh).map_err(|e| format!("fvm pattern: {e:?}"))?;
     let op = MultiGroupOperator::assemble_with_pattern(mode, mesh, xs, PrecondKind::Ic0, &pattern)
         .map_err(|e| format!("fvm assemble: {e:?}"))?;
@@ -2091,6 +2297,7 @@ fn solve_fvm_mode(
     let ng = xs.n_groups;
     let vols = mesh.cell_volumes();
     let (nz, cph) = (mesh.nz(), mesh.base_2d().cells_per_hex());
+    let mut cell_g_phi0 = vec![0.0_f64; mesh.num_cells() * ng];
     let mut sa = vec![0.0_f64; n_hex];
     for iz in 0..nz {
         for (sa_idx, slot) in sa.iter_mut().enumerate() {
@@ -2099,15 +2306,17 @@ fn solve_fvm_mode(
                     .ok_or_else(|| "fvm cell overflow".to_string())?;
                 let p: f64 = (0..ng)
                     .map(|g| {
+                        let phi = op.scalar_flux_at(&sol.flux.0, g, c);
+                        cell_g_phi0[c * ng + g] = phi;
                         (xs.kappa_prompt_sig_f[c * ng + g] + xs.kappa_decay_sig_f[c * ng + g])
-                            * op.scalar_flux_at(&sol.flux.0, g, c)
+                            * phi
                     })
                     .sum();
                 *slot += p * vols[c];
             }
         }
     }
-    Ok((sol.keff, sa, secs))
+    Ok((sol.keff, sa, secs, cell_g_phi0))
 }
 
 fn format_power_and_rings(
@@ -2392,7 +2601,7 @@ fn diag_d2_solver_matrix(ctx: &DiagCtx<'_>, rep: &mut String) -> Result<(), Stri
     }
 
     // 7a. FVM SP3 Tri(1) x 18L (warm-started from NEM SP3 Tri(1))
-    let (k_fvm_t1, sa_fvm_t1, s_fvm_t1) = solve_fvm_mode(
+    let (k_fvm_t1, sa_fvm_t1, s_fvm_t1, _) = solve_fvm_mode(
         ctx.mesh,
         ctx.xs_ce,
         TransportMode::TransportSp3,
@@ -2444,6 +2653,10 @@ fn diag_d2_solver_matrix(ctx: &DiagCtx<'_>, rep: &mut String) -> Result<(), Stri
         true,
     )?;
     let xs_ce_h1 = substitute_ce_xs(&xs_bundle_h1, &regs_h1, ctx.ce, XsClasses::ALL, None)?;
+    let xs_ce_h1 = match ctx.sig_t1 {
+        Some(t1) => apply_sig_t1_ce(&xs_ce_h1, &regs_h1, ctx.ce, t1, ctx.opts.sig_t1),
+        None => xs_ce_h1,
+    };
     let (run_nem_sp3_h1, _) = solve_nem_mode(
         &mesh_h1,
         &xs_ce_h1,
@@ -2474,7 +2687,7 @@ fn diag_d2_solver_matrix(ctx: &DiagCtx<'_>, rep: &mut String) -> Result<(), Stri
         run_nem_p1_h1.secs,
     );
 
-    let (k_fvm_sp3_h1, _, s_fvm_sp3_h1) = solve_fvm_mode(
+    let (k_fvm_sp3_h1, _, s_fvm_sp3_h1, _) = solve_fvm_mode(
         &mesh_h1,
         &xs_ce_h1,
         TransportMode::TransportSp3,
@@ -2489,7 +2702,7 @@ fn diag_d2_solver_matrix(ctx: &DiagCtx<'_>, rep: &mut String) -> Result<(), Stri
         s_fvm_sp3_h1,
     );
 
-    let (k_fvm_p1_h1, _, s_fvm_p1_h1) = solve_fvm_mode(
+    let (k_fvm_p1_h1, _, s_fvm_p1_h1, _) = solve_fvm_mode(
         &mesh_h1,
         &xs_ce_h1,
         TransportMode::DiffusionP1,
@@ -2648,15 +2861,20 @@ fn write_d3_flux_ratios(
         rep,
         "\n--- D3: Normalized Scalar Flux Ratio Phi_Atome(g) / Phi_OpenMC(g) ---"
     );
-    let _ = writeln!(rep, "   g |   ic_mox  | rad_blnk  | scp_foll  | dimep_dil");
+    let _ = writeln!(
+        rep,
+        "   g |   ic_mox  |   oc_mox  |  ax_blnk  | rad_blnk  | scp_foll  | dimep_dil"
+    );
     let spec_regs = [
         ctx.lut.ic_mox,
+        ctx.lut.oc_mox,
+        ctx.lut.ax_blanket,
         ctx.lut.rad_blanket,
         ctx.lut.scp_foll,
         ctx.lut.dimep_dil,
     ];
     for g in 0..ng.min(29) {
-        let mut vals = [f64::NAN; 4];
+        let mut vals = [f64::NAN; 6];
         for (idx, &r) in spec_regs.iter().enumerate() {
             if let (Some(rx), Some(fg)) = (ctx.ce.get(&r), at_flux_g.get(&r)) {
                 let fo = rx.flux[g] / tot_p_omc;
@@ -2668,8 +2886,8 @@ fn write_d3_flux_ratios(
         }
         let _ = writeln!(
             rep,
-            "  {g:2} | {:9.5} | {:9.5} | {:9.5} | {:9.5}",
-            vals[0], vals[1], vals[2], vals[3]
+            "  {g:2} | {:9.5} | {:9.5} | {:9.5} | {:9.5} | {:9.5} | {:9.5}",
+            vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]
         );
     }
 }
@@ -2768,6 +2986,10 @@ fn diag_d4_ic_mox_spectrum(ctx: &DiagCtx<'_>, rep: &mut String) -> Result<(), St
         true,
     )?;
     let xs_ce_h1 = substitute_ce_xs(&xs_bundle_h1, &regs_h1, ctx.ce, XsClasses::ALL, None)?;
+    let xs_ce_h1 = match ctx.sig_t1 {
+        Some(t1) => apply_sig_t1_ce(&xs_ce_h1, &regs_h1, ctx.ce, t1, ctx.opts.sig_t1),
+        None => xs_ce_h1,
+    };
 
     let r_ic = ctx.lut.ic_mox;
     let mut xs_cur = xs_ce_h1.clone();
@@ -3014,7 +3236,7 @@ fn ce_state_data(
     )?;
     let t1 = match opts.sig_t1 {
         SigT1Mode::Flux => None,
-        SigT1Mode::Current | SigT1Mode::CurrentL1 => {
+        SigT1Mode::Current | SigT1Mode::CurrentL1 | SigT1Mode::CurrentS1 => {
             Some(current_weighted_sig_t1(&load(ACC_TALLY_CURRENT)?, ng, lut)?)
         }
     };
@@ -3047,9 +3269,131 @@ fn substitute_ce_state(
                 .filter(|(r, _)| only.is_none_or(|o| o.contains(r)))
                 .map(|(r, v)| (*r, v.clone()))
                 .collect();
-            apply_sig_t1_ce(&xs_ce, regs, ce, &sub, opts.sig_t1 == SigT1Mode::CurrentL1)
+            apply_sig_t1_ce(&xs_ce, regs, ce, &sub, opts.sig_t1)
         }
     })
+}
+
+/// `--swap-regions`: one NEM solve per `--swap-modes` entry with CE data in the named regions only
+/// (all classes, or the transport terms in all / resolved / unresolved groups), printing the k
+/// change from the bundle run `run_b` and the remaining gap to the reference `k_ref`.
+///
+/// # Errors
+/// Returns `Err` on an unknown region name, on a `transport-(un)resolved` mode without
+/// `--sig-t1 current`, or if a substitution or solve fails.
+fn run_region_swaps(
+    opts: &AccuracyPassOpts,
+    preset: SpxCorePreset,
+    lut: SpxRegionIndices,
+    (mesh, n_hex, regs): (&HexZMesh, usize, &[usize]),
+    (xs_bundle, ce, t1): (
+        &MacroXsField,
+        &BTreeMap<usize, RegionCeXs>,
+        Option<&BTreeMap<usize, RegionSigT1>>,
+    ),
+    (run_b, k_ref): (&NemRun, f64),
+) -> Result<(), String> {
+    let idx = opts
+        .swap_regions
+        .iter()
+        .map(|n| lut_index_by_name(lut, n).ok_or_else(|| format!("unknown region '{n}'")))
+        .collect::<Result<Vec<usize>, String>>()?;
+    // `transport-axial`: the same reference with `Sigma_t1` from the axial current alone.
+    let t1_axial: Option<BTreeMap<usize, RegionSigT1>> = t1.map(|m| {
+        m.iter()
+            .map(|(r, v)| {
+                let axial = RegionSigT1 {
+                    sig_t1: v.sig_t1_axial.clone(),
+                    ..v.clone()
+                };
+                (*r, axial)
+            })
+            .collect()
+    });
+    for &mode in &opts.swap_modes {
+        let classes = if mode == SwapMode::All {
+            XsClasses::ALL
+        } else {
+            XsClasses {
+                transport: true,
+                ..XsClasses::NONE
+            }
+        };
+        let t1_used = if mode == SwapMode::TransportAxial {
+            Some(
+                t1_axial
+                    .as_ref()
+                    .ok_or("--swap-modes transport-axial needs --sig-t1 current")?,
+            )
+        } else {
+            t1
+        };
+        let mut xs_s =
+            substitute_ce_state(opts, xs_bundle, regs, (ce, t1_used), classes, Some(&idx))?;
+        // The axial swap keeps the bundle where the full reference is unresolved, as
+        // `transport-resolved` does, so the two differ only by the radial current.
+        let keep_resolved = match mode {
+            SwapMode::TransportResolved | SwapMode::TransportAxial => Some(true),
+            SwapMode::TransportUnresolved => Some(false),
+            SwapMode::All | SwapMode::Transport => None,
+        };
+        if let Some(keep_resolved) = keep_resolved {
+            let t1 =
+                t1.ok_or("--swap-modes transport-(un)resolved|axial needs --sig-t1 current")?;
+            restore_bundle_transport(&mut xs_s, xs_bundle, regs, &idx, (ce, t1), keep_resolved);
+        }
+        let run = solve_nem(
+            mesh,
+            &xs_s,
+            opts.tol,
+            n_hex,
+            Some((&run_b.flux, run_b.keff)),
+        )?;
+        println!(
+            "  [swap {} {}] {}: k = {:.6} -> {:.6} (drho {:+.1} pcm; Atome - OpenMC {:+.1} pcm)",
+            preset.as_str(),
+            mode.as_str(),
+            opts.swap_regions.join("+"),
+            run_b.keff,
+            run.keff,
+            drho_pcm(run_b.keff, run.keff),
+            drho_pcm(k_ref, run.keff)
+        );
+    }
+    Ok(())
+}
+
+/// Puts the bundle's transport terms (`Sigma_tr`, `Sigma_t2`, `D0`, `D2`) back into `xs` in the
+/// cells of the `only` regions, in the groups whose current-weighted `Sigma_t1` is resolved
+/// (`keep_resolved = false`) or not resolved (`keep_resolved = true`): the CE transport data
+/// then stays only where the reference is (resp. is not) current-weighted.
+fn restore_bundle_transport(
+    xs: &mut MacroXsField,
+    bundle: &MacroXsField,
+    regs: &[usize],
+    only: &[usize],
+    (ce, t1): (&BTreeMap<usize, RegionCeXs>, &BTreeMap<usize, RegionSigT1>),
+    keep_resolved: bool,
+) {
+    let ng = xs.n_groups;
+    for (c, r) in regs.iter().enumerate() {
+        if !only.contains(r) {
+            continue;
+        }
+        for g in 0..ng {
+            let resolved = t1
+                .get(r)
+                .and_then(|t| t.usable(g))
+                .is_some_and(|_| ce.get(r).is_some_and(|rx| ce_group_ok(rx, g)));
+            if resolved != keep_resolved {
+                let i = c * ng + g;
+                xs.sig_tr[i] = bundle.sig_tr[i];
+                xs.sig_t2[i] = bundle.sig_t2[i];
+                xs.d0[i] = bundle.d0[i];
+                xs.d2[i] = bundle.d2[i];
+            }
+        }
+    }
 }
 
 /// `xs` with every region's data replaced by the CE-condensed cross sections of the newest
@@ -3710,7 +4054,7 @@ fn write_outputs(
     Ok(())
 }
 
-const ACCURACY_USAGE: &str = "usage: atome-cli accuracy-pass <out_dir> --openmc-dir <dir> [--presets cmp,c1d,nominal|all] [--bundle <dir>] [--t-fuel <K>] [--t-na <K>] [--subdivision hex1|tri1|tri2 (default tri2)] [--nz N] [--tol precision|basic] [--no-attribution] [--solver-diag] [--ce-only] [--solver nem|sn] [--sn-quad s4|s6|s8|cl2x12|cl3x12|cl4x12] [--sn-scatter p0|p1|p3] [--legendre-fixup] [--aniso-part all|diag|offdiag] [--sig-t1 flux|current|current-l1] [--effects] [--swap-regions r1,r2]";
+const ACCURACY_USAGE: &str = "usage: atome-cli accuracy-pass <out_dir> --openmc-dir <dir> [--presets cmp,c1d,nominal|all] [--bundle <dir>] [--t-fuel <K>] [--t-na <K>] [--subdivision hex1|tri1|tri2 (default tri2)] [--nz N] [--tol precision|basic] [--no-attribution] [--solver-diag] [--ce-only] [--solver nem|sn] [--sn-quad s4|s6|s8|cl2x12|cl3x12|cl4x12] [--sn-scatter p0|p1|p3] [--legendre-fixup] [--aniso-part all|diag|offdiag] [--sig-t1 flux|current|current-l1] [--effects] [--swap-regions r1,r2] [--swap-modes all|transport|transport-resolved|transport-unresolved|transport-axial,...]";
 
 #[allow(
     clippy::too_many_lines,
@@ -3795,14 +4139,21 @@ fn parse_accuracy_args(args: &[String]) -> Result<(PathBuf, AccuracyPassOpts), S
                     .filter(|r| !r.is_empty())
                     .collect();
             }
+            "--swap-modes" => {
+                o.swap_modes = val(i, "--swap-modes")?
+                    .split(',')
+                    .map(|m| SwapMode::parse(m.trim()))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             "--sig-t1" => {
                 o.sig_t1 = match val(i, "--sig-t1")?.as_str() {
                     "flux" => SigT1Mode::Flux,
                     "current" => SigT1Mode::Current,
                     "current-l1" => SigT1Mode::CurrentL1,
+                    "current-s1" => SigT1Mode::CurrentS1,
                     other => {
                         return Err(format!(
-                            "unknown --sig-t1 '{other}' (flux | current | current-l1)"
+                            "unknown --sig-t1 '{other}' (flux | current | current-l1 | current-s1)"
                         ));
                     }
                 };
@@ -3823,8 +4174,9 @@ fn parse_accuracy_args(args: &[String]) -> Result<(PathBuf, AccuracyPassOpts), S
                 o.solver_kind = match val(i, "--solver")?.as_str() {
                     "nem" => AccuracySolverKind::Nem,
                     "sn" => AccuracySolverKind::Sn,
+                    "fvm" => AccuracySolverKind::Fvm,
                     other => {
-                        return Err(format!("unknown --solver '{other}' (nem | sn)"));
+                        return Err(format!("unknown --solver '{other}' (nem | sn | fvm)"));
                     }
                 };
             }
@@ -4010,6 +4362,11 @@ mod tests {
             assert!((ic.sig_t1[g] - t1).abs() < 1e-12, "g{g}: {}", ic.sig_t1[g]);
             assert!((ic.coherence[g] - 1.0).abs() < 1e-12);
             assert!((ic.usable(g).unwrap() - t1 / ic.sig_t0[g]).abs() < 1e-12);
+            // Axial = Y10 (bin 2) alone, radial = bins 1 and 3; both carry t1 here. Radial share
+            // of sum s J: (2 + 3 + 0.5) / (2 + 1 + 0.5 + 3 + 1.5).
+            assert!((ic.sig_t1_axial[g] - t1).abs() < 1e-12);
+            assert!((ic.sig_t1_radial[g] - t1).abs() < 1e-12);
+            assert!((ic.radial_share[g] - 5.5 / 8.0).abs() < 1e-12);
         }
         // Y00: flux 10 per mesh bin, total 10 * Sigma_t0 -> ratio Sigma_t0.
         assert!((ic.sig_t0[0] - 1.0).abs() < 1e-12 && (ic.sig_t0[1] - 0.7).abs() < 1e-12);
@@ -4383,6 +4740,120 @@ mod tests {
         assert_eq!(o.subdivision, HexSubdivision::Hex1);
         assert_eq!(o.presets, vec![SpxCorePreset::Cmp]);
         assert!(!o.attribution);
+    }
+
+    #[test]
+    fn current_s1_scales_ce_p1_scatter_and_preserves_sig_tr() {
+        let ng = 2;
+        let regs = vec![0_usize];
+        let mut xs = MacroXsField {
+            n_cells: 1,
+            n_groups: ng,
+            delayed_groups: 0,
+            sig_t: vec![2.0, 3.0],
+            sig_a: vec![0.2, 0.3],
+            nu_sig_f: vec![0.0, 0.0],
+            kappa_prompt_sig_f: vec![0.0, 0.0],
+            kappa_decay_sig_f: vec![0.0, 0.0],
+            chi: vec![0.0, 0.0],
+            chi_p: vec![0.0, 0.0],
+            chi_d: Vec::new(),
+            beta_i: Vec::new(),
+            sig_tr: vec![1.6, 2.5],
+            sig_t2: vec![2.0, 3.0],
+            d0: vec![1.0 / 4.8, 1.0 / 7.5],
+            d2: vec![9.0 / 70.0, 9.0 / 105.0],
+            inv_vel: vec![1.0e-7, 1.0e-7],
+            sig_s0_cells: vec![CsrMatrixF64 {
+                n_rows: 2,
+                n_cols: 2,
+                indptr: vec![0, 1, 3],
+                indices: vec![0, 0, 1],
+                values: vec![1.4, 0.4, 2.7],
+            }],
+        };
+        let s1 = vec![0.3, 0.0, 0.1, 0.5]; // dst-major: col 0 = [0.3, 0.1] (sum 0.4), col 1 = [0.0, 0.5]
+        let rx = RegionCeXs {
+            flux: vec![1.0, 1.0],
+            flux_rel_std: vec![0.001, 0.001],
+            sig_t: vec![2.0, 3.0],
+            sig_a: vec![0.2, 0.3],
+            sig_f: vec![0.0, 0.0],
+            nu_sig_f: vec![0.0, 0.0],
+            inv_vel: vec![1.0e-7, 1.0e-7],
+            chi: vec![0.0, 0.0],
+            s0: vec![1.4, 0.0, 0.4, 2.7],
+            s1: s1.clone(),
+            s2: vec![0.0; 4],
+            s3: vec![0.0; 4],
+            s1_out: vec![0.4, 0.5],
+            s2_diag: vec![0.0, 0.0],
+            s3_diag: vec![0.0, 0.0],
+            tot_flux: 2.0,
+            tot_abs: 0.5,
+            tot_nufiss: 0.0,
+            tot_net_mult: 0.0,
+        };
+        xs.sig_tr = vec![rx.sig_t[0] - rx.s1_out[0], rx.sig_t[1] - rx.s1_out[1]];
+        let mut ce = BTreeMap::new();
+        ce.insert(0_usize, rx);
+
+        let q = [0.9_f64, 0.8_f64];
+        let mut t1_map = BTreeMap::new();
+        t1_map.insert(
+            0_usize,
+            RegionSigT1 {
+                sig_t1: vec![2.0 * q[0], 3.0 * q[1]],
+                sig_t0: vec![2.0, 3.0],
+                coherence: vec![0.5, 0.5],
+                sig_t1_axial: vec![f64::NAN, f64::NAN],
+                sig_t1_radial: vec![f64::NAN, f64::NAN],
+                radial_share: vec![f64::NAN, f64::NAN],
+            },
+        );
+        let mut dummy_tbl = BTreeMap::new();
+        dummy_tbl.insert(0_usize, vec![vec![0.0; 4], vec![0.0; 4]]);
+        let bundle_aniso = SnAnisoScatter::from_region_tables(&regs, &dummy_tbl, ng, 1).unwrap();
+
+        let aniso_ce = build_ce_aniso_scatter(
+            &regs,
+            &xs,
+            &ce,
+            &bundle_aniso,
+            1,
+            false,
+            AnisoPart::All,
+            Some(&t1_map),
+            SigT1Mode::CurrentS1,
+        )
+        .unwrap();
+        let p1 = &aniso_ce.mats[0][1];
+        for dst in 0..ng {
+            for src in 0..ng {
+                let expected = q[src] * s1[dst * ng + src];
+                assert!(
+                    (p1[dst * ng + src] - expected).abs() < 1.0e-12,
+                    "p1[{dst},{src}] = {}, expected {expected}",
+                    p1[dst * ng + src]
+                );
+            }
+        }
+        let xs_sn = with_consistent_sig_tr(&xs, &aniso_ce, Some((regs.as_slice(), &t1_map)));
+        for (g, &qg) in q.iter().enumerate() {
+            let s1_out_scaled: f64 = (0..ng).map(|dst| p1[dst * ng + g]).sum();
+            let expected_tr = qg * (xs.sig_t[g] - ce[&0].s1_out[g]);
+            assert!(
+                (xs_sn.sig_tr[g] - expected_tr).abs() < 1.0e-12,
+                "sig_tr[{g}] = {}, expected {expected_tr}",
+                xs_sn.sig_tr[g]
+            );
+            let ext_corr = xs_sn.sig_t[g] - (xs_sn.sig_tr[g] + s1_out_scaled);
+            let expected_corr = xs_sn.sig_t[g] * (1.0 - qg);
+            assert!(
+                (ext_corr - expected_corr).abs() < 1.0e-12,
+                "ext_corr[{g}] = {ext_corr}, expected {expected_corr}"
+            );
+        }
     }
 
     #[test]

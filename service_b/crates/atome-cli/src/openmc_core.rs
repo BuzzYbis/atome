@@ -786,6 +786,11 @@ pub(crate) const ACC_MU_BINS: usize = 64;
 pub(crate) const ACC_CURRENT_MESH: (usize, usize, usize) = (16, 4, 10);
 /// Spherical-harmonics bins of [`ACC_TALLY_CURRENT`] (`order 1`: `Y00`, `Y1,-1`, `Y10`, `Y11`).
 pub(crate) const ACC_SH_BINS: usize = 4;
+/// The axial (`z`) current component among the [`ACC_TALLY_CURRENT`] `Y_lm` bins: `Y10`. Bins `1`
+/// and `3` are the two radial components. On the CMP reference the fuel's bin-2 current reverses
+/// sign at the core midplane (`-0.96` below, `+1.01` above, energy-integrated), while bins 1 and 3
+/// follow the azimuthal quadrant.
+pub(crate) const ACC_SH_AXIAL: usize = 2;
 /// Scores of [`ACC_TALLY_RATES`], in order.
 pub(crate) const ACC_RATE_SCORES: &str =
     "flux total absorption fission nu-fission inverse-velocity";

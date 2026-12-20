@@ -1,18 +1,22 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Centralized OxCaml error hierarchy: immediate kernel status enums, immutable_data
     domain variants carrying inline unboxed [float#] payloads, and cold boundary
     formatting. *)
 
 module F = Stdlib_upstream_compatible.Float_u
 
-(* - Layer 1: Hot-Kernel Status Enums --------------------------------------- *)
+(* - modules section - *)
 
 module Annulus_status = struct
+  (* types *)
   type t =
     | Ok
     | Invalid_radii
 end
 
 module Csr_status = struct
+  (* types *)
   type t =
     | Ok
     | Dimension_mismatch
@@ -25,15 +29,15 @@ module Csr_status = struct
     | Non_finite_value
 end
 
-(* - Layer 2: Units & ENDF Domains ------------------------------------------ *)
-
 module Nuclide_id = struct
+  (* types *)
   type t =
     | Z_out_of_bounds of int
     | A_out_of_bounds of int
     | Isomer_out_of_bounds of int
     | Lfp_zai_out_of_bounds of int
 
+  (* functions *)
   let pp fmt = function
     | Z_out_of_bounds z -> Format.fprintf fmt "Z=%d out of bounds [0, 118]" z
     | A_out_of_bounds a -> Format.fprintf fmt "A=%d out of bounds [0, 300]" a
@@ -46,6 +50,7 @@ module Nuclide_id = struct
 end
 
 module Endf_record = struct
+  (* types *)
   type t =
     | Invalid_float of
         { raw : string
@@ -88,11 +93,13 @@ module Endf_record = struct
 end
 
 module Mf1_mt458 = struct
+  (* types *)
   type t =
     | Truncated_section
     | Insufficient_list_entries of int
     | Endf_error of Endf_record.t
 
+  (* functions *)
   let pp fmt = function
     | Truncated_section -> Format.pp_print_string fmt "truncated MF=1/MT=458 section"
     | Insufficient_list_entries got ->
@@ -104,6 +111,7 @@ module Mf1_mt458 = struct
 end
 
 module Mf8_mt454_459 = struct
+  (* types *)
   type t =
     | Invalid_le_plus_1 of
         { le_plus_1 : int
@@ -128,6 +136,7 @@ module Mf8_mt454_459 = struct
         }
     | Endf_error of Endf_record.t
 
+  (* functions *)
   let pp fmt = function
     | Invalid_le_plus_1 { le_plus_1; mt } ->
       Format.fprintf fmt "invalid LE+1=%d in MF=8/MT=%d" le_plus_1 mt
@@ -158,6 +167,7 @@ module Mf8_mt454_459 = struct
 end
 
 module Mf8_mt457 = struct
+  (* types *)
   type rtyp_error =
     | Non_positive_rtyp of float#
     | Out_of_range_rfs of int
@@ -219,6 +229,7 @@ module Mf8_mt457 = struct
 
   let rtyp_to_string err = Format.asprintf "%a" pp_rtyp err
 
+  (* functions *)
   let pp fmt = function
     | Endf_error e -> Endf_record.pp fmt e
     | Invalid_ndk { ndk; zai } ->
@@ -238,6 +249,7 @@ module Mf8_mt457 = struct
 end
 
 module Errorr = struct
+  (* types *)
   type section =
     { mat : int
     ; mf : int
@@ -339,6 +351,7 @@ module Errorr = struct
 
   let pp_section fmt s = Format.fprintf fmt "MAT %d MF%d/MT%d" s.mat s.mf s.mt
 
+  (* functions *)
   let pp fmt = function
     | Endf_error e -> Endf_record.pp fmt e
     | List_runs_into_next_section { section; npl; next } ->
@@ -485,6 +498,7 @@ module Errorr = struct
 end
 
 module Gendf = struct
+  (* types *)
   type t =
     | Endf_error of Endf_record.t
     | Invalid_nz of
@@ -565,6 +579,7 @@ module Gendf = struct
         ; g : int
         }
 
+  (* functions *)
   let pp fmt = function
     | Endf_error e -> Endf_record.pp fmt e
     | Invalid_nz { nz; mat } ->
@@ -660,9 +675,8 @@ module Gendf = struct
   let to_string err = Format.asprintf "%a" pp err
 end
 
-(* - Layer 2: Bundle, Physics, & I/O Domains -------------------------------- *)
-
 module Escape_xs = struct
+  (* types *)
   type t =
     | Invalid_annular_radii of
         { r_in_cm : float#
@@ -691,6 +705,7 @@ module Escape_xs = struct
         ; group : int
         }
 
+  (* functions *)
   let pp fmt = function
     | Invalid_annular_radii { r_in_cm; r_fo_cm } ->
       Format.fprintf
@@ -732,6 +747,7 @@ module Escape_xs = struct
 end
 
 module Validate = struct
+  (* types *)
   type csr_context =
     | Scatter_csr of
         { zai : int
@@ -946,6 +962,7 @@ module Validate = struct
 
   let csr_to_string err = Format.asprintf "%a" pp_csr err
 
+  (* functions *)
   let pp fmt = function
     | Empty_energy_bounds ->
       Format.pp_print_string fmt "energy_bounds_ev must have at least 2 bounds (G >= 1)"
@@ -1186,11 +1203,13 @@ module Validate = struct
 end
 
 module Writer = struct
+  (* types *)
   type t =
     | Validation of Validate.t
     | Manifest_too_large of int
     | Io_error of string
 
+  (* functions *)
   let pp fmt = function
     | Validation e -> Validate.pp fmt e
     | Manifest_too_large bytes ->
@@ -1202,6 +1221,7 @@ module Writer = struct
 end
 
 module Reader = struct
+  (* types *)
   type t =
     | Manifest_error of
         { path : string
@@ -1219,6 +1239,7 @@ module Reader = struct
         }
     | Hdf5_error of string
 
+  (* functions *)
   let pp fmt = function
     | Manifest_error { path; detail } ->
       Format.fprintf fmt "bundle manifest %s: %s" path detail
@@ -1234,6 +1255,7 @@ module Reader = struct
 end
 
 module Collapse = struct
+  (* types *)
   type t =
     | Missing_required_reaction of string
     | Vanishing_scalar_flux
@@ -1272,8 +1294,10 @@ module Collapse = struct
         { branch : string
         ; region : string
         }
+    | Core_spectrum of string
     | Validation of Validate.t
 
+  (* functions *)
   let pp fmt = function
     | Missing_required_reaction fn_name ->
       Format.fprintf
@@ -1332,6 +1356,7 @@ module Collapse = struct
         "state branch %s: region %s is not in the collapsed bundle"
         branch
         region
+    | Core_spectrum msg -> Format.fprintf fmt "core-map spectrum: %s" msg
     | Unaligned_target_bound tgt ->
       Format.fprintf
         fmt
@@ -1356,6 +1381,7 @@ module Collapse = struct
 end
 
 module Covariance = struct
+  (* types *)
   type t =
     | Ngn_mismatch of
         { path : string
@@ -1409,6 +1435,7 @@ module Covariance = struct
         ; mat : int
         }
 
+  (* functions *)
   let pp fmt = function
     | Ngn_mismatch { path; zai; got; expected } ->
       Format.fprintf
@@ -1480,6 +1507,7 @@ module Covariance = struct
 end
 
 module Sph = struct
+  (* types *)
   type t =
     | Json_missing_regions
     | Json_parse_error of
@@ -1567,6 +1595,7 @@ module Sph = struct
     | Pin_rates_non_positive of int
     | Pin_mean_non_positive
 
+  (* functions *)
   let pp fmt = function
     | Json_missing_regions ->
       Format.pp_print_string fmt "SPH JSON must contain object field 'regions'"
@@ -1707,6 +1736,7 @@ module Sph = struct
 end
 
 module External_decks = struct
+  (* types *)
   type t =
     | Empty_mfcovs
     | Unsupported_mfcovs of int list
@@ -1714,6 +1744,7 @@ module External_decks = struct
     | Missing_groupr_temperature
     | Io_error of string
 
+  (* functions *)
   let pp fmt = function
     | Empty_mfcovs ->
       Format.pp_print_string
@@ -1734,6 +1765,7 @@ module External_decks = struct
 end
 
 module Pipeline = struct
+  (* types *)
   type t =
     | Internal_outcome_mismatch
     | No_gendf_nuclides
@@ -1785,6 +1817,7 @@ module Pipeline = struct
         }
     | Build_io_error of string
 
+  (* functions *)
   let pp fmt = function
     | Internal_outcome_mismatch ->
       Format.pp_print_string fmt "internal: ingestion outcome mismatch"
@@ -1842,9 +1875,8 @@ module Pipeline = struct
   let to_string err = Format.asprintf "%a" pp err
 end
 
-(* - Layer 3: Application Boundary Sum Type --------------------------------- *)
-
 module App = struct
+  (* types *)
   type t =
     | Nuclide of Nuclide_id.t
     | Endf of Endf_record.t

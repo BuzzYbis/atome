@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Unit tests bounded to [Atome_bundle.Collapse] and ECCO-33 self-shielding physics:
     - structural steel temperature monotonic self-shielding ([Fe-56], [Cr-52], [Ni-58])
     - 0D critical-buckling slowing-down solver + condensation
@@ -6,6 +8,10 @@
 
 open Atome_units
 open Atome_bundle
+
+(* -------------------------------------------------------------------------- *)
+(* - tests section - *)
+(* -------------------------------------------------------------------------- *)
 
 (** Verifies ECCO-33 structural steel capture f-factors increase monotonically with T. *)
 let test_ecco33_steel_self_shielding () =
@@ -618,8 +624,283 @@ let test_multiregion_collapse_and_region_nuclides_roundtrip () =
     Test_support.cleanup_bundle_dir tmp_dir
 ;;
 
+(* First-flight colorset channel current: escape geometry of the 17.90 cm hexagonal prism
+   (transparent limit pi/2 <s>, Cauchy opaque limit 1 / (sigma l), monotone) and the
+   limits of [colorset_channel_current]: B1 current when the neighbours are the channel
+   itself, no in-streaming without neighbours, channel term only for an opaque channel. *)
+let test_colorset_channel_current () =
+  let pitch = 17.90 in
+  let esc = Collapse.hex_prism_escape ~pitch_cm:pitch in
+  let p0, q0 = Collapse.prism_escape_terms esc 1e-4 in
+  Alcotest.(check bool) "transparent: P ~ 1" true (p0 > 0.998 && p0 <= 1.0);
+  (* pi/2 <s_perp>; <s_perp> = 7.957 cm for the hexagon (sampled independently). *)
+  Alcotest.(check bool)
+    (Printf.sprintf
+       "transparent: (1-P)/sigma = %.3f cm ~ 12.46 (rational: %.2f)"
+       q0
+       pitch)
+    true
+    (Float.abs (q0 -. 12.46) < 0.1);
+  let p3, _ = Collapse.prism_escape_terms esc 3.0 in
+  Alcotest.(check bool)
+    (Printf.sprintf "opaque: P sigma l = %.3f ~ 1 (Cauchy)" (p3 *. 3.0 *. pitch))
+    true
+    (Float.abs ((p3 *. 3.0 *. pitch) -. 1.0) < 0.06);
+  let p_w, q_w = Collapse.prism_escape_terms esc 0.03 in
+  Alcotest.(check (float 2e-3)) "P(0.03/cm)" 0.73017 p_w;
+  Alcotest.(check (float 2e-2)) "(1-P)/sigma at 0.03/cm" 8.994 q_w;
+  let sigmas = [| 1e-3; 0.01; 0.03; 0.1; 0.3; 1.0; 3.0; 10.0 |] in
+  let terms = Array.map (Collapse.prism_escape_terms esc) sigmas in
+  for k = 1 to Array.length sigmas - 1 do
+    let p_a, q_a = terms.(k - 1) in
+    let p_b, q_b = terms.(k) in
+    Alcotest.(check bool)
+      (Printf.sprintf "P and (1-P)/sigma decrease (sigma %g)" sigmas.(k))
+      true
+      (p_b < p_a && q_b < q_a)
+  done;
+  let mac_tr = [| 0.02; 0.05; 0.3; 2.0; 8.0 |] in
+  let phi = [| 1.0; 0.8; 1.3; 0.2; 0.05 |] in
+  let b1 = Array.mapi (fun g f -> f /. (3.0 *. mac_tr.(g))) phi in
+  let self =
+    Collapse.colorset_channel_current esc ~mac_tr ~phi ~neighbours:[ 2.0, phi, mac_tr ]
+  in
+  Array.iteri
+    (fun g j ->
+      Alcotest.(check (float (1e-12 *. b1.(g))))
+        (Printf.sprintf "neighbours = channel: B1 current (g%d)" g)
+        b1.(g)
+        j)
+    self;
+  let alone = Collapse.colorset_channel_current esc ~mac_tr ~phi ~neighbours:[] in
+  Array.iteri
+    (fun g j ->
+      let _, q = Collapse.prism_escape_terms esc mac_tr.(g) in
+      Alcotest.(check (float 1e-15)) "no neighbours: channel term" (q *. phi.(g) /. 3.0) j)
+    alone;
+  let fuel_tr = Array.make 5 0.25 in
+  let with_fuel =
+    Collapse.colorset_channel_current esc ~mac_tr ~phi ~neighbours:[ 1.0, phi, fuel_tr ]
+  in
+  Alcotest.(check bool)
+    "transparent group gains the in-streaming"
+    true
+    (with_fuel.(0) > alone.(0) *. 1.05);
+  let p8, _ = Collapse.prism_escape_terms esc mac_tr.(4) in
+  Alcotest.(check (float (1e-12 *. with_fuel.(4))))
+    "opaque group: channel term plus the P-attenuated neighbour current"
+    (alone.(4) +. (p8 *. phi.(4) /. (3.0 *. fuel_tr.(4))))
+    with_fuel.(4)
+;;
+
+(* Bare slab of height [h_cm] (one column of [nz] layers, so wide that radial leakage
+   vanishes), regions all [0]: the fine-group whole-core model's test geometry. *)
+let slab_layout ~h_cm ~nz : Core_spectrum.layout =
+  { pitch_cm = 1e5
+  ; cols = [| { Core_spectrum.q = 0; r = 0; zone = Core_spectrum.Reflector } |]
+  ; z_edges_cm = Array.init (nz + 1) (fun i -> h_cm *. Float.of_int i /. Float.of_int nz)
+  ; node_region = Array.make nz 0
+  }
+;;
+
+(** [Core_spectrum.solve] on bare slabs against the analytic diffusion eigenvalue with
+    the Marshak extrapolation distance [2 D] ([J = phi / 2] on the vacuum faces): one
+    group, then two groups with downscatter (equal [D], so both groups share the
+    fundamental shape and the region flux ratio is analytic). The slab current is purely
+    axial. *)
+let test_core_spectrum_bare_slab () =
+  let h = 100.0 in
+  let d = 1.0 in
+  let b2 = (Float.pi /. (h +. (4.0 *. d))) ** 2.0 in
+  let layout = slab_layout ~h_cm:h ~nz:400 in
+  let one : Core_spectrum.region_data =
+    { sig_rem = [| 0.02 |]
+    ; diff = [| d |]
+    ; nu_sig_f = [| 0.025 |]
+    ; chi = [| 1.0 |]
+    ; scat_indptr = [| 0; 0 |]
+    ; scat_src = [||]
+    ; scat_val = [||]
+    }
+  in
+  (match Core_spectrum.solve ~tol:1e-9 ~max_outer:400 layout [| one |] ~init:[| [| 1.0 |] |] with
+   | Error e -> Alcotest.fail e
+   | Ok sol ->
+     let k_an = 0.025 /. (0.02 +. (d *. b2)) in
+     Alcotest.(check (float (2e-4 *. k_an))) "one-group bare slab k" k_an sol.k_eff;
+     Alcotest.(check (float 1e-12)) "no radial current" 0.0 sol.region_current_radial.(0).(0);
+     Alcotest.(check bool) "axial current positive" true (sol.region_current_axial.(0).(0) > 0.0));
+  let s12 = 0.02 in
+  let two : Core_spectrum.region_data =
+    { sig_rem = [| 0.01 +. s12; 0.05 |]
+    ; diff = [| d; d |]
+    ; nu_sig_f = [| 0.005; 0.08 |]
+    ; chi = [| 1.0; 0.0 |]
+    ; scat_indptr = [| 0; 0; 1 |]
+    ; scat_src = [| 0 |]
+    ; scat_val = [| s12 |]
+    }
+  in
+  match
+    Core_spectrum.solve ~tol:1e-9 ~max_outer:400 layout [| two |] ~init:[| [| 1.0; 0.3 |] |]
+  with
+  | Error e -> Alcotest.fail e
+  | Ok sol ->
+    let a2 = 0.05 +. (d *. b2) in
+    let k_an = ((0.005 *. a2) +. (0.08 *. s12)) /. ((0.01 +. s12 +. (d *. b2)) *. a2) in
+    Alcotest.(check (float (3e-4 *. k_an))) "two-group bare slab k" k_an sol.k_eff;
+    let ratio = sol.region_flux.(0).(1) /. sol.region_flux.(0).(0) in
+    Alcotest.(check (float (1e-3 *. (s12 /. a2)))) "phi2 / phi1" (s12 /. a2) ratio
+;;
+
+(** [Core_spectrum.spx_layout]: axial layers and region of a rod, a fuel and a diluent
+    column (rods withdrawn: follower in and below the active core, absorber above); a
+    region the bundle lacks is an error. *)
+let test_core_spectrum_layout () =
+  let names =
+    [| "na_plenum"; "ax_blanket"; "ic_mox"; "scp_foll"; "scp_abs"; "dimep_dil" |]
+  in
+  let region name =
+    let rec find i =
+      if i >= Array.length names then None else if names.(i) = name then Some i else find (i + 1)
+    in
+    find 0
+  in
+  let cols : Core_spectrum.assembly array =
+    [| { q = 0; r = 0; zone = Control_rod }
+     ; { q = 1; r = 0; zone = Inner_core }
+     ; { q = 0; r = 1; zone = Diluent }
+    |]
+  in
+  match Core_spectrum.spx_layout ~n_active:2 ~pitch_cm:17.9 ~region cols with
+  | Error e -> Alcotest.fail e
+  | Ok l ->
+    Alcotest.(check (array (float 1e-12)))
+      "layer edges"
+      [| 0.0; 20.0; 50.0; 100.0; 150.0; 180.0; 200.0 |]
+      l.z_edges_cm;
+    let column c = Array.init 6 (fun iz -> names.(l.node_region.((iz * 3) + c))) in
+    Alcotest.(check (array string))
+      "rod column"
+      [| "scp_foll"; "scp_foll"; "scp_foll"; "scp_foll"; "scp_abs"; "scp_abs" |]
+      (column 0);
+    Alcotest.(check (array string))
+      "fuel column"
+      [| "na_plenum"; "ax_blanket"; "ic_mox"; "ic_mox"; "ax_blanket"; "na_plenum" |]
+      (column 1);
+    Alcotest.(check (array string)) "diluent column" (Array.make 6 "dimep_dil") (column 2);
+    Alcotest.(check bool)
+      "missing region is an error"
+      true
+      (Result.is_error
+         (Core_spectrum.spx_layout
+            ~pitch_cm:17.9
+            ~region
+            [| { q = 0; r = 0; zone = Reflector } |]))
+;;
+
+(** Checks [Core_spectrum] symmetry across unequal axial layers, warm-start convergence
+    from [~init_phi], and 60-degree hex rotation invariance of radial currents. *)
+let test_core_spectrum_symmetry_warm_rotation () =
+  let fuel : Core_spectrum.region_data =
+    { sig_rem = [| 0.03 |]
+    ; diff = [| 1.2 |]
+    ; nu_sig_f = [| 0.04 |]
+    ; chi = [| 1.0 |]
+    ; scat_indptr = [| 0; 0 |]
+    ; scat_src = [||]
+    ; scat_val = [||]
+    }
+  in
+  let refl : Core_spectrum.region_data =
+    { sig_rem = [| 0.02 |]
+    ; diff = [| 2.4 |]
+    ; nu_sig_f = [| 0.0 |]
+    ; chi = [| 0.0 |]
+    ; scat_indptr = [| 0; 0 |]
+    ; scat_src = [||]
+    ; scat_val = [||]
+    }
+  in
+  (* 1. Unequal axial layer heights: flipping top/bottom must keep k_eff identical. *)
+  let l1 : Core_spectrum.layout =
+    { pitch_cm = 17.9
+    ; cols = [| { q = 0; r = 0; zone = Inner_core } |]
+    ; z_edges_cm = [| 0.0; 20.0; 50.0; 75.0 |]
+    ; node_region = [| 1; 0; 0 |]
+    }
+  in
+  let l2 : Core_spectrum.layout =
+    { pitch_cm = 17.9
+    ; cols = [| { q = 0; r = 0; zone = Inner_core } |]
+    ; z_edges_cm = [| 0.0; 25.0; 55.0; 75.0 |]
+    ; node_region = [| 0; 0; 1 |]
+    }
+  in
+  let regs = [| fuel; refl |] in
+  let init = [| [| 1.0 |]; [| 0.5 |] |] in
+  (match
+     Core_spectrum.solve ~tol:1e-10 ~max_outer:200 l1 regs ~init,
+     Core_spectrum.solve ~tol:1e-10 ~max_outer:200 l2 regs ~init
+   with
+   | Ok s1, Ok s2 ->
+     Alcotest.(check (float 1e-9)) "axial flip invariance k_eff" s1.k_eff s2.k_eff;
+     Alcotest.(check (float 1e-9))
+       "axial flip flux"
+       s1.region_flux.(0).(0)
+       s2.region_flux.(0).(0);
+     (* 2. Warm start from converged node_phi finishes in 1 outer. *)
+     (match
+        Core_spectrum.solve
+          ~tol:1e-10
+          ~max_outer:200
+          ~init_phi:s1.node_phi
+          l1
+          regs
+          ~init
+      with
+      | Error e -> Alcotest.fail e
+      | Ok sw ->
+        Alcotest.(check (float 1e-9)) "warm-start k_eff" s1.k_eff sw.k_eff;
+        Alcotest.(check bool)
+          "warm start takes fewer outers"
+          true
+          (sw.outers <= s1.outers && sw.outers <= 2))
+   | Error e, _ | _, Error e -> Alcotest.fail e);
+  (* 3. Hex 60-degree rotation invariance of radial current. *)
+  let solve_dir q r =
+    let l : Core_spectrum.layout =
+      { pitch_cm = 17.9
+      ; cols =
+          [| { q = 0; r = 0; zone = Inner_core }
+           ; { q; r; zone = Reflector }
+          |]
+      ; z_edges_cm = [| 0.0; 50.0 |]
+      ; node_region = [| 0; 1 |]
+      }
+    in
+    match Core_spectrum.solve ~tol:1e-10 ~max_outer:200 l regs ~init with
+    | Error e -> Alcotest.fail e
+    | Ok s -> s.region_current_radial.(0).(0), s.region_current_radial.(1).(0)
+  in
+  let r0_f, r0_r = solve_dir 1 0 in
+  let r1_f, r1_r = solve_dir 0 1 in
+  let r2_f, r2_r = solve_dir (-1) 1 in
+  Alcotest.(check (float 1e-11)) "radial J rotation 60 fuel" r0_f r1_f;
+  Alcotest.(check (float 1e-11)) "radial J rotation 120 fuel" r0_f r2_f;
+  Alcotest.(check (float 1e-11)) "radial J rotation 60 refl" r0_r r1_r;
+  Alcotest.(check (float 1e-11)) "radial J rotation 120 refl" r0_r r2_r
+;;
+
 let suite =
-  [ Alcotest.test_case
+  [ Alcotest.test_case "colorset_channel_current" `Quick test_colorset_channel_current
+  ; Alcotest.test_case "core_spectrum_bare_slab" `Quick test_core_spectrum_bare_slab
+  ; Alcotest.test_case "core_spectrum_layout" `Quick test_core_spectrum_layout
+  ; Alcotest.test_case
+      "core_spectrum_symmetry_warm_rotation"
+      `Quick
+      test_core_spectrum_symmetry_warm_rotation
+  ; Alcotest.test_case
       "ecco33_steel_self_shielding"
       `Quick
       test_ecco33_steel_self_shielding

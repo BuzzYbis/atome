@@ -1,10 +1,12 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** Deterministic data-parallel map across OCaml 5 domains, statically checked by OxCaml
     modes: [f] must be [portable] (capturing no shared mutable state), inputs live in an
     immutable [iarray], and results are always returned in input order.
 
     The calling domain executes [main] first and participates in finishing items. *)
+
+(* - functions section - *)
 
 (** Spawned workers plus the caller: [Domain.recommended_domain_count ()]. *)
 val default_domains : unit -> int

@@ -1,15 +1,9 @@
+(* SPDX-License-Identifier: MIT *)
+
 open Atome_units
 module E = Atome_error.Mf1_mt458
 
-(* - Cold Error Builders ---------------------------------------------------- *)
-
-let[@cold] err_insufficient_list_entries got : ('a, E.t) result =
-  Error (E.Insufficient_list_entries got)
-;;
-
-let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
-
-(* - Types ------------------------------------------------------------------ *)
+(* - types section - *)
 
 type fission_energy =
   { zai : Nuclide_id.t
@@ -26,6 +20,14 @@ type fission_energy =
   ; kappa_prompt : Units.ev Units.qty
   ; kappa_decay : Units.ev Units.qty
   }
+
+(* - internal helpers section - *)
+
+let[@cold] err_insufficient_list_entries got : ('a, E.t) result =
+  Error (E.Insufficient_list_entries got)
+;;
+
+let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
 
 let parse_tape (tape : Endf_record.tape) : (fission_energy list, E.t) result =
   let n = Endf_record.tape_length tape in
@@ -106,6 +108,8 @@ let parse_tape (tape : Endf_record.tape) : (fission_energy list, E.t) result =
   in
   loop 0 []
 ;;
+
+(* - functions section - *)
 
 let parse_cards (cards : Endf_record.card array) : (fission_energy list, E.t) result =
   parse_tape (Endf_record.tape_of_cards cards)

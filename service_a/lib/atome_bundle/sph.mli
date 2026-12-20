@@ -1,7 +1,9 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Superhomogenisation (SPH) equivalence factors and Tier-1 pin power reconstruction from
     OpenMC v18.2 HDF5 statepoints and JSON tables. *)
 
-(** {1 Types & JSON I/O} *)
+(* - types section - *)
 
 (** [(region_id, mu_g[G])] pairs. *)
 type sph_table = (string * float array) array
@@ -10,13 +12,16 @@ type score_selector =
   | Score_index of int
   | Score_name of string
 
+(** [(region_id, pin_form_factors[N_pin])] pairs (Schema v1.5). *)
+type pin_recon_table = (string * float array) array
+
+(* - functions section - *)
+
 (** Loads [(region_id, values)] from JSON object [{"regions": { ... }}]. *)
 val load_sph_json : string -> (sph_table, Atome_error.Sph.t) result
 
 (** Writes [sph_table] to JSON at [~path]. *)
 val write_sph_json : path:string -> sph_table -> (unit, Atome_error.Sph.t) result
-
-(** {1 OpenMC Tallies & Selengut SPH Solvers} *)
 
 (** Reads mean tally scores from an OpenMC v18.2 statepoint ([sum / n_realizations]),
     reversing ascending energy-filter bins to Atome descending order and normalizing
@@ -93,11 +98,6 @@ val sph_vw_from_openmc_statepoint
   -> n_groups:int
   -> unit
   -> (sph_table, Atome_error.Sph.t) result
-
-(** {1 Schema v1.5 Pin Power Reconstruction} *)
-
-(** [(region_id, pin_form_factors[N_pin])] pairs (Schema v1.5). *)
-type pin_recon_table = (string * float array) array
 
 val load_pin_recon_json : string -> (pin_recon_table, Atome_error.Sph.t) result
 

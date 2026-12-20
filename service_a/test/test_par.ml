@@ -1,8 +1,12 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Concurrency tests bounded to [Atome_bundle.Par]: verifies deterministic index-ordered
     [map_with_main] results, exception capture, and parallel [Gendf] parsing equivalence
     against sequential execution. *)
 
 open Atome_endf
+
+(* - internal helpers section - *)
 
 (* Top-level portable workers (no captured mutable state). *)
 let par_busy_square (x : string) =
@@ -16,6 +20,11 @@ let par_busy_square (x : string) =
 ;;
 
 let par_fail_on_13 (x : string) = if x = "13" then failwith "boom 13" else String.length x
+let par_parse_fixture_gendf (path : string) = Gendf.parse_file ~log:Atome_log.noop path
+
+(* -------------------------------------------------------------------------- *)
+(* - tests section - *)
+(* -------------------------------------------------------------------------- *)
 
 (** Verifies domain work-sharing matches sequential results in order, isolates per-item
     exceptions into [Error exn], and re-raises [main ()] exceptions after joining workers. *)
@@ -54,8 +63,6 @@ let test_par_map_deterministic_and_exceptions () =
   | exception Failure m ->
     Alcotest.(check string) "main exception re-raised" "main failed" m
 ;;
-
-let par_parse_fixture_gendf (path : string) = Gendf.parse_file ~log:Atome_log.noop path
 
 (** Verifies parallel multi-domain GENDF file parsing produces identical results to
     sequential parsing. *)

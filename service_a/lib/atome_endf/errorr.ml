@@ -1,17 +1,15 @@
+(* SPDX-License-Identifier: MIT *)
+
 module F = Stdlib_upstream_compatible.Float_u
 module E = Atome_error.Errorr
 
-(* - Constants & Types ------------------------------------------------------ *)
-
-let section_of (t : Endf_record.tape) i : E.section =
-  { mat = t.mat.(i); mf = t.mf.(i); mt = t.mt.(i) }
-;;
-
-let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
+(* - constants section - *)
 
 (** Synthetic reaction code identifying the MF35/MT18 prompt fission spectrum covariance
     block (distinct from standard MF33 MT codes). *)
 let chi_mt = 1018
+
+(* - types section - *)
 
 type cov_block =
   { mt : int
@@ -41,22 +39,6 @@ type warning =
       ; mt : int
       }
 
-let warning_to_string = function
-  | Skipped_partner { mat; mf; mt; mat1; mt1; reason } ->
-    Printf.sprintf
-      "MAT %d MF%d/MT%d: skipped partner MAT1=%d MT1=%d (%s)"
-      mat
-      mf
-      mt
-      mat1
-      mt1
-      (match reason with
-       | Other_material -> "other material"
-       | Not_fission_spectrum -> "not a fission spectrum")
-  | Section_skipped { mat; mf; mt } ->
-    Printf.sprintf "MAT %d MF%d/MT%d: section skipped (not used by Atome)" mat mf mt
-;;
-
 type tape =
   { mat : int
   ; za : int
@@ -71,7 +53,13 @@ type tape =
   ; warnings : warning list
   }
 
-(* - Tape Cursors & Section Helpers ----------------------------------------- *)
+(* - internal helpers section - *)
+
+let section_of (t : Endf_record.tape) i : E.section =
+  { mat = t.mat.(i); mf = t.mf.(i); mt = t.mt.(i) }
+;;
+
+let[@cold] err_endf e : ('a, E.t) result = Error (E.Endf_error e)
 
 let ( let* ) r f =
   match r with
@@ -188,8 +176,6 @@ let read_mf1 (t : Endf_record.tape) i =
           , next ))
 ;;
 
-(* - Row & Partner Covariance Parsing --------------------------------------- *)
-
 (** Row LIST records of one partner matrix, starting at card [j0], until row IG = NGN.
     Returns the dense matrix in Atome group order and the index after the last row. *)
 let read_rows (t : Endf_record.tape) j0 ~(sec_idx : int) ~ngn ~mat1 ~mt1 =
@@ -232,10 +218,15 @@ let read_rows (t : Endf_record.tape) j0 ~(sec_idx : int) ~ngn ~mat1 ~mt1 =
            energy order while threading [vals] back as the next row's reusable scratch. *)
         let r = ngn - ig in
         let row_off = r * ngn in
+        (* ----------------------------- UNSAFE ----------------------------- *)
+        (* SAFETY: [1 <= ig <= ngn], [1 <= ig2lo], and [ig2lo + npl - 1 <= ngn] are
+           verified above, [Array.length matrix = ngn * ngn], and [vals] holds at least
+           [npl] elements from [read_list_tape_reuse]. *)
         for k = 0 to npl - 1 do
           let ig2 = ig2lo + k in
           Array.unsafe_set matrix (row_off + (ngn - ig2)) (Array.unsafe_get vals k)
         done;
+        (* ----------------------------- UNSAFE ----------------------------- *)
         if ig = ngn then Ok (matrix, next) else row next ig vals)
   in
   row j0 0 (Array.make ngn 0.0)
@@ -323,7 +314,23 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
     partners 0 (i + 1) [] 0 [])
 ;;
 
-(* - Public Parsers --------------------------------------------------------- *)
+(* - functions section - *)
+
+let warning_to_string = function
+  | Skipped_partner { mat; mf; mt; mat1; mt1; reason } ->
+    Printf.sprintf
+      "MAT %d MF%d/MT%d: skipped partner MAT1=%d MT1=%d (%s)"
+      mat
+      mf
+      mt
+      mat1
+      mt1
+      (match reason with
+       | Other_material -> "other material"
+       | Not_fission_spectrum -> "not a fission spectrum")
+  | Section_skipped { mat; mf; mt } ->
+    Printf.sprintf "MAT %d MF%d/MT%d: section skipped (not used by Atome)" mat mf mt
+;;
 
 (** Parses one NJOY ERRORR output [tape] into group grids, MF3/MF5 spectra, and kept
     same-material MF31/33/35 relative covariance blocks in Atome group order. *)

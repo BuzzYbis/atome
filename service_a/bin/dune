@@ -1,3 +1,7 @@
+; SPDX-License-Identifier: MIT
+
+; - executable section                                                       - ;
+
 (executable
  (name main)
  (public_name atome_service_a)

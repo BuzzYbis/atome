@@ -1,6 +1,12 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Top-level Alcotest runner assembling the module-bounded Service A test suites. Each
     suite validates one clear library boundary (units, ENDF records, GENDF, ERRORR +
     covariances, SPH, collapse, bundle I/O + validation, and domain parallelism). *)
+
+(* -------------------------------------------------------------------------- *)
+(* - main section - *)
+(* -------------------------------------------------------------------------- *)
 
 let () =
   Alcotest.run

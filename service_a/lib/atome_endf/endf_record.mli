@@ -1,4 +1,4 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** ENDF-6 / GENDF fixed-format record layer (80-column cards, CONT and LIST records).
 
@@ -7,7 +7,7 @@
 
 open Atome_units
 
-(** {1 Record Types} *)
+(* - types section - *)
 
 type card =
   { f1 : string
@@ -48,7 +48,7 @@ type tape =
   ; mt : int array
   }
 
-(** {1 Fields} *)
+(* - functions section - *)
 
 (** Reference ENDF/Fortran float parser (exponent-marker normalization, then
     [float_of_string]): the fallback of the fast paths and the oracle of their property
@@ -68,8 +68,6 @@ val parse_endf_float_into
 (** ENDF integer field (blank reads as [0]). *)
 val parse_endf_int : string -> (int, Atome_error.Endf_record.t) result
 
-(** {1 Cards and records} *)
-
 (** Parses one card line (blank-padded to 80 columns, trailing CR stripped). *)
 val parse_card : string -> (card, Atome_error.Endf_record.t) result
 
@@ -83,8 +81,6 @@ val za_liso_to_nuclide_id
   :  za:int
   -> liso:int
   -> (Nuclide_id.t, Atome_error.Endf_record.t) result
-
-(** {1 Indexed Tape Parsing} *)
 
 (** Number of cards in [tape]. *)
 val tape_length : tape -> int

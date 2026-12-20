@@ -1,4 +1,4 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** Centralized OxCaml error definitions for [atome_service_a].
 
@@ -15,10 +15,11 @@
     [Hashtbl.hash] and [Marshal] raise [Invalid_argument] on them. Match on constructors
     or compare the rendered [to_string] instead (e.g. in tests). *)
 
-(** {1 Layer 1: Hot-Kernel Status Enums} *)
+(* - modules section - *)
 
 (** Zero-alloc status enum for unboxed annular chord calculations. *)
 module Annulus_status : sig
+  (* types *)
   type t : immediate =
     | Ok
     | Invalid_radii
@@ -26,6 +27,7 @@ end
 
 (** Zero-alloc status enum for CSR structural and finiteness checks. *)
 module Csr_status : sig
+  (* types *)
   type t : immediate =
     | Ok
     | Dimension_mismatch
@@ -38,22 +40,23 @@ module Csr_status : sig
     | Non_finite_value
 end
 
-(** {1 Layer 2: Domain & Validation Errors} *)
-
 (** Nuclide ZAI bounds errors. *)
 module Nuclide_id : sig
+  (* types *)
   type t : immutable_data =
     | Z_out_of_bounds of int
     | A_out_of_bounds of int
     | Isomer_out_of_bounds of int
     | Lfp_zai_out_of_bounds of int
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** ENDF-6 fixed-format card, CONT, LIST, and ZA/LISO parsing errors. *)
 module Endf_record : sig
+  (* types *)
   type t : immutable_data =
     | Invalid_float of
         { raw : string
@@ -73,23 +76,27 @@ module Endf_record : sig
     | Non_positive_za of int
     | Invalid_nuclide of Nuclide_id.t
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** ENDF-6 MF=1/MT=458 fission-energy-release parsing errors. *)
 module Mf1_mt458 : sig
+  (* types *)
   type t : immutable_data =
     | Truncated_section
     | Insufficient_list_entries of int
     | Endf_error of Endf_record.t
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** ENDF-6 MF=8/MT=454 and MT=459 fission product yield parsing errors. *)
 module Mf8_mt454_459 : sig
+  (* types *)
   type t : immutable_data =
     | Invalid_le_plus_1 of
         { le_plus_1 : int
@@ -114,12 +121,14 @@ module Mf8_mt454_459 : sig
         }
     | Endf_error of Endf_record.t
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** ENDF-6 MF=8/MT=457 decay-chain and RTYP decoding errors. *)
 module Mf8_mt457 : sig
+  (* types *)
   type rtyp_error : immutable_data =
     | Non_positive_rtyp of float#
     | Out_of_range_rfs of int
@@ -155,12 +164,15 @@ module Mf8_mt457 : sig
 
   val pp_rtyp : Format.formatter -> rtyp_error -> unit
   val rtyp_to_string : rtyp_error -> string
+
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** NJOY2016 ERRORR tape parsing errors. *)
 module Errorr : sig
+  (* types *)
   type section : immutable_data =
     { mat : int
     ; mf : int
@@ -260,12 +272,14 @@ module Errorr : sig
         }
     | Missing_mf1_mt451
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** NJOY2016 GROUPR GENDF parsing and temperature-merging errors. *)
 module Gendf : sig
+  (* types *)
   type t : immutable_data =
     | Endf_error of Endf_record.t
     | Invalid_nz of
@@ -346,12 +360,14 @@ module Gendf : sig
         ; g : int
         }
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** Wigner-Bell-Dancoff escape cross section domain errors. *)
 module Escape_xs : sig
+  (* types *)
   type t : immutable_data =
     | Invalid_annular_radii of
         { r_in_cm : float#
@@ -380,12 +396,14 @@ module Escape_xs : sig
         ; group : int
         }
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** Pre-emission bundle and CSR validation errors. *)
 module Validate : sig
+  (* types *)
   type csr_context : immutable_data =
     | Scatter_csr of
         { zai : int
@@ -577,23 +595,28 @@ module Validate : sig
 
   val pp_csr : Format.formatter -> csr_error -> unit
   val csr_to_string : csr_error -> string
+
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** Atomic bundle writer errors. *)
 module Writer : sig
+  (* types *)
   type t : immutable_data =
     | Validation of Validate.t
     | Manifest_too_large of int
     | Io_error of string
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** Bundle directory read-back errors ([Reader.read_bundle]). *)
 module Reader : sig
+  (* types *)
   type t : immutable_data =
     | Manifest_error of
         { path : string
@@ -611,12 +634,14 @@ module Reader : sig
         }
     | Hdf5_error of string
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** Slowing-down solver and group-collapse errors. *)
 module Collapse : sig
+  (* types *)
   type t : immutable_data =
     | Missing_required_reaction of string
     | Vanishing_scalar_flux
@@ -655,14 +680,17 @@ module Collapse : sig
         { branch : string
         ; region : string
         }
+    | Core_spectrum of string
     | Validation of Validate.t
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** Multigroup covariance assembly and factorization errors. *)
 module Covariance : sig
+  (* types *)
   type t : immutable_data =
     | Ngn_mismatch of
         { path : string
@@ -716,12 +744,14 @@ module Covariance : sig
         ; mat : int
         }
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** SPH factor and OpenMC tally / JSON errors. *)
 module Sph : sig
+  (* types *)
   type t : immutable_data =
     | Json_missing_regions
     | Json_parse_error of
@@ -809,12 +839,14 @@ module Sph : sig
     | Pin_rates_non_positive of int
     | Pin_mean_non_positive
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** NJOY2016 and OpenMC deck-generator errors. *)
 module External_decks : sig
+  (* types *)
   type t : immutable_data =
     | Empty_mfcovs
     | Unsupported_mfcovs of int list
@@ -822,12 +854,14 @@ module External_decks : sig
     | Missing_groupr_temperature
     | Io_error of string
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
 (** Orchestration and config-loading errors in [Pipeline]. *)
 module Pipeline : sig
+  (* types *)
   type t : immutable_data =
     | Internal_outcome_mismatch
     | No_gendf_nuclides
@@ -879,14 +913,14 @@ module Pipeline : sig
         }
     | Build_io_error of string
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
 
-(** {1 Layer 3: Application Boundary Sum Type} *)
-
 (** Top-level error sum composing all subsystem domain errors for orchestration and CLI. *)
 module App : sig
+  (* types *)
   type t : immutable_data =
     | Nuclide of Nuclide_id.t
     | Endf of Endf_record.t
@@ -909,6 +943,7 @@ module App : sig
         ; cause : t
         }
 
+  (* functions *)
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end

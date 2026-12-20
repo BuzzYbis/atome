@@ -1,6 +1,8 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Atomic bundle writer ([bundle.h5] + [manifest.json]) and streaming SHA-256 helpers. *)
 
-(** {1 File & Digest Helpers} *)
+(* - functions section - *)
 
 (** Writes [s] verbatim to [path] in binary mode. *)
 val write_file_string : string -> string -> unit

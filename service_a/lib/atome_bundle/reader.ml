@@ -1,14 +1,32 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Bundle directory read-back: the inverse of [Writer.write_bundle]. *)
 
 open Atome_units
 open Types
 open Atome_error.Reader
 
+(* - exceptions section - *)
+
 exception Read_failed of Atome_error.Reader.t
+
+(* - types section - *)
+
+type dims =
+  { g : int
+  ; n_reg : int
+  ; n_rx : int
+  ; n_rx_ss : int
+  ; n_t : int
+  ; n_s0 : int
+  ; i_del : int
+  }
+
+(* - internal helpers section - *)
 
 let fail e = raise_notrace (Read_failed e)
 
-(* - JSON manifest ---------------------------------------------------------- *)
+(* JSON manifest *)
 
 let manifest_field ~path json key =
   match json with
@@ -40,7 +58,7 @@ let json_list ~path key = function
   | _ -> fail (Manifest_error { path; detail = key ^ " is not a list" })
 ;;
 
-(* - HDF5 datasets ---------------------------------------------------------- *)
+(* HDF5 datasets *)
 
 let require fid path = if not (Hdf5.exists fid path) then fail (Missing_dataset path)
 
@@ -83,17 +101,7 @@ let nuclide_id_of_int z =
   | Error cause -> fail (Invalid_nuclide { zai = z; cause })
 ;;
 
-(* - Bundle ----------------------------------------------------------------- *)
-
-type dims =
-  { g : int
-  ; n_reg : int
-  ; n_rx : int
-  ; n_rx_ss : int
-  ; n_t : int
-  ; n_s0 : int
-  ; i_del : int
-  }
+(* Bundle *)
 
 let read_nuclide fid d ~prefix (zai : Nuclide_id.t) : nuclide_data =
   let g = d.g in
@@ -334,6 +342,8 @@ let read_exn dir =
              cov_zais)
     })
 ;;
+
+(* - functions section - *)
 
 let read_bundle dir =
   match read_exn dir with

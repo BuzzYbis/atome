@@ -1,8 +1,4 @@
-open Atome_units
-open Atome_endf
-open Types
-open Atome_error.Covariance
-open Import
+(* SPDX-License-Identifier: MIT *)
 
 (** Multigroup relative covariances (bundle schema 2.0.0) from NJOY ERRORR tapes.
 
@@ -18,13 +14,48 @@ open Import
     lower-triangular [L] with [L L^T = C_clip]: the semi-definite Cholesky factor when it
     is accurate, else a QR-based one (see [factor_of_clip]). *)
 
+open Atome_units
+open Atome_endf
+open Types
+open Atome_error.Covariance
+open Import
 module F = Stdlib_upstream_compatible.Float_u
 
-(* - Constants & Dense Linear Algebra --------------------------------------- *)
+(* - constants section - *)
 
 (** Canonical reaction MTs assembled before nubar (452/456) and chi (1018): elastic (2),
     inelastic (4), (n,2n) (16), fission (18), capture (102). *)
 let primary_reactions = [ 2; 4; 16; 18; 102 ]
+
+(* - types section - *)
+
+type clip =
+  { clipped : float array (** PSD, exactly symmetric, non-negative diagonal *)
+  ; frobenius_rel : float (** [||C - C_clip||_F / ||C||_F], 0 when nothing clipped *)
+  ; n_negative : int (** eigenvalues below minus the round-off threshold *)
+  ; min_eigenvalue : float (** of the symmetrized input *)
+  ; sqrt_factor : float array
+  (** [B = V diag(sqrt(max(w, 0)))], row-major: [B B^T = C_clip] up to round-off *)
+  }
+
+type factor =
+  { l : float array (** lower-triangular, row-major *)
+  ; llt_max_abs_err : float (** [max |L L^T - C_clip|] *)
+  ; cholesky : bool (** [false] when the QR fallback was used *)
+  ; zero_pivots : int (** zero columns of the semi-definite Cholesky attempt *)
+  }
+
+type nuclide_report =
+  { cov : nuclide_covariance
+  ; dropped : int list (** present reactions not kept *)
+  ; n_negative : int
+  ; min_eigenvalue : float
+  ; factor_cholesky : bool (** [false]: QR fallback, see [factor_of_clip] *)
+  ; zero_pivots : int
+  ; llt_max_abs_err : float
+  }
+
+(* - internal helpers section - *)
 
 (* Row-major n*n dense symmetric matrix operations. *)
 
@@ -37,6 +68,9 @@ let check_square name (a : float array) n =
 
 (** Symmetrizes [a] in place to [(a + a^T) / 2]. Checked [@zero_alloc]. *)
 let[@zero_alloc] symmetrize_inplace (a : float array) n =
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller ran [check_square] guaranteeing [Array.length a = n * n]; loop bounds
+     keep [0 <= i < j < n], so both [i * n + j] and [j * n + i] are in [[0, n * n - 1]]. *)
   for i = 0 to n - 1 do
     let ri = i * n in
     for j = i + 1 to n - 1 do
@@ -49,6 +83,8 @@ let[@zero_alloc] symmetrize_inplace (a : float array) n =
   done
 ;;
 
+(* --------------------------------- UNSAFE --------------------------------- *)
+
 (** [(A + A^T) / 2], returning a fresh symmetric matrix. *)
 let symmetrize (a : float array) n =
   let s = Array.copy a in
@@ -58,17 +94,15 @@ let symmetrize (a : float array) n =
 
 let[@zero_alloc] frobenius_sq_u (a : float array) : float# =
   let mutable acc = F.of_float 0.0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Loop bounds [0 <= i <= Array.length a - 1]. *)
   for i = 0 to Array.length a - 1 do
     let v = F.of_float (Array.unsafe_get a i) in
     acc <- F.add acc (F.mul v v)
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   acc
 ;;
-
-(** Frobenius norm [sqrt(sum_ij a_ij^2)] evaluated with unboxed [float#] accumulation. *)
-let frobenius (a : float array) = F.to_float (F.sqrt (frobenius_sq_u a))
-
-(* - Symmetric Eigensolver & PSD Cone Projection ---------------------------- *)
 
 (** Householder tridiagonalization ([tred2]) + implicit symmetric QL with Wilkinson shifts
     ([tql2]) operating directly on a pre-symmetrized working buffer [z] (overwritten with
@@ -76,6 +110,10 @@ let frobenius (a : float array) = F.to_float (F.sqrt (frobenius_sq_u a))
 let sym_eigen_mut (z : float array) n =
   let d = Array.make n 0.0 in
   let e = Array.make n 0.0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller verified [n >= 2] and [Array.length z = n * n]; [d], [e], and [g_buf]
+     have length [n], and [qt] has length [n * n]. All indices satisfy
+     [0 <= i, j, k, l, m < n]. *)
   (* 1. Householder tridiagonalization (Wilkinson-Reinsch tred2, row-major contiguous). *)
   for i = n - 1 downto 1 do
     let l = i - 1 in
@@ -267,8 +305,115 @@ let sym_eigen_mut (z : float array) n =
       Array.unsafe_set z ((j * n) + i) (Array.unsafe_get qt (ri + j))
     done
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   d, z
 ;;
+
+(** [max |(L L^T)_ij - C_ij|] over the lower triangle as an unboxed float. Checked
+    [@zero_alloc]. *)
+let[@zero_alloc] max_abs_llt_error_u (l : float array) (c : float array) n : float# =
+  let mutable e = F.of_float 0.0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller ran [check_square] on both [l] and [c] for order [n]; loop bounds keep
+     [0 <= k <= j <= i < n]. *)
+  for i = 0 to n - 1 do
+    let ri = i * n in
+    for j = 0 to i do
+      let rj = j * n in
+      let mutable s = F.of_float 0.0 in
+      for k = 0 to j do
+        s
+        <- F.add
+             s
+             (F.mul
+                (F.of_float (Array.unsafe_get l (ri + k)))
+                (F.of_float (Array.unsafe_get l (rj + k))))
+      done;
+      let d = F.abs (F.sub s (F.of_float (Array.unsafe_get c (ri + j)))) in
+      (* [F.max] propagates NaN: a NaN residual must fail the factor gate. *)
+      e <- F.max e d
+    done
+  done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  e
+;;
+
+let[@zero_alloc] max_diagonal_u (c : float array) n : float# =
+  let mutable m = F.of_float 0.0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller ran [check_square] on [c] for order [n]; [0 <= i < n]. *)
+  for i = 0 to n - 1 do
+    (* [F.max] propagates NaN, as [Float.max] did before the unboxed rewrite. *)
+    m <- F.max m (F.of_float (Array.unsafe_get c ((i * n) + i)))
+  done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  m
+;;
+
+(** Matrix order of the present reactions (see the module documentation). *)
+let reaction_order (present : int list) =
+  let has mt = List.mem mt present in
+  List.filter has primary_reactions
+  @ (if has 452 then [ 452 ] else if has 456 then [ 456 ] else [])
+  @ if has Errorr.chi_mt then [ Errorr.chi_mt ] else []
+;;
+
+let transpose (m : float array) g =
+  let out = Array.make (g * g) 0.0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller passes [g * g] block [m] and [out] has length [g * g]; loop bounds
+     keep [0 <= i, j < g]. *)
+  for i = 0 to g - 1 do
+    let ri = i * g in
+    for j = 0 to g - 1 do
+      Array.unsafe_set out (ri + j) (Array.unsafe_get m ((j * g) + i))
+    done
+  done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  out
+;;
+
+let int_list_to_string l = "[" ^ String.concat "; " (List.map string_of_int l) ^ "]"
+
+(** Logs one ERRORR parser note: individually skipped other-material partners and unused
+    sections are routine (their count is logged at info per tape); an MF35 partner that is
+    not the MT18 fission spectrum is worth an info line of its own. *)
+let log_tape_warning ~log ~path (w : Errorr.warning) =
+  match w with
+  | Skipped_partner { mat; mf; mt; mat1; mt1; reason = Other_material } ->
+    [%log.t.debug
+      log
+        "ERRORR partner skipped (other material)"
+        ~tape:(path : string)
+        (mat : int)
+        (mf : int)
+        (mt : int)
+        (mat1 : int)
+        (mt1 : int)]
+  | Skipped_partner { mat; mf; mt; mat1; mt1; reason = Not_fission_spectrum } ->
+    [%log.t.info
+      log
+        "ERRORR MF35 partner skipped (not a fission spectrum)"
+        ~tape:(path : string)
+        (mat : int)
+        (mf : int)
+        (mt : int)
+        (mat1 : int)
+        (mt1 : int)]
+  | Section_skipped { mat; mf; mt } ->
+    [%log.t.debug
+      log
+        "ERRORR section skipped (not used by Atome)"
+        ~tape:(path : string)
+        (mat : int)
+        (mf : int)
+        (mt : int)]
+;;
+
+(* - functions section - *)
+
+(** Frobenius norm [sqrt(sum_ij a_ij^2)] evaluated with unboxed [float#] accumulation. *)
+let frobenius (a : float array) = F.to_float (F.sqrt (frobenius_sq_u a))
 
 (** Symmetric eigendecomposition [A = V diag(w) V^T] via [tred2] + [tql2] on
     [(a0 + a0^T)/2]. *)
@@ -280,15 +425,6 @@ let sym_eigen (a0 : float array) n =
   then [| a0.(0) |], [| 1.0 |]
   else sym_eigen_mut (symmetrize a0 n) n
 ;;
-
-type clip =
-  { clipped : float array (** PSD, exactly symmetric, non-negative diagonal *)
-  ; frobenius_rel : float (** [||C - C_clip||_F / ||C||_F], 0 when nothing clipped *)
-  ; n_negative : int (** eigenvalues below minus the round-off threshold *)
-  ; min_eigenvalue : float (** of the symmetrized input *)
-  ; sqrt_factor : float array
-  (** [B = V diag(sqrt(max(w, 0)))], row-major: [B B^T = C_clip] up to round-off *)
-  }
 
 (** Projection of [(C + C^T) / 2] on the PSD cone: negative eigenvalues are zeroed and
     [C_clip = V diag(max(w, 0)) V^T]. Eigenvalues within round-off ([n * eps * max|w|]) of
@@ -304,12 +440,15 @@ let psd_clip (c : float array) n =
   let min_eigenvalue = Array.fold_left Float.min Float.infinity w in
   let significant_negative = Array.exists (fun x -> x < -.tol) w in
   let mutable diag_ok = true in
-  for i = 0 to n - 1 do
-    if Array.unsafe_get cs ((i * n) + i) < 0.0 then diag_ok <- false
-  done;
   let wp = Array.map (fun x -> if x > 0.0 then x else 0.0) w in
   let sqrt_wp = Array.map Float.sqrt wp in
   let sqrt_factor = Array.make (n * n) 0.0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: [check_square] verified [Array.length cs = n * n]; [v] and [sqrt_factor] have
+     length [n * n], and [sqrt_wp] has length [n]. *)
+  for i = 0 to n - 1 do
+    if Array.unsafe_get cs ((i * n) + i) < 0.0 then diag_ok <- false
+  done;
   for i = 0 to n - 1 do
     let ri = i * n in
     for k = 0 to n - 1 do
@@ -319,10 +458,15 @@ let psd_clip (c : float array) n =
         (Array.unsafe_get v (ri + k) *. Array.unsafe_get sqrt_wp k)
     done
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   if (not significant_negative) && diag_ok
   then { clipped = cs; frobenius_rel = 0.0; n_negative = 0; min_eigenvalue; sqrt_factor }
   else (
     let out = Array.make (n * n) 0.0 in
+    let mutable diff = 0.0 in
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: [cs], [sqrt_factor], and [out] all have length [n * n]; loop indices
+       satisfy [0 <= i, j, k < n] and [0 <= k < n * n]. *)
     for i = 0 to n - 1 do
       let ri = i * n in
       for j = i to n - 1 do
@@ -338,12 +482,12 @@ let psd_clip (c : float array) n =
         Array.unsafe_set out (rj + i) s
       done
     done;
-    let norm_c = frobenius cs in
-    let mutable diff = 0.0 in
     for k = 0 to (n * n) - 1 do
       let d = Array.unsafe_get cs k -. Array.unsafe_get out k in
       diff <- diff +. (d *. d)
     done;
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    let norm_c = frobenius cs in
     { clipped = out
     ; frobenius_rel = (if norm_c > 0.0 then Float.sqrt diff /. norm_c else 0.0)
     ; n_negative = Array.fold_left (fun acc x -> if x < -.tol then acc + 1 else acc) 0 w
@@ -352,7 +496,7 @@ let psd_clip (c : float array) n =
     })
 ;;
 
-(* - Cholesky & Householder LQ Factoring ------------------------------------ *)
+(* Cholesky and Householder LQ factoring *)
 
 (** Lower-triangular semi-definite Cholesky factor of the symmetric PSD [c]: a pivot not
     above [rel_pivot_tol * max diagonal] gives a zero column. Returns [L] (row-major) and
@@ -361,6 +505,9 @@ let semidefinite_cholesky ?(rel_pivot_tol = 1e-12) (c : float array) n =
   check_square "Covariance.semidefinite_cholesky" c n;
   let l = Array.make (n * n) 0.0 in
   let mutable max_diag = 0.0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: [check_square] guarantees [Array.length c = n * n] and [l] has length
+     [n * n]; all row/column indices [i, j, k] stay in [[0, n - 1]]. *)
   for i = 0 to n - 1 do
     max_diag <- Float.max max_diag (Array.unsafe_get c ((i * n) + i))
   done;
@@ -387,6 +534,7 @@ let semidefinite_cholesky ?(rel_pivot_tol = 1e-12) (c : float array) n =
       done)
     else zero_columns <- zero_columns + 1
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   l, zero_columns
 ;;
 
@@ -397,6 +545,9 @@ let semidefinite_cholesky ?(rel_pivot_tol = 1e-12) (c : float array) n =
 let lower_factor_of_square_root (b : float array) n =
   check_square "Covariance.lower_factor_of_square_root" b n;
   let l = Array.copy b in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: [check_square] guarantees [Array.length l = Array.length b = n * n]; loop
+     bounds keep [0 <= k, i, j < n]. *)
   for k = 0 to n - 1 do
     let rk = k * n in
     let mutable norm2 = 0.0 in
@@ -443,32 +594,8 @@ let lower_factor_of_square_root (b : float array) n =
         Array.unsafe_set l ij (-.Array.unsafe_get l ij)
       done
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   l
-;;
-
-(** [max |(L L^T)_ij - C_ij|] over the lower triangle as an unboxed float. Checked
-    [@zero_alloc]. *)
-let[@zero_alloc] max_abs_llt_error_u (l : float array) (c : float array) n : float# =
-  let mutable e = F.of_float 0.0 in
-  for i = 0 to n - 1 do
-    let ri = i * n in
-    for j = 0 to i do
-      let rj = j * n in
-      let mutable s = F.of_float 0.0 in
-      for k = 0 to j do
-        s
-        <- F.add
-             s
-             (F.mul
-                (F.of_float (Array.unsafe_get l (ri + k)))
-                (F.of_float (Array.unsafe_get l (rj + k))))
-      done;
-      let d = F.abs (F.sub s (F.of_float (Array.unsafe_get c (ri + j)))) in
-      (* [F.max] propagates NaN: a NaN residual must fail the factor gate. *)
-      e <- F.max e d
-    done
-  done;
-  e
 ;;
 
 (** [max |(L L^T)_ij - C_ij|] over the lower triangle (both are symmetric). *)
@@ -476,22 +603,6 @@ let max_abs_llt_error (l : float array) (c : float array) n =
   check_square "Covariance.max_abs_llt_error" l n;
   check_square "Covariance.max_abs_llt_error" c n;
   F.to_float (max_abs_llt_error_u l c n)
-;;
-
-type factor =
-  { l : float array (** lower-triangular, row-major *)
-  ; llt_max_abs_err : float (** [max |L L^T - C_clip|] *)
-  ; cholesky : bool (** [false] when the QR fallback was used *)
-  ; zero_pivots : int (** zero columns of the semi-definite Cholesky attempt *)
-  }
-
-let[@zero_alloc] max_diagonal_u (c : float array) n : float# =
-  let mutable m = F.of_float 0.0 in
-  for i = 0 to n - 1 do
-    (* [F.max] propagates NaN, as [Float.max] did before the unboxed rewrite. *)
-    m <- F.max m (F.of_float (Array.unsafe_get c ((i * n) + i)))
-  done;
-  m
 ;;
 
 let max_diagonal (c : float array) n =
@@ -520,38 +631,7 @@ let factor_of_clip ?(rel_pivot_tol = 1e-12) (cl : clip) n =
     else { l; llt_max_abs_err = err; cholesky = true; zero_pivots })
 ;;
 
-(* - ERRORR Covariance Assembly & Public API -------------------------------- *)
-
-(** Matrix order of the present reactions (see the module documentation). *)
-let reaction_order (present : int list) =
-  let has mt = List.mem mt present in
-  List.filter has primary_reactions
-  @ (if has 452 then [ 452 ] else if has 456 then [ 456 ] else [])
-  @ if has Errorr.chi_mt then [ Errorr.chi_mt ] else []
-;;
-
-type nuclide_report =
-  { cov : nuclide_covariance
-  ; dropped : int list (** present reactions not kept *)
-  ; n_negative : int
-  ; min_eigenvalue : float
-  ; factor_cholesky : bool (** [false]: QR fallback, see [factor_of_clip] *)
-  ; zero_pivots : int
-  ; llt_max_abs_err : float
-  }
-
-let transpose (m : float array) g =
-  let out = Array.make (g * g) 0.0 in
-  for i = 0 to g - 1 do
-    let ri = i * g in
-    for j = 0 to g - 1 do
-      Array.unsafe_set out (ri + j) (Array.unsafe_get m ((j * g) + i))
-    done
-  done;
-  out
-;;
-
-let int_list_to_string l = "[" ^ String.concat "; " (List.map string_of_int l) ^ "]"
+(* ERRORR covariance assembly *)
 
 (** The covariance of nuclide [zai] from its ERRORR tapes [(path, tape)]: [Ok None] when
     no kept reaction is present. [energy_bounds_ev] are the bundle bounds (descending). *)
@@ -703,41 +783,6 @@ let assemble_nuclide ~zai ~(energy_bounds_ev : float array) tapes =
                      ; llt_max_abs_err = f.llt_max_abs_err
                      }
                  , dropped ))))
-;;
-
-(** Logs one ERRORR parser note: individually skipped other-material partners and unused
-    sections are routine (their count is logged at info per tape); an MF35 partner that is
-    not the MT18 fission spectrum is worth an info line of its own. *)
-let log_tape_warning ~log ~path (w : Errorr.warning) =
-  match w with
-  | Skipped_partner { mat; mf; mt; mat1; mt1; reason = Other_material } ->
-    [%log.t.debug
-      log
-        "ERRORR partner skipped (other material)"
-        ~tape:(path : string)
-        (mat : int)
-        (mf : int)
-        (mt : int)
-        (mat1 : int)
-        (mt1 : int)]
-  | Skipped_partner { mat; mf; mt; mat1; mt1; reason = Not_fission_spectrum } ->
-    [%log.t.info
-      log
-        "ERRORR MF35 partner skipped (not a fission spectrum)"
-        ~tape:(path : string)
-        (mat : int)
-        (mf : int)
-        (mt : int)
-        (mat1 : int)
-        (mt1 : int)]
-  | Section_skipped { mat; mf; mt } ->
-    [%log.t.debug
-      log
-        "ERRORR section skipped (not used by Atome)"
-        ~tape:(path : string)
-        (mat : int)
-        (mf : int)
-        (mt : int)]
 ;;
 
 (** Covariances of the bundle nuclides [nuclide_zais] from parsed ERRORR tapes

@@ -1,8 +1,12 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Bundle data model written to [bundle.h5] and [manifest.json]. Group indices run [0]
     (highest energy) to [G - 1] (lowest). Multidimensional tensors are row-major flat
     arrays. *)
 
 open Atome_units
+
+(* - types section - *)
 
 (** Compressed Sparse Row [G x G] scattering or fission matrix ([row = dst, col = src]). *)
 type csr_matrix =

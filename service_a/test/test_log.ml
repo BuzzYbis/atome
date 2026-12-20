@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Unit and integration tests bounded to [Atome_log], CLI logging options, structured
     diagnostics in [Collapse]/[Sph]/[Pipeline], deterministic parallel replay, and bundle
     SHA-256 invariance under logging. *)
@@ -6,7 +8,11 @@ open Atome_units
 open Atome_bundle
 open Atome_log.Syntax
 
-(* - Level Filtering, Laziness & Formats ------------------------------------ *)
+(* -------------------------------------------------------------------------- *)
+(* - tests section - *)
+(* -------------------------------------------------------------------------- *)
+
+(* Level filtering, laziness, and formats *)
 
 (** Verifies level filtering, [set_level], and strict laziness (arguments of disabled log
     statements are never evaluated). *)
@@ -74,7 +80,7 @@ let test_tags_and_formats () =
      && String.ends_with ~suffix:")\n" sexp_out)
 ;;
 
-(* - Domain Diagnostics: Collapse & SPH ------------------------------------- *)
+(* Domain diagnostics: collapse and SPH *)
 
 (** Verifies [Collapse.collapse_bundle] logs the structured scatter-matrix rescale summary
     and [Sph.solve_sph_fixed_point] logs convergence iterations and residual. *)
@@ -170,7 +176,7 @@ let test_collapse_and_sph_diagnostics () =
           && Option.is_some (List.assoc_opt "final_residual" e.fields)))
 ;;
 
-(* - Deterministic Parallel Replay & Bundle SHA Invariance ------------------ *)
+(* Deterministic parallel replay and bundle SHA invariance *)
 
 (** [buffered_child] stamps worker entries with the parent sink's clock when they are
     emitted (not when replayed), stays timestamp-free under a clockless parent, and
@@ -291,7 +297,7 @@ let test_bundle_sha_invariant_under_logging () =
           (has_label "pipeline build completed"))
 ;;
 
-(* - CLI Flag Parsing, Stdout & Exit Codes ---------------------------------- *)
+(* CLI flag parsing, stdout, and exit codes *)
 
 let find_cli_exe () =
   let exe_dir = Filename.dirname Sys.executable_name in

@@ -1,4 +1,4 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** ENDF-6 MF=8/MT=457 radioactive decay data (half-lives, decay modes, branching).
 
@@ -8,7 +8,7 @@
 
 open Atome_units
 
-(** {1 Decay Data} *)
+(* - types section - *)
 
 type decay_mode_entry =
   { mode_id : int (** 0:beta-, 1:EC/beta+, 2:alpha, 3:IT, 4:beta-xn, 5:SF, 6:n, 7:p *)
@@ -25,6 +25,8 @@ type decay_data =
   ; lambda_sf : Units.s_inv Units.qty
   ; modes : decay_mode_entry array
   }
+
+(* - functions section - *)
 
 (** Parses ENDF-6 RTYP decimal digit chains (e.g. 1.0=beta-, 1.5=beta-n, 1.55=beta-2n,
     1.4=beta-alpha, 2.7=EC/beta+p, 5.0=n, 6.0=SF, 7.0=p) for nuclide [(z, a)] and daughter

@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** ENDF-6 MF=8/MT=457 radioactive decay parser (half-lives, decay constants, RTYP modes). *)
 
 open Atome_units
@@ -5,7 +7,25 @@ open Import
 module F = Stdlib_upstream_compatible.Float_u
 module E = Atome_error.Mf8_mt457
 
-(* - Cold Error Builders ---------------------------------------------------- *)
+(* - types section - *)
+
+type decay_mode_entry =
+  { mode_id : int (** 0:beta-, 1:EC/beta+, 2:alpha, 3:IT, 4:beta-xn, 5:SF, 6:n, 7:p *)
+  ; target_zai : int
+  ; branching_ratio : float
+  ; q_ev : float
+  }
+
+type decay_data =
+  { zai : Nuclide_id.t
+  ; awr : float
+  ; half_life_s : float option
+  ; decay_lambda : Units.s_inv Units.qty
+  ; lambda_sf : Units.s_inv Units.qty
+  ; modes : decay_mode_entry array
+  }
+
+(* - internal helpers section - *)
 
 let[@cold] err_non_positive_rtyp rtyp : ('a, E.rtyp_error) result =
   Error (E.Non_positive_rtyp (F.of_float rtyp))
@@ -42,23 +62,7 @@ let[@cold] err_branching_sum_deviation ~zai ~br_sum ~dev : ('a, E.t) result =
     (E.Branching_sum_deviation { zai; br_sum = F.of_float br_sum; dev = F.of_float dev })
 ;;
 
-(* - Decay Data Types & RTYP Classification --------------------------------- *)
-
-type decay_mode_entry =
-  { mode_id : int (** 0:beta-, 1:EC/beta+, 2:alpha, 3:IT, 4:beta-xn, 5:SF, 6:n, 7:p *)
-  ; target_zai : int
-  ; branching_ratio : float
-  ; q_ev : float
-  }
-
-type decay_data =
-  { zai : Nuclide_id.t
-  ; awr : float
-  ; half_life_s : float option
-  ; decay_lambda : Units.s_inv Units.qty
-  ; lambda_sf : Units.s_inv Units.qty
-  ; modes : decay_mode_entry array
-  }
+(* - functions section - *)
 
 (** Parse ENDF-6 RTYP decimal digit chains (e.g. 1.0=beta-, 1.5=beta-n, 1.55=beta-2n,
     1.4=beta-alpha, 2.7=EC/beta+p, 5.0=n, 6.0=SF, 7.0=p) into (mode_id, target_zai). *)
@@ -91,7 +95,11 @@ let classify_rtyp ~z ~a ~rtyp ~rfs =
       let frac_len = String.length frac_part in
       let mutable idx = -1 in
       while Option.is_none invalid && idx < frac_len do
+        (* ----------------------------- UNSAFE ----------------------------- *)
+        (* SAFETY: [idx < 0] takes the safe branch; otherwise
+           [0 <= idx < frac_len = String.length frac_part]. *)
         let d = if idx < 0 then primary_ch else String.unsafe_get frac_part idx in
+        (* ----------------------------- UNSAFE ----------------------------- *)
         (match d with
          | '0' -> ()
          | '1' -> dz <- dz + 1 (* beta- *)
@@ -133,8 +141,6 @@ let classify_rtyp ~z ~a ~rtyp ~rfs =
            | Ok id -> Ok (mode_id, Nuclide_id.to_int id)
            | Error e -> err_invalid_target ~rtyp ~z:tz ~a:ta ~isomer:rfs e)))
 ;;
-
-(* - Tape Parsing ----------------------------------------------------------- *)
 
 (** Scans an ENDF [tape] for all MF=8/MT=457 decay sections, deriving total and SF decay
     constants ([ln(2) / T_1/2]), Q-values, and renormalized mode branchings. *)

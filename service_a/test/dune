@@ -1,3 +1,7 @@
+; SPDX-License-Identifier: MIT
+
+; - tests section                                                            - ;
+
 (test
  (name test_service_a)
  (deps

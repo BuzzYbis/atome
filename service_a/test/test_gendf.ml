@@ -1,9 +1,15 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Unit tests bounded to [Atome_endf.Gendf] and GENDF-to-bundle ingestion ([AWR * m_n],
     subthreshold nubar extraction, B-10 capture vs nalpha split, delayed neutron data,
     SF-only yields, and transmutation collapse). *)
 
 open Atome_units
 open Atome_endf
+
+(* -------------------------------------------------------------------------- *)
+(* - tests section - *)
+(* -------------------------------------------------------------------------- *)
 
 (** NJOY GROUPR outputs MF3/MT452,455,456 as nu-bar directly (already weighted by phi)
     when MF3/MT18 is tiny (sub-threshold); ensures we do not divide by sig_f. *)

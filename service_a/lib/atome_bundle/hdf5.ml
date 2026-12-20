@@ -1,11 +1,19 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Thin OCaml bindings over [hdf5_stubs.c]. Calls serialize under a C mutex because
     libhdf5 may be built without thread-safety; object time tracking is disabled on
     creation so identical inputs yield byte-identical HDF5 files. *)
 
-(* - C FFI Externals -------------------------------------------------------- *)
+(* - types section - *)
 
 type file = int64
 
+(* - externals section - *)
+
+(* --------------------------------- UNSAFE --------------------------------- *)
+(* SAFETY: Native C23 stubs in [hdf5_stubs.c] validate every HDF5 handle, dimension
+   product, and OCaml/Bigarray buffer length, and serialize libhdf5 calls under a
+   process-wide mutex after releasing the OCaml runtime lock. *)
 external libversion : unit -> string = "caml_atome_h5_libversion"
 external create : string -> file = "caml_atome_h5_create"
 external open_readonly : string -> file = "caml_atome_h5_open_readonly"
@@ -71,6 +79,9 @@ external write_strings
   -> string array
   -> unit
   = "caml_atome_h5_write_strings"
+(* --------------------------------- UNSAFE --------------------------------- *)
+
+(* - functions section - *)
 
 let write_f64 file path dims arr = write_f64_array file path dims arr
 let write_f64_scalar file path v = write_f64 file path [| 1 |] [| v |]

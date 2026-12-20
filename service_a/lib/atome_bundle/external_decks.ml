@@ -1,6 +1,19 @@
+(* SPDX-License-Identifier: MIT *)
+
 open Atome_error.External_decks
 
-(* - NJOY2016 GROUPR & ERRORR Deck Emitters --------------------------------- *)
+(* - constants section - *)
+
+(** GROUPR Card 8c / ERRORR Card 13 for [iwt=4]: thermal break and temperature, fission
+    break and temperature [eV]. *)
+let iwt4_weight_card = " 0.10 0.0253 8.2085e5 1.40e6 /\n"
+
+(** ERRORR covariance files and the output tape unit of each: [33] (MF33 cross sections)
+    on tape31, [31] (MF31 nubar, written as MF33/MT452..456) on tape32, [35] (MF35/MT18
+    prompt fission spectrum) on tape33. *)
+let errorr_mfcov_tapes = [ 33, 31; 31, 32; 35, 33 ]
+
+(* - internal helpers section - *)
 
 let mkdir_p_dir dir =
   let rec loop d =
@@ -17,10 +30,6 @@ let write_file path s =
   let oc = open_out_bin path in
   Fun.protect ~finally:(fun () -> close_out oc) (fun () -> output_string oc s)
 ;;
-
-(** GROUPR Card 8c / ERRORR Card 13 for [iwt=4]: thermal break and temperature, fission
-    break and temperature [eV]. *)
-let iwt4_weight_card = " 0.10 0.0253 8.2085e5 1.40e6 /\n"
 
 (** Ascending group bounds as one NJOY list-directed card, five per line, with the closing
     [/] on the line of the last value: a [/] alone on the next line would end the next
@@ -121,6 +130,8 @@ let groupr_deck_buffer
   buf
 ;;
 
+(* - functions section - *)
+
 (** Emits a standards-compliant NJOY2016 input deck
     (`moder`/`reconr`/`broadr`/`purr`/`groupr`/`stop`) with ascending custom group bounds
     `ign=1` matching `energy_bounds_ev`. Uses `iwt=4` (Maxwellian + 1/E + fission) with
@@ -148,6 +159,8 @@ let emit_njoy2016_deck
   Buffer.add_string buf "stop\n";
   Buffer.contents buf
 ;;
+
+(* - functions section - *)
 
 (** Emits a standards-compliant NJOY2016 input deck using the built-in ECCO 1968-group
     neutron structure ([ign=20]) for ultra-fine-group slowing-down collapse onto ECCO-33. *)
@@ -211,11 +224,6 @@ let emit_njoy2016_ecco1968_deck
   Buffer.add_string buf "stop\n";
   Buffer.contents buf
 ;;
-
-(** ERRORR covariance files and the output tape unit of each: [33] (MF33 cross sections)
-    on tape31, [31] (MF31 nubar, written as MF33/MT452..456) on tape32, [35] (MF35/MT18
-    prompt fission spectrum) on tape33. *)
-let errorr_mfcov_tapes = [ 33, 31; 31, 32; 35, 33 ]
 
 (** [emit_njoy2016_deck] followed by one NJOY2016 [errorr] run per covariance file of
     [mfcovs] (a non-empty subset of [33; 31; 35], see [errorr_mfcov_tapes]), each reading
@@ -284,7 +292,7 @@ let emit_njoy2016_errorr_deck
     Ok (Buffer.contents buf))
 ;;
 
-(* - OpenMC Supercell & Hex-Lattice Emitters -------------------------------- *)
+(* OpenMC supercell & hex-lattice emitters *)
 
 (** Emits OpenMC XML inputs (`materials.xml`, `geometry.xml`, `settings.xml`,
     `tallies.xml`) for a Superphenix MOX + B4C CSD supercell ready for headless `openmc`

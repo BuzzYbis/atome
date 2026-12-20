@@ -1,9 +1,11 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** End-to-end ENDF/GENDF/ERRORR ingestion, optional collapse, and HDF5 bundle build. *)
 
 open Atome_units
 open Types
 
-(** {1 Configuration Types} *)
+(* - types section - *)
 
 type transmutation_entry_cfg =
   { parent_zai : int
@@ -60,7 +62,7 @@ type build_config =
   ; transmutation_entries : transmutation_entry_cfg list
   }
 
-(** {1 Default Constants & Pipeline Runner} *)
+(* - functions section - *)
 
 (** Parses ENDF/GENDF tapes in parallel across domains while hashing input provenance,
     merges fission energy/decay/yield/transmutation data, optionally collapses groups,

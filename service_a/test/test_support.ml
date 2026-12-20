@@ -1,4 +1,8 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Shared filesystem and fixture utilities for the Service A test suite. *)
+
+(* - functions section - *)
 
 (** Removes a temporary bundle output directory and its standard output files. *)
 let cleanup_bundle_dir dir =

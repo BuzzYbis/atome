@@ -1,8 +1,14 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Unit tests bounded to [Atome_bundle.Sph]: Selengut flux/rate SPH equivalence factors,
     OpenMC v18.2 statepoint parsing, fixed-point SPH iteration, driver normalization, and
     Schema v1.5 pin power reconstruction + Tier-1 XML decks. *)
 
 open Atome_bundle
+
+(* -------------------------------------------------------------------------- *)
+(* - tests section - *)
+(* -------------------------------------------------------------------------- *)
 
 (** Synthetic absorbing supercell where naive multiplicative SPH diverges while damped
     Selengut fixed-point iteration converges cleanly. *)

@@ -1,11 +1,14 @@
+@@ (* SPDX-License-Identifier: MIT *) portable
+
 (** Phantom-typed physical units, energy-group indices, and canonical nuclide IDs.
 
     Every value is [portable]: the OxCaml mode checker verifies that none captures shared
     mutable state, so the parsers built on them may run on any domain. *)
 
-(** {1 Physical Units} *)
+(* - modules section - *)
 
-module Units : sig @@ portable
+module Units : sig
+  (* types *)
   type barn
   type cm_inv
   type atom_per_b_cm
@@ -16,12 +19,15 @@ module Units : sig @@ portable
   (** Phantom-tagged scalar quantity; zero runtime boxing overhead over [float]. *)
   type 'u qty = private float
 
+  (* constructors *)
   external barn : float -> barn qty = "%identity"
   external cm_inv : float -> cm_inv qty = "%identity"
   external atom_per_b_cm : float -> atom_per_b_cm qty = "%identity"
   external kelvin : float -> kelvin qty = "%identity"
   external ev : float -> ev qty = "%identity"
   external s_inv : float -> s_inv qty = "%identity"
+
+  (* functions *)
   external to_float : 'u qty -> float = "%identity"
   val add : 'u qty -> 'u qty -> 'u qty
   val sub : 'u qty -> 'u qty -> 'u qty
@@ -33,24 +39,27 @@ module Units : sig @@ portable
   val sqrt_kelvin : kelvin qty -> float
 end
 
-(** {1 Energy Group Indices} *)
-
 (** Distinct source/destination energy-group indices (0 = highest energy). *)
-module Group_idx : sig @@ portable
+module Group_idx : sig
+  (* types *)
   type src = private int
   type dst = private int
 
+  (* constructors *)
   external of_int_src : int -> src = "%identity"
   external of_int_dst : int -> dst = "%identity"
+
+  (* functions *)
   external to_int_src : src -> int = "%identity"
   external to_int_dst : dst -> int = "%identity"
 end
 
-(** {1 Nuclide Identifiers} *)
-
-module Nuclide_id : sig @@ portable
+module Nuclide_id : sig
+  (* types *)
   (** Canonical ZAI integer: [z * 10000 + a * 10 + isomer] or LFP [9900000..9909999]. *)
   type t = private int
+
+  (* constructors *)
 
   (** Zero-alloc fast check returning [Null] when bounds are violated. *)
   val make_or_null : z:int -> a:int -> isomer:int -> t or_null
@@ -62,6 +71,8 @@ module Nuclide_id : sig @@ portable
 
   (** Validates and wraps a lumped fission product ZAI ([9900000..9909999]). *)
   val make_lfp : int -> (t, Atome_error.Nuclide_id.t) result
+
+  (* functions *)
 
   (** Decodes [(z, a, isomer)], or [None] for lumped fission products. *)
   val z_a_m : t -> (int * int * int) option

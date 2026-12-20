@@ -1,9 +1,15 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Unit and property tests bounded to [Atome_bundle] bundle construction, invariant
     checking, atomic HDF5 emission, escape XS, and external deck emitters ([Synthetic],
     [Validate], [Writer], [Escape_xs], [External_decks], [Pipeline]). *)
 
 open Atome_units
 open Atome_bundle
+
+(* -------------------------------------------------------------------------- *)
+(* - tests section - *)
+(* -------------------------------------------------------------------------- *)
 
 (** Verifies synthetic fixtures pass [Validate.validate_bundle], B-10 capture vs nalpha,
     and atomic [Writer.write_bundle] HDF5 + manifest emission. *)

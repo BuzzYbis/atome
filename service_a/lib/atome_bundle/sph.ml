@@ -1,5 +1,19 @@
+(* SPDX-License-Identifier: MIT *)
+
 open Atome_error.Sph
 open Import
+
+(* - types section - *)
+
+type sph_table = (string * float array) array
+
+type score_selector =
+  | Score_index of int
+  | Score_name of string
+
+type pin_recon_table = (string * float array) array
+
+(* - internal helpers section - *)
 
 (* Local copies on purpose: a cross-module call boxes the float argument in non-flambda
    builds, which the [@zero_alloc] loops of this file cannot afford. *)
@@ -7,13 +21,87 @@ let[@inline always] is_finite_f x = x > Float.neg_infinity && x < Float.infinity
 let[@inline always] is_pos_finite_f x = x > 0.0 && x < Float.infinity
 let[@inline always] is_nonneg_finite_f x = x >= 0.0 && x < Float.infinity
 
-(* - Types & JSON I/O ------------------------------------------------------- *)
+(** Checks that [a] is finite and strictly ascending without heap allocations. *)
+let[@zero_alloc] is_strictly_ascending (a : float array) =
+  let n = Array.length a in
+  let mutable ok = n >= 2 in
+  for i = 0 to n - 2 do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Loop bounds [0 <= i <= n - 2] ensure both [i] and [i + 1] are in
+       [[0, Array.length a - 1]]. *)
+    let ai = Array.unsafe_get a i in
+    let an = Array.unsafe_get a (i + 1) in
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    if not (is_finite_f ai && is_finite_f an && ai < an) then ok <- false
+  done;
+  ok
+;;
 
-type sph_table = (string * float array) array
+let[@zero_alloc] is_strictly_descending (a : float array) =
+  let n = Array.length a in
+  let mutable ok = n >= 2 in
+  for i = 0 to n - 2 do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Loop bounds [0 <= i <= n - 2] ensure both [i] and [i + 1] are in
+       [[0, Array.length a - 1]]. *)
+    let ai = Array.unsafe_get a i in
+    let an = Array.unsafe_get a (i + 1) in
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    if not (is_finite_f ai && is_finite_f an && ai > an) then ok <- false
+  done;
+  ok
+;;
 
-type score_selector =
-  | Score_index of int
-  | Score_name of string
+(** Normalizes OpenMC raw flux tallies (volume-integrated) by [region_vols.(m)] to yield
+    volume-averaged scalar flux [(n_reg * n_groups)]. *)
+let divide_openmc_volume_flux ~region_vols ~n_groups raw =
+  let n_reg = Array.length region_vols in
+  if Array.length raw <> n_reg * n_groups
+  then Error Tally_length_mismatch
+  else (
+    let out = Array.make (n_reg * n_groups) 0.0 in
+    for m = 0 to n_reg - 1 do
+      let v = region_vols.(m) in
+      for g = 0 to n_groups - 1 do
+        out.((m * n_groups) + g) <- raw.((m * n_groups) + g) /. v
+      done
+    done;
+    Ok out)
+;;
+
+(** Reorders a row-major flat tensor in place of reshaping, reversing any axes flagged in
+    [reverse_axes] (used to flip OpenMC ascending energy bins into Atome order). *)
+let permute_reversed_axes
+  ~(dims : int array)
+  ~(reverse_axes : bool array)
+  (vals : float array)
+  =
+  let k = Array.length dims in
+  let total = Array.length vals in
+  if k = 0
+  then Array.copy vals
+  else (
+    let out = Array.make total 0.0 in
+    let coords = Array.make k 0 in
+    for src_idx = 0 to total - 1 do
+      let mutable rem = src_idx in
+      for ax = k - 1 downto 0 do
+        let d = dims.(ax) in
+        coords.(ax) <- rem mod d;
+        rem <- rem / d
+      done;
+      let mutable dst_idx = 0 in
+      for ax = 0 to k - 1 do
+        let d = dims.(ax) in
+        let c = if reverse_axes.(ax) then d - 1 - coords.(ax) else coords.(ax) in
+        dst_idx <- (dst_idx * d) + c
+      done;
+      out.(dst_idx) <- vals.(src_idx)
+    done;
+    out)
+;;
+
+(* - functions section - *)
 
 let load_sph_json path : (sph_table, Atome_error.Sph.t) result =
   try
@@ -58,63 +146,6 @@ let write_sph_json ~path (tbl : sph_table) : (unit, Atome_error.Sph.t) result =
     Ok ()
   with
   | exn -> Error (Json_write_error { path; detail = Printexc.to_string exn })
-;;
-
-(* - OpenMC v18.2 Tally Reader ---------------------------------------------- *)
-
-(** Checks that [a] is finite and strictly ascending without heap allocations. *)
-let[@zero_alloc] is_strictly_ascending (a : float array) =
-  let n = Array.length a in
-  let mutable ok = n >= 2 in
-  for i = 0 to n - 2 do
-    let ai = Array.unsafe_get a i in
-    let an = Array.unsafe_get a (i + 1) in
-    if not (is_finite_f ai && is_finite_f an && ai < an) then ok <- false
-  done;
-  ok
-;;
-
-let[@zero_alloc] is_strictly_descending (a : float array) =
-  let n = Array.length a in
-  let mutable ok = n >= 2 in
-  for i = 0 to n - 2 do
-    let ai = Array.unsafe_get a i in
-    let an = Array.unsafe_get a (i + 1) in
-    if not (is_finite_f ai && is_finite_f an && ai > an) then ok <- false
-  done;
-  ok
-;;
-
-(** Reorders a row-major flat tensor in place of reshaping, reversing any axes flagged in
-    [reverse_axes] (used to flip OpenMC ascending energy bins into Atome order). *)
-let permute_reversed_axes
-  ~(dims : int array)
-  ~(reverse_axes : bool array)
-  (vals : float array)
-  =
-  let k = Array.length dims in
-  let total = Array.length vals in
-  if k = 0
-  then Array.copy vals
-  else (
-    let out = Array.make total 0.0 in
-    let coords = Array.make k 0 in
-    for src_idx = 0 to total - 1 do
-      let mutable rem = src_idx in
-      for ax = k - 1 downto 0 do
-        let d = dims.(ax) in
-        coords.(ax) <- rem mod d;
-        rem <- rem / d
-      done;
-      let mutable dst_idx = 0 in
-      for ax = 0 to k - 1 do
-        let d = dims.(ax) in
-        let c = if reverse_axes.(ax) then d - 1 - coords.(ax) else coords.(ax) in
-        dst_idx <- (dst_idx * d) + c
-      done;
-      out.(dst_idx) <- vals.(src_idx)
-    done;
-    out)
 ;;
 
 (** Reads mean tally values from an OpenMC statepoint file (format v18.2).
@@ -296,7 +327,7 @@ let read_openmc_tally_mean ~h5_path ~tally_id ~(score : score_selector) ()
   | exn -> Error (Tally_hdf5_error (Printexc.to_string exn))
 ;;
 
-(* - Selengut SPH Solvers & Driver Normalization ---------------------------- *)
+(* Selengut SPH solvers and driver normalization *)
 
 (** Computes Selengut flux-volume-normalized SPH equivalence factors mu_[{m,g}]
     (ATOME-SPEC-01 Eq. 3.9): mu_[{m,g}] = (phi_ref_[{m,g}] / phi_hom_[{m,g}]) * (sum_k V_k
@@ -496,23 +527,6 @@ let solve_sph_fixed_point
     iter 0 mu)
 ;;
 
-(** Normalizes OpenMC raw flux tallies (volume-integrated) by [region_vols.(m)] to yield
-    volume-averaged scalar flux [(n_reg * n_groups)]. *)
-let divide_openmc_volume_flux ~region_vols ~n_groups raw =
-  let n_reg = Array.length region_vols in
-  if Array.length raw <> n_reg * n_groups
-  then Error Tally_length_mismatch
-  else (
-    let out = Array.make (n_reg * n_groups) 0.0 in
-    for m = 0 to n_reg - 1 do
-      let v = region_vols.(m) in
-      for g = 0 to n_groups - 1 do
-        out.((m * n_groups) + g) <- raw.((m * n_groups) + g) /. v
-      done
-    done;
-    Ok out)
-;;
-
 (** Computes Selengut SPH equivalence factors directly from reference (and optional
     homogenized) OpenMC v18.2 statepoint HDF5 tallies, returning a validated [sph_table]. *)
 let sph_from_openmc_statepoint
@@ -662,9 +676,7 @@ let sph_vw_from_openmc_statepoint
              | None -> Ok tbl))))
 ;;
 
-(* - Schema v1.5 Pin Power Reconstruction ----------------------------------- *)
-
-type pin_recon_table = (string * float array) array
+(* Schema v1.5 pin power reconstruction *)
 
 let load_pin_recon_json = load_sph_json
 let write_pin_recon_json = write_sph_json

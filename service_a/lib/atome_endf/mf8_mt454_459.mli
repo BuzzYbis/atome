@@ -1,4 +1,4 @@
-@@ portable
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** ENDF-6 MF=8/MT=454 (independent), MT=459 (cumulative) fission product yields.
 
@@ -6,7 +6,7 @@
 
 open Atome_units
 
-(** {1 Yield Tables} *)
+(* - types section - *)
 
 type yield_table =
   { zai : Nuclide_id.t
@@ -15,6 +15,8 @@ type yield_table =
   ; product_zais : int array
   ; yields : float array (** flat [N_E * K_y] *)
   }
+
+(* - functions section - *)
 
 val parse_cards
   :  target_mt:int

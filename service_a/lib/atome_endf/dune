@@ -1,3 +1,7 @@
+; SPDX-License-Identifier: MIT
+
+; - library section                                                          - ;
+
 (library
  (name atome_endf)
  (public_name atome_service_a.endf)

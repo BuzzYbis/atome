@@ -1,12 +1,16 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** HDF5 read/write bindings backed by native C stubs.
 
     Calls are thread-safe (serialized internally) and disable HDF5 object time tracking on
     file creation so identical inputs produce byte-identical outputs. *)
 
-(** {1 File Lifecycle & Existence Probes} *)
+(* - types section - *)
 
 (** Opaque HDF5 file handle ([hid_t]). *)
 type file : immutable_data
+
+(* - functions section - *)
 
 (** Returns the runtime libhdf5 version string (e.g. ["1.14.6"]). *)
 val libversion : unit -> string
@@ -28,8 +32,6 @@ val with_new_file : string -> (file -> 'a) -> 'a
 
 (** Opens [path] read-only, runs [f fid], and guarantees [close fid]. *)
 val with_readonly_file : string -> (file -> 'a) -> 'a
-
-(** {1 Dataset Writers} *)
 
 (** Writes a flat [float array] as IEEE float64 with shape [dims] (creating parent
     groups). *)
@@ -56,8 +58,6 @@ val write_u8 : file -> string -> int array -> int array -> unit
 (** Writes a fixed-length null-terminated C-string dataset ([H5T_STR_NULLTERM]) with shape
     [dims]. *)
 val write_strings : file -> string -> int array -> string array -> unit
-
-(** {1 Dataset Readers} *)
 
 (** Reads a float64 dataset, returning [(dims, flat_values)]. *)
 val read_f64_shaped : file -> string -> int array * float array

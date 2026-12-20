@@ -1,3 +1,7 @@
+; SPDX-License-Identifier: MIT
+
+; - executable section                                                       - ;
+
 (executable
  (name discover)
  (libraries dune-configurator))

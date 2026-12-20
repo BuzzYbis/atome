@@ -1,10 +1,12 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Synthetic nuclear-data bundle fixtures for smoke tests, analytic verification, and
     benchmark energy grids. *)
 
 open Atome_units
 open Types
 
-(** {1 Default Constants & Grids} *)
+(* - constants section - *)
 
 (** Canonical synthetic reaction rows aligned with [Gendf.rx_names]. *)
 val default_rx_names : string array
@@ -20,7 +22,10 @@ val default_temp_grid : Units.kelvin Units.qty array
 
 val default_s0_grid : Units.barn Units.qty array
 
-(** {1 Synthetic Matrix & Bundle Builders} *)
+(** Standard ECCO 33-group descending energy boundaries [eV] (19.64 MeV down to 1e-5 eV). *)
+val ecco33_bounds_ev : float array
+
+(* - functions section - *)
 
 (** Constructs a [Nuclide_id.t] or raises [Failure] on invalid [(z, a, isomer)]. *)
 val must_zai : int -> int -> int -> Nuclide_id.t
@@ -40,9 +45,6 @@ val zero_csr : int -> csr_matrix
 
 (** Analytic 2-group fixture (U-235 + Na-23) matching ATOME-SPEC-01 Eq. (7.2). *)
 val make_two_group_analytic : unit -> bundle
-
-(** Standard ECCO 33-group descending energy boundaries [eV] (19.64 MeV down to 1e-5 eV). *)
-val ecco33_bounds_ev : float array
 
 (** 33-group Superphenix smoke fixture (actinides + Na + 316Ti steel). *)
 val make_ecco33_smoke : unit -> bundle

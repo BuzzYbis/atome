@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Bundle invariant checker executed before HDF5 emission and after group collapse. Keeps
     per-element scalar checks [@zero_alloc] using index loops and [float#]. *)
 
@@ -7,13 +9,15 @@ open Atome_error.Validate
 module F = Stdlib_upstream_compatible.Float_u
 open Checks
 
+(* - internal helpers section - *)
+
 (* Local copies on purpose: a cross-module call boxes the float argument in non-flambda
    builds, which the [@zero_alloc] loops of this file cannot afford. *)
 let[@inline always] is_finite_f x = x > Float.neg_infinity && x < Float.infinity
 let[@inline always] is_pos_finite_f x = x > 0.0 && x < Float.infinity
 let[@inline always] is_nonneg_finite_f x = x >= 0.0 && x < Float.infinity
 
-(* - Scalar & String Checks ------------------------------------------------- *)
+(* Scalar and string checks *)
 
 (** Checks that [needle] appears in [s] without allocating [String.sub] slices. *)
 let[@zero_alloc] contains_substring ~needle s =
@@ -28,9 +32,13 @@ let[@zero_alloc] contains_substring ~needle s =
     let mutable i = 0 in
     while (not found) && i <= sl - nl do
       let mutable j = 0 in
+      (* ------------------------------ UNSAFE ------------------------------ *)
+      (* SAFETY: Outer loop invariant [0 <= i <= sl - nl] and inner guard [0 <= j < nl]
+         ensure [i + j < sl] and [j < nl]. *)
       while j < nl && String.unsafe_get s (i + j) = String.unsafe_get needle j do
         j <- j + 1
       done;
+      (* ------------------------------ UNSAFE ------------------------------ *)
       if j = nl then found <- true else i <- i + 1
     done;
     found)
@@ -65,9 +73,13 @@ let[@zero_alloc] is_strictly_ascending_pos arr =
   let n = Array.length arr in
   let mutable ok = n > 0 in
   for i = 0 to n - 1 do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Loop bounds [0 <= i < n = Array.length arr] and explicit guard [i + 1 < n]
+       before reading [i + 1]. *)
     let v = Array.unsafe_get arr i in
     if not (is_pos_finite_f v) then ok <- false;
     if i + 1 < n && not (v < Array.unsafe_get arr (i + 1)) then ok <- false
+    (* ------------------------------- UNSAFE ------------------------------- *)
   done;
   ok
 ;;
@@ -76,10 +88,14 @@ let[@zero_alloc] is_strictly_ascending_pos_qty (arr : 'a Units.qty array) =
   let n = Array.length arr in
   let mutable ok = n > 0 in
   for i = 0 to n - 1 do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Loop bounds [0 <= i < n = Array.length arr] and explicit guard [i + 1 < n]
+       before reading [i + 1]. *)
     let v = Units.to_float (Array.unsafe_get arr i) in
     if not (is_pos_finite_f v) then ok <- false;
     if i + 1 < n && not (v < Units.to_float (Array.unsafe_get arr (i + 1)))
     then ok <- false
+    (* ------------------------------- UNSAFE ------------------------------- *)
   done;
   ok
 ;;
@@ -93,6 +109,9 @@ let[@zero_alloc] is_strictly_monotonic_pos_qty (arr : 'a Units.qty array) =
     let mutable asc = true in
     let mutable desc = true in
     for i = 0 to n - 1 do
+      (* ------------------------------ UNSAFE ------------------------------ *)
+      (* SAFETY: Loop bounds [0 <= i < n = Array.length arr] and explicit guard
+         [i + 1 < n] before reading [i + 1]. *)
       let v = Units.to_float (Array.unsafe_get arr i) in
       if not (is_pos_finite_f v) then ok <- false;
       if i + 1 < n
@@ -100,18 +119,24 @@ let[@zero_alloc] is_strictly_monotonic_pos_qty (arr : 'a Units.qty array) =
         let v_next = Units.to_float (Array.unsafe_get arr (i + 1)) in
         if not (v < v_next) then asc <- false;
         if not (v > v_next) then desc <- false)
+      (* ------------------------------ UNSAFE ------------------------------ *)
     done;
     ok && (asc || desc))
 ;;
 
-(* - CSR Matrix Checks & Unboxed Column Sums -------------------------------- *)
+(* CSR matrix checks and unboxed column sums *)
 
 let[@zero_alloc strict] rec check_csr_rows (indptr : int array) g r =
   if r >= g
   then -1
-  else if Array.unsafe_get indptr r > Array.unsafe_get indptr (r + 1)
-  then r
-  else check_csr_rows indptr g (r + 1)
+  else (
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Caller verified [Array.length indptr = g + 1] and [0 <= r < g], so both [r]
+       and [r + 1] are in bounds. *)
+    let cur = Array.unsafe_get indptr r in
+    let next = Array.unsafe_get indptr (r + 1) in
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    if cur > next then r else check_csr_rows indptr g (r + 1))
 ;;
 
 let[@zero_alloc strict] rec check_csr_entries
@@ -125,41 +150,18 @@ let[@zero_alloc strict] rec check_csr_entries
   if k >= nnz
   then #(Atome_error.Csr_status.Ok, 0)
   else (
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Caller verified [Array.length indices = Array.length values = nnz] and
+       [0 <= k < nnz]. *)
     let c = Array.unsafe_get indices k in
     if c < 0 || c >= g
     then #(Atome_error.Csr_status.Column_index_out_of_bounds, k)
     else (
       let v = Array.unsafe_get values k in
+      (* ------------------------------ UNSAFE ------------------------------ *)
       if not (Float.equal (v -. v) 0.0)
       then #(Atome_error.Csr_status.Non_finite_value, k)
       else check_csr_entries indices values g nnz (k + 1)))
-;;
-
-(** Layer 1 zero-alloc CSR invariant check returning an immediate status and bad
-    index/size. *)
-let[@zero_alloc strict] validate_csr_u g (m : csr_matrix)
-  : #(Atome_error.Csr_status.t * int)
-  =
-  let module S = Atome_error.Csr_status in
-  let indptr = m.indptr in
-  let indices = m.indices in
-  let values = m.values in
-  let nnz = Array.length indices in
-  if m.n_rows <> g || m.n_cols <> g
-  then #(S.Dimension_mismatch, g)
-  else if Array.length indptr <> g + 1
-  then #(S.Indptr_length_mismatch, g + 1)
-  else if Array.unsafe_get indptr 0 <> 0
-  then #(S.Indptr_nonzero_start, 0)
-  else if Array.unsafe_get indptr g <> nnz
-  then #(S.Indptr_nnz_mismatch, 0)
-  else if Array.length values <> nnz
-  then #(S.Values_length_mismatch, 0)
-  else (
-    let bad_row = check_csr_rows indptr g 0 in
-    if bad_row >= 0
-    then #(S.Indptr_not_monotonic, bad_row)
-    else check_csr_entries indices values g nnz 0)
 ;;
 
 let[@cold] decode_csr_reason g (m : csr_matrix) (status : Atome_error.Csr_status.t) arg
@@ -204,13 +206,18 @@ let[@zero_alloc] csr_column_sums_and_diags_into
   ~(diag : float array)
   =
   let g = m.n_rows in
+  let indptr = m.indptr in
+  let indices = m.indices in
+  let values = m.values in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller already validated [m] via [validate_csr_u g m] (so
+     [Array.length indptr = g + 1], [0 <= indptr.(dst) <= indptr.(dst + 1) <= nnz],
+     [0 <= src < g], [Array.length values = nnz]) and sized [off_diag] and [diag] to
+     length [g]. *)
   for i = 0 to g - 1 do
     Array.unsafe_set off_diag i 0.0;
     Array.unsafe_set diag i 0.0
   done;
-  let indptr = m.indptr in
-  let indices = m.indices in
-  let values = m.values in
   for dst = 0 to g - 1 do
     let k_end = Array.unsafe_get indptr (dst + 1) - 1 in
     for k = Array.unsafe_get indptr dst to k_end do
@@ -223,7 +230,9 @@ let[@zero_alloc] csr_column_sums_and_diags_into
   done
 ;;
 
-(* - Covariance Matrix Checks ----------------------------------------------- *)
+(* --------------------------------- UNSAFE --------------------------------- *)
+
+(* Covariance matrix checks *)
 
 (** Schema 2.0.0 covariances: one per bundle nuclide at most, [G] groups, distinct
     positive u32 reaction codes, [N * N] finite matrices ([N = R * G]), [rel_cov]
@@ -301,7 +310,41 @@ let validate_covariances (b : bundle) g =
   loop 0
 ;;
 
-(* - Public Validator ------------------------------------------------------- *)
+(* - functions section - *)
+
+(** Layer 1 zero-alloc CSR invariant check returning an immediate status and bad
+    index/size. *)
+let[@zero_alloc strict] validate_csr_u g (m : csr_matrix)
+  : #(Atome_error.Csr_status.t * int)
+  =
+  let module S = Atome_error.Csr_status in
+  let indptr = m.indptr in
+  let indices = m.indices in
+  let values = m.values in
+  let nnz = Array.length indices in
+  if m.n_rows <> g || m.n_cols <> g
+  then #(S.Dimension_mismatch, g)
+  else if Array.length indptr <> g + 1
+  then #(S.Indptr_length_mismatch, g + 1)
+  else (
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Branch guard above guarantees [Array.length indptr = g + 1] with [g >= 0],
+       so indices [0] and [g] are valid. *)
+    let indptr_0 = Array.unsafe_get indptr 0 in
+    let indptr_g = Array.unsafe_get indptr g in
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    if indptr_0 <> 0
+    then #(S.Indptr_nonzero_start, 0)
+    else if indptr_g <> nnz
+    then #(S.Indptr_nnz_mismatch, 0)
+    else if Array.length values <> nnz
+    then #(S.Values_length_mismatch, 0)
+    else (
+      let bad_row = check_csr_rows indptr g 0 in
+      if bad_row >= 0
+      then #(S.Indptr_not_monotonic, bad_row)
+      else check_csr_entries indices values g nnz 0))
+;;
 
 (** Validates all bundle invariants before writing to HDF5: descending positive energy
     grid, fission spectrum normalization, non-negativity of XS/f-factors, decay branching
@@ -622,7 +665,8 @@ let validate_bundle (b : bundle) =
                                    | This idx -> nuc.sigma_inf.((idx * g) + src_g)
                                    | Null -> 0.0
                                  in
-                                 let off_diag = Array.unsafe_get off_diag_arr src_g in
+                                 let off_diag = off_diag_arr.(src_g) in
+                                 let actual = diag_arr.(src_g) in
                                  let expected =
                                    sig_t
                                    -. sig_a
@@ -630,7 +674,6 @@ let validate_bundle (b : bundle) =
                                    +. (2.0 *. sig_n3n)
                                    -. off_diag
                                  in
-                                 let actual = Array.unsafe_get diag_arr src_g in
                                  let tol = 1e-9 *. Float.max 1.0 (Float.abs sig_t) in
                                  if expected < -1e-11
                                  then

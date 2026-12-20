@@ -1,10 +1,14 @@
-(* HDF5 compile and link flags, plus the C23 language flag for the stubs.
+(* SPDX-License-Identifier: MIT *)
 
-   The stubs are written in C23 (constexpr, nullptr, [= {}] initializers, bool /
-   static_assert / alignof keywords, attributes). [-std=c23] is preferred; the older
-   spelling [-std=c2x] is accepted only when the same probe, using those features,
-   compiles unchanged with it (GCC 13). Anything older is rejected with a clear message
-   instead of a wall of syntax errors. *)
+(** HDF5 compile and link flags, plus the C23 language flag for the stubs.
+
+    The stubs are written in C23 (constexpr, nullptr, [= {}] initializers, bool /
+    static_assert / alignof keywords, attributes). [-std=c23] is preferred; the older
+    spelling [-std=c2x] is accepted only when the same probe, using those features,
+    compiles unchanged with it (GCC 13). Anything older is rejected with a clear message
+    instead of a wall of syntax errors. *)
+
+(* - constants section - *)
 
 let c23_probe =
   {|#include <stddef.h>
@@ -22,6 +26,10 @@ int main(void)
 }
 |}
 ;;
+
+(* -------------------------------------------------------------------------- *)
+(* - main section - *)
+(* -------------------------------------------------------------------------- *)
 
 let () =
   let module C = Configurator.V1 in

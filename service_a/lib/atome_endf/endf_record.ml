@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** ENDF-6 fixed-format (80-column) record layer.
 
     Two representations coexist: legacy heap-allocated [card array] and the zero-copy
@@ -7,32 +9,7 @@
 open Atome_units
 module E = Atome_error.Endf_record
 
-(* - Cold Error Builders ---------------------------------------------------- *)
-
-let[@cold] err_invalid_float ~raw ~normalized : ('a, E.t) result =
-  Error (E.Invalid_float { raw; normalized })
-;;
-
-let[@cold] err_invalid_int raw : ('a, E.t) result = Error (E.Invalid_int raw)
-
-let[@cold] err_malformed_mat_mf_mt ~line cause : ('a, E.t) result =
-  Error (E.Malformed_mat_mf_mt { line; cause })
-;;
-
-let[@cold] err_malformed_mat_mf_mt_sub text start stop cause : ('a, E.t) result =
-  Error (E.Malformed_mat_mf_mt { line = String.sub text start (stop - start); cause })
-;;
-
-let[@cold] err_negative_list_npl n1 : ('a, E.t) result = Error (E.Negative_list_npl n1)
-
-let[@cold] err_truncated_list ~need ~left : ('a, E.t) result =
-  Error (E.Truncated_list { need; left })
-;;
-
-let[@cold] err_non_positive_za za : ('a, E.t) result = Error (E.Non_positive_za za)
-let[@cold] err_invalid_nuclide err : ('a, E.t) result = Error (E.Invalid_nuclide err)
-
-(* - Record Types ----------------------------------------------------------- *)
+(* - types section - *)
 
 type card =
   { f1 : string
@@ -72,7 +49,32 @@ type tape =
   ; mt : int array
   }
 
-(* - Reference Float & Fast Clinger Path ------------------------------------ *)
+(* - internal helpers section - *)
+
+let[@cold] err_invalid_float ~raw ~normalized : ('a, E.t) result =
+  Error (E.Invalid_float { raw; normalized })
+;;
+
+let[@cold] err_invalid_int raw : ('a, E.t) result = Error (E.Invalid_int raw)
+
+let[@cold] err_malformed_mat_mf_mt ~line cause : ('a, E.t) result =
+  Error (E.Malformed_mat_mf_mt { line; cause })
+;;
+
+let[@cold] err_malformed_mat_mf_mt_sub text start stop cause : ('a, E.t) result =
+  Error (E.Malformed_mat_mf_mt { line = String.sub text start (stop - start); cause })
+;;
+
+let[@cold] err_negative_list_npl n1 : ('a, E.t) result = Error (E.Negative_list_npl n1)
+
+let[@cold] err_truncated_list ~need ~left : ('a, E.t) result =
+  Error (E.Truncated_list { need; left })
+;;
+
+let[@cold] err_non_positive_za za : ('a, E.t) result = Error (E.Non_positive_za za)
+let[@cold] err_invalid_nuclide err : ('a, E.t) result = Error (E.Invalid_nuclide err)
+
+(* - functions section - *)
 
 (** Reference ENDF/Fortran float parser: normalizes the exponent marker ([D] and the
     implicit [+]/[-] exponent of [1.234567+5]) and defers to [float_of_string]. It is the
@@ -279,8 +281,6 @@ let parse_endf_int (raw : string) : (int, E.t) result =
     | None -> err_invalid_int raw)
 ;;
 
-(* - Card Parsing & Integer Fast Path --------------------------------------- *)
-
 let pad_card_line line =
   let len = String.length line in
   let clean =
@@ -390,9 +390,12 @@ let read_cards (text : string) : (card array, E.t) result =
   let mutable start = 0 in
   while Option.is_none err && start <= n do
     let mutable stop = start in
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: [0 <= stop < n = String.length text] is checked by the loop guard. *)
     while stop < n && String.unsafe_get text stop <> '\n' do
       stop <- stop + 1
     done;
+    (* ------------------------------- UNSAFE ------------------------------- *)
     let mutable blank = true in
     let mutable k = start in
     while blank && k < stop do
@@ -450,8 +453,6 @@ let za_liso_to_nuclide_id ~za ~liso =
     | Error e -> err_invalid_nuclide e)
 ;;
 
-(* - Zero-Copy SoA Tape Scanning -------------------------------------------- *)
-
 let tape_length (t : tape) = Array.length t.line_start
 
 (** Allocation-free count of non-blank lines in [text]. Checked [@zero_alloc]. *)
@@ -459,6 +460,9 @@ let[@zero_alloc] count_non_blank_lines (text : string) : int =
   let n = String.length text in
   let mutable count = 0 in
   let mutable start = 0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: [0 <= stop < n = String.length text] and [start <= k < stop <= n] are
+     enforced by the inner [while] guards. *)
   while start <= n do
     let mutable stop = start in
     while stop < n && String.unsafe_get text stop <> '\n' do
@@ -473,6 +477,7 @@ let[@zero_alloc] count_non_blank_lines (text : string) : int =
     if not blank then count <- count + 1;
     start <- stop + 1
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   count
 ;;
 
@@ -487,13 +492,17 @@ let[@zero_alloc] parse_float_field_fast (text : string) (a : int) (b : int) (col
   else (
     let f_stop = if f_start + 11 <= b then f_start + 11 else b in
     let mutable lo = f_start in
+    let mutable hi = f_stop - 1 in
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Caller guarantees [0 <= a <= b <= String.length text], so
+       [f_start <= lo < f_stop <= b] and [lo <= hi < f_stop <= b]. *)
     while lo < f_stop && String.unsafe_get text lo = ' ' do
       lo <- lo + 1
     done;
-    let mutable hi = f_stop - 1 in
     while hi >= lo && String.unsafe_get text hi = ' ' do
       hi <- hi - 1
     done;
+    (* ------------------------------- UNSAFE ------------------------------- *)
     if lo > hi then F.of_float 0.0 else fast_endf_float text lo hi)
 ;;
 
@@ -523,7 +532,10 @@ let[@zero_alloc] store_float_field_fast
   if F.is_nan v
   then false
   else (
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Caller guarantees [0 <= k < Array.length dst]. *)
     Array.unsafe_set dst k (F.to_float v);
+    (* ------------------------------- UNSAFE ------------------------------- *)
     true)
 ;;
 
@@ -564,6 +576,10 @@ let read_tape (text : string) : (tape, E.t) result =
   let mutable ci = 0 in
   let mutable err = None in
   let mutable start = 0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: [n_cards = count_non_blank_lines text] sizes all five output arrays to exact
+     non-blank line count, so [0 <= ci < n_cards] on every write; inner loops guard
+     [0 <= stop < n] and [start <= k < stop <= n]. *)
   while Option.is_none err && start <= n do
     let mutable stop = start in
     while stop < n && String.unsafe_get text stop <> '\n' do
@@ -631,6 +647,7 @@ let read_tape (text : string) : (tape, E.t) result =
       ci <- ci + 1);
     start <- stop + 1
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   match err with
   | Some e -> Error e
   | None -> Ok { text; line_start; line_end; mat = mat_arr; mf = mf_arr; mt = mt_arr }
@@ -671,13 +688,14 @@ let tape_of_cards (cards : card array) : tape =
   { text = Buffer.contents buf; line_start; line_end; mat; mf; mt }
 ;;
 
-(* - Record Parsing (CONT, LIST, LISO) -------------------------------------- *)
-
 (** Parses one ENDF CONT header directly from [tape] line [idx]. Uses zero-alloc fast
     paths for standard 11-column float/int fields and falls back per-field only on rare
     Fortran/edge formatting. *)
 let parse_cont_tape (t : tape) (idx : int) : (cont, E.t) result =
   let text = t.text in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller guarantees [0 <= idx < tape_length t], and all five [tape] arrays
+     share identical length [tape_length t]. *)
   let a = Array.unsafe_get t.line_start idx in
   let b = Array.unsafe_get t.line_end idx in
   let c1_u = parse_float_field_fast text a b 0 in
@@ -704,6 +722,7 @@ let parse_cont_tape (t : tape) (idx : int) : (cont, E.t) result =
       ; mf = Array.unsafe_get t.mf idx
       ; mt = Array.unsafe_get t.mt idx
       }
+    (* ------------------------------- UNSAFE ------------------------------- *)
   else (
     let c1_r =
       if F.is_nan c1_u then parse_float_field_slow text a b 0 else Ok (F.to_float c1_u)
@@ -741,6 +760,9 @@ let read_list_tape_into
   let le = t.line_end in
   let mutable err = None in
   let mutable k = 0 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller checks [idx + 1 + n_cards <= tape_length t] and
+     [Array.length dst >= n1], so [card_idx] and [k < n1] are in bounds. *)
   for row = 0 to n_cards - 1 do
     if Option.is_none err
     then (
@@ -764,6 +786,7 @@ let read_list_tape_into
             | Error e -> err <- Some e)
       done)
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   err
 ;;
 
@@ -826,6 +849,9 @@ let read_list_tape ?(skip_first = 0) (t : tape) (idx : int) : (list_rec * int, E
 let collect_mat_liso_tape (t : tape) : (int, int) Hashtbl.t =
   let n = tape_length t in
   let tbl = Hashtbl.create 16 in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: [0 <= i < n = tape_length t] and the inner check guards [i + 1 < n]; all tag
+     arrays share length [n]. *)
   for i = 0 to n - 1 do
     let mat = Array.unsafe_get t.mat i in
     let mf = Array.unsafe_get t.mf i in
@@ -846,5 +872,6 @@ let collect_mat_liso_tape (t : tape) : (int, int) Hashtbl.t =
       | Ok h when h.l2 >= 0 && h.l2 <= 9 -> Hashtbl.replace tbl mat h.l2
       | _ -> ())
   done;
+  (* -------------------------------- UNSAFE -------------------------------- *)
   tbl
 ;;

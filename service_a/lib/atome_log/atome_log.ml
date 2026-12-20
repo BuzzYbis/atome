@@ -1,10 +1,12 @@
+(* SPDX-License-Identifier: MIT *)
+
 (** Structured, portable, zero-global logging backed by [ppx_log] and OxCaml [Capsule]. *)
 
 module Sexp = Sexplib0.Sexp
 module C = Capsule.Prim
 module M = Capsule.Blocking_sync.Mutex
 
-(* - Levels & Output Formats ------------------------------------------------ *)
+(* - types section - *)
 
 type level =
   | Debug
@@ -16,6 +18,17 @@ type level =
 type format =
   | Text
   | Sexp
+
+(** Pairs an existential capsule brand ['k] with its blocking mutex and encapsulated
+    mutable state so the wrapper crosses portability and contention cleanly. *)
+type 'a guarded =
+  | Guarded :
+      { mutex : 'k M.t
+      ; data : ('a, 'k) C.Data.t
+      }
+      -> 'a guarded
+
+(* - internal helpers section - *)
 
 let[@inline always] [@zero_alloc strict] level_rank = function
   | Debug -> 0
@@ -55,42 +68,6 @@ let ppx_level_sexp_atom = function
   | `Error -> "error"
 ;;
 
-let level_to_string = function
-  | Debug -> "debug"
-  | Info -> "info"
-  | Warn -> "warn"
-  | Error -> "error"
-  | Off -> "off"
-;;
-
-let level_of_string s =
-  match String.lowercase_ascii (String.trim s) with
-  | "debug" -> Some Debug
-  | "info" -> Some Info
-  | "warn" | "warning" -> Some Warn
-  | "error" -> Some Error
-  | "off" | "none" | "quiet" -> Some Off
-  | _ -> None
-;;
-
-let format_of_string s =
-  match String.lowercase_ascii (String.trim s) with
-  | "text" -> Some Text
-  | "sexp" -> Some Sexp
-  | _ -> None
-;;
-
-(* - Capsule-Guarded Mutable State ------------------------------------------ *)
-
-(** Pairs an existential capsule brand ['k] with its blocking mutex and encapsulated
-    mutable state so the wrapper crosses portability and contention cleanly. *)
-type 'a guarded =
-  | Guarded :
-      { mutex : 'k M.t
-      ; data : ('a, 'k) C.Data.t
-      }
-      -> 'a guarded
-
 let make_guarded (f : (unit -> 'a) @ local once portable) : 'a guarded =
   let (P key) = C.create () in
   let mutex = M.create key in
@@ -122,8 +99,6 @@ let extract_guarded
   r
 ;;
 
-(* - Structured Entries & Formatting ---------------------------------------- *)
-
 let render_tag_data (d : Ppx_log_types.Tag_data.t) : string =
   match d with
   | Int i -> Int.to_string i
@@ -140,7 +115,10 @@ let format_kv_value (v : string) : string =
   let mutable needs_quote = len = 0 in
   let mutable i = 0 in
   while (not needs_quote) && i < len do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: [0 <= i < len = String.length v] is enforced by the loop guard. *)
     let c = String.unsafe_get v i in
+    (* ------------------------------- UNSAFE ------------------------------- *)
     if c <= ' ' || c = '"' || c = '=' then needs_quote <- true else i <- i + 1
   done;
   if needs_quote then Printf.sprintf "%S" v else v
@@ -166,7 +144,25 @@ let extract_label_and_fields (data : Ppx_log_types.Message_data.t)
     label, fields
 ;;
 
+let utc_iso8601_now () : string =
+  let t = Unix.gettimeofday () in
+  let tm = Unix.gmtime t in
+  let ms = int_of_float ((t -. Float.floor t) *. 1000.0) in
+  Printf.sprintf
+    "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+    (tm.Unix.tm_year + 1900)
+    (tm.Unix.tm_mon + 1)
+    tm.Unix.tm_mday
+    tm.Unix.tm_hour
+    tm.Unix.tm_min
+    tm.Unix.tm_sec
+    ms
+;;
+
+(* - modules section - *)
+
 module Entry = struct
+  (* types *)
   type t =
     { level : Ppx_log_types.Level.t
     ; time : string option
@@ -177,6 +173,7 @@ module Entry = struct
     ; source : Ppx_log_types.Message_source.t
     }
 
+  (* functions *)
   let to_text_line (e : t) : string =
     let buf = Buffer.create 128 in
     (match e.time with
@@ -239,24 +236,8 @@ module Entry = struct
   ;;
 end
 
-(* - Clocks & Portable Sinks ------------------------------------------------ *)
-
-let utc_iso8601_now () : string =
-  let t = Unix.gettimeofday () in
-  let tm = Unix.gmtime t in
-  let ms = int_of_float ((t -. Float.floor t) *. 1000.0) in
-  Printf.sprintf
-    "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
-    (tm.Unix.tm_year + 1900)
-    (tm.Unix.tm_mon + 1)
-    tm.Unix.tm_mday
-    tm.Unix.tm_hour
-    tm.Unix.tm_min
-    tm.Unix.tm_sec
-    ms
-;;
-
 module Sink = struct
+  (* types *)
   type buffer = Entry.t list ref guarded
   type text_buffer = Buffer.t guarded
   type clock_fn = { now : unit -> string @@ portable } [@@unboxed]
@@ -277,8 +258,10 @@ module Sink = struct
         ; buf : text_buffer
         }
 
+  (* constants *)
   let null = Null
 
+  (* constructors *)
   let stderr
     ?(clock : (unit -> string) option @ portable = Some utc_iso8601_now)
     ~format
@@ -299,6 +282,12 @@ module Sink = struct
 
   let create_buffer () = create_buffer_stamped None
 
+  let create_text_buffer ~format () =
+    let b = make_guarded (fun () -> Buffer.create 256) in
+    b, Text_buffer { format; buf = b }
+  ;;
+
+  (* functions *)
   let clock_of = function
     | Stderr { clock; _ } | Entry_buffer { clock; _ } -> clock
     | Null | Text_buffer _ -> None
@@ -316,11 +305,6 @@ module Sink = struct
   ;;
 
   let buffer_clear (b : buffer) : unit = with_guarded b (fun r -> r := [])
-
-  let create_text_buffer ~format () =
-    let b = make_guarded (fun () -> Buffer.create 256) in
-    b, Text_buffer { format; buf = b }
-  ;;
 
   let text_buffer_contents (b : text_buffer) : string =
     extract_guarded b (fun buf -> Buffer.contents buf)
@@ -362,13 +346,40 @@ module Sink = struct
   ;;
 end
 
-(* - Logger Instances & PPX Backend ----------------------------------------- *)
+(* - types section - *)
 
 type t =
   { min_level_rank : int Atomic.t
   ; tags : (string * string) list
   ; sink : Sink.t
   }
+
+(* - functions section - *)
+
+let level_to_string = function
+  | Debug -> "debug"
+  | Info -> "info"
+  | Warn -> "warn"
+  | Error -> "error"
+  | Off -> "off"
+;;
+
+let level_of_string s =
+  match String.lowercase_ascii (String.trim s) with
+  | "debug" -> Some Debug
+  | "info" -> Some Info
+  | "warn" | "warning" -> Some Warn
+  | "error" -> Some Error
+  | "off" | "none" | "quiet" -> Some Off
+  | _ -> None
+;;
+
+let format_of_string s =
+  match String.lowercase_ascii (String.trim s) with
+  | "text" -> Some Text
+  | "sexp" -> Some Sexp
+  | _ -> None
+;;
 
 let create ?(tags = []) ~min_level ~sink () =
   { min_level_rank = Atomic.make (level_rank min_level); tags; sink }
@@ -424,16 +435,23 @@ let emit_message
     Sink.emit t.sink entry)
 ;;
 
+(* - modules section - *)
+
 module Syntax = struct
   module Ppx_log_syntax = struct
+    (* types *)
     type time = string
 
     module Instance = struct
+      (* types *)
       type nonrec t = t
       type return_type = unit
 
-      let[@inline always] [@zero_alloc strict] would_log t lvl = would_log t lvl
+      (* constants *)
       let default = ()
+
+      (* functions *)
+      let[@inline always] [@zero_alloc strict] would_log t lvl = would_log t lvl
 
       let message ?level ?time ?tags t data source =
         emit_message ?level ?time ?tags t data source
@@ -441,10 +459,14 @@ module Syntax = struct
     end
 
     module Global = struct
+      (* types *)
       type return_type = [ `Do_not_use_global_logging__pass_an_explicit_Atome_log_t ]
 
-      let would_log (_ : Ppx_log_types.Level.t option) = false
+      (* constants *)
       let default = `Do_not_use_global_logging__pass_an_explicit_Atome_log_t
+
+      (* functions *)
+      let would_log (_ : Ppx_log_types.Level.t option) = false
 
       let message
         ?level:(_ : Ppx_log_types.Level.t option)
