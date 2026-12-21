@@ -21,6 +21,10 @@ impl GpuSp3Solver<'_> {
     ///
     /// # Errors
     /// Returns [`CudaError`] on BSR validation or CUDA timing failures.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "benchmarks full and compact SP3 SpMV/dot variants under one CUDA timing pass"
+    )]
     pub fn bench_spmv_and_dot(
         &self,
         bsr: &Bsr2x2MatrixF64,

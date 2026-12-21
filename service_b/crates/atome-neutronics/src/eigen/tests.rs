@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test fixtures")]
 
-use super::operator::FlatScatter;
+use super::operator::StateScatter;
 use super::schur::{
     real_schur_qr, schur_block_score, schur_frobenius_norm, sort_schur_descending,
 };
@@ -1155,13 +1155,14 @@ fn upscatter_test_xs() -> MacroXsField {
 fn lazy_scatter_transpose_is_bitwise_identical_to_cellwise_csr_transpose() {
     let xs = upscatter_test_xs();
     let ng = xs.n_groups;
-    let flat = FlatScatter::build(&xs).unwrap();
+    let state = StateScatter::build(&xs).unwrap();
     let mut xs_t = xs.clone();
     for m in xs_t.state_sig_s0_mut() {
         *m = Arc::new(m.transpose().unwrap());
     }
-    let expected = FlatScatter::build(&xs_t).unwrap();
-    let got = flat.transpose_cells(xs.n_cells, ng).unwrap();
+    let expected = StateScatter::build(&xs_t).unwrap().to_flat(ng).unwrap();
+    let got_state = state.transpose_states(ng).unwrap();
+    let got = got_state.to_flat(ng).unwrap();
     assert_eq!(got.indptr, expected.indptr);
     assert_eq!(got.other, expected.other);
     assert_eq!(got.values.len(), expected.values.len());
@@ -1457,4 +1458,125 @@ fn space_time_1g_cmfd_satisfies_galerkin_identity_and_cuts_gmres_iters() {
         it_cmfd < it_plain,
         "1G-CMFD must reduce GMRES iters (got cmfd={it_cmfd}, plain={it_plain})"
     );
+}
+
+#[test]
+fn steady_compact_operator_matches_full_bitwise() {
+    let coords = atome_mesh::hex_ring_coords(1);
+    let regs2d = vec![0_usize; coords.len()];
+    let base = atome_mesh::Hex2dMesh::new(
+        &coords,
+        &regs2d,
+        17.0,
+        atome_mesh::HexSubdivision::Tri(1),
+        None,
+        atome_mesh::BoundaryCond::Vacuum,
+    )
+    .unwrap();
+    let mesh = atome_mesh::HexZMesh::new(
+        base,
+        vec![0.0, 10.0, 20.0, 30.0],
+        None,
+        atome_mesh::BoundaryCond::Vacuum,
+    )
+    .unwrap();
+    let nc = mesh.num_cells();
+    let ng = 3_usize;
+    let s0 = Arc::new(atome_data::CsrMatrixF64 {
+        n_rows: 3,
+        n_cols: 3,
+        indptr: vec![0, 1, 3, 5],
+        indices: vec![0, 0, 1, 1, 2],
+        values: vec![0.10, 0.04, 0.12, 0.05, 0.15],
+    });
+    let xs = atome_data::MacroXsField::from_cell_arrays(
+        nc,
+        ng,
+        1,
+        atome_data::MacroXsArrays {
+            sig_t: vec![0.35; nc * ng],
+            sig_tr: vec![0.30; nc * ng],
+            sig_t2: vec![0.45; nc * ng],
+            d0: vec![1.1; nc * ng],
+            d2: vec![0.5; nc * ng],
+            sig_a: vec![0.05; nc * ng],
+            nu_sig_f: vec![0.08; nc * ng],
+            kappa_prompt_sig_f: vec![1.2e-12; nc * ng],
+            kappa_decay_sig_f: vec![0.5e-13; nc * ng],
+            chi: [0.7, 0.2, 0.1].repeat(nc),
+            chi_p: [0.7, 0.2, 0.1].repeat(nc),
+            chi_d: [0.7, 0.2, 0.1].repeat(nc),
+            beta_i: vec![0.0035; nc],
+            inv_vel: vec![1.0e-7; nc * ng],
+            sig_s0: vec![s0; nc],
+        },
+    )
+    .unwrap();
+    let pat = crate::sp3::MeshSparsityPattern::build(&mesh).unwrap();
+    let full = MultiGroupOperator::assemble_with_pattern(
+        TransportMode::TransportSp3,
+        &mesh,
+        &xs,
+        PrecondKind::BlockJacobi,
+        &pat,
+    )
+    .unwrap();
+    let compact = MultiGroupOperator::assemble_steady_compact_with_pattern(
+        &mesh,
+        &xs,
+        PrecondKind::BlockJacobi,
+        &pat,
+    )
+    .unwrap();
+    assert_eq!(compact.cell_pattern(), full.cell_pattern());
+    for g in 0..ng {
+        let a = full.within_group_sp3_compact(g).unwrap();
+        let b = compact.within_group_sp3_compact(g).unwrap();
+        assert!(
+            a.diag
+                .iter()
+                .flatten()
+                .zip(b.diag.iter().flatten())
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+        );
+        assert!(
+            a.off_vals
+                .iter()
+                .flatten()
+                .zip(b.off_vals.iter().flatten())
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+        );
+    }
+    let sv_a = full.state_scatter_parts(false).unwrap();
+    let sv_b = compact.state_scatter_parts(false).unwrap();
+    assert_eq!(sv_a.cell_to_state, sv_b.cell_to_state);
+    assert_eq!(sv_a.state_indptr, sv_b.state_indptr);
+    assert_eq!(sv_a.state_other, sv_b.state_other);
+    assert_eq!(sv_a.state_values, sv_b.state_values);
+    let fv_a = full.flat_scatter_parts(false).unwrap();
+    let fv_b = compact.flat_scatter_parts(false).unwrap();
+    assert_eq!(fv_a.indptr, fv_b.indptr);
+    assert_eq!(fv_a.other, fv_b.other);
+    assert_eq!(fv_a.values, fv_b.values);
+    let x: Vec<f64> = (0..full.total_dof())
+        .map(|k| 1.0 + 0.01 * usize_to_f64(k % 37))
+        .collect();
+    let mx_a = full.apply_m(&x).unwrap();
+    let mx_b = compact.apply_m(&x).unwrap();
+    assert!(
+        mx_a.iter()
+            .zip(&mx_b)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    let fx_a = full.apply_f(&x).unwrap();
+    let fx_b = compact.apply_f(&x).unwrap();
+    assert!(
+        fx_a.iter()
+            .zip(&fx_b)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert!(compact.cell_prompt_and_decay_power(&x).is_err());
+    assert!(compact.apply_f_prompt(&x).is_err());
+    assert!(compact.apply_v_inv(&x).is_err());
+    assert!(compact.adjoint_parts().is_err());
 }

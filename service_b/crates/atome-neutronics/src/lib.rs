@@ -38,6 +38,7 @@ pub use cmfd::resident::{
     solve_adjoint_cmfd_resident_partitioned, solve_eigenvalue_cmfd_resident,
     solve_eigenvalue_cmfd_resident_batched,
     solve_eigenvalue_cmfd_resident_batched_streaming,
+    solve_eigenvalue_cmfd_resident_batched_streaming_pipelined,
     solve_eigenvalue_cmfd_resident_partitioned,
 };
 pub use cmfd::{
@@ -52,7 +53,8 @@ pub use cmfd::{
 pub use eigen::{
     AssembleProfile, EigenConfig, EigenProfile, EigenSolution, EigenSolverKind,
     FlatScatterView, FvmNeutronicsSolver, KineticsParams, MultiGroupOperator,
-    NeutronicsOperator, compute_kinetics_params, exact_perturbation_rho, normalize_power,
+    NeutronicsOperator, StateScatterView, compute_kinetics_params,
+    exact_perturbation_rho, normalize_power,
 };
 pub use envelope::BlockEnvelopeCholesky;
 pub use krylov::{

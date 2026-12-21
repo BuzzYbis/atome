@@ -155,6 +155,13 @@ pub(crate) enum FaceSparsitySlots {
     },
 }
 
+/// Precomputed compact off-diagonal value-array indices touched by one mesh face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactFaceSlots {
+    Interior { k_off_ij: usize, k_off_ji: usize },
+    Boundary,
+}
+
 // - structures section                                                               - //
 
 /// Immutable precomputed BSR/CSR sparsity graph, face lookup slots, and `C7` transpose permutation
@@ -163,10 +170,15 @@ pub(crate) enum FaceSparsitySlots {
 pub struct MeshSparsityPattern {
     n_cells: usize,
     n_faces: usize,
-    indptr: Vec<u32>,
-    indices: Vec<u32>,
+    indptr: Arc<[u32]>,
+    indices: Arc<[u32]>,
     diag_slot: Vec<usize>,
     face_slots: Vec<FaceSparsitySlots>,
+    compact_off_ptr: Arc<[u32]>,
+    compact_lower_end: Arc<[u32]>,
+    compact_off_cols: Arc<[u32]>,
+    compact_face_slots: Vec<CompactFaceSlots>,
+    compact_valid: bool,
 }
 
 // - functions section                                                                - //
@@ -301,13 +313,25 @@ impl MeshSparsityPattern {
                 "symmetric mesh pattern transpose mismatch".to_string(),
             ));
         }
+        let (
+            compact_off_ptr,
+            compact_lower_end,
+            compact_off_cols,
+            compact_face_slots,
+            compact_valid,
+        ) = build_compact_pattern_and_slots(n_cells, faces, &indptr, &indices)?;
         Ok(Self {
             n_cells,
             n_faces: faces.len(),
-            indptr,
-            indices,
+            indptr: Arc::from(indptr),
+            indices: Arc::from(indices),
             diag_slot,
             face_slots,
+            compact_off_ptr: Arc::from(compact_off_ptr),
+            compact_lower_end: Arc::from(compact_lower_end),
+            compact_off_cols: Arc::from(compact_off_cols),
+            compact_face_slots,
+            compact_valid,
         })
     }
 
@@ -337,6 +361,36 @@ impl MeshSparsityPattern {
     }
 
     #[must_use]
+    pub(crate) fn indptr_arc(&self) -> Arc<[u32]> {
+        Arc::clone(&self.indptr)
+    }
+
+    #[must_use]
+    pub(crate) fn indices_arc(&self) -> Arc<[u32]> {
+        Arc::clone(&self.indices)
+    }
+
+    #[must_use]
+    pub(crate) fn compact_valid(&self) -> bool {
+        self.compact_valid
+    }
+
+    #[must_use]
+    pub(crate) fn compact_off_ptr_arc(&self) -> Arc<[u32]> {
+        Arc::clone(&self.compact_off_ptr)
+    }
+
+    #[must_use]
+    pub(crate) fn compact_lower_end_arc(&self) -> Arc<[u32]> {
+        Arc::clone(&self.compact_lower_end)
+    }
+
+    #[must_use]
+    pub(crate) fn compact_off_cols_arc(&self) -> Arc<[u32]> {
+        Arc::clone(&self.compact_off_cols)
+    }
+
+    #[must_use]
     pub(crate) fn diag_slot(&self, cell: usize) -> usize {
         self.diag_slot[cell]
     }
@@ -362,6 +416,58 @@ impl MeshSparsityPattern {
         }
         Ok(())
     }
+}
+
+/// Built compact `C18` sparsity layout and per-face slot indices for a mesh.
+type CompactPatternBuild = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<CompactFaceSlots>, bool);
+
+/// Builds and `C18`-validates the strict lower/upper off-diagonal compact pattern and per-face
+/// slot indices once per mesh.
+fn build_compact_pattern_and_slots(
+    n_cells: usize,
+    faces: &[FaceDescriptor],
+    indptr: &[u32],
+    indices: &[u32],
+) -> Result<CompactPatternBuild, NeutronicsError> {
+    let n_off_est = indices.len().saturating_sub(n_cells);
+    let mut off_ptr = Vec::with_capacity(n_cells + 1);
+    let mut lower_end = Vec::with_capacity(n_cells);
+    let mut off_cols = Vec::with_capacity(n_off_est);
+    off_ptr.push(0_u32);
+    for r in 0..n_cells {
+        let (s, e) = csr_row_range(indptr, r);
+        let mut lower = usize_to_u32(off_cols.len())?;
+        for &c in &indices[s..e] {
+            let cu = u32_to_usize(c);
+            if cu == r {
+                lower = usize_to_u32(off_cols.len())?;
+                continue;
+            }
+            if cu < r {
+                lower = usize_to_u32(off_cols.len() + 1)?;
+            }
+            off_cols.push(c);
+        }
+        lower_end.push(lower);
+        off_ptr.push(usize_to_u32(off_cols.len())?);
+    }
+    let valid = atome_kernel::split::validate_strict_split(
+        n_cells, &off_ptr, &off_cols, &lower_end,
+    ) && !off_cols.is_empty();
+    let mut compact_face_slots = Vec::with_capacity(if valid { faces.len() } else { 0 });
+    if valid {
+        for f in faces {
+            let slot = match f.kind {
+                FaceKind::Interior { neighbor, .. } => CompactFaceSlots::Interior {
+                    k_off_ij: find_bsr_slot(&off_ptr, &off_cols, f.owner, neighbor)?,
+                    k_off_ji: find_bsr_slot(&off_ptr, &off_cols, neighbor, f.owner)?,
+                },
+                FaceKind::Boundary(_) => CompactFaceSlots::Boundary,
+            };
+            compact_face_slots.push(slot);
+        }
+    }
+    Ok((off_ptr, lower_end, off_cols, compact_face_slots, valid))
 }
 
 /// Validates mesh graph topology (`C4`) and constructs the symmetric sorted BSR/CSR pattern (`C5`).
@@ -812,11 +918,124 @@ fn assemble_sp3_with_pattern_core(
     Ok((
         Bsr2x2MatrixF64 {
             n_cells: usize_to_u32(n_cells)?,
-            indptr: pattern.indptr.clone(),
-            indices: pattern.indices.clone(),
+            indptr: pattern.indptr.to_vec(),
+            indices: pattern.indices.to_vec(),
             blocks,
         },
         rhs,
+    ))
+}
+
+/// Assembles the symmetric `times-5` scaled within-group operator directly into a
+/// [`crate::krylov::CompactSp3`] matrix using precomputed `C18` compact face slots, bypassing
+/// full `2x2` BSR allocation and conversion.
+pub(crate) fn assemble_compact_sp3_with_pattern_no_rhs(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    sig_s0_diag: &[f64],
+    group: usize,
+    pattern: &MeshSparsityPattern,
+) -> Result<crate::krylov::CompactSp3, NeutronicsError> {
+    if !pattern.compact_valid {
+        return Err(NeutronicsError::InvalidInput(
+            "MeshSparsityPattern does not carry a valid C18 compact SP3 layout"
+                .to_string(),
+        ));
+    }
+    let n_cells = mesh.num_cells();
+    let ng = xs.n_groups;
+    let mut diag = vec![[0.0_f64; 4]; n_cells];
+    let mut off_vals = vec![[0.0_f64; 2]; pattern.compact_off_cols.len()];
+    let mut d0_g = Vec::with_capacity(n_cells);
+    let mut d2_g = Vec::with_capacity(n_cells);
+    let volumes = mesh.cell_volumes();
+    let bz2 = mesh.axial_buckling_sq().unwrap_or(0.0);
+    for (i, (&v, blk)) in volumes
+        .iter()
+        .zip(diag.iter_mut())
+        .enumerate()
+        .take(n_cells)
+    {
+        let s = xs.state_of_cell(i);
+        let idx = s * ng + group;
+        let sig_t = xs.state_sig_t()[idx];
+        let sig_r = sig_t - sig_s0_diag[idx];
+        let sig_t2 = xs.state_sig_t2()[idx];
+        let d0 = xs.state_d0()[idx];
+        let d2 = xs.state_d2()[idx];
+        d0_g.push(d0);
+        d2_g.push(d2);
+        blk[0] += v * (sig_r + d0 * bz2);
+        blk[1] += -2.0 * v * sig_r;
+        blk[2] += -2.0 * v * sig_r;
+        blk[3] += v * (4.0 * sig_r + 5.0 * sig_t2 + 5.0 * d2 * bz2);
+    }
+    for (f, slot) in mesh.faces().iter().zip(pattern.compact_face_slots.iter()) {
+        let i = f.owner;
+        let area = f.area_cm2;
+        if area == 0.0 {
+            continue;
+        }
+        validate_face_geom(f)?;
+        let d0_i = d0_g[i];
+        let d2_i = d2_g[i];
+        match (&f.kind, *slot) {
+            (
+                FaceKind::Interior {
+                    neighbor,
+                    d_neighbor_cm,
+                },
+                CompactFaceSlots::Interior { k_off_ij, k_off_ji },
+            ) => {
+                let j = *neighbor;
+                let dj = *d_neighbor_cm;
+                if dj <= 0.0 || !dj.is_finite() {
+                    return Err(NeutronicsError::InvalidInput(
+                        "invalid interior neighbor distance".to_string(),
+                    ));
+                }
+                let tau0 = area / (f.d_owner_cm / d0_i + dj / d0_g[j]);
+                let five_tau2 = 5.0 * (area / (f.d_owner_cm / d2_i + dj / d2_g[j]));
+                diag[i][0] += tau0;
+                diag[i][3] += five_tau2;
+                diag[j][0] += tau0;
+                diag[j][3] += five_tau2;
+                off_vals[k_off_ij][0] -= tau0;
+                off_vals[k_off_ij][1] -= five_tau2;
+                off_vals[k_off_ji][0] -= tau0;
+                off_vals[k_off_ji][1] -= five_tau2;
+            }
+            (FaceKind::Boundary(bc), CompactFaceSlots::Boundary) => {
+                assemble_sp3_boundary_face(
+                    bc,
+                    (group, ng),
+                    (area, f.d_owner_cm, d0_i, d2_i),
+                    i,
+                    &mut diag[i],
+                    None,
+                )?;
+            }
+            _ => {
+                return Err(NeutronicsError::InvalidInput(
+                    "MeshSparsityPattern compact face kind mismatch".to_string(),
+                ));
+            }
+        }
+    }
+    if diag.iter().flatten().any(|v| !v.is_finite())
+        || off_vals.iter().flatten().any(|v| !v.is_finite())
+    {
+        return Err(NeutronicsError::InvalidInput(
+            "within-group compact SP3: non-finite entry".to_string(),
+        ));
+    }
+    Ok(crate::krylov::CompactSp3::from_prevalidated_parts(
+        n_cells,
+        diag,
+        Arc::clone(&pattern.compact_off_ptr),
+        Arc::clone(&pattern.compact_lower_end),
+        Arc::clone(&pattern.compact_off_cols),
+        off_vals,
     ))
 }
 
@@ -872,8 +1091,8 @@ fn assemble_sp3_with_pattern_no_rhs(
     }
     Ok(Bsr2x2MatrixF64 {
         n_cells: usize_to_u32(n_cells)?,
-        indptr: pattern.indptr.clone(),
-        indices: pattern.indices.clone(),
+        indptr: pattern.indptr.to_vec(),
+        indices: pattern.indices.to_vec(),
         blocks,
     })
 }
@@ -1049,8 +1268,8 @@ fn assemble_p1_with_pattern_core(
         CsrMatrixF64 {
             n_rows: n_cells_u32,
             n_cols: n_cells_u32,
-            indptr: pattern.indptr.clone(),
-            indices: pattern.indices.clone(),
+            indptr: pattern.indptr.to_vec(),
+            indices: pattern.indices.to_vec(),
             values,
         },
         rhs,
@@ -2621,5 +2840,94 @@ mod tests {
             assemble_within_group_p1(&mesh, &xs, 0).unwrap();
         assert_eq!(p1_exp_pat, p1_exp_dir);
         assert_eq!(p1_exp_rhs_pat, p1_exp_rhs_dir);
+    }
+
+    #[test]
+    fn assemble_compact_sp3_matches_bsr_bitwise() {
+        let coords = atome_mesh::hex_ring_coords(1);
+        let regs2d = vec![0_usize; coords.len()];
+        let base_hex = Hex2dMesh::new(
+            &coords,
+            &regs2d,
+            17.0,
+            HexSubdivision::Hex1,
+            None,
+            BoundaryCond::albedo([0.2]),
+        )
+        .unwrap();
+        let mesh_hex = HexZMesh::new(
+            base_hex,
+            vec![0.0, 10.0, 20.0, 30.0],
+            None,
+            BoundaryCond::Vacuum,
+        )
+        .unwrap();
+        let base_tri = Hex2dMesh::new(
+            &coords,
+            &regs2d,
+            17.0,
+            HexSubdivision::Tri(1),
+            None,
+            BoundaryCond::albedo([0.2]),
+        )
+        .unwrap();
+        let mesh_tri = HexZMesh::new(
+            base_tri,
+            vec![0.0, 10.0, 20.0, 30.0],
+            None,
+            BoundaryCond::Vacuum,
+        )
+        .unwrap();
+        for (label, mesh) in [("hex1", &mesh_hex), ("tri1", &mesh_tri)] {
+            let nc = mesh.num_cells();
+            let mut xs = homogeneous_xs(nc, 0.30, 0.24, 0.27, 1.5, 0.65);
+            for i in 0..nc {
+                if i % 3 == 1 {
+                    xs.state_sig_t_mut()[i] = 0.24;
+                    xs.state_d0_mut()[i] = 1.9;
+                    xs.state_d2_mut()[i] = 0.85;
+                    xs.state_sig_t2_mut()[i] = 0.22;
+                    Arc::make_mut(&mut xs.state_sig_s0_mut()[i]).values[0] = 0.19;
+                }
+            }
+            let pat = MeshSparsityPattern::build(mesh).unwrap();
+            let (sig_s0_diag, _) =
+                validate_mesh_and_xs_all_groups(mesh, &xs, &pat).unwrap();
+            let bsr = assemble_sp3_with_pattern_no_rhs(mesh, &xs, &sig_s0_diag, 0, &pat)
+                .unwrap();
+            let from_bsr = crate::krylov::CompactSp3::try_from_bsr(&bsr)
+                .unwrap()
+                .expect("compact from bsr");
+            let direct = assemble_compact_sp3_with_pattern_no_rhs(
+                mesh,
+                &xs,
+                &sig_s0_diag,
+                0,
+                &pat,
+            )
+            .unwrap();
+            let a = from_bsr.as_view();
+            let b = direct.as_view();
+            assert_eq!(a.n_cells, b.n_cells, "{label}");
+            assert_eq!(a.off_ptr, b.off_ptr, "{label}");
+            assert_eq!(a.lower_end, b.lower_end, "{label}");
+            assert_eq!(a.off_cols, b.off_cols, "{label}");
+            assert!(
+                a.diag
+                    .iter()
+                    .flatten()
+                    .zip(b.diag.iter().flatten())
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{label} diag bits mismatch"
+            );
+            assert!(
+                a.off_vals
+                    .iter()
+                    .flatten()
+                    .zip(b.off_vals.iter().flatten())
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{label} off_vals bits mismatch"
+            );
+        }
     }
 }

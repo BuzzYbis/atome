@@ -765,9 +765,9 @@ let test_core_spectrum_bare_slab () =
     Alcotest.(check (float (1e-3 *. (s12 /. a2)))) "phi2 / phi1" (s12 /. a2) ratio
 ;;
 
-(** [Core_spectrum.spx_layout]: axial layers and region of a rod, a fuel and a diluent
-    column (rods withdrawn: follower in and below the active core, absorber above); a
-    region the bundle lacks is an error. *)
+(** [Core_spectrum.spx_layout]: explicit 6-layer layout and default 18-layer layout for a
+    rod, a fuel and a diluent column (rods withdrawn: follower in and below the active
+    core, absorber above); invalid counts and missing regions return errors. *)
 let test_core_spectrum_layout () =
   let names =
     [| "na_plenum"; "ax_blanket"; "ic_mox"; "scp_foll"; "scp_abs"; "dimep_dil" |]
@@ -788,35 +788,103 @@ let test_core_spectrum_layout () =
      ; { q = 0; r = 1; zone = Diluent }
     |]
   in
-  match Core_spectrum.spx_layout ~n_active:2 ~pitch_cm:17.9 ~region cols with
-  | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
-  | Ok l ->
-    Alcotest.(check (array (float 1e-12)))
-      "layer edges"
-      [| 0.0; 20.0; 50.0; 100.0; 150.0; 180.0; 200.0 |]
-      l.z_edges_cm;
-    let column c = Array.init 6 (fun iz -> names.(l.node_region.((iz * 3) + c))) in
-    Alcotest.(check (array string))
-      "rod column"
-      [| "scp_foll"; "scp_foll"; "scp_foll"; "scp_foll"; "scp_abs"; "scp_abs" |]
-      (column 0);
-    Alcotest.(check (array string))
-      "fuel column"
-      [| "na_plenum"; "ax_blanket"; "ic_mox"; "ic_mox"; "ax_blanket"; "na_plenum" |]
-      (column 1);
-    Alcotest.(check (array string)) "diluent column" (Array.make 6 "dimep_dil") (column 2);
-    Alcotest.(check bool)
-      "missing region is an error"
-      true
-      (Result.is_error
-         (Core_spectrum.spx_layout
-            ~pitch_cm:17.9
-            ~region
-            [| { q = 0; r = 0; zone = Reflector } |]))
+  (match
+     Core_spectrum.spx_layout
+       ~n_active:2
+       ~n_blanket:1
+       ~n_plenum:1
+       ~pitch_cm:17.9
+       ~region
+       cols
+   with
+   | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
+   | Ok l ->
+     Alcotest.(check (array (float 1e-12)))
+       "explicit 6-layer edges"
+       [| 0.0; 20.0; 50.0; 100.0; 150.0; 180.0; 200.0 |]
+       l.z_edges_cm;
+     let column c = Array.init 6 (fun iz -> names.(l.node_region.((iz * 3) + c))) in
+     Alcotest.(check (array string))
+       "rod column"
+       [| "scp_foll"; "scp_foll"; "scp_foll"; "scp_foll"; "scp_abs"; "scp_abs" |]
+       (column 0);
+     Alcotest.(check (array string))
+       "fuel column"
+       [| "na_plenum"; "ax_blanket"; "ic_mox"; "ic_mox"; "ax_blanket"; "na_plenum" |]
+       (column 1);
+     Alcotest.(check (array string))
+       "diluent column"
+       (Array.make 6 "dimep_dil")
+       (column 2));
+  (match Core_spectrum.spx_layout ~pitch_cm:17.9 ~region cols with
+   | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
+   | Ok l ->
+     let expected_edges =
+       [| 0.0
+        ; 10.0
+        ; 20.0
+        ; 30.0
+        ; 40.0
+        ; 50.0
+        ; 62.5
+        ; 75.0
+        ; 87.5
+        ; 100.0
+        ; 112.5
+        ; 125.0
+        ; 137.5
+        ; 150.0
+        ; 160.0
+        ; 170.0
+        ; 180.0
+        ; 190.0
+        ; 200.0
+       |]
+     in
+     Alcotest.(check int) "default 18 layers" 19 (Array.length l.z_edges_cm);
+     Alcotest.(check (array (float 1e-12)))
+       "default 18-layer edges"
+       expected_edges
+       l.z_edges_cm;
+     let column c = Array.init 18 (fun iz -> names.(l.node_region.((iz * 3) + c))) in
+     let fuel_expected =
+       Array.concat
+         [ Array.make 2 "na_plenum"
+         ; Array.make 3 "ax_blanket"
+         ; Array.make 8 "ic_mox"
+         ; Array.make 3 "ax_blanket"
+         ; Array.make 2 "na_plenum"
+         ]
+     in
+     let rod_expected =
+       Array.concat [ Array.make 13 "scp_foll"; Array.make 5 "scp_abs" ]
+     in
+     Alcotest.(check (array string)) "default rod column" rod_expected (column 0);
+     Alcotest.(check (array string)) "default fuel column" fuel_expected (column 1);
+     Alcotest.(check (array string))
+       "default diluent column"
+       (Array.make 18 "dimep_dil")
+       (column 2));
+  Alcotest.(check bool)
+    "missing region is an error"
+    true
+    (Result.is_error
+       (Core_spectrum.spx_layout
+          ~pitch_cm:17.9
+          ~region
+          [| { q = 0; r = 0; zone = Reflector } |]));
+  Alcotest.(check bool)
+    "n_blanket=0 is an error"
+    true
+    (Result.is_error (Core_spectrum.spx_layout ~n_blanket:0 ~pitch_cm:17.9 ~region cols));
+  Alcotest.(check bool)
+    "n_plenum=0 is an error"
+    true
+    (Result.is_error (Core_spectrum.spx_layout ~n_plenum:0 ~pitch_cm:17.9 ~region cols))
 ;;
 
 (** Checks [Core_spectrum] symmetry across unequal axial layers, warm-start convergence
-    from [~init_phi], and 60-degree hex rotation invariance of radial currents. *)
+    from [~init_phi], and 60-degree hex rotation invariance of radial and face currents. *)
 let test_core_spectrum_symmetry_warm_rotation () =
   let fuel : Core_spectrum.region_data =
     { sig_rem = [| 0.03 |]
@@ -877,7 +945,7 @@ let test_core_spectrum_symmetry_warm_rotation () =
           true
           (sw.outers <= s1.outers && sw.outers <= 2))
    | Error e, _ | _, Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e));
-  (* 3. Hex 60-degree rotation invariance of radial current. *)
+  (* 3. Hex 60-degree rotation invariance of radial and face-resolved RMS currents. *)
   let solve_dir q r =
     let l : Core_spectrum.layout =
       { pitch_cm = 17.9
@@ -888,15 +956,176 @@ let test_core_spectrum_symmetry_warm_rotation () =
     in
     match Core_spectrum.solve ~tol:1e-10 ~max_outer:200 l regs ~init with
     | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
-    | Ok s -> s.region_current_radial.(0).(0), s.region_current_radial.(1).(0)
+    | Ok s ->
+      ( s.region_current_radial.(0).(0)
+      , s.region_current_radial.(1).(0)
+      , s.region_current_face.(0).(0)
+      , s.region_current_face.(1).(0) )
   in
-  let r0_f, r0_r = solve_dir 1 0 in
-  let r1_f, r1_r = solve_dir 0 1 in
-  let r2_f, r2_r = solve_dir (-1) 1 in
+  let r0_f, r0_r, f0_f, f0_r = solve_dir 1 0 in
+  let r1_f, r1_r, f1_f, f1_r = solve_dir 0 1 in
+  let r2_f, r2_r, f2_f, f2_r = solve_dir (-1) 1 in
   Alcotest.(check (float 1e-11)) "radial J rotation 60 fuel" r0_f r1_f;
   Alcotest.(check (float 1e-11)) "radial J rotation 120 fuel" r0_f r2_f;
   Alcotest.(check (float 1e-11)) "radial J rotation 60 refl" r0_r r1_r;
-  Alcotest.(check (float 1e-11)) "radial J rotation 120 refl" r0_r r2_r
+  Alcotest.(check (float 1e-11)) "radial J rotation 120 refl" r0_r r2_r;
+  Alcotest.(check bool) "face J positive fuel" true (f0_f > 0.0);
+  Alcotest.(check bool) "face J positive refl" true (f0_r > 0.0);
+  Alcotest.(check (float 1e-11)) "face J rotation 60 fuel" f0_f f1_f;
+  Alcotest.(check (float 1e-11)) "face J rotation 120 fuel" f0_f f2_f;
+  Alcotest.(check (float 1e-11)) "face J rotation 60 refl" f0_r f1_r;
+  Alcotest.(check (float 1e-11)) "face J rotation 120 refl" f0_r f2_r
+;;
+
+(** Symmetric 7-assembly colorset (central diluent channel surrounded by 6 identical fuel
+    assemblies): verifies that the cell-center projected radial current cancels to zero
+    under 6-face symmetry while [region_current_face] stays strictly positive for both
+    fast in-streaming (g=0) and slowed-down counter-flow (g=1). *)
+let test_core_spectrum_symmetric_channel_face_current () =
+  let fuel : Core_spectrum.region_data =
+    { sig_rem = [| 0.025; 0.08 |]
+    ; diff = [| 1.4; 0.9 |]
+    ; nu_sig_f = [| 0.04; 0.06 |]
+    ; chi = [| 1.0; 0.0 |]
+    ; scat_indptr = [| 0; 0; 1 |]
+    ; scat_src = [| 0 |]
+    ; scat_val = [| 0.01 |]
+    }
+  in
+  let chan : Core_spectrum.region_data =
+    { sig_rem = [| 0.04; 0.01 |]
+    ; diff = [| 1.8; 1.2 |]
+    ; nu_sig_f = [| 0.0; 0.0 |]
+    ; chi = [| 0.0; 0.0 |]
+    ; scat_indptr = [| 0; 0; 1 |]
+    ; scat_src = [| 0 |]
+    ; scat_val = [| 0.035 |]
+    }
+  in
+  let cols : Core_spectrum.assembly array =
+    [| { q = 0; r = 0; zone = Diluent }
+     ; { q = 1; r = 0; zone = Inner_core }
+     ; { q = -1; r = 0; zone = Inner_core }
+     ; { q = 0; r = 1; zone = Inner_core }
+     ; { q = 0; r = -1; zone = Inner_core }
+     ; { q = 1; r = -1; zone = Inner_core }
+     ; { q = -1; r = 1; zone = Inner_core }
+    |]
+  in
+  let layout : Core_spectrum.layout =
+    { pitch_cm = 17.9
+    ; cols
+    ; z_edges_cm = [| 0.0; 100.0 |]
+    ; node_region = [| 1; 0; 0; 0; 0; 0; 0 |]
+    }
+  in
+  match
+    Core_spectrum.solve
+      ~tol:1e-10
+      ~max_outer:200
+      layout
+      [| fuel; chan |]
+      ~init:[| [| 1.0; 0.3 |]; [| 0.8; 0.5 |] |]
+  with
+  | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
+  | Ok sol ->
+    Alcotest.(check (float 1e-12))
+      "symmetric channel projected radial J cancels (g0)"
+      0.0
+      sol.region_current_radial.(1).(0);
+    Alcotest.(check (float 1e-12))
+      "symmetric channel projected radial J cancels (g1)"
+      0.0
+      sol.region_current_radial.(1).(1);
+    Alcotest.(check bool)
+      "channel face J strictly positive for fast in-streaming (g0)"
+      true
+      (sol.region_current_face.(1).(0) > 0.0);
+    Alcotest.(check bool)
+      "channel face J strictly positive for slow counter-flow (g1)"
+      true
+      (sol.region_current_face.(1).(1) > 0.0)
+;;
+
+(** Verifies [Collapse.collapse_bundle_multiregion] with a 7-assembly [core_map] using the
+    default 18-layer [Core_spectrum.spx_layout] produces a valid, deterministic collapsed
+    bundle with channel face-current weighting enabled. *)
+let test_core_spectrum_collapse_channel_valid () =
+  let base = Synthetic.make_ecco33_smoke () in
+  let g = Array.length base.meta.energy_bounds_ev - 1 in
+  let region_ids =
+    [| "ic_mox"
+     ; "oc_mox"
+     ; "rad_blanket"
+     ; "ax_blanket"
+     ; "scp_abs"
+     ; "scp_foll"
+     ; "sac_abs"
+     ; "dimep_dil"
+     ; "steel_refl"
+     ; "na_plenum"
+    |]
+  in
+  let nr = Array.length region_ids in
+  let inv_vel_1 = Array.sub base.inv_velocity_s_per_cm 0 g in
+  let b : Types.bundle =
+    { base with
+      meta = { base.meta with region_ids }
+    ; inv_velocity_s_per_cm = Array.concat (List.init nr (fun _ -> inv_vel_1))
+    ; escape_xs =
+        { bell_factor = base.escape_xs.bell_factor
+        ; mean_chord_cm = Array.make nr 0.6
+        ; dancoff = Array.make (nr * g) 0.3
+        ; sigma_e_cm_inv = Array.make (nr * g) 1.0
+        }
+    ; sph_factors = [||]
+    ; pin_form_factors = [||]
+    ; region_nuclides = [||]
+    ; covariances = [||]
+    }
+  in
+  let core_map : Core_spectrum.assembly array * float =
+    ( [| { q = 0; r = 0; zone = Control_rod }
+       ; { q = 1; r = 0; zone = Inner_core }
+       ; { q = -1; r = 0; zone = Inner_core }
+       ; { q = 0; r = 1; zone = Inner_core }
+       ; { q = 0; r = -1; zone = Inner_core }
+       ; { q = 1; r = -1; zone = Inner_core }
+       ; { q = -1; r = 1; zone = Diluent }
+      |]
+    , 17.9 )
+  in
+  let target_bounds_ev =
+    [| b.meta.energy_bounds_ev.(0)
+     ; b.meta.energy_bounds_ev.(10)
+     ; b.meta.energy_bounds_ev.(20)
+     ; b.meta.energy_bounds_ev.(33)
+    |]
+  in
+  let run () =
+    match Collapse.collapse_bundle_multiregion ~core_map ~target_bounds_ev b with
+    | Error err -> Alcotest.fail (Atome_error.Collapse.to_string err)
+    | Ok res -> res
+  in
+  let r1 = run () in
+  let r2 = run () in
+  Alcotest.(check bool)
+    "collapsed bundle valid"
+    true
+    (Result.is_ok (Validate.validate_bundle r1));
+  Alcotest.(check int) "10 regions preserved" nr (Array.length r1.region_nuclides);
+  Array.iteri
+    (fun idx (rid1, nucs1) ->
+      let rid2, nucs2 = r2.region_nuclides.(idx) in
+      Alcotest.(check string) "region id deterministic" rid1 rid2;
+      Array.iteri
+        (fun k (n1 : Types.nuclide_data) ->
+          Alcotest.(check bool)
+            (Printf.sprintf "deterministic sigma_inf %s nuc %d" rid1 k)
+            true
+            (n1.sigma_inf = nucs2.(k).sigma_inf))
+        nucs1)
+    r1.region_nuclides
 ;;
 
 (** Verifies [Collapse.collapse_bundle_multiregion_branched] produces valid bundles with
@@ -1012,6 +1241,14 @@ let suite =
       "core_spectrum_symmetry_warm_rotation"
       `Quick
       test_core_spectrum_symmetry_warm_rotation
+  ; Alcotest.test_case
+      "core_spectrum_symmetric_channel_face_current"
+      `Quick
+      test_core_spectrum_symmetric_channel_face_current
+  ; Alcotest.test_case
+      "core_spectrum_collapse_channel_valid"
+      `Quick
+      test_core_spectrum_collapse_channel_valid
   ; Alcotest.test_case
       "ecco33_steel_self_shielding"
       `Quick

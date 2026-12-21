@@ -23,17 +23,17 @@ use crate::sp3::{MeshSparsityPattern, TransportMode};
 #[derive(Clone, Debug)]
 pub(super) struct CmfdMeshTopology {
     pub(super) n_cells: usize,
-    n_faces: usize,
-    cell_volumes: Vec<f64>,
-    bz2: f64,
+    pub(super) n_faces: usize,
+    pub(super) cell_volumes: Vec<f64>,
+    pub(super) bz2: f64,
     indptr: Vec<u32>,
     indices: Vec<u32>,
     diag_slots: Vec<usize>,
     ilu_plan: Option<SlabIluPlan>,
-    interior_faces: Vec<InteriorFaceSlot>,
-    boundary_faces: Vec<BoundaryFaceSlot>,
+    pub(super) interior_faces: Vec<InteriorFaceSlot>,
+    pub(super) boundary_faces: Vec<BoundaryFaceSlot>,
     /// `(owner, d_owner_cm, face_index)` for boundary faces (avoids borrowing `mesh`).
-    bnd_meta: Vec<(usize, f64, usize)>,
+    pub(super) bnd_meta: Vec<(usize, f64, usize)>,
 }
 
 impl CmfdMeshTopology {
@@ -346,7 +346,11 @@ pub(super) fn precompute_scatter_and_chi(
 
 /// Expands a state-indexed `[n_states * ng]` array to cell-major `[n_cells * ng]`, using
 /// `rayon` when `n_cells * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS`.
-fn expand_state_array_par(xs: &MacroXsField, state_arr: &[f64], ng: usize) -> Vec<f64> {
+pub(super) fn expand_state_array_par(
+    xs: &MacroXsField,
+    state_arr: &[f64],
+    ng: usize,
+) -> Vec<f64> {
     if xs.n_cells * ng < PRECOMPUTE_PAR_MIN_CELL_GROUPS {
         return xs.expand_state_array(state_arr, ng);
     }
@@ -444,6 +448,39 @@ pub(super) fn interior_face_conductances(
         tau0.par_chunks_mut(ng).zip(faces.par_iter()).all(face)
     } else {
         tau0.chunks_mut(ng).zip(faces).all(face)
+    };
+    if !valid {
+        return Err(NeutronicsError::InvalidInput(
+            "non-positive diffusion coefficient d0".to_string(),
+        ));
+    }
+    Ok(tau0)
+}
+
+/// Fine-group conductances `tau0[m * ng + g]` computed strictly for the coarse interior face
+/// members in `cif_fine`, skipping intra-node faces that cancel during aggregation.
+pub(super) fn cif_face_conductances(
+    interior_faces: &[InteriorFaceSlot],
+    cif_fine: &[(usize, f64)],
+    xs: &MacroXsField,
+) -> Result<Vec<f64>, NeutronicsError> {
+    let ng = xs.n_groups;
+    let mut tau0 = vec![0.0_f64; cif_fine.len() * ng];
+    let member = |(out, &(int_idx, _)): (&mut [f64], &(usize, f64))| -> bool {
+        let f = &interior_faces[int_idx];
+        let d0_i = xs.cell_d0(f.owner);
+        let d0_j = xs.cell_d0(f.neighbor);
+        let mut valid = true;
+        for ((t, &di), &dj) in out.iter_mut().zip(d0_i).zip(d0_j) {
+            valid &= !(di <= 0.0 || dj <= 0.0);
+            *t = f.area / (f.d_own / di + f.d_nei / dj);
+        }
+        valid
+    };
+    let valid = if tau0.len() >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+        tau0.par_chunks_mut(ng).zip(cif_fine.par_iter()).all(member)
+    } else {
+        tau0.chunks_mut(ng).zip(cif_fine).all(member)
     };
     if !valid {
         return Err(NeutronicsError::InvalidInput(
@@ -557,6 +594,38 @@ impl CmfdMeshCache {
         validate_xs_dims(mesh, xs)?;
         let topo = CmfdMeshTopology::build(mesh, op_pattern, false)?;
         Self::from_topology(mesh, &topo, xs, mode, group_map, dir)
+    }
+
+    /// Builds a topology-only `CmfdMeshCache` shell (no XS-dependent face/scatter tables) for
+    /// constructing a shared [`super::agg::AggPlan`] without allocating `fine_tau0_fm`.
+    pub(super) fn shell_from_topology(
+        topo: &CmfdMeshTopology,
+        n_groups: usize,
+        mode: TransportMode,
+        dir: Direction,
+    ) -> Self {
+        Self {
+            n_cells: topo.n_cells,
+            n_faces: topo.n_faces,
+            n_groups,
+            mode,
+            cell_volumes: topo.cell_volumes.clone(),
+            bz2: topo.bz2,
+            indptr: topo.indptr.clone(),
+            indices: topo.indices.clone(),
+            diag_slots: topo.diag_slots.clone(),
+            ilu_plan: topo.ilu_plan.clone(),
+            interior_faces: topo.interior_faces.clone(),
+            boundary_faces: topo.boundary_faces.clone(),
+            fine_tau0_fm: Vec::new(),
+            fine_bnd_h_fm: Vec::new(),
+            scat_col: Vec::new(),
+            sum_s_unw: Vec::new(),
+            chi_coarse: Vec::new(),
+            adjoint: dir.is_adjoint(),
+            sig_t_flat: OnceLock::new(),
+            d0_flat: OnceLock::new(),
+        }
     }
 
     /// Materializes XS-dependent CMFD tables from a shared mesh-invariant [`CmfdMeshTopology`].

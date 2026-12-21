@@ -143,7 +143,7 @@ impl MultiGroupOperator {
         let is_sp3 = cache.is_sp3;
         let inv_k0 = cache.inv_k0;
         let has_time = cache.gamma_t > 0.0;
-        let has_scat = !self.scat_flat.other.is_empty();
+        let has_scat = !self.scat_flat.is_empty();
         // Fill cell-major scalar flux into cache.phi_cell.
         if is_sp3 {
             cache
@@ -264,7 +264,7 @@ impl MultiGroupOperator {
         let is_sp3 = cache.is_sp3;
         let has_time = cache.gamma_t > 0.0;
         let inv_k0 = cache.inv_k0;
-        let has_scat = !self.scat_flat.other.is_empty();
+        let has_scat = !self.scat_flat.is_empty();
         // Fill cell-major scalar flux into cache.phi_cell.
         if is_sp3 {
             cache
@@ -508,7 +508,7 @@ impl MultiGroupOperator {
                     }
                 }
                 let mut src = 0.0_f64;
-                if !self.scat_flat.other.is_empty() {
+                if !self.scat_flat.is_empty() {
                     let (others, vals) = self.scat_flat.row(i, g, ng);
                     if !others.is_empty() {
                         let p_i = &phi_cell[i * ng..(i + 1) * ng];

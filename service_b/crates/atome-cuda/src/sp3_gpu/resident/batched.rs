@@ -383,7 +383,9 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                     d_inv,
                 } = &c.storage
                 else {
-                    unreachable!("all_resident verified");
+                    return Err(CudaError::InvalidInput(
+                        "batched lane storage changed from AllGroupsResident".to_owned(),
+                    ));
                 };
                 let super::super::cache::DevDiagInvAll::F32(invs) = d_inv else {
                     return Err(CudaError::InvalidInput(
@@ -696,6 +698,10 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
 
     /// Warm start, right-hand side and PCG start of group `g` for the enabled lanes: one launch
     /// each. Returns the reduction grid.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "launches warm-start copy, scatter RHS, init residual/precond, and scalar init kernels"
+    )]
     fn setup_lanes(&mut self, g: usize) -> Result<u32, CudaError> {
         let n = self.lanes.len();
         let lanes_u32 =
@@ -896,6 +902,10 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
     /// `lane_max_iters[l]`: the warm schedule of the single-lane solve (3 iterations, doubling
     /// up to 16), capped at the earliest active lane's remaining budget, one blocking read per batch.
     /// Returns `true` if `iter_lane_on` was modified and needs restoring from `base_lane_on`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "batched PCG iteration loop dispatching compact or full BSR fused kernels"
+    )]
     fn iterate_lanes(
         &mut self,
         mask: &[bool],

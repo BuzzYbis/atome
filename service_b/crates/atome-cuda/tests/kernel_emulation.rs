@@ -4073,7 +4073,7 @@ fn emulated_coarse_bicgstab_multiblock_matches_host_bitwise() {
             }
             ptr.push(i32_of(idx.len()));
             diag[i] = diag_val;
-            df[i] = 0.05 + 0.01 * ((i % 5) as f64);
+            df[i] = 0.05 + 0.01 * f64::from(u8::try_from(i % 5).unwrap_or(0));
         }
         (ptr, idx, val, diag, df)
     };
@@ -4093,10 +4093,18 @@ fn emulated_coarse_bicgstab_multiblock_matches_host_bitwise() {
         let b_vec: Vec<f64> = if zero_b {
             vec![0.0; n]
         } else {
-            (0..n).map(|i| 1.0 + 0.3 * ((i % 7) as f64)).collect()
+            (0..n)
+                .map(|i| 1.0 + 0.3 * f64::from(u8::try_from(i % 7).unwrap_or(0)))
+                .collect()
         };
         let x0_vec: Vec<f64> = (0..n)
-            .map(|i| if zero_b { 2.0 } else { 0.05 * ((i % 3) as f64) })
+            .map(|i| {
+                if zero_b {
+                    2.0
+                } else {
+                    0.05 * f64::from(u8::try_from(i % 3).unwrap_or(0))
+                }
+            })
             .collect();
         let rg = coarse_reduce_grid(n);
         let run_1block = || -> HashMap<String, Vec<f64>> {
@@ -4181,7 +4189,12 @@ fn emulated_coarse_bicgstab_multiblock_matches_host_bitwise() {
                 "cmfd_scale_copy_f64",
                 grid(n),
                 256,
-                &[Arg::L(n as i64), Arg::D(1.0), Arg::B(bx0), Arg::B(phit)],
+                &[
+                    Arg::L(i64::try_from(n).unwrap()),
+                    Arg::D(1.0),
+                    Arg::B(bx0),
+                    Arg::B(phit),
+                ],
             );
             sc.launch(
                 "coarse_spmv_f64",

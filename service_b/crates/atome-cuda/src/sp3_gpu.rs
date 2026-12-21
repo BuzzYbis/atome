@@ -29,7 +29,7 @@ use pcg::{PcgByteCounters, PcgSolveParams, ScatterRhsInputs};
 use scatter::GpuDedupScatter;
 
 #[cfg(feature = "cuda")]
-pub use cache::GpuSp3SessionCache;
+pub use cache::{GpuSp3SessionCache, gpu_compact_sp3_enabled};
 pub use cache::{
     PrecondPrecision, bsr_fits_all_groups_resident,
     bsr_fits_all_groups_resident_with_precond, build_diag_inv_f32,
@@ -45,10 +45,12 @@ pub use eigen::{
 #[cfg(feature = "cuda")]
 pub use pcg::GpuSp3Solver;
 #[cfg(feature = "cuda")]
-pub use resident::{GpuBatchedResidentCmfd, GpuResidentCmfd, ResidentGpuStats};
+pub use resident::{
+    GpuBatchedResidentCmfd, GpuResidentCmfd, ResidentGpuStats, SharedResidentGeom,
+};
 pub use scatter::{
     DedupScatterTable, MAX_DEDUP_SCATTER_BYTES, deduplicate_flat_scatter,
-    deduplicate_flat_scatter_serial,
+    deduplicate_flat_scatter_serial, deduplicate_state_scatter,
 };
 #[cfg(feature = "cuda")]
 pub use wielandt::{GpuWielandt, GpuWielandtStats};

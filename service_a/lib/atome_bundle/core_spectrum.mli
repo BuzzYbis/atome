@@ -52,7 +52,12 @@ type region_data =
 
 (** Converged spectra. Current spectra are direction-weighted sums over nodes and
     Cartesian components: each node's group current is projected onto the unit direction
-    of its energy-integrated current (all/radial) or its axial sign. *)
+    of its energy-integrated current (all/radial) or its axial sign. [region_current_face]
+    accumulates the volume-weighted 3D face-resolved RMS current density
+    [sqrt((1/3) * sum_{d=0..5} J_{i,d}^2 + (1/2) * (J_{i,6}^2 + J_{i,7}^2))] with
+    [J_{i,d} = C_{i,d} (phi_i - phi_{j_d}) / A_{i,d}], which equals [||J_i||] identically
+    for any uniform gradient (O(2)-invariant) and stays strictly positive under symmetric
+    6-face channel in-/out-streaming and counter-flow groups. *)
 type solution =
   { k_eff : float
   ; outers : int
@@ -60,6 +65,8 @@ type solution =
   ; region_current : float array array (** [R][G] axial + radial *)
   ; region_current_axial : float array array (** [R][G] *)
   ; region_current_radial : float array array (** [R][G] *)
+  ; region_current_face : float array array
+  (** [R][G] 3D face-resolved RMS current density *)
   ; region_volume : float array (** [R] cm^3 *)
   ; node_phi : float array array (** [G][N] converged node fluxes for warm starts *)
   }
@@ -69,14 +76,18 @@ type solution =
 (** Zone of an [atome-cli emit-core-map] [zone] string ([InnerCoreMox], ...). *)
 val zone_of_string : string -> zone option
 
-(** Superphenix hexagonal-z layout of [cols] (assembly pitch [pitch_cm]): lower plenum (20
-    cm), lower blanket (30 cm), [n_active] layers of the 100 cm active core, upper blanket
-    (30 cm), upper plenum (20 cm), all rods withdrawn (absorber above the active core,
-    follower below), as Service B's [build_core_regions_3d]. [region] maps a region name
-    ([ic_mox], [scp_foll], ...) to its index ([neutron_guide] falls back to [dimep_dil],
-    as in Service B); [Error] names a missing one. *)
+(** Superphenix hexagonal-z layout of [cols] (assembly pitch [pitch_cm]): [n_plenum]
+    layers of the 20 cm lower plenum, [n_blanket] layers of the 30 cm lower blanket,
+    [n_active] layers of the 100 cm active core, [n_blanket] layers of the 30 cm upper
+    blanket, and [n_plenum] layers of the 20 cm upper plenum (default 18 layers totaling
+    200 cm, matching Service B's canonical axial grid), all rods withdrawn (absorber above
+    the active core, follower below), as Service B's [build_core_regions_3d]. [region]
+    maps a region name ([ic_mox], [scp_foll], ...) to its index ([neutron_guide] falls
+    back to [dimep_dil], as in Service B); [Error] names a missing one. *)
 val spx_layout
   :  ?n_active:int
+  -> ?n_blanket:int
+  -> ?n_plenum:int
   -> pitch_cm:float
   -> region:(string -> int option)
   -> assembly array

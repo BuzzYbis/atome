@@ -242,10 +242,97 @@ impl Counts {
     }
 }
 
-/// Static device tables of the restriction and fission kernels.
-struct DevTables {
+/// Computes a lightweight order-sensitive hash over a `u32` slice for geometry reuse guards.
+fn hash_u32_slice(src: &[u32]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    h.finish()
+}
+
+/// Mesh-invariant device buffers shared across replica lanes on the same geometry.
+pub struct SharedResidentGeom {
+    n_cells: usize,
+    n_nodes: usize,
+    n_cif: usize,
+    n_bnd: usize,
+    cif_members: usize,
+    var_partition: bool,
+    cif_ptr_hash: u64,
+    cif_owner_hash: u64,
+    bnd_owner_hash: u64,
     vol: CudaSlice<f64>,
     node_vol: CudaSlice<f64>,
+    cif_ptr: CudaSlice<i32>,
+    cif_owner: CudaSlice<i32>,
+    cif_neighbor: CudaSlice<i32>,
+    cif_sign: CudaSlice<f64>,
+    cif_area: CudaSlice<f64>,
+    bnd_owner: CudaSlice<i32>,
+    bnd_area: CudaSlice<f64>,
+    node_indptr: CudaSlice<i32>,
+    cell_to_node: CudaSlice<i32>,
+}
+
+impl SharedResidentGeom {
+    // constructors
+    fn upload(
+        stream: &Arc<CudaStream>,
+        t: &ResidentTables<'_>,
+    ) -> Result<Self, CudaError> {
+        Ok(Self {
+            n_cells: t.n_cells,
+            n_nodes: t.n_nodes,
+            n_cif: t.cif_area.len(),
+            n_bnd: t.bnd_area.len(),
+            cif_members: t.cif_owner.len(),
+            var_partition: !t.node_indptr.is_empty(),
+            cif_ptr_hash: hash_u32_slice(&t.cif_ptr),
+            cif_owner_hash: hash_u32_slice(&t.cif_owner),
+            bnd_owner_hash: hash_u32_slice(&t.bnd_owner),
+            vol: up(stream, t.cell_volumes, "volumes")?,
+            node_vol: up(stream, t.node_volumes, "node volumes")?,
+            cif_ptr: up(stream, &to_i32_vec(&t.cif_ptr, "cif_ptr")?, "cif_ptr")?,
+            cif_owner: up(stream, &to_i32_vec(&t.cif_owner, "cif_owner")?, "cif_owner")?,
+            cif_neighbor: up(
+                stream,
+                &to_i32_vec(&t.cif_neighbor, "cif_neighbor")?,
+                "cif_nei",
+            )?,
+            cif_sign: up(stream, &t.cif_sign, "cif_sign")?,
+            cif_area: up(stream, &t.cif_area, "cif_area")?,
+            bnd_owner: up(stream, &to_i32_vec(&t.bnd_owner, "bnd_owner")?, "bnd_owner")?,
+            bnd_area: up(stream, &t.bnd_area, "bnd_area")?,
+            node_indptr: up(
+                stream,
+                &to_i32_vec(&t.node_indptr, "node_indptr")?,
+                "node_indptr",
+            )?,
+            cell_to_node: up(
+                stream,
+                &to_i32_vec(&t.cell_to_node, "cell_to_node")?,
+                "cell_to_node",
+            )?,
+        })
+    }
+
+    // functions
+    fn matches(&self, t: &ResidentTables<'_>) -> bool {
+        self.n_cells == t.n_cells
+            && self.n_nodes == t.n_nodes
+            && self.n_cif == t.cif_area.len()
+            && self.n_bnd == t.bnd_area.len()
+            && self.cif_members == t.cif_owner.len()
+            && self.var_partition != t.node_indptr.is_empty()
+            && self.cif_ptr_hash == hash_u32_slice(&t.cif_ptr)
+            && self.cif_owner_hash == hash_u32_slice(&t.cif_owner)
+            && self.bnd_owner_hash == hash_u32_slice(&t.bnd_owner)
+    }
+}
+
+/// Static device tables of the restriction and fission kernels.
+struct DevTables {
+    geom: Arc<SharedResidentGeom>,
     sig_t: CudaSlice<f64>,
     scat_col: CudaSlice<f64>,
     d0: CudaSlice<f64>,
@@ -254,18 +341,8 @@ struct DevTables {
     chi_cell: CudaSlice<f64>,
     f_prod: Option<CudaSlice<f64>>,
     f_emit: CudaSlice<f64>,
-    cif_ptr: CudaSlice<i32>,
-    cif_owner: CudaSlice<i32>,
-    cif_neighbor: CudaSlice<i32>,
-    cif_sign: CudaSlice<f64>,
     cif_tau: CudaSlice<f64>,
-    cif_area: CudaSlice<f64>,
-    bnd_owner: CudaSlice<i32>,
-    bnd_area: CudaSlice<f64>,
     bnd_h: CudaSlice<f64>,
-    node_indptr: CudaSlice<i32>,
-    cell_to_node: CudaSlice<i32>,
-    cif_members: usize,
     flux_floor: f64,
     bz2: f64,
 }
@@ -288,7 +365,21 @@ impl DevTables {
     fn upload(
         stream: &Arc<CudaStream>,
         t: &ResidentTables<'_>,
+        shared_geom: Option<&mut Option<Arc<SharedResidentGeom>>>,
     ) -> Result<Self, CudaError> {
+        let geom = if let Some(slot) = shared_geom {
+            if let Some(existing) = slot.as_ref()
+                && existing.matches(t)
+            {
+                Arc::clone(existing)
+            } else {
+                let g = Arc::new(SharedResidentGeom::upload(stream, t)?);
+                *slot = Some(Arc::clone(&g));
+                g
+            }
+        } else {
+            Arc::new(SharedResidentGeom::upload(stream, t)?)
+        };
         let f_prod = if t.adjoint {
             Some(up(stream, t.chi, "fission production")?)
         } else {
@@ -298,8 +389,7 @@ impl DevTables {
         let f_emit = if t.adjoint { t.nu_sig_f } else { t.chi };
         let bnd_h: Vec<f64> = t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect();
         Ok(Self {
-            vol: up(stream, t.cell_volumes, "volumes")?,
-            node_vol: up(stream, t.node_volumes, "node volumes")?,
+            geom,
             sig_t: up(stream, t.sig_t, "sig_t")?,
             scat_col: up(stream, t.scat_col, "scat_col")?,
             d0: up(stream, t.d0, "d0")?,
@@ -308,30 +398,8 @@ impl DevTables {
             chi_cell: up(stream, t.chi_cell, "chi_cell")?,
             f_prod,
             f_emit: up(stream, f_emit, "fission spectrum")?,
-            cif_ptr: up(stream, &to_i32_vec(&t.cif_ptr, "cif_ptr")?, "cif_ptr")?,
-            cif_owner: up(stream, &to_i32_vec(&t.cif_owner, "cif_owner")?, "cif_owner")?,
-            cif_neighbor: up(
-                stream,
-                &to_i32_vec(&t.cif_neighbor, "cif_neighbor")?,
-                "cif_nei",
-            )?,
-            cif_sign: up(stream, &t.cif_sign, "cif_sign")?,
             cif_tau: up(stream, &t.cif_tau, "cif_tau")?,
-            cif_area: up(stream, &t.cif_area, "cif_area")?,
-            bnd_owner: up(stream, &to_i32_vec(&t.bnd_owner, "bnd_owner")?, "bnd_owner")?,
-            bnd_area: up(stream, &t.bnd_area, "bnd_area")?,
             bnd_h: up(stream, &bnd_h, "bnd_h")?,
-            node_indptr: up(
-                stream,
-                &to_i32_vec(&t.node_indptr, "node_indptr")?,
-                "node_indptr",
-            )?,
-            cell_to_node: up(
-                stream,
-                &to_i32_vec(&t.cell_to_node, "cell_to_node")?,
-                "cell_to_node",
-            )?,
-            cif_members: t.cif_owner.len(),
             flux_floor: t.flux_floor,
             bz2: t.bz2,
         })
@@ -407,7 +475,7 @@ impl Kern<'_> {
         CheckedLaunch::new(self.stream, &self.lib.cmfd_fission_f64, "cmfd_fission_f64")?
             .int(&self.c.nc)
             .int(&self.c.ng)
-            .src_f64(&self.t.vol, nc)
+            .src_f64(&self.t.geom.vol, nc)
             .src_f64(f_prod, nc * ng)
             .src_f64(&self.t.f_emit, nc * ng)
             .src_f64(x, self.c.total)
@@ -584,7 +652,7 @@ impl<'a> GpuResidentCmfd<'a> {
         tables: &ResidentTables<'_>,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, CudaError> {
-        Self::init_inner(rt, lib, cache, Some(op), op, tables, stats)
+        Self::init_inner(rt, lib, cache, Some(op), op, tables, None, stats)
     }
 
     /// Streaming constructor that uploads `op` into `cache` without retaining a long-lived
@@ -601,11 +669,33 @@ impl<'a> GpuResidentCmfd<'a> {
         tables: &ResidentTables<'_>,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, CudaError> {
-        Self::init_inner(rt, lib, cache, None, op, tables, stats)
+        Self::init_inner(rt, lib, cache, None, op, tables, None, stats)
+    }
+
+    /// Streaming constructor that shares immutable mesh-geometry device buffers across lanes
+    /// via `shared_geom`, saving repeated allocations and H2D uploads in batched solves.
+    ///
+    /// # Errors
+    /// Returns [`CudaError::InvalidInput`] if a count does not fit the kernels, the operator has no
+    /// deduplicated device scatter, or a CUDA allocation / upload fails.
+    pub fn new_streaming_with_shared_geom(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        cache: &'a mut GpuSp3SessionCache,
+        op: &MultiGroupOperator,
+        tables: &ResidentTables<'_>,
+        shared_geom: &mut Option<Arc<SharedResidentGeom>>,
+        stats: &'a mut ResidentGpuStats,
+    ) -> Result<Self, CudaError> {
+        Self::init_inner(rt, lib, cache, None, op, tables, Some(shared_geom), stats)
     }
 
     /// Shared initializer for [`Self::new`] (retains `op` for optional GPU Wielandt fallback) and
     /// [`Self::new_streaming`] (uploads `op` into `cache` without keeping a borrow on it).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared resident initializer threading optional operator borrow and shared geometry"
+    )]
     fn init_inner(
         rt: &'a crate::context::CudaRuntime,
         lib: &'a GpuKernelLibrary,
@@ -613,6 +703,7 @@ impl<'a> GpuResidentCmfd<'a> {
         stored_op: Option<&'a MultiGroupOperator>,
         op: &MultiGroupOperator,
         tables: &ResidentTables<'_>,
+        shared_geom: Option<&mut Option<Arc<SharedResidentGeom>>>,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, CudaError> {
         let t0 = std::time::Instant::now();
@@ -635,7 +726,7 @@ impl<'a> GpuResidentCmfd<'a> {
                 "resident CMFD session buffers missing".to_owned(),
             ));
         }
-        let t = DevTables::upload(&stream, tables)?;
+        let t = DevTables::upload(&stream, tables, shared_geom)?;
         let alloc = |n: usize, what: &str| {
             stream
                 .alloc_zeros::<f64>(n.max(1))
@@ -977,9 +1068,9 @@ impl<'a> GpuResidentCmfd<'a> {
             .int(&self.c.nn)
             .int(&self.c.nc)
             .real(&self.t.flux_floor)
-            .src_i32(&self.t.node_indptr, nn + 1)
-            .src_f64(&self.t.vol, nc)
-            .src_f64(&self.t.node_vol, nn)
+            .src_i32(&self.t.geom.node_indptr, nn + 1)
+            .src_f64(&self.t.geom.vol, nc)
+            .src_f64(&self.t.geom.node_vol, nn)
             .src_f64(&self.t.chi_cell, nc)
             .src_f64(&self.cell_out, 6 * nc)
             .dst_f64(&mut self.node_out, 7 * nn)
@@ -994,15 +1085,15 @@ impl<'a> GpuResidentCmfd<'a> {
             .int(&self.c.block)
             .int(&self.c.nc)
             .real(&self.t.flux_floor)
-            .src_f64(&self.t.vol, nc)
-            .src_f64(&self.t.node_vol, nn)
+            .src_f64(&self.t.geom.vol, nc)
+            .src_f64(&self.t.geom.node_vol, nn)
             .src_f64(&self.t.chi_cell, nc)
             .src_f64(&self.cell_out, 6 * nc)
             .dst_f64(&mut self.node_out, 7 * nn)
             .launch(Kern::grid(nn)?, BLOCK)?;
         }
         let n_faces = self.c.n_cif + self.c.n_bnd;
-        let members = self.t.cif_members;
+        let members = self.t.geom.cif_members;
         CheckedLaunch::new(
             &self.stream,
             &self.lib.cmfd_restrict_faces_f64,
@@ -1012,14 +1103,14 @@ impl<'a> GpuResidentCmfd<'a> {
         .int(&self.c.nbnd)
         .int(&self.c.nc)
         .int(&self.c.ng)
-        .src_i32(&self.t.cif_ptr, self.c.n_cif + 1)
-        .src_i32(&self.t.cif_owner, members)
-        .src_i32(&self.t.cif_neighbor, members)
-        .src_f64(&self.t.cif_sign, members)
+        .src_i32(&self.t.geom.cif_ptr, self.c.n_cif + 1)
+        .src_i32(&self.t.geom.cif_owner, members)
+        .src_i32(&self.t.geom.cif_neighbor, members)
+        .src_f64(&self.t.geom.cif_sign, members)
         .src_f64(&self.t.cif_tau, members * ng)
-        .src_f64(&self.t.cif_area, self.c.n_cif)
-        .src_i32(&self.t.bnd_owner, self.c.n_bnd)
-        .src_f64(&self.t.bnd_area, self.c.n_bnd)
+        .src_f64(&self.t.geom.cif_area, self.c.n_cif)
+        .src_i32(&self.t.geom.bnd_owner, self.c.n_bnd)
+        .src_f64(&self.t.geom.bnd_area, self.c.n_bnd)
         .src_f64(&self.t.bnd_h, 2 * self.c.n_bnd * ng)
         .src_f64(&self.phi, self.c.total)
         .dst_f64(&mut self.j0, n_faces)
@@ -1097,7 +1188,7 @@ impl<'a> GpuResidentCmfd<'a> {
             )?
             .int(&self.c.nc)
             .int(&self.c.ng)
-            .src_i32(&self.t.cell_to_node, self.c.n_cells)
+            .src_i32(&self.t.geom.cell_to_node, self.c.n_cells)
             .src_f64(&self.ratio, self.c.n_nodes)
             .src_f64(&self.phi, self.c.total)
             .dst_f64(&mut bufs.d_x_all, self.c.total)

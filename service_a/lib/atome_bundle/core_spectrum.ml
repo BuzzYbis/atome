@@ -46,6 +46,7 @@ type solution =
   ; region_current : float array array
   ; region_current_axial : float array array
   ; region_current_radial : float array array
+  ; region_current_face : float array array
   ; region_volume : float array
   ; node_phi : float array array
   }
@@ -717,9 +718,77 @@ let[@zero_alloc] project_region_currents_pass2
   #(s_all, s_ax, s_rad)
 ;;
 
-(* Sign-weighted current spectra per region (all, axial, radial) from the converged fluxes
-   using two zero-alloc streaming passes over energy groups so peak memory is O(N) rather
-   than O(G * N). *)
+(* Volume-weighted 3D face-resolved RMS current density across [nodes]:
+   [J_face,i = sqrt((1/3) sum_{d=0..5} J_{i,d}^2 + (1/2) (J_{i,6}^2 + J_{i,7}^2))]. Equals
+   [||J_i||] for any uniform gradient (O(2)-invariant) without cancelling opposing radial
+   face currents inside symmetric single-assembly channels. *)
+let[@zero_alloc] accum_region_face_current_pass2
+  m
+  ~(coef : float array)
+  ~(phi : float array)
+  ~(nodes : int array)
+  : float#
+  =
+  let n = m.n in
+  let nb = m.nb in
+  let area = m.area in
+  let vol = m.vol in
+  if Array.length nb < n * n_dir
+     || Array.length area < n * n_dir
+     || Array.length coef < n * n_dir
+     || Array.length phi < n
+     || Array.length vol < n
+  then fail_short "Core_spectrum.accum_region_face_current_pass2: buffer too short";
+  let n_nodes = Array.length nodes in
+  let third = F.div #1.0 #3.0 in
+  let mutable s_face = #0.0 in
+  for t = 0 to n_nodes - 1 do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: [0 <= t < n_nodes = Array.length nodes]; [build_mesh] guarantees
+       [0 <= i < m.n] and [nb.(k) < m.n]; all buffers verified above. *)
+    let i = Array.unsafe_get nodes t in
+    let base = i * n_dir in
+    let phi_i = F.of_float (Array.unsafe_get phi i) in
+    let mutable rad_sum2 = #0.0 in
+    for d = 0 to 5 do
+      let k = base + d in
+      let j = Array.unsafe_get nb k in
+      let phi_j = if j >= 0 then F.of_float (Array.unsafe_get phi j) else #0.0 in
+      let jd =
+        F.div
+          (F.mul (F.of_float (Array.unsafe_get coef k)) (F.sub phi_i phi_j))
+          (F.of_float (Array.unsafe_get area k))
+      in
+      rad_sum2 <- F.add rad_sum2 (F.mul jd jd)
+    done;
+    let k6 = base + 6 in
+    let j6_idx = Array.unsafe_get nb k6 in
+    let phi_j6 = if j6_idx >= 0 then F.of_float (Array.unsafe_get phi j6_idx) else #0.0 in
+    let j6 =
+      F.div
+        (F.mul (F.of_float (Array.unsafe_get coef k6)) (F.sub phi_i phi_j6))
+        (F.of_float (Array.unsafe_get area k6))
+    in
+    let k7 = base + 7 in
+    let j7_idx = Array.unsafe_get nb k7 in
+    let phi_j7 = if j7_idx >= 0 then F.of_float (Array.unsafe_get phi j7_idx) else #0.0 in
+    let j7 =
+      F.div
+        (F.mul (F.of_float (Array.unsafe_get coef k7)) (F.sub phi_i phi_j7))
+        (F.of_float (Array.unsafe_get area k7))
+    in
+    let rad2 = F.mul third rad_sum2 in
+    let ax2 = F.mul #0.5 (F.add (F.mul j6 j6) (F.mul j7 j7)) in
+    let j_face = F.sqrt (F.add rad2 ax2) in
+    s_face <- F.add s_face (F.mul (F.of_float (Array.unsafe_get vol i)) j_face)
+    (* ------------------------------- UNSAFE ------------------------------- *)
+  done;
+  s_face
+;;
+
+(* Sign-weighted current spectra per region (all, axial, radial) and 3D face-resolved RMS
+   current spectra from the converged fluxes using two zero-alloc streaming passes over
+   energy groups so peak memory is O(N) rather than O(G * N). *)
 let currents m (pr : problem) ~node_region st =
   let ng = pr.ng in
   let n = m.n in
@@ -792,17 +861,19 @@ let currents m (pr : problem) ~node_region st =
   let all = Array.make_matrix nr ng 0.0 in
   let ax = Array.make_matrix nr ng 0.0 in
   let rad = Array.make_matrix nr ng 0.0 in
+  let face = Array.make_matrix nr ng 0.0 in
   for g = 0 to ng - 1 do
     load_group_params pr g st;
     fill_couplings m ~node_region ~d_reg:st.d_reg ~rem_reg:st.rem_reg st.coef st.diag;
     let phi = st.phi.(g) in
     for r = 0 to nr - 1 do
+      let nodes = m.region_nodes.(r) in
       let #(s_all, s_ax, s_rad) =
         project_region_currents_pass2
           m
           ~coef:st.coef
           ~phi
-          ~nodes:m.region_nodes.(r)
+          ~nodes
           ~ux_arr
           ~uy_arr
           ~sz_arr
@@ -816,24 +887,39 @@ let currents m (pr : problem) ~node_region st =
           ~sina1
           ~sina2
       in
+      let s_face = accum_region_face_current_pass2 m ~coef:st.coef ~phi ~nodes in
       rad.(r).(g) <- F.to_float s_rad;
       ax.(r).(g) <- F.to_float s_ax;
-      all.(r).(g) <- F.to_float s_all
+      all.(r).(g) <- F.to_float s_all;
+      face.(r).(g) <- F.to_float s_face
     done
   done;
-  all, ax, rad
+  all, ax, rad, face
 ;;
 
 (* - functions section - *)
 
-let spx_layout ?(n_active = 4) ~pitch_cm ~region (cols : assembly array) =
+let spx_layout
+  ?(n_active = 8)
+  ?(n_blanket = 3)
+  ?(n_plenum = 2)
+  ~pitch_cm
+  ~region
+  (cols : assembly array)
+  =
   if n_active < 1
   then Error (E.Invalid_n_active n_active)
+  else if n_blanket < 1
+  then Error (E.Invalid_n_blanket n_blanket)
+  else if n_plenum < 1
+  then Error (E.Invalid_n_plenum n_plenum)
   else (
     let layers =
-      [ 20.0, Lower_plenum; 30.0, Lower_blanket ]
+      List.init n_plenum (fun _ -> 20.0 /. Float.of_int n_plenum, Lower_plenum)
+      @ List.init n_blanket (fun _ -> 30.0 /. Float.of_int n_blanket, Lower_blanket)
       @ List.init n_active (fun _ -> 100.0 /. Float.of_int n_active, Active)
-      @ [ 30.0, Upper_blanket; 20.0, Upper_plenum ]
+      @ List.init n_blanket (fun _ -> 30.0 /. Float.of_int n_blanket, Upper_blanket)
+      @ List.init n_plenum (fun _ -> 20.0 /. Float.of_int n_plenum, Upper_plenum)
       |> Array.of_list
     in
     let nz = Array.length layers in
@@ -1027,7 +1113,7 @@ let solve
       (match fine_err with
        | Some e -> Error e
        | None ->
-         let all, ax, rad = currents m pr ~node_region st in
+         let all, ax, rad, face = currents m pr ~node_region st in
          Ok
            { k_eff = k
            ; outers = outer
@@ -1035,6 +1121,7 @@ let solve
            ; region_current = all
            ; region_current_axial = ax
            ; region_current_radial = rad
+           ; region_current_face = face
            ; region_volume =
                Array.map
                  (fun nodes -> Array.fold_left (fun s i -> s +. m.vol.(i)) 0.0 nodes)

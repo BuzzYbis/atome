@@ -399,7 +399,7 @@ impl DeviceCoarseLinAlg<'_> {
                         reason = "device iteration counter explicitly clamped into 0..=max_iter"
                     )]
                     let iters = h_scalars[6].clamp(0.0, max_it_f).round() as usize;
-                    return Ok((h_scalars[5] == 1.0, iters));
+                    return Ok(((h_scalars[5] - 1.0).abs() == 0.0, iters));
                 }
                 done += batch;
                 step_len = (step_len * 2).min(MULTIBLOCK_BICG_MAX_BATCH);
@@ -409,7 +409,7 @@ impl DeviceCoarseLinAlg<'_> {
                     .memcpy_dtoh(&b.scalars, &mut h_scalars)
                     .map_err(|e| dev_err("bicgstab scalars download", e))?;
                 *self.bytes = self.bytes.saturating_add(h_scalars.len() * 8);
-                return Ok((h_scalars[5] == 1.0, 0));
+                return Ok(((h_scalars[5] - 1.0).abs() == 0.0, 0));
             }
             Ok((false, max_iter))
         })();

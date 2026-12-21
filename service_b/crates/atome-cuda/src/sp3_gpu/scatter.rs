@@ -52,13 +52,14 @@ impl GpuDedupScatter {
         op: &MultiGroupOperator,
         adjoint: bool,
     ) -> Result<Option<Self>, CudaError> {
-        let view = op.flat_scatter_parts(adjoint)?;
-        let Some(table) = deduplicate_flat_scatter(
+        let view = op.state_scatter_parts(adjoint)?;
+        let Some(table) = deduplicate_state_scatter(
             op.n_cells,
             op.n_groups,
-            view.indptr,
-            view.other,
-            view.values,
+            view.cell_to_state,
+            view.state_indptr,
+            view.state_other,
+            view.state_values,
             MAX_DEDUP_SCATTER_BYTES,
         )?
         else {
@@ -343,6 +344,115 @@ pub fn deduplicate_flat_scatter(
     }))
 }
 
+/// Deduplicates state-indexed off-diagonal inter-group scattering tables in `O(n_states)` hash
+/// work while scanning `cell in 0..n_cells` in ascending order so material numbering matches
+/// [`deduplicate_flat_scatter_serial`] exactly.
+///
+/// # Errors
+/// Returns [`CudaError::InvalidInput`] on dimension mismatch, out-of-bounds state index, or
+/// `i32` overflow.
+pub fn deduplicate_state_scatter(
+    n_cells: usize,
+    n_groups: usize,
+    cell_to_state: &[u32],
+    state_indptr: &[u32],
+    state_other: &[u32],
+    state_values: &[f64],
+    max_bytes: usize,
+) -> Result<Option<DedupScatterTable>, CudaError> {
+    let n_rows = state_indptr.len().saturating_sub(1);
+    if cell_to_state.len() != n_cells
+        || state_other.len() != state_values.len()
+        || n_groups == 0
+        || state_indptr.is_empty()
+        || !n_rows.is_multiple_of(n_groups)
+    {
+        return Err(CudaError::InvalidInput(
+            "deduplicate_state_scatter input dimension mismatch".to_owned(),
+        ));
+    }
+    let n_states = n_rows / n_groups;
+    let hashes: Vec<u64> = if n_states >= 1_024 {
+        par_cells(n_states, |s| {
+            hash_cell_scatter(state_indptr, state_other, state_values, n_groups, s)
+        })
+    } else {
+        (0..n_states)
+            .map(|s| {
+                hash_cell_scatter(state_indptr, state_other, state_values, n_groups, s)
+            })
+            .collect()
+    };
+    let mut state_to_mat = vec![-1_i32; n_states];
+    let mut buckets: HashMap<u64, Vec<(usize, i32)>> = HashMap::new();
+    let mut rep_states = Vec::new();
+    let mut cell_mat_id = Vec::with_capacity(n_cells);
+    let mut mat_indptr = vec![0_i32];
+    let mut mat_other = Vec::new();
+    let mut mat_vals = Vec::new();
+
+    for &s_u32 in cell_to_state {
+        let s = atome_kernel::cast::u32_to_usize(s_u32);
+        let mapped = *state_to_mat.get(s).ok_or_else(|| {
+            CudaError::InvalidInput(format!(
+                "deduplicate_state_scatter state index {s} >= n_states {n_states}"
+            ))
+        })?;
+        if mapped >= 0 {
+            cell_mat_id.push(mapped);
+            continue;
+        }
+        let h = hashes[s];
+        let existing = buckets.get(&h).and_then(|cands| {
+            cands.iter().find_map(|&(rep_s, mat_id)| {
+                cell_scatter_eq(
+                    state_indptr,
+                    state_other,
+                    state_values,
+                    n_groups,
+                    rep_s,
+                    s,
+                )
+                .then_some(mat_id)
+            })
+        });
+        let mat_id = if let Some(m) = existing {
+            m
+        } else {
+            let m = i32::try_from(rep_states.len()).map_err(|_| {
+                CudaError::InvalidInput(
+                    "dedup scatter material id exceeds i32::MAX".to_owned(),
+                )
+            })?;
+            rep_states.push(s);
+            append_material_scatter_rows(
+                s,
+                n_groups,
+                (state_indptr, state_other, state_values),
+                (&mut mat_indptr, &mut mat_other, &mut mat_vals),
+            )?;
+            let bytes = n_cells * 4
+                + mat_indptr.len() * 4
+                + mat_other.len() * 4
+                + mat_vals.len() * 8;
+            if bytes > max_bytes {
+                return Ok(None);
+            }
+            buckets.entry(h).or_default().push((s, m));
+            m
+        };
+        state_to_mat[s] = mat_id;
+        cell_mat_id.push(mat_id);
+    }
+
+    Ok(Some(DedupScatterTable {
+        cell_mat_id,
+        mat_indptr,
+        mat_other,
+        mat_vals,
+    }))
+}
+
 /// Serial reference of [`deduplicate_flat_scatter`] (hash-collision fallback and test oracle).
 ///
 /// # Errors
@@ -467,6 +577,79 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicate_state_scatter_matches_serial_flat_exactly() -> Result<(), CudaError> {
+        let expand = |ng: usize,
+                      c2s: &[u32],
+                      s_ip: &[u32],
+                      s_ot: &[u32],
+                      s_vl: &[f64]|
+         -> (Vec<u32>, Vec<u32>, Vec<f64>) {
+            let (mut ip, mut ot, mut vl) = (vec![0_u32], Vec::new(), Vec::new());
+            for &s_u in c2s {
+                let s = atome_kernel::cast::u32_to_usize(s_u);
+                for g in 0..ng {
+                    let rs = atome_kernel::cast::u32_to_usize(s_ip[s * ng + g]);
+                    let re = atome_kernel::cast::u32_to_usize(s_ip[s * ng + g + 1]);
+                    ot.extend_from_slice(&s_ot[rs..re]);
+                    vl.extend_from_slice(&s_vl[rs..re]);
+                    ip.push(u32::try_from(ot.len()).unwrap_or(0));
+                }
+            }
+            (ip, ot, vl)
+        };
+        // (a) Out-of-order states, (b) states 0 and 2 have identical scattering rows.
+        let ng = 3_usize;
+        let s_ip = vec![0_u32, 1, 2, 3, 4, 6, 6, 7, 8, 9];
+        let s_ot = vec![1, 2, 0, 0, 1, 2, 1, 2, 0];
+        let s_vl = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.1, 0.2, 0.3];
+        let c2s = vec![1_u32, 2, 1, 0, 2, 0];
+        let (f_ip, f_ot, f_vl) = expand(ng, &c2s, &s_ip, &s_ot, &s_vl);
+        for max_bytes in [usize::MAX, 40_usize] {
+            let got = deduplicate_state_scatter(
+                c2s.len(),
+                ng,
+                &c2s,
+                &s_ip,
+                &s_ot,
+                &s_vl,
+                max_bytes,
+            )?;
+            let want = deduplicate_flat_scatter_serial(
+                c2s.len(),
+                ng,
+                &f_ip,
+                &f_ot,
+                &f_vl,
+                max_bytes,
+            )?;
+            assert_eq!(got, want, "max_bytes={max_bytes}");
+        }
+        // (c) Empty scattering rows.
+        let empty_ip = vec![0_u32; 2 * ng + 1];
+        let empty_c2s = vec![1_u32, 0, 1];
+        let (ef_ip, ef_ot, ef_vl) = expand(ng, &empty_c2s, &empty_ip, &[], &[]);
+        let got_empty = deduplicate_state_scatter(
+            empty_c2s.len(),
+            ng,
+            &empty_c2s,
+            &empty_ip,
+            &[],
+            &[],
+            usize::MAX,
+        )?;
+        let want_empty = deduplicate_flat_scatter_serial(
+            empty_c2s.len(),
+            ng,
+            &ef_ip,
+            &ef_ot,
+            &ef_vl,
+            usize::MAX,
+        )?;
+        assert_eq!(got_empty, want_empty);
         Ok(())
     }
 

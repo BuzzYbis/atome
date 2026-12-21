@@ -23,6 +23,8 @@ use atome_data::{
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::hexgeom::prism_cell_index;
 use atome_mesh::{GeometryEngine, HexSubdivision, HexZMesh, SpxRegionIndices};
+#[cfg(feature = "cuda")]
+use atome_neutronics::solve_eigenvalue_cmfd_resident_batched_streaming_pipelined;
 use atome_neutronics::{
     BondarenkoXsProvider, CmfdConfig, CmfdEigenSolution, EigenConfig,
     FvmNeutronicsSolver, HostResidentBackend, HostStreamingBackend, MeshSparsityPattern,
@@ -55,7 +57,8 @@ use crate::precision::clamp_gpu_shells;
 #[cfg(feature = "cuda")]
 use atome_cuda::{
     GpuBatchedResidentCmfd, GpuResidentCmfd, GpuSp3SessionCache, GpuSubchannelEngine,
-    ResidentGpuStats, estimate_tier2b_th_vram_bytes,
+    ResidentGpuStats, SharedResidentGeom, estimate_tier2b_th_vram_bytes,
+    gpu_compact_sp3_enabled,
 };
 #[cfg(feature = "cuda")]
 use atome_th::{
@@ -604,7 +607,8 @@ fn normalize_and_project_power(
 }
 
 /// Packs temperature-dependent Bondarenko macroscopic XS using a prebuilt
-/// [`BondarenkoXsProvider`] and assembles the `SP3` operator for one replica lane.
+/// [`BondarenkoXsProvider`] and assembles the `SP3` operator (optionally directly into
+/// steady-compact `CompactSp3` form without allocating full `2x2` BSR blocks).
 #[allow(
     clippy::too_many_arguments,
     reason = "reuses a batch-level BondarenkoXsProvider across Picard iterations"
@@ -617,6 +621,7 @@ fn build_lane_xs_op_with_provider(
     t_na: &[f64],
     rho_na: &[f64],
     precond: PrecondKind,
+    compact_steady: bool,
 ) -> Result<(MacroXsField, MultiGroupOperator), String> {
     let neut = FvmNeutronicsSolver::new(
         TransportMode::TransportSp3,
@@ -643,13 +648,22 @@ fn build_lane_xs_op_with_provider(
         rho_na,
         false,
     )?;
-    let op = MultiGroupOperator::assemble_with_pattern(
-        TransportMode::TransportSp3,
-        &core.mesh,
-        &xs,
-        precond,
-        &core.pattern,
-    )
+    let op = if compact_steady {
+        MultiGroupOperator::assemble_steady_compact_with_pattern(
+            &core.mesh,
+            &xs,
+            precond,
+            &core.pattern,
+        )
+    } else {
+        MultiGroupOperator::assemble_with_pattern(
+            TransportMode::TransportSp3,
+            &core.mesh,
+            &xs,
+            precond,
+            &core.pattern,
+        )
+    }
     .map_err(|e| format!("g4 hero assemble: {e:?}"))?;
     Ok((xs, op))
 }
@@ -746,33 +760,35 @@ impl VramTracker {
 fn solve_cmfd_batch_cpu(
     core: &G4HeroCore,
     lanes: &LaneStateVec<'_>,
+    active_lanes: &[usize],
     guesses: &[Option<(&FluxVec, f64)>],
     ksf_nodes_g: &RefCell<Vec<Vec<f64>>>,
 ) -> Result<Vec<Result<CmfdEigenSolution, atome_neutronics::NeutronicsError>>, String> {
-    let b_len = lanes.bundles.len();
+    let n_active = active_lanes.len();
     let n_hex = core.map.assemblies.len();
     let nz = core.mesh.nz();
     let cph = core.mesh.base_2d().cells_per_hex();
-    let mut cpu_lanes = Vec::with_capacity(b_len);
-    for l in 0..b_len {
+    let mut cpu_lanes = Vec::with_capacity(n_active);
+    for (local_l, &orig_l) in active_lanes.iter().enumerate() {
         let (xs, op) = build_lane_xs_op_with_provider(
             core,
-            &lanes.bundles[l],
-            &lanes.providers[l],
-            &lanes.t_eff[l],
-            &lanes.t_na[l],
-            &lanes.rho_na[l],
+            &lanes.bundles[orig_l],
+            &lanes.providers[orig_l],
+            &lanes.t_eff[orig_l],
+            &lanes.t_na[orig_l],
+            &lanes.rho_na[orig_l],
             PrecondKind::Ic0,
+            false,
         )?;
         let ksf = extract_ksf_node_g(&xs, n_hex, nz, cph)?;
-        ksf_nodes_g.borrow_mut()[l] = ksf;
+        ksf_nodes_g.borrow_mut()[local_l] = ksf;
         cpu_lanes.push((xs, op));
     }
     let xs_refs: Vec<&MacroXsField> = cpu_lanes.iter().map(|(x, _)| x).collect();
     let op_refs: Vec<&MultiGroupOperator> = cpu_lanes.iter().map(|(_, o)| o).collect();
     solve_eigenvalue_cmfd_resident_batched_streaming(
         &core.mesh,
-        b_len,
+        n_active,
         guesses,
         &core.eigen_cfg,
         &core.cmfd_cfg,
@@ -790,56 +806,67 @@ fn solve_cmfd_batch_cpu(
 #[cfg(feature = "cuda")]
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "streams per-lane operators into persistent GpuSp3SessionCache slots and runs GpuBatchedResidentCmfd"
 )]
 fn solve_cmfd_batch_cuda(
     ctx: &mut crate::backend::CudaBackendCtx,
     core: &G4HeroCore,
     lanes: &LaneStateVec<'_>,
+    active_lanes: &[usize],
     guesses: &[Option<(&FluxVec, f64)>],
     caches: &mut [GpuSp3SessionCache],
     stats: &mut [ResidentGpuStats],
     ksf_nodes_g: &RefCell<Vec<Vec<f64>>>,
     vram: &mut VramTracker,
 ) -> Result<Vec<Result<CmfdEigenSolution, atome_neutronics::NeutronicsError>>, String> {
-    let b_len = lanes.bundles.len();
+    let n_active = active_lanes.len();
     let n_hex = core.map.assemblies.len();
     let nz = core.mesh.nz();
     let cph = core.mesh.base_2d().cells_per_hex();
     let rt = &ctx.rt;
     let lib = &ctx.lib;
+    let use_compact = gpu_compact_sp3_enabled();
     if let Ok((free, total)) = rt.context().mem_get_info() {
         let used = vram.sample_used(free, total);
         if vram.before == 0 {
             vram.before = used;
         }
     }
+    let ksf_locks: Vec<std::sync::Mutex<Vec<f64>>> = (0..n_active)
+        .map(|_| std::sync::Mutex::new(Vec::new()))
+        .collect();
     let during_cell = std::cell::Cell::new(0_usize);
     let sols = {
         let mut slot_iter = caches.iter_mut().zip(stats.iter_mut()).enumerate();
+        let mut shared_geom: Option<std::sync::Arc<SharedResidentGeom>> = None;
         let prepared_lanes: RefCell<Vec<GpuResidentCmfd<'_>>> =
-            RefCell::new(Vec::with_capacity(b_len));
-        solve_eigenvalue_cmfd_resident_batched_streaming(
+            RefCell::new(Vec::with_capacity(n_active));
+        solve_eigenvalue_cmfd_resident_batched_streaming_pipelined(
             &core.mesh,
-            b_len,
+            n_active,
             guesses,
             &core.eigen_cfg,
             &core.cmfd_cfg,
             &core.replica_tol,
-            |l| {
+            |local_l| {
+                let orig_l = active_lanes[local_l];
                 let (xs, op) = build_lane_xs_op_with_provider(
                     core,
-                    &lanes.bundles[l],
-                    &lanes.providers[l],
-                    &lanes.t_eff[l],
-                    &lanes.t_na[l],
-                    &lanes.rho_na[l],
+                    &lanes.bundles[orig_l],
+                    &lanes.providers[orig_l],
+                    &lanes.t_eff[orig_l],
+                    &lanes.t_na[orig_l],
+                    &lanes.rho_na[orig_l],
                     PrecondKind::BlockJacobi,
+                    use_compact,
                 )
                 .map_err(atome_neutronics::NeutronicsError::InvalidInput)?;
                 let ksf = extract_ksf_node_g(&xs, n_hex, nz, cph)
                     .map_err(atome_neutronics::NeutronicsError::InvalidInput)?;
-                ksf_nodes_g.borrow_mut()[l] = ksf;
+                if let Ok(mut guard) = ksf_locks[local_l].lock() {
+                    *guard = ksf;
+                }
                 Ok((xs, op))
             },
             |l, _xs, op, tables| {
@@ -853,8 +880,15 @@ fn solve_cmfd_batch_cuda(
                         format!("streaming lane slot mismatch {slot_idx} != {l}"),
                     ));
                 }
-                let lane =
-                    GpuResidentCmfd::new_streaming(rt, lib, cache, op, tables, stat)?;
+                let lane = GpuResidentCmfd::new_streaming_with_shared_geom(
+                    rt,
+                    lib,
+                    cache,
+                    op,
+                    tables,
+                    &mut shared_geom,
+                    stat,
+                )?;
                 prepared_lanes
                     .borrow_mut()
                     .push(lane.with_device_coarse(false));
@@ -868,15 +902,17 @@ fn solve_cmfd_batch_cuda(
                 }
                 Ok(backend)
             },
-            |l| {
+            |local_l| {
+                let orig_l = active_lanes[local_l];
                 build_lane_xs_op_with_provider(
                     core,
-                    &lanes.bundles[l],
-                    &lanes.providers[l],
-                    &lanes.t_eff[l],
-                    &lanes.t_na[l],
-                    &lanes.rho_na[l],
+                    &lanes.bundles[orig_l],
+                    &lanes.providers[orig_l],
+                    &lanes.t_eff[orig_l],
+                    &lanes.t_na[orig_l],
+                    &lanes.rho_na[orig_l],
                     PrecondKind::BlockJacobi,
+                    false,
                 )
                 .map(|(_, op)| op)
                 .map_err(atome_neutronics::NeutronicsError::InvalidInput)
@@ -884,6 +920,14 @@ fn solve_cmfd_batch_cuda(
         )
         .map_err(|e| format!("gpu streaming cmfd: {e:?}"))?
     };
+    {
+        let mut dst = ksf_nodes_g.borrow_mut();
+        for (slot, m) in dst.iter_mut().zip(ksf_locks) {
+            if let Ok(v) = m.into_inner() {
+                *slot = v;
+            }
+        }
+    }
     let during = during_cell.get();
     let after_info = rt.context().mem_get_info();
     if during > 0 {
@@ -1127,6 +1171,7 @@ fn pack_tier2b_chunk_inputs(
     powers: &[NormalizedPower],
     th_fields: &[ThField],
     closures: &[ClosureScales],
+    active_lanes: &[usize],
     qr_map: &HashMap<(i32, i32), usize>,
     range: std::ops::Range<usize>,
 ) -> Tier2bChunkInputs {
@@ -1153,10 +1198,11 @@ fn pack_tier2b_chunk_inputs(
             let local_k = sa_slot / n_sa_core;
             let local_sa_idx = sa_slot % n_sa_core;
             let k = start_k + local_k;
+            let orig_l = active_lanes[k];
             let sa_idx = meta.sa_indices[local_sa_idx];
             let factors = crate::pin_tilt::build_sa_pin_factors_from_bundle(
                 &core.map,
-                &bundles[k],
+                &bundles[orig_l],
                 &powers[k].sa_power_w,
                 sa_idx,
                 &meta.spec.graph,
@@ -1176,7 +1222,7 @@ fn pack_tier2b_chunk_inputs(
             }
             *pk_slot = pin_tots.into_iter().fold(0.0_f64, f64::max);
             *m_slot = th_fields[k].mdot_ch[sa_idx].get();
-            *c_slot = closures[k];
+            *c_slot = closures[orig_l];
         });
 
     let peak_pin_core: Vec<f64> = (0..n_chunk)
@@ -1317,24 +1363,26 @@ fn solve_batch_th_tier2b_gpu(
     bundles: &[NuclearDataBundle],
     th_models: &[MultiChannelThModel],
     prev_th: &[ThField],
+    active_lanes: &[usize],
     powers: &[NormalizedPower],
     k_hots: &[f64],
     closures: &[ClosureScales],
     vram: &mut VramTracker,
 ) -> Result<(Vec<ThField>, Vec<SpxBepuOut>, usize), String> {
-    let b_len = bundles.len();
+    let n_active = active_lanes.len();
     let nz = core.mesh.nz();
     // Fluid-only Tier 1 solves flow split, channel pressures, and bypass coolant temperatures
     // without running redundant Tier 1 radial fuel-pin TDMAs on MOX/RB assemblies; parallelized
-    // across replicas for Regime A throughput.
-    let mut th_next: Vec<ThField> = (0..b_len)
-        .into_par_iter()
-        .map(|l| {
-            th_models[l]
+    // across active replicas for Regime A throughput.
+    let mut th_next: Vec<ThField> = active_lanes
+        .par_iter()
+        .enumerate()
+        .map(|(local_l, &orig_l)| {
+            th_models[orig_l]
                 .solve_steady_fluid_only_with_guess(
-                    &powers[l].p_nodes_w,
+                    &powers[local_l].p_nodes_w,
                     &core.bc,
-                    Some(&prev_th[l]),
+                    Some(&prev_th[orig_l]),
                 )
                 .map_err(|e| format!("tier1 mdot solve: {e:?}"))
         })
@@ -1346,7 +1394,7 @@ fn solve_batch_th_tier2b_gpu(
         rb_meta.sa_indices.len(),
         nz,
         core.pin_shells,
-        b_len,
+        n_active,
     )?;
     let qr_map = crate::pin_tilt::build_qr_map(&core.map);
     let solidus = MoxFuelSpec::superphenix_ic()
@@ -1358,10 +1406,10 @@ fn solve_batch_th_tier2b_gpu(
         ..SubchannelConfig::default()
     };
     let sub = GpuSubchannelEngine::new(&ctx.rt, &ctx.lib);
-    let mut outs = Vec::with_capacity(b_len);
+    let mut outs = Vec::with_capacity(n_active);
 
-    for chunk_start in (0..b_len).step_by(th_chunk_cores) {
-        let chunk_end = (chunk_start + th_chunk_cores).min(b_len);
+    for chunk_start in (0..n_active).step_by(th_chunk_cores) {
+        let chunk_end = (chunk_start + th_chunk_cores).min(n_active);
         let mox_in = pack_tier2b_chunk_inputs(
             core,
             &mox_meta,
@@ -1369,6 +1417,7 @@ fn solve_batch_th_tier2b_gpu(
             powers,
             &th_next,
             closures,
+            active_lanes,
             &qr_map,
             chunk_start..chunk_end,
         );
@@ -1392,6 +1441,7 @@ fn solve_batch_th_tier2b_gpu(
             powers,
             &th_next,
             closures,
+            active_lanes,
             &qr_map,
             chunk_start..chunk_end,
         );
@@ -1563,38 +1613,39 @@ impl BatchPicardState {
         }
     }
 
-    /// Updates lane states with new iterates and returns `true` when every lane satisfies
+    /// Updates active lane states with new iterates and returns `true` when every lane satisfies
     /// `dk < 1e-6`, `dT_eff < 0.2 K`, `dT_na < 0.1 K`, and relative nodal power change `< 1e-4`.
-    fn update_and_check(
+    fn update_and_check_active(
         &mut self,
         iter: usize,
-        k_hots: &[f64],
-        fluxes: Vec<FluxVec>,
-        powers: &[NormalizedPower],
+        active_lanes: &[usize],
+        proj: ProjectedBatch,
         th_next: Vec<ThField>,
         outs: &[SpxBepuOut],
     ) -> bool {
-        for (l, (flux_l, th_l)) in fluxes.into_iter().zip(th_next).enumerate() {
+        for (local_l, (flux_l, th_l)) in proj.fluxes.into_iter().zip(th_next).enumerate()
+        {
+            let orig_l = active_lanes[local_l];
             let te_new: Vec<f64> = th_l.t_eff.iter().map(|v| v.get()).collect();
             let tn_new: Vec<f64> = th_l.t_na.iter().map(|v| v.get()).collect();
-            let dk = (k_hots[l] - self.prev_ks[l]).abs();
-            let dt_eff = max_abs_diff(&te_new, &self.t_eff[l]);
-            let dt_na = max_abs_diff(&tn_new, &self.t_na[l]);
+            let dk = (proj.k_hots[local_l] - self.prev_ks[orig_l]).abs();
+            let dt_eff = max_abs_diff(&te_new, &self.t_eff[orig_l]);
+            let dt_na = max_abs_diff(&tn_new, &self.t_na[orig_l]);
             let dp_rel = if iter == 0 {
                 1.0
             } else {
-                rel_l2_diff(&powers[l].p_nodes_w, &self.prev_p_nodes[l])
+                rel_l2_diff(&proj.powers[local_l].p_nodes_w, &self.prev_p_nodes[orig_l])
             };
-            self.converged[l] =
+            self.converged[orig_l] =
                 dk < 1.0e-6 && dt_eff < 0.2 && dt_na < 0.1 && dp_rel < 1.0e-4;
-            self.t_eff[l] = te_new;
-            self.t_na[l] = tn_new;
-            self.rho_na[l].clone_from(&th_l.rho_na);
-            self.th_fields[l] = th_l;
-            self.prev_fluxes[l] = flux_l;
-            self.prev_ks[l] = k_hots[l];
-            self.prev_p_nodes[l].clone_from(&powers[l].p_nodes_w);
-            self.final_outs[l] = Some(outs[l]);
+            self.t_eff[orig_l] = te_new;
+            self.t_na[orig_l] = tn_new;
+            self.rho_na[orig_l].clone_from(&th_l.rho_na);
+            self.th_fields[orig_l] = th_l;
+            self.prev_fluxes[orig_l] = flux_l;
+            self.prev_ks[orig_l] = proj.k_hots[local_l];
+            self.prev_p_nodes[orig_l].clone_from(&proj.powers[local_l].p_nodes_w);
+            self.final_outs[orig_l] = Some(outs[local_l]);
         }
         self.converged.iter().all(|&c| c)
     }
@@ -1643,6 +1694,7 @@ impl G4HeroBatchSolver<'_> {
     fn solve_cmfd_dispatch(
         &mut self,
         lanes: &LaneStateVec<'_>,
+        active_lanes: &[usize],
         guesses: &[Option<(&FluxVec, f64)>],
         #[cfg(feature = "cuda")] caches: &mut [GpuSp3SessionCache],
         #[cfg(feature = "cuda")] stats: &mut [ResidentGpuStats],
@@ -1651,13 +1703,14 @@ impl G4HeroBatchSolver<'_> {
     {
         match self.backend {
             ComputeBackend::Cpu => {
-                solve_cmfd_batch_cpu(self.core, lanes, guesses, ksf_nodes_g)
+                solve_cmfd_batch_cpu(self.core, lanes, active_lanes, guesses, ksf_nodes_g)
             }
             #[cfg(feature = "cuda")]
             ComputeBackend::Cuda(ctx) => solve_cmfd_batch_cuda(
                 ctx,
                 self.core,
                 lanes,
+                active_lanes,
                 guesses,
                 caches,
                 stats,
@@ -1672,6 +1725,7 @@ impl G4HeroBatchSolver<'_> {
         &mut self,
         prep: &BatchPrep,
         prev_th: &[ThField],
+        active_lanes: &[usize],
         powers: &[NormalizedPower],
         k_hots: &[f64],
     ) -> Result<(Vec<ThField>, Vec<SpxBepuOut>), String> {
@@ -1685,6 +1739,7 @@ impl G4HeroBatchSolver<'_> {
                 &prep.bundles,
                 &prep.th_models,
                 prev_th,
+                active_lanes,
                 powers,
                 k_hots,
                 &prep.closures,
@@ -1693,17 +1748,17 @@ impl G4HeroBatchSolver<'_> {
             self.th_chunk_cores = self.th_chunk_cores.max(chunk_cores);
             return Ok((th_next, outs));
         }
-        let b_len = prep.bundles.len();
-        let res: Vec<(ThField, SpxBepuOut)> = (0..b_len)
-            .into_par_iter()
-            .map(|l| {
+        let res: Vec<(ThField, SpxBepuOut)> = active_lanes
+            .par_iter()
+            .enumerate()
+            .map(|(local_l, &orig_l)| {
                 solve_lane_th_tier1(
                     self.core,
-                    &prep.th_models[l],
-                    &prev_th[l],
-                    &prep.bundles[l],
-                    &powers[l],
-                    k_hots[l],
+                    &prep.th_models[orig_l],
+                    &prev_th[orig_l],
+                    &prep.bundles[orig_l],
+                    &powers[local_l],
+                    k_hots[local_l],
                 )
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -1779,25 +1834,38 @@ impl G4HeroBatchSolver<'_> {
             .collect();
         let mut st = BatchPicardState::new(self.core, b_len);
         #[cfg(feature = "cuda")]
-        let mut caches: Vec<GpuSp3SessionCache> =
-            (0..b_len).map(|_| GpuSp3SessionCache::new()).collect();
+        let mut caches: Vec<Option<GpuSp3SessionCache>> = (0..b_len)
+            .map(|_| Some(GpuSp3SessionCache::new()))
+            .collect();
         #[cfg(feature = "cuda")]
         let mut stats = vec![ResidentGpuStats::default(); b_len];
 
         for iter in 0..20_usize {
+            let active_lanes: Vec<usize> =
+                (0..b_len).filter(|&l| !st.converged[l]).collect();
+            if active_lanes.is_empty() {
+                break;
+            }
             self.picard_iters_total += 1;
-            if self.parity && first == 0 {
+            if self.parity && first == 0 && !st.converged[0] {
                 st.r0_last_guess = Some((st.prev_fluxes[0].clone(), st.prev_ks[0]));
             }
+            let n_active = active_lanes.len();
             let ksf_nodes_g: RefCell<Vec<Vec<f64>>> =
-                RefCell::new(vec![Vec::new(); b_len]);
+                RefCell::new(vec![Vec::new(); n_active]);
+            #[cfg(feature = "cuda")]
+            let mut active_caches: Vec<GpuSp3SessionCache> = active_lanes
+                .iter()
+                .map(|&orig_l| caches[orig_l].take().unwrap_or_default())
+                .collect();
+            #[cfg(feature = "cuda")]
+            let mut active_stats: Vec<ResidentGpuStats> =
+                active_lanes.iter().map(|&orig_l| stats[orig_l]).collect();
             let t_neut = Instant::now();
             let sols = {
-                let guesses: Vec<Option<(&FluxVec, f64)>> = st
-                    .prev_fluxes
+                let guesses: Vec<Option<(&FluxVec, f64)>> = active_lanes
                     .iter()
-                    .zip(&st.prev_ks)
-                    .map(|(f, &k)| Some((f, k)))
+                    .map(|&orig_l| Some((&st.prev_fluxes[orig_l], st.prev_ks[orig_l])))
                     .collect();
                 let lane_vecs = LaneStateVec {
                     bundles: &prep.bundles,
@@ -1808,30 +1876,44 @@ impl G4HeroBatchSolver<'_> {
                 };
                 self.solve_cmfd_dispatch(
                     &lane_vecs,
+                    &active_lanes,
                     &guesses,
                     #[cfg(feature = "cuda")]
-                    &mut caches,
+                    &mut active_caches,
                     #[cfg(feature = "cuda")]
-                    &mut stats,
+                    &mut active_stats,
                     &ksf_nodes_g,
                 )?
             };
             self.neutronics_s += t_neut.elapsed().as_secs_f64();
+            #[cfg(feature = "cuda")]
+            for ((&orig_l, cache), st_l) in
+                active_lanes.iter().zip(active_caches).zip(active_stats)
+            {
+                caches[orig_l] = Some(cache);
+                stats[orig_l] = st_l;
+            }
 
             let proj = self.project_cmfd_solutions(first, sols, &ksf_nodes_g.borrow())?;
             let t_th = Instant::now();
-            let (th_next, outs) =
-                self.solve_th_dispatch(&prep, &st.th_fields, &proj.powers, &proj.k_hots)?;
+            let (th_next, outs) = self.solve_th_dispatch(
+                &prep,
+                &st.th_fields,
+                &active_lanes,
+                &proj.powers,
+                &proj.k_hots,
+            )?;
             self.th_s += t_th.elapsed().as_secs_f64();
 
-            if st.update_and_check(
-                iter,
-                &proj.k_hots,
-                proj.fluxes,
-                &proj.powers,
-                th_next,
-                &outs,
-            ) {
+            let all_done =
+                st.update_and_check_active(iter, &active_lanes, proj, th_next, &outs);
+            #[cfg(feature = "cuda")]
+            for &orig_l in &active_lanes {
+                if st.converged[orig_l] {
+                    caches[orig_l] = None;
+                }
+            }
+            if all_done {
                 break;
             }
         }

@@ -1249,6 +1249,7 @@ fn spx_branch_terms(
 fn combine_cell_states(
     parts: &[(f64, atome_data::MacroXsState)],
     ng: usize,
+    dense: &mut [f64],
 ) -> Result<atome_data::MacroXsState, String> {
     let first = &parts[0].1;
     let lin = |f: fn(&atome_data::MacroXsState) -> &[f64]| -> Vec<f64> {
@@ -1272,7 +1273,8 @@ fn combine_cell_states(
         }
     }
     let d2 = inv_d2.iter().map(|&v| 1.0 / v.max(1.0e-12)).collect();
-    let mut dense = vec![0.0_f64; ng * ng];
+    let dense_len = ng * ng;
+    dense[..dense_len].fill(0.0);
     for (c, x) in parts {
         let m = &*x.sig_s0;
         for row in 0..ng.min(m.indptr.len().saturating_sub(1)) {
@@ -1284,9 +1286,10 @@ fn combine_cell_states(
             }
         }
     }
+    let nnz_hint = first.sig_s0.indices.len();
     let mut indptr = Vec::with_capacity(ng + 1);
-    let mut indices = Vec::new();
-    let mut values = Vec::new();
+    let mut indices = Vec::with_capacity(nnz_hint);
+    let mut values = Vec::with_capacity(nnz_hint);
     indptr.push(0_u32);
     for row in 0..ng {
         for col in 0..ng {
@@ -1345,6 +1348,7 @@ fn eval_spx_column_state_opts(
     hom_ce: bool,
     dens: &mut Vec<f64>,
     temps: &mut Vec<f64>,
+    dense_s0: &mut [f64],
 ) -> Result<atome_data::MacroXsState, String> {
     let Some(set) = branches
         .get(reg)
@@ -1410,7 +1414,7 @@ fn eval_spx_column_state_opts(
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    combine_cell_states(&parts, ctx.bundle.manifest().num_groups)
+    combine_cell_states(&parts, ctx.bundle.manifest().num_groups, dense_s0)
 }
 
 /// Precomputes normalized SPH factors and scaled escape-XS vectors for every region/branch pair.
@@ -1536,8 +1540,14 @@ pub(crate) fn pack_spx_macro_xs_with_provider(
     let state_xs_res: Vec<Result<atome_data::MacroXsState, String>> = states
         .par_iter()
         .map_init(
-            || (Vec::with_capacity(n_nuc), Vec::with_capacity(n_nuc)),
-            |(dens, temps), &(reg, state)| {
+            || {
+                (
+                    Vec::with_capacity(n_nuc),
+                    Vec::with_capacity(n_nuc),
+                    vec![0.0_f64; ng * ng],
+                )
+            },
+            |(dens, temps, dense_s0), &(reg, state)| {
                 eval_spx_column_state_opts(
                     ctx,
                     provider,
@@ -1550,6 +1560,7 @@ pub(crate) fn pack_spx_macro_xs_with_provider(
                     hom_ce,
                     dens,
                     temps,
+                    dense_s0,
                 )
             },
         )
@@ -4195,11 +4206,13 @@ mod tests {
                 values: vec![0.5 * v, 0.1 * v, 0.6 * v],
             }),
         };
-        let one =
-            combine_cell_states(&[(1.0, cell(2.0))], 2).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(one.sig_t, cell(2.0).sig_t);
-        let mix = combine_cell_states(&[(0.25, cell(2.0)), (0.75, cell(4.0))], 2)
+        let mut dense = [0.0_f64; 4];
+        let one = combine_cell_states(&[(1.0, cell(2.0))], 2, &mut dense)
             .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(one.sig_t, cell(2.0).sig_t);
+        let mix =
+            combine_cell_states(&[(0.25, cell(2.0)), (0.75, cell(4.0))], 2, &mut dense)
+                .unwrap_or_else(|e| panic!("{e}"));
         assert!((mix.sig_t[1] - 7.0).abs() < 1e-12);
         assert!((mix.d0[0] - 1.0 / (3.0 * 3.5)).abs() < 1e-12);
         assert!((mix.d2[0] - 1.0 / 3.5).abs() < 1e-12);

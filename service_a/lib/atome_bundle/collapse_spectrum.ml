@@ -577,28 +577,33 @@ let solve_core_map_spectra
           let k_eff = sol.k_eff in
           let outers = sol.outers in
           [%log.t.info log "core-map spectrum solved" (k_eff : float) (outers : int)];
+          let is_channel_region reg_id = Option.is_some (spx_channel_chord_cm reg_id) in
           Array.iteri
             (fun i (r : region_spectrum_data) ->
               if sol.region_volume.(i) > 0.0
               then (
+                let is_channel = is_channel_region r.reg_id in
+                let raw_cur =
+                  if is_channel
+                  then sol.region_current_face.(i)
+                  else sol.region_current.(i)
+                in
                 let sum a = Array.fold_left ( +. ) 0.0 a in
-                let all = sum sol.region_current.(i) in
+                let all = sum raw_cur in
                 let radial_share =
                   if all > 0.0
                   then sum sol.region_current_radial.(i) /. all
                   else Float.nan
                 in
                 let counterflow_groups =
-                  Array.fold_left
-                    (fun n c -> if c <= 0.0 then n + 1 else n)
-                    0
-                    sol.region_current.(i)
+                  Array.fold_left (fun n c -> if c <= 0.0 then n + 1 else n) 0 raw_cur
                 in
                 let region = r.reg_id in
                 [%log.t.info
                   log
                     "core-map region current"
                     (region : string)
+                    (is_channel : bool)
                     (radial_share : float)
                     (counterflow_groups : int)]))
             net;
@@ -611,7 +616,11 @@ let solve_core_map_spectra
               then build (i + 1) (r :: acc)
               else (
                 let esc = escape_of r.reg_id in
-                let raw_cur = sol.region_current.(i) in
+                let raw_cur =
+                  if is_channel_region r.reg_id
+                  then sol.region_current_face.(i)
+                  else sol.region_current.(i)
+                in
                 let b1_cur =
                   Array.init g_fine (fun g ->
                     sol.region_flux.(i).(g)

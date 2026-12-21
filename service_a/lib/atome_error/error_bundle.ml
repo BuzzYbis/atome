@@ -94,6 +94,8 @@ module Core_spectrum = struct
   (* types *)
   type t =
     | Invalid_n_active of int
+    | Invalid_n_blanket of int
+    | Invalid_n_plenum of int
     | Missing_bundle_region of string
     | Empty_or_mismatched_regions
     | Zero_fission_production
@@ -104,6 +106,8 @@ module Core_spectrum = struct
 
   let pp fmt = function
     | Invalid_n_active n -> Format.fprintf fmt "n_active=%d must be >= 1" n
+    | Invalid_n_blanket n -> Format.fprintf fmt "n_blanket=%d must be >= 1" n
+    | Invalid_n_plenum n -> Format.fprintf fmt "n_plenum=%d must be >= 1" n
     | Missing_bundle_region name -> Format.fprintf fmt "no bundle region for %s" name
     | Empty_or_mismatched_regions ->
       Format.pp_print_string

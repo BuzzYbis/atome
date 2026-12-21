@@ -2,7 +2,7 @@
 
 //! Multi-group SP3/P1 linear operator assembly, scattering/fission matvecs, and within-group sweeps.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use atome_data::{Bsr2x2MatrixF64, MacroXsField};
@@ -22,6 +22,7 @@ use crate::krylov::{
 };
 use crate::sp3::{
     MeshSparsityPattern, TransportMode, WithinGroupOperator,
+    assemble_compact_sp3_with_pattern_no_rhs,
     assemble_within_group_with_pattern_prevalidated_diag,
     validate_mesh_and_xs_all_groups,
 };
@@ -206,6 +207,9 @@ pub(super) fn solve_within_with_precond_into_slice(
     }
 }
 
+/// Shared `(indptr, indices)` cell-level CSR sparsity pattern.
+pub(super) type SharedCellCsr = (Arc<[u32]>, Arc<[u32]>);
+
 // - structures section                                                               - //
 
 /// Complete assembled multi-group forward and `C7`-transposed adjoint discrete operator (`M, F, M^T, F^T`).
@@ -221,6 +225,9 @@ pub struct MultiGroupOperator {
     pub delayed_groups: usize,
     /// Cell volumes in `cm^3`.
     pub cell_volumes: Vec<f64>,
+    /// Cached cell-level sparsity pattern (`indptr`, `indices`) shared by all groups, populated
+    /// even for steady-compact operators whose `within_group` vec is empty.
+    pub(super) pattern_cell_csr: Option<SharedCellCsr>,
     pub(super) within_group: Vec<WithinGroupOperator>,
     /// Compact `SP3` product forms of `within_group` (`None` for `P1`).
     pub(super) compact: Vec<Option<CompactSp3>>,
@@ -234,8 +241,10 @@ pub struct MultiGroupOperator {
     /// workloads (burnup, coupled TH) never pay for a second set of factorizations.
     pub(super) preconds_t: OnceLock<Vec<WithinGroupPrecond>>,
     pub(super) precond_kind: PrecondKind,
-    /// Contiguous inter-group (`src != dst`) per-cell `S_0` scattering over rows `(cell, dst)`.
-    pub(super) scat_flat: FlatScatter,
+    /// Contiguous inter-group (`src != dst`) per-state `S_0` scattering indexed by cell state.
+    pub(super) scat_flat: StateScatter,
+    /// Lazily expanded cell-level `FlatScatter` materialized only when `flat_scatter_parts` runs.
+    pub(super) flat_cache: OnceLock<FlatScatter>,
     /// Whether any cell contains nonzero upscattering (`g_src > g_dst`).
     pub has_upscatter: bool,
     /// Cell-group `nu * Sigma_f` `[1/cm]`.
@@ -256,50 +265,39 @@ pub struct MultiGroupOperator {
     pub kappa_decay_sig_f: Vec<f64>,
 }
 
-/// Flattened inter-group scattering: one CSR over rows `cell * G + g` holding only the
-/// off-diagonal (`g' != g`) entries of the per-cell `G x G` matrices, in their original order, so
-/// the hot loss/scatter loops stream contiguous arrays instead of chasing per-cell heap buffers.
+/// State-indexed inter-group off-diagonal (`g' != g`) scattering CSR storing one matrix per
+/// unique XS state (`O(n_states)` memory and transpose cost) plus `cell_to_state`.
 #[derive(Clone, Debug, Default)]
-pub(super) struct FlatScatter {
-    pub(super) indptr: Vec<u32>,
-    pub(super) other: Vec<u32>,
-    pub(super) values: Vec<f64>,
+pub(super) struct StateScatter {
+    pub(super) cell_to_state: Vec<u32>,
+    pub(super) state_indptr: Vec<u32>,
+    pub(super) state_other: Vec<u32>,
+    pub(super) state_values: Vec<f64>,
 }
 
-impl FlatScatter {
+impl StateScatter {
     // constructors
     pub(super) fn build(xs: &MacroXsField) -> Result<Self, NeutronicsError> {
-        let nc = xs.n_cells;
         let n_groups = xs.n_groups;
         let s0_states = xs.state_sig_s0();
-        let n_states = s0_states.len();
-        // Precompute off-diagonal nnz per unique state once (`O(n_states)` instead of `O(n_cells)`).
-        let mut state_nnz = Vec::with_capacity(n_states);
+        let mut total_nnz = 0_usize;
         for mat in s0_states {
-            let mut c = 0_usize;
             for g in 0..n_groups {
                 if g + 1 < mat.indptr.len() {
                     let (rs, re) = csr_row_range(&mat.indptr, g);
                     for &col in &mat.indices[rs..re] {
                         if u32_to_usize(col) != g {
-                            c += 1;
+                            total_nnz += 1;
                         }
                     }
                 }
             }
-            state_nnz.push(c);
         }
-        let mut indptr = Vec::with_capacity(nc * n_groups + 1);
-        indptr.push(0_u32);
-        let total_nnz: usize = xs
-            .cell_to_state()
-            .iter()
-            .map(|&s| state_nnz[u32_to_usize(s)])
-            .sum();
-        let mut other = Vec::with_capacity(total_nnz);
-        let mut values = Vec::with_capacity(total_nnz);
-        for &s in xs.cell_to_state() {
-            let mat = &s0_states[u32_to_usize(s)];
+        let mut state_indptr = Vec::with_capacity(s0_states.len() * n_groups + 1);
+        state_indptr.push(0_u32);
+        let mut state_other = Vec::with_capacity(total_nnz);
+        let mut state_values = Vec::with_capacity(total_nnz);
+        for mat in s0_states {
             for g in 0..n_groups {
                 if g + 1 < mat.indptr.len() {
                     let (rs, re) = csr_row_range(&mat.indptr, g);
@@ -307,28 +305,160 @@ impl FlatScatter {
                         mat.indices[rs..re].iter().zip(mat.values[rs..re].iter())
                     {
                         if u32_to_usize(c) != g {
-                            other.push(c);
-                            values.push(v);
+                            state_other.push(c);
+                            state_values.push(v);
                         }
                     }
                 }
-                indptr.push(usize_to_u32(other.len())?);
+                state_indptr.push(usize_to_u32(state_other.len())?);
             }
         }
         Ok(Self {
+            cell_to_state: xs.cell_to_state().to_vec(),
+            state_indptr,
+            state_other,
+            state_values,
+        })
+    }
+
+    // functions
+    /// Returns `true` when there are no off-diagonal inter-group scattering entries.
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.state_other.is_empty()
+    }
+
+    /// Off-diagonal entries `(g', value)` of row `(cell, g)`.
+    #[inline]
+    pub(super) fn row(&self, cell: usize, g: usize, n_groups: usize) -> (&[u32], &[f64]) {
+        let s = u32_to_usize(self.cell_to_state[cell]);
+        let (rs, re) = csr_row_range(&self.state_indptr, s * n_groups + g);
+        (&self.state_other[rs..re], &self.state_values[rs..re])
+    }
+
+    /// Transposes each unique state's off-diagonal scattering matrix (`O(n_states)` work).
+    pub(super) fn transpose_states(
+        &self,
+        n_groups: usize,
+    ) -> Result<Self, NeutronicsError> {
+        let n_rows = self.state_indptr.len().saturating_sub(1);
+        if n_groups == 0 || !n_rows.is_multiple_of(n_groups) {
+            return Err(NeutronicsError::InvalidInput(
+                "state scatter row count mismatch".to_string(),
+            ));
+        }
+        let n_states = n_rows / n_groups;
+        let mut state_indptr = Vec::with_capacity(n_rows + 1);
+        state_indptr.push(0_u32);
+        let mut state_other = Vec::with_capacity(self.state_other.len());
+        let mut state_values = Vec::with_capacity(self.state_values.len());
+        let mut counts = vec![0_usize; n_groups];
+        let mut slots = vec![0_usize; n_groups];
+        for s in 0..n_states {
+            counts.fill(0);
+            for dst in 0..n_groups {
+                let (rs, re) = csr_row_range(&self.state_indptr, s * n_groups + dst);
+                for &src in &self.state_other[rs..re] {
+                    let src = u32_to_usize(src);
+                    let c = counts.get_mut(src).ok_or_else(|| {
+                        NeutronicsError::InvalidInput(format!(
+                            "state {s} scatter source group {src} >= {n_groups}"
+                        ))
+                    })?;
+                    *c += 1;
+                }
+            }
+            let mut acc = state_other.len();
+            for (slot, &c) in slots.iter_mut().zip(&counts) {
+                *slot = acc;
+                acc += c;
+                state_indptr.push(usize_to_u32(acc)?);
+            }
+            state_other.resize(acc, 0);
+            state_values.resize(acc, 0.0);
+            for dst in 0..n_groups {
+                let (rs, re) = csr_row_range(&self.state_indptr, s * n_groups + dst);
+                for (&src, &v) in self.state_other[rs..re]
+                    .iter()
+                    .zip(&self.state_values[rs..re])
+                {
+                    let slot = &mut slots[u32_to_usize(src)];
+                    state_other[*slot] = usize_to_u32(dst)?;
+                    state_values[*slot] = v;
+                    *slot += 1;
+                }
+            }
+        }
+        Ok(Self {
+            cell_to_state: self.cell_to_state.clone(),
+            state_indptr,
+            state_other,
+            state_values,
+        })
+    }
+
+    /// Expands this state-indexed CSR into a legacy per-cell [`FlatScatter`].
+    pub(super) fn to_flat(
+        &self,
+        n_groups: usize,
+    ) -> Result<FlatScatter, NeutronicsError> {
+        let nc = self.cell_to_state.len();
+        let mut state_nnz = Vec::with_capacity(
+            self.state_indptr.len().saturating_sub(1) / n_groups.max(1),
+        );
+        let n_states = self.state_indptr.len().saturating_sub(1) / n_groups.max(1);
+        for s in 0..n_states {
+            let base = s * n_groups;
+            let nnz = u32_to_usize(self.state_indptr[base + n_groups])
+                .saturating_sub(u32_to_usize(self.state_indptr[base]));
+            state_nnz.push(nnz);
+        }
+        let total_nnz: usize = self
+            .cell_to_state
+            .iter()
+            .map(|&s| state_nnz[u32_to_usize(s)])
+            .sum();
+        let mut indptr = Vec::with_capacity(nc * n_groups + 1);
+        indptr.push(0_u32);
+        let mut other = Vec::with_capacity(total_nnz);
+        let mut values = Vec::with_capacity(total_nnz);
+        for &s_u32 in &self.cell_to_state {
+            let s = u32_to_usize(s_u32);
+            for g in 0..n_groups {
+                let (rs, re) = csr_row_range(&self.state_indptr, s * n_groups + g);
+                other.extend_from_slice(&self.state_other[rs..re]);
+                values.extend_from_slice(&self.state_values[rs..re]);
+                indptr.push(usize_to_u32(other.len())?);
+            }
+        }
+        Ok(FlatScatter {
             indptr,
             other,
             values,
         })
     }
+}
 
-    // functions
-    /// Off-diagonal entries `(g', value)` of row `(cell, g)`.
-    #[inline]
-    pub(super) fn row(&self, cell: usize, g: usize, n_groups: usize) -> (&[u32], &[f64]) {
-        let (rs, re) = csr_row_range(&self.indptr, cell * n_groups + g);
-        (&self.other[rs..re], &self.values[rs..re])
-    }
+/// Borrowed read-only view over state-indexed inter-group off-diagonal scattering CSR tables.
+#[derive(Clone, Copy, Debug)]
+pub struct StateScatterView<'a> {
+    /// Unique scattering state index for each cell (`len == n_cells`).
+    pub cell_to_state: &'a [u32],
+    /// State CSR row pointers of length `n_states * n_groups + 1`.
+    pub state_indptr: &'a [u32],
+    /// Source/destination group indices per off-diagonal state entry.
+    pub state_other: &'a [u32],
+    /// Macroscopic scattering cross-section values `[1/cm]`.
+    pub state_values: &'a [f64],
+}
+
+/// Flattened inter-group scattering: one CSR over rows `cell * G + g` holding only the
+/// off-diagonal (`g' != g`) entries of the per-cell `G x G` matrices, in their original order.
+#[derive(Clone, Debug, Default)]
+pub(super) struct FlatScatter {
+    pub(super) indptr: Vec<u32>,
+    pub(super) other: Vec<u32>,
+    pub(super) values: Vec<f64>,
 }
 
 /// Borrowed read-only view over flattened inter-group off-diagonal scattering CSR tables.
@@ -342,65 +472,22 @@ pub struct FlatScatterView<'a> {
     pub values: &'a [f64],
 }
 
-impl FlatScatter {
-    // functions
-    /// Per-cell transpose over rows `(cell, src)`: row `(cell, src)` lists `(dst, S_0[dst][src])`
-    /// in ascending `dst`, the entry order a CSR transpose of each cell matrix produces, so the
-    /// result is bitwise identical to flattening the transposed `S_0^T` matrices.
-    pub(super) fn transpose_cells(
-        &self,
-        n_cells: usize,
-        n_groups: usize,
-    ) -> Result<Self, NeutronicsError> {
-        let n_rows = n_cells * n_groups;
-        if self.indptr.len() != n_rows + 1 {
-            return Err(NeutronicsError::InvalidInput(
-                "flat scatter row count mismatch".to_string(),
-            ));
-        }
-        let mut indptr = Vec::with_capacity(n_rows + 1);
-        indptr.push(0_u32);
-        let mut other = Vec::with_capacity(self.other.len());
-        let mut values = Vec::with_capacity(self.values.len());
-        let mut counts = vec![0_usize; n_groups];
-        let mut slots = vec![0_usize; n_groups];
-        for cell in 0..n_cells {
-            counts.fill(0);
-            for dst in 0..n_groups {
-                for &src in self.row(cell, dst, n_groups).0 {
-                    let src = u32_to_usize(src);
-                    let c = counts.get_mut(src).ok_or_else(|| {
-                        NeutronicsError::InvalidInput(format!(
-                            "cell {cell} scatter source group {src} >= {n_groups}"
-                        ))
-                    })?;
-                    *c += 1;
-                }
-            }
-            let mut acc = other.len();
-            for (slot, &c) in slots.iter_mut().zip(&counts) {
-                *slot = acc;
-                acc += c;
-                indptr.push(usize_to_u32(acc)?);
-            }
-            other.resize(acc, 0);
-            values.resize(acc, 0.0);
-            for dst in 0..n_groups {
-                let (srcs, vals) = self.row(cell, dst, n_groups);
-                for (&src, &v) in srcs.iter().zip(vals) {
-                    let slot = &mut slots[u32_to_usize(src)];
-                    other[*slot] = usize_to_u32(dst)?;
-                    values[*slot] = v;
-                    *slot += 1;
-                }
-            }
-        }
-        Ok(Self {
-            indptr,
-            other,
-            values,
-        })
+/// Expands a state-indexed `[n_states * stride]` array to cell-major `[n_cells * stride]`,
+/// parallelizing across cells when `n_cells * stride >= 65_536`.
+pub(super) fn expand_state_array_par(
+    xs: &MacroXsField,
+    state_arr: &[f64],
+    stride: usize,
+) -> Vec<f64> {
+    if stride == 0 || xs.n_cells.saturating_mul(stride) < 65_536 {
+        return xs.expand_state_array(state_arr, stride);
     }
+    let mut out = vec![0.0_f64; xs.n_cells * stride];
+    out.par_chunks_mut(stride).enumerate().for_each(|(i, dst)| {
+        let off = xs.state_of_cell(i) * stride;
+        dst.copy_from_slice(&state_arr[off..off + stride]);
+    });
+    out
 }
 
 // - constants section                                                                - //
@@ -411,19 +498,20 @@ pub(super) const SWEEP_CELL_BLOCK: usize = 4_096;
 // - structures section                                                               - //
 
 /// `C7`-transposed adjoint parts of a [`MultiGroupOperator`]: within-group `M_g^T`, their compact
-/// `SP3` forms, and the inter-group `S_0^T` (rows `(cell, src)`).
+/// `SP3` forms, and the state-indexed inter-group `S_0^T` (rows `(state, src)`).
 #[derive(Clone, Debug)]
 pub(super) struct AdjointParts {
     pub(super) within_group: Vec<WithinGroupOperator>,
     pub(super) compact: Vec<Option<CompactSp3>>,
-    pub(super) scat_flat: FlatScatter,
+    pub(super) scat_flat: StateScatter,
+    pub(super) flat_cache: OnceLock<FlatScatter>,
 }
 
 impl AdjointParts {
     // constructors
     pub(super) fn build(
         within_group: &[WithinGroupOperator],
-        scat_flat: &FlatScatter,
+        scat_flat: &StateScatter,
         n_cells: usize,
     ) -> Result<Self, NeutronicsError> {
         let ng = within_group.len();
@@ -448,7 +536,8 @@ impl AdjointParts {
         Ok(Self {
             within_group,
             compact,
-            scat_flat: scat_flat.transpose_cells(n_cells, ng)?,
+            scat_flat: scat_flat.transpose_states(ng)?,
+            flat_cache: OnceLock::new(),
         })
     }
 }
@@ -481,7 +570,12 @@ pub(super) fn assemble_group_entry(
         g,
         pattern,
     )?;
-    let compact_g = compact_within(&op_g)?;
+    let compact_g = match &op_g {
+        WithinGroupOperator::Sp3(m) => {
+            CompactSp3::from_bsr_with_shared_pattern(m, pattern)?
+        }
+        WithinGroupOperator::P1(_) => None,
+    };
     let wg_ns = t0.map_or(0, elapsed_ns);
 
     Ok(GroupAsmEntry {
@@ -649,7 +743,14 @@ impl MultiGroupOperator {
     /// Cell-level sparsity pattern `(indptr, indices)` the operator was assembled on: a verbatim
     /// copy of the mesh's [`crate::sp3::MeshSparsityPattern`], shared by every group (`None` for an
     /// operator without groups).
-    pub(crate) fn cell_pattern(&self) -> Option<(&[u32], &[u32])> {
+    /// Cell-level sparsity pattern `(indptr, indices)` the operator was assembled on: a verbatim
+    /// copy of the mesh's [`crate::sp3::MeshSparsityPattern`], shared by every group (`None` for an
+    /// operator without groups).
+    #[must_use]
+    pub fn cell_pattern(&self) -> Option<(&[u32], &[u32])> {
+        if let Some((ip, ix)) = self.pattern_cell_csr.as_ref() {
+            return Some((ip.as_ref(), ix.as_ref()));
+        }
         self.within_group.first().map(|w| match w {
             WithinGroupOperator::Sp3(m) => (m.indptr.as_slice(), m.indices.as_slice()),
             WithinGroupOperator::P1(m) => (m.indptr.as_slice(), m.indices.as_slice()),
@@ -661,6 +762,11 @@ impl MultiGroupOperator {
     pub(super) fn forward_preconds(
         &self,
     ) -> Result<&[WithinGroupPrecond], NeutronicsError> {
+        if self.within_group.is_empty() {
+            return Err(NeutronicsError::InvalidInput(
+                "forward_preconds requires full within-group BSR operator".to_string(),
+            ));
+        }
         if let Some(p) = self.preconds.get() {
             return Ok(p);
         }
@@ -677,6 +783,11 @@ impl MultiGroupOperator {
     /// `C7`-transposed adjoint parts, built on first use (thread-safe; a racing duplicate build
     /// is discarded).
     pub(super) fn adjoint_parts(&self) -> Result<&AdjointParts, NeutronicsError> {
+        if self.within_group.is_empty() {
+            return Err(NeutronicsError::InvalidInput(
+                "adjoint_parts requires full within-group BSR operator".to_string(),
+            ));
+        }
         if let Some(a) = self.adjoint.get() {
             return Ok(a);
         }
@@ -761,18 +872,50 @@ impl MultiGroupOperator {
         &self.cell_volumes
     }
 
-    /// Flattened CSR scatter slices `(indptr, other, values)` returned by [`Self::flat_scatter_parts`].
+    /// State-indexed CSR scatter slices returned by [`Self::state_scatter_parts`].
     ///
     /// # Errors
     /// Returns [`NeutronicsError`] if lazy adjoint assembly fails.
+    pub fn state_scatter_parts(
+        &self,
+        adjoint: bool,
+    ) -> Result<StateScatterView<'_>, NeutronicsError> {
+        let scat = if adjoint {
+            &self.adjoint_parts()?.scat_flat
+        } else {
+            &self.scat_flat
+        };
+        Ok(StateScatterView {
+            cell_to_state: &scat.cell_to_state,
+            state_indptr: &scat.state_indptr,
+            state_other: &scat.state_other,
+            state_values: &scat.state_values,
+        })
+    }
+
+    /// Flattened CSR scatter slices `(indptr, other, values)` returned by [`Self::flat_scatter_parts`].
+    /// Materialized lazily on first call.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] if lazy adjoint assembly or scatter expansion fails.
     pub fn flat_scatter_parts(
         &self,
         adjoint: bool,
     ) -> Result<FlatScatterView<'_>, NeutronicsError> {
-        let flat = if adjoint {
-            &self.adjoint_parts()?.scat_flat
+        let (scat, cache) = if adjoint {
+            let adj = self.adjoint_parts()?;
+            (&adj.scat_flat, &adj.flat_cache)
         } else {
-            &self.scat_flat
+            (&self.scat_flat, &self.flat_cache)
+        };
+        let flat = if let Some(f) = cache.get() {
+            f
+        } else {
+            let built = scat.to_flat(self.n_groups)?;
+            let _ = cache.set(built);
+            cache.get().ok_or_else(|| {
+                NeutronicsError::NonConverged("flat scatter cache unset".to_string())
+            })?
         };
         Ok(FlatScatterView {
             indptr: &flat.indptr,
@@ -790,34 +933,61 @@ impl MultiGroupOperator {
             return 0.0;
         }
         let mut sum_sq = 0.0_f64;
-        for (g, wg) in self.within_group.iter().enumerate() {
+        for g in 0..self.n_groups {
             let pg = &phi[g * dof_g..(g + 1) * dof_g];
-            match wg {
-                WithinGroupOperator::Sp3(m) => {
-                    for i in 0..self.n_cells {
-                        let (s, e) = csr_row_range(&m.indptr, i);
-                        let (mut a0, mut a1) = (0.0_f64, 0.0_f64);
-                        for k in s..e {
-                            let col = u32_to_usize(m.indices[k]);
-                            let x0 = pg[2 * col].abs();
-                            let x1 = pg[2 * col + 1].abs();
-                            let b = m.blocks[k];
-                            a0 += b[0].abs() * x0 + b[1].abs() * x1;
-                            a1 += b[2].abs() * x0 + b[3].abs() * x1;
+            if let Some(wg) = self.within_group.get(g) {
+                match wg {
+                    WithinGroupOperator::Sp3(m) => {
+                        for i in 0..self.n_cells {
+                            let (s, e) = csr_row_range(&m.indptr, i);
+                            let (mut a0, mut a1) = (0.0_f64, 0.0_f64);
+                            for k in s..e {
+                                let col = u32_to_usize(m.indices[k]);
+                                let x0 = pg[2 * col].abs();
+                                let x1 = pg[2 * col + 1].abs();
+                                let b = m.blocks[k];
+                                a0 += b[0].abs() * x0 + b[1].abs() * x1;
+                                a1 += b[2].abs() * x0 + b[3].abs() * x1;
+                            }
+                            sum_sq += a0 * a0 + a1 * a1;
                         }
-                        sum_sq += a0 * a0 + a1 * a1;
+                    }
+                    WithinGroupOperator::P1(m) => {
+                        for i in 0..self.n_cells {
+                            let (s, e) = csr_row_range(&m.indptr, i);
+                            let mut a0 = 0.0_f64;
+                            for k in s..e {
+                                let col = u32_to_usize(m.indices[k]);
+                                a0 += m.values[k].abs() * pg[col].abs();
+                            }
+                            sum_sq += a0 * a0;
+                        }
                     }
                 }
-                WithinGroupOperator::P1(m) => {
-                    for i in 0..self.n_cells {
-                        let (s, e) = csr_row_range(&m.indptr, i);
-                        let mut a0 = 0.0_f64;
-                        for k in s..e {
-                            let col = u32_to_usize(m.indices[k]);
-                            a0 += m.values[k].abs() * pg[col].abs();
-                        }
-                        sum_sq += a0 * a0;
+            } else if let Some(Some(c)) = self.compact.get(g) {
+                let cv = c.as_view();
+                for i in 0..self.n_cells {
+                    let (s, e) = csr_row_range(cv.off_ptr, i);
+                    let m_split = u32_to_usize(cv.lower_end[i]);
+                    let (mut a0, mut a1) = (0.0_f64, 0.0_f64);
+                    for k in s..m_split {
+                        let col = u32_to_usize(cv.off_cols[k]);
+                        let v = cv.off_vals[k];
+                        a0 += v[0].abs() * pg[2 * col].abs();
+                        a1 += v[1].abs() * pg[2 * col + 1].abs();
                     }
+                    let d = cv.diag[i];
+                    let x0 = pg[2 * i].abs();
+                    let x1 = pg[2 * i + 1].abs();
+                    a0 += d[0].abs() * x0 + d[1].abs() * x1;
+                    a1 += d[2].abs() * x0 + d[3].abs() * x1;
+                    for k in m_split..e {
+                        let col = u32_to_usize(cv.off_cols[k]);
+                        let v = cv.off_vals[k];
+                        a0 += v[0].abs() * pg[2 * col].abs();
+                        a1 += v[1].abs() * pg[2 * col + 1].abs();
+                    }
+                    sum_sq += a0 * a0 + a1 * a1;
                 }
             }
         }
@@ -851,6 +1021,101 @@ impl MultiGroupOperator {
         pattern: &MeshSparsityPattern,
     ) -> Result<Self, NeutronicsError> {
         Self::assemble_impl(mode, mesh, xs, precond, pattern, None)
+    }
+
+    /// Assembles a steady-state forward `SP3` operator directly into [`CompactSp3`] matrices
+    /// (bypassing full `2x2` BSR allocation) and expands only `nu_sig_f` and `chi`.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] if `pattern`, `mesh`, or `xs` fail validation, `MmsFlux`
+    /// boundary faces are present, or `pattern` lacks a valid `C18` compact layout.
+    pub fn assemble_steady_compact_with_pattern(
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        precond: PrecondKind,
+        pattern: &MeshSparsityPattern,
+    ) -> Result<Self, NeutronicsError> {
+        let nc = mesh.num_cells();
+        let ng = xs.n_groups;
+        let i_del = xs.delayed_groups;
+        if nc == 0 || ng == 0 {
+            return Err(NeutronicsError::InvalidInput(
+                "MultiGroupOperator requires n_cells > 0 and n_groups > 0".to_string(),
+            ));
+        }
+        if xs.n_cells != nc || xs.validate_shapes().is_err() {
+            return Err(NeutronicsError::InvalidInput(
+                "MacroXsField dimensions do not match mesh n_cells / n_groups / delayed_groups"
+                    .to_string(),
+            ));
+        }
+        if mesh.faces().iter().any(|f| {
+            matches!(
+                f.kind,
+                atome_mesh::FaceKind::Boundary(BoundaryCond::MmsFlux(_))
+            )
+        }) {
+            return Err(NeutronicsError::InvalidInput(
+                "MultiGroupOperator::assemble does not accept BoundaryCond::MmsFlux faces"
+                    .to_string(),
+            ));
+        }
+        let (sig_s0_diag, has_upscatter) =
+            validate_mesh_and_xs_all_groups(mesh, xs, pattern)?;
+        let use_par = ng >= 2 && nc >= 1_000;
+        let compacts: Vec<CompactSp3> = if use_par {
+            (0..ng)
+                .into_par_iter()
+                .map(|g| {
+                    assemble_compact_sp3_with_pattern_no_rhs(
+                        mesh,
+                        xs,
+                        &sig_s0_diag,
+                        g,
+                        pattern,
+                    )
+                })
+                .collect::<Result<Vec<_>, NeutronicsError>>()?
+        } else {
+            (0..ng)
+                .map(|g| {
+                    assemble_compact_sp3_with_pattern_no_rhs(
+                        mesh,
+                        xs,
+                        &sig_s0_diag,
+                        g,
+                        pattern,
+                    )
+                })
+                .collect::<Result<Vec<_>, NeutronicsError>>()?
+        };
+        let compact = compacts.into_iter().map(Some).collect();
+        let scat_flat = StateScatter::build(xs)?;
+        Ok(Self {
+            mode: TransportMode::TransportSp3,
+            n_cells: nc,
+            n_groups: ng,
+            delayed_groups: i_del,
+            cell_volumes: mesh.cell_volumes().to_vec(),
+            pattern_cell_csr: Some((pattern.indptr_arc(), pattern.indices_arc())),
+            within_group: Vec::new(),
+            compact,
+            adjoint: OnceLock::new(),
+            preconds: OnceLock::new(),
+            preconds_t: OnceLock::new(),
+            precond_kind: precond,
+            scat_flat,
+            flat_cache: OnceLock::new(),
+            has_upscatter,
+            nu_sig_f: expand_state_array_par(xs, xs.state_nu_sig_f(), ng),
+            chi: expand_state_array_par(xs, xs.state_chi(), ng),
+            chi_p: Vec::new(),
+            chi_d: Vec::new(),
+            beta_i: Vec::new(),
+            inv_vel: Vec::new(),
+            kappa_prompt_sig_f: Vec::new(),
+            kappa_decay_sig_f: Vec::new(),
+        })
     }
 
     /// Assembles the multi-group operator and returns an [`AssembleProfile`] stage timing breakdown.
@@ -930,7 +1195,7 @@ impl MultiGroupOperator {
         }
 
         let t_scat = prof.as_ref().map(|_| Instant::now());
-        let scat_flat = FlatScatter::build(xs)?;
+        let scat_flat = StateScatter::build(xs)?;
         if let (Some(p), Some(s)) = (prof, t_scat) {
             p.scatter_transpose_ns = p.scatter_transpose_ns.saturating_add(elapsed_ns(s));
         }
@@ -941,6 +1206,7 @@ impl MultiGroupOperator {
             n_groups: ng,
             delayed_groups: i_del,
             cell_volumes: mesh.cell_volumes().to_vec(),
+            pattern_cell_csr: Some((pattern.indptr_arc(), pattern.indices_arc())),
             within_group,
             compact,
             adjoint: OnceLock::new(),
@@ -948,15 +1214,24 @@ impl MultiGroupOperator {
             preconds_t: OnceLock::new(),
             precond_kind: precond,
             scat_flat,
+            flat_cache: OnceLock::new(),
             has_upscatter,
-            nu_sig_f: xs.expand_state_array(xs.state_nu_sig_f(), ng),
-            chi: xs.expand_state_array(xs.state_chi(), ng),
-            chi_p: xs.expand_state_array(xs.state_chi_p(), ng),
-            chi_d: xs.expand_state_array(xs.state_chi_d(), i_del * ng),
-            beta_i: xs.expand_state_array(xs.state_beta_i(), i_del),
-            inv_vel: xs.expand_state_array(xs.state_inv_vel(), ng),
-            kappa_prompt_sig_f: xs.expand_state_array(xs.state_kappa_prompt_sig_f(), ng),
-            kappa_decay_sig_f: xs.expand_state_array(xs.state_kappa_decay_sig_f(), ng),
+            nu_sig_f: expand_state_array_par(xs, xs.state_nu_sig_f(), ng),
+            chi: expand_state_array_par(xs, xs.state_chi(), ng),
+            chi_p: expand_state_array_par(xs, xs.state_chi_p(), ng),
+            chi_d: expand_state_array_par(xs, xs.state_chi_d(), i_del * ng),
+            beta_i: expand_state_array_par(xs, xs.state_beta_i(), i_del),
+            inv_vel: expand_state_array_par(xs, xs.state_inv_vel(), ng),
+            kappa_prompt_sig_f: expand_state_array_par(
+                xs,
+                xs.state_kappa_prompt_sig_f(),
+                ng,
+            ),
+            kappa_decay_sig_f: expand_state_array_par(
+                xs,
+                xs.state_kappa_decay_sig_f(),
+                ng,
+            ),
         })
     }
 
@@ -1022,10 +1297,10 @@ impl MultiGroupOperator {
     }
 
     /// Accumulates `sign * V_i * sum_{g' != g} S(i, g <- g') phi0(g', i)` into `y` for every group
-    /// using the flattened scattering `flat` and precomputed scalar fluxes `phi`.
+    /// using the state-indexed scattering `flat` and precomputed scalar fluxes `phi`.
     pub(super) fn add_flat_scatter(
         &self,
-        flat: &FlatScatter,
+        flat: &StateScatter,
         phi: &[f64],
         sign: f64,
         y: &mut [f64],
@@ -1081,21 +1356,24 @@ impl MultiGroupOperator {
         if self.n_groups >= 4 && self.n_cells >= 256 {
             y.par_chunks_mut(dof_g).enumerate().for_each(|(g, y_g)| {
                 let s = g * dof_g;
-                matvec_within(
-                    &self.within_group[g],
-                    self.compact[g].as_ref(),
-                    &x[s..s + dof_g],
-                    y_g,
-                );
+                if let Some(c) = self.compact[g].as_ref() {
+                    c.matvec(&x[s..s + dof_g], y_g);
+                } else {
+                    matvec_within(&self.within_group[g], None, &x[s..s + dof_g], y_g);
+                }
             });
         } else {
-            for (g, wg) in self.within_group.iter().enumerate().take(self.n_groups) {
+            for g in 0..self.n_groups {
                 let s = g * dof_g;
                 let e = s + dof_g;
-                matvec_within(wg, self.compact[g].as_ref(), &x[s..e], &mut y[s..e]);
+                if let Some(c) = self.compact[g].as_ref() {
+                    c.matvec(&x[s..e], &mut y[s..e]);
+                } else {
+                    matvec_within(&self.within_group[g], None, &x[s..e], &mut y[s..e]);
+                }
             }
         }
-        if !self.scat_flat.other.is_empty() {
+        if !self.scat_flat.is_empty() {
             self.scalar_flux_all_into(x, phi_scratch);
             self.add_flat_scatter(&self.scat_flat, phi_scratch, -1.0, y);
         }
@@ -1146,7 +1424,7 @@ impl MultiGroupOperator {
                 matvec_within(wgt, adj.compact[g].as_ref(), &x[s..e], &mut y[s..e]);
             }
         }
-        if !adj.scat_flat.other.is_empty() {
+        if !adj.scat_flat.is_empty() {
             self.scalar_flux_all_into(x, phi_scratch);
             self.add_flat_scatter(&adj.scat_flat, phi_scratch, -1.0, y);
         }
@@ -1309,6 +1587,14 @@ impl MultiGroupOperator {
                 "invalid delayed family index or flux vector length".to_string(),
             ));
         }
+        if self.beta_i.len() != self.n_cells * self.delayed_groups
+            || self.chi_d.len() != self.n_cells * self.delayed_groups * self.n_groups
+        {
+            return Err(NeutronicsError::InvalidInput(
+                "apply_f_delayed_i requires full kinetics/power operator tables"
+                    .to_string(),
+            ));
+        }
         let mut y = vec![0.0_f64; total];
         for (i, &vol) in self.cell_volumes.iter().enumerate() {
             let base = i * self.n_groups;
@@ -1351,6 +1637,13 @@ impl MultiGroupOperator {
         if x.len() != total {
             return Err(NeutronicsError::InvalidInput(
                 "apply_f_prompt vector length mismatch".to_string(),
+            ));
+        }
+        if self.beta_i.len() != self.n_cells * self.delayed_groups
+            || self.chi_p.len() != self.n_cells * self.n_groups
+        {
+            return Err(NeutronicsError::InvalidInput(
+                "apply_f_prompt requires full kinetics/power operator tables".to_string(),
             ));
         }
         let mut y = vec![0.0_f64; total];
@@ -1400,6 +1693,15 @@ impl MultiGroupOperator {
         if w1.len() != self.delayed_groups || x.len() != total || !inv_k0.is_finite() {
             return Err(NeutronicsError::InvalidInput(
                 "apply_transient_fission weight or flux length mismatch".to_string(),
+            ));
+        }
+        if self.beta_i.len() != self.n_cells * self.delayed_groups
+            || self.chi_p.len() != self.n_cells * self.n_groups
+            || self.chi_d.len() != self.n_cells * self.delayed_groups * self.n_groups
+        {
+            return Err(NeutronicsError::InvalidInput(
+                "apply_transient_fission requires full kinetics/power operator tables"
+                    .to_string(),
             ));
         }
         let mut y = vec![0.0_f64; total];
@@ -1495,6 +1797,12 @@ impl MultiGroupOperator {
                     .to_string(),
             ));
         }
+        if self.chi_d.len() != self.n_cells * self.delayed_groups * self.n_groups {
+            return Err(NeutronicsError::InvalidInput(
+                "apply_precursor_emission requires full kinetics/power operator tables"
+                    .to_string(),
+            ));
+        }
         for (i, (&vol, &rate)) in self
             .cell_volumes
             .iter()
@@ -1557,6 +1865,14 @@ impl MultiGroupOperator {
                 "cell_prompt_and_decay_power vector length mismatch".to_string(),
             ));
         }
+        if self.kappa_prompt_sig_f.len() != self.n_cells * self.n_groups
+            || self.kappa_decay_sig_f.len() != self.n_cells * self.n_groups
+        {
+            return Err(NeutronicsError::InvalidInput(
+                "cell_prompt_and_decay_power requires full kinetics/power operator tables"
+                    .to_string(),
+            ));
+        }
         let (nc, ng) = (self.n_cells, self.n_groups);
         let phi = self.scalar_flux_all(x);
         let mut q_p = vec![0.0_f64; nc];
@@ -1592,6 +1908,12 @@ impl MultiGroupOperator {
         if volumes.len() != self.n_cells || x.len() != total {
             return Err(NeutronicsError::InvalidInput(
                 "apply_v_inv_with_volumes length mismatch".to_string(),
+            ));
+        }
+        if self.inv_vel.len() != self.n_cells * self.n_groups {
+            return Err(NeutronicsError::InvalidInput(
+                "apply_v_inv_with_volumes requires full kinetics/power operator tables"
+                    .to_string(),
             ));
         }
         let mut y = vec![0.0_f64; total];
@@ -1636,12 +1958,12 @@ impl MultiGroupOperator {
     /// `group_rhs` using the cell-major scalar flux cache `phi0_cell[cell * ng + g]`.
     pub(super) fn accumulate_in_scatter_rhs_cell_cache(
         &self,
-        flat: &FlatScatter,
+        flat: &StateScatter,
         g: usize,
         phi0_cell: &[f64],
         group_rhs: &mut [f64],
     ) {
-        if flat.other.is_empty() {
+        if flat.is_empty() {
             return;
         }
         let ng = self.n_groups;
@@ -2126,7 +2448,7 @@ impl MultiGroupOperator {
         } else {
             &self.scat_flat
         };
-        if flat.other.is_empty() {
+        if flat.is_empty() {
             return Ok(());
         }
         let mut phi0_cell = vec![0.0_f64; self.n_cells * self.n_groups];

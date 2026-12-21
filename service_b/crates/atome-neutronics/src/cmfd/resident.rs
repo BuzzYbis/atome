@@ -61,6 +61,7 @@ pub use batched::{
     BatchMember, BatchedResidentBackend, HostBatchedBackend, HostStreamingBackend,
     InnerCfg, StreamingBatchedBackend, solve_eigenvalue_cmfd_resident_batched,
     solve_eigenvalue_cmfd_resident_batched_streaming,
+    solve_eigenvalue_cmfd_resident_batched_streaming_pipelined,
 };
 
 // - structures section                                                               - //

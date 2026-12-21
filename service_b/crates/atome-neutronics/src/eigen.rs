@@ -20,7 +20,7 @@ mod spacetime;
 mod tests;
 
 pub(crate) use operator::GroupSweepWorkspace;
-pub use operator::{FlatScatterView, MultiGroupOperator};
+pub use operator::{FlatScatterView, MultiGroupOperator, StateScatterView};
 pub use solver::{
     FvmNeutronicsSolver, ProfiledEigen, compute_kinetics_params, exact_perturbation_rho,
     normalize_power,

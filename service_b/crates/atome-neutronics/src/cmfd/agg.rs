@@ -131,13 +131,13 @@ impl SpatialAgg {
 
 /// Coarse-node topology of a spatial aggregation and the fine faces composing each coarse face.
 pub(super) struct AggPlan {
-    agg: SpatialAgg,
+    pub(super) agg: SpatialAgg,
     /// Coarse "mesh cache": nodes as cells, coarse faces, coarse CSR pattern and slab plan.
-    coarse: CmfdMeshCache,
+    pub(super) coarse: CmfdMeshCache,
     /// CSR offsets of each coarse interior face into `cif_fine`.
-    cif_ptr: Vec<usize>,
+    pub(super) cif_ptr: Vec<usize>,
     /// `(fine interior-face slot, orientation)`: `+1` if the fine owner lies in the coarse owner.
-    cif_fine: Vec<(usize, f64)>,
+    pub(super) cif_fine: Vec<(usize, f64)>,
 }
 
 // - types section                                                                    - //

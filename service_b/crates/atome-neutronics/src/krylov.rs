@@ -277,13 +277,33 @@ pub struct CompactSp3View<'a> {
 pub(crate) struct CompactSp3 {
     nc: usize,
     diag: Vec<[f64; 4]>,
-    off_ptr: Vec<u32>,
-    lower_end: Vec<u32>,
-    off_cols: Vec<u32>,
+    off_ptr: std::sync::Arc<[u32]>,
+    lower_end: std::sync::Arc<[u32]>,
+    off_cols: std::sync::Arc<[u32]>,
     off_vals: Vec<[f64; 2]>,
 }
 
 impl CompactSp3 {
+    // constructors
+    /// Constructs a compact `SP3` operator from prevalidated shared index arrays.
+    pub(crate) fn from_prevalidated_parts(
+        nc: usize,
+        diag: Vec<[f64; 4]>,
+        off_ptr: std::sync::Arc<[u32]>,
+        lower_end: std::sync::Arc<[u32]>,
+        off_cols: std::sync::Arc<[u32]>,
+        off_vals: Vec<[f64; 2]>,
+    ) -> Self {
+        Self {
+            nc,
+            diag,
+            off_ptr,
+            lower_end,
+            off_cols,
+            off_vals,
+        }
+    }
+
     // functions
     /// Borrows this compact `SP3` operator as a zero-copy [`CompactSp3View`].
     pub(crate) fn as_view(&self) -> CompactSp3View<'_> {
@@ -295,6 +315,54 @@ impl CompactSp3 {
             off_cols: &self.off_cols,
             off_vals: &self.off_vals,
         }
+    }
+
+    /// Builds the compact form, reusing `pattern`'s `C18`-validated `Arc<[u32]>` index arrays when
+    /// compatible and falling back to [`Self::try_from_bsr`] otherwise.
+    pub(crate) fn from_bsr_with_shared_pattern(
+        m: &Bsr2x2MatrixF64,
+        pattern: &crate::sp3::MeshSparsityPattern,
+    ) -> Result<Option<Self>, NeutronicsError> {
+        if !pattern.compact_valid() {
+            return Self::try_from_bsr(m);
+        }
+        let nc = u32_to_usize(m.n_cells);
+        if nc != pattern.n_cells()
+            || m.indptr.as_slice() != pattern.indptr()
+            || m.indices.as_slice() != pattern.indices()
+            || m.blocks.len() != m.indices.len()
+        {
+            return Self::try_from_bsr(m);
+        }
+        let off_ptr = pattern.compact_off_ptr_arc();
+        let lower_end = pattern.compact_lower_end_arc();
+        let off_cols = pattern.compact_off_cols_arc();
+        let mut diag = Vec::with_capacity(nc);
+        let mut off_vals = Vec::with_capacity(off_cols.len());
+        for r in 0..nc {
+            let (s, e) = csr_row_range(&m.indptr, r);
+            let mut d = None;
+            for (&c, b) in m.indices[s..e].iter().zip(m.blocks[s..e].iter()) {
+                if u32_to_usize(c) == r {
+                    d = Some(*b);
+                } else {
+                    if b[1].to_bits() != 0 || b[2].to_bits() != 0 {
+                        return Ok(None);
+                    }
+                    off_vals.push([b[0], b[3]]);
+                }
+            }
+            let Some(d) = d else {
+                return Ok(None);
+            };
+            diag.push(d);
+        }
+        if off_vals.len() != off_cols.len() {
+            return Self::try_from_bsr(m);
+        }
+        Ok(Some(Self::from_prevalidated_parts(
+            nc, diag, off_ptr, lower_end, off_cols, off_vals,
+        )))
     }
 
     /// Builds the compact form, or `None` if any off-diagonal block couples the two moments or a
@@ -349,9 +417,9 @@ impl CompactSp3 {
         Ok(Some(Self {
             nc,
             diag,
-            off_ptr,
-            lower_end,
-            off_cols,
+            off_ptr: std::sync::Arc::from(off_ptr),
+            lower_end: std::sync::Arc::from(lower_end),
+            off_cols: std::sync::Arc::from(off_cols),
             off_vals,
         }))
     }

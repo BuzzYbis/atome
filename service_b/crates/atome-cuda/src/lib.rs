@@ -62,13 +62,14 @@ pub use sp3_gpu::{
     DedupScatterTable, GpuEigenAndAdjointOut, MAX_DEDUP_SCATTER_BYTES, PrecondPrecision,
     bsr_fits_all_groups_resident, bsr_fits_all_groups_resident_with_precond,
     build_diag_inv_f32, canonicalize_flux_sign, deduplicate_flat_scatter,
-    uniform_positive_flux_seed,
+    deduplicate_state_scatter, uniform_positive_flux_seed,
 };
 #[cfg(feature = "cuda")]
 pub use sp3_gpu::{
     GpuBatchedResidentCmfd, GpuCmfdSweeper, GpuCoarseEigen, GpuCoarseEigenStats,
     GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver, GpuWielandt, GpuWielandtStats,
-    ResidentGpuStats, gpu_device_coarse_enabled, gpu_wielandt_enabled,
+    ResidentGpuStats, SharedResidentGeom, gpu_compact_sp3_enabled,
+    gpu_device_coarse_enabled, gpu_wielandt_enabled,
 };
 #[cfg(feature = "cuda")]
 pub use subchannel_gpu::GpuSubchannelEngine;

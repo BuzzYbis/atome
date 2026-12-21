@@ -697,6 +697,8 @@ module Core_spectrum : sig
   (* types *)
   type t : immutable_data =
     | Invalid_n_active of int
+    | Invalid_n_blanket of int
+    | Invalid_n_plenum of int
     | Missing_bundle_region of string
     | Empty_or_mismatched_regions
     | Zero_fission_production

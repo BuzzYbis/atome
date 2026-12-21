@@ -155,7 +155,8 @@ impl GpuGroupPcgWorkspace {
 
 /// Whether GPU `CompactSp3` (`L6`/`C18`) is enabled (`ATOME_GPU_COMPACT_SP3=0` disables it).
 #[cfg(feature = "cuda")]
-pub(super) fn gpu_compact_sp3_enabled() -> bool {
+#[must_use]
+pub fn gpu_compact_sp3_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("ATOME_GPU_COMPACT_SP3").map_or(true, |v| v.trim() != "0")
@@ -284,6 +285,10 @@ impl CachedBsrOperator {
     /// When `ATOME_GPU_COMPACT_SP3 != 0` and every group carries a `C18`-validated
     /// [`atome_neutronics::CompactSp3View`], validates all groups in parallel and streams
     /// `[diag | off_vals]` directly to device memory without CPU repacking or unused `d_rp`/`d_ci`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "handles compact-only and full-BSR multi-group uploads with shared pattern guards"
+    )]
     pub(super) fn from_multigroup(
         lib: &crate::kernels::GpuKernelLibrary,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -292,36 +297,18 @@ impl CachedBsrOperator {
         precond: PrecondPrecision,
     ) -> Result<Self, CudaError> {
         let ng = op.n_groups;
-        let mut group_bsrs: Vec<&Bsr2x2MatrixF64> = Vec::with_capacity(ng);
-        for g in 0..ng {
-            let bsr = if adjoint {
-                op.within_group_sp3_bsr_transpose(g)?
-            } else {
-                op.within_group_sp3_bsr(g)
-            }
-            .ok_or_else(|| {
-                CudaError::InvalidInput(format!("group {g} missing SP3 BSR matrix"))
-            })?;
-            group_bsrs.push(bsr);
-        }
-        group_bsrs[0].validate("CachedBsrOperator::from_multigroup")?;
         let n_cells = op.n_cells;
-        let nnz_blocks = group_bsrs[0].blocks.len();
-        if group_bsrs[0].indptr.len() != n_cells + 1 {
-            return Err(CudaError::InvalidInput(
-                "group 0 BSR indptr length mismatch".to_owned(),
-            ));
-        }
-        let (rp_hash, ci_hash) =
-            hash_u32_pattern(&group_bsrs[0].indptr, &group_bsrs[0].indices);
-        let host_rp = group_bsrs[0].indptr.clone();
-        let host_ci = group_bsrs[0].indices.clone();
-
-        if let Some(compacts) =
-            validate_multigroup_compact(op, adjoint, n_cells, nnz_blocks, &group_bsrs)?
-        {
+        if let Some(compacts) = validate_multigroup_compact(op, adjoint, n_cells)? {
             let c0 = compacts[0];
             let n_off = c0.off_cols.len();
+            let nnz_blocks = n_cells.saturating_add(n_off);
+            let (host_rp, host_ci) = if let Some((rp, ci)) = op.cell_pattern() {
+                (rp.to_vec(), ci.to_vec())
+            } else {
+                let b0 = group_bsr_required(op, adjoint, 0)?;
+                (b0.indptr.clone(), b0.indices.clone())
+            };
+            let (rp_hash, ci_hash) = hash_u32_pattern(&host_rp, &host_ci);
             let off_ptr = convert_u32_to_i32_vec(c0.off_ptr, "compact off_ptr")?;
             let lower_end = convert_u32_to_i32_vec(c0.lower_end, "compact lower_end")?;
             let off_cols = convert_u32_to_i32_vec(c0.off_cols, "compact off_cols")?;
@@ -365,6 +352,30 @@ impl CachedBsrOperator {
                 upload_bytes: pat_b + storage_bytes,
             });
         }
+
+        let mut group_bsrs: Vec<&Bsr2x2MatrixF64> = Vec::with_capacity(ng);
+        for g in 0..ng {
+            let bsr = if adjoint {
+                op.within_group_sp3_bsr_transpose(g)?
+            } else {
+                op.within_group_sp3_bsr(g)
+            }
+            .ok_or_else(|| {
+                CudaError::InvalidInput(format!("group {g} missing SP3 BSR matrix"))
+            })?;
+            group_bsrs.push(bsr);
+        }
+        group_bsrs[0].validate("CachedBsrOperator::from_multigroup")?;
+        let nnz_blocks = group_bsrs[0].blocks.len();
+        if group_bsrs[0].indptr.len() != n_cells + 1 {
+            return Err(CudaError::InvalidInput(
+                "group 0 BSR indptr length mismatch".to_owned(),
+            ));
+        }
+        let (rp_hash, ci_hash) =
+            hash_u32_pattern(&group_bsrs[0].indptr, &group_bsrs[0].indices);
+        let host_rp = group_bsrs[0].indptr.clone();
+        let host_ci = group_bsrs[0].indices.clone();
 
         validate_multigroup_bsr_parallel(n_cells, nnz_blocks, &group_bsrs)?;
         let rp_i32 = convert_u32_to_i32_vec(&group_bsrs[0].indptr, "BSR row_ptr")?;
@@ -437,6 +448,31 @@ impl CachedBsrOperator {
         op: &MultiGroupOperator,
         adjoint: bool,
     ) -> bool {
+        if self.n_cells != op.n_cells || self.n_groups != op.n_groups {
+            return false;
+        }
+        if let Some(cp) = self.compact.as_ref() {
+            let Ok(Some(c0)) = (if adjoint {
+                op.within_group_sp3_compact_transpose(0)
+            } else {
+                Ok(op.within_group_sp3_compact(0))
+            }) else {
+                return false;
+            };
+            if c0.off_cols.len() != cp.n_off
+                || self.nnz_blocks != self.n_cells.saturating_add(cp.n_off)
+            {
+                return false;
+            }
+            let Some((rp, ci)) = op.cell_pattern() else {
+                return false;
+            };
+            let (rh, ch) = hash_u32_pattern(rp, ci);
+            return self.rp_hash == rh
+                && self.ci_hash == ch
+                && self.host_rp.as_slice() == rp
+                && self.host_ci.as_slice() == ci;
+        }
         let Ok(Some(bsr0)) = (if adjoint {
             op.within_group_sp3_bsr_transpose(0)
         } else {
@@ -444,10 +480,7 @@ impl CachedBsrOperator {
         }) else {
             return false;
         };
-        if self.n_cells != op.n_cells
-            || self.n_groups != op.n_groups
-            || self.nnz_blocks != bsr0.blocks.len()
-        {
+        if self.nnz_blocks != bsr0.blocks.len() {
             return false;
         }
         let (rh, ch) = hash_u32_pattern(&bsr0.indptr, &bsr0.indices);
@@ -459,6 +492,10 @@ impl CachedBsrOperator {
 
     /// Overwrites cached BSR block values (and refreshes FP32 inverses) in place without
     /// reallocating device memory or re-uploading sparsity indices.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "in-place update across resident/streaming and compact/full BSR storage variants"
+    )]
     pub(super) fn update_values_from_multigroup(
         &mut self,
         lib: &crate::kernels::GpuKernelLibrary,
@@ -1064,11 +1101,13 @@ fn bsr_off_diag_uncoupled(bsr: &Bsr2x2MatrixF64) -> bool {
     true
 }
 
+/// Extracted `C18` compact pattern arrays `(off_ptr, lower_end, off_cols, n_off)`.
+#[cfg(feature = "cuda")]
+type ExtractedCompactPattern = (Vec<i32>, Vec<i32>, Vec<i32>, usize);
+
 /// Extracts and `C18`-validates the strict lower/upper compact pattern of `bsr`.
 #[cfg(feature = "cuda")]
-fn try_extract_compact_pattern(
-    bsr: &Bsr2x2MatrixF64,
-) -> Option<(Vec<i32>, Vec<i32>, Vec<i32>, usize)> {
+fn try_extract_compact_pattern(bsr: &Bsr2x2MatrixF64) -> Option<ExtractedCompactPattern> {
     let nc = atome_kernel::cast::u32_to_usize(bsr.n_cells);
     if bsr.indptr.len() != nc + 1 || bsr.blocks.len() != bsr.indices.len() {
         return None;
@@ -1278,15 +1317,14 @@ fn validate_multigroup_bsr_parallel(
 }
 
 /// Returns validated per-group [`atome_neutronics::CompactSp3View`] slices if compact `SP3` is
-/// enabled and every group shares the same `C18`-validated finite compact layout.
+/// enabled and every group shares the same `C18`-validated finite compact layout (without
+/// requiring full `2x2` BSR matrices to exist).
 #[cfg(feature = "cuda")]
-fn validate_multigroup_compact<'a>(
-    op: &'a MultiGroupOperator,
+fn validate_multigroup_compact(
+    op: &MultiGroupOperator,
     adjoint: bool,
     n_cells: usize,
-    nnz_blocks: usize,
-    group_bsrs: &[&Bsr2x2MatrixF64],
-) -> Result<Option<Vec<atome_neutronics::CompactSp3View<'a>>>, CudaError> {
+) -> Result<Option<Vec<atome_neutronics::CompactSp3View<'_>>>, CudaError> {
     if !gpu_compact_sp3_enabled() {
         return Ok(None);
     }
@@ -1323,47 +1361,36 @@ fn validate_multigroup_compact<'a>(
     ) {
         return Ok(None);
     }
-    let b0 = group_bsrs[0];
-    let check_one = |g: usize,
-                     c: atome_neutronics::CompactSp3View<'_>,
-                     bsr: &Bsr2x2MatrixF64|
-     -> Result<(), CudaError> {
-        if bsr.n_cells != b0.n_cells
-            || bsr.indptr.len() != n_cells + 1
-            || bsr.indptr != b0.indptr
-            || bsr.indices != b0.indices
-            || bsr.blocks.len() != bsr.indices.len()
-            || bsr.blocks.len() != nnz_blocks
-        {
-            return Err(CudaError::InvalidInput(format!(
-                "group {g} BSR pattern differs from group 0"
-            )));
-        }
-        if c.n_cells != n_cells
-            || c.diag.len() != n_cells
-            || c.off_vals.len() != n_off
-            || c.off_ptr != c0.off_ptr
-            || c.lower_end != c0.lower_end
-            || c.off_cols != c0.off_cols
-        {
-            return Err(CudaError::InvalidInput(format!(
-                "group {g} compact SP3 pattern differs from group 0"
-            )));
-        }
-        if c.diag.as_flattened().iter().any(|v| !v.is_finite())
-            || c.off_vals.as_flattened().iter().any(|v| !v.is_finite())
-        {
-            return Err(CudaError::InvalidInput(format!(
-                "group {g} compact SP3 contains a non-finite block entry"
-            )));
-        }
-        Ok(())
+    let same_u32 = |a: &[u32], b: &[u32]| {
+        (std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()) || a == b
     };
+    let check_one =
+        |g: usize, c: atome_neutronics::CompactSp3View<'_>| -> Result<(), CudaError> {
+            if c.n_cells != n_cells
+                || c.diag.len() != n_cells
+                || c.off_vals.len() != n_off
+                || !same_u32(c.off_ptr, c0.off_ptr)
+                || !same_u32(c.lower_end, c0.lower_end)
+                || !same_u32(c.off_cols, c0.off_cols)
+            {
+                return Err(CudaError::InvalidInput(format!(
+                    "group {g} compact SP3 pattern differs from group 0"
+                )));
+            }
+            if c.diag.as_flattened().iter().any(|v| !v.is_finite())
+                || c.off_vals.as_flattened().iter().any(|v| !v.is_finite())
+            {
+                return Err(CudaError::InvalidInput(format!(
+                    "group {g} compact SP3 contains a non-finite block entry"
+                )));
+            }
+            Ok(())
+        };
     let threads =
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     if ng < 2 || threads < 2 {
-        for (g, (&c, &bsr)) in compacts.iter().zip(group_bsrs).enumerate() {
-            check_one(g, c, bsr)?;
+        for (g, &c) in compacts.iter().enumerate() {
+            check_one(g, c)?;
         }
         return Ok(Some(compacts));
     }
@@ -1371,13 +1398,12 @@ fn validate_multigroup_compact<'a>(
     let results: Vec<Result<(), CudaError>> = std::thread::scope(|scope| {
         let handles: Vec<_> = compacts
             .chunks(chunk)
-            .zip(group_bsrs.chunks(chunk))
             .enumerate()
-            .map(|(ci, (cs, bs))| {
+            .map(|(ci, cs)| {
                 let start = ci * chunk;
                 scope.spawn(move || {
-                    for (loc, (&c, &bsr)) in cs.iter().zip(bs).enumerate() {
-                        check_one(start + loc, c, bsr)?;
+                    for (loc, &c) in cs.iter().enumerate() {
+                        check_one(start + loc, c)?;
                     }
                     Ok(())
                 })
@@ -1529,6 +1555,10 @@ fn upload_multigroup_compact_storage(
 /// Uploads multi-group BSR (or compact `SP3`) block values and extracts `f32`/`f64` diagonal
 /// inverses either fully resident or in single-group streaming mode.
 #[cfg(feature = "cuda")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "handles resident/streaming and compact/full BSR storage uploads with f32/f64 diag_inv"
+)]
 fn upload_multigroup_bsr_storage(
     lib: &crate::kernels::GpuKernelLibrary,
     stream: &std::sync::Arc<cudarc::driver::CudaStream>,
