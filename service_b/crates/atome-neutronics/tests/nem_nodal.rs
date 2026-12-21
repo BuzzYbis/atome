@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Milestone 7b Level 2 Trigonal-Z Nodal SP3 & Rod-Cusping Verification Tests:
 //! 1. Exact 1D SP3 2x2 eigendecomposition (`sp3_1d_eigen_modes`) & analytical two-node solver checks;
 //! 2. Exact 1D/3D analytical homogeneous slab SP3 benchmark (`TrigonalNemSolver` vs Level 1 FVM-SP3);
@@ -105,29 +107,32 @@ fn build_2g_macro_xs(
         }
         beta_i.extend_from_slice(&[0.0012, 0.0024]);
         chi_d.extend_from_slice(&[0.7, 0.3, 0.85, 0.15]);
-        sig_s0_cells.push(make_dense_csr(ng, &m.s0));
+        sig_s0_cells.push(std::sync::Arc::new(make_dense_csr(ng, &m.s0)));
     }
 
-    MacroXsField {
+    MacroXsField::from_cell_arrays(
         n_cells,
-        n_groups: ng,
-        delayed_groups: del,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    }
+        ng,
+        del,
+        atome_data::MacroXsArrays {
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f,
+            kappa_prompt_sig_f,
+            kappa_decay_sig_f,
+            chi,
+            chi_p,
+            chi_d,
+            beta_i,
+            inv_vel,
+            sig_s0: sig_s0_cells,
+        },
+    )
+    .unwrap()
 }
 
 fn analytical_2g_sp3_buckling_keff(m: &GroupMatParams, b2: f64) -> f64 {
@@ -302,7 +307,7 @@ fn homogeneous_1d_3d_slab_nem_outperforms_fvm_sp3_on_coarse_meshes() {
             if matches!(f.kind, FaceKind::Boundary(_))
                 && (f.center_cm[0] - r_slab).abs() < 1.0e-12
             {
-                f.kind = FaceKind::Boundary(BoundaryCond::Albedo(vec![1.0, 1.0]));
+                f.kind = FaceKind::Boundary(BoundaryCond::Reflective);
             }
         }
         let xs = build_2g_macro_xs(nz, &vec![0; nz], std::slice::from_ref(&mox));
@@ -352,7 +357,7 @@ fn homogeneous_1d_3d_slab_nem_outperforms_fvm_sp3_on_coarse_meshes() {
         18.0,
         HexSubdivision::Tri(1),
         None,
-        BoundaryCond::Albedo(vec![1.0, 1.0]),
+        BoundaryCond::Reflective,
     )
     .unwrap();
     let z_edges_6: Vec<f64> = (0..=6).map(|i| h_slab * usize_to_f64(i) / 6.0).collect();
@@ -363,7 +368,7 @@ fn homogeneous_1d_3d_slab_nem_outperforms_fvm_sp3_on_coarse_meshes() {
             && f.center_cm[2] > 1.0e-9
             && f.center_cm[2] < h_slab - 1.0e-9
         {
-            f.kind = FaceKind::Boundary(BoundaryCond::Albedo(vec![1.0, 1.0]));
+            f.kind = FaceKind::Boundary(BoundaryCond::Reflective);
         }
     }
     let xs_hex =
@@ -388,15 +393,8 @@ fn build_7hex_heterogeneous_core(
     sub: HexSubdivision,
 ) -> (HexZMesh, MacroXsField) {
     let coords = hex_ring_coords(1); // 7 hexes
-    let base = Hex2dMesh::new(
-        &coords,
-        &[0; 7],
-        18.0,
-        sub,
-        None,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
-    )
-    .unwrap();
+    let base =
+        Hex2dMesh::new(&coords, &[0; 7], 18.0, sub, None, BoundaryCond::Vacuum).unwrap();
 
     let mut z_edges = vec![0.0_f64];
     let mut is_active_layer = Vec::new();
@@ -441,7 +439,7 @@ fn build_7hex_heterogeneous_core(
         base,
         z_edges,
         Some(regions_3d.clone()),
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
 
@@ -559,13 +557,12 @@ fn rod_cusping_blending_produces_smooth_monotonic_worth_curve() {
         18.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let nz = 10_usize;
     let z_edges: Vec<f64> = (0..=nz).map(|i| 10.0 * usize_to_f64(i)).collect();
-    let mesh =
-        HexZMesh::new(base, z_edges, None, BoundaryCond::Albedo(vec![0.0, 0.0])).unwrap();
+    let mesh = HexZMesh::new(base, z_edges, None, BoundaryCond::Vacuum).unwrap();
 
     let driver = GroupMatParams {
         sig_t: [0.19, 0.34],
@@ -701,7 +698,7 @@ fn eval_hex_assembly_powers(
                         }
                         TransportMode::DiffusionP1 => flux[g * dof_g + cell],
                     };
-                    p_cell += xs.nu_sig_f[cell * ng + g] * phi0;
+                    p_cell += xs.nu_sig_f(cell, g) * phi0;
                 }
                 *power += p_cell * vols[cell];
             }
@@ -749,7 +746,7 @@ fn eval_2d_hex_assembly_powers(
             for g in 0..ng {
                 let phi0 =
                     flux[g * 2 * nc + 2 * cell] - 2.0 * flux[g * 2 * nc + 2 * cell + 1];
-                p_cell += xs.nu_sig_f[cell * ng + g] * phi0;
+                p_cell += xs.nu_sig_f(cell, g) * phi0;
             }
             *power += p_cell * vols[cell];
         }
@@ -811,15 +808,8 @@ fn build_spx37_core(
     sub: HexSubdivision,
     nz_act: usize,
 ) -> (HexZMesh, MacroXsField) {
-    let base = Hex2dMesh::new(
-        coords,
-        hex_mats,
-        18.0,
-        sub,
-        None,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
-    )
-    .unwrap();
+    let base =
+        Hex2dMesh::new(coords, hex_mats, 18.0, sub, None, BoundaryCond::Vacuum).unwrap();
     let cph = base.cells_per_hex();
     let mut z_edges = vec![0.0_f64];
     let mut is_act = Vec::new();
@@ -851,13 +841,8 @@ fn build_spx37_core(
             }
         }
     }
-    let mesh = HexZMesh::new(
-        base,
-        z_edges,
-        Some(regs.clone()),
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
-    )
-    .unwrap();
+    let mesh =
+        HexZMesh::new(base, z_edges, Some(regs.clone()), BoundaryCond::Vacuum).unwrap();
     let xs = build_2g_macro_xs(mesh.num_cells(), &regs, mats);
     (mesh, xs)
 }
@@ -876,7 +861,7 @@ fn verify_2d_hom_hex1_vs_tri3(
         18.0,
         HexSubdivision::Tri(3),
         None,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let xs_t3 = build_2g_macro_xs(b_t3.num_cells(), b_t3.cell_regions(), mats);
@@ -891,7 +876,7 @@ fn verify_2d_hom_hex1_vs_tri3(
         18.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let xs_h1_2d = build_2g_macro_xs(b_h1.num_cells(), b_h1.cell_regions(), mats);
@@ -1084,7 +1069,7 @@ fn bare_3d_core_nem_high_order_axial_convergence() {
                     if matches!(f.kind, FaceKind::Boundary(_))
                         && (f.center_cm[0] - r_slab).abs() < 1.0e-12
                     {
-                        f.kind = FaceKind::Boundary(BoundaryCond::Albedo(vec![0.0, 0.0]));
+                        f.kind = FaceKind::Boundary(BoundaryCond::Vacuum);
                     }
                 }
                 let xs = build_2g_macro_xs(nz, &vec![0; nz], std::slice::from_ref(&mox));
@@ -1107,14 +1092,10 @@ fn bare_3d_core_nem_high_order_axial_convergence() {
         run_rz_sweep(TransportMode::TransportSp3, BoundaryCond::DirichletZero);
     let (p_p1_d_4, p_p1_d_8, en_p1_d, ef_p1_d) =
         run_rz_sweep(TransportMode::DiffusionP1, BoundaryCond::DirichletZero);
-    let (p_p1_a_4, p_p1_a_8, en_p1_a, ef_p1_a) = run_rz_sweep(
-        TransportMode::DiffusionP1,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
-    );
-    let (p_sp3_a_4, p_sp3_a_8, en_sp3_a, ef_sp3_a) = run_rz_sweep(
-        TransportMode::TransportSp3,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
-    );
+    let (p_p1_a_4, p_p1_a_8, en_p1_a, ef_p1_a) =
+        run_rz_sweep(TransportMode::DiffusionP1, BoundaryCond::Vacuum);
+    let (p_sp3_a_4, p_sp3_a_8, en_sp3_a, ef_sp3_a) =
+        run_rz_sweep(TransportMode::TransportSp3, BoundaryCond::Vacuum);
 
     println!(
         "Bare 3D RzMesh RadVac Quad-TL axial convergence:\n  SP3 DirichletZero: p(4,8,16)={p_sp3_d_4:.3}, p(8,16,32)={p_sp3_d_8:.3}, err8={en_sp3_d:.2} vs FVM={ef_sp3_d:.2} pcm\n  P1  DirichletZero: p(4,8,16)={p_p1_d_4:.3}, p(8,16,32)={p_p1_d_8:.3}, err8={en_p1_d:.2} vs FVM={ef_p1_d:.2} pcm\n  P1  Albedo(0.0)  : p(4,8,16)={p_p1_a_4:.3}, p(8,16,32)={p_p1_a_8:.3}, err8={en_p1_a:.2} vs FVM={ef_p1_a:.2} pcm\n  SP3 Albedo(0.0)  : p(4,8,16)={p_sp3_a_4:.3}, p(8,16,32)={p_sp3_a_8:.3}, err8={en_sp3_a:.2} vs FVM={ef_sp3_a:.2} pcm"
@@ -1141,7 +1122,7 @@ fn bare_3d_core_nem_high_order_axial_convergence() {
         18.0,
         HexSubdivision::Tri(1),
         None,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let nem_sp3 = TrigonalNemSolver::new(TrigonalNemConfig {
@@ -1203,15 +1184,8 @@ fn build_spx37_5seg_core(
     sub: HexSubdivision,
     segs: (usize, usize, usize, usize, usize),
 ) -> (HexZMesh, MacroXsField) {
-    let base = Hex2dMesh::new(
-        coords,
-        hex_mats,
-        18.0,
-        sub,
-        None,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
-    )
-    .unwrap();
+    let base =
+        Hex2dMesh::new(coords, hex_mats, 18.0, sub, None, BoundaryCond::Vacuum).unwrap();
     let cph = base.cells_per_hex();
     let mut z_edges = vec![0.0_f64];
     let mut zone_kind = Vec::new();
@@ -1247,13 +1221,8 @@ fn build_spx37_5seg_core(
             }
         }
     }
-    let mesh = HexZMesh::new(
-        base,
-        z_edges,
-        Some(regs.clone()),
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
-    )
-    .unwrap();
+    let mesh =
+        HexZMesh::new(base, z_edges, Some(regs.clone()), BoundaryCond::Vacuum).unwrap();
     let xs = build_2g_macro_xs(mesh.num_cells(), &regs, mats);
     (mesh, xs)
 }
@@ -1426,7 +1395,7 @@ fn diag_2d_radial_tri1_check(
             18.0,
             HexSubdivision::Tri(3),
             None,
-            BoundaryCond::Albedo(vec![0.0, 0.0]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         let xs_t3 = build_2g_macro_xs(b_t3.num_cells(), b_t3.cell_regions(), mats);
@@ -1440,7 +1409,7 @@ fn diag_2d_radial_tri1_check(
             18.0,
             HexSubdivision::Tri(1),
             None,
-            BoundaryCond::Albedo(vec![0.0, 0.0]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         let xs_t1 = build_2g_macro_xs(b_t1.num_cells(), b_t1.cell_regions(), mats);
@@ -1455,7 +1424,7 @@ fn diag_2d_radial_tri1_check(
             18.0,
             HexSubdivision::Hex1,
             None,
-            BoundaryCond::Albedo(vec![0.0, 0.0]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         let xs_h1 = build_2g_macro_xs(b_h1.num_cells(), b_h1.cell_regions(), mats);
@@ -1670,7 +1639,7 @@ fn nem_warm_start_preserves_keff_and_cuts_nodal_updates() {
         .unwrap();
 
     // Perturb fission XS slightly (+0.2%) as in a coupled TH/depletion substep.
-    for v in &mut xs.nu_sig_f {
+    for v in xs.state_nu_sig_f_mut() {
         *v *= 1.002;
     }
     let (cold_pert, _) = nem

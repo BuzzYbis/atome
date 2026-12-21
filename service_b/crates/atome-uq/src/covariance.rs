@@ -140,16 +140,25 @@ impl CovarianceFactor {
             ));
         }
         let n = names.len();
-        let cov: Vec<f64> = (0..n * n)
-            .map(|k| {
-                if k / n == k % n {
-                    sigma[k / n] * sigma[k / n]
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        Self::from_relative_covariance(names, &cov)
+        if n == 0 {
+            return Err(UqError::InvalidInput(
+                "covariance of 0 entries for 0 parameters".to_owned(),
+            ));
+        }
+        let mut l = vec![0.0_f64; n * n];
+        let mut norm_sq = 0.0_f64;
+        for (i, &s) in sigma.iter().enumerate() {
+            l[i * n + i] = 1.0;
+            let var = s * s;
+            norm_sq += var * var;
+        }
+        Ok(Self {
+            names: names.to_vec(),
+            sigma: sigma.to_vec(),
+            l,
+            clip_frobenius: 0.0,
+            norm_frobenius: norm_sq.sqrt(),
+        })
     }
 
     /// Number of parameters.
@@ -244,10 +253,17 @@ impl CovarianceFactor {
                     names.get(i).map_or("", String::as_str)
                 )));
             }
+            let mut row_len = 0_usize;
             for c in cells {
                 cov.push(c.trim().parse::<f64>().map_err(|e| {
                     UqError::InvalidInput(format!("covariance entry '{c}': {e}"))
                 })?);
+                row_len += 1;
+            }
+            if row_len != n {
+                return Err(UqError::InvalidInput(format!(
+                    "covariance row {i} has {row_len} entries, expected {n}"
+                )));
             }
         }
         Self::from_relative_covariance(&names, &cov)
@@ -354,7 +370,10 @@ fn cholesky_semidefinite(r: &[f64], n: usize) -> Vec<f64> {
 #[must_use]
 pub fn sample_covariance(rows: &[Vec<f64>]) -> Vec<f64> {
     let n = rows.first().map_or(0, Vec::len);
-    let m = usize_to_f64(rows.len().max(2));
+    if rows.len() < 2 {
+        return vec![0.0_f64; n * n];
+    }
+    let m = usize_to_f64(rows.len());
     let mean: Vec<f64> = (0..n)
         .map(|j| rows.iter().map(|r| r[j]).sum::<f64>() / m)
         .collect();
@@ -450,6 +469,8 @@ mod tests {
         assert!(f.to_csv().starts_with("name,sigma,l0,l1\na,"));
         assert!(CovarianceFactor::from_csv("name,a,b\nb,1,0\na,0,1\n").is_err());
         assert!(CovarianceFactor::from_csv("name,a,b\na,1,0.5\nb,0.1,1\n").is_err());
+        assert!(CovarianceFactor::from_csv("name,a,b\na,1,0,0\nb,1\n").is_err());
         assert!(CovarianceFactor::diagonal(&names(2), &[0.1, -0.1]).is_err());
+        assert_eq!(sample_covariance(&[vec![3.0, 5.0]]), vec![0.0; 4]);
     }
 }

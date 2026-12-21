@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_shape_product_prefix_nonneg": {
+        "prover": "alt-ergo",
+        "time": 0.015
+      }
+    }
+  }
+}

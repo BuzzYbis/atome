@@ -52,10 +52,10 @@ use atome_th::{
 
 use crate::backend::ComputeBackend;
 use crate::benchmarks::spx_core::{
-    append_cell_slice, build_builtin_spx_ecco33_bundle, build_spx_hex_z_mesh,
-    density_for_spx_region_in_bundle, empty_macro_xs_g, load_spx_core_map_for_preset,
-    resolve_spx_region_indices, spx_driver_normalized_sph, spx_region_escape_vol_frac,
-    spx_regions_3d,
+    build_builtin_spx_ecco33_bundle, build_spx_hex_z_mesh,
+    density_for_spx_region_in_bundle, load_spx_core_map_for_preset,
+    pack_hexz_column_states, resolve_spx_region_indices, spx_driver_normalized_sph,
+    spx_region_escape_vol_frac, spx_regions_3d,
 };
 
 // - constants section                                                                - //
@@ -629,7 +629,8 @@ fn normalize_flux_and_cell_power(
     let mut q_raw = vec![0.0_f64; nc];
     let mut raw_power = 0.0_f64;
     for (c, (&vol, q_slot)) in cell_volumes.iter().zip(q_raw.iter_mut()).enumerate() {
-        let base = c * ng;
+        let kp_c = xs.cell_kappa_prompt_sig_f(c);
+        let kd_c = xs.cell_kappa_decay_sig_f(c);
         let mut q = 0.0_f64;
         for g in 0..ng {
             let g_off = g * dof_per_g;
@@ -639,7 +640,7 @@ fn normalize_flux_and_cell_power(
                 }
                 TransportMode::DiffusionP1 => flux.0[g_off + c],
             };
-            let ksf = xs.kappa_prompt_sig_f[base + g] + xs.kappa_decay_sig_f[base + g];
+            let ksf = kp_c[g] + kd_c[g];
             q += ksf * p0;
         }
         *q_slot = q;
@@ -1225,16 +1226,8 @@ fn pack_depleted_macro_xs(
         state_xs.push(r?);
     }
 
-    let mut xs = empty_macro_xs_g(n_cells, ng, idel);
-    for iz in 0..nz {
-        for sa in 0..n_hex {
-            let src = &state_xs[col_state[sa * nz + iz]];
-            for _sub in 0..cph {
-                append_cell_slice(&mut xs, src, ng, idel);
-            }
-        }
-    }
-    Ok(xs)
+    let _ = (n_cells, ng, idel);
+    pack_hexz_column_states(nz, n_hex, cph, &col_state, &state_xs)
 }
 
 #[allow(
@@ -1962,8 +1955,8 @@ fn blend_one_cell_xs(a: &MacroXsField, b: &MacroXsField, eta: f64) -> MacroXsFie
             .map(|(&x, &y)| w0 * x + w1 * y)
             .collect()
     };
-    let mut sig_s0_a = &a.sig_s0_cells[0];
-    let sig_s0_b = &b.sig_s0_cells[0];
+    let sig_s0_a = a.sig_s0_cell(0);
+    let sig_s0_b = b.sig_s0_cell(0);
     let ng = a.n_groups;
     let s0 = if sig_s0_a.indptr == sig_s0_b.indptr && sig_s0_a.indices == sig_s0_b.indices
     {
@@ -2001,7 +1994,6 @@ fn blend_one_cell_xs(a: &MacroXsField, b: &MacroXsField, eta: f64) -> MacroXsFie
             }
         }
         indptr.push(u32::try_from(indices.len()).unwrap_or(u32::MAX));
-        sig_s0_a = &a.sig_s0_cells[0];
         CsrMatrixF64 {
             n_rows: sig_s0_a.n_rows,
             n_cols: sig_s0_a.n_cols,
@@ -2011,33 +2003,42 @@ fn blend_one_cell_xs(a: &MacroXsField, b: &MacroXsField, eta: f64) -> MacroXsFie
         }
     };
     let d0_inv = |st: f64| 1.0 / (3.0 * st.max(1.0e-12));
-    let sig_tr = mix(&a.sig_tr, &b.sig_tr);
-    let sig_t2 = mix(&a.sig_t2, &b.sig_t2);
+    let sig_tr = mix(a.state_sig_tr(), b.state_sig_tr());
+    let sig_t2 = mix(a.state_sig_t2(), b.state_sig_t2());
     let d0: Vec<f64> = sig_tr.iter().map(|&s| d0_inv(s)).collect();
     let d2: Vec<f64> = sig_t2
         .iter()
         .map(|&s| 9.0 / (35.0 * s.max(1.0e-12)))
         .collect();
-    MacroXsField {
-        n_cells: 1,
-        n_groups: ng,
-        delayed_groups: a.delayed_groups,
-        sig_t: mix(&a.sig_t, &b.sig_t),
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a: mix(&a.sig_a, &b.sig_a),
-        nu_sig_f: mix(&a.nu_sig_f, &b.nu_sig_f),
-        kappa_prompt_sig_f: mix(&a.kappa_prompt_sig_f, &b.kappa_prompt_sig_f),
-        kappa_decay_sig_f: mix(&a.kappa_decay_sig_f, &b.kappa_decay_sig_f),
-        chi: mix(&a.chi, &b.chi),
-        chi_p: mix(&a.chi_p, &b.chi_p),
-        chi_d: mix(&a.chi_d, &b.chi_d),
-        beta_i: mix(&a.beta_i, &b.beta_i),
-        inv_vel: mix(&a.inv_vel, &b.inv_vel),
-        sig_s0_cells: vec![s0],
-    }
+    MacroXsField::from_single_state(
+        1,
+        ng,
+        a.delayed_groups,
+        atome_data::MacroXsState {
+            sig_t: mix(a.state_sig_t(), b.state_sig_t()),
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a: mix(a.state_sig_a(), b.state_sig_a()),
+            nu_sig_f: mix(a.state_nu_sig_f(), b.state_nu_sig_f()),
+            kappa_prompt_sig_f: mix(
+                a.state_kappa_prompt_sig_f(),
+                b.state_kappa_prompt_sig_f(),
+            ),
+            kappa_decay_sig_f: mix(
+                a.state_kappa_decay_sig_f(),
+                b.state_kappa_decay_sig_f(),
+            ),
+            chi: mix(a.state_chi(), b.state_chi()),
+            chi_p: mix(a.state_chi_p(), b.state_chi_p()),
+            chi_d: mix(a.state_chi_d(), b.state_chi_d()),
+            beta_i: mix(a.state_beta_i(), b.state_beta_i()),
+            inv_vel: mix(a.state_inv_vel(), b.state_inv_vel()),
+            sig_s0: std::sync::Arc::new(s0),
+        },
+    )
+    .unwrap_or_else(|_| MacroXsField::with_capacity(0, 0, ng, a.delayed_groups))
 }
 
 // - structures section                                                               - //
@@ -2203,23 +2204,34 @@ impl CrossSectionProvider for Spx3dTransientXs<'_> {
             state_xs.push(r.map_err(SolverErr::InvalidInput)?);
         }
 
-        let mut xs = empty_macro_xs_g(n_cells, ng, idel);
+        let _ = (ng, idel);
+        let mut blend_map: HashMap<(usize, usize, u64), usize> = HashMap::new();
+        let mut cell_to_state = Vec::with_capacity(n_cells);
         for iz in 0..self.nz {
             for sa in 0..self.n_hex {
                 let (s0, blend_opt) = col_plan[sa * self.nz + iz];
-                if let Some((s1, eta)) = blend_opt {
-                    let blended = blend_one_cell_xs(&state_xs[s0], &state_xs[s1], eta);
-                    for _sub in 0..self.cph {
-                        append_cell_slice(&mut xs, &blended, ng, idel);
+                let slot = if let Some((s1, eta)) = blend_opt {
+                    let key = (s0, s1, eta.to_bits());
+                    if let Some(&existing) = blend_map.get(&key) {
+                        existing
+                    } else {
+                        let blended =
+                            blend_one_cell_xs(&state_xs[s0], &state_xs[s1], eta);
+                        let id = state_xs.len();
+                        state_xs.push(blended);
+                        blend_map.insert(key, id);
+                        id
                     }
                 } else {
-                    let src = &state_xs[s0];
-                    for _sub in 0..self.cph {
-                        append_cell_slice(&mut xs, src, ng, idel);
-                    }
-                }
+                    s0
+                };
+                let s_u32 = u32::try_from(slot)
+                    .map_err(|_| SolverErr::InvalidInput("state index > u32".into()))?;
+                cell_to_state.extend(std::iter::repeat_n(s_u32, self.cph));
             }
         }
+        let xs = MacroXsField::from_one_cell_fields(cell_to_state, &state_xs)
+            .map_err(|e| SolverErr::InvalidInput(e.to_string()))?;
 
         let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.xs_ns.fetch_add(ns, Ordering::Relaxed);

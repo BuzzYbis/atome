@@ -5,7 +5,7 @@
 
 > **A formally specified, verification-driven nuclear reactor core simulation suite (`OxCaml → HDF5/JSON → Rust/CUDA`).**
 
-Atome simulates the core of a sodium-cooled fast reactor: neutron transport, isotopic depletion, liquid-sodium thermal-hydraulics, reactivity feedbacks, stiff transients and uncertainty propagation, from one pin to the whole 919-assembly Superphénix core. Milestones `M0`–`M8c` are implemented and documented. `M9` (optional local pin-mesh neutronics) and `M10` (accuracy × speed × proof scorecard) come next; see [`docs/ROADMAP.md`](docs/ROADMAP.md).
+Atome simulates the core of a sodium-cooled fast reactor: neutron transport, isotopic depletion, liquid-sodium thermal-hydraulics, reactivity feedbacks, stiff transients and uncertainty propagation, from one pin to the whole 919-assembly Superphénix core. Milestones `M0`–`M9` (including local explicit pin-mesh cutouts) are implemented and documented; `M10` (accuracy × speed × proof scorecard) is in progress. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 > **Nuclear data:** every result published so far uses synthetic cross sections (two-group and analytic 33-group bundles). The `JEFF-3.3` pipeline (NJOY2016 + OpenMC, with `MF31/33/35` covariances) builds the real 33-group bundle, and every solver accepts it through `--bundle`.
 
@@ -94,7 +94,7 @@ Step-by-step instructions are in [`docs/USAGE.md`](docs/USAGE.md). They cover:
 - the **full contributor setup**: Service A, proofs, PDFs, profiling and CUDA.
 
 > **Pinned Toolchain & System Dependencies:**
-> - **OxCaml (`service_a/`):** Pinned local switch `5.4.0+ox` (via `service_a/_opam`). Currently uses boxed `private float` units without `float#` syntax extensions yet, so standard OCaml 5.4+ or OxCaml `5.4.0+ox` builds cleanly until `float#` hot loops are enabled.
+> - **OxCaml (`service_a/`):** Pinned local switch `5.4.0+ox` (via `service_a/_opam`) is strictly required; hot validation and collapse paths use OxCaml language extensions (`[@zero_alloc]`, `let mutable`, unboxed `#(...)` tuples, `Stdlib_upstream_compatible.Float_u`, `capsule`, and `ppx_log`).
 > - **Rust & Creusot (`service_b/`):** Pinned via [`service_b/rust-toolchain.toml`](service_b/rust-toolchain.toml) (`nightly-2026-08-03`) with `cargo-creusot 0.14.0-dev` (`creusot-std` pinned via git rev in [`service_b/crates/atome-kernel/Cargo.toml`](service_b/crates/atome-kernel/Cargo.toml)), `Why3 1.8.2+git`, `why3find v1.3.0+dev`, `Z3`, `Alt-Ergo 2.6.2`, `CVC5 1.3.1` (excluding `cvc4` on Apple Silicon), plus optional `cargo-kani` for bounded `f64` model checking.
 > - **Typst:** `0.15.1` using `@preview/lovelace:0.3.1` (auto-cached by Typst on first online compile; not vendored in-repo, so offline builds require a populated Typst package cache).
 > - **System HDF5 (`hdf5`):** Native `libhdf5` + `pkg-config` (`brew install hdf5` on macOS; `libhdf5-dev pkg-config` on Debian/Ubuntu) is required by both `service_a` (`hdf5_stubs.c`) and `service_b` (`atome-io`).

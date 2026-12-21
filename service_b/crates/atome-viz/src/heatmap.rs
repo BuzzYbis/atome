@@ -925,9 +925,14 @@ fn write_polygon_region_interfaces(
     layout: &HeatmapLayout,
     scale: f64,
 ) {
+    enum EdgeOwners {
+        One(usize),
+        Two(usize, usize),
+        Many,
+    }
     // Ordered map: interface lines are emitted in a deterministic `(u, v)` order, so repeated
     // renders of the same core produce byte-identical SVGs.
-    let mut edge_owners: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    let mut edge_owners: BTreeMap<(u32, u32), EdgeOwners> = BTreeMap::new();
     for cell_i in 0..regs.len() {
         let base = cell_i * verts_per_cell;
         let verts = &cell_vertices[base..base + verts_per_cell];
@@ -936,14 +941,21 @@ fn write_polygon_region_interfaces(
             let v = verts[(e + 1) % verts_per_cell];
             edge_owners
                 .entry((u.min(v), u.max(v)))
-                .or_default()
-                .push(cell_i);
+                .and_modify(|o| {
+                    *o = match *o {
+                        EdgeOwners::One(a) => EdgeOwners::Two(a, cell_i),
+                        EdgeOwners::Two(_, _) | EdgeOwners::Many => EdgeOwners::Many,
+                    };
+                })
+                .or_insert(EdgeOwners::One(cell_i));
         }
     }
     let map_x = |x: f64| -> f64 { layout.px + (x - layout.x_lo) * scale };
     let map_y = |y: f64| -> f64 { layout.py + layout.ph - (y - layout.y_lo) * scale };
     for ((u, v), owners) in edge_owners {
-        if owners.len() == 2 && regs[owners[0]] != regs[owners[1]] {
+        if let EdgeOwners::Two(a, b) = owners
+            && regs[a] != regs[b]
+        {
             let p0 = points_2d[cast::u32_to_usize(u)];
             let p1 = points_2d[cast::u32_to_usize(v)];
             let _ = writeln!(

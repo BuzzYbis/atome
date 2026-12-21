@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Comprehensive Milestone 5 verification & validation suite for `atome-th`.
 //!
 //! Covers:
@@ -744,7 +746,7 @@ fn make_fast_nuclide_fixture(
         kappa_decay_j: 0.0,
         kappa_capture_j: 1.0e-12,
         sigma_inf,
-        f_factors,
+        f_factors: f_factors.into(),
         scatter_l: vec![s0, s1],
         chi_prompt: vec![0.75, 0.25],
         chi_delayed: vec![0.65, 0.35],
@@ -902,64 +904,18 @@ fn pack_cell_macro_xs(
 ) -> Result<MacroXsField, ThError> {
     let nc = mesh.num_cells();
     let g = 2_usize;
-    let mut sig_t = Vec::with_capacity(nc * g);
-    let mut sig_tr = Vec::with_capacity(nc * g);
-    let mut sig_t2 = Vec::with_capacity(nc * g);
-    let mut d0 = Vec::with_capacity(nc * g);
-    let mut d2 = Vec::with_capacity(nc * g);
-    let mut sig_a = Vec::with_capacity(nc * g);
-    let mut nu_sig_f = Vec::with_capacity(nc * g);
-    let mut kappa_prompt_sig_f = Vec::with_capacity(nc * g);
-    let mut kappa_decay_sig_f = Vec::with_capacity(nc * g);
-    let mut chi = Vec::with_capacity(nc * g);
-    let mut chi_p = Vec::with_capacity(nc * g);
-    let mut chi_d = Vec::with_capacity(nc * g);
-    let mut beta_i = Vec::with_capacity(nc);
-    let mut inv_vel = Vec::with_capacity(nc * g);
-    let mut sig_s0_cells = Vec::with_capacity(nc);
+    let mut out = MacroXsField::with_capacity(nc, nc, g, 1);
 
     for c in 0..nc {
         let reg = mesh.cell_regions()[c];
         let cx = provider
             .evaluate_cell_macro_xs(reg, zais, &cell_dens[c], &cell_temps[c], None)
             .map_err(|e| ThError::InvalidInput(e.to_string()))?;
-        sig_t.extend_from_slice(&cx.sig_t);
-        sig_tr.extend_from_slice(&cx.sig_tr);
-        sig_t2.extend_from_slice(&cx.sig_t2);
-        d0.extend_from_slice(&cx.d0);
-        d2.extend_from_slice(&cx.d2);
-        sig_a.extend_from_slice(&cx.sig_a);
-        nu_sig_f.extend_from_slice(&cx.nu_sig_f);
-        kappa_prompt_sig_f.extend_from_slice(&cx.kappa_prompt_sig_f);
-        kappa_decay_sig_f.extend_from_slice(&cx.kappa_decay_sig_f);
-        chi.extend_from_slice(&cx.chi);
-        chi_p.extend_from_slice(&cx.chi_p);
-        chi_d.extend_from_slice(&cx.chi_d);
-        beta_i.extend_from_slice(&cx.beta_i);
-        inv_vel.extend_from_slice(&cx.inv_vel);
-        sig_s0_cells.push(cx.sig_s0_cells[0].clone());
+        out.append_field(&cx)
+            .map_err(|e| ThError::InvalidInput(e.to_string()))?;
     }
 
-    Ok(MacroXsField {
-        n_cells: nc,
-        n_groups: g,
-        delayed_groups: 1,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    })
+    Ok(out)
 }
 
 type CellDensTemps = (Vec<Vec<f64>>, Vec<Vec<f64>>);
@@ -1054,7 +1010,7 @@ fn verify_hm_expansion_conservation() -> Result<(), ThError> {
         vec![0.0, 60.0, 110.0, 140.0],
         vec![0.0, 25.0, 75.0, 100.0],
         vec![0, 0, 1, 0, 0, 1, 0, 0, 1],
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )?;
     let mut hot_mesh = cold_mesh.clone();
     let (eps_z_val, eps_r_val) = (0.014_f64, 0.008_f64);
@@ -1227,7 +1183,7 @@ fn coupled_neutronics_th_anderson_acceleration_and_mass_conservation() {
         r_edges.clone(),
         z_edges,
         regions.clone(),
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
 
@@ -1364,4 +1320,118 @@ fn aclp_flowering_phenix_preset_vs_superphenix_zero_w_pad() {
         * (t_out_bar - phx.t_out_ref_k);
     assert!((s_phx.eps_r - expected_eps_r).abs() < 1.0e-15);
     assert!(s_phx.eps_r > 1.0e-3);
+}
+
+#[test]
+fn pin_picard_returns_non_converged_when_iteration_budget_exhausted() {
+    let mesh = RadialMesh::try_new(PinGeometry::superphenix_mox(10, 4)).unwrap();
+    let (fuel, clad, gap) = (
+        MoxFuelSpec::superphenix_ic(),
+        Clad316TiSpec::default(),
+        GapModel::default(),
+    );
+    let tight = PinSolverConfig {
+        max_picard_iters: 1,
+        picard_tol_k: 1.0e-12,
+        ..PinSolverConfig::default()
+    };
+    let err =
+        solve_pin_steady(&mesh, 6.0e8, 760.0, 1.0e5, None, &fuel, &clad, &gap, &tight);
+    assert!(matches!(err, Err(ThError::NonConverged(_))), "got {err:?}");
+
+    let steady = solve_pin_steady(
+        &mesh,
+        6.0e8,
+        760.0,
+        1.0e5,
+        None,
+        &fuel,
+        &clad,
+        &gap,
+        &PinSolverConfig::default(),
+    )
+    .unwrap();
+    let step_err = atome_th::solve_pin_step(
+        &mesh,
+        &steady.t_shells,
+        6.0e8,
+        1.2e9,
+        760.0,
+        820.0,
+        1.0e5,
+        9.0e4,
+        1.0,
+        &fuel,
+        &clad,
+        &gap,
+        &tight,
+    );
+    assert!(
+        matches!(step_err, Err(ThError::NonConverged(_))),
+        "got {step_err:?}"
+    );
+
+    // Explicit config flag for Chebyshev MOX k(T) agrees with exact closure to < 1e-10 K.
+    let cheb_cfg = PinSolverConfig {
+        use_mox_k_chebyshev: true,
+        ..PinSolverConfig::verification()
+    };
+    let exact = solve_pin_steady(
+        &mesh,
+        6.0e8,
+        760.0,
+        1.0e5,
+        None,
+        &fuel,
+        &clad,
+        &gap,
+        &PinSolverConfig::verification(),
+    )
+    .unwrap();
+    let cheb = solve_pin_steady(
+        &mesh, 6.0e8, 760.0, 1.0e5, None, &fuel, &clad, &gap, &cheb_cfg,
+    )
+    .unwrap();
+    assert!((exact.t_eff_k - cheb.t_eff_k).abs() < 1.0e-9);
+}
+
+#[test]
+fn subchannel_step_with_prev_power_distinguishes_power_ramp_history() {
+    use atome_th::{
+        SubchannelAssemblySpec, SubchannelConfig, SubchannelGraph,
+        solve_subchannel_assembly_steady, solve_subchannel_assembly_step,
+        solve_subchannel_assembly_step_with_prev_power,
+    };
+    let graph = SubchannelGraph::superphenix_rb_91().unwrap();
+    let n_pins = graph.n_pins;
+    let dz_m = vec![0.25_f64; 4];
+    let n_axial = dz_m.len();
+    let spec = SubchannelAssemblySpec {
+        graph,
+        dz_m,
+        k_orif_inlet: 10.0,
+        boiling_margin_k: 20.0,
+        pin_mesh: RadialMesh::try_new(PinGeometry::superphenix_blanket(6, 2)).unwrap(),
+        fuel: MoxFuelSpec::superphenix_blanket(),
+        clad: Clad316TiSpec::default(),
+        gap: GapModel::default(),
+        nusselt: NusseltModel::ConstantH(8.5e4),
+    };
+    let cfg = SubchannelConfig::default();
+    let p_prev = vec![500.0_f64; n_pins * n_axial];
+    let p_next = vec![1500.0_f64; n_pins * n_axial];
+    let steady =
+        solve_subchannel_assembly_steady(&spec, &p_prev, 12.0, 668.15, 2.0e5, &cfg)
+            .unwrap();
+    let step_const_q = solve_subchannel_assembly_step(
+        &spec, &steady, &p_next, 12.0, 668.15, 2.0e5, 0.5, &cfg,
+    )
+    .unwrap();
+    let step_cn_q = solve_subchannel_assembly_step_with_prev_power(
+        &spec, &steady, &p_prev, &p_next, 12.0, 668.15, 2.0e5, 0.5, &cfg,
+    )
+    .unwrap();
+    // Crank-Nicolson averages (q_prev + q_next)/2 < q_next, so fuel heats less than with q_prev=q_next.
+    assert!(step_cn_q.t_fuel_peak_k < step_const_q.t_fuel_peak_k);
+    assert!(step_cn_q.t_fuel_peak_k > steady.t_fuel_peak_k);
 }

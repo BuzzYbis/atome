@@ -78,28 +78,28 @@ Creusot translates safe Rust into WhyML for SMT verification. Writing "provable 
 
 -> comes from a preanalysis of https://microsoft.github.io/RustTraining/
 
-This is the complete, unified 80-character layout specification for Rust and TOML, integrating the MIT SPDX header, unbannered top-of-file metadata, statics section, impl Drop placement, // unsafe functions, and the symmetric UNSAFE isolation banner.
+This is the complete, unified 90-character layout specification for Rust and TOML (matching `service_b/rustfmt.toml`, `service_b/taplo.toml`, and `scripts/check_rust_style.sh`), integrating the MIT SPDX header, unbannered top-of-file metadata, statics section, impl Drop placement, // unsafe functions, and the symmetric UNSAFE isolation banner.
 
 1. Rules Summary
 
-⚬ File Header (unbannered, line 1): Start every file with // SPDX-License-Identifier: MIT (or # SPDX-License-Identifier: MIT in TOML), followed by module docs (//!), crate attributes (#![...]), mod declarations, and use imports—no section banner above imports.
-⚬ Top-Level Sections (80 chars, preceded by 2 blank lines): Lowercase name ending in section, padded to column 80 (// - <name> section ... - //). Omit unused sections. Canonical order:
+⚬ File Header (unbannered, line 1): Start every file (including `build.rs` and `tests/*.rs`) with // SPDX-License-Identifier: MIT (or # SPDX-License-Identifier: MIT in TOML), followed by module docs (//!), crate attributes (#![...]), mod declarations, and use imports—no section banner above imports.
+⚬ Top-Level Sections (90 chars, preceded by 2 blank lines): Lowercase name ending in section, padded to column 90 (// - <name> section ... - //). Omit unused sections. Canonical order:
   constants → statics → types → traits → structures → enumerations → functions → macros (move macros above callers when local items invoke them).
-⚬ Major Boundaries (3-line, 80 chars, preceded by 2 blank lines): Reserve // ---...--- // triple banners for main section and tests section in Rust, and profiles section (or workspace section) in TOML.
+⚬ Major Boundaries (3-line, 90 chars, preceded by 2 blank lines): Reserve // ---...--- // triple banners for main section and tests section in Rust, and profiles section (or workspace section) in TOML.
 ⚬ Inner Block Labels (preceded by 1 blank line):
   ⚬ trait: // constants, // types, // required functions, // provided functions (or // empty trait).
   ⚬ Inherent impl T: // constants, // types, // constructors, // destructors (explicit consuming teardown such as into_* or close), // functions, // unsafe functions (with mandatory /// # Safety doc comments).
   ⚬ impl Drop for T: Placed immediately after the inherent impl T block, before all other trait impls.
   ⚬ impl Trait for T: // constants, // types, // required functions, // overridden functions (or // empty impl).
-⚬ UNSAFE Block Banner (80 chars): Wrap every unsafe { ... } block in symmetric ASCII-hyphen UNSAFE banners padded to column 80 (adjusting hyphen counts for indentation—since Rust indents by 4 spaces, both sides always stay strictly equal). Place // SAFETY: <invariant> directly beneath the opening banner so it satisfies clippy::undocumented_unsafe_blocks automatically:
-  // --------------------------------- UNSAFE --------------------------------- //
+⚬ UNSAFE Block Banner (90 chars): Wrap every unsafe { ... } block in symmetric ASCII-hyphen UNSAFE banners padded to column 90 (adjusting hyphen counts for indentation—since Rust indents by 4 spaces, both sides always stay strictly equal). Place // SAFETY: <invariant> directly beneath the opening banner so it satisfies clippy::undocumented_unsafe_blocks automatically:
+  // -------------------------------------- UNSAFE -------------------------------------- //
   // SAFETY: <concrete invariant justifying soundness>
   unsafe { ... }
-  // --------------------------------- UNSAFE --------------------------------- //
+  // -------------------------------------- UNSAFE -------------------------------------- //
   
-⚬ CI Enforcement: Validate banner widths (exactly 80 characters), lowercase naming, SPDX presence, and two-blank-line spacing via a pre-commit or CI script rather than counting spaces by hand.
+⚬ CI Enforcement: Validate banner widths (exactly 90 characters), lowercase naming, SPDX presence, and symmetric UNSAFE banners via `scripts/check_rust_style.sh` rather than counting spaces by hand.
 
-2. Complete 80-Character Rust Example
+2. Complete 90-Character Rust Example
 
 // SPDX-License-Identifier: MIT
 
@@ -368,7 +368,7 @@ mod tests {
 
 (Optimisation notes: #![deny(unsafe_op_in_unsafe_fn)] forces narrow, auditable unsafe scopes without adding runtime cost; Ordering::Relaxed on RELEASED_LEASES emits a single lock-free fetch_add instruction without unnecessary memory fences for a telemetry counter; #[repr(align(64))] isolates each Slot onto its own 64-byte cache line to eliminate cross-core false sharing; #[repr(u8)] guarantees a 1-byte discriminant for PushStatus; wrap_index folds modulo wrapping into a single-cycle bitwise AND verified power-of-two at compile time via const _: () = assert!(...); and #[inline(always)] allows static monomorphisation to collapse RingEntry calls into direct field reads.)
 
-3. Complete 80-Character .toml Example (Cargo.toml)
+3. Complete 90-Character .toml Example (Cargo.toml)
 
 # SPDX-License-Identifier: MIT
 
@@ -442,20 +442,18 @@ strip = "none"
 
 Formatter Config Recap
 
-Keep the two-blank-line spacing intact across both ecosystems:
+Keep the 90-column width and two-blank-line spacing intact across both ecosystems (matching `service_b/rustfmt.toml` and `service_b/taplo.toml`):
 
-⚬ rustfmt.toml (run with cargo +nightly fmt):
+⚬ rustfmt.toml:
   # SPDX-License-Identifier: MIT
   
-  max_width = 80
-  unstable_features = true
-  blank_lines_upper_bound = 2
+  max_width = 90
   
 ⚬ taplo.toml:
   # SPDX-License-Identifier: MIT
   
   [formatting]
-  column_width = 80
+  column_width = 90
   allowed_blank_lines = 2
 
 

@@ -48,7 +48,8 @@ pub use kernels::{
     SUBCHANNEL_TH_KERNEL_SRC, checked_grid_1d, validate_embedded_kernels_metadata,
 };
 pub use launch::{
-    BlockRule, KERNEL_SIGS, KernelSig, ParamKind, kernel_sig, parse_cu_signatures,
+    BlockRule, GridRule, KERNEL_SIGS, KernelSig, ParamKind, kernel_sig,
+    parse_cu_signatures,
 };
 pub use nvrtc_cache::PtxDiskCache;
 pub use operators::{CudaDepletionEngine, CudaNeutronicsOperator, CudaSubchannelTh};

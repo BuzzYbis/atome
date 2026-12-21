@@ -1,0 +1,15 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_validate_subchannel_csr_sorted_i32": {
+        "prover": "cvc5",
+        "time": 0.045
+      },
+      "vc_validate_subchannel_row_sorted_i32": {
+        "prover": "alt-ergo",
+        "time": 0.015
+      }
+    }
+  }
+}

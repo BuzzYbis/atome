@@ -1,9 +1,16 @@
+// SPDX-License-Identifier: MIT
+
 //! Build script compiling the C `libhdf5` FFI shim for `atome-io`.
 
 fn main() {
     println!("cargo:rerun-if-changed=c/hdf5_shim.c");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-env-changed=HDF5_DIR");
     let mut build = cc::Build::new();
     build.file("c/hdf5_shim.c");
+    if std::env::var_os("CARGO_FEATURE_TEST_HELPERS").is_some() {
+        build.define("ATOME_HDF5_TEST_SHIM", "1");
+    }
 
     if let Ok(lib) = pkg_config::Config::new().probe("hdf5") {
         for inc in &lib.include_paths {

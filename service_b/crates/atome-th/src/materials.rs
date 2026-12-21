@@ -192,12 +192,7 @@ impl Clad316TiSpec {
             }
             return Ok(k);
         }
-        if !t_k.is_finite() || t_k < 298.15 || t_k > 2500.0 {
-            return Err(ThError::InvalidInput(format!(
-                "clad temperature {t_k} K outside [298.15, 2500] K"
-            )));
-        }
-        Ok(9.248 + 1.571e-2 * t_k)
+        Ok(atome_kernel::closures::clad_316ti_k_f64(t_k)?)
     }
 
     /// Cladding specific heat `c_p(T) = 459.0 + 0.133 * T` `[J/(kg*K)]`.
@@ -213,12 +208,7 @@ impl Clad316TiSpec {
             }
             return Ok(cp);
         }
-        if !t_k.is_finite() || t_k < 298.15 || t_k > 2500.0 {
-            return Err(ThError::InvalidInput(format!(
-                "clad temperature {t_k} K outside [298.15, 2500] K"
-            )));
-        }
-        Ok(459.0 + 0.133 * t_k)
+        Ok(atome_kernel::closures::clad_316ti_cp_f64(t_k)?)
     }
 }
 
@@ -503,11 +493,13 @@ impl GapModel {
                 }
                 let h_f = k_gas / denom_f;
 
-                // Solid-spot contact term (harmonic mean conductivity scaled by P_c / H_clad).
+                // Solid-spot contact term (Creusot `C40` harmonic mean conductivity scaled by P_c / H_clad).
                 let h_s = if p.contact_pressure_pa > 0.0 {
                     let r_rough = p.r1_m.hypot(p.r2_m);
-                    let k_m =
-                        2.0 * k_fuel_w_mk * k_clad_w_mk / (k_fuel_w_mk + k_clad_w_mk);
+                    let k_m = atome_kernel::closures::ross_stoute_harmonic_k_f64(
+                        k_fuel_w_mk,
+                        k_clad_w_mk,
+                    )?;
                     if p.a0_m_sqrt <= 0.0
                         || r_rough <= 0.0
                         || p.clad_meyer_hardness_pa <= 0.0
@@ -522,13 +514,10 @@ impl GapModel {
                     0.0
                 };
 
-                // Factored T^4 - T^4 polynomial avoids 0/0 cancellation when T_fo == T_ci.
-                let view_denom =
-                    1.0 / p.eps_fuel + (r_fo_m / r_ci_m) * (1.0 / p.eps_clad - 1.0);
-                let h_r = STEFAN_BOLTZMANN
-                    * (t_fo_k * t_fo_k + t_ci_k * t_ci_k)
-                    * (t_fo_k + t_ci_k)
-                    / view_denom;
+                // Creusot `C40` factored T^4 - T^4 radiative conductance avoids 0/0 cancellation when T_fo == T_ci.
+                let h_r = atome_kernel::closures::ross_stoute_radiation_f64(
+                    t_fo_k, t_ci_k, r_fo_m, r_ci_m, p.eps_fuel, p.eps_clad,
+                )?;
 
                 let h_tot = (h_f + h_s + h_r) * p.h_scale;
                 if !h_tot.is_finite() || h_tot <= 0.0 {

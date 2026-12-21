@@ -15,7 +15,6 @@ use atome_kernel::channel::check_melt_alarm_f64;
 use atome_kernel::closures::{MoxKChebyshevTable, MoxKPin};
 use atome_kernel::stall::picard_stop;
 use atome_kernel::tdma::solve_tdma_f64;
-use std::sync::OnceLock;
 
 // - constants section                                                                - //
 
@@ -251,6 +250,8 @@ pub struct PinSolverConfig {
     pub max_picard_iters: usize,
     /// Enable hard solidus melting alarm checks (`T_fuel < T_solidus`, `T_clad < 1683 K`).
     pub check_melt: bool,
+    /// Opt-in Chebyshev `MOX k(T)` table (`max rel err 6.9e-15`); default `false` keeps exact `mox_k_f64`.
+    pub use_mox_k_chebyshev: bool,
 }
 
 impl Default for PinSolverConfig {
@@ -261,6 +262,7 @@ impl Default for PinSolverConfig {
             picard_tol_k: 1.0e-3,
             max_picard_iters: 32,
             check_melt: true,
+            use_mox_k_chebyshev: false,
         }
     }
 }
@@ -275,6 +277,7 @@ impl PinSolverConfig {
             picard_tol_k: 1.0e-11,
             max_picard_iters: 64,
             check_melt: true,
+            use_mox_k_chebyshev: false,
         }
     }
 }
@@ -407,6 +410,7 @@ impl<'a> PreparedFuelK<'a> {
     /// Selects override, exact [`MoxKPin`], or cached [`MoxKChebyshevTable`] for `fuel`.
     fn prepare(
         fuel: &MoxFuelSpec,
+        use_chebyshev: bool,
         cheb_cache: &'a mut Option<(MoxKCacheKey, Box<MoxKChebyshevTable>)>,
     ) -> Result<Self, ThError> {
         if !fuel.k_scale.is_finite() || fuel.k_scale <= 0.0 {
@@ -424,7 +428,7 @@ impl<'a> PreparedFuelK<'a> {
             return Ok(Self::Override(k * fuel.k_scale));
         }
         let x_stoich = 2.0 - fuel.om_ratio;
-        if use_mox_k_chebyshev() {
+        if use_chebyshev {
             let key = MoxKCacheKey::from_fuel(fuel);
             let needs_rebuild = !matches!(cheb_cache.as_ref(), Some((k, _)) if *k == key);
             if needs_rebuild {
@@ -463,15 +467,6 @@ impl<'a> PreparedFuelK<'a> {
 }
 
 // - functions section                                                                - //
-
-/// Lazily reads `ATOME_MOX_K_CHEBYSHEV` once to toggle the opt-in Chebyshev `k(T)` table.
-fn use_mox_k_chebyshev() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| {
-        std::env::var("ATOME_MOX_K_CHEBYSHEV")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-    })
-}
 
 /// Largest temperature update and hottest new temperature of one Picard iteration.
 fn picard_update_norms(t_cur: &[f64], t_next: &[f64]) -> (f64, f64) {
@@ -880,7 +875,8 @@ fn solve_pin_steady_shell_sources_with_ws(
         None
     };
     check_shell_melt(&t_cur, nf, t_sol_fuel, clad.solidus_k)?;
-    let fuel_k = PreparedFuelK::prepare(fuel, &mut ws.cheb_cache)?;
+    let fuel_k =
+        PreparedFuelK::prepare(fuel, config.use_mox_k_chebyshev, &mut ws.cheb_cache)?;
     let mut cond = evaluate_conductances_into(
         mesh,
         &t_cur,
@@ -895,6 +891,7 @@ fn solve_pin_steady_shell_sources_with_ws(
 
     let mut iters_done = 0;
     let mut prev_diff = f64::INFINITY;
+    let mut converged = false;
     for iter in 0..config.max_picard_iters {
         iters_done = iter + 1;
         for (k, &q_k) in q_shells_w_m3.iter().enumerate().take(nr) {
@@ -931,9 +928,17 @@ fn solve_pin_steady_shell_sources_with_ws(
             config,
         )?;
         if picard_stop(max_diff, prev_diff, config.picard_tol_k, nr, t_max) {
+            converged = true;
             break;
         }
         prev_diff = max_diff;
+    }
+
+    if !converged {
+        return Err(ThError::NonConverged(format!(
+            "pin steady Picard did not converge in {} iterations (last max_diff={prev_diff:.3e} K, tol={:.3e} K)",
+            config.max_picard_iters, config.picard_tol_k
+        )));
     }
 
     summarize_pin_solution(
@@ -977,27 +982,37 @@ pub fn solve_pin_step(
 ) -> Result<PinSolution, ThError> {
     let nr = mesh.geom.n_radial();
     let nf = mesh.geom.n_fuel;
-    let mut q_prev = vec![0.0_f64; nr];
-    let mut q_next = vec![0.0_f64; nr];
-    for k in 0..nf {
-        q_prev[k] = q_fuel_prev_w_m3;
-        q_next[k] = q_fuel_next_w_m3;
+    thread_local! {
+        static PIN_STEP_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
-    solve_pin_step_shell_sources(
-        mesh,
-        t_prev,
-        &q_prev,
-        &q_next,
-        t_na_prev_k,
-        t_na_next_k,
-        h_conv_prev_w_m2k,
-        h_conv_next_w_m2k,
-        dt_s,
-        fuel,
-        clad,
-        gap,
-        config,
-    )
+    PIN_STEP_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (q_prev, q_next) = &mut *guard;
+        q_prev.clear();
+        q_prev.resize(nr, 0.0_f64);
+        q_next.clear();
+        q_next.resize(nr, 0.0_f64);
+        for k in 0..nf {
+            q_prev[k] = q_fuel_prev_w_m3;
+            q_next[k] = q_fuel_next_w_m3;
+        }
+        solve_pin_step_shell_sources(
+            mesh,
+            t_prev,
+            q_prev,
+            q_next,
+            t_na_prev_k,
+            t_na_next_k,
+            h_conv_prev_w_m2k,
+            h_conv_next_w_m2k,
+            dt_s,
+            fuel,
+            clad,
+            gap,
+            config,
+        )
+    })
 }
 
 /// Explicit `(1 - theta)` part of the conduction and wall fluxes at `t_prev`, written into
@@ -1197,6 +1212,40 @@ pub fn solve_pin_step_shell_sources(
     })
 }
 
+/// Evaluates or reuses the initial-iterate conductances for a transient pin step.
+fn init_pin_step_conductances(
+    cond_prev: Option<PinScalarConductances>,
+    mesh: &RadialMesh,
+    t_cur: &[f64],
+    mats: (&PreparedFuelK<'_>, &Clad316TiSpec, &GapModel),
+    h_conv_next_w_m2k: f64,
+    (ws, g_face_cur): (&mut PinSteadyWorkspace, &mut [f64]),
+    config: &PinSolverConfig,
+) -> Result<PinScalarConductances, ThError> {
+    let nr = mesh.geom.n_radial();
+    let (fuel_k, clad, gap) = mats;
+    match cond_prev {
+        Some(c) => {
+            g_face_cur.copy_from_slice(&ws.g_face);
+            Ok(PinScalarConductances {
+                g_conv: conv_conductance(mesh, h_conv_next_w_m2k, ws.k_shell[nr - 1]),
+                ..c
+            })
+        }
+        None => evaluate_conductances_into(
+            mesh,
+            t_cur,
+            fuel_k,
+            clad,
+            gap,
+            h_conv_next_w_m2k,
+            &mut ws.k_shell,
+            g_face_cur,
+            config,
+        ),
+    }
+}
+
 /// Picard loop of [`solve_pin_step_shell_sources`] on validated inputs.
 fn pin_step_picard(
     mesh: &RadialMesh,
@@ -1220,9 +1269,13 @@ fn pin_step_picard(
     ws.resize(nr);
     scratch.explicit_flux.resize(nr, 0.0);
     scratch.g_face_cur.resize(nr.saturating_sub(1), 0.0);
-    let explicit_flux = &mut scratch.explicit_flux;
-    let g_face_cur = &mut scratch.g_face_cur;
-    let fuel_k = PreparedFuelK::prepare(fuel, &mut scratch.cheb_cache)?;
+    let (explicit_flux, g_face_cur) =
+        (&mut scratch.explicit_flux, &mut scratch.g_face_cur);
+    let fuel_k = PreparedFuelK::prepare(
+        fuel,
+        config.use_mox_k_chebyshev,
+        &mut scratch.cheb_cache,
+    )?;
     let theta = config.theta;
     let cond_prev = compute_explicit_pin_flux(
         mesh,
@@ -1236,37 +1289,24 @@ fn pin_step_picard(
     )?;
 
     let mut t_cur = t_prev.to_vec();
-    let mut iters_done = 0;
-    let mut prev_diff = f64::INFINITY;
-
-    let t_sol_fuel = if config.check_melt {
-        Some(fuel.solidus_temp()?.get())
-    } else {
-        None
-    };
+    let (mut iters_done, mut prev_diff, mut converged) = (0, f64::INFINITY, false);
+    let t_sol_fuel = config
+        .check_melt
+        .then(|| fuel.solidus_temp())
+        .transpose()?
+        .map(atome_data::Kelvin::get);
     check_shell_melt(&t_cur, nf, t_sol_fuel, clad.solidus_k)?;
     // The first iterate is `t_prev`, whose conductivities, gap and face conductances the explicit
     // flux just evaluated: only the coolant-side `G_conv` depends on the (next) `h_conv`.
-    let mut cond_next = match cond_prev {
-        Some(c) => {
-            g_face_cur.copy_from_slice(&ws.g_face);
-            PinScalarConductances {
-                g_conv: conv_conductance(mesh, h_conv_next_w_m2k, ws.k_shell[nr - 1]),
-                ..c
-            }
-        }
-        None => evaluate_conductances_into(
-            mesh,
-            &t_cur,
-            &fuel_k,
-            clad,
-            gap,
-            h_conv_next_w_m2k,
-            &mut ws.k_shell,
-            g_face_cur,
-            config,
-        )?,
-    };
+    let mut cond_next = init_pin_step_conductances(
+        cond_prev,
+        mesh,
+        &t_cur,
+        (&fuel_k, clad, gap),
+        h_conv_next_w_m2k,
+        (ws, g_face_cur),
+        config,
+    )?;
 
     for iter in 0..config.max_picard_iters {
         iters_done = iter + 1;
@@ -1312,19 +1352,26 @@ fn pin_step_picard(
             config,
         )?;
         if picard_stop(max_diff, prev_diff, config.picard_tol_k, nr, t_max) {
+            converged = true;
             break;
         }
         prev_diff = max_diff;
     }
 
-    let dq_wall_dt_na_w_mk = compute_dq_wall_dt_na(ws, nr, theta, cond_next.g_conv);
+    if !converged {
+        return Err(ThError::NonConverged(format!(
+            "pin transient Picard did not converge in {} iters (last diff={prev_diff:.3e} K)",
+            config.max_picard_iters
+        )));
+    }
+    let dq_wall = compute_dq_wall_dt_na(ws, nr, theta, cond_next.g_conv);
     summarize_pin_solution(
         mesh,
         t_cur,
         &cond_next,
         t_na_next_k,
         h_conv_next_w_m2k,
-        dq_wall_dt_na_w_mk,
+        dq_wall,
         iters_done,
         fuel,
         clad,

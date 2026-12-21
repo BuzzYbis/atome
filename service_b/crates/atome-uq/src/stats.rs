@@ -5,8 +5,8 @@
 
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::wilks::{
-    wilks_lower_95_95, wilks_lower_index, wilks_order_95_95, wilks_upper_95_95,
-    wilks_upper_index,
+    wilks_lower_95_95, wilks_order_95_95,
+    wilks_two_sided_95_95 as kernel_wilks_two_sided_95_95, wilks_upper_95_95,
 };
 
 // - constants section                                                                - //
@@ -14,7 +14,7 @@ use atome_kernel::wilks::{
 /// Minimal i.i.d. SRS run counts for simultaneous two-sided 95/95 Wilks tolerance intervals:
 /// order 1 (`[X_(1), X_(N)]`) requires `N = 93` (confidence `0.950024`), order 2
 /// (`[X_(2), X_(N-1)]`) requires `N = 153` (confidence `0.9503+`).
-pub const WILKS_TWO_SIDED_95_95_SIZES: [usize; 2] = [93, 153];
+pub use atome_kernel::wilks::WILKS_TWO_SIDED_95_95_SIZES;
 
 // - structures section                                                               - //
 
@@ -52,44 +52,60 @@ pub struct WilksBounds {
     pub upper: Option<f64>,
 }
 
-/// One-sided 95/95 Wilks bounds of `v` (indices proved in range by `C20`).
-#[must_use]
-pub fn wilks_95_95(v: &[f64]) -> WilksBounds {
-    let mut sorted = v.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    WilksBounds {
+/// Computes one-sided and two-sided 95/95 Wilks bounds from an already-validated sorted slice.
+fn wilks_pair_from_sorted(sorted: &[f64]) -> (WilksBounds, WilksBounds) {
+    let one_sided = WilksBounds {
         order: wilks_order_95_95(sorted.len()),
-        lower: wilks_lower_95_95(&sorted),
-        upper: wilks_upper_95_95(&sorted),
-    }
+        lower: wilks_lower_95_95(sorted),
+        upper: wilks_upper_95_95(sorted),
+    };
+    let two_sided = match kernel_wilks_two_sided_95_95(sorted) {
+        Some((order, lo, hi)) => WilksBounds {
+            order,
+            lower: Some(lo),
+            upper: Some(hi),
+        },
+        None => WilksBounds {
+            order: 0,
+            lower: None,
+            upper: None,
+        },
+    };
+    (one_sided, two_sided)
 }
 
-/// Simultaneous two-sided 95/95 Wilks tolerance interval `[X_(m), X_(N-m+1)]` of `v` under
-/// i.i.d. simple random sampling (order 0 below `93` runs, order 1 for `93..153`, order 2 for
-/// `N >= 153`). Reuses the `C20`-verified index helpers [`wilks_lower_index`] and
-/// [`wilks_upper_index`].
+/// One-sided 95/95 Wilks bounds of `v` (indices proved in range by `C20`).
+/// Returns empty bounds (`order = 0`, `None`) if any sample is non-finite (`NaN`/`±Inf`).
 #[must_use]
-pub fn wilks_two_sided_95_95(v: &[f64]) -> WilksBounds {
-    let mut sorted = v.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    let order = if n >= WILKS_TWO_SIDED_95_95_SIZES[1] {
-        2
-    } else {
-        usize::from(n >= WILKS_TWO_SIDED_95_95_SIZES[0])
-    };
-    if order == 0 {
+pub fn wilks_95_95(v: &[f64]) -> WilksBounds {
+    if v.iter().any(|x| !x.is_finite()) {
         return WilksBounds {
             order: 0,
             lower: None,
             upper: None,
         };
     }
-    WilksBounds {
-        order,
-        lower: sorted.get(wilks_lower_index(n, order)).copied(),
-        upper: sorted.get(wilks_upper_index(n, order)).copied(),
+    let mut sorted = v.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    wilks_pair_from_sorted(&sorted).0
+}
+
+/// Simultaneous two-sided 95/95 Wilks tolerance interval `[X_(m), X_(N-m+1)]` of `v` under
+/// i.i.d. simple random sampling (order 0 below `93` runs, order 1 for `93..153`, order 2 for
+/// `N >= 153`). Reuses the `C20`-verified index helpers [`wilks_lower_index`] and
+/// [`wilks_upper_index`]. Returns empty bounds if any sample is non-finite (`NaN`/`±Inf`).
+#[must_use]
+pub fn wilks_two_sided_95_95(v: &[f64]) -> WilksBounds {
+    if v.iter().any(|x| !x.is_finite()) {
+        return WilksBounds {
+            order: 0,
+            lower: None,
+            upper: None,
+        };
     }
+    let mut sorted = v.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    wilks_pair_from_sorted(&sorted).1
 }
 
 /// Mid-ranks `1..=n` of `v` (exact average rank across tied values so constant slices yield uniform ranks).
@@ -163,20 +179,36 @@ pub fn summarize(
     outputs: &[Vec<f64>],
 ) -> Vec<OutputSummary> {
     let n_params = inputs.first().map_or(0, Vec::len);
-    let columns: Vec<Vec<f64>> = (0..n_params)
-        .map(|p| inputs.iter().map(|r| r[p]).collect())
+    let param_ranks: Vec<Vec<f64>> = (0..n_params)
+        .map(|p| {
+            let col: Vec<f64> = inputs.iter().map(|r| r[p]).collect();
+            ranks(&col)
+        })
         .collect();
     names
         .iter()
         .enumerate()
         .map(|(o, name)| {
             let y: Vec<f64> = outputs.iter().map(|r| r[o]).collect();
+            let y_ranks = ranks(&y);
+            let (wilks, wilks_two_sided) = if y.iter().any(|x| !x.is_finite()) {
+                let empty = WilksBounds {
+                    order: 0,
+                    lower: None,
+                    upper: None,
+                };
+                (empty, empty)
+            } else {
+                let mut sorted = y.clone();
+                sorted.sort_by(f64::total_cmp);
+                wilks_pair_from_sorted(&sorted)
+            };
             OutputSummary {
                 name: name.clone(),
                 moments: moments(&y),
-                wilks: wilks_95_95(&y),
-                wilks_two_sided: wilks_two_sided_95_95(&y),
-                spearman: columns.iter().map(|x| spearman(x, &y)).collect(),
+                wilks,
+                wilks_two_sided,
+                spearman: param_ranks.iter().map(|xr| pearson(xr, &y_ranks)).collect(),
             }
         })
         .collect()
@@ -333,5 +365,21 @@ mod tests {
         let f = fan_chart(&time, &series);
         assert_eq!(f.upper, vec![Some(58.0), Some(0.0)]);
         assert_eq!(f.lower, vec![Some(0.0), Some(-58.0)]);
+    }
+
+    #[test]
+    fn wilks_rejects_nan_and_inf_samples() {
+        let mut v: Vec<f64> = (0..93).map(usize_to_f64).collect();
+        v[10] = f64::NAN;
+        let empty = WilksBounds {
+            order: 0,
+            lower: None,
+            upper: None,
+        };
+        assert_eq!(wilks_95_95(&v), empty);
+        assert_eq!(wilks_two_sided_95_95(&v), empty);
+        v[10] = f64::INFINITY;
+        assert_eq!(wilks_95_95(&v), empty);
+        assert_eq!(wilks_two_sided_95_95(&v), empty);
     }
 }

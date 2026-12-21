@@ -104,4 +104,4 @@ val covariances_of_files
 val attach_covariances
   :  base:Types.bundle
   -> cov_source:Types.bundle
-  -> (Types.bundle, string) result
+  -> (Types.bundle, Atome_error.Covariance.t) result

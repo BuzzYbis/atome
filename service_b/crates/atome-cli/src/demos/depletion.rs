@@ -77,7 +77,7 @@ fn demo_deplete_nuclide(
         kappa_decay_j: kappa_ev * EV_TO_JOULE * 0.04,
         kappa_capture_j: 0.0,
         sigma_inf,
-        f_factors: vec![1.0; 5 * 2 * 2 * 2],
+        f_factors: vec![1.0; 5 * 2 * 2 * 2].into(),
         scatter_l: vec![s0, s1],
         chi_prompt: vec![0.95, 0.05],
         chi_delayed: vec![0.90, 0.10],
@@ -228,60 +228,13 @@ pub(crate) fn pack_zone_macro_xs(
                 .map_err(|e| format!("XS zone {z}: {e:?}"))?,
         );
     }
-    let nc = mesh.num_cells();
-    let mut sig_t = Vec::with_capacity(nc * 2);
-    let mut sig_tr = Vec::with_capacity(nc * 2);
-    let mut sig_t2 = Vec::with_capacity(nc * 2);
-    let mut d0 = Vec::with_capacity(nc * 2);
-    let mut d2 = Vec::with_capacity(nc * 2);
-    let mut sig_a = Vec::with_capacity(nc * 2);
-    let mut nu_sig_f = Vec::with_capacity(nc * 2);
-    let mut kappa_prompt_sig_f = Vec::with_capacity(nc * 2);
-    let mut kappa_decay_sig_f = Vec::with_capacity(nc * 2);
-    let mut chi = Vec::with_capacity(nc * 2);
-    let mut chi_p = Vec::with_capacity(nc * 2);
-    let mut chi_d = Vec::with_capacity(nc * 2);
-    let mut beta_i = Vec::with_capacity(nc);
-    let mut inv_vel = Vec::with_capacity(nc * 2);
-    let mut sig_s0_cells = Vec::with_capacity(nc);
-    for &r in mesh.cell_regions() {
-        let rx = &by_reg[r];
-        sig_t.extend_from_slice(&rx.sig_t);
-        sig_tr.extend_from_slice(&rx.sig_tr);
-        sig_t2.extend_from_slice(&rx.sig_t2);
-        d0.extend_from_slice(&rx.d0);
-        d2.extend_from_slice(&rx.d2);
-        sig_a.extend_from_slice(&rx.sig_a);
-        nu_sig_f.extend_from_slice(&rx.nu_sig_f);
-        kappa_prompt_sig_f.extend_from_slice(&rx.kappa_prompt_sig_f);
-        kappa_decay_sig_f.extend_from_slice(&rx.kappa_decay_sig_f);
-        chi.extend_from_slice(&rx.chi);
-        chi_p.extend_from_slice(&rx.chi_p);
-        chi_d.extend_from_slice(&rx.chi_d);
-        beta_i.extend_from_slice(&rx.beta_i);
-        inv_vel.extend_from_slice(&rx.inv_vel);
-        sig_s0_cells.push(rx.sig_s0_cells[0].clone());
-    }
-    Ok(MacroXsField {
-        n_cells: nc,
-        n_groups: 2,
-        delayed_groups: 1,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    })
+    let cell_to_state: Vec<u32> = mesh
+        .cell_regions()
+        .iter()
+        .map(|&r| u32::try_from(r).map_err(|_| format!("region index overflow: {r}")))
+        .collect::<Result<_, _>>()?;
+    MacroXsField::from_one_cell_fields(cell_to_state, &by_reg)
+        .map_err(|e| format!("depletion macro xs: {e}"))
 }
 
 // - types section                                                                    - //
@@ -720,7 +673,7 @@ pub(crate) fn run_deplete_demo_with_config(
             regs.push(usize::from(!is_core));
         }
     }
-    let mesh = RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Albedo(vec![0.0, 0.0]))
+    let mesh = RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Vacuum)
         .map_err(|e| format!("RzMesh: {e:?}"))?;
 
     let mut zone_vols = [0.0_f64; 2];

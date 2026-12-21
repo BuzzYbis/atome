@@ -15,7 +15,7 @@ use atome_data::NuclearDataBundle;
 use atome_kernel::zai::zai_decode_checked;
 use atome_neutronics::ShieldedMicroXs;
 
-use crate::bateman::BARN_TO_CM2;
+use crate::bateman::{BARN_TO_CM2, transmutation_sigma_b};
 
 // - constants section                                                                - //
 
@@ -24,6 +24,9 @@ pub const AVOGADRO_MOL_INV: f64 = 6.022_140_76e23;
 
 /// Exact conversion factor `8.64e10 J/kgHM` per `GWd/tHM` (`ATOME-SPEC-01` Eq. 4.6).
 pub const JOULE_PER_KG_PER_GWD_THM: f64 = 8.64e10;
+
+/// Exact energy conversion `8.64e10 J` per `MWd` (`1e6 W * 86400 s`).
+pub const JOULE_PER_MWD: f64 = 8.64e10;
 
 // - structures section                                                               - //
 
@@ -167,27 +170,6 @@ struct ZoneBreedingAccum {
     dest_atom: f64,
 }
 
-/// Returns the microscopic cross section `[b]` for transmutation channel `rx_id` (`0..=5`:
-/// capture, `(n,2n)`, `(n,p)`, `(n,alpha)`, `(n,n')`, `(n,3n)`) at flat index `off = j * ng + g`.
-fn transmutation_channel_xs(
-    micro: &ShieldedMicroXs,
-    rx_id: u8,
-    off: usize,
-    zai: u32,
-) -> Result<f64, DepletionError> {
-    match rx_id {
-        0 => Ok(micro.sigma_capture[off]),
-        1 => Ok(micro.sigma_n2n[off]),
-        2 => Ok(micro.sigma_np[off]),
-        3 => Ok(micro.sigma_nalpha[off]),
-        4 => Ok(micro.sigma_nn_prime[off]),
-        5 => Ok(micro.sigma_n3n[off]),
-        _ => Err(DepletionError::InvalidInput(format!(
-            "unsupported transmutation rx_id {rx_id} on nuclide {zai}"
-        ))),
-    }
-}
-
 /// Borrowed nuclide metadata and propagated precursor-weight tables for one breeding calculation.
 struct PrecursorTable<'a> {
     nucs: &'a [&'a atome_data::NuclideData],
@@ -263,8 +245,7 @@ fn accumulate_zone_breeding(
             if let Some(dst_row) = dst_opt {
                 let mut prod = 0.0_f64;
                 for (g, &phi_g) in flux.iter().enumerate() {
-                    let sig =
-                        transmutation_channel_xs(micro, rx_id, j * ng + g, nuc.zai)?;
+                    let sig = transmutation_sigma_b(micro, rx_id, j * ng + g, nuc.zai)?;
                     prod += BARN_TO_CM2
                         * sig
                         * tb.isomeric_ratios[t * ng + g]
@@ -321,7 +302,11 @@ pub fn compute_breeding_metrics(
     let mut zai_to_row = HashMap::with_capacity(n_nuc);
     let mut nucs = Vec::with_capacity(n_nuc);
     for (row, &zai) in chain_zais.iter().enumerate() {
-        zai_to_row.insert(zai, row);
+        if zai_to_row.insert(zai, row).is_some() {
+            return Err(DepletionError::InvalidInput(format!(
+                "duplicate ZAI {zai} in compute_breeding_metrics chain_zais"
+            )));
+        }
         let nuc = bundle.nuclide_by_zai(zai).ok_or_else(|| {
             DepletionError::InvalidInput(format!("chain ZAI {zai} missing from bundle"))
         })?;
@@ -356,6 +341,24 @@ pub fn compute_breeding_metrics(
                 "zone density or flux length mismatch in compute_breeding_metrics"
                     .to_string(),
             ));
+        }
+        let mxs = &zone_micro_xs[z];
+        let expected_len = n_nuc * ng;
+        if mxs.n_nuclides != n_nuc
+            || mxs.n_groups != ng
+            || mxs.zais != chain_zais
+            || mxs.sigma_fission.len() != expected_len
+            || mxs.sigma_dest.len() != expected_len
+            || mxs.sigma_capture.len() != expected_len
+            || mxs.sigma_n2n.len() != expected_len
+            || mxs.sigma_np.len() != expected_len
+            || mxs.sigma_nalpha.len() != expected_len
+            || mxs.sigma_nn_prime.len() != expected_len
+            || mxs.sigma_n3n.len() != expected_len
+        {
+            return Err(DepletionError::InvalidInput(format!(
+                "zone {z} ShieldedMicroXs dimensions or ZAI ordering mismatch in compute_breeding_metrics"
+            )));
         }
         let acc = accumulate_zone_breeding(
             &tbl,
@@ -447,6 +450,11 @@ pub fn heavy_metal_mass_kg(
             ));
         }
         for (row, &nk) in dens.iter().enumerate() {
+            if !nk.is_finite() || nk < 0.0 {
+                return Err(DepletionError::InvalidInput(format!(
+                    "non-finite or negative nuclide density {nk} at row {row} in heavy_metal_mass_kg"
+                )));
+            }
             if let Some(amu) = amu_by_row[row] {
                 let atoms = nk * 1.0e24 * vol;
                 let mass_g = (atoms / AVOGADRO_MOL_INV) * amu;
@@ -494,6 +502,6 @@ pub fn hm_consumption_g_per_mwd(
                 .to_string(),
         ));
     }
-    let e_mwd = e_th_joules / 8.64e10;
+    let e_mwd = e_th_joules / JOULE_PER_MWD;
     Ok((delta_m_hm_kg * 1.0e3) / e_mwd)
 }

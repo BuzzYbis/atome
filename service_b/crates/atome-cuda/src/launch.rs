@@ -2,14 +2,14 @@
 
 //! Checked CUDA kernel launches.
 //!
-//! Every embedded kernel's parameter list and block-size rule is listed in [`KERNEL_SIGS`]; the
-//! unit test `kernel_sigs_match_cu_sources` re-parses the `.cu` sources and requires the table to
-//! match them exactly, so a kernel edited on the CUDA side cannot silently disagree with the Rust
-//! side. `CheckedLaunch` (`--features cuda`) records the kind and required extent of every
-//! argument it pushes and refuses to launch on a kind mismatch, a device slice shorter than the
-//! extent the kernel indexes, or a block size the kernel's shared-memory reductions do not accept
-//! (Creusot `C30`, `atome_kernel::launch`). Its `launch` holds the crate's single unchecked call
-//! into the driver for these launches.
+//! Every embedded kernel's parameter list, block-size rule, and grid rule is listed in
+//! [`KERNEL_SIGS`]; the unit test `kernel_sigs_match_cu_sources` re-parses the `.cu` sources
+//! (comment-stripped, with transitive `__device__` helper expansion and fail-closed block-rule
+//! checks) and requires the table to match them exactly. `CheckedLaunch` (`--features cuda`)
+//! records the kind and required extent of every argument it pushes and refuses to launch on a
+//! kind mismatch, a device slice shorter than the extent the kernel indexes, or a block/grid
+//! size the kernel does not accept (Creusot `C30`, `atome_kernel::launch`). Its `launch_2d`
+//! holds the crate's single unchecked call into the driver for these launches.
 
 #[cfg(feature = "cuda")]
 use crate::CudaError;
@@ -34,6 +34,8 @@ pub enum ParamKind {
     ConstI32,
     /// `const long long*`.
     ConstI64,
+    /// `const unsigned long long*`.
+    ConstU64,
     /// `const signed char*`.
     ConstI8,
     /// `const double*`.
@@ -72,11 +74,34 @@ impl BlockRule {
             Self::Pow2AtMost(_) => BLOCK_RULE_POW2_LE_256,
         }
     }
+
+    /// Checks `block` against both the Creusot-verified `block_size_ok` contract and the exact
+    /// carried thread-count bound.
+    #[must_use]
+    pub fn accepts(self, block: u32) -> bool {
+        if !atome_kernel::launch::block_size_ok(self.code(), block) {
+            return false;
+        }
+        match self {
+            Self::Any => true,
+            Self::Exact(n) => block == n,
+            Self::Pow2AtMost(max) => block <= max && block.is_power_of_two(),
+        }
+    }
+}
+
+/// Grid X-dimension rule of a kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridRule {
+    /// Any grid X dimension accepted by CUDA.
+    Any,
+    /// Kernel requires a single CTA along X (`grid_x <= 1`, e.g. persistent or scalar finalizer).
+    SingleBlockX,
 }
 
 // - structures section                                                               - //
 
-/// Module, name, block rule and parameter kinds of one embedded kernel.
+/// Module, name, block rule, grid rule, and parameter kinds of one embedded kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelSig {
     /// `.cu` module (file stem).
@@ -85,12 +110,14 @@ pub struct KernelSig {
     pub name: &'static str,
     /// Block-size rule.
     pub block: BlockRule,
+    /// Grid X-dimension rule.
+    pub grid: GridRule,
     /// Parameter kinds in declaration order.
     pub params: &'static [ParamKind],
 }
 
 use ParamKind::{
-    ConstF32, ConstF64, ConstI8, ConstI32, ConstI64, F64, I32, I64, MutF32, MutF64,
+    ConstF32, ConstF64, ConstI8, ConstI32, ConstU64, F64, I32, I64, MutF32, MutF64,
     MutI32,
 };
 
@@ -99,66 +126,62 @@ use ParamKind::{
 /// Signatures of every embedded kernel (verified against the sources by a unit test).
 #[rustfmt::skip]
 pub const KERNEL_SIGS: &[KernelSig] = &[
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_f64", block: BlockRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_diag_precond_f32_f64", block: BlockRule::Any, params: &[I32, ConstF32, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_vec_axpy_f64", block: BlockRule::Any, params: &[I32, F64, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_vec_xpby_f64", block: BlockRule::Any, params: &[I32, ConstF64, F64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_vec_scale_f64", block: BlockRule::Any, params: &[I32, F64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_vec_dot_partial_f64", block: BlockRule::Exact(256), params: &[I32, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_reconstruct_pins_f64", block: BlockRule::Any, params: &[I32, ConstI32, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_and_dot_f64", block: BlockRule::Exact(256), params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_update_xr_f64", block: BlockRule::Any, params: &[I32, F64, ConstF64, ConstF64, MutF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_precond_and_dots_f32_f64", block: BlockRule::Exact(256), params: &[I32, ConstF32, ConstF64, MutF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_scalars_f64", block: BlockRule::Exact(256), params: &[I32, F64, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_and_dot_dev_f64", block: BlockRule::Exact(256), params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, MutF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_finalize_alpha_f64", block: BlockRule::Exact(256), params: &[I32, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_dev_f32_f64", block: BlockRule::Exact(256), params: &[I32, ConstF32, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_finalize_beta_f64", block: BlockRule::Exact(256), params: &[I32, F64, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_update_p_dev_f64", block: BlockRule::Any, params: &[I32, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_extract_diag_inv_f32", block: BlockRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, MutF32] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_init_phi0_cell_all_f64", block: BlockRule::Any, params: &[I32, I32, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_group_scatter_rhs_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstF64, ConstF64, ConstI32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_update_phi0_group_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstF64, MutF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_res_precond_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI32, ConstI32, ConstF64, ConstF32, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_scalars_tol_f64", block: BlockRule::Exact(256), params: &[I32, F64, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_finalize_beta_devtol_f64", block: BlockRule::Exact(256), params: &[I32, ConstF64, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_dot_alpha_f64", block: BlockRule::Exact(256), params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutI32] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_beta_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, F64, ConstF32, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_dot_alpha_lanes_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI32, ConstI32, ConstI64, ConstI64, ConstI64, ConstI32, MutF64, MutF64, MutI32] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI32, MutF64, MutF64, MutI32] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_update_p_lanes_f64", block: BlockRule::Any, params: &[I32, ConstI64, ConstI64, ConstI32, ConstF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_copy_lanes_f64", block: BlockRule::Any, params: &[I32, I64, ConstI64, ConstI64, ConstI32] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_group_scatter_rhs_lanes_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI32] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_update_phi0_group_lanes_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstI64, ConstI64, ConstI64, ConstI32] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_res_precond_lanes_f32_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstI32, ConstI32, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI64, ConstI32, MutF64] },
-    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_scalars_tol_lanes_f64", block: BlockRule::Exact(256), params: &[I32, I32, ConstF64, ConstI32, ConstF64, MutF64] },
-    KernelSig { module: "cram16_batched", name: "cram16_batched_ipf_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstI32, ConstI32, ConstF64, ConstF64, I32, I32, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
-    KernelSig { module: "subchannel_th", name: "subchannel_axial_march_block_f64", block: BlockRule::Pow2AtMost(256), params: &[I32, I32, I32, F64, F64, F64, F64, I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstI8, ConstI32, ConstI32, ConstF64, I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, I32, I32, I32, F64, MutF64, MutF64, MutF64] },
-    KernelSig { module: "subchannel_th", name: "subchannel_axial_march_scaled_block_f64", block: BlockRule::Pow2AtMost(256), params: &[I32, I32, I32, F64, F64, F64, F64, I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstI8, ConstI32, ConstI32, ConstF64, I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, I32, I32, I32, F64, MutF64, MutF64, MutF64, ConstF64] },
-    KernelSig { module: "subchannel_th", name: "subchannel_pin_tdma_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, I32, I32, F64, F64, F64, F64, F64, F64, F64, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64] },
-    KernelSig { module: "subchannel_th", name: "subchannel_pin_tdma_scaled_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, I32, I32, F64, F64, F64, F64, F64, F64, F64, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, ConstF64, ConstF64, I32] },
-    KernelSig { module: "subchannel_th", name: "subchannel_reduce_sa_feedback_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, F64, F64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_flat_init_f64", block: BlockRule::Any, params: &[I32, I32, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_fission_f64", block: BlockRule::Any, params: &[I32, I32, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_scale_copy_f64", block: BlockRule::Any, params: &[I64, F64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_scale_f64", block: BlockRule::Any, params: &[I64, F64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_prolong_f64", block: BlockRule::Any, params: &[I32, I32, I32, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_prolong_var_f64", block: BlockRule::Any, params: &[I32, I32, ConstI32, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_collapse_cells_1g_f64", block: BlockRule::Any, params: &[I32, I32, F64, F64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_aggregate_nodes_1g_f64", block: BlockRule::Any, params: &[I32, I32, I32, F64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_aggregate_nodes_1g_var_f64", block: BlockRule::Any, params: &[I32, I32, F64, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_restrict_faces_f64", block: BlockRule::Any, params: &[I32, I32, I32, I32, ConstI32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstI32, ConstF64, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_dot3_partials_f64", block: BlockRule::Exact(256), params: &[I64, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_delta_partials_f64", block: BlockRule::Exact(256), params: &[I64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "cmfd_sub_sq_partials_f64", block: BlockRule::Exact(256), params: &[I64, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "coarse_spmv_f64", block: BlockRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, F64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "coarse_jacobi_f64", block: BlockRule::Any, params: &[I32, ConstF64, ConstF64, F64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "coarse_diag_mul_f64", block: BlockRule::Any, params: &[I32, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "coarse_axpby_f64", block: BlockRule::Any, params: &[I32, F64, ConstF64, F64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "coarse_axpy_f64", block: BlockRule::Any, params: &[I32, F64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "coarse_bicg_xr_f64", block: BlockRule::Any, params: &[I32, F64, F64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "coarse_bicg_p_f64", block: BlockRule::Any, params: &[I32, F64, F64, ConstF64, ConstF64, MutF64] },
-    KernelSig { module: "cmfd_resident", name: "coarse_bicgstab_1block_f64", block: BlockRule::Exact(256), params: &[I32, I32, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_diag_precond_f32_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, ConstF32, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_vec_axpy_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, F64, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_reconstruct_pins_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, ConstI32, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_and_dot_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_precond_and_dots_f32_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, ConstF32, ConstF64, MutF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_scalars_f64", block: BlockRule::Exact(256), grid: GridRule::SingleBlockX, params: &[I32, F64, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_and_dot_dev_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, MutF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_finalize_alpha_f64", block: BlockRule::Exact(256), grid: GridRule::SingleBlockX, params: &[I32, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_dev_f32_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, ConstF32, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_finalize_beta_f64", block: BlockRule::Exact(256), grid: GridRule::SingleBlockX, params: &[I32, F64, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_update_p_dev_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_extract_diag_inv_f32", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, MutF32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_init_phi0_cell_all_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_group_scatter_rhs_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, ConstF64, ConstF64, ConstI32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_update_phi0_group_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, ConstF64, MutF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_res_precond_f32_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, I32, ConstI32, ConstI32, ConstF64, ConstF32, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_scalars_tol_f64", block: BlockRule::Exact(256), grid: GridRule::SingleBlockX, params: &[I32, F64, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_finalize_beta_devtol_f64", block: BlockRule::Exact(256), grid: GridRule::SingleBlockX, params: &[I32, ConstF64, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_dot_alpha_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_beta_f32_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, I32, F64, ConstF32, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_bsr2x2_spmv_dot_alpha_lanes_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, I32, ConstI32, ConstI32, ConstU64, ConstU64, ConstU64, ConstI32, MutF64, MutF64, MutI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, I32, ConstU64, ConstU64, ConstU64, ConstU64, ConstU64, ConstU64, ConstI32, MutF64, MutF64, MutI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_update_p_lanes_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, ConstU64, ConstU64, ConstI32, ConstF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_copy_lanes_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I64, ConstU64, ConstU64, ConstI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_group_scatter_rhs_lanes_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, ConstU64, ConstU64, ConstU64, ConstU64, ConstU64, ConstU64, ConstU64, ConstU64, ConstI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_update_phi0_group_lanes_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, ConstU64, ConstU64, ConstU64, ConstI32] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_res_precond_lanes_f32_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, I32, ConstI32, ConstI32, ConstU64, ConstU64, ConstU64, ConstU64, ConstU64, ConstU64, ConstU64, ConstI32, MutF64] },
+    KernelSig { module: "sp3_bsr_kernels", name: "sp3_pcg_init_scalars_tol_lanes_f64", block: BlockRule::Exact(256), grid: GridRule::SingleBlockX, params: &[I32, I32, ConstF64, ConstI32, ConstF64, MutF64] },
+    KernelSig { module: "cram16_batched", name: "cram16_batched_ipf_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, ConstI32, ConstI32, ConstF64, ConstF64, I32, I32, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
+    KernelSig { module: "subchannel_th", name: "subchannel_axial_march_block_f64", block: BlockRule::Pow2AtMost(256), grid: GridRule::Any, params: &[I32, I32, I32, F64, F64, F64, F64, I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstI8, ConstI32, ConstI32, ConstF64, I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, I32, I32, I32, F64, MutF64, MutF64, MutF64] },
+    KernelSig { module: "subchannel_th", name: "subchannel_axial_march_scaled_block_f64", block: BlockRule::Pow2AtMost(256), grid: GridRule::Any, params: &[I32, I32, I32, F64, F64, F64, F64, I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstI8, ConstI32, ConstI32, ConstF64, I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, I32, I32, I32, F64, MutF64, MutF64, MutF64, ConstF64] },
+    KernelSig { module: "subchannel_th", name: "subchannel_pin_tdma_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, I32, I32, I32, F64, F64, F64, F64, F64, F64, F64, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64] },
+    KernelSig { module: "subchannel_th", name: "subchannel_pin_tdma_scaled_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, I32, I32, I32, F64, F64, F64, F64, F64, F64, F64, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, ConstF64, ConstF64, I32] },
+    KernelSig { module: "subchannel_th", name: "subchannel_reduce_sa_feedback_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, I32, F64, F64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_flat_init_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_fission_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_scale_copy_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I64, F64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_scale_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I64, F64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_prolong_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_prolong_var_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, ConstI32, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_collapse_cells_1g_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, F64, F64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_aggregate_nodes_1g_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, F64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_aggregate_nodes_1g_var_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, F64, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_restrict_faces_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, I32, ConstI32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstI32, ConstF64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_dot3_partials_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_delta_partials_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "cmfd_sub_sq_partials_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_spmv_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, ConstI32, ConstI32, ConstF64, ConstF64, F64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_jacobi_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, ConstF64, ConstF64, F64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_diag_mul_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_axpby_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, F64, ConstF64, F64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_axpy_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, F64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_bicg_xr_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, F64, F64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_bicg_p_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, F64, F64, ConstF64, ConstF64, MutF64] },
+    KernelSig { module: "cmfd_resident", name: "coarse_bicgstab_1block_f64", block: BlockRule::Exact(256), grid: GridRule::SingleBlockX, params: &[I32, I32, F64, F64, I32, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
 ];
 
 // - functions section                                                                - //
@@ -178,6 +201,7 @@ fn kind_of_c_type(ty: &str) -> Option<ParamKind> {
         "float" => ParamKind::F32,
         "const int*" => ParamKind::ConstI32,
         "const long long*" => ParamKind::ConstI64,
+        "const unsigned long long*" => ParamKind::ConstU64,
         "const signed char*" => ParamKind::ConstI8,
         "const double*" => ParamKind::ConstF64,
         "const float*" => ParamKind::ConstF32,
@@ -209,21 +233,182 @@ fn c_param_type(decl: &str) -> String {
     ty
 }
 
-/// Parses every `extern "C" __global__ void name(params)` of a header-free `.cu` source into
-/// `(name, parameter kinds, block rule)`; the block rule follows the shared-memory reductions in
-/// the kernel body (`[256]` arrays with a tree from slot `128` -> exact, otherwise pow2).
+/// Strips `//` line comments and `/* ... */` block comments (preserving string literals) so
+/// brace matching and reduction detection cannot be misled by comments.
+fn strip_c_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0_usize;
+    let n = bytes.len();
+    while i < n {
+        if bytes[i] == b'"' {
+            out.push('"');
+            i += 1;
+            while i < n {
+                let ch = bytes[i];
+                out.push(char::from(ch));
+                i += 1;
+                if ch == b'\\' && i < n {
+                    out.push(char::from(bytes[i]));
+                    i += 1;
+                } else if ch == b'"' {
+                    break;
+                }
+            }
+        } else if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(n);
+        } else {
+            out.push(char::from(bytes[i]));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Finds the end offset (exclusive, after the closing `}`) of the brace-delimited block starting
+/// at `open_brace`.
+fn matching_brace_end(s: &str, open_brace: usize) -> Result<usize, String> {
+    let mut depth = 0_i32;
+    for (off, ch) in s[open_brace..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(open_brace + off + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("unterminated brace block in CUDA source".to_owned())
+}
+
+/// Extracts `(name, body)` for every `__device__ __forceinline__ <ret> name(...) { ... }` helper
+/// in comment-stripped `src`.
+fn device_helper_bodies(stripped: &str) -> Result<Vec<(String, String)>, String> {
+    const HELPER: &str = "__device__ __forceinline__ ";
+    let mut out = Vec::new();
+    let mut rest = stripped;
+    while let Some(pos) = rest.find(HELPER) {
+        let after = &rest[pos + HELPER.len()..];
+        let Some(open_paren) = after.find('(') else {
+            break;
+        };
+        let header = after[..open_paren].trim();
+        let Some(name) = header.split_whitespace().last() else {
+            return Err(format!("malformed __device__ helper header: {header:?}"));
+        };
+        let Some(open) = after[open_paren..].find('{').map(|o| open_paren + o) else {
+            break;
+        };
+        let end = matching_brace_end(after, open)?;
+        out.push((name.to_owned(), after[open..end].to_owned()));
+        rest = &after[end..];
+    }
+    Ok(out)
+}
+
+/// Expands all transitively called `__device__` helper bodies into `body`.
+fn expand_helpers_transitive(body: &str, helpers: &[(String, String)]) -> String {
+    let mut expanded = body.to_owned();
+    let mut included = vec![false; helpers.len()];
+    for _ in 0..8 {
+        let mut changed = false;
+        for (idx, (helper, helper_body)) in helpers.iter().enumerate() {
+            if !included[idx]
+                && (expanded.contains(&format!("{helper}("))
+                    || expanded.contains(&format!("{helper}<")))
+            {
+                expanded.push_str(helper_body);
+                included[idx] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    expanded
+}
+
+/// Infers the block-size rule from the expanded, comment-stripped kernel body.
+///
+/// Fails closed: any kernel using `__shared__` or `__syncthreads` without a recognized reduction
+/// pattern returns `Err` instead of silently downgrading to `BlockRule::Any`.
+fn infer_block_rule(name: &str, expanded: &str) -> Result<BlockRule, String> {
+    let compact: String = expanded.chars().filter(|c| !c.is_whitespace()).collect();
+    let uses_sync_or_shmem = expanded.contains("__syncthreads")
+        || expanded.contains("__shared__")
+        || expanded.contains("atome_subchannel_dyn_shmem");
+    if compact.contains("for(ints=128;") {
+        if !compact.contains("[256];") {
+            return Err(format!(
+                "kernel {name}: 128-stride tree reduction missing [256] shared buffer"
+            ));
+        }
+        return Ok(BlockRule::Exact(256));
+    }
+    if compact.contains("for(ints=bdim>>1;") {
+        if !compact.contains("[256];") {
+            return Err(format!(
+                "kernel {name}: pow2 tree reduction missing [256] shared buffer"
+            ));
+        }
+        return Ok(BlockRule::Pow2AtMost(256));
+    }
+    if uses_sync_or_shmem {
+        return Err(format!(
+            "kernel {name}: uses __shared__/__syncthreads without a recognized block-size reduction rule (fail closed)"
+        ));
+    }
+    Ok(BlockRule::Any)
+}
+
+/// Parsed `(name, params, block_rule, grid_rule)` tuple returned by [`parse_cu_signatures`].
+pub type ParsedKernelSig = (String, Vec<ParamKind>, BlockRule, GridRule);
+
+/// Parses every `extern "C" __global__ [__launch_bounds__(...)] void name(params)` of a
+/// header-free `.cu` source into `(name, parameter kinds, block rule, grid rule)`.
+///
+/// Comments are stripped prior to parsing, `__device__` helpers are expanded transitively, and
+/// kernels that use shared memory or `__syncthreads` without a recognized reduction pattern fail
+/// closed instead of silently downgrading to [`BlockRule::Any`].
 ///
 /// # Errors
-/// Returns a message naming the kernel and type when a parameter type is not a [`ParamKind`].
-pub fn parse_cu_signatures(
-    src: &str,
-) -> Result<Vec<(String, Vec<ParamKind>, BlockRule)>, String> {
-    const MARK: &str = "extern \"C\" __global__ void ";
-    let helpers = device_helper_bodies(src);
+/// Returns a message naming the kernel on malformed declarations, unsupported parameter types,
+/// or unrecognized shared-memory/barrier block rules.
+pub fn parse_cu_signatures(src: &str) -> Result<Vec<ParsedKernelSig>, String> {
+    const MARK: &str = "extern \"C\" __global__";
+    let stripped = strip_c_comments(src);
+    let helpers = device_helper_bodies(&stripped)?;
     let mut out = Vec::new();
-    let mut rest = src;
+    let mut rest = stripped.as_str();
     while let Some(pos) = rest.find(MARK) {
-        let after = &rest[pos + MARK.len()..];
+        let mut after = rest[pos + MARK.len()..].trim_start();
+        if let Some(lb) = after.strip_prefix("__launch_bounds__") {
+            let lb = lb.trim_start();
+            let close_lb = lb
+                .find(')')
+                .ok_or("kernel __launch_bounds__ missing closing parenthesis")?;
+            after = lb[close_lb + 1..].trim_start();
+        }
+        let after = after
+            .strip_prefix("void")
+            .ok_or("expected `void` after `extern \"C\" __global__`")?
+            .trim_start();
         let open = after.find('(').ok_or("kernel without parameter list")?;
         let close = after
             .find(')')
@@ -240,78 +425,25 @@ pub fn parse_cu_signatures(
                     .ok_or_else(|| format!("kernel {name}: unsupported type {ty:?}"))?,
             );
         }
-        // The kernel body runs from its opening brace to the matching closing one.
-        let body_start = after[close..].find('{').map_or(after.len(), |o| close + o);
-        let mut depth = 0_i32;
-        let mut body_end = after.len();
-        for (off, ch) in after[body_start..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        body_end = body_start + off + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        // A kernel inherits the reduction trees of the `__device__` helpers it calls.
-        let mut body = after[body_start..body_end].to_owned();
-        for (helper, helper_body) in &helpers {
-            if body.contains(&format!("{helper}(")) {
-                body.push_str(helper_body);
-            }
-        }
-        let has256 = body.contains("[256];");
-        let block = if has256 && body.contains("for (int s = 128;") {
-            BlockRule::Exact(256)
-        } else if has256 {
-            BlockRule::Pow2AtMost(256)
+        let body_start = after[close..]
+            .find('{')
+            .map(|o| close + o)
+            .ok_or_else(|| format!("kernel {name}: missing body `{{`"))?;
+        let body_end = matching_brace_end(after, body_start)?;
+        let direct_body = &after[body_start..body_end];
+        let expanded = expand_helpers_transitive(direct_body, &helpers);
+        let block = infer_block_rule(&name, &expanded)?;
+        let compact_direct: String =
+            direct_body.chars().filter(|c| !c.is_whitespace()).collect();
+        let grid = if compact_direct.contains("if(blockIdx.x!=0") {
+            GridRule::SingleBlockX
         } else {
-            BlockRule::Any
+            GridRule::Any
         };
-        out.push((name, kinds, block));
-        rest = &after[close..];
+        out.push((name, kinds, block, grid));
+        rest = &after[body_end..];
     }
     Ok(out)
-}
-
-/// `(name, body)` of every `__device__ __forceinline__ void` helper of `src` (body from its
-/// opening brace to the matching closing one).
-fn device_helper_bodies(src: &str) -> Vec<(String, String)> {
-    const HELPER: &str = "__device__ __forceinline__ void ";
-    let mut out = Vec::new();
-    let mut rest = src;
-    while let Some(pos) = rest.find(HELPER) {
-        let after = &rest[pos + HELPER.len()..];
-        let Some(open_paren) = after.find('(') else {
-            break;
-        };
-        let name = after[..open_paren].trim().to_owned();
-        let Some(open) = after.find('{') else {
-            break;
-        };
-        let mut depth = 0_i32;
-        let mut end = after.len();
-        for (off, ch) in after[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = open + off + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        out.push((name, after[open..end].to_owned()));
-        rest = &after[end..];
-    }
-    out
 }
 
 /// One pushed argument's requirement violated before launch.
@@ -322,19 +454,31 @@ fn extent_fault(name: &str, pos: usize, len: usize, need: usize) -> String {
     )
 }
 
+/// Whether `ATOME_CUDA_SYNC_CHECK=1` is enabled for post-launch error localization.
+#[cfg(feature = "cuda")]
+fn sync_check_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ATOME_CUDA_SYNC_CHECK").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
 // - structures section                                                               - //
 
-/// Launch builder recording every argument's kind and extent (`--features cuda`).
+/// Launch builder recording every argument's kind, extent, and shared memory (`--features cuda`).
 #[cfg(feature = "cuda")]
 pub(crate) struct CheckedLaunch<'a> {
+    stream: &'a cudarc::driver::CudaStream,
     args: cudarc::driver::LaunchArgs<'a>,
     sig: &'static KernelSig,
     kinds: Vec<ParamKind>,
+    shared_mem_bytes: u32,
     fault: Option<String>,
 }
 
 #[cfg(feature = "cuda")]
 impl<'a> CheckedLaunch<'a> {
+    // constructors
     /// Starts a launch of `func`, which must be the embedded kernel `name`.
     ///
     /// # Errors
@@ -348,11 +492,20 @@ impl<'a> CheckedLaunch<'a> {
             CudaError::InvalidInput(format!("kernel {name} has no signature"))
         })?;
         Ok(Self {
+            stream,
             args: stream.launch_builder(func),
             sig,
             kinds: Vec::with_capacity(sig.params.len()),
+            shared_mem_bytes: 0,
             fault: None,
         })
+    }
+
+    // functions
+    /// Sets dynamic shared memory allocation size `[bytes]` for this kernel launch.
+    pub(crate) fn shared_mem(mut self, bytes: u32) -> Self {
+        self.shared_mem_bytes = bytes;
+        self
     }
 
     /// Records the first `C30` extent violation if device slice length `len` fails to cover `need`.
@@ -395,6 +548,18 @@ impl<'a> CheckedLaunch<'a> {
         self
     }
 
+    /// Pushes a read-only `double` sub-slice view the kernel indexes below `need`.
+    pub(crate) fn src_f64_view(
+        mut self,
+        s: &'a cudarc::driver::CudaView<'a, f64>,
+        need: usize,
+    ) -> Self {
+        self.cover(s.len(), need);
+        cudarc::driver::PushKernelArg::arg(&mut self.args, s);
+        self.kinds.push(ParamKind::ConstF64);
+        self
+    }
+
     /// Pushes a read-only `float` buffer the kernel indexes below `need`.
     pub(crate) fn src_f32(
         mut self,
@@ -419,15 +584,15 @@ impl<'a> CheckedLaunch<'a> {
         self
     }
 
-    /// Pushes a read-only `long long` view (e.g. a lane-batched pointer table) covering `need`.
-    pub(crate) fn src_i64_view(
+    /// Pushes a read-only `unsigned long long` view (lane-batched device address table).
+    pub(crate) fn src_u64_view(
         mut self,
-        s: &'a cudarc::driver::CudaView<'a, i64>,
+        s: &'a cudarc::driver::CudaView<'a, u64>,
         need: usize,
     ) -> Self {
         self.cover(s.len(), need);
         cudarc::driver::PushKernelArg::arg(&mut self.args, s);
-        self.kinds.push(ParamKind::ConstI64);
+        self.kinds.push(ParamKind::ConstU64);
         self
     }
 
@@ -447,6 +612,18 @@ impl<'a> CheckedLaunch<'a> {
     pub(crate) fn dst_f64(
         mut self,
         s: &'a mut cudarc::driver::CudaSlice<f64>,
+        need: usize,
+    ) -> Self {
+        self.cover(s.len(), need);
+        cudarc::driver::PushKernelArg::arg(&mut self.args, s);
+        self.kinds.push(ParamKind::MutF64);
+        self
+    }
+
+    /// Pushes a written `double` sub-slice view the kernel indexes below `need`.
+    pub(crate) fn dst_f64_view(
+        mut self,
+        s: &'a mut cudarc::driver::CudaViewMut<'a, f64>,
         need: usize,
     ) -> Self {
         self.cover(s.len(), need);
@@ -482,8 +659,8 @@ impl<'a> CheckedLaunch<'a> {
     /// Launches on `grid` blocks of `block` threads (`grid == 0` launches nothing).
     ///
     /// # Errors
-    /// Returns [`CudaError::InvalidInput`] on a recorded extent fault, an argument list
-    /// that differs from the kernel signature, a rejected block size, or a driver launch failure.
+    /// Returns [`CudaError::InvalidInput`] on a contract violation, or [`CudaError::Device`] on
+    /// driver launch failure.
     pub(crate) fn launch(self, grid: u32, block: u32) -> Result<(), CudaError> {
         self.launch_2d(grid, 1, block)
     }
@@ -492,8 +669,8 @@ impl<'a> CheckedLaunch<'a> {
     /// launches nothing).
     ///
     /// # Errors
-    /// Returns [`CudaError::InvalidInput`] on a recorded extent fault, an argument list
-    /// that differs from the kernel signature, a rejected block size, or a driver launch failure.
+    /// Returns [`CudaError::InvalidInput`] on a contract violation, or [`CudaError::Device`] on
+    /// driver launch failure.
     pub(crate) fn launch_2d(
         mut self,
         grid_x: u32,
@@ -509,10 +686,16 @@ impl<'a> CheckedLaunch<'a> {
                 self.sig.name, self.kinds, self.sig.params
             )));
         }
-        if !atome_kernel::launch::block_size_ok(self.sig.block.code(), block) {
+        if !self.sig.block.accepts(block) {
             return Err(CudaError::InvalidInput(format!(
                 "kernel {} rejects {block} threads per block ({:?})",
                 self.sig.name, self.sig.block
+            )));
+        }
+        if self.sig.grid == GridRule::SingleBlockX && grid_x > 1 {
+            return Err(CudaError::InvalidInput(format!(
+                "kernel {} requires grid_x <= 1, got {grid_x}",
+                self.sig.name
             )));
         }
         if grid_x == 0 || grid_y == 0 {
@@ -521,7 +704,7 @@ impl<'a> CheckedLaunch<'a> {
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: (grid_x, grid_y, 1),
             block_dim: (block, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: self.shared_mem_bytes,
         };
         #[allow(
             unsafe_code,
@@ -531,12 +714,19 @@ impl<'a> CheckedLaunch<'a> {
         // SAFETY: every argument was pushed through a typed method whose kind sequence equals the
         // kernel's declared parameter list (checked above against `KERNEL_SIGS`, itself checked
         // against the `.cu` source by test), every device slice covers the extent the kernel
-        // indexes (callers pass the C30-checked extent), and the block size satisfies the kernel's
-        // shared-memory rule; `cudarc` records the buffer events so no slice is freed in flight.
+        // indexes (callers pass the C30-checked extent), and the block/grid sizes satisfy the
+        // kernel's shared-memory and single-CTA rules; for direct slice args `cudarc` records
+        // buffer events, and for lane-batched pointer tables `GpuBatchedResidentCmfd::drop`
+        // synchronizes the owning stream before any lane slice can be released.
         unsafe { self.args.launch(cfg) }.map_err(|e| {
-            CudaError::InvalidInput(format!("kernel {} launch: {e:?}", self.sig.name))
+            CudaError::Device(format!("kernel {} launch: {e:?}", self.sig.name))
         })?;
         // ---------------------------------- UNSAFE ---------------------------------- //
+        if sync_check_enabled() {
+            self.stream.synchronize().map_err(|e| {
+                CudaError::Device(format!("kernel {} sync: {e:?}", self.sig.name))
+            })?;
+        }
         Ok(())
     }
 }
@@ -546,12 +736,34 @@ impl<'a> CheckedLaunch<'a> {
 // ------------------------------------------------------------------------------------ //
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "unit tests assert parser invariants and exhaustiveness"
+)]
 mod tests {
     use super::*;
     use crate::kernels::{
         CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC, SP3_BSR_KERNEL_SRC,
         SUBCHANNEL_TH_KERNEL_SRC,
     };
+
+    fn is_pointer_kind(kind: ParamKind) -> bool {
+        matches!(
+            kind,
+            ParamKind::ConstI32
+                | ParamKind::ConstI64
+                | ParamKind::ConstU64
+                | ParamKind::ConstI8
+                | ParamKind::ConstF64
+                | ParamKind::ConstF32
+                | ParamKind::MutI32
+                | ParamKind::MutI8
+                | ParamKind::MutF64
+                | ParamKind::MutF32
+        )
+    }
 
     #[test]
     fn kernel_sigs_match_cu_sources() {
@@ -562,8 +774,8 @@ mod tests {
             ("subchannel_th", SUBCHANNEL_TH_KERNEL_SRC),
             ("cmfd_resident", CMFD_RESIDENT_KERNEL_SRC),
         ] {
-            for (name, kinds, block) in parse_cu_signatures(src).unwrap() {
-                parsed.push((module, name, kinds, block));
+            for (name, kinds, block, grid) in parse_cu_signatures(src).unwrap() {
+                parsed.push((module, name, kinds, block, grid));
             }
         }
         assert_eq!(
@@ -571,17 +783,55 @@ mod tests {
             KERNEL_SIGS.len(),
             "kernel count differs from KERNEL_SIGS"
         );
-        for (module, name, kinds, block) in &parsed {
+        for (module, name, kinds, block, grid) in &parsed {
             let sig = kernel_sig(name)
                 .unwrap_or_else(|| panic!("{name} missing from KERNEL_SIGS"));
             assert_eq!(sig.module, *module, "{name} module");
             assert_eq!(sig.params, kinds.as_slice(), "{name} parameter kinds");
             assert_eq!(sig.block, *block, "{name} block rule");
+            assert_eq!(sig.grid, *grid, "{name} grid rule");
         }
     }
 
     #[test]
-    fn cu_pointer_annotations_match_function_parameters() {
+    fn parse_cu_signatures_fails_closed_on_unrecognized_shared_memory() {
+        let bad = r#"
+            extern "C" __global__ void mystery_reduce(int n, double* x) {
+                __shared__ double buf[128];
+                buf[threadIdx.x] = x[threadIdx.x];
+                __syncthreads();
+                x[threadIdx.x] = buf[threadIdx.x];
+            }
+        "#;
+        let err = parse_cu_signatures(bad).unwrap_err();
+        assert!(err.contains("fail closed"), "unexpected error: {err}");
+
+        // Braces inside comments must not break body parsing.
+        let commented = r#"
+            // { stray brace in comment
+            extern "C" __global__ __launch_bounds__(256) void ok_kernel(int n, double* x) {
+                /* } another stray brace */
+                if (threadIdx.x < n) { x[threadIdx.x] = 0.0; }
+            }
+        "#;
+        let parsed = parse_cu_signatures(commented).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "ok_kernel");
+        assert_eq!(parsed[0].2, BlockRule::Any);
+    }
+
+    #[test]
+    fn block_rule_accepts_checks_carried_payload() {
+        assert!(BlockRule::Exact(256).accepts(256));
+        assert!(!BlockRule::Exact(256).accepts(128));
+        assert!(!BlockRule::Exact(128).accepts(256));
+        assert!(BlockRule::Pow2AtMost(128).accepts(128));
+        assert!(!BlockRule::Pow2AtMost(128).accepts(256));
+        assert!(!BlockRule::Pow2AtMost(256).accepts(96));
+    }
+
+    #[test]
+    fn cu_pointer_annotations_cover_every_kernel_pointer_parameter() {
         let mut total_clauses = 0_usize;
         for (module, src) in [
             ("sp3_bsr_kernels", SP3_BSR_KERNEL_SRC),
@@ -597,7 +847,6 @@ mod tests {
                     .unwrap_or_else(|| panic!("{module}: unterminated /*@ block"));
                 let block = &after_open[..close];
                 let after_block = &after_open[close + 3..];
-                // Skip `//` comment lines to locate the immediately following CUDA `void fn(...)`.
                 let fn_anchor = after_block.find("void ").unwrap_or_else(|| {
                     panic!("{module}: missing CUDA function after /*@ block")
                 });
@@ -625,7 +874,7 @@ mod tests {
                     })
                     .collect();
 
-                // Verify every `\pointer(name, extent, read|write)` in the annotation block.
+                let mut annotated = std::collections::HashSet::new();
                 let mut scan = block;
                 while let Some(pos) = scan.find("\\pointer(") {
                     let tail = &scan[pos + "\\pointer(".len()..];
@@ -651,18 +900,7 @@ mod tests {
                     });
                     match mode {
                         "read" => assert!(
-                            matches!(
-                                kind,
-                                ParamKind::ConstI32
-                                    | ParamKind::ConstI64
-                                    | ParamKind::ConstI8
-                                    | ParamKind::ConstF64
-                                    | ParamKind::ConstF32
-                                    | ParamKind::MutI32
-                                    | ParamKind::MutI8
-                                    | ParamKind::MutF64
-                                    | ParamKind::MutF32
-                            ),
+                            is_pointer_kind(*kind),
                             "{module} {header}: \\pointer({pname}, read) is not a pointer ({kind:?})"
                         ),
                         "write" => assert!(
@@ -679,15 +917,24 @@ mod tests {
                             panic!("{module} {header}: unknown \\pointer mode {other:?}")
                         }
                     }
+                    annotated.insert(pname.to_owned());
                     total_clauses += 1;
                     scan = &tail[end + 1..];
+                }
+                for (pname, kind) in &params {
+                    if is_pointer_kind(*kind) {
+                        assert!(
+                            annotated.contains(pname),
+                            "{module} {header}: pointer param `{pname}` missing \\pointer(...) clause"
+                        );
+                    }
                 }
                 rest = after_block;
             }
         }
         assert!(
-            total_clauses >= 100,
-            "expected >= 100 verified \\pointer(...) clauses, found {total_clauses}"
+            total_clauses >= 250,
+            "expected >= 250 verified \\pointer(...) clauses covering all kernel pointers, found {total_clauses}"
         );
     }
 

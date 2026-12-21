@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_marshak_rescaled_num_equiv": { "prover": "z3", "time": 0.042 }
+    }
+  }
+}

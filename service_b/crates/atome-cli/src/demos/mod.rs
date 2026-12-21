@@ -92,33 +92,36 @@ pub(crate) fn demo_xs_from_regions(regions: &[usize]) -> MacroXsField {
         d0.push(dd0);
         d2.push(dd2);
         sig_a.push(st - ss0);
-        sig_s0_cells.push(CsrMatrixF64 {
+        sig_s0_cells.push(std::sync::Arc::new(CsrMatrixF64 {
             n_rows: 1,
             n_cols: 1,
             indptr: vec![0, 1],
             indices: vec![0],
             values: vec![ss0],
-        });
+        }));
     }
 
-    MacroXsField {
+    MacroXsField::from_cell_arrays(
         n_cells,
-        n_groups: 1,
-        delayed_groups: 0,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f: vec![0.0; n_cells],
-        kappa_prompt_sig_f: vec![0.0; n_cells],
-        kappa_decay_sig_f: vec![0.0; n_cells],
-        chi: vec![1.0; n_cells],
-        chi_p: vec![1.0; n_cells],
-        chi_d: Vec::new(),
-        beta_i: Vec::new(),
-        inv_vel: vec![1e-8; n_cells],
-        sig_s0_cells,
-    }
+        1,
+        0,
+        atome_data::MacroXsArrays {
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f: vec![0.0; n_cells],
+            kappa_prompt_sig_f: vec![0.0; n_cells],
+            kappa_decay_sig_f: vec![0.0; n_cells],
+            chi: vec![1.0; n_cells],
+            chi_p: vec![1.0; n_cells],
+            chi_d: Vec::new(),
+            beta_i: Vec::new(),
+            inv_vel: vec![1e-8; n_cells],
+            sig_s0: sig_s0_cells,
+        },
+    )
+    .unwrap_or_else(|_| MacroXsField::with_capacity(0, 0, 1, 0))
 }

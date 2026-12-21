@@ -1,6 +1,8 @@
 (* SPDX-License-Identifier: MIT *)
 
 open Import
+module F = Stdlib_upstream_compatible.Float_u
+module E = Atome_error.Core_spectrum
 
 (* - types section - *)
 
@@ -178,95 +180,181 @@ let[@inline] opp_dir = function
   | _ -> 6
 ;;
 
+let[@cold] fail_short msg = invalid_arg msg
+
 (* Face couplings of one group: [coef.(i * 8 + d)] = [A / (h_i / D_i + h_j / D_j)], or
    [A / (h_i / D_i + 2)] on a vacuum face (Marshak [J = phi / 2]); [diag.(i)] =
    [V_i rem_i + sum_d coef]. *)
-let fill_couplings
+let[@zero_alloc] fill_couplings
   m
-  ~node_region
-  ~(d_of : int -> float)
-  ~(rem_of : int -> float)
-  coef
-  diag
+  ~(node_region : int array)
+  ~(d_reg : float array)
+  ~(rem_reg : float array)
+  (coef : float array)
+  (diag : float array)
   =
-  for i = 0 to m.n - 1 do
-    let di = d_of node_region.(i) in
+  let n = m.n in
+  let n_reg = Array.length d_reg in
+  let nb = m.nb in
+  let area = m.area in
+  let half = m.half in
+  let vol = m.vol in
+  if Array.length rem_reg < n_reg
+     || Array.length node_region < n
+     || Array.length coef < n * n_dir
+     || Array.length diag < n
+     || Array.length nb < n * n_dir
+     || Array.length area < n * n_dir
+     || Array.length half < n * n_dir
+     || Array.length vol < n
+  then fail_short "Core_spectrum.fill_couplings: buffer too short";
+  for i = 0 to n - 1 do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: [i < n <= Array.length node_region]; region index is validated in
+       [build_mesh] and checked against [n_reg]; all [k < n * n_dir] and [j < n]. *)
+    let ri = Array.unsafe_get node_region i in
+    if ri < 0 || ri >= n_reg then fail_short "Core_spectrum: region out of range";
+    let di = Array.unsafe_get d_reg ri in
     let mutable s = 0.0 in
+    let base = i * n_dir in
     for d = 0 to n_dir - 1 do
-      let k = (i * n_dir) + d in
-      let j = m.nb.(k) in
+      let k = base + d in
+      let j = Array.unsafe_get nb k in
       let c =
         if j >= 0
         then (
-          let dj = d_of node_region.(j) in
+          let rj = Array.unsafe_get node_region j in
+          let dj = Array.unsafe_get d_reg rj in
           let k_opp = (j * n_dir) + opp_dir d in
-          m.area.(k) /. ((m.half.(k) /. di) +. (m.half.(k_opp) /. dj)))
-        else m.area.(k) /. ((m.half.(k) /. di) +. 2.0)
+          Array.unsafe_get area k
+          /. ((Array.unsafe_get half k /. di) +. (Array.unsafe_get half k_opp /. dj)))
+        else Array.unsafe_get area k /. ((Array.unsafe_get half k /. di) +. 2.0)
       in
-      coef.(k) <- c;
+      Array.unsafe_set coef k c;
       s <- s +. c
     done;
-    diag.(i) <- (m.vol.(i) *. rem_of node_region.(i)) +. s
+    Array.unsafe_set diag i ((Array.unsafe_get vol i *. Array.unsafe_get rem_reg ri) +. s)
+    (* ------------------------------- UNSAFE ------------------------------- *)
   done
 ;;
 
 (* y = A x for the coupling matrix of [fill_couplings]. *)
-let matvec m coef diag (x : float array) (y : float array) =
-  for i = 0 to m.n - 1 do
-    let mutable s = diag.(i) *. x.(i) in
+let[@zero_alloc] matvec
+  m
+  (coef : float array)
+  (diag : float array)
+  (x : float array)
+  (y : float array)
+  =
+  let n = m.n in
+  let nb = m.nb in
+  if Array.length coef < n * n_dir
+     || Array.length nb < n * n_dir
+     || Array.length diag < n
+     || Array.length x < n
+     || Array.length y < n
+  then fail_short "Core_spectrum.matvec: buffer too short";
+  for i = 0 to n - 1 do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Lengths checked above; [build_mesh] guarantees [nb.(k) < n]. *)
+    let mutable s = Array.unsafe_get diag i *. Array.unsafe_get x i in
+    let base = i * n_dir in
     for d = 0 to n_dir - 1 do
-      let k = (i * n_dir) + d in
-      let j = m.nb.(k) in
-      if j >= 0 then s <- s -. (coef.(k) *. x.(j))
+      let k = base + d in
+      let j = Array.unsafe_get nb k in
+      if j >= 0 then s <- s -. (Array.unsafe_get coef k *. Array.unsafe_get x j)
     done;
-    y.(i) <- s
+    Array.unsafe_set y i s
+    (* ------------------------------- UNSAFE ------------------------------- *)
   done
 ;;
 
 (* Jacobi-preconditioned conjugate gradients on [A x = b], [x] holding the start value.
    The matrix is symmetric positive definite (diagonally dominant, positive removal or
    vacuum leakage). Returns the iteration count. *)
-let cg m coef diag ~(b : float array) ~(x : float array) ~work:(r, z, p, ap) =
+let[@zero_alloc] cg
+  m
+  (coef : float array)
+  (diag : float array)
+  ~(b : float array)
+  ~(x : float array)
+  ~work:((r, z, p, ap) : float array * float array * float array * float array)
+  =
   let n = m.n in
+  if Array.length diag < n
+     || Array.length b < n
+     || Array.length x < n
+     || Array.length r < n
+     || Array.length z < n
+     || Array.length p < n
+     || Array.length ap < n
+  then fail_short "Core_spectrum.cg: buffer too short";
   matvec m coef diag x ap;
   let mutable bnorm = 0.0 in
   let mutable rz = 0.0 in
   for i = 0 to n - 1 do
-    r.(i) <- b.(i) -. ap.(i);
-    z.(i) <- r.(i) /. diag.(i);
-    p.(i) <- z.(i);
-    rz <- rz +. (r.(i) *. z.(i));
-    bnorm <- bnorm +. (b.(i) *. b.(i))
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: All vector lengths checked [>= n] above. *)
+    let bi = Array.unsafe_get b i in
+    let ri = bi -. Array.unsafe_get ap i in
+    let zi = ri /. Array.unsafe_get diag i in
+    Array.unsafe_set r i ri;
+    Array.unsafe_set z i zi;
+    Array.unsafe_set p i zi;
+    rz <- rz +. (ri *. zi);
+    bnorm <- bnorm +. (bi *. bi)
+    (* ------------------------------- UNSAFE ------------------------------- *)
   done;
   let tol2 = 1e-20 *. bnorm in
   let mutable rr = tol2 +. 1.0 in
   let mutable it = 0 in
-  while it < 400 && rr > tol2 && rz > 0.0 do
+  let mutable broken = false in
+  while it < 400 && (not broken) && rr > tol2 && rz > 0.0 do
     matvec m coef diag p ap;
     let mutable pap = 0.0 in
     for i = 0 to n - 1 do
-      pap <- pap +. (p.(i) *. ap.(i))
+      (* ------------------------------ UNSAFE ------------------------------ *)
+      (* SAFETY: All vector lengths checked [>= n] above. *)
+      pap <- pap +. (Array.unsafe_get p i *. Array.unsafe_get ap i)
+      (* ------------------------------ UNSAFE ------------------------------ *)
     done;
-    let alpha = rz /. pap in
-    let mutable rz_new = 0.0 in
-    let mutable rr_new = 0.0 in
-    for i = 0 to n - 1 do
-      x.(i) <- x.(i) +. (alpha *. p.(i));
-      r.(i) <- r.(i) -. (alpha *. ap.(i));
-      z.(i) <- r.(i) /. diag.(i);
-      rz_new <- rz_new +. (r.(i) *. z.(i));
-      rr_new <- rr_new +. (r.(i) *. r.(i))
-    done;
-    let beta = rz_new /. rz in
-    for i = 0 to n - 1 do
-      p.(i) <- z.(i) +. (beta *. p.(i))
-    done;
-    rz <- rz_new;
-    rr <- rr_new;
-    it <- it + 1
+    if not (pap > 0.0 && pap < Float.infinity)
+    then broken <- true
+    else (
+      let alpha = rz /. pap in
+      let mutable rz_new = 0.0 in
+      let mutable rr_new = 0.0 in
+      for i = 0 to n - 1 do
+        (* ----------------------------- UNSAFE ----------------------------- *)
+        (* SAFETY: All vector lengths checked [>= n] above. *)
+        let xi = Array.unsafe_get x i +. (alpha *. Array.unsafe_get p i) in
+        let ri = Array.unsafe_get r i -. (alpha *. Array.unsafe_get ap i) in
+        let zi = ri /. Array.unsafe_get diag i in
+        Array.unsafe_set x i xi;
+        Array.unsafe_set r i ri;
+        Array.unsafe_set z i zi;
+        rz_new <- rz_new +. (ri *. zi);
+        rr_new <- rr_new +. (ri *. ri)
+        (* ----------------------------- UNSAFE ----------------------------- *)
+      done;
+      let beta = rz_new /. rz in
+      for i = 0 to n - 1 do
+        (* ----------------------------- UNSAFE ----------------------------- *)
+        (* SAFETY: All vector lengths checked [>= n] above. *)
+        Array.unsafe_set p i (Array.unsafe_get z i +. (beta *. Array.unsafe_get p i))
+        (* ----------------------------- UNSAFE ----------------------------- *)
+      done;
+      rz <- rz_new;
+      rr <- rr_new;
+      it <- it + 1)
   done;
   for i = 0 to n - 1 do
-    if x.(i) < 0.0 then x.(i) <- 0.0
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: [x] length checked [>= n] above. *)
+    if Array.unsafe_get x i < 0.0
+    then
+      Array.unsafe_set x i 0.0
+      (* ------------------------------- UNSAFE ------------------------------- *)
   done;
   it
 ;;
@@ -367,17 +455,33 @@ type state =
   ; rhs : float array
   ; coef : float array
   ; diag : float array
+  ; d_reg : float array
+  ; rem_reg : float array
   ; work : float array * float array * float array * float array
   }
 
 let make_state m ng =
+  let nr = Array.length m.region_nodes in
   { phi = Array.init ng (fun _ -> Array.make m.n 0.0)
   ; fis = Array.make m.n 0.0
   ; rhs = Array.make m.n 0.0
   ; coef = Array.make (m.n * n_dir) 0.0
   ; diag = Array.make m.n 0.0
+  ; d_reg = Array.make nr 0.0
+  ; rem_reg = Array.make nr 0.0
   ; work = Array.make m.n 0.0, Array.make m.n 0.0, Array.make m.n 0.0, Array.make m.n 0.0
   }
+;;
+
+let[@zero_alloc] load_group_params (pr : problem) g st =
+  let nr = Array.length st.d_reg in
+  for r = 0 to nr - 1 do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: [st.d_reg] and [st.rem_reg] are sized to [nr = Array.length pr.dif]. *)
+    Array.unsafe_set st.d_reg r (Array.unsafe_get (Array.unsafe_get pr.dif r) g);
+    Array.unsafe_set st.rem_reg r (Array.unsafe_get (Array.unsafe_get pr.rem r) g)
+    (* ------------------------------- UNSAFE ------------------------------- *)
+  done
 ;;
 
 let production m (pr : problem) ~node_region st =
@@ -397,34 +501,31 @@ let production m (pr : problem) ~node_region st =
 (* One outer iteration: downward Gauss-Seidel sweep over the groups with the fission
    source [chi F / k] of the current production. Returns the CG iteration total. *)
 let sweep m (pr : problem) ~node_region ~k st =
+  let nr = Array.length m.region_nodes in
   let mutable its = 0 in
   for g = 0 to pr.ng - 1 do
     for i = 0 to m.n - 1 do
       let r = node_region.(i) in
       st.rhs.(i) <- pr.chi.(r).(g) *. st.fis.(i) /. k
     done;
-    Array.iteri
-      (fun r nodes ->
-        let ptr = pr.s_ptr.(r) in
-        for e = ptr.(g) to ptr.(g + 1) - 1 do
-          let v = pr.s_val.(r).(e) in
-          let src_phi = st.phi.(pr.s_src.(r).(e)) in
-          for t = 0 to Array.length nodes - 1 do
-            let i = nodes.(t) in
-            st.rhs.(i) <- st.rhs.(i) +. (v *. src_phi.(i))
-          done
-        done)
-      m.region_nodes;
+    for r = 0 to nr - 1 do
+      let nodes = m.region_nodes.(r) in
+      let n_nodes = Array.length nodes in
+      let ptr = pr.s_ptr.(r) in
+      for e = ptr.(g) to ptr.(g + 1) - 1 do
+        let v = pr.s_val.(r).(e) in
+        let src_phi = st.phi.(pr.s_src.(r).(e)) in
+        for t = 0 to n_nodes - 1 do
+          let i = nodes.(t) in
+          st.rhs.(i) <- st.rhs.(i) +. (v *. src_phi.(i))
+        done
+      done
+    done;
     for i = 0 to m.n - 1 do
       st.rhs.(i) <- st.rhs.(i) *. m.vol.(i)
     done;
-    fill_couplings
-      m
-      ~node_region
-      ~d_of:(fun r -> pr.dif.(r).(g))
-      ~rem_of:(fun r -> pr.rem.(r).(g))
-      st.coef
-      st.diag;
+    load_group_params pr g st;
+    fill_couplings m ~node_region ~d_reg:st.d_reg ~rem_reg:st.rem_reg st.coef st.diag;
     its <- its + cg m st.coef st.diag ~b:st.rhs ~x:st.phi.(g) ~work:st.work
   done;
   its
@@ -460,130 +561,266 @@ let spectra_change (a : float array array) (b : float array array) =
   worst
 ;;
 
-(* Sign-weighted current spectra per region (all, axial, radial) from the converged
-   fluxes: node current components from the face currents of each axis, each component
-   weighted by the sign of its energy-integrated current. *)
+(* Unboxed per-node Cartesian current vector [(jx, jy, jz)] returning unboxed
+   [#(float# * float# * float#)] so the streaming passes over [G * N] stay zero-alloc. *)
+let[@inline always] [@zero_alloc] node_j_u
+  ~(nb : int array)
+  ~(area : float array)
+  ~(coef : float array)
+  ~(phi : float array)
+  ~(cosa0 : float#)
+  ~(cosa1 : float#)
+  ~(cosa2 : float#)
+  ~(sina0 : float#)
+  ~(sina1 : float#)
+  ~(sina2 : float#)
+  i
+  : #(float# * float# * float#)
+  =
+  let base = i * n_dir in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  (* SAFETY: Caller verified [0 <= i < m.n], [Array.length phi >= m.n],
+     [Array.length nb, area, coef >= m.n * n_dir], and [nb.(k) < m.n]. *)
+  let phi_i = F.of_float (Array.unsafe_get phi i) in
+  let[@inline always] along d =
+    let k = base + d in
+    let j = Array.unsafe_get nb k in
+    let phi_j = if j >= 0 then F.of_float (Array.unsafe_get phi j) else #0.0 in
+    let out = F.mul (F.of_float (Array.unsafe_get coef k)) (F.sub phi_i phi_j) in
+    if d land 1 = 0 then out else F.neg out
+  in
+  let j0 = F.mul #0.5 (F.add (along 0) (along 1)) in
+  let j1 = F.mul #0.5 (F.add (along 2) (along 3)) in
+  let j2 = F.mul #0.5 (F.add (along 4) (along 5)) in
+  let two_thirds = F.div #2.0 #3.0 in
+  let jx =
+    F.mul two_thirds (F.add (F.add (F.mul j0 cosa0) (F.mul j1 cosa1)) (F.mul j2 cosa2))
+  in
+  let jy =
+    F.mul two_thirds (F.add (F.add (F.mul j0 sina0) (F.mul j1 sina1)) (F.mul j2 sina2))
+  in
+  let k6 = base + 6 in
+  let k7 = base + 7 in
+  let j6 = Array.unsafe_get nb k6 in
+  let j7 = Array.unsafe_get nb k7 in
+  let out_dn =
+    F.mul
+      (F.of_float (Array.unsafe_get coef k6))
+      (F.sub phi_i (if j6 >= 0 then F.of_float (Array.unsafe_get phi j6) else #0.0))
+  in
+  let out_up =
+    F.mul
+      (F.of_float (Array.unsafe_get coef k7))
+      (F.sub phi_i (if j7 >= 0 then F.of_float (Array.unsafe_get phi j7) else #0.0))
+  in
+  let jz = F.mul #0.5 (F.sub out_up out_dn) in
+  let ar = F.of_float (Array.unsafe_get area base) in
+  let az = F.of_float (Array.unsafe_get area k6) in
+  (* -------------------------------- UNSAFE -------------------------------- *)
+  #(F.div jx ar, F.div jy ar, F.div jz az)
+;;
+
+let[@zero_alloc] accum_currents_pass1
+  m
+  ~(coef : float array)
+  ~(phi : float array)
+  ~(tx : float array)
+  ~(ty : float array)
+  ~(tz : float array)
+  ~(cosa0 : float#)
+  ~(cosa1 : float#)
+  ~(cosa2 : float#)
+  ~(sina0 : float#)
+  ~(sina1 : float#)
+  ~(sina2 : float#)
+  =
+  let n = m.n in
+  let nb = m.nb in
+  let area = m.area in
+  if Array.length nb < n * n_dir
+     || Array.length area < n * n_dir
+     || Array.length coef < n * n_dir
+     || Array.length phi < n
+     || Array.length tx < n
+     || Array.length ty < n
+     || Array.length tz < n
+  then fail_short "Core_spectrum.accum_currents_pass1: buffer too short";
+  for i = 0 to n - 1 do
+    let #(jx, jy, jz) =
+      node_j_u ~nb ~area ~coef ~phi ~cosa0 ~cosa1 ~cosa2 ~sina0 ~sina1 ~sina2 i
+    in
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: Lengths of [tx], [ty], [tz] checked [>= n] above. *)
+    Array.unsafe_set tx i (Array.unsafe_get tx i +. F.to_float jx);
+    Array.unsafe_set ty i (Array.unsafe_get ty i +. F.to_float jy);
+    Array.unsafe_set tz i (Array.unsafe_get tz i +. F.to_float jz)
+    (* ------------------------------- UNSAFE ------------------------------- *)
+  done
+;;
+
+let[@zero_alloc] project_region_currents_pass2
+  m
+  ~(coef : float array)
+  ~(phi : float array)
+  ~(nodes : int array)
+  ~(ux_arr : float array)
+  ~(uy_arr : float array)
+  ~(sz_arr : float array)
+  ~(vx_arr : float array)
+  ~(vy_arr : float array)
+  ~(vz_arr : float array)
+  ~(cosa0 : float#)
+  ~(cosa1 : float#)
+  ~(cosa2 : float#)
+  ~(sina0 : float#)
+  ~(sina1 : float#)
+  ~(sina2 : float#)
+  : #(float# * float# * float#)
+  =
+  let n = m.n in
+  let nb = m.nb in
+  let area = m.area in
+  if Array.length nb < n * n_dir
+     || Array.length area < n * n_dir
+     || Array.length coef < n * n_dir
+     || Array.length phi < n
+     || Array.length ux_arr < n
+     || Array.length uy_arr < n
+     || Array.length sz_arr < n
+     || Array.length vx_arr < n
+     || Array.length vy_arr < n
+     || Array.length vz_arr < n
+  then fail_short "Core_spectrum.project_region_currents_pass2: buffer too short";
+  let n_nodes = Array.length nodes in
+  let mutable s_rad = #0.0 in
+  let mutable s_ax = #0.0 in
+  let mutable s_all = #0.0 in
+  for t = 0 to n_nodes - 1 do
+    (* ------------------------------- UNSAFE ------------------------------- *)
+    (* SAFETY: [0 <= t < n_nodes = Array.length nodes]; [build_mesh] guarantees
+       [0 <= i < m.n]; all weight arrays verified [>= n] above. *)
+    let i = Array.unsafe_get nodes t in
+    let #(jx, jy, jz) =
+      node_j_u ~nb ~area ~coef ~phi ~cosa0 ~cosa1 ~cosa2 ~sina0 ~sina1 ~sina2 i
+    in
+    let ux = F.of_float (Array.unsafe_get ux_arr i) in
+    let uy = F.of_float (Array.unsafe_get uy_arr i) in
+    let sz = F.of_float (Array.unsafe_get sz_arr i) in
+    let vx = F.of_float (Array.unsafe_get vx_arr i) in
+    let vy = F.of_float (Array.unsafe_get vy_arr i) in
+    let vz = F.of_float (Array.unsafe_get vz_arr i) in
+    s_rad <- F.add s_rad (F.add (F.mul ux jx) (F.mul uy jy));
+    s_ax <- F.add s_ax (F.mul sz jz);
+    s_all <- F.add s_all (F.add (F.add (F.mul vx jx) (F.mul vy jy)) (F.mul vz jz))
+    (* ------------------------------- UNSAFE ------------------------------- *)
+  done;
+  #(s_all, s_ax, s_rad)
+;;
+
+(* Sign-weighted current spectra per region (all, axial, radial) from the converged fluxes
+   using two zero-alloc streaming passes over energy groups so peak memory is O(N) rather
+   than O(G * N). *)
 let currents m (pr : problem) ~node_region st =
   let ng = pr.ng in
+  let n = m.n in
   let nr = Array.length m.region_nodes in
-  (* [jc.(g)] holds the node components x, y, z of group g. *)
-  let jc = Array.init ng (fun _ -> Array.make (3 * m.n) 0.0) in
-  let cosa = Array.init 3 (fun a -> Float.cos (axis_angle a)) in
-  let sina = Array.init 3 (fun a -> Float.sin (axis_angle a)) in
+  let cosa0 = F.of_float (Float.cos (axis_angle 0)) in
+  let cosa1 = F.of_float (Float.cos (axis_angle 1)) in
+  let cosa2 = F.of_float (Float.cos (axis_angle 2)) in
+  let sina0 = F.of_float (Float.sin (axis_angle 0)) in
+  let sina1 = F.of_float (Float.sin (axis_angle 1)) in
+  let sina2 = F.of_float (Float.sin (axis_angle 2)) in
+  let tx = Array.make n 0.0 in
+  let ty = Array.make n 0.0 in
+  let tz = Array.make n 0.0 in
+  (* Pass 1: integrate group currents per node to determine sign-weighting directions. *)
   for g = 0 to ng - 1 do
-    fill_couplings
+    load_group_params pr g st;
+    fill_couplings m ~node_region ~d_reg:st.d_reg ~rem_reg:st.rem_reg st.coef st.diag;
+    accum_currents_pass1
       m
-      ~node_region
-      ~d_of:(fun r -> pr.dif.(r).(g))
-      ~rem_of:(fun r -> pr.rem.(r).(g))
-      st.coef
-      st.diag;
-    let phi = st.phi.(g) in
-    for i = 0 to m.n - 1 do
-      (* Current along the + direction of each axis, through the + and - faces. *)
-      let along d =
-        let k = (i * n_dir) + d in
-        let j = m.nb.(k) in
-        let out = st.coef.(k) *. (phi.(i) -. if j >= 0 then phi.(j) else 0.0) in
-        if d mod 2 = 0 then out else -.out
-      in
-      let mutable jx = 0.0 in
-      let mutable jy = 0.0 in
-      for a = 0 to 2 do
-        let ja = 0.5 *. (along (2 * a) +. along ((2 * a) + 1)) in
-        jx <- jx +. (2.0 /. 3.0 *. ja *. cosa.(a));
-        jy <- jy +. (2.0 /. 3.0 *. ja *. sina.(a))
-      done;
-      (* Directions 6 (down) and 7 (up): the up component is the outflow through the top
-         minus the outflow through the bottom. *)
-      let k6 = (i * n_dir) + 6 in
-      let k7 = (i * n_dir) + 7 in
-      let out_dn =
-        st.coef.(k6) *. (phi.(i) -. if m.nb.(k6) >= 0 then phi.(m.nb.(k6)) else 0.0)
-      in
-      let out_up =
-        st.coef.(k7) *. (phi.(i) -. if m.nb.(k7) >= 0 then phi.(m.nb.(k7)) else 0.0)
-      in
-      let jz = 0.5 *. (out_up -. out_dn) in
-      (* Face currents are rates [cm^2 * flux / cm]; divide by the face area scale so
-         radial and axial components compare per unit area. *)
-      let ar = m.area.(i * n_dir) in
-      let az = m.area.(k6) in
-      jc.(g).(3 * i) <- jx /. ar;
-      jc.(g).((3 * i) + 1) <- jy /. ar;
-      jc.(g).((3 * i) + 2) <- jz /. az
+      ~coef:st.coef
+      ~phi:st.phi.(g)
+      ~tx
+      ~ty
+      ~tz
+      ~cosa0
+      ~cosa1
+      ~cosa2
+      ~sina0
+      ~sina1
+      ~sina2
+  done;
+  (* Compute per-node unit direction weights using each region's peak current norm. *)
+  let ux_arr = Array.make n 0.0 in
+  let uy_arr = Array.make n 0.0 in
+  let sz_arr = Array.make n 0.0 in
+  let vx_arr = Array.make n 0.0 in
+  let vy_arr = Array.make n 0.0 in
+  let vz_arr = Array.make n 0.0 in
+  for r = 0 to nr - 1 do
+    let nodes = m.region_nodes.(r) in
+    let n_nodes = Array.length nodes in
+    let mutable max_j_r = 0.0 in
+    for t = 0 to n_nodes - 1 do
+      let i = nodes.(t) in
+      let n3 = Float.hypot (Float.hypot tx.(i) ty.(i)) tz.(i) in
+      if n3 > max_j_r then max_j_r <- n3
+    done;
+    let eps_j = 1e-6 *. max_j_r in
+    for t = 0 to n_nodes - 1 do
+      let i = nodes.(t) in
+      let vol = m.vol.(i) in
+      let txi = tx.(i) in
+      let tyi = ty.(i) in
+      let tzi = tz.(i) in
+      let rn = Float.hypot txi tyi in
+      let n3 = Float.hypot rn tzi in
+      if rn > eps_j
+      then (
+        ux_arr.(i) <- vol *. (txi /. rn);
+        uy_arr.(i) <- vol *. (tyi /. rn));
+      if Float.abs tzi > eps_j then sz_arr.(i) <- (vol *. if tzi >= 0.0 then 1.0 else -1.0);
+      if n3 > eps_j
+      then (
+        vx_arr.(i) <- vol *. (txi /. n3);
+        vy_arr.(i) <- vol *. (tyi /. n3);
+        vz_arr.(i) <- vol *. (tzi /. n3))
     done
   done;
+  (* Pass 2: project each group's node currents onto the region totals. *)
   let all = Array.make_matrix nr ng 0.0 in
   let ax = Array.make_matrix nr ng 0.0 in
   let rad = Array.make_matrix nr ng 0.0 in
-  Array.iteri
-    (fun r nodes ->
-      let n_nodes = Array.length nodes in
-      let txs = Array.make n_nodes 0.0 in
-      let tys = Array.make n_nodes 0.0 in
-      let tzs = Array.make n_nodes 0.0 in
-      let mutable max_j_r = 0.0 in
-      for t = 0 to n_nodes - 1 do
-        let i = nodes.(t) in
-        let mutable tx = 0.0 in
-        let mutable ty = 0.0 in
-        let mutable tz = 0.0 in
-        for g = 0 to ng - 1 do
-          let base = 3 * i in
-          tx <- tx +. jc.(g).(base);
-          ty <- ty +. jc.(g).(base + 1);
-          tz <- tz +. jc.(g).(base + 2)
-        done;
-        txs.(t) <- tx;
-        tys.(t) <- ty;
-        tzs.(t) <- tz;
-        let n3 = Float.hypot (Float.hypot tx ty) tz in
-        if n3 > max_j_r then max_j_r <- n3
-      done;
-      let eps_j = 1e-6 *. max_j_r in
-      for t = 0 to n_nodes - 1 do
-        let i = nodes.(t) in
-        let vol = m.vol.(i) in
-        let tx = txs.(t) in
-        let ty = tys.(t) in
-        let tz = tzs.(t) in
-        let rn = Float.hypot tx ty in
-        let n3 = Float.hypot rn tz in
-        if rn > eps_j
-        then (
-          let ux = tx /. rn in
-          let uy = ty /. rn in
-          let dst = rad.(r) in
-          for g = 0 to ng - 1 do
-            let base = 3 * i in
-            dst.(g)
-            <- dst.(g) +. (vol *. ((ux *. jc.(g).(base)) +. (uy *. jc.(g).(base + 1))))
-          done);
-        if Float.abs tz > eps_j
-        then (
-          let sz = if tz >= 0.0 then 1.0 else -1.0 in
-          let dst = ax.(r) in
-          for g = 0 to ng - 1 do
-            dst.(g) <- dst.(g) +. (vol *. sz *. jc.(g).((3 * i) + 2))
-          done);
-        if n3 > eps_j
-        then (
-          let vx = tx /. n3 in
-          let vy = ty /. n3 in
-          let vz = tz /. n3 in
-          let dst = all.(r) in
-          for g = 0 to ng - 1 do
-            let base = 3 * i in
-            dst.(g)
-            <- dst.(g)
-               +. (vol
-                   *. ((vx *. jc.(g).(base))
-                       +. (vy *. jc.(g).(base + 1))
-                       +. (vz *. jc.(g).(base + 2))))
-          done)
-      done)
-    m.region_nodes;
+  for g = 0 to ng - 1 do
+    load_group_params pr g st;
+    fill_couplings m ~node_region ~d_reg:st.d_reg ~rem_reg:st.rem_reg st.coef st.diag;
+    let phi = st.phi.(g) in
+    for r = 0 to nr - 1 do
+      let #(s_all, s_ax, s_rad) =
+        project_region_currents_pass2
+          m
+          ~coef:st.coef
+          ~phi
+          ~nodes:m.region_nodes.(r)
+          ~ux_arr
+          ~uy_arr
+          ~sz_arr
+          ~vx_arr
+          ~vy_arr
+          ~vz_arr
+          ~cosa0
+          ~cosa1
+          ~cosa2
+          ~sina0
+          ~sina1
+          ~sina2
+      in
+      rad.(r).(g) <- F.to_float s_rad;
+      ax.(r).(g) <- F.to_float s_ax;
+      all.(r).(g) <- F.to_float s_all
+    done
+  done;
   all, ax, rad
 ;;
 
@@ -591,7 +828,7 @@ let currents m (pr : problem) ~node_region st =
 
 let spx_layout ?(n_active = 4) ~pitch_cm ~region (cols : assembly array) =
   if n_active < 1
-  then Error "n_active must be >= 1"
+  then Error (E.Invalid_n_active n_active)
   else (
     let layers =
       [ 20.0, Lower_plenum; 30.0, Lower_blanket ]
@@ -620,7 +857,7 @@ let spx_layout ?(n_active = 4) ~pitch_cm ~region (cols : assembly array) =
           0)
     in
     match !missing with
-    | Some name -> Error ("no bundle region for " ^ name)
+    | Some name -> Error (E.Missing_bundle_region name)
     | None -> Ok { pitch_cm; cols; z_edges_cm; node_region })
 ;;
 
@@ -635,7 +872,7 @@ let solve
   =
   let nr = Array.length regions in
   if nr = 0 || Array.length init <> nr
-  then Error "core spectrum: region data and init spectra must be non-empty and match"
+  then Error E.Empty_or_mismatched_regions
   else (
     let ng = Array.length regions.(0).sig_rem in
     let m = build_mesh l ~n_regions:nr in
@@ -686,94 +923,122 @@ let solve
         [||])
     in
     let mutable p_old = production m bp ~node_region bst in
+    let mutable solve_err =
+      if p_old > 0.0 && Float.is_finite p_old
+      then None
+      else Some E.Zero_fission_production
+    in
     let mutable it_b = 0 in
     let mutable dk = 1.0 in
-    while it_b < 2000 && dk > 1e-8 do
+    while Option.is_none solve_err && it_b < 2000 && dk > 1e-8 do
       ignore (sweep m bp ~node_region ~k bst);
       let p_new = production m bp ~node_region bst in
-      let k_new = k *. p_new /. p_old in
-      dk <- Float.abs (k_new -. k);
-      k <- k_new;
-      p_old <- p_new;
-      it_b <- it_b + 1
+      if not (p_new > 0.0 && Float.is_finite p_new)
+      then solve_err <- Some E.Zero_fission_production
+      else (
+        let k_new = k *. p_new /. p_old in
+        if not (k_new > 0.0 && Float.is_finite k_new)
+        then solve_err <- Some E.Non_finite_solution
+        else (
+          dk <- Float.abs (k_new -. k);
+          k <- k_new;
+          p_old <- p_new;
+          it_b <- it_b + 1))
     done;
-    let broad_iterations = it_b in
-    let broad_k = k in
-    [%log.t.info
-      log "core spectrum broad start" (broad_iterations : int) (broad_k : float)];
-    (* 2. Prolongation: scale warm-started fine flux by the broad spatial ratio, or on a
-       cold start multiply the broad flux by the region's fine shape in the block. *)
-    let bsum = Array.make_matrix nr nb 0.0 in
-    for r = 0 to nr - 1 do
-      for f = 0 to ng - 1 do
-        bsum.(r).(block f) <- bsum.(r).(block f) +. init.(r).(f)
-      done
-    done;
-    if warm_started
-    then
-      for f = 0 to ng - 1 do
-        let b = block f in
-        let ob = old_broad.(b) in
-        let nb_phi = bst.phi.(b) in
-        let dst = st.phi.(f) in
-        for i = 0 to m.n - 1 do
-          if ob.(i) > 0.0
-          then dst.(i) <- dst.(i) *. (nb_phi.(i) /. ob.(i))
-          else (
-            let r = node_region.(i) in
-            let s = bsum.(r).(b) in
-            dst.(i) <- (if s > 0.0 then nb_phi.(i) *. init.(r).(f) /. s else 0.0))
-        done
-      done
-    else
-      for f = 0 to ng - 1 do
-        let b = block f in
-        for i = 0 to m.n - 1 do
-          let r = node_region.(i) in
-          let s = bsum.(r).(b) in
-          st.phi.(f).(i)
-          <- (if s > 0.0 then bst.phi.(b).(i) *. init.(r).(f) /. s else 0.0)
+    match solve_err with
+    | Some e -> Error e
+    | None ->
+      let broad_iterations = it_b in
+      let broad_k = k in
+      [%log.t.info
+        log "core spectrum broad start" (broad_iterations : int) (broad_k : float)];
+      (* 2. Prolongation: scale warm-started fine flux by the broad spatial ratio, or on a
+         cold start multiply the broad flux by the region's fine shape in the block. *)
+      let bsum = Array.make_matrix nr nb 0.0 in
+      for r = 0 to nr - 1 do
+        for f = 0 to ng - 1 do
+          bsum.(r).(block f) <- bsum.(r).(block f) +. init.(r).(f)
         done
       done;
-    (* 3. Fine-group outer iterations until the region spectra stop changing. *)
-    let mutable p_old = production m pr ~node_region st in
-    let mutable spec_old = region_spectra m ng st.phi in
-    let mutable outer = 0 in
-    let mutable fine_done = false in
-    while outer < max_outer && not fine_done do
-      let cg_its = sweep m pr ~node_region ~k st in
-      let p_new = production m pr ~node_region st in
-      let k_new = k *. p_new /. p_old in
-      let spec = region_spectra m ng st.phi in
-      let change = spectra_change spec spec_old in
-      let dk = Float.abs (k_new -. k) in
-      let iteration = outer in
-      [%log.t.info
-        log
-          "core spectrum outer"
-          (iteration : int)
-          (k_new : float)
-          (dk : float)
-          (change : float)
-          (cg_its : int)];
-      k <- k_new;
-      p_old <- p_new;
-      spec_old <- spec;
-      outer <- outer + 1;
-      if dk < tol && change < 10.0 *. tol then fine_done <- true
-    done;
-    let all, ax, rad = currents m pr ~node_region st in
-    Ok
-      { k_eff = k
-      ; outers = outer
-      ; region_flux = spec_old
-      ; region_current = all
-      ; region_current_axial = ax
-      ; region_current_radial = rad
-      ; region_volume =
-          Array.map
-            (fun nodes -> Array.fold_left (fun s i -> s +. m.vol.(i)) 0.0 nodes)
-            m.region_nodes
-      ; node_phi = st.phi
-      })
+      if warm_started
+      then
+        for f = 0 to ng - 1 do
+          let b = block f in
+          let ob = old_broad.(b) in
+          let nb_phi = bst.phi.(b) in
+          let dst = st.phi.(f) in
+          for i = 0 to m.n - 1 do
+            if ob.(i) > 0.0
+            then dst.(i) <- dst.(i) *. (nb_phi.(i) /. ob.(i))
+            else (
+              let r = node_region.(i) in
+              let s = bsum.(r).(b) in
+              dst.(i) <- (if s > 0.0 then nb_phi.(i) *. init.(r).(f) /. s else 0.0))
+          done
+        done
+      else
+        for f = 0 to ng - 1 do
+          let b = block f in
+          for i = 0 to m.n - 1 do
+            let r = node_region.(i) in
+            let s = bsum.(r).(b) in
+            st.phi.(f).(i)
+            <- (if s > 0.0 then bst.phi.(b).(i) *. init.(r).(f) /. s else 0.0)
+          done
+        done;
+      (* 3. Fine-group outer iterations until the region spectra stop changing. *)
+      let mutable p_old = production m pr ~node_region st in
+      let mutable spec_old = region_spectra m ng st.phi in
+      let mutable outer = 0 in
+      let mutable fine_done = false in
+      let mutable fine_err =
+        if p_old > 0.0 && Float.is_finite p_old
+        then None
+        else Some E.Zero_fission_production
+      in
+      while Option.is_none fine_err && outer < max_outer && not fine_done do
+        let cg_its = sweep m pr ~node_region ~k st in
+        let p_new = production m pr ~node_region st in
+        if not (p_new > 0.0 && Float.is_finite p_new)
+        then fine_err <- Some E.Zero_fission_production
+        else (
+          let k_new = k *. p_new /. p_old in
+          if not (k_new > 0.0 && Float.is_finite k_new)
+          then fine_err <- Some E.Non_finite_solution
+          else (
+            let spec = region_spectra m ng st.phi in
+            let change = spectra_change spec spec_old in
+            let dk = Float.abs (k_new -. k) in
+            let iteration = outer in
+            [%log.t.info
+              log
+                "core spectrum outer"
+                (iteration : int)
+                (k_new : float)
+                (dk : float)
+                (change : float)
+                (cg_its : int)];
+            k <- k_new;
+            p_old <- p_new;
+            spec_old <- spec;
+            outer <- outer + 1;
+            if dk < tol && change < 10.0 *. tol then fine_done <- true))
+      done;
+      (match fine_err with
+       | Some e -> Error e
+       | None ->
+         let all, ax, rad = currents m pr ~node_region st in
+         Ok
+           { k_eff = k
+           ; outers = outer
+           ; region_flux = spec_old
+           ; region_current = all
+           ; region_current_axial = ax
+           ; region_current_radial = rad
+           ; region_volume =
+               Array.map
+                 (fun nodes -> Array.fold_left (fun s i -> s +. m.vol.(i)) 0.0 nodes)
+                 m.region_nodes
+           ; node_phi = st.phi
+           }))
 ;;

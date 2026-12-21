@@ -456,85 +456,88 @@ pub(crate) fn substitute_ce_xs(
             cell_regions.len()
         ));
     }
-    let mut out = xs.clone();
-    let mut csr_cache: BTreeMap<usize, CsrMatrixF64> = BTreeMap::new();
+    let mut out = MacroXsField::with_capacity(xs.n_states(), nc, ng, xs.delayed_groups);
+    let mut state_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
     for (c, &r) in cell_regions.iter().enumerate() {
-        if regions.is_some_and(|rs| !rs.contains(&r)) {
+        let old_s = xs.state_of_cell(c);
+        let apply = regions.is_none_or(|rs| rs.contains(&r)) && ce.contains_key(&r);
+        let key = (old_s, if apply { r } else { usize::MAX });
+        if let Some(&new_s) = state_map.get(&key) {
+            out.push_cell_state(new_s)
+                .map_err(|e| format!("substitute_ce_xs push_cell_state: {e}"))?;
             continue;
         }
-        let Some(rx) = ce.get(&r) else { continue };
-        let base = c * ng;
-        let group_ok = |g: usize| ce_group_ok(rx, g);
-        if classes.fission {
-            for g in 0..ng {
-                if !group_ok(g) {
-                    continue;
+        let mut st = xs.extract_state(old_s);
+        if apply && let Some(rx) = ce.get(&r) {
+            let group_ok = |g: usize| ce_group_ok(rx, g);
+            if classes.fission {
+                for g in 0..ng {
+                    if !group_ok(g) {
+                        continue;
+                    }
+                    let old = st.nu_sig_f[g];
+                    let new = rx.nu_sig_f[g];
+                    let (kp, kd) = if old > 0.0 {
+                        let ratio = new / old;
+                        (
+                            st.kappa_prompt_sig_f[g] * ratio,
+                            st.kappa_decay_sig_f[g] * ratio,
+                        )
+                    } else {
+                        (KAPPA_FALLBACK_J * rx.sig_f[g], 0.0)
+                    };
+                    st.nu_sig_f[g] = new;
+                    st.kappa_prompt_sig_f[g] = kp;
+                    st.kappa_decay_sig_f[g] = kd;
                 }
-                let old = xs.nu_sig_f[base + g];
-                let new = rx.nu_sig_f[g];
-                let (kp, kd) = if old > 0.0 {
-                    let ratio = new / old;
-                    (
-                        xs.kappa_prompt_sig_f[base + g] * ratio,
-                        xs.kappa_decay_sig_f[base + g] * ratio,
-                    )
-                } else {
-                    (KAPPA_FALLBACK_J * rx.sig_f[g], 0.0)
-                };
-                out.nu_sig_f[base + g] = new;
-                out.kappa_prompt_sig_f[base + g] = kp;
-                out.kappa_decay_sig_f[base + g] = kd;
-            }
-            if rx.chi.iter().any(|&v| v > 0.0) {
-                out.chi[base..base + ng].copy_from_slice(&rx.chi);
-            }
-        }
-        if classes.total {
-            for g in 0..ng {
-                if !group_ok(g) {
-                    continue;
+                if rx.chi.iter().any(|&v| v > 0.0) {
+                    st.chi.copy_from_slice(&rx.chi);
                 }
-                out.sig_t[base + g] = rx.sig_t[g];
-                out.sig_a[base + g] = rx.sig_a[g];
-                out.inv_vel[base + g] = rx.inv_vel[g];
             }
-        }
-        if classes.scatter {
-            if let std::collections::btree_map::Entry::Vacant(v) = csr_cache.entry(r) {
-                // Start from the bundle's clean P0 matrix and overwrite only well-sampled source
-                // columns so statistically empty thermal tail groups stay well-conditioned.
-                v.insert(merged_scatter_csr(
-                    &xs.sig_s0_cells[c],
+            if classes.total {
+                for g in 0..ng {
+                    if !group_ok(g) {
+                        continue;
+                    }
+                    st.sig_t[g] = rx.sig_t[g];
+                    st.sig_a[g] = rx.sig_a[g];
+                    st.inv_vel[g] = rx.inv_vel[g];
+                }
+            }
+            if classes.scatter {
+                st.sig_s0 = std::sync::Arc::new(merged_scatter_csr(
+                    xs.sig_s0_cell(c),
                     rx,
-                    &out.sig_t[base..base + ng],
-                    &out.sig_a[base..base + ng],
+                    &st.sig_t,
+                    &st.sig_a,
                     ng,
                 )?);
             }
-            if let Some(m) = csr_cache.get(&r) {
-                out.sig_s0_cells[c] = m.clone();
+            if classes.transport {
+                for g in 0..ng {
+                    if !group_ok(g) {
+                        continue;
+                    }
+                    let sig_t = rx.sig_t[g];
+                    if sig_t <= 0.0 {
+                        continue;
+                    }
+                    let min_tr = 0.05 * sig_t;
+                    let pos_or = |v: f64| if v >= min_tr { v } else { sig_t };
+                    let tr = pos_or(sig_t - rx.s1_out[g]);
+                    let t2 = pos_or(sig_t - rx.s2_diag[g]);
+                    let t3 = pos_or(sig_t - rx.s3_diag[g]);
+                    st.sig_tr[g] = tr;
+                    st.sig_t2[g] = t2;
+                    st.d0[g] = 1.0 / (3.0 * tr);
+                    st.d2[g] = 9.0 / (35.0 * t3);
+                }
             }
         }
-        if classes.transport {
-            for g in 0..ng {
-                if !group_ok(g) {
-                    continue;
-                }
-                let st = rx.sig_t[g];
-                if st <= 0.0 {
-                    continue;
-                }
-                let min_tr = 0.05 * st;
-                let pos_or = |v: f64| if v >= min_tr { v } else { st };
-                let tr = pos_or(st - rx.s1_out[g]);
-                let t2 = pos_or(st - rx.s2_diag[g]);
-                let t3 = pos_or(st - rx.s3_diag[g]);
-                out.sig_tr[base + g] = tr;
-                out.sig_t2[base + g] = t2;
-                out.d0[base + g] = 1.0 / (3.0 * tr);
-                out.d2[base + g] = 9.0 / (35.0 * t3);
-            }
-        }
+        let new_s = out
+            .push_state_and_cell(&st)
+            .map_err(|e| format!("substitute_ce_xs push_state: {e}"))?;
+        state_map.insert(key, new_s);
     }
     Ok(out)
 }
@@ -583,7 +586,7 @@ pub(super) fn build_bundle_aniso_scatter(
         if reg_map.contains_key(&r) {
             continue;
         }
-        let s0 = csr_to_dense(&xs_bundle.sig_s0_cells[c], ng);
+        let s0 = csr_to_dense(xs_bundle.sig_s0_cell(c), ng);
         let mut tables = vec![s0];
         for l in 1..=l_max {
             let mut acc = vec![0.0_f64; ng * ng];
@@ -777,32 +780,43 @@ pub(super) fn apply_sig_t1_ce(
     let ng = xs.n_groups;
     let l1_only = mode == SigT1Mode::CurrentL1;
     let scale_s1 = mode == SigT1Mode::CurrentS1;
-    let mut out = xs.clone();
-    for (c, r) in cell_regions.iter().enumerate() {
-        let (Some(rx), Some(t1)) = (ce.get(r), sig_t1.get(r)) else {
+    let mut out =
+        MacroXsField::with_capacity(xs.n_states(), xs.n_cells, ng, xs.delayed_groups);
+    let mut state_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+    for (c, &r) in cell_regions.iter().enumerate() {
+        let old_s = xs.state_of_cell(c);
+        let pair = ce.get(&r).zip(sig_t1.get(&r));
+        let key = (old_s, if pair.is_some() { r } else { usize::MAX });
+        if let Some(&new_s) = state_map.get(&key) {
+            let _ = out.push_cell_state(new_s);
             continue;
-        };
-        for g in 0..ng {
-            let Some(q) = t1.usable(g).filter(|_| ce_group_ok(rx, g)) else {
-                continue;
-            };
-            let st1 = xs.sig_t[c * ng + g] * q;
-            let min_tr = 0.05 * st1;
-            let pos_or = |v: f64| if v >= min_tr { v } else { st1 };
-            let s1 = if scale_s1 {
-                rx.s1_out[g] * q
-            } else {
-                rx.s1_out[g]
-            };
-            let tr = pos_or(st1 - s1);
-            let i = c * ng + g;
-            out.sig_tr[i] = tr;
-            out.d0[i] = 1.0 / (3.0 * tr);
-            if !l1_only {
-                let t3 = pos_or(st1 - rx.s3_diag[g]);
-                out.sig_t2[i] = pos_or(st1 - rx.s2_diag[g]);
-                out.d2[i] = 9.0 / (35.0 * t3);
+        }
+        let mut st = xs.extract_state(old_s);
+        if let Some((rx, t1)) = pair {
+            for g in 0..ng {
+                let Some(q) = t1.usable(g).filter(|_| ce_group_ok(rx, g)) else {
+                    continue;
+                };
+                let st1 = st.sig_t[g] * q;
+                let min_tr = 0.05 * st1;
+                let pos_or = |v: f64| if v >= min_tr { v } else { st1 };
+                let s1 = if scale_s1 {
+                    rx.s1_out[g] * q
+                } else {
+                    rx.s1_out[g]
+                };
+                let tr = pos_or(st1 - s1);
+                st.sig_tr[g] = tr;
+                st.d0[g] = 1.0 / (3.0 * tr);
+                if !l1_only {
+                    let t3 = pos_or(st1 - rx.s3_diag[g]);
+                    st.sig_t2[g] = pos_or(st1 - rx.s2_diag[g]);
+                    st.d2[g] = 9.0 / (35.0 * t3);
+                }
             }
+        }
+        if let Ok(new_s) = out.push_state_and_cell(&st) {
+            state_map.insert(key, new_s);
         }
     }
     out
@@ -909,19 +923,35 @@ pub(super) fn with_consistent_sig_tr(
     sig_t1: Option<(&[usize], &BTreeMap<usize, RegionSigT1>)>,
 ) -> MacroXsField {
     let ng = xs.n_groups;
-    let mut out = xs.clone();
+    let mut out =
+        MacroXsField::with_capacity(xs.n_states(), xs.n_cells, ng, xs.delayed_groups);
+    let mut state_map: BTreeMap<(usize, u32, usize), u32> = BTreeMap::new();
     for (c, &mid) in aniso.cell_mat.iter().enumerate() {
+        let old_s = xs.state_of_cell(c);
+        let r_key = sig_t1
+            .and_then(|(regs, _)| regs.get(c).copied())
+            .unwrap_or(usize::MAX);
+        let key = (old_s, mid, r_key);
+        if let Some(&new_s) = state_map.get(&key) {
+            let _ = out.push_cell_state(new_s);
+            continue;
+        }
+        let mut st = xs.extract_state(old_s);
         let tabs = &aniso.mats[u32_to_usize(mid)];
-        let Some(s1) = tabs.get(1) else { continue };
-        let t1 = sig_t1.and_then(|(regs, m)| regs.get(c).and_then(|r| m.get(r)));
-        for g in 0..ng {
-            let s1_out: f64 = (0..ng).map(|dst| s1[dst * ng + g]).sum();
-            let st1 = xs.sig_t[c * ng + g] * t1.and_then(|t| t.usable(g)).unwrap_or(1.0);
-            let tr = st1 - s1_out;
-            if tr > 0.0 {
-                out.sig_tr[c * ng + g] = tr;
-                out.d0[c * ng + g] = 1.0 / (3.0 * tr);
+        if let Some(s1) = tabs.get(1) {
+            let t1 = sig_t1.and_then(|(regs, m)| regs.get(c).and_then(|r| m.get(r)));
+            for g in 0..ng {
+                let s1_out: f64 = (0..ng).map(|dst| s1[dst * ng + g]).sum();
+                let st1 = st.sig_t[g] * t1.and_then(|t| t.usable(g)).unwrap_or(1.0);
+                let tr = st1 - s1_out;
+                if tr > 0.0 {
+                    st.sig_tr[g] = tr;
+                    st.d0[g] = 1.0 / (3.0 * tr);
+                }
             }
+        }
+        if let Ok(new_s) = out.push_state_and_cell(&st) {
+            state_map.insert(key, new_s);
         }
     }
     out
@@ -1023,7 +1053,7 @@ pub(super) fn build_ce_aniso_scatter(
         if reg_map.contains_key(&r) {
             continue;
         }
-        let s0 = csr_to_dense(&xs_ce.sig_s0_cells[c], ng);
+        let s0 = csr_to_dense(xs_ce.sig_s0_cell(c), ng);
         let mut tables = vec![s0];
         let mat_id = usize::try_from(bundle_aniso.cell_mat[c]).unwrap_or(0);
         for (l, b_mat) in bundle_aniso.mats[mat_id]
@@ -1095,7 +1125,7 @@ pub(super) fn build_ce_aniso_scatter(
         {
             for g in 0..ng {
                 if let Some(q) = t1.usable(g).filter(|_| ce_group_ok(rx, g)) {
-                    p1[g * ng + g] += xs_ce.sig_t[c * ng + g] * (1.0 - q);
+                    p1[g * ng + g] += xs_ce.sig_t(c, g) * (1.0 - q);
                 }
             }
         }

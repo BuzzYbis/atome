@@ -174,68 +174,38 @@ fn build_2g_macro_xs(
     let nc = cell_mats.len();
     let ng = 2_usize;
     let idel = 2_usize;
-    let mut sig_t = vec![0.0; nc * ng];
-    let mut sig_tr = vec![0.0; nc * ng];
-    let mut sig_t2 = vec![0.0; nc * ng];
-    let mut d0 = vec![0.0; nc * ng];
-    let mut d2 = vec![0.0; nc * ng];
-    let mut sig_a = vec![0.0; nc * ng];
-    let mut nu_sig_f = vec![0.0; nc * ng];
-    let mut kappa_prompt_sig_f = vec![0.0; nc * ng];
-    let kappa_decay_sig_f = vec![0.0; nc * ng];
-    let mut chi = vec![0.0; nc * ng];
-    let mut chi_p = vec![0.0; nc * ng];
-    let mut chi_d = Vec::with_capacity(nc * idel * ng);
-    let mut beta_i = Vec::with_capacity(nc * idel);
-    let mut inv_vel = vec![0.0; nc * ng];
-    let mut csrs = Vec::with_capacity(mats.len());
+    let n_mats = mats.len();
+    let mut a = atome_data::MacroXsArrays::with_capacity(n_mats, ng, idel);
     for m in mats {
-        csrs.push(dense_to_csr(ng, &m.s0)?);
-    }
-    let mut sig_s0_cells = Vec::with_capacity(nc);
-    for (cell, &mat_id) in cell_mats.iter().enumerate() {
-        let m = mats
-            .get(mat_id)
-            .ok_or_else(|| format!("invalid mat_id {mat_id}"))?;
         for g in 0..ng {
-            let idx = cell * ng + g;
             let s_col_sum = m.s0[g] + m.s0[ng + g];
-            sig_t[idx] = m.sig_t[g];
-            sig_tr[idx] = m.sig_t[g];
-            sig_t2[idx] = m.sig_t2[g];
-            d0[idx] = m.d0[g];
-            d2[idx] = m.d2[g];
-            sig_a[idx] = (m.sig_t[g] - s_col_sum).max(0.0);
-            nu_sig_f[idx] = m.nu_sig_f[g];
-            kappa_prompt_sig_f[idx] = 2.0e-12 * m.nu_sig_f[g];
-            chi[idx] = m.chi[g];
-            chi_p[idx] = m.chi[g];
-            inv_vel[idx] = if g == 0 { 5.0e-9 } else { 5.0e-8 };
+            a.sig_t.push(m.sig_t[g]);
+            a.sig_tr.push(m.sig_t[g]);
+            a.sig_t2.push(m.sig_t2[g]);
+            a.d0.push(m.d0[g]);
+            a.d2.push(m.d2[g]);
+            a.sig_a.push((m.sig_t[g] - s_col_sum).max(0.0));
+            a.nu_sig_f.push(m.nu_sig_f[g]);
+            a.kappa_prompt_sig_f.push(2.0e-12 * m.nu_sig_f[g]);
+            a.kappa_decay_sig_f.push(0.0);
+            a.chi.push(m.chi[g]);
+            a.chi_p.push(m.chi[g]);
+            a.inv_vel.push(if g == 0 { 5.0e-9 } else { 5.0e-8 });
         }
-        beta_i.extend_from_slice(&[0.0012, 0.0024]);
-        chi_d.extend_from_slice(&[0.7, 0.3, 0.85, 0.15]);
-        sig_s0_cells.push(csrs[mat_id].clone());
+        a.beta_i.extend_from_slice(&[0.0012, 0.0024]);
+        a.chi_d.extend_from_slice(&[0.7, 0.3, 0.85, 0.15]);
+        a.sig_s0.push(std::sync::Arc::new(dense_to_csr(ng, &m.s0)?));
     }
-    Ok(MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: idel,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    })
+    let mut cell_to_state = Vec::with_capacity(nc);
+    for &mat_id in cell_mats {
+        if mat_id >= n_mats {
+            return Err(format!("invalid mat_id {mat_id}"));
+        }
+        cell_to_state
+            .push(usize_to_u32(mat_id).map_err(|e| format!("mat_id overflow: {e:?}"))?);
+    }
+    MacroXsField::from_state_arrays(cell_to_state, ng, idel, a)
+        .map_err(|e| format!("build_2g_macro_xs: {e}"))
 }
 
 /// Builds a 7-hex heterogeneous axial-blanket/active-core/absorber `HexZMesh` and 2-group `XS`.
@@ -245,15 +215,8 @@ fn build_7hex_heterogeneous_core(
     sub: HexSubdivision,
 ) -> Result<(HexZMesh, MacroXsField), String> {
     let coords = hex_ring_coords(1);
-    let base = Hex2dMesh::new(
-        &coords,
-        &[0; 7],
-        18.0,
-        sub,
-        None,
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
-    )
-    .map_err(|e| format!("7hex base: {e:?}"))?;
+    let base = Hex2dMesh::new(&coords, &[0; 7], 18.0, sub, None, BoundaryCond::Vacuum)
+        .map_err(|e| format!("7hex base: {e:?}"))?;
 
     let mut z_edges = vec![0.0_f64];
     let mut is_active_layer = Vec::new();
@@ -300,7 +263,7 @@ fn build_7hex_heterogeneous_core(
         base,
         z_edges,
         Some(regions_3d.clone()),
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("7hex HexZMesh: {e:?}"))?;
 
@@ -812,67 +775,40 @@ pub(crate) fn pack_ecco33_from_table(
     table: &[Ecco33RegionData],
     default_idx: usize,
 ) -> MacroXsField {
-    let nc = regions.len();
     let ng = 33_usize;
     let idel = 1_usize;
+    let n_states = table.len();
+    let mut a = atome_data::MacroXsArrays::with_capacity(n_states, ng, idel);
 
-    let mut sig_t = Vec::with_capacity(nc * ng);
-    let mut sig_tr = Vec::with_capacity(nc * ng);
-    let mut sig_t2 = Vec::with_capacity(nc * ng);
-    let mut d0 = Vec::with_capacity(nc * ng);
-    let mut d2 = Vec::with_capacity(nc * ng);
-    let mut sig_a = Vec::with_capacity(nc * ng);
-    let mut nu_sig_f = Vec::with_capacity(nc * ng);
-    let mut kappa_prompt_sig_f = Vec::with_capacity(nc * ng);
-    let mut kappa_decay_sig_f = Vec::with_capacity(nc * ng);
-    let mut chi = Vec::with_capacity(nc * ng);
-    let mut chi_p = Vec::with_capacity(nc * ng);
-    let mut chi_d = Vec::with_capacity(nc * ng);
-    let mut beta_i = Vec::with_capacity(nc);
-    let mut inv_vel = Vec::with_capacity(nc * ng);
-    let mut sig_s0_cells = Vec::with_capacity(nc);
-
-    for &reg in regions {
-        let (st, sa, nsf, ch, csr) = table.get(reg).unwrap_or(&table[default_idx]);
-        sig_t.extend_from_slice(st);
-        sig_tr.extend_from_slice(st);
-        sig_t2.extend_from_slice(st);
+    for (st, sa, nsf, ch, csr) in table {
+        a.sig_t.extend_from_slice(st);
+        a.sig_tr.extend_from_slice(st);
+        a.sig_t2.extend_from_slice(st);
         for g in 0..ng {
-            d0.push(1.0 / (3.0 * st[g]));
-            d2.push(9.0 / (35.0 * st[g]));
-            kappa_prompt_sig_f.push(3.2e-11 * nsf[g]);
-            kappa_decay_sig_f.push(2.0e-12 * nsf[g]);
-            inv_vel.push(1.0e-9 * (1.0 + 0.5 * usize_to_f64(g)));
+            a.d0.push(1.0 / (3.0 * st[g]));
+            a.d2.push(9.0 / (35.0 * st[g]));
+            a.kappa_prompt_sig_f.push(3.2e-11 * nsf[g]);
+            a.kappa_decay_sig_f.push(2.0e-12 * nsf[g]);
+            a.inv_vel.push(1.0e-9 * (1.0 + 0.5 * usize_to_f64(g)));
         }
-        sig_a.extend_from_slice(sa);
-        nu_sig_f.extend_from_slice(nsf);
-        chi.extend_from_slice(ch);
-        chi_p.extend_from_slice(ch);
-        chi_d.extend_from_slice(ch);
-        beta_i.push(0.0037);
-        sig_s0_cells.push(csr.clone());
+        a.sig_a.extend_from_slice(sa);
+        a.nu_sig_f.extend_from_slice(nsf);
+        a.chi.extend_from_slice(ch);
+        a.chi_p.extend_from_slice(ch);
+        a.chi_d.extend_from_slice(ch);
+        a.beta_i.push(0.0037);
+        a.sig_s0.push(std::sync::Arc::new(csr.clone()));
     }
 
-    MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: idel,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    }
+    let cell_to_state: Vec<u32> = regions
+        .iter()
+        .map(|&reg| {
+            let slot = if reg < n_states { reg } else { default_idx };
+            u32::try_from(slot).unwrap_or(0)
+        })
+        .collect();
+    MacroXsField::from_state_arrays(cell_to_state, ng, idel, a)
+        .unwrap_or_else(|_| MacroXsField::with_capacity(0, 0, ng, idel))
 }
 
 /// Builds the 33-group downscatter `P0` `CSR` matrix (`[dst * ng + src]`, banded up to 10 groups)
@@ -1214,7 +1150,7 @@ fn run_m7b_cmfd_bench(
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("2g base: {e:?}"))?;
     if is_sector {
@@ -1225,13 +1161,9 @@ fn run_m7b_cmfd_bench(
     let z_2g: Vec<f64> = (0..=nz_2g)
         .map(|i| 170.0 * usize_to_f64(i) / usize_to_f64(nz_2g))
         .collect();
-    let mesh_2g = HexZMesh::new(
-        base_2g,
-        z_2g,
-        Some(reg_2g.clone()),
-        BoundaryCond::Albedo(vec![0.0; 2]),
-    )
-    .map_err(|e| format!("2g hexz: {e:?}"))?;
+    let mesh_2g =
+        HexZMesh::new(base_2g, z_2g, Some(reg_2g.clone()), BoundaryCond::Vacuum)
+            .map_err(|e| format!("2g hexz: {e:?}"))?;
     let xs_2g = build_2g_cmfd_xs(&reg_2g)?;
 
     // Case 2: 33-group ECCO-33 3D Hex-Z
@@ -1247,19 +1179,15 @@ fn run_m7b_cmfd_bench(
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("33g base: {e:?}"))?;
     let z_33: Vec<f64> = (0..=nz_33)
         .map(|i| 160.0 * usize_to_f64(i) / usize_to_f64(nz_33))
         .collect();
-    let mesh_33 = HexZMesh::new(
-        base_33,
-        z_33,
-        Some(reg_33.clone()),
-        BoundaryCond::Albedo(vec![0.0; 33]),
-    )
-    .map_err(|e| format!("33g hexz: {e:?}"))?;
+    let mesh_33 =
+        HexZMesh::new(base_33, z_33, Some(reg_33.clone()), BoundaryCond::Vacuum)
+            .map_err(|e| format!("33g hexz: {e:?}"))?;
     let xs_33 = build_ecco33_xs(&reg_33)?;
 
     let mut rows = eval_cmfd_case("2G-HexZ", &mesh_2g, &xs_2g, 1, &tol, backend)?;
@@ -1548,7 +1476,7 @@ fn write_cmfd_speedup_svg(path: &Path, rows: &[CmfdBenchRow]) -> Result<(), Stri
 fn pack_iso_spx_xs(
     bundle: &NuclearDataBundle,
     lut: SpxRegionIndices,
-    mesh: &HexZMesh,
+    _mesh: &HexZMesh,
     cell_regions: &[usize],
     t_eff: f64,
     t_na: f64,
@@ -1605,48 +1533,15 @@ fn pack_iso_spx_xs(
         reg_xs.push(r?);
     }
 
-    let nc = mesh.num_cells();
-    let mut out = MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: idel,
-        sig_t: Vec::with_capacity(nc * ng),
-        sig_tr: Vec::with_capacity(nc * ng),
-        sig_t2: Vec::with_capacity(nc * ng),
-        d0: Vec::with_capacity(nc * ng),
-        d2: Vec::with_capacity(nc * ng),
-        sig_a: Vec::with_capacity(nc * ng),
-        nu_sig_f: Vec::with_capacity(nc * ng),
-        kappa_prompt_sig_f: Vec::with_capacity(nc * ng),
-        kappa_decay_sig_f: Vec::with_capacity(nc * ng),
-        chi: Vec::with_capacity(nc * ng),
-        chi_p: Vec::with_capacity(nc * ng),
-        chi_d: Vec::with_capacity(nc * idel * ng),
-        beta_i: Vec::with_capacity(nc * idel),
-        inv_vel: Vec::with_capacity(nc * ng),
-        sig_s0_cells: Vec::with_capacity(nc),
-    };
-    for &slot in &cell_slot {
-        let src = &reg_xs[slot];
-        out.sig_t.extend_from_slice(&src.sig_t[..ng]);
-        out.sig_tr.extend_from_slice(&src.sig_tr[..ng]);
-        out.sig_t2.extend_from_slice(&src.sig_t2[..ng]);
-        out.d0.extend_from_slice(&src.d0[..ng]);
-        out.d2.extend_from_slice(&src.d2[..ng]);
-        out.sig_a.extend_from_slice(&src.sig_a[..ng]);
-        out.nu_sig_f.extend_from_slice(&src.nu_sig_f[..ng]);
-        out.kappa_prompt_sig_f
-            .extend_from_slice(&src.kappa_prompt_sig_f[..ng]);
-        out.kappa_decay_sig_f
-            .extend_from_slice(&src.kappa_decay_sig_f[..ng]);
-        out.chi.extend_from_slice(&src.chi[..ng]);
-        out.chi_p.extend_from_slice(&src.chi_p[..ng]);
-        out.chi_d.extend_from_slice(&src.chi_d[..idel * ng]);
-        out.beta_i.extend_from_slice(&src.beta_i[..idel]);
-        out.inv_vel.extend_from_slice(&src.inv_vel[..ng]);
-        out.sig_s0_cells.push(src.sig_s0_cells[0].clone());
-    }
-    Ok(out)
+    let _ = (ng, idel);
+    let cell_to_state: Vec<u32> = cell_slot
+        .iter()
+        .map(|&slot| {
+            usize_to_u32(slot).map_err(|e| format!("state slot overflow: {e:?}"))
+        })
+        .collect::<Result<_, _>>()?;
+    MacroXsField::from_one_cell_fields(cell_to_state, &reg_xs)
+        .map_err(|e| format!("build_spx_bundle_macro_xs: {e}"))
 }
 
 /// Integrates `FVM` prompt + decay fission power `[W]` per hexagonal assembly normalized to `p_th_w`.
@@ -3184,17 +3079,12 @@ mod tests {
             21.0,
             HexSubdivision::Hex1,
             None,
-            BoundaryCond::Albedo(vec![0.0; 33]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         let z: Vec<f64> = (0..=6).map(|i| 160.0 * usize_to_f64(i) / 6.0).collect();
-        let small = HexZMesh::new(
-            base,
-            z,
-            Some(reg.clone()),
-            BoundaryCond::Albedo(vec![0.0; 33]),
-        )
-        .unwrap();
+        let small =
+            HexZMesh::new(base, z, Some(reg.clone()), BoundaryCond::Vacuum).unwrap();
         let xs_small = build_ecco33_xs(&reg).unwrap();
         nem33g_report(
             "ECCO-33-HexZ (61 hex x 6L)",

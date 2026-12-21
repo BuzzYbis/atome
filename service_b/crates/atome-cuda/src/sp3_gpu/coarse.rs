@@ -65,9 +65,9 @@ impl PersistentCoarseMode {
 
 // - functions section                                                                - //
 
-/// Formats a CUDA driver or launch failure as [`CudaError::InvalidInput`].
+/// Formats a CUDA driver or launch failure as [`CudaError::Device`].
 fn dev_err(what: &str, e: impl std::fmt::Debug) -> CudaError {
-    CudaError::InvalidInput(format!("device coarse solver {what}: {e:?}"))
+    CudaError::Device(format!("device coarse solver {what}: {e:?}"))
 }
 
 /// Converts CSR index slices from `u32` to the CUDA kernels' signed `int` representation.
@@ -588,23 +588,9 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         let max_iter_i = i32_count(max_iter).ok_or_else(|| {
             atome_neutronics::NeutronicsError::InvalidInput("max_iter exceeds i32".into())
         })?;
-        let [bs, x0s, phit, rs, r0s, ps, ys, vs, ss, zs, ts] = b
-            .slots
-            .get_disjoint_mut([
-                b_slot.index(),
-                x0_slot.index(),
-                PhiT.index(),
-                R.index(),
-                R0.index(),
-                P.index(),
-                Y.index(),
-                V.index(),
-                S.index(),
-                Z.index(),
-                T.index(),
-            ])
-            .map_err(Self::alias)?;
-        CheckedLaunch::new(
+        // Read-only inputs `b_slot` and `x0_slot` may alias each other; both must stay disjoint
+        // from the 9 mutable scratch/output slots.
+        let launch = CheckedLaunch::new(
             self.stream,
             &self.lib.coarse_bicgstab_1block_f64,
             "coarse_bicgstab_1block_f64",
@@ -618,20 +604,70 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
         .src_i32(&b.indices, nnz)
         .src_f64(&b.values, nnz)
         .src_f64(&b.diag, n)
-        .src_f64(&b.diag_f, n)
-        .src_f64(bs, n)
-        .src_f64(x0s, n)
-        .dst_f64(phit, n)
-        .dst_f64(rs, n)
-        .dst_f64(r0s, n)
-        .dst_f64(ps, n)
-        .dst_f64(ys, n)
-        .dst_f64(vs, n)
-        .dst_f64(ss, n)
-        .dst_f64(zs, n)
-        .dst_f64(ts, n)
-        .dst_i32(&mut b.status, 2)
-        .launch(1, BLOCK)?;
+        .src_f64(&b.diag_f, n);
+        if b_slot == x0_slot {
+            let [bx, phit, rs, r0s, ps, ys, vs, ss, zs, ts] = b
+                .slots
+                .get_disjoint_mut([
+                    b_slot.index(),
+                    PhiT.index(),
+                    R.index(),
+                    R0.index(),
+                    P.index(),
+                    Y.index(),
+                    V.index(),
+                    S.index(),
+                    Z.index(),
+                    T.index(),
+                ])
+                .map_err(Self::alias)?;
+            let bx: &CudaSlice<f64> = bx;
+            launch
+                .src_f64(bx, n)
+                .src_f64(bx, n)
+                .dst_f64(phit, n)
+                .dst_f64(rs, n)
+                .dst_f64(r0s, n)
+                .dst_f64(ps, n)
+                .dst_f64(ys, n)
+                .dst_f64(vs, n)
+                .dst_f64(ss, n)
+                .dst_f64(zs, n)
+                .dst_f64(ts, n)
+                .dst_i32(&mut b.status, 2)
+                .launch(1, BLOCK)?;
+        } else {
+            let [bs, x0s, phit, rs, r0s, ps, ys, vs, ss, zs, ts] = b
+                .slots
+                .get_disjoint_mut([
+                    b_slot.index(),
+                    x0_slot.index(),
+                    PhiT.index(),
+                    R.index(),
+                    R0.index(),
+                    P.index(),
+                    Y.index(),
+                    V.index(),
+                    S.index(),
+                    Z.index(),
+                    T.index(),
+                ])
+                .map_err(Self::alias)?;
+            launch
+                .src_f64(bs, n)
+                .src_f64(x0s, n)
+                .dst_f64(phit, n)
+                .dst_f64(rs, n)
+                .dst_f64(r0s, n)
+                .dst_f64(ps, n)
+                .dst_f64(ys, n)
+                .dst_f64(vs, n)
+                .dst_f64(ss, n)
+                .dst_f64(zs, n)
+                .dst_f64(ts, n)
+                .dst_i32(&mut b.status, 2)
+                .launch(1, BLOCK)?;
+        }
         // Kernel writes `[converged_flag, iter_count]` into `b.status`.
         let mut h_status = [0_i32; 2];
         self.stream

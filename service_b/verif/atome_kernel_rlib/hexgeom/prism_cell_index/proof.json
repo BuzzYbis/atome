@@ -11,7 +11,7 @@
         "prover": "alt-ergo",
         "time": 0.015
       },
-      "vc_prism_cell_index": { "prover": "alt-ergo", "time": 0.054 }
+      "vc_prism_cell_index": { "prover": "cvc5", "time": 0.084 }
     }
   }
 }

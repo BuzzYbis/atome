@@ -30,9 +30,9 @@ ATOME_BIN=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --bundle) BUNDLE_DIR="$2"; shift 2 ;;
-    --out) OUT_TAR="$2"; shift 2 ;;
-    --atome-bin) ATOME_BIN="$2"; shift 2 ;;
+    --bundle) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BUNDLE_DIR="$2"; shift 2 ;;
+    --out) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OUT_TAR="$2"; shift 2 ;;
+    --atome-bin) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; ATOME_BIN="$2"; shift 2 ;;
     *) echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -51,14 +51,17 @@ fi
 [[ "${OUT_TAR}" == /* ]] || OUT_TAR="${PWD}/${OUT_TAR}"
 
 if [[ -z "${ATOME_BIN}" ]]; then
-  if [[ -n "${CARGO_TARGET_DIR:-}" && -x "${CARGO_TARGET_DIR}/release/atome-cli" ]]; then
-    ATOME_BIN="${CARGO_TARGET_DIR}/release/atome-cli"
-  elif [[ -x "${ROOT_DIR}/service_b/target/release/atome-cli" ]]; then
-    ATOME_BIN="${ROOT_DIR}/service_b/target/release/atome-cli"
+  TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/service_b/target}"
+  if [[ -x "${TARGET_DIR}/release/atome-cli" ]]; then
+    ATOME_BIN="${TARGET_DIR}/release/atome-cli"
   else
     echo "[pack-vps] building release atome-cli..."
-    (cd "${ROOT_DIR}/service_b" && RUSTFLAGS="-C target-cpu=native ${RUSTFLAGS:-}" cargo build --release -p atome-cli --locked)
-    ATOME_BIN="${ROOT_DIR}/service_b/target/release/atome-cli"
+    CLI_FEATURES=()
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      CLI_FEATURES=(--no-default-features)
+    fi
+    (cd "${ROOT_DIR}/service_b" && RUSTFLAGS="-C target-cpu=native ${RUSTFLAGS:-}" cargo build --release -p atome-cli ${CLI_FEATURES[@]+"${CLI_FEATURES[@]}"} --locked)
+    ATOME_BIN="${TARGET_DIR}/release/atome-cli"
   fi
 fi
 
@@ -93,6 +96,9 @@ emit_state "cmp_dop2500" "cmp"     "hom" 2500 720 0 none
 emit_state "cmp_het"     "cmp"     "het" 900 720 0 none
 emit_state "cmp_het_ari" "cmp"     "het" 900 720 1 none
 
+mkdir -p "${PACK_DIR}/lib"
+cp "${SCRIPT_DIR}/lib/common.sh" "${PACK_DIR}/lib/common.sh"
+cp "${SCRIPT_DIR}/lib/openmc.sh" "${PACK_DIR}/lib/openmc.sh"
 cp "${SCRIPT_DIR}/vps_openmc_bench.sh" "${PACK_DIR}/vps_openmc_bench.sh"
 cp "${SCRIPT_DIR}/vps_openmc_run.sh" "${PACK_DIR}/vps_openmc_run.sh"
 chmod +x "${PACK_DIR}/vps_openmc_bench.sh" "${PACK_DIR}/vps_openmc_run.sh"
@@ -131,7 +137,7 @@ Contents:
 EOF
 
 mkdir -p "$(dirname "${OUT_TAR}")"
-tar -czf "${OUT_TAR}" -C "${STAGE_ROOT}" atome_vps_openmc_pack
+COPYFILE_DISABLE=1 tar -czf "${OUT_TAR}" -C "${STAGE_ROOT}" atome_vps_openmc_pack
 
 SZ="$(du -h "${OUT_TAR}" | awk '{print $1}')"
 SHA="$(shasum -a 256 "${OUT_TAR}" 2>/dev/null || sha256sum "${OUT_TAR}")"

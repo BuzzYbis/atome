@@ -25,6 +25,9 @@
 use creusot_std::logic::real::Real;
 use creusot_std::prelude::*;
 
+#[cfg(not(creusot))]
+use crate::units::SolverErr;
+
 // - functions section                                                                - //
 
 /// Net current of the face term `(tau - d_hat) phi_i - (tau + d_hat) phi_j`.
@@ -69,9 +72,10 @@ pub fn standard_coupling_nonnegative(tau: Real, d_hat: Real) {}
 ///
 /// `j` is the net current from the owner `i` to the neighbour `j` reproduced by both pairs; callers
 /// guarantee `phi_i, phi_j > 0` (the CMFD assembly floor-guards smaller fluxes separately). For
-/// finite inputs both returned coefficients `tau_eff - d_hat_eff` and `tau_eff + d_hat_eff` are
-/// non-negative in floating point as well (Kani `check_consistent_face_coupling_signs`; the real
-/// arithmetic is the Creusot lemma `upwind_coupling_consistent`).
+/// all `f64` inputs (including `NaN`, `Inf`, zero/negative fluxes, or division overflow), both
+/// returned coefficients `tau_eff - d_hat_eff` and `tau_eff + d_hat_eff` remain finite and
+/// non-negative (Kani `check_consistent_face_coupling_signs`; the real arithmetic is the Creusot
+/// lemma `upwind_coupling_consistent`).
 #[cfg(not(creusot))]
 #[must_use]
 pub fn consistent_face_coupling_f64(
@@ -81,16 +85,83 @@ pub fn consistent_face_coupling_f64(
     phi_i: f64,
     phi_j: f64,
 ) -> (f64, f64) {
+    if !tau.is_finite() || tau < 0.0 || !d_hat.is_finite() {
+        let safe_tau = if tau.is_finite() && tau > 0.0 {
+            tau
+        } else {
+            0.0
+        };
+        return (safe_tau, 0.0);
+    }
     if d_hat.abs() <= tau {
         return (tau, d_hat);
     }
+    if !j.is_finite()
+        || !phi_i.is_finite()
+        || !phi_j.is_finite()
+        || phi_i <= 0.0
+        || phi_j <= 0.0
+    {
+        return (tau, 0.0);
+    }
     if j >= 0.0 {
         let t = 0.5 * (j / phi_i);
-        (t, -t)
+        if t.is_finite() && (t + t).is_finite() {
+            (t, -t)
+        } else {
+            (tau, 0.0)
+        }
     } else {
         let t = 0.5 * (-j / phi_j);
-        (t, t)
+        if t.is_finite() && (t + t).is_finite() {
+            (t, t)
+        } else {
+            (tau, 0.0)
+        }
     }
+}
+
+/// Checked variant of [`consistent_face_coupling_f64`] that rejects non-finite, negative `tau`,
+/// non-positive fluxes, or overflowing upwind quotients with [`SolverErr`].
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] on non-finite or out-of-domain inputs, or
+/// [`SolverErr::NonConverged`] if the upwind quotient overflows `f64`.
+#[cfg(not(creusot))]
+pub fn consistent_face_coupling_checked_f64(
+    tau: f64,
+    d_hat: f64,
+    j: f64,
+    phi_i: f64,
+    phi_j: f64,
+) -> Result<(f64, f64), SolverErr> {
+    if !tau.is_finite()
+        || tau < 0.0
+        || !d_hat.is_finite()
+        || !j.is_finite()
+        || !phi_i.is_finite()
+        || phi_i <= 0.0
+        || !phi_j.is_finite()
+        || phi_j <= 0.0
+    {
+        return Err(SolverErr::InvalidInput(
+            "invalid consistent_face_coupling inputs".to_string(),
+        ));
+    }
+    if d_hat.abs() <= tau {
+        return Ok((tau, d_hat));
+    }
+    let t = if j >= 0.0 {
+        0.5 * (j / phi_i)
+    } else {
+        0.5 * (-j / phi_j)
+    };
+    if !t.is_finite() || !(t + t).is_finite() {
+        return Err(SolverErr::NonConverged(
+            "upwind face coupling overflowed IEEE-754 f64".to_string(),
+        ));
+    }
+    Ok(if j >= 0.0 { (t, -t) } else { (t, t) })
 }
 
 // ------------------------------------------------------------------------------------ //
@@ -142,8 +213,9 @@ mod tests {
 mod kani_proofs {
     use super::consistent_face_coupling_f64;
 
-    /// For finite inputs with positive fluxes and bounded magnitudes, both face coefficients of the
-    /// returned pair are non-negative, and the standard pair is returned unchanged inside the band.
+    /// For arbitrary `f64` inputs (including `NaN`, `Inf`, zero/negative fluxes, and overflow),
+    /// both returned face coefficients `t - d` and `t + d` are finite and non-negative, and the
+    /// standard pair is returned unchanged inside the valid band.
     #[kani::proof]
     fn check_consistent_face_coupling_signs() {
         let tau: f64 = kani::any();
@@ -151,15 +223,11 @@ mod kani_proofs {
         let j: f64 = kani::any();
         let phi_i: f64 = kani::any();
         let phi_j: f64 = kani::any();
-        kani::assume(tau.is_finite() && tau >= 0.0 && tau <= 1.0e6);
-        kani::assume(d_hat.is_finite() && d_hat.abs() <= 1.0e6);
-        kani::assume(j.is_finite() && j.abs() <= 1.0e6);
-        kani::assume(phi_i.is_finite() && phi_i >= 1.0e-6 && phi_i <= 1.0e6);
-        kani::assume(phi_j.is_finite() && phi_j >= 1.0e-6 && phi_j <= 1.0e6);
         let (t, d) = consistent_face_coupling_f64(tau, d_hat, j, phi_i, phi_j);
+        assert!(t.is_finite() && d.is_finite());
         assert!(t - d >= 0.0);
         assert!(t + d >= 0.0);
-        if d_hat.abs() <= tau {
+        if tau.is_finite() && tau >= 0.0 && d_hat.is_finite() && d_hat.abs() <= tau {
             assert!(t.to_bits() == tau.to_bits() && d.to_bits() == d_hat.to_bits());
         }
     }

@@ -57,7 +57,7 @@ fn build_hexz_sp3_matrix(
         .iter()
         .map(|c| usize::from(!(c.q == 0 && c.r == 0)))
         .collect();
-    let bc = BoundaryCond::Albedo(vec![0.0, 0.0]);
+    let bc = BoundaryCond::Vacuum;
     let base_2d = Hex2dMesh::new(
         &coords,
         &hex_regs,
@@ -306,7 +306,7 @@ fn bench_bondarenko(
         let cx = provider
             .evaluate_cell_macro_xs(0, &zais, black_box(&dens), black_box(&temps), None)
             .map_err(|e| format!("bondarenko eval: {e:?}"))?;
-        let _ = black_box(cx.sig_t[0]);
+        let _ = black_box(cx.sig_t(0, 0));
         Ok(())
     })?;
     let total_ms = u64_to_f64(total_ns) * 1.0e-6;

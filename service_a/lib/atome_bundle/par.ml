@@ -43,22 +43,40 @@ let map_with_main
   in
   (* Calling domain runs [main ()] concurrently with [n_spawn] workers, then helps drain
      remaining array slots before joining. Each worker accumulates [(idx, result)] locally
-     so results are written only after join without shared-array false sharing. *)
+     so results are written only after join without shared-array false sharing. If
+     spawning fails mid-way or [main ()] raises, remaining slots are cancelled and all
+     spawned workers are joined before re-raising. *)
   let spawned =
-    List.init n_spawn (fun _ -> (Domain.Safe.spawn [@alert "-do_not_spawn_domains"]) run)
+    let rec spawn_loop k acc =
+      if k <= 0
+      then acc
+      else (
+        match (Domain.Safe.spawn [@alert "-do_not_spawn_domains"]) run with
+        | d -> spawn_loop (k - 1) (d :: acc)
+        | exception e ->
+          Atomic.set next n;
+          List.iter (fun d -> ignore (Domain.join d)) acc;
+          raise e)
+    in
+    spawn_loop n_spawn []
   in
   let main_res =
     match main () with
     | v -> Ok v
-    | exception e -> Error e
+    | exception e ->
+      Atomic.set next n;
+      Error e
   in
-  let results = Array.make n (Error (Failure "Par.map_with_main: unclaimed item")) in
-  let place = List.iter (fun (i, r) -> results.(i) <- r) in
-  place (run ());
-  List.iter (fun d -> place (Domain.join d)) spawned;
   match main_res with
-  | Error e -> raise e
-  | Ok c -> results, c
+  | Error e ->
+    List.iter (fun d -> ignore (Domain.join d)) spawned;
+    raise e
+  | Ok c ->
+    let results = Array.make n (Error (Failure "Par.map_with_main: unclaimed item")) in
+    let place = List.iter (fun (i, r) -> results.(i) <- r) in
+    place (run ());
+    List.iter (fun d -> place (Domain.join d)) spawned;
+    results, c
 ;;
 
 let map

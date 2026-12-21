@@ -124,8 +124,8 @@ FNR == 1 {
         }
         code = substr(code, 1, s_idx - 1) substr(rest, e_idx + 2)
     }
-    sub(/\/\/.*$/, "", code)
     gsub(/"(\\.|[^"\\])*"/, "\"\"", code)
+    sub(/\/\/.*$/, "", code)
 
     if (code ~ /(^|[^[:alnum:]_])unsafe[[:space:]]*(\{|fn([^[:alnum:]_]|$)|impl([^[:alnum:]_]|$)|trait([^[:alnum:]_]|$))/) {
         if (!in_unsafe) {
@@ -148,9 +148,9 @@ file_list=()
 file_list+=("service_b/Cargo.toml")
 while IFS= read -r f; do
     file_list+=("$f")
-done < <(find service_b/crates -maxdepth 2 -name 'Cargo.toml' | sort)
+done < <(find service_b/crates -name target -prune -o -maxdepth 2 -name 'Cargo.toml' -print | sort)
 while IFS= read -r f; do
     file_list+=("$f")
-done < <(find service_b/crates -path '*/src/*.rs' | sort)
+done < <(find service_b/crates -name target -prune -o \( -path '*/src/*.rs' -o -path '*/tests/*.rs' -o -name 'build.rs' \) -print | sort)
 
 awk "$awk_prog" "${file_list[@]}"

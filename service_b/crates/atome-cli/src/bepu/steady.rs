@@ -383,21 +383,20 @@ pub(crate) fn perturbed_bundle(
     let rows = RxRows::of(base);
     let mut nuclides = base.nuclides().to_vec();
     apply_edits_to_nuclides(&mut nuclides, &rows, g, edits);
-    let out = base
-        .with_nuclides(nuclides)
-        .map_err(|e| format!("perturbed bundle: {e:?}"))?;
-    if !base.has_region_nuclides() {
-        return Ok(out);
-    }
-    let n_reg = base.manifest().region_ids.len();
-    let mut by_reg = Vec::with_capacity(n_reg);
-    for r_idx in 0..n_reg {
-        let mut reg_nucs = base.nuclides_for_region(r_idx).to_vec();
-        apply_edits_to_nuclides(&mut reg_nucs, &rows, g, edits);
-        by_reg.push(Some(reg_nucs));
-    }
-    out.with_region_nuclides(by_reg)
-        .map_err(|e| format!("perturbed bundle region_nuclides: {e:?}"))
+    let region_nuclides = if base.has_region_nuclides() {
+        let n_reg = base.manifest().region_ids.len();
+        let mut by_reg = Vec::with_capacity(n_reg);
+        for r_idx in 0..n_reg {
+            let mut reg_nucs = base.nuclides_for_region(r_idx).to_vec();
+            apply_edits_to_nuclides(&mut reg_nucs, &rows, g, edits);
+            by_reg.push(Some(reg_nucs));
+        }
+        Some(by_reg)
+    } else {
+        None
+    };
+    base.with_nuclides_and_regions(nuclides, region_nuclides)
+        .map_err(|e| format!("perturbed bundle: {e:?}"))
 }
 
 // - enumerations section                                                             - //
@@ -1074,20 +1073,24 @@ mod tests {
         let reactions = vec![2, 4, 18];
         let n = reactions.len() * g;
         let mut cov = vec![0.0_f64; n * n];
+        let mut factor = vec![0.0_f64; n * n];
         for i in 0..n {
             cov[i * n + i] = 0.01;
+            factor[i * n + i] = 0.1;
         }
-        // Fission groups fully correlated.
+        // Fission groups fully correlated: L[f1, f0] = 0.1, L[f1, f1] = 0.0 gives L L^T = cov.
         let (f0, f1) = (2 * g, 2 * g + 1);
         cov[f0 * n + f1] = 0.01;
         cov[f1 * n + f0] = 0.01;
+        factor[f1 * n + f0] = 0.1;
+        factor[f1 * n + f1] = 0.0;
         let bundle = base
             .with_covariances(vec![NuclideCovariance {
                 zai: 942_390,
                 reactions,
                 n_groups: g,
                 rel_cov: cov,
-                factor: vec![0.0; n * n],
+                factor,
                 clip_frobenius_rel: 0.0,
             }])
             .unwrap();

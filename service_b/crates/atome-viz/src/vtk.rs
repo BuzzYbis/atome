@@ -20,33 +20,41 @@ use crate::{VizError, cast};
 
 /// Output lines formatted per parallel task when writing large ASCII data arrays.
 const VTU_LINES_PER_TASK: usize = 2_048;
+/// Maximum parallel tasks buffered in memory per streaming write wave (bounds peak RAM).
+const VTU_TASKS_PER_WAVE: usize = 8;
 
 // - functions section                                                                - //
 
-/// Writes `items` as ASCII lines of `per_line` items each, formatted by `fmt_line` in parallel
-/// tasks of whole lines and written in order, so the bytes match a sequential loop exactly.
-/// (Large meshes spend most of the export formatting `{:.12e}` floats.)
+/// Writes `items` as ASCII lines of `per_line` items each, formatted by `fmt_line` in bounded
+/// parallel waves of whole lines and flushed in order, so bytes match a sequential loop exactly
+/// without buffering the entire dataset in memory.
 fn write_lines_par<T: Sync, W: Write>(
     w: &mut W,
     items: &[T],
     per_line: usize,
+    bytes_per_item: usize,
     fmt_line: impl Fn(&mut String, &[T]) + Sync,
 ) -> std::io::Result<()> {
     let per_line = per_line.max(1);
-    // Align chunk boundaries to whole lines and collect in index order so parallel formatting
-    // produces the exact same byte stream as sequential writes.
-    let bufs: Vec<String> = items
-        .par_chunks(per_line * VTU_LINES_PER_TASK)
-        .map(|task| {
-            let mut buf = String::with_capacity(task.len() * 24);
-            for line in task.chunks(per_line) {
-                fmt_line(&mut buf, line);
-            }
-            buf
-        })
-        .collect();
-    for buf in &bufs {
-        w.write_all(buf.as_bytes())?;
+    let task_items = per_line * VTU_LINES_PER_TASK;
+    let wave_items = task_items * VTU_TASKS_PER_WAVE;
+    for wave in items.chunks(wave_items) {
+        // Align chunk boundaries to whole lines and flush each bounded wave in index order so
+        // parallel formatting produces the exact same byte stream with O(1) peak buffer RAM.
+        let bufs: Vec<String> = wave
+            .par_chunks(task_items)
+            .map(|task| {
+                let mut buf =
+                    String::with_capacity(task.len().saturating_mul(bytes_per_item));
+                for line in task.chunks(per_line) {
+                    fmt_line(&mut buf, line);
+                }
+                buf
+            })
+            .collect();
+        for buf in &bufs {
+            w.write_all(buf.as_bytes())?;
+        }
     }
     Ok(())
 }
@@ -280,7 +288,7 @@ pub fn write_vtu(
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
     let n_points = mesh.points.len();
     let n_cells = mesh.cell_types.len();
 
@@ -300,7 +308,7 @@ pub fn write_vtu(
         w,
         "        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">"
     )?;
-    write_lines_par(&mut w, mesh.points, 1, |buf, line| {
+    write_lines_par(&mut w, mesh.points, 1, 72, |buf, line| {
         for p in line {
             let _ = writeln!(buf, "          {:.12e} {:.12e} {:.12e}", p[0], p[1], p[2]);
         }
@@ -313,7 +321,7 @@ pub fn write_vtu(
         w,
         "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">"
     )?;
-    write_lines_par(&mut w, mesh.connectivity, 16, |buf, line| {
+    write_lines_par(&mut w, mesh.connectivity, 16, 12, |buf, line| {
         buf.push_str("         ");
         for idx in line {
             let _ = write!(buf, " {idx}");
@@ -326,7 +334,7 @@ pub fn write_vtu(
         w,
         "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">"
     )?;
-    write_lines_par(&mut w, mesh.offsets, 16, |buf, line| {
+    write_lines_par(&mut w, mesh.offsets, 16, 12, |buf, line| {
         buf.push_str("         ");
         for off in line {
             let _ = write!(buf, " {off}");
@@ -357,7 +365,7 @@ pub fn write_vtu(
             w,
             "        <DataArray type=\"Float64\" Name=\"{escaped}\" format=\"ascii\">"
         )?;
-        write_lines_par(&mut w, field.values, 8, |buf, line| {
+        write_lines_par(&mut w, field.values, 8, 22, |buf, line| {
             buf.push_str("         ");
             for val in line {
                 let _ = write!(buf, " {val:.12e}");
@@ -370,6 +378,180 @@ pub fn write_vtu(
 
     writeln!(w, "    </Piece>")?;
     writeln!(w, "  </UnstructuredGrid>")?;
+    writeln!(w, "</VTKFile>")?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Writes a length-prefixed (`u64` little-endian byte count) raw binary block into a VTK
+/// `<AppendedData encoding="raw">` stream.
+fn write_appended_block<W: Write>(
+    w: &mut W,
+    byte_len: u64,
+    emit: impl FnOnce(&mut W) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    w.write_all(&byte_len.to_le_bytes())?;
+    emit(w)
+}
+
+/// Streams raw binary appended payload blocks (points, connectivity, offsets, types, fields)
+/// into an already-opened `<AppendedData encoding="raw">` element.
+fn write_vtu_binary_payload<W: Write>(
+    w: &mut W,
+    mesh: &UnstructuredMeshView<'_>,
+    fields: &[CellFieldView<'_>],
+    sizes: (u64, u64, u64, u64, u64),
+) -> std::io::Result<()> {
+    let (pts_bytes, conn_bytes, off_bytes, types_bytes, field_bytes) = sizes;
+    write_appended_block(w, pts_bytes, |out| {
+        for p in mesh.points {
+            out.write_all(&p[0].to_le_bytes())?;
+            out.write_all(&p[1].to_le_bytes())?;
+            out.write_all(&p[2].to_le_bytes())?;
+        }
+        Ok(())
+    })?;
+    write_appended_block(w, conn_bytes, |out| {
+        for &idx in mesh.connectivity {
+            out.write_all(&idx.to_le_bytes())?;
+        }
+        Ok(())
+    })?;
+    write_appended_block(w, off_bytes, |out| {
+        for &off in mesh.offsets {
+            out.write_all(&off.to_le_bytes())?;
+        }
+        Ok(())
+    })?;
+    write_appended_block(w, types_bytes, |out| {
+        for &ty in mesh.cell_types {
+            out.write_all(&[ty.vtk_code()])?;
+        }
+        Ok(())
+    })?;
+    for field in fields {
+        write_appended_block(w, field_bytes, |out| {
+            for &v in field.values {
+                out.write_all(&v.to_le_bytes())?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Write a compact, streaming VTK XML `.vtu` file using `format="appended" encoding="raw"`
+/// little-endian binary blocks (`header_type="UInt64"`), avoiding ASCII float formatting and
+/// full-array RAM buffering on large 3D meshes.
+///
+/// # Errors
+/// Returns `VizError::InvalidData` if mesh connectivity, offsets, or cell field lengths are
+/// invalid, or `VizError::Io` on file write failure.
+pub fn write_vtu_binary(
+    path: &Path,
+    mesh: &UnstructuredMeshView<'_>,
+    fields: &[CellFieldView<'_>],
+) -> Result<(), VizError> {
+    validate_vtu_inputs(mesh, fields)?;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
+    let n_points = mesh.points.len();
+    let n_cells = mesh.cell_types.len();
+
+    let to_u64 = |n: usize| -> Result<u64, VizError> {
+        u64::try_from(n).map_err(|_| {
+            VizError::InvalidData("VTU binary byte size overflow".to_owned())
+        })
+    };
+    let pts_bytes = to_u64(n_points)?.checked_mul(24).ok_or_else(|| {
+        VizError::InvalidData("VTU points byte size overflow".to_owned())
+    })?;
+    let conn_bytes =
+        to_u64(mesh.connectivity.len())?
+            .checked_mul(4)
+            .ok_or_else(|| {
+                VizError::InvalidData("VTU connectivity byte size overflow".to_owned())
+            })?;
+    let off_bytes = to_u64(mesh.offsets.len())?.checked_mul(4).ok_or_else(|| {
+        VizError::InvalidData("VTU offsets byte size overflow".to_owned())
+    })?;
+    let types_bytes = to_u64(n_cells)?;
+    let field_bytes = to_u64(n_cells)?.checked_mul(8).ok_or_else(|| {
+        VizError::InvalidData("VTU field byte size overflow".to_owned())
+    })?;
+
+    let mut cur_offset = 0_u64;
+    let advance = |off: &mut u64, payload: u64| -> Result<u64, VizError> {
+        let start = *off;
+        *off = start
+            .checked_add(8)
+            .and_then(|v| v.checked_add(payload))
+            .ok_or_else(|| {
+                VizError::InvalidData("VTU appended offset overflow".to_owned())
+            })?;
+        Ok(start)
+    };
+    let off_pts = advance(&mut cur_offset, pts_bytes)?;
+    let off_conn = advance(&mut cur_offset, conn_bytes)?;
+    let off_offs = advance(&mut cur_offset, off_bytes)?;
+    let off_types = advance(&mut cur_offset, types_bytes)?;
+    let mut field_offsets = Vec::with_capacity(fields.len());
+    for _ in fields {
+        field_offsets.push(advance(&mut cur_offset, field_bytes)?);
+    }
+
+    writeln!(w, "<?xml version=\"1.0\"?>")?;
+    writeln!(
+        w,
+        "<VTKFile type=\"UnstructuredGrid\" version=\"1.0\" byte_order=\"LittleEndian\" header_type=\"UInt64\">"
+    )?;
+    writeln!(w, "  <UnstructuredGrid>")?;
+    writeln!(
+        w,
+        "    <Piece NumberOfPoints=\"{n_points}\" NumberOfCells=\"{n_cells}\">"
+    )?;
+    writeln!(w, "      <Points>")?;
+    writeln!(
+        w,
+        "        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"appended\" offset=\"{off_pts}\"/>"
+    )?;
+    writeln!(w, "      </Points>")?;
+    writeln!(w, "      <Cells>")?;
+    writeln!(
+        w,
+        "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"appended\" offset=\"{off_conn}\"/>"
+    )?;
+    writeln!(
+        w,
+        "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"appended\" offset=\"{off_offs}\"/>"
+    )?;
+    writeln!(
+        w,
+        "        <DataArray type=\"UInt8\" Name=\"types\" format=\"appended\" offset=\"{off_types}\"/>"
+    )?;
+    writeln!(w, "      </Cells>")?;
+    writeln!(w, "      <CellData>")?;
+    for (field, &foff) in fields.iter().zip(&field_offsets) {
+        let escaped = xml_escape(field.name);
+        writeln!(
+            w,
+            "        <DataArray type=\"Float64\" Name=\"{escaped}\" format=\"appended\" offset=\"{foff}\"/>"
+        )?;
+    }
+    writeln!(w, "      </CellData>")?;
+    writeln!(w, "    </Piece>")?;
+    writeln!(w, "  </UnstructuredGrid>")?;
+    write!(w, "  <AppendedData encoding=\"raw\">\n   _")?;
+    write_vtu_binary_payload(
+        &mut w,
+        mesh,
+        fields,
+        (pts_bytes, conn_bytes, off_bytes, types_bytes, field_bytes),
+    )?;
+    writeln!(w, "\n  </AppendedData>")?;
     writeln!(w, "</VTKFile>")?;
     w.flush()?;
     Ok(())
@@ -602,5 +784,45 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vtk_binary_appended_vtu_writes_valid_offsets_and_payload() {
+        let dir = crate::unique_temp_dir("vtk_bin");
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 0.866, 0.0],
+            [0.0, 0.0, 10.0],
+            [1.0, 0.0, 10.0],
+            [0.5, 0.866, 10.0],
+        ];
+        let connectivity = [0_u32, 2, 1, 3, 5, 4];
+        let offsets = [6_u32];
+        let cell_types = [VtkCellType::Wedge];
+        let mesh = UnstructuredMeshView {
+            points: &points,
+            connectivity: &connectivity,
+            offsets: &offsets,
+            cell_types: &cell_types,
+        };
+        let vals = [725.5_f64];
+        let bin_path = dir.join("step_bin.vtu");
+        write_vtu_binary(
+            &bin_path,
+            &mesh,
+            &[CellFieldView {
+                name: "t_na_k",
+                values: &vals,
+            }],
+        )
+        .expect("write binary vtu");
+        let raw = fs::read(&bin_path).expect("read binary vtu");
+        let header = String::from_utf8_lossy(&raw);
+        assert!(header.contains("header_type=\"UInt64\""));
+        assert!(header.contains("format=\"appended\" offset=\"0\""));
+        assert!(header.contains("<AppendedData encoding=\"raw\">"));
+        assert!(header.contains("</VTKFile>"));
+        fs::remove_dir_all(&dir).expect("cleanup binary vtu dir");
     }
 }

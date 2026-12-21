@@ -725,7 +725,7 @@ let test_core_spectrum_bare_slab () =
   (match
      Core_spectrum.solve ~tol:1e-9 ~max_outer:400 layout [| one |] ~init:[| [| 1.0 |] |]
    with
-   | Error e -> Alcotest.fail e
+   | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
    | Ok sol ->
      let k_an = 0.025 /. (0.02 +. (d *. b2)) in
      Alcotest.(check (float (2e-4 *. k_an))) "one-group bare slab k" k_an sol.k_eff;
@@ -756,7 +756,7 @@ let test_core_spectrum_bare_slab () =
       [| two |]
       ~init:[| [| 1.0; 0.3 |] |]
   with
-  | Error e -> Alcotest.fail e
+  | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
   | Ok sol ->
     let a2 = 0.05 +. (d *. b2) in
     let k_an = ((0.005 *. a2) +. (0.08 *. s12)) /. ((0.01 +. s12 +. (d *. b2)) *. a2) in
@@ -789,7 +789,7 @@ let test_core_spectrum_layout () =
     |]
   in
   match Core_spectrum.spx_layout ~n_active:2 ~pitch_cm:17.9 ~region cols with
-  | Error e -> Alcotest.fail e
+  | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
   | Ok l ->
     Alcotest.(check (array (float 1e-12)))
       "layer edges"
@@ -869,14 +869,14 @@ let test_core_spectrum_symmetry_warm_rotation () =
      (match
         Core_spectrum.solve ~tol:1e-10 ~max_outer:200 ~init_phi:s1.node_phi l1 regs ~init
       with
-      | Error e -> Alcotest.fail e
+      | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
       | Ok sw ->
         Alcotest.(check (float 1e-9)) "warm-start k_eff" s1.k_eff sw.k_eff;
         Alcotest.(check bool)
           "warm start takes fewer outers"
           true
           (sw.outers <= s1.outers && sw.outers <= 2))
-   | Error e, _ | _, Error e -> Alcotest.fail e);
+   | Error e, _ | _, Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e));
   (* 3. Hex 60-degree rotation invariance of radial current. *)
   let solve_dir q r =
     let l : Core_spectrum.layout =
@@ -887,7 +887,7 @@ let test_core_spectrum_symmetry_warm_rotation () =
       }
     in
     match Core_spectrum.solve ~tol:1e-10 ~max_outer:200 l regs ~init with
-    | Error e -> Alcotest.fail e
+    | Error e -> Alcotest.fail (Atome_error.Core_spectrum.to_string e)
     | Ok s -> s.region_current_radial.(0).(0), s.region_current_radial.(1).(0)
   in
   let r0_f, r0_r = solve_dir 1 0 in
@@ -897,6 +897,111 @@ let test_core_spectrum_symmetry_warm_rotation () =
   Alcotest.(check (float 1e-11)) "radial J rotation 120 fuel" r0_f r2_f;
   Alcotest.(check (float 1e-11)) "radial J rotation 60 refl" r0_r r1_r;
   Alcotest.(check (float 1e-11)) "radial J rotation 120 refl" r0_r r2_r
+;;
+
+(** Verifies [Collapse.collapse_bundle_multiregion_branched] produces valid bundles with
+    bit-identical determinism across repeated parallel runs and matches the unbranched
+    nominal collapse on nominal regions. *)
+let test_multiregion_branched_parallel_determinism () =
+  let b = Synthetic.make_ecco33_smoke () in
+  let target_bounds_ev =
+    [| b.meta.energy_bounds_ev.(0)
+     ; b.meta.energy_bounds_ev.(10)
+     ; b.meta.energy_bounds_ev.(20)
+     ; b.meta.energy_bounds_ev.(33)
+    |]
+  in
+  let reg0 = b.meta.region_ids.(0) in
+  let reg_mix temp_k na_scale =
+    [ reg0, temp_k, [ 922380, 0.006; 942390, 0.0015; 110230, 0.01 *. na_scale ] ]
+  in
+  let base_mix = reg_mix 900.0 1.0 in
+  let branches : Collapse.state_branch list =
+    [ { suffix = "void"; regions = [ reg0 ]; region_mixtures = reg_mix 900.0 1e-6 }
+    ; { suffix = "600k"; regions = [ reg0 ]; region_mixtures = reg_mix 600.0 1.0 }
+    ; { suffix = "1500k"; regions = [ reg0 ]; region_mixtures = reg_mix 1500.0 1.0 }
+    ]
+  in
+  let run () =
+    match
+      Collapse.collapse_bundle_multiregion_branched
+        ~target_bounds_ev
+        ~region_mixtures:base_mix
+        ~branches
+        b
+    with
+    | Error err -> Alcotest.fail (Atome_error.Collapse.to_string err)
+    | Ok res -> res
+  in
+  let r1 = run () in
+  let r2 = run () in
+  Alcotest.(check (array string))
+    "deterministic region_ids"
+    r1.meta.region_ids
+    r2.meta.region_ids;
+  Alcotest.(check int)
+    "nominal + 3 branch regions"
+    (Array.length b.meta.region_ids + 3)
+    (Array.length r1.meta.region_ids);
+  Array.iteri
+    (fun idx (rid1, nucs1) ->
+      let rid2, nucs2 = r2.region_nuclides.(idx) in
+      Alcotest.(check string) "region id match" rid1 rid2;
+      Array.iteri
+        (fun k (n1 : Types.nuclide_data) ->
+          let n2 = nucs2.(k) in
+          Alcotest.(check bool)
+            (Printf.sprintf "bit-exact sigma_inf region %s nuc %d" rid1 k)
+            true
+            (n1.sigma_inf = n2.sigma_inf))
+        nucs1)
+    r1.region_nuclides
+;;
+
+(** QCheck property: collapsing ECCO-33 onto random strictly nested coarse group cuts with
+    random positive flux conserves total, absorption, and fission reaction rates and
+    produces a valid bundle. *)
+let qcheck_collapse_conservation_and_validate =
+  QCheck.Test.make
+    ~count:40
+    ~name:"collapse_bundle conserves reaction rates and passes Validate"
+    QCheck.(
+      pair
+        (list_size (Gen.int_range 1 5) (int_range 1 32))
+        (list_size (Gen.return 33) (float_range 0.1 10.0)))
+    (fun (cuts_raw, flux_list) ->
+      let b = Synthetic.make_ecco33_smoke () in
+      let cuts = List.sort_uniq Int.compare cuts_raw in
+      let idx = Array.of_list ((0 :: cuts) @ [ 33 ]) in
+      let g_coarse = Array.length idx - 1 in
+      let target_bounds_ev =
+        Array.init (g_coarse + 1) (fun c -> b.meta.energy_bounds_ev.(idx.(c)))
+      in
+      let flux = Array.of_list flux_list in
+      match Collapse.collapse_bundle ~target_bounds_ev ~flux_spectrum:flux b with
+      | Error _ -> false
+      | Ok coarse ->
+        let valid = Result.is_ok (Validate.validate_bundle coarse) in
+        let mutable ok = valid in
+        let g_fine = 33 in
+        for k = 0 to Array.length b.nuclides - 1 do
+          let nf = b.nuclides.(k) in
+          let nc = coarse.nuclides.(k) in
+          for rx = 0 to 3 do
+            for c = 0 to g_coarse - 1 do
+              let mutable phi_c = 0.0 in
+              let mutable rr_f = 0.0 in
+              for g = idx.(c) to idx.(c + 1) - 1 do
+                phi_c <- phi_c +. flux.(g);
+                rr_f <- rr_f +. (nf.sigma_inf.((rx * g_fine) + g) *. flux.(g))
+              done;
+              let rr_c = nc.sigma_inf.((rx * g_coarse) + c) *. phi_c in
+              let scale = Float.max 1.0 (Float.abs rr_f) in
+              if Float.abs (rr_c -. rr_f) > 1e-11 *. scale then ok <- false
+            done
+          done
+        done;
+        ok)
 ;;
 
 let suite =
@@ -919,5 +1024,10 @@ let suite =
       "multiregion_collapse_and_region_nuclides_roundtrip"
       `Quick
       test_multiregion_collapse_and_region_nuclides_roundtrip
+  ; Alcotest.test_case
+      "multiregion_branched_parallel_determinism"
+      `Quick
+      test_multiregion_branched_parallel_determinism
+  ; QCheck_alcotest.to_alcotest qcheck_collapse_conservation_and_validate
   ]
 ;;

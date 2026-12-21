@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Milestone 7b Verification Tests: 1-Group and 2-Group odCMFD Acceleration
 //!
 //! - Exact fixed-point preservation & external face-current (`face_j0`) equivalence;
@@ -102,9 +104,9 @@ fn build_2g_heterogeneous_xs(regions: &[usize]) -> MacroXsField {
     let mut inv_vel = Vec::with_capacity(nc * ng);
     let mut sig_s0_cells = Vec::with_capacity(nc);
 
-    let csr_core = dense_to_csr(ng, &[0.155, 0.0, 0.022, 0.285]);
-    let csr_blanket = dense_to_csr(ng, &[0.175, 0.0, 0.024, 0.330]);
-    let csr_refl = dense_to_csr(ng, &[0.170, 0.0, 0.015, 0.320]);
+    let csr_core = std::sync::Arc::new(dense_to_csr(ng, &[0.155, 0.0, 0.022, 0.285]));
+    let csr_blanket = std::sync::Arc::new(dense_to_csr(ng, &[0.175, 0.0, 0.024, 0.330]));
+    let csr_refl = std::sync::Arc::new(dense_to_csr(ng, &[0.170, 0.0, 0.015, 0.320]));
 
     for &reg in regions {
         match reg {
@@ -157,26 +159,29 @@ fn build_2g_heterogeneous_xs(regions: &[usize]) -> MacroXsField {
         inv_vel.extend_from_slice(&[5.0e-9, 5.0e-8]);
     }
 
-    MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: idel,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    }
+    MacroXsField::from_cell_arrays(
+        nc,
+        ng,
+        idel,
+        atome_data::MacroXsArrays {
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f,
+            kappa_prompt_sig_f,
+            kappa_decay_sig_f,
+            chi,
+            chi_p,
+            chi_d,
+            beta_i,
+            inv_vel,
+            sig_s0: sig_s0_cells,
+        },
+    )
+    .unwrap()
 }
 
 fn build_ecco33_region_data(
@@ -305,29 +310,32 @@ fn build_ecco33_xs(regions: &[usize]) -> MacroXsField {
             inv_vel.push(1.0e-9 * (1.25_f64).powi(i32::try_from(g / 4).unwrap_or(0)));
         }
         beta_i.push(0.0037);
-        sig_s0_cells.push(csr.clone());
+        sig_s0_cells.push(std::sync::Arc::new(csr.clone()));
     }
 
-    MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: idel,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    }
+    MacroXsField::from_cell_arrays(
+        nc,
+        ng,
+        idel,
+        atome_data::MacroXsArrays {
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f,
+            kappa_prompt_sig_f,
+            kappa_decay_sig_f,
+            chi,
+            chi_p,
+            chi_d,
+            beta_i,
+            inv_vel,
+            sig_s0: sig_s0_cells,
+        },
+    )
+    .unwrap()
 }
 
 fn scalar_flux_l2_rel_diff(op: &MultiGroupOperator, a: &[f64], b: &[f64]) -> f64 {
@@ -384,16 +392,15 @@ fn compute_exact_fvm_face_j0(
         }
         let i = f.owner;
         for g in 0..ng {
-            let i_idx = i * ng + g;
-            let d0_i = xs.d0[i_idx];
-            let d2_i = xs.d2[i_idx];
+            let d0_i = xs.d0(i, g);
+            let d2_i = xs.d2(i, g);
             let val = match &f.kind {
                 FaceKind::Interior {
                     neighbor,
                     d_neighbor_cm,
                 } => {
                     let j = *neighbor;
-                    let d0_j = xs.d0[j * ng + g];
+                    let d0_j = xs.d0(j, g);
                     let inv_res = 1.0 / (f.d_owner_cm / d0_i + *d_neighbor_cm / d0_j);
                     let (p0h_i, p0h_j) = match mode {
                         TransportMode::TransportSp3 => {
@@ -410,8 +417,12 @@ fn compute_exact_fvm_face_j0(
                     };
                     (d0_i / f.d_owner_cm) * p0h_i
                 }
-                FaceKind::Boundary(BoundaryCond::Albedo(alphas)) => {
-                    let alpha = alphas[g];
+                FaceKind::Boundary(
+                    bc @ (BoundaryCond::Vacuum
+                    | BoundaryCond::Reflective
+                    | BoundaryCond::Albedo(_)),
+                ) => {
+                    let alpha = bc.marshak_albedo(g).expect("albedo group");
                     match mode {
                         TransportMode::DiffusionP1 => {
                             let h00 = atome_kernel::marshak::marshak_p1_robin_f64(
@@ -454,14 +465,14 @@ fn cmfd_exact_fixed_point_and_external_face_j0_equivalence() {
         20.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.1; 2]),
+        BoundaryCond::albedo(vec![0.1; 2]),
     )
     .unwrap();
     let mesh = HexZMesh::new(
         base,
         vec![0.0, 30.0, 60.0, 90.0],
         Some(regions.clone()),
-        BoundaryCond::Albedo(vec![0.05; 2]),
+        BoundaryCond::albedo(vec![0.05; 2]),
     )
     .unwrap();
     let xs = build_2g_heterogeneous_xs(&regions);
@@ -547,14 +558,14 @@ fn verify_2g_hexz_7hex(eigen_cfg: EigenConfig, tol: &EigenTol) {
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.15; 2]),
+        BoundaryCond::albedo(vec![0.15; 2]),
     )
     .unwrap();
     let mesh7 = HexZMesh::new(
         base7,
         vec![0.0, 25.0, 55.0, 85.0, 110.0],
         Some(reg7.clone()),
-        BoundaryCond::Albedo(vec![0.10; 2]),
+        BoundaryCond::albedo(vec![0.10; 2]),
     )
     .unwrap();
     let xs7 = build_2g_heterogeneous_xs(&reg7);
@@ -620,7 +631,7 @@ fn verify_2g_hexz_307hex(eigen_cfg: EigenConfig, tol: &EigenTol) {
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     base307.apply_sector120_symmetry_bcs(17, 2).unwrap();
@@ -628,7 +639,7 @@ fn verify_2g_hexz_307hex(eigen_cfg: EigenConfig, tol: &EigenTol) {
         base307,
         vec![0.0, 25.0, 55.0, 85.0, 115.0, 145.0, 170.0],
         Some(reg307.clone()),
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let xs307 = build_2g_heterogeneous_xs(&reg307);
@@ -726,14 +737,14 @@ fn ecco33_hexz_1g_and_2g_cmfd_parity_and_cpu_speedup() {
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let mesh = HexZMesh::new(
         base,
         vec![0.0, 20.0, 50.0, 80.0, 110.0, 140.0, 160.0],
         Some(reg33.clone()),
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let xs = build_ecco33_xs(&reg33);
@@ -821,22 +832,22 @@ fn build_3g_upscatter_xs(regions: &[usize]) -> MacroXsField {
     let nc = regions.len();
     let ng = 3_usize;
     let idel = 1_usize;
-    let s0_core = dense_to_csr(
+    let s0_core = std::sync::Arc::new(dense_to_csr(
         ng,
         &[
             0.12, 0.003, 0.001, // dst 0 (with upscatter from 1, 2)
             0.030, 0.22, 0.015, // dst 1 (with upscatter from 2)
             0.005, 0.045, 0.30, // dst 2
         ],
-    );
-    let s0_refl = dense_to_csr(
+    ));
+    let s0_refl = std::sync::Arc::new(dense_to_csr(
         ng,
         &[
             0.14, 0.004, 0.001, //
             0.025, 0.25, 0.018, //
             0.004, 0.040, 0.33, //
         ],
-    );
+    ));
     let mut sig_t = Vec::with_capacity(nc * ng);
     let mut sig_tr = Vec::with_capacity(nc * ng);
     let mut sig_t2 = Vec::with_capacity(nc * ng);
@@ -872,26 +883,29 @@ fn build_3g_upscatter_xs(regions: &[usize]) -> MacroXsField {
             s0_refl.clone()
         });
     }
-    MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: idel,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f: vec![1.0e-12; nc * ng],
-        kappa_decay_sig_f: vec![1.0e-13; nc * ng],
-        chi: chi.clone(),
-        chi_p: chi.clone(),
-        chi_d: chi,
-        beta_i: vec![0.0037; nc],
-        inv_vel: vec![1.0e-8; nc * ng],
-        sig_s0_cells,
-    }
+    MacroXsField::from_cell_arrays(
+        nc,
+        ng,
+        idel,
+        atome_data::MacroXsArrays {
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f,
+            kappa_prompt_sig_f: vec![1.0e-12; nc * ng],
+            kappa_decay_sig_f: vec![1.0e-13; nc * ng],
+            chi: chi.clone(),
+            chi_p: chi.clone(),
+            chi_d: chi,
+            beta_i: vec![0.0037; nc],
+            inv_vel: vec![1.0e-8; nc * ng],
+            sig_s0: sig_s0_cells,
+        },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -904,7 +918,7 @@ fn cmfd_handles_upscatter_and_2d_axial_buckling_sp3_and_p1() {
         20.0,
         HexSubdivision::Hex1,
         Some(1.2e-3),
-        BoundaryCond::Albedo(vec![0.1, 0.2, 0.35]),
+        BoundaryCond::albedo(vec![0.1, 0.2, 0.35]),
     )
     .unwrap();
     let xs = build_3g_upscatter_xs(&regions);
@@ -959,20 +973,15 @@ fn verify_release_2g_2456cell(eigen_cfg: &EigenConfig, tol: &EigenTol) {
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     base_2g.apply_sector120_symmetry_bcs(17, 2).unwrap();
     let z_2g: Vec<f64> = (0..=nz_2g)
         .map(|i| 180.0 * usize_to_f64(i) / usize_to_f64(nz_2g))
         .collect();
-    let mesh_2g = HexZMesh::new(
-        base_2g,
-        z_2g,
-        Some(reg_2g.clone()),
-        BoundaryCond::Albedo(vec![0.0; 2]),
-    )
-    .unwrap();
+    let mesh_2g =
+        HexZMesh::new(base_2g, z_2g, Some(reg_2g.clone()), BoundaryCond::Vacuum).unwrap();
     let xs_2g = build_2g_heterogeneous_xs(&reg_2g);
     let fvm_2g = FvmNeutronicsSolver::new(TransportMode::TransportSp3, *eigen_cfg);
     let op_2g = fvm_2g.assemble_system(&mesh_2g, &xs_2g).unwrap();
@@ -1027,14 +1036,14 @@ fn verify_release_ecco33_1014cell(eigen_cfg: &EigenConfig, tol: &EigenTol) {
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let mesh_33 = HexZMesh::new(
         base_33,
         vec![0.0, 20.0, 50.0, 80.0, 110.0, 140.0, 160.0],
         Some(reg_33.clone()),
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let xs_33 = build_ecco33_xs(&reg_33);
@@ -1132,19 +1141,14 @@ fn bench_large_919hex_18layer_ecco33_cmfd() {
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let z_edges: Vec<f64> = (0..=n_z)
         .map(|i| 180.0 * usize_to_f64(i) / usize_to_f64(n_z))
         .collect();
-    let mesh = HexZMesh::new(
-        base,
-        z_edges,
-        Some(reg33.clone()),
-        BoundaryCond::Albedo(vec![0.0; 33]),
-    )
-    .unwrap();
+    let mesh =
+        HexZMesh::new(base, z_edges, Some(reg33.clone()), BoundaryCond::Vacuum).unwrap();
     let xs = build_ecco33_xs(&reg33);
     let tol = EigenTol {
         k_tol: 1.0e-9,
@@ -1260,14 +1264,14 @@ fn tri_sector120_quotient_matches_full_core_exact_pcm() {
             17.90,
             HexSubdivision::Tri(k_sub),
             None,
-            BoundaryCond::Albedo(vec![0.0; 2]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         let mesh_full = HexZMesh::new(
             base_full,
             z_edges.clone(),
             Some(reg_full_3d.clone()),
-            BoundaryCond::Albedo(vec![0.0; 2]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         let xs_full = build_2g_heterogeneous_xs(&reg_full_3d);
@@ -1280,7 +1284,7 @@ fn tri_sector120_quotient_matches_full_core_exact_pcm() {
             17.90,
             HexSubdivision::Tri(k_sub),
             None,
-            BoundaryCond::Albedo(vec![0.0; 2]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         base_sec.apply_sector120_symmetry_bcs(2, 2).unwrap();
@@ -1288,7 +1292,7 @@ fn tri_sector120_quotient_matches_full_core_exact_pcm() {
             base_sec,
             z_edges.clone(),
             Some(reg_sec_3d.clone()),
-            BoundaryCond::Albedo(vec![0.0; 2]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         let xs_sec = build_2g_heterogeneous_xs(&reg_sec_3d);
@@ -1318,19 +1322,14 @@ fn cmfd_ecco33_verification_tol_exits_below_max_cycles() {
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let z_edges: Vec<f64> = (0..=nz)
         .map(|i| 160.0 * usize_to_f64(i) / usize_to_f64(nz))
         .collect();
-    let mesh = HexZMesh::new(
-        base,
-        z_edges,
-        Some(reg33.clone()),
-        BoundaryCond::Albedo(vec![0.0; 33]),
-    )
-    .unwrap();
+    let mesh =
+        HexZMesh::new(base, z_edges, Some(reg33.clone()), BoundaryCond::Vacuum).unwrap();
     let xs = build_ecco33_xs(&reg33);
     let eigen_cfg = EigenConfig {
         solver: EigenSolverKind::Wielandt,
@@ -1419,7 +1418,7 @@ fn spatially_aggregated_cmfd_matches_wielandt_full_core_and_periodic_sector() {
                 17.90,
                 HexSubdivision::Tri(k_sub),
                 None,
-                BoundaryCond::Albedo(vec![0.0; 2]),
+                BoundaryCond::Vacuum,
             )
             .unwrap();
             if sector {
@@ -1429,7 +1428,7 @@ fn spatially_aggregated_cmfd_matches_wielandt_full_core_and_periodic_sector() {
                 base,
                 z_edges.clone(),
                 Some(reg_3d.clone()),
-                BoundaryCond::Albedo(vec![0.0; 2]),
+                BoundaryCond::Vacuum,
             )
             .unwrap();
             let xs = build_2g_heterogeneous_xs(&reg_3d);
@@ -1477,14 +1476,14 @@ fn spatially_aggregated_cmfd_matches_wielandt_full_core_and_periodic_sector() {
         17.90,
         HexSubdivision::Tri(1),
         None,
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let mesh = HexZMesh::new(
         base,
         vec![0.0, 50.0, 100.0],
         Some(reg.clone()),
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let xs = build_2g_heterogeneous_xs(&reg);
@@ -1536,7 +1535,7 @@ fn adjoint_cmfd_matches_wielandt_adjoint_full_core_and_periodic_sector() {
                 17.90,
                 HexSubdivision::Tri(k_sub),
                 None,
-                BoundaryCond::Albedo(vec![0.0; 2]),
+                BoundaryCond::Vacuum,
             )
             .unwrap();
             if sector {
@@ -1546,7 +1545,7 @@ fn adjoint_cmfd_matches_wielandt_adjoint_full_core_and_periodic_sector() {
                 base,
                 z_edges.clone(),
                 Some(reg_3d.clone()),
-                BoundaryCond::Albedo(vec![0.0; 2]),
+                BoundaryCond::Vacuum,
             )
             .unwrap();
             let xs = build_2g_heterogeneous_xs(&reg_3d);
@@ -1649,14 +1648,14 @@ fn custom_fine_group_sweeper_matches_cmfd_forward_and_adjoint() {
         17.90,
         HexSubdivision::Tri(1),
         None,
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let mesh = HexZMesh::new(
         base,
         vec![0.0, 25.0, 50.0, 75.0, 100.0],
         Some(reg_3d.clone()),
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let xs = build_2g_heterogeneous_xs(&reg_3d);
@@ -1751,7 +1750,7 @@ fn resident_test_settings() -> (EigenTol, EigenConfig) {
 /// Adds a thermal-to-fast upscatter entry (2 % of the thermal self-scatter) to every cell.
 fn add_upscatter(xs: &mut MacroXsField) {
     let ng = xs.n_groups;
-    for m in &mut xs.sig_s0_cells {
+    for m in xs.state_sig_s0_mut() {
         let mut dense = vec![0.0_f64; ng * ng];
         for r in 0..ng {
             let (a, b) = (
@@ -1765,7 +1764,7 @@ fn add_upscatter(xs: &mut MacroXsField) {
         let up = 0.02 * dense[(ng - 1) * ng + (ng - 1)];
         dense[(ng - 1) * ng + (ng - 1)] -= up;
         dense[(ng - 2) * ng + (ng - 1)] += up;
-        *m = dense_to_csr(ng, &dense);
+        *m = std::sync::Arc::new(dense_to_csr(ng, &dense));
     }
 }
 
@@ -1807,7 +1806,7 @@ fn resident_test_cores_with(upscatter: bool) -> Vec<ResidentCore> {
                 17.90,
                 HexSubdivision::Tri(k_sub),
                 None,
-                BoundaryCond::Albedo(vec![0.0; 2]),
+                BoundaryCond::Vacuum,
             )
             .unwrap();
             if sector {
@@ -1817,7 +1816,7 @@ fn resident_test_cores_with(upscatter: bool) -> Vec<ResidentCore> {
                 base,
                 z_edges.clone(),
                 Some(reg_3d.clone()),
-                BoundaryCond::Albedo(vec![0.0; 2]),
+                BoundaryCond::Vacuum,
             )
             .unwrap();
             let mut xs = build_2g_heterogeneous_xs(&reg_3d);
@@ -1932,20 +1931,15 @@ fn resident_cmfd_host_backend_matches_cpu_cmfd_on_rz_segments() {
             regions.push(usize::from(!(r < 60.0 && (12.5..87.5).contains(&z))));
         }
     }
-    let mesh = RzMesh::new(
-        r_edges,
-        z_edges,
-        regions.clone(),
-        BoundaryCond::Albedo(vec![0.0; 2]),
-    )
-    .unwrap();
+    let mesh =
+        RzMesh::new(r_edges, z_edges, regions.clone(), BoundaryCond::Vacuum).unwrap();
     let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg);
     let base = build_2g_heterogeneous_xs(&regions);
     let mut prev: Option<(FluxVec, f64)> = None;
     for step in 0..4_usize {
         let mut xs = base.clone();
         for (c, _) in regions.iter().enumerate().filter(|&(_, &r)| r == 0) {
-            for v in &mut xs.nu_sig_f[c * 2..c * 2 + 2] {
+            for v in &mut xs.state_nu_sig_f_mut()[c * 2..c * 2 + 2] {
                 *v *= 1.0 - 0.003 * usize_to_f64(step);
             }
         }
@@ -2203,17 +2197,11 @@ fn wielandt_test_ops() -> Vec<(String, MultiGroupOperator, EigenConfig)> {
         21.0,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let z: Vec<f64> = (0..=nz).map(|i| 40.0 * usize_to_f64(i)).collect();
-    let mesh33 = HexZMesh::new(
-        base,
-        z,
-        Some(reg.clone()),
-        BoundaryCond::Albedo(vec![0.0; 33]),
-    )
-    .unwrap();
+    let mesh33 = HexZMesh::new(base, z, Some(reg.clone()), BoundaryCond::Vacuum).unwrap();
     let xs33 = build_ecco33_xs(&reg);
     let sp3 = FvmNeutronicsSolver::new(TransportMode::TransportSp3, base_cfg);
     ops.push((
@@ -2522,19 +2510,14 @@ fn near_converged_warm_start_converges_without_wielandt_fallback() {
         21.0,
         HexSubdivision::Tri(1),
         None,
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let z_edges: Vec<f64> = (0..=nz)
         .map(|i| 160.0 * usize_to_f64(i) / usize_to_f64(nz))
         .collect();
-    let mesh = HexZMesh::new(
-        base,
-        z_edges,
-        Some(reg.clone()),
-        BoundaryCond::Albedo(vec![0.0; 33]),
-    )
-    .unwrap();
+    let mesh =
+        HexZMesh::new(base, z_edges, Some(reg.clone()), BoundaryCond::Vacuum).unwrap();
     let xs = build_ecco33_xs(&reg);
     let eigen_cfg = EigenConfig {
         solver: EigenSolverKind::Wielandt,
@@ -2561,7 +2544,7 @@ fn near_converged_warm_start_converges_without_wielandt_fallback() {
     let mut xs_hot = xs.clone();
     let ng = xs_hot.n_groups;
     for (c, _) in reg.iter().enumerate().filter(|&(_, &r)| r == 0) {
-        for v in &mut xs_hot.nu_sig_f[c * ng..(c + 1) * ng] {
+        for v in &mut xs_hot.state_nu_sig_f_mut()[c * ng..(c + 1) * ng] {
             *v *= 1.0 + 3.0e-7;
         }
     }

@@ -19,6 +19,8 @@ use atome_kernel::csr::csr_row_range;
 use atome_kernel::marshak::{marshak_p1_robin_f64, marshak_surface_matrix_f64};
 use atome_kernel::transpose::csr_transpose_u32_map;
 use atome_mesh::{BoundaryCond, FaceDescriptor, FaceKind, GeometryEngine};
+use rayon::prelude::*;
+use std::sync::Arc;
 
 // - enumerations section                                                             - //
 
@@ -113,23 +115,26 @@ pub fn assemble_within_group_with_pattern(
     }
 }
 
-/// Assembles a within-group operator using a prevalidated `xs` field and [`MeshSparsityPattern`],
-/// skipping per-call topology and XS range checks (used inside multi-group assembly).
-pub(crate) fn assemble_within_group_with_pattern_prevalidated(
+/// Assembles a within-group operator using prevalidated `xs`, pre-extracted flat
+/// `sig_s0_diag` (`[n_cells * n_groups]`), and [`MeshSparsityPattern`], skipping unused
+/// RHS allocation for `SP3`.
+pub(crate) fn assemble_within_group_with_pattern_prevalidated_diag(
     mode: TransportMode,
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
+    sig_s0_diag: &[f64],
     group: usize,
     pattern: &MeshSparsityPattern,
-) -> Result<(WithinGroupOperator, Vec<f64>), NeutronicsError> {
+) -> Result<WithinGroupOperator, NeutronicsError> {
     match mode {
         TransportMode::TransportSp3 => {
-            let (mat, rhs) = assemble_sp3_with_pattern_core(mesh, xs, group, pattern)?;
-            Ok((WithinGroupOperator::Sp3(mat), rhs))
+            let mat =
+                assemble_sp3_with_pattern_no_rhs(mesh, xs, sig_s0_diag, group, pattern)?;
+            Ok(WithinGroupOperator::Sp3(mat))
         }
         TransportMode::DiffusionP1 => {
-            let (mat, rhs) = assemble_p1_with_pattern_core(mesh, xs, group, pattern)?;
-            Ok((WithinGroupOperator::P1(mat), rhs))
+            let (mat, _) = assemble_p1_with_pattern_core(mesh, xs, group, pattern)?;
+            Ok(WithinGroupOperator::P1(mat))
         }
     }
 }
@@ -373,12 +378,15 @@ pub fn build_mesh_bsr_pattern(
 /// Validates a cell's `sig_s0` CSR matrix, skipping re-validation if it matches a recently
 /// checked matrix stored in `cache` (at most 8 distinct material templates).
 fn validate_s0_cell_cached<'a>(
-    s0_cell: &'a CsrMatrixF64,
+    s0_cell: &'a Arc<CsrMatrixF64>,
     cell_idx: usize,
     ng: usize,
-    cache: &mut Vec<&'a CsrMatrixF64>,
+    cache: &mut Vec<&'a Arc<CsrMatrixF64>>,
 ) -> Result<(), NeutronicsError> {
-    if cache.iter().any(|&cached| *cached == *s0_cell) {
+    if cache
+        .iter()
+        .any(|&cached| Arc::ptr_eq(cached, s0_cell) || **cached == **s0_cell)
+    {
         return Ok(());
     }
     s0_cell
@@ -430,57 +438,128 @@ fn validate_mesh_xs_header(
             xs.n_cells
         )));
     }
-    if xs.sig_s0_cells.len() != n_cells
-        || xs.sig_t.len() != n_cells * xs.n_groups
-        || xs.sig_t2.len() != n_cells * xs.n_groups
-        || xs.d0.len() != n_cells * xs.n_groups
-        || xs.d2.len() != n_cells * xs.n_groups
-    {
-        return Err(NeutronicsError::InvalidInput(
-            "MacroXsField slice lengths do not match n_cells * n_groups".to_string(),
-        ));
-    }
+    xs.validate_shapes().map_err(|e| {
+        NeutronicsError::InvalidInput(format!("MacroXsField shape mismatch: {e}"))
+    })?;
     Ok(())
 }
 
-/// Validates `pattern`, `mesh`, and every cell/group entry of `xs` (`sig_t >= 0`, `sig_r >= 0`,
-/// `sig_t2 > 0`, `d0 > 0`, `d2 > 0`, all finite) before batch multi-group assembly.
+/// Single-pass parallel validation of `pattern`, `mesh`, and every unique state/group entry of `xs`,
+/// simultaneously validating per-state `S_0` CSR structure (with `Arc::ptr_eq` caching),
+/// checking for upscatter, and extracting state-indexed `sig_s0_diag` (`[n_states * n_groups]`).
 pub(crate) fn validate_mesh_and_xs_all_groups(
     mesh: &dyn GeometryEngine,
     xs: &MacroXsField,
     pattern: &MeshSparsityPattern,
-) -> Result<(), NeutronicsError> {
+) -> Result<(Vec<f64>, bool), NeutronicsError> {
     pattern.check_mesh_compat(mesh)?;
     validate_mesh_xs_header(mesh, xs)?;
+    let n_states = xs.n_states();
     let ng = xs.n_groups;
-    let mut s0_cache: Vec<&CsrMatrixF64> = Vec::with_capacity(8);
-    for (i, s0_cell) in xs.sig_s0_cells.iter().enumerate() {
-        validate_s0_cell_cached(s0_cell, i, ng, &mut s0_cache)?;
-        for group in 0..ng {
-            let idx = i * ng + group;
-            let sig_t = xs.sig_t[idx];
-            let sig_t2 = xs.sig_t2[idx];
-            let d0 = xs.d0[idx];
-            let d2 = xs.d2[idx];
-            let sig_r = sig_t - s0_cell.diag_entry(group);
-            if !sig_t.is_finite()
-                || sig_t < 0.0
-                || !sig_t2.is_finite()
-                || sig_t2 <= 0.0
-                || !d0.is_finite()
-                || d0 <= 0.0
-                || !d2.is_finite()
-                || d2 <= 0.0
-                || !sig_r.is_finite()
-                || sig_r < 0.0
-            {
-                return Err(NeutronicsError::InvalidInput(format!(
-                    "cell {i} group {group} invalid XS (sig_t={sig_t}, sig_r={sig_r}, sig_t2={sig_t2}, d0={d0}, d2={d2})"
-                )));
-            }
-        }
-    }
-    Ok(())
+    let st_arr = xs.state_sig_t();
+    let st2_arr = xs.state_sig_t2();
+    let d0_arr = xs.state_d0();
+    let d2_arr = xs.state_d2();
+    let s0_states = xs.state_sig_s0();
+    let mut sig_s0_diag = vec![0.0_f64; n_states * ng];
+    let chunk_states =
+        (n_states / (rayon::current_num_threads() * 4).max(1)).clamp(64, 4_096);
+    let has_up = sig_s0_diag
+        .par_chunks_mut(chunk_states * ng)
+        .enumerate()
+        .try_fold(
+            || false,
+            |mut acc_up, (chunk_idx, diag_chunk)| -> Result<bool, NeutronicsError> {
+                let s_start = chunk_idx * chunk_states;
+                let n_local = diag_chunk.len() / ng;
+                let mut prev_ptr: Option<&Arc<CsrMatrixF64>> = None;
+                let mut prev_up = false;
+                let mut prev_diag = vec![0.0_f64; ng];
+                let mut seen: Vec<(&Arc<CsrMatrixF64>, bool)> = Vec::with_capacity(8);
+                for loc in 0..n_local {
+                    let s = s_start + loc;
+                    let s0_cell = &s0_states[s];
+                    let diag_row = &mut diag_chunk[loc * ng..(loc + 1) * ng];
+                    let cell_up = if let Some(p) = prev_ptr
+                        && Arc::ptr_eq(p, s0_cell)
+                    {
+                        diag_row.copy_from_slice(&prev_diag);
+                        prev_up
+                    } else if let Some(&(_, cup)) = seen
+                        .iter()
+                        .find(|&&(k, _)| Arc::ptr_eq(k, s0_cell) || **k == **s0_cell)
+                    {
+                        for (g, dslot) in diag_row.iter_mut().enumerate().take(ng) {
+                            *dslot = s0_cell.diag_entry(g);
+                        }
+                        prev_diag.copy_from_slice(diag_row);
+                        cup
+                    } else {
+                        if u32_to_usize(s0_cell.n_rows) != ng
+                            || u32_to_usize(s0_cell.n_cols) != ng
+                        {
+                            return Err(NeutronicsError::InvalidInput(format!(
+                                "state {s} sig_s0 CSR dimensions != {ng}x{ng}"
+                            )));
+                        }
+                        s0_cell.validate("CsrMatrixF64::transpose source")?;
+                        let mut cup = false;
+                        for (dst, dslot) in diag_row.iter_mut().enumerate().take(ng) {
+                            let (rs, re) = csr_row_range(&s0_cell.indptr, dst);
+                            let mut dv = 0.0;
+                            for k in rs..re {
+                                let src = u32_to_usize(s0_cell.indices[k]);
+                                let val = s0_cell.values[k];
+                                if src == dst {
+                                    dv = val;
+                                } else if src > dst && val != 0.0 {
+                                    cup = true;
+                                }
+                            }
+                            *dslot = dv;
+                        }
+                        prev_diag.copy_from_slice(diag_row);
+                        if seen.len() < 8 {
+                            seen.push((s0_cell, cup));
+                        }
+                        cup
+                    };
+                    prev_ptr = Some(s0_cell);
+                    prev_up = cell_up;
+                    acc_up |= cell_up;
+
+                    let base = s * ng;
+                    for (group, &s0_gg) in diag_row.iter().enumerate().take(ng) {
+                        let idx = base + group;
+                        let sig_t = st_arr[idx];
+                        let sig_t2 = st2_arr[idx];
+                        let d0 = d0_arr[idx];
+                        let d2 = d2_arr[idx];
+                        let sig_r = sig_t - s0_gg;
+                        if !sig_t.is_finite()
+                            || sig_t < 0.0
+                            || !sig_t2.is_finite()
+                            || sig_t2 <= 0.0
+                            || !d0.is_finite()
+                            || d0 <= 0.0
+                            || !d2.is_finite()
+                            || d2 <= 0.0
+                            || !sig_r.is_finite()
+                            || sig_r < 0.0
+                        {
+                            return Err(NeutronicsError::InvalidInput(format!(
+                                "state {s} group {group} invalid XS \
+                                 (sig_t={sig_t}, sig_r={sig_r}, sig_t2={sig_t2}, \
+                                 d0={d0}, d2={d2})"
+                            )));
+                        }
+                    }
+                }
+                Ok(acc_up)
+            },
+        )
+        .try_reduce(|| false, |a, b| Ok(a | b))?;
+    Ok((sig_s0_diag, has_up))
 }
 
 /// Validates `mesh` and `xs` fields required to assemble a single energy `group`.
@@ -497,15 +576,19 @@ fn validate_xs_for_mesh(
         )));
     }
     let ng = xs.n_groups;
-    let mut s0_cache: Vec<&CsrMatrixF64> = Vec::with_capacity(8);
-    for (i, s0_cell) in xs.sig_s0_cells.iter().enumerate() {
-        validate_s0_cell_cached(s0_cell, i, ng, &mut s0_cache)?;
-        let idx = i * ng + group;
-        let sig_t = xs.sig_t[idx];
-        let sig_t2 = xs.sig_t2[idx];
-        let d0 = xs.d0[idx];
-        let d2 = xs.d2[idx];
-        let sig_r = sig_t - s0_cell.diag_entry(group);
+    let st_arr = xs.state_sig_t();
+    let st2_arr = xs.state_sig_t2();
+    let d0_arr = xs.state_d0();
+    let d2_arr = xs.state_d2();
+    let mut s0_cache: Vec<&Arc<CsrMatrixF64>> = Vec::with_capacity(8);
+    for (s, s0_state) in xs.state_sig_s0().iter().enumerate() {
+        validate_s0_cell_cached(s0_state, s, ng, &mut s0_cache)?;
+        let idx = s * ng + group;
+        let sig_t = st_arr[idx];
+        let sig_t2 = st2_arr[idx];
+        let d0 = d0_arr[idx];
+        let d2 = d2_arr[idx];
+        let sig_r = sig_t - s0_state.diag_entry(group);
         if !sig_t.is_finite()
             || sig_t < 0.0
             || !sig_t2.is_finite()
@@ -518,7 +601,7 @@ fn validate_xs_for_mesh(
             || sig_r < 0.0
         {
             return Err(NeutronicsError::InvalidInput(format!(
-                "cell {i} group {group} invalid XS (sig_t={sig_t}, sig_r={sig_r}, sig_t2={sig_t2}, d0={d0}, d2={d2})"
+                "state {s} group {group} invalid XS (sig_t={sig_t}, sig_r={sig_r}, sig_t2={sig_t2}, d0={d0}, d2={d2})"
             )));
         }
     }
@@ -548,13 +631,13 @@ fn assemble_sp3_boundary_face(
     geom_xs: (f64, f64, f64, f64),
     i: usize,
     diag_blk: &mut [f64; 4],
-    rhs: &mut [f64],
+    rhs: Option<&mut [f64]>,
 ) -> Result<(), NeutronicsError> {
     let (group, ng) = grp;
     let (area, d_own, d0_i, d2_i) = geom_xs;
     match bc {
-        BoundaryCond::Albedo(alphas) => {
-            let alpha = *alphas.get(group).ok_or_else(|| {
+        BoundaryCond::Vacuum | BoundaryCond::Reflective | BoundaryCond::Albedo(_) => {
+            let alpha = bc.marshak_albedo(group).ok_or_else(|| {
                 NeutronicsError::InvalidInput(
                     "Albedo vec shorter than n_groups".to_string(),
                 )
@@ -588,15 +671,17 @@ fn assemble_sp3_boundary_face(
             let c2 = 5.0 * area * d2_i / d_own;
             diag_blk[0] += c0;
             diag_blk[3] += c2;
-            rhs[2 * i] += c0 * g0;
-            rhs[2 * i + 1] += c2 * g2;
+            if let Some(rhs_buf) = rhs {
+                rhs_buf[2 * i] += c0 * g0;
+                rhs_buf[2 * i + 1] += c2 * g2;
+            }
         }
     }
     Ok(())
 }
 
 /// Loops over all mesh faces and accumulates harmonic-average `SP3` interior coupling and boundary
-/// contributions into `blocks` and `rhs`.
+/// contributions into `blocks` and optional `rhs`.
 fn assemble_sp3_faces_with_pattern(
     mesh: &dyn GeometryEngine,
     grp: (usize, usize),
@@ -604,7 +689,7 @@ fn assemble_sp3_faces_with_pattern(
     d2_g: &[f64],
     pattern: &MeshSparsityPattern,
     blocks: &mut [[f64; 4]],
-    rhs: &mut [f64],
+    mut rhs: Option<&mut [f64]>,
 ) -> Result<(), NeutronicsError> {
     let (group, ng) = grp;
     for (f, slot) in mesh.faces().iter().zip(pattern.face_slots.iter()) {
@@ -655,7 +740,7 @@ fn assemble_sp3_faces_with_pattern(
                     (area, f.d_owner_cm, d0_i, d2_i),
                     i,
                     &mut blocks[k_ii],
-                    rhs,
+                    rhs.as_deref_mut(),
                 )?;
             }
             _ => {
@@ -691,13 +776,14 @@ fn assemble_sp3_with_pattern_core(
         .enumerate()
         .take(n_cells)
     {
-        let idx = i * ng + group;
-        let sig_t = xs.sig_t[idx];
-        let sig_s0_gg = xs.sig_s0_cells[i].diag_entry(group);
+        let s = xs.state_of_cell(i);
+        let idx = s * ng + group;
+        let sig_t = xs.state_sig_t()[idx];
+        let sig_s0_gg = xs.state_sig_s0()[s].diag_entry(group);
         let sig_r = sig_t - sig_s0_gg;
-        let sig_t2 = xs.sig_t2[idx];
-        let d0 = xs.d0[idx];
-        let d2 = xs.d2[idx];
+        let sig_t2 = xs.state_sig_t2()[idx];
+        let d0 = xs.state_d0()[idx];
+        let d2 = xs.state_d2()[idx];
         d0_g.push(d0);
         d2_g.push(d2);
         // Times-5 scaled SP3 volumetric block for [phi0, phi2]: multiplying the second-moment
@@ -715,7 +801,7 @@ fn assemble_sp3_with_pattern_core(
         &d2_g,
         pattern,
         &mut blocks,
-        &mut rhs,
+        Some(&mut rhs),
     )?;
     if blocks.iter().any(|b| b.iter().any(|v| !v.is_finite())) {
         return Err(NeutronicsError::InvalidInput(
@@ -732,6 +818,64 @@ fn assemble_sp3_with_pattern_core(
         },
         rhs,
     ))
+}
+
+/// Assembles the symmetric `times-5` scaled within-group 2x2 BSR operator using flat
+/// pre-extracted `sig_s0_diag` without allocating an unused RHS vector.
+fn assemble_sp3_with_pattern_no_rhs(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    sig_s0_diag: &[f64],
+    group: usize,
+    pattern: &MeshSparsityPattern,
+) -> Result<Bsr2x2MatrixF64, NeutronicsError> {
+    let n_cells = mesh.num_cells();
+    let ng = xs.n_groups;
+    let mut blocks = vec![[0.0_f64; 4]; pattern.indices.len()];
+    let mut d0_g = Vec::with_capacity(n_cells);
+    let mut d2_g = Vec::with_capacity(n_cells);
+    let volumes = mesh.cell_volumes();
+    let bz2 = mesh.axial_buckling_sq().unwrap_or(0.0);
+    for (i, (&v, &k)) in volumes
+        .iter()
+        .zip(pattern.diag_slot.iter())
+        .enumerate()
+        .take(n_cells)
+    {
+        let s = xs.state_of_cell(i);
+        let idx = s * ng + group;
+        let sig_t = xs.state_sig_t()[idx];
+        let sig_r = sig_t - sig_s0_diag[idx];
+        let sig_t2 = xs.state_sig_t2()[idx];
+        let d0 = xs.state_d0()[idx];
+        let d2 = xs.state_d2()[idx];
+        d0_g.push(d0);
+        d2_g.push(d2);
+        blocks[k][0] += v * (sig_r + d0 * bz2);
+        blocks[k][1] += -2.0 * v * sig_r;
+        blocks[k][2] += -2.0 * v * sig_r;
+        blocks[k][3] += v * (4.0 * sig_r + 5.0 * sig_t2 + 5.0 * d2 * bz2);
+    }
+    assemble_sp3_faces_with_pattern(
+        mesh,
+        (group, ng),
+        &d0_g,
+        &d2_g,
+        pattern,
+        &mut blocks,
+        None,
+    )?;
+    if blocks.iter().any(|b| b.iter().any(|v| !v.is_finite())) {
+        return Err(NeutronicsError::InvalidInput(
+            "within-group SP3: BSR contains non-finite block entry".to_string(),
+        ));
+    }
+    Ok(Bsr2x2MatrixF64 {
+        n_cells: usize_to_u32(n_cells)?,
+        indptr: pattern.indptr.clone(),
+        indices: pattern.indices.clone(),
+        blocks,
+    })
 }
 
 /// Assembles the symmetric `times-5` scaled within-group 2x2 BSR operator and boundary MMS RHS
@@ -777,8 +921,8 @@ fn assemble_p1_boundary_face(
     let (group, ng) = grp;
     let (area, d_own, d0_i) = geom_xs;
     match bc {
-        BoundaryCond::Albedo(alphas) => {
-            let alpha = *alphas.get(group).ok_or_else(|| {
+        BoundaryCond::Vacuum | BoundaryCond::Reflective | BoundaryCond::Albedo(_) => {
+            let alpha = bc.marshak_albedo(group).ok_or_else(|| {
                 NeutronicsError::InvalidInput(
                     "Albedo vec shorter than n_groups".to_string(),
                 )
@@ -834,11 +978,12 @@ fn assemble_p1_with_pattern_core(
         .enumerate()
         .take(n_cells)
     {
-        let idx = i * ng + group;
-        let sig_t = xs.sig_t[idx];
-        let sig_s0_gg = xs.sig_s0_cells[i].diag_entry(group);
+        let s = xs.state_of_cell(i);
+        let idx = s * ng + group;
+        let sig_t = xs.state_sig_t()[idx];
+        let sig_s0_gg = xs.state_sig_s0()[s].diag_entry(group);
         let sig_r = sig_t - sig_s0_gg;
-        let d0 = xs.d0[idx];
+        let d0 = xs.state_d0()[idx];
         d0_g.push(d0);
         values[k] += v * (sig_r + d0 * bz2);
     }
@@ -1331,26 +1476,32 @@ mod tests {
             indices: vec![0],
             values: vec![sig_s0_gg],
         };
-        MacroXsField {
+        MacroXsField::from_cell_arrays(
             n_cells,
-            n_groups: 1,
-            delayed_groups: 0,
-            sig_t: vec![sig_t; n_cells],
-            sig_tr: vec![1.0 / (3.0 * d0); n_cells],
-            sig_t2: vec![sig_t2; n_cells],
-            d0: vec![d0; n_cells],
-            d2: vec![d2; n_cells],
-            sig_a: vec![sig_t - sig_s0_gg; n_cells],
-            nu_sig_f: vec![0.0; n_cells],
-            kappa_prompt_sig_f: vec![0.0; n_cells],
-            kappa_decay_sig_f: vec![0.0; n_cells],
-            chi: vec![1.0; n_cells],
-            chi_p: vec![1.0; n_cells],
-            chi_d: Vec::new(),
-            beta_i: Vec::new(),
-            inv_vel: vec![1e-8; n_cells],
-            sig_s0_cells: vec![diag_csr; n_cells],
-        }
+            1,
+            0,
+            atome_data::MacroXsArrays {
+                sig_t: vec![sig_t; n_cells],
+                sig_tr: vec![1.0 / (3.0 * d0); n_cells],
+                sig_t2: vec![sig_t2; n_cells],
+                d0: vec![d0; n_cells],
+                d2: vec![d2; n_cells],
+                sig_a: vec![sig_t - sig_s0_gg; n_cells],
+                nu_sig_f: vec![0.0; n_cells],
+                kappa_prompt_sig_f: vec![0.0; n_cells],
+                kappa_decay_sig_f: vec![0.0; n_cells],
+                chi: vec![1.0; n_cells],
+                chi_p: vec![1.0; n_cells],
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                inv_vel: vec![1e-8; n_cells],
+                sig_s0: {
+                    let csr = Arc::new(diag_csr);
+                    vec![csr; n_cells]
+                },
+            },
+        )
+        .unwrap()
     }
 
     fn heterogeneous_xs_by_region(regions: &[usize]) -> MacroXsField {
@@ -1375,35 +1526,38 @@ mod tests {
             d0.push(dd0);
             d2.push(dd2);
             sig_a.push(st - ss0);
-            sig_s0_cells.push(CsrMatrixF64 {
+            sig_s0_cells.push(Arc::new(CsrMatrixF64 {
                 n_rows: 1,
                 n_cols: 1,
                 indptr: vec![0, 1],
                 indices: vec![0],
                 values: vec![ss0],
-            });
+            }));
         }
 
-        MacroXsField {
+        MacroXsField::from_cell_arrays(
             n_cells,
-            n_groups: 1,
-            delayed_groups: 0,
-            sig_t,
-            sig_tr,
-            sig_t2,
-            d0,
-            d2,
-            sig_a,
-            nu_sig_f: vec![0.0; n_cells],
-            kappa_prompt_sig_f: vec![0.0; n_cells],
-            kappa_decay_sig_f: vec![0.0; n_cells],
-            chi: vec![1.0; n_cells],
-            chi_p: vec![1.0; n_cells],
-            chi_d: Vec::new(),
-            beta_i: Vec::new(),
-            inv_vel: vec![1e-8; n_cells],
-            sig_s0_cells,
-        }
+            1,
+            0,
+            atome_data::MacroXsArrays {
+                sig_t,
+                sig_tr,
+                sig_t2,
+                d0,
+                d2,
+                sig_a,
+                nu_sig_f: vec![0.0; n_cells],
+                kappa_prompt_sig_f: vec![0.0; n_cells],
+                kappa_decay_sig_f: vec![0.0; n_cells],
+                chi: vec![1.0; n_cells],
+                chi_p: vec![1.0; n_cells],
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                inv_vel: vec![1e-8; n_cells],
+                sig_s0: sig_s0_cells,
+            },
+        )
+        .unwrap()
     }
 
     fn verify_dense_cholesky_spd(mat: &Bsr2x2MatrixF64) {
@@ -1465,7 +1619,7 @@ mod tests {
             r_edges,
             z_edges,
             rz_regs.clone(),
-            BoundaryCond::Albedo(vec![0.25]),
+            BoundaryCond::albedo([0.25]),
         )
         .unwrap();
         let xs_rz = heterogeneous_xs_by_region(&rz_regs);
@@ -1493,7 +1647,7 @@ mod tests {
             15.0,
             HexSubdivision::Tri(1),
             Some(1e-4),
-            BoundaryCond::Albedo(vec![0.0]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         let xs_hex = heterogeneous_xs_by_region(hex.cell_regions());
@@ -1519,7 +1673,7 @@ mod tests {
             16.0,
             HexSubdivision::Tri(2),
             Some(1e-4),
-            BoundaryCond::Albedo(vec![0.35]),
+            BoundaryCond::albedo([0.35]),
         )
         .unwrap();
         let xs = heterogeneous_xs_by_region(hex.cell_regions());
@@ -1581,7 +1735,7 @@ mod tests {
 
         // 2) Full Hex2D Albedo solve with decoupled phi2 and D2 = 1e10 matches P1 via unified dispatcher
         let mut xs_p1_lim = xs.clone();
-        xs_p1_lim.d2.fill(1.0e10);
+        xs_p1_lim.state_d2_mut().fill(1.0e10);
         let (op_p1_a, mut rhs_p1_a) =
             assemble_within_group(TransportMode::DiffusionP1, &hex, &xs_p1_lim, 0)
                 .unwrap();
@@ -1721,7 +1875,7 @@ mod tests {
             for f in rz.faces_mut() {
                 if let FaceKind::Boundary(bc) = &mut f.kind {
                     let (p0, p2, _, _) = eval_exact(f.center_cm[0], f.center_cm[2]);
-                    *bc = BoundaryCond::MmsFlux(vec![p0, p2]);
+                    *bc = BoundaryCond::mms_flux([p0, p2]);
                 }
             }
             let nc = rz.num_cells();
@@ -1824,7 +1978,7 @@ mod tests {
             for f in hex.faces_mut() {
                 if let FaceKind::Boundary(bc) = &mut f.kind {
                     let (p0, p2, _, _) = eval_exact(f.center_cm[0], f.center_cm[1]);
-                    *bc = BoundaryCond::MmsFlux(vec![p0, p2]);
+                    *bc = BoundaryCond::mms_flux([p0, p2]);
                 }
             }
             let nc = hex.num_cells();
@@ -1926,7 +2080,7 @@ mod tests {
                 if let FaceKind::Boundary(bc) = &mut f.kind {
                     let (p0, p2, _, _) =
                         eval_exact(f.center_cm[0], f.center_cm[1], f.center_cm[2]);
-                    *bc = BoundaryCond::MmsFlux(vec![p0, p2]);
+                    *bc = BoundaryCond::mms_flux([p0, p2]);
                 }
             }
             let nc = hz.num_cells();
@@ -2044,7 +2198,7 @@ mod tests {
         for f in rz.faces_mut() {
             if let FaceKind::Boundary(bc) = &mut f.kind {
                 let (p0, p2, _, _, _) = eval_exact(f.center_cm[0], f.center_cm[2]);
-                *bc = BoundaryCond::MmsFlux(vec![p0, p2]);
+                *bc = BoundaryCond::mms_flux([p0, p2]);
             }
         }
         let nc = rz.num_cells();
@@ -2054,9 +2208,9 @@ mod tests {
         let (mut exact0, mut exact2) = (Vec::with_capacity(nc), Vec::with_capacity(nc));
         for (i, c) in cents.iter().enumerate() {
             let (d0_c, _, _, d2_c, _, _) = eval_d(c[0], c[2]);
-            xs.d0[i] = d0_c;
-            xs.sig_tr[i] = 1.0 / (3.0 * d0_c);
-            xs.d2[i] = d2_c;
+            xs.state_d0_mut()[i] = d0_c;
+            xs.state_sig_tr_mut()[i] = 1.0 / (3.0 * d0_c);
+            xs.state_d2_mut()[i] = d2_c;
             let (p0, p2, _, _, _) = eval_exact(c[0], c[2]);
             exact0.push(p0);
             exact2.push(p2);
@@ -2197,14 +2351,14 @@ mod tests {
                 vec![0.0, r_slab],
                 z_edges,
                 vec![0; nz],
-                BoundaryCond::Albedo(vec![1.0]),
+                BoundaryCond::Reflective,
             )
             .unwrap();
             for f in mesh.faces_mut() {
                 if matches!(f.kind, FaceKind::Boundary(_))
                     && (f.center_cm[2] - h_slab).abs() < 1e-12
                 {
-                    f.kind = FaceKind::Boundary(BoundaryCond::Albedo(vec![alpha]));
+                    f.kind = FaceKind::Boundary(BoundaryCond::albedo([alpha]));
                 }
             }
             let xs = homogeneous_xs(nz, sig_t, sig_s0, sig_t2, d0, d2);
@@ -2324,7 +2478,7 @@ mod tests {
                 if matches!(f.kind, FaceKind::Boundary(_))
                     && (f.center_cm[0] - r_slab).abs() < 1e-12
                 {
-                    f.kind = FaceKind::Boundary(BoundaryCond::Albedo(vec![1.0]));
+                    f.kind = FaceKind::Boundary(BoundaryCond::Reflective);
                 }
             }
             let vols = mesh.cell_volumes();
@@ -2334,9 +2488,9 @@ mod tests {
             let mut ex2 = Vec::with_capacity(nz);
             for (i, c) in cents.iter().enumerate() {
                 if c[2] >= 0.0 {
-                    xs.d0[i] = d0_r;
-                    xs.d2[i] = d2_r;
-                    xs.sig_tr[i] = 1.0 / (3.0 * d0_r);
+                    xs.state_d0_mut()[i] = d0_r;
+                    xs.state_d2_mut()[i] = d2_r;
+                    xs.state_sig_tr_mut()[i] = 1.0 / (3.0 * d0_r);
                 }
                 let (p0, p2, _, _, _) = eval_z(c[2]);
                 ex0.push(p0);
@@ -2397,24 +2551,20 @@ mod tests {
         let r_edges: Vec<f64> = (0..=nr).map(|i| usize_to_f64(i) * 5.0).collect();
         let z_edges: Vec<f64> = (0..=nz).map(|i| usize_to_f64(i) * 10.0).collect();
         let regs: Vec<usize> = (0..(nr * nz)).map(|c| c % 2).collect();
-        let mut mesh = RzMesh::new(
-            r_edges,
-            z_edges,
-            regs.clone(),
-            BoundaryCond::Albedo(vec![0.15]),
-        )
-        .unwrap();
+        let mut mesh =
+            RzMesh::new(r_edges, z_edges, regs.clone(), BoundaryCond::albedo([0.15]))
+                .unwrap();
 
         let nc = mesh.num_cells();
         let mut xs = homogeneous_xs(nc, 0.30, 0.24, 0.27, 1.5, 0.65);
         for (i, &reg) in regs.iter().enumerate() {
             if reg == 1 {
-                xs.sig_t[i] = 0.24;
-                xs.d0[i] = 1.9;
-                xs.d2[i] = 0.85;
-                xs.sig_tr[i] = 1.0 / (3.0 * xs.d0[i]);
-                xs.sig_t2[i] = 0.22;
-                xs.sig_s0_cells[i].values[0] = 0.19;
+                xs.state_sig_t_mut()[i] = 0.24;
+                xs.state_d0_mut()[i] = 1.9;
+                xs.state_d2_mut()[i] = 0.85;
+                xs.state_sig_tr_mut()[i] = 1.0 / (3.0 * xs.state_d0()[i]);
+                xs.state_sig_t2_mut()[i] = 0.22;
+                Arc::make_mut(&mut xs.state_sig_s0_mut()[i]).values[0] = 0.19;
             }
         }
 

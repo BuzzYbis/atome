@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_cram_complex_conjugate_and_reciprocal": {
+        "prover": "z3",
+        "time": 0.004
+      }
+    }
+  }
+}

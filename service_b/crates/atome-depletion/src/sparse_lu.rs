@@ -10,10 +10,12 @@
 
 use crate::DepletionError;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use atome_data::CsrMatrixF64;
 use atome_kernel::bateman::validate_bateman_csr;
 use atome_kernel::cast::u32_to_usize;
+use atome_kernel::cram_lu::{check_complex_pivot_f64, validate_pivot_perm};
 use atome_kernel::csr::csr_row_range;
 
 use crate::c64::{C64, SmithDiv};
@@ -140,11 +142,29 @@ impl SymbolicOrdering {
         })
     }
 
-    /// Returns `true` if `ordering` is dimensionally consistent with an `n x n` matrix.
+    /// Returns `true` if `ordering` is a valid `C39` bijection for an `n x n` matrix.
     #[must_use]
     pub fn is_valid_for(&self, n: usize) -> bool {
-        self.n == n && self.perm.len() == n && self.inv_perm.len() == n
+        self.n == n && validate_pivot_perm(n, &self.perm, &self.inv_perm)
     }
+}
+
+/// Shared symbolic structure of a [`SparseComplexLu`] factorization (`p_row`, `L`/`U` column
+/// sparsity, and fill-reducing [`SymbolicOrdering`]), reference-counted across CRAM poles.
+#[derive(Clone, Debug)]
+struct SymbolicLuPattern {
+    /// Pivot row mapping: `p_row[k]` is the permuted matrix row chosen as pivot at step `k`.
+    p_row: Vec<usize>,
+    /// Lower factor `L` column pointers (`len == n + 1`).
+    l_col_ptr: Vec<usize>,
+    /// Lower factor `L` off-diagonal row indices.
+    l_row_idx: Vec<usize>,
+    /// Upper factor `U` column pointers (`len == n + 1`).
+    u_col_ptr: Vec<usize>,
+    /// Upper factor `U` strictly upper step indices (`s < k`).
+    u_row_idx: Vec<usize>,
+    /// Fill-reducing permutation `P_amd`.
+    ordering: SymbolicOrdering,
 }
 
 /// Sparse complex LU factorization `P_piv * (P_amd * (h A - theta I) * P_amd^T) = L * U`
@@ -153,20 +173,14 @@ impl SymbolicOrdering {
 pub struct SparseComplexLu {
     /// Matrix dimension `n`.
     pub n: usize,
-    /// Pivot row mapping: `p_row[k]` is the permuted matrix row chosen as pivot at step `k`.
-    p_row: Vec<usize>,
-    /// Lower factor `L` stored by columns (`k = 0..n`): unit diagonal at `p_row[k]` is implicit,
-    /// off-diagonal entries record `(matrix_row, l_val)` with `pinv[matrix_row] > k`.
-    l_col_ptr: Vec<usize>,
-    l_row_idx: Vec<usize>,
+    /// Shared symbolic sparsity pattern, pivot sequence, and fill-reducing ordering.
+    pattern: Arc<SymbolicLuPattern>,
+    /// Lower factor `L` off-diagonal values aligned with `pattern.l_row_idx`.
     l_vals: Vec<C64>,
-    /// Upper factor `U` stored by columns (`k = 0..n`): strictly upper `(step_s, u_val)` with `s < k`,
-    /// plus precomputed Smith reciprocal divisors for the diagonal pivots `U_{kk}`.
-    u_col_ptr: Vec<usize>,
-    u_row_idx: Vec<usize>,
+    /// Upper factor `U` strictly upper values aligned with `pattern.u_row_idx`.
     u_vals: Vec<C64>,
+    /// Precomputed Smith reciprocal divisors for the diagonal pivots `U_{kk}`.
     u_diag_div: Vec<SmithDiv>,
-    ordering: SymbolicOrdering,
 }
 
 /// Column-compressed complex matrix `P_amd * (h * A - theta * I) * P_amd^T` (unsorted columns).
@@ -353,9 +367,19 @@ impl LuWork {
         let (mut max_abs, mut max_row) = (-1.0_f64, usize::MAX);
         for &r in &self.unpivoted_rows {
             let xr = self.x[r];
+            if !xr.is_finite() {
+                return Err(DepletionError::NonConverged(format!(
+                    "non-finite candidate pivot in SparseComplexLu at step {k}"
+                )));
+            }
             // |re| + |im| >= hypot(re, im) always; skip hypot when the L1 upper bound cannot beat max_abs.
-            if xr.re.abs() + xr.im.abs() > max_abs || !xr.is_finite() {
+            if xr.re.abs() + xr.im.abs() > max_abs {
                 let mag = xr.abs();
+                if !mag.is_finite() {
+                    return Err(DepletionError::NonConverged(format!(
+                        "non-finite pivot magnitude in SparseComplexLu at step {k}"
+                    )));
+                }
                 if mag > max_abs {
                     max_abs = mag;
                     max_row = r;
@@ -379,9 +403,9 @@ impl LuWork {
         };
 
         let pivot = self.x[ipiv];
-        if !pivot.is_finite() || pivot.is_zero() {
+        if check_complex_pivot_f64(pivot.re, pivot.im, 0.0).is_err() {
             return Err(DepletionError::NonConverged(format!(
-                "singular pivot in SparseComplexLu at step {k}"
+                "singular or non-finite pivot in SparseComplexLu at step {k}"
             )));
         }
         self.pinv[ipiv] = Some(k);
@@ -457,15 +481,17 @@ impl SparseComplexLu {
         if n == 0 {
             return Ok(Self {
                 n: 0,
-                p_row: Vec::new(),
-                l_col_ptr: vec![0],
-                l_row_idx: Vec::new(),
+                pattern: Arc::new(SymbolicLuPattern {
+                    p_row: Vec::new(),
+                    l_col_ptr: vec![0],
+                    l_row_idx: Vec::new(),
+                    u_col_ptr: vec![0],
+                    u_row_idx: Vec::new(),
+                    ordering: ordering.clone(),
+                }),
                 l_vals: Vec::new(),
-                u_col_ptr: vec![0],
-                u_row_idx: Vec::new(),
                 u_vals: Vec::new(),
                 u_diag_div: Vec::new(),
-                ordering: ordering.clone(),
             });
         }
 
@@ -482,15 +508,17 @@ impl SparseComplexLu {
 
         Ok(Self {
             n,
-            p_row: work.p_row,
-            l_col_ptr: work.l_col_ptr,
-            l_row_idx: work.l_row_idx,
+            pattern: Arc::new(SymbolicLuPattern {
+                p_row: work.p_row,
+                l_col_ptr: work.l_col_ptr,
+                l_row_idx: work.l_row_idx,
+                u_col_ptr: work.u_col_ptr,
+                u_row_idx: work.u_row_idx,
+                ordering: ordering.clone(),
+            }),
             l_vals: work.l_vals,
-            u_col_ptr: work.u_col_ptr,
-            u_row_idx: work.u_row_idx,
             u_vals: work.u_vals,
             u_diag_div,
-            ordering: ordering.clone(),
         })
     }
 
@@ -513,7 +541,8 @@ impl SparseComplexLu {
         template: &Self,
     ) -> Result<Self, DepletionError> {
         let n = u32_to_usize(csr.n_rows);
-        if n == 0 || n != template.n || template.ordering != *ordering {
+        let pat = &template.pattern;
+        if n == 0 || n != template.n || pat.ordering != *ordering {
             return Self::factorize_shifted(csr, h_scale, theta_shift, ordering);
         }
         if n >= u32_to_usize(u32::MAX) || u32_to_usize(csr.n_cols) != n {
@@ -544,7 +573,7 @@ impl SparseComplexLu {
         let mut u_vals = vec![C64::ZERO; template.u_vals.len()];
         let mut u_diag_div = Vec::with_capacity(n);
         let mut x = vec![C64::ZERO; n];
-        if template.p_row.iter().any(|&row| row >= n) {
+        if pat.p_row.iter().any(|&row| row >= n) {
             return Self::factorize_shifted(csr, h_scale, theta_shift, ordering);
         }
         let mut in_u_or_l = vec![0_u32; n];
@@ -560,18 +589,18 @@ impl SparseComplexLu {
                 stamp = 1;
             }
             touched.clear();
-            let u_start = template.u_col_ptr[k];
-            let u_end = template.u_col_ptr[k + 1];
-            let l_start = template.l_col_ptr[k];
-            let l_end = template.l_col_ptr[k + 1];
-            let ipiv = template.p_row[k];
+            let u_start = pat.u_col_ptr[k];
+            let u_end = pat.u_col_ptr[k + 1];
+            let l_start = pat.l_col_ptr[k];
+            let l_end = pat.l_col_ptr[k + 1];
+            let ipiv = pat.p_row[k];
 
             // Mark template's expected nonzeros for column k.
             in_u_or_l[ipiv] = stamp;
-            for &step in &template.u_row_idx[u_start..u_end] {
-                in_u_or_l[template.p_row[step]] = stamp;
+            for &step in &pat.u_row_idx[u_start..u_end] {
+                in_u_or_l[pat.p_row[step]] = stamp;
             }
-            for &r in &template.l_row_idx[l_start..l_end] {
+            for &r in &pat.l_row_idx[l_start..l_end] {
                 in_u_or_l[r] = stamp;
             }
 
@@ -591,18 +620,18 @@ impl SparseComplexLu {
             }
 
             // Triangular solve in template's recorded topological order (u_row_idx[u_start..u_end]).
-            for (&step, u_slot) in template.u_row_idx[u_start..u_end]
+            for (&step, u_slot) in pat.u_row_idx[u_start..u_end]
                 .iter()
                 .zip(&mut u_vals[u_start..u_end])
             {
-                let piv_row = template.p_row[step];
+                let piv_row = pat.p_row[step];
                 let x_s = x[piv_row];
                 *u_slot = x_s;
                 if !x_s.is_zero() {
-                    let ls = template.l_col_ptr[step];
-                    let le = template.l_col_ptr[step + 1];
+                    let ls = pat.l_col_ptr[step];
+                    let le = pat.l_col_ptr[step + 1];
                     for (&target, &l_val) in
-                        template.l_row_idx[ls..le].iter().zip(&l_vals[ls..le])
+                        pat.l_row_idx[ls..le].iter().zip(&l_vals[ls..le])
                     {
                         if in_u_or_l[target] != stamp {
                             pattern_ok = false;
@@ -620,17 +649,28 @@ impl SparseComplexLu {
                 return Self::factorize_shifted(csr, h_scale, theta_shift, ordering);
             }
 
-            // Guarded pivot check: confirm template pivot satisfies >= 0.1 * max_abs over unpivoted rows.
+            // Guarded pivot check: confirm template pivot satisfies `C39` non-singularity
+            // and `>= 0.1 * max_abs` over unpivoted rows.
             let pivot = x[ipiv];
-            if !pivot.is_finite() || pivot.is_zero() {
+            let Ok(piv_abs) = check_complex_pivot_f64(pivot.re, pivot.im, 0.0) else {
                 return Self::factorize_shifted(csr, h_scale, theta_shift, ordering);
-            }
-            let piv_abs = pivot.abs();
+            };
             let mut max_abs = piv_abs;
-            for &r in &template.l_row_idx[l_start..l_end] {
+            for &r in &pat.l_row_idx[l_start..l_end] {
                 let xr = x[r];
-                if xr.re.abs() + xr.im.abs() > max_abs || !xr.is_finite() {
+                if !xr.is_finite() {
+                    return Self::factorize_shifted(csr, h_scale, theta_shift, ordering);
+                }
+                if xr.re.abs() + xr.im.abs() > max_abs {
                     let mag = xr.abs();
+                    if !mag.is_finite() {
+                        return Self::factorize_shifted(
+                            csr,
+                            h_scale,
+                            theta_shift,
+                            ordering,
+                        );
+                    }
                     if mag > max_abs {
                         max_abs = mag;
                     }
@@ -642,7 +682,7 @@ impl SparseComplexLu {
 
             let piv_div = SmithDiv::from_divisor(pivot);
             u_diag_div.push(piv_div);
-            for (&r, l_slot) in template.l_row_idx[l_start..l_end]
+            for (&r, l_slot) in pat.l_row_idx[l_start..l_end]
                 .iter()
                 .zip(&mut l_vals[l_start..l_end])
             {
@@ -655,10 +695,10 @@ impl SparseComplexLu {
 
             // Clear dense scratch x on all touched rows.
             x[ipiv] = C64::ZERO;
-            for &step in &template.u_row_idx[u_start..u_end] {
-                x[template.p_row[step]] = C64::ZERO;
+            for &step in &pat.u_row_idx[u_start..u_end] {
+                x[pat.p_row[step]] = C64::ZERO;
             }
-            for &r in &template.l_row_idx[l_start..l_end] {
+            for &r in &pat.l_row_idx[l_start..l_end] {
                 x[r] = C64::ZERO;
             }
             for &r in &touched {
@@ -668,15 +708,10 @@ impl SparseComplexLu {
 
         Ok(Self {
             n,
-            p_row: template.p_row.clone(),
-            l_col_ptr: template.l_col_ptr.clone(),
-            l_row_idx: template.l_row_idx.clone(),
+            pattern: Arc::clone(&template.pattern),
             l_vals,
-            u_col_ptr: template.u_col_ptr.clone(),
-            u_row_idx: template.u_row_idx.clone(),
             u_vals,
             u_diag_div,
-            ordering: ordering.clone(),
         })
     }
 
@@ -690,6 +725,7 @@ impl SparseComplexLu {
         y: &mut [C64],
     ) {
         let n = self.n;
+        let pat = &self.pattern;
         debug_assert_eq!(rhs.len(), n);
         debug_assert_eq!(out.len(), n);
         debug_assert_eq!(w.len(), n);
@@ -697,16 +733,16 @@ impl SparseComplexLu {
 
         // Permute RHS into P_amd * rhs
         for new_i in 0..n {
-            w[new_i] = C64::from_real(rhs[self.ordering.perm[new_i]]);
+            w[new_i] = C64::from_real(rhs[pat.ordering.perm[new_i]]);
         }
 
         // Forward substitution L * y = P_piv * w
         for k in 0..n {
-            let y_k = w[self.p_row[k]];
+            let y_k = w[pat.p_row[k]];
             y[k] = y_k;
             if !y_k.is_zero() {
-                for l_pos in self.l_col_ptr[k]..self.l_col_ptr[k + 1] {
-                    let r = self.l_row_idx[l_pos];
+                for l_pos in pat.l_col_ptr[k]..pat.l_col_ptr[k + 1] {
+                    let r = pat.l_row_idx[l_pos];
                     w[r] = w[r] - self.l_vals[l_pos] * y_k;
                 }
             }
@@ -717,8 +753,8 @@ impl SparseComplexLu {
             let z_k = self.u_diag_div[k].div_num(y[k]);
             w[k] = z_k;
             if !z_k.is_zero() {
-                for u_pos in self.u_col_ptr[k]..self.u_col_ptr[k + 1] {
-                    let s = self.u_row_idx[u_pos];
+                for u_pos in pat.u_col_ptr[k]..pat.u_col_ptr[k + 1] {
+                    let s = pat.u_row_idx[u_pos];
                     y[s] = y[s] - self.u_vals[u_pos] * z_k;
                 }
             }
@@ -726,7 +762,7 @@ impl SparseComplexLu {
 
         // Unpermute out = P_amd^T * z
         for new_i in 0..n {
-            out[self.ordering.perm[new_i]] = w[new_i];
+            out[pat.ordering.perm[new_i]] = w[new_i];
         }
     }
 

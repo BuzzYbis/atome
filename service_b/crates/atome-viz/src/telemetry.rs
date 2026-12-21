@@ -85,23 +85,18 @@ impl TelemetryWriter {
                 "TelemetryRow contains non-finite value".to_owned(),
             ));
         }
-        let fmt_opt = |v: Option<f64>| match v {
-            Some(x) => format!("{x:.12e}"),
-            None => String::new(),
-        };
-        writeln!(
+        write!(
             self.writer,
-            "{:.12e},{:.12e},{:.12e},{:.12e},{},{},{},{},{}",
-            row.t_s,
-            row.k_eff,
-            row.rho_pcm,
-            row.power_rel,
-            fmt_opt(row.t_fuel_max_k),
-            fmt_opt(row.t_clad_max_k),
-            fmt_opt(row.t_na_max_k),
-            fmt_opt(row.min_boil_margin_k),
-            fmt_opt(row.z_cr_cm),
+            "{:.12e},{:.12e},{:.12e},{:.12e}",
+            row.t_s, row.k_eff, row.rho_pcm, row.power_rel,
         )?;
+        for v in opt {
+            match v {
+                Some(x) => write!(self.writer, ",{x:.12e}")?,
+                None => self.writer.write_all(b",")?,
+            }
+        }
+        self.writer.write_all(b"\n")?;
         Ok(())
     }
 

@@ -7,8 +7,9 @@
 //! SHA-256 on write and recorded in `manifest.json`; [`read_cpu_oracle_dir`] recomputes
 //! every digest before deserializing to reject tampered or mismatched fixtures.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Component, Path, PathBuf};
 
 use crate::IoError;
 use serde::de::DeserializeOwned;
@@ -261,27 +262,80 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// Pretty-prints `value` as JSON to `path` and returns its lowercase SHA-256 hex digest.
+/// Streaming writer computing a SHA-256 digest while forwarding bytes to an inner `Write`.
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(mut self) -> Result<String, IoError> {
+        self.inner.flush()?;
+        let digest = self.hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        Ok(out)
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Rejects absolute paths, parent traversals (`..`), path separators, or NUL bytes in manifest
+/// suite filenames so `dir.join(file)` can never escape `dir`.
+fn validate_suite_filename(file: &str) -> Result<(), IoError> {
+    if file.is_empty() || file.contains('/') || file.contains('\\') || file.contains('\0')
+    {
+        return Err(IoError::InvalidInput(format!(
+            "unsafe oracle suite filename '{file}'"
+        )));
+    }
+    let mut comps = Path::new(file).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(IoError::InvalidInput(format!(
+            "unsafe oracle suite filename '{file}'"
+        ))),
+    }
+}
+
+/// Streams `value` as JSON directly to `path` via a buffered hashing writer (avoiding full-file
+/// RAM buffering) and returns its lowercase SHA-256 hex digest.
 fn write_json_and_hash<T: Serialize>(path: &Path, value: &T) -> Result<String, IoError> {
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| IoError::InvalidInput(format!("oracle json serialize: {e}")))?;
-    fs::write(path, &bytes).map_err(|e| {
-        IoError::InvalidInput(format!("oracle write {}: {e}", path.display()))
-    })?;
-    Ok(sha256_hex_bytes(&bytes))
+    let file = File::create(path)?;
+    let mut writer = HashingWriter::new(BufWriter::with_capacity(65_536, file));
+    serde_json::to_writer(&mut writer, value)?;
+    writer.finish()
 }
 
 /// Writes all 4 CPU-oracle golden fixture suites and seals them into `manifest.json` with SHA-256.
 ///
 /// # Errors
-/// Returns [`IoError::InvalidInput`] if directory creation, serialization, or file writing fails.
+/// Returns [`IoError::StdIo`] or [`IoError::Json`] if directory creation, serialization, or file writing fails.
 pub fn write_cpu_oracle_dir(
     dir: &Path,
     artifacts: &CpuOracleArtifacts,
 ) -> Result<PathBuf, IoError> {
-    fs::create_dir_all(dir).map_err(|e| {
-        IoError::InvalidInput(format!("oracle mkdir {}: {e}", dir.display()))
-    })?;
+    fs::create_dir_all(dir)?;
 
     let spmv_file = "spmv_1g_33g_tri1.json";
     let spx_file = "spx_919_steady_pins.json";
@@ -347,8 +401,8 @@ pub struct LoadedCpuOracle {
     pub subchannel_slot: SubchannelOracleSuiteJson,
 }
 
-/// Reads one suite listed in `manifest`, rejecting missing entries or SHA-256 mismatches
-/// before JSON deserialization.
+/// Reads one suite listed in `manifest`, rejecting unsafe filenames, missing entries, or
+/// SHA-256 mismatches before JSON deserialization.
 fn read_verified_suite<T: DeserializeOwned>(
     dir: &Path,
     manifest: &CpuOracleManifest,
@@ -363,36 +417,28 @@ fn read_verified_suite<T: DeserializeOwned>(
                 "oracle manifest missing suite '{expected_suite}'"
             ))
         })?;
+    validate_suite_filename(&entry.file)?;
     let path = dir.join(&entry.file);
-    let bytes = fs::read(&path).map_err(|e| {
-        IoError::InvalidInput(format!("oracle read {}: {e}", path.display()))
-    })?;
+    let bytes = fs::read(&path)?;
     let actual_sha = sha256_hex_bytes(&bytes);
     if actual_sha != entry.sha256 {
-        return Err(IoError::InvalidInput(format!(
+        return Err(IoError::Integrity(format!(
             "oracle SHA-256 mismatch for {}: expected {}, got {actual_sha}",
             entry.file, entry.sha256
         )));
     }
-    serde_json::from_slice(&bytes).map_err(|e| {
-        IoError::InvalidInput(format!("oracle json parse {}: {e}", path.display()))
-    })
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Reads and SHA-256 verifies all 4 CPU-oracle suites from `dir/manifest.json`.
 ///
 /// # Errors
-/// Returns [`IoError::InvalidInput`] if any file is missing, unreadable, malformed, or fails
+/// Returns [`IoError::StdIo`], [`IoError::Json`], [`IoError::InvalidInput`], or
+/// [`IoError::Integrity`] if any file is missing, unreadable, unsafe, malformed, or fails
 /// SHA-256 verification against `manifest.json`.
 pub fn read_cpu_oracle_dir(dir: &Path) -> Result<LoadedCpuOracle, IoError> {
-    let manifest_bytes = fs::read(dir.join("manifest.json")).map_err(|e| {
-        IoError::InvalidInput(format!(
-            "oracle read {}: {e}",
-            dir.join("manifest.json").display()
-        ))
-    })?;
-    let manifest: CpuOracleManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| IoError::InvalidInput(format!("oracle parse manifest.json: {e}")))?;
+    let manifest_bytes = fs::read(dir.join("manifest.json"))?;
+    let manifest: CpuOracleManifest = serde_json::from_slice(&manifest_bytes)?;
     let spmv = read_verified_suite(dir, &manifest, "spmv_1g_33g_tri1")?;
     let spx = read_verified_suite(dir, &manifest, "spx_919_steady_pins")?;
     let cram16 = read_verified_suite(dir, &manifest, "cram16_batched_64zones")?;
@@ -495,7 +541,25 @@ mod tests {
 
         fs::write(dir.join("spmv_1g_33g_tri1.json"), b"{\"tampered\":true}")
             .expect("tamper");
-        assert!(read_cpu_oracle_dir(&dir).is_err());
+        assert!(matches!(
+            read_cpu_oracle_dir(&dir),
+            Err(IoError::Integrity(_))
+        ));
+
+        // Reject path traversal and absolute paths in manifest suite filenames.
+        for evil in ["../outside.json", "/etc/passwd", "sub/file.json", ".."] {
+            let mut bad_manifest = loaded.manifest.clone();
+            bad_manifest.suites[0].file = evil.to_owned();
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec(&bad_manifest).expect("serialize bad manifest"),
+            )
+            .expect("write bad manifest");
+            assert!(
+                matches!(read_cpu_oracle_dir(&dir), Err(IoError::InvalidInput(_))),
+                "expected InvalidInput for traversal filename '{evil}'"
+            );
+        }
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

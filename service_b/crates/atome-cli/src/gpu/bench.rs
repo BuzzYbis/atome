@@ -688,52 +688,6 @@ fn compute_spx_real_m8b_powers_and_flows(
     })
 }
 
-/// Builds normalized per-pin power factors for `sa_idx` by modulating ring form factors `sa_ff`
-/// with a clamped hex-neighbor power gradient tilt (`[0.65, 1.35]`).
-fn build_sa_pin_factors_from_sp3(
-    map: &atome_data::CoreMap,
-    sa_powers_w: &[f64],
-    sa_idx: usize,
-    graph: &SubchannelGraph,
-    qr_map: &HashMap<(i32, i32), usize>,
-    sa_ff: &[f64],
-) -> Vec<f64> {
-    let sa = &map.assemblies[sa_idx];
-    let p_sa = sa_powers_w[sa_idx].max(1.0);
-    let dirs = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
-    let sqrt3_half = 0.5 * 3.0_f64.sqrt();
-    let mut gx = 0.0_f64;
-    let mut gy = 0.0_f64;
-    for (dq, dr) in dirs {
-        if let Some(&nbr) = qr_map.get(&(sa.q + dq, sa.r + dr)) {
-            let ux = f64::from(dq) + 0.5 * f64::from(dr);
-            let uy = sqrt3_half * f64::from(dr);
-            let rel = ((sa_powers_w[nbr] - p_sa) / p_sa).clamp(-0.6, 0.6);
-            gx += rel * ux / 3.0;
-            gy += rel * uy / 3.0;
-        }
-    }
-    let half_flat = 0.5 * graph.bundle.d_flat_in_m;
-    let mut factors = Vec::with_capacity(graph.n_pins);
-    for p in 0..graph.n_pins {
-        let base_f = sa_ff
-            .get(graph.pin_ring_major_index(p))
-            .copied()
-            .unwrap_or(1.0);
-        let xr = graph.pin_x_m[p] / half_flat;
-        let yr = graph.pin_y_m[p] / half_flat;
-        let tilt = (1.0 + 0.25 * (gx * xr + gy * yr)).clamp(0.65, 1.35);
-        factors.push(base_f * tilt);
-    }
-    let f_mean = factors.iter().sum::<f64>() / usize_to_f64(graph.n_pins);
-    if f_mean > 0.0 {
-        for v in &mut factors {
-            *v /= f_mean;
-        }
-    }
-    factors
-}
-
 /// Conservatively rebins nodal axial powers `[W]` from non-uniform `z_edges_src` onto `nz_out`
 /// uniform layers by exact interval overlap, renormalizing to preserve total assembly power.
 fn resample_axial_profile_conservative(
@@ -815,13 +769,13 @@ fn build_group_tier2b_inputs(
         let p_e = usize::try_from(conf1.sa_pin_offsets[sa_idx + 1])
             .map_err(|_| "tier2b pin offset overflow".to_owned())?;
         let sa_ff = &conf1.pin_form_factors[p_s..p_e];
-        let pin_factors = build_sa_pin_factors_from_sp3(
+        let pin_factors = crate::pin_tilt::build_sa_pin_factors(
             &conf1.map,
             sa_powers_w,
             sa_idx,
             graph,
             qr_map,
-            sa_ff,
+            Some(sa_ff),
         );
         let ax_nodes = resample_axial_profile_conservative(
             z_edges,
@@ -1017,10 +971,7 @@ fn run_tier2b_full_core_th(
     let dz_th = vec![z_total_m / usize_to_f64(nz_th); nz_th];
     let cfg = SubchannelConfig::default();
 
-    let mut qr_map = HashMap::with_capacity(conf1.map.assemblies.len());
-    for (idx, sa) in conf1.map.assemblies.iter().enumerate() {
-        qr_map.insert((sa.q, sa.r), idx);
-    }
+    let qr_map = crate::pin_tilt::build_qr_map(&conf1.map);
 
     let mox_graph = SubchannelGraph::superphenix_mox_271()
         .map_err(|e| format!("mox graph: {e:?}"))?;
@@ -2119,7 +2070,6 @@ mod tests {
     fn cuda_feature_gate_m8b_real_pin_tilt_c3_and_viz_offset() {
         use atome_data::{AssemblyEntry, AssemblyZone, ControlRodBank, CoreMap};
         use atome_th::SubchannelGraph;
-        use std::collections::HashMap;
 
         let make_sa = |index: usize, q: i32, r: i32| AssemblyEntry {
             index,
@@ -2158,15 +2108,17 @@ mod tests {
         for power in sa_powers.iter_mut().skip(7) {
             *power = 8.0e6;
         }
-        let mut qr_map = HashMap::new();
-        for (i, a) in map.assemblies.iter().enumerate() {
-            qr_map.insert((a.q, a.r), i);
-        }
+        let qr_map = crate::pin_tilt::build_qr_map(&map);
         let graph = SubchannelGraph::superphenix_mox_271().expect("mox graph");
         let unit_ff = vec![1.0_f64; graph.n_pins];
 
-        let f_center = super::build_sa_pin_factors_from_sp3(
-            &map, &sa_powers, 0, &graph, &qr_map, &unit_ff,
+        let f_center = crate::pin_tilt::build_sa_pin_factors(
+            &map,
+            &sa_powers,
+            0,
+            &graph,
+            &qr_map,
+            Some(&unit_ff),
         );
         for &f in &f_center {
             assert!(
@@ -2178,8 +2130,13 @@ mod tests {
         let orbit = [7_usize, 8_usize, 9_usize];
         let mut f_orbits = Vec::new();
         for &idx in &orbit {
-            let mut fs = super::build_sa_pin_factors_from_sp3(
-                &map, &sa_powers, idx, &graph, &qr_map, &unit_ff,
+            let mut fs = crate::pin_tilt::build_sa_pin_factors(
+                &map,
+                &sa_powers,
+                idx,
+                &graph,
+                &qr_map,
+                Some(&unit_ff),
             );
             fs.sort_by(f64::total_cmp);
             f_orbits.push(fs);

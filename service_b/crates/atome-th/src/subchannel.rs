@@ -26,7 +26,7 @@ use atome_kernel::channel::check_boiling_alarm_f64;
 use atome_kernel::closures::ct_regime_bounds_f64;
 use atome_kernel::subchannel::{
     ct_wire_mixing_f64, pin_shell_soa_len, subchannel_soa_len,
-    validate_pin_subchannel_map_i32, validate_subchannel_csr_i32,
+    validate_pin_subchannel_map_i32, validate_subchannel_csr_symmetric_i32,
 };
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -419,7 +419,7 @@ fn validate_assembly_spec(spec: &SubchannelAssemblySpec) -> Result<(), ThError> 
             "invalid orifice loss or boiling margin".to_owned(),
         ));
     }
-    if !validate_subchannel_csr_i32(g.n_sub, &g.adj_row_ptr, &g.adj_col_idx)
+    if !validate_subchannel_csr_symmetric_i32(g.n_sub, &g.adj_row_ptr, &g.adj_col_idx)
         || !validate_pin_subchannel_map_i32(
             g.n_pins,
             g.n_sub,
@@ -585,6 +585,8 @@ fn solve_subchannel_layer_enthalpy(
     }
     let h_ref = h_bot[0].abs().max(1.0e5);
     let q_scale = c.q_ref_w.max(mdot_sub[0] * h_ref * 1.0e-2).max(1.0);
+    let u_scale = (c.mix_coeff + c.cond_coeff) * c.dz_m;
+    let sw_scale = c.swirl_coeff * c.dz_m;
 
     for _sweep in 0..cfg.max_layer_iters {
         let mut max_rel = 0.0_f64;
@@ -604,7 +606,7 @@ fn solve_subchannel_layer_enthalpy(
                 )
             {
                 let nbr = usize::try_from(col_i).unwrap_or(0);
-                let u_ij = (c.mix_coeff + c.cond_coeff) * c.dz_m * g_over_d;
+                let u_ij = u_scale * g_over_d;
                 res += u_ij * (t_cur[i] - t_cur[nbr]);
                 diag += u_ij / cp_cur[i];
 
@@ -612,7 +614,7 @@ fn solve_subchannel_layer_enthalpy(
                 if sd != 0.0 {
                     // Upwind perimeter swirl: outgoing (`sd > 0`) stays implicit on diag;
                     // incoming (`sd < 0`) pulls neighbor enthalpy explicitly into the residual.
-                    let m_swirl = c.swirl_coeff * gap_w * c.dz_m;
+                    let m_swirl = sw_scale * gap_w;
                     if sd > 0.0 {
                         m_sw_net += m_swirl;
                         diag += m_swirl;
@@ -625,11 +627,25 @@ fn solve_subchannel_layer_enthalpy(
             if m_sw_net != 0.0 {
                 res += m_sw_net * h_cur[i];
             }
-            let dh = -res / diag;
+            if !diag.is_finite() || diag <= 1.0e-30 || !res.is_finite() {
+                return Err(ThError::NonConverged(format!(
+                    "subchannel layer enthalpy singular or non-finite diagonal at subchannel {i}"
+                )));
+            }
+            let raw_dh = -res / diag;
+            let (h_lo_b, h_hi_b) = SodiumFinkLeibowitz::enthalpy_bounds();
+            let mut alpha = 1.0_f64;
+            let h_cand = h_cur[i] + raw_dh;
+            if h_cand < h_lo_b.get() && raw_dh < 0.0 {
+                alpha = 0.5 * (h_lo_b.get() - h_cur[i]) / raw_dh;
+            } else if h_cand > h_hi_b.get() && raw_dh > 0.0 {
+                alpha = 0.5 * (h_hi_b.get() - h_cur[i]) / raw_dh;
+            }
+            let dh = alpha * raw_dh;
             h_cur[i] += dh;
             t_cur[i] = c
                 .eos
-                .temp_from_hp(JPerKg::new(h_cur[i]), c.p_layer_pa)?
+                .temp_from_hp_with_guess(JPerKg::new(h_cur[i]), c.p_layer_pa, t_cur[i])?
                 .get();
             cp_cur[i] = c.eos.specific_heat(Kelvin::new(t_cur[i]))?;
             max_rel = max_rel.max(dh.abs() / h_ref).max(res.abs() / q_scale);
@@ -677,6 +693,7 @@ fn eval_subchannel_dp_and_margins(
     spec: &SubchannelAssemblySpec,
     eos: SodiumFinkLeibowitz,
     mdot_sa_kg_s: f64,
+    rho_in: f64,
     p_out_pa: f64,
     t_na_sub_k: &[f64],
     rho_na_sub: &[f64],
@@ -708,7 +725,6 @@ fn eval_subchannel_dp_and_margins(
         p_layer[iz] = p_out_pa + cum_dp + 0.5 * cell_dp;
         cum_dp += cell_dp;
     }
-    let rho_in = rho_na_sub[0];
     let u_in = mdot_sa_kg_s / (rho_in * a_c);
     let total_dp = cum_dp + spec.k_orif_inlet * 0.5 * rho_in * u_in * u_in;
 
@@ -725,6 +741,40 @@ fn eval_subchannel_dp_and_margins(
     Ok((total_dp, min_margin))
 }
 
+/// Evaluates axial layer convective HTCs `[W/(m^2*K)]` from pin-coolant temperatures and
+/// subchannel sodium densities at `mdot_sa_kg_s` and reference pressure `p_ref`.
+fn eval_pin_layer_h_conv(
+    spec: &SubchannelAssemblySpec,
+    eos: SodiumFinkLeibowitz,
+    mdot_sa_kg_s: f64,
+    p_ref: Pascal,
+    t_na_pin: &[f64],
+    rho_na_sub: &[f64],
+) -> Result<Vec<f64>, ThError> {
+    let n_pins = spec.graph.n_pins;
+    let n_axial = spec.dz_m.len();
+    let a_c = spec.graph.bundle.a_flow_m2;
+    let mut h_conv_layer = vec![0.0_f64; n_axial];
+    for (iz, h_slot) in h_conv_layer.iter_mut().enumerate() {
+        let t_avg: f64 =
+            t_na_pin.iter().skip(iz).step_by(n_axial).sum::<f64>() / usize_to_f64(n_pins);
+        let rho_avg: f64 = rho_na_sub.iter().skip(iz).step_by(n_axial).sum::<f64>()
+            / usize_to_f64(spec.graph.n_sub);
+        let k_na = eos.thermal_conductivity(Kelvin::new(t_avg), p_ref)?;
+        let cp_na = eos.specific_heat(Kelvin::new(t_avg))?;
+        let u_b = mdot_sa_kg_s / (rho_avg * a_c);
+        let pe = rho_avg * cp_na * u_b * spec.graph.bundle.d_h_m / k_na;
+        let (h_c, _) = spec.nusselt.eval_h_conv(
+            spec.graph.bundle.p_over_d,
+            pe,
+            k_na,
+            spec.graph.bundle.d_h_m,
+        )?;
+        *h_slot = h_c;
+    }
+    Ok(h_conv_layer)
+}
+
 /// Computes perimeter-weighted coolant `T_Na` per pin from `pin_sub` CSR and solves all radial
 /// pins in parallel via `TDMA` (steady or implicit transient step).
 #[allow(
@@ -736,16 +786,16 @@ fn gather_pin_coolant_and_solve_pins(
     spec: &SubchannelAssemblySpec,
     eos: SodiumFinkLeibowitz,
     mdot_sa_kg_s: f64,
+    p_ref: Pascal,
     t_na_sub_k: &[f64],
     rho_na_sub: &[f64],
     pin_power_w: &[f64],
-    prev_step: Option<(&SubchannelAssemblySolution, f64)>,
+    prev_step: Option<(&SubchannelAssemblySolution, Option<&[f64]>, f64)>,
     cfg: &SubchannelConfig,
 ) -> Result<SubchannelPinFields, ThError> {
     let n_pins = spec.graph.n_pins;
     let n_axial = spec.dz_m.len();
     let n_radial = spec.pin_mesh.geom.n_radial();
-    let a_c = spec.graph.bundle.a_flow_m2;
     let v_fuel_per_m = spec.pin_mesh.area_fuel;
 
     let mut t_na_pin = vec![0.0_f64; n_pins * n_axial];
@@ -772,24 +822,19 @@ fn gather_pin_coolant_and_solve_pins(
         });
     }
 
-    let mut h_conv_layer = vec![0.0_f64; n_axial];
-    for (iz, h_slot) in h_conv_layer.iter_mut().enumerate() {
-        let t_avg: f64 =
-            t_na_pin.iter().skip(iz).step_by(n_axial).sum::<f64>() / usize_to_f64(n_pins);
-        let rho_avg: f64 = rho_na_sub.iter().skip(iz).step_by(n_axial).sum::<f64>()
-            / usize_to_f64(spec.graph.n_sub);
-        let k_na = eos.thermal_conductivity(Kelvin::new(t_avg), Pascal::new(2.0e5))?;
-        let cp_na = eos.specific_heat(Kelvin::new(t_avg))?;
-        let u_b = mdot_sa_kg_s / (rho_avg * a_c);
-        let pe = rho_avg * cp_na * u_b * spec.graph.bundle.d_h_m / k_na;
-        let (h_c, _) = spec.nusselt.eval_h_conv(
-            spec.graph.bundle.p_over_d,
-            pe,
-            k_na,
-            spec.graph.bundle.d_h_m,
-        )?;
-        *h_slot = h_c;
-    }
+    let h_conv_layer =
+        eval_pin_layer_h_conv(spec, eos, mdot_sa_kg_s, p_ref, &t_na_pin, rho_na_sub)?;
+    let h_conv_prev_layer = match prev_step {
+        Some((prev_sol, _, _)) => Some(eval_pin_layer_h_conv(
+            spec,
+            eos,
+            prev_sol.mdot_sa_kg_s,
+            p_ref,
+            &prev_sol.t_na_pin_k,
+            &prev_sol.rho_na_sub_kg_m3,
+        )?),
+        None => None,
+    };
 
     let pin_rows: Vec<Result<Vec<PinSolution>, ThError>> = (0..n_pins)
         .into_par_iter()
@@ -798,20 +843,24 @@ fn gather_pin_coolant_and_solve_pins(
             |ws, pin| {
                 let mut row = Vec::with_capacity(n_axial);
                 for iz in 0..n_axial {
-                    let q_dens =
-                        pin_power_w[pin * n_axial + iz] / (v_fuel_per_m * spec.dz_m[iz]);
-                    let t_na_k = t_na_pin[pin * n_axial + iz];
-                    let sol = if let Some((prev_sol, dt_s)) = prev_step {
-                        let p_idx = pin * n_axial + iz;
+                    let p_idx = pin * n_axial + iz;
+                    let inv_v = 1.0 / (v_fuel_per_m * spec.dz_m[iz]);
+                    let q_dens = pin_power_w[p_idx] * inv_v;
+                    let t_na_k = t_na_pin[p_idx];
+                    let sol = if let Some((prev_sol, prev_pow, dt_s)) = prev_step {
                         let off = p_idx * n_radial;
+                        let q_prev_dens = prev_pow.map_or(q_dens, |pp| pp[p_idx] * inv_v);
+                        let h_prev = h_conv_prev_layer
+                            .as_ref()
+                            .map_or(h_conv_layer[iz], |hp| hp[iz]);
                         solve_pin_step(
                             &spec.pin_mesh,
                             &prev_sol.t_pin_shells_k[off..off + n_radial],
-                            q_dens,
+                            q_prev_dens,
                             q_dens,
                             prev_sol.t_na_pin_k[p_idx],
                             t_na_k,
-                            h_conv_layer[iz],
+                            h_prev,
                             h_conv_layer[iz],
                             dt_s,
                             &spec.fuel,
@@ -1027,7 +1076,60 @@ pub fn solve_subchannel_assembly_step(
         mdot_sa_kg_s,
         t_in_k,
         p_out_pa,
-        Some((prev, dt_s)),
+        Some((prev, None, dt_s)),
+        cfg,
+    )
+}
+
+/// Solves one implicit step `[t_n, t_{n+1}]` supplying explicit prior-step pin powers
+/// `prev_pin_power_w` `[W]` so Crank–Nicolson radial pins retain full second-order `O(dt^2)`
+/// accuracy across power ramps.
+///
+/// # Errors
+/// Returns [`ThError`] on invalid dimensions, failed convergence, boiling, or fuel/clad melting.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public implicit subchannel step entry point taking previous solution, previous/current powers, and BCs"
+)]
+pub fn solve_subchannel_assembly_step_with_prev_power(
+    spec: &SubchannelAssemblySpec,
+    prev: &SubchannelAssemblySolution,
+    prev_pin_power_w: &[f64],
+    pin_power_w: &[f64],
+    mdot_sa_kg_s: f64,
+    t_in_k: f64,
+    p_out_pa: f64,
+    dt_s: f64,
+    cfg: &SubchannelConfig,
+) -> Result<SubchannelAssemblySolution, ThError> {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return Err(ThError::InvalidInput(format!(
+            "dt_s={dt_s} must be finite and > 0"
+        )));
+    }
+    if prev.n_sub != spec.graph.n_sub
+        || prev.n_pins != spec.graph.n_pins
+        || prev.n_axial != spec.dz_m.len()
+        || prev.n_radial != spec.pin_mesh.geom.n_radial()
+    {
+        return Err(ThError::InvalidInput(
+            "previous SubchannelAssemblySolution dimensions mismatch spec".to_owned(),
+        ));
+    }
+    if prev_pin_power_w.len() != spec.graph.n_pins * spec.dz_m.len()
+        || prev_pin_power_w.iter().any(|&p| !p.is_finite() || p < 0.0)
+    {
+        return Err(ThError::InvalidInput(
+            "invalid prev_pin_power_w length or entry".to_owned(),
+        ));
+    }
+    solve_subchannel_assembly_impl(
+        spec,
+        pin_power_w,
+        mdot_sa_kg_s,
+        t_in_k,
+        p_out_pa,
+        Some((prev, Some(prev_pin_power_w), dt_s)),
         cfg,
     )
 }
@@ -1074,25 +1176,15 @@ fn march_subchannel_axial_layers(
         .map(|(&gw, &d)| gw / d)
         .collect();
 
-    for iz in 0..n_axial {
+    let mut t_layer_est = t_in_k;
+    for (iz, mu_slot) in mu_layer.iter_mut().enumerate().take(n_axial) {
         gather_layer_subchannel_heat(&spec.graph, pin_power_w, iz, n_axial, &mut q_sub);
-        if iz > 0 {
-            for sc in 0..n_sub {
-                h_bot[sc] = h_na_sub[sc * n_axial + iz - 1];
-            }
-        }
         h_cur.copy_from_slice(&h_bot);
-        let t_layer_est = if iz == 0 {
-            t_in_k
-        } else {
-            t_na_sub.iter().skip(iz - 1).step_by(n_axial).sum::<f64>()
-                / usize_to_f64(n_sub)
-        };
         let tk = Kelvin::new(t_layer_est);
         let rho_l = eos.density(tk, p_ref)?;
         let cp_l = eos.specific_heat(tk)?;
         let k_l = eos.thermal_conductivity(tk, p_ref)?;
-        mu_layer[iz] = eos.viscosity(tk, p_ref)?;
+        *mu_slot = eos.viscosity(tk, p_ref)?;
 
         let (hp_opt, cap_opt) = if let Some((prev, dt_s)) = prev_step {
             for sc in 0..n_sub {
@@ -1142,12 +1234,16 @@ fn march_subchannel_axial_layers(
             &mut t_cur,
             &mut cp_cur,
         )?;
+        let mut t_sum = 0.0_f64;
         for sc in 0..n_sub {
             let idx = sc * n_axial + iz;
             h_na_sub[idx] = h_cur[sc];
             t_na_sub[idx] = t_cur[sc];
+            t_sum += t_cur[sc];
             rho_na_sub[idx] = eos.density(Kelvin::new(t_cur[sc]), p_ref)?;
         }
+        h_bot.copy_from_slice(&h_cur);
+        t_layer_est = t_sum / usize_to_f64(n_sub);
     }
     Ok(SubchannelFluidFields {
         h_na_sub,
@@ -1168,7 +1264,7 @@ fn solve_subchannel_assembly_impl(
     mdot_sa_kg_s: f64,
     t_in_k: f64,
     p_out_pa: f64,
-    prev_step: Option<(&SubchannelAssemblySolution, f64)>,
+    prev_step: Option<(&SubchannelAssemblySolution, Option<&[f64]>, f64)>,
     cfg: &SubchannelConfig,
 ) -> Result<SubchannelAssemblySolution, ThError> {
     validate_assembly_spec(spec)?;
@@ -1213,7 +1309,7 @@ fn solve_subchannel_assembly_impl(
         rho_in,
         mu_in,
         mix,
-        prev_step,
+        prev_step.map(|(p, _, dt)| (p, dt)),
         cfg,
     )?;
 
@@ -1223,7 +1319,7 @@ fn solve_subchannel_assembly_impl(
         .enumerate()
         .map(|(sc, &m)| m * (fluid.h_na_sub[sc * n_axial + n_axial - 1] - h_in))
         .sum();
-    let storage_w = if let Some((prev, dt_s)) = prev_step {
+    let storage_w = if let Some((prev, _, dt_s)) = prev_step {
         let mut s_w = 0.0_f64;
         for sc in 0..n_sub {
             for iz in 0..n_axial {
@@ -1250,6 +1346,7 @@ fn solve_subchannel_assembly_impl(
         spec,
         eos,
         mdot_sa_kg_s,
+        rho_in,
         p_out_pa,
         &fluid.t_na_sub,
         &fluid.rho_na_sub,
@@ -1259,6 +1356,7 @@ fn solve_subchannel_assembly_impl(
         spec,
         eos,
         mdot_sa_kg_s,
+        p_ref,
         &fluid.t_na_sub,
         &fluid.rho_na_sub,
         pin_power_w,
@@ -1314,7 +1412,7 @@ mod tests {
         assert_eq!(mox.n_sub, 546);
         assert_eq!((mox.n_interior, mox.n_edge, mox.n_corner), (486, 54, 6));
         assert_eq!(mox.adj_row_ptr.len(), 547);
-        assert!(validate_subchannel_csr_i32(
+        assert!(validate_subchannel_csr_symmetric_i32(
             mox.n_sub,
             &mox.adj_row_ptr,
             &mox.adj_col_idx

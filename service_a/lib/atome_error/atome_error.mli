@@ -13,7 +13,7 @@
 
     Values carrying [float#] fields are mixed blocks: polymorphic [compare], [(=)],
     [Hashtbl.hash] and [Marshal] raise [Invalid_argument] on them. Match on constructors
-    or compare the rendered [to_string] instead (e.g. in tests). *)
+    or use each submodule's [equal] function (or rendered [to_string]) instead. *)
 
 (* - modules section - *)
 
@@ -23,6 +23,9 @@ module Annulus_status : sig
   type t : immediate =
     | Ok
     | Invalid_radii
+
+  (* functions *)
+  val equal : t -> t -> bool
 end
 
 (** Zero-alloc status enum for CSR structural and finiteness checks. *)
@@ -37,7 +40,11 @@ module Csr_status : sig
     | Values_length_mismatch
     | Indptr_not_monotonic
     | Column_index_out_of_bounds
+    | Unsorted_column_index
     | Non_finite_value
+
+  (* functions *)
+  val equal : t -> t -> bool
 end
 
 (** Nuclide ZAI bounds errors. *)
@@ -50,6 +57,7 @@ module Nuclide_id : sig
     | Lfp_zai_out_of_bounds of int
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -77,6 +85,7 @@ module Endf_record : sig
     | Invalid_nuclide of Nuclide_id.t
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -90,6 +99,7 @@ module Mf1_mt458 : sig
     | Endf_error of Endf_record.t
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -122,6 +132,7 @@ module Mf8_mt454_459 : sig
     | Endf_error of Endf_record.t
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -162,10 +173,12 @@ module Mf8_mt457 : sig
         ; dev : float#
         }
 
+  val equal_rtyp : rtyp_error -> rtyp_error -> bool
   val pp_rtyp : Format.formatter -> rtyp_error -> unit
   val rtyp_to_string : rtyp_error -> string
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -273,6 +286,7 @@ module Errorr : sig
     | Missing_mf1_mt451
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -361,6 +375,7 @@ module Gendf : sig
         }
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -397,6 +412,7 @@ module Escape_xs : sig
         }
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -432,6 +448,7 @@ module Validate : sig
         }
     | Indptr_not_monotonic of int
     | Column_index_out_of_bounds of int
+    | Unsorted_column_index of int
     | Non_finite_value of int
 
   type csr_error : immutable_data =
@@ -592,11 +609,39 @@ module Validate : sig
         ; row : int
         ; col : int
         }
+    | Negative_legendre_order of int
+    | Duplicate_rx_name of string
+    | Duplicate_rx_ss_name of string
+    | Unsorted_fission_product_zais of int
+    | Chi_matrix_negative_entry of
+        { zai : int
+        ; index : int
+        }
+    | Chi_matrix_column_not_normalized of
+        { zai : int
+        ; col : int
+        ; sum : float#
+        }
+    | Cov_zais_not_ascending of
+        { prev : int
+        ; cur : int
+        }
+    | Cov_factor_negative_diagonal of
+        { zai : int
+        ; index : int
+        }
+    | Cov_factor_llt_mismatch of
+        { zai : int
+        ; max_err : float#
+        ; max_diag : float#
+        }
 
+  val equal_csr : csr_error -> csr_error -> bool
   val pp_csr : Format.formatter -> csr_error -> unit
   val csr_to_string : csr_error -> string
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -610,6 +655,7 @@ module Writer : sig
     | Io_error of string
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -632,9 +678,32 @@ module Reader : sig
         { zai : int
         ; cause : Nuclide_id.t
         }
+    | Unsafe_region_id of string
+    | Checksum_mismatch of
+        { expected : string
+        ; got : string
+        }
+    | Validation of Validate.t
     | Hdf5_error of string
 
   (* functions *)
+  val equal : t -> t -> bool
+  val pp : Format.formatter -> t -> unit
+  val to_string : t -> string
+end
+
+(** Fine-group whole-core spectrum solver errors ([Core_spectrum]). *)
+module Core_spectrum : sig
+  (* types *)
+  type t : immutable_data =
+    | Invalid_n_active of int
+    | Missing_bundle_region of string
+    | Empty_or_mismatched_regions
+    | Zero_fission_production
+    | Non_finite_solution
+
+  (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -680,10 +749,11 @@ module Collapse : sig
         { branch : string
         ; region : string
         }
-    | Core_spectrum of string
+    | Core_spectrum of Core_spectrum.t
     | Validation of Validate.t
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -729,6 +799,7 @@ module Covariance : sig
         ; max_err : float#
         ; max_diag : float#
         }
+    | Ql_did_not_converge of int
     | Tape_endf_error of
         { path : string
         ; cause : Endf_record.t
@@ -743,8 +814,25 @@ module Covariance : sig
         ; za : int
         ; mat : int
         }
+    | Attach_empty_source
+    | Attach_group_count_mismatch of
+        { base_groups : int
+        ; cov_groups : int
+        }
+    | Attach_energy_bound_mismatch of
+        { idx : int
+        ; base_ev : float#
+        ; cov_ev : float#
+        }
+    | Attach_cov_group_mismatch of
+        { zai : int
+        ; got : int
+        ; expected : int
+        }
+    | Attach_unknown_zai of int
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -840,6 +928,7 @@ module Sph : sig
     | Pin_mean_non_positive
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -855,6 +944,7 @@ module External_decks : sig
     | Io_error of string
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -914,6 +1004,7 @@ module Pipeline : sig
     | Build_io_error of string
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end
@@ -944,6 +1035,7 @@ module App : sig
         }
 
   (* functions *)
+  val equal : t -> t -> bool
   val pp : Format.formatter -> t -> unit
   val to_string : t -> string
 end

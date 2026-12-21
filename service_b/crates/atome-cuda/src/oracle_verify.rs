@@ -97,7 +97,7 @@ fn verify_suite2_spx(
     spx: &atome_io::oracle::Spx919OracleSuiteJson,
     bytes: &mut usize,
 ) -> Result<(f64, f64, f64), CudaError> {
-    use atome_data::{AssemblyZone, CoreMap, EigenTol};
+    use atome_data::{AssemblyZone, CoreMap};
 
     // Pin reconstruction GPU verification across all 117,493 physical pins using oracle SA powers.
     let map = CoreMap::superphenix_919()?;
@@ -149,17 +149,9 @@ fn verify_suite2_spx(
         .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
         .fold(0.0_f64, f64::max);
 
-    // Build matching Conf1 1G/2G operator matching oracle metadata and solve on GPU!
-    let _tol_ref = EigenTol {
-        k_tol: spx.tol_dk_eff.min(1.0e-10),
-        flux_tol: 1.0e-9,
-        fiss_tol: 1.0e-10,
-        inner_floor: 1.0e-11,
-    };
-    let _ = &sp3;
-    // Note: full operator parity against `spx.k_eff_conf1` is executed in `cuda-verify-oracle`
-    // (`crates/atome-cli/src/cuda_cli.rs`) where `sfr_bench` builds the exact matching bundle & mesh.
-    Ok((0.0, spx.adjoint_mismatch_pcm, max_pin_rel))
+    // When `spx_conf1` is `None`, the full Conf1 eigensolve has not executed; return NaN so
+    // callers and `evaluate_oracle_gates` never treat an unexecuted Suite 2 eigensolve as a pass.
+    Ok((f64::NAN, f64::NAN, max_pin_rel))
 }
 
 /// Runs Suite 3 chunked `CRAM-16` depletion across all oracle zones and returns
@@ -368,15 +360,24 @@ pub fn verify_gpu_against_cpu_oracle(
     let (m8a_max_dt_na_k, m8a_max_dt_pin_k, m8a_energy_bal_err) =
         verify_suite4_subchannel(&sub, &oracle.subchannel_slot, &mut bytes_moved)?;
 
-    let all_passed = spmv_max_rel_inf <= 1.0e-13
-        && precond_f32_max_rel_inf <= 1.0e-5
-        && spx_dk_eff <= oracle.spx.tol_dk_eff
-        && spx_pin_max_rel_err <= oracle.spx.tol_pin_rel
-        && cram_max_rel_err <= oracle.cram16.tol_rel_diff
-        && cram_max_atom_err < 1.0e-13
-        && m8a_max_dt_na_k <= oracle.subchannel_slot.tol_temp_k
-        && m8a_max_dt_pin_k <= oracle.subchannel_slot.tol_temp_k
-        && m8a_energy_bal_err < 1.0e-12;
+    let all_passed = evaluate_oracle_gates(
+        spmv_max_rel_inf,
+        precond_f32_max_rel_inf,
+        spx_dk_eff,
+        spx_adj_mismatch_pcm,
+        spx_pin_max_rel_err,
+        cram_max_rel_err,
+        cram_max_atom_err,
+        m8a_max_dt_na_k,
+        m8a_max_dt_pin_k,
+        m8a_energy_bal_err,
+        (
+            oracle.spx.tol_dk_eff,
+            oracle.spx.tol_pin_rel,
+            oracle.cram16.tol_rel_diff,
+            oracle.subchannel_slot.tol_temp_k,
+        ),
+    );
 
     Ok(GpuOracleParityReport {
         spmv_max_rel_inf,
@@ -394,6 +395,48 @@ pub fn verify_gpu_against_cpu_oracle(
     })
 }
 
+/// Evaluates all 4-suite CPU-vs-GPU oracle parity gates, requiring every metric to be finite
+/// so a skipped suite (e.g. `spx_conf1 == None` yielding `NaN`) can never falsely pass.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "evaluates the complete 4-suite oracle parity gate vector against fixture tolerances"
+)]
+pub fn evaluate_oracle_gates(
+    spmv_max_rel_inf: f64,
+    precond_f32_max_rel_inf: f64,
+    spx_dk_eff: f64,
+    spx_adj_mismatch_pcm: f64,
+    spx_pin_max_rel_err: f64,
+    cram_max_rel_err: f64,
+    cram_max_atom_err: f64,
+    m8a_max_dt_na_k: f64,
+    m8a_max_dt_pin_k: f64,
+    m8a_energy_bal_err: f64,
+    tols: (f64, f64, f64, f64),
+) -> bool {
+    let (tol_dk_eff, tol_pin_rel, tol_cram_rel, tol_temp_k) = tols;
+    spmv_max_rel_inf.is_finite()
+        && spmv_max_rel_inf <= 1.0e-13
+        && precond_f32_max_rel_inf.is_finite()
+        && precond_f32_max_rel_inf <= 1.0e-5
+        && spx_dk_eff.is_finite()
+        && spx_dk_eff <= tol_dk_eff
+        && spx_adj_mismatch_pcm.is_finite()
+        && spx_pin_max_rel_err.is_finite()
+        && spx_pin_max_rel_err <= tol_pin_rel
+        && cram_max_rel_err.is_finite()
+        && cram_max_rel_err <= tol_cram_rel
+        && cram_max_atom_err.is_finite()
+        && cram_max_atom_err < 1.0e-13
+        && m8a_max_dt_na_k.is_finite()
+        && m8a_max_dt_na_k <= tol_temp_k
+        && m8a_max_dt_pin_k.is_finite()
+        && m8a_max_dt_pin_k <= tol_temp_k
+        && m8a_energy_bal_err.is_finite()
+        && m8a_energy_bal_err < 1.0e-12
+}
+
 #[cfg(not(feature = "cuda"))]
 /// Stub report placeholder when built without `--features cuda`.
 ///
@@ -402,4 +445,35 @@ pub fn verify_gpu_against_cpu_oracle(
 pub fn cpu_oracle_path_check(oracle_dir: &Path) -> Result<bool, CudaError> {
     let loaded = atome_io::oracle::read_cpu_oracle_dir(oracle_dir)?;
     Ok(!loaded.manifest.suites.is_empty())
+}
+
+// ------------------------------------------------------------------------------------ //
+// - tests section                                                                    - //
+// ------------------------------------------------------------------------------------ //
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oracle_gates_reject_nan_unexecuted_suite2() {
+        let tols = (1.0e-10, 1.0e-8, 1.0e-12, 1.0e-8);
+        assert!(evaluate_oracle_gates(
+            1.0e-15, 1.0e-7, 1.0e-12, 1.0e-9, 1.0e-11, 1.0e-14, 1.0e-15, 1.0e-10,
+            1.0e-10, 1.0e-14, tols
+        ));
+        assert!(!evaluate_oracle_gates(
+            1.0e-15,
+            1.0e-7,
+            f64::NAN,
+            f64::NAN,
+            1.0e-11,
+            1.0e-14,
+            1.0e-15,
+            1.0e-10,
+            1.0e-10,
+            1.0e-14,
+            tols
+        ));
+    }
 }

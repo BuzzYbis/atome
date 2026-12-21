@@ -126,7 +126,9 @@ val solve_bondarenko_mixture
   -> region_macro_state
 
 (** Variant of [solve_bondarenko_mixture] enabling PCHIP [ln(sigma0)] and/or multi-nuclide
-    subgroup mutual resonance shielding ([subgroup_mutual = 0 | 2 | 3]). *)
+    subgroup mutual resonance shielding ([subgroup_mutual = 0 | 2 | 3]; subgroup mutual
+    shielding activates only on fine grids with [ng >= 100] and is a no-op on coarse
+    grids). *)
 val solve_bondarenko_mixture_opt
   :  pchip_s0:bool
   -> subgroup_mutual:int

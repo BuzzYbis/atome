@@ -5,4 +5,4 @@
 (executable
  (name main)
  (public_name atome_service_a)
- (libraries atome_log atome_units atome_endf atome_bundle))
+ (libraries atome_bundle))

@@ -355,6 +355,11 @@ fn subtree_starts(
     if expect != n {
         return Err(layout_err("root subtrees do not tile the supernodes"));
     }
+    if !atome_kernel::etree::validate_postorder_subtrees(parent, &first) {
+        return Err(layout_err(
+            "elimination forest failed C22 contiguous postorder validation",
+        ));
+    }
     Ok(first)
 }
 

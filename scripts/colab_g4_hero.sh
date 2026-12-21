@@ -39,14 +39,14 @@ DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --regime) REGIME="$2"; shift 2 ;;
-    --precision) PRECISION="$2"; shift 2 ;;
-    --tol) TOL_TIER="$2"; shift 2 ;;
-    --replicas) REPLICAS="$2"; shift 2 ;;
-    --lanes) LANES="$2"; shift 2 ;;
-    --bundle) BUNDLE_DIR="$2"; shift 2 ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
-    --backend) BACKEND="$2"; shift 2 ;;
+    --regime) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; REGIME="$2"; shift 2 ;;
+    --precision) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; PRECISION="$2"; shift 2 ;;
+    --tol) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; TOL_TIER="$2"; shift 2 ;;
+    --replicas) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; REPLICAS="$2"; shift 2 ;;
+    --lanes) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; LANES="$2"; shift 2 ;;
+    --bundle) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BUNDLE_DIR="$2"; shift 2 ;;
+    --out-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
+    --backend) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BACKEND="$2"; shift 2 ;;
     --no-strict-g4) STRICT_G4=0; shift ;;
     --no-parity) PARITY=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -97,10 +97,16 @@ fi
 
 ATOME_BIN="${ATOME_BIN:-}"
 if [[ -z "${ATOME_BIN}" ]]; then
-  if [[ -n "${CARGO_TARGET_DIR:-}" && -x "${CARGO_TARGET_DIR}/release/atome-cli" ]]; then
-    ATOME_BIN="${CARGO_TARGET_DIR}/release/atome-cli"
-  elif [[ -x "${ROOT_DIR}/service_b/target/release/atome-cli" ]]; then
-    ATOME_BIN="${ROOT_DIR}/service_b/target/release/atome-cli"
+  TARGET_BIN_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/service_b/target}"
+  CANDIDATE="${TARGET_BIN_DIR}/release/atome-cli"
+  if [[ -x "${CANDIDATE}" ]]; then
+    if [[ "${BACKEND}" == "gpu" ]]; then
+      if "${CANDIDATE}" cuda-probe >/dev/null 2>&1; then
+        ATOME_BIN="${CANDIDATE}"
+      fi
+    else
+      ATOME_BIN="${CANDIDATE}"
+    fi
   fi
 fi
 
@@ -109,7 +115,7 @@ if [[ -z "${ATOME_BIN}" ]]; then
   if [[ "${BACKEND}" == "gpu" ]]; then
     run_cmd make -C "${ROOT_DIR}" release-cuda
   else
-    run_cmd bash -c "cd '${ROOT_DIR}/service_b' && RUSTFLAGS=\"-C target-cpu=native \${RUSTFLAGS:-}\" cargo build --release -p atome-cli ${CLI_FEATURES} --locked"
+    run_cmd bash -c 'cd "$1/service_b" && RUSTFLAGS="-C target-cpu=native ${RUSTFLAGS:-}" cargo build --release -p atome-cli $2 --locked' _ "${ROOT_DIR}" "${CLI_FEATURES}"
   fi
   TARGET_BIN_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/service_b/target}"
   ATOME_BIN="${TARGET_BIN_DIR}/release/atome-cli"
@@ -121,6 +127,7 @@ EXTRA_ARGS=(--regime "${REGIME}" --precision "${PRECISION}" --replicas "${REPLIC
 [[ -n "${BUNDLE_DIR}" ]] && EXTRA_ARGS+=(--bundle "${BUNDLE_DIR}")
 if [[ "${BACKEND}" == "gpu" ]]; then
   PTX_DIR="${ATOME_PTX_CACHE_DIR:-${HOME}/.cache/atome/ptx_cache}"
+  run_cmd mkdir -p "${PTX_DIR}"
   EXTRA_ARGS+=(--ptx-cache "${PTX_DIR}")
   if [[ "${STRICT_G4}" -eq 1 ]]; then
     EXTRA_ARGS+=(--strict-g4)
@@ -141,7 +148,7 @@ else
   run_cmd mkdir -p "${ROOT_DIR}/export"
   (cd "${OUT_PARENT}" && find "${OUT_NAME}" \
     \( -name '*.csv' -o -name '*.svg' -o -name '*.txt' -o -name '*.json' \) \
-    -print | tar -czf "${TAR_OUT}" -T -)
+    -print0 | COPYFILE_DISABLE=1 tar --null -czf "${TAR_OUT}" -T -)
   if [[ -d "/content" ]]; then
     cp "${TAR_OUT}" "/content/$(basename "${TAR_OUT}")"
   fi

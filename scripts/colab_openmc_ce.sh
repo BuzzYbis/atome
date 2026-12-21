@@ -50,20 +50,20 @@ ACCURACY_PASS=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --presets|--preset) PRESETS="$2"; shift 2 ;;
-    --mode) MODE="$2"; shift 2 ;;
-    --bundle) BUNDLE_DIR="$2"; shift 2 ;;
-    --precision) PRECISION="$2"; shift 2 ;;
-    --backend) BACKEND="$2"; shift 2 ;;
-    --t-fuel) T_FUEL="$2"; shift 2 ;;
-    --t-na) T_NA="$2"; shift 2 ;;
-    --particles) PARTICLES="$2"; shift 2 ;;
-    --batches) BATCHES="$2"; shift 2 ;;
-    --inactive) INACTIVE="$2"; shift 2 ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --presets|--preset) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; PRESETS="$2"; shift 2 ;;
+    --mode) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; MODE="$2"; shift 2 ;;
+    --bundle) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BUNDLE_DIR="$2"; shift 2 ;;
+    --precision) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; PRECISION="$2"; shift 2 ;;
+    --backend) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BACKEND="$2"; shift 2 ;;
+    --t-fuel) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; T_FUEL="$2"; shift 2 ;;
+    --t-na) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; T_NA="$2"; shift 2 ;;
+    --particles) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; PARTICLES="$2"; shift 2 ;;
+    --batches) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BATCHES="$2"; shift 2 ;;
+    --inactive) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; INACTIVE="$2"; shift 2 ;;
+    --out-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
     --skip-openmc) SKIP_OPENMC=1; shift ;;
     --install|--install-openmc) INSTALL_DEPS=1; shift ;;
-    --nem-tol) NEM_TOL="$2"; shift 2 ;;
+    --nem-tol) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; NEM_TOL="$2"; shift 2 ;;
     --no-accuracy-pass) ACCURACY_PASS=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
@@ -72,12 +72,17 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=scripts/lib/openmc.sh
+source "${SCRIPT_DIR}/lib/openmc.sh"
+
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/export/colab_m10_ce}"
 OPENMC_DECK_DIR="${OUT_DIR}/openmc"
 CE_OUT_DIR="${OUT_DIR}/ce_results"
 
-if [[ -n "${BUNDLE_DIR}" && "${BUNDLE_DIR}" != /* ]]; then
-  BUNDLE_DIR="${PWD}/${BUNDLE_DIR}"
+if [[ -n "${BUNDLE_DIR}" ]]; then
+  BUNDLE_DIR="$(atome_abs_path "${BUNDLE_DIR}")"
 fi
 if [[ "${OUT_DIR}" != /* ]]; then
   OUT_DIR="${ROOT_DIR}/${OUT_DIR}"
@@ -90,14 +95,13 @@ if [[ -d "/content" ]]; then
 else
   LOCAL_BASE="${ATOME_JEFF33_ROOT:-${HOME}/.cache/atome_local}"
 fi
-MICROMAMBA_URL="https://micro.mamba.pm/api/micromamba/linux-64/latest"
-OPENMC_SPEC="openmc=0.15.*=*nompi*"
-OPENMC_LIB_URL="https://anl.box.com/shared/static/4jwkvrr9pxlruuihcrgti75zde6g7bum.xz"
-OPENMC_LIB_BYTES=2706223740
 
 install_deps_if_needed() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "[dry-run] bootstrap apt (libhdf5-dev/pkg-config), rustup/cargo, micromamba openmc=0.15, and JEFF-3.3 HDF5 library under ${LOCAL_BASE}"
+    echo "[dry-run] bootstrap apt (libhdf5-dev/pkg-config), rustup/cargo, pinned micromamba + openmc=0.15, and JEFF-3.3 HDF5 library under ${LOCAL_BASE}"
+    atome_install_openmc_and_jeff33 \
+      "${LOCAL_BASE}" "${LOCAL_BASE}/openmc_env" "${LOCAL_BASE}/jeff33_endf" \
+      "${LOCAL_BASE}/openmc_jeff33" 1 "${OPENMC_CROSS_SECTIONS:-}" "m10-ce"
     return 0
   fi
   export PATH="${HOME}/.cargo/bin:${PATH}"
@@ -113,49 +117,10 @@ install_deps_if_needed() {
     export PATH="${HOME}/.cargo/bin:${PATH}"
   fi
   if [[ "${SKIP_OPENMC}" -eq 0 ]]; then
-    local mamba_dir="${LOCAL_BASE}/micromamba"
-    local mamba="${mamba_dir}/bin/micromamba"
-    local env_dir="${LOCAL_BASE}/openmc_env"
-    local data_dir="${LOCAL_BASE}/jeff33_endf"
-    local archive="${data_dir}/jeff33_openmc_hdf5.tar.xz"
-    local lib_dir="${LOCAL_BASE}/openmc_jeff33"
-    if ! "${env_dir}/bin/openmc" --version >/dev/null 2>&1; then
-      if [[ ! -x "${mamba}" ]]; then
-        mkdir -p "${mamba_dir}"
-        echo "[m10-ce] fetching micromamba into ${mamba_dir}"
-        curl -fsSL --retry 3 "${MICROMAMBA_URL}" | tar -xj -C "${mamba_dir}" bin/micromamba
-      fi
-      echo "[m10-ce] installing OpenMC 0.15 into ${env_dir}"
-      if ! MAMBA_ROOT_PREFIX="${LOCAL_BASE}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "${OPENMC_SPEC}"; then
-        MAMBA_ROOT_PREFIX="${LOCAL_BASE}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "openmc=0.15.*"
-      fi
-    fi
-    local xs=""
-    if [[ -n "${OPENMC_CROSS_SECTIONS:-}" && -f "${OPENMC_CROSS_SECTIONS}" ]]; then
-      xs="${OPENMC_CROSS_SECTIONS}"
-    else
-      xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml 2>/dev/null | head -n 1 || true)"
-    fi
-    if [[ -z "${xs}" ]]; then
-      mkdir -p "${data_dir}" "${lib_dir}"
-      if [[ ! -s "${archive}" ]]; then
-        echo "[m10-ce] downloading OpenMC JEFF-3.3 HDF5 library (2.7 GB) into ${archive}"
-        curl -fL --retry 3 -C - -o "${archive}.part" "${OPENMC_LIB_URL}"
-        local got
-        got="$(wc -c < "${archive}.part" | tr -d ' ')"
-        if [[ "${got}" != "${OPENMC_LIB_BYTES}" ]]; then
-          echo "error: ${archive}.part has ${got} bytes, expected ${OPENMC_LIB_BYTES} (rerun to resume)" >&2
-          exit 1
-        fi
-        mv "${archive}.part" "${archive}"
-      fi
-      echo "[m10-ce] extracting ${archive} into ${lib_dir}"
-      tar -xJf "${archive}" -C "${lib_dir}"
-      xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml | head -n 1 || true)"
-      [[ -n "${xs}" ]] && rm -f "${archive}"
-    fi
-    [[ -n "${xs}" ]] || { echo "error: no cross_sections.xml found under ${lib_dir}" >&2; exit 1; }
-    export OPENMC_CROSS_SECTIONS="${xs}"
+    atome_install_openmc_and_jeff33 \
+      "${LOCAL_BASE}" "${LOCAL_BASE}/openmc_env" "${LOCAL_BASE}/jeff33_endf" \
+      "${LOCAL_BASE}/openmc_jeff33" 0 "${OPENMC_CROSS_SECTIONS:-}" "m10-ce"
+    export OPENMC_CROSS_SECTIONS="${ATOME_INSTALLED_OPENMC_XS}"
   fi
 }
 
@@ -180,11 +145,11 @@ run_cmd() {
   fi
 }
 
-CLI_FEATURES=""
+CLI_FEATURES=()
 if [[ "${BACKEND}" == "gpu" ]]; then
-  CLI_FEATURES="--no-default-features --features cuda"
+  CLI_FEATURES=(--no-default-features --features cuda)
 elif [[ "$(uname -s)" == "Linux" ]]; then
-  CLI_FEATURES="--no-default-features"
+  CLI_FEATURES=(--no-default-features)
 fi
 
 ATOME_BIN="${ATOME_BIN:-}"
@@ -192,8 +157,15 @@ if [[ -z "${ATOME_BIN}" ]]; then
   echo "[m10-ce] building atome-cli (${BACKEND})..."
   if [[ "${BACKEND}" == "gpu" ]]; then
     run_cmd make -C "${ROOT_DIR}" release-cuda
+  elif [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] (cd %s && cargo build --release -p atome-cli %s --locked)\n' \
+      "${ROOT_DIR}/service_b" "${CLI_FEATURES[*]-}"
   else
-    run_cmd bash -c "cd '${ROOT_DIR}/service_b' && RUSTFLAGS=\"-C target-cpu=native \${RUSTFLAGS:-}\" cargo build --release -p atome-cli ${CLI_FEATURES} --locked"
+    (
+      cd "${ROOT_DIR}/service_b"
+      RUSTFLAGS="-C target-cpu=native ${RUSTFLAGS:-}" \
+        cargo build --release -p atome-cli ${CLI_FEATURES[@]+"${CLI_FEATURES[@]}"} --locked
+    )
   fi
   TARGET_BIN_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/service_b/target}"
   ATOME_BIN="${TARGET_BIN_DIR}/release/atome-cli"
@@ -241,6 +213,7 @@ fi
 BACKEND_ARGS=(--backend "${BACKEND}")
 if [[ "${BACKEND}" == "gpu" ]]; then
   PTX_DIR="${ATOME_PTX_CACHE_DIR:-${HOME}/.cache/atome/ptx_cache}"
+  run_cmd mkdir -p "${PTX_DIR}"
   BACKEND_ARGS+=(--ptx-cache "${PTX_DIR}")
 fi
 CE_MODE_ARGS=()
@@ -278,11 +251,13 @@ else
   # Pack lightweight CSVs, SVGs, reports, XMLs and metadata (omit large raw statepoint.*.h5).
   (cd "${OUT_PARENT}" && find "${OUT_NAME}" \
     \( -name '*.csv' -o -name '*.svg' -o -name '*.txt' -o -name '*.json' -o -name '*.xml' \) \
-    -print | tar -czf "${TAR_OUT}" -T -)
+    -print0 | COPYFILE_DISABLE=1 tar --null -czf "${TAR_OUT}" -T -)
   if [[ -d "/content" ]]; then
     cp "${TAR_OUT}" "/content/$(basename "${TAR_OUT}")"
   fi
-  echo "[m10-ce] COMPLETE: $(cat "${CE_OUT_DIR}/spx_ce_report.txt")"
+  if [[ -f "${CE_OUT_DIR}/spx_ce_report.txt" ]]; then
+    echo "[m10-ce] COMPLETE: $(cat "${CE_OUT_DIR}/spx_ce_report.txt")"
+  fi
   if [[ -f "${OUT_DIR}/accuracy_pass/accuracy_report.txt" ]]; then
     echo "[m10-ce] ACCURACY: $(cat "${OUT_DIR}/accuracy_pass/accuracy_report.txt")"
   fi

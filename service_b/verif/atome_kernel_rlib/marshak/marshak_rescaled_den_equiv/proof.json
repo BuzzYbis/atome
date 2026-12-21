@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_marshak_rescaled_den_equiv": { "prover": "cvc5", "time": 0.325 }
+    }
+  }
+}

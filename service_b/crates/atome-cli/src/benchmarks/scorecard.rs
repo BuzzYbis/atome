@@ -53,6 +53,9 @@ use crate::{
 /// Shared geometry, nuclear-data provider, solver config, and thermal power `[W]` for an
 /// `OECD/NEA` SFR burnup cycle.
 struct OecdCtx<'a> {
+    out_dir: &'a Path,
+    write_cycle_csvs: bool,
+    bundle: &'a atome_data::NuclearDataBundle,
     provider: &'a BondarenkoXsProvider<'a>,
     mesh: &'a RzMesh,
     pattern: &'a MeshSparsityPattern,
@@ -62,6 +65,7 @@ struct OecdCtx<'a> {
     temps: &'a [f64; 2],
     zone_vols: &'a [f64; 2],
     p_th: f64,
+    n_steps: usize,
 }
 
 // - functions section                                                                - //
@@ -131,7 +135,7 @@ fn build_oecd_mesh_with_dims(
             ));
         }
     }
-    let mesh = RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Albedo(vec![0.0; 2]))
+    let mesh = RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Vacuum)
         .map_err(|e| format!("oecd RzMesh: {e:?}"))?;
     let mut zone_vols = [0.0_f64; 2];
     for (&r, &v) in mesh.cell_regions().iter().zip(mesh.cell_volumes()) {
@@ -175,40 +179,24 @@ struct OecdCoreSummary {
 
 /// Runs one 365-EFPD `OECD/NEA` SFR core depletion cycle and computes burnup and fissile `Pu`
 /// mass-balance metrics.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "executes one OECD/NEA SFR burnup core cycle with shared bundle/stepper config"
-)]
 fn run_single_oecd_core(
-    out_dir: &Path,
-    write_cycle_csvs: bool,
     spec: &OecdCoreSpec,
-    bundle: &atome_data::NuclearDataBundle,
     ctx: &OecdCtx<'_>,
     builder: &BundleBatemanBuilder<'_>,
     cfg: &BurnupConfig,
-    n_steps: usize,
     backend: &mut ComputeBackend,
 ) -> Result<OecdCoreSummary, String> {
     let mut dens = spec.dens_init.to_vec();
     let pu_boc = dens[0][1] * ctx.zone_vols[0] + dens[1][1] * ctx.zone_vols[1];
     let mut stepper = BurnupStepper::new(builder, ctx.zone_vols.to_vec(), *cfg)
         .map_err(|e| format!("oecd stepper ({}): {e:?}", spec.label))?;
-    let (k_boc, k_eoc, br_boc, br_eoc, k_pts) = execute_oecd_cycle(
-        out_dir,
-        write_cycle_csvs,
-        bundle,
-        ctx,
-        &mut stepper,
-        &mut dens,
-        n_steps,
-        backend,
-    )?;
+    let (k_boc, k_eoc, br_boc, br_eoc, k_pts) =
+        execute_oecd_cycle(ctx, &mut stepper, &mut dens, backend)?;
     let pu_eoc = dens[0][1] * ctx.zone_vols[0] + dens[1][1] * ctx.zone_vols[1];
     let fissile_pu_change_pct = 100.0 * (pu_eoc - pu_boc) / pu_boc;
     let delta_rho_pcm = ((k_eoc - k_boc) / (k_eoc * k_boc)) * 1.0e5;
     let m_hm_kg =
-        atome_depletion::heavy_metal_mass_kg(bundle, ctx.chain, ctx.zone_vols, &dens)
+        atome_depletion::heavy_metal_mass_kg(ctx.bundle, ctx.chain, ctx.zone_vols, &dens)
             .map_err(|e| format!("oecd hm mass ({}): {e:?}", spec.label))?;
     let bu_gwd_thm = atome_depletion::specific_burnup_gwd_per_thm(
         ctx.p_th * 365.0 * 86_400.0,
@@ -362,6 +350,9 @@ pub(crate) fn run_oecd_sfr_bench_with_config(
     let mut summaries = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
         let ctx = OecdCtx {
+            out_dir,
+            write_cycle_csvs: idx == 0,
+            bundle: &bundle,
             provider: &provider,
             mesh: &mesh,
             pattern: &pattern,
@@ -371,18 +362,9 @@ pub(crate) fn run_oecd_sfr_bench_with_config(
             temps: &spec.temps,
             zone_vols: &zone_vols,
             p_th,
-        };
-        summaries.push(run_single_oecd_core(
-            out_dir,
-            idx == 0,
-            spec,
-            &bundle,
-            &ctx,
-            &builder,
-            &cfg,
             n_steps,
-            backend,
-        )?);
+        };
+        summaries.push(run_single_oecd_core(spec, &ctx, &builder, &cfg, backend)?);
         println!(
             "[oecd_sfr_bench] finished {} ({}/{}) elapsed={:.1}s",
             spec.label,
@@ -444,32 +426,25 @@ type OecdCycleResult = (f64, f64, f64, f64, Vec<(f64, f64)>);
 
 /// Steps a 365-EFPD predictor-corrector depletion cycle across `n_steps` intervals, optionally
 /// writing `oecd_burnup.csv` and `oecd_actinides.csv`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "runs one multi-step depletion cycle using ComputeBackend neutronics"
-)]
 fn execute_oecd_cycle(
-    out_dir: &Path,
-    write_cycle_csvs: bool,
-    bundle: &atome_data::NuclearDataBundle,
     ctx: &OecdCtx<'_>,
     stepper: &mut BurnupStepper<'_>,
     dens: &mut [Vec<f64>],
-    n_steps: usize,
     backend: &mut ComputeBackend,
 ) -> Result<OecdCycleResult, String> {
+    let n_steps = ctx.n_steps;
     let dt_s = (365.0 / usize_to_f64(n_steps)) * 86_400.0;
     let last_eig: RefCell<Option<(FluxVec, f64)>> = RefCell::new(None);
-    let mut f_bu = if write_cycle_csvs {
-        let mut f = fs::File::create(out_dir.join("oecd_burnup.csv"))
+    let mut f_bu = if ctx.write_cycle_csvs {
+        let mut f = fs::File::create(ctx.out_dir.join("oecd_burnup.csv"))
             .map_err(|e| format!("oecd_burnup.csv: {e}"))?;
         writeln!(f, "t_days,k_eff,br,ibg,ebg").map_err(|e| format!("{e}"))?;
         Some(f)
     } else {
         None
     };
-    let mut f_act = if write_cycle_csvs {
-        let mut f = fs::File::create(out_dir.join("oecd_actinides.csv"))
+    let mut f_act = if ctx.write_cycle_csvs {
+        let mut f = fs::File::create(ctx.out_dir.join("oecd_actinides.csv"))
             .map_err(|e| format!("oecd_actinides.csv: {e}"))?;
         writeln!(f, "t_days,core_u238,core_pu239,core_pu240,blk_pu239")
             .map_err(|e| format!("{e}"))?;
@@ -503,7 +478,7 @@ fn execute_oecd_cycle(
             )
             .map_err(|e| format!("oecd m1: {e:?}"))?;
         let bm = compute_breeding_metrics(
-            bundle,
+            ctx.bundle,
             ctx.chain,
             &[ZoneKind::Core, ZoneKind::Blanket],
             ctx.zone_vols,

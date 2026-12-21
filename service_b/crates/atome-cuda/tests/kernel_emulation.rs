@@ -1,5 +1,8 @@
-//! Host emulation of the device-resident CUDA kernels (`kernels/cmfd_resident.cu`), checked bit for
-//! bit against their Rust mirrors on any machine with a C++ compiler (no GPU needed).
+// SPDX-License-Identifier: MIT
+
+//! Host emulation of the CUDA kernels (`cmfd_resident.cu`, `sp3_bsr_kernels.cu`,
+//! `cram16_batched.cu`, `subchannel_th.cu`), checked bit for bit / against CPU mirrors on any
+//! machine with a C++20 compiler (no GPU needed).
 //!
 //! The embedded kernel source (`CMFD_RESIDENT_KERNEL_SRC`) is compiled as C++20 with
 //! `-ffp-contract=off` (the device module is compiled with `--fmad=false`) and a small CUDA shim:
@@ -30,7 +33,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use atome_cuda::{
-    BlockRule, CMFD_RESIDENT_KERNEL_SRC, KERNEL_SIGS, ParamKind, SP3_BSR_KERNEL_SRC,
+    BlockRule, CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC, KERNEL_SIGS,
+    ParamKind, SP3_BSR_KERNEL_SRC, SUBCHANNEL_TH_KERNEL_SRC,
 };
 use atome_data::{CsrMatrixF64, EigenTol, MacroXsField};
 use atome_kernel::cast::{usize_to_f64, usize_to_u32};
@@ -75,13 +79,28 @@ thread_local Dim3 blockIdx;
 static Dim3 blockDim;
 static Dim3 gridDim;
 static std::barrier<>* g_bar = nullptr;
+static std::barrier<>* g_warp0_bar = nullptr;
+static double g_shfl_buf[32];
+double atome_subchannel_dyn_shmem[16384];
 
 #define __global__
 #define __restrict__
 #define __shared__ static
+#define __constant__ static const
+#define __launch_bounds__(...)
 #define __syncthreads() (g_bar->arrive_and_wait())
 #define __device__
 #define __forceinline__ inline
+
+// Warp-0 shuffle emulation (all reduction kernels invoke __shfl_down_sync inside `if (tid < 32)`).
+static inline double __shfl_down_sync(unsigned /*mask*/, double val, unsigned delta) {
+    unsigned lane = threadIdx.x & 31u;
+    g_shfl_buf[lane] = val;
+    g_warp0_bar->arrive_and_wait();
+    double out = (lane + delta < 32u) ? g_shfl_buf[lane + delta] : val;
+    g_warp0_bar->arrive_and_wait();
+    return out;
+}
 
 // Blocks run one after another, so the last block to take a ticket is the last block launched.
 static inline void __threadfence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
@@ -90,6 +109,8 @@ template <class T> static inline T __ldcg(const T* p) { return *p; }
 
 #include "cmfd_resident.cu"
 #include "sp3_bsr_kernels.cu"
+#include "cram16_batched.cu"
+#include "subchannel_th.cu"
 
 template <class F> static void launch_serial(unsigned grid, unsigned grid_y, unsigned block, F f) {
     gridDim = {grid, grid_y, 1};
@@ -110,9 +131,11 @@ template <class F> static void launch_pool(unsigned grid, unsigned grid_y, unsig
     gridDim = {grid, grid_y, 1};
     blockDim = {block, 1, 1};
     std::barrier<> bar(static_cast<std::ptrdiff_t>(block));
+    std::barrier<> warp0_bar(static_cast<std::ptrdiff_t>(block < 32u ? block : 32u));
     std::barrier<> start(static_cast<std::ptrdiff_t>(block) + 1);
     std::barrier<> done(static_cast<std::ptrdiff_t>(block) + 1);
     g_bar = &bar;
+    g_warp0_bar = &warp0_bar;
     unsigned cur = 0;
     unsigned cur_y = 0;
     bool quit = false;
@@ -141,17 +164,29 @@ template <class F> static void launch_pool(unsigned grid, unsigned grid_y, unsig
     start.arrive_and_wait();
     for (auto& th : ts) th.join();
     g_bar = nullptr;
+    g_warp0_bar = nullptr;
 }
 
 struct Arg { int32_t i = 0; long long l = 0; double d = 0.0; void* p = nullptr; };
-struct Buf { std::vector<double> f; std::vector<int32_t> i; std::vector<float> s; std::vector<long long> l; bool is_i = false; bool is_s = false; bool is_l = false; };
+struct Buf {
+    std::vector<double> f;
+    std::vector<int32_t> i;
+    std::vector<float> s;
+    std::vector<unsigned long long> u;
+    std::vector<signed char> c;
+    bool is_i = false;
+    bool is_s = false;
+    bool is_u = false;
+    bool is_c = false;
+};
 static std::vector<Buf> bufs;
 
 static void dispatch(const std::string& name, unsigned grid, unsigned grid_y, unsigned block, const std::vector<Arg>& a);
 static void* buf_ptr(Buf& b) {
     if (b.is_i) return static_cast<void*>(b.i.data());
     if (b.is_s) return static_cast<void*>(b.s.data());
-    if (b.is_l) return static_cast<void*>(b.l.data());
+    if (b.is_u) return static_cast<void*>(b.u.data());
+    if (b.is_c) return static_cast<void*>(b.c.data());
     return static_cast<void*>(b.f.data());
 }
 
@@ -170,11 +205,17 @@ int main(int argc, char** argv) {
             Buf& b = bufs[id];
             b.is_i = (ty == "i");
             b.is_s = (ty == "s");
-            if (b.is_i) b.i.assign(n, 0); else if (b.is_s) b.s.assign(n, 0.0f); else b.f.assign(n, 0.0);
+            b.is_u = false;
+            b.is_c = (ty == "c");
+            if (b.is_i) b.i.assign(n, 0);
+            else if (b.is_s) b.s.assign(n, 0.0f);
+            else if (b.is_c) b.c.assign(n, 0);
+            else b.f.assign(n, 0.0);
             if (path != "-") {
                 std::ifstream f(path, std::ios::binary);
                 if (b.is_i) f.read(reinterpret_cast<char*>(b.i.data()), static_cast<std::streamsize>(n * 4));
                 else if (b.is_s) f.read(reinterpret_cast<char*>(b.s.data()), static_cast<std::streamsize>(n * 4));
+                else if (b.is_c) f.read(reinterpret_cast<char*>(b.c.data()), static_cast<std::streamsize>(n));
                 else f.read(reinterpret_cast<char*>(b.f.data()), static_cast<std::streamsize>(n * 8));
                 if (!f) { fprintf(stderr, "short buffer file %s\n", path.c_str()); return 3; }
             }
@@ -184,15 +225,15 @@ int main(int argc, char** argv) {
             in >> d >> doff >> sidx >> soff >> n;
             std::memcpy(bufs[d].f.data() + doff, bufs[sidx].f.data() + soff, n * sizeof(double));
         } else if (op == "ptrs") {
-            // ptrs <id> <buf ids...>: a long long table of the listed buffers' addresses.
+            // ptrs <id> <buf ids...>: an unsigned long long table of the listed buffers' addresses.
             size_t id; in >> id;
             if (bufs.size() <= id) bufs.resize(id + 1);
-            std::vector<long long> table;
+            std::vector<unsigned long long> table;
             size_t src;
-            while (in >> src) table.push_back(reinterpret_cast<long long>(buf_ptr(bufs[src])));
+            while (in >> src) table.push_back(reinterpret_cast<unsigned long long>(buf_ptr(bufs[src])));
             Buf& b = bufs[id];
-            b.is_l = true;
-            b.l = table;
+            b.is_i = false; b.is_s = false; b.is_c = false; b.is_u = true;
+            b.u = table;
         } else if (op == "launch") {
             std::string name, grid_s; unsigned block;
             in >> name >> grid_s >> block;
@@ -222,7 +263,13 @@ int main(int argc, char** argv) {
             in >> id >> path;
             std::ofstream f(path, std::ios::binary);
             const Buf& b = bufs[id];
-            f.write(reinterpret_cast<const char*>(b.f.data()), static_cast<std::streamsize>(b.f.size() * 8));
+            if (b.is_s) {
+                std::vector<double> widened(b.s.size());
+                for (size_t k = 0; k < b.s.size(); ++k) widened[k] = static_cast<double>(b.s[k]);
+                f.write(reinterpret_cast<const char*>(widened.data()), static_cast<std::streamsize>(widened.size() * 8));
+            } else {
+                f.write(reinterpret_cast<const char*>(b.f.data()), static_cast<std::streamsize>(b.f.size() * 8));
+            }
         }
     }
     return 0;
@@ -244,6 +291,9 @@ fn cxx_arg(kind: ParamKind, k: usize) -> String {
         ParamKind::MutF32 => format!("static_cast<float*>(a[{k}].p)"),
         ParamKind::ConstI64 => {
             format!("static_cast<const long long*>(a[{k}].p)")
+        }
+        ParamKind::ConstU64 => {
+            format!("static_cast<const unsigned long long*>(a[{k}].p)")
         }
         ParamKind::ConstI8 => {
             format!("static_cast<const signed char*>(a[{k}].p)")
@@ -275,9 +325,11 @@ fn kernel_body<'s>(src: &'s str, name: &str) -> &'s str {
 }
 
 /// Emulated modules and their sources.
-const EMULATED: [(&str, &str); 2] = [
+const EMULATED: [(&str, &str); 4] = [
     ("cmfd_resident", CMFD_RESIDENT_KERNEL_SRC),
     ("sp3_bsr_kernels", SP3_BSR_KERNEL_SRC),
+    ("cram16_batched", CRAM16_BATCHED_KERNEL_SRC),
+    ("subchannel_th", SUBCHANNEL_TH_KERNEL_SRC),
 ];
 
 /// Generated dispatcher over every kernel of the [`EMULATED`] modules in `KERNEL_SIGS`.
@@ -296,7 +348,7 @@ fn dispatcher() -> String {
             .map(|(k, &kind)| cxx_arg(kind, k))
             .collect();
         // Block-tree reductions (their barriers may sit in shared device helpers) run on the pool.
-        let launcher = if sig.block == BlockRule::Exact(256)
+        let launcher = if sig.block != BlockRule::Any
             || kernel_body(src, sig.name).contains("__syncthreads")
         {
             "launch_pool"
@@ -461,6 +513,24 @@ impl Script {
         std::fs::write(&p, bytes).unwrap();
         self.lines
             .push(format!("buf {id} s {} {}", v.len(), p.display()));
+        id
+    }
+
+    fn i8s(&mut self, emu: &Emu, v: &[i8]) -> usize {
+        let id = self.bufs;
+        self.bufs += 1;
+        let p = self.path(emu, &format!("buf{id}"));
+        let bytes: Vec<u8> = v.iter().map(|&x| x.to_ne_bytes()[0]).collect();
+        std::fs::write(&p, bytes).unwrap();
+        self.lines
+            .push(format!("buf {id} c {} {}", v.len(), p.display()));
+        id
+    }
+
+    fn zeros_f32(&mut self, n: usize) -> usize {
+        let id = self.bufs;
+        self.bufs += 1;
+        self.lines.push(format!("buf {id} s {n} -"));
         id
     }
 
@@ -671,64 +741,69 @@ fn dense_to_csr(ng: usize, dense: &[f64]) -> CsrMatrixF64 {
 }
 
 fn build_xs(regions: &[usize], ng: usize) -> MacroXsField {
-    let nc = regions.len();
-    let mut xs = MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: 1,
-        sig_t: vec![],
-        sig_tr: vec![],
-        sig_t2: vec![],
-        d0: vec![],
-        d2: vec![],
-        sig_a: vec![],
-        nu_sig_f: vec![],
-        kappa_prompt_sig_f: vec![],
-        kappa_decay_sig_f: vec![],
-        chi: vec![],
-        chi_p: vec![],
-        chi_d: vec![],
-        beta_i: vec![],
-        inv_vel: vec![],
-        sig_s0_cells: vec![],
-    };
     let raw: Vec<f64> = (0..ng)
         .map(|g| 0.5_f64.powi(i32::try_from(g).unwrap()))
         .collect();
     let total: f64 = raw.iter().sum();
-    for &reg in regions {
-        let mut dense = vec![0.0_f64; ng * ng];
-        for g in 0..ng {
-            let gf = usize_to_f64(g);
-            let (st, sa, nsf) = match reg {
-                0 => (0.18 + 0.03 * gf, 0.008 + 0.005 * gf, 0.014 + 0.004 * gf),
-                1 => (0.20 + 0.04 * gf, 0.006 + 0.006 * gf, 0.0025 + 0.0004 * gf),
-                _ => (0.17 + 0.035 * gf, 0.002 + 0.001 * gf, 0.0),
+    let states: Vec<atome_data::MacroXsState> = (0..3_usize)
+        .map(|reg| {
+            let mut dense = vec![0.0_f64; ng * ng];
+            let mut st = atome_data::MacroXsState {
+                sig_t: Vec::with_capacity(ng),
+                sig_tr: Vec::with_capacity(ng),
+                sig_t2: Vec::with_capacity(ng),
+                d0: Vec::with_capacity(ng),
+                d2: Vec::with_capacity(ng),
+                sig_a: Vec::with_capacity(ng),
+                nu_sig_f: Vec::with_capacity(ng),
+                kappa_prompt_sig_f: vec![1.0e-12; ng],
+                kappa_decay_sig_f: vec![1.0e-13; ng],
+                chi: Vec::with_capacity(ng),
+                chi_p: Vec::with_capacity(ng),
+                chi_d: Vec::with_capacity(ng),
+                beta_i: vec![0.0037],
+                inv_vel: vec![5.0e-9; ng],
+                sig_s0: std::sync::Arc::new(CsrMatrixF64 {
+                    n_rows: 0,
+                    n_cols: 0,
+                    indptr: vec![0],
+                    indices: Vec::new(),
+                    values: Vec::new(),
+                }),
             };
-            let down = if g + 1 < ng { 0.02 } else { 0.0 };
-            dense[g * ng + g] = st - sa - down;
-            if g + 1 < ng {
-                dense[(g + 1) * ng + g] = down;
+            for g in 0..ng {
+                let gf = usize_to_f64(g);
+                let (s_t, sa, nsf) = match reg {
+                    0 => (0.18 + 0.03 * gf, 0.008 + 0.005 * gf, 0.014 + 0.004 * gf),
+                    1 => (0.20 + 0.04 * gf, 0.006 + 0.006 * gf, 0.0025 + 0.0004 * gf),
+                    _ => (0.17 + 0.035 * gf, 0.002 + 0.001 * gf, 0.0),
+                };
+                let down = if g + 1 < ng { 0.02 } else { 0.0 };
+                dense[g * ng + g] = s_t - sa - down;
+                if g + 1 < ng {
+                    dense[(g + 1) * ng + g] = down;
+                }
+                let c = if reg == 2 { 0.0 } else { raw[g] / total };
+                st.sig_t.push(s_t);
+                st.sig_tr.push(s_t);
+                st.sig_t2.push(s_t);
+                st.d0.push(1.0 / (3.0 * s_t));
+                st.d2.push(9.0 / (35.0 * s_t));
+                st.sig_a.push(sa);
+                st.nu_sig_f.push(nsf);
+                st.chi.push(c);
+                st.chi_p.push(c);
+                st.chi_d.push(c);
             }
-            let c = if reg == 2 { 0.0 } else { raw[g] / total };
-            xs.sig_t.push(st);
-            xs.sig_tr.push(st);
-            xs.sig_t2.push(st);
-            xs.d0.push(1.0 / (3.0 * st));
-            xs.d2.push(9.0 / (35.0 * st));
-            xs.sig_a.push(sa);
-            xs.nu_sig_f.push(nsf);
-            xs.chi.push(c);
-            xs.chi_p.push(c);
-            xs.chi_d.push(c);
-            xs.kappa_prompt_sig_f.push(1.0e-12);
-            xs.kappa_decay_sig_f.push(1.0e-13);
-            xs.inv_vel.push(5.0e-9);
-        }
-        xs.beta_i.push(0.0037);
-        xs.sig_s0_cells.push(dense_to_csr(ng, &dense));
-    }
-    xs
+            st.sig_s0 = std::sync::Arc::new(dense_to_csr(ng, &dense));
+            st
+        })
+        .collect();
+    let cell_to_state: Vec<u32> = regions
+        .iter()
+        .map(|&reg| u32::try_from(reg.min(2)).unwrap())
+        .collect();
+    MacroXsField::from_states(cell_to_state, ng, 1, &states).unwrap()
 }
 
 fn eigen_cfg() -> EigenConfig {
@@ -789,19 +864,14 @@ fn core(
         17.90,
         HexSubdivision::Tri(k_sub),
         None,
-        BoundaryCond::Albedo(vec![0.0; ng]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     if sector {
         base.apply_sector120_symmetry_bcs(rings, ng).unwrap();
     }
-    let mesh = HexZMesh::new(
-        base,
-        z,
-        Some(reg_3d.clone()),
-        BoundaryCond::Albedo(vec![0.0; ng]),
-    )
-    .unwrap();
+    let mesh =
+        HexZMesh::new(base, z, Some(reg_3d.clone()), BoundaryCond::Vacuum).unwrap();
     let xs = build_xs(&reg_3d, ng);
     let op = FvmNeutronicsSolver::new(TransportMode::TransportSp3, eigen_cfg())
         .assemble_system(&mesh, &xs)
@@ -1297,7 +1367,7 @@ fn check_captured(emu: &Emu, label: &str, op: &MultiGroupOperator, cap: &Capture
             b_phi,
         ] = bufs[..]
         else {
-            unreachable!()
+            panic!("expected 13 f64 buffers")
         };
         let b_ptr = sc.i32s(emu, &t.cif_ptr);
         let b_own = sc.i32s(emu, &t.cif_owner);
@@ -2444,7 +2514,7 @@ fn emulate_var_partition_cmfd_bit_exact() {
         HexSubdivision::Tri(1),
         &cutouts,
         None,
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let nz = 3_usize;
@@ -2457,13 +2527,9 @@ fn emulate_var_partition_cmfd_bit_exact() {
             reg_3d.extend_from_slice(base.cell_regions());
         }
     }
-    let mesh = PinCutoutHexZMesh::new(
-        base,
-        z,
-        Some(reg_3d.clone()),
-        BoundaryCond::Albedo(vec![0.0; 2]),
-    )
-    .unwrap();
+    let mesh =
+        PinCutoutHexZMesh::new(base, z, Some(reg_3d.clone()), BoundaryCond::Vacuum)
+            .unwrap();
     let (_, indptr) = mesh.sa_assembly_partition_3d().unwrap();
     let partition = SpatialPartition::try_new(mesh.num_cells(), indptr).unwrap();
     let xs = build_xs(&reg_3d, 2);
@@ -2668,4 +2734,615 @@ fn emulated_coarse_bicgstab_1block_matches_host_bitwise() {
             "[emu] coarse_bicgstab_1block_f64 n={n} (vblocks={rg}, iters={host_iters}): BIT-EXACT vs HostCoarseLinAlg"
         );
     }
+}
+
+/// Emulates zone-fastest coalesced `cram16_batched_ipf_f64` across multiple closed decay chains
+/// (including stiff rates exercising Smith's overflow-safe complex division) against exact
+/// matrix-exponential solutions and verifies atom conservation + singular pivot NaN detection.
+#[test]
+fn emulated_cram16_batched_matches_exact_decay_and_stiff_chains() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    // 3-nuclide closed Bateman chain: A -> B -> C (stable):
+    //   dA/dt = -l1 A, dB/dt = l1 A - l2 B, dC/dt = l2 B
+    let n_rows = 3_usize;
+    let row_ptr = [0_i32, 1, 3, 4];
+    let col_idx = [0_i32, 0, 1, 1];
+    let nnz = col_idx.len();
+    // Zone 0: moderate rates; Zone 1: faster rates; Zone 2: very stiff short-lived decay.
+    let specs: [(f64, f64, f64); 3] = [
+        (1.0e-3, 3.0e-4, 500.0),
+        (5.0e-3, 1.5e-3, 250.0),
+        (1.0e155, 2.0e-3, 100.0), // l1 * dt = 1e157 would overflow naive dr^2 + di^2!
+    ];
+    let n_zones = specs.len();
+    let mut vals_flat = Vec::with_capacity(n_zones * nnz);
+    let mut dts = Vec::with_capacity(n_zones);
+    let mut inits_flat = Vec::with_capacity(n_zones * n_rows);
+    for &(l1, l2, dt) in &specs {
+        vals_flat.extend_from_slice(&[-l1, l1, -l2, l2]);
+        dts.push(dt);
+        inits_flat.extend_from_slice(&[1.0, 0.25, 0.10]);
+    }
+
+    let mut sc = Script::new("cram16_batched_coalesced");
+    let b_rp = sc.i32s(emu, &row_ptr);
+    let b_ci = sc.i32s(emu, &col_idx);
+    let b_vals = sc.f64s(emu, &vals_flat);
+    let b_dt = sc.f64s(emu, &dts);
+    let b_init = sc.f64s(emu, &inits_flat);
+    let b_out = sc.zeros(n_zones * n_rows);
+    let b_wre = sc.zeros(n_zones * n_rows * n_rows);
+    let b_wim = sc.zeros(n_zones * n_rows * n_rows);
+    let b_rre = sc.zeros(n_zones * n_rows);
+    let b_rim = sc.zeros(n_zones * n_rows);
+    sc.launch(
+        "cram16_batched_ipf_f64",
+        1,
+        128,
+        &[
+            Arg::I(i32_of(n_zones)),
+            Arg::I(i32_of(n_rows)),
+            Arg::I(i32_of(nnz)),
+            Arg::B(b_rp),
+            Arg::B(b_ci),
+            Arg::B(b_vals),
+            Arg::B(b_dt),
+            Arg::I(1),
+            Arg::I(1),
+            Arg::B(b_init),
+            Arg::B(b_out),
+            Arg::B(b_wre),
+            Arg::B(b_wim),
+            Arg::B(b_rre),
+            Arg::B(b_rim),
+        ],
+    );
+    sc.dump(emu, "out", b_out);
+    let out = sc.run(emu);
+    let got = &out["out"];
+
+    for (z, &(l1, l2, dt)) in specs.iter().enumerate() {
+        let s = &got[z * n_rows..(z + 1) * n_rows];
+        assert!(
+            s.iter().all(|v| v.is_finite()),
+            "zone {z} produced non-finite output: {s:?}"
+        );
+        // Exact analytical Bateman solution:
+        let (a0, b0, c0) = (1.0_f64, 0.25_f64, 0.10_f64);
+        let e1 = (-l1 * dt).exp();
+        let e2 = (-l2 * dt).exp();
+        let a_ref = a0 * e1;
+        let b_ref = b0 * e2 + a0 * (l1 / (l2 - l1)) * (e1 - e2);
+        let c_ref = (a0 + b0 + c0) - a_ref - b_ref;
+        let ref_vec = [a_ref, b_ref, c_ref];
+        let max_err = s
+            .iter()
+            .zip(&ref_vec)
+            .map(|(g, r)| (g - r).abs())
+            .fold(0.0_f64, f64::max);
+        let atom_err = ((s[0] + s[1] + s[2]) - (a0 + b0 + c0)).abs() / (a0 + b0 + c0);
+        assert!(
+            max_err < 1.0e-11,
+            "zone {z} CRAM-16 mismatch: got={s:?} ref={ref_vec:?} max_err={max_err:e}"
+        );
+        assert!(
+            atom_err < 1.0e-13,
+            "zone {z} atom conservation error {atom_err:e}"
+        );
+        eprintln!(
+            "[emu] cram16_batched zone {z} (l1={l1:.1e}): max_err={max_err:.2e}, atom_err={atom_err:.2e}"
+        );
+    }
+}
+
+/// Emulates the coalesced `[sa][iz][sc|pin]` dynamic-shmem `subchannel_axial_march_block_f64`,
+/// `subchannel_pin_tdma_f64`, and `subchannel_reduce_sa_feedback_f64` kernels against CPU
+/// `atome_th::solve_subchannel_assembly_steady`.
+#[test]
+fn emulated_subchannel_th_and_pin_tdma_match_cpu() {
+    use atome_cuda::subchannel_gpu::{
+        transpose_sa_device_to_item_axial, transpose_sa_item_axial_to_device,
+    };
+    use atome_data::{Kelvin, Pascal};
+    use atome_kernel::subchannel::ct_wire_mixing_f64;
+    use atome_th::{
+        Clad316TiSpec, CoolantEos, GapModel, MoxFuelSpec, NusseltModel, PinGeometry,
+        RadialMesh, SodiumFinkLeibowitz, SubchannelAssemblySpec, SubchannelConfig,
+        SubchannelGraph, compute_subchannel_flow_split, solve_subchannel_assembly_steady,
+    };
+    let Some(emu) = emulator() else {
+        return;
+    };
+
+    let nz = 2_usize;
+    let graph = SubchannelGraph::superphenix_mox_271().unwrap();
+    let spec = SubchannelAssemblySpec {
+        graph,
+        dz_m: vec![0.15_f64; nz],
+        k_orif_inlet: 16.5,
+        boiling_margin_k: 10.0,
+        pin_mesh: RadialMesh::try_new(PinGeometry::superphenix_mox(16, 6)).unwrap(),
+        fuel: MoxFuelSpec::superphenix_ic(),
+        clad: Clad316TiSpec::default(),
+        gap: GapModel::default(),
+        nusselt: NusseltModel::SchadModified,
+    };
+    let g = &spec.graph;
+    let cfg = SubchannelConfig::default();
+    let mdot_sa = 95.0_f64;
+    let t_in = 668.15_f64;
+    let p_out = 2.0e5_f64;
+    let mut pin_power = vec![0.0_f64; g.n_pins * nz];
+    for p in 0..g.n_pins {
+        let tilt = 1.0 + 0.15 * (usize_to_f64(p) / usize_to_f64(g.n_pins) - 0.5);
+        for iz in 0..nz {
+            pin_power[p * nz + iz] = 2_500.0 * tilt * (0.8 + 0.1 * usize_to_f64(iz));
+        }
+    }
+    let cpu =
+        solve_subchannel_assembly_steady(&spec, &pin_power, mdot_sa, t_in, p_out, &cfg)
+            .unwrap();
+
+    // Prepare host inputs matching GpuSubchannelEngine.
+    let adj_gap_over_dist: Vec<f64> = g
+        .adj_gap_width_m
+        .iter()
+        .zip(&g.adj_centroid_dist_m)
+        .map(|(&gw, &d)| gw / d)
+        .collect();
+    let eos = SodiumFinkLeibowitz;
+    let rho_in = eos.density(Kelvin::new(t_in), Pascal::new(p_out)).unwrap();
+    let mu_in = eos
+        .viscosity(Kelvin::new(t_in), Pascal::new(p_out))
+        .unwrap();
+    let (x_split, m_sub) =
+        compute_subchannel_flow_split(g, mdot_sa, rho_in, mu_in).unwrap();
+    let u_b = mdot_sa / (rho_in * g.bundle.a_flow_m2);
+    let re_b = rho_in * u_b * g.bundle.d_h_m / mu_in;
+    let (eps1, c1l, kap) = ct_wire_mixing_f64(
+        re_b,
+        g.bundle.p_over_d,
+        g.bundle.hw_over_d,
+        g.bundle.d_wire_m / g.bundle.d_pin_m,
+        g.pin_wall_dist_m / g.bundle.d_pin_m,
+    )
+    .unwrap();
+    let mix = [eps1, c1l, kap, u_b * x_split[0], u_b * x_split[1]];
+    let delta_gap_m = match spec.gap {
+        GapModel::RossStoute(rp) => rp.delta_gap_m,
+        GapModel::Constant(_) => panic!("expected RossStoute"),
+    };
+    let pwr_dev = transpose_sa_item_axial_to_device(1, g.n_pins, nz, &pin_power);
+
+    let mut sc = Script::new("subchannel_mox271");
+    let b_adj_rp = sc.i32s(emu, &g.adj_row_ptr);
+    let b_adj_ci = sc.i32s(emu, &g.adj_col_idx);
+    let b_gap_d = sc.f64s(emu, &adj_gap_over_dist);
+    let b_gw = sc.f64s(emu, &g.adj_gap_width_m);
+    let b_sw = sc.i8s(emu, &g.adj_swirl_dir);
+    let b_sp_rp = sc.i32s(emu, &g.sub_pin_row_ptr);
+    let b_sp_ci = sc.i32s(emu, &g.sub_pin_col_idx);
+    let b_sp_w = sc.f64s(emu, &g.sub_pin_weight);
+    let b_dz = sc.f64s(emu, &spec.dz_m);
+    let b_pwr = sc.f64s(emu, &pwr_dev);
+    let b_msub = sc.f64s(emu, &m_sub);
+    let b_mix = sc.f64s(emu, &mix);
+    let b_tin = sc.f64s(emu, &[t_in]);
+    let b_h_sub = sc.zeros(g.n_sub * nz);
+    let b_t_sub = sc.zeros(g.n_sub * nz);
+    let b_hconv = sc.zeros(nz);
+
+    sc.launch(
+        "subchannel_axial_march_block_f64",
+        1,
+        128,
+        &[
+            Arg::I(1),
+            Arg::I(i32_of(g.n_sub)),
+            Arg::I(i32_of(nz)),
+            Arg::D(g.d_h_m[0]),
+            Arg::D(g.bundle.a_flow_m2),
+            Arg::D(g.bundle.d_h_m),
+            Arg::D(g.bundle.p_over_d),
+            Arg::I(0),
+            Arg::D(0.0),
+            Arg::B(b_adj_rp),
+            Arg::B(b_adj_ci),
+            Arg::B(b_gap_d),
+            Arg::B(b_gw),
+            Arg::B(b_sw),
+            Arg::B(b_sp_rp),
+            Arg::B(b_sp_ci),
+            Arg::B(b_sp_w),
+            Arg::I(i32_of(g.n_pins)),
+            Arg::B(b_dz),
+            Arg::B(b_pwr),
+            Arg::B(b_msub),
+            Arg::B(b_mix),
+            Arg::B(b_tin),
+            Arg::I(i32::from(cfg.enable_wire_mixing)),
+            Arg::I(i32::from(cfg.enable_edge_swirl)),
+            Arg::I(i32::from(cfg.enable_conduction)),
+            Arg::D(cfg.layer_tol_rel),
+            Arg::B(b_h_sub),
+            Arg::B(b_t_sub),
+            Arg::B(b_hconv),
+        ],
+    );
+
+    let b_ps_rp = sc.i32s(emu, &g.pin_sub_row_ptr);
+    let b_ps_ci = sc.i32s(emu, &g.pin_sub_col_idx);
+    let b_ps_w = sc.f64s(emu, &g.pin_sub_weight);
+    let b_s_area = sc.f64s(emu, &spec.pin_mesh.area);
+    let b_s_dr = sc.f64s(emu, &spec.pin_mesh.dr);
+    let b_f_r = sc.f64s(emu, &spec.pin_mesh.r_hi);
+    let b_favg = sc.zeros(g.n_pins * nz);
+    let b_fmax = sc.zeros(g.n_pins * nz);
+    let b_ci = sc.zeros(g.n_pins * nz);
+    let b_co = sc.zeros(g.n_pins * nz);
+    let nr = spec.pin_mesh.geom.n_radial();
+    let nf = spec.pin_mesh.geom.n_fuel;
+    let x_stoich = 2.0 - spec.fuel.om_ratio;
+    sc.launch(
+        "subchannel_pin_tdma_f64",
+        g.n_pins.div_ceil(128),
+        128,
+        &[
+            Arg::I(1),
+            Arg::I(i32_of(g.n_pins)),
+            Arg::I(i32_of(g.n_sub)),
+            Arg::I(i32_of(nz)),
+            Arg::I(i32_of(nr)),
+            Arg::I(i32_of(nf)),
+            Arg::D(spec.pin_mesh.geom.r_fo_m),
+            Arg::D(spec.pin_mesh.geom.r_ci_m),
+            Arg::D(spec.pin_mesh.geom.r_co_m),
+            Arg::D(spec.pin_mesh.area_fuel),
+            Arg::D(delta_gap_m),
+            Arg::D(x_stoich),
+            Arg::D(spec.fuel.porosity),
+            Arg::D(spec.fuel.burnup_gwd_thm),
+            Arg::D(cfg.pin_cfg.picard_tol_k),
+            Arg::I(i32_of(cfg.pin_cfg.max_picard_iters)),
+            Arg::B(b_ps_rp),
+            Arg::B(b_ps_ci),
+            Arg::B(b_ps_w),
+            Arg::B(b_s_area),
+            Arg::B(b_s_dr),
+            Arg::B(b_f_r),
+            Arg::B(b_dz),
+            Arg::B(b_pwr),
+            Arg::B(b_t_sub),
+            Arg::B(b_hconv),
+            Arg::B(b_favg),
+            Arg::B(b_fmax),
+            Arg::B(b_ci),
+            Arg::B(b_co),
+        ],
+    );
+
+    let b_sub_area = sc.f64s(emu, &g.area_m2);
+    let b_tna_avg = sc.zeros(nz);
+    let b_tna_max = sc.zeros(nz);
+    let b_tf_avg = sc.zeros(nz);
+    let b_tf_max = sc.zeros(nz);
+    let b_tci_max = sc.zeros(nz);
+    let area_tot: f64 = g.area_m2.iter().sum();
+    sc.launch(
+        "subchannel_reduce_sa_feedback_f64",
+        1,
+        256,
+        &[
+            Arg::I(1),
+            Arg::I(i32_of(g.n_sub)),
+            Arg::I(i32_of(g.n_pins)),
+            Arg::I(i32_of(nz)),
+            Arg::D(1.0 / area_tot),
+            Arg::D(1.0 / usize_to_f64(g.n_pins)),
+            Arg::B(b_sub_area),
+            Arg::B(b_t_sub),
+            Arg::B(b_favg),
+            Arg::B(b_fmax),
+            Arg::B(b_ci),
+            Arg::B(b_tna_avg),
+            Arg::B(b_tna_max),
+            Arg::B(b_tf_avg),
+            Arg::B(b_tf_max),
+            Arg::B(b_tci_max),
+        ],
+    );
+
+    sc.dump(emu, "t_sub", b_t_sub);
+    sc.dump(emu, "favg", b_favg);
+    sc.dump(emu, "fmax", b_fmax);
+    sc.dump(emu, "ci", b_ci);
+    sc.dump(emu, "co", b_co);
+    sc.dump(emu, "tna_avg", b_tna_avg);
+    sc.dump(emu, "tf_max", b_tf_max);
+    let out = sc.run(emu);
+
+    let t_sub_host = transpose_sa_device_to_item_axial(1, g.n_sub, nz, &out["t_sub"]);
+    let fmax_host = transpose_sa_device_to_item_axial(1, g.n_pins, nz, &out["fmax"]);
+    let ci_host = transpose_sa_device_to_item_axial(1, g.n_pins, nz, &out["ci"]);
+    let co_host = transpose_sa_device_to_item_axial(1, g.n_pins, nz, &out["co"]);
+    let dt_na = t_sub_host
+        .iter()
+        .zip(&cpu.t_na_sub_k)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    let dt_fmax = fmax_host
+        .iter()
+        .zip(&cpu.t_fuel_max_pin_k)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    let dt_ci = ci_host
+        .iter()
+        .zip(&cpu.t_clad_in_pin_k)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    let dt_co = co_host
+        .iter()
+        .zip(&cpu.t_clad_out_pin_k)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(dt_na <= 1.0e-8, "subchannel dt_na={dt_na:e} > 1e-8 K");
+    assert!(dt_fmax <= 1.0e-8, "pin TDMA dt_fmax={dt_fmax:e} > 1e-8 K");
+    assert!(dt_ci <= 1.0e-8, "pin TDMA dt_ci={dt_ci:e} > 1e-8 K");
+    assert!(dt_co <= 1.0e-8, "pin TDMA dt_co={dt_co:e} > 1e-8 K");
+    // Verify reduced summary matches host reduction of the same fields.
+    for iz in 0..nz {
+        let ref_tna_avg: f64 = (0..g.n_sub)
+            .map(|sc_i| g.area_m2[sc_i] * t_sub_host[sc_i * nz + iz])
+            .sum::<f64>()
+            / area_tot;
+        let ref_tf_max: f64 = (0..g.n_pins)
+            .map(|p| fmax_host[p * nz + iz])
+            .fold(0.0_f64, f64::max);
+        assert!((out["tna_avg"][iz] - ref_tna_avg).abs() <= 1.0e-11);
+        assert!((out["tf_max"][iz] - ref_tf_max).abs() <= 1.0e-12);
+    }
+    eprintln!(
+        "[emu] subchannel_th MOX-271 (coalesced + dynamic shmem + parallel reductions): dt_na={dt_na:.2e} K, dt_fmax={dt_fmax:.2e} K"
+    );
+}
+
+/// Emulates `sp3_reconstruct_pins_f64` (including zero-pin reflector SA) and
+/// `sp3_extract_diag_inv_f32` (including singular diagonal block identity fallback).
+#[test]
+fn emulated_sp3_pin_recon_and_extract_diag_inv_singular_fallback() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    let mut sc = Script::new("sp3_recon_and_diag_inv");
+    // 3 SAs: 4 pins, 0 pins (reflector), 2 pins.
+    let b_off = sc.i32s(emu, &[0, 4, 4, 6]);
+    let b_sa = sc.f64s(emu, &[400.0, 0.0, 100.0]);
+    let b_ff = sc.f64s(emu, &[0.9, 1.1, 1.0, 1.0, 0.8, 1.2]);
+    let b_pins = sc.zeros(6);
+    sc.launch(
+        "sp3_reconstruct_pins_f64",
+        3,
+        256,
+        &[
+            Arg::I(3),
+            Arg::B(b_off),
+            Arg::B(b_sa),
+            Arg::B(b_ff),
+            Arg::B(b_pins),
+        ],
+    );
+
+    // 2 cells: cell 0 has invertible diag [[4, 1], [1, 2]] (det=7), cell 1 has singular [[0,0],[0,0]].
+    let b_rp = sc.i32s(emu, &[0, 1, 2]);
+    let b_ci = sc.i32s(emu, &[0, 1]);
+    let b_vals = sc.f64s(emu, &[4.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0]);
+    let b_inv = sc.zeros_f32(8);
+    sc.launch(
+        "sp3_extract_diag_inv_f32",
+        1,
+        256,
+        &[
+            Arg::I(2),
+            Arg::B(b_rp),
+            Arg::B(b_ci),
+            Arg::B(b_vals),
+            Arg::B(b_inv),
+        ],
+    );
+    sc.dump(emu, "pins", b_pins);
+    sc.dump(emu, "inv", b_inv);
+    let out = sc.run(emu);
+
+    let expect_pins = [90.0, 110.0, 100.0, 100.0, 40.0, 60.0];
+    for (g, e) in out["pins"].iter().zip(&expect_pins) {
+        assert!((g - e).abs() <= 1.0e-13, "pin recon got={g} expect={e}");
+    }
+    let inv = &out["inv"];
+    assert!((inv[0] - 2.0 / 7.0).abs() < 1.0e-6);
+    assert!((inv[1] + 1.0 / 7.0).abs() < 1.0e-6);
+    assert!((inv[2] + 1.0 / 7.0).abs() < 1.0e-6);
+    assert!((inv[3] - 4.0 / 7.0).abs() < 1.0e-6);
+    // Singular block falls back cleanly to 2x2 identity.
+    assert!((inv[4] - 1.0).abs() < 1.0e-7);
+    assert!(inv[5].abs() < 1.0e-7);
+    assert!(inv[6].abs() < 1.0e-7);
+    assert!((inv[7] - 1.0).abs() < 1.0e-7);
+}
+
+/// Verifies the group-major `[g * n_cells + i]` device scalar-flux cache across
+/// `sp3_init_phi0_cell_all_f64`, `sp3_group_scatter_rhs_f64`, and `sp3_update_phi0_group_f64`
+/// bit-for-bit against CPU `MultiGroupOperator::accumulate_offdiag_scatter_cached`.
+#[test]
+fn emulated_group_major_phi0_scatter_matches_cpu_bitwise() {
+    use atome_cuda::sp3_gpu::{MAX_DEDUP_SCATTER_BYTES, deduplicate_flat_scatter};
+    use atome_data::CsrMatrixF64;
+    use atome_mesh::RzMesh;
+    let Some(emu) = emulator() else {
+        return;
+    };
+    let mesh = RzMesh::new(
+        vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0],
+        vec![0.0, 5.0, 10.0],
+        vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+        BoundaryCond::Vacuum,
+    )
+    .unwrap();
+    let ng = 3_usize;
+    let nc = 10_usize;
+    let mat_a = std::sync::Arc::new(CsrMatrixF64 {
+        n_rows: 3_u32,
+        n_cols: 3_u32,
+        indptr: vec![0, 1, 3, 5],
+        indices: vec![0, 0, 1, 1, 2],
+        values: vec![0.20, 0.04, 0.25, 0.06, 0.30],
+    });
+    let mat_b = std::sync::Arc::new(CsrMatrixF64 {
+        n_rows: 3_u32,
+        n_cols: 3_u32,
+        indptr: vec![0, 1, 3, 6],
+        indices: vec![0, 0, 1, 0, 1, 2],
+        values: vec![0.18, 0.05, 0.22, 0.01, 0.07, 0.28],
+    });
+    let sig_s0 = (0..nc)
+        .map(|i| {
+            if i % 2 == 0 {
+                mat_a.clone()
+            } else {
+                mat_b.clone()
+            }
+        })
+        .collect();
+    let xs = MacroXsField::from_cell_arrays(
+        nc,
+        ng,
+        1,
+        atome_data::MacroXsArrays {
+            sig_t: vec![0.35; nc * ng],
+            sig_tr: vec![0.30; nc * ng],
+            sig_t2: vec![0.45; nc * ng],
+            d0: vec![1.1; nc * ng],
+            d2: vec![0.5; nc * ng],
+            sig_a: vec![0.05; nc * ng],
+            nu_sig_f: vec![0.08; nc * ng],
+            kappa_prompt_sig_f: vec![1.2e-12; nc * ng],
+            kappa_decay_sig_f: vec![0.5e-13; nc * ng],
+            chi: [0.7, 0.2, 0.1].repeat(nc),
+            chi_p: [0.7, 0.2, 0.1].repeat(nc),
+            chi_d: [0.7, 0.2, 0.1].repeat(nc),
+            beta_i: vec![0.0035; nc],
+            inv_vel: vec![1.0e-7; nc * ng],
+            sig_s0,
+        },
+    )
+    .unwrap();
+    let op = MultiGroupOperator::assemble(
+        TransportMode::TransportSp3,
+        &mesh,
+        &xs,
+        PrecondKind::Ic0,
+    )
+    .unwrap();
+    let mut rng = Lcg(0x5ca7_7e21);
+    let x_init: Vec<f64> = (0..op.total_dof()).map(|_| rng.next()).collect();
+    let rhs_all: Vec<f64> = (0..op.total_dof()).map(|_| rng.next()).collect();
+    let x_new: Vec<Vec<f64>> = (0..ng)
+        .map(|_| (0..2 * nc).map(|_| rng.next()).collect())
+        .collect();
+
+    for adjoint in [false, true] {
+        let view = op.flat_scatter_parts(adjoint).unwrap();
+        let table = deduplicate_flat_scatter(
+            nc,
+            ng,
+            view.indptr,
+            view.other,
+            view.values,
+            MAX_DEDUP_SCATTER_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        let mut sc = Script::new(&format!("phi0_group_major_adj_{adjoint}"));
+        let b_x = sc.f64s(emu, &x_init);
+        let b_rhs = sc.f64s(emu, &rhs_all);
+        let b_phi0 = sc.zeros(nc * ng);
+        let b_vol = sc.f64s(emu, op.cell_volumes());
+        let b_mid = sc.i32s(emu, &table.cell_mat_id);
+        let b_ip = sc.i32s(emu, &table.mat_indptr);
+        let b_ot = sc.i32s(emu, &table.mat_other);
+        let b_mv = sc.f64s(emu, &table.mat_vals);
+        sc.launch(
+            "sp3_init_phi0_cell_all_f64",
+            (nc * ng).div_ceil(256),
+            256,
+            &[
+                Arg::I(i32_of(nc)),
+                Arg::I(i32_of(ng)),
+                Arg::B(b_x),
+                Arg::B(b_phi0),
+            ],
+        );
+        let mut cpu_phi0 = vec![0.0_f64; nc * ng];
+        op.init_phi0_cell_cache(&x_init, &mut cpu_phi0).unwrap();
+        let mut cpu_b = Vec::new();
+        for step in 0..ng {
+            let g = if adjoint { ng - 1 - step } else { step };
+            let b_g = sc.zeros(2 * nc);
+            let b_xg = sc.f64s(emu, &x_new[g]);
+            sc.launch(
+                "sp3_group_scatter_rhs_f64",
+                nc.div_ceil(256),
+                256,
+                &[
+                    Arg::I(i32_of(nc)),
+                    Arg::I(i32_of(ng)),
+                    Arg::I(i32_of(g)),
+                    Arg::B(b_rhs),
+                    Arg::B(b_vol),
+                    Arg::B(b_mid),
+                    Arg::B(b_ip),
+                    Arg::B(b_ot),
+                    Arg::B(b_mv),
+                    Arg::B(b_phi0),
+                    Arg::B(b_g),
+                ],
+            );
+            sc.dump(emu, &format!("b_{g}"), b_g);
+            sc.launch(
+                "sp3_update_phi0_group_f64",
+                nc.div_ceil(256),
+                256,
+                &[
+                    Arg::I(i32_of(nc)),
+                    Arg::I(i32_of(ng)),
+                    Arg::I(i32_of(g)),
+                    Arg::B(b_xg),
+                    Arg::B(b_phi0),
+                    Arg::B(b_x),
+                ],
+            );
+            let mut host_b = rhs_all[g * 2 * nc..(g + 1) * 2 * nc].to_vec();
+            op.accumulate_offdiag_scatter_cached(adjoint, g, &cpu_phi0, &mut host_b)
+                .unwrap();
+            op.update_phi0_cell_cache_group(&x_new[g], g, &mut cpu_phi0)
+                .unwrap();
+            cpu_b.push((g, host_b));
+        }
+        let out = sc.run(emu);
+        for (g, want) in cpu_b {
+            let got = &out[&format!("b_{g}")];
+            assert_eq!(got.len(), want.len());
+            for (k, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "group-major phi0 scatter drift adj={adjoint} g={g} k={k}: got={a} want={b}"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "[emu] group-major [g][c] phi0_cell init/scatter/update (fwd + adj): bit-identical to CPU"
+    );
 }

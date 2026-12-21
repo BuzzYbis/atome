@@ -81,6 +81,7 @@ name = "atome-io"
 version = "0.1.0"
 dependencies = [
  "atome-data",
+ "atome-io",
  "atome-kernel",
  "cc",
  "pkg-config",

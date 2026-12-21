@@ -1,4 +1,4 @@
-(* SPDX-License-Identifier: MIT *)
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** NJOY2016 and OpenMC input-deck generators (headless CLI workflows). *)
 

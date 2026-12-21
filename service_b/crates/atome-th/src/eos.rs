@@ -12,7 +12,9 @@ use std::sync::OnceLock;
 use crate::ThError;
 use atome_data::{JPerKg, Kelvin, Pascal};
 use atome_kernel::closures::{
-    na_cp_f64, na_cp_in_domain_f64, na_k_f64, na_mu_f64, na_psat_mpa_f64, na_rho_f64,
+    na_cp_c0_f64, na_cp_c2_f64, na_cp_c3_f64, na_cp_c4_f64, na_cp_f64,
+    na_cp_in_domain_f64, na_k_f64, na_mu_f64, na_psat_c0_f64, na_psat_c1_f64,
+    na_psat_c2_f64, na_psat_mpa_f64, na_rho_f64, na_tc_f64,
 };
 
 use crate::CoolantEos;
@@ -23,24 +25,24 @@ use crate::CoolantEos;
 pub const NA_T_MELT_K: f64 = 371.0;
 /// Upper validity limit `[K]` for the `c_p` polynomial correlation (`ANL/RE-95/2`).
 pub const NA_T_CP_MAX_K: f64 = 1644.0;
-/// Critical temperature `[K]` of liquid sodium (`ANL/RE-95/2`).
-pub const NA_T_CRIT_K: f64 = 2503.7;
+/// Critical temperature `[K]` of liquid sodium (`ANL/RE-95/2`, from `atome-kernel`).
+pub const NA_T_CRIT_K: f64 = na_tc_f64();
 /// Standard molar mass of Na-23 `[kg/mol]`.
 pub const NA_MOLAR_MASS_KG_MOL: f64 = 22.989_769_28e-3;
 /// Avogadro constant `[mol^-1]` (exact 2019 SI).
 pub const AVOGADRO_MOL_INV: f64 = 6.022_140_76e23;
 
-// Exact `ANL/RE-95/2` coefficients matching `atome_kernel::closures` for the
-// analytical enthalpy antiderivative `H(T) = int c_p(T) dT` and `p_sat` Newton slope.
-const CP_C0: f64 = 1658.2;
-const CP_C1: f64 = -0.8479;
-const CP_C2: f64 = 4.4541e-4;
-const CP_CM2: f64 = -2.9926e6;
+// Single-source `ANL/RE-95/2` coefficients imported from Creusot-verified
+// `atome_kernel::closures` for the analytical enthalpy integral `H(T) = int c_p(T) dT`
+// and `p_sat` Newton slope.
+const CP_C0: f64 = na_cp_c2_f64();
+const CP_C1: f64 = na_cp_c3_f64();
+const CP_C2: f64 = na_cp_c4_f64();
+const CP_CM2: f64 = na_cp_c0_f64();
 
-// `ANL/RE-95/2` vapor-pressure correlation coefficients for `ln(p_sat [MPa])`.
-const PSAT_A: f64 = 11.9463;
-const PSAT_B: f64 = -12_633.73;
-const PSAT_C: f64 = -0.4672;
+const PSAT_A: f64 = na_psat_c0_f64();
+const PSAT_B: f64 = na_psat_c1_f64();
+const PSAT_C: f64 = na_psat_c2_f64();
 
 // - statics section                                                                  - //
 
@@ -85,19 +87,17 @@ impl SodiumFinkLeibowitz {
         let h_max = raw_enthalpy_integral(NA_T_CP_MAX_K) - h0;
         (JPerKg::new(0.0), JPerKg::new(h_max))
     }
-}
 
-impl CoolantEos for SodiumFinkLeibowitz {
-    // required functions
-    fn enthalpy_from_tp(&self, t: Kelvin, p: Pascal) -> Result<JPerKg, ThError> {
-        validate_sodium_pressure(p)?;
-        // Reuse kernel domain validation (`371.0 <= T <= 1644.0 K`).
-        let _ = na_cp_f64(t.get())?;
-        let h = raw_enthalpy_integral(t.get()) - raw_enthalpy_integral(NA_T_MELT_K);
-        Ok(JPerKg::new(h))
-    }
-
-    fn temp_from_hp(&self, h: JPerKg, p: Pascal) -> Result<Kelvin, ThError> {
+    /// Inverts enthalpy `h` at pressure `p` into temperature `[K]`, seeded from `t_guess_k`.
+    ///
+    /// # Errors
+    /// Returns `ThError::InvalidInput` if `p` or `h` lies outside the single-phase sodium domain.
+    pub fn temp_from_hp_with_guess(
+        &self,
+        h: JPerKg,
+        p: Pascal,
+        t_guess_k: f64,
+    ) -> Result<Kelvin, ThError> {
         validate_sodium_pressure(p)?;
         let h_val = h.get();
         if !h_val.is_finite() {
@@ -125,8 +125,12 @@ impl CoolantEos for SodiumFinkLeibowitz {
         let h0 = raw_enthalpy_integral(NA_T_MELT_K);
         let mut lo = NA_T_MELT_K;
         let mut hi = NA_T_CP_MAX_K;
-        // Linear initial guess (~1300 J/(kg*K) typical Na specific heat).
-        let mut t = (NA_T_MELT_K + h_val / 1300.0).clamp(lo + 1.0e-6, hi - 1.0e-6);
+        let seed = if t_guess_k.is_finite() {
+            t_guess_k
+        } else {
+            NA_T_MELT_K + h_val / 1300.0
+        };
+        let mut t = seed.clamp(lo + 1.0e-6, hi - 1.0e-6);
 
         for _ in 0..48 {
             let f = (raw_enthalpy_integral(t) - h0) - h_val;
@@ -153,6 +157,22 @@ impl CoolantEos for SodiumFinkLeibowitz {
         }
 
         Ok(Kelvin::new(f64::midpoint(lo, hi)))
+    }
+}
+
+impl CoolantEos for SodiumFinkLeibowitz {
+    // required functions
+    fn enthalpy_from_tp(&self, t: Kelvin, p: Pascal) -> Result<JPerKg, ThError> {
+        validate_sodium_pressure(p)?;
+        // Reuse kernel domain validation (`371.0 <= T <= 1644.0 K`).
+        let _ = na_cp_f64(t.get())?;
+        let h = raw_enthalpy_integral(t.get()) - raw_enthalpy_integral(NA_T_MELT_K);
+        Ok(JPerKg::new(h))
+    }
+
+    fn temp_from_hp(&self, h: JPerKg, p: Pascal) -> Result<Kelvin, ThError> {
+        let t_guess_k = NA_T_MELT_K + h.get() / 1300.0;
+        self.temp_from_hp_with_guess(h, p, t_guess_k)
     }
 
     fn density(&self, t: Kelvin, p: Pascal) -> Result<f64, ThError> {

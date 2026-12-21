@@ -19,6 +19,10 @@ use creusot_std::prelude::*;
 /// Minimal run counts of the one-sided 95/95 Wilks bounds of order 1, 2 and 3.
 pub const WILKS_95_95_SIZES: [usize; 3] = [59, 93, 124];
 
+/// Minimal run counts of the simultaneous two-sided 95/95 Wilks tolerance interval of order 1 and 2
+/// (`C40`: `N_1 = 93`, `N_2 = 153`).
+pub const WILKS_TWO_SIDED_95_95_SIZES: [usize; 2] = [93, 153];
+
 // - functions section                                                                - //
 
 /// Order of the one-sided 95/95 Wilks bound available with `n` runs: the largest `m <= 3` with
@@ -70,30 +74,81 @@ pub fn wilks_lower_index(n: usize, order: usize) -> usize {
     order - 1
 }
 
+/// Order of the simultaneous two-sided 95/95 Wilks tolerance interval available with `n` runs:
+/// `0` below 93 runs, `1` for `93..153`, and `2` for `n >= 153` (`C40`).
+#[ensures(result@ <= 2 && 2 * result@ <= n@)]
+#[ensures(n@ < 93 ==> result@ == 0)]
+#[ensures(93 <= n@ && n@ < 153 ==> result@ == 1)]
+#[ensures(153 <= n@ ==> result@ == 2)]
+#[must_use]
+#[allow(
+    clippy::bool_to_int_with_if,
+    reason = "one explicit branch per two-sided Wilks order mirrors the contract"
+)]
+pub fn wilks_two_sided_order_95_95(n: usize) -> usize {
+    if n >= 153 {
+        2
+    } else if n >= 93 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns `true` iff every element in `sorted` is finite and non-decreasing.
+#[cfg(not(creusot))]
+#[inline]
+fn is_finite_ascending(sorted: &[f64]) -> bool {
+    let mut prev = f64::NEG_INFINITY;
+    for &x in sorted {
+        if !x.is_finite() || x < prev {
+            return false;
+        }
+        prev = x;
+    }
+    true
+}
+
 /// One-sided 95/95 upper Wilks bound of `sorted` (ascending): its `m`-th largest value, with `m`
-/// from [`wilks_order_95_95`]; `None` below 59 runs.
+/// from [`wilks_order_95_95`]; `None` below 59 runs or if any sample is non-finite or unsorted.
 #[cfg(not(creusot))]
 #[must_use]
 pub fn wilks_upper_95_95(sorted: &[f64]) -> Option<f64> {
     let n = sorted.len();
     let order = wilks_order_95_95(n);
-    if order == 0 {
+    if order == 0 || !is_finite_ascending(sorted) {
         return None;
     }
     sorted.get(wilks_upper_index(n, order)).copied()
 }
 
 /// One-sided 95/95 lower Wilks bound of `sorted` (ascending): its `m`-th smallest value; `None`
-/// below 59 runs.
+/// below 59 runs or if any sample is non-finite or unsorted.
 #[cfg(not(creusot))]
 #[must_use]
 pub fn wilks_lower_95_95(sorted: &[f64]) -> Option<f64> {
     let n = sorted.len();
     let order = wilks_order_95_95(n);
-    if order == 0 {
+    if order == 0 || !is_finite_ascending(sorted) {
         return None;
     }
     sorted.get(wilks_lower_index(n, order)).copied()
+}
+
+/// Simultaneous two-sided 95/95 Wilks tolerance interval `(order, lower, upper)` of `sorted`
+/// (ascending finite samples); `None` below 93 runs or if any sample is non-finite or unsorted
+/// (`C40`).
+#[cfg(not(creusot))]
+#[must_use]
+pub fn wilks_two_sided_95_95(sorted: &[f64]) -> Option<(usize, f64, f64)> {
+    let n = sorted.len();
+    let order = wilks_two_sided_order_95_95(n);
+    if order == 0 || !is_finite_ascending(sorted) {
+        return None;
+    }
+    let lo = sorted.get(wilks_lower_index(n, order)).copied()?;
+    let hi = sorted.get(wilks_upper_index(n, order)).copied()?;
+    Some((order, lo, hi))
 }
 
 // ------------------------------------------------------------------------------------ //
@@ -141,5 +196,23 @@ mod tests {
         assert_eq!(wilks_upper_95_95(&sorted[..59]), Some(58.0));
         assert_eq!(wilks_upper_95_95(&sorted[..58]), None);
         assert_eq!(wilks_lower_95_95(&[]), None);
+
+        // Non-finite or unsorted slices must be rejected instead of returning Some(NaN).
+        let mut with_nan = sorted.clone();
+        with_nan[92] = f64::NAN;
+        assert_eq!(wilks_upper_95_95(&with_nan), None);
+        assert_eq!(wilks_lower_95_95(&with_nan), None);
+        assert_eq!(wilks_two_sided_95_95(&with_nan), None);
+
+        let mut unsorted = sorted.clone();
+        unsorted.swap(10, 20);
+        assert_eq!(wilks_upper_95_95(&unsorted), None);
+        assert_eq!(wilks_two_sided_95_95(&unsorted), None);
+
+        // Two-sided 95/95 Wilks (N=93 -> order 1, N=153 -> order 2).
+        assert_eq!(wilks_two_sided_95_95(&sorted), Some((1, 0.0, 92.0)));
+        assert_eq!(wilks_two_sided_95_95(&sorted[..92]), None);
+        let sorted153: Vec<f64> = (0..153).map(crate::cast::usize_to_f64).collect();
+        assert_eq!(wilks_two_sided_95_95(&sorted153), Some((2, 1.0, 151.0)));
     }
 }

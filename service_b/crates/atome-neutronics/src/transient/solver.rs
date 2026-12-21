@@ -27,7 +27,9 @@ use super::state::{
     compute_dynamic_prk_params, core_plenum_temps_k, neutronics_power_to_th_nodes,
 };
 use crate::eigen::{MultiGroupOperator, NeutronicsOperator};
-use crate::krylov::{PrecondKind, bicgstab_matrix_free, dot, gmres_matrix_free};
+use crate::krylov::{
+    GmresWorkspace, PrecondKind, bicgstab_matrix_free, dot, gmres_matrix_free_ws,
+};
 use crate::sp3::MeshSparsityPattern;
 
 // - constants section                                                                - //
@@ -155,6 +157,7 @@ pub struct FvmTransientSolver {
     /// Runtime tolerance and coupling configuration.
     pub config: TransientConfig,
     pattern: Option<MeshSparsityPattern>,
+    use_cmfd_precond: bool,
 }
 
 impl FvmTransientSolver {
@@ -165,10 +168,17 @@ impl FvmTransientSolver {
         Self {
             config,
             pattern: None,
+            use_cmfd_precond: true,
         }
     }
 
     // functions
+    /// Explicitly toggles the `1G` space-time `CMFD` preconditioner (default `true`).
+    #[must_use]
+    pub const fn with_cmfd_precond(mut self, enabled: bool) -> Self {
+        self.use_cmfd_precond = enabled;
+        self
+    }
     /// Attaches a precomputed static mesh sparsity pattern so assembly reuses CSR/BSR slots across
     /// every transient macro-step.
     #[must_use]
@@ -276,6 +286,10 @@ impl FvmTransientSolver {
 
     /// Solves `(gamma_t V^-1 + M - F_eff) phi = rhs` with `GMRES(m)` preconditioned by a
     /// time-shifted block sweep (plus optional `1G` space-time `CMFD`), falling back to `BiCGSTAB`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "in-place space-time GMRES with CMFD preconditioning and BiCGSTAB fallback"
+    )]
     fn solve_space_time_linear(
         &self,
         op: &MultiGroupOperator,
@@ -296,8 +310,7 @@ impl FvmTransientSolver {
             PrecondKind::Ic0,
         )?;
         add_phase_ns(2, t_pb);
-        let use_cmfd = !std::env::var("ATOME_TRANSIENT_CMFD")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
+        let use_cmfd = self.use_cmfd_precond;
         let t_cb = Instant::now();
         let st_cmfd = if use_cmfd {
             op.build_space_time_1g_cmfd(
@@ -320,33 +333,35 @@ impl FvmTransientSolver {
         } else {
             25
         };
-        let apply_a = |x: &[f64]| -> Result<Vec<f64>, NeutronicsError> {
+        let apply_a_into = |x: &[f64], y: &mut [f64]| -> Result<(), NeutronicsError> {
             let ta = Instant::now();
-            let y = op.apply_space_time_a(
+            op.apply_space_time_a_into(
                 gamma_t,
                 &state.ref_volumes,
                 self.config.include_phi2_time_deriv,
                 inv_k0,
                 &w1,
                 x,
+                y,
             )?;
             add_phase_ns(4, ta);
-            Ok(y)
+            Ok(())
         };
-        let apply_prec = |r: &[f64]| -> Result<Vec<f64>, NeutronicsError> {
+        let apply_prec_into = |r: &[f64], y: &mut [f64]| -> Result<(), NeutronicsError> {
             let tm = Instant::now();
-            let mut y = if use_fast_ilu {
-                op.apply_time_shifted_m_precond(&precond, r, 2)?
+            if use_fast_ilu {
+                op.apply_time_shifted_m_precond_into(&precond, r, 2, y)?;
             } else {
-                op.solve_time_shifted_m_inv(
+                let sol = op.solve_time_shifted_m_inv(
                     &precond,
                     r,
                     inner_tol,
                     self.config.allow_upscatter,
                     2000,
                     None,
-                )?
-            };
+                )?;
+                y.copy_from_slice(&sol);
+            }
             add_phase_ns(5, tm);
             if let Some(cmfd) = &st_cmfd {
                 if use_fast_ilu {
@@ -357,50 +372,62 @@ impl FvmTransientSolver {
                         inv_k0,
                         &w1,
                         r,
-                        &y,
+                        y,
                     )?;
                     add_phase_ns(4, ta);
                     let tc = Instant::now();
                     if let Some(e_c) =
                         cmfd.solve_coarse_rhs(b_c, cmfd_tol, cmfd_max_iters)
                     {
-                        cmfd.prolong_add(&e_c, &mut y);
+                        cmfd.prolong_add(&e_c, y);
                     }
                     add_phase_ns(6, tc);
                 } else {
                     let tc = Instant::now();
-                    let fy = op.apply_transient_fission(inv_k0, &w1, &y)?;
+                    let fy = op.apply_transient_fission(inv_k0, &w1, y)?;
                     if let Some(e_c) = cmfd.solve_correction(&fy, cmfd_tol) {
-                        cmfd.prolong_add(&e_c, &mut y);
+                        cmfd.prolong_add(&e_c, y);
                     }
                     add_phase_ns(6, tc);
                 }
             }
-            Ok(y)
+            Ok(())
         };
-        if let Ok((sol, iters)) = gmres_matrix_free(
+        let mut sol = vec![0.0_f64; total];
+        let mut gmres_ws = GmresWorkspace::default();
+        if let Ok(iters) = gmres_matrix_free_ws(
             total,
-            apply_a,
-            apply_prec,
+            &apply_a_into,
+            &apply_prec_into,
             rhs,
+            &mut sol,
             Some(x_guess),
             self.config.gmres_restart,
             self.config.linear_tol,
             self.config.max_gmres_restarts,
+            &mut gmres_ws,
         ) {
-            Ok((FluxVec(sol), iters))
-        } else {
-            let (sol, iters) = bicgstab_matrix_free(
-                total,
-                apply_a,
-                apply_prec,
-                rhs,
-                Some(x_guess),
-                self.config.linear_tol,
-                self.config.gmres_restart * self.config.max_gmres_restarts * 2,
-            )?;
-            Ok((FluxVec(sol), iters))
+            return Ok((FluxVec(sol), iters));
         }
+        let max_bicg = self.config.gmres_restart * self.config.max_gmres_restarts * 2;
+        let (sol, iters) = bicgstab_matrix_free(
+            total,
+            |x| {
+                let mut y = vec![0.0_f64; total];
+                apply_a_into(x, &mut y)?;
+                Ok(y)
+            },
+            |r| {
+                let mut y = vec![0.0_f64; total];
+                apply_prec_into(r, &mut y)?;
+                Ok(y)
+            },
+            rhs,
+            Some(x_guess),
+            self.config.linear_tol,
+            max_bicg,
+        )?;
+        Ok((FluxVec(sol), iters))
     }
 
     /// Evaluates prompt axial thermal strain `eps_z` from mean cladding (if `clad_locked`) or
@@ -413,10 +440,7 @@ impl FvmTransientSolver {
         if exp.clad_locked {
             let t_clad_bar: f64 = th.t_clad.iter().map(|t| t.get()).sum::<f64>()
                 / usize_to_f64(th.t_clad.len().max(1));
-            let antideriv = |t: f64| {
-                1.294e-5 * t + 0.5 * 9.354e-9 * t * t - (3.314e-12 / 3.0) * t * t * t
-            };
-            antideriv(t_clad_bar) - antideriv(exp.t_clad_ref_k)
+            integrated_strain_316ti(exp.t_clad_ref_k, t_clad_bar)
         } else {
             let t_fuel_bar: f64 =
                 th.t_eff.iter().map(|t| t.get()).sum::<f64>() / usize_to_f64(n_nodes);
@@ -462,11 +486,10 @@ impl FvmTransientSolver {
         t_diag_k: f64,
         t_out_bar_k: f64,
     ) -> f64 {
-        let alpha_304l = |t: f64| 1.62e-5 + 6.5e-9 * (t - 300.0);
-        let alpha_316ti = |t: f64| 1.294e-5 + 9.354e-9 * t - 3.314e-12 * t * t;
-        alpha_304l(f64::midpoint(t_diag_k, exp.t_in_ref_k)) * (t_diag_k - exp.t_in_ref_k)
+        alpha_304l_diagrid_k_inv(f64::midpoint(t_diag_k, exp.t_in_ref_k))
+            * (t_diag_k - exp.t_in_ref_k)
             + exp.w_pad
-                * alpha_316ti(f64::midpoint(t_out_bar_k, exp.t_out_ref_k))
+                * alpha_316ti_k_inv(f64::midpoint(t_out_bar_k, exp.t_out_ref_k))
                 * (t_out_bar_k - exp.t_out_ref_k)
     }
 
@@ -490,14 +513,15 @@ impl FvmTransientSolver {
         Ok(Self::eval_radial_strain_from_temps(exp, t_diag, t_out_bar))
     }
 
-    /// Advances backward-Euler structural lag temperatures (diagrid, driveline, vessel) `[K]` and
-    /// updates `eps_r` and `delta_z_cr_struct_cm` `[cm]` on commit.
-    fn update_structural_lags(
+    /// Computes next backward-Euler structural lag temperatures `(t_diag, t_dl, t_ves, eps_r, dz_struct)`
+    /// without mutating `state`, keeping step commit rollback-safe.
+    fn compute_structural_lags(
         exp: &TransientExpansionConfig,
-        state: &mut TransientState,
+        state: &TransientState,
+        th_next: &ThField,
         dt_s: f64,
-    ) -> Result<(), NeutronicsError> {
-        let (t_in_bar, t_out_bar) = core_plenum_temps_k(&state.th_field);
+    ) -> Result<(f64, f64, f64, f64, f64), NeutronicsError> {
+        let (t_in_bar, t_out_bar) = core_plenum_temps_k(th_next);
         let step_lag =
             |t_prev: f64, t_drive: f64, tau: f64| -> Result<f64, NeutronicsError> {
                 if !tau.is_finite() || tau <= 0.0 {
@@ -512,22 +536,15 @@ impl FvmTransientSolver {
         let t_dl = step_lag(state.t_dl_k, t_out_bar, exp.tau_dl_s)?;
         let t_ves = step_lag(state.t_vessel_k, t_in_bar, exp.tau_vessel_s)?;
 
-        let alpha_304l = |t: f64| 1.62e-5 + 6.5e-9 * (t - 300.0);
-        let alpha_316ti = |t: f64| 1.294e-5 + 9.354e-9 * t - 3.314e-12 * t * t;
         let eps_r = Self::eval_radial_strain_from_temps(exp, t_diag, t_out_bar);
         let dz_struct = exp.l_dl_cm
-            * alpha_316ti(f64::midpoint(t_dl, exp.t_out_ref_k))
+            * alpha_316ti_k_inv(f64::midpoint(t_dl, exp.t_out_ref_k))
             * (t_dl - exp.t_out_ref_k)
             - exp.l_vessel_cm
-                * alpha_304l(f64::midpoint(t_ves, exp.t_in_ref_k))
+                * alpha_304l_diagrid_k_inv(f64::midpoint(t_ves, exp.t_in_ref_k))
                 * (t_ves - exp.t_in_ref_k);
 
-        state.t_diagrid_k = t_diag;
-        state.t_dl_k = t_dl;
-        state.t_vessel_k = t_ves;
-        state.eps_r = eps_r;
-        state.delta_z_cr_struct_cm = dz_struct;
-        Ok(())
+        Ok((t_diag, t_dl, t_ves, eps_r, dz_struct))
     }
 
     /// Returns `max_i |a.t_eff[i] - b.t_eff[i]|` `[K]` across all `TH` nodes.
@@ -725,8 +742,7 @@ impl FvmTransientSolver {
             let eps_z_tol = (self.config.th_picard_tol_k * 2.0e-5).max(1.0e-12);
             let done = !self.config.couple_th
                 || (dt_eff_diff < self.config.th_picard_tol_k
-                    && (eps_z_next - eps_z_trial).abs() < eps_z_tol)
-                || iter_idx + 1 == max_picard;
+                    && (eps_z_next - eps_z_trial).abs() < eps_z_tol);
             if done {
                 return Ok(Some(TrialOutcome {
                     op,
@@ -742,6 +758,9 @@ impl FvmTransientSolver {
                     picard_iters: iter_idx + 1,
                     krylov_iters: total_krylov,
                 }));
+            }
+            if iter_idx + 1 == max_picard {
+                break;
             }
             // Scalar Aitken Delta^2 relaxation on TH-neutronics Picard iterations: damps
             // strong negative-feedback oscillations (Doppler + axial expansion) cleanly without
@@ -782,15 +801,41 @@ impl FvmTransientSolver {
                     th_trial.rho_na[i] +=
                         omega * (th_next.rho_na[i] - th_trial.rho_na[i]);
                 }
+                for (old, &new) in th_trial.t_clad.iter_mut().zip(th_next.t_clad.iter()) {
+                    *old = blend_k(*old, new);
+                }
+                for (old, &new) in th_trial
+                    .t_clad_inner
+                    .iter_mut()
+                    .zip(th_next.t_clad_inner.iter())
+                {
+                    *old = blend_k(*old, new);
+                }
+                for (old, &new) in th_trial.p_na.iter_mut().zip(th_next.p_na.iter()) {
+                    *old = atome_data::Pascal::new(
+                        old.get() + omega * (new.get() - old.get()),
+                    );
+                }
+                for (old, &new) in th_trial.mdot_ch.iter_mut().zip(th_next.mdot_ch.iter())
+                {
+                    *old = atome_data::KgPerS::new(
+                        old.get() + omega * (new.get() - old.get()),
+                    );
+                }
                 eps_z_trial += omega * (eps_z_next - eps_z_trial);
             } else {
                 th_trial = th_next;
                 eps_z_trial = eps_z_next;
             }
         }
-        Err(NeutronicsError::NonConverged(
-            "Transient inner TH Picard loop exhausted".to_string(),
-        ))
+        if use_pcqm {
+            Ok(None)
+        } else {
+            Err(NeutronicsError::NonConverged(format!(
+                "Transient inner TH Picard loop did not converge in {max_picard} iterations (tol={} K)",
+                self.config.th_picard_tol_k
+            )))
+        }
     }
 
     /// Projects a converged `DirectImplicit` flux onto `(p_amp, shape, prk_next)` without
@@ -844,25 +889,39 @@ impl FvmTransientSolver {
             (&state.precursors_c, &state.delayed_prod_s),
             dt_used,
         )?;
-        let mut next_state = state.clone();
-        next_state.prev_flux = Some(state.flux.clone());
-        next_state.prev_dt = Some(dt_used);
-        next_state.t_s += dt_used;
-        next_state.flux = outcome.flux_next;
-        next_state.shape = outcome.shape_next;
-        next_state.p_amp = outcome.p_corr;
-        next_state.precursors_c = c_next;
-        next_state.delayed_prod_s = s_next;
-        next_state.decay_heat_h = outcome.h_next;
-        next_state.decay_power_src = outcome.q_decay_next;
-        next_state.prk_prev = outcome.prk_next;
-        next_state.th_field = outcome.th_next;
-        next_state.eps_z = outcome.eps_z_next;
-        next_state.power_w = outcome.power_next_w;
-        if let Some(exp) = self.config.expansion {
-            Self::update_structural_lags(&exp, &mut next_state, dt_used)?;
+        // Validate and compute structural lags BEFORE mutating `state` so commit remains
+        // strictly rollback-safe while avoiding a full `state.clone()` of immutable fields.
+        let lags_next = match self.config.expansion {
+            Some(exp) => Some(Self::compute_structural_lags(
+                &exp,
+                state,
+                &outcome.th_next,
+                dt_used,
+            )?),
+            None => None,
+        };
+
+        let old_flux = std::mem::replace(&mut state.flux, outcome.flux_next);
+        state.prev_flux = Some(old_flux);
+        state.prev_dt = Some(dt_used);
+        state.t_s += dt_used;
+        state.shape = outcome.shape_next;
+        state.p_amp = outcome.p_corr;
+        state.precursors_c = c_next;
+        state.delayed_prod_s = s_next;
+        state.decay_heat_h = outcome.h_next;
+        state.decay_power_src = outcome.q_decay_next;
+        state.prk_prev = outcome.prk_next;
+        state.th_field = outcome.th_next;
+        state.eps_z = outcome.eps_z_next;
+        state.power_w = outcome.power_next_w;
+        if let Some((t_diag, t_dl, t_ves, eps_r, dz_struct)) = lags_next {
+            state.t_diagrid_k = t_diag;
+            state.t_dl_k = t_dl;
+            state.t_vessel_k = t_ves;
+            state.eps_r = eps_r;
+            state.delta_z_cr_struct_cm = dz_struct;
         }
-        *state = next_state;
         Ok(())
     }
 
@@ -1097,4 +1156,27 @@ impl TransientSolver for FvmTransientSolver {
     ) -> Result<StepStats, NeutronicsError> {
         self.step_direct_bdf_with_source(neut, mesh, xs, th, bc, state, dt, order, None)
     }
+}
+
+// - functions section                                                                - //
+
+/// Type 316Ti stainless steel instantaneous linear expansion coefficient `alpha(T)` `[K^-1]`
+/// (`ATOME-SPEC-01` Sec. 6.3, Ponomarev et al., matching `atome-th::feedback`).
+#[inline]
+fn alpha_316ti_k_inv(t_k: f64) -> f64 {
+    1.294e-5 + 9.354e-9 * t_k - 3.314e-12 * t_k * t_k
+}
+
+/// Integrated 316Ti linear thermal strain `int_{t0}^{t1} alpha_316ti(T) dT`.
+#[inline]
+fn integrated_strain_316ti(t0_k: f64, t1_k: f64) -> f64 {
+    let antideriv =
+        |t: f64| 1.294e-5 * t + 0.5 * 9.354e-9 * t * t - (3.314e-12 / 3.0) * t * t * t;
+    antideriv(t1_k) - antideriv(t0_k)
+}
+
+/// Type 304L diagrid stainless steel linear expansion coefficient `[K^-1]`.
+#[inline]
+fn alpha_304l_diagrid_k_inv(t_k: f64) -> f64 {
+    1.62e-5 + 6.5e-9 * (t_k - 300.0)
 }

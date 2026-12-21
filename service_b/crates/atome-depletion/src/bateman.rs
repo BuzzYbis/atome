@@ -148,7 +148,7 @@ fn resolve_lfp_target(
 
 /// Extracts the microscopic cross section `[b]` for transmutation channel `rx_id` (`0..=5`) at
 /// flat index `idx = j * ng + g` in `micro_xs`.
-fn transmutation_sigma_b(
+pub(crate) fn transmutation_sigma_b(
     micro_xs: &ShieldedMicroXs,
     rx_id: u8,
     idx: usize,
@@ -235,6 +235,7 @@ struct BatemanAsmCtx<'a> {
     options: &'a BatemanOptions,
     zai_to_row: &'a HashMap<u32, usize>,
     tracked_decay_parents: &'a [Vec<(usize, f64)>],
+    cached_cum_by_parent: Option<&'a [Option<Vec<Vec<f64>>>]>,
 }
 
 /// Emits off-diagonal column-`j` production rates (`[1/s]`) from radioactive decay (excluding
@@ -316,20 +317,22 @@ fn add_decay_sf_and_transmutation(
 fn build_cum_by_row(
     fy: &atome_data::FissionYields,
     parent_zai: u32,
-    ctx: &BatemanAsmCtx<'_>,
+    options: &BatemanOptions,
+    zai_to_row: &HashMap<u32, usize>,
+    tracked_decay_parents: &[Vec<(usize, f64)>],
 ) -> Vec<Vec<f64>> {
     let ne = fy.incident_energies_ev.len();
     let ky = fy.product_zais.len();
-    let n_nuc = ctx.zai_to_row.len();
+    let n_nuc = zai_to_row.len();
     let mut cum_by_row = vec![vec![0.0_f64; n_nuc]; ne];
     let mut has_direct_cum = vec![false; n_nuc];
 
     // Seed only unmapped rows so LFP-remapped independent yields never leak into parent-feed
     // subtraction for downstream tracked nuclides.
     for (p, &raw_pz) in fy.product_zais.iter().enumerate() {
-        if let Some(&row) = ctx.zai_to_row.get(&raw_pz)
+        if let Some(&row) = zai_to_row.get(&raw_pz)
             && let Some((_, _, false)) =
-                resolve_lfp_target(ctx.options, parent_zai, ctx.zai_to_row, raw_pz)
+                resolve_lfp_target(options, parent_zai, zai_to_row, raw_pz)
         {
             has_direct_cum[row] = true;
             for (e, row_vec) in cum_by_row.iter_mut().enumerate() {
@@ -342,11 +345,11 @@ fn build_cum_by_row(
     for _sweep in 0..n_nuc {
         let mut changed = false;
         for row in 0..n_nuc {
-            if has_direct_cum[row] || ctx.tracked_decay_parents[row].is_empty() {
+            if has_direct_cum[row] || tracked_decay_parents[row].is_empty() {
                 continue;
             }
             for row_vec in &mut cum_by_row {
-                let val: f64 = ctx.tracked_decay_parents[row]
+                let val: f64 = tracked_decay_parents[row]
                     .iter()
                     .map(|&(u, br)| br * row_vec[u])
                     .sum();
@@ -438,7 +441,21 @@ fn add_induced_fission_yields(
         return Ok(());
     }
 
-    let cum_by_row = build_cum_by_row(fy, nuc.zai, ctx);
+    let cum_owned;
+    let cum_by_row: &[Vec<f64>] = if let Some(cached) =
+        ctx.cached_cum_by_parent.and_then(|arr| arr[j].as_deref())
+    {
+        cached
+    } else {
+        cum_owned = build_cum_by_row(
+            fy,
+            nuc.zai,
+            ctx.options,
+            ctx.zai_to_row,
+            ctx.tracked_decay_parents,
+        );
+        &cum_owned
+    };
     for (p, &raw_pz) in fy.product_zais.iter().enumerate() {
         let Some((dst_row, resolved_pz, was_lfp_mapped)) =
             resolve_lfp_target(ctx.options, nuc.zai, ctx.zai_to_row, raw_pz)
@@ -603,7 +620,6 @@ pub fn assemble_bateman_from_micro_xs(
         .map(|g| (m.energy_bounds_ev[g] * m.energy_bounds_ev[g + 1]).sqrt())
         .collect();
     let tracked_decay_parents = collect_tracked_decay_parents(&nucs, &zai_to_row);
-    let mut acc = BatemanTripletAccum::new(n_nuc);
 
     let ctx = BatemanAsmCtx {
         micro_xs,
@@ -612,23 +628,37 @@ pub fn assemble_bateman_from_micro_xs(
         options,
         zai_to_row: &zai_to_row,
         tracked_decay_parents: &tracked_decay_parents,
+        cached_cum_by_parent: None,
     };
+
+    assemble_bateman_with_ctx(&nucs, &ctx)
+}
+
+/// Core Bateman matrix assembly loop over precomputed chain tables in `ctx`.
+fn assemble_bateman_with_ctx(
+    nucs: &[&NuclideData],
+    ctx: &BatemanAsmCtx<'_>,
+) -> Result<CsrMatrixF64, DepletionError> {
+    let n_nuc = nucs.len();
+    let ng = ctx.zone_flux.len();
+    let mut acc = BatemanTripletAccum::new(n_nuc);
 
     for (j, nuc) in nucs.iter().enumerate() {
         let j_u32 = usize_to_u32(j)?;
         let off_nuc = j * ng;
-        let dest_rate: f64 = zone_flux
+        let dest_rate: f64 = ctx
+            .zone_flux
             .iter()
             .enumerate()
-            .map(|(g, &phi_g)| BARN_TO_CM2 * micro_xs.sigma_dest[off_nuc + g] * phi_g)
+            .map(|(g, &phi_g)| BARN_TO_CM2 * ctx.micro_xs.sigma_dest[off_nuc + g] * phi_g)
             .sum();
         // `decay_lambda_s_inv` already includes `lambda_sf_s_inv`, so SF is not added twice.
         acc.diag[j] = -(nuc.decay_lambda_s_inv + dest_rate);
         acc.triplet_rows.push(j_u32);
         acc.triplet_cols.push(j_u32);
 
-        add_decay_sf_and_transmutation(j, j_u32, nuc, &ctx, &mut acc)?;
-        add_induced_fission_yields(j, j_u32, nuc, &ctx, &mut acc)?;
+        add_decay_sf_and_transmutation(j, j_u32, nuc, ctx, &mut acc)?;
+        add_induced_fission_yields(j, j_u32, nuc, ctx, &mut acc)?;
     }
 
     finalize_bateman_csr(n_nuc, acc)
@@ -669,6 +699,13 @@ pub struct BundleBatemanBuilder<'a> {
     zone_region_idx: Vec<usize>,
     zone_th_idx: Vec<usize>,
     options: BatemanOptions,
+    /// Precomputed chain tables invariant across zones and burnup steps.
+    zai_to_row: HashMap<u32, usize>,
+    nucs: Vec<&'a NuclideData>,
+    group_mid_ev: Vec<f64>,
+    tracked_decay_parents: Vec<Vec<(usize, f64)>>,
+    cum_by_parent: Vec<Option<Vec<Vec<f64>>>>,
+    ones_sph: Vec<f64>,
 }
 
 impl<'a> BundleBatemanBuilder<'a> {
@@ -689,13 +726,19 @@ impl<'a> BundleBatemanBuilder<'a> {
                 "BundleBatemanBuilder requires non-empty chain_zais".to_string(),
             ));
         }
+        if n_nuc >= u32_to_usize(u32::MAX) {
+            return Err(DepletionError::InvalidInput(
+                "chain_zais length >= u32::MAX".to_string(),
+            ));
+        }
         if zone_region_idx.is_empty() || zone_region_idx.len() != zone_th_idx.len() {
             return Err(DepletionError::InvalidInput(
                 "zone_region_idx and zone_th_idx must be non-empty and have equal length"
                     .to_string(),
             ));
         }
-        let n_reg = bundle.manifest().region_ids.len();
+        let m = bundle.manifest();
+        let n_reg = m.region_ids.len();
         for (z, &reg) in zone_region_idx.iter().enumerate() {
             if reg >= n_reg {
                 return Err(DepletionError::InvalidInput(format!(
@@ -703,6 +746,44 @@ impl<'a> BundleBatemanBuilder<'a> {
                 )));
             }
         }
+        let mut zai_to_row = HashMap::with_capacity(n_nuc);
+        let mut nucs = Vec::with_capacity(n_nuc);
+        for (row, &zai) in chain_zais.iter().enumerate() {
+            if zai_to_row.insert(zai, row).is_some() {
+                return Err(DepletionError::InvalidInput(format!(
+                    "duplicate ZAI {zai} in Bateman chain"
+                )));
+            }
+            let nuc = bundle.nuclide_by_zai(zai).ok_or_else(|| {
+                DepletionError::InvalidInput(format!(
+                    "chain ZAI {zai} missing from bundle"
+                ))
+            })?;
+            nucs.push(nuc);
+        }
+        let ng = m.num_groups;
+        let group_mid_ev: Vec<f64> = (0..ng)
+            .map(|g| (m.energy_bounds_ev[g] * m.energy_bounds_ev[g + 1]).sqrt())
+            .collect();
+        let tracked_decay_parents = collect_tracked_decay_parents(&nucs, &zai_to_row);
+        let cum_by_parent: Vec<Option<Vec<Vec<f64>>>> = nucs
+            .iter()
+            .map(|nuc| {
+                let fy = &nuc.fission_yields;
+                if fy.incident_energies_ev.is_empty() || fy.product_zais.is_empty() {
+                    None
+                } else {
+                    Some(build_cum_by_row(
+                        fy,
+                        nuc.zai,
+                        &options,
+                        &zai_to_row,
+                        &tracked_decay_parents,
+                    ))
+                }
+            })
+            .collect();
+        let ones_sph = vec![1.0_f64; ng];
         let xs_provider = BondarenkoXsProvider::new(bundle);
         Ok(Self {
             bundle,
@@ -711,6 +792,12 @@ impl<'a> BundleBatemanBuilder<'a> {
             zone_region_idx,
             zone_th_idx,
             options,
+            zai_to_row,
+            nucs,
+            group_mid_ev,
+            tracked_decay_parents,
+            cum_by_parent,
+            ones_sph,
         })
     }
 
@@ -756,18 +843,13 @@ impl<'a> BundleBatemanBuilder<'a> {
         &self.options
     }
 
-    /// Assembles a canonical Bateman [`CsrMatrixF64`] for zone `zone_id` using current nuclide
-    /// `densities`, uniform fuel/region temperature `temp_k`, and `zone_flux`.
-    ///
-    /// # Errors
-    /// Returns [`DepletionError`] if `zone_id` or `densities` bounds fail, self-shielding fails, or assembly fails.
-    pub fn assemble_matrix_for_state(
+    /// Evaluates self-shielded microscopic cross sections for `zone_id` respecting `options.apply_sph`.
+    pub(crate) fn evaluate_zone_micro_xs(
         &self,
         zone_id: usize,
         temp_k: f64,
         densities: &[f64],
-        zone_flux: &[f64],
-    ) -> Result<CsrMatrixF64, DepletionError> {
+    ) -> Result<ShieldedMicroXs, DepletionError> {
         if zone_id >= self.zone_region_idx.len() {
             return Err(DepletionError::InvalidInput(format!(
                 "zone_id {zone_id} out of bounds ({})",
@@ -783,27 +865,68 @@ impl<'a> BundleBatemanBuilder<'a> {
         }
         let reg_idx = self.zone_region_idx[zone_id];
         let temps_k = vec![temp_k; self.chain_zais.len()];
-        let ones_sph;
         let sph_override = if self.options.apply_sph {
             None
         } else {
-            ones_sph = vec![1.0_f64; self.bundle.manifest().num_groups];
-            Some(ones_sph.as_slice())
+            Some(self.ones_sph.as_slice())
         };
-        let micro_xs = self.xs_provider.evaluate_cell_shielded_micro_xs(
+        Ok(self.xs_provider.evaluate_cell_shielded_micro_xs(
             reg_idx,
             &self.chain_zais,
             densities,
             &temps_k,
             sph_override,
-        )?;
-        assemble_bateman_from_micro_xs(
-            self.bundle,
-            &self.chain_zais,
-            &micro_xs,
+        )?)
+    }
+
+    /// Assembles a canonical Bateman [`CsrMatrixF64`] from pre-evaluated `micro_xs` using the
+    /// builder's cached chain metadata and cumulative yield tables.
+    pub(crate) fn assemble_matrix_from_micro_xs(
+        &self,
+        micro_xs: &ShieldedMicroXs,
+        zone_flux: &[f64],
+    ) -> Result<CsrMatrixF64, DepletionError> {
+        let ng = self.bundle.manifest().num_groups;
+        let n_nuc = self.chain_zais.len();
+        if zone_flux.len() != ng || zone_flux.iter().any(|&v| !v.is_finite() || v < 0.0) {
+            return Err(DepletionError::InvalidInput(format!(
+                "zone_flux length/domain invalid (expected {ng} finite non-negative groups)"
+            )));
+        }
+        if micro_xs.n_nuclides != n_nuc
+            || micro_xs.n_groups != ng
+            || micro_xs.zais != self.chain_zais
+        {
+            return Err(DepletionError::InvalidInput(
+                "ShieldedMicroXs dimension or ZAI ordering mismatch".to_string(),
+            ));
+        }
+        let ctx = BatemanAsmCtx {
+            micro_xs,
             zone_flux,
-            &self.options,
-        )
+            group_mid_ev: &self.group_mid_ev,
+            options: &self.options,
+            zai_to_row: &self.zai_to_row,
+            tracked_decay_parents: &self.tracked_decay_parents,
+            cached_cum_by_parent: Some(&self.cum_by_parent),
+        };
+        assemble_bateman_with_ctx(&self.nucs, &ctx)
+    }
+
+    /// Assembles a canonical Bateman [`CsrMatrixF64`] for zone `zone_id` using current nuclide
+    /// `densities`, uniform fuel/region temperature `temp_k`, and `zone_flux`.
+    ///
+    /// # Errors
+    /// Returns [`DepletionError`] if `zone_id` or `densities` bounds fail, self-shielding fails, or assembly fails.
+    pub fn assemble_matrix_for_state(
+        &self,
+        zone_id: usize,
+        temp_k: f64,
+        densities: &[f64],
+        zone_flux: &[f64],
+    ) -> Result<CsrMatrixF64, DepletionError> {
+        let micro_xs = self.evaluate_zone_micro_xs(zone_id, temp_k, densities)?;
+        self.assemble_matrix_from_micro_xs(&micro_xs, zone_flux)
     }
 }
 

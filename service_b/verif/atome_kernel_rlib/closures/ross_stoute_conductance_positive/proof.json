@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_ross_stoute_conductance_positive": {
+        "prover": "alt-ergo",
+        "time": 0.016
+      }
+    }
+  }
+}

@@ -18,8 +18,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::MeshError;
-
 use atome_data::{AssemblyZone, ControlRodBank, CoreMap, VtkGeometryData, hex_ring_of};
 use atome_kernel::aggregate::{build_cell_to_node, validate_node_indptr};
 use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
@@ -29,9 +27,12 @@ use atome_kernel::cutout::{
 };
 
 use crate::{
-    AxialCoord, AxialZoneKind, BoundaryCond, BuiltMeshGeom, FaceDescriptor, FaceKind,
-    GeometryEngine, HexSubdivision, SpxRegionIndices, check_expansion_preserved,
-    hex_ring_coords,
+    AxialCoord, AxialZoneKind, BoundaryCond, FaceDescriptor, FaceKind, GeometryEngine,
+    HexSubdivision, MeshError, PlanarExpansionBounds, SpxRegionIndices,
+    extrude_planar_geometry_3d, hex_ring_coords, resolve_extruded_regions,
+    scale_extruded_3d_in_place, scale_planar_expansion_in_place,
+    validate_extruded_axial_expansion, validate_extruded_z_edges,
+    validate_planar_expansion,
 };
 
 // - constants section                                                                - //
@@ -1449,6 +1450,48 @@ impl PinCutoutHex2dMesh {
         }
         Ok((out_pts, offsets, verts, orig_cells))
     }
+
+    /// Pre-flight read-only validation of planar radial expansion (zero allocations).
+    fn validate_expansion(
+        &self,
+        eps_r: f64,
+        eps_z: &[f64],
+    ) -> Result<PlanarExpansionBounds, MeshError> {
+        validate_planar_expansion(
+            "PinCutoutHex2dMesh",
+            eps_r,
+            eps_z,
+            self.cold_pitch_cm,
+            &self.cold_points_2d,
+            &self.cold_volumes,
+            &self.cold_centroids,
+            &self.faces,
+            &self.cold_face_areas,
+            &self.cold_face_d_owner,
+            &self.cold_face_d_neighbor,
+            &self.cold_face_centers,
+        )
+    }
+
+    /// Scales planar metrics in place from cold-reference arrays after validation (zero alloc).
+    fn scale_in_place(&mut self, eps_r: f64) {
+        scale_planar_expansion_in_place(
+            eps_r,
+            self.cold_pitch_cm,
+            &mut self.pitch_cm,
+            &self.cold_points_2d,
+            &mut self.points_2d,
+            &self.cold_volumes,
+            &mut self.volumes,
+            &self.cold_centroids,
+            &mut self.centroids,
+            &mut self.faces,
+            &self.cold_face_areas,
+            &self.cold_face_d_owner,
+            &self.cold_face_d_neighbor,
+            &self.cold_face_centers,
+        );
+    }
 }
 
 /// Converts a dimensionless `C35` tick span back to a fraction in `[0.0, 1.0]`.
@@ -1491,52 +1534,9 @@ impl GeometryEngine for PinCutoutHex2dMesh {
     }
 
     fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), MeshError> {
-        if !eps_r.is_finite() || eps_r <= -1.0 {
-            return Err(MeshError::InvalidGeometry(format!(
-                "invalid radial strain eps_r={eps_r}"
-            )));
-        }
-        if eps_z.iter().any(|&e| !e.is_finite() || e <= -1.0) {
-            return Err(MeshError::InvalidGeometry(
-                "eps_z contains invalid strain <= -1.0".to_string(),
-            ));
-        }
-        let s = 1.0 + eps_r;
-        let s2 = s * s;
-        let new_pitch = self.cold_pitch_cm * s;
-        let new_points_2d: Vec<[f64; 2]> = self
-            .cold_points_2d
-            .iter()
-            .map(|p| [p[0] * s, p[1] * s])
-            .collect();
-        let new_volumes: Vec<f64> = self.cold_volumes.iter().map(|&v| v * s2).collect();
-        let new_centroids: Vec<[f64; 3]> = self
-            .cold_centroids
-            .iter()
-            .map(|c| [c[0] * s, c[1] * s, c[2]])
-            .collect();
-        let mut new_faces = self.faces.clone();
-        for (f_idx, f) in new_faces.iter_mut().enumerate() {
-            f.area_cm2 = self.cold_face_areas[f_idx] * s;
-            f.d_owner_cm = self.cold_face_d_owner[f_idx] * s;
-            let c0 = self.cold_face_centers[f_idx];
-            f.center_cm = [c0[0] * s, c0[1] * s, c0[2]];
-            if let FaceKind::Interior { d_neighbor_cm, .. } = &mut f.kind {
-                let dn = self.cold_face_d_neighbor[f_idx].ok_or_else(|| {
-                    MeshError::InvalidGeometry(
-                        "interior face missing cold d_neighbor".to_string(),
-                    )
-                })?;
-                *d_neighbor_cm = dn * s;
-            }
-        }
-        check_expansion_preserved(self.num_cells(), &self.faces, &new_faces)?;
-        self.pitch_cm = new_pitch;
-        self.points_2d = new_points_2d;
-        self.volumes = new_volumes;
-        self.centroids = new_centroids;
-        self.faces = new_faces;
-        self.validate_topology()
+        let _ = self.validate_expansion(eps_r, eps_z)?;
+        self.scale_in_place(eps_r);
+        Ok(())
     }
 
     fn export_vtk_geometry(&self) -> VtkGeometryData {
@@ -1590,38 +1590,18 @@ impl PinCutoutHexZMesh {
         cell_regions_3d: Option<Vec<usize>>,
         axial_bc: BoundaryCond,
     ) -> Result<Self, MeshError> {
-        if z_edges.len() < 2 || z_edges.iter().any(|v| !v.is_finite()) {
-            return Err(MeshError::InvalidGeometry(
-                "z_edges must have >= 2 finite coordinates".to_string(),
-            ));
-        }
-        if z_edges.windows(2).any(|w| w[1] <= w[0]) {
-            return Err(MeshError::InvalidGeometry(
-                "z_edges must be strictly ascending".to_string(),
-            ));
-        }
-        let n2d = base_2d.num_cells();
-        let nz = z_edges.len() - 1;
-        let regions = if let Some(r) = cell_regions_3d {
-            if r.len() != nz * n2d {
-                return Err(MeshError::InvalidGeometry(format!(
-                    "cell_regions_3d len ({}) != nz * n2d ({})",
-                    r.len(),
-                    nz * n2d
-                )));
-            }
-            r
-        } else {
-            let mut r = Vec::with_capacity(nz * n2d);
-            for _ in 0..nz {
-                r.extend_from_slice(base_2d.cell_regions());
-            }
-            r
-        };
+        let nz = validate_extruded_z_edges(&z_edges)?;
+        let regions = resolve_extruded_regions(
+            "PinCutoutHexZMesh",
+            base_2d.cell_regions(),
+            nz,
+            cell_regions_3d,
+            MeshError::Cutout,
+        )?;
         let cold_z_edges = z_edges.clone();
         let n_lateral_faces_per_layer = base_2d.faces().len();
         let (volumes, centroids, faces) =
-            Self::build_3d(&base_2d, &z_edges, &axial_bc, None, None)?;
+            extrude_planar_geometry_3d(&base_2d, &z_edges, &axial_bc);
         let mesh = Self {
             base_2d,
             cold_z_edges,
@@ -1722,18 +1702,16 @@ impl PinCutoutHexZMesh {
         pin_idx: usize,
     ) -> Result<usize, MeshError> {
         let info = self.base_2d.cutout_for_sa(sa_idx).ok_or_else(|| {
-            MeshError::InvalidGeometry(format!(
-                "SA {sa_idx} is not an explicit-pin cutout"
-            ))
+            MeshError::Cutout(format!("SA {sa_idx} is not an explicit-pin cutout"))
         })?;
         if pin_idx >= info.n_pins {
-            return Err(MeshError::InvalidGeometry(format!(
+            return Err(MeshError::Cutout(format!(
                 "pin_idx={pin_idx} >= n_pins ({}) for SA {sa_idx}",
                 info.n_pins
             )));
         }
         if layer >= self.nz() {
-            return Err(MeshError::InvalidGeometry(format!(
+            return Err(MeshError::Cutout(format!(
                 "layer={layer} >= nz ({})",
                 self.nz()
             )));
@@ -1743,126 +1721,7 @@ impl PinCutoutHexZMesh {
             self.base_2d.num_cells(),
             info.cell_2d_start + pin_idx,
         )
-        .ok_or_else(|| {
-            MeshError::InvalidGeometry("C34 cutout_3d_cell_index overflow".to_string())
-        })
-    }
-
-    /// Extrudes the 2D hybrid base into 3D cells (`iz * n2d + i2d`), layer-by-layer lateral faces,
-    /// and column-by-column axial faces, replaying saved BCs during thermal expansion.
-    fn build_3d(
-        base_2d: &PinCutoutHex2dMesh,
-        z_edges: &[f64],
-        axial_bc: &BoundaryCond,
-        existing_lateral_bcs: Option<&[BoundaryCond]>,
-        existing_axial_bcs: Option<&[BoundaryCond]>,
-    ) -> Result<BuiltMeshGeom, MeshError> {
-        let n2d = base_2d.num_cells();
-        let nz = z_edges.len() - 1;
-        let mut volumes = Vec::with_capacity(nz * n2d);
-        let mut centroids = Vec::with_capacity(nz * n2d);
-        for iz in 0..nz {
-            let dz = z_edges[iz + 1] - z_edges[iz];
-            let z_mid = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
-            for i2d in 0..n2d {
-                let c2 = base_2d.cell_centroids()[i2d];
-                volumes.push(base_2d.cell_volumes()[i2d] * dz);
-                centroids.push([c2[0], c2[1], z_mid]);
-            }
-        }
-        let mut faces = Vec::with_capacity(nz * base_2d.faces().len() + (nz + 1) * n2d);
-        let mut lat_bc_idx = 0_usize;
-        for iz in 0..nz {
-            let dz = z_edges[iz + 1] - z_edges[iz];
-            let z_mid = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
-            let offset = iz * n2d;
-            for f2d in base_2d.faces() {
-                let kind = match &f2d.kind {
-                    FaceKind::Interior {
-                        neighbor,
-                        d_neighbor_cm,
-                    } => FaceKind::Interior {
-                        neighbor: offset + *neighbor,
-                        d_neighbor_cm: *d_neighbor_cm,
-                    },
-                    FaceKind::Boundary(bc) => {
-                        let preserved = if let Some(bcs) = existing_lateral_bcs {
-                            let out = bcs
-                                .get(lat_bc_idx)
-                                .ok_or_else(|| {
-                                    MeshError::InvalidGeometry(
-                                        "PinCutoutHexZ lateral BC mismatch".to_string(),
-                                    )
-                                })?
-                                .clone();
-                            lat_bc_idx += 1;
-                            out
-                        } else {
-                            bc.clone()
-                        };
-                        FaceKind::Boundary(preserved)
-                    }
-                };
-                faces.push(FaceDescriptor {
-                    owner: offset + f2d.owner,
-                    kind,
-                    area_cm2: f2d.area_cm2 * dz,
-                    d_owner_cm: f2d.d_owner_cm,
-                    center_cm: [f2d.center_cm[0], f2d.center_cm[1], z_mid],
-                });
-            }
-        }
-        let mut ax_bc_idx = 0_usize;
-        let mut next_ax_bc = || -> Result<BoundaryCond, MeshError> {
-            let out = if let Some(bcs) = existing_axial_bcs {
-                bcs.get(ax_bc_idx)
-                    .ok_or_else(|| {
-                        MeshError::InvalidGeometry(
-                            "PinCutoutHexZ axial BC mismatch".to_string(),
-                        )
-                    })?
-                    .clone()
-            } else {
-                axial_bc.clone()
-            };
-            ax_bc_idx += 1;
-            Ok(out)
-        };
-        for i2d in 0..n2d {
-            let area_z = base_2d.cell_volumes()[i2d];
-            let c2 = base_2d.cell_centroids()[i2d];
-            let dz0 = z_edges[1] - z_edges[0];
-            faces.push(FaceDescriptor {
-                owner: i2d,
-                kind: FaceKind::Boundary(next_ax_bc()?),
-                area_cm2: area_z,
-                d_owner_cm: 0.5 * dz0,
-                center_cm: [c2[0], c2[1], z_edges[0]],
-            });
-            for iz in 0..(nz - 1) {
-                let dz_own = z_edges[iz + 1] - z_edges[iz];
-                let dz_nei = z_edges[iz + 2] - z_edges[iz + 1];
-                faces.push(FaceDescriptor {
-                    owner: iz * n2d + i2d,
-                    kind: FaceKind::Interior {
-                        neighbor: (iz + 1) * n2d + i2d,
-                        d_neighbor_cm: 0.5 * dz_nei,
-                    },
-                    area_cm2: area_z,
-                    d_owner_cm: 0.5 * dz_own,
-                    center_cm: [c2[0], c2[1], z_edges[iz + 1]],
-                });
-            }
-            let dzn = z_edges[nz] - z_edges[nz - 1];
-            faces.push(FaceDescriptor {
-                owner: (nz - 1) * n2d + i2d,
-                kind: FaceKind::Boundary(next_ax_bc()?),
-                area_cm2: area_z,
-                d_owner_cm: 0.5 * dzn,
-                center_cm: [c2[0], c2[1], z_edges[nz]],
-            });
-        }
-        Ok((volumes, centroids, faces))
+        .ok_or_else(|| MeshError::Cutout("C34 cutout_3d_cell_index overflow".to_string()))
     }
 }
 
@@ -2092,62 +1951,35 @@ impl GeometryEngine for PinCutoutHexZMesh {
 
     fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), MeshError> {
         let nz = self.nz();
-        if !(eps_z.len() == 1 || eps_z.len() == nz) {
-            return Err(MeshError::InvalidGeometry(format!(
-                "eps_z length ({}) must be 1 or nz ({nz})",
-                eps_z.len()
-            )));
-        }
-        if eps_z.iter().any(|&e| !e.is_finite() || e <= -1.0) {
-            return Err(MeshError::InvalidGeometry(
-                "eps_z contains invalid strain <= -1.0".to_string(),
+        let n2d = self.base_2d.num_cells();
+        if self.n_lateral_faces_per_layer != self.base_2d.faces().len()
+            || self.faces.len() != nz * self.n_lateral_faces_per_layer + (nz + 1) * n2d
+        {
+            return Err(MeshError::Topology(
+                "PinCutoutHexZMesh face layout mismatch during in-place expansion"
+                    .to_string(),
             ));
         }
-        let mut new_base = self.base_2d.clone();
-        new_base.apply_expansion(eps_r, eps_z)?;
-
-        let mut new_z_edges = vec![0.0_f64; self.cold_z_edges.len()];
-        new_z_edges[0] = self.cold_z_edges[0];
-        for iz in 0..nz {
-            let ez = if eps_z.len() == 1 {
-                eps_z[0]
-            } else {
-                eps_z[iz]
-            };
-            let dz0 = self.cold_z_edges[iz + 1] - self.cold_z_edges[iz];
-            new_z_edges[iz + 1] = new_z_edges[iz] + dz0 * (1.0 + ez);
-        }
-        let axial_start = nz * self.n_lateral_faces_per_layer;
-        let existing_lateral_bcs: Vec<BoundaryCond> = self.faces[..axial_start]
-            .iter()
-            .filter_map(|f| match &f.kind {
-                FaceKind::Boundary(bc) => Some(bc.clone()),
-                FaceKind::Interior { .. } => None,
-            })
-            .collect();
-        let existing_axial_bcs: Vec<BoundaryCond> = self.faces[axial_start..]
-            .iter()
-            .filter_map(|f| match &f.kind {
-                FaceKind::Boundary(bc) => Some(bc.clone()),
-                FaceKind::Interior { .. } => None,
-            })
-            .collect();
-        let dummy = BoundaryCond::DirichletZero;
-        let (volumes, centroids, faces) = Self::build_3d(
-            &new_base,
-            &new_z_edges,
-            &dummy,
-            Some(&existing_lateral_bcs),
-            Some(&existing_axial_bcs),
+        let planar = self.base_2d.validate_expansion(eps_r, eps_z)?;
+        validate_extruded_axial_expansion(
+            "PinCutoutHexZMesh",
+            &self.cold_z_edges,
+            eps_z,
+            &planar,
         )?;
-        check_expansion_preserved(self.num_cells(), &self.faces, &faces)?;
-
-        self.base_2d = new_base;
-        self.z_edges = new_z_edges;
-        self.volumes = volumes;
-        self.centroids = centroids;
-        self.faces = faces;
-        self.validate_topology()
+        self.base_2d.scale_in_place(eps_r);
+        scale_extruded_3d_in_place(
+            &self.cold_z_edges,
+            eps_z,
+            &mut self.z_edges,
+            self.base_2d.cell_volumes(),
+            self.base_2d.cell_centroids(),
+            self.base_2d.faces(),
+            &mut self.volumes,
+            &mut self.centroids,
+            &mut self.faces,
+        );
+        Ok(())
     }
 
     fn export_vtk_geometry(&self) -> VtkGeometryData {
@@ -2263,7 +2095,7 @@ mod tests {
                     bg,
                     &cutouts,
                     None,
-                    BoundaryCond::Albedo(vec![0.0]),
+                    BoundaryCond::Vacuum,
                 )
                 .unwrap();
 
@@ -2295,13 +2127,26 @@ mod tests {
                     mesh,
                     vec![0.0, 50.0, 150.0],
                     None,
-                    BoundaryCond::Albedo(vec![0.0]),
+                    BoundaryCond::Vacuum,
                 )
                 .unwrap();
                 let v0: f64 = m3.cell_volumes().iter().sum();
                 m3.apply_expansion(0.01, &[0.02]).unwrap();
                 let v1: f64 = m3.cell_volumes().iter().sum();
                 assert!((v1 / v0 - 1.01 * 1.01 * 1.02).abs() < 1.0e-12);
+                // Overflowing expansion must return Err(Expansion) and leave `m3` unchanged.
+                let snap_vols = m3.cell_volumes().to_vec();
+                let snap_z = m3.z_edges().to_vec();
+                assert!(matches!(
+                    m3.apply_expansion(1.0e200, &[0.0]),
+                    Err(MeshError::Expansion(_))
+                ));
+                assert!(matches!(
+                    m3.apply_expansion(0.0, &[f64::MAX]),
+                    Err(MeshError::Expansion(_))
+                ));
+                assert_eq!(m3.cell_volumes(), snap_vols.as_slice());
+                assert_eq!(m3.z_edges(), snap_z.as_slice());
                 let (n_nodes, indptr) = m3.sa_assembly_partition_3d().unwrap();
                 assert_eq!(n_nodes, 7 * 2);
                 assert_eq!(indptr.len(), n_nodes + 1);
@@ -2332,7 +2177,7 @@ mod tests {
                 HexSubdivision::Tri(1),
                 &cutouts,
                 None,
-                BoundaryCond::Albedo(vec![0.0]),
+                BoundaryCond::Vacuum,
             )
             .unwrap();
             let total_area: f64 = mesh2d.cell_volumes().iter().sum();

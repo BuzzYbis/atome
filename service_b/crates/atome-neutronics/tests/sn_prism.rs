@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Verification tests for the 3D DGFEM-P1 Discrete Ordinates (`S_N`) solver (`sn.rs`):
 //! 1. Quadrature weights and Schmidt semi-normalized real spherical harmonics up to `P_3` (`16` moments).
 //! 2. Exact `C_6` rotational symmetry with `ChebyshevLegendre { n_polar_half: 2, n_azim: 12 }`.
@@ -254,29 +256,32 @@ fn build_7hex_het_core(
             chi[idx] = m.chi[g];
             chi_p[idx] = m.chi[g];
         }
-        sig_s0_cells.push(make_csr(ng, &m.s0));
+        sig_s0_cells.push(std::sync::Arc::new(make_csr(ng, &m.s0)));
     }
 
-    let xs = MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: 0,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    };
+    let xs = MacroXsField::from_cell_arrays(
+        nc,
+        ng,
+        0,
+        atome_data::MacroXsArrays {
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f,
+            kappa_prompt_sig_f,
+            kappa_decay_sig_f,
+            chi,
+            chi_p,
+            chi_d,
+            beta_i,
+            inv_vel,
+            sig_s0: sig_s0_cells,
+        },
+    )
+    .unwrap();
     let aniso =
         SnAnisoScatter::from_region_tables(mesh.cell_regions(), &reg_tables, ng, 1)
             .unwrap();
@@ -351,26 +356,29 @@ fn cmfd_vs_unaccelerated_power_iteration_parity_p1() {
 }
 
 fn make_1g_thick_xs(nc: usize, thick_st: f64, thick_s0: f64) -> MacroXsField {
-    MacroXsField {
-        n_cells: nc,
-        n_groups: 1,
-        delayed_groups: 0,
-        sig_t: vec![thick_st; nc],
-        sig_tr: vec![thick_st; nc],
-        sig_t2: vec![thick_st; nc],
-        d0: vec![1.0 / (3.0 * thick_st); nc],
-        d2: vec![9.0 / (35.0 * thick_st); nc],
-        sig_a: vec![thick_st - thick_s0; nc],
-        nu_sig_f: vec![0.10; nc],
-        kappa_prompt_sig_f: vec![0.0; nc],
-        kappa_decay_sig_f: vec![0.0; nc],
-        chi: vec![1.0; nc],
-        chi_p: vec![1.0; nc],
-        chi_d: Vec::new(),
-        beta_i: Vec::new(),
-        inv_vel: vec![1.0e-8; nc],
-        sig_s0_cells: vec![make_csr(1, &[thick_s0]); nc],
-    }
+    MacroXsField::from_single_state(
+        nc,
+        1,
+        0,
+        atome_data::MacroXsState {
+            sig_t: vec![thick_st],
+            sig_tr: vec![thick_st],
+            sig_t2: vec![thick_st],
+            d0: vec![1.0 / (3.0 * thick_st)],
+            d2: vec![9.0 / (35.0 * thick_st)],
+            sig_a: vec![thick_st - thick_s0],
+            nu_sig_f: vec![0.10],
+            kappa_prompt_sig_f: vec![0.0],
+            kappa_decay_sig_f: vec![0.0],
+            chi: vec![1.0],
+            chi_p: vec![1.0],
+            chi_d: Vec::new(),
+            beta_i: Vec::new(),
+            inv_vel: vec![1.0e-8],
+            sig_s0: std::sync::Arc::new(make_csr(1, &[thick_s0])),
+        },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -394,26 +402,29 @@ fn c6_symmetry_and_exact_balance_p0_transport() {
     let sig_tr = [0.20, 0.36];
     let nsf = [0.008, 0.016];
     let s0 = [0.19, 0.0, 0.025, 0.355];
-    let mut xs = MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: 0,
-        sig_t: sig_t.repeat(nc),
-        sig_tr: sig_tr.repeat(nc),
-        sig_t2: sig_t.repeat(nc),
-        d0: [1.0 / (3.0 * sig_tr[0]), 1.0 / (3.0 * sig_tr[1])].repeat(nc),
-        d2: [9.0 / (35.0 * sig_t[0]), 9.0 / (35.0 * sig_t[1])].repeat(nc),
-        sig_a: [sig_t[0] - (s0[0] + s0[2]), sig_t[1] - s0[3]].repeat(nc),
-        nu_sig_f: nsf.repeat(nc),
-        kappa_prompt_sig_f: [0.0, 0.0].repeat(nc),
-        kappa_decay_sig_f: [0.0, 0.0].repeat(nc),
-        chi: [0.95, 0.05].repeat(nc),
-        chi_p: [0.95, 0.05].repeat(nc),
-        chi_d: Vec::new(),
-        beta_i: Vec::new(),
-        inv_vel: [1.0e-8, 5.0e-8].repeat(nc),
-        sig_s0_cells: vec![make_csr(ng, &s0); nc],
-    };
+    let mut xs = MacroXsField::from_single_state(
+        nc,
+        ng,
+        0,
+        atome_data::MacroXsState {
+            sig_t: sig_t.to_vec(),
+            sig_tr: sig_tr.to_vec(),
+            sig_t2: sig_t.to_vec(),
+            d0: vec![1.0 / (3.0 * sig_tr[0]), 1.0 / (3.0 * sig_tr[1])],
+            d2: vec![9.0 / (35.0 * sig_t[0]), 9.0 / (35.0 * sig_t[1])],
+            sig_a: vec![sig_t[0] - (s0[0] + s0[2]), sig_t[1] - s0[3]],
+            nu_sig_f: nsf.to_vec(),
+            kappa_prompt_sig_f: vec![0.0, 0.0],
+            kappa_decay_sig_f: vec![0.0, 0.0],
+            chi: vec![0.95, 0.05],
+            chi_p: vec![0.95, 0.05],
+            chi_d: Vec::new(),
+            beta_i: Vec::new(),
+            inv_vel: vec![1.0e-8, 5.0e-8],
+            sig_s0: std::sync::Arc::new(make_csr(ng, &s0)),
+        },
+    )
+    .unwrap();
     let tol = EigenTol::production();
     let sol = SnPrismSolver::new(SnConfig {
         quadrature: SnQuadrature::ChebyshevLegendre {
@@ -435,8 +446,8 @@ fn c6_symmetry_and_exact_balance_p0_transport() {
     for (c, &v) in vols.iter().enumerate() {
         for g in 0..ng {
             let p = sol.phi0[c * ng + g];
-            p_tot += v * xs.nu_sig_f[c * ng + g] * p;
-            a_tot += v * xs.sig_a[c * ng + g] * p;
+            p_tot += v * xs.nu_sig_f(c, g) * p;
+            a_tot += v * xs.sig_a(c, g) * p;
         }
     }
     let k_bal = p_tot / (a_tot + sol.leakage_total);
@@ -457,7 +468,7 @@ fn c6_symmetry_and_exact_balance_p0_transport() {
         for tri in 0..6 {
             let c = iz1_off + h * 6 + tri;
             for g in 0..ng {
-                ph += vols[c] * xs.nu_sig_f[c * ng + g] * sol.phi0[c * ng + g];
+                ph += vols[c] * xs.nu_sig_f(c, g) * sol.phi0[c * ng + g];
             }
         }
         ring1_powers.push(ph);
@@ -519,12 +530,12 @@ fn thick_diffusion_limit_approaches_sp3_nem() {
             18.0,
             HexSubdivision::Tri(2),
             None,
-            BoundaryCond::Albedo(vec![0.0]),
+            BoundaryCond::Vacuum,
         )
         .unwrap(),
         (0..=12).map(|i| 5.0 * usize_to_f64(i)).collect(),
         None,
-        BoundaryCond::Albedo(vec![0.0]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let sp3_fine = nem.solve_eigenvalue(&m_alb_fine, &xs_fine, &tol).unwrap();
@@ -562,7 +573,7 @@ fn sn_p1_consistent_sigma_t1_increases_leakage() {
     assert!(sol_base.converged);
 
     // Lower current-weighted sig_tr below sig_t - s1_out (stronger effective P1 leakage)
-    for tr in &mut xs.sig_tr {
+    for tr in xs.state_sig_tr_mut() {
         *tr *= 0.85;
     }
     let sol_cons = solver
@@ -577,8 +588,8 @@ fn sn_p1_consistent_sigma_t1_increases_leakage() {
     for (c, &v) in vols.iter().enumerate() {
         for g in 0..ng {
             let p = sol_cons.phi0[c * ng + g];
-            p_tot += v * xs.nu_sig_f[c * ng + g] * p;
-            a_tot += v * xs.sig_a[c * ng + g] * p;
+            p_tot += v * xs.nu_sig_f(c, g) * p;
+            a_tot += v * xs.sig_a(c, g) * p;
         }
     }
     let k_bal = p_tot / (a_tot + sol_cons.leakage_total);
@@ -599,4 +610,38 @@ fn sn_p1_consistent_sigma_t1_increases_leakage() {
         sol_cons.leakage_total,
         sol_base.leakage_total
     );
+}
+
+#[test]
+fn sn_prism_sweep_is_bit_exact_across_rayon_thread_counts() {
+    let (mesh, xs, _) = build_7hex_het_core(HexSubdivision::Tri(1), 2);
+    let tol = EigenTol {
+        k_tol: 1.0e-8,
+        flux_tol: 1.0e-7,
+        fiss_tol: 1.0e-7,
+        inner_floor: 1.0e-10,
+    };
+    let solver = SnPrismSolver::new(SnConfig {
+        quadrature: SnQuadrature::LevelSymmetric(4),
+        scatter_order: SnScatterOrder::P0Transport,
+        use_cmfd: false,
+        sweeps_per_outer: 1,
+        max_outer: 6,
+        ..Default::default()
+    });
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let pool4 = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let sol1 = pool1.install(|| solver.solve_eigenvalue(&mesh, &xs, None, &tol).unwrap());
+    let sol4 = pool4.install(|| solver.solve_eigenvalue(&mesh, &xs, None, &tol).unwrap());
+    assert_eq!(sol1.keff.to_bits(), sol4.keff.to_bits());
+    assert_eq!(sol1.phi0.len(), sol4.phi0.len());
+    for (a, b) in sol1.phi0.iter().zip(&sol4.phi0) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
 }

@@ -13,10 +13,7 @@ use crate::MeshError;
 use atome_data::VtkGeometryData;
 use atome_kernel::cast::usize_to_u32;
 
-use crate::{
-    BoundaryCond, BuiltMeshGeom, FaceDescriptor, FaceKind, GeometryEngine,
-    check_expansion_preserved,
-};
+use crate::{BoundaryCond, BuiltMeshGeom, FaceDescriptor, FaceKind, GeometryEngine};
 
 // - structures section                                                               - //
 
@@ -86,18 +83,20 @@ impl RzMesh {
         check_strictly_ascending_nonneg(&z_edges, "z_edges", false)?;
         let nr = r_edges.len() - 1;
         let nz = z_edges.len() - 1;
-        if regions.len() != nr * nz {
+        let n_cells = nr.checked_mul(nz).ok_or_else(|| {
+            MeshError::InvalidGeometry("RzMesh nr * nz overflow".to_string())
+        })?;
+        if regions.len() != n_cells {
             return Err(MeshError::InvalidGeometry(format!(
-                "regions length ({}) != nr * nz ({})",
+                "regions length ({}) != nr * nz ({n_cells})",
                 regions.len(),
-                nr * nz
             )));
         }
 
         let cold_r_edges = r_edges.clone();
         let cold_z_edges = z_edges.clone();
         let (volumes, centroids, faces) =
-            Self::build_geometry(&r_edges, &z_edges, &default_bc, None)?;
+            Self::build_geometry(&r_edges, &z_edges, &default_bc);
 
         let mesh = Self {
             cold_r_edges,
@@ -137,14 +136,12 @@ impl RzMesh {
         &self.z_edges
     }
 
-    /// Builds ring cell metrics and radial-then-axial face lists, replaying `existing_bcs`
-    /// in deterministic face order during thermal expansion when supplied.
+    /// Builds ring cell metrics and radial-then-axial face lists with `default_bc` on exterior faces.
     fn build_geometry(
         r_edges: &[f64],
         z_edges: &[f64],
         default_bc: &BoundaryCond,
-        existing_bcs: Option<&[BoundaryCond]>,
-    ) -> Result<BuiltMeshGeom, MeshError> {
+    ) -> BuiltMeshGeom {
         let nr = r_edges.len() - 1;
         let nz = z_edges.len() - 1;
         let mut volumes = Vec::with_capacity(nr * nz);
@@ -163,55 +160,9 @@ impl RzMesh {
         }
 
         let mut faces = Vec::new();
-        let mut bc_cursor = 0_usize;
-        Self::append_radial_faces(
-            r_edges,
-            z_edges,
-            default_bc,
-            existing_bcs,
-            &mut bc_cursor,
-            &mut faces,
-        )?;
-        Self::append_axial_faces(
-            r_edges,
-            z_edges,
-            default_bc,
-            existing_bcs,
-            &mut bc_cursor,
-            &mut faces,
-        )?;
-
-        if let Some(bcs) = existing_bcs
-            && bc_cursor != bcs.len()
-        {
-            return Err(MeshError::InvalidGeometry(format!(
-                "RzMesh boundary condition count mismatch: used {bc_cursor}, had {}",
-                bcs.len()
-            )));
-        }
-        Ok((volumes, centroids, faces))
-    }
-
-    /// Returns the next saved boundary condition at `*cursor` (advancing it) or clones `default_bc`.
-    fn take_bc(
-        default_bc: &BoundaryCond,
-        existing_bcs: Option<&[BoundaryCond]>,
-        cursor: &mut usize,
-    ) -> Result<BoundaryCond, MeshError> {
-        let out = if let Some(bcs) = existing_bcs {
-            bcs.get(*cursor)
-                .ok_or_else(|| {
-                    MeshError::InvalidGeometry(
-                        "RzMesh boundary condition count mismatch during rebuild"
-                            .to_string(),
-                    )
-                })?
-                .clone()
-        } else {
-            default_bc.clone()
-        };
-        *cursor += 1;
-        Ok(out)
+        Self::append_radial_faces(r_edges, z_edges, default_bc, &mut faces);
+        Self::append_axial_faces(r_edges, z_edges, default_bc, &mut faces);
+        (volumes, centroids, faces)
     }
 
     /// Appends cylindrical radial faces per axial layer (`area = 2 * pi * r * dz [cm^2]`):
@@ -220,10 +171,8 @@ impl RzMesh {
         r_edges: &[f64],
         z_edges: &[f64],
         default_bc: &BoundaryCond,
-        existing_bcs: Option<&[BoundaryCond]>,
-        bc_cursor: &mut usize,
         faces: &mut Vec<FaceDescriptor>,
-    ) -> Result<(), MeshError> {
+    ) {
         let nr = r_edges.len() - 1;
         let nz = z_edges.len() - 1;
         for iz in 0..nz {
@@ -233,11 +182,7 @@ impl RzMesh {
                 let dr = r_edges[1] - r_edges[0];
                 faces.push(FaceDescriptor {
                     owner: iz * nr,
-                    kind: FaceKind::Boundary(Self::take_bc(
-                        default_bc,
-                        existing_bcs,
-                        bc_cursor,
-                    )?),
+                    kind: FaceKind::Boundary(default_bc.clone()),
                     area_cm2: 2.0 * PI * r_edges[0] * dz,
                     d_owner_cm: 0.5 * dr,
                     center_cm: [r_edges[0], 0.0, z_mid],
@@ -264,17 +209,12 @@ impl RzMesh {
             let dr_last = r_edges[nr] - r_edges[nr - 1];
             faces.push(FaceDescriptor {
                 owner: iz * nr + (nr - 1),
-                kind: FaceKind::Boundary(Self::take_bc(
-                    default_bc,
-                    existing_bcs,
-                    bc_cursor,
-                )?),
+                kind: FaceKind::Boundary(default_bc.clone()),
                 area_cm2: 2.0 * PI * r_max * dz,
                 d_owner_cm: 0.5 * dr_last,
                 center_cm: [r_max, 0.0, z_mid],
             });
         }
-        Ok(())
     }
 
     /// Appends annular axial faces per radial ring (`area = pi * (r_hi^2 - r_lo^2) [cm^2]`):
@@ -283,10 +223,8 @@ impl RzMesh {
         r_edges: &[f64],
         z_edges: &[f64],
         default_bc: &BoundaryCond,
-        existing_bcs: Option<&[BoundaryCond]>,
-        bc_cursor: &mut usize,
         faces: &mut Vec<FaceDescriptor>,
-    ) -> Result<(), MeshError> {
+    ) {
         let nr = r_edges.len() - 1;
         let nz = z_edges.len() - 1;
         for ir in 0..nr {
@@ -298,11 +236,7 @@ impl RzMesh {
             let dz0 = z_edges[1] - z_edges[0];
             faces.push(FaceDescriptor {
                 owner: ir,
-                kind: FaceKind::Boundary(Self::take_bc(
-                    default_bc,
-                    existing_bcs,
-                    bc_cursor,
-                )?),
+                kind: FaceKind::Boundary(default_bc.clone()),
                 area_cm2: area_z,
                 d_owner_cm: 0.5 * dz0,
                 center_cm: [r_mid, 0.0, z_edges[0]],
@@ -328,17 +262,213 @@ impl RzMesh {
             let dzn = z_edges[nz] - z_edges[nz - 1];
             faces.push(FaceDescriptor {
                 owner: (nz - 1) * nr + ir,
-                kind: FaceKind::Boundary(Self::take_bc(
-                    default_bc,
-                    existing_bcs,
-                    bc_cursor,
-                )?),
+                kind: FaceKind::Boundary(default_bc.clone()),
                 area_cm2: area_z,
                 d_owner_cm: 0.5 * dzn,
                 center_cm: [r_mid, 0.0, z_edges[nz]],
             });
         }
+    }
+
+    /// Pre-flight read-only validation of RZ thermal expansion strains and scaled metrics
+    /// (zero allocations; preserves rollback safety before in-place mutation).
+    fn validate_rz_expansion(&self, eps_r: f64, eps_z: &[f64]) -> Result<(), MeshError> {
+        if !eps_r.is_finite() || eps_r <= -1.0 {
+            return Err(MeshError::Expansion(format!(
+                "invalid radial strain eps_r={eps_r}"
+            )));
+        }
+        let nr = self.nr();
+        let nz = self.nz();
+        if !(eps_z.len() == 1 || eps_z.len() == nz) {
+            return Err(MeshError::Expansion(format!(
+                "eps_z length ({}) must be 1 or nz ({nz})",
+                eps_z.len()
+            )));
+        }
+        if eps_z.iter().any(|&e| !e.is_finite() || e <= -1.0) {
+            return Err(MeshError::Expansion(
+                "eps_z contains invalid strain <= -1.0 or non-finite".to_string(),
+            ));
+        }
+
+        let s_r = 1.0 + eps_r;
+        let r0 = self.cold_r_edges[0] * s_r;
+        if !r0.is_finite() || r0 < 0.0 {
+            return Err(MeshError::Expansion(
+                "scaled r_edges[0] is non-finite or negative".to_string(),
+            ));
+        }
+        // Reject collapse of an inner annular boundary to the axis, which would alter BC topology.
+        if (self.cold_r_edges[0] > 0.0) != (r0 > 0.0) {
+            return Err(MeshError::Expansion(
+                "radial expansion underflowed inner r_edge to 0.0, altering BC topology"
+                    .to_string(),
+            ));
+        }
+        let mut r_prev = r0;
+        let mut min_area_z = f64::INFINITY;
+        let mut max_area_z = 0.0_f64;
+        let mut min_r_pos = if r0 > 0.0 { r0 } else { f64::INFINITY };
+        for ir in 0..nr {
+            let r_hi = self.cold_r_edges[ir + 1] * s_r;
+            let dr = r_hi - r_prev;
+            let area_z = PI * (r_hi * r_hi - r_prev * r_prev);
+            if !r_hi.is_finite()
+                || r_hi <= r_prev
+                || (0.5 * dr) <= 0.0
+                || !area_z.is_finite()
+                || area_z <= 0.0
+            {
+                return Err(MeshError::Expansion(
+                    "scaled r_edges are non-finite or non-ascending".to_string(),
+                ));
+            }
+            min_r_pos = min_r_pos.min(r_hi);
+            min_area_z = min_area_z.min(area_z);
+            max_area_z = max_area_z.max(area_z);
+            r_prev = r_hi;
+        }
+        let max_r = r_prev;
+
+        let mut z_cur = self.cold_z_edges[0];
+        let mut min_dz = f64::INFINITY;
+        let mut max_dz = 0.0_f64;
+        for iz in 0..nz {
+            let ez = if eps_z.len() == 1 {
+                eps_z[0]
+            } else {
+                eps_z[iz]
+            };
+            let dz0 = self.cold_z_edges[iz + 1] - self.cold_z_edges[iz];
+            let z_next = z_cur + dz0 * (1.0 + ez);
+            let dz = z_next - z_cur;
+            if !z_next.is_finite()
+                || z_next <= z_cur
+                || !dz.is_finite()
+                || dz <= 0.0
+                || (0.5 * dz) <= 0.0
+            {
+                return Err(MeshError::Expansion(
+                    "scaled z_edges are non-finite or not strictly ascending".to_string(),
+                ));
+            }
+            min_dz = min_dz.min(dz);
+            max_dz = max_dz.max(dz);
+            z_cur = z_next;
+        }
+        let min_vol = min_area_z * min_dz;
+        let max_vol = max_area_z * max_dz;
+        let min_rad_area = 2.0 * PI * min_r_pos * min_dz;
+        let max_rad_area = 2.0 * PI * max_r * max_dz;
+        if !min_vol.is_finite()
+            || min_vol <= 0.0
+            || !max_vol.is_finite()
+            || !min_rad_area.is_finite()
+            || min_rad_area <= 0.0
+            || !max_rad_area.is_finite()
+        {
+            return Err(MeshError::Expansion(
+                "expanded RzMesh geometry became non-finite or non-positive".to_string(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Updates `r_edges`, `z_edges`, `volumes`, `centroids`, and `faces` metrics in place
+    /// after [`Self::validate_rz_expansion`] succeeds (zero allocations, BCs untouched).
+    fn scale_rz_in_place(&mut self, eps_r: f64, eps_z: &[f64]) {
+        let nr = self.nr();
+        let nz = self.nz();
+        let s_r = 1.0 + eps_r;
+        for (dst, &r0) in self.r_edges.iter_mut().zip(self.cold_r_edges.iter()) {
+            *dst = r0 * s_r;
+        }
+        self.z_edges[0] = self.cold_z_edges[0];
+        for iz in 0..nz {
+            let ez = if eps_z.len() == 1 {
+                eps_z[0]
+            } else {
+                eps_z[iz]
+            };
+            let dz0 = self.cold_z_edges[iz + 1] - self.cold_z_edges[iz];
+            self.z_edges[iz + 1] = self.z_edges[iz] + dz0 * (1.0 + ez);
+        }
+
+        let mut f_idx = 0_usize;
+        for iz in 0..nz {
+            let dz = self.z_edges[iz + 1] - self.z_edges[iz];
+            let z_mid = f64::midpoint(self.z_edges[iz], self.z_edges[iz + 1]);
+            for ir in 0..nr {
+                let r_lo = self.r_edges[ir];
+                let r_hi = self.r_edges[ir + 1];
+                let c = iz * nr + ir;
+                self.volumes[c] = PI * (r_hi * r_hi - r_lo * r_lo) * dz;
+                self.centroids[c] = [f64::midpoint(r_lo, r_hi), 0.0, z_mid];
+            }
+            if self.r_edges[0] > 0.0 {
+                let dr = self.r_edges[1] - self.r_edges[0];
+                let f = &mut self.faces[f_idx];
+                f.area_cm2 = 2.0 * PI * self.r_edges[0] * dz;
+                f.d_owner_cm = 0.5 * dr;
+                f.center_cm = [self.r_edges[0], 0.0, z_mid];
+                f_idx += 1;
+            }
+            for ir in 0..(nr - 1) {
+                let r_f = self.r_edges[ir + 1];
+                let dr_own = self.r_edges[ir + 1] - self.r_edges[ir];
+                let dr_nei = self.r_edges[ir + 2] - self.r_edges[ir + 1];
+                let f = &mut self.faces[f_idx];
+                f.area_cm2 = 2.0 * PI * r_f * dz;
+                f.d_owner_cm = 0.5 * dr_own;
+                f.center_cm = [r_f, 0.0, z_mid];
+                if let FaceKind::Interior { d_neighbor_cm, .. } = &mut f.kind {
+                    *d_neighbor_cm = 0.5 * dr_nei;
+                }
+                f_idx += 1;
+            }
+            let r_max = self.r_edges[nr];
+            let dr_last = self.r_edges[nr] - self.r_edges[nr - 1];
+            let f = &mut self.faces[f_idx];
+            f.area_cm2 = 2.0 * PI * r_max * dz;
+            f.d_owner_cm = 0.5 * dr_last;
+            f.center_cm = [r_max, 0.0, z_mid];
+            f_idx += 1;
+        }
+
+        let dz0 = self.z_edges[1] - self.z_edges[0];
+        let dzn = self.z_edges[nz] - self.z_edges[nz - 1];
+        for ir in 0..nr {
+            let r_lo = self.r_edges[ir];
+            let r_hi = self.r_edges[ir + 1];
+            let r_mid = f64::midpoint(r_lo, r_hi);
+            let area_z = PI * (r_hi * r_hi - r_lo * r_lo);
+
+            let bot = &mut self.faces[f_idx];
+            bot.area_cm2 = area_z;
+            bot.d_owner_cm = 0.5 * dz0;
+            bot.center_cm = [r_mid, 0.0, self.z_edges[0]];
+            f_idx += 1;
+
+            for iz in 0..(nz - 1) {
+                let dz_own = self.z_edges[iz + 1] - self.z_edges[iz];
+                let dz_nei = self.z_edges[iz + 2] - self.z_edges[iz + 1];
+                let mid = &mut self.faces[f_idx];
+                mid.area_cm2 = area_z;
+                mid.d_owner_cm = 0.5 * dz_own;
+                mid.center_cm = [r_mid, 0.0, self.z_edges[iz + 1]];
+                if let FaceKind::Interior { d_neighbor_cm, .. } = &mut mid.kind {
+                    *d_neighbor_cm = 0.5 * dz_nei;
+                }
+                f_idx += 1;
+            }
+
+            let top = &mut self.faces[f_idx];
+            top.area_cm2 = area_z;
+            top.d_owner_cm = 0.5 * dzn;
+            top.center_cm = [r_mid, 0.0, self.z_edges[nz]];
+            f_idx += 1;
+        }
     }
 }
 
@@ -372,74 +502,8 @@ impl GeometryEngine for RzMesh {
     }
 
     fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), MeshError> {
-        if !eps_r.is_finite() || eps_r <= -1.0 {
-            return Err(MeshError::InvalidGeometry(format!(
-                "invalid radial strain eps_r={eps_r}"
-            )));
-        }
-        let nz = self.nz();
-        if !(eps_z.len() == 1 || eps_z.len() == nz) {
-            return Err(MeshError::InvalidGeometry(format!(
-                "eps_z length ({}) must be 1 or nz ({nz})",
-                eps_z.len()
-            )));
-        }
-        if eps_z.iter().any(|&e| !e.is_finite() || e <= -1.0) {
-            return Err(MeshError::InvalidGeometry(
-                "eps_z contains invalid strain <= -1.0 or non-finite".to_string(),
-            ));
-        }
-
-        let s_r = 1.0 + eps_r;
-        let new_r_edges: Vec<f64> =
-            self.cold_r_edges.iter().map(|&r0| r0 * s_r).collect();
-        check_strictly_ascending_nonneg(&new_r_edges, "scaled r_edges", true)?;
-        // Reject collapse of an inner annular boundary to the axis, which drops boundary faces.
-        if (self.cold_r_edges[0] > 0.0) != (new_r_edges[0] > 0.0) {
-            return Err(MeshError::InvalidGeometry(
-                "radial expansion underflowed inner r_edge to 0.0, altering BC topology"
-                    .to_string(),
-            ));
-        }
-
-        // Accumulate expanded axial edges from the fixed cold lower elevation.
-        let mut new_z_edges = vec![0.0_f64; self.cold_z_edges.len()];
-        new_z_edges[0] = self.cold_z_edges[0];
-        for iz in 0..nz {
-            let ez = if eps_z.len() == 1 {
-                eps_z[0]
-            } else {
-                eps_z[iz]
-            };
-            let dz0 = self.cold_z_edges[iz + 1] - self.cold_z_edges[iz];
-            new_z_edges[iz + 1] = new_z_edges[iz] + dz0 * (1.0 + ez);
-        }
-        check_strictly_ascending_nonneg(&new_z_edges, "scaled z_edges", false)?;
-
-        // Face emission order is invariant across expansions, so BCs replay 1-to-1.
-        let existing_bcs: Vec<BoundaryCond> = self
-            .faces
-            .iter()
-            .filter_map(|f| match &f.kind {
-                FaceKind::Boundary(bc) => Some(bc.clone()),
-                FaceKind::Interior { .. } => None,
-            })
-            .collect();
-        let dummy = BoundaryCond::DirichletZero;
-        let (volumes, centroids, faces) = Self::build_geometry(
-            &new_r_edges,
-            &new_z_edges,
-            &dummy,
-            Some(&existing_bcs),
-        )?;
-        check_expansion_preserved(self.num_cells(), &self.faces, &faces)?;
-
-        self.r_edges = new_r_edges;
-        self.z_edges = new_z_edges;
-        self.volumes = volumes;
-        self.centroids = centroids;
-        self.faces = faces;
-        self.validate_topology()?;
+        self.validate_rz_expansion(eps_r, eps_z)?;
+        self.scale_rz_in_place(eps_r, eps_z);
         Ok(())
     }
 

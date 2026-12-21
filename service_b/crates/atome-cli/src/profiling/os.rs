@@ -245,7 +245,9 @@ fn parse_backtrace(row: &str, tables: &mut TraceTables) -> Option<u64> {
     Some(bt_id)
 }
 
-/// Demangles symbols in one `c++filt` invocation, falling back to raw names if unavailable.
+/// Demangles symbols in one `c++filt` invocation without pipe deadlock (writes `stdin` on a
+/// scoped worker thread while draining `stdout` concurrently), falling back to raw names if
+/// unavailable.
 fn demangle_batch(raw_names: &[String]) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if raw_names.is_empty() {
@@ -261,12 +263,22 @@ fn demangle_batch(raw_names: &[String]) -> HashMap<String, String> {
         }
         return map;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let joined = raw_names.join("\n");
-        let _ = stdin.write_all(joined.as_bytes());
-        let _ = stdin.write_all(b"\n");
-    }
-    if let Ok(out) = child.wait_with_output()
+    let stdin_opt = child.stdin.take();
+    let out_res = std::thread::scope(|s| {
+        if let Some(mut stdin) = stdin_opt {
+            s.spawn(move || {
+                for r in raw_names {
+                    if stdin.write_all(r.as_bytes()).is_err()
+                        || stdin.write_all(b"\n").is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        child.wait_with_output()
+    });
+    if let Ok(out) = out_res
         && out.status.success()
     {
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1048,5 +1060,15 @@ mod tests {
         assert_eq!(stalls.len(), 1);
         assert_eq!(stalls[0].symbol, "hot_leaf");
         assert_eq!(stalls[0].weight_ns, 1_000_000);
+    }
+
+    #[test]
+    fn demangle_batch_handles_large_input_without_deadlock() {
+        // Exceed the 64 KiB OS pipe buffer so sequential stdin-write-before-stdout-read would deadlock.
+        let names: Vec<String> = (0..4_000)
+            .map(|i| format!("_ZN10atome_test23very_long_symbol_name_{i:06}Ev"))
+            .collect();
+        let out = demangle_batch(&names);
+        assert_eq!(out.len(), names.len());
     }
 }

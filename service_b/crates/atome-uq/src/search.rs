@@ -33,6 +33,7 @@ enum Phase {
     NeedHi,
     Iterate,
     Done,
+    Failed,
 }
 
 /// Brent's method as a steppable state machine on `f(x) = 0`, `x in [lo, hi]`.
@@ -105,7 +106,7 @@ impl BrentSearch {
         match self.phase {
             Phase::NeedLo => Some(self.a),
             Phase::NeedHi | Phase::Iterate => Some(self.b),
-            Phase::Done => None,
+            Phase::Done | Phase::Failed => None,
         }
     }
 
@@ -145,6 +146,7 @@ impl BrentSearch {
             Phase::NeedHi => {
                 self.fb = f;
                 if (self.fa > 0.0 && self.fb > 0.0) || (self.fa < 0.0 && self.fb < 0.0) {
+                    self.phase = Phase::Failed;
                     return Err(UqError::NonConverged(format!(
                         "[{}, {}] does not bracket the target (f {} and {})",
                         self.a, self.b, self.fa, self.fb
@@ -159,8 +161,8 @@ impl BrentSearch {
                 self.fb = f;
                 self.advance()
             }
-            Phase::Done => {
-                Err(UqError::InvalidInput("search already converged".to_owned()))
+            Phase::Done | Phase::Failed => {
+                Err(UqError::InvalidInput("search already finished".to_owned()))
             }
         }
     }
@@ -190,6 +192,7 @@ impl BrentSearch {
             return Ok(());
         }
         if self.evals >= self.max_evals {
+            self.phase = Phase::Failed;
             return Err(UqError::NonConverged(format!(
                 "Brent search: {} evaluations, bracket half-width {xm:e}, residual {:e}",
                 self.evals, self.fb
@@ -322,5 +325,9 @@ mod tests {
         assert!(BrentSearch::new(1.0, 0.0, 1.0e-9, 1.0e-9, 20).is_err());
         let mut s = BrentSearch::new(0.0, 1.0, 1.0e-9, 1.0e-9, 20).unwrap();
         assert!(s.observe(f64::NAN).is_err());
+        let mut unbr = BrentSearch::new(0.0, 1.0, 1.0e-9, 1.0e-9, 20).unwrap();
+        unbr.observe(1.0).unwrap();
+        assert!(unbr.observe(2.0).is_err());
+        assert_eq!(unbr.next_point(), None);
     }
 }

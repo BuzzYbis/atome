@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_find_subchannel_entry_i32": { "prover": "z3", "time": 0.016 }
+    }
+  }
+}

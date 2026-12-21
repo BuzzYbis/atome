@@ -21,10 +21,20 @@
 //!    [`clamp_multiplier`] keeps every sampled multiplier inside `[lo, hi]`, hence strictly
 //!    positive, NaN included (Kani `check_clamp_multiplier`).
 
+#[cfg_attr(
+    not(creusot),
+    allow(
+        unused_imports,
+        reason = "Creusot Real type used only under cfg(creusot)"
+    )
+)]
+use creusot_std::logic::real::Real;
 use creusot_std::prelude::*;
 
 #[cfg(creusot)]
 use crate::batch_layout::{mul_ge_factor, radix_step_bound};
+#[cfg(not(creusot))]
+use crate::units::SolverErr;
 
 // - functions section                                                                - //
 
@@ -156,18 +166,70 @@ const ONE_BELOW: f64 = 1.0 - f64::EPSILON / 2.0;
 
 // - functions section                                                                - //
 
+/// Ghost `Real` theorem (`C40`): any probability strictly inside `(0, 1)` stays strictly inside
+/// `(0, 1)` under reflection `1 - p`, preserving antisymmetry of `inverse_normal_cdf`.
+#[logic]
+#[requires(Real::from_int(0) < p && p < Real::from_int(1))]
+#[ensures(Real::from_int(0) < Real::from_int(1) - p && Real::from_int(1) - p < Real::from_int(1))]
+pub fn open_unit_prob_reflect(p: Real) {}
+
+/// Validates that probability `p` lies strictly inside the open unit interval `(0, 1)` (`C40`)
+/// before evaluating `inverse_normal_cdf`.
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] if `p` is non-finite or outside `(0, 1)`.
+#[cfg(not(creusot))]
+#[inline]
+pub fn validate_open_unit_prob_f64(p: f64) -> Result<f64, SolverErr> {
+    if !p.is_finite() || p <= 0.0 || p >= 1.0 {
+        return Err(SolverErr::InvalidInput(format!(
+            "probability p={p} outside open unit interval (0, 1)"
+        )));
+    }
+    Ok(p)
+}
+
 /// Latin-hypercube uniform of stratum `stratum` of `n` with in-stratum offset `v in [0, 1)`:
 /// `(stratum + v) / n`, kept inside `(0, 1)` so an inverse CDF stays finite.
+///
+/// Guards against `n == 0` and non-finite `v` so the result always lies strictly in `(0, 1)`.
 #[cfg(not(creusot))]
 #[must_use]
 pub fn lhs_uniform(stratum: u32, n: u32, v: f64) -> f64 {
-    ((f64::from(stratum) + v) / f64::from(n)).clamp(f64::MIN_POSITIVE, ONE_BELOW)
+    if n == 0 || !v.is_finite() {
+        return 0.5;
+    }
+    let raw = (f64::from(stratum) + v) / f64::from(n);
+    if raw.is_nan() {
+        0.5
+    } else {
+        raw.clamp(f64::MIN_POSITIVE, ONE_BELOW)
+    }
 }
 
-/// Sampled multiplier clamped into `[lo, hi]` (`0 < lo <= hi` finite); a NaN maps to `lo`.
+/// Checked variant of [`lhs_uniform`] that rejects `n == 0`, `stratum >= n`, or `v` outside `[0, 1)`.
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] if stratum/count/offset violate LHS invariants.
+#[cfg(not(creusot))]
+pub fn lhs_uniform_checked(stratum: u32, n: u32, v: f64) -> Result<f64, SolverErr> {
+    if n == 0 || stratum >= n || !v.is_finite() || v < 0.0 || v >= 1.0 {
+        return Err(SolverErr::InvalidInput(format!(
+            "invalid LHS uniform inputs (stratum={stratum}, n={n}, v={v})"
+        )));
+    }
+    Ok(((f64::from(stratum) + v) / f64::from(n)).clamp(f64::MIN_POSITIVE, ONE_BELOW))
+}
+
+/// Sampled multiplier clamped into `[lo, hi]` (`0 < lo <= hi` finite); a NaN maps to `lo`,
+/// and invalid bounds (`!lo.is_finite() || !hi.is_finite() || lo <= 0.0 || lo > hi`) fall back
+/// safely to `1.0` so the multiplier stays finite and strictly positive.
 #[cfg(not(creusot))]
 #[must_use]
 pub fn clamp_multiplier(m: f64, lo: f64, hi: f64) -> f64 {
+    if !lo.is_finite() || !hi.is_finite() || lo <= 0.0 || lo > hi {
+        return 1.0;
+    }
     if m.is_nan() { lo } else { m.max(lo).min(hi) }
 }
 
@@ -232,17 +294,15 @@ mod tests {
 mod kani_proofs {
     use super::{clamp_multiplier, lhs_uniform};
 
-    /// For any stratum of up to `2^16` and any in-stratum offset in `[0, 1)`, the uniform lies in
-    /// `(0, 1)`, so the inverse normal CDF of every draw is finite.
+    /// For any `(stratum, n, v)` — including `n == 0`, `NaN`, and `Inf` — `lhs_uniform` returns a
+    /// finite value strictly inside `(0, 1)`, so the inverse normal CDF of every draw stays finite.
     #[kani::proof]
     fn check_lhs_uniform_open_unit_interval() {
         let n: u32 = kani::any();
         let s: u32 = kani::any();
         let v: f64 = kani::any();
-        kani::assume(n >= 1 && n <= 65_536 && s < n);
-        kani::assume(v.is_finite() && v >= 0.0 && v < 1.0);
         let u = lhs_uniform(s, n, v);
-        assert!(u > 0.0 && u < 1.0);
+        assert!(u.is_finite() && u > 0.0 && u < 1.0);
     }
 
     /// The rounded stratum numerator `s + v` stays inside `[s, s + 1]` for every offset in
@@ -258,15 +318,17 @@ mod kani_proofs {
         assert!(x >= f64::from(s) && x <= f64::from(s) + 1.0);
     }
 
-    /// Every sampled multiplier, NaN and infinities included, lands in `[lo, hi]` and is
-    /// strictly positive.
+    /// Every sampled multiplier, NaN, infinities, and invalid bounds included, is finite and
+    /// strictly positive, and lies in `[lo, hi]` whenever `0 < lo <= hi` are finite.
     #[kani::proof]
     fn check_clamp_multiplier() {
         let m: f64 = kani::any();
         let lo: f64 = kani::any();
         let hi: f64 = kani::any();
-        kani::assume(lo.is_finite() && hi.is_finite() && lo > 0.0 && lo <= hi);
         let c = clamp_multiplier(m, lo, hi);
-        assert!(c >= lo && c <= hi && c > 0.0);
+        assert!(c.is_finite() && c > 0.0);
+        if lo.is_finite() && hi.is_finite() && lo > 0.0 && lo <= hi {
+            assert!(c >= lo && c <= hi);
+        }
     }
 }

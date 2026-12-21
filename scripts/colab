@@ -166,9 +166,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# --jeff-bundle is read after the script changes into the repository: make it absolute now.
-if [[ -n "${JEFF_BUNDLE_SRC}" && "${JEFF_BUNDLE_SRC}" != /* ]]; then
-  JEFF_BUNDLE_SRC="${PWD}/${JEFF_BUNDLE_SRC}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+
+# --bundle and --jeff-bundle are read after the script changes into the repository: make them absolute now.
+if [[ -n "${BUNDLE_DIR}" ]]; then
+  BUNDLE_DIR="$(atome_abs_path "${BUNDLE_DIR}")"
+fi
+if [[ -n "${JEFF_BUNDLE_SRC}" ]]; then
+  JEFF_BUNDLE_SRC="$(atome_abs_path "${JEFF_BUNDLE_SRC}")"
 fi
 
 case "$(printf '%s' "${GPU_RAW}" | tr '[:upper:]' '[:lower:]')" in
@@ -248,7 +255,7 @@ publish_tar() {
     return 0
   fi
   mkdir -p "${ROOT_DIR}/export"
-  tar -czf "${archive}" -C "${ROOT_DIR}" "${rel_paths[@]}"
+  COPYFILE_DISABLE=1 tar -czf "${archive}" -C "${ROOT_DIR}" "${rel_paths[@]}"
   if [[ -d "/content" && "${archive}" != "/content/${tar_name}" ]]; then
     cp "${archive}" "/content/${tar_name}"
   fi
@@ -262,7 +269,6 @@ publish_tar() {
   echo "[atome-colab] TAR READY: ${tar_name} (${sz}) -> Mac unpack: tar -xzf ${tar_name}"
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SCRIPT_DIR}/../Makefile" && -f "${SCRIPT_DIR}/../service_b/Cargo.toml" ]]; then
   ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 elif [[ -f "${PWD}/Makefile" && -f "${PWD}/service_b/Cargo.toml" ]]; then
@@ -293,32 +299,14 @@ elif [[ "${SKIP_PULL}" -eq 0 ]]; then
   fi
 fi
 
-DETECTED_NAME=""
-DETECTED_CC=""
-if command -v nvidia-smi >/dev/null 2>&1; then
-  FIRST_GPU="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader | head -n 1 || true)"
-  DETECTED_NAME="$(printf '%s' "${FIRST_GPU}" | cut -d',' -f1 | sed 's/^ *//;s/ *$//')"
-  DETECTED_CC="$(printf '%s' "${FIRST_GPU}" | cut -d',' -f2 | tr -d '[:space:]')"
-fi
-
-resolve_slot_from_cc() {
-  local cc="$1"
-  case "${cc}" in
-    12.*) echo "g4" ;;
-    9.*) echo "h100" ;;
-    8.9) echo "l4" ;;
-    8.0) echo "a100" ;;
-    7.5) echo "t4" ;;
-    *) return 1 ;;
-  esac
-}
+atome_detect_gpu
 
 if [[ "${MODE}" == "jeff" ]]; then
   # CPU-only work: the GPU (if any) is not used and no slot is needed.
   GPU_SLOT="jeff"
 elif [[ "${GPU_PARAM}" == "auto" ]]; then
   if [[ -n "${DETECTED_CC}" ]]; then
-    if ! GPU_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
+    if ! GPU_SLOT="$(atome_resolve_slot_from_cc "${DETECTED_CC}")"; then
       echo "error: unsupported CUDA compute capability '${DETECTED_CC}' (${DETECTED_NAME}); pass t4|l4|a100|g4|h100 explicitly with --allow-mismatch" >&2
       exit 1
     fi
@@ -331,7 +319,7 @@ elif [[ "${GPU_PARAM}" == "auto" ]]; then
   fi
 else
   GPU_SLOT="${GPU_PARAM}"
-  if [[ -n "${DETECTED_CC}" ]] && EXPECTED_SLOT="$(resolve_slot_from_cc "${DETECTED_CC}")"; then
+  if [[ -n "${DETECTED_CC}" ]] && EXPECTED_SLOT="$(atome_resolve_slot_from_cc "${DETECTED_CC}")"; then
     if [[ "${EXPECTED_SLOT}" != "${GPU_SLOT}" && "${ALLOW_MISMATCH}" -eq 0 ]]; then
       echo "error: attached GPU '${DETECTED_NAME}' (${DETECTED_CC} -> ${EXPECTED_SLOT}) mismatches requested slot '${GPU_SLOT}'. Pass --allow-mismatch to override." >&2
       exit 1
@@ -391,7 +379,7 @@ stage_jeff_bundle_artifacts() {
   local f
   if [[ -f "${JEFF_BUNDLE}/manifest.json" ]]; then
     mkdir -p "${STAGE_DIR}/jeff33_bundle"
-    for f in manifest.json bundle.h5 SHA256SUMS; do
+    for f in manifest.json bundle.h5 SHA256SUMS PROVENANCE.txt; do
       if [[ -f "${JEFF_BUNDLE}/${f}" ]]; then
         cp "${JEFF_BUNDLE}/${f}" "${STAGE_DIR}/jeff33_bundle/"
       fi
@@ -445,7 +433,15 @@ pack_gpu_mode() {
     "${ROOT_DIR}/scripts/prune_results.sh" --gpu-slot "${ROOT_DIR}/docs/results_gpu/${GPU_SLOT}"
     paths=("docs/results_gpu/${GPU_SLOT}" "export/colab_${GPU_SLOT}")
   fi
-  tar -czf "${archive}" -C "${ROOT_DIR}" "${paths[@]}"
+  local log_snap=""
+  local tar_excludes=()
+  if [[ -f "${RUN_LOG}" ]]; then
+    log_snap="${STAGE_DIR}/logs/colab_run.snapshot.log"
+    cp "${RUN_LOG}" "${log_snap}" 2>/dev/null || true
+    tar_excludes+=(--exclude="export/colab_${GPU_SLOT}/logs/colab_run.log")
+  fi
+  COPYFILE_DISABLE=1 tar -czf "${archive}" ${tar_excludes[@]+"${tar_excludes[@]}"} -C "${ROOT_DIR}" "${paths[@]}"
+  [[ -n "${log_snap}" ]] && rm -f "${log_snap}"
   GPU_PACKED=1
   echo "[atome-colab] packed ${archive} (${status})"
 }
@@ -492,14 +488,8 @@ if [[ "${DRY_RUN}" -eq 0 && -f "${HOME}/.cargo/env" ]]; then
 fi
 export PATH="${CACHE_BASE}/bin:${HOME}/.cargo/bin:${PATH}"
 
-if [[ "$(uname -s)" == "Linux" ]]; then
-  if ! pkg-config --exists hdf5 >/dev/null 2>&1; then
-    if [[ -f "/usr/include/hdf5/serial/hdf5.h" ]]; then
-      export CPATH="/usr/include/hdf5/serial${CPATH:+:${CPATH}}"
-      export LIBRARY_PATH="/usr/lib/x86_64-linux-gnu/hdf5/serial${LIBRARY_PATH:+:${LIBRARY_PATH}}"
-      echo "[atome-colab] exported Ubuntu serial HDF5 CPATH/LIBRARY_PATH fallback"
-    fi
-  fi
+if atome_export_ubuntu_hdf5_fallback; then
+  echo "[atome-colab] exported Ubuntu serial HDF5 CPATH/LIBRARY_PATH fallback"
 fi
 
 MAKE_EXTRA=()
@@ -518,7 +508,7 @@ if [[ "${MODE}" != "jeff" ]]; then
   run_cmd make -C "${ROOT_DIR}" cuda-probe
   # GPU test suite first: device kernels against their bit-exact host mirrors, the resident backend in
   # lockstep with the CPU backend, end-to-end solves, fault injection. Log FAIL and continue.
-  run_stage_continue "GPU tests" make -C "${ROOT_DIR}" cuda-test-gpu || true
+  run_stage_continue "GPU tests" make -C "${ROOT_DIR}" cuda-test-gpu "TEST_GPU_SLOT=${GPU_SLOT}" || true
   GPU_STEP="the CPU-oracle parity"
 
   ORACLE_STAMP="${ORACLE_DIR}/.atome_oracle_v2_1e12"
@@ -645,6 +635,7 @@ elif [[ "${MODE}" == "kernels-only" ]]; then
     "ORACLE_DIR=${ORACLE_DIR}" \
     FULL_117K=1 \
     ${MAKE_EXTRA[@]+"${MAKE_EXTRA[@]}"}
+  run_cmd rm -rf "${SLOT_DIR}"
   run_cmd mkdir -p "${SLOT_DIR}"
   run_cmd cp -R "${STAGE_OUT}/m8b_bench/." "${SLOT_DIR}/"
   publish_tar "atome_${GPU_SLOT}_04_m8b.tar.gz" "docs/results_gpu/${GPU_SLOT}"
@@ -693,7 +684,7 @@ build_jeff_bundle() {
   fi
   ensure_service_a || return 1
   run_cmd "${ROOT_DIR}/scripts/colab_jeff33_pipeline.sh" --fetch-endf --install-njoy --with-covariances \
-    "${openmc_flag}" "${fine_args[@]}" \
+    "${openmc_flag}" ${fine_args[@]+"${fine_args[@]}"} \
     --data-dir "${JEFF_ROOT}/jeff33_endf" \
     --work-dir "${JEFF_ROOT}/jeff33_work" \
     --out-bundle "${JEFF_BUNDLE}" || return 1
@@ -799,7 +790,7 @@ if [[ "${MODE}" == "jeff" ]]; then
 
 [atome-colab] COMPLETE (mode=jeff, jeff33=${JEFF_STATUS}).
   Bundle (local disk of this runtime): ${JEFF_BUNDLE}
-  Stage tarballs emitted live: ${EMITTED_TARS[*]}
+  Stage tarballs emitted live: ${EMITTED_TARS[*]-none}
   Final rollup archive: ${ARCHIVE_SRC}
   Unpack locally on Mac, from the repository root:
     rm -rf export/colab_jeff && tar -xzf ${ARCHIVE_NAME}
@@ -812,7 +803,7 @@ elif [[ "${MODE}" == "gpu" ]]; then
   cat <<EOF
 
 [atome-colab] COMPLETE (slot=${GPU_SLOT}, precision=${PRECISION}, mode=gpu, m8c pre-flight=${PREFLIGHT_STATUS}, jeff33=${JEFF_STATUS}, failed_steps=${#FAILED_STEPS[@]}).
-  Stage tarballs emitted live: ${EMITTED_TARS[*]}
+  Stage tarballs emitted live: ${EMITTED_TARS[*]-none}
   Final rollup archive: ${ARCHIVE_SRC}
   Unpack stage tarballs OR final rollup at your Mac repository root (then run 'make docs' / 'make docs-bench'):
     tar -xzf atome_${GPU_SLOT}_04_m8b.tar.gz   # or tar -xzf ${ARCHIVE_NAME}
@@ -825,9 +816,13 @@ else
   cat <<EOF
 
 [atome-colab] COMPLETE (slot=${GPU_SLOT}, precision=${PRECISION}, mode=${MODE}).
-  Stage tarballs emitted live: ${EMITTED_TARS[*]}
+  Stage tarballs emitted live: ${EMITTED_TARS[*]-none}
   Final rollup archive: ${ARCHIVE_SRC}
   Unpack any stage tarball directly at your Mac repo root (then compile PDFs on Mac with 'make docs'):
     for f in atome_${GPU_SLOT}_*.tar.gz; do tar -xzf "\$f"; done
 EOF
+  if [[ ${#FAILED_STEPS[@]} -gt 0 ]]; then
+    echo "[atome-colab] failed steps: $(IFS=', '; echo "${FAILED_STEPS[*]}")" >&2
+    exit 1
+  fi
 fi

@@ -24,6 +24,8 @@ pub const CMFD_RESIDENT_KERNEL_SRC: &str = include_str!("../kernels/cmfd_residen
 /// NVRTC option of the resident module: no multiply-add contraction, so the device arithmetic
 /// equals the host mirrors of `atome-neutronics` bit for bit.
 pub const CMFD_RESIDENT_NVRTC_FMAD: &str = "--fmad=false";
+/// Explicit NVRTC FMA contraction option for throughput-oriented modules (pinned in PTX cache keys).
+pub const DEFAULT_NVRTC_FMAD: &str = "--fmad=true";
 
 // - functions section                                                                - //
 
@@ -51,7 +53,7 @@ pub fn validate_embedded_kernels_metadata() -> bool {
     ];
     srcs.iter().all(|s| {
         !s.contains("#include")
-            && s.contains("__global__ void")
+            && s.contains("__global__")
             && s.contains("/*@")
             && s.contains("@*/")
     })
@@ -68,16 +70,8 @@ pub struct GpuKernelLibrary {
     pub sp3_bsr2x2_diag_precond_f32_f64: cudarc::driver::CudaFunction,
     /// FP64 vector `y += alpha * x`.
     pub sp3_vec_axpy_f64: cudarc::driver::CudaFunction,
-    /// FP64 vector `y = x + beta * y`.
-    pub sp3_vec_xpby_f64: cudarc::driver::CudaFunction,
-    /// FP64 in-place vector scaling `x *= alpha`.
-    pub sp3_vec_scale_f64: cudarc::driver::CudaFunction,
-    /// Deterministic shared-memory block partial dot product `block_partials[bid]`.
-    pub sp3_vec_dot_partial_f64: cudarc::driver::CudaFunction,
     /// Fused 2x2 BSR `SpMV` + `<x, A x>` block partial dot product.
     pub sp3_bsr2x2_spmv_and_dot_f64: cudarc::driver::CudaFunction,
-    /// Fused PCG primal & residual update (`x += alpha * p; r -= alpha * ap`).
-    pub sp3_pcg_update_xr_f64: cudarc::driver::CudaFunction,
     /// Fused FP32 2x2 block-diagonal precond + dual `<r,r>` and `<r,z>` block partial dots.
     pub sp3_precond_and_dots_f32_f64: cudarc::driver::CudaFunction,
     /// Initializes device scalar state `[rr, rz_cur, rz_prev, pap, alpha, beta, active_iters, done_flag]`.
@@ -94,11 +88,11 @@ pub struct GpuKernelLibrary {
     pub sp3_pcg_update_p_dev_f64: cudarc::driver::CudaFunction,
     /// Extracts narrowed FP32 `2x2` diagonal-block inverse preconditioner directly on GPU.
     pub sp3_extract_diag_inv_f32: cudarc::driver::CudaFunction,
-    /// Populates device cell-major scalar flux `phi0_cell` from full multi-group flux `x_all`.
+    /// Populates device group-major scalar flux `phi0_cell[g * n_cells + i]` from `x_all`.
     pub sp3_init_phi0_cell_all_f64: cudarc::driver::CudaFunction,
     /// Fused device off-diagonal inter-group scatter accumulation into group RHS `b_g`.
     pub sp3_group_scatter_rhs_f64: cudarc::driver::CudaFunction,
-    /// Updates device `phi0_cell[i,g]` and copies group solution `x_g` into `x_all[g]`.
+    /// Updates device `phi0_cell[g * n_cells + i]` and copies group solution `x_g` into `x_all[g]`.
     pub sp3_update_phi0_group_f64: cudarc::driver::CudaFunction,
     /// Fused PCG residual/preconditioner initialization with `(bb, rr, rz)` partial reductions.
     pub sp3_pcg_init_res_precond_f32_f64: cudarc::driver::CudaFunction,
@@ -210,9 +204,7 @@ fn compile_and_load_module(
     let module = rt
         .context()
         .load_module(cudarc::nvrtc::Ptx::from_src(ptx_src))
-        .map_err(|e| {
-            CudaError::InvalidInput(format!("load CUDA module {name}: {e:?}"))
-        })?;
+        .map_err(|e| CudaError::Device(format!("load CUDA module {name}: {e:?}")))?;
     Ok((module, cache_hit))
 }
 
@@ -223,9 +215,9 @@ fn load_fn(
     module: &std::sync::Arc<cudarc::driver::CudaModule>,
     fn_name: &str,
 ) -> Result<cudarc::driver::CudaFunction, CudaError> {
-    let func = module.load_function(fn_name).map_err(|e| {
-        CudaError::InvalidInput(format!("load CUDA function {fn_name}: {e:?}"))
-    })?;
+    let func = module
+        .load_function(fn_name)
+        .map_err(|e| CudaError::Device(format!("load CUDA function {fn_name}: {e:?}")))?;
     if std::env::var("ATOME_GPU_KERNEL_STATS").is_ok_and(|v| v.trim() == "1") {
         use cudarc::driver::sys::CUfunction_attribute;
         let regs = func
@@ -270,26 +262,27 @@ impl GpuKernelLibrary {
         cache: &crate::PtxDiskCache,
     ) -> Result<Self, CudaError> {
         let t_init = std::time::Instant::now();
+        let fmad_on = [DEFAULT_NVRTC_FMAD.to_owned()];
         let (m_sp3, h_sp3) = compile_and_load_module(
             rt,
             cache,
             "sp3_bsr_kernels",
             SP3_BSR_KERNEL_SRC,
-            &[],
+            &fmad_on,
         )?;
         let (m_cram, h_cram) = compile_and_load_module(
             rt,
             cache,
             "cram16_batched",
             CRAM16_BATCHED_KERNEL_SRC,
-            &[],
+            &fmad_on,
         )?;
         let (m_sub, h_sub) = compile_and_load_module(
             rt,
             cache,
             "subchannel_th",
             SUBCHANNEL_TH_KERNEL_SRC,
-            &[],
+            &fmad_on,
         )?;
         // No FMA contraction: the resident kernels then match their host mirrors bit for bit
         // (`HostResidentBackend` restriction, `HostCoarseLinAlg`), which the GPU tests check.
@@ -316,11 +309,7 @@ impl GpuKernelLibrary {
                 "sp3_bsr2x2_diag_precond_f32_f64",
             )?,
             sp3_vec_axpy_f64: load_fn(&m_sp3, "sp3_vec_axpy_f64")?,
-            sp3_vec_xpby_f64: load_fn(&m_sp3, "sp3_vec_xpby_f64")?,
-            sp3_vec_scale_f64: load_fn(&m_sp3, "sp3_vec_scale_f64")?,
-            sp3_vec_dot_partial_f64: load_fn(&m_sp3, "sp3_vec_dot_partial_f64")?,
             sp3_bsr2x2_spmv_and_dot_f64: load_fn(&m_sp3, "sp3_bsr2x2_spmv_and_dot_f64")?,
-            sp3_pcg_update_xr_f64: load_fn(&m_sp3, "sp3_pcg_update_xr_f64")?,
             sp3_precond_and_dots_f32_f64: load_fn(
                 &m_sp3,
                 "sp3_precond_and_dots_f32_f64",

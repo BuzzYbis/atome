@@ -20,6 +20,7 @@ type dims =
   ; n_t : int
   ; n_s0 : int
   ; i_del : int
+  ; l_max : int
   }
 
 (* - internal helpers section - *)
@@ -60,34 +61,29 @@ let json_list ~path key = function
 
 (* HDF5 datasets *)
 
-let require fid path = if not (Hdf5.exists fid path) then fail (Missing_dataset path)
+let read_or_missing fid path f =
+  try f fid path with
+  | Failure _ as exn ->
+    if not (Hdf5.exists fid path) then fail (Missing_dataset path) else raise exn
+;;
 
 let f64 fid path ~len =
-  require fid path;
-  let v = Hdf5.read_f64_flat fid path in
+  let v = read_or_missing fid path Hdf5.read_f64_flat in
   if Array.length v <> len
   then fail (Shape_mismatch { dataset = path; expected = len; got = Array.length v });
   v
 ;;
 
-let f64_any fid path =
-  require fid path;
-  Hdf5.read_f64_flat fid path
-;;
+let f64_any fid path = read_or_missing fid path Hdf5.read_f64_flat
 
 let ints fid path ~len =
-  require fid path;
-  let v = Array.map Int64.to_int (Hdf5.read_i64_flat fid path) in
+  let v = read_or_missing fid path Hdf5.read_int_flat in
   if Array.length v <> len
   then fail (Shape_mismatch { dataset = path; expected = len; got = Array.length v });
   v
 ;;
 
-let ints_any fid path =
-  require fid path;
-  Array.map Int64.to_int (Hdf5.read_i64_flat fid path)
-;;
-
+let ints_any fid path = read_or_missing fid path Hdf5.read_int_flat
 let scalar_f fid path = (f64 fid path ~len:1).(0)
 
 let nuclide_id_of_int z =
@@ -99,6 +95,21 @@ let nuclide_id_of_int z =
   match r with
   | Ok id -> id
   | Error cause -> fail (Invalid_nuclide { zai = z; cause })
+;;
+
+let is_safe_region_id r =
+  String.length r > 0
+  && r <> "."
+  && (not (String.contains r '/'))
+  && (not (String.contains r '\\'))
+  && (not (String.contains r '\000'))
+  && not (Checks.contains_substring ~haystack:r ~needle:"..")
+;;
+
+let sha256_file_streaming path =
+  Writer.sha256_feed_file (Digestif.SHA256.init ()) path
+  |> Digestif.SHA256.get
+  |> Digestif.SHA256.to_hex
 ;;
 
 (* Bundle *)
@@ -151,6 +162,9 @@ let read_nuclide fid d ~prefix (zai : Nuclide_id.t) : nuclide_data =
   let csr sp =
     let indptr = ints fid (sp ^ "/indptr") ~len:(g + 1) in
     let nnz = indptr.(g) in
+    if indptr.(0) <> 0 || nnz < 0
+    then
+      fail (Shape_mismatch { dataset = sp ^ "/indptr"; expected = 0; got = indptr.(0) });
     { n_rows = g
     ; n_cols = g
     ; indptr
@@ -158,11 +172,10 @@ let read_nuclide fid d ~prefix (zai : Nuclide_id.t) : nuclide_data =
     ; values = f64 fid (sp ^ "/values") ~len:nnz
     }
   in
-  let rec scatter l acc =
-    let sp = Printf.sprintf "%s/scatter_l%d" prefix l in
-    if not (Hdf5.exists fid (sp ^ "/indptr"))
-    then Array.of_list (List.rev acc)
-    else scatter (l + 1) (csr sp :: acc)
+  let scatter_l =
+    Array.init (d.l_max + 1) (fun l ->
+      let sp = Printf.sprintf "%s/scatter_l%d" prefix l in
+      csr sp)
   in
   let chi_matrix =
     let sp = p "/fission_spectra/chi_matrix" in
@@ -177,7 +190,7 @@ let read_nuclide fid d ~prefix (zai : Nuclide_id.t) : nuclide_data =
   ; kappa_capture_ev = Units.ev (scalar_f fid (p "/scalars/kappa_capture_ev"))
   ; sigma_inf = f64 fid (p "/sigma_inf") ~len:(d.n_rx * g)
   ; f_factors = f64 fid (p "/f_factors") ~len:(d.n_rx_ss * d.n_t * d.n_s0 * g)
-  ; scatter_l = scatter 0 []
+  ; scatter_l
   ; chi_prompt = f64 fid (p "/fission_spectra/chi_prompt") ~len:g
   ; chi_matrix
   ; chi_delayed = f64 fid (p "/fission_spectra/chi_delayed") ~len:(d.i_del * g)
@@ -196,7 +209,7 @@ let read_nuclide fid d ~prefix (zai : Nuclide_id.t) : nuclide_data =
   }
 ;;
 
-let read_exn dir =
+let read_exn ~validate ~verify_sha256 dir =
   let mpath = Filename.concat dir "manifest.json" in
   let json =
     try Yojson.Safe.from_file mpath with
@@ -216,6 +229,55 @@ let read_exn dir =
     List.map (json_int ~path:mpath k) (json_list ~path:mpath k (field k))
   in
   let energy_bounds_ev = Array.of_list (List.map Units.ev (floats "energy_bounds_ev")) in
+  let g = Array.length energy_bounds_ev - 1 in
+  if g <= 0
+  then
+    fail
+      (Manifest_error
+         { path = mpath; detail = "energy_bounds_ev must define at least 1 group" });
+  let l_max = json_int ~path:mpath "legendre_order_max" (field "legendre_order_max") in
+  if l_max < 0
+  then
+    fail
+      (Manifest_error { path = mpath; detail = "legendre_order_max must be non-negative" });
+  let region_ids = strings "region_ids" in
+  if Array.length region_ids = 0
+  then fail (Manifest_error { path = mpath; detail = "region_ids must be non-empty" });
+  Array.iter
+    (fun reg -> if not (is_safe_region_id reg) then fail (Unsafe_region_id reg))
+    region_ids;
+  let delayed_lambda_s_inv =
+    Array.of_list (List.map Units.s_inv (floats "delayed_lambda_s_inv"))
+  in
+  (match json with
+   | `Assoc kv when List.mem_assoc "num_groups" kv ->
+     let ng = json_int ~path:mpath "num_groups" (field "num_groups") in
+     if ng <> g
+     then
+       fail
+         (Manifest_error
+            { path = mpath
+            ; detail =
+                Printf.sprintf "num_groups (%d) != len(energy_bounds_ev)-1 (%d)" ng g
+            })
+   | _ -> ());
+  (match json with
+   | `Assoc kv when List.mem_assoc "delayed_group_count" kv ->
+     let idel =
+       json_int ~path:mpath "delayed_group_count" (field "delayed_group_count")
+     in
+     if idel <> Array.length delayed_lambda_s_inv
+     then
+       fail
+         (Manifest_error
+            { path = mpath
+            ; detail =
+                Printf.sprintf
+                  "delayed_group_count (%d) != len(delayed_lambda_s_inv) (%d)"
+                  idel
+                  (Array.length delayed_lambda_s_inv)
+            })
+   | _ -> ());
   let meta =
     { library_id = str "library_id"
     ; sha256_provenance = str "sha256_provenance"
@@ -223,10 +285,8 @@ let read_exn dir =
     ; openmc_version = str "openmc_version"
     ; hdf5_version = str "hdf5_version"
     ; energy_bounds_ev
-    ; delayed_lambda_s_inv =
-        Array.of_list (List.map Units.s_inv (floats "delayed_lambda_s_inv"))
-    ; legendre_order_max =
-        json_int ~path:mpath "legendre_order_max" (field "legendre_order_max")
+    ; delayed_lambda_s_inv
+    ; legendre_order_max = l_max
     ; allow_upscatter =
         (match field "allow_upscatter" with
          | `Bool b -> b
@@ -235,19 +295,20 @@ let read_exn dir =
     ; temperature_grid_k =
         Array.of_list (List.map Units.kelvin (floats "temperature_grid_k"))
     ; sigma0_grid_b = Array.of_list (List.map Units.barn (floats "sigma0_grid_b"))
-    ; region_ids = strings "region_ids"
+    ; region_ids
     ; rx_names = strings "rx_names"
     ; rx_ss_names = strings "rx_ss_names"
     }
   in
   let d =
-    { g = Array.length energy_bounds_ev - 1
+    { g
     ; n_reg = Array.length meta.region_ids
     ; n_rx = Array.length meta.rx_names
     ; n_rx_ss = Array.length meta.rx_ss_names
     ; n_t = Array.length meta.temperature_grid_k
     ; n_s0 = Array.length meta.sigma0_grid_b
     ; i_del = Array.length meta.delayed_lambda_s_inv
+    ; l_max
     }
   in
   let zais = List.map nuclide_id_of_int (int_list "nuclide_zais") in
@@ -258,96 +319,118 @@ let read_exn dir =
     | _ -> []
   in
   let h5 = Filename.concat dir "bundle.h5" in
-  Hdf5.with_readonly_file h5 (fun fid ->
-    let alpha_h = f64_any fid "/metadata/decay_heat_ans51/alpha_h" in
-    let nuclides =
-      Array.of_list
-        (List.map
-           (fun zai ->
-             read_nuclide fid d ~prefix:("/nuclides/" ^ Nuclide_id.to_hdf5_group zai) zai)
-           zais)
+  if verify_sha256
+  then (
+    let expected = str "bundle_sha256" in
+    let actual =
+      try sha256_file_streaming h5 with
+      | Sys_error msg -> fail (Hdf5_error msg)
     in
-    let region_nuclides =
-      Array.to_list meta.region_ids
-      |> List.filter_map (fun reg ->
-        let base = "/region_nuclides/" ^ reg in
-        if not (Hdf5.exists fid base)
-        then None
-        else (
-          let nucs =
-            List.filter_map
-              (fun zai ->
-                let prefix = base ^ "/" ^ Nuclide_id.to_hdf5_group zai in
-                if Hdf5.exists fid (prefix ^ "/sigma_inf")
-                then Some (read_nuclide fid d ~prefix zai)
-                else None)
-              zais
-          in
-          Some (reg, Array.of_list nucs)))
-      |> Array.of_list
-    in
-    (* Optional per-region tables, in region order, for the regions that have one. *)
-    let per_region path_of ~len =
-      Array.to_list meta.region_ids
-      |> List.filter_map (fun reg ->
-        let path = path_of reg in
-        if Hdf5.exists fid path
-        then
-          Some
-            ( reg
-            , match len with
-              | Some n -> f64 fid path ~len:n
-              | None -> f64_any fid path )
-        else None)
-      |> Array.of_list
-    in
-    { meta
-    ; inv_velocity_s_per_cm =
-        f64 fid "/metadata/inv_velocity_s_per_cm" ~len:(d.n_reg * d.g)
-    ; escape_xs =
-        { bell_factor = scalar_f fid "/metadata/escape_xs/bell_factor"
-        ; mean_chord_cm = f64 fid "/metadata/escape_xs/mean_chord_cm" ~len:d.n_reg
-        ; dancoff = f64 fid "/metadata/escape_xs/dancoff" ~len:(d.n_reg * d.g)
-        ; sigma_e_cm_inv =
-            f64 fid "/metadata/escape_xs/sigma_e_cm_inv" ~len:(d.n_reg * d.g)
-        }
-    ; decay_heat =
-        { alpha_h
-        ; lambda_h_s_inv =
-            f64
-              fid
-              "/metadata/decay_heat_ans51/lambda_h_s_inv"
-              ~len:(Array.length alpha_h)
-        }
-    ; sph_factors =
-        per_region (Printf.sprintf "/macro_tables/%s/sph_factors") ~len:(Some d.g)
-    ; pin_form_factors =
-        per_region (Printf.sprintf "/pin_recon/%s/form_factors") ~len:None
-    ; nuclides
-    ; region_nuclides
-    ; covariances =
+    if not (String.equal expected actual)
+    then fail (Checksum_mismatch { expected; got = actual }));
+  let bundle =
+    Hdf5.with_readonly_file h5 (fun fid ->
+      let alpha_h = f64_any fid "/metadata/decay_heat_ans51/alpha_h" in
+      let nuclides =
         Array.of_list
           (List.map
              (fun zai ->
-               let prefix = "/uq/covariances/" ^ Nuclide_id.to_hdf5_group zai in
-               let reactions = ints_any fid (prefix ^ "/reactions") in
-               let n = Array.length reactions * d.g in
-               { zai
-               ; reactions
-               ; n_groups = d.g
-               ; rel_cov = f64 fid (prefix ^ "/rel_cov") ~len:(n * n)
-               ; factor = f64 fid (prefix ^ "/factor") ~len:(n * n)
-               ; clip_frobenius_rel = scalar_f fid (prefix ^ "/clip_frobenius_rel")
-               })
-             cov_zais)
-    })
+               read_nuclide
+                 fid
+                 d
+                 ~prefix:("/nuclides/" ^ Nuclide_id.to_hdf5_group zai)
+                 zai)
+             zais)
+      in
+      let region_nuclides =
+        Array.to_list meta.region_ids
+        |> List.filter_map (fun reg ->
+          let base = "/region_nuclides/" ^ reg in
+          if not (Hdf5.exists fid base)
+          then None
+          else (
+            let nucs =
+              List.filter_map
+                (fun zai ->
+                  let prefix = base ^ "/" ^ Nuclide_id.to_hdf5_group zai in
+                  if Hdf5.exists fid (prefix ^ "/sigma_inf")
+                  then Some (read_nuclide fid d ~prefix zai)
+                  else None)
+                zais
+            in
+            Some (reg, Array.of_list nucs)))
+        |> Array.of_list
+      in
+      (* Optional per-region tables, in region order, for the regions that have one. *)
+      let per_region path_of ~len =
+        Array.to_list meta.region_ids
+        |> List.filter_map (fun reg ->
+          let path = path_of reg in
+          if Hdf5.exists fid path
+          then
+            Some
+              ( reg
+              , match len with
+                | Some n -> f64 fid path ~len:n
+                | None -> f64_any fid path )
+          else None)
+        |> Array.of_list
+      in
+      { meta
+      ; inv_velocity_s_per_cm =
+          f64 fid "/metadata/inv_velocity_s_per_cm" ~len:(d.n_reg * d.g)
+      ; escape_xs =
+          { bell_factor = scalar_f fid "/metadata/escape_xs/bell_factor"
+          ; mean_chord_cm = f64 fid "/metadata/escape_xs/mean_chord_cm" ~len:d.n_reg
+          ; dancoff = f64 fid "/metadata/escape_xs/dancoff" ~len:(d.n_reg * d.g)
+          ; sigma_e_cm_inv =
+              f64 fid "/metadata/escape_xs/sigma_e_cm_inv" ~len:(d.n_reg * d.g)
+          }
+      ; decay_heat =
+          { alpha_h
+          ; lambda_h_s_inv =
+              f64
+                fid
+                "/metadata/decay_heat_ans51/lambda_h_s_inv"
+                ~len:(Array.length alpha_h)
+          }
+      ; sph_factors =
+          per_region (Printf.sprintf "/macro_tables/%s/sph_factors") ~len:(Some d.g)
+      ; pin_form_factors =
+          per_region (Printf.sprintf "/pin_recon/%s/form_factors") ~len:None
+      ; nuclides
+      ; region_nuclides
+      ; covariances =
+          Array.of_list
+            (List.map
+               (fun zai ->
+                 let prefix = "/uq/covariances/" ^ Nuclide_id.to_hdf5_group zai in
+                 let reactions = ints_any fid (prefix ^ "/reactions") in
+                 let n = Array.length reactions * d.g in
+                 { zai
+                 ; reactions
+                 ; n_groups = d.g
+                 ; rel_cov = f64 fid (prefix ^ "/rel_cov") ~len:(n * n)
+                 ; factor = f64 fid (prefix ^ "/factor") ~len:(n * n)
+                 ; clip_frobenius_rel = scalar_f fid (prefix ^ "/clip_frobenius_rel")
+                 })
+               cov_zais)
+      })
+  in
+  if validate
+  then (
+    match Validate.validate_bundle bundle with
+    | Ok () -> bundle
+    | Error e -> fail (Validation e))
+  else bundle
 ;;
 
 (* - functions section - *)
 
-let read_bundle dir =
-  match read_exn dir with
+let read_bundle ?(validate = true) ?(verify_sha256 = true) dir =
+  match read_exn ~validate ~verify_sha256 dir with
   | b -> Ok b
   | exception Read_failed e -> Error e
   | exception Failure msg -> Error (Hdf5_error msg)
+  | exception Invalid_argument msg -> Error (Hdf5_error msg)
 ;;

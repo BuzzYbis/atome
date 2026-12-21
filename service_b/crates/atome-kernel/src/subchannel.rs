@@ -14,7 +14,10 @@
 use creusot_std::prelude::*;
 
 #[cfg(not(creusot))]
-use crate::closures::ct_regime_bounds_f64;
+use crate::closures::{
+    ct_mix_cm_lam_f64, ct_mix_cm_turb_f64, ct_mix_cs_lam_f64, ct_mix_cs_turb_f64,
+    ct_mix_kappa_f64, ct_regime_bounds_f64,
+};
 #[cfg(not(creusot))]
 use crate::units::SolverErr;
 
@@ -54,7 +57,8 @@ pub fn subchannel_soa_len(n_sa: usize, n_sub: usize, n_axial: usize) -> Option<u
     Some(v) => sa@ < n_sa@ && sc@ < n_sub@ && iz@ < n_axial@
         && v@ == (sa@ * n_sub@ + sc@) * n_axial@ + iz@
         && v@ < n_sa@ * n_sub@ * n_axial@,
-    None => true,
+    None => sa@ >= n_sa@ || sc@ >= n_sub@ || iz@ >= n_axial@
+        || n_sa@ * n_sub@ * n_axial@ > usize::MAX@,
 })]
 #[must_use]
 pub fn subchannel_soa_offset(
@@ -121,7 +125,8 @@ pub fn pin_shell_soa_len(
     Some(v) => sa@ < n_sa@ && pin@ < n_pin@ && iz@ < n_axial@ && shell@ < n_shell@
         && v@ == ((sa@ * n_pin@ + pin@) * n_axial@ + iz@) * n_shell@ + shell@
         && v@ < n_sa@ * n_pin@ * n_axial@ * n_shell@,
-    None => true,
+    None => sa@ >= n_sa@ || pin@ >= n_pin@ || iz@ >= n_axial@ || shell@ >= n_shell@
+        || n_sa@ * n_pin@ * n_axial@ * n_shell@ > usize::MAX@,
 })]
 #[must_use]
 #[allow(
@@ -180,6 +185,20 @@ pub fn pin_shell_soa_decode(
     (sa, pin, iz, shell)
 }
 
+/// Logic predicate for one valid signed `i32` subchannel CSR row `row` (no self-loops, in-bounds).
+#[logic(open)]
+pub fn subchannel_row_ok(
+    row: Int,
+    n_sub: Int,
+    row_ptr: Seq<i32>,
+    col_idx: Seq<i32>,
+) -> bool {
+    pearlite! {
+        forall<k: Int> row_ptr[row]@ <= k && k < row_ptr[row + 1]@ ==>
+            0 <= col_idx[k]@ && col_idx[k]@ < n_sub && col_idx[k]@ != row
+    }
+}
+
 /// Logic predicate for valid signed `i32` subchannel-to-subchannel CSR adjacency without self-loops.
 #[logic(open)]
 pub fn subchannel_csr_valid(n_sub: Int, row_ptr: Seq<i32>, col_idx: Seq<i32>) -> bool {
@@ -190,8 +209,7 @@ pub fn subchannel_csr_valid(n_sub: Int, row_ptr: Seq<i32>, col_idx: Seq<i32>) ->
             && (forall<r: Int> 0 <= r && r < n_sub ==>
                 0 <= row_ptr[r]@ && row_ptr[r]@ <= row_ptr[r + 1]@)
             && (forall<r: Int> 0 <= r && r < n_sub ==>
-                forall<k: Int> row_ptr[r]@ <= k && k < row_ptr[r + 1]@ ==>
-                    0 <= col_idx[k]@ && col_idx[k]@ < n_sub && col_idx[k]@ != r)
+                subchannel_row_ok(r, n_sub, row_ptr, col_idx))
     }
 }
 
@@ -225,6 +243,40 @@ pub fn i32_ptr_mono(n_rows: Int, row_ptr: Seq<i32>, a: Int, b: Int) {
     if a < b {
         i32_ptr_mono(n_rows, row_ptr, a + 1, b);
     }
+}
+
+/// Validates one signed `i32` subchannel CSR row `row` (helper splitting `validate_subchannel_csr_i32`).
+#[requires(row@ < n_sub@ && n_sub@ <= i32::MAX@ && row@ + 1 < row_ptr@.len())]
+#[requires(0 <= row_ptr@[row@]@ && row_ptr@[row@]@ <= row_ptr@[row@ + 1]@)]
+#[requires(row_ptr@[row@ + 1]@ <= col_idx@.len())]
+#[ensures(result == subchannel_row_ok(row@, n_sub@, row_ptr@, col_idx@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_sign_loss,
+    reason = "Creusot Coma proof session requires direct i32-to-usize casts after explicit >= 0 check"
+)]
+fn validate_subchannel_row_i32(
+    row: usize,
+    n_sub: usize,
+    row_ptr: &[i32],
+    col_idx: &[i32],
+) -> bool {
+    let start = row_ptr[row] as usize;
+    let end = row_ptr[row + 1] as usize;
+    let mut k = start;
+    #[invariant(start@ <= k@ && k@ <= end@)]
+    #[invariant(forall<m: Int> start@ <= m && m < k@ ==>
+        0 <= col_idx@[m]@ && col_idx@[m]@ < n_sub@ && col_idx@[m]@ != row@)]
+    #[variant(end@ - k@)]
+    while k < end {
+        let c = col_idx[k];
+        if c < 0 || (c as usize) >= n_sub || (c as usize) == row {
+            return false;
+        }
+        k += 1;
+    }
+    true
 }
 
 /// Validates signed `i32` subchannel CSR arrays (monotonic pointers, in-bounds targets, no self-loops).
@@ -265,29 +317,259 @@ pub fn validate_subchannel_csr_i32(
     let mut row: usize = 0;
     #[invariant(row@ <= n_sub@)]
     #[invariant(forall<j: Int> 0 <= j && j < row@ ==>
-        forall<k: Int> row_ptr@[j]@ <= k && k < row_ptr@[j + 1]@ ==>
-            0 <= col_idx@[k]@ && col_idx@[k]@ < n_sub@ && col_idx@[k]@ != j)]
+        subchannel_row_ok(j, n_sub@, row_ptr@, col_idx@))]
+    #[variant(n_sub@ - row@)]
+    while row < n_sub {
+        let _ = snapshot! { i32_ptr_mono(n_sub@, row_ptr@, row@ + 1, n_sub@) };
+        if !validate_subchannel_row_i32(row, n_sub, row_ptr, col_idx) {
+            proof_assert! { !subchannel_csr_valid(n_sub@, row_ptr@, col_idx@) };
+            return false;
+        }
+        row += 1;
+    }
+    true
+}
+
+/// Logic predicate: row `r` of a signed `i32` subchannel CSR has strictly ascending unique columns.
+#[logic(open)]
+pub fn subchannel_row_strictly_sorted(
+    r: Int,
+    row_ptr: Seq<i32>,
+    col_idx: Seq<i32>,
+) -> bool {
+    pearlite! {
+        forall<a: Int, b: Int>
+            row_ptr[r]@ <= a && a < b && b < row_ptr[r + 1]@
+            ==> col_idx[a]@ < col_idx[b]@
+    }
+}
+
+/// Logic predicate: each row of a signed `i32` subchannel CSR has strictly ascending unique columns.
+#[logic(open)]
+pub fn subchannel_rows_strictly_sorted(
+    n_sub: Int,
+    row_ptr: Seq<i32>,
+    col_idx: Seq<i32>,
+) -> bool {
+    pearlite! {
+        forall<r: Int> 0 <= r && r < n_sub ==>
+            subchannel_row_strictly_sorted(r, row_ptr, col_idx)
+    }
+}
+
+/// Logic predicate: structural symmetry of signed `i32` subchannel cross-flow graph (`(r,c) <=> (c,r)`).
+#[logic(open)]
+pub fn subchannel_csr_symmetric(
+    n_sub: Int,
+    row_ptr: Seq<i32>,
+    col_idx: Seq<i32>,
+) -> bool {
+    pearlite! {
+        forall<r: Int, k: Int>
+            0 <= r && r < n_sub && row_ptr[r]@ <= k && k < row_ptr[r + 1]@ ==>
+            exists<k2: Int>
+                row_ptr[col_idx[k]@]@ <= k2
+                && k2 < row_ptr[col_idx[k]@ + 1]@
+                && col_idx[k2]@ == r
+    }
+}
+
+/// Binary-searches sorted signed `i32` CSR row `row` for `target` (`C29`).
+#[requires(row@ + 1 < row_ptr@.len())]
+#[requires(0 <= row_ptr@[row@]@ && row_ptr@[row@]@ <= row_ptr@[row@ + 1]@)]
+#[requires(row_ptr@[row@ + 1]@ <= col_idx@.len())]
+#[requires(forall<a: Int, b: Int> row_ptr@[row@]@ <= a && a < b && b < row_ptr@[row@ + 1]@ ==> col_idx@[a]@ < col_idx@[b]@)]
+#[ensures(match result {
+    Some(k) => row_ptr@[row@]@ <= k@ && k@ < row_ptr@[row@ + 1]@ && col_idx@[k@]@ == target@,
+    None => forall<k: Int> row_ptr@[row@]@ <= k && k < row_ptr@[row@ + 1]@ ==> col_idx@[k]@ != target@,
+})]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_sign_loss,
+    clippy::comparison_chain,
+    reason = "Creusot binary-search loop requires explicit comparisons and i32-to-usize casts"
+)]
+pub fn find_subchannel_entry_i32(
+    row_ptr: &[i32],
+    col_idx: &[i32],
+    row: usize,
+    target: i32,
+) -> Option<usize> {
+    let start = row_ptr[row] as usize;
+    let end = row_ptr[row + 1] as usize;
+    let mut lo = start;
+    let mut hi = end;
+    #[invariant(start@ <= lo@ && lo@ <= hi@ && hi@ <= end@)]
+    #[invariant(forall<k: Int> start@ <= k && k < lo@ ==> col_idx@[k]@ < target@)]
+    #[invariant(forall<k: Int> hi@ <= k && k < end@ ==> target@ < col_idx@[k]@)]
+    #[variant(hi@ - lo@)]
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = col_idx[mid];
+        if c == target {
+            return Some(mid);
+        } else if c < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// Validates a single signed `i32` row has strictly ascending columns (no duplicate neighbors).
+#[requires(row@ + 1 < row_ptr@.len())]
+#[requires(0 <= row_ptr@[row@]@ && row_ptr@[row@]@ <= row_ptr@[row@ + 1]@)]
+#[requires(row_ptr@[row@ + 1]@ <= col_idx@.len())]
+#[ensures(result == subchannel_row_strictly_sorted(row@, row_ptr@, col_idx@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_sign_loss,
+    reason = "Creusot requires direct i32-to-usize casts after >= 0 precondition"
+)]
+fn validate_subchannel_row_sorted_i32(
+    row: usize,
+    row_ptr: &[i32],
+    col_idx: &[i32],
+) -> bool {
+    let start = row_ptr[row] as usize;
+    let end = row_ptr[row + 1] as usize;
+    if end <= start {
+        return true;
+    }
+    let mut k = start;
+    #[invariant(start@ <= k@ && k@ < end@)]
+    #[invariant(forall<a: Int, b: Int> start@ <= a && a < b && b <= k@ ==> col_idx@[a]@ < col_idx@[b]@)]
+    #[variant(end@ - 1 - k@)]
+    while k < end - 1 {
+        if col_idx[k] >= col_idx[k + 1] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Validates that a valid signed `i32` subchannel CSR has strictly ascending unique neighbors
+/// in every row (`C29`).
+#[requires(n_sub@ <= i32::MAX@ && n_sub@ < usize::MAX@)]
+#[requires(subchannel_csr_valid(n_sub@, row_ptr@, col_idx@))]
+#[ensures(result == subchannel_rows_strictly_sorted(n_sub@, row_ptr@, col_idx@))]
+#[must_use]
+fn validate_subchannel_csr_sorted_i32(
+    n_sub: usize,
+    row_ptr: &[i32],
+    col_idx: &[i32],
+) -> bool {
+    let mut r: usize = 0;
+    #[invariant(r@ <= n_sub@)]
+    #[invariant(subchannel_rows_strictly_sorted(r@, row_ptr@, col_idx@))]
+    #[variant(n_sub@ - r@)]
+    while r < n_sub {
+        let _ = snapshot! { i32_ptr_mono(n_sub@, row_ptr@, r@ + 1, n_sub@) };
+        if !validate_subchannel_row_sorted_i32(r, row_ptr, col_idx) {
+            proof_assert! { !subchannel_rows_strictly_sorted(n_sub@, row_ptr@, col_idx@) };
+            return false;
+        }
+        r += 1;
+    }
+    true
+}
+
+/// Validates structural symmetry `(r, c) <=> (c, r)` on a sorted signed `i32` subchannel CSR (`C29`).
+#[requires(n_sub@ <= i32::MAX@ && n_sub@ < usize::MAX@)]
+#[requires(subchannel_csr_valid(n_sub@, row_ptr@, col_idx@))]
+#[requires(subchannel_rows_strictly_sorted(n_sub@, row_ptr@, col_idx@))]
+#[ensures(result == subchannel_csr_symmetric(n_sub@, row_ptr@, col_idx@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "Creusot verifies 0 <= r < n_sub <= i32::MAX before i32/usize conversions"
+)]
+fn validate_subchannel_csr_sym_only_i32(
+    n_sub: usize,
+    row_ptr: &[i32],
+    col_idx: &[i32],
+) -> bool {
+    let mut row: usize = 0;
+    #[invariant(row@ <= n_sub@)]
+    #[invariant(forall<r0: Int, k0: Int>
+        0 <= r0 && r0 < row@ && row_ptr@[r0]@ <= k0 && k0 < row_ptr@[r0 + 1]@ ==>
+        exists<k2: Int>
+            row_ptr@[col_idx@[k0]@]@ <= k2
+            && k2 < row_ptr@[col_idx@[k0]@ + 1]@
+            && col_idx@[k2]@ == r0)]
     #[variant(n_sub@ - row@)]
     while row < n_sub {
         let _ = snapshot! { i32_ptr_mono(n_sub@, row_ptr@, row@ + 1, n_sub@) };
         let start = row_ptr[row] as usize;
         let end = row_ptr[row + 1] as usize;
         let mut k = start;
-        #[invariant(start@ <= k@ && k@ <= end@)]
-        #[invariant(end@ <= col_idx@.len())]
-        #[invariant(forall<m: Int> start@ <= m && m < k@ ==>
-            0 <= col_idx@[m]@ && col_idx@[m]@ < n_sub@ && col_idx@[m]@ != row@)]
+        #[invariant(start@ <= k@ && k@ <= end@ && end@ <= col_idx@.len())]
+        #[invariant(forall<k0: Int> start@ <= k0 && k0 < k@ ==>
+            exists<k2: Int>
+                row_ptr@[col_idx@[k0]@]@ <= k2
+                && k2 < row_ptr@[col_idx@[k0]@ + 1]@
+                && col_idx@[k2]@ == row@)]
         #[variant(end@ - k@)]
         while k < end {
-            let c = col_idx[k];
-            if c < 0 || (c as usize) >= n_sub || (c as usize) == row {
-                return false;
+            proof_assert! { subchannel_row_ok(row@, n_sub@, row_ptr@, col_idx@) };
+            proof_assert! { 0 <= col_idx@[k@]@ && col_idx@[k@]@ < n_sub@ };
+            let col = col_idx[k] as usize;
+            let _ = snapshot! { i32_ptr_mono(n_sub@, row_ptr@, col@ + 1, n_sub@) };
+            proof_assert! { subchannel_row_strictly_sorted(col@, row_ptr@, col_idx@) };
+            match find_subchannel_entry_i32(row_ptr, col_idx, col, row as i32) {
+                None => {
+                    proof_assert! {
+                        0 <= row@ && row@ < n_sub@
+                            && row_ptr@[row@]@ <= k@ && k@ < row_ptr@[row@ + 1]@
+                            && col_idx@[k@]@ == col@
+                            && !(exists<k2: Int>
+                                row_ptr@[col_idx@[k@]@]@ <= k2
+                                && k2 < row_ptr@[col_idx@[k@]@ + 1]@
+                                && col_idx@[k2]@ == row@)
+                    };
+                    proof_assert! { !subchannel_csr_symmetric(n_sub@, row_ptr@, col_idx@) };
+                    return false;
+                }
+                Some(_k2) => {
+                    proof_assert! {
+                        row_ptr@[col_idx@[k@]@]@ <= _k2@
+                            && _k2@ < row_ptr@[col_idx@[k@]@ + 1]@
+                            && col_idx@[_k2@]@ == row@
+                    };
+                }
             }
             k += 1;
         }
         row += 1;
     }
     true
+}
+
+/// Validates that a signed `i32` subchannel CSR graph is valid (no self-loops), has strictly
+/// ascending unique neighbors per row, and is structurally symmetric (`(r, c) <=> (c, r)`) (`C29`).
+#[requires(n_sub@ <= i32::MAX@)]
+#[requires(n_sub@ < usize::MAX@)]
+#[ensures(result == (
+    subchannel_csr_valid(n_sub@, row_ptr@, col_idx@)
+        && subchannel_rows_strictly_sorted(n_sub@, row_ptr@, col_idx@)
+        && subchannel_csr_symmetric(n_sub@, row_ptr@, col_idx@)
+))]
+#[must_use]
+pub fn validate_subchannel_csr_symmetric_i32(
+    n_sub: usize,
+    row_ptr: &[i32],
+    col_idx: &[i32],
+) -> bool {
+    validate_subchannel_csr_i32(n_sub, row_ptr, col_idx)
+        && validate_subchannel_csr_sorted_i32(n_sub, row_ptr, col_idx)
+        && validate_subchannel_csr_sym_only_i32(n_sub, row_ptr, col_idx)
 }
 
 /// Validates signed `i32` pin-to-subchannel (or subchannel-to-pin) CSR mapping arrays.
@@ -433,13 +715,17 @@ pub fn ct_wire_mixing_f64(
     }
 
     let gap_ratio = p_over_d - 1.0;
-    let c_m = ((0.077 + (0.14 - 0.077) * psi) * gap_ratio.powf(-0.5)).clamp(0.02, 2.0);
+    let c_m = ((ct_mix_cm_lam_f64()
+        + (ct_mix_cm_turb_f64() - ct_mix_cm_lam_f64()) * psi)
+        * gap_ratio.powf(-0.5))
+    .clamp(0.02, 2.0);
     let eps_1_star = c_m * (ar1 / a1_bare).sqrt() * tan_theta;
 
-    let c_s = (0.055 + (0.75 - 0.055) * psi) * hw_over_d.powf(0.3);
+    let c_s = (ct_mix_cs_lam_f64() + (ct_mix_cs_turb_f64() - ct_mix_cs_lam_f64()) * psi)
+        * hw_over_d.powf(0.3);
     let c_1l = c_s * (ar1 / a2_bare).sqrt() * tan_theta;
 
-    let kappa_s = (0.66 * p_over_d * gap_ratio.powf(-0.3)).clamp(0.5, 2.5);
+    let kappa_s = (ct_mix_kappa_f64() * p_over_d * gap_ratio.powf(-0.3)).clamp(0.5, 2.5);
     if !eps_1_star.is_finite()
         || eps_1_star <= 0.0
         || !c_1l.is_finite()
@@ -514,7 +800,20 @@ mod tests {
         let rp = [0_i32, 1, 3, 4];
         let ci = [1_i32, 0, 2, 1];
         assert!(validate_subchannel_csr_i32(3, &rp, &ci));
+        assert!(validate_subchannel_csr_symmetric_i32(3, &rp, &ci));
         assert!(validate_pin_subchannel_map_i32(3, 3, &rp, &ci));
+
+        // Duplicate neighbor and asymmetric edge rejected by symmetric validator.
+        assert!(!validate_subchannel_csr_symmetric_i32(
+            3,
+            &[0, 2, 3, 4],
+            &[1, 1, 0, 1]
+        ));
+        assert!(!validate_subchannel_csr_symmetric_i32(
+            3,
+            &[0, 1, 2, 2],
+            &[1, 2]
+        ));
 
         // Self-loop rejected for subchannel graph, accepted for pin->sub map.
         let ci_self = [0_i32, 0, 2, 1];

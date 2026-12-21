@@ -5,27 +5,55 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TYPST_VERSION: "0.15.1"
+  TYPST_LINUX_X86_64_SHA256: "a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c"
+  CREUSOT_REV: "c2dea58cfa425ad22c7382872720216c6093ae61"
+  KANI_VERSION: "0.68.0"
+
 jobs:
   docs:
-    name: Docs (Typst PDFs)
+    name: Docs & Scripts (Typst PDFs, Lint, Shell Checks)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Typst 0.15.1
+      - name: Check shell syntax across scripts/ and dry-run prune whitelist
         shell: bash
         run: |
-          curl -fsSL https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz \
-            | tar -xJ --strip-components=1 -C /usr/local/bin typst-x86_64-unknown-linux-musl/typst
+          set -euo pipefail
+          for s in scripts/* scripts/lib/*.sh; do
+            [[ -f "$s" ]] && bash -n "$s"
+          done
+          ./scripts/prune_results.sh --dry-run
+
+      - name: Install Typst ${{ env.TYPST_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_tar="$(mktemp /tmp/typst.XXXXXX.tar.xz)"
+          trap 'rm -f "$tmp_tar"' EXIT
+          curl -fsSL "https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/typst-x86_64-unknown-linux-musl.tar.xz" -o "$tmp_tar"
+          echo "${TYPST_LINUX_X86_64_SHA256}  ${tmp_tar}" | sha256sum -c -
+          tar -xJ --strip-components=1 -C /usr/local/bin -f "$tmp_tar" typst-x86_64-unknown-linux-musl/typst
           typst --version
 
-      - name: Compile Typst specifications & simulation report into export/
+      - name: Lint and compile all 5 Typst monographs into export/
         shell: bash
         run: |
+          set -euo pipefail
+          make docs-lint
           mkdir -p export
-          typst compile docs/main_physics.typ export/main_physics.pdf
-          typst compile docs/main_numerics.typ export/main_numerics.pdf
-          typst compile docs/main_results.typ export/main_results.pdf
+          for f in main_physics main_numerics main_results main_benchmarks main_guide; do
+            typst compile "docs/${f}.typ" "export/${f}.pdf"
+          done
 
       - name: Upload compiled PDFs
         uses: actions/upload-artifact@v4
@@ -59,10 +87,13 @@ jobs:
           opam install -y --deps-only --with-test ./service_a
           opam install -y ocamlformat.0.29.0+ox
 
-      - name: Build, test, and check formatting (Service A)
+      - name: Build (dev fatal warnings + release), test, and check formatting (Service A)
         shell: bash
         run: |
+          set -euo pipefail
           cd service_a
+          # Dev build turns OCaml warnings into errors via dune default profile
+          opam exec -- dune build
           opam exec -- dune build --profile release
           opam exec -- dune runtest --profile release
           opam exec -- dune build @fmt
@@ -74,7 +105,7 @@ jobs:
           path: service_a/_build/default/bin/main.exe
 
   service-b:
-    name: Service B (Rust Workspace, Clippy & Formatting)
+    name: Service B (Rust Workspace, Portable/CUDA Gates, Style & Tests)
     needs: [service-a]
     runs-on: ubuntu-latest
     steps:
@@ -98,16 +129,36 @@ jobs:
           rustup show active-toolchain --verbose || true
           (cd service_b && rustc --version && cargo --version)
 
-      - name: Check formatting, Clippy lints & workspace tests (incl. cross-language)
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            service_b/target
+            service_b/crates/atome-cuda/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('service_b/rust-toolchain.toml', 'service_b/Cargo.lock', 'service_b/crates/atome-cuda/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Check formatting, structural style, Clippy, portable/CUDA gates & workspace tests
         shell: bash
         env:
           ATOME_SERVICE_A_BIN: ${{ github.workspace }}/service_a/_build/default/bin/main.exe
         run: |
+          set -euo pipefail
           chmod +x "$ATOME_SERVICE_A_BIN"
-          cd service_b
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --locked
+          ./scripts/check_rust_style.sh
+          (
+            cd service_b
+            cargo fmt --all -- --check
+            (cd crates/atome-cuda && cargo fmt -- --check)
+            cargo clippy --workspace --all-targets -- -D warnings
+            cargo test --workspace --locked
+          )
+          make portable-check
+          make cuda-check
 
   creusot-replay:
     name: Creusot Formal Proof Replay (atome-kernel)
@@ -121,33 +172,44 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y opam libzmq3-dev libgmp-dev m4 autoconf pkg-config git curl
 
-      # Mirrors Creusot's own CI at the pinned rev: creusot-install creates its own opam
-      # switch (OCaml 5.3.0 + pinned why3/why3find), so it needs an initialised opam root
-      # but no active switch; in-creusot-ci skips the GTK why3-ide package.
-      - name: Initialize opam for Why3 / Creusot prelude
-        shell: bash
-        run: |
-          opam init --bare --disable-sandboxing --no-setup -y
-          opam --cli=2.1 var --global in-creusot-ci=true
-
       - name: Set up Rust toolchain (service_b/rust-toolchain.toml)
         shell: bash
         run: |
           rustup show active-toolchain --verbose || true
           (cd service_b && rustc --version && cargo --version)
 
-      - name: Install Creusot, Why3, prelude & SMT provers at pinned rev
+      - name: Cache Creusot, Why3 opam switch & SMT provers at pinned rev
+        id: creusot-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.opam
+            ~/.cargo/bin/cargo-creusot
+            ~/.cargo/bin/creusot-rustc
+            ~/.config/creusot
+            ~/.local/share/creusot
+          key: creusot-${{ runner.os }}-${{ env.CREUSOT_REV }}-${{ hashFiles('service_b/rust-toolchain.toml') }}
+
+      # Mirrors Creusot's own CI at the pinned rev: creusot-install creates its own opam
+      # switch (OCaml 5.3.0 + pinned why3/why3find), so it needs an initialised opam root
+      # but no active switch; in-creusot-ci skips the GTK why3-ide package.
+      - name: Initialize opam & install Creusot, Why3, prelude & SMT provers at pinned rev
+        if: steps.creusot-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
+          set -euo pipefail
+          opam init --bare --disable-sandboxing --no-setup -y
+          opam --cli=2.1 var --global in-creusot-ci=true
           git clone https://github.com/creusot-rs/creusot /tmp/creusot-src
-          git -C /tmp/creusot-src checkout c2dea58cfa425ad22c7382872720216c6093ae61
+          git -C /tmp/creusot-src checkout "${CREUSOT_REV}"
           cd /tmp/creusot-src
           cargo run --bin creusot-install -- --provers-parallelism 2 why3 prelude cargo-creusot creusot-rustc provers why3-conf
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Replay atome-kernel Creusot proofs
         shell: bash
         run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
           cd service_b
           cargo creusot --replay -p atome-kernel
 
@@ -170,19 +232,21 @@ jobs:
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani
             ~/.kani
-          key: kani-${{ runner.os }}-v1
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('service_b/rust-toolchain.toml') }}
 
-      - name: Install and set up Kani verifier
+      - name: Install and set up pinned Kani verifier (${{ env.KANI_VERSION }})
         shell: bash
         run: |
-          if ! command -v cargo-kani >/dev/null 2>&1; then
-            cargo install --locked kani-verifier
+          set -euo pipefail
+          if ! command -v cargo-kani >/dev/null 2>&1 || ! cargo kani --version | grep -Fq "${KANI_VERSION}"; then
+            cargo install --locked --force --version "${KANI_VERSION}" kani-verifier
           fi
           cargo kani setup
 
       - name: Run Kani symbolic harnesses (atome-data & atome-kernel)
         shell: bash
         run: |
+          set -euo pipefail
           cd service_b
           cargo kani -p atome-data -j --output-format terse
           cargo kani -p atome-kernel -j --output-format terse

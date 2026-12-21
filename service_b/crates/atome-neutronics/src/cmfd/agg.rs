@@ -475,6 +475,8 @@ impl AggPlan {
             // Node tables are rebuilt from the already-collapsed fine-cell buffers every cycle,
             // so the coarse cache itself is direction-free.
             adjoint: fine.adjoint,
+            sig_t_flat: std::sync::OnceLock::new(),
+            d0_flat: std::sync::OnceLock::new(),
         };
         Ok(Self {
             agg,

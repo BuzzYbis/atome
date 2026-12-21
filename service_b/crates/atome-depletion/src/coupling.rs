@@ -22,8 +22,8 @@ use crate::bateman::{
     ZAI_XE135, fission_yield_energy_bracket,
 };
 use crate::cram::{
-    CramConfig, CramStepResult, canonicalize_bateman_csr, cram_expm_vec,
-    cram_expm_vec_with_ordering,
+    CramConfig, CramStepResult, canonicalize_bateman_csr, canonicalize_bateman_csr_cow,
+    cram_expm_vec, cram_expm_vec_with_ordering,
 };
 use crate::sparse_lu::SymbolicOrdering;
 use crate::{BARN_TO_CM2, BatemanBuilder, DepletionEngine};
@@ -109,6 +109,41 @@ pub fn combine_bateman_csr(
                 "combine_bateman_csr non-finite weight".to_string(),
             ));
         }
+    }
+
+    let t0 = terms[0].0;
+    let same_pattern = terms
+        .iter()
+        .all(|(m, _)| m.indptr == t0.indptr && m.indices == t0.indices);
+    if same_pattern {
+        let nnz = t0.values.len();
+        let mut values = vec![0.0_f64; nnz];
+        for &(mat, weight) in terms {
+            if weight == 0.0 {
+                continue;
+            }
+            for (dst, &v) in values.iter_mut().zip(&mat.values) {
+                *dst += weight * v;
+            }
+        }
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(DepletionError::InvalidInput(
+                "combine_bateman_csr overflowed to non-finite value".to_string(),
+            ));
+        }
+        if !validate_bateman_csr(n, &t0.indptr, &t0.indices) {
+            return Err(DepletionError::InvalidInput(
+                "combined Bateman matrix failed C9 CSR invariant".to_string(),
+            ));
+        }
+        let n_u32 = usize_to_u32(n)?;
+        return Ok(CsrMatrixF64 {
+            n_rows: n_u32,
+            n_cols: n_u32,
+            indptr: t0.indptr.clone(),
+            indices: t0.indices.clone(),
+            values,
+        });
     }
 
     let mut indptr = Vec::with_capacity(n + 1);
@@ -231,6 +266,30 @@ fn is_metzler_cf4_entrywise(
     let n = u32_to_usize(combined.n_rows);
     let w1_abs = w1.abs();
     let w2_abs = w2.abs();
+    let same_pat = combined.indptr == a1.indptr
+        && combined.indices == a1.indices
+        && combined.indptr == a2.indptr
+        && combined.indices == a2.indices;
+    if same_pat {
+        for r in 0..n {
+            let (start, end) = csr_row_range(&combined.indptr, r);
+            for k in start..end {
+                let c = u32_to_usize(combined.indices[k]);
+                let v = combined.values[k];
+                let local_scale =
+                    w1_abs * a1.values[k].abs() + w2_abs * a2.values[k].abs();
+                let eps = tol * local_scale;
+                if c == r {
+                    if v > eps {
+                        return false;
+                    }
+                } else if v < -eps {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     for r in 0..n {
         let (start, end) = csr_row_range(&combined.indptr, r);
         for k in start..end {
@@ -273,13 +332,15 @@ pub fn integrate_celi_cf4(
             "integrate_celi_cf4 dt_s={dt_s} must be finite and > 0.0"
         )));
     }
-    let a1 = canonicalize_bateman_csr(a_n)?;
-    let a2 = canonicalize_bateman_csr(a_pred)?;
+    let a1 = canonicalize_bateman_csr_cow(a_n)?;
+    let a2 = canonicalize_bateman_csr_cow(a_pred)?;
     // Evaluating linear `A(tau) = (1 - tau) * A_n + tau * A_pred` at Gauss-Legendre nodes
     // `c_{1,2} = 1/2 -/+ sqrt(3)/6` with CF4 weights `w_+/- = 1/4 +/- sqrt(3)/6` simplifies
     // identically to the convex pair `(5/12, 1/12)` and `(1/12, 5/12)` (Blanes & Moan 2006).
-    let b1 = combine_bateman_csr(&[(&a1, 5.0 / 12.0), (&a2, 1.0 / 12.0)])?;
-    let b2 = combine_bateman_csr(&[(&a1, 1.0 / 12.0), (&a2, 5.0 / 12.0)])?;
+    let b1 =
+        combine_bateman_csr(&[(a1.as_ref(), 5.0 / 12.0), (a2.as_ref(), 1.0 / 12.0)])?;
+    let b2 =
+        combine_bateman_csr(&[(a1.as_ref(), 1.0 / 12.0), (a2.as_ref(), 5.0 / 12.0)])?;
     let (n_mid, s1) =
         cram_expm_vec_with_ordering(&b1, dt_s, n_init, cram, cached_ordering)?;
     let (n_end, s2) =
@@ -333,17 +394,26 @@ where
     let w_plus = 0.25 + sqrt3_over_6;
     let w_minus = 0.25 - sqrt3_over_6;
 
-    let a1 = canonicalize_bateman_csr(&mat_at_tau(c1)?)?;
-    let a2 = canonicalize_bateman_csr(&mat_at_tau(c2)?)?;
+    let a1_raw = mat_at_tau(c1)?;
+    let a2_raw = mat_at_tau(c2)?;
+    let a1 = canonicalize_bateman_csr_cow(&a1_raw)?;
+    let a2 = canonicalize_bateman_csr_cow(&a2_raw)?;
 
     // Exponent matrices for CF4: N1 = exp(dt * (w_plus*A1 + w_minus*A2)) * N0,
     // N2 = exp(dt * (w_minus*A1 + w_plus*A2)) * N1.
-    let b1 = combine_bateman_csr(&[(&a1, w_plus), (&a2, w_minus)])?;
-    let b2 = combine_bateman_csr(&[(&a1, w_minus), (&a2, w_plus)])?;
+    let b1 = combine_bateman_csr(&[(a1.as_ref(), w_plus), (a2.as_ref(), w_minus)])?;
+    let b2 = combine_bateman_csr(&[(a1.as_ref(), w_minus), (a2.as_ref(), w_plus)])?;
 
     // Tolerance `1e-14` accommodates IEEE-754 cancellation relative to each entry's local scale.
-    if is_metzler_cf4_entrywise(&b1, &a1, w_plus, &a2, w_minus, 1.0e-14)
-        && is_metzler_cf4_entrywise(&b2, &a1, w_minus, &a2, w_plus, 1.0e-14)
+    if is_metzler_cf4_entrywise(&b1, a1.as_ref(), w_plus, a2.as_ref(), w_minus, 1.0e-14)
+        && is_metzler_cf4_entrywise(
+            &b2,
+            a1.as_ref(),
+            w_minus,
+            a2.as_ref(),
+            w_plus,
+            1.0e-14,
+        )
     {
         let (n_mid, s1) =
             cram_expm_vec_with_ordering(&b1, dt_s, n_init, cram, cached_ordering)?;
@@ -820,6 +890,67 @@ fn zone_poison_abs_contribution(
     (zone_poison_abs_density, zone_base_abs_density)
 }
 
+/// Estimates core equilibrium `Xe-135` + `Sm-149` absorption fraction `[pcm]` from pre-evaluated
+/// per-zone `ShieldedMicroXs` without re-running Bondarenko self-shielding.
+fn estimate_equilibrium_poison_from_micro_xs(
+    builder: &BundleBatemanBuilder<'_>,
+    zone_volumes_cm3: &[f64],
+    zone_densities: &[Vec<f64>],
+    zone_fluxes: &[Vec<f64>],
+    zone_micro_xs: &[atome_neutronics::ShieldedMicroXs],
+    window_s: f64,
+) -> Result<f64, DepletionError> {
+    let n_zones = builder.num_zones();
+    let zais = builder.chain_zais();
+    let idx_xe = zais.iter().position(|&z| z == ZAI_XE135);
+    let idx_sm = zais.iter().position(|&z| z == ZAI_SM149);
+    if idx_xe.is_none() && idx_sm.is_none() {
+        return Ok(0.0);
+    }
+    let m = builder.bundle().manifest();
+    let ng = m.num_groups;
+    let group_mid_ev: Vec<f64> = (0..ng)
+        .map(|g| (m.energy_bounds_ev[g] * m.energy_bounds_ev[g + 1]).sqrt())
+        .collect();
+    let nucs: Vec<&atome_data::NuclideData> = zais
+        .iter()
+        .map(|&z| {
+            builder.bundle().nuclide_by_zai(z).ok_or_else(|| {
+                DepletionError::InvalidInput(format!("chain ZAI {z} missing from bundle"))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let ctx = PoisonEstContext {
+        nucs: &nucs,
+        group_mid_ev: &group_mid_ev,
+        idx_xe,
+        idx_sm,
+        lam_xe: idx_xe.map_or(0.0, |i| nucs[i].decay_lambda_s_inv),
+        lam_sm: idx_sm.map_or(0.0, |i| nucs[i].decay_lambda_s_inv),
+        w_s: window_s.max(0.0),
+    };
+
+    let (mut poison_abs_eq, mut base_abs) = (0.0_f64, 0.0_f64);
+    for z in 0..n_zones {
+        let vol = zone_volumes_cm3[z];
+        let (zp, zb) = zone_poison_abs_contribution(
+            &zone_micro_xs[z],
+            &zone_densities[z],
+            &zone_fluxes[z],
+            &ctx,
+        );
+        poison_abs_eq += vol * zp;
+        base_abs += vol * zb;
+    }
+
+    let total_abs = base_abs + poison_abs_eq;
+    if total_abs <= 0.0 {
+        Ok(0.0)
+    } else {
+        Ok(1.0e5 * poison_abs_eq / total_abs)
+    }
+}
+
 /// Estimates the volume-weighted core equilibrium `Xe-135` + `Sm-149` neutronic absorption
 /// fraction (`1e5 * sum_z V_z * R_{a,poison}^{sat} / R_{a,tot}^{sat}` in `pcm`) over `window_s`.
 ///
@@ -858,61 +989,24 @@ pub fn estimate_equilibrium_poison_abs_fraction_pcm(
     }
 
     let zais = builder.chain_zais();
-    let idx_xe = zais.iter().position(|&z| z == ZAI_XE135);
-    let idx_sm = zais.iter().position(|&z| z == ZAI_SM149);
-    if idx_xe.is_none() && idx_sm.is_none() {
+    let has_poison = zais.iter().any(|&z| z == ZAI_XE135 || z == ZAI_SM149);
+    if !has_poison {
         return Ok(0.0);
     }
-    let m = builder.bundle().manifest();
-    let ng = m.num_groups;
-    let group_mid_ev: Vec<f64> = (0..ng)
-        .map(|g| (m.energy_bounds_ev[g] * m.energy_bounds_ev[g + 1]).sqrt())
-        .collect();
-    let nucs: Vec<&atome_data::NuclideData> = zais
-        .iter()
-        .map(|&z| {
-            builder.bundle().nuclide_by_zai(z).ok_or_else(|| {
-                DepletionError::InvalidInput(format!("chain ZAI {z} missing from bundle"))
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let ctx = PoisonEstContext {
-        nucs: &nucs,
-        group_mid_ev: &group_mid_ev,
-        idx_xe,
-        idx_sm,
-        lam_xe: idx_xe.map_or(0.0, |i| nucs[i].decay_lambda_s_inv),
-        lam_sm: idx_sm.map_or(0.0, |i| nucs[i].decay_lambda_s_inv),
-        w_s: window_s.max(0.0),
-    };
 
-    let (mut poison_abs_eq, mut base_abs) = (0.0_f64, 0.0_f64);
-    for z in 0..n_zones {
-        let vol = zone_volumes_cm3[z];
-        let temps = vec![zone_temps_k[z]; zais.len()];
-        let micro = builder.xs_provider().evaluate_cell_shielded_micro_xs(
-            builder.zone_region_idx(z),
-            zais,
-            &zone_densities[z],
-            &temps,
-            None,
-        )?;
-        let (zp, zb) = zone_poison_abs_contribution(
-            &micro,
-            &zone_densities[z],
-            &zone_fluxes[z],
-            &ctx,
-        );
-        poison_abs_eq += vol * zp;
-        base_abs += vol * zb;
-    }
+    let zone_micro_xs: Vec<atome_neutronics::ShieldedMicroXs> = (0..n_zones)
+        .into_par_iter()
+        .map(|z| builder.evaluate_zone_micro_xs(z, zone_temps_k[z], &zone_densities[z]))
+        .collect::<Result<Vec<_>, _>>()?;
 
-    let total_abs = base_abs + poison_abs_eq;
-    if total_abs <= 0.0 {
-        Ok(0.0)
-    } else {
-        Ok(1.0e5 * poison_abs_eq / total_abs)
-    }
+    estimate_equilibrium_poison_from_micro_xs(
+        builder,
+        zone_volumes_cm3,
+        zone_densities,
+        zone_fluxes,
+        &zone_micro_xs,
+        window_s,
+    )
 }
 
 /// Computes volume-weighted total flux `sum_z V_z * sum_g phi_{z,g}` (`[n*cm/s]`) as a fallback
@@ -981,6 +1075,12 @@ fn collect_step_results(
     next_densities
 }
 
+struct PoisonSubstepPlan {
+    poison_pcm: f64,
+    boc_micro_xs: Option<Vec<atome_neutronics::ShieldedMicroXs>>,
+    substep_dts: Vec<f64>,
+}
+
 impl<'a> BurnupStepper<'a> {
     /// Constructs a [`BurnupStepper`] over `zone_volumes_cm3` initialized at `t = 0.0 s`.
     ///
@@ -1043,6 +1143,77 @@ impl<'a> BurnupStepper<'a> {
         self.step_with_boc_eval(zone_temps_k, zone_densities, dt_s, None, solve_flux)
     }
 
+    /// Evaluates BOC poison worth (reusing shielded micro XS when computed) and builds
+    /// the macro-substep time schedule for `dt_s`.
+    fn plan_poison_substeps(
+        &mut self,
+        zone_temps_k: &[f64],
+        zone_densities: &[Vec<f64>],
+        dt_s: f64,
+        eval_0: &FluxEvaluation,
+    ) -> Result<PoisonSubstepPlan, DepletionError> {
+        let n_zones = self.builder.num_zones();
+        let mut boc_micro_xs: Option<Vec<atome_neutronics::ShieldedMicroXs>> = None;
+        let poison_pcm = if let Some(p) = eval_0.poison_worth_pcm {
+            if !p.is_finite() || p < 0.0 {
+                return Err(DepletionError::InvalidInput(format!(
+                    "FluxEvaluation poison_worth_pcm={p} must be finite and >= 0"
+                )));
+            }
+            p
+        } else {
+            let micro_all: Vec<atome_neutronics::ShieldedMicroXs> = (0..n_zones)
+                .into_par_iter()
+                .map(|z| {
+                    self.builder.evaluate_zone_micro_xs(
+                        z,
+                        zone_temps_k[z],
+                        &zone_densities[z],
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let pcm = estimate_equilibrium_poison_from_micro_xs(
+                self.builder,
+                &self.zone_volumes_cm3,
+                zone_densities,
+                &eval_0.zone_fluxes,
+                &micro_all,
+                self.config.poison_transient_window_s,
+            )?;
+            boc_micro_xs = Some(micro_all);
+            pcm
+        };
+
+        let mut substep_dts = Vec::new();
+        if poison_pcm > self.config.poison_substep_threshold_pcm
+            && self.poison_window_remaining_s > 0.0
+            && dt_s > self.config.poison_substep_max_dt_s
+        {
+            // Partition the overlap with the transient poison window into uniform fine substeps
+            // `<= poison_substep_max_dt_s`, then emit any non-negligible remainder as one step.
+            let dt_fine = dt_s.min(self.poison_window_remaining_s);
+            let n_fine = f64_to_usize_trunc(
+                (dt_fine / self.config.poison_substep_max_dt_s)
+                    .ceil()
+                    .max(1.0),
+            )?;
+            let fine_dt = dt_fine / usize_to_f64(n_fine);
+            substep_dts.extend(std::iter::repeat_n(fine_dt, n_fine));
+            let dt_rem = dt_s - dt_fine;
+            if dt_rem > 1.0e-9 * dt_s {
+                substep_dts.push(dt_rem);
+            }
+        } else {
+            substep_dts.push(dt_s);
+        }
+        self.poison_window_remaining_s = (self.poison_window_remaining_s - dt_s).max(0.0);
+        Ok(PoisonSubstepPlan {
+            poison_pcm,
+            boc_micro_xs,
+            substep_dts,
+        })
+    }
+
     /// Advances all burnup zones across `dt_s > 0`, optionally reusing a caller-provided BOC
     /// `FluxEvaluation` (`eval_boc`) to avoid a duplicate neutronics solve at the start of the step.
     ///
@@ -1090,42 +1261,18 @@ impl<'a> BurnupStepper<'a> {
         }
         self.prev_power_metric = Some(power_metric);
 
-        let poison_pcm = if let Some(p) = eval_0.poison_worth_pcm {
-            p
-        } else {
-            estimate_equilibrium_poison_abs_fraction_pcm(
-                self.builder,
-                &self.zone_volumes_cm3,
-                zone_temps_k,
-                zone_densities,
-                &eval_0.zone_fluxes,
-                self.config.poison_transient_window_s,
-            )?
-        };
-
-        let mut substep_dts = Vec::new();
-        if poison_pcm > self.config.poison_substep_threshold_pcm
-            && self.poison_window_remaining_s > 0.0
-            && dt_s > self.config.poison_substep_max_dt_s
-        {
-            // Partition the overlap with the transient poison window into uniform fine substeps
-            // `<= poison_substep_max_dt_s`, then emit any non-negligible remainder as one step.
-            let dt_fine = dt_s.min(self.poison_window_remaining_s);
-            let n_fine = f64_to_usize_trunc(
-                (dt_fine / self.config.poison_substep_max_dt_s)
-                    .ceil()
-                    .max(1.0),
-            )?;
-            let fine_dt = dt_fine / usize_to_f64(n_fine);
-            substep_dts.extend(std::iter::repeat_n(fine_dt, n_fine));
-            let dt_rem = dt_s - dt_fine;
-            if dt_rem > 1.0e-9 * dt_s {
-                substep_dts.push(dt_rem);
-            }
-        } else {
-            substep_dts.push(dt_s);
+        if eval_0.zone_fluxes.len() != n_zones {
+            return Err(DepletionError::InvalidInput(format!(
+                "FluxEvaluation zone_fluxes len {} != num_zones {n_zones}",
+                eval_0.zone_fluxes.len()
+            )));
         }
-        self.poison_window_remaining_s = (self.poison_window_remaining_s - dt_s).max(0.0);
+
+        let PoisonSubstepPlan {
+            poison_pcm,
+            mut boc_micro_xs,
+            substep_dts,
+        } = self.plan_poison_substeps(zone_temps_k, zone_densities, dt_s, &eval_0)?;
 
         let n_macro_sub = substep_dts.len();
         let t_start = self.t_s;
@@ -1146,6 +1293,7 @@ impl<'a> BurnupStepper<'a> {
                 zone_densities,
                 sub_dt,
                 eval_cur,
+                boc_micro_xs.take(),
                 solve_flux,
             )?;
             last_scheme = out.scheme_used;
@@ -1248,6 +1396,32 @@ impl<'a> BurnupStepper<'a> {
         }
     }
 
+    /// Assembles all zone Bateman matrices from pre-evaluated `zone_micro_xs` and lazily caches
+    /// `shared_ordering` from zone 0.
+    fn assemble_all_zones_from_micro_xs(
+        &mut self,
+        zone_micro_xs: &[atome_neutronics::ShieldedMicroXs],
+        zone_fluxes: &[Vec<f64>],
+    ) -> Result<Vec<CsrMatrixF64>, DepletionError> {
+        let n_zones = self.builder.num_zones();
+        let mats: Vec<CsrMatrixF64> = (0..n_zones)
+            .into_par_iter()
+            .map(|z| {
+                self.builder
+                    .assemble_matrix_from_micro_xs(&zone_micro_xs[z], &zone_fluxes[z])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if self.shared_ordering.is_none() && !mats.is_empty() {
+            let ord = SymbolicOrdering::compute_min_degree(
+                u32_to_usize(mats[0].n_rows),
+                &mats[0].indptr,
+                &mats[0].indices,
+            )?;
+            self.shared_ordering = Some(ord);
+        }
+        Ok(mats)
+    }
+
     /// Executes one coupled predictor–corrector macro burnup step across all zones in parallel.
     #[allow(
         clippy::too_many_lines,
@@ -1259,6 +1433,7 @@ impl<'a> BurnupStepper<'a> {
         zone_densities: &mut [Vec<f64>],
         dt_s: f64,
         eval_n: FluxEvaluation,
+        cached_micro_n: Option<Vec<atome_neutronics::ShieldedMicroXs>>,
         solve_flux: &mut F,
     ) -> Result<MacroStepOutcome, DepletionError>
     where
@@ -1266,8 +1441,16 @@ impl<'a> BurnupStepper<'a> {
     {
         let n_zones = self.builder.num_zones();
         let scheme = self.resolve_scheme();
-        let a_n =
-            self.assemble_all_zones(zone_temps_k, zone_densities, &eval_n.zone_fluxes)?;
+        let a_n = match cached_micro_n {
+            Some(micro_n) => {
+                self.assemble_all_zones_from_micro_xs(&micro_n, &eval_n.zone_fluxes)?
+            }
+            None => self.assemble_all_zones(
+                zone_temps_k,
+                zone_densities,
+                &eval_n.zone_fluxes,
+            )?,
+        };
         let (mut max_rel, mut warn_count, mut fallback_count) =
             (0.0_f64, 0_usize, 0_usize);
 

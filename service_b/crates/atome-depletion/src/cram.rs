@@ -23,6 +23,7 @@ use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::cram_ctrl::{cram_half_order, cram_substep_f64, cram_total_solves};
 use atome_kernel::csr::csr_row_range;
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 use crate::c64::C64;
 use crate::sparse_lu::{SparseComplexLu, SymbolicOrdering};
@@ -236,6 +237,23 @@ fn cram_constants(
     }
 }
 
+/// Borrowing canonicalizer avoiding a deep CSR clone when `csr` is already `C9`-canonical.
+pub(crate) fn canonicalize_bateman_csr_cow(
+    csr: &CsrMatrixF64,
+) -> Result<Cow<'_, CsrMatrixF64>, DepletionError> {
+    csr.validate("Bateman matrix")?;
+    let n = u32_to_usize(csr.n_rows);
+    if n >= u32_to_usize(u32::MAX) || u32_to_usize(csr.n_cols) != n {
+        return Err(DepletionError::InvalidInput(
+            "Bateman matrix must be square with n < u32::MAX".to_string(),
+        ));
+    }
+    if validate_bateman_csr(n, &csr.indptr, &csr.indices) {
+        return Ok(Cow::Borrowed(csr));
+    }
+    Ok(Cow::Owned(canonicalize_bateman_csr(csr)?))
+}
+
 /// Promotes any square `CsrMatrixF64` into canonical Bateman CSR (strictly ascending columns
 /// per row and explicit `(r, r)` diagonal slot in every row), validated by `C9` [`validate_bateman_csr`].
 ///
@@ -327,7 +345,7 @@ impl CramFactorizedStep {
         config: CramConfig,
         cached_ordering: Option<&SymbolicOrdering>,
     ) -> Result<(Self, SymbolicOrdering), DepletionError> {
-        let canonical = canonicalize_bateman_csr(a_csr)?;
+        let canonical = canonicalize_bateman_csr_cow(a_csr)?;
         let n = u32_to_usize(canonical.n_rows);
         let half = config.order.half_order();
         let total_solves = cram_total_solves(half, config.m_sub).ok_or_else(|| {
@@ -348,8 +366,18 @@ impl CramFactorizedStep {
         };
 
         let (alpha0, thetas, alphas) = cram_constants(config.order, config.form);
-        debug_assert_eq!(thetas.len(), half);
-        debug_assert_eq!(alphas.len(), half);
+        if !atome_kernel::cram_lu::cram_pole_count_matches_order(
+            config.order.order_u32(),
+            thetas.len(),
+        ) || alphas.len() != thetas.len()
+        {
+            return Err(DepletionError::InvalidInput(format!(
+                "CRAM pole/residue count ({}, {}) disagrees with order {}",
+                thetas.len(),
+                alphas.len(),
+                config.order.order_u32()
+            )));
+        }
 
         let mut poles_lu: Vec<SparseComplexLu> = Vec::with_capacity(half);
         // Pole 0 establishes the Gilbert-Peierls symbolic pattern; remaining poles share the same
@@ -535,7 +563,7 @@ pub fn deplete_zones_parallel(
     let ord_ref = if let Some(o) = shared_ordering {
         Some(o)
     } else {
-        let canonical0 = canonicalize_bateman_csr(&zone_matrices[0])?;
+        let canonical0 = canonicalize_bateman_csr_cow(&zone_matrices[0])?;
         ord_owned = SymbolicOrdering::compute_min_degree(
             u32_to_usize(canonical0.n_rows),
             &canonical0.indptr,

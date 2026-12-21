@@ -843,6 +843,90 @@ define_rat_const!(
     5
 );
 
+// --- 4. Cladding 316Ti, Ross-Stoute Gap & Wire-Wrap Mixing Closures (C40) ---
+
+define_rat_const!(
+    CLAD_316TI_K0_NUM,
+    CLAD_316TI_K0_DEN,
+    CLAD_316TI_K0_RAT,
+    clad_316ti_k0_real,
+    clad_316ti_k0_f64,
+    9_248,
+    1_000
+);
+define_rat_const!(
+    CLAD_316TI_K1_NUM,
+    CLAD_316TI_K1_DEN,
+    CLAD_316TI_K1_RAT,
+    clad_316ti_k1_real,
+    clad_316ti_k1_f64,
+    1_571,
+    100_000
+);
+define_rat_const!(
+    CLAD_316TI_CP0_NUM,
+    CLAD_316TI_CP0_DEN,
+    CLAD_316TI_CP0_RAT,
+    clad_316ti_cp0_real,
+    clad_316ti_cp0_f64,
+    459,
+    1
+);
+define_rat_const!(
+    CLAD_316TI_CP1_NUM,
+    CLAD_316TI_CP1_DEN,
+    CLAD_316TI_CP1_RAT,
+    clad_316ti_cp1_real,
+    clad_316ti_cp1_f64,
+    133,
+    1_000
+);
+define_rat_const!(
+    CT_MIX_CM_LAM_NUM,
+    CT_MIX_CM_LAM_DEN,
+    CT_MIX_CM_LAM_RAT,
+    ct_mix_cm_lam_real,
+    ct_mix_cm_lam_f64,
+    77,
+    1_000
+);
+define_rat_const!(
+    CT_MIX_CM_TURB_NUM,
+    CT_MIX_CM_TURB_DEN,
+    CT_MIX_CM_TURB_RAT,
+    ct_mix_cm_turb_real,
+    ct_mix_cm_turb_f64,
+    7,
+    50
+);
+define_rat_const!(
+    CT_MIX_CS_LAM_NUM,
+    CT_MIX_CS_LAM_DEN,
+    CT_MIX_CS_LAM_RAT,
+    ct_mix_cs_lam_real,
+    ct_mix_cs_lam_f64,
+    11,
+    200
+);
+define_rat_const!(
+    CT_MIX_CS_TURB_NUM,
+    CT_MIX_CS_TURB_DEN,
+    CT_MIX_CS_TURB_RAT,
+    ct_mix_cs_turb_real,
+    ct_mix_cs_turb_f64,
+    3,
+    4
+);
+define_rat_const!(
+    CT_MIX_KAPPA_NUM,
+    CT_MIX_KAPPA_DEN,
+    CT_MIX_KAPPA_RAT,
+    ct_mix_kappa_real,
+    ct_mix_kappa_f64,
+    33,
+    50
+);
+
 // - functions section                                                                - //
 
 // === Logic Real Specifications (Algebraic / Polynomial / Rational) ===
@@ -1028,6 +1112,101 @@ pub fn ushakov_pe_exp_real(r: Real) -> Real {
 #[logic(open)]
 pub fn lyon_nusselt_real(pe_pow: Real) -> Real {
     pearlite! { lyon_c0_real() + lyon_c1_real() * pe_pow }
+}
+
+/// Type 316Ti cladding thermal conductivity `k_clad(T) = 9.248 + 1.571e-2 * T` (`C40`).
+#[logic(open)]
+pub fn clad_316ti_k_real(t: Real) -> Real {
+    pearlite! { clad_316ti_k0_real() + clad_316ti_k1_real() * t }
+}
+
+/// Type 316Ti cladding specific heat `c_p(T) = 459.0 + 0.133 * T` (`C40`).
+#[logic(open)]
+pub fn clad_316ti_cp_real(t: Real) -> Real {
+    pearlite! { clad_316ti_cp0_real() + clad_316ti_cp1_real() * t }
+}
+
+/// Ross-Stoute harmonic-mean solid conductivity `2 * k_f * k_c / (k_f + k_c)` (`C40`).
+#[logic(open)]
+pub fn ross_stoute_harmonic_k_real(k_f: Real, k_c: Real) -> Real {
+    pearlite! { (Real::from_int(2) * k_f * k_c) / (k_f + k_c) }
+}
+
+/// Ross-Stoute radiation view-factor denominator `1/eps_f + (r_fo/r_ci) * (1/eps_c - 1)` (`C40`).
+#[logic(open)]
+pub fn ross_stoute_view_denom_real(
+    eps_f: Real,
+    eps_c: Real,
+    r_fo: Real,
+    r_ci: Real,
+) -> Real {
+    pearlite! {
+        Real::from_int(1) / eps_f
+            + (r_fo / r_ci) * (Real::from_int(1) / eps_c - Real::from_int(1))
+    }
+}
+
+/// Proves Type 316Ti cladding `k_clad(T) > 13 W/(m*K)`, `cp_clad(T) > 490 J/(kg*K)`, and strict
+/// monotonic increase across `[298.15, 2500] K` (`C40`).
+#[logic]
+#[requires(Real::from_int(5963) / Real::from_int(20) <= t1 && t1 < t2 && t2 <= Real::from_int(2500))]
+#[ensures(clad_316ti_k_real(t1) > Real::from_int(13))]
+#[ensures(clad_316ti_k_real(t1) < clad_316ti_k_real(t2))]
+#[ensures(clad_316ti_cp_real(t1) > Real::from_int(490))]
+#[ensures(clad_316ti_cp_real(t1) < clad_316ti_cp_real(t2))]
+pub fn clad_316ti_props_positive(t1: Real, t2: Real) {}
+
+/// Proves Ross-Stoute gap conductance algebraic positivity (`C40`): harmonic mean `k_m > 0`,
+/// radiative view denominator `>= 1`, factored radiation polynomial `(T_fo^2 + T_ci^2)(T_fo + T_ci) > 0`,
+/// and scaled total conductance `(h_f + h_s + h_r) * h_scale > 0`.
+#[logic]
+#[requires(t_fo > Real::from_int(0) && t_ci > Real::from_int(0))]
+#[requires(k_f > Real::from_int(0) && k_c > Real::from_int(0))]
+#[requires(Real::from_int(0) < eps_f && eps_f <= Real::from_int(1))]
+#[requires(Real::from_int(0) < eps_c && eps_c <= Real::from_int(1))]
+#[requires(Real::from_int(0) < r_fo && r_fo <= r_ci)]
+#[requires(h_f > Real::from_int(0) && h_s >= Real::from_int(0) && h_r > Real::from_int(0) && h_scale > Real::from_int(0))]
+#[ensures(ross_stoute_harmonic_k_real(k_f, k_c) > Real::from_int(0))]
+#[ensures(ross_stoute_view_denom_real(eps_f, eps_c, r_fo, r_ci) >= Real::from_int(1))]
+#[ensures((t_fo * t_fo + t_ci * t_ci) * (t_fo + t_ci) > Real::from_int(0))]
+#[ensures((h_f + h_s + h_r) * h_scale > Real::from_int(0))]
+pub fn ross_stoute_conductance_positive(
+    t_fo: Real,
+    t_ci: Real,
+    k_f: Real,
+    k_c: Real,
+    eps_f: Real,
+    eps_c: Real,
+    r_fo: Real,
+    r_ci: Real,
+    h_f: Real,
+    h_s: Real,
+    h_r: Real,
+    h_scale: Real,
+) {
+}
+
+/// Proves Cheng-Todreas wire-wrap mixing linear interpolants (`c_m`, `c_s`) stay strictly positive
+/// for intermittency `psi in [0, 1]` and positive geometry ratios (`C40`).
+#[logic]
+#[requires(Real::from_int(0) <= psi && psi <= Real::from_int(1))]
+#[requires(gap_pow > Real::from_int(0) && hw_pow > Real::from_int(0))]
+#[requires(tan_theta > Real::from_int(0) && area_fac > Real::from_int(0))]
+#[ensures({
+    let cm_base = ct_mix_cm_lam_real() + (ct_mix_cm_turb_real() - ct_mix_cm_lam_real()) * psi;
+    let cs_base = ct_mix_cs_lam_real() + (ct_mix_cs_turb_real() - ct_mix_cs_lam_real()) * psi;
+    cm_base >= ct_mix_cm_lam_real()
+        && cs_base >= ct_mix_cs_lam_real()
+        && cm_base * gap_pow * area_fac * tan_theta > Real::from_int(0)
+        && cs_base * hw_pow * area_fac * tan_theta > Real::from_int(0)
+})]
+pub fn ct_wire_mixing_positive(
+    psi: Real,
+    gap_pow: Real,
+    hw_pow: Real,
+    tan_theta: Real,
+    area_fac: Real,
+) {
 }
 
 // === Creusot Formal Proofs (Why3 -> Z3 / Alt-Ergo / CVC5) ===
@@ -1648,7 +1827,7 @@ pub fn puo2_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
 /// Evaluates Neumann-Kopp MOX specific heat `cp_MOX(T, y)` [J/(kg*K)] (`ATOME-SPEC-01` Eq. 5.7).
 ///
 /// # Errors
-/// Returns `SolverErr::InvalidInput` if `y_pu` is outside `[0, 0.30]` or temperature exceeds phase range.
+/// Returns `SolverErr::InvalidInput` if `y_pu` is outside `[0, 1]` or temperature exceeds phase range.
 #[cfg(not(creusot))]
 pub fn mox_cp_f64(t_k: f64, y_pu: f64) -> Result<f64, SolverErr> {
     if !y_pu.is_finite() || y_pu < 0.0 || y_pu > 1.0 {
@@ -1951,6 +2130,100 @@ pub fn lyon_martinelli_nusselt_f64(pe: f64) -> Result<f64, SolverErr> {
         ));
     }
     Ok(lyon_c0_f64() + lyon_c1_f64() * pe.powf(lyon_pe_exp_f64()))
+}
+
+/// Evaluates Type 316Ti stainless steel cladding conductivity `k_clad(T)` `[W/(m*K)]`
+/// (Kim, ANL-75-55, `C40`).
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] if `t_k` lies outside `[298.15, 2500] K`.
+#[cfg(not(creusot))]
+pub fn clad_316ti_k_f64(t_k: f64) -> Result<f64, SolverErr> {
+    if !t_k.is_finite() || !(298.15..=2500.0).contains(&t_k) {
+        return Err(SolverErr::InvalidInput(
+            "316Ti clad temperature outside [298.15, 2500] K".to_string(),
+        ));
+    }
+    Ok(clad_316ti_k0_f64() + clad_316ti_k1_f64() * t_k)
+}
+
+/// Evaluates Type 316Ti stainless steel cladding specific heat `cp_clad(T)` `[J/(kg*K)]`
+/// (Kim, ANL-75-55, `C40`).
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] if `t_k` lies outside `[298.15, 2500] K`.
+#[cfg(not(creusot))]
+pub fn clad_316ti_cp_f64(t_k: f64) -> Result<f64, SolverErr> {
+    if !t_k.is_finite() || !(298.15..=2500.0).contains(&t_k) {
+        return Err(SolverErr::InvalidInput(
+            "316Ti clad temperature outside [298.15, 2500] K".to_string(),
+        ));
+    }
+    Ok(clad_316ti_cp0_f64() + clad_316ti_cp1_f64() * t_k)
+}
+
+/// Evaluates Ross-Stoute harmonic-mean solid conductivity `2 * k_f * k_c / (k_f + k_c)` (`C40`).
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] if either conductivity is non-finite or `<= 0`.
+#[cfg(not(creusot))]
+pub fn ross_stoute_harmonic_k_f64(k_fuel: f64, k_clad: f64) -> Result<f64, SolverErr> {
+    if !k_fuel.is_finite() || k_fuel <= 0.0 || !k_clad.is_finite() || k_clad <= 0.0 {
+        return Err(SolverErr::InvalidInput(
+            "Ross-Stoute conductivities must be finite and > 0".to_string(),
+        ));
+    }
+    let km = 2.0 * k_fuel * k_clad / (k_fuel + k_clad);
+    if !km.is_finite() || km <= 0.0 {
+        return Err(SolverErr::NonConverged(
+            "Ross-Stoute harmonic conductivity overflowed".to_string(),
+        ));
+    }
+    Ok(km)
+}
+
+/// Evaluates Ross-Stoute cancellation-free radiative gap conductance `h_r` `[W/(m^2*K)]` (`C40`).
+///
+/// # Errors
+/// Returns [`SolverErr::InvalidInput`] on invalid temperatures, radii, or emissivities.
+#[cfg(not(creusot))]
+pub fn ross_stoute_radiation_f64(
+    t_fo_k: f64,
+    t_ci_k: f64,
+    r_fo_m: f64,
+    r_ci_m: f64,
+    eps_fuel: f64,
+    eps_clad: f64,
+) -> Result<f64, SolverErr> {
+    const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
+    if !t_fo_k.is_finite()
+        || t_fo_k <= 0.0
+        || !t_ci_k.is_finite()
+        || t_ci_k <= 0.0
+        || !r_fo_m.is_finite()
+        || r_fo_m <= 0.0
+        || !r_ci_m.is_finite()
+        || r_ci_m < r_fo_m
+        || !eps_fuel.is_finite()
+        || eps_fuel <= 0.0
+        || eps_fuel > 1.0
+        || !eps_clad.is_finite()
+        || eps_clad <= 0.0
+        || eps_clad > 1.0
+    {
+        return Err(SolverErr::InvalidInput(
+            "invalid Ross-Stoute radiative gap inputs".to_string(),
+        ));
+    }
+    let view_denom = 1.0 / eps_fuel + (r_fo_m / r_ci_m) * (1.0 / eps_clad - 1.0);
+    let h_r = STEFAN_BOLTZMANN * (t_fo_k * t_fo_k + t_ci_k * t_ci_k) * (t_fo_k + t_ci_k)
+        / view_denom;
+    if !h_r.is_finite() || h_r <= 0.0 {
+        return Err(SolverErr::NonConverged(
+            "Ross-Stoute radiative conductance non-finite or <= 0".to_string(),
+        ));
+    }
+    Ok(h_r)
 }
 
 // ------------------------------------------------------------------------------------ //

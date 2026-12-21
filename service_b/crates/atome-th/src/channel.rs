@@ -128,6 +128,44 @@ pub struct ChannelEnergySolution {
     pub h_out_ch: f64,
 }
 
+/// Reusable thread-local scratch for [`solve_channel_enthalpy_impl`] eliminating per-channel
+/// per-iteration heap allocations for TDMA work arrays and axial diffusion coefficients.
+#[derive(Default)]
+struct ChannelEnthalpyScratch {
+    q_net_w: Vec<f64>,
+    d_ax: Vec<f64>,
+    rhs: Vec<f64>,
+    a: Vec<f64>,
+    b: Vec<f64>,
+    c: Vec<f64>,
+    dh: Vec<f64>,
+    cp_ws: Vec<f64>,
+    dp_ws: Vec<f64>,
+}
+
+impl ChannelEnthalpyScratch {
+    /// Resizes scratch slices to `n_z` (reusing existing capacity across calls).
+    fn prepare(&mut self, n_z: usize) {
+        self.q_net_w.clear();
+        if self.q_net_w.capacity() < n_z {
+            self.q_net_w.reserve(n_z - self.q_net_w.len());
+        }
+        self.d_ax.resize(n_z.saturating_sub(1), 0.0);
+        self.rhs.resize(n_z, 0.0);
+        self.a.resize(n_z, 0.0);
+        self.b.resize(n_z, 0.0);
+        self.c.resize(n_z, 0.0);
+        self.dh.resize(n_z, 0.0);
+        self.cp_ws.resize(n_z, 0.0);
+        self.dp_ws.resize(n_z, 0.0);
+    }
+}
+
+thread_local! {
+    static CHANNEL_ENTH_SCRATCH: std::cell::RefCell<ChannelEnthalpyScratch> =
+        std::cell::RefCell::new(ChannelEnthalpyScratch::default());
+}
+
 /// Scratch buffers holding axial liquid-sodium properties evaluated from `h_cur` (`len = n_z`).
 struct ChannelThermoBuffers {
     temp: Vec<f64>,
@@ -712,92 +750,91 @@ fn solve_channel_enthalpy_impl(
     let forward = mdot_kg_s >= 0.0;
     let abs_mdot = mdot_kg_s.abs();
 
-    let mut q_net_w = Vec::with_capacity(n_z);
-    let scale_w = compute_enthalpy_scale_w(
-        hyd,
-        abs_mdot,
-        q_wall_w,
-        q_iwf_w,
-        transient_prev,
-        robin_wall,
-        &mut q_net_w,
-    );
-
     let mut h_cur = match transient_prev {
         Some((h_prev, _)) => h_prev.to_vec(),
         None => vec![h_plenum_in; n_z],
     };
     let mut st = ChannelThermoBuffers::new(n_z);
-    let mut d_ax = vec![0.0_f64; n_z.saturating_sub(1)];
-    let (mut rhs, mut a, mut b, mut c, mut dh, mut cp_ws, mut dp_ws) = (
-        vec![0.0_f64; n_z],
-        vec![0.0_f64; n_z],
-        vec![0.0_f64; n_z],
-        vec![0.0_f64; n_z],
-        vec![0.0_f64; n_z],
-        vec![0.0_f64; n_z],
-        vec![0.0_f64; n_z],
-    );
 
-    let mut converged = false;
-    for _iter in 0..48 {
-        eval_channel_thermo_state(eos, p_ref, &h_cur, &mut st)?;
-        let max_res = assemble_channel_enthalpy_system(
-            hyd,
-            &h_cur,
-            &st.temp,
-            &st.rho,
-            &st.k,
-            &st.cp,
-            &q_net_w,
-            h_plenum_in,
-            mdot_kg_s,
-            transient_prev,
-            robin_wall,
-            &mut d_ax,
-            &mut rhs,
-            &mut a,
-            &mut b,
-            &mut c,
-        );
+    let converged =
+        CHANNEL_ENTH_SCRATCH.with_borrow_mut(|ws| -> Result<bool, ThError> {
+            ws.prepare(n_z);
+            let scale_w = compute_enthalpy_scale_w(
+                hyd,
+                abs_mdot,
+                q_wall_w,
+                q_iwf_w,
+                transient_prev,
+                robin_wall,
+                &mut ws.q_net_w,
+            );
+            let (h_lo_b, h_hi_b) = SodiumFinkLeibowitz::enthalpy_bounds();
+            for _iter in 0..48 {
+                eval_channel_thermo_state(eos, p_ref, &h_cur, &mut st)?;
+                let max_res = assemble_channel_enthalpy_system(
+                    hyd,
+                    &h_cur,
+                    &st.temp,
+                    &st.rho,
+                    &st.k,
+                    &st.cp,
+                    &ws.q_net_w,
+                    h_plenum_in,
+                    mdot_kg_s,
+                    transient_prev,
+                    robin_wall,
+                    &mut ws.d_ax,
+                    &mut ws.rhs,
+                    &mut ws.a,
+                    &mut ws.b,
+                    &mut ws.c,
+                );
 
-        if max_res <= tol_rel * scale_w {
-            converged = true;
-            break;
-        }
-        if n_z == 1 {
-            if b[0].abs() <= 1.0e-30 {
-                return Err(ThError::NonConverged(
-                    "1-node sodium channel Jacobian singular".to_string(),
-                ));
+                if max_res <= tol_rel * scale_w {
+                    return Ok(true);
+                }
+                if n_z == 1 {
+                    if ws.b[0].abs() <= 1.0e-30 {
+                        return Err(ThError::NonConverged(
+                            "1-node sodium channel Jacobian singular".to_string(),
+                        ));
+                    }
+                    ws.dh[0] = ws.rhs[0] / ws.b[0];
+                } else {
+                    solve_tdma_f64(
+                        &ws.a,
+                        &ws.b,
+                        &ws.c,
+                        &ws.rhs,
+                        &mut ws.dh,
+                        &mut ws.cp_ws,
+                        &mut ws.dp_ws,
+                    )?;
+                }
+
+                // Damped step guard keeps iterates inside liquid sodium enthalpy domain [h(371 K), h(1644 K)].
+                let mut alpha = 1.0_f64;
+                for (&h_j, &dh_j) in h_cur.iter().zip(&ws.dh[..n_z]) {
+                    let h_cand = h_j + alpha * dh_j;
+                    if h_cand < h_lo_b.get() && dh_j < 0.0 {
+                        alpha = alpha.min(0.5 * (h_lo_b.get() - h_j) / dh_j);
+                    } else if h_cand > h_hi_b.get() && dh_j > 0.0 {
+                        alpha = alpha.min(0.5 * (h_hi_b.get() - h_j) / dh_j);
+                    }
+                }
+                let mut max_dh = 0.0_f64;
+                for (h_j, &dh_j) in h_cur.iter_mut().zip(&ws.dh[..n_z]) {
+                    let step_j = alpha * dh_j;
+                    *h_j += step_j;
+                    max_dh = max_dh.max(step_j.abs());
+                }
+                if max_dh <= tol_rel * 1.0e5 && max_res <= tol_rel * 10.0 * scale_w {
+                    eval_channel_thermo_state(eos, p_ref, &h_cur, &mut st)?;
+                    return Ok(true);
+                }
             }
-            dh[0] = rhs[0] / b[0];
-        } else {
-            solve_tdma_f64(&a, &b, &c, &rhs, &mut dh, &mut cp_ws, &mut dp_ws)?;
-        }
-
-        // Damped step guard keeps iterates inside liquid sodium enthalpy domain [h(371 K), h(1644 K)].
-        let (h_lo_b, h_hi_b) = SodiumFinkLeibowitz::enthalpy_bounds();
-        let mut alpha = 1.0_f64;
-        for j in 0..n_z {
-            let h_cand = h_cur[j] + alpha * dh[j];
-            if h_cand < h_lo_b.get() && dh[j] < 0.0 {
-                alpha = alpha.min(0.5 * (h_lo_b.get() - h_cur[j]) / dh[j]);
-            } else if h_cand > h_hi_b.get() && dh[j] > 0.0 {
-                alpha = alpha.min(0.5 * (h_hi_b.get() - h_cur[j]) / dh[j]);
-            }
-        }
-        let mut max_dh = 0.0_f64;
-        for j in 0..n_z {
-            h_cur[j] += alpha * dh[j];
-            max_dh = max_dh.max((alpha * dh[j]).abs());
-        }
-        if max_dh <= tol_rel * 1.0e5 && max_res <= tol_rel * 10.0 * scale_w {
-            eval_channel_thermo_state(eos, p_ref, &h_cur, &mut st)?;
-            converged = true;
-            break;
-        }
-    }
+            Ok(false)
+        })?;
 
     if !converged {
         return Err(ThError::NonConverged(

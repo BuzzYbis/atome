@@ -42,8 +42,47 @@ type fit_stats =
     monotonicity; local extrema get zero slope. *)
 val pchip_slopes : xs:float array -> ys:float array -> float array
 
+(** Zero-allocation variant writing Fritsch-Carlson slopes into preallocated [slopes]. *)
+val pchip_slopes_into : xs:float array -> ys:float array -> slopes:float array -> unit
+[@@zero_alloc]
+
+(** Zero-allocation clamped Hermite bracket and basis weights
+    [#(lo, hi, h00, h10_h, h01, h11_h)] for [x] on strictly ascending [xs], allowing
+    callers to reuse one binary search across all 5 self-shielded reactions. *)
+val pchip_bracket
+  :  xs:float array
+  -> float#
+  -> #(int * int * float# * float# * float# * float#)
+[@@zero_alloc]
+
+(** Zero-allocation PCHIP evaluation from a precomputed [pchip_bracket]. *)
+val eval_pchip_bracket_u
+  :  ys:float array
+  -> slopes:float array
+  -> lo:int
+  -> hi:int
+  -> h00:float#
+  -> h10_h:float#
+  -> h01:float#
+  -> h11_h:float#
+  -> float#
+[@@zero_alloc]
+
+(** Zero-allocation unboxed PCHIP evaluation at [x] (clamped to [[xs.(0), xs.(n-1)]]). *)
+val eval_pchip_u
+  :  xs:float array
+  -> ys:float array
+  -> slopes:float array
+  -> float#
+  -> float#
+[@@zero_alloc]
+
 (** Evaluates the Fritsch-Carlson PCHIP curve at [x] (clamped to [[xs.(0), xs.(n-1)]]). *)
 val eval_pchip : xs:float array -> ys:float array -> slopes:float array -> float -> float
+
+(** Zero-allocation unboxed [eval_table_ft]. *)
+val eval_table_ft_u : sig_t_inf:float# -> band array -> float# -> float#
+[@@zero_alloc]
 
 (** Evaluates the total Bondarenko factor [f_t(s0)] implied by probability table [bands]
     for infinite-dilute total cross section [sig_t_inf]. *)
@@ -60,6 +99,19 @@ val fit_probability_table
   -> s0_grid:float array
   -> ft_vals:float array
   -> band array * fit_stats
+
+(** Batched 5-reaction variant of [eval_mutual_shielding] returning all 5 factors
+    [#(ft, fc, ff, fel, fp1)] per state so callers compute [ln(s0)] and the grid bracket
+    once per state instead of 5 times. *)
+val eval_mutual_shielding_5
+  :  ?max_res:int
+  -> densities:float array
+  -> sig_t_inf:float array
+  -> ft_bond:float array
+  -> tables:band array array
+  -> eval_f5:(int -> float -> #(float# * float# * float# * float# * float#))
+  -> unit
+  -> eff_factors array
 
 (** Evaluates uncorrelated multi-nuclide mutual resonance shielding at one fine group.
     Selects up to [max_res] (default 4) resonant nuclides ranked by [N_k^2 * Var(sig_t)]

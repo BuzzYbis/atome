@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_wilks_two_sided_order_95_95": {
+        "prover": "alt-ergo",
+        "time": 0.013
+      }
+    }
+  }
+}

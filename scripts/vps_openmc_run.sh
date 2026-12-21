@@ -4,6 +4,7 @@
 # Launches independent PRNG seeds per state, verifies Shannon entropy drift, aggregates
 # pooled within-/between-seed uncertainties, and checkpoints tarballs per state.
 set -euo pipefail
+export LC_ALL=C
 
 usage() {
   cat <<'EOF'
@@ -31,6 +32,11 @@ EOF
 
 DEFAULT_STATES="cmp,c1d,nominal,cmp_void,cmp_ari,cmp_dop600,cmp_dop2500,cmp_het,cmp_het_ari"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=scripts/lib/openmc.sh
+source "${SCRIPT_DIR}/lib/openmc.sh"
+
 DECKS_DIR="${SCRIPT_DIR}/decks"
 OUT_DIR="${SCRIPT_DIR}/vps_results"
 WORK_DIR="${ATOME_OPENMC_ROOT:-${HOME}/.cache/atome_openmc}"
@@ -50,17 +56,17 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --install) INSTALL_DEPS=1; shift ;;
-    --decks-dir) DECKS_DIR="$2"; shift 2 ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
-    --work-dir) WORK_DIR="$2"; shift 2 ;;
-    --tuned-env) TUNED_ENV="$2"; shift 2 ;;
-    --profile) PROFILE="$2"; shift 2 ;;
-    --budget-hours) BUDGET_HOURS="$2"; shift 2 ;;
-    --states) STATES_CSV="$2"; shift 2 ;;
-    --workers) WORKERS_OPT="$2"; shift 2 ;;
-    --threads) THREADS_OPT="$2"; shift 2 ;;
-    --openmc-bin) OPENMC_BIN_OPT="$2"; shift 2 ;;
-    --cross-sections) XS_OPT="$2"; shift 2 ;;
+    --decks-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; DECKS_DIR="$2"; shift 2 ;;
+    --out-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
+    --work-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; WORK_DIR="$2"; shift 2 ;;
+    --tuned-env) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; TUNED_ENV="$2"; shift 2 ;;
+    --profile) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; PROFILE="$2"; shift 2 ;;
+    --budget-hours) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BUDGET_HOURS="$2"; shift 2 ;;
+    --states) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; STATES_CSV="$2"; shift 2 ;;
+    --workers) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; WORKERS_OPT="$2"; shift 2 ;;
+    --threads) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; THREADS_OPT="$2"; shift 2 ;;
+    --openmc-bin) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OPENMC_BIN_OPT="$2"; shift 2 ;;
+    --cross-sections) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; XS_OPT="$2"; shift 2 ;;
     --keep-all-summary-h5) KEEP_ALL_SUMMARY=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
@@ -78,10 +84,6 @@ if [[ -n "${BUDGET_HOURS}" ]]; then
   }
 fi
 
-OPENMC_SPEC="openmc=0.15.*=*nompi*"
-OPENMC_LIB_URL="https://anl.box.com/shared/static/4jwkvrr9pxlruuihcrgti75zde6g7bum.xz"
-OPENMC_LIB_BYTES=2706223740
-
 # Defaults before loading tuned env
 NCPU="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 NUMA_NODES="1"
@@ -98,19 +100,10 @@ AGG_INACTIVE_RATE_HET=6000
 C_HOM_PCM_SQRTH=63500
 C_HET_PCM_SQRTH=63500
 
-abs_path() {
-  local p="$1"
-  if [[ "$p" == /* ]]; then
-    printf '%s\n' "$p"
-  else
-    printf '%s/%s\n' "$PWD" "$p"
-  fi
-}
-
-DECKS_DIR="$(abs_path "${DECKS_DIR}")"
-OUT_DIR="$(abs_path "${OUT_DIR}")"
-WORK_DIR="$(abs_path "${WORK_DIR}")"
-TUNED_ENV="$(abs_path "${TUNED_ENV}")"
+DECKS_DIR="$(atome_abs_path "${DECKS_DIR}")"
+OUT_DIR="$(atome_abs_path "${OUT_DIR}")"
+WORK_DIR="$(atome_abs_path "${WORK_DIR}")"
+TUNED_ENV="$(atome_abs_path "${TUNED_ENV}")"
 
 if [[ -r "${TUNED_ENV}" ]]; then
   echo "[vps-run] loading tuned parameters from ${TUNED_ENV}"
@@ -120,6 +113,12 @@ fi
 
 WORKERS="${WORKERS_OPT:-${BEST_WORKERS}}"
 THREADS="${THREADS_OPT:-${BEST_THREADS}}"
+case "${WORKERS}" in
+  ''|*[!0-9]*|0) echo "error: --workers must be a positive integer (got '${WORKERS}')" >&2; exit 2 ;;
+esac
+case "${THREADS}" in
+  ''|*[!0-9]*|0) echo "error: --threads must be a positive integer (got '${THREADS}')" >&2; exit 2 ;;
+esac
 HAS_NUMACTL=0
 if [[ "${NUMA_NODES:-1}" -gt 1 ]] && command -v numactl >/dev/null 2>&1; then
   HAS_NUMACTL=1
@@ -131,6 +130,9 @@ cleanup_children() {
     echo "[vps-run] signal caught — stopping active OpenMC worker(s)..." >&2
     local pid
     for pid in "${ACTIVE_PIDS[@]}"; do
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -TERM -P "${pid}" 2>/dev/null || true
+      fi
       kill -TERM "${pid}" 2>/dev/null || true
     done
     for pid in "${ACTIVE_PIDS[@]}"; do
@@ -143,77 +145,12 @@ trap cleanup_children INT TERM
 
 # ---------- install / resolve helpers ----------
 
-detect_arch_mamba_url() {
-  local u
-  u="$(uname -m)"
-  case "${u}" in
-    x86_64|amd64) echo "https://micro.mamba.pm/api/micromamba/linux-64/latest" ;;
-    aarch64|arm64) echo "https://micro.mamba.pm/api/micromamba/linux-aarch64/latest" ;;
-    *) echo "error: unsupported arch '${u}'" >&2; return 1 ;;
-  esac
-}
-
 install_openmc_and_jeff33() {
-  local mamba_dir="${WORK_DIR}/micromamba"
-  local mamba="${mamba_dir}/bin/micromamba"
-  local env_dir="${WORK_DIR}/openmc_env"
-  local data_dir="${WORK_DIR}/downloads"
-  local archive="${data_dir}/jeff33_openmc_hdf5.tar.xz"
-  local lib_dir="${WORK_DIR}/openmc_jeff33"
-
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "[dry-run] install micromamba + ${OPENMC_SPEC} into ${env_dir}"
-    echo "[dry-run] download/verify/extract ANL JEFF-3.3 HDF5 (${OPENMC_LIB_BYTES} bytes) into ${lib_dir}"
-    return 0
-  fi
-
-  local missing="" tool
-  for tool in curl tar xz; do
-    command -v "${tool}" >/dev/null 2>&1 || missing="${missing} ${tool}"
-  done
-  if [[ -n "${missing}" ]]; then
-    echo "error: missing tools:${missing}" >&2
-    exit 1
-  fi
-
-  if ! "${env_dir}/bin/openmc" --version >/dev/null 2>&1; then
-    if [[ ! -x "${mamba}" ]]; then
-      local murl
-      murl="$(detect_arch_mamba_url)"
-      mkdir -p "${mamba_dir}"
-      curl -fsSL --retry 3 "${murl}" | tar -xj -C "${mamba_dir}" bin/micromamba
-    fi
-    if ! MAMBA_ROOT_PREFIX="${WORK_DIR}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "${OPENMC_SPEC}"; then
-      MAMBA_ROOT_PREFIX="${WORK_DIR}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "openmc=0.15.*"
-    fi
-  fi
-
-  local xs=""
-  if [[ -n "${XS_OPT}" && -f "${XS_OPT}" ]]; then
-    xs="${XS_OPT}"
-  else
-    xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml 2>/dev/null | head -n 1 || true)"
-  fi
-  if [[ -z "${xs}" ]]; then
-    mkdir -p "${data_dir}" "${lib_dir}"
-    if [[ ! -s "${archive}" ]]; then
-      echo "[vps-run] downloading ANL JEFF-3.3 HDF5 library (2.7 GB)..."
-      curl -fL --retry 3 -C - -o "${archive}.part" "${OPENMC_LIB_URL}"
-      local got
-      got="$(wc -c < "${archive}.part" | tr -d ' ')"
-      if [[ "${got}" != "${OPENMC_LIB_BYTES}" ]]; then
-        echo "error: ${archive}.part has ${got} bytes, expected ${OPENMC_LIB_BYTES}" >&2
-        exit 1
-      fi
-      mv "${archive}.part" "${archive}"
-    fi
-    tar -xJf "${archive}" -C "${lib_dir}"
-    xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml | head -n 1 || true)"
-    [[ -n "${xs}" ]] && rm -f "${archive}"
-  fi
-  [[ -n "${xs}" ]] || { echo "error: no cross_sections.xml under ${lib_dir}" >&2; exit 1; }
-  XS_OPT="${xs}"
-  OPENMC_BIN_OPT="${env_dir}/bin/openmc"
+  atome_install_openmc_and_jeff33 \
+    "${WORK_DIR}" "${WORK_DIR}/openmc_env" "${WORK_DIR}/downloads" \
+    "${WORK_DIR}/openmc_jeff33" "${DRY_RUN}" "${XS_OPT}" "vps-run"
+  OPENMC_BIN_OPT="${ATOME_INSTALLED_OPENMC_BIN}"
+  XS_OPT="${ATOME_INSTALLED_OPENMC_XS}"
 }
 
 resolve_openmc() {
@@ -246,68 +183,11 @@ resolve_openmc() {
 # ---------- XML / log helpers (strict POSIX awk) ----------
 
 patch_settings_xml() {
-  local src="$1" dst="$2" particles="$3" batches="$4" inactive="$5" seed="$6"
-  awk -v p="${particles}" -v b="${batches}" -v ina="${inactive}" -v s="${seed}" '
-    BEGIN { saw_seed = 0 }
-    {
-      if (index($0, "<particles>") > 0) {
-        printf "  <particles>%s</particles>\n", p
-      } else if (index($0, "<batches>") > 0) {
-        printf "  <batches>%s</batches>\n", b
-      } else if (index($0, "<inactive>") > 0) {
-        printf "  <inactive>%s</inactive>\n", ina
-      } else if (index($0, "<seed>") > 0) {
-        printf "  <seed>%s</seed>\n", s
-        saw_seed = 1
-      } else if (index($0, "</settings>") > 0) {
-        if (!saw_seed) printf "  <seed>%s</seed>\n", s
-        print $0
-      } else {
-        print $0
-      }
-    }
-  ' "${src}" > "${dst}"
+  atome_patch_settings_xml "$@"
 }
 
-# Prints: inactive_rate,active_rate,k_comb,k_std,elapsed_s,entropy_drift
 parse_openmc_log_full() {
-  local log="$1" inactive="$2"
-  awk -v ina="${inactive}" '
-    BEGIN { ir = 0; ar = 0; kc = 0; ks = 0; el = 0; nb = 0 }
-    $1 ~ /^[0-9]+\/[0-9]+$/ && NF >= 3 {
-      split($1, bp, "/")
-      bnum = bp[1] + 0
-      ent[bnum] = $3 + 0
-      if (bnum > nb) nb = bnum
-    }
-    /Calculation Rate \(inactive\)/ {
-      for (i = 1; i <= NF; i++) if ($i == "=") { ir = $(i + 1) + 0; break }
-    }
-    /Calculation Rate \(active\)/ {
-      for (i = 1; i <= NF; i++) if ($i == "=") { ar = $(i + 1) + 0; break }
-    }
-    /Total time elapsed/ {
-      for (i = 1; i <= NF; i++) if ($i == "=") { el = $(i + 1) + 0; break }
-    }
-    /Combined k-effective/ {
-      for (i = 1; i <= NF; i++) {
-        if ($i == "=") {
-          kc = $(i + 1) + 0
-          ks = $(i + 3) + 0
-          break
-        }
-      }
-    }
-    END {
-      s1 = 0; c1 = 0; s2 = 0; c2 = 0
-      lo1 = ina - 19; if (lo1 < 1) lo1 = 1
-      for (b = lo1; b <= ina; b++) if (b in ent) { s1 += ent[b]; c1++ }
-      lo2 = nb - 19; if (lo2 < ina + 1) lo2 = ina + 1
-      for (b = lo2; b <= nb; b++) if (b in ent) { s2 += ent[b]; c2++ }
-      drift = (c1 > 0 && c2 > 0) ? ((s2 / c2) - (s1 / c1)) : 0
-      printf "%.2f,%.2f,%.6f,%.6f,%.3f,%.5f\n", ir, ar, kc, ks, el, drift
-    }
-  ' "${log}"
+  atome_parse_openmc_log_full "$@"
 }
 
 sha256_file() {
@@ -354,6 +234,21 @@ base_plan_for_state() {
   esac
 }
 
+state_seed_id() {
+  case "$1" in
+    cmp)         echo 1 ;;
+    c1d)         echo 2 ;;
+    nominal)     echo 3 ;;
+    cmp_void)    echo 4 ;;
+    cmp_ari)     echo 5 ;;
+    cmp_dop600)  echo 6 ;;
+    cmp_dop2500) echo 7 ;;
+    cmp_het)     echo 8 ;;
+    cmp_het_ari) echo 9 ;;
+    *)           echo "$((10 + $2))" ;;
+  esac
+}
+
 # Compute scaled schedule for selected states when --budget-hours is set.
 # Uses two arrays: SCHED_R[], SCHED_P[], SCHED_INA[], SCHED_ACT[], SCHED_IDX[]
 build_schedule() {
@@ -380,7 +275,7 @@ build_schedule() {
       exit 1
     }
     mode="$(state_mode "${st}")"
-    idx=$((i + 1))
+    idx="$(state_seed_id "${st}" "$i")"
     spec="$(base_plan_for_state "${st}")"
     IFS=',' read -r r p ina act <<< "${spec}"
     if [[ "${mode}" == "hom" ]]; then
@@ -582,8 +477,10 @@ archive_state() {
   local arch_dir="${OUT_DIR}/archives"
   local tar_path="${arch_dir}/openmc_${st}.tar.gz"
   mkdir -p "${arch_dir}"
-  local list_file="${arch_dir}/.${st}.files"
+  local list_file
+  list_file="$(mktemp "${arch_dir}/.${st}.files.XXXXXX")"
   (
+    trap 'rm -f "${list_file}"' EXIT
     cd "${OUT_DIR}"
     {
       for f in "${st}/deck_meta.json" "${st}/core_lattice_index.csv" "${st}/state_summary.csv" \
@@ -592,10 +489,18 @@ archive_state() {
       done
       find "${st}" -maxdepth 2 \( -name 'statepoint.*.h5' -o -name 'openmc.log' -o -name 'seed_metrics.csv' -o -name 'settings.xml' \) | sort
     } > "${list_file}"
-    tar -czf "${tar_path}" -T "${list_file}"
-    rm -f "${list_file}"
+    COPYFILE_DISABLE=1 tar -czf "${tar_path}" -T "${list_file}"
   )
-  (cd "${arch_dir}" && for f in openmc_*.tar.gz; do sha256_file "${f}"; done > SHA256SUMS)
+  local base_tar="openmc_${st}.tar.gz"
+  local sum_file="${arch_dir}/SHA256SUMS"
+  local tmp_sum="${sum_file}.tmp"
+  if [[ -f "${sum_file}" ]]; then
+    grep -v "  ${base_tar}$" "${sum_file}" > "${tmp_sum}" || true
+  else
+    : > "${tmp_sum}"
+  fi
+  (cd "${arch_dir}" && sha256_file "${base_tar}") >> "${tmp_sum}"
+  mv "${tmp_sum}" "${sum_file}"
   echo "[vps-run] archived ${tar_path}"
 }
 
@@ -623,10 +528,10 @@ run_seed() {
   patch_settings_xml "${deck_dir}/settings.xml" "${sdir}/settings.xml" \
     "${p}" "${batches}" "${ina}" "${seed}"
 
-  local numa_prefix=""
+  local numa_cmd=()
   if [[ "${HAS_NUMACTL}" -eq 1 ]]; then
     local node=$((slot_idx % NUMA_NODES))
-    numa_prefix="numactl --cpunodebind=${node} --membind=${node}"
+    numa_cmd=(numactl "--cpunodebind=${node}" "--membind=${node}")
   fi
   echo "[start] ${st}/${sname} (seed=${seed}, p=${p}, ${ina}+${act}=${batches}, threads=${THREADS})"
   (
@@ -635,8 +540,8 @@ run_seed() {
     export OMP_NUM_THREADS="${THREADS}"
     export OMP_PROC_BIND=close
     export OMP_PLACES=cores
-    if [[ -n "${numa_prefix}" ]]; then
-      ${numa_prefix} "${OPENMC_BIN}" --threads "${THREADS}" > openmc.log 2>&1
+    if [[ ${#numa_cmd[@]} -gt 0 ]]; then
+      "${numa_cmd[@]}" "${OPENMC_BIN}" --threads "${THREADS}" > openmc.log 2>&1
     else
       "${OPENMC_BIN}" --threads "${THREADS}" > openmc.log 2>&1
     fi
@@ -667,7 +572,7 @@ wait_for_slot() {
         wait "${pid}" || POOL_FAIL=1
       fi
     done
-    ACTIVE_PIDS=("${new_pids[@]}")
+    ACTIVE_PIDS=(${new_pids[@]+"${new_pids[@]}"})
     [[ ${#ACTIVE_PIDS[@]} -ge "${max_w}" ]] && sleep 2
   done
 }
@@ -721,7 +626,7 @@ for ((i = 0; i < ${#SCHED_STATE[@]}; i++)); do
     ACTIVE_PIDS+=("$!")
     slot=$((slot + 1))
   done
-  for pid in "${ACTIVE_PIDS[@]}"; do
+  for pid in ${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}; do
     wait "${pid}" || POOL_FAIL=1
   done
   ACTIVE_PIDS=()
@@ -734,11 +639,25 @@ for ((i = 0; i < ${#SCHED_STATE[@]}; i++)); do
 done
 
 # Final rollup archive
+rollup_files=("summary.csv" "STATUS.txt")
+for st in "${SCHED_STATE[@]}"; do
+  rollup_files+=("${st}/state_summary.csv" "${st}/deck_meta.json")
+done
 (
   cd "${OUT_DIR}"
-  tar -czf archives/openmc_vps_all.tar.gz summary.csv STATUS.txt $(for st in "${SCHED_STATE[@]}"; do echo "${st}/state_summary.csv"; echo "${st}/deck_meta.json"; done)
+  COPYFILE_DISABLE=1 tar -czf archives/openmc_vps_all.tar.gz "${rollup_files[@]}"
 )
-(cd "${OUT_DIR}/archives" && for f in openmc_*.tar.gz; do sha256_file "${f}"; done > SHA256SUMS)
+(
+  sum_file="${OUT_DIR}/archives/SHA256SUMS"
+  tmp_sum="${sum_file}.tmp"
+  if [[ -f "${sum_file}" ]]; then
+    grep -v "  openmc_vps_all\.tar\.gz$" "${sum_file}" > "${tmp_sum}" || true
+  else
+    : > "${tmp_sum}"
+  fi
+  (cd "${OUT_DIR}/archives" && sha256_file "openmc_vps_all.tar.gz") >> "${tmp_sum}"
+  mv "${tmp_sum}" "${sum_file}"
+)
 echo
 cat "${OUT_DIR}/STATUS.txt"
 echo "[vps-run] COMPLETE! Archives ready under ${OUT_DIR}/archives/"

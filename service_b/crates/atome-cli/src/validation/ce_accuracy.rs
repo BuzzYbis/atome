@@ -296,9 +296,7 @@ pub(super) fn solve_nem_mode(
                 for g in 0..ng {
                     let phi = op.scalar_flux_at(&sol.flux.0, g, c);
                     cell_g_phi0[c * ng + g] = phi;
-                    p += (xs.kappa_prompt_sig_f[c * ng + g]
-                        + xs.kappa_decay_sig_f[c * ng + g])
-                        * phi;
+                    p += (xs.kappa_prompt_sig_f(c, g) + xs.kappa_decay_sig_f(c, g)) * phi;
                 }
                 *slot += p * vols[c];
             }
@@ -369,9 +367,7 @@ fn solve_nem_mode_warm(
                 for g in 0..ng {
                     let phi = op.scalar_flux_at(&sol.flux.0, g, c);
                     cell_g_phi0[c * ng + g] = phi;
-                    p += (xs.kappa_prompt_sig_f[c * ng + g]
-                        + xs.kappa_decay_sig_f[c * ng + g])
-                        * phi;
+                    p += (xs.kappa_prompt_sig_f(c, g) + xs.kappa_decay_sig_f(c, g)) * phi;
                 }
                 *slot += p * vols[c];
             }
@@ -453,8 +449,7 @@ fn solve_sn_mode(
                     .ok_or_else(|| "accuracy-pass SN cell index overflow".to_string())?;
                 let mut p = 0.0_f64;
                 for g in 0..ng {
-                    p += (xs.kappa_prompt_sig_f[c * ng + g]
-                        + xs.kappa_decay_sig_f[c * ng + g])
+                    p += (xs.kappa_prompt_sig_f(c, g) + xs.kappa_decay_sig_f(c, g))
                         * sol.phi0[c * ng + g];
                 }
                 *slot += p * vols[c];
@@ -826,22 +821,39 @@ fn mox_sa_power_rms_pct(map: &CoreMap, sa_a: &[f64], sa_b: &[f64]) -> f64 {
     (sq / usize_to_f64(n)).sqrt()
 }
 
-/// Runs the full accuracy pass for one Superphénix preset: `OpenMC` condensation, `bundle`/`CE`
-/// solves, optional `S_N`/`FVM` diagnostics, power comparison, and telescoping attributions.
-#[allow(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "one preset: mesh, two cross-section sets, reference, decomposition and attributions"
-)]
-fn run_preset(
-    out_dir: &Path,
+// - structures section                                                               - //
+/// Mesh, cross sections, and `OpenMC` reference tallies prepared for one preset in [`run_preset`].
+struct PresetSetup {
+    map: CoreMap,
+    mesh: HexZMesh,
+    regs: Vec<usize>,
+    nz_segs: (usize, usize, usize, usize, usize),
+    xs_bundle: MacroXsField,
+    xs_ce: MacroXsField,
+    sp_sa: atome_io::OpenMcCoreStatepoint,
+    ce: BTreeMap<usize, RegionCeXs>,
+    sig_t1: Option<BTreeMap<usize, RegionSigT1>>,
+}
+
+/// Bundle and CE solver outputs produced for one preset in [`run_preset`].
+struct PresetSolveOut {
+    run_b: NemRun,
+    run_c: NemRun,
+    phi0_c: Vec<f64>,
+    nem_setup_attr: Option<NemMeshSetup>,
+    nem_warm_attr: Option<NemWarmState>,
+}
+
+// - functions section                                                                - //
+/// Builds the preset mesh, packs bundle cross sections, loads `OpenMC` reference tallies, and
+/// condenses the CE-substituted cross-section field.
+fn build_preset_setup(
     preset: SpxCorePreset,
     bundle: &NuclearDataBundle,
     lut: SpxRegionIndices,
     opts: &AccuracyPassOpts,
     sp: &Path,
-    rows: &mut Rows,
-) -> Result<PresetAccuracy, String> {
+) -> Result<PresetSetup, String> {
     check_deck_mode(sp)?;
     let map = load_spx_core_map_for_preset(Some(preset))?.map;
     let n_hex = map.assemblies.len();
@@ -878,7 +890,6 @@ fn run_preset(
         true,
     )?;
 
-    // Reference and CE-condensed cross sections.
     let sp_sa = load_openmc_core_statepoint(sp, 1)
         .map_err(|e| format!("load '{}': {e:?}", sp.display()))?;
     let load = |id: u32| -> Result<OpenMcTally, String> {
@@ -913,463 +924,467 @@ fn run_preset(
         None => xs_ce,
     };
 
-    let (run_b, run_c, phi0_c, nem_setup_attr, nem_warm_attr) = match opts.solver_kind {
-        AccuracySolverKind::Nem => {
-            let n_regions = bundle.manifest().region_ids.len();
-            if opts.subdivision == HexSubdivision::Tri(1)
-                && let Some(from_path) = &opts.mesh_sph_from
-            {
-                let (n_r, n_g, mu_rg) = load_mesh_sph_csv(from_path)?;
-                if n_r != n_regions || n_g != ng {
-                    return Err(format!(
-                        "mesh-sph shape mismatch: file has {n_r}x{n_g}, expected {n_regions}x{ng}"
-                    ));
-                }
-                let xs_bundle_sph =
-                    apply_region_sph_to_macro_xs(&xs_bundle, &regs, &mu_rg)
-                        .map_err(|e| format!("mesh-sph apply bundle: {e}"))?;
-                let xs_ce_sph = apply_region_sph_to_macro_xs(&xs_ce, &regs, &mu_rg)
-                    .map_err(|e| format!("mesh-sph apply ce: {e}"))?;
-                println!(
-                    "  [mesh-sph] loaded '{}' ({n_r} regions x {n_g} groups) for Tri(1)",
-                    from_path.display()
-                );
-                let nem_setup = NemMeshSetup::build(&mesh)
-                    .map_err(|e| format!("accuracy-pass nem setup: {e:?}"))?;
-                let (rb, _, warm_b) = solve_nem_mode_warm(
-                    &mesh,
-                    &xs_bundle_sph,
-                    TransportMode::TransportSp3,
-                    opts.tol,
-                    n_hex,
-                    Some(&nem_setup),
-                    None,
-                )?;
-                let (rc, pc, warm_c) = solve_nem_mode_warm(
-                    &mesh,
-                    &xs_ce_sph,
-                    TransportMode::TransportSp3,
-                    opts.tol,
-                    n_hex,
-                    Some(&nem_setup),
-                    Some(&warm_b),
-                )?;
-                drop(warm_c);
-                println!(
-                    "  [nem] {}: bundle {} updates ({:.1}s) | ce {} updates ({:.1}s, warm D_hat)",
-                    preset.as_str(),
-                    rb.updates,
-                    rb.secs,
-                    rc.updates,
-                    rc.secs,
-                );
-                let (setup_keep, warm_keep) = if opts.attribution {
-                    (Some(nem_setup), Some(warm_b))
-                } else {
-                    (None, None)
-                };
-                (rb, rc, pc, setup_keep, warm_keep)
-            } else {
-                let nem_setup = NemMeshSetup::build(&mesh)
-                    .map_err(|e| format!("accuracy-pass nem setup: {e:?}"))?;
-                let (rb, pb, warm_b) = solve_nem_mode_warm(
-                    &mesh,
-                    &xs_bundle,
-                    TransportMode::TransportSp3,
-                    opts.tol,
-                    n_hex,
-                    Some(&nem_setup),
-                    None,
-                )?;
-                let (rc, pc, warm_c) = solve_nem_mode_warm(
-                    &mesh,
-                    &xs_ce,
-                    TransportMode::TransportSp3,
-                    opts.tol,
-                    n_hex,
-                    Some(&nem_setup),
-                    Some(&warm_b),
-                )?;
-                drop(warm_c);
-                println!(
-                    "  [nem] {}: bundle {} updates ({:.1}s) | ce {} updates ({:.1}s, warm D_hat)",
-                    preset.as_str(),
-                    rb.updates,
-                    rb.secs,
-                    rc.updates,
-                    rc.secs,
-                );
-                if opts.subdivision != HexSubdivision::Tri(1)
-                    && (opts.mesh_sph || opts.mesh_sph_from.is_some())
-                {
-                    let (mesh_1, ax_1, _) = build_spx_hex_z_mesh(
-                        &map,
-                        HexSubdivision::Tri(1),
-                        nz_segs,
-                        ng,
-                        lut,
-                        (0.0, 0.0, 0.0),
-                    )?;
-                    let regs_1 =
-                        spx_regions_3d(&map, &mesh_1, &ax_1, lut, (0.0, 0.0, 0.0))?;
-                    let xs_1 = coarsen_macro_xs_tri_k_to_tri1(&mesh, &mesh_1, &xs_bundle)
-                        .map_err(|e| format!("mesh-sph coarsen: {e}"))?;
-                    if opts.mesh_sph {
-                        let nem_sph = TrigonalNemSolver::new(TrigonalNemConfig {
-                            mode: TransportMode::TransportSp3,
-                            tl_order: TransverseLeakageOrder::Quadratic,
-                            precond: PrecondKind::Ic0,
-                            d_hat_tol: opts.tol.d_hat_tol(),
-                            allow_upscatter: true,
-                            max_nodal_iters: ACC_MAX_NODAL_ITERS,
-                            ..Default::default()
-                        });
-                        let t_cal = Instant::now();
-                        let sph_cfg = MeshSphConfig {
-                            frozen_regions: vec![lut.steel_refl],
-                            ..MeshSphConfig::default()
-                        };
-                        let sph_res = calibrate_tri1_mesh_sph(
-                            &mesh,
-                            &xs_bundle,
-                            &regs,
-                            rb.keff,
-                            &pb,
-                            &mesh_1,
-                            &xs_1,
-                            &regs_1,
-                            n_regions,
-                            &nem_sph,
-                            &opts.tol.eigen_tol(),
-                            &sph_cfg,
-                        )
-                        .map_err(|e| format!("mesh-sph calibrate: {e}"))?;
-                        let cal_s = t_cal.elapsed().as_secs_f64();
-                        if let Some(save_path) = &opts.mesh_sph_save {
-                            save_mesh_sph_csv(save_path, &sph_res)?;
-                            println!(
-                                "  [mesh-sph] saved '{}' ({}x{})",
-                                save_path.display(),
-                                sph_res.n_regions,
-                                sph_res.n_groups
-                            );
-                        }
-                        let xs_1_sph =
-                            apply_region_sph_to_macro_xs(&xs_1, &regs_1, &sph_res.mu_rg)
-                                .map_err(|e| format!("mesh-sph apply tri1: {e}"))?;
-                        let (run_t1, _, _) = solve_nem_mode_warm(
-                            &mesh_1,
-                            &xs_1_sph,
-                            TransportMode::TransportSp3,
-                            opts.tol,
-                            n_hex,
-                            None,
-                            None,
-                        )?;
-                        let dk_vs_tri2 = drho_pcm(rb.keff, run_t1.keff);
-                        let sa_rms =
-                            mox_sa_power_rms_pct(&map, &rb.sa_power, &run_t1.sa_power);
-                        println!(
-                            "  [mesh-sph] calibrated: iters={} dk_pcm={:+.2} max_rel_flux_err={:.3e} max_mu_delta={:.3e} cal_s={:.1}s | cold Tri(1)+SPH: k={:.6} ({} upd, {:.1}s) dk_vs_tri2={:+.2} pcm MOX_SA_RMS={:.3}%",
-                            sph_res.iters,
-                            sph_res.dk_pcm,
-                            sph_res.max_rel_flux_err,
-                            sph_res.max_mu_delta,
-                            cal_s,
-                            run_t1.keff,
-                            run_t1.updates,
-                            run_t1.secs,
-                            dk_vs_tri2,
-                            sa_rms,
-                        );
-                    } else if let Some(from_path) = &opts.mesh_sph_from {
-                        let (n_r, n_g, mu_rg) = load_mesh_sph_csv(from_path)?;
-                        if n_r != n_regions || n_g != ng {
-                            return Err(format!(
-                                "mesh-sph shape mismatch: file has {n_r}x{n_g}, expected {n_regions}x{ng}"
-                            ));
-                        }
-                        let xs_1_sph =
-                            apply_region_sph_to_macro_xs(&xs_1, &regs_1, &mu_rg)
-                                .map_err(|e| format!("mesh-sph apply tri1: {e}"))?;
-                        let (run_t1, _, _) = solve_nem_mode_warm(
-                            &mesh_1,
-                            &xs_1_sph,
-                            TransportMode::TransportSp3,
-                            opts.tol,
-                            n_hex,
-                            None,
-                            None,
-                        )?;
-                        let dk_vs_trik = drho_pcm(rb.keff, run_t1.keff);
-                        let sa_rms =
-                            mox_sa_power_rms_pct(&map, &rb.sa_power, &run_t1.sa_power);
-                        println!(
-                            "  [mesh-sph] loaded '{}': cold Tri(1)+SPH k={:.6} ({} upd, {:.1}s) dk_vs_trik={:+.2} pcm MOX_SA_RMS={:.3}%",
-                            from_path.display(),
-                            run_t1.keff,
-                            run_t1.updates,
-                            run_t1.secs,
-                            dk_vs_trik,
-                            sa_rms,
-                        );
-                    }
-                }
-                let (setup_keep, warm_keep) = if opts.attribution {
-                    (Some(nem_setup), Some(warm_b))
-                } else {
-                    (None, None)
-                };
-                (rb, rc, pc, setup_keep, warm_keep)
-            }
-        }
-        AccuracySolverKind::Sn => {
-            let l_max = opts.sn_scatter.max_l();
-            let aniso_bundle = build_bundle_aniso_scatter(
-                bundle,
-                lut,
-                &regs,
-                &xs_bundle,
-                opts.t_na_k,
-                l_max,
-            )?;
-            let aniso_ce = build_ce_aniso_scatter(
-                &regs,
-                &xs_ce,
-                &ce,
-                &aniso_bundle,
-                l_max,
-                opts.legendre_fixup,
-                opts.aniso_part,
-                sig_t1.as_ref(),
-                opts.sig_t1,
-            )?;
-            let xs_ce_part;
-            // `Sigma_tr` must follow the tables actually used (fixed-up or partial moments): otherwise
-            // `S_N`'s consistent-`Sigma_t1` term `Sigma_t - (Sigma_tr + s1_out)` silently re-adds the
-            // anisotropy the fixup / decomposition removed.
-            let xs_ce_sn = if l_max == 0
-                || (opts.aniso_part == AnisoPart::All
-                    && !opts.legendre_fixup
-                    && sig_t1.is_none())
-            {
-                &xs_ce
-            } else {
-                // `CurrentL1` carries `Sigma_t1` in the P1 tables, so `Sigma_tr` follows the tables
-                // with no extra `Sigma_t1` (the solver's extended correction is then zero).
-                // `CurrentS1` scales every CE P1 column by `q = Sigma_t1 / Sigma_t0`, so
-                // `with_consistent_sig_tr` yields `q * (Sigma_t0 - s1_out_flux)` identically to
-                // `NEM` / `FVM` `CurrentS1` and Service A's current-weighted `s1`.
-                xs_ce_part = with_consistent_sig_tr(
-                    &xs_ce,
-                    &aniso_ce,
-                    sig_t1
-                        .as_ref()
-                        .filter(|_| {
-                            matches!(
-                                opts.sig_t1,
-                                SigT1Mode::Current | SigT1Mode::CurrentS1
-                            )
-                        })
-                        .map(|t| (regs.as_slice(), t)),
-                );
-                &xs_ce_part
-            };
-            let (rb, rc, pc) = if opts.ce_only {
-                let (rc, pc) =
-                    solve_sn_mode(&mesh, xs_ce_sn, Some(&aniso_ce), opts, n_hex, None)?;
-                println!("  [ce-only: bundle solve skipped]");
-                (
-                    NemRun {
-                        keff: rc.keff,
-                        flux: FluxVec(Vec::new()),
-                        sa_power: rc.sa_power.clone(),
-                        updates: rc.updates,
-                        secs: rc.secs,
-                    },
-                    rc,
-                    pc,
-                )
-            } else {
-                let (rb, pb) = solve_sn_mode(
-                    &mesh,
-                    &xs_bundle,
-                    Some(&aniso_bundle),
-                    opts,
-                    n_hex,
-                    None,
-                )?;
-                let (rc, pc) = solve_sn_mode(
-                    &mesh,
-                    xs_ce_sn,
-                    Some(&aniso_ce),
-                    opts,
-                    n_hex,
-                    Some((&pb, rb.keff)),
-                )?;
-                (rb, rc, pc)
-            };
-            let mut sn_rep = format!(
-                "\n=== SN ({:?}, {:?}, {:?}) Balance & Power Report ===\n",
-                opts.subdivision, opts.sn_quad, opts.sn_scatter
+    Ok(PresetSetup {
+        map,
+        mesh,
+        regs,
+        nz_segs,
+        xs_bundle,
+        xs_ce,
+        sp_sa,
+        ce,
+        sig_t1,
+    })
+}
+
+/// Calibrates or validates `Tri(1)` mesh-SPH equivalence factors against a finer `Tri(k)` solve.
+fn run_tri1_mesh_sph_check(
+    setup: &PresetSetup,
+    lut: SpxRegionIndices,
+    opts: &AccuracyPassOpts,
+    n_regions: usize,
+    rb: &NemRun,
+    pb: &[f64],
+) -> Result<(), String> {
+    let ng = setup.xs_bundle.n_groups;
+    let n_hex = setup.map.assemblies.len();
+    let (mesh_1, ax_1, _) = build_spx_hex_z_mesh(
+        &setup.map,
+        HexSubdivision::Tri(1),
+        setup.nz_segs,
+        ng,
+        lut,
+        (0.0, 0.0, 0.0),
+    )?;
+    let regs_1 = spx_regions_3d(&setup.map, &mesh_1, &ax_1, lut, (0.0, 0.0, 0.0))?;
+    let xs_1 = coarsen_macro_xs_tri_k_to_tri1(&setup.mesh, &mesh_1, &setup.xs_bundle)
+        .map_err(|e| format!("mesh-sph coarsen: {e}"))?;
+    if opts.mesh_sph {
+        let nem_sph = TrigonalNemSolver::new(TrigonalNemConfig {
+            mode: TransportMode::TransportSp3,
+            tl_order: TransverseLeakageOrder::Quadratic,
+            precond: PrecondKind::Ic0,
+            d_hat_tol: opts.tol.d_hat_tol(),
+            allow_upscatter: true,
+            max_nodal_iters: ACC_MAX_NODAL_ITERS,
+            ..Default::default()
+        });
+        let t_cal = Instant::now();
+        let sph_cfg = MeshSphConfig {
+            frozen_regions: vec![lut.steel_refl],
+            ..MeshSphConfig::default()
+        };
+        let sph_res = calibrate_tri1_mesh_sph(
+            &setup.mesh,
+            &setup.xs_bundle,
+            &setup.regs,
+            rb.keff,
+            pb,
+            &mesh_1,
+            &xs_1,
+            &regs_1,
+            n_regions,
+            &nem_sph,
+            &opts.tol.eigen_tol(),
+            &sph_cfg,
+        )
+        .map_err(|e| format!("mesh-sph calibrate: {e}"))?;
+        let cal_s = t_cal.elapsed().as_secs_f64();
+        if let Some(save_path) = &opts.mesh_sph_save {
+            save_mesh_sph_csv(save_path, &sph_res)?;
+            println!(
+                "  [mesh-sph] saved '{}' ({}x{})",
+                save_path.display(),
+                sph_res.n_regions,
+                sph_res.n_groups
             );
-            format_power_and_rings(
-                &mut sn_rep,
-                "SN CE XS",
-                &map,
-                &rc.sa_power,
-                &sp_sa.bin_means,
-            )?;
-            let dctx_sn = DiagCtx {
-                out_dir,
-                preset,
-                bundle,
-                lut,
-                opts,
-                map: &map,
-                mesh: &mesh,
-                regs: &regs,
-                xs_ce: &xs_ce,
-                ce: &ce,
-                sp_sa: &sp_sa,
-                sig_t1: sig_t1.as_ref(),
-                run_b: &rb,
-                run_c: &rc,
-                phi0_c: &pc,
-            };
-            diag_d3_region_balance(&dctx_sn, &mut sn_rep);
-            println!("{sn_rep}");
-            (rb, rc, pc, None, None)
         }
-        AccuracySolverKind::Fvm => {
-            let (kc, sa_c, secs_c, phi0_c) = solve_fvm_mode(
-                &mesh,
-                &xs_ce,
-                TransportMode::TransportSp3,
-                opts.tol,
-                n_hex,
-                None,
-            )?;
-            let rc = NemRun {
-                keff: kc,
+        let xs_1_sph = apply_region_sph_to_macro_xs(&xs_1, &regs_1, &sph_res.mu_rg)
+            .map_err(|e| format!("mesh-sph apply tri1: {e}"))?;
+        let (run_t1, _, _) = solve_nem_mode_warm(
+            &mesh_1,
+            &xs_1_sph,
+            TransportMode::TransportSp3,
+            opts.tol,
+            n_hex,
+            None,
+            None,
+        )?;
+        let dk_vs_tri2 = drho_pcm(rb.keff, run_t1.keff);
+        let sa_rms = mox_sa_power_rms_pct(&setup.map, &rb.sa_power, &run_t1.sa_power);
+        println!(
+            "  [mesh-sph] calibrated: iters={} dk_pcm={:+.2} max_rel_flux_err={:.3e} max_mu_delta={:.3e} cal_s={:.1}s | cold Tri(1)+SPH: k={:.6} ({} upd, {:.1}s) dk_vs_tri2={:+.2} pcm MOX_SA_RMS={:.3}%",
+            sph_res.iters,
+            sph_res.dk_pcm,
+            sph_res.max_rel_flux_err,
+            sph_res.max_mu_delta,
+            cal_s,
+            run_t1.keff,
+            run_t1.updates,
+            run_t1.secs,
+            dk_vs_tri2,
+            sa_rms,
+        );
+    } else if let Some(from_path) = &opts.mesh_sph_from {
+        let (n_r, n_g, mu_rg) = load_mesh_sph_csv(from_path)?;
+        if n_r != n_regions || n_g != ng {
+            return Err(format!(
+                "mesh-sph shape mismatch: file has {n_r}x{n_g}, expected {n_regions}x{ng}"
+            ));
+        }
+        let xs_1_sph = apply_region_sph_to_macro_xs(&xs_1, &regs_1, &mu_rg)
+            .map_err(|e| format!("mesh-sph apply tri1: {e}"))?;
+        let (run_t1, _, _) = solve_nem_mode_warm(
+            &mesh_1,
+            &xs_1_sph,
+            TransportMode::TransportSp3,
+            opts.tol,
+            n_hex,
+            None,
+            None,
+        )?;
+        let dk_vs_trik = drho_pcm(rb.keff, run_t1.keff);
+        let sa_rms = mox_sa_power_rms_pct(&setup.map, &rb.sa_power, &run_t1.sa_power);
+        println!(
+            "  [mesh-sph] loaded '{}': cold Tri(1)+SPH k={:.6} ({} upd, {:.1}s) dk_vs_trik={:+.2} pcm MOX_SA_RMS={:.3}%",
+            from_path.display(),
+            run_t1.keff,
+            run_t1.updates,
+            run_t1.secs,
+            dk_vs_trik,
+            sa_rms,
+        );
+    }
+    Ok(())
+}
+
+/// Runs bundle + CE `NEM` solves for one preset, applying optional `Tri(1)` mesh-SPH factors.
+fn solve_preset_nem(
+    setup: &PresetSetup,
+    preset: SpxCorePreset,
+    bundle: &NuclearDataBundle,
+    lut: SpxRegionIndices,
+    opts: &AccuracyPassOpts,
+) -> Result<PresetSolveOut, String> {
+    let n_regions = bundle.manifest().region_ids.len();
+    let ng = setup.xs_bundle.n_groups;
+    let n_hex = setup.map.assemblies.len();
+    let nem_setup = NemMeshSetup::build(&setup.mesh)
+        .map_err(|e| format!("accuracy-pass nem setup: {e:?}"))?;
+
+    let (rb, pb, rc, pc, warm_b) = if opts.subdivision == HexSubdivision::Tri(1)
+        && let Some(from_path) = &opts.mesh_sph_from
+    {
+        let (n_r, n_g, mu_rg) = load_mesh_sph_csv(from_path)?;
+        if n_r != n_regions || n_g != ng {
+            return Err(format!(
+                "mesh-sph shape mismatch: file has {n_r}x{n_g}, expected {n_regions}x{ng}"
+            ));
+        }
+        let xs_bundle_sph =
+            apply_region_sph_to_macro_xs(&setup.xs_bundle, &setup.regs, &mu_rg)
+                .map_err(|e| format!("mesh-sph apply bundle: {e}"))?;
+        let xs_ce_sph = apply_region_sph_to_macro_xs(&setup.xs_ce, &setup.regs, &mu_rg)
+            .map_err(|e| format!("mesh-sph apply ce: {e}"))?;
+        println!(
+            "  [mesh-sph] loaded '{}' ({n_r} regions x {n_g} groups) for Tri(1)",
+            from_path.display()
+        );
+        let (rb, pb, warm_b) = solve_nem_mode_warm(
+            &setup.mesh,
+            &xs_bundle_sph,
+            TransportMode::TransportSp3,
+            opts.tol,
+            n_hex,
+            Some(&nem_setup),
+            None,
+        )?;
+        let (rc, pc, _) = solve_nem_mode_warm(
+            &setup.mesh,
+            &xs_ce_sph,
+            TransportMode::TransportSp3,
+            opts.tol,
+            n_hex,
+            Some(&nem_setup),
+            Some(&warm_b),
+        )?;
+        (rb, pb, rc, pc, warm_b)
+    } else {
+        let (rb, pb, warm_b) = solve_nem_mode_warm(
+            &setup.mesh,
+            &setup.xs_bundle,
+            TransportMode::TransportSp3,
+            opts.tol,
+            n_hex,
+            Some(&nem_setup),
+            None,
+        )?;
+        let (rc, pc, _) = solve_nem_mode_warm(
+            &setup.mesh,
+            &setup.xs_ce,
+            TransportMode::TransportSp3,
+            opts.tol,
+            n_hex,
+            Some(&nem_setup),
+            Some(&warm_b),
+        )?;
+        (rb, pb, rc, pc, warm_b)
+    };
+
+    println!(
+        "  [nem] {}: bundle {} updates ({:.1}s) | ce {} updates ({:.1}s, warm D_hat)",
+        preset.as_str(),
+        rb.updates,
+        rb.secs,
+        rc.updates,
+        rc.secs,
+    );
+    if opts.subdivision != HexSubdivision::Tri(1)
+        && (opts.mesh_sph || opts.mesh_sph_from.is_some())
+    {
+        run_tri1_mesh_sph_check(setup, lut, opts, n_regions, &rb, &pb)?;
+    }
+    let (nem_setup_attr, nem_warm_attr) = if opts.attribution {
+        (Some(nem_setup), Some(warm_b))
+    } else {
+        (None, None)
+    };
+    Ok(PresetSolveOut {
+        run_b: rb,
+        run_c: rc,
+        phi0_c: pc,
+        nem_setup_attr,
+        nem_warm_attr,
+    })
+}
+
+/// Runs bundle + CE discrete-ordinates (`S_N`) solves and prints the balance/power report.
+fn solve_preset_sn(
+    out_dir: &Path,
+    setup: &PresetSetup,
+    preset: SpxCorePreset,
+    bundle: &NuclearDataBundle,
+    lut: SpxRegionIndices,
+    opts: &AccuracyPassOpts,
+) -> Result<PresetSolveOut, String> {
+    let n_hex = setup.map.assemblies.len();
+    let l_max = opts.sn_scatter.max_l();
+    let aniso_bundle = build_bundle_aniso_scatter(
+        bundle,
+        lut,
+        &setup.regs,
+        &setup.xs_bundle,
+        opts.t_na_k,
+        l_max,
+    )?;
+    let aniso_ce = build_ce_aniso_scatter(
+        &setup.regs,
+        &setup.xs_ce,
+        &setup.ce,
+        &aniso_bundle,
+        l_max,
+        opts.legendre_fixup,
+        opts.aniso_part,
+        setup.sig_t1.as_ref(),
+        opts.sig_t1,
+    )?;
+    let xs_ce_part;
+    // `Sigma_tr` must follow the tables actually used (fixed-up or partial moments): otherwise
+    // `S_N`'s consistent-`Sigma_t1` term `Sigma_t - (Sigma_tr + s1_out)` silently re-adds the
+    // anisotropy the fixup / decomposition removed.
+    let xs_ce_sn = if l_max == 0
+        || (opts.aniso_part == AnisoPart::All
+            && !opts.legendre_fixup
+            && setup.sig_t1.is_none())
+    {
+        &setup.xs_ce
+    } else {
+        xs_ce_part = with_consistent_sig_tr(
+            &setup.xs_ce,
+            &aniso_ce,
+            setup
+                .sig_t1
+                .as_ref()
+                .filter(|_| {
+                    matches!(opts.sig_t1, SigT1Mode::Current | SigT1Mode::CurrentS1)
+                })
+                .map(|t| (setup.regs.as_slice(), t)),
+        );
+        &xs_ce_part
+    };
+    let (rb, rc, pc) = if opts.ce_only {
+        let (rc, pc) =
+            solve_sn_mode(&setup.mesh, xs_ce_sn, Some(&aniso_ce), opts, n_hex, None)?;
+        println!("  [ce-only: bundle solve skipped]");
+        (
+            NemRun {
+                keff: rc.keff,
                 flux: FluxVec(Vec::new()),
-                sa_power: sa_c,
-                updates: 0,
-                secs: secs_c,
-            };
-            let rb = if opts.ce_only {
-                println!("  [fvm ce-only: bundle solve skipped]");
-                NemRun {
-                    keff: rc.keff,
-                    flux: FluxVec(Vec::new()),
-                    sa_power: rc.sa_power.clone(),
-                    updates: 0,
-                    secs: rc.secs,
-                }
-            } else {
-                let (kb, sa_b, secs_b, _) = solve_fvm_mode(
-                    &mesh,
-                    &xs_bundle,
-                    TransportMode::TransportSp3,
-                    opts.tol,
-                    n_hex,
-                    None,
-                )?;
-                NemRun {
-                    keff: kb,
-                    flux: FluxVec(Vec::new()),
-                    sa_power: sa_b,
-                    updates: 0,
-                    secs: secs_b,
-                }
-            };
-            let mut fvm_rep = format!(
-                "\n=== FVM SP3 ({:?}) Balance & Power Report ===\n",
-                opts.subdivision
-            );
-            format_power_and_rings(
-                &mut fvm_rep,
-                "FVM CE XS",
-                &map,
-                &rc.sa_power,
-                &sp_sa.bin_means,
-            )?;
-            let dctx_fvm = DiagCtx {
-                out_dir,
-                preset,
-                bundle,
-                lut,
-                opts,
-                map: &map,
-                mesh: &mesh,
-                regs: &regs,
-                xs_ce: &xs_ce,
-                ce: &ce,
-                sp_sa: &sp_sa,
-                sig_t1: sig_t1.as_ref(),
-                run_b: &rb,
-                run_c: &rc,
-                phi0_c: &phi0_c,
-            };
-            diag_d3_region_balance(&dctx_fvm, &mut fvm_rep);
-            println!("{fvm_rep}");
-            (rb, rc, phi0_c, None, None)
+                sa_power: rc.sa_power.clone(),
+                updates: rc.updates,
+                secs: rc.secs,
+            },
+            rc,
+            pc,
+        )
+    } else {
+        let (rb, pb) = solve_sn_mode(
+            &setup.mesh,
+            &setup.xs_bundle,
+            Some(&aniso_bundle),
+            opts,
+            n_hex,
+            None,
+        )?;
+        let (rc, pc) = solve_sn_mode(
+            &setup.mesh,
+            xs_ce_sn,
+            Some(&aniso_ce),
+            opts,
+            n_hex,
+            Some((&pb, rb.keff)),
+        )?;
+        (rb, rc, pc)
+    };
+    let mut sn_rep = format!(
+        "\n=== SN ({:?}, {:?}, {:?}) Balance & Power Report ===\n",
+        opts.subdivision, opts.sn_quad, opts.sn_scatter
+    );
+    format_power_and_rings(
+        &mut sn_rep,
+        "SN CE XS",
+        &setup.map,
+        &rc.sa_power,
+        &setup.sp_sa.bin_means,
+    )?;
+    let dctx_sn = DiagCtx {
+        out_dir,
+        preset,
+        bundle,
+        lut,
+        opts,
+        map: &setup.map,
+        mesh: &setup.mesh,
+        regs: &setup.regs,
+        xs_ce: &setup.xs_ce,
+        ce: &setup.ce,
+        sp_sa: &setup.sp_sa,
+        sig_t1: setup.sig_t1.as_ref(),
+        run_b: &rb,
+        run_c: &rc,
+        phi0_c: &pc,
+    };
+    diag_d3_region_balance(&dctx_sn, &mut sn_rep);
+    println!("{sn_rep}");
+    Ok(PresetSolveOut {
+        run_b: rb,
+        run_c: rc,
+        phi0_c: pc,
+        nem_setup_attr: None,
+        nem_warm_attr: None,
+    })
+}
+
+/// Runs bundle + CE `FVM` `SP3` solves and prints the balance/power report.
+fn solve_preset_fvm(
+    out_dir: &Path,
+    setup: &PresetSetup,
+    preset: SpxCorePreset,
+    bundle: &NuclearDataBundle,
+    lut: SpxRegionIndices,
+    opts: &AccuracyPassOpts,
+) -> Result<PresetSolveOut, String> {
+    let n_hex = setup.map.assemblies.len();
+    let (kc, sa_c, secs_c, phi0_c) = solve_fvm_mode(
+        &setup.mesh,
+        &setup.xs_ce,
+        TransportMode::TransportSp3,
+        opts.tol,
+        n_hex,
+        None,
+    )?;
+    let rc = NemRun {
+        keff: kc,
+        flux: FluxVec(Vec::new()),
+        sa_power: sa_c,
+        updates: 0,
+        secs: secs_c,
+    };
+    let rb = if opts.ce_only {
+        println!("  [fvm ce-only: bundle solve skipped]");
+        NemRun {
+            keff: rc.keff,
+            flux: FluxVec(Vec::new()),
+            sa_power: rc.sa_power.clone(),
+            updates: 0,
+            secs: rc.secs,
+        }
+    } else {
+        let (kb, sa_b, secs_b, _) = solve_fvm_mode(
+            &setup.mesh,
+            &setup.xs_bundle,
+            TransportMode::TransportSp3,
+            opts.tol,
+            n_hex,
+            None,
+        )?;
+        NemRun {
+            keff: kb,
+            flux: FluxVec(Vec::new()),
+            sa_power: sa_b,
+            updates: 0,
+            secs: secs_b,
         }
     };
-    if opts.solver_diag && opts.solver_kind == AccuracySolverKind::Nem {
-        let dctx = DiagCtx {
-            out_dir,
-            preset,
-            bundle,
-            lut,
-            opts,
-            map: &map,
-            mesh: &mesh,
-            regs: &regs,
-            xs_ce: &xs_ce,
-            ce: &ce,
-            sp_sa: &sp_sa,
-            sig_t1: sig_t1.as_ref(),
-            run_b: &run_b,
-            run_c: &run_c,
-            phi0_c: &phi0_c,
-        };
-        run_solver_diagnostics(&dctx)?;
-    }
-    let pdir = out_dir.join(preset.as_str());
-    let p_b = power_metrics(
-        &pdir.join("bundle_xs"),
-        preset,
-        &map,
-        &run_b.sa_power,
-        &sp_sa.bin_means,
+    let mut fvm_rep = format!(
+        "\n=== FVM SP3 ({:?}) Balance & Power Report ===\n",
+        opts.subdivision
+    );
+    format_power_and_rings(
+        &mut fvm_rep,
+        "FVM CE XS",
+        &setup.map,
+        &rc.sa_power,
+        &setup.sp_sa.bin_means,
     )?;
-    let p_c = power_metrics(
-        &pdir.join("ce_xs"),
+    let dctx_fvm = DiagCtx {
+        out_dir,
         preset,
-        &map,
-        &run_c.sa_power,
-        &sp_sa.bin_means,
-    )?;
+        bundle,
+        lut,
+        opts,
+        map: &setup.map,
+        mesh: &setup.mesh,
+        regs: &setup.regs,
+        xs_ce: &setup.xs_ce,
+        ce: &setup.ce,
+        sp_sa: &setup.sp_sa,
+        sig_t1: setup.sig_t1.as_ref(),
+        run_b: &rb,
+        run_c: &rc,
+        phi0_c: &phi0_c,
+    };
+    diag_d3_region_balance(&dctx_fvm, &mut fvm_rep);
+    println!("{fvm_rep}");
+    Ok(PresetSolveOut {
+        run_b: rb,
+        run_c: rc,
+        phi0_c,
+        nem_setup_attr: None,
+        nem_warm_attr: None,
+    })
+}
 
-    let rel_std_max = sp_sa
-        .bin_means
-        .iter()
-        .zip(&sp_sa.bin_stds)
-        .zip(&map.assemblies)
-        .filter(|(_, a)| {
-            matches!(
-                a.zone,
-                AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox
-            )
-        })
-        .map(|((m, s), _)| if *m > 0.0 { 100.0 * s / m } else { 0.0 })
-        .fold(0.0_f64, f64::max);
-    let sigma_k_pcm = sp_sa.k_std * 1.0e5;
-
-    // Cross-section differences per region (1-group collapsed with the CE flux) and per group.
-    for (&r, rx) in &ce {
-        let Some(c0) = regs.iter().position(|&x| x == r) else {
+/// Appends per-region 1-group collapsed and per-group bundle-vs-CE cross-section difference rows.
+fn append_preset_xs_diff_rows(
+    setup: &PresetSetup,
+    preset: SpxCorePreset,
+    lut: SpxRegionIndices,
+    rows: &mut Rows,
+) {
+    let ng = setup.xs_bundle.n_groups;
+    for (&r, rx) in &setup.ce {
+        let Some(c0) = setup.regs.iter().position(|&x| x == r) else {
             continue;
         };
         let name = HOM_MATERIAL_REGIONS
@@ -1378,14 +1393,12 @@ fn run_preset(
             .copied()
             .unwrap_or("?");
         let fsum: f64 = rx.flux.iter().sum();
-        let b = c0 * ng;
         let s_out_b: Vec<f64> = (0..ng)
             .map(|g| {
-                let row_sum: f64 = (0..ng)
+                (0..ng)
                     .filter(|&d| d != g)
-                    .map(|d| scatter_entry(&xs_bundle.sig_s0_cells[c0], d, g))
-                    .sum();
-                row_sum
+                    .map(|d| scatter_entry(setup.xs_bundle.sig_s0_cell(c0), d, g))
+                    .sum()
             })
             .collect();
         let s_out_c: Vec<f64> = (0..ng)
@@ -1394,29 +1407,29 @@ fn run_preset(
         let quantities: [(&str, Vec<f64>, Vec<f64>); 6] = [
             (
                 "sig_t",
-                xs_bundle.sig_t[b..b + ng].to_vec(),
+                setup.xs_bundle.cell_sig_t(c0).to_vec(),
                 rx.sig_t.clone(),
             ),
             (
                 "sig_a",
-                xs_bundle.sig_a[b..b + ng].to_vec(),
+                setup.xs_bundle.cell_sig_a(c0).to_vec(),
                 rx.sig_a.clone(),
             ),
             (
                 "nu_sig_f",
-                xs_bundle.nu_sig_f[b..b + ng].to_vec(),
+                setup.xs_bundle.cell_nu_sig_f(c0).to_vec(),
                 rx.nu_sig_f.clone(),
             ),
             (
                 "sig_tr",
-                xs_bundle.sig_tr[b..b + ng].to_vec(),
-                xs_ce.sig_tr[b..b + ng].to_vec(),
+                setup.xs_bundle.cell_sig_tr(c0).to_vec(),
+                setup.xs_ce.cell_sig_tr(c0).to_vec(),
             ),
             ("sig_s_out", s_out_b, s_out_c),
             (
                 "chi",
-                xs_bundle.chi[b..b + ng].to_vec(),
-                xs_ce.chi[b..b + ng].to_vec(),
+                setup.xs_bundle.cell_chi(c0).to_vec(),
+                setup.xs_ce.cell_chi(c0).to_vec(),
             ),
         ];
         for (q, vb, vc) in &quantities {
@@ -1451,156 +1464,245 @@ fn run_preset(
             }
         }
     }
+}
 
-    // CE data in the `--swap-regions` only.
+/// Runs exact telescoping reaction-class and region attributions of `rho(k_bundle) -> rho(k_ce)`.
+fn append_preset_attribution_rows(
+    setup: &PresetSetup,
+    solve_out: &PresetSolveOut,
+    preset: SpxCorePreset,
+    lut: SpxRegionIndices,
+    opts: &AccuracyPassOpts,
+    rows: &mut Rows,
+) -> Result<(), String> {
+    let n_hex = setup.map.assemblies.len();
+    let with_t1 = |xs: MacroXsField, only: Option<&[usize]>| -> MacroXsField {
+        match &setup.sig_t1 {
+            None => xs,
+            Some(t1) => {
+                let sub: BTreeMap<usize, RegionSigT1> = t1
+                    .iter()
+                    .filter(|(r, _)| only.is_none_or(|o| o.contains(r)))
+                    .map(|(r, v)| (*r, v.clone()))
+                    .collect();
+                apply_sig_t1_ce(&xs, &setup.regs, &setup.ce, &sub, opts.sig_t1)
+            }
+        }
+    };
+    let mut steps: Vec<AttributionStep> = Vec::new();
+    let class_seq: [(&str, XsClasses); 4] = [
+        (
+            "fission (nu_sig_f, chi)",
+            XsClasses {
+                fission: true,
+                ..XsClasses::NONE
+            },
+        ),
+        (
+            "+ scatter (P0 matrix)",
+            XsClasses {
+                fission: true,
+                scatter: true,
+                ..XsClasses::NONE
+            },
+        ),
+        (
+            "+ total/absorption",
+            XsClasses {
+                transport: false,
+                ..XsClasses::ALL
+            },
+        ),
+        ("+ transport (D0, D2, sig_tr, sig_t2)", XsClasses::ALL),
+    ];
+    let mut k_prev = solve_out.run_b.keff;
+    let mut warm_prev = solve_out.nem_warm_attr.clone();
+    for (label, cls) in class_seq {
+        let xs_s = substitute_ce_xs(&setup.xs_bundle, &setup.regs, &setup.ce, cls, None)?;
+        let xs_s = if cls.transport {
+            with_t1(xs_s, None)
+        } else {
+            xs_s
+        };
+        let (run, _, warm_next) = solve_nem_mode_warm(
+            &setup.mesh,
+            &xs_s,
+            TransportMode::TransportSp3,
+            opts.tol,
+            n_hex,
+            solve_out.nem_setup_attr.as_ref(),
+            warm_prev.as_ref(),
+        )?;
+        steps.push(AttributionStep {
+            kind: "reaction",
+            label: label.to_string(),
+            drho_pcm: drho_pcm(k_prev, run.keff),
+        });
+        k_prev = run.keff;
+        warm_prev = Some(warm_next);
+    }
+    drop(warm_prev);
+    let mut k_prev = solve_out.run_b.keff;
+    let mut warm_prev = solve_out.nem_warm_attr.clone();
+    let mut done: Vec<usize> = Vec::new();
+    for &r in setup.ce.keys() {
+        done.push(r);
+        let xs_s = with_t1(
+            substitute_ce_xs(
+                &setup.xs_bundle,
+                &setup.regs,
+                &setup.ce,
+                XsClasses::ALL,
+                Some(&done),
+            )?,
+            Some(&done),
+        );
+        let (run, _, warm_next) = solve_nem_mode_warm(
+            &setup.mesh,
+            &xs_s,
+            TransportMode::TransportSp3,
+            opts.tol,
+            n_hex,
+            solve_out.nem_setup_attr.as_ref(),
+            warm_prev.as_ref(),
+        )?;
+        let name = HOM_MATERIAL_REGIONS
+            .iter()
+            .filter(|n| lut_index_by_name(lut, n) == Some(r))
+            .copied()
+            .collect::<Vec<_>>()
+            .join("+");
+        steps.push(AttributionStep {
+            kind: "region",
+            label: format!("+ {name}"),
+            drho_pcm: drho_pcm(k_prev, run.keff),
+        });
+        k_prev = run.keff;
+        warm_prev = Some(warm_next);
+    }
+    drop(warm_prev);
+    for s in &steps {
+        let _ = writeln!(
+            rows.attribution,
+            "{},{},\"{}\",{:.3}",
+            preset.as_str(),
+            s.kind,
+            s.label,
+            s.drho_pcm
+        );
+    }
+    Ok(())
+}
+
+/// Runs the full accuracy-pass decomposition for one preset (`CMP`, `C1D`, or `Nominal`):
+/// builds the mesh, condenses CE cross sections, runs bundle and CE solves, optional `S_N`/`FVM`
+/// diagnostics, power comparison, and telescoping attributions.
+fn run_preset(
+    out_dir: &Path,
+    preset: SpxCorePreset,
+    bundle: &NuclearDataBundle,
+    lut: SpxRegionIndices,
+    opts: &AccuracyPassOpts,
+    sp: &Path,
+    rows: &mut Rows,
+) -> Result<PresetAccuracy, String> {
+    let setup = build_preset_setup(preset, bundle, lut, opts, sp)?;
+    let n_hex = setup.map.assemblies.len();
+    let solve_out = match opts.solver_kind {
+        AccuracySolverKind::Nem => solve_preset_nem(&setup, preset, bundle, lut, opts)?,
+        AccuracySolverKind::Sn => {
+            solve_preset_sn(out_dir, &setup, preset, bundle, lut, opts)?
+        }
+        AccuracySolverKind::Fvm => {
+            solve_preset_fvm(out_dir, &setup, preset, bundle, lut, opts)?
+        }
+    };
+    if opts.solver_diag && opts.solver_kind == AccuracySolverKind::Nem {
+        let dctx = DiagCtx {
+            out_dir,
+            preset,
+            bundle,
+            lut,
+            opts,
+            map: &setup.map,
+            mesh: &setup.mesh,
+            regs: &setup.regs,
+            xs_ce: &setup.xs_ce,
+            ce: &setup.ce,
+            sp_sa: &setup.sp_sa,
+            sig_t1: setup.sig_t1.as_ref(),
+            run_b: &solve_out.run_b,
+            run_c: &solve_out.run_c,
+            phi0_c: &solve_out.phi0_c,
+        };
+        run_solver_diagnostics(&dctx)?;
+    }
+
+    let pdir = out_dir.join(preset.as_str());
+    let p_b = power_metrics(
+        &pdir.join("bundle_xs"),
+        preset,
+        &setup.map,
+        &solve_out.run_b.sa_power,
+        &setup.sp_sa.bin_means,
+    )?;
+    let p_c = power_metrics(
+        &pdir.join("ce_xs"),
+        preset,
+        &setup.map,
+        &solve_out.run_c.sa_power,
+        &setup.sp_sa.bin_means,
+    )?;
+    let rel_std_max = setup
+        .sp_sa
+        .bin_means
+        .iter()
+        .zip(&setup.sp_sa.bin_stds)
+        .zip(&setup.map.assemblies)
+        .filter(|(_, a)| {
+            matches!(
+                a.zone,
+                AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox
+            )
+        })
+        .map(|((m, s), _)| if *m > 0.0 { 100.0 * s / m } else { 0.0 })
+        .fold(0.0_f64, f64::max);
+    let sigma_k_pcm = setup.sp_sa.k_std * 1.0e5;
+
+    append_preset_xs_diff_rows(&setup, preset, lut, rows);
     if !opts.swap_regions.is_empty() && opts.solver_kind == AccuracySolverKind::Nem {
         run_region_swaps(
             opts,
             preset,
             lut,
-            (&mesh, n_hex, &regs),
-            (&xs_bundle, &ce, sig_t1.as_ref()),
-            (&run_b, sp_sa.k_combined),
+            (&setup.mesh, n_hex, &setup.regs),
+            (&setup.xs_bundle, &setup.ce, setup.sig_t1.as_ref()),
+            (&solve_out.run_b, setup.sp_sa.k_combined),
         )?;
     }
-
-    // Exact telescoping attributions of the data error rho(k_bundle) -> rho(k_ce).
     if opts.attribution {
-        // With `--sig-t1 current*` the CE side of every step carries the current-weighted
-        // `Sigma_t1` of the regions substituted so far, so the steps telescope to the
-        // reported data error (`xs_ce` is the Sigma_t1-corrected field).
-        let with_t1 = |xs: MacroXsField, only: Option<&[usize]>| -> MacroXsField {
-            match &sig_t1 {
-                None => xs,
-                Some(t1) => {
-                    let sub: BTreeMap<usize, RegionSigT1> = t1
-                        .iter()
-                        .filter(|(r, _)| only.is_none_or(|o| o.contains(r)))
-                        .map(|(r, v)| (*r, v.clone()))
-                        .collect();
-                    apply_sig_t1_ce(&xs, &regs, &ce, &sub, opts.sig_t1)
-                }
-            }
-        };
-        let mut steps: Vec<AttributionStep> = Vec::new();
-        let class_seq: [(&str, XsClasses); 4] = [
-            (
-                "fission (nu_sig_f, chi)",
-                XsClasses {
-                    fission: true,
-                    ..XsClasses::NONE
-                },
-            ),
-            (
-                "+ scatter (P0 matrix)",
-                XsClasses {
-                    fission: true,
-                    scatter: true,
-                    ..XsClasses::NONE
-                },
-            ),
-            (
-                "+ total/absorption",
-                XsClasses {
-                    transport: false,
-                    ..XsClasses::ALL
-                },
-            ),
-            ("+ transport (D0, D2, sig_tr, sig_t2)", XsClasses::ALL),
-        ];
-        let mut k_prev = run_b.keff;
-        let mut warm_prev = nem_warm_attr.clone();
-        for (label, cls) in class_seq {
-            let xs_s = substitute_ce_xs(&xs_bundle, &regs, &ce, cls, None)?;
-            let xs_s = if cls.transport {
-                with_t1(xs_s, None)
-            } else {
-                xs_s
-            };
-            let (run, _, warm_next) = solve_nem_mode_warm(
-                &mesh,
-                &xs_s,
-                TransportMode::TransportSp3,
-                opts.tol,
-                n_hex,
-                nem_setup_attr.as_ref(),
-                warm_prev.as_ref(),
-            )?;
-            steps.push(AttributionStep {
-                kind: "reaction",
-                label: label.to_string(),
-                drho_pcm: drho_pcm(k_prev, run.keff),
-            });
-            k_prev = run.keff;
-            warm_prev = Some(warm_next);
-        }
-        drop(warm_prev);
-        let mut k_prev = run_b.keff;
-        let mut warm_prev = nem_warm_attr;
-        let mut done: Vec<usize> = Vec::new();
-        for &r in ce.keys() {
-            done.push(r);
-            let xs_s = with_t1(
-                substitute_ce_xs(&xs_bundle, &regs, &ce, XsClasses::ALL, Some(&done))?,
-                Some(&done),
-            );
-            let (run, _, warm_next) = solve_nem_mode_warm(
-                &mesh,
-                &xs_s,
-                TransportMode::TransportSp3,
-                opts.tol,
-                n_hex,
-                nem_setup_attr.as_ref(),
-                warm_prev.as_ref(),
-            )?;
-            let name = HOM_MATERIAL_REGIONS
-                .iter()
-                .filter(|n| lut_index_by_name(lut, n) == Some(r))
-                .copied()
-                .collect::<Vec<_>>()
-                .join("+");
-            steps.push(AttributionStep {
-                kind: "region",
-                label: format!("+ {name}"),
-                drho_pcm: drho_pcm(k_prev, run.keff),
-            });
-            k_prev = run.keff;
-            warm_prev = Some(warm_next);
-        }
-        drop(warm_prev);
-        for s in &steps {
-            let _ = writeln!(
-                rows.attribution,
-                "{},{},\"{}\",{:.3}",
-                preset.as_str(),
-                s.kind,
-                s.label,
-                s.drho_pcm
-            );
-        }
+        append_preset_attribution_rows(&setup, &solve_out, preset, lut, opts, rows)?;
     }
 
-    let dk_total_pcm = (run_b.keff - sp_sa.k_combined) * 1.0e5;
+    let dk_total_pcm = (solve_out.run_b.keff - setup.sp_sa.k_combined) * 1.0e5;
     let gate_k = dk_total_pcm.abs() <= GATE_K_PCM;
-    // The power gate uses the C3-folded reference when the core is C3-symmetric: folding cancels
-    // the reference's slowly converging azimuthal source modes (tilt) and does not touch the gates.
     let (pm, pr, px) = p_b.c3.unwrap_or((p_b.mean, p_b.rms, p_b.max));
     let gate_power =
         pm <= GATE_POWER_MEAN_PCT && pr <= GATE_POWER_RMS_PCT && px <= GATE_POWER_MAX_PCT;
     Ok(PresetAccuracy {
         preset: preset.as_str().to_string(),
-        k_openmc: sp_sa.k_combined,
+        k_openmc: setup.sp_sa.k_combined,
         sigma_k_pcm,
-        n_active: sp_sa.n_realizations,
+        n_active: setup.sp_sa.n_realizations,
         openmc_power_rel_std_max_pct: rel_std_max,
         reference_ok: sigma_k_pcm <= REF_MAX_SIGMA_K_PCM
-            && sp_sa.n_realizations >= REF_MIN_ACTIVE_BATCHES,
-        k_bundle: run_b.keff,
-        k_ce: run_c.keff,
+            && setup.sp_sa.n_realizations >= REF_MIN_ACTIVE_BATCHES,
+        k_bundle: solve_out.run_b.keff,
+        k_ce: solve_out.run_c.keff,
         dk_total_pcm,
-        drho_total_pcm: drho_pcm(sp_sa.k_combined, run_b.keff),
-        drho_data_pcm: drho_pcm(run_c.keff, run_b.keff),
-        drho_solver_pcm: drho_pcm(sp_sa.k_combined, run_c.keff),
+        drho_total_pcm: drho_pcm(setup.sp_sa.k_combined, solve_out.run_b.keff),
+        drho_data_pcm: drho_pcm(solve_out.run_c.keff, solve_out.run_b.keff),
+        drho_solver_pcm: drho_pcm(setup.sp_sa.k_combined, solve_out.run_c.keff),
         power_bundle: (p_b.mean, p_b.rms, p_b.max),
         power_ce: (p_c.mean, p_c.rms, p_c.max),
         power_bundle_c3: p_b.c3,
@@ -1608,8 +1710,8 @@ fn run_preset(
         openmc_c3_asym_rms_pct: p_b.openmc_c3_asym_rms,
         gate_k,
         gate_power,
-        updates_bundle: run_b.updates,
-        secs_bundle: run_b.secs,
+        updates_bundle: solve_out.run_b.updates,
+        secs_bundle: solve_out.run_b.secs,
     })
 }
 
@@ -1842,24 +1944,37 @@ fn restore_bundle_transport(
     keep_resolved: bool,
 ) {
     let ng = xs.n_groups;
-    for (c, r) in regs.iter().enumerate() {
-        if !only.contains(r) {
+    let mut out =
+        MacroXsField::with_capacity(xs.n_states(), xs.n_cells, ng, xs.delayed_groups);
+    let mut state_map: BTreeMap<(usize, Option<(usize, usize)>), u32> = BTreeMap::new();
+    for (c, &r) in regs.iter().enumerate() {
+        let xs_s = xs.state_of_cell(c);
+        let apply = only.contains(&r);
+        let key = (xs_s, apply.then(|| (bundle.state_of_cell(c), r)));
+        if let Some(&new_s) = state_map.get(&key) {
+            let _ = out.push_cell_state(new_s);
             continue;
         }
-        for g in 0..ng {
-            let resolved = t1
-                .get(r)
-                .and_then(|t| t.usable(g))
-                .is_some_and(|_| ce.get(r).is_some_and(|rx| ce_group_ok(rx, g)));
-            if resolved != keep_resolved {
-                let i = c * ng + g;
-                xs.sig_tr[i] = bundle.sig_tr[i];
-                xs.sig_t2[i] = bundle.sig_t2[i];
-                xs.d0[i] = bundle.d0[i];
-                xs.d2[i] = bundle.d2[i];
+        let mut st = xs.extract_state(xs_s);
+        if apply {
+            for g in 0..ng {
+                let resolved = t1
+                    .get(&r)
+                    .and_then(|t| t.usable(g))
+                    .is_some_and(|_| ce.get(&r).is_some_and(|rx| ce_group_ok(rx, g)));
+                if resolved != keep_resolved {
+                    st.sig_tr[g] = bundle.sig_tr(c, g);
+                    st.sig_t2[g] = bundle.sig_t2(c, g);
+                    st.d0[g] = bundle.d0(c, g);
+                    st.d2[g] = bundle.d2(c, g);
+                }
             }
         }
+        if let Ok(new_s) = out.push_state_and_cell(&st) {
+            state_map.insert(key, new_s);
+        }
     }
+    *xs = out;
 }
 
 /// `xs` with every region's data replaced by the CE-condensed cross sections of the newest
@@ -2244,11 +2359,10 @@ fn run_effects(
                                 continue;
                             };
                             let fsum: f64 = rx.flux.iter().sum();
-                            let b = c * ng;
                             for (q, vb, vc) in [
-                                ("sig_t", &xs.sig_t[b..b + ng], &rx.sig_t[..]),
-                                ("sig_a", &xs.sig_a[b..b + ng], &rx.sig_a[..]),
-                                ("nu_sig_f", &xs.nu_sig_f[b..b + ng], &rx.nu_sig_f[..]),
+                                ("sig_t", xs.cell_sig_t(c), &rx.sig_t[..]),
+                                ("sig_a", xs.cell_sig_a(c), &rx.sig_a[..]),
+                                ("nu_sig_f", xs.cell_nu_sig_f(c), &rx.nu_sig_f[..]),
                             ] {
                                 for g in 0..ng {
                                     let rel = if vc[g].abs() > 0.0 {
@@ -3058,26 +3172,32 @@ mod tests {
         let ng = 2;
         let nc = 2;
         let s0 = dense_to_csr(&[0.5, 0.0, 0.2, 0.6], ng).unwrap();
-        let xs = MacroXsField {
-            n_cells: nc,
-            n_groups: ng,
-            delayed_groups: 0,
-            sig_t: vec![1.0; nc * ng],
-            sig_tr: vec![0.9; nc * ng],
-            sig_t2: vec![1.0; nc * ng],
-            d0: vec![0.37; nc * ng],
-            d2: vec![0.25; nc * ng],
-            sig_a: vec![0.1; nc * ng],
-            nu_sig_f: vec![0.2; nc * ng],
-            kappa_prompt_sig_f: vec![1.0e-11; nc * ng],
-            kappa_decay_sig_f: vec![0.0; nc * ng],
-            chi: vec![1.0, 0.0, 1.0, 0.0],
-            chi_p: vec![1.0, 0.0, 1.0, 0.0],
-            chi_d: Vec::new(),
-            beta_i: Vec::new(),
-            inv_vel: vec![1.0e-9; nc * ng],
-            sig_s0_cells: vec![s0.clone(), s0],
-        };
+        let xs = MacroXsField::from_cell_arrays(
+            nc,
+            ng,
+            0,
+            atome_data::MacroXsArrays {
+                sig_t: vec![1.0; nc * ng],
+                sig_tr: vec![0.9; nc * ng],
+                sig_t2: vec![1.0; nc * ng],
+                d0: vec![0.37; nc * ng],
+                d2: vec![0.25; nc * ng],
+                sig_a: vec![0.1; nc * ng],
+                nu_sig_f: vec![0.2; nc * ng],
+                kappa_prompt_sig_f: vec![1.0e-11; nc * ng],
+                kappa_decay_sig_f: vec![0.0; nc * ng],
+                chi: vec![1.0, 0.0, 1.0, 0.0],
+                chi_p: vec![1.0, 0.0, 1.0, 0.0],
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                inv_vel: vec![1.0e-9; nc * ng],
+                sig_s0: {
+                    let s0 = std::sync::Arc::new(s0);
+                    vec![s0.clone(), s0]
+                },
+            },
+        )
+        .unwrap();
         let rx = RegionCeXs {
             flux: vec![1.0; ng],
             flux_rel_std: vec![0.0; ng],
@@ -3102,7 +3222,10 @@ mod tests {
         let ce: BTreeMap<usize, RegionCeXs> = [(1_usize, rx)].into_iter().collect();
         let regs = vec![0_usize, 1];
         let none = substitute_ce_xs(&xs, &regs, &ce, XsClasses::NONE, None).unwrap();
-        assert_eq!(none.sig_t, xs.sig_t);
+        assert_eq!(
+            none.expand_state_array(none.state_sig_t(), ng),
+            xs.expand_state_array(xs.state_sig_t(), ng)
+        );
         let fis = substitute_ce_xs(
             &xs,
             &regs,
@@ -3116,22 +3239,28 @@ mod tests {
         .unwrap();
         // Cell 0 is region 0 (absent from `ce`): untouched; cell 1 gets nu_sig_f, chi, kappa x2.
         assert!(
-            (fis.nu_sig_f[0] - 0.2).abs() < 1e-15
-                && (fis.nu_sig_f[2] - 0.4).abs() < 1e-15
+            (fis.nu_sig_f(0, 0) - 0.2).abs() < 1e-15
+                && (fis.nu_sig_f(1, 0) - 0.4).abs() < 1e-15
         );
-        assert!((fis.kappa_prompt_sig_f[2] - 2.0e-11).abs() < 1e-24);
-        assert!((fis.chi[2] - 0.9).abs() < 1e-15);
-        assert_eq!(fis.sig_t, xs.sig_t);
+        assert!((fis.kappa_prompt_sig_f(1, 0) - 2.0e-11).abs() < 1e-24);
+        assert!((fis.chi(1, 0) - 0.9).abs() < 1e-15);
+        assert_eq!(
+            fis.expand_state_array(fis.state_sig_t(), ng),
+            xs.expand_state_array(xs.state_sig_t(), ng)
+        );
         let all = substitute_ce_xs(&xs, &regs, &ce, XsClasses::ALL, None).unwrap();
-        assert!((all.sig_tr[2] - 1.5).abs() < 1e-15);
-        assert!((all.d0[2] - 1.0 / 4.5).abs() < 1e-15);
-        assert!((all.sig_t2[2] - 1.9).abs() < 1e-15);
-        assert!((all.d2[2] - 9.0 / (35.0 * 1.95)).abs() < 1e-15);
-        assert!((scatter_entry(&all.sig_s0_cells[1], 1, 0) - 0.5).abs() < 1e-15);
-        assert!((scatter_entry(&all.sig_s0_cells[0], 1, 0) - 0.2).abs() < 1e-15);
+        assert!((all.sig_tr(1, 0) - 1.5).abs() < 1e-15);
+        assert!((all.d0(1, 0) - 1.0 / 4.5).abs() < 1e-15);
+        assert!((all.sig_t2(1, 0) - 1.9).abs() < 1e-15);
+        assert!((all.d2(1, 0) - 9.0 / (35.0 * 1.95)).abs() < 1e-15);
+        assert!((scatter_entry(all.sig_s0_cell(1), 1, 0) - 0.5).abs() < 1e-15);
+        assert!((scatter_entry(all.sig_s0_cell(0), 1, 0) - 0.2).abs() < 1e-15);
         // Region filter: nothing substituted when the region list excludes region 1.
         let filt = substitute_ce_xs(&xs, &regs, &ce, XsClasses::ALL, Some(&[0])).unwrap();
-        assert_eq!(filt.sig_t, xs.sig_t);
+        assert_eq!(
+            filt.expand_state_array(filt.state_sig_t(), ng),
+            xs.expand_state_array(xs.state_sig_t(), ng)
+        );
     }
 
     /// Encodes the bundle's own region cross sections as `hom` accuracy tallies (arbitrary
@@ -3204,14 +3333,14 @@ mod tests {
         let rates = tally(n_mat * ng, 6, |b, sc| {
             let (m, e) = (b / ng, b % ng);
             let Some(c) = rep[m] else { return 0.0 };
-            let (i, f) = (c * ng + grp(e), flux(m, e));
+            let (g, f) = (grp(e), flux(m, e));
             f * match sc {
                 0 => 1.0,
-                1 => xs.sig_t[i],
-                2 => xs.sig_a[i],
-                3 => xs.nu_sig_f[i] / 2.5,
-                4 => xs.nu_sig_f[i],
-                _ => xs.inv_vel[i],
+                1 => xs.sig_t(c, g),
+                2 => xs.sig_a(c, g),
+                3 => xs.nu_sig_f(c, g) / 2.5,
+                4 => xs.nu_sig_f(c, g),
+                _ => xs.inv_vel(c, g),
             }
         });
         let scat = tally(n_mat * ng * ng * N_LEGENDRE, 1, |b, _| {
@@ -3221,20 +3350,19 @@ mod tests {
             let m = b / (N_LEGENDRE * ng * ng);
             let Some(c) = rep[m] else { return 0.0 };
             let (g, go) = (grp(e), grp(eo));
-            let i = c * ng + g;
-            let st = xs.sig_t[i];
+            let st = xs.sig_t(c, g);
             let v = match l {
-                0 => scatter_entry(&xs.sig_s0_cells[c], go, g),
-                1 if go == g => st - xs.sig_tr[i],
-                2 if go == g => st - xs.sig_t2[i],
-                3 if go == g => st - 9.0 / (35.0 * xs.d2[i]),
+                0 => scatter_entry(xs.sig_s0_cell(c), go, g),
+                1 if go == g => st - xs.sig_tr(c, g),
+                2 if go == g => st - xs.sig_t2(c, g),
+                3 if go == g => st - 9.0 / (35.0 * xs.d2(c, g)),
                 _ => 0.0,
             };
             v * flux(m, e)
         });
         let chi = tally(n_mat * ng, 1, |b, _| {
             let (m, eo) = (b / ng, b % ng);
-            rep[m].map_or(0.0, |c| 7.0 * xs.chi[c * ng + grp(eo)])
+            rep[m].map_or(0.0, |c| 7.0 * xs.chi(c, grp(eo)))
         });
         let ce = condense_region_xs(&rates, &scat, &chi, ng, lut).unwrap();
         assert!(!ce.is_empty());
@@ -3246,28 +3374,33 @@ mod tests {
             if !ce.contains_key(r) {
                 continue;
             }
-            let fissile = (0..ng).any(|g| xs.nu_sig_f[c * ng + g] > 0.0);
+            let fissile = (0..ng).any(|g| xs.nu_sig_f(c, g) > 0.0);
             for g in 0..ng {
-                let i = c * ng + g;
-                assert!(close(back.sig_t[i], xs.sig_t[i]), "sig_t c{c} g{g}");
-                assert!(close(back.sig_a[i], xs.sig_a[i]), "sig_a c{c} g{g}");
+                assert!(close(back.sig_t(c, g), xs.sig_t(c, g)), "sig_t c{c} g{g}");
+                assert!(close(back.sig_a(c, g), xs.sig_a(c, g)), "sig_a c{c} g{g}");
                 assert!(
-                    close(back.nu_sig_f[i], xs.nu_sig_f[i]),
+                    close(back.nu_sig_f(c, g), xs.nu_sig_f(c, g)),
                     "nu_sig_f c{c} g{g}"
                 );
-                assert!(close(back.sig_t2[i], xs.sig_t2[i]), "sig_t2 c{c} g{g}");
-                assert!(close(back.d2[i], xs.d2[i]), "d2 c{c} g{g}");
-                if xs.sig_t[i] > xs.sig_tr[i] {
-                    assert!(close(back.sig_tr[i], xs.sig_tr[i]), "sig_tr c{c} g{g}");
-                    assert!(close(back.d0[i], xs.d0[i]), "d0 c{c} g{g}");
+                assert!(
+                    close(back.sig_t2(c, g), xs.sig_t2(c, g)),
+                    "sig_t2 c{c} g{g}"
+                );
+                assert!(close(back.d2(c, g), xs.d2(c, g)), "d2 c{c} g{g}");
+                if xs.sig_t(c, g) > xs.sig_tr(c, g) {
+                    assert!(
+                        close(back.sig_tr(c, g), xs.sig_tr(c, g)),
+                        "sig_tr c{c} g{g}"
+                    );
+                    assert!(close(back.d0(c, g), xs.d0(c, g)), "d0 c{c} g{g}");
                 }
                 if fissile {
-                    assert!(close(back.chi[i], xs.chi[i]), "chi c{c} g{g}");
+                    assert!(close(back.chi(c, g), xs.chi(c, g)), "chi c{c} g{g}");
                 }
                 for d in 0..ng {
                     let (a, b) = (
-                        scatter_entry(&back.sig_s0_cells[c], d, g),
-                        scatter_entry(&xs.sig_s0_cells[c], d, g),
+                        scatter_entry(back.sig_s0_cell(c), d, g),
+                        scatter_entry(xs.sig_s0_cell(c), d, g),
                     );
                     assert!(close(a, b), "s0 c{c} {g}->{d}: {a} vs {b}");
                 }
@@ -3308,32 +3441,35 @@ mod tests {
     fn current_s1_scales_ce_p1_scatter_and_preserves_sig_tr() {
         let ng = 2;
         let regs = vec![0_usize];
-        let mut xs = MacroXsField {
-            n_cells: 1,
-            n_groups: ng,
-            delayed_groups: 0,
-            sig_t: vec![2.0, 3.0],
-            sig_a: vec![0.2, 0.3],
-            nu_sig_f: vec![0.0, 0.0],
-            kappa_prompt_sig_f: vec![0.0, 0.0],
-            kappa_decay_sig_f: vec![0.0, 0.0],
-            chi: vec![0.0, 0.0],
-            chi_p: vec![0.0, 0.0],
-            chi_d: Vec::new(),
-            beta_i: Vec::new(),
-            sig_tr: vec![1.6, 2.5],
-            sig_t2: vec![2.0, 3.0],
-            d0: vec![1.0 / 4.8, 1.0 / 7.5],
-            d2: vec![9.0 / 70.0, 9.0 / 105.0],
-            inv_vel: vec![1.0e-7, 1.0e-7],
-            sig_s0_cells: vec![CsrMatrixF64 {
-                n_rows: 2,
-                n_cols: 2,
-                indptr: vec![0, 1, 3],
-                indices: vec![0, 0, 1],
-                values: vec![1.4, 0.4, 2.7],
-            }],
-        };
+        let mut xs = MacroXsField::from_cell_arrays(
+            1,
+            ng,
+            0,
+            atome_data::MacroXsArrays {
+                sig_t: vec![2.0, 3.0],
+                sig_a: vec![0.2, 0.3],
+                nu_sig_f: vec![0.0, 0.0],
+                kappa_prompt_sig_f: vec![0.0, 0.0],
+                kappa_decay_sig_f: vec![0.0, 0.0],
+                chi: vec![0.0, 0.0],
+                chi_p: vec![0.0, 0.0],
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                sig_tr: vec![1.6, 2.5],
+                sig_t2: vec![2.0, 3.0],
+                d0: vec![1.0 / 4.8, 1.0 / 7.5],
+                d2: vec![9.0 / 70.0, 9.0 / 105.0],
+                inv_vel: vec![1.0e-7, 1.0e-7],
+                sig_s0: vec![std::sync::Arc::new(CsrMatrixF64 {
+                    n_rows: 2,
+                    n_cols: 2,
+                    indptr: vec![0, 1, 3],
+                    indices: vec![0, 0, 1],
+                    values: vec![1.4, 0.4, 2.7],
+                })],
+            },
+        )
+        .unwrap();
         let s1 = vec![0.3, 0.0, 0.1, 0.5]; // dst-major: col 0 = [0.3, 0.1] (sum 0.4), col 1 = [0.0, 0.5]
         let rx = RegionCeXs {
             flux: vec![1.0, 1.0],
@@ -3356,7 +3492,8 @@ mod tests {
             tot_nufiss: 0.0,
             tot_net_mult: 0.0,
         };
-        xs.sig_tr = vec![rx.sig_t[0] - rx.s1_out[0], rx.sig_t[1] - rx.s1_out[1]];
+        xs.state_sig_tr_mut()
+            .copy_from_slice(&[rx.sig_t[0] - rx.s1_out[0], rx.sig_t[1] - rx.s1_out[1]]);
         let mut ce = BTreeMap::new();
         ce.insert(0_usize, rx);
 
@@ -3405,14 +3542,14 @@ mod tests {
             with_consistent_sig_tr(&xs, &aniso_ce, Some((regs.as_slice(), &t1_map)));
         for (g, &qg) in q.iter().enumerate() {
             let s1_out_scaled: f64 = (0..ng).map(|dst| p1[dst * ng + g]).sum();
-            let expected_tr = qg * (xs.sig_t[g] - ce[&0].s1_out[g]);
+            let expected_tr = qg * (xs.sig_t(0, g) - ce[&0].s1_out[g]);
             assert!(
-                (xs_sn.sig_tr[g] - expected_tr).abs() < 1.0e-12,
+                (xs_sn.sig_tr(0, g) - expected_tr).abs() < 1.0e-12,
                 "sig_tr[{g}] = {}, expected {expected_tr}",
-                xs_sn.sig_tr[g]
+                xs_sn.sig_tr(0, g)
             );
-            let ext_corr = xs_sn.sig_t[g] - (xs_sn.sig_tr[g] + s1_out_scaled);
-            let expected_corr = xs_sn.sig_t[g] * (1.0 - qg);
+            let ext_corr = xs_sn.sig_t(0, g) - (xs_sn.sig_tr(0, g) + s1_out_scaled);
+            let expected_corr = xs_sn.sig_t(0, g) * (1.0 - qg);
             assert!(
                 (ext_corr - expected_corr).abs() < 1.0e-12,
                 "ext_corr[{g}] = {ext_corr}, expected {expected_corr}"

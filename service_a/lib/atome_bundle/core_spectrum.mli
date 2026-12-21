@@ -50,10 +50,9 @@ type region_data =
   ; scat_val : float array (** [Sigma_s(src -> dst)] [1/cm], off-diagonal only *)
   }
 
-(** Converged spectra. Current spectra are sign-weighted sums over nodes and Cartesian
-    components: each node component weighs its group currents by the sign of its
-    energy-integrated current, as the reference current-weighted [Sigma_t1] does per mesh
-    bin. *)
+(** Converged spectra. Current spectra are direction-weighted sums over nodes and
+    Cartesian components: each node's group current is projected onto the unit direction
+    of its energy-integrated current (all/radial) or its axial sign. *)
 type solution =
   { k_eff : float
   ; outers : int
@@ -81,17 +80,19 @@ val spx_layout
   -> pitch_cm:float
   -> region:(string -> int option)
   -> assembly array
-  -> (layout, string) result
+  -> (layout, Atome_error.Core_spectrum.t) result
 
 (** Power iteration on [layout] with [regions] (indexed as [node_region]): fission source
     [chi_r F / k], one downward Gauss-Seidel sweep over the groups per outer iteration,
     each group solved by Jacobi-preconditioned conjugate gradients. Finite-difference
     coupling [A / (h_i / D_i + h_j / D_j)] between face-sharing nodes, Marshak vacuum
     ([J = phi / 2]) on the outer faces. [init] gives each region's starting spectrum
-    ([R][G], e.g. the network solution). When [init_phi] is provided with matching
-    dimensions ([G][N]), skips the broad-group start and warm-starts directly from it.
-    Stops when k changes by less than [tol] and the node fission source by less than
-    [10 tol], or after [max_outer] iterations. *)
+    ([R][G], e.g. the network solution). Always runs a 12-group broad start to converge
+    the branch's eigenvalue and global spatial tilt rapidly; when [init_phi] is provided
+    with matching dimensions ([G][N]), the broad start warm-starts from collapsed
+    [init_phi] and fine groups are rescaled by the broad-group spatial ratio rather than
+    cold-prolonged from [init]. Stops when k changes by less than [tol] and the region
+    spectra L1 change by less than [10 tol], or after [max_outer] iterations. *)
 val solve
   :  ?log:Atome_log.t
   -> ?max_outer:int
@@ -100,4 +101,4 @@ val solve
   -> layout
   -> region_data array
   -> init:float array array
-  -> (solution, string) result
+  -> (solution, Atome_error.Core_spectrum.t) result

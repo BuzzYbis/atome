@@ -24,6 +24,7 @@ pub mod error;
 mod gpu;
 mod host_hw;
 pub mod logging;
+mod pin_tilt;
 mod precision;
 mod profiling;
 mod validation;
@@ -63,18 +64,18 @@ pub(crate) use profiling::build_deplete_prof_mesh as build_deplete_rz_mesh;
 pub use verify::{ContractsSummary, run_verify_contracts};
 
 // - functions section                                                                - //
-fn strip_vtk_and_raw_in_dir(dir: &Path, in_transient_demo: bool) -> Result<(), String> {
+fn strip_vtk_and_raw_in_dir(dir: &Path, in_transient_demo: bool) -> CliResult<()> {
     if !dir.exists() {
         return Ok(());
     }
     for sub in ["hexz", "rz", "spx_3d"] {
         let p = dir.join(sub);
         if p.exists() {
-            fs::remove_dir_all(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+            fs::remove_dir_all(&p)?;
         }
     }
-    for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
         let p = entry.path();
         if p.is_dir() {
             let sub_is_transient =
@@ -90,13 +91,13 @@ fn strip_vtk_and_raw_in_dir(dir: &Path, in_transient_demo: bool) -> Result<(), S
             Some("timeseries_bdf2.csv" | "spx_assembly_summary.csv")
         ) || (in_transient_demo && name == Some("timeseries.csv"));
         if drop_ext || drop_raw {
-            fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+            fs::remove_file(&p)?;
         }
     }
     Ok(())
 }
 
-fn strip_non_report_artifacts(dir: &Path) -> Result<(), String> {
+fn strip_non_report_artifacts(dir: &Path) -> CliResult<()> {
     let in_transient_demo =
         dir.file_name().and_then(|s| s.to_str()) == Some("transient_demo");
     strip_vtk_and_raw_in_dir(dir, in_transient_demo)
@@ -143,7 +144,7 @@ pub fn run_report_assets_with_config(
     for d in [
         &viz_dir, &eig_dir, &dep_dir, &th_dir, &trans_dir, &kgh_dir, &m7a_dir, &m7b_dir,
     ] {
-        strip_non_report_artifacts(d)?;
+        strip_non_report_artifacts(d).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -158,15 +159,9 @@ pub fn run_report_assets(out_dir: &Path) -> Result<(), String> {
     run_report_assets_with_config(out_dir, &SimPrecision::standard())
 }
 
-/// Dispatches `inspect-bundle` and `two-group-kinf` CLI commands.
-fn dispatch_inspect_or_kinf(cmd: &str, dir: &str) -> ExitCode {
-    let bundle = match atome_io::load_bundle(Path::new(dir)) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("bundle error: {e:?}");
-            return ExitCode::from(1);
-        }
-    };
+/// Dispatches `inspect-bundle` and `verify-2g-kinf` CLI commands using typed [`CliError`].
+fn dispatch_inspect_or_kinf(cmd: &str, dir: &str) -> CliResult<()> {
+    let bundle = atome_io::load_bundle(Path::new(dir))?;
     if cmd == "inspect-bundle" {
         println!(
             "bundle ok: lib={} schema={} groups={} nuclides={} regions={}",
@@ -176,188 +171,136 @@ fn dispatch_inspect_or_kinf(cmd: &str, dir: &str) -> ExitCode {
             bundle.nuclides().len(),
             bundle.manifest().region_ids.len()
         );
-        return ExitCode::SUCCESS;
+        return Ok(());
     }
     let xs_prov = BondarenkoXsProvider::new(&bundle);
     let zais = [922_350_u32, 110_230_u32];
     let dens = [0.005_f64, 0.02_f64];
     let temps = [750.0_f64, 700.0_f64];
-    match xs_prov
-        .evaluate_cell_macro_xs(0, &zais, &dens, &temps, None)
-        .and_then(|xs| two_group_kinf(&xs, 0))
-    {
-        Ok(kinf) => {
-            println!("two_group_kinf={kinf:.15}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            tracing::error!(error = ?e, "xs/kinf error");
-            ExitCode::from(1)
-        }
-    }
+    let xs = xs_prov.evaluate_cell_macro_xs(0, &zais, &dens, &temps, None)?;
+    let kinf = two_group_kinf(&xs, 0)?;
+    println!("two_group_kinf={kinf:.15}");
+    Ok(())
 }
 
 /// Parses `--precision` and granular override flags starting at `args[3]`.
-fn parse_demo_prec(args: &[String]) -> Result<SimPrecision, String> {
+fn parse_demo_prec(args: &[String]) -> CliResult<SimPrecision> {
     let mut prec = SimPrecision::standard();
     let mut i = 3_usize;
     while i < args.len() {
-        if !precision::parse_precision_flag(args, &mut i, &mut prec)? {
-            return Err(format!("unknown flag '{}'", args[i]));
+        let matched = precision::parse_precision_flag(args, &mut i, &mut prec)
+            .map_err(CliError::Usage)?;
+        if !matched {
+            return Err(CliError::Usage(format!("unknown flag '{}'", args[i])));
         }
     }
     Ok(prec)
 }
 
 /// Dispatches `viz-demo`, `solve-eigen-demo`, `deplete-demo`, `th-demo`, `transient-demo`, `kgh-bench`, and `report-assets`.
-fn dispatch_demo_command(cmd: &str, dir: &str, args: &[String]) -> ExitCode {
-    let prec = match parse_demo_prec(args) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(cmd, error = %e, "argument error");
-            return ExitCode::from(2);
-        }
-    };
+fn dispatch_demo_command(cmd: &str, dir: &str, args: &[String]) -> CliResult<()> {
+    let prec = parse_demo_prec(args)?;
     let path = Path::new(dir);
     let mut backend = ComputeBackend::Cpu;
     match cmd {
-        "viz-demo" => match run_viz_demo_with_config(path, &prec, &mut backend) {
-            Ok(()) => {
-                println!("viz-demo exported to {dir}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                tracing::error!(cmd = "viz-demo", error = %e, "command failed");
-                ExitCode::from(1)
-            }
-        },
-        "solve-eigen-demo" => {
-            match run_solve_eigen_demo_with_config(path, &prec, &mut backend) {
-                Ok((k_fwd, k_adj, beta_eff, lambda_gen)) => {
-                    println!(
-                        "solve-eigen-demo ok: k_fwd={k_fwd:.12} k_adj={k_adj:.12} beta_eff_pcm={:.3} lambda_gen_s={lambda_gen:.4e} -> {dir}",
-                        beta_eff * 1.0e5
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    tracing::error!(cmd = "solve-eigen-demo", error = %e, "command failed");
-                    ExitCode::from(1)
-                }
-            }
+        "viz-demo" => {
+            run_viz_demo_with_config(path, &prec, &mut backend)?;
+            println!("viz-demo exported to {dir}");
         }
-        "deplete-demo" => match run_deplete_demo_with_config(path, &prec, &mut backend) {
-            Ok((k_boc, k_eoc, br_boc)) => {
-                println!(
-                    "deplete-demo ok: k_boc={k_boc:.8} k_eoc={k_eoc:.8} br_boc={br_boc:.6} -> {dir}"
-                );
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                tracing::error!(cmd = "deplete-demo", error = %e, "command failed");
-                ExitCode::from(1)
-            }
-        },
-        "th-demo" => match run_th_demo_with_config(path, &prec, &mut backend) {
-            Ok((k_hot, aa_iters, bal_err)) => {
-                println!(
-                    "th-demo ok: k_hot={k_hot:.8} aa_iters={aa_iters} energy_bal_rel={bal_err:.3e} -> {dir}"
-                );
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                tracing::error!(cmd = "th-demo", error = %e, "command failed");
-                ExitCode::from(1)
-            }
-        },
+        "solve-eigen-demo" => {
+            let (k_fwd, k_adj, beta_eff, lambda_gen) =
+                run_solve_eigen_demo_with_config(path, &prec, &mut backend)?;
+            println!(
+                "solve-eigen-demo ok: k_fwd={k_fwd:.12} k_adj={k_adj:.12} beta_eff_pcm={:.3} lambda_gen_s={lambda_gen:.4e} -> {dir}",
+                beta_eff * 1.0e5
+            );
+        }
+        "deplete-demo" => {
+            let (k_boc, k_eoc, br_boc) =
+                run_deplete_demo_with_config(path, &prec, &mut backend)?;
+            println!(
+                "deplete-demo ok: k_boc={k_boc:.8} k_eoc={k_eoc:.8} br_boc={br_boc:.6} -> {dir}"
+            );
+        }
+        "th-demo" => {
+            let (k_hot, aa_iters, bal_err) =
+                run_th_demo_with_config(path, &prec, &mut backend)?;
+            println!(
+                "th-demo ok: k_hot={k_hot:.8} aa_iters={aa_iters} energy_bal_rel={bal_err:.3e} -> {dir}"
+            );
+        }
         "transient-demo" => {
-            match demos::transient::run_transient_demo_with_config(
-                path,
-                &prec,
-                &mut backend,
-            ) {
-                Ok((peak_err_pct, energy_err_pct, null_drift)) => {
-                    println!(
-                        "transient-demo ok: peak_err_pct={peak_err_pct:.4} energy_err_pct={energy_err_pct:.4} null_drift={null_drift:.3e} -> {dir}"
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    tracing::error!(cmd = "transient-demo", error = %e, "command failed");
-                    ExitCode::from(1)
-                }
-            }
+            let (peak_err_pct, energy_err_pct, null_drift) =
+                demos::transient::run_transient_demo_with_config(
+                    path,
+                    &prec,
+                    &mut backend,
+                )?;
+            println!(
+                "transient-demo ok: peak_err_pct={peak_err_pct:.4} energy_err_pct={energy_err_pct:.4} null_drift={null_drift:.3e} -> {dir}"
+            );
         }
         "kgh-bench" => {
-            match demos::transient::run_kgh_bench_with_config(path, &prec, &mut backend) {
-                Ok((k_c, g_c, h_c)) => {
-                    println!(
-                        "kgh-bench ok: k={k_c:.4} pcm/K g={g_c:.4} pcm/K h={h_c:.4} pcm/% -> {dir}"
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    tracing::error!(cmd = "kgh-bench", error = %e, "command failed");
-                    ExitCode::from(1)
-                }
-            }
+            let (k_c, g_c, h_c) =
+                demos::transient::run_kgh_bench_with_config(path, &prec, &mut backend)?;
+            println!(
+                "kgh-bench ok: k={k_c:.4} pcm/K g={g_c:.4} pcm/K h={h_c:.4} pcm/% -> {dir}"
+            );
         }
-        _ => match run_report_assets_with_config(path, &prec) {
-            Ok(()) => {
-                println!(
-                    "report-assets exported to {dir} (tier={})",
-                    prec.tier.as_str()
-                );
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                tracing::error!(cmd = "report-assets", error = %e, "command failed");
-                ExitCode::from(1)
-            }
-        },
+        _ => {
+            run_report_assets_with_config(path, &prec)?;
+            println!(
+                "report-assets exported to {dir} (tier={})",
+                prec.tier.as_str()
+            );
+        }
     }
+    Ok(())
 }
 
 /// Dispatches `nem-cmfd-bench` accuracy, cusping, sector, and `ECCO-33` benchmark subcommands.
-fn dispatch_nem_cmfd_command(args: &[String]) -> ExitCode {
-    let Some(dir) = args.get(2) else {
-        eprintln!(
+fn dispatch_nem_cmfd_command(args: &[String]) -> CliResult<()> {
+    let dir = args.get(2).ok_or_else(|| {
+        CliError::Usage(
             "usage: atome-cli nem-cmfd-bench <out_dir> [--precision tier] [--fast]"
-        );
-        return ExitCode::from(2);
-    };
-    let prec = match parse_demo_prec(args) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(cmd = "nem-cmfd-bench", error = %e, "argument error");
-            return ExitCode::from(2);
-        }
-    };
+                .to_string(),
+        )
+    })?;
+    let prec = parse_demo_prec(args)?;
     let mut backend = ComputeBackend::Cpu;
-    match benchmarks::nem_cmfd::run_nem_cmfd_bench_with_config(
+    let s = benchmarks::nem_cmfd::run_nem_cmfd_bench_with_config(
         Path::new(dir),
         &prec,
         &mut backend,
-    ) {
-        Ok(s) => {
-            println!(
-                "nem-cmfd-bench ok: conv_ax_red={:.2}x ecco33_1g={:.2}x/{:.2}x ecco33_2g={:.2}x/{:.2}x spx_nem_k1={:.6} adj_pcm={:.2e} max_dp={:.3}% cusp_worth={:.1}pcm ({:.2}s)",
-                s.min_axial_err_reduction_x,
-                s.ecco33_1g_sweep_red_x,
-                s.ecco33_1g_speedup_x,
-                s.ecco33_2g_sweep_red_x,
-                s.ecco33_2g_speedup_x,
-                s.spx_nem_k_conf1,
-                s.spx_nem_adj_mismatch_pcm,
-                s.spx_max_power_diff_pct,
-                s.cusping_total_worth_pcm,
-                s.wall_time_s
-            );
-            ExitCode::SUCCESS
+    )?;
+    println!(
+        "nem-cmfd-bench ok: conv_ax_red={:.2}x ecco33_1g={:.2}x/{:.2}x ecco33_2g={:.2}x/{:.2}x spx_nem_k1={:.6} adj_pcm={:.2e} max_dp={:.3}% cusp_worth={:.1}pcm ({:.2}s)",
+        s.min_axial_err_reduction_x,
+        s.ecco33_1g_sweep_red_x,
+        s.ecco33_1g_speedup_x,
+        s.ecco33_2g_sweep_red_x,
+        s.ecco33_2g_speedup_x,
+        s.spx_nem_k_conf1,
+        s.spx_nem_adj_mismatch_pcm,
+        s.spx_max_power_diff_pct,
+        s.cusping_total_worth_pcm,
+        s.wall_time_s
+    );
+    Ok(())
+}
+
+/// Converts a [`CliResult`] from a top-level command into a process [`ExitCode`], logging
+/// runtime errors via `tracing` and printing usage errors to `stderr`.
+fn finish_cli_result(cmd: &str, res: CliResult<()>) -> ExitCode {
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err @ CliError::Usage(_)) => {
+            eprintln!("{err}");
+            err.exit_code()
         }
-        Err(e) => {
-            tracing::error!(cmd = "nem-cmfd-bench", error = %e, "command failed");
-            ExitCode::from(1)
+        Err(err) => {
+            tracing::error!(cmd, error = %err, "command failed");
+            err.exit_code()
         }
     }
 }
@@ -395,19 +338,23 @@ pub fn run() -> ExitCode {
     match cmd {
         "verify-contracts" => verify::contracts::dispatch_verify_contracts(&args),
         "inspect-bundle" | "verify-2g-kinf" => {
-            let Some(dir) = args.get(2) else {
-                eprintln!("usage: atome-cli {cmd} <bundle_dir>");
-                return ExitCode::from(2);
-            };
-            dispatch_inspect_or_kinf(cmd, dir)
+            let res = args
+                .get(2)
+                .ok_or_else(|| {
+                    CliError::Usage(format!("usage: atome-cli {cmd} <bundle_dir>"))
+                })
+                .and_then(|dir| dispatch_inspect_or_kinf(cmd, dir));
+            finish_cli_result(cmd, res)
         }
         "viz-demo" | "solve-eigen-demo" | "deplete-demo" | "th-demo"
         | "transient-demo" | "kgh-bench" | "report-assets" => {
-            let Some(dir) = args.get(2) else {
-                eprintln!("usage: atome-cli {cmd} <out_dir>");
-                return ExitCode::from(2);
-            };
-            dispatch_demo_command(cmd, dir, &args)
+            let res = args
+                .get(2)
+                .ok_or_else(|| {
+                    CliError::Usage(format!("usage: atome-cli {cmd} <out_dir>"))
+                })
+                .and_then(|dir| dispatch_demo_command(cmd, dir, &args));
+            finish_cli_result(cmd, res)
         }
         "profile" => profiling::dispatch_profile_command(&args),
         "emit-openmc-core" => validation::openmc_decks::dispatch_emit_openmc_core(&args),
@@ -421,7 +368,7 @@ pub fn run() -> ExitCode {
         "transient-3d-bench" => {
             benchmarks::cpu_drivers::dispatch_transient_3d_bench(&args)
         }
-        "nem-cmfd-bench" => dispatch_nem_cmfd_command(&args),
+        "nem-cmfd-bench" => finish_cli_result(cmd, dispatch_nem_cmfd_command(&args)),
         "subchannel-bench" => benchmarks::subchannel_th::dispatch_subchannel_bench(&args),
         "pin-cutout-bench" => benchmarks::pin_cutout::dispatch_pin_cutout_bench(&args),
         "pin-cutout-replot" => {

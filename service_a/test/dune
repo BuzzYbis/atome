@@ -15,6 +15,7 @@
   atome_units
   atome_endf
   atome_bundle
+  stdlib_upstream_compatible
   ppx_log.types
   unix
   alcotest

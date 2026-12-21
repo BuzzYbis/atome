@@ -530,6 +530,13 @@ pub fn build_quadrature(
     for a in &mut angles {
         a.weight *= inv_w;
     }
+    let weights: Vec<f64> = angles.iter().map(|a| a.weight).collect();
+    let mu: Vec<f64> = angles.iter().map(|a| a.dir[0]).collect();
+    let eta: Vec<f64> = angles.iter().map(|a| a.dir[1]).collect();
+    let xi: Vec<f64> = angles.iter().map(|a| a.dir[2]).collect();
+    atome_kernel::transport::validate_sn_quadrature_f64(
+        &weights, &mu, &eta, &xi, 1.0, 1.0e-12,
+    )?;
     Ok(angles)
 }
 
@@ -665,7 +672,7 @@ fn map_edges_2d(
     for (f_idx, f) in base.faces().iter().enumerate() {
         if let FaceKind::Boundary(bc) = &f.kind {
             match bc {
-                BoundaryCond::DirichletZero => {}
+                BoundaryCond::DirichletZero | BoundaryCond::Vacuum => {}
                 BoundaryCond::Albedo(a) if a.iter().all(|&v| v == 0.0) => {}
                 _ => {
                     return Err(NeutronicsError::InvalidInput(
@@ -1210,7 +1217,7 @@ impl<'a> SnProblem<'a> {
             .par_chunks_mut(n_moms)
             .enumerate()
             .for_each(|(cell, dst_slice)| {
-                let chi_g = self.xs.chi[cell * ng + g];
+                let chi_g = self.xs.chi(cell, g);
                 let mat = u32_to_usize(self.cell_mat[cell]);
                 let tables = &self.mats_scaled[mat];
                 for m in 0..n_moms {
@@ -1390,10 +1397,9 @@ impl<'a> SnProblem<'a> {
 
     /// Computes cell-wise `4`-DOF fission source moments `sum_g nu_sig_f[c, g] * phi_0[c, g]`.
     fn compute_fission_dofs(&self, phi_lm: &[Vec<[f64; 4]>], fiss_dofs: &mut [[f64; 4]]) {
-        let ng = self.ng;
         let n_moms = self.n_moms;
         fiss_dofs.par_iter_mut().enumerate().for_each(|(cell, f)| {
-            let nsf = &self.xs.nu_sig_f[cell * ng..(cell + 1) * ng];
+            let nsf = self.xs.cell_nu_sig_f(cell);
             let mut acc = [0.0_f64; 4];
             for (g, &vg) in nsf.iter().enumerate() {
                 if vg != 0.0 {
@@ -1547,13 +1553,8 @@ impl<'a> SnProblem<'a> {
             k_init
         } else {
             for (g, pg) in phi_lm.iter_mut().enumerate() {
-                let init_v = self
-                    .xs
-                    .chi
-                    .iter()
-                    .skip(g)
-                    .step_by(ng)
-                    .copied()
+                let init_v = (0..self.xs.n_cells)
+                    .map(|c| self.xs.chi(c, g))
                     .sum::<f64>()
                     .max(1.0e-3);
                 for slot in pg.chunks_exact_mut(self.n_moms) {
@@ -1572,7 +1573,9 @@ impl<'a> SnProblem<'a> {
         let mut prev_phi0 = vec![0.0_f64; nc * ng];
         let mut prev_fiss0 = vec![0.0_f64; nc];
 
-        let n_workers = rayon::current_num_threads().min(self.angles.len()).max(1);
+        // Fixed thread-count-independent angle-partition count preserves Gate 3 thread-invariant
+        // FP64 reduction order (`ATOME-FP-CONTRACT`) and bounds scratch RAM on high-core hosts.
+        let n_workers = 8_usize.min(self.angles.len()).max(1);
         let mut workers: Vec<AngleGroupAcc> = (0..n_workers)
             .map(|_| AngleGroupAcc {
                 phi: vec![[0.0; 4]; nc * self.n_moms],
@@ -1737,17 +1740,27 @@ impl<'a> SnProblem<'a> {
         let p_tot: f64 = fiss_dofs.iter().zip(vols).map(|(f, &v)| f[0] * v).sum();
 
         let mut net_rem = 0.0_f64;
+        let mat_col_sums: Vec<f64> = self
+            .mats_scaled
+            .iter()
+            .flat_map(|m| {
+                let s0 = &m[0];
+                (0..ng).map(move |g| {
+                    let mut sum = 0.0_f64;
+                    for dst in 0..ng {
+                        sum += s0[dst * ng + g];
+                    }
+                    sum
+                })
+            })
+            .collect();
         for (c, &v) in vols.iter().enumerate() {
             let mat = u32_to_usize(self.cell_mat[c]);
-            let s0 = &self.mats_scaled[mat][0];
+            let cs_base = mat * ng;
             for g in 0..ng {
                 let p = phi_lm[g][c * n_moms][0];
                 let st = self.sig_t_eff[c * ng + g];
-                let mut col_sum = 0.0_f64;
-                for dst in 0..ng {
-                    col_sum += s0[dst * ng + g];
-                }
-                net_rem += v * (st - col_sum) * p;
+                net_rem += v * (st - mat_col_sums[cs_base + g]) * p;
             }
         }
 
@@ -1845,8 +1858,8 @@ impl<'a> SnProblem<'a> {
                         d_neighbor_cm,
                     } => {
                         let pj = phi_mg[neighbor * ng + g];
-                        let d0_i = self.xs.d0[i * ng + g].max(1.0e-6);
-                        let d0_j = self.xs.d0[neighbor * ng + g].max(1.0e-6);
+                        let d0_i = self.xs.d0(i, g).max(1.0e-6);
+                        let d0_j = self.xs.d0(neighbor, g).max(1.0e-6);
                         let h_f = f.d_owner_cm + d_neighbor_cm;
                         let d_od_i = d0_i + theta * h_f;
                         let d_od_j = d0_j + theta * h_f;
@@ -1880,8 +1893,8 @@ impl<'a> SnProblem<'a> {
                 let mut sym_vals = vec![0.0_f64; nnz];
                 for (c, &v) in vols.iter().enumerate() {
                     let diag_slot = self.pattern.diag_slot(c);
-                    let sig_t = self.xs.sig_t[c * ng + g];
-                    let s_gg = self.xs.sig_s0_cells[c].diag_entry(g);
+                    let sig_t = self.xs.sig_t(c, g);
+                    let s_gg = self.xs.sig_s0_cell(c).diag_entry(g);
                     let term = v * (sig_t - s_gg).max(1.0e-12);
                     vals[diag_slot] += term;
                     sym_vals[diag_slot] += term;
@@ -1894,7 +1907,7 @@ impl<'a> SnProblem<'a> {
                     }
                     let af = a_faces[f_idx * ng + g];
                     let bf = b_faces[f_idx * ng + g];
-                    match (f.kind.clone(), *slot) {
+                    match (&f.kind, *slot) {
                         (
                             FaceKind::Interior { .. },
                             crate::sp3::FaceSparsitySlots::Interior {
@@ -1954,8 +1967,9 @@ impl<'a> SnProblem<'a> {
         for _sweep in 0..n_mg_sweeps {
             for (c, f_out) in fiss_mg.iter_mut().enumerate() {
                 let mut f_val = 0.0_f64;
+                let nsf_c = self.xs.cell_nu_sig_f(c);
                 for g in 0..ng {
-                    f_val += self.xs.nu_sig_f[c * ng + g] * phi_mg[c * ng + g];
+                    f_val += nsf_c[g] * phi_mg[c * ng + g];
                 }
                 *f_out = f_val;
             }
@@ -1970,8 +1984,7 @@ impl<'a> SnProblem<'a> {
                             s_off += val * phi_mg[c * ng + src_g];
                         }
                     }
-                    rhs_g[c] =
-                        vols[c] * (self.xs.chi[c * ng + g] * inv_k * f_val + s_off);
+                    rhs_g[c] = vols[c] * (self.xs.chi(c, g) * inv_k * f_val + s_off);
                     x_g[c] = phi_mg[c * ng + g];
                 }
                 bicgstab_csr_precond(
@@ -2042,7 +2055,7 @@ impl<'a> SnProblem<'a> {
             for g in 0..ng {
                 let p = phi_buf[c * ng + g];
                 p_sum += p;
-                f_sum += self.xs.nu_sig_f[c * ng + g] * p;
+                f_sum += self.xs.nu_sig_f(c, g) * p;
                 let mut col_sum = 0.0_f64;
                 for dst in 0..ng {
                     col_sum += s0[dst * ng + g];
@@ -2064,9 +2077,9 @@ impl<'a> SnProblem<'a> {
             }
             let i = f.owner;
             let pi_1g = phi_1g[i];
-            match (f.kind.clone(), *slot) {
+            match (&f.kind, *slot) {
                 (
-                    FaceKind::Interior { neighbor, .. },
+                    &FaceKind::Interior { neighbor, .. },
                     crate::sp3::FaceSparsitySlots::Interior {
                         k_ii,
                         k_jj,
@@ -2317,7 +2330,7 @@ fn build_scaled_scatter_mats(
     let ng = xs.n_groups;
     let nc = xs.n_cells;
     let l_max = order.max_l();
-    let mut sig_t_eff = xs.sig_t.clone();
+    let mut sig_t_eff = xs.expand_state_array(xs.state_sig_t(), ng);
 
     if matches!(order, SnScatterOrder::P0Transport) {
         // Deduplicate by s0 CSR bit-pattern + (sig_t - sig_tr) adjustment on the diagonal.
@@ -2327,11 +2340,13 @@ fn build_scaled_scatter_mats(
         let mut cell_mat = Vec::with_capacity(nc);
         let mut mats = Vec::new();
         for c in 0..nc {
-            let s0_csr = &xs.sig_s0_cells[c];
+            let s0_csr = xs.sig_s0_cell(c);
+            let st_c = xs.cell_sig_t(c);
+            let str_c = xs.cell_sig_tr(c);
             let mut diag_adj = Vec::with_capacity(ng);
             for g in 0..ng {
-                let st = xs.sig_t[c * ng + g];
-                let str_g = xs.sig_tr[c * ng + g];
+                let st = st_c[g];
+                let str_g = str_c[g];
                 let st_eff = if str_g > 0.0 && str_g.is_finite() {
                     str_g
                 } else {
@@ -2359,7 +2374,7 @@ fn build_scaled_scatter_mats(
                     {
                         dense0[dst * ng + u32_to_usize(src_u)] = v;
                     }
-                    let d_tr = xs.sig_t[c * ng + dst] - sig_t_eff[c * ng + dst];
+                    let d_tr = st_c[dst] - sig_t_eff[c * ng + dst];
                     dense0[dst * ng + dst] -= d_tr;
                 }
                 mats.push(vec![dense0]);
@@ -2412,9 +2427,11 @@ fn build_scaled_scatter_mats(
         let base_u = u32_to_usize(base_id);
         let s0_base = &an.mats[base_u][0];
         let s1_out = &s1_out_by_mat[base_u];
+        let st_c = xs.cell_sig_t(c);
+        let str_c = xs.cell_sig_tr(c);
         for g in 0..ng {
-            let st = xs.sig_t[c * ng + g];
-            let str_v = xs.sig_tr[c * ng + g];
+            let st = st_c[g];
+            let str_v = str_c[g];
             let sig_t_j = str_v + s1_out[g];
             let dt = if str_v > 0.0
                 && sig_t_j.is_finite()

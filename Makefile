@@ -64,6 +64,7 @@ NEM_TL           ?=
 
 GPU_SUITE        ?= all
 GPU_SLOT         ?= g4
+TEST_GPU_SLOT    ?= auto
 GPU_DEVICE       ?= 0
 GPU_PRECISION    ?= ultra
 GPU_PHASE        ?= all
@@ -91,6 +92,9 @@ CUTOUT_CLUSTER   ?= both
 UQ_MODE          ?= fixed
 UQ_BACKEND       ?= gpu-batched
 UQ_LANES         ?= 32
+BACKEND          ?=
+M8C_REPORT_STAGES ?=
+M8C_REPORT_REPLICAS ?=
 OPENMC_PRESETS   ?= all
 OPENMC_MODE      ?= hom
 OPENMC_DIR       ?=
@@ -150,6 +154,7 @@ ABS_OPENMC_DIR      := $(if $(OPENMC_DIR),$(abspath $(OPENMC_DIR)),)
 EFFECTIVE_3D_BUNDLE := $(or $(ABS_BUNDLE),$(DEFAULT_JEFF_BUNDLE))
 
 COMMON_PREC_OVERRIDES := \
+	$(if $(filter 1 true yes,$(FAST)),--fast,) \
 	$(if $(HEX_SUBDIV),--hex-subdiv "$(HEX_SUBDIV)",) \
 	$(if $(SUBDIVISION),--subdivision "$(SUBDIVISION)",) \
 	$(if $(NZ),--nz "$(NZ)",) \
@@ -166,8 +171,7 @@ COMMON_PREC_OVERRIDES := \
 	$(if $(FLUX_TOL),--flux-tol "$(FLUX_TOL)",) \
 	$(if $(TH_TOL),--th-tol "$(TH_TOL)",) \
 	$(if $(filter 1 true yes,$(SKIP_VTK)),--skip-vtk,) \
-	$(if $(filter 1 true yes,$(FULL_117K)),--full-117k,) \
-	$(if $(filter 1 true yes,$(FAST)),--fast,)
+	$(if $(filter 1 true yes,$(FULL_117K)),--full-117k,)
 
 PRECISION_ARGS     := --precision "$(PRECISION)" $(COMMON_PREC_OVERRIDES)
 GPU_PRECISION_ARGS := --precision "$(GPU_PRECISION)" $(COMMON_PREC_OVERRIDES)
@@ -262,13 +266,13 @@ nem-bench: ## Run 33G NEM steady-state CPU benchmarks (NEM_TOL=precision|basic|p
 			ATOME_NEM_DIAG="$(NEM_DIAG)" ATOME_M10_NEM_TOL="$(NEM_TOL)" \
 			$(if $(filter-out 0,$(NEM_PROFILE)),ATOME_NEM_PROFILE="$(NEM_PROFILE)",) \
 			$(if $(NEM_TL),ATOME_NEM_TL="$(NEM_TL)",) \
-			$(KEEP_AWAKE) cargo test --release -p atome-cli --locked m10_nem33g_diag -- --ignored --nocapture; \
+			$(KEEP_AWAKE) cargo test --release -p atome-cli $(CLI_FEATURES) --locked m10_nem33g_diag -- --ignored --nocapture; \
 	else \
 		cd "$(SERVICE_B_DIR)" && RUSTFLAGS="-C target-cpu=native $${RUSTFLAGS:-}" \
 			ATOME_M10_NEM_TRI1="$(NEM_TRI1)" ATOME_M10_NEM_TOL="$(NEM_TOL)" \
 			$(if $(filter-out 0,$(NEM_PROFILE)),ATOME_NEM_PROFILE="$(NEM_PROFILE)",) \
 			$(if $(NEM_TL),ATOME_NEM_TL="$(NEM_TL)",) \
-			$(KEEP_AWAKE) cargo test --release -p atome-cli --locked m10_cpu_reference_nem33g_tri1 -- --ignored --nocapture; \
+			$(KEEP_AWAKE) cargo test --release -p atome-cli $(CLI_FEATURES) --locked m10_cpu_reference_nem33g_tri1 -- --ignored --nocapture; \
 	fi
 
 gpu: ## Run GPU simulations locally on CUDA (GPU_SUITE=all|oracle|kernels|bepu|cutout|ce|hero, GPU_PRECISION=ultra|extreme)
@@ -360,7 +364,7 @@ fmt-check: ## Check formatting and 90-column style across Service A and Service 
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) build @fmt
 	cd "$(SERVICE_B_DIR)" && cargo fmt --all -- --check
 	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo fmt -- --check
-	./scripts/check_rust_style.sh
+	"$(ROOT_DIR)/scripts/check_rust_style.sh"
 
 clippy: ## Run strict workspace Clippy (--all-targets -D warnings)
 	cd "$(SERVICE_B_DIR)" && cargo clippy --workspace --all-targets -- -D warnings
@@ -373,13 +377,13 @@ lint: fmt-check clippy ## Run formatting checks and strict Clippy lints
 test-a: ## Run Service A unit and QCheck tests (release -O3)
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) runtest --profile release
 
-test-b: ## Run Service B locked workspace tests
-	cd "$(SERVICE_B_DIR)" && cargo test --workspace --locked
+test-b: ## Run Service B locked workspace tests (reusing Service A release binary if built)
+	cd "$(SERVICE_B_DIR)" && $(if $(wildcard $(SERVICE_A_DIR)/_build/default/bin/main.exe),ATOME_SERVICE_A_BIN="$(SERVICE_A_DIR)/_build/default/bin/main.exe",) cargo test --workspace --locked
 
 test-cross: service-a ## Run Service B tests wired to the Service A binary
 	cd "$(SERVICE_B_DIR)" && ATOME_SERVICE_A_BIN="$(SERVICE_A_DIR)/_build/default/bin/main.exe" cargo test --workspace --locked
 
-test: test-a test-b ## Run all Service A and Service B test suites
+test: test-a test-cross ## Run all Service A and Service B (incl. cross-language) test suites
 
 creusot: ## Replay Creusot formal proofs (atome-kernel)
 	cd "$(SERVICE_B_DIR)" && $(KEEP_AWAKE) cargo creusot --replay -p atome-kernel
@@ -404,8 +408,8 @@ cuda-check: ## Verify isolated CUDA feature build, Clippy & unit tests
 	cd "$(SERVICE_B_DIR)" && cargo check -p atome-cli --no-default-features --features cuda --locked
 	cd "$(SERVICE_B_DIR)" && cargo clippy -p atome-cli --no-default-features --features cuda --all-targets -- -D warnings
 	cd "$(SERVICE_B_DIR)" && cargo test -p atome-cli --no-default-features --features cuda cuda_feature_gate --locked
-	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo clippy --all-targets --features cuda -- -D warnings
-	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo test --features cuda
+	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo clippy --all-targets --features cuda --locked -- -D warnings
+	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo test --features cuda --locked
 
 check: fmt-check clippy test creusot ## Fast pre-push gate (fmt, clippy, tests, Creusot replay)
 
@@ -510,7 +514,7 @@ cuda-probe: ## Probe attached NVIDIA GPU, CUDA driver/NVRTC & ECC status
 	$(CUDA_RUN) cuda-probe
 
 cuda-test-gpu: ## Run GPU test suite on attached CUDA device via scripts/gpu_bench
-	$(KEEP_AWAKE) "$(ROOT_DIR)/scripts/gpu_bench" auto --mode tests
+	$(KEEP_AWAKE) "$(ROOT_DIR)/scripts/gpu_bench" "$(TEST_GPU_SLOT)" --mode tests
 
 cuda-verify-oracle: ## Verify GPU SP3/CRAM-16/Tier-2b kernels against CPU oracle in $(ORACLE_DIR)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
@@ -528,11 +532,23 @@ bepu-hero-gpu: ## Flagship G4 hero BEPU simulation on CUDA (--strict-g4)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	$(CUDA_RUN_AWAKE) bepu-hero "$(ABS_OUT_DIR)/m8c_g4_hero_gpu" --regime "$(G4_REGIME)" --replicas "$(G4_REPLICAS)" $(if $(G4_LANES),--lanes "$(G4_LANES)",) --backend gpu --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" --strict-g4 $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
-pin-cutout-bench-gpu: core-map ## Tier 3 local explicit pin-mesh cutout benchmark on CUDA
+pin-cutout-bench-gpu: ## Tier 3 local explicit pin-mesh cutout benchmark on CUDA
+	@if [ ! -f "$(ROOT_DIR)/data/core_maps/superphenix_919.json" ] || [ ! -f "$(ROOT_DIR)/data/core_maps/superphenix_919_nominal.json" ] || [ ! -f "$(ROOT_DIR)/data/core_maps/superphenix_919_c1d.json" ]; then \
+		mkdir -p "$(ROOT_DIR)/data/core_maps"; \
+		$(CUDA_RUN) emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919.json" --preset cmp; \
+		$(CUDA_RUN) emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919_nominal.json" --preset nominal; \
+		$(CUDA_RUN) emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919_c1d.json" --preset c1d; \
+	fi
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	$(CUDA_RUN_AWAKE) pin-cutout-bench "$(ABS_OUT_DIR)/m9_bench" --cluster "$(CUTOUT_CLUSTER)" --backend gpu --device "$(GPU_DEVICE)" $(GPU_PRECISION_ARGS) $(if $(ABS_BUNDLE),--bundle "$(ABS_BUNDLE)",)
 
-spx-ce-bench-gpu: core-map ## CMP/C1D/Nominal Superphenix vs OpenMC CE scorecard on CUDA
+spx-ce-bench-gpu: ## CMP/C1D/Nominal Superphenix vs OpenMC CE scorecard on CUDA
+	@if [ ! -f "$(ROOT_DIR)/data/core_maps/superphenix_919.json" ] || [ ! -f "$(ROOT_DIR)/data/core_maps/superphenix_919_nominal.json" ] || [ ! -f "$(ROOT_DIR)/data/core_maps/superphenix_919_c1d.json" ]; then \
+		mkdir -p "$(ROOT_DIR)/data/core_maps"; \
+		$(CUDA_RUN) emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919.json" --preset cmp; \
+		$(CUDA_RUN) emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919_nominal.json" --preset nominal; \
+		$(CUDA_RUN) emit-core-map "$(ROOT_DIR)/data/core_maps/superphenix_919_c1d.json" --preset c1d; \
+	fi
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
 	$(CUDA_RUN_AWAKE) spx-ce-bench "$(ABS_OUT_DIR)/spx_ce_bench" \
 		--presets "$(SPX_PRESETS)" --backend gpu --device "$(GPU_DEVICE)" --ptx-cache "$(ABS_PTX_CACHE_DIR)" $(GPU_PRECISION_ARGS) \
@@ -541,7 +557,7 @@ spx-ce-bench-gpu: core-map ## CMP/C1D/Nominal Superphenix vs OpenMC CE scorecard
 
 uq-ensemble-gpu: ## UQ ensemble on CUDA (UQ_BACKEND=gpu|gpu-batched, UQ_LANES<=64)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)"
-	$(CUDA_RUN_AWAKE) uq-ensemble "$(ABS_OUT_DIR)/uq_$(UQ_MODE)_$(UQ_BACKEND)" --mode "$(UQ_MODE)" --backend "$(UQ_BACKEND)" --lanes "$(UQ_LANES)" $(PRECISION_ARGS)
+	$(CUDA_RUN_AWAKE) uq-ensemble "$(ABS_OUT_DIR)/uq_$(UQ_MODE)_$(UQ_BACKEND)" --mode "$(UQ_MODE)" --backend "$(UQ_BACKEND)" --lanes "$(UQ_LANES)" $(GPU_PRECISION_ARGS)
 
 report-assets-gpu: ## Run phased GPU suite into $(GPU_RESULTS_DIR)/$(GPU_SLOT)
 	mkdir -p "$(ABS_PTX_CACHE_DIR)" "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
@@ -560,7 +576,7 @@ prune-results: ## Prune VTUs, duplicate GPU SVGs, and unreferenced raw CSVs from
 pack-gpu-results: ## Archive $(GPU_RESULTS_DIR)/$(GPU_SLOT) into export/atome_gpu_$(GPU_SLOT).tar.gz
 	mkdir -p "$(EXPORT_DIR)"
 	"$(ROOT_DIR)/scripts/prune_results.sh" --gpu-slot "$(ABS_GPU_RESULTS_DIR)/$(GPU_SLOT)"
-	tar -czf "$(EXPORT_DIR)/atome_gpu_$(GPU_SLOT).tar.gz" -C "$(ABS_GPU_RESULTS_DIR)" "$(GPU_SLOT)"
+	COPYFILE_DISABLE=1 tar -czf "$(EXPORT_DIR)/atome_gpu_$(GPU_SLOT).tar.gz" -C "$(ABS_GPU_RESULTS_DIR)" "$(GPU_SLOT)"
 	@printf "Packed %s -> export/atome_gpu_%s.tar.gz\nLocal unpack: tar -xzf atome_gpu_%s.tar.gz -C docs/results_gpu && make docs-bench\n" "$(GPU_RESULTS_DIR)/$(GPU_SLOT)" "$(GPU_SLOT)" "$(GPU_SLOT)"
 
 report-gpu: report-assets-gpu docs-bench ## Run GPU suite and compile main_results.pdf & main_benchmarks.pdf
@@ -579,13 +595,13 @@ colab-jeff33: ## Alias for local JEFF-3.3 pipeline (see `make jeff`)
 	$(KEEP_AWAKE) "$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" $(JEFF33_FLAGS)
 
 colab-jeff33-dry-run: ## Preview JEFF-3.3 pipeline (see `make jeff-dry-run`)
-	"$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" --dry-run
+	"$(ROOT_DIR)/scripts/colab_jeff33_pipeline.sh" --dry-run $(JEFF33_FLAGS)
 
 # ---------------------------------------------------------------------------
 ##@ Docs, Core Maps & Bundle Tools
 # ---------------------------------------------------------------------------
 docs-lint: ## Check Typst docs for raw `#ident` leaks and subscript-call traps
-	@perl -ne 'my $$l=$$.; while (/(`[^`\n]*`)/g) { if ($$1 =~ /#[a-zA-Z]/) { print STDERR "$$ARGV:$$l: raw Typst leak in backticks: $$1\n"; $$err=1; } } if (/_"[^"]+"\(/ ) { print STDERR "$$ARGV:$$l: Typst subscript-function-call trap (add space before parenthesis): $$&\n"; $$err=1; } END { exit($$err ? 1 : 0); }' $(DOCS_DIR)/main_*.typ $(DOCS_DIR)/sections_physics/*.typ $(DOCS_DIR)/sections_numerics/*.typ $(DOCS_DIR)/atome_paper.typ
+	@perl -ne 'my $$l=$$.; while (/(`[^`\n]*`)/g) { if ($$1 =~ /#[a-zA-Z]/) { print STDERR "$$ARGV:$$l: raw Typst leak in backticks: $$1\n"; $$err=1; } } if (/_"[^"]+"\(/ ) { print STDERR "$$ARGV:$$l: Typst subscript-function-call trap (add space before parenthesis): $$&\n"; $$err=1; } close ARGV if eof; END { exit($$err ? 1 : 0); }' $(DOCS_DIR)/main_*.typ $(DOCS_DIR)/common/*.typ $(DOCS_DIR)/sections_physics/*.typ $(DOCS_DIR)/sections_numerics/*.typ $(DOCS_DIR)/atome_paper.typ
 
 docs: docs-lint ## Compile all 5 Typst monograph PDFs to export/
 	mkdir -p "$(EXPORT_DIR)"
@@ -613,7 +629,7 @@ report-assets: ## Regenerate $(RESULTS_DIR) SVG/CSV assets for ATOME-REPORT-01
 	fi
 	rm -rf "$(EXPORT_DIR)/.report_assets_staging"
 
-report: report-assets ## Regenerate report assets and compile main_results.pdf & main_guide.pdf
+report: docs-lint report-assets ## Regenerate report assets and compile main_results.pdf & main_guide.pdf
 	mkdir -p "$(EXPORT_DIR)"
 	typst compile "$(DOCS_DIR)/main_results.typ" "$(EXPORT_DIR)/main_results.pdf"
 	typst compile "$(DOCS_DIR)/main_guide.typ" "$(EXPORT_DIR)/main_guide.pdf"
@@ -719,7 +735,7 @@ perf-asm: build-profiling ## Disassemble hot symbol SYM=... with source lines
 			"$$LLVM_BIN/llvm-objdump" -d --start-address="$$START" --stop-address="$$STOP" --demangle --source --line-numbers "$(PROF_BIN)" | sed -n '1,100p'; \
 		done; \
 	else \
-		objdump -d -C "$(PROF_BIN)" | sed -n '1,120p'; \
+		objdump -d -C "$(PROF_BIN)" | sed '120q'; \
 	fi
 
 profile-xctrace: build-profiling ## Save GUI Instruments Time Profiler trace into $(PERF_OUT_DIR)/
@@ -755,11 +771,21 @@ clean-a: ## Clean Service A build artifacts (_build) without touching _opam
 clean-b: ## Clean Service B build artifacts (target/)
 	@if command -v cargo >/dev/null 2>&1; then \
 		cd "$(SERVICE_B_DIR)" && cargo clean; \
+		if [ -d "$(SERVICE_B_DIR)/crates/atome-cuda/target" ]; then \
+			cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo clean; \
+		fi; \
 	else \
-		rm -rf "$(SERVICE_B_DIR)/target"; \
+		rm -rf "$(SERVICE_B_DIR)/target" "$(SERVICE_B_DIR)/crates/atome-cuda/target"; \
 	fi
 
 clean-export: ## Clean contents inside export/ (plus OUT_DIR and PERF_OUT_DIR)
+	@for d in "$(abspath $(EXPORT_DIR))" "$(ABS_OUT_DIR)" "$(ABS_PERF_OUT_DIR)"; do \
+		case "$$d" in \
+			""|"/"|"$(HOME)"|"$(ROOT_DIR)") \
+				echo "error: refusing to remove unsafe directory '$$d'" >&2; \
+				exit 2 ;; \
+		esac; \
+	done
 	@if [ -d "$(EXPORT_DIR)" ]; then find "$(EXPORT_DIR)" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; fi
 	rm -rf "$(ABS_OUT_DIR)" "$(ABS_PERF_OUT_DIR)"
 

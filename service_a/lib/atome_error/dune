@@ -5,4 +5,5 @@
 (library
  (name atome_error)
  (public_name atome_service_a.atome_error)
+ (private_modules error_endf error_validate error_bundle)
  (libraries stdlib_upstream_compatible))

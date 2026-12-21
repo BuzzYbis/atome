@@ -171,7 +171,7 @@ fn make_m6_2g_nuclide_scaled(spec: TransientNucSpec, beta_scale: f64) -> Nuclide
         kappa_decay_j: 0.065 * spec.kappa_tot_j,
         kappa_capture_j: 1.0e-12,
         sigma_inf,
-        f_factors,
+        f_factors: f_factors.into(),
         scatter_l: vec![s0, s1],
         chi_prompt: vec![0.82, 0.18],
         chi_delayed,
@@ -415,7 +415,7 @@ impl CrossSectionProvider for TransientXsProv<'_> {
         let rod_rings = (self.n_r / 4).max(1);
         let regions = mesh.cell_regions();
         let pack = |cells: std::ops::Range<usize>| -> Result<MacroXsField, atome_neutronics::NeutronicsError> {
-            let mut xs = empty_macro_xs(cells.len(), ng, idel);
+            let mut xs = MacroXsField::with_capacity(cells.len(), cells.len(), ng, idel);
             let mut dens_c = [0.0_f64; 5];
             let mut temps_c = [0.0_f64; 5];
             for c in cells {
@@ -452,9 +452,7 @@ impl CrossSectionProvider for TransientXsProv<'_> {
         // Every cell is evaluated alone, so contiguous chunks packed in parallel and appended in
         // cell order are the serial field bit for bit (and report the serial path's first error).
         if nc <= XS_PACK_CHUNK_CELLS {
-            let mut xs = pack(0..nc)?;
-            xs.n_cells = nc;
-            return Ok(xs);
+            return pack(0..nc);
         }
         let parts: Vec<Result<MacroXsField, atome_neutronics::NeutronicsError>> = (0..nc
             .div_ceil(XS_PACK_CHUNK_CELLS))
@@ -463,9 +461,11 @@ impl CrossSectionProvider for TransientXsProv<'_> {
                 pack(i * XS_PACK_CHUNK_CELLS..((i + 1) * XS_PACK_CHUNK_CELLS).min(nc))
             })
             .collect();
-        let mut xs = empty_macro_xs(nc, ng, idel);
+        let mut xs = MacroXsField::with_capacity(nc, nc, ng, idel);
         for part in parts {
-            append_macro_xs_cells(&mut xs, part?);
+            xs.append_field(&part?).map_err(|e| {
+                atome_neutronics::NeutronicsError::InvalidInput(e.to_string())
+            })?;
         }
         Ok(xs)
     }
@@ -477,70 +477,6 @@ impl CrossSectionProvider for TransientXsProv<'_> {
 const XS_PACK_CHUNK_CELLS: usize = 16;
 
 // - functions section                                                                - //
-
-/// Appends the per-cell entries of `src` (cells packed after those already in `dst`). The
-/// exhaustive destructuring makes a field added to `MacroXsField` a compile error here.
-fn append_macro_xs_cells(dst: &mut MacroXsField, src: MacroXsField) {
-    let MacroXsField {
-        n_cells: _,
-        n_groups: _,
-        delayed_groups: _,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    } = src;
-    dst.sig_t.extend(sig_t);
-    dst.sig_tr.extend(sig_tr);
-    dst.sig_t2.extend(sig_t2);
-    dst.d0.extend(d0);
-    dst.d2.extend(d2);
-    dst.sig_a.extend(sig_a);
-    dst.nu_sig_f.extend(nu_sig_f);
-    dst.kappa_prompt_sig_f.extend(kappa_prompt_sig_f);
-    dst.kappa_decay_sig_f.extend(kappa_decay_sig_f);
-    dst.chi.extend(chi);
-    dst.chi_p.extend(chi_p);
-    dst.chi_d.extend(chi_d);
-    dst.beta_i.extend(beta_i);
-    dst.inv_vel.extend(inv_vel);
-    dst.sig_s0_cells.extend(sig_s0_cells);
-}
-
-/// Allocates an empty `MacroXsField` with capacities sized for `nc` cells, `ng` groups, and `idel` delayed groups.
-fn empty_macro_xs(nc: usize, ng: usize, idel: usize) -> MacroXsField {
-    MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: idel,
-        sig_t: Vec::with_capacity(nc * ng),
-        sig_tr: Vec::with_capacity(nc * ng),
-        sig_t2: Vec::with_capacity(nc * ng),
-        d0: Vec::with_capacity(nc * ng),
-        d2: Vec::with_capacity(nc * ng),
-        sig_a: Vec::with_capacity(nc * ng),
-        nu_sig_f: Vec::with_capacity(nc * ng),
-        kappa_prompt_sig_f: Vec::with_capacity(nc * ng),
-        kappa_decay_sig_f: Vec::with_capacity(nc * ng),
-        chi: Vec::with_capacity(nc * ng),
-        chi_p: Vec::with_capacity(nc * ng),
-        chi_d: Vec::with_capacity(nc * idel * ng),
-        beta_i: Vec::with_capacity(nc * idel),
-        inv_vel: Vec::with_capacity(nc * ng),
-        sig_s0_cells: Vec::with_capacity(nc),
-    }
-}
 
 /// Maps row-major `RZ` cell index `iz * n_r + ir` to channel-major `TH` node index `ir * n_z + iz`.
 pub(crate) fn rz_cell_to_th_map(n_r: usize, n_z: usize) -> Vec<usize> {

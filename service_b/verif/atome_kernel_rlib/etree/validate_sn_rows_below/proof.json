@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_validate_sn_rows_below": { "prover": "z3", "time": 0.012 }
+    }
+  }
+}

@@ -27,7 +27,7 @@ use super::coarse::{DeviceCoarseBuffers, DeviceCoarseLinAlg};
 use super::wielandt::GpuWielandt;
 use super::{
     DEVICE_COARSE_MIN_NODES, GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS,
-    gpu_device_coarse_enabled,
+    PcgByteCounters, PcgSolveParams, ScatterRhsInputs, gpu_device_coarse_enabled,
 };
 use crate::kernels::GpuKernelLibrary;
 use crate::launch::CheckedLaunch;
@@ -74,9 +74,9 @@ pub struct ResidentGpuStats {
 
 // - functions section                                                                - //
 
-/// Formats a resident-CMFD CUDA error as [`CudaError::InvalidInput`].
+/// Formats a resident-CMFD CUDA error as [`CudaError::Device`].
 fn dev_err(what: &str, e: impl std::fmt::Debug) -> CudaError {
-    CudaError::InvalidInput(format!("resident CMFD {what}: {e:?}"))
+    CudaError::Device(format!("resident CMFD {what}: {e:?}"))
 }
 
 /// Saturating wall-clock elapsed time `[ns]` since `t0`.
@@ -153,9 +153,68 @@ impl Counts {
                     "resident CMFD variable partition tables invalid (C33)".to_owned(),
                 ));
             }
+            // Reject non-monotone or empty nodes: `cmfd_aggregate_nodes_1g_var_f64` reads
+            // `chi_cell[first]` and divides by `w`, requiring strictly positive node spans.
+            if t.node_indptr.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(CudaError::InvalidInput(
+                    "resident CMFD variable partition contains empty or non-increasing node span (C33)"
+                        .to_owned(),
+                ));
+            }
+            let nn_u32 = u32::try_from(t.n_nodes).map_err(|_| {
+                CudaError::InvalidInput("resident CMFD n_nodes exceeds u32".to_owned())
+            })?;
+            if t.cell_to_node.iter().any(|&node| node >= nn_u32) {
+                return Err(CudaError::InvalidInput(
+                    "resident CMFD cell_to_node index out of bounds (C33)".to_owned(),
+                ));
+            }
         } else if t.n_nodes.checked_mul(t.block) != Some(t.n_cells) {
             return Err(CudaError::InvalidInput(
                 "resident CMFD nodes do not tile the cells (C27)".to_owned(),
+            ));
+        }
+        // Validate coarse interior/boundary face index tables before GPU upload.
+        let n_cif = t.cif_area.len();
+        let n_bnd = t.bnd_area.len();
+        let members = t.cif_owner.len();
+        if t.cif_ptr.len() != n_cif + 1
+            || t.cif_neighbor.len() != members
+            || t.cif_sign.len() != members
+            || t.cif_tau.len()
+                != checked_extent2(members, t.n_groups).unwrap_or(usize::MAX)
+            || t.bnd_owner.len() != n_bnd
+            || t.bnd_h.len() != checked_extent2(n_bnd, t.n_groups).unwrap_or(usize::MAX)
+        {
+            return Err(CudaError::InvalidInput(
+                "resident CMFD coarse-face table length mismatch".to_owned(),
+            ));
+        }
+        if t.cif_ptr.first().copied() != Some(0)
+            || t.cif_ptr
+                .last()
+                .copied()
+                .map(usize::try_from)
+                .transpose()
+                .ok()
+                .flatten()
+                != Some(members)
+            || t.cif_ptr.windows(2).any(|w| w[0] > w[1])
+        {
+            return Err(CudaError::InvalidInput(
+                "resident CMFD cif_ptr failed monotonic prefix validation".to_owned(),
+            ));
+        }
+        let nc_u32 = u32::try_from(t.n_cells).map_err(|_| {
+            CudaError::InvalidInput("resident CMFD n_cells exceeds u32".to_owned())
+        })?;
+        if t.cif_owner.iter().any(|&c| c >= nc_u32)
+            || t.cif_neighbor.iter().any(|&c| c >= nc_u32)
+            || t.bnd_owner.iter().any(|&c| c >= nc_u32)
+        {
+            return Err(CudaError::InvalidInput(
+                "resident CMFD coarse-face cell owner/neighbor index out of bounds"
+                    .to_owned(),
             ));
         }
         Ok(Self {
@@ -429,13 +488,26 @@ fn device_residual_sq(
     let mut moved = 0_usize;
     for g in 0..ng {
         sp3.launch_group_scatter_rhs(
-            k.stream, nc, ng, g, rhs, dedup, phi0_cell, &mut ws.b,
+            k.stream,
+            &ScatterRhsInputs {
+                n_cells: nc,
+                n_groups: ng,
+                group: g,
+                d_rhs_all: rhs,
+                dedup,
+                d_phi0_cell: phi0_cell,
+            },
+            &mut ws.b,
         )?;
-        k.stream
-            .memcpy_dtod(&x.slice(g * dof_g..(g + 1) * dof_g), &mut ws.x)
-            .map_err(|e| dev_err("residual group copy", e))?;
+        let x_g = x.slice(g * dof_g..(g + 1) * dof_g);
         let bsr = cached.prepare_group(k.lib, k.stream, g, &mut moved)?;
-        sp3.launch_bsr_spmv(k.stream, nc, (bsr.rp, bsr.ci, bsr.vals), &ws.x, &mut ws.ap)?;
+        sp3.launch_bsr_spmv_view(
+            k.stream,
+            nc,
+            (bsr.rp, bsr.ci, bsr.vals),
+            &x_g,
+            &mut ws.ap,
+        )?;
         CheckedLaunch::new(
             k.stream,
             &k.lib.cmfd_sub_sq_partials_f64,
@@ -722,17 +794,18 @@ impl<'a> GpuResidentCmfd<'a> {
                 let _ = self.sp3.solve_within_group_device_pcg_f64(
                     &self.stream,
                     cached,
-                    g,
-                    &bufs.d_rhs_all,
+                    &PcgSolveParams {
+                        group: g,
+                        warm_init: true,
+                        tol: within_tol,
+                        max_iters: max_inner,
+                    },
                     dedup,
-                    &mut bufs.d_phi0_cell,
-                    &mut bufs.d_x_all,
-                    true,
-                    within_tol,
-                    max_inner,
-                    ws,
-                    &mut pcie_bytes,
-                    &mut dev_bytes,
+                    (bufs, ws),
+                    &mut PcgByteCounters {
+                        pcie_bytes: &mut pcie_bytes,
+                        device_bytes: &mut dev_bytes,
+                    },
                 )?;
             }
             if !upscat || b_norm == 0.0 {

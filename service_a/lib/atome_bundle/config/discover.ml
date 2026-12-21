@@ -55,6 +55,11 @@ let () =
         { cflags = [ "-I/opt/homebrew/opt/hdf5/include" ]
         ; libs = [ "-L/opt/homebrew/opt/hdf5/lib"; "-lhdf5" ]
         }
+      else if Sys.file_exists "/usr/include/hdf5/serial/hdf5.h"
+      then
+        { cflags = [ "-I/usr/include/hdf5/serial" ]
+        ; libs = [ "-L/usr/lib/x86_64-linux-gnu/hdf5/serial"; "-lhdf5" ]
+        }
       else { cflags = []; libs = [ "-lhdf5" ] }
     in
     let conf =

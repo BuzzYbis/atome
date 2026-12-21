@@ -323,20 +323,37 @@ fn nice_num(range: f64, round: bool) -> f64 {
 /// Generates round tick positions inside `[lo, hi]` for at most roughly `max_ticks` ticks.
 ///
 /// Returns `(ticks, step)`; snaps near-zero residuals (`|t| < 1e-12 * step`) to exact `0.0`.
+/// Guards overflowing spans (e.g. `[-1e308, 1e308]`) so tick iteration is always strictly bounded.
 pub(crate) fn nice_ticks(lo: f64, hi: f64, max_ticks: usize) -> (Vec<f64>, f64) {
     if !lo.is_finite() || !hi.is_finite() || hi <= lo || max_ticks < 2 {
         return (vec![lo], 1.0);
     }
-    let step = nice_num((hi - lo) / cast::usize_to_f64(max_ticks - 1), true);
-    let k_start = cast::f64_to_i64_trunc((lo / step - 1.0e-11).ceil());
-    let k_end = cast::f64_to_i64_trunc((hi / step + 1.0e-11).floor());
+    let span = hi - lo;
+    if !span.is_finite() {
+        return (vec![lo, hi], 1.0);
+    }
+    let step = nice_num(span / cast::usize_to_f64(max_ticks - 1), true);
+    if !step.is_finite() || step <= 0.0 {
+        return (vec![lo, hi], 1.0);
+    }
+    let k_lo_f = (lo / step - 1.0e-11).ceil();
+    let k_hi_f = (hi / step + 1.0e-11).floor();
+    if !k_lo_f.is_finite() || !k_hi_f.is_finite() || k_hi_f < k_lo_f {
+        return (vec![lo, hi], step);
+    }
+    let k_start = cast::f64_to_i64_trunc(k_lo_f);
+    let k_end = cast::f64_to_i64_trunc(k_hi_f);
+    let max_cap = i64::try_from(max_ticks.saturating_mul(8).max(64)).unwrap_or(1_024);
+    if k_end.saturating_sub(k_start) > max_cap {
+        return (vec![lo, hi], step);
+    }
     let mut ticks = Vec::new();
     for k in k_start..=k_end {
         let mut t = cast::i64_to_f64(k) * step;
         if t.abs() < 1.0e-12 * step {
             t = 0.0;
         }
-        if t >= lo - 1.0e-9 * (hi - lo) && t <= hi + 1.0e-9 * (hi - lo) {
+        if t >= lo - 1.0e-9 * span && t <= hi + 1.0e-9 * span {
             ticks.push(t.clamp(lo, hi));
         }
     }
@@ -397,7 +414,7 @@ pub(crate) fn fit_font_size(
         preferred
     } else {
         let scaled = preferred * (max_width / est);
-        (scaled * 10.0).floor() / 10.0_f64.max(1.0)
+        (scaled * 10.0).floor() / 10.0
     }
     .clamp(min_size, preferred)
 }
@@ -618,6 +635,14 @@ mod tests {
                 false
             ) <= 605.0
         );
+    }
+
+    #[test]
+    fn nice_ticks_guards_extreme_and_non_finite_spans() {
+        let (ext_ticks, _) = nice_ticks(-1.0e308, 1.0e308, 6);
+        assert_eq!(ext_ticks.len(), 2);
+        let (nan_ticks, _) = nice_ticks(f64::NAN, 1.0, 6);
+        assert_eq!(nan_ticks.len(), 1);
     }
 
     /// Report-figure floor: on the 760 px canvas printed at half the text width, 19 px is about

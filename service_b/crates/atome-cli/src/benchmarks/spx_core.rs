@@ -531,7 +531,7 @@ fn lift_spx_2g_nuclide_to_ecco33(
         kappa_decay_j: nd2.kappa_decay_j,
         kappa_capture_j: nd2.kappa_capture_j,
         sigma_inf,
-        f_factors,
+        f_factors: f_factors.into(),
         scatter_l: vec![s0, s1],
         chi_prompt: chi_p.to_vec(),
         chi_delayed: chi_d.to_vec(),
@@ -944,55 +944,26 @@ pub(crate) fn density_for_spx_region(
     )
 }
 
-/// Allocates an empty [`MacroXsField`] with capacity reserved for `nc` cells, `ng` groups, and
-/// `idel` delayed groups.
-pub(crate) fn empty_macro_xs_g(nc: usize, ng: usize, idel: usize) -> MacroXsField {
-    MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: idel,
-        sig_t: Vec::with_capacity(nc * ng),
-        sig_tr: Vec::with_capacity(nc * ng),
-        sig_t2: Vec::with_capacity(nc * ng),
-        d0: Vec::with_capacity(nc * ng),
-        d2: Vec::with_capacity(nc * ng),
-        sig_a: Vec::with_capacity(nc * ng),
-        nu_sig_f: Vec::with_capacity(nc * ng),
-        kappa_prompt_sig_f: Vec::with_capacity(nc * ng),
-        kappa_decay_sig_f: Vec::with_capacity(nc * ng),
-        chi: Vec::with_capacity(nc * ng),
-        chi_p: Vec::with_capacity(nc * ng),
-        chi_d: Vec::with_capacity(nc * idel * ng),
-        beta_i: Vec::with_capacity(nc * idel),
-        inv_vel: Vec::with_capacity(nc * ng),
-        sig_s0_cells: Vec::with_capacity(nc),
+/// Packs `(iz, sa, sub)` hexagonal prism cells from per-column state indices (`[sa * nz + iz]`)
+/// into a compact state-indexed [`MacroXsField`] without duplicating per-subcell data.
+pub(crate) fn pack_hexz_column_states(
+    nz: usize,
+    n_hex: usize,
+    cph: usize,
+    col_state: &[usize],
+    state_xs: &[MacroXsField],
+) -> Result<MacroXsField, String> {
+    let n_cells = nz * n_hex * cph;
+    let mut cell_to_state = Vec::with_capacity(n_cells);
+    for iz in 0..nz {
+        for sa in 0..n_hex {
+            let s_u32 = usize_to_u32(col_state[sa * nz + iz])
+                .map_err(|e| format!("state index overflow: {e:?}"))?;
+            cell_to_state.extend(std::iter::repeat_n(s_u32, cph));
+        }
     }
-}
-
-/// Appends cell `0` of single-cell `src` onto `dst` (`ng` energy groups, `idel` delayed groups).
-pub(crate) fn append_cell_slice(
-    dst: &mut MacroXsField,
-    src: &MacroXsField,
-    ng: usize,
-    idel: usize,
-) {
-    dst.sig_t.extend_from_slice(&src.sig_t[..ng]);
-    dst.sig_tr.extend_from_slice(&src.sig_tr[..ng]);
-    dst.sig_t2.extend_from_slice(&src.sig_t2[..ng]);
-    dst.d0.extend_from_slice(&src.d0[..ng]);
-    dst.d2.extend_from_slice(&src.d2[..ng]);
-    dst.sig_a.extend_from_slice(&src.sig_a[..ng]);
-    dst.nu_sig_f.extend_from_slice(&src.nu_sig_f[..ng]);
-    dst.kappa_prompt_sig_f
-        .extend_from_slice(&src.kappa_prompt_sig_f[..ng]);
-    dst.kappa_decay_sig_f
-        .extend_from_slice(&src.kappa_decay_sig_f[..ng]);
-    dst.chi.extend_from_slice(&src.chi[..ng]);
-    dst.chi_p.extend_from_slice(&src.chi_p[..ng]);
-    dst.chi_d.extend_from_slice(&src.chi_d[..idel * ng]);
-    dst.beta_i.extend_from_slice(&src.beta_i[..idel]);
-    dst.inv_vel.extend_from_slice(&src.inv_vel[..ng]);
-    dst.sig_s0_cells.push(src.sig_s0_cells[0].clone());
+    MacroXsField::from_one_cell_fields(cell_to_state, state_xs)
+        .map_err(|e| format!("pack state-indexed MacroXsField: {e}"))
 }
 
 // - structures section                                                               - //
@@ -1263,7 +1234,7 @@ fn spx_branch_terms(
 fn combine_cell_xs(parts: &[(f64, MacroXsField)]) -> Result<MacroXsField, String> {
     let first = &parts[0].1;
     let ng = first.n_groups;
-    let lin = |f: fn(&MacroXsField) -> &Vec<f64>| -> Vec<f64> {
+    let lin = |f: fn(&MacroXsField) -> &[f64]| -> Vec<f64> {
         let mut out = vec![0.0_f64; f(first).len()];
         for (c, x) in parts {
             for (o, v) in out.iter_mut().zip(f(x)) {
@@ -1272,21 +1243,21 @@ fn combine_cell_xs(parts: &[(f64, MacroXsField)]) -> Result<MacroXsField, String
         }
         out
     };
-    let sig_tr = lin(|x| &x.sig_tr);
+    let sig_tr = lin(MacroXsField::state_sig_tr);
     let d0 = sig_tr
         .iter()
         .map(|&s| 1.0 / (3.0 * s.max(1.0e-12)))
         .collect();
     let mut inv_d2 = vec![0.0_f64; ng];
     for (c, x) in parts {
-        for (o, d) in inv_d2.iter_mut().zip(&x.d2) {
+        for (o, d) in inv_d2.iter_mut().zip(x.state_d2()) {
             *o += c / d.max(1.0e-300);
         }
     }
     let d2 = inv_d2.iter().map(|&v| 1.0 / v.max(1.0e-12)).collect();
     let mut dense = vec![0.0_f64; ng * ng];
     for (c, x) in parts {
-        let m = &x.sig_s0_cells[0];
+        let m = x.sig_s0_cell(0);
         for row in 0..ng.min(m.indptr.len().saturating_sub(1)) {
             let (s, e) = (u32_to_usize(m.indptr[row]), u32_to_usize(m.indptr[row + 1]));
             for (&col, &v) in m.indices[s..e].iter().zip(&m.values[s..e]) {
@@ -1314,32 +1285,36 @@ fn combine_cell_xs(parts: &[(f64, MacroXsField)]) -> Result<MacroXsField, String
             usize_to_u32(indices.len()).map_err(|e| format!("scatter nnz: {e:?}"))?,
         );
     }
-    Ok(MacroXsField {
-        n_cells: 1,
-        n_groups: ng,
-        delayed_groups: first.delayed_groups,
-        sig_t: lin(|x| &x.sig_t),
-        sig_tr,
-        sig_t2: lin(|x| &x.sig_t2),
-        d0,
-        d2,
-        sig_a: lin(|x| &x.sig_a),
-        nu_sig_f: lin(|x| &x.nu_sig_f),
-        kappa_prompt_sig_f: lin(|x| &x.kappa_prompt_sig_f),
-        kappa_decay_sig_f: lin(|x| &x.kappa_decay_sig_f),
-        chi: lin(|x| &x.chi),
-        chi_p: lin(|x| &x.chi_p),
-        chi_d: lin(|x| &x.chi_d),
-        beta_i: lin(|x| &x.beta_i),
-        inv_vel: lin(|x| &x.inv_vel),
-        sig_s0_cells: vec![CsrMatrixF64 {
-            n_rows: first.sig_s0_cells[0].n_rows,
-            n_cols: first.sig_s0_cells[0].n_cols,
-            indptr,
-            indices,
-            values,
-        }],
-    })
+    let first_s0 = first.sig_s0_cell(0);
+    MacroXsField::from_single_state(
+        1,
+        ng,
+        first.delayed_groups,
+        atome_data::MacroXsState {
+            sig_t: lin(MacroXsField::state_sig_t),
+            sig_tr,
+            sig_t2: lin(MacroXsField::state_sig_t2),
+            d0,
+            d2,
+            sig_a: lin(MacroXsField::state_sig_a),
+            nu_sig_f: lin(MacroXsField::state_nu_sig_f),
+            kappa_prompt_sig_f: lin(MacroXsField::state_kappa_prompt_sig_f),
+            kappa_decay_sig_f: lin(MacroXsField::state_kappa_decay_sig_f),
+            chi: lin(MacroXsField::state_chi),
+            chi_p: lin(MacroXsField::state_chi_p),
+            chi_d: lin(MacroXsField::state_chi_d),
+            beta_i: lin(MacroXsField::state_beta_i),
+            inv_vel: lin(MacroXsField::state_inv_vel),
+            sig_s0: std::sync::Arc::new(CsrMatrixF64 {
+                n_rows: first_s0.n_rows,
+                n_cols: first_s0.n_cols,
+                indptr,
+                indices,
+                values,
+            }),
+        },
+    )
+    .map_err(|e| format!("blend_spx_branch_xs: {e}"))
 }
 
 /// Cross sections of one column state: the region's own data at the nominal state, else the
@@ -1392,7 +1367,9 @@ pub(crate) fn pack_spx_macro_xs_opts(
     rho_na_node: &[f64],
     hom_ce: bool,
 ) -> Result<MacroXsField, String> {
-    let provider = BondarenkoXsProvider::new(ctx.bundle).with_0d_fission_spectrum();
+    let provider = BondarenkoXsProvider::new(ctx.bundle)
+        .with_0d_fission_spectrum()
+        .without_sigma0_cache();
     let m = ctx.bundle.manifest();
     let (ng, idel) = (m.num_groups, m.delayed_group_count);
     let cph = ctx.mesh.base_2d().cells_per_hex();
@@ -1458,16 +1435,8 @@ pub(crate) fn pack_spx_macro_xs_opts(
     for r in state_xs_res {
         state_xs.push(r?);
     }
-    let mut xs = empty_macro_xs_g(n_cells, ng, idel);
-    for iz in 0..nz {
-        for sa in 0..n_hex {
-            let src = &state_xs[col_state[sa * nz + iz]];
-            for _sub in 0..cph {
-                append_cell_slice(&mut xs, src, ng, idel);
-            }
-        }
-    }
-    Ok(xs)
+    let _ = (n_cells, ng, idel);
+    pack_hexz_column_states(nz, n_hex, cph, &col_state, &state_xs)
 }
 
 /// Packs the per-cell macroscopic cross sections of one core state.
@@ -1636,7 +1605,7 @@ pub(crate) fn build_spx_hex_z_mesh(
         map.pitch_cold_cm,
         subdivision,
         None,
-        BoundaryCond::Albedo(vec![0.0; ng]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("spx Hex2dMesh: {e:?}"))?;
     if map.sector_120 {
@@ -1661,7 +1630,7 @@ pub(crate) fn build_spx_hex_z_mesh(
         base_2d,
         z_edges,
         Some(regs_3d.clone()),
-        BoundaryCond::Albedo(vec![0.0; ng]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("spx HexZMesh: {e:?}"))?;
     Ok((hz, ax_kinds, regs_3d))
@@ -1694,21 +1663,32 @@ pub(crate) fn spx_regions_3d(
 
 /// Evaluates Conf-1 isothermal Doppler constant `K_d` `[pcm]` (`600` to `1500 K`) and active-core
 /// sodium-void reactivities `(K_d, na_void_total, na_void_ic)` `[pcm]`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "computes Doppler and Na-void reactivity diagnostics over SpxSolveCtx"
-)]
+/// Shared isothermal reference state (`Conf-1` flux, eigenvalue, and nominal sodium conditions)
+/// passed to Doppler/void reactivity and `21-SCP` S-curve stage evaluators.
+struct SpxIsoRef<'a> {
+    map: &'a CoreMap,
+    ax_kinds: &'a [AxialZoneKind],
+    t_na_iso: &'a [f64],
+    rho_na_iso: &'a [f64],
+    phi_conf1: &'a FluxVec,
+    keff_conf1: f64,
+}
+
+/// Evaluates Doppler `K_D` and sodium-void reactivities `[pcm]` relative to `Conf-1`.
 fn eval_spx_reactivity_coeffs(
     ctx: &SpxSolveCtx<'_>,
-    map: &CoreMap,
-    ax_kinds: &[AxialZoneKind],
+    iso: &SpxIsoRef<'_>,
     regs_conf1: &[usize],
-    t_na_iso: &[f64],
-    rho_na_iso: &[f64],
-    phi_conf1: &FluxVec,
-    keff_conf1: f64,
     backend: &mut ComputeBackend,
 ) -> Result<(f64, f64, f64), String> {
+    let (map, ax_kinds, t_na_iso, rho_na_iso, phi_conf1, keff_conf1) = (
+        iso.map,
+        iso.ax_kinds,
+        iso.t_na_iso,
+        iso.rho_na_iso,
+        iso.phi_conf1,
+        iso.keff_conf1,
+    );
     let n_nodes = t_na_iso.len();
     let nz = ctx.mesh.nz();
     let t_dopp_lo = vec![600.0_f64; n_nodes];
@@ -1779,21 +1759,20 @@ fn eval_spx_reactivity_coeffs(
 
 /// Evaluates the warm-started 21-`SCP` integral bank S-curve over `n_pts` uniform insertion
 /// fractions in `[0, 1]`, returning `(insertion, k_eff, rho_pcm)`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "evaluates warm-started 21-SCP integral S-curve across insertion steps"
-)]
 fn eval_spx_csd_scurve(
     ctx: &SpxSolveCtx<'_>,
-    map: &CoreMap,
-    ax_kinds: &[AxialZoneKind],
-    t_na_iso: &[f64],
-    rho_na_iso: &[f64],
-    phi_conf1: &FluxVec,
-    keff_conf1: f64,
+    iso: &SpxIsoRef<'_>,
     n_pts: usize,
     backend: &mut ComputeBackend,
 ) -> Result<Vec<(f64, f64, f64)>, String> {
+    let (map, ax_kinds, t_na_iso, rho_na_iso, phi_conf1, keff_conf1) = (
+        iso.map,
+        iso.ax_kinds,
+        iso.t_na_iso,
+        iso.rho_na_iso,
+        iso.phi_conf1,
+        iso.keff_conf1,
+    );
     let t_eff_iso = vec![900.0_f64; t_na_iso.len()];
     let n = n_pts.max(2);
     let ins_levels: Vec<f64> = (0..n)
@@ -2197,7 +2176,7 @@ fn build_spx_plot_hex1_mesh(map: &CoreMap) -> Result<Hex2dMesh, String> {
         map.pitch_cold_cm,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("plot Hex2dMesh: {e:?}"))
 }
@@ -2418,7 +2397,6 @@ fn write_spx_pin_recon_summary_csv(
 /// Writes optional 3D `VTU`/`PVD` snapshots, `M7a` CSV summaries, and backend `run_meta.csv`
 /// telemetry into `out_dir`.
 #[allow(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "writes optional 3D VTU snapshot, M7a Superphénix CSV summaries, and backend telemetry"
 )]
@@ -2426,15 +2404,16 @@ fn export_spx_vtk_and_csvs(
     out_dir: &Path,
     map: &CoreMap,
     mesh: &HexZMesh,
-    op_ref: &MultiGroupOperator,
-    phi_ref: &FluxVec,
-    coupled: &SpxCoupledOut,
-    csd_pts: &[(f64, f64, f64)],
-    res: &SpxStartupResult,
+    stages: &SpxStagesOutput,
     solve_dur: Duration,
     skip_vtk: bool,
     backend: &mut ComputeBackend,
 ) -> Result<(), String> {
+    let op_ref = &stages.op_conf1;
+    let phi_ref = &stages.phi_conf1;
+    let coupled = &stages.coupled;
+    let csd_pts = stages.csd_pts.as_slice();
+    let res = &stages.res;
     backend.write_stage_run_meta(
         &out_dir.join("run_meta.csv"),
         "spx_bench",
@@ -2787,18 +2766,11 @@ fn solve_map_conf1_k(
 
 /// Evaluates `|k_sector120 - k_full| * 1e5` `[pcm]` on Conf-1, returning `NaN` when `map` is
 /// already a `120°` sector.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "computes full-core vs 120-degree sector Conf1 reactivity parity"
-)]
 fn eval_sector120_parity_pcm(
     ctx: &SpxSolveCtx<'_>,
     map: &CoreMap,
-    subdivision: HexSubdivision,
-    nz_segs: SpxNzSegs,
-    ng: usize,
-    rho_na_nom: f64,
-    keff_conf1: f64,
+    (subdivision, nz_segs, ng): (HexSubdivision, SpxNzSegs, usize),
+    (rho_na_nom, keff_conf1): (f64, f64),
     backend: &mut ComputeBackend,
 ) -> Result<f64, String> {
     // Not evaluated (NaN, never a passing 0.0): sector runs have no full core to compare with.
@@ -2873,11 +2845,8 @@ pub(crate) fn eval_spx_sector120_parity_pcm(
     eval_sector120_parity_pcm(
         &ctx,
         &full_map,
-        subdivision,
-        nz_segs,
-        ng,
-        rho_na_nom,
-        k_full,
+        (subdivision, nz_segs, ng),
+        (rho_na_nom, k_full),
         &mut backend,
     )
 }
@@ -3454,38 +3423,44 @@ pub(crate) fn run_spx_bench_with_backend(
         }),
     };
 
-    let stages = execute_spx_bench_stages(
-        &ctx,
-        &map,
+    let stage_cfg = SpxStageInputs {
+        map: &map,
         subdivision,
         nz_segs,
-        &ax_kinds,
-        &regs_conf1,
-        &regs_conf2,
+        ax_kinds: &ax_kinds,
+        regs_conf1: &regs_conf1,
+        regs_conf2: &regs_conf2,
         ng,
         opts,
-        (&core_map_source, &core_map_sha256, t_start),
-        backend,
-    )?;
+        core_map_source: &core_map_source,
+        core_map_sha256: &core_map_sha256,
+        t_start,
+    };
+    let stages = execute_spx_bench_stages(&ctx, &stage_cfg, backend)?;
     let skip_vtk = opts.precision.as_ref().is_some_and(|p| p.skip_vtk);
     let solve_dur = Duration::from_secs_f64(stages.res.wall_time_s);
     export_spx_all_artifacts(
-        out_dir,
-        &map,
-        &mesh,
-        &stages.op_conf1,
-        &stages.phi_conf1,
-        &stages.coupled,
-        &stages.csd_pts,
-        &stages.res,
-        solve_dur,
-        skip_vtk,
-        backend,
+        out_dir, &map, &mesh, &stages, solve_dur, skip_vtk, backend,
     )?;
     Ok((stages.res, bundle))
 }
 
 // - structures section                                                               - //
+
+/// Geometry, region maps, and provenance metadata shared by [`execute_spx_bench_stages`].
+struct SpxStageInputs<'a> {
+    map: &'a CoreMap,
+    subdivision: HexSubdivision,
+    nz_segs: SpxNzSegs,
+    ax_kinds: &'a [AxialZoneKind],
+    regs_conf1: &'a [usize],
+    regs_conf2: &'a [usize],
+    ng: usize,
+    opts: &'a SpxBenchOpts,
+    core_map_source: &'a str,
+    core_map_sha256: &'a str,
+    t_start: Instant,
+}
 
 /// Combined outputs returned by [`execute_spx_bench_stages`] for artifact export.
 struct SpxStagesOutput {
@@ -3536,23 +3511,13 @@ fn log_spx_stage(msg: &str, t_start: Instant) {
 
 /// Executes all `M7a` Superphénix benchmark stages (Conf-1, Conf-2+adjoint, Doppler/void, S-curve,
 /// coupled `HFP` `TH`, and `120°` sector parity) and packages [`SpxStagesOutput`].
-#[allow(
-    clippy::too_many_arguments,
-    reason = "runs Conf1, Conf2, adjoint/kinetics, Doppler/void, S-curve, TH, and parity stages"
-)]
 fn execute_spx_bench_stages(
     ctx: &SpxSolveCtx<'_>,
-    map: &CoreMap,
-    subdivision: HexSubdivision,
-    nz_segs: SpxNzSegs,
-    ax_kinds: &[AxialZoneKind],
-    regs_conf1: &[usize],
-    regs_conf2: &[usize],
-    ng: usize,
-    opts: &SpxBenchOpts,
-    (core_map_source, core_map_sha256, t_start): (&str, &str, Instant),
+    inp: &SpxStageInputs<'_>,
     backend: &mut ComputeBackend,
 ) -> Result<SpxStagesOutput, String> {
+    let map = inp.map;
+    let t_start = inp.t_start;
     let n_nodes = map.assemblies.len() * ctx.mesh.nz();
     let t_eff_iso = vec![900.0_f64; n_nodes];
     let t_na_iso = vec![720.0_f64; n_nodes];
@@ -3565,7 +3530,7 @@ fn execute_spx_bench_stages(
 
     let (op_conf1, phi_conf1, keff_conf1) = solve_spx_eig_state(
         ctx,
-        regs_conf1,
+        inp.regs_conf1,
         &t_eff_iso,
         &t_na_iso,
         &rho_na_iso,
@@ -3575,7 +3540,7 @@ fn execute_spx_bench_stages(
     log_spx_stage(&format!("Conf1 OK k={keff_conf1:.7}"), t_start);
     let (op_conf2, phi_conf2_eig, keff_conf2, xs_conf2) = solve_spx_eig_state_xs(
         ctx,
-        regs_conf2,
+        inp.regs_conf2,
         (&t_eff_iso, &t_na_iso, &rho_na_iso),
         Some((&phi_conf1, keff_conf1)),
         backend,
@@ -3594,44 +3559,41 @@ fn execute_spx_bench_stages(
         t_start,
     );
 
-    let coeffs = eval_spx_reactivity_coeffs(
-        ctx,
+    let iso = SpxIsoRef {
         map,
-        ax_kinds,
-        regs_conf1,
-        &t_na_iso,
-        &rho_na_iso,
-        &phi_conf1,
+        ax_kinds: inp.ax_kinds,
+        t_na_iso: &t_na_iso,
+        rho_na_iso: &rho_na_iso,
+        phi_conf1: &phi_conf1,
         keff_conf1,
-        backend,
-    )?;
-    let n_scurve = opts
+    };
+    let coeffs = eval_spx_reactivity_coeffs(ctx, &iso, inp.regs_conf1, backend)?;
+    let n_scurve = inp
+        .opts
         .precision
         .as_ref()
-        .map_or(if opts.fast { 3 } else { 11 }, |p| p.spx_scurve_pts);
-    let csd_pts = eval_spx_csd_scurve(
-        ctx,
-        map,
-        ax_kinds,
-        &t_na_iso,
-        &rho_na_iso,
-        &phi_conf1,
-        keff_conf1,
-        n_scurve,
-        backend,
-    )?;
+        .map_or(if inp.opts.fast { 3 } else { 11 }, |p| p.spx_scurve_pts);
+    let csd_pts = eval_spx_csd_scurve(ctx, &iso, n_scurve, backend)?;
     log_spx_stage(
         &format!("S-curve ({n_scurve} pts) + Doppler/void OK"),
         t_start,
     );
-    let (pin_shells, th_tol) = match &opts.precision {
+    let (pin_shells, th_tol) = match &inp.opts.precision {
         Some(p) => (p.spx_pin_shells, p.th_tol),
-        None if opts.fast => ((10, 3), 0.2),
+        None if inp.opts.fast => ((10, 3), 0.2),
         None => ((24, 8), 1.0e-3),
     };
     let coupled = run_spx_coupled_th(
-        ctx, map, regs_conf1, &op_conf1, &phi_conf1, keff_conf1, pin_shells, th_tol,
-        opts.fast, backend,
+        ctx,
+        map,
+        inp.regs_conf1,
+        &op_conf1,
+        &phi_conf1,
+        keff_conf1,
+        pin_shells,
+        th_tol,
+        inp.opts.fast,
+        backend,
     )?;
     if !coupled.k_hot.is_finite() || coupled.k_hot <= 0.0 {
         return Err("invalid coupled HFP k_eff".to_string());
@@ -3643,99 +3605,47 @@ fn execute_spx_bench_stages(
     let sector120_mismatch_pcm = eval_sector120_parity_pcm(
         ctx,
         map,
-        subdivision,
-        nz_segs,
-        ng,
-        rho_na_nom,
-        keff_conf1,
+        (inp.subdivision, inp.nz_segs, inp.ng),
+        (rho_na_nom, keff_conf1),
         backend,
     )?;
     log_spx_stage(
         &format!("Sector120 parity OK dk_pcm={sector120_mismatch_pcm:.2e}"),
         t_start,
     );
-    Ok(build_spx_stages_output(
-        ctx,
-        map,
-        subdivision,
-        ng,
-        (core_map_source, core_map_sha256, t_start),
-        op_conf1,
-        phi_conf1,
-        keff_conf1,
-        keff_conf2,
-        adjoint_mismatch_pcm,
-        &kin,
-        coeffs,
-        csd_pts,
-        coupled,
-        sector120_mismatch_pcm,
-    ))
-}
-
-/// Packages diagnostic summaries, provenance descriptors, and core outputs into [`SpxStagesOutput`].
-#[allow(
-    clippy::too_many_arguments,
-    reason = "packages SPX diagnostic summary and descriptors into SpxStagesOutput"
-)]
-fn build_spx_stages_output(
-    ctx: &SpxSolveCtx<'_>,
-    map: &CoreMap,
-    subdivision: HexSubdivision,
-    ng: usize,
-    (core_map_source, core_map_sha256, t_start): (&str, &str, Instant),
-    op_conf1: MultiGroupOperator,
-    phi_conf1: FluxVec,
-    keff_conf1: f64,
-    keff_conf2: f64,
-    adjoint_mismatch_pcm: f64,
-    kin: &KineticsParams,
-    coeffs: (f64, f64, f64),
-    csd_pts: Vec<(f64, f64, f64)>,
-    coupled: SpxCoupledOut,
-    sector120_mismatch_pcm: f64,
-) -> SpxStagesOutput {
     let diag = SpxDiagSummary {
         keff_conf1,
         keff_conf2,
         adjoint_mismatch_pcm,
         sector120_mismatch_pcm,
-        kin,
+        kin: &kin,
         coeffs,
         csd_total_worth_pcm: csd_pts.last().map_or(0.0, |p| p.2),
         solve_dur: t_start.elapsed(),
     };
     let desc = SpxRunDescriptors::new(
-        subdivision,
+        inp.subdivision,
         ctx.mesh,
-        ng,
-        core_map_source.to_owned(),
-        core_map_sha256.to_owned(),
+        inp.ng,
+        inp.core_map_source.to_owned(),
+        inp.core_map_sha256.to_owned(),
     );
     let res = assemble_spx_startup_result(map, ctx.mesh, &diag, &coupled, desc);
-    SpxStagesOutput {
+    Ok(SpxStagesOutput {
         res,
         csd_pts,
         op_conf1,
         phi_conf1,
         coupled,
-    }
+    })
 }
 
 /// Exports all `spx-bench` SVG plots, CSV summaries, optional `VTU`/`PVD` snapshots, and telemetry.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "dispatches SVG plots and optional VTK + CSV telemetry at end of spx-bench"
-)]
 fn export_spx_all_artifacts(
     out_dir: &Path,
     map: &CoreMap,
     mesh: &HexZMesh,
-    op_conf1: &MultiGroupOperator,
-    phi_conf1: &FluxVec,
-    coupled: &SpxCoupledOut,
-    csd_pts: &[(f64, f64, f64)],
-    res: &SpxStartupResult,
+    stages: &SpxStagesOutput,
     solve_dur: Duration,
     skip_vtk: bool,
     backend: &mut ComputeBackend,
@@ -3744,15 +3654,12 @@ fn export_spx_all_artifacts(
         out_dir,
         map,
         mesh,
-        &coupled.sa_power_w,
-        &coupled.recon,
-        &coupled.th,
-        csd_pts,
+        &stages.coupled.sa_power_w,
+        &stages.coupled.recon,
+        &stages.coupled.th,
+        &stages.csd_pts,
     )?;
-    export_spx_vtk_and_csvs(
-        out_dir, map, mesh, op_conf1, phi_conf1, coupled, csd_pts, res, solve_dur,
-        skip_vtk, backend,
-    )
+    export_spx_vtk_and_csvs(out_dir, map, mesh, stages, solve_dur, skip_vtk, backend)
 }
 
 /// # Errors
@@ -4110,40 +4017,45 @@ mod tests {
 
     #[test]
     fn combine_cell_xs_is_linear() {
-        let cell = |v: f64| MacroXsField {
-            n_cells: 1,
-            n_groups: 2,
-            delayed_groups: 1,
-            sig_t: vec![v, 2.0 * v],
-            sig_tr: vec![v, v],
-            sig_t2: vec![v, v],
-            d0: vec![1.0 / (3.0 * v); 2],
-            d2: vec![1.0 / v; 2],
-            sig_a: vec![0.1 * v; 2],
-            nu_sig_f: vec![0.2 * v; 2],
-            kappa_prompt_sig_f: vec![0.3 * v; 2],
-            kappa_decay_sig_f: vec![0.0; 2],
-            chi: vec![1.0, 0.0],
-            chi_p: vec![1.0, 0.0],
-            chi_d: vec![1.0, 0.0],
-            beta_i: vec![0.003],
-            inv_vel: vec![v; 2],
-            sig_s0_cells: vec![CsrMatrixF64 {
-                n_rows: 2,
-                n_cols: 2,
-                indptr: vec![0, 1, 3],
-                indices: vec![0, 0, 1],
-                values: vec![0.5 * v, 0.1 * v, 0.6 * v],
-            }],
+        let cell = |v: f64| {
+            MacroXsField::from_cell_arrays(
+                1,
+                2,
+                1,
+                atome_data::MacroXsArrays {
+                    sig_t: vec![v, 2.0 * v],
+                    sig_tr: vec![v, v],
+                    sig_t2: vec![v, v],
+                    d0: vec![1.0 / (3.0 * v); 2],
+                    d2: vec![1.0 / v; 2],
+                    sig_a: vec![0.1 * v; 2],
+                    nu_sig_f: vec![0.2 * v; 2],
+                    kappa_prompt_sig_f: vec![0.3 * v; 2],
+                    kappa_decay_sig_f: vec![0.0; 2],
+                    chi: vec![1.0, 0.0],
+                    chi_p: vec![1.0, 0.0],
+                    chi_d: vec![1.0, 0.0],
+                    beta_i: vec![0.003],
+                    inv_vel: vec![v; 2],
+                    sig_s0: vec![std::sync::Arc::new(CsrMatrixF64 {
+                        n_rows: 2,
+                        n_cols: 2,
+                        indptr: vec![0, 1, 3],
+                        indices: vec![0, 0, 1],
+                        values: vec![0.5 * v, 0.1 * v, 0.6 * v],
+                    })],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
         };
         let one = combine_cell_xs(&[(1.0, cell(2.0))]).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(one.sig_t, cell(2.0).sig_t);
+        assert_eq!(one.cell_sig_t(0), cell(2.0).cell_sig_t(0));
         let mix = combine_cell_xs(&[(0.25, cell(2.0)), (0.75, cell(4.0))])
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!((mix.sig_t[1] - 7.0).abs() < 1e-12);
-        assert!((mix.d0[0] - 1.0 / (3.0 * 3.5)).abs() < 1e-12);
-        assert!((mix.d2[0] - 1.0 / 3.5).abs() < 1e-12);
-        let s = &mix.sig_s0_cells[0];
+        assert!((mix.sig_t(0, 1) - 7.0).abs() < 1e-12);
+        assert!((mix.d0(0, 0) - 1.0 / (3.0 * 3.5)).abs() < 1e-12);
+        assert!((mix.d2(0, 0) - 1.0 / 3.5).abs() < 1e-12);
+        let s = mix.sig_s0_cell(0);
         assert_eq!(
             (s.indptr.clone(), s.indices.clone()),
             (vec![0, 1, 3], vec![0, 0, 1])

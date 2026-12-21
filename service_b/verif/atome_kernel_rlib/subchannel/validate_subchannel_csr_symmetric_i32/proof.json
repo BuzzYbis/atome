@@ -1,0 +1,35 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_validate_subchannel_csr_i32": {
+        "prover": "alt-ergo",
+        "time": 0.013
+      },
+      "vc_validate_subchannel_csr_sorted_i32": {
+        "prover": "alt-ergo",
+        "time": 0.012
+      },
+      "vc_validate_subchannel_csr_sym_only_i32": {
+        "prover": "alt-ergo",
+        "time": 0.012
+      },
+      "vc_validate_subchannel_csr_symmetric_i32": {
+        "tactic": "compute_specified",
+        "children": [
+          {
+            "tactic": "split_vc",
+            "children": [
+              { "prover": "alt-ergo", "time": 0.015 },
+              { "prover": "alt-ergo", "time": 0.014 },
+              { "prover": "alt-ergo", "time": 0.013 },
+              { "prover": "alt-ergo", "time": 0.012 },
+              { "prover": "alt-ergo", "time": 0.016 },
+              { "prover": "alt-ergo", "time": 0.012 }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

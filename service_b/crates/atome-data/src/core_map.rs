@@ -218,7 +218,8 @@ pub struct AssemblyEntry {
     pub zone: AssemblyZone,
     /// Active/midplane `NuclearDataBundle` region ID string.
     pub region_id: String,
-    /// Inlet orificing gagging zone (`0..=8`).
+    /// Inlet orificing gagging zone (`0..=10`: `0..=6` fuel/blanket, `7` absorbers,
+    /// `8` diluent, `9` reflector, `10` neutron guide).
     pub orifice_zone: usize,
     /// Control-rod bank tag (or `None`).
     pub cr_bank: ControlRodBank,
@@ -505,7 +506,7 @@ impl CoreMap {
             || inv.n_refl != 291
             || inv.total_fuel_and_blanket_pins() != exp_pins
         {
-            return Err(DataError::InvalidInput(format!(
+            return Err(DataError::InvalidCoreMap(format!(
                 "canonical Superphenix-919 ({}) inventory mismatch: {inv:?}",
                 preset.as_str()
             )));
@@ -517,7 +518,7 @@ impl CoreMap {
     /// verified against `atome_kernel::hexgeom::hex_sector120_count`.
     ///
     /// # Errors
-    /// Returns `DataError::InvalidInput` if sector count mismatches `hex_sector120_count`.
+    /// Returns `DataError::InvalidCoreMap` if sector count mismatches `hex_sector120_count`.
     pub fn to_sector_120(&self) -> Result<Self, DataError> {
         let mut sector_assemblies = Vec::new();
         for sa in &self.assemblies {
@@ -529,7 +530,7 @@ impl CoreMap {
         }
         let expected = hex_sector120_count(self.outer_ring);
         if sector_assemblies.len() != expected {
-            return Err(DataError::InvalidInput(format!(
+            return Err(DataError::InvalidCoreMap(format!(
                 "120-deg sector count {} != C17 hex_sector120_count({})={expected}",
                 sector_assemblies.len(),
                 self.outer_ring
@@ -546,20 +547,20 @@ impl CoreMap {
         Ok(sector)
     }
 
-    /// Validates coordinates, pin counts, index ordering, and returns the [`CoreInventory`].
+    /// Validates coordinates, pin counts, index ordering, bank/zone consistency, and returns the [`CoreInventory`].
     ///
     /// # Errors
-    /// Returns `DataError::InvalidInput` on invalid pitch, duplicates, out-of-range coordinates, or pin mismatches.
+    /// Returns `DataError::InvalidCoreMap` on invalid pitch, duplicates, out-of-range coordinates, or pin mismatches.
     pub fn validate(&self) -> Result<CoreInventory, DataError> {
         if !self.pitch_cold_cm.is_finite() || self.pitch_cold_cm <= 0.0 {
-            return Err(DataError::InvalidInput(
+            return Err(DataError::InvalidCoreMap(
                 "CoreMap pitch_cold_cm must be finite and > 0".to_string(),
             ));
         }
         // The C17 counts are proved only for `outer_ring <= HEX_MAX_RING` (their precondition);
         // a map read from untrusted JSON must be rejected before calling them.
         if self.outer_ring > HEX_MAX_RING {
-            return Err(DataError::InvalidInput(format!(
+            return Err(DataError::InvalidCoreMap(format!(
                 "CoreMap outer_ring {} exceeds the supported maximum {HEX_MAX_RING}",
                 self.outer_ring
             )));
@@ -570,7 +571,7 @@ impl CoreMap {
             hex_patch_count(self.outer_ring)
         };
         if self.assemblies.len() != expected_n {
-            return Err(DataError::InvalidInput(format!(
+            return Err(DataError::InvalidCoreMap(format!(
                 "CoreMap assembly count {} != expected {expected_n} (outer_ring={}, sector_120={})",
                 self.assemblies.len(),
                 self.outer_ring,
@@ -595,71 +596,118 @@ impl CoreMap {
             total_absorber_pins: 0,
         };
         for (idx, sa) in self.assemblies.iter().enumerate() {
-            if sa.index != idx {
-                return Err(DataError::InvalidInput(format!(
-                    "CoreMap entry index {} != position {idx}",
-                    sa.index
-                )));
-            }
-            let ring = hex_ring_of(sa.q, sa.r);
-            if ring != sa.ring || ring > self.outer_ring {
-                return Err(DataError::InvalidInput(format!(
-                    "CoreMap assembly {idx} ring {} invalid for ({}, {})",
-                    sa.ring, sa.q, sa.r
-                )));
-            }
-            if !seen.insert((sa.q, sa.r)) {
-                return Err(DataError::InvalidInput(format!(
-                    "duplicate CoreMap coordinate ({}, {})",
-                    sa.q, sa.r
-                )));
-            }
-            // With the count (`C17`) and distinctness checks, sector membership pins a 120° map
-            // to exactly the fundamental sector: `C23` enumerates its `R(R + 1) + 1` hexagons.
-            if self.sector_120 && !in_sector120_fundamental(sa.q, sa.r) {
-                return Err(DataError::InvalidInput(format!(
-                    "CoreMap assembly {idx} ({}, {}) lies outside the 120-deg sector (C23)",
-                    sa.q, sa.r
-                )));
-            }
-            if sa.n_pins != sa.zone.default_pin_count() {
-                return Err(DataError::InvalidInput(format!(
-                    "CoreMap assembly {idx} pin count {} mismatches zone {:?}",
-                    sa.n_pins, sa.zone
-                )));
-            }
-            match sa.zone {
-                AssemblyZone::InnerCoreMox => {
-                    inv.n_ic_mox += 1;
-                    inv.total_mox_pins += sa.n_pins;
-                }
-                AssemblyZone::OuterCoreMox => {
-                    inv.n_oc_mox += 1;
-                    inv.total_mox_pins += sa.n_pins;
-                }
-                AssemblyZone::RadialBlanket => {
-                    inv.n_rb += 1;
-                    inv.total_rb_pins += sa.n_pins;
-                }
-                AssemblyZone::MainControlRod => {
-                    inv.n_scp += 1;
-                    inv.total_absorber_pins += sa.n_pins;
-                    match sa.cr_bank {
-                        ControlRodBank::ScpInner => inv.n_scp_inner += 1,
-                        ControlRodBank::ScpOuter => inv.n_scp_outer += 1,
-                        _ => {}
-                    }
-                }
-                AssemblyZone::BackupShutdown => {
-                    inv.n_sac += 1;
-                    inv.total_absorber_pins += sa.n_pins;
-                }
-                AssemblyZone::SteelDiluent => inv.n_dimep += 1,
-                AssemblyZone::NeutronGuide => inv.n_neutron_guide += 1,
-                AssemblyZone::SteelReflector => inv.n_refl += 1,
-            }
+            self.validate_assembly_entry(idx, sa, &mut seen, &mut inv)?;
         }
         Ok(inv)
+    }
+
+    /// Validates one assembly entry's index, ring, uniqueness, sector membership, pin count,
+    /// region ID safety, orifice zone, and control-rod bank consistency, updating `inv`.
+    fn validate_assembly_entry(
+        &self,
+        idx: usize,
+        sa: &AssemblyEntry,
+        seen: &mut BTreeSet<(i32, i32)>,
+        inv: &mut CoreInventory,
+    ) -> Result<(), DataError> {
+        if sa.index != idx {
+            return Err(DataError::InvalidCoreMap(format!(
+                "CoreMap entry index {} != position {idx}",
+                sa.index
+            )));
+        }
+        let ring = hex_ring_of(sa.q, sa.r);
+        if ring != sa.ring || ring > self.outer_ring {
+            return Err(DataError::InvalidCoreMap(format!(
+                "CoreMap assembly {idx} ring {} invalid for ({}, {})",
+                sa.ring, sa.q, sa.r
+            )));
+        }
+        if !seen.insert((sa.q, sa.r)) {
+            return Err(DataError::InvalidCoreMap(format!(
+                "duplicate CoreMap coordinate ({}, {})",
+                sa.q, sa.r
+            )));
+        }
+        // With the count (`C17`) and distinctness checks, sector membership pins a 120° map
+        // to exactly the fundamental sector: `C23` enumerates its `R(R + 1) + 1` hexagons.
+        if self.sector_120 && !in_sector120_fundamental(sa.q, sa.r) {
+            return Err(DataError::InvalidCoreMap(format!(
+                "CoreMap assembly {idx} ({}, {}) lies outside the 120-deg sector (C23)",
+                sa.q, sa.r
+            )));
+        }
+        if sa.n_pins != sa.zone.default_pin_count() {
+            return Err(DataError::InvalidCoreMap(format!(
+                "CoreMap assembly {idx} pin count {} mismatches zone {:?}",
+                sa.n_pins, sa.zone
+            )));
+        }
+        if sa.region_id.is_empty()
+            || sa.region_id.contains('/')
+            || sa.region_id.contains('\\')
+            || sa.region_id.contains('\0')
+            || sa.region_id == "."
+            || sa.region_id.contains("..")
+        {
+            return Err(DataError::InvalidCoreMap(format!(
+                "CoreMap assembly {idx} has unsafe region_id '{}'",
+                sa.region_id
+            )));
+        }
+        if sa.orifice_zone > 10 {
+            return Err(DataError::InvalidCoreMap(format!(
+                "CoreMap assembly {idx} orifice_zone {} exceeds maximum 10",
+                sa.orifice_zone
+            )));
+        }
+        let bank_ok = match sa.zone {
+            AssemblyZone::MainControlRod => {
+                matches!(
+                    sa.cr_bank,
+                    ControlRodBank::ScpInner | ControlRodBank::ScpOuter
+                )
+            }
+            AssemblyZone::BackupShutdown => sa.cr_bank == ControlRodBank::Sac,
+            _ => sa.cr_bank == ControlRodBank::None,
+        };
+        if !bank_ok {
+            return Err(DataError::InvalidCoreMap(format!(
+                "CoreMap assembly {idx} cr_bank {:?} inconsistent with zone {:?}",
+                sa.cr_bank, sa.zone
+            )));
+        }
+        match sa.zone {
+            AssemblyZone::InnerCoreMox => {
+                inv.n_ic_mox += 1;
+                inv.total_mox_pins += sa.n_pins;
+            }
+            AssemblyZone::OuterCoreMox => {
+                inv.n_oc_mox += 1;
+                inv.total_mox_pins += sa.n_pins;
+            }
+            AssemblyZone::RadialBlanket => {
+                inv.n_rb += 1;
+                inv.total_rb_pins += sa.n_pins;
+            }
+            AssemblyZone::MainControlRod => {
+                inv.n_scp += 1;
+                inv.total_absorber_pins += sa.n_pins;
+                match sa.cr_bank {
+                    ControlRodBank::ScpInner => inv.n_scp_inner += 1,
+                    ControlRodBank::ScpOuter => inv.n_scp_outer += 1,
+                    _ => {}
+                }
+            }
+            AssemblyZone::BackupShutdown => {
+                inv.n_sac += 1;
+                inv.total_absorber_pins += sa.n_pins;
+            }
+            AssemblyZone::SteelDiluent => inv.n_dimep += 1,
+            AssemblyZone::NeutronGuide => inv.n_neutron_guide += 1,
+            AssemblyZone::SteelReflector => inv.n_refl += 1,
+        }
+        Ok(())
     }
 }
 
@@ -1363,18 +1411,32 @@ mod tests {
         // A map read from untrusted JSON with an `i32::MIN` coordinate is rejected, not a panic.
         let mut map = CoreMap::superphenix_919().unwrap();
         map.assemblies[5].q = i32::MIN;
-        assert!(matches!(map.validate(), Err(DataError::InvalidInput(_))));
+        assert!(matches!(map.validate(), Err(DataError::InvalidCoreMap(_))));
 
         // An outer ring beyond the proved C17 domain is rejected before the counts are computed.
         let mut huge = CoreMap::superphenix_919().unwrap();
         huge.outer_ring = usize::MAX;
-        assert!(matches!(huge.validate(), Err(DataError::InvalidInput(_))));
+        assert!(matches!(huge.validate(), Err(DataError::InvalidCoreMap(_))));
 
         // A 120-deg map whose hexagon was rotated out of the fundamental sector is rejected.
         let mut sec = CoreMap::superphenix_919().unwrap().to_sector_120().unwrap();
         let sa = &mut sec.assemblies[1];
         let (q, r) = (sa.q, sa.r);
         (sa.q, sa.r) = (-q - r, q);
-        assert!(matches!(sec.validate(), Err(DataError::InvalidInput(_))));
+        assert!(matches!(sec.validate(), Err(DataError::InvalidCoreMap(_))));
+
+        // Inconsistent control-rod bank or out-of-range orifice zone is rejected.
+        let mut bad_bank = CoreMap::superphenix_919().unwrap();
+        bad_bank.assemblies[0].cr_bank = ControlRodBank::ScpInner;
+        assert!(matches!(
+            bad_bank.validate(),
+            Err(DataError::InvalidCoreMap(_))
+        ));
+        let mut bad_orif = CoreMap::superphenix_919().unwrap();
+        bad_orif.assemblies[0].orifice_zone = 11;
+        assert!(matches!(
+            bad_orif.validate(),
+            Err(DataError::InvalidCoreMap(_))
+        ));
     }
 }

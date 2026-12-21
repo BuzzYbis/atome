@@ -5,7 +5,7 @@
 
 use crate::NeutronicsError;
 use atome_data::{
-    CoreBoundaryInputs, DecayHeatMetadata, FluxVec, Kelvin, KgPerS, MacroXsField, Pascal,
+    CoreBoundaryInputs, DecayHeatMetadata, FluxVec, Kelvin, KgPerS, MacroXsField,
     ThField, ThermalHydraulicsModel,
 };
 use atome_kernel::cast::usize_to_f64;
@@ -534,10 +534,4 @@ pub(crate) fn core_plenum_temps_k(th: &ThField) -> (f64, f64) {
         668.15
     };
     (t_in, t_out)
-}
-
-/// Helper for unit-checking pressure positivity (`Pascal` is used in downstream callers).
-#[allow(dead_code, reason = "validates plenum pressure in boundary helpers")]
-pub(crate) fn is_valid_plenum_pressure(p: Pascal) -> bool {
-    p.get().is_finite() && p.get() > 0.0
 }

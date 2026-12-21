@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -116,7 +118,7 @@ fn make_2g_sfr_nuclide(
         kappa_decay_j: 0.065 * kappa_tot_j,
         kappa_capture_j: 1.0e-12,
         sigma_inf,
-        f_factors,
+        f_factors: f_factors.into(),
         scatter_l: vec![s0, s1],
         chi_prompt: vec![0.82, 0.18],
         chi_delayed,
@@ -296,22 +298,7 @@ impl CrossSectionProvider for BundleCoupledXsProvider<'_> {
                 atome_neutronics::NeutronicsError::InvalidInput(e.to_string())
             })?;
         let rod_frac = z_cr_eff.first().copied().unwrap_or(0.0).clamp(0.0, 2.0);
-
-        let mut sig_t = Vec::with_capacity(nc * ng);
-        let mut sig_tr = Vec::with_capacity(nc * ng);
-        let mut sig_t2 = Vec::with_capacity(nc * ng);
-        let mut d0 = Vec::with_capacity(nc * ng);
-        let mut d2 = Vec::with_capacity(nc * ng);
-        let mut sig_a = Vec::with_capacity(nc * ng);
-        let mut nu_sig_f = Vec::with_capacity(nc * ng);
-        let mut kappa_prompt_sig_f = Vec::with_capacity(nc * ng);
-        let mut kappa_decay_sig_f = Vec::with_capacity(nc * ng);
-        let mut chi = Vec::with_capacity(nc * ng);
-        let mut chi_p = Vec::with_capacity(nc * ng);
-        let mut chi_d = Vec::with_capacity(nc * idel * ng);
-        let mut beta_i = Vec::with_capacity(nc * idel);
-        let mut inv_vel = Vec::with_capacity(nc * ng);
-        let mut sig_s0_cells = Vec::with_capacity(nc);
+        let mut out = MacroXsField::with_capacity(nc, nc, ng, idel);
 
         let mut dens_c = [0.0_f64; 5];
         let mut temps_c = [0.0_f64; 5];
@@ -341,43 +328,11 @@ impl CrossSectionProvider for BundleCoupledXsProvider<'_> {
             let cx = self
                 .provider
                 .evaluate_cell_macro_xs(reg, &self.zais, &dens_c, &temps_c, None)?;
-            sig_t.extend_from_slice(&cx.sig_t);
-            sig_tr.extend_from_slice(&cx.sig_tr);
-            sig_t2.extend_from_slice(&cx.sig_t2);
-            d0.extend_from_slice(&cx.d0);
-            d2.extend_from_slice(&cx.d2);
-            sig_a.extend_from_slice(&cx.sig_a);
-            nu_sig_f.extend_from_slice(&cx.nu_sig_f);
-            kappa_prompt_sig_f.extend_from_slice(&cx.kappa_prompt_sig_f);
-            kappa_decay_sig_f.extend_from_slice(&cx.kappa_decay_sig_f);
-            chi.extend_from_slice(&cx.chi);
-            chi_p.extend_from_slice(&cx.chi_p);
-            chi_d.extend_from_slice(&cx.chi_d);
-            beta_i.extend_from_slice(&cx.beta_i);
-            inv_vel.extend_from_slice(&cx.inv_vel);
-            sig_s0_cells.push(cx.sig_s0_cells[0].clone());
+            out.append_field(&cx)
+                .map_err(atome_neutronics::NeutronicsError::Data)?;
         }
 
-        Ok(MacroXsField {
-            n_cells: nc,
-            n_groups: ng,
-            delayed_groups: idel,
-            sig_t,
-            sig_tr,
-            sig_t2,
-            d0,
-            d2,
-            sig_a,
-            nu_sig_f,
-            kappa_prompt_sig_f,
-            kappa_decay_sig_f,
-            chi,
-            chi_p,
-            chi_d,
-            beta_i,
-            inv_vel,
-            sig_s0_cells,
-        })
+        Ok(out)
     }
 }
 
@@ -996,21 +951,7 @@ impl CrossSectionProvider for CoupledDopplerProvider<'_> {
         let ng = 2_usize;
         let idel = 8_usize;
         let dens = [0.0155, 0.0052, 0.008, 0.012, 0.0];
-        let mut sig_t = Vec::with_capacity(nc * ng);
-        let mut sig_tr = Vec::with_capacity(nc * ng);
-        let mut sig_t2 = Vec::with_capacity(nc * ng);
-        let mut d0 = Vec::with_capacity(nc * ng);
-        let mut d2 = Vec::with_capacity(nc * ng);
-        let mut sig_a = Vec::with_capacity(nc * ng);
-        let mut nu_sig_f = Vec::with_capacity(nc * ng);
-        let mut kappa_prompt_sig_f = Vec::with_capacity(nc * ng);
-        let mut kappa_decay_sig_f = Vec::with_capacity(nc * ng);
-        let mut chi = Vec::with_capacity(nc * ng);
-        let mut chi_p = Vec::with_capacity(nc * ng);
-        let mut chi_d = Vec::with_capacity(nc * idel * ng);
-        let mut beta_i = Vec::with_capacity(nc * idel);
-        let mut inv_vel = Vec::with_capacity(nc * ng);
-        let mut sig_s0_cells = Vec::with_capacity(nc);
+        let mut out = MacroXsField::with_capacity(nc, nc, ng, idel);
 
         for c in 0..nc {
             let teff = th.t_eff[c].get();
@@ -1019,43 +960,11 @@ impl CrossSectionProvider for CoupledDopplerProvider<'_> {
             let cx = self
                 .provider
                 .evaluate_cell_macro_xs(0, &self.zais, &dens, &temps, None)?;
-            sig_t.extend_from_slice(&cx.sig_t);
-            sig_tr.extend_from_slice(&cx.sig_tr);
-            sig_t2.extend_from_slice(&cx.sig_t2);
-            d0.extend_from_slice(&cx.d0);
-            d2.extend_from_slice(&cx.d2);
-            sig_a.extend_from_slice(&cx.sig_a);
-            nu_sig_f.extend_from_slice(&cx.nu_sig_f);
-            kappa_prompt_sig_f.extend_from_slice(&cx.kappa_prompt_sig_f);
-            kappa_decay_sig_f.extend_from_slice(&cx.kappa_decay_sig_f);
-            chi.extend_from_slice(&cx.chi);
-            chi_p.extend_from_slice(&cx.chi_p);
-            chi_d.extend_from_slice(&cx.chi_d);
-            beta_i.extend_from_slice(&cx.beta_i);
-            inv_vel.extend_from_slice(&cx.inv_vel);
-            sig_s0_cells.push(cx.sig_s0_cells[0].clone());
+            out.append_field(&cx)
+                .map_err(atome_neutronics::NeutronicsError::Data)?;
         }
 
-        Ok(MacroXsField {
-            n_cells: nc,
-            n_groups: ng,
-            delayed_groups: idel,
-            sig_t,
-            sig_tr,
-            sig_t2,
-            d0,
-            d2,
-            sig_a,
-            nu_sig_f,
-            kappa_prompt_sig_f,
-            kappa_decay_sig_f,
-            chi,
-            chi_p,
-            chi_d,
-            beta_i,
-            inv_vel,
-            sig_s0_cells,
-        })
+        Ok(out)
     }
 }
 

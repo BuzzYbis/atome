@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_exp_diff_weights_positive_and_conserved": {
+        "prover": "z3",
+        "time": 0.005
+      }
+    }
+  }
+}

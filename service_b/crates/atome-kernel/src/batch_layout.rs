@@ -69,7 +69,9 @@ pub fn batch_total(
         && batch@ <= MAX_BATCH@
         && v@ == ((g@ * n_cells@ + c@) * n_comp@ + k@) * batch@ + r@
         && v@ < n_groups@ * n_cells@ * n_comp@ * batch@,
-    None => true,
+    None => g@ >= n_groups@ || c@ >= n_cells@ || k@ >= n_comp@ || r@ >= batch@
+        || batch@ > MAX_BATCH@
+        || n_groups@ * n_cells@ * n_comp@ * batch@ > usize::MAX@,
 })]
 #[must_use]
 #[allow(
@@ -134,7 +136,8 @@ pub fn batch_decode(
 #[ensures(match result {
     Some(v) => lane@ < lanes@ && slot@ < width@ && lanes@ <= MAX_BATCH@
         && v@ == lane@ * width@ + slot@ && v@ < lanes@ * width@,
-    None => true,
+    None => lanes@ > MAX_BATCH@ || lane@ >= lanes@ || slot@ >= width@
+        || lanes@ * width@ > usize::MAX@,
 })]
 #[must_use]
 pub fn lane_slot(lanes: usize, width: usize, lane: usize, slot: usize) -> Option<usize> {
@@ -152,7 +155,8 @@ pub fn lane_slot(lanes: usize, width: usize, lane: usize, slot: usize) -> Option
 #[ensures(match result {
     Some(v) => table@ < tables@ && lane@ < lanes@ && lanes@ <= MAX_BATCH@
         && v@ == table@ * lanes@ + lane@ && v@ < tables@ * lanes@,
-    None => true,
+    None => lanes@ > MAX_BATCH@ || table@ >= tables@ || lane@ >= lanes@
+        || tables@ * lanes@ > usize::MAX@,
 })]
 #[must_use]
 pub fn table_slot(
@@ -227,7 +231,10 @@ pub const MAT_TABLE_SLOTS: usize = 2;
         && (slot@ == 8 ==> need@ == n_cells@ * n_groups@)
         && (slot@ == 9 || slot@ == 10 ==> need@ == n_cells@)
         && (slot@ >= 11 ==> need@ == 1),
-    None => true,
+    None => slot@ >= VEC_TABLE_SLOTS@ || n_cells@ == 0 || n_groups@ == 0
+        || (slot@ < 6 && 2 * n_cells@ > usize::MAX@)
+        || ((slot@ == 6 || slot@ == 7) && 2 * n_cells@ * n_groups@ > usize::MAX@)
+        || (slot@ == 8 && n_cells@ * n_groups@ > usize::MAX@),
 })]
 #[must_use]
 pub fn batched_vec_slot_min_len(
@@ -241,6 +248,7 @@ pub fn batched_vec_slot_min_len(
     if slot < 6 {
         n_cells.checked_mul(2)
     } else if slot < 8 {
+        let _ = snapshot! { mul_ge_factor(2 * n_cells@, n_groups@) };
         let ndof = n_cells.checked_mul(2)?;
         ndof.checked_mul(n_groups)
     } else if slot == 8 {
@@ -259,7 +267,9 @@ pub fn batched_vec_slot_min_len(
     Some(need) => slot@ < MAT_TABLE_SLOTS@ && n_cells@ > 0 && nnz_blocks@ > 0
         && (slot@ == 0 ==> need@ == 4 * nnz_blocks@)
         && (slot@ == 1 ==> need@ == 4 * n_cells@),
-    None => true,
+    None => slot@ >= MAT_TABLE_SLOTS@ || n_cells@ == 0 || nnz_blocks@ == 0
+        || (slot@ == 0 && 4 * nnz_blocks@ > usize::MAX@)
+        || (slot@ == 1 && 4 * n_cells@ > usize::MAX@),
 })]
 #[must_use]
 pub fn batched_mat_slot_min_len(

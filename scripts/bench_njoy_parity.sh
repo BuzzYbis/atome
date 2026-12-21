@@ -38,7 +38,7 @@ Options:
 EOF
 }
 
-MODE="parse-gendf"
+MODE="module"
 NJOY_BIN=""
 ATOME_BIN=""
 TAPES_DIR=""
@@ -52,17 +52,17 @@ CASE_LABEL="module_case"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mode) MODE="$2"; shift 2 ;;
-    --njoy) NJOY_BIN="$2"; shift 2 ;;
-    --atome) ATOME_BIN="$2"; shift 2 ;;
-    --tapes-dir) TAPES_DIR="$2"; shift 2 ;;
-    --out) OUT_DIR="$2"; shift 2 ;;
-    --runs) RUNS="$2"; shift 2 ;;
-    --warmup) WARMUP="$2"; shift 2 ;;
-    --core) CORE_ID="$2"; shift 2 ;;
-    --njoy-cmd) NJOY_CMD="$2"; shift 2 ;;
-    --atome-cmd) ATOME_CMD="$2"; shift 2 ;;
-    --label) CASE_LABEL="$2"; shift 2 ;;
+    --mode) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; MODE="$2"; shift 2 ;;
+    --njoy) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; NJOY_BIN="$2"; shift 2 ;;
+    --atome) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; ATOME_BIN="$2"; shift 2 ;;
+    --tapes-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; TAPES_DIR="$2"; shift 2 ;;
+    --out) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
+    --runs) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; RUNS="$2"; shift 2 ;;
+    --warmup) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; WARMUP="$2"; shift 2 ;;
+    --core) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; CORE_ID="$2"; shift 2 ;;
+    --njoy-cmd) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; NJOY_CMD="$2"; shift 2 ;;
+    --atome-cmd) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; ATOME_CMD="$2"; shift 2 ;;
+    --label) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; CASE_LABEL="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; usage; exit 2 ;;
   esac
@@ -117,11 +117,17 @@ GFORTRAN_VER="$(gfortran --version 2>/dev/null | head -n 1 || echo unavailable)"
 
 # Verify NJOY Release build if CMakeCache.txt sits near the binary.
 if [[ -n "$NJOY_BIN" ]]; then
-  NJOY_DIR="$(cd "$(dirname "$NJOY_BIN")" && pwd)"
-  if [[ -f "${NJOY_DIR}/CMakeCache.txt" ]]; then
-    if ! grep -q "CMAKE_BUILD_TYPE:STRING=Release" "${NJOY_DIR}/CMakeCache.txt"; then
-      echo "error: NJOY CMakeCache.txt is not CMAKE_BUILD_TYPE=Release (plain cmake gives -O0!)" >&2
-      exit 1
+  NJOY_PATH="$NJOY_BIN"
+  if [[ "$NJOY_PATH" != */* ]] && command -v "$NJOY_PATH" >/dev/null 2>&1; then
+    NJOY_PATH="$(command -v "$NJOY_PATH")"
+  fi
+  if [[ "$NJOY_PATH" == */* ]]; then
+    NJOY_DIR="$(cd "$(dirname "$NJOY_PATH")" && pwd)"
+    if [[ -f "${NJOY_DIR}/CMakeCache.txt" ]]; then
+      if ! grep -q "CMAKE_BUILD_TYPE:STRING=Release" "${NJOY_DIR}/CMakeCache.txt"; then
+        echo "error: NJOY CMakeCache.txt is not CMAKE_BUILD_TYPE=Release (plain cmake gives -O0!)" >&2
+        exit 1
+      fi
     fi
   fi
 fi
@@ -154,28 +160,38 @@ run_ab_case() {
   local json_out="${OUT_DIR}/${label}.hyperfine.json"
 
   echo "[njoy-parity] running A/B case '${label}' (warmup=${WARMUP}, runs=${RUNS})..."
-  "${RUN_PREFIX[@]}" hyperfine \
+  "${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"}" hyperfine \
     --warmup "$WARMUP" \
     --runs "$RUNS" \
     --export-json "$json_out" \
     --command-name "njoy" "$cmd_njoy" \
     --command-name "atome" "$cmd_atome"
 
-  # Measure peak memory of one run each.
-  "${RUN_PREFIX[@]}" "$TIME_CMD" "${TIME_FLAGS[@]}" sh -c "$cmd_njoy" >/dev/null 2>"${OUT_DIR}/${label}.njoy.mem" || true
-  "${RUN_PREFIX[@]}" "$TIME_CMD" "${TIME_FLAGS[@]}" sh -c "$cmd_atome" >/dev/null 2>"${OUT_DIR}/${label}.atome.mem" || true
+  # Measure peak memory of one run each (fail loudly if either command exits non-zero).
+  "${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"}" "$TIME_CMD" "${TIME_FLAGS[@]}" sh -c "$cmd_njoy" >/dev/null 2>"${OUT_DIR}/${label}.njoy.mem"
+  "${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"}" "$TIME_CMD" "${TIME_FLAGS[@]}" sh -c "$cmd_atome" >/dev/null 2>"${OUT_DIR}/${label}.atome.mem"
 
-  # Extract the two median wall times from hyperfine JSON using awk.
+  # Extract the two median wall times from hyperfine JSON (prefer jq if available).
   local medians
-  medians="$(awk '
-    /"median":/ {
-      gsub(/[^0-9.eE+-]/, "", $2);
-      vals[++n] = $2;
-    }
-    END {
-      if (n >= 2) printf "%.9f %.9f\n", vals[1], vals[2];
-    }
-  ' "$json_out")"
+  if command -v jq >/dev/null 2>&1; then
+    medians="$(jq -r '[.results[].median] | if length >= 2 then "\(.[0]) \(.[1])" else "" end' "$json_out")"
+  else
+    medians="$(awk '
+      /"median"[[:space:]]*:/ {
+        s = $0
+        sub(/^.*"median"[[:space:]]*:[[:space:]]*/, "", s)
+        sub(/[^0-9.eE+-].*$/, "", s)
+        if (s != "") vals[++n] = s
+      }
+      END {
+        if (n >= 2) printf "%.9f %.9f\n", vals[1], vals[2]
+      }
+    ' "$json_out")"
+  fi
+  if [[ -z "${medians}" ]]; then
+    echo "error: failed to parse two median timings from ${json_out}" >&2
+    return 1
+  fi
   local t_njoy t_atome
   read -r t_njoy t_atome <<< "$medians"
 
@@ -196,30 +212,13 @@ if [[ "$MODE" == "module" ]]; then
     exit 2
   fi
   run_ab_case "$CASE_LABEL" "$NJOY_CMD" "$ATOME_CMD"
+elif [[ "$MODE" == "parse-gendf" ]]; then
+  echo "error: --mode parse-gendf is not implemented (no standalone GENDF-only timing subcommand in atome_service_a)." >&2
+  echo "       Use --mode module --njoy-cmd <cmd> --atome-cmd <cmd> for paired A/B benchmarking." >&2
+  exit 2
 else
-  if [[ -z "$ATOME_BIN" || -z "$WORK_TAPES" ]]; then
-    echo "error: --mode parse-gendf requires --atome and --tapes-dir" >&2
-    exit 2
-  fi
-  # Self-benchmark mode for Service A single-threaded GENDF ingestion when NJOY deck is absent,
-  # or A/B against NJOY when --njoy and matching *.inp decks are present in WORK_TAPES.
-  shopt -s nullglob
-  decks=("${WORK_TAPES}"/*.inp)
-  if [[ -n "$NJOY_BIN" && ${#decks[@]} -gt 0 ]]; then
-    for deck in "${decks[@]}"; do
-      base="$(basename "$deck" .inp)"
-      gendf_file="${WORK_TAPES}/${base}.gendf"
-      if [[ -f "$gendf_file" ]]; then
-        run_ab_case \
-          "$base" \
-          "cd '${WORK_TAPES}' && '${NJOY_BIN}' < '${deck}' >/dev/null" \
-          "ATOME_DOMAINS=1 '${ATOME_BIN}' inspect-gendf '${gendf_file}' >/dev/null"
-      fi
-    done
-  else
-    echo "[njoy-parity] no paired NJOY .inp + .gendf decks found in ${WORK_TAPES}; benchmark harness ready (see --mode module)."
-    exit 0
-  fi
+  echo "error: unknown --mode '${MODE}' (expected module)" >&2
+  exit 2
 fi
 
 # Compute geometric mean and enforce §4.4 thresholds:
@@ -228,7 +227,8 @@ awk -F'\t' '
   NR == 1 { next }
   {
     n++;
-    logsum += log($4);
+    if ($4 > 0) logsum += log($4);
+    else non_pos = 1;
     if ($4 > 1.25) hard_fail = 1;
   }
   END {
@@ -236,8 +236,12 @@ awk -F'\t' '
       print "[njoy-parity] no cases executed";
       exit 0;
     }
-    gmean = exp(logsum / n);
-    printf "[njoy-parity] GEOMEAN across %d case(s): %.4fx (target <= 1.05x, hard fail > 1.25x)\n", n, gmean;
+    if (non_pos) {
+      print "[njoy-parity] warning: non-positive ratio encountered; skipping geomean";
+    } else {
+      gmean = exp(logsum / n);
+      printf "[njoy-parity] GEOMEAN across %d case(s): %.4fx (target <= 1.05x, hard fail > 1.25x)\n", n, gmean;
+    }
     if (hard_fail) {
       print "[njoy-parity] HARD FAIL: at least one case exceeded 1.25x NJOY!";
       exit 1;

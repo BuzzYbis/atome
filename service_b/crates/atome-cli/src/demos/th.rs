@@ -138,7 +138,7 @@ fn make_demo_th_nuclide(n_rx: usize, n_rx_ss: usize, spec: DemoThNucSpec) -> Nuc
         kappa_decay_j: 0.0,
         kappa_capture_j: 0.0,
         sigma_inf,
-        f_factors: make_demo_th_flat_f(n_rx_ss, spec.capt_grid),
+        f_factors: make_demo_th_flat_f(n_rx_ss, spec.capt_grid).into(),
         scatter_l: vec![s0, s1],
         chi_prompt: vec![0.75, 0.25],
         chi_delayed: vec![0.65, 0.35],
@@ -303,23 +303,6 @@ pub(crate) fn pack_th_cell_macro_xs(
     cell_temps: &[Vec<f64>],
 ) -> Result<MacroXsField, String> {
     let nc = mesh.num_cells();
-    let g = 2_usize;
-    let mut sig_t = Vec::with_capacity(nc * g);
-    let mut sig_tr = Vec::with_capacity(nc * g);
-    let mut sig_t2 = Vec::with_capacity(nc * g);
-    let mut d0 = Vec::with_capacity(nc * g);
-    let mut d2 = Vec::with_capacity(nc * g);
-    let mut sig_a = Vec::with_capacity(nc * g);
-    let mut nu_sig_f = Vec::with_capacity(nc * g);
-    let mut kappa_prompt_sig_f = Vec::with_capacity(nc * g);
-    let mut kappa_decay_sig_f = Vec::with_capacity(nc * g);
-    let mut chi = Vec::with_capacity(nc * g);
-    let mut chi_p = Vec::with_capacity(nc * g);
-    let mut chi_d = Vec::with_capacity(nc * g);
-    let mut beta_i = Vec::with_capacity(nc);
-    let mut inv_vel = Vec::with_capacity(nc * g);
-    let mut sig_s0_cells = Vec::with_capacity(nc);
-
     let cell_xs = (0..nc)
         .into_par_iter()
         .map(|c| {
@@ -330,44 +313,11 @@ pub(crate) fn pack_th_cell_macro_xs(
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    for cx in cell_xs {
-        sig_t.extend_from_slice(&cx.sig_t);
-        sig_tr.extend_from_slice(&cx.sig_tr);
-        sig_t2.extend_from_slice(&cx.sig_t2);
-        d0.extend_from_slice(&cx.d0);
-        d2.extend_from_slice(&cx.d2);
-        sig_a.extend_from_slice(&cx.sig_a);
-        nu_sig_f.extend_from_slice(&cx.nu_sig_f);
-        kappa_prompt_sig_f.extend_from_slice(&cx.kappa_prompt_sig_f);
-        kappa_decay_sig_f.extend_from_slice(&cx.kappa_decay_sig_f);
-        chi.extend_from_slice(&cx.chi);
-        chi_p.extend_from_slice(&cx.chi_p);
-        chi_d.extend_from_slice(&cx.chi_d);
-        beta_i.extend_from_slice(&cx.beta_i);
-        inv_vel.extend_from_slice(&cx.inv_vel);
-        sig_s0_cells.push(cx.sig_s0_cells[0].clone());
-    }
-
-    Ok(MacroXsField {
-        n_cells: nc,
-        n_groups: g,
-        delayed_groups: 1,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    })
+    let cell_to_state: Vec<u32> = (0..nc)
+        .map(|c| u32::try_from(c).map_err(|_| format!("cell index overflow: {c}")))
+        .collect::<Result<_, _>>()?;
+    MacroXsField::from_one_cell_fields(cell_to_state, &cell_xs)
+        .map_err(|e| format!("assemble th macro xs: {e}"))
 }
 
 // - types section                                                                    - //
@@ -831,16 +781,14 @@ fn export_th_telemetry_and_charts(
     .map_err(|e| format!("pin_radial_temp SVG error: {e}"))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal TH heatmap + optional VTU export helper"
-)]
 fn export_th_heatmaps_and_vtk(
     out_dir: &Path,
-    final_mesh: &RzMesh,
-    mapper: &ThSpatialMapper,
-    th_final: &atome_data::ThField,
-    q_w_cm3: &[f64],
+    (final_mesh, mapper, th_final, q_w_cm3): (
+        &RzMesh,
+        &ThSpatialMapper,
+        &atome_data::ThField,
+        &[f64],
+    ),
     dims: (usize, usize),
     spec: ThScaleSpec,
     skip_vtk: bool,
@@ -1120,7 +1068,7 @@ pub(crate) fn build_th_demo_mesh_with_spec(
         r_edges.clone(),
         z_edges.clone(),
         regions.clone(),
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("RzMesh: {e:?}"))?;
     Ok(ThDemoMesh {
@@ -1439,10 +1387,12 @@ fn export_th_all_outputs(
     )?;
     export_th_heatmaps_and_vtk(
         out_dir,
-        &final_state.final_mesh,
-        mapper,
-        &final_state.th_final,
-        &sol_aa.q_w_cm3,
+        (
+            &final_state.final_mesh,
+            mapper,
+            &final_state.th_final,
+            &sol_aa.q_w_cm3,
+        ),
         dims,
         spec,
         skip_vtk,

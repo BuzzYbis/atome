@@ -19,7 +19,10 @@ use atome_kernel::launch::{i32_count, i64_count, reduce_launch_grid};
 use atome_neutronics::{MultiGroupOperator, TransportMode, WielandtLinAlg, WielandtSlot};
 use cudarc::driver::{CudaSlice, CudaStream};
 
-use super::{GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS};
+use super::{
+    GpuSp3SessionCache, GpuSp3Solver, PCG_REDUCE_MAX_BLOCKS, PcgByteCounters,
+    PcgSolveParams, ScatterRhsInputs,
+};
 use crate::kernels::{GpuKernelLibrary, checked_grid_1d};
 use crate::launch::CheckedLaunch;
 
@@ -52,9 +55,9 @@ pub struct GpuWielandtStats {
 
 // - functions section                                                                - //
 
-/// Formats a device Wielandt CUDA error as [`CudaError::InvalidInput`].
+/// Formats a device Wielandt CUDA error as [`CudaError::Device`].
 fn dev_err(what: &str, e: impl std::fmt::Debug) -> CudaError {
-    CudaError::InvalidInput(format!("device Wielandt {what}: {e:?}"))
+    CudaError::Device(format!("device Wielandt {what}: {e:?}"))
 }
 
 /// Saturating wall-clock elapsed time `[ns]` since `t0`.
@@ -464,26 +467,27 @@ impl<'a> GpuWielandt<'a> {
         for g in 0..ng {
             self.sp3.launch_group_scatter_rhs(
                 &self.stream,
-                nc,
-                ng,
-                g,
-                &self.zero,
-                dedup,
-                &bufs.d_phi0_cell,
+                &ScatterRhsInputs {
+                    n_cells: nc,
+                    n_groups: ng,
+                    group: g,
+                    d_rhs_all: &self.zero,
+                    dedup,
+                    d_phi0_cell: &bufs.d_phi0_cell,
+                },
                 &mut ws.b,
             )?;
-            self.stream
-                .memcpy_dtod(&s.slice(g * dof_g..(g + 1) * dof_g), &mut ws.x)
-                .map_err(|e| dev_err("group copy", e))?;
+            let s_g = s.slice(g * dof_g..(g + 1) * dof_g);
             let bsr = cached.prepare_group(self.lib, &self.stream, g, &mut moved)?;
-            self.sp3.launch_bsr_spmv(
+            self.sp3.launch_bsr_spmv_view(
                 &self.stream,
                 nc,
                 (bsr.rp, bsr.ci, bsr.vals),
-                &ws.x,
+                &s_g,
                 &mut ws.ap,
             )?;
             let (one, minus_one) = (1.0_f64, -1.0_f64);
+            let mut d_g = d.slice_mut(g * dof_g..(g + 1) * dof_g);
             CheckedLaunch::new(
                 &self.stream,
                 &self.lib.coarse_axpby_f64,
@@ -494,11 +498,8 @@ impl<'a> GpuWielandt<'a> {
             .src_f64(&ws.ap, dof_g)
             .real(&minus_one)
             .src_f64(&ws.b, dof_g)
-            .dst_f64(&mut ws.r, dof_g)
+            .dst_f64_view(&mut d_g, dof_g)
             .launch(grid, BLOCK)?;
-            self.stream
-                .memcpy_dtod(&ws.r, &mut d.slice_mut(g * dof_g..(g + 1) * dof_g))
-                .map_err(|e| dev_err("group result copy", e))?;
         }
         self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(moved);
         Ok(())
@@ -544,23 +545,23 @@ impl<'a> GpuWielandt<'a> {
         for g in 0..ng {
             self.sp3.launch_group_scatter_rhs(
                 &self.stream,
-                nc,
-                ng,
-                g,
-                &bufs.d_rhs_all,
-                dedup,
-                &bufs.d_phi0_cell,
+                &ScatterRhsInputs {
+                    n_cells: nc,
+                    n_groups: ng,
+                    group: g,
+                    d_rhs_all: &bufs.d_rhs_all,
+                    dedup,
+                    d_phi0_cell: &bufs.d_phi0_cell,
+                },
                 &mut ws.b,
             )?;
-            self.stream
-                .memcpy_dtod(&bufs.d_x_all.slice(g * dof_g..(g + 1) * dof_g), &mut ws.x)
-                .map_err(|e| dev_err("residual group copy", e))?;
+            let x_g = bufs.d_x_all.slice(g * dof_g..(g + 1) * dof_g);
             let bsr = cached.prepare_group(self.lib, &self.stream, g, &mut moved)?;
-            self.sp3.launch_bsr_spmv(
+            self.sp3.launch_bsr_spmv_view(
                 &self.stream,
                 nc,
                 (bsr.rp, bsr.ci, bsr.vals),
-                &ws.x,
+                &x_g,
                 &mut ws.ap,
             )?;
             CheckedLaunch::new(
@@ -640,17 +641,18 @@ impl<'a> GpuWielandt<'a> {
                     let _ = self.sp3.solve_within_group_device_pcg_f64(
                         &self.stream,
                         cached,
-                        g,
-                        &bufs.d_rhs_all,
+                        &PcgSolveParams {
+                            group: g,
+                            warm_init: warm || pass > 0,
+                            tol: within_tol,
+                            max_iters: self.max_inner,
+                        },
                         dedup,
-                        &mut bufs.d_phi0_cell,
-                        &mut bufs.d_x_all,
-                        warm || pass > 0,
-                        within_tol,
-                        self.max_inner,
-                        ws,
-                        &mut pcie_bytes,
-                        &mut dev_bytes,
+                        (bufs, ws),
+                        &mut PcgByteCounters {
+                            pcie_bytes: &mut pcie_bytes,
+                            device_bytes: &mut dev_bytes,
+                        },
                     )?;
                 }
                 self.stats.bytes_moved =

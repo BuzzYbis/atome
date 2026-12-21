@@ -55,7 +55,7 @@ pub use pin::{
 pub use subchannel::{
     SubchannelAssemblySolution, SubchannelAssemblySpec, SubchannelConfig,
     SubchannelThModel, compute_subchannel_flow_split, solve_subchannel_assembly_steady,
-    solve_subchannel_assembly_step,
+    solve_subchannel_assembly_step, solve_subchannel_assembly_step_with_prev_power,
 };
 pub use subchannel_graph::{
     SUB_KIND_CORNER, SUB_KIND_EDGE, SUB_KIND_INTERIOR, SubchannelGraph,

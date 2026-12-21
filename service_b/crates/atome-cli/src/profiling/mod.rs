@@ -273,14 +273,14 @@ fn profile_viz(scale: DemoScale) -> Result<(Vec<ProfileRow>, CaseDetail), String
         18.0,
         HexSubdivision::Tri(tri_k),
         None,
-        BoundaryCond::Albedo(vec![0.0]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("Hex2D init: {e:?}"))?;
     let hexz = HexZMesh::new(
         hex2d,
         uniform_edges(100.0, hex_nz),
         None,
-        BoundaryCond::Albedo(vec![0.0]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("HexZ init: {e:?}"))?;
     let hz_mesh_ms = elapsed_ms(t_hm);
@@ -299,7 +299,7 @@ fn profile_viz(scale: DemoScale) -> Result<(Vec<ProfileRow>, CaseDetail), String
             ));
         }
     }
-    let rz = RzMesh::new(r_edges, z_edges, rz_regs, BoundaryCond::Albedo(vec![0.0]))
+    let rz = RzMesh::new(r_edges, z_edges, rz_regs, BoundaryCond::Vacuum)
         .map_err(|e| format!("RZ init: {e:?}"))?;
     let rz_mesh_ms = elapsed_ms(t_rm);
     let (rz_asm_ms, rz_ic0_ms, rz_k, rz_solve_ms) = profile_sp3_fixed_mesh(&rz)?;
@@ -448,7 +448,7 @@ fn profile_eigen(scale: DemoScale) -> Result<(Vec<ProfileRow>, CaseDetail), Stri
         .iter()
         .map(|c| usize::from(!(c.q == 0 && c.r == 0)))
         .collect();
-    let bc = BoundaryCond::Albedo(vec![0.0, 0.0]);
+    let bc = BoundaryCond::Vacuum;
     let base_2d = Hex2dMesh::new(
         &coords,
         &hex_regions,
@@ -653,7 +653,7 @@ pub(crate) fn build_deplete_prof_mesh(
             regs.push(usize::from(!is_core));
         }
     }
-    let mesh = RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Albedo(vec![0.0, 0.0]))
+    let mesh = RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Vacuum)
         .map_err(|e| format!("RzMesh: {e:?}"))?;
     let mut zone_vols = [0.0_f64; 2];
     for (&r, &v) in mesh.cell_regions().iter().zip(mesh.cell_volumes()) {

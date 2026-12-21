@@ -367,7 +367,11 @@ fn layout_chart_legend(pw: f64, entries: &[LegendEntry<'_>]) -> LegendLayout {
 /// Y axis snapped outward to the enclosing round ticks, so both ends of the axis carry a label
 /// (a curve never runs below the lowest labelled value).
 fn snapped_y_axis((lo0, hi0): (f64, f64)) -> (f64, f64, Vec<f64>, f64) {
-    let pad = 0.02 * (hi0 - lo0);
+    let span0 = hi0 - lo0;
+    if !span0.is_finite() || span0 <= 0.0 {
+        return (lo0, hi0, vec![lo0, hi0], 1.0);
+    }
+    let pad = 0.02 * span0;
     let lo = if lo0 >= 0.0 && lo0 - pad <= 0.0 {
         0.0
     } else {
@@ -379,8 +383,16 @@ fn snapped_y_axis((lo0, hi0): (f64, f64)) -> (f64, f64, Vec<f64>, f64) {
         return (lo, hi, fallback, step);
     }
     // Tiny inward tolerance keeps exact-multiple endpoints from adding an extra empty tick interval.
-    let k0 = cast::f64_to_i64_trunc((lo / step + 1.0e-9).floor());
-    let k1 = cast::f64_to_i64_trunc((hi / step - 1.0e-9).ceil());
+    let k0_f = (lo / step + 1.0e-9).floor();
+    let k1_f = (hi / step - 1.0e-9).ceil();
+    if !k0_f.is_finite() || !k1_f.is_finite() || k1_f < k0_f {
+        return (lo, hi, fallback, step);
+    }
+    let k0 = cast::f64_to_i64_trunc(k0_f);
+    let k1 = cast::f64_to_i64_trunc(k1_f);
+    if k1.saturating_sub(k0) > 64 {
+        return (lo, hi, fallback, step);
+    }
     let ticks: Vec<f64> = (k0..=k1)
         .map(|k| {
             let t = cast::i64_to_f64(k) * step;

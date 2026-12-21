@@ -4,6 +4,7 @@
 # Measures concurrency scaling (workers x OMP threads), hom & het particle rates,
 # and forecasts wall time vs 1-sigma precision for the full 9-state reference pack.
 set -euo pipefail
+export LC_ALL=C
 
 usage() {
   cat <<'EOF'
@@ -24,6 +25,11 @@ EOF
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=scripts/lib/openmc.sh
+source "${SCRIPT_DIR}/lib/openmc.sh"
+
 DECKS_DIR="${SCRIPT_DIR}/decks"
 OUT_DIR="${SCRIPT_DIR}/vps_bench"
 WORK_DIR="${ATOME_OPENMC_ROOT:-${HOME}/.cache/atome_openmc}"
@@ -37,12 +43,12 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --install) INSTALL_DEPS=1; shift ;;
-    --decks-dir) DECKS_DIR="$2"; shift 2 ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
-    --work-dir) WORK_DIR="$2"; shift 2 ;;
-    --target-minutes) TARGET_MIN="$2"; shift 2 ;;
-    --openmc-bin) OPENMC_BIN_OPT="$2"; shift 2 ;;
-    --cross-sections) XS_OPT="$2"; shift 2 ;;
+    --decks-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; DECKS_DIR="$2"; shift 2 ;;
+    --out-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
+    --work-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; WORK_DIR="$2"; shift 2 ;;
+    --target-minutes) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; TARGET_MIN="$2"; shift 2 ;;
+    --openmc-bin) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OPENMC_BIN_OPT="$2"; shift 2 ;;
+    --cross-sections) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; XS_OPT="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac
@@ -52,9 +58,6 @@ case "${TARGET_MIN}" in
   ''|*[!0-9]*|0) echo "error: --target-minutes must be a positive integer" >&2; exit 2 ;;
 esac
 
-OPENMC_SPEC="openmc=0.15.*=*nompi*"
-OPENMC_LIB_URL="https://anl.box.com/shared/static/4jwkvrr9pxlruuihcrgti75zde6g7bum.xz"
-OPENMC_LIB_BYTES=2706223740
 CANON_C_HOM=63500
 CANON_C_HET=63500
 
@@ -64,31 +67,9 @@ now_epoch() {
   date +%s
 }
 
-abs_path() {
-  local p="$1"
-  if [[ "$p" == /* ]]; then
-    printf '%s\n' "$p"
-  else
-    printf '%s/%s\n' "$PWD" "$p"
-  fi
-}
-
-DECKS_DIR="$(abs_path "${DECKS_DIR}")"
-OUT_DIR="$(abs_path "${OUT_DIR}")"
-WORK_DIR="$(abs_path "${WORK_DIR}")"
-
-detect_arch_mamba_url() {
-  local u
-  u="$(uname -m)"
-  case "${u}" in
-    x86_64|amd64) echo "https://micro.mamba.pm/api/micromamba/linux-64/latest" ;;
-    aarch64|arm64) echo "https://micro.mamba.pm/api/micromamba/linux-aarch64/latest" ;;
-    *)
-      echo "error: unsupported architecture '${u}' for automatic micromamba install" >&2
-      return 1
-      ;;
-  esac
-}
+DECKS_DIR="$(atome_abs_path "${DECKS_DIR}")"
+OUT_DIR="$(atome_abs_path "${OUT_DIR}")"
+WORK_DIR="$(atome_abs_path "${WORK_DIR}")"
 
 detect_hw() {
   NCPU="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
@@ -118,75 +99,15 @@ detect_hw() {
   if [[ "${NUMA_NODES}" -gt 1 ]] && command -v numactl >/dev/null 2>&1; then
     HAS_NUMACTL=1
   fi
-  DISK_AVAIL="$(df -h "${WORK_DIR%/*}" 2>/dev/null | awk 'NR==2 {print $4}' || df -h . | awk 'NR==2 {print $4}')"
+  DISK_AVAIL="$(df -Ph "${WORK_DIR%/*}" 2>/dev/null | awk 'NR==2 {print $4}' || df -Ph . | awk 'NR==2 {print $4}')"
 }
 
 install_openmc_and_jeff33() {
-  local mamba_dir="${WORK_DIR}/micromamba"
-  local mamba="${mamba_dir}/bin/micromamba"
-  local env_dir="${WORK_DIR}/openmc_env"
-  local data_dir="${WORK_DIR}/downloads"
-  local archive="${data_dir}/jeff33_openmc_hdf5.tar.xz"
-  local lib_dir="${WORK_DIR}/openmc_jeff33"
-
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "[dry-run] install micromamba + ${OPENMC_SPEC} into ${env_dir}"
-    echo "[dry-run] download/verify/extract ANL JEFF-3.3 HDF5 (${OPENMC_LIB_BYTES} bytes) into ${lib_dir}"
-    return 0
-  fi
-
-  local missing=""
-  local tool
-  for tool in curl tar xz; do
-    command -v "${tool}" >/dev/null 2>&1 || missing="${missing} ${tool}"
-  done
-  if [[ -n "${missing}" ]]; then
-    echo "error: missing required tools:${missing}" >&2
-    echo "       Install with: sudo apt-get update && sudo apt-get install -y curl tar xz-utils bzip2" >&2
-    exit 1
-  fi
-
-  if ! "${env_dir}/bin/openmc" --version >/dev/null 2>&1; then
-    if [[ ! -x "${mamba}" ]]; then
-      local murl
-      murl="$(detect_arch_mamba_url)"
-      mkdir -p "${mamba_dir}"
-      echo "[vps-bench] fetching micromamba from ${murl}"
-      curl -fsSL --retry 3 "${murl}" | tar -xj -C "${mamba_dir}" bin/micromamba
-    fi
-    echo "[vps-bench] installing OpenMC 0.15 into ${env_dir}"
-    if ! MAMBA_ROOT_PREFIX="${WORK_DIR}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "${OPENMC_SPEC}"; then
-      MAMBA_ROOT_PREFIX="${WORK_DIR}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "openmc=0.15.*"
-    fi
-  fi
-
-  local xs=""
-  if [[ -n "${XS_OPT}" && -f "${XS_OPT}" ]]; then
-    xs="${XS_OPT}"
-  else
-    xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml 2>/dev/null | head -n 1 || true)"
-  fi
-  if [[ -z "${xs}" ]]; then
-    mkdir -p "${data_dir}" "${lib_dir}"
-    if [[ ! -s "${archive}" ]]; then
-      echo "[vps-bench] downloading OpenMC JEFF-3.3 HDF5 library (2.7 GB) into ${archive}"
-      curl -fL --retry 3 -C - -o "${archive}.part" "${OPENMC_LIB_URL}"
-      local got
-      got="$(wc -c < "${archive}.part" | tr -d ' ')"
-      if [[ "${got}" != "${OPENMC_LIB_BYTES}" ]]; then
-        echo "error: ${archive}.part has ${got} bytes, expected ${OPENMC_LIB_BYTES} (rerun with --install to resume)" >&2
-        exit 1
-      fi
-      mv "${archive}.part" "${archive}"
-    fi
-    echo "[vps-bench] extracting ${archive} into ${lib_dir}"
-    tar -xJf "${archive}" -C "${lib_dir}"
-    xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml | head -n 1 || true)"
-    [[ -n "${xs}" ]] && rm -f "${archive}"
-  fi
-  [[ -n "${xs}" ]] || { echo "error: no cross_sections.xml found under ${lib_dir}" >&2; exit 1; }
-  XS_OPT="${xs}"
-  OPENMC_BIN_OPT="${env_dir}/bin/openmc"
+  atome_install_openmc_and_jeff33 \
+    "${WORK_DIR}" "${WORK_DIR}/openmc_env" "${WORK_DIR}/downloads" \
+    "${WORK_DIR}/openmc_jeff33" "${DRY_RUN}" "${XS_OPT}" "vps-bench"
+  OPENMC_BIN_OPT="${ATOME_INSTALLED_OPENMC_BIN}"
+  XS_OPT="${ATOME_INSTALLED_OPENMC_XS}"
 }
 
 resolve_openmc() {
@@ -216,65 +137,12 @@ resolve_openmc() {
   fi
 }
 
-# Rewrites particles/batches/inactive and sets/inserts <seed> inside settings.xml (POSIX awk).
 patch_settings_xml() {
-  local src="$1"
-  local dst="$2"
-  local particles="$3"
-  local batches="$4"
-  local inactive="$5"
-  local seed="$6"
-  awk -v p="${particles}" -v b="${batches}" -v ina="${inactive}" -v s="${seed}" '
-    BEGIN { saw_seed = 0 }
-    {
-      if (index($0, "<particles>") > 0) {
-        printf "  <particles>%s</particles>\n", p
-      } else if (index($0, "<batches>") > 0) {
-        printf "  <batches>%s</batches>\n", b
-      } else if (index($0, "<inactive>") > 0) {
-        printf "  <inactive>%s</inactive>\n", ina
-      } else if (index($0, "<seed>") > 0) {
-        printf "  <seed>%s</seed>\n", s
-        saw_seed = 1
-      } else if (index($0, "</settings>") > 0) {
-        if (!saw_seed) {
-          printf "  <seed>%s</seed>\n", s
-        }
-        print $0
-      } else {
-        print $0
-      }
-    }
-  ' "${src}" > "${dst}"
+  atome_patch_settings_xml "$@"
 }
 
-# Parses inactive_rate,active_rate,k_comb,k_std,elapsed_s from an OpenMC log (POSIX awk).
 parse_openmc_log() {
-  local log="$1"
-  awk '
-    BEGIN { ir = 0; ar = 0; kc = 0; ks = 0; el = 0 }
-    /Calculation Rate \(inactive\)/ {
-      for (i = 1; i <= NF; i++) if ($i == "=") { ir = $(i + 1) + 0; break }
-    }
-    /Calculation Rate \(active\)/ {
-      for (i = 1; i <= NF; i++) if ($i == "=") { ar = $(i + 1) + 0; break }
-    }
-    /Total time elapsed/ {
-      for (i = 1; i <= NF; i++) if ($i == "=") { el = $(i + 1) + 0; break }
-    }
-    /Combined k-effective/ {
-      for (i = 1; i <= NF; i++) {
-        if ($i == "=") {
-          kc = $(i + 1) + 0
-          ks = $(i + 3) + 0
-          break
-        }
-      }
-    }
-    END {
-      printf "%.2f,%.2f,%.6f,%.6f,%.3f\n", ir, ar, kc, ks, el
-    }
-  ' "${log}"
+  atome_parse_openmc_log "$@"
 }
 
 run_one_worker() {
@@ -294,10 +162,10 @@ run_one_worker() {
   patch_settings_xml "${deck_dir}/settings.xml" "${run_dir}/settings.xml" \
     "${particles}" "${batches}" "${inactive}" "${seed}"
 
-  local numa_prefix=""
+  local numa_cmd=()
   if [[ "${HAS_NUMACTL}" -eq 1 ]]; then
     local node=$((worker_idx % NUMA_NODES))
-    numa_prefix="numactl --cpunodebind=${node} --membind=${node}"
+    numa_cmd=(numactl "--cpunodebind=${node}" "--membind=${node}")
   fi
   (
     cd "${run_dir}"
@@ -305,8 +173,8 @@ run_one_worker() {
     export OMP_NUM_THREADS="${threads}"
     export OMP_PROC_BIND=close
     export OMP_PLACES=cores
-    if [[ -n "${numa_prefix}" ]]; then
-      ${numa_prefix} "${OPENMC_BIN}" --threads "${threads}" > openmc.log 2>&1
+    if [[ ${#numa_cmd[@]} -gt 0 ]]; then
+      "${numa_cmd[@]}" "${OPENMC_BIN}" --threads "${threads}" > openmc.log 2>&1
     else
       "${OPENMC_BIN}" --threads "${threads}" > openmc.log 2>&1
     fi
@@ -328,6 +196,21 @@ run_parallel_phase() {
   local t0 t1
   t0="$(now_epoch)"
   local pids=()
+  cleanup_bench_children() {
+    if [[ ${#pids[@]} -gt 0 ]]; then
+      local p
+      for p in "${pids[@]}"; do
+        if command -v pkill >/dev/null 2>&1; then
+          pkill -TERM -P "${p}" 2>/dev/null || true
+        fi
+        kill -TERM "${p}" 2>/dev/null || true
+      done
+      for p in "${pids[@]}"; do
+        wait "${p}" 2>/dev/null || true
+      done
+    fi
+  }
+  trap 'cleanup_bench_children; exit 130' INT TERM
   local w
   for ((w = 0; w < workers; w++)); do
     run_one_worker "${deck_dir}" "${phase_dir}/w${w}" "${threads}" "${w}" \
@@ -339,6 +222,7 @@ run_parallel_phase() {
   for pid in "${pids[@]}"; do
     wait "${pid}" || fail=1
   done
+  trap - INT TERM
   t1="$(now_epoch)"
   PHASE_WALL_S="$((t1 - t0))"
   [[ "${PHASE_WALL_S}" -ge 1 ]] || PHASE_WALL_S=1
@@ -450,8 +334,7 @@ BUDGET_S=$((TARGET_MIN * 60))
 # Phase 0: quick probe (~20-40 s)
 echo "[vps-bench] Phase 0/3: quick probe (cmp hom, 1x${NCPU})..."
 run_parallel_phase "${DECKS_DIR}/cmp" "${OUT_DIR}/phase0_probe" 1 "${NCPU}" 20000 20 10 900100
-PROBE_IR="$(echo "${PHASE_STATS}" | cut -d, -f1)"
-PROBE_AR="$(echo "${PHASE_STATS}" | cut -d, -f2)"
+IFS=, read -r PROBE_IR PROBE_AR _ <<< "${PHASE_STATS}"
 echo "[vps-bench]   probe wall=${PHASE_WALL_S}s | inactive=${PROBE_IR} p/s | active=${PROBE_AR} p/s"
 
 # Phase 1: concurrency scaling sweep (~40% of budget)
@@ -476,8 +359,7 @@ for cfg in "${CONFIG_LIST[@]}"; do
   p_per_w="$(clamp_int "${p_per_w}" 5000 200000)"
   run_parallel_phase "${DECKS_DIR}/cmp" "${OUT_DIR}/phase1_${w}x${t}" \
     "${w}" "${t}" "${p_per_w}" 35 15 "$((910000 + w * 100))"
-  ir="$(echo "${PHASE_STATS}" | cut -d, -f1)"
-  ar="$(echo "${PHASE_STATS}" | cut -d, -f2)"
+  IFS=, read -r ir ar _ <<< "${PHASE_STATS}"
   if [[ "${BASE_AR}" == "0" ]]; then
     BASE_AR="${ar}"
   fi
@@ -500,11 +382,7 @@ HOM_P_PER_W="$(clamp_int "${HOM_P_PER_W}" 10000 300000)"
 echo "[vps-bench] Phase 2/3: hom precision calibration (${BEST_WORKERS}x${BEST_THREADS}, p=${HOM_P_PER_W}/worker, 60+60 batches)..."
 run_parallel_phase "${DECKS_DIR}/cmp" "${OUT_DIR}/phase2_hom" \
   "${BEST_WORKERS}" "${BEST_THREADS}" "${HOM_P_PER_W}" 120 60 920000
-AGG_INACTIVE_RATE_HOM="$(echo "${PHASE_STATS}" | cut -d, -f1)"
-AGG_ACTIVE_RATE_HOM="$(echo "${PHASE_STATS}" | cut -d, -f2)"
-HOM_K_MEAN="$(echo "${PHASE_STATS}" | cut -d, -f3)"
-HOM_SE_PCM="$(echo "${PHASE_STATS}" | cut -d, -f4)"
-C_EMP_HOM="$(echo "${PHASE_STATS}" | cut -d, -f5)"
+IFS=, read -r AGG_INACTIVE_RATE_HOM AGG_ACTIVE_RATE_HOM HOM_K_MEAN HOM_SE_PCM C_EMP_HOM _ <<< "${PHASE_STATS}"
 C_HOM_PCM_SQRTH="$(awk -v ce="${C_EMP_HOM}" -v cc="${CANON_C_HOM}" 'BEGIN {
   if (ce >= 30000 && ce <= 120000) { print (ce > cc) ? ce : cc } else { print cc }
 }')"
@@ -523,8 +401,7 @@ if [[ -f "${DECKS_DIR}/cmp_het/geometry.xml" ]]; then
   echo "[vps-bench] Phase 3/3: het speed calibration (${BEST_WORKERS}x${BEST_THREADS}, p=${HET_P_PER_W}/worker, 20+20 batches)..."
   run_parallel_phase "${DECKS_DIR}/cmp_het" "${OUT_DIR}/phase3_het" \
     "${BEST_WORKERS}" "${BEST_THREADS}" "${HET_P_PER_W}" 40 20 930000
-  AGG_INACTIVE_RATE_HET="$(echo "${PHASE_STATS}" | cut -d, -f1)"
-  AGG_ACTIVE_RATE_HET="$(echo "${PHASE_STATS}" | cut -d, -f2)"
+  IFS=, read -r AGG_INACTIVE_RATE_HET AGG_ACTIVE_RATE_HET _ <<< "${PHASE_STATS}"
   HET_SLOWDOWN="$(awk -v h="${AGG_ACTIVE_RATE_HOM}" -v t="${AGG_ACTIVE_RATE_HET}" 'BEGIN { if (t > 0) printf "%.2f", h / t; else print "3.00" }')"
   echo "[vps-bench]   het wall=${PHASE_WALL_S}s | inactive=${AGG_INACTIVE_RATE_HET} p/s | active=${AGG_ACTIVE_RATE_HET} p/s (${HET_SLOWDOWN}x slower than hom)"
 else
@@ -532,23 +409,23 @@ else
 fi
 
 # Phase 4: write vps_tuned.env and forecast report
-cat > "${ENV_FILE}" <<EOF
-# Auto-generated by vps_openmc_bench.sh on $(date -u '+%Y-%m-%dT%H:%M:%SZ')
-CPU_MODEL="${CPU_MODEL}"
-NCPU=${NCPU}
-NUMA_NODES=${NUMA_NODES}
-RAM_GB=${RAM_GB}
-BEST_WORKERS=${BEST_WORKERS}
-BEST_THREADS=${BEST_THREADS}
-AGG_ACTIVE_RATE_HOM=${AGG_ACTIVE_RATE_HOM}
-AGG_INACTIVE_RATE_HOM=${AGG_INACTIVE_RATE_HOM}
-AGG_ACTIVE_RATE_HET=${AGG_ACTIVE_RATE_HET}
-AGG_INACTIVE_RATE_HET=${AGG_INACTIVE_RATE_HET}
-C_HOM_PCM_SQRTH=${C_HOM_PCM_SQRTH}
-C_HET_PCM_SQRTH=${C_HET_PCM_SQRTH}
-OPENMC_BIN="${OPENMC_BIN}"
-OPENMC_CROSS_SECTIONS="${OPENMC_XS}"
-EOF
+{
+  printf '# Auto-generated by vps_openmc_bench.sh on %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  printf 'CPU_MODEL=%q\n' "${CPU_MODEL}"
+  printf 'NCPU=%q\n' "${NCPU}"
+  printf 'NUMA_NODES=%q\n' "${NUMA_NODES}"
+  printf 'RAM_GB=%q\n' "${RAM_GB}"
+  printf 'BEST_WORKERS=%q\n' "${BEST_WORKERS}"
+  printf 'BEST_THREADS=%q\n' "${BEST_THREADS}"
+  printf 'AGG_ACTIVE_RATE_HOM=%q\n' "${AGG_ACTIVE_RATE_HOM}"
+  printf 'AGG_INACTIVE_RATE_HOM=%q\n' "${AGG_INACTIVE_RATE_HOM}"
+  printf 'AGG_ACTIVE_RATE_HET=%q\n' "${AGG_ACTIVE_RATE_HET}"
+  printf 'AGG_INACTIVE_RATE_HET=%q\n' "${AGG_INACTIVE_RATE_HET}"
+  printf 'C_HOM_PCM_SQRTH=%q\n' "${C_HOM_PCM_SQRTH}"
+  printf 'C_HET_PCM_SQRTH=%q\n' "${C_HET_PCM_SQRTH}"
+  printf 'OPENMC_BIN=%q\n' "${OPENMC_BIN}"
+  printf 'OPENMC_CROSS_SECTIONS=%q\n' "${OPENMC_XS}"
+} > "${ENV_FILE}"
 
 {
   echo "================================================================================"

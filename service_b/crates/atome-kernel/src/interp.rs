@@ -133,7 +133,8 @@ pub fn bondarenko_4d_len(
     Some(off) => rx@ < n_rx@ && it@ < n_t@ && is@ < n_s0@ && g@ < n_g@
         && off@ == (((rx@ * n_t@) + it@) * n_s0@ + is@) * n_g@ + g@
         && off@ < n_rx@ * n_t@ * n_s0@ * n_g@,
-    None => true,
+    None => rx@ >= n_rx@ || it@ >= n_t@ || is@ >= n_s0@ || g@ >= n_g@
+        || n_rx@ * n_t@ * n_s0@ * n_g@ > usize::MAX@,
 })]
 #[must_use]
 #[allow(
@@ -250,6 +251,83 @@ pub fn pchip_hermite_segment_f64(
     let h01 = -2.0 * t3 + 3.0 * t2;
     let h11 = t3 - t2;
     h00 * y0 + h10 * h * d0 + h01 * y1 + h11 * h * d1
+}
+
+/// Proves decreasing-segment Fritsch-Carlson PCHIP shape preservation over `Real` (`C37`):
+/// for `t in [0, 1]`, `h > 0`, `y1 <= y0`, and monotone endpoint slopes
+/// `3 * (y1 - y0) <= d0 * h <= 0` and `3 * (y1 - y0) <= d1 * h <= 0`, the cubic Hermite
+/// polynomial lies inside `[y1, y0]` (symmetry corollary of `pchip_hermite_shape_preserving_real`).
+#[logic]
+#[requires(Real::from_int(0) <= t && t <= Real::from_int(1))]
+#[requires(h > Real::from_int(0) && y1 <= y0)]
+#[requires(Real::from_int(3) * (y1 - y0) <= d0 * h && d0 * h <= Real::from_int(0))]
+#[requires(Real::from_int(3) * (y1 - y0) <= d1 * h && d1 * h <= Real::from_int(0))]
+#[ensures({
+    let one = Real::from_int(1);
+    let two = Real::from_int(2);
+    let three = Real::from_int(3);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = two * t3 - three * t2 + one;
+    let h10 = t3 - two * t2 + t;
+    let h01 = -two * t3 + three * t2;
+    let h11 = t3 - t2;
+    let p = h00 * y0 + h10 * h * d0 + h01 * y1 + h11 * h * d1;
+    y1 <= p && p <= y0
+})]
+pub fn pchip_hermite_decreasing_shape_preserving_real(
+    t: Real,
+    h: Real,
+    y0: Real,
+    y1: Real,
+    d0: Real,
+    d1: Real,
+) {
+    pchip_hermite_shape_preserving_real(t, h, -y0, -y1, -d0, -d1);
+}
+
+/// Domain-checked Bernstein convex-combination evaluator for a monotone cubic PCHIP segment
+/// (`C37`), rejecting non-finite inputs, `t` outside `[0, 1]`, or `h <= 0.0`.
+///
+/// # Errors
+/// Returns [`crate::units::SolverErr::InvalidInput`] on out-of-domain or non-finite inputs.
+#[cfg(not(creusot))]
+#[inline]
+pub fn pchip_hermite_segment_checked_f64(
+    t: f64,
+    h: f64,
+    y0: f64,
+    y1: f64,
+    d0: f64,
+    d1: f64,
+) -> Result<f64, crate::units::SolverErr> {
+    if !t.is_finite()
+        || !(0.0..=1.0).contains(&t)
+        || !h.is_finite()
+        || h <= 0.0
+        || !y0.is_finite()
+        || !y1.is_finite()
+        || !d0.is_finite()
+        || !d1.is_finite()
+    {
+        return Err(crate::units::SolverErr::InvalidInput(
+            "invalid PCHIP segment inputs".to_string(),
+        ));
+    }
+    let s = 1.0 - t;
+    let b0 = s * s * s;
+    let b1 = 3.0 * t * s * s;
+    let b2 = 3.0 * t * t * s;
+    let b3 = t * t * t;
+    let c1 = y0 + (h * d0) / 3.0;
+    let c2 = y1 - (h * d1) / 3.0;
+    let val = b0 * y0 + b1 * c1 + b2 * c2 + b3 * y1;
+    if !val.is_finite() {
+        return Err(crate::units::SolverErr::NonConverged(
+            "PCHIP segment overflowed IEEE-754 f64".to_string(),
+        ));
+    }
+    Ok(val)
 }
 
 // ------------------------------------------------------------------------------------ //

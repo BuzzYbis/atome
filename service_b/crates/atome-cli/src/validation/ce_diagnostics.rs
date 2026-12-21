@@ -9,8 +9,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use atome_data::{
-    AssemblyZone, CoreMap, CsrMatrixF64, FluxVec, Kelvin, MacroXsField,
-    NuclearDataBundle, Pascal, SpxCorePreset,
+    AssemblyZone, CoreMap, FluxVec, Kelvin, MacroXsField, NuclearDataBundle, Pascal,
+    SpxCorePreset,
 };
 use atome_io::OpenMcCoreStatepoint;
 use atome_kernel::cast::usize_to_f64;
@@ -112,18 +112,33 @@ fn apply_sig_tr_map(
     ce: &BTreeMap<usize, RegionCeXs>,
     tr_map: &BTreeMap<usize, Vec<f64>>,
 ) -> MacroXsField {
-    let mut out = base.clone();
-    let ng = out.n_groups;
+    let ng = base.n_groups;
+    let mut out = MacroXsField::with_capacity(
+        base.n_states(),
+        base.n_cells,
+        ng,
+        base.delayed_groups,
+    );
+    let mut state_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
     for (c, &r) in cell_regions.iter().enumerate() {
-        let (Some(rx), Some(tr_vec)) = (ce.get(&r), tr_map.get(&r)) else {
+        let old_s = base.state_of_cell(c);
+        let pair = ce.get(&r).zip(tr_map.get(&r));
+        let key = (old_s, if pair.is_some() { r } else { usize::MAX });
+        if let Some(&new_s) = state_map.get(&key) {
+            let _ = out.push_cell_state(new_s);
             continue;
-        };
-        let base_idx = c * ng;
-        for (g, &tr_g) in tr_vec.iter().enumerate().take(ng) {
-            if ce_group_ok(rx, g) && tr_g > 0.0 {
-                out.sig_tr[base_idx + g] = tr_g;
-                out.d0[base_idx + g] = 1.0 / (3.0 * tr_g);
+        }
+        let mut st = base.extract_state(old_s);
+        if let Some((rx, tr_vec)) = pair {
+            for (g, &tr_g) in tr_vec.iter().enumerate().take(ng) {
+                if ce_group_ok(rx, g) && tr_g > 0.0 {
+                    st.sig_tr[g] = tr_g;
+                    st.d0[g] = 1.0 / (3.0 * tr_g);
+                }
             }
+        }
+        if let Ok(new_s) = out.push_state_and_cell(&st) {
+            state_map.insert(key, new_s);
         }
     }
     out
@@ -131,11 +146,11 @@ fn apply_sig_tr_map(
 
 fn apply_p0_higher_moments(base: &MacroXsField) -> MacroXsField {
     let mut out = base.clone();
-    let ng = out.n_groups;
-    for i in 0..out.n_cells * ng {
-        let st = out.sig_t[i].max(1.0e-12);
-        out.sig_t2[i] = st;
-        out.d2[i] = 9.0 / (35.0 * st);
+    let n = out.n_states() * out.n_groups;
+    for i in 0..n {
+        let st = out.state_sig_t()[i].max(1.0e-12);
+        out.state_sig_t2_mut()[i] = st;
+        out.state_d2_mut()[i] = 9.0 / (35.0 * st);
     }
     out
 }
@@ -183,9 +198,7 @@ pub(super) fn solve_fvm_mode(
                     .map(|g| {
                         let phi = op.scalar_flux_at(&sol.flux.0, g, c);
                         cell_g_phi0[c * ng + g] = phi;
-                        (xs.kappa_prompt_sig_f[c * ng + g]
-                            + xs.kappa_decay_sig_f[c * ng + g])
-                            * phi
+                        (xs.kappa_prompt_sig_f(c, g) + xs.kappa_decay_sig_f(c, g)) * phi
                     })
                     .sum();
                 *slot += p * vols[c];
@@ -650,7 +663,7 @@ pub(super) fn diag_d3_region_balance(ctx: &DiagCtx<'_>, rep: &mut String) {
     let mut s0_col_sum_by_r: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
     for (&r, &c0) in &rep_cell {
         let mut sums = vec![0.0_f64; ng];
-        let s0 = &ctx.xs_ce.sig_s0_cells[c0];
+        let s0 = ctx.xs_ce.sig_s0_cell(c0);
         for (g, slot) in sums.iter_mut().enumerate() {
             *slot = s0.diag_entry(g) + s0.off_diag_column_sum(g);
         }
@@ -673,10 +686,10 @@ pub(super) fn diag_d3_region_balance(ctx: &DiagCtx<'_>, rep: &mut String) {
             let pvg = ctx.phi0_c[base + g] * vol;
             fg[g] += pvg;
             *f_acc += pvg;
-            let st = ctx.xs_ce.sig_t[base + g];
-            let sa = ctx.xs_ce.sig_a[base + g];
+            let st = ctx.xs_ce.sig_t(c, g);
+            let sa = ctx.xs_ce.sig_a(c, g);
             *a_acc += sa * pvg;
-            *p_acc += ctx.xs_ce.nu_sig_f[base + g] * pvg;
+            *p_acc += ctx.xs_ce.nu_sig_f(c, g) * pvg;
             *m_acc += (s0_col[g] - (st - sa)) * pvg;
         }
     }
@@ -792,45 +805,53 @@ fn overwrite_region_groups(
     copy_chi: bool,
 ) -> Result<(), String> {
     let ng = dst.n_groups;
-    let mut cached_csr: Option<CsrMatrixF64> = None;
+    let mut out =
+        MacroXsField::with_capacity(dst.n_states(), dst.n_cells, ng, dst.delayed_groups);
+    let mut state_map: BTreeMap<(usize, Option<usize>), u32> = BTreeMap::new();
     for (c, &r) in cell_regions.iter().enumerate() {
-        if r != target_r {
+        let dst_s = dst.state_of_cell(c);
+        let src_opt = (r == target_r).then(|| src.state_of_cell(c));
+        let key = (dst_s, src_opt);
+        if let Some(&new_s) = state_map.get(&key) {
+            out.push_cell_state(new_s)
+                .map_err(|e| format!("overwrite_region_groups push_cell_state: {e}"))?;
             continue;
         }
-        let base = c * ng;
-        if copy_chi {
-            dst.chi[base..base + ng].copy_from_slice(&src.chi[base..base + ng]);
-        }
-        for g in g_range.clone() {
-            dst.sig_t[base + g] = src.sig_t[base + g];
-            dst.sig_a[base + g] = src.sig_a[base + g];
-            dst.nu_sig_f[base + g] = src.nu_sig_f[base + g];
-            dst.kappa_prompt_sig_f[base + g] = src.kappa_prompt_sig_f[base + g];
-            dst.kappa_decay_sig_f[base + g] = src.kappa_decay_sig_f[base + g];
-            dst.inv_vel[base + g] = src.inv_vel[base + g];
-            dst.sig_tr[base + g] = src.sig_tr[base + g];
-            dst.sig_t2[base + g] = src.sig_t2[base + g];
-            dst.d0[base + g] = src.d0[base + g];
-            dst.d2[base + g] = src.d2[base + g];
-        }
-        if let Some(m) = &cached_csr {
-            dst.sig_s0_cells[c] = m.clone();
-        } else {
+        let mut st = dst.extract_state(dst_s);
+        if src_opt.is_some() {
+            if copy_chi {
+                st.chi.copy_from_slice(src.cell_chi(c));
+            }
+            for g in g_range.clone() {
+                st.sig_t[g] = src.sig_t(c, g);
+                st.sig_a[g] = src.sig_a(c, g);
+                st.nu_sig_f[g] = src.nu_sig_f(c, g);
+                st.kappa_prompt_sig_f[g] = src.kappa_prompt_sig_f(c, g);
+                st.kappa_decay_sig_f[g] = src.kappa_decay_sig_f(c, g);
+                st.inv_vel[g] = src.inv_vel(c, g);
+                st.sig_tr[g] = src.sig_tr(c, g);
+                st.sig_t2[g] = src.sig_t2(c, g);
+                st.d0[g] = src.d0(c, g);
+                st.d2[g] = src.d2(c, g);
+            }
             let mut s0_dense = vec![0.0_f64; ng * ng];
             for row in 0..ng {
                 for col in 0..ng {
                     s0_dense[row * ng + col] = if g_range.contains(&col) {
-                        scatter_entry(&src.sig_s0_cells[c], row, col)
+                        scatter_entry(src.sig_s0_cell(c), row, col)
                     } else {
-                        scatter_entry(&dst.sig_s0_cells[c], row, col)
+                        scatter_entry(dst.sig_s0_cell(c), row, col)
                     };
                 }
             }
-            let m = dense_to_csr(&s0_dense, ng)?;
-            dst.sig_s0_cells[c] = m.clone();
-            cached_csr = Some(m);
+            st.sig_s0 = std::sync::Arc::new(dense_to_csr(&s0_dense, ng)?);
         }
+        let new_s = out
+            .push_state_and_cell(&st)
+            .map_err(|e| format!("overwrite_region_groups push_state: {e}"))?;
+        state_map.insert(key, new_s);
     }
+    *dst = out;
     Ok(())
 }
 
@@ -953,13 +974,12 @@ fn diag_d4_ic_mox_spectrum(ctx: &DiagCtx<'_>, rep: &mut String) -> Result<(), St
         .iter()
         .position(|&r| r == r_ic)
         .ok_or_else(|| "no ic_mox cell in Hex1".to_string())?;
-    let b0 = c0_ic * ng;
     let rx = &ctx.ce[&r_ic];
-    let sig_t = &xs_ce_h1.sig_t[b0..b0 + ng];
-    let d0 = &xs_ce_h1.d0[b0..b0 + ng];
-    let chi = &xs_ce_h1.chi[b0..b0 + ng];
-    let nuf = &xs_ce_h1.nu_sig_f[b0..b0 + ng];
-    let s0_mat = &xs_ce_h1.sig_s0_cells[c0_ic];
+    let sig_t = xs_ce_h1.cell_sig_t(c0_ic);
+    let d0 = xs_ce_h1.cell_d0(c0_ic);
+    let chi = xs_ce_h1.cell_chi(c0_ic);
+    let nuf = xs_ce_h1.cell_nu_sig_f(c0_ic);
+    let s0_mat = xs_ce_h1.sig_s0_cell(c0_ic);
 
     let solve_0d = |b2: f64| -> (Vec<f64>, f64) {
         let mut phi = vec![0.0_f64; ng];

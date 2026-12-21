@@ -24,9 +24,11 @@
 
 use crate::NeutronicsError;
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
-use atome_data::{CsrMatrixF64, MacroXsField, NuclearDataBundle, NuclideData};
+use atome_data::{
+    CsrMatrixF64, MacroXsField, MacroXsState, NuclearDataBundle, NuclideData,
+};
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
 
@@ -110,6 +112,7 @@ const SIGMA0_SHARD_MAX_ENTRIES: usize = 1_024;
 ///
 /// Eliminates repeated `O(G^3)` row-scanning of `scatter_l[0]` and `scatter_l[1]` inside every
 /// cell/group evaluation while preserving bit-exact ascending-`dst` summation order.
+#[derive(Clone)]
 struct PrecomputedNuclideScatter {
     /// Column-major off-diagonal `P0` scatter offsets `[ng + 1]`.
     s0_col_offsets: Vec<usize>,
@@ -372,31 +375,6 @@ impl PchipBasis {
             h11_dx: h11 * dx,
         }
     }
-
-    // functions
-    /// Evaluates the hoisted `ln(sigma0)` `PCHIP` basis against endpoint values and slopes.
-    #[inline]
-    fn eval(
-        self,
-        y_first: f64,
-        y_last: f64,
-        y_i0: f64,
-        y_i1: f64,
-        d_i0: f64,
-        d_i1: f64,
-    ) -> f64 {
-        match self {
-            Self::ClampLow => y_first,
-            Self::ClampHigh => y_last,
-            Self::Linear2 { w } => y_i0 + w * (y_i1 - y_i0),
-            Self::Cubic {
-                h00,
-                h10_dx,
-                h01,
-                h11_dx,
-            } => h00 * y_i0 + h10_dx * d_i0 + h01 * y_i1 + h11_dx * d_i1,
-        }
-    }
 }
 
 // - structures section                                                               - //
@@ -553,6 +531,99 @@ impl<'a> BondarenkoXsProvider<'a> {
         }
     }
 
+    /// Constructs a `BondarenkoXsProvider` reusing precomputed PCHIP slope tables from `prev`
+    /// whenever every nuclide's `f_factors` buffer shares identical `Arc` backing storage.
+    #[must_use]
+    pub fn with_reused_pchip(prev: &Self, bundle: &'a NuclearDataBundle) -> Self {
+        let m = bundle.manifest();
+        let prev_m = prev.bundle.manifest();
+        let same_grid = m.num_groups == prev_m.num_groups
+            && m.rx_ss_names == prev_m.rx_ss_names
+            && m.temperature_grid_k == prev_m.temperature_grid_k
+            && m.sigma0_grid_b_asc == prev_m.sigma0_grid_b_asc;
+        let same_global = same_grid
+            && bundle.nuclides().len() == prev.bundle.nuclides().len()
+            && bundle
+                .nuclides()
+                .iter()
+                .zip(prev.bundle.nuclides())
+                .all(|(a, b)| a.zai == b.zai && Arc::ptr_eq(&a.f_factors, &b.f_factors));
+        if !same_global {
+            return Self::new(bundle);
+        }
+        let n_nuc = bundle.nuclides().len();
+        let mut zai_to_idx = HashMap::with_capacity(n_nuc);
+        for (idx, nuc) in bundle.nuclides().iter().enumerate() {
+            zai_to_idx.insert(nuc.zai, idx);
+        }
+        let ng = m.num_groups;
+        let pchip_derivs = prev.pchip_derivs.clone();
+        let nuc_scatter = if bundle
+            .nuclides()
+            .iter()
+            .zip(prev.bundle.nuclides())
+            .all(|(a, b)| a.scatter_l == b.scatter_l)
+        {
+            prev.nuc_scatter.clone()
+        } else {
+            bundle
+                .nuclides()
+                .iter()
+                .map(|nuc| PrecomputedNuclideScatter::from_nuclide(nuc, ng))
+                .collect()
+        };
+        let region_tables = if bundle.has_region_nuclides() {
+            (0..m.region_ids.len())
+                .map(|r| {
+                    let reg_nucs = bundle.nuclides_for_region(r);
+                    if std::ptr::eq(reg_nucs, bundle.nuclides()) {
+                        None
+                    } else if let Some(Some((prev_derivs, prev_scat))) =
+                        prev.region_tables.get(r)
+                        && prev.bundle.has_region_nuclides()
+                        && reg_nucs.len() == prev.bundle.nuclides_for_region(r).len()
+                        && reg_nucs.iter().zip(prev.bundle.nuclides_for_region(r)).all(
+                            |(a, b)| {
+                                a.zai == b.zai && Arc::ptr_eq(&a.f_factors, &b.f_factors)
+                            },
+                        )
+                    {
+                        let scat = if reg_nucs
+                            .iter()
+                            .zip(prev.bundle.nuclides_for_region(r))
+                            .all(|(a, b)| a.scatter_l == b.scatter_l)
+                        {
+                            prev_scat.clone()
+                        } else {
+                            reg_nucs
+                                .iter()
+                                .map(|n| PrecomputedNuclideScatter::from_nuclide(n, ng))
+                                .collect()
+                        };
+                        Some((prev_derivs.clone(), scat))
+                    } else {
+                        Some(Self::precompute_nuclide_tables(m, reg_nucs))
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let sigma0_cache = (0..SIGMA0_CACHE_SHARDS)
+            .map(|_| RwLock::new(HashMap::new()))
+            .collect();
+        Self {
+            bundle,
+            zai_to_idx,
+            pchip_derivs,
+            nuc_scatter,
+            region_tables,
+            sigma0_cache,
+            use_sigma0_cache: prev.use_sigma0_cache,
+            use_0d_fission_spectrum: prev.use_0d_fission_spectrum,
+        }
+    }
+
     // functions
     /// Disables the internal `sigma0` memoization map for callers that already deduplicate
     /// identical cell states before parallel evaluation (zero key/clone overhead, bit-identical).
@@ -651,59 +722,75 @@ impl<'a> BondarenkoXsProvider<'a> {
         let ng = m.num_groups;
         let n_t = m.temperature_grid_k.len();
         let n_s0 = m.sigma0_grid_b_asc.len();
-        let total_f = atome_kernel::interp::bondarenko_4d_len(n_rx, n_t, n_s0, ng)
-            .ok_or_else(|| {
-                NeutronicsError::InvalidInput(
-                    "C37 4D Bondarenko table extent overflow".to_string(),
-                )
-            })?;
-        if nuc.f_factors.len() < total_f || rx_ss_idx >= n_rx || g >= ng {
+        if rx_ss_idx >= n_rx || g >= ng {
             return Err(NeutronicsError::InvalidInput(
-                "rx_ss_idx, group index, or f_factors table length out of bounds"
-                    .to_string(),
+                "rx_ss_idx or group index out of bounds".to_string(),
+            ));
+        }
+        let expected_len = atome_kernel::interp::bondarenko_4d_len(n_rx, n_t, n_s0, ng)
+            .ok_or_else(|| {
+            NeutronicsError::InvalidInput(
+                "C37 4D Bondarenko table extent overflow".to_string(),
+            )
+        })?;
+        if nuc.f_factors.len() < expected_len {
+            return Err(NeutronicsError::InvalidInput(
+                "f_factors table length out of bounds".to_string(),
             ));
         }
         let (is0, basis) = (ss.is0, ss.basis);
         let is1 = is0 + 1;
-        // C37-checked base offset for `(rx_ss_idx, it, 0, g)` with fixed stride `ng` across `is`.
-        let local_idx = |it: usize, is: usize| -> Result<usize, NeutronicsError> {
-            atome_kernel::interp::bondarenko_4d_offset(
-                n_rx, n_t, n_s0, ng, rx_ss_idx, it, is, g,
+        let eval_t = |it: usize| -> Result<f64, NeutronicsError> {
+            // Single C37-checked base offset for `(rx_ss_idx, it, 0, g)`; stride is `ng`.
+            let base_it = atome_kernel::interp::bondarenko_4d_offset(
+                n_rx, n_t, n_s0, ng, rx_ss_idx, it, 0, g,
             )
             .ok_or_else(|| {
                 NeutronicsError::InvalidInput(
                     "C37 4D Bondarenko coordinate out of bounds".to_string(),
                 )
-            })
-        };
-
-        let eval_t = |it: usize| -> Result<f64, NeutronicsError> {
-            let y_first = nuc.f_factors[local_idx(it, 0)?];
-            let y_last = nuc.f_factors[local_idx(it, n_s0 - 1)?];
-            let i_lo = local_idx(it, is0)?;
-            let i_hi = local_idx(it, is1)?;
-            let y_i0 = nuc.f_factors[i_lo];
-            let y_i1 = nuc.f_factors[i_hi];
-            if let Some((derivs, base)) = nuc_derivs {
-                let d_i0 = derivs[base + i_lo];
-                let d_i1 = derivs[base + i_hi];
-                Ok(basis.eval(y_first, y_last, y_i0, y_i1, d_i0, d_i1))
-            } else {
-                // Fallback only if caller passes a NuclideData not owned by self.bundle
-                let xs = &m.ln_sigma0_grid_asc;
-                let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
-                let mut ys = Vec::with_capacity(n_s0);
-                for is in 0..n_s0 {
-                    ys.push(nuc.f_factors[local_idx(it, is)?]);
+            })?;
+            match basis {
+                PchipBasis::ClampLow => Ok(nuc.f_factors[base_it]),
+                PchipBasis::ClampHigh => Ok(nuc.f_factors[base_it + (n_s0 - 1) * ng]),
+                PchipBasis::Linear2 { w } => {
+                    let y0 = nuc.f_factors[base_it + is0 * ng];
+                    let y1 = nuc.f_factors[base_it + is1 * ng];
+                    Ok(y0 + w * (y1 - y0))
                 }
-                let mut delta = vec![0.0_f64; n_s0 - 1];
-                let mut d = vec![0.0_f64; n_s0];
-                compute_pchip_slopes(xs, &h, &ys, &mut delta, &mut d);
-                Ok(basis.eval(y_first, y_last, y_i0, y_i1, d[is0], d[is1]))
+                PchipBasis::Cubic {
+                    h00,
+                    h10_dx,
+                    h01,
+                    h11_dx,
+                } => {
+                    let i_lo = base_it + is0 * ng;
+                    let i_hi = base_it + is1 * ng;
+                    let y0 = nuc.f_factors[i_lo];
+                    let y1 = nuc.f_factors[i_hi];
+                    let (d0, d1) = if let Some((derivs, base)) = nuc_derivs {
+                        (derivs[base + i_lo], derivs[base + i_hi])
+                    } else {
+                        let xs = &m.ln_sigma0_grid_asc;
+                        let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+                        let mut ys = Vec::with_capacity(n_s0);
+                        for is in 0..n_s0 {
+                            ys.push(nuc.f_factors[base_it + is * ng]);
+                        }
+                        let mut delta = vec![0.0_f64; n_s0 - 1];
+                        let mut d = vec![0.0_f64; n_s0];
+                        compute_pchip_slopes(xs, &h, &ys, &mut delta, &mut d);
+                        (d[is0], d[is1])
+                    };
+                    Ok(h00 * y0 + h10_dx * d0 + h01 * y1 + h11_dx * d1)
+                }
             }
         };
 
         let f_t0 = eval_t(ts.it0)?;
+        if ts.it0 == ts.it1 {
+            return Ok(f_t0);
+        }
         let f_t1 = eval_t(ts.it1)?;
         Ok(f_t0 + ts.wt * (f_t1 - f_t0))
     }
@@ -1046,13 +1133,22 @@ impl<'a> BondarenkoXsProvider<'a> {
         dense_s0: &[f64],
         ng: usize,
     ) -> Result<CsrMatrixF64, NeutronicsError> {
+        let mut nnz = 0_usize;
+        for dst in 0..ng {
+            let row = &dense_s0[dst * ng..(dst + 1) * ng];
+            for (src, &v) in row.iter().enumerate() {
+                if v != 0.0 || dst == src {
+                    nnz += 1;
+                }
+            }
+        }
         let mut indptr = Vec::with_capacity(ng + 1);
-        let mut indices = Vec::new();
-        let mut values = Vec::new();
+        let mut indices = Vec::with_capacity(nnz);
+        let mut values = Vec::with_capacity(nnz);
         for dst in 0..ng {
             indptr.push(usize_to_u32(indices.len())?);
-            for src in 0..ng {
-                let v = dense_s0[dst * ng + src];
+            let row = &dense_s0[dst * ng..(dst + 1) * ng];
+            for (src, &v) in row.iter().enumerate() {
                 if v != 0.0 || dst == src {
                     indices.push(usize_to_u32(src)?);
                     values.push(v);
@@ -1245,27 +1341,7 @@ impl<'a> BondarenkoXsProvider<'a> {
     ) -> Result<MacroXsField, NeutronicsError> {
         let m = self.bundle.manifest();
         let (ng, i_del) = (m.num_groups, m.delayed_group_count);
-        let mut out = MacroXsField {
-            n_cells: 1,
-            n_groups: ng,
-            delayed_groups: i_del,
-            sig_t: Vec::with_capacity(ng),
-            sig_tr: Vec::with_capacity(ng),
-            sig_t2: Vec::with_capacity(ng),
-            d0: Vec::with_capacity(ng),
-            d2: Vec::with_capacity(ng),
-            sig_a: Vec::with_capacity(ng),
-            nu_sig_f: Vec::with_capacity(ng),
-            kappa_prompt_sig_f: Vec::with_capacity(ng),
-            kappa_decay_sig_f: Vec::with_capacity(ng),
-            chi: Vec::with_capacity(ng),
-            chi_p: Vec::with_capacity(ng),
-            chi_d: Vec::with_capacity(i_del * ng),
-            beta_i: Vec::with_capacity(i_del),
-            inv_vel: Vec::with_capacity(ng),
-            sig_s0_cells: Vec::with_capacity(1),
-        };
-        self.append_cell_macro_xs_inner(
+        let state = self.evaluate_state_macro_xs_inner(
             region_idx,
             zais,
             densities_atom_per_b_cm,
@@ -1273,15 +1349,13 @@ impl<'a> BondarenkoXsProvider<'a> {
             sph_mu,
             flux_weight,
             sigma_e_cm_inv,
-            &mut out,
         )?;
-        Ok(out)
+        MacroXsField::from_single_state(1, ng, i_del, state)
+            .map_err(NeutronicsError::Data)
     }
 
     /// Evaluates one cell exactly as [`Self::evaluate_cell_macro_xs_weighted`] and appends its
-    /// per-group / per-family entries and `sig_s0` matrix to `out` in place, so a caller packing
-    /// many cells avoids one temporary [`MacroXsField`] per cell. `out.n_cells` is left to the
-    /// caller; on error `out` may hold a partially appended cell.
+    /// state and cell reference to `out` in place.
     ///
     /// # Errors
     /// As [`Self::evaluate_cell_macro_xs_weighted`], plus `NeutronicsError::InvalidInput` if
@@ -1300,7 +1374,14 @@ impl<'a> BondarenkoXsProvider<'a> {
         flux_weight: Option<&[f64]>,
         out: &mut MacroXsField,
     ) -> Result<(), NeutronicsError> {
-        self.append_cell_macro_xs_inner(
+        let m = self.bundle.manifest();
+        if out.n_groups != m.num_groups || out.delayed_groups != m.delayed_group_count {
+            return Err(NeutronicsError::InvalidInput(
+                "output MacroXsField group/family counts do not match the bundle"
+                    .to_string(),
+            ));
+        }
+        let state = self.evaluate_state_macro_xs_inner(
             region_idx,
             zais,
             densities_atom_per_b_cm,
@@ -1308,17 +1389,20 @@ impl<'a> BondarenkoXsProvider<'a> {
             sph_mu,
             flux_weight,
             None,
-            out,
-        )
+        )?;
+        let _ = out
+            .push_state_and_cell(&state)
+            .map_err(NeutronicsError::Data)?;
+        Ok(())
     }
 
-    /// Validates region index, output [`MacroXsField`] shapes, optional escape-XS override,
-    /// mixture inputs, `SPH` factors, and flux weights before appending a cell.
+    /// Validates region index, optional escape-XS override, mixture inputs, `SPH` factors,
+    /// and flux weights before evaluating a macroscopic state.
     #[allow(
         clippy::too_many_arguments,
-        reason = "validates region, output field, mixture, SPH, weight, and escape override shapes"
+        reason = "validates region, mixture, SPH, weight, and escape override shapes"
     )]
-    fn validate_append_inputs(
+    fn validate_eval_inputs(
         m: &atome_data::Manifest,
         region_idx: usize,
         zais: &[u32],
@@ -1327,18 +1411,11 @@ impl<'a> BondarenkoXsProvider<'a> {
         sph_mu: Option<&[f64]>,
         flux_weight: Option<&[f64]>,
         sigma_e_cm_inv: Option<&[f64]>,
-        out: &MacroXsField,
     ) -> Result<(), NeutronicsError> {
-        let (ng, i_del) = (m.num_groups, m.delayed_group_count);
+        let ng = m.num_groups;
         if region_idx >= m.region_ids.len() {
             return Err(NeutronicsError::InvalidInput(
                 "region_idx out of bounds".to_string(),
-            ));
-        }
-        if out.n_groups != ng || out.delayed_groups != i_del {
-            return Err(NeutronicsError::InvalidInput(
-                "output MacroXsField group/family counts do not match the bundle"
-                    .to_string(),
             ));
         }
         if let Some(ov) = sigma_e_cm_inv
@@ -1353,42 +1430,13 @@ impl<'a> BondarenkoXsProvider<'a> {
         Self::validate_sph_and_weights(sph_mu, flux_weight, ng)
     }
 
-    /// Zero-extends all 14 flat vectors of `out` by one cell and returns their starting offsets.
-    fn reserve_macro_cell_slots(
-        out: &mut MacroXsField,
-        ng: usize,
-        i_del: usize,
-    ) -> [usize; 14] {
-        let tail = |v: &mut Vec<f64>, n: usize| -> usize {
-            let at = v.len();
-            v.resize(at + n, 0.0);
-            at
-        };
-        [
-            tail(&mut out.sig_t, ng),
-            tail(&mut out.sig_tr, ng),
-            tail(&mut out.sig_t2, ng),
-            tail(&mut out.d0, ng),
-            tail(&mut out.d2, ng),
-            tail(&mut out.sig_a, ng),
-            tail(&mut out.nu_sig_f, ng),
-            tail(&mut out.kappa_prompt_sig_f, ng),
-            tail(&mut out.kappa_decay_sig_f, ng),
-            tail(&mut out.chi, ng),
-            tail(&mut out.chi_p, ng),
-            tail(&mut out.chi_d, i_del * ng),
-            tail(&mut out.beta_i, i_del),
-            tail(&mut out.inv_vel, ng),
-        ]
-    }
-
-    /// Shared in-place single-cell macroscopic evaluation and append kernel supporting optional
-    /// pin-local escape cross-section override `sigma_e_cm_inv` `[cm^-1]`.
+    /// Shared single-state macroscopic evaluation kernel supporting optional pin-local escape
+    /// cross-section override `sigma_e_cm_inv` `[cm^-1]`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "shared cell append kernel with optional pin-local escape XS override"
+        reason = "shared state evaluator with optional pin-local escape XS override"
     )]
-    fn append_cell_macro_xs_inner(
+    fn evaluate_state_macro_xs_inner(
         &self,
         region_idx: usize,
         zais: &[u32],
@@ -1397,11 +1445,10 @@ impl<'a> BondarenkoXsProvider<'a> {
         sph_mu: Option<&[f64]>,
         flux_weight: Option<&[f64]>,
         sigma_e_cm_inv: Option<&[f64]>,
-        out: &mut MacroXsField,
-    ) -> Result<(), NeutronicsError> {
+    ) -> Result<MacroXsState, NeutronicsError> {
         let m = self.bundle.manifest();
         let (ng, i_del) = (m.num_groups, m.delayed_group_count);
-        Self::validate_append_inputs(
+        Self::validate_eval_inputs(
             m,
             region_idx,
             zais,
@@ -1410,7 +1457,6 @@ impl<'a> BondarenkoXsProvider<'a> {
             sph_mu,
             flux_weight,
             sigma_e_cm_inv,
-            out,
         )?;
         let idx = Self::resolve_macro_indices(m)?;
         let mix = self.resolve_mixture(region_idx, zais, temps_k)?;
@@ -1426,28 +1472,28 @@ impl<'a> BondarenkoXsProvider<'a> {
         )?;
         let effective_sph = sph_mu.or_else(|| self.bundle.region_sph(region_idx));
 
-        let o = Self::reserve_macro_cell_slots(out, ng, i_del);
+        let mut st = MacroXsState::zeros(ng, i_del);
         let out_slices = [
-            &mut out.sig_tr[o[1]..],
-            &mut out.sig_t2[o[2]..],
-            &mut out.d0[o[3]..],
-            &mut out.d2[o[4]..],
-            &mut out.inv_vel[o[13]..],
+            st.sig_tr.as_mut_slice(),
+            st.sig_t2.as_mut_slice(),
+            st.d0.as_mut_slice(),
+            st.d2.as_mut_slice(),
+            st.inv_vel.as_mut_slice(),
         ];
         let mut dense_s0 = vec![0.0_f64; ng * ng];
         let (mut total_nu_fiss_rate, mut nu_p_fiss_rate) = (0.0_f64, 0.0_f64);
         let mut nu_d_fiss_rate = vec![0.0_f64; i_del];
         let mut acc = MacroAccum {
-            sig_t: &mut out.sig_t[o[0]..],
-            sig_a: &mut out.sig_a[o[5]..],
-            nu_sig_f: &mut out.nu_sig_f[o[6]..],
-            kappa_p: &mut out.kappa_prompt_sig_f[o[7]..],
-            kappa_d: &mut out.kappa_decay_sig_f[o[8]..],
+            sig_t: &mut st.sig_t,
+            sig_a: &mut st.sig_a,
+            nu_sig_f: &mut st.nu_sig_f,
+            kappa_p: &mut st.kappa_prompt_sig_f,
+            kappa_d: &mut st.kappa_decay_sig_f,
             nu_p_fiss_rate: &mut nu_p_fiss_rate,
             total_nu_fiss_rate: &mut total_nu_fiss_rate,
-            chi_p: &mut out.chi_p[o[10]..],
+            chi_p: &mut st.chi_p,
             nu_d_fiss_rate: &mut nu_d_fiss_rate,
-            chi_d: &mut out.chi_d[o[11]..],
+            chi_d: &mut st.chi_d,
             dense_s0: &mut dense_s0,
             raw_accs: [0.0_f64; 3],
         };
@@ -1476,14 +1522,14 @@ impl<'a> BondarenkoXsProvider<'a> {
                 &s0_all,
                 ng,
                 i_del,
-                &out.sig_t[o[0]..],
+                &st.sig_t,
                 effective_sph,
                 &dense_s0,
                 &mut nu_p_fiss_rate,
                 &mut total_nu_fiss_rate,
                 &mut nu_d_fiss_rate,
-                &mut out.chi_p[o[10]..],
-                &mut out.chi_d[o[11]..],
+                &mut st.chi_p,
+                &mut st.chi_d,
             )?;
         }
         if let Some(mu) = effective_sph {
@@ -1499,15 +1545,14 @@ impl<'a> BondarenkoXsProvider<'a> {
             nu_p_fiss_rate,
             total_nu_fiss_rate,
             &nu_d_fiss_rate,
-            &mut out.chi_p[o[10]..],
-            &mut out.chi_d[o[11]..],
-            &mut out.beta_i[o[12]..],
-            &mut out.chi[o[9]..],
+            &mut st.chi_p,
+            &mut st.chi_d,
+            &mut st.beta_i,
+            &mut st.chi,
         );
 
-        out.sig_s0_cells
-            .push(Self::pack_dense_s0_csr(&dense_s0, ng)?);
-        Ok(())
+        st.sig_s0 = Arc::new(Self::pack_dense_s0_csr(&dense_s0, ng)?);
+        Ok(st)
     }
 
     /// Resolves converged `[ng * n_mix]` `sigma0` values for a cell via bit-exact memoization.
@@ -2143,8 +2188,7 @@ pub fn two_group_kinf(xs: &MacroXsField, cell: usize) -> Result<f64, NeutronicsE
             "two_group_kinf requires n_groups == 2 and valid cell index".to_string(),
         ));
     }
-    let off = cell * 2;
-    let s0 = &xs.sig_s0_cells[cell];
+    let s0 = xs.sig_s0_cell(cell);
     let sig_1_to_2 = {
         let (start, end) = csr_row_range(&s0.indptr, 1);
         let mut v = 0.0;
@@ -2155,15 +2199,15 @@ pub fn two_group_kinf(xs: &MacroXsField, cell: usize) -> Result<f64, NeutronicsE
         }
         v
     };
-    let rem1 = xs.sig_t[off] - s0.diag_entry(0);
-    let rem2 = xs.sig_t[off + 1] - s0.diag_entry(1);
+    let rem1 = xs.sig_t(cell, 0) - s0.diag_entry(0);
+    let rem2 = xs.sig_t(cell, 1) - s0.diag_entry(1);
     if rem1 <= 0.0 || rem2 <= 0.0 {
         return Err(NeutronicsError::InvalidInput(
             "non-positive removal cross-section in two_group_kinf".to_string(),
         ));
     }
-    let nuf1 = xs.nu_sig_f[off];
-    let nuf2 = xs.nu_sig_f[off + 1];
+    let nuf1 = xs.nu_sig_f(cell, 0);
+    let nuf2 = xs.nu_sig_f(cell, 1);
     Ok(nuf1 / rem1 + (sig_1_to_2 / rem1) * (nuf2 / rem2))
 }
 
@@ -2214,7 +2258,7 @@ mod tests {
             kappa_decay_j: 1.4e-12,
             kappa_capture_j: 1.0e-12,
             sigma_inf: sig_inf,
-            f_factors,
+            f_factors: f_factors.into(),
             scatter_l: vec![s0_csr, zero.clone(), zero.clone(), zero],
             chi_prompt: vec![1.0, 0.0],
             chi_delayed: vec![1.0, 0.0],
@@ -2369,9 +2413,9 @@ mod tests {
                 .interp_f_factor(&bundle.nuclides()[0], 3, 0, 750.0, 230.0)
                 .unwrap()
             * 1.2;
-        let rem1 = xs.sig_a[0] + s12;
-        let k_eq72 =
-            xs.nu_sig_f[0] / rem1 + (s12 / rem1) * (xs.nu_sig_f[1] / xs.sig_a[1]);
+        let rem1 = xs.sig_a(0, 0) + s12;
+        let k_eq72 = xs.nu_sig_f(0, 0) / rem1
+            + (s12 / rem1) * (xs.nu_sig_f(0, 1) / xs.sig_a(0, 1));
         assert!((kinf - k_eq72).abs() < 1e-12, "kinf={kinf} k_eq72={k_eq72}");
     }
 
@@ -2407,7 +2451,7 @@ mod tests {
         m.ln_sigma0_grid_asc = ln_grid.clone();
         m.ln_sigma0_keys = ln_keys;
         let mut nucs = base.nuclides().to_vec();
-        nucs[0].f_factors = f_factors;
+        nucs[0].f_factors = f_factors.into();
         let bundle = NuclearDataBundle::try_new(
             m,
             base.inv_velocity_s_per_cm().to_vec(),
@@ -2455,15 +2499,15 @@ mod tests {
         let xs_unit = prov
             .evaluate_cell_macro_xs(0, &[922_350], &[0.005], &[750.0], Some(&[1.0, 1.0]))
             .unwrap();
-        assert!((xs_sph.sig_t[0] - 0.92 * xs_unit.sig_t[0]).abs() < 1e-14);
-        assert!((xs_sph.d0[1] - 0.85 * xs_unit.d0[1]).abs() < 1e-14);
+        assert!((xs_sph.sig_t(0, 0) - 0.92 * xs_unit.sig_t(0, 0)).abs() < 1e-14);
+        assert!((xs_sph.d0(0, 1) - 0.85 * xs_unit.d0(0, 1)).abs() < 1e-14);
         assert!(
-            (xs_sph.sig_s0_cells[0].values[1] - 0.92 * xs_unit.sig_s0_cells[0].values[1])
+            (xs_sph.sig_s0_cell(0).values[1] - 0.92 * xs_unit.sig_s0_cell(0).values[1])
                 .abs()
                 < 1e-14
         );
-        assert!((xs_sph.inv_vel[0] - 0.92 * xs_unit.inv_vel[0]).abs() < 1e-22);
-        assert!((xs_sph.inv_vel[1] - 0.85 * xs_unit.inv_vel[1]).abs() < 1e-20);
+        assert!((xs_sph.inv_vel(0, 0) - 0.92 * xs_unit.inv_vel(0, 0)).abs() < 1e-22);
+        assert!((xs_sph.inv_vel(0, 1) - 0.85 * xs_unit.inv_vel(0, 1)).abs() < 1e-20);
     }
 
     #[test]
@@ -2510,7 +2554,7 @@ mod tests {
             kappa_decay_j: 0.0,
             kappa_capture_j: 0.0,
             sigma_inf: b10_sig,
-            f_factors: vec![1.0_f64; 5 * 4 * m.sigma0_grid_b_asc.len() * 2],
+            f_factors: vec![1.0_f64; 5 * 4 * m.sigma0_grid_b_asc.len() * 2].into(),
             scatter_l: vec![b10_s0, zero.clone(), zero.clone(), zero],
             chi_prompt: vec![0.0, 0.0],
             chi_delayed: vec![0.0, 0.0],
@@ -2555,13 +2599,13 @@ mod tests {
         for (g, &sa_inf) in b10_a.iter().enumerate() {
             let expected_sa = dens * sa_inf;
             assert!(
-                (xs.sig_a[g] - expected_sa).abs() < 1e-13,
+                (xs.sig_a(0, g) - expected_sa).abs() < 1e-13,
                 "group {g}: sig_a={} expected={expected_sa}",
-                xs.sig_a[g]
+                xs.sig_a(0, g)
             );
-            let out_s = xs.sig_s0_cells[0].off_diag_column_sum(g);
-            let rem = xs.sig_t[g] - xs.sig_s0_cells[0].diag_entry(g);
-            assert!((rem - (xs.sig_a[g] + out_s)).abs() < 1e-12);
+            let out_s = xs.sig_s0_cell(0).off_diag_column_sum(g);
+            let rem = xs.sig_t(0, g) - xs.sig_s0_cell(0).diag_entry(g);
+            assert!((rem - (xs.sig_a(0, g) + out_s)).abs() < 1e-12);
         }
     }
 
@@ -2589,19 +2633,21 @@ mod tests {
                 Some(&[10.0, 1.0]),
             )
             .unwrap();
-        assert!((xs_weighted.chi[0] - 1.0).abs() < 1e-14);
-        assert_eq!(xs_weighted.nu_sig_f, xs_flat.nu_sig_f);
-        assert!(xs_weighted.beta_i[0] > 0.0);
+        assert!((xs_weighted.chi(0, 0) - 1.0).abs() < 1e-14);
+        assert_eq!(xs_weighted.state_nu_sig_f(), xs_flat.state_nu_sig_f());
+        assert!(xs_weighted.beta_i(0, 0) > 0.0);
 
         let m = bundle.manifest().clone();
         let n_s0 = m.sigma0_grid_b_asc.len();
         let mut nucs = bundle.nuclides().to_vec();
+        let mut ff = nucs[0].f_factors.to_vec();
         for it in 0..4 {
             for is in 0..n_s0 {
                 let idx = ((3 * 4 + it) * n_s0 + is) * 2;
-                nucs[0].f_factors[idx] = 10.0;
+                ff[idx] = 10.0;
             }
         }
+        nucs[0].f_factors = ff.into();
         let bad_bundle = NuclearDataBundle::try_new(
             m,
             bundle.inv_velocity_s_per_cm().to_vec(),
@@ -2660,14 +2706,16 @@ mod tests {
             values: vec![1.0],
         };
         // Set p1_transport f_factor = 0.5 uniformly
+        let mut ff = nuc.f_factors.to_vec();
         for it in 0..n_t {
             for is in 0..n_s0 {
                 for g in 0..ng {
                     let idx = (((idx_ss_p1 * n_t) + it) * n_s0 + is) * ng + g;
-                    nuc.f_factors[idx] = 0.5;
+                    ff[idx] = 0.5;
                 }
             }
         }
+        nuc.f_factors = ff.into();
 
         let bundle = NuclearDataBundle::try_new(
             m,
@@ -2683,7 +2731,7 @@ mod tests {
             .evaluate_cell_macro_xs(0, &[nuc.zai], &[0.01], &[700.0], None)
             .unwrap();
         let expected_tr0 = 0.01 * 0.5 * (nuc.sigma_inf[idx_t * ng] - 1.0);
-        assert!((xs.sig_tr[0] - expected_tr0).abs() < 1e-13);
+        assert!((xs.sig_tr(0, 0) - expected_tr0).abs() < 1e-13);
 
         // Input validation checks: duplicate ZAI, negative density, zero SPH, zero flux_weight
         assert!(
@@ -2769,14 +2817,16 @@ mod tests {
             values: vec![2.0; ng],
         };
         let ft = 0.95_f64;
+        let mut ff = nuc.f_factors.to_vec();
         for it in 0..n_t {
             for is in 0..n_s0 {
                 for g in 0..ng {
                     let off = (((idx_ss_t * n_t) + it) * n_s0 + is) * ng + g;
-                    nuc.f_factors[off] = ft;
+                    ff[off] = ft;
                 }
             }
         }
+        nuc.f_factors = ff.into();
         let bundle = NuclearDataBundle::try_new(
             m,
             base.inv_velocity_s_per_cm().to_vec(),
@@ -2791,9 +2841,9 @@ mod tests {
         let xs = prov
             .evaluate_cell_macro_xs(0, &[50_100], &[dens], &[700.0], None)
             .unwrap();
-        assert!((xs.sig_t[0] - dens * ft * 902.0).abs() < 1e-12);
-        assert!((xs.sig_a[0] - dens * ft * 900.0).abs() < 1e-12);
-        assert!(xs.sig_s0_cells[0].diag_entry(0) >= 0.0);
+        assert!((xs.sig_t(0, 0) - dens * ft * 902.0).abs() < 1e-12);
+        assert!((xs.sig_a(0, 0) - dens * ft * 900.0).abs() < 1e-12);
+        assert!(xs.sig_s0_cell(0).diag_entry(0) >= 0.0);
 
         let micro = prov
             .evaluate_cell_shielded_micro_xs(0, &[50_100], &[dens], &[700.0], None)
@@ -2886,8 +2936,8 @@ mod tests {
             .evaluate_cell_macro_xs(0, &zais, &dens, &temps, None)
             .unwrap();
 
-        let beta_flat: f64 = flat.beta_i.iter().sum();
-        let beta_0d: f64 = fast_0d.beta_i.iter().sum();
+        let beta_flat: f64 = flat.state_beta_i().iter().sum();
+        let beta_0d: f64 = fast_0d.state_beta_i().iter().sum();
         assert!(
             beta_flat < 0.003,
             "flat weighting should be dominated by thermal Pu peak (got {beta_flat:.5})"
@@ -2897,9 +2947,9 @@ mod tests {
             "0D fast-spectrum weighting must recover U-238 fast fission contribution (got {beta_0d:.5})"
         );
         // Macroscopic reaction cross sections remain bit-identical.
-        assert_eq!(flat.sig_t, fast_0d.sig_t);
-        assert_eq!(flat.sig_a, fast_0d.sig_a);
-        assert_eq!(flat.nu_sig_f, fast_0d.nu_sig_f);
+        assert_eq!(flat.state_sig_t(), fast_0d.state_sig_t());
+        assert_eq!(flat.state_sig_a(), fast_0d.state_sig_a());
+        assert_eq!(flat.state_nu_sig_f(), fast_0d.state_nu_sig_f());
     }
 
     #[test]
@@ -2922,21 +2972,22 @@ mod tests {
         reg0_nuc.sigma_inf[idx_t * ng] += 2.0;
         reg0_nuc.sigma_inf[idx_c * ng] += 0.5;
         reg0_nuc.sigma_inf[idx_a * ng] += 0.5;
+        let mut ff = reg0_nuc.f_factors.to_vec();
         for it in 0..n_t {
             for is in 0..n_s0 {
                 let off = (((idx_ss_t * n_t) + it) * n_s0 + is) * ng;
-                reg0_nuc.f_factors[off] =
-                    0.80 + 0.05 * atome_kernel::cast::usize_to_f64(is);
+                ff[off] = 0.80 + 0.05 * atome_kernel::cast::usize_to_f64(is);
                 let el_off = (((idx_ss_el * n_t) + it) * n_s0 + is) * ng;
-                reg0_nuc.f_factors[el_off] = 0.90;
+                ff[el_off] = 0.90;
             }
         }
+        reg0_nuc.f_factors = ff.into();
         reg0_nuc.scatter_l[0] = CsrMatrixF64 {
             n_rows: 2,
             n_cols: 2,
             indptr: vec![0, 1, 3],
             indices: vec![0, 0, 1],
-            values: vec![1.0, 2.5, 4.0],
+            values: vec![7.0, 2.5, 17.0],
         };
 
         let bundle = NuclearDataBundle::try_new(
@@ -2965,7 +3016,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            (mac0.sig_t[0] - mac1.sig_t[0]).abs() > 1.0e-3,
+            (mac0.sig_t(0, 0) - mac1.sig_t(0, 0)).abs() > 1.0e-3,
             "region 0 must evaluate regional nuclide tables rather than global"
         );
         // Region 1 is None -> exact match with bundle without region_nuclides
@@ -2973,8 +3024,8 @@ mod tests {
         let mac_glob = global_prov
             .evaluate_cell_macro_xs(0, &[922_350], &[0.01], &[700.0], None)
             .unwrap();
-        assert_eq!(mac1.sig_t, mac_glob.sig_t);
-        assert_eq!(mac1.sig_a, mac_glob.sig_a);
+        assert_eq!(mac1.state_sig_t(), mac_glob.state_sig_t());
+        assert_eq!(mac1.state_sig_a(), mac_glob.state_sig_a());
 
         // interp_f_factor on a &NuclideData borrowed from bundle.nuclides_for_region(0)
         let f_reg0 = prov

@@ -13,7 +13,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Creusot-verified pure discrete and algebraic kernels for Atome (C1-C14)"
+description = "Creusot-verified pure discrete and algebraic kernels for Atome (C1-C41)"
 
 
 # - dependencies section                                                               - #

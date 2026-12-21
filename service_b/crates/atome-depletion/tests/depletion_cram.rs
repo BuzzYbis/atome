@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for Bateman assembly, CRAM-14/16, coupling schemes, and breeding metrics.
 
 use atome_data::{
@@ -126,7 +128,7 @@ fn make_2g_nuclide_with_n2n(
         kappa_decay_j: kappa_ev * EV_TO_JOULE * 0.04,
         kappa_capture_j: 0.0,
         sigma_inf,
-        f_factors,
+        f_factors: f_factors.into(),
         scatter_l: vec![s0, s1],
         chi_prompt: vec![0.95, 0.05],
         chi_delayed: vec![0.90, 0.10],
@@ -1206,62 +1208,16 @@ fn pack_zone_xs_on_rz_mesh(
     }
 
     let regions = mesh.cell_regions();
-    let nc = mesh.num_cells();
-    let mut sig_t = Vec::with_capacity(nc * ng);
-    let mut sig_tr = Vec::with_capacity(nc * ng);
-    let mut sig_t2 = Vec::with_capacity(nc * ng);
-    let mut d0 = Vec::with_capacity(nc * ng);
-    let mut d2 = Vec::with_capacity(nc * ng);
-    let mut sig_a = Vec::with_capacity(nc * ng);
-    let mut nu_sig_f = Vec::with_capacity(nc * ng);
-    let mut kappa_prompt_sig_f = Vec::with_capacity(nc * ng);
-    let mut kappa_decay_sig_f = Vec::with_capacity(nc * ng);
-    let mut chi = Vec::with_capacity(nc * ng);
-    let mut chi_p = Vec::with_capacity(nc * ng);
-    let mut chi_d = Vec::with_capacity(nc * i_del * ng);
-    let mut beta_i = Vec::with_capacity(nc * i_del);
-    let mut inv_vel = Vec::with_capacity(nc * ng);
-    let mut sig_s0_cells = Vec::with_capacity(nc);
-
-    for &reg in regions {
-        let rx = &xs_by_reg[reg];
-        sig_t.extend_from_slice(&rx.sig_t);
-        sig_tr.extend_from_slice(&rx.sig_tr);
-        sig_t2.extend_from_slice(&rx.sig_t2);
-        d0.extend_from_slice(&rx.d0);
-        d2.extend_from_slice(&rx.d2);
-        sig_a.extend_from_slice(&rx.sig_a);
-        nu_sig_f.extend_from_slice(&rx.nu_sig_f);
-        kappa_prompt_sig_f.extend_from_slice(&rx.kappa_prompt_sig_f);
-        kappa_decay_sig_f.extend_from_slice(&rx.kappa_decay_sig_f);
-        chi.extend_from_slice(&rx.chi);
-        chi_p.extend_from_slice(&rx.chi_p);
-        chi_d.extend_from_slice(&rx.chi_d);
-        beta_i.extend_from_slice(&rx.beta_i);
-        inv_vel.extend_from_slice(&rx.inv_vel);
-        sig_s0_cells.push(rx.sig_s0_cells[0].clone());
-    }
-
-    Ok(MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: i_del,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    })
+    let cell_to_state: Vec<u32> = regions
+        .iter()
+        .map(|&reg| {
+            u32::try_from(reg)
+                .map_err(|_| DepletionError::InvalidInput("region index > u32".into()))
+        })
+        .collect::<Result<_, _>>()?;
+    let _ = (ng, i_del);
+    MacroXsField::from_one_cell_fields(cell_to_state, &xs_by_reg)
+        .map_err(|e| DepletionError::InvalidInput(e.to_string()))
 }
 
 fn build_m3_coupled_sfr_bundle() -> NuclearDataBundle {
@@ -1425,7 +1381,7 @@ fn temporal_burnup_convergence_celi_o2_and_leqi_o3_coupled_with_m3() {
         vec![0.0, 30.0, 60.0, 80.0, 100.0],
         vec![0.0, 50.0, 100.0],
         vec![0, 0, 1, 1, 0, 0, 1, 1],
-        BoundaryCond::Albedo(vec![0.0, 0.0]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let mut core_vol = 0.0_f64;
@@ -2306,7 +2262,7 @@ fn make_closed_rx4_nuc(
         kappa_decay_j: 0.0,
         kappa_capture_j: 0.0,
         sigma_inf,
-        f_factors: vec![1.0; 5 * 2 * 2 * 2],
+        f_factors: vec![1.0; 5 * 2 * 2 * 2].into(),
         scatter_l: vec![s0, s1],
         chi_prompt: vec![1.0, 0.0],
         chi_delayed: vec![1.0, 0.0],
@@ -2840,4 +2796,98 @@ fn depletion_engine_contract_clamp_warnings_fallback_and_ipf_pfd_equivalence() {
 
     // 3. M4-m01: CramDepletionEngine rejects bad timestamps & out-of-bounds TH index
     verify_depletion_engine_bad_th_and_timestamp().unwrap();
+}
+
+#[test]
+fn wave1_depletion_regression_guards() {
+    use atome_depletion::{
+        BatemanOptions, BreedingWeights, BundleBatemanBuilder, C64, SparseComplexLu,
+        SymbolicOrdering, ZoneKind, compute_breeding_metrics,
+        estimate_equilibrium_poison_abs_fraction_pcm, heavy_metal_mass_kg,
+    };
+
+    // 1. SparseComplexLu rejects NaN matrix values cleanly (no skipped NaN pivot).
+    let nan_csr = CsrMatrixF64 {
+        n_rows: 2,
+        n_cols: 2,
+        indptr: vec![0, 2, 4],
+        indices: vec![0, 1, 0, 1],
+        values: vec![-1.0, f64::NAN, 1.0, -2.0],
+    };
+    let ord = SymbolicOrdering::identity(2);
+    assert!(
+        SparseComplexLu::factorize_shifted(&nan_csr, 1.0, C64::new(1.0, 1.0), &ord)
+            .is_err()
+    );
+
+    // 2. compute_breeding_metrics rejects duplicate ZAIs and mismatched ShieldedMicroXs;
+    //    heavy_metal_mass_kg rejects negative/non-finite densities;
+    //    poison estimator respects apply_sph = false.
+    let bundle = build_precursor_breeding_bundle(922_390, 932_390);
+    let chain = vec![922_380_u32, 942_390_u32];
+    let provider = atome_neutronics::BondarenkoXsProvider::new(&bundle);
+    let mxs = provider
+        .evaluate_cell_shielded_micro_xs(
+            0,
+            &chain,
+            &[0.01, 0.002],
+            &[1200.0, 1200.0],
+            None,
+        )
+        .unwrap();
+    // Duplicate ZAI rejected
+    assert!(
+        compute_breeding_metrics(
+            &bundle,
+            &[922_380, 922_380],
+            &[ZoneKind::Core],
+            &[100.0],
+            &[vec![0.01, 0.002]],
+            std::slice::from_ref(&mxs),
+            &[vec![1.0e15; bundle.manifest().num_groups]],
+            &BreedingWeights::default(),
+        )
+        .is_err()
+    );
+    // Mismatched ShieldedMicroXs (wrong n_nuclides) rejected instead of panicking
+    let mut bad_mxs = mxs;
+    bad_mxs.n_nuclides = 1;
+    assert!(
+        compute_breeding_metrics(
+            &bundle,
+            &chain,
+            &[ZoneKind::Core],
+            &[100.0],
+            &[vec![0.01, 0.002]],
+            &[bad_mxs],
+            &[vec![1.0e15; bundle.manifest().num_groups]],
+            &BreedingWeights::default(),
+        )
+        .is_err()
+    );
+    // Non-finite / negative density rejected in heavy_metal_mass_kg
+    assert!(
+        heavy_metal_mass_kg(&bundle, &chain, &[100.0], &[vec![-1.0e-5, 0.002]]).is_err()
+    );
+    assert!(
+        heavy_metal_mass_kg(&bundle, &chain, &[100.0], &[vec![f64::NAN, 0.002]]).is_err()
+    );
+
+    // Poison estimator respects apply_sph = false without error
+    let opts = BatemanOptions {
+        apply_sph: false,
+        ..BatemanOptions::default()
+    };
+    let builder =
+        BundleBatemanBuilder::new(&bundle, chain, vec![0], vec![0], opts).unwrap();
+    let pcm = estimate_equilibrium_poison_abs_fraction_pcm(
+        &builder,
+        &[100.0],
+        &[1200.0],
+        &[vec![0.01, 0.002]],
+        &[vec![1.0e15; bundle.manifest().num_groups]],
+        3600.0,
+    )
+    .unwrap();
+    assert!(pcm.is_finite() && pcm >= 0.0);
 }

@@ -177,10 +177,11 @@ let read_mf1 (t : Endf_record.tape) i =
 ;;
 
 (** Row LIST records of one partner matrix, starting at card [j0], until row IG = NGN.
-    Returns the dense matrix in Atome group order and the index after the last row. *)
-let read_rows (t : Endf_record.tape) j0 ~(sec_idx : int) ~ngn ~mat1 ~mt1 =
+    When [keep = false], validates rows without allocating a dense [ngn * ngn] matrix.
+    Threads [row_buf] through so callers reuse one scratch buffer across partners. *)
+let read_rows (t : Endf_record.tape) j0 ~(sec_idx : int) ~ngn ~mat1 ~mt1 ~keep ~row_buf =
   let n = Endf_record.tape_length t in
-  let matrix = Array.make (ngn * ngn) 0.0 in
+  let matrix = if keep then Array.make (ngn * ngn) 0.0 else [||] in
   let rec row j last_ig row_buf =
     if j >= n || not (same_section t j sec_idx)
     then
@@ -214,22 +215,24 @@ let read_rows (t : Endf_record.tape) j0 ~(sec_idx : int) ~ngn ~mat1 ~mt1 =
              ; ngn
              })
       else (
-        (* Reverses both row [ig] and column [ig2] from NJOY ascending to Atome descending
-           energy order while threading [vals] back as the next row's reusable scratch. *)
-        let r = ngn - ig in
-        let row_off = r * ngn in
-        (* ----------------------------- UNSAFE ----------------------------- *)
-        (* SAFETY: [1 <= ig <= ngn], [1 <= ig2lo], and [ig2lo + npl - 1 <= ngn] are
-           verified above, [Array.length matrix = ngn * ngn], and [vals] holds at least
-           [npl] elements from [read_list_tape_reuse]. *)
-        for k = 0 to npl - 1 do
-          let ig2 = ig2lo + k in
-          Array.unsafe_set matrix (row_off + (ngn - ig2)) (Array.unsafe_get vals k)
-        done;
-        (* ----------------------------- UNSAFE ----------------------------- *)
-        if ig = ngn then Ok (matrix, next) else row next ig vals)
+        if keep
+        then (
+          (* Reverses both row [ig] and column [ig2] from NJOY ascending to Atome
+             descending energy order while threading [vals] back as scratch. *)
+          let r = ngn - ig in
+          let row_off = r * ngn in
+          (* ---------------------------- UNSAFE ---------------------------- *)
+          (* SAFETY: [1 <= ig <= ngn], [1 <= ig2lo], and [ig2lo + npl - 1 <= ngn] are
+             verified above, [Array.length matrix = ngn * ngn], and [vals] holds at least
+             [npl] elements from [read_list_tape_reuse]. *)
+          for k = 0 to npl - 1 do
+            let ig2 = ig2lo + k in
+            Array.unsafe_set matrix (row_off + (ngn - ig2)) (Array.unsafe_get vals k)
+          done
+          (* ---------------------------- UNSAFE ---------------------------- *));
+        if ig = ngn then Ok (matrix, next, vals) else row next ig vals)
   in
-  row j0 0 (Array.make ngn 0.0)
+  row j0 0 row_buf
 ;;
 
 (** One MF33 or MF35 section (card [i] is its HEAD): the kept partner blocks, the number
@@ -245,7 +248,7 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
   if nk < 0
   then Error (E.Negative_nk { section = section_of t i; nk })
   else (
-    let rec partners k j blocks n_other warnings =
+    let rec partners k j blocks n_other warnings row_buf =
       if k = nk
       then
         if j < n && same_section t j i
@@ -269,9 +272,14 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
                ; got = sub.n2
                ; expected = ngn
                })
-        else
-          let* matrix, next = read_rows t (j + 1) ~sec_idx:i ~ngn ~mat1 ~mt1:mt1_raw in
-          if mat1 <> 0 && mat1 <> mat
+        else (
+          let skip_other = mat1 <> 0 && mat1 <> mat in
+          let skip_mf35 = (not skip_other) && sec_mf = 35 && mt1_raw <> 18 in
+          let keep = (not skip_other) && not skip_mf35 in
+          let* matrix, next, row_buf =
+            read_rows t (j + 1) ~sec_idx:i ~ngn ~mat1 ~mt1:mt1_raw ~keep ~row_buf
+          in
+          if skip_other
           then
             partners
               (k + 1)
@@ -287,7 +295,8 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
                  ; reason = Other_material
                  }
                :: warnings)
-          else if sec_mf = 35 && mt1_raw <> 18
+              row_buf
+          else if skip_mf35
           then
             partners
               (k + 1)
@@ -303,6 +312,7 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
                  ; reason = Not_fission_spectrum
                  }
                :: warnings)
+              row_buf
           else
             partners
               (k + 1)
@@ -310,8 +320,9 @@ let read_cov_section (t : Endf_record.tape) i ~ngn ~mat =
               ({ mt; mt1 = code mt1_raw; mat1 = 0; matrix } :: blocks)
               n_other
               warnings
+              row_buf)
     in
-    partners 0 (i + 1) [] 0 [])
+    partners 0 (i + 1) [] 0 [] (Array.make ngn 0.0))
 ;;
 
 (* - functions section - *)

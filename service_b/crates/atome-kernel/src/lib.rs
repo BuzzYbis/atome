@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C37`).
+//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C41`).
 //!
 //! Serves as the single source of truth shared between Creusot deductive proofs
 //! (`#[cfg(creusot)]`) and checked `f64`/`usize`/`i32` runtime helpers across the solver
@@ -29,15 +29,18 @@ pub mod channel;
 pub mod closures;
 pub mod coupling;
 pub mod cram_ctrl;
+pub mod cram_lu;
 pub mod csr;
 pub mod cutout;
 pub mod damping;
 pub mod error;
 pub mod etree;
 pub mod graph;
+pub mod hdf5_schema;
 pub mod hexgeom;
 pub mod hexsym;
 pub mod interp;
+pub mod kinetics;
 pub mod launch;
 pub mod marshak;
 pub mod nodal;
@@ -50,6 +53,7 @@ pub mod split;
 pub mod stall;
 pub mod subchannel;
 pub mod tdma;
+pub mod transport;
 pub mod transpose;
 pub mod units;
 pub mod uq_sampler;
@@ -1182,7 +1186,7 @@ mod kani_proofs {
             2 => 2.0,
             _ => 4.0,
         };
-        kani::assume(k_s.is_finite() && k_s >= k_cur && k_s <= 20.0);
+        kani::assume(k_s.is_finite() && k_s >= k_cur + dmin && k_s <= 20.0);
         let res = match k_idx {
             0 => wielandt_shift_raise_f64(k_s, 0.25, dmin),
             1 => wielandt_shift_raise_f64(k_s, 1.0, dmin),
@@ -1192,11 +1196,11 @@ mod kani_proofs {
         let Ok(k_next) = res else {
             kani::assert(
                 false,
-                "wielandt_shift_raise_f64 must return Ok when k_s >= k_cur on bounded domain",
+                "wielandt_shift_raise_f64 must return Ok when k_s >= k_cur + dmin on bounded domain",
             );
             return;
         };
-        assert!(k_next.is_finite() && k_next > k_s && k_next > k_cur);
+        assert!(k_next.is_finite() && k_next > k_s && k_next >= k_cur + dmin);
     }
 
     #[kani::proof]

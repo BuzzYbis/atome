@@ -3436,7 +3436,7 @@ mod tests {
             r_edges,
             z_edges,
             regs.clone(),
-            BoundaryCond::Albedo(vec![0.1]),
+            BoundaryCond::albedo(vec![0.1]),
         )
         .unwrap();
         let nc = mesh.num_cells();
@@ -3448,26 +3448,32 @@ mod tests {
             indices: vec![0],
             values: vec![0.24],
         };
-        let xs = atome_data::MacroXsField {
-            n_cells: nc,
-            n_groups: 1,
-            delayed_groups: 0,
-            sig_t: vec![0.28; nc],
-            sig_tr: vec![0.25; nc],
-            sig_t2: vec![0.27; nc],
-            d0: vec![1.33; nc],
-            d2: vec![0.85; nc],
-            sig_a: vec![0.04; nc],
-            nu_sig_f: vec![0.0; nc],
-            kappa_prompt_sig_f: vec![0.0; nc],
-            kappa_decay_sig_f: vec![0.0; nc],
-            chi: vec![1.0; nc],
-            chi_p: vec![1.0; nc],
-            chi_d: Vec::new(),
-            beta_i: Vec::new(),
-            inv_vel: vec![1e-8; nc],
-            sig_s0_cells: vec![diag_csr; nc],
-        };
+        let xs = atome_data::MacroXsField::from_cell_arrays(
+            nc,
+            1,
+            0,
+            atome_data::MacroXsArrays {
+                sig_t: vec![0.28; nc],
+                sig_tr: vec![0.25; nc],
+                sig_t2: vec![0.27; nc],
+                d0: vec![1.33; nc],
+                d2: vec![0.85; nc],
+                sig_a: vec![0.04; nc],
+                nu_sig_f: vec![0.0; nc],
+                kappa_prompt_sig_f: vec![0.0; nc],
+                kappa_decay_sig_f: vec![0.0; nc],
+                chi: vec![1.0; nc],
+                chi_p: vec![1.0; nc],
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                inv_vel: vec![1e-8; nc],
+                sig_s0: {
+                    let csr = std::sync::Arc::new(diag_csr);
+                    vec![csr; nc]
+                },
+            },
+        )
+        .unwrap();
 
         // P1 IC(0) vs Block-Jacobi
         let (mat_p1, _) = assemble_within_group_p1(&mesh, &xs, 0).unwrap();
@@ -3573,31 +3579,37 @@ mod tests {
             indices: vec![0],
             values: vec![0.25],
         };
-        let xs = atome_data::MacroXsField {
-            n_cells: nc_mesh,
-            n_groups: 1,
-            delayed_groups: 0,
-            sig_t: vec![0.28; nc_mesh],
-            sig_tr: vec![0.25; nc_mesh],
-            sig_t2: vec![0.27; nc_mesh],
-            d0: vec![1.6; nc_mesh],
-            d2: vec![0.7; nc_mesh],
-            sig_a: vec![0.03; nc_mesh],
-            nu_sig_f: vec![0.0; nc_mesh],
-            kappa_prompt_sig_f: vec![0.0; nc_mesh],
-            kappa_decay_sig_f: vec![0.0; nc_mesh],
-            chi: vec![1.0; nc_mesh],
-            chi_p: vec![1.0; nc_mesh],
-            chi_d: Vec::new(),
-            beta_i: Vec::new(),
-            inv_vel: vec![1e-8; nc_mesh],
-            sig_s0_cells: vec![diag_csr; nc_mesh],
-        };
+        let xs = atome_data::MacroXsField::from_cell_arrays(
+            nc_mesh,
+            1,
+            0,
+            atome_data::MacroXsArrays {
+                sig_t: vec![0.28; nc_mesh],
+                sig_tr: vec![0.25; nc_mesh],
+                sig_t2: vec![0.27; nc_mesh],
+                d0: vec![1.6; nc_mesh],
+                d2: vec![0.7; nc_mesh],
+                sig_a: vec![0.03; nc_mesh],
+                nu_sig_f: vec![0.0; nc_mesh],
+                kappa_prompt_sig_f: vec![0.0; nc_mesh],
+                kappa_decay_sig_f: vec![0.0; nc_mesh],
+                chi: vec![1.0; nc_mesh],
+                chi_p: vec![1.0; nc_mesh],
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                inv_vel: vec![1e-8; nc_mesh],
+                sig_s0: {
+                    let csr = std::sync::Arc::new(diag_csr);
+                    vec![csr; nc_mesh]
+                },
+            },
+        )
+        .unwrap();
         let mesh = RzMesh::new(
             vec![0.0, 5.0, 10.0, 15.0, 20.0],
             vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
             vec![0; nc_mesh],
-            BoundaryCond::Albedo(vec![0.0]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         let (mat, _) = assemble_within_group_sp3(&mesh, &xs, 0).unwrap();
@@ -3683,7 +3695,7 @@ mod tests {
             let regs: Vec<usize> =
                 (0..nc).map(|c| usize::from((c % nr) >= nr / 2)).collect();
             let mesh =
-                RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Albedo(vec![0.1]))
+                RzMesh::new(r_edges, z_edges, regs, BoundaryCond::albedo(vec![0.1]))
                     .unwrap();
             let diag_csr = CsrMatrixF64 {
                 n_rows: 1,
@@ -3692,26 +3704,32 @@ mod tests {
                 indices: vec![0],
                 values: vec![0.24],
             };
-            let xs = atome_data::MacroXsField {
-                n_cells: nc,
-                n_groups: 1,
-                delayed_groups: 0,
-                sig_t: vec![0.27; nc],
-                sig_tr: vec![0.25; nc],
-                sig_t2: vec![0.26; nc],
-                d0: (0..nc).map(|c| 1.2 + 0.01 * usize_to_f64(c % 13)).collect(),
-                d2: vec![0.7; nc],
-                sig_a: vec![0.03; nc],
-                nu_sig_f: vec![0.0; nc],
-                kappa_prompt_sig_f: vec![0.0; nc],
-                kappa_decay_sig_f: vec![0.0; nc],
-                chi: vec![1.0; nc],
-                chi_p: vec![1.0; nc],
-                chi_d: Vec::new(),
-                beta_i: Vec::new(),
-                inv_vel: vec![1e-8; nc],
-                sig_s0_cells: vec![diag_csr; nc],
-            };
+            let xs = atome_data::MacroXsField::from_cell_arrays(
+                nc,
+                1,
+                0,
+                atome_data::MacroXsArrays {
+                    sig_t: vec![0.27; nc],
+                    sig_tr: vec![0.25; nc],
+                    sig_t2: vec![0.26; nc],
+                    d0: (0..nc).map(|c| 1.2 + 0.01 * usize_to_f64(c % 13)).collect(),
+                    d2: vec![0.7; nc],
+                    sig_a: vec![0.03; nc],
+                    nu_sig_f: vec![0.0; nc],
+                    kappa_prompt_sig_f: vec![0.0; nc],
+                    kappa_decay_sig_f: vec![0.0; nc],
+                    chi: vec![1.0; nc],
+                    chi_p: vec![1.0; nc],
+                    chi_d: Vec::new(),
+                    beta_i: Vec::new(),
+                    inv_vel: vec![1e-8; nc],
+                    sig_s0: {
+                        let csr = std::sync::Arc::new(diag_csr);
+                        vec![csr; nc]
+                    },
+                },
+            )
+            .unwrap();
             let (mat, _) = assemble_within_group_sp3(&mesh, &xs, 0).unwrap();
             let compact = CompactSp3::try_from_bsr(&mat)
                 .unwrap()
@@ -3743,7 +3761,7 @@ mod tests {
         let z_edges: Vec<f64> = (0..=nz).map(|i| usize_to_f64(i) * 1.5).collect();
         let regs: Vec<usize> = (0..nc).map(|c| usize::from((c % nr) >= 35)).collect();
         let mesh =
-            RzMesh::new(r_edges, z_edges, regs, BoundaryCond::Albedo(vec![0.1])).unwrap();
+            RzMesh::new(r_edges, z_edges, regs, BoundaryCond::albedo(vec![0.1])).unwrap();
         let diag_csr = CsrMatrixF64 {
             n_rows: 1,
             n_cols: 1,
@@ -3751,26 +3769,32 @@ mod tests {
             indices: vec![0],
             values: vec![0.24],
         };
-        let xs = atome_data::MacroXsField {
-            n_cells: nc,
-            n_groups: 1,
-            delayed_groups: 0,
-            sig_t: vec![0.27; nc],
-            sig_tr: vec![0.25; nc],
-            sig_t2: vec![0.26; nc],
-            d0: vec![1.5; nc],
-            d2: vec![0.7; nc],
-            sig_a: vec![0.03; nc],
-            nu_sig_f: vec![0.0; nc],
-            kappa_prompt_sig_f: vec![0.0; nc],
-            kappa_decay_sig_f: vec![0.0; nc],
-            chi: vec![1.0; nc],
-            chi_p: vec![1.0; nc],
-            chi_d: Vec::new(),
-            beta_i: Vec::new(),
-            inv_vel: vec![1e-8; nc],
-            sig_s0_cells: vec![diag_csr; nc],
-        };
+        let xs = atome_data::MacroXsField::from_cell_arrays(
+            nc,
+            1,
+            0,
+            atome_data::MacroXsArrays {
+                sig_t: vec![0.27; nc],
+                sig_tr: vec![0.25; nc],
+                sig_t2: vec![0.26; nc],
+                d0: vec![1.5; nc],
+                d2: vec![0.7; nc],
+                sig_a: vec![0.03; nc],
+                nu_sig_f: vec![0.0; nc],
+                kappa_prompt_sig_f: vec![0.0; nc],
+                kappa_decay_sig_f: vec![0.0; nc],
+                chi: vec![1.0; nc],
+                chi_p: vec![1.0; nc],
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                inv_vel: vec![1e-8; nc],
+                sig_s0: {
+                    let csr = std::sync::Arc::new(diag_csr);
+                    vec![csr; nc]
+                },
+            },
+        )
+        .unwrap();
         let (mat, _) = assemble_within_group_sp3(&mesh, &xs, 0).unwrap();
         let rhs: Vec<f64> = (0..2 * nc)
             .map(|i| {

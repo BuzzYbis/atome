@@ -60,8 +60,8 @@ type gendf_temp_block =
       the lowest-temperature block; empty on higher-temperature blocks). *)
   ; fission_mat_dst : float array
   (** [G] flux-weighted MF=6/MT=18 secondary emission spectrum (fallback if IG=0 absent) *)
-  ; fission_chi_dense : float array
-  (** [G * G] dense MF=6/MT=18 secondary distribution [dst * G + src] (or empty) *)
+  ; fission_chi_buckets : (int * float) list array
+  (** [G] per-dst sparse MF=6/MT=18 secondary emission buckets (empty if absent) *)
   ; fission_chi_ig0 : (int, float array) Hashtbl.t
   (** iz -> [G] from MF=6/MT=18 IG=0 record *)
   ; delayed_lambda_s_inv : float array option

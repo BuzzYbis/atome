@@ -39,53 +39,64 @@ use crate::detect_host_hardware;
 
 /// Extracts group 0 from a 33-group `MacroXsField` to form a consistent 1-group oracle test field.
 fn build_1g_from_33g(xs33: &MacroXsField) -> Result<MacroXsField, String> {
-    let nc = xs33.n_cells;
-    let mut xs1 = MacroXsField {
-        n_cells: nc,
-        n_groups: 1,
-        delayed_groups: 1,
-        sig_t: Vec::with_capacity(nc),
-        sig_tr: Vec::with_capacity(nc),
-        sig_t2: Vec::with_capacity(nc),
-        d0: Vec::with_capacity(nc),
-        d2: Vec::with_capacity(nc),
-        sig_a: Vec::with_capacity(nc),
-        nu_sig_f: Vec::with_capacity(nc),
-        kappa_prompt_sig_f: Vec::with_capacity(nc),
-        kappa_decay_sig_f: Vec::with_capacity(nc),
-        chi: vec![1.0; nc],
-        chi_p: vec![1.0; nc],
-        chi_d: vec![1.0; nc],
-        beta_i: vec![0.0035; nc],
-        inv_vel: Vec::with_capacity(nc),
-        sig_s0_cells: Vec::with_capacity(nc),
-    };
-    for c in 0..nc {
-        let base = c * xs33.n_groups;
-        xs1.sig_t.push(xs33.sig_t[base]);
-        xs1.sig_tr.push(xs33.sig_tr[base]);
-        xs1.sig_t2.push(xs33.sig_t2[base]);
-        xs1.d0.push(xs33.d0[base]);
-        xs1.d2.push(xs33.d2[base]);
-        xs1.sig_a.push(xs33.sig_a[base]);
-        xs1.nu_sig_f.push(xs33.nu_sig_f[base]);
-        xs1.kappa_prompt_sig_f.push(xs33.kappa_prompt_sig_f[base]);
-        xs1.kappa_decay_sig_f.push(xs33.kappa_decay_sig_f[base]);
-        xs1.inv_vel.push(xs33.inv_vel[base]);
-        let diag_s0 = xs33.sig_s0_cells[c].diag_entry(0);
+    let ns = xs33.n_states();
+    let ng33 = xs33.n_groups;
+    let mut sig_t = Vec::with_capacity(ns);
+    let mut sig_tr = Vec::with_capacity(ns);
+    let mut sig_t2 = Vec::with_capacity(ns);
+    let mut d0 = Vec::with_capacity(ns);
+    let mut d2 = Vec::with_capacity(ns);
+    let mut sig_a = Vec::with_capacity(ns);
+    let mut nu_sig_f = Vec::with_capacity(ns);
+    let mut kappa_prompt_sig_f = Vec::with_capacity(ns);
+    let mut kappa_decay_sig_f = Vec::with_capacity(ns);
+    let mut inv_vel = Vec::with_capacity(ns);
+    let mut sig_s0 = Vec::with_capacity(ns);
+    for s in 0..ns {
+        let base = s * ng33;
+        sig_t.push(xs33.state_sig_t()[base]);
+        sig_tr.push(xs33.state_sig_tr()[base]);
+        sig_t2.push(xs33.state_sig_t2()[base]);
+        d0.push(xs33.state_d0()[base]);
+        d2.push(xs33.state_d2()[base]);
+        sig_a.push(xs33.state_sig_a()[base]);
+        nu_sig_f.push(xs33.state_nu_sig_f()[base]);
+        kappa_prompt_sig_f.push(xs33.state_kappa_prompt_sig_f()[base]);
+        kappa_decay_sig_f.push(xs33.state_kappa_decay_sig_f()[base]);
+        inv_vel.push(xs33.state_inv_vel()[base]);
+        let diag_s0 = xs33.state_sig_s0()[s].diag_entry(0);
         let has_diag = diag_s0 != 0.0;
-        xs1.sig_s0_cells.push(CsrMatrixF64 {
+        sig_s0.push(std::sync::Arc::new(CsrMatrixF64 {
             n_rows: 1,
             n_cols: 1,
             indptr: vec![0, u32::from(has_diag)],
             indices: if has_diag { vec![0] } else { Vec::new() },
             values: if has_diag { vec![diag_s0] } else { Vec::new() },
-        });
+        }));
     }
-    if xs1.sig_t.len() != nc || xs1.sig_s0_cells.len() != nc {
-        return Err("oracle 1g xs size mismatch".to_owned());
-    }
-    Ok(xs1)
+    MacroXsField::from_state_arrays(
+        xs33.cell_to_state().to_vec(),
+        1,
+        1,
+        atome_data::MacroXsArrays {
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f,
+            kappa_prompt_sig_f,
+            kappa_decay_sig_f,
+            chi: vec![1.0; ns],
+            chi_p: vec![1.0; ns],
+            chi_d: vec![1.0; ns],
+            beta_i: vec![0.0035; ns],
+            inv_vel,
+            sig_s0,
+        },
+    )
+    .map_err(|e| format!("oracle 1g xs: {e}"))
 }
 
 /// Inverts each 2x2 diagonal block of `bsr` in `f64` and narrows range-checked entries to `f32`.
@@ -172,12 +183,12 @@ fn build_spmv_suite(fast: bool) -> Result<SpmvOracleSuiteJson, String> {
         17.9,
         HexSubdivision::Tri(1),
         None,
-        BoundaryCond::Albedo(vec![0.0; 33]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("oracle hex2d: {e:?}"))?;
     let nz = if fast { 2 } else { 4 };
     let z_edges: Vec<f64> = (0..=nz).map(|iz| usize_to_f64(iz) * 25.0).collect();
-    let mesh33 = HexZMesh::new(base, z_edges, None, BoundaryCond::Albedo(vec![0.0; 33]))
+    let mesh33 = HexZMesh::new(base, z_edges, None, BoundaryCond::Vacuum)
         .map_err(|e| format!("oracle hexz33: {e:?}"))?;
     let xs33 = build_ecco33_xs(mesh33.cell_regions())?;
     let xs1 = build_1g_from_33g(&xs33)?;
@@ -189,11 +200,11 @@ fn build_spmv_suite(fast: bool) -> Result<SpmvOracleSuiteJson, String> {
         17.9,
         HexSubdivision::Tri(1),
         None,
-        BoundaryCond::Albedo(vec![0.0]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("oracle hex2d 1g: {e:?}"))?;
     let z_1g: Vec<f64> = (0..=nz).map(|iz| usize_to_f64(iz) * 25.0).collect();
-    let mesh1 = HexZMesh::new(base_1g, z_1g, None, BoundaryCond::Albedo(vec![0.0]))
+    let mesh1 = HexZMesh::new(base_1g, z_1g, None, BoundaryCond::Vacuum)
         .map_err(|e| format!("oracle hexz1: {e:?}"))?;
 
     let c1 = pack_spmv_case("1g_tri1_hexz", &mesh1, &xs1, 0)?;
@@ -594,12 +605,12 @@ mod tests {
             );
         }
         let spx = fs::read_to_string(dir.join("spx_919_steady_pins.json")).unwrap();
-        assert!(spx.contains("\"n_assemblies\": 919"));
-        assert!(spx.contains("\"n_pins\": 117493"));
+        assert!(spx.contains("\"n_assemblies\":919"));
+        assert!(spx.contains("\"n_pins\":117493"));
         let cram = fs::read_to_string(dir.join("cram16_batched_64zones.json")).unwrap();
-        assert!(cram.contains("\"n_zones\": 64"));
+        assert!(cram.contains("\"n_zones\":64"));
         let m8a = fs::read_to_string(dir.join("m8a_subchannel_slot.json")).unwrap();
-        assert!(m8a.contains("\"n_subchannels\": 546"));
+        assert!(m8a.contains("\"n_subchannels\":546"));
         assert!(m8a.contains("verified_m8a_546_subchannel"));
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -932,10 +932,14 @@ fn build_tables<'a>(
         bz2: cache.bz2,
         cell_volumes: &cache.cell_volumes,
         node_volumes: &coarse.cell_volumes,
-        sig_t: &xs.sig_t,
-        d0: &xs.d0,
+        sig_t: cache.sig_t_flat(xs),
+        d0: cache.d0_flat(xs),
         scat_col: &cache.scat_col,
-        prod: cache.production(xs),
+        prod: if p.dir.is_adjoint() {
+            &op.chi
+        } else {
+            &op.nu_sig_f
+        },
         sum_s_unw: &cache.sum_s_unw,
         chi_cell: &cache.chi_coarse,
         nu_sig_f: &op.nu_sig_f,

@@ -12,10 +12,11 @@
 
 use std::cmp::Ordering;
 
-use atome_kernel::cast::{u32_to_usize, usize_to_u32};
+use atome_kernel::cast::{u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::slab::{slab_count_for, slab_range, sorted_row_window};
 use rayon::prelude::*;
 
+use crate::NeutronicsError;
 use crate::krylov::dot;
 
 // - constants section                                                                - //
@@ -548,6 +549,287 @@ pub(crate) fn residual_into(n: usize, r: &mut [f64], b: &[f64], v: &[f64]) {
                 *rk = bk - vk;
             }
         });
+}
+
+// - structures section                                                               - //
+
+/// Reusable Arnoldi/Hessenberg workspace for zero-allocation right-preconditioned `GMRES(m)`.
+pub(crate) struct GmresScratch {
+    pub(crate) m_cap: usize,
+    pub(crate) x: Vec<f64>,
+    w: Vec<f64>,
+    v: Vec<f64>,
+    z: Vec<f64>,
+    h: Vec<f64>,
+    cs: Vec<f64>,
+    sn: Vec<f64>,
+    g: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl GmresScratch {
+    // constructors
+    /// Allocates Arnoldi basis `v`, preconditioned vectors `z`, and Hessenberg buffers for
+    /// subspace capacity `m_cap`.
+    pub(crate) fn new(n: usize, m_cap: usize) -> Self {
+        let mc = m_cap.max(1);
+        Self {
+            m_cap: mc,
+            x: vec![0.0_f64; n],
+            w: vec![0.0_f64; n],
+            v: vec![0.0_f64; (mc + 1) * n],
+            z: vec![0.0_f64; mc * n],
+            h: vec![0.0_f64; (mc + 1) * mc],
+            cs: vec![0.0_f64; mc],
+            sn: vec![0.0_f64; mc],
+            g: vec![0.0_f64; mc + 1],
+            y: vec![0.0_f64; mc],
+        }
+    }
+}
+
+/// Solver parameters for zero-allocation in-place `BiCGSTAB`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BicgParams {
+    pub(crate) tol: f64,
+    pub(crate) max_iter: usize,
+}
+
+impl BicgParams {
+    // constructors
+    pub(crate) const fn new(tol: f64, max_iter: usize) -> Self {
+        Self { tol, max_iter }
+    }
+}
+
+/// Solver parameters for zero-allocation restarted right-preconditioned [`gmres_inplace`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GmresParams {
+    pub(crate) restart: usize,
+    pub(crate) tol: f64,
+    pub(crate) max_restarts: usize,
+    pub(crate) accept_roundoff_stagnation: bool,
+}
+
+impl GmresParams {
+    // constructors
+    /// Strict tolerance parameters (no early stagnation acceptance).
+    pub(crate) const fn strict(restart: usize, tol: f64, max_restarts: usize) -> Self {
+        Self {
+            restart,
+            tol,
+            max_restarts,
+            accept_roundoff_stagnation: false,
+        }
+    }
+
+    /// Tolerance parameters accepting IEEE-754 round-off floor stagnation after two flat cycles.
+    pub(crate) const fn with_roundoff_stagnation(
+        restart: usize,
+        tol: f64,
+        max_restarts: usize,
+    ) -> Self {
+        Self {
+            restart,
+            tol,
+            max_restarts,
+            accept_roundoff_stagnation: true,
+        }
+    }
+}
+
+// - functions section                                                                - //
+
+/// Executes one right-preconditioned Arnoldi cycle of up to `m` steps using twice-applied
+/// modified Gram-Schmidt (`DGKS`) orthogonalization and Givens rotations.
+fn gmres_arnoldi_cycle_inplace<FMat, FPrec>(
+    (n, m, abs_tol): (usize, usize, f64),
+    apply_a: &mut FMat,
+    apply_prec: &mut FPrec,
+    b: &[f64],
+    ws: &mut GmresScratch,
+    total_iters: &mut usize,
+) -> Result<bool, NeutronicsError>
+where
+    FMat: FnMut(&[f64], &mut [f64]),
+    FPrec: FnMut(&[f64], &mut [f64]),
+{
+    apply_a(&ws.x[..n], &mut ws.w[..n]);
+    for (wk, &bk) in ws.w[..n].iter_mut().zip(&b[..n]) {
+        *wk = bk - *wk;
+    }
+    let beta = dot(&ws.w[..n], &ws.w[..n]).sqrt();
+    if !beta.is_finite() {
+        return Err(NeutronicsError::NonConverged(
+            "GMRES residual non-finite".to_string(),
+        ));
+    }
+    if beta <= abs_tol {
+        return Ok(true);
+    }
+
+    for (dst, &src) in ws.v[..n].iter_mut().zip(&ws.w[..n]) {
+        *dst = src / beta;
+    }
+    ws.h[..(m + 1) * m].fill(0.0);
+    ws.g[..=m].fill(0.0);
+    ws.g[0] = beta;
+
+    let mut k_done = 0_usize;
+    for j in 0..m {
+        let off = j * n;
+        apply_prec(&ws.v[off..off + n], &mut ws.z[off..off + n]);
+        apply_a(&ws.z[off..off + n], &mut ws.w[..n]);
+
+        for _pass in 0..2 {
+            for i in 0..=j {
+                let v_i = &ws.v[i * n..(i + 1) * n];
+                let hij = dot(&ws.w[..n], v_i);
+                ws.h[i * m + j] += hij;
+                for (wr, &vr) in ws.w[..n].iter_mut().zip(v_i) {
+                    *wr -= hij * vr;
+                }
+            }
+        }
+        let h_next = dot(&ws.w[..n], &ws.w[..n]).sqrt();
+        ws.h[(j + 1) * m + j] = h_next;
+        let v_next = &mut ws.v[(j + 1) * n..(j + 2) * n];
+        if h_next > 1.0e-30 {
+            let inv_h = 1.0 / h_next;
+            for (dst, &wi) in v_next.iter_mut().zip(&ws.w[..n]) {
+                *dst = wi * inv_h;
+            }
+        } else {
+            v_next.fill(0.0);
+        }
+
+        for i in 0..j {
+            let h_ij = ws.h[i * m + j];
+            let h_i1j = ws.h[(i + 1) * m + j];
+            ws.h[i * m + j] = ws.cs[i] * h_ij + ws.sn[i] * h_i1j;
+            ws.h[(i + 1) * m + j] = -ws.sn[i] * h_ij + ws.cs[i] * h_i1j;
+        }
+        let h_jj = ws.h[j * m + j];
+        let h_j1j = ws.h[(j + 1) * m + j];
+        let rho = h_jj.hypot(h_j1j);
+        if rho > 0.0 {
+            ws.cs[j] = h_jj / rho;
+            ws.sn[j] = h_j1j / rho;
+        } else {
+            ws.cs[j] = 1.0;
+            ws.sn[j] = 0.0;
+        }
+        ws.h[j * m + j] = ws.cs[j] * h_jj + ws.sn[j] * h_j1j;
+        ws.h[(j + 1) * m + j] = 0.0;
+
+        ws.g[j + 1] = -ws.sn[j] * ws.g[j];
+        ws.g[j] *= ws.cs[j];
+
+        *total_iters += 1;
+        k_done = j + 1;
+        if ws.g[j + 1].abs() <= abs_tol || h_next <= 1.0e-30 {
+            break;
+        }
+    }
+
+    for i in (0..k_done).rev() {
+        let mut sum = ws.g[i];
+        for col in (i + 1)..k_done {
+            sum -= ws.h[i * m + col] * ws.y[col];
+        }
+        if ws.h[i * m + i].abs() <= 1.0e-30 {
+            return Err(NeutronicsError::NonConverged(
+                "GMRES singular Hessenberg pivot".to_string(),
+            ));
+        }
+        ws.y[i] = sum / ws.h[i * m + i];
+    }
+    for (j, &yj) in ws.y[..k_done].iter().enumerate() {
+        let z_j = &ws.z[j * n..(j + 1) * n];
+        for (xr, &zr) in ws.x[..n].iter_mut().zip(z_j) {
+            *xr += yj * zr;
+        }
+    }
+    Ok(ws.g[k_done].abs() <= abs_tol)
+}
+
+/// Zero-allocation restarted right-preconditioned `GMRES(m)` solving `A x = b` into `ws.x`.
+pub(crate) fn gmres_inplace<FMat, FPrec>(
+    n: usize,
+    mut apply_a: FMat,
+    mut apply_prec: FPrec,
+    b: &[f64],
+    x0: Option<&[f64]>,
+    params: GmresParams,
+    ws: &mut GmresScratch,
+) -> Result<usize, NeutronicsError>
+where
+    FMat: FnMut(&[f64], &mut [f64]),
+    FPrec: FnMut(&[f64], &mut [f64]),
+{
+    let m = params.restart.min(ws.m_cap).min(n).max(1);
+    let b_norm = dot(&b[..n], &b[..n]).sqrt();
+    if !b_norm.is_finite() {
+        return Err(NeutronicsError::InvalidInput(
+            "GMRES rhs contains non-finite value".to_string(),
+        ));
+    }
+    if b_norm == 0.0 {
+        ws.x[..n].fill(0.0);
+        return Ok(0);
+    }
+    let abs_tol = params.tol * b_norm;
+    match x0 {
+        Some(init) if init.len() >= n => ws.x[..n].copy_from_slice(&init[..n]),
+        _ => ws.x[..n].fill(0.0),
+    }
+    let mut total_iters = 0_usize;
+    let roundoff_floor =
+        (1.0e-10 * b_norm).max(256.0 * f64::EPSILON * usize_to_f64(n).sqrt() * b_norm);
+    let mut prev_res = f64::INFINITY;
+    let mut stagnated = 0_usize;
+    for _ in 0..=params.max_restarts {
+        if gmres_arnoldi_cycle_inplace(
+            (n, m, abs_tol),
+            &mut apply_a,
+            &mut apply_prec,
+            b,
+            ws,
+            &mut total_iters,
+        )? {
+            return Ok(total_iters);
+        }
+        if params.accept_roundoff_stagnation {
+            let cyc_res = ws.g[m].abs();
+            if cyc_res.is_finite()
+                && cyc_res <= roundoff_floor
+                && cyc_res >= 0.95 * prev_res
+            {
+                stagnated += 1;
+                if stagnated >= 2 {
+                    return Ok(total_iters);
+                }
+            } else {
+                stagnated = 0;
+            }
+            prev_res = cyc_res;
+        }
+    }
+    apply_a(&ws.x[..n], &mut ws.w[..n]);
+    let r_norm = b[..n]
+        .iter()
+        .zip(&ws.w[..n])
+        .map(|(&bi, &axi)| (bi - axi).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if r_norm <= abs_tol {
+        Ok(total_iters)
+    } else {
+        Err(NeutronicsError::NonConverged(format!(
+            "GMRES did not converge in {total_iters} iterations (rel_res={:.3e})",
+            r_norm / b_norm
+        )))
+    }
 }
 
 // ------------------------------------------------------------------------------------ //

@@ -393,7 +393,7 @@ impl UqProblem {
             21.0,
             HexSubdivision::Hex1,
             None,
-            BoundaryCond::Albedo(vec![0.0; 33]),
+            BoundaryCond::Vacuum,
         )
         .map_err(|e| format!("mesh: {e:?}"))?;
         let z_edges: Vec<f64> = (0..=cfg.nz)
@@ -403,7 +403,7 @@ impl UqProblem {
             base_mesh,
             z_edges,
             Some(regions.clone()),
-            BoundaryCond::Albedo(vec![0.0; 33]),
+            BoundaryCond::Vacuum,
         )
         .map_err(|e| format!("mesh: {e:?}"))?;
         let base = (0..3)

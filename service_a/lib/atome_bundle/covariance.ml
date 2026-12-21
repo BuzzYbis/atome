@@ -55,6 +55,10 @@ type nuclide_report =
   ; llt_max_abs_err : float
   }
 
+(* - exceptions section - *)
+
+exception Ql_failed of int
+
 (* - internal helpers section - *)
 
 (* Row-major n*n dense symmetric matrix operations. *)
@@ -248,7 +252,7 @@ let sym_eigen_mut (z : float array) n =
       then done_l <- true
       else (
         iter <- iter + 1;
-        if iter > 60 then failwith "Covariance.sym_eigen: QL iteration did not converge";
+        if iter > 60 then raise_notrace (Ql_failed n);
         let dl = Array.unsafe_get d l in
         let dl1 = Array.unsafe_get d (l + 1) in
         let el = Array.unsafe_get e l in
@@ -423,7 +427,13 @@ let sym_eigen (a0 : float array) n =
   then [||], [||]
   else if n = 1
   then [| a0.(0) |], [| 1.0 |]
-  else sym_eigen_mut (symmetrize a0 n) n
+  else (
+    try sym_eigen_mut (symmetrize a0 n) n with
+    | Ql_failed m ->
+      failwith
+        (Printf.sprintf
+           "Covariance.sym_eigen: QL iteration did not converge (order %d)"
+           m))
 ;;
 
 (** Projection of [(C + C^T) / 2] on the PSD cone: negative eigenvalues are zeroed and
@@ -442,20 +452,22 @@ let psd_clip (c : float array) n =
   let mutable diag_ok = true in
   let wp = Array.map (fun x -> if x > 0.0 then x else 0.0) w in
   let sqrt_wp = Array.map Float.sqrt wp in
-  let sqrt_factor = Array.make (n * n) 0.0 in
+  (* Reuse eigenvector buffer [v] in place as [sqrt_factor = V diag(sqrt(max(w, 0)))]. *)
+  let sqrt_factor = v in
   (* -------------------------------- UNSAFE -------------------------------- *)
-  (* SAFETY: [check_square] verified [Array.length cs = n * n]; [v] and [sqrt_factor] have
-     length [n * n], and [sqrt_wp] has length [n]. *)
+  (* SAFETY: [check_square] verified [Array.length cs = n * n]; [sqrt_factor] has length
+     [n * n], and [sqrt_wp] has length [n]. *)
   for i = 0 to n - 1 do
     if Array.unsafe_get cs ((i * n) + i) < 0.0 then diag_ok <- false
   done;
   for i = 0 to n - 1 do
     let ri = i * n in
     for k = 0 to n - 1 do
+      let idx = ri + k in
       Array.unsafe_set
         sqrt_factor
-        (ri + k)
-        (Array.unsafe_get v (ri + k) *. Array.unsafe_get sqrt_wp k)
+        idx
+        (Array.unsafe_get sqrt_factor idx *. Array.unsafe_get sqrt_wp k)
     done
   done;
   (* -------------------------------- UNSAFE -------------------------------- *)
@@ -633,9 +645,21 @@ let factor_of_clip ?(rel_pivot_tol = 1e-12) (cl : clip) n =
 
 (* ERRORR covariance assembly *)
 
-(** The covariance of nuclide [zai] from its ERRORR tapes [(path, tape)]: [Ok None] when
-    no kept reaction is present. [energy_bounds_ev] are the bundle bounds (descending). *)
-let assemble_nuclide ~zai ~(energy_bounds_ev : float array) tapes =
+(* Pre-assembled per-nuclide covariance matrix ready for parallel PSD clip & factoring.
+   All fields are immutable so [Par.map] can distribute [O(N^3)] eigen/factor work across
+   OxCaml domains with static mode safety. *)
+type prepared_nuclide =
+  { p_zai : Nuclide_id.t
+  ; p_zai_i : int
+  ; p_kept : int iarray
+  ; p_g : int
+  ; p_c : float iarray
+  ; p_dropped : int list
+  }
+
+let prepare_nuclide ~zai ~(energy_bounds_ev : float array) tapes
+  : (prepared_nuclide option * int list, Atome_error.Covariance.t) result
+  =
   let g = Array.length energy_bounds_ev - 1 in
   let zai_i = Nuclide_id.to_int zai in
   let grid_error =
@@ -753,36 +777,67 @@ let assemble_nuclide ~zai ~(energy_bounds_ev : float array) tapes =
                   ; max_diag = F.of_float max_diag
                   })
            | None ->
-             let cl = psd_clip c n in
-             let f = factor_of_clip cl n in
-             let clip_max_diag = max_diagonal cl.clipped n in
-             if not (f.llt_max_abs_err <= 1e-10 *. clip_max_diag)
-             then
-               Error
-                 (Factor_residual_too_large
-                    { zai = zai_i
-                    ; max_err = F.of_float f.llt_max_abs_err
-                    ; max_diag = F.of_float clip_max_diag
-                    })
-             else
-               Ok
-                 ( Some
-                     { cov =
-                         { zai
-                         ; reactions = kept_arr
-                         ; n_groups = g
-                         ; rel_cov = cl.clipped
-                         ; factor = f.l
-                         ; clip_frobenius_rel = cl.frobenius_rel
-                         }
-                     ; dropped
-                     ; n_negative = cl.n_negative
-                     ; min_eigenvalue = cl.min_eigenvalue
-                     ; factor_cholesky = f.cholesky
-                     ; zero_pivots = f.zero_pivots
-                     ; llt_max_abs_err = f.llt_max_abs_err
-                     }
-                 , dropped ))))
+             Ok
+               ( Some
+                   { p_zai = zai
+                   ; p_zai_i = zai_i
+                   ; p_kept = Iarray.of_array kept_arr
+                   ; p_g = g
+                   ; p_c = Iarray.of_array c
+                   ; p_dropped = dropped
+                   }
+               , dropped ))))
+;;
+
+let factor_prepared (p : prepared_nuclide)
+  : (nuclide_report, Atome_error.Covariance.t) result
+  =
+  let kept_arr = Iarray.to_array p.p_kept in
+  let n = Array.length kept_arr * p.p_g in
+  let c = Iarray.to_array p.p_c in
+  try
+    let cl = psd_clip c n in
+    let f = factor_of_clip cl n in
+    let clip_max_diag = max_diagonal cl.clipped n in
+    if not (f.llt_max_abs_err <= 1e-10 *. clip_max_diag)
+    then
+      Error
+        (Factor_residual_too_large
+           { zai = p.p_zai_i
+           ; max_err = F.of_float f.llt_max_abs_err
+           ; max_diag = F.of_float clip_max_diag
+           })
+    else
+      Ok
+        { cov =
+            { zai = p.p_zai
+            ; reactions = kept_arr
+            ; n_groups = p.p_g
+            ; rel_cov = cl.clipped
+            ; factor = f.l
+            ; clip_frobenius_rel = cl.frobenius_rel
+            }
+        ; dropped = p.p_dropped
+        ; n_negative = cl.n_negative
+        ; min_eigenvalue = cl.min_eigenvalue
+        ; factor_cholesky = f.cholesky
+        ; zero_pivots = f.zero_pivots
+        ; llt_max_abs_err = f.llt_max_abs_err
+        }
+  with
+  | Ql_failed ord -> Error (Ql_did_not_converge ord)
+;;
+
+(** The covariance of nuclide [zai] from its ERRORR tapes [(path, tape)]: [Ok None] when
+    no kept reaction is present. [energy_bounds_ev] are the bundle bounds (descending). *)
+let assemble_nuclide ~zai ~(energy_bounds_ev : float array) tapes =
+  match prepare_nuclide ~zai ~energy_bounds_ev tapes with
+  | Error _ as e -> e
+  | Ok (None, dropped) -> Ok (None, dropped)
+  | Ok (Some p, dropped) ->
+    (match factor_prepared p with
+     | Error _ as e -> e
+     | Ok rep -> Ok (Some rep, dropped))
 ;;
 
 (** Covariances of the bundle nuclides [nuclide_zais] from parsed ERRORR tapes
@@ -833,64 +888,79 @@ let covariances_of_tapes
   | Error _ as e -> e
   | Ok () ->
     let zais = Hashtbl.fold (fun z _ acc -> z :: acc) by_zai [] |> List.sort compare in
-    let rec loop acc = function
-      | [] -> Ok (Array.of_list (List.rev acc))
+    let rec prepare_all acc = function
+      | [] -> Ok (List.rev acc)
       | z :: rest ->
         let zai, ts_rev = Hashtbl.find by_zai z in
-        (match assemble_nuclide ~zai ~energy_bounds_ev (List.rev ts_rev) with
+        (match prepare_nuclide ~zai ~energy_bounds_ev (List.rev ts_rev) with
          | Error _ as e -> e
-         | Ok (None, dropped) ->
+         | Ok (p_opt, dropped) -> prepare_all ((z, p_opt, dropped) :: acc) rest)
+    in
+    (match prepare_all [] zais with
+     | Error _ as e -> e
+     | Ok prepared ->
+       let to_factor = List.filter_map (fun (_, p_opt, _) -> p_opt) prepared in
+       let factored = Par.map factor_prepared (Iarray.of_list to_factor) in
+       let rec loop fi acc = function
+         | [] -> Ok (Array.of_list (List.rev acc))
+         | (z, None, dropped) :: rest ->
            let present_mts = int_list_to_string dropped in
            [%log.t.warn
              log
                "no covariance written: no supported reaction in the ERRORR tapes"
                ~zai:(z : int)
                (present_mts : string)];
-           loop acc rest
-         | Ok (Some rep, _) ->
-           let reactions = int_list_to_string (Array.to_list rep.cov.reactions) in
-           let groups = rep.cov.n_groups in
-           let order = Array.length rep.cov.reactions * groups in
-           let dropped_mts = int_list_to_string rep.dropped in
-           let n_negative = rep.n_negative in
-           let min_eigenvalue = rep.min_eigenvalue in
-           let frobenius_rel = rep.cov.clip_frobenius_rel in
-           let factor =
-             if rep.factor_cholesky then "semidefinite_cholesky" else "qr_of_eigen_sqrt"
-           in
-           let zero_pivots = rep.zero_pivots in
-           let llt_max_abs_err = rep.llt_max_abs_err in
-           if n_negative > 0
-           then
-             [%log.t.warn
-               log
-                 "covariance assembled with PSD clip"
-                 ~zai:(z : int)
-                 (reactions : string)
-                 (groups : int)
-                 (order : int)
-                 (dropped_mts : string)
-                 (n_negative : int)
-                 (min_eigenvalue : float)
-                 (frobenius_rel : float)
-                 (factor : string)
-                 (zero_pivots : int)
-                 (llt_max_abs_err : float)]
-           else
-             [%log.t.info
-               log
-                 "covariance assembled"
-                 ~zai:(z : int)
-                 (reactions : string)
-                 (groups : int)
-                 (order : int)
-                 (dropped_mts : string)
-                 (factor : string)
-                 (zero_pivots : int)
-                 (llt_max_abs_err : float)];
-           loop (rep.cov :: acc) rest)
-    in
-    loop [] zais
+           loop fi acc rest
+         | (z, Some _, _) :: rest ->
+           (match factored.(fi) with
+            | Error exn -> raise exn
+            | Ok (Error e) -> Error e
+            | Ok (Ok rep) ->
+              let reactions = int_list_to_string (Array.to_list rep.cov.reactions) in
+              let groups = rep.cov.n_groups in
+              let order = Array.length rep.cov.reactions * groups in
+              let dropped_mts = int_list_to_string rep.dropped in
+              let n_negative = rep.n_negative in
+              let min_eigenvalue = rep.min_eigenvalue in
+              let frobenius_rel = rep.cov.clip_frobenius_rel in
+              let factor =
+                if rep.factor_cholesky
+                then "semidefinite_cholesky"
+                else "qr_of_eigen_sqrt"
+              in
+              let zero_pivots = rep.zero_pivots in
+              let llt_max_abs_err = rep.llt_max_abs_err in
+              if n_negative > 0
+              then
+                [%log.t.warn
+                  log
+                    "covariance assembled with PSD clip"
+                    ~zai:(z : int)
+                    (reactions : string)
+                    (groups : int)
+                    (order : int)
+                    (dropped_mts : string)
+                    (n_negative : int)
+                    (min_eigenvalue : float)
+                    (frobenius_rel : float)
+                    (factor : string)
+                    (zero_pivots : int)
+                    (llt_max_abs_err : float)]
+              else
+                [%log.t.info
+                  log
+                    "covariance assembled"
+                    ~zai:(z : int)
+                    (reactions : string)
+                    (groups : int)
+                    (order : int)
+                    (dropped_mts : string)
+                    (factor : string)
+                    (zero_pivots : int)
+                    (llt_max_abs_err : float)];
+              loop (fi + 1) (rep.cov :: acc) rest)
+       in
+       loop 0 [] prepared)
 ;;
 
 (** [covariances_of_tapes] of the ERRORR tapes at [paths] (parse errors name the file).
@@ -917,40 +987,21 @@ let covariances_of_files
   | Ok tapes -> covariances_of_tapes ?log ~energy_bounds_ev ~nuclide_zais ?mat_liso tapes
 ;;
 
-(** Checks whether [needle] appears in [haystack]. *)
-let contains_tag ~needle haystack =
-  let nl = String.length needle in
-  let hl = String.length haystack in
-  let rec loop i =
-    if i + nl > hl
-    then false
-    else if String.sub haystack i nl = needle
-    then true
-    else loop (i + 1)
-  in
-  nl = 0 || loop 0
-;;
-
 (** Attaches [/uq/covariances] (and compatible [pin_form_factors] when [base] carries
     none) from [cov_source] onto [base], upgrading the bundle to Schema 2.0.0 without
     modifying any cross-section, branch, or SPH dataset of [base]. *)
 let attach_covariances ~(base : Types.bundle) ~(cov_source : Types.bundle)
-  : (Types.bundle, string) result
+  : (Types.bundle, Atome_error.Covariance.t) result
   =
   if Array.length cov_source.covariances = 0
-  then Error "covariance source bundle contains no /uq/covariances"
+  then Error Attach_empty_source
   else (
     let eb_base = base.meta.energy_bounds_ev in
     let eb_cov = cov_source.meta.energy_bounds_ev in
     let g_base = Array.length eb_base - 1 in
     let g_cov = Array.length eb_cov - 1 in
     if g_base <= 0 || g_base <> g_cov
-    then
-      Error
-        (Printf.sprintf
-           "energy group count mismatch: base has %d groups, cov_source has %d groups"
-           g_base
-           g_cov)
+    then Error (Attach_group_count_mismatch { base_groups = g_base; cov_groups = g_cov })
     else (
       let rec check_bounds i =
         if i >= Array.length eb_base
@@ -963,11 +1014,8 @@ let attach_covariances ~(base : Types.bundle) ~(cov_source : Types.bundle)
           then check_bounds (i + 1)
           else
             Error
-              (Printf.sprintf
-                 "energy bound mismatch at index %d: base=%.12g eV vs cov_source=%.12g eV"
-                 i
-                 a
-                 b))
+              (Attach_energy_bound_mismatch
+                 { idx = i; base_ev = F.of_float a; cov_ev = F.of_float b }))
       in
       match check_bounds 0 with
       | Error _ as e -> e
@@ -985,17 +1033,10 @@ let attach_covariances ~(base : Types.bundle) ~(cov_source : Types.bundle)
             if c.n_groups <> g_base
             then
               Error
-                (Printf.sprintf
-                   "covariance ZAI %d has n_groups=%d, expected %d"
-                   z
-                   c.n_groups
-                   g_base)
+                (Attach_cov_group_mismatch
+                   { zai = z; got = c.n_groups; expected = g_base })
             else if not (List.mem z base_zais)
-            then
-              Error
-                (Printf.sprintf
-                   "covariance ZAI %d is not present in base bundle nuclides"
-                   z)
+            then Error (Attach_unknown_zai z)
             else check_covs (i + 1))
         in
         (match check_covs 0 with
@@ -1021,7 +1062,8 @@ let attach_covariances ~(base : Types.bundle) ~(cov_source : Types.bundle)
            in
            let lib_id =
              let id = base.meta.library_id in
-             if contains_tag ~needle:"+COV" id || contains_tag ~needle:"-COV" id
+             if Checks.contains_substring ~haystack:id ~needle:"+COV"
+                || Checks.contains_substring ~haystack:id ~needle:"-COV"
              then id
              else id ^ "+COV"
            in

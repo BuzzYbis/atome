@@ -35,7 +35,6 @@ use atome_th::{
     steady_energy_balance_rel_error,
 };
 use atome_uq::{BatchSolver, Design, Parameter, Scheme, UqError, run_ensemble};
-#[cfg(feature = "cuda")]
 use rayon::prelude::*;
 
 use crate::backend::ComputeBackend;
@@ -522,10 +521,10 @@ fn extract_ksf_node_g(
             let c0 = prism_cell_index(iz, sa, 0, n_hex, cph)
                 .ok_or_else(|| "prism_cell_index overflow".to_owned())?;
             let dst_base = (sa * nz + iz) * ng;
-            let src_base = c0 * ng;
+            let kp = xs.cell_kappa_prompt_sig_f(c0);
+            let kd = xs.cell_kappa_decay_sig_f(c0);
             for g in 0..ng {
-                ksf_node_g[dst_base + g] = xs.kappa_prompt_sig_f[src_base + g]
-                    + xs.kappa_decay_sig_f[src_base + g];
+                ksf_node_g[dst_base + g] = kp[g] + kd[g];
             }
         }
     }
@@ -915,57 +914,6 @@ fn solve_lane_th_tier1(
     Ok((th, out))
 }
 
-/// Computes normalized per-pin power factors for assembly `sa_idx` by combining bundle ring
-/// form factors with a neighbor-flux linear tilt clamped to `[0.65, 1.35]`.
-#[cfg(feature = "cuda")]
-fn build_sa_pin_factors_from_bundle(
-    core: &G4HeroCore,
-    bundle: &NuclearDataBundle,
-    sa_powers_w: &[f64],
-    sa_idx: usize,
-    graph: &SubchannelGraph,
-    qr_map: &HashMap<(i32, i32), usize>,
-) -> Vec<f64> {
-    let sa = &core.map.assemblies[sa_idx];
-    let p_sa = sa_powers_w[sa_idx].max(1.0);
-    let dirs = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
-    let sqrt3_half = 0.5 * 3.0_f64.sqrt();
-    let (mut gx, mut gy) = (0.0_f64, 0.0_f64);
-    for (dq, dr) in dirs {
-        if let Some(&nbr) = qr_map.get(&(sa.q + dq, sa.r + dr)) {
-            let ux = f64::from(dq) + 0.5 * f64::from(dr);
-            let uy = sqrt3_half * f64::from(dr);
-            let rel = ((sa_powers_w[nbr] - p_sa) / p_sa).clamp(-0.6, 0.6);
-            gx += rel * ux / 3.0;
-            gy += rel * uy / 3.0;
-        }
-    }
-    let reg_idx = bundle
-        .manifest()
-        .region_ids
-        .iter()
-        .position(|r| r == &sa.region_id);
-    let form_opt = reg_idx.and_then(|ri| bundle.pin_form_factors(ri));
-    let half_flat = 0.5 * graph.bundle.d_flat_in_m;
-    let mut factors = Vec::with_capacity(graph.n_pins);
-    for p in 0..graph.n_pins {
-        let base_f = form_opt
-            .and_then(|ff| ff.get(graph.pin_ring_major_index(p)).copied())
-            .unwrap_or(1.0);
-        let xr = graph.pin_x_m[p] / half_flat;
-        let yr = graph.pin_y_m[p] / half_flat;
-        let tilt = (1.0 + 0.25 * (gx * xr + gy * yr)).clamp(0.65, 1.35);
-        factors.push(base_f * tilt);
-    }
-    let f_mean = factors.iter().sum::<f64>() / usize_to_f64(graph.n_pins);
-    if f_mean > 0.0 {
-        for v in &mut factors {
-            *v /= f_mean;
-        }
-    }
-    factors
-}
-
 // - structures section                                                               - //
 /// Homogeneous Tier 2b subchannel specification paired with its core assembly indices.
 #[cfg(feature = "cuda")]
@@ -1115,8 +1063,8 @@ fn pack_tier2b_chunk_inputs(
     for k in range {
         let mut core_pk_pin = 0.0_f64;
         for &sa_idx in &meta.sa_indices {
-            let factors = build_sa_pin_factors_from_bundle(
-                core,
+            let factors = crate::pin_tilt::build_sa_pin_factors_from_bundle(
+                &core.map,
                 &bundles[k],
                 &powers[k].sa_power_w,
                 sa_idx,
@@ -1299,10 +1247,7 @@ fn solve_batch_th_tier2b_gpu(
         core.pin_shells,
         b_len,
     )?;
-    let mut qr_map = HashMap::with_capacity(core.map.assemblies.len());
-    for (idx, a) in core.map.assemblies.iter().enumerate() {
-        qr_map.insert((a.q, a.r), idx);
-    }
+    let qr_map = crate::pin_tilt::build_qr_map(&core.map);
     let solidus = MoxFuelSpec::superphenix_ic()
         .solidus_temp()
         .map_err(|e| format!("MOX solidus: {e:?}"))?
@@ -1523,14 +1468,14 @@ impl BatchPicardState {
         &mut self,
         iter: usize,
         k_hots: &[f64],
-        fluxes: &[FluxVec],
+        fluxes: Vec<FluxVec>,
         powers: &[NormalizedPower],
-        th_next: &[ThField],
+        th_next: Vec<ThField>,
         outs: &[SpxBepuOut],
     ) -> bool {
-        for l in 0..self.t_eff.len() {
-            let te_new: Vec<f64> = th_next[l].t_eff.iter().map(|v| v.get()).collect();
-            let tn_new: Vec<f64> = th_next[l].t_na.iter().map(|v| v.get()).collect();
+        for (l, (flux_l, th_l)) in fluxes.into_iter().zip(th_next).enumerate() {
+            let te_new: Vec<f64> = th_l.t_eff.iter().map(|v| v.get()).collect();
+            let tn_new: Vec<f64> = th_l.t_na.iter().map(|v| v.get()).collect();
             let dk = (k_hots[l] - self.prev_ks[l]).abs();
             let dt_eff = max_abs_diff(&te_new, &self.t_eff[l]);
             let dt_na = max_abs_diff(&tn_new, &self.t_na[l]);
@@ -1543,9 +1488,9 @@ impl BatchPicardState {
                 dk < 1.0e-6 && dt_eff < 0.2 && dt_na < 0.1 && dp_rel < 1.0e-4;
             self.t_eff[l] = te_new;
             self.t_na[l] = tn_new;
-            self.rho_na[l].clone_from(&th_next[l].rho_na);
-            self.th_fields[l] = th_next[l].clone();
-            self.prev_fluxes[l] = fluxes[l].clone();
+            self.rho_na[l].clone_from(&th_l.rho_na);
+            self.th_fields[l] = th_l;
+            self.prev_fluxes[l] = flux_l;
             self.prev_ks[l] = k_hots[l];
             self.prev_p_nodes[l].clone_from(&powers[l].p_nodes_w);
             self.final_outs[l] = Some(outs[l]);
@@ -1648,20 +1593,20 @@ impl G4HeroBatchSolver<'_> {
             return Ok((th_next, outs));
         }
         let b_len = prep.bundles.len();
-        let mut th_next = Vec::with_capacity(b_len);
-        let mut outs = Vec::with_capacity(b_len);
-        for l in 0..b_len {
-            let (th_l, out_l) = solve_lane_th_tier1(
-                self.core,
-                &prep.th_models[l],
-                &prev_th[l],
-                &prep.bundles[l],
-                &powers[l],
-                k_hots[l],
-            )?;
-            th_next.push(th_l);
-            outs.push(out_l);
-        }
+        let res: Vec<(ThField, SpxBepuOut)> = (0..b_len)
+            .into_par_iter()
+            .map(|l| {
+                solve_lane_th_tier1(
+                    self.core,
+                    &prep.th_models[l],
+                    &prev_th[l],
+                    &prep.bundles[l],
+                    &powers[l],
+                    k_hots[l],
+                )
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let (th_next, outs) = res.into_iter().unzip();
         Ok((th_next, outs))
     }
 
@@ -1763,9 +1708,9 @@ impl G4HeroBatchSolver<'_> {
             if st.update_and_check(
                 iter,
                 &proj.k_hots,
-                &proj.fluxes,
+                proj.fluxes,
                 &proj.powers,
-                &th_next,
+                th_next,
                 &outs,
             ) {
                 break;
@@ -2427,10 +2372,10 @@ mod tests {
         assert_eq!(xs.n_groups, 33);
 
         // Solve 33G infinite-medium spectrum phi = (Sigma_rem - S_down)^-1 chi_p.
-        let s0 = &xs.sig_s0_cells[0];
+        let s0 = xs.sig_s0_cell(0);
         let mut phi33 = vec![0.0_f64; 33];
         for g in 0..33 {
-            let mut src = xs.chi_p[g];
+            let mut src = xs.chi_p(0, g);
             let start = usize::try_from(s0.indptr[g]).unwrap();
             let end = usize::try_from(s0.indptr[g + 1]).unwrap();
             for idx in start..end {
@@ -2439,11 +2384,11 @@ mod tests {
                     src += s0.values[idx] * phi33[c];
                 }
             }
-            let rem = xs.sig_t[g] - s0.diag_entry(g);
+            let rem = xs.sig_t(0, g) - s0.diag_entry(g);
             assert!(rem > 0.0);
             phi33[g] = src / rem;
         }
-        let kinf_33: f64 = (0..33).map(|g| xs.nu_sig_f[g] * phi33[g]).sum();
+        let kinf_33: f64 = (0..33).map(|g| xs.nu_sig_f(0, g) * phi33[g]).sum();
         assert!(
             kinf_33 > 1.0 && kinf_33 < 2.0,
             "unexpected 33G IC-MOX k_inf={kinf_33}"
@@ -2459,9 +2404,9 @@ mod tests {
         for (g, &p33) in phi33.iter().enumerate() {
             let c = usize::from(g >= 11);
             phi_c[c] += p33;
-            chi_c[c] += xs.chi_p[g];
-            sig_a_c[c] += xs.sig_a[g] * p33;
-            nsf_c[c] += xs.nu_sig_f[g] * p33;
+            chi_c[c] += xs.chi_p(0, g);
+            sig_a_c[c] += xs.sig_a(0, g) * p33;
+            nsf_c[c] += xs.nu_sig_f(0, g) * p33;
         }
         for dst in 11..33 {
             let start = usize::try_from(s0.indptr[dst]).unwrap();
@@ -2485,32 +2430,35 @@ mod tests {
             (kinf_2g_exact - kinf_33).abs() < 1.0e-10,
             "exact 2G collapsed k_inf={kinf_2g_exact} vs 33G={kinf_33}"
         );
-        let xs_2g = MacroXsField {
-            n_cells: 1,
-            n_groups: 2,
-            delayed_groups: 0,
-            sig_t: vec![sa0 + s_01 + 1.0, sa1 + 1.0],
-            sig_tr: vec![sa0 + s_01 + 1.0, sa1 + 1.0],
-            sig_t2: vec![sa0 + s_01 + 1.0, sa1 + 1.0],
-            d0: vec![1.0, 1.0],
-            d2: vec![1.0, 1.0],
-            sig_a: vec![sa0, sa1],
-            nu_sig_f: vec![nsf0, nsf1],
-            kappa_prompt_sig_f: vec![0.0, 0.0],
-            kappa_decay_sig_f: vec![0.0, 0.0],
-            chi: vec![1.0, 0.0],
-            chi_p: vec![1.0, 0.0],
-            chi_d: Vec::new(),
-            beta_i: Vec::new(),
-            inv_vel: vec![1e-9, 1e-8],
-            sig_s0_cells: vec![CsrMatrixF64 {
-                n_rows: 2,
-                n_cols: 2,
-                indptr: vec![0, 1, 3],
-                indices: vec![0, 0, 1],
-                values: vec![1.0, s_01, 1.0],
-            }],
-        };
+        let xs_2g = MacroXsField::from_cell_arrays(
+            1,
+            2,
+            0,
+            atome_data::MacroXsArrays {
+                sig_t: vec![sa0 + s_01 + 1.0, sa1 + 1.0],
+                sig_tr: vec![sa0 + s_01 + 1.0, sa1 + 1.0],
+                sig_t2: vec![sa0 + s_01 + 1.0, sa1 + 1.0],
+                d0: vec![1.0, 1.0],
+                d2: vec![1.0, 1.0],
+                sig_a: vec![sa0, sa1],
+                nu_sig_f: vec![nsf0, nsf1],
+                kappa_prompt_sig_f: vec![0.0, 0.0],
+                kappa_decay_sig_f: vec![0.0, 0.0],
+                chi: vec![1.0, 0.0],
+                chi_p: vec![1.0, 0.0],
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                inv_vel: vec![1e-9, 1e-8],
+                sig_s0: vec![std::sync::Arc::new(CsrMatrixF64 {
+                    n_rows: 2,
+                    n_cols: 2,
+                    indptr: vec![0, 1, 3],
+                    indices: vec![0, 0, 1],
+                    values: vec![1.0, s_01, 1.0],
+                })],
+            },
+        )
+        .expect("2g macro xs");
         let kinf_2g = two_group_kinf(&xs_2g, 0).expect("two_group_kinf");
         assert!(
             (kinf_2g - kinf_33).abs() < 0.01 && kinf_2g > 1.0 && kinf_2g < 2.0,

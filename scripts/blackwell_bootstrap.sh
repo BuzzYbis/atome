@@ -11,12 +11,21 @@ DRY_RUN=0
 WITH_SERVICE_A=0
 SERVICE_A_CC=""
 VERIFY=0
+usage() {
+  cat <<'EOF'
+Usage: scripts/blackwell_bootstrap.sh [--dry-run] [--with-service-a] [--verify] [-h|--help]
+  --dry-run         print every command instead of running it
+  --with-service-a  also create the local OxCaml switch for Service A (opam, ocaml-variants 5.4.0+ox)
+  --verify          build both services, run their test suites, dump the CPU oracle and probe the GPU
+EOF
+}
 for arg in "$@"; do
   case "${arg}" in
+    -h|--help) usage; exit 0 ;;
     --dry-run) DRY_RUN=1 ;;
     --with-service-a) WITH_SERVICE_A=1 ;;
     --verify) VERIFY=1 ;;
-    *) echo "error: unknown option ${arg}" >&2; exit 2 ;;
+    *) echo "error: unknown option ${arg}" >&2; usage >&2; exit 2 ;;
   esac
 done
 
@@ -64,29 +73,29 @@ if [[ "$(uname -s)" == "Linux" ]]; then
       APT_PREFIX=(sudo)
     fi
     # Ignore unrelated third-party PPA sync errors (e.g. Colab's CRAN mirror).
-    run_cmd "${APT_PREFIX[@]}" apt-get update || true
+    run_cmd ${APT_PREFIX[@]+"${APT_PREFIX[@]}"} apt-get update || true
     APT_PKGS=(build-essential pkg-config libhdf5-dev libfontconfig1-dev fonts-dejavu-core curl ca-certificates git xz-utils)
     if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
       APT_PKGS+=(opam bubblewrap unzip m4)
     fi
-    run_cmd "${APT_PREFIX[@]}" apt-get install -y --no-install-recommends "${APT_PKGS[@]}"
+    run_cmd ${APT_PREFIX[@]+"${APT_PREFIX[@]}"} apt-get install -y --no-install-recommends "${APT_PKGS[@]}"
     if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
       # Service A's HDF5 stubs are C23 (constexpr, nullptr, {} initializers): GCC >= 13.
       # The OxCaml switch records its C compiler, so pick one before creating it.
       gcc_major="$(gcc -dumpversion 2>/dev/null | cut -d. -f1 || true)"
       if [[ "${gcc_major:-0}" -lt 13 ]]; then
         for v in 14 13; do
-          if run_cmd "${APT_PREFIX[@]}" apt-get install -y --no-install-recommends "gcc-${v}"; then
+          if run_cmd ${APT_PREFIX[@]+"${APT_PREFIX[@]}"} apt-get install -y --no-install-recommends "gcc-${v}"; then
             SERVICE_A_CC="gcc-${v}"
             break
           fi
         done
         if [[ -z "${SERVICE_A_CC}" ]]; then
           # Ubuntu 22.04 ships GCC 11/12 only: the toolchain PPA provides GCC 13.
-          run_cmd "${APT_PREFIX[@]}" apt-get install -y --no-install-recommends software-properties-common
-          run_cmd "${APT_PREFIX[@]}" add-apt-repository -y ppa:ubuntu-toolchain-r/test
-          run_cmd "${APT_PREFIX[@]}" apt-get update || true
-          run_cmd "${APT_PREFIX[@]}" apt-get install -y --no-install-recommends gcc-13
+          run_cmd ${APT_PREFIX[@]+"${APT_PREFIX[@]}"} apt-get install -y --no-install-recommends software-properties-common
+          run_cmd ${APT_PREFIX[@]+"${APT_PREFIX[@]}"} add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          run_cmd ${APT_PREFIX[@]+"${APT_PREFIX[@]}"} apt-get update || true
+          run_cmd ${APT_PREFIX[@]+"${APT_PREFIX[@]}"} apt-get install -y --no-install-recommends gcc-13
           SERVICE_A_CC="gcc-13"
         fi
         echo "[atome-bootstrap] system gcc ${gcc_major:-?} < 13: Service A switch uses ${SERVICE_A_CC}"
@@ -121,14 +130,22 @@ fi
 
 # Typst 0.15.1 static Linux binary cached into ${CACHE_BASE}/bin for `make report-gpu`.
 TYPST_BIN_DIR="${CACHE_BASE}/bin"
+TYPST_LINUX_X86_64_SHA256="a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c"
 export PATH="${TYPST_BIN_DIR}:${PATH}"
 if [[ "$(uname -s)" == "Linux" ]] && ! command -v typst >/dev/null 2>&1; then
   run_cmd mkdir -p "${TYPST_BIN_DIR}"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    printf '[dry-run] curl -fsSL https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz | tar -xJ --strip-components=1 -C %s typst-x86_64-unknown-linux-musl/typst\n' "${TYPST_BIN_DIR}"
+    printf '[dry-run] curl -fsSL https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz -> verify sha256=%s -> extract to %s\n' "${TYPST_LINUX_X86_64_SHA256}" "${TYPST_BIN_DIR}"
   else
-    curl -fsSL https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz \
-      | tar -xJ --strip-components=1 -C "${TYPST_BIN_DIR}" typst-x86_64-unknown-linux-musl/typst
+    tmp_typst="$(mktemp /tmp/typst.XXXXXX.tar.xz)"
+    curl -fsSL https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz -o "${tmp_typst}"
+    if ! printf '%s  %s\n' "${TYPST_LINUX_X86_64_SHA256}" "${tmp_typst}" | sha256sum -c -; then
+      rm -f "${tmp_typst}"
+      echo "error: Typst 0.15.1 SHA-256 verification failed" >&2
+      exit 1
+    fi
+    tar -xJ --strip-components=1 -C "${TYPST_BIN_DIR}" -f "${tmp_typst}" typst-x86_64-unknown-linux-musl/typst
+    rm -f "${tmp_typst}"
   fi
 fi
 
@@ -148,7 +165,7 @@ else
   echo "[atome-bootstrap] nvcc not found (fine: cudarc compiles kernels at run time through NVRTC from the driver/toolkit libraries)"
 fi
 
-if command -v nvidia-smi >/dev/null 2>&1; then
+if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
   HAS_GPU=1
   echo "[atome-bootstrap] GPU probe:"
   GPU_CSV="$(nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total,ecc.mode.current --format=csv,noheader || true)"
@@ -161,17 +178,17 @@ if command -v nvidia-smi >/dev/null 2>&1; then
     elif [[ "${gpu_cc}" == "7.5" ]]; then
       echo "[atome-bootstrap] ${gpu_name} (${gpu_cc}): T4 validation slot (targeting sm_75; 16 GB, FP64 at 1/32 of FP32: tests and oracle gates run, timings are not representative)."
     elif [[ "${gpu_cc%%.*}" != "12" ]]; then
-      echo "WARNING:${gpu_name} has compute capability ${gpu_cc}; supported slots are T4 (7.5, validation), A100 (8.0), L4 (8.9), H100 (9.0), and Blackwell RTX (12.0)." >&2
+      echo "WARNING: ${gpu_name} has compute capability ${gpu_cc}; supported slots are T4 (7.5, validation), A100 (8.0), L4 (8.9), H100 (9.0), and Blackwell RTX (12.0)." >&2
     fi
     if [[ "${gpu_cc%%.*}" == "12" && -n "${gpu_drv}" ]] && ! version_ge "${gpu_drv}" "570"; then
-      echo "WARNING:${gpu_name} driver ${gpu_drv} < 570 does not support Blackwell; upgrade the NVIDIA driver." >&2
+      echo "WARNING: ${gpu_name} driver ${gpu_drv} < 570 does not support Blackwell; upgrade the NVIDIA driver." >&2
     fi
     if [[ "${gpu_ecc}" == "Disabled" ]]; then
-      echo "WARNING:${gpu_name} ECC is disabled; enable it (nvidia-smi -e 1, then reboot) for long FP64 runs." >&2
+      echo "WARNING: ${gpu_name} ECC is disabled; enable it (nvidia-smi -e 1, then reboot) for long FP64 runs." >&2
     fi
   done <<< "${GPU_CSV}"
 else
-  echo "[atome-bootstrap] nvidia-smi not found (CPU host)"
+  echo "[atome-bootstrap] no active NVIDIA GPU detected (CPU host)"
 fi
 
 # Service A (OxCaml): a local opam switch inside service_a/, as on the development Mac.
@@ -184,7 +201,9 @@ if [[ "${WITH_SERVICE_A}" -eq 1 ]]; then
     run_cmd opam init --bare --yes --disable-sandboxing
   fi
   if [[ ! -d "${ROOT_DIR}/service_a/_opam" ]]; then
-    run_cmd opam repository add --dont-select ox git+https://github.com/oxcaml/opam-repository.git
+    if ! opam repository list --all-switches 2>/dev/null | grep -q '^ox[[:space:]]'; then
+      run_cmd opam repository add --dont-select ox git+https://github.com/oxcaml/opam-repository.git
+    fi
     run_cmd env ${SERVICE_A_CC:+CC="${SERVICE_A_CC}"} opam switch create "${ROOT_DIR}/service_a" ocaml-variants.5.4.0+ox --no-install --repositories=ox,default --yes
   fi
   if [[ "${VERIFY}" -eq 1 ]]; then
@@ -200,14 +219,15 @@ if [[ "${VERIFY}" -eq 1 ]]; then
     FEATURES+=(--features cuda)
   fi
   ORACLE_DIR="${CACHE_BASE}/cpu_oracle"
+  ATOME_BIN="${CARGO_TARGET_DIR}/release/atome-cli"
   (cd "${ROOT_DIR}/service_b" && run_cmd cargo test --workspace --release --locked)
   (cd "${ROOT_DIR}/service_b" && RUSTFLAGS="-C target-cpu=native ${RUSTFLAGS:-}" run_cmd cargo build --release -p atome-cli --locked "${FEATURES[@]}")
-  (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- dump-oracle "${ORACLE_DIR}")
+  run_cmd "${ATOME_BIN}" dump-oracle "${ORACLE_DIR}"
   run_cmd mkdir -p "${ATOME_PTX_CACHE_DIR}"
   if [[ "${HAS_GPU}" -eq 1 ]]; then
-    (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- cuda-probe)
-    (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- cuda-verify-oracle "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}")
-    (cd "${ROOT_DIR}/service_b" && run_cmd cargo run --release -p atome-cli --locked "${FEATURES[@]}" -- gpu-kernels-bench "${CACHE_BASE}/m8b_verify" --oracle-dir "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}" --fast)
+    run_cmd "${ATOME_BIN}" cuda-probe
+    run_cmd "${ATOME_BIN}" cuda-verify-oracle "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}"
+    run_cmd "${ATOME_BIN}" gpu-kernels-bench "${CACHE_BASE}/m8b_verify" --oracle-dir "${ORACLE_DIR}" --ptx-cache "${ATOME_PTX_CACHE_DIR}" --fast
   fi
   if [[ -d "${ROOT_DIR}/service_a/_opam" ]]; then
     run_cmd opam exec --switch="${ROOT_DIR}/service_a" -- dune build --profile release --root "${ROOT_DIR}/service_a"

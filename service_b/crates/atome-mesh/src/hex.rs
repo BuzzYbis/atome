@@ -23,8 +23,11 @@ use atome_kernel::cast::{i64_to_f64, u32_to_usize, usize_to_f64, usize_to_u32};
 use atome_kernel::hexgeom::prism_cell_index;
 
 use crate::{
-    BoundaryCond, BuiltMeshGeom, FaceDescriptor, FaceKind, GeometryEngine, MeshError,
-    check_expansion_preserved,
+    BoundaryCond, FaceDescriptor, FaceKind, GeometryEngine, MeshError,
+    PlanarExpansionBounds, extrude_planar_geometry_3d, resolve_extruded_regions,
+    scale_extruded_3d_in_place, scale_planar_expansion_in_place,
+    validate_extruded_axial_expansion, validate_extruded_z_edges,
+    validate_planar_expansion,
 };
 
 // - enumerations section                                                             - //
@@ -351,6 +354,8 @@ pub struct Hex2dMesh {
     cold_face_centers: Vec<[f64; 3]>,
     /// Number of cells belonging to each input hex assembly (`1` for `Hex1`, `6*k*k` for `Tri(k)`).
     cells_per_hex: usize,
+    /// Guard ensuring `apply_sector120_symmetry_bcs` is idempotent (never scales center hex twice).
+    sector120_applied: bool,
 }
 
 /// Output tuple `(points_2d, cell_vertices, regions, volumes, centroids, cell_d_norm)`.
@@ -440,6 +445,7 @@ impl Hex2dMesh {
             cold_face_d_neighbor: face_build.cold_face_d_neighbor,
             cold_face_centers: face_build.cold_face_centers,
             cells_per_hex,
+            sector120_applied: false,
         };
         mesh.validate_topology()?;
         Ok(mesh)
@@ -450,9 +456,12 @@ impl Hex2dMesh {
     /// central hex `(0, 0)` volume and internal/adjacent cut face areas by `1/3`), while leaving
     /// true outer core perimeter faces at vacuum (`Albedo(0.0)`).
     ///
+    /// Idempotent: repeat calls after the quotient has already been stitched are a no-op so the
+    /// fixed central hex volume is never divided by `3` a second time.
+    ///
     /// # Errors
-    /// Returns `MeshError::InvalidGeometry` if `num_groups == 0`, periodic partner lookup fails,
-    /// or topology validation fails.
+    /// Returns `MeshError::InvalidGeometry` or `MeshError::Topology` if `num_groups == 0`,
+    /// periodic partner lookup fails, or topology validation fails.
     pub fn apply_sector120_symmetry_bcs(
         &mut self,
         outer_ring: usize,
@@ -463,14 +472,19 @@ impl Hex2dMesh {
                 "num_groups must be >= 1 for symmetry BCs".to_string(),
             ));
         }
+        if self.sector120_applied {
+            return Ok(());
+        }
         match self.subdivision {
             HexSubdivision::Hex1 => {
-                self.apply_sector120_quotient_hex1(outer_ring, num_groups)
+                self.apply_sector120_quotient_hex1(outer_ring)?;
             }
             HexSubdivision::Tri(k_sub) => {
-                self.apply_sector120_quotient_tri(k_sub, outer_ring, num_groups)
+                self.apply_sector120_quotient_tri(k_sub, outer_ring)?;
             }
         }
+        self.sector120_applied = true;
+        Ok(())
     }
 
     /// Maps a `Tri(k_sub)` cell centroid `(cx, cy)` `[cm]` to `((q, r), (su, sv))`, where `(su, sv)`
@@ -588,12 +602,11 @@ impl Hex2dMesh {
     }
 
     /// Applies exact `120°` (`C_3`) rotational quotient stitching on a `Tri(k_sub)` sector mesh,
-    /// leaving outer core perimeter faces at vacuum (`Albedo(0.0)`).
+    /// leaving outer core perimeter faces at [`BoundaryCond::Vacuum`].
     fn apply_sector120_quotient_tri(
         &mut self,
         k_sub: usize,
         outer_ring: usize,
-        num_groups: usize,
     ) -> Result<(), MeshError> {
         let (tri_key_to_cell, center_range) = self.build_tri_quotient_maps(k_sub)?;
         if let Some((cs, ce)) = center_range {
@@ -633,8 +646,7 @@ impl Hex2dMesh {
             let (nbr_qr, (su, sv)) = self.tri_lattice_coords(k_sub, px, py);
             let nbr_ring = hex_ring_of(nbr_qr.0, nbr_qr.1);
             if nbr_ring > outer_ring || in_sector120_fundamental(nbr_qr.0, nbr_qr.1) {
-                self.faces[f_idx].kind =
-                    FaceKind::Boundary(BoundaryCond::Albedo(vec![0.0; num_groups]));
+                self.faces[f_idx].kind = FaceKind::Boundary(BoundaryCond::Vacuum);
                 continue;
             }
             // `(u, v)` shares the exact `R120(a, b) = (-a - b, a)` / `R240(a, b) = (b, -a - b)`
@@ -703,7 +715,6 @@ impl Hex2dMesh {
     fn apply_sector120_quotient_hex1(
         &mut self,
         outer_ring: usize,
-        num_groups: usize,
     ) -> Result<(), MeshError> {
         let sqrt3 = 3.0_f64.sqrt();
         let side = self.pitch_cm / sqrt3;
@@ -742,14 +753,12 @@ impl Hex2dMesh {
             let is_cut =
                 nbr_ring <= outer_ring && !in_sector120_fundamental(nbr.0, nbr.1);
             if !is_cut {
-                self.faces[f_idx].kind =
-                    FaceKind::Boundary(BoundaryCond::Albedo(vec![0.0; num_groups]));
+                self.faces[f_idx].kind = FaceKind::Boundary(BoundaryCond::Vacuum);
                 continue;
             }
             if center_cell == Some(owner) {
                 // Center hex is fixed under C_3, so its cut faces act as zero-net-current walls.
-                self.faces[f_idx].kind =
-                    FaceKind::Boundary(BoundaryCond::Albedo(vec![1.0; num_groups]));
+                self.faces[f_idx].kind = FaceKind::Boundary(BoundaryCond::Reflective);
                 continue;
             }
             let Some(canon) = canonical_sector120_coord(nbr.0, nbr.1) else {
@@ -1002,13 +1011,27 @@ impl Hex2dMesh {
         cell_d_norm: &[f64],
         default_bc: &BoundaryCond,
     ) -> Result<HexFaceBuild, MeshError> {
-        let mut edge_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        enum EdgeInc {
+            One(usize),
+            Two(usize, usize),
+            Overflow(usize),
+        }
+        let mut edge_map: BTreeMap<(usize, usize), EdgeInc> = BTreeMap::new();
         for (cell_id, verts) in cell_vertices.chunks_exact(verts_per_cell).enumerate() {
             for e in 0..verts_per_cell {
                 let u = u32_to_usize(verts[e]);
                 let v = u32_to_usize(verts[(e + 1) % verts_per_cell]);
                 let key = if u < v { (u, v) } else { (v, u) };
-                edge_map.entry(key).or_default().push(cell_id);
+                edge_map
+                    .entry(key)
+                    .and_modify(|inc| {
+                        *inc = match *inc {
+                            EdgeInc::One(a) => EdgeInc::Two(a, cell_id),
+                            EdgeInc::Two(_, _) => EdgeInc::Overflow(3),
+                            EdgeInc::Overflow(n) => EdgeInc::Overflow(n + 1),
+                        };
+                    })
+                    .or_insert(EdgeInc::One(cell_id));
             }
         }
 
@@ -1027,11 +1050,11 @@ impl Hex2dMesh {
                 f64::midpoint(pu[1], pv[1]),
                 0.0,
             ];
-            match inc.as_slice() {
-                [owner] => {
-                    let d_own = cell_d_norm[*owner];
+            match inc {
+                EdgeInc::One(owner) => {
+                    let d_own = cell_d_norm[owner];
                     faces.push(FaceDescriptor {
-                        owner: *owner,
+                        owner,
                         kind: FaceKind::Boundary(default_bc.clone()),
                         area_cm2: area,
                         d_owner_cm: d_own,
@@ -1042,13 +1065,13 @@ impl Hex2dMesh {
                     cold_face_d_neighbor.push(None);
                     cold_face_centers.push(center);
                 }
-                [owner, neighbor] => {
-                    let d_own = cell_d_norm[*owner];
-                    let d_nei = cell_d_norm[*neighbor];
+                EdgeInc::Two(owner, neighbor) => {
+                    let d_own = cell_d_norm[owner];
+                    let d_nei = cell_d_norm[neighbor];
                     faces.push(FaceDescriptor {
-                        owner: *owner,
+                        owner,
                         kind: FaceKind::Interior {
-                            neighbor: *neighbor,
+                            neighbor,
                             d_neighbor_cm: d_nei,
                         },
                         area_cm2: area,
@@ -1060,10 +1083,9 @@ impl Hex2dMesh {
                     cold_face_d_neighbor.push(Some(d_nei));
                     cold_face_centers.push(center);
                 }
-                other => {
+                EdgeInc::Overflow(count) => {
                     return Err(MeshError::InvalidGeometry(format!(
-                        "non-manifold hex edge ({u}, {v}) shared by {} cells",
-                        other.len()
+                        "non-manifold hex edge ({u}, {v}) shared by {count} cells"
                     )));
                 }
             }
@@ -1112,6 +1134,47 @@ impl Hex2dMesh {
     pub fn cell_vertices(&self) -> &[u32] {
         &self.cell_vertices
     }
+    /// Pre-flight read-only validation of planar radial expansion (zero allocations).
+    fn validate_expansion(
+        &self,
+        eps_r: f64,
+        eps_z: &[f64],
+    ) -> Result<PlanarExpansionBounds, MeshError> {
+        validate_planar_expansion(
+            "Hex2dMesh",
+            eps_r,
+            eps_z,
+            self.cold_pitch_cm,
+            &self.cold_points_2d,
+            &self.cold_volumes,
+            &self.cold_centroids,
+            &self.faces,
+            &self.cold_face_areas,
+            &self.cold_face_d_owner,
+            &self.cold_face_d_neighbor,
+            &self.cold_face_centers,
+        )
+    }
+
+    /// Scales planar metrics in place from cold-reference arrays after validation (zero alloc).
+    fn scale_in_place(&mut self, eps_r: f64) {
+        scale_planar_expansion_in_place(
+            eps_r,
+            self.cold_pitch_cm,
+            &mut self.pitch_cm,
+            &self.cold_points_2d,
+            &mut self.points_2d,
+            &self.cold_volumes,
+            &mut self.volumes,
+            &self.cold_centroids,
+            &mut self.centroids,
+            &mut self.faces,
+            &self.cold_face_areas,
+            &self.cold_face_d_owner,
+            &self.cold_face_d_neighbor,
+            &self.cold_face_centers,
+        );
+    }
 }
 
 impl GeometryEngine for Hex2dMesh {
@@ -1148,71 +1211,8 @@ impl GeometryEngine for Hex2dMesh {
     }
 
     fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), MeshError> {
-        if !eps_r.is_finite() || eps_r <= -1.0 {
-            return Err(MeshError::InvalidGeometry(format!(
-                "invalid radial strain eps_r={eps_r}"
-            )));
-        }
-        if eps_z.iter().any(|&e| !e.is_finite() || e <= -1.0) {
-            return Err(MeshError::InvalidGeometry(
-                "eps_z contains invalid strain <= -1.0 or non-finite".to_string(),
-            ));
-        }
-        let s = 1.0 + eps_r;
-        let s2 = s * s;
-        let new_pitch = self.cold_pitch_cm * s;
-        if !new_pitch.is_finite() || new_pitch <= 0.0 {
-            return Err(MeshError::InvalidGeometry(
-                "expanded pitch_cm underflowed/overflowed".to_string(),
-            ));
-        }
-        let new_points_2d: Vec<[f64; 2]> = self
-            .cold_points_2d
-            .iter()
-            .map(|p0| [p0[0] * s, p0[1] * s])
-            .collect();
-        let new_volumes: Vec<f64> = self.cold_volumes.iter().map(|&v0| v0 * s2).collect();
-        let new_centroids: Vec<[f64; 3]> = self
-            .cold_centroids
-            .iter()
-            .map(|c0| [c0[0] * s, c0[1] * s, c0[2]])
-            .collect();
-        let mut new_faces = self.faces.clone();
-        for (f_idx, f) in new_faces.iter_mut().enumerate() {
-            f.area_cm2 = self.cold_face_areas[f_idx] * s;
-            f.d_owner_cm = self.cold_face_d_owner[f_idx] * s;
-            let c0 = self.cold_face_centers[f_idx];
-            f.center_cm = [c0[0] * s, c0[1] * s, c0[2]];
-            if let FaceKind::Interior { d_neighbor_cm, .. } = &mut f.kind {
-                let cold_dn = self.cold_face_d_neighbor[f_idx].ok_or_else(|| {
-                    MeshError::InvalidGeometry(
-                        "interior face missing cold neighbor d".to_string(),
-                    )
-                })?;
-                *d_neighbor_cm = cold_dn * s;
-            }
-        }
-        if new_volumes.iter().any(|&v| !v.is_finite() || v <= 0.0)
-            || new_faces.iter().any(|f| {
-                !f.area_cm2.is_finite()
-                    || f.area_cm2 <= 0.0
-                    || !f.d_owner_cm.is_finite()
-                    || f.d_owner_cm <= 0.0
-            })
-        {
-            return Err(MeshError::InvalidGeometry(
-                "expanded Hex2dMesh geometry became non-finite or non-positive"
-                    .to_string(),
-            ));
-        }
-        check_expansion_preserved(self.num_cells(), &self.faces, &new_faces)?;
-
-        self.pitch_cm = new_pitch;
-        self.points_2d = new_points_2d;
-        self.volumes = new_volumes;
-        self.centroids = new_centroids;
-        self.faces = new_faces;
-        self.validate_topology()?;
+        let _ = self.validate_expansion(eps_r, eps_z)?;
+        self.scale_in_place(eps_r);
         Ok(())
     }
 
@@ -1272,41 +1272,18 @@ impl HexZMesh {
         cell_regions_3d: Option<Vec<usize>>,
         axial_bc: BoundaryCond,
     ) -> Result<Self, MeshError> {
-        if z_edges.len() < 2 || z_edges.iter().any(|v| !v.is_finite()) {
-            return Err(MeshError::InvalidGeometry(
-                "z_edges must have >= 2 finite coordinates".to_string(),
-            ));
-        }
-        for w in z_edges.windows(2) {
-            if w[1] <= w[0] {
-                return Err(MeshError::InvalidGeometry(
-                    "z_edges must be strictly ascending".to_string(),
-                ));
-            }
-        }
-        let n2d = base_2d.num_cells();
-        let nz = z_edges.len() - 1;
-        let regions = if let Some(r) = cell_regions_3d {
-            if r.len() != nz * n2d {
-                return Err(MeshError::InvalidGeometry(format!(
-                    "cell_regions_3d len ({}) != nz * n2d ({})",
-                    r.len(),
-                    nz * n2d
-                )));
-            }
-            r
-        } else {
-            let mut r = Vec::with_capacity(nz * n2d);
-            for _ in 0..nz {
-                r.extend_from_slice(base_2d.cell_regions());
-            }
-            r
-        };
-
+        let nz = validate_extruded_z_edges(&z_edges)?;
+        let regions = resolve_extruded_regions(
+            "HexZMesh",
+            base_2d.cell_regions(),
+            nz,
+            cell_regions_3d,
+            MeshError::InvalidGeometry,
+        )?;
         let cold_z_edges = z_edges.clone();
         let n_lateral_faces_per_layer = base_2d.faces().len();
         let (volumes, centroids, faces) =
-            Self::build_3d(&base_2d, &z_edges, &axial_bc, None, None)?;
+            extrude_planar_geometry_3d(&base_2d, &z_edges, &axial_bc);
 
         let mesh = Self {
             base_2d,
@@ -1338,180 +1315,6 @@ impl HexZMesh {
     #[must_use]
     pub fn z_edges(&self) -> &[f64] {
         &self.z_edges
-    }
-
-    /// Extrudes 2D base metrics into 3D cells (`iz * n2d + i2d`) and emits layer-ordered lateral
-    /// faces followed by column-ordered axial faces, optionally replaying saved BCs.
-    fn build_3d(
-        base_2d: &Hex2dMesh,
-        z_edges: &[f64],
-        axial_bc: &BoundaryCond,
-        existing_lateral_bcs: Option<&[BoundaryCond]>,
-        existing_axial_bcs: Option<&[BoundaryCond]>,
-    ) -> Result<BuiltMeshGeom, MeshError> {
-        let n2d = base_2d.num_cells();
-        let nz = z_edges.len() - 1;
-        let mut volumes = Vec::with_capacity(nz * n2d);
-        let mut centroids = Vec::with_capacity(nz * n2d);
-        for iz in 0..nz {
-            let dz = z_edges[iz + 1] - z_edges[iz];
-            let z_mid = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
-            for i2d in 0..n2d {
-                let c2 = base_2d.cell_centroids()[i2d];
-                volumes.push(base_2d.cell_volumes()[i2d] * dz);
-                centroids.push([c2[0], c2[1], z_mid]);
-            }
-        }
-
-        let mut faces = Vec::with_capacity(nz * base_2d.faces().len() + (nz + 1) * n2d);
-        Self::append_3d_lateral_faces(
-            base_2d,
-            z_edges,
-            existing_lateral_bcs,
-            &mut faces,
-        )?;
-        Self::append_3d_axial_faces(
-            base_2d,
-            z_edges,
-            axial_bc,
-            existing_axial_bcs,
-            &mut faces,
-        )?;
-        Ok((volumes, centroids, faces))
-    }
-
-    /// Extrudes 2D faces across each axial layer (`area * dz [cm^2]`), preserving per-layer
-    /// lateral boundary conditions when `existing_lateral_bcs` is provided.
-    fn append_3d_lateral_faces(
-        base_2d: &Hex2dMesh,
-        z_edges: &[f64],
-        existing_lateral_bcs: Option<&[BoundaryCond]>,
-        faces: &mut Vec<FaceDescriptor>,
-    ) -> Result<(), MeshError> {
-        let n2d = base_2d.num_cells();
-        let nz = z_edges.len() - 1;
-        let mut lat_bc_idx = 0_usize;
-        for iz in 0..nz {
-            let dz = z_edges[iz + 1] - z_edges[iz];
-            let z_mid = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
-            let offset = iz * n2d;
-            for f2d in base_2d.faces() {
-                let kind = match &f2d.kind {
-                    FaceKind::Interior {
-                        neighbor,
-                        d_neighbor_cm,
-                    } => FaceKind::Interior {
-                        neighbor: offset + *neighbor,
-                        d_neighbor_cm: *d_neighbor_cm,
-                    },
-                    FaceKind::Boundary(bc) => {
-                        let preserved = if let Some(bcs) = existing_lateral_bcs {
-                            let out = bcs
-                                .get(lat_bc_idx)
-                                .ok_or_else(|| {
-                                    MeshError::InvalidGeometry(
-                                        "HexZ lateral boundary condition count mismatch"
-                                            .to_string(),
-                                    )
-                                })?
-                                .clone();
-                            lat_bc_idx += 1;
-                            out
-                        } else {
-                            bc.clone()
-                        };
-                        FaceKind::Boundary(preserved)
-                    }
-                };
-                faces.push(FaceDescriptor {
-                    owner: offset + f2d.owner,
-                    kind,
-                    area_cm2: f2d.area_cm2 * dz,
-                    d_owner_cm: f2d.d_owner_cm,
-                    center_cm: [f2d.center_cm[0], f2d.center_cm[1], z_mid],
-                });
-            }
-        }
-        if let Some(bcs) = existing_lateral_bcs
-            && lat_bc_idx != bcs.len()
-        {
-            return Err(MeshError::InvalidGeometry(
-                "HexZ lateral boundary condition count mismatch".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Emits bottom, interior axial, and top horizontal faces column-by-column (`area = cell_2d_vol`),
-    /// preserving per-face axial BCs when `existing_axial_bcs` is provided.
-    fn append_3d_axial_faces(
-        base_2d: &Hex2dMesh,
-        z_edges: &[f64],
-        axial_bc: &BoundaryCond,
-        existing_axial_bcs: Option<&[BoundaryCond]>,
-        faces: &mut Vec<FaceDescriptor>,
-    ) -> Result<(), MeshError> {
-        let n2d = base_2d.num_cells();
-        let nz = z_edges.len() - 1;
-        let mut ax_bc_idx = 0_usize;
-        let mut next_ax_bc = || -> Result<BoundaryCond, MeshError> {
-            let out = if let Some(bcs) = existing_axial_bcs {
-                bcs.get(ax_bc_idx)
-                    .ok_or_else(|| {
-                        MeshError::InvalidGeometry(
-                            "HexZ axial boundary condition count mismatch".to_string(),
-                        )
-                    })?
-                    .clone()
-            } else {
-                axial_bc.clone()
-            };
-            ax_bc_idx += 1;
-            Ok(out)
-        };
-
-        for i2d in 0..n2d {
-            let area_z = base_2d.cell_volumes()[i2d];
-            let c2 = base_2d.cell_centroids()[i2d];
-            let dz0 = z_edges[1] - z_edges[0];
-            faces.push(FaceDescriptor {
-                owner: i2d,
-                kind: FaceKind::Boundary(next_ax_bc()?),
-                area_cm2: area_z,
-                d_owner_cm: 0.5 * dz0,
-                center_cm: [c2[0], c2[1], z_edges[0]],
-            });
-            for iz in 0..(nz - 1) {
-                let dz_own = z_edges[iz + 1] - z_edges[iz];
-                let dz_nei = z_edges[iz + 2] - z_edges[iz + 1];
-                faces.push(FaceDescriptor {
-                    owner: iz * n2d + i2d,
-                    kind: FaceKind::Interior {
-                        neighbor: (iz + 1) * n2d + i2d,
-                        d_neighbor_cm: 0.5 * dz_nei,
-                    },
-                    area_cm2: area_z,
-                    d_owner_cm: 0.5 * dz_own,
-                    center_cm: [c2[0], c2[1], z_edges[iz + 1]],
-                });
-            }
-            let dzn = z_edges[nz] - z_edges[nz - 1];
-            faces.push(FaceDescriptor {
-                owner: (nz - 1) * n2d + i2d,
-                kind: FaceKind::Boundary(next_ax_bc()?),
-                area_cm2: area_z,
-                d_owner_cm: 0.5 * dzn,
-                center_cm: [c2[0], c2[1], z_edges[nz]],
-            });
-        }
-        if let Some(bcs) = existing_axial_bcs
-            && ax_bc_idx != bcs.len()
-        {
-            return Err(MeshError::InvalidGeometry(
-                "HexZ axial boundary condition count mismatch".to_string(),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -1550,70 +1353,33 @@ impl GeometryEngine for HexZMesh {
 
     fn apply_expansion(&mut self, eps_r: f64, eps_z: &[f64]) -> Result<(), MeshError> {
         let nz = self.nz();
-        if !(eps_z.len() == 1 || eps_z.len() == nz) {
-            return Err(MeshError::InvalidGeometry(format!(
-                "eps_z length ({}) must be 1 or nz ({nz})",
-                eps_z.len()
-            )));
-        }
-        if eps_z.iter().any(|&e| !e.is_finite() || e <= -1.0) {
-            return Err(MeshError::InvalidGeometry(
-                "eps_z contains invalid strain <= -1.0 or non-finite".to_string(),
-            ));
-        }
-        let mut new_base = self.base_2d.clone();
-        new_base.apply_expansion(eps_r, eps_z)?;
-
-        let mut new_z_edges = vec![0.0_f64; self.cold_z_edges.len()];
-        new_z_edges[0] = self.cold_z_edges[0];
-        for iz in 0..nz {
-            let ez = if eps_z.len() == 1 {
-                eps_z[0]
-            } else {
-                eps_z[iz]
-            };
-            let dz0 = self.cold_z_edges[iz + 1] - self.cold_z_edges[iz];
-            new_z_edges[iz + 1] = new_z_edges[iz] + dz0 * (1.0 + ez);
-        }
-        if new_z_edges.iter().any(|v| !v.is_finite())
-            || new_z_edges.windows(2).any(|w| w[1] <= w[0])
+        let n2d = self.base_2d.num_cells();
+        if self.n_lateral_faces_per_layer != self.base_2d.faces().len()
+            || self.faces.len() != nz * self.n_lateral_faces_per_layer + (nz + 1) * n2d
         {
-            return Err(MeshError::InvalidGeometry(
-                "expanded z_edges are non-finite or not strictly ascending".to_string(),
+            return Err(MeshError::Topology(
+                "HexZMesh face layout mismatch during in-place expansion".to_string(),
             ));
         }
-
-        let axial_start = nz * self.n_lateral_faces_per_layer;
-        let existing_lateral_bcs: Vec<BoundaryCond> = self.faces[..axial_start]
-            .iter()
-            .filter_map(|f| match &f.kind {
-                FaceKind::Boundary(bc) => Some(bc.clone()),
-                FaceKind::Interior { .. } => None,
-            })
-            .collect();
-        let existing_axial_bcs: Vec<BoundaryCond> = self.faces[axial_start..]
-            .iter()
-            .filter_map(|f| match &f.kind {
-                FaceKind::Boundary(bc) => Some(bc.clone()),
-                FaceKind::Interior { .. } => None,
-            })
-            .collect();
-        let dummy = BoundaryCond::DirichletZero;
-        let (volumes, centroids, faces) = Self::build_3d(
-            &new_base,
-            &new_z_edges,
-            &dummy,
-            Some(&existing_lateral_bcs),
-            Some(&existing_axial_bcs),
+        let planar = self.base_2d.validate_expansion(eps_r, eps_z)?;
+        validate_extruded_axial_expansion(
+            "HexZMesh",
+            &self.cold_z_edges,
+            eps_z,
+            &planar,
         )?;
-        check_expansion_preserved(self.num_cells(), &self.faces, &faces)?;
-
-        self.base_2d = new_base;
-        self.z_edges = new_z_edges;
-        self.volumes = volumes;
-        self.centroids = centroids;
-        self.faces = faces;
-        self.validate_topology()?;
+        self.base_2d.scale_in_place(eps_r);
+        scale_extruded_3d_in_place(
+            &self.cold_z_edges,
+            eps_z,
+            &mut self.z_edges,
+            self.base_2d.cell_volumes(),
+            self.base_2d.cell_centroids(),
+            self.base_2d.faces(),
+            &mut self.volumes,
+            &mut self.centroids,
+            &mut self.faces,
+        );
         Ok(())
     }
 
@@ -1862,12 +1628,12 @@ mod tests {
                 if idx < axial_start {
                     let layer = idx / n_lat;
                     *bc = if layer == 0 {
-                        BoundaryCond::Albedo(vec![0.15])
+                        BoundaryCond::albedo([0.15])
                     } else {
-                        BoundaryCond::MmsFlux(vec![1.0 + usize_to_f64(idx)])
+                        BoundaryCond::mms_flux([1.0 + usize_to_f64(idx)])
                     };
                 } else {
-                    *bc = BoundaryCond::Albedo(vec![0.42]);
+                    *bc = BoundaryCond::albedo([0.42]);
                 }
             }
         }
@@ -1975,31 +1741,19 @@ mod tests {
             17.90,
             HexSubdivision::Hex1,
             None,
-            BoundaryCond::Albedo(vec![0.0; 2]),
+            BoundaryCond::Vacuum,
         )
         .unwrap();
         sec.apply_sector120_symmetry_bcs(17, 2).unwrap();
         let n_refl = sec
             .faces()
             .iter()
-            .filter(|f| {
-                matches!(
-                    &f.kind,
-                    FaceKind::Boundary(BoundaryCond::Albedo(a))
-                        if a.first().is_some_and(|&v| (v - 1.0).abs() < 1.0e-12)
-                )
-            })
+            .filter(|f| matches!(&f.kind, FaceKind::Boundary(bc) if bc.is_reflective()))
             .count();
         let n_vac = sec
             .faces()
             .iter()
-            .filter(|f| {
-                matches!(
-                    &f.kind,
-                    FaceKind::Boundary(BoundaryCond::Albedo(a))
-                        if a.first().is_some_and(|&v| v.abs() < 1.0e-12)
-                )
-            })
+            .filter(|f| matches!(&f.kind, FaceKind::Boundary(bc) if bc.is_vacuum()))
             .count();
         let reg_vol = 0.5 * 3.0_f64.sqrt() * 17.90 * 17.90;
         let cc_vol = sec
@@ -2216,7 +1970,7 @@ mod tests {
                 17.90,
                 HexSubdivision::Tri(k_sub),
                 None,
-                BoundaryCond::Albedo(vec![0.0; 2]),
+                BoundaryCond::Vacuum,
             )
             .unwrap();
             sec.apply_sector120_symmetry_bcs(17, 2).unwrap();
@@ -2228,24 +1982,14 @@ mod tests {
             let n_refl = sec
                 .faces()
                 .iter()
-                .filter(|f| {
-                    matches!(
-                        &f.kind,
-                        FaceKind::Boundary(BoundaryCond::Albedo(a))
-                            if a.first().is_some_and(|&v| (v - 1.0).abs() < 1.0e-12)
-                    )
-                })
+                .filter(
+                    |f| matches!(&f.kind, FaceKind::Boundary(bc) if bc.is_reflective()),
+                )
                 .count();
             let n_vac = sec
                 .faces()
                 .iter()
-                .filter(|f| {
-                    matches!(
-                        &f.kind,
-                        FaceKind::Boundary(BoundaryCond::Albedo(a))
-                            if a.first().is_some_and(|&v| v.abs() < 1.0e-12)
-                    )
-                })
+                .filter(|f| matches!(&f.kind, FaceKind::Boundary(bc) if bc.is_vacuum()))
                 .count();
             assert_eq!(
                 n_refl, 0,
@@ -2256,6 +2000,12 @@ mod tests {
                 70 * k_sub,
                 "Tri({k_sub}) outer R=17 vacuum face count mismatch"
             );
+            // Calling apply_sector120_symmetry_bcs twice must be strictly idempotent.
+            let vols_before = sec.cell_volumes().to_vec();
+            let faces_before = sec.faces().len();
+            sec.apply_sector120_symmetry_bcs(17, 2).unwrap();
+            assert_eq!(sec.cell_volumes(), vols_before.as_slice());
+            assert_eq!(sec.faces().len(), faces_before);
             sec.apply_expansion(0.01, &[0.0]).unwrap();
         }
     }

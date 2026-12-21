@@ -181,14 +181,23 @@ impl Design {
         for p in &self.params {
             p.validate()?;
         }
-        if let Some(f) = &self.correlation
-            && f.len() != self.params.len()
-        {
-            return Err(UqError::InvalidInput(format!(
-                "covariance factor of {} parameters for {} parameters",
-                f.len(),
-                self.params.len()
-            )));
+        if let Some(f) = &self.correlation {
+            if f.len() != self.params.len() {
+                return Err(UqError::InvalidInput(format!(
+                    "covariance factor of {} parameters for {} parameters",
+                    f.len(),
+                    self.params.len()
+                )));
+            }
+            for (idx, (cov_name, param)) in f.names().iter().zip(&self.params).enumerate()
+            {
+                if cov_name != &param.name {
+                    return Err(UqError::InvalidInput(format!(
+                        "covariance parameter {idx} is '{cov_name}', expected '{}'",
+                        param.name
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -286,19 +295,13 @@ impl Design {
     /// # Errors
     /// Returns [`UqError::InvalidInput`] for an invalid design.
     pub fn multipliers(&self) -> Result<Vec<Vec<f64>>, UqError> {
-        Ok(self
-            .normals()?
-            .into_iter()
-            .map(|z| {
-                z.iter()
-                    .zip(&self.params)
-                    .enumerate()
-                    .map(|(p, (&zp, param))| {
-                        clamp_multiplier(1.0 + self.sigma(p) * zp, param.lo, param.hi)
-                    })
-                    .collect()
-            })
-            .collect())
+        let mut out = self.normals()?;
+        for z in &mut out {
+            for (p, (zp, param)) in z.iter_mut().zip(&self.params).enumerate() {
+                *zp = clamp_multiplier(1.0 + self.sigma(p) * *zp, param.lo, param.hi);
+            }
+        }
+        Ok(out)
     }
 
     /// Parameter labels.
@@ -309,7 +312,7 @@ impl Design {
 }
 
 /// Acklam's rational approximation of the standard normal quantile (relative error below
-/// `1.2e-9` on `(0, 1)`).
+/// `1.2e-9` on `(0, 1)`). Returns `f64::NAN` if `p` is not strictly inside `(0, 1)`.
 #[must_use]
 pub fn inverse_normal_cdf(p: f64) -> f64 {
     const A: [f64; 6] = [
@@ -342,6 +345,9 @@ pub fn inverse_normal_cdf(p: f64) -> f64 {
         3.754_408_661_907_416,
     ];
     const P_LOW: f64 = 0.024_25;
+    let Ok(p) = atome_kernel::uq_sampler::validate_open_unit_prob_f64(p) else {
+        return f64::NAN;
+    };
     let tail = |q: f64| {
         (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
@@ -465,5 +471,32 @@ mod tests {
         assert!(d.multipliers().is_err());
         assert!(Scheme::parse("sobol").is_err());
         assert_eq!(Scheme::parse("lhs").unwrap(), Scheme::LatinHypercube);
+    }
+
+    #[test]
+    fn covariance_name_mismatch_is_refused() {
+        let cov = vec![0.0004, 0.0, 0.0, 0.0009];
+        let f = CovarianceFactor::from_relative_covariance(
+            &["b".to_owned(), "a".to_owned()],
+            &cov,
+        )
+        .unwrap();
+        let d = Design::new(
+            1,
+            10,
+            vec![Parameter::new("a", 0.02), Parameter::new("b", 0.03)],
+            Scheme::Random,
+        )
+        .with_correlation(f);
+        assert!(d.multipliers().is_err());
+    }
+
+    #[test]
+    fn inverse_normal_cdf_guards_out_of_domain() {
+        assert!(inverse_normal_cdf(0.0).is_nan());
+        assert!(inverse_normal_cdf(1.0).is_nan());
+        assert!(inverse_normal_cdf(-0.2).is_nan());
+        assert!(inverse_normal_cdf(1.5).is_nan());
+        assert!(inverse_normal_cdf(f64::NAN).is_nan());
     }
 }

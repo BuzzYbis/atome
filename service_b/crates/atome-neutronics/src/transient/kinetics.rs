@@ -42,64 +42,14 @@ pub fn exp_diff_weights(
     lambda_s_inv: f64,
     dt_s: f64,
 ) -> Result<ExpDiffWeights, NeutronicsError> {
-    if !lambda_s_inv.is_finite()
-        || lambda_s_inv <= 0.0
-        || !dt_s.is_finite()
-        || dt_s <= 0.0
-    {
-        return Err(NeutronicsError::InvalidInput(format!(
-            "invalid exp_diff_weights inputs (lambda={lambda_s_inv}, dt={dt_s})"
-        )));
-    }
-    let tau = lambda_s_inv * dt_s;
-    let exp_neg_tau = (-tau).exp();
-    let one_minus_exp = -(-tau).exp_m1();
-
-    if tau < 0.05 {
-        // q1(tau) = (tau - (1 - e^{-tau})) / tau^2 = sum_{k=0}^inf (-1)^k tau^k / (k+2)!
-        let q1 = 0.5
-            - tau
-                * (1.0 / 6.0
-                    - tau
-                        * (1.0 / 24.0
-                            - tau * (1.0 / 120.0 - tau * (1.0 / 720.0 - tau / 5040.0))));
-        // f(tau) = (1 - e^{-tau}) / tau = 1 - tau * q1(tau)
-        let f = 1.0 - tau * q1;
-        let q0 = (f - exp_neg_tau) / tau.max(1.0e-300);
-        // More accurately for all tiny tau: q0(tau) = sum_{k=0}^inf (-1)^k (k+1) tau^k / (k+2)!
-        let q0_series = if tau < 1.0e-2 {
-            0.5 - tau
-                * (1.0 / 3.0
-                    - tau
-                        * (1.0 / 8.0
-                            - tau * (1.0 / 30.0 - tau * (1.0 / 144.0 - tau / 840.0))))
-        } else {
-            q0
-        };
-        let w1_over_lambda = dt_s * q1;
-        let w0_over_lambda = dt_s * q0_series;
-        let w1 = tau * q1;
-        let w0 = tau * q0_series;
-        return Ok(ExpDiffWeights {
-            exp_neg_tau,
-            one_minus_exp,
-            w0,
-            w1,
-            w0_over_lambda,
-            w1_over_lambda,
-        });
-    }
-
-    let f = one_minus_exp / tau;
-    let w1 = 1.0 - f;
-    let w0 = f - exp_neg_tau;
+    let w = atome_kernel::kinetics::exp_diff_weights_f64(lambda_s_inv, dt_s)?;
     Ok(ExpDiffWeights {
-        exp_neg_tau,
-        one_minus_exp,
-        w0,
-        w1,
-        w0_over_lambda: w0 / lambda_s_inv,
-        w1_over_lambda: w1 / lambda_s_inv,
+        exp_neg_tau: w.exp_neg_tau,
+        one_minus_exp: w.one_minus_exp,
+        w0: w.w0,
+        w1: w.w1,
+        w0_over_lambda: w.w0_over_lambda,
+        w1_over_lambda: w.w1_over_lambda,
     })
 }
 
@@ -631,7 +581,7 @@ fn radau_step_eliminated(
     Ok(())
 }
 
-/// Validates precursor-family lengths and strict positivity/finiteness of micro-step `h` `[s]`.
+/// Validates precursor-family lengths, positivity/finiteness (`C40`), and micro-step `h` `[s]`.
 fn check_prk_dims(
     y: &PrkState,
     p_start: &PrkParams,
@@ -639,17 +589,19 @@ fn check_prk_dims(
     lambdas: &[f64],
     h: f64,
 ) -> Result<(), NeutronicsError> {
-    let i_del = lambdas.len();
-    if y.zeta.len() != i_del
-        || p_start.beta_eff_i.len() != i_del
-        || p_end.beta_eff_i.len() != i_del
-        || !h.is_finite()
-        || h <= 0.0
-    {
+    if y.zeta.len() != lambdas.len() || !h.is_finite() || h <= 0.0 {
         return Err(NeutronicsError::InvalidInput(
             "invalid radau_iia_prk_step dimensions or step".to_string(),
         ));
     }
+    let _ = atome_kernel::kinetics::validate_precursor_params_f64(
+        &p_start.beta_eff_i,
+        lambdas,
+    )?;
+    let _ = atome_kernel::kinetics::validate_precursor_params_f64(
+        &p_end.beta_eff_i,
+        lambdas,
+    )?;
     Ok(())
 }
 

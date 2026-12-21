@@ -522,27 +522,29 @@ impl MultiChannelThModel {
         Ok(())
     }
 
-    /// Evaluates pairwise skew-symmetric inter-wrapper heat losses `[W]` (`q_iwf[ch][j]`).
-    fn compute_iwf_terms(&self, t_na_flat: &[f64]) -> Vec<Vec<f64>> {
-        let n_ch = self.channels.len();
-        let mut q_iwf = vec![vec![0.0_f64; self.n_axial]; n_ch];
+    /// Evaluates pairwise skew-symmetric inter-wrapper heat losses `[W]` as a flat
+    /// `[n_ch * n_axial]` buffer (`None` when `iwf_links` is empty).
+    fn compute_iwf_terms(&self, t_na_flat: &[f64]) -> Option<Vec<f64>> {
         if self.iwf_links.is_empty() {
-            return q_iwf;
+            return None;
         }
+        let n_ch = self.channels.len();
+        let nz = self.n_axial;
+        let mut q_iwf = vec![0.0_f64; n_ch * nz];
         for link in &self.iwf_links {
             let a = link.ch_a;
             let b = link.ch_b;
-            for j in 0..self.n_axial {
+            for j in 0..nz {
                 let dz = self.channels[a].hyd.dz_m[j];
                 let q = link.conductance_per_m_w_mk
                     * dz
-                    * (t_na_flat[a * self.n_axial + j] - t_na_flat[b * self.n_axial + j]);
+                    * (t_na_flat[a * nz + j] - t_na_flat[b * nz + j]);
                 // Skew-symmetric exchange cancels identically when summed across channels.
-                q_iwf[a][j] += q;
-                q_iwf[b][j] -= q;
+                q_iwf[a * nz + j] += q;
+                q_iwf[b * nz + j] -= q;
             }
         }
-        q_iwf
+        Some(q_iwf)
     }
 
     /// Computes scaled convective heat-transfer coefficient `h_conv` `[W/(m^2*K)]` from `Re * Pr`.
@@ -1229,13 +1231,17 @@ impl MultiChannelThModel {
             }
 
             let t_ch = record_prof.then(Instant::now);
+            let zero_iwf = vec![0.0_f64; nz];
             let enth_results: Vec<ChannelEnthProfRes> = map_channels(n_ch, |c| {
+                let q_iwf = q_iwf_all
+                    .as_deref()
+                    .map_or(&zero_iwf[..], |b| &b[c * nz..(c + 1) * nz]);
                 self.solve_steady_channel_enthalpy_row(
                     c,
                     power,
                     bc,
                     mdot_new[c].get(),
-                    &q_iwf_all[c],
+                    q_iwf,
                     record_prof,
                 )
             });
@@ -1441,7 +1447,11 @@ impl MultiChannelThModel {
                 Some((&prev.mdot_ch, dt)),
             )?;
 
+            let zero_iwf = vec![0.0_f64; nz];
             let step_results: Vec<ChannelPinStepRes> = map_channels(n_ch, |c| {
+                let q_iwf = q_iwf_lagged
+                    .as_deref()
+                    .map_or(&zero_iwf[..], |b| &b[c * nz..(c + 1) * nz]);
                 self.step_implicit_channel_row(
                     c,
                     power,
@@ -1455,7 +1465,7 @@ impl MultiChannelThModel {
                     &mu_na_cur,
                     &t_pin_prev,
                     &q_prev_wall_w,
-                    &q_iwf_lagged[c],
+                    q_iwf,
                 )
             });
 
@@ -2450,7 +2460,7 @@ fn solve_small_linear(
 /// Solves Anderson least-squares `min_c ||f - F_k c||_2` via Householder thin QR with `cond > 1e8`
 /// Tikhonov safeguard (`ATOME-SPEC-02` Alg. 5).
 fn solve_anderson_qr_with_tikhonov(
-    f_cols: &[Vec<f64>],
+    f_cols: &[&[f64]],
     rhs_f: &[f64],
 ) -> Result<(Vec<f64>, bool), ThError> {
     let m = f_cols.len();
@@ -2459,21 +2469,22 @@ fn solve_anderson_qr_with_tikhonov(
         return Ok((Vec::new(), false));
     }
 
-    // Copy active residual columns and RHS into mutable Householder workspace (`m <= 8`).
-    let mut a: Vec<Vec<f64>> = f_cols.to_vec();
+    // Copy active residual column slices once into mutable Householder workspace (`m <= 8`).
+    let mut a: Vec<Vec<f64>> = f_cols.iter().map(|col| col.to_vec()).collect();
     let mut b: Vec<f64> = rhs_f.to_vec();
+    let mut v = Vec::with_capacity(n);
     let ncols = m.min(n);
 
     for k in 0..ncols {
-        let norm_sq: f64 = a[k][k..n].iter().map(|&v| v * v).sum();
+        let norm_sq: f64 = a[k][k..n].iter().map(|&val| val * val).sum();
         let norm = norm_sq.sqrt();
         if norm > 0.0 && norm.is_finite() {
             let sign = if a[k][k] >= 0.0 { 1.0 } else { -1.0 };
             let u0 = a[k][k] + sign * norm;
-            let mut v = vec![0.0_f64; n - k];
-            v[0] = 1.0;
-            for (vi, &aki) in v[1..].iter_mut().zip(&a[k][k + 1..n]) {
-                *vi = aki / u0;
+            v.clear();
+            v.push(1.0);
+            for &aki in &a[k][k + 1..n] {
+                v.push(aki / u0);
             }
             let beta = 2.0 / v.iter().map(|&vi| vi * vi).sum::<f64>();
 
@@ -2623,15 +2634,15 @@ fn mix_anderson_step(
     }
 
     if m_k > 0 {
-        let mut active_f_cols = Vec::with_capacity(m_k);
-        let mut active_x_cols = Vec::with_capacity(m_k);
+        let mut active_f_cols: Vec<&[f64]> = Vec::with_capacity(m_k);
+        let mut active_x_cols: Vec<&[f64]> = Vec::with_capacity(m_k);
         for age in 0..m_k {
             let slot = anderson_ring_col(*head, *len, cap, age);
             let off = anderson_col_offset(slot, n_vec, cap).ok_or_else(|| {
                 ThError::InvalidInput("Anderson ring col offset overflow".to_string())
             })?;
-            active_f_cols.push(ring_df[off..off + n_vec].to_vec());
-            active_x_cols.push(ring_dx[off..off + n_vec].to_vec());
+            active_f_cols.push(&ring_df[off..off + n_vec]);
+            active_x_cols.push(&ring_dx[off..off + n_vec]);
         }
 
         if let Ok((coeffs, tikh)) =
@@ -2649,7 +2660,8 @@ fn mix_anderson_step(
         }
     }
 
-    // Physical domain guard: fall back to damped Picard and reset AA memory if out of range.
+    // Physical domain guard (up to MOX solidus ceiling 3023 K / sodium 1500 K): fall back to
+    // damped Picard and reset AA memory if an iterate leaves physical bounds.
     let mut next_eff = Vec::with_capacity(n_th);
     let mut next_na = Vec::with_capacity(n_th);
     for i in 0..n_th {
@@ -2657,7 +2669,7 @@ fn mix_anderson_step(
         let tn = x_next_scaled[n_th + i] * cfg.t_na_ref_k;
         if !te.is_finite()
             || !tn.is_finite()
-            || !(298.15..=2695.0).contains(&te)
+            || !(298.15..=3023.0).contains(&te)
             || !(371.0..=1500.0).contains(&tn)
         {
             *head = 0;

@@ -10,19 +10,52 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/prune_results.sh [--gpu-slot <dir>]
+  scripts/prune_results.sh [--dry-run] [--gpu-slot <dir>]
 
 Without arguments, prunes both docs/results/ and all slot/tier directories under
 docs/results_gpu/ (leaving docs/results_gpu/m8a_bench/ intact).
 With --gpu-slot <dir>, prunes only the specified GPU slot/tier directory.
+With --dry-run, prints files that would be removed without deleting anything and
+exits non-zero if any tracked repository file would be deleted.
 EOF
 }
 
+DRY_RUN=0
+PRUNE_COUNT=0
+TRACKED_PRUNE_COUNT=0
+
+maybe_rm_file() {
+  local target="$1"
+  local rel="${target#"${ROOT_DIR}"/}"
+  PRUNE_COUNT=$((PRUNE_COUNT + 1))
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    if git -C "${ROOT_DIR}" ls-files --error-unmatch -- "${rel}" >/dev/null 2>&1; then
+      TRACKED_PRUNE_COUNT=$((TRACKED_PRUNE_COUNT + 1))
+      printf '[dry-run] TRACKED FILE would be removed: %s\n' "${rel}" >&2
+    else
+      printf '[dry-run] would remove: %s\n' "${rel}"
+    fi
+  else
+    rm -f "${target}"
+  fi
+}
+
 prune_gpu_slot() {
-  local slot_dir="$1"
-  [[ -d "${slot_dir}" ]] || return 0
+  local slot_dir="${1%/}"
+  [[ -n "${slot_dir}" && -d "${slot_dir}" ]] || return 0
+  local canon_slot
+  canon_slot="$(cd "${slot_dir}" && pwd -P)"
+  local canon_root
+  canon_root="$(cd "${ROOT_DIR}" && pwd -P)"
+  case "${canon_slot}" in
+    "${canon_root}/docs/results_gpu"/*) ;;
+    *)
+      echo "error: refusing to prune path outside docs/results_gpu/: ${slot_dir}" >&2
+      exit 2
+      ;;
+  esac
   while IFS= read -r -d '' f; do
-    local rel="${f#"${slot_dir}"/}"
+    local rel="${f#"${canon_slot}"/}"
     case "${rel}" in
       run_meta.csv|m8b_oracle_parity.csv|m8b_summary.csv|precision_config.csv|m0_m8_suite.csv|bench_provenance.csv|m8b_gpu_*.svg)
         ;;
@@ -36,24 +69,42 @@ prune_gpu_slot() {
         ;;
       m8c_bench/*.csv|m8c_bench/*.svg|m8c_jeff33/*.csv|m8c_jeff33/*.svg|m8c_jeff33/*.json|m9_bench/*.csv|m9_bench/*.svg)
         ;;
+      g4_hero/*.csv|g4_hero/*.svg|g4_hero/*.txt|m10_ce/*.csv|m10_ce/*.svg|m10_ce/*.json|m10_ce/*.txt|spx_ce_bench/*.csv|spx_ce_bench/*.txt)
+        ;;
       *)
-        rm -f "${f}"
+        maybe_rm_file "${f}"
         ;;
     esac
-  done < <(find "${slot_dir}" -type f -print0)
-  find "${slot_dir}" -depth -type d -empty -delete
+  done < <(find "${canon_slot}" -type f -print0)
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    find "${canon_slot}" -depth -type d -empty -delete
+  fi
 }
 
 prune_cpu_results() {
   local res_dir="${ROOT_DIR}/docs/results"
   [[ -d "${res_dir}" ]] || return 0
-  find "${res_dir}" -type f \( -name "*.vtu" -o -name "*.pvd" -o -name "*.vtk" -o -name ".DS_Store" \) -delete
-  find "${res_dir}" -depth -type d \( -name "hexz" -o -name "rz" -o -name "spx_3d" \) -exec rm -rf {} +
-  rm -f \
+  while IFS= read -r -d '' f; do
+    maybe_rm_file "${f}"
+  done < <(find "${res_dir}" -type f \( -name "*.vtu" -o -name "*.pvd" -o -name "*.vtk" -o -name ".DS_Store" \) -print0)
+  local d
+  while IFS= read -r -d '' d; do
+    PRUNE_COUNT=$((PRUNE_COUNT + 1))
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      printf '[dry-run] would remove dir: %s\n' "${d#"${ROOT_DIR}"/}"
+    else
+      rm -rf "${d}"
+    fi
+  done < <(find "${res_dir}" -depth -type d \( -name "hexz" -o -name "rz" -o -name "spx_3d" \) -print0)
+  for f in \
     "${res_dir}/transient_demo/timeseries_bdf2.csv" \
     "${res_dir}/transient_demo/timeseries.csv" \
-    "${res_dir}/m7a_scorecard/spx_startup/spx_assembly_summary.csv"
-  find "${res_dir}" -depth -type d -empty -delete
+    "${res_dir}/m7a_scorecard/spx_startup/spx_assembly_summary.csv"; do
+    [[ -f "${f}" ]] && maybe_rm_file "${f}"
+  done
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    find "${res_dir}" -depth -type d -empty -delete
+  fi
 }
 
 GPU_SLOT_ONLY=""
@@ -62,6 +113,10 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       usage
       exit 0
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
       ;;
     --gpu-slot)
       [[ $# -ge 2 ]] || { echo "error: --gpu-slot requires a directory" >&2; exit 2; }
@@ -78,6 +133,10 @@ done
 
 if [[ -n "${GPU_SLOT_ONLY}" ]]; then
   prune_gpu_slot "${GPU_SLOT_ONLY}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[prune_results] dry-run: ${PRUNE_COUNT} path(s) would be pruned (${TRACKED_PRUNE_COUNT} tracked)"
+    [[ "${TRACKED_PRUNE_COUNT}" -eq 0 ]] || exit 1
+  fi
   exit 0
 fi
 
@@ -85,7 +144,9 @@ prune_cpu_results
 
 GPU_ROOT="${ROOT_DIR}/docs/results_gpu"
 if [[ -d "${GPU_ROOT}" ]]; then
-  find "${GPU_ROOT}" -type f -name ".DS_Store" -delete
+  while IFS= read -r -d '' f; do
+    maybe_rm_file "${f}"
+  done < <(find "${GPU_ROOT}" -type f -name ".DS_Store" -print0)
   for slot in t4 l4 a100 g4 h100; do
     prune_gpu_slot "${GPU_ROOT}/${slot}"
   done
@@ -96,4 +157,15 @@ if [[ -d "${GPU_ROOT}" ]]; then
   fi
 fi
 
-du -sh "${ROOT_DIR}/docs/results" "${ROOT_DIR}/docs/results_gpu"
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  echo "[prune_results] dry-run complete: ${PRUNE_COUNT} path(s) would be pruned (${TRACKED_PRUNE_COUNT} tracked)"
+  [[ "${TRACKED_PRUNE_COUNT}" -eq 0 ]] || exit 1
+  exit 0
+fi
+
+du_targets=()
+[[ -d "${ROOT_DIR}/docs/results" ]] && du_targets+=("${ROOT_DIR}/docs/results")
+[[ -d "${ROOT_DIR}/docs/results_gpu" ]] && du_targets+=("${ROOT_DIR}/docs/results_gpu")
+if [[ ${#du_targets[@]} -gt 0 ]]; then
+  du -sh "${du_targets[@]}"
+fi

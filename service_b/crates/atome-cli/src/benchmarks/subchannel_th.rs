@@ -3,7 +3,6 @@
 //! Milestone 8a flat-`SoA` + `i32` CSR 546-/186-subchannel Cheng–Todreas wire-wrap mixing
 //! benchmark and full 919-SA Superphénix Tier 2a hot-assembly zoom driver (`subchannel-bench`).
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -311,55 +310,6 @@ fn select_top_mox_sas(
     Ok(ranked.into_iter().take(n_hot).map(|(c, _)| c).collect())
 }
 
-/// Computes normalized per-pin power factors for `sa_idx` from bundle ring form factors and a
-/// clamped hex-neighbor power-gradient tilt (`[0.65, 1.35]`).
-fn build_sa_pin_factors_with_gradient(
-    base: &SpxSubchannelBaseState,
-    sa_idx: usize,
-    graph: &SubchannelGraph,
-    qr_map: &HashMap<(i32, i32), usize>,
-) -> Vec<f64> {
-    let sa = &base.map.assemblies[sa_idx];
-    let p_sa = base.sa_power_w[sa_idx].max(1.0);
-    let dirs = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
-    let sqrt3_half = 0.5 * 3.0_f64.sqrt();
-    let mut gx = 0.0_f64;
-    let mut gy = 0.0_f64;
-    for (dq, dr) in dirs {
-        if let Some(&nbr) = qr_map.get(&(sa.q + dq, sa.r + dr)) {
-            let ux = f64::from(dq) + 0.5 * f64::from(dr);
-            let uy = sqrt3_half * f64::from(dr);
-            let rel = ((base.sa_power_w[nbr] - p_sa) / p_sa).clamp(-0.6, 0.6);
-            gx += rel * ux / 3.0;
-            gy += rel * uy / 3.0;
-        }
-    }
-
-    let reg_idx = base
-        .bundle
-        .manifest()
-        .region_ids
-        .iter()
-        .position(|r| r == &sa.region_id);
-    let form_opt = reg_idx.and_then(|ri| base.bundle.pin_form_factors(ri));
-    let half_flat = 0.5 * graph.bundle.d_flat_in_m;
-    let mut factors = Vec::with_capacity(graph.n_pins);
-    for p in 0..graph.n_pins {
-        let base_f = form_opt
-            .and_then(|ff| ff.get(graph.pin_ring_major_index(p)).copied())
-            .unwrap_or(1.0);
-        let xr = graph.pin_x_m[p] / half_flat;
-        let yr = graph.pin_y_m[p] / half_flat;
-        let tilt = (1.0 + 0.25 * (gx * xr + gy * yr)).clamp(0.65, 1.35);
-        factors.push(base_f * tilt);
-    }
-    let f_mean = factors.iter().sum::<f64>() / usize_to_f64(graph.n_pins);
-    for v in &mut factors {
-        *v /= f_mean;
-    }
-    factors
-}
-
 /// Builds `MOX` 271-pin [`SubchannelAssemblySpec`] instances and normalized pin power factors for
 /// each assembly in `zoom_indices`.
 fn build_zoom_specs_and_factors(
@@ -372,10 +322,7 @@ fn build_zoom_specs_and_factors(
     let (nf, nc) = (pin_shells.0.max(4), pin_shells.1.max(2));
     let pin_mesh = RadialMesh::try_new(PinGeometry::superphenix_mox(nf, nc))
         .map_err(|e| format!("m8a zoom pin mesh: {e:?}"))?;
-    let mut qr_map = HashMap::with_capacity(base.map.assemblies.len());
-    for (idx, a) in base.map.assemblies.iter().enumerate() {
-        qr_map.insert((a.q, a.r), idx);
-    }
+    let qr_map = crate::pin_tilt::build_qr_map(&base.map);
 
     let mut specs = Vec::with_capacity(zoom_indices.len());
     let mut factors = Vec::with_capacity(zoom_indices.len());
@@ -389,8 +336,13 @@ fn build_zoom_specs_and_factors(
                 ..MoxFuelSpec::superphenix_ic()
             }
         };
-        factors.push(build_sa_pin_factors_with_gradient(
-            base, sa_idx, &graph, &qr_map,
+        factors.push(crate::pin_tilt::build_sa_pin_factors_from_bundle(
+            &base.map,
+            &base.bundle,
+            &base.sa_power_w,
+            sa_idx,
+            &graph,
+            &qr_map,
         ));
         specs.push(SubchannelAssemblySpec {
             graph: graph.clone(),

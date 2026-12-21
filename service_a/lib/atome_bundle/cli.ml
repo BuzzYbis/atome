@@ -126,10 +126,16 @@ let parse_csv_strings s =
   String.split_on_char ',' s |> List.map String.trim |> Array.of_list
 ;;
 
-let parse_csv_floats s =
-  String.split_on_char ',' s
-  |> List.map (fun x -> float_of_string (String.trim x))
-  |> Array.of_list
+let parse_csv_floats_opt s =
+  let parts = String.split_on_char ',' s in
+  let rec go acc = function
+    | [] -> Some (Array.of_list (List.rev acc))
+    | x :: rest ->
+      (match Float.of_string_opt (String.trim x) with
+       | Some v when Float.is_finite v -> go (v :: acc) rest
+       | _ -> None)
+  in
+  go [] parts
 ;;
 
 let emit_errorr_deck ~log za_s mat_s out_file mfcovs_s =
@@ -270,6 +276,7 @@ let collapse_bundle_dir
     (match
        Collapse.collapse_bundle_multiregion_branched
          ~log
+         ~validate:false
          ~channel_streaming
          ~channel_current
          ~pchip_s0
@@ -541,10 +548,13 @@ let run () =
     ; n_groups_s
     ; out_json
     ] ->
-    (match int_of_string_opt tally_id_s, int_of_string_opt n_groups_s with
-     | Some tally_id, Some n_groups ->
+    (match
+       ( int_of_string_opt tally_id_s
+       , int_of_string_opt n_groups_s
+       , parse_csv_floats_opt vols_csv )
+     with
+     | Some tally_id, Some n_groups, Some region_vols ->
        let region_ids = parse_csv_strings regs_csv in
-       let region_vols = parse_csv_floats vols_csv in
        (match
           Sph.sph_from_openmc_statepoint
             ~ref_h5_path:ref_h5
@@ -653,8 +663,11 @@ let run () =
        exit 1
      | Ok base, Ok cov_source ->
        (match Covariance.attach_covariances ~base ~cov_source with
-        | Error msg ->
-          [%log.t.error log "attach-covariances failed" ~error:(msg : string)];
+        | Error err ->
+          [%log.t.error
+            log
+              "attach-covariances failed"
+              ~error:(Atome_error.Covariance.to_string err : string)];
           exit 1
         | Ok merged ->
           let n_cov = Array.length merged.covariances in
@@ -743,13 +756,14 @@ let run () =
        win; default info,text on stderr) <version | emit-synthetic-2g <dir> | \
        emit-synthetic-ecco33 <dir> | emit-synthetic-b10 <dir> | emit-synthetic-spx-v15 \
        <dir> | build-from-endf <cfg.json> <dir> | collapse-bundle <in_dir> <out_dir> \
-       [--no-channel-streaming] [--channel-colorset] [--void-mox] [--fuel-temp <K>] \
+       [--no-channel-streaming] [--channel-colorset] [--pchip-s0] [--linear-s0] \
+       [--rr-preserve] [--subgroup-mutual <0|2|3>] [--void-mox] [--fuel-temp <K>] \
        [--branches] [--core-map <json>] | attach-covariances <base_dir> <cov_dir> \
        <out_dir> | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> <out.json> \
        | sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> | \
        pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | emit-njoy-deck \
-       <za> <mat> <file> | emit-njoy-errorr-deck <za> <mat> <file> [33,31,35] | \
-       inspect-errorr <tape> | emit-openmc-supercell <dir> | emit-openmc-tier1-decks \
-       <dir>>\n";
+       <za> <mat> <file> | emit-njoy-ecco1968-deck <za> <mat> <file> | \
+       emit-njoy-errorr-deck <za> <mat> <file> [33,31,35] | inspect-errorr <tape> | \
+       emit-openmc-supercell <dir> | emit-openmc-tier1-decks <dir>>\n";
     exit 2
 ;;

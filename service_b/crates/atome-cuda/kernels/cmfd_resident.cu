@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Self-contained CUDA C++17 kernels of the device-resident odCMFD cycle (M8b): fission sources,
 // restriction onto aggregation nodes and coarse faces, multiplicative prolongation, and the
 // deterministic block partial reductions of the cycle. Each kernel mirrors, in the same order, the
@@ -8,12 +9,143 @@
 // Reduction kernels require blockDim.x == 256 (shared arrays) and write gridDim.x partials per
 // output; the host sums the partials in block order, so every sum is deterministic.
 
+constexpr int CMFD_BLOCK = 256;
+
+// Final-warp deterministic binary-tree sum reduction (exact same tree as s = 16, 8, 4, 2, 1).
+__device__ __forceinline__ double cmfd_warp_reduce_sum(double v) {
+    v += __shfl_down_sync(0xffffffffu, v, 16);
+    v += __shfl_down_sync(0xffffffffu, v, 8);
+    v += __shfl_down_sync(0xffffffffu, v, 4);
+    v += __shfl_down_sync(0xffffffffu, v, 2);
+    v += __shfl_down_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+// Final-warp deterministic binary-tree max reduction (exact same tree as s = 16, 8, 4, 2, 1).
+__device__ __forceinline__ double cmfd_warp_reduce_max(double v) {
+    v = fmax(v, __shfl_down_sync(0xffffffffu, v, 16));
+    v = fmax(v, __shfl_down_sync(0xffffffffu, v, 8));
+    v = fmax(v, __shfl_down_sync(0xffffffffu, v, 4));
+    v = fmax(v, __shfl_down_sync(0xffffffffu, v, 2));
+    v = fmax(v, __shfl_down_sync(0xffffffffu, v, 1));
+    return v;
+}
+
+// Deterministic 256-thread block sum reduction (identical binary tree to s = 128..1).
+__device__ __forceinline__ double cmfd_block_reduce_sum_256(double val, double* sdata) {
+    int tid = static_cast<int>(threadIdx.x);
+    sdata[tid] = val;
+    __syncthreads();
+    for (int s = 128; s >= 32; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid < 32) {
+        return cmfd_warp_reduce_sum(sdata[tid]);
+    }
+    return 0.0;
+}
+
+// Deterministic 256-thread block triple-sum reduction (identical binary tree to s = 128..1).
+__device__ __forceinline__ void cmfd_block_reduce_sum3_256(
+    double v0,
+    double v1,
+    double v2,
+    double* s0,
+    double* s1,
+    double* s2,
+    double& out0,
+    double& out1,
+    double& out2) {
+    int tid = static_cast<int>(threadIdx.x);
+    s0[tid] = v0;
+    s1[tid] = v1;
+    s2[tid] = v2;
+    __syncthreads();
+    for (int s = 128; s >= 32; s >>= 1) {
+        if (tid < s) {
+            s0[tid] += s0[tid + s];
+            s1[tid] += s1[tid + s];
+            s2[tid] += s2[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid < 32) {
+        out0 = cmfd_warp_reduce_sum(s0[tid]);
+        out1 = cmfd_warp_reduce_sum(s1[tid]);
+        out2 = cmfd_warp_reduce_sum(s2[tid]);
+    }
+}
+
+// Shared cell-range aggregation body for uniform-block and variable-partition CMFD nodes.
+__device__ __forceinline__ void cmfd_aggregate_node_range_1g_f64(
+    long long a,
+    long long nn,
+    long long nc,
+    long long first,
+    long long end,
+    double flux_floor,
+    const double* __restrict__ cell_volumes,
+    const double* __restrict__ node_volumes,
+    const double* __restrict__ chi_cell,
+    const double* __restrict__ cell_out,
+    double* __restrict__ node_out) {
+    if (first >= end || first < 0 || end > nc) {
+        node_out[a] = 0.0;
+        node_out[nn + a] = flux_floor;
+        node_out[2 * nn + a] = 0.0;
+        node_out[3 * nn + a] = 0.0;
+        node_out[4 * nn + a] = 0.0;
+        node_out[5 * nn + a] = 0.0;
+        node_out[6 * nn + a] = 0.0;
+        return;
+    }
+    double s_raw = 0.0;
+    double w = 0.0;
+    double s_r = 0.0;
+    double s_bz = 0.0;
+    double s_d = 0.0;
+    double s_f = 0.0;
+    for (long long i = first; i < end; ++i) {
+        double v = cell_volumes[i];
+        double wi = v * cell_out[nc + i];
+        s_raw += v * cell_out[i];
+        w += wi;
+        s_r += wi * cell_out[2 * nc + i];
+        s_bz += wi * cell_out[3 * nc + i];
+        s_d += wi * cell_out[4 * nc + i];
+        s_f += wi * cell_out[5 * nc + i];
+    }
+    double raw = s_raw / node_volumes[a];
+    node_out[a] = raw;
+    node_out[nn + a] = (raw > flux_floor) ? raw : flux_floor;
+    node_out[2 * nn + a] = s_r / w;
+    node_out[3 * nn + a] = s_bz / w;
+    node_out[4 * nn + a] = s_d / w;
+    node_out[5 * nn + a] = s_f / w;
+    double fiss = s_f;
+    double num = 0.0;
+    double den = 0.0;
+    for (long long i = first; i < end; ++i) {
+        double f_i = cell_out[5 * nc + i] * cell_out[nc + i];
+        double wi = (fiss > 0.0) ? cell_volumes[i] * f_i : cell_volumes[i];
+        num += wi * chi_cell[i];
+        den += wi;
+    }
+    node_out[6 * nn + a] = (den > 0.0) ? num / den : chi_cell[first];
+}
+
 /*@
   context_everywhere n_cells >= 0 && n_groups >= 0;
   context \pointer(x, 2 * n_cells * n_groups, write);
   ensures thread idx writes only x[2 idx] and x[2 idx + 1];
 @*/
-extern "C" __global__ void cmfd_flat_init_f64(int n_cells, int n_groups, double* __restrict__ x) {
+extern "C" __global__ __launch_bounds__(256) void cmfd_flat_init_f64(
+    int n_cells,
+    int n_groups,
+    double* __restrict__ x) {
     long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     long long total = static_cast<long long>(n_cells) * n_groups;
     if (idx >= total) {
@@ -31,7 +163,7 @@ extern "C" __global__ void cmfd_flat_init_f64(int n_cells, int n_groups, double*
   ensures thread i writes only the 2 n_groups entries of cell i in y;
 @*/
 // y = F x (prod = nu_sig_f, emit = chi) or F^T x (prod = chi, emit = nu_sig_f).
-extern "C" __global__ void cmfd_fission_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_fission_f64(
     int n_cells,
     int n_groups,
     const double* __restrict__ cell_volumes,
@@ -65,7 +197,7 @@ extern "C" __global__ void cmfd_fission_f64(
   context \pointer(src, n, read) && \pointer(dst, n, write);
   ensures thread i writes only dst[i];
 @*/
-extern "C" __global__ void cmfd_scale_copy_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_scale_copy_f64(
     long long n,
     double alpha,
     const double* __restrict__ src,
@@ -82,7 +214,10 @@ extern "C" __global__ void cmfd_scale_copy_f64(
   context \pointer(x, n, write);
   ensures thread i writes only x[i];
 @*/
-extern "C" __global__ void cmfd_scale_f64(long long n, double alpha, double* __restrict__ x) {
+extern "C" __global__ __launch_bounds__(256) void cmfd_scale_f64(
+    long long n,
+    double alpha,
+    double* __restrict__ x) {
     long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
@@ -96,7 +231,7 @@ extern "C" __global__ void cmfd_scale_f64(long long n, double alpha, double* __r
        && \pointer(dst, 2 * n_cells * n_groups, write);
   ensures thread idx writes only dst[2 idx] and dst[2 idx + 1];
 @*/
-extern "C" __global__ void cmfd_prolong_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_prolong_f64(
     int n_cells,
     int n_groups,
     int block,
@@ -116,12 +251,13 @@ extern "C" __global__ void cmfd_prolong_f64(
 
 /*@
   context_everywhere n_cells >= 0 && n_groups >= 0;
-  context \pointer(cell_to_node, n_cells, read) && \pointer(src, 2 * n_cells * n_groups, read)
+  context \pointer(cell_to_node, n_cells, read) && \pointer(ratio, n_nodes, read)
+       && \pointer(src, 2 * n_cells * n_groups, read)
        && \pointer(dst, 2 * n_cells * n_groups, write);
   ensures thread idx writes only dst[2 idx] and dst[2 idx + 1];
 @*/
 // Variable-partition prolongation (C33): node ratio indexed via cell_to_node[i].
-extern "C" __global__ void cmfd_prolong_var_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_prolong_var_f64(
     int n_cells,
     int n_groups,
     const int* __restrict__ cell_to_node,
@@ -141,12 +277,18 @@ extern "C" __global__ void cmfd_prolong_var_f64(
 
 /*@
   context_everywhere n_cells >= 0 && n_groups >= 1;
-  context \pointer(x, 2 * n_cells * n_groups, read) && \pointer(cell_out, 6 * n_cells, write);
+  context \pointer(sig_t, n_cells * n_groups, read)
+       && \pointer(scat_col, n_cells * n_groups, read)
+       && \pointer(d0, n_cells * n_groups, read)
+       && \pointer(prod, n_cells * n_groups, read)
+       && \pointer(sum_s_unw, n_cells, read)
+       && \pointer(x, 2 * n_cells * n_groups, read)
+       && \pointer(cell_out, 6 * n_cells, write);
   ensures thread i writes only cell_out[k n_cells + i], k < 6;
 @*/
 // Energy collapse of cell i (CPU `collapse_cell_1g_item`): cell_out[k n_cells + i] for
 // k = raw, pos, sig_r, sig_bz, d, nsf.
-extern "C" __global__ void cmfd_collapse_cells_1g_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_collapse_cells_1g_f64(
     int n_cells,
     int n_groups,
     double flux_floor,
@@ -229,13 +371,15 @@ extern "C" __global__ void cmfd_collapse_cells_1g_f64(
 
 /*@
   context_everywhere n_nodes >= 0 && block >= 1 && n_cells == n_nodes * block;
-  context \pointer(cell_out, 6 * n_cells, read) && \pointer(node_out, 7 * n_nodes, write);
+  context \pointer(cell_volumes, n_cells, read) && \pointer(node_volumes, n_nodes, read)
+       && \pointer(chi_cell, n_cells, read) && \pointer(cell_out, 6 * n_cells, read)
+       && \pointer(node_out, 7 * n_nodes, write);
   ensures thread a writes only node_out[k n_nodes + a], k < 7;
 @*/
 // Node aggregation of the collapsed cells a b .. a b + b (CPU `aggregate_cells` and the 1G
 // spectrum of `aggregate_scatter_chi`): node_out[k n_nodes + a] for
 // k = raw, pos, sig_r, sig_bz, d, nsf, chi.
-extern "C" __global__ void cmfd_aggregate_nodes_1g_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_aggregate_nodes_1g_f64(
     int n_nodes,
     int block,
     int n_cells,
@@ -249,54 +393,21 @@ extern "C" __global__ void cmfd_aggregate_nodes_1g_f64(
     if (a >= n_nodes) {
         return;
     }
-    long long nc = n_cells;
-    long long nn = n_nodes;
     long long first = a * block;
-    double s_raw = 0.0;
-    double w = 0.0;
-    double s_r = 0.0;
-    double s_bz = 0.0;
-    double s_d = 0.0;
-    double s_f = 0.0;
-    for (int k = 0; k < block; ++k) {
-        long long i = first + k;
-        double v = cell_volumes[i];
-        double wi = v * cell_out[nc + i];
-        s_raw += v * cell_out[i];
-        w += wi;
-        s_r += wi * cell_out[2 * nc + i];
-        s_bz += wi * cell_out[3 * nc + i];
-        s_d += wi * cell_out[4 * nc + i];
-        s_f += wi * cell_out[5 * nc + i];
-    }
-    double raw = s_raw / node_volumes[a];
-    node_out[a] = raw;
-    node_out[nn + a] = (raw > flux_floor) ? raw : flux_floor;
-    node_out[2 * nn + a] = s_r / w;
-    node_out[3 * nn + a] = s_bz / w;
-    node_out[4 * nn + a] = s_d / w;
-    node_out[5 * nn + a] = s_f / w;
-    double fiss = s_f;
-    double num = 0.0;
-    double den = 0.0;
-    for (int k = 0; k < block; ++k) {
-        long long i = first + k;
-        double f_i = cell_out[5 * nc + i] * cell_out[nc + i];
-        double wi = (fiss > 0.0) ? cell_volumes[i] * f_i : cell_volumes[i];
-        num += wi * chi_cell[i];
-        den += wi;
-    }
-    node_out[6 * nn + a] = (den > 0.0) ? num / den : chi_cell[first];
+    cmfd_aggregate_node_range_1g_f64(
+        a, n_nodes, n_cells, first, first + block, flux_floor, cell_volumes, node_volumes,
+        chi_cell, cell_out, node_out);
 }
 
 /*@
   context_everywhere n_nodes >= 0 && n_cells >= 0;
-  context \pointer(node_indptr, n_nodes + 1, read) && \pointer(cell_out, 6 * n_cells, read)
-       && \pointer(node_out, 7 * n_nodes, write);
+  context \pointer(node_indptr, n_nodes + 1, read) && \pointer(cell_volumes, n_cells, read)
+       && \pointer(node_volumes, n_nodes, read) && \pointer(chi_cell, n_cells, read)
+       && \pointer(cell_out, 6 * n_cells, read) && \pointer(node_out, 7 * n_nodes, write);
   ensures thread a writes only node_out[k n_nodes + a], k < 7;
 @*/
 // Variable-partition node aggregation of collapsed cells node_indptr[a] .. node_indptr[a + 1] (C33).
-extern "C" __global__ void cmfd_aggregate_nodes_1g_var_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_aggregate_nodes_1g_var_f64(
     int n_nodes,
     int n_cells,
     double flux_floor,
@@ -310,54 +421,30 @@ extern "C" __global__ void cmfd_aggregate_nodes_1g_var_f64(
     if (a >= n_nodes) {
         return;
     }
-    long long nc = n_cells;
-    long long nn = n_nodes;
-    int first = node_indptr[a];
-    int end = node_indptr[a + 1];
-    double s_raw = 0.0;
-    double w = 0.0;
-    double s_r = 0.0;
-    double s_bz = 0.0;
-    double s_d = 0.0;
-    double s_f = 0.0;
-    for (int i = first; i < end; ++i) {
-        double v = cell_volumes[i];
-        double wi = v * cell_out[nc + i];
-        s_raw += v * cell_out[i];
-        w += wi;
-        s_r += wi * cell_out[2 * nc + i];
-        s_bz += wi * cell_out[3 * nc + i];
-        s_d += wi * cell_out[4 * nc + i];
-        s_f += wi * cell_out[5 * nc + i];
-    }
-    double raw = s_raw / node_volumes[a];
-    node_out[a] = raw;
-    node_out[nn + a] = (raw > flux_floor) ? raw : flux_floor;
-    node_out[2 * nn + a] = s_r / w;
-    node_out[3 * nn + a] = s_bz / w;
-    node_out[4 * nn + a] = s_d / w;
-    node_out[5 * nn + a] = s_f / w;
-    double fiss = s_f;
-    double num = 0.0;
-    double den = 0.0;
-    for (int i = first; i < end; ++i) {
-        double f_i = cell_out[5 * nc + i] * cell_out[nc + i];
-        double wi = (fiss > 0.0) ? cell_volumes[i] * f_i : cell_volumes[i];
-        num += wi * chi_cell[i];
-        den += wi;
-    }
-    node_out[6 * nn + a] = (den > 0.0) ? num / den : chi_cell[first];
+    cmfd_aggregate_node_range_1g_f64(
+        a, n_nodes, n_cells, node_indptr[a], node_indptr[a + 1], flux_floor, cell_volumes,
+        node_volumes, chi_cell, cell_out, node_out);
 }
 
 /*@
   context_everywhere n_cif >= 0 && n_bnd >= 0 && n_cells >= 0 && n_groups >= 1;
-  context \pointer(x, 2 * n_cells * n_groups, read) && \pointer(j0, n_cif + n_bnd, write);
+  context \pointer(cif_ptr, n_cif + 1, read)
+       && \pointer(cif_owner, cif_members, read)
+       && \pointer(cif_neighbor, cif_members, read)
+       && \pointer(cif_sign, cif_members, read)
+       && \pointer(cif_tau, cif_members * n_groups, read)
+       && \pointer(cif_area, n_cif, read)
+       && \pointer(bnd_owner, n_bnd, read)
+       && \pointer(bnd_area, n_bnd, read)
+       && \pointer(bnd_h, 2 * n_bnd * n_groups, read)
+       && \pointer(x, 2 * n_cells * n_groups, read)
+       && \pointer(j0, n_cif + n_bnd, write);
   ensures thread f writes only j0[f];
 @*/
 // Coarse-face currents per unit area (CPU `aggregate_currents`): interior coarse faces sum their
 // oriented fine members with the 4-way partial sums of `compute_interior_aj`; boundary faces use
 // the Marshak rows [h00, h02] of their fine face.
-extern "C" __global__ void cmfd_restrict_faces_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_restrict_faces_f64(
     int n_cif,
     int n_bnd,
     int n_cells,
@@ -424,7 +511,7 @@ extern "C" __global__ void cmfd_restrict_faces_f64(
   context \pointer(a, n, read) && \pointer(b, n, read) && \pointer(partials, 3 * gridDim.x, write);
   ensures block k writes only partials[3 k .. 3 k + 2] (a.a, a.b, b.b);
 @*/
-extern "C" __global__ void cmfd_dot3_partials_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_dot3_partials_f64(
     long long n,
     const double* __restrict__ a,
     const double* __restrict__ b,
@@ -444,23 +531,15 @@ extern "C" __global__ void cmfd_dot3_partials_f64(
         ab += ai * bi;
         bb += bi * bi;
     }
-    s_aa[tid] = aa;
-    s_ab[tid] = ab;
-    s_bb[tid] = bb;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            s_aa[tid] += s_aa[tid + s];
-            s_ab[tid] += s_ab[tid + s];
-            s_bb[tid] += s_bb[tid + s];
-        }
-        __syncthreads();
-    }
+    double r0 = 0.0;
+    double r1 = 0.0;
+    double r2 = 0.0;
+    cmfd_block_reduce_sum3_256(aa, ab, bb, s_aa, s_ab, s_bb, r0, r1, r2);
     if (tid == 0) {
         long long o = 3 * static_cast<long long>(blockIdx.x);
-        partials[o] = s_aa[0];
-        partials[o + 1] = s_ab[0];
-        partials[o + 2] = s_bb[0];
+        partials[o] = r0;
+        partials[o + 1] = r1;
+        partials[o + 2] = r2;
     }
 }
 
@@ -470,7 +549,7 @@ extern "C" __global__ void cmfd_dot3_partials_f64(
        && \pointer(q_old, n, read) && \pointer(partials, 3 * gridDim.x, write);
   ensures block k writes only partials[3 k .. 3 k + 2] (max|dphi|, max|phi_new|, sum dq^2);
 @*/
-extern "C" __global__ void cmfd_delta_partials_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_delta_partials_f64(
     long long n,
     const double* __restrict__ phi_new,
     const double* __restrict__ phi_old,
@@ -496,7 +575,7 @@ extern "C" __global__ void cmfd_delta_partials_f64(
     s_ma[tid] = ma;
     s_sq[tid] = sq;
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
+    for (int s = 128; s >= 32; s >>= 1) {
         if (tid < s) {
             s_md[tid] = fmax(s_md[tid], s_md[tid + s]);
             s_ma[tid] = fmax(s_ma[tid], s_ma[tid + s]);
@@ -504,11 +583,16 @@ extern "C" __global__ void cmfd_delta_partials_f64(
         }
         __syncthreads();
     }
-    if (tid == 0) {
-        long long o = 3 * static_cast<long long>(blockIdx.x);
-        partials[o] = s_md[0];
-        partials[o + 1] = s_ma[0];
-        partials[o + 2] = s_sq[0];
+    if (tid < 32) {
+        double r_md = cmfd_warp_reduce_max(s_md[tid]);
+        double r_ma = cmfd_warp_reduce_max(s_ma[tid]);
+        double r_sq = cmfd_warp_reduce_sum(s_sq[tid]);
+        if (tid == 0) {
+            long long o = 3 * static_cast<long long>(blockIdx.x);
+            partials[o] = r_md;
+            partials[o + 1] = r_ma;
+            partials[o + 2] = r_sq;
+        }
     }
 }
 
@@ -517,7 +601,7 @@ extern "C" __global__ void cmfd_delta_partials_f64(
   context \pointer(a, n, read) && \pointer(b, n, read) && \pointer(partials, gridDim.x, write);
   ensures block k writes only partials[k] (sum (a - b)^2);
 @*/
-extern "C" __global__ void cmfd_sub_sq_partials_f64(
+extern "C" __global__ __launch_bounds__(256) void cmfd_sub_sq_partials_f64(
     long long n,
     const double* __restrict__ a,
     const double* __restrict__ b,
@@ -530,16 +614,9 @@ extern "C" __global__ void cmfd_sub_sq_partials_f64(
         double d = a[i] - b[i];
         sq += d * d;
     }
-    sdata[tid] = sq;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] += sdata[tid + s];
-        }
-        __syncthreads();
-    }
+    double r = cmfd_block_reduce_sum_256(sq, sdata);
     if (tid == 0) {
-        partials[blockIdx.x] = sdata[0];
+        partials[blockIdx.x] = r;
     }
 }
 
@@ -550,11 +627,13 @@ extern "C" __global__ void cmfd_sub_sq_partials_f64(
 
 /*@
   context_everywhere n >= 0;
-  context \pointer(indptr, n + 1, read) && \pointer(x, n, read) && \pointer(y, n, write);
+  context \pointer(indptr, n + 1, read) && \pointer(indices, nnz, read)
+       && \pointer(vals, nnz, read) && \pointer(diag_f, n, read)
+       && \pointer(x, n, read) && \pointer(y, n, write);
   ensures thread i writes only y[i];
 @*/
 // y = (M - inv_ks F) x with F = diag(diag_f); row sums in CSR order.
-extern "C" __global__ void coarse_spmv_f64(
+extern "C" __global__ __launch_bounds__(256) void coarse_spmv_f64(
     int n,
     const int* __restrict__ indptr,
     const int* __restrict__ indices,
@@ -577,11 +656,13 @@ extern "C" __global__ void coarse_spmv_f64(
 
 /*@
   context_everywhere n >= 0;
+  context \pointer(diag, n, read) && \pointer(diag_f, n, read)
+       && \pointer(r, n, read) && \pointer(z, n, write);
   ensures thread i writes only z[i];
 @*/
 // Jacobi of the shifted operator: z = r / (diag - inv_ks diag_f), z = r where that divisor is zero
 // or not finite.
-extern "C" __global__ void coarse_jacobi_f64(
+extern "C" __global__ __launch_bounds__(256) void coarse_jacobi_f64(
     int n,
     const double* __restrict__ diag,
     const double* __restrict__ diag_f,
@@ -598,10 +679,11 @@ extern "C" __global__ void coarse_jacobi_f64(
 
 /*@
   context_everywhere n >= 0;
+  context \pointer(d, n, read) && \pointer(x, n, read) && \pointer(y, n, write);
   ensures thread i writes only y[i];
 @*/
 // y = d x (diagonal fission operator).
-extern "C" __global__ void coarse_diag_mul_f64(
+extern "C" __global__ __launch_bounds__(256) void coarse_diag_mul_f64(
     int n,
     const double* __restrict__ d,
     const double* __restrict__ x,
@@ -615,10 +697,11 @@ extern "C" __global__ void coarse_diag_mul_f64(
 
 /*@
   context_everywhere n >= 0;
+  context \pointer(x, n, read) && \pointer(y, n, read) && \pointer(out, n, write);
   ensures thread i writes only out[i];
 @*/
 // out = a x + b y.
-extern "C" __global__ void coarse_axpby_f64(
+extern "C" __global__ __launch_bounds__(256) void coarse_axpby_f64(
     int n,
     double a,
     const double* __restrict__ x,
@@ -634,10 +717,11 @@ extern "C" __global__ void coarse_axpby_f64(
 
 /*@
   context_everywhere n >= 0;
+  context \pointer(y, n, read) && \pointer(x, n, write);
   ensures thread i writes only x[i];
 @*/
 // x = x + a y.
-extern "C" __global__ void coarse_axpy_f64(
+extern "C" __global__ __launch_bounds__(256) void coarse_axpy_f64(
     int n,
     double a,
     const double* __restrict__ y,
@@ -651,10 +735,12 @@ extern "C" __global__ void coarse_axpy_f64(
 
 /*@
   context_everywhere n >= 0;
+  context \pointer(y, n, read) && \pointer(z, n, read) && \pointer(s, n, read)
+       && \pointer(t, n, read) && \pointer(x, n, write) && \pointer(r, n, write);
   ensures thread i writes only x[i] and r[i];
 @*/
 // BiCGSTAB update: x = (x + alpha y) + omega z, r = s - omega t.
-extern "C" __global__ void coarse_bicg_xr_f64(
+extern "C" __global__ __launch_bounds__(256) void coarse_bicg_xr_f64(
     int n,
     double alpha,
     double omega,
@@ -674,10 +760,11 @@ extern "C" __global__ void coarse_bicg_xr_f64(
 
 /*@
   context_everywhere n >= 0;
+  context \pointer(r, n, read) && \pointer(v, n, read) && \pointer(p, n, write);
   ensures thread i writes only p[i];
 @*/
 // BiCGSTAB direction: p = r + beta (p - omega v).
-extern "C" __global__ void coarse_bicg_p_f64(
+extern "C" __global__ __launch_bounds__(256) void coarse_bicg_p_f64(
     int n,
     double beta,
     double omega,
@@ -705,7 +792,7 @@ __device__ __forceinline__ void coarse_dot3_1block(
     double* s_c,
     double* s_out) {
     int tid = static_cast<int>(threadIdx.x);
-    long long stride = static_cast<long long>(n_vblocks) * 256;
+    long long stride = static_cast<long long>(n_vblocks) * CMFD_BLOCK;
     double sum0 = 0.0;
     double sum1 = 0.0;
     double sum2 = 0.0;
@@ -713,29 +800,21 @@ __device__ __forceinline__ void coarse_dot3_1block(
         double aa = 0.0;
         double ab = 0.0;
         double bb = 0.0;
-        for (long long i = static_cast<long long>(blk) * 256 + tid; i < n; i += stride) {
+        for (long long i = static_cast<long long>(blk) * CMFD_BLOCK + tid; i < n; i += stride) {
             double av = a[i];
             double bv = b[i];
             aa += av * av;
             ab += av * bv;
             bb += bv * bv;
         }
-        s_a[tid] = aa;
-        s_b[tid] = ab;
-        s_c[tid] = bb;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) {
-                s_a[tid] += s_a[tid + s];
-                s_b[tid] += s_b[tid + s];
-                s_c[tid] += s_c[tid + s];
-            }
-            __syncthreads();
-        }
+        double r0 = 0.0;
+        double r1 = 0.0;
+        double r2 = 0.0;
+        cmfd_block_reduce_sum3_256(aa, ab, bb, s_a, s_b, s_c, r0, r1, r2);
         if (tid == 0) {
-            sum0 += s_a[0];
-            sum1 += s_b[0];
-            sum2 += s_c[0];
+            sum0 += r0;
+            sum1 += r1;
+            sum2 += r2;
         }
         __syncthreads();
     }
@@ -749,7 +828,8 @@ __device__ __forceinline__ void coarse_dot3_1block(
 
 /*@
   context_everywhere n >= 0 && n_vblocks >= 1 && blockDim.x == 256 && gridDim.x == 1;
-  context \pointer(indptr, n + 1, read) && \pointer(diag, n, read) && \pointer(diag_f, n, read)
+  context \pointer(indptr, n + 1, read) && \pointer(indices, nnz, read)
+       && \pointer(vals, nnz, read) && \pointer(diag, n, read) && \pointer(diag_f, n, read)
        && \pointer(b_vec, n, read) && \pointer(x0_vec, n, read)
        && \pointer(phi_t, n, write) && \pointer(r, n, write) && \pointer(r0, n, write)
        && \pointer(p, n, write) && \pointer(y, n, write) && \pointer(v, n, write)
@@ -760,7 +840,7 @@ __device__ __forceinline__ void coarse_dot3_1block(
 // L1: Single-CTA persistent right-preconditioned Jacobi BiCGSTAB for (M - inv_ks F) x = b.
 // Eliminates ~10 launches and 3 blocking PCIe syncs per iteration while staying bit-exact with
 // `HostCoarseLinAlg` under --fmad=false.
-extern "C" __global__ void coarse_bicgstab_1block_f64(
+extern "C" __global__ __launch_bounds__(256) void coarse_bicgstab_1block_f64(
     int n,
     int n_vblocks,
     double inv_ks,
@@ -783,6 +863,9 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
     double* __restrict__ z,
     double* __restrict__ t,
     int* __restrict__ status_out) {
+    if (blockIdx.x != 0) {
+        return;
+    }
     __shared__ double s_a[256];
     __shared__ double s_b[256];
     __shared__ double s_c[256];
@@ -801,7 +884,7 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
         return;
     }
     if (b_norm == 0.0) {
-        for (int i = tid; i < n; i += 256) {
+        for (int i = tid; i < n; i += CMFD_BLOCK) {
             phi_t[i] = 0.0 * b_vec[i];
         }
         if (tid == 0) {
@@ -814,11 +897,11 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
     double b2 = b_norm * b_norm;
     double breakdown = 1.0e-30 * ((b2 > 1.0e-300) ? b2 : 1.0e-300);
 
-    for (int i = tid; i < n; i += 256) {
+    for (int i = tid; i < n; i += CMFD_BLOCK) {
         phi_t[i] = 1.0 * x0_vec[i];
     }
     __syncthreads();
-    for (int i = tid; i < n; i += 256) {
+    for (int i = tid; i < n; i += CMFD_BLOCK) {
         double acc = 0.0;
         int p_end = indptr[i + 1];
         for (int k = indptr[i]; k < p_end; ++k) {
@@ -827,7 +910,7 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
         v[i] = acc - inv_ks * diag_f[i] * phi_t[i];
     }
     __syncthreads();
-    for (int i = tid; i < n; i += 256) {
+    for (int i = tid; i < n; i += CMFD_BLOCK) {
         r[i] = 1.0 * b_vec[i] + (-1.0) * v[i];
     }
     __syncthreads();
@@ -839,7 +922,7 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
         }
         return;
     }
-    for (int i = tid; i < n; i += 256) {
+    for (int i = tid; i < n; i += CMFD_BLOCK) {
         r0[i] = 1.0 * r[i];
         p[i] = 1.0 * r[i];
     }
@@ -860,12 +943,12 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
             __syncthreads();
             break;
         }
-        for (int i = tid; i < n; i += 256) {
+        for (int i = tid; i < n; i += CMFD_BLOCK) {
             double dd = diag[i] - inv_ks * diag_f[i];
             y[i] = (dd != 0.0 && isfinite(dd)) ? p[i] / dd : p[i];
         }
         __syncthreads();
-        for (int i = tid; i < n; i += 256) {
+        for (int i = tid; i < n; i += CMFD_BLOCK) {
             double acc = 0.0;
             int p_end = indptr[i + 1];
             for (int k = indptr[i]; k < p_end; ++k) {
@@ -885,16 +968,16 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
             break;
         }
         double alpha = rho / rv;
-        for (int i = tid; i < n; i += 256) {
+        for (int i = tid; i < n; i += CMFD_BLOCK) {
             s[i] = 1.0 * r[i] + (-alpha) * v[i];
         }
         __syncthreads();
-        for (int i = tid; i < n; i += 256) {
+        for (int i = tid; i < n; i += CMFD_BLOCK) {
             double dd = diag[i] - inv_ks * diag_f[i];
             z[i] = (dd != 0.0 && isfinite(dd)) ? s[i] / dd : s[i];
         }
         __syncthreads();
-        for (int i = tid; i < n; i += 256) {
+        for (int i = tid; i < n; i += CMFD_BLOCK) {
             double acc = 0.0;
             int p_end = indptr[i + 1];
             for (int k = indptr[i]; k < p_end; ++k) {
@@ -908,7 +991,7 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
         double ts = s_dot[1];
         double ss = s_dot[2];
         if (sqrt(ss) <= abs_tol) {
-            for (int i = tid; i < n; i += 256) {
+            for (int i = tid; i < n; i += CMFD_BLOCK) {
                 phi_t[i] = phi_t[i] + alpha * y[i];
             }
             if (tid == 0) {
@@ -927,7 +1010,7 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
             break;
         }
         double omega = ts / tt;
-        for (int i = tid; i < n; i += 256) {
+        for (int i = tid; i < n; i += CMFD_BLOCK) {
             phi_t[i] = (phi_t[i] + alpha * y[i]) + omega * z[i];
             r[i] = s[i] - omega * t[i];
         }
@@ -961,7 +1044,7 @@ extern "C" __global__ void coarse_bicgstab_1block_f64(
             break;
         }
         double beta = (rho_new / rho) * (alpha / omega);
-        for (int i = tid; i < n; i += 256) {
+        for (int i = tid; i < n; i += CMFD_BLOCK) {
             p[i] = r[i] + beta * (p[i] - omega * v[i]);
         }
         if (tid == 0) {

@@ -5,6 +5,14 @@
 (library
  (name atome_bundle)
  (public_name atome_service_a.bundle)
+ (private_modules
+  collapse_escape
+  collapse_shielding
+  collapse_spectrum
+  collapse_condense
+  collapse_freeze
+  pipeline_config
+  pipeline_ingest)
  (libraries
   atome_error
   atome_log
@@ -14,7 +22,6 @@
   unix
   yojson
   digestif
-  bigarray
   stdlib_upstream_compatible)
  (preprocess
   (pps ppx_log))

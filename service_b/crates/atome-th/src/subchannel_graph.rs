@@ -14,7 +14,7 @@ use crate::materials::BundleGeometry;
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::hexgeom::{bundle_subchannel_counts, hex_patch_count};
 use atome_kernel::subchannel::{
-    validate_pin_subchannel_map_i32, validate_subchannel_csr_i32,
+    validate_pin_subchannel_map_i32, validate_subchannel_csr_symmetric_i32,
 };
 use atome_mesh::hex_ring_coords;
 use std::collections::BTreeMap;
@@ -763,9 +763,9 @@ fn build_adjacency_csr(
                 .map_err(|_| ThError::InvalidInput("CSR nnz overflow".to_owned()))?,
         );
     }
-    if !validate_subchannel_csr_i32(n_sub, &row_ptr, &col_idx) {
+    if !validate_subchannel_csr_symmetric_i32(n_sub, &row_ptr, &col_idx) {
         return Err(ThError::InvalidInput(
-            "constructed subchannel CSR failed C29 validation".to_owned(),
+            "constructed subchannel CSR failed C29 symmetric validation".to_owned(),
         ));
     }
     Ok((row_ptr, col_idx, gap_w, c_dist, swirl))

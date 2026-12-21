@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Milestone 6 Space-Time Neutronics Verification Tests (`ATOME-SPEC-02` Ch. 3 & Ch. 7):
 //! - 3-stage 5th-order Radau IIA PRK temporal convergence (`p_obs >= 4.7`) and SFR stiffness stability;
 //! - 23-group ANSI/ANS-5.1 decay-heat histories (`Fresh`, finite `T_irr`, `Equilibrium`) & shutdown;
@@ -142,29 +144,33 @@ impl CrossSectionProvider for SyntheticTwoGroupProvider {
                 beta_i.push(beta_tot * bw);
             }
             inv_vel.extend_from_slice(&[5.0e-9, 5.0e-8]);
-            sig_s0_cells.push(dense_to_csr(ng, &[s00, 0.0, s01, s11]));
+            sig_s0_cells
+                .push(std::sync::Arc::new(dense_to_csr(ng, &[s00, 0.0, s01, s11])));
         }
 
-        Ok(MacroXsField {
-            n_cells: nc,
-            n_groups: ng,
-            delayed_groups: idel,
-            sig_t,
-            sig_tr,
-            sig_t2,
-            d0,
-            d2,
-            sig_a,
-            nu_sig_f,
-            kappa_prompt_sig_f,
-            kappa_decay_sig_f,
-            chi,
-            chi_p,
-            chi_d,
-            beta_i,
-            inv_vel,
-            sig_s0_cells,
-        })
+        MacroXsField::from_cell_arrays(
+            nc,
+            ng,
+            idel,
+            atome_data::MacroXsArrays {
+                sig_t,
+                sig_tr,
+                sig_t2,
+                d0,
+                d2,
+                sig_a,
+                nu_sig_f,
+                kappa_prompt_sig_f,
+                kappa_decay_sig_f,
+                chi,
+                chi_p,
+                chi_d,
+                beta_i,
+                inv_vel,
+                sig_s0: sig_s0_cells,
+            },
+        )
+        .map_err(NeutronicsError::Data)
     }
 }
 
@@ -500,28 +506,32 @@ impl CrossSectionProvider for MmsTwoGroupProvider {
         let s11 = st[1] - sa[1];
         let mut sig_s0_cells = Vec::with_capacity(nc);
         for _ in 0..nc {
-            sig_s0_cells.push(dense_to_csr(ng, &[s00, 0.0, s01, s11]));
+            sig_s0_cells
+                .push(std::sync::Arc::new(dense_to_csr(ng, &[s00, 0.0, s01, s11])));
         }
-        Ok(MacroXsField {
-            n_cells: nc,
-            n_groups: ng,
-            delayed_groups: 1,
-            sig_t: [st[0], st[1]].repeat(nc),
-            sig_tr: [st[0], st[1]].repeat(nc),
-            sig_t2: [st[0], st[1]].repeat(nc),
-            d0: [1.0 / (3.0 * st[0]), 1.0 / (3.0 * st[1])].repeat(nc),
-            d2: [9.0 / (35.0 * st[0]), 9.0 / (35.0 * st[1])].repeat(nc),
-            sig_a: [sa[0], sa[1]].repeat(nc),
-            nu_sig_f: [0.008, 0.012].repeat(nc),
-            kappa_prompt_sig_f: [1.0e-12, 1.0e-12].repeat(nc),
-            kappa_decay_sig_f: [0.0, 0.0].repeat(nc),
-            chi: [1.0, 0.0].repeat(nc),
-            chi_p: [1.0, 0.0].repeat(nc),
-            chi_d: [1.0, 0.0].repeat(nc),
-            beta_i: vec![0.004; nc],
-            inv_vel: [0.05, 0.10].repeat(nc),
-            sig_s0_cells,
-        })
+        MacroXsField::from_cell_arrays(
+            nc,
+            ng,
+            1,
+            atome_data::MacroXsArrays {
+                sig_t: [st[0], st[1]].repeat(nc),
+                sig_tr: [st[0], st[1]].repeat(nc),
+                sig_t2: [st[0], st[1]].repeat(nc),
+                d0: [1.0 / (3.0 * st[0]), 1.0 / (3.0 * st[1])].repeat(nc),
+                d2: [9.0 / (35.0 * st[0]), 9.0 / (35.0 * st[1])].repeat(nc),
+                sig_a: [sa[0], sa[1]].repeat(nc),
+                nu_sig_f: [0.008, 0.012].repeat(nc),
+                kappa_prompt_sig_f: [1.0e-12, 1.0e-12].repeat(nc),
+                kappa_decay_sig_f: [0.0, 0.0].repeat(nc),
+                chi: [1.0, 0.0].repeat(nc),
+                chi_p: [1.0, 0.0].repeat(nc),
+                chi_d: [1.0, 0.0].repeat(nc),
+                beta_i: vec![0.004; nc],
+                inv_vel: [0.05, 0.10].repeat(nc),
+                sig_s0: sig_s0_cells,
+            },
+        )
+        .map_err(NeutronicsError::Data)
     }
 }
 
@@ -742,4 +752,98 @@ fn direct_bdf2_spacetime_mms_second_order_rz_sp3() {
             "Direct BDF-2 space-time MMS order {p_obs:.3} < 1.90 (errs={errs:?})"
         );
     }
+}
+
+#[test]
+fn transient_inner_picard_returns_non_converged_when_th_oscillates() {
+    use atome_data::{DataError, Kelvin, ThermalHydraulicsModel};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OscillatingTh(AtomicUsize);
+    impl ThermalHydraulicsModel for OscillatingTh {
+        fn solve_steady(
+            &self,
+            _power: &[f64],
+            _bc: &CoreBoundaryInputs,
+        ) -> Result<ThField, DataError> {
+            Err(DataError::InvalidInput("unused".to_string()))
+        }
+        fn step_implicit(
+            &self,
+            prev: &ThField,
+            _power: &[f64],
+            _bc: &CoreBoundaryInputs,
+            _dt: f64,
+        ) -> Result<ThField, DataError> {
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            let mut next = prev.clone();
+            let shift = if n.is_multiple_of(2) { 25.0 } else { -25.0 };
+            for t in &mut next.t_eff {
+                *t = Kelvin::new(t.get() + shift);
+            }
+            Ok(next)
+        }
+    }
+
+    let mut mesh = RzMesh::new(
+        vec![0.0, 20.0, 40.0],
+        vec![0.0, 50.0, 100.0],
+        vec![0; 4],
+        BoundaryCond::DirichletZero,
+    )
+    .expect("rz mesh");
+    let nc = mesh.num_cells();
+    let provider = MmsTwoGroupProvider;
+    let bc = CoreBoundaryInputs {
+        t_in: vec![Kelvin::new(668.15); nc],
+        mdot_core: KgPerS::new(100.0),
+        p_out: Pascal::new(2.0e5),
+        z_cr: vec![0.0],
+    };
+    let th0 = FixedThModel.solve_steady(&[], &bc).expect("fixed th");
+    let xs0 = provider
+        .evaluate_macro_xs(&mesh, &th0, &[], &bc.z_cr)
+        .expect("mms xs");
+    let neut = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        atome_neutronics::EigenConfig::default(),
+    );
+    let op0 = neut.assemble_system(&mesh, &xs0).expect("op0");
+    let fwd = neut
+        .solve_eigenvalue(&op0, &EigenTol::verification())
+        .expect("fwd");
+    let adj = neut
+        .solve_adjoint(&op0, Some(fwd.keff), &EigenTol::verification())
+        .expect("adj");
+    let mut state = TransientState::from_steady(
+        &op0,
+        &mesh,
+        fwd.keff,
+        &fwd.flux,
+        &adj.flux,
+        vec![0.08],
+        DecayHeatMetadata {
+            alpha_h: vec![1.0],
+            lambda_h_s_inv: vec![0.01],
+        },
+        IrradiationHistory::Fresh,
+        th0,
+        vec![],
+        true,
+    )
+    .expect("state");
+
+    let osc_th = OscillatingTh(AtomicUsize::new(0));
+    let mut cfg = TransientConfig::verification();
+    cfg.couple_th = true;
+    cfg.max_th_picard = 2;
+    cfg.th_picard_tol_k = 1.0e-3;
+    let solver = FvmTransientSolver::new(cfg).with_cmfd_precond(false);
+    let res = solver.step_direct_bdf(
+        &neut, &mut mesh, &provider, &osc_th, &bc, &mut state, 0.1, 1,
+    );
+    assert!(
+        matches!(res, Err(atome_neutronics::NeutronicsError::NonConverged(_))),
+        "expected NonConverged on exhausted TH Picard, got {res:?}"
+    );
 }

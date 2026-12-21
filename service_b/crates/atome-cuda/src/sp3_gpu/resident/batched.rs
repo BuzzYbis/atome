@@ -71,11 +71,14 @@ fn slot(v: Option<usize>) -> Result<usize, CudaError> {
     })
 }
 
-/// Extracts a raw device pointer as `i64` for insertion into the kernel pointer tables.
-fn dptr<T>(s: &CudaSlice<T>, stream: &CudaStream) -> Result<i64, CudaError> {
+/// Extracts a raw unsigned 64-bit device pointer for insertion into the kernel pointer tables.
+///
+/// Safety of the pointed-to slices across asynchronous lane-batched launches is guaranteed by
+/// [`GpuBatchedResidentCmfd`]'s `Drop` implementation, which synchronizes `self.stream` before
+/// any lane buffer in `self.lanes` can be deallocated.
+fn dptr<T>(s: &CudaSlice<T>, stream: &CudaStream) -> u64 {
     let (p, _sync) = s.device_ptr(stream);
-    i64::try_from(p)
-        .map_err(|_| CudaError::InvalidInput("device address above 2^63".to_owned()))
+    p
 }
 
 // - structures section                                                               - //
@@ -94,14 +97,23 @@ pub struct GpuBatchedResidentCmfd<'a> {
     tickets: CudaSlice<i32>,
     /// `[lane]` lanes taking part in the current sweep.
     lane_on: CudaSlice<i32>,
-    /// `[VEC_TABLES][lane]` device addresses of every lane's vectors and tables (`T_*` rows).
-    vec_table: CudaSlice<i64>,
+    /// `[VEC_TABLES][lane]` unsigned 64-bit device addresses of every lane's vectors and tables.
+    vec_table: CudaSlice<u64>,
     /// `[lane]` within-group tolerances of the current sweep.
     tols: CudaSlice<f64>,
-    /// `[2][lane]` device addresses of every lane's group matrix and preconditioner.
-    mat_table: CudaSlice<i64>,
+    /// `[2][lane]` unsigned 64-bit device addresses of every lane's group matrix and preconditioner.
+    mat_table: CudaSlice<u64>,
     /// PCG iterations run by the batched sweeps (all lanes), for the logs.
     pub pcg_launches: usize,
+}
+
+impl Drop for GpuBatchedResidentCmfd<'_> {
+    // required functions
+    fn drop(&mut self) {
+        // Ensure all asynchronous lane-batched kernels referencing raw pointers in `vec_table` /
+        // `mat_table` have completed before any lane `CudaSlice` in `self.lanes` is dropped.
+        let _ = self.stream.synchronize();
+    }
 }
 
 impl<'a> GpuBatchedResidentCmfd<'a> {
@@ -193,6 +205,13 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                     .to_owned(),
             ));
         }
+        let first_adj = lanes[0].adjoint;
+        if lanes.iter().any(|l| l.adjoint != first_adj) {
+            return Err(CudaError::InvalidInput(
+                "batched resident CMFD lanes must all be forward or all be adjoint"
+                    .to_owned(),
+            ));
+        }
         let check_slot_len =
             |slot_idx: usize, actual: usize, what: &str| -> Result<(), CudaError> {
                 let need = atome_kernel::batch_layout::batched_vec_slot_min_len(
@@ -210,7 +229,7 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 }
                 Ok(())
             };
-        let mut vec_ptrs = vec![0_i64; VEC_TABLES * n];
+        let mut vec_ptrs = vec![0_u64; VEC_TABLES * n];
         for (l, lane) in lanes.iter().enumerate() {
             let missing =
                 |what: &str| CudaError::InvalidInput(format!("batched lane {what}"));
@@ -229,67 +248,77 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 .dedup
                 .as_ref()
                 .ok_or_else(|| missing("scatter tables"))?;
+            let expected_indptr = dd
+                .n_mats
+                .checked_mul(ng)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| {
+                    CudaError::InvalidInput(
+                        "batched lane scatter indptr extent overflow".to_owned(),
+                    )
+                })?;
             if dd.d_mat_other.len() != dd.d_mat_vals.len()
-                || dd.d_mat_indptr.len() < ng + 1
+                || dd.d_mat_indptr.len() < expected_indptr
             {
                 return Err(CudaError::InvalidInput(format!(
-                    "batched lane {l} scatter table lengths inconsistent"
+                    "batched lane {l} scatter table lengths inconsistent (indptr {} < {expected_indptr})",
+                    dd.d_mat_indptr.len()
                 )));
             }
             let rows = [
-                (T_P, ws.p.len(), "ws.p", dptr(&ws.p, &stream)?),
-                (T_AP, ws.ap.len(), "ws.ap", dptr(&ws.ap, &stream)?),
-                (T_X, ws.x.len(), "ws.x", dptr(&ws.x, &stream)?),
-                (T_R, ws.r.len(), "ws.r", dptr(&ws.r, &stream)?),
-                (T_Z, ws.z.len(), "ws.z", dptr(&ws.z, &stream)?),
-                (T_B, ws.b.len(), "ws.b", dptr(&ws.b, &stream)?),
+                (T_P, ws.p.len(), "ws.p", dptr(&ws.p, &stream)),
+                (T_AP, ws.ap.len(), "ws.ap", dptr(&ws.ap, &stream)),
+                (T_X, ws.x.len(), "ws.x", dptr(&ws.x, &stream)),
+                (T_R, ws.r.len(), "ws.r", dptr(&ws.r, &stream)),
+                (T_Z, ws.z.len(), "ws.z", dptr(&ws.z, &stream)),
+                (T_B, ws.b.len(), "ws.b", dptr(&ws.b, &stream)),
                 (
                     T_RHS,
                     bufs.d_rhs_all.len(),
                     "d_rhs_all",
-                    dptr(&bufs.d_rhs_all, &stream)?,
+                    dptr(&bufs.d_rhs_all, &stream),
                 ),
                 (
                     T_XALL,
                     bufs.d_x_all.len(),
                     "d_x_all",
-                    dptr(&bufs.d_x_all, &stream)?,
+                    dptr(&bufs.d_x_all, &stream),
                 ),
                 (
                     T_PHI0,
                     bufs.d_phi0_cell.len(),
                     "d_phi0_cell",
-                    dptr(&bufs.d_phi0_cell, &stream)?,
+                    dptr(&bufs.d_phi0_cell, &stream),
                 ),
                 (
                     T_VOL,
                     dd.d_cell_volumes.len(),
                     "d_cell_volumes",
-                    dptr(&dd.d_cell_volumes, &stream)?,
+                    dptr(&dd.d_cell_volumes, &stream),
                 ),
                 (
                     T_MATID,
                     dd.d_cell_mat_id.len(),
                     "d_cell_mat_id",
-                    dptr(&dd.d_cell_mat_id, &stream)?,
+                    dptr(&dd.d_cell_mat_id, &stream),
                 ),
                 (
                     T_INDPTR,
                     dd.d_mat_indptr.len(),
                     "d_mat_indptr",
-                    dptr(&dd.d_mat_indptr, &stream)?,
+                    dptr(&dd.d_mat_indptr, &stream),
                 ),
                 (
                     T_OTHER,
                     dd.d_mat_other.len(),
                     "d_mat_other",
-                    dptr(&dd.d_mat_other, &stream)?,
+                    dptr(&dd.d_mat_other, &stream),
                 ),
                 (
                     T_MATVALS,
                     dd.d_mat_vals.len(),
                     "d_mat_vals",
-                    dptr(&dd.d_mat_vals, &stream)?,
+                    dptr(&dd.d_mat_vals, &stream),
                 ),
             ];
             for (t, len, name, ptr) in rows {
@@ -314,7 +343,7 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 .alloc_zeros::<i32>(n)
                 .map_err(|e| dev_err("batched lane mask", e))?,
             mat_table: stream
-                .alloc_zeros::<i64>(2 * n)
+                .alloc_zeros::<u64>(2 * n)
                 .map_err(|e| dev_err("batched matrix table", e))?,
             tols: alloc_f64(n, "batched tolerances")?,
             vec_table,
@@ -348,7 +377,8 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             .iter()
             .zip(mask)
             .any(|(lane, &m)| m && lane.has_upscatter);
-        if !batched_pcg_enabled() || upscatter || self.lanes[0].adjoint {
+        let any_adjoint = self.lanes.iter().any(|lane| lane.adjoint);
+        if !batched_pcg_enabled() || upscatter || any_adjoint {
             for (l, lane) in self.lanes.iter_mut().enumerate() {
                 if mask[l] {
                     dots[l] = lane.sweep_and_dots(work, scales[l], inner[l])?;
@@ -358,13 +388,8 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         }
         let t0 = std::time::Instant::now();
         let (nc, ng) = (self.lanes[0].c.n_cells, self.lanes[0].c.n_groups);
-        let max_iters = mask
-            .iter()
-            .zip(inner)
-            .filter(|(m, _)| **m)
-            .map(|(_, cfg)| cfg.2)
-            .max()
-            .unwrap_or(0);
+        let lane_max_iters: Vec<usize> = inner.iter().map(|cfg| cfg.2).collect();
+        let active_count = mask.iter().filter(|m| **m).count().max(1);
         // Prologue of every masked lane: right-hand side, start and cell fluxes.
         for (l, lane) in self.lanes.iter_mut().enumerate() {
             if !mask[l] {
@@ -407,9 +432,10 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             .memcpy_htod(&tols, &mut self.tols)
             .map_err(|e| dev_err("batched tolerance upload", e))?;
         for g in 0..ng {
-            self.group_lanes(mask, g, max_iters)?;
+            self.group_lanes(mask, &on, g, &lane_max_iters)?;
         }
         // Epilogue: `F x` and the sweep's dot products, lane by lane.
+        let wall_per_lane = elapsed_ns(t0) / u64::try_from(active_count).unwrap_or(1);
         for (l, lane) in self.lanes.iter_mut().enumerate() {
             if !mask[l] {
                 continue;
@@ -432,7 +458,7 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 &mut lane.host_part,
                 lane.stats,
             )?;
-            lane.stats.sweep_ns = lane.stats.sweep_ns.saturating_add(elapsed_ns(t0));
+            lane.stats.sweep_ns = lane.stats.sweep_ns.saturating_add(wall_per_lane);
         }
         Ok(dots)
     }
@@ -444,11 +470,13 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
     fn group_lanes(
         &mut self,
         mask: &[bool],
+        base_on: &[i32],
         g: usize,
-        max_iters: usize,
+        lane_max_iters: &[usize],
     ) -> Result<(), CudaError> {
         let n = self.lanes.len();
-        let mut mat_ptrs = vec![0_i64; 2 * n];
+        let mut mat_ptrs = vec![0_u64; 2 * n];
+        let mut nnz_blocks_lane = 0_usize;
         for (l, lane) in self.lanes.iter_mut().enumerate() {
             if !mask[l] {
                 continue;
@@ -458,7 +486,9 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             })?;
             let mut moved = 0_usize;
             let (nc_lane, nnz_lane) = (cached.n_cells, cached.nnz_blocks);
+            nnz_blocks_lane = nnz_lane;
             let bsr = cached.prepare_group(lane.lib, &lane.stream, g, &mut moved)?;
+            lane.stats.bytes_moved = lane.stats.bytes_moved.saturating_add(moved);
             let need_vals = atome_kernel::batch_layout::batched_mat_slot_min_len(
                 0, nc_lane, nnz_lane,
             )
@@ -478,9 +508,12 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                     "C36 batched lane {l} group {g} BSR slice too short"
                 )));
             }
-            mat_ptrs[slot(table_slot(2, n, 0, l))?] = dptr(bsr.vals, &lane.stream)?;
-            mat_ptrs[slot(table_slot(2, n, 1, l))?] = dptr(bsr.inv_f32, &lane.stream)?;
+            mat_ptrs[slot(table_slot(2, n, 0, l))?] = dptr(bsr.vals, &lane.stream);
+            mat_ptrs[slot(table_slot(2, n, 1, l))?] = dptr(bsr.inv_f32, &lane.stream);
         }
+        self.stream
+            .memcpy_htod(base_on, &mut self.lane_on)
+            .map_err(|e| dev_err("batched lane mask upload", e))?;
         self.stream
             .memcpy_htod(&mat_ptrs, &mut self.mat_table)
             .map_err(|e| dev_err("batched matrix table upload", e))?;
@@ -488,7 +521,16 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         self.stream
             .memset_zeros(&mut self.tickets)
             .map_err(|e| dev_err("batched tickets reset", e))?;
-        self.iterate_lanes(mask, grid_red, max_iters)?;
+        self.iterate_lanes(mask, base_on, grid_red, lane_max_iters)?;
+        // Restore full group mask before `update_lanes` so lanes disabled mid-iteration upon
+        // reaching their individual `max_iters` still write back their solved group flux.
+        self.stream
+            .memcpy_htod(base_on, &mut self.lane_on)
+            .map_err(|e| dev_err("batched lane mask restore", e))?;
+        let nc = self.lanes[0].c.n_cells;
+        let ndof = 2 * nc;
+        let iter_bytes = nnz_blocks_lane * 36 + (nc + 1) * 4 + nc * 16 + ndof * 88;
+        let init_vec_bytes = ndof * 56 + nnz_blocks_lane * 36;
         // A lane that ran no iteration from a start above its tolerance restarts from zero, as
         // the single-lane solve does.
         for (l, lane) in self.lanes.iter_mut().enumerate() {
@@ -497,9 +539,20 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             }
             let (s0, s7) = (slot(lane_slot(n, 8, l, 0))?, slot(lane_slot(n, 8, l, 7))?);
             let s = &self.host_scalars[s0..=s7];
-            // Per-lane scalar layout: `s[0]=rr`, `s[2]=tol_sq`, `s[6]=active_iters`, `s[7]=done_flag`.
-            let active = s[6].clamp(0.0, atome_kernel::cast::usize_to_f64(max_iters));
-            if active < 0.5 && s[0] > s[2] {
+            let max_it_f = atome_kernel::cast::usize_to_f64(lane_max_iters[l]);
+            #[allow(
+                clippy::as_conversions,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "device iteration counter explicitly clamped into 0..=lane_max_iters[l]"
+            )]
+            let active_u = s[6].clamp(0.0, max_it_f).round() as usize;
+            lane.stats.device_bytes = lane
+                .stats
+                .device_bytes
+                .saturating_add(init_vec_bytes)
+                .saturating_add(active_u.saturating_mul(iter_bytes));
+            if active_u == 0 && s[0] > s[2] {
                 let ws = lane.cache.ws.as_mut().ok_or_else(|| {
                     CudaError::InvalidInput("resident CMFD PCG workspace".to_owned())
                 })?;
@@ -532,8 +585,9 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         let stride_i = i32_of(PART_STRIDE, "partial stride")?;
         let g_off = i64::try_from(g * ndof)
             .map_err(|_| CudaError::InvalidInput("group offset".to_owned()))?;
-        let max_g = u32::try_from(PCG_REDUCE_MAX_BLOCKS).unwrap_or(512);
-        let grid_red = crate::kernels::checked_grid_1d(nc, 256)?.clamp(1, max_g);
+        let max_g = u32::try_from(PCG_REDUCE_MAX_BLOCKS).unwrap_or(1024);
+        let grid_red = atome_kernel::launch::reduce_launch_grid(nc, max_g)
+            .ok_or_else(|| CudaError::InvalidInput("empty reduction cap".to_owned()))?;
         let grid_red_i = i32::try_from(grid_red)
             .map_err(|_| CudaError::InvalidInput("reduction grid".to_owned()))?;
         let (grid_dof, grid_cells) = (
@@ -560,8 +614,8 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         )?
         .int(&ndof_i)
         .long(&g_off)
-        .src_i64_view(&vt_xall, n)
-        .src_i64_view(&vt_x, n)
+        .src_u64_view(&vt_xall, n)
+        .src_u64_view(&vt_x, n)
         .src_i32(&self.lane_on, n)
         .launch_2d(grid_dof, lanes_u32, 256)?;
 
@@ -573,14 +627,14 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         .int(&nc_i)
         .int(&ng_i)
         .int(&g_i)
-        .src_i64_view(&vt_rhs, n)
-        .src_i64_view(&vt_vol, n)
-        .src_i64_view(&vt_matid, n)
-        .src_i64_view(&vt_indptr, n)
-        .src_i64_view(&vt_other, n)
-        .src_i64_view(&vt_matvals, n)
-        .src_i64_view(&vt_phi0, n)
-        .src_i64_view(&vt_b, n)
+        .src_u64_view(&vt_rhs, n)
+        .src_u64_view(&vt_vol, n)
+        .src_u64_view(&vt_matid, n)
+        .src_u64_view(&vt_indptr, n)
+        .src_u64_view(&vt_other, n)
+        .src_u64_view(&vt_matvals, n)
+        .src_u64_view(&vt_phi0, n)
+        .src_u64_view(&vt_b, n)
         .src_i32(&self.lane_on, n)
         .launch_2d(grid_cells, lanes_u32, 256)?;
 
@@ -593,13 +647,13 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         .int(&stride_i)
         .src_i32(rp, nc + 1)
         .src_i32(ci, nnz)
-        .src_i64_view(&t_vals, n)
-        .src_i64_view(&t_inv, n)
-        .src_i64_view(&vt_b, n)
-        .src_i64_view(&vt_x, n)
-        .src_i64_view(&vt_r, n)
-        .src_i64_view(&vt_z, n)
-        .src_i64_view(&vt_p, n)
+        .src_u64_view(&t_vals, n)
+        .src_u64_view(&t_inv, n)
+        .src_u64_view(&vt_b, n)
+        .src_u64_view(&vt_x, n)
+        .src_u64_view(&vt_r, n)
+        .src_u64_view(&vt_z, n)
+        .src_u64_view(&vt_p, n)
         .src_i32(&self.lane_on, n)
         .dst_f64(&mut self.partials, PART_STRIDE * n)
         .launch_2d(grid_red, lanes_u32, 256)?;
@@ -640,20 +694,57 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         .int(&nc_i)
         .int(&ng_i)
         .int(&g_i)
-        .src_i64_view(&vt_x, n)
-        .src_i64_view(&vt_phi0, n)
-        .src_i64_view(&vt_xall, n)
+        .src_u64_view(&vt_x, n)
+        .src_u64_view(&vt_phi0, n)
+        .src_u64_view(&vt_xall, n)
         .src_i32(&self.lane_on, n)
         .launch_2d(crate::kernels::checked_grid_1d(nc, 256)?, lanes_u32, 256)
     }
 
-    /// PCG batches of every masked lane until all converge or `max_iters`: the warm schedule of
-    /// the single-lane solve (3 iterations, doubling up to 16), one blocking read per batch.
+    /// Checks per-lane PCG status scalars after a batch and disables converged lanes.
+    /// Returns `Ok(true)` once every masked lane has finished.
+    fn check_batch_statuses(
+        stream: &Arc<CudaStream>,
+        scalars: &CudaSlice<f64>,
+        host_scalars: &mut [f64],
+        mask: &[bool],
+        cur_on: &mut [i32],
+        mask_dirty: &mut bool,
+    ) -> Result<bool, CudaError> {
+        let n = mask.len();
+        stream
+            .memcpy_dtoh(scalars, host_scalars)
+            .map_err(|e| dev_err("batched scalars read", e))?;
+        let mut all_done = true;
+        for (l, &m) in mask.iter().enumerate() {
+            if !m || cur_on[l] == 0 {
+                continue;
+            }
+            let status = host_scalars[slot(lane_slot(n, 8, l, 7))?];
+            if status < 0.0 || !status.is_finite() {
+                return Err(CudaError::NonConverged(format!(
+                    "batched GPU PCG breakdown on lane {l} (status={status})"
+                )));
+            }
+            if status > 0.0 {
+                cur_on[l] = 0;
+                *mask_dirty = true;
+            } else {
+                all_done = false;
+            }
+        }
+        Ok(all_done)
+    }
+
+    /// PCG batches of every masked lane until all converge or reach their individual
+    /// `lane_max_iters[l]`: the warm schedule of the single-lane solve (3 iterations, doubling
+    /// up to 16), capped at the earliest active lane's remaining budget, one blocking read per batch.
     fn iterate_lanes(
         &mut self,
         mask: &[bool],
+        base_on: &[i32],
         grid_red: u32,
-        max_iters: usize,
+        lane_max_iters: &[usize],
     ) -> Result<(), CudaError> {
         let n = self.lanes.len();
         let lanes_u32 =
@@ -675,10 +766,33 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         let (t_p, t_ap, t_x, t_r, t_z) = (vt(T_P), vt(T_AP), vt(T_X), vt(T_R), vt(T_Z));
         let (t_vals, t_inv) =
             (self.mat_table.slice(0..n), self.mat_table.slice(n..2 * n));
+        let mut cur_on = base_on.to_vec();
+        let mut mask_dirty = false;
         let mut batch_start = 0_usize;
         let mut step_len = 3_usize;
-        while batch_start < max_iters {
-            let batch_len = (max_iters - batch_start).min(step_len);
+        loop {
+            let mut min_rem = usize::MAX;
+            for l in 0..n {
+                if cur_on[l] != 0 {
+                    let rem = lane_max_iters[l].saturating_sub(batch_start);
+                    if rem == 0 {
+                        cur_on[l] = 0;
+                        mask_dirty = true;
+                    } else {
+                        min_rem = min_rem.min(rem);
+                    }
+                }
+            }
+            if min_rem == usize::MAX {
+                break;
+            }
+            if mask_dirty {
+                self.stream
+                    .memcpy_htod(&cur_on, &mut self.lane_on)
+                    .map_err(|e| dev_err("batched lane cap update", e))?;
+                mask_dirty = false;
+            }
+            let batch_len = min_rem.min(step_len);
             for _ in 0..batch_len {
                 crate::launch::CheckedLaunch::new(
                     &self.stream,
@@ -689,9 +803,9 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 .int(&stride_i)
                 .src_i32(rp, nc + 1)
                 .src_i32(ci, nnz)
-                .src_i64_view(&t_vals, n)
-                .src_i64_view(&t_p, n)
-                .src_i64_view(&t_ap, n)
+                .src_u64_view(&t_vals, n)
+                .src_u64_view(&t_p, n)
+                .src_u64_view(&t_ap, n)
                 .src_i32(&self.lane_on, n)
                 .dst_f64(&mut self.scalars, 8 * n)
                 .dst_f64(&mut self.partials, PART_STRIDE * n)
@@ -705,12 +819,12 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 )?
                 .int(&nc_i)
                 .int(&stride_i)
-                .src_i64_view(&t_inv, n)
-                .src_i64_view(&t_p, n)
-                .src_i64_view(&t_ap, n)
-                .src_i64_view(&t_x, n)
-                .src_i64_view(&t_r, n)
-                .src_i64_view(&t_z, n)
+                .src_u64_view(&t_inv, n)
+                .src_u64_view(&t_p, n)
+                .src_u64_view(&t_ap, n)
+                .src_u64_view(&t_x, n)
+                .src_u64_view(&t_r, n)
+                .src_u64_view(&t_z, n)
                 .src_i32(&self.lane_on, n)
                 .dst_f64(&mut self.scalars, 8 * n)
                 .dst_f64(&mut self.partials, PART_STRIDE * n)
@@ -723,36 +837,88 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                     "sp3_pcg_update_p_lanes_f64",
                 )?
                 .int(&ndof_i)
-                .src_i64_view(&t_z, n)
-                .src_i64_view(&t_p, n)
+                .src_u64_view(&t_z, n)
+                .src_u64_view(&t_p, n)
                 .src_i32(&self.lane_on, n)
                 .src_f64(&self.scalars, 8 * n)
                 .launch_2d(grid_vec, lanes_u32, 256)?;
                 self.pcg_launches += 1;
             }
-            self.stream
-                .memcpy_dtoh(&self.scalars, &mut self.host_scalars)
-                .map_err(|e| dev_err("batched scalars read", e))?;
-            let mut all_done = true;
-            for (l, &m) in mask.iter().enumerate() {
-                if !m {
-                    continue;
-                }
-                let status = self.host_scalars[slot(lane_slot(n, 8, l, 7))?];
-                if status < 0.0 || !status.is_finite() {
-                    return Err(CudaError::NonConverged(format!(
-                        "batched GPU PCG breakdown on lane {l} (status={status})"
-                    )));
-                }
-                if status == 0.0 {
-                    all_done = false;
-                }
-            }
-            if all_done {
+            if Self::check_batch_statuses(
+                &self.stream,
+                &self.scalars,
+                &mut self.host_scalars,
+                mask,
+                &mut cur_on,
+                &mut mask_dirty,
+            )? {
                 break;
             }
             batch_start += batch_len;
             step_len = (step_len * 2).min(WARM_PCG_BATCH_CAP);
+        }
+        Ok(())
+    }
+
+    /// Applies `f` to every masked lane in lane order.
+    fn for_masked_lanes(
+        &mut self,
+        mask: &[bool],
+        mut f: impl FnMut(
+            usize,
+            &mut GpuResidentCmfd<'_>,
+        ) -> Result<(), atome_neutronics::NeutronicsError>,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
+        for (l, lane) in self.lanes.iter_mut().enumerate() {
+            if mask[l] {
+                f(l, lane)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps `f` over every masked lane, filling unmasked slots with `default`.
+    fn map_masked_lanes<T: Copy>(
+        &mut self,
+        mask: &[bool],
+        default: T,
+        mut f: impl FnMut(
+            usize,
+            &mut GpuResidentCmfd<'_>,
+        ) -> Result<T, atome_neutronics::NeutronicsError>,
+    ) -> Result<Vec<T>, atome_neutronics::NeutronicsError> {
+        let mut out = vec![default; self.lanes.len()];
+        for (l, lane) in self.lanes.iter_mut().enumerate() {
+            if mask[l] {
+                out[l] = f(l, lane)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Validates Rayleigh quotients and fission-source norms across masked lanes after a batched
+    /// sweep and commits the normalized flux into each lane's active or work slot.
+    fn finalize_lane_sweeps(
+        &mut self,
+        mask: &[bool],
+        to_work: bool,
+        dots: &[[f64; 3]],
+        update_k: impl Fn(usize, f64, f64) -> Result<(), atome_neutronics::NeutronicsError>,
+        check_norm: bool,
+    ) -> Result<(), atome_neutronics::NeutronicsError> {
+        for (l, lane) in self.lanes.iter_mut().enumerate() {
+            if !mask[l] {
+                continue;
+            }
+            let [qq, qq_t, bb] = dots[l];
+            update_k(l, qq, qq_t)?;
+            let qn = bb.sqrt();
+            if check_norm && (qn <= 1.0e-30 || !qn.is_finite()) {
+                return Err(atome_neutronics::NeutronicsError::NonConverged(
+                    "fission source norm collapsed during CMFD fine sweep".to_owned(),
+                ));
+            }
+            lane.take_sweep(to_work, 1.0 / qn)?;
         }
         Ok(())
     }
@@ -776,10 +942,7 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
         &mut self,
         mask: &[bool],
     ) -> Result<(), atome_neutronics::NeutronicsError> {
-        for (lane, _) in self.lanes.iter_mut().zip(mask).filter(|(_, m)| **m) {
-            lane.init_flat()?;
-        }
-        Ok(())
+        self.for_masked_lanes(mask, |_, lane| lane.init_flat())
     }
 
     fn init_sweep(
@@ -790,30 +953,26 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
     ) -> Result<Vec<f64>, atome_neutronics::NeutronicsError> {
         let ones = vec![1.0_f64; self.lanes.len()];
         let dots = self.sweep_lanes(mask, false, &ones, inner)?;
-        let mut k = vec![0.0_f64; self.lanes.len()];
-        for (l, lane) in self.lanes.iter_mut().enumerate() {
-            if !mask[l] {
-                continue;
-            }
-            let [qq, qq_t, bb] = dots[l];
-            if rayleigh {
-                if qq_t <= 0.0 || !qq_t.is_finite() {
-                    return Err(atome_neutronics::NeutronicsError::NonConverged(
-                        "initial fine sweep produced non-positive Rayleigh quotient"
-                            .to_owned(),
-                    ));
+        let k = std::cell::RefCell::new(vec![0.0_f64; self.lanes.len()]);
+        self.finalize_lane_sweeps(
+            mask,
+            false,
+            &dots,
+            |l, qq, qq_t| {
+                if rayleigh {
+                    if qq_t <= 0.0 || !qq_t.is_finite() {
+                        return Err(atome_neutronics::NeutronicsError::NonConverged(
+                            "initial fine sweep produced non-positive Rayleigh quotient"
+                                .to_owned(),
+                        ));
+                    }
+                    k.borrow_mut()[l] = qq_t / qq;
                 }
-                k[l] = qq_t / qq;
-            }
-            let qn = bb.sqrt();
-            if !rayleigh && (qn <= 1.0e-30 || !qn.is_finite()) {
-                return Err(atome_neutronics::NeutronicsError::NonConverged(
-                    "fission source vanished during a CMFD start sweep".to_owned(),
-                ));
-            }
-            lane.take_sweep(false, 1.0 / qn)?;
-        }
-        Ok(k)
+                Ok(())
+            },
+            !rayleigh,
+        )?;
+        Ok(k.into_inner())
     }
 
     fn restrict(
@@ -822,12 +981,7 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
         hosts: &[HostRestrict<'_>],
         outs: &mut [CoarseRestriction],
     ) -> Result<(), atome_neutronics::NeutronicsError> {
-        for (l, lane) in self.lanes.iter_mut().enumerate() {
-            if mask[l] {
-                lane.restrict(&hosts[l], &mut outs[l])?;
-            }
-        }
-        Ok(())
+        self.for_masked_lanes(mask, |l, lane| lane.restrict(&hosts[l], &mut outs[l]))
     }
 
     fn prolong_work(
@@ -835,13 +989,7 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
         mask: &[bool],
         ratios: &[Option<&[f64]>],
     ) -> Result<Vec<bool>, atome_neutronics::NeutronicsError> {
-        let mut out = vec![false; self.lanes.len()];
-        for (l, lane) in self.lanes.iter_mut().enumerate() {
-            if mask[l] {
-                out[l] = lane.prolong_work(ratios[l])?;
-            }
-        }
-        Ok(out)
+        self.map_masked_lanes(mask, false, |l, lane| lane.prolong_work(ratios[l]))
     }
 
     fn sweep_work(
@@ -852,39 +1000,30 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
     ) -> Result<(), atome_neutronics::NeutronicsError> {
         let scales: Vec<f64> = k.iter().map(|kl| 1.0 / kl).collect();
         let dots = self.sweep_lanes(mask, true, &scales, inner)?;
-        for (l, lane) in self.lanes.iter_mut().enumerate() {
-            if !mask[l] {
-                continue;
-            }
-            let [qq, qq_t, bb] = dots[l];
-            if qq_t <= 0.0 || !qq_t.is_finite() {
-                return Err(atome_neutronics::NeutronicsError::NonConverged(
-                    "fine-group sweep produced non-positive Rayleigh quotient".to_owned(),
-                ));
-            }
-            k[l] *= qq_t / qq;
-            let qn = bb.sqrt();
-            if qn <= 1.0e-30 || !qn.is_finite() {
-                return Err(atome_neutronics::NeutronicsError::NonConverged(
-                    "fission source norm collapsed during CMFD fine sweep".to_owned(),
-                ));
-            }
-            lane.take_sweep(true, 1.0 / qn)?;
-        }
-        Ok(())
+        let k_cell = std::cell::RefCell::new(k);
+        self.finalize_lane_sweeps(
+            mask,
+            true,
+            &dots,
+            |l, qq, qq_t| {
+                if qq_t <= 0.0 || !qq_t.is_finite() {
+                    return Err(atome_neutronics::NeutronicsError::NonConverged(
+                        "fine-group sweep produced non-positive Rayleigh quotient"
+                            .to_owned(),
+                    ));
+                }
+                k_cell.borrow_mut()[l] *= qq_t / qq;
+                Ok(())
+            },
+            true,
+        )
     }
 
     fn deltas(
         &mut self,
         mask: &[bool],
     ) -> Result<Vec<(f64, f64)>, atome_neutronics::NeutronicsError> {
-        let mut out = vec![(0.0, 0.0); self.lanes.len()];
-        for (l, lane) in self.lanes.iter_mut().enumerate() {
-            if mask[l] {
-                out[l] = lane.deltas()?;
-            }
-        }
-        Ok(out)
+        self.map_masked_lanes(mask, (0.0, 0.0), |_, lane| lane.deltas())
     }
 
     fn commit(&mut self, mask: &[bool]) {
@@ -897,10 +1036,7 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
         &mut self,
         mask: &[bool],
     ) -> Result<(), atome_neutronics::NeutronicsError> {
-        for (lane, _) in self.lanes.iter_mut().zip(mask).filter(|(_, m)| **m) {
-            lane.save_best()?;
-        }
-        Ok(())
+        self.for_masked_lanes(mask, |_, lane| lane.save_best())
     }
 
     fn residual(
@@ -908,13 +1044,7 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
         mask: &[bool],
         k: &[f64],
     ) -> Result<Vec<f64>, atome_neutronics::NeutronicsError> {
-        let mut out = vec![f64::INFINITY; self.lanes.len()];
-        for (l, lane) in self.lanes.iter_mut().enumerate() {
-            if mask[l] {
-                out[l] = lane.residual(k[l])?;
-            }
-        }
-        Ok(out)
+        self.map_masked_lanes(mask, f64::INFINITY, |l, lane| lane.residual(k[l]))
     }
 
     fn download(
@@ -927,87 +1057,44 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
     }
 }
 
+/// Forwards every shared method of [`StreamingBatchedBackend`] directly to
+/// [`BatchedResidentBackend`], leaving only `restrict_streaming` custom.
+macro_rules! forward_batched_resident {
+    ($(fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
+        $(
+            fn $name(&mut self $(, $arg: $ty)*) -> $ret {
+                BatchedResidentBackend::$name(self $(, $arg)*)
+            }
+        )*
+    };
+}
+
 impl StreamingBatchedBackend for GpuBatchedResidentCmfd<'_> {
     // required functions
     fn lanes(&self) -> usize {
         BatchedResidentBackend::lanes(self)
     }
-    fn init_warm(
-        &mut self,
-        lane: usize,
-        phi: &[f64],
-    ) -> Result<bool, atome_neutronics::NeutronicsError> {
-        BatchedResidentBackend::init_warm(self, lane, phi)
-    }
-    fn init_flat(
-        &mut self,
-        mask: &[bool],
-    ) -> Result<(), atome_neutronics::NeutronicsError> {
-        BatchedResidentBackend::init_flat(self, mask)
-    }
-    fn init_sweep(
-        &mut self,
-        mask: &[bool],
-        inner: &[InnerCfg],
-        rayleigh: bool,
-    ) -> Result<Vec<f64>, atome_neutronics::NeutronicsError> {
-        BatchedResidentBackend::init_sweep(self, mask, inner, rayleigh)
-    }
+
     fn restrict_streaming(
         &mut self,
         mask: &[bool],
         outs: &mut [CoarseRestriction],
     ) -> Result<(), atome_neutronics::NeutronicsError> {
-        for (l, lane) in self.lanes.iter_mut().enumerate() {
-            if mask[l] {
-                lane.restrict_device(&mut outs[l])?;
-            }
-        }
-        Ok(())
+        self.for_masked_lanes(mask, |l, lane| {
+            lane.restrict_device(&mut outs[l]).map_err(Into::into)
+        })
     }
-    fn prolong_work(
-        &mut self,
-        mask: &[bool],
-        ratios: &[Option<&[f64]>],
-    ) -> Result<Vec<bool>, atome_neutronics::NeutronicsError> {
-        BatchedResidentBackend::prolong_work(self, mask, ratios)
-    }
-    fn sweep_work(
-        &mut self,
-        mask: &[bool],
-        k: &mut [f64],
-        inner: &[InnerCfg],
-    ) -> Result<(), atome_neutronics::NeutronicsError> {
-        BatchedResidentBackend::sweep_work(self, mask, k, inner)
-    }
-    fn deltas(
-        &mut self,
-        mask: &[bool],
-    ) -> Result<Vec<(f64, f64)>, atome_neutronics::NeutronicsError> {
-        BatchedResidentBackend::deltas(self, mask)
-    }
-    fn commit(&mut self, mask: &[bool]) {
-        BatchedResidentBackend::commit(self, mask);
-    }
-    fn save_best(
-        &mut self,
-        mask: &[bool],
-    ) -> Result<(), atome_neutronics::NeutronicsError> {
-        BatchedResidentBackend::save_best(self, mask)
-    }
-    fn residual(
-        &mut self,
-        mask: &[bool],
-        k: &[f64],
-    ) -> Result<Vec<f64>, atome_neutronics::NeutronicsError> {
-        BatchedResidentBackend::residual(self, mask, k)
-    }
-    fn download(
-        &mut self,
-        lane: usize,
-        best: bool,
-        out: &mut [f64],
-    ) -> Result<(), atome_neutronics::NeutronicsError> {
-        BatchedResidentBackend::download(self, lane, best, out)
+
+    forward_batched_resident! {
+        fn init_warm(&mut self, lane: usize, phi: &[f64]) -> Result<bool, atome_neutronics::NeutronicsError>;
+        fn init_flat(&mut self, mask: &[bool]) -> Result<(), atome_neutronics::NeutronicsError>;
+        fn init_sweep(&mut self, mask: &[bool], inner: &[InnerCfg], rayleigh: bool) -> Result<Vec<f64>, atome_neutronics::NeutronicsError>;
+        fn prolong_work(&mut self, mask: &[bool], ratios: &[Option<&[f64]>]) -> Result<Vec<bool>, atome_neutronics::NeutronicsError>;
+        fn sweep_work(&mut self, mask: &[bool], k: &mut [f64], inner: &[InnerCfg]) -> Result<(), atome_neutronics::NeutronicsError>;
+        fn deltas(&mut self, mask: &[bool]) -> Result<Vec<(f64, f64)>, atome_neutronics::NeutronicsError>;
+        fn commit(&mut self, mask: &[bool]) -> ();
+        fn save_best(&mut self, mask: &[bool]) -> Result<(), atome_neutronics::NeutronicsError>;
+        fn residual(&mut self, mask: &[bool], k: &[f64]) -> Result<Vec<f64>, atome_neutronics::NeutronicsError>;
+        fn download(&mut self, lane: usize, best: bool, out: &mut [f64]) -> Result<(), atome_neutronics::NeutronicsError>;
     }
 }

@@ -1,0 +1,13 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_cram_half_order": { "prover": "alt-ergo", "time": 0.014 },
+      "vc_cram_pole_count_matches_order": {
+        "prover": "alt-ergo",
+        "time": 0.015
+      },
+      "vc_elim_Some": { "prover": "alt-ergo", "time": 0.012 }
+    }
+  }
+}

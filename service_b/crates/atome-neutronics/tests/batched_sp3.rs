@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! M8c Phase 2: the lockstep batched resident `odCMFD` driver against independent single-lane
 //! resident solves (the parity gate of the batched engine, on the CPU reference backend).
 #![allow(
@@ -46,26 +48,7 @@ fn dense_to_csr(ng: usize, dense: &[f64]) -> CsrMatrixF64 {
 /// blanket absorption by `blanket_sa`.
 fn xs_2g(regions: &[usize], fuel_nsf: f64, blanket_sa: f64) -> MacroXsField {
     let nc = regions.len();
-    let mut f = MacroXsField {
-        n_cells: nc,
-        n_groups: 2,
-        delayed_groups: 1,
-        sig_t: vec![],
-        sig_tr: vec![],
-        sig_t2: vec![],
-        d0: vec![],
-        d2: vec![],
-        sig_a: vec![],
-        nu_sig_f: vec![],
-        kappa_prompt_sig_f: vec![],
-        kappa_decay_sig_f: vec![],
-        chi: vec![],
-        chi_p: vec![],
-        chi_d: vec![],
-        beta_i: vec![],
-        inv_vel: vec![],
-        sig_s0_cells: vec![],
-    };
+    let mut a = atome_data::MacroXsArrays::with_capacity(nc, 2, 1);
     for &reg in regions {
         let (st0, sa0, nsf, s0) = if reg == 0 {
             (
@@ -85,23 +68,23 @@ fn xs_2g(regions: &[usize], fuel_nsf: f64, blanket_sa: f64) -> MacroXsField {
         let scale = if reg == 0 { 1.0 } else { blanket_sa };
         let sa = [sa0[0] * scale, sa0[1] * scale];
         let st = [st0[0] + sa[0] - sa0[0], st0[1] + sa[1] - sa0[1]];
-        f.sig_t.extend_from_slice(&st);
-        f.sig_tr.extend_from_slice(&st);
-        f.sig_t2.extend_from_slice(&st);
-        f.d0.extend_from_slice(&[1.0 / (3.0 * st[0]), 1.0 / (3.0 * st[1])]);
-        f.d2.extend_from_slice(&[9.0 / (35.0 * st[0]), 9.0 / (35.0 * st[1])]);
-        f.sig_a.extend_from_slice(&sa);
-        f.nu_sig_f.extend_from_slice(&nsf);
-        f.chi.extend_from_slice(&[0.92, 0.08]);
-        f.chi_p.extend_from_slice(&[0.92, 0.08]);
-        f.chi_d.extend_from_slice(&[0.80, 0.20]);
-        f.sig_s0_cells.push(dense_to_csr(2, &s0));
-        f.kappa_prompt_sig_f.extend_from_slice(&[1.0e-12, 1.0e-12]);
-        f.kappa_decay_sig_f.extend_from_slice(&[1.0e-13, 1.0e-13]);
-        f.beta_i.push(0.0037);
-        f.inv_vel.extend_from_slice(&[5.0e-9, 5.0e-8]);
+        a.sig_t.extend_from_slice(&st);
+        a.sig_tr.extend_from_slice(&st);
+        a.sig_t2.extend_from_slice(&st);
+        a.d0.extend_from_slice(&[1.0 / (3.0 * st[0]), 1.0 / (3.0 * st[1])]);
+        a.d2.extend_from_slice(&[9.0 / (35.0 * st[0]), 9.0 / (35.0 * st[1])]);
+        a.sig_a.extend_from_slice(&sa);
+        a.nu_sig_f.extend_from_slice(&nsf);
+        a.chi.extend_from_slice(&[0.92, 0.08]);
+        a.chi_p.extend_from_slice(&[0.92, 0.08]);
+        a.chi_d.extend_from_slice(&[0.80, 0.20]);
+        a.sig_s0.push(std::sync::Arc::new(dense_to_csr(2, &s0)));
+        a.kappa_prompt_sig_f.extend_from_slice(&[1.0e-12, 1.0e-12]);
+        a.kappa_decay_sig_f.extend_from_slice(&[1.0e-13, 1.0e-13]);
+        a.beta_i.push(0.0037);
+        a.inv_vel.extend_from_slice(&[5.0e-9, 5.0e-8]);
     }
-    f
+    MacroXsField::from_cell_arrays(nc, 2, 1, a).unwrap()
 }
 
 fn rz_mesh(nr: usize, nz: usize) -> (RzMesh, Vec<usize>) {
@@ -119,13 +102,8 @@ fn rz_mesh(nr: usize, nz: usize) -> (RzMesh, Vec<usize>) {
             regions.push(usize::from(!(r < 60.0 && (12.5..87.5).contains(&z))));
         }
     }
-    let mesh = RzMesh::new(
-        r_edges,
-        z_edges,
-        regions.clone(),
-        BoundaryCond::Albedo(vec![0.0; 2]),
-    )
-    .unwrap();
+    let mesh =
+        RzMesh::new(r_edges, z_edges, regions.clone(), BoundaryCond::Vacuum).unwrap();
     (mesh, regions)
 }
 

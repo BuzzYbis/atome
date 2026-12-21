@@ -1,6 +1,7 @@
 (* SPDX-License-Identifier: MIT *)
 
 open Atome_bundle
+module F = Stdlib_upstream_compatible.Float_u
 
 (* - internal helpers section - *)
 
@@ -177,295 +178,452 @@ let test_mutual_shielding_reduction_and_jensen () =
     (eff_mix.(1).ff < f_pu_fn s0_pu_bond)
 ;;
 
-(* - real v23 1968G diagnostic & Option 1 jsigz mixture-drift measurement - *)
+(* - edge cases, parity, and QCheck properties section - *)
 
-let test_v23_pt_fit_and_jsigz_drift () =
-  let candidates =
-    [ "../export/v23/spx_jeff33_ecco1968_v23"
-    ; "../../../../export/v23/spx_jeff33_ecco1968_v23"
-    ; "export/v23/spx_jeff33_ecco1968_v23"
-    ]
+let expect_invalid_arg msg f =
+  match f () with
+  | _ -> Alcotest.failf "%s: expected Invalid_argument" msg
+  | exception Invalid_argument _ -> ()
+;;
+
+let test_pchip_edge_cases_and_bracket () =
+  (* n = 0 *)
+  Alcotest.(check int)
+    "n=0 slopes"
+    0
+    (Array.length (Subgroup.pchip_slopes ~xs:[||] ~ys:[||]));
+  check_close
+    "n=0 eval returns neutral 1.0"
+    1e-15
+    (Subgroup.eval_pchip ~xs:[||] ~ys:[||] ~slopes:[||] 1.0)
+    1.0;
+  (* n = 1 *)
+  let sl1 = Subgroup.pchip_slopes ~xs:[| 2.0 |] ~ys:[| 0.42 |] in
+  Alcotest.(check int) "n=1 slopes len" 1 (Array.length sl1);
+  check_close
+    "n=1 eval constant"
+    1e-15
+    (Subgroup.eval_pchip ~xs:[| 2.0 |] ~ys:[| 0.42 |] ~slopes:sl1 99.0)
+    0.42;
+  (* n = 2 *)
+  let xs2 = [| 1.0; 5.0 |]
+  and ys2 = [| 0.2; 0.8 |] in
+  let sl2 = Subgroup.pchip_slopes ~xs:xs2 ~ys:ys2 in
+  check_close
+    "n=2 midpoint"
+    1e-14
+    (Subgroup.eval_pchip ~xs:xs2 ~ys:ys2 ~slopes:sl2 3.0)
+    0.5;
+  check_close
+    "n=2 clamp lo"
+    1e-15
+    (Subgroup.eval_pchip ~xs:xs2 ~ys:ys2 ~slopes:sl2 (-1.0))
+    0.2;
+  check_close
+    "n=2 clamp hi"
+    1e-15
+    (Subgroup.eval_pchip ~xs:xs2 ~ys:ys2 ~slopes:sl2 10.0)
+    0.8;
+  (* pchip_slopes_into length and h<=0 guards *)
+  expect_invalid_arg "pchip_slopes_into length mismatch" (fun () ->
+    Subgroup.pchip_slopes_into ~xs:[| 0.0; 1.0 |] ~ys:[| 0.0 |] ~slopes:[| 0.0; 0.0 |]);
+  expect_invalid_arg "pchip_slopes_into slopes mismatch" (fun () ->
+    Subgroup.pchip_slopes_into ~xs:[| 0.0; 1.0 |] ~ys:[| 0.0; 1.0 |] ~slopes:[| 0.0 |]);
+  expect_invalid_arg "pchip_slopes_into duplicate knot" (fun () ->
+    Subgroup.pchip_slopes_into
+      ~xs:[| 1.0; 1.0; 2.0 |]
+      ~ys:[| 0.1; 0.2; 0.3 |]
+      ~slopes:[| 0.0; 0.0; 0.0 |]);
+  expect_invalid_arg "pchip_slopes_into descending knot" (fun () ->
+    Subgroup.pchip_slopes_into
+      ~xs:[| 2.0; 1.0 |]
+      ~ys:[| 0.1; 0.2 |]
+      ~slopes:[| 0.0; 0.0 |]);
+  (* pchip_bracket bounds *)
+  let xs = [| 0.0; 1.0; 3.0; 10.0 |] in
+  let check_bracket msg exp_lo exp_hi x =
+    let #(lo, hi, _, _, _, _) = Subgroup.pchip_bracket ~xs x in
+    Alcotest.(check int) (msg ^ " lo") exp_lo lo;
+    Alcotest.(check int) (msg ^ " hi") exp_hi hi
   in
-  let bundle_dir_opt =
-    List.find_opt
-      (fun d -> Sys.file_exists (Filename.concat d "manifest.json"))
-      candidates
+  check_bracket "bracket lo clamp" 0 0 (-#5.0);
+  check_bracket "bracket interior 0" 0 1 #0.5;
+  check_bracket "bracket interior 1" 1 2 #2.0;
+  check_bracket "bracket interior 2" 2 3 #9.5;
+  check_bracket "bracket hi clamp" 3 3 #99.0;
+  (* eval_table_ft matches synthetic_ft_of_bands *)
+  let bands : Subgroup.band array =
+    [| { prob = 0.7; sig_t = 10.0 }; { prob = 0.3; sig_t = 250.0 } |]
   in
-  match bundle_dir_opt with
-  | None -> Printf.printf "[test_subgroup] skipping v23 diagnostic (bundle not found)\n"
-  | Some bundle_dir ->
-    (match Reader.read_bundle bundle_dir with
-     | Error err ->
-       Alcotest.failf "failed reading v23 bundle: %s" (Atome_error.Reader.to_string err)
-     | Ok b ->
-       let rx =
-         match Collapse.resolve_rx_indices ~fn_name:"test_subgroup" b with
-         | Ok r -> r
-         | Error e -> Alcotest.fail (Atome_error.Collapse.to_string e)
-       in
-       let grid = Collapse.build_ss_grid b in
-       let g_fine = Array.length b.meta.energy_bounds_ev - 1 in
-       let n_t = Array.length b.meta.temperature_grid_k in
-       let n_s0 = Array.length b.meta.sigma0_grid_b in
-       let s0_b = Array.map Atome_units.Units.to_float b.meta.sigma0_grid_b in
-       (* Find temperature index for 900 K. *)
-       let it_900 =
-         let mutable best = 0 in
-         for i = 0 to n_t - 1 do
-           if Float.abs (Atome_units.Units.to_float b.meta.temperature_grid_k.(i) -. 900.0)
-              < 1.0
-           then best <- i
-         done;
-         best
-       in
-       let rx_ss_t =
-         Array.to_list b.meta.rx_ss_names
-         |> List.mapi (fun i n -> n, i)
-         |> List.assoc "total"
-       in
-       let rx_ss_c =
-         Array.to_list b.meta.rx_ss_names
-         |> List.mapi (fun i n -> n, i)
-         |> List.assoc "capture"
-       in
-       let rx_t =
-         Array.to_list b.meta.rx_names
-         |> List.mapi (fun i n -> n, i)
-         |> List.assoc "total"
-       in
-       let target_zais = [ 922380; 942390; 942400; 922350; 260560; 110230 ] in
-       Printf.printf
-         "\n=== v23 1968G Probability-Table Fit Accuracy (T=900K, 7 finite knots) ===\n";
-       Printf.printf "%-8s | nb | max_err   | rms_err   | fallback_pct | time_ms\n" "ZAI";
-       List.iter
-         (fun zai ->
-           match
-             Array.find_opt
-               (fun (n : Types.nuclide_data) -> Atome_units.Nuclide_id.to_int n.zai = zai)
-               b.nuclides
-           with
-           | None -> ()
-           | Some nuc ->
-             List.iter
-               (fun nb ->
-                 let t0 = Unix.gettimeofday () in
-                 let mutable max_e = 0.0 in
-                 let mutable sum_e2 = 0.0 in
-                 let mutable cnt = 0 in
-                 let mutable fb = 0 in
-                 let mutable res_g = 0 in
-                 for g = 0 to g_fine - 1 do
-                   let sig_t_inf = nuc.sigma_inf.((rx_t * g_fine) + g) in
-                   let ft_vals =
-                     Array.init n_s0 (fun is ->
-                       nuc.f_factors.((((((rx_ss_t * n_t) + it_900) * n_s0) + is) * g_fine)
-                                      + g))
-                   in
-                   let _, st =
-                     Subgroup.fit_probability_table
-                       ~n_bands:nb
-                       ~sig_t_inf
-                       ~s0_grid:s0_b
-                       ~ft_vals
-                   in
-                   if st.used_bands > 1 || st.fell_back then res_g <- res_g + 1;
-                   if st.fell_back then fb <- fb + 1;
-                   if st.max_abs_err > max_e then max_e <- st.max_abs_err;
-                   sum_e2 <- sum_e2 +. (st.max_abs_err *. st.max_abs_err);
-                   cnt <- cnt + 1
-                 done;
-                 let dt_ms = (Unix.gettimeofday () -. t0) *. 1000.0 in
-                 let rms = Float.sqrt (sum_e2 /. Float.of_int (max 1 cnt)) in
-                 let fb_pct = 100.0 *. Float.of_int fb /. Float.of_int (max 1 res_g) in
-                 Printf.printf
-                   "%-8d | %2d | %.3e | %.3e | %11.2f%% | %7.2f\n"
-                   zai
-                   nb
-                   max_e
-                   rms
-                   fb_pct
-                   dt_ms)
-               [ 2; 3 ])
-         target_zais;
-       (* Option 1 (NJOY ninwt/jsigz) mixture-drift quantification across 7 SPX states. *)
-       let base = Collapse.default_spx_region_mixtures in
-       let void_mix =
-         Collapse.spx_state_region_mixtures ~base ~void_mox:true ~fuel_temp_k:None ()
-       in
-       let t600_mix =
-         Collapse.spx_state_region_mixtures
-           ~base
-           ~void_mox:false
-           ~fuel_temp_k:(Some 600.0)
-           ()
-       in
-       let t2500_mix =
-         Collapse.spx_state_region_mixtures
-           ~base
-           ~void_mox:false
-           ~fuel_temp_k:(Some 2500.0)
-           ()
-       in
-       let find_mix m id = List.find (fun (rid, _, _) -> rid = id) m in
-       let states =
-         [ "ic_mox", find_mix base "ic_mox"
-         ; "oc_mox", find_mix base "oc_mox"
-         ; "rad_blanket", find_mix base "rad_blanket"
-         ; "ax_blanket", find_mix base "ax_blanket"
-         ; "ic_mox@void", find_mix void_mix "ic_mox"
-         ; "ic_mox@600k", find_mix t600_mix "ic_mox"
-         ; "ic_mox@2500k", find_mix t2500_mix "ic_mox"
-         ]
-       in
-       let u238_nuc =
-         Array.find_opt
-           (fun (n : Types.nuclide_data) -> Atome_units.Nuclide_id.to_int n.zai = 922380)
-           b.nuclides
-         |> Option.get
-       in
-       (* Find ECCO-33 fine-group ranges for g=17..26. *)
-       let e33 = Synthetic.ecco33_bounds_ev in
-       let e1968 = Array.map Atome_units.Units.to_float b.meta.energy_bounds_ev in
-       let lo_idx gc =
-         let tgt = e33.(gc) in
-         let mutable best = 0 in
-         let mutable bd = Float.infinity in
-         for i = 0 to g_fine do
-           let d = Float.abs (e1968.(i) -. tgt) in
-           if d < bd
-           then (
-             bd <- d;
-             best <- i)
-         done;
-         best
-       in
-       let s0_asc =
-         Array.map
-           Float.exp
-           (Array.init n_s0 (fun i -> Float.log (Float.max 1e-12 s0_b.(n_s0 - 1 - i))))
-       in
-       let _ = s0_asc in
-       (* Evaluate U-238 f_c at given (temp_k, s0) using linear ln(s0) for drift test. *)
-       let eval_u238_fc g temp_k s0 =
-         let st_q = Float.sqrt temp_k in
-         let t_arr =
-           Array.map
-             (fun t -> Float.sqrt (Atome_units.Units.to_float t))
-             b.meta.temperature_grid_k
-         in
-         let mutable lo_t = 0 in
-         for i = 0 to n_t - 2 do
-           if t_arr.(i) <= st_q then lo_t <- i
-         done;
-         let lo_t = lo_t in
-         let hi_t = min (n_t - 1) (lo_t + 1) in
-         let wt =
-           if hi_t = lo_t
-           then 0.0
-           else
-             Float.max
-               0.0
-               (Float.min 1.0 ((st_q -. t_arr.(lo_t)) /. (t_arr.(hi_t) -. t_arr.(lo_t))))
-         in
-         let pairs = Array.init n_s0 (fun i -> Float.log (Float.max 1e-12 s0_b.(i)), i) in
-         Array.sort (fun (a, _) (c, _) -> Float.compare a c) pairs;
-         let xs = Array.map fst pairs in
-         let oi = Array.map snd pairs in
-         let ls = Float.log (Float.max 1e-12 s0) in
-         let ys =
-           Array.init n_s0 (fun i ->
-             let j = oi.(i) in
-             let v0 =
-               u238_nuc.f_factors.((((((rx_ss_c * n_t) + lo_t) * n_s0) + j) * g_fine) + g)
-             in
-             let v1 =
-               u238_nuc.f_factors.((((((rx_ss_c * n_t) + hi_t) * n_s0) + j) * g_fine) + g)
-             in
-             ((1.0 -. wt) *. v0) +. (wt *. v1))
-         in
-         let sl = Subgroup.pchip_slopes ~xs ~ys in
-         Subgroup.eval_pchip ~xs ~ys ~slopes:sl ls
-       in
-       Printf.printf
-         "\n\
-          === Option 1 (NJOY jsigz=50 b) U-238 sigma0 Mixture-Drift Across 7 SPX States \
-          (g=17..26) ===\n";
-       Printf.printf
-         "%-14s | avg_s0(b) | min_s0(b) | max_s0(b) | g19_s0(b) | fc_err@g19 | max_fc_err\n"
-         "state";
-       List.iter
-         (fun (label, (_, temp_k, mix)) ->
-           let tbl = Hashtbl.create 32 in
-           List.iter (fun (z, d) -> if d > 0.0 then Hashtbl.replace tbl z d) mix;
-           let active =
-             Array.to_list b.nuclides
-             |> List.filter_map (fun (n : Types.nuclide_data) ->
-               Hashtbl.find_opt tbl (Atome_units.Nuclide_id.to_int n.zai)
-               |> Option.map (fun d -> n, d))
-             |> Array.of_list
-           in
-           let mr =
-             Collapse.solve_bondarenko_mixture_opt
-               ~pchip_s0:true
-               ~subgroup_mutual:0
-               ~energy_bounds_ev:b.meta.energy_bounds_ev
-               ~i_del:(Array.length b.meta.delayed_lambda_s_inv)
-               ~grid
-               ~rx
-               ~ng:g_fine
-               ~temp_k
-               ~all_nuclides:b.nuclides
-               ~active
-           in
-           let ku =
-             let found = ref (-1) in
-             Array.iteri
-               (fun k ((n : Types.nuclide_data), _) ->
-                 if Atome_units.Nuclide_id.to_int n.zai = 922380 then found := k)
-               active;
-             !found
-           in
-           if ku >= 0
-           then (
-             let h_lo = lo_idx 17 in
-             let h_hi = lo_idx 27 - 1 in
-             let g19_lo = lo_idx 19 in
-             let g19_hi = lo_idx 20 - 1 in
-             let mutable sum_s0 = 0.0 in
-             let mutable min_s0 = Float.infinity in
-             let mutable max_s0 = 0.0 in
-             let mutable g19_s0 = 0.0 in
-             let mutable max_fc_err = 0.0 in
-             let mutable g19_fc_err = 0.0 in
-             let mutable cnt = 0 in
-             let mutable g19_cnt = 0 in
-             for g = h_lo to h_hi do
-               let s0 = mr.s0_by_k.((ku * g_fine) + g) in
-               sum_s0 <- sum_s0 +. s0;
-               if s0 < min_s0 then min_s0 <- s0;
-               if s0 > max_s0 then max_s0 <- s0;
-               let fc_act = eval_u238_fc g temp_k s0 in
-               let fc_50 = eval_u238_fc g temp_k 50.0 in
-               let rel = Float.abs ((fc_50 -. fc_act) /. Float.max 1e-12 fc_act) in
-               if rel > max_fc_err then max_fc_err <- rel;
-               if g >= g19_lo && g <= g19_hi
-               then (
-                 g19_s0 <- g19_s0 +. s0;
-                 g19_fc_err <- g19_fc_err +. ((fc_50 -. fc_act) /. Float.max 1e-12 fc_act);
-                 g19_cnt <- g19_cnt + 1);
-               cnt <- cnt + 1
-             done;
-             Printf.printf
-               "%-14s | %9.2f | %9.2f | %9.2f | %9.2f | %+9.2f%% | %9.2f%%\n"
-               label
-               (sum_s0 /. Float.of_int (max 1 cnt))
-               min_s0
-               max_s0
-               (g19_s0 /. Float.of_int (max 1 g19_cnt))
-               (100.0 *. g19_fc_err /. Float.of_int (max 1 g19_cnt))
-               (100.0 *. max_fc_err)))
-         states;
-       Printf.printf "=== end v23 diagnostic ===\n%!")
+  Array.iter
+    (fun s0 ->
+      let expected, s_inf = synthetic_ft_of_bands bands s0 in
+      let got = Subgroup.eval_table_ft ~sig_t_inf:s_inf bands s0 in
+      check_close "eval_table_ft" 1e-13 got expected)
+    [| 1.0; 10.0; 100.0; 1000.0 |]
+;;
+
+let test_fit_probability_table_fallbacks () =
+  (* Degenerate sig_t_inf <= 0 -> 1-band non-resonant. *)
+  let b0, st0 =
+    Subgroup.fit_probability_table
+      ~n_bands:2
+      ~sig_t_inf:0.0
+      ~s0_grid:jeff33_s0_grid
+      ~ft_vals:(Array.make (Array.length jeff33_s0_grid) 0.5)
+  in
+  Alcotest.(check int) "sig_t_inf=0 used_bands=1" 1 st0.used_bands;
+  Alcotest.(check int) "sig_t_inf=0 array len=1" 1 (Array.length b0);
+  (* Flat ft = 1.0 -> 1-band non-resonant. *)
+  let b_flat, st_flat =
+    Subgroup.fit_probability_table
+      ~n_bands:3
+      ~sig_t_inf:15.0
+      ~s0_grid:jeff33_s0_grid
+      ~ft_vals:(Array.make (Array.length jeff33_s0_grid) 1.0)
+  in
+  Alcotest.(check int) "flat ft used_bands=1" 1 st_flat.used_bands;
+  check_close "flat ft sig_t" 1e-12 b_flat.(0).sig_t 15.0;
+  (* Fewer than 2 finite knots (all s0 >= 1e8). *)
+  let _, st_inf =
+    Subgroup.fit_probability_table
+      ~n_bands:2
+      ~sig_t_inf:20.0
+      ~s0_grid:[| 1.0e10; 1.0e9 |]
+      ~ft_vals:[| 1.0; 0.8 |]
+  in
+  Alcotest.(check int) "<2 finite knots used_bands=1" 1 st_inf.used_bands;
+  (* n_bands = 1 -> 1-band. *)
+  let _, st_one =
+    Subgroup.fit_probability_table
+      ~n_bands:1
+      ~sig_t_inf:20.0
+      ~s0_grid:jeff33_s0_grid
+      ~ft_vals:[| 1.0; 0.99; 0.9; 0.8; 0.7; 0.5; 0.4; 0.3 |]
+  in
+  Alcotest.(check int) "n_bands=1 used_bands=1" 1 st_one.used_bands;
+  (* Non-physical oscillatory ft with n_bands=3 triggers fallback ladder cleanly. *)
+  let b_bad, st_bad =
+    Subgroup.fit_probability_table
+      ~n_bands:3
+      ~sig_t_inf:40.0
+      ~s0_grid:jeff33_s0_grid
+      ~ft_vals:[| 1.0; 0.4; 0.95; 0.2; 0.9; 0.1; 0.85; 0.05 |]
+  in
+  Alcotest.(check bool)
+    "bad ft falls back"
+    true
+    (st_bad.fell_back || st_bad.used_bands < 3);
+  let p_sum = Array.fold_left (fun acc (b : Subgroup.band) -> acc +. b.prob) 0.0 b_bad in
+  check_close "fallback probs sum to 1" 1e-12 p_sum 1.0;
+  Array.iter
+    (fun (b : Subgroup.band) ->
+      Alcotest.(check bool) "fallback prob > 0" true (b.prob > 0.0);
+      Alcotest.(check bool) "fallback sig_t >= 0" true (b.sig_t >= 0.0))
+    b_bad
+;;
+
+let test_mutual_shielding_5_parity_and_edges () =
+  let densities = [| 0.007; 0.0015; 0.0008; 0.0004; 0.01; 0.0 |] in
+  let sig_t_inf = [| 45.0; 32.0; 28.0; 18.0; 4.0; 22.0 |] in
+  let ft_bond = [| 0.65; 0.75; 0.80; 0.85; 1.0; 0.90 |] in
+  let mk_2b a b : Subgroup.band array =
+    [| { prob = 0.82; sig_t = a }; { prob = 0.18; sig_t = b } |]
+  in
+  let tables =
+    [| mk_2b 10.0 204.4
+     ; mk_2b 12.0 123.1
+     ; mk_2b 11.0 105.4
+     ; mk_2b 9.0 59.0
+     ; [| { prob = 1.0; sig_t = 4.0 } |]
+     ; mk_2b 8.0 85.8
+    |]
+  in
+  let f_fn k rx s0 =
+    let a = 10.0 +. (8.0 *. Float.of_int (k + 1)) in
+    let scale =
+      match rx with
+      | Subgroup.Total -> 1.0
+      | Subgroup.Capture -> 1.5
+      | Subgroup.Fission -> 0.8
+      | Subgroup.Elastic -> 0.6
+      | Subgroup.P1_transport -> 0.4
+    in
+    s0 /. (s0 +. (a *. scale))
+  in
+  let ref_eff =
+    Subgroup.eval_mutual_shielding
+      ~max_res:6
+      ~densities
+      ~sig_t_inf
+      ~ft_bond
+      ~tables
+      ~eval_f:f_fn
+      ()
+  in
+  let fast_eff =
+    Subgroup.eval_mutual_shielding_5
+      ~max_res:6
+      ~densities
+      ~sig_t_inf
+      ~ft_bond
+      ~tables
+      ~eval_f5:(fun k s0 ->
+        #( F.of_float (f_fn k Total s0)
+         , F.of_float (f_fn k Capture s0)
+         , F.of_float (f_fn k Fission s0)
+         , F.of_float (f_fn k Elastic s0)
+         , F.of_float (f_fn k P1_transport s0) ))
+      ()
+  in
+  for k = 0 to Array.length densities - 1 do
+    check_close (Printf.sprintf "k=%d ft" k) 1e-14 fast_eff.(k).ft ref_eff.(k).ft;
+    check_close (Printf.sprintf "k=%d fc" k) 1e-14 fast_eff.(k).fc ref_eff.(k).fc;
+    check_close (Printf.sprintf "k=%d ff" k) 1e-14 fast_eff.(k).ff ref_eff.(k).ff;
+    check_close (Printf.sprintf "k=%d fel" k) 1e-14 fast_eff.(k).fel ref_eff.(k).fel;
+    check_close (Printf.sprintf "k=%d fp1" k) 1e-14 fast_eff.(k).fp1 ref_eff.(k).fp1;
+    Alcotest.(check bool)
+      (Printf.sprintf "k=%d finite" k)
+      true
+      (Float.is_finite fast_eff.(k).ft && Float.is_finite fast_eff.(k).fc)
+  done;
+  (* Truncation when resonant count exceeds max_res = 2 must still yield finite positive
+     values. *)
+  let trunc_eff =
+    Subgroup.eval_mutual_shielding_5
+      ~max_res:2
+      ~densities
+      ~sig_t_inf
+      ~ft_bond
+      ~tables
+      ~eval_f5:(fun k s0 ->
+        #( F.of_float (f_fn k Total s0)
+         , F.of_float (f_fn k Capture s0)
+         , F.of_float (f_fn k Fission s0)
+         , F.of_float (f_fn k Elastic s0)
+         , F.of_float (f_fn k P1_transport s0) ))
+      ()
+  in
+  for k = 0 to Array.length densities - 1 do
+    Alcotest.(check bool)
+      (Printf.sprintf "trunc k=%d positive finite" k)
+      true
+      (Float.is_finite trunc_eff.(k).ft
+       && trunc_eff.(k).ft > 0.0
+       && Float.is_finite trunc_eff.(k).fc
+       && trunc_eff.(k).fc > 0.0)
+  done
+;;
+
+(** Builds a lightweight 104-group synthetic 2-nuclide bundle (above the [ng >= 100]
+    subgroup cutoff) and verifies [Collapse.collapse_bundle_multiregion] with
+    [~subgroup_mutual:2 ~rr_preserve:true ~pchip_s0:true]. *)
+let test_collapse_subgroup_mutual_and_rr_preserve () =
+  let open Atome_units in
+  let ng = 104 in
+  let b2 = Synthetic.make_two_group_analytic () in
+  let e_hi = 1.0e7
+  and e_lo = 1.0e-5 in
+  let bounds =
+    Array.init (ng + 1) (fun i ->
+      let frac = Float.of_int i /. Float.of_int ng in
+      Units.ev (e_hi *. Float.exp (frac *. Float.log (e_lo /. e_hi))))
+  in
+  let target_bounds_ev = [| bounds.(0); bounds.(52); bounds.(ng) |] in
+  let n_rx = Array.length b2.meta.rx_names in
+  let n_ss = Array.length b2.meta.rx_ss_names in
+  let n_t = Array.length b2.meta.temperature_grid_k in
+  let n_s0 = Array.length b2.meta.sigma0_grid_b in
+  let s0_vals = Array.map Units.to_float b2.meta.sigma0_grid_b in
+  let expand_nuclide ~is_res (n : Types.nuclide_data) : Types.nuclide_data =
+    let sig_t = Array.make ng (if is_res then 12.0 else 4.0) in
+    let sig_c = Array.make ng (if is_res then 1.5 else 0.02) in
+    let sig_f = Array.make ng (if is_res then 2.0 else 0.0) in
+    let sig_a = Array.init ng (fun g -> sig_c.(g) +. sig_f.(g)) in
+    let sigma_inf = Array.make (n_rx * ng) 0.0 in
+    for g = 0 to ng - 1 do
+      sigma_inf.((0 * ng) + g) <- sig_t.(g);
+      sigma_inf.((1 * ng) + g) <- sig_a.(g);
+      sigma_inf.((2 * ng) + g) <- sig_c.(g);
+      sigma_inf.((3 * ng) + g) <- sig_f.(g);
+      sigma_inf.((5 * ng) + g) <- sig_t.(g) -. sig_a.(g);
+      sigma_inf.((7 * ng) + g) <- 2.5 *. sig_f.(g);
+      sigma_inf.((8 * ng) + g) <- sig_a.(g)
+    done;
+    let f_factors = Array.make (n_ss * n_t * n_s0 * ng) 1.0 in
+    if is_res
+    then
+      for ir = 0 to n_ss - 1 do
+        let a_rx = 15.0 +. (5.0 *. Float.of_int ir) in
+        for it = 0 to n_t - 1 do
+          for is = 0 to n_s0 - 1 do
+            let s0 = s0_vals.(is) in
+            let f = if s0 >= 1e8 then 1.0 else s0 /. (s0 +. a_rx) in
+            for g = 0 to ng - 1 do
+              f_factors.((((((ir * n_t) + it) * n_s0) + is) * ng) + g) <- f
+            done
+          done
+        done
+      done;
+    (* Downscatter 10% to g+1, diagonal from GROUPR closure. *)
+    let indptr = Array.make (ng + 1) 0 in
+    let indices_l = ref [] in
+    let values_l = ref [] in
+    let mutable nnz = 0 in
+    for row = 0 to ng - 1 do
+      indptr.(row) <- nnz;
+      let down_in =
+        if row > 0 then 0.1 *. (sig_t.(row - 1) -. sig_a.(row - 1)) else 0.0
+      in
+      let down_out = if row + 1 < ng then 0.1 *. (sig_t.(row) -. sig_a.(row)) else 0.0 in
+      let diag = sig_t.(row) -. sig_a.(row) -. down_out in
+      if row > 0 && down_in > 0.0
+      then (
+        indices_l := (row - 1) :: !indices_l;
+        values_l := down_in :: !values_l;
+        nnz <- nnz + 1);
+      indices_l := row :: !indices_l;
+      values_l := diag :: !values_l;
+      nnz <- nnz + 1
+    done;
+    indptr.(ng) <- nnz;
+    let s0_csr : Types.csr_matrix =
+      { n_rows = ng
+      ; n_cols = ng
+      ; indptr
+      ; indices = Array.of_list (List.rev !indices_l)
+      ; values = Array.of_list (List.rev !values_l)
+      }
+    in
+    let z_csr = Synthetic.zero_csr ng in
+    let chi_p =
+      if is_res
+      then Array.init ng (fun g -> if g < 20 then 1.0 /. 20.0 else 0.0)
+      else Array.make ng 0.0
+    in
+    let i_del = Array.length b2.meta.delayed_lambda_s_inv in
+    { n with
+      sigma_inf
+    ; f_factors
+    ; chi_prompt = chi_p
+    ; chi_delayed =
+        Array.make (i_del * ng) (if is_res then 1.0 /. Float.of_int ng else 0.0)
+    ; chi_matrix = None
+    ; nu_prompt = Array.make ng (if is_res then 2.45 else 0.0)
+    ; nu_delayed =
+        Array.make (i_del * ng) (if is_res then 0.05 /. Float.of_int i_del else 0.0)
+    ; scatter_l = [| s0_csr; z_csr; z_csr; z_csr |]
+    }
+  in
+  let u235 = expand_nuclide ~is_res:true b2.nuclides.(0) in
+  let na23 = expand_nuclide ~is_res:false b2.nuclides.(1) in
+  let fine : Types.bundle =
+    { b2 with
+      meta = { b2.meta with energy_bounds_ev = bounds; region_ids = [| "ic_mox" |] }
+    ; inv_velocity_s_per_cm = Array.make ng 1e-8
+    ; escape_xs =
+        { bell_factor = 1.16
+        ; mean_chord_cm = [| 0.72 |]
+        ; dancoff = Array.make ng 0.5
+        ; sigma_e_cm_inv = Array.make ng 0.5
+        }
+    ; nuclides = [| u235; na23 |]
+    ; region_nuclides = [||]
+    ; sph_factors = [||]
+    ; pin_form_factors = [||]
+    }
+  in
+  let region_mixtures = [ "ic_mox", 900.0, [ 922350, 0.008; 110230, 0.01 ] ] in
+  match
+    Collapse.collapse_bundle_multiregion
+      ~pchip_s0:true
+      ~subgroup_mutual:2
+      ~rr_preserve:true
+      ~target_bounds_ev
+      ~region_mixtures
+      fine
+  with
+  | Error err -> Alcotest.fail (Atome_error.Collapse.to_string err)
+  | Ok coarse ->
+    Alcotest.(check int) "coarse 2 groups" 3 (Array.length coarse.meta.energy_bounds_ev);
+    Alcotest.(check int)
+      "region_nuclides populated"
+      1
+      (Array.length coarse.region_nuclides);
+    (match Validate.validate_bundle coarse with
+     | Ok () -> ()
+     | Error err -> Alcotest.fail (Atome_error.Validate.to_string err))
+;;
+
+let qcheck_pchip_monotone_shape_preserving =
+  QCheck.Test.make
+    ~count:80
+    ~name:"PCHIP preserves monotonicity without overshoot on random monotone knots"
+    QCheck.(
+      pair
+        (list_size (Gen.int_range 3 8) (float_range 0.2 3.0))
+        (list_size (Gen.int_range 3 8) (float_range 0.0 2.0)))
+    (fun (dxs, dys) ->
+      let n = min (List.length dxs) (List.length dys) in
+      let xs = Array.make n 0.0 in
+      let ys = Array.make n 0.0 in
+      let dxs_a = Array.of_list dxs in
+      let dys_a = Array.of_list dys in
+      xs.(0) <- 0.0;
+      ys.(0) <- 0.1;
+      for i = 1 to n - 1 do
+        xs.(i) <- xs.(i - 1) +. dxs_a.(i);
+        ys.(i) <- ys.(i - 1) +. dys_a.(i)
+      done;
+      let slopes = Subgroup.pchip_slopes ~xs ~ys in
+      let mutable ok = true in
+      let mutable prev = ys.(0) in
+      for i = 0 to n - 2 do
+        for s = 1 to 16 do
+          let x = xs.(i) +. ((xs.(i + 1) -. xs.(i)) *. Float.of_int s /. 16.0) in
+          let v = Subgroup.eval_pchip ~xs ~ys ~slopes x in
+          if (not (Float.is_finite v))
+             || v < prev -. 1e-10
+             || v < ys.(0) -. 1e-10
+             || v > ys.(n - 1) +. 1e-10
+          then ok <- false;
+          prev <- v
+        done
+      done;
+      ok)
+;;
+
+let qcheck_fit_2band_invariants =
+  QCheck.Test.make
+    ~count:50
+    ~name:"fit_probability_table recovers exact 2-band synthetic tables"
+    QCheck.(
+      triple (float_range 0.15 0.85) (float_range 2.0 40.0) (float_range 120.0 1500.0))
+    (fun (p1, s1, s2) ->
+      let bands : Subgroup.band array =
+        [| { prob = p1; sig_t = s1 }; { prob = 1.0 -. p1; sig_t = s2 } |]
+      in
+      let pairs = Array.map (fun s0 -> synthetic_ft_of_bands bands s0) jeff33_s0_grid in
+      let ft_vals = Array.map fst pairs in
+      let sig_t_inf = snd pairs.(0) in
+      let fit, st =
+        Subgroup.fit_probability_table
+          ~n_bands:2
+          ~sig_t_inf
+          ~s0_grid:jeff33_s0_grid
+          ~ft_vals
+      in
+      let p_sum =
+        Array.fold_left (fun acc (b : Subgroup.band) -> acc +. b.prob) 0.0 fit
+      in
+      let all_pos =
+        Array.for_all (fun (b : Subgroup.band) -> b.prob > 0.0 && b.sig_t > 0.0) fit
+      in
+      st.used_bands = 2
+      && (not st.fell_back)
+      && all_pos
+      && Float.abs (p_sum -. 1.0) < 1e-10
+      && st.max_abs_err < 1e-6)
 ;;
 
 let suite =
@@ -474,6 +632,15 @@ let suite =
   ; ( "mutual_shielding_reduction_and_jensen"
     , `Quick
     , test_mutual_shielding_reduction_and_jensen )
-  ; "v23_pt_fit_and_jsigz_drift", `Quick, test_v23_pt_fit_and_jsigz_drift
+  ; "pchip_edge_cases_and_bracket", `Quick, test_pchip_edge_cases_and_bracket
+  ; "fit_probability_table_fallbacks", `Quick, test_fit_probability_table_fallbacks
+  ; ( "mutual_shielding_5_parity_and_edges"
+    , `Quick
+    , test_mutual_shielding_5_parity_and_edges )
+  ; ( "collapse_subgroup_mutual_and_rr_preserve"
+    , `Quick
+    , test_collapse_subgroup_mutual_and_rr_preserve )
+  ; QCheck_alcotest.to_alcotest qcheck_pchip_monotone_shape_preserving
+  ; QCheck_alcotest.to_alcotest qcheck_fit_2band_invariants
   ]
 ;;

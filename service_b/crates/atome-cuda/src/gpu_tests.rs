@@ -274,27 +274,6 @@ fn dense_to_csr(ng: usize, dense: &[f64]) -> CsrMatrixF64 {
 /// `ng`-group cross sections: region `0` fissile fuel, `1` blanket (weakly fissile), `2` reflector;
 /// downscatter only, or with a small upscatter from the last group into the one above.
 fn build_xs(regions: &[usize], ng: usize, upscatter: bool) -> MacroXsField {
-    let nc = regions.len();
-    let mut xs = MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: 1,
-        sig_t: Vec::with_capacity(nc * ng),
-        sig_tr: Vec::with_capacity(nc * ng),
-        sig_t2: Vec::with_capacity(nc * ng),
-        d0: Vec::with_capacity(nc * ng),
-        d2: Vec::with_capacity(nc * ng),
-        sig_a: Vec::with_capacity(nc * ng),
-        nu_sig_f: Vec::with_capacity(nc * ng),
-        kappa_prompt_sig_f: Vec::with_capacity(nc * ng),
-        kappa_decay_sig_f: Vec::with_capacity(nc * ng),
-        chi: Vec::with_capacity(nc * ng),
-        chi_p: Vec::with_capacity(nc * ng),
-        chi_d: Vec::with_capacity(nc * ng),
-        beta_i: Vec::with_capacity(nc),
-        inv_vel: Vec::with_capacity(nc * ng),
-        sig_s0_cells: Vec::with_capacity(nc),
-    };
     let chi_spec: Vec<f64> = {
         let raw: Vec<f64> = (0..ng)
             .map(|g| 0.5_f64.powi(i32::try_from(g).unwrap()))
@@ -302,47 +281,74 @@ fn build_xs(regions: &[usize], ng: usize, upscatter: bool) -> MacroXsField {
         let s: f64 = raw.iter().sum();
         raw.iter().map(|v| v / s).collect()
     };
-    for &reg in regions {
-        let mut dense = vec![0.0_f64; ng * ng];
-        for g in 0..ng {
-            let gf = usize_to_f64(g);
-            let (st, sa, nsf) = match reg {
-                0 => (0.18 + 0.03 * gf, 0.008 + 0.005 * gf, 0.014 + 0.004 * gf),
-                1 => (0.20 + 0.04 * gf, 0.006 + 0.006 * gf, 0.0025 + 0.0004 * gf),
-                _ => (0.17 + 0.035 * gf, 0.002 + 0.001 * gf, 0.0),
+    let states: Vec<atome_data::MacroXsState> = (0..3_usize)
+        .map(|reg| {
+            let mut dense = vec![0.0_f64; ng * ng];
+            let mut st = atome_data::MacroXsState {
+                sig_t: Vec::with_capacity(ng),
+                sig_tr: Vec::with_capacity(ng),
+                sig_t2: Vec::with_capacity(ng),
+                d0: Vec::with_capacity(ng),
+                d2: Vec::with_capacity(ng),
+                sig_a: Vec::with_capacity(ng),
+                nu_sig_f: Vec::with_capacity(ng),
+                kappa_prompt_sig_f: vec![1.0e-12; ng],
+                kappa_decay_sig_f: vec![1.0e-13; ng],
+                chi: Vec::with_capacity(ng),
+                chi_p: Vec::with_capacity(ng),
+                chi_d: Vec::with_capacity(ng),
+                beta_i: vec![0.0037],
+                inv_vel: Vec::with_capacity(ng),
+                sig_s0: std::sync::Arc::new(CsrMatrixF64 {
+                    n_rows: 0,
+                    n_cols: 0,
+                    indptr: vec![0],
+                    indices: Vec::new(),
+                    values: Vec::new(),
+                }),
             };
-            let down = if g + 1 < ng { 0.02 } else { 0.0 };
-            let up = if upscatter && g + 1 == ng && ng > 1 {
-                0.004
-            } else {
-                0.0
-            };
-            dense[g * ng + g] = st - sa - down - up;
-            if g + 1 < ng {
-                dense[(g + 1) * ng + g] = down;
+            for g in 0..ng {
+                let gf = usize_to_f64(g);
+                let (s_t, sa, nsf) = match reg {
+                    0 => (0.18 + 0.03 * gf, 0.008 + 0.005 * gf, 0.014 + 0.004 * gf),
+                    1 => (0.20 + 0.04 * gf, 0.006 + 0.006 * gf, 0.0025 + 0.0004 * gf),
+                    _ => (0.17 + 0.035 * gf, 0.002 + 0.001 * gf, 0.0),
+                };
+                let down = if g + 1 < ng { 0.02 } else { 0.0 };
+                let up = if upscatter && g + 1 == ng && ng > 1 {
+                    0.004
+                } else {
+                    0.0
+                };
+                dense[g * ng + g] = s_t - sa - down - up;
+                if g + 1 < ng {
+                    dense[(g + 1) * ng + g] = down;
+                }
+                if up > 0.0 {
+                    dense[(g - 1) * ng + g] = up;
+                }
+                st.sig_t.push(s_t);
+                st.sig_tr.push(s_t);
+                st.sig_t2.push(s_t);
+                st.d0.push(1.0 / (3.0 * s_t));
+                st.d2.push(9.0 / (35.0 * s_t));
+                st.sig_a.push(sa);
+                st.nu_sig_f.push(nsf);
+                let c = if reg == 2 { 0.0 } else { chi_spec[g] };
+                st.chi.push(c);
+                st.chi_p.push(c);
+                st.chi_d.push(c);
+                st.inv_vel.push(5.0e-9 * (1.0 + gf));
             }
-            if up > 0.0 {
-                dense[(g - 1) * ng + g] = up;
-            }
-            xs.sig_t.push(st);
-            xs.sig_tr.push(st);
-            xs.sig_t2.push(st);
-            xs.d0.push(1.0 / (3.0 * st));
-            xs.d2.push(9.0 / (35.0 * st));
-            xs.sig_a.push(sa);
-            xs.nu_sig_f.push(nsf);
-            let c = if reg == 2 { 0.0 } else { chi_spec[g] };
-            xs.chi.push(c);
-            xs.chi_p.push(c);
-            xs.chi_d.push(c);
-            xs.kappa_prompt_sig_f.push(1.0e-12);
-            xs.kappa_decay_sig_f.push(1.0e-13);
-            xs.inv_vel.push(5.0e-9 * (1.0 + gf));
-        }
-        xs.beta_i.push(0.0037);
-        xs.sig_s0_cells.push(dense_to_csr(ng, &dense));
-    }
-    xs
+            st.sig_s0 = std::sync::Arc::new(dense_to_csr(ng, &dense));
+            st
+        })
+        .collect();
+    let cell_to_state: Vec<u32> = regions
+        .iter()
+        .map(|&reg| u32::try_from(reg.min(2)).unwrap())
+        .collect();
+    MacroXsField::from_states(cell_to_state, ng, 1, &states).unwrap()
 }
 
 /// One test core: label, mesh, cross sections, operator, CMFD and eigen configurations.
@@ -414,19 +420,14 @@ fn core(
         17.90,
         HexSubdivision::Tri(k_sub),
         None,
-        BoundaryCond::Albedo(vec![0.0; ng]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     if sector {
         base.apply_sector120_symmetry_bcs(rings, ng).unwrap();
     }
-    let mesh = HexZMesh::new(
-        base,
-        z_edges,
-        Some(reg_3d.clone()),
-        BoundaryCond::Albedo(vec![0.0; ng]),
-    )
-    .unwrap();
+    let mesh =
+        HexZMesh::new(base, z_edges, Some(reg_3d.clone()), BoundaryCond::Vacuum).unwrap();
     let xs = build_xs(&reg_3d, ng, upscatter);
     let ecfg = EigenConfig {
         allow_upscatter: upscatter,
@@ -1119,13 +1120,8 @@ fn gpu_rz_depletion_sequence_matches_cpu_cmfd() {
             regions.push(usize::from(!(r < 60.0 && (12.5..87.5).contains(&z))));
         }
     }
-    let mesh = RzMesh::new(
-        r_edges,
-        z_edges,
-        regions.clone(),
-        BoundaryCond::Albedo(vec![0.0; ng]),
-    )
-    .unwrap();
+    let mesh =
+        RzMesh::new(r_edges, z_edges, regions.clone(), BoundaryCond::Vacuum).unwrap();
     let ecfg = eigen_cfg();
     let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, ecfg);
     let cfg = CmfdConfig {
@@ -1140,10 +1136,8 @@ fn gpu_rz_depletion_sequence_matches_cpu_cmfd() {
     let mut prev_dev: Option<(FluxVec, f64)> = None;
     for step in 0..5_usize {
         let mut xs = base.clone();
-        for (c, _) in regions.iter().enumerate().filter(|&(_, &r)| r == 0) {
-            for v in &mut xs.nu_sig_f[c * ng..(c + 1) * ng] {
-                *v *= 1.0 - 0.002 * usize_to_f64(step);
-            }
+        for v in &mut xs.state_nu_sig_f_mut()[0..ng] {
+            *v *= 1.0 - 0.002 * usize_to_f64(step);
         }
         let op = fvm.assemble_system(&mesh, &xs).unwrap();
         let guess_cpu = prev_cpu.as_ref().map(|(f, k)| (f, *k));
@@ -2218,13 +2212,8 @@ fn gpu_batched_lanes_match_single_lane_device_solves() {
             regions.push(usize::from(!(r < 60.0 && (12.5..87.5).contains(&z))));
         }
     }
-    let mesh = RzMesh::new(
-        r_edges,
-        z_edges,
-        regions.clone(),
-        BoundaryCond::Albedo(vec![0.0; ng]),
-    )
-    .unwrap();
+    let mesh =
+        RzMesh::new(r_edges, z_edges, regions.clone(), BoundaryCond::Vacuum).unwrap();
     let ecfg = eigen_cfg();
     let fvm = FvmNeutronicsSolver::new(TransportMode::TransportSp3, ecfg);
     let cfg = CmfdConfig {
@@ -2237,10 +2226,8 @@ fn gpu_batched_lanes_match_single_lane_device_solves() {
     let xs: Vec<MacroXsField> = (0..lanes)
         .map(|l| {
             let mut x = base.clone();
-            for (c, _) in regions.iter().enumerate().filter(|&(_, &r)| r == 0) {
-                for v in &mut x.nu_sig_f[c * ng..(c + 1) * ng] {
-                    *v *= 1.0 - 0.004 * usize_to_f64(l);
-                }
+            for v in &mut x.state_nu_sig_f_mut()[0..ng] {
+                *v *= 1.0 - 0.004 * usize_to_f64(l);
             }
             x
         })

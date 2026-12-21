@@ -493,6 +493,314 @@ let test_reader_round_trip () =
     (Result.is_error (Reader.read_bundle "/nonexistent/atome_bundle_dir"))
 ;;
 
+(** Exercises C23 HDF5 FFI boundary checks: handle double-close / use-after-close,
+    embedded NUL rejection, integer range checks, rank cap, shape mismatch, 0-length
+    datasets, and scalar round-trips. *)
+let test_hdf5_c23_boundaries () =
+  let expect_exn name pred f =
+    match f () with
+    | _ -> Alcotest.failf "%s: expected exception" name
+    | exception e ->
+      if not (pred e)
+      then Alcotest.failf "%s: unexpected exception %s" name (Printexc.to_string e)
+  in
+  let is_failure = function
+    | Failure _ -> true
+    | _ -> false
+  in
+  let is_invalid_arg = function
+    | Invalid_argument _ -> true
+    | _ -> false
+  in
+  let path = Filename.concat (Filename.get_temp_dir_name ()) "atome_h5_c23_boundary.h5" in
+  (try Sys.remove path with
+   | _ -> ());
+  let f = Hdf5.create path in
+  (* Valid scalar & 0-length dataset writes. *)
+  Hdf5.write_f64_scalar f "/scalars/f64" 3.14159;
+  Hdf5.write_u32_scalar f "/scalars/u32" 42;
+  Hdf5.write_i32_scalar f "/scalars/i32" (-7);
+  Hdf5.write_f64 f "/empty/f64" [| 0 |] [||];
+  Hdf5.write_u32 f "/empty/u32" [| 0 |] [||];
+  Hdf5.write_strings f "/strings/vals" [| 2 |] [| "alpha"; "beta" |];
+  (* Embedded NUL rejected in paths & string payloads. *)
+  expect_exn "NUL in path" is_invalid_arg (fun () ->
+    Hdf5.write_f64 f "/bad\000path" [| 1 |] [| 1.0 |]);
+  expect_exn "NUL in exists" is_invalid_arg (fun () -> ignore (Hdf5.exists f "/a\000b"));
+  expect_exn "NUL in string payload" is_invalid_arg (fun () ->
+    Hdf5.write_strings f "/strings/bad" [| 2 |] [| "ok"; "bad\000str" |]);
+  (* Integer range checks. *)
+  expect_exn "u32 negative" is_invalid_arg (fun () ->
+    Hdf5.write_u32 f "/bad/u32_neg" [| 1 |] [| -1 |]);
+  expect_exn "u32 overflow" is_invalid_arg (fun () ->
+    Hdf5.write_u32 f "/bad/u32_hi" [| 1 |] [| 0x1_0000_0000 |]);
+  expect_exn "i32 overflow" is_invalid_arg (fun () ->
+    Hdf5.write_i32 f "/bad/i32_hi" [| 1 |] [| 0x8000_0000 |]);
+  expect_exn "u8 negative" is_invalid_arg (fun () ->
+    Hdf5.write_u8 f "/bad/u8_neg" [| 1 |] [| -1 |]);
+  expect_exn "u8 overflow" is_invalid_arg (fun () ->
+    Hdf5.write_u8 f "/bad/u8_hi" [| 1 |] [| 256 |]);
+  (* Rank > 16 and dims/data length mismatch. *)
+  expect_exn "rank > 16" is_failure (fun () ->
+    Hdf5.write_f64 f "/bad/rank17" (Array.make 17 1) [| 1.0 |]);
+  expect_exn "dims mismatch" is_failure (fun () ->
+    Hdf5.write_f64 f "/bad/mismatch" [| 2; 3 |] [| 1.0; 2.0; 3.0; 4.0; 5.0 |]);
+  (* Close once, then verify double-close and use-after-close raise Failure. *)
+  Hdf5.close f;
+  expect_exn "double close" is_failure (fun () -> Hdf5.close f);
+  expect_exn "exists after close" is_failure (fun () ->
+    ignore (Hdf5.exists f "/scalars/f64"));
+  expect_exn "write after close" is_failure (fun () ->
+    Hdf5.write_f64 f "/after_close" [| 1 |] [| 1.0 |]);
+  (* Read back scalars, empty arrays, and strings. *)
+  Hdf5.with_readonly_file path (fun rf ->
+    let dims_e, vals_e = Hdf5.read_f64_shaped rf "/empty/f64" in
+    Alcotest.(check (array int)) "empty f64 dims" [| 0 |] dims_e;
+    Alcotest.(check int) "empty f64 len" 0 (Array.length vals_e);
+    Alcotest.(check (array (float 1e-12)))
+      "scalar f64"
+      [| 3.14159 |]
+      (Hdf5.read_f64_flat rf "/scalars/f64");
+    Alcotest.(check (array int))
+      "scalar u32"
+      [| 42 |]
+      (Hdf5.read_int_flat rf "/scalars/u32");
+    Alcotest.(check (array int))
+      "scalar i32"
+      [| -7 |]
+      (Hdf5.read_int_flat rf "/scalars/i32");
+    Alcotest.(check (array string))
+      "strings round-trip"
+      [| "alpha"; "beta" |]
+      (Hdf5.read_strings rf "/strings/vals"));
+  try Sys.remove path with
+  | _ -> ()
+;;
+
+(** Verifies [Reader.read_bundle] negative paths: SHA-256 mismatch, manifest dimension
+    errors, unsafe region IDs, and validation failure. *)
+let test_reader_negative_cases () =
+  let b = Synthetic.make_two_group_analytic () in
+  let dir = Filename.concat (Filename.get_temp_dir_name ()) "atome_reader_neg_test" in
+  Test_support.cleanup_bundle_dir dir;
+  (match Writer.write_bundle ~out_dir:dir b with
+   | Error err -> Alcotest.fail (Atome_error.Writer.to_string err)
+   | Ok _ -> ());
+  let manifest_path = Filename.concat dir "manifest.json" in
+  let orig_manifest = In_channel.with_open_bin manifest_path In_channel.input_all in
+  let write_manifest json =
+    Writer.write_file_string manifest_path (Yojson.Safe.pretty_to_string json ^ "\n")
+  in
+  let mutate_field key value =
+    match Yojson.Safe.from_string orig_manifest with
+    | `Assoc fields ->
+      let updated =
+        List.map (fun (k, v) -> if String.equal k key then k, value else k, v) fields
+      in
+      write_manifest (`Assoc updated)
+    | _ -> Alcotest.fail "manifest is not JSON object"
+  in
+  (* 1. Corrupted bundle_sha256 rejected by default, allowed with ~verify_sha256:false. *)
+  mutate_field "bundle_sha256" (`String (String.make 64 '0'));
+  (match Reader.read_bundle dir with
+   | Error (Atome_error.Reader.Checksum_mismatch _) -> ()
+   | Error e ->
+     Alcotest.failf "expected Checksum_mismatch, got %s" (Atome_error.Reader.to_string e)
+   | Ok _ -> Alcotest.fail "corrupted checksum unexpectedly accepted");
+  Alcotest.(check bool)
+    "verify_sha256:false bypasses checksum"
+    true
+    (Result.is_ok (Reader.read_bundle ~verify_sha256:false dir));
+  (* 2. Unsafe region_id rejected with Unsafe_region_id. *)
+  mutate_field "region_ids" (`List [ `String "../escape" ]);
+  (match Reader.read_bundle ~verify_sha256:false dir with
+   | Error (Atome_error.Reader.Unsafe_region_id _) -> ()
+   | Error e ->
+     Alcotest.failf "expected Unsafe_region_id, got %s" (Atome_error.Reader.to_string e)
+   | Ok _ -> Alcotest.fail "unsafe region_id unexpectedly accepted");
+  (* 3. Empty energy_bounds_ev (g <= 0) rejected with Manifest_error. *)
+  mutate_field "energy_bounds_ev" (`List [ `Float 10.0 ]);
+  (match Reader.read_bundle ~verify_sha256:false dir with
+   | Error (Atome_error.Reader.Manifest_error _) -> ()
+   | Error e ->
+     Alcotest.failf "expected Manifest_error, got %s" (Atome_error.Reader.to_string e)
+   | Ok _ -> Alcotest.fail "g=0 bounds unexpectedly accepted");
+  (* 4. Negative legendre_order_max rejected with Manifest_error. *)
+  mutate_field "legendre_order_max" (`Int (-1));
+  (match Reader.read_bundle ~verify_sha256:false dir with
+   | Error (Atome_error.Reader.Manifest_error _) -> ()
+   | Error e ->
+     Alcotest.failf "expected Manifest_error, got %s" (Atome_error.Reader.to_string e)
+   | Ok _ -> Alcotest.fail "negative legendre_order_max unexpectedly accepted");
+  (* 5. Mismatched num_groups rejected with Manifest_error. *)
+  mutate_field "num_groups" (`Int 99);
+  (match Reader.read_bundle ~verify_sha256:false dir with
+   | Error (Atome_error.Reader.Manifest_error _) -> ()
+   | Error e ->
+     Alcotest.failf "expected Manifest_error, got %s" (Atome_error.Reader.to_string e)
+   | Ok _ -> Alcotest.fail "num_groups mismatch unexpectedly accepted");
+  Test_support.cleanup_bundle_dir dir
+;;
+
+(** Verifies newly hardened [Validate.validate_bundle] invariants and mixed-block
+    [Atome_error.*.equal] functions on [float#]-carrying variants. *)
+let test_validate_new_invariants_and_error_equal () =
+  let b = Synthetic.make_two_group_analytic () in
+  let u = b.nuclides.(0) in
+  (* 1. Negative legendre_order_max *)
+  (match
+     Validate.validate_bundle { b with meta = { b.meta with legendre_order_max = -1 } }
+   with
+   | Error (Atome_error.Validate.Negative_legendre_order -1) -> ()
+   | Error e -> Alcotest.fail (Atome_error.Validate.to_string e)
+   | Ok () -> Alcotest.fail "expected Negative_legendre_order");
+  (* 2. Duplicate rx_names & rx_ss_names *)
+  let dup_rx = Array.copy b.meta.rx_names in
+  dup_rx.(Array.length dup_rx - 1) <- dup_rx.(0);
+  (match Validate.validate_bundle { b with meta = { b.meta with rx_names = dup_rx } } with
+   | Error (Atome_error.Validate.Duplicate_rx_name _) -> ()
+   | Error e -> Alcotest.fail (Atome_error.Validate.to_string e)
+   | Ok () -> Alcotest.fail "expected Duplicate_rx_name");
+  let dup_ss = Array.copy b.meta.rx_ss_names in
+  dup_ss.(Array.length dup_ss - 1) <- dup_ss.(0);
+  (match
+     Validate.validate_bundle { b with meta = { b.meta with rx_ss_names = dup_ss } }
+   with
+   | Error (Atome_error.Validate.Duplicate_rx_ss_name _) -> ()
+   | Error e -> Alcotest.fail (Atome_error.Validate.to_string e)
+   | Ok () -> Alcotest.fail "expected Duplicate_rx_ss_name");
+  (* 3. Unsorted / duplicate CSR column index *)
+  let bad_csr : Types.csr_matrix =
+    { n_rows = 2
+    ; n_cols = 2
+    ; indptr = [| 0; 2; 2 |]
+    ; indices = [| 1; 0 |]
+    ; values = [| 1.0; 1.0 |]
+    }
+  in
+  let u_bad_csr =
+    { u with
+      scatter_l = [| bad_csr; u.scatter_l.(1); u.scatter_l.(2); u.scatter_l.(3) |]
+    }
+  in
+  (match
+     Validate.validate_bundle { b with nuclides = [| u_bad_csr; b.nuclides.(1) |] }
+   with
+   | Error (Atome_error.Validate.Csr_error { reason = Unsorted_column_index _; _ }) -> ()
+   | Error e -> Alcotest.fail (Atome_error.Validate.to_string e)
+   | Ok () -> Alcotest.fail "expected Unsorted_column_index");
+  (* 4. chi_matrix negative entry and unnormalized column *)
+  let neg_chi : Types.csr_matrix =
+    { n_rows = 2
+    ; n_cols = 2
+    ; indptr = [| 0; 1; 2 |]
+    ; indices = [| 0; 0 |]
+    ; values = [| -0.1; 1.1 |]
+    }
+  in
+  (match
+     Validate.validate_bundle
+       { b with nuclides = [| { u with chi_matrix = Some neg_chi }; b.nuclides.(1) |] }
+   with
+   | Error (Atome_error.Validate.Chi_matrix_negative_entry _) -> ()
+   | Error e -> Alcotest.fail (Atome_error.Validate.to_string e)
+   | Ok () -> Alcotest.fail "expected Chi_matrix_negative_entry");
+  let unnorm_chi : Types.csr_matrix =
+    { n_rows = 2
+    ; n_cols = 2
+    ; indptr = [| 0; 1; 2 |]
+    ; indices = [| 0; 0 |]
+    ; values = [| 0.3; 0.3 |]
+    }
+  in
+  let err_chi_a =
+    Validate.validate_bundle
+      { b with nuclides = [| { u with chi_matrix = Some unnorm_chi }; b.nuclides.(1) |] }
+  in
+  let err_chi_b =
+    Validate.validate_bundle
+      { b with
+        nuclides =
+          [| { u with chi_matrix = Some { unnorm_chi with values = [| 0.4; 0.4 |] } }
+           ; b.nuclides.(1)
+          |]
+      }
+  in
+  (match err_chi_a, err_chi_b with
+   | ( Error (Atome_error.Validate.Chi_matrix_column_not_normalized _ as ea)
+     , Error (Atome_error.Validate.Chi_matrix_column_not_normalized _ as eb) ) ->
+     (* Mixed-block float# equality must not raise Invalid_argument. *)
+     Alcotest.(check bool) "Validate.equal self" true (Atome_error.Validate.equal ea ea);
+     Alcotest.(check bool) "Validate.equal diff" false (Atome_error.Validate.equal ea eb)
+   | _ -> Alcotest.fail "expected Chi_matrix_column_not_normalized");
+  (* 5. Unsorted fission_yields.product_zais *)
+  let bad_fy : Types.fission_yields =
+    { incident_energies_ev = [| 1.0e6 |]
+    ; product_zais = [| 541350; 380900 |]
+    ; indep_yields = [| 0.05; 0.04 |]
+    ; cum_yields = [| 0.06; 0.05 |]
+    ; sf_product_zais = [||]
+    ; sf_yields = [||]
+    }
+  in
+  (match
+     Validate.validate_bundle
+       { b with nuclides = [| { u with fission_yields = bad_fy }; b.nuclides.(1) |] }
+   with
+   | Error (Atome_error.Validate.Unsorted_fission_product_zais _) -> ()
+   | Error e -> Alcotest.fail (Atome_error.Validate.to_string e)
+   | Ok () -> Alcotest.fail "expected Unsorted_fission_product_zais");
+  (* 6. Covariance: ascending ZAIs, factor non-negative diagonal, L L^T = rel_cov. *)
+  let mk_cov zai factor_vals : Types.nuclide_covariance =
+    { zai
+    ; n_groups = 2
+    ; reactions = [| 102 |]
+    ; rel_cov = [| 0.04; 0.0; 0.0; 0.09 |]
+    ; factor = factor_vals
+    ; clip_frobenius_rel = 0.0
+    }
+  in
+  let c_hi = mk_cov b.nuclides.(0).zai [| 0.2; 0.0; 0.0; 0.3 |] in
+  let c_lo = mk_cov b.nuclides.(1).zai [| 0.2; 0.0; 0.0; 0.3 |] in
+  (* b.nuclides.(0) is U-235 (922350) > b.nuclides.(1) Na-23 (110230), so [| c_hi; c_lo |]
+     is descending. *)
+  (match Validate.validate_bundle { b with covariances = [| c_hi; c_lo |] } with
+   | Error (Atome_error.Validate.Cov_zais_not_ascending _) -> ()
+   | Error e -> Alcotest.fail (Atome_error.Validate.to_string e)
+   | Ok () -> Alcotest.fail "expected Cov_zais_not_ascending");
+  let c_neg_diag = mk_cov b.nuclides.(0).zai [| -0.2; 0.0; 0.0; 0.3 |] in
+  (match Validate.validate_bundle { b with covariances = [| c_neg_diag |] } with
+   | Error (Atome_error.Validate.Cov_factor_negative_diagonal _) -> ()
+   | Error e -> Alcotest.fail (Atome_error.Validate.to_string e)
+   | Ok () -> Alcotest.fail "expected Cov_factor_negative_diagonal");
+  let c_bad_llt = mk_cov b.nuclides.(0).zai [| 0.5; 0.0; 0.0; 0.3 |] in
+  (match Validate.validate_bundle { b with covariances = [| c_bad_llt |] } with
+   | Error (Atome_error.Validate.Cov_factor_llt_mismatch _ as e_llt) ->
+     Alcotest.(check bool)
+       "Cov_factor_llt_mismatch equal self"
+       true
+       (Atome_error.Validate.equal e_llt e_llt)
+   | Error e -> Alcotest.fail (Atome_error.Validate.to_string e)
+   | Ok () -> Alcotest.fail "expected Cov_factor_llt_mismatch");
+  (* 7. Escape_xs mixed-block equality. *)
+  match
+    ( Escape_xs.compute_escape_xs
+        ~bell_factor:(-1.0)
+        ~mean_chord_cm:[| 1.0 |]
+        ~dancoff:[| 0.5 |]
+        ~n_groups:1
+    , Escape_xs.compute_escape_xs
+        ~bell_factor:(-2.0)
+        ~mean_chord_cm:[| 1.0 |]
+        ~dancoff:[| 0.5 |]
+        ~n_groups:1 )
+  with
+  | Error e1, Error e2 ->
+    Alcotest.(check bool) "Escape_xs.equal self" true (Atome_error.Escape_xs.equal e1 e1);
+    Alcotest.(check bool) "Escape_xs.equal diff" false (Atome_error.Escape_xs.equal e1 e2)
+  | _ -> Alcotest.fail "expected Escape_xs errors"
+;;
+
 let suite =
   [ Alcotest.test_case
       "synthetic_bundles_and_hdf5_emit"
@@ -507,6 +815,12 @@ let suite =
       `Quick
       test_escape_xs_and_external_decks
   ; Alcotest.test_case "reader_round_trip" `Quick test_reader_round_trip
+  ; Alcotest.test_case "hdf5_c23_boundaries" `Quick test_hdf5_c23_boundaries
+  ; Alcotest.test_case "reader_negative_cases" `Quick test_reader_negative_cases
+  ; Alcotest.test_case
+      "validate_new_invariants_and_error_equal"
+      `Quick
+      test_validate_new_invariants_and_error_equal
   ; QCheck_alcotest.to_alcotest qcheck_five_service_a_invariants
   ; QCheck_alcotest.to_alcotest qcheck_negative_validation_cases
   ]

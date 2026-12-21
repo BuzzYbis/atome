@@ -186,7 +186,7 @@ fn check_2g_analytic_kinf(
         .evaluate_cell_macro_xs(0, &zais, &dens, &temps, None)
         .map_err(|e| format!("2g eval: {e:?}"))?;
     let k_crate = two_group_kinf(&xs, 0).map_err(|e| format!("two_group_kinf: {e:?}"))?;
-    let s0 = &xs.sig_s0_cells[0];
+    let s0 = xs.sig_s0_cell(0);
     let sig_1_to_2 = {
         let (start, end) = csr_row_range(&s0.indptr, 1);
         let mut v = 0.0_f64;
@@ -197,9 +197,10 @@ fn check_2g_analytic_kinf(
         }
         v
     };
-    let rem1 = xs.sig_t[0] - s0.diag_entry(0);
-    let rem2 = xs.sig_t[1] - s0.diag_entry(1);
-    let k_manual = xs.nu_sig_f[0] / rem1 + (sig_1_to_2 / rem1) * (xs.nu_sig_f[1] / rem2);
+    let rem1 = xs.sig_t(0, 0) - s0.diag_entry(0);
+    let rem2 = xs.sig_t(0, 1) - s0.diag_entry(1);
+    let k_manual =
+        xs.nu_sig_f(0, 0) / rem1 + (sig_1_to_2 / rem1) * (xs.nu_sig_f(0, 1) / rem2);
     let err = (k_crate - k_manual).abs();
     if err > 1.0e-13 {
         return Err(format!(

@@ -82,23 +82,43 @@ pub const PICARD_FLOOR_ULPS_PER_SHELL: f64 = 8.0;
 // - functions section                                                                - //
 
 /// Round-off floor of the updates of an `n_shells` pin TDMA whose hottest shell is at `t_max`.
+///
+/// Returns `0.0` for non-finite or negative `t_max` so a diverging solve can never produce an
+/// infinite floor.
 #[cfg(not(creusot))]
 #[must_use]
 pub fn picard_round_off_floor(n_shells: usize, t_max: f64) -> f64 {
-    PICARD_FLOOR_ULPS_PER_SHELL
+    if !t_max.is_finite() || t_max <= 0.0 {
+        return 0.0;
+    }
+    let floor = PICARD_FLOOR_ULPS_PER_SHELL
         * crate::cast::usize_to_f64(n_shells)
         * f64::EPSILON
-        * t_max
+        * t_max;
+    if floor.is_finite() && floor >= 0.0 {
+        floor
+    } else {
+        0.0
+    }
 }
 
 /// Whether a Picard iteration stops after an update of size `max_diff` (the previous one was
 /// `prev_diff`, `f64::INFINITY` before the first): below `tol`, or at most `floor` without having
 /// shrunk, so that further updates are round-off.
+///
+/// Rejects non-finite or negative `max_diff`, non-finite or non-positive `tol`, and non-finite or
+/// negative `floor` so a corrupted or diverging iterate never falsely stops.
 #[cfg(not(creusot))]
 #[must_use]
 pub fn picard_stop_below(max_diff: f64, prev_diff: f64, tol: f64, floor: f64) -> bool {
+    if !max_diff.is_finite() || max_diff < 0.0 || !tol.is_finite() || tol <= 0.0 {
+        return false;
+    }
     if max_diff < tol {
         return true;
+    }
+    if !floor.is_finite() || floor < 0.0 || prev_diff.is_nan() {
+        return false;
     }
     max_diff <= floor && max_diff >= prev_diff
 }
@@ -140,6 +160,9 @@ mod tests {
         assert!(picard_stop(1.0e-10, 0.9e-10, 1.0e-11, n, t_max));
         assert!(!picard_stop(1.0e-9, 0.5e-9, 1.0e-11, n, t_max));
         assert!(!picard_stop(f64::NAN, f64::INFINITY, 1.0e-11, n, t_max));
+        assert!(!picard_stop(1.0e50, 1.0e10, 1.0e-11, n, f64::INFINITY));
+        assert!(!picard_stop(-1.0, f64::INFINITY, 1.0e-11, n, t_max));
+        assert!(!picard_stop_below(1.0e5, 1.0e2, 1.0e-11, f64::INFINITY));
     }
 
     #[test]
@@ -163,43 +186,41 @@ mod tests {
 mod kani_proofs {
     use super::{picard_round_off_floor, picard_stop_below};
 
-    /// For any non-negative floor and a positive tolerance: the rule stops at the tolerance, keeps
-    /// going on a shrinking update above it, stops above the tolerance only at or below the floor,
-    /// and never stops on a NaN update.
+    /// For any inputs: never stops on NaN, Inf, or negative `max_diff`; never stops on non-finite
+    /// `floor` above `tol`; stops below valid `tol`; never stops a shrinking update above `tol`.
     #[kani::proof]
     fn check_picard_stop() {
         let max_diff: f64 = kani::any();
         let prev_diff: f64 = kani::any();
         let tol: f64 = kani::any();
         let floor: f64 = kani::any();
-        kani::assume(tol.is_finite() && tol > 0.0);
-        kani::assume(floor.is_finite() && floor >= 0.0);
-        kani::assume(!prev_diff.is_nan() && prev_diff >= 0.0);
         let stop = picard_stop_below(max_diff, prev_diff, tol, floor);
-        if max_diff.is_nan() {
+        if !max_diff.is_finite() || max_diff < 0.0 || !tol.is_finite() || tol <= 0.0 {
             assert!(!stop);
         } else {
             if max_diff < tol {
                 assert!(stop);
             }
+            if max_diff >= tol
+                && (!floor.is_finite() || floor < 0.0 || prev_diff.is_nan())
+            {
+                assert!(!stop);
+            }
             if max_diff >= tol && max_diff < prev_diff {
                 assert!(!stop);
             }
             if stop && max_diff >= tol {
-                assert!(max_diff <= floor && max_diff >= prev_diff);
+                assert!(floor.is_finite() && max_diff <= floor && max_diff >= prev_diff);
             }
         }
     }
 
-    /// The round-off floor of a pin up to `4,096` shells at up to `1e5 K` is finite and
-    /// non-negative, so [`check_picard_stop`]'s floor assumption holds for every pin the solver
-    /// builds.
+    /// The round-off floor is always finite and non-negative for every `n_shells` and `t_max`
+    /// (including `NaN`, `+Inf`, `-Inf`, and negative inputs).
     #[kani::proof]
     fn check_picard_round_off_floor() {
         let n_shells: usize = kani::any();
         let t_max: f64 = kani::any();
-        kani::assume(n_shells >= 1 && n_shells <= 4_096);
-        kani::assume(t_max.is_finite() && t_max >= 0.0 && t_max <= 1.0e5);
         let floor = picard_round_off_floor(n_shells, t_max);
         assert!(floor.is_finite() && floor >= 0.0);
     }

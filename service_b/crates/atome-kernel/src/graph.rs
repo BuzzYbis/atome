@@ -113,9 +113,9 @@ pub fn expansion_preserves_mesh_graph(
 
 /// Executable expansion topology preservation guard for `RzMesh`/`Hex2dMesh`/`HexZMesh::apply_expansion`.
 #[requires(n_cells@ < u32::MAX@)]
-#[ensures(result ==> owners_after@ == owners_before@
+#[ensures(result == (owners_after@ == owners_before@
     && neighbors_after@ == neighbors_before@
-    && mesh_graph_valid(n_cells@, owners_after@, neighbors_after@))]
+    && mesh_graph_valid(n_cells@, owners_after@, neighbors_after@)))]
 #[must_use]
 pub fn verify_expansion_topology_preserved(
     n_cells: usize,

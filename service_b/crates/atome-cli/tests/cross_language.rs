@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Cross-language `OxCaml` (`service_a`) -> HDF5/JSON -> Rust (`service_b`) integration tests.
 #![allow(
     clippy::expect_used,
@@ -234,8 +236,13 @@ fn verify_ecco33_bundle() {
         )
         .expect("evaluate ECCO-33 macro XS");
     assert_eq!(xs_ecco.n_groups, 33);
-    assert!(xs_ecco.sig_t.iter().all(|&v| v.is_finite() && v > 0.0));
-    assert!(xs_ecco.d0.iter().all(|&v| v.is_finite() && v > 0.0));
+    assert!(
+        xs_ecco
+            .cell_sig_t(0)
+            .iter()
+            .all(|&v| v.is_finite() && v > 0.0)
+    );
+    assert!(xs_ecco.cell_d0(0).iter().all(|&v| v.is_finite() && v > 0.0));
 
     // Verify structural steel (Fe-56, Cr-52, Ni-58) Doppler capture broadening in groups 8..=25.
     let steel_cold = prov_ecco
@@ -258,7 +265,7 @@ fn verify_ecco33_bundle() {
         .expect("evaluate hot steel macro XS");
     for grp in 8..=25 {
         assert!(
-            steel_hot.sig_a[grp] > steel_cold.sig_a[grp],
+            steel_hot.sig_a(0, grp) > steel_cold.sig_a(0, grp),
             "expected positive steel Doppler capture broadening in group {grp}"
         );
     }
@@ -316,14 +323,14 @@ fn verify_b10_bundle() {
             .unwrap();
         let expected_sa = dens * (fc * sig_c + sig_f + sig_np + sig_na);
         assert!(
-            (xs_b10.sig_a[g] - expected_sa).abs() < 1e-12,
+            (xs_b10.sig_a(0, g) - expected_sa).abs() < 1e-12,
             "CR-X01 B-10 absorption mismatch at group {g}: got={} expected={expected_sa}",
-            xs_b10.sig_a[g]
+            xs_b10.sig_a(0, g)
         );
-        let out_s = xs_b10.sig_s0_cells[0].off_diag_column_sum(g);
-        let rem = xs_b10.sig_t[g] - xs_b10.sig_s0_cells[0].diag_entry(g);
+        let out_s = xs_b10.sig_s0_cell(0).off_diag_column_sum(g);
+        let rem = xs_b10.sig_t(0, g) - xs_b10.sig_s0_cell(0).diag_entry(g);
         assert!(
-            (rem - (xs_b10.sig_a[g] + out_s)).abs() < 1e-12,
+            (rem - (xs_b10.sig_a(0, g) + out_s)).abs() < 1e-12,
             "B-10 removal closure mismatch at group {g}"
         );
     }
@@ -378,8 +385,8 @@ fn cross_language_build_from_endf_roundtrip() {
             None,
         )
         .expect("evaluate XS from ENDF-built bundle");
-    assert!(xs.sig_t.iter().all(|&v| v.is_finite() && v > 0.0));
-    assert!(xs.d0.iter().all(|&v| v.is_finite() && v > 0.0));
+    assert!(xs.cell_sig_t(0).iter().all(|&v| v.is_finite() && v > 0.0));
+    assert!(xs.cell_d0(0).iter().all(|&v| v.is_finite() && v > 0.0));
 
     let _ = fs::remove_dir_all(&dir_endf);
 }

@@ -38,14 +38,14 @@ DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --bundle) BUNDLE_DIR="$2"; shift 2 ;;
-    --backend) BACKEND="$2"; shift 2 ;;
-    --precision) PRECISION="$2"; shift 2 ;;
-    --nem-tol) NEM_TOL="$2"; shift 2 ;;
-    --openmc-dir) OPENMC_DIR="$2"; shift 2 ;;
+    --bundle) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BUNDLE_DIR="$2"; shift 2 ;;
+    --backend) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BACKEND="$2"; shift 2 ;;
+    --precision) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; PRECISION="$2"; shift 2 ;;
+    --nem-tol) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; NEM_TOL="$2"; shift 2 ;;
+    --openmc-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OPENMC_DIR="$2"; shift 2 ;;
     --time-build) TIME_BUILD=1; shift ;;
     --full) FULL=1; shift ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --out-dir) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac
@@ -85,7 +85,7 @@ fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cache/atome/cargo_target}"
 export ATOME_PTX_CACHE_DIR="${ATOME_PTX_CACHE_DIR:-${HOME}/.cache/atome/ptx_cache}"
-export PATH="${HOME}/.cargo/bin:${PATH}"
+export PATH="${CARGO_HOME:-${HOME}/.cargo}/bin:${PATH}"
 
 if [[ -z "${ATOME_BIN:-}" ]]; then
   echo "[bench-1968] building atome-cli (${BACKEND})..."
@@ -111,8 +111,10 @@ fi
 
 # Portable millisecond wall-clock timer (macOS + Linux).
 now_ms() {
-  if date +%s%3N 2>/dev/null | grep -qE '^[0-9]{13,}$'; then
-    date +%s%3N
+  local ts
+  ts="$(date +%s%3N 2>/dev/null || true)"
+  if [[ "${ts}" =~ ^[0-9]{13,}$ ]]; then
+    printf '%s\n' "${ts}"
   else
     printf '%s000\n' "$(date +%s)"
   fi
@@ -122,6 +124,8 @@ STAGE_NAMES=()
 STAGE_BACKENDS=()
 STAGE_SECS=()
 STAGE_STATUS=()
+TOTAL_MS=0
+ANY_FAILED=0
 
 run_stage() {
   local name="$1"
@@ -137,9 +141,11 @@ run_stage() {
   "$@" || rc=$?
   t1="$(now_ms)"
   dt_ms=$(( t1 - t0 ))
+  TOTAL_MS=$(( TOTAL_MS + dt_ms ))
   dt_s="$(awk -v ms="${dt_ms}" 'BEGIN { printf "%.3f", ms / 1000.0 }')"
   local st="ok"
   if [[ "${rc}" -ne 0 ]]; then
+    ANY_FAILED=1
     if [[ "${name}" == accuracy_pass* && "${rc}" -eq 3 ]]; then
       st="gate_fail"
     else
@@ -220,13 +226,15 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   echo "==================== 1968G->33G Timing Summary ===================="
   printf "%-28s %-8s %10s  %s\n" "Stage" "Backend" "Wall (s)" "Status"
   printf "%-28s %-8s %10s  %s\n" "----------------------------" "--------" "----------" "------"
-  total_s=0
   for i in "${!STAGE_NAMES[@]}"; do
     printf "%-28s %-8s %10s  %s\n" \
       "${STAGE_NAMES[$i]}" "${STAGE_BACKENDS[$i]}" "${STAGE_SECS[$i]}" "${STAGE_STATUS[$i]}"
-    total_s="$(awk -v a="${total_s}" -v b="${STAGE_SECS[$i]}" 'BEGIN { printf "%.3f", a + b }')"
   done
+  total_s="$(awk -v ms="${TOTAL_MS}" 'BEGIN { printf "%.3f", ms / 1000.0 }')"
   printf "%-28s %-8s %10s\n" "TOTAL" "-" "${total_s}"
   echo "CSV: ${CSV}"
   echo "==================================================================="
+  if [[ "${ANY_FAILED}" -ne 0 ]]; then
+    exit 1
+  fi
 fi

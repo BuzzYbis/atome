@@ -5,14 +5,22 @@
 //! Calibrates per-`(region, group)` superhomogenization factors `mu_{r,g}` so a coarser
 //! `Tri(1)` Trigonal-Z `NEM` model reproduces the reference `Tri(k)` (typically `Tri(2)`)
 //! reaction rates and `k_eff`:
-//! - `Sigma'_{x,r,g} = mu_{r,g} * Sigma_{x,r,g}` for `t, tr, t2, a, nu_f, kappa_f`;
+//! - `Sigma'_{x,r,g} = mu_{r,g} * Sigma_{x,r,g}` for `t, tr, t2, a, nu_f, kappa_f`, and `inv_vel`;
 //! - `Sigma'_{s0,r}(g' -> g) = mu_{r,g'} * Sigma_{s0,r}(g' -> g)` (source-group scaling);
-//! - `D'_{0,r,g} = D_{0,r,g} / mu_{r,g}` and `D'_{2,r,g} = D_{2,r,g} / mu_{r,g}`.
+//! - `D'_{0,r,g} = D_{0,r,g} / mu_{r,g}` and `D'_{2,r,g} = D_{2,r,g} / mu_{r,g}` (classical
+//!   Hébert mesh-SPH convention so the global scalar closure `alpha_k` adjusts coarse leakage
+//!   `D' B^2` monotonically to match `k_ref`; contrast with lattice cell-level Bondarenko SPH in
+//!   `crate::xs`, which scales `D' = mu * D` / `Sigma_tr' = Sigma_tr / mu` per `ATOME-SPEC-01`
+//!   Eq. 3.8 to preserve homogeneous internal currents `J = -D grad(mu phi)`).
 //!
 //! At convergence, `mu_{r,g} * Phi_{Tri1}(r, g) = Phi_{ref}(r, g)` preserves every region's
-//! groupwise reaction rate and fission source while running on `4x` fewer radial nodes.
+//! groupwise reaction rate, fission source, and transient prompt lifetime while running on `4x`
+//! fewer radial nodes.
 
-use atome_data::{CsrMatrixF64, MacroXsField};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use atome_data::{CsrMatrixF64, MacroXsArrays, MacroXsField};
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::hexgeom::prism_cell_index;
 use atome_mesh::{GeometryEngine, HexSubdivision, HexZMesh};
@@ -138,6 +146,85 @@ fn dense_scatter_to_csr(
     })
 }
 
+/// Fission-rate-weighted (or volume-weighted fallback) spectrum normalization for one coarse sextant.
+fn finalize_coarsened_chi(
+    c1: usize,
+    ng: usize,
+    idel: usize,
+    inv_v: f64,
+    fiss_w_sum: f64,
+    src_fiss: (&[f64], &[f64], &[f64]),
+    dst_chi: (&mut [f64], &mut [f64], &mut [f64]),
+) {
+    let (chi_fiss, chi_p_fiss, chi_d_fiss) = src_fiss;
+    let (chi, chi_p, chi_d) = dst_chi;
+    for g in 0..ng {
+        let i1 = c1 * ng + g;
+        if fiss_w_sum > 0.0 {
+            chi[i1] = chi_fiss[g] / fiss_w_sum;
+            chi_p[i1] = chi_p_fiss[g] / fiss_w_sum;
+        } else {
+            chi[i1] *= inv_v;
+            chi_p[i1] *= inv_v;
+        }
+    }
+    for d in 0..idel {
+        for g in 0..ng {
+            let dst_i = (c1 * idel + d) * ng + g;
+            if fiss_w_sum > 0.0 {
+                chi_d[dst_i] = chi_d_fiss[d * ng + g] / fiss_w_sum;
+            } else {
+                chi_d[dst_i] *= inv_v;
+            }
+        }
+    }
+}
+
+/// Returns `Some(cell_to_state)` when every `Tri(k)` sextant's `k^2` children share a single
+/// state index in `xs_k`, enabling `O(n_cells)` remapping with zero averaging or duplication.
+fn try_uniform_sextant_state_map(
+    xs_k: &MacroXsField,
+    nz: usize,
+    n_hex: usize,
+    cph_k: usize,
+    children_per_sex: usize,
+) -> Result<Option<Vec<u32>>, NeutronicsError> {
+    let mut uniform_c2s = Vec::with_capacity(nz * n_hex * 6);
+    for iz in 0..nz {
+        for sa in 0..n_hex {
+            for sex in 0..6_usize {
+                let first_ck =
+                    prism_cell_index(iz, sa, sex * children_per_sex, n_hex, cph_k)
+                        .ok_or_else(|| {
+                            NeutronicsError::InvalidInput(
+                                "Tri(k) cell index overflow".to_owned(),
+                            )
+                        })?;
+                let s0 = xs_k.cell_to_state()[first_ck];
+                for j in 1..children_per_sex {
+                    let ck = prism_cell_index(
+                        iz,
+                        sa,
+                        sex * children_per_sex + j,
+                        n_hex,
+                        cph_k,
+                    )
+                    .ok_or_else(|| {
+                        NeutronicsError::InvalidInput(
+                            "Tri(k) cell index overflow".to_owned(),
+                        )
+                    })?;
+                    if xs_k.cell_to_state()[ck] != s0 {
+                        return Ok(None);
+                    }
+                }
+                uniform_c2s.push(s0);
+            }
+        }
+    }
+    Ok(Some(uniform_c2s))
+}
+
 /// Coarsens a `MacroXsField` defined on a `Tri(k)` `HexZMesh` to the matching `Tri(1)` mesh
 /// by volume-weighted averaging over each sextant's `k^2` child triangles.
 ///
@@ -203,6 +290,14 @@ pub fn coarsen_macro_xs_tri_k_to_tri1(
     let vols_k = tri_k_mesh.cell_volumes();
     let children_per_sex = k * k;
 
+    if let Some(uniform_c2s) =
+        try_uniform_sextant_state_map(xs_k, nz, n_hex, cph_k, children_per_sex)?
+    {
+        return xs_k
+            .with_cell_to_state(uniform_c2s)
+            .map_err(NeutronicsError::Data);
+    }
+
     let mut sig_t = vec![0.0_f64; nc1 * ng];
     let mut sig_tr = vec![0.0_f64; nc1 * ng];
     let mut sig_t2 = vec![0.0_f64; nc1 * ng];
@@ -217,7 +312,7 @@ pub fn coarsen_macro_xs_tri_k_to_tri1(
     let mut chi_d = vec![0.0_f64; nc1 * idel * ng];
     let mut beta_i = vec![0.0_f64; nc1 * idel];
     let mut inv_vel = vec![0.0_f64; nc1 * ng];
-    let mut sig_s0_cells = Vec::with_capacity(nc1);
+    let mut sig_s0 = Vec::with_capacity(nc1);
     let mut s_dense = vec![0.0_f64; ng * ng];
 
     for iz in 0..nz {
@@ -228,6 +323,10 @@ pub fn coarsen_macro_xs_tri_k_to_tri1(
                 })?;
                 s_dense.fill(0.0);
                 let mut v_sum = 0.0_f64;
+                let mut fiss_w_sum = 0.0_f64;
+                let mut chi_fiss = vec![0.0_f64; ng];
+                let mut chi_p_fiss = vec![0.0_f64; ng];
+                let mut chi_d_fiss = vec![0.0_f64; idel * ng];
                 for j in 0..children_per_sex {
                     let sub_k = sex * children_per_sex + j;
                     let ck = prism_cell_index(iz, sa, sub_k, n_hex, cph_k).ok_or_else(
@@ -237,32 +336,50 @@ pub fn coarsen_macro_xs_tri_k_to_tri1(
                             )
                         },
                     )?;
+                    let sk = xs_k.state_of_cell(ck);
                     let w = vols_k[ck];
                     v_sum += w;
+                    let mut nsf_sum_ck = 0.0_f64;
                     for g in 0..ng {
                         let i1 = c1 * ng + g;
-                        let ik = ck * ng + g;
-                        sig_t[i1] += w * xs_k.sig_t[ik];
-                        sig_tr[i1] += w * xs_k.sig_tr[ik];
-                        sig_t2[i1] += w * xs_k.sig_t2[ik];
-                        d0[i1] += w * xs_k.d0[ik];
-                        d2[i1] += w * xs_k.d2[ik];
-                        sig_a[i1] += w * xs_k.sig_a[ik];
-                        nu_sig_f[i1] += w * xs_k.nu_sig_f[ik];
-                        kappa_prompt_sig_f[i1] += w * xs_k.kappa_prompt_sig_f[ik];
-                        kappa_decay_sig_f[i1] += w * xs_k.kappa_decay_sig_f[ik];
-                        chi[i1] += w * xs_k.chi[ik];
-                        chi_p[i1] += w * xs_k.chi_p[ik];
-                        inv_vel[i1] += w * xs_k.inv_vel[ik];
+                        let ik = sk * ng + g;
+                        sig_t[i1] += w * xs_k.state_sig_t()[ik];
+                        sig_tr[i1] += w * xs_k.state_sig_tr()[ik];
+                        sig_t2[i1] += w * xs_k.state_sig_t2()[ik];
+                        d0[i1] += w * xs_k.state_d0()[ik];
+                        d2[i1] += w * xs_k.state_d2()[ik];
+                        sig_a[i1] += w * xs_k.state_sig_a()[ik];
+                        nu_sig_f[i1] += w * xs_k.state_nu_sig_f()[ik];
+                        nsf_sum_ck += xs_k.state_nu_sig_f()[ik];
+                        kappa_prompt_sig_f[i1] += w * xs_k.state_kappa_prompt_sig_f()[ik];
+                        kappa_decay_sig_f[i1] += w * xs_k.state_kappa_decay_sig_f()[ik];
+                        chi[i1] += w * xs_k.state_chi()[ik];
+                        chi_p[i1] += w * xs_k.state_chi_p()[ik];
+                        inv_vel[i1] += w * xs_k.state_inv_vel()[ik];
                     }
-                    for d in 0..idel {
-                        beta_i[c1 * idel + d] += w * xs_k.beta_i[ck * idel + d];
+                    let wf = w * nsf_sum_ck;
+                    if wf > 0.0 {
+                        fiss_w_sum += wf;
                         for g in 0..ng {
-                            chi_d[(c1 * idel + d) * ng + g] +=
-                                w * xs_k.chi_d[(ck * idel + d) * ng + g];
+                            let ik = sk * ng + g;
+                            chi_fiss[g] += wf * xs_k.state_chi()[ik];
+                            chi_p_fiss[g] += wf * xs_k.state_chi_p()[ik];
+                        }
+                        for d in 0..idel {
+                            for g in 0..ng {
+                                chi_d_fiss[d * ng + g] +=
+                                    wf * xs_k.state_chi_d()[(sk * idel + d) * ng + g];
+                            }
                         }
                     }
-                    let mat = &xs_k.sig_s0_cells[ck];
+                    for d in 0..idel {
+                        beta_i[c1 * idel + d] += w * xs_k.state_beta_i()[sk * idel + d];
+                        for g in 0..ng {
+                            chi_d[(c1 * idel + d) * ng + g] +=
+                                w * xs_k.state_chi_d()[(sk * idel + d) * ng + g];
+                        }
+                    }
+                    let mat = &xs_k.state_sig_s0()[sk];
                     for dst in 0..ng {
                         let start = u32_to_usize(mat.indptr[dst]);
                         let end = u32_to_usize(mat.indptr[dst + 1]);
@@ -289,44 +406,51 @@ pub fn coarsen_macro_xs_tri_k_to_tri1(
                     nu_sig_f[i1] *= inv_v;
                     kappa_prompt_sig_f[i1] *= inv_v;
                     kappa_decay_sig_f[i1] *= inv_v;
-                    chi[i1] *= inv_v;
-                    chi_p[i1] *= inv_v;
                     inv_vel[i1] *= inv_v;
                 }
                 for d in 0..idel {
                     beta_i[c1 * idel + d] *= inv_v;
-                    for g in 0..ng {
-                        chi_d[(c1 * idel + d) * ng + g] *= inv_v;
-                    }
                 }
+                finalize_coarsened_chi(
+                    c1,
+                    ng,
+                    idel,
+                    inv_v,
+                    fiss_w_sum,
+                    (&chi_fiss, &chi_p_fiss, &chi_d_fiss),
+                    (&mut chi, &mut chi_p, &mut chi_d),
+                );
                 for v in &mut s_dense {
                     *v *= inv_v;
                 }
-                sig_s0_cells.push(dense_scatter_to_csr(&s_dense, ng)?);
+                sig_s0.push(Arc::new(dense_scatter_to_csr(&s_dense, ng)?));
             }
         }
     }
 
-    Ok(MacroXsField {
-        n_cells: nc1,
-        n_groups: ng,
-        delayed_groups: idel,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    })
+    MacroXsField::from_cell_arrays(
+        nc1,
+        ng,
+        idel,
+        MacroXsArrays {
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f,
+            kappa_prompt_sig_f,
+            kappa_decay_sig_f,
+            chi,
+            chi_p,
+            chi_d,
+            beta_i,
+            inv_vel,
+            sig_s0,
+        },
+    )
+    .map_err(NeutronicsError::Data)
 }
 
 /// Applies per-`(region, group)` equivalence factors `mu_rg` (length `n_regions * n_groups`)
@@ -363,34 +487,52 @@ pub fn apply_region_sph_to_macro_xs(
         }
     }
 
-    let mut out = base_xs.clone();
+    // Deduplicate `(base_state, region)` pairs so state-indexed compression is preserved.
+    let mut pair_to_new: HashMap<(u32, usize), u32> = HashMap::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut new_c2s = Vec::with_capacity(nc);
     for (c, &r) in region_of_cell.iter().enumerate() {
         if r >= n_regions {
             return Err(NeutronicsError::InvalidInput(format!(
                 "cell {c} region {r} >= n_regions {n_regions}"
             )));
         }
+        let s_u32 = base_xs.cell_to_state()[c];
+        let next = usize_to_u32(pairs.len())?;
+        let new_s = *pair_to_new.entry((s_u32, r)).or_insert_with(|| {
+            pairs.push((u32_to_usize(s_u32), r));
+            next
+        });
+        new_c2s.push(new_s);
+    }
+
+    let idel = base_xs.delayed_groups;
+    let mut states = Vec::with_capacity(pairs.len());
+    for &(s_old, r) in &pairs {
+        let mut st = base_xs.extract_state(s_old);
         let mu_r = &mu_rg[r * ng..(r + 1) * ng];
         for (g, &mu) in mu_r.iter().enumerate().take(ng) {
-            let idx = c * ng + g;
-            out.sig_t[idx] *= mu;
-            out.sig_tr[idx] *= mu;
-            out.sig_t2[idx] *= mu;
+            st.sig_t[g] *= mu;
+            st.sig_tr[g] *= mu;
+            st.sig_t2[g] *= mu;
             // Scale D0/D2 by 1/mu so `D = c / Sigma_tr` stays exact under any transport convention.
-            out.d0[idx] /= mu;
-            out.d2[idx] /= mu;
-            out.sig_a[idx] *= mu;
-            out.nu_sig_f[idx] *= mu;
-            out.kappa_prompt_sig_f[idx] *= mu;
-            out.kappa_decay_sig_f[idx] *= mu;
+            st.d0[g] /= mu;
+            st.d2[g] /= mu;
+            st.sig_a[g] *= mu;
+            st.nu_sig_f[g] *= mu;
+            st.kappa_prompt_sig_f[g] *= mu;
+            st.kappa_decay_sig_f[g] *= mu;
+            // Scale inverse neutron speed `1/v` by `mu` so transient kinetics stays consistent.
+            st.inv_vel[g] *= mu;
         }
-        let mat = &mut out.sig_s0_cells[c];
+        let mat = Arc::make_mut(&mut st.sig_s0);
         for pos in 0..mat.values.len() {
             let src_g = u32_to_usize(mat.indices[pos]);
             mat.values[pos] *= mu_r[src_g];
         }
+        states.push(st);
     }
-    Ok(out)
+    MacroXsField::from_states(new_c2s, ng, idel, &states).map_err(NeutronicsError::Data)
 }
 
 /// Computes normalized per-`(region, group)` volume-integrated scalar flux `[n_regions * ng]`,
@@ -399,7 +541,7 @@ pub fn apply_region_sph_to_macro_xs(
 fn region_group_flux_integral(
     vols: &[f64],
     region_of_cell: &[usize],
-    nu_sig_f: &[f64],
+    xs: &MacroXsField,
     cell_g_phi0: &[f64],
     n_regions: usize,
     ng: usize,
@@ -408,11 +550,12 @@ fn region_group_flux_integral(
     let mut fiss_tot = 0.0_f64;
     let mut phi_tot = 0.0_f64;
     for (c, (&v, &r)) in vols.iter().zip(region_of_cell).enumerate() {
-        for g in 0..ng {
+        let nsf_c = xs.cell_nu_sig_f(c);
+        for (g, &nsf) in nsf_c.iter().enumerate().take(ng) {
             let idx = c * ng + g;
             let iv = v * cell_g_phi0[idx];
             out[r * ng + g] += iv;
-            fiss_tot += iv * nu_sig_f[idx];
+            fiss_tot += iv * nsf;
             phi_tot += iv;
         }
     }
@@ -476,7 +619,7 @@ pub fn calibrate_tri1_mesh_sph(
     let phi_ref = region_group_flux_integral(
         ref_mesh.cell_volumes(),
         ref_regions,
-        &ref_xs.nu_sig_f,
+        ref_xs,
         ref_phi0,
         n_regions,
         ng,
@@ -503,6 +646,8 @@ pub fn calibrate_tri1_mesh_sph(
     }
     let mut prev_mu = vec![1.0_f64; n_regions * ng];
     let mut prev_eff_pt = vec![0.0_f64; n_regions * ng];
+    let mut prev_shape_step = vec![0.0_f64; n_regions * ng];
+    let mut bin_damping = vec![cfg.damping; n_regions * ng];
     let mut has_prev = vec![false; n_regions * ng];
     let mut warm: Option<NemWarmState> = None;
     let mut k_tri1 = ref_k;
@@ -510,7 +655,17 @@ pub fn calibrate_tri1_mesh_sph(
     let mut max_rel_flux_err = f64::INFINITY;
     let mut max_mu_delta = f64::INFINITY;
     let mut iters = 0_usize;
+    let mut converged = false;
     let mut phi_buf = vec![0.0_f64; nc1 * ng];
+
+    // Keep inner NEM solves at least 10x tighter than the outer SPH targets so inner solver
+    // noise never stalls `dk_pcm` or `max_mu_delta` above `cfg.tol_k_pcm` / `cfg.tol_mu_rel`.
+    let inner_tol = EigenTol {
+        k_tol: tol.k_tol.min((cfg.tol_k_pcm * 1.0e-6).max(1.0e-11)),
+        flux_tol: tol.flux_tol.min((cfg.tol_mu_rel * 0.1).max(1.0e-10)),
+        fiss_tol: tol.fiss_tol.min((cfg.tol_mu_rel * 0.1).max(1.0e-10)),
+        inner_floor: tol.inner_floor.min(1.0e-11),
+    };
 
     for it in 1..=cfg.max_iter {
         iters = it;
@@ -518,7 +673,7 @@ pub fn calibrate_tri1_mesh_sph(
         let (sol, next_warm) = nem.solve_eigenvalue_warm(
             tri1_mesh,
             &xs_sph,
-            tol,
+            &inner_tol,
             Some(&setup),
             warm.as_ref(),
             None,
@@ -534,7 +689,7 @@ pub fn calibrate_tri1_mesh_sph(
         let phi_t1 = region_group_flux_integral(
             vols_1,
             tri1_regions,
-            &xs_sph.nu_sig_f,
+            &xs_sph,
             &phi_buf,
             n_regions,
             ng,
@@ -598,8 +753,33 @@ pub fn calibrate_tri1_mesh_sph(
                     mu_shape[idx] = 1.0;
                     continue;
                 }
-                let updated = (1.0 - cfg.damping) * mu_shape[idx]
-                    + cfg.damping * (raw_target[idx] * t_norm);
+                let step = raw_target[idx] * t_norm - mu_shape[idx];
+                let prev = prev_shape_step[idx];
+                if prev * step < 0.0 {
+                    // Sign flip: halve relaxation to damp oscillation.
+                    bin_damping[idx] = (bin_damping[idx].min(cfg.damping) * 0.5).max(0.2);
+                } else if prev != 0.0 {
+                    let r = step.abs() / prev.abs();
+                    if (0.5..=0.96).contains(&r) {
+                        // Monotone slow contraction: damped Aitken acceleration.
+                        let w_opt =
+                            (0.75 * bin_damping[idx] / (1.0 - r)).clamp(cfg.damping, 3.0);
+                        bin_damping[idx] =
+                            (0.5 * bin_damping[idx] + 0.5 * w_opt).min(3.0);
+                    }
+                }
+                prev_shape_step[idx] = step;
+                let raw_shape = mu_shape[idx] + bin_damping[idx] * step;
+                let bounded_shape = if raw_shape.is_finite() && raw_shape <= 0.0 {
+                    cfg.mu_min
+                } else {
+                    raw_shape
+                };
+                let updated = atome_kernel::transport::clamp_sph_factor_f64(
+                    bounded_shape,
+                    cfg.mu_min,
+                    cfg.mu_max,
+                )?;
                 mu_shape[idx] = updated;
                 damped_wt_sum += pr * updated;
             }
@@ -615,13 +795,15 @@ pub fn calibrate_tri1_mesh_sph(
 
         // 2. Global leakage closure on `alpha_k`: raising alpha_k shrinks `D' = D / mu`,
         //    reducing leakage and raising `k_tri1` (so `dk_pcm` rises strictly with `alpha_k`).
-        let fallback =
-            (alpha_k * (ref_k / k_tri1).powf(0.5)).clamp(cfg.mu_min, cfg.mu_max);
+        //    Fallback assumes ~30,000 pcm/unit leakage sensitivity when secant slope is noisy.
+        let fallback = (alpha_k - dk_pcm / 3.0e4)
+            .clamp(alpha_k * 0.9, alpha_k * 1.1)
+            .clamp(cfg.mu_min, cfg.mu_max);
         let next_alpha = if let Some((a_prev, dk_prev)) = prev_secant
             && (alpha_k - a_prev).abs() > 1.0e-10
         {
             let slope = (dk_pcm - dk_prev) / (alpha_k - a_prev);
-            if slope.is_finite() && slope > 1.0 {
+            if slope.is_finite() && slope > 100.0 {
                 (alpha_k - dk_pcm / slope).clamp(alpha_k * 0.9, alpha_k * 1.1)
             } else {
                 fallback
@@ -630,7 +812,16 @@ pub fn calibrate_tri1_mesh_sph(
             fallback
         };
         prev_secant = Some((alpha_k, dk_pcm));
-        alpha_k = next_alpha.clamp(cfg.mu_min, cfg.mu_max);
+        let bounded_alpha = if next_alpha.is_finite() && next_alpha <= 0.0 {
+            cfg.mu_min
+        } else {
+            next_alpha
+        };
+        alpha_k = atome_kernel::transport::clamp_sph_factor_f64(
+            bounded_alpha,
+            cfg.mu_min,
+            cfg.mu_max,
+        )?;
 
         max_mu_delta = 0.0;
         for (idx, (&pr, &pt)) in phi_ref.iter().zip(&phi_t1).enumerate() {
@@ -638,7 +829,11 @@ pub fn calibrate_tri1_mesh_sph(
                 next_mu[idx] = 1.0;
                 continue;
             }
-            let cand = (alpha_k * mu_shape[idx]).clamp(cfg.mu_min, cfg.mu_max);
+            let cand = atome_kernel::transport::clamp_sph_factor_f64(
+                alpha_k * mu_shape[idx],
+                cfg.mu_min,
+                cfg.mu_max,
+            )?;
             max_mu_delta = max_mu_delta.max((cand / mu_rg[idx] - 1.0).abs());
             next_mu[idx] = cand;
         }
@@ -653,12 +848,21 @@ pub fn calibrate_tri1_mesh_sph(
             nodal_updates = sol.nodal_updates,
             "mesh-SPH iteration"
         );
-        if (dk_pcm.abs() <= cfg.tol_k_pcm && max_mu_delta <= cfg.tol_mu_rel)
-            || it == cfg.max_iter
-        {
+        if dk_pcm.abs() <= cfg.tol_k_pcm && max_mu_delta <= cfg.tol_mu_rel {
+            converged = true;
+            break;
+        }
+        if it == cfg.max_iter {
             break;
         }
         mu_rg.copy_from_slice(&next_mu);
+    }
+
+    if !converged {
+        return Err(NeutronicsError::NonConverged(format!(
+            "mesh-SPH calibration did not converge in {} iterations (dk_pcm={dk_pcm:+.3}, max_mu_delta={max_mu_delta:.3e})",
+            cfg.max_iter
+        )));
     }
 
     Ok(MeshSphResult {
@@ -695,7 +899,7 @@ mod tests {
             .iter()
             .map(|c| usize::from(hex_ring_of(c.q, c.r) > 0))
             .collect();
-        let vacuum = BoundaryCond::Albedo(vec![0.0_f64; 2]);
+        let vacuum = BoundaryCond::Vacuum;
         let b2d = Hex2dMesh::new(&coords, &reg2d, 18.0, subdiv, None, vacuum.clone())
             .expect("2d hex mesh");
         let z_edges = vec![0.0, 60.0, 120.0];
@@ -737,28 +941,33 @@ mod tests {
                 k_d.push(0.0);
                 chi.push(if g == 0 { 1.0 } else { 0.0 });
             }
-            s_cells.push(dense_scatter_to_csr(&[0.0, 0.0, s01, 0.0], ng).expect("csr"));
+            s_cells.push(Arc::new(
+                dense_scatter_to_csr(&[0.0, 0.0, s01, 0.0], ng).expect("csr"),
+            ));
         }
-        let xs = MacroXsField {
-            n_cells: nc,
-            n_groups: ng,
-            delayed_groups: 0,
-            sig_t,
-            sig_tr,
-            sig_t2,
-            d0,
-            d2,
-            sig_a,
-            nu_sig_f,
-            kappa_prompt_sig_f: k_p,
-            kappa_decay_sig_f: k_d,
-            chi_p: chi.clone(),
-            chi,
-            chi_d: Vec::new(),
-            beta_i: Vec::new(),
-            inv_vel: vec![1.0e-8; nc * ng],
-            sig_s0_cells: s_cells,
-        };
+        let xs = MacroXsField::from_cell_arrays(
+            nc,
+            ng,
+            0,
+            MacroXsArrays {
+                sig_t,
+                sig_tr,
+                sig_t2,
+                d0,
+                d2,
+                sig_a,
+                nu_sig_f,
+                kappa_prompt_sig_f: k_p,
+                kappa_decay_sig_f: k_d,
+                chi_p: chi.clone(),
+                chi,
+                chi_d: Vec::new(),
+                beta_i: Vec::new(),
+                inv_vel: vec![1.0e-8; nc * ng],
+                sig_s0: s_cells,
+            },
+        )
+        .unwrap();
         (mesh, xs, regs3d)
     }
 
@@ -769,6 +978,57 @@ mod tests {
         let scaled =
             apply_region_sph_to_macro_xs(&xs, &regs, &mu).expect("apply unit mu");
         assert_eq!(scaled, xs);
+        let mu2 = vec![1.25_f64; 2 * xs.n_groups];
+        let scaled2 =
+            apply_region_sph_to_macro_xs(&xs, &regs, &mu2).expect("apply 1.25 mu");
+        for (a, b) in scaled2.state_inv_vel().iter().zip(xs.state_inv_vel()) {
+            assert!((a - 1.25 * b).abs() < 1.0e-22);
+        }
+    }
+
+    #[test]
+    fn mesh_sph_returns_non_converged_when_max_iter_exhausted() {
+        let (mesh2, xs2, regs2) = seven_hex_2g_fixture(HexSubdivision::Tri(2));
+        let (mesh1, _, regs1) = seven_hex_2g_fixture(HexSubdivision::Tri(1));
+        let xs1 = coarsen_macro_xs_tri_k_to_tri1(&mesh2, &mesh1, &xs2).expect("coarsen");
+        let nem = TrigonalNemSolver::new(TrigonalNemConfig {
+            mode: TransportMode::TransportSp3,
+            tl_order: TransverseLeakageOrder::Quadratic,
+            d_hat_tol: 1.0e-9,
+            max_nodal_iters: 120,
+            ..Default::default()
+        });
+        let tol = EigenTol::production();
+        let ref_sol = nem.solve_eigenvalue(&mesh2, &xs2, &tol).expect("tri2 ref");
+        let ng = xs2.n_groups;
+        let mut ref_phi0 = vec![0.0_f64; mesh2.num_cells() * ng];
+        for c in 0..mesh2.num_cells() {
+            for g in 0..ng {
+                ref_phi0[c * ng + g] =
+                    ref_sol.nem_operator.scalar_flux_at(&ref_sol.flux.0, g, c);
+            }
+        }
+        let cfg = MeshSphConfig {
+            max_iter: 1,
+            tol_k_pcm: 1.0e-9,
+            tol_mu_rel: 1.0e-12,
+            ..MeshSphConfig::default()
+        };
+        let err = calibrate_tri1_mesh_sph(
+            &mesh2,
+            &xs2,
+            &regs2,
+            ref_sol.keff,
+            &ref_phi0,
+            &mesh1,
+            &xs1,
+            &regs1,
+            2,
+            &nem,
+            &tol,
+            &cfg,
+        );
+        assert!(matches!(err, Err(NeutronicsError::NonConverged(_))));
     }
 
     #[test]

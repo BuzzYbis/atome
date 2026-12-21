@@ -3,7 +3,6 @@
 //! Multi-preset (`CMP`, `C1D`, `Nominal`) Superphénix start-up and continuous-energy (`CE`)
 //! `OpenMC` `C - E` validation driver (`spx-ce-bench`).
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -323,11 +322,7 @@ fn compute_c3_folding_metrics(
     let is_mox = |z: AssemblyZone| {
         matches!(z, AssemblyZone::InnerCoreMox | AssemblyZone::OuterCoreMox)
     };
-    let qr_map: HashMap<(i32, i32), usize> = map
-        .assemblies
-        .iter()
-        .map(|sa| ((sa.q, sa.r), sa.index))
-        .collect();
+    let qr_map = crate::pin_tilt::build_qr_map(map);
     let (mut sq_a, mut sq_e, mut sq_fold) = (0.0_f64, 0.0_f64, 0.0_f64);
     let (mut max_e, mut max_fold, mut count_mox) = (0.0_f64, 0.0_f64, 0_usize);
 
@@ -428,22 +423,31 @@ pub(crate) fn resolve_preset_statepoint(
     None
 }
 
+/// ARO/ARI cross sections, eigenvalues, and warm flux bracketing critical `SCP` insertion.
+struct RodBracket<'a> {
+    xs_aro: &'a MacroXsField,
+    xs_ari: &'a MacroXsField,
+    k_aro: f64,
+    k_ari: f64,
+    phi_aro: &'a FluxVec,
+}
+
 /// Brackets and bisects the critical `SCP` insertion fraction in `[0, 1]` between `ARO` and `ARI`,
 /// returning `(status, insertion_frac, k_eff)` (or `SUBCRITICAL_ARO` / `SUPERCRITICAL_ARI`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "critical insertion search shares ARO/ARI cross sections and warm flux"
-)]
 fn search_critical_scp_ins(
     ctx: &SpxSolveCtx<'_>,
     map: &CoreMap,
     ax_kinds: &[AxialZoneKind],
-    xs_aro: &MacroXsField,
-    xs_ari: &MacroXsField,
-    (k_aro, k_ari): (f64, f64),
-    phi_aro: &FluxVec,
+    bracket: &RodBracket<'_>,
     backend: &mut ComputeBackend,
 ) -> Result<(String, f64, f64), String> {
+    let (xs_aro, xs_ari, k_aro, k_ari, phi_aro) = (
+        bracket.xs_aro,
+        bracket.xs_ari,
+        bracket.k_aro,
+        bracket.k_ari,
+        bracket.phi_aro,
+    );
     if k_aro < 1.0 {
         return Ok(("SUBCRITICAL_ARO".to_string(), 0.0, k_aro));
     }
@@ -563,7 +567,7 @@ pub(crate) fn write_power_comparison_outputs(
         map.pitch_cold_cm,
         HexSubdivision::Hex1,
         None,
-        BoundaryCond::Albedo(vec![0.0; 1]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("ce power plot 2d mesh: {e:?}"))?;
     let title = format!(
@@ -705,10 +709,6 @@ struct RodStatesOut {
 
 /// Solves `ARO`, `ARI`, inner-6, outer-15, `SAC-3`, and optional critical `SCP` insertion states
 /// for a single Superphénix preset.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "solves ARO, ARI, inner-6, outer-15, SAC-3, and critical SCP insertion for one preset"
-)]
 fn solve_preset_rods_and_crit(
     ctx: &SpxSolveCtx<'_>,
     map: &CoreMap,
@@ -776,16 +776,14 @@ fn solve_preset_rods_and_crit(
     )?;
 
     let (crit_status, crit_ins, k_crit) = if opts.critical_search {
-        search_critical_scp_ins(
-            ctx,
-            map,
-            ax_kinds,
-            &xs_aro,
-            &xs_ari,
-            (k_aro, k_ari),
-            &phi_aro,
-            backend,
-        )?
+        let bracket = RodBracket {
+            xs_aro: &xs_aro,
+            xs_ari: &xs_ari,
+            k_aro,
+            k_ari,
+            phi_aro: &phi_aro,
+        };
+        search_critical_scp_ins(ctx, map, ax_kinds, &bracket, backend)?
     } else {
         ("SKIPPED".to_string(), 0.0, k_aro)
     };
@@ -805,10 +803,6 @@ fn solve_preset_rods_and_crit(
 
 /// Builds the preset core mesh, solves all control-bank configurations, evaluates optional `OpenMC`
 /// `CE` comparisons, and computes bank worths and rod shadowing `[pcm]`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "evaluates one Superphénix preset against ARO/ARI/critical banks and optional OpenMC statepoint"
-)]
 fn run_preset_ce_eval(
     out_dir: &Path,
     preset: SpxCorePreset,

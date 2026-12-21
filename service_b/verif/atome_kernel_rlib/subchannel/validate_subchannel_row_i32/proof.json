@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_validate_subchannel_row_i32": {
+        "prover": "alt-ergo",
+        "time": 0.103
+      }
+    }
+  }
+}

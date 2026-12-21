@@ -162,18 +162,11 @@ fn export_viz_hexz_outputs(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal RZ viz export helper takes mesh, dimensions, SP3 fields, and precision"
-)]
 fn export_viz_rz_outputs(
     out_dir: &Path,
     rz: &RzMesh,
-    nr: usize,
-    nz: usize,
-    rz_p0h: &[f64],
-    rz_p2: &[f64],
-    rz_p0: &[f64],
+    (nr, nz): (usize, usize),
+    (rz_p0h, rz_p2, rz_p0): (&[f64], &[f64], &[f64]),
     prec: &SimPrecision,
 ) -> Result<(), String> {
     if !prec.skip_vtk {
@@ -308,14 +301,14 @@ pub(crate) fn run_viz_demo_with_config(
         18.0,
         HexSubdivision::Tri(tri_k),
         None,
-        BoundaryCond::Albedo(vec![0.0]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("Hex2D init: {e:?}"))?;
     let hexz = HexZMesh::new(
         hex2d,
         uniform_edges(100.0, hex_nz),
         None,
-        BoundaryCond::Albedo(vec![0.0]),
+        BoundaryCond::Vacuum,
     )
     .map_err(|e| format!("HexZ init: {e:?}"))?;
     let (hz_p0h, hz_p2, hz_p0) = solve_sp3_fixed_source(&hexz, inner_tol, backend)?;
@@ -335,11 +328,11 @@ pub(crate) fn run_viz_demo_with_config(
             ));
         }
     }
-    let rz = RzMesh::new(r_edges, z_edges, rz_regs, BoundaryCond::Albedo(vec![0.0]))
+    let rz = RzMesh::new(r_edges, z_edges, rz_regs, BoundaryCond::Vacuum)
         .map_err(|e| format!("RZ init: {e:?}"))?;
     let (rz_p0h, rz_p2, rz_p0) = solve_sp3_fixed_source(&rz, inner_tol, backend)?;
     solve_dur += t1.elapsed();
-    export_viz_rz_outputs(out_dir, &rz, nr, nz, &rz_p0h, &rz_p2, &rz_p0, prec)?;
+    export_viz_rz_outputs(out_dir, &rz, (nr, nz), (&rz_p0h, &rz_p2, &rz_p0), prec)?;
 
     let mut csv = TelemetryWriter::create(out_dir.join("timeseries.csv"))
         .map_err(|e| format!("TelemetryWriter create: {e}"))?;
@@ -448,50 +441,50 @@ pub(crate) fn demo_two_group_hexz_xs(regions: &[usize]) -> MacroXsField {
         chi_d.extend_from_slice(&[0.70, 0.30]);
         beta_i.push(beta);
         inv_vel.extend_from_slice(&[5.0e-9, 5.0e-8]);
-        sig_s0_cells.push(CsrMatrixF64 {
+        sig_s0_cells.push(std::sync::Arc::new(CsrMatrixF64 {
             n_rows: 2,
             n_cols: 2,
             indptr: vec![0, 1, 3],
             indices: vec![0, 0, 1],
             values: vec![s00, s10, s11],
-        });
+        }));
     }
 
-    MacroXsField {
+    MacroXsField::from_cell_arrays(
         n_cells,
-        n_groups: ng,
+        ng,
         delayed_groups,
-        sig_t,
-        sig_tr,
-        sig_t2,
-        d0,
-        d2,
-        sig_a,
-        nu_sig_f,
-        kappa_prompt_sig_f,
-        kappa_decay_sig_f,
-        chi,
-        chi_p,
-        chi_d,
-        beta_i,
-        inv_vel,
-        sig_s0_cells,
-    }
+        atome_data::MacroXsArrays {
+            sig_t,
+            sig_tr,
+            sig_t2,
+            d0,
+            d2,
+            sig_a,
+            nu_sig_f,
+            kappa_prompt_sig_f,
+            kappa_decay_sig_f,
+            chi,
+            chi_p,
+            chi_d,
+            beta_i,
+            inv_vel,
+            sig_s0: sig_s0_cells,
+        },
+    )
+    .unwrap_or_else(|_| MacroXsField::with_capacity(0, 0, ng, delayed_groups))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal eigen midplane heatmap helper takes mesh and flux slices"
-)]
 fn export_eigen_midplane_heatmaps(
     out_dir: &Path,
     mesh: &HexZMesh,
     nz: usize,
-    phi0_g0: &[f64],
-    adj0_g0: &[f64],
-    power_density: &[f64],
+    fields: &EigenCellFields,
     prec: &SimPrecision,
 ) -> Result<(), String> {
+    let phi0_g0 = &fields.phi0_g0;
+    let adj0_g0 = &fields.adj0_g0;
+    let power_density = &fields.power_density;
     let n2d = mesh.base_2d().num_cells();
     let eig_off = (nz / 2) * n2d;
     let eig_base = mesh.base_2d();
@@ -567,19 +560,11 @@ fn export_eigen_midplane_heatmaps(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal eigen demo export helper takes mesh, flux arrays, precision, and output directory"
-)]
 fn export_eigen_demo_outputs(
     out_dir: &Path,
     mesh: &HexZMesh,
     z_edges: &[f64],
-    phi0_g0: &[f64],
-    phi0_g1: &[f64],
-    phi2_g0: &[f64],
-    adj0_g0: &[f64],
-    power_density: &[f64],
+    fields: &EigenCellFields,
     prec: &SimPrecision,
 ) -> Result<(), String> {
     let n2d = mesh.base_2d().num_cells();
@@ -594,23 +579,23 @@ fn export_eigen_demo_outputs(
             &[
                 CellFieldView {
                     name: "phi0_g0",
-                    values: phi0_g0,
+                    values: &fields.phi0_g0,
                 },
                 CellFieldView {
                     name: "phi0_g1",
-                    values: phi0_g1,
+                    values: &fields.phi0_g1,
                 },
                 CellFieldView {
                     name: "phi2_g0",
-                    values: phi2_g0,
+                    values: &fields.phi2_g0,
                 },
                 CellFieldView {
                     name: "adj0_g0",
-                    values: adj0_g0,
+                    values: &fields.adj0_g0,
                 },
                 CellFieldView {
                     name: "power_density_w_cm3",
-                    values: power_density,
+                    values: &fields.power_density,
                 },
             ],
         )?;
@@ -620,7 +605,8 @@ fn export_eigen_demo_outputs(
     for iz in 0..nz {
         let z_mid = f64::midpoint(z_edges[iz], z_edges[iz + 1]);
         let start = iz * n2d;
-        let avg_g0 = phi0_g0[start..start + n2d].iter().sum::<f64>() / usize_to_f64(n2d);
+        let avg_g0 =
+            fields.phi0_g0[start..start + n2d].iter().sum::<f64>() / usize_to_f64(n2d);
         axial_pts.push((z_mid, avg_g0));
     }
     write_line_chart_svg(
@@ -642,15 +628,7 @@ fn export_eigen_demo_outputs(
         .map_err(|e| format!("PNG error: {e}"))?;
     }
 
-    export_eigen_midplane_heatmaps(
-        out_dir,
-        mesh,
-        nz,
-        phi0_g0,
-        adj0_g0,
-        power_density,
-        prec,
-    )
+    export_eigen_midplane_heatmaps(out_dir, mesh, nz, fields, prec)
 }
 
 #[allow(
@@ -681,7 +659,7 @@ pub(crate) fn run_solve_eigen_demo_with_config(
         .iter()
         .map(|c| usize::from(!(c.q == 0 && c.r == 0)))
         .collect();
-    let bc = BoundaryCond::Albedo(vec![0.0, 0.0]);
+    let bc = BoundaryCond::Vacuum;
     let base_2d = Hex2dMesh::new(
         &coords,
         &hex_regions,
@@ -742,17 +720,7 @@ pub(crate) fn run_solve_eigen_demo_with_config(
     let solve_dur = t0.elapsed();
 
     let fields = collect_eigen_cell_fields(&op, &norm_flux.0, &adj.flux.0);
-    export_eigen_demo_outputs(
-        out_dir,
-        &mesh,
-        &z_edges,
-        &fields.phi0_g0,
-        &fields.phi0_g1,
-        &fields.phi2_g0,
-        &fields.adj0_g0,
-        &fields.power_density,
-        prec,
-    )?;
+    export_eigen_demo_outputs(out_dir, &mesh, &z_edges, &fields, prec)?;
 
     write_kinetics_csv(
         &out_dir.join("kinetics.csv"),

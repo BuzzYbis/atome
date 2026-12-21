@@ -136,7 +136,9 @@ pub fn check_boiling_alarm_f64(
     margin_k: f64,
 ) -> Result<Kelvin, SolverErr> {
     if !t_na_k.is_finite()
+        || t_na_k <= 0.0
         || !t_sat_k.is_finite()
+        || t_sat_k <= 0.0
         || !margin_k.is_finite()
         || margin_k < 0.0
     {
@@ -168,7 +170,7 @@ pub fn check_boiling_alarm_f64(
 /// `SolverErr::MeltAlarm` if `T >= T_solidus`.
 #[cfg(not(creusot))]
 pub fn check_melt_alarm_f64(t_k: f64, t_solidus_k: f64) -> Result<Kelvin, SolverErr> {
-    if !t_k.is_finite() || !t_solidus_k.is_finite() || t_solidus_k <= 0.0 {
+    if !t_k.is_finite() || t_k <= 0.0 || !t_solidus_k.is_finite() || t_solidus_k <= 0.0 {
         return Err(channel_invalid(|| {
             format!("invalid melt check inputs: T={t_k}, T_solidus={t_solidus_k}")
         }));

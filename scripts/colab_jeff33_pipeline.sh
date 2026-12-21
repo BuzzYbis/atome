@@ -11,9 +11,14 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SERVICE_A_DIR="${ROOT_DIR}/service_a"
 SERVICE_B_DIR="${ROOT_DIR}/service_b"
+# shellcheck source=scripts/lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=scripts/lib/openmc.sh
+source "${SCRIPT_DIR}/lib/openmc.sh"
 
 # Everything runs on the runtime's local disk (Google Drive's FUSE mount is slow for the many
 # small files of NJOY, OpenMC and the extracted libraries); ATOME_JEFF33_ROOT overrides it.
@@ -23,16 +28,12 @@ else
   DEFAULT_CACHE="${ATOME_JEFF33_ROOT:-${HOME}/.cache/atome_local}"
 fi
 
-# JEFF-3.3 incident-neutron sublibrary (OECD/NEA, CC-BY-4.0) and NJOY2016 (BSD-style licence).
+# JEFF-3.3 incident-neutron sublibrary (OECD/NEA, CC-BY-4.0) and pinned NJOY2016 (BSD-style licence).
 JEFF33_URL="https://data.oecd-nea.org/api/records/bh7jn-rm903/files/JEFF33-n.tgz/content"
 JEFF33_TGZ_MD5="e540bbf95179257280c61acfa75c83de"
+JEFF33_TGZ_SHA256="${ATOME_JEFF33_SHA256:-}"
 NJOY2016_GIT="https://github.com/njoy/NJOY2016.git"
-# OpenMC (conda-forge, through the standalone micromamba executable) and the official OpenMC
-# JEFF-3.3 HDF5 library (openmc.org/data: NJOY 2016.68, 250-2500 K, jeff33.tar.xz).
-MICROMAMBA_URL="https://micro.mamba.pm/api/micromamba/linux-64/latest"
-OPENMC_SPEC="openmc=0.15.*=*nompi*"
-OPENMC_LIB_URL="https://anl.box.com/shared/static/4jwkvrr9pxlruuihcrgti75zde6g7bum.xz"
-OPENMC_LIB_BYTES=2706223740
+NJOY2016_REF="${ATOME_NJOY_REF:-2016.80}"
 
 DRY_RUN=0
 SKIP_NJOY=0
@@ -135,7 +136,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${OUT_BUNDLE}" ]]; then
-  if [[ "${WITH_COV}" -eq 1 ]]; then
+  if [[ "${RAW_1968}" -eq 1 ]]; then
+    OUT_BUNDLE="${DEFAULT_CACHE}/bundles/spx_jeff33_ecco1968_v15"
+  elif [[ "${WITH_COV}" -eq 1 ]]; then
     OUT_BUNDLE="${DEFAULT_CACHE}/bundles/spx_jeff33_ecco33_v20"
   else
     OUT_BUNDLE="${DEFAULT_CACHE}/bundles/spx_jeff33_ecco33_v15"
@@ -236,30 +239,30 @@ md5_of() {
 # Stage 0a: JEFF-3.3 ENDF-6 tapes (only the members listed in NUCLIDES are extracted).
 fetch_endf() {
   local tgz="${DATA_DIR}/JEFF33-n.tgz"
-  local members=() spec name missing=0
-  if [[ "${DRY_RUN}" -eq 0 && "${NUCLIDE_SET}" == "full" ]]; then
+  local members=() spec name missing=0 sum
+  ensure_tgz() {
+    mkdir -p "${ENDF_DIR}"
     if [[ ! -s "${tgz}" ]]; then
-      mkdir -p "${ENDF_DIR}"
       command -v curl >/dev/null 2>&1 || { echo "error: curl not found (needed by --fetch-endf)" >&2; exit 1; }
       run_cmd curl -fL --retry 3 --retry-delay 5 -o "${tgz}.part" "${JEFF33_URL}"
       run_cmd mv "${tgz}.part" "${tgz}"
     fi
-    if [[ ! -s "${ENDF_DIR}/6-C-12g.jeff33" && ! -s "${ENDF_DIR}/6-C-0g.jeff33" ]]; then
-      local c_list
-      c_list="$(tar -tzf "${tgz}" 2>/dev/null | grep -E '^(\./)?endf6/6-C-(12|0)g\.jeff33$' || true)"
-      if echo "${c_list}" | grep -q '6-C-12g\.jeff33'; then
-        NUCLIDES=("${FULL_BASE_NUCLIDES[@]}" "6012:625:6-C-12g.jeff33")
-      else
-        NUCLIDES=("${FULL_BASE_NUCLIDES[@]}" "6000:600:6-C-0g.jeff33")
-      fi
+    sum="$(md5_of "${tgz}")"
+    if [[ "${sum}" != "${JEFF33_TGZ_MD5}" ]]; then
+      echo "error: ${tgz} has MD5 ${sum}, expected ${JEFF33_TGZ_MD5} (delete it and retry)" >&2
+      exit 1
     fi
-  fi
-  for spec in "${NUCLIDES[@]}"; do
-    IFS=':' read -r _ _ name <<< "${spec}"
-    members+=("endf6/${name}")
-    [[ -s "${ENDF_DIR}/${name}" ]] || missing=1
-  done
+    if [[ -n "${JEFF33_TGZ_SHA256}" ]]; then
+      atome_verify_sha256 "${tgz}" "${JEFF33_TGZ_SHA256}" "JEFF33-n.tgz"
+    else
+      echo "[colab-jeff33] ${tgz}: MD5 ${sum} OK (SHA-256 $(atome_sha256_file "${tgz}"))"
+    fi
+  }
   if [[ "${DRY_RUN}" -eq 1 ]]; then
+    for spec in "${NUCLIDES[@]}"; do
+      IFS=':' read -r _ _ name <<< "${spec}"
+      members+=("endf6/${name}")
+    done
     printf '[dry-run] mkdir -p %s\n' "${ENDF_DIR}"
     printf '[dry-run] (unless %s exists) curl -fL --retry 3 -o %s.part %s && mv %s.part %s\n' \
       "${tgz}" "${tgz}" "${JEFF33_URL}" "${tgz}" "${tgz}"
@@ -267,23 +270,30 @@ fetch_endf() {
     printf '[dry-run] tar -xzf %s -C %s --strip-components=1 %s\n' "${tgz}" "${ENDF_DIR}" "${members[*]}"
     return 0
   fi
+  local tgz_verified=0
+  if [[ "${NUCLIDE_SET}" == "full" && ! -s "${ENDF_DIR}/6-C-12g.jeff33" && ! -s "${ENDF_DIR}/6-C-0g.jeff33" ]]; then
+    ensure_tgz
+    tgz_verified=1
+    local c_list
+    c_list="$(tar -tzf "${tgz}" 2>/dev/null | grep -E '^(\./)?endf6/6-C-(12|0)g\.jeff33$' || true)"
+    if echo "${c_list}" | grep -q '6-C-12g\.jeff33'; then
+      NUCLIDES=("${FULL_BASE_NUCLIDES[@]}" "6012:625:6-C-12g.jeff33")
+    else
+      NUCLIDES=("${FULL_BASE_NUCLIDES[@]}" "6000:600:6-C-0g.jeff33")
+    fi
+  fi
+  for spec in "${NUCLIDES[@]}"; do
+    IFS=':' read -r _ _ name <<< "${spec}"
+    members+=("endf6/${name}")
+    [[ -s "${ENDF_DIR}/${name}" ]] || missing=1
+  done
   if [[ "${missing}" -eq 0 ]]; then
     echo "[colab-jeff33] JEFF-3.3 tapes already present in ${ENDF_DIR}"
     return 0
   fi
-  mkdir -p "${ENDF_DIR}"
-  if [[ ! -s "${tgz}" ]]; then
-    command -v curl >/dev/null 2>&1 || { echo "error: curl not found (needed by --fetch-endf)" >&2; exit 1; }
-    run_cmd curl -fL --retry 3 --retry-delay 5 -o "${tgz}.part" "${JEFF33_URL}"
-    run_cmd mv "${tgz}.part" "${tgz}"
+  if [[ "${tgz_verified}" -eq 0 ]]; then
+    ensure_tgz
   fi
-  local sum
-  sum="$(md5_of "${tgz}")"
-  if [[ "${sum}" != "${JEFF33_TGZ_MD5}" ]]; then
-    echo "error: ${tgz} has MD5 ${sum}, expected ${JEFF33_TGZ_MD5} (delete it and retry)" >&2
-    exit 1
-  fi
-  echo "[colab-jeff33] ${tgz}: MD5 ${sum} OK"
   run_cmd tar -xzf "${tgz}" -C "${ENDF_DIR}" --strip-components=1 "${members[@]}"
 }
 
@@ -293,7 +303,7 @@ install_njoy() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '[dry-run] (unless %s exists) apt-get install -y gfortran cmake (only the missing ones)\n' "${bin}"
     printf '[dry-run] gfortran --version (warn on 11.3)\n'
-    printf '[dry-run] git clone --depth 1 %s %s\n' "${NJOY2016_GIT}" "${NJOY_SRC_DIR}"
+    printf '[dry-run] git clone --depth 1 --branch %s %s %s\n' "${NJOY2016_REF}" "${NJOY2016_GIT}" "${NJOY_SRC_DIR}"
     printf '[dry-run] (cd %s/build && cmake -DCMAKE_BUILD_TYPE=Release .. && make -j%s)\n' "${NJOY_SRC_DIR}" "${THREADS}"
     NJOY_BIN="${bin}"
     return 0
@@ -321,7 +331,7 @@ install_njoy() {
     echo "[colab-jeff33] warning: gfortran ${gfv}: gcc 11.3 has an internal compiler error on NJOY2016; install another gfortran if the build fails" >&2
   fi
   if [[ ! -d "${NJOY_SRC_DIR}/.git" ]]; then
-    run_cmd git clone --depth 1 "${NJOY2016_GIT}" "${NJOY_SRC_DIR}"
+    run_cmd git clone --depth 1 --branch "${NJOY2016_REF}" "${NJOY2016_GIT}" "${NJOY_SRC_DIR}"
   fi
   mkdir -p "${NJOY_SRC_DIR}/build"
   (cd "${NJOY_SRC_DIR}/build" && run_cmd cmake -DCMAKE_BUILD_TYPE=Release .. && run_cmd make -j"${THREADS}")
@@ -339,15 +349,30 @@ endf_has_section() {
 # ERRORR covariance files to process for one ENDF tape: MF33 (cross sections), MF31 (nubar)
 # and MF35/MT18 (fission spectrum: ERRORR aborts without it) when present.
 errorr_mfcovs() {
-  local f="$1" list=""
+  local f="$1"
   if [[ ! -r "${f}" ]]; then
     echo "33,31,35"
     return 0
   fi
-  if endf_has_section "${f}" 33; then list="33"; fi
-  if endf_has_section "${f}" 31; then list="${list:+${list},}31"; fi
-  if endf_has_section "${f}" 35 18; then list="${list:+${list},}35"; fi
-  echo "${list}"
+  awk '
+    {
+      mf = substr($0, 71, 2) + 0
+      mt = substr($0, 73, 3) + 0
+      if (mt > 0) {
+        if (mf == 33) h33 = 1
+        else if (mf == 31) h31 = 1
+        else if (mf == 35 && mt == 18) h35 = 1
+      }
+      if (h33 && h31 && h35) exit
+    }
+    END {
+      out = ""
+      if (h33) out = "33"
+      if (h31) out = (out == "" ? "31" : out ",31")
+      if (h35) out = (out == "" ? "35" : out ",35")
+      print out
+    }
+  ' "${f}"
 }
 
 # ERRORR output unit of a covariance file (see Service A emit-njoy-errorr-deck).
@@ -360,11 +385,7 @@ errorr_unit() {
 }
 
 json_list() {
-  local out="" p
-  for p in "$@"; do
-    out="${out:+${out}, }\"${p}\""
-  done
-  printf '%s' "${out}"
+  atome_json_list "$@"
 }
 
 njoy_version() {
@@ -382,72 +403,13 @@ fi
 
 run_cmd mkdir -p "${NJOY_DIR}" "${GENDF_DIR}" "${OPENMC_DIR}" "${JSON_DIR}" "${OUT_BUNDLE}"
 
-# Stage 0c: OpenMC (micromamba + conda-forge) and its JEFF-3.3 HDF5 library.
+# Stage 0c: OpenMC (pinned micromamba + conda-forge) and its JEFF-3.3 HDF5 library.
 install_openmc() {
-  local mamba_dir="${LOCAL_BASE}/micromamba"
-  local mamba="${mamba_dir}/bin/micromamba"
-  local env_dir="${LOCAL_BASE}/openmc_env"
-  local archive="${DATA_DIR}/jeff33_openmc_hdf5.tar.xz"
-  local lib_dir="${LOCAL_BASE}/openmc_jeff33"
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    printf '[dry-run] (unless %s exists) curl -fsSL %s | tar -xj -C %s bin/micromamba\n' "${mamba}" "${MICROMAMBA_URL}" "${mamba_dir}"
-    printf '[dry-run] (unless %s/bin/openmc runs) MAMBA_ROOT_PREFIX=%s/mamba_root %s create -y -p %s -c conda-forge "%s"\n' \
-      "${env_dir}" "${LOCAL_BASE}" "${mamba}" "${env_dir}" "${OPENMC_SPEC}"
-    printf '[dry-run] (unless %s holds an extracted library) df -h %s; curl -fL --retry 3 -C - -o %s.part %s, check %s bytes\n' \
-      "${lib_dir}" "${LOCAL_BASE}" "${archive}" "${OPENMC_LIB_URL}" "${OPENMC_LIB_BYTES}"
-    printf '[dry-run]   tar -xJf %s -C %s, then rm %s; OPENMC_CROSS_SECTIONS=<its cross_sections.xml>\n' "${archive}" "${lib_dir}" "${archive}"
-    OPENMC_BIN="${env_dir}/bin/openmc"
-    OPENMC_CROSS_SECTIONS_PATH="${lib_dir}/cross_sections.xml"
-    return 0
-  fi
-  command -v curl >/dev/null 2>&1 || { echo "error: curl is required for --install-openmc" >&2; exit 1; }
-  if [[ ! -x "${mamba}" ]]; then
-    mkdir -p "${mamba_dir}"
-    echo "[colab-jeff33] fetching micromamba into ${mamba_dir}"
-    curl -fsSL --retry 3 "${MICROMAMBA_URL}" | tar -xj -C "${mamba_dir}" bin/micromamba
-  fi
-  if ! "${env_dir}/bin/openmc" --version >/dev/null 2>&1; then
-    echo "[colab-jeff33] creating the OpenMC environment ${env_dir} (conda-forge ${OPENMC_SPEC})"
-    if ! MAMBA_ROOT_PREFIX="${LOCAL_BASE}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "${OPENMC_SPEC}"; then
-      echo "[colab-jeff33] no no-MPI build matched; taking conda-forge's default OpenMC 0.15 build"
-      MAMBA_ROOT_PREFIX="${LOCAL_BASE}/mamba_root" "${mamba}" create -y -p "${env_dir}" -c conda-forge "openmc=0.15.*"
-    fi
-  fi
-  OPENMC_BIN="${env_dir}/bin/openmc"
-  "${OPENMC_BIN}" --version | head -n 3 || { echo "error: ${OPENMC_BIN} does not run" >&2; exit 1; }
-  if [[ -n "${OPENMC_CROSS_SECTIONS:-}" ]]; then
-    echo "[colab-jeff33] using OPENMC_CROSS_SECTIONS=${OPENMC_CROSS_SECTIONS} as given"
-    return 0
-  fi
-  # An extracted library is reused as is; the archive is only fetched when there is none, and is
-  # deleted once extracted (everything is on the runtime's local disk, nothing is cached elsewhere).
-  local xs
-  xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml 2>/dev/null | head -n 1 || true)"
-  if [[ -z "${xs}" ]]; then
-    mkdir -p "${DATA_DIR}" "${lib_dir}"
-    echo "[colab-jeff33] free space on the local disk (the archive is 2.7 GB, several GB extracted):"
-    df -h "${LOCAL_BASE}" | tail -n 1 || true
-    if [[ ! -s "${archive}" ]]; then
-      echo "[colab-jeff33] downloading the OpenMC JEFF-3.3 HDF5 library (${OPENMC_LIB_BYTES} bytes) into ${archive}"
-      curl -fL --retry 3 -C - -o "${archive}.part" "${OPENMC_LIB_URL}"
-      local got
-      got="$(wc -c < "${archive}.part" | tr -d ' ')"
-      if [[ "${got}" != "${OPENMC_LIB_BYTES}" ]]; then
-        echo "error: ${archive}.part has ${got} bytes, expected ${OPENMC_LIB_BYTES} (rerun to resume)" >&2
-        exit 1
-      fi
-      mv "${archive}.part" "${archive}"
-    fi
-    echo "[colab-jeff33] extracting ${archive} into ${lib_dir} (runtime-local disk)"
-    tar -xJf "${archive}" -C "${lib_dir}"
-    xs="$(find "${lib_dir}" -maxdepth 3 -name cross_sections.xml | head -n 1 || true)"
-    if [[ -n "${xs}" ]]; then
-      rm -f "${archive}"
-    fi
-  fi
-  [[ -n "${xs}" ]] || { echo "error: no cross_sections.xml in ${archive}" >&2; exit 1; }
-  OPENMC_CROSS_SECTIONS_PATH="${xs}"
-  echo "[colab-jeff33] OPENMC_CROSS_SECTIONS=${OPENMC_CROSS_SECTIONS_PATH}"
+  atome_install_openmc_and_jeff33 \
+    "${LOCAL_BASE}" "${LOCAL_BASE}/openmc_env" "${DATA_DIR}" \
+    "${LOCAL_BASE}/openmc_jeff33" "${DRY_RUN}" "${OPENMC_CROSS_SECTIONS:-}" "colab-jeff33"
+  OPENMC_BIN="${ATOME_INSTALLED_OPENMC_BIN}"
+  OPENMC_CROSS_SECTIONS_PATH="${ATOME_INSTALLED_OPENMC_XS}"
 }
 
 if [[ "${INSTALL_OPENMC}" -eq 1 && "${SKIP_OPENMC}" -eq 0 ]]; then
@@ -456,6 +418,12 @@ fi
 
 # Stage 1: Emit NJOY2016 ECCO-33 (and optional ECCO-1968) decks via OxCaml Service A, then run
 # missing NJOY jobs in parallel across up to THREADS workers (NJOY2016 is single-threaded).
+# Skip 33G GROUPR runs when --fine-1968 is selected without --with-covariances (only 1968G GENDF
+# tapes are passed to Service A in that mode).
+NEED_33G_NJOY=1
+if [[ "${FINE_1968}" -eq 1 && ( "${WITH_COV}" -eq 0 || "${RAW_1968}" -eq 1 ) ]]; then
+  NEED_33G_NJOY=0
+fi
 GENDF_FILES=()
 FINE_GENDF_FILES=()
 MF1_MT458_FILES=()
@@ -467,7 +435,6 @@ for spec in "${NUCLIDES[@]}"; do
   gendf_path="${GENDF_DIR}/gendf_${za}.dat"
   endf_path="${ENDF_DIR}/${endf_name}"
   run_dir="${NJOY_DIR}/run_${za}"
-  GENDF_FILES+=("${gendf_path}")
   # Actinides carry MF1/MT458 (fission energy release), which build-from-endf requires.
   if [[ "${za}" -ge 90000 ]]; then
     if [[ "${DRY_RUN}" -eq 1 ]] || { [[ -r "${endf_path}" ]] && endf_has_section "${endf_path}" 1 458; }; then
@@ -475,56 +442,59 @@ for spec in "${NUCLIDES[@]}"; do
     fi
   fi
 
-  mfcovs=""
-  if [[ "${WITH_COV}" -eq 1 ]]; then
-    mfcovs="$(errorr_mfcovs "${endf_path}")"
-    if [[ ! -r "${endf_path}" ]]; then
-      echo "[colab-jeff33] ${endf_name} not readable yet: assuming ERRORR mfcov ${mfcovs}"
-    fi
-  fi
-  errorr_outputs=()
-  if [[ -n "${mfcovs}" ]]; then
-    service_a_cmd emit-njoy-errorr-deck "${za}" "${mat}" "${deck_path}" "${mfcovs}"
-    IFS=',' read -r -a mfcov_list <<< "${mfcovs}"
-    for mfcov in "${mfcov_list[@]}"; do
-      errorr_outputs+=("${mfcov}:$(errorr_unit "${mfcov}"):${GENDF_DIR}/errorr_${za}_mf${mfcov}.tape")
-    done
-  else
+  if [[ "${NEED_33G_NJOY}" -eq 1 ]]; then
+    GENDF_FILES+=("${gendf_path}")
+    mfcovs=""
     if [[ "${WITH_COV}" -eq 1 ]]; then
-      echo "[colab-jeff33] ${endf_name}: no MF31/MF33/MF35 covariance data, GROUPR only"
+      mfcovs="$(errorr_mfcovs "${endf_path}")"
+      if [[ ! -r "${endf_path}" ]]; then
+        echo "[colab-jeff33] ${endf_name} not readable yet: assuming ERRORR mfcov ${mfcovs}"
+      fi
     fi
-    service_a_cmd emit-njoy-deck "${za}" "${mat}" "${deck_path}"
-  fi
-
-  if [[ "${SKIP_NJOY}" -eq 0 ]]; then
-    if [[ "${DRY_RUN}" -eq 1 ]]; then
-      printf '[dry-run] (cd %s && ln -sf %s tape20 && %s < %s > njoy.log 2> njoy_listing.txt && cp tape25 %s)\n' \
-        "${run_dir}" "${endf_path}" "${NJOY_BIN}" "${deck_path}" "${gendf_path}"
-      for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
-        IFS=':' read -r mfcov unit tape_path <<< "${out}"
-        printf '[dry-run] cp %s/tape%s %s (ERRORR mfcov=%s, if non-empty)\n' "${run_dir}" "${unit}" "${tape_path}" "${mfcov}"
+    errorr_outputs=()
+    if [[ -n "${mfcovs}" ]]; then
+      service_a_cmd emit-njoy-errorr-deck "${za}" "${mat}" "${deck_path}" "${mfcovs}"
+      IFS=',' read -r -a mfcov_list <<< "${mfcovs}"
+      for mfcov in "${mfcov_list[@]}"; do
+        errorr_outputs+=("${mfcov}:$(errorr_unit "${mfcov}"):${GENDF_DIR}/errorr_${za}_mf${mfcov}.tape")
       done
     else
-      cached=0
-      # A cached tape counts only if the deck that made it is the one emitted now: a changed
-      # deck (e.g. UNRESR -> PURR) must reprocess, not silently reuse old tapes.
-      if [[ -s "${gendf_path}" ]] && cmp -s "${deck_path}" "${gendf_path}.deck"; then
-        cached=1
-        for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
-          IFS=':' read -r _ _ tape_path <<< "${out}"
-          [[ -e "${tape_path}" ]] || cached=0
-        done
+      if [[ "${WITH_COV}" -eq 1 ]]; then
+        echo "[colab-jeff33] ${endf_name}: no MF31/MF33/MF35 covariance data, GROUPR only"
       fi
-      if [[ "${cached}" -eq 1 ]]; then
-        echo "[colab-jeff33] reusing cached ${gendf_path}${errorr_outputs[0]+ and its ERRORR tapes}"
-      else
-        command -v "${NJOY_BIN}" >/dev/null 2>&1 || { echo "error: ${NJOY_BIN} not found (pass --install-njoy or --skip-njoy)" >&2; exit 1; }
-        [[ -r "${endf_path}" ]] || { echo "error: missing JEFF-3.3 ENDF tape ${endf_path} (pass --fetch-endf)" >&2; exit 1; }
-        err_joined=""
+      service_a_cmd emit-njoy-deck "${za}" "${mat}" "${deck_path}"
+    fi
+
+    if [[ "${SKIP_NJOY}" -eq 0 ]]; then
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        printf '[dry-run] (cd %s && ln -sf %s tape20 && %s < %s > njoy.log 2> njoy_listing.txt && cp tape25 %s)\n' \
+          "${run_dir}" "${endf_path}" "${NJOY_BIN}" "${deck_path}" "${gendf_path}"
         for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
-          err_joined="${err_joined:+${err_joined};}${out}"
+          IFS=':' read -r mfcov unit tape_path <<< "${out}"
+          printf '[dry-run] cp %s/tape%s %s (ERRORR mfcov=%s, if non-empty)\n' "${run_dir}" "${unit}" "${tape_path}" "${mfcov}"
         done
-        NJOY_JOBS+=("33g|${za}|${endf_name}|${endf_path}|${deck_path}|${run_dir}|${gendf_path}|${mfcovs}|${err_joined}")
+      else
+        cached=0
+        # A cached tape counts only if the deck that made it is the one emitted now: a changed
+        # deck (e.g. UNRESR -> PURR) must reprocess, not silently reuse old tapes.
+        if [[ -s "${gendf_path}" ]] && cmp -s "${deck_path}" "${gendf_path}.deck"; then
+          cached=1
+          for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
+            IFS=':' read -r _ _ tape_path <<< "${out}"
+            [[ -e "${tape_path}" ]] || cached=0
+          done
+        fi
+        if [[ "${cached}" -eq 1 ]]; then
+          echo "[colab-jeff33] reusing cached ${gendf_path}${errorr_outputs[0]+ and its ERRORR tapes}"
+        else
+          command -v "${NJOY_BIN}" >/dev/null 2>&1 || { echo "error: ${NJOY_BIN} not found (pass --install-njoy or --skip-njoy)" >&2; exit 1; }
+          [[ -r "${endf_path}" ]] || { echo "error: missing JEFF-3.3 ENDF tape ${endf_path} (pass --fetch-endf)" >&2; exit 1; }
+          err_joined=""
+          for out in "${errorr_outputs[@]+"${errorr_outputs[@]}"}"; do
+            err_joined="${err_joined:+${err_joined};}${out}"
+          done
+          NJOY_JOBS+=("33g|${za}|${endf_name}|${endf_path}|${deck_path}|${run_dir}|${gendf_path}|${mfcovs}|${err_joined}")
+        fi
       fi
     fi
   fi
@@ -533,7 +503,7 @@ for spec in "${NUCLIDES[@]}"; do
     fine_gendf="${WORK_DIR}/gendf_1968/gendf_${za}_1968.dat"
     fine_run_dir="${NJOY_DIR}/run_${za}_1968"
     FINE_GENDF_FILES+=("${fine_gendf}")
-    mkdir -p "${WORK_DIR}/gendf_1968"
+    run_cmd mkdir -p "${WORK_DIR}/gendf_1968"
     service_a_cmd emit-njoy-ecco1968-deck "${za}" "${mat}" "${fine_deck}"
     if [[ "${SKIP_NJOY}" -eq 0 ]]; then
       if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -675,7 +645,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] service_a pin-recon-from-openmc <rb_91/statepoint.h5> 1 rad_blanket 91 %s\n' "${RB_PR_JSON}"
   printf '[dry-run] merge %s + %s + %s -> %s (pure bash/sed)\n' "${IC_PR_JSON}" "${OC_PR_JSON}" "${RB_PR_JSON}" "${MERGED_PR_JSON}"
   printf '[dry-run] service_a sph-vw-from-openmc <scp_dimep_colorset/statepoint.h5> 1 <scp_dimep_colorset_hom/statepoint.h5> scp_abs,ic_mox,dimep_dil 33 %s --norm-region ic_mox\n' "${SPH_JSON}"
-  printf '[dry-run] config mf1_mt458_files: %s\n' "$(json_list "${MF1_MT458_FILES[@]}")"
+  printf '[dry-run] config mf1_mt458_files: %s\n' "$(json_list ${MF1_MT458_FILES[@]+"${MF1_MT458_FILES[@]}"})"
   if [[ "${WITH_COV}" -eq 1 ]]; then
     printf '[dry-run] config errorr_files (non-empty tapes only): %s\n' "$(json_list "${ERRORR_FILES[@]+"${ERRORR_FILES[@]}"}")"
   fi
@@ -812,7 +782,7 @@ cat > "${CFG_JSON}" <<EOF
   "allow_upscatter": false,
   "region_ids": ["ic_mox", "oc_mox", "rad_blanket", "ax_blanket", "scp_abs", "scp_foll", "sac_abs", "dimep_dil", "steel_refl", "na_plenum"],
   "gendf_files": [${BUILD_GENDF_JSON}],${COLLAPSE_JSON_FIELDS}
-  "mf1_mt458_files": [$(json_list "${MF1_MT458_FILES[@]}")],
+  "mf1_mt458_files": [$(json_list ${MF1_MT458_FILES[@]+"${MF1_MT458_FILES[@]}"})],
   "errorr_files": ${ERRORR_JSON_FIELD},
   "sph_json": ${SPH_JSON_FIELD},
   "sph_openmc": ${SPH_OPENMC_JSON},
@@ -825,7 +795,12 @@ EOF
 
 service_a_cmd build-from-endf "${CFG_JSON}" "${OUT_BUNDLE}"
 
-(cd "${SERVICE_B_DIR}" && run_cmd cargo run --release -p atome-cli --no-default-features --locked -- inspect-bundle "${OUT_BUNDLE}")
+ATOME_CLI_BIN="${CARGO_TARGET_DIR:-${SERVICE_B_DIR}/target}/release/atome-cli"
+if [[ "${DRY_RUN}" -eq 0 && -x "${ATOME_CLI_BIN}" ]]; then
+  run_cmd "${ATOME_CLI_BIN}" inspect-bundle "${OUT_BUNDLE}"
+else
+  (cd "${SERVICE_B_DIR}" && run_cmd cargo run --release -p atome-cli --no-default-features --locked -- inspect-bundle "${OUT_BUNDLE}")
+fi
 if [[ "${DRY_RUN}" -eq 0 ]]; then
   GLIBC_VER="$(ldd --version 2>/dev/null | head -n 1 || echo "non-glibc ($(uname -s))")"
   cat > "${OUT_BUNDLE}/PROVENANCE.txt" <<EOF

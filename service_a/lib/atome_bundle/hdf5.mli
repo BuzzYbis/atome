@@ -1,4 +1,4 @@
-(* SPDX-License-Identifier: MIT *)
+@@ (* SPDX-License-Identifier: MIT *) portable
 
 (** HDF5 read/write bindings backed by native C stubs.
 
@@ -7,8 +7,9 @@
 
 (* - types section - *)
 
-(** Opaque HDF5 file handle ([hid_t]). *)
-type file : immutable_data
+(** Opaque lifecycle-tracked HDF5 file handle backed by a C custom block with finalizer
+    and mutex-guarded closed state. *)
+type file
 
 (* - functions section - *)
 
@@ -64,6 +65,9 @@ val read_f64_shaped : file -> string -> int array * float array
 
 (** Reads a float64 dataset as a flat [float array]. *)
 val read_f64_flat : file -> string -> float array
+
+(** Reads an integer dataset as a flat [int array]. *)
+val read_int_flat : file -> string -> int array
 
 (** Reads an integer dataset as a flat [int64 array]. *)
 val read_i64_flat : file -> string -> int64 array

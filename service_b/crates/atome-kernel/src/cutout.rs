@@ -157,11 +157,11 @@ pub fn cutout_decode_local_cell(
 }
 
 /// Layer-major 3D cell index `layer * n2d + cell_2d` for an extruded variable-cells-per-SA
-/// 2D cutout mesh, returning `None` on out-of-bounds `cell_2d >= n2d` or `usize` overflow (`C34`).
+/// 2D cutout mesh, returning `None` on `usize` overflow (`C34`).
 #[requires(cell_2d@ < n2d@)]
 #[ensures(match result {
     Some(v) => v@ == layer@ * n2d@ + cell_2d@,
-    None => true,
+    None => layer@ * n2d@ + cell_2d@ > usize::MAX@,
 })]
 #[must_use]
 pub fn cutout_3d_cell_index(layer: usize, n2d: usize, cell_2d: usize) -> Option<usize> {
@@ -187,7 +187,7 @@ pub fn cutout_3d_cell_decode(cell_3d: usize, n2d: usize) -> (usize, usize) {
         && e@ == layer@ * n2d@ + sa_2d_indptr@[sa@ + 1]@
         && s@ < e@
         && e@ <= (layer@ + 1) * n2d@,
-    None => true,
+    None => sa@ >= n_sa@ || layer@ * n2d@ + sa_2d_indptr@[sa@ + 1]@ > usize::MAX@,
 })]
 #[must_use]
 pub fn cutout_sa_3d_range(
@@ -324,6 +324,16 @@ pub fn ticks_injective(ticks: Seq<u64>, total_len: u64, a: Int, b: Int) {
     }
 }
 
+/// Ghost lemma proving reversing valid ticks (`rev[i] = total_len - ticks[n - 1 - i]`) preserves
+/// `is_valid_ticks` (`C35`, used when matching opposite-oriented shared assembly flats).
+#[logic]
+#[requires(is_valid_ticks(ticks, total_len))]
+#[requires(rev.len() == ticks.len())]
+#[requires(forall<i: Int> 0 <= i && i < ticks.len() ==>
+    rev[i]@ == total_len@ - ticks[ticks.len() - 1 - i]@)]
+#[ensures(is_valid_ticks(rev, total_len))]
+pub fn ticks_reverse_valid(ticks: Seq<u64>, rev: Seq<u64>, total_len: u64) {}
+
 /// Validates that `ticks` forms a strictly ascending partition `[0, ..., total_len]` (`C35`).
 #[ensures(result == is_valid_ticks(ticks@, total_len))]
 #[must_use]
@@ -348,7 +358,9 @@ pub fn validate_flat_ticks(ticks: &[u64], total_len: u64) -> bool {
 /// Two-pointer exact 1D interval overlay merging breakpoint partitions `ticks_a` (`k_a` segments)
 /// and `ticks_b` (`k_b` segments) over `[0, total_len]` into `m <= k_a + k_b` contiguous sub-faces
 /// (`out_a[k] < k_a`, `out_b[k] < k_b`, `out_lo[k] < out_hi[k]`, `out_lo[0] == 0`,
-/// `out_hi[m - 1] == total_len`, `out_hi[k] == out_lo[k + 1]`) (`C35`).
+/// `out_hi[m - 1] == total_len`, `out_hi[k] == out_lo[k + 1]`, and exact containment inside both
+/// owning parent segments `ticks_a[out_a[k]]..=ticks_a[out_a[k] + 1]` and
+/// `ticks_b[out_b[k]]..=ticks_b[out_b[k] + 1]`) (`C35`).
 #[requires(is_valid_ticks(ticks_a@, total_len))]
 #[requires(is_valid_ticks(ticks_b@, total_len))]
 #[requires(out_a@.len() >= (ticks_a@.len() - 1) + (ticks_b@.len() - 1))]
@@ -363,7 +375,11 @@ pub fn validate_flat_ticks(ticks: &[u64], total_len: u64) -> bool {
         && (forall<k: Int> 0 <= k && k < m@ ==>
             (^out_a)@[k]@ < ticks_a@.len() - 1
             && (^out_b)@[k]@ < ticks_b@.len() - 1
-            && (^out_lo)@[k]@ < (^out_hi)@[k]@)
+            && (^out_lo)@[k]@ < (^out_hi)@[k]@
+            && ticks_a@[(^out_a)@[k]@]@ <= (^out_lo)@[k]@
+            && (^out_hi)@[k]@ <= ticks_a@[(^out_a)@[k]@ + 1]@
+            && ticks_b@[(^out_b)@[k]@]@ <= (^out_lo)@[k]@
+            && (^out_hi)@[k]@ <= ticks_b@[(^out_b)@[k]@ + 1]@)
         && (forall<k: Int> 0 <= k && k + 1 < m@ ==>
             (^out_hi)@[k]@ == (^out_lo)@[k + 1]@),
     None => false,
@@ -394,8 +410,8 @@ pub fn overlay_flat_intervals(
     #[invariant(cur@ <= total_len@)]
     #[invariant((ia@ == ka@) == (cur@ == total_len@))]
     #[invariant((ib@ == kb@) == (cur@ == total_len@))]
-    #[invariant(ia@ < ka@ ==> cur@ < ticks_a@[ia@ + 1]@)]
-    #[invariant(ib@ < kb@ ==> cur@ < ticks_b@[ib@ + 1]@)]
+    #[invariant(ia@ < ka@ ==> ticks_a@[ia@]@ <= cur@ && cur@ < ticks_a@[ia@ + 1]@)]
+    #[invariant(ib@ < kb@ ==> ticks_b@[ib@]@ <= cur@ && cur@ < ticks_b@[ib@ + 1]@)]
     #[invariant(out_a@.len() >= ka@ + kb@)]
     #[invariant(out_b@.len() >= ka@ + kb@)]
     #[invariant(out_lo@.len() >= ka@ + kb@)]
@@ -405,7 +421,11 @@ pub fn overlay_flat_intervals(
     #[invariant(forall<k: Int> 0 <= k && k < m@ ==>
         out_a@[k]@ < ka@
         && out_b@[k]@ < kb@
-        && out_lo@[k]@ < out_hi@[k]@)]
+        && out_lo@[k]@ < out_hi@[k]@
+        && ticks_a@[out_a@[k]@]@ <= out_lo@[k]@
+        && out_hi@[k]@ <= ticks_a@[out_a@[k]@ + 1]@
+        && ticks_b@[out_b@[k]@]@ <= out_lo@[k]@
+        && out_hi@[k]@ <= ticks_b@[out_b@[k]@ + 1]@)]
     #[invariant(forall<k: Int> 0 <= k && k + 1 < m@ ==>
         out_hi@[k]@ == out_lo@[k + 1]@)]
     #[variant((ka@ - ia@) + (kb@ - ib@))]

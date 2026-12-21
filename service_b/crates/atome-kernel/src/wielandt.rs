@@ -177,6 +177,7 @@ pub fn wielandt_shift_raise_f64(
         || k_cur <= 0.0
         || !delta_min.is_finite()
         || delta_min <= 0.0
+        || k_s < k_cur + delta_min
     {
         return Err(wielandt_invalid(|| {
             format!(
@@ -186,7 +187,11 @@ pub fn wielandt_shift_raise_f64(
     }
     let step = 0.5 * (k_s - k_cur).max(delta_min);
     let k_next = k_s + step;
-    if !k_next.is_finite() || k_next <= k_s || 1.0 / k_cur - 1.0 / k_next <= 0.0 {
+    if !k_next.is_finite()
+        || k_next <= k_s
+        || k_next < k_cur + delta_min
+        || 1.0 / k_cur - 1.0 / k_next <= 0.0
+    {
         return Err(wielandt_nonconv(|| {
             format!(
                 "Wielandt shift raise lost positivity at k_cur={k_cur}, k_s={k_s}, k_next={k_next}"

@@ -174,7 +174,7 @@ pub fn bundle_subchannel_counts(outer_ring: usize) -> (usize, usize, usize) {
 #[requires(hex@ < n_hex@ && sub@ < cells_per_hex@)]
 #[ensures(match result {
     Some(v) => v@ == (layer@ * n_hex@ + hex@) * cells_per_hex@ + sub@,
-    None => true,
+    None => (layer@ * n_hex@ + hex@) * cells_per_hex@ + sub@ > usize::MAX@,
 })]
 #[must_use]
 pub fn prism_cell_index(

@@ -53,15 +53,17 @@ pub struct JPerKgK(f64);
 impl CmInv {
     // constructors
     /// Wraps a scalar macroscopic inverse-length value `[cm^-1]`.
+    #[inline]
     #[must_use]
-    pub fn new(v: f64) -> Self {
+    pub const fn new(v: f64) -> Self {
         Self(v)
     }
 
     // functions
     /// Returns the underlying value in `cm^-1`.
+    #[inline]
     #[must_use]
-    pub fn get(self) -> f64 {
+    pub const fn get(self) -> f64 {
         self.0
     }
 }
@@ -69,15 +71,17 @@ impl CmInv {
 impl Kelvin {
     // constructors
     /// Wraps a thermodynamic temperature value `[K]`.
+    #[inline]
     #[must_use]
-    pub fn new(v: f64) -> Self {
+    pub const fn new(v: f64) -> Self {
         Self(v)
     }
 
     // functions
     /// Returns the underlying value in `K`.
+    #[inline]
     #[must_use]
-    pub fn get(self) -> f64 {
+    pub const fn get(self) -> f64 {
         self.0
     }
 }
@@ -85,15 +89,17 @@ impl Kelvin {
 impl Pascal {
     // constructors
     /// Wraps a pressure value `[Pa]`.
+    #[inline]
     #[must_use]
-    pub fn new(v: f64) -> Self {
+    pub const fn new(v: f64) -> Self {
         Self(v)
     }
 
     // functions
     /// Returns the underlying value in `Pa`.
+    #[inline]
     #[must_use]
-    pub fn get(self) -> f64 {
+    pub const fn get(self) -> f64 {
         self.0
     }
 }
@@ -101,15 +107,17 @@ impl Pascal {
 impl JPerKg {
     // constructors
     /// Wraps a specific enthalpy value `[J kg^-1]`.
+    #[inline]
     #[must_use]
-    pub fn new(v: f64) -> Self {
+    pub const fn new(v: f64) -> Self {
         Self(v)
     }
 
     // functions
     /// Returns the underlying value in `J kg^-1`.
+    #[inline]
     #[must_use]
-    pub fn get(self) -> f64 {
+    pub const fn get(self) -> f64 {
         self.0
     }
 }
@@ -117,15 +125,17 @@ impl JPerKg {
 impl KgPerS {
     // constructors
     /// Wraps a mass flow rate value `[kg s^-1]`.
+    #[inline]
     #[must_use]
-    pub fn new(v: f64) -> Self {
+    pub const fn new(v: f64) -> Self {
         Self(v)
     }
 
     // functions
     /// Returns the underlying value in `kg s^-1`.
+    #[inline]
     #[must_use]
-    pub fn get(self) -> f64 {
+    pub const fn get(self) -> f64 {
         self.0
     }
 }
@@ -133,15 +143,17 @@ impl KgPerS {
 impl JPerMolK {
     // constructors
     /// Wraps a molar heat capacity or gas constant value `[J mol^-1 K^-1]`.
+    #[inline]
     #[must_use]
-    pub fn new(v: f64) -> Self {
+    pub const fn new(v: f64) -> Self {
         Self(v)
     }
 
     // functions
     /// Returns the underlying value in `J mol^-1 K^-1`.
+    #[inline]
     #[must_use]
-    pub fn get(self) -> f64 {
+    pub const fn get(self) -> f64 {
         self.0
     }
 }
@@ -149,15 +161,17 @@ impl JPerMolK {
 impl JPerKgK {
     // constructors
     /// Wraps a specific heat capacity value `[J kg^-1 K^-1]`.
+    #[inline]
     #[must_use]
-    pub fn new(v: f64) -> Self {
+    pub const fn new(v: f64) -> Self {
         Self(v)
     }
 
     // functions
     /// Returns the underlying value in `J kg^-1 K^-1`.
+    #[inline]
     #[must_use]
-    pub fn get(self) -> f64 {
+    pub const fn get(self) -> f64 {
         self.0
     }
 }

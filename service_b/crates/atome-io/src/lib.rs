@@ -39,6 +39,8 @@ pub use crate::hdf5::MAX_DATASET_ELEMS;
 
 /// Enforces the lightweight metadata-only JSON contract (`<= 64 KiB`).
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+/// Safe upper bound on serialized `CoreMap` JSON files (`<= 16 MiB`).
+pub const MAX_CORE_MAP_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound on scattering Legendre expansion order `L_max` before allocation.
 pub const MAX_LEGENDRE_ORDER: usize = 16;
 
@@ -84,9 +86,7 @@ struct FileIdentity {
 
 /// Captures regular-file metadata (`len`, `dev`/`ino` on Unix, `mtime`) for `TOCTOU` checks.
 fn capture_file_identity(file: &File, path: &Path) -> Result<FileIdentity, IoError> {
-    let meta = file.metadata().map_err(|e| {
-        IoError::InvalidInput(format!("failed to stat '{}': {e}", path.display()))
-    })?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(IoError::InvalidInput(format!(
             "'{}' is not a regular file",
@@ -116,22 +116,12 @@ fn capture_file_identity(file: &File, path: &Path) -> Result<FileIdentity, IoErr
 fn sha256_file_with_identity(
     path: &Path,
 ) -> Result<(String, File, FileIdentity), IoError> {
-    let mut f = File::open(path).map_err(|e| {
-        IoError::InvalidInput(format!(
-            "failed to open '{}' for hashing: {e}",
-            path.display()
-        ))
-    })?;
+    let mut f = File::open(path)?;
     let id_before = capture_file_identity(&f, path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; 65_536];
     loop {
-        let n = f.read(&mut buf).map_err(|e| {
-            IoError::InvalidInput(format!(
-                "failed reading '{}' for hashing: {e}",
-                path.display()
-            ))
-        })?;
+        let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -169,8 +159,43 @@ fn nuclide_hdf5_prefix(zai: u32) -> Result<String, IoError> {
     Ok(format!("/nuclides/{}", nuclide_hdf5_group(zai)?))
 }
 
-/// Reverses the `sigma_0` axis in a flat `[n_rx_ss, n_t, n_s0, g]` self-shielding
-/// `f_factors` table so downstream interpolation always sees ascending `ln(sigma_0)`.
+/// Reverses the `sigma_0` axis in place in a flat `[n_rx_ss, n_t, n_s0, g]` self-shielding
+/// `f_factors` buffer so downstream interpolation always sees ascending `ln(sigma_0)`.
+fn flip_s0_axis_in_place(
+    buf: &mut [f64],
+    n_rx_ss: usize,
+    n_t: usize,
+    n_s0: usize,
+    g: usize,
+) -> Result<(), IoError> {
+    let expected = n_rx_ss
+        .checked_mul(n_t)
+        .and_then(|v| v.checked_mul(n_s0))
+        .and_then(|v| v.checked_mul(g))
+        .ok_or_else(|| {
+            IoError::InvalidInput("f_factors dimensions overflow usize".to_string())
+        })?;
+    if buf.len() != expected {
+        return Err(IoError::InvalidInput(
+            "f_factors length mismatch before s0 normalization".to_string(),
+        ));
+    }
+    let plane_stride = n_s0 * g;
+    if plane_stride == 0 || n_s0 <= 1 {
+        return Ok(());
+    }
+    for plane in buf.chunks_exact_mut(plane_stride) {
+        for s in 0..(n_s0 / 2) {
+            let rev_s = n_s0 - 1 - s;
+            let (left, right) = plane.split_at_mut(rev_s * g);
+            left[s * g..(s + 1) * g].swap_with_slice(&mut right[..g]);
+        }
+    }
+    Ok(())
+}
+
+/// Reverses the `sigma_0` axis in a flat `[n_rx_ss, n_t, n_s0, g]` slice, returning a new `Vec`.
+#[cfg(test)]
 fn flip_s0_axis(
     raw: &[f64],
     n_rx_ss: usize,
@@ -178,22 +203,8 @@ fn flip_s0_axis(
     n_s0: usize,
     g: usize,
 ) -> Result<Vec<f64>, IoError> {
-    if raw.len() != n_rx_ss * n_t * n_s0 * g {
-        return Err(IoError::InvalidInput(
-            "f_factors length mismatch before s0 normalization".to_string(),
-        ));
-    }
-    let mut out = vec![0.0_f64; raw.len()];
-    for rx in 0..n_rx_ss {
-        for t in 0..n_t {
-            for s in 0..n_s0 {
-                let rev_s = n_s0 - 1 - s;
-                let src_base = (((rx * n_t) + t) * n_s0 + s) * g;
-                let dst_base = (((rx * n_t) + t) * n_s0 + rev_s) * g;
-                out[dst_base..dst_base + g].copy_from_slice(&raw[src_base..src_base + g]);
-            }
-        }
-    }
+    let mut out = raw.to_vec();
+    flip_s0_axis_in_place(&mut out, n_rx_ss, n_t, n_s0, g)?;
     Ok(out)
 }
 
@@ -312,47 +323,30 @@ fn load_and_verify_manifest(
     manifest_path: &Path,
 ) -> Result<(Manifest, Vec<u32>), IoError> {
     let mut manifest_bytes = Vec::new();
-    let manifest_file = File::open(manifest_path).map_err(|e| {
-        IoError::InvalidInput(format!(
-            "failed to read manifest '{}': {e}",
-            manifest_path.display()
-        ))
-    })?;
+    let manifest_file = File::open(manifest_path)?;
     let max_bytes_u64 = usize_to_u64(MAX_MANIFEST_BYTES)?;
     manifest_file
         .take(max_bytes_u64 + 1)
-        .read_to_end(&mut manifest_bytes)
-        .map_err(|e| {
-            IoError::InvalidInput(format!(
-                "failed to read manifest '{}': {e}",
-                manifest_path.display()
-            ))
-        })?;
+        .read_to_end(&mut manifest_bytes)?;
     if manifest_bytes.len() > MAX_MANIFEST_BYTES {
         return Err(IoError::InvalidInput(format!(
             "manifest.json (> {MAX_MANIFEST_BYTES} bytes) exceeds lightweight metadata cap"
         )));
     }
-    let raw_manifest: ManifestJson =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| {
-            IoError::InvalidInput(format!("failed to parse manifest.json: {e}"))
-        })?;
+    let raw_manifest: ManifestJson = serde_json::from_slice(&manifest_bytes)?;
     let cov_zais = raw_manifest.uq_covariance_zais.clone();
     Ok((normalize_manifest(raw_manifest)?, cov_zais))
 }
 
-/// Reads one schema `2.0.0` nuclide covariance (`/uq/covariances/{Z}_{A}_{M}/...`).
+/// Reads one schema `2.0.0` nuclide covariance (`/uq/covariances/{Z}_{A}_{M}/...` or
+/// `/uq/covariances/lfp/{zai}/...` matching `service_a` `writer.ml`).
 fn load_nuclide_covariance(
     h5: &Hdf5File,
     zai: u32,
     n_groups: usize,
 ) -> Result<NuclideCovariance, IoError> {
-    let Some((z, a, m)) = zai_decode_checked(zai) else {
-        return Err(IoError::InvalidInput(format!(
-            "invalid covariance ZAI key {zai}"
-        )));
-    };
-    let prefix = format!("/uq/covariances/{z}_{a}_{m}");
+    let grp = nuclide_hdf5_group(zai)?;
+    let prefix = format!("/uq/covariances/{grp}");
     let stored = h5.read_u32_scalar(&format!("{prefix}/zai"))?;
     if stored != zai {
         return Err(IoError::InvalidInput(format!(
@@ -602,13 +596,12 @@ fn load_nuclide_record_at_prefix(
         load_nuclide_branching(h5, prefix, g)?;
 
     let sigma_inf = h5.read_f64_shaped(&format!("{prefix}/sigma_inf"), &[n_rx, g])?;
-    let f_factors_raw =
+    let mut f_factors_raw =
         h5.read_f64_shaped(&format!("{prefix}/f_factors"), &[n_rx_ss, n_t, n_s0, g])?;
-    let f_factors = if manifest.sigma0_was_reversed {
-        flip_s0_axis(&f_factors_raw, n_rx_ss, n_t, n_s0, g)?
-    } else {
-        f_factors_raw
-    };
+    if manifest.sigma0_was_reversed {
+        flip_s0_axis_in_place(&mut f_factors_raw, n_rx_ss, n_t, n_s0, g)?;
+    }
+    let f_factors = f_factors_raw.into();
 
     let g_u32 = usize_to_u32(g)?;
     let mut scatter_l = Vec::with_capacity(manifest.legendre_order_max + 1);
@@ -716,7 +709,10 @@ fn load_sph_factors(
     n_reg: usize,
     g: usize,
 ) -> Result<Option<Vec<f64>>, IoError> {
-    let mut sph_buf = vec![1.0_f64; n_reg * g];
+    let total = n_reg.checked_mul(g).ok_or_else(|| {
+        IoError::InvalidInput("sph_factors n_reg * g overflow".to_string())
+    })?;
+    let mut sph_buf = vec![1.0_f64; total];
     let mut any_sph = false;
     for (r_idx, reg_id) in manifest.region_ids.iter().enumerate() {
         let sph_path = format!("/macro_tables/{reg_id}/sph_factors");
@@ -828,20 +824,30 @@ struct CoreMapJson {
     assemblies: Vec<AssemblyJson>,
 }
 
-/// Loads and validates a core map JSON file (`data/core_maps/superphenix_919.json`).
+/// Loads and validates a core map JSON file (`data/core_maps/superphenix_919.json`),
+/// enforcing [`MAX_CORE_MAP_BYTES`] and supported `schema_version` (`1.0.0`, `1.5.0`, `2.0.0`).
 ///
 /// # Errors
-/// Returns `IoError::InvalidInput` on file I/O, JSON syntax, or inventory mismatch.
+/// Returns `IoError::StdIo`, `IoError::Json`, `IoError::InvalidInput`, or `IoError::Data`
+/// on file I/O, size-cap violation, JSON syntax, unsupported schema version, or inventory mismatch.
 pub fn load_core_map(path: &Path) -> Result<CoreMap, IoError> {
-    let bytes = fs::read(path).map_err(|e| {
-        IoError::InvalidInput(format!(
-            "failed to read core map '{}': {e}",
+    let mut bytes = Vec::new();
+    let file = File::open(path)?;
+    let max_bytes_u64 = usize_to_u64(MAX_CORE_MAP_BYTES)?;
+    file.take(max_bytes_u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CORE_MAP_BYTES {
+        return Err(IoError::InvalidInput(format!(
+            "core map '{}' (> {MAX_CORE_MAP_BYTES} bytes) exceeds size cap",
             path.display()
-        ))
-    })?;
-    let dto: CoreMapJson = serde_json::from_slice(&bytes).map_err(|e| {
-        IoError::InvalidInput(format!("failed to parse core map JSON: {e}"))
-    })?;
+        )));
+    }
+    let dto: CoreMapJson = serde_json::from_slice(&bytes)?;
+    if !matches!(dto.schema_version.as_str(), "1.0.0" | "1.5.0" | "2.0.0") {
+        return Err(IoError::InvalidInput(format!(
+            "unsupported CoreMap schema_version '{}' (expected '1.0.0', '1.5.0', or '2.0.0')",
+            dto.schema_version
+        )));
+    }
     let mut assemblies = Vec::with_capacity(dto.assemblies.len());
     for a in dto.assemblies {
         assemblies.push(AssemblyEntry {
@@ -897,29 +903,21 @@ pub fn core_map_json_string(map: &CoreMap) -> Result<String, IoError> {
             })
             .collect(),
     };
-    let json = serde_json::to_string_pretty(&dto).map_err(|e| {
-        IoError::InvalidInput(format!("failed to serialize core map JSON: {e}"))
-    })?;
+    let json = serde_json::to_string_pretty(&dto)?;
     Ok(format!("{json}\n"))
 }
 
 /// Serializes a validated [`CoreMap`] cleanly to JSON.
 ///
 /// # Errors
-/// Returns `IoError::InvalidInput` if validation or file writing fails.
+/// Returns `IoError::Data`, `IoError::Json`, or `IoError::StdIo` if validation or file writing fails.
 pub fn write_core_map_json(path: &Path, map: &CoreMap) -> Result<(), IoError> {
     let json = core_map_json_string(map)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| {
-            IoError::InvalidInput(format!("failed to create core map parent dir: {e}"))
-        })?;
+        fs::create_dir_all(parent)?;
     }
-    fs::write(path, json).map_err(|e| {
-        IoError::InvalidInput(format!(
-            "failed to write core map '{}': {e}",
-            path.display()
-        ))
-    })
+    fs::write(path, json)?;
+    Ok(())
 }
 
 /// JSON DTO for scorecard provenance metadata.
@@ -1009,15 +1007,13 @@ struct ScorecardJson<'a> {
 /// Serializes the M7a reproducible validation [`BenchmarkScorecard`] to JSON.
 ///
 /// # Errors
-/// Returns `IoError::InvalidInput` if directory creation or writing fails.
+/// Returns `IoError::StdIo` or `IoError::Json` if directory creation, serialization, or writing fails.
 pub fn write_scorecard_json(
     path: &Path,
     card: &BenchmarkScorecard,
 ) -> Result<(), IoError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| {
-            IoError::InvalidInput(format!("failed to create scorecard parent dir: {e}"))
-        })?;
+        fs::create_dir_all(parent)?;
     }
     let s = &card.spx_startup;
     let o = &card.oecd_burnup;
@@ -1087,15 +1083,9 @@ pub fn write_scorecard_json(
         },
         total_wall_time_s: card.total_wall_time_s,
     };
-    let json = serde_json::to_string_pretty(&dto).map_err(|e| {
-        IoError::InvalidInput(format!("failed to serialize scorecard JSON: {e}"))
-    })?;
-    fs::write(path, format!("{json}\n")).map_err(|e| {
-        IoError::InvalidInput(format!(
-            "failed to write scorecard '{}': {e}",
-            path.display()
-        ))
-    })
+    let json = serde_json::to_string_pretty(&dto)?;
+    fs::write(path, format!("{json}\n"))?;
+    Ok(())
 }
 
 /// Parsed global `k_combined` and optional tally-1 per-bin score-0 statistics from an `OpenMC`
@@ -1112,57 +1102,6 @@ pub struct OpenMcCoreStatepoint {
     pub bin_means: Vec<f64>,
     /// Score-0 1-sigma sample standard deviation per filter bin.
     pub bin_stds: Vec<f64>,
-}
-
-/// Reads score-0 bin means and sample standard deviations from `/tallies/tally {id}`
-/// (returns `(0, [], [])` if absent).
-fn extract_openmc_tally_bins(
-    h5: &Hdf5File,
-    tally_id: u32,
-) -> Result<(u64, Vec<f64>, Vec<f64>), IoError> {
-    let prefix = format!("/tallies/tally {tally_id}");
-    let results_path = format!("{prefix}/results");
-    let nreal_path = format!("{prefix}/n_realizations");
-    if !h5.exists(&results_path)? || !h5.exists(&nreal_path)? {
-        return Ok((0, Vec::new(), Vec::new()));
-    }
-    let n_real_i = h5.read_i64_scalar(&nreal_path)?;
-    if n_real_i <= 0 {
-        return Err(IoError::InvalidInput(format!(
-            "OpenMC tally {tally_id} has non-positive n_realizations ({n_real_i})"
-        )));
-    }
-    let n_real_u = u64::try_from(n_real_i).map_err(|_| {
-        IoError::InvalidInput(format!("OpenMC n_realizations overflow ({n_real_i})"))
-    })?;
-    let n_real_f = atome_kernel::cast::u64_to_f64(n_real_u);
-    let (shape, raw) = h5.read_f64_vec(&results_path)?;
-    if shape.len() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] != 2 {
-        return Err(IoError::InvalidInput(format!(
-            "OpenMC tally {tally_id} results shape {shape:?} must be [n_bins > 0, n_scores > 0, 2]"
-        )));
-    }
-    let (n_bins, n_scores) = (shape[0], shape[1]);
-    let mut means = Vec::with_capacity(n_bins);
-    let mut stds = Vec::with_capacity(n_bins);
-    for b in 0..n_bins {
-        // OpenMC stores `[n_bins, n_scores, 2]` with `(sum, sum_sq)` in the last axis.
-        let base = b * n_scores * 2;
-        let sum = raw[base];
-        let sum_sq = raw[base + 1];
-        let mean = sum / n_real_f;
-        let std = if n_real_u > 1 {
-            // Clamp negative variance from catastrophic cancellation on constant scores.
-            let var = ((sum_sq / n_real_f) - mean.powi(2)).max(0.0)
-                / atome_kernel::cast::u64_to_f64(n_real_u - 1);
-            var.sqrt()
-        } else {
-            0.0
-        };
-        means.push(mean);
-        stds.push(std);
-    }
-    Ok((n_real_u, means, stds))
 }
 
 /// Every score of one `OpenMC` tally: means and 1-sigma uncertainties laid out
@@ -1193,14 +1132,63 @@ impl OpenMcTally {
     pub fn std(&self, bin: usize, score: usize) -> f64 {
         self.stds[bin * self.n_scores + score]
     }
+
+    /// Checked mean of `score` in filter bin `bin`.
+    #[must_use]
+    pub fn get_mean(&self, bin: usize, score: usize) -> Option<f64> {
+        let idx = bin.checked_mul(self.n_scores)?.checked_add(score)?;
+        self.means.get(idx).copied()
+    }
+
+    /// Checked 1-sigma uncertainty of `score` in filter bin `bin`.
+    #[must_use]
+    pub fn get_std(&self, bin: usize, score: usize) -> Option<f64> {
+        let idx = bin.checked_mul(self.n_scores)?.checked_add(score)?;
+        self.stds.get(idx).copied()
+    }
+}
+
+/// Computes `(mean, std)` from an `OpenMC` `(sum, sum_sq)` tally pair, rejecting non-finite
+/// values or negative `sum_sq` instead of masking `NaN` variance via `f64::max`.
+fn openmc_pair_mean_std(
+    sum: f64,
+    sum_sq: f64,
+    n_real_u: u64,
+    n_real_f: f64,
+    tally_id: u32,
+) -> Result<(f64, f64), IoError> {
+    if !sum.is_finite() || !sum_sq.is_finite() || sum_sq < 0.0 {
+        return Err(IoError::InvalidInput(format!(
+            "OpenMC tally {tally_id} contains invalid (sum={sum}, sum_sq={sum_sq})"
+        )));
+    }
+    let mean = sum / n_real_f;
+    let std = if n_real_u > 1 {
+        let raw_var = (sum_sq / n_real_f) - mean.powi(2);
+        if !raw_var.is_finite() {
+            return Err(IoError::InvalidInput(format!(
+                "OpenMC tally {tally_id} variance overflowed ({raw_var})"
+            )));
+        }
+        // Clamp tiny negative variance from catastrophic cancellation on constant scores.
+        let var = if raw_var > 0.0 {
+            raw_var / atome_kernel::cast::u64_to_f64(n_real_u - 1)
+        } else {
+            0.0
+        };
+        var.sqrt()
+    } else {
+        0.0
+    };
+    Ok((mean, std))
 }
 
 /// Reads every score of tally `tally_id` from an `OpenMC` v18.2 (`0.15.x`) HDF5 statepoint, plus
 /// `k_combined`. Returns `Ok(None)` for the tally when the statepoint does not contain it.
 ///
 /// # Errors
-/// Returns [`IoError::InvalidInput`] if the file cannot be opened, `/k_combined` is invalid, or
-/// the tally datasets have malformed shapes or non-positive realizations.
+/// Returns [`IoError::Hdf5`] if the file cannot be opened or datasets are missing, or
+/// [`IoError::InvalidInput`] if `/k_combined` or tally values are invalid/non-finite.
 pub fn load_openmc_tally(
     path: &Path,
     tally_id: u32,
@@ -1243,17 +1231,24 @@ pub fn load_openmc_tally(
         )));
     }
     let (n_bins, n_scores) = (shape[0], shape[1]);
-    let mut means = Vec::with_capacity(n_bins * n_scores);
-    let mut stds = Vec::with_capacity(n_bins * n_scores);
+    if !atome_kernel::hdf5_schema::validate_hdf5_openmc_tally_len(
+        n_bins,
+        n_scores,
+        raw.len(),
+    ) {
+        return Err(IoError::InvalidInput(format!(
+            "OpenMC tally {tally_id} buffer len {} does not match [{n_bins}, {n_scores}, 2]",
+            raw.len()
+        )));
+    }
+    let n_entries = n_bins.checked_mul(n_scores).ok_or_else(|| {
+        IoError::InvalidInput(format!("OpenMC tally {tally_id} dimensions overflow"))
+    })?;
+    let mut means = Vec::with_capacity(n_entries);
+    let mut stds = Vec::with_capacity(n_entries);
     for &[sum, sum_sq] in raw.as_chunks::<2>().0 {
-        let mean = sum / n_real_f;
-        let std = if n_real_u > 1 {
-            let var = ((sum_sq / n_real_f) - mean.powi(2)).max(0.0)
-                / atome_kernel::cast::u64_to_f64(n_real_u - 1);
-            var.sqrt()
-        } else {
-            0.0
-        };
+        let (mean, std) =
+            openmc_pair_mean_std(sum, sum_sq, n_real_u, n_real_f, tally_id)?;
         means.push(mean);
         stds.push(std);
     }
@@ -1274,28 +1269,25 @@ pub fn load_openmc_tally(
 /// score-0 bin means and 1-sigma uncertainties).
 ///
 /// # Errors
-/// Returns [`IoError::InvalidInput`] if the file cannot be opened, `/k_combined` is missing
-/// or invalid, or present tally datasets have malformed shapes or non-positive realizations.
+/// Returns [`IoError::Hdf5`] or [`IoError::InvalidInput`] if the file cannot be opened,
+/// `/k_combined` is invalid, or tally datasets have malformed shapes or non-finite values.
 pub fn load_openmc_core_statepoint(
     path: &Path,
     tally_id: u32,
 ) -> Result<OpenMcCoreStatepoint, IoError> {
-    let _span = tracing::debug_span!(
-        "load_openmc_core_statepoint",
-        path = %path.display(),
-        tally_id
-    )
-    .entered();
-    let h5 = Hdf5File::open_readonly(path)?;
-    let k_pair = h5.read_f64_shaped("/k_combined", &[2])?;
-    let (k_combined, k_std) = (k_pair[0], k_pair[1]);
-    if !k_combined.is_finite() || k_combined <= 0.0 || !k_std.is_finite() || k_std < 0.0 {
-        return Err(IoError::InvalidInput(format!(
-            "invalid OpenMC /k_combined values ({k_combined}, {k_std}) in '{}'",
-            path.display()
-        )));
-    }
-    let (n_realizations, bin_means, bin_stds) = extract_openmc_tally_bins(&h5, tally_id)?;
+    let (k_combined, k_std, tally_opt) = load_openmc_tally(path, tally_id)?;
+    let (n_realizations, bin_means, bin_stds) = match tally_opt {
+        None => (0, Vec::new(), Vec::new()),
+        Some(t) => {
+            let mut means = Vec::with_capacity(t.n_bins);
+            let mut stds = Vec::with_capacity(t.n_bins);
+            for b in 0..t.n_bins {
+                means.push(t.mean(b, 0));
+                stds.push(t.std(b, 0));
+            }
+            (t.n_realizations, means, stds)
+        }
+    };
     Ok(OpenMcCoreStatepoint {
         k_combined,
         k_std,
@@ -1419,6 +1411,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "test-helpers")]
     #[test]
     fn openmc_statepoint_reader_parses_k_and_tally_means_and_stds() {
         let dir = std::env::temp_dir().join("atome_io_openmc_sp_test");
@@ -1473,10 +1466,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "test-helpers")]
+    #[test]
+    fn openmc_mock_writer_and_reader_reject_bad_len_and_nan() {
+        let dir = std::env::temp_dir().join("atome_io_openmc_sp_neg_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("statepoint_nan.h5");
+
+        // Mismatched results buffer length must fail closed before entering C FFI.
+        assert!(matches!(
+            crate::hdf5::create_mock_openmc_sp(
+                &path,
+                crate::hdf5::MockOpenMcSp {
+                    k_mean: 1.0,
+                    k_std: 0.001,
+                    n_realizations: 2,
+                    tally_id: 1,
+                    results: &[1.0, 2.0],
+                    n_bins: 2,
+                    n_scores: 2,
+                },
+            ),
+            Err(IoError::InvalidInput(_))
+        ));
+
+        // NaN sum_sq must be rejected, not silently masked to std = 0.0.
+        crate::hdf5::create_mock_openmc_sp(
+            &path,
+            crate::hdf5::MockOpenMcSp {
+                k_mean: 1.0,
+                k_std: 0.0001,
+                n_realizations: 2,
+                tally_id: 1,
+                results: &[2.0, f64::NAN],
+                n_bins: 1,
+                n_scores: 1,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            load_openmc_tally(&path, 1),
+            Err(IoError::InvalidInput(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn openmc_statepoint_reader_rejects_missing_file() {
         let missing = std::env::temp_dir().join("atome_io_nonexistent_sp_99999.h5");
         let err = load_openmc_core_statepoint(&missing, 1).unwrap_err();
-        assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
+        assert!(matches!(err, IoError::Hdf5(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn load_core_map_rejects_unsupported_schema_version() {
+        let dir = std::env::temp_dir().join("atome_io_core_map_schema_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad_schema.json");
+        let map = CoreMap::superphenix_919().unwrap();
+        let bad_json = core_map_json_string(&map)
+            .unwrap()
+            .replace("\"1.5.0\"", "\"9.9.9\"");
+        std::fs::write(&path, bad_json).unwrap();
+        assert!(matches!(
+            load_core_map(&path),
+            Err(IoError::InvalidInput(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lfp_covariance_group_matches_service_a() {
+        assert_eq!(nuclide_hdf5_group(9_900_001).unwrap(), "lfp/9900001");
+        assert_eq!(nuclide_hdf5_group(942_390).unwrap(), "94_239_0");
     }
 }

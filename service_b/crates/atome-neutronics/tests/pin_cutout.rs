@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Milestone M9 variable-partition `1G-odCMFD` (`C33`) and conformal hybrid
 //! `PinCutoutHexZMesh` (`C34`/`C35`) neutronics parity tests.
 
@@ -17,26 +19,7 @@ use atome_neutronics::{
 fn build_2g_xs(regions: &[usize]) -> MacroXsField {
     let nc = regions.len();
     let ng = 2_usize;
-    let mut xs = MacroXsField {
-        n_cells: nc,
-        n_groups: ng,
-        delayed_groups: 1,
-        sig_t: Vec::with_capacity(nc * ng),
-        sig_tr: Vec::with_capacity(nc * ng),
-        sig_t2: Vec::with_capacity(nc * ng),
-        d0: Vec::with_capacity(nc * ng),
-        d2: Vec::with_capacity(nc * ng),
-        sig_a: Vec::with_capacity(nc * ng),
-        nu_sig_f: Vec::with_capacity(nc * ng),
-        kappa_prompt_sig_f: Vec::with_capacity(nc * ng),
-        kappa_decay_sig_f: Vec::with_capacity(nc * ng),
-        chi: Vec::with_capacity(nc * ng),
-        chi_p: Vec::with_capacity(nc * ng),
-        chi_d: Vec::with_capacity(nc * ng),
-        beta_i: Vec::with_capacity(nc),
-        inv_vel: Vec::with_capacity(nc * ng),
-        sig_s0_cells: Vec::with_capacity(nc),
-    };
+    let mut a = atome_data::MacroXsArrays::with_capacity(nc, ng, 1);
     for &reg in regions {
         let (st0, sa0, nsf0, s01, st1, sa1, nsf1) = match reg {
             0 => (0.18, 0.008, 0.015, 0.025, 0.24, 0.028, 0.042),
@@ -59,30 +42,31 @@ fn build_2g_xs(regions: &[usize]) -> MacroXsField {
 
         for (st, sa, nsf, chi_g) in [(st0, sa0, nsf0, 1.0_f64), (st1, sa1, nsf1, 0.0_f64)]
         {
-            xs.sig_t.push(st);
-            xs.sig_tr.push(st);
-            xs.sig_t2.push(st);
-            xs.d0.push(1.0 / (3.0 * st));
-            xs.d2.push(9.0 / (35.0 * st));
-            xs.sig_a.push(sa);
-            xs.nu_sig_f.push(nsf);
-            xs.kappa_prompt_sig_f.push(nsf * 1.0e-11);
-            xs.kappa_decay_sig_f.push(nsf * 1.0e-12);
-            xs.chi.push(if reg == 0 { chi_g } else { 0.0 });
-            xs.chi_p.push(if reg == 0 { chi_g } else { 0.0 });
-            xs.chi_d.push(if reg == 0 { chi_g } else { 0.0 });
-            xs.inv_vel.push(5.0e-9);
+            a.sig_t.push(st);
+            a.sig_tr.push(st);
+            a.sig_t2.push(st);
+            a.d0.push(1.0 / (3.0 * st));
+            a.d2.push(9.0 / (35.0 * st));
+            a.sig_a.push(sa);
+            a.nu_sig_f.push(nsf);
+            a.kappa_prompt_sig_f.push(nsf * 1.0e-11);
+            a.kappa_decay_sig_f.push(nsf * 1.0e-12);
+            a.chi.push(if reg == 0 { chi_g } else { 0.0 });
+            a.chi_p.push(if reg == 0 { chi_g } else { 0.0 });
+            a.chi_d.push(if reg == 0 { chi_g } else { 0.0 });
+            a.inv_vel.push(5.0e-9);
         }
-        xs.beta_i.push(0.0037);
-        xs.sig_s0_cells.push(CsrMatrixF64 {
+        a.beta_i.push(0.0037);
+        a.sig_s0.push(std::sync::Arc::new(CsrMatrixF64 {
             n_rows: 2,
             n_cols: 2,
             indptr: s_indptr,
             indices: s_indices,
             values: s_values,
-        });
+        }));
     }
-    xs
+    MacroXsField::from_cell_arrays(nc, ng, 1, a)
+        .unwrap_or_else(|_| MacroXsField::with_capacity(0, 0, ng, 1))
 }
 
 #[test]
@@ -105,7 +89,7 @@ fn partitioned_cmfd_matches_wielandt_adjoint_and_resident_on_cutout_mesh() {
         HexSubdivision::Tri(1),
         &cutouts,
         None,
-        BoundaryCond::Albedo(vec![0.0; 2]),
+        BoundaryCond::Vacuum,
     )
     .unwrap();
     let nz = 4_usize;
@@ -121,13 +105,9 @@ fn partitioned_cmfd_matches_wielandt_adjoint_and_resident_on_cutout_mesh() {
             reg_3d.extend_from_slice(base.cell_regions());
         }
     }
-    let mesh = PinCutoutHexZMesh::new(
-        base,
-        z_edges,
-        Some(reg_3d.clone()),
-        BoundaryCond::Albedo(vec![0.0; 2]),
-    )
-    .unwrap();
+    let mesh =
+        PinCutoutHexZMesh::new(base, z_edges, Some(reg_3d.clone()), BoundaryCond::Vacuum)
+            .unwrap();
     let (_, indptr) = mesh.sa_assembly_partition_3d().unwrap();
     let partition = SpatialPartition::try_new(mesh.num_cells(), indptr).unwrap();
     let xs = build_2g_xs(&reg_3d);

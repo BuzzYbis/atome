@@ -749,7 +749,8 @@ let test_attach_covariances () =
   let tmp_dir = Filename.concat (Filename.get_temp_dir_name ()) "atome_attach_cov_test" in
   Test_support.cleanup_bundle_dir tmp_dir;
   (match Covariance.attach_covariances ~base ~cov_source with
-   | Error msg -> Alcotest.fail ("attach_covariances failed: " ^ msg)
+   | Error err ->
+     Alcotest.fail ("attach_covariances failed: " ^ Atome_error.Covariance.to_string err)
    | Ok merged ->
      Alcotest.(check int)
        "region_nuclides preserved"
