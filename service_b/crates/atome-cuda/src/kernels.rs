@@ -8,17 +8,17 @@ use atome_kernel::subchannel::cuda_grid_dim_1d;
 
 // - constants section                                                                - //
 
-/// Embedded self-contained CUDA C++17 source for `SP3` `2x2` BSR `SpMV`, `f32` preconditioning,
+/// Embedded self-contained CUDA C++20 source for `SP3` `2x2` BSR `SpMV`, `f32` preconditioning,
 /// deterministic partial reductions, and `117,493`-pin reconstruction.
 pub const SP3_BSR_KERNEL_SRC: &str = include_str!("../kernels/sp3_bsr_kernels.cu");
 
-/// Embedded self-contained CUDA C++17 source for chunked batched `CRAM-16` `IPF` depletion.
+/// Embedded self-contained CUDA C++20 source for chunked batched `CRAM-16` `IPF` depletion.
 pub const CRAM16_BATCHED_KERNEL_SRC: &str = include_str!("../kernels/cram16_batched.cu");
 
-/// Embedded self-contained CUDA C++17 source for wire-wrapped subchannel fluid & pin `TDMA` TH.
+/// Embedded self-contained CUDA C++20 source for wire-wrapped subchannel fluid & pin `TDMA` TH.
 pub const SUBCHANNEL_TH_KERNEL_SRC: &str = include_str!("../kernels/subchannel_th.cu");
 
-/// Embedded self-contained CUDA C++17 source of the device-resident `odCMFD` cycle (fission
+/// Embedded self-contained CUDA C++20 source of the device-resident `odCMFD` cycle (fission
 /// sources, node/face restriction, prolongation, deterministic partial reductions).
 pub const CMFD_RESIDENT_KERNEL_SRC: &str = include_str!("../kernels/cmfd_resident.cu");
 /// NVRTC option of the resident module: no multiply-add contraction, so the device arithmetic

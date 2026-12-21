@@ -18,6 +18,180 @@ use crate::sp3::{MeshSparsityPattern, TransportMode};
 
 // - structures section                                                               - //
 
+/// Mesh-invariant CSR pattern, face slot lookups, and optional fine `SlabIluPlan` shared across
+/// all replica lanes in a batched resident `odCMFD` solve.
+#[derive(Clone, Debug)]
+pub(super) struct CmfdMeshTopology {
+    pub(super) n_cells: usize,
+    n_faces: usize,
+    cell_volumes: Vec<f64>,
+    bz2: f64,
+    indptr: Vec<u32>,
+    indices: Vec<u32>,
+    diag_slots: Vec<usize>,
+    ilu_plan: Option<SlabIluPlan>,
+    interior_faces: Vec<InteriorFaceSlot>,
+    boundary_faces: Vec<BoundaryFaceSlot>,
+    /// `(owner, d_owner_cm, face_index)` for boundary faces (avoids borrowing `mesh`).
+    bnd_meta: Vec<(usize, f64, usize)>,
+}
+
+impl CmfdMeshTopology {
+    // constructors
+    /// Builds mesh-invariant CMFD topology with parallel diagonal and interior-face CSR lookups.
+    pub(super) fn build(
+        mesh: &dyn GeometryEngine,
+        op_pattern: Option<(&[u32], &[u32])>,
+        build_ilu: bool,
+    ) -> Result<Self, NeutronicsError> {
+        let nc = mesh.num_cells();
+        let (indptr, indices) = cell_pattern_for(mesh, op_pattern)?;
+        let faces_desc = mesh.faces();
+        let n_faces = faces_desc.len();
+        let diag_slots = if nc >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+            (0..nc)
+                .into_par_iter()
+                .map(|i| find_csr_slot(&indptr, &indices, i, i))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            (0..nc)
+                .map(|i| find_csr_slot(&indptr, &indices, i, i))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let ilu_plan = if build_ilu {
+            Some(
+                SlabIluPlan::build(
+                    nc,
+                    CsrPattern {
+                        indptr: &indptr,
+                        indices: &indices,
+                        diag_slots: &diag_slots,
+                    },
+                )
+                .ok_or_else(|| {
+                    NeutronicsError::InvalidInput(
+                        "CMFD coarse pattern rejected by the C26 slab row windows"
+                            .to_string(),
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+        let mut raw_int: Vec<(usize, usize, usize, f64, f64, f64)> =
+            Vec::with_capacity(n_faces);
+        let mut boundary_faces = Vec::new();
+        let mut bnd_meta = Vec::new();
+        for (f_idx, f) in faces_desc.iter().enumerate() {
+            if f.area_cm2 <= 0.0 {
+                continue;
+            }
+            check_face_cells(f_idx, f, nc)?;
+            match &f.kind {
+                FaceKind::Interior {
+                    neighbor,
+                    d_neighbor_cm,
+                } => {
+                    let d_nei = *d_neighbor_cm;
+                    if d_nei <= 0.0 || !d_nei.is_finite() {
+                        return Err(NeutronicsError::InvalidInput(
+                            "invalid interior face neighbor distance".to_string(),
+                        ));
+                    }
+                    raw_int.push((
+                        f_idx,
+                        f.owner,
+                        *neighbor,
+                        f.area_cm2,
+                        f.d_owner_cm,
+                        d_nei,
+                    ));
+                }
+                FaceKind::Boundary(_) => {
+                    let i = f.owner;
+                    let bnd_idx = bnd_meta.len();
+                    bnd_meta.push((i, f.d_owner_cm, f_idx));
+                    boundary_faces.push(BoundaryFaceSlot {
+                        f_idx,
+                        owner: i,
+                        k_ii: diag_slots[i],
+                        area: f.area_cm2,
+                        bnd_idx,
+                    });
+                }
+            }
+        }
+        let interior_faces =
+            resolve_interior_slots(&indptr, &indices, &diag_slots, &raw_int)?;
+        Ok(Self {
+            n_cells: nc,
+            n_faces,
+            cell_volumes: mesh.cell_volumes().to_vec(),
+            bz2: mesh.axial_buckling_sq().unwrap_or(0.0),
+            indptr,
+            indices,
+            diag_slots,
+            ilu_plan,
+            interior_faces,
+            boundary_faces,
+            bnd_meta,
+        })
+    }
+
+    // functions
+    /// Returns `true` when `(n_cells, indptr, indices)` match `op_pattern` exactly.
+    pub(super) fn matches_pattern(
+        &self,
+        n_cells: usize,
+        op_pattern: Option<(&[u32], &[u32])>,
+    ) -> bool {
+        n_cells == self.n_cells
+            && op_pattern.is_some_and(|(ip, ix)| {
+                ip == self.indptr.as_slice() && ix == self.indices.as_slice()
+            })
+    }
+}
+
+/// Resolves CSR off-diagonal slot indices for all interior faces (in parallel when large).
+fn resolve_interior_slots(
+    indptr: &[u32],
+    indices: &[u32],
+    diag_slots: &[usize],
+    raw_int: &[(usize, usize, usize, f64, f64, f64)],
+) -> Result<Vec<InteriorFaceSlot>, NeutronicsError> {
+    let map_int = |&(f_idx, i, j, area, d_own, d_nei): &(
+        usize,
+        usize,
+        usize,
+        f64,
+        f64,
+        f64,
+    )|
+     -> Result<InteriorFaceSlot, NeutronicsError> {
+        let k_ij = find_csr_slot(indptr, indices, i, j)?;
+        let k_ji = find_csr_slot(indptr, indices, j, i)?;
+        Ok(InteriorFaceSlot {
+            f_idx,
+            owner: i,
+            neighbor: j,
+            k_ii: diag_slots[i],
+            k_jj: diag_slots[j],
+            k_ij,
+            k_ji,
+            area,
+            d_own,
+            d_nei,
+        })
+    };
+    if raw_int.len() >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+        raw_int.par_iter().map(map_int).collect()
+    } else {
+        raw_int.iter().map(map_int).collect()
+    }
+}
+
+// - structures section                                                               - //
+
 /// Precomputed mesh sparsity slots and fine-group face transmissibilities / Marshak boundary tables.
 #[derive(Clone, Debug)]
 pub(super) struct CmfdMeshCache {
@@ -31,7 +205,8 @@ pub(super) struct CmfdMeshCache {
     pub(super) indices: Vec<u32>,
     pub(super) diag_slots: Vec<usize>,
     /// Slab partition and in-slab row windows of the coarse pattern (`C26`).
-    pub(super) ilu_plan: SlabIluPlan,
+    /// `None` on device-resident fine caches that never run the CPU fine `ILU(0)` solver.
+    pub(super) ilu_plan: Option<SlabIluPlan>,
     pub(super) interior_faces: Vec<InteriorFaceSlot>,
     pub(super) boundary_faces: Vec<BoundaryFaceSlot>,
     /// Face-major `[int_idx * n_groups + g]` interior harmonic transmissibilities.
@@ -306,7 +481,7 @@ impl CmfdMeshCache {
     }
 
     // constructors
-    /// Builds the fine-mesh tables of a CMFD solve.
+    /// Builds the fine-mesh tables of a CMFD solve including the CPU fine `SlabIluPlan`.
     ///
     /// `op_pattern` is the cell pattern of the operator assembled on `mesh`
     /// ([`MultiGroupOperator::cell_pattern`]): it is the pattern [`MeshSparsityPattern::build`]
@@ -322,101 +497,72 @@ impl CmfdMeshCache {
         op_pattern: Option<(&[u32], &[u32])>,
     ) -> Result<Self, NeutronicsError> {
         validate_xs_dims(mesh, xs)?;
-        let nc = mesh.num_cells();
-        let (indptr, indices) = cell_pattern_for(mesh, op_pattern)?;
-        let ng = xs.n_groups;
+        let topo = CmfdMeshTopology::build(mesh, op_pattern, true)?;
+        Self::from_topology(mesh, &topo, xs, mode, group_map, dir)
+    }
+
+    /// Builds fine-mesh CMFD tables without the unused fine `SlabIluPlan` (resident solves).
+    pub(super) fn build_without_ilu(
+        mesh: &dyn GeometryEngine,
+        xs: &MacroXsField,
+        mode: TransportMode,
+        group_map: &CoarseGroupMap,
+        dir: Direction,
+        op_pattern: Option<(&[u32], &[u32])>,
+    ) -> Result<Self, NeutronicsError> {
+        validate_xs_dims(mesh, xs)?;
+        let topo = CmfdMeshTopology::build(mesh, op_pattern, false)?;
+        Self::from_topology(mesh, &topo, xs, mode, group_map, dir)
+    }
+
+    /// Materializes XS-dependent CMFD tables from a shared mesh-invariant [`CmfdMeshTopology`].
+    pub(super) fn from_topology(
+        mesh: &dyn GeometryEngine,
+        topo: &CmfdMeshTopology,
+        xs: &MacroXsField,
+        mode: TransportMode,
+        group_map: &CoarseGroupMap,
+        dir: Direction,
+    ) -> Result<Self, NeutronicsError> {
+        validate_xs_dims(mesh, xs)?;
+        if mesh.num_cells() != topo.n_cells {
+            return Err(NeutronicsError::InvalidInput(
+                "CMFD topology cell count does not match mesh".to_string(),
+            ));
+        }
         let faces_desc = mesh.faces();
-        let n_faces = faces_desc.len();
-        let mut diag_slots = Vec::with_capacity(nc);
-        for i in 0..nc {
-            diag_slots.push(find_csr_slot(&indptr, &indices, i, i)?);
-        }
-        let ilu_plan = SlabIluPlan::build(
-            nc,
-            CsrPattern {
-                indptr: &indptr,
-                indices: &indices,
-                diag_slots: &diag_slots,
-            },
-        )
-        .ok_or_else(|| {
-            NeutronicsError::InvalidInput(
-                "CMFD coarse pattern rejected by the C26 slab row windows".to_string(),
-            )
-        })?;
-
-        let mut interior_faces = Vec::with_capacity(n_faces);
-        let mut boundary_faces = Vec::new();
-        let mut bnd_entries: Vec<(usize, f64, &BoundaryCond)> = Vec::new();
-
-        for (f_idx, f) in faces_desc.iter().enumerate() {
-            if f.area_cm2 <= 0.0 {
-                continue;
-            }
-            check_face_cells(f_idx, f, nc)?;
-            match &f.kind {
-                FaceKind::Interior {
-                    neighbor,
-                    d_neighbor_cm,
-                } => {
-                    let i = f.owner;
-                    let j = *neighbor;
-                    let d_nei = *d_neighbor_cm;
-                    if d_nei <= 0.0 || !d_nei.is_finite() {
-                        return Err(NeutronicsError::InvalidInput(
-                            "invalid interior face neighbor distance".to_string(),
-                        ));
-                    }
-                    let k_ii = diag_slots[i];
-                    let k_jj = diag_slots[j];
-                    let k_ij = find_csr_slot(&indptr, &indices, i, j)?;
-                    let k_ji = find_csr_slot(&indptr, &indices, j, i)?;
-                    interior_faces.push(InteriorFaceSlot {
-                        f_idx,
-                        owner: i,
-                        neighbor: j,
-                        k_ii,
-                        k_jj,
-                        k_ij,
-                        k_ji,
-                        area: f.area_cm2,
-                        d_own: f.d_owner_cm,
-                        d_nei,
-                    });
-                }
-                FaceKind::Boundary(bc) => {
-                    let i = f.owner;
-                    let bnd_idx = bnd_entries.len();
-                    bnd_entries.push((i, f.d_owner_cm, bc));
-                    boundary_faces.push(BoundaryFaceSlot {
-                        f_idx,
-                        owner: i,
-                        k_ii: diag_slots[i],
-                        area: f.area_cm2,
-                        bnd_idx,
-                    });
-                }
-            }
-        }
-
-        let fine_tau0_fm = interior_face_conductances(&interior_faces, xs)?;
+        let bnd_entries: Vec<(usize, f64, &BoundaryCond)> = topo
+            .bnd_meta
+            .iter()
+            .map(|&(owner, d_own, f_idx)| match faces_desc.get(f_idx) {
+                Some(f) => match &f.kind {
+                    FaceKind::Boundary(bc) => Ok((owner, d_own, bc)),
+                    FaceKind::Interior { .. } => Err(NeutronicsError::InvalidInput(
+                        format!("CMFD topology face {f_idx} is no longer a boundary"),
+                    )),
+                },
+                None => Err(NeutronicsError::InvalidInput(format!(
+                    "CMFD topology face {f_idx} out of bounds"
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let fine_tau0_fm = interior_face_conductances(&topo.interior_faces, xs)?;
         let fine_bnd_h_fm = Self::build_boundary_table(&bnd_entries, mode, xs)?;
         let (scat_col, sum_s_unw, chi_coarse) =
             precompute_scatter_and_chi(xs, group_map, dir.is_adjoint());
-
         Ok(Self {
-            n_cells: nc,
-            n_faces,
-            n_groups: ng,
+            n_cells: topo.n_cells,
+            n_faces: topo.n_faces,
+            n_groups: xs.n_groups,
             mode,
-            cell_volumes: mesh.cell_volumes().to_vec(),
-            bz2: mesh.axial_buckling_sq().unwrap_or(0.0),
-            indptr,
-            indices,
-            diag_slots,
-            ilu_plan,
-            interior_faces,
-            boundary_faces,
+            cell_volumes: topo.cell_volumes.clone(),
+            bz2: topo.bz2,
+            indptr: topo.indptr.clone(),
+            indices: topo.indices.clone(),
+            diag_slots: topo.diag_slots.clone(),
+            ilu_plan: topo.ilu_plan.clone(),
+            interior_faces: topo.interior_faces.clone(),
+            boundary_faces: topo.boundary_faces.clone(),
             fine_tau0_fm,
             fine_bnd_h_fm,
             scat_col,

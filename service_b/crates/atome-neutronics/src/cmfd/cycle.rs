@@ -324,13 +324,16 @@ pub(super) fn apply_cmfd_coarse_step_ws(
         );
     }
 
+    let Some(ilu_plan) = cache.ilu_plan.as_ref() else {
+        return (k, false);
+    };
     let view = CoarseOpView {
         n_cells: nc,
         n_coarse: gc,
         indptr: &cache.indptr,
         indices: &cache.indices,
         diag_slots: &cache.diag_slots,
-        plan: &cache.ilu_plan,
+        plan: ilu_plan,
         cell_volumes: &cache.cell_volumes,
         within: CoarseWithin::Slices(&ws.within_values),
         sig_s_offdiag: &ws.cell_bufs.sig_s_offdiag,

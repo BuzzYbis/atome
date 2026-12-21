@@ -22,16 +22,16 @@ use crate::CmfdGroupMode;
 use crate::sp3::TransportMode;
 
 use super::{
-    AggState, CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CmfdConfig,
-    CmfdEigenSolution, CmfdMeshCache, CoarseGroupMap, CoarseRestriction, Direction,
-    EigenConfig, EigenSolution, EigenTol, FluxVec, GeometryEngine, HostResidentBackend,
-    HostRestrict, Instant, MacroXsField, MultiGroupOperator, ResidentBuffers,
-    ResidentCmfdBackend, ResidentProblem, ResidentState, ResidentTables, SpatialAgg,
-    build_tables, canonicalize_sign_meta, coarse_adaptive_schedule, coarse_solve_state,
-    damping_accepts_convergence, damping_level_next, damping_omega, eisenstat_walker_tol,
-    elapsed_ns, no_progress, node_prolong_ratios, progress_best_cycle,
-    resident_cmfd_unsupported, restart_progress_on_failed_check, validate_cmfd_inputs,
-    wielandt_fallback_solution,
+    AggPlan, AggState, CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CmfdConfig,
+    CmfdEigenSolution, CmfdMeshCache, CmfdMeshTopology, CoarseGroupMap,
+    CoarseRestriction, Direction, EigenConfig, EigenSolution, EigenTol, FluxVec,
+    GeometryEngine, HostResidentBackend, HostRestrict, Instant, MacroXsField,
+    MultiGroupOperator, ResidentBuffers, ResidentCmfdBackend, ResidentProblem,
+    ResidentState, ResidentTables, SpatialAgg, build_tables, canonicalize_sign_meta,
+    coarse_adaptive_schedule, coarse_solve_state, damping_accepts_convergence,
+    damping_level_next, damping_omega, eisenstat_walker_tol, elapsed_ns, no_progress,
+    node_prolong_ratios, progress_best_cycle, resident_cmfd_unsupported,
+    restart_progress_on_failed_check, validate_cmfd_inputs, wielandt_fallback_solution,
 };
 
 // - types section                                                                    - //
@@ -416,22 +416,58 @@ impl<'a> HostStreamingBackend<'a> {
         let group_map = CoarseGroupMap::build(first.n_groups, cmfd_cfg.group_mode)?;
         let mut caches = Vec::with_capacity(ops.len());
         let mut aggs = Vec::with_capacity(ops.len());
+        let mut topo: Option<CmfdMeshTopology> = None;
+        let mut shared_plan: Option<std::sync::Arc<AggPlan>> = None;
         for (&x, &op) in xs.iter().zip(ops) {
-            let cache = CmfdMeshCache::build(
-                mesh,
-                x,
-                op.mode,
-                &group_map,
-                Direction::Forward,
-                op.cell_pattern(),
-            )?;
-            let agg = AggState::build(
-                mesh,
-                &cache,
-                group_map.n_coarse,
-                SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
-                cmfd_cfg.coarse_gmres_restart,
-            )?;
+            let cache = if let Some(t) = topo.as_ref()
+                && t.matches_pattern(op.n_cells, op.cell_pattern())
+            {
+                CmfdMeshCache::from_topology(
+                    mesh,
+                    t,
+                    x,
+                    op.mode,
+                    &group_map,
+                    Direction::Forward,
+                )?
+            } else {
+                let t = CmfdMeshTopology::build(mesh, op.cell_pattern(), false)?;
+                let c = CmfdMeshCache::from_topology(
+                    mesh,
+                    &t,
+                    x,
+                    op.mode,
+                    &group_map,
+                    Direction::Forward,
+                )?;
+                if topo.is_none() {
+                    topo = Some(t);
+                }
+                c
+            };
+            let agg = if let Some(plan) = shared_plan.as_ref() {
+                AggState::from_shared_plan(
+                    std::sync::Arc::clone(plan),
+                    cache.n_cells,
+                    group_map.n_coarse,
+                    cmfd_cfg.coarse_gmres_restart,
+                )
+            } else {
+                let plan = AggState::build_plan(
+                    mesh,
+                    &cache,
+                    group_map.n_coarse,
+                    SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
+                )?;
+                let a = AggState::from_shared_plan(
+                    std::sync::Arc::clone(&plan),
+                    cache.n_cells,
+                    group_map.n_coarse,
+                    cmfd_cfg.coarse_gmres_restart,
+                );
+                shared_plan = Some(plan);
+                a
+            };
             caches.push(cache);
             aggs.push(agg);
         }
@@ -981,7 +1017,7 @@ fn lane_fallback_with_op<L: CycleLaneState, B: CycleBackendOps>(
     )
 }
 
-/// Every lane's mesh cache, aggregation, buffers and cycle state.
+/// Every lane's mesh cache, aggregation, buffers and cycle state, sharing lane 0's [`AggPlan`].
 fn build_lanes<'a>(
     mesh: &dyn GeometryEngine,
     members: &[BatchMember<'a>],
@@ -990,14 +1026,31 @@ fn build_lanes<'a>(
     cmfd_cfg: &CmfdConfig,
 ) -> Result<Vec<Lane<'a>>, NeutronicsError> {
     let mut lanes = Vec::with_capacity(members.len());
+    let mut shared_plan: Option<std::sync::Arc<AggPlan>> = None;
     for (m, cache) in members.iter().zip(caches) {
-        let agg = AggState::build(
-            mesh,
-            cache,
-            group_map.n_coarse,
-            SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
-            cmfd_cfg.coarse_gmres_restart,
-        )?;
+        let agg = if let Some(plan) = shared_plan.as_ref() {
+            AggState::from_shared_plan(
+                std::sync::Arc::clone(plan),
+                cache.n_cells,
+                group_map.n_coarse,
+                cmfd_cfg.coarse_gmres_restart,
+            )
+        } else {
+            let plan = AggState::build_plan(
+                mesh,
+                cache,
+                group_map.n_coarse,
+                SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
+            )?;
+            let a = AggState::from_shared_plan(
+                std::sync::Arc::clone(&plan),
+                cache.n_cells,
+                group_map.n_coarse,
+                cmfd_cfg.coarse_gmres_restart,
+            );
+            shared_plan = Some(plan);
+            a
+        };
         let bufs = ResidentBuffers {
             restriction: CoarseRestriction::zeros(
                 agg.coarse().n_cells,
@@ -1352,19 +1405,37 @@ where
         }
     }
     let group_map = CoarseGroupMap::build(first.op.n_groups, cmfd_cfg.group_mode)?;
-    let caches = members
-        .iter()
-        .map(|m| {
-            CmfdMeshCache::build(
+    let mut topo: Option<CmfdMeshTopology> = None;
+    let mut caches = Vec::with_capacity(n_lanes);
+    for m in members {
+        let cache = if let Some(t) = topo.as_ref()
+            && t.matches_pattern(m.op.n_cells, m.op.cell_pattern())
+        {
+            CmfdMeshCache::from_topology(
                 mesh,
+                t,
                 m.xs,
                 m.op.mode,
                 &group_map,
                 Direction::Forward,
-                m.op.cell_pattern(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            )?
+        } else {
+            let t = CmfdMeshTopology::build(mesh, m.op.cell_pattern(), false)?;
+            let c = CmfdMeshCache::from_topology(
+                mesh,
+                &t,
+                m.xs,
+                m.op.mode,
+                &group_map,
+                Direction::Forward,
+            )?;
+            if topo.is_none() {
+                topo = Some(t);
+            }
+            c
+        };
+        caches.push(cache);
+    }
     let mut lanes = build_lanes(mesh, members, &caches, &group_map, cmfd_cfg)?;
     let mut backend = {
         let tables = lanes
@@ -1467,6 +1538,8 @@ where
 {
     let mut group_map: Option<CoarseGroupMap> = None;
     let mut first_shape: Option<(usize, usize)> = None;
+    let mut topo: Option<CmfdMeshTopology> = None;
+    let mut shared_plan: Option<std::sync::Arc<AggPlan>> = None;
     let mut staged = Vec::with_capacity(n_lanes);
 
     for l in 0..n_lanes {
@@ -1489,21 +1562,51 @@ where
         let gm = group_map.as_ref().ok_or_else(|| {
             NeutronicsError::InvalidInput("missing coarse group map".to_owned())
         })?;
-        let cache = CmfdMeshCache::build(
-            mesh,
-            &xs,
-            op.mode,
-            gm,
-            Direction::Forward,
-            op.cell_pattern(),
-        )?;
-        let agg = AggState::build(
-            mesh,
-            &cache,
-            gm.n_coarse,
-            SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
-            cmfd_cfg.coarse_gmres_restart,
-        )?;
+        let pattern_matches = topo
+            .as_ref()
+            .is_some_and(|t| t.matches_pattern(op.n_cells, op.cell_pattern()));
+        let cache = if pattern_matches && let Some(t) = topo.as_ref() {
+            CmfdMeshCache::from_topology(mesh, t, &xs, op.mode, gm, Direction::Forward)?
+        } else {
+            let t = CmfdMeshTopology::build(mesh, op.cell_pattern(), false)?;
+            let c = CmfdMeshCache::from_topology(
+                mesh,
+                &t,
+                &xs,
+                op.mode,
+                gm,
+                Direction::Forward,
+            )?;
+            if topo.is_none() {
+                topo = Some(t);
+            }
+            c
+        };
+        let agg = if pattern_matches && let Some(plan) = shared_plan.as_ref() {
+            AggState::from_shared_plan(
+                std::sync::Arc::clone(plan),
+                cache.n_cells,
+                gm.n_coarse,
+                cmfd_cfg.coarse_gmres_restart,
+            )
+        } else {
+            let plan = AggState::build_plan(
+                mesh,
+                &cache,
+                gm.n_coarse,
+                SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,
+            )?;
+            let a = AggState::from_shared_plan(
+                std::sync::Arc::clone(&plan),
+                cache.n_cells,
+                gm.n_coarse,
+                cmfd_cfg.coarse_gmres_restart,
+            );
+            if shared_plan.is_none() {
+                shared_plan = Some(plan);
+            }
+            a
+        };
         let p = ResidentProblem {
             op: &op,
             xs: &xs,

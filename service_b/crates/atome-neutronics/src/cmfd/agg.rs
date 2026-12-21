@@ -165,9 +165,9 @@ pub(super) struct AggBuffers {
     sys_diag_f: Vec<f64>,
 }
 
-/// Aggregation plan and its reusable buffers, owned by the CMFD workspace.
+/// Aggregation plan (shareable across replica lanes via `Arc`) and its reusable buffers.
 pub(super) struct AggState {
-    plan: AggPlan,
+    plan: std::sync::Arc<AggPlan>,
     bufs: AggBuffers,
 }
 
@@ -464,7 +464,7 @@ impl AggPlan {
             indptr,
             indices,
             diag_slots,
-            ilu_plan,
+            ilu_plan: Some(ilu_plan),
             interior_faces,
             boundary_faces,
             fine_tau0_fm: Vec::new(),
@@ -489,15 +489,23 @@ impl AggPlan {
 
 impl AggState {
     // constructors
-    /// Builds the aggregation plan and buffers for `gc` coarse groups.
-    pub(super) fn build(
+    /// Builds a shareable [`AggPlan`] for `gc` coarse groups.
+    pub(super) fn build_plan(
         mesh: &dyn GeometryEngine,
         fine: &CmfdMeshCache,
         gc: usize,
         agg: SpatialAgg,
+    ) -> Result<std::sync::Arc<AggPlan>, NeutronicsError> {
+        Ok(std::sync::Arc::new(AggPlan::build(mesh, fine, gc, agg)?))
+    }
+
+    /// Allocates per-lane scratch buffers backed by a shared [`AggPlan`].
+    pub(super) fn from_shared_plan(
+        plan: std::sync::Arc<AggPlan>,
+        fine_n_cells: usize,
+        gc: usize,
         gmres_restart: usize,
-    ) -> Result<Self, NeutronicsError> {
-        let plan = AggPlan::build(mesh, fine, gc, agg)?;
+    ) -> Self {
         let n_agg = plan.coarse.n_cells;
         let nnz = plan.coarse.indices.len();
         let nf = plan.coarse.n_faces;
@@ -506,13 +514,30 @@ impl AggState {
             j0: vec![0.0_f64; gc * nf],
             aj_int: vec![0.0_f64; plan.coarse.interior_faces.len()],
             within_values: vec![vec![0.0_f64; nnz]; gc],
-            old_fine: vec![0.0_f64; gc * fine.n_cells],
-            new_fine: vec![0.0_f64; gc * fine.n_cells],
+            old_fine: vec![0.0_f64; gc * fine_n_cells],
+            new_fine: vec![0.0_f64; gc * fine_n_cells],
             coarse_ws: CoarseSolveWorkspace::new(n_agg, gc, nnz, gmres_restart),
             sys_diag: vec![0.0_f64; n_agg],
             sys_diag_f: vec![0.0_f64; n_agg],
         };
-        Ok(Self { plan, bufs })
+        Self { plan, bufs }
+    }
+
+    /// Builds the aggregation plan and buffers for `gc` coarse groups.
+    pub(super) fn build(
+        mesh: &dyn GeometryEngine,
+        fine: &CmfdMeshCache,
+        gc: usize,
+        agg: SpatialAgg,
+        gmres_restart: usize,
+    ) -> Result<Self, NeutronicsError> {
+        let plan = Self::build_plan(mesh, fine, gc, agg)?;
+        Ok(Self::from_shared_plan(
+            plan,
+            fine.n_cells,
+            gc,
+            gmres_restart,
+        ))
     }
 }
 
@@ -842,13 +867,14 @@ pub(super) fn solve_assembled_state(
     let AggState { plan, bufs: ab } = state;
     let gc = group_map.n_coarse;
     let n_agg = plan.coarse.n_cells;
+    let ilu_plan = plan.coarse.ilu_plan.as_ref()?;
     let view = CoarseOpView {
         n_cells: n_agg,
         n_coarse: gc,
         indptr: &plan.coarse.indptr,
         indices: &plan.coarse.indices,
         diag_slots: &plan.coarse.diag_slots,
-        plan: &plan.coarse.ilu_plan,
+        plan: ilu_plan,
         cell_volumes: &plan.coarse.cell_volumes,
         within: CoarseWithin::Slices(&ab.within_values),
         sig_s_offdiag: &ab.bufs.sig_s_offdiag,

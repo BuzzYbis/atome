@@ -30,8 +30,10 @@ const BLOCK: u32 = 256;
 /// 36,760-node full-core `spx33g` coarse systems, causing a 7.3x slowdown: 1.853 s vs 0.255 s);
 /// larger coarse systems dispatch the fused multi-block device-scalar `BiCGSTAB` kernels.
 const PERSISTENT_1BLOCK_MAX_NODES: usize = 4_096;
-/// Iterations launched per host status read in the fused multi-block coarse `BiCGSTAB` path.
-const MULTIBLOCK_BICG_BATCH_ITERS: usize = 8;
+/// Initial iterations launched per host status read in multi-block coarse `BiCGSTAB`.
+const MULTIBLOCK_BICG_INIT_BATCH: usize = 2;
+/// Upper cap on the doubling batch size in multi-block coarse `BiCGSTAB`.
+const MULTIBLOCK_BICG_MAX_BATCH: usize = 16;
 
 /// Whether the fused multi-block device-scalar coarse `BiCGSTAB` path is enabled
 /// (`ATOME_GPU_COARSE_MULTIBLOCK=0` falls back to host-driven `CoarseLinAlg`).
@@ -202,7 +204,7 @@ impl DeviceCoarseLinAlg<'_> {
     }
 
     /// Fused multi-block device-scalar right-preconditioned Jacobi `BiCGSTAB` (Track G2):
-    /// `5` launches/iter, `0` syncs/iter, `1` tiny status read per batch of `8` iterations,
+    /// `5` launches/iter, `0` syncs/iter, `1` tiny status read per doubling batch (`2 -> 16`),
     /// bit-exact with `HostCoarseLinAlg` under `--fmad=false`.
     #[allow(
         clippy::too_many_lines,
@@ -230,9 +232,6 @@ impl DeviceCoarseLinAlg<'_> {
         self.spmv(inv_ks, PhiT, V)?;
         let b = &mut *self.b;
         let (n, nnz) = (b.n, b.nnz);
-        self.stream
-            .memset_zeros(&mut b.ticket)
-            .map_err(|e| dev_err("bicgstab ticket reset", e))?;
         {
             let [bs, vs, phit, rs, r0s, ps] = b
                 .slots
@@ -266,9 +265,10 @@ impl DeviceCoarseLinAlg<'_> {
         let part_len = 3 * usize::try_from(grid_red).unwrap_or(0);
         let mut h_scalars = [0.0_f64; 10];
         let mut done = 0_usize;
+        let mut step_len = MULTIBLOCK_BICG_INIT_BATCH;
         let res = (|| -> Result<(bool, usize), CudaError> {
             while done < max_iter {
-                let batch = (max_iter - done).min(MULTIBLOCK_BICG_BATCH_ITERS);
+                let batch = (max_iter - done).min(step_len);
                 for _ in 0..batch {
                     let [rs, vs, ps, ys] = b
                         .slots
@@ -402,6 +402,7 @@ impl DeviceCoarseLinAlg<'_> {
                     return Ok((h_scalars[5] == 1.0, iters));
                 }
                 done += batch;
+                step_len = (step_len * 2).min(MULTIBLOCK_BICG_MAX_BATCH);
             }
             if max_iter == 0 {
                 self.stream

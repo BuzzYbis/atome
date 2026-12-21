@@ -15,8 +15,8 @@ use rayon::prelude::*;
 use super::{AssembleProfile, EigenProfile};
 use crate::NeutronicsError;
 use crate::krylov::{
-    Block2x2Precond, CompactSp3, KrylovProfile, PAR_CELL_THRESHOLD, PcgWorkspace,
-    PrecondKind, ScalarPrecond, dot, elapsed_ns, p1_matvec,
+    Block2x2Precond, CompactSp3, CompactSp3View, KrylovProfile, PAR_CELL_THRESHOLD,
+    PcgWorkspace, PrecondKind, ScalarPrecond, dot, elapsed_ns, p1_matvec,
     solve_p1_pcg_validated_ws_into_slice, solve_sp3_compact_pcg_ws_into_slice,
     solve_sp3_pcg_validated_ws_into_slice, sp3_matvec,
 };
@@ -1979,6 +1979,28 @@ impl MultiGroupOperator {
             Some(WithinGroupOperator::Sp3(m)) => Some(m),
             _ => None,
         })
+    }
+
+    /// Read-only zero-copy view of the `C18`-validated compact `SP3` operator for group `g`.
+    #[must_use]
+    pub fn within_group_sp3_compact(&self, g: usize) -> Option<CompactSp3View<'_>> {
+        self.compact.get(g)?.as_ref().map(CompactSp3::as_view)
+    }
+
+    /// Read-only zero-copy view of the `C7`-transposed, `C18`-validated compact `SP3` operator
+    /// for group `g`.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] if lazy adjoint transpose assembly fails.
+    pub fn within_group_sp3_compact_transpose(
+        &self,
+        g: usize,
+    ) -> Result<Option<CompactSp3View<'_>>, NeutronicsError> {
+        let adj = self.adjoint_parts()?;
+        Ok(adj
+            .compact
+            .get(g)
+            .and_then(|opt| opt.as_ref().map(CompactSp3::as_view)))
     }
 
     /// Accumulates off-diagonal forward in-scatter RHS contribution `+S_0(g'!=g -> g) phi(g')`

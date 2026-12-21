@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: MIT
+# BDE-style formatting for Atome's header-free CUDA C++20 kernels:
+# 79-column lines, 4-space indent, left-aligned pointers/references, opening
+# brace on a newline only for function definitions, and preserved section
+# banners / VerCors /*@ ... @*/ contracts.
+
+Language: Cpp
+BasedOnStyle: LLVM
+Standard: Latest
+
+ColumnLimit: 79
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ContinuationIndentWidth: 4
+AccessModifierOffset: -2
+
+PointerAlignment: Left
+ReferenceAlignment: Left
+DerivePointerAlignment: false
+
+NamespaceIndentation: None
+FixNamespaceComments: false
+IndentCaseLabels: false
+IndentPPDirectives: None
+
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterFunction: true
+  AfterClass: false
+  AfterStruct: false
+  AfterUnion: false
+  AfterEnum: false
+  AfterNamespace: false
+  AfterExternBlock: false
+  AfterControlStatement: Never
+  BeforeCatch: false
+  BeforeElse: false
+  BeforeWhile: false
+  BeforeLambdaBody: false
+  IndentBraces: false
+  SplitEmptyFunction: true
+  SplitEmptyRecord: true
+  SplitEmptyNamespace: true
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortCaseLabelsOnASingleLine: true
+
+BreakConstructorInitializers: BeforeComma
+ConstructorInitializerIndentWidth: 0
+PackConstructorInitializers: Never
+
+BinPackArguments: false
+BinPackParameters: false
+
+PenaltyBreakAssignment: 150
+PenaltyReturnTypeOnItsOwnLine: 60
+PenaltyBreakOpenParenthesis: 100
+PenaltyBreakBeforeFirstCallParameter: 500
+AlwaysBreakAfterReturnType: None
+
+AlignAfterOpenBracket: Align
+AlignConsecutiveAssignments: true
+AlignConsecutiveDeclarations: true
+AlignTrailingComments: true
+SpacesBeforeTrailingComments: 2
+SpaceAfterCStyleCast: false
+
+SortIncludes: false
+IncludeBlocks: Preserve
+
+SeparateDefinitionBlocks: Leave
+KeepEmptyLinesAtTheStartOfBlocks: false
+MaxEmptyLinesToKeep: 2
+
+BreakBeforeBinaryOperators: NonAssignment
+ReflowComments: false

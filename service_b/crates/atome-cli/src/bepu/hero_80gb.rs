@@ -992,8 +992,29 @@ fn build_tier2b_specs(
     ))
 }
 
-/// Picks the largest replica chunk size in `1..=b_len` whose Tier 2b GPU footprint (with 1.5x
-/// safety factor) fits within 65 % of currently free VRAM.
+/// Computes the largest replica chunk size in `1..=b_len` whose sequential MOX/RB Tier 2b peak
+/// footprint (`max(mox_core, rb_core) * 1.25` per core plus fixed GPU-wide `tdma_local` scratch)
+/// fits within `75 %` of currently free VRAM.
+#[cfg(any(feature = "cuda", test))]
+fn compute_th_chunk_cores_from_bytes(
+    free_bytes: usize,
+    mox_core_bytes: usize,
+    rb_core_bytes: usize,
+    tdma_local_bytes: usize,
+    b_len: usize,
+) -> usize {
+    let per_core_bytes = usize_to_f64(mox_core_bytes.max(rb_core_bytes)) * 1.25;
+    let usable_free =
+        (0.75 * usize_to_f64(free_bytes) - usize_to_f64(tdma_local_bytes)).max(0.0);
+    let fit =
+        atome_kernel::cast::f64_to_usize_trunc(usable_free / per_core_bytes.max(1.0))
+            .unwrap_or(1);
+    fit.clamp(1, b_len.max(1))
+}
+
+/// Picks the largest replica chunk size in `1..=b_len` whose sequential Tier 2b GPU footprint
+/// (MOX and RB run sequentially, sharing the GPU-wide `TDMA` scratch) fits within `75 %` of
+/// currently free VRAM.
 #[cfg(feature = "cuda")]
 fn auto_size_th_chunk_cores(
     ctx: &crate::backend::CudaBackendCtx,
@@ -1004,20 +1025,23 @@ fn auto_size_th_chunk_cores(
     b_len: usize,
 ) -> Result<usize, String> {
     let (nf, nc) = clamp_gpu_shells(pin_shells);
-    let base_bytes =
-        estimate_tier2b_th_vram_bytes(n_mox, n_rb, nz, (nf + nc).clamp(1, 64))
-            .map_err(|e| format!("tier2b vram est: {e:?}"))?;
-    let per_core_bytes = usize_to_f64(base_bytes) * 1.5;
+    let nr = (nf + nc).clamp(1, 64);
+    let local_slots = if nr <= 32 { 32_usize } else { 64_usize };
+    let tdma_local = 32_768_usize.saturating_mul(3 * local_slots * 8);
+    let mox_core = estimate_tier2b_th_vram_bytes(n_mox, 0, nz, nr)
+        .map_err(|e| format!("tier2b mox vram est: {e:?}"))?
+        .saturating_sub(tdma_local);
+    let rb_core = estimate_tier2b_th_vram_bytes(0, n_rb, nz, nr)
+        .map_err(|e| format!("tier2b rb vram est: {e:?}"))?
+        .saturating_sub(tdma_local);
     let (free, _) = ctx
         .rt
         .context()
         .mem_get_info()
         .map_err(|e| format!("tier2b mem_get_info: {e:?}"))?;
-    let free_f = usize_to_f64(free);
-    let fit =
-        atome_kernel::cast::f64_to_usize_trunc((0.65 * free_f) / per_core_bytes.max(1.0))
-            .unwrap_or(1);
-    Ok(fit.clamp(1, b_len.max(1)))
+    Ok(compute_th_chunk_cores_from_bytes(
+        free, mox_core, rb_core, tdma_local, b_len,
+    ))
 }
 
 // - structures section                                                               - //
@@ -1611,38 +1635,46 @@ impl G4HeroBatchSolver<'_> {
     }
 
     /// Unwraps batched `CMFD` results, normalizes each flux to [`P_TH_CORE_W`], and projects power
-    /// onto the `TH` nodal grid.
+    /// onto the `TH` nodal grid in parallel across replica lanes.
     fn project_cmfd_solutions(
         &self,
         first: usize,
         sols: Vec<Result<CmfdEigenSolution, atome_neutronics::NeutronicsError>>,
         ksf_nodes_g: &[Vec<f64>],
     ) -> Result<ProjectedBatch, String> {
-        let b_len = sols.len();
         let n_hex = self.core.map.assemblies.len();
         let nz = self.core.mesh.nz();
         let cph = self.core.mesh.base_2d().cells_per_hex();
         let ng = self.core.bundle.manifest().num_groups;
         let vols = self.core.mesh.cell_volumes();
-        let mut powers = Vec::with_capacity(b_len);
-        let mut k_hots = Vec::with_capacity(b_len);
-        let mut fluxes = Vec::with_capacity(b_len);
-        for (l, sol_res) in sols.into_iter().enumerate() {
-            let sol =
-                sol_res.map_err(|e| format!("replica {} CMFD: {e:?}", first + l))?;
-            let pw = normalize_and_project_power(
-                &sol.solution.flux,
-                vols,
-                &ksf_nodes_g[l],
-                &self.core.mapper,
-                n_hex,
-                nz,
-                cph,
-                ng,
-            )?;
+        let mapper = &self.core.mapper;
+        let rows: Vec<(NormalizedPower, f64, FluxVec)> = sols
+            .into_par_iter()
+            .zip(ksf_nodes_g.par_iter())
+            .enumerate()
+            .map(|(l, (sol_res, ksf))| {
+                let sol =
+                    sol_res.map_err(|e| format!("replica {} CMFD: {e:?}", first + l))?;
+                let pw = normalize_and_project_power(
+                    &sol.solution.flux,
+                    vols,
+                    ksf,
+                    mapper,
+                    n_hex,
+                    nz,
+                    cph,
+                    ng,
+                )?;
+                Ok((pw, sol.solution.keff, sol.solution.flux))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut powers = Vec::with_capacity(rows.len());
+        let mut k_hots = Vec::with_capacity(rows.len());
+        let mut fluxes = Vec::with_capacity(rows.len());
+        for (pw, k_hot, flux) in rows {
             powers.push(pw);
-            k_hots.push(sol.solution.keff);
-            fluxes.push(sol.solution.flux);
+            k_hots.push(k_hot);
+            fluxes.push(flux);
         }
         Ok(ProjectedBatch {
             powers,
@@ -2463,6 +2495,37 @@ mod tests {
         assert!(
             (kinf_2g - kinf_33).abs() < 0.01 && kinf_2g > 1.0 && kinf_2g < 2.0,
             "two_group_kinf={kinf_2g} vs 33G={kinf_33}"
+        );
+    }
+
+    #[test]
+    fn th_chunk_sizing_accounts_for_sequential_mox_rb_and_fixed_scratch() {
+        let mox_core = 285_000_000_usize;
+        let rb_core = 70_000_000_usize;
+        let tdma_local = 32_768_usize * 3 * 64 * 8;
+        // 29.9 GiB free (G4 Regime A post-Wave-2): fits all 32 lanes in one launch.
+        let free_29g = 32_104_000_000_usize;
+        assert_eq!(
+            compute_th_chunk_cores_from_bytes(
+                free_29g, mox_core, rb_core, tdma_local, 32
+            ),
+            32
+        );
+        // 14.6 GiB free: still fits 30 lanes (<= 32).
+        let free_14g = 15_676_000_000_usize;
+        let fit_14g = compute_th_chunk_cores_from_bytes(
+            free_14g, mox_core, rb_core, tdma_local, 32,
+        );
+        assert!((28..=32).contains(&fit_14g), "fit_14g={fit_14g}");
+        // 4.0 GiB free: chunks safely well below 32.
+        let free_4g = 4_294_967_296_usize;
+        let fit_4g =
+            compute_th_chunk_cores_from_bytes(free_4g, mox_core, rb_core, tdma_local, 32);
+        assert!((5..=12).contains(&fit_4g), "fit_4g={fit_4g}");
+        // Zero free still clamps to 1.
+        assert_eq!(
+            compute_th_chunk_cores_from_bytes(0, mox_core, rb_core, tdma_local, 32),
+            1
         );
     }
 

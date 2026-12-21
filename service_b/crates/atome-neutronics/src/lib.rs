@@ -56,9 +56,10 @@ pub use eigen::{
 };
 pub use envelope::BlockEnvelopeCholesky;
 pub use krylov::{
-    Block2x2Precond, KrylovProfile, PrecondKind, ScalarPrecond, bicgstab_matrix_free,
-    eisenstat_walker_tol, gmres_matrix_free, p1_matvec, solve_p1_pcg_precond,
-    solve_p1_pcg_profiled, solve_sp3_pcg_precond, solve_sp3_pcg_profiled, sp3_matvec,
+    Block2x2Precond, CompactSp3View, KrylovProfile, PrecondKind, ScalarPrecond,
+    bicgstab_matrix_free, eisenstat_walker_tol, gmres_matrix_free, p1_matvec,
+    solve_p1_pcg_precond, solve_p1_pcg_profiled, solve_sp3_pcg_precond,
+    solve_sp3_pcg_profiled, sp3_matvec,
 };
 pub use ndchol::BlockNdCholesky;
 pub use nem::{

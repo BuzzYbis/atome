@@ -92,11 +92,13 @@ impl PtxDiskCache {
     }
 
     // functions
-    /// Full NVRTC option list for `arch`: `--gpu-architecture=compute_XY` followed by `extra`.
+    /// Full NVRTC option list for `arch`: `--gpu-architecture=compute_XY`, `--std=c++20`,
+    /// followed by `extra`.
     #[must_use]
     pub fn nvrtc_options(arch: GpuArch, extra: &[String]) -> Vec<String> {
-        let mut opts = Vec::with_capacity(extra.len() + 1);
+        let mut opts = Vec::with_capacity(extra.len() + 2);
         opts.push(arch.nvrtc_arch_flag());
+        opts.push("--std=c++20".to_owned());
         opts.extend(extra.iter().cloned());
         opts
     }
@@ -229,8 +231,8 @@ impl PtxDiskCache {
     }
 
     /// Returns `(ptx_src, cache_hit)` using disk cache or compiles `kernel_src` with NVRTC
-    /// (`--gpu-architecture=compute_{major}{minor}` plus `extra_options`), then caches it
-    /// (`--features cuda`).
+    /// (`--gpu-architecture=compute_{major}{minor}`, `--std=c++20`, plus `extra_options`), then
+    /// caches it (`--features cuda`).
     ///
     /// # Errors
     /// Returns [`CudaError::Nvrtc`] if NVRTC compilation or cache I/O fails.
@@ -261,8 +263,8 @@ impl PtxDiskCache {
     }
 
     /// Returns cached PTX or compiles `kernel_src` with NVRTC using
-    /// `--gpu-architecture=compute_{major}{minor}` plus `extra_options`, then caches it
-    /// (`--features cuda`).
+    /// `--gpu-architecture=compute_{major}{minor}`, `--std=c++20`, plus `extra_options`, then
+    /// caches it (`--features cuda`).
     ///
     /// # Errors
     /// Returns [`CudaError::Nvrtc`] if NVRTC compilation or cache I/O fails.

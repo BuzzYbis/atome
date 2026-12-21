@@ -247,7 +247,10 @@ mod tests {
         let opts_bw = PtxDiskCache::nvrtc_options(bw, &[]);
         let opts_f32 =
             PtxDiskCache::nvrtc_options(bw, &["-DATOME_PRECOND_F32=1".to_owned()]);
-        assert_eq!(opts_bw, vec![bw.nvrtc_arch_flag()]);
+        assert_eq!(
+            opts_bw,
+            vec![bw.nvrtc_arch_flag(), "--std=c++20".to_owned()]
+        );
         let key = PtxDiskCache::cache_key(bw, &opts_bw, k_src);
         assert_ne!(
             key,

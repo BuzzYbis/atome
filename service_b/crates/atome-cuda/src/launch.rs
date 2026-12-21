@@ -209,23 +209,24 @@ pub fn kernel_sig(name: &str) -> Option<&'static KernelSig> {
     KERNEL_SIGS.iter().find(|s| s.name == name)
 }
 
-/// Parameter kind of a C parameter type (`__restrict__` and the parameter name removed).
+/// Parameter kind of a C or `atome::*` C++20 parameter type (`__restrict__` and parameter name
+/// removed).
 fn kind_of_c_type(ty: &str) -> Option<ParamKind> {
     Some(match ty {
-        "int" => ParamKind::I32,
-        "long long" => ParamKind::I64,
-        "double" => ParamKind::F64,
-        "float" => ParamKind::F32,
-        "const int*" => ParamKind::ConstI32,
-        "const long long*" => ParamKind::ConstI64,
-        "const unsigned long long*" => ParamKind::ConstU64,
-        "const signed char*" => ParamKind::ConstI8,
-        "const double*" => ParamKind::ConstF64,
-        "const float*" => ParamKind::ConstF32,
-        "int*" => ParamKind::MutI32,
-        "signed char*" => ParamKind::MutI8,
-        "double*" => ParamKind::MutF64,
-        "float*" => ParamKind::MutF32,
+        "int" | "atome::int32_t" => ParamKind::I32,
+        "long long" | "atome::int64_t" => ParamKind::I64,
+        "double" | "atome::f64" => ParamKind::F64,
+        "float" | "atome::f32" => ParamKind::F32,
+        "const int*" | "const atome::int32_t*" => ParamKind::ConstI32,
+        "const long long*" | "const atome::int64_t*" => ParamKind::ConstI64,
+        "const unsigned long long*" | "const atome::uint64_t*" => ParamKind::ConstU64,
+        "const signed char*" | "const atome::int8_t*" => ParamKind::ConstI8,
+        "const double*" | "const atome::f64*" => ParamKind::ConstF64,
+        "const float*" | "const atome::f32*" => ParamKind::ConstF32,
+        "int*" | "atome::int32_t*" => ParamKind::MutI32,
+        "signed char*" | "atome::int8_t*" => ParamKind::MutI8,
+        "double*" | "atome::f64*" => ParamKind::MutF64,
+        "float*" | "atome::f32*" => ParamKind::MutF32,
         _ => return None,
     })
 }
@@ -246,6 +247,11 @@ fn c_param_type(decl: &str) -> String {
             }
             ty.push_str(w);
         }
+    }
+    if !ty.ends_with('*')
+        && let Some(stripped) = ty.strip_prefix("const ")
+    {
+        return stripped.to_owned();
     }
     ty
 }
@@ -313,14 +319,55 @@ fn matching_brace_end(s: &str, open_brace: usize) -> Result<usize, String> {
     Err("unterminated brace block in CUDA source".to_owned())
 }
 
+/// Finds the next occurrence of `first` followed by one or more ASCII whitespace bytes and
+/// `second`, returning `(match_start, end_after_second)`.
+fn find_token_pair(s: &str, first: &str, second: &str) -> Option<(usize, usize)> {
+    let mut offset = 0_usize;
+    while let Some(rel) = s[offset..].find(first) {
+        let start = offset + rel;
+        let after_first = start + first.len();
+        let ws = s[after_first..]
+            .bytes()
+            .take_while(u8::is_ascii_whitespace)
+            .count();
+        if ws > 0 && s[after_first + ws..].starts_with(second) {
+            return Some((start, after_first + ws + second.len()));
+        }
+        offset = after_first;
+    }
+    None
+}
+
+/// Finds the first `void` keyword followed by ASCII whitespace, returning its byte offset.
+#[cfg(test)]
+fn find_void_keyword(s: &str) -> Option<usize> {
+    let mut offset = 0_usize;
+    while let Some(rel) = s[offset..].find("void") {
+        let start = offset + rel;
+        let before_ok = start == 0
+            || !s.as_bytes()[start - 1].is_ascii_alphanumeric()
+                && s.as_bytes()[start - 1] != b'_';
+        let after = start + "void".len();
+        let after_ok = s.as_bytes().get(after).is_some_and(u8::is_ascii_whitespace);
+        if before_ok && after_ok {
+            return Some(start);
+        }
+        offset = after;
+    }
+    None
+}
+
 /// Extracts `(name, body)` for every `__device__ __forceinline__ <ret> name(...) { ... }` helper
-/// in comment-stripped `src`.
+/// in comment-stripped `src` (resilient to whitespace/newlines and leading `[[nodiscard]]`).
 fn device_helper_bodies(stripped: &str) -> Result<Vec<(String, String)>, String> {
-    const HELPER: &str = "__device__ __forceinline__ ";
     let mut out = Vec::new();
     let mut rest = stripped;
-    while let Some(pos) = rest.find(HELPER) {
-        let after = &rest[pos + HELPER.len()..];
+    while let Some((_, after_kw)) = find_token_pair(rest, "__device__", "__forceinline__")
+    {
+        let after = rest[after_kw..].trim_start();
+        let after = after
+            .strip_prefix("[[nodiscard]]")
+            .map_or(after, str::trim_start);
         let Some(open_paren) = after.find('(') else {
             break;
         };
@@ -370,7 +417,7 @@ fn infer_block_rule(name: &str, expanded: &str) -> Result<BlockRule, String> {
     let uses_sync_or_shmem = expanded.contains("__syncthreads")
         || expanded.contains("__shared__")
         || expanded.contains("atome_subchannel_dyn_shmem");
-    if compact.contains("for(ints=128;") {
+    if compact.contains("for(ints=128;") || compact.contains("for(atome::int32_ts=128;") {
         if !compact.contains("[256];") {
             return Err(format!(
                 "kernel {name}: 128-stride tree reduction missing [256] shared buffer"
@@ -378,7 +425,9 @@ fn infer_block_rule(name: &str, expanded: &str) -> Result<BlockRule, String> {
         }
         return Ok(BlockRule::Exact(256));
     }
-    if compact.contains("for(ints=bdim>>1;") {
+    if compact.contains("for(ints=bdim>>1;")
+        || compact.contains("for(atome::int32_ts=bdim>>1;")
+    {
         if !compact.contains("[256];") {
             return Err(format!(
                 "kernel {name}: pow2 tree reduction missing [256] shared buffer"
@@ -408,13 +457,13 @@ pub type ParsedKernelSig = (String, Vec<ParamKind>, BlockRule, GridRule);
 /// Returns a message naming the kernel on malformed declarations, unsupported parameter types,
 /// or unrecognized shared-memory/barrier block rules.
 pub fn parse_cu_signatures(src: &str) -> Result<Vec<ParsedKernelSig>, String> {
-    const MARK: &str = "extern \"C\" __global__";
     let stripped = strip_c_comments(src);
     let helpers = device_helper_bodies(&stripped)?;
     let mut out = Vec::new();
     let mut rest = stripped.as_str();
-    while let Some(pos) = rest.find(MARK) {
-        let mut after = rest[pos + MARK.len()..].trim_start();
+    while let Some((_, after_mark)) = find_token_pair(rest, "extern \"C\"", "__global__")
+    {
+        let mut after = rest[after_mark..].trim_start();
         if let Some(lb) = after.strip_prefix("__launch_bounds__") {
             let lb = lb.trim_start();
             let close_lb = lb
@@ -864,7 +913,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("{module}: unterminated /*@ block"));
                 let block = &after_open[..close];
                 let after_block = &after_open[close + 3..];
-                let fn_anchor = after_block.find("void ").unwrap_or_else(|| {
+                let fn_anchor = find_void_keyword(after_block).unwrap_or_else(|| {
                     panic!("{module}: missing CUDA function after /*@ block")
                 });
                 let fn_slice = &after_block[fn_anchor..];

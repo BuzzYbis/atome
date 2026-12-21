@@ -310,7 +310,6 @@ impl<'a> GpuSp3Solver<'a> {
             CudaError::InvalidInput("init_res n_blocks overflow".to_owned())
         })?;
         let gx_u = atome_kernel::cast::u32_to_usize(grid_x);
-        let nnz = bsr_dev.ci.len();
         let ndof = n_cells * 2;
         match (bsr_dev.compact, &bsr_dev.inv) {
             (Some(cp), DevDiagInvRef::F32(inv)) => {
@@ -356,6 +355,7 @@ impl<'a> GpuSp3Solver<'a> {
                 .launch(grid_x, 256)?;
             }
             (None, DevDiagInvRef::F32(inv)) => {
+                let nnz = bsr_dev.ci.len();
                 crate::launch::CheckedLaunch::new(
                     stream,
                     &self.lib.sp3_pcg_init_res_precond_f32_f64,
@@ -376,6 +376,7 @@ impl<'a> GpuSp3Solver<'a> {
                 .launch(grid_x, 256)?;
             }
             (None, DevDiagInvRef::F64(inv)) => {
+                let nnz = bsr_dev.ci.len();
                 crate::launch::CheckedLaunch::new(
                     stream,
                     &self.lib.sp3_pcg_init_res_precond_f64_f64,
@@ -546,7 +547,6 @@ impl<'a> GpuSp3Solver<'a> {
             .map_err(|_| CudaError::InvalidInput("pcg step ndof".to_owned()))?;
         let grid_vec = crate::kernels::checked_grid_1d(ndof, 256)?;
         let gx_u = atome_kernel::cast::u32_to_usize(grid_red);
-        let nnz = bsr_dev.ci.len();
         let devtol_i = i32::from(thresh_sq.is_none());
         let tsq = thresh_sq.unwrap_or(0.0);
         if let Some(cp) = bsr_dev.compact {
@@ -567,6 +567,7 @@ impl<'a> GpuSp3Solver<'a> {
             .dst_i32(&mut ws.ticket, 1)
             .launch(grid_red, 256)?;
         } else {
+            let nnz = bsr_dev.ci.len();
             crate::launch::CheckedLaunch::new(
                 stream,
                 &self.lib.sp3_bsr2x2_spmv_dot_alpha_f64,

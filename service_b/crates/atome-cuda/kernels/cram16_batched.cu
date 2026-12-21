@@ -1,12 +1,48 @@
 // SPDX-License-Identifier: MIT
-// Self-contained CUDA C++17 Batched CRAM-16 IPF solver (Isotalo & Pusa 2016)
-// for M8b multi-zone depletion within <= 300 MiB chunked complex LU workspace.
-// Workspaces use zone-fastest layout: work[(r * n_rows + c) * n_zones + z] and
-// rhs[r * n_zones + z], so adjacent warp lanes coalesce every load/store in LU.
+// Self-contained CUDA C++20 batched CRAM-16 IPF solver (Isotalo & Pusa 2016)
+// for multi-zone depletion within <= 300 MiB chunked complex LU workspace.
+// Workspaces use zone-fastest layout:
+//   work[(r * n_rows + c) * n_zones + z], rhs[r * n_zones + z]
+// so adjacent warp lanes coalesce every load/store during complex elimination.
+// Header-free for host-agnostic NVRTC (--std=c++20 --gpu-architecture=...).
 
-__constant__ double ATOME_CRAM16_ALPHA0 = 2.124853710495224e-16;
 
-__constant__ double ATOME_THETA16_RE[8] = {
+// - types section                                                         - //
+
+#ifndef ATOME_CUDA_TYPES_DEFINED
+#define ATOME_CUDA_TYPES_DEFINED
+namespace atome {
+
+using int8_t   = signed char;
+using uint8_t  = unsigned char;
+using int16_t  = short;
+using uint16_t = unsigned short;
+using int32_t  = int;
+using uint32_t = unsigned int;
+using int64_t  = long long;
+using uint64_t = unsigned long long;
+using f32      = float;
+using f64      = double;
+
+static_assert(sizeof(int8_t) == 1U && sizeof(uint8_t) == 1U);
+static_assert(sizeof(int16_t) == 2U && sizeof(uint16_t) == 2U);
+static_assert(sizeof(int32_t) == 4U && sizeof(uint32_t) == 4U);
+static_assert(sizeof(int64_t) == 8U && sizeof(uint64_t) == 8U);
+static_assert(sizeof(f32) == 4U && sizeof(f64) == 8U);
+
+}  // namespace atome
+#endif
+
+
+// - constants section                                                     - //
+
+namespace atome::cram16 {
+
+constexpr atome::int32_t k_poles = 8;
+
+__constant__ atome::f64 k_alpha0 = 2.124853710495224e-16;
+
+__constant__ atome::f64 k_theta_re[k_poles] = {
     3.509103608414918e0,
     5.948152268951177e0,
     -5.264971343442647e0,
@@ -14,10 +50,10 @@ __constant__ double ATOME_THETA16_RE[8] = {
     6.416177699099435e0,
     4.993174737717997e0,
     -1.413928462488886e0,
-    -1.084391707869699e1
+    -1.084391707869699e1,
 };
 
-__constant__ double ATOME_THETA16_IM[8] = {
+__constant__ atome::f64 k_theta_im[k_poles] = {
     8.436198985884374e0,
     3.587457362018322e0,
     1.622022147316793e1,
@@ -25,10 +61,10 @@ __constant__ double ATOME_THETA16_IM[8] = {
     1.194122393370139e0,
     5.996881713603942e0,
     1.349772569889275e1,
-    1.927744616718165e1
+    1.927744616718165e1,
 };
 
-__constant__ double ATOME_ALPHA16_IPF_RE[8] = {
+__constant__ atome::f64 k_alpha_ipf_re[k_poles] = {
     5.46493057687021e3,
     9.045112476907548e1,
     2.344818070467641e2,
@@ -36,10 +72,10 @@ __constant__ double ATOME_ALPHA16_IPF_RE[8] = {
     7.283792954673409e2,
     3.648229059594851e1,
     2.547321630156819e1,
-    2.394538338734709e1
+    2.394538338734709e1,
 };
 
-__constant__ double ATOME_ALPHA16_IPF_IM[8] = {
+__constant__ atome::f64 k_alpha_ipf_im[k_poles] = {
     -3.797983575308356e4,
     -1.115537522430261e3,
     -4.228020157070496e2,
@@ -47,34 +83,38 @@ __constant__ double ATOME_ALPHA16_IPF_IM[8] = {
     -1.205646080220011e5,
     -1.155509621409682e2,
     -2.639500283021502e1,
-    -5.650522971778156e0
+    -5.650522971778156e0,
 };
+
+
+// - device helpers section                                                - //
 
 // Overflow-safe Smith's complex division (ar + i ai) / (dr + i di).
 // Returns false on zero or non-finite denominator.
-__device__ __forceinline__ bool dev_cdiv_smith(
-    double ar,
-    double ai,
-    double dr,
-    double di,
-    double& qr,
-    double& qi) {
-    double adr = fabs(dr);
-    double adi = fabs(di);
+[[nodiscard]] __device__ __forceinline__ bool
+dev_cdiv_smith(const atome::f64 ar,
+               const atome::f64 ai,
+               const atome::f64 dr,
+               const atome::f64 di,
+               atome::f64&      qr,
+               atome::f64&      qi)
+{
+    const atome::f64 adr = fabs(dr);
+    const atome::f64 adi = fabs(di);
     if (!isfinite(dr) || !isfinite(di) || (adr == 0.0 && adi == 0.0)) {
         return false;
     }
     if (adr >= adi) {
-        double ratio = di / dr;
-        double denom = dr + di * ratio;
+        const atome::f64 ratio = di / dr;
+        const atome::f64 denom = dr + di * ratio;
         if (!isfinite(denom) || denom == 0.0) {
             return false;
         }
         qr = (ar + ai * ratio) / denom;
         qi = (ai - ar * ratio) / denom;
     } else {
-        double ratio = dr / di;
-        double denom = di + dr * ratio;
+        const atome::f64 ratio = dr / di;
+        const atome::f64 denom = di + dr * ratio;
         if (!isfinite(denom) || denom == 0.0) {
             return false;
         }
@@ -84,28 +124,35 @@ __device__ __forceinline__ bool dev_cdiv_smith(
     return isfinite(qr) && isfinite(qi);
 }
 
-// Header-free IEEE-754 quiet NaN compatible with NVRTC (no <math.h> `NAN` macro) and C++20 host
-// emulation.
-__device__ __forceinline__ double dev_quiet_nan() {
-    volatile double z = 0.0;
+// Header-free IEEE-754 quiet NaN compatible with NVRTC and C++20 emulation.
+[[nodiscard]] __device__ __forceinline__ atome::f64 dev_quiet_nan()
+{
+    volatile atome::f64 z = 0.0;
     return z / z;
 }
 
-// Overflow-safe complex magnitude (for partial pivot selection).
-__device__ __forceinline__ double dev_cmag_safe(double re, double im) {
-    double a = fabs(re);
-    double b = fabs(im);
+// Overflow-safe complex magnitude for partial pivot selection.
+[[nodiscard]] __device__ __forceinline__ atome::f64
+dev_cmag_safe(const atome::f64 re, const atome::f64 im)
+{
+    atome::f64 a = fabs(re);
+    atome::f64 b = fabs(im);
     if (a < b) {
-        double tmp = a;
-        a = b;
-        b = tmp;
+        const atome::f64 tmp = a;
+        a                    = b;
+        b                    = tmp;
     }
     if (a == 0.0) {
         return 0.0;
     }
-    double r = b / a;
+    const atome::f64 r = b / a;
     return a * sqrt(1.0 + r * r);
 }
+
+}  // namespace atome::cram16
+
+
+// - kernels section                                                       - //
 
 /*@
   context_everywhere n_zones >= 0 && n_rows > 0 && m_sub >= 1;
@@ -119,179 +166,190 @@ __device__ __forceinline__ double dev_cmag_safe(double re, double im) {
         && \pointer(work_im, n_zones * n_rows * n_rows, write)
         && \pointer(rhs_re, n_zones * n_rows, write)
         && \pointer(rhs_im, n_zones * n_rows, write);
-  ensures each thread z owns strictly disjoint slice z in zone-fastest work/rhs and [z * n_rows .. (z+1) * n_rows) in n_out;
+  ensures each thread z owns strictly disjoint slice z in zone-fastest work/rhs
+          and [z * n_rows .. (z+1) * n_rows) in n_out;
 @*/
 extern "C" __global__ __launch_bounds__(128) void cram16_batched_ipf_f64(
-    int n_zones,
-    int n_rows,
-    int nnz_per_zone,
-    const int* __restrict__ row_ptr,
-    const int* __restrict__ col_idx,
-    const double* __restrict__ zone_vals,
-    const double* __restrict__ dt_s,
-    int m_sub,
-    int clamp_neg,
-    const double* __restrict__ n_init,
-    double* __restrict__ n_out,
-    double* __restrict__ work_re,
-    double* __restrict__ work_im,
-    double* __restrict__ rhs_re,
-    double* __restrict__ rhs_im) {
-    long long z = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const atome::int32_t n_zones,
+    const atome::int32_t n_rows,
+    const atome::int32_t nnz_per_zone,
+    const atome::int32_t* __restrict__ row_ptr,
+    const atome::int32_t* __restrict__ col_idx,
+    const atome::f64* __restrict__ zone_vals,
+    const atome::f64* __restrict__ dt_s,
+    const atome::int32_t m_sub,
+    const atome::int32_t clamp_neg,
+    const atome::f64* __restrict__ n_init,
+    atome::f64* __restrict__ n_out,
+    atome::f64* __restrict__ work_re,
+    atome::f64* __restrict__ work_im,
+    atome::f64* __restrict__ rhs_re,
+    atome::f64* __restrict__ rhs_im)
+{
+    const atome::int64_t z = static_cast<atome::int64_t>(blockIdx.x)
+                                 * blockDim.x
+                             + threadIdx.x;
     if (z >= n_zones || n_rows <= 0 || m_sub <= 0) {
         return;
     }
 
-    long long nz_ll = static_cast<long long>(n_zones);
-    long long n_ll = static_cast<long long>(n_rows);
-    long long mat_stride = n_ll * n_ll;
-    long long vec_off = z * n_ll;
-    long long val_off = z * static_cast<long long>(nnz_per_zone);
+    const atome::int64_t nz_ll      = static_cast<atome::int64_t>(n_zones);
+    const atome::int64_t n_ll       = static_cast<atome::int64_t>(n_rows);
+    const atome::int64_t mat_stride = n_ll * n_ll;
+    const atome::int64_t vec_off    = z * n_ll;
+    const atome::int64_t val_off = z
+                                   * static_cast<atome::int64_t>(nnz_per_zone);
 
-    double* state = n_out + vec_off;
-    const double* init_z = n_init + vec_off;
-    const double* a_vals = zone_vals + val_off;
+    atome::f64*       state  = n_out + vec_off;
+    const atome::f64* init_z = n_init + vec_off;
+    const atome::f64* a_vals = zone_vals + val_off;
 
-    // Zone-fastest indexing helpers: adjacent warp lanes z, z+1 access adjacent doubles.
-    auto w_idx = [n_ll, nz_ll, z](long long r, long long c) -> long long {
+    // Zone-fastest indexing: adjacent warp lanes z, z+1 access adjacent f64s.
+    const auto w_idx =
+        [n_ll, nz_ll, z](const atome::int64_t r,
+                         const atome::int64_t c) -> atome::int64_t {
         return (r * n_ll + c) * nz_ll + z;
     };
-    auto b_idx = [nz_ll, z](long long r) -> long long {
+    const auto b_idx = [nz_ll, z](const atome::int64_t r) -> atome::int64_t {
         return r * nz_ll + z;
     };
 
-    for (int i = 0; i < n_rows; ++i) {
+    for (atome::int32_t i = 0; i < n_rows; ++i) {
         state[i] = init_z[i];
     }
 
-    double h_s = dt_s[z] / static_cast<double>(m_sub);
-    for (int sub = 0; sub < m_sub; ++sub) {
-        for (int pole = 0; pole < 8; ++pole) {
-            double theta_re = ATOME_THETA16_RE[pole];
-            double theta_im = ATOME_THETA16_IM[pole];
+    const atome::f64 h_s = dt_s[z] / static_cast<atome::f64>(m_sub);
+    for (atome::int32_t sub = 0; sub < m_sub; ++sub) {
+        for (atome::int32_t pole = 0; pole < atome::cram16::k_poles; ++pole) {
+            const atome::f64 theta_re = atome::cram16::k_theta_re[pole];
+            const atome::f64 theta_im = atome::cram16::k_theta_im[pole];
 
-            for (long long m = 0; m < mat_stride; ++m) {
-                long long off = m * nz_ll + z;
-                work_re[off] = 0.0;
-                work_im[off] = 0.0;
+            for (atome::int64_t m = 0; m < mat_stride; ++m) {
+                const atome::int64_t off = m * nz_ll + z;
+                work_re[off]             = 0.0;
+                work_im[off]             = 0.0;
             }
-            for (int r = 0; r < n_rows; ++r) {
-                int s = row_ptr[r];
-                int e = row_ptr[r + 1];
-                for (int k = s; k < e; ++k) {
-                    int c = col_idx[k];
-                    double v = h_s * a_vals[k];
+            for (atome::int32_t r = 0; r < n_rows; ++r) {
+                const atome::int32_t s = row_ptr[r];
+                const atome::int32_t e = row_ptr[r + 1];
+                for (atome::int32_t k = s; k < e; ++k) {
+                    const atome::int32_t c = col_idx[k];
+                    const atome::f64     v = h_s * a_vals[k];
                     work_re[w_idx(r, c)] += v;
                 }
-                long long d_idx = w_idx(r, r);
+                const atome::int64_t d_idx = w_idx(r, r);
                 work_re[d_idx] -= theta_re;
                 work_im[d_idx] -= theta_im;
-                long long br_idx = b_idx(r);
-                rhs_re[br_idx] = state[r];
-                rhs_im[br_idx] = 0.0;
+                const atome::int64_t br_idx = b_idx(r);
+                rhs_re[br_idx]              = state[r];
+                rhs_im[br_idx]              = 0.0;
             }
 
-            // Dense complex Gaussian elimination with partial pivoting (zone-fastest coalesced).
-            for (int k = 0; k < n_rows; ++k) {
-                int piv = k;
-                long long kk0 = w_idx(k, k);
-                double best = dev_cmag_safe(work_re[kk0], work_im[kk0]);
-                for (int r = k + 1; r < n_rows; ++r) {
-                    long long rk = w_idx(r, k);
-                    double mag = dev_cmag_safe(work_re[rk], work_im[rk]);
+            // Complex Gaussian elimination with partial pivoting (coalesced).
+            for (atome::int32_t k = 0; k < n_rows; ++k) {
+                atome::int32_t       piv = k;
+                const atome::int64_t kk0 = w_idx(k, k);
+                atome::f64 best = atome::cram16::dev_cmag_safe(work_re[kk0],
+                                                               work_im[kk0]);
+                for (atome::int32_t r = k + 1; r < n_rows; ++r) {
+                    const atome::int64_t rk  = w_idx(r, k);
+                    const atome::f64     mag = atome::cram16::dev_cmag_safe(
+                        work_re[rk], work_im[rk]);
                     if (mag > best) {
                         best = mag;
-                        piv = r;
+                        piv  = r;
                     }
                 }
                 if (piv != k) {
-                    for (int c = k; c < n_rows; ++c) {
-                        long long idx_k = w_idx(k, c);
-                        long long idx_p = w_idx(piv, c);
-                        double tr = work_re[idx_k];
-                        double ti = work_im[idx_k];
-                        work_re[idx_k] = work_re[idx_p];
-                        work_im[idx_k] = work_im[idx_p];
-                        work_re[idx_p] = tr;
-                        work_im[idx_p] = ti;
+                    for (atome::int32_t c = k; c < n_rows; ++c) {
+                        const atome::int64_t idx_k = w_idx(k, c);
+                        const atome::int64_t idx_p = w_idx(piv, c);
+                        const atome::f64     tr    = work_re[idx_k];
+                        const atome::f64     ti    = work_im[idx_k];
+                        work_re[idx_k]             = work_re[idx_p];
+                        work_im[idx_k]             = work_im[idx_p];
+                        work_re[idx_p]             = tr;
+                        work_im[idx_p]             = ti;
                     }
-                    long long bk = b_idx(k);
-                    long long bp = b_idx(piv);
-                    double br = rhs_re[bk];
-                    double bi = rhs_im[bk];
-                    rhs_re[bk] = rhs_re[bp];
-                    rhs_im[bk] = rhs_im[bp];
-                    rhs_re[bp] = br;
-                    rhs_im[bp] = bi;
+                    const atome::int64_t bk = b_idx(k);
+                    const atome::int64_t bp = b_idx(piv);
+                    const atome::f64     br = rhs_re[bk];
+                    const atome::f64     bi = rhs_im[bk];
+                    rhs_re[bk]              = rhs_re[bp];
+                    rhs_im[bk]              = rhs_im[bp];
+                    rhs_re[bp]              = br;
+                    rhs_im[bp]              = bi;
                 }
 
-                long long kk = w_idx(k, k);
-                double dr = work_re[kk];
-                double di = work_im[kk];
-                if (!isfinite(dr) || !isfinite(di) || (dr == 0.0 && di == 0.0)) {
-                    for (int idx = 0; idx < n_rows; ++idx) {
-                        state[idx] = dev_quiet_nan();
+                const atome::int64_t kk = w_idx(k, k);
+                const atome::f64     dr = work_re[kk];
+                const atome::f64     di = work_im[kk];
+                if (!isfinite(dr) || !isfinite(di)
+                    || (dr == 0.0 && di == 0.0)) {
+                    for (atome::int32_t idx = 0; idx < n_rows; ++idx) {
+                        state[idx] = atome::cram16::dev_quiet_nan();
                     }
                     return;
                 }
 
-                long long bk = b_idx(k);
-                double bk_re = rhs_re[bk];
-                double bk_im = rhs_im[bk];
-                for (int r = k + 1; r < n_rows; ++r) {
-                    long long rk = w_idx(r, k);
-                    double ar = work_re[rk];
-                    double ai = work_im[rk];
+                const atome::int64_t bk    = b_idx(k);
+                const atome::f64     bk_re = rhs_re[bk];
+                const atome::f64     bk_im = rhs_im[bk];
+                for (atome::int32_t r = k + 1; r < n_rows; ++r) {
+                    const atome::int64_t rk = w_idx(r, k);
+                    const atome::f64     ar = work_re[rk];
+                    const atome::f64     ai = work_im[rk];
                     if (ar == 0.0 && ai == 0.0) {
                         continue;
                     }
-                    double f_re = 0.0;
-                    double f_im = 0.0;
-                    if (!dev_cdiv_smith(ar, ai, dr, di, f_re, f_im)) {
-                        for (int idx = 0; idx < n_rows; ++idx) {
-                            state[idx] = dev_quiet_nan();
+                    atome::f64 f_re = 0.0;
+                    atome::f64 f_im = 0.0;
+                    if (!atome::cram16::dev_cdiv_smith(
+                            ar, ai, dr, di, f_re, f_im)) {
+                        for (atome::int32_t idx = 0; idx < n_rows; ++idx) {
+                            state[idx] = atome::cram16::dev_quiet_nan();
                         }
                         return;
                     }
                     work_re[rk] = 0.0;
                     work_im[rk] = 0.0;
-                    for (int c = k + 1; c < n_rows; ++c) {
-                        long long rc = w_idx(r, c);
-                        long long kc = w_idx(k, c);
-                        double kr = work_re[kc];
-                        double ki = work_im[kc];
+                    for (atome::int32_t c = k + 1; c < n_rows; ++c) {
+                        const atome::int64_t rc = w_idx(r, c);
+                        const atome::int64_t kc = w_idx(k, c);
+                        const atome::f64     kr = work_re[kc];
+                        const atome::f64     ki = work_im[kc];
                         work_re[rc] -= (f_re * kr - f_im * ki);
                         work_im[rc] -= (f_re * ki + f_im * kr);
                     }
-                    long long br = b_idx(r);
+                    const atome::int64_t br = b_idx(r);
                     rhs_re[br] -= (f_re * bk_re - f_im * bk_im);
                     rhs_im[br] -= (f_re * bk_im + f_im * bk_re);
                 }
             }
 
             // Back substitution in place into (rhs_re, rhs_im).
-            for (int r = n_rows - 1; r >= 0; --r) {
-                long long br = b_idx(r);
-                double sr = rhs_re[br];
-                double si = rhs_im[br];
-                for (int c = r + 1; c < n_rows; ++c) {
-                    long long rc = w_idx(r, c);
-                    long long bc = b_idx(c);
-                    double ar = work_re[rc];
-                    double ai = work_im[rc];
-                    double xcr = rhs_re[bc];
-                    double xci = rhs_im[bc];
+            for (atome::int32_t r = n_rows - 1; r >= 0; --r) {
+                const atome::int64_t br = b_idx(r);
+                atome::f64           sr = rhs_re[br];
+                atome::f64           si = rhs_im[br];
+                for (atome::int32_t c = r + 1; c < n_rows; ++c) {
+                    const atome::int64_t rc  = w_idx(r, c);
+                    const atome::int64_t bc  = b_idx(c);
+                    const atome::f64     ar  = work_re[rc];
+                    const atome::f64     ai  = work_im[rc];
+                    const atome::f64     xcr = rhs_re[bc];
+                    const atome::f64     xci = rhs_im[bc];
                     sr -= (ar * xcr - ai * xci);
                     si -= (ar * xci + ai * xcr);
                 }
-                long long rr = w_idx(r, r);
-                double dr = work_re[rr];
-                double di = work_im[rr];
-                double qr = 0.0;
-                double qi = 0.0;
-                if (!dev_cdiv_smith(sr, si, dr, di, qr, qi)) {
-                    for (int idx = 0; idx < n_rows; ++idx) {
-                        state[idx] = dev_quiet_nan();
+                const atome::int64_t rr = w_idx(r, r);
+                const atome::f64     dr = work_re[rr];
+                const atome::f64     di = work_im[rr];
+                atome::f64           qr = 0.0;
+                atome::f64           qi = 0.0;
+                if (!atome::cram16::dev_cdiv_smith(sr, si, dr, di, qr, qi)) {
+                    for (atome::int32_t idx = 0; idx < n_rows; ++idx) {
+                        state[idx] = atome::cram16::dev_quiet_nan();
                     }
                     return;
                 }
@@ -299,20 +357,20 @@ extern "C" __global__ __launch_bounds__(128) void cram16_batched_ipf_f64(
                 rhs_im[br] = qi;
             }
 
-            double a_re = ATOME_ALPHA16_IPF_RE[pole];
-            double a_im = ATOME_ALPHA16_IPF_IM[pole];
-            for (int i = 0; i < n_rows; ++i) {
-                long long bi = b_idx(i);
+            const atome::f64 a_re = atome::cram16::k_alpha_ipf_re[pole];
+            const atome::f64 a_im = atome::cram16::k_alpha_ipf_im[pole];
+            for (atome::int32_t i = 0; i < n_rows; ++i) {
+                const atome::int64_t bi = b_idx(i);
                 state[i] += 2.0 * (a_re * rhs_re[bi] - a_im * rhs_im[bi]);
             }
         }
-        for (int i = 0; i < n_rows; ++i) {
-            state[i] *= ATOME_CRAM16_ALPHA0;
+        for (atome::int32_t i = 0; i < n_rows; ++i) {
+            state[i] *= atome::cram16::k_alpha0;
         }
     }
 
     if (clamp_neg != 0) {
-        for (int i = 0; i < n_rows; ++i) {
+        for (atome::int32_t i = 0; i < n_rows; ++i) {
             if (state[i] < 0.0) {
                 state[i] = 0.0;
             }

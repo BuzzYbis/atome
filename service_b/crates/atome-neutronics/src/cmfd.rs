@@ -43,7 +43,9 @@ use cycle::{
     wielandt_fallback_solution,
 };
 #[allow(unused_imports, reason = "re-exported for sibling cmfd submodules")]
-use mesh_cache::{CmfdMeshCache, PRECOMPUTE_PAR_MIN_CELL_GROUPS, find_csr_slot};
+use mesh_cache::{
+    CmfdMeshCache, CmfdMeshTopology, PRECOMPUTE_PAR_MIN_CELL_GROUPS, find_csr_slot,
+};
 
 // - enumerations section                                                             - //
 

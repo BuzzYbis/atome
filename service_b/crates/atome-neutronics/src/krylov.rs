@@ -251,6 +251,24 @@ pub(crate) fn p1_matvec_dot(mat: &CsrMatrixF64, x: &[f64], y: &mut [f64]) -> f64
 
 // - structures section                                                               - //
 
+/// Read-only borrowed view of a `C18`-validated compact `SP3` within-group operator
+/// (`4` diagonal entries per cell plus `2` diagonal entries per off-diagonal face coupling).
+#[derive(Clone, Copy, Debug)]
+pub struct CompactSp3View<'a> {
+    /// Number of mesh cells.
+    pub n_cells: usize,
+    /// Contiguous `2x2` diagonal blocks `[n_cells][4]`.
+    pub diag: &'a [[f64; 4]],
+    /// Strict off-diagonal CSR row pointers (`n_cells + 1`).
+    pub off_ptr: &'a [u32],
+    /// Per-row split index separating lower (`col < r`) and upper (`col > r`) off-diagonals.
+    pub lower_end: &'a [u32],
+    /// Strict off-diagonal column indices (`n_off`).
+    pub off_cols: &'a [u32],
+    /// Contiguous off-diagonal `(phi0, phi2)` coupling pairs `[n_off][2]`.
+    pub off_vals: &'a [[f64; 2]],
+}
+
 /// Compact `SP3` within-group operator: full 2x2 diagonal blocks plus the diagonal face-coupling
 /// blocks `[-tau0, 0; 0, -5 tau2]` stored as two values (the FVM-SP3 interior faces never couple
 /// `phi0` with `phi2`). Entries keep the BSR column order (lower, diagonal, upper), so products
@@ -267,6 +285,18 @@ pub(crate) struct CompactSp3 {
 
 impl CompactSp3 {
     // functions
+    /// Borrows this compact `SP3` operator as a zero-copy [`CompactSp3View`].
+    pub(crate) fn as_view(&self) -> CompactSp3View<'_> {
+        CompactSp3View {
+            n_cells: self.nc,
+            diag: &self.diag,
+            off_ptr: &self.off_ptr,
+            lower_end: &self.lower_end,
+            off_cols: &self.off_cols,
+            off_vals: &self.off_vals,
+        }
+    }
+
     /// Builds the compact form, or `None` if any off-diagonal block couples the two moments or a
     /// diagonal block is missing (then the BSR kernels are used unchanged).
     pub(crate) fn try_from_bsr(

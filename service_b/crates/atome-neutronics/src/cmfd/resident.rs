@@ -35,7 +35,7 @@ use atome_kernel::stall::{no_progress, progress_best_cycle};
 use atome_mesh::GeometryEngine;
 
 use super::agg::{
-    AggState, SpatialAgg, assemble_coarse_state, coarse_solve_state,
+    AggPlan, AggState, SpatialAgg, assemble_coarse_state, coarse_solve_state,
     solve_assembled_state,
 };
 use super::coarse_iter::{
@@ -45,11 +45,12 @@ use rayon::prelude::*;
 
 use super::{
     CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CellCollapseBuffers, CmfdConfig,
-    CmfdEigenSolution, CmfdGroupMode, CmfdMeshCache, CoarseGroupMap, CpuFineGroupSweeper,
-    Direction, FineGroupSweeper, PRECOMPUTE_PAR_MIN_CELL_GROUPS, SpatialPartition,
-    canonicalize_sign, canonicalize_sign_meta, coarse_adaptive_schedule,
-    collapse_cell_xs_into, fine_eigen_residual_ws, restart_progress_on_failed_check,
-    step_deltas, validate_cmfd_inputs, validate_eigen_tol, wielandt_fallback_solution,
+    CmfdEigenSolution, CmfdGroupMode, CmfdMeshCache, CmfdMeshTopology, CoarseGroupMap,
+    CpuFineGroupSweeper, Direction, FineGroupSweeper, PRECOMPUTE_PAR_MIN_CELL_GROUPS,
+    SpatialPartition, canonicalize_sign, canonicalize_sign_meta,
+    coarse_adaptive_schedule, collapse_cell_xs_into, fine_eigen_residual_ws,
+    restart_progress_on_failed_check, step_deltas, validate_cmfd_inputs,
+    validate_eigen_tol, wielandt_fallback_solution,
 };
 use crate::eigen::{EigenConfig, EigenSolution, EigenSolverKind, MultiGroupOperator};
 use crate::krylov::{dot, eisenstat_walker_tol, elapsed_ns};
@@ -1234,8 +1235,14 @@ where
         return Err(NeutronicsError::InvalidInput(why.to_string()));
     }
     let group_map = CoarseGroupMap::build(op.n_groups, cmfd_cfg.group_mode)?;
-    let cache =
-        CmfdMeshCache::build(mesh, xs, op.mode, &group_map, dir, op.cell_pattern())?;
+    let cache = CmfdMeshCache::build_without_ilu(
+        mesh,
+        xs,
+        op.mode,
+        &group_map,
+        dir,
+        op.cell_pattern(),
+    )?;
     let spatial_agg = match partition {
         Some(part) => SpatialAgg::from_partition(part.clone(), cache.n_cells)?,
         None => SpatialAgg::uniform(cache.n_cells, cmfd_cfg.spatial_block.max(1))?,

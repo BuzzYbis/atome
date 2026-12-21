@@ -355,16 +355,18 @@ release-portable: ## Build portable CPU release CLI (--no-default-features)
 release-cuda: ## Build CUDA release CLI (--no-default-features --features cuda)
 	cd "$(SERVICE_B_DIR)" && RUSTFLAGS="-C target-cpu=native $${RUSTFLAGS:-}" cargo build --release -p atome-cli --no-default-features --features cuda --locked
 
-fmt: ## Format Service A (dune fmt) and Service B (cargo fmt)
+fmt: ## Format Service A (dune fmt), Service B (cargo fmt), and CUDA kernels (clang-format)
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) fmt
 	cd "$(SERVICE_B_DIR)" && cargo fmt --all
 	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo fmt
+	if command -v clang-format >/dev/null 2>&1; then clang-format -i "$(SERVICE_B_DIR)"/crates/atome-cuda/kernels/*.cu; fi
 
-fmt-check: ## Check formatting and 90-column style across Service A and Service B
+fmt-check: ## Check formatting and column-style rules across Service A, Service B, and CUDA kernels
 	cd "$(SERVICE_A_DIR)" && $(DUNE_A) build @fmt
 	cd "$(SERVICE_B_DIR)" && cargo fmt --all -- --check
 	cd "$(SERVICE_B_DIR)/crates/atome-cuda" && cargo fmt -- --check
 	"$(ROOT_DIR)/scripts/check_rust_style.sh"
+	"$(ROOT_DIR)/scripts/check_cuda_style.sh"
 
 clippy: ## Run strict workspace Clippy (--all-targets -D warnings)
 	cd "$(SERVICE_B_DIR)" && cargo clippy --workspace --all-targets -- -D warnings
